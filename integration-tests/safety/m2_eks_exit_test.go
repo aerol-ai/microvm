@@ -119,7 +119,7 @@ behave() {
 		b.WriteString(shellFunc(t, "m2-eks/m2-eks.sh", fn))
 	}
 	b.WriteString(m2eLine(t, "stop_run") + "\n")
-	for _, fn := range []string{"bounded", "refresh_credentials", "detach", "teardown_detached"} {
+	for _, fn := range []string{"bounded", "refresh_credentials", "detach", "teardown_detached", "cluster_up"} {
 		b.WriteString(shellFunc(t, "m1/m1-lib.sh", fn))
 	}
 	b.WriteString(string(src[i:]))
@@ -560,6 +560,28 @@ func TestM2CtrlCInAPhaseRunTearsDownWhole(t *testing.T) {
 				t.Errorf("the step went on after the Ctrl-C:\n%s", log)
 			}
 		})
+	}
+}
+
+// A run stopped while conf-wall's verify runs leaves neither the run's ECR
+// login nor verify's output before the mask behind: on_exit removes both
+// (proof.sh conf_wall removes them itself when verify ends).
+func TestM2StoppedRunLeavesNoECRLogin(t *testing.T) {
+	files := []string{"ecr-auth.json", "conf-wall.raw.json", "conf-wall.raw.err"}
+	state := map[string]string{}
+	for _, f := range files {
+		state[f] = `{"server":"reg.example","username":"AWS","password":"ECR-PASS-NEVER-LEFT"}` + "\n"
+	}
+	r := startM2WithState(t, []string{"conf-proof"}, state, "FAIL_STEP=conf-proof", "FAIL_HOW=sleep")
+	r.waitLog(t, "start conf-proof")
+	_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGTERM)
+	if code := r.end(t); code != 143 {
+		t.Errorf("exit %d, want 143", code)
+	}
+	for _, f := range files {
+		if _, err := os.Stat(filepath.Join(r.dir, f)); !os.IsNotExist(err) {
+			t.Errorf("%s is still there after the run stopped (%v)", f, err)
+		}
 	}
 }
 

@@ -253,13 +253,23 @@ func TestSecretHoldersForReportsNon2xx(t *testing.T) {
 	}
 }
 
-// fastPolls shrinks the polling interval so the wait-loop tests assert on
-// behaviour rather than on elapsed wall-clock.
+// fastPolls makes every real-time poll and retry in the harness 1 ms apart
+// for one test, so the wait-loop tests assert on behaviour rather than on
+// elapsed wall-clock, and puts the live values back when it ends. The SSH
+// fakes keep a 10 ms stable window, so a window is still about ten polls
+// long, and a test that reads a unit several times inside one
+// (TestWithNodeEnvRestartLoopIsNotAStart) still does. Never under
+// t.Parallel: these are package vars.
 func fastPolls(t *testing.T) {
 	t.Helper()
 	oh, or := holdersPollInterval, readyPollInterval
+	unit, restart, gateway := unitPollInterval, restartPollInterval, gatewayRetryDelay
 	holdersPollInterval, readyPollInterval = time.Millisecond, time.Millisecond
-	t.Cleanup(func() { holdersPollInterval, readyPollInterval = oh, or })
+	unitPollInterval, restartPollInterval, gatewayRetryDelay = time.Millisecond, time.Millisecond, time.Millisecond
+	t.Cleanup(func() {
+		holdersPollInterval, readyPollInterval = oh, or
+		unitPollInterval, restartPollInterval, gatewayRetryDelay = unit, restart, gateway
+	})
 }
 
 func holdersServer(t *testing.T, bodies ...string) *Client {
@@ -453,6 +463,7 @@ func TestAllAuditPagesBoundsTotalPages(t *testing.T) {
 }
 
 func TestAuditPageForReportsNon2xx(t *testing.T) {
+	fastPolls(t) // a 503 is retried as a gateway hiccup first
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "index incomplete", http.StatusServiceUnavailable)
 	}))
@@ -468,7 +479,12 @@ func TestAuditPageForReportsNon2xx(t *testing.T) {
 type fakeSSH struct {
 	mu     sync.Mutex
 	runs   []string
-	active string // what is-active reports; "" means alternate per activeSeq
+	active string // what every is-active reports, unless activeSeq is set
+	// activeSeq, when set, is what is-active reports, in turn: the first
+	// call gets activeSeq[0], and the last answer repeats once it runs out.
+	// It lets a test change the unit's state inside the stable window.
+	activeSeq   []string
+	activeReads int
 	// restarting makes NRestarts climb on every read: a unit Restart=always
 	// keeps bringing back after its boot gate refuses it.
 	restarting   bool
@@ -477,6 +493,7 @@ type fakeSSH struct {
 
 func (f *fakeSSH) install(t *testing.T) {
 	t.Helper()
+	fastPolls(t)
 	prev := sshRunner
 	prevWindow := unitStableWindow
 	unitStableWindow = 10 * time.Millisecond
@@ -491,6 +508,10 @@ func (f *fakeSSH) install(t *testing.T) {
 		defer f.mu.Unlock()
 		f.runs = append(f.runs, script)
 		if strings.Contains(script, "is-active") {
+			if n := len(f.activeSeq); n > 0 {
+				f.activeReads++
+				return f.activeSeq[min(f.activeReads, n)-1] + "\n", nil
+			}
 			return f.active + "\n", nil
 		}
 		if strings.Contains(script, "NRestarts") {
@@ -683,6 +704,36 @@ func TestAwaitUnitActive(t *testing.T) {
 			// per forbidden combination.
 			if tc.active == "failed" && time.Since(start) > 30*time.Millisecond {
 				t.Fatalf("a terminal 'failed' state was polled for %s instead of returning at once", time.Since(start))
+			}
+		})
+	}
+}
+
+// A unit must stay active for the whole stable window, asked again on every
+// poll inside it: one that answers active, active, then inactive did not
+// start. The fakes' other tests answer with one constant, so they cannot
+// tell. The window is 200 ms here, not the fakes' 10 ms, so even a slow
+// runner polls more than once inside it; a unit that leaves active makes
+// the call return at the next poll.
+func TestAwaitUnitActiveNeedsTheWholeWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		seq  []string
+		want bool
+	}{
+		{"active through the window", []string{"active"}, true},
+		{"inactive inside the window", []string{"active", "active", "inactive"}, false},
+		{"failed inside the window", []string{"active", "failed"}, false},
+		{"activating first, then active", []string{"activating", "active"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeSSH{activeSeq: tc.seq}
+			fake.install(t)
+			prev := unitStableWindow
+			unitStableWindow = 200 * time.Millisecond
+			t.Cleanup(func() { unitStableWindow = prev })
+			if got := awaitUnitActive(t, "u@h", "sandboxd", time.Second); got != tc.want {
+				t.Fatalf("awaitUnitActive with is-active answering %q = %v, want %v", tc.seq, got, tc.want)
 			}
 		})
 	}
@@ -930,6 +981,12 @@ func TestUnitStateParsingIgnoresSSHBanners(t *testing.T) {
 		{"trailing blank lines", "active\n\n\n", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// The fakes' window and polls: the real 20 s window made each
+			// "active" case wait it out.
+			fastPolls(t)
+			prevWindow := unitStableWindow
+			unitStableWindow = 10 * time.Millisecond
+			t.Cleanup(func() { unitStableWindow = prevWindow })
 			fake := &fakeSSH{active: ""}
 			prev := sshRunner
 			sshRunner = func(_ *testing.T, _, script string) (string, error) {

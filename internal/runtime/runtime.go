@@ -141,6 +141,28 @@ type NetRulesReporter interface {
 	NetRulesEnabled() bool
 }
 
+// StuckReporter is a runtime that keeps an instance that would not stop:
+// the Firecracker driver holds such a VM, its address shut, until a kill
+// works. StuckInstance is an error while sandboxID's instance is held (a
+// capacity error, so the API answers 503: retry shortly), and nil
+// otherwise. The service refuses a change to the sandbox's rules while it
+// is (the driver would refuse the change's last step anyway).
+type StuckReporter interface {
+	StuckInstance(sandboxID string) error
+}
+
+// InspectAddressReporter says whether a runtime's Inspect reports the
+// address of an instance it runs. The Firecracker driver's never does: its
+// "started" stands for the VM it runs under that sandbox ID, at the address
+// the row records. A runtime without the method reports addresses, so a
+// "started" from it with no address means it could not read the address,
+// and the instance may be at another one: a containerd task whose address
+// is unreadable, a pod still Pending, or a Docker container on another
+// container's network whose owner cannot be inspected.
+type InspectAddressReporter interface {
+	InspectReportsAddress() bool
+}
+
 // NetRulesExplainer is a NetRulesReporter whose rules are not host firewall
 // rules: pod mode's sandbox pods, held by the egress gateway behind the
 // sandbox namespace's NetworkPolicy. While NetRulesEnabled is false,
@@ -353,6 +375,22 @@ type ToolboxChannel interface {
 func AsToolboxChannel(rt Runtime) (ToolboxChannel, bool) {
 	c, ok := rt.(ToolboxChannel)
 	return c, ok
+}
+
+// SandboxPortsPusher is a runtime that sets its toolbox's allow list of
+// ports (the list toolboxd's /proxy/<port>/ serves) by sandbox, not by
+// container address: a pod-mode sandbox, whose toolbox API answers only on
+// the worker's pinned link to the pod (ToolboxChannel). It has no
+// ContainerRuntime, so without this the list was never sent.
+type SandboxPortsPusher interface {
+	PushSandboxAllowedPorts(ctx context.Context, containerRef, toolboxToken string, ports []int) error
+}
+
+// AsSandboxPortsPusher returns the surface when rt implements it. Callers
+// fall back to ContainerRuntime.PushAllowedPorts.
+func AsSandboxPortsPusher(rt Runtime) (SandboxPortsPusher, bool) {
+	p, ok := rt.(SandboxPortsPusher)
+	return p, ok
 }
 
 // IdentityStarter is a Runtime whose start must hand the container its

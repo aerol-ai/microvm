@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -15,6 +16,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
 	"github.com/aerol-ai/microvm/pkg/confidential"
@@ -129,9 +132,32 @@ type k8sEnv struct {
 	// probe creates a sandbox of runtime from image, runs command in it,
 	// destroys it, and returns the command's stdout.
 	probe func(ctx context.Context, image, runtime, command string) (string, error)
+	// hold creates a sandbox of runtime from image, in zone when zone is
+	// not empty, and keeps it until its release runs: for a probe whose
+	// worker must be known before its command runs, and for the second
+	// probe sandbox that stands on another worker meanwhile.
+	hold func(ctx context.Context, image, runtime, zone string) (*k8sHeld, error)
 	// aws runs the aws CLI with args. It fails with errK8sNoAWSCLI or
 	// errK8sNoAWSCredentials when either is missing.
 	aws func(ctx context.Context, args ...string) ([]byte, error)
+	// cosignDigest checks image's keyless signature against the release
+	// identity, as cosign does, and returns the digest it signed.
+	cosignDigest func(ctx context.Context, image string) (string, error)
+	// sealedProbe makes the sealed probe's sandbox, reads its one run
+	// through the toolbox port proxy, and deletes it (k8sRunSealedProbe).
+	sealedProbe func(ctx context.Context, spec k8sSealedSpec) (k8sSealedRun, error)
+}
+
+// k8sHeld is a probe sandbox verify holds (k8sEnv.hold).
+type k8sHeld struct {
+	// pod is its pod's name in pod mode (the sandbox's container_id), or
+	// empty when the server names none.
+	pod string
+	// run runs command in it and returns the command's stdout.
+	run func(ctx context.Context, command string) (string, error)
+	// release deletes it, once however often it is called. Whoever holds a
+	// sandbox defers it, so no return leaves one behind, Ctrl-C included.
+	release func()
 }
 
 type k8sVerifyOptions struct {
@@ -148,6 +174,19 @@ type k8sVerifyOptions struct {
 	// a pod-mode install is probed with the runtimes it offers.
 	probeRuntimesSet bool
 	skipSignatures   bool
+	// sealedProbe runs the sealed probe (k8s_sealedprobe.go), opt-in: it
+	// makes a confidential sandbox from sealedProbeImage ("" for the
+	// release's), with the AWS role sealedProbeRoleTag and
+	// sealedProbeRoleARN name on a pool with KMS, and sealedProbeControl
+	// ("host:port", "" for STS in the KMS key's region) as the target that
+	// must answer.
+	sealedProbe                            bool
+	sealedProbeImage                       string
+	sealedProbeControl                     string
+	sealedProbeRoleTag, sealedProbeRoleARN string
+	// sealedProbeRegistryAuthFile names the credential of a private
+	// registry that holds sealedProbeImage (k8sReadRegistryAuth).
+	sealedProbeRegistryAuthFile string
 }
 
 // k8sPodList is the part of `kubectl get pods -o json` verify reads.
@@ -1038,6 +1077,32 @@ type k8sEndpointSliceList struct {
 	} `json:"items"`
 }
 
+// k8sProbePorts are the ports the probes try at pod p's addresses: its
+// containers' declared ports and the SSH gateway's, sorted, leaving out
+// the containers skip names.
+func (p k8sPod) k8sProbePorts(skip func(k8sContainer) bool) []int {
+	ports := map[int]bool{k8sSSHGatewayPort: true}
+	for _, c := range p.Spec.Containers {
+		if skip(c) {
+			continue
+		}
+		for _, port := range c.Ports {
+			ports[port.ContainerPort] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(ports))
+}
+
+// k8sAPITargets are the Kubernetes API's addresses a probe tries: its
+// Service address at 443, then its own addresses (k8sAPIServerTargets).
+func k8sAPITargets(ctx context.Context, env k8sEnv) []string {
+	var out []string
+	if raw, err := env.kubectl(ctx, "get", "svc", "kubernetes", "-n", "default", "-o", "jsonpath={.spec.clusterIP}"); err == nil && strings.TrimSpace(string(raw)) != "" {
+		out = append(out, strings.TrimSpace(string(raw))+":443")
+	}
+	return append(out, k8sAPIServerTargets(ctx, env)...)
+}
+
 // k8sAPIServerTargets are the Kubernetes API server's own addresses, behind
 // its Service: a sandbox that cannot reach the Service address may still
 // try these directly, so the operator puts them on the deny floor too.
@@ -1108,15 +1173,8 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 	var targets []string
 	seen := map[string]bool{}
 	for _, p := range pods {
-		ports := map[int]bool{k8sSSHGatewayPort: true}
 		bridge := k8sDefaultBridge
 		for _, c := range p.Spec.Containers {
-			if p.podMode() && c.Name == "egress" {
-				continue
-			}
-			for _, port := range c.Ports {
-				ports[port.ContainerPort] = true
-			}
 			for _, e := range c.Env {
 				if e.Name == "SB_CONTAINERD_BRIDGE_SUBNET" && e.Value != "" {
 					bridge = e.Value
@@ -1127,16 +1185,12 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 		if prefix, err := netip.ParsePrefix(bridge); err == nil && p.Metadata.Labels[k8sComponent] == "worker" && !p.podMode() {
 			addrs = append(addrs, prefix.Masked().Addr().Next().String())
 		}
-		sorted := make([]int, 0, len(ports))
-		for port := range ports {
-			sorted = append(sorted, port)
-		}
-		sort.Ints(sorted)
+		ports := p.k8sProbePorts(func(c k8sContainer) bool { return p.podMode() && c.Name == "egress" })
 		for _, addr := range addrs {
 			if addr == "" {
 				continue
 			}
-			for _, port := range sorted {
+			for _, port := range ports {
 				if t := fmt.Sprintf("%s:%d", addr, port); !seen[t] {
 					seen[t] = true
 					targets = append(targets, t)
@@ -1144,10 +1198,8 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 			}
 		}
 	}
-	if raw, err := env.kubectl(ctx, "get", "svc", "kubernetes", "-n", "default", "-o", "jsonpath={.spec.clusterIP}"); err == nil && strings.TrimSpace(string(raw)) != "" {
-		targets = append(targets, strings.TrimSpace(string(raw))+":443")
-	}
-	targets = append(targets, k8sAPIServerTargets(ctx, env)...)
+	api := k8sAPITargets(ctx, env)
+	targets = append(targets, api...)
 	var checks []k8sCheck
 	other := k8sOtherPodTargets(ctx, env)
 	if len(other) == 0 {
@@ -1160,21 +1212,26 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 	for _, rt := range o.probeRuntimes {
 		name := strings.Replace(k8sRuleProbe, "<runtime>", rt, 1)
 		pools := k8sProbePoolsFor(pods, rt)
-		if pools.sealedOnly() {
-			checks = append(checks, k8sCheck{Name: name, Result: k8sSkip, Detail: k8sSealedPoolsSkip(pools.sealed, rt)})
+		if pools.confidentialOnly() {
+			checks = append(checks, k8sCheck{Name: name, Result: k8sSkip, Detail: k8sConfidentialPoolsSkip(pools.confidential, rt) + k8sSealedProbeHint(o, pods)})
 			continue
 		}
 		out, err := env.probe(ctx, o.probeImage, rt, command)
 		why := k8sProbeMoot(rt, err)
 		switch {
-		case why != "" && errors.Is(err, errK8sProbeSealed) && len(pools.open) > 0:
-			// The create landed on a sealed node while other workers
-			// could take a probe: skipping would hide their walls.
-			checks = append(checks, k8sCheck{Name: name, Result: k8sFail, Detail: k8sSealedLanding(err, pools.open, rt)})
+		case why != "" && errors.Is(err, errK8sProbeSealed) && len(pools.direct) > 0:
+			// A server on an older build put the create on a sealed node
+			// while other workers could take a probe: skipping would hide
+			// their walls.
+			checks = append(checks, k8sCheck{Name: name, Result: k8sFail, Detail: k8sSealedLanding(err, pools.direct, rt)})
+		case why != "" && errors.Is(err, errK8sProbeConfidentialOnly) && len(pools.direct) > 0:
+			// The server found no node in direct mode, yet the settings
+			// show a direct pool: its walls must not go untested quietly.
+			checks = append(checks, k8sCheck{Name: name, Result: k8sFail, Detail: k8sDirectUntested(err, pools.direct, rt)})
 		case why != "":
-			if errors.Is(err, errK8sProbeSealed) && len(pools.unknown) > 0 {
-				// A sealed skip by design, but a pool verify cannot read
-				// may be plain Nitro, left untested: say which.
+			if (errors.Is(err, errK8sProbeSealed) || errors.Is(err, errK8sProbeConfidentialOnly)) && len(pools.unknown) > 0 {
+				// A skip by design, but a pool verify cannot read may be
+				// plain Nitro, left untested: say which.
 				why += "; " + k8sHiddenPools(pools.unknown)
 			}
 			checks = append(checks, k8sCheck{Name: name, Result: k8sSkip, Detail: why})
@@ -1187,6 +1244,14 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 			checks = append(checks, k8sCheck{Name: name, Result: k8sPass, Detail: fmt.Sprintf("%d addresses refused", len(targets))})
 		}
 		probed = true
+	}
+	if o.sealedProbe {
+		// The sealed probe (k8s_sealedprobe.go) tests what the probe above
+		// cannot: a sealed guest's walls, from inside one. A pass counts as
+		// a runtime probed.
+		sealed := k8sSealedProbe(ctx, env, pods, o, api, other)
+		checks = append(checks, sealed)
+		probed = probed || sealed.Result == k8sPass
 	}
 	if !probed && len(o.probeRuntimes) > 0 {
 		// Every runtime was skipped: nothing was probed, and that is no
@@ -1210,32 +1275,42 @@ const k8sNothingProbed = "no runtime could be probed: set --probe-runtimes to a 
 // own profile, says so instead.
 var errK8sProbeSealed = errors.New("the pool that took the probe runs only sealed confidential sandboxes, and the host cannot run a probe in a sealed sandbox, so verify does not test that pool's walls")
 
+// errK8sProbeConfidentialOnly is a probe the server refused because no
+// worker runs the runtime in direct mode: every one runs it only as
+// confidential sandboxes, which take only creates with confidential set
+// (models.NitroConfidentialOnly), and the probe's create is a plain one.
+// It is the fallback for confidential pools k8sProbePoolsFor could not
+// read in the workers' settings.
+var errK8sProbeConfidentialOnly = errors.New("every worker that offers firecracker-nitro runs it only as confidential sandboxes, which take only creates with confidential set, and the probe is a plain create, so verify does not test their walls")
+
 // k8sProbePools is what the workers' settings say a probe of one runtime
-// meets, by worker pool, each list sorted: pools whose workers run it only
-// as sealed confidential sandboxes, pools where a probe can run in it, and
-// pools whose settings the pod spec does not show (k8sAgentSettingRead). A
-// pool mid-change can be in two lists.
+// meets, by worker pool, each list sorted: pools whose workers run it in
+// direct mode, where the probe's plain create can land; pools whose
+// workers run it only as confidential sandboxes, sealed or open, which
+// never take a plain create; and pools whose settings the pod spec does
+// not show (k8sAgentSettingRead). A pool mid-change can be in two lists.
 type k8sProbePools struct {
-	sealed, open, unknown []string
+	direct, confidential, unknown []string
 }
 
-// sealedOnly says every worker that offers the runtime runs it only as
-// sealed confidential sandboxes: then verify skips it before it makes any
-// sandbox. A pool it cannot read, or one a probe can run in, means a probe
-// create may land where it runs, so the probe is made.
-func (pp k8sProbePools) sealedOnly() bool {
-	return len(pp.sealed) > 0 && len(pp.open) == 0 && len(pp.unknown) == 0
+// confidentialOnly says every worker that offers the runtime runs it only
+// as confidential sandboxes: then verify skips it before it makes any
+// sandbox, since the server sends the probe's plain create to none of
+// them. A pool it cannot read, or one in direct mode, means the create may
+// land where a probe runs, so the probe is made.
+func (pp k8sProbePools) confidentialOnly() bool {
+	return len(pp.confidential) > 0 && len(pp.direct) == 0 && len(pp.unknown) == 0
 }
 
 // k8sProbePoolsFor reads pp for runtime rt. Only firecracker-nitro runs
-// as a confidential guest, so any other runtime meets no sealed pool, and
-// verify probes it as it always did. A worker verify cannot tell offers
-// firecracker-nitro or not (k8sOffersNitro) counts as unknown.
+// as a confidential guest, so any other runtime meets no confidential
+// pool, and verify probes it as it always did. A worker verify cannot
+// tell offers firecracker-nitro or not (k8sOffersNitro) counts as unknown.
 func k8sProbePoolsFor(pods []k8sPod, rt string) k8sProbePools {
 	if rt != models.RuntimeFirecrackerNitro {
 		return k8sProbePools{}
 	}
-	sealed, open, unknown := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	direct, conf, unknown := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, p := range pods {
 		if p.Metadata.Labels[k8sComponent] != "worker" {
 			continue
@@ -1248,16 +1323,16 @@ func k8sProbePoolsFor(pods []k8sPod, rt string) k8sProbePools {
 		case !offers:
 			continue
 		}
-		switch isSealed, known := p.k8sSealedConfidential(); {
+		switch isConf, known := p.k8sConfidentialNitro(); {
 		case !known:
 			unknown[pool] = true
-		case isSealed:
-			sealed[pool] = true
+		case isConf:
+			conf[pool] = true
 		default:
-			open[pool] = true
+			direct[pool] = true
 		}
 	}
-	return k8sProbePools{slices.Sorted(maps.Keys(sealed)), slices.Sorted(maps.Keys(open)), slices.Sorted(maps.Keys(unknown))}
+	return k8sProbePools{slices.Sorted(maps.Keys(direct)), slices.Sorted(maps.Keys(conf)), slices.Sorted(maps.Keys(unknown))}
 }
 
 // k8sOffersNitro says whether the worker offers firecracker-nitro, by
@@ -1299,34 +1374,49 @@ func k8sPoolNames(pools []string, verb string) string {
 	return "worker pools " + strings.Join(pools, ", ") + " " + strings.TrimSuffix(verb, "s")
 }
 
-// k8sSealedPoolsSkip is the probe rule's detail for a runtime that the
-// sealed pools run, and verify skips before any create.
-func k8sSealedPoolsSkip(pools []string, rt string) string {
+// k8sConfidentialPoolsSkip is the probe rule's detail for a runtime that
+// only confidential pools run, and verify skips before any create.
+func k8sConfidentialPoolsSkip(pools []string, rt string) string {
 	whose := "this pool's"
 	if len(pools) > 1 {
 		whose = "these pools'"
 	}
-	return fmt.Sprintf("%s only sealed confidential %s sandboxes, and the host cannot run a probe in a sealed sandbox, so verify does not test %s walls from one (read from the workers' settings; no probe sandbox was made)",
+	return fmt.Sprintf("%s only confidential %s sandboxes, which take only creates with confidential set, and the probe is a plain create, so verify does not test %s walls from one (read from the workers' settings; no probe sandbox was made)",
 		k8sPoolNames(pools, "runs"), rt, whose)
 }
 
-// k8sSealedLanding is the probe rule's detail when the probe landed on a
-// sealed pool while open pools offer the runtime too: nothing was tested,
-// and the open pools' walls, which a probe could test, went untested. A
-// failure, not a skip: a run of verify again may land elsewhere.
-func k8sSealedLanding(err error, open []string, rt string) string {
+// k8sSealedLanding is the probe rule's detail when a server on an older
+// build put the probe on a sealed pool while pools in direct mode offer
+// the runtime too: nothing was tested, and the direct pools' walls, which
+// a probe could test, went untested. A failure, not a skip: a run of
+// verify again may land elsewhere.
+func k8sSealedLanding(err error, direct []string, rt string) string {
 	return fmt.Sprintf("%s; but %s %s sandboxes a probe can run in, and their walls went untested: run verify again, as each create may land on another worker",
-		err.Error(), k8sPoolNames(open, "runs"), rt)
+		err.Error(), k8sPoolNames(direct, "runs"), rt)
 }
 
-// k8sSealedConfidential reports a worker whose Firecracker VMs are all
-// sealed confidential guests, by sandboxd's own rules: the Nitro backend
-// in confidential mode (config Config.FirecrackerConfidential), whose
-// guests run SB_FIRECRACKER_NITRO_PROFILE, or without it sealed on a node
-// with the customer's KMS key (confidential.DefaultNodeProfile). known is
-// false when a setting that decides it is not in the pod spec: verify then
-// does not guess, and the probe's own answer decides.
-func (p k8sPod) k8sSealedConfidential() (sealed, known bool) {
+// k8sDirectUntested is the probe rule's detail when the server found no
+// node in direct mode (errK8sProbeConfidentialOnly) while the workers'
+// settings show pools in direct mode: those pools took no sandbox, so
+// their walls went untested. A failure: their workers may be down,
+// drained or full, which a skip would hide.
+func k8sDirectUntested(err error, direct []string, rt string) string {
+	whose := "its"
+	if len(direct) > 1 {
+		whose = "their"
+	}
+	return fmt.Sprintf("%s; but by the workers' settings %s %s in direct mode, and %s walls went untested: check that those workers are up and take sandboxes",
+		err.Error(), k8sPoolNames(direct, "runs"), rt, whose)
+}
+
+// k8sConfidentialNitro reports a worker whose Firecracker VMs are all
+// confidential guests, by sandboxd's own rule: the Nitro backend in
+// confidential mode (config Config.FirecrackerConfidential). Its profile
+// does not matter here: sealed or open, such a worker takes only creates
+// with confidential set, never the probe's plain one. known is false when
+// a setting that decides it is not in the pod spec: verify then does not
+// guess, and the probe's own answer decides.
+func (p k8sPod) k8sConfidentialNitro() (conf, known bool) {
 	if _, ok := p.k8sAgentSettingRead(runtimeoffer.EnvFirecrackerBackend); !ok {
 		return false, false
 	}
@@ -1334,24 +1424,22 @@ func (p k8sPod) k8sSealedConfidential() (sealed, known bool) {
 		return false, true
 	}
 	mode, ok := p.k8sAgentSettingRead(runtimeoffer.EnvNitroMode)
-	switch {
-	case !ok:
-		return false, false
-	case !strings.EqualFold(strings.TrimSpace(mode), runtimeoffer.NitroModeConfidential):
-		return false, true
-	}
-	profile, ok := p.k8sAgentSettingRead(confidential.EnvNitroProfile)
 	if !ok {
 		return false, false
 	}
-	if profile = strings.ToLower(strings.TrimSpace(profile)); profile == "" {
-		kms, ok := p.k8sAgentSettingRead(confidential.EnvKMSKeyARN)
-		if !ok {
-			return false, false
-		}
-		profile = confidential.DefaultNodeProfile(kms)
+	return strings.EqualFold(strings.TrimSpace(mode), runtimeoffer.NitroModeConfidential), true
+}
+
+// k8sConfidentialOnlyRefusal is the probe's create error when the server
+// sent it to no worker because none runs the runtime in direct mode
+// (models.NitroDirectUnavailableError: placement_unsatisfiable, with the
+// phrase models.NitroConfidentialOnly): errK8sProbeConfidentialOnly. Any
+// other error is nil, and the caller reads it on.
+func k8sConfidentialOnlyRefusal(err error) error {
+	if e := agenttools.Classify(err); e == nil || e.Code != models.ErrorCodePlacementUnsatisfiable || !strings.Contains(e.Message, models.NitroConfidentialOnly) {
+		return nil
 	}
-	return profile == confidential.ProfileSealed, true
+	return fmt.Errorf("%w (the server refused the create: %s)", errK8sProbeConfidentialOnly, models.ErrorCodePlacementUnsatisfiable)
 }
 
 // k8sProbeMoot says why a probe of runtime rt that failed with err proves
@@ -1369,7 +1457,7 @@ func k8sProbeMoot(rt string, err error) string {
 		return ""
 	case strings.Contains(err.Error(), `policy rule "runtimes"`):
 		return "the create policy allows no " + rt + " sandbox: " + err.Error()
-	case errors.Is(err, errK8sProbeSealed):
+	case errors.Is(err, errK8sProbeSealed), errors.Is(err, errK8sProbeConfidentialOnly):
 		return err.Error()
 	}
 	return ""
@@ -1419,9 +1507,88 @@ func cosignFailure(err error, out []byte) error {
 	return fmt.Errorf("%v: %s", err, last)
 }
 
+// k8sCleanupBound is how long a probe sandbox's create may still run after
+// Ctrl-C, and how long its delete may take. A var so tests can shorten it.
+var k8sCleanupBound = 2 * time.Minute
+
+// k8sLetFinish is ctx for a probe sandbox's create. Ctrl-C (ctx's end)
+// does not cut the create short at once, only k8sCleanupBound later: a
+// create cut short may still make the sandbox on the server, and verify
+// would then never learn its ID, nor delete it.
+func k8sLetFinish(ctx context.Context) (context.Context, context.CancelFunc) {
+	c, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	bound := k8sCleanupBound
+	stop := context.AfterFunc(ctx, func() { time.AfterFunc(bound, cancel) })
+	return c, func() { stop(); cancel() }
+}
+
+// k8sHoldFor is the real k8sEnv.hold: a create through the API the CLI is
+// logged in to, with the same name and tags as any CLI create.
+func k8sHoldFor(a *app, c *commonFlags) func(ctx context.Context, image, runtime, zone string) (*k8sHeld, error) {
+	return func(ctx context.Context, image, runtime, zone string) (*k8sHeld, error) {
+		// Nothing new is made once Ctrl-C has stopped the run.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		tools, err := a.tools(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		spec := agenttools.CreateSpec{Image: image, Runtime: runtime}
+		if zone != "" {
+			spec.Placement = &models.PlacementRule{Zone: zone}
+		}
+		createCtx, done := k8sLetFinish(ctx)
+		res, err := tools.GetOrCreate(createCtx, spec)
+		done()
+		if err != nil {
+			if moot := k8sConfidentialOnlyRefusal(err); moot != nil {
+				return nil, moot
+			}
+			return nil, k8sSealedRefusal(ctx, tools.Client(), err)
+		}
+		sb := res.Sandbox
+		var once sync.Once
+		h := &k8sHeld{pod: sb.ContainerID}
+		h.release = func() {
+			once.Do(func() {
+				dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), k8sCleanupBound)
+				defer cancel()
+				if err := tools.Client().Destroy(dctx, sb.ID); err != nil {
+					a.note("aerolvm: warning: the probe sandbox %s was not deleted: %v; delete it with: aerolvm destroy %s", sb.ID, err, sb.ID)
+				}
+			})
+		}
+		h.run = func(ctx context.Context, command string) (string, error) {
+			out, err := tools.Exec(ctx, sb, agenttools.ExecRequest{Command: command})
+			if err != nil {
+				return "", err
+			}
+			return out.Stdout, nil
+		}
+		switch {
+		case ctx.Err() != nil:
+			// Ctrl-C came while the create ran.
+			h.release()
+			return nil, ctx.Err()
+		case k8sSealed(sb):
+			// A current server never puts this plain create on a
+			// confidential node. An older one may: only a --probe-image
+			// named by its digest gets here there, as its driver refuses
+			// any other image (internal/runtime/firecracker
+			// checkConfidentialCreate).
+			h.release()
+			return nil, errK8sProbeSealed
+		}
+		return h, nil
+	}
+}
+
 // k8sEnvFor builds the real environment; tests replace it.
 var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
+	hold := k8sHoldFor(a, c)
 	return k8sEnv{
+		hold: hold,
 		kubectl: func(ctx context.Context, args ...string) ([]byte, error) {
 			if kubeContext != "" {
 				args = append([]string{"--context", kubeContext}, args...)
@@ -1443,28 +1610,31 @@ var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 			return nil
 		},
 		probe: func(ctx context.Context, image, runtime, command string) (string, error) {
+			h, err := hold(ctx, image, runtime, "")
+			if err != nil {
+				return "", err
+			}
+			defer h.release()
+			return h.run(ctx, command)
+		},
+		cosignDigest: func(ctx context.Context, image string) (string, error) {
+			cmd := exec.CommandContext(ctx, "cosign", "verify", image,
+				"--certificate-identity-regexp", k8sSignerIdentity,
+				"--certificate-oidc-issuer", k8sSignerIssuer,
+				"--output", "json")
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err != nil {
+				return "", cosignFailure(err, stderr.Bytes())
+			}
+			return k8sCosignDigest(stdout.Bytes())
+		},
+		sealedProbe: func(ctx context.Context, spec k8sSealedSpec) (k8sSealedRun, error) {
 			tools, err := a.tools(ctx, c)
 			if err != nil {
-				return "", err
+				return k8sSealedRun{}, err
 			}
-			res, err := tools.GetOrCreate(ctx, agenttools.CreateSpec{Image: image, Runtime: runtime})
-			if err != nil {
-				return "", k8sSealedRefusal(ctx, tools.Client(), err)
-			}
-			defer func() { _ = tools.Client().Destroy(context.WithoutCancel(ctx), res.Sandbox.ID) }()
-			// Only a --probe-image named by its digest gets here on a
-			// confidential node: its driver refuses any other image
-			// (internal/runtime/firecracker checkConfidentialCreate), so
-			// with the default alpine:3.20 the create fails, and the rule
-			// with it, unless the workers' settings showed the pool sealed.
-			if k8sSealed(res.Sandbox) {
-				return "", errK8sProbeSealed
-			}
-			out, err := tools.Exec(ctx, res.Sandbox, agenttools.ExecRequest{Command: command})
-			if err != nil {
-				return "", err
-			}
-			return out.Stdout, nil
+			return k8sRunSealedProbe(ctx, tools.Client(), spec, a.note)
 		},
 		// The aws CLI reads the caller's own credentials (environment,
 		// profile, SSO) as it always does; verify neither asks for nor keeps
@@ -1502,12 +1672,21 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&o.probeImage, "probe-image", "alpine:3.20", "")
 	fs.StringVar(&runtimes, "probe-runtimes", "", "")
 	fs.BoolVar(&o.skipSignatures, "skip-signatures", false, "")
+	fs.BoolVar(&o.sealedProbe, "sealed-probe", false, "")
+	fs.StringVar(&o.sealedProbeImage, "sealed-probe-image", "", "")
+	fs.StringVar(&o.sealedProbeControl, "sealed-probe-control", "", "")
+	fs.StringVar(&o.sealedProbeRoleTag, "role-tag", "", "")
+	fs.StringVar(&o.sealedProbeRoleARN, "aws-role-arn", "", "")
+	fs.StringVar(&o.sealedProbeRegistryAuthFile, "sealed-probe-registry-auth-file", "", "")
 	pos, _, err := parseArgs(fs, args[1:])
 	if err != nil {
 		return a.flagError(c, "k8s", err)
 	}
 	if len(pos) > 0 {
 		return a.usageError(c, "k8s", "unexpected argument %q", pos[0])
+	}
+	if msg := k8sSealedFlagsError(o); msg != "" {
+		return a.usageError(c, "k8s", "%s", msg)
 	}
 	o.probeRuntimesSet = runtimes != ""
 	if !o.probeRuntimesSet {
@@ -1518,7 +1697,17 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 			o.probeRuntimes = append(o.probeRuntimes, rt)
 		}
 	}
+	// Ctrl-C stops the run through ctx, so each probe sandbox's deferred
+	// delete still runs; the default signal action would end the process
+	// with the sandboxes still there.
+	ctx, received, stop := a.notifySignals(ctx)
+	defer stop()
 	checks := k8sVerify(ctx, k8sEnvFor(a, c, kubeContext), o)
+	if sig := received(); sig != nil {
+		// The checks after it ran on a stopped context: none is a result.
+		a.note("aerolvm: k8s verify stopped (%v) before it finished; its probe sandboxes were deleted, unless a warning above names one", sig)
+		return signalExit(sig)
+	}
 	failed := 0
 	for _, ch := range checks {
 		switch ch.Result {
@@ -1552,6 +1741,10 @@ Usage: aerolvm k8s verify [--namespace aerolvm] [--worker-namespace <ns>]
                           [--release aerolvm] [--cluster <name>]
                           [--kube-context <name>] [--skip-signatures]
                           [--probe-image alpine:3.20] [--probe-runtimes docker,gvisor]
+                          [--sealed-probe [--sealed-probe-image <image>]
+                           [--role-tag <tag> --aws-role-arn <arn>]
+                           [--sealed-probe-control <host:port>]
+                           [--sealed-probe-registry-auth-file <file>]]
                           [--json]
 
 Checks, and exits 1 if any fails:
@@ -1595,9 +1788,12 @@ the worker egress policy it checks:
   - in cluster mode, a probe sandbox reaches its own worker's gateway, and
     no other worker's gateway answers it on any port. A connection or a
     DNS reply fails; only a timed-out try passes. A try refused at once is
-    "not proven" (a skip), as the network may reject rather than drop. So
-    is the rule unless another worker runs a sandbox pod, before and after
-    the probe;
+    "not proven" (a skip), as the network may reject rather than drop. It
+    needs another worker that runs a sandbox pod before and after the
+    probe: when none does, a second probe sandbox is made on another
+    worker (in another zone, when the workers span zones) and held
+    through the probe. When it cannot be made (no room, a quota), the
+    rule is "not proven" too;
   - each RuntimeClass the workers name exists, and an admission policy
     refuses a sandbox pod that names none.
 The probe then uses the runtimes the install offers, unless
@@ -1611,7 +1807,8 @@ name, the release name by default.
 It reads the cluster with your kubectl, and creates the probe sandboxes
 through the AerolVM API you are logged in to (aerolvm login, or SB_API_URL
 and SB_PAT_TOKEN, for example through kubectl port-forward). The probe
-sandboxes are deleted afterwards. It reads the IMDS settings with your aws
+sandboxes are deleted afterwards, also when Ctrl-C stops the run (it then
+exits 130). It reads the IMDS settings with your aws
 CLI and your own AWS credentials (AWS_PROFILE and the rest work as usual);
 it never stores them. It needs ec2:DescribeInstances.
 
@@ -1627,4 +1824,37 @@ The other runtimes are still probed. If no runtime could be probed, the
 run fails. If the probe lands on a sealed pool while the workers'
 settings show another pool it could run in, the rule fails: run verify
 again.
+
+--sealed-probe tests a sealed pool's walls from inside a sealed sandbox
+instead. The probe is that sandbox's own program: the release's
+aerolvm-netprobe image, named by the digest cosign checks (by default
+next to the workers' own image, at the install's release). The guest
+measures the probe's command. The probe tries the same addresses, the
+guest's own gateway and the cloud metadata addresses, and answers through
+the toolbox port proxy with an attestation document from the guest's
+Nitro Security Module, which verify checks itself (a document with a
+public key is the agent's, not the probe's, and fails). A connection or a
+DNS reply fails; each kind of target passes only when every try at it
+timed out, and only while the control target (--sealed-probe-control; by
+default STS in the KMS key's region) answered. Behind the egress gateway,
+which answers DNS and TCP 80 and 443 for every address, the probe takes
+one more step on a port where 192.0.2.1 (an address no host uses) answers
+too: the gateway's own refusal, byte for byte, counts as closed; a web or
+TLS answer the gateway never gives itself fails; anything else is "not
+proven". A refusal at once is "not proven", and so is a
+guest that gives no document. On a pool with a KMS key the sandbox needs an AWS role:
+--role-tag and --aws-role-arn name the role your key policy names, and a
+role tag your token may use. For a probe image in a private registry,
+--sealed-probe-registry-auth-file names a file with the registry's
+credential, {"server": ..., "username": ..., "password": ...}, that only
+you can read (mode 600): the worker pulls the image with it. The sandbox
+is deleted afterwards, and on Ctrl-C; it also deletes itself within 20
+minutes. The probe is published
+from the same release as the CLI, and verify checks the guest against the
+measured guest of its own release, so use the aerolvm CLI of the
+install's own release: another release's guest is "not proven". A
+release build of the CLI also checks the guest's agent against its own
+release's toolboxd, and another agent is "not proven" too. A pass says
+the wall held for that guest at that time, seen from inside; the worker
+enforces the wall, so a pass does not prove the worker honest.
 `

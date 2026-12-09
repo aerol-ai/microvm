@@ -12,6 +12,33 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## A plain create's env can set toolboxd's own SB_ and AEROLVM_ names (Docker, containerd)
+
+- **What:** on Docker and containerd, the create's `env` is added to the
+  container's env after the driver's own names (`pkg/docker/client.go`
+  `Create`, the `req.Env` loop; `internal/runtime/containerd/lifecycle.go`
+  `buildEnv`, the same loop). toolboxd is the container's first process, so it reads
+  them as its own settings. The driver's names come first and win, but a
+  name the driver does not set gets through: `SB_TOOLBOX_PROFILE` (the
+  confidential profile), `AEROLVM_IDENTITY_TOKEN_FILE`, and any other `SB_`
+  or `AEROLVM_` setting toolboxd reads.
+- **Why it is safe today:** each name only changes the tenant's own
+  sandbox. With `SB_TOOLBOX_PROFILE=sealed` and both identity token file
+  names set, toolboxd holds the program for a first token that never comes
+  and starts it after `firstTokenWait` (cmd/toolboxd `first_token.go`,
+  `holdsForFirstToken`); a sealed profile also refuses the host's own
+  commands to that sandbox. A confidential guest is not affected: its
+  measured init drops every image `SB_` and `AEROLVM_` name
+  (cmd/aerolvm-guest-init `reservedEnv`), and the host sends it no `env`.
+- **Where to start:** refuse `SB_` and `AEROLVM_` names in a plain create's
+  `env` with a 400 in create validation (`pkg/models`
+  `CreateSandboxRequest` validation), as the confidential init already
+  does, and check which names an existing caller (an SDK, a facade) sends
+  on purpose before turning it on.
+- **Found:** review of #1712 (the first-token wait).
+
+---
+
 ## reap.sh cannot see EKS Auto Mode's machines (integration harness, EKS)
 
 - **What:** `integration-tests/k8s/reap.sh` (the TTL reaper) finds
@@ -201,6 +228,34 @@ cluster-join-token and cluster-rollout-join. UC-674 now skips its list checks on
 a cluster. Fix: page the list across owners the way the sandbox list does
 (`internal/clusterlist`), or list from the Raft artifact catalogue, then drop
 the skip.
+
+## A failover recreate or a gVisor move can bring back a port unexposed during its replay (cluster)
+
+- **What:** an unexpose that lands while a failover recreate, or a gVisor
+  move's rebuild, replays the sandbox's ports can come back. Both replay
+  from one read of the placement (`replayClusterExposedPorts`; the gVisor
+  rebuild through `RecreateSandboxReport` with `MoveRecreate.Ports`), so a
+  port removed after that read is exposed again, and recorded again in the
+  placement.
+- **Why:** a moved Firecracker sandbox's replay closed this window: it
+  looks each port up again under the port's lock and exposes it in the same
+  locked step (`replayExposedPorts` with a `portRecord`), and
+  `UnexposePort` removes the placement's record under that lock. The two
+  paths here were left out on purpose. The same lookup costs one leader
+  read per exposed port on every failover recreate and every gVisor move,
+  and a failover is when the leader is busiest; a read that fails would
+  fail the recreate the owner watcher then retries.
+- **Window:** from the replay's read to that port's expose: the replay's own
+  milliseconds, per port. The user sees a 204, then the port back.
+- **Fix ideas:** pass the same `portRecord` lookup from the recreate paths,
+  reading the local FSM (`PlacementOf`) instead of the leader when the
+  node's FSM is known to be current, so a failover pays no leader read; or
+  batch the lookups into one read under all the ports' locks, taken in port
+  order.
+- **Where to start:** `replayClusterExposedPorts` and `replayExposedPorts`
+  in `internal/service/service.go`; `replayMovedPorts` in
+  `internal/service/snapshot_move.go` (the pattern); `startCheckpointMoved`
+  in the same file.
 
 ## Destroy events WARN about an already-deleted placement (cluster)
 
@@ -564,6 +619,67 @@ the skip.
   host. Integration UC-204 (`single-node-fc`) covers the hostname path.
 - **Start:** any FC bench host, or `make integration-single-fc` with UC-204.
   Operator-run (metal).
+
+## The FUSE test can leave a test process that never exits (tests, WASM, CI)
+
+- **What:** `TestFuseFileFromWorkerHoldsNoSandboxdThread`
+  (`pkg/wasm/worker/fence_r4_e2e_linux_test.go`, with `stalledFuse`) makes
+  the test process its own FUSE server. A thread that waits on that server
+  in the kernel keeps the process's open files, `/dev/fuse` among them,
+  so if the process has to die then, the request is never ended. The
+  process stays in D state for good, and SIGKILL does not end it. Only
+  writing 1 to its connection's `/sys/fs/fuse/connections/<n>/abort` frees
+  it. Two ways in:
+  1. **Found and fixed (the CI hang).** The test opened the FUSE file with
+     `os.Open`, which adds a file to the netpoller. On a FUSE file,
+     epoll_ctl asks the server (FUSE_POLL) and waits, and the Go runtime
+     makes that call as a thread it still counts as running. A GC
+     stop-the-world that starts in that moment waits for the opener, while
+     the server needs the world to restart to answer. Nothing runs again,
+     the `-timeout` alarm included. The log of the hung run (`go-tests
+     (rest)` in run 48297217204, on #1718) shows exactly that:
+     - this test was the last one started (12:17:26) and never ended;
+     - no `-timeout` panic printed;
+     - go test's SIGQUIT at 11 minutes dumped a GC worker "stopping the
+       world, 10 minutes", the test goroutine `[running]` with no stack,
+       and the server goroutine runnable at the return of its read;
+     - there were no listener or proxy goroutines, so the test was still
+       opening the file;
+     - the process did not exit after the SIGQUIT, and the step ran until
+       it was cancelled at 13:50.
+
+     The same dump, and the same D state through SIGKILL, reproduce on a
+     5.10 kernel. The test now opens the file with `unix.Open` and
+     `os.NewFile`, which adds nothing to the netpoller. It fails if any
+     POLL reaches the server.
+  2. **Still open.** From the reaper's close of the FUSE file until
+     `abort()`, a thread waits on a FLUSH the server never answers, by
+     design. If the process has to die in that window (a panic elsewhere,
+     an OOM kill), it stays in D state the same way. Shown on a 5.10
+     kernel. Not seen in CI.
+- **Why:** go test's own timeout and kill can't end such a process, so the
+  root CI step "Confined WASM worker as root (advisory)" would hang until a
+  timeout from outside ends it. The step now has `timeout-minutes: 5` and
+  `-timeout 2m`, which bound such a hang. They do not remove it.
+- **Fix sketch (for 2):** make the connection end when the test process
+  dies. Run the stalled server in a helper process (the test binary started
+  again in a helper mode) that holds `/dev/fuse` and dies with the test
+  (`Pdeathsig`, set from a goroutine locked to a thread that never waits
+  on the mount). Its descriptor then closes and aborts the connection. Or
+  have that helper write the connection's fusectl `abort` file when it gets
+  its parent-death signal.
+- **Start:** reproduce as root in a privileged Linux box. In a test, mount
+  with `stalledFuse`, close a file on the mount from a goroutine, wait for
+  the FLUSH count, then sleep past `-test.timeout`. The process stays in D
+  state (`/proc/<pid>/stat`). Mount fusectl, find the connection by the
+  mount's minor device number in `/proc/<pid>/mountinfo`, and write 1 to
+  its `abort` file to free it. Abort only that connection: a host can have
+  others (Docker Desktop does). If that step hangs again, read its log:
+  go test's SIGQUIT dump (at 3 minutes with `-timeout 2m`) names the
+  running test, even when a stop-the-world keeps the `-timeout` panic
+  from printing.
+- **Effort:** human S / CC S. **Priority:** P3 (advisory CI step; the step
+  timeout bounds it).
 
 ## Shard the WASM resident net-host mutex (performance, P3)
 
@@ -1084,46 +1200,28 @@ the skip.
 
 ---
 
-## Publish the next identity key before it signs (cloud identity, cluster)
+## A node cut off from the servers serves an old JWKS for up to 30 minutes (cloud identity, cluster)
 
-- **What:** every change of the cloud identity signing key makes a key
-  that signs at once: a rotation (`POST /v1/identity/keys/rotate`,
-  `Service.RotateIdentityKey`), the switch to server signing at cluster
-  version 22 (`Service.UpkeepServerIdentityKeys`), and a lost server
-  seed. All three go through `cloudidentity.KeySet.Rotate`. The issuer
-  documents are served with `max-age=300` (`pkg/api/cloud_identity.go`),
-  and every node but the one that rotated serves the JWKS from the key
-  set it read last, re-read every 30 s (`identitySignerTTL` in
-  `internal/service/identity.go`). So a cloud or proxy can hold a JWKS
-  without the new key for up to about 330 s (30 s + 300 s) after the
-  change. A copy of the documents the operator hosts (S3, a CDN) lacks
-  it until someone copies it again. Tokens the new key signs in that gap
-  fail at the cloud (AWS STS: HTTP 400), and a confidential KMS guest
-  cannot boot.
-- **Why it waits:** for a live issuer the gap is about six minutes at
-  most.
-  The docs (`sandbox-cloud-identity.mdx`, "If you host the issuer
-  documents yourself") list every event that changes the key and tell
-  self-hosters to copy the JWKS after each one and on a schedule.
-- **Fix sketch:** add the next key to the set as published but not yet
-  signing, and let it take over only after a lead time: at least the
-  re-read plus the cache (about 330 s), or longer to give scheduled
-  copies time. The JWKS lists it from the start, so caches and copies
-  have it before any token names it. A rotation then makes the pending
-  key active and adds the next pending one.
-- **Caveat:** in a cluster the key set lives in the Raft FSM
-  (`opPutIdentityKeys`, `internal/cluster/fsm_identity.go`), and its apply
-  runs `KeySet.Validate`, which wants exactly one active key, where
-  active means `RetiredUnixNano == 0`. An older member would read a
-  pending key as a second active key and refuse the write, or sign with
-  it. So the new state needs an FSM change behind a new cluster version
-  gate, like `serverSigningFSMOpsVersion`, and the leader must not write a
-  pending key until every member runs a build that knows it.
-- **Where to start:** `internal/cloudidentity/keys.go` (`KeyRecord`,
-  `KeySet.Rotate`, `Validate`, `Published`), `internal/service/identity.go`
-  (`RotateIdentityKey`), `internal/service/identity_server_signing.go`
-  (`UpkeepServerIdentityKeys`), `internal/cluster/fsm_identity.go`.
-- **Effort:** human M / CC M. **Priority:** P3.
+- **What:** a node keeps the key set it read last for up to 30 minutes
+  when it cannot read a new one (`identitySignerMaxStale` in
+  `internal/service/identity.go`), and serves the JWKS from it. That is
+  longer than the next key's lead time (15 minutes by default,
+  `SB_IDENTITY_KEY_LEAD`). If a rotation makes the next key sign while a
+  node is cut off, and a cloud reads the JWKS from that node, the cloud
+  can get a list without a key added since the node's last read. Tokens
+  that key signs then fail at the cloud for up to the cache time.
+- **Why it waits:** it needs a node cut off from every server long enough
+  for a next key to be added and then made active, and a cloud whose
+  JWKS fetch reaches that node (behind the same load balancer as the
+  others). The next key closed the common gap; this one was there before.
+- **Fix ideas:** the JWKS route answers 503 once its set is older than the
+  lead time minus 330 s (the 30 s re-read plus the 300 s cache), so a
+  cloud or proxy tries another node, and token signing keeps its own
+  30-minute window. Or cap `identitySignerMaxStale` for the JWKS at that
+  age only.
+- **Where to start:** `Service.IdentityJWKS` and `currentIdentityKeys` in
+  `internal/service/identity.go`; the route in `pkg/api/cloud_identity.go`.
+- **Effort:** human S / CC S. **Priority:** P3.
 
 ---
 
@@ -1152,133 +1250,288 @@ the skip.
 
 ---
 
-## `aerolvm k8s verify` cannot probe a sealed confidential pool's own network wall (CLI, confidential)
+## `aerolvm k8s verify` cannot probe a sealed confidential pool's own network wall — BUILT behind `--sealed-probe` (opt-in); live PASS pending (CLI, confidential)
 
-- **What:** verify's network probe runs a command in a test sandbox, and a
-  sealed confidential sandbox refuses exec. Since #1671 verify skips the
-  probe on a pool that runs only sealed `firecracker-nitro` sandboxes
-  (`k8sSealedPoolsSkip` in `cmd/aerolvm/k8s.go`), and checks that pool's
-  setup and the gVisor wall only. So nothing on a live install shows that
-  a sealed guest cannot reach the worker, another pod or the Kubernetes
-  API. The M2-on-EKS kit's `verify-conf` has the same gap
-  (`integration-tests/k8s/m2-eks/README.md`).
-- **Why:** it is a missing proof, not a known hole: the guest sits behind
-  the same TAP firewall as a direct-mode Nitro guest, which verify does
-  probe (`verify-nitro` passed in run m2e-1208a).
-- **Fix ideas:** a measured probe program in the guest that serves its
-  result on a port, read through the toolbox port proxy, which a sealed
-  sandbox still serves (with a few other routes: `sealedRoute` in
-  `cmd/toolboxd/confidential.go`); it needs the sandbox's own AWS role. Or
-  an out-of-band probe program the operator runs.
-- **Where to start:** `k8sSealedPoolsSkip` and `k8sSealedLanding` in
-  `cmd/aerolvm/k8s.go`; `conf_proof` in
-  `integration-tests/k8s/m2-eks/proof.sh`.
+- **What was missing:** verify's network probe runs a command in a test
+  sandbox, and a sealed confidential sandbox refuses exec. Since #1671
+  verify skips the probe on a pool that runs only sealed
+  `firecracker-nitro` sandboxes. Now a confidential node takes only
+  creates with `confidential`, and the probe is a plain create, so verify
+  skips every confidential pool, open ones too (`k8sConfidentialPoolsSkip`
+  in `cmd/aerolvm/k8s.go`). So nothing on a live install showed that a
+  confidential guest cannot reach the worker, another pod or the
+  Kubernetes API.
+- **Built:** the probe program `cmd/aerolvm-netprobe` and its wire
+  package `internal/netprobe`; the release's `aerolvm-netprobe` image;
+  `--sealed-probe` in `cmd/aerolvm/k8s_sealedprobe.go`. verify makes a
+  sealed sandbox whose own program is the probe, reads its one run through
+  the toolbox port proxy, and checks the guest's attestation document
+  itself before it grades the tries. It tests sealed pools only
+  (`k8sSealedPoolsFor`): a node runs one profile, so a sealed create
+  never lands on an open pool.
+- **Left:** a live PASS needs the Firecracker allowed-ports push (#1704)
+  and the M2-on-EKS kit's `conf-wall` item. Then decide whether
+  `--sealed-probe` should be on by default for sealed pools. An open
+  confidential pool still has no probe, in verify or in the kit's
+  `verify-conf` (`integration-tests/k8s/m2-eks/README.md`). It is a
+  missing proof, not a known hole: the guest sits behind the same TAP
+  firewall as a direct-mode Nitro guest, which verify does probe
+  (`verify-nitro` passed in run m2e-1208a). An open pool needs only a
+  probe create with `confidential: {profile: "open"}` and an image named
+  by its digest.
+- **Where to start:** `k8sSealedProbe` and `k8sRunSealedProbe` in
+  `cmd/aerolvm/k8s_sealedprobe.go`; for an open pool,
+  `k8sConfidentialPoolsSkip` in `cmd/aerolvm/k8s.go`.
+
+---
+
+## No probe tries the Kubernetes node's own kubelet port (CLI, Kubernetes)
+
+- **What:** verify's probes try each AerolVM pod's address and ports, the
+  sandbox bridge's or the guest's own gateway, cluster DNS pods, the
+  Kubernetes API and (the sealed probe) cloud metadata. None tries the
+  worker's Kubernetes node itself (`status.hostIP`) at kubelet's port,
+  10250. A sandbox that reaches it could ask the kubelet about the node's
+  pods.
+- **Why:** it is a missing proof. The worker pod does not use the host
+  network, so the node's address is another hop. But a network plugin can
+  let a pod reach its own node in ways a NetworkPolicy does not show.
+- **Fix ideas:** add `<hostIP>:10250` for each worker pod's node to the
+  shared target list (`k8sProbePorts` and `k8sSealedTargets` in
+  `cmd/aerolvm/`), so every probe tries it. Owner decision (9 Dec 2026):
+  its own PR, after a live check, because it could turn a pass into a
+  fail on an install whose nodes answer it.
+- **Where to start:** `k8sProbe` in `cmd/aerolvm/k8s.go`; one live run of
+  the `kvm` or `nitro` phase of `integration-tests/k8s/m2-eks/` to see what
+  the nodes answer.
+- **Effort:** human S / CC S, plus one live run. **Priority:** P2.
+
+---
+
+
+## More places still show a tenant a node's name (API, cluster)
+
+- **What:** the owner's rule is that tenants never see node names.
+  #1723 hid them from the leader's refusals, from the two refusals of a
+  node-bound create and from the js-bundle "worker is unavailable" answer.
+  These still show one, all on tenant-facing routes:
+  - **Refusal texts:**
+    - a v1 create whose placement commit fails answers 503 with
+      `FormatPromoteError` (`pkg/api/v1/cluster_handler.go`), which sends
+      the whole error. A reservation conflict there reads
+      `... <sandbox> already placed by <node>` (the opPlace check in
+      `placementFSM.Apply`, `internal/cluster/fsm.go`);
+    - Runloop's snapshot routing (`pkg/api/runloop/cluster_forward.go`):
+      "the node holding this snapshot (<id>) has left the cluster" (the
+      Runloop twin of the artifact refusal) and "cluster: node <id> is
+      unavailable";
+    - a cluster image build that fails (`pkg/api/v1/build.go`): "cluster
+      image build failed on <node>: ..." (two places);
+    - a create with `custom_domains` whose image is held by one node
+      (`pkg/api/clustercreate/clustercreate.go`): "custom_domains: this
+      create's image is held by node <id> ...", a 400 on all four create
+      surfaces;
+    - an isolate create on the wrong worker
+      (`internal/service/isolate.go`): "isolate bundle is bound to worker
+      \"<id>\"", through Classify's default 400.
+  - **List and audit coverage:**
+    - the `X-Cluster-List-Answered` and `X-Cluster-List-Missing` headers
+      on `GET /v1/sandboxes`, the Runloop devbox list and the Daytona list
+      (`pkg/api/clusterlist/list.go`, `pkg/api/v1/cluster_handler.go`):
+      every tenant list call in cluster mode shows node ids;
+    - `coverage.answered`, `missing` and `removed` on
+      `GET /v1/sandboxes/{id}/audit` (`internal/service/secret_audit_query.go`,
+      `pkg/api/v1/audit_handler.go`), which viewer and runner roles can
+      read.
+  - **Ids a tenant holds** carry the node id in plain base32
+    (`EncodeNodeAffinity` in `pkg/models/types.go`), which anyone can
+    decode: node-bound build tags (`aerolvm-build/node-<encoded>/...`),
+    js-bundle module_refs (`JSBundleRefForNode` in `pkg/models/types.go`),
+    and Runloop snapshot ids (`snapshotNodeSegment` in
+    `pkg/api/runloop/snapshots.go`).
+- **Why:** a tenant can learn the operator's node names from any of them.
+- **Fix ideas:** refusal texts: a reason with no node, and a log line on
+  the server with it. List and audit coverage: callers with host or
+  operator capability keep the real ids; every other caller gets a stable
+  masked id in the same field and header, using the C16 cell-id obscuring
+  approach (Phase 6), with counts unchanged; check first that no SDK, CLI
+  or facade parses these as real node ids. Ids: one masked encoding the
+  cluster can map back to the node, shared by all three, accepting old ids
+  during an upgrade.
+- **Where to start:** `FormatPromoteError` in
+  `pkg/api/clustercreate/overlap.go`; `pkg/api/runloop/cluster_forward.go`;
+  `pkg/api/v1/build.go`; `pkg/api/clustercreate/clustercreate.go` (search
+  `custom_domains: this create's image is held by node`);
+  `internal/service/isolate.go` (search `isolate bundle is bound to
+  worker`); `pkg/api/clusterlist/list.go` (`HeaderAnswered`,
+  `HeaderMissing`); `SecretAuditCoverage` in
+  `internal/service/secret_audit_query.go`; `EncodeNodeAffinity`,
+  `DecodeNodeAffinity` and `JSBundleRefForNode` in `pkg/models/types.go`;
+  `BuiltImagePlacementNode` in `pkg/docker`; `snapshotNodeSegment` and
+  `splitSnapshotID` in `pkg/api/runloop/snapshots.go`.
+- **Effort:** human M (texts and coverage) + M (ids) / CC M + M.
+  **Priority:** P2.
+
+---
+
+## A sandbox that never moves loses its audit records with its node (audit)
+
+- **What:** a move now carries a sandbox's evidence records (attestation,
+  token release, secret opens; `IsCarriedKind` in
+  `pkg/auditlog/handoff.go`) to its next worker. A sandbox that does not
+  move keeps them only on its node. That covers a sandbox a decommission
+  stops and orphans at its deadline (a confidential one without KMS, or
+  any that cannot move), and a sandbox deleted before its node goes, whose
+  post-delete history the read still serves until retention. When the
+  cluster deletes that node and no audit export shipped its records, they
+  are gone.
+- **Why:** the same proof gap the move closed: a tenant who must show what
+  ran with its secrets depends on the operator having an off-node export.
+- **Fix ideas:** at a decommission, hand those sandboxes' records to a
+  keeper node with the same `audit_handoff` / `audit_import` frame a move
+  uses (`handOffAudit`, `importMoveAudit` in
+  `internal/service/audit_move_carry.go`), and add the keeper to the
+  sandbox's `AuditNodeIDs` or post-delete `AuditACL`.
 - **Effort:** human M / CC M. **Priority:** P3.
 
 ---
 
-## A plain `firecracker-nitro` create can land on a node that will not run its command (Nitro, placement)
+## Peer-call errors keep the peer's URL; strip it in one place (API, cluster)
 
-- **What:** a `firecracker-nitro` create with no `confidential` field can
-  go to any Nitro node. On a direct-mode node the guest runs no command,
-  so a create with `container_command` gets 201 and the command never
-  runs (`runsGuestCommand` is false on Nitro). On a confidential node the
-  driver checks the command as a confidential guest's and refuses one it
-  cannot take, such as a long one, with 400. The caller cannot tell ahead
-  of time which it gets. Found in review of #1673.
-- **Why:** the direct-mode case fails silently: the caller thinks its
-  program runs. It is older than #1673.
-- **Fix ideas:** refuse `container_command` on a direct-mode Nitro create
-  with 400 on the router and the node, or run it; and decide whether a
-  create with no `confidential` field may land on a confidential node at
-  all.
-- **Where to start:** `runsGuestCommand` in
-  `internal/runtime/firecracker/guest_command.go`;
-  `ValidateFirecrackerCommand` in `pkg/models/container_command.go`;
-  `confidentialFits` in `internal/cluster/placement.go`.
+- **What:** net/http's `*url.Error` puts the request's URL, a peer's
+  internal address, in the text, and several peer calls in
+  `internal/cluster` wrap it as is. #1735 dropped it on the paths it
+  covers: the leader forward's TLS and deadline errors, the agent's TLS
+  errors, and fixed words for any transport error in the reserve answer
+  (`clustercreate.Prepare`, every surface) and the v1 promote answer
+  (`writePromoteError`). Legs it left:
+  - The v1 seal step: a v1 create whose seal reads placements
+    (`AuthoritativePlacementsByIDs` in `internal/cluster/client.go`
+    wraps the raw transport error) answers a 500 with `FormatSealError`
+    (`pkg/api/v1/cluster_handler.go`), which sends the whole error.
+  - The facade promote and seal steps on a worker or ingress node:
+    Daytona, E2B and Runloop answer `clustercreate.CreateOnSelectedNode`
+    errors through `Classify` (for example `writeStoreAwareError` in
+    `pkg/api/e2b/errors.go`). `Agent.RecordPlacement` and the agent's
+    pre-seal read (`Agent.AuthoritativePlacementsByIDs`) return the raw
+    transport error for a reset, a dial or a deadline, so the answer is a
+    400 with `Post "https://10.0.3.17:7443/internal/apply": connection
+    reset by peer`, and a 400 tells SDKs not to retry.
+- **Why:** a tenant can read a node's internal address in those answers,
+  and the facade 400 turns a retryable failure into a final one.
+- **Fix ideas:** strip the URL in one place in `internal/cluster`: apply
+  `withoutURL` (`internal/cluster/peer_tls_error.go`) at every peer
+  call's transport error, or wrap the peer clients' transports so they
+  never return a `*url.Error` with a peer URL. Map a transport failure to
+  a fixed, retryable error that `Classify` answers as 503 with
+  Retry-After, not the catch-all 400; then route the seal failure
+  through `Classify` like the promote failure.
+- **Where to start:** `AuthoritativePlacementsByIDs` in
+  `internal/cluster/client.go`; `RecordPlacement` and
+  `AuthoritativePlacementsByIDs` on `Agent` in `internal/cluster/agent.go`;
+  `CreateOnSelectedNode` in `pkg/api/clustercreate/clustercreate.go`;
+  `FormatSealError` in `pkg/api/clustercreate/overlap.go`; `withoutURL`
+  in `internal/cluster/peer_tls_error.go`.
 - **Effort:** human S / CC S. **Priority:** P2.
 
 ---
 
-## A quota refusal on the leader keeps the `cluster: fsm apply:` prefix (API, cluster)
+## Recreate moves and dead-owner failover carry no audit records (audit)
 
-- **What:** a create past a team's quota gets 429 `team_quota_exceeded`.
-  Through a hop to the leader the text starts with the reason (#1675). A
-  create the leader takes itself still reads `cluster: fsm apply:
-  team_quota_exceeded: team ...`, because `applyAnswerOf` in
-  `internal/cluster/client.go` wraps every FSM error with that prefix. So
-  the same refusal reads two ways, by which node took the call.
-- **Why:** only the text differs; the status and the error code are the
-  same. A fix needs a case in the Raft apply path, not a text change.
-- **Fix ideas:** let `applyAnswerOf` pass a product refusal (an error
-  `apihttp.Classify` knows) without the prefix, or have `Classify` drop it
-  for known errors.
-- **Where to start:** `applyAnswerOf` in `internal/cluster/client.go`;
-  `Classify` in `pkg/api/apihttp/classify.go`; `ErrTeamQuotaExceeded` in
-  `pkg/models/team_quota.go`.
+- **What:** only a snapshot move (`ExportMove` / `ImportMove` in
+  `internal/service/snapshot_move.go`) carries a sandbox's evidence
+  records. A recreate move (`failover.policy=recreate`) has no bundle, so
+  the source's records stay behind. A failover after a dead owner has no
+  live source to hand anything off. Both leave the old node in the read's
+  `coverage.removed` once it is deleted.
+- **Why:** confidential sandboxes never take either path (a recreate would
+  give them an empty disk), so this only touches sandboxes that are not
+  confidential and turned `SB_MOVE_CARRIES_AUDIT_RECORDS` on.
+- **Fix ideas:** for a recreate move, have the target pull a records-only
+  bundle from the source before the swap (the source is still alive then);
+  for a dead owner there is nothing to pull, and only an audit export helps.
 - **Effort:** human S / CC S. **Priority:** P3.
 
 ---
 
-## A moved confidential sandbox's attestation records stay on its old worker (confidential, audit)
+## The agent acks a post_resume whose reseed or clock set failed (Firecracker) — fix before `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT` defaults on
 
-- **What:** each worker keeps its own audit records, and a move carries
-  none. So a confidential sandbox's `guest_attestation` and release
-  records from before a move stay on the old worker. Once that worker is
-  deleted from the cluster, the sandbox's audit read lists it under
-  `coverage.removed` with a hint (#1677), and its records can be read only
-  from the audit export (`aerolvm audit search --export`). With no
-  off-node export they are gone with the worker; the chart's install notes
-  warn about that (#1677).
-- **Why:** a customer who must prove what ran with their secrets needs
-  every attestation record. Today that proof depends on the operator
-  having set up an off-node export.
-- **Fix ideas:** copy a moved sandbox's records to the target as part of
-  the move, signed and in their original order; or keep attestation
-  records in a central store as well.
-- **Where to start:** `ListSecretAudit` in
-  `internal/service/secret_audit_query.go`; the disk move in
-  `internal/service/snapshot_move.go`; `aerolvm.auditExportNotes` in
-  `charts/aerolvm/templates/_helpers.tpl`.
-- **Effort:** human M / CC M. **Priority:** P2.
+- **What:** toolboxd answers `post_resume` with an ok ack even when its
+  RNG reseed or its clock set failed inside the guest: it only logs them
+  (`cmd/toolboxd/vsock.go`, `OnPostResume`). It bumps the clone
+  generation either way.
+- **Why:** a command create from a snapshot (the warm claim or a snapshot
+  load, with `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT` on) now fails when
+  `post_resume` is not delivered or its ack is missing, late or an error
+  (`sendPostResume`), so the sandbox's program never starts on the
+  template's clock and RNG state. A reseed that failed inside the guest
+  still acks ok, so that program can start on a clone the reseed did not
+  reach. The setting is off by default; this must be fixed before it
+  defaults on.
+- **Fix ideas:** have `OnPostResume` return the reseed's error (and the
+  clock's, when a wallclock was sent) after it bumps the clone
+  generation, so the ack carries it; the host already fails a command
+  create on an error ack. Check first that a create without a command
+  still treats it as best effort (`sendVsockOp` ignores the ack), and that
+  an agent from before the change, which acks ok, is no worse.
+- **Where to start:** `OnPostResume` in `cmd/toolboxd/vsock.go`;
+  `sendPostResume` in `internal/runtime/firecracker/guest_command.go`.
 
----
+## More Firecracker teardowns can free a TAP slot too early, or never (Firecracker)
 
-## A cold Firecracker create or a Destroy gives up a VM's slot when the VM may still run (Firecracker)
-
-- **What:** the cold create's failure cleanup and `Driver.Destroy` release
-  a VM's TAP slot and its rules even when the VM is not confirmed down.
-  In `Destroy`, a failed `Shutdown` alone is enough: the slot is still
-  released after it. `Kill` runs first only for a frozen VM. And a
-  cancelled context makes the VM's `Shutdown` return without the forced
-  kill that would follow its grace period. #1669 fixed this for the Nitro parked pool only:
-  there a stuck VM's slot is held, counted in `aerolvm_nitro_pool_stuck`,
-  and killed again later.
-- **Why:** a correctness follow-up from the review of #1669, not seen
-  live: a slot should go back to the pool only once its VM is gone.
-- **Fix ideas:** do what the parked pool does: keep the slot and its rules
-  in place, count it, retry the stop, and free the slot only once the
-  process is gone.
-- **Where to start:** `Destroy` in `internal/runtime/firecracker/driver.go`;
-  `holdStuckVM` in `internal/runtime/firecracker/nitro_park.go`.
-- **Effort:** human S / CC S. **Priority:** P2.
-
----
-
-## `TestClusterTwoNodeReplication` can fail with "not raft leader" (cluster, tests)
-
-- **What:** the test waits until the follower is a voter (`waitForVoter`),
-  then writes at once (`leader.RecordPlacement`). On a slow runner that
-  write can fail with `cluster: not raft leader`. Seen in three local Linux
-  `-race` runs on busy machines in early December.
-- **Why:** a test-only flake that can turn a PR's CI red. Other two-node
-  tests call `waitForLeader(t, follower, 10*time.Second)` after
-  `waitForVoter` (`fsm_coverage_test.go`, `coverage_boost_test.go`).
-- **Fix:** do the same here: `waitForLeader(t, follower, …)` after
-  `waitForVoter`, then write. On the leader it would return at once.
-- **Where to start:** `TestClusterTwoNodeReplication` in
-  `internal/cluster/cluster_test.go`.
-- **Effort:** human S / CC S. **Priority:** P3.
+- **What:** a failed cold create, a failed warm claim and `Driver.Destroy`
+  now keep a VM's TAP slot and its rules until the VM is gone
+  (`vm_hold.go`; the warm claim's rollback since the
+  `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT` PR, where a failed claim may
+  already run the sandbox's program), and a cold create cut short by its
+  caller frees its slot. Two cases are left:
+  1. **One more teardown frees a slot after a failed Shutdown.** The end
+     of a template snapshot build (`SnapshotTemplate`, the "Step 12"
+     teardown) runs both `Shutdown` and `pool.Release` on the caller's
+     context: a cancelled build skips the SIGKILL and then fails to free
+     the slot. Its `Shutdown` can also fail in privilege mode split (the
+     root helper does not answer).
+  2. **No boot sweep frees a sandbox's slot.** The held set lives in
+     memory. After a sandboxd restart a held VM's slot stays under its
+     sandbox's ID, and only a Destroy of that ID frees it; a failed
+     create, the cluster's local cleanup of a moved sandbox and the
+     orphan sweep have no row to bring one. Worse, when
+     `AdoptRunningVMs` cannot kill such a VM ("leftover VM not killed"),
+     a later create under the same ID gets the same slot back, because
+     `Allocate` is idempotent per ID: two VMs on one address. A failed
+     warm claim's held VM also keeps its warm-pool row 'allocated'
+     (the retrier releases that row, `ReleaseSlot`, only once a kill
+     works): after a restart nothing releases it, and the pool counts it
+     toward its depth for good. In privilege mode split, a VM's jail or
+     empty group the root helper could not remove after a confirmed kill
+     is also left (the helper logs "host stopped, but its jail was not
+     removed" and still lists it in `ListHosts`), and nothing sweeps it.
+     And when `AdoptRunningVMs` adopts a stuck VM again (its row says it
+     should run), the empty held set lets that sandbox's own policy retry,
+     or a quota's end, lift its hold block on its own address (same
+     tenant; older than #1718).
+- **Why:** follow-ups left out of the held-VM fix on purpose: 1 was found
+  with the warm path, which a later PR fixed, and 2 needs a new boot step.
+  Found by reading the code, not seen live.
+- **Fix ideas:** 1: use `stopVM` and `holdSandboxVM` there too, as the cold
+  unwind and the warm claim do, and free the template build's slot on
+  `context.WithoutCancel(ctx)`. 2: at boot, after
+  `AdoptRunningVMs`, free TAP slots whose owner has no sandbox row and no
+  adopted VM; keep (and hold, blocked) any slot whose VM it could not kill,
+  so no create under that ID gets it. Before it frees a slot, the sweep
+  must clear the rules on its address, the block-all above all: a held
+  VM's hold block (and a parked VM's park block) lives in nftables and
+  outlives sandboxd, so a slot freed with it gives the next sandbox an
+  address with no network (as `SweepNitroParked` does with
+  `clearParkedAddress`). In split mode, also stop the helper hosts
+  `ListHosts` reports that no VM record or sandbox owns, which removes
+  their leftover jails and groups.
+- **Where to start:** `tryAcquireWarm` (the pattern to copy) in
+  `internal/runtime/firecracker/warmacquire.go`; `SnapshotTemplate` in
+  `internal/runtime/firecracker/snapshot.go`; `AdoptRunningVMs` in
+  `internal/runtime/firecracker/vmm_adopt.go`; `holdSandboxVM` in
+  `internal/runtime/firecracker/vm_hold.go`.
+- **Effort:** human S (1) / M (2); CC S / S. **Priority:** P2 (2), P3 (1).
 
 ---
 

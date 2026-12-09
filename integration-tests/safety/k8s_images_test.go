@@ -90,7 +90,7 @@ func TestKubernetesImagePins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, image := range []string{"aerolvm", "aerolvm-runtime", "aerolvm-edge", "aerolvm-operator"} {
+	for _, image := range []string{"aerolvm", "aerolvm-runtime", "aerolvm-edge", "aerolvm-operator", "aerolvm-netprobe"} {
 		if !strings.Contains(string(script), image) {
 			t.Errorf("build-images.sh does not build %s", image)
 		}
@@ -131,11 +131,13 @@ func TestReleaseWorkflowShipsKubernetesImages(t *testing.T) {
 	wf := string(raw)
 	for _, want := range []string{
 		"-o dist/aerolvm-supervisor_${{ matrix.suffix }} ./cmd/aerolvm-supervisor",
+		"-o dist/aerolvm-netprobe_${{ matrix.suffix }} ./cmd/aerolvm-netprobe",
 		"scripts/build-images.sh --dist dist",
 		"cosign sign --yes",
 		"subject-name: ghcr.io/aerol-ai/aerolvm\n",
 		"subject-name: ghcr.io/aerol-ai/aerolvm-runtime\n",
 		"subject-name: ghcr.io/aerol-ai/aerolvm-edge\n",
+		"subject-name: ghcr.io/aerol-ai/aerolvm-netprobe\n",
 		"packages: write",
 	} {
 		if !strings.Contains(wf, want) {

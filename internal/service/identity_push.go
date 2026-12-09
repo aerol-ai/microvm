@@ -54,6 +54,12 @@ const (
 	// identityPushWindow is how long a first or post-start push keeps
 	// retrying while the toolbox comes up; past it the refresher owns it.
 	identityPushWindow = 60 * time.Second
+	// firstTokenMargin is how much longer than identityPushWindow a
+	// confidential guest's agent holds its program for the first token
+	// (cmd/toolboxd first_token.go): the agent's clock starts when the
+	// agent does, this window only once the create or start has answered.
+	// integration-tests/safety keeps the two files' values equal.
+	firstTokenMargin = 5 * time.Second
 	// identityPushTimeout bounds one PUT to toolboxd.
 	identityPushTimeout = 10 * time.Second
 	// identityTokenPath is toolboxd's push route.
@@ -147,6 +153,26 @@ func (s *Service) pushIdentityTokenSoon(id, why string) {
 			}
 		}
 	}()
+}
+
+// identityPushInFlight reports whether a push is running for the sandbox
+// now: the first token's, a start's, or the refresher's.
+func (s *Service) identityPushInFlight(id string) bool {
+	_, busy := s.identity.inflight.Load(id)
+	return busy
+}
+
+// programHoldAfterStart is how long a started sandbox's agent may hold its
+// program, and so the ports the program opens, after the start has
+// answered: a confidential guest with a cloud identity starts its program
+// only once its first token is in, for at most identityPushWindow plus
+// firstTokenMargin (cmd/toolboxd first_token.go). A wake waits that much
+// longer for the port. Every other sandbox starts its program at once: 0.
+func (s *Service) programHoldAfterStart(sb *models.Sandbox) time.Duration {
+	if sb == nil || sb.Identity == nil || !s.isConfidentialSandbox(sb) {
+		return 0
+	}
+	return identityPushWindow + firstTokenMargin
 }
 
 // kickIdentityPush is the start hook: a started sandbox gets a token at

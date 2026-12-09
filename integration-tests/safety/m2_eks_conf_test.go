@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/pkg/confidential"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // goLiteral is the Go string literal re's first group matches in the
@@ -190,6 +191,7 @@ var m2eNone = map[string]string{
 	"placeholder": "a stand-in value for a remote answer",
 	"state":       "a dry run writes no run state",
 	"guard":       "a dry run may do what a paid run is refused (M2E_PREBUILT), and skips nothing",
+	"note":        "a dry run only prints one line more, and skips nothing (the call itself goes through x)",
 }
 
 // Every command a dry run skips is remote, or a local tool the preflight
@@ -233,7 +235,8 @@ func TestM2EKSDrySkippedLocalCommands(t *testing.T) {
 		"m2-eks/m2-eks.sh:bench_up":             "remote:kubectl",
 		"m2-eks/m2-eks.sh:bench":                "remote:kubectl; test:TestM2EKSVMBenchReadsALongServerTiming",
 		"m2-eks/m2-eks.sh:n1_stats":             "preflight:pf_n1_stats",
-		"m2-eks/m2-eks.sh:step_kvm_n1":          "test:TestSPAPodRunsTheBenchInAJob; test:TestM2EKSKVMSpaSplitAndCPU",
+		"m2-eks/m2-eks.sh:step_kvm_n1":          "test:TestSPAPodRunsTheBenchInAJob; test:TestM2EKSKVMSpaSplitAndCPU; test:TestM2EKSKVMDiagIsOptIn; test:TestM2EKSKVMDiagDryRun",
+		"m2-eks/m2-eks.sh:io_sampler_start":     "remote:kubectl; test:TestM2EKSIOSamplerStartStop; preflight:pf_kvm_diag",
 		"m2-eks/m2-eks.sh:worker_cpu":           "remote:kubectl; test:TestM2EKSWorkerCPUReadsTheContainersGroup",
 		"m2-eks/m2-eks.sh:worker_cgroup":        "remote:kubectl; test:TestM2EKSWorkerCgroup",
 		"m2-eks/m2-eks.sh:nitro_pool_counters":  "remote:kubectl; remote:curl; test:TestM2EKSNitroPoolCounters",
@@ -269,6 +272,8 @@ func TestM2EKSDrySkippedLocalCommands(t *testing.T) {
 		"m2-eks/proof.sh:cli":                   "preflight:pf_aerolvm",
 		"m2-eks/proof.sh:seal_env":              "preflight:pf_envbox_seal; test:TestM2EKSConfProofSealsARealBox",
 		"m2-eks/proof.sh:pinned_image":          "remote:curl",
+		"m2-eks/proof.sh:probe_image":           "remote:aws; test:TestM2EKSProbeImageAndECRLogin",
+		"m2-eks/proof.sh:ecr_auth_file":         "remote:aws; test:TestM2EKSProbeImageAndECRLogin",
 		"m2-eks/proof.sh:presign_put":           "preflight:pf_presign; test:TestM2EKSPresignIsSigV4",
 		"m2-eks/proof.sh:link_works":            "remote:aws; test:TestM2EKSLinkWorks",
 		"m2-eks/proof.sh:canary_put":            "remote:aws",
@@ -276,6 +281,7 @@ func TestM2EKSDrySkippedLocalCommands(t *testing.T) {
 		"m2-eks/proof.sh:audited_on":            "none:verdict; test:TestM2EKSAuditReadsEveryPage",
 		"m1/m1-lib.sh:result":                   "none:verdict",
 		"m1/m1-lib.sh:x":                        "none:placeholder",
+		"m1/m1-lib.sh:cluster_up":               "none:note",
 		"m1/m1-lib.sh:kr":                       "remote:kubectl",
 		"m1/m1-lib.sh:tfout":                    "remote:terraform",
 		"m1/m1-lib.sh:refresh_credentials":      "remote:aws",
@@ -652,5 +658,141 @@ func TestM2EKSConfProofKeepsSecretsOffCommandLines(t *testing.T) {
 	}
 	if !strings.Contains(fn, "env.M2E_C") || !strings.Contains(fn, "env.M2E_U") {
 		t.Error("jq does not read the canary and the link from its environment")
+	}
+}
+
+// conf-wall asks verify for the sealed probe with the run's probe image by
+// its digest, the run's ECR login in a 0600 file (gone once verify is
+// done), the role tag the run's role trusts and that role; reads only
+// verify's sealed line, and its evidence masked; and deletes the probe's
+// sandbox again (verify deletes it; the kit's own delete is the backstop,
+// so a 404 is fine), by the ID the line names or, when verify printed no
+// line, by the ID of its stderr note.
+func TestM2EKSConfWall(t *testing.T) {
+	got, out := m2eProof(t, m2eConfStub+`conf_wall the-run-role
+result INFO args "$(cat "$sd/wall-args")"
+result INFO deleted "$(cat "$sd/deleted" 2>/dev/null)"
+result INFO evidence "$(jq -c '.checks | length' "$sd/evidence/conf-wall.json")"
+result INFO auth "$(jq -r '.server + " " + .username' "$sd/wall-auth") mode $(cat "$sd/wall-auth-mode")"
+result INFO auth-left "$([[ -e "$sd/ecr-auth.json" ]] && echo yes || echo no)"
+result INFO evidence-pass "$(grep -c ECR-PASS-NEVER-PRINTED "$sd/evidence/conf-wall.json" || true)"
+: > "$sd/deleted"
+WALL=none conf_wall the-run-role
+result INFO deleted-after-a-dead-verify "$(cat "$sd/deleted" 2>/dev/null)"
+: > "$sd/deleted"; rm -f "$sd/evidence/cli.err"
+WALL=dead conf_wall the-run-role
+result INFO after-a-silent-verify "went on, deleted [$(cat "$sd/deleted" 2>/dev/null)]"
+WALL=long conf_wall the-run-role
+result INFO after-a-long-line "went on, deleted [$(cat "$sd/deleted" 2>/dev/null)]"
+# An ID with 12 digits in a row: the mask would make it <account>, so the
+# backstop reads it before the mask, from the line and from the note.
+: > "$sd/deleted"
+WALL_ID=sb-123456789012x conf_wall the-run-role
+result INFO a-12-digit-id-from-the-line "$(cat "$sd/deleted")"
+result INFO the-evidence-masks-it "$(grep -c 123456789012 "$sd/evidence/conf-wall.json" || true)"
+: > "$sd/deleted"
+WALL=none WALL_ID=sb-x210987654321 conf_wall the-run-role
+result INFO a-12-digit-id-from-the-note "$(cat "$sd/deleted")"
+result INFO the-note-in-evidence-is-masked "$(grep -c 210987654321 "$sd/evidence/cli.err" || true)"
+result INFO raw-files-left "$(ls "$sd"/conf-wall.raw.* "$sd/ecr-auth.json" 2>/dev/null | wc -l | tr -d ' ')"`)
+	for _, w := range []string{
+		"PASS conf-wall the probe sandbox sb-w, on worker aerolvm-worker-a (pool conf): no answer from",
+		"INFO args k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --release aerolvm --cluster aerolvm --skip-signatures" +
+			" --probe-runtimes gvisor --probe-image public.ecr.aws/docker/library/alpine:3.20 --sealed-probe" +
+			" --sealed-probe-image reg.example/m2t/aerolvm-netprobe@sha256:0000000000000000000000000000000000000000000000000000000000000001" +
+			" --sealed-probe-registry-auth-file ",
+		"/ecr-auth.json --role-tag kms --aws-role-arn the-run-role --json",
+		"INFO deleted sb-w", "INFO evidence 2", "INFO auth reg.example AWS mode 600", "INFO auth-left no", "INFO evidence-pass 0",
+		"FAIL conf-wall verify printed no line for the sealed probe", "INFO deleted-after-a-dead-verify sb-v",
+		// No line and no stderr at all, or a line longer than a pipe holds:
+		// pipefail is on, and the proof must still go on.
+		"INFO after-a-silent-verify went on, deleted []",
+		"FAIL conf-wall the probe sandbox sb-w, on worker aerolvm-worker-a (pool conf): reached 10.0.1.5:8080/tcp (took the connection), xxx",
+		"INFO after-a-long-line went on, deleted [sb-w]",
+		"INFO a-12-digit-id-from-the-line sb-123456789012x", "INFO the-evidence-masks-it 0",
+		"INFO a-12-digit-id-from-the-note sb-x210987654321", "INFO the-note-in-evidence-is-masked 0", "INFO raw-files-left 0",
+	} {
+		if !strings.Contains(got, w) {
+			t.Errorf("results lack %q:\n%s\n%s", w, got, out)
+		}
+	}
+	if n := len(regexp.MustCompile(`(?m)^(PASS|FAIL|NOT-PROVEN) conf-wall `).FindAllString(got, -1)); n != 6 {
+		t.Errorf("%d conf-wall lines, want one a run (six):\n%s", n, got)
+	}
+}
+
+// probe_image and ecr_auth_file outside a dry run: the image's digest from
+// the run's own ECR repository (<run>/aerolvm-netprobe, at the run's tag),
+// none for another repository, and the ECR login in a file only this user
+// reads, its password on no command line (the AWS CLI's or jq's: any user
+// on the machine can read those).
+func TestM2EKSProbeImageAndECRLogin(t *testing.T) {
+	got, out := m2eProof(t, `T1=v0.0.0-m2eks.1
+tfout() { case "$1" in ecr_registry) echo reg.example/m2t ;; region) echo us-east-1 ;; esac; }
+aws() {
+  printf '%s\n' "$*" >> "$sd/aws-args"
+  case "$*" in
+    "ecr describe-images --region us-east-1 --repository-name m2t/aerolvm-netprobe --image-ids imageTag=v0.0.0-m2eks.1 --query imageDetails[0].imageDigest --output text")
+      echo "sha256:$(printf '%064d' 7)" ;;
+    "ecr get-login-password --region us-east-1") echo THE-ECR-PASS ;;
+    *) return 1 ;;
+  esac
+}
+result INFO image "$(probe_image)"
+if name=other probe_image > /dev/null; then result INFO other found; else result INFO other none; fi
+jq() { printf '%s\n' "$*" >> "$sd/jq-args"; command jq "$@"; }
+ecr_auth_file "$sd/a.json"
+unset -f jq
+result INFO auth "$(jq -c . "$sd/a.json")"
+result INFO mode "$(stat -c %a "$sd/a.json" 2>/dev/null || stat -f %Lp "$sd/a.json")"
+result INFO pass-in-args "$(cat "$sd/aws-args" "$sd/jq-args" | grep -c THE-ECR-PASS || true) of $(cat "$sd/jq-args" | wc -l | tr -d ' ') jq calls"
+aws() { return 1; }
+if ecr_auth_file "$sd/b.json"; then result INFO no-login made; else result INFO no-login refused; fi`)
+	for _, w := range []string{
+		"INFO image reg.example/m2t/aerolvm-netprobe@sha256:0000000000000000000000000000000000000000000000000000000000000007",
+		"INFO other none",
+		`INFO auth {"server":"reg.example","username":"AWS","password":"THE-ECR-PASS"}`, "INFO mode 600",
+		"INFO pass-in-args 0 of 1 jq calls", "INFO no-login refused",
+	} {
+		if !strings.Contains(got, w) {
+			t.Errorf("results lack %q:\n%s\n%s", w, got, out)
+		}
+	}
+}
+
+// The line conf-wall reads is verify's sealed probe line: the probe rule
+// (cmd/aerolvm k8sRuleProbe) with the sealed runtime (k8sSealedRuntime) in
+// it. A rename in either would leave conf-wall reading no line.
+func TestM2EKSConfWallReadsVerifysLine(t *testing.T) {
+	proof := readRepoFile(t, "integration-tests", "k8s", "m2-eks", "proof.sh")
+	kit := regexp.MustCompile(`(?m)^conf_wall_rule="([^"]+)"$`).FindStringSubmatch(proof)
+	rule := regexp.MustCompile(`(?m)^\s*k8sRuleProbe\s*= "([^"]+)"$`).FindStringSubmatch(readRepoFile(t, "cmd", "aerolvm", "k8s.go"))
+	runtime := regexp.MustCompile(`(?m)^\s*k8sSealedRuntime = "([^"]+)" \+ models\.RuntimeFirecrackerNitro$`).FindStringSubmatch(readRepoFile(t, "cmd", "aerolvm", "k8s_sealedprobe.go"))
+	if kit == nil || rule == nil || runtime == nil {
+		t.Fatalf("not found: the kit's %v, verify's rule %v, its sealed runtime %v", kit, rule, runtime)
+	}
+	if want := strings.Replace(rule[1], "<runtime>", runtime[1]+models.RuntimeFirecrackerNitro, 1); kit[1] != want {
+		t.Fatalf("conf-wall reads %q, verify writes %q", kit[1], want)
+	}
+}
+
+// conf-wall's image is built and pushed by the run itself: the build job
+// compiles the probe from the run's source and builds it from the release's
+// own Dockerfile, and the run makes its ECR repository.
+func TestM2EKSBuildsTheProbeImage(t *testing.T) {
+	job := readRepoFile(t, "integration-tests", "k8s", "m2-eks", "build-job.yaml")
+	for _, want := range []string{
+		`CGO_ENABLED=0 go build -trimpath -ldflags "$ld" -o "$d/aerolvm-netprobe" ./cmd/aerolvm-netprobe`,
+		"img aerolvm-netprobe netprobe.Dockerfile",
+	} {
+		if !strings.Contains(job, want) {
+			t.Errorf("build-job.yaml lacks %q", want)
+		}
+	}
+	if !strings.Contains(readRepoFile(t, "integration-tests", "k8s", "m2-eks", "m2-eks.sh"), "--ecr aerolvm,aerolvm-runtime,aerolvm-operator,aerolvm-netprobe ") {
+		t.Error("m2-eks.sh makes no aerolvm-netprobe ECR repository")
+	}
+	if _, err := os.Stat(filepath.Join(repoRoot(t), "packaging", "images", "netprobe.Dockerfile")); err != nil {
+		t.Errorf("the image's Dockerfile: %v", err)
 	}
 }

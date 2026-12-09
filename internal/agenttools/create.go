@@ -47,6 +47,10 @@ type CreateSpec struct {
 	// own flags or settings, never from a model's tool call: which role a
 	// sandbox runs as is the user's choice.
 	Identity *models.IdentityRequest
+	// Placement limits which nodes may run the sandbox (by zone and node
+	// labels). Nil places it anywhere. `aerolvm k8s verify` sets a zone to
+	// put its second probe sandbox on another worker than its first.
+	Placement *models.PlacementRule
 }
 
 // awsRole is the AWS role an identity names, or "".
@@ -351,6 +355,7 @@ func (t *Tools) createOptions(name string, spec CreateSpec) sdktypes.CreateSandb
 		NetworkBlockAll: spec.BlockNetwork,
 		NetworkAllowOut: spec.AllowOut,
 		Identity:        spec.Identity,
+		Placement:       spec.Placement,
 	}
 }
 

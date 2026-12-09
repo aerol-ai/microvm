@@ -247,7 +247,7 @@ To turn enterprise mode off, do the same after that upgrade: replace the gateway
 
 - the [`aerolvm` CLI](/cli/#install), v0.7.1 or later;
 - a kubectl context that can read pods, NetworkPolicies, namespaces and nodes;
-- `SB_API_URL` and `SB_PAT_TOKEN` pointing at the install. It makes two test sandboxes, and deletes them after. In enterprise mode, use an admin API token, or point it at a server through `kubectl port-forward`.
+- `SB_API_URL` and `SB_PAT_TOKEN` pointing at the install. It makes a few short-lived test sandboxes: one for each runtime it tests, and in cluster pod mode one or two more. It deletes them after, also when you stop it with Ctrl-C. In enterprise mode, use an admin API token, or point it at a server through `kubectl port-forward`.
 
 ```bash title="Your machine, cluster mode"
 aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --release aerolvm --cluster aerolvm
@@ -271,13 +271,34 @@ It exits 1 if any rule fails:
 The network test runs a command inside each test sandbox. It skips a runtime, with `SKIP` and a warning, in two cases:
 
 - your [create policy](/enterprise/create-policy/) does not allow that runtime;
-- the runtime's pool runs only sealed [confidential sandboxes](/confidential-sandboxes/). The server cannot run a command in a sealed sandbox, so no test can run there. Verify reads this from the workers' settings and makes no test sandbox in that pool. A confidential Nitro pool with your KMS key works this way.
+- every pool that offers the runtime runs only [confidential sandboxes](/confidential-sandboxes/) (`nitroMode: confidential`, sealed or open). Such a pool takes only creates with `confidential`, and the test sandbox is a plain create, so the server never puts it there. Verify reads this from the workers' settings and makes no test sandbox. To test a sealed pool from inside a sealed sandbox, add `--sealed-probe` (see [Test a sealed pool from inside](#test-a-sealed-pool-from-inside)). It does not test an open pool.
 
 A skip does not fail the run, and the other runtimes are still tested. So on a confidential pool, keep `gvisor` in `--probe-runtimes`. If no runtime could be tested at all, the run fails.
 
-If you run a plain Nitro pool beside a sealed one, for example while you roll out a change, the `firecracker-nitro` test sandbox may land on the sealed pool. Then the line fails, because the plain pool went untested. Run verify again.
+If you run a plain Nitro pool beside a confidential one, for example while you roll out a change, the `firecracker-nitro` test sandbox always lands on the plain pool, so only the plain pool's walls are tested.
 
-If a worker's settings come from a Secret or a ConfigMap, verify cannot read them. It then makes the test sandbox and goes by the server's answer. If that sandbox lands on a sealed pool, the line is a `SKIP` that names the pools verify could not read, because one of them may be a plain pool that went untested.
+If a worker's settings come from a Secret or a ConfigMap, verify cannot read them. It then makes the test sandbox and goes by the server's answer. If the server finds no Nitro node in direct mode (`409 placement_unsatisfiable`), or a server on an older build puts the sandbox on a sealed pool, the line is a `SKIP` that names the pools verify could not read, because one of them may be a plain pool that went untested. If the workers' settings show a pool in direct mode and the server still finds no node in direct mode, the line fails: that pool's workers took no test sandbox, so its walls went untested.
+
+### Test a sealed pool from inside
+
+Add `--sealed-probe` to test a sealed pool's own walls. Verify then makes one sealed confidential sandbox from the release's `aerolvm-netprobe` image. That sandbox's own program is the test, so the server runs no command in it. The program tries the same addresses as the other tests, plus its own gateway and the cloud metadata addresses. It answers with a document that the machine's Nitro hardware signs. The document ties the answer to verify's request, and verify checks it itself.
+
+```bash title="Your machine, a sealed pool with your KMS key"
+aerolvm k8s verify --namespace aerolvm --sealed-probe \
+  --role-tag confidential --aws-role-arn "$CONFIDENTIAL_ROLE_ARN"
+```
+
+- **The AWS role.** On a pool with your KMS key, the test sandbox needs an AWS role, like any confidential sandbox. Name the role your key policy names, and a role tag on your team's allow list. Run verify with a token of a team whose role tag that role trusts.
+- **The image.** Verify looks for the probe image next to the workers' own images, at the install's release, and checks its signature with `cosign`. With `--skip-signatures`, name the image by its digest in `--sealed-probe-image`. If the image is in a private registry, put the registry's credential in a file only you can read, as `{"server": ..., "username": ..., "password": ...}`, and pass it with `--sealed-probe-registry-auth-file`. The worker pulls the image with it.
+- **The CLI's release.** Use the `aerolvm` CLI of the install's own release. Verify checks the guest against the measured guest of its own release, so another release's guest gives "not proven". A release build of the CLI also checks the sandbox's agent against its own release's `toolboxd`, so another agent gives "not proven" too.
+- **How each try is read.** A connection or a DNS reply fails the line. Only a try that times out counts as closed, and only while the control target answers. By default that is STS in your KMS key's region, which every such sandbox reaches. Set another one with `--sealed-probe-control host:port`. Each kind of target (the worker, other pods, the Kubernetes API, cloud metadata) passes only if every try at it timed out. A try refused at once gives "not proven". So does a guest that gives no signed document.
+- **The egress gateway.** A sandbox with your KMS key is behind the node's egress gateway. The gateway answers DNS, and web traffic on ports 80 and 443, for every address, with its own DNS filter and proxy. So the test also tries `192.0.2.1`, an address no machine uses, on those ports. Where that answers, the test takes one more step at each target on the port: a DNS query, a web request, or the start of a TLS handshake. The gateway's own refusal, byte for byte as the gateway writes it, counts as closed. A web or TLS answer the gateway never gives itself means the target was reached, and the line fails. Anything else gives "not proven", including a connection the gateway let through and could not complete. One limit: the gateway's TLS refusal is a short "access denied" alert that names no address. So a TLS server that answers the test's handshake with that same alert also counts as closed. Few servers do. The gateway also refuses, at once, other traffic its allow list does not name, such as another pod's ports. That gives "not proven" too, so on a pool with your KMS key the line often reads "not proven".
+- **The document.** Verify takes only a document with no public key and no user data in it. The sandbox's agent signs a document for anyone who holds the toolbox token, the worker included, and puts its own key in every one. So only the probe's documents have no key.
+- **Which worker.** The line names the worker the test landed on. Run verify again to test another one.
+- **Clean-up.** The test sandbox is deleted afterwards, and also when you press Ctrl-C. If verify is killed, the sandbox deletes itself within 20 minutes.
+- **The server.** The test reads its answer through the toolbox port proxy. A server that does not yet pass a Firecracker sandbox's exposed ports to its agent gives "not proven".
+
+A pass says the wall held for that sandbox, at that time, seen from inside it. The worker enforces the wall, so a pass does not prove that the worker itself is honest. With a CLI built from source, on a pool without your KMS key, no server checks the sandbox's agent, and the line says so. A release build checks the agent itself.
 
 It also prints each worker pool's [privilege mode](#privilege-mode): how many workers run `split` and how many `single`. Both in one pool is normal while you switch, so this line never fails.
 
@@ -289,7 +310,7 @@ It also prints the runtimes each pool's workers will offer, and whether Firecrac
 - the worker's account may only create, delete, get, list and watch pods in the sandbox namespace, and read the cluster's OIDC keys. Your kubectl context also needs to read RoleBindings, ClusterRoleBindings, Roles, ClusterRoles, RuntimeClasses and ValidatingAdmissionPolicies;
 - a NetworkPolicy limits every sandbox pod both ways, none lets one sandbox pod reach another, and the workers count on it (`podMode.networkPolicyEnforced`);
 - in cluster mode, each worker has its own gateway policy, and no policy lets sandbox pods reach another worker's gateway;
-- in cluster mode, a test sandbox reaches its own worker's gateway, and no other worker's gateway answers it on any port. A connection or a DNS reply fails the line. Only a try that times out counts as closed. A port that refuses at once gives "not proven", because some networks refuse blocked traffic instead of dropping it. The line also says "not proven" (and does not fail the run) unless another worker runs a sandbox before and after the test;
+- in cluster mode, a test sandbox reaches its own worker's gateway, and no other worker's gateway answers it on any port. A connection or a DNS reply fails the line. Only a try that times out counts as closed. A port that refuses at once gives "not proven", because some networks refuse blocked traffic instead of dropping it. The test needs another worker that runs a sandbox before and after it. When no other worker runs one, verify starts a second test sandbox on another worker for the test, in another zone when your workers span zones, and deletes it after. If it cannot (no room, a quota, or it keeps landing on the test's own worker), the line says "not proven" with the reason, and does not fail the run;
 - each RuntimeClass in `podMode.runtimeClasses` exists, and an admission policy refuses a sandbox pod that names none.
 
 Its test sandboxes then use the runtimes the install offers, unless you pass `--probe-runtimes`. If your network plugin ignores NetworkPolicy, they reach the Kubernetes API, and the run fails.

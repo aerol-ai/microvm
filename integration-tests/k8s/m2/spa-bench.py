@@ -12,6 +12,14 @@ nested-virtualization VM and on metal:
     spa-bench.py warm --samples N
         template creates with the warm VMM pool on
         (SB_FIRECRACKER_VMM_POOL_ENABLED=true)
+    spa-bench.py cycles --cycles C --idle-cycles I
+        only the pause and resume, on the template base made; with
+        base --defer-cycles, a warm phase can run before them and again
+        after (the phase-order control, m2-eks.sh M2E_SPA_DIAG)
+
+--tag T prefixes every line "SPA T" instead of "SPA" and names the JSON
+spa-<phase>-<t>.json: a second warm phase, run for comparison, whose
+VERDICT line ("SPA T VERDICT") no grader counts.
 
 Pause and resume, beyond the first run (2026-11-20): a start that fails is
 tried up to RETRIES more times, each a new VMM loading the same snapshot.
@@ -62,8 +70,14 @@ WARM_GO_MS = 100.0
 TOKEN = ""
 
 
+TAG = ""
+
+
 def say(*parts):
-    print("SPA", *parts, flush=True)
+    if TAG:
+        print("SPA", TAG, *parts, flush=True)
+    else:
+        print("SPA", *parts, flush=True)
 
 
 def call(method, path, body=None, timeout=600):
@@ -399,6 +413,15 @@ def phase_base(a):
     results["template"] = summary("template-snapshot create", api,
                                   server=summary("template-snapshot create, server time", server)["p50_ms"],
                                   failures=fails, notes=notes[:3])
+    if a.defer_cycles:
+        # The cycles phase runs them, and says their verdict, later.
+        say("pause/resume deferred to the cycles phase")
+        return results
+    return cycles_into(results, tbody, a)
+
+
+def cycles_into(results, tbody, a):
+    """Pause and resume, busy then idle, and their verdict, into results."""
     results["pause_resume_busy"] = pause_resume(tbody, a.cycles, busy=True)
     results["pause_resume_idle"] = pause_resume(tbody, a.idle_cycles, busy=False)
     verdict = pause_resume_verdict(results["pause_resume_busy"], a.cycles, results["pause_resume_idle"], a.idle_cycles)
@@ -406,6 +429,14 @@ def phase_base(a):
     if not verdict.endswith("-> PASS"):
         say_vars("pause/resume")
     return results
+
+
+def phase_cycles(a):
+    """base's pause and resume alone, on the template base made (its state
+    file): with base --defer-cycles, a warm phase can run on each side."""
+    tid = json.load(open(STATE))["template"]
+    tbody = {"runtime": "firecracker", "image": IMAGE, "template_id": tid}
+    return cycles_into({"leg": a.leg}, tbody, a)
 
 
 def pause_resume_verdict(busy, n_busy, idle, n_idle):
@@ -596,23 +627,30 @@ def phase_warm(a):
 
 
 def main():
-    global TOKEN
+    global TOKEN, TAG
     ap = argparse.ArgumentParser()
-    ap.add_argument("phase", choices=["base", "warm"])
+    ap.add_argument("phase", choices=["base", "warm", "cycles"])
     ap.add_argument("--samples", type=int, default=20)
     ap.add_argument("--cycles", type=int, default=40)
     ap.add_argument("--idle-cycles", type=int, default=20)
     ap.add_argument("--depth", type=int, default=4)
     ap.add_argument("--leg", default="")
     ap.add_argument("--pat-file", default=HOME + "/pat")
+    ap.add_argument("--defer-cycles", action="store_true",
+                    help="base: leave pause and resume to the cycles phase")
+    ap.add_argument("--tag", default="", help="prefix lines SPA <TAG>; a comparison run no grader counts")
     a = ap.parse_args()
+    if a.tag and not a.tag.replace("-", "").isalnum():
+        sys.exit("spa-bench.py: --tag wants letters, digits and -")
+    TAG = a.tag
     TOKEN = open(a.pat_file).read().strip()
     os.makedirs(RESULTS, exist_ok=True)
     if not wait_health():
         say("sandboxd never answered /health")
         sys.exit(1)
-    res = phase_base(a) if a.phase == "base" else phase_warm(a)
-    json.dump(res, open("%s/spa-%s.json" % (HOME, a.phase), "w"), indent=1)
+    res = {"base": phase_base, "warm": phase_warm, "cycles": phase_cycles}[a.phase](a)
+    suffix = "-" + a.tag.lower() if a.tag else ""
+    json.dump(res, open("%s/spa-%s%s.json" % (HOME, a.phase, suffix), "w"), indent=1)
     # The stage tables go to the file only: their SPA stage lines are out
     # already, and with them the RESULT line would be cut before the rest.
     brief = {k: v for k, v in res.items() if k != "stages"}

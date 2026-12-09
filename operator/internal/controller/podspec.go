@@ -312,10 +312,20 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 		if PodModeWorker(&pod.Spec) {
 			// Its sandboxes are pods of their own on other machines: the
 			// worker pod keeps its template's small size and reports the
-			// pool's quota as its capacity.
+			// pool's quota as its capacity. agentCPU does not apply: it
+			// trades the sandboxes' share of a machine for sandboxd's,
+			// and a pod-mode worker has no such share (its agent keeps
+			// worker.agent.resources).
 			setPodQuota(&pod.Spec, in.Pool)
-		} else if err := sizeWorker(&pod.Spec, in.Pool.Machine); err != nil {
-			return nil, err
+		} else {
+			// Before sizeWorker, which gives the runtime container what
+			// the agent's new limit leaves.
+			if err := setAgentCPU(&pod.Spec, in.Pool.AgentCPU); err != nil {
+				return nil, fmt.Errorf("worker pool %s: %w", in.Pool.Name, err)
+			}
+			if err := sizeWorker(&pod.Spec, in.Pool.Machine); err != nil {
+				return nil, err
+			}
 		}
 		// Karpenter must never take a worker's machine by itself: the
 		// operator decommissions first (§10.6).
@@ -648,6 +658,38 @@ func sizeWorker(spec *corev1.PodSpec, m v1.MachineSpec) error {
 	spec.Containers[i].Resources = corev1.ResourceRequirements{Requests: rl, Limits: rl.DeepCopy()}
 	return nil
 }
+
+// setAgentCPU gives the agent container a pool's agentCPU as both its CPU
+// request and limit (request equals limit keeps the pod Guaranteed, §8.1),
+// leaving its memory as the template has it. Nil keeps the template's
+// (worker.agent.resources). A value under minAgentCPU is refused: it would
+// starve sandboxd (0 or less would leave it no CPU, or no limit at all).
+func setAgentCPU(spec *corev1.PodSpec, cpu *resource.Quantity) error {
+	if cpu == nil {
+		return nil
+	}
+	if cpu.Cmp(minAgentCPU) < 0 {
+		return fmt.Errorf("agentCPU %s is under %s, too little for sandboxd", cpu.String(), minAgentCPU.String())
+	}
+	i := containerIndex(spec.Containers, AgentContainer)
+	if i < 0 {
+		return fmt.Errorf("worker template has no %q container", AgentContainer)
+	}
+	a := &spec.Containers[i].Resources
+	if a.Requests == nil {
+		a.Requests = corev1.ResourceList{}
+	}
+	if a.Limits == nil {
+		a.Limits = corev1.ResourceList{}
+	}
+	a.Requests[corev1.ResourceCPU] = cpu.DeepCopy()
+	a.Limits[corev1.ResourceCPU] = cpu.DeepCopy()
+	return nil
+}
+
+// minAgentCPU is the least CPU a pool's agentCPU may give sandboxd. The
+// chart refuses less at install too (templates/cluster.yaml).
+var minAgentCPU = resource.MustParse("100m")
 
 // minRuntimeMemoryMiB is the least memory the runtime container may get:
 // room for containerd, a gVisor sandbox's own overhead and a few small

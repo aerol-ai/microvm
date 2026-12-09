@@ -158,6 +158,16 @@ type auditWriteReq struct {
 	pruneExportCursorPath string     // require cursor to cover the locked file generation/size
 	pruneWitnessedHead    string     // require the locked chain tip to equal this witnessed head
 	pruneDone             chan error
+	// batch, with batchDone, is one contiguous fsynced append of records as
+	// given (EmitDurableBatch).
+	batch     []SecretAuditEvent
+	batchDone chan auditBatchResult
+}
+
+// auditBatchResult is an EmitDurableBatch answer: the records as linked.
+type auditBatchResult struct {
+	events []SecretAuditEvent
+	err    error
 }
 
 var errSecretAuditPruneGuardChanged = errors.New("secret audit advanced beyond the verified retention guard")
@@ -689,6 +699,44 @@ func (s *fileAuditSink) EmitDurable(ev SecretAuditEvent) error {
 	return <-done
 }
 
+// EmitDurableBatch appends events as one batch: in the given order, with no
+// other record between them, under one fsync, and returns them as linked.
+// A move's audit records go this way (audit_move_carry.go): the source's
+// handoff, whose links it pins in the witness, and the target's import
+// frame, which a verifier checks record by record and so must be unbroken.
+// The egress budget and the api flood control do not apply: these are
+// records a node already admitted, and a budget that dropped one would
+// break the frame. Records already queued are written before it; Sync first
+// to include spilled ones.
+func (s *fileAuditSink) EmitDurableBatch(events []SecretAuditEvent) ([]SecretAuditEvent, error) {
+	if s == nil {
+		return nil, errors.New("secret audit sink unavailable")
+	}
+	if len(events) == 0 {
+		return nil, errors.New("secret audit batch is empty")
+	}
+	done := make(chan auditBatchResult, 1)
+	s.sendMu.RLock()
+	if s.closed.Load() {
+		s.sendMu.RUnlock()
+		return nil, errors.New("secret audit sink closed")
+	}
+	s.ch <- auditWriteReq{batch: append([]SecretAuditEvent(nil), events...), batchDone: done}
+	s.sendMu.RUnlock()
+	res := <-done
+	return res.events, res.err
+}
+
+// appendBatchAsGiven is EmitDurableBatch's write, on the writer goroutine.
+// A failure is the caller's to handle (a move fails and retries), so it is
+// not counted as dropped evidence.
+func (s *fileAuditSink) appendBatchAsGiven(events []SecretAuditEvent) auditBatchResult {
+	if err := s.writeEventBatch(events, true, false); err != nil {
+		return auditBatchResult{err: err}
+	}
+	return auditBatchResult{events: events}
+}
+
 // Sync blocks until every previously accepted event (and any pending gap
 // marker) has been written and fsynced. No-op on a nil or closed sink.
 func (s *fileAuditSink) Sync() error {
@@ -793,6 +841,10 @@ func (s *fileAuditSink) loop() {
 				next.pruneDone <- s.pruneLocked(next.pruneCutoff, next.pruneExportCursorPath, next.pruneWitnessedHead)
 				continue
 			}
+			if next.batchDone != nil {
+				next.batchDone <- s.appendBatchAsGiven(next.batch)
+				continue
+			}
 			flushSpill := func() {
 				for s.spillCh != nil {
 					select {
@@ -826,23 +878,26 @@ func (s *fileAuditSink) loop() {
 				queued = append(queued, <-s.ch)
 			}
 			for len(queued) > 0 {
-				if queued[0].sync != nil || queued[0].pruneDone != nil {
+				if queued[0].sync != nil || queued[0].pruneDone != nil || queued[0].batchDone != nil {
 					control := queued[0]
 					queued = queued[1:]
-					if control.sync != nil {
+					switch {
+					case control.sync != nil:
 						flushSpill()
 						s.flushEgressQuotaMarkers(false)
 						s.flushAPIFlood(true)
 						flushGap()
 						control.sync <- s.syncFile()
-					} else {
+					case control.batchDone != nil:
+						control.batchDone <- s.appendBatchAsGiven(control.batch)
+					default:
 						control.pruneDone <- s.pruneLocked(control.pruneCutoff, control.pruneExportCursorPath, control.pruneWitnessedHead)
 					}
 					continue
 				}
 				end := 0
 				durable := false
-				for end < len(queued) && queued[end].sync == nil && queued[end].pruneDone == nil {
+				for end < len(queued) && queued[end].sync == nil && queued[end].pruneDone == nil && queued[end].batchDone == nil {
 					durable = durable || queued[end].durable != nil
 					end++
 				}

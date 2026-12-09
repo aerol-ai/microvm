@@ -18,7 +18,8 @@ import (
 //
 //	leader upkeep    makes the first key, sealed for servers; rotates a key
 //	                 sealed with the ring out (it stays in the JWKS for its
-//	                 two hours, then is gone)
+//	                 two hours, then is gone), through a next key that only
+//	                 servers hold once every member knows next keys
 //	worker push      POST /v1/cluster/internal/identity/sign {sandbox}
 //	server           checks the sender owns the sandbox; builds every claim
 //	                 from the sandbox's placement (its owner and its
@@ -63,17 +64,28 @@ func (s *Service) ServerSigningOn() bool {
 	return s != nil && s.currentSigningMode().on
 }
 
-// UpkeepServerIdentityKeys is the leader's identity upkeep once servers
-// sign: the first key, sealed for servers, and the move of a key sealed
-// with the ring out of the active slot. Nothing else does it.
+// UpkeepServerIdentityKeys is the leader's identity key upkeep, and nothing
+// else does it in a cluster. Once servers sign: the first key, sealed for
+// servers; the move of a key sealed with the ring out of the active slot;
+// and a new key in place of one no server can open. Once every member knows
+// the next key (identity.go): the next key, kept in the JWKS ahead of the
+// rotation that makes it sign.
 func (s *Service) UpkeepServerIdentityKeys(ctx context.Context) error {
 	c, ok := s.Cluster().(serverSigningCluster)
 	if !ok || !c.IsLeader() || !s.IdentityEnabled() {
 		return nil
 	}
-	if _, on := c.ServerSigningRecord(); !on {
-		return nil
+	if _, on := c.ServerSigningRecord(); on {
+		if err := s.upkeepServerSignedKeys(ctx); err != nil {
+			return err
+		}
 	}
+	_, err := s.ensureIdentityNextKey(ctx)
+	return err
+}
+
+// upkeepServerSignedKeys is the upkeep's part once servers sign.
+func (s *Service) upkeepServerSignedKeys(ctx context.Context) error {
 	set, err := s.identityBackend().ReadIdentityKeys(ctx)
 	if err != nil {
 		return err
@@ -84,8 +96,19 @@ func (s *Service) UpkeepServerIdentityKeys(ctx context.Context) error {
 		_, err = s.loadIdentitySigner(ctx, true)
 		return err
 	case active.Seal != cloudidentity.SealServer:
-		_, err = s.RotateIdentityKey(ctx, active.ID)
-		if err == nil && s.logger != nil {
+		// The switch to server signing. With next keys, a key only servers
+		// hold is published first (a next key sealed with the ring is
+		// replaced: workers hold the ring) and signs once it has been in
+		// the JWKS for the lead time; until then the ring-sealed key signs,
+		// on servers only. Without them it signs at once, as before.
+		_, rotated, published, err := s.rotateIdentityKey(ctx, active.ID, false)
+		switch {
+		case errors.Is(err, cloudidentity.ErrNextKeyNotReady):
+			if published && s.logger != nil {
+				s.logger.Info("identity: the next signing key, one only servers hold, is in the JWKS; it replaces the current key once it has been there for the lead time", "current_key_id", active.ID)
+			}
+			return nil
+		case err == nil && rotated && s.logger != nil:
 			s.logger.Info("identity: the signing key is now one only servers hold; the previous key stays in the JWKS for its two hours", "previous_key_id", active.ID)
 		}
 		return err
@@ -93,7 +116,9 @@ func (s *Service) UpkeepServerIdentityKeys(ctx context.Context) error {
 	// A key sealed for servers that no server opens: the seed it was
 	// sealed with is gone (the cluster went back to a build from before
 	// this record and dropped it, then came forward again with a new one).
-	// It can sign nothing, so a new key takes its place.
+	// It can sign nothing, so a new key takes its place at once: waiting
+	// out a lead would only stop every token for longer. A next key sealed
+	// with the same seed is replaced too (rotateIdentityKeyNow).
 	sealer, err := s.identityServerSealer()
 	if err != nil || sealer == nil {
 		return err
@@ -101,9 +126,9 @@ func (s *Service) UpkeepServerIdentityKeys(ctx context.Context) error {
 	if _, openErr := s.openIdentityKey(active); openErr == nil {
 		return nil
 	}
-	_, err = s.RotateIdentityKey(ctx, active.ID)
+	_, _, _, err = s.rotateIdentityKey(ctx, active.ID, true)
 	if err == nil && s.logger != nil {
-		s.logger.Warn("identity: no server can open the signing key; a new one replaces it", "previous_key_id", active.ID)
+		s.logger.Warn("identity: no server can open the signing key; a new one replaces it at once", "previous_key_id", active.ID)
 	}
 	return err
 }

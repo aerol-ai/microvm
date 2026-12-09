@@ -689,8 +689,9 @@ conf_info() {
 # one the run's role trusts: sub operator:role:kms) is allow-listed
 # first, and the cluster's issuer documents are published again
 # (publish_issuer: once servers sign at cluster version 25 or later and
-# the JWKS has held still), so STS can check the guests' tokens. Then two
-# sandboxes:
+# the JWKS has held still), so STS can check the guests' tokens. Then the
+# sealed pool's own walls from inside a sealed sandbox (conf_wall: aerolvm
+# k8s verify --sealed-probe), and two sandboxes:
 #   A, made with the aerolvm CLI as a customer would (--confidential=sealed,
 #     --sealed-env, --env-key-file, --role-tag, --aws-role-arn): it runs,
 #     its audit log has a verified guest_attestation and a token released
@@ -718,6 +719,109 @@ conf_proof() {
   conf_proof_steps
   rm -f "$sd/kms/canary"
 }
+
+# conf_wall_rule is verify's line for the sealed probe (cmd/aerolvm
+# k8sSealedRuleName; TestM2EKSConfWallReadsVerifysLine keeps the two the
+# same).
+conf_wall_rule="a sealed firecracker-nitro sandbox cannot reach the worker, another pod or the Kubernetes API"
+
+# conf_wall <role ARN>: the sealed pool's own walls, from inside a sealed
+# sandbox (aerolvm k8s verify --sealed-probe). verify-conf probes from
+# gVisor only, as the host runs no command in a sealed sandbox; here the
+# sandbox's own program is the probe: the run's aerolvm-netprobe image
+# (build-job.yaml), by its digest, with the run's KMS role (the role tag kms
+# is allow-listed and the issuer published first, by conf_proof). The
+# worker pulls the image from the run's private ECR with the run's ECR
+# login, which verify puts in the create (--sealed-probe-registry-auth-file,
+# a 0600 file, gone once verify is done). The probe tries the worker,
+# another pod, the Kubernetes API and cloud metadata, and answers through
+# the toolbox port proxy with an attestation document verify checks itself.
+# Only verify's sealed line is read: PASS is a pass, a skip ("not proven")
+# is NOT-PROVEN, a FAIL is a FAIL; verify exits 1 on any failed rule, which
+# ends nothing here. verify deletes its sandbox; the kit deletes it again
+# (drop_made) by the ID verify's line names, or, when verify printed no
+# line, by the ID of its stderr note, both read before the mask. Expect NOT-PROVEN
+# today: a server before #1704 does not push a Firecracker sandbox's exposed
+# ports to its agent ("403 port not exposed"), and this run's KMS guest is
+# behind the egress gateway. verify reads the gateway's own refusals on DNS
+# and 80/443 (its canaries, and a step past the connection), but the
+# gateway also refuses at once what its allow list does not name (another
+# pod's ports), and a refusal at once proves nothing.
+conf_wall() {
+  local img out auth raw line res rawdetail detail sid
+  out="$sd/evidence/conf-wall.json"
+  # verify's output before the mask, which would turn a run of 12 digits
+  # in the sandbox's ID into <account>: the backstop's ID comes from it.
+  # Readable by this user only, outside evidence/, and gone once read
+  # (on_exit removes it, and the ECR login, if the run stops here).
+  raw="$sd/conf-wall.raw.json"
+  local cli_raw_err="$sd/conf-wall.raw.err"
+  if ! img="$(probe_image)"; then
+    result FAIL conf-wall "no aerolvm-netprobe image tagged ${T1:-} in the run's ECR (build-job.yaml builds it)"
+    return 0
+  fi
+  auth="$sd/ecr-auth.json"
+  if ! ecr_auth_file "$auth"; then
+    rm -f "$auth"
+    result FAIL conf-wall "no ECR login for the probe image (aws ecr get-login-password failed)"
+    return 0
+  fi
+  (umask 077 && : > "$raw" && : > "$cli_raw_err")
+  KUBECONFIG="$sd/kubeconfig" cli k8s verify --namespace "$ns" --worker-namespace "$workers" --release "$release" --cluster "$cname" \
+    --skip-signatures --probe-runtimes gvisor --probe-image "$ALPINE" \
+    --sealed-probe --sealed-probe-image "$img" --sealed-probe-registry-auth-file "$auth" \
+    --role-tag kms --aws-role-arn "$1" --json > "$raw" || true
+  rm -f "$auth"
+  masked < "$raw" > "$out" || true
+  line="$(jq -c --arg n "$conf_wall_rule" '[.checks[]? | select(.name == $n)] | first // empty' "$raw" 2>/dev/null || true)"
+  res="$(jq -r '.result // empty' <<<"$line" 2>/dev/null || true)"
+  # Each pipe ends in || true: pipefail is on, and head closing the pipe on
+  # a long line, or no stderr file (verify wrote nothing to it), would
+  # otherwise end the whole proof here.
+  rawdetail="$(jq -r '.detail // empty' <<<"$line" 2>/dev/null || true)"
+  detail="$(masked <<<"$rawdetail" | head -c 600 || true)"
+  sid="$(sed -n 's/^the probe sandbox \([^ ,]*\),.*/\1/p' <<<"$rawdetail")"
+  [[ -n "$sid" ]] || sid="$(sed -n 's/.*aerolvm: sealed probe: sandbox \([^ ]*\) made.*/\1/p' "$cli_raw_err" 2>/dev/null | tail -n 1 || true)"
+  rm -f "$raw" "$cli_raw_err"
+  made "$sid"
+  case "$res" in
+    pass) result PASS conf-wall "$detail" ;;
+    skip) result NOT-PROVEN conf-wall "$detail" ;;
+    fail) result FAIL conf-wall "$detail" ;;
+    *) result FAIL conf-wall "verify printed no line for the sealed probe (evidence/conf-wall.json; its errors in evidence/cli.err)" ;;
+  esac
+  drop_made
+}
+# probe_image: the run's aerolvm-netprobe image, named by its digest (a
+# confidential create takes only that), from the run's ECR.
+probe_image() {
+  local reg dg
+  reg="$(tfout ecr_registry)"
+  if [[ "$dry" == 1 ]]; then echo "$reg/aerolvm-netprobe@sha256:$(printf '%064d' 0)"; return 0; fi
+  dg="$(aws ecr describe-images --region "$(tfout region)" --repository-name "$name/aerolvm-netprobe" \
+    --image-ids imageTag="${T1:-}" --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true)"
+  [[ "$dg" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  echo "$reg/aerolvm-netprobe@$dg"
+}
+# ecr_auth_file <file>: the run's ECR login as verify's
+# --sealed-probe-registry-auth-file takes it ({"server", "username",
+# "password"}), readable by this user only. The password reaches jq through
+# its environment, never a command line, and is never printed.
+ecr_auth_file() {
+  local reg
+  reg="$(tfout ecr_registry)"
+  (
+    umask 077
+    if [[ "$dry" == 1 ]]; then
+      jq -n --arg s "${reg%%/*}" '{server: $s, username: "AWS", password: "dry-run"}' > "$1"
+      exit 0
+    fi
+    M2E_ECR_PASS="$(aws ecr get-login-password --region "$(tfout region)" 2>/dev/null)" || exit 1
+    [[ -n "$M2E_ECR_PASS" ]] || exit 1
+    export M2E_ECR_PASS
+    jq -n --arg s "${reg%%/*}" '{server: $s, username: "AWS", password: env.M2E_ECR_PASS}' > "$1"
+  )
+}
 conf_proof_steps() {
   local role envk pub owner img dig canary put box aid eid out w m dst want key bucket
   role="$(kms_env ROLE_ARN)"; envk="$(kms_env ENV_KEY_ARN)"; pub="$(kms_env ENV_PUBLIC_KEY)"
@@ -727,6 +831,10 @@ conf_proof_steps() {
   if publish_issuer; then
     result PASS conf-issuer "the issuer documents published again: servers sign at cluster version 25+ (evidence/issuer-signing.json) and the JWKS held still for 35 s"
   else result FAIL conf-issuer "the issuer documents did not publish again (above): STS could not check a guest's token"; return 0; fi
+  # The sealed pool's own walls, from inside (verify --sealed-probe): its
+  # guest gets its token as A's and E's do, so after the role tag and the
+  # issuer.
+  conf_wall "$role"
   owner="$(body_of "$(api GET /v1/confidential)" | jq -r '.owner // ""' 2>/dev/null || true)"
   img="$(pinned_image)" || { result FAIL conf-image "could not read python:3.12-alpine's digest on ECR Public"; return 0; }
   dig="${img##*@}"
@@ -861,7 +969,14 @@ cli() {
   if [[ "$dry" == 1 ]]; then x aerolvm "$@"; echo '{}'; return 0; fi
   [[ -x "$sd/aerolvm" ]] || { echo "cli: no $sd/aerolvm: the preflight builds it before anything is paid for" >&2; return 1; }
   gw_up || true
-  SB_API_URL="http://127.0.0.1:$gw_lport" SB_PAT_TOKEN="$(cat "$(token_file)")" "$sd/aerolvm" "$@" 2> >(masked >> "$sd/evidence/cli.err")
+  if [[ -n "${cli_raw_err:-}" ]]; then
+    # A caller that reads an ID from the CLI's stderr (conf_wall) gets it
+    # before the mask: the mask can turn a run of 12 digits in an ID into
+    # <account>. The evidence copy is masked as ever.
+    SB_API_URL="http://127.0.0.1:$gw_lport" SB_PAT_TOKEN="$(cat "$(token_file)")" "$sd/aerolvm" "$@" 2> >(tee -a "$cli_raw_err" | masked >> "$sd/evidence/cli.err")
+  else
+    SB_API_URL="http://127.0.0.1:$gw_lport" SB_PAT_TOKEN="$(cat "$(token_file)")" "$sd/aerolvm" "$@" 2> >(masked >> "$sd/evidence/cli.err")
+  fi
 }
 # seal_env <public key> <key ARN> <image digest> <owner> <command JSON>:
 # the env on stdin sealed as the SDKs seal it (pkg/envbox), for the sealed
@@ -886,6 +1001,10 @@ envbox_seal_build() { (cd "$(src_tree)" && go build -o "$sd/envbox-seal" ./integ
 # aerolvm_build: the aerolvm CLI from the build commit into $sd, for verify
 # and cli. Only the preflight builds it.
 aerolvm_build() { (cd "$(src_tree)" && go build -o "$sd/aerolvm" ./cmd/aerolvm); }
+# netprobe_build: the probe program conf-wall's image runs
+# (cmd/aerolvm-netprobe), from the build commit into $sd, for the
+# preflight's run on loopback (pf_netprobe). Only the preflight builds it.
+netprobe_build() { (cd "$(src_tree)" && CGO_ENABLED=0 go build -o "$sd/aerolvm-netprobe" ./cmd/aerolvm-netprobe); }
 sha256_hex() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }
 # pinned_image: python:3.12-alpine on ECR Public, named by its index digest
 # (a confidential create takes only an image named by digest).
@@ -956,53 +1075,99 @@ canary_put() {
   echo ""
 }
 # audit_read <id>: the sandbox's whole audit log as one JSON object,
-# {"events": [...], "coverage": {...}, "capped": true|false}: every page of
-# GET .../audit (limit=1000, the most a page holds, then next_cursor), at
-# most 20. A page holds 100 by default, oldest first, so a later node's
-# records (a moved sandbox's) may not be on the first. The coverage is the
-# first page's. capped is true when the 20th page still named a next page:
-# records were left unread, so a check that did not find what it needs
-# cannot say they are not there (audit_capped).
+# {"events": [...], "coverage": {...}, "complete": true|false, "why": "..."}:
+# every page of GET .../audit (limit=1000, the most a page holds), following
+# next_cursor until a page names none, as the SDKs page it. A busy
+# sandbox's log runs past any small fixed count (an earlier cap of 20 pages
+# left every record after the 20,000th unread, and the check graded on
+# that); AUDIT_MAX_PAGES (10,000 pages, ten million records) is only a
+# backstop against a server that names a new cursor on every page, so a
+# live run cannot hang there with its cluster up; AUDIT_MAX_SECONDS (900)
+# bounds the same read in time, as 10,000 pages take about 15 minutes. A
+# page holds 100 by default, oldest first, so a later node's records (a
+# moved sandbox's) may be on any page. The coverage is the first page's.
+# A record that comes back twice (the same record under a new cursor)
+# counts once: the records are kept unique by their event ID (a record
+# with none, by all its fields), so a copy with a field more or less is
+# still the same record.
+#
+# complete is false, with why, when a page did not come back whole: an
+# answer other than 200, a body with no list of records, a next cursor
+# already read (a server that would loop), or AUDIT_MAX_PAGES pages read,
+# or AUDIT_MAX_SECONDS gone, with the log not yet ended. The read stops there, so the
+# records after it were not read, and a check can neither say a record is
+# missing nor grade on a part of the log (audit_incomplete). Before, a
+# failed page ended the read as if it were the last, and a check could
+# FAIL on records it never read.
+AUDIT_MAX_PAGES=10000
+AUDIT_MAX_SECONDS=900
 audit_read() {
-  local cur="" body n=0 pages capped=false
+  local cur="" out code body err n=0 pages why="" start=$SECONDS
+  local -A seen=()
   pages="$(mktemp "$sd/.audit.XXXXXX")"
-  while (( n < 20 )); do
-    body="$(body_of "$(api GET "/v1/sandboxes/$1/audit?limit=1000${cur:+&cursor=$cur}")")"
-    [[ -n "$body" ]] || body='{}'
-    printf '%s\n' "$body" >> "$pages"
-    cur="$(jq -r '.next_cursor // "" | @uri' <<<"$body" 2>/dev/null || true)"
+  while :; do
+    out="$(api GET "/v1/sandboxes/$1/audit?limit=1000${cur:+&cursor=$cur}")"
+    code="$(code_of "$out")"
+    body="$(body_of "$out")"
     n=$((n + 1))
+    if [[ "$code" != 200 ]]; then
+      err="$(jq -r '.error // empty | tostring | gsub("\\s+"; " ")' <<<"$body" 2>/dev/null | masked | cut -c1-200 || true)"
+      why="page $n answered $code${err:+: $err}"
+      break
+    fi
+    if ! jq -e 'type == "object" and ((.events // []) | type == "array")' >/dev/null 2>&1 <<<"$body"; then
+      why="page $n answered 200 with no list of records"
+      break
+    fi
+    printf '%s\n' "$body" >> "$pages"
+    cur="$(jq -r '.next_cursor // "" | @uri' <<<"$body" 2>/dev/null)" || { why="page $n named a next cursor that could not be read"; break; }
     [[ -n "$cur" ]] || break
+    if [[ -n "${seen[$cur]:-}" ]]; then
+      why="page $n named a next cursor already read"
+      break
+    fi
+    seen[$cur]=1
+    if (( n >= AUDIT_MAX_PAGES )); then
+      why="read $n pages and the log had not ended"
+      break
+    fi
+    if (( SECONDS - start >= AUDIT_MAX_SECONDS )); then
+      why="read $n pages in $(( SECONDS - start ))s and the log had not ended"
+      break
+    fi
   done
-  [[ -z "$cur" ]] || capped=true
-  jq -sc --argjson capped "$capped" '{events: [.[].events[]?], coverage: (.[0].coverage // {}), capped: $capped}' "$pages" 2>/dev/null || echo '{}'
+  jq -sc --arg why "$why" '{events: ([.[].events[]?] | unique_by(if (.event_id // "") != "" then .event_id else tojson end)), coverage: (.[0].coverage // {}), complete: ($why == ""), why: $why}' "$pages" 2>/dev/null ||
+    jq -nc --arg why "${why:-the pages could not be read back}" '{events: [], coverage: {}, complete: false, why: $why}'
   rm -f "$pages"
 }
-# audit_capped <item>: reads audit_read's object; prints true, and says a
-# NOTE, when the read stopped at its cap with records left; else false.
-audit_capped() {
-  if [[ "$(jq -r '.capped // false' 2>/dev/null || true)" == true ]]; then
-    say "NOTE: $1: the audit read stopped at 20 pages of 1000 records; later records were not read"
-    echo true
-  else
-    echo false
-  fi
+# audit_incomplete <item>: reads audit_read's object; prints why the read
+# was cut short, and says it in a NOTE, or prints nothing when it read
+# every page.
+audit_incomplete() {
+  local o why
+  o="$(cat)"
+  [[ "$(jq -r '.complete // false' <<<"$o" 2>/dev/null || true)" == true ]] && return 0
+  why="$(jq -r '.why // ""' <<<"$o" 2>/dev/null || true)"
+  why="${why:-the read gave no answer}"
+  say "NOTE: $1: the audit read was cut short ($why); the records after it were not read"
+  echo "$why"
 }
 # audited <item> <id> <n>: the sandbox's audit log (GET .../audit) has at
 # least n verified guest_attestation records and at least n tokens released
 # after an attestation (identity.token_issued, release=attested). More is
 # normal: the guest's token is refreshed, each time after an attestation.
-# Fewer, when the read stopped at its cap, is NOT-PROVEN: the rest may be
-# in the records left unread.
+# A read cut short is NOT-PROVEN, whatever it found: the grade is on the
+# whole log or on none of it.
 audited() {
-  local body att rel capped what
+  local body att rel short what
   body="$(audit_read "$2")"
-  capped="$(audit_capped "$1" <<<"$body")"
+  short="$(audit_incomplete "$1" <<<"$body")"
   att="$(jq '[.events[]? | select(.kind == "guest_attestation" and .reason == "verified" and .result == "success")] | length' <<<"$body" 2>/dev/null || echo 0)"
   rel="$(jq '[.events[]? | select(.kind == "identity.token_issued" and ((.reason // "") | split(" ") | index("release=attested")))] | length' <<<"$body" 2>/dev/null || echo 0)"
   what="$2: $att verified attestations, $rel tokens released after one (want at least $3 of each)"
-  if [[ "$dry" == 1 ]] || [[ "${att:-0}" -ge "$3" && "${rel:-0}" -ge "$3" ]]; then result PASS "$1" "$what"
-  elif [[ "$capped" == true ]]; then result NOT-PROVEN "$1" "$what; the audit read stopped at 20 pages of 1000 records, and the rest were not read"
+  if [[ "$dry" == 1 ]]; then result PASS "$1" "$what"
+  elif [[ -n "$short" ]]; then result NOT-PROVEN "$1" "$what; the audit read was cut short ($short), and the records after it were not read"
+  elif [[ "${att:-0}" -ge "$3" && "${rel:-0}" -ge "$3" ]]; then result PASS "$1" "$what"
   else result FAIL "$1" "$what"; fi
 }
 # audited_on <item> <id> <node>: after a move, the sandbox's audit log has
@@ -1012,21 +1177,22 @@ audited() {
 # (internal/service/secret_audit_query.go), and a move carries none: once
 # the drained worker is gone its records are coverage.missing, so the
 # earlier ones cannot be counted. The read's coverage goes to evidence.
-# None found, when the read stopped at its cap, is NOT-PROVEN. No target
-# (the placement named no owner after the move) is a FAIL, cap or not: no
+# A read cut short is NOT-PROVEN, whatever it found. No target (the
+# placement named no owner after the move) is a FAIL, cut short or not: no
 # record can be the new worker's when there is none, so the unread pages
 # cannot hold what the check needs.
 audited_on() {
-  local body att rel cov capped what
+  local body att rel cov short what
   body="$(audit_read "$2")"
-  capped="$(audit_capped "$1" <<<"$body")"
+  short="$(audit_incomplete "$1" <<<"$body")"
   cov="$(jq -c '.coverage // {}' <<<"$body" 2>/dev/null || echo '{}')"
   echo "$cov" | ev "$sd/evidence/$1-coverage.json"
   att="$(jq --arg n "${3:-}" '[.events[]? | select(.kind == "guest_attestation" and .reason == "verified" and .result == "success" and .node_id == $n)] | length' <<<"$body" 2>/dev/null || echo 0)"
   rel="$(jq --arg n "${3:-}" '[.events[]? | select(.kind == "identity.token_issued" and .node_id == $n and ((.reason // "") | split(" ") | index("release=attested")))] | length' <<<"$body" 2>/dev/null || echo 0)"
   what="$att verified attestations, $rel tokens released after one there (want at least 1 of each; the read's coverage $(masked <<<"$cov"))"
-  if [[ "$dry" == 1 ]] || [[ -n "${3:-}" && "${att:-0}" -ge 1 && "${rel:-0}" -ge 1 ]]; then result PASS "$1" "$2 on the target ${3:-}: $what"
+  if [[ "$dry" == 1 ]]; then result PASS "$1" "$2 on the target ${3:-}: $what"
   elif [[ -z "${3:-}" ]]; then result FAIL "$1" "$2 has no target worker (the placement named no owner after the move), so no record can be from one; the read's coverage $(masked <<<"$cov")"
-  elif [[ "$capped" == true ]]; then result NOT-PROVEN "$1" "$2 on the target $3: $what; the audit read stopped at 20 pages of 1000 records, and the rest were not read"
+  elif [[ -n "$short" ]]; then result NOT-PROVEN "$1" "$2 on the target $3: $what; the audit read was cut short ($short), and the records after it were not read"
+  elif [[ "${att:-0}" -ge 1 && "${rel:-0}" -ge 1 ]]; then result PASS "$1" "$2 on the target $3: $what"
   else result FAIL "$1" "$2 on the target $3: $what"; fi
 }

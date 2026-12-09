@@ -40,6 +40,9 @@ type fakeResolver struct {
 	// mask, when set, is returned as PortEndpoint.MaskRequestHost so wake-path
 	// Host-rewrite behavior can be exercised.
 	mask string
+	// grace is returned as PortEndpoint.ReadyGrace (a confidential
+	// sandbox whose agent holds its program for its first token).
+	grace time.Duration
 }
 
 func (f *fakeResolver) WakeAwarePortTarget(_ context.Context, id string, port int) (service.PortEndpoint, error) {
@@ -49,7 +52,7 @@ func (f *fakeResolver) WakeAwarePortTarget(_ context.Context, id string, port in
 	if f.err != nil {
 		return service.PortEndpoint{}, f.err
 	}
-	return service.PortEndpoint{URL: f.target, MaskRequestHost: f.mask}, nil
+	return service.PortEndpoint{URL: f.target, MaskRequestHost: f.mask, ReadyGrace: f.grace}, nil
 }
 
 func (f *fakeResolver) TouchSandbox(_ context.Context, id string) error {
@@ -520,6 +523,75 @@ func TestHTTPWakeHoldsUntilUpstreamPortReady(t *testing.T) {
 	}
 	if got := rec.Body.String(); got != "ready" {
 		t.Fatalf("body = %q, want %q", got, "ready")
+	}
+}
+
+// A confidential sandbox's agent holds its program, and so its port, until
+// its first token is in. The resolver says how long (ReadyGrace), and the
+// wake waits that much longer than its usual budget: a port that binds
+// after the budget but within the grace answers 200. With no grace the
+// same wake answers 503.
+func TestHTTPWakeWaitsOutTheEndpointsReadyGrace(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		grace time.Duration
+		want  int
+	}{
+		{"grace covers the hold", 3 * time.Second, http.StatusOK},
+		{"no grace", 0, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "ready")
+			}))
+			defer upstream.Close()
+			prev := dialUpstream
+			t.Cleanup(func() { dialUpstream = prev })
+			// The port binds 400ms after the wake: past the 100ms budget.
+			start := time.Now()
+			dialUpstream = func(ctx context.Context, addr string) (net.Conn, error) {
+				if time.Since(start) < 400*time.Millisecond {
+					return nil, errors.New("connection refused")
+				}
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", addr)
+			}
+			mux := http.NewServeMux()
+			RegisterRoutes(mux, Deps{
+				Resolver:             &fakeResolver{target: upstream.URL, grace: tc.grace},
+				Logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
+				MaxBufferBytes:       1024,
+				UpstreamReadyTimeout: 100 * time.Millisecond,
+			})
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/__ingress/http/sb-held/3000/api", nil))
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d; body=%q", rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+}
+
+// The grace adds to the readiness budget; it does not replace it. With a
+// port that never binds, the 503 comes no sooner than the budget plus
+// the grace, so a grace that replaced the budget would answer early.
+func TestHTTPWakeGraceAddsToTheBudget(t *testing.T) {
+	prev := dialUpstream
+	t.Cleanup(func() { dialUpstream = prev })
+	dialUpstream = func(context.Context, string) (net.Conn, error) { return nil, errors.New("connection refused") }
+	mux := http.NewServeMux()
+	const budget, grace = 300 * time.Millisecond, 300 * time.Millisecond
+	RegisterRoutes(mux, Deps{
+		Resolver:             &fakeResolver{target: "http://10.0.0.9:3000", grace: grace},
+		Logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
+		MaxBufferBytes:       1024,
+		UpstreamReadyTimeout: budget,
+	})
+	began := time.Now()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/__ingress/http/sb-held/3000/api", nil))
+	if took := time.Since(began); rec.Code != http.StatusServiceUnavailable || took < budget+grace {
+		t.Fatalf("status %d after %s, want 503 after at least %s", rec.Code, took, budget+grace)
 	}
 }
 

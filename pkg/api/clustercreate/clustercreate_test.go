@@ -1,6 +1,7 @@
 package clustercreate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +11,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -966,6 +969,9 @@ func TestPrepare_ReservePaths(t *testing.T) {
 			wantOK         bool
 			wantDecisionID string
 			wantForwards   int
+			// wantNot are words the answer must not carry (an internal address,
+			// a certificate host).
+			wantNot []string
 		}{
 			{
 				name:           "preferred_id_conflict_local_owner_reuses_reservation",
@@ -1046,6 +1052,26 @@ func TestPrepare_ReservePaths(t *testing.T) {
 			{name: "capacity_exceeded", err: cluster.ErrCapacityExceeded, wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "30"},
 			{name: "no_target_after_reserve", err: cluster.ErrNoPlacementTarget, wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "30"},
 			{name: "generic", err: errors.New("raft commit timed out"), wantStatus: http.StatusServiceUnavailable},
+			// A leader change and a cluster TLS failure get the API table's
+			// answers, as on every other route: before, the generic 503 with no
+			// Retry-After carried the leader's internal address or the
+			// certificate's host names.
+			{name: "leader_change_hides_the_address", err: fmt.Errorf("%w: leader-forward apply: Post \"https://10.0.3.17:7443/internal/apply\": dial tcp 10.0.3.17:7443: connect: connection refused", cluster.ErrNotLeader),
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"10.0.3.17", "7443"}},
+			{name: "cluster_tls_is_a_fixed_500", err: fmt.Errorf("%w: leader-forward apply: tls: failed to verify certificate: x509: certificate is valid for node-7.internal, not 10.0.3.17", cluster.ErrClusterTLS),
+				wantStatus: http.StatusInternalServerError, wantNot: []string{"x509", "node-7", "10.0.3.17"}},
+			// Errors the API table does not know, from a call between nodes:
+			// fixed words with a short Retry-After, never the URL. A slow
+			// leader on a server node (the reserve's deadline ends during the
+			// forward), with and without the *url.Error the forward used to
+			// keep, and a raw transport error from a worker or ingress node's
+			// control-plane call.
+			{name: "slow_leader_deadline_hides_the_address", err: fmt.Errorf("cluster: leader-forward apply: %w", &url.Error{Op: "Post", URL: "https://10.0.3.17:7443/internal/apply", Err: context.DeadlineExceeded}),
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"10.0.3.17", "7443", "deadline"}},
+			{name: "slow_leader_deadline_without_url", err: fmt.Errorf("cluster: leader-forward apply: %w", context.DeadlineExceeded),
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds)},
+			{name: "agent_raw_transport_error_hides_the_address", err: &url.Error{Op: "Post", URL: "https://10.0.3.17:7443/v1/cluster/internal/apply", Err: errors.New("read: connection reset by peer")},
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"10.0.3.17", "7443", "reset"}},
 		}
 
 		for _, tc := range tests {
@@ -1061,9 +1087,15 @@ func TestPrepare_ReservePaths(t *testing.T) {
 				svc := testServiceWithCluster(stub)
 				w := httptest.NewRecorder()
 				var status int
-				decision, ok := Prepare(w, httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), svc, models.CreateSandboxRequest{Image: "alpine:3.20"}, func(_ http.ResponseWriter, code int, _, _ string) {
-					status = code
+				var message string
+				decision, ok := Prepare(w, httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), svc, models.CreateSandboxRequest{Image: "alpine:3.20"}, func(_ http.ResponseWriter, code int, _, msg string) {
+					status, message = code, msg
 				}, tc.opts)
+				for _, word := range tc.wantNot {
+					if strings.Contains(message, word) {
+						t.Fatalf("answer %q carries %q", message, word)
+					}
+				}
 				if ok != tc.wantOK {
 					t.Fatalf("ok = %v, want %v", ok, tc.wantOK)
 				}
@@ -1888,4 +1920,37 @@ func TestAwaitOwner(t *testing.T) {
 			t.Fatalf("awaitOwner ignored a cancelled request for %v", took)
 		}
 	})
+}
+
+// WritePeerCallFailure with no logger still answers the fixed 503 with
+// Retry-After, and leaves an error that is not a failed call between
+// nodes to its caller.
+func TestWritePeerCallFailureWithoutLogger(t *testing.T) {
+	var status int
+	var message string
+	write := func(w http.ResponseWriter, s int, _ string, m string) { status, message = s, m }
+
+	rr := httptest.NewRecorder()
+	err := &url.Error{Op: "Post", URL: "https://10.0.3.17:7443/internal/apply", Err: errors.New("read: connection reset by peer")}
+	if !WritePeerCallFailure(rr, err, "placement commit", write, nil) {
+		t.Fatal("a transport error was not answered")
+	}
+	if status != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds) || strings.Contains(message, "10.0.3.17") {
+		t.Fatalf("answer = %d %q (Retry-After %q), want the fixed 503", status, message, rr.Header().Get("Retry-After"))
+	}
+
+	rr = httptest.NewRecorder()
+	if WritePeerCallFailure(rr, errors.New("raft commit timed out"), "placement commit", write, nil) || rr.Header().Get("Retry-After") != "" {
+		t.Fatal("an error that is not a call between nodes was answered")
+	}
+
+	// With a logger, the whole error (address included) goes to the log,
+	// never to the answer.
+	var logs bytes.Buffer
+	if !WritePeerCallFailure(httptest.NewRecorder(), err, "reserve placement", write, slog.New(slog.NewTextHandler(&logs, nil))) {
+		t.Fatal("a transport error was not answered")
+	}
+	if !strings.Contains(logs.String(), "10.0.3.17:7443") || !strings.Contains(logs.String(), "step=\"reserve placement\"") {
+		t.Fatalf("log %q lacks the whole error or the step", logs.String())
+	}
 }

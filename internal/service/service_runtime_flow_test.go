@@ -156,14 +156,31 @@ func (r *recordingRuntime) Resize(context.Context, string, models.ResizeSandboxR
 }
 
 func (r *recordingRuntime) Inspect(_ context.Context, ref string) (*models.SandboxRuntimeState, error) {
-	if r.inspect != nil {
-		if state, ok := r.inspect[ref]; ok {
-			copy := *state
-			return &copy, nil
-		}
+	r.mu.Lock()
+	state, ok := r.inspect[ref]
+	r.mu.Unlock()
+	if ok {
+		copy := *state
+		return &copy, nil
 	}
 	// What a real driver answers for a container it has never heard of.
 	return nil, fmt.Errorf("container %s: %w", ref, runtime.ErrInstanceNotFound)
+}
+
+// setRunning makes Inspect of ref answer that sandbox id runs at ip, as a
+// driver does for a container it runs.
+func (r *recordingRuntime) setRunning(ref, id, ip string) {
+	r.setInspect(ref, &models.SandboxRuntimeState{SandboxID: id, ContainerID: ref, ContainerIP: ip, Status: models.SandboxStatusStarted})
+}
+
+// setInspect makes Inspect of ref answer st.
+func (r *recordingRuntime) setInspect(ref string, st *models.SandboxRuntimeState) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.inspect == nil {
+		r.inspect = map[string]*models.SandboxRuntimeState{}
+	}
+	r.inspect[ref] = st
 }
 
 func (r *recordingRuntime) ListManaged(_ context.Context) (map[string]*models.SandboxRuntimeState, error) {

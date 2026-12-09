@@ -196,7 +196,7 @@ func TestPrepareBuiltImageCreateKeepsTheFloor(t *testing.T) {
 	}
 
 	stub.selectReqs = nil
-	stub.selectErr = models.DefaultRuntimeTooWeakError("runc-a", models.RuntimeDocker, models.RuntimeGvisor)
+	stub.selectErr = models.DefaultRuntimeTooWeakError(models.RuntimeDocker, models.RuntimeGvisor)
 	w := httptest.NewRecorder()
 	if _, ok := Prepare(w, httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), svc, models.CreateSandboxRequest{Image: image}, apihttpWriteErrorCode, PrepareOptions{}); ok {
 		t.Fatal("Prepare ok on a refusal")
@@ -204,6 +204,10 @@ func TestPrepareBuiltImageCreateKeepsTheFloor(t *testing.T) {
 	if w.Code != http.StatusConflict || w.Header().Get("Retry-After") != "" || !strings.Contains(w.Body.String(), models.ErrorCodeDefaultRuntimeTooWeak) ||
 		!strings.Contains(w.Body.String(), `runtime: \"docker\"`) {
 		t.Fatalf("refusal = %d (Retry-After %q) %s, want 409 default_runtime_too_weak naming runtime: docker, no Retry-After", w.Code, w.Header().Get("Retry-After"), w.Body.String())
+	}
+	// The tenant's text names no node; the create was bound to runc-a.
+	if strings.Contains(w.Body.String(), "runc-a") {
+		t.Fatalf("refusal %s names the node", w.Body.String())
 	}
 }
 

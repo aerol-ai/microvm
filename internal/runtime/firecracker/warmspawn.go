@@ -365,6 +365,18 @@ func (w *warmHandle) APISocket() string    { return w.handle.APISocket() }
 func (w *warmHandle) hasRootOverlay() bool { return w.rootOverlay }
 func (w *warmHandle) RunDir() string       { return w.handle.RunDir() }
 func (w *warmHandle) Pid() int             { return w.handle.Pid() }
+
+// Kill ends the warm VM through its own handle: in privilege mode split
+// that is the root helper's kill (splitVMM.Kill), as a signal from sandboxd
+// to a VM the helper started is refused. A claim's rollback and Destroy
+// reach it through warmDestroyHandle.Kill.
+func (w *warmHandle) Kill() error { return w.handle.Kill() }
+
+// Cleanup removes the warm VM's run dir, as Shutdown does once the VM is
+// down: for a VM that only a Kill ended (a held claim, freed by the
+// driver's retrier).
+func (w *warmHandle) Cleanup() error { return w.handle.Cleanup() }
+
 func (w *warmHandle) setTapOwner(owner string) {
 	w.ownerMu.Lock()
 	w.tapOwner = owner

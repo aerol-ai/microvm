@@ -667,3 +667,102 @@ func TestPool_ReapReleased_DeleteError(t *testing.T) {
 		t.Fatal("expected error when delete fails after successful list")
 	}
 }
+
+// ReleaseSlot releases the one row it names, and only under its sandbox.
+func TestPool_ReleaseSlot(t *testing.T) {
+	ctx := context.Background()
+	p, st := newTestPool(t)
+	now := time.Now().UTC()
+	if err := p.RecordSpawning(ctx, "vmms-a", "tpl-a", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.RecordLoaded(ctx, "vmms-a", "/api", "/dir", 3, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Acquire(ctx, "tpl-a", "sb1", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ReleaseSlot(ctx, "vmms-a", "sb-other", now); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetFirecrackerVMMSlotByID(ctx, "vmms-a"); got == nil || got.Status != store.FirecrackerVMMSlotStatusAllocated {
+		t.Fatalf("after a release under another sandbox: %+v", got)
+	}
+	if err := p.ReleaseSlot(ctx, "vmms-a", "sb1", now); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetFirecrackerVMMSlotByID(ctx, "vmms-a"); got == nil || got.Status != store.FirecrackerVMMSlotStatusReleased {
+		t.Fatalf("after its release: %+v", got)
+	}
+	if err := p.ReleaseSlot(ctx, "", "sb1", now); err == nil {
+		t.Fatal("a release with no slot id succeeded")
+	}
+}
+
+// A retried claim under a sandbox ID that already owns a row (its VM held
+// because it did not stop, or still in use) gets that row back from the
+// store, with no handle: it is a miss, and the row stays allocated. Before,
+// the pool took it for an orphan and released it, so the refill started one
+// more VM while the held one still used its memory. A real orphan (a row
+// this call claimed, with no handle after a restart) is still released, and
+// only that row.
+func TestPool_AcquireWithHandleLeavesARowItDidNotClaim(t *testing.T) {
+	ctx := context.Background()
+	p, st := newTestPool(t)
+	now := time.Now().UTC()
+	for _, id := range []string{"vmms-held", "vmms-spare"} {
+		if err := p.RecordSpawning(ctx, id, "tpl-a", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.RecordLoaded(ctx, "vmms-held", "/api", "/dir", 3, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.RecordLoaded(ctx, "vmms-spare", "/api2", "/dir2", 4, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	p.registerHandle("vmms-held", &stubHandle{api: "/api", run: "/dir"})
+	p.registerHandle("vmms-spare", &stubHandle{api: "/api2", run: "/dir2"})
+
+	slot, h, err := p.AcquireWithHandle(ctx, "tpl-a", "sb1", now)
+	if err != nil || h == nil || slot.ID != "vmms-held" {
+		t.Fatalf("first claim: %+v, %v, %v", slot, h, err)
+	}
+	// The retry under the same ID: the store returns vmms-held again.
+	if _, _, err := p.AcquireWithHandle(ctx, "tpl-a", "sb1", now.Add(time.Second)); !errors.Is(err, ErrNoLoadedSlot) {
+		t.Fatalf("retry = %v, want a miss", err)
+	}
+	if got, _ := st.GetFirecrackerVMMSlotByID(ctx, "vmms-held"); got == nil || got.Status != store.FirecrackerVMMSlotStatusAllocated || got.SandboxID != "sb1" {
+		t.Fatalf("the held row after the retry = %+v, want still allocated to sb1", got)
+	}
+	if got, _ := st.GetFirecrackerVMMSlotByID(ctx, "vmms-spare"); got == nil || got.Status != store.FirecrackerVMMSlotStatusLoaded {
+		t.Fatalf("the spare row = %+v, want loaded", got)
+	}
+
+	// A real orphan: a loaded row with no handle, claimed by this call.
+	if err := p.RecordSpawning(ctx, "vmms-orphan", "tpl-b", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.RecordLoaded(ctx, "vmms-orphan", "/api3", "/dir3", 5, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.AcquireWithHandle(ctx, "tpl-b", "sb2", now); !errors.Is(err, ErrNoLoadedSlot) {
+		t.Fatalf("orphan claim = %v, want a miss", err)
+	}
+	if got, _ := st.GetFirecrackerVMMSlotByID(ctx, "vmms-orphan"); got == nil || got.Status != store.FirecrackerVMMSlotStatusReleased {
+		t.Fatalf("the orphan row = %+v, want released", got)
+	}
+	if got, _ := st.GetFirecrackerVMMSlotByID(ctx, "vmms-held"); got == nil || got.Status != store.FirecrackerVMMSlotStatusAllocated {
+		t.Fatalf("the held row after an orphan claim elsewhere = %+v", got)
+	}
+}
+
+// A nil handle is never parked: a claim of its slot is an orphan, not a hit
+// with no VM.
+func TestPool_RegisterHandleIgnoresNil(t *testing.T) {
+	p, _ := newTestPool(t)
+	p.registerHandle("vmms-nil", nil)
+	if _, ok := p.takeHandle("vmms-nil"); ok {
+		t.Fatal("a nil handle was parked")
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
 	"github.com/aerol-ai/microvm/internal/agenttools/agenttoolstest"
@@ -130,6 +131,15 @@ type fakeK8s struct {
 	podReads     int
 	crossOut     string
 	crossErr     error
+	// The sandboxes it holds (hold): each hold asked for, as "runtime image
+	// zone"; the worker each held pod runs on, by name (the holds made are
+	// named probe-1, probe-2, … in order); what makes every hold after the
+	// first fail; and each pod released, in order.
+	holds     []string
+	made      int
+	heldOn    map[string]string
+	secondErr error
+	released  []string
 }
 
 // goodK8s is a clean single-mode install: every check passes.
@@ -152,6 +162,16 @@ func (f *fakeK8s) env() k8sEnv {
 			switch {
 			case args[0] == "get" && args[1] == "aerolnodes":
 				return answer(f.aerolNodes)
+			case args[0] == "get" && args[1] == "pod":
+				node, ok := f.heldOn[args[2]]
+				if !ok {
+					return nil, errors.New(`Error from server (NotFound): pods "` + args[2] + `" not found`)
+				}
+				labels := ""
+				if node != "" {
+					labels = `"aerolvm.io/node":"` + node + `"`
+				}
+				return []byte(`{"metadata":{"name":"` + args[2] + `","labels":{` + labels + `}}}`), nil
 			case args[0] == "get" && args[1] == "pods" && args[3] == "kube-system":
 				return answer(f.dnsPods)
 			case args[0] == "get" && args[1] == "pods" && args[3] == k8sSandboxNS:
@@ -223,12 +243,35 @@ func (f *fakeK8s) env() k8sEnv {
 			if err := f.probeErrs[runtime]; err != nil {
 				return "", err
 			}
-			if strings.Contains(command, k8sCrossMarker) {
-				return f.crossOut, f.crossErr
+			return f.run(runtime, command)
+		},
+		hold: func(_ context.Context, image, runtime, zone string) (*k8sHeld, error) {
+			f.holds = append(f.holds, strings.TrimSpace(runtime+" "+image+" "+zone))
+			if err := f.probeErrs[runtime]; err != nil {
+				return nil, err
 			}
-			return f.probeOut[runtime], f.probeErr
+			if f.made > 0 && f.secondErr != nil {
+				return nil, f.secondErr
+			}
+			f.made++
+			pod := fmt.Sprintf("probe-%d", f.made)
+			return &k8sHeld{pod: pod,
+				run: func(_ context.Context, command string) (string, error) {
+					f.commands = append(f.commands, runtime+" "+image+" "+command)
+					return f.run(runtime, command)
+				},
+				release: func() { f.released = append(f.released, pod) },
+			}, nil
 		},
 	}
+}
+
+// run is what a probe sandbox prints for command.
+func (f *fakeK8s) run(runtime, command string) (string, error) {
+	if strings.Contains(command, k8sCrossMarker) {
+		return f.crossOut, f.crossErr
+	}
+	return f.probeOut[runtime], f.probeErr
 }
 
 func k8sResults(checks []k8sCheck) map[string]string {
@@ -859,6 +902,173 @@ func TestK8sVerifyCommand(t *testing.T) {
 	}
 }
 
+// The real hold, through the CLI's API path to the fake AerolVM server: a
+// create named and tagged like any CLI create, in the zone asked for;
+// deleted once by its release however often that runs, and a delete that
+// fails is named with the command to finish it. After Ctrl-C nothing new
+// is made, and a create already under way is let finish, then deleted,
+// unless it outlasts k8sCleanupBound.
+func TestK8sHold(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	hold := k8sHoldFor(h.app, &commonFlags{})
+	observe := func(fn func(s *agenttoolstest.Server)) { h.fake.Observe(fn) }
+	count := func() int { return h.fake.Count() }
+
+	held, err := hold(ctx, "alpine:3.20", "gvisor", "us-east-1b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observe(func(s *agenttoolstest.Server) {
+		req := s.LastCreate
+		if req.Placement == nil || req.Placement.Zone != "us-east-1b" || req.Runtime != "gvisor" || req.Image != "alpine:3.20" ||
+			req.Tags[agenttools.CreatedByTag] != "cli" || !strings.HasPrefix(req.Name, "agent-") {
+			t.Errorf("create %+v", req)
+		}
+	})
+	if out, err := held.run(ctx, "echo held"); err != nil || !strings.Contains(out, "held") {
+		t.Fatalf("run = %q, %v", out, err)
+	}
+	held.release()
+	held.release()
+	observe(func(s *agenttoolstest.Server) {
+		if s.DestroyCalls != 1 {
+			t.Errorf("%d destroy calls, want 1", s.DestroyCalls)
+		}
+	})
+	if count() != 0 {
+		t.Fatal("the held sandbox was left behind")
+	}
+
+	// No zone, no placement; a delete that fails is named.
+	if held, err = hold(ctx, "alpine:3.20", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	observe(func(s *agenttoolstest.Server) {
+		if s.LastCreate.Placement != nil {
+			t.Errorf("placement %+v, want none", s.LastCreate.Placement)
+		}
+		id, s.FailDestroy = s.CreatedIDs[len(s.CreatedIDs)-1], true
+	})
+	held.release()
+	if !strings.Contains(h.stderr.String(), "aerolvm: warning: the probe sandbox "+id+" was not deleted: ") || !strings.Contains(h.stderr.String(), "aerolvm destroy "+id) {
+		t.Fatalf("stderr %q", h.stderr.String())
+	}
+	observe(func(s *agenttoolstest.Server) { s.FailDestroy = false })
+	h.fake.Remove(id)
+
+	// After Ctrl-C, nothing new is made.
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	posts := 0
+	observe(func(s *agenttoolstest.Server) { posts = s.CreatePosts })
+	if _, err := hold(stopped, "alpine:3.20", "", ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("hold after Ctrl-C = %v", err)
+	}
+	observe(func(s *agenttoolstest.Server) {
+		if s.CreatePosts != posts {
+			t.Error("a sandbox was made after Ctrl-C")
+		}
+	})
+
+	// Ctrl-C while the create runs: it finishes, and is deleted at once.
+	// The server goes on with the create after Ctrl-C (opened lets it
+	// through then), as a real one may after the client gave up.
+	interrupted := func(gate chan struct{}, opened bool) error {
+		t.Helper()
+		created := 0
+		observe(func(s *agenttoolstest.Server) { s.CreateGate, posts, created = gate, s.CreatePosts, len(s.CreatedIDs) })
+		hctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { _, err := hold(hctx, "alpine:3.20", "", ""); done <- err }()
+		wait := func(what string, met func(s *agenttoolstest.Server) bool) {
+			t.Helper()
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+				ok := false
+				observe(func(s *agenttoolstest.Server) { ok = met(s) })
+				if ok {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatal(what)
+				}
+			}
+		}
+		wait("the create never reached the server", func(s *agenttoolstest.Server) bool { return s.CreatePosts > posts })
+		cancel()
+		if !opened {
+			return <-done
+		}
+		go func() { time.Sleep(50 * time.Millisecond); close(gate) }()
+		err := <-done
+		wait("the server never made the sandbox", func(s *agenttoolstest.Server) bool { return len(s.CreatedIDs) > created })
+		return err
+	}
+	if err := interrupted(make(chan struct{}), true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("hold interrupted mid-create = %v", err)
+	}
+	observe(func(s *agenttoolstest.Server) { s.CreateGate = nil })
+	if count() != 0 {
+		t.Fatal("a create interrupted by Ctrl-C was left behind")
+	}
+
+	// One that outlasts the bound is cut short.
+	bound := k8sCleanupBound
+	t.Cleanup(func() { k8sCleanupBound = bound })
+	k8sCleanupBound = 20 * time.Millisecond
+	stuck := make(chan struct{})
+	t.Cleanup(func() { close(stuck) })
+	if err := interrupted(stuck, false); err == nil {
+		t.Fatal("a create held past the bound returned no error")
+	}
+}
+
+// Ctrl-C during the run: the probe in flight is stopped, its sandbox is
+// deleted, no other sandbox is made, and the run exits 128+SIGINT with a
+// note instead of a table of half-run checks.
+func TestK8sVerifyInterrupted(t *testing.T) {
+	h := newHarness(t)
+	f := goodK8s()
+	orig := k8sEnvFor
+	t.Cleanup(func() { k8sEnvFor = orig })
+	k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
+		env := f.env()
+		real := orig(a, c, kubeContext)
+		env.probe, env.hold = real.probe, real.hold
+		return env
+	}
+	h.fake.Observe(func(s *agenttoolstest.Server) {
+		s.ExecFunc = func(_ string, _ io.Reader, _ func(byte, []byte), killed <-chan struct{}) (int, string) {
+			select {
+			case h.interrupt <- os.Interrupt:
+			default:
+			}
+			select {
+			case <-killed:
+				return 137, "KILL"
+			case <-time.After(5 * time.Second):
+				// Nothing stopped it: the run goes on as if Ctrl-C did nothing.
+				return 0, ""
+			}
+		}
+	})
+	code := h.run("k8s", "verify")
+	if code != signalExit(os.Interrupt) || !strings.Contains(h.stderr.String(), "aerolvm: k8s verify stopped (interrupt) before it finished") ||
+		strings.Contains(h.stdout.String(), "RESULT") {
+		t.Fatalf("exit %d\nstdout %q\nstderr %q", code, h.stdout.String(), h.stderr.String())
+	}
+	h.fake.Observe(func(s *agenttoolstest.Server) {
+		if s.CreatePosts != 1 || len(s.ExecCommands) != 1 {
+			t.Errorf("%d create(s) and %d exec(s), want one of each", s.CreatePosts, len(s.ExecCommands))
+		}
+	})
+	if h.fake.Count() != 0 {
+		t.Fatal("the probe sandbox was left behind after Ctrl-C")
+	}
+}
+
 // The real kubectl and cosign calls, with stand-in scripts on PATH.
 func TestK8sRealCommands(t *testing.T) {
 	if runtimeGOOS() == "windows" {
@@ -1260,15 +1470,18 @@ func TestK8sVerifySealedConfidentialPool(t *testing.T) {
 	}
 }
 
-// A pool whose workers' settings say every Firecracker VM is a sealed
-// confidential guest (the live m2e-1208a pool): the firecracker-nitro
-// probe is skipped before any sandbox is made, and gVisor is still
-// probed. sandboxd's own rules decide: Nitro in confidential mode, with
-// the sealed profile, named or by default with the KMS key. A runtime that
-// any other worker offers, or whose deciding settings the pod spec does
-// not show, is still probed: its create may land where a probe runs, and
-// verify does not guess. If that create lands on a sealed node while a
-// plain pool exists, the rule fails, naming the pool left untested.
+// A pool whose workers' settings say every Firecracker VM is a
+// confidential guest (the live m2e-1208a pool, sealed; or open): the
+// firecracker-nitro probe is skipped before any sandbox is made, and
+// gVisor is still probed. A confidential node takes only creates with
+// confidential set, and the probe is a plain create, so the server sends
+// it only to a pool in direct mode. sandboxd's own rule decides: Nitro in
+// confidential mode. A runtime that any other worker offers, or whose
+// deciding settings the pod spec does not show, is still probed: its
+// create may land where a probe runs, and verify does not guess. If the
+// server finds no node in direct mode, the rule is a skip that names the
+// hidden pools. If a server on an older build puts the create on a sealed
+// node while a direct pool exists, the rule fails, naming that pool.
 func TestK8sProbeSkipsSealedPoolsFromSettings(t *testing.T) {
 	const (
 		nitro  = "a firecracker-nitro sandbox cannot reach the worker, another pod or the Kubernetes API"
@@ -1285,6 +1498,12 @@ func TestK8sProbeSkipsSealedPoolsFromSettings(t *testing.T) {
 	// What the probe's create meets when the install's create policy runs
 	// no firecracker-nitro sandbox.
 	policyRefused := errors.New(`api 403: create refused by policy rule "runtimes": runtime "firecracker-nitro" is not allowed on this server`)
+	// What the probe's create meets when no worker runs Nitro in direct
+	// mode (k8sConfidentialOnlyRefusal's answer).
+	confidentialOnly := k8sConfidentialOnlyRefusal(&agenttools.Error{Code: models.ErrorCodePlacementUnsatisfiable, Message: models.NitroDirectUnavailableError(false).Error()})
+	if !errors.Is(confidentialOnly, errK8sProbeConfidentialOnly) {
+		t.Fatalf("the server's no-direct-node refusal reads as %v", confidentialOnly)
+	}
 	worker := k8sWorkerPod
 	// A hidden-pool note, as a sealed skip ends with it.
 	hidden := func(pools string, plural bool) string {
@@ -1306,11 +1525,11 @@ func TestK8sProbeSkipsSealedPoolsFromSettings(t *testing.T) {
 		made     bool   // a firecracker-nitro probe sandbox is asked for
 	}{
 		{name: "KMS, so sealed by default; a server's settings are not a pool's", pods: []k8sPod{worker("c-0", "conf", kms...), worker("c-1", "conf", kms...), server},
-			want: "skip: worker pool conf runs only sealed confidential firecracker-nitro sandboxes, and the host cannot run a probe in a sealed sandbox, so verify does not test this pool's walls from one (read from the workers' settings; no probe sandbox was made)"},
+			want: "skip: worker pool conf runs only confidential firecracker-nitro sandboxes, which take only creates with confidential set, and the probe is a plain create, so verify does not test this pool's walls from one (read from the workers' settings; no probe sandbox was made)"},
 		{name: "sealed by name, without KMS", pods: []k8sPod{worker("c-0", "conf", with(conf, "SB_FIRECRACKER_NITRO_PROFILE", " Sealed ")...)}, want: "skip: worker pool conf runs only"},
 		{name: "the mode in capitals", pods: []k8sPod{worker("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_MODE", " Confidential ")...)}, want: "skip: worker pool conf runs only"},
 		{name: "two sealed pools and a gVisor one", pods: []k8sPod{worker("a-0", "a", kms...), worker("b-0", "b", kms...), worker("g-0", "general", gvisorOnly...)},
-			want: "skip: worker pools a, b run only sealed confidential firecracker-nitro sandboxes, and the host cannot run a probe in a sealed sandbox, so verify does not test these pools' walls"},
+			want: "skip: worker pools a, b run only confidential firecracker-nitro sandboxes, which take only creates with confidential set, and the probe is a plain create, so verify does not test these pools' walls"},
 		{name: "single mode", pods: []k8sPod{worker("w", "", kms...)}, want: "skip: worker pool (single mode) runs only"},
 		{name: "sealed by name, the KMS key from a Secret", pods: []k8sPod{worker("c-0", "conf", with(conf, "SB_FIRECRACKER_NITRO_PROFILE", "sealed", "SB_CONFIDENTIAL_KMS_KEY_ARN", k8sFromSecret)...)},
 			want: "skip: worker pool conf runs only"},
@@ -1322,10 +1541,12 @@ func TestK8sProbeSkipsSealedPoolsFromSettings(t *testing.T) {
 			worker("g-0", "general", "SB_ENABLE_FIRECRACKER", "false", "SB_FIRECRACKER_BACKEND", k8sFromSecret)}, want: "skip: worker pool conf runs only"},
 		{name: "beside a KVM pool whose switch is hidden", pods: []k8sPod{worker("c-0", "conf", kms...),
 			worker("k-0", "kvm", "SB_ENABLE_FIRECRACKER", k8sFromSecret, "SB_FIRECRACKER_BACKEND", "kvm")}, want: "skip: worker pool conf runs only"},
+		// The profile does not matter: sealed, open or hidden, a
+		// confidential pool never takes the probe's plain create.
 		{name: "the KMS key plain, and envFrom may name the profile", pods: []k8sPod{worker("c-0", "conf", with(kms, k8sEnvFrom, "worker-settings")...)},
-			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("conf", false)},
-		{name: "KMS with the open profile", pods: []k8sPod{worker("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", "open")...)}, want: "pass:", made: true},
-		{name: "confidential without KMS is open", pods: []k8sPod{worker("c-0", "conf", conf...)}, want: "pass:", made: true},
+			want: "skip: worker pool conf runs only"},
+		{name: "KMS with the open profile", pods: []k8sPod{worker("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", "open")...)}, want: "skip: worker pool conf runs only"},
+		{name: "confidential without KMS is open", pods: []k8sPod{worker("c-0", "conf", conf...)}, want: "skip: worker pool conf runs only"},
 		{name: "Nitro in direct mode", pods: []k8sPod{worker("n-0", "nitro", direct...)}, want: "pass:", made: true},
 		{name: "no worker offers it", pods: []k8sPod{worker("g-0", "general", gvisorOnly...)}, want: "pass:", made: true},
 		// No worker offers it by its settings, yet the create lands on a
@@ -1339,23 +1560,39 @@ func TestK8sProbeSkipsSealedPoolsFromSettings(t *testing.T) {
 			want: "fail: " + landedSealed.Error() + "; but worker pool nitro runs firecracker-nitro sandboxes a probe can run in, and their walls went untested: run verify again, as each create may land on another worker"},
 		{name: "two plain pools, the create lands on the sealed one", pods: []k8sPod{worker("c-0", "conf", kms...), worker("n-0", "nitro", direct...), worker("m-0", "nitro-2", direct...)},
 			nitroErr: landedSealed, made: true, want: "fail: " + landedSealed.Error() + "; but worker pools nitro, nitro-2 run firecracker-nitro sandboxes"},
-		// The pod spec does not show a deciding setting: no guess, so the
-		// probe is made, and its own answer decides. A sealed answer names
-		// the hidden pools, which may be plain Nitro left untested.
 		{name: "the KMS key from a Secret", pods: []k8sPod{worker("c-0", "conf", with(conf, "SB_CONFIDENTIAL_KMS_KEY_ARN", k8sFromSecret)...)},
-			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("conf", false)},
+			want: "skip: worker pool conf runs only"},
 		{name: "the profile from a Secret", pods: []k8sPod{worker("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", k8sFromSecret)...)},
-			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("conf", false)},
+			want: "skip: worker pool conf runs only"},
+		{name: "no KMS key or profile in env, and envFrom", pods: []k8sPod{worker("c-0", "conf", with(conf, k8sEnvFrom, "worker-settings")...)},
+			want: "skip: worker pool conf runs only"},
+		// The pod spec does not show a deciding setting: no guess, so the
+		// probe is made, and its own answer decides. A sealed answer, or
+		// the server finding no node in direct mode, names the hidden
+		// pools, which may be plain Nitro left untested.
 		{name: "the mode from a Secret", pods: []k8sPod{worker("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_MODE", k8sFromSecret)...)}, want: "pass:", made: true},
 		{name: "the backend from a Secret", pods: []k8sPod{worker("c-0", "conf", with(kms, "SB_FIRECRACKER_BACKEND", k8sFromSecret)...)}, want: "pass:", made: true},
-		{name: "no KMS key or profile in env, and envFrom", pods: []k8sPod{worker("c-0", "conf", with(conf, k8sEnvFrom, "worker-settings")...)},
-			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("conf", false)},
-		{name: "a sealed pool beside one it cannot read", pods: []k8sPod{worker("c-0", "conf", kms...), worker("x-0", "other", with(conf, k8sEnvFrom, "worker-settings")...)},
+		{name: "the mode from a Secret, and no node in direct mode", pods: []k8sPod{worker("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_MODE", k8sFromSecret)...)},
+			nitroErr: confidentialOnly, made: true, want: "skip: " + confidentialOnly.Error(), ends: hidden("conf", false)},
+		{name: "a confidential pool beside one it cannot read, and no node in direct mode", pods: []k8sPod{worker("c-0", "conf", kms...),
+			worker("x-0", "other", with(plainNitro, "SB_FIRECRACKER_NITRO_MODE", k8sFromSecret)...)},
+			nitroErr: confidentialOnly, made: true, want: "skip: " + confidentialOnly.Error(), ends: hidden("other", false)},
+		{name: "no worker offers it by its settings, and no node in direct mode", pods: []k8sPod{worker("g-0", "general", gvisorOnly...)},
+			nitroErr: confidentialOnly, made: true, want: "skip: " + confidentialOnly.Error(), ends: confidentialOnly.Error()},
+		// The settings show a direct pool, yet the server found no node in
+		// direct mode: its workers took no probe, so the rule fails.
+		{name: "a direct pool, and the server finds no node in direct mode", pods: []k8sPod{worker("c-0", "conf", kms...), worker("n-0", "nitro", direct...)},
+			nitroErr: confidentialOnly, made: true,
+			want: "fail: " + confidentialOnly.Error() + "; but by the workers' settings worker pool nitro runs firecracker-nitro in direct mode, and its walls went untested"},
+		{name: "two direct pools, and the server finds no node in direct mode", pods: []k8sPod{worker("n-0", "nitro", direct...), worker("m-0", "nitro-2", direct...)},
+			nitroErr: confidentialOnly, made: true,
+			want: "fail: " + confidentialOnly.Error() + "; but by the workers' settings worker pools nitro, nitro-2 run firecracker-nitro in direct mode, and their walls"},
+		{name: "a sealed pool beside one it cannot read", pods: []k8sPod{worker("c-0", "conf", kms...), worker("x-0", "other", with(plainNitro, "SB_FIRECRACKER_NITRO_MODE", k8sFromSecret)...)},
 			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("other", false)},
-		// The note is for a sealed skip only. A create policy that runs no
-		// firecracker-nitro sandbox tests no pool, hidden or not: its skip
-		// says so, and names no pool.
-		{name: "the create policy refuses it, beside a pool it cannot read", pods: []k8sPod{worker("x-0", "other", with(conf, k8sEnvFrom, "worker-settings")...)},
+		// The note is for a confidential skip only. A create policy that
+		// runs no firecracker-nitro sandbox tests no pool, hidden or not:
+		// its skip says so, and names no pool.
+		{name: "the create policy refuses it, beside a pool it cannot read", pods: []k8sPod{worker("x-0", "other", with(plainNitro, "SB_FIRECRACKER_NITRO_MODE", k8sFromSecret)...)},
 			nitroErr: policyRefused, made: true, want: "skip: the create policy allows no firecracker-nitro sandbox: " + policyRefused.Error(), ends: policyRefused.Error()},
 		// Its settings read as firecracker on KVM, but the backend may be
 		// nitro: it may offer firecracker-nitro.
@@ -1421,18 +1658,33 @@ func TestK8sProbeSkipsSealedPoolsFromSettings(t *testing.T) {
 	// Which settings decide, and which do not: a setting the pod spec does
 	// not show makes the answer unknown only when the answer needs it.
 	for _, tc := range []struct {
-		name          string
-		env           []string
-		sealed, known bool
+		name        string
+		env         []string
+		conf, known bool
 	}{
 		{"KVM, the KMS key from a Secret", []string{"SB_FIRECRACKER_BACKEND", "kvm", "SB_CONFIDENTIAL_KMS_KEY_ARN", k8sFromSecret}, false, true},
 		{"direct mode, the profile from a Secret", with(direct, "SB_FIRECRACKER_NITRO_PROFILE", k8sFromSecret), false, true},
+		{"Nitro, no mode: direct", plainNitro, false, true},
 		{"the backend from envFrom", []string{k8sEnvFrom, "worker-settings"}, false, false},
 		{"the mode from envFrom", []string{"SB_FIRECRACKER_BACKEND", "nitro", k8sEnvFrom, "worker-settings"}, false, false},
-		{"sealed by KMS", kms, true, true},
+		{"the mode from a Secret", with(plainNitro, "SB_FIRECRACKER_NITRO_MODE", k8sFromSecret), false, false},
+		{"confidential, the profile from a Secret", with(conf, "SB_FIRECRACKER_NITRO_PROFILE", k8sFromSecret), true, true},
+		{"confidential with KMS", kms, true, true},
 	} {
-		if sealed, known := worker("w", "p", tc.env...).k8sSealedConfidential(); sealed != tc.sealed || known != tc.known {
-			t.Errorf("%s: sealed %v, known %v; want %v, %v", tc.name, sealed, known, tc.sealed, tc.known)
+		if conf, known := worker("w", "p", tc.env...).k8sConfidentialNitro(); conf != tc.conf || known != tc.known {
+			t.Errorf("%s: confidential %v, known %v; want %v, %v", tc.name, conf, known, tc.conf, tc.known)
+		}
+	}
+
+	// Only the server's no-direct-node refusal is that skip: the same code
+	// for a placement rule, or the phrase under another code, is not.
+	for _, other := range []error{
+		&agenttools.Error{Code: models.ErrorCodePlacementUnsatisfiable, Message: models.PlacementUnsatisfiableError(map[string]string{"zone": "a"}).Error()},
+		&agenttools.Error{Code: agenttools.CodeConflict, Message: models.NitroDirectUnavailableError(false).Error()},
+		errors.New(models.NitroConfidentialOnly),
+	} {
+		if got := k8sConfidentialOnlyRefusal(other); got != nil {
+			t.Errorf("%v reads as %v", other, got)
 		}
 	}
 

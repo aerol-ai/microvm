@@ -535,19 +535,45 @@ func (s *Service) rebuildEgress(ctx context.Context, id string, live *models.San
 		if live == nil && !s.runningAt(ctx, sb) {
 			return nil
 		}
+	} else if live == nil && !s.isWasmSandbox(sb) && !s.isIsolateSandbox(sb) && !s.runningAt(ctx, sb) {
+		// A held policy (apply_failed) or an unfinished change, retried
+		// with no live view of the container: only where the runtime has
+		// it running on that address now. One whose instance is gone, or
+		// will not stop and is held shut (a Firecracker VM whose delete
+		// answered 503), would otherwise get its policy swapped onto an
+		// address that may already be the next sandbox's, that sandbox's
+		// block lifted with it. The hold stays; a start, or the row's
+		// delete, settles it.
+		return nil
 	}
 	return s.applyStoredTransition(ctx, sb, sb, applyHolds)
 }
 
 // runningAt reports whether the runtime has sb's container running on
-// sb.ContainerIP now.
+// sb.ContainerIP now: started, at that address. A runtime whose Inspect
+// never reports an address (runtime.InspectAddressReporter: the Firecracker
+// driver) counts as running there when it answers started: it answers so
+// only for the instance it runs under sb's ID, which has the address the
+// row records, and an instance that is gone, or held after a stop that
+// failed, answers nil or an error, which do not count. Any other runtime
+// must report the row's address. Its "started" with no address means it
+// could not read one (a containerd task, a Pending pod, a Docker container
+// on another's network whose owner it cannot inspect), and the instance
+// may be at another address.
 func (s *Service) runningAt(ctx context.Context, sb *models.Sandbox) bool {
 	rt, err := s.runtimeForSandbox(sb)
 	if err != nil {
 		return false
 	}
 	state, err := rt.Inspect(ctx, s.runtimeRef(sb))
-	return err == nil && state != nil && state.Status == models.SandboxStatusStarted && state.ContainerIP == sb.ContainerIP
+	if err != nil || state == nil || state.Status != models.SandboxStatusStarted {
+		return false
+	}
+	if state.ContainerIP == sb.ContainerIP {
+		return true
+	}
+	r, ok := rt.(runtime.InspectAddressReporter)
+	return state.ContainerIP == "" && ok && !r.InspectReportsAddress()
 }
 
 // adoptStoredPolicy gives sb the stored policy of cur (the columns a policy

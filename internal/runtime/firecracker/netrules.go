@@ -47,6 +47,13 @@ func (d *Driver) SetTapSubnet(p netip.Prefix) { d.tapSubnet = p }
 
 var _ sbruntime.NetRulesReporter = (*Driver)(nil)
 
+// The service's policy retry needs both (runningAt, the stuck-VM refusal):
+// losing either method must break the build, not quietly stop the retries.
+var (
+	_ sbruntime.InspectAddressReporter = (*Driver)(nil)
+	_ sbruntime.StuckReporter          = (*Driver)(nil)
+)
+
 // NetRulesEnabled reports whether the driver can enforce egress policies.
 func (d *Driver) NetRulesEnabled() bool { return d.netRules != nil }
 
@@ -104,6 +111,9 @@ func (d *Driver) clearGuestRules(guestIP string, allow, deny []string) error {
 // ClearNetworkRules releases the per-IP block rules, as the Docker driver
 // does.
 func (d *Driver) ClearNetworkRules(ip string) error {
+	if err := d.heldAddressError(ip); err != nil {
+		return err
+	}
 	r, err := d.rules("ClearNetworkRules")
 	if err != nil {
 		return err
@@ -152,6 +162,11 @@ func (d *Driver) ClearNetworkBlockIngress(ip string) error {
 }
 
 func (d *Driver) ClearNetworkBlockEgress(ip string) error {
+	// A held VM's address stays shut until the VM is gone (vm_hold.go): a
+	// policy change or a quota's end must not lift the hold block.
+	if err := d.heldAddressError(ip); err != nil {
+		return err
+	}
 	r, err := d.rules("ClearNetworkBlockEgress")
 	if err != nil {
 		return err

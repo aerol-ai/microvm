@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/hashicorp/raft"
 )
 
 // A reservation/name conflict that fails an apply on the leader must survive
@@ -218,17 +221,19 @@ func TestLeaderForwardMembershipRefusalIsRetryable(t *testing.T) {
 
 // A team quota or placement refusal rebuilt on this side of a hop names its
 // sentinel once: the API sends both whole now, and the leader's text
-// already names it ("cluster: fsm apply: team_quota_exceeded: team ...").
-// Before, the client read "team_quota_exceeded: cluster: fsm apply:
-// team_quota_exceeded: team ...". A text without the sentinel's words keeps
-// them all.
+// already names it. Before, the client read the sentinel twice. A text
+// without the sentinel's words keeps them all.
 func TestForwardedRefusalsNameTheirSentinelOnce(t *testing.T) {
-	// The refusals as the leader's checks write them, then as its apply
-	// wraps them. Rebuilt, each must read exactly as its check wrote it.
+	// The quota refusal as the leader's admission writes it (the check's own
+	// text), and a placement refusal as a leader on an older build still
+	// writes it, with the worker in front: this build's leader names no
+	// worker (reservation_refusal.go), and the cut drops what an older one
+	// puts before the sentinel. Rebuilt, each must read exactly as its check
+	// wrote it.
 	quotaCheck := models.CheckTeamQuota("risk", models.TeamQuotaRequest{MaxSandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1})
 	placementCheck := models.PlacementUnsatisfiableError(map[string]string{"zone": "z1"})
-	quota := fmt.Errorf("cluster: fsm apply: %w", quotaCheck)
-	placement := fmt.Errorf("cluster: fsm apply: %w", placementCheck)
+	quota := quotaCheck
+	placement := fmt.Errorf("worker w1: %w", placementCheck)
 	for _, tc := range []struct {
 		name     string
 		status   int
@@ -254,5 +259,240 @@ func TestForwardedRefusalsNameTheirSentinelOnce(t *testing.T) {
 	}
 	if got := afterSentinel("worker busy", ErrTeamQuotaExceeded); got != "worker busy" {
 		t.Errorf("a text without the sentinel = %q, want it whole", got)
+	}
+}
+
+// A team quota refusal reads the same whichever node takes the write: the
+// leader itself, or a follower that forwards it one hop. The leader decides
+// a quota before it proposes the entry (admitHold), so its text is the
+// check's own, with no "cluster: fsm apply:" in front, and the hop rebuilds
+// exactly that text (afterSentinel). One case per way a team grows: a
+// reservation, the promote of a create that had none, and a spec write that
+// asks for more CPU.
+func TestQuotaRefusalReadsTheSameOnEveryPath(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts two raft nodes")
+	}
+	first, cleanupFirst := newTestCluster(t, "same-text-a", true, nil)
+	defer cleanupFirst()
+	waitForLeader(t, first, 10*time.Second)
+	second, cleanupSecond := newTestCluster(t, "same-text-b", false, []string{first.gossip.ml.LocalNode().Address()})
+	defer cleanupSecond()
+	waitForVoter(t, first, second.nodeID, 20*time.Second)
+	admitters := map[*Cluster]*capacity.Admitter{first: giveFreshCapacity(first), second: giveFreshCapacity(second)}
+	// The v1 internal routes the cases need, answering as the daemon's do,
+	// on both nodes, since either one may lead: the quota write a follower
+	// forwards (pkg/api/v1/team_quotas.go), and /v1/capacity, which a leader
+	// with no lease for a reservation's owner fetches from the owner first
+	// (capacity_lease_ondemand.go). Without the second, a leader other than
+	// first refused a reservation onto first as "no fresh capacity
+	// heartbeat" before it ever reached the quota.
+	for _, c := range []*Cluster{first, second} {
+		mux := http.NewServeMux()
+		serveCapacity(mux, admitters[c])
+		mux.HandleFunc("POST "+PublicInternalTeamQuotaWritePath, func(w http.ResponseWriter, r *http.Request) {
+			var req TeamQuotaWriteRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			resp, err := c.WriteTeamQuota(r.Context(), req)
+			if err != nil {
+				if out := TeamQuotaWriteOutcome(err); out.Code != "" {
+					_ = json.NewEncoder(w).Encode(out)
+					return
+				}
+				http.Error(w, "cluster: team quota write failed: "+err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		})
+		c.AttachInternalHandler(mux)
+	}
+	ctx := context.Background()
+	limits := models.TeamQuotaRequest{MaxSandboxes: 1, MaxCPU: 0.5}
+	if err := writeAfterVoterJoins(t, second, func() error {
+		return first.WriteTeamQuotaLimits(ctx, "risk", limits.MaxSandboxes, limits.MaxCPU)
+	}); err != nil {
+		t.Fatalf("WriteTeamQuota: %v", err)
+	}
+	target := PlacementTarget{NodeID: first.nodeID, APIURL: first.apiURL}
+	owner := PlacementSecrets{OwnerRef: "team:risk"}
+	// One incarnation for every try, so a retry after a lost answer is the
+	// same reservation (recordPlacementAfterVoterJoins says why).
+	incarnationID, err := MintIncarnationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := owner
+	held.IncarnationID = incarnationID
+	if err := whileLeaderUnavailable(t, func() error {
+		return first.ReserveOnTarget(ctx, "sb-same-held", target, teamSpec(0.25, 128), held, time.Minute)
+	}); err != nil {
+		t.Fatalf("the team's one reservation: %v", err)
+	}
+	// A spec write reads its row on the node it enters first, and either
+	// node may be the one that forwards, so both must have applied the
+	// reservation.
+	for _, c := range []*Cluster{first, second} {
+		deadline := time.Now().Add(10 * time.Second)
+		for usageOf(c.fsm, "risk").Sandboxes != 1 && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if u := usageOf(c.fsm, "risk"); u.Sandboxes != 1 {
+			t.Fatalf("%s's usage = %+v, want the one reservation", c.nodeID, u)
+		}
+	}
+	// What the quota check itself writes for each case.
+	usage := models.TeamQuotaUsage{Sandboxes: 1, CPU: 0.25, MemoryMB: 128}
+	oneMore := models.CheckTeamQuota("risk", limits, usage, models.TeamQuotaUsage{Sandboxes: 1, CPU: 0.25, MemoryMB: 128}).Error()
+	moreCPU := models.CheckTeamQuota("risk", limits, usage, models.TeamQuotaUsage{CPU: 3.75}).Error()
+	admit := WithTeamQuotaAdmission(ctx)
+	cases := []struct {
+		name  string
+		want  string
+		write func(c *Cluster, id string) error
+	}{
+		{"reservation", oneMore, func(c *Cluster, id string) error {
+			return c.ReserveOnTarget(ctx, id, target, teamSpec(0.25, 128), owner, time.Minute)
+		}},
+		{"promote without a reservation", oneMore, func(c *Cluster, id string) error {
+			return c.RecordPlacement(admit, id, teamSpec(0.25, 128), owner)
+		}},
+		{"growing spec write", moreCPU, func(c *Cluster, _ string) error {
+			return c.UpsertSpec(admit, "sb-same-held", teamSpec(4, 128), PlacementSecrets{})
+		}},
+	}
+	// Each case runs once with first leading and once with second leading,
+	// so both nodes take the leader's part: the reservation onto first is
+	// then admitted by a leader that must fetch first's capacity.
+	for _, phase := range []struct{ leader, other *Cluster }{{first, second}, {second, first}} {
+		moveLeadership(t, phase.other, phase.leader)
+		for i, tc := range cases {
+			t.Run(phase.leader.nodeID+" leads/"+tc.name, func(t *testing.T) {
+				local, hop := onLeaderAndFollower(t, first, second, func(c *Cluster, path string) error {
+					return tc.write(c, fmt.Sprintf("sb-same-%d-%s", i, path))
+				})
+				checkQuotaRefusals(t, local, hop, tc.want)
+			})
+		}
+	}
+}
+
+// checkQuotaRefusals checks the leader-local and forwarded answers to one
+// quota-refused write.
+func checkQuotaRefusals(t *testing.T, local, hop error, want string) {
+	t.Helper()
+	for _, got := range []struct {
+		path string
+		err  error
+	}{{"leader-local", local}, {"forwarded", hop}} {
+		if got.err == nil {
+			t.Fatalf("%s: admitted, want a quota refusal", got.path)
+		}
+		if !errors.Is(got.err, ErrTeamQuotaExceeded) || !errors.Is(got.err, models.ErrTeamQuotaExceeded) {
+			t.Errorf("%s = %v, want it to match ErrTeamQuotaExceeded", got.path, got.err)
+		}
+		if s := ApplyErrorStatus(got.err); s != http.StatusTooManyRequests {
+			t.Errorf("%s: apply status %d, want 429", got.path, s)
+		}
+		if got.err.Error() != want {
+			t.Errorf("%s = %q, want the check's own text %q", got.path, got.err, want)
+		}
+	}
+}
+
+// serveCapacity answers GET /v1/capacity on mux from admitter, as a node's
+// API does. Attached to a test node's internal listener
+// (AttachInternalHandler), it is what a leader's on-demand lease fetch
+// reaches (capacity_lease_ondemand.go).
+func serveCapacity(mux *http.ServeMux, admitter *capacity.Admitter) {
+	mux.HandleFunc("GET /v1/capacity", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(admitter.Snapshot())
+	})
+}
+
+// moveLeadership makes to the leader of a two-node pair and waits until from
+// knows it, can reach it, and has caught up, so the next write from either
+// node is taken by to. It retries the transfer while the pair settles.
+func moveLeadership(t *testing.T, from, to *Cluster) {
+	t.Helper()
+	deadline := time.Now().Add(writeAfterVoterJoinsWait)
+	for {
+		if leading, _ := to.leaderTerm(); leading {
+			break
+		}
+		if leading, _ := from.leaderTerm(); leading {
+			_ = from.raft.raft.LeadershipTransferToServer(raft.ServerID(to.nodeID), to.raft.transport.LocalAddr()).Error()
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("%s did not take the leadership within %s (leader %q)", to.nodeID, writeAfterVoterJoinsWait, from.Leader())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	waitForFollowerToReachLeader(t, from, to.nodeID, writeAfterVoterJoinsWait)
+	waitForLeader(t, from, writeAfterVoterJoinsWait)
+}
+
+// onLeaderAndFollower runs write once on whichever of a and b leads now
+// ("local") and once on the other one, which forwards it ("hop"), and
+// returns both errors. A two-node leader can step down between any two
+// steps on a slow runner (TestMain's 250 ms lease), so the pair runs again,
+// on whichever node leads then, until one node led the same term through
+// both writes and neither met "no leader". With two voters no other node
+// can lead in that term, so the "hop" write really was forwarded.
+func onLeaderAndFollower(t *testing.T, a, b *Cluster, write func(c *Cluster, path string) error) (local, hop error) {
+	t.Helper()
+	deadline := time.Now().Add(writeAfterVoterJoinsWait)
+	for {
+		leader, follower := a, b
+		leading, term := a.leaderTerm()
+		if !leading {
+			leader, follower = b, a
+			leading, term = b.leaderTerm()
+		}
+		if leading {
+			local = write(leader, "local")
+			hop = write(follower, "hop")
+			if still, now := leader.leaderTerm(); still && now == term && !IsLeaderUnavailable(local) && !IsLeaderUnavailable(hop) {
+				return local, hop
+			}
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("no node led one term through both writes in %s (last: local %v, hop %v)", writeAfterVoterJoinsWait, local, hop)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// The other half of the rule: an error the FSM itself returns, which no
+// caller can act on, keeps the "cluster: fsm apply:" prefix, and the apply
+// listener answers it 500, so a hop rebuilds no product refusal from it. A
+// verdict the FSM returns (a reservation conflict) still matches its
+// sentinel through the prefix.
+func TestUnknownFSMErrorKeepsItsPrefixAndStaysInternal(t *testing.T) {
+	fsmAnswer := func(response error) error {
+		f := newHeldFuture()
+		f.response = response
+		f.answerWith(nil)
+		return applyAnswerOf(f).err
+	}
+	unknown := fsmAnswer(errors.New("placement row sb-x: unreadable incarnation"))
+	if unknown == nil || !strings.HasPrefix(unknown.Error(), "cluster: fsm apply: ") {
+		t.Fatalf("unknown FSM error = %v, want the cluster: fsm apply: prefix", unknown)
+	}
+	if s, r := ApplyErrorStatus(unknown), ApplyErrorRetryAfterSeconds(unknown); s != http.StatusInternalServerError || r != 0 {
+		t.Fatalf("apply listener answers %d (retry %d), want 500 and no Retry-After", s, r)
+	}
+	back := forwardApplyStatus(http.StatusInternalServerError, unknown.Error())
+	for _, sentinel := range []error{ErrTeamQuotaExceeded, ErrPlacementUnsatisfiable, ErrCreateBackpressure, ErrCapacityExceeded, ErrNotLeader, ErrReservationConflict, ErrNameConflict} {
+		if errors.Is(back, sentinel) {
+			t.Errorf("after a hop the unknown error matches %v; it must stay internal", sentinel)
+		}
+	}
+	if want := "cluster: leader-forward apply: status 500: " + unknown.Error(); back.Error() != want {
+		t.Fatalf("after a hop = %q, want %q", back, want)
+	}
+	conflict := fsmAnswer(fmt.Errorf("%w: sb-x already placed by node2", ErrReservationConflict))
+	if !errors.Is(conflict, ErrReservationConflict) {
+		t.Fatalf("FSM verdict = %v, want it to match ErrReservationConflict", conflict)
 	}
 }

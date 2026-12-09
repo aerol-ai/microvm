@@ -39,9 +39,14 @@ env:
   PROMETHEUS_VERSION: "3.5.0"
   PROMETHEUS_SHA256: e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a
 
+# Every job has a timeout-minutes, about 3 times its longest green run,
+# rounded up to 5 minutes. Without one a hung job holds its runner for
+# GitHub's 6 hours. python-integrations-tests has none yet: it has no green
+# run to measure (integration-tests/safety TestTestJobsHaveATimeout).
 jobs:
   paths:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     # A stacked layer (base is another branch) reports every suite as
     # unselected, so it runs only DCO, baseline-tests and the gate. The
     # suites are advisory, and they run on the stack's root pull request
@@ -293,6 +298,7 @@ jobs:
     if: needs.paths.outputs.go_main == 'true'
     name: go-tests (${{ matrix.group }})
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
@@ -302,11 +308,16 @@ jobs:
             split: ./internal/cluster=3 ./internal/service=2
             skip: ""
             netns: "1"
+            timeout: 20 # longest green run 5.5 min
+          # The live suite's harness is here for its offline tests:
+          # TestSoakScriptSQLMatchesTheStoreSchema reads internal/store's
+          # schema, so a store change alone must run it. A few seconds.
           - group: rest
-            packages: ./cmd/... ./internal/... ./pkg/... ./images/...
+            packages: ./cmd/... ./internal/... ./pkg/... ./images/... ./integration-tests/suite/harness/
             split: ""
             skip: ./internal/cluster ./internal/service
             netns: ""
+            timeout: 45 # longest green run 14.5 min
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -379,12 +390,23 @@ jobs:
       # node or metadata; only root connects to guest listeners) need root,
       # which the run above does not have: run those tests under sudo, so
       # the x86-64 filter and the fence run somewhere. Advisory, not a gate.
+      #
+      # It takes about 50 s (30 s to build with an empty cache, 20 s of
+      # tests). A run once hung here for over 40 minutes, past go test's
+      # own timeout and kill, which a process that cannot exit outlives
+      # (TODOS.md: "The FUSE test can leave a test process that never
+      # exits"). The job itself may run 6 hours, so the step timeout is
+      # what ends such a hang. With -timeout 2m a stuck test's goroutines
+      # are in the log by 3 minutes, so it names the test: from the test's
+      # own alarm, or from go test's SIGQUIT a minute later when a GC
+      # stop-the-world keeps the alarm from running.
       - name: Confined WASM worker as root (advisory)
         if: matrix.group == 'rest'
         continue-on-error: true
+        timeout-minutes: 5
         run: |
           sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" GOCACHE=/tmp/root-go-build \
-            go test -count=1 -run '^(TestConfinedWorkerEndToEnd|TestWorkerFenceBlocksConfinedWorker|TestWorkerFenceGuestListeners|TestConfinedWorkerProxiesHTTP|TestWorkerCannotAnswerOnOtherLoopback|TestWorkerSeccompRefusesLingerAndSocketpair|TestWorkerFenceDropsSubnetBroadcast|TestWorkerFenceNATByOriginalTuple|TestFenceTableListsWithNft|TestWorkerSeccompRefusesOtherSocketTypes|TestGuestListenerRefusesSCTPAndDeviceBoundE2E|TestFuseFileFromWorkerHoldsNoSandboxdThread|TestWorkerFenceDropsSubnetNetworkAddress|TestWorkerCannotShutSandboxdsOutput|TestConfinedWorkerSignalsReady)$' -v ./pkg/wasm/worker
+            go test -count=1 -timeout 2m -run '^(TestConfinedWorkerEndToEnd|TestWorkerFenceBlocksConfinedWorker|TestWorkerFenceGuestListeners|TestConfinedWorkerProxiesHTTP|TestWorkerCannotAnswerOnOtherLoopback|TestWorkerSeccompRefusesLingerAndSocketpair|TestWorkerFenceDropsSubnetBroadcast|TestWorkerFenceNATByOriginalTuple|TestFenceTableListsWithNft|TestWorkerSeccompRefusesOtherSocketTypes|TestGuestListenerRefusesSCTPAndDeviceBoundE2E|TestFuseFileFromWorkerHoldsNoSandboxdThread|TestWorkerFenceDropsSubnetNetworkAddress|TestWorkerCannotShutSandboxdsOutput|TestConfinedWorkerSignalsReady)$' -v ./pkg/wasm/worker
 
       # A confidential guest's agent runs as root and starts the sandbox's
       # program as the image's user (cmd/toolboxd main_user.go). The start
@@ -448,7 +470,7 @@ jobs:
           # Under -race, internal/runtime/wasm is the slowest of the rest
           # (~300 s): a handful of tests compile wasm guests, CPU-bound.
           - group: rest
-            packages: ./cmd/... ./internal/... ./pkg/...
+            packages: ./cmd/... ./internal/... ./pkg/... ./integration-tests/suite/harness/
             split: ./internal/runtime/wasm=2
             skip: ./internal/cluster ./internal/service
             netns: ""
@@ -512,6 +534,7 @@ jobs:
     if: github.event_name == 'push' && needs.paths.outputs.go_main == 'true'
     name: sandboxd cgo build - ${{ matrix.suffix }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -563,6 +586,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.go_main == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -588,6 +612,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.go_main == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -617,6 +642,7 @@ jobs:
     if: needs.paths.outputs.go_main == 'true'
     name: wasmtime-engine (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -653,6 +679,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.go_main == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -723,6 +750,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.go_sdk == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -759,6 +787,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.caddy_plugin == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: caddymod
@@ -782,6 +811,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.java_sdk == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     defaults:
       run:
         working-directory: sdk/java
@@ -822,6 +852,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.python_sdk == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     defaults:
       run:
         working-directory: sdk/python
@@ -920,6 +951,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.typescript_sdk == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     defaults:
       run:
         working-directory: sdk/typescript
@@ -966,6 +998,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.rust_sdk == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     defaults:
       run:
         working-directory: sdk/rust
@@ -1008,6 +1041,7 @@ jobs:
   # never accepted without at least one test suite having run.
   baseline-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1033,6 +1067,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.installer_harness == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1063,11 +1098,10 @@ jobs:
       # adds more. Go's default 10-minute limit would soon fail it at random,
       # so it gets the same headroom as the other long suites.
       # The live suite's harness (integration-tests/suite/harness) has
-      # offline tests of its own (the soak samples, the SSH and unit waits)
-      # that no other pull request job ran. About 128 s, nearly all of it
-      # waiting on real timers; in this one go test call it runs beside the
-      # safety package, and the store and SQLite code it needs is built for
-      # the safety package already.
+      # offline tests of its own (the soak samples, the SSH and unit waits).
+      # A few seconds: its tests shorten the real-time polls (fastPolls).
+      # go-tests runs them too, for a change to the daemon's code; this job
+      # covers a change under integration-tests alone.
       - name: Run the harness safety tests, the suite harness tests and Terraform's validate tests
         run: go test -count=1 -timeout 25m ./integration-tests/safety/ ./integration-tests/suite/harness/ ./Terraform/validate/
 
@@ -1098,6 +1132,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.operator == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1402,6 +1437,7 @@ jobs:
       - baseline-tests
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Fail unless the DCO check and baseline suite passed
         env:

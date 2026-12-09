@@ -771,11 +771,15 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 	var members []cluster.Member
 	prefer := map[string]struct{}{}
 	preferKnown := false
+	// recorded are the moves the cluster recorded as carrying this
+	// sandbox's records (Placement.AuditHandoffs, fsm_move_audit.go).
+	var recorded []cluster.AuditHandoff
 	if c := s.Cluster(); c != nil {
 		selfID = c.SelfNodeID()
 		// Audit fan-out needs peer identity and endpoints, not capacity.
 		members = cluster.IdentityMembers(c)
 		if p, ok := c.PlacementOf(sandboxID); ok {
+			recorded = p.AuditHandoffs
 			if !p.AuditNodesTruncated {
 				addPreferredAuditNode(prefer, p.OwnerNodeID)
 				addPreferredAuditNode(prefer, p.OrphanedOwnerNodeID)
@@ -785,6 +789,7 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 				preferKnown = len(prefer) > 0
 			}
 		} else if acl, exists, aclErr := c.AuditACLForSandbox(ctx, sandboxID, opts.IncarnationID); aclErr == nil && exists && !acl.AuditNodesTruncated {
+			recorded = acl.AuditHandoffs
 			for _, id := range acl.AuditNodeIDs {
 				addPreferredAuditNode(prefer, id)
 			}
@@ -858,6 +863,21 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 		}
 		coverage.Missing = append(coverage.Missing, id)
 	}
+	// A deleted node's records of the carried kinds may live on: a move
+	// carried them to the next node (audit_move_carry.go). Ask only then.
+	wantCarried := len(coverage.Removed) > 0
+	carried := map[string]bool{}
+	// held: every handoff an answering node holds an import of; asked:
+	// the nodes that answered the carried question.
+	held, asked := map[string]bool{}, map[string]bool{}
+	if wantCarried {
+		if local, err := s.AuditCarriedFrom(ctx, sandboxID, opts.IncarnationID); err == nil {
+			mergeAuditCarried(carried, local)
+			mergeAuditHeld(held, local)
+			asked[coverage.Answered[0]] = true
+		}
+	}
+	carriedFetcher, _ := fetcher.(cluster.AuditCarriedFetcher)
 
 	if fetcher == nil {
 		for _, j := range jobs {
@@ -867,9 +887,11 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 		fanCtx, cancel := context.WithTimeout(ctx, secretAuditFanoutDeadline)
 		defer cancel()
 		type peerResult struct {
-			nodeID string
-			page   cluster.AuditPeerPage
-			err    error
+			nodeID    string
+			page      cluster.AuditPeerPage
+			carried   []cluster.AuditCarriedSource
+			carriedOK bool
+			err       error
 		}
 		workers := min(secretAuditFanoutParallel, len(jobs))
 		jobCh := make(chan peerJob)
@@ -887,8 +909,18 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 						continue
 					}
 					page, fetchErr := fetcher.FetchSandboxAuditFromPeer(fanCtx, j.nodeID, sandboxID, limit, opts.Cursor, opts.Kind, opts.IncarnationID, opts.Caller)
+					var from []cluster.AuditCarriedSource
+					var fromErr error = errors.New("not asked")
+					if fetchErr == nil && wantCarried && carriedFetcher != nil {
+						// A peer that cannot say keeps the deleted node in
+						// removed, as before.
+						from, fromErr = carriedFetcher.FetchSandboxAuditCarriedFromPeer(fanCtx, j.nodeID, sandboxID, opts.IncarnationID)
+						if fromErr != nil {
+							from = nil
+						}
+					}
 					<-secretAuditFanoutSlots
-					results <- peerResult{nodeID: j.nodeID, page: page, err: fetchErr}
+					results <- peerResult{nodeID: j.nodeID, page: page, carried: from, carriedOK: fromErr == nil, err: fetchErr}
 				}
 			}()
 		}
@@ -914,6 +946,11 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 				continue
 			}
 			coverage.Answered = append(coverage.Answered, r.nodeID)
+			mergeAuditCarried(carried, r.carried)
+			if r.carriedOK {
+				mergeAuditHeld(held, r.carried)
+				asked[r.nodeID] = true
+			}
 			for _, dto := range r.page.Events {
 				ev := secretAuditEventFromDTO(dto)
 				if !secretAuditEventMatches(ev, sandboxID, opts.IncarnationID, opts.Kind, after, afterKey) ||
@@ -933,10 +970,18 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 		}
 	}
 
+	dropped := droppedAuditHandoffs(recorded, coverage.Removed, held, asked, s.auditRetentionCutoff(time.Now()))
+	for _, d := range dropped {
+		// The cluster recorded the move, and the node it went to no
+		// longer holds what it took in: whatever it claims, the source's
+		// records are not here.
+		carried[d.From] = false
+	}
+	coverage.Removed = removedAfterCarry(coverage.Removed, carried, opts.Kind)
 	coverage.Partial = len(coverage.Missing) > 0 || len(coverage.Removed) > 0
 	if len(coverage.Removed) > 0 {
 		sort.Strings(coverage.Removed)
-		coverage.Hint = s.secretAuditRemovedHint(sandboxID)
+		coverage.Hint = s.secretAuditRemovedHint(sandboxID) + carriedAuditHint(coverage.Removed, carried) + droppedAuditHint(dropped)
 	}
 	merged = dedupeSecretAuditEvents(merged)
 	sort.SliceStable(merged, func(i, j int) bool {
@@ -969,6 +1014,112 @@ func (s *Service) secretAuditRemovedHint(sandboxID string) string {
 	}
 	return "the removed nodes left the cluster, and this node has no off-node audit export; if the removed nodes " +
 		"had one, their records for this sandbox are only there: " + search + "; if not, they were lost with them"
+}
+
+// mergeAuditCarried adds one node's AuditCarriedFrom answer to m: a source
+// counts as carried in full when any holder has a complete carry from it.
+func mergeAuditCarried(m map[string]bool, from []cluster.AuditCarriedSource) {
+	for _, c := range from {
+		m[c.NodeID] = m[c.NodeID] || c.Complete
+	}
+}
+
+// mergeAuditHeld adds the handoffs one node holds imports of to held.
+func mergeAuditHeld(held map[string]bool, from []cluster.AuditCarriedSource) {
+	for _, c := range from {
+		for _, h := range c.Handoffs {
+			held[h] = true
+		}
+	}
+}
+
+// droppedAuditHandoffs are the recorded moves from a removed node whose
+// records no answering node holds, though the node the move went to was
+// asked: it took them in at the move (the leader checked) and has lost or
+// thrown them away since. A move to a node that did not answer is not
+// judged, and neither is one recorded before cutoff: retention has cut its
+// records (and the import that held them) by then, as it should.
+func droppedAuditHandoffs(recorded []cluster.AuditHandoff, removed []string, held, asked map[string]bool, cutoff time.Time) []cluster.AuditHandoff {
+	if len(recorded) == 0 || len(removed) == 0 {
+		return nil
+	}
+	gone := make(map[string]bool, len(removed))
+	for _, id := range removed {
+		gone[id] = true
+	}
+	var out []cluster.AuditHandoff
+	for _, r := range recorded {
+		if gone[r.From] && asked[r.To] && !held[r.Handoff] && !(r.At.Before(cutoff) && !r.At.IsZero()) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// auditRetentionCutoff is the time before which retention may have cut this
+// node's audit records: auditRetentionDays back from now, zero when
+// retention is off.
+func (s *Service) auditRetentionCutoff(now time.Time) time.Time {
+	days := s.auditRetentionDays()
+	if days == 0 {
+		return time.Time{}
+	}
+	return now.AddDate(0, 0, -days)
+}
+
+// droppedAuditHint says which recorded moves' records are missing.
+func droppedAuditHint(dropped []cluster.AuditHandoff) string {
+	if len(dropped) == 0 {
+		return ""
+	}
+	parts := make([]string, len(dropped))
+	for i, d := range dropped {
+		parts[i] = fmt.Sprintf("%d records moved from %s to %s (handoff %.16s)", d.Records, d.From, d.To, d.Handoff)
+	}
+	return ". The cluster recorded moves whose records the node they went to no longer holds: " + strings.Join(parts, "; ")
+}
+
+// removedAfterCarry is the kind-aware coverage.removed rule: for a read of
+// one carried kind, a deleted node whose records a move carried in full to
+// a node that answered is missing nothing of that kind, so it is not
+// listed. Any other read still lists it: its egress and api records, and
+// anything else a move does not carry, went with it.
+func removedAfterCarry(removed []string, carried map[string]bool, kind string) []string {
+	if len(removed) == 0 || !auditlog.IsCarriedKind(strings.TrimSpace(kind)) {
+		return removed
+	}
+	out := removed[:0:0]
+	for _, id := range removed {
+		if !carried[id] {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// carriedAuditHint adds to the removed hint what a move carried from the
+// removed nodes, when it carried anything.
+func carriedAuditHint(removed []string, carried map[string]bool) string {
+	var from, partial []string
+	for _, id := range removed {
+		complete, ok := carried[id]
+		if !ok {
+			continue
+		}
+		from = append(from, id)
+		if !complete {
+			partial = append(partial, id)
+		}
+	}
+	if len(from) == 0 {
+		return ""
+	}
+	hint := fmt.Sprintf(". A move carried this sandbox's %s records from %s to the node that holds it now, so they are in this page; a read of one of those kinds lists the node as removed only if the carry left records behind",
+		strings.Join(auditlog.CarriedKinds(), ", "), strings.Join(from, ", "))
+	if len(partial) > 0 {
+		hint += fmt.Sprintf(" (it did from %s)", strings.Join(partial, ", "))
+	}
+	return hint + ". Its other records are only in an audit export"
 }
 
 // hasOffNodeAuditExport reports whether this node ships its audit records

@@ -307,14 +307,15 @@ func TestEKSStackLaunchCopyWaitsForTheChart(t *testing.T) {
 }
 
 // The values the installer writes name only settings the chart has, so a
-// renamed chart setting fails here and not in a customer's install. Both
-// files: the stack's own and the one NitroSandboxes adds.
+// renamed chart setting fails here and not in a customer's install. All
+// three files: the stack's own, the one RaftLogDisk adds and the one
+// NitroSandboxes adds.
 func TestEKSStackValuesNameChartSettings(t *testing.T) {
 	root := repoRoot(t)
 	script := eksInstallerScript(t, eksStack(t))
-	found := regexp.MustCompile(`(?s)cat > /tmp/(values(?:-nitro)?\.yaml) <<EOF\n(.*?)\nEOF\n`).FindAllStringSubmatch(script, -1)
-	if len(found) != 2 || found[0][1] != "values.yaml" || found[1][1] != "values-nitro.yaml" {
-		t.Fatalf("the installer writes %d values files, want /tmp/values.yaml then /tmp/values-nitro.yaml", len(found))
+	found := regexp.MustCompile(`(?s)cat > /tmp/(values(?:-raft-log|-nitro)?\.yaml) <<EOF\n(.*?)\nEOF\n`).FindAllStringSubmatch(script, -1)
+	if len(found) != 3 || found[0][1] != "values.yaml" || found[1][1] != "values-raft-log.yaml" || found[2][1] != "values-nitro.yaml" {
+		t.Fatalf("the installer writes %d values files, want /tmp/values.yaml, /tmp/values-raft-log.yaml, then /tmp/values-nitro.yaml", len(found))
 	}
 	chart, err := os.ReadFile(filepath.Join(root, "charts", "aerolvm", "values.yaml"))
 	if err != nil {

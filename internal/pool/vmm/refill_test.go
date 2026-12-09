@@ -267,6 +267,42 @@ func TestRefill_ConsidersExistingNonReleased(t *testing.T) {
 	}
 }
 
+// The refill's counting rule: a claimed slot still counts toward the depth
+// until its sandbox lets it go, so a refill pass run right after a claim
+// spawns nothing, and the slot is replaced on the first pass after its
+// release. Live run m2e-1209b's warm insert took 7.1 ms against 0.4 ms
+// cold, and the first suspect was refill writes right after the claim
+// (the store has one writer connection). This pins the counting rule only:
+// it drives runRefillOnce by hand, so it does not catch a refill started
+// on a claim some other way, such as a kick through Run's loop (as the
+// Nitro parked pool's kickRefill does). A change to the rule fails here.
+func TestRefill_ClaimStartsNoRefillUntilRelease(t *testing.T) {
+	ctx := context.Background()
+	p, _ := newTestPool(t)
+	p.SetDepth("tpl-a", 2)
+	spawner := &fakeSpawner{}
+	lister := &fakeLister{templates: []TemplateWarmInput{{TemplateID: "tpl-a", VsockCID: 5}}}
+	var busy atomic.Bool
+	p.runRefillOnce(ctx, lister, spawner, 5*time.Second, &busy)
+	if got := len(spawner.Calls()); got != 2 {
+		t.Fatalf("first tick spawned %d, want 2", got)
+	}
+	if _, _, err := p.AcquireWithHandle(ctx, "tpl-a", "sb-claimer", time.Now().UTC()); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	p.runRefillOnce(ctx, lister, spawner, 5*time.Second, &busy)
+	if got := len(spawner.Calls()); got != 2 {
+		t.Fatalf("a tick right after the claim spawned %d more, want none (the claimed slot still counts)", got-2)
+	}
+	if err := p.Release(ctx, "sb-claimer", time.Now().UTC()); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	p.runRefillOnce(ctx, lister, spawner, 5*time.Second, &busy)
+	if got := len(spawner.Calls()); got != 3 {
+		t.Fatalf("the tick after the release spawned %d, want 1", got-2)
+	}
+}
+
 func TestRefill_SkipsWhenTapFreeBelowWarmReserve(t *testing.T) {
 	ctx := context.Background()
 	p, st := newTestPool(t)

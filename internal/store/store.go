@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/aerol-ai/microvm/pkg/createtiming"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/secrets"
 	sqlite3 "github.com/mattn/go-sqlite3"
@@ -2148,11 +2149,29 @@ type dbExecer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
+// Stages a timed create's row write is split into, inside the service's
+// svc_persist_insert (createtiming). A warm KVM create's insert took 7.1 ms
+// against 0.4 ms cold in live run m2e-1209b, and its claim's own writes
+// (fc_warm_acquire, fc_warm_transfer) were 8-10x their template-phase time
+// too, so it was not known whether the time is the wait for the one writer
+// connection (MaxOpenConns=1: another writer holds it), the statements
+// (CPU), or the commit (the WAL frames written, and an inline checkpoint
+// once the WAL is past wal_autocheckpoint). Each is its own stage now.
+// Boot path (pr-review §2): one time read and one RecordStage per mark on
+// a timed create; nothing on an untimed one (a nil Clock).
+const (
+	insertStageWait   = "store_insert_wait"
+	insertStageExec   = "store_insert_exec"
+	insertStageCommit = "store_insert_commit"
+)
+
 func (s *Store) Create(ctx context.Context, sandbox *models.Sandbox) error {
+	clock := createtiming.StartClock(ctx)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin sandbox create: %w", err)
 	}
+	clock.Mark(insertStageWait)
 	defer tx.Rollback()
 	if err := ensureSandboxLookupNameAvailable(ctx, tx, sandbox.ID, sandbox.Name); err != nil {
 		return err
@@ -2176,9 +2195,11 @@ func (s *Store) Create(ctx context.Context, sandbox *models.Sandbox) error {
 			return err
 		}
 	}
+	clock.Mark(insertStageExec)
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit sandbox create: %w", err)
 	}
+	clock.Mark(insertStageCommit)
 	return nil
 }
 
@@ -2193,10 +2214,12 @@ func (s *Store) CreateWithSealedEnv(ctx context.Context, sandbox *models.Sandbox
 	if len(sealedEnv) == 0 {
 		return s.Create(ctx, sandbox)
 	}
+	clock := createtiming.StartClock(ctx)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin create+env tx: %w", err)
 	}
+	clock.Mark(insertStageWait)
 	defer tx.Rollback()
 	if err := ensureSandboxLookupNameAvailable(ctx, tx, sandbox.ID, sandbox.Name); err != nil {
 		return err
@@ -2218,9 +2241,11 @@ func (s *Store) CreateWithSealedEnv(ctx context.Context, sandbox *models.Sandbox
 			return err
 		}
 	}
+	clock.Mark(insertStageExec)
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit create+env tx: %w", err)
 	}
+	clock.Mark(insertStageCommit)
 	return nil
 }
 
@@ -9199,11 +9224,21 @@ func (s *Store) MarkFirecrackerVMMSlotFailed(ctx context.Context, slotID, errMsg
 // loaded slot and refuses when the sandbox already owns one, so concurrent
 // creates cannot collide on a slot.
 func (s *Store) AllocateFirecrackerVMMSlot(ctx context.Context, templateID, sandboxID string, now time.Time) (*FirecrackerVMMSlot, error) {
+	slot, _, err := s.ClaimFirecrackerVMMSlot(ctx, templateID, sandboxID, now)
+	return slot, err
+}
+
+// ClaimFirecrackerVMMSlot is AllocateFirecrackerVMMSlot that also says
+// whether this call claimed the slot it returns (claimed), or returned the
+// one sandboxID already owned. A caller that gives the slot back on a
+// failure gives back only one it claimed: the sandbox's earlier slot may
+// be a VM still in use, or one held because it did not stop.
+func (s *Store) ClaimFirecrackerVMMSlot(ctx context.Context, templateID, sandboxID string, now time.Time) (*FirecrackerVMMSlot, bool, error) {
 	if strings.TrimSpace(templateID) == "" {
-		return nil, errors.New("allocate firecracker vmm slot: template_id is required")
+		return nil, false, errors.New("allocate firecracker vmm slot: template_id is required")
 	}
 	if strings.TrimSpace(sandboxID) == "" {
-		return nil, errors.New("allocate firecracker vmm slot: sandbox_id is required")
+		return nil, false, errors.New("allocate firecracker vmm slot: sandbox_id is required")
 	}
 	var slot FirecrackerVMMSlot
 	var loadedAt sql.NullTime
@@ -9227,17 +9262,17 @@ func (s *Store) AllocateFirecrackerVMMSlot(ctx context.Context, templateID, sand
 		}
 		slot.SandboxID = sandboxID
 		slot.AllocatedAt = now.UTC()
-		return &slot, nil
+		return &slot, true, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("allocate firecracker vmm slot: %w", err)
+		return nil, false, fmt.Errorf("allocate firecracker vmm slot: %w", err)
 	}
 	// Nothing was claimed: the sandbox already owns a slot, or none is loaded.
 	existing, err := s.GetFirecrackerVMMSlotBySandbox(ctx, sandboxID)
 	if err != nil || existing != nil {
-		return existing, err
+		return existing, false, err
 	}
-	return nil, ErrNoFreeFirecrackerVMMSlot
+	return nil, false, ErrNoFreeFirecrackerVMMSlot
 }
 
 // ReleaseFirecrackerVMMSlot moves a sandbox's slot from 'allocated' to
@@ -9257,6 +9292,26 @@ func (s *Store) ReleaseFirecrackerVMMSlot(ctx context.Context, sandboxID string,
 	`, FirecrackerVMMSlotStatusReleased, now.UTC(), sandboxID, FirecrackerVMMSlotStatusAllocated)
 	if err != nil {
 		return fmt.Errorf("release firecracker vmm slot: %w", err)
+	}
+	return nil
+}
+
+// ReleaseFirecrackerVMMSlotByID is ReleaseFirecrackerVMMSlot for one row:
+// slotID's, and only while sandboxID holds it. A failed claim's rollback
+// releases the row of the VM it rolls back, never another row under the
+// same sandbox ID (a VM an earlier claim held because it did not stop).
+// Idempotent and status-gated as ReleaseFirecrackerVMMSlot is.
+func (s *Store) ReleaseFirecrackerVMMSlotByID(ctx context.Context, slotID, sandboxID string, now time.Time) error {
+	if strings.TrimSpace(slotID) == "" || strings.TrimSpace(sandboxID) == "" {
+		return errors.New("release firecracker vmm slot: slot id and sandbox_id are required")
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE firecracker_vmm_pool
+		SET status = ?, sandbox_id = NULL, released_at = ?
+		WHERE id = ? AND sandbox_id = ? AND status = ?
+	`, FirecrackerVMMSlotStatusReleased, now.UTC(), slotID, sandboxID, FirecrackerVMMSlotStatusAllocated)
+	if err != nil {
+		return fmt.Errorf("release firecracker vmm slot %s: %w", slotID, err)
 	}
 	return nil
 }

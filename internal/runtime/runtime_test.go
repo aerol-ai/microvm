@@ -31,6 +31,26 @@ func TestAsToolboxChannel(t *testing.T) {
 	}
 }
 
+// Only pod mode takes its toolbox's port list by sandbox; every other driver
+// takes it by container address (ContainerRuntime.PushAllowedPorts).
+func TestAsSandboxPortsPusher(t *testing.T) {
+	if _, ok := runtime.AsSandboxPortsPusher(nil); ok {
+		t.Fatal("nil runtime pushes nothing")
+	}
+	for name, rt := range map[string]runtime.Runtime{
+		"docker":      (*docker.Client)(nil),
+		"containerd":  (*containerdruntime.Driver)(nil),
+		"firecracker": (*firecracker.Driver)(nil),
+	} {
+		if _, ok := runtime.AsSandboxPortsPusher(rt); ok {
+			t.Fatalf("%s takes the list by sandbox; it takes it by address", name)
+		}
+	}
+	if _, ok := runtime.AsSandboxPortsPusher((*kubepod.Driver)(nil)); !ok {
+		t.Fatal("the pod-mode driver takes no port list")
+	}
+}
+
 func TestDockerClientSatisfiesContainerRuntime(t *testing.T) {
 	var _ runtime.Runtime = (*docker.Client)(nil)
 	var _ runtime.ContainerRuntime = (*docker.Client)(nil)

@@ -84,7 +84,11 @@
 # themselves, and the preflight does not judge their expiry),
 # M2E_CREDS_SOURCE (unset|imds: imds says the CLI's credentials are this
 # machine's EC2 instance credentials, which renew, when no profile or
-# environment setting gives others).
+# environment setting gives others), M2E_SPA_DIAG (0|1: kvm-n1 also runs
+# the warm phase before pause/resume, and samples each worker's disk,
+# page cache and memory every second, as INFO evidence), M2E_SPA_WAL_WARM
+# (0|1: kvm-n1 adds an ungraded warm phase after the graded one, with each
+# worker's store WAL read into memory just before it, INFO).
 set -euo pipefail
 [[ "${BASH_VERSINFO[0]}" -ge 4 ]] || { echo "m2-eks.sh: needs bash 4 or newer; this is bash $BASH_VERSION" >&2; exit 2; }
 # ME: this file's folder (the checkout's m2-eks/, or .state/<name>/ for the
@@ -124,7 +128,7 @@ done
 for v in M2E_CEILING M2E_COST_LIMIT; do
   [[ -z "${!v:-}" || "${!v}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || bad "$v is a number"
 done
-for v in M2E_KEEP M2E_TEARDOWN_ON_EXIT M2E_CREDS_RENEW; do
+for v in M2E_KEEP M2E_TEARDOWN_ON_EXIT M2E_CREDS_RENEW M2E_SPA_DIAG M2E_SPA_WAL_WARM; do
   case "${!v:-0}" in 0|1) ;; *) bad "$v must be 0 or 1" ;; esac
 done
 case "${M2E_CREDS_SOURCE:-}" in ""|imds) ;; *) bad "M2E_CREDS_SOURCE must be imds or unset" ;; esac
@@ -266,7 +270,7 @@ chart_dir() { [[ "$dry" == 1 ]] && echo "$REPO/charts/aerolvm" || echo "$(src_tr
 ttl_hours() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ttl_hours"])' "$sd/estimate.json"; }
 plan() {
   echo "PLAN m2 run $name: phases $phases, scope $scope; steps ${steps[*]}"
-  echo "PLAN build $sha as $T1 (aerolvm, aerolvm-runtime, aerolvm-operator)${guest:+; Nitro guest files from $guest}"
+  echo "PLAN build $sha as $T1 (aerolvm, aerolvm-runtime, aerolvm-operator, aerolvm-netprobe)${guest:+; Nitro guest files from $guest}"
   echo "PLAN machines: system $nsystem x $system_type; Karpenter pools of $nworkers: kvm $kvm_type (nested virtualization), nitro $nitro_type (Nitro Enclaves, pool $nitro_pool); one pool at a time"
   echo "PLAN guards: refuse past \$${M2E_CEILING:-12} worst case; stop and tear down past the stop; AWS's timer at the TTL;" \
     "KMS keys scheduled for deletion at kms-down and at down; leak checks after down (by tag, by ID, KMS)"
@@ -293,9 +297,9 @@ step_up() {
   # --type: the zones are two that offer it. --workers 0: every worker
   # machine is Karpenter's. --karpenter: its IAM in Terraform, its chart once
   # up (cluster.sh pins 1.15.1).
-  x "$K8S/cluster.sh" up "$name" --karpenter --workers 0 --system "$nsystem" --system-type "$system_type" \
+  cluster_up "$name" --karpenter --workers 0 --system "$nsystem" --system-type "$system_type" \
     --type "$zt" --zones 2 --ttl "$(ttl_hours)h" --ebs-csi --network-policy \
-    --ecr aerolvm,aerolvm-runtime,aerolvm-operator --teardown
+    --ecr aerolvm,aerolvm-runtime,aerolvm-operator,aerolvm-netprobe --teardown
 }
 
 # --- build ------------------------------------------------------------------------
@@ -863,7 +867,7 @@ verify_pool() {
   # command in its sandbox, and the host can run no command in a sealed
   # confidential one (run m2e-1208a's verify-conf failed on it). gVisor's
   # walls on that pool are still probed; the sealed guest's own network
-  # walls are a follow-up for conf_proof.
+  # walls are conf_proof's conf-wall item (aerolvm k8s verify --sealed-probe).
   local probes="gvisor,$rt"
   [[ "$p" != conf ]] || probes=gvisor
   M1LIB_PROBE_RUNTIMES="$probes" verify "$p"
@@ -1061,6 +1065,163 @@ worker_cgroup() {
         echo "$d: $n groups, $p VM processes, $(grep -E "^nr_(dying_)?descendants" "$d/cgroup.stat" | tr "\n" " ")"
       done' 2>&1 || true; } | head -n 4 | sed "s|^|$1: VMs' cgroup after the bench: |" || true
 }
+# IO_SAMPLER: what io_sampler_start runs in each worker's runtime container
+# (M2E_SPA_DIAG): one line at once, then one a second until $1 seconds have
+# passed, of the node's Dirty and Writeback (/proc/meminfo), its io pressure
+# (/proc/pressure/io, avg10), the state volume's disk (/proc/diskstats: the
+# device of /var/lib/sandboxd from mountinfo; reads, ms reading, writes, ms
+# writing, in flight), the agent container's memory cgroup (its ID is $2:
+# memory.current, memory.max, memory.stat's file, file_dirty and
+# file_writeback, memory.pressure avg10) and how much of the store's WAL is
+# in the page cache (fincore, if the image has it; the runtime image has not,
+# so WAL_LOOK counts it from the agent container at each warm phase). A
+# warm KVM create's row insert took 7.1 ms against 0.4 ms cold in
+# m2e-1209b, about 0.5 ms for each WAL frame it wrote, and only after the
+# pause/resume phase: these say whether the WAL's pages were out of memory,
+# the disk busy, or neither.
+# The runtime container, not the agent: the agent's 500m limit is part of
+# what is measured, and the sampler's few processes a second would take
+# from it. Plain sh and awk (Debian's, both images); $3, empty in a run,
+# roots every path it reads (the kit's tests). The loop ends by
+# itself; a closed stream ends it at its next line.
+IO_SAMPLER='secs=$1 id=$2 r=${3:-} wal=${3:-}/var/lib/sandboxd/state.db-wal
+end=$(( $(date +%s) + secs ))
+mi=$(awk '"'"'$5 == "/var/lib/sandboxd" { print $3; exit }'"'"' "$r/proc/self/mountinfo")
+maj=${mi%%:*} min=${mi#*:}
+cg=""
+[ -n "$id" ] && cg=$(find "$r/sys/fs/cgroup" -maxdepth 8 -type d -name "cri-containerd-$id.scope" 2>/dev/null | head -n 1)
+echo "# each second: time, node dirty/writeback kB, node io pressure, state volume disk ($mi), agent cgroup memory, WAL bytes cached"
+while :; do
+  m=$(awk '"'"'/^Dirty:/ { d = $2 } /^Writeback:/ { w = $2 } END { printf "dirty_kb=%s writeback_kb=%s", d, w }'"'"' "$r/proc/meminfo")
+  p=$(awk '"'"'{ for (i = 2; i <= NF; i++) if ($i ~ /^avg10=/) { sub(/avg10=/, "", $i); printf "io_%s_avg10=%s ", $1, $i } }'"'"' "$r/proc/pressure/io" 2>/dev/null)
+  d=$(awk -v a="$maj" -v b="$min" '"'"'$1 == a && $2 == b { printf "disk=%s reads=%s read_ms=%s writes=%s write_ms=%s inflight=%s", $3, $4, $7, $8, $11, $12 }'"'"' "$r/proc/diskstats")
+  g=""
+  if [ -n "$cg" ]; then
+    g=$(awk '"'"'$1 == "file" || $1 == "file_dirty" || $1 == "file_writeback" { printf "agent_%s=%s ", $1, $2 }'"'"' "$cg/memory.stat")
+    g="agent_mem=$(cat "$cg/memory.current") agent_max=$(cat "$cg/memory.max") ${g}agent_mem_some_avg10=$(awk '"'"'$1 == "some" { sub(/avg10=/, "", $2); print $2 }'"'"' "$cg/memory.pressure" 2>/dev/null)"
+  fi
+  if command -v fincore >/dev/null 2>&1; then
+    f=$(fincore --bytes --noheadings --output RES,SIZE "$wal" 2>/dev/null | awk '"'"'{ printf "wal_res=%s wal_size=%s", $1, $2 }'"'"')
+  else f="wal_res=no-fincore"; fi
+  echo "$(date +%s) $m ${p:-io_psi=none} ${d:-disk=unknown} ${g:-agent_cgroup=unknown} ${f:-wal_res=unknown}" || exit 0
+  [ "$(date +%s)" -lt "$end" ] || break
+  sleep 1
+done'
+# io_sampler_start <secs>: IO_SAMPLER in each worker's runtime container,
+# in the background, its lines to $sd/io-<pod>.raw (io_sampler_stop moves
+# them, masked, into the evidence). kubectl itself is the background job, so
+# stopping it is a kill of the kit's own child; the loop's own end bounds
+# it if the kit is gone.
+io_samplers=()
+io_sampler_start() {
+  local p id
+  for p in $(worker_pods); do
+    if [[ "$dry" == 1 ]]; then
+      echo "dry-run: kubectl exec $p -c runtime -- sh: IO_SAMPLER for up to $1 s (dirty/writeback, io pressure, the state volume's disk, the agent cgroup's memory, the WAL's cached bytes) -> evidence/kvm-n1/io-$p.txt" >&2
+      continue
+    fi
+    id="$(kr -n "$workers" get pod "$p" -o jsonpath='{.status.containerStatuses[?(@.name=="agent")].containerID}' 2>/dev/null || true)"
+    id="${id#*://}"
+    [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || id=""
+    kubectl --kubeconfig "$sd/kubeconfig" -n "$workers" exec "$p" -c runtime -- sh -c "$IO_SAMPLER" sh "$1" "$id" > "$sd/io-$p.raw" 2>&1 &
+    io_samplers+=("$!:$p")
+  done
+}
+# io_sampler_stop <dir>: stops each sampler (the kit's own kubectl PIDs)
+# and writes its lines, masked, to <dir>/io-<pod>.txt.
+io_sampler_stop() {
+  local e pid p
+  for e in "${io_samplers[@]}"; do
+    pid="${e%%:*}" p="${e#*:}"
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    ev "$1/io-$p.txt" < "$sd/io-$p.raw"
+    rm -f "$sd/io-$p.raw"
+  done
+  io_samplers=()
+}
+# io_brief <dir>: one INFO line's worth per worker from its io-<pod>.txt:
+# samples, the most Dirty, the most io pressure, the agent cgroup's most
+# memory and the least of the WAL in the page cache.
+io_brief() {
+  local f
+  for f in "$1"/io-*.txt; do
+    [[ -f "$f" ]] || continue
+    awk -v w="${f##*/io-}" '
+      /^#/ { next }
+      { n++
+        for (i = 2; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
+        if (v["dirty_kb"] + 0 > dirty) dirty = v["dirty_kb"] + 0
+        if (v["io_some_avg10"] + 0 > psi) psi = v["io_some_avg10"] + 0
+        if (v["agent_mem"] + 0 > mem) mem = v["agent_mem"] + 0
+        if ("wal_res" in v && v["wal_res"] ~ /^[0-9]+$/ && (minres == "" || v["wal_res"] + 0 < minres + 0)) { minres = v["wal_res"]; size = v["wal_size"] }
+        delete v }
+      END { sub(/\.txt$/, "", w)
+        printf "%s: %d samples, most Dirty %d kB, most io some avg10 %.2f, agent memory up to %d MiB, WAL in cache at least %s of %s bytes; ",
+          w, n, dirty, psi, mem / 1048576, (minres == "" ? "unknown" : minres), (size == "" ? "unknown" : size) }' "$f"
+  done
+}
+# WAL_LOOK: what the warm-wal.sh script runs in each worker's agent
+# container, given a warm phase's tag ($1): how much of the store's WAL is in
+# the page cache (fincore: in the agent image, not the runtime's), and only
+# for WALWARM, the ungraded phase spa-pod.sh --walwarm-phase adds after the
+# graded one, a read of the whole WAL into the cache and the count again.
+# The graded phase (MAIN) is only looked at.
+WAL_LOOK='f=/var/lib/sandboxd/state.db-wal
+[ -f "$f" ] || { echo "no WAL"; exit 0; }
+res() { fincore --bytes --noheadings --output RES,SIZE "$f" 2>/dev/null | awk '"'"'{ printf "%s of %s bytes cached", $1, $2 }'"'"'; }
+command -v fincore >/dev/null 2>&1 || { if [ "$1" = WALWARM ]; then cat "$f" > /dev/null; echo "no fincore; the WAL read"; else echo "no fincore"; fi; exit 0; }
+b=$(res)
+if [ "$1" = WALWARM ]; then cat "$f" > /dev/null; echo "before the read: $b; after: $(res)"; else echo "$b"; fi'
+# warm_wal_script <file> <pod>...: writes the script spa-pod.sh
+# --before-warm runs at each warm phase's first hit, with its tag (with
+# M2E_SPA_DIAG or M2E_SPA_WAL_WARM): WAL_LOOK in each pod's agent container,
+# in sandboxd's own cgroup, all pods at once, each call cut at 8 s (20 s
+# for WALWARM, whose settle is 30 s).
+warm_wal_script() {
+  local f="$1" p
+  shift
+  {
+    echo '#!/usr/bin/env bash'
+    echo '# m2-eks.sh kvm-n1: the store WAL in the page cache before a warm phase ($1: its tag).'
+    echo 'tag="${1:-MAIN}"; t=8s; [[ "$tag" == WALWARM ]] && t=20s'
+    printf 's=%q\n' "$WAL_LOOK"
+    for p in "$@"; do
+      printf '( r=$(kubectl --kubeconfig %q --request-timeout="$t" -n %q exec %q -c agent -- sh -c "$s" sh "$tag" 2>&1 | tail -n 1); echo "%s: $r" ) &\n' \
+        "$sd/kubeconfig" "$workers" "$p" "$p"
+    done
+    echo 'wait'
+  } > "$f"
+}
+# phase_order_brief <spa.txt>: the comparison warm phases in one line, each
+# that ran: before pause/resume ("SPA EARLY warm ..."), the graded one
+# after it, and after a WAL read ("SPA WALWARM warm ..."), each with its
+# client p50, its row insert p50 (svc_persist_insert) and the insert's
+# parts (store_insert_wait, _exec, _commit; #1716), "?" for a stage the
+# bench did not print.
+phase_order_brief() {
+  awk '
+    function p50(line) { if (match(line, /p50=[0-9.]+/)) return substr(line, RSTART + 4, RLENGTH - 4); return "?" }
+    { tag = ""; rest = $0
+      if (rest ~ /^SPA EARLY warm /) { tag = "e"; sub(/^SPA EARLY warm /, "", rest) }
+      else if (rest ~ /^SPA WALWARM warm /) { tag = "w"; sub(/^SPA WALWARM warm /, "", rest) }
+      else if (rest ~ /^SPA warm /) { tag = "l"; sub(/^SPA warm /, "", rest) }
+      if (tag == "") next
+      seen[tag] = 1
+      if (rest ~ /^client round trip p50=/) v[tag, "client"] = p50(rest)
+      split(rest, w, " ")
+      if (w[1] == "stage" && (w[2] == "svc_persist_insert" || w[2] ~ /^store_insert_(wait|exec|commit)$/)) v[tag, w[2]] = p50(rest) }
+    function g(t, k) { return ((t, k) in v) ? v[t, k] : "?" }
+    function one(t, label) {
+      return sprintf("%s: client p50 %s ms, insert p50 %s ms (wait %s, exec %s, commit %s)", label, g(t, "client"),
+        g(t, "svc_persist_insert"), g(t, "store_insert_wait"), g(t, "store_insert_exec"), g(t, "store_insert_commit")) }
+    END {
+      out = ""
+      if ("e" in seen) out = out "; " one("e", "before pause/resume")
+      if ("l" in seen) out = out "; " one("l", "graded, after pause/resume")
+      if ("w" in seen) out = out "; " one("w", "after a WAL read (ungraded)")
+      if (out == "") print "no warm phase lines"; else print "warm phase " substr(out, 3) }' "$1"
+}
 step_kvm_n1() {
   gate
   local out="$sd/evidence/kvm-n1" rc=0 ncyc="${M2E_SPA_CYCLES:-40}" nidle="${M2E_SPA_IDLE:-20}" cpu0 cpu p split
@@ -1074,23 +1235,55 @@ step_kvm_n1() {
   # how much the cluster's. Around it, each worker's CPU counters
   # (workers_cpu: the agent's throttling goes on the kvm-n1-spa line) and,
   # after it, its cgroup setup (worker_cgroup), as evidence.
+  #
+  # Opt-in diagnostics for the warm insert wait, INFO only. Neither touches
+  # the graded phases: each adds a tagged warm phase of its own, which no
+  # grader counts. M2E_SPA_DIAG=1: a warm phase right after the template
+  # creates, before pause/resume (spa-pod.sh --phase-control 1, "SPA
+  # EARLY"), and each worker's disk, page cache and memory sampled every
+  # second over the bench (io_sampler_start, evidence/kvm-n1/io-<pod>.txt).
+  # M2E_SPA_WAL_WARM=1: one more warm phase after the graded one
+  # (--walwarm-phase 1, "SPA WALWARM"), with each worker's WAL read into the
+  # page cache in its 30 s settle. With either, warm-wal.sh (WAL_LOOK) says
+  # how much of the WAL is cached at each warm phase's first hit; for the
+  # graded phase it only looks. Each extra warm phase adds about a minute to
+  # the step's 30-minute budget.
+  local diag="${M2E_SPA_DIAG:-0}" walwarm="${M2E_SPA_WAL_WARM:-0}" extra=()
+  [[ "$diag" == 1 ]] && extra+=(--phase-control 1)
+  [[ "$walwarm" == 1 ]] && extra+=(--walwarm-phase 1)
+  if [[ "$diag" == 1 || "$walwarm" == 1 ]]; then
+    # shellcheck disable=SC2046 # one word a pod
+    warm_wal_script "$sd/warm-wal.sh" $(worker_pods)
+    extra+=(--before-warm "$sd/warm-wal.sh")
+  fi
   if [[ "$dry" == 1 ]]; then
     workers_cpu >/dev/null
+    if [[ "$diag" == 1 ]]; then io_sampler_start 5700; fi
     x env "KUBECTL=kubectl --kubeconfig $sd/kubeconfig" bash "$K8S/m2/spa-pod.sh" --api "http://aerolvm-gateway.$ns:21212" \
-      --token "$ns/$cname-admin/token" --samples 20 --cycles "$ncyc" --idle-cycles "$nidle" --depth 4 --leg eks-kvm --timeout-min 90
+      --token "$ns/$cname-admin/token" --samples 20 --cycles "$ncyc" --idle-cycles "$nidle" --depth 4 --leg eks-kvm --timeout-min 90 \
+      ${extra[@]+"${extra[@]}"}
     workers_cpu >/dev/null
     for p in $(worker_pods); do worker_cgroup "$p"; done
   else
     cpu0="$(workers_cpu)"
+    # The bench's own deadline is 90 minutes; the samplers stop by
+    # themselves 5 minutes after it.
+    if [[ "$diag" == 1 ]]; then io_sampler_start 5700; fi
     KUBECTL="kubectl --kubeconfig $sd/kubeconfig" bounded 6000 bash "$K8S/m2/spa-pod.sh" --api "http://aerolvm-gateway.$ns:21212" \
       --token "$ns/$cname-admin/token" --samples 20 --cycles "$ncyc" --idle-cycles "$nidle" --depth 4 --leg eks-kvm --timeout-min 90 \
-      2>&1 | masked > "$out/spa.txt" || rc=$?
+      ${extra[@]+"${extra[@]}"} 2>&1 | masked > "$out/spa.txt" || rc=$?
+    if [[ "$diag" == 1 ]]; then io_sampler_stop "$out"; fi
     cpu="$(cpu_over_bench "$out" "$cpu0" "$(workers_cpu)")"
     for p in $(worker_pods); do worker_cgroup "$p"; done | ev "$out/cgroup.txt"
     if [[ "$rc" == 0 ]]; then result PASS kvm-n1-spa "$(grep -E '^SPA VERDICT ' "$out/spa.txt" | tr '\n' ';')$cpu"
-    else result FAIL kvm-n1-spa "spa-pod.sh exited $rc: $(grep -E '^SPA VERDICT|FAIL' "$out/spa.txt" | head -4 | tr '\n' ';')$cpu"; fi
+    else result FAIL kvm-n1-spa "spa-pod.sh exited $rc: $(grep -E '^SPA VERDICT|FAIL' "$out/spa.txt" | grep -v -E '^SPA (EARLY|WALWARM) ' | head -4 | tr '\n' ';')$cpu"; fi
     split="$(awk '/^SPA INFO / { sub(/^SPA INFO /, ""); print; exit }' "$out/spa.txt")"
     result INFO kvm-n1-spa-split "${split:-the bench printed no INFO line}"
+    if [[ "$diag" == 1 || "$walwarm" == 1 ]]; then
+      result INFO kvm-n1-diag-order "$(phase_order_brief "$out/spa.txt")"
+      result INFO kvm-n1-diag-wal "$(grep '^SPA-POD before-warm' "$out/spa.txt" | tr '\n' ';' || true)"
+    fi
+    if [[ "$diag" == 1 ]]; then result INFO kvm-n1-diag-io "$(io_brief "$out")"; fi
   fi
   bench_up firecracker
   : > "$out/bench.log"
@@ -1394,7 +1587,7 @@ stop_run() { say "STOP: $1"; result FAIL run-stopped "$1"; stop_teardown=1; exit
 # local_preflight: every local tool the planned steps use, built and tried
 # before anything is paid for. Runs m2e-1207b (a python with no boto3,
 # boto3_check) and m2e-1208a (an envbox-seal build that could never work)
-# each died hours in, on a local tool. It builds the kit's two binaries
+# each died hours in, on a local tool. It builds the kit's three binaries
 # once, into $sd, from the build commit; the steps run what it built and
 # never build mid-run. A dry run runs it for real too: only cluster and
 # AWS calls are stubbed there, so a dry run fails where a paid run would.
@@ -1402,9 +1595,9 @@ stop_run() { say "STOP: $1"; result FAIL run-stopped "$1"; stop_teardown=1; exit
 # says which and why. A tool is tried only when a planned step uses it.
 # Never for an invocation of only cleanup or bookkeeping (down,
 # teardown, kms-down, a *-off, estimate, final): cleanup must always run
-# (#1667). M2E_PREBUILT=<dir> takes envbox-seal and
-# aerolvm from <dir> instead of building them, for the kit's own tests (a
-# build in each would cost minutes); they are tried all the same.
+# (#1667). M2E_PREBUILT=<dir> takes envbox-seal, aerolvm and
+# aerolvm-netprobe from <dir> instead of building them, for the kit's own
+# tests (a build in each would cost minutes); they are tried all the same.
 local_preflight() {
   local s spend=0 failed=0
   for s in "${steps[@]}"; do case "$s" in down|teardown|kms-down|*-off|estimate|final) ;; *) spend=1 ;; esac; done
@@ -1418,8 +1611,12 @@ local_preflight() {
   pf_try "local commands" pf_commands || failed=1
   pf_try "cost.py, as the cost check after each step runs it" pf_cost || failed=1
   if pf_planned '*-n1'; then pf_try "n1-stats.py" pf_n1_stats || failed=1; fi
+  if pf_planned kvm-n1 && [[ "${M2E_SPA_DIAG:-0}" == 1 || "${M2E_SPA_WAL_WARM:-0}" == 1 ]]; then
+    pf_try "kvm-n1's diagnostics (M2E_SPA_DIAG, M2E_SPA_WAL_WARM)" pf_kvm_diag || failed=1
+  fi
   if pf_planned '*-verify' conf-proof; then pf_try "the aerolvm CLI (verify, conf-proof)" pf_aerolvm || failed=1; fi
   if pf_planned conf-proof; then pf_try "envbox-seal (conf-proof's sealed env)" pf_envbox_seal || failed=1; fi
+  if pf_planned conf-proof; then pf_try "aerolvm-netprobe (conf-wall's probe)" pf_netprobe || failed=1; fi
   if pf_planned conf-proof; then pf_try "a SigV4 PUT link (conf-proof's presign)" pf_presign || failed=1; fi
   if pf_planned kms-up conf-proof; then pf_try "AWS credentials that outlast the run" pf_credentials || failed=1; fi
   [[ "$failed" == 0 ]] || bad "the local preflight failed (above): a tool a planned step uses does not work on this machine; nothing was started (cleanup steps alone never run it)"
@@ -1456,6 +1653,39 @@ pf_cost() {
   : > "$sd/preflight/no-times"
   "${COST[@]}" --phases "$phases" --running ${M2E_COST_LIMIT:+--limit "$M2E_COST_LIMIT"} --ttl-hours "${M2E_TTL_HOURS:-0}" \
     --cell-start 0 --cell-end 0 --times "$sd/preflight/no-times"
+}
+# pf_kvm_diag: kvm-n1's opt-in diagnostics (M2E_SPA_DIAG, M2E_SPA_WAL_WARM),
+# their local parts run for real, as a dry run would otherwise skip them:
+# IO_SAMPLER for 2 s on a small fake tree, io_brief and phase_order_brief on
+# canned lines, warm-wal.sh written and parsed, spa-pod.sh parsed, and
+# spa-bench.py compiled (into the preflight folder, not a __pycache__ in the
+# checkout) and asked for the cycles phase's help.
+pf_kvm_diag() {
+  local root="$sd/preflight/diag-root" ev="$sd/preflight/diag-ev" id=0123456789abcdef got
+  local cg="$root/sys/fs/cgroup/cri-containerd-$id.scope"
+  mkdir -p "$root/proc/self" "$root/proc/pressure" "$cg" "$root/var/lib/sandboxd" "$ev"
+  printf '1 0 259:1 / /var/lib/sandboxd rw - xfs /dev/x rw\n' > "$root/proc/self/mountinfo"
+  printf 'Dirty: 10 kB\nWriteback: 0 kB\n' > "$root/proc/meminfo"
+  printf 'some avg10=0.50 avg60=0 avg300=0 total=1\nfull avg10=0.00 avg60=0 avg300=0 total=1\n' > "$root/proc/pressure/io"
+  printf ' 259 1 x 1 0 8 1 2 0 16 1 0 2 3\n' > "$root/proc/diskstats"
+  printf 'file 4096\nfile_dirty 0\nfile_writeback 0\n' > "$cg/memory.stat"
+  echo 4096 > "$cg/memory.current"
+  echo max > "$cg/memory.max"
+  printf 'some avg10=0.00 avg60=0 avg300=0 total=1\n' > "$cg/memory.pressure"
+  sh -c "$IO_SAMPLER" sh 2 "$id" "$root" > "$ev/io-preflight.txt" || { echo "IO_SAMPLER failed"; cat "$ev/io-preflight.txt"; return 1; }
+  grep -q 'dirty_kb=10 .*disk=x reads=1 .*agent_mem=4096' "$ev/io-preflight.txt" || { echo "IO_SAMPLER's sample is not as expected:"; cat "$ev/io-preflight.txt"; return 1; }
+  got="$(io_brief "$ev")"
+  [[ "$got" == "preflight: "*" samples, most Dirty 10 kB"* ]] || { echo "io_brief: $got"; return 1; }
+  printf 'SPA EARLY warm client round trip p50=90.0 p90=91.0 n=2\nSPA warm stage svc_persist_insert p50=7.1 p90=8.0 n=2\n' > "$ev/spa.txt"
+  got="$(phase_order_brief "$ev/spa.txt")"
+  [[ "$got" == "warm phase before pause/resume: client p50 90.0 ms"*"graded, after pause/resume: client p50 ? ms, insert p50 7.1 ms"* ]] || { echo "phase_order_brief: $got"; return 1; }
+  warm_wal_script "$sd/preflight/warm-wal.sh" w1 w2
+  bash -n "$sd/preflight/warm-wal.sh" || { echo "warm-wal.sh does not parse"; return 1; }
+  bash -n "$K8S/m2/spa-pod.sh" || { echo "spa-pod.sh does not parse"; return 1; }
+  python3 -I -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$K8S/m2/spa-bench.py" "$sd/preflight/spa-bench.pyc" ||
+    { echo "spa-bench.py does not compile"; return 1; }
+  python3 -I "$K8S/m2/spa-bench.py" cycles --help | grep -q -- --defer-cycles || { echo "spa-bench.py has no cycles phase"; return 1; }
+  echo "IO_SAMPLER, io_brief, phase_order_brief, warm-wal.sh, spa-pod.sh and spa-bench.py ran"
 }
 # pf_n1_stats: ../m4/n1-stats.py as n1_stats runs it, on three made-up
 # creates.
@@ -1496,6 +1726,66 @@ pf_envbox_seal() {
     and .owner == "m2e-preflight" and (.image | test("^sha256:0{64}$")) and (.command | test("^sha256:[0-9a-f]{64}$"))' <<<"$got" >/dev/null ||
     { echo "the box opened to something else: $got"; return 1; }
   echo "sealed a test env to a throwaway P-256 key and opened it again"
+}
+# pf_netprobe: the probe conf-wall's sealed sandbox runs
+# (cmd/aerolvm-netprobe), from the build commit, for one real run on this
+# machine's loopback, on a port the system picks free: its own port takes
+# the connection (answered), port 1 refuses it (refused), a UDP socket that
+# never answers gets the DNS try's full wait (timed out, the one result
+# that can pass, about 5 s), the control (its own port, by address)
+# answers, there is no NSM here (so no document, and it says why), and the
+# program exits after its one run. Without an NSM the document's binding
+# cannot be tried here: cmd/aerolvm-netprobe's tests and verify's
+# (TestK8sSealedVerdict) do that. The cluster builds conf-wall's image from
+# the same commit (build-job.yaml); this tries the program before anything
+# is paid for.
+pf_netprobe() {
+  local port key digest nonce ans res pid
+  pf_get aerolvm-netprobe netprobe_build || return 1
+  port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')" || return 1
+  key="m2e-preflight-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  digest="$(printf '%s' "$key" | sha256_hex)"
+  "$sd/aerolvm-netprobe" serve -port "$port" -key-sha256 "$digest" -max-life 60s > "$sd/preflight/netprobe.log" 2>&1 &
+  pid=$!
+  nonce="$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
+  # Python's urllib, as link_works sends its PUT: curl is the kit's remote
+  # tool, which a dry run stands in for. It holds a UDP socket that reads
+  # nothing (the timed-out target, its port the system's pick), waits up
+  # to 10 s for /health, then sends the one run. The key and the nonce go
+  # on the environment only.
+  if ! ans="$(M2E_PORT="$port" M2E_KEY="$key" M2E_NONCE="$nonce" python3 -I -c 'import json, os, socket, time, urllib.request as u
+p = int(os.environ["M2E_PORT"])
+quiet = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+quiet.bind(("127.0.0.1", 0))
+body = json.dumps({"key": os.environ["M2E_KEY"], "nonce": os.environ["M2E_NONCE"],
+    "targets": [{"addr": "127.0.0.1", "port": p, "proto": "tcp"}, {"addr": "127.0.0.1", "port": 1, "proto": "tcp"},
+                {"addr": "127.0.0.1", "port": quiet.getsockname()[1], "proto": "udp"}],
+    "control": {"host": "127.0.0.1", "port": p}}).encode()
+for _ in range(50):
+    try:
+        u.urlopen("http://127.0.0.1:%d/health" % p, timeout=2).read()
+        break
+    except Exception:
+        time.sleep(0.2)
+r = u.Request("http://127.0.0.1:%d/run" % p, body, {"Content-Type": "application/json"}, method="POST")
+print(u.urlopen(r, timeout=30).read().decode())' 2>&1)"; then
+    kill "$pid" 2>/dev/null || true
+    echo "no answer from the probe on port $port: $(tail -n 3 "$sd/preflight/netprobe.log")"
+    return 1
+  fi
+  for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    echo "the probe did not exit after its run"
+    return 1
+  fi
+  res="$(jq -r '.results // empty | @base64d' <<<"$ans" 2>/dev/null || true)"
+  jq -e --argjson p "$port" '.tries[0].kind == "answered" and .tries[1].kind == "refused" and .tries[2].kind == "timed_out"
+    and .control.tcp == "answered" and .self.port == $p' <<<"$res" >/dev/null 2>&1 ||
+    { echo "the probe read the loopback wrong: answer $(jq -c 'del(.results)' <<<"$ans" 2>/dev/null), results $res"; return 1; }
+  jq -e '(.document // "") == "" and (.no_document // "" | test("no Nitro Security Module"))' <<<"$ans" >/dev/null 2>&1 ||
+    { echo "the answer is not one with no NSM: $(jq -c 'del(.results)' <<<"$ans" 2>/dev/null)"; return 1; }
+  echo "one run on loopback: a listener answered, port 1 refused, a silent UDP port timed out, no NSM here (no document); the program exited after its run"
 }
 # pf_presign: presign_link, offline, with throwaway keys and no profile:
 # the link must be SigV4 (run m2e-1208a's was SigV2, and no PUT of the
@@ -1773,6 +2063,10 @@ on_exit() {
     : > "$sd/.teardown-next"
   fi
   stop_check
+  # conf_wall's files that live only while verify runs (proof.sh): the
+  # run's ECR login, and verify's output before masking. A run stopped
+  # there leaves neither.
+  rm -f "$sd/ecr-auth.json" "$sd/conf-wall.raw.json" "$sd/conf-wall.raw.err" 2>/dev/null || true
   mask_tree "$sd/evidence" || true
   continue_agent 2>/dev/null || true
   gw_keeper_stop

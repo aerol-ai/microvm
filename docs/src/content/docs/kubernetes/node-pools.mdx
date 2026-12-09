@@ -120,9 +120,43 @@ cluster:
 
 Use one machine type per pool: a VM's saved memory moves only between machines with the same CPU. [Hardware isolation on EKS](/hardware-isolation-on-eks/#turn-on-kvm-with-nested-virtualization-in-your-own-eks-cluster) has the full setup.
 
+#### Give the AerolVM server more CPU on a KVM pool
+
+Each worker pod runs the AerolVM server (sandboxd) in its `agent` container, with 0.5 CPU by default (`worker.agent.resources`). On a KVM pool, sandboxd does more work than on a gVisor pool: it starts each warm VM, checks saved VM memory, and pauses and resumes VMs. At 0.5 CPU it can run out of CPU time and wait.
+
+In a test on three `m8i.xlarge` workers with nested virtualization (20 cold creates, 20 creates from a template, 60 pauses and resumes, then 20 creates from the warm pool), the busy worker's server hit its CPU limit in 798 of its 4,020 CPU periods (one in five). It waited 39.4 seconds in all, and used 54.5 seconds of CPU. The other two workers hit the limit in less than 1% of their periods.
+
+To give the server more CPU on one pool, set the pool's `agentCPU` (from this release). It sets the `agent` container's CPU request and limit. Its memory stays as `worker.agent.resources` sets it. Other pools keep `worker.agent.resources`. Quote a decimal, such as `"1.5"`: in a values file an unquoted `1.5` is a number, which the cluster refuses. Pod mode ignores `agentCPU`: there the sandboxes are pods of their own, so there is no sandbox share to trade, and the server keeps `worker.agent.resources`.
+
+```yaml title="values.yaml (part)"
+cluster:
+  workerPools:
+    - name: firecracker-kvm
+      runtimes: [gvisor, firecracker]
+      machine: { cpu: 4, memoryGiB: 16 }
+      agentCPU: "1"
+```
+
+The CPU comes out of what the sandboxes get. The worker pod still asks for the same share of the machine, so it fits the machine as before. On an `m8i.xlarge`, the worker pod gets 3.3 CPUs:
+
+| `agentCPU` | Server (`agent`) | Egress gateway | Sandboxes (`runtime`) |
+|---|---|---|---|
+| empty (0.5 CPU) | 0.5 | 0.1 | 2.7 |
+| `"1"` | 1 | 0.1 | 2.2 (0.5 less, about 19%) |
+| `"1500m"` | 1.5 | 0.1 | 1.7 |
+
+With `edge.enabled`, the edge container's 0.25 CPU comes out of the sandboxes' share too. A value under `"100m"` is refused at `helm install`, and a value that leaves the sandboxes no CPU is refused when the operator makes the worker: its `AerolNode` says why. To see whether a worker's server hits its limit, read its CPU counters. `nr_throttled` counts the 100 ms periods in which it hit the limit, out of `nr_periods`:
+
+```bash
+kubectl -n aerolvm-workers exec <worker pod> -c agent -- \
+  sh -c 'cat "/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)/cpu.stat"'
+```
+
+Like a change to `machine`, a new `agentCPU` reaches only workers made after it: new workers as the pool grows, and [replacements](/kubernetes/operations/#replace-a-machine). Running workers keep their size. Set it in the values of the upgrade to the release that has it: an older CRD does not have the field, so Helm 3 drops it without a word.
+
 ### VMs on Nitro, and gVisor next to them
 
-The same layout on Nitro machines. To make every VM confidential, add `worker.firecracker.nitroMode: confidential` and remove `nitroParkedPool`: a confidential pool cannot use it.
+The same layout on Nitro machines. To make every VM confidential, add `worker.firecracker.nitroMode: confidential` and remove `nitroParkedPool`: a confidential pool cannot use it. Creates for a confidential pool must then set [`confidential`](/confidential-sandboxes/#ask-for-a-confidential-node): a confidential pool takes no `firecracker-nitro` create without it, and a create without it, kubectl Sandboxes included, needs a pool in direct mode.
 
 ```yaml title="values.yaml (part)"
 mode: cluster
@@ -169,6 +203,16 @@ cluster:
       minWorkers: 3
       maxWorkers: 30
 ```
+
+Give the sandbox machines enough disk. Each sandbox pod asks its machine for its whole disk, its `disk_gb` (10 GiB by default), and so does each parked warm-pool pod. So give each machine about 10 GiB for each sandbox and parked pod it should hold, plus what the kubelet keeps back. On EKS machines with Amazon Linux 2023 that is a tenth of the disk plus 1 GiB. EKS Auto Mode may keep back a different amount, so check one of its machines: `kubectl get node <name> -o jsonpath='{.status.allocatable.ephemeral-storage}'` shows what pods can ask for.
+
+Where you set the disk depends on how the machines are made:
+
+- **EKS Auto Mode:** the NodeClass's `ephemeralStorage.size`.
+- **Karpenter:** the EC2NodeClass's `blockDeviceMappings`, `volumeSize`. On Amazon Linux 2023 the default is one 20 GiB disk; on Bottlerocket the data volume is 20 GiB.
+- **EKS managed node groups:** `diskSize`, 20 GiB by default.
+
+On 20 GiB only one 10 GiB sandbox fits. A disk that is too small fills before the CPU does, and a new create waits for a new machine. For example, a 4-CPU machine holds about 14 to 15 sandboxes of 0.25 CPU. On a 60 GiB disk only about 5 fit. On 200 GiB about 17 fit, so the CPU runs out first.
 
 [Pod mode](/kubernetes/pod-mode/) covers the RuntimeClasses, capacity and zones.
 
@@ -239,7 +283,7 @@ Before you upgrade:
 - **The install notes** that `helm install` and `helm upgrade` print list what each pool offers, and the runtime a create that names none gets there.
 - **`aerolvm get nodes -o wide`** adds three columns at the end: `PRIVILEGE` (`single`, `split` or `pod`), `BACKEND` (`kvm` or `nitro`, for Firecracker VMs) and `RUNTIMES` (what the node offers). A node shows `-` when it reports none: a server, or a node on an older version. `aerolvm describe node <name>` shows the same three.
 - **A worker's machine check** ends its log with `offers:` and the runtimes the worker will offer. A runtime that its settings list but turn off is on a `not offered:` line, with the setting to change: `kubectl -n aerolvm-workers logs <worker pod> -c preflight`.
-- **`aerolvm k8s verify`** makes test sandboxes on the runtimes the install offers and checks that they cannot reach what they must not. It also prints each pool's privilege mode, and the runtimes each pool's workers will offer with their Firecracker backend. Those two lines never fail. On a confidential pool that runs only sealed sandboxes, the server cannot run a command in a test sandbox, so verify prints `SKIP` for `firecracker-nitro` and tests from the other runtimes, such as gVisor. See [Check a live install](/kubernetes/security/#check-a-live-install).
+- **`aerolvm k8s verify`** makes test sandboxes on the runtimes the install offers and checks that they cannot reach what they must not. It also prints each pool's privilege mode, and the runtimes each pool's workers will offer with their Firecracker backend. Those two lines never fail. On a confidential pool that runs only sealed sandboxes, the server cannot run a command in a test sandbox, so verify prints `SKIP` for `firecracker-nitro` and tests from the other runtimes, such as gVisor. Add `--sealed-probe` to test that pool from inside a sealed sandbox. See [Check a live install](/kubernetes/security/#check-a-live-install).
 
 ## Same thing from the SDK
 

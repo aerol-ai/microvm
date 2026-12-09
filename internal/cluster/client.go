@@ -213,6 +213,13 @@ type Cluster struct {
 	evacuateViewReadHook func()
 	// denyHits counts and logs refusals of deleted nodes (gossip_deny.go).
 	denyHits *denyHitRecorder
+	// lastLeaderTLSLogUnix is when this node last logged a leader forward
+	// that failed in TLS (peer_tls_error.go): those lines are spaced out.
+	lastLeaderTLSLogUnix atomic.Int64
+	// lastPendingCapLogUnix is when this leader last logged a pending-cap
+	// refusal (reservation_refusal.go): a create storm refuses many in a
+	// row, so those lines are spaced out; the counter still counts each.
+	lastPendingCapLogUnix atomic.Int64
 	// runcDefaults remembers, briefly, that no worker gives runc by default
 	// (placement.go runcDefaultMemo), so a create that names no runtime
 	// under a runc floor does not pay a full scan to find none each time.
@@ -1717,6 +1724,9 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 		if payload, cmd, err = c.admitMoveHandoff(payload, cmd); err != nil {
 			return err
 		}
+		if err := c.admitMoveAudit(cmd); err != nil {
+			return err
+		}
 		if cmd.Op == opReserve || cmd.Op == opReserveBatch {
 			return c.applyReservationEncodedLocal(ctx, payload, cmd)
 		}
@@ -1782,6 +1792,9 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		return err
 	}
 	if payload, cmd, err = c.admitMoveHandoff(payload, cmd); err != nil {
+		return err
+	}
+	if err := c.admitMoveAudit(cmd); err != nil {
 		return err
 	}
 	if cmd.Op == opReserve || cmd.Op == opReserveBatch {
@@ -1960,7 +1973,11 @@ func (c *Cluster) applyWaitBounds() (grace, interval time.Duration) {
 }
 
 // applyAnswerOf blocks until raft answers f and maps the answer to the
-// cluster's errors.
+// cluster's errors. Every error the FSM returns gets the "cluster: fsm
+// apply:" prefix. The leader's product refusals (team quota, placement
+// rule, capacity) never come here: the leader decides them before it
+// proposes the entry (admitHold), so they carry the check's own text, on
+// the leader and after a hop (TestQuotaRefusalReadsTheSameOnEveryPath).
 func applyAnswerOf(f raft.ApplyFuture) applyAnswer {
 	if applyErr := f.Error(); applyErr != nil {
 		outcome := raftApplyOutcome(applyErr)
@@ -2020,6 +2037,15 @@ func (c *Cluster) doLeaderApply(ctx context.Context, client *http.Client, endpoi
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		// A TLS failure (the leader's certificate does not verify, or it
+		// refused this node's) is not a leader change: every retry fails
+		// the same way until an operator fixes the certificates. It is
+		// ErrClusterTLS, answered at once, and logged here with the
+		// endpoint; the error carries the TLS reason, not the address.
+		if isPeerTLSFailure(err) {
+			c.logLeaderTLSFailure(endpoint, err)
+			return peerTLSError("leader-forward apply", err)
+		}
 		// The node this one took for the leader did not answer: it stopped,
 		// or lost the leadership along with its listener. That is a leader
 		// change in progress, which callers retry (IsLeaderUnavailable). It
@@ -2029,7 +2055,10 @@ func (c *Cluster) doLeaderApply(ctx context.Context, client *http.Client, endpoi
 		if ctx.Err() == nil {
 			return fmt.Errorf("%w: leader-forward apply: %v", ErrNotLeader, err)
 		}
-		return fmt.Errorf("cluster: leader-forward apply: %w", err)
+		// The caller's deadline ended during the forward (a slow leader):
+		// its context error, without the URL, which names the leader's
+		// internal address and reached the create's answer.
+		return fmt.Errorf("cluster: leader-forward apply: %w", withoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {

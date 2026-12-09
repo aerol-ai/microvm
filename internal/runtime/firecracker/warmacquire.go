@@ -55,6 +55,9 @@ import (
 type WarmPool interface {
 	AcquireWithHandle(ctx context.Context, templateID, sandboxID string, now time.Time) (*vmmpool.Slot, vmmpool.SpawnedHandle, error)
 	Release(ctx context.Context, sandboxID string, now time.Time) error
+	// ReleaseSlot releases one claimed row, slotID's, while sandboxID holds
+	// it: a failed claim's rollback releases only the VM it rolls back.
+	ReleaseSlot(ctx context.Context, slotID, sandboxID string, now time.Time) error
 }
 
 type warmTapOwnerSetter interface {
@@ -120,10 +123,11 @@ func (d *Driver) tryAcquireWarm(
 		return nil, false, nil
 	}
 	// A warm VM's toolboxd started when the pool loaded it, with no
-	// command; only a cold boot hands toolboxd one (guest_command.go).
+	// command. With CommandFromSnapshot off only a cold boot hands toolboxd
+	// one (guest_command.go); on, the claim sends it after adopt (below).
 	// Checked first, so the skip is counted as "command" even though
 	// Create has already set the template's snapshot aside.
-	if d.runsGuestCommand(req) {
+	if d.bootsForCommand(req) {
 		d.skipWarm("command", sandboxID, req.TemplateID)
 		return nil, false, nil
 	}
@@ -187,7 +191,7 @@ func (d *Driver) tryAcquireWarm(
 	// Any other is let go, and the create loads the snapshot itself.
 	slotRootOverlay := slotHasRootOverlay(handle)
 	if slotRootOverlay != (snap.SnapshotOverlayPath != "") {
-		if relErr := d.warmPool.Release(context.Background(), sandboxID, time.Now().UTC()); relErr != nil {
+		if relErr := d.warmPool.ReleaseSlot(context.Background(), slot.ID, sandboxID, time.Now().UTC()); relErr != nil {
 			d.logger.Warn("firecracker create: warm slot from an earlier snapshot not released",
 				"sandbox_id", sandboxID, "slot_id", slot.ID, "error", relErr)
 		}
@@ -217,13 +221,20 @@ func (d *Driver) tryAcquireWarm(
 		err = errors.New("transfer returned no slot")
 	}
 	if err != nil {
-		if relErr := d.warmPool.Release(context.Background(), sandboxID, time.Now().UTC()); relErr != nil {
+		if relErr := d.warmPool.ReleaseSlot(context.Background(), slot.ID, sandboxID, time.Now().UTC()); relErr != nil {
 			d.logger.Warn("firecracker create: warm acquire rollback after tap transfer failure (pool release)",
 				"sandbox_id", sandboxID, "slot_id", slot.ID, "error", relErr)
 		}
 		if sErr := handle.Shutdown(context.Background(), 3*time.Second); sErr != nil {
 			d.logger.Warn("firecracker create: warm acquire rollback after tap transfer failure (handle shutdown)",
 				"sandbox_id", sandboxID, "slot_id", slot.ID, "error", sErr)
+		}
+		// The transfer refuses an ID that holds a slot already: a VM that
+		// did not stop may hold it (vm_hold.go). Say so, as the cold path
+		// does (a capacity error: retry shortly), not as a plain error.
+		// Only here, on a failed transfer: a warm hit pays nothing for it.
+		if held := d.heldIDError(sandboxID); held != nil {
+			return nil, false, held
 		}
 		return nil, false, fmt.Errorf("firecracker runtime: warm tap transfer %s -> %s: %w", slot.ID, sandboxID, err)
 	}
@@ -247,6 +258,14 @@ func (d *Driver) tryAcquireWarm(
 	// sandbox, as the cold path orders it.
 	committed := false
 	egressApplied := false
+	// The handle Destroy gets on success (registered below); the rollback
+	// stops the VM through it too, so a Shutdown that fails is followed by
+	// a Kill (stopVM).
+	wrapped := &warmDestroyHandle{
+		spawned:   handle,
+		apiSocket: slot.APISocket,
+		runDir:    slot.RunDir,
+	}
 	defer func() {
 		if committed {
 			return
@@ -254,17 +273,34 @@ func (d *Driver) tryAcquireWarm(
 		// The move ends before the VM is shut down, so it never writes a
 		// pid that is gone, and the group it made is removed below.
 		placed.wait()
-		// Best-effort: release the row + drop the handle. The pool's
-		// GC sweep would eventually catch a stuck 'allocated' row, but
-		// a fast release frees the slot for the next Acquire instead
-		// of waiting on the TTL.
-		if relErr := d.warmPool.Release(context.Background(), sandboxID, time.Now().UTC()); relErr != nil {
+		// The VM ends before anything it uses goes back, as on the cold
+		// unwind (vm_hold.go). Once the guest is adopted it may run the
+		// sandbox's program (a start_command that timed out after the agent
+		// started it): a VM that neither Shutdown nor Kill ends keeps its
+		// TAP slot, its group and the rules on its address, and its address
+		// is blocked, while the driver's retrier tries again; the pool's row
+		// goes once it is down (its cleanup). So the slot's address is
+		// never given to the next sandbox while this VM may still send.
+		if err := stopVM(context.Background(), wrapped, 3*time.Second); err != nil {
+			// Once a kill works: its run dir (as its Shutdown would have
+			// removed it), then its row, that slot's only.
+			h := &heldVM{id: sandboxID, slot: tapSlot, kill: wrapped.Kill, cleanup: func() error {
+				return errors.Join(wrapped.removeRunDir(),
+					d.warmPool.ReleaseSlot(context.Background(), slot.ID, sandboxID, time.Now().UTC()))
+			}}
+			if egressApplied {
+				h.allow, h.deny = req.NetworkAllowOut, req.NetworkDenyOut
+			}
+			d.holdSandboxVM(h, tapSlot.GuestIP, "firecracker warm claim", err)
+			return
+		}
+		// Best-effort: release the row. The pool's GC sweep would
+		// eventually catch a stuck 'allocated' row, but a fast release
+		// frees the slot for the next Acquire instead of waiting on the
+		// TTL.
+		if relErr := d.warmPool.ReleaseSlot(context.Background(), slot.ID, sandboxID, time.Now().UTC()); relErr != nil {
 			d.logger.Warn("firecracker create: warm acquire rollback (pool release)",
 				"sandbox_id", sandboxID, "slot_id", slot.ID, "error", relErr)
-		}
-		if sErr := handle.Shutdown(context.Background(), 3*time.Second); sErr != nil {
-			d.logger.Warn("firecracker create: warm acquire rollback (handle shutdown)",
-				"sandbox_id", sandboxID, "slot_id", slot.ID, "error", sErr)
 		}
 		if placed != nil {
 			// Empty with the VM down; the kernel refuses while a VM is
@@ -449,9 +485,19 @@ func (d *Driver) tryAcquireWarm(
 	// as the cold snapshot-load path.
 	postCtx, cancel := context.WithTimeout(ctx, d.cfg.PostResumeTimeout)
 	postResumeStart := time.Now()
-	postResumeErr := d.sendVsockOp(postCtx, vsockPath, slot.VsockCID, "post_resume", postResumeData(tapSlot))
+	postResumeErr := d.sendPostResume(postCtx, vsockPath, slot.VsockCID, postResumeData(tapSlot), d.runsGuestCommand(req))
 	timing.RecordStage("fc_post_resume", time.Since(postResumeStart))
 	if err := postResumeErr; err != nil {
+		// A create with a command must not start the sandbox's program in
+		// a clone the reseed did not reach (not sent, or no good ack:
+		// sendPostResume): it would run on the template's clock and RNG
+		// state, shared with every other clone, and with no new clone
+		// generation. So it fails, and the rollback above ends the VM.
+		// Without a command it goes on, as before.
+		if d.runsGuestCommand(req) {
+			cancel()
+			return nil, false, fmt.Errorf("firecracker runtime: warm post_resume before the sandbox's command: %w", err)
+		}
 		d.logger.Warn("firecracker create: warm post_resume send failed (continuing)",
 			"sandbox_id", sandboxID, "error", err)
 	} else {
@@ -475,19 +521,24 @@ func (d *Driver) tryAcquireWarm(
 	if err := d.adoptGuest(ctx, vsockPath, slot.VsockCID, sandboxID, toolboxToken, adoptRemedyCreate); err != nil {
 		return nil, false, err
 	}
+	// The create's container_command (CommandFromSnapshot on): the slot's
+	// agent booted without it, so the op carries it, after the env and the
+	// identity as on a cold boot. A failure rolls the slot back like any
+	// other. A create without one sends nothing.
+	if d.runsGuestCommand(req) {
+		if err := d.startGuestCommand(ctx, vsockPath, slot.VsockCID, sandboxID, req.ContainerCommand, false); err != nil {
+			return nil, false, err
+		}
+	}
 	d.scheduleToolboxTCPProbe("warm_acquire", sandboxID, tapSlot, true)
 
 	// Register the warm handle + client into the driver's map so
 	// Destroy finds them. The handle is the SpawnedHandle from the
 	// pool — its method set is a strict subset of VMMHandle (no
-	// Start/WaitSocket/Kill/Cleanup/StderrTail), so we wrap it in a
-	// shim that implements the unused methods as no-ops. The Destroy
-	// path only calls Shutdown + Cleanup; both flow through.
-	wrapped := &warmDestroyHandle{
-		spawned:   handle,
-		apiSocket: slot.APISocket,
-		runDir:    slot.RunDir,
-	}
+	// Start/WaitSocket/Kill/Cleanup/StderrTail), so it is wrapped
+	// (wrapped, above) in a shim that implements the unused methods as
+	// no-ops. The Destroy path only calls Shutdown + Kill + Cleanup.
+	//
 	// Phase 5: re-key the RSS sampler entry from the warm slot's id
 	// to the claiming sandbox's id (register adds the new one). WarmSpawn
 	// registered the slot under slot.ID so its RSS counted toward host
@@ -551,8 +602,14 @@ var signalWarmVM = syscall.Kill
 // Kill ends the warm VM's process at once. Destroy calls it for a VM the
 // ownership lease froze, then Shutdown, which frees the pool's slot; a
 // no-op here left the frozen process holding guest memory, and its TAP
-// busy.
+// busy. A warm VM's own handle kills it (warmHandle.Kill): in privilege
+// mode split only the root helper may, so a signal from here would be
+// refused every time and a held VM never freed. A handle without a Kill
+// (one the pool built another way) gets the signal.
 func (h *warmDestroyHandle) Kill() error {
+	if k, ok := h.spawned.(interface{ Kill() error }); ok {
+		return k.Kill()
+	}
 	pid := h.spawned.Pid()
 	if pid <= 0 {
 		return nil
@@ -564,3 +621,13 @@ func (h *warmDestroyHandle) Kill() error {
 }
 func (h *warmDestroyHandle) Cleanup() error     { return nil }
 func (h *warmDestroyHandle) StderrTail() string { return "" }
+
+// removeRunDir removes the warm VM's run dir once a Kill ended it, as its
+// Shutdown would have (warmHandle.Cleanup). Cleanup stays a no-op: Destroy
+// calls it after a Shutdown that already removed the dir.
+func (h *warmDestroyHandle) removeRunDir() error {
+	if c, ok := h.spawned.(interface{ Cleanup() error }); ok {
+		return c.Cleanup()
+	}
+	return nil
+}
