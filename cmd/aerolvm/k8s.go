@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
 	"github.com/aerol-ai/microvm/pkg/confidential"
@@ -129,9 +131,26 @@ type k8sEnv struct {
 	// probe creates a sandbox of runtime from image, runs command in it,
 	// destroys it, and returns the command's stdout.
 	probe func(ctx context.Context, image, runtime, command string) (string, error)
+	// hold creates a sandbox of runtime from image, in zone when zone is
+	// not empty, and keeps it until its release runs: for a probe whose
+	// worker must be known before its command runs, and for the second
+	// probe sandbox that stands on another worker meanwhile.
+	hold func(ctx context.Context, image, runtime, zone string) (*k8sHeld, error)
 	// aws runs the aws CLI with args. It fails with errK8sNoAWSCLI or
 	// errK8sNoAWSCredentials when either is missing.
 	aws func(ctx context.Context, args ...string) ([]byte, error)
+}
+
+// k8sHeld is a probe sandbox verify holds (k8sEnv.hold).
+type k8sHeld struct {
+	// pod is its pod's name in pod mode (the sandbox's container_id), or
+	// empty when the server names none.
+	pod string
+	// run runs command in it and returns the command's stdout.
+	run func(ctx context.Context, command string) (string, error)
+	// release deletes it, once however often it is called. Whoever holds a
+	// sandbox defers it, so no return leaves one behind, Ctrl-C included.
+	release func()
 }
 
 type k8sVerifyOptions struct {
@@ -1419,9 +1438,85 @@ func cosignFailure(err error, out []byte) error {
 	return fmt.Errorf("%v: %s", err, last)
 }
 
+// k8sCleanupBound is how long a probe sandbox's create may still run after
+// Ctrl-C, and how long its delete may take. A var so tests can shorten it.
+var k8sCleanupBound = 2 * time.Minute
+
+// k8sLetFinish is ctx for a probe sandbox's create. Ctrl-C (ctx's end)
+// does not cut the create short at once, only k8sCleanupBound later: a
+// create cut short may still make the sandbox on the server, and verify
+// would then never learn its ID, nor delete it.
+func k8sLetFinish(ctx context.Context) (context.Context, context.CancelFunc) {
+	c, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	bound := k8sCleanupBound
+	stop := context.AfterFunc(ctx, func() { time.AfterFunc(bound, cancel) })
+	return c, func() { stop(); cancel() }
+}
+
+// k8sHoldFor is the real k8sEnv.hold: a create through the API the CLI is
+// logged in to, with the same name and tags as any CLI create.
+func k8sHoldFor(a *app, c *commonFlags) func(ctx context.Context, image, runtime, zone string) (*k8sHeld, error) {
+	return func(ctx context.Context, image, runtime, zone string) (*k8sHeld, error) {
+		// Nothing new is made once Ctrl-C has stopped the run.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		tools, err := a.tools(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		spec := agenttools.CreateSpec{Image: image, Runtime: runtime}
+		if zone != "" {
+			spec.Placement = &models.PlacementRule{Zone: zone}
+		}
+		createCtx, done := k8sLetFinish(ctx)
+		res, err := tools.GetOrCreate(createCtx, spec)
+		done()
+		if err != nil {
+			return nil, k8sSealedRefusal(ctx, tools.Client(), err)
+		}
+		sb := res.Sandbox
+		var once sync.Once
+		h := &k8sHeld{pod: sb.ContainerID}
+		h.release = func() {
+			once.Do(func() {
+				dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), k8sCleanupBound)
+				defer cancel()
+				if err := tools.Client().Destroy(dctx, sb.ID); err != nil {
+					a.note("aerolvm: warning: the probe sandbox %s was not deleted: %v; delete it with: aerolvm destroy %s", sb.ID, err, sb.ID)
+				}
+			})
+		}
+		h.run = func(ctx context.Context, command string) (string, error) {
+			out, err := tools.Exec(ctx, sb, agenttools.ExecRequest{Command: command})
+			if err != nil {
+				return "", err
+			}
+			return out.Stdout, nil
+		}
+		switch {
+		case ctx.Err() != nil:
+			// Ctrl-C came while the create ran.
+			h.release()
+			return nil, ctx.Err()
+		case k8sSealed(sb):
+			// Only a --probe-image named by its digest gets here on a
+			// confidential node: its driver refuses any other image
+			// (internal/runtime/firecracker checkConfidentialCreate), so
+			// with the default alpine:3.20 the create fails, and the rule
+			// with it, unless the workers' settings showed the pool sealed.
+			h.release()
+			return nil, errK8sProbeSealed
+		}
+		return h, nil
+	}
+}
+
 // k8sEnvFor builds the real environment; tests replace it.
 var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
+	hold := k8sHoldFor(a, c)
 	return k8sEnv{
+		hold: hold,
 		kubectl: func(ctx context.Context, args ...string) ([]byte, error) {
 			if kubeContext != "" {
 				args = append([]string{"--context", kubeContext}, args...)
@@ -1443,28 +1538,12 @@ var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 			return nil
 		},
 		probe: func(ctx context.Context, image, runtime, command string) (string, error) {
-			tools, err := a.tools(ctx, c)
+			h, err := hold(ctx, image, runtime, "")
 			if err != nil {
 				return "", err
 			}
-			res, err := tools.GetOrCreate(ctx, agenttools.CreateSpec{Image: image, Runtime: runtime})
-			if err != nil {
-				return "", k8sSealedRefusal(ctx, tools.Client(), err)
-			}
-			defer func() { _ = tools.Client().Destroy(context.WithoutCancel(ctx), res.Sandbox.ID) }()
-			// Only a --probe-image named by its digest gets here on a
-			// confidential node: its driver refuses any other image
-			// (internal/runtime/firecracker checkConfidentialCreate), so
-			// with the default alpine:3.20 the create fails, and the rule
-			// with it, unless the workers' settings showed the pool sealed.
-			if k8sSealed(res.Sandbox) {
-				return "", errK8sProbeSealed
-			}
-			out, err := tools.Exec(ctx, res.Sandbox, agenttools.ExecRequest{Command: command})
-			if err != nil {
-				return "", err
-			}
-			return out.Stdout, nil
+			defer h.release()
+			return h.run(ctx, command)
 		},
 		// The aws CLI reads the caller's own credentials (environment,
 		// profile, SSO) as it always does; verify neither asks for nor keeps
@@ -1518,7 +1597,17 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 			o.probeRuntimes = append(o.probeRuntimes, rt)
 		}
 	}
+	// Ctrl-C stops the run through ctx, so each probe sandbox's deferred
+	// delete still runs; the default signal action would end the process
+	// with the sandboxes still there.
+	ctx, received, stop := a.notifySignals(ctx)
+	defer stop()
 	checks := k8sVerify(ctx, k8sEnvFor(a, c, kubeContext), o)
+	if sig := received(); sig != nil {
+		// The checks after it ran on a stopped context: none is a result.
+		a.note("aerolvm: k8s verify stopped (%v) before it finished; its probe sandboxes were deleted, unless a warning above names one", sig)
+		return signalExit(sig)
+	}
 	failed := 0
 	for _, ch := range checks {
 		switch ch.Result {
@@ -1595,9 +1684,12 @@ the worker egress policy it checks:
   - in cluster mode, a probe sandbox reaches its own worker's gateway, and
     no other worker's gateway answers it on any port. A connection or a
     DNS reply fails; only a timed-out try passes. A try refused at once is
-    "not proven" (a skip), as the network may reject rather than drop. So
-    is the rule unless another worker runs a sandbox pod, before and after
-    the probe;
+    "not proven" (a skip), as the network may reject rather than drop. It
+    needs another worker that runs a sandbox pod before and after the
+    probe: when none does, a second probe sandbox is made on another
+    worker (in another zone, when the workers span zones) and held
+    through the probe. When it cannot be made (no room, a quota), the
+    rule is "not proven" too;
   - each RuntimeClass the workers name exists, and an admission policy
     refuses a sandbox pod that names none.
 The probe then uses the runtimes the install offers, unless
@@ -1611,7 +1703,8 @@ name, the release name by default.
 It reads the cluster with your kubectl, and creates the probe sandboxes
 through the AerolVM API you are logged in to (aerolvm login, or SB_API_URL
 and SB_PAT_TOKEN, for example through kubectl port-forward). The probe
-sandboxes are deleted afterwards. It reads the IMDS settings with your aws
+sandboxes are deleted afterwards, also when Ctrl-C stops the run (it then
+exits 130). It reads the IMDS settings with your aws
 CLI and your own AWS credentials (AWS_PROFILE and the rest work as usual);
 it never stores them. It needs ec2:DescribeInstances.
 
