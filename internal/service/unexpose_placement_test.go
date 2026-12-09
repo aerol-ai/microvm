@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +21,8 @@ type routeLog struct {
 	noopRouteWriter
 	mu  sync.Mutex
 	ops []string
+	// failUpsert, when set, fails every HTTP route write.
+	failUpsert error
 }
 
 func (w *routeLog) add(op string) {
@@ -35,7 +39,9 @@ func (w *routeLog) list() []string {
 
 func (w *routeLog) UpsertPortRoute(_ context.Context, _, _ string, port int, _ ...caddy.HTTPRouteOptions) error {
 	w.add(fmt.Sprintf("http-upsert %d", port))
-	return nil
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.failUpsert
 }
 
 func (w *routeLog) DeletePortRoute(_ context.Context, _ string, port int) error {
@@ -468,4 +474,61 @@ func TestRefusedUnexposeKeepsAPrivateSandboxPrivate(t *testing.T) {
 			t.Fatalf("route writes = %v: a private sandbox got a public route back", w.list()[before:])
 		}
 	}
+}
+
+// A refused unexpose whose route cannot be put back either still answers
+// ErrPortRecordUnavailable (the port's row and record are kept), and says
+// in the log which port has no route until the next expose or unexpose.
+func TestRefusedUnexposeWhoseRouteCannotComeBack(t *testing.T) {
+	ctx := context.Background()
+	rt := &recordingRuntime{}
+	svc, _, _ := newServiceRuntimeHarness(t, rt)
+	svc.probeContainerPortFn = func(context.Context, string, int) error { return nil }
+	logs := &lockedLog{}
+	svc.logger = slog.New(slog.NewTextHandler(logs, nil))
+	w := &routeLog{}
+	svc.setRouteWriter(w)
+	allow := true
+	resp, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Image: "alpine:3.20", AllowPublicTraffic: &allow})
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	if _, err := svc.ExposePort(ctx, resp.ID, 8080, "http"); err != nil {
+		t.Fatal(err)
+	}
+	svc.AttachCluster(removeRefusingCluster{Noop: cluster.NewNoop("self", "", "")})
+	w.mu.Lock()
+	w.failUpsert = errors.New("caddy: down (fake)")
+	w.mu.Unlock()
+	if err := svc.UnexposePort(ctx, resp.ID, 8080); !errors.Is(err, ErrPortRecordUnavailable) {
+		t.Fatalf("unexpose = %v, want ErrPortRecordUnavailable", err)
+	}
+	sb, err := svc.store.Get(ctx, resp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if findExposure(sb, 8080) == nil {
+		t.Fatal("the row went with a refused unexpose")
+	}
+	if !strings.Contains(logs.String(), "its route could not be put back") {
+		t.Fatalf("no log names the port without a route:\n%s", logs.String())
+	}
+}
+
+// lockedLog is a log sink safe for the goroutines a service starts.
+type lockedLog struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
