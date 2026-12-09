@@ -16,8 +16,10 @@ either.
 **What sandboxd does on its own:**
 
 - It blocks all traffic out of the microVM's address, whatever egress rules
-  the sandbox had. A network policy or limits change on that sandbox cannot
-  lift the block meanwhile: it answers 503.
+  the sandbox had. Nothing lifts the block meanwhile: a network policy
+  change on that sandbox answers 503 and writes nothing, and a change of its
+  network limits answers 200 but its lift of the block is refused (logged
+  as `clear quota egress block failed`), so the block stays.
 - It tries the kill again, first after 5 seconds, then waiting twice as long
   each time, up to once a minute. After 12 tries (about nine minutes) it
   waits 5 minutes between tries. There is no last try.

@@ -535,6 +535,16 @@ func (s *Service) rebuildEgress(ctx context.Context, id string, live *models.San
 		if live == nil && !s.runningAt(ctx, sb) {
 			return nil
 		}
+	} else if live == nil && !s.isWasmSandbox(sb) && !s.isIsolateSandbox(sb) && !s.runningAt(ctx, sb) {
+		// A held policy (apply_failed) or an unfinished change, retried
+		// with no live view of the container: only where the runtime has
+		// it running on that address now. One whose instance is gone, or
+		// will not stop and is held shut (a Firecracker VM whose delete
+		// answered 503), would otherwise get its policy swapped onto an
+		// address that may already be the next sandbox's, that sandbox's
+		// block lifted with it. The hold stays; a start, or the row's
+		// delete, settles it.
+		return nil
 	}
 	return s.applyStoredTransition(ctx, sb, sb, applyHolds)
 }

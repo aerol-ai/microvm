@@ -376,7 +376,7 @@ func TestDestroyTwice(t *testing.T) {
 			sb, slot := pf.runningSandbox(t, "sb-1", vm)
 			first := make(chan error, 1)
 			go func() { first <- pf.d.Destroy(context.Background(), sb) }()
-			<-vm.entered
+			recvWithin(t, vm.entered, "the first Destroy in Shutdown")
 			// The first still waits on the VM.
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 			err := pf.d.Destroy(ctx, sb)
@@ -390,7 +390,7 @@ func TestDestroyTwice(t *testing.T) {
 			second := make(chan error, 1)
 			go func() { second <- pf.d.Destroy(context.Background(), sb) }()
 			vm.answer <- tc.shutdownErr
-			errFirst, errSecond := <-first, <-second
+			errFirst, errSecond := recvWithin(t, first, "the first Destroy"), recvWithin(t, second, "the second Destroy")
 			if !tc.held {
 				if errFirst != nil || errSecond != nil {
 					t.Fatalf("Destroys: %v, %v", errFirst, errSecond)
@@ -594,7 +594,7 @@ func TestHeldVMTriesTakeTurns(t *testing.T) {
 			vm.arm()
 			done := make(chan struct{})
 			go func() { tc.try(pf.d, sb); close(done) }()
-			<-vm.entered
+			recvWithin(t, vm.entered, "the try in its kill")
 			select {
 			case h.turn <- struct{}{}:
 				<-h.turn
@@ -602,7 +602,7 @@ func TestHeldVMTriesTakeTurns(t *testing.T) {
 			default:
 			}
 			close(vm.release)
-			<-done
+			recvWithin(t, done, "the try to end")
 			if got := counter(metricFirecrackerStuckVMs); got != stuck {
 				t.Fatalf("stuck %d, want %d", got, stuck)
 			}
@@ -631,8 +631,8 @@ func TestHeldVMTriesWaitOnlyForTheirOwnVM(t *testing.T) {
 	hung.arm()
 	retried := make(chan struct{})
 	go func() { pf.d.retryHeld(context.Background(), time.Now().Add(time.Hour)); close(retried) }()
-	<-hung.entered
-	defer func() { close(hung.release); <-retried }()
+	recvWithin(t, hung.entered, "the retry in the hung kill")
+	defer func() { close(hung.release); recvWithin(t, retried, "the retry to end") }()
 
 	quick := func(what string, f func() error) error {
 		t.Helper()
@@ -840,6 +840,9 @@ func TestHeldVMAddressRefusesLifts(t *testing.T) {
 	if err := pf.d.Destroy(context.Background(), sb); !errors.Is(err, errVMStuck) {
 		t.Fatal(err)
 	}
+	if n := pf.d.held.blocked.Load(); n != 1 {
+		t.Fatalf("held addresses counted %d, want 1", n)
+	}
 	for name, lift := range map[string]func(string) error{
 		"ClearNetworkBlockEgress": pf.d.ClearNetworkBlockEgress,
 		"ClearNetworkRules":       pf.d.ClearNetworkRules,
@@ -871,6 +874,10 @@ func TestHeldVMAddressRefusesLifts(t *testing.T) {
 	assertFreed(t, pf, "sb-1", slot, vm)
 	if err := pf.d.ClearNetworkBlockEgress(slot.GuestIP); err != nil {
 		t.Fatalf("a lift once the VM is gone: %v", err)
+	}
+	// Back to one atomic load per lift (heldAddressError).
+	if n := pf.d.held.blocked.Load(); n != 0 {
+		t.Fatalf("held addresses counted %d once the VM is gone, want 0", n)
 	}
 }
 
@@ -939,12 +946,12 @@ func TestTwoTriesAtOnceFreeAHeldVMOnce(t *testing.T) {
 			vm.arm()
 			first, second := make(chan struct{}), make(chan struct{})
 			go func() { pf.d.retryHeld(context.Background(), time.Now().Add(time.Hour)); close(first) }()
-			<-vm.entered // the first holds the VM's turn, in its kill
+			recvWithin(t, vm.entered, "the first try in its kill") // the first holds the VM's turn, in its kill
 			go func() { tc.second(pf.d, sb); close(second) }()
 			waitFor(t, func() bool { return waits.Load() == 2 }) // the second waits for the turn
 			close(vm.release)
-			<-first
-			<-second
+			recvWithin(t, first, "the first try")
+			recvWithin(t, second, "the second try")
 			heldTryWaiting = saved
 
 			if got := counter(metricFirecrackerStuckVMs); got != stuck {
@@ -1021,4 +1028,18 @@ func TestHoldWithNoAddressSaysSo(t *testing.T) {
 	}
 	vm.killErr = nil
 	retryDue(pf.d)
+}
+
+// recvWithin receives from ch, or fails the test after 10 s: a break that
+// leaves a try blocked fails here instead of hanging the package's run.
+func recvWithin[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
 }

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
@@ -475,6 +476,11 @@ type nitroHeldSet struct {
 	mu       sync.Mutex
 	m        map[string]*heldVM
 	retrying bool
+	// blocked counts the held VMs whose address is shut (heldVM.blocked),
+	// so a lift on a node with none held costs one atomic load
+	// (heldAddressError): a gateway-mode create, warm ones included, ends
+	// with one. It changes under mu, with the field.
+	blocked atomic.Int64
 }
 
 // slotHome is the owner a held VM's TAP slot stays with: the parked owner
@@ -1109,6 +1115,9 @@ func (d *Driver) hold(h *heldVM) bool {
 	}
 	h.turn = make(chan struct{}, 1)
 	h.gauge().Add(1)
+	if h.blocked != "" {
+		d.held.blocked.Add(1)
+	}
 	d.held.m[h.id] = h
 	return free
 }
@@ -1238,6 +1247,7 @@ func (d *Driver) retryHeldInTurn(ctx context.Context, h *heldVM, now time.Time) 
 func (d *Driver) forgetHeld(h *heldVM) {
 	d.held.mu.Lock()
 	delete(d.held.m, h.id)
+	d.unblockHeld(h)
 	d.held.mu.Unlock()
 	h.gauge().Add(-1)
 	d.logger.Info(h.logPrefix()+"a held VM is gone and its TAP slot is back in the pool", "vm", h.id)
@@ -1255,7 +1265,7 @@ func (d *Driver) retryHeldVM(ctx context.Context, h *heldVM) bool {
 		// it is no longer refused (heldAddressError), even while a retry
 		// still has to clear the address and free its slot.
 		d.held.mu.Lock()
-		h.blocked = ""
+		d.unblockHeld(h)
 		d.held.mu.Unlock()
 		removeVMMGroup(h.id)
 		// A sandbox's TAP device goes with its slot, as in Destroy

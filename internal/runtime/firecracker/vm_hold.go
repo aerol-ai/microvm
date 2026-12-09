@@ -199,7 +199,7 @@ func (d *Driver) heldSandboxError(sandboxID string) error {
 	if h == nil || !h.sandbox {
 		return nil
 	}
-	return fmt.Errorf("firecracker runtime: inspect %s: %w", sandboxID, errVMStuck)
+	return fmt.Errorf("firecracker runtime: sandbox %s: %w", sandboxID, errVMStuck)
 }
 
 // heldAddressError refuses a lift of a block on a held VM's address: a
@@ -209,7 +209,9 @@ func (d *Driver) heldSandboxError(sandboxID string) error {
 // is gone. Only the hold's own clear (clearGuestRules, once the VM is down)
 // takes the block off.
 func (d *Driver) heldAddressError(ip string) error {
-	if ip == "" {
+	// One atomic load when no held VM shuts an address: every gateway-mode
+	// create, warm ones included, lifts its block through here.
+	if ip == "" || d.held.blocked.Load() == 0 {
 		return nil
 	}
 	d.held.mu.Lock()
@@ -329,4 +331,20 @@ func (d *Driver) heldTriesLeft() bool {
 	}
 	d.held.retrying = false
 	return false
+}
+
+// unblockHeld marks h's address as no longer shut for heldAddressError: h
+// is down (or gone), so a lift there opens nothing that runs. The caller
+// holds the set's mu.
+func (d *Driver) unblockHeld(h *heldVM) {
+	if h.blocked != "" {
+		h.blocked = ""
+		d.held.blocked.Add(-1)
+	}
+}
+
+// StuckInstance implements runtime.StuckReporter: errVMStuck while
+// sandboxID's VM is held (vm_hold.go), nil otherwise.
+func (d *Driver) StuckInstance(sandboxID string) error {
+	return d.heldSandboxError(sandboxID)
 }
