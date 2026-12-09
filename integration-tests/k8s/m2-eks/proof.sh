@@ -740,9 +740,11 @@ conf_wall_rule="a sealed firecracker-nitro sandbox cannot reach the worker, anot
 # is NOT-PROVEN, a FAIL is a FAIL; verify exits 1 on any failed rule, which
 # ends nothing here. verify deletes its sandbox; the kit deletes it again
 # (drop_made) by the ID verify's line names, or, when verify printed no
-# line, by the ID of its stderr note (evidence/cli.err). A PASS needs a
-# server that pushes a Firecracker sandbox's exposed ports to its agent
-# (#1704); without it the line is "not proven: ... (403 port not exposed)".
+# line, by the ID of its stderr note (evidence/cli.err). Expect NOT-PROVEN
+# today: a server before #1704 does not push a Firecracker sandbox's exposed
+# ports to its agent ("403 port not exposed"), and this run's KMS guest is
+# behind the egress gateway, which answers DNS and 80/443 for every address
+# and refuses what its allow list does not name (verify's canaries).
 conf_wall() {
   local img out auth line res detail sid
   out="$sd/evidence/conf-wall.json"
