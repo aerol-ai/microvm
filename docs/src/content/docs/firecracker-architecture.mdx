@@ -486,7 +486,7 @@ Just before it starts the agent, the guest mounts `/proc`, `/sys`, a `/tmp` in m
 
 From the host, the guest takes only the agent's own settings (its token, port and network address) and a `resolv.conf` of `nameserver`, `search` and `options` lines. It refuses anything else, such as a variable that would change what the agent loads.
 
-On a server with a domain, you reach the program's ports through each port's own [public URL](/public-urls/), which connects to the guest's network address over its TAP device. The toolbox port proxy (the `/proxy/<port>/` path) does not reach ports on any Firecracker sandbox yet, because the Firecracker driver does not send the agent the list of exposed ports. A server without a domain has only that path form for port URLs, so there they answer `403` for now.
+On a server with a domain, you reach the program's ports through each port's own [public URL](/public-urls/), which connects to the guest's network address over its TAP device. The toolbox port proxy (the `/proxy/<port>/` path) reaches them too: the driver sends the agent the sandbox's exposed ports, and the agent passes each call on to its port. A sealed agent connects to the guest's own network address for that, never to `127.0.0.1`. A server without a domain has only that path form for port URLs.
 
 So the machine sees only ciphertext on the sandbox's disk, and PCR16 says exactly which image and which agent the guest checked, and which program it runs.
 

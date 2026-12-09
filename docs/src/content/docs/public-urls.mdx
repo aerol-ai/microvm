@@ -134,7 +134,7 @@ The URL depends on how the server was installed.
 | Without a domain (IP address only) | `http://<server-ip>/<sandbox-id>/proxy/<port>/` | No, plain HTTP |
 | Local install | A URL is returned, but it does not work | No |
 
-With a domain, every open port also answers under the sandbox's main URL, at `https://<sandbox-id>.<domain>/proxy/<port>/` (the proxy path). Use it when you want every port under one address. On Firecracker sandboxes the proxy path does not reach the port yet; use the port's own URL.
+With a domain, every open port also answers under the sandbox's main URL, at `https://<sandbox-id>.<domain>/proxy/<port>/` (the proxy path). Use it when you want every port under one address.
 
 Without a domain, the path form is the only one, and it is what `exposePort` returns. Pages that load files from absolute paths, such as `/app.js`, may not load there. A domain avoids this. The path form goes through the proxy path too, so on a Firecracker sandbox it answers `403` for now: without a domain, a Firecracker sandbox's ports have no URL that reaches them yet.
 
