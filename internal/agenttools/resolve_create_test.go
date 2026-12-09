@@ -220,9 +220,14 @@ func TestGetOrCreate(t *testing.T) {
 		if other == name {
 			t.Fatal("two auto-names collided")
 		}
-		// NewName is the same shape, for a front end that names first.
-		if pub, err := NewName(); err != nil || !strings.HasPrefix(pub, "agent-") || len(pub) != len(name) || pub == name {
+		// NewName is the same shape, for a front end that names first, and
+		// random: two calls never give one name (a fixed name would fail).
+		pub, err := NewName()
+		if err != nil || !strings.HasPrefix(pub, "agent-") || len(pub) != len(name) || models.ValidateSandboxName(pub) != nil {
 			t.Fatalf("NewName = %q, %v", pub, err)
+		}
+		if again, err := NewName(); err != nil || again == pub {
+			t.Fatalf("two NewName calls gave %q and %q (%v)", pub, again, err)
 		}
 	})
 

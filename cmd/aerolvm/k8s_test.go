@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -926,6 +927,10 @@ func TestK8sHold(t *testing.T) {
 			req.Tags[agenttools.CreatedByTag] != "cli" || !strings.HasPrefix(req.Name, "agent-") {
 			t.Errorf("create %+v", req)
 		}
+		// The server's backstop: an idle-destroy timer and nothing else.
+		if l := req.Lifecycle; l == nil || *l != (models.Lifecycle{DestroyIfIdleFor: 30 * time.Minute}) {
+			t.Errorf("lifecycle %+v, want destroy after 30 idle minutes", l)
+		}
 	})
 	if out, err := held.run(ctx, "echo held"); err != nil || !strings.Contains(out, "held") {
 		t.Fatalf("run = %q, %v", out, err)
@@ -1028,18 +1033,159 @@ func TestK8sHold(t *testing.T) {
 	if err := interrupted(stuck, false); err == nil {
 		t.Fatal("a create held past the bound returned no error")
 	}
-	// It was named before the create, so the warning names it; it is not
-	// counted as left, as the server had not made it.
+	// It was named before the create, so the warning names it. The server
+	// had not made it when verify looked, but may still: it is kept as one
+	// that may still appear, not one that is left.
 	observe(func(s *agenttoolstest.Server) { name = s.LastCreate.Name })
-	if want := "the probe sandbox " + name + " was not made before verify stopped, but its create may still finish; if it shows up, delete it with: aerolvm destroy " + name; !strings.Contains(h.stderr.String(), want) || len(probes.left()) != 0 {
-		t.Fatalf("a create cut short: stderr %q, left %v", h.stderr.String(), probes.left())
+	if want := "the probe sandbox " + name + " was not made before verify stopped, but its create may still finish; if it shows up, delete it with: aerolvm destroy " + name; !strings.Contains(h.stderr.String(), want) ||
+		len(probes.left()) != 0 || !slices.Equal(probes.appearing(), []string{name}) {
+		t.Fatalf("a create cut short: stderr %q, left %v, may appear %v", h.stderr.String(), probes.left(), probes.appearing())
 	}
 }
 
-// A probe sandbox whose create was cut short after Ctrl-C is deleted by
-// its name when the server made it; a delete that fails, or a lookup that
-// fails, is named in a warning with the command to finish it, and stays
-// in the list of what may be left.
+// k8sCreateProxy stands between the CLI and the fake server. Each create
+// (POST /v1/sandboxes) reaches the fake only when forward is set, and the
+// CLI gets status back in place of the fake's answer, once gate opens if
+// there is one: a gateway that gave up waiting (504), or a refusal. All
+// else passes through. posted, when set, hears of each create as it comes.
+type k8sCreateProxy struct {
+	forward bool
+	status  int
+	gate    chan struct{}
+	posted  chan struct{}
+}
+
+func (p *k8sCreateProxy) start(t *testing.T, fakeURL string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, fakeURL+r.URL.RequestURI(), bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		req.Header = r.Header.Clone()
+		create := r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes"
+		if create && !p.forward {
+			req = nil
+		}
+		var resp *http.Response
+		if req != nil {
+			if resp, err = http.DefaultClient.Do(req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+		}
+		if create {
+			if p.posted != nil {
+				select {
+				case p.posted <- struct{}{}:
+				default:
+				}
+			}
+			if p.gate != nil {
+				select {
+				case <-p.gate:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(p.status)
+			_ = json.NewEncoder(w).Encode(models.ErrorResponse{Error: http.StatusText(p.status)})
+			return
+		}
+		for k, v := range resp.Header {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// A create whose answer says nothing of the work (a gateway's 502 or 504,
+// a broken connection) may come after the server made the sandbox:
+// verify looks it up by name and deletes it, with no Ctrl-C needed. One
+// the server refused (a 4xx, a 503) is not looked up, nor warned about,
+// Ctrl-C or not.
+func TestK8sHoldFailedCreate(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		// forward: the server makes the sandbox before the error answer.
+		forward bool
+		status  int
+		// interrupt: Ctrl-C while the create is under way.
+		interrupt   bool
+		wantLookups int
+		wantStderr  string
+		wantAppear  bool
+	}{
+		// The review's case: every create answered 504, the sandbox made.
+		{name: "504 after the server made it", forward: true, status: http.StatusGatewayTimeout, wantLookups: 2},
+		{name: "502 after the server made it", forward: true, status: http.StatusBadGateway, wantLookups: 2},
+		// Made after verify looked: no warning with no Ctrl-C (the run
+		// goes on; the idle timer deletes one that shows up later).
+		{name: "504, nothing made yet", status: http.StatusGatewayTimeout, wantLookups: 2},
+		{name: "504 after Ctrl-C, nothing made yet", status: http.StatusGatewayTimeout, interrupt: true, wantLookups: 2,
+			wantStderr: "was not made before verify stopped, but its create may still finish", wantAppear: true},
+		{name: "a quota refusal after Ctrl-C", status: http.StatusTooManyRequests, interrupt: true, wantLookups: 1},
+		{name: "a 403 refusal", status: http.StatusForbidden, wantLookups: 1},
+		{name: "a 503 refusal after Ctrl-C", status: http.StatusServiceUnavailable, interrupt: true, wantLookups: 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			p := &k8sCreateProxy{forward: c.forward, status: c.status, posted: make(chan struct{}, 1)}
+			if c.interrupt {
+				p.gate = make(chan struct{})
+			}
+			h.env["SB_API_URL"] = p.start(t, h.fake.URL)
+			probes := &k8sProbeSet{}
+			hold := k8sHoldFor(h.app, &commonFlags{}, probes)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { _, err := hold(ctx, "alpine:3.20", "", ""); done <- err }()
+			if c.interrupt {
+				// The create is at the proxy (the SDK looked the name up
+				// first): Ctrl-C, then the answer.
+				select {
+				case <-p.posted:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the create never reached the server")
+				}
+				cancel()
+				close(p.gate)
+			}
+			if err := <-done; err == nil {
+				t.Fatal("hold returned no error")
+			}
+			lookups := 0
+			h.fake.Observe(func(s *agenttoolstest.Server) {
+				for _, q := range s.ListQueries {
+					if strings.Contains(q, "name=agent-") {
+						lookups++
+					}
+				}
+			})
+			if h.fake.Count() != 0 || len(probes.left()) != 0 || lookups != c.wantLookups ||
+				(c.wantStderr == "") != (h.stderr.String() == "") || !strings.Contains(h.stderr.String(), c.wantStderr) ||
+				(len(probes.appearing()) == 1) != c.wantAppear {
+				t.Fatalf("count %d, left %v, may appear %v, %d lookup(s) (want %d), stderr %q",
+					h.fake.Count(), probes.left(), probes.appearing(), lookups, c.wantLookups, h.stderr.String())
+			}
+		})
+	}
+}
+
+// A probe sandbox whose create failed in a way that may have made it is
+// deleted by its name when the server made it. A delete or a lookup that
+// fails is named in a warning with the command to finish it, and stays in
+// the list of what may be left. One the server has not made is dropped
+// with no word while the run goes on; after Ctrl-C (stopped) it is kept as
+// one that may still appear, and named, and the final note names it too.
 func TestK8sDropByName(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
@@ -1048,33 +1194,54 @@ func TestK8sDropByName(t *testing.T) {
 		t.Fatal(err)
 	}
 	probes := &k8sProbeSet{}
-	sb := h.fake.AddSandbox(models.Sandbox{Name: "agent-made0000000a", Image: "alpine:3.20"})
-	probes.add(sb.Name)
-	k8sDropByName(ctx, h.app, tools.Client(), probes, sb.Name)
-	if h.fake.Count() != 0 || len(probes.left()) != 0 || h.stderr.String() != "" {
-		t.Fatalf("made: count %d, left %v, stderr %q", h.fake.Count(), probes.left(), h.stderr.String())
+	for _, stopped := range []bool{false, true} {
+		sb := h.fake.AddSandbox(models.Sandbox{Name: "agent-made0000000a", Image: "alpine:3.20"})
+		probes.add(sb.Name)
+		k8sDropByName(ctx, h.app, tools.Client(), probes, sb.Name, stopped)
+		if h.fake.Count() != 0 || len(probes.left()) != 0 || len(probes.appearing()) != 0 || h.stderr.String() != "" {
+			t.Fatalf("made (stopped %v): count %d, left %v, may appear %v, stderr %q", stopped, h.fake.Count(), probes.left(), probes.appearing(), h.stderr.String())
+		}
 	}
-	sb = h.fake.AddSandbox(models.Sandbox{Name: "agent-made0000000b", Image: "alpine:3.20"})
+
+	// Not made, no Ctrl-C: dropped, no word.
+	probes.add("agent-notmade00000")
+	k8sDropByName(ctx, h.app, tools.Client(), probes, "agent-notmade00000", false)
+	if len(probes.left()) != 0 || len(probes.appearing()) != 0 || h.stderr.String() != "" {
+		t.Fatalf("not made, no Ctrl-C: left %v, may appear %v, stderr %q", probes.left(), probes.appearing(), h.stderr.String())
+	}
+	// Not made, after Ctrl-C: may still appear, and named.
+	probes.add("agent-notmade00001")
+	k8sDropByName(ctx, h.app, tools.Client(), probes, "agent-notmade00001", true)
+	if !strings.Contains(h.stderr.String(), "the probe sandbox agent-notmade00001 was not made before verify stopped, but its create may still finish") ||
+		len(probes.left()) != 0 || !slices.Equal(probes.appearing(), []string{"agent-notmade00001"}) {
+		t.Fatalf("not made, after Ctrl-C: stderr %q, left %v, may appear %v", h.stderr.String(), probes.left(), probes.appearing())
+	}
+	if got, want := k8sLeftNote(probes), "these may still appear, as their create may finish after verify stopped: agent-notmade00001; delete each with: aerolvm destroy <name> (the server deletes each after 30 idle minutes anyway)"; got != want {
+		t.Fatalf("left note %q, want %q", got, want)
+	}
+
+	h.stderr.Reset()
+	sb := h.fake.AddSandbox(models.Sandbox{Name: "agent-made0000000b", Image: "alpine:3.20"})
 	probes.add(sb.Name)
 	h.fake.Observe(func(s *agenttoolstest.Server) { s.FailDestroy = true })
-	k8sDropByName(ctx, h.app, tools.Client(), probes, sb.Name)
+	k8sDropByName(ctx, h.app, tools.Client(), probes, sb.Name, true)
 	if !strings.Contains(h.stderr.String(), "aerolvm: warning: the probe sandbox agent-made0000000b may be left (") ||
 		!strings.Contains(h.stderr.String(), "delete it with: aerolvm destroy agent-made0000000b") || !slices.Equal(probes.left(), []string{"agent-made0000000b"}) {
 		t.Fatalf("delete failed: stderr %q, left %v", h.stderr.String(), probes.left())
 	}
-	if got := k8sLeftNote(probes.left()); got != "these probe sandboxes may be left: agent-made0000000b; delete each with: aerolvm destroy <name>" {
-		t.Fatalf("left note %q", got)
+	if got, want := k8sLeftNote(probes), "these probe sandboxes may be left: agent-made0000000b; these may still appear, as their create may finish after verify stopped: agent-notmade00001; delete each with: aerolvm destroy <name> (the server deletes each after 30 idle minutes anyway)"; got != want {
+		t.Fatalf("left note %q, want %q", got, want)
 	}
-	if got := k8sLeftNote((*k8sProbeSet)(nil).left()); got != "no probe sandbox is left" {
+	if got := k8sLeftNote(nil); got != "no probe sandbox is left" {
 		t.Fatalf("left note %q", got)
 	}
 }
 
-// Ctrl-C during the run: the probe in flight is stopped, its sandbox is
-// deleted, no other sandbox is made, and the run exits 128+SIGINT with a
-// note instead of a table of half-run checks.
-func TestK8sVerifyInterrupted(t *testing.T) {
-	h := newHarness(t)
+// k8sRealProbes is verify's environment with goodK8s's cluster and the
+// real probe path to the fake AerolVM server. kubectl, when set, wraps the
+// fake kubectl.
+func k8sRealProbes(t *testing.T, kubectl func(ctx context.Context, next func(context.Context, ...string) ([]byte, error), args ...string) ([]byte, error)) {
+	t.Helper()
 	f := goodK8s()
 	orig := k8sEnvFor
 	t.Cleanup(func() { k8sEnvFor = orig })
@@ -1082,81 +1249,165 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 		env := f.env()
 		real := orig(a, c, kubeContext)
 		env.probe, env.hold, env.probes = real.probe, real.hold, real.probes
+		if kubectl != nil {
+			next := env.kubectl
+			env.kubectl = func(ctx context.Context, args ...string) ([]byte, error) { return kubectl(ctx, next, args...) }
+		}
 		return env
-	}
-	h.fake.Observe(func(s *agenttoolstest.Server) {
-		s.ExecFunc = func(_ string, _ io.Reader, _ func(byte, []byte), killed <-chan struct{}) (int, string) {
-			select {
-			case h.interrupt <- os.Interrupt:
-			default:
-			}
-			select {
-			case <-killed:
-				return 137, "KILL"
-			case <-time.After(5 * time.Second):
-				// Nothing stopped it: the run goes on as if Ctrl-C did nothing.
-				return 0, ""
-			}
-		}
-	})
-	code := h.run("k8s", "verify")
-	if code != signalExit(os.Interrupt) || strings.Contains(h.stdout.String(), "RESULT") ||
-		!strings.Contains(h.stderr.String(), "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es); press Ctrl-C again to stop at once and leave them") ||
-		!strings.Contains(h.stderr.String(), "aerolvm: k8s verify stopped (interrupt) before it finished; no probe sandbox is left") {
-		t.Fatalf("exit %d\nstdout %q\nstderr %q", code, h.stdout.String(), h.stderr.String())
-	}
-	h.fake.Observe(func(s *agenttoolstest.Server) {
-		if s.CreatePosts != 1 || len(s.ExecCommands) != 1 {
-			t.Errorf("%d create(s) and %d exec(s), want one of each", s.CreatePosts, len(s.ExecCommands))
-		}
-	})
-	if h.fake.Count() != 0 {
-		t.Fatal("the probe sandbox was left behind after Ctrl-C")
 	}
 }
 
-// A second Ctrl-C while verify deletes its probe sandboxes stops it at
-// once (k8sExit), naming each probe sandbox that may be left and the
-// command to delete it.
-func TestK8sVerifyInterruptedTwice(t *testing.T) {
-	h := newHarness(t)
-	f := goodK8s()
-	orig, exit := k8sEnvFor, k8sExit
-	t.Cleanup(func() { k8sEnvFor, k8sExit = orig, exit })
-	k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
-		env := f.env()
-		real := orig(a, c, kubeContext)
-		env.probe, env.hold, env.probes = real.probe, real.hold, real.probes
-		return env
-	}
-	exited := make(chan int, 1)
-	k8sExit = func(code int) { exited <- code }
-	h.fake.Observe(func(s *agenttoolstest.Server) {
-		s.ExecFunc = func(_ string, _ io.Reader, _ func(byte, []byte), killed <-chan struct{}) (int, string) {
-			h.interrupt <- os.Interrupt
-			<-killed
-			// The second, while the probe sandbox is still held.
-			h.interrupt <- os.Interrupt
-			select {
-			case code := <-exited:
-				exited <- code
-			case <-time.After(10 * time.Second):
+// Ctrl-C during the run: the probe in flight is stopped, its sandbox is
+// deleted, no other sandbox is made, and the run exits 128+SIGINT with a
+// note instead of a table of half-run checks. The "stopping" note comes
+// first, with how many probe sandboxes it deletes (none: no count), and the
+// final note names any that may be left.
+func TestK8sVerifyInterrupted(t *testing.T) {
+	const left = "; delete each with: aerolvm destroy <name> (the server deletes each after 30 idle minutes anyway)"
+	for _, c := range []struct {
+		name string
+		// failDestroy: the probe sandbox's delete fails.
+		failDestroy bool
+		// beforeProbes: Ctrl-C comes during the first kubectl read, before
+		// any probe sandbox is asked for.
+		beforeProbes bool
+		wantStopping string
+		wantFinal    string // with NAME for the probe sandbox's
+		wantCreates  int
+	}{
+		{name: "the probe sandbox is deleted", wantCreates: 1,
+			wantStopping: "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es); press Ctrl-C again to stop at once and leave them",
+			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; no probe sandbox is left"},
+		{name: "its delete fails", failDestroy: true, wantCreates: 1,
+			wantStopping: "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es)",
+			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; these probe sandboxes may be left: NAME" + left},
+		{name: "before any probe sandbox", beforeProbes: true,
+			wantStopping: "aerolvm: stopping (interrupt)\n",
+			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; no probe sandbox is left"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			var kubectl func(context.Context, func(context.Context, ...string) ([]byte, error), ...string) ([]byte, error)
+			if c.beforeProbes {
+				var once sync.Once
+				kubectl = func(ctx context.Context, next func(context.Context, ...string) ([]byte, error), args ...string) ([]byte, error) {
+					once.Do(func() {
+						h.interrupt <- os.Interrupt
+						<-ctx.Done()
+					})
+					return next(ctx, args...)
+				}
 			}
-			return 137, "KILL"
-		}
-	})
-	h.run("k8s", "verify")
-	var code int
-	select {
-	case code = <-exited:
-	default:
-		t.Fatalf("a second Ctrl-C did not stop verify at once\n%s", h.stderr.String())
+			k8sRealProbes(t, kubectl)
+			h.fake.Observe(func(s *agenttoolstest.Server) {
+				s.FailDestroy = c.failDestroy
+				s.ExecFunc = func(_ string, _ io.Reader, _ func(byte, []byte), killed <-chan struct{}) (int, string) {
+					select {
+					case h.interrupt <- os.Interrupt:
+					default:
+					}
+					select {
+					case <-killed:
+						return 137, "KILL"
+					case <-time.After(5 * time.Second):
+						// Nothing stopped it: the run goes on as if Ctrl-C did nothing.
+						return 0, ""
+					}
+				}
+			})
+			code := h.run("k8s", "verify")
+			var name string
+			creates, execs := 0, 0
+			h.fake.Observe(func(s *agenttoolstest.Server) {
+				name, creates, execs = s.LastCreate.Name, s.CreatePosts, len(s.ExecCommands)
+			})
+			stderr := h.stderr.String()
+			final := strings.ReplaceAll(c.wantFinal, "NAME", name)
+			stopping, ended := strings.Index(stderr, c.wantStopping), strings.Index(stderr, final)
+			if code != signalExit(os.Interrupt) || strings.Contains(h.stdout.String(), "RESULT") || stopping < 0 || ended < stopping ||
+				(c.beforeProbes && strings.Contains(stderr, "deleting")) {
+				t.Fatalf("exit %d\nstdout %q\nstderr %q\nwant %q, then %q", code, h.stdout.String(), stderr, c.wantStopping, final)
+			}
+			if creates != c.wantCreates || execs != c.wantCreates {
+				t.Errorf("%d create(s) and %d exec(s), want %d of each", creates, execs, c.wantCreates)
+			}
+			if want := map[bool]int{false: 0, true: 1}[c.failDestroy]; h.fake.Count() != want {
+				t.Fatalf("%d sandbox(es) left on the server, want %d", h.fake.Count(), want)
+			}
+		})
 	}
-	var name string
-	h.fake.Observe(func(s *agenttoolstest.Server) { name = s.LastCreate.Name })
-	if want := "aerolvm: k8s verify stopped at once (interrupt); these probe sandboxes may be left: " + name + "; delete each with: aerolvm destroy <name>"; code != signalExit(os.Interrupt) || name == "" ||
-		!strings.Contains(h.stderr.String(), want) {
-		t.Fatalf("exit %d, stderr %q, want %q", code, h.stderr.String(), want)
+}
+
+// A second Ctrl-C stops verify at once (k8sExit), naming each probe
+// sandbox that may be left and the command to delete it: one held while
+// verify deletes it, and one whose create is still under way (named before
+// it, so it is listed).
+func TestK8sVerifyInterruptedTwice(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		// duringCreate: both Ctrl-Cs come while the server holds the
+		// create (CreateGate); else while the probe sandbox runs.
+		duringCreate bool
+	}{
+		{name: "while the probe sandbox is held"},
+		{name: "while its create is under way", duringCreate: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			k8sRealProbes(t, nil)
+			exit := k8sExit
+			t.Cleanup(func() { k8sExit = exit })
+			exited := make(chan int, 1)
+			k8sExit = func(code int) { exited <- code }
+			// twice sends both signals, then waits for the exit.
+			twice := func(between func()) {
+				h.interrupt <- os.Interrupt
+				between()
+				h.interrupt <- os.Interrupt
+				select {
+				case code := <-exited:
+					exited <- code
+				case <-time.After(10 * time.Second):
+				}
+			}
+			if c.duringCreate {
+				gate := make(chan struct{})
+				h.fake.Observe(func(s *agenttoolstest.Server) { s.CreateGate = gate })
+				go func() {
+					defer close(gate)
+					for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+						posts := 0
+						h.fake.Observe(func(s *agenttoolstest.Server) { posts = s.CreatePosts })
+						if posts > 0 {
+							twice(func() {})
+							return
+						}
+					}
+				}()
+			} else {
+				h.fake.Observe(func(s *agenttoolstest.Server) {
+					s.ExecFunc = func(_ string, _ io.Reader, _ func(byte, []byte), killed <-chan struct{}) (int, string) {
+						// The second while the probe sandbox is still held.
+						twice(func() { <-killed })
+						return 137, "KILL"
+					}
+				})
+			}
+			h.run("k8s", "verify")
+			var code int
+			select {
+			case code = <-exited:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("a second Ctrl-C did not stop verify at once\n%s", h.stderr.String())
+			}
+			var name string
+			h.fake.Observe(func(s *agenttoolstest.Server) { name = s.LastCreate.Name })
+			if want := "aerolvm: k8s verify stopped at once (interrupt); these probe sandboxes may be left: " + name +
+				"; delete each with: aerolvm destroy <name> (the server deletes each after 30 idle minutes anyway)"; code != signalExit(os.Interrupt) || name == "" ||
+				!strings.Contains(h.stderr.String(), want) {
+				t.Fatalf("exit %d, stderr %q, want %q", code, h.stderr.String(), want)
+			}
+		})
 	}
 }
 

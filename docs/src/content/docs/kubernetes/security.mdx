@@ -247,7 +247,7 @@ To turn enterprise mode off, do the same after that upgrade: replace the gateway
 
 - the [`aerolvm` CLI](/cli/#install), v0.7.1 or later;
 - a kubectl context that can read pods, NetworkPolicies, namespaces and nodes;
-- `SB_API_URL` and `SB_PAT_TOKEN` pointing at the install. It makes a few short-lived test sandboxes: one for each runtime it tests, and in cluster pod mode one or two more. It deletes them after. Ctrl-C stops it and deletes them first; a second Ctrl-C stops it at once and names any it leaves, to delete with `aerolvm destroy <name>`. In enterprise mode, use an admin API token, or point it at a server through `kubectl port-forward`.
+- `SB_API_URL` and `SB_PAT_TOKEN` pointing at the install. It makes a few short-lived test sandboxes: one for each runtime it tests, and in cluster pod mode one or two more. It deletes them after. Ctrl-C stops it and deletes them first; a second Ctrl-C stops it at once and names any it leaves, to delete with `aerolvm destroy <name>`. Each test sandbox also deletes itself after 30 idle minutes, in case verify cannot. In enterprise mode, use an admin API token, or point it at a server through `kubectl port-forward`.
 
 ```bash title="Your machine, cluster mode"
 aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --release aerolvm --cluster aerolvm

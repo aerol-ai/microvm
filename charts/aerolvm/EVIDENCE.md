@@ -790,7 +790,9 @@ worker runs one, verify makes a second probe sandbox on another worker
 (in another zone, when the workers span zones), holds it through the
 probe, and deletes both after. After Ctrl-C it deletes them before it
 exits; a second Ctrl-C stops it at once, and it names each probe sandbox
-that may be left. When that
+that may be left. Each probe sandbox also carries a 30-minute idle-destroy
+timer, so the server deletes one verify could not (a second Ctrl-C, a
+killed process). When that
 sandbox cannot be made (no room, a quota, or it keeps landing on the
 probe's own worker), or when the probe could not run, it reports "not
 proven" as a skip, with the reason, never a pass. It tries at most nine

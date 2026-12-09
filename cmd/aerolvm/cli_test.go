@@ -112,34 +112,10 @@ func newHarness(t *testing.T) *harness {
 		term:        fakeTerm{},
 		newTools:    agenttools.New,
 	}
+	// The real signal handling, fed from h.interrupt in place of the
+	// process's own signals.
 	h.app.notifySignals = func(ctx context.Context) (context.Context, func() os.Signal, func()) {
-		again := secondInterrupt(ctx)
-		ctx, cancel := context.WithCancel(ctx)
-		var got os.Signal
-		var mu sync.Mutex
-		done := make(chan struct{})
-		go func() {
-			select {
-			case sig := <-h.interrupt:
-				mu.Lock()
-				got = sig
-				mu.Unlock()
-				cancel()
-			case <-done:
-				return
-			}
-			// As notifyInterrupts: a second signal goes to the verb's
-			// withSecondInterrupt handler.
-			if again == nil {
-				return
-			}
-			select {
-			case sig := <-h.interrupt:
-				again(sig)
-			case <-done:
-			}
-		}()
-		return ctx, func() os.Signal { mu.Lock(); defer mu.Unlock(); return got }, func() { close(done); cancel() }
+		return interruptsFrom(ctx, h.interrupt, func() {})
 	}
 	return h
 }

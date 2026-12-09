@@ -437,10 +437,17 @@ func secondInterrupt(ctx context.Context) func(os.Signal) {
 // notifyInterrupts cancels ctx on SIGINT or SIGTERM and reports which one.
 // A second signal goes to ctx's withSecondInterrupt handler, if it has one.
 func notifyInterrupts(ctx context.Context) (context.Context, func() os.Signal, func()) {
-	again := secondInterrupt(ctx)
-	ctx, cancel := context.WithCancel(ctx)
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	return interruptsFrom(ctx, ch, func() { signal.Stop(ch) })
+}
+
+// interruptsFrom is notifyInterrupts on the signals ch delivers; unhook
+// stops their delivery. The CLI's tests send theirs on a channel of their
+// own, so every verb's tests run this same code.
+func interruptsFrom(ctx context.Context, ch <-chan os.Signal, unhook func()) (context.Context, func() os.Signal, func()) {
+	again := secondInterrupt(ctx)
+	ctx, cancel := context.WithCancel(ctx)
 	var mu sync.Mutex
 	var got os.Signal
 	done := make(chan struct{})
@@ -464,7 +471,7 @@ func notifyInterrupts(ctx context.Context) (context.Context, func() os.Signal, f
 		}
 	}()
 	stop := func() {
-		signal.Stop(ch)
+		unhook()
 		close(done)
 		cancel()
 	}
