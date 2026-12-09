@@ -132,6 +132,23 @@ func (k *Known) Forget(key string) {
 	delete(k.byKey, key)
 }
 
+// ForgetToken makes unknown every key whose entry carries token: for a
+// runtime about to replace a sandbox's agent before it knows the address
+// the new one gets. A scan, bounded by the address pool; never on a path a
+// sync takes.
+func (k *Known) ForgetToken(token string) {
+	if token == "" {
+		return
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for key, e := range k.byKey {
+		if e.token == token {
+			delete(k.byKey, key)
+		}
+	}
+}
+
 // Held is the list the agent at key holds, whatever its token, and whether
 // it is known. A Firecracker stop records it with the VM's saved memory. A
 // known empty list is non-nil, so it is saved as [] and read back as known.

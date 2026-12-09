@@ -606,7 +606,7 @@ func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandbox
 			return nil, fmt.Errorf("kubepod: the sandbox's env: %w", err)
 		}
 	}
-	state, p, err := d.startPod(ctx, containerRef)
+	state, p, made, err := d.startPod(ctx, containerRef)
 	if err != nil {
 		return nil, err
 	}
@@ -614,7 +614,14 @@ func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandbox
 	// and a failed attach starts nothing.
 	err = sbruntime.NotifyAddressReady(ctx, state.ContainerIP)
 	if err == nil {
-		err = d.handOverFresh(ctx, p, state.ContainerIP, sandboxID, toolboxToken, env)
+		if made {
+			err = d.handOverFresh(ctx, p, state.ContainerIP, sandboxID, toolboxToken, env)
+		} else {
+			// The pod was running: its toolboxd keeps the list it holds
+			// (adopting it again with the same identity changes nothing),
+			// so what was recorded for it stays (allowed_ports.go).
+			err = d.handOverFn(ctx, p, state.ContainerIP, sandboxID, toolboxToken, env)
+		}
 	}
 	if err != nil {
 		sbruntime.NotifyReleasingAddress(ctx, state.ContainerIP)
@@ -763,76 +770,78 @@ func (d *Driver) madeHere(id, name string) error {
 // still runs is left alone (Start is idempotent); one that ended, or is
 // stopping, must be gone first, since the new one takes its name.
 func (d *Driver) Start(ctx context.Context, containerRef string) (*models.SandboxRuntimeState, error) {
-	state, _, err := d.startPod(ctx, containerRef)
+	state, _, _, err := d.startPod(ctx, containerRef)
 	return state, err
 }
 
 // startPod is Start that also returns the pod it left running: the one it
-// found running, or the one it made. StartWithIdentityEnv hands over to
-// that pod; it used to read the pod again, and a failed second read left
-// the pod running and not adopted (review of #1522).
-func (d *Driver) startPod(ctx context.Context, containerRef string) (*models.SandboxRuntimeState, *Pod, error) {
+// found running, or the one it made, and whether it made it (a new pod's
+// toolboxd holds no port list; a running one keeps its own).
+// StartWithIdentityEnv hands over to that pod; it used to read the pod
+// again, and a failed second read left the pod running and not adopted
+// (review of #1522).
+func (d *Driver) startPod(ctx context.Context, containerRef string) (*models.SandboxRuntimeState, *Pod, bool, error) {
 	name := d.podFor(containerRef)
 	if d.parkedOnly(name) {
-		return nil, nil, fmt.Errorf("kubepod: %s is a parked pod, no sandbox: %w", name, sbruntime.ErrInstanceNotFound)
+		return nil, nil, false, fmt.Errorf("kubepod: %s is a parked pod, no sandbox: %w", name, sbruntime.ErrInstanceNotFound)
 	}
 	p, err := d.getPod(ctx, name)
 	switch {
 	case err == nil:
 		if !d.owns(p) {
-			return nil, nil, fmt.Errorf("%w: pod %s belongs to worker %q", ErrOldPodPresent, name, p.Metadata.Labels[LabelWorker])
+			return nil, nil, false, fmt.Errorf("%w: pod %s belongs to worker %q", ErrOldPodPresent, name, p.Metadata.Labels[LabelWorker])
 		}
 		if p.Metadata.DeletionTimestamp == nil && !ended(p) {
 			state, err := d.waitRunning(ctx, name, p.Metadata.UID)
-			return state, p, err
+			return state, p, false, err
 		}
 		if p.Metadata.DeletionTimestamp == nil {
 			if err := d.client.DeletePod(ctx, d.cfg.Namespace, name, p.Metadata.UID, d.cfg.StopGrace); err != nil && !isNotFound(err) && !isConflict(err) {
-				return nil, nil, err
+				return nil, nil, false, err
 			}
 		}
 		if err := d.waitGone(ctx, name, p.Metadata.UID, d.cfg.StopTimeout); err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 	case !isNotFound(err):
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	// Whatever link this worker held to the pod of that name is stale now.
 	d.forgetLink(name)
 	kept, err := d.specs.get(name)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil, fmt.Errorf("kubepod: sandbox %s has no pod and no kept spec: %w", containerRef, sbruntime.ErrInstanceNotFound)
+		return nil, nil, false, fmt.Errorf("kubepod: sandbox %s has no pod and no kept spec: %w", containerRef, sbruntime.ErrInstanceNotFound)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	fresh, err := d.rebuild(ctx, kept, name)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if err := d.requireGrant(fresh, sandboxIDOf(fresh)); err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if leaseOf(fresh) > 0 {
 		if err := d.otherNameTaken(ctx, fresh); err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 	}
 	created, err := d.client.CreatePod(ctx, d.cfg.Namespace, fresh)
 	if err != nil {
 		if isAlreadyExists(err) {
-			return nil, nil, fmt.Errorf("%w: pod %s came back while starting", ErrOldPodPresent, name)
+			return nil, nil, false, fmt.Errorf("%w: pod %s came back while starting", ErrOldPodPresent, name)
 		}
 		d.undoUnanswered(ctx, err, name, sandboxIDOf(fresh))
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	state, err := d.waitRunning(ctx, name, created.Metadata.UID)
 	if err != nil {
 		// The sandbox still exists, stopped: keep its spec.
 		d.undo(ctx, name, created.Metadata.UID, false)
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	return state, created, nil
+	return state, created, true, nil
 }
 
 // rebuild makes a start's pod from a kept spec: it reads back only the

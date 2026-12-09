@@ -231,3 +231,47 @@ func TestContainerdToolboxAddr(t *testing.T) {
 		t.Fatalf("addr = %q, want ContainerIP:ToolboxPort", got)
 	}
 }
+
+// A start that replaces the task forgets the old toolboxd's list before the
+// new task runs, so a start that fails after that leaves the sandbox
+// unknown (the next sync pushes) instead of matched against the list the
+// old toolboxd held (review of #1714).
+func TestContainerdFailedStartForgetsTheOldList(t *testing.T) {
+	stubToolboxProbe(t)
+	grace := stopGraceTimeout
+	stopGraceTimeout = 10 * time.Millisecond
+	t.Cleanup(func() { stopGraceTimeout = grace })
+	tb := newFakeContainerToolboxd(t)
+	tr := newFakeTransport()
+	d := newTestDriver(t)
+	d.SetClient(NewTestClient("aerolvm", tr))
+	tb.wire(d)
+	ip := ctrCreate(t, d, "sb-failstart", "")
+	ctrSync(t, d, ip, []int{8080})
+	if err := d.Stop(context.Background(), "sb-failstart"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	tr.mu.Lock()
+	tr.containers["sb-failstart"].newTaskErr = errors.New("task refused")
+	tr.mu.Unlock()
+	if _, err := d.StartWithIdentity(context.Background(), "sb-failstart", "sb-failstart", "tok"); err == nil {
+		t.Fatal("the start succeeded")
+	}
+	if held, known := d.allowed.Held(ip); known {
+		t.Fatalf("after a failed start the old list %v is still recorded", held)
+	}
+}
+
+func TestKnownForgetTokenThroughTheDriver(t *testing.T) {
+	d := newTestDriver(t)
+	d.allowed.Set("10.88.0.9", "tok", []int{80})
+	d.allowed.Set("10.88.0.10", "other", []int{81})
+	d.allowed.ForgetToken("tok")
+	d.allowed.ForgetToken("")
+	if _, known := d.allowed.Held("10.88.0.9"); known {
+		t.Fatal("the sandbox's entry is still known")
+	}
+	if _, known := d.allowed.Held("10.88.0.10"); !known {
+		t.Fatal("another sandbox's entry was forgotten")
+	}
+}

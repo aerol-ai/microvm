@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/runtime/allowedports"
 )
@@ -99,4 +100,48 @@ func TestPodAllowedPortsFailures(t *testing.T) {
 			t.Fatal("a pod never handed over is recorded")
 		}
 	})
+}
+
+// A start that finds the pod still running hands it over again, and its
+// toolboxd keeps its list: the record stays, so a later unexpose is sent.
+// Before, the start recorded "holds none", the unexpose was skipped, and
+// the port stayed served (review of #1714, P1).
+func TestPodStartOfARunningPodKeepsItsList(t *testing.T) {
+	h := newHarness(t)
+	if err := h.create(t); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	podSync(t, h, []int{8080}) // expose
+	if _, err := h.d.StartWithIdentity(context.Background(), testPod, testID, secretToken); err != nil {
+		t.Fatalf("Start of the running pod: %v", err)
+	}
+	if held, known := h.d.allowed.Held(testPod); !known || len(held) != 1 || held[0] != 8080 {
+		t.Fatalf("after the start the record is %v (known=%v), want [8080]", held, known)
+	}
+	podSync(t, h, nil) // unexpose
+	got := allowedPushes(h)
+	if len(got) != 2 || !strings.HasPrefix(got[1], `{"ports":[]}`) {
+		t.Fatalf("pushes = %v; want the expose's, then the unexpose's", got)
+	}
+}
+
+// A warm-pool claim hands a parked pod over, whose toolboxd was never sent
+// a list: the record is "holds none", and a sync with no ports sends
+// nothing (it would need the pod's link, which this test's driver has not).
+func TestPodWarmClaimHoldsNone(t *testing.T) {
+	f := newFakeAPI(t)
+	f.setKubelet(uniqueIPKubelet())
+	d, pool, _ := warmDriver(t, f, nil)
+	f.runKubelet(time.Millisecond)
+	startWatch(t, d)
+	slot := park(t, d, pool, defaultKey(d))
+	if _, err := d.Create(context.Background(), warmReq, testID, "tok", nil); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if held, known := d.allowed.Held(slot.ContainerID); !known || len(held) != 0 {
+		t.Fatalf("after a warm claim the record is %v (known=%v), want holds none", held, known)
+	}
+	if err := d.PushSandboxAllowedPorts(context.Background(), testID, "tok", nil); err != nil {
+		t.Fatalf("a sync with no ports after a warm claim tried to push: %v", err)
+	}
 }

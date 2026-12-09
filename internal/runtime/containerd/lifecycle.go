@@ -813,6 +813,15 @@ func (d *Driver) startTask(ctx context.Context, containerRef, sandboxID, toolbox
 	// exists, so before anything it can report. The shims stamp exits on
 	// this same host clock.
 	startedAt := time.Now().UTC()
+	// The old task's toolboxd, and the list it held, are gone: forget it
+	// now, before the new one runs, so a start that fails after this point
+	// leaves the sandbox unknown (the next sync pushes) rather than matched
+	// against a list the new toolboxd never got (allowed_ports.go). The
+	// address may change on a restart, so by the sandbox's token too.
+	d.allowed.ForgetToken(toolboxToken)
+	if ipHint != "" {
+		d.allowed.Forget(ipHint)
+	}
 	task, err = container.NewTask(ctx, logIO)
 	if err != nil {
 		return nil, fmt.Errorf("create task: %w", err)

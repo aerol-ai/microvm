@@ -10,11 +10,14 @@ package kubepod
 // The service calls this on every expose, unexpose, start and reconcile
 // pass, so a push goes only when the list differs from the one the pod's
 // toolboxd is known to hold (allowedports.Known, by pod name). The pods run
-// with restartPolicy Never, so a pod's toolboxd runs once: every pod that
-// takes a sandbox (a create, a start, a warm-pool claim) does so through a
-// hand-over, after which its toolboxd holds no list. A pod that goes
-// (stopped, destroyed, gone) is forgotten with its link (forgetLink). A
-// sandboxd restart forgets every pod, so the first sync of each pushes once.
+// with restartPolicy Never, so a pod's toolboxd runs once: a new pod that
+// takes a sandbox (a create, a start that made one, a warm-pool claim) does
+// so through a hand-over, after which its toolboxd holds no list
+// (handOverFresh). A start that finds the pod still running hands it over
+// again, and its toolboxd keeps its list, so its record stays. A pod that
+// goes (stopped, destroyed, gone) is forgotten with its link (forgetLink).
+// A sandboxd restart forgets every pod, so the first sync of each pushes
+// once.
 
 import (
 	"context"
@@ -46,9 +49,10 @@ func (d *Driver) PushSandboxAllowedPorts(ctx context.Context, containerRef, tool
 	return nil
 }
 
-// handOverFresh is the hand-over (handOverFn) of a pod to a sandbox, which
-// then holds no port list: its toolboxd has just been adopted and was sent
-// none.
+// handOverFresh is the hand-over (handOverFn) of a new pod to a sandbox,
+// which then holds no port list: its toolboxd has just been adopted and was
+// sent none. Only for a pod this call path made or claimed: a running pod
+// handed over again keeps its list.
 func (d *Driver) handOverFresh(ctx context.Context, p *Pod, ip, sandboxID, token string, env map[string]string) error {
 	if err := d.handOverFn(ctx, p, ip, sandboxID, token, env); err != nil {
 		return err

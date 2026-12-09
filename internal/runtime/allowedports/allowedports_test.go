@@ -334,3 +334,17 @@ func TestKnownHeldAndSet(t *testing.T) {
 		t.Fatalf("after Fresh, Held = %v, %v; want an empty, known list", got, known)
 	}
 }
+
+func TestKnownForgetToken(t *testing.T) {
+	var k Known
+	k.Set("10.0.0.2", "a", []int{80})
+	k.Set("10.0.0.3", "a", []int{81})
+	k.Set("10.0.0.4", "b", []int{82})
+	k.ForgetToken("")
+	k.ForgetToken("a")
+	for ip, want := range map[string]bool{"10.0.0.2": false, "10.0.0.3": false, "10.0.0.4": true} {
+		if _, known := k.Held(ip); known != want {
+			t.Fatalf("%s known = %v, want %v", ip, known, want)
+		}
+	}
+}

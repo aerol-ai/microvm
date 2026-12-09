@@ -1139,6 +1139,11 @@ func (s *Service) startCheckpointMoved(ctx context.Context, id string, row moveR
 	mctx := contextWithMovedIdentity(ctx, row)
 	_, err = s.RecreateSandboxReport(runtime.WithRestore(mctx), id, spec, secrets, ports, ownerSince)
 	if err == nil {
+		// The restored toolboxd came back with the source's port list, which
+		// the runtime cannot know, and a recreate with no ports to replay
+		// sends none: sync once now, rather than at the next reconcile pass,
+		// so a port the store no longer lists is not served meanwhile.
+		s.touchAllowedPorts(ctx, id)
 		return nil
 	}
 	_ = mover.DropImportedSnapshot(context.Background(), id)
