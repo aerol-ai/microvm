@@ -256,7 +256,6 @@ func auditNodeInput(ctx context.Context, reader *auditwitness.Reader, pins *witn
 			return in, func() {}, err
 		}
 		if pins != nil {
-			pins.seed(nodeID, opts.since, hist)
 			in.Pins = pins
 		}
 		in.HiddenKeys, in.NewestWitnessDay = hist.HiddenKeys, hist.NewestDay
