@@ -648,14 +648,14 @@ func TestM2EKSProofVerdicts(t *testing.T) {
 	audit := func(att, rel int, otherReason bool) string {
 		var ev []string
 		for i := 0; i < att; i++ {
-			ev = append(ev, `{"kind":"guest_attestation","reason":"verified","result":"success"}`)
+			ev = append(ev, fmt.Sprintf(`{"event_id":"a%d","kind":"guest_attestation","reason":"verified","result":"success"}`, i))
 		}
 		for i := 0; i < rel; i++ {
 			r := "release=attested profile=sealed"
 			if otherReason {
 				r = "release=plain"
 			}
-			ev = append(ev, `{"kind":"identity.token_issued","reason":"`+r+`","result":"success"}`)
+			ev = append(ev, fmt.Sprintf(`{"event_id":"r%d","kind":"identity.token_issued","reason":"%s","result":"success"}`, i, r))
 		}
 		ev = append(ev, `{"kind":"guest_attestation","reason":"guest_failed","result":"failure"}`)
 		return `{"events":[` + strings.Join(ev, ",") + `]}`
@@ -1346,8 +1346,8 @@ canary_put() {
 }
 api() {
   local n="${AUDIT_NODE-w2}" a r
-  a='{"kind":"guest_attestation","reason":"verified","result":"success","node_id":"w1"}'
-  r='{"kind":"identity.token_issued","reason":"release=attested profile=sealed","result":"success","node_id":"w1"}'
+  a='"kind":"guest_attestation","reason":"verified","result":"success","node_id":"w1"'
+  r='"kind":"identity.token_issued","reason":"release=attested profile=sealed","result":"success","node_id":"w1"'
   case "$1 $2" in
     "POST /v1/sandboxes/sb-a/toolbox/process/execute") echo "$EXEC_CODE"; echo "$EXEC_BODY" ;;
     "GET /v1/confidential") echo 200; echo '{"owner":"o1"}' ;;
@@ -1358,7 +1358,7 @@ api() {
     # worker (w1) is gone, so its records are coverage.missing and only
     # the target's come back.
     *"/audit"*) echo 200
-      if [[ ! -e "$sd/moved" ]]; then echo "{\"events\":[$a,$a,$a,$r,$r,$r],\"coverage\":{\"answered\":[\"w1\",\"w2\"],\"missing\":[],\"partial\":false}}"
+      if [[ ! -e "$sd/moved" ]]; then echo "{\"events\":[{\"event_id\":\"e1\",$a},{\"event_id\":\"e2\",$a},{\"event_id\":\"e3\",$a},{\"event_id\":\"e4\",$r},{\"event_id\":\"e5\",$r},{\"event_id\":\"e6\",$r}],\"coverage\":{\"answered\":[\"w1\",\"w2\"],\"missing\":[],\"partial\":false}}"
       else echo "{\"events\":[{\"kind\":\"guest_attestation\",\"reason\":\"verified\",\"result\":\"success\",\"node_id\":\"$n\"},{\"kind\":\"identity.token_issued\",\"reason\":\"release=attested profile=sealed\",\"result\":\"success\",\"node_id\":\"$n\"}],\"coverage\":{\"answered\":[\"w2\"],\"missing\":[\"w1\"],\"partial\":true}}"; fi ;;
     *) echo 200; echo '{}' ;;
   esac
