@@ -18,6 +18,20 @@ kubectl -n cert-manager wait --for=condition=Available deployment --all --timeou
 helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter --version 1.15.1 --namespace kube-system --set settings.clusterName=aerolvm --set settings.vmMemoryOverheadPercent=0.04 --wait --timeout 10m
 helm show crds oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.7.7
 kubectl apply -f -
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: aerolvm-io2
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+parameters:
+  type: io2
+  iops: "6000"
+  encrypted: "true"
+---- end
+kubectl apply -f -
 apiVersion: karpenter.k8s.aws/v1
 kind: EC2NodeClass
 metadata:
@@ -72,7 +86,7 @@ metadata:
   name: aerolvm-system
 ---- end
 kubectl label namespace aerolvm-system pod-security.kubernetes.io/enforce=restricted --overwrite
-helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.7.7 --namespace aerolvm-system -f /tmp/values.yaml --wait --timeout 10m
+helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.7.7 --namespace aerolvm-system -f /tmp/values.yaml -f /tmp/values-raft-log.yaml --wait --timeout 10m
 ---- values /tmp/values.yaml
 mode: cluster
 worker:
@@ -98,6 +112,11 @@ cluster:
       headroomPercent: 15
       provisioner: karpenter
       maxMachineAge: 720h
+---- end
+---- values /tmp/values-raft-log.yaml
+cluster:
+  servers:
+    logStorage: { size: 40Gi, storageClassName: aerolvm-io2 }
 ---- end
 kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=jsonpath={.status.phase}=Ready --timeout=25m
 kubectl -n aerolvm-system get secret aerolvm-admin -o jsonpath={.data.token}

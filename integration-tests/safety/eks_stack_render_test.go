@@ -31,6 +31,7 @@ func eksInstallerEnv() map[string]string {
 		"WORKER_INSTANCE_TYPE": "m7i.xlarge", "WORKER_CPU": "4", "WORKER_MEMORY_GIB": "16", "WORKER_DISK_GIB": "100",
 		"WORKER_ALLOC_MIB": "14735", "NESTED_ALLOC_MIB": "14075",
 		"MAX_WORKERS": "6", "NITRO_SANDBOXES": "Disabled", "NITRO_MEMPOOL": "6G@0",
+		"RAFT_LOG_DISK": "io2",
 	}
 }
 
@@ -50,6 +51,7 @@ case " $* " in
 esac
 case " $* " in
   *" get secret "*) printf 'dG9rZW4=' ;;
+  *" get pv "*) printf '%b' "${STUB_PVS:-}" ;;
   *" create namespace "*) printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n' "$3" ;;
 esac`,
 	"helm": `log "helm $*"

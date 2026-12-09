@@ -23,6 +23,7 @@ It takes about 25 minutes, mostly while AWS builds the EKS cluster. AerolVM itse
 | EKS cluster | Your chosen Kubernetes version. Its API endpoint is public, limited to the addresses you allow, and also private. |
 | System machines | Three machines, one per zone, as an EKS managed node group. They run AerolVM's servers, gateways and operator, plus Karpenter and cert-manager. |
 | Worker machines | Karpenter starts one per zone, and more as sandboxes fill them, up to your maximum. Each runs one AerolVM worker pod with many gVisor sandboxes. |
+| Server disks | Each of the three AerolVM servers gets a gp3 disk for its records and, by default, a second disk for its Raft log: io2, 40 GiB, 6,000 IOPS. See [The Raft log disk](#the-raft-log-disk). |
 | Add-ons | VPC CNI with network policy on, EBS CSI driver, EKS Pod Identity Agent. |
 | AerolVM | The Helm chart in cluster mode, in the namespaces `aerolvm-system` and `aerolvm-workers`. The API is private: reach it with `kubectl port-forward` or from inside the cluster. |
 
@@ -30,12 +31,22 @@ Every machine allows only IMDSv2 with a hop limit of 1, so no pod and no sandbox
 
 ## What it costs
 
-With the defaults in us-east-1, about **$1.40 an hour** (about $1,000 a month) at on-demand prices: six `m7i.xlarge` machines, the EKS cluster, one NAT gateway and the disks. Traffic through the NAT gateway costs extra. More worker machines cost more. AerolVM itself is free.
+With the defaults in us-east-1, about **$3 an hour** (about $2,200 a month) at on-demand prices:
+
+| Part | A month |
+|---|---|
+| Six `m7i.xlarge` machines, the EKS cluster, one NAT gateway and the machines' disks | about $1,000 |
+| Three io2 Raft log disks, one per server (40 GiB and 6,000 IOPS each) | $1,185 ($395 each) |
+
+One io2 Raft log disk costs 40 GiB × $0.125 plus 6,000 IOPS × $0.065, so $5 + $390 = $395 a month. Almost all of it is the IOPS. To pay less, set **Raft log disk for each server** to `gp3` ($3.20 a month per server, $9.60 for three) or `Disabled` (no extra disk). Both are slower at about 1,000 creates a second: see [The Raft log disk](#the-raft-log-disk).
+
+Traffic through the NAT gateway costs extra. More worker machines cost more. AerolVM itself is free. The disk prices are AWS's us-east-1 list prices on 9 December 2026, from the [Amazon EBS pricing page](https://aws.amazon.com/ebs/pricing/): io2 storage $0.125 per GB-month and io2 IOPS $0.065 per IOPS-month (for the first 32,000 IOPS of a disk), gp3 storage $0.08 per GB-month with 3,000 IOPS included.
 
 ## Before you start
 
 - **An AWS identity that can create IAM roles, a VPC and an EKS cluster.** In practice, an admin of the account. The identity that creates the stack becomes the cluster's admin.
 - **Room in your EC2 quota** for at least 24 vCPUs of standard instances (six 4-vCPU machines). New accounts sometimes have less. Check **Service Quotas > Amazon EC2 > Running On-Demand Standard instances**.
+- **Room in your EBS quota** for 18,000 io2 IOPS (three 6,000 IOPS Raft log disks), unless you set **Raft log disk for each server** to `gp3` or `Disabled`. Check **Service Quotas > Amazon Elastic Block Store (Amazon EBS) > IOPS for Provisioned IOPS SSD (io2) volumes**.
 - **On your machine**, to connect afterward: the AWS CLI v2 and kubectl.
 
 ## Step 1: Launch the stack
@@ -72,6 +83,7 @@ aws cloudformation wait stack-create-complete --stack-name aerolvm
 | Most worker machines | 6 | AerolVM keeps one worker machine per zone and adds more as sandboxes fill them, up to this number. |
 | Worker disk (GiB) | 100 | Disk on each worker machine, for images and sandbox files. |
 | System machine type | `m7i.xlarge` | The three machines for AerolVM's own pods. Four CPUs or more. |
+| Raft log disk for each server | `io2` | A second disk for each AerolVM server's Raft log. `io2`: 40 GiB with 6,000 IOPS, $395 a month per server. `gp3`: 40 GiB with 3,000 IOPS, $3.20 a month per server. `Disabled`: no second disk; the log stays on the server's gp3 disk. Needs an AerolVM version newer than 0.7.7. Set it when you create the stack. See [The Raft log disk](#the-raft-log-disk). |
 | Firecracker VMs with nested virtualization | `Disabled` | `Enabled` makes every worker machine an `m8i` of the size you picked, with nested virtualization turned on. Each worker then also runs [Firecracker VMs](/firecracker-sandbox/) (`runtime: "firecracker"`) next to gVisor, and keeps 4 VMs ready for each template. An `m8i` costs about 5% more than an `m7i`. Needs an AerolVM version newer than 0.7.7. Set it when you create the stack. |
 | Who may reach the Kubernetes API | `0.0.0.0/0` | Addresses that may reach the cluster's API from the internet. EKS still checks credentials. Narrow it to your office or VPN. |
 | Another cluster admin | none | An IAM role or user that also gets cluster admin, such as your team's SSO role. |
@@ -203,6 +215,7 @@ At the end of the install, the stack did these checks:
 - It ran `aerolvm k8s verify`, the [security check](/kubernetes/security/#check-a-live-install). Its result is the **InstallCheck** output: `passed`, or `failed` with where to read why. A failed check does not fail the stack.
 - With **Firecracker VMs on AWS Nitro** on, it also created one `firecracker-nitro` sandbox. **InstallCheck** then ends with `a firecracker-nitro sandbox ran`, or `failed` with where to read why. This check does not fail the stack either.
 - With **Firecracker VMs with nested virtualization** on, `aerolvm k8s verify` also checked the network walls from inside a Firecracker VM. Its result is part of **InstallCheck**.
+- With **Raft log disk for each server** set to `io2` or `gp3` and an AerolVM version of 0.7.7 or older, **InstallCheck** ends with `the Raft log is on each server's data disk`: that version cannot give the servers a second disk. The install still succeeds.
 
 The stack skips one check: image signatures, because it has no `cosign`. To run every check, install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) and run:
 
@@ -210,11 +223,36 @@ The stack skips one check: image signatures, because it has no `cosign`. To run 
 aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --cluster aerolvm
 ```
 
+## The Raft log disk
+
+The three AerolVM servers keep the cluster's records. Every change to them, such as a new sandbox, waits for two writes to the Raft log, one after the other: one on the leader server, then one on a second server. So the log's disk sets how fast the cluster takes changes.
+
+The stack gives each server a second disk that holds only its Raft log (the chart's [`cluster.servers.logStorage`](/kubernetes/values/#cluster)). The rest of the server's records stay on its gp3 disk. AerolVM's goal is that 99% of Raft commits finish within 25 ms at 1,000 creates a second. On a test cluster at that load, only io2 met it. The table counts whole changes, from queue to done:
+
+| The Raft log on | One log write under load | Changes done within 25 ms |
+|---|---|---|
+| The server's main disk (gp3, 16,000 IOPS) | 2 to 5 ms | 98.4% at 1,001 creates a second |
+| A gp3 disk of its own (3,000 IOPS), as with `gp3` | 2 to 5 ms | 98.3% at 996 |
+| An io2 disk of its own (6,000 IOPS), as with `io2` | about 1 ms | 99.2% at 1,354 |
+
+The disk type is what counts: a gp3 disk of its own is no faster. The test servers' main disks were gp3 with 16,000 IOPS; this stack's are gp3 with 3,000 IOPS, which is slower under heavy load. A cluster that never comes near 1,000 creates a second does not need `io2`.
+
+**Set it when you create the stack.** The operator sets up a server's disks once, when it makes the server, and never changes them. So a stack update does this:
+
+- **Running servers keep their disks.** Their Raft log stays where it is. No disk is added or removed, and no server restarts. That is true when you change **Raft log disk for each server**, and when you update a stack made before this setting existed: its servers keep the log on their gp3 disk, and pay nothing extra.
+- **Only a server made later follows the new setting.** The operator makes a server again only when a person deletes its disk to start it afresh.
+- **Turning it off does not remove an io2 disk.** A server that has one keeps it, and it still costs $395 a month, until you delete the stack.
+
+To move a running cluster to io2 log disks, there is no in-place change. Make a new stack (the default gives it io2), move your apps to its API, and delete the old stack.
+
+With an AerolVM version of 0.7.7 or older, the servers have no second disk, whatever the setting says. **InstallCheck** then ends with `the Raft log is on each server's data disk`.
+
 ## Change, upgrade or delete
 
 - **Upgrade AerolVM:** update the stack and change **AerolVM version**. The stack runs `helm upgrade` and waits for the cluster to be ready again. Sandboxes keep running ([how upgrades work](/kubernetes/operations/#upgrade)). If the upgrade fails, CloudFormation rolls the stack back, and the stack installs the previous version again: that is the same as a `helm upgrade` back to the old version.
 - **More or bigger workers:** update the stack and change **Most worker machines** or **Worker machine type**. AerolVM moves sandboxes off old machines before Karpenter replaces them.
-- **Delete everything:** delete the stack. It removes AerolVM, the worker machines, the cluster and the network. This takes about 25 minutes. Every sandbox and its files are gone.
+- **Raft log disk:** a change reaches only servers made after it. Running servers keep their disks and do not restart. See [The Raft log disk](#the-raft-log-disk).
+- **Delete everything:** delete the stack. It removes AerolVM, the worker machines, the cluster, the network and every server disk, the io2 Raft log disks too. This takes about 25 minutes. Every sandbox and its files are gone.
 
 ## If something goes wrong
 
@@ -224,6 +262,7 @@ The stack's **Events** tab shows which part failed. For the install itself, the 
 |---|---|
 | The cluster or node group fails with an instance or capacity error | The zones or the account cannot run the machine type. Pick other zones, or ask AWS to raise your EC2 vCPU quota. |
 | The stack fails at `waiting for the AerolVM cluster to be Ready` | Usually a worker machine did not start. In the log, look at `nodeclaims` and the `aerolvm-workers` pods. |
+| A server pod stays `Pending`, and so does its claim `raftlog-aerolvm-server-0` (or `-1`, `-2`) | EBS could not make the io2 Raft log disk, most often because of the account's io2 IOPS quota. `kubectl -n aerolvm-system describe pvc raftlog-aerolvm-server-0` says why. Raise the quota, or delete the stack and create it again with **Raft log disk for each server** set to `gp3`. |
 | A create fails with `no worker placement target available` | No worker could take it just now: none is ready yet, or all are full. Wait a minute and try again. A create that names no runtime gets gVisor, this stack's default. On AerolVM 0.7.7 and older, such a create fails this way: name the runtime, `runtime: "gvisor"`, as in [Step 3](#step-3-create-a-sandbox). |
 | The stack is stuck in `DELETE_FAILED` | Something outside the stack still uses the VPC. The failed resource's reason names it. Remove it, then delete the stack again. |
 
