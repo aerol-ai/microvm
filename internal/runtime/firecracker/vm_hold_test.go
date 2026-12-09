@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -120,11 +121,16 @@ func assertHeld(t *testing.T, pf *parkFixture, id string, slot *TapSlot, vm *fak
 	if s, _ := pf.tap.Get(context.Background(), id); s == nil || s.TapName != slot.TapName {
 		t.Fatalf("the held VM's slot is %+v, want %s still %s's", s, slot.TapName, id)
 	}
-	if got := pf.rules.effective(slot.GuestIP); got != "open |10.0.0.0/8" {
-		t.Fatalf("the held VM's address holds %q, want its lists still on", got)
+	if got := pf.rules.effective(slot.GuestIP); got != "blocked |10.0.0.0/8" {
+		t.Fatalf("the held VM's address holds %q, want it blocked with its lists still on", got)
 	}
 	if vm.cleaned {
 		t.Fatal("the held VM's run dir was removed")
+	}
+	// Not gone: reconcile keeps the row on an error, and would reap it on
+	// (nil, nil) or a not-found.
+	if st, err := pf.d.Inspect(context.Background(), id); !errors.Is(err, errVMStuck) || sbruntime.InstanceGone(st, err) {
+		t.Fatalf("Inspect of a held VM: %+v, %v; want errVMStuck, not gone", st, err)
 	}
 	if pf.d.budget != nil {
 		if _, ok := pf.d.budget.holding(nitroStuckOwner(id)); !ok {
@@ -189,7 +195,11 @@ func TestDestroyFreesTheSlotOnlyOnceTheVMIsDown(t *testing.T) {
 				pf.d.SetPool(ctxPool{pf.tap})
 				vm := &fakeVMM{shutdownErr: tc.shutdownErr, killErr: tc.killErr}
 				var handle VMMHandle = vm
-				ctx, cancel := context.WithCancel(context.Background())
+				// The Destroy's address observer (the egress gateway detach)
+				// is told once, before the slot goes back: by the Destroy, or
+				// by the retry that ends a held VM.
+				obs := &fcAddrObserver{}
+				ctx, cancel := context.WithCancel(sbruntime.WithAddressObserver(context.Background(), obs))
 				defer cancel()
 				if tc.cancel {
 					cv := &cancelledVMM{fakeVMM: vm, waiting: make(chan struct{})}
@@ -211,10 +221,13 @@ func TestDestroyFreesTheSlotOnlyOnceTheVMIsDown(t *testing.T) {
 						t.Fatalf("Destroy: %v", err)
 					}
 					assertFreed(t, pf, "sb-1", slot, vm)
-					if counter(metricFirecrackerStuckVMs) != stuck {
-						t.Fatal("a VM that went down was counted as stuck")
+					if counter(metricFirecrackerStuckVMs) != stuck || len(obs.released) != 1 {
+						t.Fatalf("stuck %d (want %d), observer told %v", counter(metricFirecrackerStuckVMs), stuck, obs.released)
 					}
 					return
+				}
+				if len(obs.released) != 0 {
+					t.Fatalf("the observer was told %v while the VM may still run", obs.released)
 				}
 				if !errors.Is(err, errVMStuck) || !errors.Is(err, capacity.ErrCapacityExceeded) {
 					t.Fatalf("Destroy of a VM that did not stop: %v, want errVMStuck (a capacity error)", err)
@@ -234,6 +247,9 @@ func TestDestroyFreesTheSlotOnlyOnceTheVMIsDown(t *testing.T) {
 				assertFreed(t, pf, "sb-1", slot, vm)
 				if counter(metricFirecrackerStuckVMs) != stuck {
 					t.Fatalf("stuck %d, want %d once the VM is gone", counter(metricFirecrackerStuckVMs), stuck)
+				}
+				if len(obs.released) != 1 || obs.released[0] != slot.GuestIP {
+					t.Fatalf("the Destroy's observer was told %v once the VM was gone, want [%s]", obs.released, slot.GuestIP)
 				}
 				// The ID is free again, and the next Destroy finds nothing.
 				if _, err := pf.create(t, context.Background(), "sb-1", holdReq()); err != nil {
@@ -398,9 +414,12 @@ func TestDestroyTwice(t *testing.T) {
 	}
 }
 
-// After the retry's last try a held VM stays held, and says so once; a
-// Destroy of its sandbox still tries, and frees it once the kill works.
-func TestDestroyRetriesAHeldVMPastItsLastTry(t *testing.T) {
+// A sandbox's held VM has no last try: the parked pool stops after
+// nitroParkedHeldTries because a restart's sweep frees parked slots by
+// prefix, and nothing would ever free a sandbox's. It says so once, at
+// that many tries, and keeps trying at the longest backoff; a Destroy of
+// its sandbox tries too. Once a kill works, all of it goes back.
+func TestHeldSandboxVMHasNoLastTry(t *testing.T) {
 	saved := nitroParkedHeldTries
 	nitroParkedHeldTries = 2
 	t.Cleanup(func() { nitroParkedHeldTries = saved })
@@ -412,23 +431,23 @@ func TestDestroyRetriesAHeldVMPastItsLastTry(t *testing.T) {
 	if err := pf.d.Destroy(context.Background(), sb); !errors.Is(err, errVMStuck) {
 		t.Fatal(err)
 	}
-	for range 4 {
+	for range 5 {
 		retryDue(pf.d)
 	}
-	if vm.kills != 3 || strings.Count(logs.String(), "giving up on a held VM") != 1 ||
-		!strings.Contains(logs.String(), "until a destroy of its sandbox ends it") {
-		t.Fatalf("killed %d times, want 3; logs %s", vm.kills, logs.String())
+	if vm.kills != 6 {
+		t.Fatalf("killed %d times, want 6 (the Destroy, then every retry)", vm.kills)
 	}
-	if pf.d.heldTriesLeft() {
-		t.Fatal("a VM past its last try still counts as one to retry")
+	if strings.Count(logs.String(), "has still not stopped") != 1 || strings.Contains(logs.String(), "giving up") {
+		t.Fatalf("logs %s: want one 'has still not stopped' line and no give-up", logs.String())
 	}
-	if err := pf.d.Destroy(context.Background(), sb); !errors.Is(err, errVMStuck) || vm.kills != 4 {
-		t.Fatalf("a Destroy past the last try: %v, killed %d times", err, vm.kills)
+	if !pf.d.heldTriesLeft() {
+		t.Fatal("a sandbox's held VM stopped counting as one to retry")
+	}
+	if err := pf.d.Destroy(context.Background(), sb); !errors.Is(err, errVMStuck) || vm.kills != 7 {
+		t.Fatalf("a Destroy of a held sandbox: %v, killed %d times", err, vm.kills)
 	}
 	vm.killErr = nil
-	if err := pf.d.Destroy(context.Background(), sb); err != nil {
-		t.Fatal(err)
-	}
+	retryDue(pf.d)
 	assertFreed(t, pf, "sb-1", slot, vm)
 }
 
@@ -468,12 +487,11 @@ func (v *lockedVMM) killCount() int {
 }
 
 // On a node with no parked pool the driver's own retrier tries a held VM
-// again, frees what it kept once a kill works, and then stops.
+// again, past the parked pool's last try, frees what it kept once a kill
+// works, and then stops.
 func TestHeldVMRetrierFreesTheSlotAndStops(t *testing.T) {
 	savedEvery, savedBackoff, savedMax, savedTries := heldRetryEvery, nitroParkedHeldBackoff, nitroParkedHeldMaxBackoff, nitroParkedHeldTries
-	// Tries enough that a millisecond backoff never spends them all before
-	// the kill is let through.
-	heldRetryEvery, nitroParkedHeldBackoff, nitroParkedHeldMaxBackoff, nitroParkedHeldTries = time.Millisecond, time.Millisecond, time.Millisecond, 1<<30
+	heldRetryEvery, nitroParkedHeldBackoff, nitroParkedHeldMaxBackoff, nitroParkedHeldTries = time.Millisecond, time.Millisecond, time.Millisecond, 2
 	pf := newHoldFixture(t, false)
 	t.Cleanup(func() {
 		// Only once the retrier is gone: it reads these.
@@ -490,7 +508,7 @@ func TestHeldVMRetrierFreesTheSlotAndStops(t *testing.T) {
 	if err := pf.d.Destroy(context.Background(), sb); !errors.Is(err, errVMStuck) {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return vm.killCount() >= 3 })
+	waitFor(t, func() bool { return vm.killCount() >= 5 })
 	vm.set(nil)
 	waitFor(t, func() bool {
 		s, _ := pf.tap.Get(context.Background(), "sb-1")
@@ -524,7 +542,25 @@ func (v *gatedKillVMM) Kill() error {
 	return v.lockedVMM.Kill()
 }
 
-// Every try at a held VM holds retryMu while it changes it: the parked
+func (v *gatedKillVMM) arm() {
+	v.mu.Lock()
+	v.armed = true
+	v.mu.Unlock()
+}
+
+func newGatedKillVMM() *gatedKillVMM {
+	return &gatedKillVMM{lockedVMM: lockedVMM{fakeVMM: fakeVMM{killErr: errors.New("no answer (fake)")}},
+		entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+// heldEntry is id's entry in the held set, or nil.
+func heldEntry(d *Driver, id string) *heldVM {
+	d.held.mu.Lock()
+	defer d.held.mu.Unlock()
+	return d.held.m[id]
+}
+
+// Every try at a held VM changes it in the VM's own turn: the parked
 // pool's refill, the driver's retrier and a Destroy of the sandbox never
 // try one VM at once, so it is never given back (or counted out) twice.
 func TestHeldVMTriesTakeTurns(t *testing.T) {
@@ -537,22 +573,22 @@ func TestHeldVMTriesTakeTurns(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pf := newHoldFixture(t, false)
-			vm := &gatedKillVMM{lockedVMM: lockedVMM{fakeVMM: fakeVMM{killErr: errors.New("no answer (fake)")}},
-				entered: make(chan struct{}), release: make(chan struct{})}
+			vm := newGatedKillVMM()
 			sb, _ := pf.runningSandbox(t, "sb-1", vm)
 			stuck := counter(metricFirecrackerStuckVMs)
 			if err := pf.d.Destroy(context.Background(), sb); !errors.Is(err, errVMStuck) {
 				t.Fatal(err)
 			}
-			vm.mu.Lock()
-			vm.armed = true
-			vm.mu.Unlock()
+			h := heldEntry(pf.d, "sb-1")
+			vm.arm()
 			done := make(chan struct{})
 			go func() { tc.try(pf.d, sb); close(done) }()
 			<-vm.entered
-			if pf.d.held.retryMu.TryLock() {
-				pf.d.held.retryMu.Unlock()
-				t.Fatal("a try changes a held VM without holding retryMu")
+			select {
+			case h.turn <- struct{}{}:
+				<-h.turn
+				t.Fatal("a try changes a held VM outside its turn")
+			default:
 			}
 			close(vm.release)
 			<-done
@@ -563,27 +599,220 @@ func TestHeldVMTriesTakeTurns(t *testing.T) {
 	}
 }
 
-// A Destroy that finds no VM held never waits on retryMu, which a retry
-// holds for as long as its kill of some other VM takes.
-func TestDestroyWithNothingHeldDoesNotWaitOnRetries(t *testing.T) {
+// A try waits only for its own VM's turn. While a retry's kill of one held
+// VM hangs (a root helper that does not answer), a Destroy with nothing
+// held, and one of another held sandbox, do not wait on it; and a Destroy
+// of that same sandbox gives up when its caller does, still held.
+func TestHeldVMTriesWaitOnlyForTheirOwnVM(t *testing.T) {
 	pf := newHoldFixture(t, false)
-	// A stopped sandbox: a slot, no VM.
+	hung := newGatedKillVMM()
+	sbHung, _ := pf.runningSandbox(t, "sb-hung", hung)
+	other := &fakeVMM{shutdownErr: errors.New("no exit (fake)"), killErr: errors.New("no answer (fake)")}
+	sbOther, otherSlot := pf.runningSandbox(t, "sb-other", other)
 	if _, err := pf.tap.Allocate(context.Background(), "sb-stopped", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	pf.d.held.retryMu.Lock()
-	defer pf.d.held.retryMu.Unlock()
-	done := make(chan error, 1)
-	go func() { done <- pf.d.Destroy(context.Background(), &models.Sandbox{ID: "sb-stopped"}) }()
-	select {
-	case err := <-done:
-		if err != nil {
+	for _, sb := range []*models.Sandbox{sbHung, sbOther} {
+		if err := pf.d.Destroy(context.Background(), sb); !errors.Is(err, errVMStuck) {
 			t.Fatal(err)
 		}
-		if s, _ := pf.tap.Get(context.Background(), "sb-stopped"); s != nil {
-			t.Fatalf("the slot %+v was not freed", s)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("a Destroy with nothing held waited on a retry")
 	}
+	hung.arm()
+	retried := make(chan struct{})
+	go func() { pf.d.retryHeld(context.Background(), time.Now().Add(time.Hour)); close(retried) }()
+	<-hung.entered
+	defer func() { close(hung.release); <-retried }()
+
+	quick := func(what string, f func() error) error {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- f() }()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s waited on another VM's kill", what)
+			return nil
+		}
+	}
+	if err := quick("a Destroy with nothing held", func() error {
+		return pf.d.Destroy(context.Background(), &models.Sandbox{ID: "sb-stopped"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	other.killErr = nil
+	if err := quick("a Destroy of another held sandbox", func() error { return pf.d.Destroy(context.Background(), sbOther) }); err != nil {
+		t.Fatal(err)
+	}
+	assertFreed(t, pf, "sb-other", otherSlot, other)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	err := quick("a Destroy of the hung sandbox whose caller gave up", func() error { return pf.d.Destroy(ctx, sbHung) })
+	if !errors.Is(err, errVMStuck) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a Destroy that gave up waiting: %v, want errVMStuck and the deadline", err)
+	}
+}
+
+// A retry gives a held VM's slot back only with its address clear, and
+// is done once the slot is free. A pool read or a rules clear that fails
+// keeps the slot and the entry for the next try, so no address goes back
+// still blocked or with the sandbox's lists. A step after them that fails
+// (the TAP device) is logged, and the entry goes with the slot: a later
+// try would free whatever slot a new claim under the ID took.
+func TestHeldVMRetryFreesTheSlotOnlyWithItsAddressClear(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// fail breaks one step of the first retry after the kill works.
+		fail func(pf *parkFixture)
+		// kept: that retry keeps the slot and the entry.
+		kept bool
+	}{
+		{name: "the pool read fails", fail: func(pf *parkFixture) {
+			pf.tap.mu.Lock()
+			pf.tap.getErr = errors.New("store busy (fake)")
+			pf.tap.mu.Unlock()
+		}, kept: true},
+		{name: "the rules clear fails", fail: func(pf *parkFixture) { pf.rules.forgetErr = errors.New("nft: busy (fake)") }, kept: true},
+		{name: "the TAP device removal fails", fail: func(pf *parkFixture) {
+			pf.host.mu.Lock()
+			pf.host.removeErr = errors.New("EBUSY (fake)")
+			pf.host.mu.Unlock()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pf := newHoldFixture(t, false)
+			vm := &fakeVMM{shutdownErr: errors.New("no exit (fake)"), killErr: errors.New("no answer (fake)")}
+			sb, slot := pf.runningSandbox(t, "sb-1", vm)
+			if err := pf.d.Destroy(context.Background(), sb); !errors.Is(err, errVMStuck) {
+				t.Fatal(err)
+			}
+			vm.killErr = nil
+			tc.fail(pf)
+			retryDue(pf.d)
+			if tc.kept {
+				if s, _ := pf.tap.ownerSlot("sb-1"); s == nil || pf.rules.effective(slot.GuestIP) == "open" || heldEntry(pf.d, "sb-1") == nil {
+					t.Fatalf("a retry whose %s gave the slot back (%+v) or dropped the entry", tc.name, s)
+				}
+				pf.tap.mu.Lock()
+				pf.tap.getErr = nil
+				pf.tap.mu.Unlock()
+				pf.rules.forgetErr = nil
+				retryDue(pf.d)
+				assertFreed(t, pf, "sb-1", slot, vm)
+				return
+			}
+			if s, _ := pf.tap.ownerSlot("sb-1"); s != nil || heldEntry(pf.d, "sb-1") != nil {
+				t.Fatalf("slot %+v, entry %v: want both gone once the slot is free", s, heldEntry(pf.d, "sb-1"))
+			}
+			// A claim under the ID takes a new slot; no later try frees it.
+			claimed, err := pf.tap.Allocate(context.Background(), "sb-1", time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			retryDue(pf.d)
+			if s, _ := pf.tap.ownerSlot("sb-1"); s == nil || s.TapName != claimed.TapName {
+				t.Fatalf("a later retry freed the new claim's slot: %+v", s)
+			}
+		})
+	}
+}
+
+// A held VM's address is blocked, whatever its sandbox's policy was: a
+// sandbox with no egress rules had open egress, and a VM that may still
+// run must not keep it. The block goes with the rest once the VM is gone.
+func TestHeldVMAddressIsBlocked(t *testing.T) {
+	pf := newHoldFixture(t, false)
+	vm := &fakeVMM{shutdownErr: errors.New("no exit (fake)"), killErr: errors.New("no answer (fake)")}
+	slot, err := pf.tap.Allocate(context.Background(), "sb-open", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf.d.register("sb-open", newFakeClient(), vm, slot.VsockCID, true, firecracker.NestedVirtOff)
+	if got := pf.rules.effective(slot.GuestIP); got != "open" {
+		t.Fatalf("a sandbox with no policy starts at %q", got)
+	}
+	if err := pf.d.Destroy(context.Background(), &models.Sandbox{ID: "sb-open", ContainerIP: slot.GuestIP}); !errors.Is(err, errVMStuck) {
+		t.Fatal(err)
+	}
+	if got := pf.rules.effective(slot.GuestIP); got != "blocked" {
+		t.Fatalf("a held VM's address holds %q, want it blocked", got)
+	}
+	vm.killErr = nil
+	retryDue(pf.d)
+	assertFreed(t, pf, "sb-open", slot, vm)
+}
+
+// KVM, a template create with the warm pool on, under a held ID: the warm
+// claim's TAP transfer refuses the ID (it holds a slot), and the create says
+// why, with errVMStuck (503, retry shortly), as the cold path does. Before,
+// it failed with a plain error (400). The held slot stays as it was.
+func TestWarmCreateUnderAHeldIDSaysItIsHeld(t *testing.T) {
+	f := newDriverFixture(t)
+	f.driver.SetPool(strictTransferPool{f.pool})
+	stageWarmFixture(t, f)
+	stageWarmTemplate(t, f, false)
+	if _, err := f.pool.Allocate(context.Background(), "sb-held", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	stuckVM := &fakeVMM{shutdownErr: errors.New("no exit (fake)"), killErr: errors.New("no answer (fake)")}
+	f.driver.register("sb-held", newFakeClient(), stuckVM, 3, true, firecracker.NestedVirtOff)
+	if err := f.driver.Destroy(context.Background(), &models.Sandbox{ID: "sb-held"}); !errors.Is(err, errVMStuck) {
+		t.Fatal(err)
+	}
+	_, err := f.driver.Create(context.Background(), models.CreateSandboxRequest{
+		Image: "alpine:3.20", CPU: 1, MemoryMB: 128, DiskGB: 1, TemplateID: "tpl-warm",
+	}, "sb-held", "tok", nil)
+	if !errors.Is(err, errVMStuck) || !errors.Is(err, capacity.ErrCapacityExceeded) {
+		t.Fatalf("a warm create under a held ID: %v, want errVMStuck (a capacity error)", err)
+	}
+	if s, _ := f.pool.Get(context.Background(), "sb-held"); s == nil || s.TapName != "fctap-test" {
+		t.Fatalf("the held slot is %+v, want fctap-test still sb-held's", s)
+	}
+}
+
+// strictTransferPool moves slots as the store does: a transfer to an ID that
+// holds another slot fails (store.TransferFirecrackerTapSlot).
+type strictTransferPool struct{ *fakePool }
+
+func (p strictTransferPool) Transfer(ctx context.Context, from, to string, now time.Time) (*TapSlot, error) {
+	p.mu.Lock()
+	target, src := p.slots[to], p.slots[from]
+	p.mu.Unlock()
+	if target != nil && (src == nil || target.TapName != src.TapName) {
+		return nil, fmt.Errorf("transfer firecracker tap slot: target %q already owns %s", to, target.TapName)
+	}
+	return p.fakePool.Transfer(ctx, from, to, now)
+}
+
+// A cold create its caller gives up on mid-boot (a client that timed out)
+// gives its slot back: the release runs on a context the cancel does not
+// cut short. Before, the store refused the cancelled context and the slot
+// stayed taken for good, with no row and no held VM to free it.
+func TestCancelledColdCreateFreesItsSlot(t *testing.T) {
+	for _, backend := range holdBackends {
+		t.Run(backend.name, func(t *testing.T) {
+			pf := newHoldFixture(t, backend.nitro)
+			pf.d.SetPool(ctxPool{pf.tap})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			pf.rootfs.hook = func(context.Context, RootfsBuildRequest) error {
+				cancel()
+				return context.Canceled
+			}
+			if _, err := pf.create(t, ctx, "sb-cut", holdReq()); !errors.Is(err, context.Canceled) {
+				t.Fatalf("create: %v, want the cancel", err)
+			}
+			if s, _ := pf.tap.Get(context.Background(), "sb-cut"); s != nil {
+				t.Fatalf("a cancelled create left its slot %+v taken", s)
+			}
+		})
+	}
+}
+
+// ownerSlot is id's slot as the pool holds it, past an injected getErr.
+func (p *parkTapPool) ownerSlot(id string) (*TapSlot, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s, ok := p.owners[id]
+	return s, ok
 }

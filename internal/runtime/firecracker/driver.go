@@ -797,9 +797,12 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	// earlier Destroy or failed create of this ID could not stop still
 	// holds the ID's slot (vm_hold.go), and Allocate would hand it out
 	// again: refused until that VM is gone. (A warm claim above cannot
-	// take it either: its TAP transfer refuses an ID that holds a slot.)
-	if err := d.heldIDError(allocID); err != nil {
-		return nil, err
+	// take it either: its TAP transfer refuses an ID that holds a slot, and
+	// says why.) A Nitro create was checked above, before its parked claim.
+	if !d.nitro() {
+		if err := d.heldIDError(allocID); err != nil {
+			return nil, err
+		}
 	}
 	tapAllocStart := time.Now()
 	slot, err := d.pool.Allocate(ctx, allocID, time.Now())
@@ -825,7 +828,11 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 			if addressReported {
 				sbruntime.NotifyReleasingAddress(ctx, slot.GuestIP)
 			}
-			if relErr := d.pool.Release(ctx, allocID); relErr != nil {
+			// Not on ctx: a create cut short by its caller (a client that
+			// timed out mid-boot) ends with ctx cancelled, the store refuses
+			// a cancelled context, and the slot stayed taken for good, with
+			// no row and no held VM to bring anything back to it.
+			if relErr := d.pool.Release(context.WithoutCancel(ctx), allocID); relErr != nil {
 				d.logger.Warn("firecracker: pool release after error failed",
 					"sandbox_id", allocID, "tap", slot.TapName, "error", relErr)
 			}
@@ -871,7 +878,7 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 				if nitroHeld {
 					h.budgetOwner = allocID
 				}
-				d.holdSandboxVM(h, "firecracker create", err)
+				d.holdSandboxVM(h, slot.GuestIP, "firecracker create", err)
 				return
 			}
 		}
@@ -2078,7 +2085,8 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 	// before the slot can go to another sandbox (freeSandboxSlot). d.pool
 	// may be nil in unit tests that exercise Destroy on a driver
 	// constructed without SetPool: no slot to release.
-	rememberErr(d.freeSandboxSlot(ctx, sandboxID, sandbox.NetworkAllowOut, sandbox.NetworkDenyOut, addressReleaser(ctx)))
+	_, freeErr := d.freeSandboxSlot(ctx, sandboxID, sandbox.NetworkAllowOut, sandbox.NetworkDenyOut, addressReleaser(ctx), false)
+	rememberErr(freeErr)
 
 	// Warm-VMM pool release (Phase 4 PR-B). Idempotent on sandboxes
 	// that never went through the pool — Release with no row to
@@ -2129,6 +2137,12 @@ func (d *Driver) Inspect(ctx context.Context, sandboxID string) (*models.Sandbox
 	client, ok := d.clients[sandboxID]
 	d.mu.Unlock()
 	if !ok {
+		// A held VM is in no map, but it is not gone: reconcile keeps the
+		// row on this answer, and would reap it, and Destroy it again for
+		// nothing, on (nil, nil) (vm_hold.go).
+		if err := d.heldSandboxError(sandboxID); err != nil {
+			return nil, err
+		}
 		return nil, nil
 	}
 	if _, ended := d.nitroEndedShape(sandboxID); ended {

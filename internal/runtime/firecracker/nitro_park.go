@@ -434,18 +434,33 @@ type heldVM struct {
 	// the next. Both change under the set's lock.
 	tries   int
 	nextTry time.Time
+	// turn lets one try at a time change this VM (take, give): the parked
+	// pool's refill, the driver's retrier and a Destroy of its sandbox all
+	// try it. One per VM, not one for the set: a kill can take minutes (a
+	// root helper that does not answer), and a try at another VM must not
+	// wait on it. Made by hold.
+	turn chan struct{}
 }
 
+// take waits for h's turn, or for ctx to end.
+func (h *heldVM) take(ctx context.Context) error {
+	select {
+	case h.turn <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// give ends h's turn.
+func (h *heldVM) give() { <-h.turn }
+
 // nitroHeldSet is the driver's held VMs, by parked ID, or by sandbox ID for
-// a sandbox's own VM.
+// a sandbox's own VM. retrying: the driver's retrier runs
+// (startHeldRetrier); under mu.
 type nitroHeldSet struct {
-	mu sync.Mutex
-	m  map[string]*heldVM
-	// retryMu lets one try at a time change held VMs: the parked pool's
-	// refill, the driver's retrier and a Destroy of a held sandbox all
-	// try (retryHeld, retryHeldForDestroy). retrying: the driver's
-	// retrier runs (startHeldRetrier), under mu.
-	retryMu  sync.Mutex
+	mu       sync.Mutex
+	m        map[string]*heldVM
 	retrying bool
 }
 
@@ -1079,6 +1094,7 @@ func (d *Driver) hold(h *heldVM) bool {
 	if _, again := d.held.m[h.id]; again {
 		return free
 	}
+	h.turn = make(chan struct{}, 1)
 	h.gauge().Add(1)
 	d.held.m[h.id] = h
 	return free
@@ -1138,41 +1154,64 @@ func (d *Driver) heldIDError(id string) error {
 // retryHeld tries again, on every refill, to give back what held VMs kept:
 // it ends a VM that did not stop (its TAP device, run dir and share go
 // back once it is down), moves a slot a sandbox still holds back to its
-// parked owner, clears the address, and then frees the slot. Each VM gets
-// nitroParkedHeldTries tries, spaced by a backoff that doubles per failure
-// (nitroParkedHeldBackoff up to nitroParkedHeldMaxBackoff): a refill
-// before a VM's next try skips it. After the last try it is logged once
-// and left for the next sandboxd start. now is the pool's clock. The
-// driver's retrier runs it too (startHeldRetrier), for a sandbox's own VM.
+// parked owner, clears the address, and then frees the slot. Each try is
+// spaced by a backoff that doubles per failure (nitroParkedHeldBackoff up
+// to nitroParkedHeldMaxBackoff): a refill before a VM's next try skips it.
+// A parked VM gets nitroParkedHeldTries tries; after the last it is logged
+// once and left for the next sandboxd start, whose sweep finds its slot by
+// prefix. A sandbox's own VM has no last try (due): no sweep would ever
+// free its slot. now is the pool's clock. The driver's retrier runs it too
+// (startHeldRetrier). Each VM is tried in its own turn, so a slow kill
+// holds up no try at another VM.
 func (d *Driver) retryHeld(ctx context.Context, now time.Time) {
-	d.held.retryMu.Lock()
-	defer d.held.retryMu.Unlock()
 	d.held.mu.Lock()
 	held := make([]*heldVM, 0, len(d.held.m))
 	for _, h := range d.held.m {
-		if h.tries < nitroParkedHeldTries && !now.Before(h.nextTry) {
+		if h.due(now) {
 			held = append(held, h)
 		}
 	}
 	d.held.mu.Unlock()
 	for _, h := range held {
-		if d.retryHeldVM(ctx, h) {
-			d.forgetHeld(h)
-			continue
+		if h.take(ctx) != nil {
+			return
 		}
-		d.held.mu.Lock()
-		h.tries++
-		tries := h.tries
-		h.nextTry = now.Add(min(nitroParkedHeldBackoff<<min(tries-1, 10), nitroParkedHeldMaxBackoff))
-		d.held.mu.Unlock()
-		if tries == nitroParkedHeldTries {
-			until := "its TAP slot stays out of the pool (and its address blocked) until sandboxd restarts"
-			if h.sandbox {
-				until = "its TAP slot and the rules on its address stay until a destroy of its sandbox ends it"
-			}
-			d.logger.Error(h.logPrefix()+"giving up on a held VM; "+until,
-				"vm", h.id, "guest_ip", h.guestIP(), "tries", tries, "still_running", h.kill != nil)
-		}
+		d.retryHeldInTurn(ctx, h, now)
+		h.give()
+	}
+}
+
+// due reports whether h waits for a try at now.
+func (h *heldVM) due(now time.Time) bool {
+	return (h.sandbox || h.tries < nitroParkedHeldTries) && !now.Before(h.nextTry)
+}
+
+// retryHeldInTurn is one try at h, in h's turn. A try that ran while this
+// one waited may have freed h, or set its next try: then it does nothing.
+func (d *Driver) retryHeldInTurn(ctx context.Context, h *heldVM, now time.Time) {
+	d.held.mu.Lock()
+	current := d.held.m[h.id] == h && h.due(now)
+	d.held.mu.Unlock()
+	if !current {
+		return
+	}
+	if d.retryHeldVM(ctx, h) {
+		d.forgetHeld(h)
+		return
+	}
+	d.held.mu.Lock()
+	h.tries++
+	tries := h.tries
+	h.nextTry = now.Add(min(nitroParkedHeldBackoff<<min(tries-1, 10), nitroParkedHeldMaxBackoff))
+	d.held.mu.Unlock()
+	switch {
+	case tries != nitroParkedHeldTries:
+	case h.sandbox:
+		d.logger.Error(h.logPrefix()+"a held VM has still not stopped; sandboxd keeps trying, once a minute, and its TAP slot, its address and the rules on it stay out of use until then",
+			"vm", h.id, "guest_ip", h.guestIP(), "tries", tries, "still_running", h.kill != nil)
+	default:
+		d.logger.Error(h.logPrefix()+"giving up on a held VM; its TAP slot stays out of the pool (and its address blocked) until sandboxd restarts",
+			"vm", h.id, "guest_ip", h.guestIP(), "tries", tries, "still_running", h.kill != nil)
 	}
 }
 
@@ -1186,7 +1225,7 @@ func (d *Driver) forgetHeld(h *heldVM) {
 }
 
 // retryHeldVM is one try for h; it reports whether h is fully given back.
-// The caller holds the set's retryMu.
+// The caller holds h's turn (take).
 func (d *Driver) retryHeldVM(ctx context.Context, h *heldVM) bool {
 	if h.kill != nil {
 		if err := h.kill(); err != nil {
@@ -1214,8 +1253,14 @@ func (d *Driver) retryHeldVM(ctx context.Context, h *heldVM) bool {
 	}
 	if h.sandbox {
 		// The VM is down: its slot goes back the way Destroy gives it
-		// back, under the sandbox's ID, its rules and its address first.
-		return d.freeSandboxSlot(ctx, h.id, h.allow, h.deny, h.releasing) == nil
+		// back, its rules (the hold block too) and its address first. h is
+		// done once the slot is free, whatever else failed (logged): the
+		// sandbox ID holds no slot then, and a later try would free the one
+		// a new claim under that ID took. A read or a clear that fails
+		// keeps the slot for the next try, so no address goes back still
+		// blocked or carrying the sandbox's lists.
+		released, _ := d.freeHeldSandboxSlot(ctx, h)
+		return released
 	}
 	if !d.moveHeldSlot(h) {
 		return false

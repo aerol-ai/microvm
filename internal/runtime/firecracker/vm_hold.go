@@ -24,15 +24,23 @@ import (
 // retries (heldVM, hold, retryHeld):
 //
 //   - It is logged, and counted in aerolvm_firecracker_stuck_vms.
-//   - Its TAP slot stays the sandbox's. A create or start under that ID is
-//     refused (heldIDError, a capacity error: retry shortly), or it would
-//     be handed the same slot.
-//   - The driver's retrier tries the kill again (startHeldRetrier), with
-//     the parked pool's backoff and number of tries. The next Destroy of
-//     the ID tries at once, past the last of those tries too.
+//   - Its TAP slot stays the sandbox's, with the sandbox's rules on its
+//     address, and its address is blocked too (the hold block): a sandbox
+//     with no egress policy had none, and a VM that may still run must not
+//     keep open egress. A create or start under that ID is refused
+//     (heldIDError, a capacity error: retry shortly), or it would be
+//     handed the same slot. Inspect answers errVMStuck, so reconcile keeps
+//     the sandbox's row (and, after its usual streak, marks it error)
+//     instead of reaping it.
+//   - The driver's retrier owns it until it is gone (startHeldRetrier):
+//     the parked pool's backoff (5 s, doubling, up to a minute) and no last
+//     try, as nothing else would ever free a sandbox's slot. Three of the
+//     callers that hold a VM have no row to bring a Destroy back: a failed
+//     create, the cluster's local cleanup of a moved sandbox and the orphan
+//     sweep. A Destroy of the ID tries at once too.
 //   - Once a kill works, everything goes back as a Destroy gives it back
-//     (freeSandboxSlot): the rules, the TAP device, the address's observer,
-//     then the slot.
+//     (freeSandboxSlot): the rules and the hold block, the TAP device, the
+//     address's observer, then the slot.
 //   - A Destroy that holds its VM returns errVMStuck, so the service keeps
 //     the sandbox's row, and a later Destroy finds the VM held.
 //
@@ -88,12 +96,23 @@ func addressReleaser(ctx context.Context) func(string) {
 // known, the lists to clear on its address (allow, deny), how to end the
 // VM and remove its run dir (kill, cleanup), who to tell before its slot
 // goes back (releasing) and its Nitro share (budgetOwner, "" for none).
-// The share moves to nitroStuckOwner, as a parked VM's does, so a share of
-// the sandbox's own is never released while the VM may still use it.
-func (d *Driver) holdSandboxVM(h *heldVM, source string, err error) {
+// guestIP is the VM's address, blocked here. The share moves to
+// nitroStuckOwner, as a parked VM's does, so a share of the sandbox's own
+// is never released while the VM may still use it.
+func (d *Driver) holdSandboxVM(h *heldVM, guestIP, source string, err error) {
 	h.sandbox, h.source, h.tapOwner = true, source, h.id
-	d.logger.Error(source+": a microVM did not stop; its TAP slot, the rules on its address and its run dir stay in place while sandboxd tries again",
-		"sandbox_id", h.id, "guest_ip", h.guestIP(), "error", err)
+	d.logger.Error(source+": a microVM did not stop; its TAP slot, the rules on its address and its run dir stay in place, and its address is blocked, while sandboxd tries again",
+		"sandbox_id", h.id, "guest_ip", guestIP, "error", err)
+	if guestIP != "" {
+		r, bErr := d.rules("hold block")
+		if bErr == nil {
+			bErr = r.BlockAllEgress(guestIP)
+		}
+		if bErr != nil {
+			d.logger.Error(source+": the address of a microVM that did not stop could not be blocked; it keeps the egress its sandbox had",
+				"sandbox_id", h.id, "guest_ip", guestIP, "error", bErr)
+		}
+	}
 	if h.budgetOwner != "" {
 		if bErr := d.budget.transfer(h.budgetOwner, nitroStuckOwner(h.id)); bErr != nil {
 			d.logger.Warn(source+": a stuck microVM's share not moved; the sandbox keeps it", "sandbox_id", h.id, "error", bErr)
@@ -110,44 +129,46 @@ func (d *Driver) holdSandboxVM(h *heldVM, source string, err error) {
 func (d *Driver) holdDestroyedVM(ctx context.Context, sandbox *models.Sandbox, handle VMMHandle, err error) error {
 	h := &heldVM{id: sandbox.ID, allow: sandbox.NetworkAllowOut, deny: sandbox.NetworkDenyOut,
 		kill: handle.Kill, cleanup: handle.Cleanup, releasing: addressReleaser(ctx)}
+	guestIP := sandbox.ContainerIP
 	if d.pool != nil {
-		// For the logs only: the slot stays where it is.
-		h.slot, _ = d.pool.Get(ctx, sandbox.ID)
+		// The slot stays where it is; its address is the one to block.
+		if h.slot, _ = d.pool.Get(ctx, sandbox.ID); h.slot != nil {
+			guestIP = h.slot.GuestIP
+		}
 	}
 	if _, ok := d.budget.holding(sandbox.ID); ok {
 		h.budgetOwner = sandbox.ID
 	}
-	d.holdSandboxVM(h, "firecracker destroy", err)
+	d.holdSandboxVM(h, guestIP, "firecracker destroy", err)
 	return fmt.Errorf("firecracker runtime: destroy %s: %w: %w", sandbox.ID, errVMStuck, err)
 }
 
 // retryHeldForDestroy is a Destroy's try at its sandbox's held VM, now: one
-// more kill and, once the VM is down, everything given back. It runs past
-// the retrier's last try. nil: no VM of this sandbox is held, or it is gone
-// now. errVMStuck: it may still run, and still holds the slot.
+// more kill and, once the VM is down, everything given back. nil: no VM of
+// this sandbox is held, or it is gone now. errVMStuck: it may still run, and
+// still holds the slot; also when ctx ends while another try at the same VM
+// (the retrier's) runs. Only that VM's turn is waited for: a Destroy with
+// nothing held, or of another held sandbox, never waits on a kill.
 func (d *Driver) retryHeldForDestroy(ctx context.Context, sandbox *models.Sandbox) error {
-	// Most Destroys find nothing held, and must not wait on retryMu, which
-	// a retry holds for as long as a kill takes. Nothing else can hold this
-	// sandbox's VM meanwhile: its Destroys take turns, and a create under
-	// its ID never runs beside one.
 	d.held.mu.Lock()
-	_, held := d.held.m[sandbox.ID]
+	h := d.held.m[sandbox.ID]
 	d.held.mu.Unlock()
-	if !held {
+	if h == nil || !h.sandbox {
 		return nil
 	}
-	d.held.retryMu.Lock()
-	defer d.held.retryMu.Unlock()
+	if err := h.take(ctx); err != nil {
+		return fmt.Errorf("firecracker runtime: destroy %s: %w: another try to end it is still running: %w", sandbox.ID, errVMStuck, err)
+	}
+	defer h.give()
 	d.held.mu.Lock()
-	h := d.held.m[sandbox.ID] // again: a retry may have freed it meanwhile
-	if h == nil || !h.sandbox {
-		d.held.mu.Unlock()
-		return nil
+	current := d.held.m[sandbox.ID] == h
+	d.held.mu.Unlock()
+	if !current {
+		return nil // the try this one waited for freed it
 	}
 	// This Destroy's observer is told before the slot goes back: it is
 	// the one the service waits on now.
 	h.releasing = addressReleaser(ctx)
-	d.held.mu.Unlock()
 	if !d.retryHeldVM(context.WithoutCancel(ctx), h) {
 		return fmt.Errorf("firecracker runtime: destroy %s: %w", sandbox.ID, errVMStuck)
 	}
@@ -155,19 +176,35 @@ func (d *Driver) retryHeldForDestroy(ctx context.Context, sandbox *models.Sandbo
 	return nil
 }
 
-// freeSandboxSlot gives back a sandbox's TAP slot once its VM is down: the
-// rules keyed by its guest IP, its TAP device (`ip link delete` fails with
-// EBUSY while a VM still holds it), what the caller keyed by the address
-// (the egress gateway attach, told through releasing before the slot can
-// go to another sandbox), then the slot. Each failed step is logged and the
-// next still runs; the first error is returned. Destroy, and a held VM's
-// retry, use it.
-func (d *Driver) freeSandboxSlot(ctx context.Context, sandboxID string, allow, deny []string, releasing func(string)) error {
-	if d.pool == nil {
-		// Unit tests that exercise Destroy without SetPool: no slot.
+// heldSandboxError is Inspect's answer for a sandbox whose VM is held: not
+// "gone" (runtime.ErrInstanceNotFound), which would make reconcile reap the
+// row and Destroy it again, and every such Destroy fails while the VM may
+// still run. nil when no VM of sandboxID is held.
+func (d *Driver) heldSandboxError(sandboxID string) error {
+	d.held.mu.Lock()
+	h := d.held.m[sandboxID]
+	d.held.mu.Unlock()
+	if h == nil || !h.sandbox {
 		return nil
 	}
-	var firstErr error
+	return fmt.Errorf("firecracker runtime: inspect %s: %w", sandboxID, errVMStuck)
+}
+
+// freeSandboxSlot gives back a sandbox's TAP slot once its VM is down: the
+// rules keyed by its guest IP (a hold block too), its TAP device (`ip link
+// delete` fails with EBUSY while a VM still holds it), what the caller keyed
+// by the address (the egress gateway attach, told through releasing before
+// the slot can go to another sandbox), then the slot. Each failed step is
+// logged and the next still runs; the first error is returned, and released
+// reports whether the slot went back. Destroy uses it so. A held VM's retry
+// sets strict: a pool read or a rules clear that fails keeps the slot, so
+// no address goes back to the pool still blocked or with the sandbox's
+// lists on it.
+func (d *Driver) freeSandboxSlot(ctx context.Context, sandboxID string, allow, deny []string, releasing func(string), strict bool) (released bool, firstErr error) {
+	if d.pool == nil {
+		// Unit tests that exercise Destroy without SetPool: no slot.
+		return true, nil
+	}
 	remember := func(err error) {
 		if err != nil && firstErr == nil {
 			firstErr = err
@@ -176,12 +213,21 @@ func (d *Driver) freeSandboxSlot(ctx context.Context, sandboxID string, allow, d
 	slot, err := d.pool.Get(ctx, sandboxID)
 	if err != nil {
 		d.logger.Warn("firecracker destroy: pool get failed", "sandbox_id", sandboxID, "error", err)
+		if strict {
+			return false, err
+		}
 		remember(err)
+	}
+	if strict && slot == nil {
+		return true, nil
 	}
 	if slot != nil {
 		if err := d.clearGuestRules(slot.GuestIP, allow, deny); err != nil {
 			d.logger.Warn("firecracker destroy: clear egress rules failed",
 				"sandbox_id", sandboxID, "guest_ip", slot.GuestIP, "error", err)
+			if strict {
+				return false, err
+			}
 			remember(err)
 		}
 		if d.tapHost != nil {
@@ -198,15 +244,21 @@ func (d *Driver) freeSandboxSlot(ctx context.Context, sandboxID string, allow, d
 	if err := d.pool.Release(ctx, sandboxID); err != nil {
 		d.logger.Warn("firecracker destroy: pool release failed", "sandbox_id", sandboxID, "error", err)
 		remember(err)
+		return false, firstErr
 	}
-	return firstErr
+	return true, firstErr
+}
+
+// freeHeldSandboxSlot is freeSandboxSlot for held VM h, now down, strict.
+func (d *Driver) freeHeldSandboxSlot(ctx context.Context, h *heldVM) (bool, error) {
+	return d.freeSandboxSlot(ctx, h.id, h.allow, h.deny, h.releasing, true)
 }
 
 // startHeldRetrier starts the driver's retrier unless one runs: a loop that
 // runs retryHeld every heldRetryEvery, and ends once no held VM has a try
-// left. A KVM node has no other: the parked pool's refill, which also runs
-// retryHeld, runs on Nitro nodes only. retryHeld takes one caller at a
-// time, so the two never try the same VM at once.
+// left (a sandbox's own VM always has). A KVM node has no other: the parked
+// pool's refill, which also runs retryHeld, runs on Nitro nodes only. Tries
+// take turns per VM, so the two never try the same VM at once.
 func (d *Driver) startHeldRetrier() {
 	every := heldRetryEvery
 	if every <= 0 {
@@ -239,7 +291,7 @@ func (d *Driver) heldTriesLeft() bool {
 	d.held.mu.Lock()
 	defer d.held.mu.Unlock()
 	for _, h := range d.held.m {
-		if h.tries < nitroParkedHeldTries {
+		if h.sandbox || h.tries < nitroParkedHeldTries {
 			return true
 		}
 	}
