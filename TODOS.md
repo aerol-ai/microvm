@@ -1264,7 +1264,11 @@ the skip.
      orphan sweep have no row to bring one. Worse, when
      `AdoptRunningVMs` cannot kill such a VM ("leftover VM not killed"),
      a later create under the same ID gets the same slot back, because
-     `Allocate` is idempotent per ID: two VMs on one address.
+     `Allocate` is idempotent per ID: two VMs on one address. In privilege
+     mode split, a VM's jail or empty group the root helper could not
+     remove after a confirmed kill is also left (the helper logs "host
+     stopped, but its jail was not removed" and still lists it in
+     `ListHosts`), and nothing sweeps it.
 - **Why:** follow-ups left out of the held-VM fix on purpose: its brief kept
   the warm path unchanged, and 2 needs a new boot step. Found by reading
   the code, not seen live.
@@ -1273,7 +1277,14 @@ the skip.
   slot on `context.WithoutCancel(ctx)`. 2: at boot, after
   `AdoptRunningVMs`, free TAP slots whose owner has no sandbox row and no
   adopted VM; keep (and hold, blocked) any slot whose VM it could not kill,
-  so no create under that ID gets it.
+  so no create under that ID gets it. Before it frees a slot, the sweep
+  must clear the rules on its address, the block-all above all: a held
+  VM's hold block (and a parked VM's park block) lives in nftables and
+  outlives sandboxd, so a slot freed with it gives the next sandbox an
+  address with no network (as `SweepNitroParked` does with
+  `clearParkedAddress`). In split mode, also stop the helper hosts
+  `ListHosts` reports that no VM record or sandbox owns, which removes
+  their leftover jails and groups.
 - **Where to start:** `tryAcquireWarm` in
   `internal/runtime/firecracker/warmacquire.go`; `SnapshotTemplate` in
   `internal/runtime/firecracker/snapshot.go`; `AdoptRunningVMs` in

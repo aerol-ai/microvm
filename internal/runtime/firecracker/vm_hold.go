@@ -32,12 +32,15 @@ import (
 //     handed the same slot. Inspect answers errVMStuck, so reconcile keeps
 //     the sandbox's row (and, after its usual streak, marks it error)
 //     instead of reaping it.
+//     A lift of a block on that address (a policy change, a quota's end)
+//     is refused with errVMStuck (heldAddressError).
 //   - The driver's retrier owns it until it is gone (startHeldRetrier):
-//     the parked pool's backoff (5 s, doubling, up to a minute) and no last
-//     try, as nothing else would ever free a sandbox's slot. Three of the
-//     callers that hold a VM have no row to bring a Destroy back: a failed
-//     create, the cluster's local cleanup of a moved sandbox and the orphan
-//     sweep. A Destroy of the ID tries at once too.
+//     the parked pool's backoff (5 s, doubling, up to a minute), then 5
+//     minutes apart once past the parked pool's 12 tries (heldLateBackoff),
+//     and no last try, as nothing else would ever free a sandbox's slot.
+//     Three of the callers that hold a VM have no row to bring a Destroy
+//     back: a failed create, the cluster's local cleanup of a moved
+//     sandbox and the orphan sweep. A Destroy of the ID tries at once too.
 //   - Once a kill works, everything goes back as a Destroy gives it back
 //     (freeSandboxSlot): the rules and the hold block, the TAP device, the
 //     address's observer, then the slot.
@@ -103,7 +106,15 @@ func (d *Driver) holdSandboxVM(h *heldVM, guestIP, source string, err error) {
 	h.sandbox, h.source, h.tapOwner = true, source, h.id
 	d.logger.Error(source+": a microVM did not stop; its TAP slot, the rules on its address and its run dir stay in place, and its address is blocked, while sandboxd tries again",
 		"sandbox_id", h.id, "guest_ip", guestIP, "error", err)
-	if guestIP != "" {
+	if guestIP == "" {
+		// Neither the pool nor the sandbox named it (a pool read that
+		// failed, a row with no address): there is nothing to block.
+		d.logger.Error(source+": a microVM that did not stop has no known address, so its address could not be blocked; it keeps the egress its sandbox had",
+			"sandbox_id", h.id)
+	} else {
+		// Lifts of a block there are refused from now on, this one's failure
+		// included (heldAddressError): the sandbox's own block may be on.
+		h.blocked = guestIP
 		r, bErr := d.rules("hold block")
 		if bErr == nil {
 			bErr = r.BlockAllEgress(guestIP)
@@ -156,6 +167,7 @@ func (d *Driver) retryHeldForDestroy(ctx context.Context, sandbox *models.Sandbo
 	if h == nil || !h.sandbox {
 		return nil
 	}
+	heldTryWaiting(h)
 	if err := h.take(ctx); err != nil {
 		return fmt.Errorf("firecracker runtime: destroy %s: %w: another try to end it is still running: %w", sandbox.ID, errVMStuck, err)
 	}
@@ -188,6 +200,26 @@ func (d *Driver) heldSandboxError(sandboxID string) error {
 		return nil
 	}
 	return fmt.Errorf("firecracker runtime: inspect %s: %w", sandboxID, errVMStuck)
+}
+
+// heldAddressError refuses a lift of a block on a held VM's address: a
+// network policy change (its swap block lifts at the end) or new network
+// limits after a quota would open the address of a VM that may still run.
+// nil for any other address. The service sees errVMStuck: retry once the VM
+// is gone. Only the hold's own clear (clearGuestRules, once the VM is down)
+// takes the block off.
+func (d *Driver) heldAddressError(ip string) error {
+	if ip == "" {
+		return nil
+	}
+	d.held.mu.Lock()
+	defer d.held.mu.Unlock()
+	for _, h := range d.held.m {
+		if h.blocked == ip {
+			return fmt.Errorf("firecracker runtime: address %s of sandbox %s: %w", ip, h.id, errVMStuck)
+		}
+	}
+	return nil
 }
 
 // freeSandboxSlot gives back a sandbox's TAP slot once its VM is down: the

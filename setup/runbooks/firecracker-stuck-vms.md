@@ -16,9 +16,11 @@ either.
 **What sandboxd does on its own:**
 
 - It blocks all traffic out of the microVM's address, whatever egress rules
-  the sandbox had.
+  the sandbox had. A network policy or limits change on that sandbox cannot
+  lift the block meanwhile: it answers 503.
 - It tries the kill again, first after 5 seconds, then waiting twice as long
-  each time, up to once a minute. There is no last try.
+  each time, up to once a minute. After 12 tries (about nine minutes) it
+  waits 5 minutes between tries. There is no last try.
 - Once the microVM is gone, it frees the slot, the address and the rules,
   and the count drops.
 - Until then, a delete, create or start of that sandbox ID answers 503
@@ -35,11 +37,17 @@ either.
    disk or an NFS mount that does not answer). A SIGKILL takes effect only
    once that wait ends.
 3. In privilege mode split, check that the root helper runs and answers:
-   sandboxd ends a microVM through it.
+   sandboxd ends a microVM through it. The helper counts a stop as done once
+   the microVM's processes are gone, even if it could not remove its jail
+   or its group. It then logs `root helper: host stopped, but its jail was
+   not removed; left for a later stop or a sweep` (or `its group`), with
+   the VM's `id`: that is a leftover folder or empty group, not a stuck VM.
+   Remove it by hand if it stays (see `TODOS.md`).
 
 **Fix:** clear what the process waits on (the storage, or restart the root
-helper). sandboxd's next try then ends the microVM and frees everything,
-within a minute.
+helper). sandboxd's next try then ends the microVM and frees everything:
+within a minute during the first nine minutes, within 5 minutes after that.
+A delete of the sandbox tries at once.
 
 **Last resort:** restart sandboxd. It stops a leftover microVM as it starts.
 The slot then stays taken until that sandbox ID is deleted again, so delete
