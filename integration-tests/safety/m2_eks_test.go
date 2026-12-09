@@ -156,7 +156,7 @@ func TestM2EKSDryRunAllPrintsEveryCallAndMakesNone(t *testing.T) {
 		"PLAN m2 run m2t-1: phases kvm,nitro,confidential, scope all; steps up build base kvm-nodes kvm-install kvm-verify kvm-n1 kvm-features kvm-cluster kvm-off nitro-nodes nitro-install nitro-verify nitro-n1 nitro-features nitro-cluster nitro-off kms-up conf-install conf-verify conf-proof conf-off kms-down final down",
 		"TOTAL 361 min", "worst $11.83", "stop $10.00", "ceiling $12.00",
 		// up says it applies once more on a network error (cluster_up).
-		"dry-run: (cluster.sh up runs terraform apply once more, 30s later, if it fails with a network error",
+		"dry-run: (cluster.sh up runs terraform apply once more, 30s later, if an AWS request got no answer for a network error",
 		"cluster.sh up m2t-1 --karpenter --workers 0 --system 2 --system-type m7i.xlarge --type m8i.xlarge --zones 2 --ttl 9h --ebs-csi --network-policy --ecr aerolvm\\,aerolvm-runtime\\,aerolvm-operator --teardown",
 		// The pools: nested virtualization, then Nitro Enclaves with the pool.
 		"cpuOptions: { nestedVirtualization: enabled }", "enclaveOptions: { enabled: true }", "pool='6G@0'",

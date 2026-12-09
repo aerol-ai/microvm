@@ -53,7 +53,7 @@ x() {
 # not come again (cluster.sh tf_apply; TestKitsSayTheApplyRetry keeps the
 # two in step).
 cluster_up() {
-  [[ "$dry" != 1 ]] || echo "dry-run: (cluster.sh up runs terraform apply once more, 30s later, if it fails with a network error: no such host, i/o timeout, connection reset, TLS handshake timeout)" >&2
+  [[ "$dry" != 1 ]] || echo "dry-run: (cluster.sh up runs terraform apply once more, ${CLUSTER_APPLY_RETRY_WAIT:-30}s later, if an AWS request got no answer for a network error: no such host, i/o timeout, connection reset, TLS handshake timeout)" >&2
   x "$K8S/cluster.sh" up "$@"
 }
 k() { x kubectl --kubeconfig "$sd/kubeconfig" "$@"; }

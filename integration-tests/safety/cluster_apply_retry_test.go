@@ -1,24 +1,28 @@
 package safety
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
-// cluster.sh up runs terraform apply once more when it fails with a
-// network error that may not come again. Run m2e-1209a lost its whole run
-// at the first step: the CloudWatch Logs log group's create failed with
-// "dial tcp: lookup logs.us-east-1.amazonaws.com: no such host", one bad
-// DNS lookup on the laptop, and the kit tore everything down. Terraform
-// keeps its state, so the second apply makes only what the first did not.
-// Any other failure stops up at once, as before. These run the real
-// cluster.sh up against runClusterUp's stubs, with a terraform whose apply
-// fails as each case says.
+// cluster.sh up runs terraform apply once more when an AWS request got no
+// answer for a network error that may not come again. Run m2e-1209a lost
+// its whole run at the first step: the CloudWatch Logs log group's create
+// failed with "dial tcp: lookup logs.us-east-1.amazonaws.com: no such
+// host", one bad DNS lookup on the laptop, and the kit tore everything
+// down. Terraform keeps its state, so the second apply makes only what the
+// first did not. Any other failure, a second one, a tainted resource in
+// the state, or Ctrl-C stops up, as before. These run the real cluster.sh
+// up against runClusterUp's stubs, with a terraform whose apply fails as
+// each case says.
 
 // applyFails is a stub terraform apply body: its first `first` applies
 // print errs on stderr and fail; the rest succeed.
@@ -29,6 +33,13 @@ if [ "$n" -le ` + strconv.Itoa(first) + ` ]; then printf '%s\n' '` + errs + `' >
 
 // applies counts the terraform applies a run made.
 func applies(r apiProbeResult) int { return strings.Count(r.log, " apply -input=false") }
+
+// sdkNoAnswer is how the AWS provider reports a request that got no
+// answer: the SDK's StatusCode 0 and "request send failed", then the
+// network's own error.
+func sdkNoAnswer(what, netErr string) string {
+	return `Error: ` + what + `: https response error StatusCode: 0, RequestID: , request send failed, Post "https://eks.us-east-1.amazonaws.com/": ` + netErr
+}
 
 const (
 	// The error of run m2e-1209a, as Terraform prints such a failure.
@@ -49,9 +60,9 @@ func TestClusterUpRetriesATransientApplyFailureOnce(t *testing.T) {
 		name, errs string
 	}{
 		{"no such host (run m2e-1209a)", m2e1209a},
-		{"an i/o timeout", `Error: reading EC2 VPC: dial tcp 3.5.0.1:443: i/o timeout`},
-		{"a connection reset", `Error: creating IAM Role: read tcp 10.0.0.2:51234->52.94.225.1:443: read: connection reset by peer`},
-		{"a TLS handshake timeout", `Error: creating EKS Node Group: Post "https://eks.us-east-1.amazonaws.com/": net/http: TLS handshake timeout`},
+		{"an i/o timeout", sdkNoAnswer("reading EC2 VPC", "dial tcp 3.5.0.1:443: i/o timeout")},
+		{"a connection reset", sdkNoAnswer("creating IAM Role", "read tcp 10.0.0.2:51234->52.94.225.1:443: read: connection reset by peer")},
+		{"a TLS handshake timeout", sdkNoAnswer("creating EKS Node Group", "net/http: TLS handshake timeout")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := applyWorld()
@@ -78,6 +89,10 @@ func TestClusterUpRetriesATransientApplyFailureOnce(t *testing.T) {
 			if len(lines) != 2 || lines[0] != lines[1] || !strings.Contains(lines[0], "-state=") || !strings.Contains(lines[0], "-var-file=") {
 				t.Errorf("the second apply is not the first one again: %q", lines)
 			}
+			// The errors were kept in the run's own folder, and are gone.
+			if left, _ := filepath.Glob(filepath.Join(filepath.Dir(r.tfvarsPath), ".apply-errors.*")); len(left) != 0 {
+				t.Errorf("error files left behind: %v", left)
+			}
 		})
 	}
 	// The wait is the one set, and said.
@@ -90,6 +105,10 @@ func TestClusterUpRetriesATransientApplyFailureOnce(t *testing.T) {
 }
 
 func TestClusterUpStopsOnARealApplyFailure(t *testing.T) {
+	// A tainted resource in the state: made, then failed its wait.
+	tainted := `s=$(echo "$*" | sed -n 's/.*-state=\([^ ]*\).*/\1/p')
+printf '%s\n' '{"version":4,"resources":[{"type":"aws_eks_cluster","name":"this","instances":[{"status":"tainted"}]}]}' > "$s"
+`
 	for _, tc := range []struct {
 		name    string
 		apply   string
@@ -100,8 +119,14 @@ func TestClusterUpStopsOnARealApplyFailure(t *testing.T) {
 		{"a network error twice stops after the second", applyFails(2, m2e1209a), 2,
 			"up: terraform apply failed again (no such host) after one more try; stopping"},
 		{"a real error after a network error stops", `n=$(( $(cat "$STUB_DIR/applies" 2>/dev/null || echo 0) + 1 )); echo $n > "$STUB_DIR/applies"
-[ "$n" = 1 ] && { echo 'dial tcp: lookup sts.us-east-1.amazonaws.com: no such host' >&2; exit 1; }
+[ "$n" = 1 ] && { echo '` + m2e1209a + `' >&2; exit 1; }
 echo '` + accessDenied + `' >&2; exit 1`, 2, "AccessDeniedException"},
+		// The phrase alone is not enough: no AWS request went unanswered
+		// (a provider download, say), so it is not retried.
+		{"a network error with no unanswered AWS request", applyFails(1, `Error: Failed to install provider: could not query provider registry: dial tcp: lookup registry.terraform.io: no such host`), 1,
+			"lookup registry.terraform.io: no such host"},
+		{"a network error with a tainted resource", tainted + applyFails(1, m2e1209a), 1,
+			"up: terraform apply failed with a network error (no such host), but its state holds 1 tainted resource(s), which a second apply would delete and make again; stopping"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := applyWorld()
@@ -115,7 +140,7 @@ echo '` + accessDenied + `' >&2; exit 1`, 2, "AccessDeniedException"},
 				t.Errorf("up went on after a failed apply:\n%s", r.log)
 			}
 			if tc.applies == 1 && strings.Contains(r.out, "applies once more") {
-				t.Errorf("a real error was retried:\n%s", r.out)
+				t.Errorf("an apply that must stop was retried:\n%s", r.out)
 			}
 		})
 	}
@@ -128,10 +153,60 @@ echo '` + accessDenied + `' >&2; exit 1`, 2, "AccessDeniedException"},
 	}
 }
 
+// Ctrl-C during an apply reaches the whole terminal group: Terraform stops
+// in its own time and saves its state, and up stops after it, without a
+// second apply, even when the error Terraform prints names a network
+// error. Here a stub terraform that, on SIGINT, prints such an error and
+// exits 1 after it saved its state (the m2e-1209a error, as an apply cut
+// short can print one).
+func TestClusterUpStopsAfterCtrlCInAnApply(t *testing.T) {
+	p := applyWorld()
+	p.apply = `n=$(( $(cat "$STUB_DIR/applies" 2>/dev/null || echo 0) + 1 )); echo $n > "$STUB_DIR/applies"
+cat > "$STUB_DIR/interrupt-errs" <<'ERRS'
+` + m2e1209a + `
+ERRS
+sleep 20 >/dev/null 2>&1 &
+sp=$!
+trap 'kill $sp 2>/dev/null; sleep 1; echo "Interrupt received. Gracefully shutting down..." >&2; cat "$STUB_DIR/interrupt-errs" >&2; echo saved > "$STUB_DIR/saved"; exit 1' INT
+: > "$STUB_DIR/applying"
+wait`
+	p.start = func(t *testing.T, cmd *exec.Cmd, world string) {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			if _, err := os.Stat(filepath.Join(world, "applying")); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the apply never started")
+			}
+		}
+		// As a terminal does: the whole process group.
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGINT); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := runClusterUp(t, p)
+	if r.code == 0 || applies(r) != 1 || strings.Contains(r.out, "applies once more") ||
+		!strings.Contains(r.out, "up: stopped by Ctrl-C during terraform apply; it is not applied again") {
+		t.Fatalf("exit %d, %d applies, want a stop after the one apply\n%s\n%s", r.code, applies(r), r.out, r.log)
+	}
+	// Terraform ended in its own time (its state saved), and its errors
+	// were shown.
+	if _, err := os.Stat(filepath.Join(r.world, "saved")); err != nil || !strings.Contains(r.out, "Interrupt received") {
+		t.Errorf("terraform did not end on its own, or its errors were not shown:\n%s", r.out)
+	}
+	if strings.Contains(r.log, "eks update-kubeconfig") {
+		t.Errorf("up went on after Ctrl-C:\n%s", r.log)
+	}
+}
+
 // The kits (M1, M2 on EKS, M4) bring their cluster up through m1-lib.sh's
 // cluster_up, whose dry run says what up does on a network error: the
-// errors and the wait it names are cluster.sh's own. The dry run makes no
-// call.
+// errors and the wait it names are cluster.sh's own, and the wait is the
+// one CLUSTER_APPLY_RETRY_WAIT sets. The dry run makes no call.
 func TestKitsSayTheApplyRetry(t *testing.T) {
 	cluster := readRepoFile(t, "integration-tests", "k8s", "cluster.sh")
 	lib := readRepoFile(t, "integration-tests", "k8s", "m1", "m1-lib.sh")
@@ -140,8 +215,8 @@ func TestKitsSayTheApplyRetry(t *testing.T) {
 	if pat == nil || wait == nil {
 		t.Fatal("cluster.sh has no TF_TRANSIENT or apply_retry_wait")
 	}
-	note := regexp.MustCompile(`echo "(dry-run: \(cluster\.sh up runs terraform apply once more, (\d+)s later, if it fails with a network error: ([^)]+)\))"`).FindStringSubmatch(lib)
-	if note == nil || note[2] != wait[1] || note[3] != strings.ReplaceAll(pat[1], "|", ", ") {
+	note := regexp.MustCompile(`echo "dry-run: \(cluster\.sh up runs terraform apply once more, \$\{CLUSTER_APPLY_RETRY_WAIT:-(\d+)\}s later, if an AWS request got no answer for a network error: ([^)]+)\)"`).FindStringSubmatch(lib)
+	if note == nil || note[1] != wait[1] || note[2] != strings.ReplaceAll(pat[1], "|", ", ") {
 		t.Fatalf("m1-lib.sh's dry-run note %q does not say cluster.sh's rule (%ss, %s)", note, wait[1], pat[1])
 	}
 	for _, kit := range [][]string{{"m1", "m1-eks.sh"}, {"m2-eks", "m2-eks.sh"}, {"m4", "m4-eks.sh"}} {
@@ -159,20 +234,35 @@ func TestKitsSayTheApplyRetry(t *testing.T) {
 	}
 	script := "dry=1; sd=" + strconv.Quote(t.TempDir()) + "; K8S=" + strconv.Quote(bin) + "\nsource " + strconv.Quote(k8sFile(t, "m1", "m1-lib.sh")) +
 		"\ncluster_up m1t-1 --zones 2 --teardown\n"
-	out, err := exec.Command(bash4(t), "-c", script).CombinedOutput()
-	if err != nil {
-		t.Fatalf("%v\n%s", err, out)
+	run := func(env ...string) string {
+		t.Helper()
+		cmd := exec.Command(bash4(t), "-c", script)
+		cmd.Env = append(os.Environ(), env...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return string(out)
 	}
-	want := note[1] + "\ndry-run: " + filepath.Join(bin, "cluster.sh") + " up m1t-1 --zones 2 --teardown\n"
-	if string(out) != want {
-		t.Fatalf("dry run:\n%s\nwant:\n%s", out, want)
+	line := func(wait string) string {
+		return "dry-run: (cluster.sh up runs terraform apply once more, " + wait + "s later, if an AWS request got no answer for a network error: " + note[2] + ")\n" +
+			"dry-run: " + filepath.Join(bin, "cluster.sh") + " up m1t-1 --zones 2 --teardown\n"
+	}
+	if out := run("CLUSTER_APPLY_RETRY_WAIT="); out != line(wait[1]) {
+		t.Fatalf("dry run:\n%s\nwant:\n%s", out, line(wait[1]))
+	}
+	if out := run("CLUSTER_APPLY_RETRY_WAIT=7"); out != line("7") {
+		t.Fatalf("dry run with a 7 s wait:\n%s\nwant:\n%s", out, line("7"))
 	}
 	if b, _ := os.ReadFile(calls); len(b) != 0 {
 		t.Fatalf("a dry run called cluster.sh: %s", b)
 	}
 	// And for real, it calls cluster.sh up with the flags as given.
-	out, err = exec.Command(bash4(t), "-c", strings.Replace(script, "dry=1", "dry=0", 1)).CombinedOutput()
+	cmd := exec.Command(bash4(t), "-c", strings.Replace(script, "dry=1", "dry=0", 1))
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := cmd.Run()
 	if b, _ := os.ReadFile(calls); err != nil || string(b) != "cluster.sh up m1t-1 --zones 2 --teardown\n" {
-		t.Fatalf("not a dry run: %v %q\n%s", err, b, out)
+		t.Fatalf("not a dry run: %v %q\n%s", err, b, out.String())
 	}
 }

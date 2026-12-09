@@ -1,6 +1,7 @@
 package safety
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +36,9 @@ type apiProbe struct {
 	helm  string
 	apply string
 	env   []string
+	// start, when set, starts cmd itself (the run then waits for it):
+	// a case that signals the run while it is under way.
+	start func(t *testing.T, cmd *exec.Cmd, world string)
 	// args adds to `cluster.sh up bank-1 --karpenter --workers 0`; base,
 	// when set, takes the place of `--karpenter --workers 0`.
 	args, base []string
@@ -45,8 +49,9 @@ type apiProbeResult struct {
 	out, log string
 	// world is the stubs' folder (STUB_DIR), for what they recorded.
 	world string
-	// tfvars is the run.tfvars.json up wrote ("" if it wrote none).
-	tfvars string
+	// tfvars is the run.tfvars.json up wrote ("" if it wrote none), and
+	// tfvarsPath where it is (in the run's state folder).
+	tfvars, tfvarsPath string
 }
 
 func runClusterUp(t *testing.T, p apiProbe) apiProbeResult {
@@ -144,9 +149,17 @@ echo "helm $*" >> "$STUB_LOG"` + "\n" + p.helm,
 		"STUB_LOG="+log, "STUB_DIR="+world, "STUB_IP="+p.ip, "STUB_IP_LATER="+p.later, "STUB_CIDR="+p.cidr,
 		"CLUSTER_API_WAIT="+p.wait, "CLUSTER_API_ROUND="+p.round, "HELM=helm", "TF_VAR_region=")
 	cmd.Env = append(cmd.Env, p.env...)
-	out, _ := cmd.CombinedOutput()
-	tfvars, _ := os.ReadFile(filepath.Join(root, "k8s", ".state", "bank-1", "run.tfvars.json"))
-	return apiProbeResult{code: cmd.ProcessState.ExitCode(), out: string(out), log: readLog(t, log), world: world, tfvars: string(tfvars)}
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if p.start != nil {
+		p.start(t, cmd, world)
+		_ = cmd.Wait()
+	} else {
+		_ = cmd.Run()
+	}
+	tfvarsPath := filepath.Join(root, "k8s", ".state", "bank-1", "run.tfvars.json")
+	tfvars, _ := os.ReadFile(tfvarsPath)
+	return apiProbeResult{code: cmd.ProcessState.ExitCode(), out: out.String(), log: readLog(t, log), world: world, tfvars: string(tfvars), tfvarsPath: tfvarsPath}
 }
 
 // helmInstalled reports whether up went on to the Karpenter install, and

@@ -42,11 +42,13 @@
 # CLUSTER_API_ROUND (15, at least 1). It fails at once when the API no
 # longer allows this machine's address.
 #
-# A terraform apply that fails with a network error that may not come again
-# (tf_apply: no such host, i/o timeout, connection reset, TLS handshake
-# timeout) runs once more, CLUSTER_APPLY_RETRY_WAIT seconds (30) later, and
-# says so. Terraform keeps its state, so the second apply makes only what
-# the first did not. Any other failure, or a second one, stops up as before.
+# A terraform apply that fails because an AWS request got no answer, for a
+# network error that may not come again (tf_apply: no such host, i/o
+# timeout, connection reset, TLS handshake timeout), runs once more,
+# CLUSTER_APPLY_RETRY_WAIT seconds (30) later, and says so. Terraform keeps
+# its state, so the second apply makes only what the first did not. Any
+# other failure, a second one, a state with a tainted resource, or Ctrl-C
+# stops up as before.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -234,37 +236,83 @@ tf() {
   TF_DATA_DIR="$sd/.terraform" terraform -chdir="$TF_DIR" "$@"
 }
 
-# The errors of a terraform apply that a second try may not meet: this
-# machine's network failed, not AWS's answer. Run m2e-1209a lost its whole
-# run to one: its first apply's CloudWatch Logs log group failed with
-# "dial tcp: lookup logs.us-east-1.amazonaws.com: no such host", and the
-# kit tore everything down.
+# The errors of a terraform apply that a second try may not meet: the AWS
+# SDK sent a request and got no answer at all (TF_NO_ANSWER), for one of
+# TF_TRANSIENT's reasons. This machine's network failed; AWS refused
+# nothing. Run m2e-1209a lost its whole run to one: its first apply's
+# CloudWatch Logs log group failed with "StatusCode: 0, ..., request send
+# failed, ...: dial tcp: lookup logs.us-east-1.amazonaws.com: no such
+# host", and the kit tore everything down.
+TF_NO_ANSWER='request send failed|StatusCode: 0'
 TF_TRANSIENT='no such host|i/o timeout|connection reset|TLS handshake timeout'
 apply_retry_wait="${CLUSTER_APPLY_RETRY_WAIT:-30}"
 
+# tf_transient <errors file>: the TF_TRANSIENT phrase a failed apply's
+# errors name, when they also carry a TF_NO_ANSWER mark; else nothing.
+tf_transient() {
+  local hit
+  grep -qE "$TF_NO_ANSWER" "$1" || return 0
+  hit="$(grep -oE "$TF_TRANSIENT" "$1" || true)"
+  echo "${hit%%$'\n'*}"
+}
+
+# tf_tainted <state file>: how many resources the state holds tainted: made,
+# then failed while Terraform waited for them. A second apply would delete
+# and make each again (an EKS cluster: a quarter of an hour, and its
+# addresses change), so up does not retry over one. "?" when the state
+# cannot be read: then up does not retry either.
+tf_tainted() {
+  [[ -s "$1" ]] || { echo 0; return 0; }
+  jq '[.resources[]?.instances[]? | select(.status == "tainted")] | length' "$1" 2>/dev/null || echo "?"
+}
+
 # tf_apply <name> <apply args>: tf apply, run once more, apply_retry_wait
-# seconds later, when it failed with a TF_TRANSIENT error. Terraform keeps
-# its state, so the second apply makes only what the first did not; an
-# error a resource meets again stops it, as any failure did before. Its
-# errors still reach stderr as they come; a copy is read for the match.
+# seconds later, when it failed with a transient network error
+# (tf_transient) and left nothing tainted. Terraform keeps its state, so
+# the second apply makes only what the first did not; an error a resource
+# meets again stops it, as any failure did before.
+#
+# Its stderr goes to a file under the run's state folder, shown when the
+# apply ends (Terraform prints its errors at the end), never through a
+# pipe: Ctrl-C would end the pipe's reader too, and Terraform's next write
+# would then end it (SIGPIPE), perhaps before it saved its state. Ctrl-C
+# reaches Terraform, which stops in its own time and saves its state; the
+# INT trap keeps up here until then, and up stops: it never applies again
+# after Ctrl-C.
 tf_apply() {
   local name="$1"; shift
-  local errs try rc hit
-  errs="$(mktemp "${TMPDIR:-/tmp}/cluster-apply.XXXXXX")"
+  local sd errs try rc hit tainted stopped=0
+  sd="$(state_dir "$name")"
+  mkdir -p "$sd"
+  errs="$(mktemp "$sd/.apply-errors.XXXXXX")"
+  trap 'stopped=1' INT
   for try in 1 2; do
     rc=0
-    { tf "$name" apply "$@" 2>&1 1>&3 3>&- | tee "$errs" >&2; } 3>&1 || rc=$?
-    (( rc != 0 )) || { rm -f "$errs"; return 0; }
-    hit="$(grep -oE "$TF_TRANSIENT" "$errs" | head -1 || true)"
-    if (( try == 1 )) && [[ -n "$hit" ]]; then
+    tf "$name" apply "$@" 2>"$errs" || rc=$?
+    cat "$errs" >&2
+    (( ! stopped )) || break
+    if (( rc == 0 )); then trap - INT; rm -f "$errs"; return 0; fi
+    hit="$(tf_transient "$errs")"
+    tainted="$(tf_tainted "$sd/terraform.tfstate")"
+    if (( try == 1 )) && [[ -n "$hit" && "$tainted" == 0 ]]; then
       echo "up: terraform apply failed with a network error that may not come again ($hit); Terraform keeps its state, so it applies once more in ${apply_retry_wait}s" >&2
-      sleep "$apply_retry_wait"
+      sleep "$apply_retry_wait" || true
+      (( ! stopped )) || break
       continue
     fi
-    [[ -z "$hit" ]] || echo "up: terraform apply failed again ($hit) after one more try; stopping" >&2
+    if [[ -n "$hit" && "$tainted" != 0 ]]; then
+      echo "up: terraform apply failed with a network error ($hit), but its state holds $tainted tainted resource(s), which a second apply would delete and make again; stopping" >&2
+    elif [[ -n "$hit" ]]; then
+      echo "up: terraform apply failed again ($hit) after one more try; stopping" >&2
+    fi
+    trap - INT
     rm -f "$errs"
     return "$rc"
   done
+  trap - INT
+  rm -f "$errs"
+  echo "up: stopped by Ctrl-C during terraform apply; it is not applied again" >&2
+  return 130
 }
 
 cmd_up() {
