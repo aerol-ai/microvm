@@ -47,6 +47,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/config"
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/internal/runtime/allowedports"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	dockerpkg "github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
@@ -153,6 +154,12 @@ type Driver struct {
 	// schedules it out of band; tests replace it to assert the request
 	// path no longer waits for the probe tail.
 	toolboxTCPProbe toolboxTCPProbeFunc
+	// allowed is the port list each guest's agent holds, so a push that
+	// changes nothing is skipped (allowed_ports.go). toolboxAddr is where
+	// a guest's agent answers; nil is GuestIP:guestToolboxPort, and tests
+	// point it at a fake toolboxd.
+	allowed     allowedports.Known
+	toolboxAddr func(guestIP string) string
 
 	mu       sync.Mutex
 	clients  map[string]VMMClient // sandbox-id -> API client
@@ -602,7 +609,18 @@ func methodNotImplemented(method string) error {
 // and adds one more round trip, start_command (the fc_command stage), and
 // for a template's writable root one more, root_overlay; a request without
 // one adds nothing (guest_command.go).
+// Every successful create records that its agent holds no port list
+// (allowed_ports.go): one map write under its own lock, no I/O.
 func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sandboxID, toolboxToken string, binds []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
+	state, err := d.create(ctx, req, sandboxID, toolboxToken, binds)
+	if err == nil && state != nil {
+		d.allowed.Fresh(state.ContainerIP, toolboxToken)
+	}
+	return state, err
+}
+
+// create is Create's work, on every boot path.
+func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sandboxID, toolboxToken string, binds []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
 	// All seams are required for a real Create. Distinct error messages
 	// per missing seam so the operator can localize the wiring bug from
 	// a log line.
@@ -1945,7 +1963,13 @@ func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandbox
 	if state, err := d.startChecks(ctx, sandboxID); err != nil || state != nil {
 		return state, err
 	}
-	return d.startNitro(ctx, sandboxID, toolboxToken, loadEnv)
+	state, err := d.startNitro(ctx, sandboxID, toolboxToken, loadEnv)
+	if err == nil && state != nil {
+		// A Nitro start boots the guest afresh: whatever list its agent
+		// held before the stop is gone (allowed_ports.go).
+		d.allowed.Fresh(state.ContainerIP, toolboxToken)
+	}
+	return state, err
 }
 
 // Stop captures a full per-sandbox snapshot, persists the root/overlay disk
@@ -1989,6 +2013,9 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 		return nil
 	}
 	sandboxID := sandbox.ID
+	// The agent goes with the VM; the slot's own address is forgotten
+	// below, once it is looked up.
+	d.allowed.Forget(sandbox.ContainerIP)
 	// Before Shutdown, so a slow Shutdown can't leave the sampler reading
 	// a dying pid for one extra tick.
 	handle, hasHandle := d.unregister(sandboxID)
@@ -2061,6 +2088,9 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 		// keep its row for the retry.
 		if slot != nil && vmDown {
 			sbruntime.NotifyReleasingAddress(ctx, slot.GuestIP)
+		}
+		if slot != nil {
+			d.allowed.Forget(slot.GuestIP)
 		}
 		if err := d.pool.Release(ctx, sandboxID); err != nil {
 			d.logger.Warn("firecracker destroy: pool release failed",
@@ -2389,14 +2419,6 @@ func kernelConfigEnablesVMGenID(data []byte) bool {
 // ErrRuntimeNotImplemented makes the misuse observable.
 func (d *Driver) RemoveImage(_ context.Context, _ string) error {
 	return methodNotImplemented("RemoveImage")
-}
-
-// PushAllowedPorts forwards the toolbox allowlist update. On the
-// Firecracker path the toolbox channel is vsock, not the TAP-side TCP that
-// Docker uses, so the call path differs from the Docker driver's HTTP
-// dial against the container IP.
-func (d *Driver) PushAllowedPorts(_ context.Context, _, _ string, _ []int) error {
-	return methodNotImplemented("PushAllowedPorts")
 }
 
 // chrootFilePath returns the path to hand to the firecracker API for a host

@@ -57,6 +57,13 @@ type sandboxSnapshotManifest struct {
 	// in manifests written before it, and when the stop could not read
 	// it: Start then leaves the MAC to the kernel, as before.
 	HostMAC string `json:"host_mac,omitempty"`
+	// AllowedPorts is the port list the saved agent holds (toolboxd's
+	// allow list, which the saved memory keeps), when the driver knew it at
+	// Stop. Start restores the memory, so it knows the list again and does
+	// not push the same one back (allowed_ports.go). Absent (nil): unknown,
+	// as in manifests written before it, and the first push after the start
+	// is sent. A pointer, so an empty list is told from none.
+	AllowedPorts *[]int `json:"allowed_ports,omitempty"`
 	// GuestMeasure is what a confidential Nitro VM measured into PCR16-19
 	// (nitro_guest.go), with the disk key KMS wrapped at its first boot
 	// (ciphertext only): its Start measures the same and asks KMS to
@@ -228,7 +235,13 @@ func (d *Driver) stopToSandboxSnapshot(ctx context.Context, sandboxID string) er
 		d.logger.Warn("firecracker stop: read the TAP's MAC failed; the next start leaves its MAC to the kernel",
 			"sandbox_id", sandboxID, "tap", slot.TapName, "error", macErr)
 	}
-	if err := d.writeSandboxSnapshot(ctx, sandboxID, handle, client, guestCID, flush, hostMAC); err != nil {
+	// The port list the agent holds goes into the manifest with the memory
+	// that holds it, so Start knows it again (allowed_ports.go).
+	var allowed *[]int
+	if held, known := d.allowed.Held(slot.GuestIP); known {
+		allowed = &held
+	}
+	if err := d.writeSandboxSnapshot(ctx, sandboxID, handle, client, guestCID, flush, hostMAC, allowed); err != nil {
 		return err
 	}
 	if err := handle.Shutdown(ctx, 3*time.Second); err != nil {
@@ -241,6 +254,7 @@ func (d *Driver) stopToSandboxSnapshot(ctx context.Context, sandboxID string) er
 	vmmStopped = true
 
 	d.unregister(sandboxID)
+	d.allowed.Forget(slot.GuestIP)
 
 	if err := d.tapHost.Remove(ctx, slot.TapName); err != nil {
 		d.logger.Warn("firecracker stop: tap remove failed",
@@ -301,7 +315,7 @@ func isUnknownOp(err error) bool {
 	return errors.As(err, &rejected) && strings.Contains(rejected.msg, "unknown op")
 }
 
-func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, handle VMMHandle, client VMMClient, guestCID uint32, flush guestFlush, hostMAC string) error {
+func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, handle VMMHandle, client VMMClient, guestCID uint32, flush guestFlush, hostMAC string, allowed *[]int) error {
 	return d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(tmpDir string) (sandboxSnapshotManifest, []string, error) {
 		tmpMem := filepath.Join(tmpDir, sandboxSnapshotMemoryFileName)
 		tmpState := filepath.Join(tmpDir, sandboxSnapshotStateFileName)
@@ -325,6 +339,7 @@ func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, han
 			GuestFlush:       flush,
 			NestedVirt:       d.vmNestedVirt(sandboxID),
 			HostMAC:          hostMAC,
+			AllowedPorts:     allowed,
 		}, []string{tmpMem, tmpState}, nil
 	})
 }
@@ -653,6 +668,14 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 
 	d.register(sandboxID, client, handle, manifest.VsockCID, true, manifest.NestedVirt)
 	d.noteKeptNestedVirt(sandboxID, manifest.NestedVirt)
+	// The restored agent holds the list its memory was saved with, on this
+	// slot's address (a moved VM's too: it takes the new address and keeps
+	// its memory). Not recorded: unknown, and the next push is sent.
+	if manifest.AllowedPorts != nil {
+		d.allowed.Set(slot.GuestIP, toolboxToken, *manifest.AllowedPorts)
+	} else {
+		d.allowed.Forget(slot.GuestIP)
+	}
 
 	tapCommitted = true
 	committed = true

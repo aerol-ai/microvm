@@ -113,9 +113,6 @@ func TestDriver_NotImplemented_Extra(t *testing.T) {
 	if err := d.RemoveImage(ctx, "img"); err == nil || !strings.Contains(err.Error(), "not yet implemented") {
 		t.Errorf("expected not implemented error, got %v", err)
 	}
-	if err := d.PushAllowedPorts(ctx, "id", "port", []int{80}); err == nil || !strings.Contains(err.Error(), "not yet implemented") {
-		t.Errorf("expected not implemented error, got %v", err)
-	}
 	if err := d.ClearNetworkRules("id"); err == nil || !strings.Contains(err.Error(), "not yet implemented") {
 		t.Errorf("expected not implemented error, got %v", err)
 	}
