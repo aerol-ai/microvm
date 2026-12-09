@@ -1057,17 +1057,14 @@ func droppedAuditHandoffs(recorded []cluster.AuditHandoff, removed []string, hel
 }
 
 // auditRetentionCutoff is the time before which retention may have cut this
-// node's audit records (secret_audit_query.go's retention pass): zero when
+// node's audit records: auditRetentionDays back from now, zero when
 // retention is off.
 func (s *Service) auditRetentionCutoff(now time.Time) time.Time {
-	switch days := s.cfg.SecretAuditRetentionDays; {
-	case days < 0:
+	days := s.auditRetentionDays()
+	if days == 0 {
 		return time.Time{}
-	case days == 0:
-		return now.AddDate(0, 0, -secretAuditCrashBufferDays)
-	default:
-		return now.AddDate(0, 0, -days)
 	}
+	return now.AddDate(0, 0, -days)
 }
 
 // droppedAuditHint says which recorded moves' records are missing.
