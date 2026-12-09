@@ -13,11 +13,15 @@ import (
 
 // A create can ask for a confidential sandbox (plans/security-gaps-m1-m4.md
 // §5, M3): one that runs as a confidential Nitro guest, whose memory the
-// machine it runs on cannot read. Without the field a create behaves as it
-// always did: on a confidential node its Firecracker sandboxes are
-// confidential anyway, and anywhere else they are not. With it the sandbox
-// must be confidential, or the create is refused: it is never quietly made
-// as an ordinary sandbox.
+// machine it runs on cannot read. With the field the sandbox must be
+// confidential, or the create is refused: it is never quietly made as an
+// ordinary sandbox. Without it a firecracker-nitro create runs only on a
+// node in direct mode, and is refused when there is none
+// (NitroDirectUnavailableError): a confidential node takes only creates
+// with the field (owner decision, 9 Dec 2026). Before, such a create could
+// land on either kind of node, and the caller could not tell ahead of time
+// whether it got a confidential guest or a direct-mode one, which runs no
+// command.
 //
 // Old servers drop fields they do not know (the v1 create decoder allows
 // unknown fields). So a client checks GET /v1/confidential first (404 on an
@@ -151,6 +155,28 @@ func ConfidentialUnavailableError(profile string, anyNode bool) error {
 		return fmt.Errorf("%w: no node runs confidential sandboxes", ErrConfidentialUnavailable)
 	}
 	return fmt.Errorf("%w: no node runs confidential sandboxes with the %q profile", ErrConfidentialUnavailable, profile)
+}
+
+// NitroConfidentialOnly is the reason in NitroDirectUnavailableError. A
+// client looks for it to tell that refusal from a placement rule's, which
+// has the same code (`aerolvm k8s verify` does).
+const NitroConfidentialOnly = "a node that runs confidential guests takes only creates with confidential set"
+
+// NitroDirectUnavailableError is the refusal of a firecracker-nitro create
+// without the confidential field where no node may take it: no node runs
+// the runtime in direct mode (thisNode false, placement's answer), or the
+// node it reached runs confidential guests (thisNode true: a single node,
+// or one that a router or leader on an older build chose). It is a 409
+// placement_unsatisfiable, as for a placement rule no node meets: waiting
+// does not change a node's mode, and the create is never made as a
+// confidential sandbox it did not ask for.
+func NitroDirectUnavailableError(thisNode bool) error {
+	where := "no node runs " + RuntimeFirecrackerNitro + " sandboxes in direct mode"
+	if thisNode {
+		where = "the node it reached runs " + RuntimeFirecrackerNitro + " sandboxes only as confidential guests"
+	}
+	return fmt.Errorf("%w: %s, and %s. Set confidential on the create, or run it on a node with SB_FIRECRACKER_NITRO_MODE=direct",
+		ErrPlacementUnsatisfiable, where, NitroConfidentialOnly)
 }
 
 // ConfidentialFits reports whether a node that runs confidential guests

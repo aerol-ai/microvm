@@ -240,3 +240,103 @@ func assertNitroMarked(t *testing.T, resp models.ListRuntimesResponse, want bool
 		t.Fatal("no firecracker-nitro row")
 	}
 }
+
+// TestCreateSandboxPlainNitro: the node's own check of a firecracker-nitro
+// create without the confidential field (refuseNitroPlainCreate). Such a
+// create runs only in direct mode, whose guest starts no command, so a
+// command on it is a 400; and a confidential node takes only confidential
+// creates, so it is a 409 there. Both are refused before the driver and
+// leave no row. A replayed spec (a failover recreate or a move) is not
+// refused: placement chose its node, and refusing would lose the sandbox.
+func TestCreateSandboxPlainNitro(t *testing.T) {
+	ctx := context.Background()
+	cmd := []string{"python", "app.py"}
+	nitro := func(edit func(*models.CreateSandboxRequest)) models.CreateSandboxRequest {
+		req := models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro, Image: fieldImage}
+		if edit != nil {
+			edit(&req)
+		}
+		return req
+	}
+	withCmd := func(r *models.CreateSandboxRequest) { r.ContainerCommand = cmd }
+	for _, tc := range []struct {
+		name    string
+		node    string // "" for a node in direct mode, else its confidential profile
+		req     models.CreateSandboxRequest
+		replay  bool
+		wantErr error
+		text    string
+	}{
+		{name: "direct node, a command", req: nitro(withCmd), wantErr: models.ErrContainerCommandUnsupported, text: "runs no container_command"},
+		{name: "direct node, no command", req: nitro(nil)},
+		{name: "direct node, a KVM create with a command", req: models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "docker://alpine", ContainerCommand: cmd}},
+		{name: "direct node, Docker with a command", req: models.CreateSandboxRequest{Runtime: models.RuntimeDocker, Image: "docker://alpine", ContainerCommand: cmd}},
+		{name: "confidential node, no field", node: "sealed", req: nitro(nil), wantErr: models.ErrPlacementUnsatisfiable, text: models.NitroConfidentialOnly},
+		{name: "confidential node, no field and a command: the command first", node: "sealed", req: nitro(withCmd),
+			wantErr: models.ErrContainerCommandUnsupported, text: "Set confidential"},
+		{name: "confidential node, the field and a command", node: "sealed",
+			req: nitro(func(r *models.CreateSandboxRequest) { withCmd(r); r.Confidential = &models.ConfidentialRequest{} })},
+		{name: "confidential node, a replayed spec", node: "sealed", req: nitro(nil), replay: true},
+		{name: "direct node, a replayed spec with a command", req: nitro(withCmd), replay: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, rt := newConfidentialFieldHarness(t, tc.node)
+			var err error
+			if tc.replay {
+				_, err = svc.CreateSandboxWithID(contextWithStoredSpecReplay(ctx), tc.req, "sb-replay")
+			} else {
+				_, err = svc.CreateSandbox(ctx, tc.req)
+			}
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("create: %v", err)
+				}
+				if rt.createCalls != 1 {
+					t.Fatalf("driver calls = %d, want 1", rt.createCalls)
+				}
+				return
+			}
+			if !errors.Is(err, tc.wantErr) || !strings.Contains(err.Error(), tc.text) {
+				t.Fatalf("err = %v, want %v naming %q", err, tc.wantErr, tc.text)
+			}
+			if rt.createCalls != 0 {
+				t.Fatalf("the driver ran %d times for a refused create", rt.createCalls)
+			}
+			if rows, err := svc.store.List(ctx); err != nil || len(rows) != 0 {
+				t.Fatalf("a refused create left rows %v (%v)", rows, err)
+			}
+		})
+	}
+}
+
+// TestRefuseConfidentialCreatePlainNitro: the cluster create's early check
+// on the node placement chose (before its secrets are sealed and sent to
+// peers) gives the local create's answer for a plain firecracker-nitro
+// create, ahead of the secret it carries.
+func TestRefuseConfidentialCreatePlainNitro(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		node    string
+		req     models.CreateSandboxRequest
+		wantErr error
+	}{
+		{"confidential node, plain env", "sealed", models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro, Image: fieldImage, Env: map[string]string{"K": confidentialCanary}},
+			models.ErrPlacementUnsatisfiable},
+		{"confidential node, the field and plain env", "sealed", models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro, Image: fieldImage,
+			Env: map[string]string{"K": confidentialCanary}, Confidential: &models.ConfidentialRequest{}}, ErrConfidentialRefused},
+		{"direct node, a command", "", models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro, Image: fieldImage, ContainerCommand: []string{"sleep", "60"}},
+			models.ErrContainerCommandUnsupported},
+		{"direct node, plain env", "", models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro, Image: fieldImage, Env: map[string]string{"K": "v"}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _ := newConfidentialFieldHarness(t, tc.node)
+			err := svc.RefuseConfidentialCreate(tc.req)
+			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if err != nil && strings.Contains(err.Error(), confidentialCanary) {
+				t.Fatalf("the refusal names the secret: %v", err)
+			}
+		})
+	}
+}

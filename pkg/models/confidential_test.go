@@ -386,3 +386,28 @@ func TestRefuseConfidentialCreateWithKMS(t *testing.T) {
 		}
 	}
 }
+
+// TestNitroDirectUnavailableError: the refusal of a plain firecracker-nitro
+// create no node in direct mode can take is a placement_unsatisfiable that
+// names the reason and the fix, and carries the phrase clients look for.
+// It names no node.
+func TestNitroDirectUnavailableError(t *testing.T) {
+	for _, tt := range []struct {
+		thisNode bool
+		where    string
+	}{
+		{false, "no node runs firecracker-nitro sandboxes in direct mode"},
+		{true, "the node it reached runs firecracker-nitro sandboxes only as confidential guests"},
+	} {
+		err := NitroDirectUnavailableError(tt.thisNode)
+		if !errors.Is(err, ErrPlacementUnsatisfiable) || errors.Is(err, ErrConfidentialUnavailable) {
+			t.Fatalf("thisNode=%v: %v, want ErrPlacementUnsatisfiable only", tt.thisNode, err)
+		}
+		msg := err.Error()
+		for _, want := range []string{ErrorCodePlacementUnsatisfiable + ": " + tt.where, NitroConfidentialOnly, "Set confidential on the create", "SB_FIRECRACKER_NITRO_MODE=direct"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("thisNode=%v: message %q does not name %q", tt.thisNode, msg, want)
+			}
+		}
+	}
+}
