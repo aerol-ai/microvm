@@ -958,21 +958,27 @@ canary_put() {
 # audit_read <id>: the sandbox's whole audit log as one JSON object,
 # {"events": [...], "coverage": {...}, "complete": true|false, "why": "..."}:
 # every page of GET .../audit (limit=1000, the most a page holds), following
-# next_cursor until a page names none, as the SDKs page it. There is no cap
-# on the pages: a busy sandbox's log runs past any fixed count (an earlier
-# cap of 20 pages left every record after the 20,000th unread). A page
+# next_cursor until a page names none, as the SDKs page it. A busy
+# sandbox's log runs past any small fixed count (an earlier cap of 20 pages
+# left every record after the 20,000th unread, and the check graded on
+# that); AUDIT_MAX_PAGES (10,000 pages, ten million records) is only a
+# backstop against a server that names a new cursor on every page, so a
+# live run cannot hang there with its cluster up. A page
 # holds 100 by default, oldest first, so a later node's records (a moved
 # sandbox's) may be on any page. The coverage is the first page's.
 #
 # complete is false, with why, when a page did not come back whole: an
-# answer other than 200, a body with no list of records, or a next cursor
-# already read (a server that would loop). The read stops there, so the
+# answer other than 200, a body with no list of records, a next cursor
+# already read (a server that would loop), or AUDIT_MAX_PAGES pages read
+# with the log not yet ended. The read stops there, so the
 # records after it were not read, and a check can neither say a record is
 # missing nor grade on a part of the log (audit_incomplete). Before, a
 # failed page ended the read as if it were the last, and a check could
 # FAIL on records it never read.
+AUDIT_MAX_PAGES=10000
 audit_read() {
-  local cur="" out code body err n=0 pages why="" seen=" "
+  local cur="" out code body err n=0 pages why=""
+  local -A seen=()
   pages="$(mktemp "$sd/.audit.XXXXXX")"
   while :; do
     out="$(api GET "/v1/sandboxes/$1/audit?limit=1000${cur:+&cursor=$cur}")"
@@ -991,11 +997,15 @@ audit_read() {
     printf '%s\n' "$body" >> "$pages"
     cur="$(jq -r '.next_cursor // "" | @uri' <<<"$body" 2>/dev/null)" || { why="page $n named a next cursor that could not be read"; break; }
     [[ -n "$cur" ]] || break
-    if [[ "$seen" == *" $cur "* ]]; then
+    if [[ -n "${seen[$cur]:-}" ]]; then
       why="page $n named a next cursor already read"
       break
     fi
-    seen+="$cur "
+    seen[$cur]=1
+    if (( n >= AUDIT_MAX_PAGES )); then
+      why="read $n pages and the log had not ended"
+      break
+    fi
   done
   jq -sc --arg why "$why" '{events: [.[].events[]?], coverage: (.[0].coverage // {}), complete: ($why == ""), why: $why}' "$pages" 2>/dev/null ||
     jq -nc --arg why "${why:-the pages could not be read back}" '{events: [], coverage: {}, complete: false, why: $why}'

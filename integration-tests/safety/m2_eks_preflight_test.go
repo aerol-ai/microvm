@@ -460,10 +460,13 @@ result INFO api "$(tr '\n' '|' < "$sd/api.log")"`)
 // names "p<k>" as its next cursor (with LOOP, every page after the first
 // names p1 again). Page FAILAT answers FAILCODE with FAILBODY instead.
 // Every call goes to api.log; reads <what> counts them and starts again.
+// A read past MAXCALLS calls (10) gets 599, so a read that would never end
+// (a guard missing) fails its case at once instead of hanging it.
 const m2eAuditPages = `say() { echo "SAY $*" >> "$sd/results"; }
 api() {
   echo "API $2" >> "$sd/api.log"
   local k=1 c a r ev next
+  if (( $(wc -l < "$sd/api.log") > ${MAXCALLS:-10} )); then echo 599; echo '{"error":"the fake API took too many calls"}'; return 0; fi
   c="${2##*cursor=}"
   [[ "$c" == "$2" ]] || k=$(( ${c#p} + 1 ))
   if [[ "$k" == "${FAILAT:-0}" ]]; then echo "$FAILCODE"; echo "$FAILBODY"; return 0; fi
@@ -487,7 +490,7 @@ reads() { result INFO "reads-$1" "$(wc -l < "$sd/api.log" | tr -d " ")"; tail -1
 // The read stopped at 20 pages before this; a read of page 1 only finds
 // one record of each.
 func TestM2EKSAuditReadsPastTwentyPages(t *testing.T) {
-	got, out := m2eProof(t, m2eAuditPages+`PAGES=25
+	got, out := m2eProof(t, m2eAuditPages+`PAGES=25 MAXCALLS=30
 audited conf-all sb-e 26; reads all
 audited_on conf-move-release sb-e w2; reads on`)
 	for _, w := range []string{
@@ -531,6 +534,10 @@ func TestM2EKSAuditReadCutShortIsNotProven(t *testing.T) {
 			[]string{"cut short (page 2 answered 502), and the records after it were not read"}},
 		{"a cursor that loops", `PAGES=50 LOOP=1`, "audited conf-x sb-e 1",
 			[]string{"NOT-PROVEN conf-x sb-e: 2 verified attestations, 2 tokens released after one (want at least 1 of each); the audit read was cut short (page 2 named a next cursor already read)", "INFO reads-x 2"}},
+		// A server that names a new cursor on every page: the backstop ends the
+		// read (AUDIT_MAX_PAGES, 10,000 in a run; 6 here).
+		{"a log that never ends", `PAGES=1000000 AUDIT_MAX_PAGES=6`, "audited conf-x sb-e 1",
+			[]string{"NOT-PROVEN conf-x sb-e: 6 verified attestations, 6 tokens released after one (want at least 1 of each); the audit read was cut short (read 6 pages and the log had not ended)", "INFO reads-x 6"}},
 		{"a move with no target fails, cut short or not", `PAGES=5 FAILAT=1 FAILCODE=503 FAILBODY='{"error":"busy"}'`, `audited_on conf-move-none sb-e ""`,
 			[]string{"FAIL conf-move-none sb-e has no target worker (the placement named no owner after the move), so no record can be from one"}},
 		{"a whole read that finds too few fails", `PAGES=2`, "audited conf-x sb-e 5",
