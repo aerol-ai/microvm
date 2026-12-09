@@ -52,7 +52,7 @@ Networking dashboard (`setup/grafana/d7-ingress-networking.json`).
 | `aerolvm_egress_gateway_sync_age_seconds` | Time since sandboxd last replaced the gateway's whole state; `-1` = never. |
 | `aerolvm_egress_fqdn_sandboxes` | Gateway-mode sandboxes the gateway is filtering. |
 | `aerolvm_egress_held_sandboxes` | Gateway-mode sandboxes held without egress. |
-| `aerolvm_egress_denied_total{key=<reason>}` | Denials by reason. Exact even when audit events drop. |
+| `aerolvm_egress_denied_total{key=<reason>}` | Denials by reason. Exact even when audit events drop. The label is the reason only, never a sandbox, address or host. See [RefusedCallers](#refusedcallers) for `unknown_source` and `binary_unknown`. |
 | `aerolvm_egress_attach_failed_total` | Failed attaches (each one a 503 create or a held sandbox). |
 | `aerolvm_egress_layout_lost_total` | Table rebuilds after the nft table vanished. |
 | `aerolvm_egress_profile_apply_failed_total` | Sandboxes a changed egress profile could not be applied to (each one held until the next pass succeeds). |
@@ -189,6 +189,40 @@ unaffected and `aerolvm_egress_denied_total` stays exact. Raise
 `SB_EGRESS_AUDIT_BUFFER` if drops recur outside sandboxd restarts, and look
 at `aerolvm_egress_denied_total` by reason for a sandbox retrying a denied
 host in a tight loop.
+
+## RefusedCallers
+
+Two reasons on `aerolvm_egress_denied_total` mean the gateway turned a
+caller away because it could not tell who the caller was:
+
+- **`unknown_source`:** the connection or DNS query came from an address
+  that is not a sandbox this gateway serves. The gateway answers `403` on
+  the proxy and `REFUSED` on DNS. Both count here (DNS queries counted from
+  this release on). The audit stream has no record of them: there is no
+  sandbox to file them under.
+- **`binary_unknown`:** the caller is a sandbox, but a per-binary rule
+  covers the destination and the gateway could not tell which program
+  opened the connection (see [PerBinaryRules](#perbinaryrules)). A pod-mode
+  gateway counts every connection a per-binary rule covers here: it cannot
+  trace programs at all.
+
+There is no alert on these: no baseline from live runs says how many are
+normal yet. A steady `unknown_source` rate is worth a look:
+
+1. **Pod mode (Kubernetes).** Each worker's gateway serves only the sandbox
+   pods its own worker made. A steady `unknown_source` on one worker means
+   pods it did not make can reach its gateway, so the per-worker network
+   policy is not keeping workers' sandboxes apart. On EKS, check that sandbox
+   pod names are unique before their last hyphen (the docs' pod-mode page,
+   "On EKS"), and run `aerolvm k8s verify`.
+2. **VM mode.** The firewall drops traffic to the gateway's ports from any
+   address that is not a gateway-mode sandbox before it reaches the
+   gateway, so a steady rate there points at a firewall that is out of step
+   with the gateway. Check [TableLost](#tablelost) and the gateway log.
+
+The gateway does not cap or slow callers it cannot place; each is answered
+and closed, and the proxy's drain of a refused connection has its own small
+bound.
 
 ## SelfTestFailing
 
