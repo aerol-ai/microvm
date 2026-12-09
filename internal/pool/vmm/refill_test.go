@@ -267,16 +267,15 @@ func TestRefill_ConsidersExistingNonReleased(t *testing.T) {
 	}
 }
 
-// A claimed slot still counts toward the depth until its sandbox lets it
-// go, so a warm claim starts no refill: the pool writes nothing to the
-// store between the claim and the create's row insert (the writer the two
-// would share is the store's one connection). The slot is replaced on the
-// first tick after its release. Live run m2e-1209b's warm insert took 7.1
-// ms against 0.4 ms cold, and the brief's first suspect was refill writes
-// right after the claim; this pins that the KVM pool makes none (the Nitro
-// parked pool does kick a refill on a claim, nitro_park.go kickRefill). A
-// change that refills on a claim fails here: it must show the insert does
-// not wait behind it first.
+// The refill's counting rule: a claimed slot still counts toward the depth
+// until its sandbox lets it go, so a refill pass run right after a claim
+// spawns nothing, and the slot is replaced on the first pass after its
+// release. Live run m2e-1209b's warm insert took 7.1 ms against 0.4 ms
+// cold, and the first suspect was refill writes right after the claim
+// (the store has one writer connection). This pins the counting rule only:
+// it drives runRefillOnce by hand, so it does not catch a refill started
+// on a claim some other way, such as a kick through Run's loop (as the
+// Nitro parked pool's kickRefill does). A change to the rule fails here.
 func TestRefill_ClaimStartsNoRefillUntilRelease(t *testing.T) {
 	ctx := context.Background()
 	p, _ := newTestPool(t)

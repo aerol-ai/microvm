@@ -378,16 +378,18 @@ Inside the sandbox, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE` and `AEROLVM_I
 
 The sandbox can then stop and start like any Nitro sandbox, by API call, stop timer, `serverless` or the idle timeout. A start boots the guest again, which asks KMS to unwrap the disk key, so it takes a little longer than a start without KMS.
 
-### Retry the first AWS call
+### Your program starts once its token is in place
 
-Your program starts before its token for this boot is in place. So a program that calls AWS as soon as it starts must retry that call.
+The guest's agent holds your program until this boot's token is in place, so your program's first AWS call works. This happens on every start, not only the first one.
 
-This is why. The guest starts your program as soon as its agent is up. The token comes later: after the create or the start answers, the worker asks a server for it, and the server releases it only to a key the agent made. Until the token arrives, the file that `AWS_WEB_IDENTITY_TOKEN_FILE` names is missing (on the first start) or still holds the token from before the stop (on later starts), which may have expired. An AWS call made then fails with a credentials error.
+This is why. The token comes after the agent is up: once the create or the start answers, the worker asks a server for it, and the server releases it only to a key the agent made. The token usually arrives within a few seconds. So your program, and the ports it opens, come up that much later than on a sandbox without a role. The create's and the start's answers do not wait for it.
 
-- **Retry the first call.** The token usually arrives within a few seconds. Retry for at least 60 seconds, then keep retrying slowly. The worker tries to deliver the token for 60 seconds, and after that every 5 minutes.
+The agent waits for at most 65 seconds: the minute the worker keeps trying to deliver the token, and a few seconds more. A request that wakes a stopped sandbox (`serverless`) waits that much longer for the port too, so the wake does not give up while the agent holds the program. If the token has not arrived by then, the agent starts your program anyway. The file that `AWS_WEB_IDENTITY_TOKEN_FILE` names is then missing (on the first start) or still holds the token from before the stop (on later starts), which may have expired, and an AWS call fails with a credentials error until the token arrives. The worker keeps trying every 5 minutes after that.
+
+- **Retry if you must not fail.** A program that has to work even then should retry its first call slowly, for at least 5 minutes.
 - **Do not just wait for the file.** After a start the file is already there, with the old token in it, so a wait for the file ends at once. If you would rather wait than retry, wait until the file's modification time is later than your program's own start time.
 
-Nothing in the guest tells your program when the token arrives. The worker writes each token to a new file and then renames it into place, so the file is never half written. After the first token, the worker writes a fresh one before the old one expires.
+The agent (`toolboxd`) writes each token to a new file and then renames it into place, so the file is never half written. After the first token, the worker sends a fresh one before the old one expires.
 
 ## Ask for a confidential node
 
@@ -809,10 +811,12 @@ When a worker is [decommissioned](/kubernetes/operations/#replace-a-machine), a 
 
 Neither worker ever sees the disk or its key in the clear. The sandbox keeps its ID, its files and its AWS role. Its programs start again from the beginning.
 
-A move does not carry the sandbox's audit records. The old worker wrote its own records for the sandbox, such as each guest attestation and each token release, to its own disk. Once the decommission ends, the old worker leaves the cluster and its pod goes, and that disk goes with it. From then on:
+A move carries the sandbox's evidence records to the new worker: each guest attestation, each token release and each secret open, and the rest of the list in [What a move carries](/enterprise/audit-evidence/#what-a-move-carries). The new worker keeps them in its own audit log, so they outlive the old worker without an audit export. The old worker also stores a fingerprint of what it handed over in its [audit witness](/engineering-audit-witness/#records-a-move-carries), so `aerolvm audit verify` can prove the records are the old worker's after it is gone.
 
-- The old worker's records are only in your audit export (`audit.export`). Set one up before you rely on moves: without it, those records are lost. The chart's install notes warn when confidential sandboxes are on and no export is set.
-- `sandbox.audit()` keeps listing the old worker for this sandbox, under `coverage.removed`, so every page is `partial`. Asking again does not help. After about 90 days, when the cluster forgets the removed worker, it moves to `coverage.missing` instead. Search the export with the command in `coverage.hint` (see [When a page is not complete](/enterprise/audit-evidence/#when-a-page-is-not-complete)).
+The old worker's other records for the sandbox, such as its `egress` and `api` records, stay on its own disk. Once the decommission ends, the old worker leaves the cluster and its pod goes, and that disk goes with it. From then on:
+
+- Those other records are only in your audit export (`audit.export`). Set one up before you rely on moves: without it, those records are lost. The chart's install notes warn when confidential sandboxes are on and no export is set.
+- A read of one carried kind, such as `sandbox.audit({ kind: "guest_attestation" })`, is complete: the new worker answers with the old worker's records too. Any other read keeps listing the old worker under `coverage.removed`, so it is `partial`, and asking again does not help. After about 90 days, when the cluster forgets the removed worker, it moves to `coverage.missing` instead. Search the export with the command in `coverage.hint` (see [When a page is not complete](/enterprise/audit-evidence/#when-a-page-is-not-complete)).
 
 A move needs all of these. Without them, the sandbox stays on its worker and stops at the decommission's deadline:
 
@@ -831,7 +835,7 @@ A sandbox created with `failover.policy: recreate` is not rebuilt on another wor
 
 ## Limits
 
-- **The program starts before its token.** A program that calls AWS at once must retry its first call, on every start. See [Retry the first AWS call](#retry-the-first-aws-call).
+- **The program waits for its token.** On a sandbox with a role, your program and its ports come up only once the token is in place, usually a few seconds after the agent. After 65 seconds with no token the program starts anyway, without one. See [Your program starts once its token is in place](#your-program-starts-once-its-token-is-in-place).
 - **Moves keep the disk only.** A running confidential sandbox cannot move with its memory. See [Moves](#moves).
 - **No pause.** Pause promises the memory back, and a confidential VM's memory cannot be saved. Stop it instead; its disk is kept.
 - **Changing the key strands stopped sandboxes.** A stopped sandbox's disk key is wrapped by the key it was made with, and its PCR19 names that key. Start it on a worker with the same `SB_CONFIDENTIAL_KMS_KEY_ARN` and `SB_IDENTITY_ISSUER_URL`.
@@ -856,7 +860,7 @@ A sandbox created with `failover.policy: recreate` is not rebuilt on another wor
 | A create or start waits up to about 7 minutes, then fails at `DISK` | The guest could not reach STS or KMS: an AWS outage, or a network path that drops its calls (the egress gateway, a VPC endpoint, a missing `internal_zone` entry). The guest tries each of its two AWS calls for up to 3.5 minutes before it gives up, and the worker waits for it. A gateway that does not take the sandbox at all fails the boot at once instead. |
 | A create or start fails with `the release of the sandbox's token` | A server refused the guest's document. The audit log's `guest_attestation` record says which check. |
 | A create or start fails with `KMS` and `AccessDeniedException` | Your key policy refused the guest: check PCR0 (after an upgrade), PCR17 and PCR19. |
-| A create or start fails with `STS AssumeRoleWithWebIdentity: HTTP 400` | AWS STS would not take the sandbox's token, so the guest could not become your role. STS's reason follows in the message. The usual cause: the public keys AWS read from your issuer do not have the key that signed the token. That happens when you [host the issuer documents yourself](/sandbox-cloud-identity/#if-you-host-the-issuer-documents-yourself) and your copy is older than the last key change, such as the cluster's switch to server signing. Copy the live JWKS again, then create or start the sandbox again. With the live API as issuer, a cloud may not see a brand-new key for about six minutes (nodes re-read the keys every 30 seconds, and caches keep the list for five minutes): wait, then try again. With `IDPCommunicationError`, AWS could not reach your issuer at all. Also check that the IAM OIDC provider's URL is exactly your `SB_IDENTITY_ISSUER_URL`, with the audience `sts.amazonaws.com`. |
+| A create or start fails with `STS AssumeRoleWithWebIdentity: HTTP 400` | AWS STS would not take the sandbox's token, so the guest could not become your role. STS's reason follows in the message. The usual cause: the public keys AWS read from your issuer do not have the key that signed the token. That happens when you [host the issuer documents yourself](/sandbox-cloud-identity/#if-you-host-the-issuer-documents-yourself) and your copy is older than the last key change, such as the cluster's switch to server signing. Copy the live JWKS again, then create or start the sandbox again. With the live API as issuer, a new key is usually in the list at least 15 minutes before it signs (the [next key](/sandbox-cloud-identity/#rotating-the-signing-key)), so this does not happen. It can still happen in a cluster below version 26, or after a change that makes a key sign at once (see [that list](/sandbox-cloud-identity/#if-you-host-the-issuer-documents-yourself)). Then a cloud may not see the new key for about six minutes (nodes re-read the keys every 30 seconds, and caches keep the list for five minutes): wait, then try again. With `IDPCommunicationError`, AWS could not reach your issuer at all. Also check that the IAM OIDC provider's URL is exactly your `SB_IDENTITY_ISSUER_URL`, with the audience `sts.amazonaws.com`. |
 | 409 `... confidential_unavailable: no node runs confidential sandboxes` | The create has `confidential`, but no node that takes sandboxes runs confidential guests now. `confidentialInfo()` shows `available: false`. If no node offers `firecracker-nitro` at all, the message starts with `runtime "firecracker-nitro" is not offered here` and lists the runtimes that are. |
 | 409 `... confidential_unavailable: no node runs confidential sandboxes with the "open" profile` | No node runs the profile you asked for. `confidentialInfo()` lists the profiles you can ask for. |
 | 409 `... confidential_unavailable: no node opens a sealed env: ...` | The create has a sealed env, but no worker that takes sandboxes has your disk key, your env key and the `sealed` profile. See [Set up the env key](#set-up-the-env-key). |

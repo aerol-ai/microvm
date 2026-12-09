@@ -297,6 +297,9 @@ gateways, or one per zone if that is more. */}}
 {{- if $ca.existingConfigMap }}
 {{- $keys = append $keys "AWS_CA_BUNDLE" }}
 {{- end }}
+{{- if $audit.moveCarriesRecords }}
+{{- $keys = append $keys "SB_MOVE_CARRIES_AUDIT_RECORDS" }}
+{{- end }}
 {{- if $w.bucket }}
 {{- $keys = concat $keys (list "SB_AUDIT_WITNESS_BACKEND" "SB_AUDIT_WITNESS_S3_BUCKET" "SB_AUDIT_WITNESS_S3_PREFIX" "SB_AUDIT_WITNESS_S3_REGION" "SB_AUDIT_WITNESS_S3_ENDPOINT" "SB_AUDIT_WITNESS_S3_PATH_STYLE") }}
 {{- end }}
@@ -372,6 +375,9 @@ gateways, or one per zone if that is more. */}}
 {{- with $ca.existingConfigMap }}
 - { name: AWS_CA_BUNDLE, value: {{ printf "/etc/aerolvm/aws-ca/%s" ($ca.key | default "ca.crt") | quote }} }
 {{- end }}
+{{- if $audit.moveCarriesRecords }}
+- { name: SB_MOVE_CARRIES_AUDIT_RECORDS, value: "true" }
+{{- end }}
 {{- end -}}
 
 {{- /* A warning in the install's notes, never a failure: confidential
@@ -407,8 +413,10 @@ Warning: confidential sandboxes are on, and no audit export is set
 (audit.export). Each worker keeps its audit records on its own disk: the
 attestation of each guest it boots and each token it releases. That disk
 goes with the worker pod. When a worker pod goes away, for example when its
-machine is replaced, those records are lost. A sandbox that moved to
-another worker loses its old worker's records this way. To keep them, set
+machine is replaced, the records on it are lost. A move carries a sandbox's
+attestation, token and secret records to its new worker, so those outlive
+the old one. Its other records, such as egress and API calls, and the
+records of a sandbox that did not move, are still lost. To keep them, set
 audit.export.backend to s3 or webhook.
 {{- end -}}
 {{- end -}}

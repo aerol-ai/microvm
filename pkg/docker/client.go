@@ -24,6 +24,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/pool/dockerpool"
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/internal/runtime/allowedports"
 	"github.com/aerol-ai/microvm/pkg/docker/netrules"
 	"github.com/aerol-ai/microvm/pkg/gvisorpids"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -1160,43 +1161,18 @@ func (c *Client) Resize(ctx context.Context, containerRef string, req models.Res
 
 // PushAllowedPorts updates the toolbox's in-memory allowlist of ports that
 // /proxy/<port>/... is permitted to reach. The list should match the sandbox's
-// currently exposed ports. Best-effort: callers log on failure.
+// currently exposed ports. Best-effort: callers log on failure. The request
+// is the one every runtime sends (allowedports.Push). Docker keeps pushing
+// on every sync, as before: it records nothing of what a toolboxd holds.
 func (c *Client) PushAllowedPorts(ctx context.Context, containerIP, toolboxToken string, ports []int) error {
 	if containerIP == "" {
 		return errors.New("container IP is empty")
 	}
-	if ports == nil {
-		ports = []int{}
-	}
-	body, err := json.Marshal(map[string]any{"ports": ports})
-	if err != nil {
-		return fmt.Errorf("marshal ports: %w", err)
-	}
-
 	toolboxAddr, err := c.toolboxAddrForIP(ctx, containerIP)
 	if err != nil {
 		return fmt.Errorf("push allowed ports: %w", err)
 	}
-	target := "http://" + toolboxAddr + "/admin/allowed-ports"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if toolboxToken != "" {
-		req.Header.Set("Authorization", "Bearer "+toolboxToken)
-	}
-
-	resp, err := c.toolboxClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("push allowed ports: %w", err)
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("push allowed ports: status %d", resp.StatusCode)
-	}
-	return nil
+	return allowedports.Push(ctx, c.toolboxClient, toolboxAddr, toolboxToken, ports)
 }
 
 func (c *Client) Inspect(ctx context.Context, containerRef string) (*SandboxRuntime, error) {

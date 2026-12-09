@@ -435,7 +435,12 @@ func (s *Service) drainSecretAuditExportAtShutdown() {
 		ctx, cancel := context.WithTimeout(context.Background(), s.cfg.AuditExportShutdownDrain)
 		defer cancel()
 		done := make(chan error, 1)
-		go func() { done <- s.drainSecretAuditExportUntil(ctx) }()
+		exited := make(chan struct{})
+		s.secretAuditFinalDrainExited = exited
+		go func() {
+			defer close(exited)
+			done <- s.drainSecretAuditExportUntil(ctx)
+		}()
 		var err error
 		select {
 		case err = <-done:

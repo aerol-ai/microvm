@@ -9,6 +9,7 @@ import (
 
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	"github.com/aerol-ai/microvm/pkg/secrets"
+	sqlite3 "github.com/mattn/go-sqlite3"
 )
 
 // insertStages is a create's row-write stages from timing, in order.
@@ -30,10 +31,14 @@ func insertStages(timing *createtiming.CreateTiming) ([]string, map[string]float
 // holds the connection for heldFor first: the time it held it must land in
 // store_insert_wait and in neither of the others, or the next live run
 // would blame the wrong part (live run m2e-1209b: a warm KVM insert at 7.1
-// ms, a cold one at 0.4 ms, with no stage saying which part). An untimed
-// create records nothing.
+// ms, a cold one at 0.4 ms, with no stage saying which part). A commit
+// made slow (a SQLite commit hook that sleeps) must land in
+// store_insert_commit and in neither of the others: a mark for the
+// statements placed after the commit would move it. Every commit writes
+// the WAL, so its stage is never 0. An untimed create records nothing.
 func TestCreateSplitsTheRowWrite(t *testing.T) {
-	const heldFor = 80 * time.Millisecond
+	const heldFor = 300 * time.Millisecond
+	const slowFor = 200 * time.Millisecond
 	cipher, err := secrets.NewCipher("", filepath.Join(t.TempDir(), "key"))
 	if err != nil {
 		t.Fatal(err)
@@ -42,11 +47,14 @@ func TestCreateSplitsTheRowWrite(t *testing.T) {
 		name   string
 		sealed []byte
 		held   bool
+		slow   bool
 	}{
 		{name: "no env", sealed: nil},
 		{name: "sealed env", sealed: []byte("sealed-blob")},
 		{name: "no env, writer held", sealed: nil, held: true},
 		{name: "sealed env, writer held", sealed: []byte("sealed-blob"), held: true},
+		{name: "no env, slow commit", sealed: nil, slow: true},
+		{name: "sealed env, slow commit", sealed: []byte("sealed-blob"), slow: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newTestStore(t)
@@ -55,6 +63,21 @@ func TestCreateSplitsTheRowWrite(t *testing.T) {
 			sb.ToolboxToken = "tok"
 			sb.AuditIncarnationID = "inc-1"
 			ctx := context.Background()
+			if tc.slow {
+				// The writer pool's one connection: every commit on it
+				// sleeps slowFor inside the commit.
+				conn, err := st.db.Conn(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := conn.Raw(func(dc any) error {
+					dc.(*sqlite3.SQLiteConn).RegisterCommitHook(func() int { time.Sleep(slowFor); return 0 })
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				_ = conn.Close()
+			}
 			if tc.held {
 				// Another writer: a transaction on the writer pool that has
 				// written, held open, then committed.
@@ -79,12 +102,28 @@ func TestCreateSplitsTheRowWrite(t *testing.T) {
 				t.Fatalf("stages %q, want store_insert_wait store_insert_exec store_insert_commit", got)
 			}
 			held := float64(heldFor.Milliseconds())
-			if tc.held && durs["store_insert_wait"] < held*0.9 {
-				t.Errorf("store_insert_wait %.3f ms, want the other writer's %v in it: %v", durs["store_insert_wait"], heldFor, durs)
+			if tc.held {
+				if durs["store_insert_wait"] < held*0.9 {
+					t.Errorf("store_insert_wait %.3f ms, want the other writer's %v in it: %v", durs["store_insert_wait"], heldFor, durs)
+				}
+				for _, name := range []string{"store_insert_exec", "store_insert_commit"} {
+					if durs[name] >= held*0.9 {
+						t.Errorf("%s %.3f ms holds the wait for the writer: %v", name, durs[name], durs)
+					}
+				}
 			}
-			for _, name := range []string{"store_insert_exec", "store_insert_commit"} {
-				if durs[name] >= held*0.9 {
-					t.Errorf("%s %.3f ms holds the wait for the writer: %v", name, durs[name], durs)
+			if durs["store_insert_commit"] <= 0 {
+				t.Errorf("store_insert_commit %.3f ms: a commit writes the WAL, so it is never 0: %v", durs["store_insert_commit"], durs)
+			}
+			slow := float64(slowFor.Milliseconds())
+			if tc.slow {
+				if durs["store_insert_commit"] < slow*0.9 {
+					t.Errorf("store_insert_commit %.3f ms, want the slow commit's %v in it: %v", durs["store_insert_commit"], slowFor, durs)
+				}
+				for _, name := range []string{"store_insert_wait", "store_insert_exec"} {
+					if durs[name] >= slow*0.9 {
+						t.Errorf("%s %.3f ms holds the commit: %v", name, durs[name], durs)
+					}
 				}
 			}
 			if _, err := st.Get(ctx, sb.ID); err != nil {

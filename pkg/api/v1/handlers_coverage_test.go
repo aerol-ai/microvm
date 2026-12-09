@@ -295,37 +295,116 @@ func TestHandlers_ExposePort_ReplicatesToCluster(t *testing.T) {
 	}
 }
 
-func TestReplicateAddExposedPort_BestEffortOnError(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	stub := &exposedPortWriteThroughCluster{
-		Noop:   cluster.NewNoop("node-a", "http://node-a", ""),
-		addErr: errors.New("fsm unavailable"),
+// The handler writes nothing to the cluster placement itself: the service
+// does it under the port's lock. One add per expose, one remove per
+// unexpose; a second, late write could undo a concurrent call.
+func TestHandlers_ExposePort_OnePlacementWritePerCall(t *testing.T) {
+	h, stub, _ := newExposeHandler(t)
+	if code := callExpose(h, "sb-expose", "8080"); code != http.StatusOK {
+		t.Fatalf("expose status = %d", code)
 	}
-	svc := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
-	svc.AttachCluster(stub)
-	h := &handlers{deps: Deps{Service: svc, Logger: logger}}
-	h.replicateAddExposedPort(context.Background(), "sb", 8080, cluster.ExposedPortRoute{
-		Protocol: models.ExposedPortProtocolHTTP, PublicURL: "https://sb-8080.example.com",
-	})
+	if len(stub.addPorts) != 1 {
+		t.Fatalf("AddExposedPort calls = %v, want one (the service's)", stub.addPorts)
+	}
+	if code := callUnexpose(h, "sb-expose", "8080"); code != http.StatusNoContent {
+		t.Fatalf("unexpose status = %d", code)
+	}
+	if len(stub.removeCalls) != 1 {
+		t.Fatalf("RemoveExposedPort calls = %v, want one (the service's)", stub.removeCalls)
+	}
 }
 
-func TestReplicateRemoveExposedPort_BestEffortOnError(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	stub := &exposedPortWriteThroughCluster{
-		Noop:      cluster.NewNoop("node-a", "http://node-a", ""),
-		removeErr: errors.New("fsm unavailable"),
+// An unexpose the cluster cannot record is not a 204: the port is still
+// exposed (its row is kept), so no recreate brings back a port the caller
+// was told is gone. A retry once the cluster answers removes it.
+func TestHandlers_UnexposePort_FailsWhenTheClusterKeepsThePort(t *testing.T) {
+	h, stub, st := newExposeHandler(t)
+	if code := callExpose(h, "sb-expose", "8080"); code != http.StatusOK {
+		t.Fatalf("expose status = %d", code)
 	}
-	svc := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
-	svc.AttachCluster(stub)
-	h := &handlers{deps: Deps{Service: svc, Logger: logger}}
-	h.replicateRemoveExposedPort(context.Background(), "sb", 8080)
+	stub.removeErr = errors.New("no leader")
+	if code := callUnexpose(h, "sb-expose", "8080"); code == http.StatusNoContent || code < 500 {
+		t.Fatalf("unexpose with the cluster down = %d, want a 5xx", code)
+	}
+	if ports, err := st.ListPorts(context.Background(), "sb-expose"); err != nil || len(ports) != 1 {
+		t.Fatalf("ports after a failed unexpose = %+v, %v; want 8080 kept", ports, err)
+	}
+	stub.removeErr = nil
+	if code := callUnexpose(h, "sb-expose", "8080"); code != http.StatusNoContent {
+		t.Fatalf("retried unexpose = %d", code)
+	}
+	if ports, _ := st.ListPorts(context.Background(), "sb-expose"); len(ports) != 0 {
+		t.Fatalf("ports after the retry = %+v", ports)
+	}
 }
 
-func TestReplicateExposedPort_NoClusterIsNoOp(t *testing.T) {
+func callExpose(h *handlers, id, port string) int {
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes/"+id+"/expose/"+port, nil)
+	req.SetPathValue("id", id)
+	req.SetPathValue("port", port)
+	req.ContentLength = 0
+	h.exposePort(rr, req)
+	return rr.Code
+}
+
+func callUnexpose(h *handlers, id, port string) int {
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodDelete, "/v1/sandboxes/"+id+"/expose/"+port, nil)
+	req.SetPathValue("id", id)
+	req.SetPathValue("port", port)
+	h.unexposePort(rr, req)
+	return rr.Code
+}
+
+// newExposeHandler is a v1 handler over a real store with one running
+// sandbox, sb-expose, and a cluster stub that records placement writes.
+func newExposeHandler(t *testing.T) (*handlers, *exposedPortWriteThroughCluster, *store.Store) {
+	t.Helper()
+	return newExposeHandlerWith(t, true)
+}
+
+// On a single node (no cluster attached: the service keeps the no-op
+// cluster New gives it) expose and unexpose answer as before.
+func TestHandlers_ExposeUnexpose_SingleNode(t *testing.T) {
+	h, _, st := newExposeHandlerWith(t, false)
+	if code := callExpose(h, "sb-expose", "8080"); code != http.StatusOK {
+		t.Fatalf("expose status = %d", code)
+	}
+	if code := callUnexpose(h, "sb-expose", "8080"); code != http.StatusNoContent {
+		t.Fatalf("unexpose status = %d, want 204", code)
+	}
+	if code := callUnexpose(h, "sb-expose", "8080"); code != http.StatusNoContent {
+		t.Fatalf("a repeated unexpose = %d, want 204", code)
+	}
+	if ports, _ := st.ListPorts(context.Background(), "sb-expose"); len(ports) != 0 {
+		t.Fatalf("ports = %+v", ports)
+	}
+}
+
+// newExposeHandlerWith is newExposeHandler; withCluster false keeps the
+// service's own no-op cluster, as a single node runs.
+func newExposeHandlerWith(t *testing.T, withCluster bool) (*handlers, *exposedPortWriteThroughCluster, *store.Store) {
+	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := &handlers{deps: Deps{Service: service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil), Logger: logger}}
-	h.replicateAddExposedPort(context.Background(), "sb", 8080, cluster.ExposedPortRoute{})
-	h.replicateRemoveExposedPort(context.Background(), "sb", 8080)
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	now := time.Now().UTC()
+	if err := st.Create(context.Background(), &models.Sandbox{ID: "sb-expose", Image: "alpine:3.20", Status: models.SandboxStatusStarted,
+		ContainerIP: "10.0.0.5", CPU: 1, MemoryMB: 256, DiskGB: 1, OSUser: "root", ToolboxEnabled: true,
+		CreatedAt: now, UpdatedAt: now, LastActiveAt: now}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	stub := &exposedPortWriteThroughCluster{Noop: cluster.NewNoop("node-a", "http://node-a", "")}
+	caddyClient := caddy.New(config.Config{EnableCaddy: false, HTTPClientTimeout: time.Second})
+	svc := service.New(config.Config{Domain: "sandboxes.example.com"}, logger, st, exposeRuntime{}, nil, caddyClient, nil, nil, nil)
+	if withCluster {
+		svc.AttachCluster(stub)
+	}
+	return &handlers{deps: Deps{Service: svc, Logger: logger}}, stub, st
 }
 
 func TestCapacityRequestFromCreateDefaults(t *testing.T) {
@@ -661,5 +740,18 @@ func TestCoverage97ListByNameOnClosedStore(t *testing.T) {
 	h.listSandboxes(rr, httptest.NewRequest(http.MethodGet, "/v1/sandboxes?name=box", nil))
 	if rr.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d body = %s", rr.Code, rr.Body.String())
+	}
+}
+
+// A store that cannot answer fails the egress profile list (it is not a
+// 200 with an empty page). Keeps the package's coverage where this PR
+// removed covered code (the handlers' placement writes).
+func TestHandlers_ListEgressProfiles_StoreError(t *testing.T) {
+	h, _, st := newExposeHandlerWith(t, false)
+	_ = st.Close()
+	rr := httptest.NewRecorder()
+	h.listEgressProfiles(rr, httptest.NewRequest(http.MethodGet, "/v1/egress-profiles", nil))
+	if rr.Code == http.StatusOK {
+		t.Fatalf("status = %d with a closed store; body=%s", rr.Code, rr.Body.String())
 	}
 }

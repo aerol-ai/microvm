@@ -127,6 +127,62 @@ func TestPushTransportFailures(t *testing.T) {
 	})
 }
 
+// PushURL takes a whole base URL: a pod's pinned https link, with or
+// without a trailing slash.
+func TestPushURL(t *testing.T) {
+	fake := &fakeToolboxd{}
+	srv := httptest.NewTLSServer(fake)
+	defer srv.Close()
+	for _, base := range []string{srv.URL, srv.URL + "/"} {
+		if err := PushURL(context.Background(), srv.Client(), base, "tok", []int{443}); err != nil {
+			t.Fatalf("PushURL(%q): %v", base, err)
+		}
+	}
+	reqs := fake.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("%d requests, want 2", len(reqs))
+	}
+	for _, r := range reqs {
+		if r.path != Path || r.body != `{"ports":[443]}` || r.auth != "Bearer tok" {
+			t.Fatalf("request = %+v", r)
+		}
+	}
+	if err := PushURL(context.Background(), srv.Client(), "http://%zz", "tok", nil); err == nil {
+		t.Fatal("a bad base URL was accepted")
+	}
+}
+
+// Sync is PushIfChanged over the toolbox transport, bounded by Timeout.
+func TestKnownSync(t *testing.T) {
+	fake := &fakeToolboxd{}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	var k Known
+	k.Fresh("10.0.0.2", "tok")
+	for _, ports := range [][]int{nil, {8080}, {8080}, {}} {
+		if err := k.Sync(context.Background(), "10.0.0.2", "tok", addr, ports); err != nil {
+			t.Fatalf("Sync(%v): %v", ports, err)
+		}
+	}
+	got := fake.requests()
+	if len(got) != 2 || got[0].body != `{"ports":[8080]}` || got[1].body != `{"ports":[]}` {
+		t.Fatalf("requests = %+v; want the change to [8080], then back to []", got)
+	}
+	fake.mu.Lock()
+	fake.status = http.StatusUnauthorized
+	fake.mu.Unlock()
+	if err := k.Sync(context.Background(), "10.0.0.2", "tok", addr, []int{22}); err == nil || !strings.Contains(err.Error(), "answered 401") {
+		t.Fatalf("err = %v, want the refusal", err)
+	}
+	if _, known := k.Held("10.0.0.2"); known {
+		t.Fatal("a refused push left the list known")
+	}
+	if Timeout <= 0 || client.Timeout != Timeout || client.Transport == nil {
+		t.Fatalf("client = %+v, want the toolbox transport bounded by Timeout", client)
+	}
+}
+
 func TestCanonical(t *testing.T) {
 	for _, tc := range []struct {
 		in, want []int
@@ -276,5 +332,19 @@ func TestKnownHeldAndSet(t *testing.T) {
 	k.Fresh("10.0.0.2", "tok")
 	if got, known := k.Held("10.0.0.2"); !known || got == nil || len(got) != 0 {
 		t.Fatalf("after Fresh, Held = %v, %v; want an empty, known list", got, known)
+	}
+}
+
+func TestKnownForgetToken(t *testing.T) {
+	var k Known
+	k.Set("10.0.0.2", "a", []int{80})
+	k.Set("10.0.0.3", "a", []int{81})
+	k.Set("10.0.0.4", "b", []int{82})
+	k.ForgetToken("")
+	k.ForgetToken("a")
+	for ip, want := range map[string]bool{"10.0.0.2": false, "10.0.0.3": false, "10.0.0.4": true} {
+		if _, known := k.Held(ip); known != want {
+			t.Fatalf("%s known = %v, want %v", ip, known, want)
+		}
 	}
 }
