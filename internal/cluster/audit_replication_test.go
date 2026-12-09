@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -147,5 +148,40 @@ func TestFetchSandboxAuditCarriedFromPeer(t *testing.T) {
 	// A plain page read never asks.
 	if _, err := c.FetchSandboxAuditFromPeer(context.Background(), "peer", "sb-1", 10, "", "", "", ""); err != nil || strings.Contains(gotQuery, "carried") {
 		t.Fatalf("a page read asked for carried: %q, %v", gotQuery, err)
+	}
+}
+
+// A peer with no internal address cannot be asked, and neither can one
+// that does not answer: each is an error, which keeps the deleted node in
+// coverage.removed.
+func TestFetchSandboxAuditCarriedFromPeerFailures(t *testing.T) {
+	index := newGossipMemberIndex()
+	index.upsert(Member{NodeID: "no-url", Alive: true})
+	c := &Cluster{nodeID: "caller", internalClient: http.DefaultClient, gossip: &gossipNode{memberIndex: index}}
+	a := &Agent{nodeID: "caller", internalClient: http.DefaultClient, gossip: &gossipNode{memberIndex: index}}
+	for name, f := range map[string]AuditCarriedFetcher{"cluster": c, "agent": a} {
+		if _, err := f.FetchSandboxAuditCarriedFromPeer(context.Background(), "no-url", "sb", ""); !errors.Is(err, ErrPeerInternalURLRequired) {
+			t.Fatalf("%s: a peer with no address = %v", name, err)
+		}
+	}
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close()
+	if _, err := fetchSandboxAuditFromPeer(context.Background(), dead.Client(), "", "self", dead.URL, "sb", 1, "", "", "", "", true); err == nil {
+		t.Fatal("a peer that does not answer answered")
+	}
+	if _, err := fetchSandboxAuditFromPeer(context.Background(), http.DefaultClient, "", "self", "http://bad\x7fhost", "sb", 1, "", "", "", "", true); err == nil {
+		t.Fatal("a peer address that is not a URL was asked")
+	}
+}
+
+// Single-node mode has no shard view, and the lease-serve counter counts.
+func TestNoopShardViewAndLeaseServeCounter(t *testing.T) {
+	if got, version := NewNoop("n", "", "").PlacementViewForShards(PlacementShardFilter{}); got != nil || version != 0 {
+		t.Fatalf("view = %v %d", got, version)
+	}
+	before := ownerLeaseServes.Value()
+	RecordOwnerLeaseServe()
+	if ownerLeaseServes.Value() != before+1 {
+		t.Fatal("a lease serve was not counted")
 	}
 }
