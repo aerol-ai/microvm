@@ -34,6 +34,8 @@ type recordingWitness struct {
 	mu      sync.Mutex
 	shipped []controlplane.AuditHead
 	shipErr error
+	// noNotes: the witness keeps a head's handoff note nowhere.
+	noNotes bool
 }
 
 func (w *recordingWitness) WitnessHeads(_ context.Context, heads []controlplane.AuditHead) (controlplane.WitnessReceipt, error) {
@@ -43,7 +45,8 @@ func (w *recordingWitness) WitnessHeads(_ context.Context, heads []controlplane.
 		return controlplane.WitnessReceipt{}, w.shipErr
 	}
 	w.shipped = append(w.shipped, heads...)
-	return controlplane.WitnessReceipt{ReceiptID: fmt.Sprintf("v%d", len(w.shipped)), RecordedAt: time.Now().UTC()}, nil
+	return controlplane.WitnessReceipt{ReceiptID: fmt.Sprintf("v%d", len(w.shipped)), RecordedAt: time.Now().UTC(),
+		HandoffNoted: heads[0].Handoff != nil && !w.noNotes}, nil
 }
 
 func (w *recordingWitness) LastWitnessedHead(context.Context, string) (string, bool, error) {
@@ -292,7 +295,7 @@ func TestMoveCarriesTheSandboxsEvidence(t *testing.T) {
 				t.Fatalf("the target's read = %v", got)
 			}
 			from, err := dst.AuditCarriedFrom(ctx, "sb-kms", "inc-1")
-			if err != nil || len(from) != 1 || from[0] != (cluster.AuditCarriedSource{NodeID: "worker-a", Complete: true}) {
+			if err != nil || len(from) != 1 || from[0].NodeID != "worker-a" || !from[0].Complete || len(from[0].Handoffs) != 1 {
 				t.Fatalf("carried from = %+v, %v", from, err)
 			}
 
@@ -394,6 +397,12 @@ func TestMoveCarriesAuditRecordsSetting(t *testing.T) {
 			if on != (len(handoffs) == 1) || on != bytes.Contains(raw, []byte(`"event_id":"open-1"`)) {
 				t.Fatalf("setting %v: %d handoffs, target holds the record: %v", on, len(handoffs), bytes.Contains(raw, []byte("open-1")))
 			}
+			// Either way the source answers for this release: a carry, or
+			// nothing, never "no word".
+			handed, known := src.HandedOffAudit("sb-vm", "worker-b", "")
+			if !known || on != (handed != nil) {
+				t.Fatalf("setting %v: handed %+v, known %v", on, handed, known)
+			}
 		})
 	}
 }
@@ -428,9 +437,10 @@ func TestPinnedHandoffShipsInChainOrder(t *testing.T) {
 	var pinned []string
 	for i := range 40 {
 		ev := auditRec(fmt.Sprintf("handoff-%d", i), "sb-kms", "inc-1", auditlog.KindAuditHandoff)
-		linked, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, ev)
-		if err != nil || !ok || shipErr != nil {
-			t.Fatalf("pin %d: ok=%v ship=%v err=%v", i, ok, shipErr, err)
+		pin, err := svc.appendPinnedSecretAuditRecord(ctx, ev, nil)
+		linked := pin.linked
+		if err != nil || !pin.pinned || pin.shipErr != nil {
+			t.Fatalf("pin %d: %+v err=%v", i, pin, err)
 		}
 		heads := w.heads()
 		if heads[len(heads)-1] != linked.EventHash {
@@ -472,22 +482,22 @@ func TestPinnedHandoffWithoutAWorkingWitness(t *testing.T) {
 	t.Run("no witness", func(t *testing.T) {
 		svc := &Service{}
 		withAuditLog(t, svc, false, nil)
-		linked, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff))
-		if err != nil || ok || shipErr != nil || linked.EventHash == "" {
-			t.Fatalf("ok=%v ship=%v err=%v", ok, shipErr, err)
+		pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff), nil)
+		if err != nil || pin.pinned || pin.shipErr != nil || pin.linked.EventHash == "" {
+			t.Fatalf("%+v err=%v", pin, err)
 		}
 	})
 	t.Run("boot gate pending", func(t *testing.T) {
 		svc := &Service{}
 		withAuditLog(t, svc, false, nil)
 		svc.SetWitness(&recordingWitness{})
-		_, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff))
-		if err != nil || ok || !errors.Is(shipErr, errSecretAuditWitnessBootPending) {
-			t.Fatalf("ok=%v ship=%v err=%v", ok, shipErr, err)
+		pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff), nil)
+		if err != nil || pin.pinned || !errors.Is(pin.shipErr, errSecretAuditWitnessBootPending) {
+			t.Fatalf("%+v err=%v", pin, err)
 		}
 	})
 	t.Run("no audit log", func(t *testing.T) {
-		if _, _, _, err := (&Service{}).appendPinnedSecretAuditRecord(ctx, SecretAuditEvent{}); err == nil {
+		if _, err := (&Service{}).appendPinnedSecretAuditRecord(ctx, SecretAuditEvent{}, nil); err == nil {
 			t.Fatal("a node with no audit log wrote a handoff")
 		}
 	})
@@ -1275,7 +1285,7 @@ func TestHandoffPinUnderAHangingWitness(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff))
+			_, ok, shipErr, err := pinRecord(ctx, svc, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff))
 			if err != nil || ok || shipErr == nil {
 				t.Errorf("pin %d: ok=%v ship=%v err=%v", i, ok, shipErr, err)
 			}
@@ -1293,7 +1303,7 @@ func TestHandoffPinUnderAHangingWitness(t *testing.T) {
 	}
 	start = time.Now()
 	calls := hang.calls.Load()
-	_, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h-next", "sb", "inc", auditlog.KindAuditHandoff))
+	_, ok, shipErr, err := pinRecord(ctx, svc, auditRec("h-next", "sb", "inc", auditlog.KindAuditHandoff))
 	if err != nil || ok || !errors.Is(shipErr, errMoveAuditPinSkipped) || hang.calls.Load() != calls || time.Since(start) > time.Second {
 		t.Fatalf("a pin after a failed one: ok=%v ship=%v err=%v calls +%d after %s", ok, shipErr, err, hang.calls.Load()-calls, time.Since(start))
 	}
@@ -1313,7 +1323,7 @@ func TestHandoffPinUnderAHangingWitness(t *testing.T) {
 	if err := svc.shipSecretAuditHead(ctx); err != nil {
 		t.Fatal(err)
 	}
-	linked, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h-after", "sb", "inc", auditlog.KindAuditHandoff))
+	linked, ok, shipErr, err := pinRecord(ctx, svc, auditRec("h-after", "sb", "inc", auditlog.KindAuditHandoff))
 	if err != nil || !ok || shipErr != nil || !slices.Contains(w.heads(), linked.EventHash) {
 		t.Fatalf("a pin once the witness works again: ok=%v ship=%v err=%v", ok, shipErr, err)
 	}
@@ -1331,14 +1341,14 @@ func TestHandoffPinDoesNotWaitOutAShipInFlight(t *testing.T) {
 	t.Cleanup(func() { moveAuditPinLockWait = wait })
 	svc.auditWitnessShipMu.Lock()
 	start := time.Now()
-	linked, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h-busy", "sb", "inc", auditlog.KindAuditHandoff))
+	linked, ok, shipErr, err := pinRecord(ctx, svc, auditRec("h-busy", "sb", "inc", auditlog.KindAuditHandoff))
 	took := time.Since(start)
 	if err != nil || ok || !errors.Is(shipErr, errMoveAuditPinBusy) || took < moveAuditPinLockWait || took > moveAuditPinLockWait+time.Second {
 		t.Fatalf("a pin behind a held lock: ok=%v ship=%v err=%v after %s", ok, shipErr, err, took)
 	}
 	stopped, cancel := context.WithCancel(ctx)
 	time.AfterFunc(50*time.Millisecond, cancel)
-	if _, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(stopped, auditRec("h-stopped", "sb", "inc", auditlog.KindAuditHandoff)); err != nil || ok || !errors.Is(shipErr, context.Canceled) {
+	if _, ok, shipErr, err := pinRecord(stopped, svc, auditRec("h-stopped", "sb", "inc", auditlog.KindAuditHandoff)); err != nil || ok || !errors.Is(shipErr, context.Canceled) {
 		t.Fatalf("a pin whose move stopped: ok=%v ship=%v err=%v", ok, shipErr, err)
 	}
 	svc.auditWitnessShipMu.Unlock()
@@ -1504,6 +1514,42 @@ func TestVerifyCatchesATargetThatRewritesItsFrame(t *testing.T) {
 	}
 }
 
+// The pinned head carries a note of where the records went: the target,
+// how many, and the sandbox by a hash of its id and lifetime, never the id. A witness that
+// keeps no note leaves the head pinned, counted and logged.
+func TestHandoffPinCarriesItsNote(t *testing.T) {
+	for _, noNotes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noNotes=%v", noNotes), func(t *testing.T) {
+			ctx := context.Background()
+			w := &recordingWitness{noNotes: noNotes}
+			src, dst, _, _, _, done := kmsAuditPair(t, false, w)
+			defer done()
+			var logs bytes.Buffer
+			src.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			emitAudit(t, src, auditRec("att-1", "sb-kms", "inc-1", KindGuestAttestation))
+			before := auditMoveHandoffUnnotedTotal.Value()
+			if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
+				t.Fatalf("release = %q", got)
+			}
+			if err := dst.ImportMove(ctx, "sb-kms", "worker-a", nil); err != nil {
+				t.Fatal(err)
+			}
+			w.mu.Lock()
+			last := w.shipped[len(w.shipped)-1]
+			w.mu.Unlock()
+			n := last.Handoff
+			if n == nil || n.Target != "worker-b" || n.Records != 1 || n.Sandbox != auditlog.HandoffSandboxKey("sb-kms", "inc-1") || strings.Contains(n.Sandbox, "sb-kms") ||
+				n.RetentionDays != 30 {
+				t.Fatalf("note = %+v", n)
+			}
+			if got := auditMoveHandoffUnnotedTotal.Value() - before; got != map[bool]int64{false: 0, true: 1}[noNotes] ||
+				noNotes != strings.Contains(logs.String(), "kept no note") {
+				t.Fatalf("unnoted count +%d, logs:\n%s", got, logs.String())
+			}
+		})
+	}
+}
+
 // A pin whose write fails returns the write's error, and ships nothing.
 func TestHandoffPinWriteFails(t *testing.T) {
 	svc := &Service{}
@@ -1512,7 +1558,7 @@ func TestHandoffPinWriteFails(t *testing.T) {
 	sink.chainMu.Lock()
 	sink.writePoison = errors.New("disk gone")
 	sink.chainMu.Unlock()
-	if _, ok, _, err := svc.appendPinnedSecretAuditRecord(context.Background(), auditRec("h", "sb", "inc", auditlog.KindAuditHandoff)); err == nil || ok || len(w.heads()) != 0 {
+	if _, ok, _, err := pinRecord(context.Background(), svc, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff)); err == nil || ok || len(w.heads()) != 0 {
 		t.Fatalf("a failed write: ok=%v err=%v heads %v", ok, err, w.heads())
 	}
 	// The same with no witness to pin to.
@@ -1521,7 +1567,7 @@ func TestHandoffPinWriteFails(t *testing.T) {
 	bareSink.chainMu.Lock()
 	bareSink.writePoison = errors.New("disk gone")
 	bareSink.chainMu.Unlock()
-	if _, ok, _, err := bare.appendPinnedSecretAuditRecord(context.Background(), auditRec("h", "sb", "inc", auditlog.KindAuditHandoff)); err == nil || ok {
+	if _, ok, _, err := pinRecord(context.Background(), bare, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff)); err == nil || ok {
 		t.Fatalf("a failed unpinned write: ok=%v err=%v", ok, err)
 	}
 }
@@ -1577,6 +1623,12 @@ func (w *slowWitness) WitnessHeads(ctx context.Context, heads []controlplane.Aud
 	if err := w.wait(ctx); err != nil {
 		return controlplane.WitnessReceipt{}, err
 	}
+	if len(heads) > 0 && heads[0].Handoff != nil {
+		// A noted head is one more write: the note under its own key.
+		if err := w.wait(ctx); err != nil {
+			return controlplane.WitnessReceipt{}, err
+		}
+	}
 	return w.recordingWitness.WitnessHeads(ctx, heads)
 }
 
@@ -1609,10 +1661,11 @@ func TestHandoffPinBurstOnASlowHealthyWitness(t *testing.T) {
 				wg.Add(1)
 				go func(i int) {
 					defer wg.Done()
-					if _, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff)); ok {
+					note := &controlplane.AuditHandoffNote{Target: "worker-b", Records: 1, Sandbox: "sha256:x", RetentionDays: 30}
+					if pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff), note); pin.pinned && pin.noted {
 						pinned.Add(1)
 					} else {
-						t.Errorf("pin %d: ship=%v err=%v", i, shipErr, err)
+						t.Errorf("pin %d: ship=%v err=%v", i, pin.shipErr, err)
 					}
 				}(i)
 			}
@@ -1665,5 +1718,172 @@ func TestAuditCarriedFromRereadsANewGeneration(t *testing.T) {
 	got, err := svc.AuditCarriedFrom(ctx, "sb-1", "inc-1")
 	if err != nil || len(got) != 1 || got[0].NodeID != "node-z" {
 		t.Fatalf("after the rewrite = %+v, %v; want node-z only", got, err)
+	}
+}
+
+// pinRecord is appendPinnedSecretAuditRecord with no note, in the shape
+// the pin tests read.
+func pinRecord(ctx context.Context, svc *Service, ev SecretAuditEvent) (SecretAuditEvent, bool, error, error) {
+	pin, err := svc.appendPinnedSecretAuditRecord(ctx, ev, nil)
+	return pin.linked, pin.pinned, pin.shipErr, err
+}
+
+// Each side remembers its half of the move for the leader's compare: the
+// source what it handed off, the target what it took in, and the two are
+// the same summary.
+func TestMoveRemembersItsAuditSummary(t *testing.T) {
+	ctx := context.Background()
+	src, dst, _, _, _, done := kmsAuditPair(t, false, nil)
+	defer done()
+	emitAudit(t, src, auditRec("att-1", "sb-kms", "inc-1", KindGuestAttestation))
+	if _, known := src.HandedOffAudit("sb-kms", "worker-b", "inc-1"); known {
+		t.Fatal("a summary before any move")
+	}
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
+		t.Fatalf("release = %q", got)
+	}
+	if err := dst.ImportMove(ctx, "sb-kms", "worker-a", nil); err != nil {
+		t.Fatal(err)
+	}
+	handed, ok1 := src.HandedOffAudit("sb-kms", "worker-b", "inc-1")
+	imported, ok2 := dst.ImportedAudit("sb-kms", "worker-a")
+	if !ok1 || !ok2 || handed == nil || imported == nil || *handed != *imported || handed.From != "worker-a" || handed.To != "worker-b" ||
+		handed.Records != 1 || !handed.Complete || len(handed.Handoff) != 64 {
+		t.Fatalf("handed %+v (%v), imported %+v (%v)", handed, ok1, imported, ok2)
+	}
+	// Another release, another source, another sandbox: no word.
+	for name, known := range map[string]bool{
+		"another target":   second(src.HandedOffAudit("sb-kms", "worker-c", "inc-1")),
+		"another lifetime": second(src.HandedOffAudit("sb-kms", "worker-b", "inc-0")),
+		"another source":   second(dst.ImportedAudit("sb-kms", "worker-z")),
+		"another sandbox":  second(dst.ImportedAudit("sb-other", "worker-a")),
+	} {
+		if known {
+			t.Fatalf("%s: the memory answered for a release it does not hold", name)
+		}
+	}
+}
+
+func second[A, B any](_ A, b B) B { return b }
+
+// The reviewer's probe: an export that carries nothing (here, a chain
+// that failed verification) used to leave the last carry's summary in
+// place, and the leader's compare then failed every try of the move.
+// Every export now answers for its own release.
+func TestAnExportThatCarriesNothingReplacesTheLastSummary(t *testing.T) {
+	ctx := context.Background()
+	src, dst, _, _, _, done := kmsAuditPair(t, false, nil)
+	defer done()
+	emitAudit(t, src, auditRec("att-1", "sb-kms", "inc-1", KindGuestAttestation))
+	sb, err := src.store.Get(ctx, "sb-kms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, err := src.handOffAudit(ctx, sb, "inc-1", "worker-b"); err != nil || a.Handoff == nil {
+		t.Fatalf("first export: %+v %v", a, err)
+	}
+	src.secretAuditChainBroken.Store(true)
+	if a, err := src.handOffAudit(ctx, sb, "inc-1", "worker-c"); err != nil || a.Handoff != nil {
+		t.Fatalf("second export: %+v %v", a, err)
+	}
+	if h, known := src.HandedOffAudit("sb-kms", "worker-c", "inc-1"); !known || h != nil {
+		t.Fatalf("the export that carried nothing: %+v, known %v", h, known)
+	}
+	if _, known := src.HandedOffAudit("sb-kms", "worker-b", "inc-1"); known {
+		t.Fatal("the earlier export still answers")
+	}
+	// The same on the target side: an import that takes nothing in
+	// replaces what the last one took in.
+	if err := dst.importMoveAudit("sb-kms", "inc-1", "team:payments", "worker-a", moveAudit{}); err != nil {
+		t.Fatal(err)
+	}
+	if h, known := dst.ImportedAudit("sb-kms", "worker-a"); !known || h != nil {
+		t.Fatalf("an import of nothing: %+v, known %v", h, known)
+	}
+}
+
+// Each side keeps at most maxMoveAuditEntries sandboxes.
+func TestMoveAuditMemoIsBounded(t *testing.T) {
+	var m moveAuditMemo
+	for i := range maxMoveAuditEntries + 5 {
+		m.handed(fmt.Sprintf("sb-%d", i), moveAuditEntry{peer: "t"})
+	}
+	if n := len(m.handOffs); n != maxMoveAuditEntries {
+		t.Fatalf("%d entries", n)
+	}
+	m.handed(fmt.Sprintf("sb-%d", maxMoveAuditEntries+4), moveAuditEntry{peer: "t2"})
+	if n := len(m.handOffs); n != maxMoveAuditEntries {
+		t.Fatalf("an update made room it did not need: %d", n)
+	}
+}
+
+// The cluster recorded a move from a deleted node: the read checks that a
+// node that answered still holds that handoff. One that took it in at the
+// move but no longer holds it keeps the deleted node in removed, even for a
+// carried kind, and the hint names the move.
+func TestRemovedRuleCatchesADroppedHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		at          time.Time
+		holds       []string
+		err         error
+		wantRemoved []string
+		wantHint    bool
+	}{
+		{name: "the holder still holds it", holds: []string{strings.Repeat("a", 64)}},
+		{name: "the holder dropped it", holds: []string{strings.Repeat("b", 64)}, wantRemoved: []string{"node-old"}, wantHint: true},
+		{name: "the holder cannot say", err: errors.New("old peer"), wantRemoved: []string{"node-old"}},
+		// The reviewer's probe: retention on the holder has since cut the
+		// move's records, as it should. Not a drop.
+		{name: "retention passed the move", at: time.Now().AddDate(0, 0, -40), holds: []string{strings.Repeat("b", 64)}},
+		{name: "a move inside retention", at: time.Now().AddDate(0, 0, -20), holds: []string{strings.Repeat("b", 64)}, wantRemoved: []string{"node-old"}, wantHint: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorded := []cluster.AuditHandoff{{From: "node-old", To: "node-new", Handoff: strings.Repeat("a", 64), Records: 4, Complete: true, Index: 9, At: tc.at}}
+			s := &Service{
+				cluster: &deniedMembersCluster{
+					stubMembersCluster: &stubMembersCluster{
+						Noop:    cluster.NewNoop("node-self", "http://self", ""),
+						members: []cluster.Member{{NodeID: "node-self", Alive: true}, {NodeID: "node-new", InternalURL: "https://new", Alive: true}},
+						placement: cluster.Placement{SandboxID: "sb-moved", OwnerNodeID: "node-new", AuditNodeIDs: []string{"node-old", "node-new"},
+							AuditHandoffs: recorded},
+					},
+					denied: map[string]bool{"node-old": true},
+				},
+				testAuditFetcher: &fakeCarriedFetcher{
+					fakeAuditFetcher: fakeAuditFetcher{pages: map[string]cluster.AuditPeerPage{"node-new": {}}},
+					carried:          map[string][]cluster.AuditCarriedSource{"node-new": {{NodeID: "node-old", Complete: true, Handoffs: tc.holds}}},
+					err:              tc.err,
+				},
+			}
+			s.cfg.SecretAuditRetentionDays = 30
+			t.Cleanup(s.CloseSecretAuditSink)
+			page, err := s.ListSecretAudit(context.Background(), "sb-moved", SecretAuditQuery{Limit: 10, Kind: KindGuestAttestation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(page.Coverage.Removed, tc.wantRemoved) {
+				t.Fatalf("coverage %+v, want removed %v", page.Coverage, tc.wantRemoved)
+			}
+			if got := strings.Contains(page.Coverage.Hint, "no longer holds: 4 records moved from node-old to node-new"); got != tc.wantHint {
+				t.Fatalf("hint %q, want the dropped move named: %v", page.Coverage.Hint, tc.wantHint)
+			}
+		})
+	}
+	if droppedAuditHandoffs(nil, []string{"x"}, nil, nil, time.Time{}) != nil || droppedAuditHint(nil) != "" {
+		t.Fatal("nothing recorded, nothing dropped")
+	}
+}
+
+// The cutoff follows the audit log's retention setting: off (negative)
+// judges every move, zero keeps the crash buffer, a number of days that.
+func TestAuditRetentionCutoff(t *testing.T) {
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	s := &Service{}
+	for days, want := range map[int]time.Time{-1: {}, 0: now.AddDate(0, 0, -secretAuditCrashBufferDays), 30: now.AddDate(0, 0, -30)} {
+		s.cfg.SecretAuditRetentionDays = days
+		if got := s.auditRetentionCutoff(now); !got.Equal(want) {
+			t.Fatalf("days %d: cutoff %v, want %v", days, got, want)
+		}
 	}
 }

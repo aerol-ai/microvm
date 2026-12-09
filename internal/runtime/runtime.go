@@ -151,6 +151,15 @@ type StuckReporter interface {
 	StuckInstance(sandboxID string) error
 }
 
+// InspectAddressReporter says whether a runtime's Inspect reports the
+// address of an instance it runs. The Firecracker driver's never does: its
+// "started" stands for the VM it runs under that sandbox ID, at the address
+// the row records. A runtime without the method reports addresses, and an
+// instance it reports none for is not running at one (a stopped container).
+type InspectAddressReporter interface {
+	InspectReportsAddress() bool
+}
+
 // NetRulesExplainer is a NetRulesReporter whose rules are not host firewall
 // rules: pod mode's sandbox pods, held by the egress gateway behind the
 // sandbox namespace's NetworkPolicy. While NetRulesEnabled is false,

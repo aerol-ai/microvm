@@ -22,6 +22,10 @@ var fcTapSubnet = netip.MustParsePrefix("172.16.0.0/16")
 
 func (firewalledFC) EgressTapSubnet() (netip.Prefix, bool) { return fcTapSubnet, true }
 
+// InspectReportsAddress: as the Firecracker driver, Inspect reports no
+// guest IP (runtime.InspectAddressReporter).
+func (firewalledFC) InspectReportsAddress() bool { return false }
+
 // TestFirecrackerEgress (Phase 4): with the guest firewall, block-all and
 // CIDR lists reach the driver at create and change live; rules stay 501
 // (CEO D14).

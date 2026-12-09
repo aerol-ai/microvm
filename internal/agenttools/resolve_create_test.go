@@ -150,13 +150,17 @@ func TestGetOrCreate(t *testing.T) {
 
 	t.Run("creates with provenance tag", func(t *testing.T) {
 		tools, fake, _ := newTestTools(t, SourceMCP)
-		res, err := tools.GetOrCreate(ctx, CreateSpec{Name: "agent", Image: "alpine", Tags: map[string]string{"team": "x"}, Lifecycle: DefaultMCPLifecycle(), BlockNetwork: true, CPU: 1, MemoryMB: 512, Runtime: "docker", Env: map[string]string{"A": "1"}})
+		res, err := tools.GetOrCreate(ctx, CreateSpec{Name: "agent", Image: "alpine", Tags: map[string]string{"team": "x"}, Lifecycle: DefaultMCPLifecycle(), BlockNetwork: true, CPU: 1, MemoryMB: 512, Runtime: "docker", Env: map[string]string{"A": "1"},
+			Placement: &models.PlacementRule{Zone: "us-east-1b"}})
 		if err != nil || !res.Created || res.Sandbox.Name != "agent" {
 			t.Fatalf("GetOrCreate = (%+v, %v)", res, err)
 		}
 		fake.Observe(func(s *agenttoolstest.Server) {
 			if s.LastCreate.Tags[CreatedByTag] != "mcp" || s.LastCreate.Tags["team"] != "x" {
 				t.Fatalf("create tags = %v", s.LastCreate.Tags)
+			}
+			if s.LastCreate.Placement == nil || s.LastCreate.Placement.Zone != "us-east-1b" {
+				t.Fatalf("placement = %+v, want zone us-east-1b", s.LastCreate.Placement)
 			}
 			if s.LastCreate.Lifecycle == nil || s.LastCreate.Lifecycle.StopIfIdleFor.Minutes() != 30 || s.LastCreate.Lifecycle.DestroyIfIdleFor.Hours() != 24 {
 				t.Fatalf("lifecycle = %+v", s.LastCreate.Lifecycle)

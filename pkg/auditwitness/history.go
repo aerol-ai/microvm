@@ -24,6 +24,8 @@ type WitnessedHead struct {
 	VersionID    string
 	// Day is the UTC date in the key, as the node's clock saw it.
 	Day string
+	// Handoff is the note a move's pinned head carries, or nil.
+	Handoff *HandoffNote
 }
 
 // History is one node's witnessed heads in witness order, oldest first.
@@ -222,7 +224,7 @@ func (r *Reader) history(ctx context.Context, nodeID string, since time.Time, un
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			hex, err := w.readVersion(ctx, nodeID, first.Key, first.VersionID)
+			rec, err := w.readVersion(ctx, nodeID, first.Key, first.VersionID)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -232,7 +234,7 @@ func (r *Reader) history(ctx context.Context, nodeID string, since time.Time, un
 				return
 			}
 			for _, i := range idx {
-				heads[i].HeadHex = hex
+				heads[i].HeadHex, heads[i].Handoff = rec.HeadHex, rec.Handoff
 			}
 		}()
 	}
@@ -302,27 +304,28 @@ func (w *s3Witness) currentHead(ctx context.Context, nodeID, key string) (*Witne
 	if err != nil {
 		return nil, fmt.Errorf("audit witness reader: %s: %w", key, err)
 	}
-	return &WitnessedHead{HeadHex: rec.HeadHex, LastModified: aws.ToTime(out.LastModified).UTC(), Key: key, VersionID: aws.ToString(out.VersionId), Day: dayOfKey(key)}, nil
+	return &WitnessedHead{HeadHex: rec.HeadHex, LastModified: aws.ToTime(out.LastModified).UTC(), Key: key, VersionID: aws.ToString(out.VersionId), Day: dayOfKey(key),
+		Handoff: rec.Handoff}, nil
 }
 
-func (w *s3Witness) readVersion(ctx context.Context, nodeID, key, versionID string) (string, error) {
+func (w *s3Witness) readVersion(ctx context.Context, nodeID, key, versionID string) (HeadRecord, error) {
 	out, err := w.api.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(w.bucket), Key: aws.String(key), VersionId: aws.String(versionID)})
 	if err != nil {
-		return "", fmt.Errorf("audit witness reader: read %s version %s: %w", key, versionID, err)
+		return HeadRecord{}, fmt.Errorf("audit witness reader: read %s version %s: %w", key, versionID, err)
 	}
 	defer out.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(out.Body, maxHeadBody+1))
 	if err != nil {
-		return "", fmt.Errorf("audit witness reader: read %s version %s: %w", key, versionID, err)
+		return HeadRecord{}, fmt.Errorf("audit witness reader: read %s version %s: %w", key, versionID, err)
 	}
 	if len(body) > maxHeadBody {
-		return "", fmt.Errorf("audit witness reader: %s version %s is larger than any head record", key, versionID)
+		return HeadRecord{}, fmt.Errorf("audit witness reader: %s version %s is larger than any head record", key, versionID)
 	}
 	rec, err := ParseHeadRecord(body, nodeID)
 	if err != nil {
-		return "", fmt.Errorf("audit witness reader: %s version %s: %w", key, versionID, err)
+		return HeadRecord{}, fmt.Errorf("audit witness reader: %s version %s: %w", key, versionID, err)
 	}
-	return rec.HeadHex, nil
+	return rec, nil
 }
 
 // dayOfKey returns the date in ".../day=<date>/head.json".
