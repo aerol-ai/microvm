@@ -71,6 +71,7 @@ func TestClassify(t *testing.T) {
 		// (issue #1343).
 		{"image pull unavailable", fmt.Errorf("%w: image pull for %q backing off after recent failure", models.ErrImagePullUnavailable, "r.example/a:1"), http.StatusServiceUnavailable, imagePullRetryAfterSeconds, models.ErrorCodeImagePullUnavailable, ErrKindOther},
 		{"cluster finalization", service.ErrClusterFinalizationUnavailable, http.StatusServiceUnavailable, 5, "", ErrKindOther},
+		{"port record unavailable", fmt.Errorf("%w: cluster: remove exposed port: no leader", service.ErrPortRecordUnavailable), http.StatusServiceUnavailable, 5, "", ErrKindOther},
 		{"wake circuit open", service.ErrWakeCircuitOpen, http.StatusServiceUnavailable, 60, "", ErrKindOther},
 		{"manually stopped", service.ErrSandboxManuallyStopped, http.StatusConflict, 0, "", ErrKindOther},
 		{"not running", service.ErrSandboxNotRunning, http.StatusConflict, 0, "", ErrKindSandboxNotRunning},

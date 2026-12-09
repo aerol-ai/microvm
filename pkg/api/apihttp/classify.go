@@ -256,6 +256,8 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusTooManyRequests, RetryAfter: 1, Message: service.ErrSecretAuditBusy.Error()}
 	case errors.Is(err, service.ErrSecretAuditChainBroken):
 		return Classification{Status: http.StatusServiceUnavailable, Message: service.ErrSecretAuditChainBroken.Error()}
+	case errors.Is(err, service.ErrPortRecordUnavailable):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Message: service.ErrPortRecordUnavailable.Error()}
 	case errors.Is(err, service.ErrClusterFinalizationUnavailable):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Message: service.ErrClusterFinalizationUnavailable.Error()}
 
