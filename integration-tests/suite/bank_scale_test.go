@@ -349,56 +349,23 @@ func TestBankExecThroughput(t *testing.T) {
 	})
 }
 
-// bankNodeVitals is what the churn soak samples on every node.
-type bankNodeVitals struct {
-	RSSKB    int64 `json:"rss_kb"`
-	FDs      int64 `json:"fds"`
-	Threads  int64 `json:"threads"`
-	Veths    int64 `json:"veths"`
-	Taps     int64 `json:"taps"`
-	FWRules  int64 `json:"fw_rules"`
-	MemAvail int64 `json:"mem_avail_kb"`
-}
+// bankNodeVitals is what the churn soak samples on every node. The script
+// and the parser live in the harness, outside the integration build tag,
+// so the rule that refuses a bad sample is tested offline.
+type bankNodeVitals = harness.BankNodeVitals
 
+// bankSampleVitals samples node. The sample is an error when
+// sandboxd.service has no main process, or when that process ended before
+// it was read (harness.ParseBankVitals): the baseline then stops the soak,
+// and a sample during it is skipped instead of counting as zero memory.
 func bankSampleVitals(t *testing.T, node harness.IntegrationNode) (bankNodeVitals, error) {
 	t.Helper()
 	target, _ := harness.SSHTarget(node)
-	out, err := harness.SSHRun(t, target, `sudo sh -c 'p=$(pidof sandboxd | cut -d" " -f1)
-echo rss=$(awk "/VmRSS/ {print \$2}" /proc/$p/status)
-echo fds=$(ls /proc/$p/fd | wc -l)
-echo threads=$(awk "/Threads/ {print \$2}" /proc/$p/status)
-echo veths=$(ip -o link show type veth 2>/dev/null | wc -l)
-echo taps=$(ip -o link show type tun 2>/dev/null | wc -l)
-echo fw=$( (iptables-save 2>/dev/null; nft list ruleset 2>/dev/null) | wc -l)
-echo avail=$(awk "/MemAvailable/ {print \$2}" /proc/meminfo)'`)
+	out, err := harness.SSHRun(t, target, harness.BankVitalsScript)
 	if err != nil {
 		return bankNodeVitals{}, fmt.Errorf("%v: %s", err, out)
 	}
-	var v bankNodeVitals
-	for _, l := range strings.Split(out, "\n") {
-		k, val, ok := strings.Cut(strings.TrimSpace(l), "=")
-		if !ok {
-			continue
-		}
-		n, _ := strconv.ParseInt(strings.TrimSpace(val), 10, 64)
-		switch k {
-		case "rss":
-			v.RSSKB = n
-		case "fds":
-			v.FDs = n
-		case "threads":
-			v.Threads = n
-		case "veths":
-			v.Veths = n
-		case "taps":
-			v.Taps = n
-		case "fw":
-			v.FWRules = n
-		case "avail":
-			v.MemAvail = n
-		}
-	}
-	return v, nil
+	return harness.ParseBankVitals(out)
 }
 
 // churn runs workers that each loop create → exec → destroy until stop,

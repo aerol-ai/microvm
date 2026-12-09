@@ -322,6 +322,24 @@ func TestSPAPodLegIsWired(t *testing.T) {
 	}
 }
 
+// fckind's two diagnostics in a worker's agent find the sandboxd daemon by
+// its whole command line (pgrep -fx), as m2-eks's lease check does
+// (TestM2EKSLeaseStopsOnlyTheDaemon). Plain pgrep -x matches by name, and
+// the egress gateway is named sandboxd too; it is the oldest one, and so
+// the first pgrep lists, once the agent has restarted.
+func TestFckindDiagnosticsFindTheDaemon(t *testing.T) {
+	raw, err := os.ReadFile(k8sFile(t, "fckind", "userdata.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(raw), "$(pgrep -fx sandboxd | head -1)/"); n != 2 {
+		t.Errorf("fckind/userdata.sh reads the daemon by pgrep -fx in %d places, want 2", n)
+	}
+	if strings.Contains(string(raw), "pgrep -x sandboxd") {
+		t.Error("fckind/userdata.sh finds sandboxd by name (pgrep -x), which can pick the egress gateway")
+	}
+}
+
 // EC2 takes at most 16 KB of user data, and fckind's goes gzipped (as
 // launch.py and fckind.sh send it), with a presigned link in it: about
 // 1.6 KB, most of it a session token that does not compress. At that size

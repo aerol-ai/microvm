@@ -439,22 +439,26 @@ c_lease() {
   m="$(machine_of "$w")"
   sid="$(pin_to "$w" create "$(vm "$rt" '"failover":{"policy":"recreate"}')")"; made "$sid"
   [[ -n "$sid" ]] || { result FAIL "$p-lease" "no sandbox"; return 0; }
-  # The agent's sandboxd, found by name in the pod's shared process list.
-  # shellcheck disable=SC2016 # expands in the pod
-  k -n "$workers" exec "$w" -c agent -- sh -c 'for d in /proc/[0-9]*; do [ "$(cat $d/comm 2>/dev/null)" = sandboxd ] && kill -STOP ${d#/proc/}; done; true' >/dev/null
+  # The sandboxd daemon only. In single mode the pod shares one process
+  # list, and more than the daemon is named sandboxd there: the egress
+  # gateway (/usr/local/bin/sandboxd egress-gateway) and the daemon's own
+  # children (the full path and a flag, such as the WASM workers) run the
+  # same binary. The agent starts the daemon with `exec sandboxd`, so only its
+  # whole command line is exactly sandboxd (-fx).
+  k -n "$workers" exec "$w" -c agent -- sh -c 'pkill -STOP -fx sandboxd; true' >/dev/null
   echo "$w" > "$sd/check-stopped-agent"
   t0=$(now)
   if wait_until 600 "$sid made again on another worker" moved_and_answers "$sid" "$w"; then
     frz="$(node_sh "$m" "for f in \$(grep -la -- '$(idpat "$sid")' /proc/[0-9]*/cmdline 2>/dev/null); do d=\${f%/cmdline}; g=\$(sed -n 's/^0:://p' \$d/cgroup); echo \"VM pid \${d#/proc/} frozen=\$(sed -n 's/^frozen //p' /sys/fs/cgroup\$g/cgroup.events)\"; done")"
     echo "$frz" | ev "$sd/evidence/$p-lease.txt"
     if [[ "$dry" == 1 ]] || grep -q 'frozen=1' <<<"$frz"; then
-      result PASS "$p-lease-fence" "$sid made again on $(owner "$sid") $(( $(now) - t0 ))s after $w's sandboxd stopped; the old copy is frozen ($(tr '\n' ' ' <<<"$frz"))"
+      result PASS "$p-lease-fence" "$sid made again on $(owner "$sid") $(( $(now) - t0 ))s after $w's sandboxd daemon stopped; the old copy is frozen ($(tr '\n' ' ' <<<"$frz"))"
     elif [[ -z "$frz" ]]; then result NOT-PROVEN "$p-lease-fence" "no process of the old copy left to read on $m"
     else result FAIL "$p-lease-fence" "the old copy runs on beside the new one: $(tr '\n' ' ' <<<"$frz")"; fi
   else result FAIL "$p-lease-fence" "$sid not made again elsewhere within 600 s"; fi
   # The kubelet may restart a stopped agent (its liveness probe); a restart
   # changes what the fence saw, so it is written down.
-  result INFO "$p-lease-agent" "$w's containers while its sandboxd was stopped: $(restarts "$w" 2>/dev/null || echo unknown)"
+  result INFO "$p-lease-agent" "$w's containers while its sandboxd daemon was stopped: $(restarts "$w" 2>/dev/null || echo unknown)"
   continue_agent
   gone=0
   if [[ "$dry" == 1 ]]; then gone=1; else
@@ -463,18 +467,17 @@ c_lease() {
       sleep 5
     done
   fi
-  if [[ "$gone" == 1 ]]; then result PASS "$p-lease-cleanup" "once $w's sandboxd ran again, the old copy of $sid was gone from $m"
-  else result FAIL "$p-lease-cleanup" "the old copy of $sid still runs on $m 120 s after $w's sandboxd ran again"; fi
+  if [[ "$gone" == 1 ]]; then result PASS "$p-lease-cleanup" "once $w's sandboxd daemon ran again, the old copy of $sid was gone from $m"
+  else result FAIL "$p-lease-cleanup" "the old copy of $sid still runs on $m 120 s after $w's sandboxd daemon ran again"; fi
   drop_made
 }
-# continue_agent: SIGCONT to the sandboxd c_lease stopped, if any (also
-# from the check's exit handler).
+# continue_agent: SIGCONT to the sandboxd daemon c_lease stopped, if any
+# (also from the check's exit handler). The same -fx match as the stop.
 continue_agent() {
   [[ -s "$sd/check-stopped-agent" ]] || return 0
   local w
   w="$(cat "$sd/check-stopped-agent")"
-  # shellcheck disable=SC2016 # expands in the pod
-  k -n "$workers" exec "$w" -c agent -- sh -c 'for d in /proc/[0-9]*; do [ "$(cat $d/comm 2>/dev/null)" = sandboxd ] && kill -CONT ${d#/proc/}; done; true' >/dev/null || true
+  k -n "$workers" exec "$w" -c agent -- sh -c 'pkill -CONT -fx sandboxd; true' >/dev/null || true
   : > "$sd/check-stopped-agent"
 }
 

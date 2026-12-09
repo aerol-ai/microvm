@@ -518,10 +518,12 @@ func TestM1VMBuildOnlySkipsTheTiming(t *testing.T) {
 	}
 }
 
-// In build only, install_mode installs split without the V8 runtime and
-// writes no bench settings and restarts nothing: install.sh's arguments,
-// with every system call recorded by a stub.
-func TestM1VMBuildOnlyInstallsWithoutTheTimingSetup(t *testing.T) {
+// m1VMInstallMode runs vm-userdata.sh's install_mode split with BUILD_ONLY=1
+// and every system call recorded by a stub. stubs is each stub's body after
+// the line that records the call; install.sh's stub only records. env is
+// added to the run's environment. It returns the record, say lines too.
+func m1VMInstallMode(t *testing.T, stubs map[string]string, env ...string) string {
+	t.Helper()
 	bash := bash4(t)
 	dir := t.TempDir()
 	calls := filepath.Join(dir, "calls")
@@ -533,7 +535,7 @@ func TestM1VMBuildOnlyInstallsWithoutTheTimingSetup(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := "#!/bin/sh\necho \"$(basename \"$0\") $*\" >> " + shellQuote(calls) + "\n"
-	for n, extra := range map[string]string{"install": "", "systemctl": "echo active\n", "curl": "", "ps": "echo sandboxd\n", "findmnt": "echo shared\n"} {
+	for n, extra := range stubs {
 		mustWrite(t, filepath.Join(bin, n), rec+extra)
 		if err := os.Chmod(filepath.Join(bin, n), 0o755); err != nil {
 			t.Fatal(err)
@@ -550,11 +552,18 @@ func TestM1VMBuildOnlyInstallsWithoutTheTimingSetup(t *testing.T) {
 	script := "BUILD_ONLY=1\nsay() { echo \"say $*\" >> " + shellQuote(calls) + "; }\n" + m1VMFunc(t, src, "install_mode") + "install_mode split\n"
 	cmd := exec.Command(bash, "-c", script)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd.Env = append(append(os.Environ(), env...), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("install_mode split: %v\n%s", err, out)
 	}
-	got := readLog(t, calls)
+	return readLog(t, calls)
+}
+
+// In build only, install_mode installs split without the V8 runtime and
+// writes no bench settings and restarts nothing: install.sh's arguments,
+// with every system call recorded by a stub.
+func TestM1VMBuildOnlyInstallsWithoutTheTimingSetup(t *testing.T) {
+	got := m1VMInstallMode(t, map[string]string{"install": "", "systemctl": "echo active\n", "curl": "", "ps": "echo sandboxd\n", "findmnt": "echo shared\n"})
 	if !regexp.MustCompile(`(?m)^install\.sh --with-containerd-engine --privilege-mode split --public-host 127\.0\.0\.1 --pat-token \S* ?--build-from-source$`).MatchString(got) {
 		t.Errorf("install.sh was not run in split without --with-isolate:\n%s", got)
 	}
@@ -565,6 +574,47 @@ func TestM1VMBuildOnlyInstallsWithoutTheTimingSetup(t *testing.T) {
 	}
 	if !strings.Contains(got, "say installed split in ") {
 		t.Errorf("no installed line:\n%s", got)
+	}
+}
+
+// The installed line names the user of sandboxd.service's main process
+// (its MainPID), as vm-build.py's graded check does, not the first process
+// named sandboxd. The egress gateway runs the same binary as its own user,
+// and the live T6 run (t6-build-1-vm) printed that user. ps -C here lists
+// the gateway first, as on that run. No main process says none; a main
+// process that is gone before ps reads it says unknown. The helper field
+// is what systemctl is-active printed, on the same line: it prints a state
+// and fails for every state but active (inactive when the unit is not
+// there), so a `|| echo none` after it put a stray none on a line of its
+// own. Nothing printed says none. The line is the last thing recorded.
+func TestM1VMInstalledLineNamesTheMainProcessUser(t *testing.T) {
+	stubs := map[string]string{"install": "", "curl": "",
+		"systemctl": `case "$*" in
+  "show -p MainPID --value sandboxd.service") echo "$W_SD_MAINPID" ;;
+  "is-active aerolvm-rootd") [ -z "$W_ROOTD" ] || echo "$W_ROOTD"; [ "$W_ROOTD" = active ] ;;
+  *) echo active ;;
+esac
+`,
+		"ps": `case "$*" in
+  "-o user= -p 4242") echo sandboxd ;;
+  "-o user= -C sandboxd") printf 'aerolvm-egress\nsandboxd\n' ;;
+  *) exit 1 ;;
+esac
+`}
+	for _, tc := range []struct{ mainPID, rootd, user, helper string }{
+		{"4242", "active", "sandboxd", "active"},
+		{"0", "active", "none", "active"},
+		{"", "active", "none", "active"},
+		{"4243", "active", "unknown", "active"},
+		{"4242", "inactive", "sandboxd", "inactive"},
+		{"4242", "failed", "sandboxd", "failed"},
+		{"4242", "", "sandboxd", "none"},
+	} {
+		got := m1VMInstallMode(t, stubs, "W_SD_MAINPID="+tc.mainPID, "W_ROOTD="+tc.rootd)
+		want := "; sandboxd user " + tc.user + "; helper " + tc.helper
+		if !regexp.MustCompile(`(?m)^say installed split in \d+s` + regexp.QuoteMeta(want) + `\n?\z`).MatchString(got) {
+			t.Errorf("MainPID %q, rootd %q: the record does not end with the installed line %q:\n%s", tc.mainPID, tc.rootd, want, got)
+		}
 	}
 }
 

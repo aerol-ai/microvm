@@ -353,7 +353,7 @@ YAML
   # What a worker is running with, and what it reports.
   local w0
   w0=$($kw get pods -l app.kubernetes.io/component=worker -o name | head -1)
-  say "warm worker ${w0#pod/} env: $($kw exec "$w0" -c agent -- sh -c 'tr "\0" "\n" < /proc/$(pgrep -x sandboxd | head -1)/environ | grep -E "^SB_(CONTAINERD_POOL|CONTAINER_RUNTIME|DOCKER_READY|CONTAINER_ENGINE)" | sort' 2>&1 | tr '\n' ' ')"
+  say "warm worker ${w0#pod/} env: $($kw exec "$w0" -c agent -- sh -c 'tr "\0" "\n" < /proc/$(pgrep -fx sandboxd | head -1)/environ | grep -E "^SB_(CONTAINERD_POOL|CONTAINER_RUNTIME|DOCKER_READY|CONTAINER_ENGINE)" | sort' 2>&1 | tr '\n' ' ')"
   $kw port-forward "$w0" $port:21212 >/dev/null 2>&1 & pf=$!
   sleep 2
   say "warm worker metrics: HTTP $(curl -s -m 5 -o /root/wm.txt -w '%{http_code}' -H "Authorization: Bearer $tok" http://127.0.0.1:$port/v1/metrics); $(grep -E '^aerolvm_containerd_pool_(parked|hits_total|misses_total|spawn_fails_total)' /root/wm.txt | tr '\n' ' ')"
@@ -868,7 +868,7 @@ id=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("id",""))' "
 say "create (cold, image to disk): $(( ($(date +%s%N) - t0) / 1000000 )) ms: $(head -c 300 <<<"$out")"
 if [ -z "$id" ]; then
   k logs $pod -c agent 2>&1 | grep -iE 'firecracker|vmm|tap|jailer|error' | grep -v 'request complete\|ssh handshake' | tail -8 | cut -c1-400 | sed 's/^/FCK   agent: /'
-  k exec $pod -c agent -- sh -c 'ip -d link show 2>&1 | grep -A2 fctap; echo "sandboxd netns $(readlink /proc/$(pgrep -x sandboxd | head -1)/ns/net), agent netns $(readlink /proc/self/ns/net)"; ls -ln /dev/net/tun' 2>&1 | sed 's/^/FCK   diag: /'
+  k exec $pod -c agent -- sh -c 'ip -d link show 2>&1 | grep -A2 fctap; echo "sandboxd netns $(readlink /proc/$(pgrep -fx sandboxd | head -1)/ns/net), agent netns $(readlink /proc/self/ns/net)"; ls -ln /dev/net/tun' 2>&1 | sed 's/^/FCK   diag: /'
   finish
 fi
 ex() { api -X POST http://127.0.0.1:$port/v1/sandboxes/$id/toolbox/process/execute -d "{\"command\":\"$1\"}" | head -c 300; }
