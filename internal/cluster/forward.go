@@ -161,8 +161,9 @@ func newPeerReverseProxy(baseURL string, rt http.RoundTripper, pc *proxyCache) (
 // IMPORTANT: a hard network/TLS failure on the internal channel must NOT
 // silently fall back to the public path — that would defeat the cert-pinned
 // security promise B3 is meant to enforce. The reverse proxy's ErrorHandler
-// surfaces such failures as 502 to the original caller, who can then retry
-// against a different peer.
+// answers such failures in fixed words (writeForwardFailure): a 503 with
+// Retry-After when the dial failed, so the call never left this node, and
+// a 502 otherwise, as the peer may have run it.
 func (c *Cluster) ForwardHTTP(target Endpoint, w http.ResponseWriter, r *http.Request) {
 	SetPeerNodeIDHeader(r, c.nodeID)
 	forwardHTTPWithMetrics(c.mtlsProxies, c.ClientForPeer, target, w, r)

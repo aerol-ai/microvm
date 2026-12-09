@@ -143,7 +143,7 @@ func postPeerJSON(ctx context.Context, client *http.Client, endpoint, selfID, pa
 	if pat != "" {
 		req.Header.Set("Authorization", "Bearer "+pat)
 	}
-	resp, err := doPeer(client, req)
+	resp, err := DoPeer(client, req)
 	if err != nil {
 		return fmt.Errorf("cluster: peer request: %w", err)
 	}

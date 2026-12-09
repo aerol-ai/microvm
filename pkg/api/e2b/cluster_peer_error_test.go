@@ -20,7 +20,7 @@ import (
 )
 
 // agentPeerFailure is what a worker or ingress node's cluster agent returns
-// when its call to a server failed in transport (doPeer), and the answer a
+// when its call to a server failed in transport (DoPeer), and the answer a
 // create must give for it. The transport error still names the server's
 // address; the answer must not.
 type agentPeerFailure struct {

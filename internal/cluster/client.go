@@ -1466,7 +1466,7 @@ func (c *Cluster) doLeaderLifecycle(ctx context.Context, client *http.Client, en
 	if c.patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.patToken)
 	}
-	resp, err := doPeer(client, req)
+	resp, err := DoPeer(client, req)
 	if err != nil {
 		return fmt.Errorf("cluster: lifecycle request: %w", err)
 	}
@@ -2035,12 +2035,12 @@ func (c *Cluster) doLeaderApply(ctx context.Context, client *http.Client, endpoi
 	if c.patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.patToken)
 	}
-	resp, err := doPeer(client, req)
+	resp, err := DoPeer(client, req)
 	if err != nil {
 		// A TLS failure (the leader's certificate does not verify, or it
 		// refused this node's) is not a leader change: every retry fails
 		// the same way until an operator fixes the certificates. It is
-		// ErrClusterTLS (doPeer), answered at once, and logged here with
+		// ErrClusterTLS (DoPeer), answered at once, and logged here with
 		// the endpoint; the error carries the TLS reason, not the address.
 		if errors.Is(err, ErrClusterTLS) {
 			c.logLeaderTLSFailure(endpoint, err)
@@ -2056,7 +2056,7 @@ func (c *Cluster) doLeaderApply(ctx context.Context, client *http.Client, endpoi
 			return fmt.Errorf("%w: leader-forward apply: %v", ErrNotLeader, err)
 		}
 		// The caller's deadline ended during the forward (a slow leader):
-		// doPeer's error around the context error, without the URL, which
+		// DoPeer's error around the context error, without the URL, which
 		// names the leader's internal address. Before a connection it is
 		// ErrPeerUnavailable (a 503: nothing was sent); after one it is
 		// ErrPeerReplyLost (a 504: the leader may have applied it).
@@ -2332,7 +2332,7 @@ func (c *Cluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string
 	if c.patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.patToken)
 	}
-	resp, err := doPeer(c.ClientForPeer(leader), req)
+	resp, err := DoPeer(c.ClientForPeer(leader), req)
 	if err != nil {
 		return nil, fmt.Errorf("cluster: authoritative placement read: %w", err)
 	}

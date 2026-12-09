@@ -181,14 +181,14 @@ func fetchSandboxAuditFromPeer(ctx context.Context, client *http.Client, pat, se
 	if pat != "" {
 		req.Header.Set("Authorization", "Bearer "+pat)
 	}
-	resp, err := doPeer(client, req)
+	resp, err := DoPeer(client, req)
 	if err != nil {
 		return AuditPeerPage{}, err
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return AuditPeerPage{}, fmt.Errorf("peer %s returned %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
+		return AuditPeerPage{}, fmt.Errorf("peer returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var page AuditPeerPage
 	if len(body) == 0 {

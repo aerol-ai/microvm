@@ -1,12 +1,16 @@
 package cluster
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"strings"
 	"sync/atomic"
+	"syscall"
 )
 
 // A call to another cluster node that failed in transport is one of two
@@ -31,37 +35,106 @@ var (
 	ErrPeerReplyLost = errors.New("cluster: a call to another cluster node may have run, and its answer was lost")
 )
 
-// doPeer is how this package sends every request to another cluster node.
-// net/http wraps a transport failure in a *url.Error whose text names the
-// peer's internal URL, and these errors reach API answers (a facade's 400,
-// a create's 500). This is the one place that drops the URL and names the
-// failure: ErrClusterTLS for TLS no retry fixes (isPeerTLSFailure),
-// ErrPeerUnavailable when no connection was ready, and ErrPeerReplyLost
-// once one was. Both keep the transport error inside (errors.Is and
-// errors.As still see a dial error, a timeout, a context error), but not
-// the URL. A call that got a response returns it as is; its status is the
-// caller's to read. TestPeerCallsGoThroughDoPeer keeps new peer calls on
-// this path.
+// DoPeer is how a node sends every request to another cluster node: this
+// package's calls, and the API's own (an image build, a template build, a
+// list fan-out). net/http wraps a transport failure in a *url.Error whose
+// text names the peer's internal URL, and the transport error inside names
+// the peer's (and this node's) IP and port. These errors reach API answers
+// (a facade's 400, a create's 500, a leader-forwarded write's 503), some
+// after a caller flattened them with %v. This is the one place that names
+// the failure without them: ErrClusterTLS for TLS no retry fixes
+// (isPeerTLSFailure), ErrPeerUnavailable when no connection was ready,
+// and ErrPeerReplyLost once one was, each around a peerTransportError. A
+// call that got a response returns it as is; its status is the caller's
+// to read.
+// TestPeerCallsGoThroughDoPeer keeps new peer calls on this path.
 //
 // "Had a connection" is httptrace's GotConn: nothing can be written before
 // it, so a failure before it never reached the peer. After it, the request
 // may be on the wire. A reused connection the peer had closed also counts
 // as reached, though the peer saw nothing: that errs toward "may have
 // run", the side that never makes a create twice.
-func doPeer(client *http.Client, req *http.Request) (*http.Response, error) {
+func DoPeer(client *http.Client, req *http.Request) (*http.Response, error) {
 	var gotConn atomic.Bool
 	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) }}
 	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
 	if err == nil {
 		return resp, nil
 	}
+	failure := &peerTransportError{err: withoutURL(err)}
 	if isPeerTLSFailure(err) {
-		return nil, fmt.Errorf("%w: %w", ErrClusterTLS, withoutURL(err))
+		return nil, fmt.Errorf("%w: %w", ErrClusterTLS, failure)
 	}
 	if !gotConn.Load() {
-		return nil, fmt.Errorf("%w: %w", ErrPeerUnavailable, withoutURL(err))
+		return nil, fmt.Errorf("%w: %w", ErrPeerUnavailable, failure)
 	}
-	return nil, fmt.Errorf("%w: %w", ErrPeerReplyLost, withoutURL(err))
+	return nil, fmt.Errorf("%w: %w", ErrPeerReplyLost, failure)
+}
+
+// peerTransportError is a failed peer call's transport error. Its text
+// says what failed ("dial tcp: connection refused", "read tcp: connection
+// reset by peer", "context deadline exceeded") and never where: no IP,
+// port, host name or URL, and no certificate names. Unwrap gives the
+// real error, so errors.Is and errors.As still see the dial error, the
+// timeout, the context error and the TLS error, and peerCallDetail gives
+// a log line the real text.
+type peerTransportError struct{ err error }
+
+func (e *peerTransportError) Error() string {
+	cause := peerFailureCause(e.err)
+	var op *net.OpError
+	if errors.As(e.err, &op) && op.Op != "" && op.Op != "remote error" {
+		if op.Net != "" {
+			return op.Op + " " + op.Net + ": " + cause
+		}
+		return op.Op + ": " + cause
+	}
+	return cause
+}
+
+func (e *peerTransportError) Unwrap() error { return e.err }
+
+// peerFailureCause is the reason in a peerTransportError's text. It reads
+// only values whose text names no place: the context errors, a syscall
+// errno, EOF, and fixed words for a TLS failure, a name lookup and a
+// timeout. Anything else is "transport failure"; the log has the detail.
+func peerFailureCause(err error) string {
+	var errno syscall.Errno
+	var dns *net.DNSError
+	var ne net.Error
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded.Error()
+	case errors.Is(err, context.Canceled):
+		return context.Canceled.Error()
+	case isPeerTLSFailure(err):
+		return "TLS handshake failed"
+	case errors.As(err, &errno):
+		return errno.Error()
+	case errors.As(err, &dns):
+		return "name lookup failed"
+	case errors.As(err, &ne) && ne.Timeout():
+		return "i/o timeout"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return io.ErrUnexpectedEOF.Error()
+	case errors.Is(err, io.EOF):
+		return io.EOF.Error()
+	}
+	return "transport failure"
+}
+
+// peerCallDetail is err's text with a peerTransportError's real text in
+// place of its address-free one, for a log line: an operator needs the
+// peer's address and the certificate's names. Never put it in an answer.
+func peerCallDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	var failure *peerTransportError
+	if !errors.As(err, &failure) {
+		return err.Error()
+	}
+	return strings.Replace(err.Error(), failure.Error(), failure.err.Error(), 1)
 }
 
 // PeerCallTimedOut reports whether err is an ErrPeerReplyLost that ran out

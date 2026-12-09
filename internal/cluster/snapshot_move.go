@@ -786,7 +786,7 @@ func FetchMoveBundle(ctx context.Context, c Client, source, sandboxID string, w 
 	// pull was cut off mid-stream (F35, p5-move-5).
 	streaming := *client
 	streaming.Timeout = 0
-	resp, err := doPeer(&streaming, req)
+	resp, err := DoPeer(&streaming, req)
 	if err != nil {
 		return err
 	}

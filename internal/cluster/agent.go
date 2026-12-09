@@ -1909,9 +1909,9 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 	if a.patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+a.patToken)
 	}
-	resp, err := doPeer(client, req)
+	resp, err := DoPeer(client, req)
 	if err != nil {
-		// doPeer named the failure without the server's URL: ErrClusterTLS
+		// DoPeer named the failure without the server's URL: ErrClusterTLS
 		// (logged here with the endpoint, so a create entering on a worker
 		// or an ingress node gets the API's fixed 500, as on a server),
 		// ErrPeerUnavailable (never reached the server: a retryable 503) or

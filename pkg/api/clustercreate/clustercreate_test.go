@@ -9,9 +9,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -957,6 +957,7 @@ func TestPrepare_ReservePaths(t *testing.T) {
 		prevWait := ownerCatchUpWait
 		ownerCatchUpWait = 100 * time.Millisecond
 		t.Cleanup(func() { ownerCatchUpWait = prevWait })
+		peer := realPeerFailures(t)
 		tests := []struct {
 			name           string
 			err            error
@@ -972,6 +973,8 @@ func TestPrepare_ReservePaths(t *testing.T) {
 			// wantNot are words the answer must not carry (an internal address,
 			// a certificate host).
 			wantNot []string
+			// wantMessage, when set, is the whole answer.
+			wantMessage string
 		}{
 			{
 				name:           "preferred_id_conflict_local_owner_reuses_reservation",
@@ -1060,18 +1063,20 @@ func TestPrepare_ReservePaths(t *testing.T) {
 				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"10.0.3.17", "7443"}},
 			{name: "cluster_tls_is_a_fixed_500", err: fmt.Errorf("%w: leader-forward apply: tls: failed to verify certificate: x509: certificate is valid for node-7.internal, not 10.0.3.17", cluster.ErrClusterTLS),
 				wantStatus: http.StatusInternalServerError, wantNot: []string{"x509", "node-7", "10.0.3.17"}},
-			// Errors the API table does not know, from a call between nodes:
-			// fixed words with a short Retry-After, never the URL. A slow
-			// leader on a server node (the reserve's deadline ends during the
-			// forward), with and without the *url.Error the forward used to
-			// keep, and a raw transport error from a worker or ingress node's
-			// control-plane call.
-			{name: "slow_leader_deadline_hides_the_address", err: fmt.Errorf("cluster: leader-forward apply: %w", &url.Error{Op: "Post", URL: "https://10.0.3.17:7443/internal/apply", Err: context.DeadlineExceeded}),
-				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"10.0.3.17", "7443", "deadline"}},
-			{name: "slow_leader_deadline_without_url", err: fmt.Errorf("cluster: leader-forward apply: %w", context.DeadlineExceeded),
-				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds)},
-			{name: "agent_raw_transport_error_hides_the_address", err: &url.Error{Op: "Post", URL: "https://10.0.3.17:7443/v1/cluster/internal/apply", Err: errors.New("read: connection reset by peer")},
-				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"10.0.3.17", "7443", "reset"}},
+			// A reserve whose call between nodes failed, with the errors
+			// cluster.DoPeer really returns: a 503 with a short Retry-After
+			// in fixed words, whether the call never reached the other node
+			// or its answer was lost (no create has run yet; a reservation
+			// it may have written expires), and on a server node whose
+			// leader forward ran past the reserve's deadline.
+			{name: "agent_dial_refused", err: peer.refused,
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"127.0.0.1", "refused"}, wantMessage: "cluster: reserve placement failed: a call between cluster nodes failed; retry shortly"},
+			{name: "agent_reply_lost_after_send", err: peer.reset,
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"127.0.0.1", "EOF", "may have run"}, wantMessage: "cluster: reserve placement failed: a call between cluster nodes failed; retry shortly"},
+			{name: "slow_leader_reserve_deadline", err: fmt.Errorf("cluster: leader-forward apply: %w", peer.deadline),
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"127.0.0.1", "deadline", "timed out"}, wantMessage: "cluster: reserve placement failed: a call between cluster nodes failed; retry shortly"},
+			{name: "reserve_deadline_on_this_node", err: fmt.Errorf("raft apply: %w", context.DeadlineExceeded),
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"deadline"}, wantMessage: "cluster: reserve placement failed: a call between cluster nodes failed; retry shortly"},
 		}
 
 		for _, tc := range tests {
@@ -1095,6 +1100,9 @@ func TestPrepare_ReservePaths(t *testing.T) {
 					if strings.Contains(message, word) {
 						t.Fatalf("answer %q carries %q", message, word)
 					}
+				}
+				if tc.wantMessage != "" && message != tc.wantMessage {
+					t.Fatalf("answer = %q, want %q", message, tc.wantMessage)
 				}
 				if ok != tc.wantOK {
 					t.Fatalf("ok = %v, want %v", ok, tc.wantOK)
@@ -1931,11 +1939,11 @@ func TestWritePeerCallFailureWithoutLogger(t *testing.T) {
 	write := func(w http.ResponseWriter, s int, _ string, m string) { status, message = s, m }
 
 	rr := httptest.NewRecorder()
-	err := &url.Error{Op: "Post", URL: "https://10.0.3.17:7443/internal/apply", Err: errors.New("read: connection reset by peer")}
+	err := realPeerFailures(t).reset
 	if !WritePeerCallFailure(rr, err, "placement commit", write, nil) {
-		t.Fatal("a transport error was not answered")
+		t.Fatal("a failed call between nodes was not answered")
 	}
-	if status != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds) || strings.Contains(message, "10.0.3.17") {
+	if status != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds) || strings.Contains(message, "127.0.0.1") {
 		t.Fatalf("answer = %d %q (Retry-After %q), want the fixed 503", status, message, rr.Header().Get("Retry-After"))
 	}
 
@@ -1944,13 +1952,58 @@ func TestWritePeerCallFailureWithoutLogger(t *testing.T) {
 		t.Fatal("an error that is not a call between nodes was answered")
 	}
 
-	// With a logger, the whole error (address included) goes to the log,
-	// never to the answer.
+	// With a logger, the whole error goes to the log, never to the answer.
 	var logs bytes.Buffer
 	if !WritePeerCallFailure(httptest.NewRecorder(), err, "reserve placement", write, slog.New(slog.NewTextHandler(&logs, nil))) {
-		t.Fatal("a transport error was not answered")
+		t.Fatal("a failed call between nodes was not answered")
 	}
-	if !strings.Contains(logs.String(), "10.0.3.17:7443") || !strings.Contains(logs.String(), "step=\"reserve placement\"") {
+	if !strings.Contains(logs.String(), cluster.ErrPeerReplyLost.Error()) || !strings.Contains(logs.String(), "step=\"reserve placement\"") {
 		t.Fatalf("log %q lacks the whole error or the step", logs.String())
 	}
+}
+
+// peerFailures are the errors cluster.DoPeer returns for a real call to a
+// loopback peer: a refused dial (never reached), a peer that took the call
+// and dropped the connection (its answer lost), and the caller's deadline
+// ending while the peer was still working (its answer lost, timed out).
+type peerFailures struct{ refused, reset, deadline error }
+
+func realPeerFailures(t *testing.T) peerFailures {
+	t.Helper()
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refusedURL := "http://" + closed.Addr().String() + "/internal/apply"
+	_ = closed.Close()
+	dropped := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
+	defer dropped.Close()
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer slow.Close()
+	defer close(release)
+	call := func(ctx context.Context, url string) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = cluster.DoPeer(&http.Client{}, req)
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	out := peerFailures{
+		refused:  call(context.Background(), refusedURL),
+		reset:    call(context.Background(), dropped.URL+"/internal/apply"),
+		deadline: call(ctx, slow.URL+"/internal/apply"),
+	}
+	if !errors.Is(out.refused, cluster.ErrPeerUnavailable) || !errors.Is(out.reset, cluster.ErrPeerReplyLost) || !cluster.PeerCallTimedOut(out.deadline) {
+		t.Fatalf("peer failures = %v / %v / %v", out.refused, out.reset, out.deadline)
+	}
+	return out
 }

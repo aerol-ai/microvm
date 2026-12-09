@@ -1270,7 +1270,7 @@ func (c *Cluster) peerJSON(ctx context.Context, m Member, method, path string, b
 	if c.patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.patToken)
 	}
-	resp, err := doPeer(&client, req)
+	resp, err := DoPeer(&client, req)
 	if err != nil {
 		return err
 	}

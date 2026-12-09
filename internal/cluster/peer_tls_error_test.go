@@ -103,8 +103,10 @@ func TestLeaderForwardTLSFailureIsNotALeaderChange(t *testing.T) {
 	if strings.Contains(err.Error(), host) {
 		t.Fatalf("error %q names the leader's address", err)
 	}
-	if !strings.Contains(logs.String(), host) || !strings.Contains(logs.String(), "level=ERROR") {
-		t.Fatalf("log %q lacks the endpoint at Error", logs.String())
+	// The log keeps what the answer drops: the endpoint, and the
+	// certificate's reason (peerCallDetail), not "TLS handshake failed".
+	if !strings.Contains(logs.String(), host) || !strings.Contains(logs.String(), "level=ERROR") || !strings.Contains(logs.String(), "x509") {
+		t.Fatalf("log %q lacks the endpoint or the certificate's reason at Error", logs.String())
 	}
 	if got := classifyClusterMetricError(err); got != "tls" {
 		t.Fatalf("metric kind = %q, want tls", got)

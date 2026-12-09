@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -682,6 +683,69 @@ func TestCutEdges(t *testing.T) {
 		err := fmt.Errorf("%w: %s", models.ErrPlacementUnsatisfiable, strings.Repeat("p", n-len(prefix)))
 		if got := Classify(err).Message; len(err.Error()) != n || len(got) != want {
 			t.Errorf("placement refusal of %d bytes: sent %d, want %d", len(err.Error()), len(got), want)
+		}
+	}
+}
+
+// A write forwarded to the leader (an API token, an egress profile, an
+// identity setting, a team quota, a warm pool) that failed in its call
+// between nodes answers with its store's own 503 and Retry-After, above the
+// peer-call cases. Egress profiles, identity and team quotas put the
+// error's text in that answer. The text is cluster.DoPeer's, so it names no
+// IP or port, for a refused dial, a peer that dropped the call, and a call
+// that ran out of time. The errors come
+// from real calls to loopback peers, wrapped as the cluster client and each
+// service wrap them.
+func TestLeaderForwardedWritesNameNoAddress(t *testing.T) {
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refusedURL := "http://" + closed.Addr().String() + "/internal/apply"
+	_ = closed.Close()
+	dropped := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
+	defer dropped.Close()
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer slow.Close()
+	defer close(release)
+	call := func(client *http.Client, url string) error {
+		req, err := http.NewRequest(http.MethodPost, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = cluster.DoPeer(client, req)
+		return err
+	}
+	address := regexp.MustCompile(`\d+\.\d+\.\d+\.\d+|:\d{2,5}\b`)
+	for name, peerErr := range map[string]error{
+		"refused": call(&http.Client{}, refusedURL),
+		"dropped": call(&http.Client{}, dropped.URL+"/internal/apply"),
+		"timeout": call(&http.Client{Timeout: 100 * time.Millisecond}, slow.URL+"/internal/apply"),
+	} {
+		if !errors.Is(peerErr, cluster.ErrPeerUnavailable) && !errors.Is(peerErr, cluster.ErrPeerReplyLost) {
+			t.Fatalf("%s: DoPeer = %v, want a peer-call error", name, peerErr)
+		}
+		for what, wrap := range map[string]error{
+			"API token":      service.ErrAPITokensUnavailable,
+			"egress profile": service.ErrEgressProfileUnavailable,
+			"identity":       service.ErrIdentityUnavailable,
+			"team quota":     service.ErrTeamQuotaUnavailable,
+			"warm pool":      service.ErrWarmPoolsUnavailable,
+		} {
+			err := fmt.Errorf("%w: %v", wrap, fmt.Errorf("cluster: %s write: %w", what, peerErr))
+			cl := Classify(err)
+			if cl.Status != http.StatusServiceUnavailable || cl.RetryAfter == 0 {
+				t.Fatalf("%s %s write: answer %d (Retry-After %d), want its store's 503", name, what, cl.Status, cl.RetryAfter)
+			}
+			if address.MatchString(cl.Message) {
+				t.Fatalf("%s %s write: answer %q names an address", name, what, cl.Message)
+			}
 		}
 	}
 }

@@ -96,7 +96,7 @@ func logPeerFailure(logger *slog.Logger, last *atomic.Int64, msg, endpoint strin
 	if !last.CompareAndSwap(prev, now) {
 		return
 	}
-	logger.Error(msg, "endpoint", endpoint, "error", err)
+	logger.Error(msg, "endpoint", endpoint, "error", peerCallDetail(err))
 }
 
 // logLeaderTLSFailure logs a leader forward that failed in TLS.

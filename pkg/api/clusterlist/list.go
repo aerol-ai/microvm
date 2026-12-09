@@ -601,7 +601,7 @@ func fetchPeerJSON(ctx context.Context, peer cluster.Member, path string, opts O
 	access, _ := controlplane.AccessFromContext(ctx)
 	cluster.StampForward(req, access)
 	cluster.SetPeerNodeIDHeader(req, opts.SelfNodeID)
-	resp, err := client.Do(req)
+	resp, err := cluster.DoPeer(client, req)
 	if err != nil {
 		return nil, err
 	}
