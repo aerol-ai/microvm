@@ -39,36 +39,18 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"net/http"
 	"strconv"
 	"strings"
-	"time"
-
-	"github.com/aerol-ai/microvm/internal/runtime/allowedports"
-	"github.com/aerol-ai/microvm/pkg/toolboxhttp"
 )
 
-// allowedPortsTimeout bounds one push. The agent's work is a map swap; the
-// bound keeps a reconcile pass from waiting long on a guest that does not
-// answer.
-const allowedPortsTimeout = 2 * time.Second
-
-// allowedPortsClient sends pushes on the toolbox transport (no pooled
-// connections: a guest address passes to the next sandbox on its slot).
-var allowedPortsClient = &http.Client{Transport: toolboxhttp.Transport, Timeout: allowedPortsTimeout}
-
 // PushAllowedPorts sets the agent's allow list for the guest at containerIP
-// to ports, unless it holds that list already.
+// to ports, unless it holds that list already (allowedports.Known.Sync: the
+// toolbox transport, 2 s per push).
 func (d *Driver) PushAllowedPorts(ctx context.Context, containerIP, toolboxToken string, ports []int) error {
 	if strings.TrimSpace(containerIP) == "" {
 		return fmt.Errorf("firecracker runtime: push allowed ports: the sandbox has no guest address")
 	}
-	_, err := d.allowed.PushIfChanged(ctx, containerIP, toolboxToken, ports, func(ctx context.Context, ports []int) error {
-		ctx, cancel := context.WithTimeout(ctx, allowedPortsTimeout)
-		defer cancel()
-		return allowedports.Push(ctx, allowedPortsClient, d.guestToolboxAddr(containerIP), toolboxToken, ports)
-	})
-	if err != nil {
+	if err := d.allowed.Sync(ctx, containerIP, toolboxToken, d.guestToolboxAddr(containerIP), ports); err != nil {
 		return fmt.Errorf("firecracker runtime: %w", err)
 	}
 	return nil

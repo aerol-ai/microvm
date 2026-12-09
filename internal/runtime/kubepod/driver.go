@@ -38,6 +38,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/podtrust"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/internal/runtime/allowedports"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	dockerpkg "github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -177,6 +178,9 @@ type Driver struct {
 	links    map[string]*podLink
 	// handOverFn is handOver; unit tests that run no toolboxd replace it.
 	handOverFn func(ctx context.Context, p *Pod, ip, sandboxID, token string, env map[string]string) error
+	// allowed is the port list each pod's toolboxd holds, by pod name, so
+	// a push that changes nothing is skipped (allowed_ports.go).
+	allowed allowedports.Known
 	// renewMu guards renewals, each fenced pod's renewal state (lease.go),
 	// and takeovers, the earlier pods of sandboxes this worker is taking
 	// over, with when it first met each.
@@ -531,7 +535,7 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		// nothing.
 		if err = sbruntime.NotifyAddressReady(ctx, state.ContainerIP); err == nil {
 			stages.mark("kubepod_address")
-			err = d.handOverFn(ctx, created, state.ContainerIP, sandboxID, toolboxToken, req.Env)
+			err = d.handOverFresh(ctx, created, state.ContainerIP, sandboxID, toolboxToken, req.Env)
 		}
 		if err != nil {
 			sbruntime.NotifyReleasingAddress(ctx, state.ContainerIP)
@@ -610,7 +614,7 @@ func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandbox
 	// and a failed attach starts nothing.
 	err = sbruntime.NotifyAddressReady(ctx, state.ContainerIP)
 	if err == nil {
-		err = d.handOverFn(ctx, p, state.ContainerIP, sandboxID, toolboxToken, env)
+		err = d.handOverFresh(ctx, p, state.ContainerIP, sandboxID, toolboxToken, env)
 	}
 	if err != nil {
 		sbruntime.NotifyReleasingAddress(ctx, state.ContainerIP)

@@ -34,9 +34,6 @@ func TestNetworkRulesNilManagerNoOp(t *testing.T) {
 	if err := d.ClearEgressPolicy("10.0.0.1", []string{"1.2.3.0/24"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PushAllowedPorts(t.Context(), "10.0.0.1", "tok", []int{8080}); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestEnsureRunscConfigNilDriverAndDefaultRunDir(t *testing.T) {
