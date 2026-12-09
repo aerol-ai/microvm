@@ -8,11 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/netprobe"
 )
+
+// nsmImportPath is the NSM client the agent may reach the device through.
+const nsmImportPath = "github.com/aerol-ai/microvm/pkg/nsm"
 
 // Every document this agent asks the NSM for carries a public key. That
 // is what tells the agent's documents from a sealed probe's
@@ -56,6 +60,22 @@ func TestAgentDocumentsCarryAKey(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// pkg/nsm by its import path, whatever name this file gives it: an
+		// alias must not hide a call. A dot import would hide its calls
+		// entirely, so it fails.
+		nsmName := ""
+		for _, imp := range file.Imports {
+			if p, _ := strconv.Unquote(imp.Path.Value); p != nsmImportPath {
+				continue
+			}
+			nsmName = "nsm"
+			if imp.Name != nil {
+				nsmName = imp.Name.Name
+			}
+			if nsmName == "." {
+				t.Fatalf("%s imports %s with a dot: its calls cannot be told apart", name, nsmImportPath)
+			}
+		}
 		// Each function, and each value spec of a var or const block, with
 		// where it is.
 		type part struct {
@@ -84,7 +104,7 @@ func TestAgentDocumentsCarryAKey(t *testing.T) {
 			ast.Inspect(p.node, func(n ast.Node) bool {
 				switch e := n.(type) {
 				case *ast.SelectorExpr:
-					if x, ok := e.X.(*ast.Ident); ok && x.Name == "nsm" && strings.HasPrefix(e.Sel.Name, "Attest") {
+					if x, ok := e.X.(*ast.Ident); ok && nsmName != "" && nsmName != "_" && x.Name == nsmName && strings.HasPrefix(e.Sel.Name, "Attest") {
 						got = append(got, "nsm."+e.Sel.Name+" "+where)
 					}
 				case *ast.CallExpr:
