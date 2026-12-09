@@ -67,7 +67,7 @@ openssl rand -hex 24 >/root/pat && chmod 600 /root/pat
 # install_mode <single|split>: install.sh in that mode (a re-run switches
 # the node); for the timing, then the bench's settings and a restart.
 install_mode() {
-  local t0 extra=()
+  local t0 sd h extra=()
   t0=$(date +%s)
   [[ "$BUILD_ONLY" == 1 ]] || extra=(--with-isolate)
   if ! (cd src && ./scripts/install.sh --with-containerd-engine "${extra[@]}" --privilege-mode "$1" \
@@ -95,7 +95,17 @@ ENV
   fi
   for _ in $(seq 1 60); do curl -fsS -m 3 http://127.0.0.1:21212/health >/dev/null 2>&1 && break; sleep 2; done
   [[ "$BUILD_ONLY" == 1 ]] || say "isolate: $(grep -E '^SB_(ENABLE_ISOLATE|ISOLATE_USE_JAIL)=' /etc/sandboxd/sandboxd.env | tr '\n' ' ')root mount $(findmnt -no PROPAGATION /)"
-  say "installed $1 in $(( $(date +%s) - t0 ))s; sandboxd user $(ps -o user= -C sandboxd | head -1); helper $(systemctl is-active aerolvm-rootd 2>/dev/null || echo none)"
+  # The user of sandboxd.service's main process, as vm-build.py reads it:
+  # the egress gateway, the WASM workers and the V8 jail shim run the same
+  # binary as other users, so the first process named sandboxd can be any
+  # of them. none: the unit has no main process; unknown: it is gone.
+  sd=$(systemctl show -p MainPID --value sandboxd.service 2>/dev/null)
+  if [[ "$sd" =~ ^[1-9][0-9]*$ ]]; then sd=$(ps -o user= -p "$sd"); else sd=none; fi
+  # is-active prints a state (inactive for a unit that is not there) and
+  # fails for every state but active: keep what it printed, on one line;
+  # none only when it printed nothing.
+  h=$(systemctl is-active aerolvm-rootd 2>/dev/null) || true
+  say "installed $1 in $(( $(date +%s) - t0 ))s; sandboxd user ${sd:-unknown}; helper ${h:-none}"
 }
 
 # bench <mode> <block>: the WASM and V8 warm creates (vm-bench.py). Block 1
