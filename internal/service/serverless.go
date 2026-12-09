@@ -644,8 +644,8 @@ func (s *Service) EnsureSandboxAwakeForHTTP(ctx context.Context, id string) (*mo
 // ensureSandboxAwake is EnsureSandboxAwakeForHTTP, and also reports whether
 // the sandbox was already running when this call first read it (the
 // fast path): a call that found it stopped, woke it, or waited on another
-// call's wake reports false. The TCP wake proxy uses it to wait for the
-// first-token hold only after a wake, as the HTTP one does (l4wake.go).
+// call's wake reports false. The TCP wake proxy uses it to decide whether
+// to wait for the first-token hold (l4WakeHold).
 func (s *Service) ensureSandboxAwake(ctx context.Context, id string) (*models.Sandbox, bool, error) {
 	// Traffic to a sandbox route wakes it with no API caller behind it; the
 	// toolbox proxy also lands here, and its request's Access wins.
