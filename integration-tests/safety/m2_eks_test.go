@@ -1856,6 +1856,39 @@ result INFO creates "[$(cat "$sd/creates" 2>/dev/null)]"`)
 	}
 }
 
+// c_lease stops only the worker's sandboxd daemon, and continue_agent
+// starts only it again. A Firecracker worker in single mode shares one
+// process list across the pod, where the egress gateway and the daemon's
+// own children run the same binary, so they are named sandboxd too.
+// pkill -fx sandboxd matches a whole command line of exactly sandboxd,
+// which only the daemon has: the chart's agent starts it with a bare
+// `exec sandboxd`, and the egress container runs /usr/local/bin/sandboxd
+// egress-gateway. The chart half is checked too, so a chart change that
+// breaks the match fails here, offline.
+func TestM2EKSLeaseStopsOnlyTheDaemon(t *testing.T) {
+	got, out := m2eProof(t, `first_worker() { echo w1; }; machine_of() { echo m1; }; worker_pods() { echo w1; }
+api_cordon() { :; }; api_uncordon() { :; }; api() { echo 200; echo '{}'; }
+create() { echo sb-1; }; wait_until() { return 1; }; restarts() { echo agent=0; }; node_sh() { :; }
+k() { echo "$*" >> "$sd/k.log"; }
+c_lease kvm firecracker
+result INFO k "$(tr '\n' '|' < "$sd/k.log")"`)
+	want := "INFO k -n aerolvm-workers exec w1 -c agent -- sh -c pkill -STOP -fx sandboxd; true|" +
+		"-n aerolvm-workers exec w1 -c agent -- sh -c pkill -CONT -fx sandboxd; true|"
+	if !strings.Contains(got, want) {
+		t.Errorf("c_lease's kubectl calls, in order, want only %q:\n%s\n%s", want, got, out)
+	}
+	chart, err := os.ReadFile(filepath.Join(repoRoot(t), "charts", "aerolvm", "templates", "_workerpod.tpl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if starts := regexp.MustCompile(`(?m)^[ \t]+exec sandboxd([ \t].*)?$`).FindAllStringSubmatch(string(chart), -1); len(starts) != 1 || starts[0][1] != "" {
+		t.Errorf("the worker pod's agent must start the daemon with one bare `exec sandboxd`, so its command line is exactly sandboxd; found %q", starts)
+	}
+	if !regexp.MustCompile(`(?m)^[ \t]+- /usr/local/bin/sandboxd\n[ \t]+- egress-gateway$`).Match(chart) {
+		t.Error("the worker pod's egress container no longer runs /usr/local/bin/sandboxd egress-gateway; check that pkill -fx sandboxd still misses it")
+	}
+}
+
 // A claimed Nitro parked VM keeps running under the parked ID it booted with
 // (nitropark-<hex>; #1668), so the lost-worker check cannot find it by its
 // sandbox ID. Its two VMs are now cold_vm's 768 MiB (a shape no pool holds,

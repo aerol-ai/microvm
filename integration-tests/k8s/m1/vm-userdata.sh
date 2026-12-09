@@ -67,7 +67,7 @@ openssl rand -hex 24 >/root/pat && chmod 600 /root/pat
 # install_mode <single|split>: install.sh in that mode (a re-run switches
 # the node); for the timing, then the bench's settings and a restart.
 install_mode() {
-  local t0 sd extra=()
+  local t0 sd h extra=()
   t0=$(date +%s)
   [[ "$BUILD_ONLY" == 1 ]] || extra=(--with-isolate)
   if ! (cd src && ./scripts/install.sh --with-containerd-engine "${extra[@]}" --privilege-mode "$1" \
@@ -101,7 +101,11 @@ ENV
   # of them. none: the unit has no main process; unknown: it is gone.
   sd=$(systemctl show -p MainPID --value sandboxd.service 2>/dev/null)
   if [[ "$sd" =~ ^[1-9][0-9]*$ ]]; then sd=$(ps -o user= -p "$sd"); else sd=none; fi
-  say "installed $1 in $(( $(date +%s) - t0 ))s; sandboxd user ${sd:-unknown}; helper $(systemctl is-active aerolvm-rootd 2>/dev/null || echo none)"
+  # is-active prints a state (inactive for a unit that is not there) and
+  # fails for every state but active: keep what it printed, on one line;
+  # none only when it printed nothing.
+  h=$(systemctl is-active aerolvm-rootd 2>/dev/null) || true
+  say "installed $1 in $(( $(date +%s) - t0 ))s; sandboxd user ${sd:-unknown}; helper ${h:-none}"
 }
 
 # bench <mode> <block>: the WASM and V8 warm creates (vm-bench.py). Block 1

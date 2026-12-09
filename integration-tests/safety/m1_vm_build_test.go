@@ -582,26 +582,38 @@ func TestM1VMBuildOnlyInstallsWithoutTheTimingSetup(t *testing.T) {
 // named sandboxd. The egress gateway runs the same binary as its own user,
 // and the live T6 run (t6-build-1-vm) printed that user. ps -C here lists
 // the gateway first, as on that run. No main process says none; a main
-// process that is gone before ps reads it says unknown.
+// process that is gone before ps reads it says unknown. The helper field
+// is what systemctl is-active printed, on the same line: it prints a state
+// and fails for every state but active (inactive when the unit is not
+// there), so a `|| echo none` after it put a stray none on a line of its
+// own. Nothing printed says none. The line is the last thing recorded.
 func TestM1VMInstalledLineNamesTheMainProcessUser(t *testing.T) {
 	stubs := map[string]string{"install": "", "curl": "",
-		"systemctl": `if [ "$*" = "show -p MainPID --value sandboxd.service" ]; then echo "$W_SD_MAINPID"; else echo active; fi` + "\n",
+		"systemctl": `case "$*" in
+  "show -p MainPID --value sandboxd.service") echo "$W_SD_MAINPID" ;;
+  "is-active aerolvm-rootd") [ -z "$W_ROOTD" ] || echo "$W_ROOTD"; [ "$W_ROOTD" = active ] ;;
+  *) echo active ;;
+esac
+`,
 		"ps": `case "$*" in
   "-o user= -p 4242") echo sandboxd ;;
   "-o user= -C sandboxd") printf 'aerolvm-egress\nsandboxd\n' ;;
   *) exit 1 ;;
 esac
 `}
-	for _, tc := range []struct{ mainPID, want string }{
-		{"4242", "sandboxd"},
-		{"0", "none"},
-		{"", "none"},
-		{"4243", "unknown"},
+	for _, tc := range []struct{ mainPID, rootd, user, helper string }{
+		{"4242", "active", "sandboxd", "active"},
+		{"0", "active", "none", "active"},
+		{"", "active", "none", "active"},
+		{"4243", "active", "unknown", "active"},
+		{"4242", "inactive", "sandboxd", "inactive"},
+		{"4242", "failed", "sandboxd", "failed"},
+		{"4242", "", "sandboxd", "none"},
 	} {
-		got := m1VMInstallMode(t, stubs, "W_SD_MAINPID="+tc.mainPID)
-		line := regexp.MustCompile(`(?m)^say installed split in .*$`).FindString(got)
-		if !strings.Contains(line, "; sandboxd user "+tc.want+"; helper active") {
-			t.Errorf("MainPID %q: the installed line does not say sandboxd user %s:\n%s", tc.mainPID, tc.want, got)
+		got := m1VMInstallMode(t, stubs, "W_SD_MAINPID="+tc.mainPID, "W_ROOTD="+tc.rootd)
+		want := "; sandboxd user " + tc.user + "; helper " + tc.helper
+		if !regexp.MustCompile(`(?m)^say installed split in \d+s` + regexp.QuoteMeta(want) + `\n?\z`).MatchString(got) {
+			t.Errorf("MainPID %q, rootd %q: the record does not end with the installed line %q:\n%s", tc.mainPID, tc.rootd, want, got)
 		}
 	}
 }
