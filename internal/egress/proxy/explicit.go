@@ -249,7 +249,7 @@ func (p *Proxy) connectTLS(c net.Conn, br *bufio.Reader, src egress.Source, host
 	id := src.Spec.ID
 	deny := func(reason string) {
 		p.observe(Decision{SandboxID: id, Host: host, Port: 443, Reason: reason, Mode: src.Mode})
-		writeTLSAlert(c)
+		writeTLSAlert(c, reason)
 		_ = c.Close()
 	}
 	if _, err := io.WriteString(c, connectEstablished); err != nil {

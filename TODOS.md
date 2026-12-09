@@ -1250,32 +1250,61 @@ the skip.
 
 ---
 
-## `aerolvm k8s verify` cannot probe a sealed confidential pool's own network wall (CLI, confidential)
+## `aerolvm k8s verify` cannot probe a sealed confidential pool's own network wall — BUILT behind `--sealed-probe` (opt-in); live PASS pending (CLI, confidential)
 
-- **What:** verify's network probe runs a command in a test sandbox, and a
-  sealed confidential sandbox refuses exec. Since #1671 verify skips the
-  probe on a pool that runs only sealed `firecracker-nitro` sandboxes, and
-  checks that pool's setup and the gVisor wall only. Now a confidential
-  node takes only creates with `confidential`, and the probe is a plain
-  create, so verify skips every confidential pool, open ones too
-  (`k8sConfidentialPoolsSkip` in `cmd/aerolvm/k8s.go`). So nothing on a
-  live install shows that a confidential guest cannot reach the worker,
-  another pod or the Kubernetes API. The M2-on-EKS kit's `verify-conf` has
-  the same gap (`integration-tests/k8s/m2-eks/README.md`).
-- **Why:** it is a missing proof, not a known hole: the guest sits behind
-  the same TAP firewall as a direct-mode Nitro guest, which verify does
-  probe (`verify-nitro` passed in run m2e-1208a).
-- **Fix ideas:** a measured probe program in the guest that serves its
-  result on a port, read through the toolbox port proxy, which a sealed
-  sandbox still serves (with a few other routes: `sealedRoute` in
-  `cmd/toolboxd/confidential.go`); it needs the sandbox's own AWS role. Or
-  an out-of-band probe program the operator runs. An open pool needs only
-  a probe create with `confidential: {profile: "open"}` and an image named
+- **What was missing:** verify's network probe runs a command in a test
+  sandbox, and a sealed confidential sandbox refuses exec. Since #1671
+  verify skips the probe on a pool that runs only sealed
+  `firecracker-nitro` sandboxes. Now a confidential node takes only
+  creates with `confidential`, and the probe is a plain create, so verify
+  skips every confidential pool, open ones too (`k8sConfidentialPoolsSkip`
+  in `cmd/aerolvm/k8s.go`). So nothing on a live install showed that a
+  confidential guest cannot reach the worker, another pod or the
+  Kubernetes API.
+- **Built:** the probe program `cmd/aerolvm-netprobe` and its wire
+  package `internal/netprobe`; the release's `aerolvm-netprobe` image;
+  `--sealed-probe` in `cmd/aerolvm/k8s_sealedprobe.go`. verify makes a
+  sealed sandbox whose own program is the probe, reads its one run through
+  the toolbox port proxy, and checks the guest's attestation document
+  itself before it grades the tries. It tests sealed pools only
+  (`k8sSealedPoolsFor`): a node runs one profile, so a sealed create
+  never lands on an open pool.
+- **Left:** a live PASS needs the Firecracker allowed-ports push (#1704)
+  and the M2-on-EKS kit's `conf-wall` item. Then decide whether
+  `--sealed-probe` should be on by default for sealed pools. An open
+  confidential pool still has no probe, in verify or in the kit's
+  `verify-conf` (`integration-tests/k8s/m2-eks/README.md`). It is a
+  missing proof, not a known hole: the guest sits behind the same TAP
+  firewall as a direct-mode Nitro guest, which verify does probe
+  (`verify-nitro` passed in run m2e-1208a). An open pool needs only a
+  probe create with `confidential: {profile: "open"}` and an image named
   by its digest.
-- **Where to start:** `k8sConfidentialPoolsSkip` and `k8sSealedLanding` in
-  `cmd/aerolvm/k8s.go`; `conf_proof` in
-  `integration-tests/k8s/m2-eks/proof.sh`.
-- **Effort:** human M / CC M. **Priority:** P3.
+- **Where to start:** `k8sSealedProbe` and `k8sRunSealedProbe` in
+  `cmd/aerolvm/k8s_sealedprobe.go`; for an open pool,
+  `k8sConfidentialPoolsSkip` in `cmd/aerolvm/k8s.go`.
+
+---
+
+## No probe tries the Kubernetes node's own kubelet port (CLI, Kubernetes)
+
+- **What:** verify's probes try each AerolVM pod's address and ports, the
+  sandbox bridge's or the guest's own gateway, cluster DNS pods, the
+  Kubernetes API and (the sealed probe) cloud metadata. None tries the
+  worker's Kubernetes node itself (`status.hostIP`) at kubelet's port,
+  10250. A sandbox that reaches it could ask the kubelet about the node's
+  pods.
+- **Why:** it is a missing proof. The worker pod does not use the host
+  network, so the node's address is another hop. But a network plugin can
+  let a pod reach its own node in ways a NetworkPolicy does not show.
+- **Fix ideas:** add `<hostIP>:10250` for each worker pod's node to the
+  shared target list (`k8sProbePorts` and `k8sSealedTargets` in
+  `cmd/aerolvm/`), so every probe tries it. Owner decision (9 Dec 2026):
+  its own PR, after a live check, because it could turn a pass into a
+  fail on an install whose nodes answer it.
+- **Where to start:** `k8sProbe` in `cmd/aerolvm/k8s.go`; one live run of
+  the `kvm` or `nitro` phase of `integration-tests/k8s/m2-eks/` to see what
+  the nodes answer.
+- **Effort:** human S / CC S, plus one live run. **Priority:** P2.
 
 ---
 
@@ -1385,19 +1414,43 @@ the skip.
 
 ---
 
+## The agent acks a post_resume whose reseed or clock set failed (Firecracker) — fix before `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT` defaults on
+
+- **What:** toolboxd answers `post_resume` with an ok ack even when its
+  RNG reseed or its clock set failed inside the guest: it only logs them
+  (`cmd/toolboxd/vsock.go`, `OnPostResume`). It bumps the clone
+  generation either way.
+- **Why:** a command create from a snapshot (the warm claim or a snapshot
+  load, with `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT` on) now fails when
+  `post_resume` is not delivered or its ack is missing, late or an error
+  (`sendPostResume`), so the sandbox's program never starts on the
+  template's clock and RNG state. A reseed that failed inside the guest
+  still acks ok, so that program can start on a clone the reseed did not
+  reach. The setting is off by default; this must be fixed before it
+  defaults on.
+- **Fix ideas:** have `OnPostResume` return the reseed's error (and the
+  clock's, when a wallclock was sent) after it bumps the clone
+  generation, so the ack carries it; the host already fails a command
+  create on an error ack. Check first that a create without a command
+  still treats it as best effort (`sendVsockOp` ignores the ack), and that
+  an agent from before the change, which acks ok, is no worse.
+- **Where to start:** `OnPostResume` in `cmd/toolboxd/vsock.go`;
+  `sendPostResume` in `internal/runtime/firecracker/guest_command.go`.
+
 ## More Firecracker teardowns can free a TAP slot too early, or never (Firecracker)
 
-- **What:** a failed cold create and `Driver.Destroy` now keep a VM's TAP
-  slot and its rules until the VM is gone (`vm_hold.go`), and a cold
-  create cut short by its caller frees its slot. Two cases are left:
-  1. **Two more teardowns free a slot after a failed Shutdown.** The
-     rollback of a failed warm claim (`tryAcquireWarm`) ignores its
-     `Shutdown` error and frees the slot. The end of a template snapshot
-     build (`SnapshotTemplate`, the "Step 12" teardown) runs both
-     `Shutdown` and `pool.Release` on the caller's context: a cancelled
-     build skips the SIGKILL and then fails to free the slot. Either
-     `Shutdown` can also fail in privilege mode split (the root helper
-     does not answer).
+- **What:** a failed cold create, a failed warm claim and `Driver.Destroy`
+  now keep a VM's TAP slot and its rules until the VM is gone
+  (`vm_hold.go`; the warm claim's rollback since the
+  `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT` PR, where a failed claim may
+  already run the sandbox's program), and a cold create cut short by its
+  caller frees its slot. Two cases are left:
+  1. **One more teardown frees a slot after a failed Shutdown.** The end
+     of a template snapshot build (`SnapshotTemplate`, the "Step 12"
+     teardown) runs both `Shutdown` and `pool.Release` on the caller's
+     context: a cancelled build skips the SIGKILL and then fails to free
+     the slot. Its `Shutdown` can also fail in privilege mode split (the
+     root helper does not answer).
   2. **No boot sweep frees a sandbox's slot.** The held set lives in
      memory. After a sandboxd restart a held VM's slot stays under its
      sandbox's ID, and only a Destroy of that ID frees it; a failed
@@ -1405,20 +1458,24 @@ the skip.
      orphan sweep have no row to bring one. Worse, when
      `AdoptRunningVMs` cannot kill such a VM ("leftover VM not killed"),
      a later create under the same ID gets the same slot back, because
-     `Allocate` is idempotent per ID: two VMs on one address. In privilege
-     mode split, a VM's jail or empty group the root helper could not
-     remove after a confirmed kill is also left (the helper logs "host
-     stopped, but its jail was not removed" and still lists it in
-     `ListHosts`), and nothing sweeps it. And when `AdoptRunningVMs`
-     adopts a stuck VM again (its row says it should run), the empty held
-     set lets that sandbox's own policy retry, or a quota's end, lift its
-     hold block on its own address (same tenant; older than #1718).
-- **Why:** follow-ups left out of the held-VM fix on purpose: its brief kept
-  the warm path unchanged, and 2 needs a new boot step. Found by reading
-  the code, not seen live.
-- **Fix ideas:** 1: use `stopVM` and `holdSandboxVM` in both paths (the
-  warm one needs its own boot-latency check), and free the template build's
-  slot on `context.WithoutCancel(ctx)`. 2: at boot, after
+     `Allocate` is idempotent per ID: two VMs on one address. A failed
+     warm claim's held VM also keeps its warm-pool row 'allocated'
+     (the retrier releases that row, `ReleaseSlot`, only once a kill
+     works): after a restart nothing releases it, and the pool counts it
+     toward its depth for good. In privilege mode split, a VM's jail or
+     empty group the root helper could not remove after a confirmed kill
+     is also left (the helper logs "host stopped, but its jail was not
+     removed" and still lists it in `ListHosts`), and nothing sweeps it.
+     And when `AdoptRunningVMs` adopts a stuck VM again (its row says it
+     should run), the empty held set lets that sandbox's own policy retry,
+     or a quota's end, lift its hold block on its own address (same
+     tenant; older than #1718).
+- **Why:** follow-ups left out of the held-VM fix on purpose: 1 was found
+  with the warm path, which a later PR fixed, and 2 needs a new boot step.
+  Found by reading the code, not seen live.
+- **Fix ideas:** 1: use `stopVM` and `holdSandboxVM` there too, as the cold
+  unwind and the warm claim do, and free the template build's slot on
+  `context.WithoutCancel(ctx)`. 2: at boot, after
   `AdoptRunningVMs`, free TAP slots whose owner has no sandbox row and no
   adopted VM; keep (and hold, blocked) any slot whose VM it could not kill,
   so no create under that ID gets it. Before it frees a slot, the sweep
@@ -1429,7 +1486,7 @@ the skip.
   `clearParkedAddress`). In split mode, also stop the helper hosts
   `ListHosts` reports that no VM record or sandbox owns, which removes
   their leftover jails and groups.
-- **Where to start:** `tryAcquireWarm` in
+- **Where to start:** `tryAcquireWarm` (the pattern to copy) in
   `internal/runtime/firecracker/warmacquire.go`; `SnapshotTemplate` in
   `internal/runtime/firecracker/snapshot.go`; `AdoptRunningVMs` in
   `internal/runtime/firecracker/vmm_adopt.go`; `holdSandboxVM` in

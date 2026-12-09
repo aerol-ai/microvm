@@ -572,6 +572,29 @@ func TestHTTPWakeWaitsOutTheEndpointsReadyGrace(t *testing.T) {
 	}
 }
 
+// The grace adds to the readiness budget; it does not replace it. With a
+// port that never binds, the 503 comes no sooner than the budget plus
+// the grace, so a grace that replaced the budget would answer early.
+func TestHTTPWakeGraceAddsToTheBudget(t *testing.T) {
+	prev := dialUpstream
+	t.Cleanup(func() { dialUpstream = prev })
+	dialUpstream = func(context.Context, string) (net.Conn, error) { return nil, errors.New("connection refused") }
+	mux := http.NewServeMux()
+	const budget, grace = 300 * time.Millisecond, 300 * time.Millisecond
+	RegisterRoutes(mux, Deps{
+		Resolver:             &fakeResolver{target: "http://10.0.0.9:3000", grace: grace},
+		Logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
+		MaxBufferBytes:       1024,
+		UpstreamReadyTimeout: budget,
+	})
+	began := time.Now()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/__ingress/http/sb-held/3000/api", nil))
+	if took := time.Since(began); rec.Code != http.StatusServiceUnavailable || took < budget+grace {
+		t.Fatalf("status %d after %s, want 503 after at least %s", rec.Code, took, budget+grace)
+	}
+}
+
 // TestHTTPWakeReturns503WhenUpstreamNeverReady: when the in-container
 // process never binds its port (or boots slower than the readiness
 // budget), the handler must surface 503 + Retry-After:2 rather than

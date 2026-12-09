@@ -21,6 +21,14 @@ package main
 // The flag that it has started lives in the guest's memory, which a stopped
 // VM's snapshot keeps: Start resumes the program where it was and never
 // runs it a second time.
+//
+// A template snapshot clone or a warm-pool VM booted before its create, so
+// it holds no command. With SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT on, the
+// host sends the argv as start_command's data instead (the boot word's JSON
+// argv, under the same rules), and the agent takes it and starts it as it
+// would the boot word's: same function, same env, same PID 1. It takes one
+// only once it is adopted, once, never one that differs from the command it
+// holds or started, and never on a confidential guest.
 
 import (
 	"context"
@@ -30,6 +38,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -53,9 +62,45 @@ var errNoHeldCommand = errors.New("start_command: no command was passed to this 
 // startHeldCommandFn is a test seam.
 var startHeldCommandFn = startHeldProgram
 
-// heldCommandStarter is the part of the server start_command drives.
+// heldCommandStarter is the part of the server start_command drives. argv is
+// the op's command for an agent that booted without one; nil starts the one
+// it booted with.
 type heldCommandStarter interface {
-	startHeldCommand() (started bool, err error)
+	startHeldCommand(argv []string) (started bool, err error)
+}
+
+// errDeliveredToConfidential refuses a command sent over vsock to a
+// confidential guest: it runs only the program its init measured.
+var errDeliveredToConfidential = errors.New("start_command: a confidential guest runs only the program its init measured, never one sent over vsock")
+
+// startCommandData is start_command's data for a guest that booted without
+// the command.
+type startCommandData struct {
+	Argv []string `json:"argv"`
+}
+
+// decodeStartCommandData is the argv in start_command's data, or nil when the
+// op has none. It holds the argv to the boot word's rules (a program name,
+// no NUL byte), so a command reaches a warm VM only if it could have reached
+// a cold one. Errors name no argument.
+func decodeStartCommandData(raw json.RawMessage) ([]string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	var d startCommandData
+	if json.Unmarshal(raw, &d) != nil {
+		return nil, errors.New(`start_command: data is not {"argv":[...]}`)
+	}
+	if len(d.Argv) == 0 || d.Argv[0] == "" {
+		return nil, errors.New("start_command: no program to run")
+	}
+	for _, a := range d.Argv {
+		if strings.ContainsRune(a, 0) {
+			return nil, errors.New("start_command: an argument has a NUL byte")
+		}
+	}
+	return d.Argv, nil
 }
 
 // takeHeldCommand reads the command from heldCommandEnv and removes the
@@ -100,20 +145,31 @@ func decodeHeldCommand(encoded string) ([]string, error) {
 	return argv, nil
 }
 
-// startHeldCommand starts the held command, once. A repeat (the host's
-// re-send after a lost ack) reports started=false and no error. It refuses
-// before the agent has a token: the host adopts the guest first, so a
-// start before that is out of order and would run the command before the
+// startHeldCommand starts the held command, once. argv, when not nil, is the
+// command for an agent that booted without one: it becomes the held command
+// if there is none, and must be the same one if there is. A repeat (the
+// host's re-send after a lost ack) reports started=false and no error. It
+// refuses before the agent has a token: the host adopts the guest first, so
+// a start before that is out of order and would run the command before the
 // sandbox is set up.
-func (s *server) startHeldCommand() (bool, error) {
+func (s *server) startHeldCommand(argv []string) (bool, error) {
 	if !s.servingRequests() {
 		return false, errors.New("start_command: the agent has no identity yet; the host adopts it first")
+	}
+	if argv != nil && confidentialGuest() {
+		return false, errDeliveredToConfidential
 	}
 	s.heldMu.Lock()
 	defer s.heldMu.Unlock()
 	switch {
 	case s.heldErr != nil:
 		return false, fmt.Errorf("start_command: %w", s.heldErr)
+	case argv != nil && len(s.heldCmd) > 0 && !slices.Equal(argv, s.heldCmd):
+		return false, errors.New("start_command: this agent holds another command")
+	case argv != nil && len(s.heldCmd) == 0:
+		s.heldCmd = slices.Clone(argv)
+	}
+	switch {
 	case len(s.heldCmd) == 0:
 		return false, errNoHeldCommand
 	case s.heldStarted:
@@ -136,16 +192,20 @@ func startHeldProgram(logger *slog.Logger, argv []string) {
 	startMainProgram(logger, argv, env, true)
 }
 
-// OnStartCommand starts the command the guest was booted with.
-func (h *quiesceHandler) OnStartCommand(context.Context) error {
+// OnStartCommand starts the command the guest was booted with, or the one
+// raw carries for a guest that booted without one.
+func (h *quiesceHandler) OnStartCommand(_ context.Context, raw json.RawMessage) error {
 	if h.command == nil {
 		return errors.New("start_command: this agent cannot start a command")
 	}
-	started, err := h.command.startHeldCommand()
-	if err != nil {
-		h.logger.Warn("vsock: start_command refused", "error", err)
-		return err
+	argv, err := decodeStartCommandData(raw)
+	if err == nil {
+		var started bool
+		if started, err = h.command.startHeldCommand(argv); err == nil {
+			h.logger.Info("vsock: start_command applied", "started", started, "delivered", argv != nil)
+			return nil
+		}
 	}
-	h.logger.Info("vsock: start_command applied", "started", started)
-	return nil
+	h.logger.Warn("vsock: start_command refused", "error", err)
+	return err
 }

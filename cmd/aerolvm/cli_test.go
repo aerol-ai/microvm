@@ -1,14 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -714,6 +718,93 @@ func TestNotifyInterrupts(t *testing.T) {
 	}
 	stop()
 	<-ctx.Done()
+}
+
+// The first SIGINT is caught, in this process: the context ends, the
+// signal is reported, and the process lives on to clean up. (No other
+// test runs beside this one: it is not parallel.)
+func TestNotifyInterruptsCatchesTheFirst(t *testing.T) {
+	ctx, received, stop := notifyInterrupts(context.Background())
+	defer stop()
+	self, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := self.Signal(os.Interrupt); err != nil {
+		t.Skipf("this system sends no SIGINT: %v", err)
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first SIGINT did not end the context")
+	}
+	if got := received(); got != os.Interrupt {
+		t.Fatalf("received %v, want interrupt", got)
+	}
+}
+
+// The first Ctrl-C is caught, so the command can clean up; a second ends
+// the process at once, even while that clean-up hangs. The child is this
+// test binary, run again.
+func TestNotifyInterruptsSecondSignalEnds(t *testing.T) {
+	if os.Getenv("AEROLVM_TEST_SIGNAL_CHILD") == "1" {
+		ctx, received, stop := notifyInterrupts(context.Background())
+		defer stop()
+		fmt.Println("ready")
+		<-ctx.Done()
+		fmt.Println("caught", received())
+		time.Sleep(30 * time.Second) // a clean-up that hangs
+		fmt.Println("not ended")
+		os.Exit(0)
+	}
+	if goruntime.GOOS == "windows" {
+		t.Skip("no SIGINT to send on Windows")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestNotifyInterruptsSecondSignalEnds$")
+	cmd.Env = append(os.Environ(), "AEROLVM_TEST_SIGNAL_CHILD=1")
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	lines := make(chan string, 4)
+	go func() {
+		sc := bufio.NewScanner(out)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		close(lines)
+	}()
+	next := func(want string) {
+		t.Helper()
+		select {
+		case l := <-lines:
+			if !strings.HasPrefix(l, want) {
+				t.Fatalf("child said %q, want %q", l, want)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatalf("child said nothing; want %q", want)
+		}
+	}
+	next("ready")
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	next("caught interrupt")
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	err = cmd.Wait()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		t.Fatalf("child ended with %v, want killed by SIGINT", err)
+	}
+	if ws, ok := ee.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGINT {
+		t.Fatalf("child ended %v, want killed by SIGINT (the second Ctrl-C was caught)", ee)
+	}
 }
 
 func TestNewAppDefaults(t *testing.T) {

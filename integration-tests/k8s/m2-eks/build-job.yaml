@@ -9,6 +9,8 @@
 #                             against the SHA-256 the commit pins)
 #   aerolvm-runtime:@@T1@@    containerd, runc, gVisor and the supervisor
 #   aerolvm-operator:@@T1@@
+#   aerolvm-netprobe:@@T1@@   the probe conf-wall runs in a sealed sandbox
+#                             (aerolvm k8s verify --sealed-probe)
 # (all linux/amd64, pushed to the run's ECR repositories). privilegeMode is
 # single, so the root helper the aerolvm image carries is never started and
 # needs no signature.
@@ -87,6 +89,8 @@ spec:
               CGO_ENABLED=0 go build -trimpath -o "$d/aerolvm-supervisor" ./cmd/aerolvm-supervisor
               CGO_ENABLED=0 go build -trimpath -ldflags "$ld" -o "$d/rootd/aerolvm-rootd" ./cmd/aerolvm-rootd
               (cd operator && CGO_ENABLED=0 go build -trimpath -o "$d/aerolvm-operator" ./cmd/aerolvm-operator)
+              # conf-wall's probe (verify --sealed-probe; packaging/images/netprobe.Dockerfile).
+              CGO_ENABLED=0 go build -trimpath -ldflags "$ld" -o "$d/aerolvm-netprobe" ./cmd/aerolvm-netprobe
               ls -la "$d" "$d/rootd"
               echo "compile: done"
           resources:
@@ -124,6 +128,7 @@ spec:
               img aerolvm          aerolvm.Dockerfile
               img aerolvm-runtime  runtime.Dockerfile
               img aerolvm-operator operator.Dockerfile
+              img aerolvm-netprobe netprobe.Dockerfile
               echo "images: done"
           env:
             - { name: DOCKER_CONFIG, value: /ecr }

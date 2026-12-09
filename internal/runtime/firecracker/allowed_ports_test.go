@@ -145,6 +145,45 @@ func TestNoPushWhenTheAgentHoldsTheList(t *testing.T) {
 			},
 		},
 		{
+			// SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT: a command create claims
+			// a warm VM and starts its program over vsock; its agent holds
+			// no list, as any warm claim's.
+			name: "warm claim with a command, setting on",
+			run: func(t *testing.T, tb *fakeGuestToolboxd) (*Driver, string) {
+				f := newDriverFixture(t)
+				tb.wire(f.driver)
+				f.driver.cfg.CommandFromSnapshot = true
+				stageWarmFixture(t, f)
+				stageWarmTemplate(t, f, false)
+				state, err := f.driver.Create(context.Background(), models.CreateSandboxRequest{
+					Image: "alpine:3.20", MemoryMB: 128, TemplateID: "tpl-warm", ContainerCommand: []string{"sleep", "60"},
+				}, "sb-warm-cmd", "tok", nil)
+				if err != nil {
+					t.Fatalf("Create: %v", err)
+				}
+				return f.driver, state.ContainerIP
+			},
+		},
+		{
+			name: "snapshot load with a command, setting on",
+			run: func(t *testing.T, tb *fakeGuestToolboxd) (*Driver, string) {
+				f := newDriverFixture(t)
+				tb.wire(f.driver)
+				f.driver.cfg.CommandFromSnapshot = true
+				stageSnapshotTemplate(t, f, true)
+				state, err := f.driver.Create(context.Background(), models.CreateSandboxRequest{
+					Image: "alpine:3.20", MemoryMB: 128, TemplateID: "tpl-snap", ContainerCommand: []string{"sleep", "60"},
+				}, "sb-load-cmd", "tok", nil)
+				if err != nil {
+					t.Fatalf("Create: %v", err)
+				}
+				if f.client.snapshotLoad == nil {
+					t.Fatal("the create did not load the snapshot")
+				}
+				return f.driver, state.ContainerIP
+			},
+		},
+		{
 			name: "KVM stop and start",
 			run: func(t *testing.T, tb *fakeGuestToolboxd) (*Driver, string) {
 				f := newDriverFixture(t)
@@ -220,6 +259,13 @@ func TestNoPushWhenTheAgentHoldsTheList(t *testing.T) {
 			syncPorts(t, d, ip, []int{})
 			if got := tb.pushes(); len(got) != 0 {
 				t.Fatalf("%d pushes %v; a sandbox with no exposed ports must make none", len(got), got)
+			}
+			// An expose then sends its list once; the same list again
+			// sends nothing.
+			syncPorts(t, d, ip, []int{8080})
+			syncPorts(t, d, ip, []int{8080})
+			if got := tb.pushes(); !slices.Equal(got, []string{`{"ports":[8080]}`}) {
+				t.Fatalf("pushes after an expose = %v, want one of [8080]", got)
 			}
 		})
 	}

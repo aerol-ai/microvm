@@ -32,9 +32,10 @@ type fakeWarmPool struct {
 	singleUse bool
 	served    int
 
-	acquireCalls []acquireCall
-	releaseCalls []string
-	releaseErr   error
+	acquireCalls  []acquireCall
+	releaseCalls  []string
+	releasedSlots []string
+	releaseErr    error
 }
 
 type acquireCall struct {
@@ -60,6 +61,16 @@ func (p *fakeWarmPool) Release(_ context.Context, sandboxID string, _ time.Time)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.releaseCalls = append(p.releaseCalls, sandboxID)
+	return p.releaseErr
+}
+
+// ReleaseSlot records the slot (releasedSlots) and, like Release, the
+// sandbox (releaseCalls), so tests that count releases see both kinds.
+func (p *fakeWarmPool) ReleaseSlot(_ context.Context, slotID, sandboxID string, _ time.Time) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.releaseCalls = append(p.releaseCalls, sandboxID)
+	p.releasedSlots = append(p.releasedSlots, slotID)
 	return p.releaseErr
 }
 

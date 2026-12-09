@@ -16,9 +16,15 @@ func TestLoadFirecrackerBackend(t *testing.T) {
 		wantBackend, wantMode string
 		wantRuntime, wantEIF  string
 		wantConfidential      bool
+		wantCommandSnapshot   bool
 		wantErr               string
 	}{
 		{name: "unset is kvm, direct", wantBackend: "kvm", wantMode: "direct", wantRuntime: "firecracker"},
+		// A command create cold-boots unless the operator opts in (the owner's
+		// rule: a new strategy is an add-on, off by default). Every row without
+		// the setting checks it is off.
+		{name: "commands from a snapshot when asked", extra: map[string]string{"SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT": "true"},
+			wantBackend: "kvm", wantMode: "direct", wantRuntime: "firecracker", wantCommandSnapshot: true},
 		{name: "kvm spelled out", backend: " KVM ", wantBackend: "kvm", wantMode: "direct", wantRuntime: "firecracker"},
 		{name: "confidential on a kvm node is read and ignored", backend: "kvm", mode: "Confidential", wantBackend: "kvm", wantMode: "confidential", wantRuntime: "firecracker"},
 		{name: "nitro", backend: "nitro", wantBackend: "nitro", wantMode: "direct", wantRuntime: "firecracker-nitro"},
@@ -48,6 +54,7 @@ func TestLoadFirecrackerBackend(t *testing.T) {
 			t.Setenv("SB_FIRECRACKER_BACKEND", tc.backend)
 			t.Setenv("SB_FIRECRACKER_NITRO_MODE", tc.mode)
 			t.Setenv("SB_FIRECRACKER_NITRO_EIF", "")
+			t.Setenv("SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT", "")
 			for k, v := range tc.extra {
 				t.Setenv(k, v)
 			}
@@ -71,6 +78,9 @@ func TestLoadFirecrackerBackend(t *testing.T) {
 			// KVM node that reads the mode does not (the capacity lease says so).
 			if got := cfg.FirecrackerConfidential(); got != tc.wantConfidential {
 				t.Fatalf("FirecrackerConfidential() = %v, want %v", got, tc.wantConfidential)
+			}
+			if cfg.FirecrackerCommandFromSnapshot != tc.wantCommandSnapshot {
+				t.Fatalf("FirecrackerCommandFromSnapshot = %v, want %v", cfg.FirecrackerCommandFromSnapshot, tc.wantCommandSnapshot)
 			}
 			if want := tc.wantEIF; want != "" && cfg.FirecrackerNitroEIF != want {
 				t.Fatalf("FirecrackerNitroEIF = %q, want %q", cfg.FirecrackerNitroEIF, want)

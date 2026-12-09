@@ -1027,7 +1027,7 @@ On an inspected connection, the filter checks every request, not just the first 
 | Request bodies have a size limit | A request body over the limit gets `413` (`body_too_large`). The default limit is 256 MiB, and your operator can change it. |
 | Each request meets the current policy | HTTP/1.1 keep-alive and HTTP/2 both work. Each request is checked against the policy at that moment, so a `setNetworkPolicy` change reaches connections that are already open. |
 | The real site is verified | The filter checks the real site's certificate against the server's trusted list. It goes through your operator's outbound proxy when there is one. |
-| Never let through unchecked | If the filter does not have the server's CA, the connection fails with an `access_denied` alert (`inspect_unavailable`). It is never passed through unchecked. |
+| Never let through unchecked | If the filter does not have the server's CA, the connection fails with an `internal_error` alert (`inspect_unavailable`): the site is allowed, but the filter cannot check it. It is never passed through unchecked. |
 
 ### Keep an API key out of the sandbox
 

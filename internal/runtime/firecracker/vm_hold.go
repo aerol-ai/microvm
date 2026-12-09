@@ -13,9 +13,10 @@ import (
 )
 
 // vm_hold.go keeps what a sandbox's VM uses for as long as the VM may still
-// run. A failed cold create's unwind (Driver.Create) and Driver.Destroy end
-// the VM before they give anything back: its TAP slot, the rules keyed by
-// its guest IP, its group, its run dir and its Nitro share. A VM that
+// run. A failed cold create's unwind (Driver.Create), a failed warm claim's
+// rollback (tryAcquireWarm) and Driver.Destroy end the VM before they give
+// anything back: its TAP slot, the rules keyed by its guest IP, its group,
+// its run dir and its Nitro share. A VM that
 // neither Shutdown nor Kill ends (stopVM) may still run on that address. A
 // slot given back then would put the next sandbox on the same address as
 // a VM that still sends, and its unwind or Destroy would lift that VM's

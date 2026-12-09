@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -354,6 +355,126 @@ func TestEnsureSandboxAwakeForHTTPFastPathStarted(t *testing.T) {
 	if runtime.startCount != 0 {
 		t.Fatalf("Start called %d times on running sandbox; want 0", runtime.startCount)
 	}
+}
+
+// ensureSandboxAwake says whether the sandbox was already running: true
+// only on the fast path, false for a call that woke it. The TCP wake
+// proxy adds the first-token hold only on false (l4WakeHold).
+func TestEnsureSandboxAwakeReportsAnAlreadyRunningSandbox(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeCapacityRuntime{
+		startResult: &models.SandboxRuntimeState{
+			ContainerID: "ctr-cold",
+			ContainerIP: "10.0.0.21",
+			Status:      models.SandboxStatusStarted,
+		},
+	}
+	svc, st := newServerlessHarness(t, runtime)
+	seedServerlessSandbox(t, st, "sb-hot", true) // status=started
+	seedSleepingSandbox(t, st, "sb-cold")
+	for _, tc := range []struct {
+		id         string
+		wasRunning bool
+	}{{"sb-hot", true}, {"sb-cold", false}} {
+		got, wasRunning, err := svc.ensureSandboxAwake(ctx, tc.id)
+		if st := statusOrNone(got); err != nil || st != models.SandboxStatusStarted || wasRunning != tc.wasRunning {
+			t.Fatalf("%s: status %q, wasRunning %v, %v; want started, %v", tc.id, st, wasRunning, err, tc.wasRunning)
+		}
+	}
+	if runtime.startCount != 1 {
+		t.Fatalf("Start called %d times; want 1 (sb-cold only)", runtime.startCount)
+	}
+}
+
+// statusOrNone is sb's status, or "" for no sandbox.
+func statusOrNone(sb *models.Sandbox) models.SandboxStatus {
+	if sb == nil {
+		return ""
+	}
+	return sb.Status
+}
+
+// gatedStartRuntime's Start waits for release, after it closes entered.
+type gatedStartRuntime struct {
+	*fakeCapacityRuntime
+	enterOnce sync.Once
+	entered   chan struct{}
+	release   chan struct{}
+}
+
+func (r *gatedStartRuntime) Start(ctx context.Context, ref string) (*models.SandboxRuntimeState, error) {
+	r.enterOnce.Do(func() { close(r.entered) })
+	<-r.release
+	return r.fakeCapacityRuntime.Start(ctx, ref)
+}
+
+// A call that found the sandbox stopped and waited on another call's wake
+// reports false too, like the call that woke it: it re-reads the row under
+// the wake lock, finds it started, and returns with no start of its own.
+// The agent may still hold the program there, so the TCP wake proxy gives
+// that connection the first-token hold (l4WakeHold).
+func TestEnsureSandboxAwakeReportsAWaiterAsNotRunning(t *testing.T) {
+	ctx := context.Background()
+	rt := &gatedStartRuntime{
+		fakeCapacityRuntime: &fakeCapacityRuntime{startResult: &models.SandboxRuntimeState{
+			ContainerID: "ctr-wave", ContainerIP: "10.0.0.22", Status: models.SandboxStatusStarted,
+		}},
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	svc, st := newServerlessHarness(t, rt.fakeCapacityRuntime)
+	svc.docker = rt
+	seedSleepingSandbox(t, st, "sb-wave")
+	type result struct {
+		sb         *models.Sandbox
+		wasRunning bool
+		err        error
+	}
+	wake := func() <-chan result {
+		ch := make(chan result, 1)
+		go func() {
+			sb, wasRunning, err := svc.ensureSandboxAwake(ctx, "sb-wave")
+			ch <- result{sb, wasRunning, err}
+		}()
+		return ch
+	}
+	waker := wake()
+	// The waker holds the wake lock and is inside Start; the row still
+	// says stopped, so the waiter's first read finds it stopped.
+	<-rt.entered
+	waiter := wake()
+	waitOnWakeLock(t)
+	close(rt.release)
+	for _, c := range []struct {
+		name string
+		ch   <-chan result
+	}{{"waker", waker}, {"waiter", waiter}} {
+		r := <-c.ch
+		if st := statusOrNone(r.sb); r.err != nil || st != models.SandboxStatusStarted || r.wasRunning {
+			t.Errorf("%s: status %q, wasRunning %v, %v; want started, false", c.name, st, r.wasRunning, r.err)
+		}
+	}
+	if rt.startCount != 1 {
+		t.Fatalf("Start called %d times; want 1 (the waker only)", rt.startCount)
+	}
+}
+
+// waitOnWakeLock waits until a call to ensureSandboxAwake is parked on the
+// per-sandbox wake lock: past its first read, waiting for the wake in
+// flight. The lock has no waiter count, so this reads the goroutine stacks:
+// a frame of sync.(*Mutex).Lock called straight from ensureSandboxAwake.
+func waitOnWakeLock(t *testing.T) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		lines := strings.Split(string(buf[:goruntime.Stack(buf, true)]), "\n")
+		for i := 0; i+2 < len(lines); i++ {
+			if strings.HasPrefix(lines[i], "sync.(*Mutex).Lock(") && strings.Contains(lines[i+2], ".(*Service).ensureSandboxAwake(") {
+				return
+			}
+		}
+	}
+	t.Fatal("no ensureSandboxAwake call waits on the wake lock")
 }
 
 // TestEnsureSandboxAwakeForHTTPManualStop: a sandbox that the operator
