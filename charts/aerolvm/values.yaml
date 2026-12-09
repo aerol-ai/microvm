@@ -181,6 +181,13 @@ audit:
     caBundle:
       existingConfigMap: ""
       key: ca.crt
+  # A move carries the sandbox's evidence records to its new worker: its
+  # attestation, token release and secret records, so they outlive the old
+  # worker without an export. A confidential sandbox's move always does;
+  # true makes every snapshot move (KVM, gVisor) do it too
+  # (SB_MOVE_CARRIES_AUDIT_RECORDS). It adds one write and one witness ship
+  # to a move on the old worker; the ship waits 2.5 s at most.
+  moveCarriesRecords: false
 
 # Sandbox cloud identity (SB_IDENTITY_ISSUER_URL; docs: Sandbox cloud
 # identity): the HTTPS address, with no path, your clouds fetch AerolVM's
@@ -752,6 +759,7 @@ cluster:
   #     # both its request and its limit, in place of the CPU in
   #     # worker.agent.resources. The sandboxes get that much less of each
   #     # machine. For Firecracker KVM pools (docs: kubernetes/node-pools).
+  #     # At least "100m"; quote a decimal ("1.5"). Ignored in pod mode.
   #     #   agentCPU: "1"
   #     minWorkers: 3
   #     maxWorkers: 300

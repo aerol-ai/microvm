@@ -120,6 +120,20 @@ The verifier exits with `0` for PASS, `1` for FAIL and `3` for INCOMPLETE. Code 
 
 It also never sorts exported batches by their names. A retention trim starts the byte offsets in batch names again in the middle of a day. So the verifier follows the chain itself: each batch's first record names the hash it follows.
 
+## Records a move carries
+
+Each server's records sit in its own chain, among every other sandbox's. So a single record cannot be proven on its own: the walk from it to a stored head needs every record in between. Once a server is deleted with no export, none of its records can be proven, wherever a copy sits.
+
+A move works around this for the records it carries to the sandbox's new server ([What a move carries](/enterprise/audit-evidence/#what-a-move-carries)):
+
+1. The old server writes one `audit_handoff` record. It lists the carried records by fingerprint and time, in their chain order.
+2. At once, it stores that record's own hash as a head in its witness, while it holds the lock that orders its heads. This is a pinned head. The pin gets 2.5 seconds, the wait for the lock included, and none when the witness's last write failed, so a slow witness cannot hold up a node's moves. It needs no other record to check, so it still proves the list after the old server is gone.
+3. The new server writes an `audit_import` record, the handoff, and the records, unchanged except for their two chain hashes, in one write.
+
+`aerolvm audit verify` checks each move on a server it walks. The records must match the list, and the list's hash must be a head in the old server's witness. The pinned head also carries a note: where the records went, how many, and the sandbox by a SHA-256 of its ID and lifetime. That hash is not keyed, because a verifier must compute it from the new server's records with no secret: the bucket lists no sandbox IDs, but anyone who knows an ID can tell which notes are its moves. The witness stores the note a second time under the head's own key in a `handoffs` folder of the server's prefix, so the verifier finds every move with one listing per server instead of reading every head. A new server that ran the sandbox after the move but holds no import of it is a FAIL. So is one that holds the import only as retention stubs while the pin is newer than the retention period: the longer of `--retention` (30 days by default) and the retention the old server wrote into the note. Retention had no reason to cut it yet. The verifier reads every server's notes, many listings at once. A note whose head is not a real pinned head is reported and not trusted. A sandbox that moved more than once carries the earlier moves inside the later one, and each is checked against its own old server. Retention later cuts old records to stubs that keep only their time and chain hashes. A stub must have the time the list gives for its place, and no record of the same move that is still in full may be older than a stub, because retention cuts by time, oldest first. A stub must also be older than the retention period: the longer of `--retention` and the retention the old server pinned in its handoff, where the new server cannot change it. Once the handoff itself is a stub, every record of the move must be one, the move must be older than `--retention`, and verify prints the move as expired, not checked. A move costs the old server one more head write, a few hundred bytes. Creating a sandbox does no extra work.
+
+It inherits the witness's limits, below. The shared cloud role means another server could store a fake pinned head under the old server's key; it shows as an extra version there, and the old server alerts while it still runs. If the old server could not reach S3 at the move within the pin's 2.5 seconds, the move goes on unpinned, `aerolvm_audit_move_handoff_unpinned_total` counts it, and the verifier reports those records as not proven.
+
 ## What it does not protect
 
 The witness proves one thing well. Someone who takes over a server *after* a head was stored cannot rewrite the history that head covers without being caught. Here is what it does not prove.
