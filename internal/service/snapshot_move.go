@@ -742,8 +742,7 @@ func (s *Service) StartMoved(ctx context.Context, id, lifetime string, rc *clust
 	if err != nil {
 		return fmt.Errorf("start %s: %w", id, err)
 	}
-	p, err := s.movedStartAllowed(ctx, id, lifetime, sb.AuditIncarnationID)
-	if err != nil {
+	if _, err := s.movedStartAllowed(ctx, id, lifetime, sb.AuditIncarnationID); err != nil {
 		return err
 	}
 	if _, err = s.startSandboxLocked(ctx, id, startForRestart); err != nil {
@@ -751,35 +750,57 @@ func (s *Service) StartMoved(ctx context.Context, id, lifetime string, rc *clust
 	}
 	locked = false
 	unlock()
-	return s.replayMovedPorts(ctx, id, p)
+	return s.replayMovedPorts(ctx, id, lifetime, sb.AuditIncarnationID)
 }
+
+// movedPortsFailed is the log line of a moved sandbox's port that failed
+// to come back: the leader's tries of the start are all that replay it
+// (moveStartAttempts). After them the sandbox runs here and the target's
+// own move-in check is done with it, so nothing tries again.
+const movedPortsFailed = "cluster: re-expose after a move failed; the leader tries the start up to 3 times; after that nothing replays it, so expose the port again"
 
 // replayMovedPorts exposes again, on this node, the ports a Firecracker
 // sandbox (KVM or Nitro) had where it moved from. Its import keeps only the
 // sandbox row: the source's port rows, their Caddy routes and the agent's
 // allow list stay behind, so the sandbox came up here with none of its
 // public URLs. The leader's placement keeps every exposed port in cluster
-// mode (recordClusterExposedPort), and a move runs only there, so p's
+// mode (recordClusterExposedPort), and a move runs only there, so its
 // routes are the sandbox's ports, as the gVisor rebuild replays them from
 // the leader's recreate inputs (startCheckpointMoved).
 //
-// After the start, outside the lifecycle lock, as the gVisor rebuild does:
-// each port goes through exposePort, which writes its row and its route and
-// pushes the allow list, with the source's host port as the TCP or TLS
-// port's first choice. Rollback rule: none is needed. Each exposure is its
-// own unit with exposePort's own rollback (a port whose route fails leaves
-// no row), and the sandbox is already started here, as the move decided.
-// A port that fails makes this start return the error, so the leader tries
-// the start again (it does so up to three times); the sandbox is running
-// then, its start is a no-op, and exposePort returns the ports already
-// exposed as they are, so a retry adds only the ones still missing. No
-// ports, nothing to do.
-func (s *Service) replayMovedPorts(ctx context.Context, id string, p cluster.Placement) error {
+// It reads the placement here, after the start, and checks it again as the
+// start did (movedStartAllowed). From the swap on this node owns the
+// sandbox, so the v1 routes send a user's expose and unexpose here, and an
+// unexpose during the start removed its port from the leader's placement
+// (replicateRemoveExposedPort): a copy read before the start would expose
+// it again. An unexpose that lands between this read and its port's expose
+// below can still come back; that window is the replay's own few
+// milliseconds, not the start's.
+//
+// Outside the lifecycle lock, as the gVisor rebuild does: each port goes
+// through exposePort, which writes its row and its route and pushes the
+// allow list, with the source's host port as a TCP port's only choice
+// (allocateHostPort: a taken one is ErrPreferredHostPortUnavailable, never
+// another port, and the placement keeps its entry), and the visibility the placement records (a
+// token-gated port stays gated). No port probe: the sandbox's programs may
+// not be listening yet, and a Nitro guest boots fresh. Rollback rule: none
+// is needed. Each exposure is its own unit with exposePort's own rollback
+// (a port whose route fails leaves no row), and the sandbox is already
+// started here, as the move decided. A port that fails makes this start
+// return the error, so the leader tries the start again; the sandbox is
+// running then, its start is a no-op, and exposePort returns the ports
+// already exposed as they are, so a retry adds only the ones still
+// missing. No ports, nothing to do.
+func (s *Service) replayMovedPorts(ctx context.Context, id, lifetime, local string) error {
+	p, err := s.movedStartAllowed(ctx, id, lifetime, local)
+	if err != nil {
+		return fmt.Errorf("start %s: its exposed ports: %w", id, err)
+	}
 	ports := cluster.ExposedPortRoutesForPlacement(p)
 	if len(ports) == 0 {
 		return nil
 	}
-	if err := s.replayClusterExposedPorts(ctx, id, ports); err != nil {
+	if err := s.replayExposedPorts(WithoutPortProbe(ctx), id, ports, movedPortsFailed); err != nil {
 		return fmt.Errorf("start %s: its exposed ports: %w", id, err)
 	}
 	return nil
@@ -802,7 +823,8 @@ var errMoveStartUnsettled = errors.New("the placement could not be confirmed for
 // start now, or nil: this node must own id's placement in the leader's
 // view, not reserved or being deleted, with the import's lifetime, and the
 // lifetime the leader named, if it named one. The caller holds id's
-// lifecycle lock. Every refusal wraps errMoveStartUnsettled.
+// lifecycle lock, except replayMovedPorts' second look after the start.
+// Every refusal wraps errMoveStartUnsettled.
 func (s *Service) movedStartAllowed(ctx context.Context, id, expected, local string) (cluster.Placement, error) {
 	p, err := s.movedStartRefusal(ctx, id, expected, local)
 	if err != nil {
