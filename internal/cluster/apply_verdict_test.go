@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/hashicorp/raft"
 )
 
 // A reservation/name conflict that fails an apply on the leader must survive
@@ -275,13 +277,17 @@ func TestQuotaRefusalReadsTheSameOnEveryPath(t *testing.T) {
 	second, cleanupSecond := newTestCluster(t, "same-text-b", false, []string{first.gossip.ml.LocalNode().Address()})
 	defer cleanupSecond()
 	waitForVoter(t, first, second.nodeID, 20*time.Second)
-	giveFreshCapacity(first)
-	giveFreshCapacity(second)
-	// The v1 internal route a quota write is forwarded to, answering as the
-	// daemon's does (pkg/api/v1/team_quotas.go), on both nodes: either one
-	// may lead when the write goes.
+	admitters := map[*Cluster]*capacity.Admitter{first: giveFreshCapacity(first), second: giveFreshCapacity(second)}
+	// The v1 internal routes the cases need, answering as the daemon's do,
+	// on both nodes, since either one may lead: the quota write a follower
+	// forwards (pkg/api/v1/team_quotas.go), and /v1/capacity, which a leader
+	// with no lease for a reservation's owner fetches from the owner first
+	// (capacity_lease_ondemand.go). Without the second, a leader other than
+	// first refused a reservation onto first as "no fresh capacity
+	// heartbeat" before it ever reached the quota.
 	for _, c := range []*Cluster{first, second} {
 		mux := http.NewServeMux()
+		serveCapacity(mux, admitters[c])
 		mux.HandleFunc("POST "+PublicInternalTeamQuotaWritePath, func(w http.ResponseWriter, r *http.Request) {
 			var req TeamQuotaWriteRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -337,7 +343,7 @@ func TestQuotaRefusalReadsTheSameOnEveryPath(t *testing.T) {
 	oneMore := models.CheckTeamQuota("risk", limits, usage, models.TeamQuotaUsage{Sandboxes: 1, CPU: 0.25, MemoryMB: 128}).Error()
 	moreCPU := models.CheckTeamQuota("risk", limits, usage, models.TeamQuotaUsage{CPU: 3.75}).Error()
 	admit := WithTeamQuotaAdmission(ctx)
-	for i, tc := range []struct {
+	cases := []struct {
 		name  string
 		want  string
 		write func(c *Cluster, id string) error
@@ -351,30 +357,77 @@ func TestQuotaRefusalReadsTheSameOnEveryPath(t *testing.T) {
 		{"growing spec write", moreCPU, func(c *Cluster, _ string) error {
 			return c.UpsertSpec(admit, "sb-same-held", teamSpec(4, 128), PlacementSecrets{})
 		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			local, hop := onLeaderAndFollower(t, first, second, func(c *Cluster, path string) error {
-				return tc.write(c, fmt.Sprintf("sb-same-%d-%s", i, path))
-			})
-			for _, got := range []struct {
-				path string
-				err  error
-			}{{"leader-local", local}, {"forwarded", hop}} {
-				if got.err == nil {
-					t.Fatalf("%s: admitted, want a quota refusal", got.path)
-				}
-				if !errors.Is(got.err, ErrTeamQuotaExceeded) || !errors.Is(got.err, models.ErrTeamQuotaExceeded) {
-					t.Errorf("%s = %v, want it to match ErrTeamQuotaExceeded", got.path, got.err)
-				}
-				if s := ApplyErrorStatus(got.err); s != http.StatusTooManyRequests {
-					t.Errorf("%s: apply status %d, want 429", got.path, s)
-				}
-				if got.err.Error() != tc.want {
-					t.Errorf("%s = %q, want the check's own text %q", got.path, got.err, tc.want)
-				}
-			}
-		})
 	}
+	// Each case runs once with first leading and once with second leading,
+	// so both nodes take the leader's part: the reservation onto first is
+	// then admitted by a leader that must fetch first's capacity.
+	for _, phase := range []struct{ leader, other *Cluster }{{first, second}, {second, first}} {
+		moveLeadership(t, phase.other, phase.leader)
+		for i, tc := range cases {
+			t.Run(phase.leader.nodeID+" leads/"+tc.name, func(t *testing.T) {
+				local, hop := onLeaderAndFollower(t, first, second, func(c *Cluster, path string) error {
+					return tc.write(c, fmt.Sprintf("sb-same-%d-%s", i, path))
+				})
+				checkQuotaRefusals(t, local, hop, tc.want)
+			})
+		}
+	}
+}
+
+// checkQuotaRefusals checks the leader-local and forwarded answers to one
+// quota-refused write.
+func checkQuotaRefusals(t *testing.T, local, hop error, want string) {
+	t.Helper()
+	for _, got := range []struct {
+		path string
+		err  error
+	}{{"leader-local", local}, {"forwarded", hop}} {
+		if got.err == nil {
+			t.Fatalf("%s: admitted, want a quota refusal", got.path)
+		}
+		if !errors.Is(got.err, ErrTeamQuotaExceeded) || !errors.Is(got.err, models.ErrTeamQuotaExceeded) {
+			t.Errorf("%s = %v, want it to match ErrTeamQuotaExceeded", got.path, got.err)
+		}
+		if s := ApplyErrorStatus(got.err); s != http.StatusTooManyRequests {
+			t.Errorf("%s: apply status %d, want 429", got.path, s)
+		}
+		if got.err.Error() != want {
+			t.Errorf("%s = %q, want the check's own text %q", got.path, got.err, want)
+		}
+	}
+}
+
+// serveCapacity answers GET /v1/capacity on mux from admitter, as a node's
+// API does. Attached to a test node's internal listener
+// (AttachInternalHandler), it is what a leader's on-demand lease fetch
+// reaches (capacity_lease_ondemand.go).
+func serveCapacity(mux *http.ServeMux, admitter *capacity.Admitter) {
+	mux.HandleFunc("GET /v1/capacity", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(admitter.Snapshot())
+	})
+}
+
+// moveLeadership makes to the leader of a two-node pair and waits until from
+// knows it, can reach it, and has caught up, so the next write from either
+// node is taken by to. It retries the transfer while the pair settles.
+func moveLeadership(t *testing.T, from, to *Cluster) {
+	t.Helper()
+	deadline := time.Now().Add(writeAfterVoterJoinsWait)
+	for {
+		if leading, _ := to.leaderTerm(); leading {
+			break
+		}
+		if leading, _ := from.leaderTerm(); leading {
+			_ = from.raft.raft.LeadershipTransferToServer(raft.ServerID(to.nodeID), to.raft.transport.LocalAddr()).Error()
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("%s did not take the leadership within %s (leader %q)", to.nodeID, writeAfterVoterJoinsWait, from.Leader())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	waitForFollowerToReachLeader(t, from, to.nodeID, writeAfterVoterJoinsWait)
+	waitForLeader(t, from, writeAfterVoterJoinsWait)
 }
 
 // onLeaderAndFollower runs write once on whichever of a and b leads now
