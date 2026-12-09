@@ -762,6 +762,28 @@ pools' settings are hidden, the skip names those pools, as one may be a
 plain pool left untested. The other runtimes are still probed. If no
 runtime was probed, the rule fails.
 
+With `--sealed-probe`, verify also tests a sealed pool from inside one,
+reported under the same rule as `a sealed firecracker-nitro sandbox`. The
+probe is the sandbox's own program: the release's `aerolvm-netprobe`
+image, named by the digest its cosign signature names, with a command the
+guest measures into PCR16. It tries the same addresses, the guest's own
+gateway (never the egress gateway's ports, which every sandbox may reach
+on its node by design) and the cloud metadata addresses, and answers
+through the toolbox port proxy with an attestation document from the
+guest's Nitro Security Module, whose nonce binds verify's fresh nonce to
+the exact results. verify checks the document itself: AWS's root, the
+nonce, the release's PCR0, PCR1, PCR2 and PCR6, the probe's image,
+program and agent (PCR16), the sealed profile (PCR17), the sandbox
+(PCR18), the KMS key, role and issuer (PCR19, when the workers' settings
+show them) and the hand-off (PCR20). A connection or a DNS reply fails
+the rule; only a timeout passes, and only while the control target (STS
+in the KMS key's region by default) answered. A refusal at once, a guest
+that gives no document, or a guest of another release than the CLI's is
+"not proven" (a skip). A pass proves that the wall held for that guest at
+that time, seen from inside; the worker enforces the wall, so it does
+not prove the worker honest. On a pool without the customer's KMS key no
+server checks the guest's agent, and the detail says so.
+
 Two rules only report and never fail: each worker pool's privilege mode,
 and each pool's runtimes with its Firecracker backend. The runtimes are the
 ones the workers will offer, worked out from their own settings by the same

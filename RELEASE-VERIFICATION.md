@@ -53,7 +53,7 @@ gh attestation verify oci://ghcr.io/aerol-ai/aerolvm@sha256:<digest> \
 
 `gh` reads the image from ghcr.io with its own token, which needs the `read:packages` scope (`gh auth refresh -s read:packages`). Without it, check the image's manifest as a file instead: fetch it anonymously by its digest, check its SHA-256 equals the digest, and run `gh attestation verify <manifest file> --repo aerol-ai/microvm`.
 
-Repeat for `aerolvm-runtime`, `aerolvm-edge`, `aerolvm-operator` and `aerolvm-netprobe`. To have Kubernetes refuse any AerolVM pod whose image fails this check, apply the example admission policy in `charts/aerolvm/examples/kyverno-signed-images.yaml`. The third-party programs in the images (containerd, runc, gVisor, the CNI plugins) are downloaded at build time and checked against hashes pinned in `packaging/images/versions.env`.
+Repeat for `aerolvm-runtime`, `aerolvm-edge`, `aerolvm-operator` and `aerolvm-netprobe`. `aerolvm k8s verify --sealed-probe` checks the probe image's signature this way itself, and uses it by the digest that signature names. To have Kubernetes refuse any AerolVM pod whose image fails this check, apply the example admission policy in `charts/aerolvm/examples/kyverno-signed-images.yaml`. The third-party programs in the images (containerd, runc, gVisor, the CNI plugins) are downloaded at build time and checked against hashes pinned in `packaging/images/versions.env`.
 
 ## Helm chart
 

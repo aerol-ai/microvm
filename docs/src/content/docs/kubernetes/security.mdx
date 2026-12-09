@@ -271,13 +271,32 @@ It exits 1 if any rule fails:
 The network test runs a command inside each test sandbox. It skips a runtime, with `SKIP` and a warning, in two cases:
 
 - your [create policy](/enterprise/create-policy/) does not allow that runtime;
-- the runtime's pool runs only sealed [confidential sandboxes](/confidential-sandboxes/). The server cannot run a command in a sealed sandbox, so no test can run there. Verify reads this from the workers' settings and makes no test sandbox in that pool. A confidential Nitro pool with your KMS key works this way.
+- the runtime's pool runs only sealed [confidential sandboxes](/confidential-sandboxes/). The server cannot run a command in a sealed sandbox, so no test can run there. Verify reads this from the workers' settings and makes no test sandbox in that pool. A confidential Nitro pool with your KMS key works this way. To test such a pool from inside a sealed sandbox, add `--sealed-probe` (see [Test a sealed pool from inside](#test-a-sealed-pool-from-inside)).
 
 A skip does not fail the run, and the other runtimes are still tested. So on a confidential pool, keep `gvisor` in `--probe-runtimes`. If no runtime could be tested at all, the run fails.
 
 If you run a plain Nitro pool beside a sealed one, for example while you roll out a change, the `firecracker-nitro` test sandbox may land on the sealed pool. Then the line fails, because the plain pool went untested. Run verify again.
 
 If a worker's settings come from a Secret or a ConfigMap, verify cannot read them. It then makes the test sandbox and goes by the server's answer. If that sandbox lands on a sealed pool, the line is a `SKIP` that names the pools verify could not read, because one of them may be a plain pool that went untested.
+
+### Test a sealed pool from inside
+
+Add `--sealed-probe` to test a sealed pool's own walls. Verify then makes one sealed confidential sandbox from the release's `aerolvm-netprobe` image. That sandbox's own program is the test, so the server runs no command in it. The program tries the same addresses as the other tests, plus its own gateway and the cloud metadata addresses. It answers with a document that the machine's Nitro hardware signs. The document ties the answer to verify's request, and verify checks it itself.
+
+```bash title="Your machine, a sealed pool with your KMS key"
+aerolvm k8s verify --namespace aerolvm --sealed-probe \
+  --role-tag confidential --aws-role-arn "$CONFIDENTIAL_ROLE_ARN"
+```
+
+- **The AWS role.** On a pool with your KMS key, the test sandbox needs an AWS role, like any confidential sandbox. Name the role your key policy names, and a role tag on your team's allow list. Run verify with a token of a team whose role tag that role trusts.
+- **The image.** Verify looks for the probe image next to the workers' own images, at the install's release, and checks its signature with `cosign`. With `--skip-signatures`, name the image by its digest in `--sealed-probe-image`.
+- **The CLI's release.** Use the `aerolvm` CLI of the install's own release. Verify checks the guest against the measured guest of its own release, so another release's guest gives "not proven".
+- **How each try is read.** A connection or a DNS reply fails the line. Only a try that times out counts as closed, and only while the control target answers. By default that is STS in your KMS key's region, which every such sandbox reaches. Set another one with `--sealed-probe-control host:port`. A try refused at once gives "not proven". So does a guest that gives no signed document.
+- **Which worker.** The line names the worker the test landed on. Run verify again to test another one.
+- **Clean-up.** The test sandbox is deleted afterwards, and also when you press Ctrl-C. If verify is killed, the sandbox deletes itself within 20 minutes.
+- **The server.** The test reads its answer through the toolbox port proxy. A server that does not yet pass a Firecracker sandbox's exposed ports to its agent gives "not proven".
+
+A pass says the wall held for that sandbox, at that time, seen from inside it. The worker enforces the wall, so a pass does not prove that the worker itself is honest. On a pool without your KMS key, no server checks the sandbox's agent, and the line says so.
 
 It also prints each worker pool's [privilege mode](#privilege-mode): how many workers run `split` and how many `single`. Both in one pool is normal while you switch, so this line never fails.
 

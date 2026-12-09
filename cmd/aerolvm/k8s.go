@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -132,6 +133,12 @@ type k8sEnv struct {
 	// aws runs the aws CLI with args. It fails with errK8sNoAWSCLI or
 	// errK8sNoAWSCredentials when either is missing.
 	aws func(ctx context.Context, args ...string) ([]byte, error)
+	// cosignDigest checks image's keyless signature against the release
+	// identity, as cosign does, and returns the digest it signed.
+	cosignDigest func(ctx context.Context, image string) (string, error)
+	// sealedProbe makes the sealed probe's sandbox, reads its one run
+	// through the toolbox port proxy, and deletes it (k8sRunSealedProbe).
+	sealedProbe func(ctx context.Context, spec k8sSealedSpec) (k8sSealedRun, error)
 }
 
 type k8sVerifyOptions struct {
@@ -148,6 +155,16 @@ type k8sVerifyOptions struct {
 	// a pod-mode install is probed with the runtimes it offers.
 	probeRuntimesSet bool
 	skipSignatures   bool
+	// sealedProbe runs the sealed probe (k8s_sealedprobe.go), opt-in: it
+	// makes a confidential sandbox from sealedProbeImage ("" for the
+	// release's), with the AWS role sealedProbeRoleTag and
+	// sealedProbeRoleARN name on a pool with KMS, and sealedProbeControl
+	// ("host:port", "" for STS in the KMS key's region) as the target that
+	// must answer.
+	sealedProbe                            bool
+	sealedProbeImage                       string
+	sealedProbeControl                     string
+	sealedProbeRoleTag, sealedProbeRoleARN string
 }
 
 // k8sPodList is the part of `kubectl get pods -o json` verify reads.
@@ -1038,6 +1055,32 @@ type k8sEndpointSliceList struct {
 	} `json:"items"`
 }
 
+// k8sProbePorts are the ports the probes try at pod p's addresses: its
+// containers' declared ports and the SSH gateway's, sorted, leaving out
+// the containers skip names.
+func (p k8sPod) k8sProbePorts(skip func(k8sContainer) bool) []int {
+	ports := map[int]bool{k8sSSHGatewayPort: true}
+	for _, c := range p.Spec.Containers {
+		if skip(c) {
+			continue
+		}
+		for _, port := range c.Ports {
+			ports[port.ContainerPort] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(ports))
+}
+
+// k8sAPITargets are the Kubernetes API's addresses a probe tries: its
+// Service address at 443, then its own addresses (k8sAPIServerTargets).
+func k8sAPITargets(ctx context.Context, env k8sEnv) []string {
+	var out []string
+	if raw, err := env.kubectl(ctx, "get", "svc", "kubernetes", "-n", "default", "-o", "jsonpath={.spec.clusterIP}"); err == nil && strings.TrimSpace(string(raw)) != "" {
+		out = append(out, strings.TrimSpace(string(raw))+":443")
+	}
+	return append(out, k8sAPIServerTargets(ctx, env)...)
+}
+
 // k8sAPIServerTargets are the Kubernetes API server's own addresses, behind
 // its Service: a sandbox that cannot reach the Service address may still
 // try these directly, so the operator puts them on the deny floor too.
@@ -1108,15 +1151,8 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 	var targets []string
 	seen := map[string]bool{}
 	for _, p := range pods {
-		ports := map[int]bool{k8sSSHGatewayPort: true}
 		bridge := k8sDefaultBridge
 		for _, c := range p.Spec.Containers {
-			if p.podMode() && c.Name == "egress" {
-				continue
-			}
-			for _, port := range c.Ports {
-				ports[port.ContainerPort] = true
-			}
 			for _, e := range c.Env {
 				if e.Name == "SB_CONTAINERD_BRIDGE_SUBNET" && e.Value != "" {
 					bridge = e.Value
@@ -1127,16 +1163,12 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 		if prefix, err := netip.ParsePrefix(bridge); err == nil && p.Metadata.Labels[k8sComponent] == "worker" && !p.podMode() {
 			addrs = append(addrs, prefix.Masked().Addr().Next().String())
 		}
-		sorted := make([]int, 0, len(ports))
-		for port := range ports {
-			sorted = append(sorted, port)
-		}
-		sort.Ints(sorted)
+		ports := p.k8sProbePorts(func(c k8sContainer) bool { return p.podMode() && c.Name == "egress" })
 		for _, addr := range addrs {
 			if addr == "" {
 				continue
 			}
-			for _, port := range sorted {
+			for _, port := range ports {
 				if t := fmt.Sprintf("%s:%d", addr, port); !seen[t] {
 					seen[t] = true
 					targets = append(targets, t)
@@ -1144,10 +1176,8 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 			}
 		}
 	}
-	if raw, err := env.kubectl(ctx, "get", "svc", "kubernetes", "-n", "default", "-o", "jsonpath={.spec.clusterIP}"); err == nil && strings.TrimSpace(string(raw)) != "" {
-		targets = append(targets, strings.TrimSpace(string(raw))+":443")
-	}
-	targets = append(targets, k8sAPIServerTargets(ctx, env)...)
+	api := k8sAPITargets(ctx, env)
+	targets = append(targets, api...)
 	var checks []k8sCheck
 	other := k8sOtherPodTargets(ctx, env)
 	if len(other) == 0 {
@@ -1161,7 +1191,7 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 		name := strings.Replace(k8sRuleProbe, "<runtime>", rt, 1)
 		pools := k8sProbePoolsFor(pods, rt)
 		if pools.sealedOnly() {
-			checks = append(checks, k8sCheck{Name: name, Result: k8sSkip, Detail: k8sSealedPoolsSkip(pools.sealed, rt)})
+			checks = append(checks, k8sCheck{Name: name, Result: k8sSkip, Detail: k8sSealedPoolsSkip(pools.sealed, rt) + k8sSealedProbeHint(o)})
 			continue
 		}
 		out, err := env.probe(ctx, o.probeImage, rt, command)
@@ -1187,6 +1217,14 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 			checks = append(checks, k8sCheck{Name: name, Result: k8sPass, Detail: fmt.Sprintf("%d addresses refused", len(targets))})
 		}
 		probed = true
+	}
+	if o.sealedProbe {
+		// The sealed probe (k8s_sealedprobe.go) tests what the probe above
+		// cannot: a sealed guest's walls, from inside one. A pass counts as
+		// a runtime probed.
+		sealed := k8sSealedProbe(ctx, env, pods, o, api, other)
+		checks = append(checks, sealed)
+		probed = probed || sealed.Result == k8sPass
 	}
 	if !probed && len(o.probeRuntimes) > 0 {
 		// Every runtime was skipped: nothing was probed, and that is no
@@ -1466,6 +1504,25 @@ var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 			}
 			return out.Stdout, nil
 		},
+		cosignDigest: func(ctx context.Context, image string) (string, error) {
+			cmd := exec.CommandContext(ctx, "cosign", "verify", image,
+				"--certificate-identity-regexp", k8sSignerIdentity,
+				"--certificate-oidc-issuer", k8sSignerIssuer,
+				"--output", "json")
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err != nil {
+				return "", cosignFailure(err, stderr.Bytes())
+			}
+			return k8sCosignDigest(stdout.Bytes())
+		},
+		sealedProbe: func(ctx context.Context, spec k8sSealedSpec) (k8sSealedRun, error) {
+			tools, err := a.tools(ctx, c)
+			if err != nil {
+				return k8sSealedRun{}, err
+			}
+			return k8sRunSealedProbe(ctx, tools.Client(), spec, a.note)
+		},
 		// The aws CLI reads the caller's own credentials (environment,
 		// profile, SSO) as it always does; verify neither asks for nor keeps
 		// them.
@@ -1502,12 +1559,20 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&o.probeImage, "probe-image", "alpine:3.20", "")
 	fs.StringVar(&runtimes, "probe-runtimes", "", "")
 	fs.BoolVar(&o.skipSignatures, "skip-signatures", false, "")
+	fs.BoolVar(&o.sealedProbe, "sealed-probe", false, "")
+	fs.StringVar(&o.sealedProbeImage, "sealed-probe-image", "", "")
+	fs.StringVar(&o.sealedProbeControl, "sealed-probe-control", "", "")
+	fs.StringVar(&o.sealedProbeRoleTag, "role-tag", "", "")
+	fs.StringVar(&o.sealedProbeRoleARN, "aws-role-arn", "", "")
 	pos, _, err := parseArgs(fs, args[1:])
 	if err != nil {
 		return a.flagError(c, "k8s", err)
 	}
 	if len(pos) > 0 {
 		return a.usageError(c, "k8s", "unexpected argument %q", pos[0])
+	}
+	if msg := k8sSealedFlagsError(o); msg != "" {
+		return a.usageError(c, "k8s", "%s", msg)
 	}
 	o.probeRuntimesSet = runtimes != ""
 	if !o.probeRuntimesSet {
@@ -1518,7 +1583,17 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 			o.probeRuntimes = append(o.probeRuntimes, rt)
 		}
 	}
-	checks := k8sVerify(ctx, k8sEnvFor(a, c, kubeContext), o)
+	// Ctrl-C (or SIGTERM) cancels the run, so a probe's deferred delete
+	// still runs, on a context of its own; before, the signal ended the
+	// process and left the probe sandbox behind. The partial results are
+	// not printed: a check cut short is no answer.
+	vctx, received, stop := a.notifySignals(ctx)
+	defer stop()
+	checks := k8sVerify(vctx, k8sEnvFor(a, c, kubeContext), o)
+	if sig := received(); sig != nil {
+		a.note("aerolvm: interrupted by %s; stopped after it tried to delete the probe sandboxes it had made", sig)
+		return signalExit(sig)
+	}
 	failed := 0
 	for _, ch := range checks {
 		switch ch.Result {
@@ -1552,6 +1627,9 @@ Usage: aerolvm k8s verify [--namespace aerolvm] [--worker-namespace <ns>]
                           [--release aerolvm] [--cluster <name>]
                           [--kube-context <name>] [--skip-signatures]
                           [--probe-image alpine:3.20] [--probe-runtimes docker,gvisor]
+                          [--sealed-probe [--sealed-probe-image <image>]
+                           [--role-tag <tag> --aws-role-arn <arn>]
+                           [--sealed-probe-control <host:port>]]
                           [--json]
 
 Checks, and exits 1 if any fails:
@@ -1627,4 +1705,25 @@ The other runtimes are still probed. If no runtime could be probed, the
 run fails. If the probe lands on a sealed pool while the workers'
 settings show another pool it could run in, the rule fails: run verify
 again.
+
+--sealed-probe tests a sealed pool's walls from inside a sealed sandbox
+instead. The probe is that sandbox's own program: the release's
+aerolvm-netprobe image, named by the digest cosign checks (by default
+next to the workers' own image, at the install's release). The guest
+measures the probe's command. The probe tries the same addresses, the
+guest's own gateway and the cloud metadata addresses, and answers through
+the toolbox port proxy with an attestation document from the guest's
+Nitro Security Module, which verify checks itself. A connection or a DNS
+reply fails; only a timeout passes, and only while the control target
+(--sealed-probe-control; by default STS in the KMS key's region)
+answered. A refusal at once is "not proven", and so is a guest that gives
+no document. On a pool with a KMS key the sandbox needs an AWS role:
+--role-tag and --aws-role-arn name the role your key policy names, and a
+role tag your token may use. The sandbox is deleted afterwards, and on
+Ctrl-C; it also deletes itself within 20 minutes. The probe is published
+from the same release as the CLI, and verify checks the guest against the
+measured guest of its own release, so use the aerolvm CLI of the
+install's own release: another release's guest is "not proven". A pass
+says the wall held for that guest at that time, seen from inside; the
+worker enforces the wall, so a pass does not prove the worker honest.
 `

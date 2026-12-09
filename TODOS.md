@@ -1152,28 +1152,46 @@ the skip.
 
 ---
 
-## `aerolvm k8s verify` cannot probe a sealed confidential pool's own network wall (CLI, confidential)
+## `aerolvm k8s verify` cannot probe a sealed confidential pool's own network wall — BUILT behind `--sealed-probe` (opt-in); live PASS pending (CLI, confidential)
 
-- **What:** verify's network probe runs a command in a test sandbox, and a
-  sealed confidential sandbox refuses exec. Since #1671 verify skips the
-  probe on a pool that runs only sealed `firecracker-nitro` sandboxes
-  (`k8sSealedPoolsSkip` in `cmd/aerolvm/k8s.go`), and checks that pool's
-  setup and the gVisor wall only. So nothing on a live install shows that
-  a sealed guest cannot reach the worker, another pod or the Kubernetes
-  API. The M2-on-EKS kit's `verify-conf` has the same gap
-  (`integration-tests/k8s/m2-eks/README.md`).
-- **Why:** it is a missing proof, not a known hole: the guest sits behind
-  the same TAP firewall as a direct-mode Nitro guest, which verify does
-  probe (`verify-nitro` passed in run m2e-1208a).
-- **Fix ideas:** a measured probe program in the guest that serves its
-  result on a port, read through the toolbox port proxy, which a sealed
-  sandbox still serves (with a few other routes: `sealedRoute` in
-  `cmd/toolboxd/confidential.go`); it needs the sandbox's own AWS role. Or
-  an out-of-band probe program the operator runs.
-- **Where to start:** `k8sSealedPoolsSkip` and `k8sSealedLanding` in
-  `cmd/aerolvm/k8s.go`; `conf_proof` in
-  `integration-tests/k8s/m2-eks/proof.sh`.
-- **Effort:** human M / CC M. **Priority:** P3.
+- **What was missing:** verify's network probe runs a command in a test
+  sandbox, and a sealed confidential sandbox refuses exec. So nothing on a
+  live install showed that a sealed guest cannot reach the worker, another
+  pod or the Kubernetes API.
+- **Built:** the probe program `cmd/aerolvm-netprobe` and its wire
+  package `internal/netprobe`; the release's `aerolvm-netprobe` image;
+  `--sealed-probe` in `cmd/aerolvm/k8s_sealedprobe.go`. verify makes a
+  sealed sandbox whose own program is the probe, reads its one run through
+  the toolbox port proxy, and checks the guest's attestation document
+  itself before it grades the tries.
+- **Left:** a live PASS needs the Firecracker allowed-ports push (#1704)
+  and the M2-on-EKS kit's `conf-wall` item. Then decide whether
+  `--sealed-probe` should be on by default for sealed pools.
+- **Where to start:** `k8sSealedProbe` and `k8sRunSealedProbe` in
+  `cmd/aerolvm/k8s_sealedprobe.go`.
+
+---
+
+## No probe tries the Kubernetes node's own kubelet port (CLI, Kubernetes)
+
+- **What:** verify's probes try each AerolVM pod's address and ports, the
+  sandbox bridge's or the guest's own gateway, cluster DNS pods, the
+  Kubernetes API and (the sealed probe) cloud metadata. None tries the
+  worker's Kubernetes node itself (`status.hostIP`) at kubelet's port,
+  10250. A sandbox that reaches it could ask the kubelet about the node's
+  pods.
+- **Why:** it is a missing proof. The worker pod does not use the host
+  network, so the node's address is another hop. But a network plugin can
+  let a pod reach its own node in ways a NetworkPolicy does not show.
+- **Fix ideas:** add `<hostIP>:10250` for each worker pod's node to the
+  shared target list (`k8sProbePorts` and `k8sSealedTargets` in
+  `cmd/aerolvm/`), so every probe tries it. Owner decision (9 Dec 2026):
+  its own PR, after a live check, because it could turn a pass into a
+  fail on an install whose nodes answer it.
+- **Where to start:** `k8sProbe` in `cmd/aerolvm/k8s.go`; one live run of
+  the `kvm` or `nitro` phase of `integration-tests/k8s/m2-eks/` to see what
+  the nodes answer.
+- **Effort:** human S / CC S, plus one live run. **Priority:** P2.
 
 ---
 
