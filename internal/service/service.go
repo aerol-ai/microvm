@@ -2039,7 +2039,17 @@ func (s *Service) restoreCompatStateAfterRecreate(ctx context.Context, id string
 	}
 }
 
+// replayClusterExposedPorts exposes again a recreated sandbox's ports: a
+// failover recreate's, whose owner watcher tries a failed one again.
 func (s *Service) replayClusterExposedPorts(ctx context.Context, id string, exposedPorts map[int]cluster.ExposedPortRoute) error {
+	return s.replayExposedPorts(ctx, id, exposedPorts, "cluster: re-expose after recreate failed; owner watcher will retry")
+}
+
+// replayExposedPorts exposes each of exposedPorts again on id, as the
+// placement records it, and returns the first error. failMsg is the log
+// line of a port that failed, which says what, if anything, tries it
+// again: that depends on the caller.
+func (s *Service) replayExposedPorts(ctx context.Context, id string, exposedPorts map[int]cluster.ExposedPortRoute, failMsg string) error {
 	var firstErr error
 	for port, route := range exposedPorts {
 		if _, err := s.exposePort(ctx, id, port, route.Protocol, route.Visibility, route.HostPort); err != nil {
@@ -2051,7 +2061,7 @@ func (s *Service) replayClusterExposedPorts(ctx context.Context, id string, expo
 					"sandbox_id", id, "port", port)
 				continue
 			}
-			s.logger.Warn("cluster: re-expose after recreate failed; owner watcher will retry",
+			s.logger.Warn(failMsg,
 				"sandbox_id", id, "port", port, "protocol", route.Protocol, "host_port", route.HostPort, "err", err)
 			if firstErr == nil {
 				firstErr = fmt.Errorf("replay exposed port %d: %w", port, err)
@@ -3784,8 +3794,10 @@ func (s *Service) persistSandboxCreate(ctx context.Context, sandbox *models.Sand
 	// path writes its row here, so each timed create has the stage, inside
 	// a different parent: svc_persist_row on the Firecracker path,
 	// svc_persist on the container path, and none on the WASM and isolate
-	// paths, which time no persist stage of their own. Boot path: as the
-	// Clock's in createSandbox.
+	// paths, which time no persist stage of their own. The store splits it
+	// in three, just before it: store_insert_wait (the wait for the one
+	// writer connection), store_insert_exec and store_insert_commit
+	// (store.Create). Boot path: as the Clock's in createSandbox.
 	insert := createtiming.StartClock(ctx)
 	if err := s.store.CreateWithSealedEnv(ctx, sandbox, sealed); err != nil {
 		return err
