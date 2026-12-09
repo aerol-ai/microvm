@@ -32,6 +32,9 @@ func TestParseBankVitals(t *testing.T) {
 		{name: "gone before every read", out: "pid=99999\nrss=\nfds=0\nthreads=\n" + node, wantErr: "pid 99999) ended before it was read"},
 		{name: "no memory reading", out: "pid=812\nrss=\nfds=97\nthreads=31\n" + node, wantErr: "pid 812) ended before it was read"},
 		{name: "gone after the memory read", out: "pid=812\nrss=154320\nfds=0\nthreads=\n" + node, wantErr: "pid 812) ended before it was read"},
+		// Dead after the memory read and not yet reaped at the thread read:
+		// a zombie shows one thread, no memory and no descriptors.
+		{name: "dead after the memory read, not yet reaped", out: "pid=812\nrss=154320\nfds=0\nthreads=1\n" + node, wantErr: "pid 812) ended before it was read"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

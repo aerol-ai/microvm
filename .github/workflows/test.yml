@@ -1062,8 +1062,14 @@ jobs:
       # 418-474 s on ubuntu-latest in early December 2026, and each new kit
       # adds more. Go's default 10-minute limit would soon fail it at random,
       # so it gets the same headroom as the other long suites.
-      - name: Run the harness safety tests and Terraform's validate tests
-        run: go test -count=1 -timeout 25m ./integration-tests/safety/ ./Terraform/validate/
+      # The live suite's harness (integration-tests/suite/harness) has
+      # offline tests of its own (the soak samples, the SSH and unit waits)
+      # that no other pull request job ran. About 128 s, nearly all of it
+      # waiting on real timers; in this one go test call it runs beside the
+      # safety package, and the store and SQLite code it needs is built for
+      # the safety package already.
+      - name: Run the harness safety tests, the suite harness tests and Terraform's validate tests
+        run: go test -count=1 -timeout 25m ./integration-tests/safety/ ./integration-tests/suite/harness/ ./Terraform/validate/
 
       # The live suite (build tag integration) only runs against a real
       # cluster, so a test there that reads source instead of a cluster used

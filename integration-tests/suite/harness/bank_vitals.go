@@ -29,8 +29,10 @@ type BankNodeVitals struct {
 // jail shim, which run the same binary, in no set order. With no main
 // process it prints the pid line alone and stops, so it never reads
 // /proc/0, or /proc/ with an empty pid. threads is read last of the three
-// process readings, so ParseBankVitals can tell a process that ended
-// during them.
+// process readings. Once a process that ended is reaped, its proc folder
+// is gone and threads comes back empty. Before that, a dead process still
+// shows one thread, but no resident memory and no open descriptors, so
+// ParseBankVitals checks all three.
 const BankVitalsScript = `sudo sh -c 'p=$(systemctl show -p MainPID --value sandboxd)
 echo pid=${p:-0}
 case "$p" in ""|0|*[!0-9]*) exit 0 ;; esac
@@ -46,9 +48,11 @@ echo avail=$(awk "/MemAvailable/ {print \$2}" /proc/meminfo)'`
 // (an SSH banner, a sudo warning) are ignored. A sample is an error, never
 // a row of zeros, when sandboxd.service has no main process (stopped, or
 // between restarts), or when that process ended before it was read: a live
-// process always has resident memory and at least one thread. The soak's
-// baseline and final samples then stop the test, and a sample taken during
-// the soak is skipped.
+// sandboxd always has resident memory, open descriptors and at least one
+// thread. The descriptor check covers a process that died after the
+// memory read and was not yet reaped at the thread read: it still shows
+// one thread, but no descriptors. The soak's baseline and final samples
+// then stop the test, and a sample taken during the soak is skipped.
 func ParseBankVitals(out string) (BankNodeVitals, error) {
 	var v BankNodeVitals
 	var pid int64
@@ -80,7 +84,7 @@ func ParseBankVitals(out string) (BankNodeVitals, error) {
 	if pid <= 0 {
 		return BankNodeVitals{}, fmt.Errorf("sandboxd.service has no main process to sample: %s", strings.TrimSpace(snippet([]byte(out))))
 	}
-	if v.RSSKB <= 0 || v.Threads <= 0 {
+	if v.RSSKB <= 0 || v.FDs <= 0 || v.Threads <= 0 {
 		return BankNodeVitals{}, fmt.Errorf("sandboxd's main process (pid %d) ended before it was read: %s", pid, strings.TrimSpace(snippet([]byte(out))))
 	}
 	return v, nil
