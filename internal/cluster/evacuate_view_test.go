@@ -56,7 +56,7 @@ func evacuateEquivFleet(t *testing.T) (*Cluster, Member) {
 			cp.Labels[CheckpointMovesLabel] = CheckpointMovesSplit
 		}
 		if i >= 13 && i < 16 {
-			cp.ConfidentialGuests, cp.EgressGatewayReady = true, true
+			cp.ConfidentialGuests, cp.ConfidentialProfile, cp.EgressGatewayReady = true, "sealed", true
 			cp.ConfidentialKMS = testKMSA
 		}
 		if i == 15 {
@@ -68,7 +68,7 @@ func evacuateEquivFleet(t *testing.T) (*Cluster, Member) {
 	c.capacityLeases = newCapacityLeaseCache(c.nodeID, nil, time.Hour, nil)
 	source := Member{NodeID: "worker-src", Alive: true, Role: config.NodeRoleWorker, APIURL: "http://worker-src", Arch: "amd64", Version: "v1",
 		Capacity: capacity.Snapshot{HostCPUCores: 16, HostMemoryTotalMB: 65536, CPUBudget: 15, MemoryBudgetMB: 60000,
-			ConfidentialGuests: true, ConfidentialKMS: testKMSA, EgressGatewayReady: true,
+			ConfidentialGuests: true, ConfidentialProfile: "sealed", ConfidentialKMS: testKMSA, EgressGatewayReady: true,
 			Labels: map[string]string{models.PlacementZoneLabel: "z-a", CheckpointMovesLabel: CheckpointMovesSingle}}}
 	members := append(c.gossip.members(), source)
 	var beats []Member
@@ -109,6 +109,7 @@ func evacuateEquivSandboxes() []evacuee {
 		if confidential {
 			spec.Runtime = models.RuntimeFirecrackerNitro
 			spec.Identity = &models.IdentityRequest{AWSRoleARN: "arn:aws:iam::111122223333:role/r"}
+			spec.Confidential = &models.ConfidentialRequest{}
 		}
 		return evacuee{kind: evacuateSnapshot, p: Placement{SandboxID: id, OwnerNodeID: "worker-src", IncarnationID: "inc-" + id,
 			State: PlacementStatePlaced, Confidential: confidential, Spec: spec}}
