@@ -1326,11 +1326,14 @@ func TestHandoffPinDoesNotWaitOutAShipInFlight(t *testing.T) {
 	ctx := context.Background()
 	svc := &Service{}
 	sink := withAuditLog(t, svc, false, &recordingWitness{})
+	wait := moveAuditPinLockWait
+	moveAuditPinLockWait = 500 * time.Millisecond
+	t.Cleanup(func() { moveAuditPinLockWait = wait })
 	svc.auditWitnessShipMu.Lock()
 	start := time.Now()
 	linked, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h-busy", "sb", "inc", auditlog.KindAuditHandoff))
 	took := time.Since(start)
-	if err != nil || ok || !errors.Is(shipErr, errMoveAuditPinBusy) || took < moveAuditPinBudget || took > moveAuditPinBudget+time.Second {
+	if err != nil || ok || !errors.Is(shipErr, errMoveAuditPinBusy) || took < moveAuditPinLockWait || took > moveAuditPinLockWait+time.Second {
 		t.Fatalf("a pin behind a held lock: ok=%v ship=%v err=%v after %s", ok, shipErr, err, took)
 	}
 	stopped, cancel := context.WithCancel(ctx)
@@ -1551,5 +1554,116 @@ func TestAuditRetentionDaysPinned(t *testing.T) {
 		if got := s.auditRetentionDays(); got != want {
 			t.Fatalf("days %d: pinned %d, want %d", days, got, want)
 		}
+	}
+}
+
+// slowWitness is a healthy witness that takes per for every call: the
+// read before a ship, and the ship.
+type slowWitness struct {
+	per time.Duration
+	recordingWitness
+}
+
+func (w *slowWitness) wait(ctx context.Context) error {
+	select {
+	case <-time.After(w.per):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (w *slowWitness) WitnessHeads(ctx context.Context, heads []controlplane.AuditHead) (controlplane.WitnessReceipt, error) {
+	if err := w.wait(ctx); err != nil {
+		return controlplane.WitnessReceipt{}, err
+	}
+	return w.recordingWitness.WitnessHeads(ctx, heads)
+}
+
+func (w *slowWitness) LastWitnessedHead(ctx context.Context, node string) (string, bool, error) {
+	if err := w.wait(ctx); err != nil {
+		return "", false, err
+	}
+	return w.recordingWitness.LastWitnessedHead(ctx, node)
+}
+
+// The reviewer's round-2 rows: a burst of moves on a healthy but slow
+// witness used to lose pins, because the budget counted the wait for the
+// lock behind the other pins, and the latch then tripped on a healthy
+// witness. Now every pin lands and the latch stays off.
+func TestHandoffPinBurstOnASlowHealthyWitness(t *testing.T) {
+	for _, tc := range []struct {
+		per time.Duration
+		n   int
+	}{{100 * time.Millisecond, 16}, {150 * time.Millisecond, 8}} {
+		t.Run(fmt.Sprintf("%s-a-call/%d-moves", tc.per, tc.n), func(t *testing.T) {
+			ctx := context.Background()
+			svc := &Service{}
+			withAuditLog(t, svc, false, nil)
+			w := &slowWitness{per: tc.per}
+			svc.SetWitness(w)
+			svc.witnessBootPending.Store(false)
+			var pinned atomic.Int32
+			var wg sync.WaitGroup
+			for i := range tc.n {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					if _, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff)); ok {
+						pinned.Add(1)
+					} else {
+						t.Errorf("pin %d: ship=%v err=%v", i, shipErr, err)
+					}
+				}(i)
+			}
+			wg.Wait()
+			if pinned.Load() != int32(tc.n) || svc.witnessShipFailing.Load() {
+				t.Fatalf("%d of %d pinned; witness marked failing %v", pinned.Load(), tc.n, svc.witnessShipFailing.Load())
+			}
+		})
+	}
+}
+
+// A retention rewrite starts a new file generation. When the new file
+// grows past where the last ask stopped, the next ask must still read it
+// from the start: the mark belongs to the old generation.
+func TestAuditCarriedFromRereadsANewGeneration(t *testing.T) {
+	ctx := context.Background()
+	svc := &Service{}
+	sink := withAuditLog(t, svc, false, nil)
+	importFrom := func(source string, at time.Time) []SecretAuditEvent {
+		handoff := auditRec("handoff-"+source, "sb-1", "inc-1", auditlog.KindAuditHandoff)
+		handoff.Ref = auditlog.Handoff{Target: "worker-a", Digest: auditlog.CarryDigest(nil)}.Ref()
+		header := auditRec("import-"+source, "sb-1", "inc-1", auditlog.KindAuditImport)
+		header.Ref = auditlog.ImportHeader{Source: source, HandoffID: handoff.EventID, Prev: auditlog.GenesisPrevHash, Hash: strings.Repeat("c", 64)}.Ref()
+		header.Time, handoff.Time = at, at
+		return []SecretAuditEvent{header, handoff}
+	}
+	filler := func(n int, at time.Time) []SecretAuditEvent {
+		out := make([]SecretAuditEvent, n)
+		for i := range out {
+			out[i] = auditRec(fmt.Sprintf("fill-%d-%d", at.UnixNano(), i), "sb-other", "inc-1", KindGuestAttestation)
+			out[i].Time = at
+		}
+		return out
+	}
+	old := time.Now().Add(-2 * time.Hour).UTC()
+	emitAudit(t, svc, filler(40, old)...)
+	emitAudit(t, svc, importFrom("node-x", old)...)
+	if got, err := svc.AuditCarriedFrom(ctx, "sb-1", "inc-1"); err != nil || len(got) != 1 || got[0].NodeID != "node-x" {
+		t.Fatalf("first ask = %+v, %v", got, err)
+	}
+	mark := svc.carriedFromMemo("sb-1", "inc-1").mark
+	if err := sink.Prune(time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	emitAudit(t, svc, importFrom("node-z", time.Now().UTC())...)
+	emitAudit(t, svc, filler(80, time.Now().UTC())...)
+	if st, err := os.Stat(sink.path); err != nil || st.Size() <= mark.through {
+		t.Fatalf("the new file (%v) did not grow past the old mark %d", st, mark.through)
+	}
+	got, err := svc.AuditCarriedFrom(ctx, "sb-1", "inc-1")
+	if err != nil || len(got) != 1 || got[0].NodeID != "node-z" {
+		t.Fatalf("after the rewrite = %+v, %v; want node-z only", got, err)
 	}
 }
