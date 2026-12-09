@@ -235,7 +235,13 @@ func TestWarmClaimMakesNoKubernetesWrite(t *testing.T) {
 	if adopted["CANARY"] != "1" {
 		t.Fatalf("env = %v", adopted)
 	}
-	if st := timing.Stages(); len(st) != 1 || st[0].Name != "kubepod_pool" || st[0].Desc != "hit" {
+	// The spec's two steps, the pool's claim and the whole create: no
+	// step of a cold create's (create_stages.go). The hand-over here is a
+	// stand-in, so no kubepod_adopt.
+	if got := stageNames(timing); !slices.Equal(got, []string{"kubepod_spec", "kubepod_egress_addr", "kubepod_pool", "kubepod_driver"}) {
+		t.Fatalf("stages = %v", got)
+	}
+	if st := timing.Stages(); st[2].Desc != "hit" {
 		t.Fatalf("stages = %+v", st)
 	}
 	// The pod in Kubernetes is as the pool made it.
