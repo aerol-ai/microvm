@@ -685,7 +685,9 @@ Flags:
   --retention D     the nodes' audit log retention (SB_SECRET_AUDIT_RETENTION_DAYS;
                     default 30d). A carried record cut to a stub must be
                     older than this, or than the retention its old node
-                    pinned on the move, whichever is longer
+                    pinned on the move, whichever is longer; a move the new
+                    node holds only as stubs counts as kept only if its pin
+                    is that old
   --export URL      the S3 audit export (SB_AUDIT_EXPORT_S3_*)
   --export-dir D    batches saved from a webhook or bus receiver, laid out as
                     D/node=<id>/YYYY/MM/DD/<batch>.jsonl
