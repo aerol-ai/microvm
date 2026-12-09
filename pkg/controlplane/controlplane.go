@@ -187,12 +187,30 @@ type AuditHead struct {
 	HeadHex  string
 	EventID  string
 	Observed time.Time
+	// Handoff is set only when the head is a move's pinned handoff: where
+	// the records it lists went. A witness stores it with the head (the S3
+	// witness in its body, pkg/auditwitness); one that cannot may drop it,
+	// and a verifier then just cannot check that the target kept them.
+	Handoff *AuditHandoffNote
+}
+
+// AuditHandoffNote names a move's target, how many records it carried,
+// and a keyed hash of the sandbox and its lifetime (never the id).
+type AuditHandoffNote struct {
+	Target  string
+	Records int
+	Sandbox string
 }
 
 // WitnessReceipt is the witness's acknowledgment that a head was recorded.
 type WitnessReceipt struct {
 	RecordedAt time.Time
 	ReceiptID  string
+	// HandoffNoted is true when the witness also stored the head's
+	// AuditHead.Handoff note where a verifier finds it. False for a head
+	// with no note, and for a witness that keeps none: the head is still
+	// witnessed either way.
+	HandoffNoted bool
 }
 
 // Witness records audit-chain heads off-node. No-op unless a provider or

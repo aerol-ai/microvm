@@ -46,6 +46,20 @@ type HeadRecord struct {
 	EventID         string    `json:"event_id,omitempty"`
 	Observed        time.Time `json:"observed"`
 	SandboxdVersion string    `json:"sandboxd_version,omitempty"`
+	// Handoff is set only on a move's pinned head: the head is the hash of
+	// the source's audit_handoff record, and the note says where its records
+	// went, so a verifier can fail a target that does not hold them. Last
+	// and omitempty: a reader from before it ignores the field.
+	Handoff *HandoffNote `json:"handoff,omitempty"`
+}
+
+// HandoffNote is what a pinned head says about its move. Sandbox is a
+// keyed hash of the sandbox and its lifetime (auditlog.HandoffSandboxKey),
+// never the id: the bucket holds no tenant names.
+type HandoffNote struct {
+	Target  string `json:"target"`
+	Records int    `json:"records"`
+	Sandbox string `json:"sandbox,omitempty"`
 }
 
 // HeadKey is where nodeID's heads for day's UTC date live.
@@ -158,10 +172,14 @@ func (w *s3Witness) WitnessHeads(ctx context.Context, heads []controlplane.Audit
 	if observed.IsZero() {
 		observed = w.now()
 	}
-	body, err := json.Marshal(HeadRecord{
+	rec := HeadRecord{
 		NodeID: nodeID, HeadHex: head, EventID: h.EventID,
 		Observed: observed.UTC(), SandboxdVersion: version.Version,
-	})
+	}
+	if n := h.Handoff; n != nil {
+		rec.Handoff = &HandoffNote{Target: n.Target, Records: n.Records, Sandbox: n.Sandbox}
+	}
+	body, err := json.Marshal(rec)
 	if err != nil {
 		return controlplane.WitnessReceipt{}, err
 	}
@@ -176,7 +194,16 @@ func (w *s3Witness) WitnessHeads(ctx context.Context, heads []controlplane.Audit
 		// to the locked history; never call that witnessed.
 		return controlplane.WitnessReceipt{}, fmt.Errorf("audit witness s3: bucket %q returned no version id for %s; the witness bucket must be versioned with Object Lock", w.bucket, key)
 	}
-	return controlplane.WitnessReceipt{ReceiptID: vid}, nil
+	receipt := controlplane.WitnessReceipt{ReceiptID: vid}
+	if rec.Handoff != nil {
+		// The head is witnessed already; a note that does not land only
+		// means a verifier cannot check that the target kept the records.
+		// Failing the ship now would make the node re-ship a head the
+		// witness holds, and read its own pinned head as a foreign one.
+		_, nerr := w.put(ctx, HandoffKey(w.prefix, nodeID, w.now(), head), body)
+		receipt.HandoffNoted = nerr == nil
+	}
+	return receipt, nil
 }
 
 // put uploads with an explicit SHA-256 checksum. S3 refuses any upload to a
