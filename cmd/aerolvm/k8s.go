@@ -136,6 +136,9 @@ type k8sEnv struct {
 	// worker must be known before its command runs, and for the second
 	// probe sandbox that stands on another worker meanwhile.
 	hold func(ctx context.Context, image, runtime, zone string) (*k8sHeld, error)
+	// probes is what hold has asked for and not yet deleted, for the
+	// messages Ctrl-C prints; nil in tests that fake hold.
+	probes *k8sProbeSet
 	// aws runs the aws CLI with args. It fails with errK8sNoAWSCLI or
 	// errK8sNoAWSCredentials when either is missing.
 	aws func(ctx context.Context, args ...string) ([]byte, error)
@@ -151,6 +154,46 @@ type k8sHeld struct {
 	// release deletes it, once however often it is called. Whoever holds a
 	// sandbox defers it, so no return leaves one behind, Ctrl-C included.
 	release func()
+}
+
+// k8sProbeSet is the probe sandboxes a run has asked for and not yet
+// deleted, by name. A create under way counts: it may have made one.
+type k8sProbeSet struct {
+	mu    sync.Mutex
+	names map[string]bool
+}
+
+func (s *k8sProbeSet) add(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.names == nil {
+		s.names = map[string]bool{}
+	}
+	s.names[name] = true
+}
+
+func (s *k8sProbeSet) drop(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.names, name)
+}
+
+// left is the names not yet deleted, sorted; none for a nil set.
+func (s *k8sProbeSet) left() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Sorted(maps.Keys(s.names))
+}
+
+// k8sLeftNote says which probe sandboxes may be left, and how to delete them.
+func k8sLeftNote(left []string) string {
+	if len(left) == 0 {
+		return "no probe sandbox is left"
+	}
+	return "these probe sandboxes may be left: " + strings.Join(left, ", ") + "; delete each with: aerolvm destroy <name>"
 }
 
 type k8sVerifyOptions struct {
@@ -1466,6 +1509,9 @@ func cosignFailure(err error, out []byte) error {
 	return fmt.Errorf("%v: %s", err, last)
 }
 
+// k8sExit ends the process after a second Ctrl-C; tests replace it.
+var k8sExit = os.Exit
+
 // k8sCleanupBound is how long a probe sandbox's create may still run after
 // Ctrl-C, and how long its delete may take. A var so tests can shorten it.
 var k8sCleanupBound = 2 * time.Minute
@@ -1481,9 +1527,34 @@ func k8sLetFinish(ctx context.Context) (context.Context, context.CancelFunc) {
 	return c, func() { stop(); cancel() }
 }
 
+// k8sDropByName deletes the probe sandbox called name whose create was cut
+// short after Ctrl-C, if the server made it, and says so when it cannot:
+// the create may still finish after verify stops, so then the warning names
+// it for the user to delete.
+func k8sDropByName(ctx context.Context, a *app, client *microvm.Client, probes *k8sProbeSet, name string) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), k8sCleanupBound)
+	defer cancel()
+	sb, err := client.GetByName(dctx, name)
+	switch {
+	case err == nil:
+		if err = client.Destroy(dctx, sb.ID); err == nil {
+			probes.drop(name)
+			return
+		}
+	case errors.Is(err, microvm.ErrNotFound):
+		probes.drop(name)
+		a.note("aerolvm: warning: the probe sandbox %s was not made before verify stopped, but its create may still finish; if it shows up, delete it with: aerolvm destroy %s", name, name)
+		return
+	}
+	a.note("aerolvm: warning: the probe sandbox %s may be left (%v); delete it with: aerolvm destroy %s", name, err, name)
+}
+
 // k8sHoldFor is the real k8sEnv.hold: a create through the API the CLI is
-// logged in to, with the same name and tags as any CLI create.
-func k8sHoldFor(a *app, c *commonFlags) func(ctx context.Context, image, runtime, zone string) (*k8sHeld, error) {
+// logged in to, with the same name form and tags as any CLI create. The
+// name is chosen here, before the create, and kept in probes until the
+// sandbox is deleted, so a create cut short after Ctrl-C can still be
+// found by it (k8sDropByName), and whatever is left can be named.
+func k8sHoldFor(a *app, c *commonFlags, probes *k8sProbeSet) func(ctx context.Context, image, runtime, zone string) (*k8sHeld, error) {
 	return func(ctx context.Context, image, runtime, zone string) (*k8sHeld, error) {
 		// Nothing new is made once Ctrl-C has stopped the run.
 		if err := ctx.Err(); err != nil {
@@ -1493,14 +1564,26 @@ func k8sHoldFor(a *app, c *commonFlags) func(ctx context.Context, image, runtime
 		if err != nil {
 			return nil, err
 		}
-		spec := agenttools.CreateSpec{Image: image, Runtime: runtime}
+		name, err := agenttools.NewName()
+		if err != nil {
+			return nil, err
+		}
+		spec := agenttools.CreateSpec{Name: name, Image: image, Runtime: runtime}
 		if zone != "" {
 			spec.Placement = &models.PlacementRule{Zone: zone}
 		}
+		probes.add(name)
 		createCtx, done := k8sLetFinish(ctx)
 		res, err := tools.GetOrCreate(createCtx, spec)
 		done()
 		if err != nil {
+			if ctx.Err() != nil {
+				// Ctrl-C came, and the create outlasted k8sCleanupBound: the
+				// server may have made it, or be making it still.
+				k8sDropByName(ctx, a, tools.Client(), probes, name)
+			} else {
+				probes.drop(name)
+			}
 			if moot := k8sConfidentialOnlyRefusal(err); moot != nil {
 				return nil, moot
 			}
@@ -1514,8 +1597,10 @@ func k8sHoldFor(a *app, c *commonFlags) func(ctx context.Context, image, runtime
 				dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), k8sCleanupBound)
 				defer cancel()
 				if err := tools.Client().Destroy(dctx, sb.ID); err != nil {
-					a.note("aerolvm: warning: the probe sandbox %s was not deleted: %v; delete it with: aerolvm destroy %s", sb.ID, err, sb.ID)
+					a.note("aerolvm: warning: the probe sandbox %s (%s) was not deleted: %v; delete it with: aerolvm destroy %s", name, sb.ID, err, name)
+					return
 				}
+				probes.drop(name)
 			})
 		}
 		h.run = func(ctx context.Context, command string) (string, error) {
@@ -1545,9 +1630,11 @@ func k8sHoldFor(a *app, c *commonFlags) func(ctx context.Context, image, runtime
 
 // k8sEnvFor builds the real environment; tests replace it.
 var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
-	hold := k8sHoldFor(a, c)
+	probes := &k8sProbeSet{}
+	hold := k8sHoldFor(a, c, probes)
 	return k8sEnv{
-		hold: hold,
+		hold:   hold,
+		probes: probes,
 		kubectl: func(ctx context.Context, args ...string) ([]byte, error) {
 			if kubeContext != "" {
 				args = append([]string{"--context", kubeContext}, args...)
@@ -1630,13 +1717,25 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 	}
 	// Ctrl-C stops the run through ctx, so each probe sandbox's deferred
 	// delete still runs; the default signal action would end the process
-	// with the sandboxes still there.
+	// with the sandboxes still there. A second Ctrl-C stops at once, and
+	// names the probe sandboxes that may be left.
+	env := k8sEnvFor(a, c, kubeContext)
+	ctx = withSecondInterrupt(ctx, func(sig os.Signal) {
+		a.note("aerolvm: k8s verify stopped at once (%v); %s", sig, k8sLeftNote(env.probes.left()))
+		k8sExit(signalExit(sig))
+	})
 	ctx, received, stop := a.notifySignals(ctx)
 	defer stop()
-	checks := k8sVerify(ctx, k8sEnvFor(a, c, kubeContext), o)
+	stopping := context.AfterFunc(ctx, func() {
+		if sig := received(); sig != nil {
+			a.note("aerolvm: stopping (%v): deleting %d probe sandbox(es); press Ctrl-C again to stop at once and leave them", sig, len(env.probes.left()))
+		}
+	})
+	defer stopping()
+	checks := k8sVerify(ctx, env, o)
 	if sig := received(); sig != nil {
 		// The checks after it ran on a stopped context: none is a result.
-		a.note("aerolvm: k8s verify stopped (%v) before it finished; its probe sandboxes were deleted, unless a warning above names one", sig)
+		a.note("aerolvm: k8s verify stopped (%v) before it finished; %s", sig, k8sLeftNote(env.probes.left()))
 		return signalExit(sig)
 	}
 	failed := 0
@@ -1734,8 +1833,9 @@ name, the release name by default.
 It reads the cluster with your kubectl, and creates the probe sandboxes
 through the AerolVM API you are logged in to (aerolvm login, or SB_API_URL
 and SB_PAT_TOKEN, for example through kubectl port-forward). The probe
-sandboxes are deleted afterwards, also when Ctrl-C stops the run (it then
-exits 130). It reads the IMDS settings with your aws
+sandboxes are deleted afterwards. Ctrl-C stops the run and deletes them
+first (it then exits 130); a second Ctrl-C stops at once and names each
+probe sandbox that may be left. It reads the IMDS settings with your aws
 CLI and your own AWS credentials (AWS_PROFILE and the rest work as usual);
 it never stores them. It needs ec2:DescribeInstances.
 

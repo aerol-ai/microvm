@@ -911,7 +911,8 @@ func TestK8sVerifyCommand(t *testing.T) {
 func TestK8sHold(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
-	hold := k8sHoldFor(h.app, &commonFlags{})
+	probes := &k8sProbeSet{}
+	hold := k8sHoldFor(h.app, &commonFlags{}, probes)
 	observe := func(fn func(s *agenttoolstest.Server)) { h.fake.Observe(fn) }
 	count := func() int { return h.fake.Count() }
 
@@ -936,27 +937,30 @@ func TestK8sHold(t *testing.T) {
 			t.Errorf("%d destroy calls, want 1", s.DestroyCalls)
 		}
 	})
-	if count() != 0 {
-		t.Fatal("the held sandbox was left behind")
+	if count() != 0 || len(probes.left()) != 0 {
+		t.Fatalf("the held sandbox was left behind (left: %v)", probes.left())
 	}
 
-	// No zone, no placement; a delete that fails is named.
+	// No zone, no placement; a delete that fails is named, and stays in
+	// the run's list of what may be left.
 	if held, err = hold(ctx, "alpine:3.20", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	var id string
+	var id, name string
 	observe(func(s *agenttoolstest.Server) {
 		if s.LastCreate.Placement != nil {
 			t.Errorf("placement %+v, want none", s.LastCreate.Placement)
 		}
-		id, s.FailDestroy = s.CreatedIDs[len(s.CreatedIDs)-1], true
+		id, name, s.FailDestroy = s.CreatedIDs[len(s.CreatedIDs)-1], s.LastCreate.Name, true
 	})
 	held.release()
-	if !strings.Contains(h.stderr.String(), "aerolvm: warning: the probe sandbox "+id+" was not deleted: ") || !strings.Contains(h.stderr.String(), "aerolvm destroy "+id) {
-		t.Fatalf("stderr %q", h.stderr.String())
+	if !strings.Contains(h.stderr.String(), "aerolvm: warning: the probe sandbox "+name+" ("+id+") was not deleted: ") ||
+		!strings.Contains(h.stderr.String(), "aerolvm destroy "+name) || !slices.Equal(probes.left(), []string{name}) {
+		t.Fatalf("stderr %q, left %v", h.stderr.String(), probes.left())
 	}
 	observe(func(s *agenttoolstest.Server) { s.FailDestroy = false })
 	h.fake.Remove(id)
+	probes.drop(name)
 
 	// After Ctrl-C, nothing new is made.
 	stopped, cancel := context.WithCancel(ctx)
@@ -1020,8 +1024,49 @@ func TestK8sHold(t *testing.T) {
 	k8sCleanupBound = 20 * time.Millisecond
 	stuck := make(chan struct{})
 	t.Cleanup(func() { close(stuck) })
+	h.stderr.Reset()
 	if err := interrupted(stuck, false); err == nil {
 		t.Fatal("a create held past the bound returned no error")
+	}
+	// It was named before the create, so the warning names it; it is not
+	// counted as left, as the server had not made it.
+	observe(func(s *agenttoolstest.Server) { name = s.LastCreate.Name })
+	if want := "the probe sandbox " + name + " was not made before verify stopped, but its create may still finish; if it shows up, delete it with: aerolvm destroy " + name; !strings.Contains(h.stderr.String(), want) || len(probes.left()) != 0 {
+		t.Fatalf("a create cut short: stderr %q, left %v", h.stderr.String(), probes.left())
+	}
+}
+
+// A probe sandbox whose create was cut short after Ctrl-C is deleted by
+// its name when the server made it; a delete that fails, or a lookup that
+// fails, is named in a warning with the command to finish it, and stays
+// in the list of what may be left.
+func TestK8sDropByName(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	tools, err := h.app.tools(ctx, &commonFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probes := &k8sProbeSet{}
+	sb := h.fake.AddSandbox(models.Sandbox{Name: "agent-made0000000a", Image: "alpine:3.20"})
+	probes.add(sb.Name)
+	k8sDropByName(ctx, h.app, tools.Client(), probes, sb.Name)
+	if h.fake.Count() != 0 || len(probes.left()) != 0 || h.stderr.String() != "" {
+		t.Fatalf("made: count %d, left %v, stderr %q", h.fake.Count(), probes.left(), h.stderr.String())
+	}
+	sb = h.fake.AddSandbox(models.Sandbox{Name: "agent-made0000000b", Image: "alpine:3.20"})
+	probes.add(sb.Name)
+	h.fake.Observe(func(s *agenttoolstest.Server) { s.FailDestroy = true })
+	k8sDropByName(ctx, h.app, tools.Client(), probes, sb.Name)
+	if !strings.Contains(h.stderr.String(), "aerolvm: warning: the probe sandbox agent-made0000000b may be left (") ||
+		!strings.Contains(h.stderr.String(), "delete it with: aerolvm destroy agent-made0000000b") || !slices.Equal(probes.left(), []string{"agent-made0000000b"}) {
+		t.Fatalf("delete failed: stderr %q, left %v", h.stderr.String(), probes.left())
+	}
+	if got := k8sLeftNote(probes.left()); got != "these probe sandboxes may be left: agent-made0000000b; delete each with: aerolvm destroy <name>" {
+		t.Fatalf("left note %q", got)
+	}
+	if got := k8sLeftNote((*k8sProbeSet)(nil).left()); got != "no probe sandbox is left" {
+		t.Fatalf("left note %q", got)
 	}
 }
 
@@ -1036,7 +1081,7 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 	k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 		env := f.env()
 		real := orig(a, c, kubeContext)
-		env.probe, env.hold = real.probe, real.hold
+		env.probe, env.hold, env.probes = real.probe, real.hold, real.probes
 		return env
 	}
 	h.fake.Observe(func(s *agenttoolstest.Server) {
@@ -1055,8 +1100,9 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 		}
 	})
 	code := h.run("k8s", "verify")
-	if code != signalExit(os.Interrupt) || !strings.Contains(h.stderr.String(), "aerolvm: k8s verify stopped (interrupt) before it finished") ||
-		strings.Contains(h.stdout.String(), "RESULT") {
+	if code != signalExit(os.Interrupt) || strings.Contains(h.stdout.String(), "RESULT") ||
+		!strings.Contains(h.stderr.String(), "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es); press Ctrl-C again to stop at once and leave them") ||
+		!strings.Contains(h.stderr.String(), "aerolvm: k8s verify stopped (interrupt) before it finished; no probe sandbox is left") {
 		t.Fatalf("exit %d\nstdout %q\nstderr %q", code, h.stdout.String(), h.stderr.String())
 	}
 	h.fake.Observe(func(s *agenttoolstest.Server) {
@@ -1066,6 +1112,51 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 	})
 	if h.fake.Count() != 0 {
 		t.Fatal("the probe sandbox was left behind after Ctrl-C")
+	}
+}
+
+// A second Ctrl-C while verify deletes its probe sandboxes stops it at
+// once (k8sExit), naming each probe sandbox that may be left and the
+// command to delete it.
+func TestK8sVerifyInterruptedTwice(t *testing.T) {
+	h := newHarness(t)
+	f := goodK8s()
+	orig, exit := k8sEnvFor, k8sExit
+	t.Cleanup(func() { k8sEnvFor, k8sExit = orig, exit })
+	k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
+		env := f.env()
+		real := orig(a, c, kubeContext)
+		env.probe, env.hold, env.probes = real.probe, real.hold, real.probes
+		return env
+	}
+	exited := make(chan int, 1)
+	k8sExit = func(code int) { exited <- code }
+	h.fake.Observe(func(s *agenttoolstest.Server) {
+		s.ExecFunc = func(_ string, _ io.Reader, _ func(byte, []byte), killed <-chan struct{}) (int, string) {
+			h.interrupt <- os.Interrupt
+			<-killed
+			// The second, while the probe sandbox is still held.
+			h.interrupt <- os.Interrupt
+			select {
+			case code := <-exited:
+				exited <- code
+			case <-time.After(10 * time.Second):
+			}
+			return 137, "KILL"
+		}
+	})
+	h.run("k8s", "verify")
+	var code int
+	select {
+	case code = <-exited:
+	default:
+		t.Fatalf("a second Ctrl-C did not stop verify at once\n%s", h.stderr.String())
+	}
+	var name string
+	h.fake.Observe(func(s *agenttoolstest.Server) { name = s.LastCreate.Name })
+	if want := "aerolvm: k8s verify stopped at once (interrupt); these probe sandboxes may be left: " + name + "; delete each with: aerolvm destroy <name>"; code != signalExit(os.Interrupt) || name == "" ||
+		!strings.Contains(h.stderr.String(), want) {
+		t.Fatalf("exit %d, stderr %q, want %q", code, h.stderr.String(), want)
 	}
 }
 

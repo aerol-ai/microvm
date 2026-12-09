@@ -220,6 +220,10 @@ func TestGetOrCreate(t *testing.T) {
 		if other == name {
 			t.Fatal("two auto-names collided")
 		}
+		// NewName is the same shape, for a front end that names first.
+		if pub, err := NewName(); err != nil || !strings.HasPrefix(pub, "agent-") || len(pub) != len(name) || pub == name {
+			t.Fatalf("NewName = %q, %v", pub, err)
+		}
 	})
 
 	t.Run("reserved names are rejected before any request", func(t *testing.T) {

@@ -113,6 +113,7 @@ func newHarness(t *testing.T) *harness {
 		newTools:    agenttools.New,
 	}
 	h.app.notifySignals = func(ctx context.Context) (context.Context, func() os.Signal, func()) {
+		again := secondInterrupt(ctx)
 		ctx, cancel := context.WithCancel(ctx)
 		var got os.Signal
 		var mu sync.Mutex
@@ -124,6 +125,17 @@ func newHarness(t *testing.T) *harness {
 				got = sig
 				mu.Unlock()
 				cancel()
+			case <-done:
+				return
+			}
+			// As notifyInterrupts: a second signal goes to the verb's
+			// withSecondInterrupt handler.
+			if again == nil {
+				return
+			}
+			select {
+			case sig := <-h.interrupt:
+				again(sig)
 			case <-done:
 			}
 		}()

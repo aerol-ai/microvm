@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -414,17 +415,51 @@ func (l kvList) orNil() map[string]string {
 	return l
 }
 
+// secondInterruptKey carries a verb's handler for a second SIGINT or
+// SIGTERM (withSecondInterrupt).
+type secondInterruptKey struct{}
+
+// withSecondInterrupt asks notifySignals to call fn on a second signal,
+// after the first has cancelled the context: `k8s verify` then stops at
+// once and names the probe sandboxes it leaves. Without it a second signal
+// is ignored, as before: a verb that is cleaning up after the first
+// finishes doing so.
+func withSecondInterrupt(ctx context.Context, fn func(os.Signal)) context.Context {
+	return context.WithValue(ctx, secondInterruptKey{}, fn)
+}
+
+// secondInterrupt is ctx's handler for a second signal, or nil.
+func secondInterrupt(ctx context.Context) func(os.Signal) {
+	fn, _ := ctx.Value(secondInterruptKey{}).(func(os.Signal))
+	return fn
+}
+
 // notifyInterrupts cancels ctx on SIGINT or SIGTERM and reports which one.
+// A second signal goes to ctx's withSecondInterrupt handler, if it has one.
 func notifyInterrupts(ctx context.Context) (context.Context, func() os.Signal, func()) {
+	again := secondInterrupt(ctx)
 	ctx, cancel := context.WithCancel(ctx)
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	var mu sync.Mutex
 	var got os.Signal
 	done := make(chan struct{})
 	go func() {
 		select {
-		case got = <-ch:
+		case sig := <-ch:
+			mu.Lock()
+			got = sig
+			mu.Unlock()
 			cancel()
+		case <-done:
+			return
+		}
+		if again == nil {
+			return
+		}
+		select {
+		case sig := <-ch:
+			again(sig)
 		case <-done:
 		}
 	}()
@@ -433,7 +468,7 @@ func notifyInterrupts(ctx context.Context) (context.Context, func() os.Signal, f
 		close(done)
 		cancel()
 	}
-	return ctx, func() os.Signal { return got }, stop
+	return ctx, func() os.Signal { mu.Lock(); defer mu.Unlock(); return got }, stop
 }
 
 // signalExit is the conventional 128+n exit code for a local signal.
