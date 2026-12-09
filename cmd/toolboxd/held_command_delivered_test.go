@@ -101,6 +101,18 @@ func TestStartHeldCommandDelivered(t *testing.T) {
 			calls: []call{{argv: other, wantErr: "holds another command"}},
 		},
 		{
+			// The same program with other arguments is another command.
+			name:       "same program, other arguments, after it started: refused",
+			srv:        &server{authToken: "t"},
+			calls:      []call{{argv: []string{"sh", "-c", "A"}, wantStarted: true}, {argv: []string{"sh", "-c", "B"}, wantErr: "holds another command"}},
+			wantStarts: [][]string{{"sh", "-c", "A"}},
+		},
+		{
+			name:  "booted with the same program, other arguments: refused",
+			srv:   &server{authToken: "t", heldCmd: []string{"sh", "-c", "A"}},
+			calls: []call{{argv: []string{"sh", "-c", "B"}, wantErr: "holds another command"}},
+		},
+		{
 			name:  "before adoption: refused",
 			srv:   &server{},
 			calls: []call{{argv: heldArgv, wantErr: "no identity yet"}},
@@ -109,7 +121,9 @@ func TestStartHeldCommandDelivered(t *testing.T) {
 			name:         "a confidential guest: refused",
 			srv:          &server{authToken: "t"},
 			confidential: true,
-			calls:        []call{{argv: heldArgv, wantErr: "only the program its init measured"}},
+			// The refused argv is never stored: a later start with none
+			// finds no command, as before the refusal.
+			calls: []call{{argv: heldArgv, wantErr: "only the program its init measured"}, {argv: nil, wantErr: "no command was passed"}},
 		},
 		{
 			name:  "the boot word was bad: refused",

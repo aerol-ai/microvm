@@ -255,6 +255,14 @@ func (d *Driver) tryAcquireWarm(
 	// sandbox, as the cold path orders it.
 	committed := false
 	egressApplied := false
+	// The handle Destroy gets on success (registered below); the rollback
+	// stops the VM through it too, so a Shutdown that fails is followed by
+	// a Kill (stopVM).
+	wrapped := &warmDestroyHandle{
+		spawned:   handle,
+		apiSocket: slot.APISocket,
+		runDir:    slot.RunDir,
+	}
 	defer func() {
 		if committed {
 			return
@@ -262,17 +270,31 @@ func (d *Driver) tryAcquireWarm(
 		// The move ends before the VM is shut down, so it never writes a
 		// pid that is gone, and the group it made is removed below.
 		placed.wait()
-		// Best-effort: release the row + drop the handle. The pool's
-		// GC sweep would eventually catch a stuck 'allocated' row, but
-		// a fast release frees the slot for the next Acquire instead
-		// of waiting on the TTL.
+		// The VM ends before anything it uses goes back, as on the cold
+		// unwind (vm_hold.go). Once the guest is adopted it may run the
+		// sandbox's program (a start_command that timed out after the agent
+		// started it): a VM that neither Shutdown nor Kill ends keeps its
+		// TAP slot, its group and the rules on its address, and its address
+		// is blocked, while the driver's retrier tries again; the pool's row
+		// goes once it is down (its cleanup). So the slot's address is
+		// never given to the next sandbox while this VM may still send.
+		if err := stopVM(context.Background(), wrapped, 3*time.Second); err != nil {
+			h := &heldVM{id: sandboxID, slot: tapSlot, kill: wrapped.Kill, cleanup: func() error {
+				return d.warmPool.Release(context.Background(), sandboxID, time.Now().UTC())
+			}}
+			if egressApplied {
+				h.allow, h.deny = req.NetworkAllowOut, req.NetworkDenyOut
+			}
+			d.holdSandboxVM(h, tapSlot.GuestIP, "firecracker warm claim", err)
+			return
+		}
+		// Best-effort: release the row. The pool's GC sweep would
+		// eventually catch a stuck 'allocated' row, but a fast release
+		// frees the slot for the next Acquire instead of waiting on the
+		// TTL.
 		if relErr := d.warmPool.Release(context.Background(), sandboxID, time.Now().UTC()); relErr != nil {
 			d.logger.Warn("firecracker create: warm acquire rollback (pool release)",
 				"sandbox_id", sandboxID, "slot_id", slot.ID, "error", relErr)
-		}
-		if sErr := handle.Shutdown(context.Background(), 3*time.Second); sErr != nil {
-			d.logger.Warn("firecracker create: warm acquire rollback (handle shutdown)",
-				"sandbox_id", sandboxID, "slot_id", slot.ID, "error", sErr)
 		}
 		if placed != nil {
 			// Empty with the VM down; the kernel refuses while a VM is
@@ -460,6 +482,15 @@ func (d *Driver) tryAcquireWarm(
 	postResumeErr := d.sendVsockOp(postCtx, vsockPath, slot.VsockCID, "post_resume", postResumeData(tapSlot))
 	timing.RecordStage("fc_post_resume", time.Since(postResumeStart))
 	if err := postResumeErr; err != nil {
+		// A create with a command must not start the sandbox's program in
+		// a clone the reseed did not reach: it would run on the template's
+		// clock and RNG state, shared with every other clone, and with no
+		// new clone generation. So it fails, and the rollback above ends
+		// the VM. Without a command it goes on, as before.
+		if d.runsGuestCommand(req) {
+			cancel()
+			return nil, false, fmt.Errorf("firecracker runtime: warm post_resume before the sandbox's command: %w", err)
+		}
 		d.logger.Warn("firecracker create: warm post_resume send failed (continuing)",
 			"sandbox_id", sandboxID, "error", err)
 	} else {
@@ -497,14 +528,10 @@ func (d *Driver) tryAcquireWarm(
 	// Register the warm handle + client into the driver's map so
 	// Destroy finds them. The handle is the SpawnedHandle from the
 	// pool — its method set is a strict subset of VMMHandle (no
-	// Start/WaitSocket/Kill/Cleanup/StderrTail), so we wrap it in a
-	// shim that implements the unused methods as no-ops. The Destroy
-	// path only calls Shutdown + Cleanup; both flow through.
-	wrapped := &warmDestroyHandle{
-		spawned:   handle,
-		apiSocket: slot.APISocket,
-		runDir:    slot.RunDir,
-	}
+	// Start/WaitSocket/Kill/Cleanup/StderrTail), so it is wrapped
+	// (wrapped, above) in a shim that implements the unused methods as
+	// no-ops. The Destroy path only calls Shutdown + Kill + Cleanup.
+	//
 	// Phase 5: re-key the RSS sampler entry from the warm slot's id
 	// to the claiming sandbox's id (register adds the new one). WarmSpawn
 	// registered the slot under slot.ID so its RSS counted toward host

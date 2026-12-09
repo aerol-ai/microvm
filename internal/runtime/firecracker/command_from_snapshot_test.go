@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/aerol-ai/microvm/pkg/createtiming"
@@ -53,15 +56,23 @@ func TestCommandFromSnapshotTakesTheSnapshotPaths(t *testing.T) {
 		wantWarm   bool
 		wantLoad   bool
 		wantBooted bool
+		// wantCID is the CID start_command dials: the warm slot's VM, the
+		// template's (a loaded VM keeps the CID its snapshot was taken
+		// with), or the cold-booted slot's.
+		wantCID uint32
 	}{
 		{
 			name: "warm pool hit",
 			stage: func(t *testing.T, f *driverFixture) string {
-				stageWarmFixture(t, f)
+				pool, _ := stageWarmFixture(t, f)
+				// Another CID than the template's 200, so the row tells
+				// the slot's VM from the template's.
+				pool.slot.VsockCID = 201
 				stageWarmTemplate(t, f, false)
 				return "tpl-warm"
 			},
 			wantWarm: true,
+			wantCID:  201,
 		},
 		{
 			name: "snapshot load (no warm pool)",
@@ -70,11 +81,13 @@ func TestCommandFromSnapshotTakesTheSnapshotPaths(t *testing.T) {
 				return "tpl-snap"
 			},
 			wantLoad: true,
+			wantCID:  200,
 		},
 		{
 			name:       "an image still cold-boots",
 			stage:      func(*testing.T, *driverFixture) string { return "" },
 			wantBooted: true,
+			wantCID:    3,
 		},
 		{
 			name: "a template without a snapshot still cold-boots",
@@ -83,6 +96,7 @@ func TestCommandFromSnapshotTakesTheSnapshotPaths(t *testing.T) {
 				return "tpl-rootfs"
 			},
 			wantBooted: true,
+			wantCID:    3,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,6 +118,12 @@ func TestCommandFromSnapshotTakesTheSnapshotPaths(t *testing.T) {
 			sent := startCommandArgv(t, vsock)
 			if len(sent) != 1 {
 				t.Fatalf("start_command sent %d times", len(sent))
+			}
+			vsock.mu.Lock()
+			lastCID := vsock.cids[len(vsock.cids)-1]
+			vsock.mu.Unlock()
+			if lastCID != tc.wantCID {
+				t.Fatalf("start_command dialed cid %d, want %d", lastCID, tc.wantCID)
 			}
 			hit := slices.ContainsFunc(timing.Stages(), func(s createtiming.Stage) bool { return s.Name == "fc_warm" && s.Desc == "hit" })
 			if hit != tc.wantWarm {
@@ -230,6 +250,11 @@ func TestCommandFromSnapshotOldAgent(t *testing.T) {
 				if released == 0 || shutdowns == 0 {
 					t.Fatalf("warm slot not rolled back: releases=%d shutdowns=%d", released, shutdowns)
 				}
+				// The TAP slot moved to the sandbox at the claim; the
+				// rollback gives it back once the VM is down.
+				if s, _ := f.pool.Get(context.Background(), "sb-old"); s != nil {
+					t.Fatalf("the claimed TAP slot %+v was not released", s)
+				}
 			} else if !f.vmm.shutdown || f.pool.release != 1 {
 				t.Fatalf("loaded VM not rolled back: shutdown=%v release=%d", f.vmm.shutdown, f.pool.release)
 			}
@@ -262,5 +287,146 @@ func TestCommandFromSnapshotNitroUnchanged(t *testing.T) {
 	}
 	if d := f.driver; d.bootsForCommand(models.CreateSandboxRequest{ContainerCommand: []string{"x"}}) {
 		t.Fatal("a Nitro driver reports a command boot")
+	}
+}
+
+// A warm claim's create that fails after the guest may run the program (a
+// start_command that fails after the agent started it) ends the VM before
+// it gives anything back, as the cold unwind does (vm_hold.go): a VM that
+// Shutdown and Kill both fail to end is held, with its TAP slot still the
+// sandbox's, its warm row kept and the ID refused, so the address is not
+// handed to the next sandbox while the program may still run. Once a kill
+// works, the retrier gives everything back.
+func TestCommandFromSnapshotWarmFailureHoldsAVMThatDoesNotStop(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		shutdownErr error
+		killErr     error
+		held        bool
+	}{
+		{name: "the VM goes down"},
+		{name: "the shutdown fails and the kill works", shutdownErr: errors.New("no exit (fake)")},
+		{name: "the shutdown and the kill fail", shutdownErr: errors.New("no exit (fake)"), killErr: syscall.EPERM, held: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, vsock, _, _ := envFixture(t)
+			f.driver.cfg.CommandFromSnapshot = true
+			pool, handle := stageWarmFixture(t, f)
+			stageWarmTemplate(t, f, false)
+			handle.pid, handle.shutdownErr = 4242, tc.shutdownErr
+			var kills atomic.Int32
+			killErr := tc.killErr
+			old := signalWarmVM
+			signalWarmVM = func(pid int, _ syscall.Signal) error {
+				kills.Add(1)
+				return killErr
+			}
+			t.Cleanup(func() { signalWarmVM = old })
+			vsock.reply = func(op string, _ int) string {
+				if op == guestCommandOp {
+					return `{"error":"start_command: exec failed (fake)"}`
+				}
+				return ""
+			}
+			stuck := counter(metricFirecrackerStuckVMs)
+			if _, err := f.driver.Create(context.Background(), models.CreateSandboxRequest{
+				Image: "alpine:3.20", MemoryMB: 128, TemplateID: "tpl-warm", ContainerCommand: []string{"sleep", "60"},
+			}, "sb-w", "tok", nil); err == nil {
+				t.Fatal("the create succeeded")
+			}
+			warmReleases := func() int {
+				pool.mu.Lock()
+				defer pool.mu.Unlock()
+				return len(pool.releaseCalls)
+			}
+			if !tc.held {
+				if s, _ := f.pool.Get(context.Background(), "sb-w"); s != nil || warmReleases() == 0 || f.driver.heldIDError("sb-w") != nil {
+					t.Fatalf("not rolled back: TAP slot %+v, warm releases %d, held %v", s, warmReleases(), f.driver.heldIDError("sb-w"))
+				}
+				return
+			}
+			if counter(metricFirecrackerStuckVMs)-stuck != 1 || f.driver.heldIDError("sb-w") == nil {
+				t.Fatalf("stuck +%d, held %v; want the VM held", counter(metricFirecrackerStuckVMs)-stuck, f.driver.heldIDError("sb-w"))
+			}
+			if s, _ := f.pool.Get(context.Background(), "sb-w"); s == nil {
+				t.Fatal("the TAP slot of a VM that may still run was given back")
+			}
+			if n := warmReleases(); n != 0 {
+				t.Fatalf("the warm row was released %d times while its VM may still run", n)
+			}
+			killErr = nil
+			retryDue(f.driver)
+			if s, _ := f.pool.Get(context.Background(), "sb-w"); s != nil || warmReleases() != 1 || f.driver.heldIDError("sb-w") != nil {
+				t.Fatalf("after the kill: TAP slot %+v, warm releases %d, held %v", s, warmReleases(), f.driver.heldIDError("sb-w"))
+			}
+		})
+	}
+}
+
+// A snapshot clone (a warm claim or a snapshot load) that would run the
+// create's command fails the create when post_resume fails: the program
+// would start on the template's clock and RNG state, with no new clone
+// generation. A clone with no command, and a cold boot with one, go on as
+// before (post_resume is best effort there).
+func TestCommandFromSnapshotNeedsPostResume(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		warm    bool
+		image   bool
+		command bool
+		wantErr bool
+	}{
+		{name: "warm claim with a command", warm: true, command: true, wantErr: true},
+		{name: "snapshot load with a command", command: true, wantErr: true},
+		{name: "warm claim without a command", warm: true},
+		{name: "snapshot load without a command"},
+		{name: "cold boot with a command", image: true, command: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, vsock, _, _ := envFixture(t)
+			f.driver.cfg.CommandFromSnapshot = true
+			req := models.CreateSandboxRequest{Image: "alpine:3.20", MemoryMB: 128}
+			switch {
+			case tc.image:
+			case tc.warm:
+				stageWarmFixture(t, f)
+				stageWarmTemplate(t, f, false)
+				req.TemplateID = "tpl-warm"
+			default:
+				stageSnapshotTemplate(t, f, true)
+				req.TemplateID = "tpl-snap"
+			}
+			if tc.command {
+				req.ContainerCommand = []string{"sleep", "60"}
+			}
+			// The host sees a post_resume fail when it cannot deliver it (the
+			// agent acks whatever its reseed did): the second dial, after
+			// the handshake's ping.
+			vsock.dialErr = func(n int) error {
+				if n == 2 {
+					return errors.New("vsock: no answer (fake)")
+				}
+				return nil
+			}
+			_, err := f.driver.Create(context.Background(), req, "sb-pr", "tok", nil)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "post_resume") {
+					t.Fatalf("Create = %v, want the post_resume failure", err)
+				}
+				if slices.Contains(vsock.opList(), guestCommandOp) {
+					t.Fatal("start_command sent after a failed post_resume")
+				}
+				f.driver.mu.Lock()
+				_, registered := f.driver.vmms["sb-pr"]
+				f.driver.mu.Unlock()
+				if registered {
+					t.Fatal("a failed create left the VMM registered")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Create = %v; post_resume is best effort here", err)
+			}
+		})
 	}
 }

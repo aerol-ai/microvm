@@ -1227,17 +1227,18 @@ the skip.
 
 ## More Firecracker teardowns can free a TAP slot too early, or never (Firecracker)
 
-- **What:** a failed cold create and `Driver.Destroy` now keep a VM's TAP
-  slot and its rules until the VM is gone (`vm_hold.go`), and a cold
-  create cut short by its caller frees its slot. Two cases are left:
-  1. **Two more teardowns free a slot after a failed Shutdown.** The
-     rollback of a failed warm claim (`tryAcquireWarm`) ignores its
-     `Shutdown` error and frees the slot. The end of a template snapshot
-     build (`SnapshotTemplate`, the "Step 12" teardown) runs both
-     `Shutdown` and `pool.Release` on the caller's context: a cancelled
-     build skips the SIGKILL and then fails to free the slot. Either
-     `Shutdown` can also fail in privilege mode split (the root helper
-     does not answer).
+- **What:** a failed cold create, a failed warm claim and `Driver.Destroy`
+  now keep a VM's TAP slot and its rules until the VM is gone
+  (`vm_hold.go`; the warm claim's rollback since the
+  `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT` PR, where a failed claim may
+  already run the sandbox's program), and a cold create cut short by its
+  caller frees its slot. Two cases are left:
+  1. **One more teardown frees a slot after a failed Shutdown.** The end
+     of a template snapshot build (`SnapshotTemplate`, the "Step 12"
+     teardown) runs both `Shutdown` and `pool.Release` on the caller's
+     context: a cancelled build skips the SIGKILL and then fails to free
+     the slot. Its `Shutdown` can also fail in privilege mode split (the
+     root helper does not answer).
   2. **No boot sweep frees a sandbox's slot.** The held set lives in
      memory. After a sandboxd restart a held VM's slot stays under its
      sandbox's ID, and only a Destroy of that ID frees it; a failed
@@ -1246,16 +1247,16 @@ the skip.
      `AdoptRunningVMs` cannot kill such a VM ("leftover VM not killed"),
      a later create under the same ID gets the same slot back, because
      `Allocate` is idempotent per ID: two VMs on one address.
-- **Why:** follow-ups left out of the held-VM fix on purpose: its brief kept
-  the warm path unchanged, and 2 needs a new boot step. Found by reading
-  the code, not seen live.
-- **Fix ideas:** 1: use `stopVM` and `holdSandboxVM` in both paths (the
-  warm one needs its own boot-latency check), and free the template build's
-  slot on `context.WithoutCancel(ctx)`. 2: at boot, after
+- **Why:** follow-ups left out of the held-VM fix on purpose: 1 was found
+  with the warm path, which a later PR fixed, and 2 needs a new boot step.
+  Found by reading the code, not seen live.
+- **Fix ideas:** 1: use `stopVM` and `holdSandboxVM` there too, as the cold
+  unwind and the warm claim do, and free the template build's slot on
+  `context.WithoutCancel(ctx)`. 2: at boot, after
   `AdoptRunningVMs`, free TAP slots whose owner has no sandbox row and no
   adopted VM; keep (and hold, blocked) any slot whose VM it could not kill,
   so no create under that ID gets it.
-- **Where to start:** `tryAcquireWarm` in
+- **Where to start:** `tryAcquireWarm` (the pattern to copy) in
   `internal/runtime/firecracker/warmacquire.go`; `SnapshotTemplate` in
   `internal/runtime/firecracker/snapshot.go`; `AdoptRunningVMs` in
   `internal/runtime/firecracker/vmm_adopt.go`; `holdSandboxVM` in
