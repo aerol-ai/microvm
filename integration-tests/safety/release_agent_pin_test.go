@@ -3,6 +3,7 @@ package safety
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -69,4 +70,67 @@ func TestReleaseCLIPinsTheReleaseAgent(t *testing.T) {
 	if !strings.Contains(wf, "\n    needs: [hold-latest, build, cli, sign-rootd, guest-kernel]\n") {
 		t.Error("the release job no longer waits for build, cli, sign-rootd and guest-kernel")
 	}
+
+	// Each check stops the release: it ends in exit 1, and no step of the
+	// cli job (nor the release job's own check) may carry on after one.
+	pin := releaseStep(cli, "Pin the release's toolboxd in the CLI")
+	check := releaseStep(cli, "Check every build carries the toolboxd pin")
+	// Under jobs: the workflow's trigger is "on: release:" too.
+	release := job(wf[strings.Index(wf, "\njobs:\n"):], "release")
+	last := releaseStep(release, "Refuse a CLI that pins another toolboxd")
+	// Every error line is followed by exit 1: one each in the pin and the
+	// cli job's check, three in the release job's (no toolboxd, a CLI
+	// without the pin, no CLI at all).
+	for _, s := range []struct {
+		name, step string
+		exits      int
+	}{{"the pin", pin, 1}, {"the cli job's check", check, 1}, {"the release job's check", last, 3}} {
+		if s.step == "" {
+			t.Fatalf("release.yml has no step for %s", s.name)
+		}
+		errs := regexp.MustCompile(`(?m)^\s*echo "::error::[^\n]*\n\s*exit 1$`).FindAllString(s.step, -1)
+		if len(errs) != s.exits || strings.Count(s.step, "::error::") != s.exits {
+			t.Errorf("%s has %d errors followed by exit 1 (of %d errors), want %d:\n%s", s.name, len(errs), strings.Count(s.step, "::error::"), s.exits, s.step)
+		}
+	}
+	if strings.Contains(cli, "continue-on-error") || strings.Contains(last, "continue-on-error") {
+		t.Error("a step of the pin carries on after a failure (continue-on-error)")
+	}
+	// The release job publishes only CLIs that pin the toolboxd it
+	// publishes: checked after its own download, before anything is
+	// packaged, summed or published.
+	for _, want := range []string{
+		`sum="$(sha256sum dist/toolboxd_linux_amd64 | cut -d' ' -f1)"`,
+		`for f in dist/aerolvm_*; do`,
+		`if ! grep -qaF "sha256:$sum" "$f"; then`,
+		`if [[ "$n" -eq 0 ]]; then`,
+	} {
+		if !strings.Contains(last, want) {
+			t.Errorf("the release job's check lacks %q", want)
+		}
+	}
+	order := []string{"- name: Download all build artifacts", "- name: Refuse a CLI that pins another toolboxd",
+		"- name: Package aerolvm for Krew and Homebrew", "- name: Generate checksums", "- name: Publish GitHub release assets"}
+	at = 0
+	for _, s := range order {
+		i := strings.Index(release[at:], s)
+		if i < 0 {
+			t.Fatalf("the release job lacks %q, or has it out of order (download, check, package, sum, publish)", s)
+		}
+		at += i + len(s)
+	}
+}
+
+// releaseStep is one step of a job: from its "- name: <name>" line to the
+// next step's, or "" when the job has none by that name.
+func releaseStep(job, name string) string {
+	start := strings.Index(job, "      - name: "+name+"\n")
+	if start < 0 {
+		return ""
+	}
+	rest := job[start:]
+	if next := strings.Index(rest[1:], "\n      - name: "); next >= 0 {
+		return rest[:next+2]
+	}
+	return rest
 }

@@ -1034,6 +1034,9 @@ func TestK8sReadRegistryAuth(t *testing.T) {
 // A release's CLI pins its own toolboxd (D4): the agent PCR16 names must
 // be it. A match says so on every pool, a pool without KMS included; any
 // other agent is "not proven" (it may be another release's), never a pass.
+// The pin does not stop a forgery: this release's own agent signs any
+// nonce the host sends, so with the pin set, the agent's document on
+// made-up results must still fail (it carries the agent's key).
 func TestK8sSealedVerdictWithThePin(t *testing.T) {
 	name := k8sSealedRuleName()
 	old := k8sReleaseAgentSHA256
@@ -1042,15 +1045,17 @@ func TestK8sSealedVerdictWithThePin(t *testing.T) {
 		name   string
 		pin    string
 		noKMS  bool
+		forged bool
 		result string
 		says   string
 		not    string
 	}{
-		{"the release's agent", sealedAgent, false, k8sPass, "the guest's agent is this release's own toolboxd, pinned in this aerolvm", "a server checked"},
-		{"the release's agent, a pool without KMS", sealedAgent, true, k8sPass, "pinned in this aerolvm", "only as good as the worker"},
-		{"another agent", "sha256:" + strings.Repeat("9", 64), false, k8sSkip,
+		{"the release's agent", sealedAgent, false, false, k8sPass, "the guest's agent is this release's toolboxd, pinned in this aerolvm (that rules out an agent of the worker's choice; the document is the probe's, as it carries no key)", "a server checked"},
+		{"the release's agent, a pool without KMS", sealedAgent, true, false, k8sPass, "pinned in this aerolvm", "only as good as the worker"},
+		{"another agent", "sha256:" + strings.Repeat("9", 64), false, false, k8sSkip,
 			"not proven: the guest's agent (sha256:111111111...) is not this aerolvm release's toolboxd (sha256:999999999...): run the aerolvm CLI of the install's own release", ""},
-		{"no pin: a build from source", "", false, k8sPass, "a server checked the guest's agent", "pinned"},
+		{"no pin: a build from source", "", false, false, k8sPass, "a server checked the guest's agent", "pinned"},
+		{"the pinned agent's own document on made-up results", sealedAgent, false, true, k8sFail, "the attestation document is not the probe's: the document carries a public key", "pinned"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1060,7 +1065,11 @@ func TestK8sSealedVerdictWithThePin(t *testing.T) {
 				f.want.kms = confidential.KMSNone
 				f.pcrs[19] = confidential.MeasuredPCR(confidential.KMSNone)
 			}
-			c := k8sSealedVerdict(name, f.spec, f.run(nil, f.now), f.targets, f.want)
+			run := f.run(nil, f.now)
+			if tc.forged {
+				run = f.sign(nil, nitroattesttest.Doc{PublicKey: bytes.Repeat([]byte{0x30}, 294)})
+			}
+			c := k8sSealedVerdict(name, f.spec, run, f.targets, f.want)
 			if c.Result != tc.result || !strings.Contains(c.Detail, tc.says) || (tc.not != "" && strings.Contains(c.Detail, tc.not)) {
 				t.Fatalf("%s: %s", c.Result, c.Detail)
 			}

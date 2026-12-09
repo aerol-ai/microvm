@@ -143,6 +143,13 @@ var k8sNitroRoot = ""
 // can make an NSM document, so an agent of the worker's choice could make
 // one for results of its own. Without it, the agent is trusted through the
 // KMS and server check (k8sSealedTrust).
+//
+// The pin rules out an agent of the worker's choice, and nothing more. This
+// release's own agent, honest and pinned, still signs any nonce the host
+// sends (POST /admin/identity/attest), which is how a worker would forge a
+// document for made-up results. What stops that is not the pin but
+// netprobe.CheckDocumentFields: the agent puts its key in every document
+// it makes, and verify takes only a document with none.
 var k8sReleaseAgentSHA256 = ""
 
 // k8sSealedRuleName is the sealed probe's check: the probe rule, for a
@@ -757,7 +764,7 @@ func k8sSealedTrust(want k8sSealedWant, agent string, pinned bool) string {
 	}
 	switch {
 	case pinned:
-		return pcrs + "; the guest's agent is this release's own toolboxd, pinned in this aerolvm"
+		return pcrs + "; the guest's agent is this release's toolboxd, pinned in this aerolvm (that rules out an agent of the worker's choice; the document is the probe's, as it carries no key)"
 	case !want.kmsKnown:
 		return pcrs
 	case want.kms == confidential.KMSNone:

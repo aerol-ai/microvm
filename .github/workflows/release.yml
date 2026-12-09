@@ -867,6 +867,33 @@ jobs:
           path: dist/
           merge-multiple: true
 
+      # Each CLI pins the toolboxd the cli job read from the build's
+      # artifact (cmd/aerolvm k8sReleaseAgentSHA256). Publish only if that is
+      # the toolboxd this release ships: if they differ (the build job re-run
+      # after the cli job, say), every CLI would pin an agent no guest of
+      # this release runs. Before anything is packaged or published.
+      - name: Refuse a CLI that pins another toolboxd
+        shell: bash
+        run: |
+          sum="$(sha256sum dist/toolboxd_linux_amd64 | cut -d' ' -f1)"
+          if [[ ! "$sum" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::no dist/toolboxd_linux_amd64 to publish"
+            exit 1
+          fi
+          n=0
+          for f in dist/aerolvm_*; do
+            case "$f" in *.tar.gz|*.zip) continue ;; esac
+            n=$((n + 1))
+            if ! grep -qaF "sha256:$sum" "$f"; then
+              echo "::error::$f does not pin the toolboxd this release publishes (sha256:$sum)"
+              exit 1
+            fi
+          done
+          if [[ "$n" -eq 0 ]]; then
+            echo "::error::no aerolvm CLI in dist/ to check"
+            exit 1
+          fi
+
       # Terraform's seed bootstrap downloads cluster-sign-node.sh from
       # /releases/latest/download/ (Terraform/variables.tf), and the operator
       # docs download uninstall.sh from there, so every script a Terraform
