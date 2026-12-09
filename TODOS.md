@@ -1208,25 +1208,6 @@ the skip.
 
 ---
 
-## A quota refusal on the leader keeps the `cluster: fsm apply:` prefix (API, cluster)
-
-- **What:** a create past a team's quota gets 429 `team_quota_exceeded`.
-  Through a hop to the leader the text starts with the reason (#1675). A
-  create the leader takes itself still reads `cluster: fsm apply:
-  team_quota_exceeded: team ...`, because `applyAnswerOf` in
-  `internal/cluster/client.go` wraps every FSM error with that prefix. So
-  the same refusal reads two ways, by which node took the call.
-- **Why:** only the text differs; the status and the error code are the
-  same. A fix needs a case in the Raft apply path, not a text change.
-- **Fix ideas:** let `applyAnswerOf` pass a product refusal (an error
-  `apihttp.Classify` knows) without the prefix, or have `Classify` drop it
-  for known errors.
-- **Where to start:** `applyAnswerOf` in `internal/cluster/client.go`;
-  `Classify` in `pkg/api/apihttp/classify.go`; `ErrTeamQuotaExceeded` in
-  `pkg/models/team_quota.go`.
-- **Effort:** human S / CC S. **Priority:** P3.
-
----
 
 ## A moved confidential sandbox's attestation records stay on its old worker (confidential, audit)
 
