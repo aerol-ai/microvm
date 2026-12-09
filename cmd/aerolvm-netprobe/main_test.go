@@ -100,7 +100,6 @@ func TestServeLifecycle(t *testing.T) {
 		code := make(chan int, 1)
 		go func() { code <- serve(args, io.Discard, dd) }()
 		req, _ := http.NewRequest(http.MethodPost, "http://"+ln.Addr().String()+"/run", bytes.NewReader(runBody(t, nil)))
-		req.Header.Set(netprobe.KeyHeader, testKey)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)

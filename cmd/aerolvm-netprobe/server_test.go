@@ -26,6 +26,7 @@ func testServer(p *prober) *server {
 func runBody(t *testing.T, edit func(*netprobe.Request)) []byte {
 	t.Helper()
 	req := netprobe.Request{
+		Key:     testKey,
 		Nonce:   bytes.Repeat([]byte{9}, netprobe.NonceSize),
 		Targets: []netprobe.Target{{Addr: "10.0.0.5", Port: 8080, Proto: "tcp"}},
 		Control: netprobe.Control{Host: "192.0.2.20", Port: 443},
@@ -40,11 +41,8 @@ func runBody(t *testing.T, edit func(*netprobe.Request)) []byte {
 	return b
 }
 
-func post(h http.Handler, key string, body []byte) *httptest.ResponseRecorder {
+func post(h http.Handler, body []byte) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodPost, "/run", bytes.NewReader(body))
-	if key != "" {
-		r.Header.Set(netprobe.KeyHeader, key)
-	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	return w
@@ -55,32 +53,27 @@ func post(h http.Handler, key string, body []byte) *httptest.ResponseRecorder {
 func TestHandleRunRefusals(t *testing.T) {
 	cases := []struct {
 		name   string
-		key    string
-		body   []byte
+		edit   func(*netprobe.Request) // on a good body, when raw is nil
+		raw    []byte
 		status int
 		says   string
 	}{
-		{"no key", "", nil, http.StatusForbidden, netprobe.KeyHeader},
-		{"the wrong key", "another-key", nil, http.StatusForbidden, netprobe.KeyHeader},
-		{"not JSON", testKey, []byte("{"), http.StatusBadRequest, "invalid JSON body"},
-		{"an unknown field", testKey, []byte(`{"nonce":"","targets":[],"control":{},"extra":1}`), http.StatusBadRequest, "unknown field"},
-		{"a short nonce", testKey, nil, http.StatusBadRequest, "the nonce is 4 bytes"},
-		{"a name for a target", testKey, nil, http.StatusBadRequest, "must be IPv4"},
-		{"a body over the bound", testKey, append([]byte(`{"nonce":"`), bytes.Repeat([]byte("A"), netprobe.MaxRequestBytes)...), http.StatusBadRequest, "invalid JSON body"},
+		{"no key", func(r *netprobe.Request) { r.Key = "" }, nil, http.StatusForbidden, "need its key"},
+		{"the wrong key", func(r *netprobe.Request) { r.Key = "another-key" }, nil, http.StatusForbidden, "need its key"},
+		{"not JSON", nil, []byte("{"), http.StatusBadRequest, "invalid JSON body"},
+		{"an unknown field", nil, []byte(`{"key":"` + testKey + `","nonce":"","targets":[],"control":{},"extra":1}`), http.StatusBadRequest, "unknown field"},
+		{"a short nonce", func(r *netprobe.Request) { r.Nonce = []byte{1, 2, 3, 4} }, nil, http.StatusBadRequest, "the nonce is 4 bytes"},
+		{"a name for a target", func(r *netprobe.Request) { r.Targets[0].Addr = "kubernetes.default" }, nil, http.StatusBadRequest, "must be IPv4"},
+		{"a body over the bound", nil, append([]byte(`{"key":"`+testKey+`","nonce":"`), bytes.Repeat([]byte("A"), netprobe.MaxRequestBytes)...), http.StatusBadRequest, "invalid JSON body"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			body := tc.body
-			switch tc.name {
-			case "a short nonce":
-				body = runBody(t, func(r *netprobe.Request) { r.Nonce = []byte{1, 2, 3, 4} })
-			case "a name for a target":
-				body = runBody(t, func(r *netprobe.Request) { r.Targets[0].Addr = "kubernetes.default" })
-			case "no key", "the wrong key":
-				body = runBody(t, nil)
+			body := tc.raw
+			if body == nil {
+				body = runBody(t, tc.edit)
 			}
 			s := testServer(testProber(refuseAll))
-			w := post(s.routes(), tc.key, body)
+			w := post(s.routes(), body)
 			if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.says) {
 				t.Fatalf("POST /run = %d %s, want %d with %q", w.Code, w.Body.String(), tc.status, tc.says)
 			}
@@ -104,7 +97,7 @@ func TestHandleRunAnswersOnceAndBinds(t *testing.T) {
 	p.attest = func(n []byte) ([]byte, error) { asked = n; return []byte("the-document"), nil }
 	s := testServer(p)
 	body := runBody(t, nil)
-	w := post(s.routes(), testKey, body)
+	w := post(s.routes(), body)
 	if w.Code != http.StatusOK {
 		t.Fatalf("POST /run = %d %s", w.Code, w.Body.String())
 	}
@@ -130,7 +123,7 @@ func TestHandleRunAnswersOnceAndBinds(t *testing.T) {
 	default:
 		t.Fatal("the answered run did not end the probe")
 	}
-	if again := post(s.routes(), testKey, body); again.Code != http.StatusConflict {
+	if again := post(s.routes(), body); again.Code != http.StatusConflict {
 		t.Fatalf("a second run = %d %s, want 409", again.Code, again.Body.String())
 	}
 }
@@ -151,7 +144,7 @@ func TestHandleRunWithNoDocument(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := testProber(refuseAll)
 			p.attest = tc.attest
-			w := post(testServer(p).routes(), testKey, runBody(t, nil))
+			w := post(testServer(p).routes(), runBody(t, nil))
 			var ans netprobe.Answer
 			if err := json.Unmarshal(w.Body.Bytes(), &ans); err != nil || w.Code != http.StatusOK {
 				t.Fatalf("POST /run = %d %s (%v)", w.Code, w.Body.String(), err)

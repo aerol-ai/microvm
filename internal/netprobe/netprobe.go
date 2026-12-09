@@ -35,9 +35,8 @@ const (
 	// DefaultPort is the port verify asks for: not the toolbox's (2280), and
 	// unlikely to be anything else in a VM that runs nothing but the probe.
 	DefaultPort = 8790
-	// KeyHeader carries the run's key. Not Authorization: the API's toolbox
-	// proxy replaces that header with the sandbox's toolbox token.
-	KeyHeader = "X-Aerolvm-Probe-Key"
+	// MaxKeyBytes bounds a run's key.
+	MaxKeyBytes = 256
 	// GatewayPlaceholder in a target's address stands for the guest's own
 	// default gateway: the host's end of its TAP, which only the guest
 	// knows. The program puts the real address in the results.
@@ -127,6 +126,11 @@ type Control struct {
 
 // Request is the body of POST /run.
 type Request struct {
+	// Key is the run's key; the command carries its SHA-256 (KeyDigest).
+	// It rides in the body, not a header: the SDKs' toolbox request sets
+	// no header of its own (the API's proxy replaces Authorization with
+	// the toolbox token), and a query string would land in access logs.
+	Key string `json:"key"`
 	// Nonce is verify's, fresh for this run: NonceSize bytes.
 	Nonce   []byte   `json:"nonce"`
 	Targets []Target `json:"targets"`
@@ -137,6 +141,9 @@ type Request struct {
 // IPv4 literals only, so a key holder cannot turn the probe into a name
 // resolver for anything but the control.
 func (r Request) Validate() error {
+	if r.Key == "" || len(r.Key) > MaxKeyBytes {
+		return fmt.Errorf("the key is %d bytes: give 1 to %d", len(r.Key), MaxKeyBytes)
+	}
 	if len(r.Nonce) != NonceSize {
 		return fmt.Errorf("the nonce is %d bytes, not %d", len(r.Nonce), NonceSize)
 	}
@@ -245,7 +252,8 @@ func Binding(nonce, results []byte) []byte {
 }
 
 // KeyDigest is the SHA-256 of a run's key, in lower-case hex: what the
-// command carries. The key itself travels only in KeyHeader.
+// command carries. The key itself travels only in a run's body
+// (Request.Key).
 func KeyDigest(key string) string {
 	sum := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:])

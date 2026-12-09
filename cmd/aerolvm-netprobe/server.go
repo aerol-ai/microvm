@@ -53,7 +53,7 @@ func (s *server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ready": true, "version": version.Version, "ran": s.ran.Load()})
 }
 
-// keyOK compares the header's digest with the command's in constant time.
+// keyOK compares the key's digest with the command's in constant time.
 // The digest is in the measured command, which the host sees; the key is
 // verify's secret against callers of the port's public URL, not against
 // the host, which carries the request anyway.
@@ -66,17 +66,17 @@ func (s *server) keyOK(key string) bool {
 
 // handleRun checks the key and the request before it takes the run, so a
 // caller without the key, or a request the probe would not run, never
-// spends it.
+// spends it. The body is read first (bounded): the key is in it.
 func (s *server) handleRun(w http.ResponseWriter, r *http.Request) {
-	if !s.keyOK(r.Header.Get(netprobe.KeyHeader)) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "this probe's runs need its key in " + netprobe.KeyHeader})
-		return
-	}
 	var req netprobe.Request
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, netprobe.MaxRequestBytes))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body: " + err.Error()})
+		return
+	}
+	if !s.keyOK(req.Key) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "this probe's runs need its key (the request's key field)"})
 		return
 	}
 	if err := req.Validate(); err != nil {

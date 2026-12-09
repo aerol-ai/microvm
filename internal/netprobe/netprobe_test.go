@@ -12,6 +12,7 @@ import (
 
 func goodRequest() Request {
 	return Request{
+		Key:     "k",
 		Nonce:   bytes.Repeat([]byte{7}, NonceSize),
 		Targets: []Target{{Addr: "10.0.0.5", Port: 8080, Proto: ProtoTCP}, {Addr: GatewayPlaceholder, Port: 2220, Proto: ProtoTCP}, {Addr: "10.0.0.9", Port: 53, Proto: ProtoUDP}},
 		Control: Control{Host: "sts.eu-west-1.amazonaws.com", Port: 443},
@@ -29,6 +30,8 @@ func TestRequestValidate(t *testing.T) {
 		want string // "" = valid
 	}{
 		{"valid", func(*Request) {}, ""},
+		{"no key", func(r *Request) { r.Key = "" }, "the key is 0 bytes"},
+		{"a key too long", func(r *Request) { r.Key = strings.Repeat("k", MaxKeyBytes+1) }, "the key is 257 bytes"},
 		{"short nonce", func(r *Request) { r.Nonce = r.Nonce[:16] }, "the nonce is 16 bytes"},
 		{"no nonce", func(r *Request) { r.Nonce = nil }, "the nonce is 0 bytes"},
 		{"no targets", func(r *Request) { r.Targets = nil }, "0 targets"},
