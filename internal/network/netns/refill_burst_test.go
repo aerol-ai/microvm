@@ -125,18 +125,21 @@ func BenchmarkRefillUnderBurst(b *testing.B) {
 }
 
 // TestBurstIsServedFromTheWarmQueue: 20 creates against a 1 ms build and
-// no tick at all, in bursts of burstDepth creates at once. Each burst fits
-// the queue, so every create in it must get a warm slot. Before each burst
-// the test waits for the queue to be full again, and with no tick only
-// refill on claim fills it. Main served the first burst and then never
-// refilled, so its other 16 creates built their namespace inline.
+// no tick at all, in bursts of burstDepth creates at once. Before each
+// burst the test waits for the queue to be full again, and that wait is
+// what checks the refill: with no tick only refill on claim fills the
+// queue, and without it the test fails at the second wait ("warm queue
+// holds 0 slots, want 4"). The miss check after each burst checks only
+// ClaimPooled under burstDepth creates at once: a burst that fits the
+// queue must all be served warm. Whether the refill keeps pace with
+// creates is TestStreamIsServedFromTheWarmQueue's check; each wait here
+// lets the refill take up to 2 s.
 //
 // The bursts wait for the queue, not the clock. This test used to fire the
 // creates 15 ms apart, each at its due time. A CPU-starved CI runner can
 // freeze the test process for tens of ms; after that the test fired every
 // create that had come due at once, more creates than warm slots, and the
-// extra ones built inline (6 of 20 on PR #1687). How fast the queue
-// refills under a steady stream is a question for BenchmarkRefillUnderBurst.
+// extra ones built inline (6 of 20 on PR #1687).
 func TestBurstIsServedFromTheWarmQueue(t *testing.T) {
 	ctx := context.Background()
 	p := testPool(t, 64)
@@ -165,9 +168,64 @@ func TestBurstIsServedFromTheWarmQueue(t *testing.T) {
 			}()
 		}
 		wg.Wait()
+		// Each create had a warm slot waiting, whatever the refiller did
+		// meanwhile: a miss here is ClaimPooled failing a create, not a
+		// slow refill (the wait above checks that).
 		if n := missed.Load(); n > 0 {
 			t.Fatalf("burst %d: %d of %d creates built their namespace inline; a burst the queue has room for must all be served warm", b, n, burstDepth)
 		}
+	}
+}
+
+// The stream's pace: one create every 15 ms against a 1 ms build, the pace
+// of the clock-paced test this file used to have. streamMaxMisses is the
+// room a CPU-starved runner needs: there a rebuild can take longer than a
+// gap now and then.
+const (
+	streamGap       = 15 * time.Millisecond
+	streamMaxMisses = 2
+)
+
+// TestStreamIsServedFromTheWarmQueue is the pace check of refill on claim
+// (plan item L5, PR #1014): a stream of 20 creates, five times the queue,
+// one every streamGap, with no tick at all. The queue serves it warm only
+// if each create's wake gets a slot rebuilt before the next few creates
+// empty the queue. A refiller that takes 30 ms more per slot (7 of 20
+// built inline), or waits 250 ms before it answers a wake (12 of 20),
+// fails here; TestBurstIsServedFromTheWarmQueue's 2 s wait lets both pass.
+//
+// The stream is paced by completion: one create at a time, each sent one
+// gap after the last one returned, never at a due time on the clock. A
+// frozen test process then only delays the stream; it never fires a
+// backlog of creates at once, which made the clock-paced test flaky. With
+// one create in flight, the refiller's writes never queue behind other
+// creates for the store's one writer either.
+func TestStreamIsServedFromTheWarmQueue(t *testing.T) {
+	ctx := context.Background()
+	p := testPool(t, 64)
+	host := delayHost{FakeHost: NewFakeHost(), delay: time.Millisecond}
+	startRefiller(t, p, host, burstDepth)
+	waitPooled(t, p, burstDepth)
+	h := NewRuntimeHandoff(p, host)
+	misses := 0
+	for i := 0; i < burstClaims; i++ {
+		if i > 0 {
+			time.Sleep(streamGap)
+		}
+		path, _, err := h.Provision(ctx, fmt.Sprintf("stream-%02d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(filepath.Base(path), slotNamePrefix) {
+			misses++
+		}
+	}
+	if misses > 0 {
+		t.Logf("%d of %d creates built their namespace inline", misses, burstClaims)
+	}
+	if misses > streamMaxMisses {
+		t.Fatalf("%d of %d creates built their namespace inline; want at most %d (the refill does not keep pace with one create every %v)",
+			misses, burstClaims, streamMaxMisses, streamGap)
 	}
 }
 
