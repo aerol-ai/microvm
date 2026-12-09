@@ -48,6 +48,14 @@ x() {
   fi
   "$@"
 }
+# cluster_up <name> <flags...>: cluster.sh up, through x. A dry run also
+# says what up does when terraform apply meets a network error that may
+# not come again (cluster.sh tf_apply; TestKitsSayTheApplyRetry keeps the
+# two in step).
+cluster_up() {
+  [[ "$dry" != 1 ]] || echo "dry-run: (cluster.sh up runs terraform apply once more, ${CLUSTER_APPLY_RETRY_WAIT:-30}s later, if an AWS request got no answer for a network error: no such host, i/o timeout, connection reset, TLS handshake timeout)" >&2
+  x "$K8S/cluster.sh" up "$@"
+}
 k() { x kubectl --kubeconfig "$sd/kubeconfig" "$@"; }
 hm() { x "$HELM" --kubeconfig "$sd/kubeconfig" "$@"; }
 kr() { [[ "$dry" == 1 ]] && return 0; kubectl --kubeconfig "$sd/kubeconfig" "$@"; }

@@ -1082,21 +1082,25 @@ canary_put() {
 # left every record after the 20,000th unread, and the check graded on
 # that); AUDIT_MAX_PAGES (10,000 pages, ten million records) is only a
 # backstop against a server that names a new cursor on every page, so a
-# live run cannot hang there with its cluster up. A page
-# holds 100 by default, oldest first, so a later node's records (a moved
-# sandbox's) may be on any page. The coverage is the first page's.
+# live run cannot hang there with its cluster up; AUDIT_MAX_SECONDS (900)
+# bounds the same read in time, as 10,000 pages take about 15 minutes. A
+# page holds 100 by default, oldest first, so a later node's records (a
+# moved sandbox's) may be on any page. The coverage is the first page's.
+# A record that comes back twice (the same record under a new cursor)
+# counts once: the records are kept unique.
 #
 # complete is false, with why, when a page did not come back whole: an
 # answer other than 200, a body with no list of records, a next cursor
-# already read (a server that would loop), or AUDIT_MAX_PAGES pages read
-# with the log not yet ended. The read stops there, so the
+# already read (a server that would loop), or AUDIT_MAX_PAGES pages read,
+# or AUDIT_MAX_SECONDS gone, with the log not yet ended. The read stops there, so the
 # records after it were not read, and a check can neither say a record is
 # missing nor grade on a part of the log (audit_incomplete). Before, a
 # failed page ended the read as if it were the last, and a check could
 # FAIL on records it never read.
 AUDIT_MAX_PAGES=10000
+AUDIT_MAX_SECONDS=900
 audit_read() {
-  local cur="" out code body err n=0 pages why=""
+  local cur="" out code body err n=0 pages why="" start=$SECONDS
   local -A seen=()
   pages="$(mktemp "$sd/.audit.XXXXXX")"
   while :; do
@@ -1125,8 +1129,12 @@ audit_read() {
       why="read $n pages and the log had not ended"
       break
     fi
+    if (( SECONDS - start >= AUDIT_MAX_SECONDS )); then
+      why="read $n pages in $(( SECONDS - start ))s and the log had not ended"
+      break
+    fi
   done
-  jq -sc --arg why "$why" '{events: [.[].events[]?], coverage: (.[0].coverage // {}), complete: ($why == ""), why: $why}' "$pages" 2>/dev/null ||
+  jq -sc --arg why "$why" '{events: ([.[].events[]?] | unique), coverage: (.[0].coverage // {}), complete: ($why == ""), why: $why}' "$pages" 2>/dev/null ||
     jq -nc --arg why "${why:-the pages could not be read back}" '{events: [], coverage: {}, complete: false, why: $why}'
   rm -f "$pages"
 }

@@ -56,7 +56,10 @@ type snapshotMover interface {
 }
 
 const (
-	moveBundleVersion = 1
+	// moveBundleVersion 2 adds the audit section after the row
+	// (audit_move_carry.go). Both ends of a move run one build
+	// (snapshotTargetFits), and an older target refuses the bundle.
+	moveBundleVersion = 2
 	// statusReasonMovedIn is an imported row's reason until its start.
 	statusReasonMovedIn = "moved"
 	// maxMoveRow bounds the row at the head of a bundle.
@@ -335,6 +338,14 @@ func (s *Service) ExportMove(ctx context.Context, id, peer string, w io.Writer) 
 	if err != nil {
 		return fmt.Errorf("export %s: %w", id, err)
 	}
+	// After the stop, so the sandbox writes no more evidence here; once per
+	// release, as the bundle goes out once (audit_move_carry.go).
+	var audit moveAudit
+	if s.moveCarriesAudit(sb) {
+		if audit, err = s.handOffAudit(ctx, sb, inc, target); err != nil {
+			return fmt.Errorf("export %s: hand off its audit records: %w", id, err)
+		}
+	}
 	sw, err := secrets.NewSealWriter(w, s.cipher, cluster.MoveBundleAAD(id, inc, target))
 	if err != nil {
 		return err
@@ -344,6 +355,9 @@ func (s *Service) ExportMove(ctx context.Context, id, peer string, w io.Writer) 
 		CreateRequestDigest: sb.CreateRequestDigest, AuditIncarnationID: sb.AuditIncarnationID,
 		TokensNotBefore: sb.TokensNotBefore, OwnerRef: sb.OwnerRef,
 	}); err != nil {
+		return err
+	}
+	if err := writeMoveAudit(sw, audit); err != nil {
 		return err
 	}
 	if err := mover.ExportSandboxSnapshot(ctx, id, sw); err != nil {
@@ -482,6 +496,10 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 	if row.Version != moveBundleVersion || row.Sandbox.ID != id {
 		return fmt.Errorf("import %s: the bundle is not this sandbox's", id)
 	}
+	audit, err := readMoveAudit(or)
+	if err != nil {
+		return fmt.Errorf("import %s: audit records: %w", id, err)
+	}
 	if mover, err = s.snapshotMoverFor(&row.Sandbox); err != nil {
 		return fmt.Errorf("import %s: %w", id, err)
 	}
@@ -500,6 +518,18 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 	// The last chunk proves the stream whole.
 	if _, err := io.Copy(io.Discard, or); err != nil {
 		return fmt.Errorf("import %s: %w", id, err)
+	}
+	// Only now, from a stream proven whole: durable before this answers, so
+	// the leader's swap comes after it. A refusal or a failed write fails
+	// the import, and the move is tried again. A failure after this leaves
+	// the copy in the chain, which is append-only; no read asks a node that
+	// does not hold the sandbox.
+	owner := strings.TrimSpace(p.OwnerRef)
+	if owner == "" {
+		owner = strings.TrimSpace(row.OwnerRef)
+	}
+	if err := s.importMoveAudit(id, strings.TrimSpace(p.IncarnationID), owner, source, audit); err != nil {
+		return fmt.Errorf("import %s: audit records: %w", id, err)
 	}
 	if s.isCheckpointMovable(&row.Sandbox) {
 		// Rebuilt after the swap (startCheckpointMoved): no sandbox row
@@ -769,28 +799,30 @@ const movedPortsFailed = "cluster: re-expose after a move failed; the leader tri
 // the leader's recreate inputs (startCheckpointMoved).
 //
 // It reads the placement here, after the start, and checks it again as the
-// start did (movedStartAllowed). From the swap on this node owns the
-// sandbox, so the v1 routes send a user's expose and unexpose here, and an
-// unexpose during the start removed its port from the leader's placement
-// (replicateRemoveExposedPort): a copy read before the start would expose
-// it again. An unexpose that lands between this read and its port's expose
-// below can still come back; that window is the replay's own few
-// milliseconds, not the start's.
+// start did (movedStartAllowed): that read gives the ports to replay. From
+// the swap on this node owns the sandbox, so the v1 routes send a user's
+// expose and unexpose here, and UnexposePort removes the port from the
+// leader's placement under the port's lock. So each port is then looked up
+// again under that lock, and exposed in the same locked step
+// (replayExposedPorts with a portRecord): an unexpose at any point of the
+// replay lands before the look, and the port is skipped, or after the
+// expose, and it removes the port again. One leader read per port, on a
+// move only.
 //
 // Outside the lifecycle lock, as the gVisor rebuild does: each port goes
-// through exposePort, which writes its row and its route and pushes the
-// allow list, with the source's host port as a TCP port's only choice
+// through exposePortLocked, which writes its row and its route and pushes
+// the allow list, with the source's host port as a TCP port's only choice
 // (allocateHostPort: a taken one is ErrPreferredHostPortUnavailable, never
-// another port, and the placement keeps its entry), and the visibility the placement records (a
-// token-gated port stays gated). No port probe: the sandbox's programs may
-// not be listening yet, and a Nitro guest boots fresh. Rollback rule: none
-// is needed. Each exposure is its own unit with exposePort's own rollback
-// (a port whose route fails leaves no row), and the sandbox is already
-// started here, as the move decided. A port that fails makes this start
-// return the error, so the leader tries the start again; the sandbox is
-// running then, its start is a no-op, and exposePort returns the ports
-// already exposed as they are, so a retry adds only the ones still
-// missing. No ports, nothing to do.
+// another port, and the placement keeps its entry), and the visibility the
+// placement records (a token-gated port stays gated). No port probe: the
+// sandbox's programs may not be listening yet, and a Nitro guest boots
+// fresh. Rollback rule: none is needed. Each exposure is its own unit with
+// exposePort's own rollback (a port whose route fails leaves no row), and
+// the sandbox is already started here, as the move decided. A port that
+// fails makes this start return the error, so the leader tries the start
+// again; the sandbox is running then, its start is a no-op, and exposePort
+// returns the ports already exposed as they are, so a retry adds only the
+// ones still missing. No ports, nothing to do.
 func (s *Service) replayMovedPorts(ctx context.Context, id, lifetime, local string) error {
 	p, err := s.movedStartAllowed(ctx, id, lifetime, local)
 	if err != nil {
@@ -800,7 +832,15 @@ func (s *Service) replayMovedPorts(ctx context.Context, id, lifetime, local stri
 	if len(ports) == 0 {
 		return nil
 	}
-	if err := s.replayExposedPorts(WithoutPortProbe(ctx), id, ports, movedPortsFailed); err != nil {
+	current := func(ctx context.Context, port int) (cluster.ExposedPortRoute, bool, error) {
+		p, err := s.movedStartAllowed(ctx, id, lifetime, local)
+		if err != nil {
+			return cluster.ExposedPortRoute{}, false, err
+		}
+		route, ok := cluster.ExposedPortRoutesForPlacement(p)[port]
+		return route, ok, nil
+	}
+	if err := s.replayExposedPorts(WithoutPortProbe(ctx), id, ports, movedPortsFailed, current); err != nil {
 		return fmt.Errorf("start %s: its exposed ports: %w", id, err)
 	}
 	return nil
@@ -823,7 +863,7 @@ var errMoveStartUnsettled = errors.New("the placement could not be confirmed for
 // start now, or nil: this node must own id's placement in the leader's
 // view, not reserved or being deleted, with the import's lifetime, and the
 // lifetime the leader named, if it named one. The caller holds id's
-// lifecycle lock, except replayMovedPorts' second look after the start.
+// lifecycle lock, except replayMovedPorts' looks after the start.
 // Every refusal wraps errMoveStartUnsettled.
 func (s *Service) movedStartAllowed(ctx context.Context, id, expected, local string) (cluster.Placement, error) {
 	p, err := s.movedStartRefusal(ctx, id, expected, local)
