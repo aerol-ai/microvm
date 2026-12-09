@@ -259,11 +259,13 @@ type Service struct {
 	// (markWitnessShip).
 	witnessLatchMu sync.Mutex
 	witnessTripped chan struct{}
-	// moveAuditPinsWaiting counts the handoff pins waiting for the ship lock,
-	// and witnessShipLastHold is how long the last holder kept it (ns): a
-	// pin gives up at once when the ones ahead would take past its wait.
+	// moveAuditPinsWaiting counts the handoff pins waiting for the ship lock
+	// or holding it, and moveAuditPinHold is the running average of how long
+	// a pin holds it (ns; only pins feed it, under the ship lock): a pin
+	// gives up at once when the ones ahead would take well past its wait
+	// (moveAuditPinQueueTooLong).
 	moveAuditPinsWaiting atomic.Int64
-	witnessShipLastHold  atomic.Int64
+	moveAuditPinHold     atomic.Int64
 	// carriedFrom remembers what AuditCarriedFrom read, per sandbox
 	// lifetime (audit_move_carry.go).
 	carriedFromMu        sync.Mutex

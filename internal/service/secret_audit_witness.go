@@ -195,8 +195,11 @@ func (s *Service) shipSecretAuditHeadNow(ctx context.Context) error {
 	if s == nil || s.secretAuditFile == nil {
 		return nil
 	}
+	// A regular ship's hold is not a pin's (it has 10 s for its read and
+	// 10 s for its write, a pin 2.5 s in all), so it does not feed the
+	// estimate pins give up by (releasePinLock).
 	s.auditWitnessShipMu.Lock()
-	defer s.releaseWitnessShipLock(time.Now())
+	defer s.auditWitnessShipMu.Unlock()
 	w := s.witness()
 	if w == nil || !(controlplane.Provider{Witness: w}).HasExternalWitness() {
 		return nil
@@ -246,7 +249,8 @@ const moveAuditPinBudget = 2500 * time.Millisecond
 //     whole move has 60 s (internal/cluster snapshot_move.go), the
 //     checkpoint included.
 //
-// Vars only so a test can shorten them.
+// Vars only so a test can shorten them; TestMoveAuditPinWaitsFitTheirMoves
+// holds the real values to those two bounds.
 var (
 	moveAuditPinLockWait           = 30 * time.Second
 	moveAuditCheckpointPinLockWait = 10 * time.Second
@@ -268,7 +272,7 @@ var (
 	// errMoveAuditPinBusy: other ships held the lock for the whole wait.
 	errMoveAuditPinBusy = errors.New("secret audit witness: other ships hold the lock past the pin's wait; the handoff is not pinned")
 	// errMoveAuditPinQueued is errMoveAuditPinBusy decided at once: the pins
-	// ahead would hold the lock past the wait.
+	// ahead would hold the lock well past the wait (moveAuditPinQueueTooLong).
 	errMoveAuditPinQueued = fmt.Errorf("%w (the pins ahead would take longer than the wait)", errMoveAuditPinBusy)
 )
 
@@ -285,9 +289,10 @@ var (
 // shipErr, when there is no witness (shipErr nil), its boot gate has not
 // passed, its last ship failed (checked again once the lock is held, and a
 // pin waiting for the lock wakes when that happens), the pins ahead of it
-// would take longer than its wait, other ships held the lock past it, or
-// this ship failed. A record that is not pinned is written after the lock
-// is let go. err is the write's.
+// would take well past its wait, by the average time a pin holds the lock
+// (moveAuditPinQueueTooLong), other ships held the lock past it, or this
+// ship failed. A record that is not pinned is written after the lock is
+// let go. err is the write's.
 func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAuditEvent, note *controlplane.AuditHandoffNote, lockWait time.Duration) (pinnedAuditRecord, error) {
 	if s == nil || s.secretAuditFile == nil {
 		return pinnedAuditRecord{}, errors.New("this node has no audit log")
@@ -295,7 +300,19 @@ func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAu
 	if lockWait <= 0 {
 		lockWait = moveAuditPinLockWait
 	}
+	// queued: this pin counts in moveAuditPinsWaiting. It leaves the count
+	// before an unpinned write, so a pin that gave up is not one later
+	// pins wait behind.
+	queued := false
+	leaveQueue := func() {
+		if queued {
+			queued = false
+			s.moveAuditPinsWaiting.Add(-1)
+		}
+	}
+	defer leaveQueue()
 	unpinned := func(why error) (pinnedAuditRecord, error) {
+		leaveQueue()
 		out, err := s.secretAuditFile.EmitDurableBatch([]SecretAuditEvent{ev})
 		if err != nil {
 			return pinnedAuditRecord{}, err
@@ -311,11 +328,11 @@ func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAu
 	case s.witnessShipFailing.Load():
 		return unpinned(errMoveAuditPinSkipped)
 	}
-	// Give up at once when the pins ahead would hold the lock past the
+	// Give up at once when the pins ahead would hold the lock well past the
 	// wait: on a degraded witness the late ones would only wait it out.
 	ahead := s.moveAuditPinsWaiting.Add(1) - 1
-	defer s.moveAuditPinsWaiting.Add(-1)
-	if hold := time.Duration(s.witnessShipLastHold.Load()); ahead > 0 && hold > 0 && time.Duration(ahead)*hold > lockWait {
+	queued = true
+	if moveAuditPinQueueTooLong(ahead, time.Duration(s.moveAuditPinHold.Load()), lockWait) {
 		return unpinned(errMoveAuditPinQueued)
 	}
 	wait, cancelWait := context.WithTimeout(ctx, lockWait)
@@ -335,7 +352,7 @@ func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAu
 		return unpinned(errMoveAuditPinSkipped)
 	}
 	held := time.Now()
-	defer s.releaseWitnessShipLock(held)
+	defer s.releasePinLock(held)
 	out, err := s.secretAuditFile.EmitDurableBatch([]SecretAuditEvent{ev})
 	if err != nil {
 		return pinnedAuditRecord{}, err
@@ -360,11 +377,35 @@ func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAu
 	return got, nil
 }
 
-// releaseWitnessShipLock lets go of the ship lock taken at held, and keeps
-// how long it was held: the estimate a pin uses to give up at once.
-func (s *Service) releaseWitnessShipLock(held time.Time) {
-	s.witnessShipLastHold.Store(int64(time.Since(held)))
+// releasePinLock lets go of the ship lock a pin took at held, and folds how
+// long it held it into moveAuditPinHold. Only pins feed the estimate, under
+// the ship lock, as is a latch clear's reset: its updates never race.
+func (s *Service) releasePinLock(held time.Time) {
+	s.moveAuditPinHold.Store(int64(smoothPinHold(time.Duration(s.moveAuditPinHold.Load()), time.Since(held))))
 	s.auditWitnessShipMu.Unlock()
+}
+
+// smoothPinHold folds one pin's hold into the running average est (0: none
+// yet). A pin's ship is cut at moveAuditPinBudget, so a longer hold is a
+// stalled fsync, not the witness, and counts as the budget. One slow pin
+// moves the average a quarter of the way, so it alone cannot make the next
+// burst give up.
+func smoothPinHold(est, hold time.Duration) time.Duration {
+	hold = min(hold, moveAuditPinBudget)
+	if est <= 0 {
+		return hold
+	}
+	return est + (hold-est)/4
+}
+
+// moveAuditPinQueueTooLong reports whether a pin with ahead pins before it,
+// each holding the ship lock about hold, should give up at once rather
+// than wait lockWait. It gives up only when they would take a quarter more
+// than the wait: hold is an average, the pin holding the lock is counted
+// whole, and a pin that would just make it should wait, not go unpinned.
+// Nothing known yet (hold 0) never gives up.
+func moveAuditPinQueueTooLong(ahead int64, hold, lockWait time.Duration) bool {
+	return ahead > 0 && hold > 0 && time.Duration(ahead)*hold > lockWait+lockWait/4
 }
 
 // pinnedAuditRecord is appendPinnedSecretAuditRecord's answer.
@@ -417,7 +458,11 @@ func lockWithin(ctx context.Context, mu *sync.Mutex, wake <-chan struct{}) (lock
 // markWitnessShip records whether the last ship to the witness worked: the
 // gauge operators alert on, and the latch a handoff's pin checks first.
 // Tripping the latch closes the channel pins waiting for the lock watch
-// (witnessTrippedChan), so they skip at once; clearing it starts a new one.
+// (witnessTrippedChan), so they skip at once; clearing it starts a new one,
+// since a closed channel cannot be closed again on the next trip. Clearing
+// it also forgets moveAuditPinHold: the holds it averaged were taken on a
+// witness that then failed, and the one that works now may answer at once.
+// Callers hold the ship lock.
 func (s *Service) markWitnessShip(ok bool) {
 	if ok {
 		secretAuditWitnessHealthy.Set(1)
@@ -432,6 +477,7 @@ func (s *Service) markWitnessShip(ok bool) {
 		close(s.witnessTripped)
 	case ok && was:
 		s.witnessTripped = nil
+		s.moveAuditPinHold.Store(0)
 	}
 }
 
@@ -468,6 +514,17 @@ func (s *Service) shipWitnessHeadLocked(ctx context.Context, w controlplane.Witn
 	// offline audit (D23). If the witness is missing or behind, the same
 	// idempotent head is re-submitted below rather than repair being
 	// suppressed forever.
+	// fail marks the ship failed. It counts in
+	// aerolvm_secret_audit_witness_failures_total once per ship: a hung
+	// witness times out the read and then fails the write, one failure.
+	counted := false
+	fail := func() {
+		s.markWitnessShip(false)
+		if !counted {
+			counted = true
+			secretAuditWitnessFailures.Add(1)
+		}
+	}
 	checkCtx, cancel := context.WithTimeout(ctx, secretAuditWitnessReadTimeout)
 	remoteHead, remoteOK, verifyErr := w.LastWitnessedHead(checkCtx, nodeID)
 	readTimedOut := verifyErr != nil && errors.Is(checkCtx.Err(), context.DeadlineExceeded)
@@ -483,8 +540,7 @@ func (s *Service) shipWitnessHeadLocked(ctx context.Context, w controlplane.Witn
 		// the latch now, so handoff pins waiting for the lock skip at once
 		// instead of waiting out both; the ship below still tries, and one
 		// that lands clears it.
-		s.markWitnessShip(false)
-		secretAuditWitnessFailures.Add(1)
+		fail()
 		if s.logger != nil {
 			s.logger.Warn("secret audit witness did not answer a read; handoff pins skip it until a ship works", "timeout", secretAuditWitnessReadTimeout)
 		}
@@ -530,8 +586,7 @@ func (s *Service) shipWitnessHeadLocked(ctx context.Context, w controlplane.Witn
 		if ctx.Err() != nil {
 			return controlplane.WitnessReceipt{}, err
 		}
-		s.markWitnessShip(false)
-		secretAuditWitnessFailures.Add(1)
+		fail()
 		if s.logger != nil {
 			s.logger.Warn("secret audit witness ship failed", "err", err)
 		}
@@ -549,8 +604,7 @@ func (s *Service) shipWitnessHeadLocked(ctx context.Context, w controlplane.Witn
 		rec.RecordedAt = rec.ShippedAt
 	}
 	if err := persistWitnessReceipt(s.secretAuditWitnessPath(), s.secretAuditWitnessTipPath(), rec); err != nil {
-		s.markWitnessShip(false)
-		secretAuditWitnessFailures.Add(1)
+		fail()
 		return controlplane.WitnessReceipt{}, err
 	}
 	s.markWitnessShip(true)
