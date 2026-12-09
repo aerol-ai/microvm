@@ -455,50 +455,103 @@ result INFO api "$(tr '\n' '|' < "$sd/api.log")"`)
 	}
 }
 
-// The audit read stops at 20 pages. When the 20th still names a next page,
-// a NOTE says records were left unread, and a check that found too few is
-// NOT-PROVEN, not FAIL: what it needs may be in the rest. One that found
-// enough passes, and a short read that reached the end fails. A move with
-// no target worker fails at the cap too: no unread record can be from a
-// worker that is not there.
-func TestM2EKSAuditReadStopsAtItsCap(t *testing.T) {
-	got, out := m2eProof(t, `say() { echo "SAY $*" >> "$sd/results"; }
-next=yes
+// m2eAuditPages is a stand-in audit API of PAGES pages, one record of each
+// kind from w1 a page; the last page also holds the target's (w2). Page k
+// names "p<k>" as its next cursor (with LOOP, every page after the first
+// names p1 again). Page FAILAT answers FAILCODE with FAILBODY instead.
+// Every call goes to api.log; reads <what> counts them and starts again.
+const m2eAuditPages = `say() { echo "SAY $*" >> "$sd/results"; }
 api() {
   echo "API $2" >> "$sd/api.log"
-  local n; n="$(wc -l < "$sd/api.log" | tr -d " ")"
+  local k=1 c a r ev next
+  c="${2##*cursor=}"
+  [[ "$c" == "$2" ]] || k=$(( ${c#p} + 1 ))
+  if [[ "$k" == "${FAILAT:-0}" ]]; then echo "$FAILCODE"; echo "$FAILBODY"; return 0; fi
+  a='{"kind":"guest_attestation","reason":"verified","result":"success","node_id":"w1"}'
+  r='{"kind":"identity.token_issued","reason":"release=attested","result":"success","node_id":"w1"}'
+  ev="$a,$r"
+  (( k < PAGES )) || ev+=",${a/w1/w2},${r/w1/w2}"
+  next="p$k"
+  [[ -z "${LOOP:-}" || $k -lt 2 ]] || next=p1
   echo 200
-  echo "{\"events\":[{\"kind\":\"guest_attestation\",\"reason\":\"verified\",\"result\":\"success\",\"node_id\":\"w1\"},{\"kind\":\"identity.token_issued\",\"reason\":\"release=attested\",\"result\":\"success\",\"node_id\":\"w1\"}]${next:+,\"next_cursor\":\"p$n\"}}"
+  if (( k == 1 && k < PAGES )); then echo "{\"events\":[$ev],\"coverage\":{\"answered\":[\"w1\",\"w2\"]},\"next_cursor\":\"$next\"}"
+  elif (( k < PAGES )); then echo "{\"events\":[$ev],\"next_cursor\":\"$next\"}"
+  else echo "{\"events\":[$ev]}"; fi
 }
-reads() { result INFO "reads-$1" "$(wc -l < "$sd/api.log" | tr -d " ")"; : > "$sd/api.log"; }
-audited conf-short sb-e 25; reads short
-audited conf-enough sb-e 1; reads enough
-audited_on conf-move-release sb-e w2; reads on
-audited_on conf-move-none sb-e ""; reads none
-next=
-audited conf-end sb-e 25; reads end`)
+reads() { result INFO "reads-$1" "$(wc -l < "$sd/api.log" | tr -d " ")"; tail -1 "$sd/api.log" | sed 's/^/LAST /' >> "$sd/results"; : > "$sd/api.log"; }
+`
+
+// The audit read has no page cap: it follows next_cursor to the last page,
+// as the SDKs do. A busy sandbox's log of 25 pages (25,000 records at 1000
+// a page) is read whole, so the target's records on the last page count.
+// The read stopped at 20 pages before this; a read of page 1 only finds
+// one record of each.
+func TestM2EKSAuditReadsPastTwentyPages(t *testing.T) {
+	got, out := m2eProof(t, m2eAuditPages+`PAGES=25
+audited conf-all sb-e 26; reads all
+audited_on conf-move-release sb-e w2; reads on`)
 	for _, w := range []string{
-		"SAY NOTE: conf-move-none: the audit read stopped at 20 pages of 1000 records; later records were not read",
-		"FAIL conf-move-none sb-e has no target worker (the placement named no owner after the move), so no record can be from one; the read's coverage {}",
-		"INFO reads-none 20",
-		"SAY NOTE: conf-short: the audit read stopped at 20 pages of 1000 records; later records were not read",
-		"NOT-PROVEN conf-short sb-e: 20 verified attestations, 20 tokens released after one (want at least 25 of each); the audit read stopped at 20 pages of 1000 records, and the rest were not read",
-		"INFO reads-short 20",
-		"PASS conf-enough sb-e: 20 verified attestations, 20 tokens released after one (want at least 1 of each)",
-		"NOT-PROVEN conf-move-release sb-e on the target w2: 0 verified attestations, 0 tokens released after one there",
-		"INFO reads-on 20",
-		"FAIL conf-end sb-e: 1 verified attestations, 1 tokens released after one (want at least 25 of each)",
-		"INFO reads-end 1",
+		"PASS conf-all sb-e: 26 verified attestations, 26 tokens released after one (want at least 26 of each)",
+		"INFO reads-all 25",
+		"LAST API /v1/sandboxes/sb-e/audit?limit=1000&cursor=p24",
+		`PASS conf-move-release sb-e on the target w2: 1 verified attestations, 1 tokens released after one there (want at least 1 of each; the read's coverage {"answered":["w1","w2"]})`,
+		"INFO reads-on 25",
 	} {
 		if !strings.Contains(got, w) {
 			t.Errorf("results lack %q:\n%s\n%s", w, got, out)
 		}
 	}
-	if strings.Contains(got, "NOTE: conf-end") || !strings.Contains(got, "NOTE: conf-enough") {
-		t.Errorf("a NOTE for a read that reached the end, or none for one that stopped at the cap:\n%s", got)
+	if strings.Contains(got, "NOTE") || strings.Contains(got, "NOT-PROVEN") {
+		t.Errorf("a whole read said it was cut short:\n%s", got)
 	}
-	if strings.Contains(got, "NOT-PROVEN conf-move-none") {
-		t.Errorf("a move with no target worker was not proven, not failed:\n%s", got)
+}
+
+// A page that does not come back whole cuts the read short there: an
+// answer other than 200 (no connection included), a body with no list of
+// records, or a next cursor already read. Then the check is NOT-PROVEN,
+// never PASS, even when the pages before it held enough: it grades the
+// whole log or none of it. A NOTE says why. A move with no target worker
+// still fails, as no record can be from it. A null list is an empty page,
+// and a whole read that finds too few still fails.
+func TestM2EKSAuditReadCutShortIsNotProven(t *testing.T) {
+	for _, tc := range []struct {
+		name, vars, check string
+		want              []string
+	}{
+		{"a page answers 503 part way", `PAGES=5 FAILAT=3 FAILCODE=503 FAILBODY='{"error":"audit index incomplete:\n node w1 is still building it"}'`, "audited conf-x sb-e 1",
+			[]string{"NOT-PROVEN conf-x sb-e: 2 verified attestations, 2 tokens released after one (want at least 1 of each); the audit read was cut short (page 3 answered 503: audit index incomplete: node w1 is still building it), and the records after it were not read",
+				"SAY NOTE: conf-x: the audit read was cut short (page 3 answered 503: audit index incomplete: node w1 is still building it); the records after it were not read", "INFO reads-x 3"}},
+		{"no connection", `PAGES=5 FAILAT=1 FAILCODE=000 FAILBODY='{"error":"no port-forward"}'`, "audited_on conf-move-release sb-e w2",
+			[]string{"NOT-PROVEN conf-move-release sb-e on the target w2: 0 verified attestations, 0 tokens released after one there (want at least 1 of each; the read's coverage {}); the audit read was cut short (page 1 answered 000: no port-forward)", "INFO reads-x 1"}},
+		{"a page that is not JSON", `PAGES=5 FAILAT=2 FAILCODE=200 FAILBODY='<html>bad gateway</html>'`, "audited conf-x sb-e 1",
+			[]string{"NOT-PROVEN conf-x sb-e: 1 verified attestations, 1 tokens released after one (want at least 1 of each); the audit read was cut short (page 2 answered 200 with no list of records)", "INFO reads-x 2"}},
+		{"a page whose records are no list", `PAGES=5 FAILAT=2 FAILCODE=200 FAILBODY='{"events":"x"}'`, "audited conf-x sb-e 1",
+			[]string{"(page 2 answered 200 with no list of records)", "INFO reads-x 2"}},
+		{"an error page with no error text", `PAGES=5 FAILAT=2 FAILCODE=502 FAILBODY='<html>bad gateway</html>'`, "audited conf-x sb-e 1",
+			[]string{"cut short (page 2 answered 502), and the records after it were not read"}},
+		{"a cursor that loops", `PAGES=50 LOOP=1`, "audited conf-x sb-e 1",
+			[]string{"NOT-PROVEN conf-x sb-e: 2 verified attestations, 2 tokens released after one (want at least 1 of each); the audit read was cut short (page 2 named a next cursor already read)", "INFO reads-x 2"}},
+		{"a move with no target fails, cut short or not", `PAGES=5 FAILAT=1 FAILCODE=503 FAILBODY='{"error":"busy"}'`, `audited_on conf-move-none sb-e ""`,
+			[]string{"FAIL conf-move-none sb-e has no target worker (the placement named no owner after the move), so no record can be from one"}},
+		{"a whole read that finds too few fails", `PAGES=2`, "audited conf-x sb-e 5",
+			[]string{"FAIL conf-x sb-e: 3 verified attestations, 3 tokens released after one (want at least 5 of each)", "INFO reads-x 2"}},
+		{"a null list is an empty page", `PAGES=5 FAILAT=1 FAILCODE=200 FAILBODY='{"events":null}'`, "audited conf-x sb-e 1",
+			[]string{"FAIL conf-x sb-e: 0 verified attestations, 0 tokens released after one (want at least 1 of each)", "INFO reads-x 1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, out := m2eProof(t, m2eAuditPages+tc.vars+"\n"+tc.check+"; reads x")
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("results lack %q:\n%s\n%s", w, got, out)
+				}
+			}
+			if strings.Contains(got, "PASS ") {
+				t.Errorf("a read cut short, or too short, passed:\n%s", got)
+			}
+			if whole := !strings.Contains(got, "NOT-PROVEN") && !strings.Contains(tc.name, "no target"); whole == strings.Contains(got, "SAY NOTE") {
+				t.Errorf("a NOTE for a whole read, or none for one cut short:\n%s", got)
+			}
+		})
 	}
 }
 
