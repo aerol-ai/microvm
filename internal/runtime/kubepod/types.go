@@ -26,6 +26,10 @@ type ObjectMeta struct {
 	Labels            map[string]string `json:"labels,omitempty"`
 	Annotations       map[string]string `json:"annotations,omitempty"`
 	DeletionTimestamp *time.Time        `json:"deletionTimestamp,omitempty"`
+	// CreationTimestamp is when the API server stored the pod: the start
+	// of the kube_* create stages (create_stages.go). Never set on a pod
+	// the driver sends.
+	CreationTimestamp *time.Time `json:"creationTimestamp,omitempty"`
 	// DeletionGracePeriodSeconds is the grace the delete gave: the API
 	// server sets DeletionTimestamp to the time the delete was asked for
 	// plus this.
@@ -222,6 +226,9 @@ type PodCondition struct {
 	Status  string `json:"status"`
 	Reason  string `json:"reason,omitempty"`
 	Message string `json:"message,omitempty"`
+	// LastTransitionTime is when Status last changed, in whole seconds
+	// (Kubernetes writes no finer time here).
+	LastTransitionTime *time.Time `json:"lastTransitionTime,omitempty"`
 }
 
 // ContainerStatus is one container's state as the kubelet reports it.
@@ -253,6 +260,7 @@ type StateTerminated struct {
 	ExitCode   int32      `json:"exitCode"`
 	Reason     string     `json:"reason,omitempty"`
 	Message    string     `json:"message,omitempty"`
+	StartedAt  *time.Time `json:"startedAt,omitempty"`
 	FinishedAt *time.Time `json:"finishedAt,omitempty"`
 }
 
