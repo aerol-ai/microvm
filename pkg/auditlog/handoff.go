@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -199,6 +200,11 @@ func ParseHandoff(ref string) (Handoff, error) {
 	t, err := parseCount("truncated", f["truncated"])
 	if err != nil {
 		return Handoff{}, err
+	}
+	// A source log never holds this many; the bound keeps the conversion
+	// exact on a 32-bit build.
+	if t > math.MaxInt32 {
+		return Handoff{}, fmt.Errorf("truncated=%d is not a count of records", t)
 	}
 	h.Truncated = int(t)
 	return h, nil

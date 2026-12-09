@@ -109,6 +109,7 @@ func TestHandoffRefsRoundTripAndRefusals(t *testing.T) {
 		"target=node-b records=1 digest=sha256:" + hex + " gaps=x truncated=0",
 		"target=node=b records=1 digest=sha256:" + hex + " gaps=0 truncated=0",
 		"target=node-b records=1 digest=sha256:" + hex + " gaps=0 truncated=x",
+		"target=node-b records=1 digest=sha256:" + hex + " gaps=0 truncated=2147483648",
 	} {
 		if _, err := ParseHandoff(bad); err == nil {
 			t.Errorf("ParseHandoff(%q) passed", bad)
