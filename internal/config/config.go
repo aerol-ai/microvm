@@ -1347,6 +1347,14 @@ type Config struct {
 	// their snapshot state; only the per-clone path is bypassed.
 	// SB_FIRECRACKER_OVERLAY_ENABLED.
 	FirecrackerOverlayEnabled bool
+	// FirecrackerCommandFromSnapshot lets a KVM create with a
+	// container_command take a template's warm-pool VM or its snapshot,
+	// which send the command over vsock after the claim, instead of booting
+	// the template's disks (about 1.5 s) to carry it on the kernel command
+	// line. Such a create then runs with the template's CPU and memory, as a
+	// create without a command does. Default false. The Nitro backend
+	// ignores it. SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT.
+	FirecrackerCommandFromSnapshot bool
 	// FirecrackerNestedVirt lets Firecracker guests see the CPU's
 	// virtualization extensions (Intel VMX, AMD SVM), so a sandbox can run
 	// a VM of its own. Default false: every VM this node boots gets a CPU
@@ -3055,6 +3063,7 @@ func load(keyTool bool) (Config, error) {
 		FirecrackerSnapshotVerifyMode:       strings.ToLower(getEnv("SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE", "once")),
 
 		FirecrackerOverlayEnabled:                getEnvBool("SB_FIRECRACKER_OVERLAY_ENABLED", true),
+		FirecrackerCommandFromSnapshot:           getEnvBool("SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT", false),
 		FirecrackerNestedVirt:                    getEnvBool("SB_FIRECRACKER_NESTED_VIRT", false),
 		FirecrackerBackend:                       offer.FirecrackerBackend,
 		FirecrackerNitroMode:                     strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_NITRO_MODE", FirecrackerNitroModeDirect))),

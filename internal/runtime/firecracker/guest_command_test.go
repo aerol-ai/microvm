@@ -389,8 +389,10 @@ func TestCreateNitroLeavesTheCommandAlone(t *testing.T) {
 // startGuestCommand with no command sends nothing.
 func TestStartGuestCommandWithoutCommandSendsNothing(t *testing.T) {
 	f, vsock, _, _ := envFixture(t)
-	if err := f.driver.startGuestCommand(context.Background(), "unused", 3, "sb", nil); err != nil {
-		t.Fatal(err)
+	for _, booted := range []bool{true, false} {
+		if err := f.driver.startGuestCommand(context.Background(), "unused", 3, "sb", nil, booted); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if ops := vsock.opList(); len(ops) != 0 {
 		t.Fatalf("ops %v, want none", ops)

@@ -20,9 +20,18 @@ package firecracker
 // program started at boot would run without it. Started then, it gets the
 // sandbox's env, as in a container.
 //
-// Only a cold boot can carry it: a template snapshot or a warm-pool VM
-// started its toolboxd long before this create. So a create with a command
-// skips both and cold-boots. A template with a snapshot is booted with the
+// Only a cold boot can carry it on the boot line: a template snapshot or a
+// warm-pool VM started its toolboxd long before this create. With
+// CommandFromSnapshot (SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT) on, such a VM
+// gets the command as start_command's data instead ({"argv":[...]}, the
+// same JSON under the same rules), after set_env and adopt as on a cold
+// boot, and its agent starts it the same way (cmd/toolboxd
+// held_command.go). Then a create with a command takes the warm pool or the
+// snapshot like any other, with the template's CPU and memory. An agent
+// built before the argv answers "no command": errGuestCommandPredates.
+//
+// With the setting off, the default, a create with a command skips both and
+// cold-boots. A template with a snapshot is booted with the
 // disks its snapshot VM had (templateBoot): the template's rootfs, shared
 // and read-only, and the sandbox's own copy of the template's overlay
 // image, which toolboxd-init puts under the root as its write layer
@@ -82,6 +91,12 @@ var (
 	errTemplateRootNotWritable = errors.New("the template's writable root did not come up on this boot, so the sandbox could write only to /tmp; its overlay image may be damaged: delete and create the template again")
 )
 
+// guestCommandData is start_command's data for a guest that did not boot
+// with the command (cmd/toolboxd startCommandData).
+type guestCommandData struct {
+	Argv []string `json:"argv"`
+}
+
 // encodeGuestCommand is the boot-line value for argv: base64url of its JSON.
 // "" for no command. It refuses, naming no argument, a command the guest
 // could not run or the boot line could not carry.
@@ -104,9 +119,15 @@ func withGuestCommand(bootArgs string, argv []string) (string, error) {
 }
 
 // runsGuestCommand reports a create whose command this driver runs: a KVM
-// one with a command. It is the create that must cold-boot.
+// one with a command.
 func (d *Driver) runsGuestCommand(req models.CreateSandboxRequest) bool {
 	return !d.nitro() && len(req.ContainerCommand) > 0
+}
+
+// bootsForCommand reports a create that must cold-boot to carry its command:
+// one this driver runs, with CommandFromSnapshot off.
+func (d *Driver) bootsForCommand(req models.CreateSandboxRequest) bool {
+	return d.runsGuestCommand(req) && !d.cfg.CommandFromSnapshot
 }
 
 // templateBoot is how a cold boot lays out a template's disks when the
@@ -133,13 +154,15 @@ func (b templateBoot) bootArgs(line string) string {
 	return line
 }
 
-// startGuestCommand has the agent behind socketPath/guestCID start the
-// command it was booted with. Nothing is sent without a command. The agent
-// starts it at most once, so a re-send after a lost ack converges. A
+// startGuestCommand has the agent behind socketPath/guestCID start argv.
+// booted says the guest was booted with it on its boot line, so the op
+// carries no data, byte for byte as before; otherwise (a snapshot clone, a
+// warm VM) the op carries argv. Nothing is sent without a command. The
+// agent starts it at most once, so a re-send after a lost ack converges. A
 // command that cannot start (a missing program) is still acked: the
 // sandbox runs on, and its main program reads as exited with 127, as on
 // Docker.
-func (d *Driver) startGuestCommand(ctx context.Context, socketPath string, guestCID uint32, sandboxID string, argv []string) error {
+func (d *Driver) startGuestCommand(ctx context.Context, socketPath string, guestCID uint32, sandboxID string, argv []string, booted bool) error {
 	if len(argv) == 0 {
 		return nil
 	}
@@ -149,7 +172,11 @@ func (d *Driver) startGuestCommand(ctx context.Context, socketPath string, guest
 	}()
 	ctx, cancel := context.WithTimeout(ctx, guestCommandTimeout)
 	defer cancel()
-	attempt, err := d.sendVsockOpAckRetry(ctx, socketPath, guestCID, guestCommandOp, nil)
+	var data any
+	if !booted {
+		data = guestCommandData{Argv: argv}
+	}
+	attempt, err := d.sendVsockOpAckRetry(ctx, socketPath, guestCID, guestCommandOp, data)
 	if err == nil {
 		d.logger.Info("firecracker: container command started in guest",
 			"sandbox_id", sandboxID, "args", len(argv), "attempts", attempt)

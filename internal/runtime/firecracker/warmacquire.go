@@ -120,10 +120,11 @@ func (d *Driver) tryAcquireWarm(
 		return nil, false, nil
 	}
 	// A warm VM's toolboxd started when the pool loaded it, with no
-	// command; only a cold boot hands toolboxd one (guest_command.go).
+	// command. With CommandFromSnapshot off only a cold boot hands toolboxd
+	// one (guest_command.go); on, the claim sends it after adopt (below).
 	// Checked first, so the skip is counted as "command" even though
 	// Create has already set the template's snapshot aside.
-	if d.runsGuestCommand(req) {
+	if d.bootsForCommand(req) {
 		d.skipWarm("command", sandboxID, req.TemplateID)
 		return nil, false, nil
 	}
@@ -481,6 +482,15 @@ func (d *Driver) tryAcquireWarm(
 	// rolls the slot back like any other.
 	if err := d.adoptGuest(ctx, vsockPath, slot.VsockCID, sandboxID, toolboxToken, adoptRemedyCreate); err != nil {
 		return nil, false, err
+	}
+	// The create's container_command (CommandFromSnapshot on): the slot's
+	// agent booted without it, so the op carries it, after the env and the
+	// identity as on a cold boot. A failure rolls the slot back like any
+	// other. A create without one sends nothing.
+	if d.runsGuestCommand(req) {
+		if err := d.startGuestCommand(ctx, vsockPath, slot.VsockCID, sandboxID, req.ContainerCommand, false); err != nil {
+			return nil, false, err
+		}
 	}
 	d.scheduleToolboxTCPProbe("warm_acquire", sandboxID, tapSlot, true)
 
