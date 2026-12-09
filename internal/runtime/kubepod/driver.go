@@ -38,6 +38,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/podtrust"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/pkg/createtiming"
 	dockerpkg "github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/mounts"
@@ -433,6 +434,10 @@ func sandboxIDOf(p *Pod) string {
 // the worker knowing the pod. On a failed start the pod is deleted and its
 // spec forgotten.
 func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sandboxID, toolboxToken string, hostMounts []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
+	// Each step that succeeds closes a Server-Timing stage
+	// (create_stages.go); nil, and close to free, when nothing times the
+	// create.
+	stages := startCreateStages(ctx)
 	// The toolbox token and env never go into the pod spec (plan D8):
 	// once the pod runs and has proved who it is, the worker hands them
 	// to toolboxd over the pinned mTLS channel (handOver).
@@ -463,11 +468,13 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	}
 	p, err := d.renderPod(req, sandboxID)
 	if err == nil {
+		stages.mark("kubepod_spec")
 		err = d.applyEgress(ctx, p)
 	}
 	if err != nil {
 		return nil, err
 	}
+	stages.mark("kubepod_egress_addr")
 	name := p.Metadata.Name
 	// This worker made this sandbox before, under either name; it is
 	// running or stopped. Local files only: a warm create pays no call.
@@ -477,8 +484,13 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	// A parked pod that is exactly this pod, if the pool has one: no
 	// Kubernetes write (warm.go).
 	if state, served, err := d.tryWarm(ctx, req, p, sandboxID, toolboxToken); served || err != nil {
+		if err == nil {
+			stages.done()
+		}
 		return state, err
 	}
+	// The pool timed its own part (kubepod_pool).
+	stages.restart()
 	// A fenced pod is made only with a grant to give it (a worker that
 	// has just started has none before its first read): never a pod that
 	// would run, unadopted, and be undone.
@@ -492,9 +504,11 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err := d.earlierNameTaken(ctx, sandboxID, d.fenced(req)); err != nil {
 		return nil, err
 	}
+	stages.mark("kubepod_fence")
 	if err := d.specs.put(p); err != nil {
 		return nil, err
 	}
+	stages.mark("kubepod_keep")
 	created, err := d.client.CreatePod(ctx, d.cfg.Namespace, p)
 	if err != nil {
 		if isAlreadyExists(err) {
@@ -504,15 +518,19 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		d.forget(name)
 		return nil, err
 	}
+	stages.mark("kubepod_api_create")
 	d.forgetTakeover(name)
 	d.forgetTakeover(legacyPodName(sandboxID))
-	state, err := d.waitRunning(ctx, name, created.Metadata.UID)
+	seen := stages.waitSeen()
+	state, err := d.waitRunningSeen(ctx, name, created.Metadata.UID, seen)
 	if err == nil {
+		stages.waited(seen)
 		// The pod has its address and nothing of the sandbox runs yet:
 		// the caller attaches the address (pod mode's egress) before the
 		// adopt starts the sandbox's command, and a failed attach starts
 		// nothing.
 		if err = sbruntime.NotifyAddressReady(ctx, state.ContainerIP); err == nil {
+			stages.mark("kubepod_address")
 			err = d.handOverFn(ctx, created, state.ContainerIP, sandboxID, toolboxToken, req.Env)
 		}
 		if err != nil {
@@ -523,6 +541,10 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		d.undo(ctx, name, created.Metadata.UID, true)
 		return nil, err
 	}
+	// Only the hand-over is left to close: every step before it closed
+	// its own stage, and any failure returned above.
+	stages.mark("kubepod_handover")
+	stages.done()
 	return state, nil
 }
 
@@ -535,12 +557,20 @@ func (d *Driver) handOver(ctx context.Context, p *Pod, ip, sandboxID, token stri
 	if err != nil {
 		return err
 	}
+	// kubepod_lease and kubepod_adopt (create_stages.go); a link that had
+	// to prove the pod timed that itself (proveWhenListening).
+	clock := createtiming.StartClock(ctx)
 	if leaseOf(p) > 0 {
 		if err := d.renew(ctx, l, sandboxID); err != nil {
 			return err
 		}
+		clock.Mark("kubepod_lease")
 	}
-	return d.adopt(ctx, l, sandboxID, token, env)
+	if err := d.adopt(ctx, l, sandboxID, token, env); err != nil {
+		return err
+	}
+	clock.Mark("kubepod_adopt")
+	return nil
 }
 
 var (
@@ -1225,6 +1255,13 @@ func endReason(p *Pod) string {
 // reading the pod with backoff. A failed read is tried again until then:
 // one API server hiccup must not fail a create.
 func (d *Driver) waitRunning(ctx context.Context, name, uid string) (*models.SandboxRuntimeState, error) {
+	return d.waitRunningSeen(ctx, name, uid, nil)
+}
+
+// waitRunningSeen is waitRunning that also notes, in seen, each read of
+// the pod (a timed create's stages, create_stages.go). seen nil notes
+// nothing.
+func (d *Driver) waitRunningSeen(ctx context.Context, name, uid string, seen *podSeen) (*models.SandboxRuntimeState, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.StartTimeout)
 	defer cancel()
 	waiting := "not read yet"
@@ -1246,6 +1283,7 @@ func (d *Driver) waitRunning(ctx context.Context, name, uid string) (*models.San
 		case p.Metadata.UID != uid:
 			return nil, fmt.Errorf("%w: pod %s was replaced while it started", ErrOldPodPresent, name)
 		default:
+			seen.note(p)
 			state, why, err := progress(p)
 			if err != nil || state != nil {
 				return state, err
