@@ -55,6 +55,10 @@ type fakeReconcileRuntime struct {
 	// listErr makes ListManaged fail, the way the Docker client does on a
 	// host where dockerd is stopped or was never installed.
 	listErr error
+	// inspectErrs and destroyErrs fail Inspect of one ref, or Destroy of
+	// one sandbox, with their error.
+	inspectErrs map[string]error
+	destroyErrs map[string]error
 }
 
 func (f *fakeReconcileRuntime) ListManaged(_ context.Context) (map[string]*models.SandboxRuntimeState, error) {
@@ -90,13 +94,16 @@ func (f *fakeReconcileRuntime) Destroy(_ context.Context, sb *models.Sandbox) er
 		panic("unexpected Destroy on reconcile destroyed path: container is already gone")
 	}
 	f.destroyIDs = append(f.destroyIDs, sb.ID)
-	return nil
+	return f.destroyErrs[sb.ID]
 }
 func (f *fakeReconcileRuntime) Resize(context.Context, string, models.ResizeSandboxRequest) error {
 	panic("unexpected Resize on reconcile destroyed path")
 }
 func (f *fakeReconcileRuntime) Inspect(_ context.Context, ref string) (*models.SandboxRuntimeState, error) {
 	f.inspectRefs = append(f.inspectRefs, ref)
+	if err := f.inspectErrs[ref]; err != nil {
+		return nil, err
+	}
 	if f.inspectErr != nil {
 		return nil, f.inspectErr
 	}

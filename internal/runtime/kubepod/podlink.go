@@ -22,6 +22,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/podtrust"
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/internal/version"
+	"github.com/aerol-ai/microvm/pkg/createtiming"
 	"github.com/aerol-ai/microvm/pkg/readyproto"
 	"github.com/aerol-ai/microvm/pkg/toolboxhttp"
 )
@@ -120,10 +121,22 @@ func (d *Driver) link(ctx context.Context, name, uid, ip string) (*podLink, erro
 // linkListenTimeout (listenWait). Any other failure, a refused proof among them, ends
 // it at once.
 func (d *Driver) proveWhenListening(ctx context.Context, addr, name, uid string) ([32]byte, error) {
-	deadline := time.Now().Add(d.listenWait)
+	began := time.Now()
+	deadline := began.Add(d.listenWait)
 	for delay := d.pollMin; ; delay = min(delay*2, d.pollMax) {
+		try := time.Now()
 		key, err := d.prove(ctx, addr, name, uid)
-		if err == nil || !errors.Is(err, syscall.ECONNREFUSED) || time.Now().Add(delay).After(deadline) {
+		if err == nil {
+			// kubepod_listen: the refused dials and their waits before
+			// this try; kubepod_prove: this try (create_stages.go). Free
+			// when nothing times the call (a park, a start).
+			if timing := createtiming.From(ctx); timing != nil {
+				timing.RecordStage("kubepod_listen", try.Sub(began))
+				timing.RecordStage("kubepod_prove", time.Since(try))
+			}
+			return key, nil
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) || time.Now().Add(delay).After(deadline) {
 			return key, err
 		}
 		t := time.NewTimer(delay)

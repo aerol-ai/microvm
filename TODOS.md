@@ -1244,24 +1244,42 @@ the skip.
 
 ---
 
-## A cold Firecracker create or a Destroy gives up a VM's slot when the VM may still run (Firecracker)
+## More Firecracker teardowns can free a TAP slot too early, or never (Firecracker)
 
-- **What:** the cold create's failure cleanup and `Driver.Destroy` release
-  a VM's TAP slot and its rules even when the VM is not confirmed down.
-  In `Destroy`, a failed `Shutdown` alone is enough: the slot is still
-  released after it. `Kill` runs first only for a frozen VM. And a
-  cancelled context makes the VM's `Shutdown` return without the forced
-  kill that would follow its grace period. #1669 fixed this for the Nitro parked pool only:
-  there a stuck VM's slot is held, counted in `aerolvm_nitro_pool_stuck`,
-  and killed again later.
-- **Why:** a correctness follow-up from the review of #1669, not seen
-  live: a slot should go back to the pool only once its VM is gone.
-- **Fix ideas:** do what the parked pool does: keep the slot and its rules
-  in place, count it, retry the stop, and free the slot only once the
-  process is gone.
-- **Where to start:** `Destroy` in `internal/runtime/firecracker/driver.go`;
-  `holdStuckVM` in `internal/runtime/firecracker/nitro_park.go`.
-- **Effort:** human S / CC S. **Priority:** P2.
+- **What:** a failed cold create and `Driver.Destroy` now keep a VM's TAP
+  slot and its rules until the VM is gone (`vm_hold.go`), and a cold
+  create cut short by its caller frees its slot. Two cases are left:
+  1. **Two more teardowns free a slot after a failed Shutdown.** The
+     rollback of a failed warm claim (`tryAcquireWarm`) ignores its
+     `Shutdown` error and frees the slot. The end of a template snapshot
+     build (`SnapshotTemplate`, the "Step 12" teardown) runs both
+     `Shutdown` and `pool.Release` on the caller's context: a cancelled
+     build skips the SIGKILL and then fails to free the slot. Either
+     `Shutdown` can also fail in privilege mode split (the root helper
+     does not answer).
+  2. **No boot sweep frees a sandbox's slot.** The held set lives in
+     memory. After a sandboxd restart a held VM's slot stays under its
+     sandbox's ID, and only a Destroy of that ID frees it; a failed
+     create, the cluster's local cleanup of a moved sandbox and the
+     orphan sweep have no row to bring one. Worse, when
+     `AdoptRunningVMs` cannot kill such a VM ("leftover VM not killed"),
+     a later create under the same ID gets the same slot back, because
+     `Allocate` is idempotent per ID: two VMs on one address.
+- **Why:** follow-ups left out of the held-VM fix on purpose: its brief kept
+  the warm path unchanged, and 2 needs a new boot step. Found by reading
+  the code, not seen live.
+- **Fix ideas:** 1: use `stopVM` and `holdSandboxVM` in both paths (the
+  warm one needs its own boot-latency check), and free the template build's
+  slot on `context.WithoutCancel(ctx)`. 2: at boot, after
+  `AdoptRunningVMs`, free TAP slots whose owner has no sandbox row and no
+  adopted VM; keep (and hold, blocked) any slot whose VM it could not kill,
+  so no create under that ID gets it.
+- **Where to start:** `tryAcquireWarm` in
+  `internal/runtime/firecracker/warmacquire.go`; `SnapshotTemplate` in
+  `internal/runtime/firecracker/snapshot.go`; `AdoptRunningVMs` in
+  `internal/runtime/firecracker/vmm_adopt.go`; `holdSandboxVM` in
+  `internal/runtime/firecracker/vm_hold.go`.
+- **Effort:** human S (1) / M (2); CC S / S. **Priority:** P2 (2), P3 (1).
 
 ---
 

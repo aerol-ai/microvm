@@ -170,6 +170,16 @@ cluster:
       maxWorkers: 30
 ```
 
+Give the sandbox machines enough disk. Each sandbox pod asks its machine for its whole disk, its `disk_gb` (10 GiB by default), and so does each parked warm-pool pod. So give each machine about 10 GiB for each sandbox and parked pod it should hold, plus what the kubelet keeps back. On EKS machines with Amazon Linux 2023 that is a tenth of the disk plus 1 GiB. EKS Auto Mode may keep back a different amount, so check one of its machines: `kubectl get node <name> -o jsonpath='{.status.allocatable.ephemeral-storage}'` shows what pods can ask for.
+
+Where you set the disk depends on how the machines are made:
+
+- **EKS Auto Mode:** the NodeClass's `ephemeralStorage.size`.
+- **Karpenter:** the EC2NodeClass's `blockDeviceMappings`, `volumeSize`. On Amazon Linux 2023 the default is one 20 GiB disk; on Bottlerocket the data volume is 20 GiB.
+- **EKS managed node groups:** `diskSize`, 20 GiB by default.
+
+On 20 GiB only one 10 GiB sandbox fits. A disk that is too small fills before the CPU does, and a new create waits for a new machine. For example, a 4-CPU machine holds about 14 to 15 sandboxes of 0.25 CPU. On a 60 GiB disk only about 5 fit. On 200 GiB about 17 fit, so the CPU runs out first.
+
 [Pod mode](/kubernetes/pod-mode/) covers the RuntimeClasses, capacity and zones.
 
 ## How big each worker is
