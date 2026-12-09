@@ -134,3 +134,55 @@ func TestHandoffNoteThatDoesNotLand(t *testing.T) {
 		t.Fatal("a failed listing passed")
 	}
 }
+
+// failingReads lists notes as the store has them, then fails each read:
+// the call, or the body.
+type failingReads struct {
+	s3API
+	body bool
+}
+
+type brokenBody struct{}
+
+func (brokenBody) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
+func (brokenBody) Close() error             { return nil }
+
+func (f failingReads) GetObject(ctx context.Context, in *s3.GetObjectInput, opts ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	if !strings.Contains(*in.Key, "/"+handoffDir+"/") {
+		return f.s3API.GetObject(ctx, in, opts...)
+	}
+	if f.body {
+		return &s3.GetObjectOutput{Body: brokenBody{}}, nil
+	}
+	return nil, errors.New("s3 down")
+}
+
+// A node's notes are read many at once and come back oldest first; a note
+// that cannot be read, or whose body breaks off, fails the listing rather
+// than drop the move.
+func TestHandoffsReadsManyNotes(t *testing.T) {
+	f := newFixture(t, lockedCompliance)
+	ctx := context.Background()
+	heads := []string{headA, headB, strings.Repeat("d", 64)}
+	for _, h := range heads {
+		if _, err := f.w.WitnessHeads(ctx, []controlplane.AuditHead{notedHead(h)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := newReader(f.w.api, testConfig(f.fake.URL).S3)
+	recs, bad, err := r.Handoffs(ctx, testNode, time.Time{})
+	if err != nil || len(bad) != 0 || len(recs) != len(heads) {
+		t.Fatalf("handoffs = %d, bad %v, %v", len(recs), bad, err)
+	}
+	for i := 1; i < len(recs); i++ {
+		if recs[i].At.Before(recs[i-1].At) {
+			t.Fatal("notes not oldest first")
+		}
+	}
+	for _, body := range []bool{false, true} {
+		r := newReader(failingReads{s3API: f.w.api, body: body}, testConfig(f.fake.URL).S3)
+		if _, _, err := r.Handoffs(ctx, testNode, time.Time{}); err == nil {
+			t.Fatalf("a note that cannot be read (body %v) passed", body)
+		}
+	}
+}
