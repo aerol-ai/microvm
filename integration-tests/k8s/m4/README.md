@@ -66,7 +66,7 @@ It also prints where each phase's creates spent their time: the p50 and
 the mean of every Server-Timing stage over the creates that worked
 (`<phase> stages p50 ms (n=...)` and `<phase> stages mean ms`), read from
 the header on each `N1T` line. The `n1` line in `m4.txt` carries the cold
-creates' p50 line. In pod mode the driver's stages are `kubepod_*`, on the
+creates' p50 and mean lines. In pod mode the driver's stages are `kubepod_*`, on the
 worker's clock, and `kube_*`, from the pod's own timestamps: scheduling,
 the pod sandbox, the init container, the sandbox container, Ready
 (`internal/runtime/kubepod/create_stages.go` lists them). Kubernetes

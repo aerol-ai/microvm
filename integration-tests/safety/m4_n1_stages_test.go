@@ -107,7 +107,8 @@ func TestM4N1StatsPrintsStageLines(t *testing.T) {
 		t.Errorf("no verdict:\n%s", out)
 	}
 
-	// step_n1 puts the cold creates' p50 line in its PASS line.
+	// step_n1 puts the cold creates' p50 and mean lines in its PASS line:
+	// the kube_* stages are whole seconds, so their p50 alone says little.
 	bench := filepath.Join(t.TempDir(), "pm-cold.log")
 	if err := os.WriteFile(bench, []byte(n1BenchLog(t, n1StageCreates[:3])), 0o644); err != nil {
 		t.Fatal(err)
@@ -127,8 +128,12 @@ kubectl() {
 }`, nil, []string{"step_n1"}, "step_n1")
 	runM4Func(t, script, "OUT="+sd, "M4_DIR="+k8sFile(t, "m4"), "BENCH="+bench,
 		"M4_N1_COLD=2", "M4_N1_WARM=1", "M4_N1_BURST=1", "M4_N1_EXEC=1")
-	if m4 := readLog(t, filepath.Join(sd, "m4.txt")); !strings.HasPrefix(m4, "PASS n1 ") || !strings.Contains(m4, ";"+n1ColdP50+";") {
-		t.Errorf("m4.txt lacks the cold creates' stage line:\n%s", m4)
+	m4 := readLog(t, filepath.Join(sd, "m4.txt"))
+	if !strings.HasPrefix(m4, "PASS n1 ") || !strings.Contains(m4, ";"+n1ColdP50+";") || !strings.Contains(m4, ";"+n1ColdMean+";") {
+		t.Errorf("m4.txt lacks the cold creates' p50 or mean stage line:\n%s", m4)
+	}
+	if strings.Count(m4, "\n") != 1 {
+		t.Errorf("m4.txt is not one line:\n%s", m4)
 	}
 }
 
