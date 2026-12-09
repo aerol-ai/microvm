@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -129,6 +130,55 @@ func (a *Agent) IdentityAllowed() bool {
 	return a.gossip.liveMembersAtLeast(identityFSMOpsVersion)
 }
 
+// IdentityPendingKeyGate is implemented by cluster clients that can tell
+// whether the leader may write a next signing key (fsm_identity.go
+// identityPendingKeyFSMOpsVersion). The service asserts it, so the
+// single-node Noop and a worker or gateway (cluster.Agent: only servers
+// rotate the keys or add one, settings_writers.go) both read "no".
+type IdentityPendingKeyGate interface {
+	IdentityPendingKeysAllowed() bool
+}
+
+// IdentityPendingKeysAllowed reports whether every member runs a build that
+// knows the next key: the active cluster version has reached it. That
+// version moves there only once a rollout that brought every member is
+// finalized, or every live member reports it (active_version.go). The one
+// exception is the active version's first write, which counted only the
+// servers: then every live member must report the version too, as for
+// server signing (ServerSigningGate).
+func (c *Cluster) IdentityPendingKeysAllowed() bool {
+	if c == nil || c.fsm == nil || c.fsm.activeFVValue() < identityPendingKeyFSMOpsVersion {
+		return false
+	}
+	if av, ok := c.fsm.activeVersionView(); ok && av.FromFV == 0 && strings.TrimSpace(av.RolloutID) == "" {
+		return len(c.membersBelow(identityPendingKeyFSMOpsVersion)) == 0
+	}
+	return true
+}
+
+// pendingKeyWriteAllowed refuses, on the leader and before anything is
+// proposed, a key-set write that holds a next key while a member may not
+// know it: the active cluster version is below the one that does (apply
+// refuses that write the same way, applyPutIdentityKeysLocked; this keeps
+// it out of the log), or the gate is still shut on the version's first
+// write (IdentityPendingKeysAllowed). Once the set holds a next key only
+// the version counts, and it never moves back, so a member that gossips an
+// old build later does not shut the set out of its own reseals and
+// rotations.
+func (c *Cluster) pendingKeyWriteAllowed(req IdentityWriteRequest) error {
+	if req.Keys == nil || !(cloudidentity.KeySet{Keys: req.Keys.Keys}).HasPending() {
+		return nil
+	}
+	if active := c.fsm.activeFVValue(); active < identityPendingKeyFSMOpsVersion {
+		return fmt.Errorf("%w: the active cluster version is %d and a next signing key needs %d; finalize the rollout that brings it (aerolvm upgrade finalize)", ErrClusterVersion, active, identityPendingKeyFSMOpsVersion)
+	}
+	if !c.fsm.identityKeys().HasPending() && !c.IdentityPendingKeysAllowed() {
+		return fmt.Errorf("%w: these members report a version below %d, or none: %s; upgrade them first", ErrClusterVersion,
+			identityPendingKeyFSMOpsVersion, strings.Join(c.membersBelow(identityPendingKeyFSMOpsVersion), ", "))
+	}
+	return nil
+}
+
 // WriteIdentity applies an identity write on the leader after the upgrade
 // gate; a follower forwards one hop to the leader.
 func (c *Cluster) WriteIdentity(ctx context.Context, req IdentityWriteRequest) (IdentityWriteResponse, error) {
@@ -147,6 +197,9 @@ func (c *Cluster) WriteIdentity(ctx context.Context, req IdentityWriteRequest) (
 		return out, out.err()
 	}
 	if err := c.raftServersSupport(identityFSMOpsVersion, "cloud identity writes"); err != nil {
+		return IdentityWriteResponse{}, err
+	}
+	if err := c.pendingKeyWriteAllowed(req); err != nil {
 		return IdentityWriteResponse{}, err
 	}
 	cmd.StampUnixNano = time.Now().UnixNano()

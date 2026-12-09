@@ -338,7 +338,7 @@ When you take a tag off the list, sandboxes that use it keep the token they have
 - **Only an admin can add a tag,** and each tag names the lowest role that may use it.
 - **No one can fetch a token through the API.** Only the sandbox receives it. The route that delivers it is closed to API callers, and it needs the sandbox's own toolbox token, which only the AerolVM server holds.
 - **The signing key never leaves the server.** It is encrypted with the server key on disk and in the cluster, never logged, and never returned by any API. The public documents hold public keys only.
-- **In a cluster, only servers sign.** Once every node runs this release, the cluster switches to server signing (cluster version 22, see [Upgrade](/cluster/upgrade/)). A new cluster usually switches once, soon after it first starts. At the switch the leader **makes a new signing key**, with a new key ID, that only servers can open. It does not just encrypt the old key again. The new key signs every token from then on, and the old key leaves the public keys two hours later. After the switch a worker asks a server to sign each token for a sandbox it runs. The server checks that the worker runs that sandbox and that the sandbox still has that identity. Key writes and rotation go to a server too. There is no going back to an older release after that: it cannot open the key. If the servers ever lose the seed the key was sealed with, the leader makes another new key, and the old one leaves the public keys two hours later. A single node never switches, though its key still changes on a rotation, a restore or a reinstall. If you host the issuer documents yourself, each new key means a new copy: see [If you host the issuer documents yourself](#if-you-host-the-issuer-documents-yourself).
+- **In a cluster, only servers sign.** Once every node runs this release, the cluster switches to server signing (cluster version 22, see [Upgrade](/cluster/upgrade/)). A new cluster usually switches once, soon after it first starts. At the switch the leader **makes a new signing key**, with a new key ID, that only servers can open. It does not just encrypt the old key again. From cluster version 26, the leader first adds the new key to the public keys as the [next key](#rotating-the-signing-key), and it starts to sign about 15 minutes later. Until then the old key signs, on servers only. Below version 26 the new key signs at once. Either way the old key leaves the public keys two hours after the new key starts to sign. After the switch a worker asks a server to sign each token for a sandbox it runs. The server checks that the worker runs that sandbox and that the sandbox still has that identity. Key writes and rotation go to a server too. There is no going back to an older release after that: it cannot open the key. If the servers ever lose the seed the key was sealed with, the leader makes another new key. That key signs at once, because no server can sign with the old one. The old key leaves the public keys two hours later. A single node never switches, though its key still changes on a rotation, a restore or a reinstall. If you host the issuer documents yourself, each new key means a new copy: see [If you host the issuer documents yourself](#if-you-host-the-issuer-documents-yourself).
 - **Refreshes need a server.** A sandbox's token lasts an hour and is refreshed before then. From this release on, even before the servers sign, a worker refreshes it only while a server has answered it in the last minute: during a longer server outage no token is refreshed, and a sandbox's token runs out an hour after its last refresh.
 - **Every token is recorded.** Each delivery adds an `identity.token_issued` record to the sandbox's audit log, with the role tag, key ID, token ID and expiry. The token itself is never recorded.
 
@@ -349,33 +349,42 @@ When you take a tag off the list, sandboxes that use it keep the token they have
 
 ## Rotating the signing key
 
-An operator can replace the signing key with `POST /v1/identity/keys/rotate`. The new key signs every token from then on. The old key stays in the public key list for two hours, so tokens it signed keep working until they expire.
+AerolVM keeps two keys ready: the **active key**, which signs every token, and the **next key**. The next key is in the public key list, but it signs nothing yet. So your cloud, and any copy of the list, has the next key long before a token uses it.
 
-When your issuer is the live AerolVM API, your cloud picks up the new key from the public key list by itself, and you do not change anything in your cloud. One short gap remains, of about six minutes at most. Each AerolVM node reads the keys again every 30 seconds, so for up to 30 seconds a node can still serve the old public key list. The API also lets clouds and proxies keep a copy of the list for up to five minutes. A copy made in that time does not have the new key, so a cloud may refuse tokens the new key signed until its copy runs out. If it does, AWS STS answers with HTTP 400. Wait about six minutes, then try again.
+An operator rotates the key with `POST /v1/identity/keys/rotate`. The rotation makes the next key the active key, and adds a new next key to the list. The old key stays in the public key list for two hours, so tokens it signed keep working until they expire. The answer names the active key (`active_key_id`), the new next key (`next_key_id`), and the earliest time a rotation can make it sign (`next_key_from`).
 
-If you host the issuer documents yourself, you must copy them again. See the next section.
+A next key can sign only after it has been in the list for the **lead time**: 15 minutes by default. If you rotate sooner, the active key does not change. The call answers 409 and says when you can rotate again. This happens right after a rotation, and after you first install or upgrade AerolVM, when the first next key is added. If there is no next key the rotation can use, for example one this node cannot open, the call first adds a new next key, then answers 409 with that key's time.
+
+The operator can set the lead time with `SB_IDENTITY_KEY_LEAD`, from `6m` to `24h`. Set the same value on every node. A new lead applies from the next key added after the change: a next key already in the list keeps its time. A long lead also delays an urgent rotation by up to that long, for example after you think a key leaked. So choose the shortest lead your copies allow.
+
+The lead time covers how long an old copy of the list can last. Each AerolVM node reads the keys again every 30 seconds, and the API lets clouds and proxies keep a copy of the list for up to five minutes. Fifteen minutes is that, with room to spare.
+
+In a cluster, the next key needs cluster version 26: every node runs this release, and the rollout is finalized (see [Upgrade](/cluster/upgrade/)). Until then, nothing changes: a rotation makes a new key that signs at once. A cloud that read the list in the last few minutes can then refuse tokens the new key signed, for about six minutes at most. If it does, AWS STS answers with HTTP 400. Wait about six minutes, then try again.
+
+When your issuer is the live AerolVM API, you do not change anything in your cloud after a rotation. If you host the issuer documents yourself, see the next section.
 
 ## If you host the issuer documents yourself
 
 We recommend the live API as your issuer. Some teams keep their API private instead. They copy the two issuer documents, `/.well-known/openid-configuration` and `/.well-known/jwks.json`, to a public place such as an S3 bucket or a CDN, and set `SB_IDENTITY_ISSUER_URL` to that place's address.
 
-A copy does not change when the signing key changes. The new key signs at once, but your copy still lists only the old keys. Your cloud then refuses every new token: AWS STS answers with HTTP 400. Sandboxes lose access to your cloud as their current credentials run out, and a [confidential sandbox with KMS](/confidential-sandboxes/) cannot start at all.
+A copy does not change when the live list changes. If a key signs that your copy does not list, your cloud refuses every token it signs: AWS STS answers with HTTP 400. Sandboxes lose access to your cloud as their current credentials run out, and a [confidential sandbox with KMS](/confidential-sandboxes/) cannot start at all.
 
-The signing key changes when:
+The next key helps here. **AerolVM adds each new key to the list at least the lead time before it signs: 15 minutes by default** (`SB_IDENTITY_KEY_LEAD`, see [Rotating the signing key](#rotating-the-signing-key)). A copy made in that time already has the key, so it keeps working when the key starts to sign. In a cluster this needs cluster version 26.
+
+So copy the JWKS on a schedule that fits inside the lead time. Count how often you copy, plus how long your host or CDN caches the copy, plus one minute. That total must be less than the lead time. For example, a copy every five minutes to a host that caches it for five minutes fits the default 15 minutes. If you copy less often, raise `SB_IDENTITY_KEY_LEAD` on every node, up to `24h`. Copy the whole document: it also keeps the old key for its two hours, so tokens the old key signed keep working. The discovery document changes only if `SB_IDENTITY_ISSUER_URL` changes.
+
+Some changes still make a key that signs at once, because nothing else can sign. After one of these, copy the JWKS again right away:
 
 | Event | What happens |
 |---|---|
-| The cluster switches to server signing | Once, at cluster version 22: after an [upgrade](/cluster/upgrade/) from an older release, and usually also soon after a new cluster first starts. A new cluster usually makes its first key at boot, before the servers sign, so the switch replaces it a short time later. If the servers sign before that first key is made, there is no switch. The leader makes a new key. |
-| An operator rotates the key | `POST /v1/identity/keys/rotate` makes a new key. |
-| The servers lose their signing seed | The cluster went back to an older release, then forward again. The leader makes a new key. |
+| The cluster switches to server signing | Once, at cluster version 22: after an [upgrade](/cluster/upgrade/) from an older release, and usually also soon after a new cluster first starts. The leader makes a new key that only servers can open. From cluster version 26 it is a next key first, and signs about 15 minutes later, so a copy on your schedule has it. Below version 26 it signs at once. |
+| An operator rotates the key | From cluster version 26, and always on a single node, the rotation makes the next key sign, and that key has been in the list for at least the lead time. Below version 26 the rotation makes a new key that signs at once. |
+| The servers lose their signing seed | The cluster went back to an older release, then forward again. No server can open the key, so the leader makes a new key that signs at once. |
 | You restore a backup made before the last key change | The backup's key comes back and signs at once. This happens on a single node too. A backup from before the switch to server signing changes the key twice: its old key comes back, then the cluster switches again and the leader makes another new key. |
-| You reinstall AerolVM, or its data is wiped | The new install makes a new key. |
+| You reinstall AerolVM, or its data is wiped | The new install makes a new key, which signs at once. |
+| You turn a single node into a cluster | The single node's keys stay in its own store. The cluster makes its first key, which signs at once. |
 
-A single node never switches to server signing, but its key still changes on a rotation, a restore or a reinstall. A copy you make right after you install a new cluster can go stale within minutes, when the switch replaces the first key. You cannot easily tell whether that will happen, so keep the copy schedule below: it covers that case.
-
-After each of these, copy `/.well-known/jwks.json` from the live API to your copy again, right away. Copy the whole document: it also keeps the old key for its two hours, so tokens the old key signed keep working. The discovery document changes only if `SB_IDENTITY_ISSUER_URL` changes.
-
-Also copy the JWKS on a schedule, for example every five minutes, so a change you did not see breaks tokens for a few minutes at most. That is about as long as a cloud can go without the new key when it reads the live API (about six minutes, see above).
+A copy you make right after you install a new cluster can also go stale within minutes. Below cluster version 26 the switch to server signing replaces the first key at once. You cannot easily tell whether that will happen, so keep the copy schedule above: it covers that case within a few minutes.
 
 ## Errors
 
@@ -386,6 +395,7 @@ Also copy the JWKS on a schedule, for example every five minutes, so a change yo
 | 400 on `env` | `env` sets one of the identity variables to a different value. Remove it. |
 | 403 `not on this team's identity allow list` | Ask an admin to add the tag for your team. |
 | 403 `needs role admin or higher` | The tag needs an admin to create the sandbox. |
+| 409 `the next signing key has not been published long enough to sign` | A rotation came before the next key had been in the public key list for the lead time. The active key did not change. Rotate again after the time the message gives. |
 | 503 | A cluster node runs an older AerolVM version, or the cluster cannot be reached right now. Try again. |
 
 <Aside type="note">
