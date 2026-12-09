@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -314,7 +315,8 @@ func TestClusterListJSBundlesWithoutClusterIsLocal(t *testing.T) {
 }
 
 // A bundle's only copy went with its worker: the answer carries a stable code
-// so an SDK re-uploads instead of parsing prose.
+// so an SDK re-uploads instead of parsing prose. The text names no worker
+// (tenants never see node names); the server's log does.
 func TestJSBundleOwnerUnavailableCarriesArtifactCode(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	svc := service.New(config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer}, logger, nil, nil, nil, nil, nil, nil, nil)
@@ -322,7 +324,8 @@ func TestJSBundleOwnerUnavailableCarriesArtifactCode(t *testing.T) {
 		Noop:    cluster.NewNoop("ingress-a", "http://ingress-a", ""),
 		members: []cluster.Member{{NodeID: "isolate-a", InternalURL: "https://isolate-a:21443", Alive: false}},
 	})
-	h := &handlers{deps: Deps{Service: svc, Logger: logger}}
+	var logs bytes.Buffer
+	h := &handlers{deps: Deps{Service: svc, Logger: slog.New(slog.NewTextHandler(&logs, nil))}}
 	for _, method := range []string{http.MethodGet, http.MethodDelete} {
 		req := httptest.NewRequest(method, "/v1/js-bundles/x", nil)
 		req.SetPathValue("id", models.JSBundleRefForNode("sha256:abc", "isolate-a"))
@@ -337,6 +340,12 @@ func TestJSBundleOwnerUnavailableCarriesArtifactCode(t *testing.T) {
 		if rr.Code != http.StatusServiceUnavailable || body.Code != models.ErrorCodeArtifactNodeUnavailable {
 			t.Fatalf("%s dead owner = %d %+v, want 503 %s", method, rr.Code, body, models.ErrorCodeArtifactNodeUnavailable)
 		}
+		if body.Error == "" || strings.Contains(body.Error, "isolate-a") {
+			t.Fatalf("%s dead owner text = %q, want a reason that names no worker", method, body.Error)
+		}
+	}
+	if !strings.Contains(logs.String(), "node=isolate-a") {
+		t.Fatalf("server log %q lacks the worker", logs.String())
 	}
 }
 

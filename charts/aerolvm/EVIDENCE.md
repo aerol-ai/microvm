@@ -824,11 +824,16 @@ the try times out. A try refused at once proves neither: the refusal may
 come from the other worker's pod, or from a network plugin that rejects
 blocked packets instead of dropping them, so it reports "not proven". The
 check proves something only for a worker that runs a sandbox pod, which
-its gateway policy selects, before and after the probe. Otherwise, or
-when the probe could not run, it reports "not proven" as a skip, never a
-pass: run verify again while other workers run sandboxes. It tries at most
-nine workers, those whose AerolNodes report the most sandboxes, and reads
-only those workers' sandbox pods.
+its gateway policy selects, before and after the probe. When no other
+worker runs one, verify makes a second probe sandbox on another worker
+(in another zone, when the workers span zones), holds it through the
+probe, and deletes both after, on every path, Ctrl-C included. When that
+sandbox cannot be made (no room, a quota, or it keeps landing on the
+probe's own worker), or when the probe could not run, it reports "not
+proven" as a skip, with the reason, never a pass. It tries at most nine
+workers, the second probe sandbox's worker and those whose AerolNodes
+report the most sandboxes first, and reads only those workers' sandbox
+pods.
 
 <!-- verify-rules:start -->
 - AerolVM pods found

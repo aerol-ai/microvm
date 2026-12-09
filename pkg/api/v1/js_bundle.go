@@ -115,7 +115,7 @@ func (h *handlers) forwardBoundJSBundle(w http.ResponseWriter, r *http.Request) 
 	}
 	member, found := lookup.LookupMember(nodeID)
 	if !found || !member.Alive || strings.TrimSpace(member.InternalURL) == "" {
-		writeJSBundleOwnerUnavailable(w, nodeID)
+		h.writeJSBundleOwnerUnavailable(w, r, nodeID)
 		return true
 	}
 	c.ForwardHTTP(cluster.Endpoint{

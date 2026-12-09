@@ -1087,7 +1087,9 @@ canary_put() {
 # page holds 100 by default, oldest first, so a later node's records (a
 # moved sandbox's) may be on any page. The coverage is the first page's.
 # A record that comes back twice (the same record under a new cursor)
-# counts once: the records are kept unique.
+# counts once: the records are kept unique by their event ID (a record
+# with none, by all its fields), so a copy with a field more or less is
+# still the same record.
 #
 # complete is false, with why, when a page did not come back whole: an
 # answer other than 200, a body with no list of records, a next cursor
@@ -1134,7 +1136,7 @@ audit_read() {
       break
     fi
   done
-  jq -sc --arg why "$why" '{events: ([.[].events[]?] | unique), coverage: (.[0].coverage // {}), complete: ($why == ""), why: $why}' "$pages" 2>/dev/null ||
+  jq -sc --arg why "$why" '{events: ([.[].events[]?] | unique_by(if (.event_id // "") != "" then .event_id else tojson end)), coverage: (.[0].coverage // {}), complete: ($why == ""), why: $why}' "$pages" 2>/dev/null ||
     jq -nc --arg why "${why:-the pages could not be read back}" '{events: [], coverage: {}, complete: false, why: $why}'
   rm -f "$pages"
 }

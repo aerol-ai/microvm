@@ -624,28 +624,46 @@ the skip.
 
 - **What:** `TestFuseFileFromWorkerHoldsNoSandboxdThread`
   (`pkg/wasm/worker/fence_r4_e2e_linux_test.go`, with `stalledFuse`) makes
-  the test process its own FUSE server, which never answers FLUSH. From
-  the reaper's close of the FUSE file until `abort()`, one thread waits on
-  that FLUSH. The kernel sends FLUSH as a forced request and waits for its
-  answer uninterruptibly. If the process has to die in that window (any
-  panic, the `-timeout` alarm, an OOM kill), the waiting thread keeps the
-  process's open files, so the `/dev/fuse` descriptor is never closed and
-  the FLUSH is never ended. The process stays in D state for good, and
-  SIGKILL does not end it. Proven on a 5.10 kernel: after the alarm's
-  panic and a SIGKILL the process was still in D state in
-  `request_wait_answer`. Only writing 1 to its connection's
-  `/sys/fs/fuse/connections/<n>/abort` freed it.
+  the test process its own FUSE server. A thread that waits on that server
+  in the kernel keeps the process's open files, `/dev/fuse` among them,
+  so if the process has to die then, the request is never ended. The
+  process stays in D state for good, and SIGKILL does not end it. Only
+  writing 1 to its connection's `/sys/fs/fuse/connections/<n>/abort` frees
+  it. Two ways in:
+  1. **Found and fixed (the CI hang).** The test opened the FUSE file with
+     `os.Open`, which adds a file to the netpoller. On a FUSE file,
+     epoll_ctl asks the server (FUSE_POLL) and waits, and the Go runtime
+     makes that call as a thread it still counts as running. A GC
+     stop-the-world that starts in that moment waits for the opener, while
+     the server needs the world to restart to answer. Nothing runs again,
+     the `-timeout` alarm included. The log of the hung run (`go-tests
+     (rest)` in run 48297217204, on #1718) shows exactly that:
+     - this test was the last one started (12:17:26) and never ended;
+     - no `-timeout` panic printed;
+     - go test's SIGQUIT at 11 minutes dumped a GC worker "stopping the
+       world, 10 minutes", the test goroutine `[running]` with no stack,
+       and the server goroutine runnable at the return of its read;
+     - there were no listener or proxy goroutines, so the test was still
+       opening the file;
+     - the process did not exit after the SIGQUIT, and the step ran until
+       it was cancelled at 13:50.
+
+     The same dump, and the same D state through SIGKILL, reproduce on a
+     5.10 kernel. The test now opens the file with `unix.Open` and
+     `os.NewFile`, which adds nothing to the netpoller. It fails if any
+     POLL reaches the server.
+  2. **Still open.** From the reaper's close of the FUSE file until
+     `abort()`, a thread waits on a FLUSH the server never answers, by
+     design. If the process has to die in that window (a panic elsewhere,
+     an OOM kill), it stays in D state the same way. Shown on a 5.10
+     kernel. Not seen in CI.
 - **Why:** go test's own timeout and kill can't end such a process, so the
   root CI step "Confined WASM worker as root (advisory)" would hang until a
-  timeout from outside ends it. One run of that step hung for over 40
-  minutes (`go-tests (rest)` in run 48297217204, on #1718). Its log was not
-  available when this was written, so it is not known that this was the
-  cause, or what would have made the process die in a window that normally
-  lasts milliseconds. The step now has `timeout-minutes: 5` and
-  `-timeout 2m`, which bound the hang. They do not remove it.
-- **Fix sketch:** make the connection end when the test process dies. Run
-  the stalled server in a helper process (the test binary started again
-  in a helper mode) that holds `/dev/fuse` and dies with the test
+  timeout from outside ends it. The step now has `timeout-minutes: 5` and
+  `-timeout 2m`, which bound such a hang. They do not remove it.
+- **Fix sketch (for 2):** make the connection end when the test process
+  dies. Run the stalled server in a helper process (the test binary started
+  again in a helper mode) that holds `/dev/fuse` and dies with the test
   (`Pdeathsig`, set from a goroutine locked to a thread that never waits
   on the mount). Its descriptor then closes and aborts the connection. Or
   have that helper write the connection's fusectl `abort` file when it gets
@@ -656,8 +674,10 @@ the skip.
   state (`/proc/<pid>/stat`). Mount fusectl, find the connection by the
   mount's minor device number in `/proc/<pid>/mountinfo`, and write 1 to
   its `abort` file to free it. Abort only that connection: a host can have
-  others (Docker Desktop does). Then read the next hung log of that step:
-  with `-timeout 2m` it names the running test.
+  others (Docker Desktop does). If that step hangs again, read its log:
+  go test's SIGQUIT dump (at 3 minutes with `-timeout 2m`) names the
+  running test, even when a stop-the-world keeps the `-timeout` panic
+  from printing.
 - **Effort:** human S / CC S. **Priority:** P3 (advisory CI step; the step
   timeout bounds it).
 
@@ -1289,6 +1309,71 @@ the skip.
 ---
 
 
+## More places still show a tenant a node's name (API, cluster)
+
+- **What:** the owner's rule is that tenants never see node names.
+  #1723 hid them from the leader's refusals, from the two refusals of a
+  node-bound create and from the js-bundle "worker is unavailable" answer.
+  These still show one, all on tenant-facing routes:
+  - **Refusal texts:**
+    - a v1 create whose placement commit fails answers 503 with
+      `FormatPromoteError` (`pkg/api/v1/cluster_handler.go`), which sends
+      the whole error. A reservation conflict there reads
+      `... <sandbox> already placed by <node>` (the opPlace check in
+      `placementFSM.Apply`, `internal/cluster/fsm.go`);
+    - Runloop's snapshot routing (`pkg/api/runloop/cluster_forward.go`):
+      "the node holding this snapshot (<id>) has left the cluster" (the
+      Runloop twin of the artifact refusal) and "cluster: node <id> is
+      unavailable";
+    - a cluster image build that fails (`pkg/api/v1/build.go`): "cluster
+      image build failed on <node>: ..." (two places);
+    - a create with `custom_domains` whose image is held by one node
+      (`pkg/api/clustercreate/clustercreate.go`): "custom_domains: this
+      create's image is held by node <id> ...", a 400 on all four create
+      surfaces;
+    - an isolate create on the wrong worker
+      (`internal/service/isolate.go`): "isolate bundle is bound to worker
+      \"<id>\"", through Classify's default 400.
+  - **List and audit coverage:**
+    - the `X-Cluster-List-Answered` and `X-Cluster-List-Missing` headers
+      on `GET /v1/sandboxes`, the Runloop devbox list and the Daytona list
+      (`pkg/api/clusterlist/list.go`, `pkg/api/v1/cluster_handler.go`):
+      every tenant list call in cluster mode shows node ids;
+    - `coverage.answered`, `missing` and `removed` on
+      `GET /v1/sandboxes/{id}/audit` (`internal/service/secret_audit_query.go`,
+      `pkg/api/v1/audit_handler.go`), which viewer and runner roles can
+      read.
+  - **Ids a tenant holds** carry the node id in plain base32
+    (`EncodeNodeAffinity` in `pkg/models/types.go`), which anyone can
+    decode: node-bound build tags (`aerolvm-build/node-<encoded>/...`),
+    js-bundle module_refs (`JSBundleRefForNode` in `pkg/models/types.go`),
+    and Runloop snapshot ids (`snapshotNodeSegment` in
+    `pkg/api/runloop/snapshots.go`).
+- **Why:** a tenant can learn the operator's node names from any of them.
+- **Fix ideas:** refusal texts: a reason with no node, and a log line on
+  the server with it. List and audit coverage: callers with host or
+  operator capability keep the real ids; every other caller gets a stable
+  masked id in the same field and header, using the C16 cell-id obscuring
+  approach (Phase 6), with counts unchanged; check first that no SDK, CLI
+  or facade parses these as real node ids. Ids: one masked encoding the
+  cluster can map back to the node, shared by all three, accepting old ids
+  during an upgrade.
+- **Where to start:** `FormatPromoteError` in
+  `pkg/api/clustercreate/overlap.go`; `pkg/api/runloop/cluster_forward.go`;
+  `pkg/api/v1/build.go`; `pkg/api/clustercreate/clustercreate.go` (search
+  `custom_domains: this create's image is held by node`);
+  `internal/service/isolate.go` (search `isolate bundle is bound to
+  worker`); `pkg/api/clusterlist/list.go` (`HeaderAnswered`,
+  `HeaderMissing`); `SecretAuditCoverage` in
+  `internal/service/secret_audit_query.go`; `EncodeNodeAffinity`,
+  `DecodeNodeAffinity` and `JSBundleRefForNode` in `pkg/models/types.go`;
+  `BuiltImagePlacementNode` in `pkg/docker`; `snapshotNodeSegment` and
+  `splitSnapshotID` in `pkg/api/runloop/snapshots.go`.
+- **Effort:** human M (texts and coverage) + M (ids) / CC M + M.
+  **Priority:** P2.
+
+---
+
 ## A sandbox that never moves loses its audit records with its node (audit)
 
 - **What:** a move now carries a sandbox's evidence records (attestation,
@@ -1353,7 +1438,10 @@ the skip.
      mode split, a VM's jail or empty group the root helper could not
      remove after a confirmed kill is also left (the helper logs "host
      stopped, but its jail was not removed" and still lists it in
-     `ListHosts`), and nothing sweeps it.
+     `ListHosts`), and nothing sweeps it. And when `AdoptRunningVMs`
+     adopts a stuck VM again (its row says it should run), the empty held
+     set lets that sandbox's own policy retry, or a quota's end, lift its
+     hold block on its own address (same tenant; older than #1718).
 - **Why:** follow-ups left out of the held-VM fix on purpose: its brief kept
   the warm path unchanged, and 2 needs a new boot step. Found by reading
   the code, not seen live.

@@ -542,6 +542,11 @@ type Placement struct {
 	// full worker fan-out so the bound can never create a silent evidence gap.
 	AuditNodeIDs        []string `json:"audit_node_ids,omitempty"`
 	AuditNodesTruncated bool     `json:"audit_nodes_truncated,omitempty"`
+	// AuditHandoffs are the newest snapshot moves of this sandbox that
+	// carried its audit records, as the leader recorded them after each
+	// swap (fsm_move_audit.go). The audit read checks that the node a move
+	// went to still holds what it took in. Newest maxPlacementAuditHandoffs.
+	AuditHandoffs []AuditHandoff `json:"audit_handoffs,omitempty"`
 
 	ExposedPorts      map[int]string           `json:"exposed_ports,omitempty"`
 	ExposedPortRoutes map[int]ExposedPortRoute `json:"exposed_port_routes,omitempty"`
@@ -588,7 +593,10 @@ type AuditACL struct {
 	OwnerRef            string   `json:"owner_ref"`
 	AuditNodeIDs        []string `json:"audit_node_ids,omitempty"`
 	AuditNodesTruncated bool     `json:"audit_nodes_truncated,omitempty"`
-	ExpiresUnix         int64    `json:"expires_unix,omitempty"`
+	// AuditHandoffs are the placement's at its delete: the post-delete
+	// audit read checks them as it checks a live one's.
+	AuditHandoffs []AuditHandoff `json:"audit_handoffs,omitempty"`
+	ExpiresUnix   int64          `json:"expires_unix,omitempty"`
 	// RetainedVersion is the Raft log index of the delete that created this
 	// row. It provides a deterministic latest-lifecycle ordering without wall
 	// clocks or a second replicated table.

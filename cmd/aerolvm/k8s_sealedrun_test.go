@@ -412,7 +412,7 @@ func TestK8sVerifyCtrlCDeletesTheProbe(t *testing.T) {
 		h.interrupt <- os.Interrupt
 	}()
 	code := h.run("k8s", "verify", "--probe-runtimes", "gvisor")
-	if code != signalExit(os.Interrupt) || !strings.Contains(h.stderr.String(), "aerolvm: interrupted by interrupt") {
+	if code != signalExit(os.Interrupt) || !strings.Contains(h.stderr.String(), "aerolvm: k8s verify stopped (interrupt) before it finished") {
 		t.Fatalf("exit %d, stderr %s", code, h.stderr.String())
 	}
 	var list struct {

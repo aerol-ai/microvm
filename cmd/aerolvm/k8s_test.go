@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
 	"github.com/aerol-ai/microvm/internal/agenttools/agenttoolstest"
@@ -130,6 +131,15 @@ type fakeK8s struct {
 	podReads     int
 	crossOut     string
 	crossErr     error
+	// The sandboxes it holds (hold): each hold asked for, as "runtime image
+	// zone"; the worker each held pod runs on, by name (the holds made are
+	// named probe-1, probe-2, … in order); what makes every hold after the
+	// first fail; and each pod released, in order.
+	holds     []string
+	made      int
+	heldOn    map[string]string
+	secondErr error
+	released  []string
 }
 
 // goodK8s is a clean single-mode install: every check passes.
@@ -152,6 +162,16 @@ func (f *fakeK8s) env() k8sEnv {
 			switch {
 			case args[0] == "get" && args[1] == "aerolnodes":
 				return answer(f.aerolNodes)
+			case args[0] == "get" && args[1] == "pod":
+				node, ok := f.heldOn[args[2]]
+				if !ok {
+					return nil, errors.New(`Error from server (NotFound): pods "` + args[2] + `" not found`)
+				}
+				labels := ""
+				if node != "" {
+					labels = `"aerolvm.io/node":"` + node + `"`
+				}
+				return []byte(`{"metadata":{"name":"` + args[2] + `","labels":{` + labels + `}}}`), nil
 			case args[0] == "get" && args[1] == "pods" && args[3] == "kube-system":
 				return answer(f.dnsPods)
 			case args[0] == "get" && args[1] == "pods" && args[3] == k8sSandboxNS:
@@ -223,12 +243,35 @@ func (f *fakeK8s) env() k8sEnv {
 			if err := f.probeErrs[runtime]; err != nil {
 				return "", err
 			}
-			if strings.Contains(command, k8sCrossMarker) {
-				return f.crossOut, f.crossErr
+			return f.run(runtime, command)
+		},
+		hold: func(_ context.Context, image, runtime, zone string) (*k8sHeld, error) {
+			f.holds = append(f.holds, strings.TrimSpace(runtime+" "+image+" "+zone))
+			if err := f.probeErrs[runtime]; err != nil {
+				return nil, err
 			}
-			return f.probeOut[runtime], f.probeErr
+			if f.made > 0 && f.secondErr != nil {
+				return nil, f.secondErr
+			}
+			f.made++
+			pod := fmt.Sprintf("probe-%d", f.made)
+			return &k8sHeld{pod: pod,
+				run: func(_ context.Context, command string) (string, error) {
+					f.commands = append(f.commands, runtime+" "+image+" "+command)
+					return f.run(runtime, command)
+				},
+				release: func() { f.released = append(f.released, pod) },
+			}, nil
 		},
 	}
+}
+
+// run is what a probe sandbox prints for command.
+func (f *fakeK8s) run(runtime, command string) (string, error) {
+	if strings.Contains(command, k8sCrossMarker) {
+		return f.crossOut, f.crossErr
+	}
+	return f.probeOut[runtime], f.probeErr
 }
 
 func k8sResults(checks []k8sCheck) map[string]string {
@@ -856,6 +899,173 @@ func TestK8sVerifyCommand(t *testing.T) {
 		if code := h.run(args...); code != exitUsage {
 			t.Errorf("%v exited %d, want %d", args, code, exitUsage)
 		}
+	}
+}
+
+// The real hold, through the CLI's API path to the fake AerolVM server: a
+// create named and tagged like any CLI create, in the zone asked for;
+// deleted once by its release however often that runs, and a delete that
+// fails is named with the command to finish it. After Ctrl-C nothing new
+// is made, and a create already under way is let finish, then deleted,
+// unless it outlasts k8sCleanupBound.
+func TestK8sHold(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	hold := k8sHoldFor(h.app, &commonFlags{})
+	observe := func(fn func(s *agenttoolstest.Server)) { h.fake.Observe(fn) }
+	count := func() int { return h.fake.Count() }
+
+	held, err := hold(ctx, "alpine:3.20", "gvisor", "us-east-1b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observe(func(s *agenttoolstest.Server) {
+		req := s.LastCreate
+		if req.Placement == nil || req.Placement.Zone != "us-east-1b" || req.Runtime != "gvisor" || req.Image != "alpine:3.20" ||
+			req.Tags[agenttools.CreatedByTag] != "cli" || !strings.HasPrefix(req.Name, "agent-") {
+			t.Errorf("create %+v", req)
+		}
+	})
+	if out, err := held.run(ctx, "echo held"); err != nil || !strings.Contains(out, "held") {
+		t.Fatalf("run = %q, %v", out, err)
+	}
+	held.release()
+	held.release()
+	observe(func(s *agenttoolstest.Server) {
+		if s.DestroyCalls != 1 {
+			t.Errorf("%d destroy calls, want 1", s.DestroyCalls)
+		}
+	})
+	if count() != 0 {
+		t.Fatal("the held sandbox was left behind")
+	}
+
+	// No zone, no placement; a delete that fails is named.
+	if held, err = hold(ctx, "alpine:3.20", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	observe(func(s *agenttoolstest.Server) {
+		if s.LastCreate.Placement != nil {
+			t.Errorf("placement %+v, want none", s.LastCreate.Placement)
+		}
+		id, s.FailDestroy = s.CreatedIDs[len(s.CreatedIDs)-1], true
+	})
+	held.release()
+	if !strings.Contains(h.stderr.String(), "aerolvm: warning: the probe sandbox "+id+" was not deleted: ") || !strings.Contains(h.stderr.String(), "aerolvm destroy "+id) {
+		t.Fatalf("stderr %q", h.stderr.String())
+	}
+	observe(func(s *agenttoolstest.Server) { s.FailDestroy = false })
+	h.fake.Remove(id)
+
+	// After Ctrl-C, nothing new is made.
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	posts := 0
+	observe(func(s *agenttoolstest.Server) { posts = s.CreatePosts })
+	if _, err := hold(stopped, "alpine:3.20", "", ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("hold after Ctrl-C = %v", err)
+	}
+	observe(func(s *agenttoolstest.Server) {
+		if s.CreatePosts != posts {
+			t.Error("a sandbox was made after Ctrl-C")
+		}
+	})
+
+	// Ctrl-C while the create runs: it finishes, and is deleted at once.
+	// The server goes on with the create after Ctrl-C (opened lets it
+	// through then), as a real one may after the client gave up.
+	interrupted := func(gate chan struct{}, opened bool) error {
+		t.Helper()
+		created := 0
+		observe(func(s *agenttoolstest.Server) { s.CreateGate, posts, created = gate, s.CreatePosts, len(s.CreatedIDs) })
+		hctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { _, err := hold(hctx, "alpine:3.20", "", ""); done <- err }()
+		wait := func(what string, met func(s *agenttoolstest.Server) bool) {
+			t.Helper()
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+				ok := false
+				observe(func(s *agenttoolstest.Server) { ok = met(s) })
+				if ok {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatal(what)
+				}
+			}
+		}
+		wait("the create never reached the server", func(s *agenttoolstest.Server) bool { return s.CreatePosts > posts })
+		cancel()
+		if !opened {
+			return <-done
+		}
+		go func() { time.Sleep(50 * time.Millisecond); close(gate) }()
+		err := <-done
+		wait("the server never made the sandbox", func(s *agenttoolstest.Server) bool { return len(s.CreatedIDs) > created })
+		return err
+	}
+	if err := interrupted(make(chan struct{}), true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("hold interrupted mid-create = %v", err)
+	}
+	observe(func(s *agenttoolstest.Server) { s.CreateGate = nil })
+	if count() != 0 {
+		t.Fatal("a create interrupted by Ctrl-C was left behind")
+	}
+
+	// One that outlasts the bound is cut short.
+	bound := k8sCleanupBound
+	t.Cleanup(func() { k8sCleanupBound = bound })
+	k8sCleanupBound = 20 * time.Millisecond
+	stuck := make(chan struct{})
+	t.Cleanup(func() { close(stuck) })
+	if err := interrupted(stuck, false); err == nil {
+		t.Fatal("a create held past the bound returned no error")
+	}
+}
+
+// Ctrl-C during the run: the probe in flight is stopped, its sandbox is
+// deleted, no other sandbox is made, and the run exits 128+SIGINT with a
+// note instead of a table of half-run checks.
+func TestK8sVerifyInterrupted(t *testing.T) {
+	h := newHarness(t)
+	f := goodK8s()
+	orig := k8sEnvFor
+	t.Cleanup(func() { k8sEnvFor = orig })
+	k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
+		env := f.env()
+		real := orig(a, c, kubeContext)
+		env.probe, env.hold = real.probe, real.hold
+		return env
+	}
+	h.fake.Observe(func(s *agenttoolstest.Server) {
+		s.ExecFunc = func(_ string, _ io.Reader, _ func(byte, []byte), killed <-chan struct{}) (int, string) {
+			select {
+			case h.interrupt <- os.Interrupt:
+			default:
+			}
+			select {
+			case <-killed:
+				return 137, "KILL"
+			case <-time.After(5 * time.Second):
+				// Nothing stopped it: the run goes on as if Ctrl-C did nothing.
+				return 0, ""
+			}
+		}
+	})
+	code := h.run("k8s", "verify")
+	if code != signalExit(os.Interrupt) || !strings.Contains(h.stderr.String(), "aerolvm: k8s verify stopped (interrupt) before it finished") ||
+		strings.Contains(h.stdout.String(), "RESULT") {
+		t.Fatalf("exit %d\nstdout %q\nstderr %q", code, h.stdout.String(), h.stderr.String())
+	}
+	h.fake.Observe(func(s *agenttoolstest.Server) {
+		if s.CreatePosts != 1 || len(s.ExecCommands) != 1 {
+			t.Errorf("%d create(s) and %d exec(s), want one of each", s.CreatePosts, len(s.ExecCommands))
+		}
+	})
+	if h.fake.Count() != 0 {
+		t.Fatal("the probe sandbox was left behind after Ctrl-C")
 	}
 }
 
