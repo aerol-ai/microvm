@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -13,13 +14,14 @@ import (
 func TestDeepCopies(t *testing.T) {
 	d := metav1.Duration{}
 	class := "gp3"
+	cpu := resource.MustParse("1")
 	c := &AerolCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "prod"},
 		Spec: AerolClusterSpec{
 			Version: "v1.0.0", Zones: []string{"a"},
 			Servers:     ServerSpec{Count: 3, NodeSelector: map[string]string{"k": "v"}, Storage: StorageSpec{StorageClassName: &class}},
 			Gateways:    GatewaySpec{MinReplicas: 1, GatewayRef: &GatewayRef{Name: "g"}, Service: GatewayServiceSpec{Annotations: map[string]string{"a": "b"}}},
-			WorkerPools: []WorkerPoolSpec{{Name: "p", Runtimes: []string{"gvisor"}, Images: []string{"x"}, Decommission: DecommissionSpec{DrainWindow: &d, Deadline: &d}}},
+			WorkerPools: []WorkerPoolSpec{{Name: "p", Runtimes: []string{"gvisor"}, Images: []string{"x"}, Decommission: DecommissionSpec{DrainWindow: &d, Deadline: &d}, AgentCPU: &cpu}},
 			Edge:        EdgeSpec{IssuerRef: &IssuerRef{Kind: "ClusterIssuer", Name: "i"}},
 			Security:    SecuritySpec{ExternalCA: &ExternalCASpec{}},
 		},
@@ -32,7 +34,8 @@ func TestDeepCopies(t *testing.T) {
 	cp.Spec.Zones[0] = "changed"
 	cp.Spec.WorkerPools[0].Runtimes[0] = "changed"
 	*cp.Spec.Servers.Storage.StorageClassName = "changed"
-	if c.Spec.Zones[0] != "a" || c.Spec.WorkerPools[0].Runtimes[0] != "gvisor" || class != "gp3" {
+	cp.Spec.WorkerPools[0].AgentCPU.Add(resource.MustParse("1"))
+	if c.Spec.Zones[0] != "a" || c.Spec.WorkerPools[0].Runtimes[0] != "gvisor" || class != "gp3" || cpu.String() != "1" {
 		t.Fatal("the copy shares memory with the original")
 	}
 	n := &AerolNode{Status: AerolNodeStatus{Decommission: &DecommissionStatus{Moved: 1}, Conditions: []metav1.Condition{{Type: "X"}}}}

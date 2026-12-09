@@ -114,25 +114,33 @@ func (s *Service) handleL4WakeTCPConn(conn net.Conn) {
 // WakeAwareL4PortTarget resolves a raw TCP upstream, ensuring the sandbox is
 // awake first. It is shared by raw TCP and TLS-SNI wake proxying.
 func (s *Service) WakeAwareL4PortTarget(ctx context.Context, id string, port int) (string, error) {
+	target, _, err := s.wakeL4Target(ctx, id, port)
+	return target, err
+}
+
+// wakeL4Target is WakeAwareL4PortTarget, with how much longer than
+// l4WakeUpstreamReadyTimeout the dial may need: the time the sandbox's
+// agent may hold the program that listens (programHoldAfterStart).
+func (s *Service) wakeL4Target(ctx context.Context, id string, port int) (string, time.Duration, error) {
 	sandbox, err := s.EnsureSandboxAwakeForHTTP(ctx, id)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if sandbox == nil || sandbox.ContainerIP == "" {
 		fresh, getErr := s.store.Get(ctx, id)
 		if getErr != nil {
-			return "", getErr
+			return "", 0, getErr
 		}
 		sandbox = fresh
 	}
 	if sandbox.ContainerIP == "" {
-		return "", errors.New("sandbox container IP is not available")
+		return "", 0, errors.New("sandbox container IP is not available")
 	}
 	exposure := findExposure(sandbox, port)
 	if exposure == nil || exposure.Protocol == "" || exposure.Protocol == models.ExposedPortProtocolHTTP {
-		return "", fmt.Errorf("sandbox %s does not expose L4 port %d", id, port)
+		return "", 0, fmt.Errorf("sandbox %s does not expose L4 port %d", id, port)
 	}
-	return net.JoinHostPort(sandbox.ContainerIP, strconv.Itoa(port)), nil
+	return net.JoinHostPort(sandbox.ContainerIP, strconv.Itoa(port)), s.programHoldAfterStart(sandbox), nil
 }
 
 // dialL4Upstream connects to addr with retry on any transient dial
@@ -211,7 +219,7 @@ func (s *Service) proxyL4WakeConn(ctx context.Context, id string, port int, down
 		s.logger.Warn("l4 wake pending limit exceeded", "sandbox_id", id, "port", port)
 		return
 	}
-	target, err := s.WakeAwareL4PortTarget(ctx, id, port)
+	target, grace, err := s.wakeL4Target(ctx, id, port)
 	releasePending()
 	if err != nil {
 		s.logger.Warn("l4 wake failed", "sandbox_id", id, "port", port, "error", err)
@@ -225,7 +233,7 @@ func (s *Service) proxyL4WakeConn(ctx context.Context, id string, port int, down
 	}
 	defer releaseActive()
 
-	upstream, err := dialL4Upstream(ctx, target, l4WakeUpstreamReadyTimeout)
+	upstream, err := dialL4Upstream(ctx, target, l4WakeUpstreamReadyTimeout+grace)
 	if err != nil {
 		s.logger.Warn("dial l4 wake upstream failed", "sandbox_id", id, "port", port, "target", target, "error", err)
 		return

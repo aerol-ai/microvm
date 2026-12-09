@@ -101,8 +101,10 @@ func TestCreateRuleFailureClearsAndReportsNothing(t *testing.T) {
 }
 
 // TestDestroyLetsTheAddressGoAfterShutdown: Destroy tells the observer once
-// the VM is down and before the slot is freed; a VM whose shutdown failed
-// may still send, so it keeps its attach (no call) and the error goes back.
+// the VM is down and before the slot is freed; a VM that neither Shutdown
+// nor Kill ended may still send, so it keeps its attach (no call) and its
+// slot, and the error goes back. The Destroy that later ends it tells its
+// own observer, before the slot is freed.
 func TestDestroyLetsTheAddressGoAfterShutdown(t *testing.T) {
 	f := newDriverFixture(t)
 	f.driver.SetNetRules(&fakeNetRules{})
@@ -127,12 +129,24 @@ func TestDestroyLetsTheAddressGoAfterShutdown(t *testing.T) {
 	if _, err := g.driver.Create(context.Background(), gatewayReq(), "sb-stuck", "tok", nil); err != nil {
 		t.Fatal(err)
 	}
-	g.vmm.shutdownErr = errors.New("vmm wedged")
+	g.vmm.shutdownErr, g.vmm.killErr = errors.New("vmm wedged"), errors.New("kill refused")
 	stuck := &fcAddrObserver{}
-	if err := g.driver.Destroy(sbruntime.WithAddressObserver(context.Background(), stuck), &models.Sandbox{ID: "sb-stuck"}); err == nil {
-		t.Fatal("a failed shutdown must be returned")
+	if err := g.driver.Destroy(sbruntime.WithAddressObserver(context.Background(), stuck), &models.Sandbox{ID: "sb-stuck"}); !errors.Is(err, errVMStuck) {
+		t.Fatalf("a VM that did not stop must be returned as stuck: %v", err)
 	}
-	if len(stuck.released) != 0 {
-		t.Fatal("a VM that may still run must keep its attach")
+	if len(stuck.released) != 0 || g.pool.release != 0 {
+		t.Fatalf("a VM that may still run must keep its attach and its slot: released %v, slot releases %d", stuck.released, g.pool.release)
+	}
+	g.vmm.killErr = nil
+	later := &fcAddrObserver{onRelease: func(string) {
+		if g.pool.release != 0 {
+			t.Error("observer told after the slot was freed")
+		}
+	}}
+	if err := g.driver.Destroy(sbruntime.WithAddressObserver(context.Background(), later), &models.Sandbox{ID: "sb-stuck"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(stuck.released) != 0 || len(later.released) != 1 || g.pool.release == 0 {
+		t.Fatalf("released %v then %v, slot releases %d", stuck.released, later.released, g.pool.release)
 	}
 }
