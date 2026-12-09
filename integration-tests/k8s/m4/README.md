@@ -62,6 +62,19 @@ run no longer shows the machine a burst waited for.
 `n1-stats.py` prints p50, p90 and p99 per phase. The plan's targets
 (§6.4) are read against these numbers by hand; the run does not grade them.
 
+It also prints where each phase's creates spent their time: the p50 and
+the mean of every Server-Timing stage over the creates that worked
+(`<phase> stages p50 ms (n=...)` and `<phase> stages mean ms`), read from
+the header on each `N1T` line. The `n1` line in `m4.txt` carries the cold
+creates' p50 and mean lines. In pod mode the driver's stages are `kubepod_*`, on the
+worker's clock, and `kube_*`, from the pod's own timestamps: scheduling,
+the pod sandbox, the init container, the sandbox container, Ready
+(`internal/runtime/kubepod/create_stages.go` lists them). Kubernetes
+writes those timestamps in whole seconds, so read the `kube_*` means, not
+their p50s. Before anything is made, even in a dry run, the run tries
+`n1-stats.py` on a sample of the bench's lines (`.state/<name>/n1-preflight.log`)
+and refuses to start (exit 2) if it cannot read them.
+
 Sandboxes on different workers must stay apart. Each worker has its own
 egress gateway, and a sandbox may talk only to its own worker's gateway.
 The proof checks that from the first sandbox it makes, and again from the
@@ -98,9 +111,9 @@ m7i.xlarge; check them before a run):
 
 | | |
 |---|---|
-| Per hour | $1.290: EKS $0.10, plus 5 machines priced as m7i.xlarge ($0.2016) with Auto Mode's 12% fee and a public IPv4 address, plus 330 GB of gp3 |
-| Planned (151 min) | $3.75; $4.56 if every step takes 1.25 times as long |
-| Worst case | $6.31: nothing torn down by hand, so AWS's timer deletes the cluster at the 4 h TTL, plus half an hour to end, plus $0.50 for ECR, S3, Lambda and logs |
+| Per hour | $1.367: EKS $0.10, plus 5 machines priced as m7i.xlarge ($0.2016) with Auto Mode's 12% fee and a public IPv4 address, plus 1030 GB of gp3 (200 GB per machine, 30 GB for the servers) |
+| Planned (151 min) | $3.94; $4.80 if every step takes 1.25 times as long |
+| Worst case | $6.65: nothing torn down by hand, so AWS's timer deletes the cluster at the 4 h TTL, plus half an hour to end, plus $0.50 for ECR, S3, Lambda and logs |
 | Ceiling | $8: `up` refuses when the worst case passes it |
 
 Both planned and worst case count five machines for the whole run, so the
@@ -235,7 +248,7 @@ Settings (each is checked before anything runs):
 | `M4_RUNTIME_CLASS` | `isolated-sandbox` | the RuntimeClass every sandbox runs on |
 | `M4_TYPES` | `m7i.xlarge,m6i.xlarge,m5.xlarge` | the NodePool's machine types |
 | `M4_MAX_CPU` | 20 | the NodePool's CPU limit |
-| `M4_DISK_GIB` | 60 | each machine's disk |
+| `M4_DISK_GIB` | 200 | each machine's disk. Every sandbox pod and every parked warm-pool pod asks for its whole disk (10 GiB by default), so at 60 GiB about 5 fit on a machine and a burst waited for a new machine with CPU to spare (run m4p-1205f). At 200 the CPU fills first. `cost.py` prices the disk given |
 | `M4_N1_COLD`, `M4_N1_WARM`, `M4_N1_BURST`, `M4_N1_EXEC` | 30, 30, 10, 20 | N1's counts |
 | `M4_ROOM_WAIT` | 600 | how long the run waits for room for the proof's sandboxes, in seconds |
 | `M4_KEEP` | 0 | 1 keeps the cluster when the run stops |

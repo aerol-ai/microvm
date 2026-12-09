@@ -301,7 +301,7 @@ Give every worker that uses the same disk key (`SB_CONFIDENTIAL_KMS_KEY_ARN`) th
 
 ## Step 3: create the sandbox
 
-Create it on the `firecracker-nitro` runtime, with the image named by its digest and an identity that names your role. The create is refused with `409` before anything starts when:
+Create it with `confidential`, the image named by its digest, and an identity that names your role. `confidential` is what sends the create to a node that runs confidential guests: such a node takes no create without it (see [Ask for a confidential node](#ask-for-a-confidential-node)). The SDK sets the runtime to `firecracker-nitro` for you. The create is refused with `409` before anything starts when:
 
 - it has no `awsRoleArn`: the guest needs a role to reach the key;
 - the role's ARN is outside the `aws` partition: the guest calls only the `amazonaws.com` endpoints;
@@ -313,7 +313,7 @@ Create it on the `firecracker-nitro` runtime, with the image named by its digest
     ```ts
     const sandbox = await client.create({
       image: "python@sha256:<64 hex digits>",
-      runtime: "firecracker-nitro",
+      confidential: { profile: "sealed" },
       identity: {
         roleTag: "confidential",
         awsRoleArn: "arn:aws:iam::111122223333:role/aerolvm-payments-confidential",
@@ -325,7 +325,7 @@ Create it on the `firecracker-nitro` runtime, with the image named by its digest
     ```python
     sandbox = client.create(
         image="python@sha256:<64 hex digits>",
-        runtime="firecracker-nitro",
+        confidential={"profile": "sealed"},
         identity={
             "roleTag": "confidential",
             "awsRoleArn": "arn:aws:iam::111122223333:role/aerolvm-payments-confidential",
@@ -336,8 +336,8 @@ Create it on the `firecracker-nitro` runtime, with the image named by its digest
   <TabItem label="Go">
     ```go
     sandbox, err := client.Create(ctx, sdktypes.CreateSandboxOptions{
-        Image:   "python@sha256:<64 hex digits>",
-        Runtime: sdktypes.RuntimeFirecrackerNitro,
+        Image:        "python@sha256:<64 hex digits>",
+        Confidential: &sdktypes.ConfidentialOptions{Profile: "sealed"},
         Identity: &sdktypes.IdentityOptions{
             RoleTag:    "confidential",
             AWSRoleARN: "arn:aws:iam::111122223333:role/aerolvm-payments-confidential",
@@ -352,7 +352,7 @@ Create it on the `firecracker-nitro` runtime, with the image named by its digest
     ```rust
     let sandbox = client.create(CreateOptions {
         image: "python@sha256:<64 hex digits>".into(),
-        runtime: Some("firecracker-nitro".into()),
+        confidential: Some(ConfidentialOptions { profile: Some("sealed".into()), ..Default::default() }),
         identity: Some(IdentityOptions {
             role_tag: "confidential".into(),
             aws_role_arn: "arn:aws:iam::111122223333:role/aerolvm-payments-confidential".into(),
@@ -366,7 +366,7 @@ Create it on the `firecracker-nitro` runtime, with the image named by its digest
     ```java
     Sandbox sandbox = client.create(new CreateOptions()
         .setImage("python@sha256:<64 hex digits>")
-        .setRuntime("firecracker-nitro")
+        .setConfidential(new ConfidentialOptions().setProfile("sealed"))
         .setIdentity(new IdentityOptions()
             .setRoleTag("confidential")
             .setAwsRoleArn("arn:aws:iam::111122223333:role/aerolvm-payments-confidential")));
@@ -374,13 +374,31 @@ Create it on the `firecracker-nitro` runtime, with the image named by its digest
   </TabItem>
 </Tabs>
 
-Inside the sandbox, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE` and `AEROLVM_IDENTITY_TOKEN_FILE` are set as on any sandbox with an identity, so the AWS SDKs use the role at once. So are `AWS_REGION`, your key's region, and `AWS_STS_REGIONAL_ENDPOINTS=regional`, so the SDKs call the same regional STS endpoint the guest does, which the sandbox's egress policy keeps open. The guest sets them itself, from what it measured: the worker hands the sandbox no `env`.
+Inside the sandbox, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE` and `AEROLVM_IDENTITY_TOKEN_FILE` are set as on any sandbox with an identity, so the AWS SDKs use the role. So are `AWS_REGION`, your key's region, and `AWS_STS_REGIONAL_ENDPOINTS=regional`, so the SDKs call the same regional STS endpoint the guest does, which the sandbox's egress policy keeps open. The guest sets them itself, from what it measured: the worker hands the sandbox no `env`.
 
 The sandbox can then stop and start like any Nitro sandbox, by API call, stop timer, `serverless` or the idle timeout. A start boots the guest again, which asks KMS to unwrap the disk key, so it takes a little longer than a start without KMS.
 
+### Your program starts once its token is in place
+
+The guest's agent holds your program until this boot's token is in place, so your program's first AWS call works. This happens on every start, not only the first one.
+
+This is why. The token comes after the agent is up: once the create or the start answers, the worker asks a server for it, and the server releases it only to a key the agent made. The token usually arrives within a few seconds. So your program, and the ports it opens, come up that much later than on a sandbox without a role. The create's and the start's answers do not wait for it.
+
+The agent waits for at most 65 seconds: the minute the worker keeps trying to deliver the token, and a few seconds more. A request that wakes a stopped sandbox (`serverless`) waits that much longer for the port too, so the wake does not give up while the agent holds the program. If the token has not arrived by then, the agent starts your program anyway. The file that `AWS_WEB_IDENTITY_TOKEN_FILE` names is then missing (on the first start) or still holds the token from before the stop (on later starts), which may have expired, and an AWS call fails with a credentials error until the token arrives. The worker keeps trying every 5 minutes after that.
+
+- **Retry if you must not fail.** A program that has to work even then should retry its first call slowly, for at least 5 minutes.
+- **Do not just wait for the file.** After a start the file is already there, with the old token in it, so a wait for the file ends at once. If you would rather wait than retry, wait until the file's modification time is later than your program's own start time.
+
+The agent (`toolboxd`) writes each token to a new file and then renames it into place, so the file is never half written. After the first token, the worker sends a fresh one before the old one expires.
+
 ## Ask for a confidential node
 
-The create above works on a node that runs confidential guests. In a cluster, add `confidential` to the create to make sure it lands on one. The server then sends the create only to such a node. If no node can take it now, the create fails with `409 confidential_unavailable`. It never makes an ordinary sandbox instead.
+Plain and confidential creates use separate nodes:
+
+- A create **with** `confidential` goes only to a node that runs confidential guests. If no node can take it now, the create fails with `409 confidential_unavailable`. It never makes an ordinary sandbox instead.
+- A `firecracker-nitro` create **without** `confidential` goes only to a Nitro node in direct mode. A node that runs confidential guests never takes it, on a single server too. If no node runs Nitro in direct mode, the create fails with `409 placement_unsatisfiable`, and the message says why. It never makes a confidential sandbox you did not ask for.
+
+The same holds for the command. A Nitro sandbox in direct mode runs no `containerCommand`, so a `firecracker-nitro` create without `confidential` that sets one fails with `400 container_command_unsupported`. To run a program, add `confidential`, whose guest measures and runs the command, or use the KVM runtime, `firecracker`.
 
 Placement picks a node by its profile, and for a [sealed env](#sealed-env) also by its env key. It never picks by KMS. But the two kinds of node take different creates:
 
@@ -748,10 +766,10 @@ With `SB_FIRECRACKER_NITRO_PROFILE=sealed`, the host can run nothing in the sand
 - files (read, write, list, upload, download, watch) and git;
 - the code interpreters.
 
-The sandbox's own program runs as it would under Docker: the create's `containerCommand` if it names one, or else the image's `Entrypoint` and `Cmd`, with the image's `Env`, `WorkingDir` and `User`, and the create's [sealed env](#sealed-env) if it has one. The guest measures which program it runs into PCR16 (`cmd=`), and a server releases the token only to a guest that runs the program the create named. So a host that swaps the command gets no token. On a server with a domain, you reach its ports through each port's own [public URL](/public-urls/), which connects to the sandbox's network address. A program that listens only on `127.0.0.1` stays out of the host's reach, so listen on `0.0.0.0` for a port you want to reach. The toolbox port proxy (the `/proxy/<port>/` path) does not reach ports on Firecracker sandboxes yet, so it does not reach a confidential sandbox's ports either. A server without a domain has no port URL of its own: its port URLs use that proxy path, so they answer `403` on a confidential sandbox for now. So a sealed sandbox is a service: it does its work, and you reach it over the network, as you would reach a server you do not log in to.
+The sandbox's own program runs as it would under Docker: the create's `containerCommand` if it names one, or else the image's `Entrypoint` and `Cmd`, with the image's `Env`, `WorkingDir` and `User`, and the create's [sealed env](#sealed-env) if it has one. The guest measures which program it runs into PCR16 (`cmd=`), and a server releases the token only to a guest that runs the program the create named. So a host that swaps the command gets no token. On a server with a domain, you reach its ports through each port's own [public URL](/public-urls/), which connects to the sandbox's network address. A program that listens only on `127.0.0.1` stays out of the host's reach, so listen on `0.0.0.0` for a port you want to reach. The toolbox port proxy (the `/proxy/<port>/` path) reaches an exposed port too. In a sealed sandbox it connects to the sandbox's own network address, never to `127.0.0.1`, so it reaches what a public URL reaches and nothing more. A server without a domain has no port URL of its own: its port URLs use that proxy path. So a sealed sandbox is a service: it does its work, and you reach it over the network, as you would reach a server you do not log in to.
 
 <Aside type="caution">
-In a sealed sandbox, ask every caller for a password or key. Do not trust a caller because of where it comes from. A public URL's calls come from the host. Once the toolbox port proxy reaches Firecracker ports, it will pass calls on from inside the sandbox, from and to the sandbox's own address, over its loopback interface (`lo`). A program that trusts callers on the same machine would trust those calls too: for example a PostgreSQL `pg_hba.conf` line with `samehost`, or a firewall rule that accepts everything on `lo`.
+In a sealed sandbox, ask every caller for a password or key. Do not trust a caller because of where it comes from. A public URL's calls come from the host. The toolbox port proxy passes calls on from inside the sandbox, from and to the sandbox's own address, over its loopback interface (`lo`). A program that trusts callers on the same machine would trust those calls too: for example a PostgreSQL `pg_hba.conf` line with `samehost`, or a firewall rule that accepts everything on `lo`.
 </Aside>
 
 The `open` profile allows everything, as on any sandbox. By default a server releases no token to an `open` guest (`SB_CONFIDENTIAL_PROFILES=sealed`), and a key policy that requires PCR17 = `sealed` gives one nothing either, because the host could run commands inside it and read the key. Keep both: the server's check stops an `open` guest early, and your key policy holds even if a server is set to release to `open` guests.
@@ -817,6 +835,7 @@ A sandbox created with `failover.policy: recreate` is not rebuilt on another wor
 
 ## Limits
 
+- **The program waits for its token.** On a sandbox with a role, your program and its ports come up only once the token is in place, usually a few seconds after the agent. After 65 seconds with no token the program starts anyway, without one. See [Your program starts once its token is in place](#your-program-starts-once-its-token-is-in-place).
 - **Moves keep the disk only.** A running confidential sandbox cannot move with its memory. See [Moves](#moves).
 - **No pause.** Pause promises the memory back, and a confidential VM's memory cannot be saved. Stop it instead; its disk is kept.
 - **Changing the key strands stopped sandboxes.** A stopped sandbox's disk key is wrapped by the key it was made with, and its PCR19 names that key. Start it on a worker with the same `SB_CONFIDENTIAL_KMS_KEY_ARN` and `SB_IDENTITY_ISSUER_URL`.
@@ -841,7 +860,7 @@ A sandbox created with `failover.policy: recreate` is not rebuilt on another wor
 | A create or start waits up to about 7 minutes, then fails at `DISK` | The guest could not reach STS or KMS: an AWS outage, or a network path that drops its calls (the egress gateway, a VPC endpoint, a missing `internal_zone` entry). The guest tries each of its two AWS calls for up to 3.5 minutes before it gives up, and the worker waits for it. A gateway that does not take the sandbox at all fails the boot at once instead. |
 | A create or start fails with `the release of the sandbox's token` | A server refused the guest's document. The audit log's `guest_attestation` record says which check. |
 | A create or start fails with `KMS` and `AccessDeniedException` | Your key policy refused the guest: check PCR0 (after an upgrade), PCR17 and PCR19. |
-| A create or start fails with `STS AssumeRoleWithWebIdentity: HTTP 400` | AWS STS would not take the sandbox's token, so the guest could not become your role. STS's reason follows in the message. The usual cause: the public keys AWS read from your issuer do not have the key that signed the token. That happens when you [host the issuer documents yourself](/sandbox-cloud-identity/#if-you-host-the-issuer-documents-yourself) and your copy is older than the last key change, such as the cluster's switch to server signing. Copy the live JWKS again, then create or start the sandbox again. With the live API as issuer, a cloud may not see a brand-new key for about six minutes (nodes re-read the keys every 30 seconds, and caches keep the list for five minutes): wait, then try again. With `IDPCommunicationError`, AWS could not reach your issuer at all. Also check that the IAM OIDC provider's URL is exactly your `SB_IDENTITY_ISSUER_URL`, with the audience `sts.amazonaws.com`. |
+| A create or start fails with `STS AssumeRoleWithWebIdentity: HTTP 400` | AWS STS would not take the sandbox's token, so the guest could not become your role. STS's reason follows in the message. The usual cause: the public keys AWS read from your issuer do not have the key that signed the token. That happens when you [host the issuer documents yourself](/sandbox-cloud-identity/#if-you-host-the-issuer-documents-yourself) and your copy is older than the last key change, such as the cluster's switch to server signing. Copy the live JWKS again, then create or start the sandbox again. With the live API as issuer, a new key is usually in the list at least 15 minutes before it signs (the [next key](/sandbox-cloud-identity/#rotating-the-signing-key)), so this does not happen. It can still happen in a cluster below version 26, or after a change that makes a key sign at once (see [that list](/sandbox-cloud-identity/#if-you-host-the-issuer-documents-yourself)). Then a cloud may not see the new key for about six minutes (nodes re-read the keys every 30 seconds, and caches keep the list for five minutes): wait, then try again. With `IDPCommunicationError`, AWS could not reach your issuer at all. Also check that the IAM OIDC provider's URL is exactly your `SB_IDENTITY_ISSUER_URL`, with the audience `sts.amazonaws.com`. |
 | 409 `... confidential_unavailable: no node runs confidential sandboxes` | The create has `confidential`, but no node that takes sandboxes runs confidential guests now. `confidentialInfo()` shows `available: false`. If no node offers `firecracker-nitro` at all, the message starts with `runtime "firecracker-nitro" is not offered here` and lists the runtimes that are. |
 | 409 `... confidential_unavailable: no node runs confidential sandboxes with the "open" profile` | No node runs the profile you asked for. `confidentialInfo()` lists the profiles you can ask for. |
 | 409 `... confidential_unavailable: no node opens a sealed env: ...` | The create has a sealed env, but no worker that takes sandboxes has your disk key, your env key and the `sealed` profile. See [Set up the env key](#set-up-the-env-key). |
@@ -849,6 +868,8 @@ A sandbox created with `failover.policy: recreate` is not rebuilt on another wor
 | 409 `... start <id>: confidential_unavailable: its disk key is wrapped by KMS key <key> for issuer <issuer>, and this node uses another KMS key or issuer: ...` | You started a stopped sandbox on a worker whose `SB_CONFIDENTIAL_KMS_KEY_ARN` or `SB_IDENTITY_ISSUER_URL` is not the one it was made with. The message names the sandbox's own key and issuer, never the worker's: the worker's log line, with the sandbox ID, has both. Start it on a worker with the sandbox's key and issuer. See the note on changing the key in [Limits](#limits). Before this release this was a 400. |
 | 409 `... confidential_unavailable: a sealed env needs cluster version 25 on every server` | Run `aerolvm upgrade finalize` after the [upgrade](/cluster/upgrade/). See [In a cluster](#in-a-cluster). |
 | The SDK's `confidential_unavailable` error says `no node opens a sealed env now` | The server you called names no env key, so the SDK sent no create. Either that server has no `SB_CONFIDENTIAL_ENV_KEY_ARN` and `SB_CONFIDENTIAL_ENV_PUBLIC_KEY`, no worker opens a sealed env now, or the cluster is below version 25. |
+| 409 `placement_unsatisfiable: no node in direct mode can take this firecracker-nitro create, ...` | The create has no `confidential`, and every Nitro node runs confidential guests, or the create's placement rule leaves only confidential ones. Add `confidential` to the create. See [Ask for a confidential node](#ask-for-a-confidential-node). |
+| 400 `container_command_unsupported: ...` | A `firecracker-nitro` create without `confidential` set `containerCommand`. A Nitro sandbox in direct mode runs no command. Add `confidential`, or use the `firecracker` runtime. |
 | 400 `invalid confidential create: ...` | The create has `confidential` with another runtime, a template, an image not named by its digest, a profile other than `sealed` or `open`, or a `containerCommand` the guest cannot take: over 768 bytes as JSON, an empty program name, or a NUL byte. |
 | 400 `invalid confidential create: confidential.sealed_env was sealed for ...` | The sealed env was made for another image, `containerCommand` or owner than this create has. The SDKs seal for the create they send, so you see this only if you changed the create after sealing. In Go, set the image and the command before `SealEnv`, and call it again. |
 | 409 `confidential_refused: ... env would reach the guest through the host in the clear` | The create has `confidential` and plain `env`. Put the env in a [sealed env](#sealed-env) instead. |

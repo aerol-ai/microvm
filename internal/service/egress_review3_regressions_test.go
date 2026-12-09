@@ -328,6 +328,7 @@ func TestDetachFailureHoldsUntilTheRetryDetaches(t *testing.T) {
 	gw := &flakyBlocksGateway{fakeGateway: fake, detachErr: fmt.Errorf("%w: detach failed", egress.ErrUnavailable)}
 	svc.SetEgressGateway(gw, nil)
 	sb := seedPolicySandbox(t, svc, models.Sandbox{NetworkAllowOut: []string{"pypi.org"}})
+	markRunning(t, svc, sb) // the retry acts only on a running container
 	if err := svc.attachSandboxEgress(ctx, sb, rt); err != nil {
 		t.Fatal(err)
 	}

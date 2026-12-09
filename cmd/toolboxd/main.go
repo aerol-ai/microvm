@@ -381,7 +381,9 @@ func main() {
 	}
 
 	if len(os.Args) > 1 && !srv.parkedMode {
-		startUserCommandFn(logger, os.Args[1:])
+		// At once, or, on a confidential guest with a cloud identity,
+		// once its first token is written (first_token.go).
+		startProgram(logger, os.Args[1:])
 	}
 
 	// Start the vsock listener alongside HTTP. On Linux guests with a

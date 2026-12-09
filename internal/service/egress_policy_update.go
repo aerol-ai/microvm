@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -120,6 +121,9 @@ func (s *Service) updateNetworkPolicy(ctx context.Context, id string, req models
 	switch old.Status {
 	case models.SandboxStatusCreating, models.SandboxStatusAwaitingRuntime, models.SandboxStatusPassivateFailed:
 		return nil, fmt.Errorf("%w (status %s)", ErrEgressPolicyBusy, old.Status)
+	}
+	if err := s.refuseStuckInstance(old); err != nil {
+		return nil, err
 	}
 	prior, err := s.store.GetSandboxEgressProfiles(ctx, id)
 	if err != nil {
@@ -392,6 +396,25 @@ func unionInstalled(a, b store.InstalledEgress) store.InstalledEgress {
 // finished meanwhile leaves nothing to do.
 func (s *Service) reapplyStoredPolicy(ctx context.Context, id string) error {
 	return s.rebuildEgress(ctx, id, nil, false)
+}
+
+// refuseStuckInstance refuses a policy change for a sandbox whose runtime
+// keeps an instance that would not stop (runtime.StuckReporter: a
+// Firecracker VM whose delete answered 503). Its address stays shut until
+// the VM is gone, so the swap's last step, the lift of its block, would be
+// refused. The stored change would then wait as an apply_failed hold, and
+// once the VM is freed and its address given to the next sandbox, a retry
+// would put this sandbox's policy there. Refused before anything is
+// written, with the runtime's error (a capacity error: 503, retry shortly).
+func (s *Service) refuseStuckInstance(sb *models.Sandbox) error {
+	rt, err := s.runtimeForSandbox(sb)
+	if err != nil {
+		return nil // the change fails on its own further on
+	}
+	if r, ok := rt.(runtime.StuckReporter); ok {
+		return r.StuckInstance(sb.ID)
+	}
+	return nil
 }
 
 // transitionUnfinished reports whether sb has an installed record: its last

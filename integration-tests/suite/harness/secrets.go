@@ -805,7 +805,7 @@ func awaitUnitActive(t *testing.T, target, unit string, timeout time.Duration) b
 		if err != nil {
 			t.Logf("is-active %s on %s: %v", unit, target, err)
 		}
-		time.Sleep(2 * time.Second)
+		time.Sleep(unitPollInterval)
 	}
 	return false
 }
@@ -813,6 +813,12 @@ func awaitUnitActive(t *testing.T, target, unit string, timeout time.Duration) b
 // unitStableWindow is how long a unit must stay up to count as started.
 // A variable so the harness's own tests need not wait it out.
 var unitStableWindow = 20 * time.Second
+
+// unitPollInterval is how often awaitUnitActive and unitStaysActive ask
+// systemctl is-active. A package var, as holdersPollInterval is, so the
+// offline tests need not sleep real seconds (fastPolls); the live suite
+// keeps this value. A 2 s poll keeps a 20 s window ten polls long.
+var unitPollInterval = 2 * time.Second
 
 // unitStaysActive reports whether unit stays active, with no new restarts,
 // for window. sandboxd is Type=simple with Restart=always: a daemon its boot
@@ -828,7 +834,7 @@ func unitStaysActive(t *testing.T, target, unit string, window time.Duration) bo
 		return lastNonEmptyLine(out)
 	}
 	before := restarts()
-	for deadline := time.Now().Add(window); time.Now().Before(deadline); time.Sleep(2 * time.Second) {
+	for deadline := time.Now().Add(window); time.Now().Before(deadline); time.Sleep(unitPollInterval) {
 		out, _ := SSHRun(t, target, "sudo systemctl is-active "+unit+" || true")
 		if lastNonEmptyLine(out) != "active" {
 			return false

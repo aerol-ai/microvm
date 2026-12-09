@@ -17,6 +17,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/testport"
+	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/hashicorp/raft"
 )
 
@@ -82,12 +83,18 @@ func TestClusterTwoNodeReplication(t *testing.T) {
 	// happens either via the NotifyJoin event (fast path) or the periodic
 	// reconcile loop (slow path) once the follower's gossiped RaftAddr arrives.
 	waitForVoter(t, leader, "follower", 10*time.Second)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := leader.RecordPlacement(ctx, "sb-replicate", nil, PlacementSecrets{}); err != nil {
-		t.Fatalf("leader RecordPlacement: %v", err)
-	}
+	// waitForVoter reads the leader's latest Raft configuration, which
+	// takes the follower in as a voter the moment the leader appends that
+	// entry, before the follower has answered once. From then on the leader
+	// needs the follower for its quorum: it steps down if it has not heard
+	// from it within LeaderLeaseTimeout, and a follower that hears no
+	// heartbeat for a HeartbeatTimeout starts an election. Both are 250 ms in
+	// this package's tests (TestMain). On a slow runner a write right after
+	// waitForVoter failed with ErrNotLeader. recordPlacementAfterVoterJoins
+	// first waits until the follower knows a leader and has caught up
+	// through that leader's read index (which needs both voters), then
+	// writes, and retries while no leader can take the write.
+	recordPlacementAfterVoterJoins(t, follower, leader, "sb-replicate", nil)
 
 	// Poll the follower's FSM until it sees the placement (or times out).
 	deadline := time.Now().Add(10 * time.Second)
@@ -172,31 +179,120 @@ func TestFollowerWriteForwardsToLeader(t *testing.T) {
 	}
 }
 
-// startInternalApplyServer mounts a minimal /v1/cluster/internal/apply route
-// onto the supplied listener and returns the running server. We can't import
-// pkg/api/v1 here without an import cycle, so the route contract is inlined.
+// whileLeaderUnavailable runs write until it returns anything other than
+// "no leader can take this" (IsLeaderUnavailable) or
+// whileLeaderUnavailableWait passes, and returns its last error. That error
+// is a retryable signal in production (the caller refreshes the leader and
+// retries). In a test it comes from a leader that stepped down between two
+// steps: a two-node leader does once it has not heard from its one other
+// voter for 250 ms (TestMain), and leftover clusters gossiping on 127.0.0.1
+// can perturb leadership too. A write passed here must be safe to run
+// again. When it took more than one try, the test log says how many, so a
+// run that only passed on a retry shows it.
+func whileLeaderUnavailable(t *testing.T, write func() error) error {
+	t.Helper()
+	start := time.Now()
+	tries, err := retryWhileLeaderUnavailable(write, whileLeaderUnavailableWait, 100*time.Millisecond)
+	if tries > 1 {
+		t.Logf("whileLeaderUnavailable: %d tries in %s (last error: %v)", tries, time.Since(start).Round(time.Millisecond), err)
+	}
+	return err
+}
+
+// whileLeaderUnavailableWait bounds whileLeaderUnavailable's retries: on a
+// starved runner a two-node pair can take several elections to settle.
+const whileLeaderUnavailableWait = 20 * time.Second
+
+// retryWhileLeaderUnavailable is whileLeaderUnavailable's loop: write is run
+// until it returns nil or an error other than IsLeaderUnavailable, or wait
+// passes, with gap between tries. It returns how many tries it made.
+func retryWhileLeaderUnavailable(write func() error, wait, gap time.Duration) (tries int, err error) {
+	deadline := time.Now().Add(wait)
+	for {
+		tries++
+		err = write()
+		if err == nil || !IsLeaderUnavailable(err) || !time.Now().Before(deadline) {
+			return tries, err
+		}
+		time.Sleep(gap)
+	}
+}
+
+// removeMemberEventually force-removes a member with remove under
+// whileLeaderUnavailable, each try with its own context, so no try is cut
+// short by a deadline shorter than the retries. ErrUnknownMember on a later
+// try means an earlier try's remove committed but its answer was lost in a
+// leader change: the member is gone, which is what was asked. On the first
+// try it is a real error.
+func removeMemberEventually(t *testing.T, remove func(ctx context.Context) error) error {
+	t.Helper()
+	tries := 0
+	return whileLeaderUnavailable(t, func() error {
+		tries++
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		err := remove(ctx)
+		if tries > 1 && errors.Is(err, ErrUnknownMember) {
+			return nil
+		}
+		return err
+	})
+}
+
 // forwardApplyEventually forwards an encoded command to the current leader,
-// retrying on ErrNotLeader until a short deadline. ErrNotLeader is a retryable
-// signal in production (the caller refreshes the leader and retries); under the
-// full suite, leftover clusters gossiping on 127.0.0.1 can momentarily perturb
-// leadership right as we forward, so single-shot asserts flake. This mirrors the
-// real caller's retry semantics.
+// retrying while no leader can take it (whileLeaderUnavailable). This
+// mirrors the real caller's retry semantics.
 func forwardApplyEventually(t *testing.T, c *Cluster, payload []byte) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		err := c.forwardApplyToLeader(context.Background(), payload)
-		if err == nil {
-			return
-		}
-		if errors.Is(err, ErrNotLeader) && time.Now().Before(deadline) {
-			time.Sleep(100 * time.Millisecond)
-			continue
-		}
+	if err := whileLeaderUnavailable(t, func() error {
+		return c.forwardApplyToLeader(context.Background(), payload)
+	}); err != nil {
 		t.Fatalf("forwardApplyToLeader: %v", err)
 	}
 }
 
+// writeAfterVoterJoins is a two-node test's first write after waitForVoter:
+// it waits until the follower knows a leader and has caught up
+// (waitForLeader), then runs write under whileLeaderUnavailable.
+// waitForVoter alone returns before the follower has answered once, and the
+// leader can still lose its two-voter quorum then
+// (TestClusterTwoNodeReplication says how).
+func writeAfterVoterJoins(t *testing.T, follower *Cluster, write func() error) error {
+	t.Helper()
+	waitForLeader(t, follower, writeAfterVoterJoinsWait)
+	return whileLeaderUnavailable(t, write)
+}
+
+// writeAfterVoterJoinsWait bounds the wait for a just-joined pair to work.
+// 10 s ran out in a -race container at --cpus=2 on a loaded host (the pair
+// lost its leader again and again before the follower caught up); the wait
+// returns as soon as it holds, so a healthy run pays nothing for it.
+const writeAfterVoterJoinsWait = 30 * time.Second
+
+// recordPlacementAfterVoterJoins is writeAfterVoterJoins for a placement
+// that c records for itself. The incarnation is minted once and sent on
+// every try: without one, RecordPlacement mints a new incarnation per call
+// when its own FSM does not hold the row yet, so a retry after a lost answer
+// (the entry committed, then the leader stepped down before it replied)
+// would be refused with ErrIncarnationConflict.
+func recordPlacementAfterVoterJoins(t *testing.T, follower, c *Cluster, sandboxID string, spec *models.CreateSandboxRequest) {
+	t.Helper()
+	incarnationID, err := MintIncarnationID()
+	if err != nil {
+		t.Fatalf("MintIncarnationID: %v", err)
+	}
+	if err := writeAfterVoterJoins(t, follower, func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return c.RecordPlacement(ctx, sandboxID, spec, PlacementSecrets{IncarnationID: incarnationID})
+	}); err != nil {
+		t.Fatalf("%s RecordPlacement(%s): %v", c.SelfNodeID(), sandboxID, err)
+	}
+}
+
+// startInternalApplyServer mounts a minimal /v1/cluster/internal/apply route
+// onto the supplied listener and returns the running server. We can't import
+// pkg/api/v1 here without an import cycle, so the route contract is inlined.
 func startInternalApplyServer(t *testing.T, c *Cluster, ln net.Listener) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()

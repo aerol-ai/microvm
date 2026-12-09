@@ -26,6 +26,8 @@ spec:
   # must keep sandboxes apart on it, with no cluster-wide deny to lean on.
   networkPolicy: DefaultAllow
   networkPolicyEventLogs: Disabled
+  # M4_DISK_GIB (200): each sandbox and parked pod asks for its whole
+  # disk, 10 GiB by default, so a small disk fills before the CPUs do.
   ephemeralStorage:
     size: "@@DISK_GIB@@Gi"
   tags:

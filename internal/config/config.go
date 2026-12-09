@@ -2054,6 +2054,14 @@ type Config struct {
 	// feature off: create refuses `identity` and the documents 404. Every
 	// node of a cluster must carry the same value. SB_IDENTITY_ISSUER_URL.
 	IdentityIssuerURL string
+	// IdentityKeyLead is how long the next signing key is in the JWKS
+	// before a rotation may make it sign, so caches and copies of the JWKS
+	// hold it before any token names it. The node that adds the next key
+	// stamps it with its own value, so set the same on every node. Longer
+	// gives copies of the issuer documents that are made on a schedule time
+	// to pick it up. SB_IDENTITY_KEY_LEAD, a duration from 6m to 24h
+	// (cloudidentity.MinNextKeyLead, MaxNextKeyLead); default 15m.
+	IdentityKeyLead time.Duration
 
 	// PATTokenPrevious is also accepted as the PAT during a rotation, in
 	// constant time; nodes always send PATToken. Set it on every node with
@@ -3843,6 +3851,9 @@ func load(keyTool bool) (Config, error) {
 	if err := validateIdentityIssuer(&cfg); err != nil {
 		return Config{}, err
 	}
+	if err := cfg.loadIdentityKeyLead(); err != nil {
+		return Config{}, err
+	}
 	if err := loadConfidential(&cfg); err != nil {
 		return Config{}, err
 	}
@@ -4599,6 +4610,23 @@ func (c *Config) loadReadyLeaderGrace() error {
 		return fmt.Errorf("SB_READY_LEADER_GRACE must be a positive duration such as 10s, got %q", v)
 	}
 	c.ReadyLeaderGrace = d
+	return nil
+}
+
+// loadIdentityKeyLead reads SB_IDENTITY_KEY_LEAD strictly: a typo, or a lead
+// too short to cover the 30 s re-read and the 5 min JWKS cache, stops the
+// boot rather than quietly let a new key sign before clouds can see it.
+func (c *Config) loadIdentityKeyLead() error {
+	c.IdentityKeyLead = cloudidentity.DefaultNextKeyLead
+	v := strings.TrimSpace(os.Getenv("SB_IDENTITY_KEY_LEAD"))
+	if v == "" {
+		return nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < cloudidentity.MinNextKeyLead || d > cloudidentity.MaxNextKeyLead {
+		return fmt.Errorf("SB_IDENTITY_KEY_LEAD must be a duration from %s to %s, such as 15m, got %q", cloudidentity.MinNextKeyLead, cloudidentity.MaxNextKeyLead, v)
+	}
+	c.IdentityKeyLead = d
 	return nil
 }
 

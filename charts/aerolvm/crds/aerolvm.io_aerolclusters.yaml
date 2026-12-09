@@ -538,6 +538,22 @@ spec:
                 items:
                   description: WorkerPoolSpec is one kind of worker machine.
                   properties:
+                    agentCPU:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: |-
+                        AgentCPU is the CPU of each worker's agent container (sandboxd) in
+                        this pool, as both its request and its limit, so the pod stays
+                        Guaranteed. It takes the place of worker.agent.resources' CPU (500m
+                        by default) for this pool only; the agent's memory is unchanged. The
+                        runtime container, which holds the sandboxes, gets that much less of
+                        the machine (sizeWorker). For Firecracker KVM pools, whose agent
+                        can run short of CPU at 500m (docs: kubernetes/node-pools). At least
+                        100m. Ignored in pod mode, which has no sandbox share to give up.
+                        Empty: the chart's value.
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
                     decommission:
                       description: DecommissionSpec times a worker's decommission
                         (§10.5).

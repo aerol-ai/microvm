@@ -28,6 +28,27 @@ pool's owner knows its size. */}}
 {{- if and (eq $offers.firecracker "nitro") (not $alloc) }}
 {{- fail (printf "cluster.workerPools %s: Firecracker on Nitro needs machine.allocatableMemoryMiB, the machine's allocatable memory in MiB less its Nitro memory pool (unless the node lists the pool as hugepages), such as 8018 for an m7i.xlarge with a 6 GiB pool (docs: kubernetes/node-pools)" .name) }}
 {{- end }}
+{{- /* agentCPU, the pool's sandboxd CPU: whole or decimal CPUs or
+millicores, at least 100m (less starves sandboxd), refused here rather
+than by the operator when it makes the pool's first worker. An unquoted
+decimal in a values file (agentCPU: 1.5) reaches the AerolCluster as a
+number with a fraction, which the CRD (an integer or a string) refuses
+only when Helm applies it, after the render passed. */}}
+{{- if and (hasKey . "agentCPU") (not (kindIs "invalid" .agentCPU)) }}
+{{- $v := .agentCPU }}
+{{- if and (kindIs "float64" $v) (ne (floor $v) $v) }}
+{{- fail (printf "cluster.workerPools %s: agentCPU (%v) is a decimal number; quote it, such as \"1.5\"" .name $v) }}
+{{- end }}
+{{- $cpu := toString $v }}
+{{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?|[0-9]+m)$" $cpu) }}
+{{- fail (printf "cluster.workerPools %s: agentCPU (%s) must be CPUs, at least 100m, such as \"1\", \"1.5\" or \"1500m\"" .name $cpu) }}
+{{- end }}
+{{- $milli := 0.0 }}
+{{- if hasSuffix "m" $cpu }}{{ $milli = float64 (trimSuffix "m" $cpu) }}{{ else }}{{ $milli = mulf (float64 $cpu) 1000 }}{{ end }}
+{{- if lt $milli 100.0 }}
+{{- fail (printf "cluster.workerPools %s: agentCPU (%s) is under 100m, too little for sandboxd; give at least \"100m\", such as \"1\" or \"1500m\"" .name $cpu) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- $name := include "aerolvm.name" . }}
 {{- $workerNS := .Values.cluster.workerNamespace }}

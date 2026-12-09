@@ -302,6 +302,13 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 		writeMsg(w, http.StatusBadRequest, err.Error())
 		return Decision{}, false
 	}
+	// A firecracker-nitro create without the field goes only to a node in
+	// direct mode, whose guest starts no command: one with a command would
+	// answer 201 and never run it, so it is refused here, with its code.
+	if err := models.RefuseNitroDirectCommand(&req); err != nil {
+		writeError(w, http.StatusBadRequest, models.ErrorCodeContainerCommandUnsupported, err.Error())
+		return Decision{}, false
+	}
 	// Publish the normalized spec on the wire before any forward so the
 	// target acts on the same request the router placed.
 	if opts.SyncBody {

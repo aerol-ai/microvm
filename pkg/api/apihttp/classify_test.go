@@ -17,6 +17,7 @@ import (
 	"github.com/containerd/errdefs"
 	"google.golang.org/grpc/codes"
 
+	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/privmode"
 	"github.com/aerol-ai/microvm/internal/rootclient"
@@ -49,6 +50,7 @@ func TestClassify(t *testing.T) {
 	}{
 		{"not found", store.ErrNotFound, http.StatusNotFound, 0, "", ErrKindNotFound},
 		{"token visibility invalid", service.ErrTokenVisibilityInvalid, http.StatusBadRequest, 0, "", ErrKindOther},
+		{"identity rotation before the next key may sign", fmt.Errorf("rotate: %w", cloudidentity.ErrNextKeyNotReady), http.StatusConflict, 0, "", ErrKindOther},
 		{"token visibility unavailable", fmt.Errorf("%w: needs a domain", service.ErrTokenVisibilityUnavailable), http.StatusBadRequest, 0, "", ErrKindOther},
 		{"token visibility conflict", service.ErrTokenVisibilityConflict, http.StatusConflict, 0, "", ErrKindOther},
 		{"sandbox token request invalid", fmt.Errorf("%w: expires_in is required", service.ErrSandboxTokenInvalid), http.StatusBadRequest, 0, "", ErrKindOther},
@@ -71,6 +73,7 @@ func TestClassify(t *testing.T) {
 		// (issue #1343).
 		{"image pull unavailable", fmt.Errorf("%w: image pull for %q backing off after recent failure", models.ErrImagePullUnavailable, "r.example/a:1"), http.StatusServiceUnavailable, imagePullRetryAfterSeconds, models.ErrorCodeImagePullUnavailable, ErrKindOther},
 		{"cluster finalization", service.ErrClusterFinalizationUnavailable, http.StatusServiceUnavailable, 5, "", ErrKindOther},
+		{"port record unavailable", fmt.Errorf("%w: cluster: remove exposed port: no leader", service.ErrPortRecordUnavailable), http.StatusServiceUnavailable, 5, "", ErrKindOther},
 		{"wake circuit open", service.ErrWakeCircuitOpen, http.StatusServiceUnavailable, 60, "", ErrKindOther},
 		{"manually stopped", service.ErrSandboxManuallyStopped, http.StatusConflict, 0, "", ErrKindOther},
 		{"not running", service.ErrSandboxNotRunning, http.StatusConflict, 0, "", ErrKindSandboxNotRunning},
@@ -137,6 +140,12 @@ func TestClassify(t *testing.T) {
 		// A placement rule no node satisfies: 409 with its code and no
 		// Retry-After (waiting gives no node a label); malformed is a 400.
 		{"placement unsatisfiable", models.PlacementUnsatisfiableError(map[string]string{"zone": "z1"}), http.StatusConflict, 0, models.ErrorCodePlacementUnsatisfiable, ErrKindOther},
+		// A plain firecracker-nitro create: no node in direct mode is the
+		// same 409; a command its guest would never run is a coded 400.
+		{"no Nitro node in direct mode", models.NitroDirectUnavailableError(false), http.StatusConflict, 0, models.ErrorCodePlacementUnsatisfiable, ErrKindOther},
+		{"a confidential node for a plain Nitro create", fmt.Errorf("worker w-1: %w", models.NitroDirectUnavailableError(true)), http.StatusConflict, 0, models.ErrorCodePlacementUnsatisfiable, ErrKindOther},
+		{"a command on plain Nitro", models.RefuseNitroDirectCommand(&models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro, ContainerCommand: []string{"sh"}}),
+			http.StatusBadRequest, 0, models.ErrorCodeContainerCommandUnsupported, ErrKindOther},
 		{"placement invalid", fmt.Errorf("%w: bad", models.ErrInvalidPlacement), http.StatusBadRequest, 0, "", ErrKindUnclassified},
 		{"control plane without placement rules", cluster.ErrPlacementRulesUnsupported, http.StatusServiceUnavailable, 0, "", ErrKindOther},
 		// A no-runtime create bound to one node whose default is weaker: 409
@@ -393,8 +402,10 @@ func TestClassifySendsProductRefusalsWhole(t *testing.T) {
 		{"confidential invalid", func(m string) error { return fmt.Errorf("%w: %s", models.ErrInvalidConfidential, m) }},
 		{"warm pool invalid", func(m string) error { return fmt.Errorf("%w: %s", models.ErrWarmPoolInvalid, m) }},
 		{"identity role denied", func(m string) error { return fmt.Errorf("%w: %s", service.ErrIdentityRoleDenied, m) }},
+		{"identity next key too new", func(m string) error { return fmt.Errorf("%w: %s", cloudidentity.ErrNextKeyNotReady, m) }},
 		{"team quota exceeded", func(m string) error { return fmt.Errorf("%w: %s", models.ErrTeamQuotaExceeded, m) }},
 		{"placement unsatisfiable", func(m string) error { return fmt.Errorf("%w: %s", models.ErrPlacementUnsatisfiable, m) }},
+		{"container command unsupported", func(m string) error { return fmt.Errorf("%w: %s", models.ErrContainerCommandUnsupported, m) }},
 		{"default runtime too weak", func(m string) error { return fmt.Errorf("%w: %s", models.ErrDefaultRuntimeTooWeak, m) }},
 		{"recreate unfenceable", func(m string) error { return fmt.Errorf("%w: %s", service.ErrRecreateUnfenceable, m) }},
 		{"mount uses the node's credentials", func(m string) error { return fmt.Errorf("mount 0: %w: %s", models.ErrMountNodeCredentials, m) }},
