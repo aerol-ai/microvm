@@ -159,6 +159,9 @@ func (d *Driver) forgetLink(name string) {
 	if l != nil {
 		l.client.CloseIdleConnections()
 	}
+	// The pod's toolboxd, and the port list it held, go with it
+	// (allowed_ports.go).
+	d.allowed.Forget(name)
 }
 
 // ErrPlainToolboxCall is a call to a pod-mode sandbox that is not https:

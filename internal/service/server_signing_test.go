@@ -33,6 +33,8 @@ type signingServer struct {
 	endAt int64
 	// stale: this server lost contact with the leader.
 	stale bool
+	// pendingKeys opens the next-key gate.
+	pendingKeys bool
 }
 
 func (c *signingServer) PlacementViewStale() bool {
@@ -66,6 +68,15 @@ func (c *signingServer) ServerSigningGate(force bool) cluster.ServerSigningGate 
 	return g
 }
 func (c *signingServer) IsLeader() bool { return c.leader }
+
+// IdentityPendingKeysAllowed is the next-key gate (cluster
+// IdentityPendingKeyGate): shut unless a test opens it, as on a cluster
+// below the version that knows next keys.
+func (c *signingServer) IdentityPendingKeysAllowed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pendingKeys
+}
 
 func (c *signingServer) WriteServerSigning(_ context.Context, w cluster.ServerSigningWrite, force bool) (cluster.ServerSigning, error) {
 	c.mu.Lock()

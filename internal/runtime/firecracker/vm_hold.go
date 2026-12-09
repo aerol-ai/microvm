@@ -274,6 +274,10 @@ func (d *Driver) freeSandboxSlot(ctx context.Context, sandboxID string, allow, d
 		if releasing != nil {
 			releasing(slot.GuestIP)
 		}
+		// The VM is down, and its agent with it: the port list it held is
+		// forgotten before the slot can go to another sandbox
+		// (allowed_ports.go).
+		d.allowed.Forget(slot.GuestIP)
 	}
 	if err := d.pool.Release(ctx, sandboxID); err != nil {
 		d.logger.Warn("firecracker destroy: pool release failed", "sandbox_id", sandboxID, "error", err)

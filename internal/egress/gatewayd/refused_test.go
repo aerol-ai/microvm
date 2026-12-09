@@ -22,7 +22,9 @@ import (
 // (unknown_source) on each listener of each mode, and a connection a
 // per-binary rule covers whose program it cannot name (binary_unknown).
 // A caller that is no sandbox gets no audit event: there is no sandbox
-// to file it under.
+// to file it under. A sandbox the gateway serves still gets one for its
+// own denial (dns_not_allowed), so the guard on the sandbox ID drops only
+// the first kind.
 func TestGatewayCountsEveryRefusedCaller(t *testing.T) {
 	podMode := func(t *testing.T) *running {
 		r := startExplicit(t, t.TempDir())
@@ -43,6 +45,8 @@ func TestGatewayCountsEveryRefusedCaller(t *testing.T) {
 	// program. Neither test gateway can trace one (no procid socket).
 	perBinary := &egress.Spec{ID: "sb-bin", IP: lo, AllowOut: []string{"api.example.com"},
 		Rules: []egresspolicy.RuleSpec{{Host: "api.example.com", Ports: []uint16{443}, Binaries: []string{"/usr/bin/git"}}}}
+	// allowsPyPI is a sandbox at lo whose rules allow pypi.org only.
+	allowsPyPI := &egress.Spec{ID: "sb-dns", IP: lo, AllowOut: []string{"pypi.org"}}
 	connect := func(target string) func(*testing.T, *running) {
 		return func(t *testing.T, r *running) {
 			if code := proxyConnect(t, r.cfg.ProxyPort, target); code != 403 {
@@ -50,13 +54,13 @@ func TestGatewayCountsEveryRefusedCaller(t *testing.T) {
 			}
 		}
 	}
-	lookup := func(network string) func(*testing.T, *running) {
+	lookup := func(network, name string, rcode int) func(*testing.T, *running) {
 		return func(t *testing.T, r *running) {
-			m := new(dns.Msg).SetQuestion("pypi.org.", dns.TypeA)
+			m := new(dns.Msg).SetQuestion(dns.Fqdn(name), dns.TypeA)
 			resp, _, err := (&dns.Client{Net: network, Timeout: 2 * time.Second}).Exchange(m,
 				net.JoinHostPort("127.0.0.1", strconv.Itoa(int(r.cfg.DNSPort))))
-			if err != nil || resp.Rcode != dns.RcodeRefused {
-				t.Fatalf("DNS over %s = %v, %v; want REFUSED", network, resp, err)
+			if err != nil || resp.Rcode != rcode {
+				t.Fatalf("DNS over %s for %s = %v, %v; want rcode %d", network, name, resp, err, rcode)
 			}
 		}
 	}
@@ -83,11 +87,12 @@ func TestGatewayCountsEveryRefusedCaller(t *testing.T) {
 		reason string
 	}{
 		{"pod mode, proxy, no sandbox", podMode, nil, connect("pypi.org:443"), proxy.ReasonUnknownSource},
-		{"pod mode, DNS over UDP, no sandbox", podMode, nil, lookup("udp"), dnsfilter.ReasonUnknownSrc},
-		{"pod mode, DNS over TCP, no sandbox", podMode, nil, lookup("tcp"), dnsfilter.ReasonUnknownSrc},
+		{"pod mode, DNS over UDP, no sandbox", podMode, nil, lookup("udp", "pypi.org", dns.RcodeRefused), dnsfilter.ReasonUnknownSrc},
+		{"pod mode, DNS over TCP, no sandbox", podMode, nil, lookup("tcp", "pypi.org", dns.RcodeRefused), dnsfilter.ReasonUnknownSrc},
 		{"pod mode, a program a rule names", podMode, perBinary, connect("api.example.com:443"), proxy.ReasonBinaryUnknown},
+		{"pod mode, a name the sandbox's rules do not allow", podMode, allowsPyPI, lookup("udp", "evil.example", dns.RcodeNameError), dnsfilter.ReasonNotAllowed},
 		{"transparent, proxy, no sandbox", transparent, nil, redirected, proxy.ReasonUnknownSource},
-		{"transparent, DNS, no sandbox", transparent, nil, lookup("udp"), dnsfilter.ReasonUnknownSrc},
+		{"transparent, DNS, no sandbox", transparent, nil, lookup("udp", "pypi.org", dns.RcodeRefused), dnsfilter.ReasonUnknownSrc},
 		{"transparent, a program a rule names", transparent, perBinary, redirected, proxy.ReasonBinaryUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

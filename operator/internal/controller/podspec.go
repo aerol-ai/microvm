@@ -309,6 +309,11 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 		}
 		mergeSelector(&pod.Spec, in.Pool.NodeSelector)
 		pod.Spec.Tolerations = append(pod.Spec.Tolerations, in.Pool.Tolerations...)
+		// Before sizeWorker, which gives the runtime container what the
+		// agent's new limit leaves.
+		if err := setAgentCPU(&pod.Spec, in.Pool.AgentCPU); err != nil {
+			return nil, fmt.Errorf("worker pool %s: %w", in.Pool.Name, err)
+		}
 		if PodModeWorker(&pod.Spec) {
 			// Its sandboxes are pods of their own on other machines: the
 			// worker pod keeps its template's small size and reports the
@@ -646,6 +651,30 @@ func sizeWorker(spec *corev1.PodSpec, m v1.MachineSpec) error {
 	}
 	rl := corev1.ResourceList{corev1.ResourceCPU: cpu, corev1.ResourceMemory: mem}
 	spec.Containers[i].Resources = corev1.ResourceRequirements{Requests: rl, Limits: rl.DeepCopy()}
+	return nil
+}
+
+// setAgentCPU gives the agent container a pool's agentCPU as both its CPU
+// request and limit (request equals limit keeps the pod Guaranteed, §8.1),
+// leaving its memory as the template has it. Nil keeps the template's
+// (worker.agent.resources). A value of 0 or less is refused: it would leave
+// sandboxd with no CPU, or with no limit at all.
+func setAgentCPU(spec *corev1.PodSpec, cpu *resource.Quantity) error {
+	if cpu == nil {
+		return nil
+	}
+	if cpu.Sign() <= 0 {
+		return fmt.Errorf("agentCPU %s must be more than 0", cpu.String())
+	}
+	a := &spec.Containers[containerIndex(spec.Containers, AgentContainer)].Resources
+	if a.Requests == nil {
+		a.Requests = corev1.ResourceList{}
+	}
+	if a.Limits == nil {
+		a.Limits = corev1.ResourceList{}
+	}
+	a.Requests[corev1.ResourceCPU] = cpu.DeepCopy()
+	a.Limits[corev1.ResourceCPU] = cpu.DeepCopy()
 	return nil
 }
 

@@ -311,3 +311,80 @@ func TestIdentityRoleCacheIsBounded(t *testing.T) {
 		t.Fatalf("the kept entry was not served from the cache: %+v fetches %d", resp, fetches-before)
 	}
 }
+
+// TestIdentityPendingKeyWriteGate: on a real one-server cluster the leader
+// proposes no key set with a next key while a member may not know it.
+// Below the version the write is refused before it reaches the log (the
+// log does not grow), and so it is after the version's first write while
+// a live member reports an older build. From a finalized rollout to the
+// version it is taken, and once the set holds a next key a laggard in
+// gossip does not shut the set out of its own writes.
+func TestIdentityPendingKeyWriteGate(t *testing.T) {
+	c, cleanup := newTestCluster(t, "id-next-gate", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	ctx := context.Background()
+	now := time.Now()
+	a := identityKeyRec(t, 0, now)
+	n := pendingRec(t, 1, now, now.Add(cloudidentity.DefaultNextKeyLead))
+	if _, err := c.WriteIdentity(ctx, IdentityWriteRequest{Keys: &IdentityKeysWrite{Keys: []cloudidentity.KeyRecord{a}}}); err != nil {
+		t.Fatal(err)
+	}
+	withNext := IdentityWriteRequest{Keys: &IdentityKeysWrite{ExpectedGeneration: 1, Keys: []cloudidentity.KeyRecord{a, n}}}
+	refused := func(step string) {
+		t.Helper()
+		last := c.raft.raft.LastIndex()
+		if _, err := c.WriteIdentity(ctx, withNext); !errors.Is(err, ErrClusterVersion) {
+			t.Fatalf("%s: a next key = %v, want ErrClusterVersion", step, err)
+		}
+		if c.raft.raft.LastIndex() != last {
+			t.Fatalf("%s: the refused write reached the log", step)
+		}
+		if c.IdentityPendingKeysAllowed() {
+			t.Fatalf("%s: the gate is open", step)
+		}
+	}
+	self := c.gossip.selfMember()
+	self.FSMOpsVersion, self.Alive = fsmOpsVersion, true
+	old := recreateCandidate("wkr-old", "worker", 10)
+	old.FSMOpsVersion = identityPendingKeyFSMOpsVersion - 1
+	seedGossipView(t, c, []Member{self, old})
+
+	refused("no active version")
+	setActive(t, c, 1, identityPendingKeyFSMOpsVersion-1, 0, "r-1")
+	refused("one version below")
+	c.fsm.mu.Lock()
+	c.fsm.activeVersion = nil
+	c.fsm.publishActiveLocked()
+	c.fsm.mu.Unlock()
+	setActive(t, c, 1, identityPendingKeyFSMOpsVersion, 0, "")
+	refused("the version's first write, with an older worker")
+
+	setActive(t, c, 1, identityPendingKeyFSMOpsVersion, identityPendingKeyFSMOpsVersion-1, "r-2")
+	if !c.IdentityPendingKeysAllowed() {
+		t.Fatal("a finalized rollout to the version did not open the gate")
+	}
+	resp, err := c.WriteIdentity(ctx, withNext)
+	if err != nil || resp.Keys == nil || !resp.Keys.HasPending() {
+		t.Fatalf("a next key at the version = %+v %v", resp, err)
+	}
+	// The set holds a next key: a reseal of it goes through even on the
+	// version's first write with a laggard in gossip.
+	c.fsm.mu.Lock()
+	c.fsm.activeVersion = &ActiveVersion{FV: identityPendingKeyFSMOpsVersion}
+	c.fsm.publishActiveLocked()
+	c.fsm.mu.Unlock()
+	resealed := n.Clone()
+	resealed.SealedPrivate = append([]byte("resealed:"), n.SealedPrivate...)
+	if _, err := c.WriteIdentity(ctx, IdentityWriteRequest{Keys: &IdentityKeysWrite{ExpectedGeneration: resp.Keys.Generation, Keys: []cloudidentity.KeyRecord{a, resealed}}}); err != nil {
+		t.Fatalf("a reseal of a set that holds a next key = %v", err)
+	}
+	var nc *Cluster
+	if nc.IdentityPendingKeysAllowed() || (&Cluster{}).IdentityPendingKeysAllowed() {
+		t.Fatal("a cluster with no FSM opened the gate")
+	}
+	// A set with no next key needs no gate.
+	if err := (&Cluster{fsm: newPlacementFSM()}).pendingKeyWriteAllowed(IdentityWriteRequest{Keys: &IdentityKeysWrite{Keys: []cloudidentity.KeyRecord{a}}}); err != nil {
+		t.Fatalf("a set with no next key = %v", err)
+	}
+}

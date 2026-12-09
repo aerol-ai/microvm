@@ -38,6 +38,9 @@ type mainProgramState struct {
 	// stopping is set once toolboxd has handled a stop signal
 	// (markStopping). No main program starts after that.
 	stopping bool
+	// stopCh is closed when stopping is set, for a start that waits
+	// (first_token.go); made on first use, so a zero value works.
+	stopCh chan struct{}
 }
 
 var mainProgram = &mainProgramState{state: mainProgramNone}
@@ -65,8 +68,28 @@ func (m *mainProgramState) lockForStart() bool {
 func (m *mainProgramState) markStopping() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if ch := m.stopChLocked(); !m.stopping {
+		close(ch)
+	}
 	m.stopping = true
 	return int(userCommandPID.Load())
+}
+
+// stoppingCh is closed once toolboxd is stopping.
+func (m *mainProgramState) stoppingCh() <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stopChLocked()
+}
+
+func (m *mainProgramState) stopChLocked() chan struct{} {
+	if m.stopCh == nil {
+		m.stopCh = make(chan struct{})
+		if m.stopping {
+			close(m.stopCh)
+		}
+	}
+	return m.stopCh
 }
 
 func (m *mainProgramState) started(pid int) {
