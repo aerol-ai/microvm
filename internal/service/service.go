@@ -711,7 +711,10 @@ type Service struct {
 	// gVisor sandbox's imported row is stored (moved_in_rows), not held
 	// here, so an agent restart before its start does not lose it.
 	moveTargets moveTargets
-	movesIn     moveFences
+	// moveAudits is what this node last handed off and took in per moved
+	// sandbox, for the leader's compare (audit_move_carry.go).
+	moveAudits moveAuditMemo
+	movesIn    moveFences
 	// moveInChecks is, per sandbox imported here, its live move-in check
 	// (checkMovedIn), which starts or drops the import when the leader
 	// does not. moveTimers holds every pending move check, and

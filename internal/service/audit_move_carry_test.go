@@ -295,7 +295,7 @@ func TestMoveCarriesTheSandboxsEvidence(t *testing.T) {
 				t.Fatalf("the target's read = %v", got)
 			}
 			from, err := dst.AuditCarriedFrom(ctx, "sb-kms", "inc-1")
-			if err != nil || len(from) != 1 || from[0] != (cluster.AuditCarriedSource{NodeID: "worker-a", Complete: true}) {
+			if err != nil || len(from) != 1 || from[0].NodeID != "worker-a" || !from[0].Complete || len(from[0].Handoffs) != 1 {
 				t.Fatalf("carried from = %+v, %v", from, err)
 			}
 
@@ -1720,4 +1720,83 @@ func TestAuditCarriedFromRereadsANewGeneration(t *testing.T) {
 func pinRecord(ctx context.Context, svc *Service, ev SecretAuditEvent) (SecretAuditEvent, bool, error, error) {
 	pin, err := svc.appendPinnedSecretAuditRecord(ctx, ev, nil)
 	return pin.linked, pin.pinned, pin.shipErr, err
+}
+
+// Each side remembers its half of the move for the leader's compare: the
+// source what it handed off, the target what it took in, and the two are
+// the same summary.
+func TestMoveRemembersItsAuditSummary(t *testing.T) {
+	ctx := context.Background()
+	src, dst, _, _, _, done := kmsAuditPair(t, false, nil)
+	defer done()
+	emitAudit(t, src, auditRec("att-1", "sb-kms", "inc-1", KindGuestAttestation))
+	if _, ok := src.HandedOffAudit("sb-kms"); ok {
+		t.Fatal("a summary before any move")
+	}
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
+		t.Fatalf("release = %q", got)
+	}
+	if err := dst.ImportMove(ctx, "sb-kms", "worker-a", nil); err != nil {
+		t.Fatal(err)
+	}
+	handed, ok1 := src.HandedOffAudit("sb-kms")
+	imported, ok2 := dst.ImportedAudit("sb-kms")
+	if !ok1 || !ok2 || handed != imported || handed.From != "worker-a" || handed.To != "worker-b" || handed.Records != 1 || !handed.Complete || len(handed.Handoff) != 64 {
+		t.Fatalf("handed %+v (%v), imported %+v (%v)", handed, ok1, imported, ok2)
+	}
+	if _, ok := dst.ImportedAudit("sb-other"); ok {
+		t.Fatal("a summary for a sandbox that never moved")
+	}
+}
+
+// The cluster recorded a move from a deleted node: the read checks that a
+// node that answered still holds that handoff. One that took it in at the
+// move but no longer holds it keeps the deleted node in removed, even for a
+// carried kind, and the hint names the move.
+func TestRemovedRuleCatchesADroppedHandoff(t *testing.T) {
+	recorded := []cluster.AuditHandoff{{From: "node-old", To: "node-new", Handoff: strings.Repeat("a", 64), Records: 4, Complete: true, Index: 9}}
+	for _, tc := range []struct {
+		name        string
+		holds       []string
+		err         error
+		wantRemoved []string
+		wantHint    bool
+	}{
+		{name: "the holder still holds it", holds: []string{strings.Repeat("a", 64)}},
+		{name: "the holder dropped it", holds: []string{strings.Repeat("b", 64)}, wantRemoved: []string{"node-old"}, wantHint: true},
+		{name: "the holder cannot say", err: errors.New("old peer"), wantRemoved: []string{"node-old"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Service{
+				cluster: &deniedMembersCluster{
+					stubMembersCluster: &stubMembersCluster{
+						Noop:    cluster.NewNoop("node-self", "http://self", ""),
+						members: []cluster.Member{{NodeID: "node-self", Alive: true}, {NodeID: "node-new", InternalURL: "https://new", Alive: true}},
+						placement: cluster.Placement{SandboxID: "sb-moved", OwnerNodeID: "node-new", AuditNodeIDs: []string{"node-old", "node-new"},
+							AuditHandoffs: recorded},
+					},
+					denied: map[string]bool{"node-old": true},
+				},
+				testAuditFetcher: &fakeCarriedFetcher{
+					fakeAuditFetcher: fakeAuditFetcher{pages: map[string]cluster.AuditPeerPage{"node-new": {}}},
+					carried:          map[string][]cluster.AuditCarriedSource{"node-new": {{NodeID: "node-old", Complete: true, Handoffs: tc.holds}}},
+					err:              tc.err,
+				},
+			}
+			t.Cleanup(s.CloseSecretAuditSink)
+			page, err := s.ListSecretAudit(context.Background(), "sb-moved", SecretAuditQuery{Limit: 10, Kind: KindGuestAttestation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(page.Coverage.Removed, tc.wantRemoved) {
+				t.Fatalf("coverage %+v, want removed %v", page.Coverage, tc.wantRemoved)
+			}
+			if got := strings.Contains(page.Coverage.Hint, "no longer holds: 4 records moved from node-old to node-new"); got != tc.wantHint {
+				t.Fatalf("hint %q, want the dropped move named: %v", page.Coverage.Hint, tc.wantHint)
+			}
+		})
+	}
+	if droppedAuditHandoffs(nil, []string{"x"}, nil, nil) != nil || droppedAuditHint(nil) != "" {
+		t.Fatal("nothing recorded, nothing dropped")
+	}
 }

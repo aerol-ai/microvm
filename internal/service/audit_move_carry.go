@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -203,6 +204,7 @@ func (s *Service) handOffAudit(ctx context.Context, sb *models.Sandbox, incarnat
 		s.logger.Warn("cluster: a moving sandbox has more audit records than a move carries; the oldest stay here",
 			"sandbox_id", sb.ID, "carried", len(carried), "left", left)
 	}
+	s.moveAudits.handed(sb.ID, cluster.AuditHandoff{From: self, To: target, Handoff: linked.EventHash, Records: len(carried), Complete: h.Complete()})
 	return moveAudit{Handoff: &linked, Records: carried}, nil
 }
 
@@ -544,6 +546,7 @@ func (s *Service) importMoveAudit(id, incarnationID, ownerRef, source string, a 
 		return fmt.Errorf("write the carried audit records: %w", err)
 	}
 	auditMoveImportsTotal.Add(1)
+	s.moveAudits.imported(id, cluster.AuditHandoff{From: source, To: self, Handoff: handoff.EventHash, Records: len(a.Records), Complete: h.Complete()})
 	return nil
 }
 
@@ -586,7 +589,7 @@ func (s *Service) AuditCarriedFrom(ctx context.Context, sandboxID, incarnationID
 			switch ev.Kind {
 			case auditlog.KindAuditImport:
 				if hdr, err := auditlog.ParseImportHeader(ev.Ref); err == nil {
-					imports = append(imports, carriedImport{source: hdr.Source, handoff: hdr.HandoffID})
+					imports = append(imports, carriedImport{source: hdr.Source, handoff: hdr.HandoffID, hash: hdr.Hash})
 				}
 			case auditlog.KindAuditHandoff:
 				if h, err := auditlog.ParseHandoff(ev.Ref); err == nil {
@@ -609,6 +612,7 @@ func (s *Service) AuditCarriedFrom(ctx context.Context, sandboxID, incarnationID
 	// The newest carry from a source speaks for it: a later move from the
 	// same node carries everything the earlier one did.
 	latest := map[string]bool{}
+	held := map[string][]string{}
 	var order []string
 	for _, c := range imports {
 		h, ok := handoffs[c.handoff]
@@ -616,17 +620,18 @@ func (s *Service) AuditCarriedFrom(ctx context.Context, sandboxID, incarnationID
 			order = append(order, c.source)
 		}
 		latest[c.source] = ok && h.Complete()
+		held[c.source] = append(held[c.source], c.hash)
 	}
 	out := make([]cluster.AuditCarriedSource, 0, len(order))
 	for _, src := range order {
-		out = append(out, cluster.AuditCarriedSource{NodeID: src, Complete: latest[src]})
+		out = append(out, cluster.AuditCarriedSource{NodeID: src, Complete: latest[src], Handoffs: held[src]})
 	}
 	return out, nil
 }
 
 // carriedImport is one audit_import header AuditCarriedFrom read.
 type carriedImport struct {
-	source, handoff string
+	source, handoff, hash string
 }
 
 // carriedFromState is what AuditCarriedFrom read of one sandbox lifetime,
@@ -679,3 +684,50 @@ func (s *Service) auditRetentionDays() int {
 		return min(days, auditlog.MaxRetentionDays)
 	}
 }
+
+// moveAuditMemo is, per sandbox, what this node last handed off (as a
+// move's source) and took in (as its target): what the leader compares
+// after an import (cluster.MoveAuditReporter, fsm_move_audit.go). One entry
+// per sandbox, replaced by its next move; in memory only, since the leader
+// asks within the move that wrote it.
+type moveAuditMemo struct {
+	mu       sync.Mutex
+	handOffs map[string]cluster.AuditHandoff
+	imports  map[string]cluster.AuditHandoff
+}
+
+func (m *moveAuditMemo) handed(id string, h cluster.AuditHandoff) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.handOffs == nil {
+		m.handOffs = map[string]cluster.AuditHandoff{}
+	}
+	m.handOffs[id] = h
+}
+
+func (m *moveAuditMemo) imported(id string, h cluster.AuditHandoff) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.imports == nil {
+		m.imports = map[string]cluster.AuditHandoff{}
+	}
+	m.imports[id] = h
+}
+
+// HandedOffAudit is what this node handed off at its last export of id.
+func (s *Service) HandedOffAudit(id string) (cluster.AuditHandoff, bool) {
+	s.moveAudits.mu.Lock()
+	defer s.moveAudits.mu.Unlock()
+	h, ok := s.moveAudits.handOffs[id]
+	return h, ok
+}
+
+// ImportedAudit is what this node took in at its last import of id.
+func (s *Service) ImportedAudit(id string) (cluster.AuditHandoff, bool) {
+	s.moveAudits.mu.Lock()
+	defer s.moveAudits.mu.Unlock()
+	h, ok := s.moveAudits.imports[id]
+	return h, ok
+}
+
+var _ cluster.MoveAuditReporter = (*Service)(nil)
