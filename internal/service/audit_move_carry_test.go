@@ -1292,10 +1292,24 @@ func TestHandoffPinUnderAHangingWitness(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	if took := time.Since(start); took > moveAuditPinBudget+time.Second {
+	took := time.Since(start)
+	// The rule is one pin budget in all: the first pin spends its budget at
+	// the witness and trips the latch, and the seven others skip without
+	// calling it. Count the witness's calls instead of holding the wall
+	// time to the budget: the wall time also holds the eight records'
+	// writes, fsynced one after another on the sink's one writer, which a
+	// loaded CI runner stretched past a second (3.6 s in all, with one
+	// budget spent; Actions job 148632844997).
+	if n := hang.calls.Load(); n != 1 {
+		t.Fatalf("eight handoffs side by side called the witness %d times in %s; want 1, one pin budget in all", n, took)
+	}
+	// A loose bound for what the count cannot see: no handoff waited out
+	// its lock wait (30 s here) or a regular ship's 10 s read and 10 s
+	// write. Under CPU and fsync load the eight writes alone took 5.4 s.
+	if took > moveAuditPinLockWait/2 {
 		t.Fatalf("eight handoffs side by side took %s; the budget is %s", took, moveAuditPinBudget)
 	}
-	if !svc.witnessShipFailing.Load() || secretAuditWitnessFailures.Value() == failures || hang.calls.Load() == 0 {
+	if !svc.witnessShipFailing.Load() || secretAuditWitnessFailures.Value() == failures {
 		t.Fatalf("a pin that ran out of budget was not counted as a witness failure (failing %v, calls %d)", svc.witnessShipFailing.Load(), hang.calls.Load())
 	}
 	if !strings.Contains(logs.String(), "did not answer within a handoff pin") {
@@ -1304,7 +1318,8 @@ func TestHandoffPinUnderAHangingWitness(t *testing.T) {
 	start = time.Now()
 	calls := hang.calls.Load()
 	_, ok, shipErr, err := pinRecord(ctx, svc, auditRec("h-next", "sb", "inc", auditlog.KindAuditHandoff))
-	if err != nil || ok || !errors.Is(shipErr, errMoveAuditPinSkipped) || hang.calls.Load() != calls || time.Since(start) > time.Second {
+	// It skips without a call; the time only shows it spent no budget.
+	if err != nil || ok || !errors.Is(shipErr, errMoveAuditPinSkipped) || hang.calls.Load() != calls || time.Since(start) > moveAuditPinBudget {
 		t.Fatalf("a pin after a failed one: ok=%v ship=%v err=%v calls +%d after %s", ok, shipErr, err, hang.calls.Load()-calls, time.Since(start))
 	}
 	written := 0
@@ -1991,8 +2006,11 @@ func TestHandoffPinOnADegradedWitnessKeepsAGvisorMoveInBudget(t *testing.T) {
 	}
 	pinned, busy, _, slowest := burst("a")
 	t.Logf("first burst: %d pinned, %d busy; the slowest took %s", pinned, busy, slowest.Round(10*time.Millisecond))
-	// The bound adds 2 s for the unpinned records' own writes, 64 at once.
-	inBudget := moveAuditCheckpointPinLockWait + moveAuditPinBudget + 2*time.Second
+	// The bound adds 100 ms for each of the 64 records' own writes, fsynced
+	// one after another on the sink's one writer (a loaded CI runner once
+	// spent 1.1 s on eight; TestHandoffPinUnderAHangingWitness). It still
+	// catches a pin that waits out a 10 s or 30 s lock wait.
+	inBudget := moveAuditCheckpointPinLockWait + moveAuditPinBudget + 64*100*time.Millisecond
 	if pinned == 0 || busy == 0 || slowest > inBudget || svc.witnessShipFailing.Load() {
 		t.Fatalf("first burst: %d pinned, %d busy, slowest %s, latch %v", pinned, busy, slowest, svc.witnessShipFailing.Load())
 	}
@@ -2038,7 +2056,18 @@ func TestHandoffPinsWakeWhenTheLatchTrips(t *testing.T) {
 			}(i)
 		}
 		wg.Wait()
-		if took := time.Since(start); took > secretAuditWitnessReadTimeout+time.Second {
+		took := time.Since(start)
+		// The pins came back while the regular ship still holds the lock in
+		// its write: the latch woke them. Without the wake they wait for the
+		// lock until that write's own 10 s timeout. The wall time also holds
+		// the eight records' writes, fsynced one after another, so it is
+		// bounded only by that timeout.
+		select {
+		case err := <-shipped:
+			t.Fatalf("the pins came back only after the regular ship let go of the lock (ship err %v, after %s)", err, took)
+		default:
+		}
+		if took > secretAuditWitnessShipTimeout {
 			t.Fatalf("pins behind a hung read took %s", took)
 		}
 		// The regular ship is still in its write, holding the lock; the
@@ -2076,7 +2105,10 @@ func TestHandoffPinsWakeWhenTheLatchTrips(t *testing.T) {
 				t.Fatalf("a waiting pin = %v, want skipped", err)
 			}
 		}
-		if took := time.Since(start); took > time.Second {
+		// Skipped while the lock is still held: woken, not timed out (their
+		// wait is 30 s). The time, which holds four fsynced writes, is
+		// bounded only at half that.
+		if took := time.Since(start); took > moveAuditPinLockWait/2 {
 			t.Fatalf("waiting pins took %s to wake", took)
 		}
 		svc.auditWitnessShipMu.Unlock()
