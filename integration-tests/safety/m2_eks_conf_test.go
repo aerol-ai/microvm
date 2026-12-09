@@ -190,6 +190,7 @@ var m2eNone = map[string]string{
 	"placeholder": "a stand-in value for a remote answer",
 	"state":       "a dry run writes no run state",
 	"guard":       "a dry run may do what a paid run is refused (M2E_PREBUILT), and skips nothing",
+	"note":        "a dry run only prints one line more, and skips nothing (the call itself goes through x)",
 }
 
 // Every command a dry run skips is remote, or a local tool the preflight
@@ -276,6 +277,7 @@ func TestM2EKSDrySkippedLocalCommands(t *testing.T) {
 		"m2-eks/proof.sh:audited_on":            "none:verdict; test:TestM2EKSAuditReadsEveryPage",
 		"m1/m1-lib.sh:result":                   "none:verdict",
 		"m1/m1-lib.sh:x":                        "none:placeholder",
+		"m1/m1-lib.sh:cluster_up":               "none:note",
 		"m1/m1-lib.sh:kr":                       "remote:kubectl",
 		"m1/m1-lib.sh:tfout":                    "remote:terraform",
 		"m1/m1-lib.sh:refresh_credentials":      "remote:aws",

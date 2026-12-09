@@ -119,7 +119,7 @@ behave() {
 		b.WriteString(shellFunc(t, "m2-eks/m2-eks.sh", fn))
 	}
 	b.WriteString(m2eLine(t, "stop_run") + "\n")
-	for _, fn := range []string{"bounded", "refresh_credentials", "detach", "teardown_detached"} {
+	for _, fn := range []string{"bounded", "refresh_credentials", "detach", "teardown_detached", "cluster_up"} {
 		b.WriteString(shellFunc(t, "m1/m1-lib.sh", fn))
 	}
 	b.WriteString(string(src[i:]))
