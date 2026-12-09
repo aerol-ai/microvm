@@ -1363,7 +1363,7 @@ cli() {
     # The files conf_wall keeps verify's output in, before the mask: their
     # modes while verify runs.
     for a in "$sd/conf-wall.raw.json" "${cli_raw_err:-/nonexistent}"; do
-      { stat -f %Lp "$a" 2>/dev/null || stat -c %a "$a" 2>/dev/null || echo none; } | tr -d '\n'
+      { stat -c %a "$a" 2>/dev/null || stat -f %Lp "$a" 2>/dev/null || echo none; } | tr -d '\n'
       printf ' '
     done > "$sd/wall-raw-modes"
     case "${WALL:-pass}" in
