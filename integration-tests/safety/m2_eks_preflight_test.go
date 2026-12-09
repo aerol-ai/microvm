@@ -457,7 +457,8 @@ result INFO api "$(tr '\n' '|' < "$sd/api.log")"`)
 
 // m2eAuditPages is a stand-in audit API of PAGES pages, one record of each
 // kind from w1 a page, each its own (event_id k-a, k-r; with DUP the same
-// two on every page, as a server that sends a record again would); page
+// two on every page, as a server that sends a record again would; with
+// DUPX the same two with a field that differs on each page); page
 // W2AT (the last by default) also holds the target's (w2). Page k names
 // "p<k>" as its next cursor (from page LOOP on, p1 again). Page FAILAT
 // answers FAILCODE with FAILBODY instead.
@@ -472,12 +473,15 @@ api() {
   c="${2##*cursor=}"
   [[ "$c" == "$2" ]] || k=$(( ${c#p} + 1 ))
   if [[ "$k" == "${FAILAT:-0}" ]]; then echo "$FAILCODE"; echo "$FAILBODY"; return 0; fi
-  local id="$k"
-  [[ -z "${DUP:-}" ]] || id=dup
-  a='{"event_id":"'$id'-a","kind":"guest_attestation","reason":"verified","result":"success","node_id":"w1"}'
-  r='{"event_id":"'$id'-r","kind":"identity.token_issued","reason":"release=attested","result":"success","node_id":"w1"}'
+  local id="$k" more="" wa wr
+  [[ -z "${DUP:-}${DUPX:-}" ]] || id=dup
+  [[ -z "${DUPX:-}" ]] || more=',"page":"'$k'"'
+  a='{"event_id":"'$id'-a","kind":"guest_attestation","reason":"verified","result":"success","node_id":"w1"'$more'}'
+  r='{"event_id":"'$id'-r","kind":"identity.token_issued","reason":"release=attested","result":"success","node_id":"w1"'$more'}'
+  wa='{"event_id":"'$id'-wa","kind":"guest_attestation","reason":"verified","result":"success","node_id":"w2"'$more'}'
+  wr='{"event_id":"'$id'-wr","kind":"identity.token_issued","reason":"release=attested","result":"success","node_id":"w2"'$more'}'
   ev="$a,$r"
-  (( k != ${W2AT:-$PAGES} )) || ev+=",${a/w1/w2},${r/w1/w2}"
+  (( k != ${W2AT:-$PAGES} )) || ev+=",$wa,$wr"
   next="p$k"
   [[ -z "${LOOP:-}" || $k -lt $LOOP ]] || next=p1
   echo 200
@@ -547,6 +551,9 @@ func TestM2EKSAuditReadCutShortIsNotProven(t *testing.T) {
 			[]string{`NOT-PROVEN conf-move-release sb-e on the target w2: 1 verified attestations, 1 tokens released after one there (want at least 1 of each; the read's coverage {"answered":["w1","w2"]}); the audit read was cut short (page 2 answered 503: busy)`, "INFO reads-x 2"}},
 		// The same records sent again under new cursors count once.
 		{"records sent again count once", `PAGES=3 DUP=1`, "audited conf-x sb-e 3",
+			[]string{"FAIL conf-x sb-e: 2 verified attestations, 2 tokens released after one (want at least 3 of each)", "INFO reads-x 3"}},
+		// The same record again with a field more: one event ID, one record.
+		{"a record sent again with a field more counts once", `PAGES=3 DUPX=1`, "audited conf-x sb-e 3",
 			[]string{"FAIL conf-x sb-e: 2 verified attestations, 2 tokens released after one (want at least 3 of each)", "INFO reads-x 3"}},
 		// A read that runs past its time limit (AUDIT_MAX_SECONDS, 900 in a
 		// run; 0 here) is cut short too.
