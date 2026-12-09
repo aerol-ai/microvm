@@ -3,6 +3,7 @@ package firecracker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -372,6 +373,106 @@ func TestAllowedPortsAcrossLifecycle(t *testing.T) {
 			t.Fatalf("pushes = %v", got)
 		}
 	})
+}
+
+// pushOnFirstDial runs fn on the first vsock dial, then dials as next does.
+// A KVM start's first dial is its handshake, just after the VM resumed:
+// the moment a push from the service could land.
+type pushOnFirstDial struct {
+	next VsockDialer
+	once sync.Once
+	fn   func()
+}
+
+func (p *pushOnFirstDial) Dial(ctx context.Context, socketPath string, cid, port uint32) (io.ReadWriteCloser, error) {
+	p.once.Do(p.fn)
+	return p.next.Dial(ctx, socketPath, cid, port)
+}
+
+// A push that lands while a KVM start is still adopting the resumed agent is
+// kept: the start records the saved list before the VM resumes, never after.
+func TestPushDuringAKVMStartIsKept(t *testing.T) {
+	tb := newFakeGuestToolboxd(t)
+	f := newDriverFixture(t)
+	tb.wire(f.driver)
+	ip := kvmCreate(t, f, "sb-race")
+	if err := f.driver.Stop(context.Background(), "sb-race"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	f.driver.SetVsockDialer(&pushOnFirstDial{next: f.vsock, fn: func() {
+		// An expose of 8080 while the start runs.
+		syncPorts(t, f.driver, ip, []int{8080})
+	}})
+	state, err := f.driver.StartWithIdentity(context.Background(), "sb-race", "sb-race", "tok")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	syncPorts(t, f.driver, state.ContainerIP, []int{8080}) // the start's own sync
+	if got := tb.pushes(); !slices.Equal(got, []string{`{"ports":[8080]}`}) {
+		t.Fatalf("pushes = %v; the start's saved list overwrote the push made during it", got)
+	}
+}
+
+// A KVM start that fails after the list was recorded leaves the address
+// unknown, so the next start's sync pushes.
+func TestFailedKVMStartForgetsTheList(t *testing.T) {
+	f := newDriverFixture(t)
+	ip := kvmCreate(t, f, "sb-failstart")
+	if err := f.driver.Stop(context.Background(), "sb-failstart"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	f.client.patchVMErr = errors.New("resume refused")
+	if _, err := f.driver.StartWithIdentity(context.Background(), "sb-failstart", "sb-failstart", "tok"); err == nil {
+		t.Fatal("the start succeeded")
+	}
+	if _, known := f.driver.allowed.Held(ip); known {
+		t.Fatal("a failed start left the saved list recorded")
+	}
+}
+
+// The manifest's key is part of the stop's file format: a stop by this
+// sandboxd and a start by another must read it the same way.
+func TestManifestAllowedPortsJSON(t *testing.T) {
+	const head = `{"version":1,"sandbox_id":"sb-1","vsock_cid":3`
+	for _, tc := range []struct {
+		name  string
+		json  string
+		want  []int
+		known bool
+	}{
+		{name: "no key: unknown (a stop by an older sandboxd)", json: head + `}`},
+		{name: "an empty list: known, holds none", json: head + `,"allowed_ports":[]}`, want: []int{}, known: true},
+		{name: "a list", json: head + `,"allowed_ports":[8080]}`, want: []int{8080}, known: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var m sandboxSnapshotManifest
+			if err := json.Unmarshal([]byte(tc.json), &m); err != nil {
+				t.Fatal(err)
+			}
+			if (m.AllowedPorts != nil) != tc.known {
+				t.Fatalf("AllowedPorts = %v, want known=%v", m.AllowedPorts, tc.known)
+			}
+			if tc.known && !slices.Equal(*m.AllowedPorts, tc.want) {
+				t.Fatalf("AllowedPorts = %v, want %v", *m.AllowedPorts, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		ports *[]int
+		want  string
+	}{
+		{ports: nil, want: ""},
+		{ports: &[]int{}, want: `"allowed_ports":[]`},
+		{ports: &[]int{3000, 8080}, want: `"allowed_ports":[3000,8080]`},
+	} {
+		raw, err := json.Marshal(sandboxSnapshotManifest{Version: 1, AllowedPorts: tc.ports})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.want == "" && strings.Contains(string(raw), "allowed_ports") || tc.want != "" && !strings.Contains(string(raw), tc.want) {
+			t.Fatalf("manifest JSON %s, want %q", raw, tc.want)
+		}
+	}
 }
 
 func TestGuestToolboxAddr(t *testing.T) {

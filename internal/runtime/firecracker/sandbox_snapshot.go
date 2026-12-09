@@ -625,6 +625,22 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	if err := shareSockets(ctx, handle); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: share the VM's sockets: %w", sandboxID, err)
 	}
+	// The restored agent holds the list its memory was saved with, on this
+	// slot's address (a moved VM's too: it takes the new address and keeps
+	// its memory). Recorded before the VM resumes, so a push that lands once
+	// it runs is never overwritten by the saved list. Not recorded:
+	// unknown, and the next push is sent. A start that fails from here
+	// leaves the address unknown.
+	if manifest.AllowedPorts != nil {
+		d.allowed.Set(slot.GuestIP, toolboxToken, *manifest.AllowedPorts)
+	} else {
+		d.allowed.Forget(slot.GuestIP)
+	}
+	defer func() {
+		if !committed {
+			d.allowed.Forget(slot.GuestIP)
+		}
+	}()
 	if err := client.PatchVM(ctx, firecracker.VM{State: firecracker.VMStateResumed}); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: patch VM Resumed: %w", sandboxID, err)
 	}
@@ -668,14 +684,6 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 
 	d.register(sandboxID, client, handle, manifest.VsockCID, true, manifest.NestedVirt)
 	d.noteKeptNestedVirt(sandboxID, manifest.NestedVirt)
-	// The restored agent holds the list its memory was saved with, on this
-	// slot's address (a moved VM's too: it takes the new address and keeps
-	// its memory). Not recorded: unknown, and the next push is sent.
-	if manifest.AllowedPorts != nil {
-		d.allowed.Set(slot.GuestIP, toolboxToken, *manifest.AllowedPorts)
-	} else {
-		d.allowed.Forget(slot.GuestIP)
-	}
 
 	tapCommitted = true
 	committed = true
