@@ -14,12 +14,14 @@ import (
 
 // The one-click EKS stack's RaftLogDisk (packaging/eks/aerolvm-eks.yaml):
 // each server's Raft log on a disk of its own, through the chart's
-// cluster.servers.logStorage. io2 by default, gp3 or Disabled by choice.
-// These run the installer against stub tools, as the render tests do.
+// cluster.servers.logStorage. gp3 by default (the owner's choice of
+// 2026-12-09, for its cost), io2 or Disabled by choice. These run the
+// installer against stub tools, as the render tests do.
 
-// The disk that met the Raft commit target on the cell bench
-// (plans/kubernetes-v2-architecture.md F37, bench-p99-5): io2 at 6,000 IOPS
-// on a 40 GiB volume (integration-tests/k8s/cellbench.sh).
+// The cell bench's Raft log disks (plans/kubernetes-v2-architecture.md F37,
+// integration-tests/k8s/cellbench.sh): a 40 GiB volume, gp3 at its 3,000
+// IOPS baseline (bench-p99-6), or io2 at 6,000 IOPS (bench-p99-5), the one
+// that met the Raft commit target.
 const (
 	raftLogBenchGiB  = 40
 	raftLogBenchIOPS = 6000
@@ -48,18 +50,23 @@ func usd(v float64) string {
 	return fmt.Sprintf("$%s.%02d", s, cents%100)
 }
 
-// TestEKSStackRaftLogDiskParameter: io2 by default, gp3 or Disabled by
-// choice, handed to the installer; the installer's size and IOPS are the
-// bench's; and the monthly cost the parameter and the docs quote is that
-// disk's at list price, so a new size or IOPS figure cannot leave it stale.
+// TestEKSStackRaftLogDiskParameter: gp3 by default, io2 or Disabled by
+// choice, handed to the installer; the installer's size and io2 IOPS are
+// the bench's; and the monthly costs the parameter and the docs quote are
+// those disks' at list price, so a new size or IOPS figure cannot leave
+// them stale.
 func TestEKSStackRaftLogDiskParameter(t *testing.T) {
 	stack := eksStack(t)
 	p := node(stack, "Parameters", "RaftLogDisk")
 	if p == nil {
 		t.Fatal("the stack has no RaftLogDisk parameter")
 	}
-	if d := node(p, "Default"); d == nil || d.Value != "io2" {
-		t.Fatalf("RaftLogDisk has no io2 default (the owner's decision of 2026-12-09): %v", node(p, "Default"))
+	if d := node(p, "Default"); d == nil || d.Value != "gp3" {
+		got := "none"
+		if d != nil {
+			got = d.Value
+		}
+		t.Fatalf("RaftLogDisk defaults to %s, want gp3 (the owner's choice of 2026-12-09)", got)
 	}
 	var allowed []string
 	if a := node(p, "AllowedValues"); a != nil {
@@ -92,7 +99,7 @@ func TestEKSStackRaftLogDiskParameter(t *testing.T) {
 		if m == nil {
 			t.Errorf("the installer does not set %s", name)
 		} else if m[1] != strconv.Itoa(want) {
-			t.Errorf("the installer sets %s=%s; the disk that met the target on the cell bench has %d", name, m[1], want)
+			t.Errorf("the installer sets %s=%s; the cell bench's disk has %d", name, m[1], want)
 		}
 	}
 
@@ -104,7 +111,7 @@ func TestEKSStackRaftLogDiskParameter(t *testing.T) {
 		{"packaging/eks/README.md", readRepoFile(t, "packaging", "eks", "README.md")},
 	} {
 		text := strings.Join(strings.Fields(doc.text), " ")
-		for _, want := range []string{usd(io2), usd(3 * io2), usd(gp3), "6,000 IOPS"} {
+		for _, want := range []string{usd(gp3), usd(3 * gp3), usd(io2), usd(3 * io2), "6,000 IOPS"} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s does not say %s (io2: %d GiB at %d IOPS, %s a month per server; gp3: %s)", doc.name, want, raftLogBenchGiB, raftLogBenchIOPS, usd(io2), usd(gp3))
 			}
@@ -128,44 +135,60 @@ func crdWithoutLogStorage(t *testing.T) string {
 	return path
 }
 
-// withoutRaftLogDisk is an install's render with the parts RaftLogDisk io2
-// adds taken out: the io2 StorageClass, its values file and that file's
-// place in the helm call.
+// cutBlock is render less the logged block that holds inside: a
+// `kubectl apply -f -` manifest, or a `---- values` file, through its
+// "---- end" line.
+func cutBlock(t *testing.T, render, inside string) string {
+	t.Helper()
+	i := strings.Index(render, inside)
+	if i < 0 {
+		t.Fatalf("the render has no %q", inside)
+	}
+	start := i
+	if !strings.HasPrefix(inside, "---- values") {
+		start = strings.LastIndex(render[:i], "kubectl apply -f -\n")
+	}
+	end := strings.Index(render[i:], "---- end\n")
+	if start < 0 || end < 0 {
+		t.Fatalf("the render's %q is not one whole block", inside)
+	}
+	return render[:start] + render[i+end+len("---- end\n"):]
+}
+
+// withoutRaftLogDisk is the default install's render with the parts
+// RaftLogDisk gp3 adds taken out: its values file and that file's place in
+// the helm call. (gp3 uses the stack's aerolvm-gp3 class, which every
+// install applies for the data disks.)
 func withoutRaftLogDisk(t *testing.T, render string) string {
 	t.Helper()
-	cut := func(s, inside string) string {
-		i := strings.Index(s, inside)
-		if i < 0 {
-			t.Fatalf("the render has no %q", inside)
-		}
-		start := i
-		if !strings.HasPrefix(inside, "---- values") {
-			start = strings.LastIndex(s[:i], "kubectl apply -f -\n")
-		}
-		end := strings.Index(s[i:], "---- end\n")
-		if start < 0 || end < 0 {
-			t.Fatalf("the render's %q is not one whole block", inside)
-		}
-		return s[:start] + s[i+end+len("---- end\n"):]
-	}
-	render = cut(render, "\n  name: aerolvm-io2\n")
-	render = cut(render, "---- values /tmp/values-raft-log.yaml\n")
+	render = cutBlock(t, render, "---- values /tmp/values-raft-log.yaml\n")
 	if !strings.Contains(render, " -f /tmp/values-raft-log.yaml") {
 		t.Fatal("helm is not given /tmp/values-raft-log.yaml")
 	}
 	return strings.Replace(render, " -f /tmp/values-raft-log.yaml", "", 1)
 }
 
+// asGp3 is an io2 install's render as the default gp3 install would log
+// it: without the io2 StorageClass, and with the log claim's class gp3.
+func asGp3(t *testing.T, render string) string {
+	t.Helper()
+	render = cutBlock(t, render, "\n  name: aerolvm-io2\n")
+	return strings.Replace(render, "logStorage: { size: 40Gi, storageClassName: aerolvm-io2 }", "logStorage: { size: 40Gi, storageClassName: aerolvm-gp3 }", 1)
+}
+
 // TestEKSStackRaftLogDisk runs the installer with each RaftLogDisk value.
-// io2 (the default) adds an io2 StorageClass like the stack's gp3 one and
-// gives each server a 40 GiB Raft log claim in it; gp3 gives the claim the
-// stack's gp3 class; Disabled, and no RAFT_LOG_DISK at all (an Install
-// whose properties predate the option), install exactly what the default
-// does without those parts, which is what the stack installed before it.
-// A release whose CRD has no logStorage gets neither, and InstallCheck says
-// so. A stack update installs the same as a create: it deletes, patches
-// and restarts nothing, and the operator keeps each running server's disks
-// as they are (operator/internal/controller TestEnsurePVCLaysOutTheRaftLogOnce).
+// gp3 (the default) gives each server a 40 GiB Raft log claim in the
+// stack's aerolvm-gp3 class, at gp3's baseline (no iops or throughput set:
+// 3,000 IOPS and 125 MB/s). io2 adds an io2 StorageClass of 6,000 IOPS,
+// otherwise like aerolvm-gp3, and puts the claim there; nothing else
+// differs from the default. Disabled, and no RAFT_LOG_DISK at all (an
+// Install whose properties predate the option), install exactly what the
+// default does less the log claim, which is what the stack installed
+// before the option. A release whose CRD has no logStorage gets no log
+// disk and no io2 class, and InstallCheck says so. A stack update installs
+// the same as a create: it deletes, patches and restarts nothing, and the
+// operator keeps each running server's disks as they are
+// (operator/internal/controller TestEnsurePVCLaysOutTheRaftLogOnce).
 func TestEKSStackRaftLogDisk(t *testing.T) {
 	script := eksInstallerScript(t, eksStack(t))
 	oldCRDs := crdWithoutLogStorage(t)
@@ -190,13 +213,15 @@ func TestEKSStackRaftLogDisk(t *testing.T) {
 		wantClass string // the log claim's class; "" for no log disk
 		wantNote  string // what InstallCheck adds after "passed"
 	}{
-		{name: "default io2", wantClass: "aerolvm-io2"},
-		{name: "gp3", extra: map[string]string{"RAFT_LOG_DISK": "gp3"}, wantClass: "aerolvm-gp3"},
+		{name: "default gp3", wantClass: "aerolvm-gp3"},
+		{name: "io2", extra: map[string]string{"RAFT_LOG_DISK": "io2"}, wantClass: "aerolvm-io2"},
 		{name: "Disabled", extra: map[string]string{"RAFT_LOG_DISK": "Disabled"}},
 		{name: "unset by an Install made before the option", unset: true},
 		{name: "a release with no Raft log disk", extra: map[string]string{"STUB_CHART_CRDS": oldCRDs},
 			wantNote: "; the Raft log is on each server's data disk: AerolVM 0.7.7 has no Raft log disk"},
-		{name: "a stack update", extra: map[string]string{"ACTION": "Update"}, wantClass: "aerolvm-io2"},
+		{name: "io2 on a release with no Raft log disk", extra: map[string]string{"RAFT_LOG_DISK": "io2", "STUB_CHART_CRDS": oldCRDs},
+			wantNote: "; the Raft log is on each server's data disk: AerolVM 0.7.7 has no Raft log disk"},
+		{name: "a stack update", extra: map[string]string{"ACTION": "Update"}, wantClass: "aerolvm-gp3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := run(t, tc.unset, tc.extra)
@@ -207,6 +232,11 @@ func TestEKSStackRaftLogDisk(t *testing.T) {
 			io2, gp3 := eksObject(docs, "StorageClass", "aerolvm-io2"), eksObject(docs, "StorageClass", "aerolvm-gp3")
 			if gp3 == nil {
 				t.Fatal("the gp3 class for the servers' data disks was not applied")
+			}
+			// The default log disk's class: gp3 at its baseline, 3,000 IOPS and
+			// 125 MB/s, as the bench's gp3:3000 log disk.
+			if p := fmt.Sprint(digAny(gp3, "parameters")); p != "map[encrypted:true type:gp3]" {
+				t.Errorf("the aerolvm-gp3 class's parameters are %s, want gp3 at its baseline, encrypted", p)
 			}
 			if (io2 != nil) != (tc.wantClass == "aerolvm-io2") {
 				t.Fatalf("the io2 class applied: %v, want %v\n%s", io2 != nil, tc.wantClass == "aerolvm-io2", r.log)
@@ -248,9 +278,17 @@ func TestEKSStackRaftLogDisk(t *testing.T) {
 			}
 
 			switch tc.name {
-			case "Disabled", "unset by an Install made before the option":
-				if got, want := eksInstallerRender(t, r), withoutRaftLogDisk(t, eksInstallerRender(t, def)); got != want {
-					t.Errorf("Disabled is not the default install less the Raft log disk:\n%s", lineDiff(want, got))
+			case "Disabled", "unset by an Install made before the option", "a release with no Raft log disk", "io2 on a release with no Raft log disk":
+				got, want := eksInstallerRender(t, r), withoutRaftLogDisk(t, eksInstallerRender(t, def))
+				if tc.wantNote != "" {
+					want = strings.Replace(want, "\npassed\n", "\npassed"+tc.wantNote+"\n", 1)
+				}
+				if got != want {
+					t.Errorf("this install is not the default less the Raft log disk:\n%s", lineDiff(want, got))
+				}
+			case "io2":
+				if got, want := asGp3(t, eksInstallerRender(t, r)), eksInstallerRender(t, def); got != want {
+					t.Errorf("io2 differs from the default by more than its class:\n%s", lineDiff(want, got))
 				}
 			case "a stack update":
 				if got, want := eksInstallerRender(t, r), eksInstallerRender(t, def); got != want {

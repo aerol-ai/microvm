@@ -94,25 +94,29 @@ Parameters:
   # cluster.servers.logStorage, which sets sandboxd's SB_RAFT_WAL_DIR. Every
   # change to the cluster waits for a log write on the leader and then on a
   # follower, so the log's disk sets the commit time. On the cell bench
-  # (plans/kubernetes-v2-architecture.md F37, bench-p99-5) an io2 disk of
-  # 6,000 IOPS brought Raft applies within 25 ms to 99.2% at 1,354 creates a
-  # second; a gp3 disk of its own did no better than sharing the data disk
-  # (98.3% at 996). The installer sets the size and IOPS (RAFT_LOG_GIB,
+  # (plans/kubernetes-v2-architecture.md F37) a gp3 disk of its own at
+  # 3,000 IOPS and 125 MB/s (bench-p99-6) reached 98.3% of Raft applies
+  # within 25 ms at 996 creates a second, no better than sharing the data
+  # disk; an io2 disk of 6,000 IOPS (bench-p99-5) reached 99.2% at 1,354.
+  # The owner chose gp3 as the default on 2026-12-09, for its cost: the
+  # separate log disk for $3.20 a month a server, with io2 ($395) one
+  # setting away. The installer sets the size and io2's IOPS (RAFT_LOG_GIB,
   # RAFT_LOG_IO2_IOPS). The operator lays a server's disks out once, when it
   # makes the server, so a change here reaches only servers made after it.
   RaftLogDisk:
     Type: String
-    Default: io2
+    Default: gp3
     AllowedValues: [io2, gp3, Disabled]
     Description: >-
-      io2: each of the three AerolVM servers gets a second disk for its Raft
-      log only, io2 with 6,000 IOPS and 40 GiB: about $395 a month per server,
-      $1,185 for three (us-east-1 list prices, December 2026). It keeps cluster
-      writes fast at about 1,000 creates a second. gp3: the same disk as gp3
-      at 3,000 IOPS, about $3.20 a month per server, but no faster than
-      Disabled. Disabled: the log stays on each server's data disk. Set it
-      when you create the stack: a stack update keeps the running servers'
-      disks as they are, and only servers made later follow a new setting.
+      gp3 (default): each of the three AerolVM servers gets a second disk for
+      its Raft log only, 40 GiB of gp3 at 3,000 IOPS: about $3.20 a month per
+      server, $9.60 for three (us-east-1 list prices, December 2026). io2: the
+      same disk as io2 with 6,000 IOPS, about $395 a month per server, $1,185
+      for three; pick it for a big cluster or a tight Raft commit time (it
+      kept cluster writes fast at about 1,350 creates a second). Disabled: the
+      log stays on each server's data disk. Set it when you create the stack:
+      a stack update keeps the running servers' disks as they are, and only
+      servers made later follow a new setting.
   # M2 (b) (plans/security-gaps-m1-m4.md section 4.3): the worker machines launch
   # with Nitro Enclaves on and also run Firecracker VMs, the runtime
   # firecracker-nitro, next to gVisor. In cluster mode the Firecracker
@@ -946,11 +950,13 @@ Resources:
                   KARPENTER_VERSION=1.15.1
                   # From ECR Public, not Docker Hub, which limits pulls per address.
                   PROBE_IMAGE=public.ecr.aws/docker/library/alpine:3.20
-                  # The servers' Raft log disk (RaftLogDisk): the cell bench's, which
-                  # met the Raft commit target (integration-tests/k8s/cellbench.sh,
-                  # AEROL_BENCH_SERVER_WAL_DISK=io2:6000 on a 40 GiB volume). A
-                  # StorageClass's parameters cannot change, so a new IOPS figure
-                  # needs a new class name.
+                  # The servers' Raft log disk (RaftLogDisk): the cell bench's 40 GiB
+                  # volume (integration-tests/k8s/cellbench.sh). gp3, the default, is
+                  # the stack's aerolvm-gp3 class at gp3's baseline, 3,000 IOPS and
+                  # 125 MB/s, as bench-p99-6 ran it (gp3:3000). io2 is the class
+                  # aerolvm-io2 at the IOPS that met the Raft commit target
+                  # (bench-p99-5, io2:6000). A StorageClass's parameters cannot
+                  # change, so a new IOPS figure needs a new class name.
                   RAFT_LOG_GIB=40
                   RAFT_LOG_IO2_IOPS=6000
 

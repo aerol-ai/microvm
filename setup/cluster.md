@@ -1265,8 +1265,10 @@ holds the log at `raft/raft-wal`, as on a server without a log disk.
 
 On Kubernetes the chart's `cluster.servers.logStorage` does all of this for
 each server it makes. The one-click EKS stack (`packaging/eks/`) turns it
-on by default with the disk measured above: io2, 6,000 IOPS, 40 GiB (about
-$395 a month per server in us-east-1, December 2026).
+on by default with a 40 GiB gp3 disk at 3,000 IOPS (about $3.20 a month
+per server in us-east-1, December 2026). Its `RaftLogDisk` io2 option is
+the disk measured above that met the target: io2, 6,000 IOPS, 40 GiB
+(about $395 a month per server).
 
 Servers hold the CA key because they all sign joins (the same exposure as
 the credential key every node already holds). An external-CA mode, with the

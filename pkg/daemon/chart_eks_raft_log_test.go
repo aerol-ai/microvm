@@ -32,34 +32,39 @@ func renderedServers(t *testing.T, rendered string) map[string]any {
 	return nil
 }
 
-// The one-click EKS stack's default RaftLogDisk (packaging/eks/
-// aerolvm-eks.yaml: its installer's /tmp/values.yaml, then
-// /tmp/values-raft-log.yaml) asks the operator for a 40 GiB Raft log claim
-// per server in the stack's io2 class, and leaves the data claim as it was.
-// The stack's own values alone, as with RaftLogDisk Disabled, ask for none.
+// The one-click EKS stack's RaftLogDisk (packaging/eks/aerolvm-eks.yaml:
+// its installer's /tmp/values.yaml, then /tmp/values-raft-log.yaml) asks
+// the operator for a 40 GiB Raft log claim per server: in the stack's
+// aerolvm-gp3 class by default, in aerolvm-io2 with io2. The data claim
+// stays as it was. The stack's own values alone, as with RaftLogDisk
+// Disabled, ask for none.
 func TestChartEKSStackRaftLogValues(t *testing.T) {
 	helm := chartHelm(t)
 	files := eksStackValuesFiles(t)
 	dir := t.TempDir()
-	var flags []string
-	for _, name := range []string{"values.yaml", "values-raft-log.yaml"} {
-		body, ok := files[name]
-		if !ok {
-			t.Fatalf("the stack's installer writes no /tmp/%s", name)
-		}
+	write := func(name, body string) string {
 		path := filepath.Join(dir, name)
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		flags = append(flags, "-f", path)
+		return path
 	}
+	for _, name := range []string{"values.yaml", "values-raft-log.yaml"} {
+		if _, ok := files[name]; !ok {
+			t.Fatalf("the stack's installer writes no /tmp/%s", name)
+		}
+	}
+	base := write("values.yaml", files["values.yaml"])
+	gp3 := write("values-raft-log.yaml", files["values-raft-log.yaml"])
+	io2 := write("values-raft-log-io2.yaml", strings.Replace(files["values-raft-log.yaml"], "storageClassName: aerolvm-gp3", "storageClassName: aerolvm-io2", 1))
 	for _, tc := range []struct {
 		name    string
 		flags   []string
 		wantLog string
 	}{
-		{"default io2", flags, "map[size:40Gi storageClassName:aerolvm-io2]"},
-		{"Disabled", flags[:2], "map[]"},
+		{"default gp3", []string{"-f", base, "-f", gp3}, "map[size:40Gi storageClassName:aerolvm-gp3]"},
+		{"io2", []string{"-f", base, "-f", io2}, "map[size:40Gi storageClassName:aerolvm-io2]"},
+		{"Disabled", []string{"-f", base}, "map[]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := renderChart(helm, tc.flags...)
