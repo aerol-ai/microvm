@@ -260,7 +260,7 @@ Trust on `sub` and `aud` only. AWS can only check those two, and Azure matches t
 
 ## When the token arrives and how it stays fresh
 
-- **The first token arrives right after the create returns,** usually at once. Your program may start before the first token is there. The AWS and Azure SDKs do not wait for the file: a call made before it arrives fails with a credentials error, and a later call reads the file again. So retry your first cloud call, or wait for the file, for up to a minute.
+- **The first token arrives right after the create returns,** usually at once. Your program may start before the first token is there. The AWS and Azure SDKs do not wait for the file: a call made before it arrives fails with a credentials error, and a later call reads the file again. So retry your first cloud call for at least a minute. A [confidential sandbox](/confidential-sandboxes/#your-program-starts-once-its-token-is-in-place) is different: its agent holds the program until the token is in place.
 - **AerolVM writes a new token before the old one runs out.** Every five minutes it looks for tokens with less than 30 minutes left and replaces them. The file is replaced in one step, so a reader sees the old token or the new one, never half of each.
 - **After a stop and start,** the sandbox gets a new token at once.
 - **`get` shows when the token expires** (`identity.tokenExpiresAt`) and, if the last attempt failed, why (`identity.lastError`).

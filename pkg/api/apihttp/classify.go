@@ -345,6 +345,11 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeConfidentialUnavailable, Message: refusalMessage(err.Error())}
 	case errors.Is(err, models.ErrInvalidConfidential):
 		return Classification{Status: http.StatusBadRequest, Message: refusalMessage(err.Error())}
+	// A command its sandbox would never run (a firecracker-nitro create
+	// without confidential): 400 with a code, as the router answers it.
+	// The fix comes after the reason, so it is sent whole.
+	case errors.Is(err, models.ErrContainerCommandUnsupported):
+		return Classification{Status: http.StatusBadRequest, Code: models.ErrorCodeContainerCommandUnsupported, Message: refusalMessage(err.Error())}
 	case errors.Is(err, service.ErrEgressPolicyBusy):
 		return Classification{Status: http.StatusConflict, RetryAfter: 1, Message: err.Error()}
 	case errors.Is(err, service.ErrPublicTrafficDisabled):

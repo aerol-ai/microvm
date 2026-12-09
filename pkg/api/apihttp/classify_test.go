@@ -139,6 +139,12 @@ func TestClassify(t *testing.T) {
 		// A placement rule no node satisfies: 409 with its code and no
 		// Retry-After (waiting gives no node a label); malformed is a 400.
 		{"placement unsatisfiable", models.PlacementUnsatisfiableError(map[string]string{"zone": "z1"}), http.StatusConflict, 0, models.ErrorCodePlacementUnsatisfiable, ErrKindOther},
+		// A plain firecracker-nitro create: no node in direct mode is the
+		// same 409; a command its guest would never run is a coded 400.
+		{"no Nitro node in direct mode", models.NitroDirectUnavailableError(false), http.StatusConflict, 0, models.ErrorCodePlacementUnsatisfiable, ErrKindOther},
+		{"a confidential node for a plain Nitro create", fmt.Errorf("worker w-1: %w", models.NitroDirectUnavailableError(true)), http.StatusConflict, 0, models.ErrorCodePlacementUnsatisfiable, ErrKindOther},
+		{"a command on plain Nitro", models.RefuseNitroDirectCommand(&models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro, ContainerCommand: []string{"sh"}}),
+			http.StatusBadRequest, 0, models.ErrorCodeContainerCommandUnsupported, ErrKindOther},
 		{"placement invalid", fmt.Errorf("%w: bad", models.ErrInvalidPlacement), http.StatusBadRequest, 0, "", ErrKindUnclassified},
 		{"control plane without placement rules", cluster.ErrPlacementRulesUnsupported, http.StatusServiceUnavailable, 0, "", ErrKindOther},
 		// A no-runtime create bound to one node whose default is weaker: 409
@@ -398,6 +404,7 @@ func TestClassifySendsProductRefusalsWhole(t *testing.T) {
 		{"identity next key too new", func(m string) error { return fmt.Errorf("%w: %s", cloudidentity.ErrNextKeyNotReady, m) }},
 		{"team quota exceeded", func(m string) error { return fmt.Errorf("%w: %s", models.ErrTeamQuotaExceeded, m) }},
 		{"placement unsatisfiable", func(m string) error { return fmt.Errorf("%w: %s", models.ErrPlacementUnsatisfiable, m) }},
+		{"container command unsupported", func(m string) error { return fmt.Errorf("%w: %s", models.ErrContainerCommandUnsupported, m) }},
 		{"default runtime too weak", func(m string) error { return fmt.Errorf("%w: %s", models.ErrDefaultRuntimeTooWeak, m) }},
 		{"recreate unfenceable", func(m string) error { return fmt.Errorf("%w: %s", service.ErrRecreateUnfenceable, m) }},
 		{"mount uses the node's credentials", func(m string) error { return fmt.Errorf("mount 0: %w: %s", models.ErrMountNodeCredentials, m) }},
