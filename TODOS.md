@@ -1201,6 +1201,31 @@ the skip.
 
 ---
 
+## Peer-call errors keep the peer's URL; strip it in one place (API, cluster)
+
+- **What:** net/http's `*url.Error` puts the request's URL, a peer's
+  internal address, in the text, and several peer calls in
+  `internal/cluster` wrap it as is. #1735 dropped it where creates met it
+  (the leader forward's TLS and deadline errors, the agent's TLS errors)
+  and gave the create and promote answers fixed words for any transport
+  error. One leg it left: a v1 create whose seal step reads placements
+  (`AuthoritativePlacementsByIDs` in `internal/cluster/client.go` wraps
+  the raw transport error) answers a 500 with `FormatSealError`
+  (`pkg/api/v1/cluster_handler.go`), which sends the whole error.
+- **Why:** a tenant can read a node's internal address in that 500.
+- **Fix ideas:** apply `withoutURL` (`internal/cluster/peer_tls_error.go`)
+  at every peer call's transport error in `internal/cluster`, or wrap the
+  peer clients' transports so they never return a `*url.Error` with a
+  peer URL; then route the seal failure through `Classify` like the
+  promote failure.
+- **Where to start:** `AuthoritativePlacementsByIDs` in
+  `internal/cluster/client.go`; `FormatSealError` in
+  `pkg/api/clustercreate/overlap.go`; `withoutURL` in
+  `internal/cluster/peer_tls_error.go`.
+- **Effort:** human S / CC S. **Priority:** P2.
+
+---
+
 ## A moved confidential sandbox's attestation records stay on its old worker (confidential, audit)
 
 - **What:** each worker keeps its own audit records, and a move carries

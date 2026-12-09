@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -548,7 +549,8 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 		// its status, Retry-After and fixed words. Those words matter here:
 		// a leader-forward error names the leader's internal address, and a
 		// TLS one the certificate's host names.
-		if WriteClassifiedError(w, err, writeError, opts.Logger) {
+		if WriteClassifiedError(w, err, writeError, opts.Logger) ||
+			WritePeerCallFailure(w, err, "reserve placement", writeError, opts.Logger) {
 			return Decision{}, false
 		}
 		writeMsg(w, http.StatusServiceUnavailable, "cluster: reserve placement failed: "+err.Error())
@@ -621,6 +623,26 @@ func WriteClassifiedError(w http.ResponseWriter, err error, writeError ErrorWrit
 	cl.Apply(logger, err)
 	cl.SetRetryAfter(w)
 	writeError(w, cl.Status, cl.Code, cl.Message)
+	return true
+}
+
+// WritePeerCallFailure answers a create step (what: "reserve placement",
+// "placement commit") that failed in a call between cluster nodes that
+// Classify does not know, and reports whether it did: a transport error
+// (it holds a *url.Error, whose text names a peer's internal address and
+// can carry certificate details), or the step's deadline ending during
+// the call (a slow leader). It logs the whole error and sends fixed words
+// with a short Retry-After: the next try can reach a healthy leader.
+func WritePeerCallFailure(w http.ResponseWriter, err error, what string, writeError ErrorWriter, logger *slog.Logger) bool {
+	var ue *url.Error
+	if !errors.As(err, &ue) && !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if logger != nil {
+		logger.Warn("cluster create: a call between cluster nodes failed", "step", what, "error", err)
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds))
+	writeError(w, http.StatusServiceUnavailable, "", "cluster: "+what+" failed: a call between cluster nodes failed; retry shortly")
 	return true
 }
 

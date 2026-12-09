@@ -376,10 +376,13 @@ func (h *handlers) createSandboxOnSelectedNode(w http.ResponseWriter, r *http.Re
 // writePromoteError answers a create whose placement commit failed. An
 // error the API table knows (a leader change, a cluster TLS failure, ...)
 // gets that table's answer: its status, Retry-After and fixed words, which
-// name no internal address or certificate host. Any other keeps the
+// name no internal address or certificate host. A failed call between
+// nodes that the table does not know (a raw transport error, the commit's
+// deadline) gets fixed words with a short Retry-After. Any other keeps the
 // historical 503.
 func (h *handlers) writePromoteError(w http.ResponseWriter, err error) {
-	if clustercreate.WriteClassifiedError(w, err, apihttp.WriteErrorCode, h.deps.Logger) {
+	if clustercreate.WriteClassifiedError(w, err, apihttp.WriteErrorCode, h.deps.Logger) ||
+		clustercreate.WritePeerCallFailure(w, err, "placement commit", apihttp.WriteErrorCode, h.deps.Logger) {
 		return
 	}
 	apihttp.WriteError(w, http.StatusServiceUnavailable, clustercreate.FormatPromoteError(err))

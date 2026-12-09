@@ -2030,12 +2030,7 @@ func (c *Cluster) doLeaderApply(ctx context.Context, client *http.Client, endpoi
 		// endpoint; the error carries the TLS reason, not the address.
 		if isPeerTLSFailure(err) {
 			c.logLeaderTLSFailure(endpoint, err)
-			reason := err
-			var ue *url.Error
-			if errors.As(err, &ue) && ue.Err != nil {
-				reason = ue.Err
-			}
-			return fmt.Errorf("%w: leader-forward apply: %v", ErrClusterTLS, reason)
+			return peerTLSError("leader-forward apply", err)
 		}
 		// The node this one took for the leader did not answer: it stopped,
 		// or lost the leadership along with its listener. That is a leader
@@ -2046,7 +2041,10 @@ func (c *Cluster) doLeaderApply(ctx context.Context, client *http.Client, endpoi
 		if ctx.Err() == nil {
 			return fmt.Errorf("%w: leader-forward apply: %v", ErrNotLeader, err)
 		}
-		return fmt.Errorf("cluster: leader-forward apply: %w", err)
+		// The caller's deadline ended during the forward (a slow leader):
+		// its context error, without the URL, which names the leader's
+		// internal address and reached the create's answer.
+		return fmt.Errorf("cluster: leader-forward apply: %w", withoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {

@@ -150,3 +150,84 @@ func TestLogLeaderTLSFailureSpacing(t *testing.T) {
 		t.Fatalf("logged %d lines, want 2 (one, then one after the gap)", n)
 	}
 }
+
+// A server that fails its own side of the handshake (its GetCertificate
+// errs) answers "remote error: tls: internal error". That is a server
+// fault, not this node's certificate refused: not a TLS failure for the
+// leader forward, which keeps retrying it.
+func TestIsPeerTLSFailureServerInternalError(t *testing.T) {
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := tls.NewListener(raw, &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return nil, errors.New("no certificate for you")
+	}})
+	srv := &http.Server{Handler: http.NotFoundHandler(), ReadHeaderTimeout: 5 * time.Second, ErrorLog: nil}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+	callErr := peerCallError(t, &http.Client{Timeout: 5 * time.Second}, "https://"+raw.Addr().String())
+	if !strings.Contains(callErr.Error(), "internal error") {
+		t.Fatalf("call = %v, want the server's internal_error alert", callErr)
+	}
+	if isPeerTLSFailure(callErr) {
+		t.Fatalf("isPeerTLSFailure(%v) = true, want false: the server failed, not this node's certificate", callErr)
+	}
+}
+
+// The caller's deadline ending during a leader forward (a slow leader)
+// comes back as its context error without the URL, which names the
+// leader's internal address.
+func TestLeaderForwardDeadlineDropsTheURL(t *testing.T) {
+	release := make(chan struct{})
+	slow := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer slow.Close()
+	defer close(release) // before Close, which waits for the handler
+	c := &Cluster{nodeID: "fol"}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	err := c.doLeaderApply(ctx, slow.Client(), slow.URL+InternalAPIPath, []byte("x"))
+	if !errors.Is(err, context.DeadlineExceeded) || IsLeaderUnavailable(err) {
+		t.Fatalf("forward = %v, want the context deadline, not a leader change", err)
+	}
+	if host := strings.TrimPrefix(slow.URL, "https://"); strings.Contains(err.Error(), host) {
+		t.Fatalf("forward = %q names the leader's address", err)
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		t.Fatalf("forward = %v still holds the *url.Error", err)
+	}
+}
+
+// A worker or ingress node's control-plane call that fails in TLS is
+// ErrClusterTLS too, without the server's address, and logged with it; so
+// a create entering there gets the same fixed 500 as on a server.
+func TestAgentControlPlaneTLSFailureIsClusterTLS(t *testing.T) {
+	agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	var logs bytes.Buffer
+	agent.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	agent.internalClient = &http.Client{Timeout: 5 * time.Second} // does not trust the server's CA
+	err := agent.ReserveOnTarget(context.Background(), "sb-x", PlacementTarget{NodeID: "node2"}, teamSpec(1, 1),
+		PlacementSecrets{IncarnationID: "inc"}, time.Minute)
+	if !errors.Is(err, ErrClusterTLS) || IsLeaderUnavailable(err) {
+		t.Fatalf("reserve over the control plane = %v, want ErrClusterTLS", err)
+	}
+	if strings.Contains(err.Error(), "127.0.0.1") || strings.Contains(err.Error(), "https://") {
+		t.Fatalf("error %q names the server's address", err)
+	}
+	if !strings.Contains(logs.String(), "TLS to a server failed") || !strings.Contains(logs.String(), "127.0.0.1") {
+		t.Fatalf("agent log %q lacks the endpoint", logs.String())
+	}
+	// A server that is just not there is still the plain dial error the
+	// control-plane loop moves past.
+	if isPeerTLSFailure(peerCallError(t, &http.Client{Timeout: time.Second}, "https://127.0.0.1:1")) {
+		t.Fatal("a refused dial counted as TLS")
+	}
+}

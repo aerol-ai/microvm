@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1058,6 +1059,18 @@ func TestPrepare_ReservePaths(t *testing.T) {
 				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"10.0.3.17", "7443"}},
 			{name: "cluster_tls_is_a_fixed_500", err: fmt.Errorf("%w: leader-forward apply: tls: failed to verify certificate: x509: certificate is valid for node-7.internal, not 10.0.3.17", cluster.ErrClusterTLS),
 				wantStatus: http.StatusInternalServerError, wantNot: []string{"x509", "node-7", "10.0.3.17"}},
+			// Errors the API table does not know, from a call between nodes:
+			// fixed words with a short Retry-After, never the URL. A slow
+			// leader on a server node (the reserve's deadline ends during the
+			// forward), with and without the *url.Error the forward used to
+			// keep, and a raw transport error from a worker or ingress node's
+			// control-plane call.
+			{name: "slow_leader_deadline_hides_the_address", err: fmt.Errorf("cluster: leader-forward apply: %w", &url.Error{Op: "Post", URL: "https://10.0.3.17:7443/internal/apply", Err: context.DeadlineExceeded}),
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"10.0.3.17", "7443", "deadline"}},
+			{name: "slow_leader_deadline_without_url", err: fmt.Errorf("cluster: leader-forward apply: %w", context.DeadlineExceeded),
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds)},
+			{name: "agent_raw_transport_error_hides_the_address", err: &url.Error{Op: "Post", URL: "https://10.0.3.17:7443/v1/cluster/internal/apply", Err: errors.New("read: connection reset by peer")},
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"10.0.3.17", "7443", "reset"}},
 		}
 
 		for _, tc := range tests {
