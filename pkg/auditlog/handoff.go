@@ -347,9 +347,11 @@ func CheckCarry(handoff Event, carried []Event) (Handoff, []string, error) {
 }
 
 // HandoffSandboxKey names a sandbox's lifetime in a pinned head's note
-// (pkg/auditwitness HandoffNote): a hash, so the witness bucket, which an
-// outside auditor may read, holds no tenant's sandbox ids, while a
-// verifier holding the target's records computes the same key from them.
+// (pkg/auditwitness HandoffNote): a plain sha256 under a fixed prefix, not
+// a keyed hash, because a verifier holding the target's records must compute
+// the same key with no secret. So the witness bucket, which an outside
+// auditor may read, lists no sandbox ids; but anyone who knows an id can
+// compute its key, and tell which notes are that sandbox's.
 func HandoffSandboxKey(sandboxID, incarnationID string) string {
 	sum := sha256.Sum256([]byte("aerolvm-handoff-sandbox|" + sandboxID + "|" + incarnationID))
 	return "sha256:" + hex.EncodeToString(sum[:])

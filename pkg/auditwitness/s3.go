@@ -54,8 +54,9 @@ type HeadRecord struct {
 }
 
 // HandoffNote is what a pinned head says about its move. Sandbox is a
-// keyed hash of the sandbox and its lifetime (auditlog.HandoffSandboxKey),
-// never the id: the bucket holds no tenant names.
+// plain sha256 of the sandbox id and its lifetime (auditlog.HandoffSandboxKey),
+// never the id: the bucket lists no sandbox ids, though anyone who knows
+// an id can compute its key.
 type HandoffNote struct {
 	Target  string `json:"target"`
 	Records int    `json:"records"`

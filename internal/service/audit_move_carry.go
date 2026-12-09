@@ -172,7 +172,7 @@ func (s *Service) handOffAudit(ctx context.Context, sb *models.Sandbox, incarnat
 	ensureSecretAuditEventID(&ev)
 	// The note lets a verifier fail a target that does not keep what it
 	// got (pkg/auditlog ExpectedImport): where the records went, how many,
-	// and the sandbox by a keyed hash, never its id.
+	// and the sandbox by a hash of its id and lifetime, never the id.
 	note := &controlplane.AuditHandoffNote{Target: target, Records: len(carried), Sandbox: auditlog.HandoffSandboxKey(sb.ID, incarnationID)}
 	pin, err := s.appendPinnedSecretAuditRecord(ctx, ev, note)
 	linked := pin.linked

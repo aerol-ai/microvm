@@ -235,8 +235,18 @@ func pinWithNote(fake *s3fake.Server, node *auditNode, head string, at time.Time
 func TestAuditVerifyFailsATargetThatDroppedAHandoff(t *testing.T) {
 	start := time.Now().UTC().Add(-30 * time.Hour).Truncate(time.Minute)
 	since := start.Add(time.Hour)
-	for _, kept := range []bool{true, false} {
-		t.Run(fmt.Sprintf("kept=%v", kept), func(t *testing.T) {
+	for _, tc := range []struct {
+		kept bool
+		args []string
+	}{
+		{kept: true},
+		{kept: false},
+		// The reviewer's probe: the operator verifies the one node left,
+		// node-b. The note sits with node-a, which this run does not walk.
+		{kept: false, args: []string{"--node", "node-b"}},
+	} {
+		kept := tc.kept
+		t.Run(fmt.Sprintf("kept=%v%v", kept, tc.args), func(t *testing.T) {
 			fake := auditFake(t)
 			a, b, handoff := movedSandbox(start)
 			pinAt := handoff.Time.Add(time.Second)
@@ -252,7 +262,7 @@ func TestAuditVerifyFailsATargetThatDroppedAHandoff(t *testing.T) {
 			b.publish(fake, 0)
 			pinWithNote(fake, a, handoff.EventHash, pinAt, "node-b", 2)
 			h := newHarness(t)
-			code := h.run(verifyArgs(fake, since, "--export", "s3://audit/audit", "--json")...)
+			code := h.run(verifyArgs(fake, since, append([]string{"--export", "s3://audit/audit", "--json"}, tc.args...)...)...)
 			var rep auditReport
 			h.jsonOut(&rep)
 			var nodeB auditlog.NodeReport

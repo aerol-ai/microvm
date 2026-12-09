@@ -1509,7 +1509,7 @@ func TestVerifyCatchesATargetThatRewritesItsFrame(t *testing.T) {
 }
 
 // The pinned head carries a note of where the records went: the target,
-// how many, and the sandbox by a keyed hash, never its id. A witness that
+// how many, and the sandbox by a hash of its id and lifetime, never the id. A witness that
 // keeps no note leaves the head pinned, counted and logged.
 func TestHandoffPinCarriesItsNote(t *testing.T) {
 	for _, noNotes := range []bool{false, true} {

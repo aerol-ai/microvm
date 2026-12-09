@@ -746,10 +746,11 @@ func TestVerifyExpectedImports(t *testing.T) {
 	withFrame = append(withFrame, later(withFrame[len(withFrame)-1].EventHash, pinnedAt.Add(time.Hour)))
 	dropped := append(append([]Event(nil), own...), later(own[0].EventHash, pinnedAt.Add(time.Hour)))
 	notFinished := append([]Event(nil), own...)
+	retention := time.Duration(0)
 	verifyWith := func(chain []Event, pins PinLookup, expected ...ExpectedImport) NodeReport {
 		t.Helper()
 		rep, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-b", Since: t0.Add(-24 * time.Hour), Now: t0.Add(48 * time.Hour),
-			MaxLag: time.Hour, Local: bytes.NewReader(ndjson(chain)), NoWitness: true, Pins: pins, Expected: expected})
+			MaxLag: time.Hour, Local: bytes.NewReader(ndjson(chain)), NoWitness: true, Pins: pins, Expected: expected, Retention: retention})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -800,7 +801,40 @@ func TestVerifyExpectedImports(t *testing.T) {
 	if err == nil {
 		t.Fatal("a witness that cannot be read passed")
 	}
-	if HandoffSandboxKey("sb", "inc") == HandoffSandboxKey("sb", "inc-2") || !strings.HasPrefix(key, "sha256:") {
-		t.Fatal("the sandbox key does not tell lifetimes apart")
+	// The same note read twice (a re-shipped pin) is one move.
+	if rep := verifyWith(dropped, pins, expect, expect); len(rep.MissingImports) != 1 {
+		t.Fatalf("a note read twice: missing %+v", rep.MissingImports)
+	}
+
+	// The reviewer's probe: the target keeps the header, which names the
+	// real pinned hash, cuts the handoff and every record to stubs, and runs
+	// the sandbox. Within the retention period that is no retention's
+	// doing: a FAIL.
+	stubbed := append([]Event(nil), own...)
+	frame := frameFor("node-b", "node-a", handoff, carried)
+	for i := 1; i < len(frame); i++ {
+		frame[i] = RedactForRetention(frame[i])
+	}
+	stubbed = append(stubbed, relink(own[0].EventHash, frame)...)
+	stubbed = append(stubbed, later(stubbed[len(stubbed)-1].EventHash, pinnedAt.Add(time.Hour)))
+	rep = verifyWith(stubbed, pins, expect)
+	wantResult(t, rep, ResultFail, "only as a retention stub")
+	if len(rep.MissingImports) != 1 {
+		t.Fatalf("missing imports = %+v", rep.MissingImports)
+	}
+	// A pin older than the retention period: retention cut it, as it should.
+	retention = 24 * time.Hour
+	if rep := verifyWith(stubbed, pins, expect); rep.Result != ResultPass || len(rep.MissingImports) != 0 {
+		t.Fatalf("an import retention cut: %s %q", rep.Result, rep.Problems)
+	}
+	retention = 0
+	// A header alone holds nothing: one whose handoff does not check out.
+	forged := append([]Event(nil), own...)
+	bad := frameFor("node-b", "node-a", handoff, carried)
+	bad[1].Reason = "edited"
+	forged = append(forged, relink(own[0].EventHash, bad)...)
+	forged = append(forged, later(forged[len(forged)-1].EventHash, pinnedAt.Add(time.Hour)))
+	if rep := verifyWith(forged, pins, expect); rep.Result != ResultFail || len(rep.MissingImports) != 1 {
+		t.Fatalf("a header whose handoff does not check out: %s missing %+v", rep.Result, rep.MissingImports)
 	}
 }

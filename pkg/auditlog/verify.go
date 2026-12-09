@@ -236,7 +236,7 @@ func newNodeVerifier(in NodeInput) *nodeVerifier {
 		lastReached: -1,
 		rep:         NodeReport{NodeID: in.NodeID, WindowStart: in.Since.UTC()},
 	}
-	v.expected = newExpectedChecker(in.Expected, in.Since)
+	v.expected = newExpectedChecker(in.Expected, in.Since, in.Now, in.Retention)
 	prev := ""
 	if in.Prior != nil {
 		prev = in.Prior.HeadHex

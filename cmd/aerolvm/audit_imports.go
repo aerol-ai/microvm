@@ -101,11 +101,11 @@ func (c *carriedCopies) seen(ev auditlog.Event) bool {
 	return false
 }
 
-// handoffsByTarget reads every verified node's handoff notes (one listing
-// each, pkg/auditwitness Handoffs) and files them under the node each move
-// went to. A note from a node this run does not verify is not read, so to
-// check that B kept what A handed it, verify both. bad lists, by source,
-// the keys that held something else.
+// handoffsByTarget reads the handoff notes of nodes (one listing each,
+// pkg/auditwitness Handoffs) and files them under the node each move went
+// to. The caller passes every node in the witness, so a move to a verified
+// node is checked even when its source is not verified. bad lists, by
+// source, the keys that held something else.
 func handoffsByTarget(ctx context.Context, reader *auditwitness.Reader, nodes []string, since time.Time) (map[string][]auditlog.ExpectedImport, map[string][]string, error) {
 	expected := map[string][]auditlog.ExpectedImport{}
 	bad := map[string][]string{}

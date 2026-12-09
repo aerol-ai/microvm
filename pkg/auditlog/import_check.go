@@ -186,6 +186,7 @@ func (c *importChecker) step(v *nodeVerifier, f *importFrame, ev Event, stub boo
 		if stub {
 			f.report.HandoffExpired = true
 			c.retentionFor(v, f, nil)
+			v.expected.hold(f.hdr.Hash, true)
 			return
 		}
 		h, err := CheckHandoff(f.hdr, ev, f.report.Importer)
@@ -194,6 +195,7 @@ func (c *importChecker) step(v *nodeVerifier, f *importFrame, ev Event, stub boo
 			return
 		}
 		c.retentionFor(v, f, &h)
+		v.expected.hold(f.hdr.Hash, false)
 		f.report.Gaps, f.report.Truncated = h.Gaps, h.Truncated
 		return
 	}
@@ -357,18 +359,27 @@ type expectedChecker struct {
 	keys map[[2]string]string
 	// last is the newest record time of each wanted sandbox on this node.
 	last map[string]time.Time
-	// held are the handoff hashes this node's import headers name.
+	// held are the handoffs this node imported, by hash, as the import
+	// checker found them after the handoff checked out: true when retention
+	// has since cut the handoff to a stub. A header alone holds nothing.
 	held map[string]bool
+	// now and retention decide whether a stub may be retention's.
+	now       time.Time
+	retention time.Duration
 }
 
-func newExpectedChecker(in []ExpectedImport, since time.Time) *expectedChecker {
-	c := &expectedChecker{want: map[string][]ExpectedImport{}, keys: map[[2]string]string{}, last: map[string]time.Time{}, held: map[string]bool{}}
+func newExpectedChecker(in []ExpectedImport, since, now time.Time, retention time.Duration) *expectedChecker {
+	c := &expectedChecker{want: map[string][]ExpectedImport{}, keys: map[[2]string]string{}, last: map[string]time.Time{},
+		held: map[string]bool{}, now: now, retention: retention}
+	seen := map[[2]string]bool{}
 	for _, e := range in {
 		// A handoff before the window is not this audit's to check: the
-		// target's records of it may have expired already.
-		if e.At.Before(since) || e.Head == "" {
+		// target's records of it may have expired already. A note read
+		// twice (a re-shipped pin writes a second version) counts once.
+		if e.At.Before(since) || e.Head == "" || seen[[2]string{e.Source, e.Head}] {
 			continue
 		}
+		seen[[2]string{e.Source, e.Head}] = true
 		c.want[e.Sandbox] = append(c.want[e.Sandbox], e)
 	}
 	return c
@@ -378,11 +389,6 @@ func newExpectedChecker(in []ExpectedImport, since time.Time) *expectedChecker {
 func (c *expectedChecker) see(ev Event) {
 	if len(c.want) == 0 || ev.SandboxID == "" || ev.Kind == KindRetentionRedacted {
 		return
-	}
-	if ev.Kind == KindAuditImport {
-		if hdr, err := ParseImportHeader(ev.Ref); err == nil {
-			c.held[hdr.Hash] = true
-		}
 	}
 	pair := [2]string{ev.SandboxID, ev.IncarnationID}
 	key, ok := c.keys[pair]
@@ -395,6 +401,29 @@ func (c *expectedChecker) see(ev Event) {
 	}
 }
 
+// hold records that a frame of this node imported head: stub is true when
+// retention has cut its handoff to a stub. A whole handoff wins.
+func (c *expectedChecker) hold(head string, stub bool) {
+	if c == nil {
+		return
+	}
+	if prev, ok := c.held[head]; ok && !prev {
+		return
+	}
+	c.held[head] = stub
+}
+
+// holds reports whether this node holds e's import. A handoff retention
+// cut counts only when its pin is older than the retention period: a
+// stub of a newer one is not retention's, so the records were dropped.
+func (c *expectedChecker) holds(e ExpectedImport) bool {
+	stub, ok := c.held[e.Head]
+	if !ok {
+		return false
+	}
+	return !stub || (c.retention > 0 && e.At.Before(c.now.Add(-c.retention)))
+}
+
 // finish fails a node that wrote records of a sandbox after a move to it
 // finished but holds no import of that move's handoff. A handoff with no
 // such records is a warning: the move may have failed after the source
@@ -405,13 +434,17 @@ func (c *expectedChecker) finish(ctx context.Context, v *nodeVerifier) error {
 		// node never took in is not a drop once a later one is here.
 		var newestHeld time.Time
 		for _, e := range list {
-			if c.held[e.Head] && e.At.After(newestHeld) {
+			if c.holds(e) && e.At.After(newestHeld) {
 				newestHeld = e.At
 			}
 		}
 		for _, e := range list {
-			if c.held[e.Head] || e.At.Before(newestHeld) {
+			if c.holds(e) || e.At.Before(newestHeld) {
 				continue
+			}
+			stubbed := false
+			if stub, ok := c.held[e.Head]; ok && stub {
+				stubbed = true
 			}
 			label := fmt.Sprintf("node %s's witness lists a handoff of %d records to this node, pinned %s (head %s)",
 				e.Source, e.Records, e.At.UTC().Format(time.RFC3339), short(e.Head))
@@ -428,8 +461,13 @@ func (c *expectedChecker) finish(ctx context.Context, v *nodeVerifier) error {
 						continue
 					}
 				}
-				v.fail("%s, and this node wrote records of that sandbox after it (until %s), but its evidence holds no import of that handoff: the records were dropped",
-					label, last.UTC().Format(time.RFC3339))
+				if stubbed {
+					v.fail("%s, and this node wrote records of that sandbox after it (until %s), but its evidence holds that import only as a retention stub, though the pin is newer than the retention period (%s): the records were dropped",
+						label, last.UTC().Format(time.RFC3339), c.retention)
+				} else {
+					v.fail("%s, and this node wrote records of that sandbox after it (until %s), but its evidence holds no import of that handoff: the records were dropped",
+						label, last.UTC().Format(time.RFC3339))
+				}
 				v.rep.MissingImports = append(v.rep.MissingImports, e)
 				continue
 			}

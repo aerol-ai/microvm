@@ -290,8 +290,16 @@ func verifyAudit(ctx context.Context, opts auditVerifyOptions, now time.Time) (a
 	}
 	pins := newWitnessPins(reader)
 	// Every move's note first: a target is walked once, and the notes that
-	// name it may sit with any source.
-	expected, badNotes, err := handoffsByTarget(ctx, reader, nodes, opts.since)
+	// name it may sit with any source, a node this run does not walk
+	// included (the old worker of a move, say, verified with --node set to
+	// the new one).
+	noteNodes := nodes
+	if len(opts.nodes) > 0 {
+		if noteNodes, err = reader.Nodes(ctx); err != nil {
+			return report, err
+		}
+	}
+	expected, badNotes, err := handoffsByTarget(ctx, reader, noteNodes, opts.since)
 	if err != nil {
 		return report, err
 	}

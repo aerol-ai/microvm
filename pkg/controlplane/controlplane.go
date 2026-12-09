@@ -195,7 +195,8 @@ type AuditHead struct {
 }
 
 // AuditHandoffNote names a move's target, how many records it carried,
-// and a keyed hash of the sandbox and its lifetime (never the id).
+// and a plain sha256 of the sandbox id and its lifetime (never the id;
+// auditlog.HandoffSandboxKey).
 type AuditHandoffNote struct {
 	Target  string
 	Records int
