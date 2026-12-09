@@ -312,7 +312,9 @@ func stalledFuse(t *testing.T, dir string) (*atomic.Int64, *atomic.Int64, func()
 		out := fuseLE(nil, uint32(16+len(payload)), uint32(errno), unique)
 		_, _ = unix.Write(fd, append(out, payload...))
 	}
+	served := make(chan struct{})
 	go func() {
+		defer close(served)
 		runtime.LockOSThread()
 		buf := make([]byte, 1<<20+4096)
 		for {
@@ -359,14 +361,31 @@ func stalledFuse(t *testing.T, dir string) (*atomic.Int64, *atomic.Int64, func()
 			}
 		}
 	}()
+	// abort ends the connection first and closes fd last. Closing fd alone
+	// does not end it: the server's read in progress holds the device open,
+	// so the connection lives on until the next request wakes that read.
+	// And the server, still running, would then read and write fd's number
+	// after the close, which the next run's /dev/fuse may have taken: two
+	// servers then read that one device, the close of one leaves the
+	// device open, and the next run's FLUSH waits for good (seen in a
+	// -count 30 run). MNT_FORCE ends the connection at once (every waiting
+	// request fails, the server's read gets ENODEV); fd is closed only
+	// once the server has returned.
 	aborted := false
 	abort := func() {
 		if aborted {
 			return
 		}
 		aborted = true
-		_ = unix.Unmount(dir, unix.MNT_DETACH)
-		_ = unix.Close(fd) // aborts the connection: every waiting request ends
+		_ = unix.Unmount(dir, unix.MNT_FORCE|unix.MNT_DETACH)
+		select {
+		case <-served:
+			_ = unix.Close(fd)
+		case <-time.After(10 * time.Second):
+			// fd stays open: closing it under a live server is the bug
+			// above.
+			t.Errorf("the FUSE server did not end after its connection was aborted")
+		}
 	}
 	t.Cleanup(abort)
 	return &flushes, &polls, abort
