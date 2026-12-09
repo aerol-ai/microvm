@@ -616,11 +616,13 @@ func (a *Agent) selectPlacement(body SelectPlacementRequest) (PlacementTarget, [
 		if resp.Error == ErrNoEgressGatewayTarget.Error() {
 			return PlacementTarget{}, nil, nil, ErrNoEgressGatewayTarget
 		}
-		// The bound node is gone: since the refusal names no node its text
-		// is exact, so the API's artifact_node_unavailable answer survives
-		// this hop too. An older server's text, with the node at the end,
-		// still falls through to the plain error below.
-		if resp.Error == ErrArtifactNodeUnavailable.Error() {
+		// The bound node is gone: the refusal names no node, so its text is
+		// exact, and the API's artifact_node_unavailable answer survives this
+		// hop too. A server on an older build ends the same text with
+		// ` (node "<id>")`: it maps by prefix to the bare sentinel, which
+		// keeps the code and drops the node's name during an upgrade.
+		if resp.Error == ErrArtifactNodeUnavailable.Error() ||
+			strings.HasPrefix(resp.Error, ErrArtifactNodeUnavailable.Error()+" (node ") {
 			return PlacementTarget{}, nil, nil, ErrArtifactNodeUnavailable
 		}
 		if err := invalidTopologyFromMessage(resp.Error); err != nil {

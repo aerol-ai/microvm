@@ -364,8 +364,10 @@ func TestPendingCapRefusalLogIsSpacedOut(t *testing.T) {
 
 // A server's "the bound node is gone" refusal names no node, so its text is
 // exact and the agent turns it back into ErrArtifactNodeUnavailable: the API
-// answers artifact_node_unavailable through this hop too. An older server's
-// text, with the node at the end, is still a plain error, as before.
+// answers artifact_node_unavailable through this hop too. A server on an
+// older build ends the text with the node's name; the agent maps that by
+// prefix to the bare sentinel, so the code survives and the name is dropped.
+// Any other text stays a plain error.
 func TestAgentSelectPlacementCarriesArtifactNodeUnavailable(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -373,7 +375,8 @@ func TestAgentSelectPlacementCarriesArtifactNodeUnavailable(t *testing.T) {
 		want   bool
 	}{
 		{"current server", ErrArtifactNodeUnavailable, true},
-		{"older server", fmt.Errorf("%w (node %q)", ErrArtifactNodeUnavailable, "wkr-secret-holder"), false},
+		{"older server", fmt.Errorf("%w (node %q)", ErrArtifactNodeUnavailable, "wkr-secret-holder"), true},
+		{"another refusal", fmt.Errorf("%w: wkr-secret-holder is draining", ErrNoPlacementTarget), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			agent := newAgentControlPlaneHarness(t, (&agentControlPlaneCapture{}).handler(t, func(w http.ResponseWriter, r *http.Request) bool {
@@ -387,8 +390,14 @@ func TestAgentSelectPlacementCarriesArtifactNodeUnavailable(t *testing.T) {
 			if got := errors.Is(err, ErrArtifactNodeUnavailable); got != tc.want {
 				t.Fatalf("agent err = %v: ErrArtifactNodeUnavailable %v, want %v", err, got, tc.want)
 			}
-			if tc.want && (!errors.Is(err, ErrNoPlacementTarget) || err.Error() != ErrArtifactNodeUnavailable.Error()) {
+			if !tc.want {
+				return
+			}
+			if !errors.Is(err, ErrNoPlacementTarget) || err.Error() != ErrArtifactNodeUnavailable.Error() {
 				t.Fatalf("agent err = %q, want exactly %q", err, ErrArtifactNodeUnavailable)
+			}
+			if strings.Contains(err.Error(), "wkr-secret") {
+				t.Fatalf("agent err = %q names the node", err)
 			}
 		})
 	}
