@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -375,7 +376,7 @@ func TestDestroyTwice(t *testing.T) {
 			sb, slot := pf.runningSandbox(t, "sb-1", vm)
 			first := make(chan error, 1)
 			go func() { first <- pf.d.Destroy(context.Background(), sb) }()
-			<-vm.entered
+			recvWithin(t, vm.entered, "the first Destroy in Shutdown")
 			// The first still waits on the VM.
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 			err := pf.d.Destroy(ctx, sb)
@@ -389,7 +390,7 @@ func TestDestroyTwice(t *testing.T) {
 			second := make(chan error, 1)
 			go func() { second <- pf.d.Destroy(context.Background(), sb) }()
 			vm.answer <- tc.shutdownErr
-			errFirst, errSecond := <-first, <-second
+			errFirst, errSecond := recvWithin(t, first, "the first Destroy"), recvWithin(t, second, "the second Destroy")
 			if !tc.held {
 				if errFirst != nil || errSecond != nil {
 					t.Fatalf("Destroys: %v, %v", errFirst, errSecond)
@@ -490,17 +491,27 @@ func (v *lockedVMM) killCount() int {
 // again, past the parked pool's last try, frees what it kept once a kill
 // works, and then stops.
 func TestHeldVMRetrierFreesTheSlotAndStops(t *testing.T) {
-	savedEvery, savedBackoff, savedMax, savedTries := heldRetryEvery, nitroParkedHeldBackoff, nitroParkedHeldMaxBackoff, nitroParkedHeldTries
-	heldRetryEvery, nitroParkedHeldBackoff, nitroParkedHeldMaxBackoff, nitroParkedHeldTries = time.Millisecond, time.Millisecond, time.Millisecond, 2
+	savedEvery, savedBackoff, savedMax, savedTries, savedLate := heldRetryEvery, nitroParkedHeldBackoff, nitroParkedHeldMaxBackoff, nitroParkedHeldTries, heldLateBackoff
+	heldRetryEvery, nitroParkedHeldBackoff, nitroParkedHeldMaxBackoff, nitroParkedHeldTries, heldLateBackoff = time.Millisecond, time.Millisecond, time.Millisecond, 2, time.Millisecond
 	pf := newHoldFixture(t, false)
 	t.Cleanup(func() {
-		// Only once the retrier is gone: it reads these.
-		waitFor(t, func() bool {
+		// Only once the retrier is gone: it reads these. Restored even if it
+		// is not, so one failure here does not fail the tests after it.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
 			pf.d.held.mu.Lock()
-			defer pf.d.held.mu.Unlock()
-			return !pf.d.held.retrying
-		})
-		heldRetryEvery, nitroParkedHeldBackoff, nitroParkedHeldMaxBackoff, nitroParkedHeldTries = savedEvery, savedBackoff, savedMax, savedTries
+			retrying := pf.d.held.retrying
+			pf.d.held.mu.Unlock()
+			if !retrying {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Error("the retrier did not stop")
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		heldRetryEvery, nitroParkedHeldBackoff, nitroParkedHeldMaxBackoff, nitroParkedHeldTries, heldLateBackoff = savedEvery, savedBackoff, savedMax, savedTries, savedLate
 	})
 	vm := &lockedVMM{fakeVMM: fakeVMM{killErr: errors.New("no answer (fake)")}}
 	sb, _ := pf.runningSandbox(t, "sb-1", vm)
@@ -583,7 +594,7 @@ func TestHeldVMTriesTakeTurns(t *testing.T) {
 			vm.arm()
 			done := make(chan struct{})
 			go func() { tc.try(pf.d, sb); close(done) }()
-			<-vm.entered
+			recvWithin(t, vm.entered, "the try in its kill")
 			select {
 			case h.turn <- struct{}{}:
 				<-h.turn
@@ -591,7 +602,7 @@ func TestHeldVMTriesTakeTurns(t *testing.T) {
 			default:
 			}
 			close(vm.release)
-			<-done
+			recvWithin(t, done, "the try to end")
 			if got := counter(metricFirecrackerStuckVMs); got != stuck {
 				t.Fatalf("stuck %d, want %d", got, stuck)
 			}
@@ -620,8 +631,8 @@ func TestHeldVMTriesWaitOnlyForTheirOwnVM(t *testing.T) {
 	hung.arm()
 	retried := make(chan struct{})
 	go func() { pf.d.retryHeld(context.Background(), time.Now().Add(time.Hour)); close(retried) }()
-	<-hung.entered
-	defer func() { close(hung.release); <-retried }()
+	recvWithin(t, hung.entered, "the retry in the hung kill")
+	defer func() { close(hung.release); recvWithin(t, retried, "the retry to end") }()
 
 	quick := func(what string, f func() error) error {
 		t.Helper()
@@ -815,4 +826,220 @@ func (p *parkTapPool) ownerSlot(id string) (*TapSlot, bool) {
 	defer p.mu.Unlock()
 	s, ok := p.owners[id]
 	return s, ok
+}
+
+// A held VM's address stays shut: the lifts the service makes on it (the
+// end of a network policy swap, new limits after a quota, a gateway
+// attach's unblock, and ClearNetworkRules) are refused with errVMStuck,
+// and the address keeps its block. Once the VM is gone the address is free
+// again, and so are lifts on it.
+func TestHeldVMAddressRefusesLifts(t *testing.T) {
+	pf := newHoldFixture(t, false)
+	vm := &fakeVMM{shutdownErr: errors.New("no exit (fake)"), killErr: errors.New("no answer (fake)")}
+	sb, slot := pf.runningSandbox(t, "sb-1", vm)
+	if err := pf.d.Destroy(context.Background(), sb); !errors.Is(err, errVMStuck) {
+		t.Fatal(err)
+	}
+	if n := pf.d.held.blocked.Load(); n != 1 {
+		t.Fatalf("held addresses counted %d, want 1", n)
+	}
+	for name, lift := range map[string]func(string) error{
+		"ClearNetworkBlockEgress": pf.d.ClearNetworkBlockEgress,
+		"ClearNetworkRules":       pf.d.ClearNetworkRules,
+	} {
+		if err := lift(slot.GuestIP); !errors.Is(err, errVMStuck) || !errors.Is(err, capacity.ErrCapacityExceeded) {
+			t.Fatalf("%s on a held address: %v, want errVMStuck", name, err)
+		}
+	}
+	if got := pf.rules.effective(slot.GuestIP); got != "blocked |10.0.0.0/8" {
+		t.Fatalf("a refused lift left the held address at %q", got)
+	}
+	// Another address is not held.
+	if err := pf.d.ClearNetworkBlockEgress("172.16.99.2"); err != nil {
+		t.Fatalf("a lift on an address no VM holds: %v", err)
+	}
+	// The kill works but the address will not clear: the slot stays held,
+	// and a lift is no longer refused, as nothing runs there any more.
+	vm.killErr = nil
+	pf.rules.forgetErr = errors.New("nft: busy (fake)")
+	retryDue(pf.d)
+	if heldEntry(pf.d, "sb-1") == nil {
+		t.Fatal("a retry whose clear failed dropped the VM")
+	}
+	if err := pf.d.ClearNetworkBlockEgress(slot.GuestIP); err != nil {
+		t.Fatalf("a lift once the VM is down: %v", err)
+	}
+	pf.rules.forgetErr = nil
+	retryDue(pf.d)
+	assertFreed(t, pf, "sb-1", slot, vm)
+	if err := pf.d.ClearNetworkBlockEgress(slot.GuestIP); err != nil {
+		t.Fatalf("a lift once the VM is gone: %v", err)
+	}
+	// Back to one atomic load per lift (heldAddressError).
+	if n := pf.d.held.blocked.Load(); n != 0 {
+		t.Fatalf("held addresses counted %d once the VM is gone, want 0", n)
+	}
+}
+
+// hookPool calls afterRelease once a release has worked.
+type hookPool struct {
+	*parkTapPool
+	afterRelease func(id string)
+}
+
+func (p *hookPool) Release(ctx context.Context, id string) error {
+	err := p.parkTapPool.Release(ctx, id)
+	if err == nil && p.afterRelease != nil {
+		p.afterRelease(id)
+	}
+	return err
+}
+
+// Two tries at one held VM at once, where the first frees it: the second
+// finds it gone once its turn comes, and does nothing. The count drops by
+// exactly one, and the slot a new claim took under the ID right after the
+// free, with its own rules, stays untouched. That is the "still current"
+// check each try makes in its turn (retryHeldInTurn, retryHeldForDestroy).
+func TestTwoTriesAtOnceFreeAHeldVMOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		second func(d *Driver, sb *models.Sandbox)
+	}{
+		{name: "a second retry", second: func(d *Driver, _ *models.Sandbox) { d.retryHeld(context.Background(), time.Now().Add(2*time.Hour)) }},
+		{name: "a Destroy's try", second: func(d *Driver, sb *models.Sandbox) {
+			if err := d.retryHeldForDestroy(context.Background(), sb); err != nil {
+				panic(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pf := newHoldFixture(t, false)
+			hp := &hookPool{parkTapPool: pf.tap}
+			pf.d.SetPool(hp)
+			vm := newGatedKillVMM()
+			sb, _ := pf.runningSandbox(t, "sb-1", vm)
+			stuck := counter(metricFirecrackerStuckVMs)
+			if err := pf.d.Destroy(context.Background(), sb); !errors.Is(err, errVMStuck) {
+				t.Fatal(err)
+			}
+			// Right after the first try frees the slot, a new claim under
+			// the same ID takes another, with rules of its own.
+			var claimed *TapSlot
+			hp.afterRelease = func(id string) {
+				if id != "sb-1" || claimed != nil {
+					return
+				}
+				s, err := pf.tap.Allocate(context.Background(), "sb-1", time.Now())
+				if err != nil {
+					panic(err)
+				}
+				_ = pf.rules.ApplyEgressPolicy(s.GuestIP, nil, holdDeny)
+				claimed = s
+			}
+			var waits atomic.Int32
+			saved := heldTryWaiting
+			heldTryWaiting = func(h *heldVM) {
+				if h.id == "sb-1" {
+					waits.Add(1)
+				}
+			}
+			vm.arm()
+			first, second := make(chan struct{}), make(chan struct{})
+			go func() { pf.d.retryHeld(context.Background(), time.Now().Add(time.Hour)); close(first) }()
+			recvWithin(t, vm.entered, "the first try in its kill") // the first holds the VM's turn, in its kill
+			go func() { tc.second(pf.d, sb); close(second) }()
+			waitFor(t, func() bool { return waits.Load() == 2 }) // the second waits for the turn
+			close(vm.release)
+			recvWithin(t, first, "the first try")
+			recvWithin(t, second, "the second try")
+			heldTryWaiting = saved
+
+			if got := counter(metricFirecrackerStuckVMs); got != stuck {
+				t.Fatalf("stuck %d, want %d: the held VM was counted out %d times", got, stuck, stuck+1-got)
+			}
+			if vm.killCount() != 2 { // the Destroy's, then the first try's
+				t.Fatalf("killed %d times, want 2", vm.killCount())
+			}
+			s, _ := pf.tap.ownerSlot("sb-1")
+			if claimed == nil || s == nil || s.TapName != claimed.TapName || pf.rules.effective(claimed.GuestIP) != "open |10.0.0.0/8" {
+				t.Fatalf("the new claim's slot %+v (claimed %+v) or its rules %q were touched", s, claimed, pf.rules.effective(claimed.GuestIP))
+			}
+		})
+	}
+}
+
+// Past the parked pool's tries a sandbox's held VM waits heldLateBackoff
+// between tries: a VM still there after nine minutes is rarely gone a minute
+// later, and every failed try costs a root helper call and its log lines.
+func TestHeldSandboxVMWaitsLongerPastTheParkedTries(t *testing.T) {
+	saved := nitroParkedHeldTries
+	nitroParkedHeldTries = 2
+	t.Cleanup(func() { nitroParkedHeldTries = saved })
+	pf := newHoldFixture(t, false)
+	vm := &fakeVMM{shutdownErr: errors.New("no exit (fake)"), killErr: errors.New("no answer (fake)")}
+	sb, _ := pf.runningSandbox(t, "sb-1", vm)
+	if err := pf.d.Destroy(context.Background(), sb); !errors.Is(err, errVMStuck) {
+		t.Fatal(err)
+	}
+	base := time.Now()
+	for _, step := range []struct {
+		at        time.Duration
+		wantKills int
+		wantNext  time.Duration // after base, 0: unchanged
+	}{
+		{at: 0, wantKills: 2, wantNext: 5 * time.Second},                     // try 1: the doubling backoff
+		{at: time.Hour, wantKills: 3, wantNext: time.Hour + heldLateBackoff}, // try 2, the parked cap: the late wait
+		{at: time.Hour + time.Minute, wantKills: 3},                          // not due a minute later
+		{at: time.Hour + heldLateBackoff, wantKills: 4, wantNext: time.Hour + 2*heldLateBackoff},
+	} {
+		pf.d.retryHeld(context.Background(), base.Add(step.at))
+		if vm.kills != step.wantKills {
+			t.Fatalf("at +%s: killed %d times, want %d", step.at, vm.kills, step.wantKills)
+		}
+		if step.wantNext != 0 {
+			if got := heldEntry(pf.d, "sb-1").nextTry.Sub(base); got != step.wantNext {
+				t.Fatalf("at +%s: next try at +%s, want +%s", step.at, got, step.wantNext)
+			}
+		}
+	}
+	vm.killErr = nil
+	retryDue(pf.d)
+	if heldEntry(pf.d, "sb-1") != nil {
+		t.Fatal("the VM was not freed once its kill worked")
+	}
+}
+
+// A hold with no address to block says so: neither the pool nor the
+// sandbox's row named one, so the VM keeps whatever egress it had.
+func TestHoldWithNoAddressSaysSo(t *testing.T) {
+	pf := newHoldFixture(t, false)
+	var logs bytes.Buffer
+	pf.d.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	vm := &fakeVMM{shutdownErr: errors.New("no exit (fake)"), killErr: errors.New("no answer (fake)")}
+	pf.d.register("sb-noip", newFakeClient(), vm, 3, true, firecracker.NestedVirtOff)
+	if err := pf.d.Destroy(context.Background(), &models.Sandbox{ID: "sb-noip"}); !errors.Is(err, errVMStuck) {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), "has no known address, so its address could not be blocked") || !strings.Contains(logs.String(), "sandbox_id=sb-noip") {
+		t.Fatalf("logs %s: want the no-address line", logs.String())
+	}
+	if len(pf.rules.callsWith("block-egress")) != 0 {
+		t.Fatalf("blocked %v with no address", pf.rules.callsWith("block-egress"))
+	}
+	vm.killErr = nil
+	retryDue(pf.d)
+}
+
+// recvWithin receives from ch, or fails the test after 10 s: a break that
+// leaves a try blocked fails here instead of hanging the package's run.
+func recvWithin[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
 }

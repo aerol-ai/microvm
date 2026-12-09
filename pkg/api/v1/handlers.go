@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
@@ -370,20 +369,14 @@ func (h *handlers) exposePort(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	id := r.PathValue("id")
+	// The service records the port in the cluster placement itself, under
+	// the port's lock (exposePort): a second write here, after that lock,
+	// could land after a concurrent unexpose and bring the port back.
 	resp, err := h.deps.Service.ExposePortWithVisibility(r.Context(), id, port, req.Protocol, req.Visibility)
 	if err != nil {
 		apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
 		return
 	}
-	// Replicate the canonical protocol the service settled on (not the raw
-	// request value) so a future failover-recreate uses the same protocol the
-	// user is seeing.
-	h.replicateAddExposedPort(r.Context(), id, port, cluster.ExposedPortRoute{
-		Protocol:   resp.Protocol,
-		HostPort:   resp.HostPort,
-		PublicURL:  resp.PublicURL,
-		Visibility: resp.Visibility,
-	})
 	apihttp.WriteJSON(w, http.StatusOK, resp)
 }
 
@@ -394,11 +387,13 @@ func (h *handlers) unexposePort(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	// The service removes the port from the cluster placement itself, under
+	// the port's lock, and fails if it cannot (UnexposePort): a 204 means
+	// no recreate or move brings the port back.
 	if err := h.deps.Service.UnexposePort(r.Context(), id, port); err != nil {
 		apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
 		return
 	}
-	h.replicateRemoveExposedPort(r.Context(), id, port)
 	w.WriteHeader(http.StatusNoContent)
 }
 

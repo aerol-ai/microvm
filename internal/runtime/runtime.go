@@ -141,6 +141,16 @@ type NetRulesReporter interface {
 	NetRulesEnabled() bool
 }
 
+// StuckReporter is a runtime that keeps an instance that would not stop:
+// the Firecracker driver holds such a VM, its address shut, until a kill
+// works. StuckInstance is an error while sandboxID's instance is held (a
+// capacity error, so the API answers 503: retry shortly), and nil
+// otherwise. The service refuses a change to the sandbox's rules while it
+// is (the driver would refuse the change's last step anyway).
+type StuckReporter interface {
+	StuckInstance(sandboxID string) error
+}
+
 // NetRulesExplainer is a NetRulesReporter whose rules are not host firewall
 // rules: pod mode's sandbox pods, held by the egress gateway behind the
 // sandbox namespace's NetworkPolicy. While NetRulesEnabled is false,

@@ -216,8 +216,10 @@ func TestPoolAgentCPU(t *testing.T) {
 		{name: "m8i.xlarge, agentCPU 1", agentCPU: q("1"), machine: v1.MachineSpec{CPU: 4, MemoryGiB: 16}, wantAgent: "1", wantRun: "2200m"},
 		{name: "m8i.xlarge, agentCPU 1500m", agentCPU: q("1500m"), machine: v1.MachineSpec{CPU: 4, MemoryGiB: 16}, wantAgent: "1500m", wantRun: "1700m"},
 		{name: "32 CPU, agentCPU 2", agentCPU: q("2"), machine: v1.MachineSpec{CPU: 32, MemoryGiB: 128}, wantAgent: "2", wantRun: "28400m"},
-		{name: "agentCPU 0", agentCPU: q("0"), machine: v1.MachineSpec{CPU: 4, MemoryGiB: 16}, wantErr: "worker pool general: agentCPU 0 must be more than 0"},
-		{name: "agentCPU below 0", agentCPU: q("-1"), machine: v1.MachineSpec{CPU: 4, MemoryGiB: 16}, wantErr: "agentCPU -1 must be more than 0"},
+		{name: "agentCPU 100m, the least", agentCPU: q("100m"), machine: v1.MachineSpec{CPU: 4, MemoryGiB: 16}, wantAgent: "100m", wantRun: "3100m"},
+		{name: "agentCPU 99m", agentCPU: q("99m"), machine: v1.MachineSpec{CPU: 4, MemoryGiB: 16}, wantErr: "worker pool general: agentCPU 99m is under 100m, too little for sandboxd"},
+		{name: "agentCPU 0", agentCPU: q("0"), machine: v1.MachineSpec{CPU: 4, MemoryGiB: 16}, wantErr: "worker pool general: agentCPU 0 is under 100m"},
+		{name: "agentCPU below 0", agentCPU: q("-1"), machine: v1.MachineSpec{CPU: 4, MemoryGiB: 16}, wantErr: "agentCPU -1 is under 100m"},
 		{name: "agentCPU larger than the machine", agentCPU: q("4"), machine: v1.MachineSpec{CPU: 4, MemoryGiB: 16}, wantErr: "would get -800m CPU"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -285,6 +287,39 @@ func TestPoolAgentCPU(t *testing.T) {
 	}
 	if r := bare.Containers[0].Resources; r.Requests.Cpu().String() != "750m" || r.Limits.Cpu().String() != "750m" {
 		t.Fatalf("bare agent resources %+v", r)
+	}
+	// A spec with no agent container is refused, not indexed at -1.
+	if err := setAgentCPU(&corev1.PodSpec{Containers: []corev1.Container{{Name: RuntimeContainer}}}, q("1")); err == nil ||
+		!strings.Contains(err.Error(), `worker template has no "agent" container`) {
+		t.Fatalf("no agent container: err = %v", err)
+	}
+
+	// Pod mode ignores agentCPU: its worker pod keeps the template's size
+	// (setPodQuota), and there is no sandbox share to give up. A value
+	// that would be refused elsewhere is ignored too.
+	podMode := func() corev1.PodTemplateSpec {
+		tm := chartLike()
+		tm.Spec.Containers[1].Env = append(tm.Spec.Containers[1].Env, corev1.EnvVar{Name: "SB_CONTAINER_ENGINE", Value: "kubepod"})
+		return tm
+	}
+	for _, v := range []string{"2", "0"} {
+		pm := testCluster()
+		ppool := pm.Spec.WorkerPools[0]
+		ppool.Machine, ppool.AgentCPU = v1.MachineSpec{CPU: 4, MemoryGiB: 16}, q(v)
+		pod, err := Stamp(podMode(), StampInput{JoinURL: testJoinURL, JoinCA: testJoinCA, Cluster: pm,
+			Node: node("prod-general-abcde", v1.RoleWorker, "general", "z-c"), Namespace: testWorkerNS, Version: "v0.7.2", Pool: &ppool})
+		if err != nil {
+			t.Fatalf("pod mode, agentCPU %s: %v", v, err)
+		}
+		if a := pod.Spec.Containers[1].Resources; a.Limits.Cpu().String() != "500m" || a.Requests.Cpu().String() != "500m" {
+			t.Errorf("pod mode, agentCPU %s: agent cpu %v / %v, want the template's 500m", v, a.Requests.Cpu(), a.Limits.Cpu())
+		}
+		if r := pod.Spec.Containers[0].Resources; len(r.Limits) != 0 {
+			t.Errorf("pod mode, agentCPU %s: runtime sized %v, want the template's (none)", v, r.Limits)
+		}
+		if env(pod.Spec.Containers[1], "SB_KUBEPOD_QUOTA_CPU") != "4" {
+			t.Errorf("pod mode, agentCPU %s: quota cpu %s, want the machine's 4", v, env(pod.Spec.Containers[1], "SB_KUBEPOD_QUOTA_CPU"))
+		}
 	}
 }
 

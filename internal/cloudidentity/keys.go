@@ -25,11 +25,26 @@ const (
 	// JWKS: twice the token lifetime, so every token it signed expires
 	// first, with an hour to spare for clouds that cache the JWKS.
 	RetiredKeyPublishedFor = 2 * time.Hour
-	// MaxKeys bounds the key set, active key included. Each rotation adds
-	// one key and the retired ones drop out after RetiredKeyPublishedFor,
-	// so only a rotation loop reaches it; past it a rotation is refused
-	// rather than growing the replicated state.
+	// MaxKeys bounds the key set, active and next keys included. Each
+	// rotation adds one key and the retired ones drop out after
+	// RetiredKeyPublishedFor, so only a rotation loop reaches it; past it a
+	// rotation is refused rather than growing the replicated state.
 	MaxKeys = 8
+
+	// DefaultNextKeyLead is how long the next key is in the JWKS before a
+	// rotation may make it sign. A node re-reads the key set every 30 s
+	// and the documents are served with max-age=300, so a cloud can hold a
+	// JWKS that is about 330 s old. Fifteen minutes covers that with room
+	// for clock skew between nodes, and for an operator who copies the JWKS
+	// every five minutes to a host that caches it for five more.
+	DefaultNextKeyLead = 15 * time.Minute
+	// MinNextKeyLead is the shortest lead a node accepts: the 330 s above
+	// plus half a minute of skew. Shorter brings back the gap the next key
+	// closes.
+	MinNextKeyLead = 6 * time.Minute
+	// MaxNextKeyLead is the longest: past a day it reads as a typo (15h for
+	// 15m), and every rotation that finds the next key too new waits it out.
+	MaxNextKeyLead = 24 * time.Hour
 )
 
 var (
@@ -41,6 +56,10 @@ var (
 	ErrTooManyKeys = fmt.Errorf("%w: too many keys; wait for rotated keys to expire (2 hours) before rotating again", ErrKeySetInvalid)
 	// ErrWeakKey is a private key under KeyBits.
 	ErrWeakKey = errors.New("cloudidentity: signing key is weaker than RSA-2048")
+	// ErrNextKeyNotReady is a rotation that would make the next key sign
+	// before it has been in the JWKS for the lead time. Rotate again once it
+	// has: nothing changed.
+	ErrNextKeyNotReady = errors.New("cloudidentity: the next signing key has not been published long enough to sign")
 )
 
 // KeyRecord is one signing key at rest: the private half sealed by the
@@ -52,8 +71,15 @@ type KeyRecord struct {
 	PublicJWK       json.RawMessage `json:"public_jwk"`
 	CreatedUnixNano int64           `json:"created_unix_nano"`
 	// RetiredUnixNano is when a rotation replaced this key; 0 while it is
-	// the active key.
+	// the active key or the next key.
 	RetiredUnixNano int64 `json:"retired_unix_nano,omitempty"`
+	// NotBeforeUnixNano marks the next key: in the JWKS from the write that
+	// adds it, but it does not sign. It is the earliest time a rotation may
+	// make it the active key: when it was added plus the lead time, so every
+	// cache and copy of the JWKS holds it before any token names it. 0 on
+	// every other key, and on old records, which were never the next key.
+	// A rotation that makes it active sets it back to 0.
+	NotBeforeUnixNano int64 `json:"not_before_unix_nano,omitempty"`
 	// Seal names what sealed the private key: SealServer for the key only
 	// servers hold (secrets.ServerSealer), empty for the server key ring
 	// every node holds.
@@ -63,12 +89,17 @@ type KeyRecord struct {
 // SealServer marks a key sealed with the servers' own key.
 const SealServer = "server"
 
-// Active reports whether r is the key that signs.
-func (r KeyRecord) Active() bool { return r.RetiredUnixNano == 0 }
+// Active reports whether r is the key that signs: not retired, and not the
+// next key.
+func (r KeyRecord) Active() bool { return r.RetiredUnixNano == 0 && r.NotBeforeUnixNano == 0 }
 
-// PublishedAt reports whether r belongs in the JWKS at now.
+// Pending reports whether r is the next key: published, never signing.
+func (r KeyRecord) Pending() bool { return r.RetiredUnixNano == 0 && r.NotBeforeUnixNano != 0 }
+
+// PublishedAt reports whether r belongs in the JWKS at now: the active key,
+// the next key, and a retired key inside its window.
 func (r KeyRecord) PublishedAt(now time.Time) bool {
-	return r.Active() || now.UnixNano() < r.RetiredUnixNano+int64(RetiredKeyPublishedFor)
+	return r.RetiredUnixNano == 0 || now.UnixNano() < r.RetiredUnixNano+int64(RetiredKeyPublishedFor)
 }
 
 // Clone copies r's byte slices.
@@ -109,7 +140,18 @@ func (s KeySet) Active() (KeyRecord, bool) {
 	return KeyRecord{}, false
 }
 
-// Published returns the keys the JWKS lists at now, active key first.
+// Pending returns the next key: published, not signing yet.
+func (s KeySet) Pending() (KeyRecord, bool) {
+	for _, k := range s.Keys {
+		if k.Pending() {
+			return k, true
+		}
+	}
+	return KeyRecord{}, false
+}
+
+// Published returns the keys the JWKS lists at now: the active key, then
+// the next key, then retired keys, newest first.
 func (s KeySet) Published(now time.Time) []KeyRecord {
 	var out []KeyRecord
 	for _, k := range s.Keys {
@@ -117,23 +159,37 @@ func (s KeySet) Published(now time.Time) []KeyRecord {
 			out = append(out, k)
 		}
 	}
+	rank := func(k KeyRecord) int {
+		switch {
+		case k.Active():
+			return 0
+		case k.Pending():
+			return 1
+		}
+		return 2
+	}
 	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Active() != out[j].Active() {
-			return out[i].Active()
+		if ri, rj := rank(out[i]), rank(out[j]); ri != rj {
+			return ri < rj
 		}
 		return out[i].RetiredUnixNano > out[j].RetiredUnixNano
 	})
 	return out
 }
 
-// Validate checks the invariants every writer and the FSM apply rely on.
-// An empty set is valid: it is the state before the first key.
+// Validate checks the invariants every writer and the FSM apply rely on:
+// exactly one active key, at most one next key, listed after the active
+// key, and a next key is never also retired (one that is not wanted is
+// dropped: it never signed). An empty set is valid: it is the state before
+// the first key. A set written before next keys existed has none, so it
+// gets the same answer as it did; and no writer has ever put a next key
+// before the active key, so refusing that order changes no old entry.
 func (s KeySet) Validate() error {
 	if len(s.Keys) > MaxKeys {
 		return ErrTooManyKeys
 	}
 	seen := make(map[string]bool, len(s.Keys))
-	active := 0
+	active, pending := 0, 0
 	for _, k := range s.Keys {
 		if k.ID == "" || seen[k.ID] {
 			return fmt.Errorf("%w: missing or repeated key id", ErrKeySetInvalid)
@@ -149,34 +205,124 @@ func (s KeySet) Validate() error {
 		if id, err := KeyID(pub); err != nil || id != k.ID {
 			return fmt.Errorf("%w: key %s: public key does not match its id", ErrKeySetInvalid, k.ID)
 		}
-		if k.Active() {
+		switch {
+		case k.NotBeforeUnixNano < 0:
+			return fmt.Errorf("%w: key %s has a negative not-before time", ErrKeySetInvalid, k.ID)
+		case k.NotBeforeUnixNano != 0 && k.RetiredUnixNano != 0:
+			return fmt.Errorf("%w: key %s is both the next key and retired", ErrKeySetInvalid, k.ID)
+		case k.Active():
 			active++
+		case k.Pending():
+			// A build from before next keys signs with the first key not
+			// retired, so the next key must come after the active key.
+			if active == 0 {
+				return fmt.Errorf("%w: next key %s is listed before the active key", ErrKeySetInvalid, k.ID)
+			}
+			pending++
 		}
 	}
 	if len(s.Keys) > 0 && active != 1 {
 		return fmt.Errorf("%w: %d active keys, want exactly 1", ErrKeySetInvalid, active)
 	}
+	if pending > 1 {
+		return fmt.Errorf("%w: %d next keys, want at most 1", ErrKeySetInvalid, pending)
+	}
 	return nil
 }
 
-// Rotate returns s with next as the active key: the current active key is
-// retired at now, and retired keys whose JWKS window has passed are dropped.
-// Generation is left to the writer. next must be active.
+// HasPending reports whether s holds a next key.
+func (s KeySet) HasPending() bool {
+	_, ok := s.Pending()
+	return ok
+}
+
+// Rotate returns s with next as the active key at once: the current active
+// key is retired at now, and retired keys whose JWKS window has passed are
+// dropped. A next key s holds is kept, and stays last, after next, so even a
+// reader that predates next keys and takes the first unretired key takes
+// next. Generation is left to the writer. next must be active.
+//
+// Rotate is for when nothing else can sign (the first key, a key no server
+// can open) and for a cluster whose members do not all know next keys yet;
+// otherwise a rotation is Promote.
 func (s KeySet) Rotate(next KeyRecord, now time.Time) (KeySet, error) {
 	if !next.Active() {
 		return KeySet{}, fmt.Errorf("%w: the new key must be active", ErrKeySetInvalid)
 	}
 	out := KeySet{Generation: s.Generation}
+	var pending []KeyRecord
 	for _, k := range s.Keys {
 		k = k.Clone()
-		if k.Active() {
+		switch {
+		case k.Pending():
+			pending = append(pending, k)
+			continue
+		case k.Active():
 			k.RetiredUnixNano = now.UnixNano()
 		}
 		if k.PublishedAt(now) {
 			out.Keys = append(out.Keys, k)
 		}
 	}
+	out.Keys = append(append(out.Keys, next.Clone()), pending...)
+	if err := out.Validate(); err != nil {
+		return KeySet{}, err
+	}
+	return out, nil
+}
+
+// WithPending returns s with next as the next key, in place of any next key
+// s holds: that one never signed, so it simply leaves the JWKS. Retired
+// keys whose window has passed are dropped. The active key does not change.
+func (s KeySet) WithPending(next KeyRecord, now time.Time) (KeySet, error) {
+	if !next.Pending() {
+		return KeySet{}, fmt.Errorf("%w: the next key must be marked with the time it may sign from", ErrKeySetInvalid)
+	}
+	out := KeySet{Generation: s.Generation}
+	for _, k := range s.Keys {
+		if k.Pending() || !k.PublishedAt(now) {
+			continue
+		}
+		out.Keys = append(out.Keys, k.Clone())
+	}
 	out.Keys = append(out.Keys, next.Clone())
+	if err := out.Validate(); err != nil {
+		return KeySet{}, err
+	}
+	return out, nil
+}
+
+// Promote is a rotation: the next key becomes the active key, the active
+// key is retired at now, and after becomes the next key. It refuses
+// (ErrNextKeyNotReady, s unchanged) while now is before the next key's
+// NotBeforeUnixNano, so no token names a key before it has been in the
+// JWKS for the lead time. Retired keys whose window has passed are dropped.
+// Generation is left to the writer.
+func (s KeySet) Promote(after KeyRecord, now time.Time) (KeySet, error) {
+	pending, ok := s.Pending()
+	if !ok {
+		return KeySet{}, fmt.Errorf("%w: there is no next key to make active", ErrKeySetInvalid)
+	}
+	if from := time.Unix(0, pending.NotBeforeUnixNano); now.Before(from) {
+		return KeySet{}, fmt.Errorf("%w: key %s may sign from %s", ErrNextKeyNotReady, pending.ID, from.UTC().Format(time.RFC3339))
+	}
+	if !after.Pending() || after.ID == pending.ID {
+		return KeySet{}, fmt.Errorf("%w: the key after the next one must be a new next key", ErrKeySetInvalid)
+	}
+	out := KeySet{Generation: s.Generation}
+	for _, k := range s.Keys {
+		k = k.Clone()
+		switch {
+		case k.Pending():
+			k.NotBeforeUnixNano = 0
+		case k.Active():
+			k.RetiredUnixNano = now.UnixNano()
+		}
+		if k.PublishedAt(now) {
+			out.Keys = append(out.Keys, k)
+		}
+	}
+	out.Keys = append(out.Keys, after.Clone())
 	if err := out.Validate(); err != nil {
 		return KeySet{}, err
 	}

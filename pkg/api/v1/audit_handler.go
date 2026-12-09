@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 )
@@ -66,7 +67,7 @@ func (h *handlers) clusterInternalSandboxAudit(w http.ResponseWriter, r *http.Re
 	if selfID == "" {
 		answered = []string{"local"}
 	}
-	apihttp.WriteJSON(w, http.StatusOK, service.SecretAuditPage{
+	page := service.SecretAuditPage{
 		Events: events,
 		Coverage: service.SecretAuditCoverage{
 			Answered: answered,
@@ -74,7 +75,23 @@ func (h *handlers) clusterInternalSandboxAudit(w http.ResponseWriter, r *http.Re
 			Partial:  false,
 		},
 		NextCursor: next,
-	})
+	}
+	if r.URL.Query().Get("carried") != "1" {
+		apihttp.WriteJSON(w, http.StatusOK, page)
+		return
+	}
+	// The asking node lists a deleted node as removed unless a move carried
+	// its records here (cluster.AuditCarriedFetcher). Internal only: the
+	// public page never carries the list.
+	from, err := h.deps.Service.AuditCarriedFrom(r.Context(), id, opts.IncarnationID)
+	if err != nil {
+		apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
+		return
+	}
+	apihttp.WriteJSON(w, http.StatusOK, struct {
+		service.SecretAuditPage
+		CarriedFrom []cluster.AuditCarriedSource `json:"carried_from,omitempty"`
+	}{page, from})
 }
 
 // verifySandboxAudit serves POST /v1/audit/verify: a full hash-chain

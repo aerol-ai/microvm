@@ -104,6 +104,9 @@ func (d *Driver) clearGuestRules(guestIP string, allow, deny []string) error {
 // ClearNetworkRules releases the per-IP block rules, as the Docker driver
 // does.
 func (d *Driver) ClearNetworkRules(ip string) error {
+	if err := d.heldAddressError(ip); err != nil {
+		return err
+	}
 	r, err := d.rules("ClearNetworkRules")
 	if err != nil {
 		return err
@@ -152,6 +155,11 @@ func (d *Driver) ClearNetworkBlockIngress(ip string) error {
 }
 
 func (d *Driver) ClearNetworkBlockEgress(ip string) error {
+	// A held VM's address stays shut until the VM is gone (vm_hold.go): a
+	// policy change or a quota's end must not lift the hold block.
+	if err := d.heldAddressError(ip); err != nil {
+		return err
+	}
 	r, err := d.rules("ClearNetworkBlockEgress")
 	if err != nil {
 		return err
