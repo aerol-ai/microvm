@@ -229,6 +229,34 @@ a cluster. Fix: page the list across owners the way the sandbox list does
 (`internal/clusterlist`), or list from the Raft artifact catalogue, then drop
 the skip.
 
+## A failover recreate or a gVisor move can bring back a port unexposed during its replay (cluster)
+
+- **What:** an unexpose that lands while a failover recreate, or a gVisor
+  move's rebuild, replays the sandbox's ports can come back. Both replay
+  from one read of the placement (`replayClusterExposedPorts`; the gVisor
+  rebuild through `RecreateSandboxReport` with `MoveRecreate.Ports`), so a
+  port removed after that read is exposed again, and recorded again in the
+  placement.
+- **Why:** a moved Firecracker sandbox's replay closed this window: it
+  looks each port up again under the port's lock and exposes it in the same
+  locked step (`replayExposedPorts` with a `portRecord`), and
+  `UnexposePort` removes the placement's record under that lock. The two
+  paths here were left out on purpose. The same lookup costs one leader
+  read per exposed port on every failover recreate and every gVisor move,
+  and a failover is when the leader is busiest; a read that fails would
+  fail the recreate the owner watcher then retries.
+- **Window:** from the replay's read to that port's expose: the replay's own
+  milliseconds, per port. The user sees a 204, then the port back.
+- **Fix ideas:** pass the same `portRecord` lookup from the recreate paths,
+  reading the local FSM (`PlacementOf`) instead of the leader when the
+  node's FSM is known to be current, so a failover pays no leader read; or
+  batch the lookups into one read under all the ports' locks, taken in port
+  order.
+- **Where to start:** `replayClusterExposedPorts` and `replayExposedPorts`
+  in `internal/service/service.go`; `replayMovedPorts` in
+  `internal/service/snapshot_move.go` (the pattern); `startCheckpointMoved`
+  in the same file.
+
 ## Destroy events WARN about an already-deleted placement (cluster)
 
 - **What:** stop `handle docker event failed … cluster: unknown sandbox
