@@ -556,8 +556,10 @@ func (s *Service) rebuildEgress(ctx context.Context, id string, live *models.San
 // only for the instance it runs under sb's ID, which has the address the
 // row records, and an instance that is gone, or held after a stop that
 // failed, answers nil or an error, which do not count. Any other runtime
-// must report the row's address; reporting none is not enough, as a stopped
-// Docker container reports none.
+// must report the row's address. Its "started" with no address means it
+// could not read one (a containerd task, a Pending pod, a Docker container
+// on another's network whose owner it cannot inspect), and the instance
+// may be at another address.
 func (s *Service) runningAt(ctx context.Context, sb *models.Sandbox) bool {
 	rt, err := s.runtimeForSandbox(sb)
 	if err != nil {

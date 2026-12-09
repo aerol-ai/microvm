@@ -47,6 +47,13 @@ func (d *Driver) SetTapSubnet(p netip.Prefix) { d.tapSubnet = p }
 
 var _ sbruntime.NetRulesReporter = (*Driver)(nil)
 
+// The service's policy retry needs both (runningAt, the stuck-VM refusal):
+// losing either method must break the build, not quietly stop the retries.
+var (
+	_ sbruntime.InspectAddressReporter = (*Driver)(nil)
+	_ sbruntime.StuckReporter          = (*Driver)(nil)
+)
+
 // NetRulesEnabled reports whether the driver can enforce egress policies.
 func (d *Driver) NetRulesEnabled() bool { return d.netRules != nil }
 

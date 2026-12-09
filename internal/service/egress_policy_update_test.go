@@ -650,10 +650,11 @@ func TestPolicyChangeOnAStuckVMNeverReachesTheNextSandbox(t *testing.T) {
 	if st, _ := svc.store.GetEgressState(ctx, "sb-a"); st.HoldReason != egressHoldApplyFailed {
 		t.Fatalf("hold %q, want apply_failed", st.HoldReason)
 	}
-	// The VM is freed, and the next create gets its address first.
+	// The VM is freed, and the next create gets its address first. sb-b
+	// runs as the driver reports it: started, with no address.
 	fc.free("sb-a")
 	sbB := seedPolicySandbox(t, svc, models.Sandbox{ID: "sb-b", Runtime: models.RuntimeFirecracker, NetworkBlockAll: true})
-	markRunning(t, svc, sbB)
+	markRunningLikeFirecracker(t, svc, sbB)
 	mark := fc.callCount()
 	// The policy retry's pass.
 	svc.retryUnappliedPolicies(ctx)
@@ -662,5 +663,21 @@ func TestPolicyChangeOnAStuckVMNeverReachesTheNextSandbox(t *testing.T) {
 	}
 	if st, _ := svc.store.GetEgressState(ctx, "sb-a"); st.HoldReason != egressHoldApplyFailed {
 		t.Fatalf("sb-a's hold %q: want it kept, not applied", st.HoldReason)
+	}
+
+	// The control: the same pass does retry sb-b's own held policy, on that
+	// same driver-shaped answer. Without it, a retry that never acted on
+	// any Firecracker sandbox would pass the check above.
+	if err := svc.store.SetEgressHold(ctx, "sb-b", egressHoldApplyFailed, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	svc.egressApplyIdle.Store(false) // the hold went in under the service
+	mark = fc.callCount()
+	svc.retryUnappliedPolicies(ctx)
+	if st, _ := svc.store.GetEgressState(ctx, "sb-b"); st.HoldReason == egressHoldApplyFailed {
+		t.Fatalf("sb-b's own held policy was not retried (calls %v)", fc.callsSince(mark))
+	}
+	if st, _ := svc.store.GetEgressState(ctx, "sb-a"); st.HoldReason != egressHoldApplyFailed {
+		t.Fatalf("sb-a's hold %q after sb-b's retry: want it kept", st.HoldReason)
 	}
 }
