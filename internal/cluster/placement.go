@@ -1093,7 +1093,10 @@ func (c *Cluster) admitReservationCommand(cmd command) error {
 		for _, r := range reservations {
 			if denied[r.OwnerNodeID] {
 				c.denyHits.hit(denyHitPlacement, r.OwnerNodeID)
-				return fmt.Errorf("%w: worker %s was deleted from the cluster", ErrNoPlacementTarget, r.OwnerNodeID)
+				err := refuseOnWorker(reservationRefusedNodeDeleted, r, capacityRequestFromSpec(r.Spec).Labels,
+					fmt.Errorf("%w: the chosen worker was deleted from the cluster", ErrNoPlacementTarget))
+				c.reportReservationRefusal(err)
+				return err
 			}
 		}
 	}
@@ -1125,7 +1128,9 @@ func (c *Cluster) admitReservationCommand(cmd command) error {
 			pending[r.OwnerNodeID], pendingRuntimes[r.OwnerNodeID] = load.of(r.OwnerNodeID)
 		}
 	}
-	return admitReservationCommands(members, pending, pendingRuntimes, pendingCounts, c.cfg.ClusterCreateMaxPendingPerWorker, reservations)
+	err := admitReservationCommands(members, pending, pendingRuntimes, pendingCounts, c.cfg.ClusterCreateMaxPendingPerWorker, reservations)
+	c.reportReservationRefusal(err)
+	return err
 }
 
 // withCatalogueTemplateHolders adds each templateID to the ready-template
@@ -1205,23 +1210,29 @@ func admitReservationCommands(members []Member, pending map[string]capacity.Requ
 		if r.SandboxID == "" || r.OwnerNodeID == "" {
 			return fmt.Errorf("%w: reservation missing sandbox_id or owner_node_id", ErrReservationConflict)
 		}
+		// Every refusal below names "the chosen worker", never its name: the
+		// text reaches tenants, and the leader logs the worker instead
+		// (reservation_refusal.go).
+		req := capacityRequestFromSpec(r.Spec)
 		m, ok := byID[r.OwnerNodeID]
 		if !ok || !m.Alive || !CanOwnSandboxRole(m.Role) {
-			return fmt.Errorf("%w: worker %s is not an alive placement target", ErrNoPlacementTarget, r.OwnerNodeID)
+			return refuseOnWorker(reservationRefusedNotAlive, r, req.Labels,
+				fmt.Errorf("%w: the chosen worker is not an alive placement target", ErrNoPlacementTarget))
 		}
 		if m.CapacityStale || !hasCapacitySnapshot(m.Capacity) {
-			return fmt.Errorf("%w: worker %s has no fresh capacity heartbeat", ErrNoPlacementTarget, r.OwnerNodeID)
+			return refuseOnWorker(reservationRefusedNoHeartbeat, r, req.Labels,
+				fmt.Errorf("%w: the chosen worker has no fresh capacity heartbeat", ErrNoPlacementTarget))
 		}
 		if maxPendingPerWorker > 0 && pendingCounts[r.OwnerNodeID]+batchCounts[r.OwnerNodeID] >= maxPendingPerWorker {
-			return fmt.Errorf("%w: worker %s has %d pending creates (cap %d)",
-				ErrCreateBackpressure, r.OwnerNodeID, pendingCounts[r.OwnerNodeID]+batchCounts[r.OwnerNodeID], maxPendingPerWorker)
+			return refuseOnWorker(reservationRefusedPendingCap, r, req.Labels,
+				fmt.Errorf("%w: the chosen worker has %d pending creates (cap %d)",
+					ErrCreateBackpressure, pendingCounts[r.OwnerNodeID]+batchCounts[r.OwnerNodeID], maxPendingPerWorker))
 		}
-		req := capacityRequestFromSpec(r.Spec)
 		// The router filtered on labels, but a router on an older build did
 		// not: the leader refuses a reservation onto a node the rule
 		// excludes, so a mixed-version cluster fails closed.
 		if !models.LabelsSatisfy(m.Capacity.Labels, req.Labels) {
-			return fmt.Errorf("worker %s: %w", r.OwnerNodeID, models.PlacementUnsatisfiableError(req.Labels))
+			return refuseOnWorker(reservationRefusedPlacementRule, r, req.Labels, models.PlacementUnsatisfiableError(req.Labels))
 		}
 		extra := pending[r.OwnerNodeID]
 		batchExtra := batchPending[r.OwnerNodeID]
@@ -1230,7 +1241,8 @@ func admitReservationCommands(members []Member, pending map[string]capacity.Requ
 		extra.DiskGB += batchExtra.DiskGB
 		extra.GPUs += batchExtra.GPUs
 		if !nodeFits(m, req, extra) {
-			return fmt.Errorf("%w: worker %s cannot fit sandbox %s", ErrCapacityExceeded, r.OwnerNodeID, r.SandboxID)
+			return refuseOnWorker(reservationRefusedCapacity, r, req.Labels,
+				fmt.Errorf("%w: the chosen worker cannot fit sandbox %s", ErrCapacityExceeded, r.SandboxID))
 		}
 		byRuntime := batchRuntimes[r.OwnerNodeID]
 		if byRuntime == nil {
@@ -1243,7 +1255,8 @@ func admitReservationCommands(members []Member, pending map[string]capacity.Requ
 		if !slotsFit(m, req, byRuntime) {
 			// A create that named no runtime runs the worker's default.
 			rt, _ := runtimeFor(req, m.Capacity)
-			return fmt.Errorf("%w: worker %s has no free network slot for %s sandbox %s", ErrCapacityExceeded, r.OwnerNodeID, rt, r.SandboxID)
+			return refuseOnWorker(reservationRefusedNetworkSlots, r, req.Labels,
+				fmt.Errorf("%w: the chosen worker has no free network slot for %s sandbox %s", ErrCapacityExceeded, rt, r.SandboxID))
 		}
 		byRuntime[req.Runtime]++
 		batchExtra.CPU += req.CPU

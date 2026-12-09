@@ -1904,17 +1904,19 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		message := strings.TrimSpace(string(msg))
+		// Refusals name their sentinel once after this hop too
+		// (afterSentinel): the server's text already starts with it.
 		if resp.StatusCode == http.StatusTooManyRequests && strings.Contains(message, ErrCreateBackpressure.Error()) {
-			return fmt.Errorf("%w: %s", ErrCreateBackpressure, message)
+			return fmt.Errorf("%w: %s", ErrCreateBackpressure, afterSentinel(message, ErrCreateBackpressure))
 		}
 		if resp.StatusCode == http.StatusServiceUnavailable && (strings.Contains(message, ErrNotLeader.Error()) || strings.Contains(message, "not leader")) {
 			return ErrNotLeader
 		}
 		if resp.StatusCode == http.StatusServiceUnavailable && strings.Contains(message, ErrCapacityExceeded.Error()) {
-			return fmt.Errorf("%w: %s", ErrCapacityExceeded, message)
+			return fmt.Errorf("%w: %s", ErrCapacityExceeded, afterSentinel(message, ErrCapacityExceeded))
 		}
 		if resp.StatusCode == http.StatusServiceUnavailable && strings.Contains(message, ErrNoPlacementTarget.Error()) {
-			return fmt.Errorf("%w: %s", ErrNoPlacementTarget, message)
+			return fmt.Errorf("%w: %s", ErrNoPlacementTarget, afterSentinel(message, ErrNoPlacementTarget))
 		}
 		if resp.StatusCode == http.StatusNotFound && strings.Contains(message, ErrUnknownMember.Error()) {
 			return ErrUnknownMember
