@@ -30,7 +30,7 @@ Metadata:
       - Label: { default: What to install }
         Parameters: [AerolvmVersion, KubernetesVersion]
       - Label: { default: Machines }
-        Parameters: [WorkerInstanceType, MaxWorkers, WorkerDiskGiB, SystemInstanceType]
+        Parameters: [WorkerInstanceType, MaxWorkers, WorkerDiskGiB, SystemInstanceType, RaftLogDisk]
       - Label: { default: Firecracker VMs on AWS Nitro (optional) }
         Parameters: [NitroSandboxes, NitroMemoryPoolGiB]
       - Label: { default: Access }
@@ -45,6 +45,7 @@ Metadata:
       MaxWorkers: { default: Most worker machines }
       WorkerDiskGiB: { default: Worker disk (GiB) }
       SystemInstanceType: { default: System machine type }
+      RaftLogDisk: { default: Raft log disk for each server }
       NitroSandboxes: { default: Firecracker VMs on AWS Nitro }
       NitroMemoryPoolGiB: { default: Memory for Nitro VMs per machine (GiB) }
       ApiAccessCidr: { default: Who may reach the Kubernetes API }
@@ -89,6 +90,33 @@ Parameters:
     Default: m7i.xlarge
     AllowedValues: [m7i.xlarge, m7i.2xlarge, m6i.xlarge, m6i.2xlarge]
     Description: Three machines, one per zone, for the AerolVM servers, gateways and operator, Karpenter and cert-manager. Four CPUs or more.
+  # The servers' Raft log on a disk of its own: the chart's
+  # cluster.servers.logStorage, which sets sandboxd's SB_RAFT_WAL_DIR. Every
+  # change to the cluster waits for a log write on the leader and then on a
+  # follower, so the log's disk sets the commit time. On the cell bench
+  # (plans/kubernetes-v2-architecture.md F37) a gp3 disk of its own at
+  # 3,000 IOPS and 125 MB/s (bench-p99-6) reached 98.3% of Raft applies
+  # within 25 ms at 996 creates a second, no better than sharing the data
+  # disk; an io2 disk of 6,000 IOPS (bench-p99-5) reached 99.2% at 1,354.
+  # The owner chose gp3 as the default on 2026-12-09, for its cost: the
+  # separate log disk for $3.20 a month a server, with io2 ($395) one
+  # setting away. The installer sets the size and io2's IOPS (RAFT_LOG_GIB,
+  # RAFT_LOG_IO2_IOPS). The operator lays a server's disks out once, when it
+  # makes the server, so a change here reaches only servers made after it.
+  RaftLogDisk:
+    Type: String
+    Default: gp3
+    AllowedValues: [io2, gp3, Disabled]
+    Description: >-
+      gp3 (default): each of the three AerolVM servers gets a second disk for
+      its Raft log only, 40 GiB of gp3 at 3,000 IOPS: about $3.20 a month per
+      server, $9.60 for three (us-east-1 list prices, December 2026). io2: the
+      same disk as io2 with 6,000 IOPS, about $395 a month per server, $1,185
+      for three; pick it for a big cluster or a tight Raft commit time (it
+      kept cluster writes fast at about 1,350 creates a second). Disabled: the
+      log stays on each server's data disk. Set it when you create the stack:
+      a stack update keeps the running servers' disks as they are, and only
+      servers made later follow a new setting.
   # M2 (b) (plans/security-gaps-m1-m4.md section 4.3): the worker machines launch
   # with Nitro Enclaves on and also run Firecracker VMs, the runtime
   # firecracker-nitro, next to gVisor. In cluster mode the Firecracker
@@ -922,6 +950,15 @@ Resources:
                   KARPENTER_VERSION=1.15.1
                   # From ECR Public, not Docker Hub, which limits pulls per address.
                   PROBE_IMAGE=public.ecr.aws/docker/library/alpine:3.20
+                  # The servers' Raft log disk (RaftLogDisk): the cell bench's 40 GiB
+                  # volume (integration-tests/k8s/cellbench.sh). gp3, the default, is
+                  # the stack's aerolvm-gp3 class at gp3's baseline, 3,000 IOPS and
+                  # 125 MB/s, as bench-p99-6 ran it (gp3:3000). io2 is the class
+                  # aerolvm-io2 at the IOPS that met the Raft commit target
+                  # (bench-p99-5, io2:6000). A StorageClass's parameters cannot
+                  # change, so a new IOPS figure needs a new class name.
+                  RAFT_LOG_GIB=40
+                  RAFT_LOG_IO2_IOPS=6000
 
                   STEP="starting"
                   CONNECTED=false
@@ -1385,6 +1422,45 @@ Resources:
                     if grep -q 'allocatableMemoryMiB:' /tmp/chart-crds.yaml; then
                       gv_alloc=", allocatableMemoryMiB: ${WORKER_ALLOC_MIB}"
                     fi
+                    # The servers' Raft log on a disk of its own (RaftLogDisk), through
+                    # the chart's cluster.servers.logStorage (from 0.7.8). An older
+                    # release's CRD has no such field: its servers keep the log on their
+                    # data disk, and InstallCheck says so. The operator lays out a
+                    # server's disks once, when it makes the server. So on a stack
+                    # update the running servers keep theirs: no new disk, no restart,
+                    # and the log stays where it is. Only servers made later get this
+                    # disk. Unset is Disabled: an Install whose properties predate the
+                    # option had no log disk, and set -u would stop the script there.
+                    local raft_log_class="" raft_log_note=""
+                    case "${RAFT_LOG_DISK:-Disabled}" in
+                      io2) raft_log_class=aerolvm-io2 ;;
+                      gp3) raft_log_class=aerolvm-gp3 ;;
+                      Disabled) ;;
+                      *) STEP="reading RAFT_LOG_DISK ($RAFT_LOG_DISK)" && exit 1 ;;
+                    esac
+                    if [ -n "$raft_log_class" ] && ! grep -q 'logStorage:' /tmp/chart-crds.yaml; then
+                      raft_log_class=""
+                      raft_log_note="; the Raft log is on each server's data disk: AerolVM ${AEROLVM_VERSION} has no Raft log disk"
+                    fi
+                    if [ "$raft_log_class" = aerolvm-io2 ]; then
+                      # Like aerolvm-gp3: encrypted, bound in the server's zone, and
+                      # deleted with its claim.
+                      STEP="adding the io2 disk class for the servers' Raft logs"
+                      kubectl apply -f - <<EOF
+                  apiVersion: storage.k8s.io/v1
+                  kind: StorageClass
+                  metadata:
+                    name: aerolvm-io2
+                  provisioner: ebs.csi.aws.com
+                  volumeBindingMode: WaitForFirstConsumer
+                  allowVolumeExpansion: true
+                  reclaimPolicy: Delete
+                  parameters:
+                    type: io2
+                    iops: "${RAFT_LOG_IO2_IOPS}"
+                    encrypted: "true"
+                  EOF
+                    fi
                     if [ "$NITRO_SANDBOXES" = Enabled ]; then
                       # Before any Nitro machine is bought: a release whose chart has no
                       # Nitro worker pools would start KVM workers there, and each would
@@ -1486,6 +1562,19 @@ Resources:
                         provisioner: karpenter
                         maxMachineAge: 720h
                   EOF
+                    # RaftLogDisk: a values file of its own, so a stack with it Disabled
+                    # gives helm what it gave before the option. Helm merges it into
+                    # cluster.servers; it holds no list, so its place among the files
+                    # does not matter.
+                    local raft_log_values=()
+                    if [ -n "$raft_log_class" ]; then
+                      cat > /tmp/values-raft-log.yaml <<EOF
+                  cluster:
+                    servers:
+                      logStorage: { size: ${RAFT_LOG_GIB}Gi, storageClassName: ${raft_log_class} }
+                  EOF
+                      raft_log_values=(-f /tmp/values-raft-log.yaml)
+                    fi
                     # The stack's values, then the Nitro pool's, then the nested pool's:
                     # each later file's workerPools list replaces the one before. At most one
                     # of the two options is on (checked before any worker NodePool).
@@ -1534,10 +1623,30 @@ Resources:
                       probe_runtimes=gvisor,firecracker
                     fi
                     helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm \
-                      --version "$AEROLVM_VERSION" --namespace aerolvm-system -f /tmp/values.yaml ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} --wait --timeout 10m
+                      --version "$AEROLVM_VERSION" --namespace aerolvm-system -f /tmp/values.yaml ${raft_log_values[@]+"${raft_log_values[@]}"} ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} --wait --timeout 10m
 
                     STEP="waiting for the AerolVM cluster to be Ready"
                     kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=jsonpath='{.status.phase}'=Ready --timeout=25m
+
+                    # A stack update keeps each running server's disks (the operator
+                    # lays them out once, when it makes the server). So a stack made
+                    # before RaftLogDisk keeps the log on its servers' data disks: say
+                    # so in InstallCheck, from the data claims that name no log claim.
+                    # Best effort: a failed read adds nothing.
+                    if [ "$ACTION" = Update ] && [ -n "$raft_log_class" ]; then
+                      STEP="reading the servers' disk claims"
+                      local claims pvc log_claim servers=0 without=0
+                      if claims="$(kubectl -n aerolvm-system get pvc -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.annotations.aerolvm\.io/raft-log-claim}{"\n"}{end}')"; then
+                        while read -r pvc log_claim; do
+                          case "$pvc" in data-aerolvm-server-*) ;; *) continue ;; esac
+                          servers=$((servers + 1))
+                          [ -n "$log_claim" ] || without=$((without + 1))
+                        done <<<"$claims"
+                      fi
+                      if [ "$without" -gt 0 ]; then
+                        raft_log_note="${raft_log_note}; ${without} of ${servers} servers keep the Raft log on their data disk: they were made before the Raft log disk, and only servers made later get one"
+                      fi
+                    fi
 
                     STEP="creating a first sandbox"
                     SB_PAT_TOKEN="$(kubectl -n aerolvm-system get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)"
@@ -1588,7 +1697,7 @@ Resources:
 
                     trap - EXIT
                     kill "$PF" 2>/dev/null || true
-                    respond SUCCESS "AerolVM ${AEROLVM_VERSION} is running." "${verify}${nitro_check}"
+                    respond SUCCESS "AerolVM ${AEROLVM_VERSION} is running." "${verify}${nitro_check}${raft_log_note}"
                   }
 
                   # Delete: AerolVM first (its operator would otherwise ask for new
@@ -1609,9 +1718,12 @@ Resources:
                         warn "the AerolVM CRDs were not deleted"
                       local i pvs gone=false
                       for i in $(seq 1 60); do
+                        # The servers' disks: data and a gp3 Raft log (aerolvm-gp3), and an
+                        # io2 Raft log (aerolvm-io2). Only the cluster's EBS CSI driver
+                        # deletes their EBS volumes, so wait for them here.
                         # A failed get is not "no disks left" (set -e is off in here).
-                        if pvs="$(kubectl get pv -o jsonpath='{.items[?(@.spec.storageClassName=="aerolvm-gp3")].metadata.name}')" &&
-                          [ -z "$pvs" ]; then
+                        if pvs="$(kubectl get pv -o jsonpath='{range .items[*]}{.spec.storageClassName}{" "}{.metadata.name}{"\n"}{end}')" &&
+                          ! grep -Eq '^aerolvm-(gp3|io2) ' <<<"$pvs"; then
                           gone=true
                           break
                         fi
@@ -1838,6 +1950,7 @@ Resources:
       WORKER_DISK_GIB: !Ref WorkerDiskGiB
       MAX_WORKERS: !Ref MaxWorkers
       NITRO_SANDBOXES: !Ref NitroSandboxes
+      RAFT_LOG_DISK: !Ref RaftLogDisk
       NITRO_MEMPOOL: !If [NitroPoolForType, !FindInMap [WorkerMachine, !Ref WorkerInstanceType, NitroPool], !Sub "${NitroMemoryPoolGiB}G@0"]
 
 Outputs:
