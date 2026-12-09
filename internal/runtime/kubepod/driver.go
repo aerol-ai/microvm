@@ -435,7 +435,8 @@ func sandboxIDOf(p *Pod) string {
 // spec forgotten.
 func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sandboxID, toolboxToken string, hostMounts []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
 	// Each step that succeeds closes a Server-Timing stage
-	// (create_stages.go); nil, and free, when nothing times the create.
+	// (create_stages.go); nil, and close to free, when nothing times the
+	// create.
 	stages := startCreateStages(ctx)
 	// The toolbox token and env never go into the pod spec (plan D8):
 	// once the pod runs and has proved who it is, the worker hands them

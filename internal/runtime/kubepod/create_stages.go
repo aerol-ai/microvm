@@ -64,8 +64,10 @@ import (
 //
 // Boot path (pr-review §2): no I/O, no API call and no lock but the
 // recorder's own. A timed cold create adds two dozen RecordStage calls and
-// a few clock reads per watch event its wait sees; an untimed one (no
-// recorder on ctx) pays nothing.
+// a clock read per watch event its wait sees. An untimed one (no recorder
+// on ctx) pays only the nil checks, a context lookup at each step that
+// asks for the recorder, and a clock read per proof try: about 0.1 to
+// 0.4 us in all (temp-benchmark/kubepod-create-stages).
 
 // createStages times one Create: back-to-back steps on a createtiming
 // Clock, and kubepod_driver at the end. nil when nothing times the create,
