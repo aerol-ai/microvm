@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/egress"
 	"github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -106,6 +108,22 @@ func seedPolicySandbox(t *testing.T, svc *Service, sb models.Sandbox) *models.Sa
 		t.Fatal(err)
 	}
 	return &sb
+}
+
+// markRunning makes sb's runtime answer that its container runs at its
+// address, as a driver does for one it runs: a policy retry with no live
+// view checks that (rebuildEgress).
+func markRunning(t *testing.T, svc *Service, sb *models.Sandbox) {
+	t.Helper()
+	rt, err := svc.runtimeForSandbox(sb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, ok := rt.(interface{ setRunning(ref, id, ip string) })
+	if !ok {
+		t.Fatalf("runtime %T cannot be told a container runs", rt)
+	}
+	r.setRunning(svc.runtimeRef(sb), sb.ID, sb.ContainerIP)
 }
 
 // TestUpdateNetworkPolicyTransitions walks the §5.8 table on a running
@@ -487,4 +505,162 @@ func TestEgressPolicyLocksStripe(t *testing.T) {
 	}
 	unlock()
 	<-done
+}
+
+// stuckFC is a Firecracker runtime with the guest firewall whose VM for one
+// sandbox will not stop, as the driver holds one (vm_hold.go). While it is
+// held, StuckInstance and Inspect answer a capacity error and a lift of the
+// block on its address is refused; once freed, the sandbox is gone (Inspect
+// (nil, nil), the driver's registry miss). Every rule call is recorded with
+// its address.
+type stuckFC struct {
+	firewalledFC
+	smu sync.Mutex
+	// held: sandbox → address; gone: freed sandboxes; quiet: StuckInstance
+	// answers nil, as a binary without the refusal did.
+	held  map[string]string
+	gone  map[string]bool
+	quiet bool
+	calls []string
+}
+
+var errFakeStuck = fmt.Errorf("the sandbox's microVM did not stop and still holds its TAP slot (fake): %w", capacity.ErrCapacityExceeded)
+
+func (f *stuckFC) StuckInstance(id string) error {
+	f.smu.Lock()
+	defer f.smu.Unlock()
+	if _, ok := f.held[id]; ok && !f.quiet {
+		return errFakeStuck
+	}
+	return nil
+}
+
+func (f *stuckFC) Inspect(ctx context.Context, ref string) (*models.SandboxRuntimeState, error) {
+	f.smu.Lock()
+	_, held := f.held[ref]
+	gone := f.gone[ref]
+	f.smu.Unlock()
+	switch {
+	case held:
+		return nil, errFakeStuck
+	case gone:
+		return nil, nil
+	}
+	return f.firewalledFC.Inspect(ctx, ref)
+}
+
+func (f *stuckFC) ClearNetworkBlockEgress(ip string) error {
+	f.smu.Lock()
+	for _, a := range f.held {
+		if a == ip {
+			f.calls = append(f.calls, "lift refused "+ip)
+			f.smu.Unlock()
+			return errFakeStuck
+		}
+	}
+	f.calls = append(f.calls, "lift "+ip)
+	f.smu.Unlock()
+	return f.firewalledFC.ClearNetworkBlockEgress(ip)
+}
+
+func (f *stuckFC) ApplyEgressPolicy(ip string, allow, deny []string) error {
+	f.smu.Lock()
+	f.calls = append(f.calls, policyCallOf("policy", ip, allow, deny))
+	f.smu.Unlock()
+	return f.firewalledFC.ApplyEgressPolicy(ip, allow, deny)
+}
+
+func (f *stuckFC) ClearEgressPolicy(ip string, allow, deny []string) error {
+	f.smu.Lock()
+	f.calls = append(f.calls, policyCallOf("clear policy", ip, allow, deny))
+	f.smu.Unlock()
+	return f.firewalledFC.ClearEgressPolicy(ip, allow, deny)
+}
+
+func policyCallOf(op, ip string, allow, deny []string) string {
+	return fmt.Sprintf("%s %s allow=%v deny=%v", op, ip, allow, deny)
+}
+
+func (f *stuckFC) free(id string) {
+	f.smu.Lock()
+	defer f.smu.Unlock()
+	delete(f.held, id)
+	f.gone[id] = true
+}
+
+func (f *stuckFC) callsSince(n int) []string {
+	f.smu.Lock()
+	defer f.smu.Unlock()
+	return slices.Clone(f.calls[n:])
+}
+
+func (f *stuckFC) callCount() int {
+	f.smu.Lock()
+	defer f.smu.Unlock()
+	return len(f.calls)
+}
+
+// A policy change on a sandbox whose VM will not stop must never land on
+// the next sandbox given its address (the #1718 review, P2-1). The
+// reviewer's probe: the owner changes the policy of a sandbox whose delete
+// answered 503; the service wrote the policy first, the swap's last step
+// (lifting its block) was refused, and an apply_failed hold was left. The
+// policy retry, about every 5 s, skipped its running-at-the-address check
+// for a held policy. So once the VM was freed and the next create got that
+// address (the lowest free TAP name), the retry swapped the old sandbox's
+// lists onto it and lifted its block. Now (a) the change is refused before
+// anything is written, and (b) a held policy left anyway is retried only
+// where the runtime has that sandbox running at its address.
+func TestPolicyChangeOnAStuckVMNeverReachesTheNextSandbox(t *testing.T) {
+	ctx := context.Background()
+	svc, _, rt := newPolicyHarness(t)
+	svc.cfg.EnableFirecracker = true
+	svc.admitter = nil
+	fc := &stuckFC{firewalledFC: firewalledFC{rt}, held: map[string]string{}, gone: map[string]bool{}}
+	svc.SetFirecrackerRuntime(fc)
+	old := models.NetworkPolicyRequest{NetworkDenyOut: []string{"10.0.0.0/8"}}
+	change := models.NetworkPolicyRequest{NetworkAllowOut: []string{"1.1.1.0/24"}, NetworkDenyOut: []string{"0.0.0.0/0"}}
+	seedPolicySandbox(t, svc, models.Sandbox{ID: "sb-a", Runtime: models.RuntimeFirecracker, NetworkDenyOut: old.NetworkDenyOut})
+	// Its delete answered 503: the driver holds its VM, its address shut.
+	fc.held["sb-a"] = policyIP
+
+	// (a) The owner changes its policy: 503, and nothing is written or left
+	// pending.
+	if _, err := svc.UpdateNetworkPolicy(ctx, "sb-a", change); !errors.Is(err, capacity.ErrCapacityExceeded) {
+		t.Fatalf("a policy change on a stuck VM: %v, want a capacity error (503)", err)
+	}
+	row, err := svc.store.Get(ctx, "sb-a")
+	if err != nil || !slices.Equal(row.NetworkDenyOut, old.NetworkDenyOut) || len(row.NetworkAllowOut) != 0 {
+		t.Fatalf("the refused change was written: %+v, %v", row, err)
+	}
+	if st, _ := svc.store.GetEgressState(ctx, "sb-a"); st.HoldReason != "" || st.Installed != nil {
+		t.Fatalf("the refused change left work pending: %+v", st)
+	}
+	if calls := fc.callsSince(0); len(calls) != 0 {
+		t.Fatalf("the refused change touched the address: %v", calls)
+	}
+
+	// (b) A held policy left anyway (by a binary without the refusal): the
+	// swap's lift is refused, and an apply_failed hold waits.
+	fc.quiet = true
+	if _, err := svc.UpdateNetworkPolicy(ctx, "sb-a", change); !errors.Is(err, ErrEgressApplyFailedHeld) {
+		t.Fatalf("the change without the refusal: %v, want an apply_failed hold", err)
+	}
+	fc.quiet = false
+	if st, _ := svc.store.GetEgressState(ctx, "sb-a"); st.HoldReason != egressHoldApplyFailed {
+		t.Fatalf("hold %q, want apply_failed", st.HoldReason)
+	}
+	// The VM is freed, and the next create gets its address first.
+	fc.free("sb-a")
+	sbB := seedPolicySandbox(t, svc, models.Sandbox{ID: "sb-b", Runtime: models.RuntimeFirecracker, NetworkBlockAll: true})
+	markRunning(t, svc, sbB)
+	mark := fc.callCount()
+	// The policy retry's pass.
+	svc.retryUnappliedPolicies(ctx)
+	if calls := fc.callsSince(mark); len(calls) != 0 {
+		t.Fatalf("the retry of sb-a's held policy acted on sb-b's address %s: %v", policyIP, calls)
+	}
+	if st, _ := svc.store.GetEgressState(ctx, "sb-a"); st.HoldReason != egressHoldApplyFailed {
+		t.Fatalf("sb-a's hold %q: want it kept, not applied", st.HoldReason)
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -51,6 +52,12 @@ case " $* " in
   *" get secret "*) printf '{"data": {"SB_PAT_TOKEN": "%s"}}' "$TOKEN_B64" ;;
   *" get job "*) printf '%s' "$JOB_STATE" ;;
   *" get pods "*) printf 'node-1' ;;
+  *" logs -f "*)
+    # FOLLOW_FAILS: the first that many follows print the log and fail,
+    # as a logs -f that restarts reads the log again from the top.
+    cat "$LOGS"
+    n=$(cat "$OUT/follows" 2>/dev/null || echo 0); echo $((n + 1)) > "$OUT/follows"
+    [ "$n" -lt "${FOLLOW_FAILS:-0}" ] && exit 1 ;;
   *" logs "*) cat "$LOGS" ;;
 esac
 exit 0
@@ -264,11 +271,136 @@ func TestSPAPodRejectsBadInput(t *testing.T) {
 		{"--api", "http://aerolvm:21212", "--token", "a/b/c", "--samples", "ten"},
 		{"--api", "http://aerolvm:21212", "--token", "a/b/c", "--leg", "Bad Leg"},
 		{"--api", "http://aerolvm:21212", "--token", "a/b/c", "--bogus", "1"},
+		{"--api", "http://aerolvm:21212", "--token", "a/b/c", "--phase-control", "2"},
+		{"--api", "http://aerolvm:21212", "--token", "a/b/c", "--before-warm", "/no/such/warm-wal.sh"},
+		{"--api", "http://aerolvm:21212", "--token", "a/b/c", "--phase-control", "1", "--warm-only", "1"},
 	} {
 		run := runSPAPod(t, "1/", spaPodPass, args...)
 		if run.code != 2 || run.calls != "" {
 			t.Errorf("%v: exit %d (want 2), kubectl calls %q\n%s", args, run.code, run.calls, run.out)
 		}
+	}
+}
+
+// --phase-control 1 (m2-eks.sh M2E_SPA_DIAG) runs the warm phase twice:
+// right after the template creates (tagged EARLY, not graded) and after
+// pause/resume, which runs alone between them. Only the untagged verdicts
+// count: an early warm FAIL leaves a passing run passing. Without it, the
+// command is the two phases it always was.
+func TestSPAPodPhaseControl(t *testing.T) {
+	jobCmd := func(applied string) string {
+		for _, doc := range strings.Split(applied, "\n---\n") {
+			var m map[string]any
+			if yaml.Unmarshal([]byte(doc), &m) != nil || m["kind"] != "Job" {
+				continue
+			}
+			c := at(m, "spec", "template", "spec").(map[string]any)["containers"].([]any)[0].(map[string]any)
+			var s []string
+			for _, a := range c["command"].([]any) {
+				s = append(s, a.(string))
+			}
+			return strings.Join(s, " ")
+		}
+		return ""
+	}
+	logs := "SPA EARLY VERDICT warm create p50 120.0 ms over 20 hits of 20 (go: under 100 ms) -> FAIL\n" + spaPodPass
+	run := runSPAPod(t, "1/", logs, append(slices.Clone(spaPodArgs), "--phase-control", "1")...)
+	if run.code != 0 || !strings.Contains(run.out, "SPA-POD PASS: 2 verdicts, all PASS") {
+		t.Fatalf("an early warm FAIL counted: exit %d\n%s", run.code, run.out)
+	}
+	if !strings.Contains(run.out, "SPA EARLY VERDICT warm create p50 120.0 ms") {
+		t.Errorf("the early phase's lines are not printed:\n%s", run.out)
+	}
+	cmd := jobCmd(run.applied)
+	order := []string{"spa-bench.py base --samples 20 --cycles 40 --idle-cycles 20 --leg eks-m8i --pat-file /token/pat --defer-cycles;",
+		"spa-bench.py warm --samples 20 --cycles 40 --idle-cycles 20 --leg eks-m8i --pat-file /token/pat --depth 4 --tag EARLY;",
+		"spa-bench.py cycles --samples 20 --cycles 40 --idle-cycles 20 --leg eks-m8i --pat-file /token/pat;",
+		"spa-bench.py warm --samples 20 --cycles 40 --idle-cycles 20 --leg eks-m8i --pat-file /token/pat --depth 4"}
+	last := 0
+	for _, w := range order {
+		i := strings.Index(cmd[last:], w)
+		if i < 0 {
+			t.Fatalf("the bench command lacks %q after the phase before it:\n%s", w, cmd)
+		}
+		last += i + len(w)
+	}
+
+	plain := jobCmd(runSPAPod(t, "1/", spaPodPass, spaPodArgs...).applied)
+	if strings.Contains(plain, "--defer-cycles") || strings.Contains(plain, "--tag") || strings.Contains(plain, " cycles ") {
+		t.Errorf("without --phase-control the command changed:\n%s", plain)
+	}
+}
+
+// --before-warm runs the script once for each warm phase's first hit, as
+// the Job's log shows it (followed with logs -f), with the phase's tag
+// (MAIN for the graded phase), and prints what it said. A follow that
+// restarts reads the log again from the top: each phase still runs it once.
+func TestSPAPodBeforeWarm(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "warm-wal.sh")
+	mustWrite(t, script, "#!/usr/bin/env bash\necho \"w1: looked ($1)\"\n")
+	logs := "SPA EARLY warm pool: first hit 0.5 s after the restart's health check\n" +
+		"SPA warm pool: first hit 0.4 s after the restart's health check\n" +
+		"SPA WALWARM warm pool: first hit 0.3 s after the restart's health check\n" + spaPodPass
+	for _, fails := range []string{"0", "2"} {
+		t.Run("follow restarts "+fails, func(t *testing.T) {
+			t.Setenv("FOLLOW_FAILS", fails)
+			run := runSPAPod(t, "1/", logs, append(slices.Clone(spaPodArgs), "--before-warm", script)...)
+			if run.code != 0 {
+				t.Fatalf("exit %d\n%s", run.code, run.out)
+			}
+			for _, w := range []string{"SPA-POD before-warm (EARLY): w1: looked (EARLY)", "SPA-POD before-warm (MAIN): w1: looked (MAIN)",
+				"SPA-POD before-warm (WALWARM): w1: looked (WALWARM)"} {
+				if n := strings.Count(run.out, w); n != 1 {
+					t.Errorf("want %q once, got %d:\n%s", w, n, run.out)
+				}
+			}
+			if want := map[string]int{"0": 1, "2": 3}[fails]; strings.Count(run.calls, "logs -f job/spa-bench --pod-running-timeout=10m") != want {
+				t.Errorf("want %d follows:\n%s", want, run.calls)
+			}
+		})
+	}
+	none := runSPAPod(t, "1/", logs, spaPodArgs...)
+	if strings.Contains(none.out, "before-warm") || strings.Contains(none.calls, "logs -f") {
+		t.Errorf("without --before-warm the log is followed or a script runs:\n%s\n%s", none.out, none.calls)
+	}
+}
+
+// --walwarm-phase 1 (m2-eks.sh M2E_SPA_WAL_WARM) adds one warm phase after
+// the graded one, tagged WALWARM, with a 30 s settle, so a --before-warm
+// script that reads the WAL into memory has done before its samples start
+// and never runs before the graded phase. Its verdict is not counted.
+func TestSPAPodWalwarmPhase(t *testing.T) {
+	logs := "SPA WALWARM VERDICT warm create p50 60.0 ms over 20 hits of 20 (go: under 100 ms) -> PASS\n" +
+		spaPodPass
+	fail := strings.Replace(logs, "SPA VERDICT warm create p50 75.0 ms over 20 hits of 20 (go: under 100 ms) -> PASS",
+		"SPA VERDICT warm create p50 100.7 ms over 20 hits of 20 (go: under 100 ms) -> FAIL", 1)
+	for _, tc := range []struct {
+		name, logs string
+		code       int
+		says       string
+	}{
+		{"graded pass", logs, 0, "SPA-POD PASS: 2 verdicts, all PASS"},
+		// A fast ungraded WALWARM phase never turns a graded FAIL into a pass.
+		{"graded fail", fail, 1, "SPA-POD FAIL: 2 verdicts, 1 not PASS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := runSPAPod(t, "1/", tc.logs, append(slices.Clone(spaPodArgs), "--walwarm-phase", "1")...)
+			if run.code != tc.code || !strings.Contains(run.out, tc.says) {
+				t.Fatalf("exit %d, want %d and %q:\n%s", run.code, tc.code, tc.says, run.out)
+			}
+			var cmd string
+			for _, doc := range strings.Split(run.applied, "\n---\n") {
+				if strings.Contains(doc, "kind: Job") {
+					cmd = doc
+				}
+			}
+			graded := strings.Index(cmd, "spa-bench.py warm --samples 20 --cycles 40 --idle-cycles 20 --leg eks-m8i --pat-file /token/pat --depth 4;")
+			walwarm := strings.Index(cmd, "SPA_WARM_SETTLE=30 python3 -I /bench/spa-bench.py warm --samples 20 --cycles 40 --idle-cycles 20 --leg eks-m8i --pat-file /token/pat --depth 4 --tag WALWARM")
+			if graded < 0 || walwarm < 0 || walwarm < graded {
+				t.Errorf("want the WALWARM phase, with a 30 s settle, after the graded warm phase:\n%s", cmd)
+			}
+		})
 	}
 }
 

@@ -2397,42 +2397,6 @@ func (h *handlers) clusterPlacement(w http.ResponseWriter, r *http.Request) {
 	apihttp.WriteJSON(w, http.StatusOK, resp)
 }
 
-// replicateAddExposedPort write-throughs an expose-port intent to the FSM. The
-// failure profile is identical to replicateSpecPatch: log warn, don't fail the
-// response. The local store already has the exposure recorded; a stale FSM
-// only affects what survives an owner failover, and the next mutation
-// (re-expose, unexpose, or another sandbox change) will refresh it. ExposePort
-// itself is idempotent on the recreated owner so a missed write-through
-// degrades gracefully — the user keeps the local route, just not the
-// cluster-replicated intent.
-func (h *handlers) replicateAddExposedPort(ctx context.Context, id string, port int, route cluster.ExposedPortRoute) {
-	c := h.deps.Service.Cluster()
-	if c == nil {
-		return
-	}
-	commitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := c.AddExposedPort(commitCtx, id, port, route); err != nil {
-		h.deps.Logger.Warn("cluster: AddExposedPort write-through failed; FSM port intent stale until next mutation",
-			"sandbox_id", id, "port", port, "protocol", route.Protocol, "host_port", route.HostPort, "err", err)
-	}
-}
-
-// replicateRemoveExposedPort is the unexpose counterpart of
-// replicateAddExposedPort. Same best-effort semantics.
-func (h *handlers) replicateRemoveExposedPort(ctx context.Context, id string, port int) {
-	c := h.deps.Service.Cluster()
-	if c == nil {
-		return
-	}
-	commitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := c.RemoveExposedPort(commitCtx, id, port); err != nil {
-		h.deps.Logger.Warn("cluster: RemoveExposedPort write-through failed; FSM port intent stale until next mutation",
-			"sandbox_id", id, "port", port, "err", err)
-	}
-}
-
 // capacityRequestFromCreate builds the placement-scoring request for a create.
 // The mapping lives in pkg/api/clustercreate so native v1 and the facades score
 // a create identically; this stays as the v1-local name its tests use.

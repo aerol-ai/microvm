@@ -49,18 +49,70 @@ func TestRemoveMemberLocalLastVoterAndForce(t *testing.T) {
 	for !leader.memberAlive(follower.nodeID) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
+	if !leader.memberAlive(follower.nodeID) {
+		t.Fatalf("the leader's gossip never saw %s alive within 10s", follower.nodeID)
+	}
 
 	// Alive without force.
 	if err := leader.removeMemberLocal(context.Background(), follower.nodeID, false); !errors.Is(err, ErrMemberStillAlive) {
 		t.Fatalf("alive without force=%v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := whileLeaderUnavailable(t, func() error {
+	if err := removeMemberEventually(t, func(ctx context.Context) error {
 		return leader.removeMemberLocal(ctx, follower.nodeID, true)
 	}); err != nil {
 		t.Fatalf("force remove: %v", err)
+	}
+	if _, ok := leader.configuredServer(follower.nodeID); ok {
+		t.Fatalf("%s is still in the leader's Raft configuration after the force remove", follower.nodeID)
+	}
+}
+
+// The retry helpers on their own: how many tries whileLeaderUnavailable's
+// loop makes, and when removeMemberEventually takes ErrUnknownMember as done.
+func TestTwoNodeRetryHelpers(t *testing.T) {
+	steps := func(errs ...error) func() error {
+		i := 0
+		return func() error {
+			err := errs[min(i, len(errs)-1)]
+			i++
+			return err
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		write     func() error
+		wait      time.Duration
+		wantTries int
+		wantErr   error
+	}{
+		{"two leader changes, then done", steps(ErrNotLeader, ErrNoLeader, nil), time.Second, 3, nil},
+		{"another error stops at once", steps(ErrUnknownMember, nil), time.Second, 1, ErrUnknownMember},
+		{"no leader until the wait ends", steps(ErrNotLeader), 0, 1, ErrNotLeader},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tries, err := retryWhileLeaderUnavailable(tc.write, tc.wait, time.Millisecond)
+			if tries != tc.wantTries || !errors.Is(err, tc.wantErr) || (tc.wantErr == nil) != (err == nil) {
+				t.Fatalf("tries=%d err=%v, want tries=%d err=%v", tries, err, tc.wantTries, tc.wantErr)
+			}
+		})
+	}
+	// A lost answer: the first try's remove committed while the leader
+	// changed; the retry finds the member gone. That is done.
+	if err := removeMemberEventually(t, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("plain remove: %v", err)
+	}
+	lost := steps(ErrNotLeader, ErrUnknownMember)
+	if err := removeMemberEventually(t, func(context.Context) error { return lost() }); err != nil {
+		t.Fatalf("unknown member after a retry = %v, want done", err)
+	}
+	// On the first try it is a real error: the member never was there.
+	if err := removeMemberEventually(t, func(context.Context) error { return ErrUnknownMember }); !errors.Is(err, ErrUnknownMember) {
+		t.Fatalf("unknown member on the first try = %v, want ErrUnknownMember", err)
+	}
+	// Each try has its own context: none ends before the try starts.
+	if err := removeMemberEventually(t, func(ctx context.Context) error { return ctx.Err() }); err != nil {
+		t.Fatalf("a try's context ended before it ran: %v", err)
 	}
 }
 

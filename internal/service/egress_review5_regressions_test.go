@@ -165,6 +165,7 @@ func TestUnfinishedTransitionIsCompletedByRecovery(t *testing.T) {
 			svc.cfg.EgressFQDNEnabled = false
 			ctx := context.Background()
 			sb := seedPolicySandbox(t, svc, models.Sandbox{NetworkAllowOut: []string{"8.8.8.0/24"}})
+			markRunning(t, svc, sb) // recovery acts only on a running container
 			next := *sb
 			next.NetworkAllowOut = []string{"1.1.1.0/24"}
 			st, _ := svc.store.GetEgressState(ctx, sb.ID)

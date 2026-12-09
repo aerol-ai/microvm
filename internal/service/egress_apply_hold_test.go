@@ -53,6 +53,7 @@ func TestHeldPolicyIsRetriedBySupervisor(t *testing.T) {
 	ctx := context.Background()
 	svc, gw, rt := newPolicyHarness(t)
 	sb := seedPolicySandbox(t, svc, models.Sandbox{NetworkAllowOut: []string{"1.1.1.0/24"}})
+	markRunning(t, svc, sb) // the retry acts only on a running container
 	gw.events = nil
 	rt.applyErr = errors.New("iptables busy")
 	if _, err := svc.UpdateNetworkPolicy(ctx, sb.ID, models.NetworkPolicyRequest{NetworkAllowOut: []string{"8.8.8.0/24"}}); !errors.Is(err, ErrEgressApplyFailedHeld) {
