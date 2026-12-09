@@ -217,6 +217,46 @@ func (s *Service) shipSecretAuditHeadNow(ctx context.Context) error {
 		secretAuditWitnessHealthy.Set(1)
 		return nil
 	}
+	return s.shipWitnessHeadLocked(ctx, w, head, eventID)
+}
+
+// appendPinnedSecretAuditRecord appends ev durably and ships its own hash
+// as this node's witnessed head: a move's handoff (audit_move_carry.go),
+// whose hash a verifier must find in this node's witness once the node is
+// gone. The ship lock is held across both, so no regular ship goes out
+// between the write and the pin, and heads stay in chain order (a head
+// older than one already shipped would read as a rollback). pinned is false
+// when there is no witness, its boot gate has not passed, or the ship
+// failed (shipErr): the record is written either way. err is the write's.
+func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAuditEvent) (linked SecretAuditEvent, pinned bool, shipErr, err error) {
+	if s == nil || s.secretAuditFile == nil {
+		return SecretAuditEvent{}, false, nil, errors.New("this node has no audit log")
+	}
+	s.auditWitnessShipMu.Lock()
+	defer s.auditWitnessShipMu.Unlock()
+	out, err := s.secretAuditFile.EmitDurableBatch([]SecretAuditEvent{ev})
+	if err != nil {
+		return SecretAuditEvent{}, false, nil, err
+	}
+	linked = out[0]
+	w := s.witness()
+	if w == nil || !(controlplane.Provider{Witness: w}).HasExternalWitness() {
+		return linked, false, nil, nil
+	}
+	if s.witnessBootPending.Load() {
+		return linked, false, errSecretAuditWitnessBootPending, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	shipErr = s.shipWitnessHeadLocked(ctx, w, linked.EventHash, linked.EventID)
+	return linked, shipErr == nil, shipErr, nil
+}
+
+// shipWitnessHeadLocked ships head as this node's newest witnessed head.
+// The caller holds auditWitnessShipMu and has made sure head is on the
+// chain, at or after the last head shipped.
+func (s *Service) shipWitnessHeadLocked(ctx context.Context, w controlplane.Witness, head, eventID string) error {
 	nodeID := s.witnessNodeID()
 	last := s.lastWitnessShip()
 	lastLocal := strings.TrimSpace(last.HeadHex)

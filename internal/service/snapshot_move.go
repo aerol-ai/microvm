@@ -56,7 +56,10 @@ type snapshotMover interface {
 }
 
 const (
-	moveBundleVersion = 1
+	// moveBundleVersion 2 adds the audit section after the row
+	// (audit_move_carry.go). Both ends of a move run one build
+	// (snapshotTargetFits), and an older target refuses the bundle.
+	moveBundleVersion = 2
 	// statusReasonMovedIn is an imported row's reason until its start.
 	statusReasonMovedIn = "moved"
 	// maxMoveRow bounds the row at the head of a bundle.
@@ -335,6 +338,14 @@ func (s *Service) ExportMove(ctx context.Context, id, peer string, w io.Writer) 
 	if err != nil {
 		return fmt.Errorf("export %s: %w", id, err)
 	}
+	// After the stop, so the sandbox writes no more evidence here; once per
+	// release, as the bundle goes out once (audit_move_carry.go).
+	var audit moveAudit
+	if s.moveCarriesAudit(sb) {
+		if audit, err = s.handOffAudit(ctx, sb, inc, target); err != nil {
+			return fmt.Errorf("export %s: hand off its audit records: %w", id, err)
+		}
+	}
 	sw, err := secrets.NewSealWriter(w, s.cipher, cluster.MoveBundleAAD(id, inc, target))
 	if err != nil {
 		return err
@@ -344,6 +355,9 @@ func (s *Service) ExportMove(ctx context.Context, id, peer string, w io.Writer) 
 		CreateRequestDigest: sb.CreateRequestDigest, AuditIncarnationID: sb.AuditIncarnationID,
 		TokensNotBefore: sb.TokensNotBefore, OwnerRef: sb.OwnerRef,
 	}); err != nil {
+		return err
+	}
+	if err := writeMoveAudit(sw, audit); err != nil {
 		return err
 	}
 	if err := mover.ExportSandboxSnapshot(ctx, id, sw); err != nil {
@@ -482,6 +496,10 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 	if row.Version != moveBundleVersion || row.Sandbox.ID != id {
 		return fmt.Errorf("import %s: the bundle is not this sandbox's", id)
 	}
+	audit, err := readMoveAudit(or)
+	if err != nil {
+		return fmt.Errorf("import %s: audit records: %w", id, err)
+	}
 	if mover, err = s.snapshotMoverFor(&row.Sandbox); err != nil {
 		return fmt.Errorf("import %s: %w", id, err)
 	}
@@ -500,6 +518,18 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 	// The last chunk proves the stream whole.
 	if _, err := io.Copy(io.Discard, or); err != nil {
 		return fmt.Errorf("import %s: %w", id, err)
+	}
+	// Only now, from a stream proven whole: durable before this answers, so
+	// the leader's swap comes after it. A refusal or a failed write fails
+	// the import, and the move is tried again. A failure after this leaves
+	// the copy in the chain, which is append-only; no read asks a node that
+	// does not hold the sandbox.
+	owner := strings.TrimSpace(p.OwnerRef)
+	if owner == "" {
+		owner = strings.TrimSpace(row.OwnerRef)
+	}
+	if err := s.importMoveAudit(id, strings.TrimSpace(p.IncarnationID), owner, source, audit); err != nil {
+		return fmt.Errorf("import %s: audit records: %w", id, err)
 	}
 	if s.isCheckpointMovable(&row.Sandbox) {
 		// Rebuilt after the swap (startCheckpointMoved): no sandbox row
