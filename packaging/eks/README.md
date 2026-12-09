@@ -12,6 +12,7 @@ and installs AerolVM in cluster mode on it. The customer docs are
 | IAM roles: cluster, node, Karpenter, EBS CSI, installer, helper | CloudFormation | Karpenter's role is its reference policy, limited to this cluster's tags; the installer's delete rights are limited the same way. |
 | EKS cluster, 3 system machines (managed node group), add-ons, access entries | CloudFormation | IMDSv2 with hop limit 1 everywhere. VPC CNI with network policy on. |
 | cert-manager, Karpenter, the worker NodePool, the AerolVM chart | The installer (CodeBuild) | Same steps as `docs/.../kubernetes/production.mdx`. |
+| The server disk classes `aerolvm-gp3` and, with `RaftLogDisk` io2, `aerolvm-io2` | The installer | See "The servers' Raft log disk" below. |
 | A first gVisor sandbox, then `aerolvm k8s verify` | The installer | The verify result is the `InstallCheck` output. It does not fail the stack. |
 | With `NitroSandboxes` Enabled: Nitro worker machines and a first Firecracker VM on Nitro | The installer | See "Firecracker on AWS Nitro" below. |
 
@@ -41,6 +42,75 @@ before any machine is bought.
 Live run m2e-1206a found the old sizing (92% of the machine less 1 GiB)
 too big for an m8i.xlarge: it offered 14052 MiB, and the worker pod asked
 for 14049 MiB, which left 3 MiB for the DaemonSets.
+
+## The servers' Raft log disk (`RaftLogDisk`)
+
+On by default as gp3. Each server gets a second disk that holds only its
+Raft log: the chart's `cluster.servers.logStorage`, which sets sandboxd's
+`SB_RAFT_WAL_DIR`. The owner first chose io2 (2026-12-09), then, seeing
+its cost ($1,185 a month for three servers), made gp3 the default, with
+io2 one setting away.
+
+- **The bench.** A commit waits for a log write on the leader and then on a
+  follower. On the cell bench (F37 in `plans/kubernetes-v2-architecture.md`,
+  runs bench-p99-1 to -7, `integration-tests/k8s/cellbench.sh`, a 40 GiB
+  log volume): a gp3 disk of its own at 3,000 IOPS and 125 MB/s
+  (bench-p99-6, `AEROL_BENCH_SERVER_WAL_DISK=gp3:3000`) reached 98.3% of
+  applies within 25 ms at 996 creates a second, no better than sharing the
+  root disk (98.4% at 1,001). An io2 disk of its own (bench-p99-5,
+  `io2:6000`) was the only layout that met the Raft commit target: 99.2% at
+  1,354. The installer's `RAFT_LOG_GIB` (40) and `RAFT_LOG_IO2_IOPS` (6000)
+  are those figures. The bench's servers also had 16,000 IOPS root disks;
+  the stack's data disks are `aerolvm-gp3` at gp3's baseline (3,000 IOPS).
+- **When io2.** A big cluster (around 1,000 creates a second or more), or a
+  Raft commit p99 that must stay within 25 ms. gp3 keeps the log's writes
+  apart from the rest for $3.20 a month a server.
+- **The values.** `gp3` gives the log claim the stack's own `aerolvm-gp3`
+  class (gp3, encrypted, WaitForFirstConsumer, reclaim Delete, no `iops` or
+  `throughput`, so gp3's included 3,000 IOPS and 125 MB/s), the class the
+  data disks use. `io2` adds the class `aerolvm-io2`: the same provisioner,
+  binding, expansion, reclaim policy and encryption, with `type: io2` and
+  `iops: "6000"`. The installer writes `/tmp/values-raft-log.yaml` and
+  passes it after the stack's own values. `Disabled`, or no
+  `RAFT_LOG_DISK` at all (an Install whose properties predate the option),
+  passes nothing: helm gets what it got before the option.
+- **The release.** The field is new in 0.7.8. A release whose CRD lacks
+  `logStorage:` (`helm show crds`) gets neither the class nor the values,
+  and InstallCheck ends with "the Raft log is on each server's data disk".
+  The install does not stop.
+- **Existing stacks.** The operator lays out a server's claims once, when it
+  makes the server (`ensurePVC` in
+  `operator/internal/controller/cluster_controller.go`): the data claim's
+  `aerolvm.io/raft-log-claim` annotation names the log claim, and the pod
+  mounts what it names, whatever `logStorage` says later. So a stack update,
+  whether it changes `RaftLogDisk` or brings an older stack to this
+  template, adds no disk, removes none, restarts no server, and moves no
+  log. Only a server made later follows the new setting
+  (`TestEnsurePVCLaysOutTheRaftLogOnce` and
+  `TestServerPodMountsItsRaftLogClaim` in the operator). sandboxd guards
+  the same thing from its side: it records where its log is and refuses to
+  start on any other place (`internal/raftlogdir`). On an update the
+  installer reads the servers' data claims, and InstallCheck says how many
+  name no log claim ("3 of 3 servers keep the Raft log on their data
+  disk"); a failed read adds nothing. A later change keeps each server's
+  log disk, gp3 or io2, and its cost. To move a running cluster to io2
+  logs, make a new stack with `RaftLogDisk` io2.
+- **Delete.** The installer waits for every `aerolvm-gp3` and
+  `aerolvm-io2` volume to be gone before the cluster goes, because only the
+  cluster's EBS CSI driver deletes them. A failed list counts as "not
+  gone yet", so it waits, then warns.
+- **Cost** (us-east-1 list prices on 2026-12-09, from the Amazon EBS
+  pricing page, https://aws.amazon.com/ebs/pricing/): `gp3`, the default,
+  is 40 × $0.08 = $3.20 a month per server (3,000 IOPS included), $9.60 for
+  three. io2 is $0.125 per GB-month and $0.065 per IOPS-month up to 32,000
+  IOPS, so one log disk is 40 × $0.125 + 6,000 IOPS × $0.065 = $395 a
+  month, and three are $1,185.
+  `TestEKSStackRaftLogDiskParameter` works these out from the installer's
+  figures and checks that this file, the parameter and the docs say them.
+- **Tests.** `integration-tests/safety/eks_stack_raft_log_test.go` runs
+  the installer with each value, an old CRD, an update and a delete, and
+  `TestChartEKSStackRaftLogValues` (`pkg/daemon`) renders the chart with
+  the stack's values.
 
 ## Firecracker on AWS Nitro (`NitroSandboxes`)
 
@@ -166,7 +236,8 @@ the same values, and `aerolvm k8s verify` probes from gVisor only.
 - **The live check (M2 (a) on EKS).** It costs money: the owner says yes
   first. About $1.45 an hour (three `m7i.xlarge` system machines, three
   `m8i.xlarge` workers, the EKS cluster, the NAT gateway and the disks);
-  about 1.5 hours end to end, so about $2.20.
+  about 1.5 hours end to end, so about $2.20. The default gp3 Raft log
+  disks add about 1 cent an hour; `RaftLogDisk` io2 would add about $1.62.
   1. Create the stack as in "Testing it live" below, with
      `ParameterKey=NestedVirtSandboxes,ParameterValue=Enabled`,
      `ParameterKey=MaxWorkers,ParameterValue=3` and an `AerolvmVersion`
@@ -206,7 +277,11 @@ the same values, and `aerolvm k8s verify` probes from gVisor only.
 ## Testing it live
 
 It makes real AWS resources: about $1.40 an hour with the defaults in
-us-east-1. A create takes about 22 minutes (6 of them the installer), and a delete about 25.
+us-east-1 (the three gp3 Raft log disks are about 1 cent of it, $9.60 a
+month). With `ParameterKey=RaftLogDisk,ParameterValue=io2`, about $3 an
+hour: the io2 disks are about $1.62 ($1,185 a month). A test that does not
+measure Raft commits needs no io2. A create takes about 22 minutes (6 of
+them the installer), and a delete about 25.
 
 ```bash
 aws s3 cp packaging/eks/aerolvm-eks.yaml s3://<a bucket you own>/aerolvm-eks.yaml

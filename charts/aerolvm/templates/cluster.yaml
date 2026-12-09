@@ -28,6 +28,15 @@ pool's owner knows its size. */}}
 {{- if and (eq $offers.firecracker "nitro") (not $alloc) }}
 {{- fail (printf "cluster.workerPools %s: Firecracker on Nitro needs machine.allocatableMemoryMiB, the machine's allocatable memory in MiB less its Nitro memory pool (unless the node lists the pool as hugepages), such as 8018 for an m7i.xlarge with a 6 GiB pool (docs: kubernetes/node-pools)" .name) }}
 {{- end }}
+{{- /* agentCPU, the pool's sandboxd CPU: whole or decimal CPUs or
+millicores, more than 0, refused here rather than by the operator when it
+makes the pool's first worker. */}}
+{{- if and (hasKey . "agentCPU") (not (kindIs "invalid" .agentCPU)) }}
+{{- $cpu := toString .agentCPU }}
+{{- if or (not (regexMatch "^([0-9]+(\\.[0-9]+)?|[0-9]+m)$" $cpu)) (not (regexMatch "[1-9]" $cpu)) }}
+{{- fail (printf "cluster.workerPools %s: agentCPU (%s) must be CPUs more than 0, such as 1, 1.5 or 1500m" .name $cpu) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- $name := include "aerolvm.name" . }}
 {{- $workerNS := .Values.cluster.workerNamespace }}

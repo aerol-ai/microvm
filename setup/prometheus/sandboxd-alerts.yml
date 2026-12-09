@@ -438,6 +438,42 @@ groups:
           description: "Peer-side template fetches have been failing for 5 minutes. Sandbox creates that resolve to a remote-built template will block on the pull retry on the affected nodes until the pull path recovers."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/firecracker-template-health.md"
 
+  - name: sandboxd.firecracker-vms
+    interval: 30s
+    rules:
+      # A sandbox's microVM that neither Shutdown nor Kill ended, on a
+      # failed create or a delete (internal/runtime/firecracker/vm_hold.go).
+      # sandboxd keeps its TAP slot, address and rules out of use, blocks
+      # its traffic, and tries the kill again up to once a minute with no
+      # last try. A stop takes seconds: 15 minutes means a process that
+      # will not die (stuck in the kernel) or a root helper that does not
+      # answer.
+      - alert: SandboxdFirecrackerStuckVMs
+        expr: max by (instance) (aerolvm_firecracker_stuck_vms) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: firecracker
+        annotations:
+          summary: "Firecracker microVMs on {{ $labels.instance }} will not stop"
+          description: "{{ $value }} sandbox microVM(s) on {{ $labels.instance }} did not stop when a create failed or a sandbox was deleted, and still have not after 15 minutes. Each keeps its network slot and address out of use, with its traffic blocked. Deletes, creates and starts of those sandbox IDs answer 503 until it is gone."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/firecracker-stuck-vms.md#sandboxdfirecrackerstuckvms"
+
+      # The Nitro parked pool's own held VMs (nitro_park.go heldVM): a
+      # parked VM that would not stop, or whose address could not be
+      # cleared. The pool tries each one 12 times over about nine minutes,
+      # then waits for the next sandboxd start, whose sweep frees them.
+      - alert: SandboxdNitroParkedVMsStuck
+        expr: max by (instance) (aerolvm_nitro_pool_stuck) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: firecracker
+        annotations:
+          summary: "Nitro parked microVMs on {{ $labels.instance }} are held out of the pool"
+          description: "{{ $value }} parked microVM(s), or their network slots, on {{ $labels.instance }} have been held out of the pool for 15 minutes: a microVM that will not stop, or an address the firewall could not clear. The pool parks fewer microVMs until they are freed."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/firecracker-stuck-vms.md#sandboxdnitroparkedvmsstuck"
+
   - name: sandboxd.secrets-audit
     interval: 30s
     rules:

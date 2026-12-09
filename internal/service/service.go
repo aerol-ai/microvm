@@ -2356,6 +2356,16 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	if err := s.checkConfidentialCreate(&req, idOverride); err != nil {
 		return nil, err
 	}
+	// A firecracker-nitro create without the field: no command, and not on
+	// a confidential node (confidential.go). Field reads only. A failover
+	// recreate or a move replays a spec whose node placement chose (a
+	// sandbox a server recorded as confidential goes back to a
+	// confidential node): refusing it would only lose the sandbox.
+	if !isStoredSpecReplay(ctx) {
+		if err := s.refuseNitroPlainCreate(&req); err != nil {
+			return nil, err
+		}
+	}
 	clock.Mark("svc_validate")
 
 	// Owner attribution: a validated user token stamps its account onto the
@@ -3774,8 +3784,10 @@ func (s *Service) persistSandboxCreate(ctx context.Context, sandbox *models.Sand
 	// path writes its row here, so each timed create has the stage, inside
 	// a different parent: svc_persist_row on the Firecracker path,
 	// svc_persist on the container path, and none on the WASM and isolate
-	// paths, which time no persist stage of their own. Boot path: as the
-	// Clock's in createSandbox.
+	// paths, which time no persist stage of their own. The store splits it
+	// in three, just before it: store_insert_wait (the wait for the one
+	// writer connection), store_insert_exec and store_insert_commit
+	// (store.Create). Boot path: as the Clock's in createSandbox.
 	insert := createtiming.StartClock(ctx)
 	if err := s.store.CreateWithSealedEnv(ctx, sandbox, sealed); err != nil {
 		return err
@@ -7543,7 +7555,18 @@ func (s *Service) Reconcile(ctx context.Context) error {
 					return err
 				}
 				if err := rt.Destroy(s.gatewayReleaserCtx(ctx, sandbox, false), sandbox); err != nil {
-					return err
+					// One sandbox's failed teardown keeps its own row for the
+					// next pass and ends nothing else: returning here ended
+					// the pass, so the later rows, every runtime's orphan
+					// sweep and the mount sweep never ran while it failed (a
+					// Firecracker VM that will not stop fails every Destroy
+					// until it is gone).
+					if ctx.Err() != nil {
+						return err
+					}
+					s.logger.Warn("reconcile: teardown of a gone sandbox failed; row kept for the next pass",
+						"sandbox_id", sandbox.ID, "error", err)
+					continue
 				}
 			}
 			if s.mounts != nil {
