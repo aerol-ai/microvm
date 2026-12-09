@@ -36,8 +36,58 @@ type ciJob struct {
 
 type ciStep struct {
 	Name string         `yaml:"name"`
+	Uses string         `yaml:"uses"`
+	With map[string]any `yaml:"with"`
 	Run  string         `yaml:"run"`
 	Env  map[string]any `yaml:"env"`
+}
+
+// Codecov's go-main number is for the daemon's code. go-tests uploads the
+// coverage of every package it runs, so a package it runs from outside
+// ./cmd, ./internal, ./pkg and ./images (the harness) must be in
+// codecov.yml's ignore, or its lines join that number and the patch check.
+// The upload itself keeps its file and flag.
+func TestCodecovGradesOnlyDaemonCode(t *testing.T) {
+	var cc struct {
+		Ignore []string `yaml:"ignore"`
+	}
+	if err := yaml.Unmarshal([]byte(readRepoFile(t, "codecov.yml")), &cc); err != nil {
+		t.Fatalf("parse codecov.yml: %v", err)
+	}
+	var wf ciWorkflow
+	if err := yaml.Unmarshal([]byte(readRepoFile(t, ".github", "workflows", "test.yml")), &wf); err != nil {
+		t.Fatalf("parse test.yml: %v", err)
+	}
+	job, ok := wf.Jobs["go-tests"]
+	if !ok {
+		t.Fatal("test.yml has no go-tests job")
+	}
+	for _, inc := range job.Strategy.Matrix.Include {
+		pkgs, _ := inc["packages"].(string)
+		for _, p := range strings.Fields(pkgs) {
+			dir := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSuffix(p, "..."), "/"), "./")
+			root, _, _ := strings.Cut(dir, "/")
+			if slices.Contains([]string{"cmd", "internal", "pkg", "images"}, root) {
+				continue
+			}
+			if !slices.ContainsFunc(cc.Ignore, func(g string) bool { return pathFilterMatch(g, dir+"/x.go") }) {
+				t.Errorf("go-tests (%v) runs %s, outside the daemon's code, and codecov.yml's ignore %q does not cover it", inc["group"], p, cc.Ignore)
+			}
+		}
+	}
+	uploads := 0
+	for _, s := range job.Steps {
+		if !strings.HasPrefix(s.Uses, "codecov/codecov-action@") {
+			continue
+		}
+		uploads++
+		if s.With["files"] != "coverage.out" || s.With["flags"] != "go-main" {
+			t.Errorf("go-tests' Codecov upload sends files %v with flags %v, want coverage.out with go-main", s.With["files"], s.With["flags"])
+		}
+	}
+	if uploads != 1 {
+		t.Errorf("go-tests has %d Codecov uploads, want 1", uploads)
+	}
 }
 
 // harnessPkg reports whether a go package pattern names the harness
@@ -74,19 +124,55 @@ func shellCommands(run string) [][]string {
 	return out
 }
 
+// coversHarness reports whether a go package pattern matches the harness
+// package once go list expands it, as go-test-split.sh expands each
+// GO_TEST_SKIP entry: the harness path itself (harnessPkg), or a /...
+// pattern on the harness folder or a folder above it (./integration-tests/...,
+// ./...).
+func coversHarness(pattern string) bool {
+	if harnessPkg(pattern) {
+		return true
+	}
+	prefix, ok := strings.CutSuffix(pattern, "/...")
+	if !ok {
+		return false
+	}
+	const h = "./integration-tests/suite/harness"
+	return prefix == "." || strings.HasPrefix(h, prefix+"/")
+}
+
+// commandArgs is a command's words from the program on: leading NAME=value
+// words, and an env command with its own NAME=value words, set env for it,
+// so env GOFLAGS=x go test is read as the go test it is.
+func commandArgs(c []string) []string {
+	i := 0
+	for {
+		for i < len(c) && !strings.HasPrefix(c[i], "-") && strings.Contains(c[i], "=") {
+			i++
+		}
+		if i < len(c) && c[i] == "env" {
+			i++
+			continue
+		}
+		return c[i:]
+	}
+}
+
 // harnessGoTest reads one step: whether a go test command in run runs the
 // harness package, and, if one does, what would make it run less than all
-// of its tests: a narrowing flag, or GOFLAGS (which can carry one) set in
-// any of envs (the workflow's, the job's and the step's) or on the command.
+// of its tests: a narrowing flag, or GOFLAGS (which can carry one). GOFLAGS
+// counts when any of envs sets it (the workflow's, the job's and the
+// step's), and when any word of the step sets it: a NAME=value before the
+// command, env GOFLAGS=, export GOFLAGS=, go env -w GOFLAGS=.
+//
+// Known limits: a step that writes GOFLAGS to $GITHUB_ENV sets it for the
+// steps after it, and only the step that runs the harness is read here; and
+// a step's if: is not read, so a step that never runs (if: false) still
+// counts as running the harness.
 func harnessGoTest(run string, envs ...map[string]any) (runs bool, problems []string) {
-	for _, c := range shellCommands(run) {
-		// Leading NAME=value words set env for the command.
-		i := 0
-		var assigns []string
-		for ; i < len(c) && !strings.HasPrefix(c[i], "-") && strings.Contains(c[i], "="); i++ {
-			assigns = append(assigns, c[i])
-		}
-		args := c[i:]
+	cmds := shellCommands(run)
+	for _, c := range cmds {
+		args := commandArgs(c)
 		if len(args) < 2 || args[0] != "go" || args[1] != "test" || !slices.ContainsFunc(args[2:], harnessPkg) {
 			continue
 		}
@@ -96,13 +182,15 @@ func harnessGoTest(run string, envs ...map[string]any) (runs bool, problems []st
 				problems = append(problems, "the harness runs with "+a+": "+strings.Join(c, " "))
 			}
 		}
-		for _, a := range assigns {
-			if strings.HasPrefix(a, "GOFLAGS=") {
-				problems = append(problems, "GOFLAGS is set on the command: "+strings.Join(c, " "))
-			}
-		}
 	}
 	if runs {
+		for _, c := range cmds {
+			for _, w := range c {
+				if strings.HasPrefix(strings.TrimLeft(w, `"'`), "GOFLAGS=") {
+					problems = append(problems, "GOFLAGS is set in the step: "+strings.Join(c, " "))
+				}
+			}
+		}
 		for _, env := range envs {
 			if v, ok := env["GOFLAGS"]; ok {
 				problems = append(problems, "GOFLAGS is set in the env, and can carry -run or -skip: "+strings.TrimSpace(yamlScalar(v)))
@@ -154,6 +242,12 @@ func TestHarnessGoTestCheck(t *testing.T) {
 		{name: "GOFLAGS in the job env", run: "go test " + h, job: env{"GOFLAGS": "-skip=."}, runs: true, problem: "GOFLAGS"},
 		{name: "GOFLAGS in the workflow env", run: "go test " + h, wfEnv: env{"GOFLAGS": "-run=X"}, runs: true, problem: "GOFLAGS"},
 		{name: "GOFLAGS on the command", run: "GOFLAGS=-run=X go test " + h, runs: true, problem: "GOFLAGS"},
+		{name: "export GOFLAGS= in the step", run: "export GOFLAGS=-run=X\ngo test " + h, runs: true, problem: "GOFLAGS"},
+		{name: "env GOFLAGS= on the command", run: "env GOFLAGS=-skip=. go test " + h, runs: true, problem: "GOFLAGS"},
+		{name: "GOFLAGS set, then exported", run: "GOFLAGS=-run=X\nexport GOFLAGS\ngo test " + h, runs: true, problem: "GOFLAGS"},
+		{name: "go env -w GOFLAGS=", run: "go env -w GOFLAGS=-run=X\ngo test " + h, runs: true, problem: "GOFLAGS"},
+		{name: "an env command with no GOFLAGS", run: "env CGO_ENABLED=1 go test " + h, runs: true},
+		{name: "GOFLAGS read, never set", run: "echo \"$GOFLAGS\"\ngo test " + h, runs: true},
 		{name: "go-test-split.sh, as go-tests runs it", run: splitAsGoTest("scripts/go-test-split.sh -count=1 -timeout 20m -- $PACKAGES", "./cmd/... "+h), runs: true},
 		{name: "go-test-split.sh with -run", run: splitAsGoTest("scripts/go-test-split.sh -run X -count=1 -- $PACKAGES", "./cmd/... "+h), runs: true, problem: "-run"},
 	} {
@@ -169,6 +263,32 @@ func TestHarnessGoTestCheck(t *testing.T) {
 				t.Errorf("problems %q, want one naming %q", problems, tc.problem)
 			}
 		})
+	}
+}
+
+// A go-tests skip entry takes the harness out when go list expands it to
+// the harness: its own path, or a /... pattern on a folder above it.
+func TestCoversHarness(t *testing.T) {
+	for _, tc := range []struct {
+		pattern string
+		want    bool
+	}{
+		{"./integration-tests/suite/harness/", true},
+		{"./integration-tests/suite/harness", true},
+		{"./integration-tests/suite/harness/...", true},
+		{"./integration-tests/suite/...", true},
+		{"./integration-tests/...", true},
+		{"./...", true},
+		{"./internal/cluster", false},
+		{"./internal/...", false},
+		{"./integration-tests/safety/...", false},
+		{"./integration-tests/suite/harnessx/...", false},
+		// A package path without /... is that one package, not those under it.
+		{"./integration-tests/suite", false},
+	} {
+		if got := coversHarness(tc.pattern); got != tc.want {
+			t.Errorf("coversHarness(%q) = %t, want %t", tc.pattern, got, tc.want)
+		}
 	}
 }
 
@@ -207,8 +327,8 @@ func TestSuiteHarnessTestsRunOnPullRequests(t *testing.T) {
 				continue
 			}
 			listed = true
-			if skip, _ := inc["skip"].(string); slices.ContainsFunc(strings.Fields(skip), harnessPkg) {
-				t.Errorf("%s (%v) lists the harness in packages and in skip", name, inc["group"])
+			if skip, _ := inc["skip"].(string); slices.ContainsFunc(strings.Fields(skip), coversHarness) {
+				t.Errorf("%s (%v) lists the harness in packages, and a skip entry takes it out again: %q", name, inc["group"], skip)
 			}
 			split := false
 			for _, s := range job.Steps {

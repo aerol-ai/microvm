@@ -207,7 +207,10 @@ caller away because it could not tell who the caller was:
   trace programs at all.
 
 There is no alert on these: no baseline from live runs says how many are
-normal yet. A steady `unknown_source` rate is worth a look:
+normal yet. A short burst of `unknown_source` right after a gateway
+restart is normal: until sandboxd syncs it again, the gateway does not
+know every sandbox it serves. A steady `unknown_source` rate is worth a
+look:
 
 1. **Pod mode (Kubernetes).** Each worker's gateway serves only the sandbox
    pods its own worker made. A steady `unknown_source` on one worker means

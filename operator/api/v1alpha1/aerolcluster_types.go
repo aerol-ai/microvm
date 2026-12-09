@@ -195,6 +195,16 @@ type WorkerPoolSpec struct {
 	// Empty: one machine's worth (Machine). Ignored outside pod mode.
 	// +optional
 	Quota *QuotaSpec `json:"quota,omitempty"`
+	// AgentCPU is the CPU of each worker's agent container (sandboxd) in
+	// this pool, as both its request and its limit, so the pod stays
+	// Guaranteed. It takes the place of worker.agent.resources' CPU (500m
+	// by default) for this pool only; the agent's memory is unchanged. The
+	// runtime container, which holds the sandboxes, gets that much less of
+	// the machine (sizeWorker). For Firecracker KVM pools, whose agent
+	// can run short of CPU at 500m (docs: kubernetes/node-pools). Empty:
+	// the chart's value.
+	// +optional
+	AgentCPU *resource.Quantity `json:"agentCPU,omitempty"`
 	// MinWorkers is the floor, spread across the zones.
 	// +kubebuilder:validation:Minimum=0
 	MinWorkers int32 `json:"minWorkers"`

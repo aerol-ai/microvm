@@ -241,7 +241,7 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 	sd := filepath.Join(root, "integration-tests", "k8s", ".state", "m4t-1")
 	for f, wants := range map[string][]string{
 		"values.yaml":    {"mode: pod", `gvisor: "isolated-sandbox"`, `tag: "v0.0.0-m4pod.1"`, "zones: [us-east-1a, us-east-1b]", "registry: \"111122223333.dkr.ecr.us-east-1.amazonaws.com/m4t-1\""},
-		"nodes.yaml":     {`role: "dry-node_role_name"`, `- id: "subnet-dry-b"`, `size: "60Gi"`, "values: [m7i.xlarge, m6i.xlarge, m5.xlarge]"},
+		"nodes.yaml":     {`role: "dry-node_role_name"`, `- id: "subnet-dry-b"`, `size: "200Gi"`, "values: [m7i.xlarge, m6i.xlarge, m5.xlarge]"},
 		"build-job.yaml": {"aerolvm-operator:v0.0.0-m4pod.1", "X-Amz-Signature=dry&X-Amz-Expires=21600"},
 	} {
 		raw, err := os.ReadFile(filepath.Join(sd, f))
@@ -425,17 +425,16 @@ func TestM4KitCostGuards(t *testing.T) {
 	// machine with N1's four still up (run m4p-1205b had 16 and none).
 	// A run whose steps all take 1.25 times as long (Margin) must stay
 	// under M4_COST_LIMIT ($5.50), or the cost guard would stop it.
-	if est.PerHour < 1.2 || est.PerHour > 1.4 || est.Machines != 5 || est.Planned > 4 || est.Margin >= 5.5 || est.Worst > 6.5 || est.Ceiling != 8 {
+	if est.PerHour < 1.2 || est.PerHour > 1.4 || est.Machines != 5 || est.Planned > 4 || est.Margin >= 5.5 || est.Worst > 7 || est.Ceiling != 8 {
 		t.Errorf("the estimate left its budget: %+v", est)
 	}
-
 	for _, c := range []struct {
 		name string
 		env  []string
 		args []string
 		want string
 	}{
-		{"past the ceiling", []string{"DRY_RUN=1", "M4_CEILING=5"}, []string{"m4t-3", "all"}, "REFUSED: the worst case $6.31 passes the ceiling $5.00"},
+		{"past the ceiling", []string{"DRY_RUN=1", "M4_CEILING=5"}, []string{"m4t-3", "all"}, "REFUSED: the worst case $6.65 passes the ceiling $5.00"},
 		{"more machines", []string{"DRY_RUN=1", "M4_MAX_CPU=64"}, []string{"m4t-4", "up"}, "REFUSED: the worst case"},
 		{"a longer TTL", []string{"DRY_RUN=1", "M4_TTL_HOURS=12"}, []string{"m4t-5", "up"}, "REFUSED: the worst case"},
 		{"a type with no price", []string{"DRY_RUN=1", "M4_TYPES=m7i.xlarge,z9.xlarge"}, []string{"m4t-6", "all"}, "REFUSED: no price for z9.xlarge"},

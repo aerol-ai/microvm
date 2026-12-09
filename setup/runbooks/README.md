@@ -12,6 +12,7 @@ Use them during incidents and during scheduled drills:
 | [lost-quorum-recovery.md](lost-quorum-recovery.md) | Raft has no leader because too many voter nodes are gone. |
 | [image-pull-storm.md](image-pull-storm.md) | Image pulls are queued, failing, rate-limited, or suppressed by backoff. |
 | [firecracker-template-health.md](firecracker-template-health.md) | Firecracker template push, pull, or rebuild metrics fire. |
+| [firecracker-stuck-vms.md](firecracker-stuck-vms.md) | `SandboxdFirecrackerStuckVMs` or `SandboxdNitroParkedVMsStuck` fires: a microVM will not stop, and its address is held out of use. |
 | [slo-breach.md](slo-breach.md) | Any sandboxd SLO alert fires and the first response is not obvious. |
 | [containerd-engine-coexistence.md](containerd-engine-coexistence.md) | Flipping or coexisting dockerd and native containerd engines. |
 | [isolate-workerd-upgrade.md](isolate-workerd-upgrade.md) | Upgrading (or rolling back) the version-pinned workerd binary for the V8-isolate runtime. |
