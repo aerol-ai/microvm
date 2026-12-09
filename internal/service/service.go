@@ -2356,6 +2356,16 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	if err := s.checkConfidentialCreate(&req, idOverride); err != nil {
 		return nil, err
 	}
+	// A firecracker-nitro create without the field: no command, and not on
+	// a confidential node (confidential.go). Field reads only. A failover
+	// recreate or a move replays a spec whose node placement chose (a
+	// sandbox a server recorded as confidential goes back to a
+	// confidential node): refusing it would only lose the sandbox.
+	if !isStoredSpecReplay(ctx) {
+		if err := s.refuseNitroPlainCreate(&req); err != nil {
+			return nil, err
+		}
+	}
 	clock.Mark("svc_validate")
 
 	// Owner attribution: a validated user token stamps its account onto the

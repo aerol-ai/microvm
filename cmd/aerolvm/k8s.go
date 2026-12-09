@@ -1179,21 +1179,26 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 	for _, rt := range o.probeRuntimes {
 		name := strings.Replace(k8sRuleProbe, "<runtime>", rt, 1)
 		pools := k8sProbePoolsFor(pods, rt)
-		if pools.sealedOnly() {
-			checks = append(checks, k8sCheck{Name: name, Result: k8sSkip, Detail: k8sSealedPoolsSkip(pools.sealed, rt)})
+		if pools.confidentialOnly() {
+			checks = append(checks, k8sCheck{Name: name, Result: k8sSkip, Detail: k8sConfidentialPoolsSkip(pools.confidential, rt)})
 			continue
 		}
 		out, err := env.probe(ctx, o.probeImage, rt, command)
 		why := k8sProbeMoot(rt, err)
 		switch {
-		case why != "" && errors.Is(err, errK8sProbeSealed) && len(pools.open) > 0:
-			// The create landed on a sealed node while other workers
-			// could take a probe: skipping would hide their walls.
-			checks = append(checks, k8sCheck{Name: name, Result: k8sFail, Detail: k8sSealedLanding(err, pools.open, rt)})
+		case why != "" && errors.Is(err, errK8sProbeSealed) && len(pools.direct) > 0:
+			// A server on an older build put the create on a sealed node
+			// while other workers could take a probe: skipping would hide
+			// their walls.
+			checks = append(checks, k8sCheck{Name: name, Result: k8sFail, Detail: k8sSealedLanding(err, pools.direct, rt)})
+		case why != "" && errors.Is(err, errK8sProbeConfidentialOnly) && len(pools.direct) > 0:
+			// The server found no node in direct mode, yet the settings
+			// show a direct pool: its walls must not go untested quietly.
+			checks = append(checks, k8sCheck{Name: name, Result: k8sFail, Detail: k8sDirectUntested(err, pools.direct, rt)})
 		case why != "":
-			if errors.Is(err, errK8sProbeSealed) && len(pools.unknown) > 0 {
-				// A sealed skip by design, but a pool verify cannot read
-				// may be plain Nitro, left untested: say which.
+			if (errors.Is(err, errK8sProbeSealed) || errors.Is(err, errK8sProbeConfidentialOnly)) && len(pools.unknown) > 0 {
+				// A skip by design, but a pool verify cannot read may be
+				// plain Nitro, left untested: say which.
 				why += "; " + k8sHiddenPools(pools.unknown)
 			}
 			checks = append(checks, k8sCheck{Name: name, Result: k8sSkip, Detail: why})
@@ -1229,32 +1234,42 @@ const k8sNothingProbed = "no runtime could be probed: set --probe-runtimes to a 
 // own profile, says so instead.
 var errK8sProbeSealed = errors.New("the pool that took the probe runs only sealed confidential sandboxes, and the host cannot run a probe in a sealed sandbox, so verify does not test that pool's walls")
 
+// errK8sProbeConfidentialOnly is a probe the server refused because no
+// worker runs the runtime in direct mode: every one runs it only as
+// confidential sandboxes, which take only creates with confidential set
+// (models.NitroConfidentialOnly), and the probe's create is a plain one.
+// It is the fallback for confidential pools k8sProbePoolsFor could not
+// read in the workers' settings.
+var errK8sProbeConfidentialOnly = errors.New("every worker that offers firecracker-nitro runs it only as confidential sandboxes, which take only creates with confidential set, and the probe is a plain create, so verify does not test their walls")
+
 // k8sProbePools is what the workers' settings say a probe of one runtime
-// meets, by worker pool, each list sorted: pools whose workers run it only
-// as sealed confidential sandboxes, pools where a probe can run in it, and
-// pools whose settings the pod spec does not show (k8sAgentSettingRead). A
-// pool mid-change can be in two lists.
+// meets, by worker pool, each list sorted: pools whose workers run it in
+// direct mode, where the probe's plain create can land; pools whose
+// workers run it only as confidential sandboxes, sealed or open, which
+// never take a plain create; and pools whose settings the pod spec does
+// not show (k8sAgentSettingRead). A pool mid-change can be in two lists.
 type k8sProbePools struct {
-	sealed, open, unknown []string
+	direct, confidential, unknown []string
 }
 
-// sealedOnly says every worker that offers the runtime runs it only as
-// sealed confidential sandboxes: then verify skips it before it makes any
-// sandbox. A pool it cannot read, or one a probe can run in, means a probe
-// create may land where it runs, so the probe is made.
-func (pp k8sProbePools) sealedOnly() bool {
-	return len(pp.sealed) > 0 && len(pp.open) == 0 && len(pp.unknown) == 0
+// confidentialOnly says every worker that offers the runtime runs it only
+// as confidential sandboxes: then verify skips it before it makes any
+// sandbox, since the server sends the probe's plain create to none of
+// them. A pool it cannot read, or one in direct mode, means the create may
+// land where a probe runs, so the probe is made.
+func (pp k8sProbePools) confidentialOnly() bool {
+	return len(pp.confidential) > 0 && len(pp.direct) == 0 && len(pp.unknown) == 0
 }
 
 // k8sProbePoolsFor reads pp for runtime rt. Only firecracker-nitro runs
-// as a confidential guest, so any other runtime meets no sealed pool, and
-// verify probes it as it always did. A worker verify cannot tell offers
-// firecracker-nitro or not (k8sOffersNitro) counts as unknown.
+// as a confidential guest, so any other runtime meets no confidential
+// pool, and verify probes it as it always did. A worker verify cannot
+// tell offers firecracker-nitro or not (k8sOffersNitro) counts as unknown.
 func k8sProbePoolsFor(pods []k8sPod, rt string) k8sProbePools {
 	if rt != models.RuntimeFirecrackerNitro {
 		return k8sProbePools{}
 	}
-	sealed, open, unknown := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	direct, conf, unknown := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, p := range pods {
 		if p.Metadata.Labels[k8sComponent] != "worker" {
 			continue
@@ -1267,16 +1282,16 @@ func k8sProbePoolsFor(pods []k8sPod, rt string) k8sProbePools {
 		case !offers:
 			continue
 		}
-		switch isSealed, known := p.k8sSealedConfidential(); {
+		switch isConf, known := p.k8sConfidentialNitro(); {
 		case !known:
 			unknown[pool] = true
-		case isSealed:
-			sealed[pool] = true
+		case isConf:
+			conf[pool] = true
 		default:
-			open[pool] = true
+			direct[pool] = true
 		}
 	}
-	return k8sProbePools{slices.Sorted(maps.Keys(sealed)), slices.Sorted(maps.Keys(open)), slices.Sorted(maps.Keys(unknown))}
+	return k8sProbePools{slices.Sorted(maps.Keys(direct)), slices.Sorted(maps.Keys(conf)), slices.Sorted(maps.Keys(unknown))}
 }
 
 // k8sOffersNitro says whether the worker offers firecracker-nitro, by
@@ -1318,34 +1333,49 @@ func k8sPoolNames(pools []string, verb string) string {
 	return "worker pools " + strings.Join(pools, ", ") + " " + strings.TrimSuffix(verb, "s")
 }
 
-// k8sSealedPoolsSkip is the probe rule's detail for a runtime that the
-// sealed pools run, and verify skips before any create.
-func k8sSealedPoolsSkip(pools []string, rt string) string {
+// k8sConfidentialPoolsSkip is the probe rule's detail for a runtime that
+// only confidential pools run, and verify skips before any create.
+func k8sConfidentialPoolsSkip(pools []string, rt string) string {
 	whose := "this pool's"
 	if len(pools) > 1 {
 		whose = "these pools'"
 	}
-	return fmt.Sprintf("%s only sealed confidential %s sandboxes, and the host cannot run a probe in a sealed sandbox, so verify does not test %s walls from one (read from the workers' settings; no probe sandbox was made)",
+	return fmt.Sprintf("%s only confidential %s sandboxes, which take only creates with confidential set, and the probe is a plain create, so verify does not test %s walls from one (read from the workers' settings; no probe sandbox was made)",
 		k8sPoolNames(pools, "runs"), rt, whose)
 }
 
-// k8sSealedLanding is the probe rule's detail when the probe landed on a
-// sealed pool while open pools offer the runtime too: nothing was tested,
-// and the open pools' walls, which a probe could test, went untested. A
-// failure, not a skip: a run of verify again may land elsewhere.
-func k8sSealedLanding(err error, open []string, rt string) string {
+// k8sSealedLanding is the probe rule's detail when a server on an older
+// build put the probe on a sealed pool while pools in direct mode offer
+// the runtime too: nothing was tested, and the direct pools' walls, which
+// a probe could test, went untested. A failure, not a skip: a run of
+// verify again may land elsewhere.
+func k8sSealedLanding(err error, direct []string, rt string) string {
 	return fmt.Sprintf("%s; but %s %s sandboxes a probe can run in, and their walls went untested: run verify again, as each create may land on another worker",
-		err.Error(), k8sPoolNames(open, "runs"), rt)
+		err.Error(), k8sPoolNames(direct, "runs"), rt)
 }
 
-// k8sSealedConfidential reports a worker whose Firecracker VMs are all
-// sealed confidential guests, by sandboxd's own rules: the Nitro backend
-// in confidential mode (config Config.FirecrackerConfidential), whose
-// guests run SB_FIRECRACKER_NITRO_PROFILE, or without it sealed on a node
-// with the customer's KMS key (confidential.DefaultNodeProfile). known is
-// false when a setting that decides it is not in the pod spec: verify then
-// does not guess, and the probe's own answer decides.
-func (p k8sPod) k8sSealedConfidential() (sealed, known bool) {
+// k8sDirectUntested is the probe rule's detail when the server found no
+// node in direct mode (errK8sProbeConfidentialOnly) while the workers'
+// settings show pools in direct mode: those pools took no sandbox, so
+// their walls went untested. A failure: their workers may be down,
+// drained or full, which a skip would hide.
+func k8sDirectUntested(err error, direct []string, rt string) string {
+	whose := "its"
+	if len(direct) > 1 {
+		whose = "their"
+	}
+	return fmt.Sprintf("%s; but by the workers' settings %s %s in direct mode, and %s walls went untested: check that those workers are up and take sandboxes",
+		err.Error(), k8sPoolNames(direct, "runs"), rt, whose)
+}
+
+// k8sConfidentialNitro reports a worker whose Firecracker VMs are all
+// confidential guests, by sandboxd's own rule: the Nitro backend in
+// confidential mode (config Config.FirecrackerConfidential). Its profile
+// does not matter here: sealed or open, such a worker takes only creates
+// with confidential set, never the probe's plain one. known is false when
+// a setting that decides it is not in the pod spec: verify then does not
+// guess, and the probe's own answer decides.
+func (p k8sPod) k8sConfidentialNitro() (conf, known bool) {
 	if _, ok := p.k8sAgentSettingRead(runtimeoffer.EnvFirecrackerBackend); !ok {
 		return false, false
 	}
@@ -1353,24 +1383,22 @@ func (p k8sPod) k8sSealedConfidential() (sealed, known bool) {
 		return false, true
 	}
 	mode, ok := p.k8sAgentSettingRead(runtimeoffer.EnvNitroMode)
-	switch {
-	case !ok:
-		return false, false
-	case !strings.EqualFold(strings.TrimSpace(mode), runtimeoffer.NitroModeConfidential):
-		return false, true
-	}
-	profile, ok := p.k8sAgentSettingRead(confidential.EnvNitroProfile)
 	if !ok {
 		return false, false
 	}
-	if profile = strings.ToLower(strings.TrimSpace(profile)); profile == "" {
-		kms, ok := p.k8sAgentSettingRead(confidential.EnvKMSKeyARN)
-		if !ok {
-			return false, false
-		}
-		profile = confidential.DefaultNodeProfile(kms)
+	return strings.EqualFold(strings.TrimSpace(mode), runtimeoffer.NitroModeConfidential), true
+}
+
+// k8sConfidentialOnlyRefusal is the probe's create error when the server
+// sent it to no worker because none runs the runtime in direct mode
+// (models.NitroDirectUnavailableError: placement_unsatisfiable, with the
+// phrase models.NitroConfidentialOnly): errK8sProbeConfidentialOnly. Any
+// other error is nil, and the caller reads it on.
+func k8sConfidentialOnlyRefusal(err error) error {
+	if e := agenttools.Classify(err); e == nil || e.Code != models.ErrorCodePlacementUnsatisfiable || !strings.Contains(e.Message, models.NitroConfidentialOnly) {
+		return nil
 	}
-	return profile == confidential.ProfileSealed, true
+	return fmt.Errorf("%w (the server refused the create: %s)", errK8sProbeConfidentialOnly, models.ErrorCodePlacementUnsatisfiable)
 }
 
 // k8sProbeMoot says why a probe of runtime rt that failed with err proves
@@ -1388,7 +1416,7 @@ func k8sProbeMoot(rt string, err error) string {
 		return ""
 	case strings.Contains(err.Error(), `policy rule "runtimes"`):
 		return "the create policy allows no " + rt + " sandbox: " + err.Error()
-	case errors.Is(err, errK8sProbeSealed):
+	case errors.Is(err, errK8sProbeSealed), errors.Is(err, errK8sProbeConfidentialOnly):
 		return err.Error()
 	}
 	return ""
@@ -1473,6 +1501,9 @@ func k8sHoldFor(a *app, c *commonFlags) func(ctx context.Context, image, runtime
 		res, err := tools.GetOrCreate(createCtx, spec)
 		done()
 		if err != nil {
+			if moot := k8sConfidentialOnlyRefusal(err); moot != nil {
+				return nil, moot
+			}
 			return nil, k8sSealedRefusal(ctx, tools.Client(), err)
 		}
 		sb := res.Sandbox
@@ -1500,11 +1531,11 @@ func k8sHoldFor(a *app, c *commonFlags) func(ctx context.Context, image, runtime
 			h.release()
 			return nil, ctx.Err()
 		case k8sSealed(sb):
-			// Only a --probe-image named by its digest gets here on a
-			// confidential node: its driver refuses any other image
-			// (internal/runtime/firecracker checkConfidentialCreate), so
-			// with the default alpine:3.20 the create fails, and the rule
-			// with it, unless the workers' settings showed the pool sealed.
+			// A current server never puts this plain create on a
+			// confidential node. An older one may: only a --probe-image
+			// named by its digest gets here there, as its driver refuses
+			// any other image (internal/runtime/firecracker
+			// checkConfidentialCreate).
 			h.release()
 			return nil, errK8sProbeSealed
 		}
