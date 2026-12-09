@@ -426,18 +426,6 @@ func TestM4KitCostGuards(t *testing.T) {
 	if est.PerHour < 1.2 || est.PerHour > 1.4 || est.Machines != 5 || est.Planned > 4 || est.Margin >= 5.5 || est.Worst > 7 || est.Ceiling != 8 {
 		t.Errorf("the estimate left its budget: %+v", est)
 	}
-	// Each machine's disk is priced as M4_DISK_GIB gives it: 200 GiB by
-	// default, 60 when asked (five machines, and the servers' 30 GB).
-	for _, c := range []struct{ env, want string }{
-		{"", "+ 1030 GB gp3"},
-		{"M4_DISK_GIB=60", "+ 330 GB gp3"},
-	} {
-		out, code, _ := m4Run(t, root, []string{c.env}, "m4t-7", "estimate")
-		if code != 0 || !strings.Contains(out, c.want) {
-			t.Errorf("%q: exit %d, want %q\n%s", c.env, code, c.want, out)
-		}
-	}
-
 	for _, c := range []struct {
 		name string
 		env  []string

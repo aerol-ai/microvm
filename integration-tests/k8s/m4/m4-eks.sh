@@ -120,10 +120,11 @@ types="${M4_TYPES:-m7i.xlarge,m6i.xlarge,m5.xlarge}"
 max_cpu="${M4_MAX_CPU:-20}"
 # Each machine's disk (nodes.yaml), in GiB. A sandbox pod asks for its
 # whole disk (10 GiB by default), and so does each parked warm-pool pod,
-# so at 60 GiB about 5 fit on a machine whose 4 CPUs hold about 14 at
-# 0.25 CPU. In run m4p-1205f a burst then waited about 45 s for a new
+# so at 60 GiB about 5 fit on a machine whose 4 CPUs hold about 14 to 15
+# at 0.25 CPU. In run m4p-1205f a burst then waited about 45 s for a new
 # machine with CPU to spare ("Insufficient ephemeral-storage"), and so did
-# the pool's refill pod. At 200 a bit under 19 fit, so CPU fills first.
+# the pool's refill pod. At 200 about 17 fit (the kubelet keeps back a
+# tenth and 1 GiB on Amazon Linux 2023), so CPU still runs out first.
 disk="${M4_DISK_GIB:-200}"
 ttl_h="${M4_TTL_HOURS:-4}"
 [[ "$class" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || bad "M4_RUNTIME_CLASS \"$class\" is not a RuntimeClass name"
