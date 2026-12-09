@@ -239,7 +239,7 @@ AerolVM's goal is that 99% of Raft commits finish within 25 ms at 1,000 creates 
 
 **Set it when you create the stack.** The operator sets up a server's disks once, when it makes the server, and never changes them. So a stack update does this:
 
-- **Running servers keep their disks.** Their Raft log stays where it is. No disk is added or removed, and no server restarts. That is true when you change **Raft log disk for each server**, and when you update a stack made before this setting existed: its servers keep the log on their gp3 disk, and pay nothing extra.
+- **Running servers keep their disks.** Their Raft log stays where it is. No disk is added or removed, and no server restarts. That is true when you change **Raft log disk for each server**, and when you update a stack made before this setting existed: its servers keep the log on their gp3 disk, and pay nothing extra. After such an update, **InstallCheck** says how many servers have no Raft log disk, such as `3 of 3 servers keep the Raft log on their data disk`.
 - **Only a server made later follows the new setting.** The operator makes a server again only when a person deletes its disk to start it afresh.
 - **Changing it later does not remove a disk.** A server keeps the log disk it was made with, gp3 or io2, and its cost ($395 a month for io2), until you delete the stack.
 

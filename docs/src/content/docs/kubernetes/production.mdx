@@ -82,6 +82,10 @@ parameters:
   encrypted: "true"
 ```
 
+```bash title="Your machine"
+kubectl apply -f storageclass-io2.yaml
+```
+
 Then add `logStorage: { size: 40Gi, storageClassName: io2 }` under `servers` in [the values file](#step-2-write-the-values-file), before you install. A server keeps the disks it was made with, so setting it later reaches only servers made after. In us-east-1, one such disk costs about $395 a month, almost all of it for the IOPS ([Amazon EBS pricing](https://aws.amazon.com/ebs/pricing/), December 2026).
 
 ## Step 1: Prepare the worker machines

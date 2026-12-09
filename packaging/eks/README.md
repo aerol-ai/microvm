@@ -85,14 +85,20 @@ io2 one setting away.
   mounts what it names, whatever `logStorage` says later. So a stack update,
   whether it changes `RaftLogDisk` or brings an older stack to this
   template, adds no disk, removes none, restarts no server, and moves no
-  log. Only a server made later follows the new setting. sandboxd guards
+  log. Only a server made later follows the new setting
+  (`TestEnsurePVCLaysOutTheRaftLogOnce` and
+  `TestServerPodMountsItsRaftLogClaim` in the operator). sandboxd guards
   the same thing from its side: it records where its log is and refuses to
-  start on any other place (`internal/raftlogdir`). A later change keeps
-  each server's log disk, gp3 or io2, and its cost. To move a running
-  cluster to io2 logs, make a new stack with `RaftLogDisk` io2.
+  start on any other place (`internal/raftlogdir`). On an update the
+  installer reads the servers' data claims, and InstallCheck says how many
+  name no log claim ("3 of 3 servers keep the Raft log on their data
+  disk"); a failed read adds nothing. A later change keeps each server's
+  log disk, gp3 or io2, and its cost. To move a running cluster to io2
+  logs, make a new stack with `RaftLogDisk` io2.
 - **Delete.** The installer waits for every `aerolvm-gp3` and
   `aerolvm-io2` volume to be gone before the cluster goes, because only the
-  cluster's EBS CSI driver deletes them.
+  cluster's EBS CSI driver deletes them. A failed list counts as "not
+  gone yet", so it waits, then warns.
 - **Cost** (us-east-1 list prices on 2026-12-09, from the Amazon EBS
   pricing page, https://aws.amazon.com/ebs/pricing/): `gp3`, the default,
   is 40 × $0.08 = $3.20 a month per server (3,000 IOPS included), $9.60 for

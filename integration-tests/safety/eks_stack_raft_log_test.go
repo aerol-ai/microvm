@@ -186,9 +186,12 @@ func asGp3(t *testing.T, render string) string {
 // default does less the log claim, which is what the stack installed
 // before the option. A release whose CRD has no logStorage gets no log
 // disk and no io2 class, and InstallCheck says so. A stack update installs
-// the same as a create: it deletes, patches and restarts nothing, and the
-// operator keeps each running server's disks as they are
-// (operator/internal/controller TestEnsurePVCLaysOutTheRaftLogOnce).
+// the same as a create, and only reads the servers' claims besides: it
+// deletes, patches and restarts nothing, and the operator keeps each
+// running server's disks as they are (operator/internal/controller
+// TestEnsurePVCLaysOutTheRaftLogOnce, TestServerPodMountsItsRaftLogClaim).
+// When servers made before the option have no log claim, InstallCheck says
+// how many.
 func TestEKSStackRaftLogDisk(t *testing.T) {
 	script := eksInstallerScript(t, eksStack(t))
 	oldCRDs := crdWithoutLogStorage(t)
@@ -221,7 +224,17 @@ func TestEKSStackRaftLogDisk(t *testing.T) {
 			wantNote: "; the Raft log is on each server's data disk: AerolVM 0.7.7 has no Raft log disk"},
 		{name: "io2 on a release with no Raft log disk", extra: map[string]string{"RAFT_LOG_DISK": "io2", "STUB_CHART_CRDS": oldCRDs},
 			wantNote: "; the Raft log is on each server's data disk: AerolVM 0.7.7 has no Raft log disk"},
-		{name: "a stack update", extra: map[string]string{"ACTION": "Update"}, wantClass: "aerolvm-gp3"},
+		{name: "a stack update", wantClass: "aerolvm-gp3", extra: map[string]string{"ACTION": "Update",
+			"STUB_PVCS": `data-aerolvm-server-0 raftlog-aerolvm-server-0\ndata-aerolvm-server-1 raftlog-aerolvm-server-1\ndata-aerolvm-server-2 raftlog-aerolvm-server-2\nraftlog-aerolvm-server-0 \nraftlog-aerolvm-server-1 \nraftlog-aerolvm-server-2 \n`}},
+		{name: "a stack update of a stack made before the option", wantClass: "aerolvm-gp3", extra: map[string]string{"ACTION": "Update",
+			"STUB_PVCS": `data-aerolvm-server-0 \ndata-aerolvm-server-1 \ndata-aerolvm-server-2 \n`},
+			wantNote: "; 3 of 3 servers keep the Raft log on their data disk: they were made before the Raft log disk, and only servers made later get one"},
+		{name: "a stack update with one server made again", wantClass: "aerolvm-gp3", extra: map[string]string{"ACTION": "Update",
+			"STUB_PVCS": `data-aerolvm-server-0 \ndata-aerolvm-server-1 raftlog-aerolvm-server-1\nraftlog-aerolvm-server-1 \ndata-aerolvm-server-2 \n`},
+			wantNote: "; 2 of 3 servers keep the Raft log on their data disk: they were made before the Raft log disk, and only servers made later get one"},
+		{name: "a stack update whose claim read fails", wantClass: "aerolvm-gp3", extra: map[string]string{"ACTION": "Update", "STUB_PVC_FAIL": "1"}},
+		{name: "a stack update with it Disabled", extra: map[string]string{"ACTION": "Update", "RAFT_LOG_DISK": "Disabled",
+			"STUB_PVCS": `data-aerolvm-server-0 \ndata-aerolvm-server-1 \ndata-aerolvm-server-2 \n`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := run(t, tc.unset, tc.extra)
@@ -290,12 +303,23 @@ func TestEKSStackRaftLogDisk(t *testing.T) {
 				if got, want := asGp3(t, eksInstallerRender(t, r)), eksInstallerRender(t, def); got != want {
 					t.Errorf("io2 differs from the default by more than its class:\n%s", lineDiff(want, got))
 				}
-			case "a stack update":
-				if got, want := eksInstallerRender(t, r), eksInstallerRender(t, def); got != want {
+			case "a stack update", "a stack update of a stack made before the option", "a stack update with one server made again", "a stack update whose claim read fails":
+				// The one call an update adds: it reads the servers' claims.
+				read := regexp.MustCompile(`(?m)^kubectl -n aerolvm-system get pvc -o jsonpath=.*aerolvm\\\.io/raft-log-claim.*\n`)
+				if n := len(read.FindAllString(r.log, -1)); n != 1 {
+					t.Errorf("the update read the servers' claims %d times, want once:\n%s", n, r.log)
+				}
+				got := read.ReplaceAllString(eksInstallerRender(t, r), "")
+				want := strings.Replace(eksInstallerRender(t, def), "\npassed\n", "\npassed"+tc.wantNote+"\n", 1)
+				if got != want {
 					t.Errorf("an update installs differently from a create:\n%s", lineDiff(want, got))
 				}
 				if m := regexp.MustCompile(`(?m)^kubectl .*\b(delete|patch|rollout|replace|annotate)\b.*$`).FindString(r.log); m != "" {
 					t.Errorf("a stack update changes running objects: %s", m)
+				}
+			default:
+				if strings.Contains(r.log, " get pvc ") {
+					t.Errorf("a create, or a stack with no Raft log disk, read the servers' claims:\n%s", r.log)
 				}
 			}
 		})
@@ -317,12 +341,14 @@ func TestEKSStackRaftLogDisk(t *testing.T) {
 // until the servers' disks are gone, the io2 Raft log disks too, because
 // only the cluster's EBS CSI driver deletes their EBS volumes; one left
 // would outlive the stack, and cost money. A disk of another class is not
-// the servers', and is not waited for.
+// the servers', and is not waited for. A failed list is not "none left":
+// the delete keeps waiting, then warns.
 func TestEKSStackDeleteWaitsForEveryServerDisk(t *testing.T) {
 	script := eksInstallerScript(t, eksStack(t))
 	const warning = "some server disks may remain"
 	for _, tc := range []struct {
 		name, pvs string
+		listFails bool // kubectl get pv exits 1
 		wantWarn  bool
 	}{
 		{name: "none left"},
@@ -330,9 +356,14 @@ func TestEKSStackDeleteWaitsForEveryServerDisk(t *testing.T) {
 		{name: "an io2 Raft log disk left", pvs: `aerolvm-gp3 pvc-1\naerolvm-io2 pvc-2\n`, wantWarn: true},
 		{name: "only an io2 Raft log disk left", pvs: `aerolvm-io2 pvc-2\n`, wantWarn: true},
 		{name: "another class's disk", pvs: `gp2 pvc-3\n`},
+		{name: "the list fails", listFails: true, wantWarn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := runEKSInstaller(t, script, eksInstallerEnv(), eksChartValues(t), map[string]string{"ACTION": "Delete", "STUB_PVS": tc.pvs})
+			extra := map[string]string{"ACTION": "Delete", "STUB_PVS": tc.pvs}
+			if tc.listFails {
+				extra["STUB_PV_FAIL"] = "1"
+			}
+			r := runEKSInstaller(t, script, eksInstallerEnv(), eksChartValues(t), extra)
 			status, reason, _ := eksRunAnswer(r)
 			if r.err != nil || status != "SUCCESS" {
 				t.Fatalf("the delete answered %s (%s), err %v\n%s", status, reason, r.err, r.output)

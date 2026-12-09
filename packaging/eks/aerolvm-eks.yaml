@@ -1628,6 +1628,26 @@ Resources:
                     STEP="waiting for the AerolVM cluster to be Ready"
                     kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=jsonpath='{.status.phase}'=Ready --timeout=25m
 
+                    # A stack update keeps each running server's disks (the operator
+                    # lays them out once, when it makes the server). So a stack made
+                    # before RaftLogDisk keeps the log on its servers' data disks: say
+                    # so in InstallCheck, from the data claims that name no log claim.
+                    # Best effort: a failed read adds nothing.
+                    if [ "$ACTION" = Update ] && [ -n "$raft_log_class" ]; then
+                      STEP="reading the servers' disk claims"
+                      local claims pvc log_claim servers=0 without=0
+                      if claims="$(kubectl -n aerolvm-system get pvc -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.annotations.aerolvm\.io/raft-log-claim}{"\n"}{end}')"; then
+                        while read -r pvc log_claim; do
+                          case "$pvc" in data-aerolvm-server-*) ;; *) continue ;; esac
+                          servers=$((servers + 1))
+                          [ -n "$log_claim" ] || without=$((without + 1))
+                        done <<<"$claims"
+                      fi
+                      if [ "$without" -gt 0 ]; then
+                        raft_log_note="${raft_log_note}; ${without} of ${servers} servers keep the Raft log on their data disk: they were made before the Raft log disk, and only servers made later get one"
+                      fi
+                    fi
+
                     STEP="creating a first sandbox"
                     SB_PAT_TOKEN="$(kubectl -n aerolvm-system get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)"
                     export SB_PAT_TOKEN SB_API_URL=http://127.0.0.1:21212

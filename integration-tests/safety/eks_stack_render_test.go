@@ -51,7 +51,8 @@ case " $* " in
 esac
 case " $* " in
   *" get secret "*) printf 'dG9rZW4=' ;;
-  *" get pv "*) printf '%b' "${STUB_PVS:-}" ;;
+  *" get pv "*) [ -z "${STUB_PV_FAIL:-}" ] || exit 1; printf '%b' "${STUB_PVS:-}" ;;
+  *" get pvc "*) [ -z "${STUB_PVC_FAIL:-}" ] || exit 1; printf '%b' "${STUB_PVCS:-}" ;;
   *" create namespace "*) printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n' "$3" ;;
 esac`,
 	"helm": `log "helm $*"
