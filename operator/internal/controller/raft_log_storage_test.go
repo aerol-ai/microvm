@@ -147,8 +147,9 @@ func TestServerPodMountsItsRaftLogClaim(t *testing.T) {
 			}
 		}
 	})
-	t.Run("none", func(t *testing.T) {
-		g := newNodeRig(t, testCluster(), node("prod-server-0", v1.RoleServer, "", "z-a"), machine("m1"))
+	// noLogDisk: the server's pod keeps its Raft log on the data disk.
+	noLogDisk := func(t *testing.T, g *nodeRig) {
+		t.Helper()
 		g.reconcile("prod-server-0")
 		p := g.pod(testNS, "prod-server-0")
 		if p == nil {
@@ -156,14 +157,36 @@ func TestServerPodMountsItsRaftLogClaim(t *testing.T) {
 		}
 		for _, v := range p.Spec.Volumes {
 			if v.Name == RaftLogVolume {
-				t.Fatal("a raft-log volume with no log claim")
+				t.Fatalf("a raft-log volume with no log claim: %+v", v)
 			}
 		}
-		for _, e := range p.Spec.Containers[containerIndex(p.Spec.Containers, AgentContainer)].Env {
+		agent := p.Spec.Containers[containerIndex(p.Spec.Containers, AgentContainer)]
+		for _, m := range agent.VolumeMounts {
+			if m.Name == RaftLogVolume {
+				t.Fatal("a raft-log mount with no log claim")
+			}
+		}
+		for _, e := range agent.Env {
 			if e.Name == "SB_RAFT_WAL_DIR" {
-				t.Fatal("SB_RAFT_WAL_DIR with no log claim")
+				t.Fatalf("SB_RAFT_WAL_DIR=%q with no log claim", e.Value)
 			}
 		}
+	}
+	t.Run("none", func(t *testing.T) {
+		noLogDisk(t, newNodeRig(t, testCluster(), node("prod-server-0", v1.RoleServer, "", "z-a"), machine("m1")))
+	})
+	// The state a stack update leaves a running server in (the one-click EKS
+	// stack's RaftLogDisk on a stack made before it): the cluster now asks
+	// for log storage, but the server's data claim, made before, names no
+	// log claim. The pod follows the claim, not the spec. A pod made from
+	// the spec would hide the log on the data disk and wait for a log claim
+	// that no one makes, and a rolling machine replacement would remake all
+	// three servers' pods that way.
+	t.Run("log storage set after the server was made", func(t *testing.T) {
+		c := testCluster()
+		class := "aerolvm-gp3"
+		c.Spec.Servers.LogStorage = &v1.StorageSpec{Size: resource.MustParse("40Gi"), StorageClassName: &class}
+		noLogDisk(t, newNodeRig(t, c, node("prod-server-0", v1.RoleServer, "", "z-a"), machine("m1"), claim(PVCName("prod-server-0"), nil)))
 	})
 	t.Run("no data claim yet", func(t *testing.T) {
 		g := newNodeRig(t, testCluster(), node("prod-server-0", v1.RoleServer, "", "z-a"), machine("m1"))

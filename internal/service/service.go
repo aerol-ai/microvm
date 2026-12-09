@@ -7553,7 +7553,18 @@ func (s *Service) Reconcile(ctx context.Context) error {
 					return err
 				}
 				if err := rt.Destroy(s.gatewayReleaserCtx(ctx, sandbox, false), sandbox); err != nil {
-					return err
+					// One sandbox's failed teardown keeps its own row for the
+					// next pass and ends nothing else: returning here ended
+					// the pass, so the later rows, every runtime's orphan
+					// sweep and the mount sweep never ran while it failed (a
+					// Firecracker VM that will not stop fails every Destroy
+					// until it is gone).
+					if ctx.Err() != nil {
+						return err
+					}
+					s.logger.Warn("reconcile: teardown of a gone sandbox failed; row kept for the next pass",
+						"sandbox_id", sandbox.ID, "error", err)
+					continue
 				}
 			}
 			if s.mounts != nil {

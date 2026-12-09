@@ -19,8 +19,13 @@ import (
 // TestMain runs the package as on the production architecture, so a test
 // that checks the REST calls a VM gets sees the same calls on a laptop
 // (arm64) as in CI (amd64). The arm64 branch has its own test.
+//
+// It also starts no held-VM retrier (vm_hold.go): one left running would
+// kill a later test's fake VMs on its own clock. A test that holds a VM
+// calls retryHeld itself, and the retrier's own test turns it on.
 func TestMain(m *testing.M) {
 	hostArch = "amd64"
+	heldRetryEvery = 0
 	os.Exit(m.Run())
 }
 
