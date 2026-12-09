@@ -177,6 +177,9 @@ func (s *sealedAPI) handler(t *testing.T) http.Handler {
 		_ = json.NewEncoder(w).Encode(sdktypes.AuditPage{Events: []sdktypes.AuditEvent{
 			{Kind: "guest_attestation", Result: "failure", Reason: "pcr", Actor: "node-old"},
 			{Kind: "guest_attestation", Result: "success", Reason: "verified", Actor: "node-a", Time: sealedAttestedAt},
+			// A failed attestation after the verified one (a later boot that did
+			// not check, say): it must not move the window's start.
+			{Kind: "guest_attestation", Result: "failure", Reason: "pcr", Actor: "node-late", Time: sealedAttestedAt.Add(time.Hour)},
 		}})
 	})
 	mux.HandleFunc("DELETE /v1/sandboxes/sb-probe", func(w http.ResponseWriter, _ *http.Request) {
@@ -351,6 +354,19 @@ func TestK8sRunSealedProbe(t *testing.T) {
 			}
 		})
 	}
+
+	// Only the verified guest_attestation record names the worker and starts
+	// the gateway records' window: a failed one after it moves neither.
+	t.Run("a failed attestation after the verified one", func(t *testing.T) {
+		api := newSealedAPI()
+		run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(string, ...any) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if run.Node != "node-a" || !run.AttestedAt.Equal(sealedAttestedAt) {
+			t.Fatalf("node %q at %s, want node-a at %s (the verified record, not the failed one after it)", run.Node, run.AttestedAt, sealedAttestedAt)
+		}
+	})
 
 	// The worker is best effort: an audit read refused leaves it unnamed,
 	// and the run stands.
