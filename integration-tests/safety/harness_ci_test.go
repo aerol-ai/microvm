@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -417,19 +418,7 @@ func advisoryStepsWithoutTimeout(raw []byte) (int, []string, error) {
 	if err := yaml.Unmarshal(raw, &wf); err != nil {
 		return 0, nil, err
 	}
-	set := func(v any) bool {
-		switch v := v.(type) {
-		case bool:
-			return v
-		case int:
-			return v > 0
-		case float64:
-			return v > 0
-		case string:
-			return strings.HasPrefix(strings.TrimSpace(v), "${{")
-		}
-		return false
-	}
+	set := workflowValueSet
 	n := 0
 	var missing []string
 	for _, id := range slices.Sorted(maps.Keys(wf.Jobs)) {
@@ -444,6 +433,143 @@ func advisoryStepsWithoutTimeout(raw []byte) (int, []string, error) {
 		}
 	}
 	return n, missing, nil
+}
+
+// workflowValueSet reports whether a workflow flag or count is set: true, a
+// positive number, or an expression (${{ ... }}).
+func workflowValueSet(v any) bool {
+	switch v := v.(type) {
+	case bool:
+		return v
+	case int:
+		return v > 0
+	case float64:
+		return v > 0
+	case string:
+		return strings.HasPrefix(strings.TrimSpace(v), "${{")
+	}
+	return false
+}
+
+// Every job of test.yml has a timeout-minutes of its own, about 3 times its
+// longest green run: without one a hung job holds its runner for GitHub's
+// 6-hour limit, as a stuck test once held go-tests (TestAdvisoryStepsHaveATimeout
+// covers the steps that may fail). testJobsWithoutTimeout names the jobs
+// left out on purpose, and why. One that gets a timeout, or is gone, fails
+// the test too, so the list does not go stale.
+var testJobsWithoutTimeout = map[string]string{
+	"python-integrations-tests": "it has had no green run to measure a timeout from",
+}
+
+func TestTestJobsHaveATimeout(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), ".github", "workflows", "test.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, missing, err := jobsWithoutTimeout(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) == 0 {
+		t.Fatal("found no job in test.yml: the check reads nothing")
+	}
+	for _, id := range missing {
+		if _, ok := testJobsWithoutTimeout[id]; !ok {
+			t.Errorf("test.yml job %s has no timeout-minutes: a hang in it holds a runner for up to 6 hours. Give it about 3 times its longest green run", id)
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(testJobsWithoutTimeout)) {
+		switch {
+		case !jobs[id]:
+			t.Errorf("test.yml has no job %s any more: take it off testJobsWithoutTimeout", id)
+		case !slices.Contains(missing, id):
+			t.Errorf("test.yml job %s has a timeout now: take it off testJobsWithoutTimeout (%s)", id, testJobsWithoutTimeout[id])
+		}
+	}
+}
+
+func positiveNumber(v any) bool {
+	switch v := v.(type) {
+	case int:
+		return v > 0
+	case float64:
+		return v > 0
+	}
+	return false
+}
+
+// matrixTimeout is a timeout-minutes taken from the job's matrix.
+var matrixTimeout = regexp.MustCompile(`^\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$`)
+
+// jobsWithoutTimeout lists a workflow's jobs and names, sorted, those with
+// no positive timeout-minutes. A timeout taken from the matrix
+// (${{ matrix.<key> }}) counts only when every include entry sets <key> to
+// a positive number; any other expression counts as set.
+func jobsWithoutTimeout(raw []byte) (map[string]bool, []string, error) {
+	var wf struct {
+		Jobs map[string]struct {
+			TimeoutMinutes any `yaml:"timeout-minutes"`
+			Strategy       struct {
+				Matrix struct {
+					Include []map[string]any `yaml:"include"`
+				} `yaml:"matrix"`
+			} `yaml:"strategy"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(raw, &wf); err != nil {
+		return nil, nil, err
+	}
+	jobs := map[string]bool{}
+	var missing []string
+	for _, id := range slices.Sorted(maps.Keys(wf.Jobs)) {
+		jobs[id] = true
+		job := wf.Jobs[id]
+		s, isString := job.TimeoutMinutes.(string)
+		ok := positiveNumber(job.TimeoutMinutes) || isString && workflowValueSet(s)
+		if m := matrixTimeout.FindStringSubmatch(strings.TrimSpace(s)); isString && m != nil {
+			legs := job.Strategy.Matrix.Include
+			ok = len(legs) > 0
+			for _, leg := range legs {
+				ok = ok && positiveNumber(leg[m[1]])
+			}
+		}
+		if !ok {
+			missing = append(missing, id)
+		}
+	}
+	return jobs, missing, nil
+}
+
+func TestJobsWithoutTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		jobs    string
+		missing []string
+	}{
+		{name: "a timeout", jobs: "a:\n  timeout-minutes: 5\n"},
+		{name: "no timeout", jobs: "a:\n  runs-on: x\n", missing: []string{"a"}},
+		{name: "a zero timeout", jobs: "a:\n  timeout-minutes: 0\n", missing: []string{"a"}},
+		{name: "a timeout from an input", jobs: "a:\n  timeout-minutes: ${{ inputs.minutes }}\n"},
+		{name: "from the matrix, every leg sets it", jobs: "a:\n  timeout-minutes: ${{ matrix.timeout }}\n  strategy:\n    matrix:\n      include:\n        - {g: x, timeout: 20}\n        - {g: y, timeout: 45}\n"},
+		{name: "from the matrix, a leg without it", jobs: "a:\n  timeout-minutes: ${{ matrix.timeout }}\n  strategy:\n    matrix:\n      include:\n        - {g: x, timeout: 20}\n        - {g: y}\n", missing: []string{"a"}},
+		{name: "from the matrix, a leg with zero", jobs: "a:\n  timeout-minutes: ${{ matrix.timeout }}\n  strategy:\n    matrix:\n      include:\n        - {g: x, timeout: 0}\n", missing: []string{"a"}},
+		{name: "from the matrix, a leg with true", jobs: "a:\n  timeout-minutes: ${{ matrix.timeout }}\n  strategy:\n    matrix:\n      include:\n        - {g: x, timeout: true}\n", missing: []string{"a"}},
+		{name: "from a matrix with no include", jobs: "a:\n  timeout-minutes: ${{ matrix.timeout }}\n", missing: []string{"a"}},
+		{name: "two jobs, sorted", jobs: "b:\n  runs-on: x\na:\n  runs-on: x\nc:\n  timeout-minutes: 3\n", missing: []string{"a", "b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jobs, missing, err := jobsWithoutTimeout([]byte("jobs:\n" + indentYAML(tc.jobs, "  ")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(jobs) == 0 || !slices.Equal(missing, tc.missing) {
+				t.Fatalf("jobs %v, missing %v; want missing %v", jobs, missing, tc.missing)
+			}
+		})
+	}
+	if _, _, err := jobsWithoutTimeout([]byte("jobs: [")); err == nil {
+		t.Fatal("bad YAML parsed")
+	}
 }
 
 func TestAdvisoryStepsWithoutTimeout(t *testing.T) {
