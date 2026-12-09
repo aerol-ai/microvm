@@ -205,6 +205,11 @@ func TestCreateRunsContainerCommandOnEveryBootPath(t *testing.T) {
 			if lastCID != 3 {
 				t.Fatalf("start_command dialed cid %d, want the cold-booted slot's 3", lastCID)
 			}
+			// The setting is off here: a cold boot's start_command is sent as
+			// on main, with no data (the command rides the boot line).
+			if got := startCommandArgv(t, vsock); len(got) != 1 || got[0] != nil {
+				t.Fatalf("start_command data = %q, want one op with none", got)
+			}
 			if f.client.bs == nil {
 				t.Fatal("no boot source: the create did not cold-boot")
 			}
@@ -389,8 +394,10 @@ func TestCreateNitroLeavesTheCommandAlone(t *testing.T) {
 // startGuestCommand with no command sends nothing.
 func TestStartGuestCommandWithoutCommandSendsNothing(t *testing.T) {
 	f, vsock, _, _ := envFixture(t)
-	if err := f.driver.startGuestCommand(context.Background(), "unused", 3, "sb", nil); err != nil {
-		t.Fatal(err)
+	for _, booted := range []bool{true, false} {
+		if err := f.driver.startGuestCommand(context.Background(), "unused", 3, "sb", nil, booted); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if ops := vsock.opList(); len(ops) != 0 {
 		t.Fatalf("ops %v, want none", ops)

@@ -33,6 +33,7 @@ func TestFromDaemonConfig(t *testing.T) {
 		FirecrackerOverlayEnabled:       true,
 		FirecrackerMkfs4Bin:             "/sbin/mkfs.ext4",
 		FirecrackerTemplateOverlayGB:    10,
+		FirecrackerCommandFromSnapshot:  true,
 	}
 	got := FromDaemonConfig(c)
 	if got.FirecrackerBinary != c.FirecrackerBinary ||
@@ -42,7 +43,7 @@ func TestFromDaemonConfig(t *testing.T) {
 		!got.UseJailer ||
 		got.JailerUID != 1000 || got.JailerGID != 1001 ||
 		!got.SnapshotVerifyOnLoad || got.SnapshotVerifyMode != "always" || !got.OverlayEnabled ||
-		got.TemplateOverlayGB != 10 {
+		got.TemplateOverlayGB != 10 || !got.CommandFromSnapshot {
 		t.Fatalf("FromDaemonConfig mismatch: %+v", got)
 	}
 }

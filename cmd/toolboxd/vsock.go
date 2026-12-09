@@ -106,10 +106,13 @@ const (
 	OpRootOverlay VsockOp = "root_overlay"
 	// OpStartCommand starts the container_command a Firecracker guest was
 	// booted with, which the agent holds until then so that the command
-	// gets the env set_env delivers (held_command.go). No data. The agent
-	// starts it once; a repeat is acked and does nothing. An agent with no
-	// command held answers with an error, as an older agent answers
-	// "unknown op": the host fails the create rather than run nothing.
+	// gets the env set_env delivers (held_command.go). No data for a guest
+	// booted with it; a guest that was not (a template snapshot clone or a
+	// warm-pool VM, which booted before the create) gets it as data,
+	// {"argv":[...]}. The agent starts it once; a repeat is acked and does
+	// nothing. An agent with no command answers with an error, as an older
+	// agent answers "unknown op": the host fails the create rather than run
+	// nothing.
 	OpStartCommand VsockOp = "start_command"
 )
 
@@ -169,7 +172,7 @@ type vsockRootOverlayHandler interface {
 
 // vsockCommandHandler is the optional start_command capability.
 type vsockCommandHandler interface {
-	OnStartCommand(ctx context.Context) error
+	OnStartCommand(ctx context.Context, raw json.RawMessage) error
 }
 
 // identityAdopter is the part of the server the adopt op drives.
@@ -270,7 +273,7 @@ func dispatchVsock(ctx context.Context, msg VsockMessage, handler VsockHandler) 
 		return fmt.Errorf("unknown op %q", msg.Op)
 	case OpStartCommand:
 		if h, ok := handler.(vsockCommandHandler); ok {
-			return h.OnStartCommand(ctx)
+			return h.OnStartCommand(ctx, msg.Data)
 		}
 		return fmt.Errorf("unknown op %q", msg.Op)
 	case "":
