@@ -302,3 +302,24 @@ func TestAuditVerifyReportsAForeignNote(t *testing.T) {
 		t.Fatalf("report:\n%s", h.stdout.String())
 	}
 }
+
+// A witness whose notes cannot be read stops the check rather than pass
+// it without them: with --node, listing every node fails, and the notes of
+// one node fail to list.
+func TestAuditVerifyCannotReadTheNotes(t *testing.T) {
+	fake := auditFake(t)
+	since := time.Now().Add(-time.Hour)
+	h := newHarness(t)
+	if code := h.run("audit", "verify", "--witness", "s3://no-such-witness/witness/", "--since", since.Format(time.RFC3339),
+		"--endpoint", fake.URL, "--region", "us-east-1", "--path-style", "--export", "s3://audit/audit", "--node", "node-b"); code != exitError {
+		t.Fatalf("a witness that cannot be listed: exit %d", code)
+	}
+	reader, err := auditwitness.NewReader(context.Background(), auditexport.S3Config{Bucket: "no-such-witness", Prefix: "witness",
+		Endpoint: fake.URL, Region: "us-east-1", PathStyle: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := handoffsByTarget(context.Background(), reader, []string{"node-a"}, since); err == nil || !strings.Contains(err.Error(), "node node-a") {
+		t.Fatalf("notes that cannot be read = %v", err)
+	}
+}
