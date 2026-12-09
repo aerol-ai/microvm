@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/hashicorp/raft"
 )
 
 // A reservation/name conflict that fails an apply on the leader must survive
@@ -218,13 +219,12 @@ func TestLeaderForwardMembershipRefusalIsRetryable(t *testing.T) {
 
 // A team quota or placement refusal rebuilt on this side of a hop names its
 // sentinel once: the API sends both whole now, and the leader's text
-// already names it ("cluster: fsm apply: team_quota_exceeded: team ...").
-// Before, the client read "team_quota_exceeded: cluster: fsm apply:
-// team_quota_exceeded: team ...". A text without the sentinel's words keeps
-// them all.
+// already names it. Before, the client read the sentinel twice. A text
+// without the sentinel's words keeps them all.
 func TestForwardedRefusalsNameTheirSentinelOnce(t *testing.T) {
-	// The refusals as the leader's checks write them, then as its apply
-	// wraps them. Rebuilt, each must read exactly as its check wrote it.
+	// The refusals as the leader's checks write them, then with words in
+	// front of the sentinel, as a placement refusal has ("worker w1: ").
+	// Rebuilt, each must read exactly as its check wrote it.
 	quotaCheck := models.CheckTeamQuota("risk", models.TeamQuotaRequest{MaxSandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1})
 	placementCheck := models.PlacementUnsatisfiableError(map[string]string{"zone": "z1"})
 	quota := fmt.Errorf("cluster: fsm apply: %w", quotaCheck)
@@ -254,5 +254,125 @@ func TestForwardedRefusalsNameTheirSentinelOnce(t *testing.T) {
 	}
 	if got := afterSentinel("worker busy", ErrTeamQuotaExceeded); got != "worker busy" {
 		t.Errorf("a text without the sentinel = %q, want it whole", got)
+	}
+}
+
+// A team quota refusal reads the same whichever node takes the write: the
+// leader itself, or a follower that forwards it one hop. The leader decides
+// a quota before it proposes the entry (admitHold), so its text is the
+// check's own, with no "cluster: fsm apply:" in front, and the hop rebuilds
+// exactly that text (afterSentinel). One case per way a team grows: a
+// reservation, the promote of a create that had none, and a spec write that
+// asks for more CPU.
+func TestQuotaRefusalReadsTheSameOnEveryPath(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts two raft nodes")
+	}
+	leader, cleanupLeader := newTestCluster(t, "same-text-ldr", true, nil)
+	defer cleanupLeader()
+	waitForLeader(t, leader, 10*time.Second)
+	follower, cleanupFollower := newTestCluster(t, "same-text-fol", false, []string{leader.gossip.ml.LocalNode().Address()})
+	defer cleanupFollower()
+	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitForFollowerToReachLeader(t, follower, leader.nodeID, 20*time.Second)
+	giveFreshCapacity(leader)
+	giveFreshCapacity(follower)
+	ctx := context.Background()
+	limits := models.TeamQuotaRequest{MaxSandboxes: 1, MaxCPU: 0.5}
+	if err := leader.WriteTeamQuotaLimits(ctx, "risk", limits.MaxSandboxes, limits.MaxCPU); err != nil {
+		t.Fatal(err)
+	}
+	target := PlacementTarget{NodeID: leader.nodeID, APIURL: leader.apiURL}
+	owner := PlacementSecrets{OwnerRef: "team:risk"}
+	if err := leader.ReserveOnTarget(ctx, "sb-same-held", target, teamSpec(0.25, 128), owner, time.Minute); err != nil {
+		t.Fatalf("the team's one reservation: %v", err)
+	}
+	// A spec write reads its row on the node it enters first, so the
+	// follower must have applied the reservation before it can forward one.
+	deadline := time.Now().Add(10 * time.Second)
+	for usageOf(follower.fsm, "risk").Sandboxes != 1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if u := usageOf(follower.fsm, "risk"); u.Sandboxes != 1 {
+		t.Fatalf("follower's usage = %+v, want the one reservation", u)
+	}
+	// What the quota check itself writes for each case.
+	held := models.TeamQuotaUsage{Sandboxes: 1, CPU: 0.25, MemoryMB: 128}
+	oneMore := models.CheckTeamQuota("risk", limits, held, models.TeamQuotaUsage{Sandboxes: 1, CPU: 0.25, MemoryMB: 128}).Error()
+	moreCPU := models.CheckTeamQuota("risk", limits, held, models.TeamQuotaUsage{CPU: 3.75}).Error()
+	admit := WithTeamQuotaAdmission(ctx)
+	for i, tc := range []struct {
+		name  string
+		want  string
+		write func(c *Cluster, id string) error
+	}{
+		{"reservation", oneMore, func(c *Cluster, id string) error {
+			return c.ReserveOnTarget(ctx, id, target, teamSpec(0.25, 128), owner, time.Minute)
+		}},
+		{"promote without a reservation", oneMore, func(c *Cluster, id string) error {
+			return c.RecordPlacement(admit, id, teamSpec(0.25, 128), owner)
+		}},
+		{"growing spec write", moreCPU, func(c *Cluster, _ string) error {
+			return c.UpsertSpec(admit, "sb-same-held", teamSpec(4, 128), PlacementSecrets{})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if follower.raft.raft.State() == raft.Leader {
+				t.Fatal("the follower leads now, so its write would not be forwarded")
+			}
+			local := tc.write(leader, fmt.Sprintf("sb-same-%d-local", i))
+			hop := tc.write(follower, fmt.Sprintf("sb-same-%d-hop", i))
+			for _, got := range []struct {
+				path string
+				err  error
+			}{{"leader-local", local}, {"forwarded", hop}} {
+				if got.err == nil {
+					t.Fatalf("%s: admitted, want a quota refusal", got.path)
+				}
+				if !errors.Is(got.err, ErrTeamQuotaExceeded) || !errors.Is(got.err, models.ErrTeamQuotaExceeded) {
+					t.Errorf("%s = %v, want it to match ErrTeamQuotaExceeded", got.path, got.err)
+				}
+				if s := ApplyErrorStatus(got.err); s != http.StatusTooManyRequests {
+					t.Errorf("%s: apply status %d, want 429", got.path, s)
+				}
+				if got.err.Error() != tc.want {
+					t.Errorf("%s = %q, want the check's own text %q", got.path, got.err, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// The other half of the rule: an error the FSM itself returns, which no
+// caller can act on, keeps the "cluster: fsm apply:" prefix, and the apply
+// listener answers it 500, so a hop rebuilds no product refusal from it. A
+// verdict the FSM returns (a reservation conflict) still matches its
+// sentinel through the prefix.
+func TestUnknownFSMErrorKeepsItsPrefixAndStaysInternal(t *testing.T) {
+	fsmAnswer := func(response error) error {
+		f := newHeldFuture()
+		f.response = response
+		f.answerWith(nil)
+		return applyAnswerOf(f).err
+	}
+	unknown := fsmAnswer(errors.New("placement row sb-x: unreadable incarnation"))
+	if unknown == nil || !strings.HasPrefix(unknown.Error(), "cluster: fsm apply: ") {
+		t.Fatalf("unknown FSM error = %v, want the cluster: fsm apply: prefix", unknown)
+	}
+	if s, r := ApplyErrorStatus(unknown), ApplyErrorRetryAfterSeconds(unknown); s != http.StatusInternalServerError || r != 0 {
+		t.Fatalf("apply listener answers %d (retry %d), want 500 and no Retry-After", s, r)
+	}
+	back := forwardApplyStatus(http.StatusInternalServerError, unknown.Error())
+	for _, sentinel := range []error{ErrTeamQuotaExceeded, ErrPlacementUnsatisfiable, ErrCreateBackpressure, ErrCapacityExceeded, ErrNotLeader, ErrReservationConflict, ErrNameConflict} {
+		if errors.Is(back, sentinel) {
+			t.Errorf("after a hop the unknown error matches %v; it must stay internal", sentinel)
+		}
+	}
+	if want := "cluster: leader-forward apply: status 500: " + unknown.Error(); back.Error() != want {
+		t.Fatalf("after a hop = %q, want %q", back, want)
+	}
+	conflict := fsmAnswer(fmt.Errorf("%w: sb-x already placed by node2", ErrReservationConflict))
+	if !errors.Is(conflict, ErrReservationConflict) {
+		t.Fatalf("FSM verdict = %v, want it to match ErrReservationConflict", conflict)
 	}
 }
