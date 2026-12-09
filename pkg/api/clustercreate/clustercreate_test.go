@@ -1,6 +1,7 @@
 package clustercreate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1919,4 +1920,37 @@ func TestAwaitOwner(t *testing.T) {
 			t.Fatalf("awaitOwner ignored a cancelled request for %v", took)
 		}
 	})
+}
+
+// WritePeerCallFailure with no logger still answers the fixed 503 with
+// Retry-After, and leaves an error that is not a failed call between
+// nodes to its caller.
+func TestWritePeerCallFailureWithoutLogger(t *testing.T) {
+	var status int
+	var message string
+	write := func(w http.ResponseWriter, s int, _ string, m string) { status, message = s, m }
+
+	rr := httptest.NewRecorder()
+	err := &url.Error{Op: "Post", URL: "https://10.0.3.17:7443/internal/apply", Err: errors.New("read: connection reset by peer")}
+	if !WritePeerCallFailure(rr, err, "placement commit", write, nil) {
+		t.Fatal("a transport error was not answered")
+	}
+	if status != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds) || strings.Contains(message, "10.0.3.17") {
+		t.Fatalf("answer = %d %q (Retry-After %q), want the fixed 503", status, message, rr.Header().Get("Retry-After"))
+	}
+
+	rr = httptest.NewRecorder()
+	if WritePeerCallFailure(rr, errors.New("raft commit timed out"), "placement commit", write, nil) || rr.Header().Get("Retry-After") != "" {
+		t.Fatal("an error that is not a call between nodes was answered")
+	}
+
+	// With a logger, the whole error (address included) goes to the log,
+	// never to the answer.
+	var logs bytes.Buffer
+	if !WritePeerCallFailure(httptest.NewRecorder(), err, "reserve placement", write, slog.New(slog.NewTextHandler(&logs, nil))) {
+		t.Fatal("a transport error was not answered")
+	}
+	if !strings.Contains(logs.String(), "10.0.3.17:7443") || !strings.Contains(logs.String(), "step=\"reserve placement\"") {
+		t.Fatalf("log %q lacks the whole error or the step", logs.String())
+	}
 }

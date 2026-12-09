@@ -12,6 +12,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -151,6 +153,52 @@ func TestLogLeaderTLSFailureSpacing(t *testing.T) {
 	}
 }
 
+// The shared log helper with nothing to log to, and an agent with no
+// logger, do not panic; failures that land at once (every create fails
+// the same way while the certificates are wrong) log one line, whichever
+// of them wins the compare-and-swap.
+func TestLogPeerTLSFailureNilAndConcurrent(t *testing.T) {
+	var last atomic.Int64
+	logPeerTLSFailure(nil, &last, "msg", "https://x", errors.New("boom"))
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	logPeerTLSFailure(logger, nil, "msg", "https://x", errors.New("boom"))
+	var nilAgent *Agent
+	nilAgent.logControlPlaneTLSFailure("https://x", errors.New("boom"))
+	(&Agent{}).logControlPlaneTLSFailure("https://x", errors.New("boom"))
+	if logs.Len() != 0 || last.Load() != 0 {
+		t.Fatalf("logged %q (last %d) with no logger or no clock", logs.String(), last.Load())
+	}
+
+	var concurrent bytes.Buffer
+	lw := &lockedWriter{w: &concurrent}
+	c := &Cluster{logger: slog.New(slog.NewTextHandler(lw, nil))}
+	for round := 0; round < 20; round++ {
+		c.lastLeaderTLSLogUnix.Store(0)
+		lw.mu.Lock()
+		concurrent.Reset()
+		lw.mu.Unlock()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < 64; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				c.logLeaderTLSFailure("https://x", errors.New("boom"))
+			}()
+		}
+		close(start)
+		wg.Wait()
+		lw.mu.Lock()
+		n := strings.Count(concurrent.String(), "TLS to the leader failed")
+		lw.mu.Unlock()
+		if n != 1 {
+			t.Fatalf("round %d: 64 failures at once logged %d lines, want 1", round, n)
+		}
+	}
+}
+
 // A server that fails its own side of the handshake (its GetCertificate
 // errs) answers "remote error: tls: internal error". That is a server
 // fault, not this node's certificate refused: not a TLS failure for the
@@ -202,6 +250,9 @@ func TestLeaderForwardDeadlineDropsTheURL(t *testing.T) {
 	if errors.As(err, &ue) {
 		t.Fatalf("forward = %v still holds the *url.Error", err)
 	}
+	if plain := errors.New("no URL here"); withoutURL(plain) != plain {
+		t.Fatal("withoutURL changed an error that holds no *url.Error")
+	}
 }
 
 // A worker or ingress node's control-plane call that fails in TLS is
@@ -218,6 +269,11 @@ func TestAgentControlPlaneTLSFailureIsClusterTLS(t *testing.T) {
 		PlacementSecrets{IncarnationID: "inc"}, time.Minute)
 	if !errors.Is(err, ErrClusterTLS) || IsLeaderUnavailable(err) {
 		t.Fatalf("reserve over the control plane = %v, want ErrClusterTLS", err)
+	}
+	// The TLS error stays in the chain: only the URL around it is dropped.
+	var verifyErr *tls.CertificateVerificationError
+	if !errors.As(err, &verifyErr) {
+		t.Fatalf("reserve over the control plane = %v, lost the *tls.CertificateVerificationError", err)
 	}
 	if strings.Contains(err.Error(), "127.0.0.1") || strings.Contains(err.Error(), "https://") {
 		t.Fatalf("error %q names the server's address", err)
