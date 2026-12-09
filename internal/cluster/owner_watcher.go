@@ -529,7 +529,8 @@ func (c *Cluster) selectRecreationTargetIn(v *evacuateView, p Placement, avoidZo
 			labelMatched = true
 		}
 		// A sandbox whose create asked for a confidential one is rebuilt
-		// only where its guest is confidential too (placementFilter.scan).
+		// only where its guest is confidential too (placementFilter.scan);
+		// a plain Nitro one only on a node in direct mode (nodeFits, below).
 		if req.NeedsConfidential && !confidentialFits(req, m) {
 			continue
 		}

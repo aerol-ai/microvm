@@ -1156,12 +1156,14 @@ the skip.
 
 - **What:** verify's network probe runs a command in a test sandbox, and a
   sealed confidential sandbox refuses exec. Since #1671 verify skips the
-  probe on a pool that runs only sealed `firecracker-nitro` sandboxes
-  (`k8sSealedPoolsSkip` in `cmd/aerolvm/k8s.go`), and checks that pool's
-  setup and the gVisor wall only. So nothing on a live install shows that
-  a sealed guest cannot reach the worker, another pod or the Kubernetes
-  API. The M2-on-EKS kit's `verify-conf` has the same gap
-  (`integration-tests/k8s/m2-eks/README.md`).
+  probe on a pool that runs only sealed `firecracker-nitro` sandboxes, and
+  checks that pool's setup and the gVisor wall only. Now a confidential
+  node takes only creates with `confidential`, and the probe is a plain
+  create, so verify skips every confidential pool, open ones too
+  (`k8sConfidentialPoolsSkip` in `cmd/aerolvm/k8s.go`). So nothing on a
+  live install shows that a confidential guest cannot reach the worker,
+  another pod or the Kubernetes API. The M2-on-EKS kit's `verify-conf` has
+  the same gap (`integration-tests/k8s/m2-eks/README.md`).
 - **Why:** it is a missing proof, not a known hole: the guest sits behind
   the same TAP firewall as a direct-mode Nitro guest, which verify does
   probe (`verify-nitro` passed in run m2e-1208a).
@@ -1169,34 +1171,13 @@ the skip.
   result on a port, read through the toolbox port proxy, which a sealed
   sandbox still serves (with a few other routes: `sealedRoute` in
   `cmd/toolboxd/confidential.go`); it needs the sandbox's own AWS role. Or
-  an out-of-band probe program the operator runs.
-- **Where to start:** `k8sSealedPoolsSkip` and `k8sSealedLanding` in
+  an out-of-band probe program the operator runs. An open pool needs only
+  a probe create with `confidential: {profile: "open"}` and an image named
+  by its digest.
+- **Where to start:** `k8sConfidentialPoolsSkip` and `k8sSealedLanding` in
   `cmd/aerolvm/k8s.go`; `conf_proof` in
   `integration-tests/k8s/m2-eks/proof.sh`.
 - **Effort:** human M / CC M. **Priority:** P3.
-
----
-
-## A plain `firecracker-nitro` create can land on a node that will not run its command (Nitro, placement)
-
-- **What:** a `firecracker-nitro` create with no `confidential` field can
-  go to any Nitro node. On a direct-mode node the guest runs no command,
-  so a create with `container_command` gets 201 and the command never
-  runs (`runsGuestCommand` is false on Nitro). On a confidential node the
-  driver checks the command as a confidential guest's and refuses one it
-  cannot take, such as a long one, with 400. The caller cannot tell ahead
-  of time which it gets. Found in review of #1673.
-- **Why:** the direct-mode case fails silently: the caller thinks its
-  program runs. It is older than #1673.
-- **Fix ideas:** refuse `container_command` on a direct-mode Nitro create
-  with 400 on the router and the node, or run it; and decide whether a
-  create with no `confidential` field may land on a confidential node at
-  all.
-- **Where to start:** `runsGuestCommand` in
-  `internal/runtime/firecracker/guest_command.go`;
-  `ValidateFirecrackerCommand` in `pkg/models/container_command.go`;
-  `confidentialFits` in `internal/cluster/placement.go`.
-- **Effort:** human S / CC S. **Priority:** P2.
 
 ---
 
@@ -1280,23 +1261,6 @@ the skip.
   `internal/runtime/firecracker/vmm_adopt.go`; `holdSandboxVM` in
   `internal/runtime/firecracker/vm_hold.go`.
 - **Effort:** human S (1) / M (2); CC S / S. **Priority:** P2 (2), P3 (1).
-
----
-
-## `TestClusterTwoNodeReplication` can fail with "not raft leader" (cluster, tests)
-
-- **What:** the test waits until the follower is a voter (`waitForVoter`),
-  then writes at once (`leader.RecordPlacement`). On a slow runner that
-  write can fail with `cluster: not raft leader`. Seen in three local Linux
-  `-race` runs on busy machines in early December.
-- **Why:** a test-only flake that can turn a PR's CI red. Other two-node
-  tests call `waitForLeader(t, follower, 10*time.Second)` after
-  `waitForVoter` (`fsm_coverage_test.go`, `coverage_boost_test.go`).
-- **Fix:** do the same here: `waitForLeader(t, follower, …)` after
-  `waitForVoter`, then write. On the leader it would return at once.
-- **Where to start:** `TestClusterTwoNodeReplication` in
-  `internal/cluster/cluster_test.go`.
-- **Effort:** human S / CC S. **Priority:** P3.
 
 ---
 
