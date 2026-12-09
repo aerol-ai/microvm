@@ -985,17 +985,23 @@ func TestPlacementKMSCreateNeedsTheGatewayOnConfidentialNodes(t *testing.T) {
 	worker := func(id string, confidential, gateway bool) Member {
 		m := heteroWorker(id, []string{models.RuntimeFirecrackerNitro})
 		m.Capacity.ConfidentialGuests, m.Capacity.EgressGatewayReady = confidential, gateway
+		if confidential {
+			m.Capacity.ConfidentialProfile = "sealed"
+		}
 		return m
 	}
+	// Only a create with the confidential field goes to a confidential
+	// node; one without it goes only to a node in direct mode.
+	confReq := capacityRequestFromSpec(nitro(func(s *models.CreateSandboxRequest) { s.Confidential = &models.ConfidentialRequest{} }))
 	req := capacityRequestFromSpec(nitro(nil))
 	c := cluster(worker("conf-no-gw", true, false), worker("conf-gw", true, true))
 	for i := 0; i < 100; i++ {
-		target, err := c.SelectPlacement(req)
+		target, err := c.SelectPlacement(confReq)
 		if err != nil || target.NodeID != "conf-gw" {
 			t.Fatalf("iter %d: %+v %v, want conf-gw", i, target, err)
 		}
 	}
-	if _, err := cluster(worker("conf-no-gw", true, false)).SelectPlacement(req); !errors.Is(err, ErrNoEgressGatewayTarget) {
+	if _, err := cluster(worker("conf-no-gw", true, false)).SelectPlacement(confReq); !errors.Is(err, ErrNoEgressGatewayTarget) {
 		t.Fatalf("no confidential node with a gateway: %v", err)
 	}
 	if target, err := cluster(worker("plain", false, false)).SelectPlacement(req); err != nil || target.NodeID != "plain" {

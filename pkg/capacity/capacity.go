@@ -149,6 +149,14 @@ type Request struct {
 	// (cluster SelectPlacementResponse.ConfidentialChecked).
 	NeedsConfidential   bool   `json:"NeedsConfidential,omitempty"`
 	ConfidentialProfile string `json:"ConfidentialProfile,omitempty"`
+	// ConfidentialRecorded marks a recreate or a move of a sandbox a server
+	// recorded as confidential (cluster fsm_confidential.go) whose spec has
+	// no confidential field: one placed before a firecracker-nitro create
+	// without the field was kept off confidential nodes. Placement keeps
+	// such a request on the nodes it could use before, confidential ones
+	// included. Only the leader sets it, for its own recreate and move
+	// picks, so it never crosses the wire.
+	ConfidentialRecorded bool `json:"-"`
 	// NeedsSealedEnv marks a confidential create with a sealed env
 	// (models.ConfidentialRequest.SealedEnv). Placement sends it only to
 	// peers that advertise Snapshot.SealedEnv, with no unknown-allow rule;

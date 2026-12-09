@@ -463,6 +463,12 @@ func (c *Cluster) selectRecreationTargetIn(v *evacuateView, p Placement, avoidZo
 		excluded[id] = struct{}{}
 	}
 	req := c.recreateRequestFromSpec(spec)
+	// A sandbox a server recorded as confidential (fsm_confidential.go)
+	// whose create had no confidential field was placed before plain
+	// creates were kept off confidential nodes. Its recreate or move keeps
+	// the nodes it had (plainNitroOnConfidential): a disk move needs a
+	// confidential node.
+	req.ConfidentialRecorded = p.Confidential
 	// Preserve the existing O(1) power-of-two placement path for the initial
 	// failover of a sandbox that has no secret row. The full deterministic scan
 	// is needed only when exclusions apply or a small recipient set constrains
@@ -529,8 +535,12 @@ func (c *Cluster) selectRecreationTargetIn(v *evacuateView, p Placement, avoidZo
 			labelMatched = true
 		}
 		// A sandbox whose create asked for a confidential one is rebuilt
-		// only where its guest is confidential too (placementFilter.scan).
+		// only where its guest is confidential too, and a plain Nitro one
+		// only on a node in direct mode (placementFilter.scan).
 		if req.NeedsConfidential && !confidentialFits(req, m) {
+			continue
+		}
+		if plainNitroOnConfidential(req, m) {
 			continue
 		}
 		if _, skip := excluded[m.NodeID]; skip {
