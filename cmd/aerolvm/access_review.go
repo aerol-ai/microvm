@@ -480,7 +480,9 @@ func walkReviewEvidence(ctx context.Context, opts accessReviewOptions, now time.
 // reviewOneNode walks one node with no filter but the window: the review needs
 // every record in it.
 func reviewOneNode(ctx context.Context, reader *auditwitness.Reader, export exportFactory, opts auditVerifyOptions, id string, now time.Time) (*reviewShare, error) {
-	in, done, err := auditNodeInput(ctx, reader, export, opts, id, now)
+	// No pin lookups: nodes are walked in parallel here, and a review reads
+	// who did what, not where a move carried it.
+	in, done, err := auditNodeInput(ctx, reader, nil, export, opts, id, now)
 	if err != nil {
 		return nil, err
 	}

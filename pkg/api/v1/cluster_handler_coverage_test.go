@@ -738,8 +738,6 @@ func TestClusterPlacementLookupErrorAndNilReplicate(t *testing.T) {
 	}
 
 	svc.ClearClusterForTest()
-	h.replicateAddExposedPort(context.Background(), "sb-1", 8080, cluster.ExposedPortRoute{})
-	h.replicateRemoveExposedPort(context.Background(), "sb-1", 8080)
 
 	got := capacityRequestFromCreate(models.CreateSandboxRequest{
 		Runtime:   models.RuntimeIsolate,

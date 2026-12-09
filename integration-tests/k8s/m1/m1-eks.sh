@@ -215,7 +215,7 @@ step_up() {
   made_here=1
   # The running cost (cost_check) counts the cluster from here.
   [[ "$dry" == 1 ]] || date +%s > "$sd/cost-start"
-  x "$K8S/cluster.sh" up "$name" --ttl "${M1_TTL_HOURS:-5}h" \
+  cluster_up "$name" --ttl "${M1_TTL_HOURS:-5}h" \
     --zones 2 --system 2 --system-type m7i.large --workers 3 --type m7i.xlarge \
     --imds-hop-limit 1 --ebs-csi --network-policy --ecr aerolvm,aerolvm-runtime,aerolvm-operator --teardown
 }

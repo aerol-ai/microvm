@@ -1,6 +1,7 @@
 package safety
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,10 +30,20 @@ type apiProbe struct {
 	// allow-list ("" = ip/32).
 	ip, later, cidr string
 	wait, round     string
+	// roundClock makes `date +%s` count the probe's rounds, not seconds
+	// (the dig stub counts a round per A query): a round then lasts one
+	// "second" however long its stubs take, so the number of rounds that
+	// fit in wait is the same on a loaded machine as on an idle one.
+	roundClock bool
 	// helm replaces the stub Helm's body (after its version answer);
-	// env adds to cluster.sh's environment.
-	helm string
-	env  []string
+	// apply runs in the stub terraform on each apply (its exit fails the
+	// apply); env adds to cluster.sh's environment.
+	helm  string
+	apply string
+	env   []string
+	// start, when set, starts cmd itself (the run then waits for it):
+	// a case that signals the run while it is under way.
+	start func(t *testing.T, cmd *exec.Cmd, world string)
 	// args adds to `cluster.sh up bank-1 --karpenter --workers 0`; base,
 	// when set, takes the place of `--karpenter --workers 0`.
 	args, base []string
@@ -43,8 +54,9 @@ type apiProbeResult struct {
 	out, log string
 	// world is the stubs' folder (STUB_DIR), for what they recorded.
 	world string
-	// tfvars is the run.tfvars.json up wrote ("" if it wrote none).
-	tfvars string
+	// tfvars is the run.tfvars.json up wrote ("" if it wrote none), and
+	// tfvarsPath where it is (in the run's state folder).
+	tfvars, tfvarsPath string
 }
 
 func runClusterUp(t *testing.T, p apiProbe) apiProbeResult {
@@ -99,7 +111,9 @@ case "$*" in
   *) exit 1 ;;
 esac`,
 		"terraform": `echo "terraform $*" >> "$STUB_LOG"
-case "$*" in *output*region*) echo us-east-1 ;; esac`,
+case "$*" in *output*region*) echo us-east-1 ;; *" apply "*)
+` + p.apply + `
+;; esac`,
 		"curl": `echo "curl $*" >> "$STUB_LOG"
 n=$(( $(cat "$STUB_DIR/curls" 2>/dev/null || echo 0) + 1 )); echo $n > "$STUB_DIR/curls"
 [ "$n" = 1 ] && echo "$STUB_IP" || echo "$STUB_IP_LATER"`,
@@ -125,6 +139,12 @@ case "$*" in *"--tls-server-name ABCD1234.yl4.us-east-1.eks.amazonaws.com"*"get 
 		"helm": `case "$1" in version) echo v3.20.2+g8fb76d6; exit 0 ;; esac
 echo "helm $*" >> "$STUB_LOG"` + "\n" + p.helm,
 	}
+	if p.roundClock {
+		stubs["date"] = `case "$*" in
+  +%s) echo $(( 1000000000 + $(cat "$STUB_DIR/round" 2>/dev/null || echo 0) )) ;;
+  *) exec /bin/date "$@" ;;
+esac`
+	}
 	for n, b := range stubs {
 		if err := os.WriteFile(filepath.Join(bin, n), []byte("#!/bin/sh\n"+b+"\n"), 0o755); err != nil {
 			t.Fatal(err)
@@ -140,9 +160,17 @@ echo "helm $*" >> "$STUB_LOG"` + "\n" + p.helm,
 		"STUB_LOG="+log, "STUB_DIR="+world, "STUB_IP="+p.ip, "STUB_IP_LATER="+p.later, "STUB_CIDR="+p.cidr,
 		"CLUSTER_API_WAIT="+p.wait, "CLUSTER_API_ROUND="+p.round, "HELM=helm", "TF_VAR_region=")
 	cmd.Env = append(cmd.Env, p.env...)
-	out, _ := cmd.CombinedOutput()
-	tfvars, _ := os.ReadFile(filepath.Join(root, "k8s", ".state", "bank-1", "run.tfvars.json"))
-	return apiProbeResult{code: cmd.ProcessState.ExitCode(), out: string(out), log: readLog(t, log), world: world, tfvars: string(tfvars)}
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if p.start != nil {
+		p.start(t, cmd, world)
+		_ = cmd.Wait()
+	} else {
+		_ = cmd.Run()
+	}
+	tfvarsPath := filepath.Join(root, "k8s", ".state", "bank-1", "run.tfvars.json")
+	tfvars, _ := os.ReadFile(tfvarsPath)
+	return apiProbeResult{code: cmd.ProcessState.ExitCode(), out: out.String(), log: readLog(t, log), world: world, tfvars: string(tfvars), tfvarsPath: tfvarsPath}
 }
 
 // helmInstalled reports whether up went on to the Karpenter install, and
@@ -201,7 +229,10 @@ func TestClusterUpWaitsForEveryAPIAddress(t *testing.T) {
 		}
 	})
 	t.Run("one address never answers", func(t *testing.T) {
-		r := runClusterUp(t, apiProbe{dns: "1 " + a + " " + b, tcp: a + " 1", api: a + " 1", wait: "3"})
+		// The round clock: three rounds in a wait of 3, however slow the
+		// machine. On wall time a round slower than 1 s left room for two
+		// only, and the "round 3" line never came (a CI flake).
+		r := runClusterUp(t, apiProbe{dns: "1 " + a + " " + b, tcp: a + " 1", api: a + " 1", wait: "3", roundClock: true})
 		failedNaming(t, r, b)
 		if !strings.Contains(r.out, "(waited 3s") || !strings.Contains(r.out, "round 3: answers: "+a+"; does not answer: "+b+" (no TCP connect on 443); clean rounds in a row: 0 of 3") {
 			t.Errorf("it did not keep trying, or did not log each round:\n%s", r.out)

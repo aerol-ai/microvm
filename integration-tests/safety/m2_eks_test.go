@@ -155,6 +155,8 @@ func TestM2EKSDryRunAllPrintsEveryCallAndMakesNone(t *testing.T) {
 	for _, w := range []string{
 		"PLAN m2 run m2t-1: phases kvm,nitro,confidential, scope all; steps up build base kvm-nodes kvm-install kvm-verify kvm-n1 kvm-features kvm-cluster kvm-off nitro-nodes nitro-install nitro-verify nitro-n1 nitro-features nitro-cluster nitro-off kms-up conf-install conf-verify conf-proof conf-off kms-down final down",
 		"TOTAL 366 min", "worst $11.83", "stop $10.50", "ceiling $12.00",
+		// up says it applies once more on a network error (cluster_up).
+		"dry-run: (cluster.sh up runs terraform apply once more, 30s later, if an AWS request got no answer for a network error",
 		"cluster.sh up m2t-1 --karpenter --workers 0 --system 2 --system-type m7i.xlarge --type m8i.xlarge --zones 2 --ttl 9h --ebs-csi --network-policy --ecr aerolvm\\,aerolvm-runtime\\,aerolvm-operator\\,aerolvm-netprobe --teardown",
 		// The pools: nested virtualization, then Nitro Enclaves with the pool.
 		"cpuOptions: { nestedVirtualization: enabled }", "enclaveOptions: { enabled: true }", "pool='6G@0'",
@@ -396,6 +398,8 @@ func TestM2EKSRejectsBadInput(t *testing.T) {
 		{[]string{"M2E_CEILING=lots"}, []string{"m2t-bad", "kvm"}, "M2E_CEILING is a number"},
 		{[]string{"M2E_TTL_HOURS=24"}, []string{"m2t-bad", "kvm"}, "M2E_TTL_HOURS is at most 12"},
 		{[]string{"M2E_CREDS_SOURCE=ec2"}, []string{"m2t-bad", "kvm"}, "M2E_CREDS_SOURCE must be imds or unset"},
+		{[]string{"M2E_SPA_DIAG=yes"}, []string{"m2t-bad", "kvm"}, "M2E_SPA_DIAG must be 0 or 1"},
+		{[]string{"M2E_SPA_WAL_WARM=2"}, []string{"m2t-bad", "kvm"}, "M2E_SPA_WAL_WARM must be 0 or 1"},
 		{nil, []string{"m2t-bad", "nitro"}, "set M2E_GUEST_DIR"},
 		{nil, []string{"m2t-bad", "confidential"}, "set M2E_GUEST_DIR"},
 	} {
@@ -653,14 +657,14 @@ func TestM2EKSProofVerdicts(t *testing.T) {
 	audit := func(att, rel int, otherReason bool) string {
 		var ev []string
 		for i := 0; i < att; i++ {
-			ev = append(ev, `{"kind":"guest_attestation","reason":"verified","result":"success"}`)
+			ev = append(ev, fmt.Sprintf(`{"event_id":"a%d","kind":"guest_attestation","reason":"verified","result":"success"}`, i))
 		}
 		for i := 0; i < rel; i++ {
 			r := "release=attested profile=sealed"
 			if otherReason {
 				r = "release=plain"
 			}
-			ev = append(ev, `{"kind":"identity.token_issued","reason":"`+r+`","result":"success"}`)
+			ev = append(ev, fmt.Sprintf(`{"event_id":"r%d","kind":"identity.token_issued","reason":"%s","result":"success"}`, i, r))
 		}
 		ev = append(ev, `{"kind":"guest_attestation","reason":"guest_failed","result":"failure"}`)
 		return `{"events":[` + strings.Join(ev, ",") + `]}`
@@ -1391,8 +1395,8 @@ canary_put() {
 }
 api() {
   local n="${AUDIT_NODE-w2}" a r
-  a='{"kind":"guest_attestation","reason":"verified","result":"success","node_id":"w1"}'
-  r='{"kind":"identity.token_issued","reason":"release=attested profile=sealed","result":"success","node_id":"w1"}'
+  a='"kind":"guest_attestation","reason":"verified","result":"success","node_id":"w1"'
+  r='"kind":"identity.token_issued","reason":"release=attested profile=sealed","result":"success","node_id":"w1"'
   case "$1 $2" in
     "POST /v1/sandboxes/sb-a/toolbox/process/execute") echo "$EXEC_CODE"; echo "$EXEC_BODY" ;;
     "GET /v1/confidential") echo 200; echo '{"owner":"o1"}' ;;
@@ -1404,7 +1408,7 @@ api() {
     # worker (w1) is gone, so its records are coverage.missing and only
     # the target's come back.
     *"/audit"*) echo 200
-      if [[ ! -e "$sd/moved" ]]; then echo "{\"events\":[$a,$a,$a,$r,$r,$r],\"coverage\":{\"answered\":[\"w1\",\"w2\"],\"missing\":[],\"partial\":false}}"
+      if [[ ! -e "$sd/moved" ]]; then echo "{\"events\":[{\"event_id\":\"e1\",$a},{\"event_id\":\"e2\",$a},{\"event_id\":\"e3\",$a},{\"event_id\":\"e4\",$r},{\"event_id\":\"e5\",$r},{\"event_id\":\"e6\",$r}],\"coverage\":{\"answered\":[\"w1\",\"w2\"],\"missing\":[],\"partial\":false}}"
       else echo "{\"events\":[{\"kind\":\"guest_attestation\",\"reason\":\"verified\",\"result\":\"success\",\"node_id\":\"$n\"},{\"kind\":\"identity.token_issued\",\"reason\":\"release=attested profile=sealed\",\"result\":\"success\",\"node_id\":\"$n\"}],\"coverage\":{\"answered\":[\"w2\"],\"missing\":[\"w1\"],\"partial\":true}}"; fi ;;
     *) echo 200; echo '{}' ;;
   esac
