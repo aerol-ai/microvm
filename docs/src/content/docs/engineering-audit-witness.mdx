@@ -126,13 +126,13 @@ Each server's records sit in its own chain, among every other sandbox's. So a si
 
 A move works around this for the records it carries to the sandbox's new server ([What a move carries](/enterprise/audit-evidence/#what-a-move-carries)):
 
-1. The old server writes one `audit_handoff` record. It lists the carried records by fingerprint, in their chain order.
-2. At once, it stores that record's own hash as a head in its witness, while it holds the lock that orders its heads. This is a pinned head. It needs no other record to check, so it still proves the list after the old server is gone.
+1. The old server writes one `audit_handoff` record. It lists the carried records by fingerprint and time, in their chain order.
+2. At once, it stores that record's own hash as a head in its witness, while it holds the lock that orders its heads. This is a pinned head. The pin gets 2.5 seconds, the wait for the lock included, and none when the witness's last write failed, so a slow witness cannot hold up a node's moves. It needs no other record to check, so it still proves the list after the old server is gone.
 3. The new server writes an `audit_import` record, the handoff, and the records, unchanged except for their two chain hashes, in one write.
 
-`aerolvm audit verify` checks each move on a server it walks. The records must match the list, and the list's hash must be a head in the old server's witness. A sandbox that moved more than once carries the earlier moves inside the later one, and each is checked against its own old server. A move costs the old server one more head write, a few hundred bytes. Creating a sandbox does no extra work.
+`aerolvm audit verify` checks each move on a server it walks. The records must match the list, and the list's hash must be a head in the old server's witness. A sandbox that moved more than once carries the earlier moves inside the later one, and each is checked against its own old server. Retention later cuts old records to stubs that keep only their time and chain hashes. A stub must have the time the list gives for its place, and no record of the same move that is still in full may be older than a stub, because retention cuts by time, oldest first. Once the handoff itself is a stub, every record of the move must be one, and verify prints the move as expired, not checked. A move costs the old server one more head write, a few hundred bytes. Creating a sandbox does no extra work.
 
-It inherits the witness's limits, below. The shared cloud role means another server could store a fake pinned head under the old server's key; it shows as an extra version there, and the old server alerts while it still runs. If the old server could not reach S3 at the move, the move goes on unpinned, `aerolvm_audit_move_handoff_unpinned_total` counts it, and the verifier reports those records as not proven.
+It inherits the witness's limits, below. The shared cloud role means another server could store a fake pinned head under the old server's key; it shows as an extra version there, and the old server alerts while it still runs. If the old server could not reach S3 at the move within the pin's 2.5 seconds, the move goes on unpinned, `aerolvm_audit_move_handoff_unpinned_total` counts it, and the verifier reports those records as not proven.
 
 ## What it does not protect
 

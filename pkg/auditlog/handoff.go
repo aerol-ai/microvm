@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // A move carries a sandbox's evidence records to its new worker. Records
@@ -18,7 +19,7 @@ import (
 // every other tenant's too. So a copy cannot be proven by pointing at its
 // original once the source node is gone. The source instead writes one
 // audit_handoff record that lists the carried records by their content hash
-// and ships that record's own hash as a witnessed head (a pinned head). The
+// and time, and ships that record's own hash as a witnessed head (a pinned head). The
 // target appends an audit_import header, the handoff, then the records,
 // each unchanged except for its two links.
 //
@@ -36,8 +37,9 @@ const (
 	ReasonMove = "move"
 
 	// MaxCarriedRecords bounds one handoff. It also keeps the import
-	// header's hash list (65 bytes a record) well under MaxLineBytes, so a
-	// header is always one line.
+	// header's list (85 bytes a record: a content hash, "@", the time in
+	// Unix nanoseconds, a comma) under MaxLineBytes, so a header is always
+	// one line.
 	MaxCarriedRecords = 10_000
 	// MaxCarriedBytes bounds the JSON of the records one handoff carries.
 	MaxCarriedBytes = 8 << 20
@@ -78,16 +80,37 @@ func ContentHash(ev Event) string {
 	return HashEvent("", ev)
 }
 
-// CarriedHashes lists the content hashes of carried, in order.
+// CarriedEntry is how a handoff lists one record: its content hash, "@",
+// and its time in Unix nanoseconds. The time is there for retention, which
+// cuts an old record to a stub that keeps only its time and links: a stub's
+// content can no longer be checked, but its time can, against the list.
+func CarriedEntry(ev Event) string {
+	return ContentHash(ev) + "@" + strconv.FormatInt(ev.Time.UnixNano(), 10)
+}
+
+// splitCarriedEntry reads one entry of the list.
+func splitCarriedEntry(e string) (hash string, at time.Time, ok bool) {
+	hash, nanos, found := strings.Cut(e, "@")
+	if !found || !hashHexRE.MatchString(hash) {
+		return "", time.Time{}, false
+	}
+	n, err := parseCount("time", nanos)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	return hash, time.Unix(0, n).UTC(), true
+}
+
+// CarriedHashes lists the entries of carried (CarriedEntry), in order.
 func CarriedHashes(carried []Event) []string {
 	out := make([]string, len(carried))
 	for i, ev := range carried {
-		out[i] = ContentHash(ev)
+		out[i] = CarriedEntry(ev)
 	}
 	return out
 }
 
-// CarryDigest commits to a hash list in its order.
+// CarryDigest commits to a list of entries in its order.
 func CarryDigest(hashes []string) string {
 	sum := sha256.Sum256([]byte(strings.Join(hashes, ",")))
 	return "sha256:" + hex.EncodeToString(sum[:])
@@ -98,7 +121,7 @@ type Handoff struct {
 	// Target is the node the records went to.
 	Target string
 	// Records is how many records the handoff carried; Digest commits to
-	// their content hashes in chain order.
+	// their entries (CarriedEntry) in chain order.
 	Records int
 	Digest  string
 	// Gaps counts the node-wide gap markers the source wrote while it held
@@ -126,8 +149,8 @@ type ImportHeader struct {
 	HandoffID string
 	Prev      string
 	Hash      string
-	// Hashes are the carried records' content hashes, in order; Records is
-	// their count.
+	// Hashes are the carried records' entries (CarriedEntry: content hash
+	// and time), in order; Records is their count.
 	Records int
 	Hashes  []string
 }
@@ -242,8 +265,8 @@ func ParseImportHeader(ref string) (ImportHeader, error) {
 		return ImportHeader{}, fmt.Errorf("records=%d but the header lists %d hashes", h.Records, len(h.Hashes))
 	}
 	for _, x := range h.Hashes {
-		if !hashHexRE.MatchString(x) {
-			return ImportHeader{}, fmt.Errorf("hashes holds %q, which is not a content hash", x)
+		if _, _, ok := splitCarriedEntry(x); !ok {
+			return ImportHeader{}, fmt.Errorf("hashes holds %q, which is not a content hash and a time", x)
 		}
 	}
 	return h, nil

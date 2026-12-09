@@ -87,7 +87,7 @@ func TestHandoffRefsRoundTripAndRefusals(t *testing.T) {
 	if h.Complete() || !(Handoff{}).Complete() {
 		t.Fatal("Complete must be false with gaps or records left behind, true without")
 	}
-	hdr := ImportHeader{Source: "node-a", HandoffID: "ae-01", Prev: GenesisPrevHash, Hash: strings.Repeat("c", 64), Records: 1, Hashes: []string{strings.Repeat("d", 64)}}
+	hdr := ImportHeader{Source: "node-a", HandoffID: "ae-01", Prev: GenesisPrevHash, Hash: strings.Repeat("c", 64), Records: 1, Hashes: []string{strings.Repeat("d", 64) + "@1700000000000000000"}}
 	got, err := ParseImportHeader(hdr.Ref())
 	if err != nil || got.Source != hdr.Source || got.Hash != hdr.Hash || len(got.Hashes) != 1 {
 		t.Fatalf("header round trip = %+v, %v", got, err)
@@ -119,6 +119,11 @@ func TestHandoffRefsRoundTripAndRefusals(t *testing.T) {
 		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=1 hashes=",
 		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=0 hashes=" + hex,
 		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=1 hashes=xyz",
+		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=1 hashes=" + hex,
+		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=1 hashes=" + hex + "@",
+		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=1 hashes=" + hex + "@-1",
+		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=1 hashes=" + hex + "@01",
+		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=1 hashes=xyz@1",
 		"source=node-a handoff=ae 01 prev=0 hash=" + hex + " records=0 hashes=",
 		"source=node-a handoff=ae=01 prev=0 hash=" + hex + " records=0 hashes=",
 		"source=node-a handoff=ae-01 prev=00 hash=" + hex + " records=0 hashes=",
@@ -314,25 +319,87 @@ func TestVerifyImportFrames(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 	})
-	t.Run("a record retention cut", func(t *testing.T) {
+	// The frame is chain[len(before)+i]: 0 the header, 1 the handoff, then
+	// the records, oldest first. stubbed cuts the given positions to stubs,
+	// the way retention does, then the chain is linked again.
+	stubbed := func(at ...int) []Event {
 		chain := build(nil)
-		chain[len(before)+3] = RedactForRetention(chain[len(before)+3])
-		rep := verifyLocal(t, "node-b", chain, pins)
+		for _, i := range at {
+			chain[len(before)+i] = RedactForRetention(chain[len(before)+i])
+		}
+		return relink(GenesisPrevHash, chain)
+	}
+	t.Run("retention cut the oldest records", func(t *testing.T) {
+		rep := verifyLocal(t, "node-b", stubbed(2, 3), pins)
 		wantResult(t, rep, ResultPass, "")
-		if rep.Imports[0].Expired != 1 || !rep.Imports[0].Pinned {
+		if rep.Imports[0].Expired != 2 || !rep.Imports[0].Pinned {
 			t.Fatalf("import = %+v", rep.Imports[0])
 		}
-		if s := ImportSummary(rep.Imports[0]); !strings.Contains(s, "1 expired") {
+		if s := ImportSummary(rep.Imports[0]); !strings.Contains(s, "2 expired") {
 			t.Fatalf("summary = %q", s)
 		}
 	})
-	t.Run("the handoff retention cut", func(t *testing.T) {
-		chain := build(nil)
-		chain[len(before)+1] = RedactForRetention(chain[len(before)+1])
-		rep := verifyLocal(t, "node-b", chain, pins)
+	t.Run("retention cut the handoff and every record", func(t *testing.T) {
+		rep := verifyLocal(t, "node-b", stubbed(1, 2, 3, 4), pins)
 		wantResult(t, rep, ResultPass, "")
-		if rep.Imports[0].Pinned || !rep.Imports[0].At.IsZero() {
-			t.Fatalf("an expired handoff was still tied to the source: %+v", rep.Imports[0])
+		imp := rep.Imports[0]
+		if !imp.OK || !imp.HandoffExpired || imp.Expired != 3 || !imp.Pinned || !imp.At.Equal(handoff.Time) {
+			t.Fatalf("import = %+v", imp)
+		}
+		if s := ImportSummary(imp); !strings.Contains(s, "expired, not checked") || strings.Contains(s, "match") {
+			t.Fatalf("summary = %q", s)
+		}
+		rep = verifyLocal(t, "node-b", stubbed(1, 2, 3, 4), &fakePins{})
+		if !strings.Contains(strings.Join(rep.Warnings, "\n"), "nothing ties this import to node-a") {
+			t.Fatalf("an expired frame whose handoff is not witnessed passed without a warning: %q", rep.Warnings)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		mutate func(chain []Event)
+		want   string
+	}{
+		// The reviewer's probe: a target drops a record and writes a stub
+		// with a fresh time in its place.
+		{"a fresh stub in place of a record", func(chain []Event) {
+			stub := RedactForRetention(chain[len(before)+3])
+			stub.Time = time.Now().UTC()
+			chain[len(before)+3] = stub
+		}, "but the handoff listed"},
+		{"a stub newer than a whole record", func(chain []Event) {
+			chain[len(before)+3] = RedactForRetention(chain[len(before)+3])
+		}, "retention cuts the oldest first"},
+		{"a whole record older than a stub", func(chain []Event) {
+			// The newest record cut, then the oldest still whole.
+			chain[len(before)+4] = RedactForRetention(chain[len(before)+4])
+		}, "retention cuts the oldest first"},
+		{"a whole record behind a stubbed handoff", func(chain []Event) {
+			chain[len(before)+1] = RedactForRetention(chain[len(before)+1])
+		}, "was cut to a stub"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := build(nil)
+			tc.mutate(chain)
+			rep := verifyLocal(t, "node-b", relink(GenesisPrevHash, chain), pins)
+			wantResult(t, rep, ResultFail, tc.want)
+			if s := ImportSummary(rep.Imports[0]); !strings.Contains(s, "FAIL") {
+				t.Fatalf("summary = %q", s)
+			}
+		})
+	}
+	// The reviewer's probe: a target stubs the handoff and forges every
+	// record, keeping the header that names the real pinned hash.
+	t.Run("a stubbed handoff in front of forged records", func(t *testing.T) {
+		forged, _ := carryOn("node-a", "node-b", GenesisPrevHash, 3, t0, "forged")
+		for i := range forged {
+			forged[i].Ref = "pcr0=deadbeef"
+		}
+		f := frameFor("node-b", "node-a", handoff, forged)
+		f[1] = RedactForRetention(f[1])
+		rep := verifyLocal(t, "node-b", relink(GenesisPrevHash, f), pins)
+		wantResult(t, rep, ResultFail, "was cut to a stub")
+		if s := ImportSummary(rep.Imports[0]); !strings.Contains(s, "FAIL") {
+			t.Fatalf("summary = %q", s)
 		}
 	})
 	t.Run("the evidence ends inside the frame", func(t *testing.T) {
@@ -403,7 +470,7 @@ func TestVerifyNestedImportFrames(t *testing.T) {
 		t.Fatal(err)
 	}
 	hdr.Records++
-	hdr.Hashes = append(hdr.Hashes, strings.Repeat("a", 64))
+	hdr.Hashes = append(hdr.Hashes, strings.Repeat("a", 64)+"@1")
 	bad[innerHdrAt].Ref = hdr.Ref()
 	wantResult(t, verifyLocal(t, "node-c", relink(GenesisPrevHash, bad), pins), ResultFail, "")
 }
@@ -465,7 +532,7 @@ func TestVerifyInnerFrameRunningPastItsOuterFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	hdr.Records++
-	hdr.Hashes = append(hdr.Hashes, strings.Repeat("a", 64))
+	hdr.Hashes = append(hdr.Hashes, strings.Repeat("a", 64)+"@1")
 	inner[0].Ref = hdr.Ref()
 	// B hands off exactly A's frame, so B's frame ends where A's should not.
 	carriedB := relink(GenesisPrevHash, inner)
@@ -493,5 +560,30 @@ func TestImportSummaryWording(t *testing.T) {
 	}
 	if got := ImportSummary(ImportReport{Records: 1, Source: "a"}); !strings.HasSuffix(got, ": FAIL") {
 		t.Fatalf("a failed frame reads %q", got)
+	}
+}
+
+// Records can sit out of time order in a frame (a spilled record lands
+// after a newer one). Retention still cuts by time: a stub ahead of an
+// older whole record of the same frame was not retention's.
+func TestVerifyImportStubAheadOfAnOlderRecord(t *testing.T) {
+	at := func(sec int) time.Time { return t0.Add(time.Duration(sec) * time.Second) }
+	carried := []Event{
+		{Time: at(10), EventID: "late", SandboxID: "sb", IncarnationID: "inc", NodeID: "node-a", Kind: "guest_attestation", Result: "success"},
+		{Time: at(5), EventID: "spilled", SandboxID: "sb", IncarnationID: "inc", NodeID: "node-a", Kind: "secret_open", Result: "success"},
+	}
+	carried = relink(GenesisPrevHash, carried)
+	h := Handoff{Target: "node-b", Records: 2, Digest: CarryDigest(CarriedHashes(carried))}
+	handoff := Event{Time: at(60), EventID: "a-handoff", SandboxID: "sb", IncarnationID: "inc", NodeID: "node-a",
+		Kind: KindAuditHandoff, Result: "success", Reason: ReasonMove, Ref: h.Ref()}
+	LinkEvent(carried[1].EventHash, &handoff)
+	frame := frameFor("node-b", "node-a", handoff, carried)
+	frame[2] = RedactForRetention(frame[2]) // "late" cut, "spilled" (older) still whole
+	wantResult(t, verifyLocal(t, "node-b", relink(GenesisPrevHash, frame), nil), ResultFail, "older than a stub of the same import")
+	frame[3] = RedactForRetention(frame[3]) // both cut: what retention does
+	rep := verifyLocal(t, "node-b", relink(GenesisPrevHash, frame), nil)
+	wantResult(t, rep, ResultPass, "")
+	if rep.Imports[0].Expired != 2 {
+		t.Fatalf("import = %+v", rep.Imports[0])
 	}
 }

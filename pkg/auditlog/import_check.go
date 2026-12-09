@@ -31,11 +31,15 @@ type ImportReport struct {
 	Handoff   string    `json:"handoff_hash"`
 	At        time.Time `json:"handoff_time"`
 	Records   int       `json:"records"`
-	// Expired counts listed records retention has since cut to stubs: their
-	// content is gone, so they are skipped, not failed.
-	Expired   int   `json:"expired,omitempty"`
-	Gaps      int64 `json:"gaps,omitempty"`
-	Truncated int   `json:"truncated,omitempty"`
+	// Expired counts listed records retention has since cut to stubs. A
+	// stub's content is gone, so only its time is checked, against the list.
+	Expired int `json:"expired,omitempty"`
+	// HandoffExpired is true when retention cut the handoff itself: then
+	// every listed record must be a stub too, and nothing of the frame can
+	// be checked against the source.
+	HandoffExpired bool  `json:"handoff_expired,omitempty"`
+	Gaps           int64 `json:"gaps,omitempty"`
+	Truncated      int   `json:"truncated,omitempty"`
 	// Depth is 0 for a move onto this node, 1 for the move before it, ...
 	Depth int `json:"depth,omitempty"`
 	// OK is false when the frame contradicts its handoff (a FAIL).
@@ -52,9 +56,10 @@ type importFrame struct {
 	hdr    ImportHeader
 	pos    int // records of the frame seen so far: 0 means the handoff is next
 	report *ImportReport
-	// expiredHandoff: retention cut the handoff, so nothing in the frame can
-	// be tied to the source any more.
-	expiredHandoff bool
+	// oldestLive and newestStub are the frame's members so far. Retention
+	// cuts by time, oldest first, so a stub newer than a whole member of the
+	// same frame was not cut by retention.
+	oldestLive, newestStub time.Time
 }
 
 type importChecker struct {
@@ -105,31 +110,52 @@ func (c *importChecker) add(v *nodeVerifier, ev Event, where string) {
 
 func (c *importChecker) step(v *nodeVerifier, f *importFrame, ev Event, stub bool, where string) {
 	defer func() { f.pos++ }()
+	fail := func(format string, args ...any) {
+		v.fail("%s: "+format, append([]any{where}, args...)...)
+		f.report.OK = false
+	}
 	if f.pos == 0 {
+		// The handoff. Its time is newer than every record it lists, so
+		// once retention cuts it, every listed record is a stub too.
+		f.report.At = ev.Time.UTC()
 		if stub {
-			f.expiredHandoff = true
+			f.report.HandoffExpired = true
 			return
 		}
 		h, err := CheckHandoff(f.hdr, ev, f.report.Importer)
 		if err != nil {
-			v.fail("%s: %v", where, err)
-			f.report.OK = false
+			fail("%v", err)
 			return
 		}
-		f.report.At = ev.Time.UTC()
 		f.report.Gaps, f.report.Truncated = h.Gaps, h.Truncated
 		return
 	}
-	if stub {
+	hash, listedAt, _ := splitCarriedEntry(f.hdr.Hashes[f.pos-1])
+	at := ev.Time.UTC()
+	switch {
+	case stub && !at.Equal(listedAt):
+		fail("the stub at position %d of the import of %s's handoff %s has time %s, but the handoff listed %s there",
+			f.pos, f.hdr.Source, f.hdr.HandoffID, at.Format(time.RFC3339Nano), listedAt.Format(time.RFC3339Nano))
+	case stub && !f.oldestLive.IsZero() && f.oldestLive.Before(at):
+		fail("the stub at position %d of the import of %s's handoff %s is newer than a record of the same import that is still whole: retention cuts the oldest first",
+			f.pos, f.hdr.Source, f.hdr.HandoffID)
+	case stub:
+		if at.After(f.newestStub) {
+			f.newestStub = at
+		}
 		f.report.Expired++
-		return
-	}
-	if f.expiredHandoff {
-		return
-	}
-	if want := f.hdr.Hashes[f.pos-1]; ContentHash(ev) != want {
-		v.fail("%s: record %s is not the one %s's handoff %s listed at position %d", where, ev.EventID, f.hdr.Source, f.hdr.HandoffID, f.pos)
-		f.report.OK = false
+	case f.report.HandoffExpired:
+		fail("record %s is still whole, but the handoff %s it follows (from %s) was cut to a stub: retention cuts the older records first",
+			ev.EventID, f.hdr.HandoffID, f.hdr.Source)
+	case ContentHash(ev) != hash || !at.Equal(listedAt):
+		fail("record %s is not the one %s's handoff %s listed at position %d", ev.EventID, f.hdr.Source, f.hdr.HandoffID, f.pos)
+	case at.Before(f.newestStub):
+		fail("record %s of the import of %s's handoff %s is older than a stub of the same import: retention cuts the oldest first",
+			ev.EventID, f.hdr.Source, f.hdr.HandoffID)
+	default:
+		if f.oldestLive.IsZero() || at.Before(f.oldestLive) {
+			f.oldestLive = at
+		}
 	}
 }
 
@@ -165,6 +191,11 @@ func (c *importChecker) finish(ctx context.Context, v *nodeVerifier) error {
 			r.Pinned, r.PinnedAt = true, &t
 			continue
 		}
+		if r.HandoffExpired {
+			v.warn("the import of %s's handoff %s (sandbox %s, %s) has expired here, and %s's witness holds no head %s either: nothing ties this import to %s",
+				r.Source, r.HandoffID, r.SandboxID, r.At.Format(time.RFC3339), r.Source, short(r.Handoff), r.Source)
+			continue
+		}
 		v.warn("%d records of sandbox %s carried from %s (handoff %s at %s) are not proven to be %s's: its witness holds no head %s. Its witness ship may have failed at the move, or the records were made up on this node",
 			r.Records, r.SandboxID, r.Source, r.HandoffID, r.At.Format(time.RFC3339), r.Source, short(r.Handoff))
 	}
@@ -190,6 +221,12 @@ func ImportSummary(r ImportReport) string {
 	switch {
 	case !r.OK:
 		b.WriteString(": FAIL")
+	case r.HandoffExpired:
+		b.WriteString(": expired, not checked")
+		if r.Pinned {
+			fmt.Fprintf(&b, " (the handoff %s was witnessed %s)", short(r.Handoff), r.PinnedAt.Format(time.RFC3339))
+		}
+		return b.String()
 	case r.Pinned:
 		fmt.Fprintf(&b, ": match the handoff %s witnessed %s", short(r.Handoff), r.PinnedAt.Format(time.RFC3339))
 	default:
