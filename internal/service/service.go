@@ -2066,13 +2066,24 @@ type portRecord func(ctx context.Context, port int) (cluster.ExposedPortRoute, b
 // then; a port no longer recorded is skipped. UnexposePort removes the
 // record under that lock, so an unexpose lands before the look (the port is
 // skipped) or after the expose (it removes what the replay added), never in
-// between.
+// between. A lookup that fails ends the replay there (errPortLookup): the
+// ports left wait for the caller's next try.
 func (s *Service) replayExposedPorts(ctx context.Context, id string, exposedPorts map[int]cluster.ExposedPortRoute, failMsg string, current portRecord) error {
 	var firstErr error
 	for port, route := range exposedPorts {
 		route, skipped, err := s.replayExposedPort(ctx, id, port, route, current)
 		if skipped {
 			continue
+		}
+		if errors.Is(err, errPortLookup) {
+			// Every port asks the same leader, each under its own lock,
+			// for up to the read's timeout: after one lookup fails the
+			// rest would most likely wait out the same failure. Stop; the
+			// error makes the start fail, and the leader's next try of
+			// it replays what is still missing.
+			s.logger.Warn(failMsg+"; its lookup failed, so the remaining ports wait for the next try",
+				"sandbox_id", id, "port", port, "err", err)
+			return fmt.Errorf("replay exposed port %d: %w", port, err)
 		}
 		if err != nil {
 			if errors.Is(err, ErrPodLinksUnsupported) {
@@ -2093,6 +2104,10 @@ func (s *Service) replayExposedPorts(ctx context.Context, id string, exposedPort
 	return firstErr
 }
 
+// errPortLookup marks a replay's failed look at the placement's record of a
+// port (portRecord), as opposed to a failed expose.
+var errPortLookup = errors.New("look up the port in the placement")
+
 // replayExposedPort is one port of replayExposedPorts. It returns the route
 // it used, and skipped when current no longer records the port.
 func (s *Service) replayExposedPort(ctx context.Context, id string, port int, route cluster.ExposedPortRoute, current portRecord) (cluster.ExposedPortRoute, bool, error) {
@@ -2104,7 +2119,7 @@ func (s *Service) replayExposedPort(ctx context.Context, id string, port int, ro
 	defer unlock()
 	route, ok, err := current(ctx, port)
 	if err != nil {
-		return route, false, err
+		return route, false, fmt.Errorf("%w: %w", errPortLookup, err)
 	}
 	if !ok {
 		return route, true, nil
@@ -6400,12 +6415,13 @@ func (s *Service) removeClusterExposedPort(ctx context.Context, sandboxID string
 //
 // Rollback rule: the route goes first, then the placement's record, then the
 // row. If the placement's record cannot be removed (no leader, say), the
-// route is put back and the error returned: the port stays exposed
-// everywhere, as before the call, and the caller can try again. A TCP
-// port's host port is released in the placement only after its route is
-// gone, and locally (the row) last, so no other sandbox can be given that
-// host port while this one's route still serves it. If the row's delete
-// fails after the record is gone, the error is returned and a retry
+// route is put back, in the shape the sandbox's state asks for (none for a
+// private sandbox: syncExposedPortRoute), and the error returned: the port
+// stays exposed everywhere, as before the call, and the caller can try
+// again. A TCP port's host port is released in the placement only after its
+// route is gone, and locally (the row) last, so no other sandbox can be
+// given that host port while this one's route still serves it. If the row's
+// delete fails after the record is gone, the error is returned and a retry
 // finishes (each step is idempotent); no recreate brings the port back
 // meanwhile, because the record is gone.
 func (s *Service) UnexposePort(ctx context.Context, id string, port int) error {
@@ -6429,7 +6445,9 @@ func (s *Service) UnexposePort(ctx context.Context, id string, port int) error {
 	}
 	if err := s.removeClusterExposedPort(ctx, id, port); err != nil {
 		if exposure != nil {
-			if rerr := s.upsertExposedPortRoute(ctx, sandbox, *exposure); rerr != nil {
+			// The route as the sandbox's state asks for it: a private
+			// sandbox (a leftover row) gets none back, never a public one.
+			if rerr := s.syncExposedPortRoute(ctx, sandbox, *exposure); rerr != nil {
 				s.logger.Warn("unexpose: the cluster kept the port and its route could not be put back; expose or unexpose it again",
 					"sandbox_id", id, "port", port, "err", rerr)
 			}

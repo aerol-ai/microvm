@@ -393,3 +393,79 @@ func TestUnexposeOnASingleNodeIsUnchanged(t *testing.T) {
 		t.Fatalf("no-op removals = %d, want the one call, which cannot fail", c.removes)
 	}
 }
+
+// The moved replay stops at the first port whose lookup fails: every port
+// asks the same leader under its own lock, so the rest would most likely
+// wait out the same failure. The start fails (the leader tries it again),
+// and no port is looked up after the failed one.
+func TestMovedReplayStopsAtTheFirstFailedLookup(t *testing.T) {
+	ctx := context.Background()
+	dst, _, dstC := movedFirecracker(t, map[int]cluster.ExposedPortRoute{
+		8080: {Protocol: models.ExposedPortProtocolHTTP},
+		3000: {Protocol: models.ExposedPortProtocolHTTP},
+	})
+	dstC.mu.Lock()
+	base := dstC.reads
+	// Read 1 is the start's check, read 2 the replay's list of ports;
+	// read 3, the first port's lookup, fails.
+	dstC.failReadsFrom = base + 3
+	dstC.mu.Unlock()
+	err := dst.StartMoved(ctx, "sb-vm", "", nil)
+	if !errors.Is(err, errPortLookup) {
+		t.Fatalf("start = %v, want the failed lookup", err)
+	}
+	dstC.mu.Lock()
+	reads := dstC.reads - base
+	dstC.mu.Unlock()
+	if reads != 3 {
+		t.Fatalf("placement reads = %d, want 3: the replay must stop after the first failed lookup", reads)
+	}
+	if got := portNumbers(t, dst); len(got) != 0 {
+		t.Fatalf("ports = %v", got)
+	}
+}
+
+// removeRefusingCluster is the single node's no-op cluster whose removal of
+// a port the leader refuses.
+type removeRefusingCluster struct{ *cluster.Noop }
+
+func (removeRefusingCluster) RemoveExposedPort(context.Context, string, int) error {
+	return errors.New("no leader")
+}
+
+// A private sandbox with a port row left over (a crash between a privacy
+// change and its route cleanup, which reconcile clears) whose unexpose the
+// placement refuses gets no public route back: the rollback writes the
+// route the sandbox's state asks for, none for a private one.
+func TestRefusedUnexposeKeepsAPrivateSandboxPrivate(t *testing.T) {
+	ctx := context.Background()
+	rt := &recordingRuntime{}
+	svc, _, _ := newServiceRuntimeHarness(t, rt)
+	w := &routeLog{}
+	svc.setRouteWriter(w)
+	resp, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Image: "alpine:3.20"})
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	sb, err := svc.store.Get(ctx, resp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sandboxAllowsPublicTraffic(sb) {
+		t.Fatal("the sandbox is public by default")
+	}
+	if err := svc.store.UpsertPort(ctx, models.ExposedPort{SandboxID: resp.ID, Port: 8080, Protocol: models.ExposedPortProtocolHTTP,
+		PublicURL: "https://leftover", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	svc.AttachCluster(removeRefusingCluster{Noop: cluster.NewNoop("self", "", "")})
+	before := len(w.list())
+	if err := svc.UnexposePort(ctx, resp.ID, 8080); !errors.Is(err, ErrPortRecordUnavailable) {
+		t.Fatalf("unexpose = %v, want ErrPortRecordUnavailable", err)
+	}
+	for _, op := range w.list()[before:] {
+		if op == "http-upsert 8080" {
+			t.Fatalf("route writes = %v: a private sandbox got a public route back", w.list()[before:])
+		}
+	}
+}

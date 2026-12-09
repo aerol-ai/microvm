@@ -62,6 +62,9 @@ type portsCluster struct {
 	removeErr error
 	reads     int
 	afterRead func(n int)
+	// failReadsFrom, when set, fails every read from that count on (a
+	// leader that stopped answering).
+	failReadsFrom int
 	// onRemove, if set, sees each RemoveExposedPort, the failed ones too.
 	onRemove func(port int)
 }
@@ -111,10 +114,13 @@ func (c *portsCluster) AuthoritativePlacementsByIDs(_ context.Context, ids []str
 		out[id], _ = c.moveStubCluster.PlacementOf(id)
 	}
 	c.reads++
-	n, hook := c.reads, c.afterRead
+	n, hook, fail := c.reads, c.afterRead, c.failReadsFrom > 0 && c.reads >= c.failReadsFrom
 	c.mu.Unlock()
 	if hook != nil {
 		hook(n)
+	}
+	if fail {
+		return nil, errors.New("leader: no answer (fake)")
 	}
 	return out, nil
 }
