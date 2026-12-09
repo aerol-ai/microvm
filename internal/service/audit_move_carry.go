@@ -58,7 +58,10 @@ var (
 	// travel and the target's chain holds them, but a verifier cannot tie
 	// them to this node once it is gone.
 	auditMoveHandoffUnpinnedTotal = expvar.NewInt("aerolvm_audit_move_handoff_unpinned_total")
-	auditMoveRecordsCarriedTotal  = expvar.NewInt("aerolvm_audit_move_records_carried_total")
+	// auditMoveHandoffUnnotedTotal counts pinned handoffs whose witness kept
+	// no note of their target (controlplane.WitnessReceipt.HandoffNoted).
+	auditMoveHandoffUnnotedTotal = expvar.NewInt("aerolvm_audit_move_handoff_unnoted_total")
+	auditMoveRecordsCarriedTotal = expvar.NewInt("aerolvm_audit_move_records_carried_total")
 	// auditMoveRecordsLeftTotal counts records of carried kinds the backstop
 	// (auditlog.MaxCarriedRecords, MaxCarriedBytes) left on the source.
 	auditMoveRecordsLeftTotal   = expvar.NewInt("aerolvm_audit_move_records_left_total")
@@ -167,18 +170,32 @@ func (s *Service) handOffAudit(ctx context.Context, sb *models.Sandbox, incarnat
 		Caller:        s.auditCaller(controlplane.ContextWithSystemCaller(context.Background(), auditSubsystemMove)),
 	}
 	ensureSecretAuditEventID(&ev)
-	linked, pinned, shipErr, err := s.appendPinnedSecretAuditRecord(ctx, ev)
+	// The note lets a verifier fail a target that does not keep what it
+	// got (pkg/auditlog ExpectedImport): where the records went, how many,
+	// and the sandbox by a keyed hash, never its id.
+	note := &controlplane.AuditHandoffNote{Target: target, Records: len(carried), Sandbox: auditlog.HandoffSandboxKey(sb.ID, incarnationID)}
+	pin, err := s.appendPinnedSecretAuditRecord(ctx, ev, note)
+	linked := pin.linked
 	if err != nil {
 		return moveAudit{}, fmt.Errorf("write the handoff: %w", err)
 	}
 	auditMoveHandoffsTotal.Add(1)
 	auditMoveRecordsCarriedTotal.Add(int64(len(carried)))
 	auditMoveRecordsLeftTotal.Add(int64(left))
-	if !pinned && shipErr != nil {
+	switch {
+	case !pin.pinned && pin.shipErr != nil:
 		auditMoveHandoffUnpinnedTotal.Add(1)
 		if s.logger != nil {
 			s.logger.Warn("cluster: a moving sandbox's audit handoff was not pinned in the witness; the move goes on, and a verifier cannot tie the carried records to this node once it is gone",
-				"sandbox_id", sb.ID, "target", target, "handoff", linked.EventID, "err", shipErr)
+				"sandbox_id", sb.ID, "target", target, "handoff", linked.EventID, "err", pin.shipErr)
+		}
+	case pin.pinned && !pin.noted:
+		// Pinned, but the witness kept no note of where the records went:
+		// a verifier can still prove them, but not that the target kept them.
+		auditMoveHandoffUnnotedTotal.Add(1)
+		if s.logger != nil {
+			s.logger.Warn("cluster: a moving sandbox's audit handoff is pinned, but its witness kept no note of the target; a verifier cannot check that the target keeps the records",
+				"sandbox_id", sb.ID, "target", target, "handoff", linked.EventID)
 		}
 	}
 	if left > 0 && s.logger != nil {

@@ -34,6 +34,8 @@ type recordingWitness struct {
 	mu      sync.Mutex
 	shipped []controlplane.AuditHead
 	shipErr error
+	// noNotes: the witness keeps a head's handoff note nowhere.
+	noNotes bool
 }
 
 func (w *recordingWitness) WitnessHeads(_ context.Context, heads []controlplane.AuditHead) (controlplane.WitnessReceipt, error) {
@@ -43,7 +45,8 @@ func (w *recordingWitness) WitnessHeads(_ context.Context, heads []controlplane.
 		return controlplane.WitnessReceipt{}, w.shipErr
 	}
 	w.shipped = append(w.shipped, heads...)
-	return controlplane.WitnessReceipt{ReceiptID: fmt.Sprintf("v%d", len(w.shipped)), RecordedAt: time.Now().UTC()}, nil
+	return controlplane.WitnessReceipt{ReceiptID: fmt.Sprintf("v%d", len(w.shipped)), RecordedAt: time.Now().UTC(),
+		HandoffNoted: heads[0].Handoff != nil && !w.noNotes}, nil
 }
 
 func (w *recordingWitness) LastWitnessedHead(context.Context, string) (string, bool, error) {
@@ -428,9 +431,10 @@ func TestPinnedHandoffShipsInChainOrder(t *testing.T) {
 	var pinned []string
 	for i := range 40 {
 		ev := auditRec(fmt.Sprintf("handoff-%d", i), "sb-kms", "inc-1", auditlog.KindAuditHandoff)
-		linked, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, ev)
-		if err != nil || !ok || shipErr != nil {
-			t.Fatalf("pin %d: ok=%v ship=%v err=%v", i, ok, shipErr, err)
+		pin, err := svc.appendPinnedSecretAuditRecord(ctx, ev, nil)
+		linked := pin.linked
+		if err != nil || !pin.pinned || pin.shipErr != nil {
+			t.Fatalf("pin %d: %+v err=%v", i, pin, err)
 		}
 		heads := w.heads()
 		if heads[len(heads)-1] != linked.EventHash {
@@ -472,22 +476,22 @@ func TestPinnedHandoffWithoutAWorkingWitness(t *testing.T) {
 	t.Run("no witness", func(t *testing.T) {
 		svc := &Service{}
 		withAuditLog(t, svc, false, nil)
-		linked, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff))
-		if err != nil || ok || shipErr != nil || linked.EventHash == "" {
-			t.Fatalf("ok=%v ship=%v err=%v", ok, shipErr, err)
+		pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff), nil)
+		if err != nil || pin.pinned || pin.shipErr != nil || pin.linked.EventHash == "" {
+			t.Fatalf("%+v err=%v", pin, err)
 		}
 	})
 	t.Run("boot gate pending", func(t *testing.T) {
 		svc := &Service{}
 		withAuditLog(t, svc, false, nil)
 		svc.SetWitness(&recordingWitness{})
-		_, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff))
-		if err != nil || ok || !errors.Is(shipErr, errSecretAuditWitnessBootPending) {
-			t.Fatalf("ok=%v ship=%v err=%v", ok, shipErr, err)
+		pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff), nil)
+		if err != nil || pin.pinned || !errors.Is(pin.shipErr, errSecretAuditWitnessBootPending) {
+			t.Fatalf("%+v err=%v", pin, err)
 		}
 	})
 	t.Run("no audit log", func(t *testing.T) {
-		if _, _, _, err := (&Service{}).appendPinnedSecretAuditRecord(ctx, SecretAuditEvent{}); err == nil {
+		if _, err := (&Service{}).appendPinnedSecretAuditRecord(ctx, SecretAuditEvent{}, nil); err == nil {
 			t.Fatal("a node with no audit log wrote a handoff")
 		}
 	})
@@ -1275,7 +1279,7 @@ func TestHandoffPinUnderAHangingWitness(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff))
+			_, ok, shipErr, err := pinRecord(ctx, svc, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff))
 			if err != nil || ok || shipErr == nil {
 				t.Errorf("pin %d: ok=%v ship=%v err=%v", i, ok, shipErr, err)
 			}
@@ -1293,7 +1297,7 @@ func TestHandoffPinUnderAHangingWitness(t *testing.T) {
 	}
 	start = time.Now()
 	calls := hang.calls.Load()
-	_, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h-next", "sb", "inc", auditlog.KindAuditHandoff))
+	_, ok, shipErr, err := pinRecord(ctx, svc, auditRec("h-next", "sb", "inc", auditlog.KindAuditHandoff))
 	if err != nil || ok || !errors.Is(shipErr, errMoveAuditPinSkipped) || hang.calls.Load() != calls || time.Since(start) > time.Second {
 		t.Fatalf("a pin after a failed one: ok=%v ship=%v err=%v calls +%d after %s", ok, shipErr, err, hang.calls.Load()-calls, time.Since(start))
 	}
@@ -1313,7 +1317,7 @@ func TestHandoffPinUnderAHangingWitness(t *testing.T) {
 	if err := svc.shipSecretAuditHead(ctx); err != nil {
 		t.Fatal(err)
 	}
-	linked, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h-after", "sb", "inc", auditlog.KindAuditHandoff))
+	linked, ok, shipErr, err := pinRecord(ctx, svc, auditRec("h-after", "sb", "inc", auditlog.KindAuditHandoff))
 	if err != nil || !ok || shipErr != nil || !slices.Contains(w.heads(), linked.EventHash) {
 		t.Fatalf("a pin once the witness works again: ok=%v ship=%v err=%v", ok, shipErr, err)
 	}
@@ -1331,14 +1335,14 @@ func TestHandoffPinDoesNotWaitOutAShipInFlight(t *testing.T) {
 	t.Cleanup(func() { moveAuditPinLockWait = wait })
 	svc.auditWitnessShipMu.Lock()
 	start := time.Now()
-	linked, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h-busy", "sb", "inc", auditlog.KindAuditHandoff))
+	linked, ok, shipErr, err := pinRecord(ctx, svc, auditRec("h-busy", "sb", "inc", auditlog.KindAuditHandoff))
 	took := time.Since(start)
 	if err != nil || ok || !errors.Is(shipErr, errMoveAuditPinBusy) || took < moveAuditPinLockWait || took > moveAuditPinLockWait+time.Second {
 		t.Fatalf("a pin behind a held lock: ok=%v ship=%v err=%v after %s", ok, shipErr, err, took)
 	}
 	stopped, cancel := context.WithCancel(ctx)
 	time.AfterFunc(50*time.Millisecond, cancel)
-	if _, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(stopped, auditRec("h-stopped", "sb", "inc", auditlog.KindAuditHandoff)); err != nil || ok || !errors.Is(shipErr, context.Canceled) {
+	if _, ok, shipErr, err := pinRecord(stopped, svc, auditRec("h-stopped", "sb", "inc", auditlog.KindAuditHandoff)); err != nil || ok || !errors.Is(shipErr, context.Canceled) {
 		t.Fatalf("a pin whose move stopped: ok=%v ship=%v err=%v", ok, shipErr, err)
 	}
 	svc.auditWitnessShipMu.Unlock()
@@ -1504,6 +1508,41 @@ func TestVerifyCatchesATargetThatRewritesItsFrame(t *testing.T) {
 	}
 }
 
+// The pinned head carries a note of where the records went: the target,
+// how many, and the sandbox by a keyed hash, never its id. A witness that
+// keeps no note leaves the head pinned, counted and logged.
+func TestHandoffPinCarriesItsNote(t *testing.T) {
+	for _, noNotes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noNotes=%v", noNotes), func(t *testing.T) {
+			ctx := context.Background()
+			w := &recordingWitness{noNotes: noNotes}
+			src, dst, _, _, _, done := kmsAuditPair(t, false, w)
+			defer done()
+			var logs bytes.Buffer
+			src.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			emitAudit(t, src, auditRec("att-1", "sb-kms", "inc-1", KindGuestAttestation))
+			before := auditMoveHandoffUnnotedTotal.Value()
+			if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
+				t.Fatalf("release = %q", got)
+			}
+			if err := dst.ImportMove(ctx, "sb-kms", "worker-a", nil); err != nil {
+				t.Fatal(err)
+			}
+			w.mu.Lock()
+			last := w.shipped[len(w.shipped)-1]
+			w.mu.Unlock()
+			n := last.Handoff
+			if n == nil || n.Target != "worker-b" || n.Records != 1 || n.Sandbox != auditlog.HandoffSandboxKey("sb-kms", "inc-1") || strings.Contains(n.Sandbox, "sb-kms") {
+				t.Fatalf("note = %+v", n)
+			}
+			if got := auditMoveHandoffUnnotedTotal.Value() - before; got != map[bool]int64{false: 0, true: 1}[noNotes] ||
+				noNotes != strings.Contains(logs.String(), "kept no note") {
+				t.Fatalf("unnoted count +%d, logs:\n%s", got, logs.String())
+			}
+		})
+	}
+}
+
 // A pin whose write fails returns the write's error, and ships nothing.
 func TestHandoffPinWriteFails(t *testing.T) {
 	svc := &Service{}
@@ -1512,7 +1551,7 @@ func TestHandoffPinWriteFails(t *testing.T) {
 	sink.chainMu.Lock()
 	sink.writePoison = errors.New("disk gone")
 	sink.chainMu.Unlock()
-	if _, ok, _, err := svc.appendPinnedSecretAuditRecord(context.Background(), auditRec("h", "sb", "inc", auditlog.KindAuditHandoff)); err == nil || ok || len(w.heads()) != 0 {
+	if _, ok, _, err := pinRecord(context.Background(), svc, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff)); err == nil || ok || len(w.heads()) != 0 {
 		t.Fatalf("a failed write: ok=%v err=%v heads %v", ok, err, w.heads())
 	}
 	// The same with no witness to pin to.
@@ -1521,7 +1560,7 @@ func TestHandoffPinWriteFails(t *testing.T) {
 	bareSink.chainMu.Lock()
 	bareSink.writePoison = errors.New("disk gone")
 	bareSink.chainMu.Unlock()
-	if _, ok, _, err := bare.appendPinnedSecretAuditRecord(context.Background(), auditRec("h", "sb", "inc", auditlog.KindAuditHandoff)); err == nil || ok {
+	if _, ok, _, err := pinRecord(context.Background(), bare, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff)); err == nil || ok {
 		t.Fatalf("a failed unpinned write: ok=%v err=%v", ok, err)
 	}
 }
@@ -1609,7 +1648,7 @@ func TestHandoffPinBurstOnASlowHealthyWitness(t *testing.T) {
 				wg.Add(1)
 				go func(i int) {
 					defer wg.Done()
-					if _, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff)); ok {
+					if _, ok, shipErr, err := pinRecord(ctx, svc, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff)); ok {
 						pinned.Add(1)
 					} else {
 						t.Errorf("pin %d: ship=%v err=%v", i, shipErr, err)
@@ -1666,4 +1705,11 @@ func TestAuditCarriedFromRereadsANewGeneration(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].NodeID != "node-z" {
 		t.Fatalf("after the rewrite = %+v, %v; want node-z only", got, err)
 	}
+}
+
+// pinRecord is appendPinnedSecretAuditRecord with no note, in the shape
+// the pin tests read.
+func pinRecord(ctx context.Context, svc *Service, ev SecretAuditEvent) (SecretAuditEvent, bool, error, error) {
+	pin, err := svc.appendPinnedSecretAuditRecord(ctx, ev, nil)
+	return pin.linked, pin.pinned, pin.shipErr, err
 }
