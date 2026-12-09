@@ -682,6 +682,12 @@ Flags:
   --witness URL     the witness bucket and prefix (SB_AUDIT_WITNESS_S3_*)
   --since T         window start: an RFC3339 time, a duration (720h) or days
                     (30d). Required; keep exports at least this long
+  --retention D     the nodes' audit log retention (SB_SECRET_AUDIT_RETENTION_DAYS;
+                    default 30d). A carried record cut to a stub must be
+                    older than this, or than the retention its old node
+                    pinned on the move, whichever is longer; a move the new
+                    node holds only as stubs counts as kept only if its pin
+                    is that old
   --export URL      the S3 audit export (SB_AUDIT_EXPORT_S3_*)
   --export-dir D    batches saved from a webhook or bus receiver, laid out as
                     D/node=<id>/YYYY/MM/DD/<batch>.jsonl
@@ -719,7 +725,7 @@ too, without it only the links. Exit codes are audit verify's.
   --limit N         print at most N matches (default 1000, 0 = all); the
                     walk and the verdict always cover the whole window
   --witness URL     also check the witnessed heads, as audit verify does
-  --node, --local, --export, --export-dir, --since, --max-lag,
+  --node, --local, --export, --export-dir, --since, --retention, --max-lag,
   --fetch-concurrency, --region, --endpoint, --path-style, --json
                     as for audit verify
 
