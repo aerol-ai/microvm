@@ -374,6 +374,14 @@ func TestWarmClaimFailureHoldsAVMThatDoesNotStop(t *testing.T) {
 			if got := released(); len(got) != 0 {
 				t.Fatalf("warm rows released %v while their VM may still run", got)
 			}
+			// No release of any kind, by sandbox either (WarmPool.Release
+			// would take every row of the ID).
+			pool.mu.Lock()
+			byAny := slices.Clone(pool.releaseCalls)
+			pool.mu.Unlock()
+			if len(byAny) != 0 {
+				t.Fatalf("warm pool releases %v while the VM may still run", byAny)
+			}
 			if got := rules.effective(guestIP); !strings.HasPrefix(got, "blocked ") || !strings.Contains(got, "10.1.0.0/16") {
 				t.Fatalf("the held VM's address holds %q, want it blocked with its allow list still on", got)
 			}

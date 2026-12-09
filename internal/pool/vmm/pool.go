@@ -218,14 +218,21 @@ func (p *Pool) DepthFor(templateID string) int {
 // now is injected so tests can pin allocated_at. Pass time.Now() in
 // production callers.
 func (p *Pool) Acquire(ctx context.Context, templateID, sandboxID string, now time.Time) (*Slot, error) {
-	raw, err := p.st.AllocateFirecrackerVMMSlot(ctx, templateID, sandboxID, now)
+	slot, _, err := p.acquire(ctx, templateID, sandboxID, now)
+	return slot, err
+}
+
+// acquire is Acquire, and says whether this call claimed the slot (claimed)
+// or returned the one the sandbox already owned.
+func (p *Pool) acquire(ctx context.Context, templateID, sandboxID string, now time.Time) (*Slot, bool, error) {
+	raw, claimed, err := p.st.ClaimFirecrackerVMMSlot(ctx, templateID, sandboxID, now)
 	if err != nil {
 		if errors.Is(err, store.ErrNoFreeFirecrackerVMMSlot) {
-			return nil, ErrNoLoadedSlot
+			return nil, false, ErrNoLoadedSlot
 		}
-		return nil, fmt.Errorf("vmm pool acquire: %w", err)
+		return nil, false, fmt.Errorf("vmm pool acquire: %w", err)
 	}
-	return slotFromStore(raw), nil
+	return slotFromStore(raw), claimed, nil
 }
 
 // AcquireWithHandle is Acquire plus the in-memory SpawnedHandle the
@@ -253,7 +260,7 @@ func (p *Pool) Acquire(ctx context.Context, templateID, sandboxID string, now ti
 // ErrNoLoadedSlot.
 func (p *Pool) AcquireWithHandle(ctx context.Context, templateID, sandboxID string, now time.Time) (*Slot, SpawnedHandle, error) {
 	start := time.Now()
-	slot, err := p.Acquire(ctx, templateID, sandboxID, now)
+	slot, claimed, err := p.acquire(ctx, templateID, sandboxID, now)
 	if err != nil {
 		if errors.Is(err, ErrNoLoadedSlot) {
 			recordAcquireOutcome(acquireOutcomeMiss, time.Since(start))
@@ -269,14 +276,24 @@ func (p *Pool) AcquireWithHandle(ctx context.Context, templateID, sandboxID stri
 		handlesInMemory.Add(-1)
 	}
 	p.handlesMu.Unlock()
+	if !ok && !claimed {
+		// The sandbox already owned this row, from an earlier claim
+		// whose handle went with it: a VM still in use, or one held
+		// because it did not stop (the runtime's held VMs). Not this
+		// call's to give back, and releasing it would let the refill
+		// start one more VM while that one still uses its memory. A
+		// miss: the caller falls back as on an empty pool.
+		recordAcquireOutcome(acquireOutcomeMiss, time.Since(start))
+		return nil, nil, ErrNoLoadedSlot
+	}
 	if !ok {
 		// Row says 'loaded' but the handle is gone — orphan from a
-		// previous daemon. Release the slot so the row doesn't stay
-		// 'allocated' against a sandbox that won't actually own a
-		// VMM. Best-effort: the row is now in an inconsistent state
-		// vs. the caller's expectations, but ErrNoLoadedSlot is the
-		// right signal to fall back to cold spawn.
-		if relErr := p.Release(ctx, sandboxID, now); relErr != nil {
+		// previous daemon. Release the slot this call claimed (that row
+		// only) so it doesn't stay 'allocated' against a sandbox that
+		// won't actually own a VMM. Best-effort: the row is now in an
+		// inconsistent state vs. the caller's expectations, but
+		// ErrNoLoadedSlot is the right signal to fall back to cold spawn.
+		if relErr := p.ReleaseSlot(ctx, slot.ID, sandboxID, now); relErr != nil {
 			p.logger.Warn("vmm pool: orphan release failed",
 				"slot_id", slot.ID, "sandbox_id", sandboxID, "error", relErr)
 		}
