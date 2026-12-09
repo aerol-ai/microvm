@@ -293,8 +293,8 @@ func TestBlockedAndCaps(t *testing.T) {
 	buf := make([]byte, 16)
 	_ = second.SetReadDeadline(time.Now().Add(2 * time.Second))
 	n, _ := second.Read(buf)
-	if n < 7 || buf[0] != 0x15 || buf[6] != 0x31 {
-		t.Fatalf("over-cap must get access_denied immediately, got %x", buf[:n])
+	if n < 7 || buf[0] != 0x15 || buf[6] != 0x50 {
+		t.Fatalf("over-cap must get internal_error immediately (a cap, not a refusal), got %x", buf[:n])
 	}
 	_ = second.Close()
 	if d := r.last(); d.Reason != ReasonConnCap {

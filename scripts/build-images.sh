@@ -9,7 +9,8 @@
 #
 # --dist holds the release build's files, named as release.yml names them:
 # sandboxd_linux_<arch>, toolboxd_linux_<arch>, aerolvm-supervisor_linux_<arch>,
-# caddy_linux_<arch> and aerolvm-operator_linux_<arch>, for each platform. Third-party pins and base images
+# caddy_linux_<arch>, aerolvm-operator_linux_<arch> and aerolvm-netprobe_linux_<arch>
+# (the probe `aerolvm k8s verify --sealed-probe` runs), for each platform. Third-party pins and base images
 # come from packaging/images/versions.env. The aerolvm image also takes
 # aerolvm-rootd_linux_<arch>, the root helper, with its .manifest and .sig
 # when the release signed it (sign-rootd); an unsigned helper ships alone,
@@ -29,7 +30,7 @@
 # (single mode needs no aerolvm-edge, so `make k8s-dev` skips the Caddy build).
 set -euo pipefail
 
-dist="" version="" registry="ghcr.io/aerol-ai" platforms="" push=0 meta="" images="aerolvm,aerolvm-runtime,aerolvm-edge,aerolvm-operator"
+dist="" version="" registry="ghcr.io/aerol-ai" platforms="" push=0 meta="" images="aerolvm,aerolvm-runtime,aerolvm-edge,aerolvm-operator,aerolvm-netprobe"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dist) dist="$2"; shift 2 ;;
@@ -64,6 +65,7 @@ for platform in ${platforms//,/ }; do
   bins="sandboxd toolboxd aerolvm-supervisor"
   [[ ",$images," == *,aerolvm-edge,* ]] && bins="$bins caddy"
   [[ ",$images," == *,aerolvm-operator,* ]] && bins="$bins aerolvm-operator"
+  [[ ",$images," == *,aerolvm-netprobe,* ]] && bins="$bins aerolvm-netprobe"
   for bin in $bins; do
     src="$dist/${bin}_linux_${arch}"
     [[ -f "$src" ]] || { echo "build-images: missing $src" >&2; exit 1; }
@@ -116,7 +118,7 @@ done < <(cat "$root/packaging/images/versions.env"; grep -E '^NITRO_KERNEL_(CONF
   grep -E '^NITRO_GUEST_EIF_SHA256_X86_64=' "$root/packaging/guest-initrd/nitro.env")
 
 for image in ${images//,/ }; do
-  case "$image" in aerolvm|aerolvm-runtime|aerolvm-edge|aerolvm-operator) ;; *) echo "build-images: unknown image $image" >&2; exit 2 ;; esac
+  case "$image" in aerolvm|aerolvm-runtime|aerolvm-edge|aerolvm-operator|aerolvm-netprobe) ;; *) echo "build-images: unknown image $image" >&2; exit 2 ;; esac
   file="$root/packaging/images/${image#aerolvm-}.Dockerfile"
   [[ "$image" == aerolvm ]] && file="$root/packaging/images/aerolvm.Dockerfile"
   out=(--load)
