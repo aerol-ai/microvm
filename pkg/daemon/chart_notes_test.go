@@ -129,6 +129,10 @@ func TestChartNotesWarnWhenConfidentialWorkersKeepAuditRecordsAlone(t *testing.T
 			if tc.warn && !strings.Contains(notes, "set\naudit.export.backend to s3 or webhook.") {
 				t.Fatalf("the warning does not say how to keep the records:\n%s", notes)
 			}
+			if tc.warn && (!strings.Contains(notes, "A move carries a sandbox's\nattestation, token and secret records to its new worker") ||
+				!strings.Contains(notes, "such as egress and API calls")) {
+				t.Fatalf("the warning does not say what a move carries and what still needs an export:\n%s", notes)
+			}
 		})
 	}
 }

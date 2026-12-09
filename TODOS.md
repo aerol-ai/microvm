@@ -229,6 +229,34 @@ a cluster. Fix: page the list across owners the way the sandbox list does
 (`internal/clusterlist`), or list from the Raft artifact catalogue, then drop
 the skip.
 
+## A failover recreate or a gVisor move can bring back a port unexposed during its replay (cluster)
+
+- **What:** an unexpose that lands while a failover recreate, or a gVisor
+  move's rebuild, replays the sandbox's ports can come back. Both replay
+  from one read of the placement (`replayClusterExposedPorts`; the gVisor
+  rebuild through `RecreateSandboxReport` with `MoveRecreate.Ports`), so a
+  port removed after that read is exposed again, and recorded again in the
+  placement.
+- **Why:** a moved Firecracker sandbox's replay closed this window: it
+  looks each port up again under the port's lock and exposes it in the same
+  locked step (`replayExposedPorts` with a `portRecord`), and
+  `UnexposePort` removes the placement's record under that lock. The two
+  paths here were left out on purpose. The same lookup costs one leader
+  read per exposed port on every failover recreate and every gVisor move,
+  and a failover is when the leader is busiest; a read that fails would
+  fail the recreate the owner watcher then retries.
+- **Window:** from the replay's read to that port's expose: the replay's own
+  milliseconds, per port. The user sees a 204, then the port back.
+- **Fix ideas:** pass the same `portRecord` lookup from the recreate paths,
+  reading the local FSM (`PlacementOf`) instead of the leader when the
+  node's FSM is known to be current, so a failover pays no leader read; or
+  batch the lookups into one read under all the ports' locks, taken in port
+  order.
+- **Where to start:** `replayClusterExposedPorts` and `replayExposedPorts`
+  in `internal/service/service.go`; `replayMovedPorts` in
+  `internal/service/snapshot_move.go` (the pattern); `startCheckpointMoved`
+  in the same file.
+
 ## Destroy events WARN about an already-deleted placement (cluster)
 
 - **What:** stop `handle docker event failed … cluster: unknown sandbox
@@ -591,6 +619,47 @@ the skip.
   host. Integration UC-204 (`single-node-fc`) covers the hostname path.
 - **Start:** any FC bench host, or `make integration-single-fc` with UC-204.
   Operator-run (metal).
+
+## The FUSE test can leave a test process that never exits (tests, WASM, CI)
+
+- **What:** `TestFuseFileFromWorkerHoldsNoSandboxdThread`
+  (`pkg/wasm/worker/fence_r4_e2e_linux_test.go`, with `stalledFuse`) makes
+  the test process its own FUSE server, which never answers FLUSH. From
+  the reaper's close of the FUSE file until `abort()`, one thread waits on
+  that FLUSH. The kernel sends FLUSH as a forced request and waits for its
+  answer uninterruptibly. If the process has to die in that window (any
+  panic, the `-timeout` alarm, an OOM kill), the waiting thread keeps the
+  process's open files, so the `/dev/fuse` descriptor is never closed and
+  the FLUSH is never ended. The process stays in D state for good, and
+  SIGKILL does not end it. Proven on a 5.10 kernel: after the alarm's
+  panic and a SIGKILL the process was still in D state in
+  `request_wait_answer`. Only writing 1 to its connection's
+  `/sys/fs/fuse/connections/<n>/abort` freed it.
+- **Why:** go test's own timeout and kill can't end such a process, so the
+  root CI step "Confined WASM worker as root (advisory)" would hang until a
+  timeout from outside ends it. One run of that step hung for over 40
+  minutes (`go-tests (rest)` in run 48297217204, on #1718). Its log was not
+  available when this was written, so it is not known that this was the
+  cause, or what would have made the process die in a window that normally
+  lasts milliseconds. The step now has `timeout-minutes: 5` and
+  `-timeout 2m`, which bound the hang. They do not remove it.
+- **Fix sketch:** make the connection end when the test process dies. Run
+  the stalled server in a helper process (the test binary started again
+  in a helper mode) that holds `/dev/fuse` and dies with the test
+  (`Pdeathsig`, set from a goroutine locked to a thread that never waits
+  on the mount). Its descriptor then closes and aborts the connection. Or
+  have that helper write the connection's fusectl `abort` file when it gets
+  its parent-death signal.
+- **Start:** reproduce as root in a privileged Linux box. In a test, mount
+  with `stalledFuse`, close a file on the mount from a goroutine, wait for
+  the FLUSH count, then sleep past `-test.timeout`. The process stays in D
+  state (`/proc/<pid>/stat`). Mount fusectl, find the connection by the
+  mount's minor device number in `/proc/<pid>/mountinfo`, and write 1 to
+  its `abort` file to free it. Abort only that connection: a host can have
+  others (Docker Desktop does). Then read the next hung log of that step:
+  with `-timeout 2m` it names the running test.
+- **Effort:** human S / CC S. **Priority:** P3 (advisory CI step; the step
+  timeout bounds it).
 
 ## Shard the WASM resident net-host mutex (performance, P3)
 
@@ -1256,27 +1325,43 @@ the skip.
 
 ---
 
-## A moved confidential sandbox's attestation records stay on its old worker (confidential, audit)
+## A sandbox that never moves loses its audit records with its node (audit)
 
-- **What:** each worker keeps its own audit records, and a move carries
-  none. So a confidential sandbox's `guest_attestation` and release
-  records from before a move stay on the old worker. Once that worker is
-  deleted from the cluster, the sandbox's audit read lists it under
-  `coverage.removed` with a hint (#1677), and its records can be read only
-  from the audit export (`aerolvm audit search --export`). With no
-  off-node export they are gone with the worker; the chart's install notes
-  warn about that (#1677).
-- **Why:** a customer who must prove what ran with their secrets needs
-  every attestation record. Today that proof depends on the operator
-  having set up an off-node export.
-- **Fix ideas:** copy a moved sandbox's records to the target as part of
-  the move, signed and in their original order; or keep attestation
-  records in a central store as well.
-- **Where to start:** `ListSecretAudit` in
-  `internal/service/secret_audit_query.go`; the disk move in
-  `internal/service/snapshot_move.go`; `aerolvm.auditExportNotes` in
-  `charts/aerolvm/templates/_helpers.tpl`.
-- **Effort:** human M / CC M. **Priority:** P2.
+- **What:** a move now carries a sandbox's evidence records (attestation,
+  token release, secret opens; `IsCarriedKind` in
+  `pkg/auditlog/handoff.go`) to its next worker. A sandbox that does not
+  move keeps them only on its node. That covers a sandbox a decommission
+  stops and orphans at its deadline (a confidential one without KMS, or
+  any that cannot move), and a sandbox deleted before its node goes, whose
+  post-delete history the read still serves until retention. When the
+  cluster deletes that node and no audit export shipped its records, they
+  are gone.
+- **Why:** the same proof gap the move closed: a tenant who must show what
+  ran with its secrets depends on the operator having an off-node export.
+- **Fix ideas:** at a decommission, hand those sandboxes' records to a
+  keeper node with the same `audit_handoff` / `audit_import` frame a move
+  uses (`handOffAudit`, `importMoveAudit` in
+  `internal/service/audit_move_carry.go`), and add the keeper to the
+  sandbox's `AuditNodeIDs` or post-delete `AuditACL`.
+- **Effort:** human M / CC M. **Priority:** P3.
+
+---
+
+## Recreate moves and dead-owner failover carry no audit records (audit)
+
+- **What:** only a snapshot move (`ExportMove` / `ImportMove` in
+  `internal/service/snapshot_move.go`) carries a sandbox's evidence
+  records. A recreate move (`failover.policy=recreate`) has no bundle, so
+  the source's records stay behind. A failover after a dead owner has no
+  live source to hand anything off. Both leave the old node in the read's
+  `coverage.removed` once it is deleted.
+- **Why:** confidential sandboxes never take either path (a recreate would
+  give them an empty disk), so this only touches sandboxes that are not
+  confidential and turned `SB_MOVE_CARRIES_AUDIT_RECORDS` on.
+- **Fix ideas:** for a recreate move, have the target pull a records-only
+  bundle from the source before the swap (the source is still alive then);
+  for a dead owner there is nothing to pull, and only an audit export helps.
+- **Effort:** human S / CC S. **Priority:** P3.
 
 ---
 
@@ -1300,7 +1385,11 @@ the skip.
      orphan sweep have no row to bring one. Worse, when
      `AdoptRunningVMs` cannot kill such a VM ("leftover VM not killed"),
      a later create under the same ID gets the same slot back, because
-     `Allocate` is idempotent per ID: two VMs on one address.
+     `Allocate` is idempotent per ID: two VMs on one address. In privilege
+     mode split, a VM's jail or empty group the root helper could not
+     remove after a confirmed kill is also left (the helper logs "host
+     stopped, but its jail was not removed" and still lists it in
+     `ListHosts`), and nothing sweeps it.
 - **Why:** follow-ups left out of the held-VM fix on purpose: its brief kept
   the warm path unchanged, and 2 needs a new boot step. Found by reading
   the code, not seen live.
@@ -1309,7 +1398,14 @@ the skip.
   slot on `context.WithoutCancel(ctx)`. 2: at boot, after
   `AdoptRunningVMs`, free TAP slots whose owner has no sandbox row and no
   adopted VM; keep (and hold, blocked) any slot whose VM it could not kill,
-  so no create under that ID gets it.
+  so no create under that ID gets it. Before it frees a slot, the sweep
+  must clear the rules on its address, the block-all above all: a held
+  VM's hold block (and a parked VM's park block) lives in nftables and
+  outlives sandboxd, so a slot freed with it gives the next sandbox an
+  address with no network (as `SweepNitroParked` does with
+  `clearParkedAddress`). In split mode, also stop the helper hosts
+  `ListHosts` reports that no VM record or sandbox owns, which removes
+  their leftover jails and groups.
 - **Where to start:** `tryAcquireWarm` in
   `internal/runtime/firecracker/warmacquire.go`; `SnapshotTemplate` in
   `internal/runtime/firecracker/snapshot.go`; `AdoptRunningVMs` in

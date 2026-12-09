@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
@@ -140,9 +141,18 @@ var (
 	nitroParkedHeldTries      = 12
 	nitroParkedHeldBackoff    = 5 * time.Second
 	nitroParkedHeldMaxBackoff = time.Minute
+	// heldLateBackoff spaces the tries at a sandbox's held VM once it has
+	// had nitroParkedHeldTries (it has no last try): a VM still there after
+	// nine minutes is rarely gone a minute later, and each failed try is a
+	// root helper call and its log lines (about 100 a second fleet-wide at
+	// 2,000 nodes with 3 such VMs each, at one a minute).
+	heldLateBackoff = 5 * time.Minute
 	// nitroLeftoverKillWait bounds one try to end a parked VM an earlier
 	// sandboxd left (leftoverParkedKill).
 	nitroLeftoverKillWait = nitroParkedShutdown
+	// heldTryWaiting runs as a try is about to wait for a held VM's turn;
+	// tests set it to know a second try is there.
+	heldTryWaiting = func(*heldVM) {}
 )
 
 // nitroParkedClaimPing bounds the claim's first ping. A parked agent
@@ -430,6 +440,10 @@ type heldVM struct {
 	sandbox   bool
 	source    string
 	releasing func(ip string)
+	// blocked is the address the hold block shuts (holdSandboxVM), ""
+	// when none: no one lifts a block there while h is held
+	// (heldAddressError).
+	blocked string
 	// tries counts the failed retries; nextTry is the earliest time for
 	// the next. Both change under the set's lock.
 	tries   int
@@ -462,6 +476,11 @@ type nitroHeldSet struct {
 	mu       sync.Mutex
 	m        map[string]*heldVM
 	retrying bool
+	// blocked counts the held VMs whose address is shut (heldVM.blocked),
+	// so a lift on a node with none held costs one atomic load
+	// (heldAddressError): a gateway-mode create, warm ones included, ends
+	// with one. It changes under mu, with the field.
+	blocked atomic.Int64
 }
 
 // slotHome is the owner a held VM's TAP slot stays with: the parked owner
@@ -1096,6 +1115,9 @@ func (d *Driver) hold(h *heldVM) bool {
 	}
 	h.turn = make(chan struct{}, 1)
 	h.gauge().Add(1)
+	if h.blocked != "" {
+		d.held.blocked.Add(1)
+	}
 	d.held.m[h.id] = h
 	return free
 }
@@ -1160,7 +1182,8 @@ func (d *Driver) heldIDError(id string) error {
 // A parked VM gets nitroParkedHeldTries tries; after the last it is logged
 // once and left for the next sandboxd start, whose sweep finds its slot by
 // prefix. A sandbox's own VM has no last try (due): no sweep would ever
-// free its slot. now is the pool's clock. The driver's retrier runs it too
+// free its slot. Past that many tries it waits heldLateBackoff between
+// them. now is the pool's clock. The driver's retrier runs it too
 // (startHeldRetrier). Each VM is tried in its own turn, so a slow kill
 // holds up no try at another VM.
 func (d *Driver) retryHeld(ctx context.Context, now time.Time) {
@@ -1173,6 +1196,7 @@ func (d *Driver) retryHeld(ctx context.Context, now time.Time) {
 	}
 	d.held.mu.Unlock()
 	for _, h := range held {
+		heldTryWaiting(h)
 		if h.take(ctx) != nil {
 			return
 		}
@@ -1202,12 +1226,16 @@ func (d *Driver) retryHeldInTurn(ctx context.Context, h *heldVM, now time.Time) 
 	d.held.mu.Lock()
 	h.tries++
 	tries := h.tries
-	h.nextTry = now.Add(min(nitroParkedHeldBackoff<<min(tries-1, 10), nitroParkedHeldMaxBackoff))
+	wait := min(nitroParkedHeldBackoff<<min(tries-1, 10), nitroParkedHeldMaxBackoff)
+	if h.sandbox && tries >= nitroParkedHeldTries {
+		wait = heldLateBackoff
+	}
+	h.nextTry = now.Add(wait)
 	d.held.mu.Unlock()
 	switch {
 	case tries != nitroParkedHeldTries:
 	case h.sandbox:
-		d.logger.Error(h.logPrefix()+"a held VM has still not stopped; sandboxd keeps trying, once a minute, and its TAP slot, its address and the rules on it stay out of use until then",
+		d.logger.Error(h.logPrefix()+"a held VM has still not stopped; sandboxd keeps trying, every 5 minutes from now, and its TAP slot, its address and the rules on it stay out of use until then",
 			"vm", h.id, "guest_ip", h.guestIP(), "tries", tries, "still_running", h.kill != nil)
 	default:
 		d.logger.Error(h.logPrefix()+"giving up on a held VM; its TAP slot stays out of the pool (and its address blocked) until sandboxd restarts",
@@ -1219,6 +1247,7 @@ func (d *Driver) retryHeldInTurn(ctx context.Context, h *heldVM, now time.Time) 
 func (d *Driver) forgetHeld(h *heldVM) {
 	d.held.mu.Lock()
 	delete(d.held.m, h.id)
+	d.unblockHeld(h)
 	d.held.mu.Unlock()
 	h.gauge().Add(-1)
 	d.logger.Info(h.logPrefix()+"a held VM is gone and its TAP slot is back in the pool", "vm", h.id)
@@ -1232,6 +1261,12 @@ func (d *Driver) retryHeldVM(ctx context.Context, h *heldVM) bool {
 			return false
 		}
 		h.kill = nil
+		// Down: a lift on its address opens nothing that runs any more, so
+		// it is no longer refused (heldAddressError), even while a retry
+		// still has to clear the address and free its slot.
+		d.held.mu.Lock()
+		d.unblockHeld(h)
+		d.held.mu.Unlock()
 		removeVMMGroup(h.id)
 		// A sandbox's TAP device goes with its slot, as in Destroy
 		// (freeSandboxSlot, below).

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -48,14 +49,24 @@ func (r *portsMoverRuntime) lastPush() []int {
 	return r.pushes[len(r.pushes)-1]
 }
 
-// portsCluster is the move stub that records what the target writes to
-// the leader's placement's ports. Its placement's ports stay the stub's
-// (ports), which a test changes as a user's expose or unexpose would.
+// portsCluster is the move stub as the leader would answer: AddExposedPort
+// and RemoveExposedPort change the placement's ports (ports), as the FSM
+// does, and are recorded. A test may still set ports directly, as a user's
+// expose or unexpose elsewhere would. afterRead, if set, runs after each
+// placement read, with its count, outside the stub's lock.
 type portsCluster struct {
 	*moveStubCluster
-	mu      sync.Mutex
-	added   map[int]cluster.ExposedPortRoute
-	removed []int
+	mu        sync.Mutex
+	added     map[int]cluster.ExposedPortRoute
+	removed   []int
+	removeErr error
+	reads     int
+	afterRead func(n int)
+	// failReadsFrom, when set, fails every read from that count on (a
+	// leader that stopped answering).
+	failReadsFrom int
+	// onRemove, if set, sees each RemoveExposedPort, the failed ones too.
+	onRemove func(port int)
 }
 
 func (c *portsCluster) AddExposedPort(_ context.Context, _ string, port int, route cluster.ExposedPortRoute) error {
@@ -65,14 +76,61 @@ func (c *portsCluster) AddExposedPort(_ context.Context, _ string, port int, rou
 		c.added = map[int]cluster.ExposedPortRoute{}
 	}
 	c.added[port] = route
+	next := maps.Clone(c.ports)
+	if next == nil {
+		next = map[int]cluster.ExposedPortRoute{}
+	}
+	next[port] = route
+	c.ports = next
 	return nil
 }
 
 func (c *portsCluster) RemoveExposedPort(_ context.Context, _ string, port int) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.onRemove != nil {
+		c.onRemove(port)
+	}
+	if c.removeErr != nil {
+		return c.removeErr
+	}
 	c.removed = append(c.removed, port)
+	next := maps.Clone(c.ports)
+	delete(next, port)
+	c.ports = next
 	return nil
+}
+
+func (c *portsCluster) PlacementOf(id string) (cluster.Placement, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.moveStubCluster.PlacementOf(id)
+}
+
+func (c *portsCluster) AuthoritativePlacementsByIDs(_ context.Context, ids []string) (map[string]cluster.Placement, error) {
+	c.mu.Lock()
+	out := make(map[string]cluster.Placement, len(ids))
+	for _, id := range ids {
+		out[id], _ = c.moveStubCluster.PlacementOf(id)
+	}
+	c.reads++
+	n, hook, fail := c.reads, c.afterRead, c.failReadsFrom > 0 && c.reads >= c.failReadsFrom
+	c.mu.Unlock()
+	if hook != nil {
+		hook(n)
+	}
+	if fail {
+		return nil, errors.New("leader: no answer (fake)")
+	}
+	return out, nil
+}
+
+// recorded reports whether the placement has port now.
+func (c *portsCluster) recorded(port int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.ports[port]
+	return ok
 }
 
 // movedFirecracker moves a public Firecracker sandbox with ports exposed
@@ -239,12 +297,11 @@ func TestSnapshotMoveUnexposeDuringTheStartStaysGone(t *testing.T) {
 		3000: {Protocol: models.ExposedPortProtocolHTTP},
 	})
 	rt.onStart = func() {
-		// What the v1 unexpose does: the local unexpose, then the leader's
-		// placement (replicateRemoveExposedPort).
+		// The v1 unexpose: UnexposePort removes the port from the leader's
+		// placement itself, under the port's lock.
 		if err := dst.UnexposePort(ctx, "sb-vm", 8080); err != nil {
 			t.Errorf("unexpose: %v", err)
 		}
-		dstC.ports = map[int]cluster.ExposedPortRoute{3000: {Protocol: models.ExposedPortProtocolHTTP}}
 	}
 	if err := dst.StartMoved(ctx, "sb-vm", "", nil); err != nil {
 		t.Fatalf("start after the swap: %v", err)
