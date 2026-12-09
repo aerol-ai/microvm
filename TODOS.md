@@ -1200,6 +1200,33 @@ the skip.
 
 ---
 
+## An emergency "replace the next key" call (cloud identity)
+
+- **What:** the next signing key is sealed and stored with the active
+  key (`cloudidentity.KeyRecord.NotBeforeUnixNano`, `internal/store`
+  `identity_keys`, or the Raft FSM). If the stored keys leak, the next key
+  leaked too, and the first rotation makes that leaked key the one that
+  signs. Today the fix is two rotations one lead time apart
+  (`sandbox-cloud-identity.mdx`, "Rotating the signing key"), so a key
+  made after the leak signs only after a lead time (15 minutes by
+  default, up to 24 hours), and the leaked keys stay in the JWKS until two
+  hours after the second rotation.
+- **Why it waits:** no buyer has asked, and a leaked key keeps verifying
+  for its two hours in the JWKS whatever the rotation does: the cloud's
+  trust is the faster off switch ("Turning access off").
+- **Fix ideas:** an operator call (for example
+  `POST /v1/identity/keys/rotate` with `replace_next: true`) that drops the
+  next key and publishes a new one in the same write, so the next rotation
+  after one lead time makes a key from after the leak sign. Optionally a
+  `retire_now` that also takes the leaked keys out of the JWKS at once, for
+  operators who accept that tokens they signed stop working.
+- **Where to start:** `rotateIdentityKey` and `KeySet.WithPending` in
+  `internal/service/identity.go` and `internal/cloudidentity/keys.go`; the
+  route in `pkg/api/v1/identity.go`.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
 ## A node cut off from the servers serves an old JWKS for up to 30 minutes (cloud identity, cluster)
 
 - **What:** a node keeps the key set it read last for up to 30 minutes
