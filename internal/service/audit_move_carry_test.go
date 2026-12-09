@@ -604,6 +604,12 @@ func TestTargetRefusesCarriedRecordsThatDoNotMatch(t *testing.T) {
 			}
 		})
 	}
+	// An operator-owned sandbox (no tenant) takes no record that names one.
+	tenanted := edit(func(a *moveAudit) { a.Records[1].OwnerRef = "team:other" })
+	relinkedHandoff(&tenanted, auditlog.Handoff{Target: "worker-b", Records: 2, Digest: auditlog.CarryDigest(auditlog.CarriedHashes(tenanted.Records))}.Ref())
+	if err := dst.importMoveAudit("sb-kms", "inc-1", "", "worker-a", tenanted); err == nil || !strings.Contains(err.Error(), "another tenant") {
+		t.Fatalf("an operator-owned sandbox took a tenant's record: %v", err)
+	}
 	// Nothing at all: a bundle from a sandbox that carries nothing.
 	if err := dst.importMoveAudit("sb-kms", "inc-1", "team:payments", "worker-a", moveAudit{}); err != nil {
 		t.Fatalf("an empty section: %v", err)
@@ -828,43 +834,60 @@ type fakeCarriedFetcher struct {
 	fakeAuditFetcher
 	carried map[string][]cluster.AuditCarriedSource
 	err     error
+	asked   atomic.Int32
 }
 
 func (f *fakeCarriedFetcher) FetchSandboxAuditCarriedFromPeer(_ context.Context, nodeID, _, _ string) ([]cluster.AuditCarriedSource, error) {
+	f.asked.Add(1)
 	return f.carried[nodeID], f.err
 }
 
 // The rule reads the holder's answer over the network too, and a peer that
 // cannot say, or a carry that left records behind, keeps the node removed.
 func TestRemovedRuleAsksTheHolder(t *testing.T) {
+	members := func(oldAlive bool) []cluster.Member {
+		out := []cluster.Member{{NodeID: "node-self", Alive: true}, {NodeID: "node-new", InternalURL: "https://new", Alive: true}}
+		if oldAlive {
+			out = append(out, cluster.Member{NodeID: "node-old", InternalURL: "https://old", Alive: true})
+		}
+		return out
+	}
 	for _, tc := range []struct {
 		name        string
 		carried     []cluster.AuditCarriedSource
 		err         error
 		kind        string
 		wantRemoved []string
+		notRemoved  bool
 	}{
 		{name: "the holder carried it in full", carried: []cluster.AuditCarriedSource{{NodeID: "node-old", Complete: true}}, kind: KindGuestAttestation},
 		{name: "a read of every kind", carried: []cluster.AuditCarriedSource{{NodeID: "node-old", Complete: true}}, wantRemoved: []string{"node-old"}},
 		{name: "an egress read", carried: []cluster.AuditCarriedSource{{NodeID: "node-old", Complete: true}}, kind: secretAuditKindEgress, wantRemoved: []string{"node-old"}},
 		{name: "the carry left records behind", carried: []cluster.AuditCarriedSource{{NodeID: "node-old"}}, kind: KindGuestAttestation, wantRemoved: []string{"node-old"}},
 		{name: "the peer cannot say", err: errors.New("old peer"), kind: KindGuestAttestation, wantRemoved: []string{"node-old"}},
+		// No node is gone: a plain read asks no one what was carried.
+		{name: "a plain read", kind: KindGuestAttestation, notRemoved: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			denied := map[string]bool{"node-old": true}
+			if tc.notRemoved {
+				denied = nil
+			}
+			fetcher := &fakeCarriedFetcher{
+				fakeAuditFetcher: fakeAuditFetcher{pages: map[string]cluster.AuditPeerPage{"node-new": {}, "node-old": {}}},
+				carried:          map[string][]cluster.AuditCarriedSource{"node-new": tc.carried},
+				err:              tc.err,
+			}
 			s := &Service{
 				cluster: &deniedMembersCluster{
 					stubMembersCluster: &stubMembersCluster{
 						Noop:      cluster.NewNoop("node-self", "http://self", ""),
-						members:   []cluster.Member{{NodeID: "node-self", Alive: true}, {NodeID: "node-new", InternalURL: "https://new", Alive: true}},
+						members:   members(tc.notRemoved),
 						placement: cluster.Placement{SandboxID: "sb-moved", OwnerNodeID: "node-new", AuditNodeIDs: []string{"node-old", "node-new"}},
 					},
-					denied: map[string]bool{"node-old": true},
+					denied: denied,
 				},
-				testAuditFetcher: &fakeCarriedFetcher{
-					fakeAuditFetcher: fakeAuditFetcher{pages: map[string]cluster.AuditPeerPage{"node-new": {}}},
-					carried:          map[string][]cluster.AuditCarriedSource{"node-new": tc.carried},
-					err:              tc.err,
-				},
+				testAuditFetcher: fetcher,
 			}
 			t.Cleanup(s.CloseSecretAuditSink)
 			page, err := s.ListSecretAudit(context.Background(), "sb-moved", SecretAuditQuery{Limit: 10, Kind: tc.kind})
@@ -879,6 +902,9 @@ func TestRemovedRuleAsksTheHolder(t *testing.T) {
 			}
 			if len(tc.carried) > 0 && !tc.carried[0].Complete && !strings.Contains(page.Coverage.Hint, "it did from node-old") {
 				t.Fatalf("hint %q does not say the carry left records behind", page.Coverage.Hint)
+			}
+			if asked := fetcher.asked.Load(); (asked == 0) != tc.notRemoved {
+				t.Fatalf("carried asked %d times, with removed %v", asked, page.Coverage.Removed)
 			}
 		})
 	}
@@ -1108,7 +1134,7 @@ func TestCollectCarriedAuditRefusesATamperedLog(t *testing.T) {
 				t.Fatalf("collect = %v, %v", ids(got), err)
 			}
 			// A lifetime the records do not have: nothing, though the index
-			// hands over the other lifetime'"'"'s lists.
+			// hands over the other lifetime's lists.
 			if got, _, _, err := svc.collectCarriedAudit(ctx, "sb-1", ""); err != nil || len(got) != 0 {
 				t.Fatalf("another lifetime = %v, %v", ids(got), err)
 			}
@@ -1121,8 +1147,8 @@ func TestCollectCarriedAuditRefusesATamperedLog(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// The last record, same length: the file'"'"'s first line, which names
-			// its generation, and the index'"'"'s offsets stay as they were.
+			// The last record, same length: the file's first line, which names
+			// its generation, and the index's offsets stay as they were.
 			at := bytes.LastIndex(raw, []byte(`"reason":"ok"`))
 			tampered := append(append(append([]byte(nil), raw[:at]...), []byte(`"reason":"no"`)...), raw[at+len(`"reason":"ok"`):]...)
 			if err := os.WriteFile(sink.path, tampered, 0o600); err != nil {
@@ -1131,7 +1157,7 @@ func TestCollectCarriedAuditRefusesATamperedLog(t *testing.T) {
 			if _, _, _, err := svc.collectCarriedAudit(ctx, "sb-1", "inc-1"); err == nil || !strings.Contains(err.Error(), "integrity") {
 				t.Fatalf("a tampered record = %v", err)
 			}
-			// The move'"'"'s export stops on it too, rather than carry it.
+			// The move's export stops on it too, rather than carry it.
 			if _, err := svc.handOffAudit(ctx, &models.Sandbox{ID: "sb-1"}, "inc-1", "node-b"); err == nil {
 				t.Fatal("a handoff over a tampered record passed")
 			}
@@ -1208,5 +1234,310 @@ func TestAuditCarriedFromEdges(t *testing.T) {
 	// The stub placement's lifetime is inc-1.
 	if got, err := dst.AuditCarriedFrom(ctx, "sb-kms", ""); err != nil || len(got) != 1 {
 		t.Fatalf("no lifetime named = %+v, %v", got, err)
+	}
+}
+
+// hangingWitness never answers: every call waits for its context.
+type hangingWitness struct{ calls atomic.Int32 }
+
+func (h *hangingWitness) WitnessHeads(ctx context.Context, _ []controlplane.AuditHead) (controlplane.WitnessReceipt, error) {
+	h.calls.Add(1)
+	<-ctx.Done()
+	return controlplane.WitnessReceipt{}, ctx.Err()
+}
+
+func (h *hangingWitness) LastWitnessedHead(ctx context.Context, _ string) (string, bool, error) {
+	h.calls.Add(1)
+	<-ctx.Done()
+	return "", false, ctx.Err()
+}
+
+// The reviewer's probe: a witness that hangs used to hold each handoff pin
+// for the regular ship's 10 s read and 10 s write, one move after another.
+// Now eight moves side by side take one pin budget in all; once a pin has
+// timed out the next ones skip the witness at once; a regular ship that
+// works turns pins back on. Every handoff is written either way.
+func TestHandoffPinUnderAHangingWitness(t *testing.T) {
+	ctx := context.Background()
+	svc := &Service{}
+	sink := withAuditLog(t, svc, false, nil)
+	var logs bytes.Buffer
+	svc.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	hang := &hangingWitness{}
+	svc.SetWitness(hang)
+	// Open the boot gate without waking the ship loop, whose first ship
+	// would hang on its own and hold the lock.
+	svc.witnessBootPending.Store(false)
+	failures := secretAuditWitnessFailures.Value()
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff))
+			if err != nil || ok || shipErr == nil {
+				t.Errorf("pin %d: ok=%v ship=%v err=%v", i, ok, shipErr, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if took := time.Since(start); took > moveAuditPinBudget+time.Second {
+		t.Fatalf("eight handoffs side by side took %s; the budget is %s", took, moveAuditPinBudget)
+	}
+	if !svc.witnessShipFailing.Load() || secretAuditWitnessFailures.Value() == failures || hang.calls.Load() == 0 {
+		t.Fatalf("a pin that ran out of budget was not counted as a witness failure (failing %v, calls %d)", svc.witnessShipFailing.Load(), hang.calls.Load())
+	}
+	if !strings.Contains(logs.String(), "did not answer within a handoff pin") {
+		t.Fatalf("no warning for the pin that ran out of budget:\n%s", logs.String())
+	}
+	start = time.Now()
+	calls := hang.calls.Load()
+	_, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h-next", "sb", "inc", auditlog.KindAuditHandoff))
+	if err != nil || ok || !errors.Is(shipErr, errMoveAuditPinSkipped) || hang.calls.Load() != calls || time.Since(start) > time.Second {
+		t.Fatalf("a pin after a failed one: ok=%v ship=%v err=%v calls +%d after %s", ok, shipErr, err, hang.calls.Load()-calls, time.Since(start))
+	}
+	written := 0
+	for _, ev := range readAuditChain(t, sink) {
+		if ev.Kind == auditlog.KindAuditHandoff {
+			written++
+		}
+	}
+	if written != 9 {
+		t.Fatalf("%d of 9 handoffs written", written)
+	}
+
+	w := &recordingWitness{}
+	svc.SetWitness(w)
+	svc.witnessBootPending.Store(false)
+	if err := svc.shipSecretAuditHead(ctx); err != nil {
+		t.Fatal(err)
+	}
+	linked, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h-after", "sb", "inc", auditlog.KindAuditHandoff))
+	if err != nil || !ok || shipErr != nil || !slices.Contains(w.heads(), linked.EventHash) {
+		t.Fatalf("a pin once the witness works again: ok=%v ship=%v err=%v", ok, shipErr, err)
+	}
+}
+
+// A ship in flight that holds the lock past the budget does not hold the
+// move: the handoff is written unpinned. A move that stops while it waits
+// gets its own error back.
+func TestHandoffPinDoesNotWaitOutAShipInFlight(t *testing.T) {
+	ctx := context.Background()
+	svc := &Service{}
+	sink := withAuditLog(t, svc, false, &recordingWitness{})
+	svc.auditWitnessShipMu.Lock()
+	start := time.Now()
+	linked, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h-busy", "sb", "inc", auditlog.KindAuditHandoff))
+	took := time.Since(start)
+	if err != nil || ok || !errors.Is(shipErr, errMoveAuditPinBusy) || took < moveAuditPinBudget || took > moveAuditPinBudget+time.Second {
+		t.Fatalf("a pin behind a held lock: ok=%v ship=%v err=%v after %s", ok, shipErr, err, took)
+	}
+	stopped, cancel := context.WithCancel(ctx)
+	time.AfterFunc(50*time.Millisecond, cancel)
+	if _, ok, shipErr, err := svc.appendPinnedSecretAuditRecord(stopped, auditRec("h-stopped", "sb", "inc", auditlog.KindAuditHandoff)); err != nil || ok || !errors.Is(shipErr, context.Canceled) {
+		t.Fatalf("a pin whose move stopped: ok=%v ship=%v err=%v", ok, shipErr, err)
+	}
+	svc.auditWitnessShipMu.Unlock()
+	if svc.witnessShipFailing.Load() {
+		t.Fatal("a busy lock was counted as a witness failure")
+	}
+	ids := map[string]bool{}
+	for _, ev := range readAuditChain(t, sink) {
+		ids[ev.EventID] = true
+	}
+	if !ids[linked.EventID] || !ids["h-stopped"] {
+		t.Fatal("an unpinned handoff was not written")
+	}
+}
+
+// The reviewer found the carried ask read every one of the sandbox's
+// record lines on every ask, and the audit read asks every node on every
+// page while a node is gone. Now an ask starts where the last one stopped
+// in the same file generation: an old line changed in place is not read
+// again (the proof that it was skipped), new lines are, and a rewrite by
+// retention (a new generation) reads the file again.
+func TestAuditCarriedFromReadsOnlyWhatIsNew(t *testing.T) {
+	for _, index := range []bool{true, false} {
+		t.Run(fmt.Sprintf("index=%v", index), func(t *testing.T) {
+			ctx := context.Background()
+			st, err := storepkg.Open(filepath.Join(t.TempDir(), "index.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			svc := &Service{store: st}
+			sink := withAuditLog(t, svc, index, nil)
+			importFrom := func(source string) []SecretAuditEvent {
+				handoff := auditRec("handoff-"+source, "sb-1", "inc-1", auditlog.KindAuditHandoff)
+				handoff.Ref = auditlog.Handoff{Target: "worker-a", Digest: auditlog.CarryDigest(nil)}.Ref()
+				header := auditRec("import-"+source, "sb-1", "inc-1", auditlog.KindAuditImport)
+				header.Ref = auditlog.ImportHeader{Source: source, HandoffID: handoff.EventID, Prev: auditlog.GenesisPrevHash, Hash: strings.Repeat("c", 64)}.Ref()
+				return []SecretAuditEvent{header, handoff}
+			}
+			ask := func(want ...string) {
+				t.Helper()
+				if index {
+					waitAuditIndexCaughtUp(t, svc, sink)
+				}
+				got, err := svc.AuditCarriedFrom(ctx, "sb-1", "inc-1")
+				var nodes []string
+				for _, c := range got {
+					nodes = append(nodes, c.NodeID)
+				}
+				if err != nil || !slices.Equal(nodes, want) {
+					t.Fatalf("carried from %v (%v), want %v", nodes, err, want)
+				}
+			}
+			emitAudit(t, svc, auditRec("first", "sb-1", "inc-1", KindGuestAttestation))
+			emitAudit(t, svc, importFrom("node-x")...)
+			ask("node-x")
+			if m := svc.carriedFromMemo("sb-1", "inc-1"); m.mark.through == 0 || len(m.imports) != 1 {
+				t.Fatalf("memo = %+v", m)
+			}
+			raw, err := os.ReadFile(sink.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(sink.path, bytes.Replace(raw, []byte("source=node-x"), []byte("source=node-q"), 1), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			emitAudit(t, svc, importFrom("node-z")...)
+			ask("node-x", "node-z")
+			// Put the line back: retention checks the chain before it rewrites.
+			if raw, err = os.ReadFile(sink.path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(sink.path, bytes.Replace(raw, []byte("source=node-q"), []byte("source=node-x"), 1), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := sink.Prune(time.Now().Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			ask()
+		})
+	}
+}
+
+// The reviewer's probe, end to end: the source pins an honest handoff, and
+// a target writes a frame of its own choosing in its place. With the
+// source's witness, the offline verifier passes only the honest frame.
+func TestVerifyCatchesATargetThatRewritesItsFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		tamper func(hdr, handoff *SecretAuditEvent, recs []SecretAuditEvent) []SecretAuditEvent
+		want   string
+	}{
+		{"honest", func(h, ho *SecretAuditEvent, r []SecretAuditEvent) []SecretAuditEvent {
+			return append([]SecretAuditEvent{*h, *ho}, r...)
+		}, ""},
+		{"one record changed", func(h, ho *SecretAuditEvent, r []SecretAuditEvent) []SecretAuditEvent {
+			r[0].Reason = "forged"
+			return append([]SecretAuditEvent{*h, *ho}, r...)
+		}, "is not the one"},
+		{"one record dropped", func(h, ho *SecretAuditEvent, r []SecretAuditEvent) []SecretAuditEvent {
+			return append([]SecretAuditEvent{*h, *ho}, r[1:]...)
+		}, "is not the one"},
+		{"one record dropped behind a fresh stub", func(h, ho *SecretAuditEvent, r []SecretAuditEvent) []SecretAuditEvent {
+			stub := auditlog.RedactForRetention(r[0])
+			stub.Time = time.Now().UTC()
+			stub.PrevHash, stub.EventHash = "", ""
+			r[0] = stub
+			return append([]SecretAuditEvent{*h, *ho}, r...)
+		}, "but the handoff listed"},
+		{"the handoff stubbed, every record forged", func(h, ho *SecretAuditEvent, r []SecretAuditEvent) []SecretAuditEvent {
+			stub := auditlog.RedactForRetention(*ho)
+			stub.PrevHash, stub.EventHash = "", ""
+			for i := range r {
+				r[i].Ref = "forged"
+			}
+			return append([]SecretAuditEvent{*h, stub}, r...)
+		}, "was cut to a stub"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			w := &recordingWitness{}
+			src, dst, _, dstSink, _, done := kmsAuditPair(t, false, w)
+			defer done()
+			emitAudit(t, src,
+				auditRec("att-1", "sb-kms", "inc-1", KindGuestAttestation),
+				auditRec("release-1", "sb-kms", "inc-1", KindIdentityTokenIssued),
+				auditRec("open-1", "sb-kms", "inc-1", secretAuditKindSecretOpen))
+			sb, err := src.store.Get(ctx, "sb-kms")
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := src.handOffAudit(ctx, sb, "inc-1", "worker-b")
+			if err != nil || a.Handoff == nil {
+				t.Fatalf("handoff: %+v %v", a, err)
+			}
+			_, hashes, err := auditlog.CheckCarry(*a.Handoff, a.Records)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hdr := auditlog.ImportHeader{Source: "worker-a", HandoffID: a.Handoff.EventID, Prev: a.Handoff.PrevHash, Hash: a.Handoff.EventHash,
+				Records: len(a.Records), Hashes: hashes}
+			header := SecretAuditEvent{Time: time.Now().UTC(), Actor: "worker-b", NodeID: "worker-b", SandboxID: "sb-kms", IncarnationID: "inc-1",
+				Result: secretAuditResultSuccess, Reason: auditlog.ReasonMove, Kind: auditlog.KindAuditImport, Ref: hdr.Ref(),
+				Caller: dst.auditCaller(controlplane.ContextWithSystemCaller(context.Background(), auditSubsystemMove))}
+			ensureSecretAuditEventID(&header)
+			handoff := *a.Handoff
+			if _, err := dstSink.EmitDurableBatch(tc.tamper(&header, &handoff, slices.Clone(a.Records))); err != nil {
+				t.Fatal(err)
+			}
+			// The target runs the sandbox afterwards.
+			emitAudit(t, dst, auditRec("b-boot", "sb-kms", "inc-1", KindGuestAttestation))
+			rep := verifyAuditCopy(t, "worker-b", dstSink, witnessesPins{"worker-a": w})
+			if tc.want == "" {
+				if rep.Result != auditlog.ResultPass || len(rep.Imports) != 1 || !rep.Imports[0].Pinned {
+					t.Fatalf("the honest frame: %s %+v %q", rep.Result, rep.Imports, rep.Problems)
+				}
+				return
+			}
+			if rep.Result != auditlog.ResultFail || !strings.Contains(strings.Join(rep.Problems, "\n"), tc.want) {
+				t.Fatalf("%s: %s %q, want a FAIL that says %q", tc.name, rep.Result, rep.Problems, tc.want)
+			}
+		})
+	}
+}
+
+// A pin whose write fails returns the write's error, and ships nothing.
+func TestHandoffPinWriteFails(t *testing.T) {
+	svc := &Service{}
+	w := &recordingWitness{}
+	sink := withAuditLog(t, svc, false, w)
+	sink.chainMu.Lock()
+	sink.writePoison = errors.New("disk gone")
+	sink.chainMu.Unlock()
+	if _, ok, _, err := svc.appendPinnedSecretAuditRecord(context.Background(), auditRec("h", "sb", "inc", auditlog.KindAuditHandoff)); err == nil || ok || len(w.heads()) != 0 {
+		t.Fatalf("a failed write: ok=%v err=%v heads %v", ok, err, w.heads())
+	}
+	// The same with no witness to pin to.
+	bare := &Service{}
+	bareSink := withAuditLog(t, bare, false, nil)
+	bareSink.chainMu.Lock()
+	bareSink.writePoison = errors.New("disk gone")
+	bareSink.chainMu.Unlock()
+	if _, ok, _, err := bare.appendPinnedSecretAuditRecord(context.Background(), auditRec("h", "sb", "inc", auditlog.KindAuditHandoff)); err == nil || ok {
+		t.Fatalf("a failed unpinned write: ok=%v err=%v", ok, err)
+	}
+}
+
+// The carried-ask memory keeps at most maxCarriedFromMemos lifetimes.
+func TestCarriedFromMemoIsBounded(t *testing.T) {
+	svc := &Service{}
+	for i := range maxCarriedFromMemos + 10 {
+		svc.rememberCarriedFrom(fmt.Sprintf("sb-%d", i), "inc", carriedFromState{mark: auditWalkMark{generation: "g", through: int64(i)}})
+	}
+	if n := len(svc.carriedFrom); n != maxCarriedFromMemos {
+		t.Fatalf("%d lifetimes remembered", n)
+	}
+	last := fmt.Sprintf("sb-%d", maxCarriedFromMemos+9)
+	if m := svc.carriedFromMemo(last, "inc"); m.mark.through != int64(maxCarriedFromMemos+9) {
+		t.Fatalf("the newest lifetime was dropped: %+v", m)
+	}
+	svc.rememberCarriedFrom(last, "inc", carriedFromState{mark: auditWalkMark{generation: "g", through: 1}})
+	if n := len(svc.carriedFrom); n != maxCarriedFromMemos {
+		t.Fatalf("an update made room it did not need: %d", n)
 	}
 }

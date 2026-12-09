@@ -243,10 +243,18 @@ type Service struct {
 	// (storage_obligations.go).
 	storageObligationReport storageObligationReporterState
 	witnessBootPending      atomic.Bool
-	witnessValidatedOnce    sync.Once
-	witnessValidated        chan struct{}
-	auditIngestMu           sync.Mutex
-	auditIngest             *auditIngestServer
+	// witnessShipFailing is set while the last ship to the witness failed
+	// (markWitnessShip): a move's handoff pin skips the witness then, rather
+	// than wait out its budget on one that does not answer.
+	witnessShipFailing atomic.Bool
+	// carriedFrom remembers what AuditCarriedFrom read, per sandbox
+	// lifetime (audit_move_carry.go).
+	carriedFromMu        sync.Mutex
+	carriedFrom          map[string]carriedFromState
+	witnessValidatedOnce sync.Once
+	witnessValidated     chan struct{}
+	auditIngestMu        sync.Mutex
+	auditIngest          *auditIngestServer
 	// auditIngestKey caches the resolved capability signing key (see
 	// auditIngestSigningKey); guarded by auditIngestMu.
 	auditIngestKey string

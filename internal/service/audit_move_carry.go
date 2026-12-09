@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -230,19 +231,42 @@ func (s *Service) collectCarriedAudit(ctx context.Context, sandboxID, incarnatio
 // The index serves when it is ready and describes the file; the tail it has
 // not reached yet, or the whole file without it, is scanned.
 func (s *Service) walkSandboxAudit(ctx context.Context, sandboxID, incarnationID string, raw func([]byte) bool, fn func(SecretAuditEvent, int64), gap func()) error {
+	_, _, err := s.walkSandboxAuditFrom(ctx, sandboxID, incarnationID, auditWalkMark{}, false, raw, fn, gap)
+	return err
+}
+
+// auditWalkMark is where a walk of the local log stopped: the file
+// generation it read, and the size it read through.
+type auditWalkMark struct {
+	generation string
+	through    int64
+}
+
+// walkSandboxAuditFrom is walkSandboxAudit from a mark an earlier walk
+// returned: when the file is still that generation, only what was appended
+// after it is read (resumed is true); otherwise the whole file is.
+// otherOnly reads only lines the index classes as IndexKindOther, for a
+// caller after records the index has no class of their own for
+// (audit_import, audit_handoff): secret_open lines are then skipped unread.
+func (s *Service) walkSandboxAuditFrom(ctx context.Context, sandboxID, incarnationID string, from auditWalkMark, otherOnly bool,
+	raw func([]byte) bool, fn func(SecretAuditEvent, int64), gap func()) (mark auditWalkMark, resumed bool, err error) {
 	path := s.secretAuditPath()
 	if path == "" {
-		return nil
+		return auditWalkMark{}, false, nil
 	}
 	for attempt := 0; ; attempt++ {
 		f, snap, err := s.openSecretAuditSnapshot(path)
 		if err != nil {
 			if os.IsNotExist(err) {
-				return nil
+				return auditWalkMark{}, false, nil
 			}
-			return err
+			return auditWalkMark{}, false, err
 		}
-		got, retry, err := s.walkSandboxAuditIndexed(ctx, f, snap, sandboxID, incarnationID, raw, attempt)
+		start := int64(0)
+		if from.generation != "" && from.generation == snap.generation && from.through <= snap.size {
+			start = from.through
+		}
+		got, retry, err := s.walkSandboxAuditIndexed(ctx, f, snap, sandboxID, incarnationID, raw, attempt, start, otherOnly)
 		if retry {
 			_ = f.Close()
 			continue
@@ -258,10 +282,10 @@ func (s *Service) walkSandboxAudit(ctx context.Context, sandboxID, incarnationID
 					gap()
 				}
 			}
-			err = walkSandboxAuditScan(ctx, f, got.from, snap.size, sandboxID, incarnationID, got.seen, raw, fn, gap)
+			err = walkSandboxAuditScan(ctx, f, max(got.from, start), snap.size, sandboxID, incarnationID, got.seen, raw, fn, gap)
 		}
 		_ = f.Close()
-		return err
+		return auditWalkMark{generation: snap.generation, through: snap.size}, start > 0, err
 	}
 }
 
@@ -282,7 +306,7 @@ type sandboxAuditVisit struct {
 
 // walkSandboxAuditIndexed reads what the index holds for the sandbox.
 func (s *Service) walkSandboxAuditIndexed(ctx context.Context, f *os.File, snap secretAuditSnapshot, sandboxID, incarnationID string,
-	raw func([]byte) bool, attempt int) (got indexedSandboxAudit, retry bool, err error) {
+	raw func([]byte) bool, attempt int, start int64, otherOnly bool) (got indexedSandboxAudit, retry bool, err error) {
 	idx := s.secretAuditIndex
 	if !idx.isReady() {
 		return indexedSandboxAudit{}, false, nil
@@ -332,7 +356,8 @@ func (s *Service) walkSandboxAuditIndexed(ctx context.Context, f *os.File, snap 
 				return indexedSandboxAudit{}, false, err
 			}
 		}
-		if e.Kind == auditlog.IndexKindEgress || e.Kind == auditlog.IndexKindGap || e.Kind == auditlog.IndexKindRetentionCheckpoint {
+		if e.Offset < start || e.Kind == auditlog.IndexKindEgress || e.Kind == auditlog.IndexKindGap || e.Kind == auditlog.IndexKindRetentionCheckpoint ||
+			(otherOnly && e.Kind != auditlog.IndexKindOther) {
 			continue
 		}
 		if e.Length <= 0 || e.Length > secretAuditMaxLineBytes {
@@ -363,7 +388,7 @@ func (s *Service) walkSandboxAuditIndexed(ctx context.Context, f *os.File, snap 
 	}
 	if got.seen {
 		for _, e := range gapEntries {
-			if e.TimeNano >= first && e.Offset < meta.IndexedThrough {
+			if e.TimeNano >= first && e.Offset >= start && e.Offset < meta.IndexedThrough {
 				got.gaps++
 			}
 		}
@@ -505,10 +530,12 @@ func (s *Service) importMoveAudit(id, incarnationID, ownerRef, source string, a 
 }
 
 // sameTenant: a record with no tenant (operator-owned, or written before
-// the sandbox's row) belongs to whoever owns the sandbox.
+// the sandbox's row) belongs to whoever owns the sandbox. A record that
+// names a tenant belongs to that tenant only, so an operator-owned sandbox
+// (no owner) takes none.
 func sameTenant(recordOwner, owner string) bool {
 	recordOwner, owner = strings.TrimSpace(recordOwner), strings.TrimSpace(owner)
-	return recordOwner == "" || owner == "" || recordOwner == owner
+	return recordOwner == "" || recordOwner == owner
 }
 
 // AuditCarriedFrom lists the nodes whose records of sandboxID's lifetime
@@ -531,18 +558,17 @@ func (s *Service) AuditCarriedFrom(ctx context.Context, sandboxID, incarnationID
 	if s.secretAuditChainBroken.Load() || (s.secretAuditIndex != nil && s.secretAuditIndex.broken.Load()) {
 		return nil, ErrSecretAuditChainBroken
 	}
+	memo := s.carriedFromMemo(sandboxID, incarnationID)
 	marker := []byte(`"kind":"audit_`)
-	type carry struct {
-		source, handoff string
-	}
-	var imports []carry
+	var imports []carriedImport
 	handoffs := map[string]auditlog.Handoff{}
-	err := s.walkSandboxAudit(ctx, sandboxID, incarnationID, func(line []byte) bool { return bytes.Contains(line, marker) },
+	mark, resumed, err := s.walkSandboxAuditFrom(ctx, sandboxID, incarnationID, memo.mark, true,
+		func(line []byte) bool { return bytes.Contains(line, marker) },
 		func(ev SecretAuditEvent, _ int64) {
 			switch ev.Kind {
 			case auditlog.KindAuditImport:
 				if hdr, err := auditlog.ParseImportHeader(ev.Ref); err == nil {
-					imports = append(imports, carry{source: hdr.Source, handoff: hdr.HandoffID})
+					imports = append(imports, carriedImport{source: hdr.Source, handoff: hdr.HandoffID})
 				}
 			case auditlog.KindAuditHandoff:
 				if h, err := auditlog.ParseHandoff(ev.Ref); err == nil {
@@ -553,6 +579,15 @@ func (s *Service) AuditCarriedFrom(ctx context.Context, sandboxID, incarnationID
 	if err != nil {
 		return nil, err
 	}
+	if resumed {
+		imports = append(slices.Clip(memo.imports), imports...)
+		for id, h := range memo.handoffs {
+			if _, ok := handoffs[id]; !ok {
+				handoffs[id] = h
+			}
+		}
+	}
+	s.rememberCarriedFrom(sandboxID, incarnationID, carriedFromState{mark: mark, imports: imports, handoffs: handoffs})
 	// The newest carry from a source speaks for it: a later move from the
 	// same node carries everything the earlier one did.
 	latest := map[string]bool{}
@@ -569,4 +604,45 @@ func (s *Service) AuditCarriedFrom(ctx context.Context, sandboxID, incarnationID
 		out = append(out, cluster.AuditCarriedSource{NodeID: src, Complete: latest[src]})
 	}
 	return out, nil
+}
+
+// carriedImport is one audit_import header AuditCarriedFrom read.
+type carriedImport struct {
+	source, handoff string
+}
+
+// carriedFromState is what AuditCarriedFrom read of one sandbox lifetime,
+// and where it stopped. The audit read asks it of every node, on every page
+// while a node it needs is gone, so a node reads each record once per file
+// generation: the next ask starts where the last one stopped.
+type carriedFromState struct {
+	mark     auditWalkMark
+	imports  []carriedImport
+	handoffs map[string]auditlog.Handoff
+}
+
+// maxCarriedFromMemos bounds the lifetimes remembered. Past it one is
+// dropped, and its next ask reads the file again.
+const maxCarriedFromMemos = 4096
+
+func (s *Service) carriedFromMemo(sandboxID, incarnationID string) carriedFromState {
+	s.carriedFromMu.Lock()
+	defer s.carriedFromMu.Unlock()
+	return s.carriedFrom[sandboxID+"\x00"+incarnationID]
+}
+
+func (s *Service) rememberCarriedFrom(sandboxID, incarnationID string, st carriedFromState) {
+	s.carriedFromMu.Lock()
+	defer s.carriedFromMu.Unlock()
+	key := sandboxID + "\x00" + incarnationID
+	if s.carriedFrom == nil {
+		s.carriedFrom = map[string]carriedFromState{}
+	}
+	if _, ok := s.carriedFrom[key]; !ok && len(s.carriedFrom) >= maxCarriedFromMemos {
+		for k := range s.carriedFrom {
+			delete(s.carriedFrom, k)
+			break
+		}
+	}
+	s.carriedFrom[key] = st
 }
