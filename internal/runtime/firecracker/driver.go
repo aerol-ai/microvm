@@ -1319,15 +1319,15 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 	// device is fully visible.
 	postCtx, cancel := context.WithTimeout(ctx, d.cfg.PostResumeTimeout)
 	postResumeStart := time.Now()
-	postErr := d.sendVsockOp(postCtx, vsockPath, handshakeCID, "post_resume", postResumeData(slot))
+	postErr := d.sendPostResume(postCtx, vsockPath, handshakeCID, postResumeData(slot), snapshotLoadPath && d.runsGuestCommand(req))
 	timing.RecordStage("fc_post_resume", time.Since(postResumeStart))
 	cancel()
 	if postErr != nil && snapshotLoadPath && d.runsGuestCommand(req) {
 		// A snapshot clone that runs the sandbox's command must have been
-		// reseeded first, or the program starts on the template's clock and
-		// RNG state, with no new clone generation: the create fails and the
-		// deferred cleanups end the VM. A cold boot, or a clone with no
-		// command, goes on as before.
+		// reseeded first (sent and acked: sendPostResume), or the program
+		// starts on the template's clock and RNG state, with no new clone
+		// generation: the create fails and the deferred cleanups end the
+		// VM. A cold boot, or a clone with no command, goes on as before.
 		return nil, fmt.Errorf("firecracker runtime: post_resume before the sandbox's command: %w", postErr)
 	}
 	if postErr != nil {

@@ -212,3 +212,17 @@ func (d *Driver) checkTemplateRoot(ctx context.Context, socketPath string, guest
 		return fmt.Errorf("firecracker runtime: ask the guest whether its root is the writable overlay (%d attempts): %w", attempt, err)
 	}
 }
+
+// sendPostResume sends post_resume to a resumed guest. A snapshot clone that
+// will run the create's command (requireAck) must be reseeded before the
+// program starts, so its ack is read and a missing, late or failed one is
+// an error. Every other create sends it best effort, as before. The host
+// waits for the ack line either way (sendVsockOp), so reading it costs
+// nothing. The agent acks once it has tried; a reseed or a clock set that
+// fails inside the guest is still acked (TODOS.md).
+func (d *Driver) sendPostResume(ctx context.Context, socketPath string, guestCID uint32, data any, requireAck bool) error {
+	if requireAck {
+		return d.sendVsockOpAck(ctx, socketPath, guestCID, "post_resume", data)
+	}
+	return d.sendVsockOp(ctx, socketPath, guestCID, "post_resume", data)
+}

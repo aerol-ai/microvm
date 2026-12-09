@@ -667,3 +667,34 @@ func TestPool_ReapReleased_DeleteError(t *testing.T) {
 		t.Fatal("expected error when delete fails after successful list")
 	}
 }
+
+// ReleaseSlot releases the one row it names, and only under its sandbox.
+func TestPool_ReleaseSlot(t *testing.T) {
+	ctx := context.Background()
+	p, st := newTestPool(t)
+	now := time.Now().UTC()
+	if err := p.RecordSpawning(ctx, "vmms-a", "tpl-a", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.RecordLoaded(ctx, "vmms-a", "/api", "/dir", 3, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Acquire(ctx, "tpl-a", "sb1", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ReleaseSlot(ctx, "vmms-a", "sb-other", now); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetFirecrackerVMMSlotByID(ctx, "vmms-a"); got == nil || got.Status != store.FirecrackerVMMSlotStatusAllocated {
+		t.Fatalf("after a release under another sandbox: %+v", got)
+	}
+	if err := p.ReleaseSlot(ctx, "vmms-a", "sb1", now); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetFirecrackerVMMSlotByID(ctx, "vmms-a"); got == nil || got.Status != store.FirecrackerVMMSlotStatusReleased {
+		t.Fatalf("after its release: %+v", got)
+	}
+	if err := p.ReleaseSlot(ctx, "", "sb1", now); err == nil {
+		t.Fatal("a release with no slot id succeeded")
+	}
+}

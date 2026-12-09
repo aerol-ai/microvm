@@ -387,6 +387,16 @@ func (p *Pool) Release(ctx context.Context, sandboxID string, now time.Time) err
 	return nil
 }
 
+// ReleaseSlot moves one claimed slot, slotID's, to 'released', and only
+// while sandboxID holds it: the rollback of a failed claim releases the row
+// of the VM it rolls back, not every row under the sandbox ID (Release).
+func (p *Pool) ReleaseSlot(ctx context.Context, slotID, sandboxID string, now time.Time) error {
+	if err := p.st.ReleaseFirecrackerVMMSlotByID(ctx, slotID, sandboxID, now); err != nil {
+		return fmt.Errorf("vmm pool release slot: %w", err)
+	}
+	return nil
+}
+
 // Stats returns the per-template breakdown by status. Cheap — a single
 // GROUP BY scan covered by idx_firecracker_vmm_pool_template_status.
 func (p *Pool) Stats(ctx context.Context, templateID string) (Stats, error) {

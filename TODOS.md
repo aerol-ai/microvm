@@ -1225,6 +1225,29 @@ the skip.
 
 ---
 
+## The agent acks a post_resume whose reseed or clock set failed (Firecracker) — fix before `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT` defaults on
+
+- **What:** toolboxd answers `post_resume` with an ok ack even when its
+  RNG reseed or its clock set failed inside the guest: it only logs them
+  (`cmd/toolboxd/vsock.go`, `OnPostResume`). It bumps the clone
+  generation either way.
+- **Why:** a command create from a snapshot (the warm claim or a snapshot
+  load, with `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT` on) now fails when
+  `post_resume` is not delivered or its ack is missing, late or an error
+  (`sendPostResume`), so the sandbox's program never starts on the
+  template's clock and RNG state. A reseed that failed inside the guest
+  still acks ok, so that program can start on a clone the reseed did not
+  reach. The setting is off by default; this must be fixed before it
+  defaults on.
+- **Fix ideas:** have `OnPostResume` return the reseed's error (and the
+  clock's, when a wallclock was sent) after it bumps the clone
+  generation, so the ack carries it; the host already fails a command
+  create on an error ack. Check first that a create without a command
+  still treats it as best effort (`sendVsockOp` ignores the ack), and that
+  an agent from before the change, which acks ok, is no worse.
+- **Where to start:** `OnPostResume` in `cmd/toolboxd/vsock.go`;
+  `sendPostResume` in `internal/runtime/firecracker/guest_command.go`.
+
 ## More Firecracker teardowns can free a TAP slot too early, or never (Firecracker)
 
 - **What:** a failed cold create, a failed warm claim and `Driver.Destroy`
@@ -1246,7 +1269,11 @@ the skip.
      orphan sweep have no row to bring one. Worse, when
      `AdoptRunningVMs` cannot kill such a VM ("leftover VM not killed"),
      a later create under the same ID gets the same slot back, because
-     `Allocate` is idempotent per ID: two VMs on one address.
+     `Allocate` is idempotent per ID: two VMs on one address. A failed
+     warm claim's held VM also keeps its warm-pool row 'allocated'
+     (the retrier releases that row, `ReleaseSlot`, only once a kill
+     works): after a restart nothing releases it, and the pool counts it
+     toward its depth for good.
 - **Why:** follow-ups left out of the held-VM fix on purpose: 1 was found
   with the warm path, which a later PR fixed, and 2 needs a new boot step.
   Found by reading the code, not seen live.

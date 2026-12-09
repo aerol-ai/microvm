@@ -9286,6 +9286,26 @@ func (s *Store) ReleaseFirecrackerVMMSlot(ctx context.Context, sandboxID string,
 	return nil
 }
 
+// ReleaseFirecrackerVMMSlotByID is ReleaseFirecrackerVMMSlot for one row:
+// slotID's, and only while sandboxID holds it. A failed claim's rollback
+// releases the row of the VM it rolls back, never another row under the
+// same sandbox ID (a VM an earlier claim held because it did not stop).
+// Idempotent and status-gated as ReleaseFirecrackerVMMSlot is.
+func (s *Store) ReleaseFirecrackerVMMSlotByID(ctx context.Context, slotID, sandboxID string, now time.Time) error {
+	if strings.TrimSpace(slotID) == "" || strings.TrimSpace(sandboxID) == "" {
+		return errors.New("release firecracker vmm slot: slot id and sandbox_id are required")
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE firecracker_vmm_pool
+		SET status = ?, sandbox_id = NULL, released_at = ?
+		WHERE id = ? AND sandbox_id = ? AND status = ?
+	`, FirecrackerVMMSlotStatusReleased, now.UTC(), slotID, sandboxID, FirecrackerVMMSlotStatusAllocated)
+	if err != nil {
+		return fmt.Errorf("release firecracker vmm slot %s: %w", slotID, err)
+	}
+	return nil
+}
+
 // ReleaseOrphanedFirecrackerVMMSlots marks any warm-pool slot left in
 // 'spawning' or 'loaded' with no sandbox claim as 'released'. The
 // daemon calls this once at startup before refilling so rows stranded
