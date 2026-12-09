@@ -86,6 +86,19 @@ func (r *Reader) Nodes(ctx context.Context) ([]string, error) {
 // the ship before it (D22). Heads older than the day before since are not
 // read at all; the verifier would only list them.
 func (r *Reader) History(ctx context.Context, nodeID string, since time.Time) (History, error) {
+	return r.history(ctx, nodeID, since, "")
+}
+
+// HeadsOn reads nodeID's heads of one UTC day, in witness order: what a
+// verifier needs to find a move's pinned head without the whole window.
+func (r *Reader) HeadsOn(ctx context.Context, nodeID string, day time.Time) ([]WitnessedHead, error) {
+	d := day.UTC().Format("2006-01-02")
+	h, err := r.history(ctx, nodeID, day.UTC().AddDate(0, 0, 1), d)
+	return h.Heads, err
+}
+
+// history is History, stopping after the key of day until when it is set.
+func (r *Reader) history(ctx context.Context, nodeID string, since time.Time, until string) (History, error) {
 	w := r.w
 	h := History{NodeID: nodeID}
 	days, err := w.dayPrefixes(ctx, nodeID)
@@ -119,6 +132,7 @@ func (r *Reader) History(ctx context.Context, nodeID string, since time.Time) (H
 		lastKey string
 		all     []version
 		hidden  = map[string]bool{}
+		done    bool
 	)
 	flush := func() {
 		// S3 lists a key's versions newest first; witness order is oldest
@@ -138,6 +152,10 @@ func (r *Reader) History(ctx context.Context, nodeID string, since time.Time) (H
 			if !strings.HasSuffix(key, "/"+headFile) {
 				continue
 			}
+			if until != "" && dayOfKey(key) > until {
+				done = true
+				break
+			}
 			if key != lastKey {
 				flush()
 				lastKey = key
@@ -155,7 +173,7 @@ func (r *Reader) History(ctx context.Context, nodeID string, since time.Time) (H
 		for _, m := range out.DeleteMarkers {
 			hidden[aws.ToString(m.Key)] = true
 		}
-		if !aws.ToBool(out.IsTruncated) {
+		if done || !aws.ToBool(out.IsTruncated) {
 			break
 		}
 		in.KeyMarker, in.VersionIdMarker = out.NextKeyMarker, out.NextVersionIdMarker

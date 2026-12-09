@@ -23,6 +23,8 @@ type fakeIdentityCluster struct {
 	roles   map[cluster.IdentityRoleKey]cluster.IdentityRoleRecord
 	allowed bool
 	readErr error
+	// pendingKeys opens the next-key gate (cluster.IdentityPendingKeyGate).
+	pendingKeys bool
 }
 
 func newFakeIdentityCluster() *fakeIdentityCluster {
@@ -30,6 +32,24 @@ func newFakeIdentityCluster() *fakeIdentityCluster {
 }
 
 func (f *fakeIdentityCluster) IdentityAllowed() bool { return f.allowed }
+
+func (f *fakeIdentityCluster) IdentityPendingKeysAllowed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pendingKeys
+}
+
+func (f *fakeIdentityCluster) setPendingKeys(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pendingKeys = on
+}
+
+func (f *fakeIdentityCluster) keySet() cloudidentity.KeySet {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.keys.Clone()
+}
 
 func (f *fakeIdentityCluster) WriteIdentity(_ context.Context, req cluster.IdentityWriteRequest) (cluster.IdentityWriteResponse, error) {
 	f.mu.Lock()

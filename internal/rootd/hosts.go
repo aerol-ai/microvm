@@ -308,20 +308,46 @@ func (h *hostCalls) stopHost(ctx context.Context, req *rootdpb.StopHostRequest) 
 			return nil, fmt.Errorf("root helper: stop %s host %s: %w", kind, req.GetId(), err)
 		}
 	}
+	// The host's processes are gone from here on: Kill returns only once
+	// its group holds none. What is left is files and an empty group.
 	if err := l.teardown(req.GetId()); err != nil {
-		return nil, fmt.Errorf("root helper: stop %s host %s: %w", kind, req.GetId(), err)
+		if err := h.leftAfterStop(kind, req.GetId(), "jail", fmt.Errorf("root helper: stop %s host %s: %w", kind, req.GetId(), err)); err != nil {
+			return nil, err
+		}
 	}
 	groups, err := h.kernel.Groups(path.Dir(group))
 	if err != nil {
-		return nil, err
+		if err := h.leftAfterStop(kind, req.GetId(), "group", err); err != nil {
+			return nil, err
+		}
+		return &rootdpb.StopHostResponse{Had: true}, nil
 	}
 	if slices.Contains(groups, path.Base(group)) {
 		had = true
 		if err := h.kernel.RemoveGroup(group); err != nil {
-			return nil, fmt.Errorf("root helper: stop %s host %s: remove its group: %w", kind, req.GetId(), err)
+			if err := h.leftAfterStop(kind, req.GetId(), "group", fmt.Errorf("root helper: stop %s host %s: remove its group: %w", kind, req.GetId(), err)); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return &rootdpb.StopHostResponse{Had: had}, nil
+}
+
+// leftAfterStop answers a stop whose host's processes are gone but whose
+// jail or group (what) was not removed, with err. A Firecracker VM's stop
+// counts as done: sandboxd keeps the VM's TAP slot, its address shut, until
+// a stop answers (internal/runtime/firecracker/vm_hold.go), and a VM that
+// no longer runs must not hold them for a folder or an empty group. The
+// leftover is logged, and the next stop of that ID, or a sweep, removes it
+// (ListHosts still lists it). A stop of any other kind fails with err, as
+// before, and its caller tries again.
+func (h *hostCalls) leftAfterStop(kind rootpolicy.HostKind, id, what string, err error) error {
+	if kind != rootpolicy.HostFirecracker {
+		return err
+	}
+	h.log.Warn("root helper: host stopped, but its "+what+" was not removed; left for a later stop or a sweep",
+		"kind", kind, "id", id, "error", err)
+	return nil
 }
 
 // kindGroups are the groups each kind's hosts sit in.

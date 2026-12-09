@@ -12,6 +12,33 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## A plain create's env can set toolboxd's own SB_ and AEROLVM_ names (Docker, containerd)
+
+- **What:** on Docker and containerd, the create's `env` is added to the
+  container's env after the driver's own names (`pkg/docker/client.go`
+  `Create`, the `req.Env` loop; `internal/runtime/containerd/lifecycle.go`
+  `buildEnv`, the same loop). toolboxd is the container's first process, so it reads
+  them as its own settings. The driver's names come first and win, but a
+  name the driver does not set gets through: `SB_TOOLBOX_PROFILE` (the
+  confidential profile), `AEROLVM_IDENTITY_TOKEN_FILE`, and any other `SB_`
+  or `AEROLVM_` setting toolboxd reads.
+- **Why it is safe today:** each name only changes the tenant's own
+  sandbox. With `SB_TOOLBOX_PROFILE=sealed` and both identity token file
+  names set, toolboxd holds the program for a first token that never comes
+  and starts it after `firstTokenWait` (cmd/toolboxd `first_token.go`,
+  `holdsForFirstToken`); a sealed profile also refuses the host's own
+  commands to that sandbox. A confidential guest is not affected: its
+  measured init drops every image `SB_` and `AEROLVM_` name
+  (cmd/aerolvm-guest-init `reservedEnv`), and the host sends it no `env`.
+- **Where to start:** refuse `SB_` and `AEROLVM_` names in a plain create's
+  `env` with a 400 in create validation (`pkg/models`
+  `CreateSandboxRequest` validation), as the confidential init already
+  does, and check which names an existing caller (an SDK, a facade) sends
+  on purpose before turning it on.
+- **Found:** review of #1712 (the first-token wait).
+
+---
+
 ## reap.sh cannot see EKS Auto Mode's machines (integration harness, EKS)
 
 - **What:** `integration-tests/k8s/reap.sh` (the TTL reaper) finds
@@ -201,6 +228,34 @@ cluster-join-token and cluster-rollout-join. UC-674 now skips its list checks on
 a cluster. Fix: page the list across owners the way the sandbox list does
 (`internal/clusterlist`), or list from the Raft artifact catalogue, then drop
 the skip.
+
+## A failover recreate or a gVisor move can bring back a port unexposed during its replay (cluster)
+
+- **What:** an unexpose that lands while a failover recreate, or a gVisor
+  move's rebuild, replays the sandbox's ports can come back. Both replay
+  from one read of the placement (`replayClusterExposedPorts`; the gVisor
+  rebuild through `RecreateSandboxReport` with `MoveRecreate.Ports`), so a
+  port removed after that read is exposed again, and recorded again in the
+  placement.
+- **Why:** a moved Firecracker sandbox's replay closed this window: it
+  looks each port up again under the port's lock and exposes it in the same
+  locked step (`replayExposedPorts` with a `portRecord`), and
+  `UnexposePort` removes the placement's record under that lock. The two
+  paths here were left out on purpose. The same lookup costs one leader
+  read per exposed port on every failover recreate and every gVisor move,
+  and a failover is when the leader is busiest; a read that fails would
+  fail the recreate the owner watcher then retries.
+- **Window:** from the replay's read to that port's expose: the replay's own
+  milliseconds, per port. The user sees a 204, then the port back.
+- **Fix ideas:** pass the same `portRecord` lookup from the recreate paths,
+  reading the local FSM (`PlacementOf`) instead of the leader when the
+  node's FSM is known to be current, so a failover pays no leader read; or
+  batch the lookups into one read under all the ports' locks, taken in port
+  order.
+- **Where to start:** `replayClusterExposedPorts` and `replayExposedPorts`
+  in `internal/service/service.go`; `replayMovedPorts` in
+  `internal/service/snapshot_move.go` (the pattern); `startCheckpointMoved`
+  in the same file.
 
 ## Destroy events WARN about an already-deleted placement (cluster)
 
@@ -564,6 +619,47 @@ the skip.
   host. Integration UC-204 (`single-node-fc`) covers the hostname path.
 - **Start:** any FC bench host, or `make integration-single-fc` with UC-204.
   Operator-run (metal).
+
+## The FUSE test can leave a test process that never exits (tests, WASM, CI)
+
+- **What:** `TestFuseFileFromWorkerHoldsNoSandboxdThread`
+  (`pkg/wasm/worker/fence_r4_e2e_linux_test.go`, with `stalledFuse`) makes
+  the test process its own FUSE server, which never answers FLUSH. From
+  the reaper's close of the FUSE file until `abort()`, one thread waits on
+  that FLUSH. The kernel sends FLUSH as a forced request and waits for its
+  answer uninterruptibly. If the process has to die in that window (any
+  panic, the `-timeout` alarm, an OOM kill), the waiting thread keeps the
+  process's open files, so the `/dev/fuse` descriptor is never closed and
+  the FLUSH is never ended. The process stays in D state for good, and
+  SIGKILL does not end it. Proven on a 5.10 kernel: after the alarm's
+  panic and a SIGKILL the process was still in D state in
+  `request_wait_answer`. Only writing 1 to its connection's
+  `/sys/fs/fuse/connections/<n>/abort` freed it.
+- **Why:** go test's own timeout and kill can't end such a process, so the
+  root CI step "Confined WASM worker as root (advisory)" would hang until a
+  timeout from outside ends it. One run of that step hung for over 40
+  minutes (`go-tests (rest)` in run 48297217204, on #1718). Its log was not
+  available when this was written, so it is not known that this was the
+  cause, or what would have made the process die in a window that normally
+  lasts milliseconds. The step now has `timeout-minutes: 5` and
+  `-timeout 2m`, which bound the hang. They do not remove it.
+- **Fix sketch:** make the connection end when the test process dies. Run
+  the stalled server in a helper process (the test binary started again
+  in a helper mode) that holds `/dev/fuse` and dies with the test
+  (`Pdeathsig`, set from a goroutine locked to a thread that never waits
+  on the mount). Its descriptor then closes and aborts the connection. Or
+  have that helper write the connection's fusectl `abort` file when it gets
+  its parent-death signal.
+- **Start:** reproduce as root in a privileged Linux box. In a test, mount
+  with `stalledFuse`, close a file on the mount from a goroutine, wait for
+  the FLUSH count, then sleep past `-test.timeout`. The process stays in D
+  state (`/proc/<pid>/stat`). Mount fusectl, find the connection by the
+  mount's minor device number in `/proc/<pid>/mountinfo`, and write 1 to
+  its `abort` file to free it. Abort only that connection: a host can have
+  others (Docker Desktop does). Then read the next hung log of that step:
+  with `-timeout 2m` it names the running test.
+- **Effort:** human S / CC S. **Priority:** P3 (advisory CI step; the step
+  timeout bounds it).
 
 ## Shard the WASM resident net-host mutex (performance, P3)
 
@@ -1084,46 +1180,28 @@ the skip.
 
 ---
 
-## Publish the next identity key before it signs (cloud identity, cluster)
+## A node cut off from the servers serves an old JWKS for up to 30 minutes (cloud identity, cluster)
 
-- **What:** every change of the cloud identity signing key makes a key
-  that signs at once: a rotation (`POST /v1/identity/keys/rotate`,
-  `Service.RotateIdentityKey`), the switch to server signing at cluster
-  version 22 (`Service.UpkeepServerIdentityKeys`), and a lost server
-  seed. All three go through `cloudidentity.KeySet.Rotate`. The issuer
-  documents are served with `max-age=300` (`pkg/api/cloud_identity.go`),
-  and every node but the one that rotated serves the JWKS from the key
-  set it read last, re-read every 30 s (`identitySignerTTL` in
-  `internal/service/identity.go`). So a cloud or proxy can hold a JWKS
-  without the new key for up to about 330 s (30 s + 300 s) after the
-  change. A copy of the documents the operator hosts (S3, a CDN) lacks
-  it until someone copies it again. Tokens the new key signs in that gap
-  fail at the cloud (AWS STS: HTTP 400), and a confidential KMS guest
-  cannot boot.
-- **Why it waits:** for a live issuer the gap is about six minutes at
-  most.
-  The docs (`sandbox-cloud-identity.mdx`, "If you host the issuer
-  documents yourself") list every event that changes the key and tell
-  self-hosters to copy the JWKS after each one and on a schedule.
-- **Fix sketch:** add the next key to the set as published but not yet
-  signing, and let it take over only after a lead time: at least the
-  re-read plus the cache (about 330 s), or longer to give scheduled
-  copies time. The JWKS lists it from the start, so caches and copies
-  have it before any token names it. A rotation then makes the pending
-  key active and adds the next pending one.
-- **Caveat:** in a cluster the key set lives in the Raft FSM
-  (`opPutIdentityKeys`, `internal/cluster/fsm_identity.go`), and its apply
-  runs `KeySet.Validate`, which wants exactly one active key, where
-  active means `RetiredUnixNano == 0`. An older member would read a
-  pending key as a second active key and refuse the write, or sign with
-  it. So the new state needs an FSM change behind a new cluster version
-  gate, like `serverSigningFSMOpsVersion`, and the leader must not write a
-  pending key until every member runs a build that knows it.
-- **Where to start:** `internal/cloudidentity/keys.go` (`KeyRecord`,
-  `KeySet.Rotate`, `Validate`, `Published`), `internal/service/identity.go`
-  (`RotateIdentityKey`), `internal/service/identity_server_signing.go`
-  (`UpkeepServerIdentityKeys`), `internal/cluster/fsm_identity.go`.
-- **Effort:** human M / CC M. **Priority:** P3.
+- **What:** a node keeps the key set it read last for up to 30 minutes
+  when it cannot read a new one (`identitySignerMaxStale` in
+  `internal/service/identity.go`), and serves the JWKS from it. That is
+  longer than the next key's lead time (15 minutes by default,
+  `SB_IDENTITY_KEY_LEAD`). If a rotation makes the next key sign while a
+  node is cut off, and a cloud reads the JWKS from that node, the cloud
+  can get a list without a key added since the node's last read. Tokens
+  that key signs then fail at the cloud for up to the cache time.
+- **Why it waits:** it needs a node cut off from every server long enough
+  for a next key to be added and then made active, and a cloud whose
+  JWKS fetch reaches that node (behind the same load balancer as the
+  others). The next key closed the common gap; this one was there before.
+- **Fix ideas:** the JWKS route answers 503 once its set is older than the
+  lead time minus 330 s (the 30 s re-read plus the 300 s cache), so a
+  cloud or proxy tries another node, and token signing keeps its own
+  30-minute window. Or cap `identitySignerMaxStale` for the JWKS at that
+  age only.
+- **Where to start:** `Service.IdentityJWKS` and `currentIdentityKeys` in
+  `internal/service/identity.go`; the route in `pkg/api/cloud_identity.go`.
+- **Effort:** human S / CC S. **Priority:** P3.
 
 ---
 
@@ -1181,47 +1259,44 @@ the skip.
 
 ---
 
-## A quota refusal on the leader keeps the `cluster: fsm apply:` prefix (API, cluster)
 
-- **What:** a create past a team's quota gets 429 `team_quota_exceeded`.
-  Through a hop to the leader the text starts with the reason (#1675). A
-  create the leader takes itself still reads `cluster: fsm apply:
-  team_quota_exceeded: team ...`, because `applyAnswerOf` in
-  `internal/cluster/client.go` wraps every FSM error with that prefix. So
-  the same refusal reads two ways, by which node took the call.
-- **Why:** only the text differs; the status and the error code are the
-  same. A fix needs a case in the Raft apply path, not a text change.
-- **Fix ideas:** let `applyAnswerOf` pass a product refusal (an error
-  `apihttp.Classify` knows) without the prefix, or have `Classify` drop it
-  for known errors.
-- **Where to start:** `applyAnswerOf` in `internal/cluster/client.go`;
-  `Classify` in `pkg/api/apihttp/classify.go`; `ErrTeamQuotaExceeded` in
-  `pkg/models/team_quota.go`.
-- **Effort:** human S / CC S. **Priority:** P3.
+## A sandbox that never moves loses its audit records with its node (audit)
+
+- **What:** a move now carries a sandbox's evidence records (attestation,
+  token release, secret opens; `IsCarriedKind` in
+  `pkg/auditlog/handoff.go`) to its next worker. A sandbox that does not
+  move keeps them only on its node. That covers a sandbox a decommission
+  stops and orphans at its deadline (a confidential one without KMS, or
+  any that cannot move), and a sandbox deleted before its node goes, whose
+  post-delete history the read still serves until retention. When the
+  cluster deletes that node and no audit export shipped its records, they
+  are gone.
+- **Why:** the same proof gap the move closed: a tenant who must show what
+  ran with its secrets depends on the operator having an off-node export.
+- **Fix ideas:** at a decommission, hand those sandboxes' records to a
+  keeper node with the same `audit_handoff` / `audit_import` frame a move
+  uses (`handOffAudit`, `importMoveAudit` in
+  `internal/service/audit_move_carry.go`), and add the keeper to the
+  sandbox's `AuditNodeIDs` or post-delete `AuditACL`.
+- **Effort:** human M / CC M. **Priority:** P3.
 
 ---
 
-## A moved confidential sandbox's attestation records stay on its old worker (confidential, audit)
+## Recreate moves and dead-owner failover carry no audit records (audit)
 
-- **What:** each worker keeps its own audit records, and a move carries
-  none. So a confidential sandbox's `guest_attestation` and release
-  records from before a move stay on the old worker. Once that worker is
-  deleted from the cluster, the sandbox's audit read lists it under
-  `coverage.removed` with a hint (#1677), and its records can be read only
-  from the audit export (`aerolvm audit search --export`). With no
-  off-node export they are gone with the worker; the chart's install notes
-  warn about that (#1677).
-- **Why:** a customer who must prove what ran with their secrets needs
-  every attestation record. Today that proof depends on the operator
-  having set up an off-node export.
-- **Fix ideas:** copy a moved sandbox's records to the target as part of
-  the move, signed and in their original order; or keep attestation
-  records in a central store as well.
-- **Where to start:** `ListSecretAudit` in
-  `internal/service/secret_audit_query.go`; the disk move in
-  `internal/service/snapshot_move.go`; `aerolvm.auditExportNotes` in
-  `charts/aerolvm/templates/_helpers.tpl`.
-- **Effort:** human M / CC M. **Priority:** P2.
+- **What:** only a snapshot move (`ExportMove` / `ImportMove` in
+  `internal/service/snapshot_move.go`) carries a sandbox's evidence
+  records. A recreate move (`failover.policy=recreate`) has no bundle, so
+  the source's records stay behind. A failover after a dead owner has no
+  live source to hand anything off. Both leave the old node in the read's
+  `coverage.removed` once it is deleted.
+- **Why:** confidential sandboxes never take either path (a recreate would
+  give them an empty disk), so this only touches sandboxes that are not
+  confidential and turned `SB_MOVE_CARRIES_AUDIT_RECORDS` on.
+- **Fix ideas:** for a recreate move, have the target pull a records-only
+  bundle from the source before the swap (the source is still alive then);
+  for a dead owner there is nothing to pull, and only an audit export helps.
+- **Effort:** human S / CC S. **Priority:** P3.
 
 ---
 
@@ -1245,7 +1320,11 @@ the skip.
      orphan sweep have no row to bring one. Worse, when
      `AdoptRunningVMs` cannot kill such a VM ("leftover VM not killed"),
      a later create under the same ID gets the same slot back, because
-     `Allocate` is idempotent per ID: two VMs on one address.
+     `Allocate` is idempotent per ID: two VMs on one address. In privilege
+     mode split, a VM's jail or empty group the root helper could not
+     remove after a confirmed kill is also left (the helper logs "host
+     stopped, but its jail was not removed" and still lists it in
+     `ListHosts`), and nothing sweeps it.
 - **Why:** follow-ups left out of the held-VM fix on purpose: its brief kept
   the warm path unchanged, and 2 needs a new boot step. Found by reading
   the code, not seen live.
@@ -1254,7 +1333,14 @@ the skip.
   slot on `context.WithoutCancel(ctx)`. 2: at boot, after
   `AdoptRunningVMs`, free TAP slots whose owner has no sandbox row and no
   adopted VM; keep (and hold, blocked) any slot whose VM it could not kill,
-  so no create under that ID gets it.
+  so no create under that ID gets it. Before it frees a slot, the sweep
+  must clear the rules on its address, the block-all above all: a held
+  VM's hold block (and a parked VM's park block) lives in nftables and
+  outlives sandboxd, so a slot freed with it gives the next sandbox an
+  address with no network (as `SweepNitroParked` does with
+  `clearParkedAddress`). In split mode, also stop the helper hosts
+  `ListHosts` reports that no VM record or sandbox owns, which removes
+  their leftover jails and groups.
 - **Where to start:** `tryAcquireWarm` in
   `internal/runtime/firecracker/warmacquire.go`; `SnapshotTemplate` in
   `internal/runtime/firecracker/snapshot.go`; `AdoptRunningVMs` in
