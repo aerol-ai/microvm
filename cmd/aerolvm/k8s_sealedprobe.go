@@ -13,7 +13,9 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"os"
 	"regexp"
+	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -114,6 +116,40 @@ func k8sSealedProbeHint(o k8sVerifyOptions) string {
 	return "; pass --sealed-probe to test it from inside a sealed sandbox"
 }
 
+// k8sReadRegistryAuth reads --sealed-probe-registry-auth-file: the
+// credential of a private registry that holds the probe image, in the
+// API's own shape ({"server": ..., "username": ..., "password": ...}).
+// It holds a password, so only its owner may read it, as ssh asks of a
+// key. No error quotes what the file holds.
+func k8sReadRegistryAuth(path string) (*models.RegistryAuth, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("--sealed-probe-registry-auth-file: %w", err)
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("--sealed-probe-registry-auth-file: %w", err)
+	}
+	if k8sCheckFileMode && st.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("--sealed-probe-registry-auth-file %s can be read by others (mode %#o): it holds a password, so chmod 600 it", path, st.Mode().Perm())
+	}
+	var auth models.RegistryAuth
+	dec := json.NewDecoder(io.LimitReader(f, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&auth); err != nil {
+		return nil, fmt.Errorf("--sealed-probe-registry-auth-file %s: not the registry object {\"server\", \"username\", \"password\"}", path)
+	}
+	if auth.Username == "" || auth.Password == "" {
+		return nil, fmt.Errorf("--sealed-probe-registry-auth-file %s: give a username and a password", path)
+	}
+	return &auth, nil
+}
+
+// k8sCheckFileMode is whether a credential file's mode is checked: not on
+// Windows, whose files have no such bits.
+var k8sCheckFileMode = goruntime.GOOS != "windows"
+
 // k8sSealedFlagsError is what is wrong with the sealed probe's flags, or
 // "": the role's two flags go together, and the probe's own flags need
 // --sealed-probe.
@@ -121,8 +157,8 @@ func k8sSealedFlagsError(o k8sVerifyOptions) string {
 	switch {
 	case (o.sealedProbeRoleTag == "") != (o.sealedProbeRoleARN == ""):
 		return "--role-tag and --aws-role-arn go together"
-	case !o.sealedProbe && (o.sealedProbeRoleTag != "" || o.sealedProbeImage != "" || o.sealedProbeControl != ""):
-		return "--sealed-probe-image, --sealed-probe-control, --role-tag and --aws-role-arn are for --sealed-probe"
+	case !o.sealedProbe && (o.sealedProbeRoleTag != "" || o.sealedProbeImage != "" || o.sealedProbeControl != "" || o.sealedProbeRegistryAuthFile != ""):
+		return "--sealed-probe-image, --sealed-probe-control, --sealed-probe-registry-auth-file, --role-tag and --aws-role-arn are for --sealed-probe"
 	case o.sealedProbeControl != "":
 		if _, err := k8sSealedControl(o, ""); err != nil {
 			return err.Error()
@@ -456,6 +492,12 @@ func k8sSealedProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyO
 	if err != nil {
 		return fail("%v", err)
 	}
+	var registry *models.RegistryAuth
+	if o.sealedProbeRegistryAuthFile != "" {
+		if registry, err = k8sReadRegistryAuth(o.sealedProbeRegistryAuthFile); err != nil {
+			return fail("%v", err)
+		}
+	}
 	targets, dropped := k8sSealedTargets(pods, api, other)
 	runKey, nonce := k8sRandomHex(32), make([]byte, netprobe.NonceSize)
 	_, _ = rand.Read(nonce)
@@ -465,30 +507,40 @@ func k8sSealedProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyO
 		Port:   netprobe.DefaultPort,
 		Run:    netprobe.Request{Key: runKey, Nonce: nonce, Control: control},
 	}
+	// The worker pulls the probe image itself, with this credential when
+	// the image is in a private registry (a confidential create takes
+	// one: the host pulls; internal/runtime/firecracker rootfsSource).
+	spec.Create.Registry = registry
 	for _, t := range targets {
 		spec.Run.Targets = append(spec.Run.Targets, t.Target)
 	}
 	run, err := env.sealedProbe(ctx, spec)
+	var c k8sCheck
 	var np k8sNotProven
 	switch {
 	case errors.As(err, &np):
-		return notProven(np.why)
+		c = notProven(np.why)
 	case err != nil:
-		return fail("the sealed probe: %v", err)
-	}
-	_, _, digest := k8sSplitImage(image)
-	want := k8sSealedWant{digest: digest, command: command, nonce: nonce, control: control}
-	switch {
-	case o.sealedProbeRoleARN == "":
-		want.kms, want.kmsKnown = confidential.KMSNone, true
-	case kmsKnown:
-		if k, err := confidential.NewKMS(o.sealedProbeRoleARN, key, issuer); err == nil {
-			want.kms, want.kmsKnown = k.Text(), true
+		c = fail("the sealed probe: %v", err)
+	default:
+		_, _, digest := k8sSplitImage(image)
+		want := k8sSealedWant{digest: digest, command: command, nonce: nonce, control: control}
+		switch {
+		case o.sealedProbeRoleARN == "":
+			want.kms, want.kmsKnown = confidential.KMSNone, true
+		case kmsKnown:
+			if k, err := confidential.NewKMS(o.sealedProbeRoleARN, key, issuer); err == nil {
+				want.kms, want.kmsKnown = k.Text(), true
+			}
 		}
+		c = k8sSealedVerdict(name, spec, run, targets, want)
 	}
-	c := k8sSealedVerdict(name, spec, run, targets, want)
-	where := fmt.Sprintf("the probe sandbox %s, on %s", run.SandboxID, k8sSealedWorker(pods, run.Node))
-	c.Detail = where + ": " + c.Detail
+	// Once a sandbox exists, every way out names it, and says when its
+	// delete failed: a caller cleaning up after verify (the M2-on-EKS kit)
+	// reads the ID here, whatever the verdict.
+	if run.SandboxID != "" {
+		c.Detail = fmt.Sprintf("the probe sandbox %s, on %s: %s", run.SandboxID, k8sSealedWorker(pods, run.Node), c.Detail)
+	}
 	if dropped > 0 {
 		c.Detail += fmt.Sprintf("; %d more targets not tried (a run takes %d)", dropped, netprobe.MaxTargets)
 	}

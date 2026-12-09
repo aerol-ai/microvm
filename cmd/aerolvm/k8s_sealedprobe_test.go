@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -281,6 +283,7 @@ func TestK8sSealedFlagsError(t *testing.T) {
 		{k8sVerifyOptions{sealedProbeRoleTag: "t", sealedProbeRoleARN: sealedRole}, "are for --sealed-probe"},
 		{k8sVerifyOptions{sealedProbe: true, sealedProbeControl: "sts.example.com"}, "want host:port"},
 		{k8sVerifyOptions{sealedProbe: true, sealedProbeControl: "sts.example.com:443"}, ""},
+		{k8sVerifyOptions{sealedProbeRegistryAuthFile: "f"}, "are for --sealed-probe"},
 	}
 	for _, tc := range cases {
 		if got := k8sSealedFlagsError(tc.o); (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
@@ -615,8 +618,8 @@ func TestK8sSealedProbe(t *testing.T) {
 		{"no sealed pool", []k8sPod{k8sWorkerPod("g-0", "general", "SB_HOST_RUNTIMES", "gvisor")}, o, nil, k8sSkip, "no worker pool runs sealed", false},
 		{"a KMS pool and no role", pods, k8sVerifyOptions{sealedProbe: true}, nil, k8sFail, "needs an AWS role: pass --role-tag and --aws-role-arn", false},
 		{"the proxy does not reach the port yet", pods, o, func(k8sSealedSpec) (k8sSealedRun, error) {
-			return k8sSealedRun{}, k8sNotProven{"this server's toolbox port proxy did not reach the probe's port 8790 (403 port not exposed)"}
-		}, k8sSkip, "not proven: this server's toolbox port proxy", true},
+			return k8sSealedRun{SandboxID: "sb-np", DestroyErr: errors.New("api 503")}, k8sNotProven{"this server's toolbox port proxy did not reach the probe's port 8790 (403 port not exposed)"}
+		}, k8sSkip, "the probe sandbox sb-np, on worker c-0 (pool conf): not proven: this server's toolbox port proxy did not reach the probe's port 8790 (403 port not exposed); the probe sandbox was not deleted (api 503)", true},
 		{"the create refused", pods, o, func(k8sSealedSpec) (k8sSealedRun, error) {
 			return k8sSealedRun{}, errors.New("the probe sandbox was not made: api 409: confidential_refused")
 		}, k8sFail, "the sealed probe: the probe sandbox was not made", true},
@@ -831,5 +834,79 @@ func TestK8sSealedProbeOtherWays(t *testing.T) {
 				t.Fatalf("a pool without KMS got an identity: %+v", specs[0].Create.Identity)
 			}
 		})
+	}
+}
+
+// The registry credential file: the API's registry object, read only by
+// its owner, and never quoted in an error (it holds a password).
+func TestK8sReadRegistryAuth(t *testing.T) {
+	const secret = "s3cret-never-printed"
+	dir := t.TempDir()
+	write := func(name, body string, mode os.FileMode) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	good := `{"server":"reg.example.com","username":"AWS","password":"` + secret + `"}`
+	cases := []struct {
+		name, path string
+		check      bool
+		says       string // "" = taken
+	}{
+		{"the owner's file", write("ok.json", good, 0o600), true, ""},
+		{"read by others", write("open.json", good, 0o644), true, "can be read by others (mode 0644): it holds a password, so chmod 600 it"},
+		{"read by others, where modes are not checked", write("open2.json", good, 0o644), false, ""},
+		{"not JSON", write("bad.json", `server=x password=`+secret, 0o600), true, `not the registry object {"server", "username", "password"}`},
+		{"another field", write("extra.json", `{"username":"AWS","password":"`+secret+`","token":"x"}`, 0o600), true, "not the registry object"},
+		{"no password", write("nopass.json", `{"server":"reg.example.com","username":"AWS"}`, 0o600), true, "give a username and a password"},
+		{"no file", filepath.Join(dir, "missing.json"), true, "no such file"},
+	}
+	old := k8sCheckFileMode
+	t.Cleanup(func() { k8sCheckFileMode = old })
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			k8sCheckFileMode = tc.check
+			got, err := k8sReadRegistryAuth(tc.path)
+			switch {
+			case tc.says == "" && (err != nil || got.Username != "AWS" || got.Password != secret):
+				t.Fatalf("got %+v, %v", got, err)
+			case tc.says != "" && (err == nil || !strings.Contains(err.Error(), tc.says)):
+				t.Fatalf("err %v, want %q", err, tc.says)
+			case err != nil && strings.Contains(err.Error(), secret):
+				t.Fatalf("the error quotes the password: %v", err)
+			}
+		})
+	}
+}
+
+// A private registry: the credential rides in the create (the worker
+// pulls the image with it); a file that does not read makes nothing.
+func TestK8sSealedProbePrivateRegistry(t *testing.T) {
+	pods := []k8sPod{sealedWorker(t, "c-0", "conf", "node-a", "10.0.1.5")}
+	p := filepath.Join(t.TempDir(), "ecr.json")
+	if err := os.WriteFile(p, []byte(`{"server":"reg.example.com","username":"AWS","password":"tok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o := k8sVerifyOptions{sealedProbe: true, sealedProbeRoleTag: "confidential", sealedProbeRoleARN: sealedRole, sealedProbeRegistryAuthFile: p}
+	var specs []k8sSealedSpec
+	env := sealedProbeEnv(func(k8sSealedSpec) (k8sSealedRun, error) {
+		return k8sSealedRun{}, k8sNotProven{"stop here"}
+	}, &specs)
+	k8sSealedProbe(context.Background(), env, pods, o, nil, nil)
+	if len(specs) != 1 || specs[0].Create.Registry == nil || specs[0].Create.Registry.Username != "AWS" || specs[0].Create.Registry.Server != "reg.example.com" {
+		t.Fatalf("specs %+v", specs)
+	}
+	if err := models.NormalizeConfidentialCreate(&specs[0].Create); err != nil {
+		t.Fatalf("a confidential create with a registry credential: %v", err)
+	}
+	o.sealedProbeRegistryAuthFile = filepath.Join(t.TempDir(), "missing.json")
+	specs = nil
+	if c := k8sSealedProbe(context.Background(), env, pods, o, nil, nil); c.Result != k8sFail || !strings.Contains(c.Detail, "--sealed-probe-registry-auth-file") || len(specs) != 0 {
+		t.Fatalf("%s: %s (%d creates)", c.Result, c.Detail, len(specs))
 	}
 }

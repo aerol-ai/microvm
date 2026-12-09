@@ -165,6 +165,9 @@ type k8sVerifyOptions struct {
 	sealedProbeImage                       string
 	sealedProbeControl                     string
 	sealedProbeRoleTag, sealedProbeRoleARN string
+	// sealedProbeRegistryAuthFile names the credential of a private
+	// registry that holds sealedProbeImage (k8sReadRegistryAuth).
+	sealedProbeRegistryAuthFile string
 }
 
 // k8sPodList is the part of `kubectl get pods -o json` verify reads.
@@ -1564,6 +1567,7 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&o.sealedProbeControl, "sealed-probe-control", "", "")
 	fs.StringVar(&o.sealedProbeRoleTag, "role-tag", "", "")
 	fs.StringVar(&o.sealedProbeRoleARN, "aws-role-arn", "", "")
+	fs.StringVar(&o.sealedProbeRegistryAuthFile, "sealed-probe-registry-auth-file", "", "")
 	pos, _, err := parseArgs(fs, args[1:])
 	if err != nil {
 		return a.flagError(c, "k8s", err)
@@ -1629,7 +1633,8 @@ Usage: aerolvm k8s verify [--namespace aerolvm] [--worker-namespace <ns>]
                           [--probe-image alpine:3.20] [--probe-runtimes docker,gvisor]
                           [--sealed-probe [--sealed-probe-image <image>]
                            [--role-tag <tag> --aws-role-arn <arn>]
-                           [--sealed-probe-control <host:port>]]
+                           [--sealed-probe-control <host:port>]
+                           [--sealed-probe-registry-auth-file <file>]]
                           [--json]
 
 Checks, and exits 1 if any fails:
@@ -1719,8 +1724,12 @@ reply fails; only a timeout passes, and only while the control target
 answered. A refusal at once is "not proven", and so is a guest that gives
 no document. On a pool with a KMS key the sandbox needs an AWS role:
 --role-tag and --aws-role-arn name the role your key policy names, and a
-role tag your token may use. The sandbox is deleted afterwards, and on
-Ctrl-C; it also deletes itself within 20 minutes. The probe is published
+role tag your token may use. For a probe image in a private registry,
+--sealed-probe-registry-auth-file names a file with the registry's
+credential, {"server": ..., "username": ..., "password": ...}, that only
+you can read (mode 600): the worker pulls the image with it. The sandbox
+is deleted afterwards, and on Ctrl-C; it also deletes itself within 20
+minutes. The probe is published
 from the same release as the CLI, and verify checks the guest against the
 measured guest of its own release, so use the aerolvm CLI of the
 install's own release: another release's guest is "not proven". A pass

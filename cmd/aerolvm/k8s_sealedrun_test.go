@@ -203,7 +203,10 @@ func TestK8sRunSealedProbe(t *testing.T) {
 	t.Run("a run", func(t *testing.T) {
 		api := newSealedAPI()
 		var notes []string
-		run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(f string, a ...any) { notes = append(notes, f) })
+		// A private registry's credential rides in the create.
+		withAuth := spec
+		withAuth.Create.Registry = &models.RegistryAuth{Server: "reg.example.com", Username: "AWS", Password: "tok"}
+		run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), withAuth, func(f string, a ...any) { notes = append(notes, f) })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -212,7 +215,8 @@ func TestK8sRunSealedProbe(t *testing.T) {
 			t.Fatalf("run %+v", run)
 		}
 		if api.created == nil || api.created.Confidential == nil || api.created.Confidential.Profile != confidential.ProfileSealed ||
-			strings.Join(api.created.ContainerCommand, " ") != strings.Join(spec.Create.ContainerCommand, " ") || api.created.Identity.AWSRoleARN != sealedRole {
+			strings.Join(api.created.ContainerCommand, " ") != strings.Join(spec.Create.ContainerCommand, " ") || api.created.Identity.AWSRoleARN != sealedRole ||
+			api.created.Registry == nil || api.created.Registry.Password != "tok" {
 			t.Fatalf("create %+v", api.created)
 		}
 		var sent netprobe.Request

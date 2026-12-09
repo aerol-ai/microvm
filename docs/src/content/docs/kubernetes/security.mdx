@@ -289,7 +289,7 @@ aerolvm k8s verify --namespace aerolvm --sealed-probe \
 ```
 
 - **The AWS role.** On a pool with your KMS key, the test sandbox needs an AWS role, like any confidential sandbox. Name the role your key policy names, and a role tag on your team's allow list. Run verify with a token of a team whose role tag that role trusts.
-- **The image.** Verify looks for the probe image next to the workers' own images, at the install's release, and checks its signature with `cosign`. With `--skip-signatures`, name the image by its digest in `--sealed-probe-image`.
+- **The image.** Verify looks for the probe image next to the workers' own images, at the install's release, and checks its signature with `cosign`. With `--skip-signatures`, name the image by its digest in `--sealed-probe-image`. If the image is in a private registry, put the registry's credential in a file only you can read, as `{"server": ..., "username": ..., "password": ...}`, and pass it with `--sealed-probe-registry-auth-file`. The worker pulls the image with it.
 - **The CLI's release.** Use the `aerolvm` CLI of the install's own release. Verify checks the guest against the measured guest of its own release, so another release's guest gives "not proven".
 - **How each try is read.** A connection or a DNS reply fails the line. Only a try that times out counts as closed, and only while the control target answers. By default that is STS in your KMS key's region, which every such sandbox reaches. Set another one with `--sealed-probe-control host:port`. A try refused at once gives "not proven". So does a guest that gives no signed document.
 - **Which worker.** The line names the worker the test landed on. Run verify again to test another one.
