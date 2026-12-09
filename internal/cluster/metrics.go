@@ -315,6 +315,9 @@ func classifyClusterMetricError(err error) string {
 	if errors.Is(err, ErrNotLeader) {
 		return "not_leader"
 	}
+	if errors.Is(err, ErrClusterTLS) {
+		return "tls"
+	}
 	if errors.Is(err, ErrNoPlacementTarget) {
 		return "no_placement_target"
 	}
