@@ -39,17 +39,25 @@ func TestRemoveMemberLocalLastVoterAndForce(t *testing.T) {
 	follower, cleanupFollower := newTestCluster(t, "fol-rm", false, []string{leader.gossip.ml.LocalNode().Address()})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	// Both removes below read the leader's view of the follower, and the
+	// force remove writes to Raft. So first the two-voter quorum must work
+	// (waitForLeader on the follower; TestClusterTwoNodeReplication says
+	// why) and the leader's gossip must see the follower alive: a remove
+	// without force of a member it does not see goes on to remove it.
+	waitForLeader(t, follower, writeAfterVoterJoinsWait)
+	deadline := time.Now().Add(10 * time.Second)
+	for !leader.memberAlive(follower.nodeID) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
 
 	// Alive without force.
 	if err := leader.removeMemberLocal(context.Background(), follower.nodeID, false); !errors.Is(err, ErrMemberStillAlive) {
 		t.Fatalf("alive without force=%v", err)
 	}
 
-	// The force remove writes to Raft, so it must wait for the two-voter
-	// quorum to work first (writeAfterVoterJoins).
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := writeAfterVoterJoins(t, follower, func() error {
+	if err := whileLeaderUnavailable(t, func() error {
 		return leader.removeMemberLocal(ctx, follower.nodeID, true)
 	}); err != nil {
 		t.Fatalf("force remove: %v", err)

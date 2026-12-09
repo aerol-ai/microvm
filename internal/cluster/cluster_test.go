@@ -185,10 +185,11 @@ func TestFollowerWriteForwardsToLeader(t *testing.T) {
 // leader that stepped down between two steps: a two-node leader does once
 // it has not heard from its one other voter for 250 ms (TestMain), and
 // leftover clusters gossiping on 127.0.0.1 can perturb leadership too. A
-// write passed here must be safe to run again.
+// write passed here must be safe to run again. 20 s: on a starved runner a
+// two-node pair can take several elections to settle.
 func whileLeaderUnavailable(t *testing.T, write func() error) error {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for {
 		err := write()
 		if err == nil || !IsLeaderUnavailable(err) || !time.Now().Before(deadline) {
@@ -218,9 +219,15 @@ func forwardApplyEventually(t *testing.T, c *Cluster, payload []byte) {
 // (TestClusterTwoNodeReplication says how).
 func writeAfterVoterJoins(t *testing.T, follower *Cluster, write func() error) error {
 	t.Helper()
-	waitForLeader(t, follower, 10*time.Second)
+	waitForLeader(t, follower, writeAfterVoterJoinsWait)
 	return whileLeaderUnavailable(t, write)
 }
+
+// writeAfterVoterJoinsWait bounds the wait for a just-joined pair to work.
+// 10 s ran out in a -race container at --cpus=2 on a loaded host (the pair
+// lost its leader again and again before the follower caught up); the wait
+// returns as soon as it holds, so a healthy run pays nothing for it.
+const writeAfterVoterJoinsWait = 30 * time.Second
 
 // recordPlacementAfterVoterJoins is writeAfterVoterJoins for a placement
 // that c records for itself. The incarnation is minted once and sent on
