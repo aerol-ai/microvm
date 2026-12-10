@@ -2,7 +2,7 @@ package gatewayd
 
 import (
 	"context"
-	"github.com/aerol-ai/microvm/pkg/egresspolicy"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net"
@@ -20,6 +20,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/egress"
 	"github.com/aerol-ai/microvm/internal/egress/operator"
+	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 )
 
 var lo = netip.MustParseAddr("127.0.0.1")
@@ -42,8 +43,8 @@ var (
 // so the UDP DNS bind and the rebinds failed with "address already in
 // use" (CI runs 38782285751, 38881018767, 39122269226). The kernel never
 // hands out a port below its ephemeral range, so one found free there,
-// on the wildcard for TCP and UDP, stays free unless something binds
-// that exact number. A port is not handed out twice while a test holds
+// on the wildcard and loopback for TCP and UDP, stays free unless
+// something binds that exact number. A port is not handed out twice while a test holds
 // it, so a test that asks for new ports gets new ones.
 func freePort(t *testing.T) uint16 {
 	t.Helper()
@@ -66,21 +67,49 @@ func freePort(t *testing.T) uint16 {
 	return 0
 }
 
-// portFree reports whether p can be bound on the wildcard for TCP and UDP,
-// which means no socket on any address holds it.
+// portFree reports whether p can be bound for TCP and UDP on the wildcard
+// and on 127.0.0.1, the addresses the code under test binds. On Linux the
+// wildcard alone would do: it fails while any address holds the port. On
+// macOS it does not: a wildcard bind succeeds while another process holds
+// the port on 127.0.0.1, such as a test run in another worktree.
 func portFree(p uint16) bool {
-	addr := net.JoinHostPort("0.0.0.0", strconv.Itoa(int(p)))
-	ln, err := net.Listen("tcp4", addr)
-	if err != nil {
-		return false
+	for _, host := range []string{"0.0.0.0", "127.0.0.1"} {
+		addr := net.JoinHostPort(host, strconv.Itoa(int(p)))
+		ln, err := net.Listen("tcp4", addr)
+		if err != nil {
+			return false
+		}
+		pc, err := net.ListenPacket("udp4", addr)
+		_ = ln.Close()
+		if err != nil {
+			return false
+		}
+		_ = pc.Close()
 	}
-	defer ln.Close()
-	pc, err := net.ListenPacket("udp4", addr)
-	if err != nil {
-		return false
-	}
-	_ = pc.Close()
 	return true
+}
+
+// TestPortFreeSeesALoopbackHolder: a port another socket holds on
+// 127.0.0.1 is not free, on macOS too.
+func TestPortFreeSeesALoopbackHolder(t *testing.T) {
+	p := freePort(t)
+	for _, network := range []string{"tcp4", "udp4"} {
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(p)))
+		var c io.Closer
+		var err error
+		if network == "tcp4" {
+			c, err = net.Listen(network, addr)
+		} else {
+			c, err = net.ListenPacket(network, addr)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if portFree(p) {
+			t.Errorf("port %d held on 127.0.0.1 (%s) reported free", p, network)
+		}
+		_ = c.Close()
+	}
 }
 
 type running struct {
@@ -326,10 +355,12 @@ func TestDaemonFlowReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := netip.MustParseAddr("203.0.113.7")
-	_ = be.Apply([]egress.Op{
-		{Set: egress.SetRejectedFlows, Elems: []egress.Elem{{Src: lo, Dst: dst, Port: 9000}}},
-		{Set: egress.SetLearnFlows, Elems: []egress.Elem{{Src: learnIP, Dst: dst, Port: 5432}}},
-	})
+	// Packets a little after the attach: the read places a packet only
+	// when it is surely inside one holder's time (50 ms clock slack).
+	time.Sleep(100 * time.Millisecond)
+	at := time.Now()
+	be.Refresh(egress.SetRejectedFlows, egress.Elem{Src: lo, Dst: dst, Port: 9000}, at)
+	be.Refresh(egress.SetLearnFlows, egress.Elem{Src: learnIP, Dst: dst, Port: 5432}, at)
 	r.d.readFlows()
 	r.d.readFlows() // a second read must not duplicate the audit event
 	var rejects int

@@ -78,6 +78,8 @@
 # dist-nitro-guest-image -D <dir>), M2E_N1_COLD (20), M2E_N1_WARM (20),
 # M2E_N1_BURST (10), M2E_N1_EXEC (20), M2E_SPA_CYCLES (40),
 # M2E_SPA_IDLE (20), M2E_CAP_TRIES (24), M2E_GW_PORT (21430), M2E_PRICE_<NAME>,
+# M2E_DB_WAL_LIMIT (unset: off; a whole number of bytes, 0 the one to use:
+# the KVM phase's install sets worker.database.walSizeLimit to it),
 # M2E_PREBUILT (the kit's tests and dry runs only: a folder with
 # envbox-seal, aerolvm, aerolvm-netprobe, walcore and walcore-host for the
 # local preflight to try instead of building them), M2E_CREDS_RENEW (0|1: 1 says the AWS credentials renew
@@ -133,6 +135,7 @@ for v in M2E_KEEP M2E_TEARDOWN_ON_EXIT M2E_CREDS_RENEW M2E_SPA_DIAG M2E_SPA_WAL_
   case "${!v:-0}" in 0|1) ;; *) bad "$v must be 0 or 1" ;; esac
 done
 case "${M2E_CREDS_SOURCE:-}" in ""|imds) ;; *) bad "M2E_CREDS_SOURCE must be imds or unset" ;; esac
+[[ -z "${M2E_DB_WAL_LIMIT:-}" || "$M2E_DB_WAL_LIMIT" =~ ^[0-9]{1,18}$ ]] || bad "M2E_DB_WAL_LIMIT is a whole number of bytes (0: cut the WAL back after each checkpoint)"
 for t in "$system_type" "$kvm_type" "$nitro_type"; do
   [[ "$t" =~ ^[a-z][a-z0-9-]*\.[0-9]*x?large$ ]] || bad "\"$t\" is not a machine type"
 done
@@ -683,7 +686,7 @@ kms_env() { sed -n "s/^$1=//p" "$sd/kms/kms.env" 2>/dev/null | head -1; }
 # install <kvm|nitro|confidential>: the chart with that phase's values.
 install() {
   gate
-  local p="$1" zones files=() be mcpu mgib malloc
+  local p="$1" zones files=() be mcpu mgib malloc wal=""
   be="$p"; [[ "$p" == confidential ]] && be=nitro
   # The worker pod's size, from the pool's first machine (pool_room).
   if ! read -r mcpu mgib malloc 2>/dev/null < "$sd/machine-$be" || ! [[ "$mcpu $mgib $malloc" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]]; then
@@ -698,6 +701,11 @@ install() {
   sed -e "s|@@CPU@@|$mcpu|" -e "s|@@MEM_GIB@@|$mgib|" -e "s|@@ALLOC_MIB@@|$malloc|" \
     -e "s|@@WORKERS@@|$nworkers|g" -e "s|@@PARKED_IMAGE@@|$ALPINE|" "$HERE/values-$be.yaml" > "$sd/values-$be.yaml"
   files=(-f "$sd/values.yaml" -f "$sd/values-$be.yaml")
+  # M2E_DB_WAL_LIMIT: the KVM workers' store WAL size limit (values-kvm.yaml).
+  if [[ "$be" == kvm && -n "${M2E_DB_WAL_LIMIT:-}" ]]; then
+    files+=(--set-string "worker.database.walSizeLimit=$M2E_DB_WAL_LIMIT")
+    wal=", worker.database.walSizeLimit=$M2E_DB_WAL_LIMIT"
+  fi
   if [[ "$p" == confidential ]]; then
     ( umask 077
       sed -e "s|@@ISSUER@@|$(kms_env ISSUER)|" -e "s|@@KEY_ARN@@|$(kms_env KEY_ARN)|" \
@@ -707,7 +715,7 @@ install() {
   fi
   hm upgrade --install "$release" "$(chart_dir)" -n "$ns" "${files[@]}" >/dev/null
   if ! wait_until 1800 "the AerolCluster Ready and $nworkers workers Serving" cluster_ready; then diag "$p-install"; return 1; fi
-  say "install: chart $T1, $p; workers: $(worker_pods | tr '\n' ' ')"
+  say "install: chart $T1, $p$wal; workers: $(worker_pods | tr '\n' ' ')"
 }
 step_kvm_install() { install kvm; }
 step_nitro_install() { install nitro; }

@@ -780,6 +780,14 @@ func TestStepsFailWhenTheirCheckFails(t *testing.T) {
 		{"rules hold after a gateway restart", "podmode-warm.sh", `grep -q 'code=200' <<<"$out"`, "after a gateway restart",
 			`gw_before=0; gw_restarts() { echo 1; }; out='code=200'`,
 			"PASS after a gateway restart (restarts 0 -> 1)"},
+		// The latency loop's wait for parked pods ended in "|| true", so a
+		// wait that timed out was never reported (CI run 48459318616).
+		{"the pool fell behind a warm create", "podmode-warm.sh", `[[ -z "$short" ]]`, "ready parked pods before each warm create",
+			`depth=1; short=' 3'`,
+			"FAIL the pool held 1 ready parked pods before each warm create: not before create(s) 3"},
+		{"the pool kept up with every warm create", "podmode-warm.sh", `[[ -z "$short" ]]`, "ready parked pods before each warm create",
+			`depth=1; short=''`,
+			"PASS the pool held 1 ready parked pods before each warm create"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

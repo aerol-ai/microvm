@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/egress"
 	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
@@ -763,7 +764,8 @@ func (s *Service) applyContainerPolicy(ctx context.Context, inst store.Installed
 		}
 	}
 	if inst.Gateway && !newGW {
-		if err := s.detachEgress(ctx, nu, ip); err != nil {
+		// Held: the sandbox is running and keeps this address.
+		if err := s.detachEgress(ctx, nu, ip, egress.AddressHeld); err != nil {
 			return fmt.Errorf("leave the egress gateway: %w", err)
 		}
 	}

@@ -61,6 +61,12 @@ type entry struct {
 	// in-memory reasons already deny (DNS filter, proxy) while the kernel
 	// write is retried, and diffs start from what the kernel really has.
 	inBlockedSrc bool
+	// since is when this sandbox took its source address, as far as the
+	// flow sets are concerned (ReadFlows): its first attach there, or
+	// sandboxd's confirmation after a restart. Zero until then: a holder
+	// restored from a snapshot is credited with nothing (the snapshot may
+	// be a write behind a handover).
+	since time.Time
 }
 
 // kernelBlocked is the block state that belongs in @blocked_src. The restart
@@ -105,6 +111,9 @@ type Gateway struct {
 	mu    sync.RWMutex
 	byID  map[string]*entry
 	bySrc map[netip.Addr]string
+	// past is, by source, the sandboxes that left it cleanly within the
+	// last FlowSetTTL: their flow elements still go to them (ReadFlows).
+	past map[netip.Addr][]tenure
 
 	learnedMu sync.Mutex
 	learned   map[string]map[learnKey]time.Time // shadow of allow_learned and bin_learned (D18)
@@ -164,6 +173,7 @@ func New(opts Options) *Gateway {
 		now:            opts.Now,
 		byID:           map[string]*entry{},
 		bySrc:          map[netip.Addr]string{},
+		past:           map[netip.Addr][]tenure{},
 		locks:          map[string]*sbLock{},
 		learned:        map[string]map[learnKey]time.Time{},
 		binNames:       map[string]map[learnKey]string{},
@@ -438,7 +448,9 @@ func (g *Gateway) Attach(spec Spec) error {
 	}
 	if owned && prevOwner != spec.ID {
 		g.log.Warn("egress: attach purges previous owner of recycled ip", "ip", spec.IP, "previous", prevOwner, "sandbox_id", spec.ID)
-		if err := g.purge(prevOwner); err != nil {
+		// Not clean: the address reached a new sandbox before the old one
+		// was detached, so the flows left on it may be either's.
+		if err := g.purge(prevOwner, false); err != nil {
 			return err
 		}
 	}
@@ -452,6 +464,9 @@ func (g *Gateway) Attach(spec Spec) error {
 	if g.cleanupPending(spec.IP) {
 		nu.blocked |= BlockCleanup
 	}
+	// A new holder's time at the address starts before its first kernel
+	// write, and after a previous owner's ended (the purge above).
+	at := g.now()
 	var ops []Op
 	if old != nil && old.spec.IP != spec.IP {
 		ops = append(ops, diffOps(old, nil)...)
@@ -468,7 +483,16 @@ func (g *Gateway) Attach(spec Spec) error {
 	policyChanged := old != nil && (old.hash != nu.hash)
 	g.mu.Lock()
 	if old != nil && old.spec.IP != spec.IP && g.bySrc[old.spec.IP] == spec.ID {
+		// A move ends its time at the old address with nothing kept:
+		// sandboxd moved it because the runtime gave it a new address, so
+		// the old one may have reached another sandbox first.
 		delete(g.bySrc, old.spec.IP)
+	}
+	nu.since = at
+	if old != nil && old.spec.IP == spec.IP && !old.since.IsZero() {
+		// The same holder, still at its address: a policy change or a
+		// retried attach doesn't start its time over.
+		nu.since = old.since
 	}
 	g.byID[spec.ID] = nu
 	g.bySrc[spec.IP] = spec.ID
@@ -562,8 +586,23 @@ func (g *Gateway) Update(spec Spec) error {
 	return g.Attach(spec)
 }
 
-// Detach removes a sandbox, but only if ip is still its source (D5).
-func (g *Gateway) Detach(id string, ip netip.Addr) error {
+// AddressHeld and AddressFreed are a Detach's held argument.
+const (
+	// AddressHeld: the sandbox still has the address as sandboxd detaches
+	// it (a runtime.AddressObserver's ReleasingAddress, which comes before
+	// the runtime frees it, or a running sandbox leaving gateway mode).
+	AddressHeld = true
+	// AddressFreed: the address may be gone already, and maybe another
+	// sandbox's (a teardown after the runtime freed it, a retry).
+	AddressFreed = false
+)
+
+// Detach removes a sandbox, but only if ip is still its source (D5). held
+// says whether the sandbox still has ip as sandboxd sends the call. Only
+// then are the flow elements made at ip until now its own (ReadFlows);
+// otherwise the address may have reached another sandbox first, whose
+// packets met this sandbox's entry, so nothing more is credited to it.
+func (g *Gateway) Detach(id string, ip netip.Addr, held bool) error {
 	g.opMu.RLock()
 	defer g.opMu.RUnlock()
 	unlock := g.lockSandbox(id)
@@ -575,7 +614,7 @@ func (g *Gateway) Detach(id string, ip netip.Addr) error {
 		g.log.Info("egress: detach skipped, ip owned by another sandbox", "ip", ip, "sandbox_id", id, "owner", owner)
 		return nil
 	}
-	return g.purge(id)
+	return g.purge(id, held)
 }
 
 // purge removes every trace of a sandbox: set elements, learned elements,
@@ -583,7 +622,17 @@ func (g *Gateway) Detach(id string, ip netip.Addr) error {
 // its lock, or are purging a previous owner from inside another sandbox's
 // Attach. Learned and conntrack cleanup that fails stays pending; the next
 // Attach of that source must finish it first.
-func (g *Gateway) purge(id string) error {
+//
+// clean is sandboxd's word that the sandbox still has its address as it
+// leaves (a Detach with AddressHeld): the flow elements made there until
+// now still go to it. Every other purge is not clean, and nothing more is
+// credited to the old holder: a Detach after the address was freed (a
+// Docker container with no pause netns, such as gVisor, at a destroy,
+// stop or die; a retried Detach), or a new owner's Attach. In those the
+// address may have reached another sandbox while this one's entry was
+// still there (TODOS.md: an address freed before sandboxd detaches its
+// sandbox).
+func (g *Gateway) purge(id string, clean bool) error {
 	g.mu.RLock()
 	old := g.byID[id]
 	g.mu.RUnlock()
@@ -595,7 +644,14 @@ func (g *Gateway) purge(id string) error {
 			return fmt.Errorf("%w: detach %s: %v", ErrUnavailable, id, err)
 		}
 	}
+	// After the kernel write: the source is out of every set now, so no
+	// later packet from it reaches a flow set.
+	until := g.now()
 	g.mu.Lock()
+	if clean && g.byID[id] == old {
+		// Once: a concurrent purge of the same entry records nothing.
+		g.endTenureLocked(old, until)
+	}
 	delete(g.byID, id)
 	if g.bySrc[old.spec.IP] == id {
 		delete(g.bySrc, old.spec.IP)
@@ -740,6 +796,7 @@ func (g *Gateway) SyncFrom(tok SyncToken, specs []Spec) error {
 		}
 	}
 	g.mu.RUnlock()
+	at := g.now()
 	if err := g.replaceManaged(next); err != nil {
 		return err
 	}
@@ -750,6 +807,17 @@ func (g *Gateway) SyncFrom(tok SyncToken, specs []Spec) error {
 	for id, e := range next {
 		e.inBlockedSrc = e.kernelBlocked()
 		g.bySrc[e.spec.IP] = id
+		// A holder this gateway already confirmed at the same address
+		// keeps its time there (a newer attach's copy has its own); any
+		// other starts now. One the Sync drops or moves ends with nothing
+		// more credited: the gateway missed how it left, so the flows left
+		// on its address may be a later sandbox's.
+		if p := prev[id]; e.since.IsZero() && p != nil && p.spec.IP == e.spec.IP {
+			e.since = p.since
+		}
+		if e.since.IsZero() {
+			e.since = at
+		}
 	}
 	// The snapshot covers every write up to since.
 	for id, w := range g.writes {
@@ -1055,8 +1123,13 @@ func (g *Gateway) Restore(specs []Spec) error {
 		next[s.ID] = e
 		bySrc[s.IP] = s.ID
 	}
+	// The restored holders are unconfirmed (since is zero) and no past
+	// holder is known: the snapshot is debounced, so a crash can lose a
+	// handover, and a flow element from before sandboxd's Sync goes to no
+	// one (ReadFlows).
 	g.mu.Lock()
 	g.byID, g.bySrc = next, bySrc
+	g.past = map[netip.Addr][]tenure{}
 	g.mu.Unlock()
 	return nil
 }

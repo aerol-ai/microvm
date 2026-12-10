@@ -237,7 +237,7 @@ func TestPendingCleanupBlocksTheNextOwner(t *testing.T) {
 		}
 		return nil
 	})
-	if err := g.Detach("old", ipA); err != nil {
+	if err := g.Detach("old", ipA, AddressHeld); err != nil {
 		t.Fatalf("detach itself succeeds: %v", err)
 	}
 	if err := g.Attach(allowSpec("new", ipA, "pypi.org")); err == nil {
@@ -296,7 +296,7 @@ func TestSandboxLocksAreReleased(t *testing.T) {
 		if err := g.Attach(allowSpec(id, ipA, "pypi.org")); err != nil {
 			t.Fatal(err)
 		}
-		if err := g.Detach(id, ipA); err != nil {
+		if err := g.Detach(id, ipA, AddressHeld); err != nil {
 			t.Fatal(err)
 		}
 	}

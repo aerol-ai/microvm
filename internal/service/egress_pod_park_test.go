@@ -108,6 +108,11 @@ func TestDetachParked(t *testing.T) {
 	if _, ok := rg.gw.Source(netip.MustParseAddr(ip)); ok {
 		t.Fatal("still held after DetachParked")
 	}
+	// No tenant code ran behind the parked entry: it keeps no time at the
+	// address for flows to be filed under.
+	if held := rg.heldFor(parkedName); len(held) != 1 || held[0] != egress.AddressFreed {
+		t.Fatalf("parked detach held flags %v, want one %v", held, egress.AddressFreed)
+	}
 	svc.DetachParked(ctx, parkedName, "not-an-ip")
 	if err := svc.AttachParked(ctx, parkedName, "not-an-ip"); err == nil {
 		t.Fatal("a bad address was attached")

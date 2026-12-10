@@ -80,17 +80,22 @@ func Open(path string) (*Store, error) {
 // databases can still use Open and configure the cipher later with
 // SetSecretCipher, but production startup must use this entry point so warm
 // upgrades can seal legacy values before the plaintext columns are removed.
-func OpenWithSecretCipher(path string, secretCipher *secrets.Cipher) (*Store, error) {
-	return open(path, secretCipher)
+// opts are the daemon's store settings (WithWALSizeLimit).
+func OpenWithSecretCipher(path string, secretCipher *secrets.Cipher, opts ...Option) (*Store, error) {
+	return open(path, secretCipher, opts...)
 }
 
-func open(path string, secretCipher *secrets.Cipher) (*Store, error) {
-	return openWith(path, secretCipher, newerSchemaMigrations)
+func open(path string, secretCipher *secrets.Cipher, opts ...Option) (*Store, error) {
+	return openWith(path, secretCipher, newerSchemaMigrations, opts...)
 }
 
 // openWith opens the store with newer as the migrations after the legacy
 // baseline. Production passes newerSchemaMigrations; tests pass their own.
-func openWith(path string, secretCipher *secrets.Cipher, newer []schemaMigration) (*Store, error) {
+func openWith(path string, secretCipher *secrets.Cipher, newer []schemaMigration, opts ...Option) (*Store, error) {
+	var o openOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	// The DB stores encrypted secrets and sandbox metadata.
 	// Lock the directory and file to owner-only so a custom DBPath, a dev
 	// run on a shared host, or any setup that doesn't go through the
@@ -105,7 +110,7 @@ func openWith(path string, secretCipher *secrets.Cipher, newer []schemaMigration
 		return nil, fmt.Errorf("chmod db directory: %w", err)
 	}
 
-	db, err := sql.Open("sqlite3", sqliteDSN(path))
+	db, err := openWriterDB(sqliteDSN(path), o)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}

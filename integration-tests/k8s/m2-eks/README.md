@@ -328,6 +328,7 @@ Settings (each is checked before anything runs):
 | `M2E_KVM_TYPE`, `M2E_NITRO_TYPE`, `M2E_SYSTEM_TYPE` | m8i.xlarge, m7i.xlarge, m7i.xlarge | machine types |
 | `M2E_NITRO_POOL` | 6G@0 on an xlarge | the Nitro memory pool |
 | `M2E_GUEST_DIR` | none | the Nitro guest files (needed by `nitro` and `confidential`) |
+| `M2E_DB_WAL_LIMIT` | unset | the KVM workers' store WAL size limit, in bytes (`worker.database.walSizeLimit`; off, as the chart ships it). `0` cuts the WAL back after each checkpoint, so the warm creates after pause/resume read nothing back from disk. The `kvm-install` line says when it is on |
 | `M2E_N1_COLD`, `M2E_N1_WARM`, `M2E_N1_BURST`, `M2E_N1_EXEC` | 20, 20, 10, 20 | N1's counts |
 | `M2E_SPA_CYCLES`, `M2E_SPA_IDLE` | 40, 20 | SP-A's pause/resume cycles |
 | `M2E_SPA_DIAG` | 0 | 1: `kvm-n1` also runs an ungraded warm phase right after the template creates, before pause/resume (its lines `SPA EARLY`), and samples each worker every second from its runtime container (`evidence/kvm-n1/io-<pod>.txt`): the node's Dirty memory and io pressure, the state volume's disk, and sandboxd's cgroup (memory.stat's anon, file and refaults, io.stat's reads, cpu.stat's throttling), the WAL's size and how much of it is cached (walcore, copied into each worker on `kubectl exec`'s stdin). The report cuts the samples into the bench's phases. About a minute more, inside the step's 30-minute budget (cost.py unchanged) |
