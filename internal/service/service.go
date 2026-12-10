@@ -372,6 +372,12 @@ type Service struct {
 	// platform volumes. Non-nil only when the daemon wired a backend reclaimer;
 	// nil leaves the pending_volume_deletions ledger for an external reconciler.
 	volumeReclaimer VolumeReclaimer
+	// volumeDeleteRetries tracks the retries finishSandboxVolumeDeletes runs
+	// in the background, so a test can wait for them to end before it
+	// restores what they read or closes the store they write. The daemon
+	// does not wait: each retry ends within a minute, and the reclaim sweep
+	// finishes any delete a stopped retry leaves.
+	volumeDeleteRetries sync.WaitGroup
 	// snapshotPusher + snapshotPushReconciler are non-nil only when
 	// cfg.SnapshotPushEnabled is true. The snapshot-create path checks
 	// snapshotPusher for nil to decide whether to mark a new row as
