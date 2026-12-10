@@ -1,10 +1,13 @@
 package clusterroute
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -45,7 +48,7 @@ func TestWrapSnapshot(t *testing.T) {
 
 	t.Run("nil service serves locally", func(t *testing.T) {
 		h, ran := local()
-		WrapSnapshot(nil, name, writeErr, h).ServeHTTP(httptest.NewRecorder(), snapReq(false))
+		WrapSnapshot(nil, name, writeErr, h, nil).ServeHTTP(httptest.NewRecorder(), snapReq(false))
 		if !*ran {
 			t.Fatal("expected local serve with a nil service")
 		}
@@ -55,7 +58,7 @@ func TestWrapSnapshot(t *testing.T) {
 		svc := svcWith(t, nil)
 		svc.ClearClusterForTest()
 		h, ran := local()
-		WrapSnapshot(svc, name, writeErr, h).ServeHTTP(httptest.NewRecorder(), snapReq(false))
+		WrapSnapshot(svc, name, writeErr, h, nil).ServeHTTP(httptest.NewRecorder(), snapReq(false))
 		if !*ran {
 			t.Fatal("expected local serve with no cluster client")
 		}
@@ -65,7 +68,7 @@ func TestWrapSnapshot(t *testing.T) {
 		stub := &snapStub{Noop: cluster.NewNoop("self", "", ""), lookupErr: errors.New("boom")}
 		h, _ := local()
 		rr := httptest.NewRecorder()
-		WrapSnapshot(svcWith(t, stub), name, writeErr, h).ServeHTTP(rr, snapReq(false))
+		WrapSnapshot(svcWith(t, stub), name, writeErr, h, nil).ServeHTTP(rr, snapReq(false))
 		if rr.Code != http.StatusServiceUnavailable {
 			t.Fatalf("code = %d, want 503 on lookup error", rr.Code)
 		}
@@ -74,7 +77,7 @@ func TestWrapSnapshot(t *testing.T) {
 	t.Run("no home entry serves locally", func(t *testing.T) {
 		stub := &snapStub{Noop: cluster.NewNoop("self", "", "")} // found=false
 		h, ran := local()
-		WrapSnapshot(svcWith(t, stub), name, writeErr, h).ServeHTTP(httptest.NewRecorder(), snapReq(false))
+		WrapSnapshot(svcWith(t, stub), name, writeErr, h, nil).ServeHTTP(httptest.NewRecorder(), snapReq(false))
 		if !*ran {
 			t.Fatal("expected local serve when no home entry")
 		}
@@ -83,7 +86,7 @@ func TestWrapSnapshot(t *testing.T) {
 	t.Run("self is the home, serves locally", func(t *testing.T) {
 		stub := &snapStub{Noop: cluster.NewNoop("self", "", ""), home: "self", found: true}
 		h, ran := local()
-		WrapSnapshot(svcWith(t, stub), name, writeErr, h).ServeHTTP(httptest.NewRecorder(), snapReq(false))
+		WrapSnapshot(svcWith(t, stub), name, writeErr, h, nil).ServeHTTP(httptest.NewRecorder(), snapReq(false))
 		if !*ran {
 			t.Fatal("expected local serve when this node is the home")
 		}
@@ -92,7 +95,7 @@ func TestWrapSnapshot(t *testing.T) {
 	t.Run("empty resolved name serves locally", func(t *testing.T) {
 		stub := &snapStub{Noop: cluster.NewNoop("self", "", ""), home: "node-b", found: true, members: []cluster.Member{peer}}
 		h, ran := local()
-		WrapSnapshot(svcWith(t, stub), func(*http.Request) string { return "" }, writeErr, h).ServeHTTP(httptest.NewRecorder(), snapReq(false))
+		WrapSnapshot(svcWith(t, stub), func(*http.Request) string { return "" }, writeErr, h, nil).ServeHTTP(httptest.NewRecorder(), snapReq(false))
 		if !*ran {
 			t.Fatal("expected local serve when the name cannot be resolved")
 		}
@@ -102,7 +105,7 @@ func TestWrapSnapshot(t *testing.T) {
 		stub := &snapStub{Noop: cluster.NewNoop("self", "", ""), home: "node-b", found: true, members: []cluster.Member{peer}}
 		h, ran := local()
 		rr := httptest.NewRecorder()
-		WrapSnapshot(svcWith(t, stub), name, writeErr, h).ServeHTTP(rr, snapReq(false))
+		WrapSnapshot(svcWith(t, stub), name, writeErr, h, nil).ServeHTTP(rr, snapReq(false))
 		if *ran {
 			t.Fatal("served locally, expected a forward")
 		}
@@ -115,7 +118,7 @@ func TestWrapSnapshot(t *testing.T) {
 		stub := &snapStub{Noop: cluster.NewNoop("self", "", ""), home: "node-b", found: true, members: []cluster.Member{peer}}
 		h, _ := local()
 		rr := httptest.NewRecorder()
-		WrapSnapshot(svcWith(t, stub), name, writeErr, h).ServeHTTP(rr, snapReq(true))
+		WrapSnapshot(svcWith(t, stub), name, writeErr, h, nil).ServeHTTP(rr, snapReq(true))
 		if rr.Code != http.StatusMisdirectedRequest {
 			t.Fatalf("code = %d, want 421 on a forwarding loop", rr.Code)
 		}
@@ -126,7 +129,7 @@ func TestWrapSnapshot(t *testing.T) {
 		stub := &snapStub{Noop: cluster.NewNoop("self", "", ""), home: "node-b", found: true, members: []cluster.Member{dead}}
 		h, _ := local()
 		rr := httptest.NewRecorder()
-		WrapSnapshot(svcWith(t, stub), name, writeErr, h).ServeHTTP(rr, snapReq(false))
+		WrapSnapshot(svcWith(t, stub), name, writeErr, h, nil).ServeHTTP(rr, snapReq(false))
 		if rr.Code != http.StatusServiceUnavailable || stub.forwarded {
 			t.Fatalf("code=%d forwarded=%v, want 503 and no forward for a dead home node", rr.Code, stub.forwarded)
 		}
@@ -136,9 +139,43 @@ func TestWrapSnapshot(t *testing.T) {
 		stub := &snapStub{Noop: cluster.NewNoop("self", "", ""), home: "node-gone", found: true, members: []cluster.Member{peer}}
 		h, _ := local()
 		rr := httptest.NewRecorder()
-		WrapSnapshot(svcWith(t, stub), name, writeErr, h).ServeHTTP(rr, snapReq(false))
+		WrapSnapshot(svcWith(t, stub), name, writeErr, h, nil).ServeHTTP(rr, snapReq(false))
 		if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("x-should-retry") != "false" {
 			t.Fatalf("code=%d x-should-retry=%q, want 503/false when the home node is gone", rr.Code, rr.Header().Get("x-should-retry"))
 		}
 	})
+}
+
+// The snapshot route's refusals name no node and no internal address:
+// tenants never see node names. The node, and the lookup's own error, go
+// to the log.
+func TestWrapSnapshotRefusalsNameNoNode(t *testing.T) {
+	name := func(r *http.Request) string { return r.PathValue("id") }
+	for _, tc := range []struct {
+		name string
+		stub *snapStub
+		hide string
+	}{
+		{"lookup error", &snapStub{Noop: cluster.NewNoop("self", "", ""), lookupErr: errors.New(`Post "https://10.0.3.17:7443/internal/snapshot-home": EOF`)}, "10.0.3.17"},
+		{"home node unavailable", &snapStub{Noop: cluster.NewNoop("self", "", ""), home: "node-b", found: true, members: []cluster.Member{{NodeID: "node-b", Alive: false}}}, "node-b"},
+		{"home node left", &snapStub{Noop: cluster.NewNoop("self", "", ""), home: "node-gone", found: true, members: []cluster.Member{{NodeID: "node-b", APIURL: "http://node-b", Alive: true}}}, "node-gone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetRefusalLogs(t)
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			h, _ := local()
+			rr := httptest.NewRecorder()
+			WrapSnapshot(svcWith(t, tc.stub), name, writeErr, h, logger).ServeHTTP(rr, snapReq(false))
+			if rr.Code != http.StatusServiceUnavailable {
+				t.Fatalf("code = %d, want 503", rr.Code)
+			}
+			if strings.Contains(rr.Body.String(), tc.hide) {
+				t.Fatalf("answer %q names %q", rr.Body.String(), tc.hide)
+			}
+			if !strings.Contains(logs.String(), tc.hide) {
+				t.Fatalf("log %q lacks %q", logs.String(), tc.hide)
+			}
+		})
+	}
 }

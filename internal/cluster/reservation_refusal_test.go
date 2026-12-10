@@ -402,3 +402,35 @@ func TestAgentSelectPlacementCarriesArtifactNodeUnavailable(t *testing.T) {
 		})
 	}
 }
+
+// A server on an older build sends the mixed-node topology refusal with the
+// node ids. The agent passes that refusal on to the tenant, so it sends
+// this build's count instead and keeps ErrInvalidTopology (the API's 503
+// with Retry-After). A current server's text passes as it is.
+func TestAgentSelectPlacementDropsNodesFromAnOlderTopologyRefusal(t *testing.T) {
+	current := (&mixedTopologyError{live: 11, nodes: []string{"wkr-mixed-1", "wkr-mixed-2"}}).Error()
+	for _, tc := range []struct {
+		name   string
+		server string
+	}{
+		{"current server", current},
+		{"older server", ErrInvalidTopology.Error() + ": clusters with more than 10 live nodes cannot include mixed or hybrid-role nodes (live=11 nodes=wkr-mixed-1,wkr-mixed-2); use dedicated server, worker, and ingress roles"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := newAgentControlPlaneHarness(t, (&agentControlPlaneCapture{}).handler(t, func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != PublicInternalSelectPlacementPath {
+					return false
+				}
+				_ = json.NewEncoder(w).Encode(SelectPlacementResponse{Error: tc.server})
+				return true
+			}), Member{NodeID: "gw", Alive: true, Role: config.NodeRoleIngress})
+			_, err := agent.SelectPlacement(capacity.Request{CPU: 1})
+			if !errors.Is(err, ErrInvalidTopology) || err.Error() != current {
+				t.Fatalf("agent err = %v, want ErrInvalidTopology with %q", err, current)
+			}
+			if strings.Contains(err.Error(), "wkr-mixed") {
+				t.Fatalf("agent err = %q names a node", err)
+			}
+		})
+	}
+}
