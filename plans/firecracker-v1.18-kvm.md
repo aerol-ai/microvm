@@ -634,13 +634,23 @@ again and starts nothing. The steps:
   finishes the job with a start before the sandbox moves.
   The stop may skip writing the memory file, since this binary can't load
   it; its disks are synced first (§4.3) as for any stop.
-- **a stopped sandbox:** starts it (a fresh boot) and stops it again, now
-  in the node's format. The second stop keeps the first one's reason
-  (`StatusReason`, for example `idle`) and wake setting (`WakeArmed`,
-  `pkg/models/types.go:1188-1194`), so a serverless sandbox still wakes
+- **a stopped sandbox:** before the start, the source saves the stop's
+  reason (`StatusReason`, for example `idle`) and wake setting
+  (`WakeArmed`, `pkg/models/types.go:1188-1194`) in the sandbox's row: a
+  new nullable column, `conversion_restore`, holding
+  `{"reason": …, "wake_armed": …}`. It then starts the sandbox (a fresh
+  boot), stops it again in the node's format with the saved reason and
+  wake setting, and clears the column. A serverless sandbox still wakes
   on its next request. A crash between the start and the stop leaves it
-  running in the node's format; the next pass moves it running, and its
-  audit record (below) names the conversion.
+  running with the column set. The source answers `needs_conversion` for
+  a running sandbox with the column set, so the next pass, under any
+  leader, sends `convert` again, and it finishes the job: stop with the
+  saved values, clear the column, then the move.
+- **The user's action wins.** A user's start or stop
+  (`StartSandbox`, `StopSandbox`, `internal/service/service.go:4290`,
+  :4676) clears `conversion_restore`, under the same lifecycle lock. So a
+  `convert` never stops a sandbox its user started on purpose, and never
+  overwrites a reason the user's own stop wrote.
 
 Either way it ends as it began, running or stopped, with its disks kept.
 Its running programs and its /tmp are lost, as on any fresh boot. The same
@@ -670,11 +680,20 @@ the Kubernetes operator's machine turn both get it (fact 14).
 - **Only the format.** A conversion runs only when the format is the one
   thing in the way. A sandbox that also needs another CPU type, build or
   KMS key still "cannot move yet", as today.
-- **Retries.** A second `convert` (a retry, or a new leader) finds the
-  sandbox converting (`converting`), already in the node's format (it does
-  nothing), or stopped with reason `format_conversion` (it starts it). A
-  worker too old to know the action answers an error, and the sandbox
-  stays "cannot move yet".
+- **Retries.** A second `convert` (a retry, or a new leader) is checked
+  against `Incarnations` first, as the first one was. It then finds the
+  sandbox converting (`converting`), stopped with reason
+  `format_conversion` (it starts it), running with `conversion_restore`
+  set (it stops it with the saved values and clears the column), or
+  already in the node's format with nothing saved (it does nothing). Each
+  of these steps is safe to repeat. A worker too old to know the action
+  answers an error, and the sandbox stays "cannot move yet".
+- **The new column.** `conversion_restore` is added the
+  `/add-store-column` way: an idempotent `ALTER TABLE sandboxes ADD
+  COLUMN`, as `wake_armed` was (`internal/store/store.go:1025`), the row
+  scanners, and a regression test. It is local to the node, like
+  `wake_armed`, and is always clear before a move, so no move carries
+  it. A node rolled back to a release without the column ignores it.
 - **The new stop reason.** Status reasons are part of the API
   (`pkg/models/types.go:42-45`): `format_conversion` goes in each SDK's
   list of reasons, in the lifecycle docs' reason table and in the
@@ -923,7 +942,9 @@ probe runs; nothing new runs on the create path.
   owner-watcher change. No-op with `EnableCluster=false`.
 - **Lazy bootstrap.** The probe uses the `atomic.Bool` + `sync.Mutex`
   pattern; a failure is not latched.
-- **Store.** One new column through `/add-store-column`.
+- **Store.** Two new columns, each through `/add-store-column`:
+  `snapshot_format` on `firecracker_templates` (§4.4, A4) and
+  `conversion_restore` on `sandboxes` (§4.5, A8).
 
 ## 7. Two releases, eleven PRs
 
@@ -944,7 +965,7 @@ node run A first.
 | A5 | `feat(cluster): move a sandbox only to a node that can load its snapshot` | §4.5: the heartbeat field, `snapshotTargetFits`, the same-format pass in `pickSnapshotTarget`, the per-sandbox check and `needs_conversion` answer at export, `moveManifestRefusal`, the format filled at export | next to `internal/cluster/snapshot_move.go`: fits and refusals by table (same, loadable older minor, newer, unknown target, no source format); the same-format target wins; an old heartbeat (no field) still fits between same-build nodes that both report none; a stale heartbeat that names a loadable format while the target's binary changed is still refused at import; driver: export answers `needs_conversion` for an old VM or an old stop and stops nothing; import refuses an unloadable or empty format before the memory file; export fills an empty format |
 | A6 | `feat(upgrade): aerolvm upgrade carries firecracker, jailer and the guest kernel` | §4.6: the four roles, their paths, the replace rule with the embedded pin list, the two pairs, ownership and mode, `swapOrder`, the release assets, `release.yml` shipping them | `internal/nodeupgrade` tests: each role swapped and kept as `.prev`; an operator's own file kept and reported; firecracker and jailer both or neither, kernel and config both or neither; a swapped file keeps root ownership and its mode, and passes the root helper's file rule (`checkRootBinaryFile`: root's plain file that no one else can write) in privilege mode split; a rollback restores them; the pin list equals `versions.env` and `install.sh`; the asset pattern takes the new names |
 | A7 | `feat(upgrade): start and stop unflushed sandboxes before the Firecracker swap` | §4.3, second half: the service operation, its `startCause`, its budget in the request; the local and cluster routes and the node's internal route; `BeforeStop` as the pre-step then `serverStopGuard`; `sandboxd upgrade prepare`; the operator's call before `swapAgent` | which sandboxes are picked (by manifest); one at a time; a sandbox started by its user meanwhile is skipped under the lock; reason and wake kept; no quota check, `LastActiveAt` kept, no usage window; the budget stops it cleanly and the rest fall to D13; a concurrent call gets the running run's progress; a second run does nothing; the pre-step runs before `serverStopGuard`, and its failure never ends the upgrade; no hook when sandboxd was not running; the cluster route forwards to the named node, refuses sandbox IDs and acts only on that node's sandboxes, and needs `permFleet`; the local route needs `permFleet` and answers in cluster mode; the internal route answers a server's certificate and gives a worker's certificate 403; the operator calls it before the swap and goes on at a 404 |
-| A8 | `feat(cluster): convert a snapshot no node can load on its own node during a drain` | §4.5, D10: the `convert` move action, the leader's choice to send it, the source's start and stop, the `format_conversion` stop reason (server, five SDKs, docs), the audit record and metric, capacity and deadline rules | next to `internal/cluster/decommission.go`: a sandbox whose only blocker is the format is converted, then moved; one blocked by CPU type, build or KMS key is not converted; no `convert` is sent when no live target can load the source node's own format; a `convert` whose incarnation is stale stops nothing; the deadline's last try includes the conversion while the pass's time lasts; a repeat `convert` while one runs answers `converting` and starts nothing; a `convert` after it finished does nothing; a worker that doesn't know the action leaves it "cannot move yet". Next to `internal/service/decommission.go`: a running sandbox is stopped with reason `format_conversion` and booted fresh, a stopped one booted fresh and stopped again with its first reason and `WakeArmed`; it ends running or stopped as it began; a crash after the stop leaves reason `format_conversion`, and the next `convert` starts it; one audit record of `node.snapshot_format_conversion`; no quota check; no room on the source waits for the next pass |
+| A8 | `feat(cluster): convert a snapshot no node can load on its own node during a drain` | §4.5, D10: the `convert` move action, the leader's choice to send it, the source's start and stop, the `format_conversion` stop reason (server, five SDKs, docs), a store change (the nullable `conversion_restore` column on `sandboxes`, added the `/add-store-column` way), the audit record and metric, capacity and deadline rules | next to `internal/cluster/decommission.go`: a sandbox whose only blocker is the format is converted, then moved; one blocked by CPU type, build or KMS key is not converted; no `convert` is sent when no live target can load the source node's own format; a `convert` whose incarnation is stale stops nothing; the deadline's last try includes the conversion while the pass's time lasts; a repeat `convert` while one runs answers `converting` and starts nothing; a `convert` after it finished does nothing; a worker that doesn't know the action leaves it "cannot move yet". Next to `internal/service/decommission.go`: a running sandbox is stopped with reason `format_conversion` and booted fresh, a stopped one booted fresh and stopped again with its first reason and `WakeArmed`; it ends running or stopped as it began; a crash after the stop leaves reason `format_conversion`, and the next `convert` starts it; a stopped sandbox's reason and `WakeArmed` are saved in `conversion_restore` before the start, and the column is clear when it ends; a crash after the start leaves it running with the column set, and the next `convert`, under a new leader too, stops it with the saved values, clears the column, and only then does it move; a user's start or stop in between clears the column, and a later `convert` neither stops it nor changes its reason; a repeated `convert` at each step ends in the same state; a stale incarnation touches neither the sandbox nor the column; one audit record of `node.snapshot_format_conversion`; no quota check; no room on the source waits for the next pass. Next to `internal/store/store_test.go`: the column is added idempotently (the migration run twice), reads null on an old row, and round-trips through set, read and clear |
 
 ### Release B (the switch)
 
