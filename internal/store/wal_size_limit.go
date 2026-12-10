@@ -35,9 +35,10 @@ type openOptions struct {
 // about 47 pages each from disk (0.5 ms each on gp3), and the warm create
 // p50 went from 95.9 to 103.8 ms in live run m2e-1210a. With 0 each frame
 // after that first commit goes past the end of the file, where there is
-// nothing to read (temp-benchmark/kvm-warm-wal-evict: 47 reads per create
-// to 0). The cost is one ftruncate per WAL cycle (about every 1,000
-// frames) and new disk blocks for the file as it grows back.
+// nothing to read (a store bench that drops the WAL from the page cache
+// went from about 42 reads per warm create to 0). The cost is one
+// ftruncate per WAL cycle (about every 1,000 frames) and new disk blocks
+// for the file as it grows back.
 //
 // Only the writer needs it: SQLite cuts the WAL in a commit (and on close
 // in persistent-WAL mode, which this store does not use), and the read

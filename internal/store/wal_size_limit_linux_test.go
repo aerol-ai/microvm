@@ -17,9 +17,9 @@ import (
 // The reason for SB_DB_WAL_SIZE_LIMIT, measured: once the WAL has left the
 // page cache, commits that go over its old pages read them from disk first
 // (a WAL frame is 4120 bytes, so it never covers a whole 4 KiB page), and
-// commits that go past the end of a WAL cut back to 0 read nothing. This
-// is the method of temp-benchmark/kvm-warm-wal-evict, which found 47 reads
-// per warm create after a KVM worker's pause/resume pushed the WAL out.
+// commits that go past the end of a WAL cut back to 0 read nothing. A KVM
+// worker's pause/resume pushes the WAL out the same way; live run
+// m2e-1210a then saw about 47 disk reads per warm create.
 
 // procReadBytes is read_bytes from /proc/self/io: what this process made the
 // block layer read, including a buffered write's read of a partly written
