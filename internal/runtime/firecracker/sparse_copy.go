@@ -234,12 +234,14 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// copyFileHashed is copyFile that also returns the copy's sha256 and size,
-// the same answer hashFile(dst) gives, made from the bytes it copies.
+// copyFileHashed is copyChrootFile that also returns the copy's sha256 and
+// size, the same answer hashFile(dst) gives, made from the bytes it
+// copies. It copies a snapshot out of a VM's jailer chroot, so it opens
+// src without following a link (openNoFollow).
 func copyFileHashed(src, dst string) (fileSum, error) {
 	h := sha256.New()
 	counted := &countingWriter{w: h}
-	if err := copyFileSum(src, dst, counted); err != nil {
+	if err := copyFrom(openNoFollow, src, dst, counted); err != nil {
 		return fileSum{}, err
 	}
 	return fileSum{digest: hex.EncodeToString(h.Sum(nil)), size: counted.n}, nil
