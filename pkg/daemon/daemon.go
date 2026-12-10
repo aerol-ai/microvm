@@ -2542,7 +2542,17 @@ func (a *templateResolverAdapter) Resolve(ctx context.Context, id string) (*fcru
 		// Set only when the snapshot's guest has a writable root: then
 		// each clone's overlay disk starts as a copy of this image.
 		SnapshotOverlayPath: service.TemplateSnapshotOverlayPath(t),
+		ReadyAt:             templateReadyAt(t),
+		Unhealthy:           t.Status == models.TemplateStatusUnhealthy,
 	}, nil
+}
+
+// templateReadyAt is when t last became ready; zero when it never did.
+func templateReadyAt(t *models.Template) time.Time {
+	if t.ReadyAt == nil {
+		return time.Time{}
+	}
+	return *t.ReadyAt
 }
 
 // firecrackerTemplateSnapshotterAdapter satisfies
