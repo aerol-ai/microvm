@@ -797,13 +797,18 @@ func TestStartLiftsAFreezeTheStopOwes(t *testing.T) {
 		flush          time.Duration
 		losePostResume bool
 		startWithin    time.Duration // 0: Start's context has no deadline
+		// afterTheFlush: Start comes once the flush has ended, on a driver
+		// with no post_resume bound set, so the thaw is answered within
+		// its fallback bound.
+		afterTheFlush bool
 	}{
-		{"post_resume reaches the agent", 2 * time.Second, false, 0},
-		{"post_resume is lost", 2 * time.Second, true, 0},
-		{"a 5 s Start while a 15 s flush still runs", 15 * time.Second, true, 5 * time.Second},
+		{"post_resume reaches the agent", 2 * time.Second, false, 0, false},
+		{"post_resume is lost", 2 * time.Second, true, 0, false},
+		{"a 5 s Start while a 15 s flush still runs", 15 * time.Second, true, 5 * time.Second, false},
+		{"a Start after the flush, with no post_resume bound set", 2 * time.Second, true, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			id := "sb-owed-" + strings.NewReplacer(" ", "-", ".", "").Replace(tc.name)
+			id := "sb-owed-" + strings.NewReplacer(" ", "-", ".", "", ",", "").Replace(tc.name)
 			f, ip, _, logs := guestSyncFixture(t, id, "")
 			// The freeze is cut at 1.5 s, with no time left to thaw.
 			guest := &guestModel{locks: true, freezeTakes: tc.flush}
@@ -822,6 +827,10 @@ func TestStartLiftsAFreezeTheStopOwes(t *testing.T) {
 				t.Fatalf("thaw_owed=%v, frozen=%v after a stop with no time to thaw; want both", manifest.ThawOwed, guest.stillFrozen())
 			}
 			guest.setLosePostResume(tc.losePostResume)
+			if tc.afterTheFlush {
+				time.Sleep(time.Until(guest.flushEnds()))
+				f.driver.cfg.PostResumeTimeout = 0
+			}
 			startCtx := context.Background()
 			if tc.startWithin > 0 {
 				var cancelStart context.CancelFunc
@@ -835,6 +844,9 @@ func TestStartLiftsAFreezeTheStopOwes(t *testing.T) {
 			ended := time.Now()
 			if guest.stillFrozen() {
 				t.Fatalf("the guest is still frozen after Start; ops %v", vsockOps(t, f.vsock))
+			}
+			if tc.afterTheFlush && !strings.Contains(logs.String(), "lifted the freeze the stop owed") {
+				t.Fatalf("the owed thaw was not answered:\n%s", logs.String())
 			}
 			if tc.startWithin == 0 {
 				return
