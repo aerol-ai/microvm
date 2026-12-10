@@ -148,10 +148,10 @@ func TestSaveTemplateOverlayUnderTheJailerOpensNoLink(t *testing.T) {
 			}
 		})
 	}
-	// The disk is opened once: the reflink gets that open file, and when
-	// it fails, the copy reads the same file, its size included, after the
-	// name has been changed to a link to a larger file.
-	t.Run("one open: the name changed after the reflink", func(t *testing.T) {
+	// The disk is opened once. As soon as it is open, the name is changed
+	// to a link to a larger file: the reflink still gets the open file, and
+	// when it fails, the copy reads the same file, its size included.
+	t.Run("one open: the name changed once the disk is open", func(t *testing.T) {
 		src := filepath.Join(t.TempDir(), overlayFileName)
 		want := make([]byte, 2<<20)
 		copy(want, "HEAD-OF-DISK")
@@ -167,8 +167,22 @@ func TestSaveTemplateOverlayUnderTheJailerOpensNoLink(t *testing.T) {
 		if err := os.WriteFile(larger, bytes.Repeat([]byte("X"), 3<<20), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		origFrom, origFile := cloneFromFn, cloneFileFn
-		t.Cleanup(func() { cloneFromFn, cloneFileFn = origFrom, origFile })
+		origOpen, origFrom, origFile := openTemplateOverlayFn, cloneFromFn, cloneFileFn
+		t.Cleanup(func() { openTemplateOverlayFn, cloneFromFn, cloneFileFn = origOpen, origFrom, origFile })
+		opens := 0
+		openTemplateOverlayFn = func(path string, jailed bool) (*os.File, os.FileInfo, error) {
+			opens++
+			in, info, err := origOpen(path, jailed)
+			if err == nil && opens == 1 {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(larger, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return in, info, err
+		}
 		var fromCalled, byName bool
 		cloneFileFn = func(string, string) error { byName = true; return errors.ErrUnsupported }
 		cloneFromFn = func(in *os.File, _ string) error {
@@ -176,20 +190,14 @@ func TestSaveTemplateOverlayUnderTheJailerOpensNoLink(t *testing.T) {
 			if got, err := in.Stat(); err != nil || !os.SameFile(got, srcInfo) {
 				t.Errorf("the reflink got another file: %v", err)
 			}
-			if err := os.Remove(src); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(larger, src); err != nil {
-				t.Fatal(err)
-			}
 			return errors.ErrUnsupported
 		}
 		out := filepath.Join(t.TempDir(), "snapshot.overlay")
 		if err := jailed.saveTemplateOverlay(ctx, "", src, out); err != nil {
 			t.Fatal(err)
 		}
-		if !fromCalled || byName {
-			t.Fatalf("reflink of the open file %v, by name %v", fromCalled, byName)
+		if opens != 1 || !fromCalled || byName {
+			t.Fatalf("%d opens, reflink of the open file %v, by name %v", opens, fromCalled, byName)
 		}
 		if got, _ := os.ReadFile(out); !bytes.Equal(got, want) {
 			t.Fatalf("the copy read the changed name: %d bytes, want %d", len(got), len(want))

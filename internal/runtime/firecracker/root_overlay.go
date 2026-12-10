@@ -201,6 +201,16 @@ func (c *overlayCopy) wait() error {
 	return c.err
 }
 
+// openTemplateOverlayFn is saveTemplateOverlay's one open of the disk.
+// A test swaps it, to count the opens and to change the name as soon as
+// the disk is open.
+var openTemplateOverlayFn = func(path string, jailed bool) (*os.File, os.FileInfo, error) {
+	if jailed {
+		return openNoFollow(path)
+	}
+	return openCopySource(path)
+}
+
 // saveTemplateOverlay saves the template snapshot VM's overlay disk, as it
 // was when the VM paused for the snapshot, to out: the image every clone's
 // overlay disk is copied from. The paused VM issues no more I/O, so the
@@ -219,11 +229,7 @@ func (d *Driver) saveTemplateOverlay(ctx context.Context, runDir, overlayPath, o
 	// jailer's user can change: the source is opened as the stop's copy
 	// opens it (openNoFollow), and the reflink and the copy both read that
 	// one open file.
-	open := openCopySource
-	if d.cfg.UseJailer {
-		open = openNoFollow
-	}
-	in, info, err := open(overlayPath)
+	in, info, err := openTemplateOverlayFn(overlayPath, d.cfg.UseJailer)
 	if err != nil {
 		return err
 	}

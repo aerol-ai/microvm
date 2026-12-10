@@ -3,6 +3,7 @@ package firecracker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -110,6 +111,45 @@ func TestCreateVMMOutputMakesANewFile(t *testing.T) {
 	})
 }
 
+// Something put at the name between the remove and the open is not
+// opened: the start's open makes a new file (O_EXCL), or fails.
+func TestCreateVMMOutputOpensOnlyANewFile(t *testing.T) {
+	plants, target, body, _ := outputPlants(t)
+	plants = append(plants, outputPlant{"a hard link", func(t *testing.T, path string) {
+		if err := os.Link(target, path); err != nil {
+			t.Fatal(err)
+		}
+	}})
+	orig := removeVMMOutputFn
+	t.Cleanup(func() { removeVMMOutputFn = orig })
+	for _, p := range plants {
+		t.Run(p.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, vmmOutputName)
+			removeVMMOutputFn = func(name string) error {
+				err := os.Remove(name)
+				p.plant(t, name)
+				return err
+			}
+			var out *vmmOutput
+			// path: were the open to wait on the FIFO, atOnce frees it.
+			err := atOnce(t, path, func() error {
+				var err error
+				out, err = createVMMOutput(dir)
+				return err
+			})
+			if err == nil {
+				out.close()
+				t.Fatal("the start opened a file it did not make")
+			}
+			if !errors.Is(err, os.ErrExist) {
+				t.Fatalf("createVMMOutput = %v, want a refusal for an existing name", err)
+			}
+			assertUntouched(t, target, body)
+		})
+	}
+}
+
 // While the VM runs, its name in the run dir may change: the head and the
 // cut still go to the VM's own file, through the one descriptor.
 func TestVMMOutputKeepsToItsOwnFile(t *testing.T) {
@@ -212,19 +252,54 @@ func TestVMMStartMakesItsOutputAfresh(t *testing.T) {
 	}
 }
 
+// adoptWithOutput adopts one running VM with plant at vmm.out in its run
+// dir. It gives the VM's handle, its stand-in process, the file's path and
+// the driver's logs.
+func adoptWithOutput(t *testing.T, plant func(t *testing.T, path string)) (*adoptedVMM, *fakeProcess, string, *bytes.Buffer) {
+	t.Helper()
+	host := stubVMMHost(t)
+	d, _, logs := adoptDriver(t)
+	const id, pid = "sb-out", 301
+	runDir := filepath.Join(d.cfg.RunDir, id)
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(runDir, vmmOutputName)
+	plant(t, path)
+	proc := newFakeProcess(syscall.SIGKILL)
+	host.procs[pid] = proc
+	writeRecord(t, d, vmmRecord{SandboxID: id, PID: pid, StartTicks: pid * 10, BootID: "boot-1",
+		APISocket: "/sock/" + id, RunDir: runDir, VsockCID: 7, OwnsRunDir: true})
+	var n int
+	if err := atOnce(t, path, func() error {
+		n = d.AdoptRunningVMs(context.Background(), func(context.Context, string) (bool, error) { return true, nil })
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h, ok := d.vmms[id].(*adoptedVMM)
+	if n != 1 || !ok {
+		t.Fatalf("adopted %d VMs (%T): %s", n, d.vmms[id], logs)
+	}
+	return h, proc, path, logs
+}
+
 // An adopted VM's output file is opened once, without following a link
-// and only when it is a regular file. A VM whose file cannot be opened so
-// is still adopted, with no head and no cut, and sandboxd says so.
+// and only when it is a regular file, to read and cut it. A VM whose file
+// cannot be opened so is still adopted, with no head and no cut, and
+// sandboxd says so.
 func TestAdoptOpensTheOutputFileOnce(t *testing.T) {
-	plants, target, body, fifo := outputPlants(t)
+	plants, target, body, _ := outputPlants(t)
+	// The regular file is larger than the head, so the cut has work to do.
+	head := "fc said hi\n" + strings.Repeat("q", stderrTailCap-len("fc said hi\n"))
 	cases := []struct {
 		name    string
 		plant   func(t *testing.T, path string)
 		head    string
 		refused bool
 	}{
-		{name: "a regular file", head: "fc said hi", plant: func(t *testing.T, path string) {
-			if err := os.WriteFile(path, []byte("fc said hi"), 0o600); err != nil {
+		{name: "a regular file", head: head, plant: func(t *testing.T, path string) {
+			if err := os.WriteFile(path, []byte(head+strings.Repeat("q", 100)), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -240,27 +315,12 @@ func TestAdoptOpensTheOutputFileOnce(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			host := stubVMMHost(t)
-			d, _, logs := adoptDriver(t)
-			const id, pid = "sb-out", 301
-			runDir := filepath.Join(d.cfg.RunDir, id)
-			if err := os.MkdirAll(runDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			tc.plant(t, filepath.Join(runDir, vmmOutputName))
-			host.procs[pid] = newFakeProcess(syscall.SIGKILL)
-			writeRecord(t, d, vmmRecord{SandboxID: id, PID: pid, StartTicks: pid * 10, BootID: "boot-1",
-				APISocket: "/sock/" + id, RunDir: runDir, VsockCID: 7, OwnsRunDir: true})
-			var n int
-			if err := atOnce(t, *fifo, func() error {
-				n = d.AdoptRunningVMs(context.Background(), func(context.Context, string) (bool, error) { return true, nil })
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			h, ok := d.vmms[id].(*adoptedVMM)
-			if n != 1 || !ok {
-				t.Fatalf("adopted %d VMs (%T): %s", n, d.vmms[id], logs)
+			h, _, path, logs := adoptWithOutput(t, tc.plant)
+			if h.out != nil {
+				h.out.cut(int64(stderrTailCap))
+				if info, err := os.Stat(path); err != nil || info.Size() != int64(stderrTailCap) {
+					t.Fatalf("the adopted VM's file was not cut: %v, %v", info, err)
+				}
 			}
 			if got := h.StderrTail(); got != tc.head {
 				t.Fatalf("StderrTail = %.60q, want %q", got, tc.head)
@@ -278,6 +338,35 @@ func TestAdoptOpensTheOutputFileOnce(t *testing.T) {
 			}
 		})
 	}
+	// No Wait, Kill or Shutdown: the exit alone closes the file, as it does
+	// for a VM this sandboxd started.
+	t.Run("a VM that exits on its own has its file closed and its head kept", func(t *testing.T) {
+		h, proc, _, _ := adoptWithOutput(t, func(t *testing.T, path string) {
+			if err := os.WriteFile(path, []byte("fc said bye"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if h.out == nil {
+			t.Fatal("the output file was not opened")
+		}
+		proc.exit()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			h.out.mu.Lock()
+			open := h.out.file != nil
+			h.out.mu.Unlock()
+			if !open {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the VM exited, and its output file is still open")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := h.StderrTail(); got != "fc said bye" {
+			t.Fatalf("StderrTail = %q", got)
+		}
+	})
 	t.Run("an ended Nitro VM's head is read and the file closed", func(t *testing.T) {
 		d, _, _ := adoptDriver(t)
 		runDir := t.TempDir()
