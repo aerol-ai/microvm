@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -260,6 +261,18 @@ func TestExportFillsTheSnapshotFormat(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		names := func() string {
+			entries, err := os.ReadDir(filepath.Dir(manifestPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out []string
+			for _, e := range entries {
+				out = append(out, e.Name())
+			}
+			return strings.Join(out, ",")
+		}
+		filesBefore := names()
 		renameManifest = func(string, string) error { return os.ErrPermission }
 		t.Cleanup(func() { renameManifest = os.Rename })
 		var out bytes.Buffer
@@ -273,8 +286,8 @@ func TestExportFillsTheSnapshotFormat(t *testing.T) {
 		if after, _ := os.ReadFile(manifestPath); !bytes.Equal(after, before) {
 			t.Fatalf("the old manifest changed:\n%s", after)
 		}
-		if _, err := os.Stat(manifestPath + ".tmp"); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("the new manifest's temp file was left: %v", err)
+		if got := names(); got != filesBefore {
+			t.Fatalf("the snapshot folder holds %s, want %s: the new manifest's temp file was left", got, filesBefore)
 		}
 	})
 }

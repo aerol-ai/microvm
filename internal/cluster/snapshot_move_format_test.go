@@ -264,6 +264,46 @@ func TestSnapshotMoveOfASandboxOlderThanItsNode(t *testing.T) {
 	}
 }
 
+// The leader picks again at most once per move. A source that answers
+// needs_conversion to the second release too (a leader and a source that
+// disagree, or a heartbeat that changed) ends the move after two
+// releases: nothing is stopped and nothing imported. Without the limit
+// the leader would release again and again with no pause. The source
+// here gives that answer to its first six releases, so a leader that
+// loops stops at the seventh, which goes through, and the count shows it.
+func TestSnapshotMoveRepicksOnlyOnce(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, source, setWorkers, cleanup := formatFleet(t, "ldr-fmt-once", "v12.0.0")
+	defer cleanup()
+	fakes := setWorkers(fleetWorker{"wkr-b", "v12.0.0", true}, fleetWorker{"wkr-c", "v9.0.0", false})
+	source.mu.Lock()
+	for range 6 {
+		source.releaseAnswers = append(source.releaseAnswers, MoveNeedsConversionPrefix+"v9.0.0")
+	}
+	source.mu.Unlock()
+	res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.mu.Lock()
+	calls, stopped := strings.Join(source.calls, "; "), len(source.stopped)
+	source.mu.Unlock()
+	if calls != "release sb-vm for wkr-b; release sb-vm for wkr-c" || stopped != 0 {
+		t.Fatalf("source calls %q, stopped %d; want two releases and no stop", calls, stopped)
+	}
+	if why := res.Failed["sb-vm"]; !strings.HasPrefix(why, "not moved: its snapshot is in format v9.0.0") || len(res.Moved) != 0 {
+		t.Fatalf("pass = %+v", res)
+	}
+	if len(fakes["wkr-b"].calls) != 0 || len(fakes["wkr-c"].calls) != 0 {
+		t.Fatalf("wkr-b got %v, wkr-c got %v", fakes["wkr-b"].calls, fakes["wkr-c"].calls)
+	}
+	if owner, _ := c.OwnerOf("sb-vm"); owner.NodeID != c.nodeID {
+		t.Fatalf("owner = %s", owner.NodeID)
+	}
+}
+
 // When no worker that can take it loads the sandbox's own format, or its
 // format is unknown, it is not moved: one release, nothing stopped, the
 // placement stays, and the pass says why. Each pass asks again; past the

@@ -134,10 +134,13 @@ func (d *Driver) sendVsockOpAck(ctx context.Context, socketPath string, guestCID
 // than the default to ack: the guest acks a flush or a freeze only once it
 // is done.
 //
-// A cancel of ctx ends the wait for the ack too, not only its deadline:
-// the conn's own deadline is the op's budget, up to a minute, so a stop
-// its caller gave up on (a snapshot move's release that the leader
-// abandoned) would otherwise wait the rest of it out.
+// For an op with a budget past defaultVsockOpTimeout, a cancel of ctx
+// ends the wait for the ack too, not only its deadline: the conn's own
+// deadline is then the op's budget, up to a minute, so a stop its caller
+// gave up on (a snapshot move's release that the leader abandoned) would
+// otherwise wait the rest of it out. A short op (every op a create sends)
+// ends within defaultVsockOpTimeout anyway, so it does not watch ctx and
+// pays nothing for it.
 func (d *Driver) sendVsockOpAckWithin(ctx context.Context, budget time.Duration, socketPath string, guestCID uint32, op string, data any) error {
 	conn, cancel, err := d.openVsockOpWithin(ctx, budget, socketPath, guestCID, op, data)
 	if err != nil {
@@ -145,8 +148,10 @@ func (d *Driver) sendVsockOpAckWithin(ctx context.Context, budget time.Duration,
 	}
 	defer cancel()
 	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+	if budget > defaultVsockOpTimeout && ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		defer stop()
+	}
 	// Stop at the newline: the agent keeps the connection open for further
 	// ops and never sends EOF (see sendVsockOp).
 	line, err := bufio.NewReader(conn).ReadString('\n')

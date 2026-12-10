@@ -130,19 +130,28 @@ func setManifestSnapshotFormat(path string, format firecracker.SnapshotFormat) e
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(out, '\n'), 0o600); err != nil {
+	// A temp file of its own (not a fixed name), so two exports that fill
+	// the same manifest at once never write into one file.
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".manifest-*")
+	if err != nil {
 		return err
 	}
-	err = syncFile(tmp)
+	_, err = tmp.Write(append(out, '\n'))
 	if err == nil {
-		err = renameManifest(tmp, path)
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = renameManifest(tmp.Name(), path)
 	}
 	if err != nil {
-		_ = os.Remove(tmp)
+		_ = os.Remove(tmp.Name())
 		return err
 	}
-	syncDir(filepath.Dir(path))
+	syncDir(dir)
 	return nil
 }
 

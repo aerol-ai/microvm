@@ -51,6 +51,9 @@ type fakeSnapshotMoves struct {
 	// releaseCtx the context each release ran with.
 	targetFormats []string
 	releaseCtx    []context.Context
+	// releaseAnswers are the next releases' answers, in order, before the
+	// format check and releaseTo.
+	releaseAnswers []string
 }
 
 func (f *fakeSnapshotMoves) note(s string) {
@@ -66,6 +69,12 @@ func (f *fakeSnapshotMoves) ReleaseForSnapshotMove(ctx context.Context, id, targ
 	f.targetFormats = append(f.targetFormats, targetFormat)
 	own, hasOwn := f.ownFormats[id]
 	f.releaseCtx = append(f.releaseCtx, ctx)
+	if len(f.releaseAnswers) > 0 {
+		answer := f.releaseAnswers[0]
+		f.releaseAnswers = f.releaseAnswers[1:]
+		f.mu.Unlock()
+		return answer
+	}
 	f.mu.Unlock()
 	// The service's check (moveFormatAnswer): a sandbox whose own format
 	// the target cannot load is not stopped.
