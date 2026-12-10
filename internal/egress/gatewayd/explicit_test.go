@@ -144,7 +144,7 @@ func TestExplicitGatewayEndToEnd(t *testing.T) {
 	if code := proxyConnect(t, r.cfg.ProxyPort, "pypi.org:443"); code != 403 {
 		t.Fatalf("held = %d, want 403", code)
 	}
-	if err := r.client.Detach(ctx, "sb-pod", lo); err != nil {
+	if err := r.client.Detach(ctx, "sb-pod", lo, egress.AddressFreed); err != nil {
 		t.Fatal(err)
 	}
 	if code := proxyConnect(t, r.cfg.ProxyPort, "pypi.org:443"); code != 403 {

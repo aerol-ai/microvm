@@ -56,7 +56,7 @@ func TestFullSyncKeepsAnInflightAttach(t *testing.T) {
 	if err := svc.attachSandboxEgress(ctx, sb, rt); err != nil {
 		t.Fatal(err)
 	}
-	svc.detachSandboxEgress(ctx, sb, sb.ContainerIP)
+	svc.detachSandboxEgress(ctx, sb, sb.ContainerIP, egress.AddressFreed)
 	if svc.egressInflight.len() != 0 {
 		t.Fatal("detach must drop the in-flight entry")
 	}

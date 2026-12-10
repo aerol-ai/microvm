@@ -326,6 +326,93 @@ func TestKernelDataPath(t *testing.T) {
 			t.Fatalf("rejected_flows = %+v, %v", flows, err)
 		}
 	})
+	// ReadFlows dates each element by the time it has left: the kernel must
+	// report it, and every packet must set it back to FlowSetTTL.
+	t.Run("a rejected flow's time left counts from its last packet", func(t *testing.T) {
+		left := func() time.Duration {
+			flows, err := NewNFTBackend().List(SetRejectedFlows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range flows {
+				if e.Src == sbx && e.Dst == netip.MustParseAddr(kRemoteIP) && e.Port == 9000 {
+					if e.Timeout <= 0 || e.Timeout > FlowSetTTL {
+						t.Fatalf("time left %v, want in (0, %v]", e.Timeout, FlowSetTTL)
+					}
+					return e.Timeout
+				}
+			}
+			t.Fatalf("no rejected_flows element for %s: %+v", remote9000, flows)
+			return 0
+		}
+		before := left()
+		time.Sleep(1500 * time.Millisecond)
+		mid := left()
+		if mid > before-time.Second {
+			t.Fatalf("time left %v, then %v 1.5 s later: it must count down", before, mid)
+		}
+		dialStart := time.Now()
+		if got := dialFromSandbox(t, remote9000); got != "REFUSED" {
+			t.Fatalf("got %s, want REFUSED", got)
+		}
+		dialEnd := time.Now()
+		if after := left(); after < mid+time.Second {
+			t.Fatalf("time left %v after a new packet (was %v): the packet must reset it", after, mid)
+		}
+		time.Sleep(100 * time.Millisecond)
+		flows, err := g.ReadFlows(SetRejectedFlows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// read9000 reads the element again.
+		read9000 := func() Flow {
+			again, err := g.ReadFlows(SetRejectedFlows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range again {
+				if f.Src == sbx && f.Port == 9000 {
+					return f
+				}
+			}
+			t.Fatalf("no flow for %s: %+v", remote9000, again)
+			return Flow{}
+		}
+		found := false
+		for _, f := range flows {
+			if f.Src != sbx || f.Port != 9000 {
+				continue
+			}
+			found = true
+			// gatewayd counts a refusal once by these: a later read of the
+			// same packet is not after the first, one of a new packet is.
+			time.Sleep(time.Second)
+			if again := read9000(); again.After(f) || f.After(again) {
+				t.Fatalf("two reads of one packet, %+v and %+v, look like two packets", f, again)
+			}
+			if got := dialFromSandbox(t, remote9000); got != "REFUSED" {
+				t.Fatalf("got %s, want REFUSED", got)
+			}
+			if next := read9000(); !next.After(f) {
+				t.Fatalf("a new packet's read %+v is not after the last one's %+v", next, f)
+			}
+			if f.SandboxID != "sb" {
+				t.Fatalf("flow %+v not credited to sb", f)
+			}
+			// The estimate must place the packet at the dial (a kernel
+			// tick of slack), and its bounds must hold the dial.
+			const tick = 100 * time.Millisecond
+			if f.At.Before(dialStart.Add(-tick)) || f.At.After(dialEnd.Add(tick)) {
+				t.Fatalf("flow dated %v, want within %v of the dial [%v, %v]", f.At, tick, dialStart, dialEnd)
+			}
+			if f.Earliest.After(dialEnd) || f.Latest.Before(dialStart) {
+				t.Fatalf("flow bounds [%v, %v] miss the dial [%v, %v]", f.Earliest, f.Latest, dialStart, dialEnd)
+			}
+		}
+		if !found {
+			t.Fatalf("no flow for %s: %+v", remote9000, flows)
+		}
+	})
 	t.Run("allow CIDR forwards directly", func(t *testing.T) {
 		if err := g.Update(Spec{ID: "sb", IP: sbx, AllowOut: []string{"pypi.org", kRemoteIP + "/32"}}); err != nil {
 			t.Fatal(err)
@@ -420,7 +507,7 @@ func TestKernelDataPath(t *testing.T) {
 		}
 	})
 	t.Run("detach restores plain forwarding", func(t *testing.T) {
-		if err := g.Detach("sb", sbx); err != nil {
+		if err := g.Detach("sb", sbx, AddressHeld); err != nil {
 			t.Fatal(err)
 		}
 		if got := dialFromSandbox(t, remote9000); got != "OK remote-9000" {

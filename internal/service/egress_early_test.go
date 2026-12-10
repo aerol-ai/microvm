@@ -246,6 +246,15 @@ func TestEarlyAttachFailureLeavesNoGatewayState(t *testing.T) {
 						t.Fatalf("detach at %d, free at %d: the gateway must let go before the address is freed", d, f)
 					}
 				}
+				// The undo of an early attach, and the rollback's own
+				// detach, keep no time at the address: no sandbox came of
+				// the create for a flow to be filed under.
+				h.gw.mu.Lock()
+				held := slices.Clone(h.gw.detachHeld)
+				h.gw.mu.Unlock()
+				if slices.Contains(held, egress.AddressHeld) {
+					t.Fatalf("a failed create's detach held flags %v, want only %v", held, egress.AddressFreed)
+				}
 				if c.name == "runtime returns another address than it reported" && h.m.index("block 10.77.99.99") < 0 {
 					t.Fatal("the address the runtime really used must be shut")
 				}
@@ -461,6 +470,12 @@ func TestDestroyLetsTheGatewayGoBeforeTheAddress(t *testing.T) {
 			}
 			if !(stop < det && det < free) {
 				t.Fatalf("want stop < detach < free, got %d %d %d: %v", stop, det, free, h.m.events)
+			}
+			// The detach before the free says the sandbox still has the
+			// address (the gateway keeps its time there); the teardown's
+			// detach after the free says it may not.
+			if held := h.gw.heldFor(resp.ID); len(held) < 2 || held[0] != egress.AddressHeld || slices.Contains(held[1:], egress.AddressHeld) {
+				t.Fatalf("detach held flags %v, want %v then only %v", held, egress.AddressHeld, egress.AddressFreed)
 			}
 		})
 	}

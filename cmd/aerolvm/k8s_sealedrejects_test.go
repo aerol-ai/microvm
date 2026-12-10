@@ -204,8 +204,9 @@ func TestK8sGradeSealedWithRecords(t *testing.T) {
 // read (2 s) and a margin (1 s) after the probe sandbox's own
 // guest_attestation record (the worker's clock, after boot) to the read,
 // with the clock skew a document gets. A record before the start may be
-// the address's last holder's, filed under the probe sandbox by a gateway
-// read just after the address changed hands; with no attestation record,
+// the address's last holder's, filed under the probe sandbox by an older
+// gateway's read just after the address changed hands (the gateway now
+// files a refusal by when it happened); with no attestation record,
 // no gateway record counts. Records the log lost count only at or after
 // the attestation record: the node's old gap markers are on every
 // sandbox's pages, and must not make every later probe "not proven".

@@ -322,7 +322,7 @@ func TestBlockedAndCaps(t *testing.T) {
 
 func TestUnknownSourceClosed(t *testing.T) {
 	r := newRig(t, 443, allowSpec("pypi.org"), Config{})
-	if err := r.gw.Detach("sb", peer); err != nil {
+	if err := r.gw.Detach("sb", peer, egress.AddressHeld); err != nil {
 		t.Fatal(err)
 	}
 	c, _ := net.Dial("tcp", r.addr)

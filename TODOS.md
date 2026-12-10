@@ -1438,6 +1438,112 @@ the skip.
 
 ---
 
+## An address freed before sandboxd detaches its sandbox can file the next holder's refusals in the old sandbox's log (audit, egress, multi-tenant)
+
+- **What:** the gateway files a `firewall_reject` under the sandbox that
+  held the source address when the refusal happened
+  (`Gateway.ReadFlows`), and it learns that a sandbox left only from
+  sandboxd's Detach. When the address is freed before that Detach lands,
+  the gateway still has the old sandbox as the holder. If the next sandbox
+  gets the address in that gap and is refused, a flow read in the gap
+  files the refusal (its destination address and port) in the old
+  sandbox's audit log: one tenant's destinations in another's log. Once
+  the Detach lands (with `egress.AddressFreed`), nothing more goes to the
+  old sandbox. Three paths leave such a gap:
+  1. **Destroy of a Docker sandbox with no pause netns.** That is every
+     gVisor sandbox on the Docker engine: the pause netns that keeps the
+     address past the workload is runc only (`needsOwnPause` in
+     `pkg/docker/netns_pause_on_demand.go`, and the pool's adopt in
+     `Client.Create`, `pkg/docker/client.go`). It is also a runc sandbox
+     that moved to a hostname policy after a create without rules. Docker
+     frees the address in `removeContainer`, inside `rt.Destroy`, before
+     sandboxd's teardown Detach.
+  2. **Stop, die and OOM of those same sandboxes.** Docker frees the
+     address when the container stops; sandboxd hears of it only from the
+     die event. `markSandboxStopped` (`internal/service/events.go`) then
+     deletes the Caddy routes and clears the iptables rules before
+     `teardownSandboxEgress` sends the Detach.
+  3. **A failed Detach, on any runtime.** When the Detach that
+     `gatewayReleaser.ReleasingAddress` sends fails, it is queued and the
+     runtime frees the address anyway. The retry (`retryTerminalDetaches`
+     in `internal/service/egress_gateway.go`) runs on the supervisor's
+     5 s tick, later if the gateway stays unreachable.
+- **A race that widens it:** a Docker sandbox with no pause that dies just
+  as its policy leaves gateway mode is detached with `egress.AddressHeld`
+  (`egress_policy_update.go`, which takes the sandbox to be running). The
+  gateway then keeps the old sandbox's time at the address up to that
+  Detach, so later reads too, not only those in the gap, file the next
+  holder's refusals from the gap under it.
+- **A counter-only drop next to it (audit events are right):** z's last
+  refusal lands just before its Detach, and a slow flow read (a node with
+  a very large reject set) counts it as no one's
+  (`firewall_reject_unattributed`). If the next holder a is refused the
+  same destination inside that slow read's time span, gatewayd takes a's
+  refusal for z's packet read again: the count mark names no one, and
+  a's read is not surely later (`countMark.samePacket` in
+  `internal/egress/gatewayd/daemon.go`). a gets its audit event, but
+  `firewall_reject` is not counted for it. The slow read's window can't
+  tell the two packets apart, so there is no cheap fix; faster reads
+  narrow it.
+- **How big:** the gap runs from the free to the Detach landing: the
+  teardown after `rt.Destroy`; or the die event's delivery, a Caddy call
+  and the rule clears; or 5 s and more for a failed Detach. A refusal lands
+  in the wrong log only if the next holder gets the same address in the
+  gap, is refused, and a flow read (every 2 s) falls in it. That is much
+  narrower than before this fix: the gateway filed every refusal under
+  whoever held the address at the read, on every runtime, for the
+  2 minutes a flow element lives, so a next holder got its last holder's
+  refusals as a matter of course.
+- **Where to start:**
+  1. Docker destroy order: for a container with no pause, shut the
+     address with the driver's block-all, call `NotifyReleasingAddress`
+     (the releaser then detaches with `egress.AddressHeld`), and only then
+     remove the container. The block-all keeps the workload shut once the
+     gateway no longer enforces for it.
+  2. Stop, die and OOM: the address is freed before sandboxd knows, so
+     sandboxd can only narrow this one, by sending the Detach first in
+     `markSandboxStopped`. Closing it needs the address to outlive the
+     workload, as the runc pause netns does: something like it for gVisor
+     (runsc builds its own network stack, so it can't join one today).
+  3. Failed Detach: retry it at once, a few times with a short backoff,
+     before `ReleasingAddress` returns and the runtime frees the address;
+     or let `ReleasingAddress` fail the destroy, so the address stays held
+     until the Detach lands.
+  4. The policy-update race: send `egress.AddressHeld` there only for a
+     sandbox whose address outlives its workload (not a Docker sandbox
+     with no pause), or check the container still runs under the
+     sandbox's policy lock first.
+- **Also:** `podStartGate.ReleasingAddress` (`egress_pod.go`) and
+  `kmsStartGate.ReleasingAddress` (`confidential_kms_egress.go`) run before
+  the address is freed too, but send `egress.AddressFreed`, so a sandbox
+  that leaves through them keeps no flows. Sending `egress.AddressHeld`
+  there is safe once each is checked to run before the free on every path.
+- **Effort:** human M / CC M. **Priority:** P2 (multi-tenant: one tenant's
+  refused destinations can reach another tenant's audit log).
+
+---
+
+## A firewall_reject audit record is dated when sandboxd got it, not when the refusal happened (audit, egress)
+
+- **What:** the egress gateway now dates each `firewall_reject` event with
+  the refusal's estimated time (the flow element's time left;
+  `Gateway.ReadFlows` in `internal/egress/flows.go`). sandboxd ignores
+  the event's time: `emitEgressDecision` in
+  `internal/service/egress_gateway.go` stamps `time.Now()`, so the audit
+  record can be up to one flow read (2 s) plus delivery later than the
+  refusal. The other gateway decisions (DNS, proxy) are dated by sandboxd
+  the same way.
+- **Why left out:** using the event's time changes what the hash-chained
+  audit log stores. Records would no longer be in time order within a
+  chain, and readers that page or window by time (the sealed probe's
+  window, #1730) would need a look.
+- **Fix ideas:** pass `ev.Time` into `emitEgressDecision` and store it as
+  a separate "event time" field next to the record's own time, leaving the
+  chain order as it is.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
 ## Recreate moves and dead-owner failover carry no audit records (audit)
 
 - **What:** only a snapshot move (`ExportMove` / `ImportMove` in

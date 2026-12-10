@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/aerol-ai/microvm/internal/egress"
 	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -46,7 +47,7 @@ func (g *kmsStartGate) ReleasingAddress(ip string) {
 		return
 	}
 	sb := g.sb
-	g.s.detachSandboxEgress(context.WithoutCancel(g.ctx), &sb, ip)
+	g.s.detachSandboxEgress(context.WithoutCancel(g.ctx), &sb, ip, egress.AddressFreed)
 }
 
 // OpenEgress puts the sandbox's stored egress policy on the reported
@@ -84,7 +85,7 @@ func (g *kmsStartGate) undo() {
 	sb.ContainerIP = g.ip
 	g.s.shutStoppedGuest(g.cr, &sb)
 	if g.s.gatewayRouted(&sb) {
-		g.s.detachSandboxEgress(context.WithoutCancel(g.ctx), &sb, g.ip)
+		g.s.detachSandboxEgress(context.WithoutCancel(g.ctx), &sb, g.ip, egress.AddressFreed)
 	}
 }
 

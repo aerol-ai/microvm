@@ -202,6 +202,11 @@ func TestFirecrackerGatewayEgressFailsClosed(t *testing.T) {
 	if len(rt.destroyIDs) != 1 || !slices.Contains(gw.detached, rt.lastCreateID) {
 		t.Fatalf("rollback: destroyed %v, detached %v", rt.destroyIDs, gw.detached)
 	}
+	// After the destroy the TAP slot is free: the rollback's detach must
+	// not say the guest still has the address.
+	if held := gw.heldFor(rt.lastCreateID); slices.Contains(held, egress.AddressHeld) {
+		t.Fatalf("rollback detach held flags %v, want only %v", held, egress.AddressFreed)
+	}
 	if _, err := svc.store.Get(ctx, rt.lastCreateID); err == nil {
 		t.Fatal("the row must be rolled back")
 	}

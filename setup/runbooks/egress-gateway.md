@@ -52,7 +52,7 @@ Networking dashboard (`setup/grafana/d7-ingress-networking.json`).
 | `aerolvm_egress_gateway_sync_age_seconds` | Time since sandboxd last replaced the gateway's whole state; `-1` = never. |
 | `aerolvm_egress_fqdn_sandboxes` | Gateway-mode sandboxes the gateway is filtering. |
 | `aerolvm_egress_held_sandboxes` | Gateway-mode sandboxes held without egress. |
-| `aerolvm_egress_denied_total{key=<reason>}` | Denials by reason. Exact even when audit events drop. The label is the reason only, never a sandbox, address or host. See [RefusedCallers](#refusedcallers) for `unknown_source` and `binary_unknown`. |
+| `aerolvm_egress_denied_total{key=<reason>}` | Denials by reason. Exact even when audit events drop. The label is the reason only, never a sandbox, address or host. See [RefusedCallers](#refusedcallers) for `unknown_source` and `binary_unknown`, and [UnattributedRejects](#unattributedrejects) for `firewall_reject_unattributed`. |
 | `aerolvm_egress_attach_failed_total` | Failed attaches (each one a 503 create or a held sandbox). |
 | `aerolvm_egress_layout_lost_total` | Table rebuilds after the nft table vanished. |
 | `aerolvm_egress_profile_apply_failed_total` | Sandboxes a changed egress profile could not be applied to (each one held until the next pass succeeds). |
@@ -226,6 +226,52 @@ look:
 The gateway does not cap or slow callers it cannot place; each is answered
 and closed, and the proxy's drain of a refused connection has its own small
 bound.
+
+## UnattributedRejects
+
+`aerolvm_egress_denied_total{key="firewall_reject_unattributed"}` counts
+connections the firewall refused (another port or protocol) that the gateway
+did not put in any sandbox's audit log. The refusal still happened; only
+the audit record is missing. Each refusal is counted once, under
+`firewall_reject` or here, whichever the gateway decided first.
+
+The firewall notes each refused flow with its source address, and the
+gateway reads those notes every 2 seconds. Addresses are reused as
+sandboxes come and go, so the gateway files a note under the sandbox that
+held the address when the packet was sent, never under whoever holds it at
+the read. It keeps that history only in memory. A sandbox that has left
+keeps its notes only when sandboxd detached it while it still had its
+address: a destroy on every runtime except a Docker container with no
+pause netns (below), and a running sandbox moved off a hostname policy. A
+note is counted here instead when it can't be placed for sure:
+
+- the address changed hands within about 50 ms of the packet, or a slow
+  read of the notes (on a node with very many of them) left the time too
+  unsure;
+- sandboxd detached the sandbox only after its address was freed, so the
+  note could be the next sandbox's. That is a Docker container with no
+  pause netns (every gVisor sandbox on Docker) at a destroy, stop, die or
+  OOM, and any detach that failed and was retried (every 5 s);
+- the address passed to a new sandbox before the old one was detached, or
+  a sandboxd Sync dropped the sandbox or moved it to another address;
+- the gateway restarted, and the packet was sent before sandboxd synced it
+  again;
+- the address was reused by more than 64 sandboxes within 2 minutes (the
+  gateway keeps only the newest 64).
+
+A known gap: when an address is freed before its sandbox's detach lands,
+the gateway still takes the old sandbox as the holder until then. A note
+the next sandbox at that address makes in that time, read before the
+detach lands, goes to the old sandbox's audit log, not here. The time is
+the rest of the teardown after a destroy, the handling of Docker's die
+event after a stop, crash or OOM, and 5 s or more after a failed detach.
+TODOS.md tracks the fix.
+
+A short burst after a gateway restart is normal, and so is a small rate on
+a node that runs Docker containers without a pause netns. A steady rate
+otherwise points at sandboxes that reach a recycled address before the old
+sandbox's detach lands: check the attach and detach errors in the sandboxd
+log ([AttachFailures](#attachfailures)).
 
 ## SelfTestFailing
 
