@@ -1476,7 +1476,7 @@ jobs:
 
       # A failed check still leaves a good build cache.
       - name: Save Go build cache
-        if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'pull_request') }}
+        if: ${{ !cancelled() && github.event_name == 'push' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
