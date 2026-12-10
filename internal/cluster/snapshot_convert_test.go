@@ -412,7 +412,14 @@ func TestDeadlinePassWaitsForTheConversion(t *testing.T) {
 		return "0"
 	}
 	notMovedBefore := notMoved()
-	res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+	// Each pass gets a short time of its own: a wait that never ends fails
+	// here, not at the package's timeout.
+	pass := func(req EvacuateRequest) (EvacuateResult, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		return c.EvacuateNode(ctx, c.nodeID, req)
+	}
+	res, err := pass(EvacuateRequest{})
 	if err != nil || len(res.Moved) != 0 || !strings.Contains(res.Failed["sb-vm"], "is being booted again on "+c.nodeID) {
 		t.Fatalf("pass = %+v %v", res, err)
 	}
@@ -422,11 +429,17 @@ func TestDeadlinePassWaitsForTheConversion(t *testing.T) {
 	if n := conv.countCalls("release"); n != 1 {
 		t.Fatalf("releases = %d, want 1", n)
 	}
+	// The leader knows the conversion is under way: it only finishes it,
+	// and never judges it again.
+	p, _ := c.fsm.get("sb-vm")
+	if mark, ok := c.conversionMarkFor(c.nodeID, p, time.Now()); !ok || !mark.underWay {
+		t.Fatalf("the leader's mark after the pass = %+v %v, want under way", mark, ok)
+	}
 	converts := conv.countCalls("convert")
 	conv.mu.Lock()
 	conv.calls = nil
 	conv.mu.Unlock()
-	res, err = c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{StopRemaining: true})
+	res, err = pass(EvacuateRequest{StopRemaining: true})
 	if err != nil || strings.Join(res.Moved, ",") != "sb-vm" || res.Stopped != 0 {
 		t.Fatalf("deadline pass = %+v %v", res, err)
 	}
@@ -435,6 +448,100 @@ func TestDeadlinePassWaitsForTheConversion(t *testing.T) {
 	}
 	if len(conv.stopped) != 0 {
 		t.Fatalf("stopped %v", conv.stopped)
+	}
+}
+
+// A conversion still running when the deadline's pass runs out of time
+// fails the sandbox's last try: it is stopped with the rest, and its why
+// says it was still being booted again. Not left as waiting for a next
+// pass, as before the deadline: there is none.
+func TestADeadlinePassStopsASandboxStillConverting(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	fastConvertPolls(t, 5*time.Millisecond, time.Minute)
+	c, conv, setWorkers, cleanup := convertFleet(t, "ldr-conv-deadline-stop", "v12.0.0", "v9.0.0")
+	defer cleanup()
+	setWorkers(convertWorker{id: "wkr-b", format: "v12.0.0"})
+	conv.script(MoveConverting)
+	// The moves get the pass's time less its wrap-up, which the stop
+	// needs.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	res, err := c.EvacuateNode(ctx, c.nodeID, EvacuateRequest{StopRemaining: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	why := res.Failed["sb-vm"]
+	if len(res.Moved) != 0 || res.Stopped != 1 || !strings.Contains(why, "its move past the deadline failed") || !strings.Contains(why, "was still being booted again on "+c.nodeID) {
+		t.Fatalf("deadline pass = %+v", res)
+	}
+	if len(conv.stopped) != 1 || conv.stopped[0] != "sb-vm" {
+		t.Fatalf("stopped %v", conv.stopped)
+	}
+}
+
+// The deadline's pass is the sandbox's last chance: not moved by it, it
+// is stopped and goes with the machine. So a worker that loads its own
+// format but cannot take it now (no room, or no report yet), which blocks
+// a conversion on any earlier pass, does not block it there.
+func TestTheDeadlinePassConvertsPastAWorkerThatMayTakeItLater(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	fastConvertPolls(t, 5*time.Millisecond, time.Minute)
+	for i, w := range []convertWorker{
+		{id: "wkr-c", format: "v9.0.0", full: true},
+		{id: "wkr-c", stale: true},
+	} {
+		c, conv, setWorkers, cleanup := convertFleet(t, "ldr-conv-last-"+strconv.Itoa(i), "v12.0.0", "v9.0.0")
+		conv.script(MoveConverted)
+		setWorkers(convertWorker{id: "wkr-b", format: "v12.0.0"}, w)
+		res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{StopRemaining: true})
+		calls := conv.callList()
+		cleanup()
+		if err != nil || strings.Join(res.Moved, ",") != "sb-vm" || res.Stopped != 0 || !strings.Contains(calls, "convert sb-vm") {
+			t.Fatalf("worker %+v: deadline pass = %+v %v; source calls %q", w, res, err, calls)
+		}
+	}
+}
+
+// A worker whose heartbeat is late is judged by its last snapshot: one
+// whose format cannot load the sandbox's own does not hold back the
+// conversion (at fleet size some heartbeat is always late), and one whose
+// format loads it still does.
+func TestALateHeartbeatIsJudgedByItsLastFormat(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	fastConvertPolls(t, 5*time.Millisecond, time.Minute)
+	for i, tc := range []struct {
+		format   string
+		converts bool
+	}{
+		{"v12.0.0", true},
+		{"v9.0.0", false},
+	} {
+		c, conv, setWorkers, cleanup := convertFleet(t, "ldr-conv-late-"+strconv.Itoa(i), "v12.0.0", "v9.0.0")
+		conv.script(MoveConverted)
+		setWorkers(convertWorker{id: "wkr-b", format: "v12.0.0"}, convertWorker{id: "wkr-d", format: tc.format})
+		// wkr-d's lease is gone: its gossip snapshot is all the leader has.
+		c.capacityLeases.mu.Lock()
+		delete(c.capacityLeases.leases, "wkr-d")
+		c.capacityLeases.mu.Unlock()
+		if m := c.membersWithCapacityFor([]string{"wkr-d"}); len(m) != 1 || !m[0].CapacityStale {
+			cleanup()
+			t.Fatalf("wkr-d is not stale: %+v", m)
+		}
+		res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+		calls := conv.callList()
+		cleanup()
+		if err != nil || strings.Contains(calls, "convert") != tc.converts || (len(res.Moved) == 1) != tc.converts {
+			t.Fatalf("a late %s worker: pass = %+v %v; source calls %q", tc.format, res, err, calls)
+		}
+		if !tc.converts && !strings.Contains(res.Failed["sb-vm"], "worker wkr-d loads its format") {
+			t.Fatalf("a late %s worker: why %q", tc.format, res.Failed["sb-vm"])
+		}
 	}
 }
 
@@ -508,6 +615,19 @@ func TestConvertBeforeMoveReadsTheSourcesAnswers(t *testing.T) {
 	err := c.convertBeforeMove(ctx, movePick{e: evacuee{p: kvm, kind: evacuateSnapshot}}, Member{NodeID: "src"}, conversionMark{underWay: true}, true)
 	if !errors.Is(err, ErrEvacuatePassTimeout) || time.Since(start) < 70*time.Millisecond {
 		t.Fatalf("deadline wait = %v after %s, want the pass's cause after its whole time", err, time.Since(start))
+	}
+	// It says what it waited for.
+	var converting *moveConvertingError
+	if !errors.As(err, &converting) || !strings.Contains(err.Error(), "was still being booted again on src") {
+		t.Fatalf("deadline wait = %v, want the conversion it waited for", err)
+	}
+	// One that waited to start says why it waited.
+	c.moves.peers = map[string]MoveHandler{"src": &fakeConverter{fakeSnapshotMoves: &fakeSnapshotMoves{}, answers: []string{MoveConvertWaitPrefix + "no room on this node to boot it"}}}
+	ctx, cancel = context.WithTimeoutCause(context.Background(), 30*time.Millisecond, ErrEvacuatePassTimeout)
+	defer cancel()
+	err = c.convertBeforeMove(ctx, movePick{e: evacuee{p: kvm, kind: evacuateSnapshot}}, Member{NodeID: "src"}, conversionMark{underWay: true}, true)
+	if !errors.Is(err, ErrEvacuatePassTimeout) || !strings.Contains(err.Error(), "waits to be booted again on src in a snapshot format other workers load: no room") {
+		t.Fatalf("deadline wait = %v, want why it waited", err)
 	}
 }
 

@@ -24,10 +24,11 @@ import (
 // The leader sends convert only when the format is the one thing in the
 // way (conversionRefusal): the source reports a format of its own, the
 // target the move picked loads it and takes the sandbox otherwise (CPU
-// type, build, KMS and env keys), and no live worker loads the sandbox's
-// own format, room or not (one that may, waits: a conversion costs the
-// sandbox its programs). The source converts one sandbox at a time, under
-// its lifecycle lock, detached from the leader's call, and answers
+// type, build, KMS and env keys), and, before the deadline's pass, no live
+// worker loads the sandbox's own format, room or not (one that may, waits:
+// a conversion costs the sandbox its programs; on the deadline's pass a
+// wait costs it everything). The source converts one sandbox at a time,
+// under its lifecycle lock, detached from the leader's call, and answers
 // converting at once; the leader asks again until it answers converted,
 // within the pass's time (convertWaitBudget before the deadline, the whole
 // pass on the deadline's), and then moves it in the same pass.
@@ -93,21 +94,33 @@ type SnapshotFormatConverter interface {
 
 // moveConvertingError is a snapshot move that waits for its source to
 // convert the sandbox: the conversion runs (or is queued, waiting) past
-// the time this pass gives it. Not a failed try: the next pass asks again,
-// and moves it once it is done.
+// the time this pass gives it. Before the deadline it is not a failed try:
+// the next pass asks again, and moves it once it is done. On the
+// deadline's pass cause is why the wait ended (the pass's time ran out),
+// and it is the last try's failure, which stops the sandbox with the rest.
 type moveConvertingError struct {
 	source string
 	// waits is the source's answer when it could not start one yet; ""
 	// while one runs.
 	waits string
+	cause error
 }
 
 func (e *moveConvertingError) Error() string {
 	if e.waits != "" {
-		return "it waits to be booted again on " + e.source + " in a snapshot format other workers load: " + strings.TrimPrefix(e.waits, MoveConvertWaitPrefix)
+		what := "it waits to be booted again on " + e.source + " in a snapshot format other workers load: " + strings.TrimPrefix(e.waits, MoveConvertWaitPrefix)
+		if e.cause != nil {
+			return e.cause.Error() + ": " + what
+		}
+		return what
+	}
+	if e.cause != nil {
+		return e.cause.Error() + ": it was still being booted again on " + e.source + " in a snapshot format other workers load"
 	}
 	return "it is being booted again on " + e.source + " in a snapshot format other workers load; it moves once that ends"
 }
+
+func (e *moveConvertingError) Unwrap() error { return e.cause }
 
 // conversionMark is what this leader knows of a sandbox that needs
 // converting before it can move, for the lifetime it learned it on.
@@ -238,10 +251,13 @@ func (c *Cluster) ownFormatTargetNow(p Placement, source Member, mark conversion
 }
 
 // ownFormatLoader is a live worker other than source that may load p's
-// own snapshot format own and take it, room aside, or "". A worker with
-// no fresh heartbeat counts: its format is unknown now, not another one
-// (a new leader has no heartbeat for its first seconds), and a conversion
-// cannot be undone.
+// own snapshot format own and take it, room aside, or "". A worker whose
+// heartbeat is late is judged by its last snapshot: its format changes
+// only with its binary, and its room is set aside anyway. At fleet size a
+// late heartbeat somewhere is the usual case, and must not hold back
+// every conversion. Only a worker with no snapshot at all counts as one
+// that may load it (a member that has not reported yet): its format is
+// unknown, not another one, and a conversion cannot be undone.
 func (c *Cluster) ownFormatLoader(p Placement, source Member, own string) string {
 	older := source
 	older.Capacity.FirecrackerSnapshotFormat = own
@@ -250,7 +266,7 @@ func (c *Cluster) ownFormatLoader(p Placement, source Member, own string) string
 		if m.NodeID == source.NodeID || !m.Alive || !CanOwnSandboxRole(m.Role) || drained[m.NodeID] || denied[m.NodeID] {
 			continue
 		}
-		if m.CapacityStale || !hasCapacitySnapshot(m.Capacity) {
+		if !hasCapacitySnapshot(m.Capacity) {
 			return m.NodeID
 		}
 		if snapshotTargetFits(p, older, m) == "" && sealedEnvKeyRefusal(p, m) == "" {
@@ -265,14 +281,23 @@ func (c *Cluster) ownFormatLoader(p Placement, source Member, own string) string
 // its snapshot is then one pk's target loads. mark is what the source
 // said: a format, or that a conversion is under way there, which is only
 // finished, never judged again. lastTry is the deadline's pass: it waits
-// for the whole of ctx, the pass's moves' time; any other pass waits
-// convertWaitBudget at most. Any error leaves the sandbox where it is,
-// running or stopped as it began, or part way through on its source,
-// which finishes it on the next convert.
+// for the whole of ctx, the pass's moves' time, and judges only the
+// target; any other pass waits convertWaitBudget at most. Any error leaves
+// the sandbox where it is, running or stopped as it began, or part way
+// through on its source, which finishes it on the next convert.
 func (c *Cluster) convertBeforeMove(ctx context.Context, pk movePick, source Member, mark conversionMark, lastTry bool) error {
 	p := pk.e.p
 	if !mark.underWay {
-		if why := c.conversionRefusal(p, source, pk.tm, mark.format); why != "" {
+		// On the deadline's pass no later move with its programs is left:
+		// a sandbox not moved now is stopped and goes with the machine. A
+		// worker that loads its own format but has no room, or has not
+		// reported, cannot take it before then, so only the target is
+		// judged. One with room takes it unconverted (ownFormatTargetNow).
+		own := mark.format
+		if lastTry {
+			own = ""
+		}
+		if why := c.conversionRefusal(p, source, pk.tm, own); why != "" {
 			return &moveNeedsConversionError{source: source.NodeID, format: mark.format, why: why}
 		}
 	}
@@ -282,6 +307,19 @@ func (c *Cluster) convertBeforeMove(ctx context.Context, pk movePick, source Mem
 	}
 	c.logger.Info("cluster: snapshot move: no worker loads the sandbox's own snapshot format; its node boots it again in its own format first",
 		"sandbox_id", p.SandboxID, "source", source.NodeID, "snapshot_format", mark.format, "under_way", mark.underWay)
+	// waiting is the source's last answer that it converts, or waits to.
+	var waiting *moveConvertingError
+	// passEnded is the error when ctx, the pass's moves' time, ends. On the
+	// deadline's pass, once the source answered, it says what the last try
+	// waited for: the sandbox is stopped with the rest, and its why names
+	// the conversion still under way.
+	passEnded := func() error {
+		if lastTry && waiting != nil {
+			waiting.cause = context.Cause(ctx)
+			return waiting
+		}
+		return context.Cause(ctx)
+	}
 	for {
 		cctx, cancel := context.WithTimeout(ctx, moveStepTimeout)
 		out, err := c.moveCall(cctx, source, MoveAction{Action: "convert", IDs: []string{p.SandboxID}, Incarnations: moveLifetime(p)})
@@ -290,23 +328,23 @@ func (c *Cluster) convertBeforeMove(ctx context.Context, pk movePick, source Mem
 			err = errors.New(out.Error)
 		}
 		answer := out.Results[p.SandboxID]
-		waiting := &moveConvertingError{source: source.NodeID}
 		switch {
 		case err != nil:
 			if ctx.Err() != nil {
-				return context.Cause(ctx)
+				return passEnded()
 			}
 			return &moveNeedsConversionError{source: source.NodeID, format: mark.format, why: source.NodeID + " cannot convert it: " + err.Error()}
 		case answer == MoveConverted:
 			c.forgetConversion(source.NodeID, p)
 			return nil
 		case answer == MoveConverting:
+			waiting = &moveConvertingError{source: source.NodeID}
 			if !mark.underWay {
 				mark.underWay = true
 				c.markConversion(source.NodeID, p, mark)
 			}
 		case strings.HasPrefix(answer, MoveConvertWaitPrefix):
-			waiting.waits = answer
+			waiting = &moveConvertingError{source: source.NodeID, waits: answer}
 		default:
 			return &moveNeedsConversionError{source: source.NodeID, format: mark.format, why: source.NodeID + " did not convert it: " + answer}
 		}
@@ -315,7 +353,7 @@ func (c *Cluster) convertBeforeMove(ctx context.Context, pk movePick, source Mem
 		}
 		if !waitOrDone(ctx, convertPollEvery) {
 			if lastTry {
-				return context.Cause(ctx)
+				return passEnded()
 			}
 			return waiting
 		}
