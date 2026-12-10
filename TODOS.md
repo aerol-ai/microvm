@@ -12,6 +12,43 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## Snapshot file work in its own cgroup in privilege mode split
+
+- **What:** with `SB_FIRECRACKER_SNAPSHOT_IO_CGROUP` on, a KVM stop, start
+  and template build copy and hash their files in a helper started straight
+  into the cgroup `aerolvm-snapshot-io` beside the VMs'
+  (`internal/runtime/firecracker/snapshot_io.go`, `snapshotIO.do`), so the
+  page cache and the hashing CPU are not charged to sandboxd's cgroup. In
+  privilege mode split the setting does nothing: `Driver.SetSplit` drops
+  it with a warning, and sandboxd does the work in its own cgroup, as
+  before. sandboxd has no right to make or enter cgroups there; the root
+  helper does that for everything it starts (`internal/rootd`
+  `startInGroup`).
+- **What is needed:** a root helper operation that makes
+  `aerolvm-snapshot-io` under the sandboxes' parent, sets its
+  `memory.high`, and starts the snapshot I/O helper in it as the agent's
+  uid with no capabilities, no new privileges and an empty environment.
+  The helper then reads and writes only what the agent may (in split the
+  chroot files are the jailer user's: today `splitCopyOut` opens them for
+  sandboxd first, and the helper would need the same). sandboxd sends the
+  ops and reads the reply as it does now; only the start goes through the
+  root helper. `rootpolicy` needs a rule for the cgroup path and the
+  binary.
+- **Why it is deferred:** it is a new operation run as root that takes file
+  paths from the agent, so it needs its own security review (pr-review.md
+  §5 sets that bar for the mounts the root helper runs). And no deployment
+  needs it yet: the
+  chart refuses `worker.firecracker.enabled` in split mode whole, so split
+  Firecracker runs only on hand-built nodes.
+- **Where to start:** `internal/rootd/hosts_linux.go` (`startInGroup`), the
+  split Firecracker file operations in `internal/rootd` (`e2e_fcfiles_linux_test.go`
+  shows them end to end), and `snapshotIO.do`'s start seam
+  (`snapshotIOStart`).
+- **Found:** PR 2 of the sandboxd memory cgroup work (snapshot I/O in its
+  own cgroup), kept out of scope there.
+
+---
+
 ## A plain create's env can set toolboxd's own SB_ and AEROLVM_ names (Docker, containerd)
 
 - **What:** on Docker and containerd, the create's `env` is added to the

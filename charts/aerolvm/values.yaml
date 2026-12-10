@@ -315,6 +315,18 @@ worker:
     # off. Needs enabled: true.
     warmPool:
       depth: 0
+    # snapshotIOCgroup: a KVM pause or resume, and a template build, copy
+    # and hash the VM's memory and disks. On, the agent starts a short-lived
+    # helper for that work in a cgroup of its own, beside the VMs' in the
+    # runtime container, so those files' page cache and the hashing CPU no
+    # longer count against the agent container's memory and CPU limits.
+    # The helper's cgroup has no memory.high: its page cache backs the
+    # memory of VMs started from a snapshot, and a cap below about 1.5
+    # times the largest guest's memory evicts pages they map (a cap, if you
+    # want one: SB_FIRECRACKER_SNAPSHOT_IO_MEMORY_HIGH_MB in extraEnv). Off
+    # (the default), the agent does the work itself. Needs enabled: true and
+    # backend: kvm.
+    snapshotIOCgroup: false
     jailerUID: 990
     backend: kvm
     nitroMode: direct

@@ -39,6 +39,11 @@ and no shared process namespace. */}}
 {{- fail (printf "worker.firecracker.nitroMode is direct or confidential, got %q" $nitroMode) }}
 {{- end }}
 {{- $nitro := and $root.Values.worker.firecracker.enabled (eq $fcBackend "nitro") }}
+{{- /* The snapshot I/O cgroup is for KVM pauses and resumes. (Split mode
+refuses worker.firecracker.enabled whole.) */}}
+{{- if and $root.Values.worker.firecracker.snapshotIOCgroup (or (not $root.Values.worker.firecracker.enabled) $nitro) }}
+{{- fail "worker.firecracker.snapshotIOCgroup needs worker.firecracker.enabled: true and backend: kvm" }}
+{{- end }}
 {{- /* The Nitro parked pool (eng review D21): booted VMs kept per image and
 shape. Only a Nitro pool parks VMs; the chart's camelCase keys become the
 JSON SB_FIRECRACKER_NITRO_PARKED_POOL reads (sandboxd checks the values). */}}
@@ -662,6 +667,12 @@ containers:
       {{- end }}
       {{- else }}
       - { name: SB_FIRECRACKER_KERNEL, value: /opt/aerolvm/firecracker/vmlinux }
+      {{- if $root.Values.worker.firecracker.snapshotIOCgroup }}
+      # A pause's, resume's and template build's file copies and hashes run
+      # in a helper in a cgroup of its own, beside the VMs', not in this
+      # container's.
+      - { name: SB_FIRECRACKER_SNAPSHOT_IO_CGROUP, value: "true" }
+      {{- end }}
       {{- end }}
       - { name: SB_JAILER_CHROOT_BASE, value: /var/lib/sandboxd/jailer }
       - { name: SB_JAILER_UID, value: {{ $root.Values.worker.firecracker.jailerUID | quote }} }
