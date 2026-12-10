@@ -191,6 +191,7 @@ func TestSnapshotIODoErrors(t *testing.T) {
 
 // A helper that cannot start in its cgroup (an old kernel, no right to the
 // cgroup) turns the helper off for good: the work is done in process.
+// So does a start error this code does not know.
 func TestSnapshotIOFallsBackWhenTheHelperCannotStart(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "src")
 	if err := os.WriteFile(src, []byte("data"), 0o600); err != nil {
@@ -203,6 +204,11 @@ func TestSnapshotIOFallsBackWhenTheHelperCannotStart(t *testing.T) {
 		{name: "the clone is refused", set: func() {
 			snapshotIOStart = func(*exec.Cmd) error { return errors.New("clone3: operation not permitted") }
 		}},
+		{name: "ENOSYS: a kernel without clone3", set: startFails(syscall.ENOSYS)},
+		{name: "EINVAL: a kernel without CLONE_INTO_CGROUP", set: startFails(syscall.EINVAL)},
+		{name: "EPERM", set: startFails(syscall.EPERM)},
+		{name: "EACCES: no right to the cgroup", set: startFails(syscall.EACCES)},
+		{name: "EBUSY: a cgroup with controllers on its leaf", set: startFails(syscall.EBUSY)},
 		{name: "no sandboxd binary", set: func() {
 			snapshotIOCommand = func() (*exec.Cmd, error) { return nil, errors.New("no binary") }
 		}},
@@ -227,6 +233,81 @@ func TestSnapshotIOFallsBackWhenTheHelperCannotStart(t *testing.T) {
 	}
 	if _, ok, err := (*snapshotIO)(nil).do(fileOp{Op: opHash, Src: src}); ok || err != nil {
 		t.Fatalf("a nil helper (the setting off): ok=%v err=%v", ok, err)
+	}
+}
+
+// startFails makes each helper start fail with errno, as the fork/exec of
+// the clone does.
+func startFails(errno syscall.Errno) func() {
+	return func() {
+		snapshotIOStart = func(*exec.Cmd) error {
+			return &fs.PathError{Op: "fork/exec", Path: snapshotIOExe, Err: errno}
+		}
+	}
+}
+
+// A start that fails for a reason that passes (the host out of processes
+// or memory for now) sends that one op back to sandboxd and leaves the
+// helper on: the next op starts it again, and once the host has room it
+// runs.
+func TestSnapshotIOStartThatMayPassRunsTheOpInProcess(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "src")
+	if err := os.WriteFile(src, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, errno := range []syscall.Errno{syscall.EAGAIN, syscall.ENOMEM} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			starts := testHelper(t, "1")
+			run := snapshotIOStart
+			startFails(errno)()
+			cg := &fakeIOCgroup{}
+			s := &snapshotIO{cgroup: cg}
+			for range 2 {
+				if sums, ok, err := s.do(fileOp{Op: opHash, Src: src}); ok || err != nil || sums != nil {
+					t.Fatalf("do: sums=%v ok=%v err=%v, want the op sent back to sandboxd", sums, ok, err)
+				}
+			}
+			if cg.disabled != nil {
+				t.Fatalf("the helper was turned off: %v", cg.disabled)
+			}
+			// The host has room again: the helper runs.
+			snapshotIOStart = run
+			if sums, ok, err := s.do(fileOp{Op: opHash, Src: src}); !ok || err != nil || len(sums) != 1 {
+				t.Fatalf("do after: sums=%v ok=%v err=%v", sums, ok, err)
+			}
+			if n := starts.Load(); n != 1 {
+				t.Fatalf("%d helpers started, want 1", n)
+			}
+		})
+	}
+}
+
+// While the host stays out of processes (a pids limit reached), every
+// pause and resume still works, its file work done in sandboxd, and the
+// helper stays on for when the host has room again.
+func TestSnapshotIOStartStormPausesAndResumes(t *testing.T) {
+	ctx := context.Background()
+	f := snapshotIOSandbox(t, true, false, false)
+	cg := f.driver.snapIO.cgroup.(*fakeIOCgroup)
+	var tries atomic.Int32
+	snapshotIOStart = func(*exec.Cmd) error {
+		tries.Add(1)
+		return &fs.PathError{Op: "fork/exec", Path: snapshotIOExe, Err: syscall.EAGAIN}
+	}
+	const rounds = 3
+	for i := range rounds {
+		if err := f.driver.Stop(ctx, snapshotIOSandboxID); err != nil {
+			t.Fatalf("pause %d with the host out of processes: %v", i+1, err)
+		}
+		if _, err := f.driver.StartWithIdentity(ctx, snapshotIOSandboxID, snapshotIOSandboxID, "tok"); err != nil {
+			t.Fatalf("resume %d with the host out of processes: %v", i+1, err)
+		}
+	}
+	if n := tries.Load(); n < 2*rounds {
+		t.Fatalf("%d helper starts tried, want one or more for each pause and resume", n)
+	}
+	if cg.disabled != nil {
+		t.Fatalf("the helper was turned off: %v", cg.disabled)
 	}
 }
 
@@ -686,6 +767,10 @@ func TestSnapshotIOErrorsReadAsInProcess(t *testing.T) {
 			want: "firecracker runtime: stop sb-snapio: copy overlay: "},
 		{name: "stop: the overlay cannot be looked at", damage: []damage{hurt(runDisk(overlayFileName), selfLink)},
 			want: "firecracker runtime: stop sb-snapio: stat overlay: stat "},
+		// Two faults: in process the memory is copied before the disks, so the
+		// memory's error wins; the helper runs the disks last (addLast).
+		{name: "stop: the VMM wrote no memory, and no rootfs", noMemory: true, damage: []damage{hurt(runDisk(rootfsFileName), removeFile)},
+			want: "firecracker runtime: stop sb-snapio: copy snapshot memory out of jailer chroot: open ", notExist: true},
 		// The overlay's error comes after the rest, as in process.
 		{name: "stop: no rootfs, and the overlay cannot be looked at",
 			damage: []damage{hurt(runDisk(rootfsFileName), removeFile), hurt(runDisk(overlayFileName), selfLink)},
@@ -710,6 +795,15 @@ func TestSnapshotIOErrorsReadAsInProcess(t *testing.T) {
 		// comparison, but the integrity error still wins.
 		{name: "start: the state changed and the rootfs cannot be read", damage: []damage{hurt(state, flipFirstByte), hurt(rootfs, fileToDir)}, start: true,
 			want: "firecracker runtime: start sb-snapio: snapshot integrity: state file ", corrupt: true},
+		// A missing disk is found before the jail is made; in process the
+		// verify ran before that, and with the helper it runs first there too
+		// (verifyFirst).
+		{name: "start: the memory changed and the rootfs is gone", damage: []damage{hurt(mem, flipFirstByte), hurt(rootfs, removeFile)}, start: true,
+			want: "firecracker runtime: start sb-snapio: snapshot integrity: memory file ", corrupt: true},
+		{name: "start: the memory changed and the overlay is gone", damage: []damage{hurt(mem, flipFirstByte), hurt(overlay, removeFile)}, start: true,
+			want: "firecracker runtime: start sb-snapio: snapshot integrity: memory file ", corrupt: true},
+		{name: "start: the rootfs is gone", damage: []damage{hurt(rootfs, removeFile)}, start: true,
+			want: "firecracker runtime: start sb-snapio: snapshot rootfs missing: stat ", notExist: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got [2]string
@@ -850,17 +944,15 @@ func TestRunFileBatch(t *testing.T) {
 
 // The helper is sandboxd itself with the flag, started from "/" with an
 // empty environment: no token, key or credential of sandboxd's reaches it.
+// It is the binary this process runs, /proc/self/exe, not whatever file
+// is at its path now.
 func TestSnapshotIOCommand(t *testing.T) {
 	cmd, err := snapshotIOCommand()
 	if err != nil {
 		t.Fatal(err)
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cmd.Args) != 2 || cmd.Path != exe || cmd.Args[1] != SnapshotIOFlag {
-		t.Fatalf("command %s %q, want %s %s", cmd.Path, cmd.Args, exe, SnapshotIOFlag)
+	if len(cmd.Args) != 2 || cmd.Path != "/proc/self/exe" || cmd.Args[1] != SnapshotIOFlag || cmd.Err != nil {
+		t.Fatalf("command %s %q (%v), want /proc/self/exe %s", cmd.Path, cmd.Args, cmd.Err, SnapshotIOFlag)
 	}
 	if cmd.Env == nil || len(cmd.Env) != 0 || cmd.Dir != "/" {
 		t.Fatalf("env %q (nil: %v), dir %q; want an empty env and /", cmd.Env, cmd.Env == nil, cmd.Dir)

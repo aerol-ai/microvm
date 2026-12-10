@@ -347,11 +347,11 @@ func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, han
 // the old folder or the new one, never half of either.
 //
 // With the snapshot I/O cgroup on, the stop's file work is one helper
-// start: the disks' copies go in batch first, fill adds the memory's and
-// state's copies and runs it (createSnapshotArtifactsIn), and when fill
-// copies nothing (a Nitro stop, or a VMM without the jailer, which wrote
-// its snapshot in place) it runs here. Off, batch is nil and fill ignores
-// it.
+// start: the disks' copies are queued here to run last (addLast), as in
+// process; fill adds the memory's and state's copies and runs it
+// (createSnapshotArtifactsIn); and when fill copies nothing (a Nitro
+// stop, or a VMM without the jailer, which wrote its snapshot in place) it
+// runs here. Off, batch is nil and fill ignores it.
 func (d *Driver) writeStopDir(ctx context.Context, sandboxID, runDir string, fill func(tmpDir string, batch *fileBatch) (sandboxSnapshotManifest, []string, error)) error {
 	base, err := d.sandboxSnapshotBase()
 	if err != nil {
@@ -393,10 +393,10 @@ func (d *Driver) writeStopDir(ctx context.Context, sandboxID, runDir string, fil
 		if d.cfg.UseJailer {
 			copyOp = opCopyChroot
 		}
-		batch.add("copy rootfs", fileOp{Op: copyOp, Src: srcRootfs, Dst: tmpRootfs})
+		batch.addLast("copy rootfs", fileOp{Op: copyOp, Src: srcRootfs, Dst: tmpRootfs})
 		if _, err := os.Stat(srcOverlay); err == nil {
 			hasOverlay = true
-			batch.add("copy overlay", fileOp{Op: copyOp, Src: srcOverlay, Dst: tmpOverlay})
+			batch.addLast("copy overlay", fileOp{Op: copyOp, Src: srcOverlay, Dst: tmpOverlay})
 		} else if !errors.Is(err, os.ErrNotExist) {
 			overlayErr = fmt.Errorf("firecracker runtime: stop %s: stat overlay: %w", sandboxID, err)
 		}
@@ -563,6 +563,19 @@ func (d *Driver) startChecks(ctx context.Context, sandboxID string) (*models.San
 	return nil, nil
 }
 
+// verifyFirst is a start's error for a missing disk. In process the verify
+// runs before the disks are looked at, so its error wins. With the snapshot
+// I/O cgroup on it runs later, with the copies (restoreFiles), so on this
+// error path it runs here first, alone: the error is the same either way.
+func (d *Driver) verifyFirst(sandboxID, dir string, verify bool, checksum, memPath, statePath string, missing error) error {
+	if verify && d.snapIO != nil {
+		if err := d.restoreFiles(sandboxID, dir, true, checksum, memPath, statePath, "", "", "", ""); err != nil {
+			return err
+		}
+	}
+	return missing
+}
+
 // restoreSandboxSnapshot is a KVM start: the VM's memory and state come
 // back from the snapshot Stop wrote, on the sandbox's TAP slot.
 func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxToken string) (*models.SandboxRuntimeState, error) {
@@ -583,11 +596,13 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 		}
 	}
 	if _, err := os.Stat(snapshotRootfs); err != nil {
-		return nil, fmt.Errorf("firecracker runtime: start %s: snapshot rootfs missing: %w", sandboxID, err)
+		return nil, d.verifyFirst(sandboxID, dir, verify, manifest.SnapshotChecksum, memPath, statePath,
+			fmt.Errorf("firecracker runtime: start %s: snapshot rootfs missing: %w", sandboxID, err))
 	}
 	if manifest.HasOverlay {
 		if _, err := os.Stat(snapshotOverlay); err != nil {
-			return nil, fmt.Errorf("firecracker runtime: start %s: snapshot overlay missing: %w", sandboxID, err)
+			return nil, d.verifyFirst(sandboxID, dir, verify, manifest.SnapshotChecksum, memPath, statePath,
+				fmt.Errorf("firecracker runtime: start %s: snapshot overlay missing: %w", sandboxID, err))
 		}
 	}
 

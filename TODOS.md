@@ -86,6 +86,45 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## A template build's overlay disk is copied and hashed in sandboxd
+
+- **What:** with `SB_FIRECRACKER_SNAPSHOT_IO_CGROUP` on, a template build
+  copies and hashes its memory and state in the snapshot I/O helper
+  (`createSnapshotArtifactsIn` in
+  `internal/runtime/firecracker/snapshot.go`), but a template with a
+  writable root still copies its overlay disk (`saveTemplateOverlay`) and
+  hashes the copy (`overlayImageDigest`) in sandboxd, so those pages are
+  charged to sandboxd's cgroup.
+- **Why it is deferred:** the overlay is saved after the snapshot step's
+  batch has run, and `saveTemplateOverlay` tries a reflink first, which
+  the helper's ops do not have. Moving it needs a helper op for a reflink
+  with a copy fallback, or a second batch, which adds a helper start to
+  each such build. A template build is rare next to pauses and resumes.
+- **Where to start:** `SnapshotTemplate` in `snapshot.go`, where it calls
+  `saveTemplateOverlay` and `overlayImageDigest`; `fileBatch` and the ops in
+  `snapshot_io.go`.
+- **Found:** review of PR 2 of the sandboxd memory cgroup work (#1778).
+
+---
+
+## One lazy cgroup directory for the helper cgroups
+
+- **What:** `cgroupDir.fd` and `cgroupDir.disable`
+  (`internal/runtime/firecracker/snapshot_io_linux.go`) are close to
+  `helperCgroup.fd` and `helperCgroup.disable` (`pkg/mounts/cgroup.go`):
+  the cgroup directory opened once on first use and kept open, and off for
+  good after a failure, said once.
+- **Why it is deferred:** sharing them means a new small package that both
+  import, and a change to the mount helpers' cgroup, which keeps
+  external-storage mounts serving across sandboxd restarts. Both packages'
+  tests reach into these types (`cgroupDir.logger`, the `openCgroupDir`
+  seam). That is more risk than the 30 lines it saves, in a follow-up PR.
+- **Where to start:** the two types; each keeps its own open and its own
+  log line, and would hold the shared part.
+- **Found:** review of PR 2 of the sandboxd memory cgroup work (#1778).
+
+---
+
 ## A plain create's env can set toolboxd's own SB_ and AEROLVM_ names (Docker, containerd)
 
 - **What:** on Docker and containerd, the create's `env` is added to the

@@ -31,6 +31,9 @@ func newSnapshotIOCgroup(logger *slog.Logger, root string, memoryHigh int64) sna
 }
 
 // cgroupDir is the helper's cgroup on a cgroup v2 host.
+//
+// Its fd and disable are close to pkg/mounts' helperCgroup (cgroup.go); see
+// TODOS.md, "One lazy cgroup directory for the helper cgroups".
 type cgroupDir struct {
 	logger     *slog.Logger
 	root       string
@@ -84,8 +87,10 @@ func (c *cgroupDir) open() (*os.File, error) {
 	}
 	// A helper dies with the sandboxd that started it (Pdeathsig), so one
 	// here now is a leftover of a sandboxd that died oddly. Nothing reads
-	// its reply. cgroup.kill is Linux 5.14+; before it, it stays.
-	if err := os.WriteFile(filepath.Join(dir, "cgroup.kill"), []byte("1"), 0o644); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	// its reply. cgroup.kill is Linux 5.14+; before it, it stays, quietly:
+	// the file is opened without O_CREATE, so on an older kernel the open
+	// finds no file (a create there fails with EACCES, which read as a fault).
+	if err := writeExisting(filepath.Join(dir, "cgroup.kill"), "1"); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		c.logger.Warn("firecracker: cannot end leftover snapshot I/O helpers", "cgroup", dir, "error", err)
 	}
 	// Written every time, "max" for no cap, so a cap an earlier sandboxd
@@ -94,17 +99,33 @@ func (c *cgroupDir) open() (*os.File, error) {
 	// a cap below one stop and start of the largest guest evicts pages
 	// those VMs map. Without one, the group's page cache shrinks when the
 	// parent runs short, as the VMs' own does. The helpers still run when
-	// it cannot be set (the parent hands no memory controller down): their
-	// pages are still not sandboxd's.
+	// it cannot be set: their pages are still not sandboxd's. A parent that
+	// hands no memory controller down gives the group no memory.high; as
+	// with cgroup.kill, the open makes no file, so the warning says the
+	// file is missing.
 	high := "max"
 	if c.memoryHigh > 0 {
 		high = strconv.FormatInt(c.memoryHigh, 10)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "memory.high"), []byte(high), 0o644); err != nil && c.memoryHigh > 0 {
+	if err := writeExisting(filepath.Join(dir, "memory.high"), high); err != nil && c.memoryHigh > 0 {
 		c.logger.Warn("firecracker: cannot set memory.high on the snapshot I/O cgroup; its page cache is not capped",
 			"cgroup", dir, "memory_high", c.memoryHigh, "error", err)
 	}
 	return os.Open(dir)
+}
+
+// writeExisting writes s to a file that is already there, as a cgroup
+// interface file is; it makes none.
+func writeExisting(path, s string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(s)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 func (c *cgroupDir) disable(err error) {

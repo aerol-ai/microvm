@@ -4,7 +4,10 @@ package firecracker
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -24,6 +27,8 @@ func TestSnapshotIOCgroupDir(t *testing.T) {
 		memoryHigh int64
 		on         bool
 		high       string // memory.high's content after, "" if not written
+		noKill     bool   // the kernel has no cgroup.kill
+		noHigh     bool   // the group has no memory.high
 	}{
 		{name: "no cgroup v2", tree: func(*testing.T, string) {}},
 		{name: "the directory made is not a cgroup", tree: func(t *testing.T, root string) {
@@ -33,16 +38,29 @@ func TestSnapshotIOCgroupDir(t *testing.T) {
 		{name: "a cgroup, no memory.high: a cap left from before is lifted", tree: cgroupTree, on: true, high: "max"},
 		{name: "memory.high cannot be set: the helper still runs", tree: func(t *testing.T, root string) {
 			cgroupTree(t, root)
+			removeFile(t, filepath.Join(root, snapshotIOCgroupName, "memory.high"))
 			if err := os.Mkdir(filepath.Join(root, snapshotIOCgroupName, "memory.high"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}, memoryHigh: 1 << 20, on: true},
+		// No memory controller handed down: no memory.high, and none made.
+		{name: "no memory controller: the helper still runs", tree: func(t *testing.T, root string) {
+			cgroupTree(t, root)
+			removeFile(t, filepath.Join(root, snapshotIOCgroupName, "memory.high"))
+		}, memoryHigh: 1 << 20, on: true, noHigh: true},
+		// cgroup.kill is Linux 5.14+: before it, nothing is ended, quietly,
+		// and no file is made.
+		{name: "a kernel before cgroup.kill", tree: func(t *testing.T, root string) {
+			cgroupTree(t, root)
+			removeFile(t, filepath.Join(root, snapshotIOCgroupName, "cgroup.kill"))
+		}, on: true, high: "max", noKill: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			tc.tree(t, root)
 			c := newSnapshotIOCgroup(nil, root, tc.memoryHigh).(*cgroupDir)
-			c.logger = discardLogger()
+			var logs bytes.Buffer
+			c.logger = slog.New(slog.NewTextHandler(&logs, nil))
 			for range 2 {
 				if _, on := c.fd(); on != tc.on {
 					t.Fatalf("fd on = %v, want %v", on, tc.on)
@@ -52,8 +70,22 @@ func TestSnapshotIOCgroupDir(t *testing.T) {
 			if got, _ := os.ReadFile(filepath.Join(dir, "memory.high")); string(got) != tc.high {
 				t.Errorf("memory.high = %q, want %q", got, tc.high)
 			}
+			if tc.noHigh {
+				if _, err := os.Lstat(filepath.Join(dir, "memory.high")); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("memory.high was made: %v", err)
+				}
+				if !strings.Contains(logs.String(), "cannot set memory.high") || !strings.Contains(logs.String(), "no such file") {
+					t.Errorf("the warning does not say the file is missing: %s", logs.String())
+				}
+			}
+			if strings.Contains(logs.String(), "cannot end leftover") {
+				t.Errorf("warned: %s", logs.String())
+			}
 			if tc.on {
-				if got, _ := os.ReadFile(filepath.Join(dir, "cgroup.kill")); string(got) != "1" {
+				got, err := os.ReadFile(filepath.Join(dir, "cgroup.kill"))
+				if tc.noKill && !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("cgroup.kill was made: %q, %v", got, err)
+				} else if !tc.noKill && string(got) != "1" {
 					t.Errorf("cgroup.kill = %q: the leftovers were not ended", got)
 				}
 				c.disable(os.ErrPermission)
@@ -65,8 +97,18 @@ func TestSnapshotIOCgroupDir(t *testing.T) {
 	}
 }
 
+// The helper starts in the cgroup at fd (clone3 with CLONE_INTO_CGROUP),
+// and the kernel kills it if the thread that started it ends (Pdeathsig).
+func TestSnapshotIOProcAttr(t *testing.T) {
+	a := snapshotIOProcAttr(7)
+	if a == nil || !a.UseCgroupFD || a.CgroupFD != 7 || a.Pdeathsig != syscall.SIGKILL {
+		t.Fatalf("proc attr %+v, want UseCgroupFD, CgroupFD 7, Pdeathsig SIGKILL", a)
+	}
+}
+
 // cgroupTree lays out a cgroup v2 root with the helper's group in it, as
-// the kernel would make it (cgroup.procs comes with the group).
+// the kernel would make it (cgroup.procs and, from Linux 5.14, cgroup.kill
+// come with the group; memory.high with the memory controller).
 func cgroupTree(t *testing.T, root string) {
 	t.Helper()
 	touch(t, filepath.Join(root, "cgroup.controllers"))
@@ -74,6 +116,8 @@ func cgroupTree(t *testing.T, root string) {
 		t.Fatal(err)
 	}
 	touch(t, filepath.Join(root, snapshotIOCgroupName, "cgroup.procs"))
+	touch(t, filepath.Join(root, snapshotIOCgroupName, "cgroup.kill"))
+	touch(t, filepath.Join(root, snapshotIOCgroupName, "memory.high"))
 }
 
 func touch(t *testing.T, path string) {
@@ -105,15 +149,17 @@ func TestSnapshotIOCgroupIsChargedForTheCopy(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(parent, "cgroup.subtree_control"), []byte("+memory"), 0o644); err != nil {
 		t.Skip("no memory controller to hand down:", err)
 	}
+	// The helper is the test binary, but it starts as production starts it:
+	// through the production snapshotIOProcAttr, which testHelper swaps out.
+	attr := snapshotIOProcAttr
 	testHelper(t, "1")
-	snapshotIOProcAttr = func(fd int) *syscall.SysProcAttr {
-		return &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: fd, Pdeathsig: syscall.SIGKILL}
-	}
+	snapshotIOProcAttr = attr
 	// A cap well above the copy: the helper's own memory counts too (a -race
 	// build's is large), and over the cap the kernel would drop the very
 	// pages this test looks for.
 	const high = 1 << 30
-	cg := newSnapshotIOCgroup(discardLogger(), parent, high)
+	var logs bytes.Buffer
+	cg := newSnapshotIOCgroup(slog.New(slog.NewTextHandler(&logs, nil)), parent, high)
 	s := &snapshotIO{cgroup: cg}
 
 	const data = 16 << 20
@@ -140,6 +186,10 @@ func TestSnapshotIOCgroupIsChargedForTheCopy(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(cg.path(), "memory.high")); strings.TrimSpace(string(got)) != strconv.Itoa(high) {
 		t.Fatalf("memory.high = %q", got)
+	}
+	// No warning, on a kernel with cgroup.kill or without it (before 5.14).
+	if logs.Len() != 0 {
+		t.Fatalf("warned: %s", logs.String())
 	}
 }
 
