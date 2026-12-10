@@ -35,9 +35,11 @@ import (
 // Each step is the row's to tell, so a crash between steps is finished by
 // the next convert, from this leader or a new one: a stopped row with
 // reason format_conversion is started, a started row with the column set
-// is stopped again with the saved state. A user's start or stop in between
-// wins: it clears the column (startSandboxLocked, stopSandboxLocked), and
-// the conversion then leaves the sandbox alone.
+// is stopped again with the saved state. On a node no drain moves sandboxes
+// off, reconcile finishes it instead (finishStrandedConversions). A user's
+// start or stop in between wins: it clears the column (startSandboxLocked,
+// stopSandboxLocked), and the conversion then leaves the sandbox alone. A
+// sandbox released for a move is the move's: no convert touches it.
 //
 // Not the tenant's activity: no team quota check, LastActiveAt and the
 // last error stay, and a stopped sandbox's run is billed as stopped (the
@@ -137,6 +139,13 @@ func (f *formatConversions) failure(id string, now time.Time) (string, bool) {
 	return fl.why, true
 }
 
+// forget drops id's kept failure: the sandbox is gone from this node.
+func (f *formatConversions) forget(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.failed, id)
+}
+
 // wait waits for every run begun so far. Tests only.
 func (f *formatConversions) wait() { f.wg.Wait() }
 
@@ -183,6 +192,14 @@ func (st conversionStep) startsFromStopped() bool {
 // one that runs answers converting, one that is done converted, and a
 // crash part way is finished from what the row says.
 func (s *Service) ConvertForMove(ctx context.Context, id, lifetime string) string {
+	return s.convert(ctx, id, lifetime, false)
+}
+
+// convert is ConvertForMove. finishOnly is a call from outside a drain
+// (finishStrandedConversions): it finishes only a conversion the row shows
+// part way, and puts back a stopped sandbox's saved state without booting
+// it again, as no move waits for the new format.
+func (s *Service) convert(ctx context.Context, id, lifetime string, finishOnly bool) string {
 	id = strings.TrimSpace(id)
 	if s.conversions.runs(id) {
 		return cluster.MoveConverting
@@ -197,11 +214,6 @@ func (s *Service) ConvertForMove(ctx context.Context, id, lifetime string) strin
 			unlock()
 		}
 	}()
-	// Read under the lock: a run ends (and keeps its failure) before it
-	// lets go of the lock, so a call that waited for it sees the failure.
-	if why, ok := s.conversions.failure(id, time.Now()); ok {
-		return cluster.MoveConvertWaitPrefix + why
-	}
 	sb, err := s.store.Get(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return MoveGone
@@ -210,16 +222,36 @@ func (s *Service) ConvertForMove(ctx context.Context, id, lifetime string) strin
 		return "error: " + err.Error()
 	}
 	// A convert built from an older placement read stops nothing of a new
-	// lifetime of the sandbox.
+	// lifetime of the sandbox, and is told so before anything of this one.
 	if !sameLifetime(sb, lifetime) {
 		return MoveGone
+	}
+	// A released sandbox is the move's: a convert that lands after the
+	// release (a deposed leader's late poll, or one built before it) saves
+	// nothing on its row and starts nothing.
+	if s.releasedForMove(sb, time.Now()) {
+		return "error: released for a move"
 	}
 	if c := s.Cluster(); c != nil {
 		if p, ok := c.PlacementOf(id); ok && strings.TrimSpace(p.OwnerNodeID) != c.SelfNodeID() {
 			return "error: this node no longer owns it"
 		}
 	}
+	// Read under the row's checks, before a call from outside a drain can
+	// begin anything: a user's start or stop since the caller read the row
+	// cleared what a conversion left, and wins.
+	if finishOnly && !s.conversionPartWay(sb) {
+		return cluster.MoveConverted
+	}
+	// Read under the lock: a run ends (and keeps its failure) before it
+	// lets go of the lock, so a call that waited for it sees the failure.
+	if why, ok := s.conversions.failure(id, time.Now()); ok {
+		return cluster.MoveConvertWaitPrefix + why
+	}
 	step, own, node, err := s.conversionStepFor(ctx, sb)
+	if finishOnly && err == nil && step == stepRestart {
+		step = stepPutBack
+	}
 	switch {
 	case err != nil:
 		return "error: " + err.Error()
@@ -236,7 +268,8 @@ func (s *Service) ConvertForMove(ctx context.Context, id, lifetime string) strin
 	}
 	// Room first, so a node without it changes nothing: the leader asks
 	// again on its next pass. Admit holds the room for the start below,
-	// which admits again (Admit is per id).
+	// which admits again (Admit is per id) and owns it from its call on
+	// (startSandboxLocked): one owner lets it go, never two.
 	if step.startsFromStopped() && s.admitter != nil {
 		if err := s.admitter.Admit(id, capacityRequestFromSandbox(sb)); err != nil {
 			s.conversions.end(id, nil)
@@ -264,13 +297,29 @@ func (s *Service) conversionStepFor(ctx context.Context, sb *models.Sandbox) (co
 		return stepNone, unknown, node, errors.New("this node's Firecracker snapshot format is unknown, so a conversion here cannot be shown to help")
 	}
 	saved := sb.ConversionRestore != nil
-	switch {
-	case saved && sb.Status == models.SandboxStatusStarted:
+	if saved && sb.Status == models.SandboxStatusStarted {
 		return stepFinish, unknown, node, nil
-	case !saved && sb.Status == models.SandboxStatusStopped && sb.StatusReason == models.StatusReasonFormatConversion:
-		return stepResume, unknown, node, nil
 	}
+	// A read error means no VM runs: the driver answers for a running one
+	// from memory, before it reads a stop.
 	own, running, err := r.SandboxSnapshotFormat(ctx, sb.ID)
+	if running && sb.Status == models.SandboxStatusStopped {
+		// A start that failed after its VM booted (a route or a row
+		// write), whose rollback did not stop it. No step reads right from
+		// such a row: a start would boot it twice, a put back or a
+		// converted answer would let a release fence a stopped row whose
+		// VM still runs here. Reconcile's next pass makes the row say
+		// started, and the convert after it finishes from there.
+		return stepNone, own, node, errors.New("its row says stopped, but its VM runs: a start failed after the VM booted")
+	}
+	if !saved && sb.Status == models.SandboxStatusStopped && sb.StatusReason == models.StatusReasonFormatConversion {
+		// Only that it does not run counts: a stop whose format cannot
+		// be read is booted fresh all the same.
+		if err != nil {
+			own = unknown
+		}
+		return stepResume, own, node, nil
+	}
 	if err != nil {
 		return stepNone, unknown, node, err
 	}
@@ -347,14 +396,13 @@ func (s *Service) runConversion(unlock func(), sb *models.Sandbox, step conversi
 }
 
 // convertSteps does step and the steps after it. The caller holds sb's
-// lifecycle lock; for a start from stopped it admitted sb already.
+// lifecycle lock; for a start from stopped it admitted sb already, and
+// that room is the start's from its call on: a failed start lets it go,
+// or keeps it while the VM may still run (startSandboxLocked).
 func (s *Service) convertSteps(ctx context.Context, sb *models.Sandbox, step conversionStep, own, node firecracker.SnapshotFormat) error {
 	id := sb.ID
 	start := func() error {
 		if _, err := s.startSandboxLocked(ctx, id, startForFormatConversion); err != nil {
-			if step.startsFromStopped() && s.admitter != nil {
-				s.admitter.Release(id)
-			}
 			return fmt.Errorf("boot it again: %w", err)
 		}
 		s.noteFormatConversion(ctx, sb, own, node, step.beganRunning())
@@ -470,6 +518,61 @@ func (s *Service) noteFormatConversion(ctx context.Context, sb *models.Sandbox, 
 func (s *Service) conversionPartWay(sb *models.Sandbox) bool {
 	return s.conversions.runs(sb.ID) || sb.ConversionRestore != nil ||
 		(sb.Status == models.SandboxStatusStopped && sb.StatusReason == models.StatusReasonFormatConversion)
+}
+
+// releasedForMove reports whether sb is released for a move at now, from
+// its row: a release stopped it, which only a start with the leader's
+// proof that it did not move runs again (resumeLapsedMove), or its fence
+// holds. The row is the whole answer: a release writes its reason and time
+// with its fence, and drops the fence when that write fails, so this
+// process's fence (moves) never holds without the row's. A stopped sandbox
+// whose fence lapsed is not released: its user left it stopped, and a
+// later pass may still need it converted.
+func (s *Service) releasedForMove(sb *models.Sandbox, now time.Time) bool {
+	if sb.Status == models.SandboxStatusStopped && sb.StatusReason == statusReasonMoveReleased {
+		return true
+	}
+	return now.Before(s.movedRowFence(sb))
+}
+
+// finishStrandedConversions finishes, on a node no drain moves sandboxes
+// off, the conversions rows show part way: a crash, a failed step or a
+// drain that ended left them. Without it a running sandbox a conversion
+// stopped stays stopped, and a stopped one it booted runs unbilled, until
+// the next drain. rows is what reconcile already read, so it costs no read
+// of its own, and nothing at all while no row is part way (the usual
+// case); the drain check is one local FSM read, only then. Each sandbox
+// is checked again under its lock (convert): a user's start or stop since
+// rows was read wins. The node's one conversion slot keeps it to one run
+// at a time; the rest wait for the next pass.
+func (s *Service) finishStrandedConversions(ctx context.Context, rows []*models.Sandbox) {
+	var ids []string
+	for _, sb := range rows {
+		if sb.ConversionRestore != nil || (sb.Status == models.SandboxStatusStopped && sb.StatusReason == models.StatusReasonFormatConversion) {
+			ids = append(ids, sb.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	if c := s.Cluster(); c != nil && c.IsNodeDrained(c.SelfNodeID()) {
+		// The drain's leader finishes them, and moves them after.
+		return
+	}
+	for _, id := range ids {
+		answer := s.convert(ctx, id, "", true)
+		if s.logger == nil {
+			continue
+		}
+		// A wait answer (another run, no room, a failure kept) is said
+		// by the run or the next pass; only these are news.
+		switch {
+		case answer == cluster.MoveConverting:
+			s.logger.Info("reconcile: finishing a snapshot format conversion left part way outside a drain", "sandbox_id", id)
+		case strings.HasPrefix(answer, "error: "):
+			s.logger.Warn("reconcile: a snapshot format conversion left part way was not finished; the next pass tries again", "sandbox_id", id, "answer", answer)
+		}
+	}
 }
 
 // dropConversionRestore clears id's saved stop state: a user's start or

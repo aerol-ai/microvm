@@ -5,10 +5,12 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/pkg/caddy"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -75,6 +77,20 @@ func (r *convertRuntime) counts() (starts, stops int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.starts, r.stops
+}
+
+// isRunning reports whether the fake's VM runs.
+func (r *convertRuntime) isRunning() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.running
+}
+
+// vmRuns makes the fake's VM run, whatever the row says.
+func vmRuns(_ *Service, rt *convertRuntime) {
+	rt.mu.Lock()
+	rt.running = true
+	rt.mu.Unlock()
 }
 
 // confidentialConvertRuntime is convertRuntime on a confidential node.
@@ -331,6 +347,24 @@ func TestConvertForMoveFinishesAfterACrash(t *testing.T) {
 			}
 		})
 	}
+	// The step after a running sandbox's stop needs only that no VM runs:
+	// a stop whose format cannot be read is booted again all the same.
+	t.Run("after a running sandbox's stop, its format unreadable", func(t *testing.T) {
+		svc, rt, _ := convertNode(t)
+		putVM(t, svc, rt, models.SandboxStatusStopped, models.StatusReasonFormatConversion, nil)
+		rt.ownErr = errors.New("no snapshot to read")
+		rt.onStart = func() {
+			rt.mu.Lock()
+			rt.ownErr = nil
+			rt.mu.Unlock()
+		}
+		if got := convert(t, svc, "inc-1"); got != cluster.MoveConverting {
+			t.Fatalf("convert = %q", got)
+		}
+		if row := vmRow(t, svc); row.Status != models.SandboxStatusStarted || row.StatusReason != "" {
+			t.Fatalf("after: status %s reason %q", row.Status, row.StatusReason)
+		}
+	})
 }
 
 // A user's start or stop between steps wins: it clears the saved state,
@@ -404,6 +438,13 @@ func TestConvertForMoveRefusals(t *testing.T) {
 		{"its state saved, in error", "inc-1", nil, func(sb *models.Sandbox) {
 			sb.Status, sb.ConversionRestore = models.SandboxStatusError, saved
 		}, "error: it is error with its stop state saved"},
+		// A start that failed after its VM booted, with no rollback that
+		// stopped it: whatever the row says was under way.
+		{"its row says stopped while its VM runs", "inc-1", vmRuns, nil, "error: its row says stopped, but its VM runs"},
+		{"its row says stopped while its VM runs, its state saved", "inc-1", vmRuns, func(sb *models.Sandbox) { sb.ConversionRestore = saved },
+			"error: its row says stopped, but its VM runs"},
+		{"its row says a conversion stopped it while its VM runs", "inc-1", vmRuns, func(sb *models.Sandbox) { sb.StatusReason = models.StatusReasonFormatConversion },
+			"error: its row says stopped, but its VM runs"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, rt, sink := convertNode(t)
@@ -523,6 +564,11 @@ func TestConvertForMoveFailures(t *testing.T) {
 		}
 		if got := convert(t, svc, "inc-1"); !strings.HasPrefix(got, cluster.MoveConvertWaitPrefix+"its last conversion failed: boot it again: ") {
 			t.Fatalf("convert after a failure = %q", got)
+		}
+		// Another lifetime's convert is told it is gone, not this one's
+		// failure.
+		if got := convert(t, svc, "inc-0"); got != MoveGone {
+			t.Fatalf("another lifetime's convert after a failure = %q", got)
 		}
 		if row := vmRow(t, svc); row.Status != models.SandboxStatusStopped || row.StatusReason != models.StatusReasonFormatConversion {
 			t.Fatalf("after a failed start: status %s reason %q", row.Status, row.StatusReason)
@@ -698,6 +744,361 @@ func TestAConversionEndsBeforeItLetsGoOfTheLock(t *testing.T) {
 	svc.conversions.wait()
 	if sawRun || !strings.HasPrefix(why, "its last conversion failed: boot it again: ") {
 		t.Fatalf("the next holder of the lock saw a run %v, failure %q", sawRun, why)
+	}
+}
+
+// failingRoutes fails every public route write while fail is set: a
+// start's route sync then fails after its runtime booted the VM.
+type failingRoutes struct {
+	noopRouteWriter
+	fail atomic.Bool
+}
+
+func (w *failingRoutes) err() error {
+	if w.fail.Load() {
+		return errors.New("caddy admin api down")
+	}
+	return nil
+}
+
+func (w *failingRoutes) DeleteSandboxRoute(context.Context, string) error { return w.err() }
+
+func (w *failingRoutes) UpsertSandboxRoute(context.Context, string, string, int, []caddy.CustomHostnameRoute) error {
+	return w.err()
+}
+
+func (w *failingRoutes) UpsertFencedSandboxRoute(context.Context, string, []string) error {
+	return w.err()
+}
+
+// A stopped sandbox's conversion whose start fails after its VM booted
+// (the route sync fails). The VM's room goes with the VM: held while it
+// runs, let go once it does not. While the row says stopped and the VM
+// runs, a convert answers an error, never converted, and a release does
+// not fence it; once reconcile makes the row say started, the next convert
+// finishes. A start whose rollback stops the VM (#1783) leaves no VM and
+// no room, and the next convert puts the sandbox back; one whose rollback
+// cannot stop it keeps the VM and its room, like a start with no rollback.
+func TestAConversionStartThatFailsAfterItsVMBooted(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stopFails bool
+	}{
+		{"stops work", false},
+		{"stops fail", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { conversionStartFailsAfterItsVMBooted(t, tc.stopFails) })
+	}
+}
+
+func conversionStartFailsAfterItsVMBooted(t *testing.T, stopFails bool) {
+	ctx := context.Background()
+	svc, rt, _ := convertNode(t)
+	routes := &failingRoutes{}
+	svc.setRouteWriter(routes)
+	putVM(t, svc, rt, models.SandboxStatusStopped, models.StatusReasonIdle, nil)
+	conversionRetryAfter = 0
+
+	routes.fail.Store(true)
+	if stopFails {
+		rt.mu.Lock()
+		rt.stopErr = errors.New("stop failed")
+		rt.mu.Unlock()
+	}
+	if got := convert(t, svc, "inc-1"); got != cluster.MoveConverting {
+		t.Fatalf("convert = %q", got)
+	}
+	routes.fail.Store(false)
+	rt.mu.Lock()
+	rt.stopErr = nil
+	rt.mu.Unlock()
+	running := rt.isRunning()
+	t.Logf("after the failed start the VM runs: %v (false once the start's rollback stops it)", running)
+	if stopFails && !running {
+		t.Fatal("a VM no stop could stop is gone")
+	}
+	if reserved := svc.admitter.Snapshot().ReservedMemoryMB; running != (reserved > 0) {
+		t.Fatalf("after the failed start the VM runs %v with %d MiB reserved: the room must go with the VM", running, reserved)
+	}
+	got := convert(t, svc, "inc-1")
+	if running {
+		if !strings.HasPrefix(got, "error: its row says stopped, but its VM runs") {
+			t.Fatalf("convert while the VM runs behind a stopped row = %q", got)
+		}
+	} else if got != cluster.MoveConverted {
+		t.Fatalf("convert after the start's rollback = %q", got)
+	}
+	if rel := svc.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "inc-1", "tok-1", "v12.0.0"); rel == MoveReleased && rt.isRunning() {
+		t.Fatal("a release fenced a sandbox whose VM still runs here")
+	}
+	if !running {
+		return
+	}
+	// Reconcile finds the VM: the row says started, with its stop state
+	// still saved, and the next convert stops it again as it was.
+	if err := svc.store.UpdateStatus(ctx, "sb-vm", models.SandboxStatusStarted, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := convert(t, svc, "inc-1"); got != cluster.MoveConverting {
+		t.Fatalf("convert once the row says started = %q", got)
+	}
+	row := vmRow(t, svc)
+	if row.Status != models.SandboxStatusStopped || row.StatusReason != models.StatusReasonIdle || row.ConversionRestore != nil || rt.isRunning() {
+		t.Fatalf("after: status %s reason %q saved %+v, VM runs %v", row.Status, row.StatusReason, row.ConversionRestore, rt.isRunning())
+	}
+	if got := svc.admitter.Snapshot().ReservedMemoryMB; got != 0 {
+		t.Fatalf("a stopped sandbox holds %d MiB", got)
+	}
+}
+
+// A sandbox released for a move is the move's: a convert that lands after
+// the release (a deposed leader's late poll, or one built before it)
+// saves nothing on its row, starts nothing and takes no room. That holds
+// while its fence holds (the row keeps it, so a restart changes nothing),
+// and for a sandbox the release stopped until a start with the leader's
+// proof runs it again. A stopped sandbox whose fence lapsed is its user's
+// again, and a later drain pass may still convert it.
+func TestAConvertLeavesASandboxReleasedForAMove(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		status  models.SandboxStatus
+		reason  string
+		release bool          // released by this process
+		fence   time.Duration // the fence's length; 0 for the default
+		want    string
+	}{
+		{"a stopped sandbox, its fence holding", models.SandboxStatusStopped, models.StatusReasonIdle, true, 0, "error: released for a move"},
+		{"a running sandbox, its fence holding", models.SandboxStatusStarted, "", true, 0, "error: released for a move"},
+		{"a running sandbox whose fence lapsed, not yet started again", models.SandboxStatusStarted, "", true, time.Millisecond, "error: released for a move"},
+		{"a stopped sandbox released before a restart, the row's fence holding", models.SandboxStatusStopped, statusReasonMoveReleasedStopped, false, 0, "error: released for a move"},
+		{"a stopped sandbox whose fence lapsed", models.SandboxStatusStopped, models.StatusReasonIdle, true, time.Millisecond, cluster.MoveConverting},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, rt, sink := convertNode(t)
+			svc.moveTimings.fenceTTL = tc.fence
+			// The row's fence counts from its last write.
+			putVM(t, svc, rt, tc.status, tc.reason, func(sb *models.Sandbox) { sb.UpdatedAt = time.Now().UTC() })
+			if tc.release {
+				// A target of the sandbox's own format: released, fenced.
+				if got := svc.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "inc-1", "tok-1", "v9.0.0"); got != MoveReleased {
+					t.Fatalf("release = %q", got)
+				}
+			}
+			time.Sleep(5 * tc.fence)
+			before := vmRow(t, svc)
+			starts, stops := rt.counts()
+			if got := convert(t, svc, "inc-1"); got != tc.want {
+				t.Fatalf("convert = %q, want %q", got, tc.want)
+			}
+			after := vmRow(t, svc)
+			if tc.want == cluster.MoveConverting {
+				// Booted and stopped again, its move reason kept.
+				if after.Status != models.SandboxStatusStopped || after.StatusReason != before.StatusReason || after.ConversionRestore != nil {
+					t.Fatalf("after its conversion: status %s reason %q saved %+v", after.Status, after.StatusReason, after.ConversionRestore)
+				}
+				return
+			}
+			s, p := rt.counts()
+			if after.ConversionRestore != nil || after.StatusReason != before.StatusReason || s != starts || p != stops || len(conversionRecords(sink)) != 0 {
+				t.Fatalf("the convert changed it: saved %+v, reason %q (was %q), started %d, stopped %d", after.ConversionRestore, after.StatusReason, before.StatusReason, s-starts, p-stops)
+			}
+			if got := svc.admitter.Snapshot().ReservedMemoryMB; got != 0 {
+				t.Fatalf("the convert took %d MiB", got)
+			}
+		})
+	}
+}
+
+// Any start but the conversion's own wins over a conversion part way: a
+// lapsed move's resume (a restart, not a call) clears the saved stop state
+// too, so the sandbox it runs is billed as running.
+func TestALapsedMovesResumeDropsTheSavedStopState(t *testing.T) {
+	ctx := context.Background()
+	svc, rt, _ := convertNode(t)
+	// A late convert from before this check left the column on a
+	// released row.
+	putVM(t, svc, rt, models.SandboxStatusStopped, statusReasonMoveReleased, func(sb *models.Sandbox) {
+		sb.ConversionRestore = &models.ConversionRestore{Reason: models.StatusReasonIdle}
+	})
+	svc.moves.set("sb-vm", time.Now().Add(-time.Second), "")
+	if !svc.resumeLapsedMove(ctx, "sb-vm") {
+		t.Fatal("the lapsed move's resume did not start it")
+	}
+	row := vmRow(t, svc)
+	if row.Status != models.SandboxStatusStarted || row.ConversionRestore != nil || billedAs(row).Status != models.SandboxStatusStarted {
+		t.Fatalf("after the resume: status %s saved %+v billed as %s", row.Status, row.ConversionRestore, billedAs(row).Status)
+	}
+}
+
+// Outside a drain, reconcile finishes a conversion a crash or an ended
+// drain left part way, from the rows it read: a running sandbox the
+// conversion stopped runs again, and a stopped one is stopped again as it
+// was, its saved state put back without a boot when none ran. Each is
+// finished once. A user's start or stop since the read wins; a drained
+// node leaves them to the drain; with no row part way nothing is read.
+func TestReconcileFinishesAConversionLeftPartWay(t *testing.T) {
+	ctx := context.Background()
+	saved := &models.ConversionRestore{Reason: models.StatusReasonIdle, SavedAt: time.Now().UTC()}
+	finish := func(t *testing.T, svc *Service, rows ...*models.Sandbox) {
+		t.Helper()
+		svc.finishStrandedConversions(ctx, rows)
+		svc.conversions.wait()
+	}
+	for _, tc := range []struct {
+		name          string
+		status        models.SandboxStatus
+		reason        string
+		saved         *models.ConversionRestore
+		own           firecracker.SnapshotFormat
+		wantStatus    models.SandboxStatus
+		wantReason    string
+		starts, stops int
+	}{
+		{"a running sandbox's, after its stop", models.SandboxStatusStopped, models.StatusReasonFormatConversion, nil, "v9.0.0",
+			models.SandboxStatusStarted, "", 1, 0},
+		{"a stopped sandbox's, after its start", models.SandboxStatusStarted, "", saved, "v12.0.0",
+			models.SandboxStatusStopped, models.StatusReasonIdle, 0, 1},
+		{"a stopped sandbox's, before its start", models.SandboxStatusStopped, models.StatusReasonIdle, saved, "v9.0.0",
+			models.SandboxStatusStopped, models.StatusReasonIdle, 0, 0},
+		{"a stopped sandbox's, after its second stop", models.SandboxStatusStopped, models.StatusReasonFormatConversion, saved, "v12.0.0",
+			models.SandboxStatusStopped, models.StatusReasonIdle, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, rt, _ := convertNode(t)
+			putVM(t, svc, rt, tc.status, tc.reason, func(sb *models.Sandbox) { sb.ConversionRestore = tc.saved })
+			rt.own = tc.own
+			for range 2 {
+				finish(t, svc, vmRow(t, svc))
+			}
+			row := vmRow(t, svc)
+			if row.Status != tc.wantStatus || row.StatusReason != tc.wantReason || row.ConversionRestore != nil {
+				t.Fatalf("after: status %s reason %q saved %+v", row.Status, row.StatusReason, row.ConversionRestore)
+			}
+			if s, p := rt.counts(); s != tc.starts || p != tc.stops {
+				t.Fatalf("starts %d stops %d, want %d %d", s, p, tc.starts, tc.stops)
+			}
+		})
+	}
+	t.Run("a user's start or stop since the read wins", func(t *testing.T) {
+		for _, user := range []struct {
+			name       string
+			status     models.SandboxStatus
+			reason     string
+			saved      *models.ConversionRestore
+			call       func(*Service) error
+			wantStatus models.SandboxStatus
+		}{
+			{"a start", models.SandboxStatusStopped, models.StatusReasonFormatConversion, nil,
+				func(s *Service) error { _, err := s.StartSandbox(ctx, "sb-vm"); return err }, models.SandboxStatusStarted},
+			{"a stop", models.SandboxStatusStarted, "", saved,
+				func(s *Service) error { _, err := s.StopSandbox(ctx, "sb-vm"); return err }, models.SandboxStatusStopped},
+		} {
+			svc, rt, _ := convertNode(t)
+			putVM(t, svc, rt, user.status, user.reason, func(sb *models.Sandbox) { sb.ConversionRestore = user.saved })
+			read := vmRow(t, svc)
+			if err := user.call(svc); err != nil {
+				t.Fatalf("%s: %v", user.name, err)
+			}
+			starts, stops := rt.counts()
+			finish(t, svc, read)
+			row := vmRow(t, svc)
+			if s, p := rt.counts(); s != starts || p != stops || row.Status != user.wantStatus || row.ConversionRestore != nil {
+				t.Fatalf("%s: the finish started %d, stopped %d; status %s saved %+v", user.name, s-starts, p-stops, row.Status, row.ConversionRestore)
+			}
+		}
+	})
+	t.Run("a drained node leaves them to the drain", func(t *testing.T) {
+		svc, rt, _ := convertNode(t)
+		svc.Cluster().(*moveStubCluster).drained = true
+		putVM(t, svc, rt, models.SandboxStatusStopped, models.StatusReasonFormatConversion, nil)
+		finish(t, svc, vmRow(t, svc))
+		if s, _ := rt.counts(); s != 0 || vmRow(t, svc).Status != models.SandboxStatusStopped {
+			t.Fatalf("a drained node's reconcile started it (%d starts)", s)
+		}
+	})
+	t.Run("no row part way", func(t *testing.T) {
+		svc, rt, _ := convertNode(t)
+		putVM(t, svc, rt, models.SandboxStatusStopped, models.StatusReasonIdle, nil)
+		// Held here: a finish that took the sandbox's lock would wait out
+		// its context.
+		unlock := svc.lifecycleLocks.lock("sb-vm")
+		defer unlock()
+		short, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		start := time.Now()
+		svc.finishStrandedConversions(short, []*models.Sandbox{vmRow(t, svc)})
+		if took := time.Since(start); took > time.Second || rt.asked != 0 {
+			t.Fatalf("a reconcile with no conversion part way took %s and read a format %d times", took, rt.asked)
+		}
+	})
+	t.Run("through a reconcile pass", func(t *testing.T) {
+		svc, rt, _ := convertNode(t)
+		putVM(t, svc, rt, models.SandboxStatusStopped, models.StatusReasonFormatConversion, nil)
+		if err := svc.Reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+		svc.conversions.wait()
+		if row := vmRow(t, svc); row.Status != models.SandboxStatusStarted {
+			t.Fatalf("after a reconcile pass: status %s reason %q", row.Status, row.StatusReason)
+		}
+	})
+}
+
+// A deadline stop of a sandbox a conversion runs on waits for the
+// conversion, which holds the sandbox's lock, and then stops it: the
+// deadline stops what did not move. It never answers converting, which is
+// a release's answer.
+func TestADeadlineStopWaitsForTheConversionAndStopsIt(t *testing.T) {
+	ctx := context.Background()
+	svc, rt, _ := convertNode(t)
+	putVM(t, svc, rt, models.SandboxStatusStarted, "", nil)
+	inStart, release := make(chan struct{}), make(chan struct{})
+	rt.onStart = func() {
+		close(inStart)
+		<-release
+	}
+	if got := svc.ConvertForMove(ctx, "sb-vm", "inc-1"); got != cluster.MoveConverting {
+		t.Fatalf("convert = %q", got)
+	}
+	<-inStart
+	answered := make(chan string, 1)
+	go func() {
+		answered <- svc.StopForDecommission(ctx, []string{"sb-vm"}, map[string]string{"sb-vm": "inc-1"})["sb-vm"]
+	}()
+	select {
+	case got := <-answered:
+		t.Fatalf("the deadline stop answered %q while the conversion ran", got)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	if got := <-answered; got != MoveStopped {
+		t.Fatalf("the deadline stop = %q, want stopped", got)
+	}
+	svc.conversions.wait()
+	if row := vmRow(t, svc); row.Status != models.SandboxStatusStopped || rt.isRunning() {
+		t.Fatalf("after the deadline stop: status %s, VM runs %v", row.Status, rt.isRunning())
+	}
+}
+
+// A deleted sandbox's kept failure goes with it.
+func TestADeletedSandboxsConversionFailureIsForgotten(t *testing.T) {
+	ctx := context.Background()
+	svc, rt, _ := convertNode(t)
+	putVM(t, svc, rt, models.SandboxStatusStarted, "", nil)
+	rt.startErr = errors.New("boot failed")
+	convert(t, svc, "inc-1")
+	if _, ok := svc.conversions.failure("sb-vm", time.Now()); !ok {
+		t.Fatal("no failure kept")
+	}
+	if err := svc.DestroySandbox(ctx, "sb-vm"); err != nil {
+		t.Fatal(err)
+	}
+	svc.conversions.mu.Lock()
+	_, kept := svc.conversions.failed["sb-vm"]
+	svc.conversions.mu.Unlock()
+	if kept {
+		t.Fatal("a deleted sandbox's failure is still kept")
 	}
 }
 

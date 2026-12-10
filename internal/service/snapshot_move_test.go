@@ -69,9 +69,13 @@ type moveStubCluster struct {
 	confidential bool
 	// ports is the placement's exposed ports (recordClusterExposedPort).
 	ports map[int]cluster.ExposedPortRoute
+	// drained: the FSM drains this node.
+	drained bool
 }
 
 func (c *moveStubCluster) SelfNodeID() string { return c.self }
+
+func (c *moveStubCluster) IsNodeDrained(id string) bool { return c.drained && id == c.self }
 
 func (c *moveStubCluster) PlacementOf(id string) (cluster.Placement, bool) {
 	return cluster.Placement{SandboxID: id, OwnerNodeID: c.owner, IncarnationID: "inc-1", Spec: c.spec, Confidential: c.confidential, ExposedPortRoutes: c.ports}, true

@@ -1837,6 +1837,7 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 	s.invalidateWarm(sandbox.ID)
 	s.forgetNetstatsActivity(sandbox.ID)
 	s.runStarts.forget(sandbox.ID)
+	s.conversions.forget(sandbox.ID)
 	if s.admitter != nil {
 		s.admitter.Release(sandbox.ID)
 	}
@@ -4352,6 +4353,21 @@ func (c startCause) tenantActivity() bool { return c == startRequested }
 // startSandboxLocked is the start itself. The caller holds the lifecycle
 // boundary for id.
 func (s *Service) startSandboxLocked(ctx context.Context, id string, cause startCause) (_ *models.Sandbox, err error) {
+	// A format conversion admitted the sandbox before it called this
+	// start, so a node with no room changes nothing (snapshot_convert.go).
+	// That room is this start's from the call on, so one owner lets it go:
+	// a failure before the start's own admission below lets it go here,
+	// and from that admission on it is the start's own, which each failure
+	// lets go of, or keeps while the VM may still run. Every other start
+	// skips this.
+	var admitted bool
+	if cause == startForFormatConversion && s.admitter != nil {
+		defer func() {
+			if err != nil && !admitted {
+				s.admitter.Release(id)
+			}
+		}()
+	}
 	// A fenced sandbox may be running on another node by now: no start of
 	// any kind (API, wake, restart on failure) until ownership is confirmed
 	// (ownership_lease.go).
@@ -4431,6 +4447,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		if err := s.admitter.Admit(id, capacityRequestFromSandbox(sandbox)); err != nil {
 			return nil, err
 		}
+		admitted = true
 	}
 	releaseAdmission := func() {
 		if s.admitter != nil {
@@ -4652,11 +4669,14 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	if err := s.store.WriteRunState(ctx, id, run); err != nil {
 		return nil, err
 	}
-	// A call's start wins over a format conversion part way through: the
-	// conversion then neither stops it nor puts back an old reason
-	// (snapshot_convert.go). A write only when something is saved, which
-	// is during a drain's conversion only: every other start pays nothing.
-	if cause == startRequested && sandbox.ConversionRestore != nil {
+	// Any start but the conversion's own wins over a format conversion part
+	// way through: the conversion then neither stops it nor puts back an
+	// old reason (snapshot_convert.go), and the usage sweep bills it as
+	// running, which it is. A lapsed move's resume (startForRestart) is one:
+	// it runs the sandbox for its tenant. A write only when something is
+	// saved, which is during a conversion only: every other start pays
+	// nothing.
+	if cause != startForFormatConversion && sandbox.ConversionRestore != nil {
 		s.dropConversionRestore(ctx, id)
 	}
 	// A start by a call answers a crash too: a restart still waiting for
@@ -4914,6 +4934,7 @@ func (s *Service) destroySandboxLocked(ctx context.Context, id string) error {
 	s.invalidateWarm(id)
 	s.forgetNetstatsActivity(id)
 	s.runStarts.forget(id)
+	s.conversions.forget(id)
 	if s.admitter != nil {
 		s.admitter.Release(id)
 	}
@@ -7839,6 +7860,7 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			s.invalidateWarm(sandbox.ID)
 			s.forgetNetstatsActivity(sandbox.ID)
 			s.runStarts.forget(sandbox.ID)
+			s.conversions.forget(sandbox.ID)
 			// Again for a request that read the row before it went.
 			s.endToolboxCalls(sandbox.ID, toolboxEndGone, "runtime gone")
 			if s.admitter != nil {
@@ -8177,6 +8199,11 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	if dockerListed || s.cfg.DockerDisabled {
 		s.mounts.Sweep(keep)
 	}
+
+	// Format conversions a crash or an ended drain left part way, from the
+	// rows this pass read: nothing to read and nothing to do while none is.
+	// After the row repairs above, so they see the runtime's truth.
+	s.finishStrandedConversions(ctx, known)
 
 	// Reuse this sweep's already-loaded snapshot to emit one window of reserved
 	// usage (uptime + cpu/mem/disk/gpu). No-op on the open-source build (no
