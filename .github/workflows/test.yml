@@ -118,6 +118,7 @@ jobs:
               - '.github/workflows/test.yml'
               - 'scripts/scale-gates.sh'
               - 'scripts/go-test-split.sh'
+              - 'scripts/go-cache-trim.sh'
               # Go tests run install.sh itself: pkg/caddy's run rig (whole
               # installs, a switch to split and back), internal/rootd and
               # internal/runtime/firecracker.
@@ -242,6 +243,7 @@ jobs:
               - 'scripts/build-images.sh'
               - 'scripts/k8s-dev.sh'
               - 'scripts/k8s-smoke.sh'
+              - 'scripts/go-cache-trim.sh'
               - 'integration-tests/k8s/split.sh'
               - 'integration-tests/k8s/minio-store.sh'
               - 'cmd/aerolvm/k8s*.go'
@@ -338,6 +340,19 @@ jobs:
           restore-keys: |
             ${{ github.job }}-${{ matrix.group }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
             ${{ github.job }}-${{ matrix.group }}-${{ runner.os }}-${{ runner.arch }}-
+
+      # Before any go command: the trim before the save keeps only what
+      # this run used (scripts/go-cache-trim.sh).
+      - name: Mark the restored Go cache
+        run: scripts/go-cache-trim.sh start "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
+
+      - name: TEMP probe whether a lookup refreshes last access
+        if: matrix.group == 'cluster-service'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/ccache-probe
+          lookup-only: true
+          key: go-race-rest-Linux-X64-ac87996f06ce36ec07ae2ed182b304087d8c36cd494f566bc7af16ae60ca3417-8eb422e581757d86db47f5c89177159e0ef18e5b
 
       - name: Install build dependencies
         # softhsm2 lets pkg/secrets/pkcs11 test its real PKCS#11 adapter
@@ -437,9 +452,25 @@ jobs:
           flags: go-main
           fail_ci_if_error: false
 
-      # A failed test run still leaves a good build cache.
+      - name: TEMP measure the Go cache before the trim
+        if: ${{ !cancelled() }}
+        run: bash scripts/ccache-measure.sh before ~/.cache/go-build ~/go/pkg/mod
+
+      # A failed test run still leaves a good build cache. Only the entries
+      # this run used are kept, and with nothing new there is no save.
+      - name: Trim the Go cache to what this run used
+        id: trim
+        if: ${{ !cancelled() }}
+        run: scripts/go-cache-trim.sh trim "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
+
+      - name: TEMP measure the Go cache after the trim, and rebuild with it
+        if: ${{ !cancelled() }}
+        env:
+          MEASURE_RERUN: ${{ matrix.group == 'rest' && 'go test -count=1 -cover -exec /bin/true $(go list ./cmd/... ./internal/... ./pkg/... ./images/... ./integration-tests/suite/harness/ | grep -v -e "/internal/cluster$" -e "/internal/service$") && go test -count=1 -exec /bin/true ./setup/...' || 'go test -count=1 -cover -exec /bin/true ./internal/cluster ./internal/service' }}
+        run: bash scripts/ccache-measure.sh after ~/.cache/go-build ~/go/pkg/mod
+
       - name: Save Go build cache
-        if: ${{ !cancelled() && github.event_name == 'push' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.trim.outputs.added != '0' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -454,7 +485,7 @@ jobs:
   # the merge anyway.
   go-race:
     needs: paths
-    if: github.event_name == 'push' && needs.paths.outputs.go_main == 'true'
+    if: needs.paths.outputs.go_main == 'true'
     name: go-race (${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -495,6 +526,11 @@ jobs:
             ${{ github.job }}-${{ matrix.group }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
             ${{ github.job }}-${{ matrix.group }}-${{ runner.os }}-${{ runner.arch }}-
 
+      # Before any go command: the trim before the save keeps only what
+      # this run used (scripts/go-cache-trim.sh).
+      - name: Mark the restored Go cache
+        run: scripts/go-cache-trim.sh start "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -511,8 +547,25 @@ jobs:
           # shellcheck disable=SC2086
           scripts/go-test-split.sh -race -count=1 -timeout 25m -- $PACKAGES
 
+      - name: TEMP measure the Go cache before the trim
+        if: ${{ !cancelled() }}
+        run: bash scripts/ccache-measure.sh before ~/.cache/go-build ~/go/pkg/mod
+
+      # Only the entries this run used are kept, and with nothing new there
+      # is no save.
+      - name: Trim the Go cache to what this run used
+        id: trim
+        if: ${{ !cancelled() }}
+        run: scripts/go-cache-trim.sh trim "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
+
+      - name: TEMP measure the Go cache after the trim, and rebuild with it
+        if: ${{ !cancelled() }}
+        env:
+          MEASURE_RERUN: ${{ matrix.group == 'rest' && 'go test -count=1 -race -exec /bin/true $(go list ./cmd/... ./internal/... ./pkg/... ./integration-tests/suite/harness/ | grep -v -e "/internal/cluster$" -e "/internal/service$")' || 'go test -count=1 -race -exec /bin/true ./internal/cluster ./internal/service' }}
+        run: bash scripts/ccache-measure.sh after ~/.cache/go-build ~/go/pkg/mod
+
       - name: Save Go build cache
-        if: ${{ !cancelled() && github.event_name == 'push' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.trim.outputs.added != '0' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -1282,6 +1335,11 @@ jobs:
             ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.go-version }}-${{ steps.golang.outputs.digest }}-${{ hashFiles('go.mod', 'go.sum') }}-
             ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.go-version }}-${{ steps.golang.outputs.digest }}-
 
+      # Before any go command: the trim before the save keeps only what
+      # this run used (scripts/go-cache-trim.sh).
+      - name: Mark the restored Go cache
+        run: scripts/go-cache-trim.sh start "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod "$RUNNER_TEMP/sandboxd-go-build"
+
       - name: Install Helm and kind
         run: |
           curl -fsSL -o helm.tgz https://get.helm.sh/helm-v3.22.1-linux-amd64.tar.gz
@@ -1474,9 +1532,23 @@ jobs:
         if: failure()
         run: kubectl -n aerolvm logs aerolvm-0 --all-containers --tail=200 || true
 
-      # A failed check still leaves a good build cache.
+      - name: TEMP measure the Go cache before the trim
+        if: ${{ !cancelled() }}
+        run: bash scripts/ccache-measure.sh before ~/.cache/go-build ~/go/pkg/mod "$RUNNER_TEMP/sandboxd-go-build"
+
+      # A failed check still leaves a good build cache. Only the entries
+      # this run used are kept, and with nothing new there is no save.
+      - name: Trim the Go cache to what this run used
+        id: trim
+        if: ${{ !cancelled() }}
+        run: scripts/go-cache-trim.sh trim "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod "$RUNNER_TEMP/sandboxd-go-build"
+
+      - name: TEMP measure the Go cache after the trim
+        if: ${{ !cancelled() }}
+        run: bash scripts/ccache-measure.sh after ~/.cache/go-build ~/go/pkg/mod "$RUNNER_TEMP/sandboxd-go-build"
+
       - name: Save Go build cache
-        if: ${{ !cancelled() && github.event_name == 'push' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.trim.outputs.added != '0' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

@@ -306,7 +306,9 @@ func TestKubernetesJobSharesOneGoCache(t *testing.T) {
 	if withString(save, "key") != key || withString(save, "path") != withString(restore, "path") {
 		t.Errorf("save (key %q, path %q) must match restore (key %q, path %q)", withString(save, "key"), withString(save, "path"), key, withString(restore, "path"))
 	}
-	if save.If != "${{ !cancelled() && github.event_name == 'push' }}" {
+	// go_cache_trim_test.go checks the trim before it, as for every Go
+	// cache test.yml saves.
+	if save.If != "${{ !cancelled() && github.event_name == 'push' && steps.trim.outputs.added != '0' }}" {
 		t.Errorf("the save step runs on %q; only pushes to main may write the cache that pull requests read", save.If)
 	}
 	if restore.If != "" {
