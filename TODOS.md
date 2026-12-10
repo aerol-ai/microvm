@@ -116,6 +116,35 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## `aerolvm k8s verify`'s sealed probe does not follow the probe-sandbox rules (CLI, confidential)
+
+- **What:** the plain probe sandboxes follow three rules (#1748), and the
+  sealed probe's sandbox (`cmd/aerolvm/k8s_sealedprobe.go`,
+  `k8sRunSealedProbe`) follows none of them:
+  - after a create error where the server may have made the sandbox (a
+    5xx, a 408, a 409 with no code, a broken connection), verify looks the
+    name up and deletes what it finds (`k8sCreateLeft`, `k8sDropByName`).
+    The sealed probe uses a plain create and only returns the error;
+  - its warnings go through `k8sProbeSet.warn`, so after Ctrl-C they come
+    after the "stopping" note. The sealed probe prints with `a.note`;
+  - its name is in the run's probe set, so the "stopping" count, the final
+    note and the second Ctrl-C's note name it. The sealed sandbox is not
+    in the set.
+- **Why it is safe today:** the sealed sandbox is named before its create
+  (`k8sSealedCreate`), verify prints that name before the create, and its
+  lifecycle deletes it within 20 minutes (`k8sSealedDestroyAtAge`), so a
+  sandbox the run misses is named on stderr and does not last.
+- **Where to start:** in `k8sRunSealedProbe`, on a create error that
+  `k8sCreateLeft` counts as made, call `k8sDropByName`. Pass the run's
+  `k8sProbeSet` in through `k8sEnv.sealedProbe` (it is built in
+  `k8sEnvFor`, next to `hold`), add the name before the create, drop it
+  after the delete, and send the notes through `warn`. Extend
+  `TestK8sVerifyInterrupted` with a sealed case.
+- **Found:** the merge of the sealed-probe stack (#1698) into #1748.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
 ## An orphaned recreate-policy sandbox answers 410 while it waits for room (API, cluster)
 
 - **What:** a `failover.policy=recreate` sandbox orphaned because no node had
