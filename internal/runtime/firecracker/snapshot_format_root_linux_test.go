@@ -41,7 +41,7 @@ func TestDescribeRunsAsTheJailerUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := New(Config{FirecrackerBinary: bin, UseJailer: true, JailerUID: 65534, JailerGID: 65534}, nil)
-	got, err := d.describeSnapshotFormat(context.Background(), state)
+	got, err := d.describeSnapshotFormat(context.Background(), state, digestOf(t, state))
 	if err != nil || got != "v9.0.0" {
 		t.Fatalf("describe as the jailer user = %q, %v; want v9.0.0", got, err)
 	}

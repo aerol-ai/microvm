@@ -292,6 +292,16 @@ func TestSpawnSnapshotFormatSeesAChangedBinary(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, "v9.0.0"},
+		// A rollback: the same file, renamed away and back. Its inode,
+		// size and mtime are as probed; only its ctime moved.
+		{"the same file, moved away and back", func(t *testing.T, fc *fakeFirecracker) {
+			if err := os.Rename(fc.bin, fc.bin+".prev"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(fc.bin+".prev", fc.bin); err != nil {
+				t.Fatal(err)
+			}
+		}, "v9.0.0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", "")
@@ -413,42 +423,60 @@ func TestStartProbeDoesNotQueue(t *testing.T) {
 	}
 }
 
-// The describe reads only the state file the stop hashed. No usable
-// checksum: nothing to check against, so no describe. A different file is
-// corrupt. A file that cannot be read is a retry, unless it is missing.
-func TestCheckStateBeforeDescribe(t *testing.T) {
+// The describe reads only bytes the stop hashed. No usable checksum:
+// nothing to check against, so no describe. A different file is corrupt.
+// A file that cannot be read is a retry, unless it is missing.
+func TestCheckStateDigest(t *testing.T) {
 	dir := t.TempDir()
 	state := filepath.Join(dir, sandboxSnapshotStateFileName)
 	if err := os.WriteFile(state, []byte("STATE"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	stateSum, _, err := hashFile(state)
-	if err != nil {
-		t.Fatal(err)
-	}
+	stateSum := digestOf(t, state)
 	for _, tc := range []struct {
-		name, path, checksum string
-		ok                   bool
-		wantErr              error // nil: no error
-		retry                bool
+		name, checksum string
+		ok             bool
 	}{
-		{name: "the stop's file", path: state, checksum: formatSnapshotChecksum("aa", stateSum), ok: true},
-		{name: "no checksum", path: state, checksum: ""},
-		{name: "a checksum it cannot read", path: state, checksum: "md5:" + stateSum},
-		{name: "another file", path: state, checksum: formatSnapshotChecksum("aa", "bb"), wantErr: models.ErrSnapshotCorrupt},
-		{name: "missing", path: filepath.Join(dir, "missing"), checksum: formatSnapshotChecksum("aa", stateSum), wantErr: os.ErrNotExist},
-		{name: "cannot be read", path: dir, checksum: formatSnapshotChecksum("aa", stateSum), wantErr: errSnapshotFormatUnchecked, retry: true},
+		{"the stop's checksum", formatSnapshotChecksum("aa", stateSum), true},
+		{"no checksum", "", false},
+		{"a checksum it cannot read", "md5:" + stateSum, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ok, err := checkStateBeforeDescribe(tc.path, tc.checksum)
-			if ok != tc.ok || (tc.wantErr == nil) != (err == nil) || (tc.wantErr != nil && !errors.Is(err, tc.wantErr)) {
-				t.Fatalf("check = %v, %v; want %v, %v", ok, err, tc.ok, tc.wantErr)
+			if got, ok := recordedStateDigest(tc.checksum); ok != tc.ok || (ok && got != stateSum) {
+				t.Fatalf("recorded digest = %q, %v; want the state half %q, %v", got, ok, stateSum, tc.ok)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, path, want string
+		wantErr          error // nil: no error
+		retry            bool
+	}{
+		{name: "the stop's file", path: state, want: stateSum},
+		{name: "another file", path: state, want: "bb", wantErr: models.ErrSnapshotCorrupt},
+		{name: "missing", path: filepath.Join(dir, "missing"), want: stateSum, wantErr: os.ErrNotExist},
+		{name: "cannot be read", path: dir, want: stateSum, wantErr: errSnapshotFormatUnchecked, retry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkStateDigest(tc.path, tc.want)
+			if (tc.wantErr == nil) != (err == nil) || (tc.wantErr != nil && !errors.Is(err, tc.wantErr)) {
+				t.Fatalf("check = %v; want %v", err, tc.wantErr)
 			}
 			if retry := errors.Is(err, capacity.ErrCapacityExceeded); retry != tc.retry {
 				t.Fatalf("check = %v: retryable %v, want %v", err, retry, tc.retry)
 			}
 		})
 	}
+}
+
+// digestOf is the state half a stop records for the file at path.
+func digestOf(t *testing.T, path string) string {
+	t.Helper()
+	sum, _, err := hashFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sum
 }
 
 // short sets *v to d for the test.
@@ -460,8 +488,9 @@ func short(t *testing.T, v *time.Duration, d time.Duration) {
 }
 
 // The describe fallback's outcomes: a format, the binary's refusal (it
-// cannot read the file), and no answer (it hung, could not run, died, or
-// printed nothing), which Start turns into a retryable error.
+// cannot read the file), no answer (it hung, could not run, died, or
+// printed nothing), which Start turns into a retryable error, and a file
+// that is not the stop's, which the binary never sees.
 func TestDescribeSnapshotFormat(t *testing.T) {
 	// The describe runs with no environment: this one must not reach it.
 	t.Setenv("AEROLVM_DESCRIBE_LEAK", "1")
@@ -470,10 +499,12 @@ func TestDescribeSnapshotFormat(t *testing.T) {
 		describe string
 		mode     os.FileMode
 		noState  bool
+		notStops bool // the recorded digest is another file's
 		format   firecracker.SnapshotFormat
 		refused  string // the refusal's line; "" for none
 		retry    bool   // errSnapshotFormatUnchecked
 	}{
+		{name: "not the stop's bytes", describe: `echo v9.0.0`, notStops: true},
 		{name: "prints a format", describe: `[ -n "$AEROLVM_DESCRIBE_LEAK" ] && exit 7; [ "$PWD" = / ] || exit 8; read -r line < "$2"; echo "$line"`, format: "v9.0.0"},
 		// The lines are Firecracker v1.18.0's, as it writes them to stderr.
 		{name: "refuses the file", describe: `echo 'Error: PrintSnapshotDataFormat(SnapshotVersion(Io(Custom { kind: UnexpectedEof, error: "File too short to contain CRC" })))' >&2; echo more >&2; exit 1`,
@@ -497,18 +528,29 @@ func TestDescribeSnapshotFormat(t *testing.T) {
 			}
 			d := New(Config{FirecrackerBinary: fc.bin, RunDir: t.TempDir()}, nil)
 			state := filepath.Join(t.TempDir(), sandboxSnapshotStateFileName)
+			want := sha256Hex([]byte("v9.0.0\n"))
+			if tc.notStops {
+				want = sha256Hex([]byte("another file"))
+			}
 			if !tc.noState {
 				if err := os.WriteFile(state, []byte("v9.0.0\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
 			start := time.Now()
-			got, err := d.describeSnapshotFormat(context.Background(), state)
+			got, err := d.describeSnapshotFormat(context.Background(), state, want)
 			if took := time.Since(start); took > 3*time.Second {
 				t.Fatalf("the describe took %v; its timeout did not bound it", took)
 			}
 			var refused *describeRefusedError
 			switch {
+			case tc.notStops:
+				if !errors.Is(err, models.ErrSnapshotCorrupt) || errors.Is(err, errSnapshotFormatUnchecked) || got != firecracker.SnapshotFormatUnknown {
+					t.Fatalf("describe of a file that is not the stop's = %q, %v; want it corrupt", got, err)
+				}
+				if runs := fc.runs(t); len(runs) != 0 {
+					t.Fatalf("the binary read a file that is not the stop's: %v", runs)
+				}
 			case tc.format != "":
 				if err != nil || got != tc.format {
 					t.Fatalf("describe = %q, %v; want %q", got, err, tc.format)
@@ -541,14 +583,14 @@ func TestDescribeKeepsOnlyTheFirstOutput(t *testing.T) {
 
 	fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", flood+` >&2; i=$((i+1)); done; exit 2`)
 	d := New(Config{FirecrackerBinary: fc.bin, RunDir: t.TempDir()}, nil)
-	_, err := d.describeSnapshotFormat(context.Background(), state)
+	_, err := d.describeSnapshotFormat(context.Background(), state, digestOf(t, state))
 	var refused *describeRefusedError
 	if !errors.As(err, &refused) || refused.exitCode != 2 || len(refused.line) != describeOutputLimit {
 		t.Fatalf("describe = %v; want exit 2 with %d bytes kept", err, describeOutputLimit)
 	}
 
 	fc.write(t, "v1.15.1", "v9.0.0", flood+`; i=$((i+1)); done; echo ' v9.0.0'; exit 0`)
-	got, err := d.describeSnapshotFormat(context.Background(), state)
+	got, err := d.describeSnapshotFormat(context.Background(), state, digestOf(t, state))
 	if got != firecracker.SnapshotFormatUnknown || !errors.Is(err, errSnapshotFormatUnchecked) {
 		t.Fatalf("describe = %q, %v; want the format past the limit unread, and a retry", got, err)
 	}
@@ -564,7 +606,7 @@ func TestDescribeDoesNotWaitForItsChildren(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	_, err := d.describeSnapshotFormat(context.Background(), state)
+	_, err := d.describeSnapshotFormat(context.Background(), state, digestOf(t, state))
 	if took := time.Since(start); took > 4*time.Second {
 		t.Fatalf("the describe took %v; it waited for the child holding its output", took)
 	}
@@ -607,14 +649,15 @@ func TestDescribeCredential(t *testing.T) {
 }
 
 // The staged copy is the jailer user's alone and is removed after; a copy
-// that cannot be handed over is removed at once.
+// that cannot be made or handed over is removed at once, and is no answer.
 func TestStageStateForDescribe(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	state := filepath.Join(t.TempDir(), sandboxSnapshotStateFileName)
 	if err := os.WriteFile(state, []byte("STATE"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	copied, cleanup, err := stageStateForDescribe(state, os.Getuid(), os.Getgid())
+	want := digestOf(t, state)
+	copied, cleanup, err := stageStateForDescribe(state, want, os.Getuid(), os.Getgid())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,17 +676,99 @@ func TestStageStateForDescribe(t *testing.T) {
 	cleanup()
 	assertEmptyDir(t, os.Getenv("TMPDIR"))
 
-	if _, _, err := stageStateForDescribe(filepath.Join(t.TempDir(), "missing"), os.Getuid(), os.Getgid()); err == nil {
-		t.Fatal("staged a missing state file")
+	if _, _, err := stageStateForDescribe(filepath.Join(t.TempDir(), "missing"), want, os.Getuid(), os.Getgid()); !errors.Is(err, errSnapshotFormatUnchecked) {
+		t.Fatalf("staging a missing state file = %v, want no answer", err)
 	}
 	assertEmptyDir(t, os.Getenv("TMPDIR"))
 	if os.Geteuid() != 0 {
 		// Only root can give a file away.
-		if _, _, err := stageStateForDescribe(state, os.Getuid()+1, os.Getgid()); err == nil {
-			t.Fatal("a non-root sandboxd gave the copy away")
+		if _, _, err := stageStateForDescribe(state, want, os.Getuid()+1, os.Getgid()); !errors.Is(err, errSnapshotFormatUnchecked) {
+			t.Fatalf("a non-root sandboxd giving the copy away = %v, want no answer", err)
 		}
 		assertEmptyDir(t, os.Getenv("TMPDIR"))
 	}
+}
+
+// The bytes the binary reads are the bytes checked: the copy is hashed,
+// not the original. A copy changed after it was made is refused as not the
+// stop's, whatever the original holds; an original changed after the copy
+// does not reach the copy.
+func TestStagedCopyIsTheFileChecked(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		changeCopy bool // else the original changes
+	}{
+		{"the copy changed after it was made", true},
+		{"the original changed after it was copied", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TMPDIR", t.TempDir())
+			state := filepath.Join(t.TempDir(), sandboxSnapshotStateFileName)
+			if err := os.WriteFile(state, []byte("STATE"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			want := digestOf(t, state)
+			old := describeStateCopied
+			describeStateCopied = func(statePath, copied string) {
+				changed := statePath
+				if tc.changeCopy {
+					changed = copied
+				}
+				if err := os.WriteFile(changed, []byte("OTHER"), 0o600); err != nil {
+					t.Error(err)
+				}
+			}
+			t.Cleanup(func() { describeStateCopied = old })
+
+			copied, cleanup, err := stageStateForDescribe(state, want, os.Getuid(), os.Getgid())
+			if tc.changeCopy {
+				if !errors.Is(err, models.ErrSnapshotCorrupt) || errors.Is(err, errSnapshotFormatUnchecked) {
+					t.Fatalf("staging a copy that changed = %v, want it refused as not the stop's", err)
+				}
+				assertEmptyDir(t, os.Getenv("TMPDIR"))
+				return
+			}
+			if err != nil {
+				t.Fatalf("staging = %v; the copy holds the stop's bytes", err)
+			}
+			defer cleanup()
+			if raw, err := os.ReadFile(copied); err != nil || string(raw) != "STATE" {
+				t.Fatalf("copy = %q, %v; want the bytes checked", raw, err)
+			}
+		})
+	}
+
+	// Through the describe, on the jailer path: a copy that is not the
+	// stop's never reaches the binary, and is not a retry.
+	t.Run("through the describe", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		oldEUID, oldHook := describeEUID, describeStateCopied
+		describeEUID = func() int { return 0 }
+		describeStateCopied = func(_, copied string) {
+			if err := os.WriteFile(copied, []byte("OTHER"), 0o600); err != nil {
+				t.Error(err)
+			}
+		}
+		t.Cleanup(func() { describeEUID, describeStateCopied = oldEUID, oldHook })
+		uid, gid := os.Getuid(), os.Getgid()
+		if uid == 0 {
+			uid, gid = 65534, 65534 // the jailer user is never root
+		}
+		fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", "echo v9.0.0")
+		d := New(Config{FirecrackerBinary: fc.bin, UseJailer: true, JailerUID: uid, JailerGID: gid}, nil)
+		state := filepath.Join(t.TempDir(), sandboxSnapshotStateFileName)
+		if err := os.WriteFile(state, []byte("STATE"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := d.describeSnapshotFormat(context.Background(), state, digestOf(t, state))
+		if !errors.Is(err, models.ErrSnapshotCorrupt) || errors.Is(err, errSnapshotFormatUnchecked) || got != firecracker.SnapshotFormatUnknown {
+			t.Fatalf("describe of a copy that changed = %q, %v; want it refused as not the stop's", got, err)
+		}
+		if runs := fc.runs(t); len(runs) != 0 {
+			t.Fatalf("the binary read a copy that is not the stop's: %v", runs)
+		}
+		assertEmptyDir(t, os.Getenv("TMPDIR"))
+	})
 }
 
 func assertEmptyDir(t *testing.T, dir string) {
@@ -680,7 +805,7 @@ func TestDescribeThatCannotDropItsUserDoesNotRun(t *testing.T) {
 			if err := os.WriteFile(state, []byte("x"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := d.describeSnapshotFormat(context.Background(), state); !errors.Is(err, errSnapshotFormatUnchecked) {
+			if _, err := d.describeSnapshotFormat(context.Background(), state, digestOf(t, state)); !errors.Is(err, errSnapshotFormatUnchecked) {
 				t.Fatalf("describe = %v, want no answer", err)
 			}
 			if runs := fc.runs(t); len(runs) != 0 {

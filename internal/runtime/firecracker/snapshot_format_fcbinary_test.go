@@ -74,7 +74,7 @@ func TestFirecrackerBinaryDescribesStateFiles(t *testing.T) {
 			if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 				t.Skipf("%s is not checked in yet (it comes from the live run)", path)
 			}
-			got, err := d.describeSnapshotFormat(ctx, path)
+			got, err := d.describeSnapshotFormat(ctx, path, digestOf(t, path))
 			var refused *describeRefusedError
 			switch {
 			case p.format.CanLoad(tc.format):
@@ -97,7 +97,7 @@ func TestFirecrackerBinaryDescribesStateFiles(t *testing.T) {
 	if err := os.WriteFile(junk, []byte("not a snapshot state file"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := d.describeSnapshotFormat(ctx, junk)
+	_, err := d.describeSnapshotFormat(ctx, junk, digestOf(t, junk))
 	var refused *describeRefusedError
 	if !errors.As(err, &refused) {
 		t.Fatalf("describe of a junk file = %v, want a refusal", err)
@@ -124,7 +124,7 @@ func TestFirecrackerBinaryCannotOpenIsNoAnswer(t *testing.T) {
 	if err := os.WriteFile(state, []byte("not a snapshot state file"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := d.describeSnapshotFormat(context.Background(), state)
+	_, err := d.describeSnapshotFormat(context.Background(), state, digestOf(t, state))
 	if !errors.Is(err, errSnapshotFormatUnchecked) || !strings.Contains(err.Error(), describeOpenFailed) {
 		t.Fatalf("describe of a file it cannot open = %v, want no answer", err)
 	}

@@ -288,6 +288,24 @@ func TestBinaryReplacedAsTheVMMStartsRecordsUnknown(t *testing.T) {
 					}
 				}
 			}},
+			// A rollback inside the start: the VMM exec'd the new file,
+			// then the old one was renamed back, with its inode, size and
+			// mtime. Only its ctime shows it moved.
+			{"while it starts, the old file put back", func(t *testing.T, fc *fakeFirecracker) func(*Driver, *fakeVMM) {
+				return func(d *Driver, v *fakeVMM) {
+					v.onStart = func() {
+						if err := os.Rename(fc.bin, fc.bin+".prev"); err != nil {
+							t.Error(err)
+						}
+						fc.write(t, "v1.18.0", "v12.0.0", "")
+					}
+					v.onWait = func() {
+						if err := os.Rename(fc.bin+".prev", fc.bin); err != nil {
+							t.Error(err)
+						}
+					}
+				}
+			}},
 		} {
 			t.Run(place.name+", "+when.name, func(t *testing.T) {
 				fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", "")

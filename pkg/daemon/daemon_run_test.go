@@ -656,16 +656,23 @@ func TestRun_ProbesFirecrackerOnlyWhenEnabled(t *testing.T) {
 				t.Setenv("SB_FIRECRACKER_MKFS_BIN", "/bin/true")
 			}
 			var calls atomic.Int32
-			var servingAtProbe atomic.Bool
+			var servingInProbe atomic.Bool
 			sock := filepath.Join(shortDir(t), "live.sock")
 			t.Setenv("SB_LIVENESS_SOCKET", sock)
 			old := probeFirecrackerAtBoot
+			// A slow probe: Run must wait for it, so it reports serving
+			// only after the probe returns. Serving seen at any point in
+			// the probe means Run did not wait (it ran the probe on the
+			// side, say).
 			probeFirecrackerAtBoot = func(d *fcruntime.Driver, ctx context.Context) {
 				calls.Add(1)
-				if livezServing(sock) {
-					servingAtProbe.Store(true)
-				}
 				old(d, ctx)
+				for end := time.Now().Add(200 * time.Millisecond); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+					if livezServing(sock) {
+						servingInProbe.Store(true)
+						return
+					}
+				}
 			}
 			t.Cleanup(func() { probeFirecrackerAtBoot = old })
 
@@ -676,8 +683,8 @@ func TestRun_ProbesFirecrackerOnlyWhenEnabled(t *testing.T) {
 			if got := calls.Load(); got != tc.want {
 				t.Fatalf("the binary was probed %d times at boot, want %d", got, tc.want)
 			}
-			if servingAtProbe.Load() {
-				t.Fatal("the probe ran after Run reported serving")
+			if servingInProbe.Load() {
+				t.Fatal("Run reported serving before the probe returned")
 			}
 		})
 	}

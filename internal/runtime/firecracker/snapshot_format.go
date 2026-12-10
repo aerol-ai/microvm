@@ -117,10 +117,18 @@ func (p *firecrackerProbe) version() string {
 }
 
 // sameBinary reports whether fi is the file that was probed: the same
-// file (device and inode), size and modification time. One stat of the
-// path gives fi; no exec.
+// file (device and inode), size, modification time and status-change
+// time. One stat of the path gives fi; no exec.
+//
+// The ctime is what shows a file that was moved away and back: an
+// installer's rollback renames the old binary back (*.prev), and that
+// file returns with its inode, size and mtime, so a VM that started from
+// the new file in between would record the old file's format. A rename,
+// chmod or write sets the ctime, and nothing sets it back. Starting a VM
+// does not: the binary is only exec'd, and the jailer copies it.
 func (p *firecrackerProbe) sameBinary(fi os.FileInfo) bool {
-	return os.SameFile(p.file, fi) && fi.Size() == p.file.Size() && fi.ModTime().Equal(p.file.ModTime())
+	return os.SameFile(p.file, fi) && fi.Size() == p.file.Size() &&
+		fi.ModTime().Equal(p.file.ModTime()) && changeTime(fi).Equal(changeTime(p.file))
 }
 
 // ProbeFirecracker asks the binary for its version and the snapshot format
@@ -358,8 +366,9 @@ func (c stopSnapshotCheck) reason() string {
 // describes, loads under the binary that runs now. It runs before Start
 // spawns anything (plan §4.2). A manifest with a format costs a compare. A
 // manifest from before the record is described once by the binary
-// (describeSnapshotFormat), and only when the state file is the one the
-// stop wrote (checkStateBeforeDescribe): a format it can load restores as
+// (describeSnapshotFormat), and only when the manifest holds the state
+// file's digest (recordedStateDigest) and the bytes described match it
+// (checkStateDigest): a format it can load restores as
 // before; another format, or an error exit on a file it opened, cannot
 // load. A describe that times out, cannot run, or cannot open the file is
 // errSnapshotFormatUnchecked: Start fails, nothing changed, and a retry
@@ -374,16 +383,15 @@ func (d *Driver) checkStopSnapshot(ctx context.Context, sandboxID string, m *san
 	}
 	check := stopSnapshotCheck{snapshot: m.SnapshotFormat, binary: p.format}
 	if check.snapshot == firecracker.SnapshotFormatUnknown {
-		if ok, err := checkStateBeforeDescribe(statePath, m.SnapshotChecksum); err != nil {
-			return stopSnapshotCheck{}, err
-		} else if !ok {
+		want, ok := recordedStateDigest(m.SnapshotChecksum)
+		if !ok {
 			// Nothing to check the file against, so it is not described:
 			// the load reads it, as before the record.
 			d.log().Warn("firecracker start: the stop recorded no usable state checksum, so its snapshot is not described; trying the load",
 				"sandbox_id", sandboxID)
 			return stopSnapshotCheck{loadable: true, binary: p.format}, nil
 		}
-		described, err := d.describeSnapshotFormat(ctx, statePath)
+		described, err := d.describeSnapshotFormat(ctx, statePath, want)
 		var refused *describeRefusedError
 		switch {
 		case errors.As(err, &refused):
@@ -402,58 +410,66 @@ func (d *Driver) checkStopSnapshot(ctx context.Context, sandboxID string, m *san
 	return check, nil
 }
 
-// checkStateBeforeDescribe reports whether the state file at statePath is
-// the one the stop wrote: its SHA-256 is the state half of the manifest's
-// checksum (formatSnapshotChecksum). The describe decodes the whole state,
-// not just its header (get_format_version in Firecracker's
-// src/vmm/src/snapshot/mod.rs deserializes the full MicrovmState, in
-// v1.15.1 and v1.18.0 alike), so it only ever reads the bytes sandboxd
-// hashed when the stop wrote them. This holds whatever
-// SnapshotVerifyOnLoad says: that setting is about the load.
-//
-// false with no error: the manifest has no usable checksum, so there is
-// nothing to check the file against. A different digest wraps
-// models.ErrSnapshotCorrupt, as verifySnapshotChecksum's does. A file that
-// cannot be read is errSnapshotFormatUnchecked, unless it is missing.
-func checkStateBeforeDescribe(statePath, checksum string) (bool, error) {
+// recordedStateDigest is the state half of the manifest's checksum
+// (formatSnapshotChecksum): the SHA-256 the stop took of the state file it
+// wrote. false when the manifest has none, or one that does not parse:
+// there is then nothing to check the file against, so it is not described.
+func recordedStateDigest(checksum string) (string, bool) {
 	if checksum == "" {
-		return false, nil
+		return "", false
 	}
 	_, want, err := parseSnapshotChecksum(checksum)
-	if err != nil {
-		return false, nil
-	}
-	got, _, err := hashFile(statePath)
+	return want, err == nil
+}
+
+// checkStateDigest reports whether the file at path holds the bytes the
+// stop wrote: its SHA-256 is want (recordedStateDigest). The describe
+// decodes the whole state, not just its header (get_format_version in
+// Firecracker's src/vmm/src/snapshot/mod.rs deserializes the full
+// MicrovmState, in v1.15.1 and v1.18.0 alike), so it only ever reads bytes
+// sandboxd hashed when the stop wrote them. This holds whatever
+// SnapshotVerifyOnLoad says: that setting is about the load.
+//
+// A different digest wraps models.ErrSnapshotCorrupt, as
+// verifySnapshotChecksum's does. A file that cannot be read is
+// errSnapshotFormatUnchecked, unless it is missing.
+func checkStateDigest(path, want string) error {
+	got, _, err := hashFile(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return false, fmt.Errorf("the stop's state file is missing: %w", err)
+		return fmt.Errorf("the stop's state file is missing: %w", err)
 	case err != nil:
-		return false, fmt.Errorf("hash the stop's state file before describing it: %w: %w", err, errSnapshotFormatUnchecked)
+		return fmt.Errorf("hash the state file before describing it: %w: %w", err, errSnapshotFormatUnchecked)
 	case got != want:
-		return false, fmt.Errorf("the stop's state file %s is not the one the stop wrote (digest %s, recorded %s), so it is not described; nothing was changed: %w",
-			statePath, got, want, models.ErrSnapshotCorrupt)
+		return fmt.Errorf("the state file is not the one the stop wrote (digest %s, recorded %s), so it is not described; nothing was changed: %w",
+			got, want, models.ErrSnapshotCorrupt)
 	}
-	return true, nil
+	return nil
 }
 
 // describeSnapshotFormat asks the binary which format the state file at
 // statePath is in: `firecracker --describe-snapshot`. The binary reads the
 // whole state with its own types, so for a format it cannot load it fails
-// rather than printing one (plan §3.1 fact 2). Callers check the file
-// first (checkStateBeforeDescribe).
+// rather than printing one (plan §3.1 fact 2). It describes only bytes
+// whose SHA-256 is want, the digest the stop recorded (checkStateDigest),
+// and the file it hashes is the file the binary reads.
 //
 // The state file was written by a VM, so the describe runs as the VMs do:
 // as the jailer's user and group when sandboxd is root and uses the jailer
 // (describeCredential), on a copy only that user can read, since the
-// stopped folder is sandboxd's alone. Otherwise (privilege mode split, or
-// no jailer) it runs as sandboxd on the file in place. Always with no
-// environment, from /, bounded by describeSnapshotTimeout.
+// stopped folder is sandboxd's alone; the copy is what is hashed
+// (stageStateForDescribe). Otherwise (privilege mode split, or no jailer)
+// it runs as sandboxd on the file in place, hashed in place. Always with
+// no environment, from /, bounded in time by describeSnapshotTimeout and
+// in output by describeOutputLimit. Its memory has no limit of its own
+// yet (TODOS.md, "The snapshot describe has no memory limit of its own").
 //
 // It returns the printed format; a *describeRefusedError for an error
-// exit on a file it opened; errSnapshotFormatUnchecked for a timeout, a
-// binary that could not run or could not open the file, or one that
-// printed no format.
-func (d *Driver) describeSnapshotFormat(ctx context.Context, statePath string) (firecracker.SnapshotFormat, error) {
+// exit on a file it opened; models.ErrSnapshotCorrupt for a file that is
+// not the stop's; errSnapshotFormatUnchecked for a file it could not hash
+// or stage, a timeout, a binary that could not run or could not open the
+// file, or one that printed no format.
+func (d *Driver) describeSnapshotFormat(ctx context.Context, statePath, want string) (firecracker.SnapshotFormat, error) {
 	ctx, cancel := context.WithTimeout(ctx, describeSnapshotTimeout)
 	defer cancel()
 	if _, err := os.Stat(statePath); err != nil {
@@ -462,14 +478,14 @@ func (d *Driver) describeSnapshotFormat(ctx context.Context, statePath string) (
 	path := statePath
 	cred := d.describeCredential()
 	if cred != nil {
-		copied, cleanup, err := stageStateForDescribe(statePath, int(cred.Uid), int(cred.Gid))
+		copied, cleanup, err := stageStateForDescribe(statePath, want, int(cred.Uid), int(cred.Gid))
 		if err != nil {
-			// The file is there; the copy for the jailer user is not (a
-			// full disk, say): no answer, and a retry stages again.
-			return firecracker.SnapshotFormatUnknown, fmt.Errorf("describe the stop snapshot: stage a copy: %w: %w", err, errSnapshotFormatUnchecked)
+			return firecracker.SnapshotFormatUnknown, fmt.Errorf("describe the stop snapshot %s: %w", statePath, err)
 		}
 		defer cleanup()
 		path = copied
+	} else if err := checkStateDigest(statePath, want); err != nil {
+		return firecracker.SnapshotFormatUnknown, fmt.Errorf("describe the stop snapshot %s: %w", statePath, err)
 	}
 	var stdout, stderr cappedBuffer
 	stdout.max, stderr.max = describeOutputLimit, describeOutputLimit
@@ -522,18 +538,30 @@ func (d *Driver) describeCredential() *syscall.Credential {
 }
 
 // stageStateForDescribe copies the state file into a new private folder
-// owned by uid:gid, readable by that user alone. cleanup removes it. The
-// copy is made 0400 before it is given away, and the folder (0700) is
-// given away last, so the user can reach the file only once it is whole
-// and theirs alone to read.
-func stageStateForDescribe(statePath string, uid, gid int) (string, func(), error) {
+// owned by uid:gid, readable by that user alone, and checks that the copy
+// holds the stop's bytes (checkStateDigest against want). cleanup removes
+// it. The copy is hashed while it is still sandboxd's alone, so the bytes
+// the binary reads are the bytes checked: a change to the original after
+// the copy does not reach it. The copy is made 0400 before it is given
+// away, and the folder (0700) is given away last, so the user can reach
+// the file only once it is whole and theirs alone to read.
+//
+// A copy that is not the stop's wraps models.ErrSnapshotCorrupt; any other
+// failure (a full disk, say) is errSnapshotFormatUnchecked: no answer, and
+// a retry stages again.
+func stageStateForDescribe(statePath, want string, uid, gid int) (string, func(), error) {
 	dir, err := os.MkdirTemp("", "aerolvm-describe-")
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("stage a copy: %w: %w", err, errSnapshotFormatUnchecked)
 	}
 	cleanup := func() { _ = os.RemoveAll(dir) }
 	copied := filepath.Join(dir, sandboxSnapshotStateFileName)
 	if err := copyFile(statePath, copied); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("stage a copy: %w: %w", err, errSnapshotFormatUnchecked)
+	}
+	describeStateCopied(statePath, copied)
+	if err := checkStateDigest(copied, want); err != nil {
 		cleanup()
 		return "", nil, err
 	}
@@ -544,11 +572,15 @@ func stageStateForDescribe(statePath string, uid, gid int) (string, func(), erro
 	} {
 		if err := step(); err != nil {
 			cleanup()
-			return "", nil, err
+			return "", nil, fmt.Errorf("stage a copy: %w: %w", err, errSnapshotFormatUnchecked)
 		}
 	}
 	return copied, cleanup, nil
 }
+
+// describeStateCopied runs between the copy and its hash; tests change a
+// file there.
+var describeStateCopied = func(statePath, copied string) {}
 
 func firstLine(s string) string {
 	s = strings.TrimSpace(s)
