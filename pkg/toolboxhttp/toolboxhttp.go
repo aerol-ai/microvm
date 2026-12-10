@@ -113,8 +113,14 @@ func DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 // tens of microseconds. WebSocket upgrades are unaffected: Go never marks a
 // protocol switch "Connection: close", and an upgraded connection is never
 // pooled.
+//
+// Proxy is nil: a toolbox call goes straight to the sandbox address it
+// names. Proxy settings in sandboxd's environment (HTTP_PROXY and the like)
+// are for its other outbound calls, and http.DefaultTransport would apply
+// them here too.
 var Transport = func() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
 	t.DisableKeepAlives = true
 	t.DialContext = DialContext
 	return t

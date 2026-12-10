@@ -2,11 +2,16 @@ package toolboxhttp
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -75,5 +80,77 @@ func TestUpgradeStillWorks(t *testing.T) {
 	line, _ := bufio.NewReader(resp.Body.(io.Reader)).ReadString('o')
 	if line != "hello" {
 		t.Fatalf("upgraded stream = %q", line)
+	}
+}
+
+// proxyHelperEnv makes the test binary run TestTransportIgnoresProxyEnvironmentHelper.
+const proxyHelperEnv = "AEROL_TOOLBOXHTTP_PROXY_HELPER"
+
+// proxyEnv names a proxy in every variable Go reads, and lifts the
+// exceptions that would turn it off.
+var proxyEnv = []string{
+	"HTTP_PROXY=http://proxy.invalid:3128",
+	"http_proxy=http://proxy.invalid:3128",
+	"HTTPS_PROXY=http://proxy.invalid:3128",
+	"https_proxy=http://proxy.invalid:3128",
+	"NO_PROXY=",
+	"no_proxy=",
+	"REQUEST_METHOD=",
+}
+
+// TestTransportIgnoresProxyEnvironment: a toolbox call goes to the address
+// it names, even when sandboxd's environment names a proxy. The call runs
+// in a child process started with that environment, because Go reads the
+// proxy variables once per process: by now another test may have read them.
+func TestTransportIgnoresProxyEnvironment(t *testing.T) {
+	for name, tr := range map[string]*http.Transport{"Transport": Transport, "ProxyTransport": ProxyTransport} {
+		if tr.Proxy != nil {
+			t.Errorf("%s has a Proxy function", name)
+		}
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTransportIgnoresProxyEnvironmentHelper$", "-test.count=1", "-test.v")
+	cmd.Env = append(append(os.Environ(), proxyHelperEnv+"=1"), proxyEnv...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("with a proxy in the environment: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "--- PASS: TestTransportIgnoresProxyEnvironmentHelper") {
+		t.Fatalf("the helper did not run:\n%s", out)
+	}
+}
+
+// TestTransportIgnoresProxyEnvironmentHelper sends one call through each
+// transport and records where it dials. Nothing leaves the process: the
+// dial fails on purpose.
+func TestTransportIgnoresProxyEnvironmentHelper(t *testing.T) {
+	if os.Getenv(proxyHelperEnv) == "" {
+		t.Skip("helper process only")
+	}
+	if os.Getenv("HTTP_PROXY") == "" {
+		t.Fatal("the helper runs without HTTP_PROXY")
+	}
+	for name, base := range map[string]*http.Transport{"Transport": Transport, "ProxyTransport": ProxyTransport} {
+		tr := base.Clone()
+		var mu sync.Mutex
+		var dialed []string
+		tr.DialContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+			mu.Lock()
+			dialed = append(dialed, addr)
+			mu.Unlock()
+			return nil, errors.New("no dial in this test")
+		}
+		req, err := http.NewRequest(http.MethodGet, "http://10.0.0.2:2280/probe", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp, err := tr.RoundTrip(req); err == nil {
+			resp.Body.Close()
+		}
+		mu.Lock()
+		got := strings.Join(dialed, ",")
+		mu.Unlock()
+		if got != "10.0.0.2:2280" {
+			t.Errorf("%s: a call to 10.0.0.2:2280 dialed %q", name, got)
+		}
 	}
 }
