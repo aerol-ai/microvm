@@ -377,7 +377,7 @@ func (d *Driver) writeStopDir(ctx context.Context, sandboxID, runDir string, fil
 
 	srcRootfs := filepath.Join(runDir, rootfsFileName)
 	tmpRootfs := filepath.Join(tmpDir, sandboxSnapshotRootfsFileName)
-	copyDisk := copyFile
+	copyDisk := d.copySnapshotFile
 	switch {
 	case d.split != nil:
 		// The disks are the jailer's user's in the chroot: the helper lets
@@ -388,7 +388,7 @@ func (d *Driver) writeStopDir(ctx context.Context, sandboxID, runDir string, fil
 	case d.cfg.UseJailer:
 		// runDir is the VM's chroot, whose names the jailer's user can
 		// change: the same open split mode's copy makes.
-		copyDisk = copyChrootFile
+		copyDisk = d.copyChrootSnapshotFile
 	}
 	if err := copyDisk(srcRootfs, tmpRootfs); err != nil {
 		return fmt.Errorf("firecracker runtime: stop %s: copy rootfs: %w", sandboxID, err)
@@ -527,7 +527,7 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	}
 	dir, memPath, statePath, snapshotRootfs, snapshotOverlay, _ := d.sandboxSnapshotPaths(sandboxID)
 	if d.cfg.SnapshotVerifyOnLoad && manifest.SnapshotChecksum != "" {
-		if err := verifySnapshotChecksum(memPath, statePath, manifest.SnapshotChecksum); err != nil {
+		if err := d.verifySnapshotFiles(memPath, statePath, manifest.SnapshotChecksum); err != nil {
 			return nil, fmt.Errorf("firecracker runtime: start %s: snapshot integrity: %w", sandboxID, err)
 		}
 	}
@@ -569,13 +569,13 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	}
 
 	rootfsPath := filepath.Join(stageDirOf(handle), rootfsFileName)
-	if err := copyFile(snapshotRootfs, rootfsPath); err != nil {
+	if err := d.copySnapshotFile(snapshotRootfs, rootfsPath); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: stage rootfs from %s: %w", sandboxID, dir, err)
 	}
 	var overlayPath string
 	if manifest.HasOverlay {
 		overlayPath = filepath.Join(stageDirOf(handle), overlayFileName)
-		if err := copyFile(snapshotOverlay, overlayPath); err != nil {
+		if err := d.copySnapshotFile(snapshotOverlay, overlayPath); err != nil {
 			return nil, fmt.Errorf("firecracker runtime: start %s: stage overlay from %s: %w", sandboxID, dir, err)
 		}
 	}

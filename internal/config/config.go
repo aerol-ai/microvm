@@ -1353,6 +1353,21 @@ type Config struct {
 	// the previous per-create re-hash behavior for paranoid operators.
 	// SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE.
 	FirecrackerSnapshotVerifyMode string
+	// FirecrackerSnapshotIOCgroup runs a KVM stop's, start's and template
+	// build's file copies and hashes in a helper process started in a
+	// cgroup of its own (aerolvm-snapshot-io, beside the VMs' cgroup)
+	// instead of in sandboxd, so their page cache and hashing CPU are not
+	// charged to sandboxd's cgroup. Off by default. Privilege mode split,
+	// cgroup v1 and kernels before 5.7 keep the work in sandboxd.
+	// SB_FIRECRACKER_SNAPSHOT_IO_CGROUP.
+	FirecrackerSnapshotIOCgroup bool
+	// FirecrackerSnapshotIOMemoryHighMB is that cgroup's memory.high in
+	// MiB; 0, the default, sets none. The cgroup's page cache backs the
+	// memory of VMs started from a snapshot and of templates, so a cap
+	// below one stop and start of the largest guest (about 1.5 times its
+	// memory) evicts pages those VMs map and slows the stop.
+	// SB_FIRECRACKER_SNAPSHOT_IO_MEMORY_HIGH_MB.
+	FirecrackerSnapshotIOMemoryHighMB int
 
 	// FirecrackerOverlayEnabled is the daemon-wide opt-out for the
 	// per-sandbox writable overlay drive (Phase 3 PR-B). Default true.
@@ -3086,6 +3101,7 @@ func load(keyTool bool) (Config, error) {
 		FirecrackerTemplateOverlayGB:        getEnvInt("SB_FIRECRACKER_TEMPLATE_OVERLAY_GB", 10),
 		FirecrackerSnapshotVerifyOnLoad:     getEnvBool("SB_FIRECRACKER_SNAPSHOT_VERIFY_ON_LOAD", true),
 		FirecrackerSnapshotVerifyMode:       strings.ToLower(getEnv("SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE", "once")),
+		FirecrackerSnapshotIOCgroup:         getEnvBool("SB_FIRECRACKER_SNAPSHOT_IO_CGROUP", false),
 
 		FirecrackerOverlayEnabled:                getEnvBool("SB_FIRECRACKER_OVERLAY_ENABLED", true),
 		FirecrackerCommandFromSnapshot:           getEnvBool("SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT", false),
@@ -3183,6 +3199,13 @@ func load(keyTool bool) (Config, error) {
 	}
 	if cfg.FirecrackerSnapshotVerifyMode != "once" && cfg.FirecrackerSnapshotVerifyMode != "always" {
 		return Config{}, errors.New("SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE must be either once or always")
+	}
+	if raw := strings.TrimSpace(os.Getenv("SB_FIRECRACKER_SNAPSHOT_IO_MEMORY_HIGH_MB")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			return Config{}, errors.New("SB_FIRECRACKER_SNAPSHOT_IO_MEMORY_HIGH_MB must be a whole number of MiB: 0 (no cap) or more")
+		}
+		cfg.FirecrackerSnapshotIOMemoryHighMB = n
 	}
 	if cfg.FirecrackerTemplateOverlayGB < 0 || cfg.FirecrackerTemplateOverlayGB > 1024 {
 		return Config{}, errors.New("SB_FIRECRACKER_TEMPLATE_OVERLAY_GB must be between 0 (template sandboxes keep a read-only root) and 1024")

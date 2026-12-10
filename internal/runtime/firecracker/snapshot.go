@@ -611,6 +611,9 @@ func (d *Driver) createSnapshotArtifacts(ctx context.Context, client VMMClient, 
 		}
 		return hashSnapshotFiles(outMemPath, outStatePath)
 	}
+	if sums, ok, err := d.copySnapshotOut(memHostPath, outMemPath, stateHostPath, outStatePath); ok {
+		return sums, err
+	}
 	mem, err := copyFileHashed(memHostPath, outMemPath)
 	if err != nil {
 		return snapshotSums{}, fmt.Errorf("copy snapshot memory out of jailer chroot: %w", err)
@@ -739,11 +742,17 @@ func parseSnapshotChecksum(s string) (memHex, stateHex string, err error) {
 // (open() race, disk hiccup) and a rebuild-on-transient would churn
 // healthy templates.
 func verifySnapshotChecksum(memPath, statePath, expected string) error {
+	return verifySnapshotDigests(memPath, statePath, expected, hashFile)
+}
+
+// verifySnapshotDigests is verifySnapshotChecksum with hash in place of
+// hashFile: the snapshot I/O helper's digests (Driver.verifySnapshotFiles).
+func verifySnapshotDigests(memPath, statePath, expected string, hash func(path string) (string, int64, error)) error {
 	wantMem, wantState, err := parseSnapshotChecksum(expected)
 	if err != nil {
 		return err
 	}
-	gotMem, _, err := hashFile(memPath)
+	gotMem, _, err := hash(memPath)
 	if err != nil {
 		return fmt.Errorf("hash memory: %w", err)
 	}
@@ -751,7 +760,7 @@ func verifySnapshotChecksum(memPath, statePath, expected string) error {
 		return fmt.Errorf("memory file %s digest=%s expected=%s: %w",
 			memPath, gotMem, wantMem, models.ErrSnapshotCorrupt)
 	}
-	gotState, _, err := hashFile(statePath)
+	gotState, _, err := hash(statePath)
 	if err != nil {
 		return fmt.Errorf("hash state: %w", err)
 	}
