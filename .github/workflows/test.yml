@@ -1225,6 +1225,14 @@ jobs:
   # the worker pod with them running (finding F8). Advisory, like the other
   # heavy suites; it runs only when the chart, the images or the supervisor
   # change.
+  #
+  # It keeps its own Go caches, as go-tests does: the runner's build and
+  # module caches, and the cache of the golang container that compiles
+  # sandboxd (scripts/k8s-dev.sh, AEROL_K8S_GOCACHE). The three installs
+  # below each build sandboxd. With no cache that took 75-90 s each, about
+  # 4 minutes a run (main, early December 2026). Now the first compiles
+  # only what changed since the cache was saved, the second finds its
+  # binary up to date, and split, whose version string differs, only links.
   kubernetes:
     needs: paths
     if: needs.paths.outputs.kubernetes == 'true'
@@ -1235,10 +1243,44 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Go
+        id: go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      # The golang image k8s-dev.sh builds sandboxd in, pinned to the
+      # digest its tag names now: the three installs build with the same
+      # one, and the cache below is keyed on it. Go's build cache does not
+      # see the C headers and libraries cgo compiles against (go help
+      # cache), so objects made by another image must not come back.
+      - name: Pull the image that builds sandboxd
+        id: golang
+        run: |
+          # The script's own default, so the two cannot drift apart.
+          # shellcheck disable=SC2016 # sed matches the script's literal ${...}
+          image="$(sed -n 's/^go_image="\${AEROL_K8S_GO_IMAGE:-\(.*\)}"$/\1/p' scripts/k8s-dev.sh)"
+          [[ -n "$image" ]] || { echo "::error::scripts/k8s-dev.sh has no go_image default"; exit 1; }
+          docker pull -q "$image" >/dev/null
+          ref="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")"
+          digest="${ref#*@}"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for $image: $ref"; exit 1; }
+          echo "image=$image@$digest" >> "$GITHUB_OUTPUT"
+          echo "digest=${digest#sha256:}" >> "$GITHUB_OUTPUT"
+
+      # Saved only from pushes to main (the last step). Pull requests,
+      # forks among them, restore main's newest cache and write none.
+      - name: Restore Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ${{ runner.temp }}/sandboxd-go-build
+          key: ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.go-version }}-${{ steps.golang.outputs.digest }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.go-version }}-${{ steps.golang.outputs.digest }}-${{ hashFiles('go.mod', 'go.sum') }}-
+            ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.go-version }}-${{ steps.golang.outputs.digest }}-
 
       - name: Install Helm and kind
         run: |
@@ -1358,7 +1400,12 @@ jobs:
       - name: Load br_netfilter
         run: sudo modprobe br_netfilter
 
+      # Each install builds sandboxd with the one pinned image and the one
+      # cache folder the restore step filled.
       - name: Install single mode on kind
+        env:
+          AEROL_K8S_GOCACHE: ${{ runner.temp }}/sandboxd-go-build
+          AEROL_K8S_GO_IMAGE: ${{ steps.golang.outputs.image }}
         run: make k8s-dev
 
       - name: Smoke test
@@ -1367,6 +1414,9 @@ jobs:
       # The same install with the edge (C25): Caddy, cert-manager, HTTPS
       # sandbox links and a certificate renewal.
       - name: Install with the edge on kind
+        env:
+          AEROL_K8S_GOCACHE: ${{ runner.temp }}/sandboxd-go-build
+          AEROL_K8S_GO_IMAGE: ${{ steps.golang.outputs.image }}
         run: AEROL_K8S_EDGE=1 make k8s-dev
 
       - name: Smoke test with the edge
@@ -1377,6 +1427,9 @@ jobs:
       # by a throwaway key, then the smoke test and every split check. WASM
       # and V8 isolates are on, so split.sh's hosts step runs too.
       - name: Install split mode with the edge on kind
+        env:
+          AEROL_K8S_GOCACHE: ${{ runner.temp }}/sandboxd-go-build
+          AEROL_K8S_GO_IMAGE: ${{ steps.golang.outputs.image }}
         run: AEROL_K8S_EDGE=1 AEROL_K8S_PRIVILEGE_MODE=split AEROL_K8S_WASM_V8=1 make k8s-dev
 
       - name: Smoke test in split mode
@@ -1420,6 +1473,17 @@ jobs:
       - name: Worker logs
         if: failure()
         run: kubectl -n aerolvm logs aerolvm-0 --all-containers --tail=200 || true
+
+      # A failed check still leaves a good build cache.
+      - name: Save Go build cache
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ${{ runner.temp }}/sandboxd-go-build
+          key: ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.go-version }}-${{ steps.golang.outputs.digest }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ github.sha }}
 
   # Job id stays `changes` because ruleset 16186085 requires that check.
   # It gates the merge on the DCO sign-off (checked in `paths`) and the
