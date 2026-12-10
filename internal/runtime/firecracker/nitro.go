@@ -277,7 +277,7 @@ func (d *Driver) keepNitroDisks(ctx context.Context, sandboxID string, handle VM
 	if m, ok := d.guestMeasureOf(sandboxID); ok {
 		measure = &m
 	}
-	if err := d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(string) (sandboxSnapshotManifest, []string, error) {
+	if err := d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(string, *fileBatch) (sandboxSnapshotManifest, []string, error) {
 		return sandboxSnapshotManifest{
 			Version:      1,
 			SandboxID:    sandboxID,
