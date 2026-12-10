@@ -75,7 +75,7 @@ func m2eKit(t *testing.T) string {
 		}
 	}
 	for _, rel := range []string{"m1/m1-lib.sh", "m1/leak-check.sh", "m2/spb_kms_aws.py", "m2/leak-check.sh", "m2/lib.sh",
-		"m2/spa-pod.sh", "m4/n1-stats.py", "cluster.sh", "lib.sh"} {
+		"m2/spa-pod.sh", "m2/spa-bench.py", "m4/n1-stats.py", "cluster.sh", "lib.sh"} {
 		put(k8sFile(t, rel), filepath.Join("integration-tests", "k8s", rel))
 	}
 	for _, rel := range []string{"packaging/eks/nitro-node.sh", "packaging/guest-initrd/nitro.env", "packaging/guest-kernel/nitro.env",

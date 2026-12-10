@@ -21,6 +21,12 @@ nested-virtualization VM and on metal:
 spa-<phase>-<t>.json: a second warm phase, run for comparison, whose
 VERDICT line ("SPA T VERDICT") no grader counts.
 
+Each phase's edges are "SPA [T] MARK <name> start|end <epoch seconds>"
+lines (mark): creates (the cold and template creates), cycles
+(pause/resume), warm (from the phase's start) and warm-creates (the
+counted warm creates; its end line says n=). m2-eks.sh cuts its
+per-second samples of each worker by them.
+
 Pause and resume, beyond the first run (2026-11-20): a start that fails is
 tried up to RETRIES more times, each a new VMM loading the same snapshot.
 If the failure belongs to the snapshot, every try fails; if it is a race,
@@ -78,6 +84,16 @@ def say(*parts):
         print("SPA", TAG, *parts, flush=True)
     else:
         print("SPA", *parts, flush=True)
+
+
+def mark(name, edge, **extra):
+    """A phase edge: "SPA [TAG] MARK <name> start|end <epoch seconds>
+    [k=v ...]". m2-eks.sh (io_phase_table) cuts the workers' per-second
+    samples by these, so each phase's disk reads, refaults and throttling
+    are its own. Wall-clock time, which the samplers' `date +%s` share:
+    epoch seconds with a fraction, never 12 digits in a row (the kit's mask
+    would hide them)."""
+    say("MARK %s %s %.3f%s" % (name, edge, time.time(), "".join(" %s=%s" % kv for kv in sorted(extra.items()))))
 
 
 def call(method, path, body=None, timeout=600):
@@ -374,6 +390,9 @@ def phase_base(a):
     n = a.samples
     base = {"runtime": "firecracker", "image": IMAGE}
     results = {"leg": a.leg}
+    # The cold and template creates (a template that fails ends the phase
+    # with no end mark).
+    mark("creates", "start")
     # One cold create first, not counted: the first pull of the image.
     sid, ms, st, err = create(dict(base))
     say("first cold create (image pull, not counted): %.0f ms err=%s" % (ms, err))
@@ -413,6 +432,7 @@ def phase_base(a):
     results["template"] = summary("template-snapshot create", api,
                                   server=summary("template-snapshot create, server time", server)["p50_ms"],
                                   failures=fails, notes=notes[:3])
+    mark("creates", "end")
     if a.defer_cycles:
         # The cycles phase runs them, and says their verdict, later.
         say("pause/resume deferred to the cycles phase")
@@ -422,8 +442,10 @@ def phase_base(a):
 
 def cycles_into(results, tbody, a):
     """Pause and resume, busy then idle, and their verdict, into results."""
+    mark("cycles", "start")
     results["pause_resume_busy"] = pause_resume(tbody, a.cycles, busy=True)
     results["pause_resume_idle"] = pause_resume(tbody, a.idle_cycles, busy=False)
+    mark("cycles", "end")
     verdict = pause_resume_verdict(results["pause_resume_busy"], a.cycles, results["pause_resume_idle"], a.idle_cycles)
     say(verdict)
     if not verdict.endswith("-> PASS"):
@@ -575,6 +597,7 @@ def phase_warm(a):
     tid = json.load(open(STATE))["template"]
     body = {"runtime": "firecracker", "image": IMAGE, "template_id": tid}
     # The refiller fires at boot and then every 5 s; wait for the first hit.
+    mark("warm", "start")
     t0 = time.monotonic()
     first_hit = None
     while time.monotonic() - t0 < WARM_FIRST_HIT_WAIT:
@@ -584,11 +607,17 @@ def phase_warm(a):
             first_hit = round(time.monotonic() - t0, 1)
             break
         time.sleep(WARM_POLL)
-    say("warm pool: first hit %s s after the restart's health check" % first_hit)
+    # From this phase's start, which is just after its /health answered:
+    # nothing restarts sandboxd here (the pod bench never does).
+    say("warm pool: first hit %s s after this phase started" % first_hit)
     time.sleep(WARM_SETTLE)
     # A gap between samples lets the refiller put each claimed VMM back.
+    # The counted creates are their own phase for the kit's samplers: the
+    # settle above can hold a --before-warm script's own reads (WALWARM's).
     samples = []
+    mark("warm-creates", "start")
     api, server, fails, hits, notes, all_api, table = creates("warm", body, a.samples, gap=WARM_GAP, keep_stage="fc_warm", samples=samples)
+    mark("warm-creates", "end", n=a.samples)
     res = summary("warm-pool create (hits only)", api,
                   server=summary("warm-pool create, server time (hits only)", server)["p50_ms"],
                   hits=hits, misses=notes.count("miss"), failures=fails, depth=a.depth)

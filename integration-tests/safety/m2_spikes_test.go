@@ -4,12 +4,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -603,8 +606,10 @@ func TestM2BenchPhaseOrderControl(t *testing.T) {
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command("python3", append([]string{"-I", k8sFile(t, "m2", "spa-bench.py")}, args...)...)
+		// A settle of 0.3 s: a warm phase's counted creates must start
+		// after it (checked on the marks below).
 		cmd.Env = append(os.Environ(), "SPA_API="+srv.URL, "SPA_HOME="+home, "SPA_CYCLE_GAP=0", "SPA_EXEC_WAIT=0.2",
-			"SPA_WARM_FIRST_HIT_WAIT=0", "SPA_WARM_POLL=0", "SPA_WARM_SETTLE=0", "SPA_WARM_GAP=0")
+			"SPA_WARM_FIRST_HIT_WAIT=0", "SPA_WARM_POLL=0", "SPA_WARM_SETTLE=0.3", "SPA_WARM_GAP=0")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("spa-bench.py %v: %v\n%s", args, err, out)
@@ -643,7 +648,60 @@ func TestM2BenchPhaseOrderControl(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "--tag wants letters, digits and -") {
 		t.Errorf("a bad tag: %v\n%s", err, out)
 	}
+
+	// Each phase's edges, as m2-eks.sh's io_phase_table reads them: the
+	// tag, a name, start or end, wall-clock seconds in order (never 12
+	// digits in a row, which the kit's mask would hide), and n= on a warm
+	// phase's counted creates, which start after the settle (a
+	// --before-warm script's reads, WALWARM's, fall in it, not in them).
+	for _, tc := range []struct {
+		name, out string
+		want      []string
+	}{
+		{"base", base, []string{"SPA MARK creates start", "SPA MARK creates end"}},
+		{"early", early, []string{"SPA EARLY MARK warm start", "SPA EARLY MARK warm-creates start", "SPA EARLY MARK warm-creates end n=2"}},
+		{"cycles", cycles, []string{"SPA MARK cycles start", "SPA MARK cycles end"}},
+		{"graded", late, []string{"SPA MARK warm start", "SPA MARK warm-creates start", "SPA MARK warm-creates end n=2"}},
+	} {
+		var got []string
+		last := 0.0
+		times := map[string]float64{}
+		for _, l := range strings.Split(tc.out, "\n") {
+			m := benchMark.FindStringSubmatch(l)
+			if m == nil {
+				if strings.Contains(l, " MARK ") {
+					t.Errorf("%s: a MARK line not in its form: %q", tc.name, l)
+				}
+				continue
+			}
+			at, err := strconv.ParseFloat(m[2], 64)
+			if err != nil || at < last || math.Abs(at-float64(time.Now().Unix())) > 600 {
+				t.Errorf("%s: %q is not a time now, in order (after %.3f)", tc.name, l, last)
+			}
+			last = at
+			got = append(got, m[1]+m[3])
+			times[m[1]] = at
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: marks %q, want %q:\n%s", tc.name, got, tc.want, tc.out)
+		}
+		if tag := map[string]string{"early": "SPA EARLY ", "graded": "SPA "}[tc.name]; tag != "" {
+			if gap := times[tag+"MARK warm-creates start"] - times[tag+"MARK warm start"]; gap < 0.29 {
+				t.Errorf("%s: the counted creates start %.3f s after the phase, inside its 0.3 s settle:\n%s", tc.name, gap, tc.out)
+			}
+		}
+		if twelveDigits.MatchString(tc.out) {
+			t.Errorf("%s: a 12-digit number the kit's mask would hide:\n%s", tc.name, tc.out)
+		}
+	}
+	if !strings.Contains(late, "SPA warm pool: first hit ") || !strings.Contains(late, " s after this phase started") || strings.Contains(late, "restart") {
+		t.Errorf("the first-hit line says what it is timed from wrongly:\n%s", late)
+	}
 }
+
+// benchMark is a spa-bench.py MARK line: what it marks, its time, and what
+// follows the time.
+var benchMark = regexp.MustCompile(`^(SPA (?:[A-Z]+ )?MARK [a-z-]+ (?:start|end)) ([0-9]{10}\.[0-9]{3})((?: [a-z]+=[0-9]+)*)$`)
 
 // spa.sh runs verdict.py with its output redirected into verdict.txt in the
 // same folder, so that file exists (empty) while verdict.py reads the legs.

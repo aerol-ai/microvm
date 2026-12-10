@@ -237,6 +237,7 @@ func TestM2EKSDrySkippedLocalCommands(t *testing.T) {
 		"m2-eks/m2-eks.sh:n1_stats":             "preflight:pf_n1_stats",
 		"m2-eks/m2-eks.sh:step_kvm_n1":          "test:TestSPAPodRunsTheBenchInAJob; test:TestM2EKSKVMSpaSplitAndCPU; test:TestM2EKSKVMDiagIsOptIn; test:TestM2EKSKVMDiagDryRun",
 		"m2-eks/m2-eks.sh:io_sampler_start":     "remote:kubectl; test:TestM2EKSIOSamplerStartStop; preflight:pf_kvm_diag",
+		"m2-eks/m2-eks.sh:walcore_ship":         "remote:kubectl; test:TestM2EKSWalcoreShip",
 		"m2-eks/m2-eks.sh:worker_cpu":           "remote:kubectl; test:TestM2EKSWorkerCPUReadsTheContainersGroup",
 		"m2-eks/m2-eks.sh:worker_cgroup":        "remote:kubectl; test:TestM2EKSWorkerCgroup",
 		"m2-eks/m2-eks.sh:nitro_pool_counters":  "remote:kubectl; remote:curl; test:TestM2EKSNitroPoolCounters",
