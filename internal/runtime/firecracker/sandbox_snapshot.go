@@ -50,7 +50,7 @@ type sandboxSnapshotManifest struct {
 	GuestSyncReason guestSyncReason `json:"guest_sync_reason,omitempty"`
 	// ThawOwed: the stop gave up on a freeze and could not take it back
 	// (thawWithinBudget), so the saved memory may hold a freeze. Start
-	// sends thaw_fs, as it does after a freeze that landed. Empty
+	// sends one thaw_fs within its own time (thawOwedAtStart). Empty
 	// otherwise; an older release ignores it and leaves the thaw to the
 	// agent's post_resume.
 	ThawOwed bool `json:"thaw_owed,omitempty"`
@@ -375,12 +375,13 @@ func (d *Driver) freezeForStop(ctx context.Context, sandboxID, vsockPath string,
 // agent holds its freeze lock while it flushes and freezes, and its thaw
 // takes the same lock (cmd/toolboxd OnFreezeFS, OnThawFS).
 //
-// owed is true when a freeze may still be held: the agent did not answer
-// in time, or there was no time to ask. A thaw that reached the agent
-// still runs there once the flush ends; owed covers one that did not. The
-// stop goes on to the pause either way. If it fails, its deferred thaw
-// lifts the freeze; if it succeeds, the manifest says thaw_owed and Start
-// lifts it (post_resume in the agent, then thaw_fs).
+// owed is true when a freeze may still be held: the agent refused the
+// thaw or did not answer in time, or there was no time to ask. A thaw
+// that reached the agent still runs there once the flush ends; owed covers
+// one that did not, or failed. The stop goes on to the pause either way.
+// If it fails, its deferred thaw lifts the freeze; if it succeeds, the
+// manifest says thaw_owed and Start lifts it (post_resume in the agent,
+// then thawOwedAtStart).
 func (d *Driver) thawWithinBudget(ctx context.Context, sandboxID, vsockPath string, guestCID uint32) (owed bool) {
 	wait, ok := guestWaitBudget(ctx, guestThawTimeout)
 	if !ok {
@@ -392,9 +393,32 @@ func (d *Driver) thawWithinBudget(ctx context.Context, sandboxID, vsockPath stri
 	if err == nil || isUnknownOp(err) {
 		return false
 	}
-	d.logger.Warn("firecracker stop: the guest did not answer the thaw after its freeze was cut; it is thawed at the next start",
+	d.logger.Warn("firecracker stop: the thaw after a cut freeze did not finish; it is thawed at the next start",
 		"sandbox_id", sandboxID, "budget", wait, "error", err)
 	return true
+}
+
+// thawOwedAtStart lifts a freeze a stop gave up on (thaw_owed): one
+// thaw_fs, within Start's context and the post_resume bound, with no retry.
+// The memory Start restores holds the flush the stop cut, so that flush
+// runs again, and the agent's thaw waits for it (its freeze lock). A longer
+// wait, or a retry, would spend Start's time and then fail it: a serverless
+// wake has 15 s (internal/service wakeStartTimeout), and each wake restores
+// the same flush. Waiting buys nothing either: a thaw that reached the
+// agent runs there once the flush ends, answer or not, and post_resume's
+// own thaw (cmd/toolboxd OnPostResume) lifts the freeze too.
+func (d *Driver) thawOwedAtStart(ctx context.Context, sandboxID, vsockPath string, guestCID uint32) {
+	wait := d.cfg.PostResumeTimeout
+	if wait <= 0 {
+		wait = defaultVsockOpTimeout
+	}
+	err := d.sendVsockOpAckWithin(ctx, wait, vsockPath, guestCID, "thaw_fs", nil)
+	if err == nil || isUnknownOp(err) {
+		d.logger.Info("firecracker start: lifted the freeze the stop owed", "sandbox_id", sandboxID)
+		return
+	}
+	d.logger.Warn("firecracker start: the thaw the stop owed did not finish in time; once the flush the stop cut ends, a thaw that reached the guest lifts the freeze, as does post_resume",
+		"sandbox_id", sandboxID, "within", wait, "error", err)
 }
 
 // isUnknownOp reports an agent that does not know the op: one built before
@@ -764,11 +788,14 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	}
 	cancel()
 	// Stop froze the root filesystem before saving the memory, so the VM
-	// comes back frozen; or it gave up on a freeze that may yet land
-	// (thaw_owed). The agent thaws itself on post_resume, once a freeze in
-	// progress has landed; this covers a post_resume that did not land.
-	if manifest.GuestFlush == guestFlushDone || manifest.ThawOwed {
+	// comes back frozen. The agent thaws itself on post_resume; this covers
+	// a post_resume that did not land. After a freeze the stop gave up on
+	// (thaw_owed), the flush it cut may still be running: thawOwedAtStart.
+	switch {
+	case manifest.GuestFlush == guestFlushDone:
 		d.thawGuest(sandboxID, vsockPath, manifest.VsockCID)
+	case manifest.ThawOwed:
+		d.thawOwedAtStart(ctx, sandboxID, vsockPath, manifest.VsockCID)
 	}
 	// The restored agent's identity. It normally holds this token already
 	// (it was adopted at create, and Stop snapshotted its memory) and the op

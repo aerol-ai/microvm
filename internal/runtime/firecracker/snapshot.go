@@ -530,6 +530,8 @@ type deadlineConn interface {
 // op with a longer budget, such as a flush of a lot of dirty data, moves the
 // conn's deadline out to its budget (or the caller's deadline, if sooner);
 // without that, every op's ack had 2 s, whatever budget the caller gave.
+// The budget runs from before the connect, so a slow connect takes from it:
+// a KVM stop's waits must each stay within what guestWaitBudget gave them.
 func (d *Driver) openVsockOpWithin(ctx context.Context, budget time.Duration, socketPath string, guestCID uint32, op string, data any) (io.ReadWriteCloser, context.CancelFunc, error) {
 	payload := struct {
 		Op   string          `json:"op"`
@@ -546,6 +548,7 @@ func (d *Driver) openVsockOpWithin(ctx context.Context, budget time.Duration, so
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshal op: %w", err)
 	}
+	start := time.Now()
 	dialCtx, cancel := context.WithTimeout(ctx, min(budget, defaultVsockOpTimeout))
 	conn, err := d.vsockDial.Dial(dialCtx, socketPath, guestCID, defaultVsockPort)
 	if err != nil {
@@ -553,7 +556,7 @@ func (d *Driver) openVsockOpWithin(ctx context.Context, budget time.Duration, so
 		return nil, nil, fmt.Errorf("dial cid=%d: %w", guestCID, err)
 	}
 	if dc, ok := conn.(deadlineConn); ok && budget > defaultVsockOpTimeout {
-		deadline := time.Now().Add(budget)
+		deadline := start.Add(budget)
 		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 			deadline = ctxDeadline
 		}

@@ -450,32 +450,40 @@ The manifest records `guest_sync`: `done`, `failed` or `skipped`.
   |---|---|---|
   | `pre_snapshot` | 2 s | sessions may not have written their recordings; the stop goes on |
   | `freeze_fs` | 1 minute | `guest_flush=failed`, then the thaw below; under the floor, no freeze and no thaw |
-  | `thaw_fs` after a freeze the stop cut | 10 s, one try | no answer, or under the floor: `thaw_owed=true` in the manifest |
+  | `thaw_fs` after a freeze the stop cut | 10 s, one try | an error, no answer, or under the floor: `thaw_owed=true` in the manifest |
   | `sync` exec (older agents) | 1 minute | `guest_sync=failed`; under the floor, `skipped` with `no_time` |
 
   The thaw is on the budget because the agent holds its freeze lock while
   it flushes and freezes, and its thaw takes the same lock
   (`cmd/toolboxd/vsock.go` `OnFreezeFS`, `OnThawFS`): a thaw with time of
   its own would wait for the very flush the stop cut the freeze to escape.
-  A thaw that reached the agent still runs there when the flush ends.
-  `thaw_owed` covers one that did not: if the stop then fails, its
-  deferred thaw lifts the freeze, as it lifts one that landed; if the
-  stop succeeds, Start sends `thaw_fs` for `thaw_owed`, as it does after a
-  freeze that landed, and the agent's `post_resume` lifts it too. Not on
-  the budget: the thaw after the stop has failed (`thawGuest`, three tries
-  of 10 s on a fresh context), because the sandbox then runs on and must
-  be able to write; and a Nitro stop, which keeps its minute for the
-  freeze because it cannot end without one. The rest of the stop is the
-  host's own work (the pause, the snapshot, the disk copy, the VMM's
-  shutdown).
+  The budget counts from before each op's connect, so a slow connect takes
+  from it too. A thaw that reached the agent still runs there when the
+  flush ends. `thaw_owed` covers one that did not, or that the agent
+  refused: if the stop then fails, its deferred thaw lifts the freeze, as
+  it lifts one that landed; if the stop succeeds, Start sends one
+  `thaw_fs` within its own time and the `post_resume` bound (2 s), with no
+  retry (`thawOwedAtStart`), and the agent's `post_resume` lifts it too.
+  Start does not wait longer: the memory it restores holds the flush the
+  stop cut, so that flush runs again, and the agent's thaw waits for it. A
+  Start that waited would fail on its own deadline, and a serverless wake
+  (15 s) restores the same flush each time. A thaw that reached the agent
+  lifts the freeze once the flush ends either way. Not on the budget: the
+  thaw after the stop has failed (`thawGuest`, three tries of 10 s on a
+  fresh context), because the sandbox then runs on and must be able to
+  write; and a Nitro stop, which keeps its minute for the freeze because
+  it cannot end without one. The rest of the stop is the host's own work
+  (the pause, the snapshot, the disk copy, the VMM's shutdown).
 
   The price, plainly: under a deadline, a flush that would have ended
   between half and all of the time left now ends unflushed
   (`guest_flush=failed`) where it would have ended `done`. In exchange,
-  the stop always succeeds; before, a flush still running at the deadline
-  failed the stop. A7's pre-step picks up `failed` stops before the
-  Firecracker swap. A stop with no deadline (every user stop through the
-  API) waits as long as before.
+  the guest can no longer use up the stop's time: the pause and the
+  snapshot always have time left. They can still fail on their own (host
+  I/O), and then the stop fails as before. Before, a flush still running
+  at the deadline failed the stop. A7's pre-step picks up `failed` stops
+  before the Firecracker swap. A stop with no deadline (every user stop
+  through the API) waits as long as before.
 - **How the driver gets the token (older agents).** `stopSandboxLocked`
   (`internal/service/serverless.go:204`) puts the sandbox's guest address
   and token in the stop's context (a new runtime context value) before
@@ -500,8 +508,8 @@ The manifest records `guest_sync`: `done`, `failed` or `skipped`.
 - **Cost.** Only for guests that cannot freeze, at Stop: a few
   milliseconds when little is dirty, up to the 1-minute bound or half the
   time left, whichever is less. A Start after a stop that owes a thaw
-  sends one `thaw_fs`, which waits for the guest's flush if it is still
-  running (at most three tries of 10 s). Create is untouched.
+  sends one `thaw_fs`, which waits at most the `post_resume` bound (2 s)
+  within Start's own time. Create is untouched.
 - **A move's release step.** The leader gives a snapshot move's release
   30 seconds (`internal/cluster/decommission.go` `moveStepTimeout`). When
   the leader is the source, or the source is an in-process peer, the
@@ -999,10 +1007,14 @@ probe runs; nothing new runs on the create path.
   never fails a Stop: it records `failed` or `skipped` and goes on. Every
   wait on the guest at a KVM stop (`pre_snapshot`, the freeze, the thaw
   after a cut freeze, the sync) takes at most half of what the stop's
-  caller left when that wait starts, so none can make the pause fail
-  (§4.3). A freeze the stop could not take back is lifted by the failed
-  stop's thaw, or at Start (`thaw_owed`). The re-save swaps
-  the row only when it is unchanged, and the swap and the push mark are
+  caller left when that wait starts, counted from before its connect, so
+  none can use up the pause's time (§4.3); the pause and the snapshot can
+  still fail on their own, as before. A freeze the stop could not take
+  back is lifted by the failed stop's thaw, or at Start (`thaw_owed`: one
+  `thaw_fs` within Start's own time, no retry, plus the agent's
+  `post_resume`), so a Start never waits out the flush the stop cut. The
+  re-save swaps the row only when it is unchanged, and the swap and the
+  push mark are
   one `UPDATE`, so no crash leaves a re-saved template unpushed. The
   upgrader's swap keeps its existing all-or-nothing rule with `.prev`
   copies. The pre-step never ends an upgrade (§4.3). A conversion that
@@ -1032,7 +1044,7 @@ node run A first.
 |---|---|---|---|
 | A1 | `feat(firecracker): record the snapshot format, VM shape and disk layout` | §4.1: the probe latch shared with `requireFirecrackerVersion`; `snapshot_format` in `vmmRecord` and the manifest; the binary-identity `stat`; `vcpu_count`, `mem_size_mib`, `root_read_only`, `root_overlay`; the rule; the describe fallback; `track_dirty_pages` | the rule by table (same, older minor, newer minor, other major, unknown); the latch (one exec for many callers, a failure not latched) with fake binaries, as `driver_coverage_test.go` does; Stop records each field; a changed binary file gives unknown; the describe fallback's three outcomes and its timeout; the load body has `track_dirty_pages` and no `enable_diff_snapshots`; a tag-gated test (§8) |
 | A2 | `feat(firecracker): boot fresh from kept disks when the binary can't load a stop snapshot` | §4.2: `bootFromKeptDisks` shared with `startNitro`; `runtime.WithStartSpec` set in `startSandboxLocked`; `d.allowed.Fresh`; the create path's unwind; D12's size and layout for old manifests; D13's audit line; the log lines and metrics | table-driven over the five create shapes × {new manifest, old manifest}: disks, `aerolvm.root_overlay`, boot line, size (the template's for a template-snapshot sandbox with an old manifest), `start_command` only with a command, env only from the loader, `allowed.Fresh` and never the manifest's list, adopt; a template row gone or rebuilt refuses; an unflushed old stop boots and writes one audit record; a failure at each step leaves the kept folder byte for byte unchanged; a VM that won't stop is held; a retry after success returns the running state; a start with no loader refuses; the service test that every `startSandboxLocked` caller passes the spec; the Nitro tests unchanged and green |
-| A3 | `feat(firecracker): sync a guest's disks before pausing it when it can't freeze` | §4.3, first half: toolboxd's `OnFreezeFS` syncs before it refuses an overlay root, and says so; for older agents, the stop context value from `stopSandboxLocked` and `sync` over the exec API; `guest_sync` | toolboxd: an overlay root is synced before the refusal, and the answer says so (extends the `OnFreezeFS` tests); driver: a new agent's answer records `done` with no exec; an old agent gets the exec; `done` and `failed` freezes get neither; no shell in the guest, a sync error or a timeout records `failed` and the stop goes on; no address or token records `skipped`; the token never reaches the manifest; extends `TestStopFreezesTheGuestBeforeThePause`; every guest wait at Stop on the budget, with no deadline, 6 s, 30 s and under the floor; the thaw after a cut freeze within the budget, `thaw_owed` when it gets no answer, lifted by a failed stop and at Start |
+| A3 | `feat(firecracker): sync a guest's disks before pausing it when it can't freeze` | §4.3, first half: toolboxd's `OnFreezeFS` syncs before it refuses an overlay root, and says so; for older agents, the stop context value from `stopSandboxLocked` and `sync` over the exec API; `guest_sync` | toolboxd: an overlay root is synced before the refusal, and the answer says so (extends the `OnFreezeFS` tests); driver: a new agent's answer records `done` with no exec; an old agent gets the exec; `done` and `failed` freezes get neither; no shell in the guest, a sync error or a timeout records `failed` and the stop goes on; no address or token records `skipped`; the token never reaches the manifest; extends `TestStopFreezesTheGuestBeforeThePause`; every guest wait at Stop on the budget from before its connect, with no deadline, short deadlines, a slow connect and under the floor; the thaw after a cut freeze within the budget, `thaw_owed` when it gets no answer or an error, lifted by a failed stop and by one thaw at Start that never waits out the flush |
 | A4 | `feat(templates): record each template's snapshot format; boot and save again on a mismatch` | §4.4: the column, both manifests, the sweep's describe for old rows, `PullOnce`'s describe, the resolver field, the template boot (template size) on a mismatch, the warm-pool filter, the single-flight re-save, the push mark | store test for the column (idempotent `ALTER`); the sweep describes old rows once and starts re-saves for mismatches (extends `TestResaveTemplateSnapshotsForNestedVirtAtStart`); a mismatched create takes `templateBoot{sharedRoot, rootOverlay}` with the template's CPU and memory, not the request's, and not a rootfs copy; the warm pool skips it; one re-save for many creates; `SwapTemplateSnapshot` moves an `active` row of a template this node built to `pending` in the same `UPDATE`; a push in flight when the swap lands pushes again; a pulled template's re-save pushes nothing |
 | A5 | `feat(cluster): move a sandbox only to a node that can load its snapshot` | §4.5: the heartbeat field, `snapshotTargetFits`, the same-format pass in `pickSnapshotTarget`, the per-sandbox check and `needs_conversion` answer at export, `moveManifestRefusal`, the format filled at export; the leader's deadline sent with the move action, so a remote source's stop keeps time for its pause (§4.3 "A move's release step", TODOS.md) | next to `internal/cluster/snapshot_move.go`: fits and refusals by table (same, loadable older minor, newer, unknown target, no source format); the same-format target wins; an old heartbeat (no field) still fits between same-build nodes that both report none; a stale heartbeat that names a loadable format while the target's binary changed is still refused at import; driver: export answers `needs_conversion` for an old VM or an old stop and stops nothing; import refuses an unloadable or empty format before the memory file; export fills an empty format |
 | A6 | `feat(upgrade): aerolvm upgrade carries firecracker, jailer and the guest kernel` | §4.6: the four roles, their paths, the replace rule with the embedded pin list, the two pairs, ownership and mode, `swapOrder`, the release assets, `release.yml` shipping them | `internal/nodeupgrade` tests: each role swapped and kept as `.prev`; an operator's own file kept and reported; firecracker and jailer both or neither, kernel and config both or neither; a swapped file keeps root ownership and its mode, and passes the root helper's file rule (`checkRootBinaryFile`: root's plain file that no one else can write) in privilege mode split; a rollback restores them; the pin list equals `versions.env` and `install.sh`; the asset pattern takes the new names |

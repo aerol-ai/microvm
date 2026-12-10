@@ -120,7 +120,7 @@ var guestWaitFloor = time.Second
 //	wait                        cap                         cut, or under the floor
 //	pre_snapshot                2 s (defaultVsockOpTimeout) sessions may not have written their recordings; the stop goes on
 //	freeze_fs                   1 min (guestSyncTimeout)    guest_flush=failed, then the thaw below; under the floor, neither is sent
-//	thaw_fs after a cut freeze  10 s (guestThawTimeout)     one try; no answer, or under the floor: thaw_owed, lifted at Start
+//	thaw_fs after a cut freeze  10 s (guestThawTimeout)     one try; an error, no answer, or under the floor: thaw_owed, lifted at Start
 //	sync exec (guest_sync.go)   1 min (guestSyncExecTimeout) guest_sync=failed; under the floor, skipped with no_time
 //
 // Not on it: the thaw after the stop has failed (thawGuest: three tries of

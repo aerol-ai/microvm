@@ -387,14 +387,68 @@ type guestModel struct {
 	locks bool
 	// preTakes is how long pre_snapshot takes to answer.
 	preTakes time.Duration
+	// dialTakes is how long the guest takes to accept a connection.
+	dialTakes time.Duration
+	// thawRefusal, when set, is the agent's error answer to thaw_fs (as
+	// when ThawRoot fails); such a thaw lifts nothing. attach wires it.
+	thawRefusal string
 
 	mu sync.Mutex
 	// losePostResume: post_resume never reaches the agent.
 	losePostResume bool
-	lockFree       time.Time // the flush ends and the freeze lands
-	freezes        int       // freezes that landed, or will
-	lifts          int       // thaws that reached the agent after a freeze
-	trace          []string  // each op: its deadline, answer and end, for a failure
+	lockFree       time.Time   // the flush ends and the freeze lands
+	freezes        int         // freezes that landed, or will
+	lifts          int         // thaws that reached the agent after a freeze
+	liftedAt       time.Time   // when the first of them took effect
+	waits          []guestWait // each op the host read an answer for
+	trace          []string    // each op: its deadline, answer and end, for a failure
+}
+
+// guestWait is one op as the host waited on it: from the start of its
+// connect to the deadline its read ended by.
+type guestWait struct {
+	op              string
+	start, deadline time.Time
+}
+
+// attach makes g the guest of f's driver.
+func (g *guestModel) attach(f *driverFixture) {
+	g.inner = f.vsock
+	f.driver.vsockDial = g
+	if g.thawRefusal == "" {
+		return
+	}
+	f.vsock.mu.Lock()
+	defer f.vsock.mu.Unlock()
+	reply := f.vsock.replyFor
+	f.vsock.replyFor = func(op string) (bool, string) {
+		if op == "thaw_fs" {
+			return false, g.thawRefusal
+		}
+		return reply(op)
+	}
+}
+
+// waited is every op the host read an answer for, in order.
+func (g *guestModel) waited() []guestWait {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.waits)
+}
+
+// thawedAt is when the first thaw that reached the agent after a freeze
+// took effect: once the freeze's flush had ended. Zero if none did.
+func (g *guestModel) thawedAt() time.Time {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.liftedAt
+}
+
+// flushEnds is when the freeze's flush ends, as the agent's lock frees.
+func (g *guestModel) flushEnds() time.Time {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.lockFree
 }
 
 // stillFrozen: a freeze landed, or will, and nothing that reached the agent
@@ -406,12 +460,13 @@ func (g *guestModel) stillFrozen() bool {
 }
 
 // note records an op's read as it ended.
-func (g *guestModel) note(op string, deadline, answerAt time.Time, lost bool) {
+func (g *guestModel) note(c *guestModelConn) {
 	const at = "15:04:05.000"
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.trace = append(g.trace, fmt.Sprintf("%s: deadline %s, answer %s, lost %v, ended %s",
-		op, deadline.Format(at), answerAt.Format(at), lost, time.Now().Format(at)))
+	g.waits = append(g.waits, guestWait{op: c.op, start: c.start, deadline: c.deadline})
+	g.trace = append(g.trace, fmt.Sprintf("%s: connect %s, deadline %s, answer %s, lost %v, ended %s",
+		c.op, c.start.Format(at), c.deadline.Format(at), c.answerAt.Format(at), c.lost, time.Now().Format(at)))
 }
 
 // traced is the ops' trace, one per line.
@@ -452,23 +507,35 @@ func (g *guestModel) receive(op string) (answerAt time.Time, lost bool) {
 		if op == "post_resume" && g.losePostResume {
 			return time.Time{}, true
 		}
-		if g.freezes > 0 {
+		answerAt = now
+		if g.lockFree.After(now) {
+			answerAt = g.lockFree
+		}
+		if g.freezes > 0 && (op != "thaw_fs" || g.thawRefusal == "") {
+			if g.lifts == 0 {
+				g.liftedAt = answerAt
+			}
 			g.lifts++
 		}
-		if now.After(g.lockFree) {
-			return now, false
-		}
-		return g.lockFree, false
+		return answerAt, false
 	}
 	return now, false
 }
 
 func (g *guestModel) Dial(ctx context.Context, path string, cid, port uint32) (io.ReadWriteCloser, error) {
+	start := time.Now()
+	if g.dialTakes > 0 {
+		select {
+		case <-time.After(g.dialTakes):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	conn, err := g.inner.Dial(ctx, path, cid, port)
 	if err != nil {
 		return nil, err
 	}
-	c := &guestModelConn{fakeVsockConn: conn.(*fakeVsockConn), g: g}
+	c := &guestModelConn{fakeVsockConn: conn.(*fakeVsockConn), g: g, start: start}
 	c.deadline, _ = ctx.Deadline()
 	return c, nil
 }
@@ -476,6 +543,7 @@ func (g *guestModel) Dial(ctx context.Context, path string, cid, port uint32) (i
 type guestModelConn struct {
 	*fakeVsockConn
 	g        *guestModel
+	start    time.Time // the connect began
 	deadline time.Time
 	answerAt time.Time
 	lost     bool
@@ -500,11 +568,11 @@ func (c *guestModelConn) Read(p []byte) (int, error) {
 		}
 		if c.lost || c.answerAt.After(c.deadline) {
 			time.Sleep(time.Until(c.deadline))
-			c.g.note(c.op, c.deadline, c.answerAt, c.lost)
+			c.g.note(c)
 			return 0, os.ErrDeadlineExceeded
 		}
 		time.Sleep(time.Until(c.answerAt))
-		c.g.note(c.op, c.deadline, c.answerAt, c.lost)
+		c.g.note(c)
 	}
 	return c.fakeVsockConn.Read(p)
 }
@@ -514,12 +582,23 @@ func (c *guestModelConn) Read(p []byte) (int, error) {
 // under the floor. Each stop here must succeed: the fake pause, like the real
 // one, fails on a context that has ended, so a wait that ate the pause's
 // time would fail the stop. The guest is guestModel, so a thaw waits for
-// the flush the freeze was cut on, as toolboxd's lock makes it. The cases
-// wait out real time and run one at a time: ten stops side by side on a
-// busy machine stalled for seconds and missed their budgets.
+// the flush the freeze was cut on, as toolboxd's lock makes it, and each
+// op's bound, from the start of its connect, is checked against its cap
+// and half of what was left. The cases wait out real time and run one at
+// a time: ten stops side by side on a busy machine stalled for seconds and
+// missed their budgets.
 func TestStopKeepsTimeForThePause(t *testing.T) {
 	hang := func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
 	const never = time.Hour
+	// Each op's own cap (guestWaitBudget's table).
+	caps := map[string]time.Duration{
+		"pre_snapshot": defaultVsockOpTimeout,
+		"freeze_fs":    guestSyncTimeout,
+		"thaw_fs":      guestThawTimeout,
+	}
+	// What a bound may be over its limit: the few microseconds between
+	// guestWaitBudget's clock read and the connect's.
+	const slack = 100 * time.Millisecond
 	for _, tc := range []struct {
 		name     string
 		deadline time.Duration // 0: the stop's context has none
@@ -529,7 +608,9 @@ func TestStopKeepsTimeForThePause(t *testing.T) {
 		wantOps  []string
 		// wantFrozen: the guest ends with a freeze nothing has lifted.
 		wantFrozen bool
-		want       stopSyncCase
+		// within: when set, the stop must end this soon.
+		within time.Duration
+		want   stopSyncCase
 	}{
 		// The sync exec of an older agent on an overlay root.
 		{
@@ -561,9 +642,10 @@ func TestStopKeepsTimeForThePause(t *testing.T) {
 		},
 		// pre_snapshot.
 		{
-			name: "a pre_snapshot that never answers is cut at 2 s; the guest still freezes", deadline: 6 * time.Second,
+			// Its own cap, 2 s, bounds it even with no deadline.
+			name:    "no deadline: a pre_snapshot that never answers is cut at 2 s; the guest still freezes",
 			guest:   &guestModel{preTakes: never, locks: true},
-			wantOps: []string{"pre_snapshot", "freeze_fs"}, wantFrozen: true,
+			wantOps: []string{"pre_snapshot", "freeze_fs"}, wantFrozen: true, within: 4 * time.Second,
 			want: stopSyncCase{wantFlush: guestFlushDone},
 		},
 		{
@@ -595,28 +677,39 @@ func TestStopKeepsTimeForThePause(t *testing.T) {
 		},
 		{
 			// The freeze is cut at 3 s; the thaw has 1.5 s and answers when
-			// the flush ends, at 4 s.
-			name: "6 s and a 4 s flush: the freeze is cut, the thaw waits for the flush", deadline: 6 * time.Second,
-			guest:   &guestModel{locks: true, freezeTakes: 4 * time.Second},
+			// the flush ends, at 3.5 s.
+			name: "6 s and a 3.5 s flush: the freeze is cut, the thaw waits for the flush", deadline: 6 * time.Second,
+			guest:   &guestModel{locks: true, freezeTakes: 3500 * time.Millisecond},
 			wantOps: []string{"pre_snapshot", "freeze_fs", "thaw_fs"},
 			want:    stopSyncCase{wantFlush: guestFlushFailed},
 		},
 		{
-			// The freeze is cut at 3 s and the thaw at 4.5 s; the pause has
-			// 1.5 s. The thaw reached the agent, so it runs when the flush
-			// ends; the manifest still says a thaw is owed.
-			name: "6 s and a flush that outlasts the stop: a thaw is owed", deadline: 6 * time.Second,
-			guest:   &guestModel{locks: true, freezeTakes: never},
+			// Each connect takes 0.5 s, out of its op's budget. pre_snapshot
+			// answers at 0.5 s; the freeze has 2.25 s from then and is cut at
+			// 2.75 s; the thaw has 1.125 s and is cut at 3.875 s. The thaw
+			// reached the agent, so it runs when the flush ends; the manifest
+			// still says a thaw is owed.
+			name: "5 s, a guest slow to connect and a flush that outlasts the stop: a thaw is owed", deadline: 5 * time.Second,
+			guest:   &guestModel{locks: true, freezeTakes: never, dialTakes: 500 * time.Millisecond},
 			wantOps: []string{"pre_snapshot", "freeze_fs", "thaw_fs"},
 			want:    stopSyncCase{wantFlush: guestFlushFailed, wantThawOwed: true},
 		},
 		{
-			// A snapshot move's release step: the freeze is cut at 15 s and
-			// the thaw at 22.5 s; the pause has 7.5 s.
-			name: "30 s and a flush that outlasts the stop: a thaw is owed", deadline: 30 * time.Second,
-			guest:   &guestModel{locks: true, freezeTakes: never},
+			// The freeze is cut at 2.5 s; the thaw has 1.25 s, and the agent
+			// answers it with an error when the flush ends, at 3 s: the
+			// freeze landed and nothing lifted it.
+			name: "5 s and a thaw the agent refuses: a thaw is owed", deadline: 5 * time.Second,
+			guest:   &guestModel{locks: true, freezeTakes: 3 * time.Second, thawRefusal: "thaw root filesystem: device or resource busy"},
+			wantOps: []string{"pre_snapshot", "freeze_fs", "thaw_fs"}, wantFrozen: true,
+			want: stopSyncCase{wantFlush: guestFlushFailed, wantThawOwed: true},
+		},
+		{
+			// The freeze's error comes at once; the thaw after it has its own
+			// cap, 10 s, with no deadline.
+			name: "no deadline: a freeze the agent fails is thawed", freeze: "freeze root filesystem: device or resource busy",
+			guest:   &guestModel{locks: true},
 			wantOps: []string{"pre_snapshot", "freeze_fs", "thaw_fs"},
-			want:    stopSyncCase{wantFlush: guestFlushFailed, wantThawOwed: true},
+			want:    stopSyncCase{wantFlush: guestFlushFailed},
 		},
 		{
 			// The freeze is cut at 1.5 s, and 0.75 s is left for the thaw:
@@ -646,8 +739,7 @@ func TestStopKeepsTimeForThePause(t *testing.T) {
 			id := "sb-budget-" + strings.NewReplacer(" ", "-", ":", "", ".", "", ";", "", ",", "").Replace(tc.name)
 			f, ip, exec, logs := guestSyncFixture(t, id, tc.freeze)
 			if tc.guest != nil {
-				tc.guest.inner = f.vsock
-				f.driver.vsockDial = tc.guest
+				tc.guest.attach(f)
 			}
 			exec.answer = tc.answer
 			before := len(vsockOps(t, f.vsock))
@@ -658,10 +750,27 @@ func TestStopKeepsTimeForThePause(t *testing.T) {
 				defer cancel()
 			}
 
+			began := time.Now()
 			if err := f.driver.Stop(ctx, id); err != nil {
 				t.Fatalf("Stop: %v\n%s\n%s", err, tc.guest.traced(), logs.String())
 			}
+			if took := time.Since(began); tc.within > 0 && took > tc.within {
+				t.Fatalf("the stop took %v, want at most %v\n%s", took, tc.within, tc.guest.traced())
+			}
 			checkStopSync(t, f, id, ip, exec, logs, tc.want)
+			if tc.guest != nil {
+				stopBy, hasDeadline := ctx.Deadline()
+				for _, w := range tc.guest.waited() {
+					limit := caps[w.op]
+					if hasDeadline {
+						limit = min(limit, stopBy.Sub(w.start)/2)
+					}
+					if got := w.deadline.Sub(w.start); got > limit+slack {
+						t.Fatalf("%s had %v from the start of its connect, want at most %v: its cap, or half of what was left\n%s",
+							w.op, got, limit, tc.guest.traced())
+					}
+				}
+			}
 			if tc.wantOps != nil {
 				if ops := vsockOps(t, f.vsock)[before:]; !slices.Equal(ops, tc.wantOps) {
 					t.Fatalf("ops = %v, want %v", ops, tc.wantOps)
@@ -676,21 +785,29 @@ func TestStopKeepsTimeForThePause(t *testing.T) {
 
 // A stop that ends owing a thaw saved a guest whose freeze lands after the
 // stop gave up on it. Start lifts it: the agent's post_resume thaws once
-// the freeze has landed, and Start sends thaw_fs for thaw_owed, as it does
-// after a freeze that landed, in case post_resume was lost.
+// the freeze has landed, and Start sends one thaw_fs for thaw_owed, in case
+// post_resume was lost. That thaw waits for the flush the stop cut, which
+// runs again in the restored memory, so it has Start's time and the
+// post_resume bound, no more: a Start with 5 s (a serverless wake has 15)
+// ends in time while a 15 s flush still runs, and the thaw that reached
+// the agent lifts the freeze when the flush ends.
 func TestStartLiftsAFreezeTheStopOwes(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
+		flush          time.Duration
 		losePostResume bool
+		startWithin    time.Duration // 0: Start's context has no deadline
 	}{
-		{"post_resume reaches the agent", false},
-		{"post_resume is lost", true},
+		{"post_resume reaches the agent", 2 * time.Second, false, 0},
+		{"post_resume is lost", 2 * time.Second, true, 0},
+		{"a 5 s Start while a 15 s flush still runs", 15 * time.Second, true, 5 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			id := "sb-owed-" + strings.ReplaceAll(tc.name, " ", "-")
-			f, ip, _, _ := guestSyncFixture(t, id, "")
-			guest := &guestModel{inner: f.vsock, locks: true, freezeTakes: 2 * time.Second}
-			f.driver.vsockDial = guest
+			id := "sb-owed-" + strings.NewReplacer(" ", "-", ".", "").Replace(tc.name)
+			f, ip, _, logs := guestSyncFixture(t, id, "")
+			// The freeze is cut at 1.5 s, with no time left to thaw.
+			guest := &guestModel{locks: true, freezeTakes: tc.flush}
+			guest.attach(f)
 			ctx := runtime.WithGuestAgent(context.Background(), runtime.GuestAgent{Address: ip, Token: syncTokenCanary})
 			ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
@@ -705,11 +822,33 @@ func TestStartLiftsAFreezeTheStopOwes(t *testing.T) {
 				t.Fatalf("thaw_owed=%v, frozen=%v after a stop with no time to thaw; want both", manifest.ThawOwed, guest.stillFrozen())
 			}
 			guest.setLosePostResume(tc.losePostResume)
-			if _, err := f.driver.StartWithIdentity(context.Background(), id, id, "tok"); err != nil {
-				t.Fatalf("Start: %v", err)
+			startCtx := context.Background()
+			if tc.startWithin > 0 {
+				var cancelStart context.CancelFunc
+				startCtx, cancelStart = context.WithTimeout(startCtx, tc.startWithin)
+				defer cancelStart()
 			}
+			began := time.Now()
+			if _, err := f.driver.StartWithIdentity(startCtx, id, id, "tok"); err != nil {
+				t.Fatalf("Start after %v: %v\n%s", time.Since(began), err, guest.traced())
+			}
+			ended := time.Now()
 			if guest.stillFrozen() {
 				t.Fatalf("the guest is still frozen after Start; ops %v", vsockOps(t, f.vsock))
+			}
+			if tc.startWithin == 0 {
+				return
+			}
+			// Start did not wait for the flush, and the thaw it sent lifts
+			// the freeze once the flush ends.
+			if !ended.Before(guest.flushEnds()) {
+				t.Fatalf("Start ended at %v, after the flush it should not wait for (%v)", ended, guest.flushEnds())
+			}
+			if lifted := guest.thawedAt(); lifted.Before(guest.flushEnds()) {
+				t.Fatalf("the freeze was lifted at %v, before its flush ended (%v)", lifted, guest.flushEnds())
+			}
+			if !strings.Contains(logs.String(), "the thaw the stop owed did not finish in time") {
+				t.Fatalf("Start did not log the owed thaw's outcome:\n%s", logs.String())
 			}
 		})
 	}
