@@ -60,6 +60,27 @@ func (p k8sPod) agentEnv(name string) string {
 	return ""
 }
 
+// k8sPodRuntimeClasses is the AerolVM runtimes a pod-mode worker offers,
+// each to its RuntimeClass (SB_KUBEPOD_RUNTIME_CLASSES, "rt=class,...").
+func (p k8sPod) k8sPodRuntimeClasses() map[string]string {
+	out := map[string]string{}
+	for _, pair := range strings.Split(p.agentEnv("SB_KUBEPOD_RUNTIME_CLASSES"), ",") {
+		if rt, class, ok := strings.Cut(strings.TrimSpace(pair), "="); ok && rt != "" && class != "" {
+			out[rt] = class
+		}
+	}
+	return out
+}
+
+// k8sPodRuntimes is the runtimes a pod-mode worker offers.
+func (p k8sPod) k8sPodRuntimes() map[string]bool {
+	out := map[string]bool{}
+	for rt := range p.k8sPodRuntimeClasses() {
+		out[rt] = true
+	}
+	return out
+}
+
 // podMode reports a pod-mode worker: its sandboxd makes each sandbox a pod
 // of its own (SB_CONTAINER_ENGINE=kubepod), so it needs no right on its
 // machine.
@@ -96,10 +117,8 @@ func k8sPodModeOf(pods []k8sPod) *k8sPodModeInstall {
 		}
 		pm.workers = append(pm.workers, p)
 		namespaces[p.agentEnv("SB_KUBEPOD_NAMESPACE")] = true
-		for _, pair := range strings.Split(p.agentEnv("SB_KUBEPOD_RUNTIME_CLASSES"), ",") {
-			if rt, class, ok := strings.Cut(strings.TrimSpace(pair), "="); ok && rt != "" && class != "" {
-				runtimes[rt], classes[class] = true, true
-			}
+		for rt, class := range p.k8sPodRuntimeClasses() {
+			runtimes[rt], classes[class] = true, true
 		}
 	}
 	if len(pm.workers) == 0 {
