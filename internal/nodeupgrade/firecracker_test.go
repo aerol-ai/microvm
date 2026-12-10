@@ -649,6 +649,67 @@ func TestFirecrackerRollbackRestoresThem(t *testing.T) {
 	})
 }
 
+// A known limit, pinned down so a change to it is seen (plan §7, Release
+// B). A rollout's PrevFiles lack the firecracker/jailer pair when no node
+// of a CPU type reported it (a split node whose jailer sandboxd can't
+// read: InstalledFiles). The cluster rollback then puts back sandboxd,
+// toolboxd and the kernel pair, and leaves the new pair. No `sandboxd
+// upgrade node` command puts it back after that: the old pair is still in
+// the *.prev files, and the operator reinstalls it by hand.
+func TestNoUpgradeCommandPutsBackAPairAClusterRollbackLeft(t *testing.T) {
+	old, next := newFCSet("v1.15.1"), newFCSet("v1.18.0")
+	setup := func(t *testing.T) *rig {
+		t.Helper()
+		pinned(t, old, next)
+		r := newRig(t, newRelease("v0.6.11")).withFirecracker(&old)
+		if st, err := r.u.Run(context.Background(), r.withFC(r.from(newRelease("v0.6.12")), next)); err != nil || st.Result != ResultUpgraded {
+			t.Fatalf("upgrade: %+v, %v\n%s", st, err, r.out)
+		}
+		rb := r.withFC(r.from(newRelease("v0.6.11")), old, roleKernel, roleKernelConfig)
+		rb.Rollback = true
+		if st, err := r.u.Run(context.Background(), rb); err != nil || st.Result != ResultUpgraded {
+			t.Fatalf("cluster rollback: %+v, %v\n%s", st, err, r.out)
+		}
+		r.assertFC(map[string][]byte{roleFirecracker: next.firecracker, roleJailer: next.jailer, roleKernel: old.kernel, roleKernelConfig: old.config})
+		r.assertPrev(r.paths.Firecracker, old.firecracker)
+		r.assertPrev(r.paths.Jailer, old.jailer)
+		return r
+	}
+	t.Run("a --rollback with no files finds the cluster rollback and does nothing", func(t *testing.T) {
+		r := setup(t)
+		st, err := r.u.Run(context.Background(), Request{Version: "v0.6.11", Rollback: true})
+		if err != nil || st.Result != ResultNoop {
+			t.Fatalf("%+v, %v\n%s", st, err, r.out)
+		}
+		r.assertFC(map[string][]byte{roleFirecracker: next.firecracker, roleJailer: next.jailer})
+	})
+	t.Run("a --rollback that names only the pair is refused", func(t *testing.T) {
+		r := setup(t)
+		req := r.withFC(Request{Version: "v0.6.11", Rollback: true, From: filepath.Join(r.dir, "pair"), SHA256: map[string]string{}}, old, roleFirecracker, roleJailer)
+		if _, err := r.u.Run(context.Background(), req); err == nil || !strings.Contains(err.Error(), "names no sandboxd file") {
+			t.Fatalf("%v", err)
+		}
+		r.assertFC(map[string][]byte{roleFirecracker: next.firecracker, roleJailer: next.jailer})
+	})
+	// The node is back on a release that may not know the new pair's pin
+	// (Release A does not know Release B's), so the replace rule takes the
+	// pair for the operator's own and keeps it.
+	t.Run("a --rollback that names every file keeps a pair this build has no pin for", func(t *testing.T) {
+		r := setup(t)
+		pinned(t, old)
+		req := r.withFC(r.from(newRelease("v0.6.11")), old)
+		req.Rollback = true
+		st, err := r.u.Run(context.Background(), req)
+		if err != nil || st.Result != ResultNoop {
+			t.Fatalf("%+v, %v\n%s", st, err, r.out)
+		}
+		r.assertFC(map[string][]byte{roleFirecracker: next.firecracker, roleJailer: next.jailer})
+		if j := st.file(roleJailer); j == nil || j.Kept == "" {
+			t.Fatalf("jailer = %+v", j)
+		}
+	})
+}
+
 // The pins the upgrader treats as AerolVM's are install.sh's and
 // versions.env's, so a file one of them installed is never taken for the
 // operator's own, and a pin bump cannot miss this list.

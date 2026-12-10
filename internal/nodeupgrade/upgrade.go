@@ -188,7 +188,10 @@ func (u *Upgrader) Run(ctx context.Context, req Request) (*State, error) {
 	// A rollback of the last op puts back the files it replaced, which
 	// prevSet checked are the ones it installed, so only the part of the
 	// replace rule that needs no pin holds there: a path that is no plain
-	// file any more is kept. Anything else meets the whole rule.
+	// file any more (a link the operator made to the file the upgrade
+	// installed, which prevSet's check follows) is kept
+	// (TestRollbackKeepsALinkMadeAfterTheUpgrade). Anything else meets the
+	// whole rule.
 	u.applyReplaceRule(st, rolledBack == nil)
 	changed := false
 	for _, f := range st.Files {
@@ -531,7 +534,7 @@ func (u *Upgrader) stage(ctx context.Context, f *FileState, stageDir, version st
 	)
 	if f.source != "" {
 		from = f.source
-		r, err = os.Open(f.source)
+		r, err = openSource(f)
 	} else {
 		from = u.Paths.ReleaseURL + "/" + url.PathEscape(version) + "/" + url.PathEscape(f.Asset)
 		r, _, err = u.Host.Fetch(ctx, from)
@@ -560,6 +563,23 @@ func (u *Upgrader) stage(ctx context.Context, f *FileState, stageDir, version st
 	f.Size = n
 	u.logf("%s: staged and verified (%d bytes)", f.Asset, n)
 	return nil
+}
+
+// openSource opens a local file to stage. A rollback's *.prev is the
+// upgrader's own file, which prevSet hashed through a no-follow,
+// non-blocking open, so it is opened the same way here: a name put in its
+// place since then is refused, never read through or waited on while the
+// rollback holds the upgrade lock (hardening). A --from file is the
+// operator's, opened as before.
+func openSource(f *FileState) (io.ReadCloser, error) {
+	if f.source != f.Path+".prev" {
+		return os.Open(f.source)
+	}
+	pf, _, err := openPlainFile(f.source, true)
+	if err != nil {
+		return nil, err
+	}
+	return pf, nil
 }
 
 // stagedPath is where a file is staged. The root helper's three files are

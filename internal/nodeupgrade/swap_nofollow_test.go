@@ -3,6 +3,7 @@ package nodeupgrade
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -374,4 +375,203 @@ func TestInstalledFilesFirecracker(t *testing.T) {
 	if _, err := InstalledFiles(r.paths, false); err == nil {
 		t.Fatal("an unreadable toolboxd was left out")
 	}
+}
+
+// onLine passes the upgrader's log to w and runs do when a line holds
+// text: a test's way to act between two of Run's steps.
+type onLine struct {
+	w    io.Writer
+	text string
+	do   func()
+}
+
+func (o onLine) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), o.text) {
+		o.do()
+	}
+	return o.w.Write(p)
+}
+
+// upgradedRig is a node upgraded from the old Firecracker files to the new
+// ones, both known pins, so a rollback with no files has an op to undo.
+func upgradedRig(t *testing.T, old, next fcSet) *rig {
+	t.Helper()
+	pinned(t, old, next)
+	r := newRig(t, newRelease("v0.6.11")).withFirecracker(&old)
+	if st, err := r.u.Run(context.Background(), r.withFC(r.from(newRelease("v0.6.12")), next)); err != nil || st.Result != ResultUpgraded {
+		t.Fatalf("upgrade: %+v, %v\n%s", st, err, r.out)
+	}
+	return r
+}
+
+// A rollback with no files puts a file back from its *.prev only when that
+// is the plain file the upgrade kept. A link there is refused before
+// anything is staged or stopped, even one to a file with the very bytes
+// the upgrade replaced, and nothing is read or written through it
+// (hardening).
+func TestRollbackRefusesALinkAtPrev(t *testing.T) {
+	old, next := newFCSet("v1.15.1"), newFCSet("v1.18.0")
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"a link to the right bytes", old.kernel},
+		{"a link to another file", []byte("a file only root should write\n")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := upgradedRig(t, old, next)
+			target := filepath.Join(r.dir, "elsewhere")
+			writeMode(t, target, tc.data, 0o600)
+			prev := r.paths.Kernel + ".prev"
+			if err := os.Remove(prev); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, target, prev)
+			r.out.Reset()
+			st, err := r.u.Run(context.Background(), Request{Version: "v0.6.11", Rollback: true})
+			if !errors.Is(err, errPrevMismatch) || st.Result != ResultFailed {
+				t.Fatalf("%+v, %v\n%s", st, err, r.out)
+			}
+			if strings.Contains(r.out.String(), "rolling back op") {
+				t.Fatalf("the rollback went on past the check of .prev:\n%s", r.out)
+			}
+			r.assertFC(next.byRole())
+			if readFile(t, target) != string(tc.data) || modeOf(t, target) != 0o600 {
+				t.Fatalf("the link's target changed: %q %v", readFile(t, target), modeOf(t, target))
+			}
+		})
+	}
+}
+
+// A rollback reads each *.prev twice: prevSet hashes it, then staging
+// copies it. A name put at a .prev between the two is refused at staging
+// too: a FIFO there must not hold the rollback, which holds the upgrade
+// lock, and a link must not be read through, even to the right bytes. The
+// rollback fails before anything is stopped (hardening).
+func TestRollbackStagingRefusesANameSwappedAtPrev(t *testing.T) {
+	old, next := newFCSet("v1.15.1"), newFCSet("v1.18.0")
+	for _, tc := range []struct {
+		name string
+		put  func(r *rig, prev string) error
+	}{
+		{"a FIFO", func(_ *rig, prev string) error { return syscall.Mkfifo(prev, 0o644) }},
+		{"a link to the right bytes", func(r *rig, prev string) error {
+			target := filepath.Join(r.dir, "elsewhere")
+			if err := os.WriteFile(target, old.kernel, 0o600); err != nil {
+				return err
+			}
+			return os.Symlink(target, prev)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := upgradedRig(t, old, next)
+			prev := r.paths.Kernel + ".prev"
+			r.u.Out = onLine{w: r.out, text: "rolling back op", do: func() {
+				err := os.Remove(prev)
+				if err == nil {
+					err = tc.put(r, prev)
+				}
+				if err != nil {
+					t.Error(err)
+				}
+			}}
+			calls := len(r.host.callLog())
+			st, err := runWithin(t, r, Request{Version: "v0.6.11", Rollback: true}, 5*time.Second, prev)
+			if !errors.Is(err, errNotPlainFile) || st.Result != ResultFailed {
+				t.Fatalf("%+v, %v\n%s", st, err, r.out)
+			}
+			if strings.Contains(r.host.callLog()[calls:], "stop") {
+				t.Fatalf("the rollback stopped something:\n%s", r.host.callLog()[calls:])
+			}
+			r.assertFC(next.byRole())
+		})
+	}
+}
+
+// PutLocalCopy (a rollback's copy from a node's own disk) never reads a
+// *.prev through a link, nor a Firecracker file through one: neither is a
+// file the upgrader made, even when the link's target holds the very
+// bytes asked for (hardening). The same bytes in a plain file are taken.
+func TestPutLocalCopyNeverFollowsALink(t *testing.T) {
+	old := newFCSet("v1.15.1")
+	want := []byte("an earlier file\n")
+	for _, tc := range []struct {
+		name string
+		at   func(p Paths) string
+		link bool
+	}{
+		{"a link at sandboxd's .prev", func(p Paths) string { return p.Sandboxd + ".prev" }, true},
+		{"a link at the kernel's .prev", func(p Paths) string { return p.Kernel + ".prev" }, true},
+		{"a link at the jailer's path", func(p Paths) string { return p.Jailer }, true},
+		{"a link at the kernel's path", func(p Paths) string { return p.Kernel }, true},
+		{"a plain file at sandboxd's .prev", func(p Paths) string { return p.Sandboxd + ".prev" }, false},
+		{"a plain file at the kernel's path", func(p Paths) string { return p.Kernel }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, newRelease("v0.6.11")).withFirecracker(&old)
+			store := FileStore{Dir: filepath.Join(r.dir, "store")}
+			at := tc.at(r.paths)
+			if err := os.Remove(at); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if tc.link {
+				target := filepath.Join(r.dir, "elsewhere")
+				writeMode(t, target, want, 0o644)
+				symlink(t, target, at)
+			} else {
+				writeMode(t, at, want, 0o755)
+			}
+			got := PutLocalCopy(r.paths, store, sum(want))
+			if got == tc.link || store.Has(sum(want)) == tc.link {
+				t.Fatalf("PutLocalCopy = %v, stored %v", got, store.Has(sum(want)))
+			}
+		})
+	}
+}
+
+// An operator who turns a Firecracker path into a link after an upgrade
+// has made it their own. A rollback of that upgrade with no files keeps
+// the link and its pair, and puts the other files back (the replace
+// rule's no-pin part), when the link still leads to what the upgrade
+// installed. A link to other bytes means the upgrade's files are no longer
+// all in place, so that rollback is refused and changes nothing, as for
+// sandboxd; --sha256 then names the files to put back.
+func TestRollbackKeepsALinkMadeAfterTheUpgrade(t *testing.T) {
+	old, next := newFCSet("v1.15.1"), newFCSet("v1.18.0")
+	t.Run("a link to the kernel the upgrade installed", func(t *testing.T) {
+		r := upgradedRig(t, old, next)
+		moved := filepath.Join(r.dir, "own-kernel")
+		if err := os.Rename(r.paths.Kernel, moved); err != nil {
+			t.Fatal(err)
+		}
+		symlink(t, moved, r.paths.Kernel)
+		st, err := r.u.Run(context.Background(), Request{Version: "v0.6.11", Rollback: true})
+		if err != nil || st.Result != ResultUpgraded || !st.Rollback {
+			t.Fatalf("%+v, %v\n%s", st, err, r.out)
+		}
+		if m := modeOf(t, r.paths.Kernel); m&os.ModeSymlink == 0 || readFile(t, moved) != string(next.kernel) {
+			t.Fatalf("the kernel path is %v; its target holds %q", m, readFile(t, moved))
+		}
+		r.assertFC(map[string][]byte{roleFirecracker: old.firecracker, roleJailer: old.jailer, roleKernelConfig: next.config})
+		if k := st.file(roleKernel); k == nil || k.Kept == "" || k.Changed {
+			t.Fatalf("kernel = %+v", k)
+		}
+	})
+	t.Run("a link to other bytes", func(t *testing.T) {
+		r := upgradedRig(t, old, next)
+		own := filepath.Join(r.dir, "own-kernel")
+		writeMode(t, own, []byte("the operator's kernel\n"), 0o644)
+		if err := os.Remove(r.paths.Kernel); err != nil {
+			t.Fatal(err)
+		}
+		symlink(t, own, r.paths.Kernel)
+		st, err := r.u.Run(context.Background(), Request{Version: "v0.6.11", Rollback: true})
+		if err == nil || !strings.Contains(err.Error(), "no upgrade on this node kept") || st.Result != ResultFailed {
+			t.Fatalf("%+v, %v\n%s", st, err, r.out)
+		}
+		if m := modeOf(t, r.paths.Kernel); m&os.ModeSymlink == 0 {
+			t.Fatalf("the kernel path is %v", m)
+		}
+		r.assertFC(map[string][]byte{roleFirecracker: next.firecracker, roleJailer: next.jailer, roleKernelConfig: next.config})
+	})
 }
