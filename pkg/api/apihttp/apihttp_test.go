@@ -701,3 +701,13 @@ func TestDecodeAndBufferJSON(t *testing.T) {
 		}
 	})
 }
+
+// Bytes after the one JSON value that are not JSON at all are refused with
+// the decoder's own error, like a second value.
+func TestDecodeJSONRejectsTrailingGarbage(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"value":1} }`))
+	var dst map[string]int
+	if err := DecodeJSON(httptest.NewRecorder(), req, &dst); err == nil || strings.Contains(err.Error(), "exactly one JSON value") {
+		t.Fatalf("DecodeJSON = %v, want the decoder's syntax error", err)
+	}
+}
