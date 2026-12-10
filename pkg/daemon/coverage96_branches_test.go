@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -44,15 +45,25 @@ func (s *syncBuffer) String() string {
 }
 
 // runCapturingLogs is runWithAutoCancel with the daemon's log kept for
-// assertions.
-func runCapturingLogs(t *testing.T, delay time.Duration) (error, string) {
+// assertions. It stops Run once Run reports serving and has logged every
+// line in wants, and not before delay. It used to stop Run on the timer
+// alone: on a loaded runner the stop came mid-boot, Run reported that as a
+// clean exit (bootStopped), and the line was not written yet. Waiting for
+// serving is not enough by itself: Run logs the on-demand TLS step after
+// it starts serving.
+func runCapturingLogs(t *testing.T, delay time.Duration, wants ...string) (error, string) {
 	t.Helper()
 	var buf syncBuffer
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	stop := time.AfterFunc(delay, cancel)
-	t.Cleanup(func() { stop.Stop() })
-	err := Run(ctx, slog.New(slog.NewTextHandler(&buf, nil)), nil)
+	logged := func() error {
+		logs := buf.String()
+		for _, want := range wants {
+			if !strings.Contains(logs, want) {
+				return fmt.Errorf("log lacks %q", want)
+			}
+		}
+		return nil
+	}
+	_, err := runUntilServingLogged(t, delay, slog.New(slog.NewTextHandler(&buf, nil)), nil, logged)
 	return err, buf.String()
 }
 
@@ -102,13 +113,14 @@ func TestCov96RunDockerUnreachableIsNonFatal(t *testing.T) {
 	t.Setenv("SB_AUTO_RECONCILE", "true")
 	t.Setenv("SB_INGRESS_PROXY_ROUTING", "true")
 
-	err, logs := runCapturingLogs(t, 600*time.Millisecond)
+	// Reconcile itself no longer fails without Docker; it says it left the
+	// Docker-owned sandboxes for the next pass.
+	wants := []string{"ready socket sweep failed", "docker listing failed"}
+	err, logs := runCapturingLogs(t, 600*time.Millisecond, wants...)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	// Reconcile itself no longer fails without Docker; it says it left the
-	// Docker-owned sandboxes for the next pass.
-	for _, want := range []string{"ready socket sweep failed", "docker listing failed"} {
+	for _, want := range wants {
 		if !strings.Contains(logs, want) {
 			t.Errorf("log lacks %q", want)
 		}
@@ -125,7 +137,7 @@ func TestCov96RunIngressOnlyProxyRoutingSkipsOnDemandTLS(t *testing.T) {
 	t.Setenv("SB_DOMAIN", "example.test")
 	t.Setenv("SB_INGRESS_PROXY_ROUTING", "true")
 
-	err, logs := runCapturingLogs(t, 800*time.Millisecond)
+	err, logs := runCapturingLogs(t, 800*time.Millisecond, "caddy on-demand TLS policy skipped")
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -156,7 +168,7 @@ func TestCov96RunCustomDomainsInstallsOnDemandTLS(t *testing.T) {
 	t.Setenv("SB_ENABLE_CUSTOM_DOMAINS", "true")
 	t.Setenv("SB_DOMAIN", "example.test")
 
-	err, logs := runCapturingLogs(t, 800*time.Millisecond)
+	err, logs := runCapturingLogs(t, 800*time.Millisecond, "caddy on-demand TLS policy installed")
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -199,11 +211,12 @@ func TestCov96RunClusterWorkerDefersLeaderWork(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err, logs := runCapturingLogs(t, 800*time.Millisecond)
+	wants := []string{"ownership", "secret re-fanout at boot"}
+	err, logs := runCapturingLogs(t, 800*time.Millisecond, wants...)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	for _, want := range []string{"ownership", "secret re-fanout at boot"} {
+	for _, want := range wants {
 		if !strings.Contains(logs, want) {
 			t.Errorf("log lacks %q; logs:\n%s", want, logs)
 		}
