@@ -325,21 +325,20 @@ func bundleWithFormat(t *testing.T, id, format string) ([]byte, int) {
 	}
 	rewriteManifest(t, a.driver, id, func(m *sandboxSnapshotManifest) { m.SnapshotFormat = firecracker.SnapshotFormat(format) })
 	if format == "" {
-		// As a peer from before this check would send it.
+		// As a peer from before this check would send it, but only its
+		// manifest: the import must refuse on that, and the caller's
+		// tripwire fails the test if it reads on. Sending the disks too
+		// meant reading each one whole, sparse overlay included, into
+		// memory (8 GiB under -race).
 		_, _, _, _, _, path := a.driver.sandboxSnapshotPaths(id)
-		raw, _ := os.ReadFile(path)
-		var m sandboxSnapshotManifest
-		_ = json.Unmarshal(raw, &m)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
 		var buf bytes.Buffer
 		tw := tar.NewWriter(&buf)
-		for _, name := range append([]string{sandboxSnapshotManifestName}, sandboxMoveFiles(&m)...) {
-			body, err := os.ReadFile(a.driver.sandboxSnapshotDir(id) + "/" + name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: int64(len(body)), Typeflag: tar.TypeReg})
-			_, _ = tw.Write(body)
-		}
+		_ = tw.WriteHeader(&tar.Header{Name: sandboxSnapshotManifestName, Mode: 0o600, Size: int64(len(raw)), Typeflag: tar.TypeReg})
+		_, _ = tw.Write(raw)
 		_ = tw.Close()
 		return buf.Bytes(), firstEntryLen(t, a.driver, id)
 	}
