@@ -16,14 +16,8 @@ import (
 // test's line does not hold back the next test's.
 func resetRefusalLogs(t *testing.T) {
 	t.Helper()
-	lookupFailedLog.Reset()
-	ownerAddressLog.Reset()
-	snapshotNodeLog.Reset()
-	t.Cleanup(func() {
-		lookupFailedLog.Reset()
-		ownerAddressLog.Reset()
-		snapshotNodeLog.Reset()
-	})
+	ResetLogLimits()
+	t.Cleanup(ResetLogLimits)
 }
 
 // The owner-routing refusals answer tenants through the real wrapper, so

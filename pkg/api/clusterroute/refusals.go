@@ -44,3 +44,12 @@ func WriteOwnerAddressUnknown(w http.ResponseWriter, write ErrorWriter, logger *
 	ownerAddressLog.Warn(logger, "cluster: the sandbox's owner node has no address yet", "key", key, "node", nodeID)
 	write(w, http.StatusServiceUnavailable, OwnerAddressUnknownMessage)
 }
+
+// ResetLogLimits lets the next refusal line of each kind through at once.
+// Tests in the packages that wrap routes (v1 and the facades) call it, so
+// one test's line does not hold back the next test's.
+func ResetLogLimits() {
+	lookupFailedLog.Reset()
+	ownerAddressLog.Reset()
+	snapshotNodeLog.Reset()
+}
