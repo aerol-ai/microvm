@@ -63,6 +63,34 @@ func TestResidentRefusesWhatMincoreHides(t *testing.T) {
 	}
 }
 
+// CAP_FOWNER alone is enough for mincore to tell the truth to a caller that
+// neither owns nor may write the file: capFownerIn reads bit 3 of the
+// effective set (CapEff), and only that bit, from a /proc/<pid>/status.
+func TestCapFownerIn(t *testing.T) {
+	for _, tc := range []struct {
+		name, prm, eff string
+		want           bool
+	}{
+		{"CAP_FOWNER only", "0000000000000008", "0000000000000008", true},
+		{"every capability (root)", "000001ffffffffff", "000001ffffffffff", true},
+		{"none", "0000000000000000", "0000000000000000", false},
+		{"every capability but CAP_FOWNER", "000001fffffffff7", "000001fffffffff7", false},
+		{"CAP_FSETID (bit 4) only", "0000000000000010", "0000000000000010", false},
+		{"CAP_DAC_OVERRIDE (bit 1) only", "0000000000000002", "0000000000000002", false},
+		{"permitted but not effective", "0000000000000008", "0000000000000000", false},
+		{"a CapEff that does not parse", "0000000000000008", "zz", false},
+	} {
+		status := "Name:\twalcore.test\nUid:\t65534\t65534\t65534\t65534\nCapInh:\t0000000000000000\nCapPrm:\t" + tc.prm +
+			"\nCapEff:\t" + tc.eff + "\nCapBnd:\t000001ffffffffff\n"
+		if got := capFownerIn(strings.NewReader(status)); got != tc.want {
+			t.Errorf("%s (CapEff %s): %v, want %v", tc.name, tc.eff, got, tc.want)
+		}
+	}
+	if capFownerIn(strings.NewReader("Name:\twalcore.test\nCapPrm:\t0000000000000008\n")) {
+		t.Error("a status with no CapEff line: CAP_FOWNER, want none")
+	}
+}
+
 // asNobody is the test run again as nobody, on root's files in dir.
 func asNobody(t *testing.T, dir string) {
 	if os.Geteuid() == 0 || hasCapFowner() {

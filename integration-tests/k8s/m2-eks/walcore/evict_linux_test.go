@@ -27,18 +27,34 @@ func dropPages(t *testing.T, p string, off, n int64) {
 	}
 }
 
+// skipOnTmpfs skips the test where DONTNEED cannot drop a page: tmpfs,
+// whose pages are the file itself (statfs magic 0x01021994). On any other
+// file system a file that still counts as all cached after DONTNEED is a
+// false count, what walcore must never print, so the test fails there.
+func skipOnTmpfs(t *testing.T, p string) {
+	t.Helper()
+	const tmpfsMagic = 0x01021994
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(p, &st); err != nil {
+		t.Fatal(err)
+	}
+	if int64(st.Type) == tmpfsMagic {
+		t.Skipf("%s is on tmpfs, which keeps every page after DONTNEED", p)
+	}
+}
+
 // The case walcore is for: pages dropped from the cache count as not
-// resident, and a read brings them back. A file system that keeps every
-// page (tmpfs) cannot show it, so the test skips there.
+// resident, and a read brings them back. Skipped only on tmpfs.
 func TestResidentSeesDroppedPages(t *testing.T) {
 	p := writeFile(t, 64*os.Getpagesize())
+	skipOnTmpfs(t, p)
 	dropPages(t, p, 0, 0)
 	res, size, err := resident(p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res == size {
-		t.Skipf("the file system kept every page after DONTNEED (tmpfs?): %d of %d", res, size)
+		t.Fatalf("after DONTNEED all %d bytes still count as cached: a false count", size)
 	}
 	if _, err := os.ReadFile(p); err != nil {
 		t.Fatal(err)
@@ -56,7 +72,7 @@ func TestResidentSeesDroppedPages(t *testing.T) {
 // in, such as 16 KiB, miscounts on 4 KiB Linux): half the pages dropped is
 // half the file, and a last page the file fills only in part counts its
 // own bytes, not a whole page. Up to three tries, as a busy machine can
-// drop a page of the kept half too.
+// drop a page of the kept half too. Skipped only on tmpfs.
 func TestResidentCountsExactly(t *testing.T) {
 	page := int64(os.Getpagesize())
 	for _, tc := range []struct {
@@ -69,6 +85,7 @@ func TestResidentCountsExactly(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := writeFile(t, int(tc.size))
+			skipOnTmpfs(t, p)
 			var res int64
 			for try := 1; try <= 3; try++ {
 				// All of it back in the cache, then the range out.
@@ -79,9 +96,6 @@ func TestResidentCountsExactly(t *testing.T) {
 				var err error
 				if res, _, err = resident(p); err != nil {
 					t.Fatal(err)
-				}
-				if res == tc.size {
-					t.Skipf("the file system kept every page after DONTNEED (tmpfs?): %d of %d", res, tc.size)
 				}
 				if res == tc.want {
 					return

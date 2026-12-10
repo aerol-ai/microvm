@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -36,7 +37,7 @@ func mincoreTellsTheTruth(path string, fi os.FileInfo) error {
 		os.Geteuid(), st.Uid)
 }
 
-// hasCapFowner says whether CAP_FOWNER (3) is in this process's effective
+// hasCapFowner says whether CAP_FOWNER is in this process's effective
 // set, from /proc/self/status. If that cannot be read, no.
 func hasCapFowner() bool {
 	f, err := os.Open("/proc/self/status")
@@ -44,11 +45,19 @@ func hasCapFowner() bool {
 		return false
 	}
 	defer f.Close()
-	s := bufio.NewScanner(f)
+	return capFownerIn(f)
+}
+
+// capFownerIn reads a /proc/<pid>/status and says whether its CapEff line
+// (the effective set, in hex) has CAP_FOWNER, bit 3. No such line, or one
+// that does not parse: no.
+func capFownerIn(status io.Reader) bool {
+	const capFowner = 3
+	s := bufio.NewScanner(status)
 	for s.Scan() {
 		if v, ok := strings.CutPrefix(s.Text(), "CapEff:"); ok {
 			caps, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
-			return err == nil && caps&(1<<3) != 0
+			return err == nil && caps&(1<<capFowner) != 0
 		}
 	}
 	return false
