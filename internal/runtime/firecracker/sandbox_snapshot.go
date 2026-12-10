@@ -319,17 +319,11 @@ func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, han
 	return d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(tmpDir string) (sandboxSnapshotManifest, []string, error) {
 		tmpMem := filepath.Join(tmpDir, sandboxSnapshotMemoryFileName)
 		tmpState := filepath.Join(tmpDir, sandboxSnapshotStateFileName)
-		if err := d.createSnapshotArtifacts(ctx, client, handle.RunDir(), tmpMem, tmpState); err != nil {
+		sums, err := d.createSnapshotArtifacts(ctx, client, handle.RunDir(), tmpMem, tmpState)
+		if err != nil {
 			return sandboxSnapshotManifest{}, nil, fmt.Errorf("firecracker runtime: stop %s: %w", sandboxID, err)
 		}
-		memDigest, _, err := hashFile(tmpMem)
-		if err != nil {
-			return sandboxSnapshotManifest{}, nil, fmt.Errorf("firecracker runtime: stop %s: hash memory: %w", sandboxID, err)
-		}
-		stateDigest, _, err := hashFile(tmpState)
-		if err != nil {
-			return sandboxSnapshotManifest{}, nil, fmt.Errorf("firecracker runtime: stop %s: hash state: %w", sandboxID, err)
-		}
+		memDigest, stateDigest := sums.mem.digest, sums.state.digest
 		return sandboxSnapshotManifest{
 			Version:          1,
 			SandboxID:        sandboxID,
@@ -780,6 +774,12 @@ var copyFileOpenDst = func(path string, perm os.FileMode) (copyFileDest, error) 
 // caller copies a VM file that is mostly zeros: a 10 GiB rootfs or overlay
 // holding a few hundred MiB, or a memory snapshot of mostly untouched RAM.
 func copyFile(src, dst string) error {
+	return copyFileSum(src, dst, nil)
+}
+
+// copyFileSum is copyFile that also gives sum, when it is not nil, the
+// bytes of the copy (copySparseSum).
+func copyFileSum(src, dst string, sum io.Writer) error {
 	info, err := os.Stat(src)
 	if err != nil {
 		return fmt.Errorf("stat %s: %w", src, err)
@@ -796,7 +796,7 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return fmt.Errorf("create %s: %w", dst, err)
 	}
-	if err := copySparse(out, in, dataRanges(in, info.Size()), info.Size()); err != nil {
+	if err := copySparseSum(out, in, dataRanges(in, info.Size()), info.Size(), sum); err != nil {
 		_ = out.Close()
 		_ = os.Remove(dst)
 		return fmt.Errorf("copy %s to %s: %w", src, dst, err)

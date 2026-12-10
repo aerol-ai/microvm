@@ -3,6 +3,7 @@ package firecracker
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -348,4 +349,245 @@ func TestDataRangesStopAtTheGivenSize(t *testing.T) {
 			}
 		}
 	}
+}
+
+// countingReaderAt counts the bytes read through it.
+type countingReaderAt struct {
+	r io.ReaderAt
+	n int64
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.r.ReadAt(p, off)
+	c.n += int64(n)
+	return n, err
+}
+
+// memDest is a copyFileDest held in memory.
+type memDest struct{ b []byte }
+
+func (m *memDest) WriteAt(p []byte, off int64) (int, error) {
+	if end := off + int64(len(p)); end > int64(len(m.b)) {
+		m.b = append(m.b, make([]byte, end-int64(len(m.b)))...)
+	}
+	return copy(m.b[off:], p), nil
+}
+
+func (m *memDest) Truncate(size int64) error {
+	if size > int64(len(m.b)) {
+		m.b = append(m.b, make([]byte, size-int64(len(m.b)))...)
+	}
+	m.b = m.b[:size]
+	return nil
+}
+func (m *memDest) Sync() error  { return nil }
+func (m *memDest) Close() error { return nil }
+
+// sparseRun is bytes a file holds at off. Everything outside a file's runs
+// is a hole.
+type sparseRun struct {
+	off  int64
+	data []byte
+}
+
+// pattern is n bytes of data with no zero byte in them.
+func pattern(n int, seed byte) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = 1 + (seed+byte(i%251))%250
+	}
+	return b
+}
+
+// sparseHashCases are the shapes a snapshot file can take: Firecracker's
+// memory file is guest RAM, mostly pages never touched, at a page-multiple
+// size; its state file is a few KiB of data of any length.
+var sparseHashCases = []struct {
+	name string
+	size int64
+	runs []sparseRun
+}{
+	{"dense", 3*sparseBufSize + 100, []sparseRun{{0, pattern(3*sparseBufSize+100, 1)}}},
+	{"leading hole", 4 << 20, []sparseRun{{3 << 20, pattern(1<<20, 2)}}},
+	{"trailing hole", 4 << 20, []sparseRun{{0, pattern(64<<10, 3)}}},
+	{"all hole", 4 << 20, nil},
+	{"zero blocks inside data", 4 << 20, []sparseRun{{1 << 20, bytes.Join([][]byte{
+		pattern(sparseBlockSize, 4), make([]byte, 3*sparseBlockSize), pattern(sparseBufSize+sparseBlockSize, 5),
+	}, nil)}}},
+	{"size not a multiple of 4 KiB", 2<<20 + 1234, []sparseRun{{sparseBlockSize, pattern(100, 6)}, {2<<20 + 1000, pattern(234, 7)}}},
+	{"empty", 0, nil},
+	{"runs across read buffers", 8 << 20, []sparseRun{
+		{0, pattern(sparseBlockSize, 8)}, {sparseBufSize - 10, pattern(sparseBufSize+20, 9)}, {6 << 20, pattern(3*sparseBlockSize, 10)},
+	}},
+}
+
+// sparseContent is a case's bytes, as a plain read gives them, and its runs
+// as the byte ranges a filesystem would list.
+func sparseContent(size int64, runs []sparseRun) ([]byte, []byteRange) {
+	b := make([]byte, size)
+	var ranges []byteRange
+	for _, r := range runs {
+		copy(b[r.off:], r.data)
+		ranges = append(ranges, byteRange{r.off, r.off + int64(len(r.data))})
+	}
+	return b, ranges
+}
+
+// The regression: the stop and start hashes read a snapshot's memory file
+// whole, holes too. Each hole read adds a page of zeros to sandboxd's
+// memory cgroup: a 512 MiB guest's stop charged 512 MiB and evicted
+// sandboxd's SQLite WAL. The hash must read only the data and still give
+// the digest of a plain read, which every manifest and template row holds.
+func TestReadSparseHashesWhatAPlainReadGives(t *testing.T) {
+	for _, tc := range sparseHashCases {
+		t.Run(tc.name, func(t *testing.T) {
+			content, ranges := sparseContent(tc.size, tc.runs)
+			want := sha256.Sum256(content)
+			var dataBytes int64
+			for _, r := range ranges {
+				dataBytes += r.end - r.start
+			}
+
+			t.Run("hash only", func(t *testing.T) {
+				src := &countingReaderAt{r: bytes.NewReader(content)}
+				h := sha256.New()
+				if err := readSparse(src, ranges, tc.size, h, nil); err != nil {
+					t.Fatalf("readSparse: %v", err)
+				}
+				if got := h.Sum(nil); !bytes.Equal(got, want[:]) {
+					t.Fatalf("digest %x, want the plain read's %x", got, want)
+				}
+				if src.n != dataBytes {
+					t.Fatalf("read %d bytes, want only the %d data bytes", src.n, dataBytes)
+				}
+			})
+			t.Run("hash while copying", func(t *testing.T) {
+				src := &countingReaderAt{r: bytes.NewReader(content)}
+				dst := &memDest{}
+				h := sha256.New()
+				if err := copySparseSum(dst, src, ranges, tc.size, h); err != nil {
+					t.Fatalf("copySparseSum: %v", err)
+				}
+				if got := h.Sum(nil); !bytes.Equal(got, want[:]) {
+					t.Fatalf("digest %x, want the plain read's %x", got, want)
+				}
+				if !bytes.Equal(dst.b, content) {
+					t.Fatal("the copy's bytes differ from the source's")
+				}
+				if src.n != dataBytes {
+					t.Fatalf("read %d bytes, want only the %d data bytes", src.n, dataBytes)
+				}
+			})
+		})
+	}
+}
+
+// writeSparseFile makes path size bytes long with only runs written.
+func writeSparseFile(t *testing.T, path string, size int64, runs []sparseRun) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range runs {
+		if _, err := f.WriteAt(r.data, r.off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The same on real files: hashFile and copyFileHashed give the digest and
+// size io.Copy does, and the copy holds the same bytes. Where the
+// filesystem keeps holes (Linux, where Firecracker runs), the hash reads
+// no more than the blocks that were written.
+func TestHashFileMatchesAPlainRead(t *testing.T) {
+	for _, tc := range sparseHashCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src, dst := filepath.Join(dir, "snapshot.memory"), filepath.Join(dir, "copy")
+			writeSparseFile(t, src, tc.size, tc.runs)
+			want := fileDigest(t, src)
+			wantHex := hex.EncodeToString(want[:])
+
+			got, n, err := hashFile(src)
+			if err != nil {
+				t.Fatalf("hashFile: %v", err)
+			}
+			if got != wantHex || n != tc.size {
+				t.Fatalf("hashFile = %s, %d; want %s, %d", got, n, wantHex, tc.size)
+			}
+			sum, err := copyFileHashed(src, dst)
+			if err != nil {
+				t.Fatalf("copyFileHashed: %v", err)
+			}
+			if sum.digest != wantHex || sum.size != tc.size {
+				t.Fatalf("copyFileHashed = %+v; want %s, %d", sum, wantHex, tc.size)
+			}
+			if fileDigest(t, dst) != want {
+				t.Fatal("the copy's bytes differ from the source's")
+			}
+
+			f, err := os.Open(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			counted := &countingReaderAt{r: f}
+			if err := readSparse(counted, dataRanges(f, tc.size), tc.size, sha256.New(), nil); err != nil {
+				t.Fatal(err)
+			}
+			// The written bytes, each run rounded out to whole blocks.
+			var written int64
+			for _, r := range tc.runs {
+				start := r.off - r.off%sparseBlockSize
+				end := min((r.off+int64(len(r.data))+sparseBlockSize-1)/sparseBlockSize*sparseBlockSize, tc.size)
+				written += end - start
+			}
+			if diskUseChecked && counted.n > written {
+				t.Fatalf("the hash read %d bytes of a %d-byte file with %d bytes of written blocks", counted.n, tc.size, written)
+			}
+		})
+	}
+}
+
+// failingWriter fails every write.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, io.ErrShortWrite }
+
+func TestReadSparseRefusesBadInput(t *testing.T) {
+	const size = 3 * sparseBlockSize
+	src := bytes.NewReader(pattern(size, 1))
+	for _, tc := range []struct {
+		name   string
+		ranges []byteRange
+		sum    io.Writer
+		want   string
+	}{
+		{"ranges out of order", []byteRange{{2 * sparseBlockSize, size}, {0, sparseBlockSize}}, nil, "out of order"},
+		{"overlapping ranges", []byteRange{{0, 2 * sparseBlockSize}, {sparseBlockSize, size}}, nil, "out of order"},
+		{"a range past the size", []byteRange{{0, size + 1}}, nil, "out of order or past"},
+		{"an inverted range", []byteRange{{sparseBlockSize, 0}}, nil, "out of order"},
+		{"a hash that fails on data", []byteRange{{0, size}}, failingWriter{}, "hash at 0"},
+		{"a hash that fails on zeros", []byteRange{{sparseBlockSize, size}}, failingWriter{}, "hash zeros"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := readSparse(src, tc.ranges, size, tc.sum, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	t.Run("a directory is not hashed", func(t *testing.T) {
+		if _, _, err := hashFile(t.TempDir()); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("err = %v", err)
+		}
+	})
 }

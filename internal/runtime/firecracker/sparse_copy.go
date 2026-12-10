@@ -2,6 +2,8 @@ package firecracker
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -65,8 +67,52 @@ func dataRanges(f *os.File, size int64) []byteRange {
 // bytes, but its zeros are holes, whether src kept them as holes or as
 // written blocks. dst must start empty.
 func copySparse(dst copyFileDest, src io.ReaderAt, ranges []byteRange, size int64) error {
+	return copySparseSum(dst, src, ranges, size, nil)
+}
+
+// copySparseSum is copySparse that also gives sum, when it is not nil, the
+// size bytes of the copy in order (readSparse). A snapshot's hash is made
+// in the same pass as its copy, so nothing reads the copy back to hash it.
+func copySparseSum(dst copyFileDest, src io.ReaderAt, ranges []byteRange, size int64, sum io.Writer) error {
+	err := readSparse(src, ranges, size, sum, func(chunk []byte, off int64) error {
+		return writeDataBlocks(dst, chunk, off)
+	})
+	if err != nil {
+		return err
+	}
+	// Sets the length a trailing hole would otherwise leave short.
+	if err := dst.Truncate(size); err != nil {
+		return fmt.Errorf("truncate to %d: %w", size, err)
+	}
+	return nil
+}
+
+// zeroRun is what readSparse gives sum for the bytes it does not read. It
+// is never written, so its pages stay the kernel's shared zero page.
+var zeroRun [64 << 10]byte
+
+// readSparse reads the ranges of src in order, sparseBufSize at a time,
+// and hands each chunk and its offset to fn when fn is not nil. When sum
+// is not nil, it gets the size bytes of src in order, just as a plain read
+// gives them: each chunk, and zeros for the bytes before, between and
+// after the ranges, which are never read.
+//
+// Why not read the holes: reading a hole through the page cache adds a
+// page of zeros, charged to the reader's memory cgroup. A VM's memory
+// snapshot is mostly holes, so hashing one with a plain read filled
+// sandboxd's cgroup with zero pages at each stop and start, and the
+// kernel evicted sandboxd's own files (its SQLite WAL) to make room.
+func readSparse(src io.ReaderAt, ranges []byteRange, size int64, sum io.Writer, fn func(chunk []byte, off int64) error) error {
 	buf := make([]byte, sparseBufSize)
+	done := int64(0) // the bytes of src sum has had
 	for _, r := range ranges {
+		// Ranges out of order would hash bytes twice or skip them.
+		if r.start < done || r.end < r.start || r.end > size {
+			return fmt.Errorf("range [%d, %d) is out of order or past %d", r.start, r.end, size)
+		}
+		if err := writeZeros(sum, r.start-done); err != nil {
+			return err
+		}
 		for off := r.start; off < r.end; {
 			chunk := buf[:min(int64(len(buf)), r.end-off)]
 			if n, err := src.ReadAt(chunk, off); n < len(chunk) {
@@ -75,17 +121,65 @@ func copySparse(dst copyFileDest, src io.ReaderAt, ranges []byteRange, size int6
 				}
 				return fmt.Errorf("read at %d: %w", off, err)
 			}
-			if err := writeDataBlocks(dst, chunk, off); err != nil {
-				return err
+			if sum != nil {
+				if _, err := sum.Write(chunk); err != nil {
+					return fmt.Errorf("hash at %d: %w", off, err)
+				}
+			}
+			if fn != nil {
+				if err := fn(chunk, off); err != nil {
+					return err
+				}
 			}
 			off += int64(len(chunk))
 		}
+		done = r.end
 	}
-	// Sets the length a trailing hole would otherwise leave short.
-	if err := dst.Truncate(size); err != nil {
-		return fmt.Errorf("truncate to %d: %w", size, err)
+	return writeZeros(sum, size-done)
+}
+
+// writeZeros gives sum n zero bytes, or nothing when sum is nil.
+func writeZeros(sum io.Writer, n int64) error {
+	if sum == nil {
+		return nil
+	}
+	for n > 0 {
+		k := min(n, int64(len(zeroRun)))
+		if _, err := sum.Write(zeroRun[:k]); err != nil {
+			return fmt.Errorf("hash zeros: %w", err)
+		}
+		n -= k
 	}
 	return nil
+}
+
+// fileSum is a file's hex sha256 and its size, as hashFile gives them.
+type fileSum struct {
+	digest string
+	size   int64
+}
+
+// countingWriter passes writes on to w and counts the bytes.
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// copyFileHashed is copyFile that also returns the copy's sha256 and size,
+// the same answer hashFile(dst) gives, made from the bytes it copies.
+func copyFileHashed(src, dst string) (fileSum, error) {
+	h := sha256.New()
+	counted := &countingWriter{w: h}
+	if err := copyFileSum(src, dst, counted); err != nil {
+		return fileSum{}, err
+	}
+	return fileSum{digest: hex.EncodeToString(h.Sum(nil)), size: counted.n}, nil
 }
 
 // writeDataBlocks writes chunk, which belongs at off, to dst: each run of
