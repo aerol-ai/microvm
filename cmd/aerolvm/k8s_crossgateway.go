@@ -209,14 +209,16 @@ func k8sPodWorker(ctx context.Context, env k8sEnv, ns, pod string) (string, erro
 
 // k8sCrossSecond makes the second probe sandbox, of runtime, on another
 // worker than home (the probe's own), and finds which worker took it. With
-// zone set it goes there, and a worker in another zone than home's is
-// another worker for sure. Without one, the cell places it: one that lands
-// on home is deleted and made again, up to k8sCrossSecondTries times in
-// all, so at most one waits at a time. It returns the sandbox (the caller
+// zone set it goes there first, and a worker in another zone than home's
+// is another worker for sure. Without one, the cell places it. One that
+// lands on home is deleted and made again, with no zone (the workers' zone
+// settings and where the cell put it disagree, so the zone is no help), up
+// to k8sCrossSecondTries times in all, so at most one waits at a time. It returns the sandbox (the caller
 // releases it) and its worker, or why there is none. A create the server
 // refuses (no room, a quota, a placement no worker meets) is a why, so the
 // rule says "not proven" with the server's words.
 func k8sCrossSecond(ctx context.Context, env k8sEnv, image, runtime, ns, home, zone string) (*k8sHeld, string, string) {
+	zoned := zone != ""
 	for try := 1; ; try++ {
 		h, err := env.hold(ctx, image, runtime, zone)
 		if err != nil {
@@ -231,14 +233,14 @@ func k8sCrossSecond(ctx context.Context, env k8sEnv, image, runtime, ns, home, z
 			return h, node, ""
 		}
 		h.release()
-		switch {
-		case zone != "":
-			// The workers' zone settings disagree with where the cell
-			// put it: trying again would land it the same way.
-			return nil, "", fmt.Sprintf("verify's second probe sandbox, placed in zone %s, landed on %s, the probe's own worker", zone, home)
-		case try == k8sCrossSecondTries:
-			return nil, "", fmt.Sprintf("verify's second probe sandbox landed on %s, the probe's own worker, %d time(s): all workers share one zone, so verify cannot place it on another", home, try)
+		if try == k8sCrossSecondTries {
+			why := "all workers share one zone, so verify cannot place it on another"
+			if zoned {
+				why = "the zone verify chose for it did not keep it off that worker"
+			}
+			return nil, "", fmt.Sprintf("verify's second probe sandbox landed on %s, the probe's own worker, %d time(s): %s", home, try, why)
 		}
+		zone = ""
 	}
 }
 
@@ -348,11 +350,13 @@ func k8sCrossWorkerGateways(ctx context.Context, env k8sEnv, o k8sVerifyOptions,
 	type worker struct {
 		node, addr, zone string
 		ports            []k8sGatewayPort
+		runtimes         map[string]bool // the runtimes it offers (SB_KUBEPOD_RUNTIME_CLASSES)
 	}
 	var workers []worker
 	for _, w := range pm.workers {
 		if node := w.Metadata.Labels[k8sNodeLabel]; node != "" && k8sIPv4(w.Status.PodIP) {
-			workers = append(workers, worker{node: node, addr: w.Status.PodIP, zone: strings.TrimSpace(w.agentEnv(k8sZoneEnv)), ports: w.k8sGatewayPorts()})
+			workers = append(workers, worker{node: node, addr: w.Status.PodIP, zone: strings.TrimSpace(w.agentEnv(k8sZoneEnv)), ports: w.k8sGatewayPorts(),
+				runtimes: w.k8sPodRuntimes()})
 		}
 	}
 	if len(workers) < 2 {
@@ -458,11 +462,13 @@ func k8sCrossWorkerGateways(ctx context.Context, env k8sEnv, o k8sVerifyOptions,
 			secondWhy = "verify could not tell which worker its probe sandbox runs on, so it made no second one: " + err.Error()
 		case len(busy) == 0 || busy[0] == probeNode:
 			// Another zone than the probe's is another worker for sure:
-			// the first such zone of a worker that could prove the wall.
+			// the first such zone of a worker that could prove the wall
+			// and offers the probe's runtime (else the create in that zone
+			// would be refused, or land on a worker that cannot prove it).
 			zone := ""
 			if i := slices.IndexFunc(workers, func(w worker) bool { return w.node == probeNode }); i >= 0 {
 				if j := slices.IndexFunc(workers, func(w worker) bool {
-					return w.node != probeNode && selectors[w.node] != nil && w.zone != "" && w.zone != workers[i].zone
+					return w.node != probeNode && selectors[w.node] != nil && w.zone != "" && w.zone != workers[i].zone && w.runtimes[runtime]
 				}); j >= 0 {
 					zone = workers[j].zone
 				}
