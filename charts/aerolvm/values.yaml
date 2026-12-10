@@ -398,6 +398,27 @@ worker:
   # sandboxd's database.
   stateVolume:
     emptyDir: {}
+  # database.walSizeLimit: the size, in bytes, the database's write-ahead
+  # log (WAL) is cut back to each time it has been copied into the
+  # database (SB_DB_WAL_SIZE_LIMIT). Empty (the default) never cuts it: the
+  # log keeps its largest size, about 4 MiB, and each write goes over an
+  # older part of it. 0 is the value to use: each write then goes to the
+  # end of a short log. Turn it on when KVM Firecracker VMs are paused and
+  # resumed. A pause or a resume copies large files, and that copy pushes
+  # the log out of the agent container's memory; a write over an older
+  # part of the log then reads it back from disk first. On an m8i.xlarge
+  # that added about 8 ms to each warm create for the next 20 or so
+  # creates. The cost of 0 falls on two writes about every 20 creates: the
+  # one that cuts the log, and the next copy into the database, which must
+  # also save where the log's new disk blocks are. In a test on XFS, on a
+  # Linux VM on a laptop (its times are not a real disk's), those
+  # took about 1.7 ms and 1.1 ms longer on average, the first 4.4 ms longer
+  # at the 95th percentile; over every create, under 0.1 ms. It reaches
+  # every worker pool (they share one pod template) and does no harm on
+  # gVisor or runc pools. Servers and gateways never get it: they pause
+  # no VMs.
+  database:
+    walSizeLimit: ~
 
   nodeSelector: {}
   tolerations: []

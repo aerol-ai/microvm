@@ -43,7 +43,7 @@ func TestAttachIsOneTransaction(t *testing.T) {
 			if got := be.Calls - before; got != 1 {
 				t.Fatalf("an unchanged re-attach wrote again (%d transactions)", got)
 			}
-			if err := g.Detach(tc.spec.ID, tc.spec.IP); err != nil {
+			if err := g.Detach(tc.spec.ID, tc.spec.IP, AddressHeld); err != nil {
 				t.Fatal(err)
 			}
 			if got := be.Calls - before; got != 2 {

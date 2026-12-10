@@ -3071,7 +3071,7 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 		case reported:
 			early.undo()
 		case destroyErr == nil:
-			s.detachSandboxEgress(rollback.Context(), partial, partial.ContainerIP)
+			s.detachSandboxEgress(rollback.Context(), partial, partial.ContainerIP, egress.AddressFreed)
 		}
 	}
 
@@ -3575,7 +3575,7 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		case reported:
 			early.undo()
 		case err == nil:
-			s.detachSandboxEgress(rollback.Context(), partial, state.ContainerIP)
+			s.detachSandboxEgress(rollback.Context(), partial, state.ContainerIP, egress.AddressFreed)
 		}
 	}
 	if gatewayMode {

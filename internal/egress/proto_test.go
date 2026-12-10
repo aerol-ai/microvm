@@ -97,11 +97,78 @@ func TestClientServerRoundTrip(t *testing.T) {
 	if be.Has(SetFQDNSrc, Elem{Src: ipA}) {
 		t.Fatal("empty sync must clear the sets")
 	}
-	if err := c.Detach(ctx, "sb", ipA); err != nil {
+	if err := c.Detach(ctx, "sb", ipA, AddressHeld); err != nil {
 		t.Fatal(err)
 	}
 	if changed < 4 {
 		t.Fatalf("Changed hook fired %d times", changed)
+	}
+}
+
+// oldDetachPayload is the detach request before AddressHeld.
+type oldDetachPayload struct {
+	ID string     `json:"id"`
+	IP netip.Addr `json:"ip"`
+}
+
+// TestDetachAddressHeldAcrossVersions: the held flag is one optional field,
+// so a rolling upgrade mixes versions safely. A sandboxd from before it
+// sends none, which this gateway reads as AddressFreed (no time kept for
+// the holder); a gateway from before it ignores the field; and a freed
+// Detach is the same bytes as the old request.
+func TestDetachAddressHeldAcrossVersions(t *testing.T) {
+	c, g, _, _ := startServer(t, ServerHooks{}, nil)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		detach func() error
+		kept   int
+	}{
+		{"this sandboxd, address held", func() error { return c.Detach(ctx, "sb", ipA, AddressHeld) }, 1},
+		{"this sandboxd, address freed", func() error { return c.Detach(ctx, "sb", ipA, AddressFreed) }, 0},
+		{"a sandboxd from before the field", func() error {
+			return c.call(ctx, opDetach, oldDetachPayload{ID: "sb", IP: ipA}, nil)
+		}, 0},
+		// The wire name is the contract between versions: a rename on both
+		// sides would pass the other cases and break a node whose sandboxd
+		// and gateway differ in version.
+		{"the field by its wire name", func() error {
+			return c.call(ctx, opDetach, json.RawMessage(`{"id":"sb","ip":"`+ipA.String()+`","address_held":true}`), nil)
+		}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g.mu.Lock()
+			g.past = map[netip.Addr][]tenure{}
+			g.mu.Unlock()
+			if err := c.Attach(ctx, allowSpec("sb", ipA, "pypi.org")); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.detach(); err != nil {
+				t.Fatal(err)
+			}
+			g.mu.RLock()
+			kept := len(g.past[ipA])
+			g.mu.RUnlock()
+			if kept != tc.kept {
+				t.Fatalf("%d tenures kept, want %d", kept, tc.kept)
+			}
+		})
+	}
+	held, err := json.Marshal(detachPayload{ID: "sb", IP: ipA, AddressHeld: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"id":"sb","ip":"` + ipA.String() + `","address_held":true}`; string(held) != want {
+		t.Fatalf("a held detach is %s, want %s", held, want)
+	}
+	var old oldDetachPayload
+	if err := json.Unmarshal(held, &old); err != nil || old.ID != "sb" || old.IP != ipA {
+		t.Fatalf("a gateway from before the field reads %s as %+v, %v", held, old, err)
+	}
+	freed, _ := json.Marshal(detachPayload{ID: "sb", IP: ipA})
+	before, _ := json.Marshal(oldDetachPayload{ID: "sb", IP: ipA})
+	if string(freed) != string(before) {
+		t.Fatalf("a freed detach is %s, want the old request %s", freed, before)
 	}
 }
 
@@ -349,7 +416,7 @@ func TestNoopFailsClosed(t *testing.T) {
 	if _, err := n.Learned(ctx, "x"); !errors.Is(err, ErrUnavailable) {
 		t.Fatal("Noop.Learned must fail")
 	}
-	if n.Detach(ctx, "x", ipA) != nil || n.SetBlocked(ctx, "x", BlockAll, true) != nil {
+	if n.Detach(ctx, "x", ipA, AddressFreed) != nil || n.SetBlocked(ctx, "x", BlockAll, true) != nil {
 		t.Fatal("Noop removals must succeed")
 	}
 }

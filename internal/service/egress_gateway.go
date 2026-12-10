@@ -837,10 +837,15 @@ func (s *Service) liftStartedGuest(rt runtime.Runtime, sb *models.Sandbox) error
 // life on a source. The gateway checks the IP still belongs to it (D5), so
 // a late call after IP reuse is safe. A failure is kept as an intent naming
 // the attach it undoes, retried every supervisor tick until it lands (PR
-// #622 review 4 finding 5).
-func (s *Service) detachSandboxEgress(ctx context.Context, sb *models.Sandbox, ip string) {
+// #622 review 4 finding 5). held is egress.AddressHeld only when the
+// sandbox surely still has ip as this runs (the runtime has not freed it):
+// the gateway then keeps the sandbox's time at ip, so the flows it made
+// there still go to it. Everywhere else it is egress.AddressFreed, and so
+// is the retry of a failed call: by then the address may be another
+// sandbox's.
+func (s *Service) detachSandboxEgress(ctx context.Context, sb *models.Sandbox, ip string, held bool) {
 	attached := s.attachSeq(sb.ID)
-	if err := s.detachEgress(ctx, sb, ip); err != nil {
+	if err := s.detachEgress(ctx, sb, ip, held); err != nil {
 		if addr, perr := netip.ParseAddr(ip); perr == nil {
 			s.egressDetachPending.add(sb.ID, detachIntent{ip: addr, after: attached})
 		}
@@ -937,7 +942,9 @@ func (s *Service) retryTerminalDetach(ctx context.Context, id string, in detachI
 	if s.attachSeq(id) > in.after {
 		return nil
 	}
-	if err := s.egressGateway().Detach(ctx, id, in.ip); err != nil && !errors.Is(err, egress.ErrNotAttached) {
+	// Freed: the address may have reached another sandbox since the
+	// detach failed.
+	if err := s.egressGateway().Detach(ctx, id, in.ip, egress.AddressFreed); err != nil && !errors.Is(err, egress.ErrNotAttached) {
 		return err
 	}
 	s.egressAttached.CompareAndDelete(id, in.after)
@@ -948,8 +955,9 @@ func (s *Service) retryTerminalDetach(ctx context.Context, id string, in detachI
 // running sandbox leaving gateway mode needs it acknowledged (review 3
 // finding 4); terminal cleanup (destroy, stop) goes through
 // detachSandboxEgress, which leaves a failure to the next full Sync. Without
-// a gateway on this node nothing can be attached.
-func (s *Service) detachEgress(ctx context.Context, sb *models.Sandbox, ip string) error {
+// a gateway on this node nothing can be attached. held is as for
+// detachSandboxEgress.
+func (s *Service) detachEgress(ctx context.Context, sb *models.Sandbox, ip string, held bool) error {
 	if !s.egressEnabled() || ip == "" {
 		return nil
 	}
@@ -962,7 +970,7 @@ func (s *Service) detachEgress(ctx context.Context, sb *models.Sandbox, ip strin
 	s.egressSyncMu.RLock()
 	defer s.egressSyncMu.RUnlock()
 	s.egressInflight.drop(sb.ID)
-	if err := s.egressGateway().Detach(ctx, sb.ID, addr); err != nil && !errors.Is(err, egress.ErrNotAttached) {
+	if err := s.egressGateway().Detach(ctx, sb.ID, addr, held); err != nil && !errors.Is(err, egress.ErrNotAttached) {
 		return err
 	}
 	return nil

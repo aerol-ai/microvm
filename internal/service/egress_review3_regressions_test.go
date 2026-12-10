@@ -61,7 +61,7 @@ func TestPersistedApplyHoldRetriesAfterRestart(t *testing.T) {
 
 type detachFailingGateway struct{ *fakeGateway }
 
-func (g *detachFailingGateway) Detach(context.Context, string, netip.Addr) error {
+func (g *detachFailingGateway) Detach(context.Context, string, netip.Addr, bool) error {
 	return errors.New("gateway detach transaction failed")
 }
 
@@ -230,11 +230,11 @@ func (g *flakyBlocksGateway) SetBlocked(ctx context.Context, id string, r egress
 	return g.fakeGateway.SetBlocked(ctx, id, r, on)
 }
 
-func (g *flakyBlocksGateway) Detach(ctx context.Context, id string, ip netip.Addr) error {
+func (g *flakyBlocksGateway) Detach(ctx context.Context, id string, ip netip.Addr, held bool) error {
 	if g.detachErr != nil {
 		return g.detachErr
 	}
-	return g.fakeGateway.Detach(ctx, id, ip)
+	return g.fakeGateway.Detach(ctx, id, ip, held)
 }
 
 // TestFailedBlockWriteStaysPendingAndFailsTheSync (review 3 finding 1): a

@@ -35,11 +35,11 @@ import (
 // top of k8s_sealedprobe.go): a worker that lies can keep the wall up for
 // this one guest anyway, so the record adds no trust the probe did not
 // need. A refusal with no record stays "not proven". The gateway meters
-// its reject records per source, and records a source, address and port
-// once in five minutes, so a probe whose address an earlier sandbox used
-// may find no record of a refusal that happened. The other way round, a
-// record may be the address's last holder's: k8sSealedRecordsOf says when,
-// and how far the window keeps that out.
+// its reject records per source, records a source, address and port once
+// in five minutes for each sandbox, and files a refusal it can't surely
+// place under no sandbox, so the probe may find no record of a refusal
+// that happened. The other way round, k8sSealedRecordsOf says why a record
+// in the probe's window is the probe sandbox's own.
 const (
 	// The record, as sandboxd writes it (internal/service
 	// emitEgressDecision): kind egress, result failure, reason
@@ -283,17 +283,27 @@ const k8sNoAttestation = "verify could not read the probe sandbox's newest verif
 // no such record, or with records the log lost at or after it, no gateway
 // record counts.
 //
-// A known gap, until a fix to the gateway lands: the window does not keep
-// out every record of the address's last holder. The gateway files a
-// refusal under the sandbox that holds the source address when it reads
-// its reject set (gatewayd readFlows), not when the refusal happened; and
-// it forgets what it has filed when it restarts. So a refusal the last
-// holder met can be filed under the probe sandbox, inside the window: when
-// the address changed hands just before a read, or when the gateway
-// restarted while the probe ran. The start one read and a margin after the
-// attestation record keeps out the first case for an address that changed
-// hands before the guest booted, as long as the gateway reads on time and
-// sandboxd writes the record at once. Nothing here keeps out the second.
+// The gateway files a refusal under the sandbox that held the source
+// address when the refusal happened, and only when its time at the
+// address surely holds it (egress Gateway.ReadFlows); a refusal it can't
+// place, such as one from just before a handover or from before a gateway
+// restart, goes to no one. One gap is left (TODOS.md): when an address is
+// freed before sandboxd detaches its sandbox from the gateway (a Docker
+// sandbox with no pause container, at a destroy, stop, die or OOM; a
+// detach that failed and waits for its retry), the next holder's refusals
+// can be filed under the sandbox that had it. That can't put another
+// sandbox's record in the probe's window, so it can't make a wrong PASS.
+// The probe sandbox is a Firecracker or Nitro guest: its driver keeps the
+// address until the guest is destroyed and detaches it (held) before
+// freeing it, so no one else has the address while the probe runs.
+// Nothing from before the probe sandbox's attach is filed under it, so
+// the last holder's refusals are not either; and the window starts only
+// k8sRejectWindowStart (3 s) after the attestation record. A worker
+// whose gateway predates this files a refusal under whoever holds the
+// address when it reads: there the start keeps out the last holder's
+// refusals for an address that changed hands before the guest booted, if
+// the gateway reads on time, but not those a gateway restart while the
+// probe ran files again.
 func k8sSealedRecordsOf(run k8sSealedRun, attribution string) k8sSealedRecords {
 	recs := k8sSealedRecords{read: run.Rejects.Read, why: run.Rejects.Why, attributionUnknown: attribution == ""}
 	switch {

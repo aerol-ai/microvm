@@ -221,7 +221,7 @@ func TestStoppedSandboxRecordingSurvivesRestart(t *testing.T) {
 	}
 	r.d.recorder("st").ObserveHost("pypi.org", 443)
 	r.d.saveNow()
-	if err := r.client.Detach(ctx, "st", ip); err != nil { // stop
+	if err := r.client.Detach(ctx, "st", ip, egress.AddressHeld); err != nil { // stop
 		t.Fatal(err)
 	}
 	r.d.saveNow()
