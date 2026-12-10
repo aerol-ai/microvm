@@ -241,7 +241,9 @@ instead when it can't be placed for sure:
 - the address passed to a new sandbox before the old one was detached, so
   the note could be either one's;
 - the gateway restarted, and the packet was sent before sandboxd synced it
-  again.
+  again;
+- the address was reused by more than 64 sandboxes within 2 minutes (the
+  gateway keeps only the newest 64).
 
 A short burst after a gateway restart is normal. A steady rate with no
 restarts points at sandboxes that reach a recycled address before the old

@@ -330,6 +330,36 @@ func TestReadFlowsForgetsOldTenures(t *testing.T) {
 	}
 }
 
+// TestReadFlowsKeepsTheNewestTenures: an address reused more than
+// maxPastTenures times within FlowSetTTL keeps only the newest holders; the
+// oldest one's elements go to no one rather than to another sandbox.
+func TestReadFlowsKeepsTheNewestTenures(t *testing.T) {
+	f := newFlowFixture(t)
+	for i := 0; i <= maxPastTenures; i++ {
+		id := fmt.Sprintf("sb-%d", i)
+		f.attach(id, ipA, "pypi.org")
+		f.clk.Add(100 * time.Millisecond)
+		f.refused(ipA, uint16(9000+i))
+		f.clk.Add(100 * time.Millisecond)
+		f.detach(id, ipA)
+	}
+	got := f.credits(SetRejectedFlows)
+	if fl := got[9000]; fl.SandboxID != "" {
+		t.Fatalf("the oldest holder's element went to %q, want no one", fl.SandboxID)
+	}
+	for i := 1; i <= maxPastTenures; i++ {
+		if fl := got[uint16(9000+i)]; fl.SandboxID != fmt.Sprintf("sb-%d", i) {
+			t.Fatalf("port %d went to %q, want sb-%d", 9000+i, fl.SandboxID, i)
+		}
+	}
+	f.g.mu.RLock()
+	n := len(f.g.past[ipA])
+	f.g.mu.RUnlock()
+	if n != maxPastTenures {
+		t.Fatalf("%d tenures kept, want %d", n, maxPastTenures)
+	}
+}
+
 // TestReadFlowsListFails: a failed listing returns the error and credits
 // nothing.
 func TestReadFlowsListFails(t *testing.T) {

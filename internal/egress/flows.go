@@ -120,6 +120,13 @@ func (g *Gateway) holders(elems []Elem, now time.Time) (map[netip.Addr]tenure, m
 	return cur, past
 }
 
+// maxPastTenures caps the clean tenures kept per address. Each one is a
+// full create and destroy at that address within FlowSetTTL, so the cap
+// only bites on a warm slot reused about every 2 s; past it, the oldest
+// holder's elements go to no one, never to another sandbox. It keeps a
+// Detach and a read's scan of one address bounded.
+const maxPastTenures = 64
+
 // endTenureLocked records that e left its address cleanly at until, so the
 // elements it made there before still go to it. Callers hold mu.
 func (g *Gateway) endTenureLocked(e *entry, until time.Time) {
@@ -127,7 +134,11 @@ func (g *Gateway) endTenureLocked(e *entry, until time.Time) {
 		return // never confirmed: nothing was credited to it
 	}
 	src := e.spec.IP
-	g.past[src] = append(g.prunePastLocked(src, until), tenure{id: e.spec.ID, mode: e.mode, since: e.since, until: until})
+	ts := append(g.prunePastLocked(src, until), tenure{id: e.spec.ID, mode: e.mode, since: e.since, until: until})
+	if n := len(ts) - maxPastTenures; n > 0 {
+		ts = slices.Delete(ts, 0, n)
+	}
+	g.past[src] = ts
 }
 
 // prunePastLocked drops src's past tenures that ended before any live
