@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -225,6 +226,25 @@ func TestSelectRecreationTargetKeepsPlainNitroDirect(t *testing.T) {
 		Confidential: &models.ConfidentialRequest{}}
 	if target, err := c.selectRecreationTargetFor(withField, "worker-direct"); err != nil || target.NodeID != "worker-sealed" {
 		t.Fatalf("confidential spec: target=%+v err=%v, want worker-sealed", target, err)
+	}
+}
+
+// The leader's refusal of a plain Nitro create reserved on a confidential
+// worker reaches the tenant through Classify, so it names no worker; the
+// leader's log does.
+func TestPlainNitroOwnerRefusalNamesNoWorker(t *testing.T) {
+	sealed, direct := confidentialWorker("worker-sealed", "sealed", true), confidentialWorker("worker-direct", "", false)
+	for _, fleet := range [][]Member{{sealed, direct}, {sealed}} {
+		var logs bytes.Buffer
+		c := slotCluster(fleet...)
+		c.logger = slog.New(slog.NewTextHandler(&logs, nil))
+		err := c.plainNitroOwnerRefusal(&plainNitroOwnerError{worker: "worker-sealed"})
+		if err == nil || strings.Contains(err.Error(), "worker-sealed") {
+			t.Fatalf("%d nodes: refusal %v names the worker", len(fleet), err)
+		}
+		if !strings.Contains(logs.String(), "worker=worker-sealed") {
+			t.Fatalf("%d nodes: log %q lacks the worker", len(fleet), logs.String())
+		}
 	}
 }
 

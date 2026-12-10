@@ -210,6 +210,7 @@ func TestForwardToServerTriesTheNextServer(t *testing.T) {
 		{"an unreachable server then one that answers", []Member{{NodeID: "srv-gone", InternalURL: closed.URL}, server("srv-b", 201)}, 201, 1},
 		{"a 401 is the answer", []Member{server("srv-a", 401), server("srv-b", 401)}, 401, 1},
 		{"every server answers 503", []Member{server("srv-a", 503), server("srv-b", 503)}, http.StatusBadGateway, 2},
+		{"every server unreachable", []Member{{NodeID: "srv-gone", InternalURL: closed.URL}, {NodeID: "srv-gone-2", InternalURL: closed.URL}}, http.StatusBadGateway, 0},
 	} {
 		mu.Lock()
 		hits = nil
@@ -222,6 +223,11 @@ func TestForwardToServerTriesTheNextServer(t *testing.T) {
 		mu.Unlock()
 		if rr.Code != tc.want || (tc.wantHits >= 0 && len(got) != tc.wantHits) {
 			t.Errorf("%s: %d after %v, want %d after %d tries", tc.name, rr.Code, got, tc.want, tc.wantHits)
+		}
+		// The agent's own failure answer names no server and no address
+		// (those go to its log).
+		if body := rr.Body.String(); rr.Code == http.StatusBadGateway && (strings.Contains(body, "srv-") || strings.Contains(body, "127.0.0.1")) {
+			t.Errorf("%s: answer %q names a server", tc.name, body)
 		}
 		for _, h := range got {
 			if h.body != `{"name":"ci"}` {
@@ -320,6 +326,9 @@ func TestForwardToServerOnce(t *testing.T) {
 		}
 		if rr.Code != tc.want || got != want {
 			t.Errorf("%s: %d after %q, want %d after %v", tc.name, rr.Code, got, tc.want, tc.wantHits)
+		}
+		if body := rr.Body.String(); rr.Code == http.StatusBadGateway && (strings.Contains(body, "srv-") || strings.Contains(body, "127.0.0.1")) {
+			t.Errorf("%s: answer %q names a server", tc.name, body)
 		}
 	}
 }

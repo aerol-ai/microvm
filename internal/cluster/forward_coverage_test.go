@@ -8,7 +8,7 @@ import (
 )
 
 func TestProxyCacheDoubleCheckAndErrorHandler(t *testing.T) {
-	pc := newProxyCache()
+	pc := newProxyCache(nil)
 	p1, err := pc.getForPeer("node-1", "https://example.invalid", http.DefaultTransport)
 	if err != nil || p1 == nil {
 		t.Fatalf("get=%v err=%v", p1, err)
