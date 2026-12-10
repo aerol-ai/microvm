@@ -799,8 +799,11 @@ probe sandbox's own audit log (read in full, every page) holds the egress
 gateway's firewall_reject record of it for that address and port, in the
 probe's window: from 3 seconds after the probe sandbox's newest verified
 guest_attestation record (one gateway read of 2 seconds and a margin, on
-the same worker's clock) to the read. If the log lost records at or
-after that attestation record, no record counts. A record names no
+the same worker's clock) to the read. The worker writes that record
+before the create returns, and verify asks for the probe's run only 3
+seconds after the create returned, so the probe's own tries come after
+the window's start. If the log lost records at or after that
+attestation record, no record counts. A record names no
 protocol, so it counts only for a TCP try at an address and port tried
 once. This needs egress attribution (SB_EGRESS_ATTRIBUTION_ENABLED, on by
 default) and trusts the worker's record, as the worker is the wall

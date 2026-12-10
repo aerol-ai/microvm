@@ -31,9 +31,11 @@ import (
 type sealedAPI struct {
 	mu       sync.Mutex
 	profiles []string
-	// create answers POST /v1/sandboxes: a status and a body.
+	// create answers POST /v1/sandboxes: a status and a body, after
+	// createDelay (a slow boot).
 	createStatus int
 	createBody   string
+	createDelay  time.Duration
 	// health answers each GET of the probe's /health, in order (the last
 	// repeats): a status, and the error text for one that is not 200.
 	health []sealedHealth
@@ -55,6 +57,9 @@ type sealedAPI struct {
 	healths  int
 	destroys int
 	audits   int
+	// createdAt is when the create's answer was written, ranAt when the
+	// run's request came in.
+	createdAt, ranAt time.Time
 	// egress serves GET .../audit?kind=egress: the page for each cursor ("" is
 	// the first), or, in egressStatus, a status that refuses it. paths is
 	// every request's path, egressReads the egress reads.
@@ -109,10 +114,16 @@ func (s *sealedAPI) handler(t *testing.T) http.Handler {
 		}
 		s.mu.Lock()
 		s.created = &req
+		delay := s.createDelay
 		s.mu.Unlock()
+		time.Sleep(delay)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(s.createStatus)
 		_, _ = io.WriteString(w, s.createBody)
+		// Before the handler returns, so before the client has the answer.
+		s.mu.Lock()
+		s.createdAt = time.Now()
+		s.mu.Unlock()
 	})
 	mux.HandleFunc("POST /v1/sandboxes/sb-probe/ports/{port}", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
@@ -142,7 +153,7 @@ func (s *sealedAPI) handler(t *testing.T) http.Handler {
 	mux.HandleFunc("POST /v1/sandboxes/sb-probe/toolbox/proxy/8790/run", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		s.mu.Lock()
-		s.ran = body
+		s.ran, s.ranAt = body, time.Now()
 		s.mu.Unlock()
 		if s.runStatus != http.StatusOK {
 			writeErr(w, s.runStatus, "this probe's runs need its key (the request's key field)", "")
@@ -239,9 +250,9 @@ func sealedTestSpec() k8sSealedSpec {
 }
 
 func fastSealedPolls(t *testing.T) {
-	every, ready := k8sSealedPollEvery, k8sSealedReadyTimeout
-	k8sSealedPollEvery, k8sSealedReadyTimeout = 5*time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { k8sSealedPollEvery, k8sSealedReadyTimeout = every, ready })
+	every, ready, after := k8sSealedPollEvery, k8sSealedReadyTimeout, k8sSealedRunAfter
+	k8sSealedPollEvery, k8sSealedReadyTimeout, k8sSealedRunAfter = 5*time.Millisecond, 200*time.Millisecond, 0
+	t.Cleanup(func() { k8sSealedPollEvery, k8sSealedReadyTimeout, k8sSealedRunAfter = every, ready, after })
 }
 
 // The real path: what it sends, what it reads back, and the delete on
@@ -471,6 +482,52 @@ func TestK8sRunSealedProbe(t *testing.T) {
 		}
 		if time.Since(start) > 10*time.Second || api.destroys != 1 {
 			t.Fatalf("took %s, %d deletes", time.Since(start), api.destroys)
+		}
+	})
+
+	// The run is not asked for until k8sSealedRunAfter has passed since the
+	// create returned, however fast the expose and the program are: else
+	// the probe's own tries, and the gateway's records of them, fall before
+	// the window's start. The attestation record is written inside the
+	// create, so the clock starts when the create returns, not when it was
+	// sent: a slow create must not shorten the wait.
+	t.Run("the run waits for the window's start", func(t *testing.T) {
+		k8sSealedRunAfter = 300 * time.Millisecond
+		t.Cleanup(func() { k8sSealedRunAfter = 0 })
+		api := newSealedAPI()
+		api.createDelay = k8sSealedRunAfter
+		if _, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(string, ...any) {}); err != nil {
+			t.Fatal(err)
+		}
+		if api.ran == nil || api.ranAt.Sub(api.createdAt) < k8sSealedRunAfter {
+			t.Fatalf("the run came %s after the create's answer, want at least %s", api.ranAt.Sub(api.createdAt), k8sSealedRunAfter)
+		}
+	})
+
+	// Ctrl-C while the run waits for the window's start: the wait ends at
+	// once, the run is never asked for, and the delete still runs.
+	t.Run("cancelled before the run", func(t *testing.T) {
+		k8sSealedRunAfter = time.Minute
+		t.Cleanup(func() { k8sSealedRunAfter = 0 })
+		api := newSealedAPI()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		// Cancelled a while after the port answers, so the wait for the
+		// program is over by then.
+		api.onHealth = func() {
+			api.mu.Lock()
+			last := api.healths == len(api.health)
+			api.mu.Unlock()
+			if last {
+				go func() { time.Sleep(100 * time.Millisecond); cancel() }()
+			}
+		}
+		start := time.Now()
+		if _, err := k8sRunSealedProbe(ctx, sealedClient(t, api), spec, func(string, ...any) {}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err %v, want the cancel", err)
+		}
+		if time.Since(start) > 10*time.Second || api.ran != nil || api.healths != len(api.health) || api.destroys != 1 {
+			t.Fatalf("took %s, run %q, %d health reads, %d deletes", time.Since(start), api.ran, api.healths, api.destroys)
 		}
 	})
 

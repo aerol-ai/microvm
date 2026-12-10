@@ -69,7 +69,23 @@ const (
 	// and sandboxd's write of the record it sends.
 	k8sRejectReadInterval = 2 * time.Second
 	k8sRejectWindowMargin = time.Second
+	// k8sRejectWindowStart is how long after the probe sandbox's
+	// attestation record the window starts (k8sSealedRecordsOf).
+	k8sRejectWindowStart = k8sRejectReadInterval + k8sRejectWindowMargin
 )
+
+// k8sSealedRunAfter is how long after the create returns verify waits
+// before it asks for the run, on this machine's clock; most of it passes
+// in the expose and the wait for the program. Without it a fast boot sends
+// the probe's tries inside the window's first k8sRejectWindowStart, and
+// the gateway's records of them fall before the start: "not proven" for no
+// reason. The attestation record is written inside the create, before it
+// returns (the Firecracker driver's measured boot), and the gateway's
+// records are stamped by the same worker's sandboxd, so the run's tries
+// come at least this long after the attestation record on the worker's
+// clock too, whatever the offset between this machine's clock and the
+// worker's. Tests shorten it.
+var k8sSealedRunAfter = k8sRejectWindowStart
 
 // k8sSealedRejectWait is how long verify waits after the run before it
 // reads the records: the gateway reads its reject set every
@@ -260,10 +276,12 @@ const k8sNoAttestation = "verify could not read the probe sandbox's newest verif
 // The window starts at the probe sandbox's own newest verified
 // guest_attestation record, which the same worker wrote on the same clock
 // as the gateway's records, once the guest had booted, plus one gateway
-// read and a margin (k8sRejectReadInterval, k8sRejectWindowMargin). It
-// ends at the read, with the clock skew a document gets (that bound is on
-// this machine's clock). With no such record, or with records the log
-// lost at or after it, no gateway record counts.
+// read and a margin (k8sRejectWindowStart). The run is not asked for
+// until that long after the create returned (k8sSealedRunAfter), so the
+// probe's own tries come after the start. It ends at the read, with the
+// clock skew a document gets (that bound is on this machine's clock). With
+// no such record, or with records the log lost at or after it, no gateway
+// record counts.
 //
 // A known gap, until a fix to the gateway lands: the window does not keep
 // out every record of the address's last holder. The gateway files a
@@ -289,7 +307,7 @@ func k8sSealedRecordsOf(run k8sSealedRun, attribution string) k8sSealedRecords {
 		recs.why = fmt.Sprintf("the probe sandbox's egress audit lost %d records at or after its guest_attestation record", n)
 		return recs
 	}
-	from := run.AttestedAt.Add(k8sRejectReadInterval + k8sRejectWindowMargin)
+	from := run.AttestedAt.Add(k8sRejectWindowStart)
 	recs.refused = run.Rejects.recorded(from, run.Got.Add(k8sSealedRejectWait+nitroattest.MaxClockSkew))
 	return recs
 }

@@ -1057,9 +1057,10 @@ func k8sSealedWorker(pods []k8sPod, node string) string {
 
 // k8sRunSealedProbe is the real sealed probe: make the sandbox, expose the
 // probe's port (only an exposed port is on the toolbox's proxy list),
-// wait for the program through the proxy, ask for its one run, read which
-// worker booted it, and delete it on every way out, Ctrl-C included (the
-// delete runs on a context of its own).
+// wait for the program through the proxy and for the start of the
+// gateway records' window (k8sSealedRunAfter), ask for its one run, read
+// which worker booted it, and delete it on every way out, Ctrl-C included
+// (the delete runs on a context of its own).
 func k8sRunSealedProbe(ctx context.Context, client *microvm.Client, spec k8sSealedSpec, note func(string, ...any)) (run k8sSealedRun, err error) {
 	info, err := client.ConfidentialInfo(ctx)
 	if err != nil {
@@ -1074,6 +1075,7 @@ func k8sRunSealedProbe(ctx context.Context, client *microvm.Client, spec k8sSeal
 	note("aerolvm: sealed probe: making sandbox %s; if this run stops before it is deleted, it deletes itself within %s, or run aerolvm delete %s", spec.Create.Name, k8sSealedDestroyAtAge, spec.Create.Name)
 	cctx, cancel := context.WithTimeout(ctx, k8sSealedCreateTimeout)
 	sb, err := client.Create(cctx, spec.Create)
+	made := time.Now()
 	cancel()
 	if err != nil {
 		if agenttools.Classify(err).Code == agenttools.CodeConfidentialUnavailable {
@@ -1103,6 +1105,17 @@ func k8sRunSealedProbe(ctx context.Context, client *microvm.Client, spec k8sSeal
 	body, err := json.Marshal(spec.Run)
 	if err != nil {
 		return run, err
+	}
+	// The probe's tries must come after the start of the gateway records'
+	// window, which is k8sRejectWindowStart after the attestation record:
+	// k8sSealedRunAfter says why this wait, from the create's return,
+	// keeps them there.
+	if wait := time.Until(made.Add(k8sSealedRunAfter)); wait > 0 {
+		select {
+		case <-ctx.Done():
+			return run, ctx.Err()
+		case <-time.After(wait):
+		}
 	}
 	rctx, rcancel := context.WithTimeout(ctx, k8sSealedRunTimeout)
 	defer rcancel()
