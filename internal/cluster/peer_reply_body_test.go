@@ -51,11 +51,14 @@ func (c *resetAfterConn) Read(p []byte) (int, error) {
 }
 
 // A peer's answer whose body fails partway is a reply lost like one lost
-// before its headers: ErrPeerReplyLost (a 502, or a 504 when it ran out of
-// time), never ErrPeerUnavailable (a 503 an SDK sends again), and its text
-// names no address while the error inside keeps it for the log. The whole
-// body still reads to io.EOF as is.
-func TestDoPeerReplyBodyFailsAsReplyLost(t *testing.T) {
+// before its headers: ErrPeerReplyLost (a 502, or a 504 when the client's
+// timeout ran out), never ErrPeerUnavailable (a 503 an SDK sends again),
+// and its text names no address while the error inside keeps it for the
+// log. The caller's own cancel and deadline pass as is, as before this
+// wrapper: the caller ended the read, not the peer, and a client that went
+// away is no failed call between nodes. The whole body still reads to
+// io.EOF as is.
+func TestDoPeerReplyBodyFailures(t *testing.T) {
 	const part = `{"sandbox_id":"sb-1","st`
 	release := make(chan struct{})
 	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -86,10 +89,16 @@ func TestDoPeerReplyBodyFailsAsReplyLost(t *testing.T) {
 	}}}
 
 	for _, tc := range []struct {
-		name         string
-		client       *http.Client
-		url          string
-		ctx          func() (context.Context, context.CancelFunc)
+		name   string
+		client *http.Client
+		url    string
+		ctx    func() (context.Context, context.CancelFunc)
+		// cancelAfterHeaders cancels the caller's context once the
+		// headers came: a client that went away mid-answer.
+		cancelAfterHeaders bool
+		// asIs is the caller's own error, passed through untouched;
+		// nil for a lost reply (ErrPeerReplyLost).
+		asIs         error
 		wantTimedOut bool
 		check        func(t *testing.T, err error)
 	}{
@@ -103,7 +112,7 @@ func TestDoPeerReplyBodyFailsAsReplyLost(t *testing.T) {
 				t.Fatalf("%v: lost the read error", err)
 			}
 		}},
-		{name: "reset", client: resetting, url: long.URL, check: func(t *testing.T, err error) {
+		{name: "peer reset", client: resetting, url: long.URL, check: func(t *testing.T, err error) {
 			if !errors.Is(err, syscall.ECONNRESET) {
 				t.Fatalf("%v: lost the reset", err)
 			}
@@ -116,17 +125,14 @@ func TestDoPeerReplyBodyFailsAsReplyLost(t *testing.T) {
 			}
 		}},
 		{name: "client timeout", client: &http.Client{Timeout: 200 * time.Millisecond}, url: stalled.URL, wantTimedOut: true, check: func(t *testing.T, err error) {}},
-		{name: "caller deadline", client: &http.Client{}, url: stalled.URL, wantTimedOut: true,
+		{name: "caller cancel", client: &http.Client{}, url: stalled.URL, cancelAfterHeaders: true, asIs: context.Canceled},
+		{name: "caller deadline", client: &http.Client{}, url: stalled.URL, asIs: context.DeadlineExceeded,
 			ctx: func() (context.Context, context.CancelFunc) {
 				return context.WithTimeout(context.Background(), 200*time.Millisecond)
-			}, check: func(t *testing.T, err error) {
-				if !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("%v: lost the context error", err)
-				}
 			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.Background(), context.CancelFunc(func() {})
+			ctx, cancel := context.WithCancel(context.Background())
 			if tc.ctx != nil {
 				ctx, cancel = tc.ctx()
 			}
@@ -140,7 +146,18 @@ func TestDoPeerReplyBodyFailsAsReplyLost(t *testing.T) {
 				t.Fatalf("DoPeer = %v; the headers came", err)
 			}
 			defer resp.Body.Close()
+			if tc.cancelAfterHeaders {
+				cancel()
+			}
 			got, err := io.ReadAll(resp.Body)
+			if tc.asIs != nil {
+				// The caller's own error, the very value: what the API
+				// answered before this wrapper, not a 502 or a 504.
+				if err != tc.asIs || errors.Is(err, ErrPeerReplyLost) || PeerCallTimedOut(err) {
+					t.Fatalf("reading the body = %#v; want the caller's own %v as is", err, tc.asIs)
+				}
+				return
+			}
 			if !errors.Is(err, ErrPeerReplyLost) || errors.Is(err, ErrPeerUnavailable) || errors.Is(err, ErrClusterTLS) {
 				t.Fatalf("reading the body = %v; want ErrPeerReplyLost only (the peer got the call)", err)
 			}

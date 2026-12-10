@@ -30,9 +30,10 @@ var (
 	// ErrPeerReplyLost is a call that failed after this node had a
 	// connection to the other node: the request may have reached it and
 	// run, and its answer was lost (a reset, an EOF, a timeout, the
-	// caller's deadline), before its headers or partway through its body
-	// (peerReplyBody). The API answers a 502, or a 504 when the call ran
-	// out of time (PeerCallTimedOut), never a 503.
+	// caller's deadline) before its headers, or partway through its body
+	// (peerReplyBody, where the caller's own cancel or deadline passes as
+	// is). The API answers a 502, or a 504 when the call ran out of time
+	// (PeerCallTimedOut), never a 503.
 	ErrPeerReplyLost = errors.New("cluster: a call to another cluster node may have run, and its answer was lost")
 )
 
@@ -77,20 +78,29 @@ func DoPeer(client *http.Client, req *http.Request) (*http.Response, error) {
 // peerReplyBody is the body of a peer's answer, as DoPeer returns it. The
 // status and headers have come, so the peer got the call and may have run
 // it; a body that fails partway (a reset, an answer cut off before its
-// length, a timeout, the caller's deadline) is a reply lost like one lost
-// before its headers: ErrPeerReplyLost, a 502 or a 504, never the 503 an
-// SDK sends any call again on. Its text names no address, where net/http's
-// read error names both ends ("read tcp 10.0.3.5:51234->10.0.3.17:7443:
-// ..."), and callers pass a body error on as readily as a call error (a
-// decode error in a facade's 400, a leader-forwarded write's 503). This is
-// the one place that names it, so every reader of a peer's body, present
-// and future, gets the same answer. io.EOF, the end of a whole body,
-// passes as is: readers compare it with ==.
+// length, the client's timeout) is a reply lost like one lost before its
+// headers: ErrPeerReplyLost, a 502 or a 504, never the 503 an SDK sends
+// any call again on. Its text names no address, where net/http's read
+// error names both ends ("read tcp 10.0.3.5:51234->10.0.3.17:7443: ..."),
+// and callers pass a body error on as readily as a call error (a decode
+// error in a facade's 400, a leader-forwarded write's 503). This is the
+// one place that names it, so every reader of a peer's body, present and
+// future, gets the same answer.
+//
+// Three errors pass as is. io.EOF, the end of a whole body: readers
+// compare it with ==. And the caller's own context.Canceled and
+// context.DeadlineExceeded, which net/http hands back as those very values
+// and which name no address: the caller ended the read, not the peer, so
+// they keep the answer they had before this wrapper. A caller that went
+// away must not count as a failed call between nodes (a 502 for every
+// dropped client would be 5xx noise across a fleet). The client's own
+// Timeout is a *http.timeoutError, not context.DeadlineExceeded itself
+// (errors.Is matches both), so the == below keeps it a 504.
 type peerReplyBody struct{ io.ReadCloser }
 
 func (b *peerReplyBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	if err == nil || err == io.EOF {
+	if err == nil || err == io.EOF || errors.Is(err, context.Canceled) || err == context.DeadlineExceeded {
 		return n, err
 	}
 	return n, fmt.Errorf("%w: %w", ErrPeerReplyLost, &peerTransportError{err: err})

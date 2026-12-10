@@ -722,14 +722,14 @@ func TestLeaderForwardedWritesNameNoAddress(t *testing.T) {
 		_, err = cluster.DoPeer(client, req)
 		return err
 	}
-	cut, stalled, read := peerReplyBodyFailures(t)
+	peers := peerReplyBodyFailures(t)
 	address := regexp.MustCompile(`\d+\.\d+\.\d+\.\d+|:\d{2,5}\b`)
 	for name, peerErr := range map[string]error{
 		"refused":      call(&http.Client{}, refusedURL),
 		"dropped":      call(&http.Client{}, dropped.URL+"/internal/apply"),
 		"timeout":      call(&http.Client{Timeout: 100 * time.Millisecond}, slow.URL+"/internal/apply"),
-		"body cut":     read(&http.Client{}, cut),
-		"body timeout": read(&http.Client{Timeout: 100 * time.Millisecond}, stalled),
+		"body cut":     peers.read(&http.Client{}, peers.cut),
+		"body timeout": peers.read(&http.Client{Timeout: 100 * time.Millisecond}, peers.stalled),
 	} {
 		if !errors.Is(peerErr, cluster.ErrPeerUnavailable) && !errors.Is(peerErr, cluster.ErrPeerReplyLost) {
 			t.Fatalf("%s: DoPeer = %v, want a peer-call error", name, peerErr)
@@ -753,10 +753,17 @@ func TestLeaderForwardedWritesNameNoAddress(t *testing.T) {
 	}
 }
 
-// peerReplyBodyFailures starts a peer that answers 200 and cuts its body
-// off, and one that answers 200 and stalls in its body. read calls one
-// through cluster.DoPeer and returns the error of reading the whole body.
-func peerReplyBodyFailures(t *testing.T) (cut, stalled string, read func(*http.Client, string) error) {
+// peerBodyPeers are loopback peers that answer 200 and then fail in the
+// body: cut cuts it off, stalled stops sending, long sends 16 KiB (read it
+// through resetting, whose connection resets after 1 KiB).
+type peerBodyPeers struct {
+	t                  *testing.T
+	cut, stalled, long string
+	resetting          *http.Client
+}
+
+// peerReplyBodyFailures starts the peerBodyPeers.
+func peerReplyBodyFailures(t *testing.T) peerBodyPeers {
 	t.Helper()
 	cutSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", "100")
@@ -779,42 +786,115 @@ func peerReplyBodyFailures(t *testing.T) (cut, stalled string, read func(*http.C
 	}))
 	t.Cleanup(stalledSrv.Close)
 	t.Cleanup(func() { close(release) }) // before Close, which waits for the handler
-	read = func(client *http.Client, url string) error {
-		req, err := http.NewRequest(http.MethodGet, url+"/internal/apply", nil)
+	longSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, strings.Repeat("x", 16<<10))
+	}))
+	t.Cleanup(longSrv.Close)
+	resetting := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 		if err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
-		resp, err := cluster.DoPeer(client, req)
-		if err != nil {
-			t.Fatalf("DoPeer = %v; the headers came", err)
-		}
-		defer resp.Body.Close()
-		_, err = io.ReadAll(resp.Body)
-		return err
-	}
-	return cutSrv.URL, stalledSrv.URL, read
+		return &resetAfterConn{Conn: conn, left: 1024}, nil
+	}}}
+	return peerBodyPeers{t: t, cut: cutSrv.URL, stalled: stalledSrv.URL, long: longSrv.URL, resetting: resetting}
 }
 
-// An answer whose body broke off partway is a reply lost like one lost
-// before its headers: a 502, a 504 when it ran out of time, never the 503
-// an SDK sends a create again on, and fixed words. It used to be the read
-// error's text, which names both ends of the connection, through the
-// catch-all's 400.
+// read calls url through cluster.DoPeer and returns the error of reading
+// the whole body.
+func (p peerBodyPeers) read(client *http.Client, url string) error {
+	return p.readWith(context.Background(), client, url, nil)
+}
+
+// readWith is read with the caller's ctx; afterHeaders, when set, runs once
+// the headers came (a caller that cancels mid-answer).
+func (p peerBodyPeers) readWith(ctx context.Context, client *http.Client, url string, afterHeaders func()) error {
+	p.t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url+"/internal/apply", nil)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	resp, err := cluster.DoPeer(client, req)
+	if err != nil {
+		p.t.Fatalf("DoPeer = %v; the headers came", err)
+	}
+	defer resp.Body.Close()
+	if afterHeaders != nil {
+		afterHeaders()
+	}
+	_, err = io.ReadAll(resp.Body)
+	return err
+}
+
+// resetAfterConn fails a read with the error a reset gives, after left
+// bytes: net/http's read error, which names both ends of the connection.
+type resetAfterConn struct {
+	net.Conn
+	left int
+}
+
+func (c *resetAfterConn) Read(b []byte) (int, error) {
+	if c.left <= 0 {
+		return 0, &net.OpError{Op: "read", Net: "tcp", Source: c.LocalAddr(), Addr: c.RemoteAddr(), Err: os.NewSyscallError("read", syscall.ECONNRESET)}
+	}
+	if len(b) > c.left {
+		b = b[:c.left]
+	}
+	n, err := c.Conn.Read(b)
+	c.left -= n
+	return n, err
+}
+
+// An answer whose body broke off partway (cut, reset) is a reply lost like
+// one lost before its headers: a 502, a 504 when the client's timeout ran
+// out, never the 503 an SDK sends a create again on, and fixed words. It
+// used to be the read error's text, which names both ends of the
+// connection, through the catch-all's 400. A caller that cancels, or whose
+// own deadline ends, while the body is read gets the answer it got before
+// DoPeer wrapped the body (the catch-all's 400 with the context's words,
+// which name no address): a client that went away is not a failed call
+// between nodes, and must not add a 502 to the 5xx rate.
 func TestClassifyPeerReplyBodyFailures(t *testing.T) {
-	cut, stalled, read := peerReplyBodyFailures(t)
+	peers := peerReplyBodyFailures(t)
+	callerCancel := func() error {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		return peers.readWith(ctx, &http.Client{}, peers.stalled, cancel)
+	}
+	callerDeadline := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		return peers.readWith(ctx, &http.Client{}, peers.stalled, nil)
+	}
+	wrap := func(err error) error { return fmt.Errorf("cluster: decode authoritative placement read: %w", err) }
 	for _, tc := range []struct {
 		name   string
 		err    error
 		status int
+		// asBefore is the error whose answer this one keeps: the
+		// caller's own, as net/http hands it back.
+		asBefore error
 	}{
-		{"cut", read(&http.Client{}, cut), http.StatusBadGateway},
-		{"client timeout", read(&http.Client{Timeout: 100 * time.Millisecond}, stalled), http.StatusGatewayTimeout},
+		{name: "cut", err: peers.read(&http.Client{}, peers.cut), status: http.StatusBadGateway},
+		{name: "peer reset", err: peers.read(peers.resetting, peers.long), status: http.StatusBadGateway},
+		{name: "client timeout", err: peers.read(&http.Client{Timeout: 100 * time.Millisecond}, peers.stalled), status: http.StatusGatewayTimeout},
+		{name: "caller cancel", err: callerCancel(), status: http.StatusBadRequest, asBefore: context.Canceled},
+		{name: "caller deadline", err: callerDeadline(), status: http.StatusBadRequest, asBefore: context.DeadlineExceeded},
 	} {
-		c := Classify(fmt.Errorf("cluster: decode authoritative placement read: %w", tc.err))
+		c := Classify(wrap(tc.err))
+		if strings.Contains(c.Message, "127.0.0.1") {
+			t.Fatalf("%s: message names an address: %q", tc.name, c.Message)
+		}
+		if tc.asBefore != nil {
+			if before := Classify(wrap(tc.asBefore)); c != before || c.Status != tc.status {
+				t.Fatalf("%s: classification = %+v, want %+v, the caller's own error's answer", tc.name, c, before)
+			}
+			continue
+		}
 		if c.Status != tc.status || c.RetryAfter != 0 || c.Kind == ErrKindUnclassified || !c.Log {
 			t.Fatalf("%s: classification = %+v, want a logged %d with no Retry-After", tc.name, c, tc.status)
 		}
-		if strings.Contains(c.Message, "127.0.0.1") || strings.Contains(c.Message, "EOF") {
+		if strings.Contains(c.Message, "EOF") || strings.Contains(c.Message, "reset") {
 			t.Fatalf("%s: message leaks the read error: %q", tc.name, c.Message)
 		}
 	}
