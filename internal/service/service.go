@@ -267,11 +267,11 @@ type Service struct {
 	// that writes it holds the ship lock, so the writes never race:
 	//   - a pin letting go of the lock folds in its own hold, cut at the pin
 	//     budget (releasePinLock, smoothPinHold);
-	//   - a regular ship that writes to the witness and lands only lowers
-	//     it, to 3/2 of the time its ship took: it made two witness calls,
-	//     a pin makes three (lowerPinHold). It never raises it: its calls
-	//     have 10 s each, a pin 2.5 s in all, so a slow one says nothing
-	//     about a pin;
+	//   - a regular ship that lands only lowers it, to its ship's time per
+	//     witness call times a pin's three calls: × 3/2 when it wrote (a
+	//     read and a write), × 3 when it only read its head there
+	//     (lowerPinHold). It never raises it: its calls have 10 s each, a
+	//     pin 2.5 s in all, so a slow one says nothing about a pin;
 	//   - a latch trip leaves it alone: pins skip the witness until the
 	//     latch clears, so nothing reads it;
 	//   - a latch clear sets it to 0 (markWitnessShip): the holds were

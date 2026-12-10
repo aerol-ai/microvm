@@ -223,13 +223,19 @@ func (s *Service) shipSecretAuditHeadNow(ctx context.Context) error {
 		secretAuditWitnessHealthy.Set(1)
 		return nil
 	}
-	// A ship that writes and lands is the freshest word on the witness, so
-	// it may lower the estimate pins give up by, never raise it
-	// (Service.moveAuditPinHold lists every path that writes it).
+	// A ship that lands is the freshest word on the witness, so it may
+	// lower the estimate pins give up by, never raise it
+	// (Service.moveAuditPinHold lists every path that writes it). It made
+	// two witness calls, or one when it only read its head there, written
+	// today: what an idle node's ships do, every interval.
 	start := time.Now()
 	_, wrote, err := s.shipWitnessHeadLocked(ctx, w, head, eventID, nil)
-	if err == nil && wrote {
-		s.moveAuditPinHold.Store(int64(lowerPinHold(time.Duration(s.moveAuditPinHold.Load()), time.Since(start))))
+	if err == nil {
+		calls := 1
+		if wrote {
+			calls = 2
+		}
+		s.moveAuditPinHold.Store(int64(lowerPinHold(time.Duration(s.moveAuditPinHold.Load()), time.Since(start), calls)))
 	}
 	return err
 }
@@ -403,15 +409,16 @@ func smoothPinHold(est, hold time.Duration) time.Duration {
 	return est + (hold-est)/4
 }
 
-// lowerPinHold is the estimate est after a regular ship wrote to the witness
-// and landed within shipHold. The ship made two witness calls and a pin
-// makes three, so a pin now would hold the lock about shipHold × 3/2. That
-// replaces a higher estimate at once: holds averaged on a slow witness that
-// recovered without failing (so the latch never cleared them) would
-// otherwise make healthy bursts give up. It never raises est, so 0 (nothing
-// known) stays 0.
-func lowerPinHold(est, shipHold time.Duration) time.Duration {
-	return min(est, shipHold*3/2)
+// lowerPinHold is the estimate est after a regular ship landed: its calls
+// witness calls took shipHold. A pin makes three (the read, its head, its
+// note), so a pin now would hold the lock about shipHold × 3/calls: × 3/2
+// for a ship that wrote, × 3 for one that only read. That replaces a higher
+// estimate at once: holds averaged on a slow witness that recovered
+// without failing (so the latch never cleared them) would otherwise make
+// healthy bursts give up. It never raises est, so 0 (nothing known) stays
+// 0.
+func lowerPinHold(est, shipHold time.Duration, calls int) time.Duration {
+	return min(est, shipHold*3/time.Duration(calls))
 }
 
 // moveAuditPinQueueTooLong reports whether a pin with ahead pins before it,
