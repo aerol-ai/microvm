@@ -223,10 +223,14 @@ look:
    gateway, so a steady rate there points at a firewall that is out of step
    with the gateway. Check [TableLost](#tablelost) and the gateway log.
 
+The gateway does not cap or slow callers it cannot place; each is answered
+and closed, and the proxy's drain of a refused connection has its own small
+bound.
+
 ## UnattributedRejects
 
 `aerolvm_egress_denied_total{key="firewall_reject_unattributed"}` counts
-packets the firewall refused (another port or protocol) that the gateway
+connections the firewall refused (another port or protocol) that the gateway
 did not put in any sandbox's audit log. The refusal still happened; only
 the audit record is missing.
 
@@ -249,10 +253,6 @@ A short burst after a gateway restart is normal. A steady rate with no
 restarts points at sandboxes that reach a recycled address before the old
 sandbox's detach lands: check the attach and detach errors in the sandboxd
 log ([AttachFailures](#attachfailures)).
-
-The gateway does not cap or slow callers it cannot place; each is answered
-and closed, and the proxy's drain of a refused connection has its own small
-bound.
 
 ## SelfTestFailing
 
