@@ -524,11 +524,24 @@ func TestAdoptedVMM(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, vmmOutputName), []byte("fc said hi"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := newHandle(newFakeProcess(), true, dir).StderrTail(); got != "fc said hi" {
+		out, err := openVMMOutput(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := newHandle(newFakeProcess(syscall.SIGKILL), true, dir)
+		h.out = out
+		if got := h.StderrTail(); got != "fc said hi" {
 			t.Fatalf("StderrTail = %q", got)
 		}
+		// The VM ends: the file is closed, its head kept.
+		if err := h.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		if out.file != nil || h.StderrTail() != "fc said hi" {
+			t.Fatalf("after the exit: file %v, StderrTail = %q", out.file, h.StderrTail())
+		}
 		if newHandle(newFakeProcess(), true, "").StderrTail() != "" {
-			t.Fatal("a VM with no run dir has output")
+			t.Fatal("a VM with no output file has output")
 		}
 	})
 	t.Run("shutdown that SIGTERM ends", func(t *testing.T) {

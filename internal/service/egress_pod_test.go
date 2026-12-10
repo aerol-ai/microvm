@@ -866,6 +866,10 @@ func TestPodEgressStartWithoutAGate(t *testing.T) {
 	if pod.ip(sb.ID) != "" {
 		t.Fatal("the pod was left running unattached")
 	}
+	// Not marked failed: a retry once the gateway answers starts it.
+	if row := mustGet(t, svc, sb.ID); row.Status != models.SandboxStatusStopped || row.LastError != "" {
+		t.Fatalf("row after a late attach that failed: status %s, last_error %q; want it as the stop left it", row.Status, row.LastError)
+	}
 }
 
 // A lost gateway table holds every running pod, re-syncs, and re-attaches

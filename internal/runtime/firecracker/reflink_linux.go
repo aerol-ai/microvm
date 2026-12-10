@@ -18,6 +18,11 @@ func cloneFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
+	return cloneFrom(in, dst)
+}
+
+// cloneFrom is cloneFile from a source the caller has opened.
+func cloneFrom(in *os.File, dst string) error {
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err

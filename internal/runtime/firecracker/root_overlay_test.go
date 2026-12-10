@@ -757,30 +757,39 @@ func TestCopyOverlayImage(t *testing.T) {
 // snapshot VM's disk, sandboxd's own, mode 0600, by reflink where it can.
 func TestSaveTemplateOverlay(t *testing.T) {
 	tpl, _ := writableRootSnapshot(t)
-	d := New(Config{}, nil)
-	for name, clone := range map[string]func(string, string) error{
-		"reflink":    func(src, dst string) error { return copyFile(src, dst) },
-		"no reflink": func(string, string) error { return errors.ErrUnsupported },
-	} {
-		t.Run(name, func(t *testing.T) {
-			orig := cloneFileFn
-			t.Cleanup(func() { cloneFileFn = orig })
-			cloneFileFn = clone
-			out := filepath.Join(t.TempDir(), "snapshot.overlay")
-			if err := os.WriteFile(out, []byte("stale"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if err := d.saveTemplateOverlay(context.Background(), "", tpl.overlay, out); err != nil {
-				t.Fatal(err)
-			}
-			assertOwnOverlayCopy(t, out, tpl.overlay)
-			if info, _ := os.Stat(out); info.Mode().Perm() != 0o600 {
-				t.Fatalf("mode %v, want 0600", info.Mode().Perm())
-			}
-		})
-	}
-	if err := d.saveTemplateOverlay(context.Background(), "", filepath.Join(t.TempDir(), "missing"), filepath.Join(t.TempDir(), "o")); err == nil {
-		t.Fatal("saved a missing disk")
+	for _, jailer := range []bool{false, true} {
+		d := New(Config{UseJailer: jailer}, nil)
+		for name, clone := range map[string]func(*os.File, string) error{
+			// The reflink stand-in reads the file the save opened.
+			"reflink": func(in *os.File, dst string) error {
+				info, err := in.Stat()
+				if err != nil {
+					return err
+				}
+				return copyOpened(in, info, in.Name(), dst, nil)
+			},
+			"no reflink": func(*os.File, string) error { return errors.ErrUnsupported },
+		} {
+			t.Run(fmt.Sprintf("%s, jailer %v", name, jailer), func(t *testing.T) {
+				orig := cloneFromFn
+				t.Cleanup(func() { cloneFromFn = orig })
+				cloneFromFn = clone
+				out := filepath.Join(t.TempDir(), "snapshot.overlay")
+				if err := os.WriteFile(out, []byte("stale"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := d.saveTemplateOverlay(context.Background(), "", tpl.overlay, out); err != nil {
+					t.Fatal(err)
+				}
+				assertOwnOverlayCopy(t, out, tpl.overlay)
+				if info, _ := os.Stat(out); info.Mode().Perm() != 0o600 {
+					t.Fatalf("mode %v, want 0600", info.Mode().Perm())
+				}
+			})
+		}
+		if err := d.saveTemplateOverlay(context.Background(), "", filepath.Join(t.TempDir(), "missing"), filepath.Join(t.TempDir(), "o")); err == nil {
+			t.Fatal("saved a missing disk")
+		}
 	}
 }
 
