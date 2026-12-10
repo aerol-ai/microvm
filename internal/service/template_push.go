@@ -128,6 +128,22 @@ type TemplateArtifactManifest struct {
 	// SnapshotOverlay: the tar carries the overlay image its sandboxes'
 	// writable root starts from (templateOverlayEntry).
 	SnapshotOverlay bool `json:"snapshot_overlay,omitempty"`
+	// SnapshotFormat is the Firecracker snapshot format of the snapshot
+	// ("v9.0.0"), when the producer knew it. omitempty, and older nodes
+	// ignore it, so TemplateArtifactSchemaVersion stays 1. A puller with
+	// none describes the pulled state file itself (PullOnce).
+	SnapshotFormat string `json:"snapshot_format,omitempty"`
+}
+
+// artifactSnapshotFormat is the format the artifact's manifest carries: a
+// recorded format, never "unreadable", which says only that this node's
+// binary could not read the file. A node with another binary describes it
+// for itself.
+func artifactSnapshotFormat(format string) string {
+	if firecracker.SnapshotFormat(format) == firecracker.SnapshotFormatUnreadable {
+		return ""
+	}
+	return format
 }
 
 // PushOnce builds the artifact tar, imports it as a local image, and
@@ -206,6 +222,7 @@ func (p *TemplateArtifactPusher) PushOnce(ctx context.Context, tpl *models.Templ
 		HasOverlay:        tpl.HasOverlay,
 		MinSizeMiB:        tpl.MinSizeMiB,
 		SnapshotOverlay:   overlayPath != "",
+		SnapshotFormat:    artifactSnapshotFormat(tpl.SnapshotFormat),
 	}
 
 	pat, err := readPATFile(p.cfg.PATPath)

@@ -360,7 +360,12 @@ type Service struct {
 	// map and each entry's refs.
 	templateSnapshotLocksMu sync.Mutex
 	templateSnapshotLocks   map[string]*templateSnapshotLock
-	testAuditFetcher        cluster.AuditPeerFetcher
+	// templateFormats is the Firecracker driver's snapshot-format seam, and
+	// templateResaves holds a flag per template whose snapshot a re-save
+	// is queued for or running (template_format.go).
+	templateFormats  TemplateSnapshotFormats
+	templateResaves  sync.Map
+	testAuditFetcher cluster.AuditPeerFetcher
 	// nodeRetirements caches the operator storage-destruction attestations
 	// consulted by the delete-outbox pass. See node_storage_retirement.go.
 	nodeRetirementMu sync.Mutex

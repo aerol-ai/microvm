@@ -990,6 +990,10 @@ type fakeTemplateResolver struct {
 	// snapshotNestedVirtSet; otherwise "off", the fixture node's setting.
 	snapshotNestedVirt    firecracker.NestedVirt
 	snapshotNestedVirtSet bool
+	// snapshotFormat, vcpu and memoryMB are the template's snapshot format
+	// and size (template_format.go).
+	snapshotFormat firecracker.SnapshotFormat
+	vcpu, memoryMB int
 	// snapshotOverlayPath is a writable-root snapshot's overlay image.
 	snapshotOverlayPath string
 }
@@ -1013,6 +1017,9 @@ func (r *fakeTemplateResolver) Resolve(_ context.Context, id string) (*TemplateR
 		SnapshotVsockCID:    r.snapshotVsockCID,
 		SnapshotNestedVirt:  r.nestedVirt(),
 		SnapshotOverlayPath: r.snapshotOverlayPath,
+		SnapshotFormat:      r.snapshotFormat,
+		VCPU:                r.vcpu,
+		MemoryMB:            r.memoryMB,
 	}, nil
 }
 

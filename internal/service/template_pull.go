@@ -48,6 +48,10 @@ type TemplateArtifactPuller struct {
 	docker       TemplateArtifactPullDocker
 	templatesDir string
 	logger       *slog.Logger
+	// formats describes a pulled snapshot whose artifact names no format.
+	// Set at wiring (Service.AttachTemplateArtifactPuller or
+	// SetTemplateSnapshotFormats), before any pull; nil describes nothing.
+	formats TemplateSnapshotFormats
 }
 
 // NewTemplateArtifactPuller mirrors NewTemplateArtifactPusher: returns
@@ -83,7 +87,26 @@ func NewTemplateArtifactPuller(d TemplateArtifactPullDocker, templatesDir string
 // On any failure, the .partial directory is removed before return so the
 // next call starts clean. Row state is untouched — the puller is purely
 // "make local files match registry_ref", not a state-machine driver.
+// EnsureTemplateLocal's pull (pullOnce with a record) also records the
+// pull and the snapshot's format before the files go into place.
 func (p *TemplateArtifactPuller) PullOnce(ctx context.Context, tpl *models.Template) error {
+	return p.pullOnce(ctx, tpl, nil)
+}
+
+// recordTemplatePull is told about a pull whose files are checked, before
+// they go into place: the snapshot checksum they were checked against and
+// the snapshot's format ("" unknown). An error fails the pull and leaves
+// nothing in place, so this node never holds pulled files that its row
+// does not call pulled.
+type recordTemplatePull func(ctx context.Context, checksum, snapshotFormat string) error
+
+// pullOnce is PullOnce. With record set, the pulled snapshot's format is
+// learned before the files go into place: from the artifact's manifest,
+// else the row's (it names the same checksum), else described here by this
+// node's binary (one `--describe-snapshot`, bounded at 10 s). Only files
+// whose checksum was just checked are described: never with no checksum to
+// check them against. Then record is called.
+func (p *TemplateArtifactPuller) pullOnce(ctx context.Context, tpl *models.Template, record recordTemplatePull) error {
 	if p == nil {
 		return errors.New("template pull disabled (puller is nil)")
 	}
@@ -190,6 +213,11 @@ func (p *TemplateArtifactPuller) PullOnce(ctx context.Context, tpl *models.Templ
 		return fmt.Errorf("template pull %s: snapshot checksum mismatch (got %s, want %s) — registry or row state is corrupt",
 			id, gotChecksum, wantChecksum)
 	}
+	if record != nil {
+		if err := record(ctx, wantChecksum, p.pulledSnapshotFormat(ctx, tpl, manifest, partial, wantChecksum)); err != nil {
+			return fmt.Errorf("template pull %s: record the pull: %w", id, err)
+		}
+	}
 
 	// All checks passed. Rename the staging dir into place. os.Rename
 	// across the same filesystem is atomic; we MkdirAll the parent
@@ -209,6 +237,34 @@ func (p *TemplateArtifactPuller) PullOnce(ctx context.Context, tpl *models.Templ
 			"template", id, "registry_ref", ref)
 	}
 	return nil
+}
+
+// pulledSnapshotFormat is the format of a pulled snapshot whose files in
+// partial were checked against checksum: the manifest's, else the row's
+// for that checksum, else what this node's binary describes. Unknown when
+// none answers, or with no checksum: unchecked bytes are never described.
+func (p *TemplateArtifactPuller) pulledSnapshotFormat(ctx context.Context, tpl *models.Template, manifest TemplateArtifactManifest, partial, checksum string) string {
+	if format := strings.TrimSpace(manifest.SnapshotFormat); format != "" {
+		return format
+	}
+	if checksum == "" {
+		return ""
+	}
+	if tpl.SnapshotFormat != "" && checksum == strings.TrimSpace(tpl.SnapshotChecksum) {
+		return tpl.SnapshotFormat
+	}
+	if p.formats == nil {
+		return ""
+	}
+	format, err := p.formats.DescribeTemplateSnapshot(ctx, filepath.Join(partial, snapshotStateFilename), checksum)
+	if err != nil {
+		if p.logger != nil {
+			p.logger.Warn("template pull: snapshot format not described; the next start asks again",
+				"template", tpl.ID, "error", err)
+		}
+		return ""
+	}
+	return format
 }
 
 // templateLocalFilesPresent is the fast-path skip: a node that built or
@@ -474,7 +530,21 @@ func (s *Service) EnsureTemplateLocal(ctx context.Context, tpl *models.Template)
 	if entry.ready.Load() {
 		return nil
 	}
-	if err := s.templateArtifactPuller.PullOnce(ctx, tpl); err != nil {
+	// A real pull records itself before its files go into place: the row
+	// says pulled (so this node never pushes its own save of the template
+	// over the producer's) and gets the snapshot's format, and so does tpl,
+	// which the resolver hands to this create.
+	err := s.templateArtifactPuller.pullOnce(ctx, tpl, func(ctx context.Context, checksum, format string) error {
+		if err := s.store.RecordTemplatePull(ctx, id, checksum, format); err != nil {
+			return err
+		}
+		tpl.Pulled = true
+		if checksum == strings.TrimSpace(tpl.SnapshotChecksum) {
+			tpl.SnapshotFormat = format
+		}
+		return nil
+	})
+	if err != nil {
 		templatePullFailedTotal.Add(1)
 		return err
 	}
@@ -510,6 +580,7 @@ func (s *Service) AttachTemplateArtifactPuller(p *TemplateArtifactPuller) {
 	if p == nil {
 		return
 	}
+	p.formats = s.templateFormats
 	s.templateArtifactPuller = p
 }
 

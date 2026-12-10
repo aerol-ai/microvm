@@ -100,7 +100,7 @@ func (s failingTemplateArtifactPushStore) ClaimTemplatePush(context.Context, str
 	return nil, time.Time{}, false, s.err
 }
 
-func (s failingTemplateArtifactPushStore) CompleteTemplatePush(context.Context, string, time.Time, string, string) (bool, error) {
+func (s failingTemplateArtifactPushStore) CompleteTemplatePush(context.Context, string, time.Time, string, string, string) (bool, error) {
 	return false, s.err
 }
 

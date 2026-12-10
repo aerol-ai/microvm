@@ -4845,8 +4845,9 @@ func (s *Store) CreateTemplate(ctx context.Context, template *models.Template) e
 			snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
 			snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
 			has_overlay, push_state, push_error, registry_ref, push_digest,
-			snapshot_nested_virt, snapshot_nested_virt_checksum
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			snapshot_nested_virt, snapshot_nested_virt_checksum,
+			snapshot_format, snapshot_format_checksum, pulled
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		id,
 		image,
@@ -4872,6 +4873,9 @@ func (s *Store) CreateTemplate(ctx context.Context, template *models.Template) e
 		strings.TrimSpace(template.PushDigest),
 		strings.TrimSpace(template.SnapshotNestedVirt),
 		strings.TrimSpace(template.SnapshotChecksum),
+		strings.TrimSpace(template.SnapshotFormat),
+		strings.TrimSpace(template.SnapshotChecksum),
+		boolToInt(template.Pulled),
 	)
 	if err != nil {
 		if isSQLiteUniqueConstraint(err) {
@@ -4889,7 +4893,8 @@ func (s *Store) GetTemplate(ctx context.Context, id string) (*models.Template, e
 			snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
 			snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
 			has_overlay, push_state, push_error, registry_ref, push_digest,
-			snapshot_nested_virt, snapshot_nested_virt_checksum
+			snapshot_nested_virt, snapshot_nested_virt_checksum,
+			snapshot_format, snapshot_format_checksum, pulled
 		FROM firecracker_templates
 		WHERE id = ?
 	`, strings.TrimSpace(id))
@@ -4910,7 +4915,8 @@ func (s *Store) ListTemplates(ctx context.Context) ([]*models.Template, error) {
 			snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
 			snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
 			has_overlay, push_state, push_error, registry_ref, push_digest,
-			snapshot_nested_virt, snapshot_nested_virt_checksum
+			snapshot_nested_virt, snapshot_nested_virt_checksum,
+			snapshot_format, snapshot_format_checksum, pulled
 		FROM firecracker_templates
 		ORDER BY created_at DESC, id ASC
 	`)
@@ -4989,8 +4995,11 @@ func (s *Store) UpdateTemplateStatus(ctx context.Context, id string, status mode
 // template) does not require a schema change. nestedVirt is the
 // SB_FIRECRACKER_NESTED_VIRT setting the snapshot's VM booted under
 // (pkg/firecracker.NestedVirt): a load restores the CPU it saved, so a node
-// loads the snapshot only where it matches.
-func (s *Store) UpdateTemplateSnapshotReady(ctx context.Context, id, memPath, statePath string, sizeBytes int64, checksum string, vsockCID uint32, hasOverlay bool, nestedVirt string) error {
+// loads the snapshot only where it matches. snapshotFormat is the
+// Firecracker snapshot format the snapshot is in ("" unknown); a node whose
+// binary cannot load it boots the template's disks instead and saves it
+// again. Both records are tied to checksum.
+func (s *Store) UpdateTemplateSnapshotReady(ctx context.Context, id, memPath, statePath string, sizeBytes int64, checksum string, vsockCID uint32, hasOverlay bool, nestedVirt, snapshotFormat string) error {
 	now := time.Now().UTC()
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE firecracker_templates
@@ -4998,6 +5007,7 @@ func (s *Store) UpdateTemplateSnapshotReady(ctx context.Context, id, memPath, st
 			snapshot_size_bytes = ?, snapshot_checksum = ?, snapshot_vsock_cid = ?,
 			snapshot_error = '', has_snapshot = 1, has_overlay = ?,
 			snapshot_nested_virt = ?, snapshot_nested_virt_checksum = ?,
+			snapshot_format = ?, snapshot_format_checksum = ?,
 			updated_at = ?, ready_at = COALESCE(?, ready_at)
 		WHERE id = ?
 	`,
@@ -5009,6 +5019,8 @@ func (s *Store) UpdateTemplateSnapshotReady(ctx context.Context, id, memPath, st
 		vsockCID,
 		boolToInt(hasOverlay),
 		strings.TrimSpace(nestedVirt),
+		strings.TrimSpace(checksum),
+		strings.TrimSpace(snapshotFormat),
 		strings.TrimSpace(checksum),
 		now,
 		now,
@@ -5025,21 +5037,34 @@ func (s *Store) UpdateTemplateSnapshotReady(ctx context.Context, id, memPath, st
 }
 
 // SwapTemplateSnapshot points a ready template at a new snapshot (new
-// files, its checksum and nested-virtualization record) in one UPDATE,
-// only while the row still holds the snapshot the new one replaces: status
-// ready, has_snapshot=1 and snapshot_checksum oldChecksum. The new snapshot
-// is saved under new file names first, so a running clone keeps the files
-// it loaded, and a create that already read the row loads the old snapshot
-// whole. Every snapshot capture includes the overlay placeholder, so
-// has_overlay becomes 1, as UpdateTemplateSnapshotReady's callers set it.
-// Returns false, with no error, when the row moved on (a rebuild, a
-// delete, another swap); the caller then drops the new files.
-func (s *Store) SwapTemplateSnapshot(ctx context.Context, id, oldChecksum, memPath, statePath string, sizeBytes int64, checksum string, vsockCID uint32, nestedVirt string) (bool, error) {
+// files, its checksum, its nested-virtualization record and its snapshot
+// format) in one UPDATE, only while the row still holds the snapshot the
+// new one replaces: status ready, has_snapshot=1 and snapshot_checksum
+// oldChecksum. The new snapshot is saved under new file names first, so a
+// running clone keeps the files it loaded, and a create that already read
+// the row loads the old snapshot whole. Every snapshot capture includes the
+// overlay placeholder, so has_overlay becomes 1, as
+// UpdateTemplateSnapshotReady's callers set it. Returns false, with no
+// error, when the row moved on (a rebuild, a delete, another swap); the
+// caller then drops the new files.
+//
+// markPush (the node pushes templates) also moves push_state from 'active'
+// to 'pending', in the same statement, for a template this node built
+// (pulled = 0): the registry then serves the new copy, and no crash between
+// the swap and a separate mark can leave it unpushed
+// (plans/firecracker-v1.18-kvm.md D9). A pulled template's row keeps its
+// state: its registry copy is the producer's to push. A row already pending
+// or in error is pushed from its new files anyway; one being pushed is sent
+// again when that push ends (CompleteTemplatePush).
+func (s *Store) SwapTemplateSnapshot(ctx context.Context, id, oldChecksum, memPath, statePath string, sizeBytes int64, checksum string, vsockCID uint32, nestedVirt, snapshotFormat string, markPush bool) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE firecracker_templates
 		SET snapshot_memory_path = ?, snapshot_state_path = ?, snapshot_size_bytes = ?,
 			snapshot_checksum = ?, snapshot_vsock_cid = ?, has_overlay = 1,
-			snapshot_nested_virt = ?, snapshot_nested_virt_checksum = ?, updated_at = ?
+			snapshot_nested_virt = ?, snapshot_nested_virt_checksum = ?,
+			snapshot_format = ?, snapshot_format_checksum = ?,
+			push_state = CASE WHEN ? = 1 AND pulled = 0 AND push_state = ? THEN ? ELSE push_state END,
+			updated_at = ?
 		WHERE id = ? AND status = ? AND has_snapshot = 1 AND snapshot_checksum = ?
 	`,
 		strings.TrimSpace(memPath),
@@ -5049,6 +5074,11 @@ func (s *Store) SwapTemplateSnapshot(ctx context.Context, id, oldChecksum, memPa
 		vsockCID,
 		strings.TrimSpace(nestedVirt),
 		strings.TrimSpace(checksum),
+		strings.TrimSpace(snapshotFormat),
+		strings.TrimSpace(checksum),
+		boolToInt(markPush),
+		models.TemplatePushStateActive,
+		models.TemplatePushStatePending,
 		time.Now().UTC(),
 		strings.TrimSpace(id),
 		string(models.TemplateStatusReady),
@@ -5062,6 +5092,62 @@ func (s *Store) SwapTemplateSnapshot(ctx context.Context, id, oldChecksum, memPa
 		return false, fmt.Errorf("swap template snapshot rows affected: %w", err)
 	}
 	return affected == 1, nil
+}
+
+// RecordTemplateSnapshotFormat records the format of a template snapshot
+// saved before formats were recorded, as the node's binary described it at
+// start (plans/firecracker-v1.18-kvm.md §4.4). Only while the row still
+// holds that snapshot (has_snapshot=1, snapshot_checksum checksum), and tied
+// to it: a later save replaces both. updated_at is kept: nothing about the
+// template changed, so the GC's clock does not move. Returns false, with no
+// error, when the row moved on.
+func (s *Store) RecordTemplateSnapshotFormat(ctx context.Context, id, checksum, snapshotFormat string) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE firecracker_templates
+		SET snapshot_format = ?, snapshot_format_checksum = ?
+		WHERE id = ? AND has_snapshot = 1 AND snapshot_checksum = ?
+	`,
+		strings.TrimSpace(snapshotFormat),
+		strings.TrimSpace(checksum),
+		strings.TrimSpace(id),
+		strings.TrimSpace(checksum),
+	)
+	if err != nil {
+		return false, fmt.Errorf("record template snapshot format: %w", err)
+	}
+	return rowsChanged(result, "record template snapshot format")
+}
+
+// RecordTemplatePull marks a template whose files this node just pulled
+// from the registry (EnsureTemplateLocal): pulled = 1, so a later save of
+// its snapshot here is never pushed over the producer's copy. The pulled
+// snapshot's format goes with it, tied to checksum, while the row still
+// holds that snapshot. ErrNotFound for a missing row.
+func (s *Store) RecordTemplatePull(ctx context.Context, id, checksum, snapshotFormat string) error {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE firecracker_templates
+		SET pulled = 1,
+			snapshot_format = CASE WHEN snapshot_checksum = ? THEN ? ELSE snapshot_format END,
+			snapshot_format_checksum = CASE WHEN snapshot_checksum = ? THEN ? ELSE snapshot_format_checksum END
+		WHERE id = ?
+	`,
+		strings.TrimSpace(checksum),
+		strings.TrimSpace(snapshotFormat),
+		strings.TrimSpace(checksum),
+		strings.TrimSpace(checksum),
+		strings.TrimSpace(id),
+	)
+	if err != nil {
+		return fmt.Errorf("record template pull: %w", err)
+	}
+	changed, err := rowsChanged(result, "record template pull")
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // UpdateTemplateSnapshotFailed records the snapshot-phase error and flips
@@ -5186,7 +5272,8 @@ func (s *Store) ListTemplatesPendingPush(ctx context.Context) ([]*models.Templat
 			snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
 			snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
 			has_overlay, push_state, push_error, registry_ref, push_digest,
-			snapshot_nested_virt, snapshot_nested_virt_checksum
+			snapshot_nested_virt, snapshot_nested_virt_checksum,
+			snapshot_format, snapshot_format_checksum, pulled
 		FROM firecracker_templates
 		WHERE (push_state IN ('pending', 'error')
 			OR (push_state = 'pushing' AND (push_claimed_at IS NULL OR push_claimed_at <= ?)))
@@ -5235,7 +5322,8 @@ func (s *Store) ListUnhealthyTemplates(ctx context.Context) ([]*models.Template,
 			snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
 			snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
 			has_overlay, push_state, push_error, registry_ref, push_digest,
-			snapshot_nested_virt, snapshot_nested_virt_checksum
+			snapshot_nested_virt, snapshot_nested_virt_checksum,
+			snapshot_format, snapshot_format_checksum, pulled
 		FROM firecracker_templates
 		WHERE status = ?
 		ORDER BY created_at ASC, id ASC
@@ -5275,7 +5363,8 @@ func (s *Store) ListTemplatesReadyBefore(ctx context.Context, cutoff time.Time) 
 			snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
 			snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
 			has_overlay, push_state, push_error, registry_ref, push_digest,
-			snapshot_nested_virt, snapshot_nested_virt_checksum
+			snapshot_nested_virt, snapshot_nested_virt_checksum,
+			snapshot_format, snapshot_format_checksum, pulled
 		FROM firecracker_templates
 		WHERE status = ?
 		  AND ready_at IS NOT NULL
@@ -5419,7 +5508,8 @@ func (s *Store) ListGCEligibleTemplates(ctx context.Context, olderThan time.Time
 			snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
 			snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
 			has_overlay, push_state, push_error, registry_ref, push_digest,
-			snapshot_nested_virt, snapshot_nested_virt_checksum
+			snapshot_nested_virt, snapshot_nested_virt_checksum,
+			snapshot_format, snapshot_format_checksum, pulled
 		FROM firecracker_templates
 		WHERE status NOT IN (?, ?, ?) AND updated_at < ? AND id NOT IN (
 			SELECT template_id FROM sandboxes WHERE template_id <> ''
@@ -6488,7 +6578,8 @@ func scanTemplate(scanner interface {
 	var readyAt sql.NullTime
 	var hasSnapshot int
 	var hasOverlay int
-	var nestedVirtChecksum string
+	var nestedVirtChecksum, formatChecksum string
+	var pulled int
 	err := scanner.Scan(
 		&template.ID,
 		&template.Image,
@@ -6514,6 +6605,9 @@ func scanTemplate(scanner interface {
 		&template.PushDigest,
 		&template.SnapshotNestedVirt,
 		&nestedVirtChecksum,
+		&template.SnapshotFormat,
+		&formatChecksum,
+		&pulled,
 	)
 	if err != nil {
 		return nil, err
@@ -6525,6 +6619,12 @@ func scanTemplate(scanner interface {
 	if nestedVirtChecksum != template.SnapshotChecksum {
 		template.SnapshotNestedVirt = ""
 	}
+	// The same for the snapshot format: a snapshot saved by a release that
+	// does not record it is in whatever format that release's binary wrote.
+	if formatChecksum != template.SnapshotChecksum {
+		template.SnapshotFormat = ""
+	}
+	template.Pulled = pulled != 0
 	template.CreatedAt = template.CreatedAt.UTC()
 	template.UpdatedAt = template.UpdatedAt.UTC()
 	if readyAt.Valid {

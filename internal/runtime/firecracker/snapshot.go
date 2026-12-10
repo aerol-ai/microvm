@@ -65,6 +65,12 @@ type TemplateSnapshotResult struct {
 	// is at the request's OutOverlayPath. The checksum then has its third
 	// part, the image's digest.
 	RootOverlay bool
+	// SnapshotFormat is the Firecracker snapshot format the snapshot is in:
+	// the format of the binary that ran the template's VM, read as Create
+	// reads a VM's (startedSnapshotFormat). Unknown when no probe had
+	// worked or the binary's file changed around the VM's start; the
+	// daemon's next start asks the binary about the file instead.
+	SnapshotFormat firecracker.SnapshotFormat
 }
 
 // snapshotVMMIDPrefix scopes the synthetic sandbox ID used for the
@@ -214,7 +220,13 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 		}
 	}()
 
-	// Step 5: start the VMM and wait for its API socket.
+	// Step 5: start the VMM and wait for its API socket. The snapshot is
+	// in the format of the binary this VM runs: the latch is read before
+	// the process starts and checked against the binary's file once the
+	// socket is up, as Create does for a VM (snapshot_format.go). Read any
+	// earlier, a binary swapped as the VMM starts would be recorded under
+	// the old file's format.
+	formatProbe := d.latchedProbe()
 	if err := handle.Start(ctx); err != nil {
 		return nil, fmt.Errorf("firecracker snapshot: vmm start: %w", err)
 	}
@@ -223,6 +235,7 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 		return nil, fmt.Errorf("firecracker snapshot: wait api socket: %w (stderr: %s)",
 			err, handle.StderrTail())
 	}
+	snapshotFormat := d.startedSnapshotFormat(formatProbe)
 
 	// Step 6: REST orchestration. Order mirrors Create's configureVMM,
 	// with three differences:
@@ -469,6 +482,7 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 		Checksum:        checksum,
 		NestedVirt:      string(d.hostNestedVirt()),
 		RootOverlay:     rootOverlay,
+		SnapshotFormat:  snapshotFormat,
 	}, nil
 }
 

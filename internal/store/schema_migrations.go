@@ -145,6 +145,28 @@ var newerSchemaMigrations = []schemaMigration{
 		}
 		return nil
 	}},
+	// 18: each template snapshot's Firecracker snapshot format ("v9.0.0";
+	// pkg/firecracker.SnapshotFormat), the snapshot checksum it was
+	// recorded for, and whether this node pulled the template's files from
+	// the registry (plans/firecracker-v1.18-kvm.md §4.4). Added columns
+	// only: the previous release ignores them, and their defaults are what
+	// every older row means: format unknown (the start sweep asks the
+	// binary once), and not pulled. Safe at open, no backfill. The checksum
+	// covers a rollback, as for migration 15: the previous release saves a
+	// snapshot again without touching the format, the checksums then
+	// differ, and scanTemplate reads the format as unknown.
+	{number: 18, name: "template_snapshot_format", n1Safe: true, applyTx: func(ctx context.Context, tx *sql.Tx) error {
+		for _, stmt := range []string{
+			`ALTER TABLE firecracker_templates ADD COLUMN snapshot_format TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE firecracker_templates ADD COLUMN snapshot_format_checksum TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE firecracker_templates ADD COLUMN pulled INTEGER NOT NULL DEFAULT 0;`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		return nil
+	}},
 }
 
 // ErrSchemaFromNewerRelease is Open's error for a database on which a newer

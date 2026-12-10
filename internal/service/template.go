@@ -109,6 +109,10 @@ type TemplateSnapshotResult struct {
 	// overlay image is at OutOverlayPath. The checksum says so too (its
 	// third part, firecracker.HasRootOverlay), and is what the row keeps.
 	RootOverlay bool
+	// SnapshotFormat is the Firecracker snapshot format the snapshot is in
+	// (pkg/firecracker.SnapshotFormat; "" unknown), recorded on the row
+	// with the checksum.
+	SnapshotFormat string
 }
 
 // TemplateSnapshotOverlayPath is the overlay image every sandbox made from
@@ -399,7 +403,7 @@ func (s *Service) kickTemplateBuild(template *models.Template) {
 		// the placeholder logic keep has_overlay=0 via the column
 		// default, and the runtime rejects an overlay request against
 		// them with a clear "rebuild template" error.
-		if uerr := s.store.UpdateTemplateSnapshotReady(ctx, id, memOut, stateOut, snapshotSize, snap.Checksum, cid, true, snap.NestedVirt); uerr != nil {
+		if uerr := s.store.UpdateTemplateSnapshotReady(ctx, id, memOut, stateOut, snapshotSize, snap.Checksum, cid, true, snap.NestedVirt, snap.SnapshotFormat); uerr != nil {
 			s.logger.Warn("template build: snapshot ready update failed", "template_id", id, "error", uerr)
 			// Don't try to roll back — the on-disk artifacts are valid,
 			// the row is just stale. Operators can re-trigger the build.
@@ -423,6 +427,7 @@ func (s *Service) kickTemplateBuild(template *models.Template) {
 			SnapshotChecksum: snap.Checksum,
 			VsockCID:         cid,
 			NestedVirt:       snap.NestedVirt,
+			SnapshotFormat:   snap.SnapshotFormat,
 			WritableRoot:     snap.RootOverlay,
 			CreatedAt:        time.Now().UTC(),
 		}); mErr != nil {
@@ -442,6 +447,9 @@ type templateManifest struct {
 	SnapshotChecksum string `json:"snapshot_checksum"`
 	VsockCID         uint32 `json:"vsock_cid"`
 	NestedVirt       string `json:"nested_virt,omitempty"`
+	// SnapshotFormat is the Firecracker snapshot format of the snapshot
+	// ("v9.0.0"); empty when not known.
+	SnapshotFormat string `json:"snapshot_format,omitempty"`
 	// WritableRoot: the template's sandboxes have a writable root on their
 	// overlay disk. False for a template built before that, whose
 	// sandboxes can write only to /tmp.
