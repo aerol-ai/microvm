@@ -129,6 +129,12 @@ func TestDetachAddressHeldAcrossVersions(t *testing.T) {
 		{"a sandboxd from before the field", func() error {
 			return c.call(ctx, opDetach, oldDetachPayload{ID: "sb", IP: ipA}, nil)
 		}, 0},
+		// The wire name is the contract between versions: a rename on both
+		// sides would pass the other cases and break a node whose sandboxd
+		// and gateway differ in version.
+		{"the field by its wire name", func() error {
+			return c.call(ctx, opDetach, json.RawMessage(`{"id":"sb","ip":"`+ipA.String()+`","address_held":true}`), nil)
+		}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g.mu.Lock()
@@ -151,6 +157,9 @@ func TestDetachAddressHeldAcrossVersions(t *testing.T) {
 	held, err := json.Marshal(detachPayload{ID: "sb", IP: ipA, AddressHeld: true})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if want := `{"id":"sb","ip":"` + ipA.String() + `","address_held":true}`; string(held) != want {
+		t.Fatalf("a held detach is %s, want %s", held, want)
 	}
 	var old oldDetachPayload
 	if err := json.Unmarshal(held, &old); err != nil || old.ID != "sb" || old.IP != ipA {

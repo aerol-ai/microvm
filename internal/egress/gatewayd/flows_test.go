@@ -221,8 +221,28 @@ func TestReadFlowsPublishesToTheHolderAtTheTime(t *testing.T) {
 
 // TestReadFlowsCountsARefusalOnce: one refusal read under two names, a
 // sandbox's and no one's, counts once in the denied totals, under the name
-// its first read gave; the sandbox still gets its event.
+// its first read gave; the sandbox still gets its event. A refusal by the
+// address's next holder counts again, however soon after the last
+// holder's it comes: under its name once a read can place it, as no one's
+// before then.
 func TestReadFlowsCountsARefusalOnce(t *testing.T) {
+	// handover: a is refused, the gateway reads it, and b takes the address
+	// and is refused the same destination gap later.
+	handover := func(gap time.Duration) func(f *flowDaemon) {
+		return func(f *flowDaemon) {
+			f.attach(allowSpec("a", flowIP))
+			f.clk.Add(time.Second)
+			f.refused(flowIP, 9001)
+			f.d.readFlows()
+			f.detach("a", flowIP)
+			f.attach(allowSpec("b", flowIP))
+			f.clk.Add(gap)
+			f.refused(flowIP, 9001)
+			f.d.readFlows()
+			f.clk.Add(time.Second)
+			f.d.readFlows()
+		}
+	}
 	for _, tc := range []struct {
 		name                  string
 		run                   func(f *flowDaemon)
@@ -282,6 +302,14 @@ func TestReadFlowsCountsARefusalOnce(t *testing.T) {
 			f.clk.Add(time.Second)
 			f.d.readFlows()
 		}, map[string][]uint16{"a": {9001}, "b": {9001}}, 2, 0},
+		// Too soon after the handover to be surely b's (the read's 50 ms
+		// slack), but a new packet all the same.
+		{"the next holder's refusal 40 ms after it took the address", handover(40 * time.Millisecond),
+			map[string][]uint16{"a": {9001}}, 1, 1},
+		{"the next holder's refusal 60 ms after it took the address", handover(60 * time.Millisecond),
+			map[string][]uint16{"a": {9001}, "b": {9001}}, 2, 0},
+		{"the next holder's refusal 200 ms after it took the address", handover(200 * time.Millisecond),
+			map[string][]uint16{"a": {9001}, "b": {9001}}, 2, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFlowDaemon(t)
@@ -295,6 +323,72 @@ func TestReadFlowsCountsARefusalOnce(t *testing.T) {
 					counts["firewall_reject"], reasonUnattributed, counts[reasonUnattributed], tc.rejects, tc.unattributed)
 			}
 		})
+	}
+}
+
+// TestCountMarkSamePacket: a read is the counted packet again unless it
+// names another sandbox (one packet is never credited to two) or surely
+// passed after it (egress.Flow.After). Through readFlows a packet two
+// sandboxes are credited with is always far enough apart for the time
+// alone; the sandbox rule holds whatever the times say.
+func TestCountMarkSamePacket(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	// read is a fast read of a packet at t0+d, credited to id.
+	read := func(id string, d time.Duration) egress.Flow {
+		at := t0.Add(d)
+		return egress.Flow{SandboxID: id, At: at, Earliest: at.Add(-50 * time.Millisecond), Latest: at.Add(50 * time.Millisecond)}
+	}
+	for _, tc := range []struct {
+		name    string
+		counted egress.Flow
+		read    egress.Flow
+		same    bool
+	}{
+		{"the same sandbox's read again", read("a", 0), read("a", 0), true},
+		{"no one's, then placed", read("", 0), read("a", 0), true},
+		{"placed, then no one's", read("a", 0), read("", 0), true},
+		{"another sandbox, at the same time", read("a", 0), read("b", 0), false},
+		{"another sandbox, a jiffy later", read("a", 0), read("b", 10*time.Millisecond), false},
+		{"no one's, 40 ms later", read("a", 0), read("", 40*time.Millisecond), false},
+		{"no time, read again", egress.Flow{}, egress.Flow{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := (countMark{id: tc.counted.SandboxID, latest: tc.counted.Latest}).samePacket(tc.read); got != tc.same {
+				t.Fatalf("samePacket = %v, want %v", got, tc.same)
+			}
+		})
+	}
+}
+
+// TestReadFlowsCountsTheNextHolderAfterASlowRead: a's refusal was counted
+// as no one's from a read that took a second, so its window reaches past
+// b's refusal. A fast read then places it with a, and b's refusal counts
+// under b's name, though the times alone can't tell it from a's. The slow
+// read's mark is set by hand: in the test kernel a handover can't happen
+// inside a read.
+func TestReadFlowsCountsTheNextHolderAfterASlowRead(t *testing.T) {
+	f := newFlowDaemon(t)
+	f.attach(allowSpec("a", flowIP))
+	f.clk.Add(time.Second)
+	f.refused(flowIP, 9001)
+	at := f.clk.Now()
+	f.clk.Add(100 * time.Millisecond)
+	f.detach("a", flowIP)
+	f.attach(allowSpec("b", flowIP))
+	el := egress.Elem{Src: flowIP, Dst: flowDst, Port: 9001}
+	f.d.statsMu.Lock()
+	f.d.seenRejected[seenFlow{el: el}] = f.clk.Now()
+	f.d.counted[el] = countMark{latest: at.Add(time.Second + 50*time.Millisecond), read: f.clk.Now()}
+	f.d.statsMu.Unlock()
+	f.d.readFlows() // a's: the same packet, now placed
+	f.clk.Add(100 * time.Millisecond)
+	f.refused(flowIP, 9001)
+	f.d.readFlows()
+	if got := f.rejects(); fmt.Sprint(got) != fmt.Sprint(map[string][]uint16{"a": {9001}, "b": {9001}}) {
+		t.Fatalf("firewall_reject events = %v, want a's and b's", got)
+	}
+	if n := f.d.DeniedCounts()["firewall_reject"]; n != 1 {
+		t.Fatalf("firewall_reject counted %d, want 1 (b's; a's was counted as no one's)", n)
 	}
 }
 

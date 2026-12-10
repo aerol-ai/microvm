@@ -364,12 +364,38 @@ func TestKernelDataPath(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// read9000 reads the element again.
+		read9000 := func() Flow {
+			again, err := g.ReadFlows(SetRejectedFlows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range again {
+				if f.Src == sbx && f.Port == 9000 {
+					return f
+				}
+			}
+			t.Fatalf("no flow for %s: %+v", remote9000, again)
+			return Flow{}
+		}
 		found := false
 		for _, f := range flows {
 			if f.Src != sbx || f.Port != 9000 {
 				continue
 			}
 			found = true
+			// gatewayd counts a refusal once by these: a later read of the
+			// same packet is not after the first, one of a new packet is.
+			time.Sleep(time.Second)
+			if again := read9000(); again.After(f) || f.After(again) {
+				t.Fatalf("two reads of one packet, %+v and %+v, look like two packets", f, again)
+			}
+			if got := dialFromSandbox(t, remote9000); got != "REFUSED" {
+				t.Fatalf("got %s, want REFUSED", got)
+			}
+			if next := read9000(); !next.After(f) {
+				t.Fatalf("a new packet's read %+v is not after the last one's %+v", next, f)
+			}
 			if f.SandboxID != "sb" {
 				t.Fatalf("flow %+v not credited to sb", f)
 			}

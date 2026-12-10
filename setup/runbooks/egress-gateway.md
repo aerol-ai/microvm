@@ -241,23 +241,31 @@ sandboxes come and go, so the gateway files a note under the sandbox that
 held the address when the packet was sent, never under whoever holds it at
 the read. It keeps that history only in memory. A sandbox that has left
 keeps its notes only when sandboxd detached it while it still had its
-address. That is a destroy on every runtime but the Docker case below, and
-a running sandbox moved off a hostname policy. A note is counted here
-instead when it can't be placed for sure:
+address: a destroy on every runtime except a Docker container with no
+pause netns (below), and a running sandbox moved off a hostname policy. A
+note is counted here instead when it can't be placed for sure:
 
 - the address changed hands within about 50 ms of the packet, or a slow
   read of the notes (on a node with very many of them) left the time too
   unsure;
-- sandboxd detached the sandbox only after the runtime freed the address,
-  so the note could be the next sandbox's. That is a Docker container on
-  Docker's own addresses (no pause netns), and any detach that failed and
-  was retried;
+- sandboxd detached the sandbox only after its address was freed, so the
+  note could be the next sandbox's. That is a Docker container with no
+  pause netns (every gVisor sandbox on Docker) at a destroy, stop, die or
+  OOM, and any detach that failed and was retried (every 5 s);
 - the address passed to a new sandbox before the old one was detached, or
   a sandboxd Sync dropped the sandbox or moved it to another address;
 - the gateway restarted, and the packet was sent before sandboxd synced it
   again;
 - the address was reused by more than 64 sandboxes within 2 minutes (the
   gateway keeps only the newest 64).
+
+A known gap: when an address is freed before its sandbox's detach lands,
+the gateway still takes the old sandbox as the holder until then. A note
+the next sandbox at that address makes in that time, read before the
+detach lands, goes to the old sandbox's audit log, not here. The time is
+the rest of the teardown after a destroy, the handling of Docker's die
+event after a stop, crash or OOM, and 5 s or more after a failed detach.
+TODOS.md tracks the fix.
 
 A short burst after a gateway restart is normal, and so is a small rate on
 a node that runs Docker containers without a pause netns. A steady rate

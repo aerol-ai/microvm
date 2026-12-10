@@ -92,13 +92,15 @@ type Daemon struct {
 	// holder's refusal to a destination an earlier holder was refused
 	// still reaches the new holder's audit.
 	seenRejected map[seenFlow]time.Time
-	// counted is, for each rejected_flows element, the bounds of the last
-	// packet read for it (and when it was last read). A packet can be read
-	// under two names, a sandbox's and no one's, as its holder's time at
-	// the address ends or a slow read widens its bounds; it counts once,
-	// under the reason its first read gave. Two holders' packets never
-	// share bounds (their times don't overlap), so a new holder's refusal
-	// still counts.
+	// counted is, for each rejected_flows element, the read its last
+	// counted packet was counted from (and when the element was last
+	// read). A packet can be read under two names, a sandbox's and no
+	// one's, as its holder's time at the address ends or a slow read
+	// widens its window; it counts once, under the reason its first read
+	// gave. A read is a new packet when it names another sandbox than the
+	// counted one, or surely passed after it (countMark.samePacket): so the
+	// next holder's refusal counts even moments after the last holder's,
+	// under its name or, if no one's time surely holds it, as no one's.
 	counted map[egress.Elem]countMark
 
 	// lastContact is when sandboxd last sent a request (unix nanoseconds);
@@ -806,17 +808,25 @@ type seenFlow struct {
 	el egress.Elem
 }
 
-// countMark is the last packet read for an element (Daemon.counted).
+// countMark is the last packet counted for an element (Daemon.counted):
+// the sandbox a read of it named ("" while none has), the Latest of the
+// read it was counted from, and when the element was last read. Only what
+// samePacket needs: the map can hold every element of a full set.
 type countMark struct {
-	earliest, latest time.Time
-	read             time.Time
+	id           string
+	latest, read time.Time
 }
 
-// samePacket reports whether f may be the packet m was counted for: their
-// bounds overlap. An element the kernel gave no time left has no bounds,
-// and is the same packet as another such read.
+// samePacket reports whether f may be the packet m was counted for. Not
+// when f names another sandbox: a read credits a packet only inside one
+// holder's time at the address, and two holders' times never overlap, so
+// one packet is never credited to two sandboxes. Not when f surely passed
+// after it (Flow.After).
 func (m countMark) samePacket(f egress.Flow) bool {
-	return !f.Latest.Before(m.earliest) && !m.latest.Before(f.Earliest)
+	if m.id != "" && f.SandboxID != "" && m.id != f.SandboxID {
+		return false
+	}
+	return !f.After(egress.Flow{Latest: m.latest})
 }
 
 // readFlows turns new @rejected_flows elements into firewall_reject audit
@@ -840,10 +850,15 @@ func (d *Daemon) readFlows() {
 			m, marked := d.counted[el]
 			fresh := !marked || !m.samePacket(f)
 			count := !seen && fresh
-			if fresh {
+			switch {
+			case fresh:
 				// A repeat by the same sandbox is not counted again, but its
 				// packet is the one a later read may see under another name.
-				m.earliest, m.latest = f.Earliest, f.Latest
+				m.id, m.latest = f.SandboxID, f.Latest
+			case f.SandboxID != "":
+				// The packet was counted as no one's and is now placed: a
+				// read under another sandbox's name is then a new packet.
+				m.id = f.SandboxID
 			}
 			m.read = now
 			d.counted[el] = m

@@ -397,6 +397,39 @@ func TestReadFlowsDatesThePacket(t *testing.T) {
 	}
 }
 
+// TestFlowAfter: a read is a new packet only when it surely passed after
+// the other read. Two reads of one packet, each off by up to a jiffy, never
+// are; a slow read's window keeps out what passed inside it.
+func TestFlowAfter(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	// read is a read of a packet at t0+at that took took.
+	read := func(at, took time.Duration) Flow {
+		f := Flow{At: t0.Add(at)}
+		f.Earliest, f.Latest = f.At.Add(-flowClockSlack), f.At.Add(took+flowClockSlack)
+		return f
+	}
+	for _, tc := range []struct {
+		name  string
+		f, g  Flow
+		after bool
+	}{
+		{"the same estimate", read(0, 0), read(0, 0), false},
+		{"a jiffy off each way", read(19*time.Millisecond, 0), read(0, 0), false},
+		{"further apart than two reads of one packet", read(20*time.Millisecond, 0), read(0, 0), true},
+		{"inside a slow read's window", read(110*time.Millisecond, 0), read(0, 100*time.Millisecond), false},
+		{"past a slow read's window", read(120*time.Millisecond, 0), read(0, 100*time.Millisecond), true},
+		{"before", read(0, 0), read(40*time.Millisecond, 0), false},
+		{"no time", Flow{}, read(0, 0), false},
+		{"after a read with no time", read(0, 0), Flow{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.f.After(tc.g); got != tc.after {
+				t.Fatalf("After = %v, want %v", got, tc.after)
+			}
+		})
+	}
+}
+
 // TestReadFlowsForgetsOldTenures: a holder's time at an address is kept
 // only while an element it made can still be alive.
 func TestReadFlowsForgetsOldTenures(t *testing.T) {

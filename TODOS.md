@@ -1461,29 +1461,77 @@ the skip.
 
 ---
 
-## A Docker container on Docker's own address can briefly show its next holder's refusals (audit, egress)
+## An address freed before sandboxd detaches its sandbox can file the next holder's refusals in the old sandbox's log (audit, egress, multi-tenant)
 
-- **What:** a gateway-mode Docker sandbox with no pause netns (one that
-  moved to a hostname policy after a create without rules) frees its
-  address inside `rt.Destroy`, before sandboxd's teardown Detach. Its
-  gateway entry stays until that Detach lands. A refusal of the address's
-  next holder in that gap is read as the old sandbox's, as the current
-  holder, and lands in its audit log. Once the Detach lands (with
-  `egress.AddressFreed`), nothing more goes to the old sandbox. Every
-  other runtime calls `ReleasingAddress` before it frees the address, so
-  the gap is only this shape. The gap is as long as the teardown after
-  `rt.Destroy` (milliseconds), and the next holder must reach the same
-  destination's refused port in it.
-- **Why left out:** closing it means a Docker destroy that tells the
-  observer before `removeContainer` frees the IPAM address (kill, then
-  `NotifyReleasingAddress`, then remove), which changes the destroy path
-  of a driver this PR doesn't otherwise touch.
+- **What:** the gateway files a `firewall_reject` under the sandbox that
+  held the source address when the refusal happened
+  (`Gateway.ReadFlows`), and it learns that a sandbox left only from
+  sandboxd's Detach. When the address is freed before that Detach lands,
+  the gateway still has the old sandbox as the holder. If the next sandbox
+  gets the address in that gap and is refused, a flow read in the gap
+  files the refusal (its destination address and port) in the old
+  sandbox's audit log: one tenant's destinations in another's log. Once
+  the Detach lands (with `egress.AddressFreed`), nothing more goes to the
+  old sandbox. Three paths leave such a gap:
+  1. **Destroy of a Docker sandbox with no pause netns.** That is every
+     gVisor sandbox on the Docker engine: the pause netns that keeps the
+     address past the workload is runc only (`needsOwnPause` in
+     `pkg/docker/netns_pause_on_demand.go`, and the pool's adopt in
+     `Client.Create`, `pkg/docker/client.go`). It is also a runc sandbox
+     that moved to a hostname policy after a create without rules. Docker
+     frees the address in `removeContainer`, inside `rt.Destroy`, before
+     sandboxd's teardown Detach.
+  2. **Stop, die and OOM of those same sandboxes.** Docker frees the
+     address when the container stops; sandboxd hears of it only from the
+     die event. `markSandboxStopped` (`internal/service/events.go`) then
+     deletes the Caddy routes and clears the iptables rules before
+     `teardownSandboxEgress` sends the Detach.
+  3. **A failed Detach, on any runtime.** When the Detach that
+     `gatewayReleaser.ReleasingAddress` sends fails, it is queued and the
+     runtime frees the address anyway. The retry (`retryTerminalDetaches`
+     in `internal/service/egress_gateway.go`) runs on the supervisor's
+     5 s tick, later if the gateway stays unreachable.
+- **A race that widens it:** a Docker sandbox with no pause that dies just
+  as its policy leaves gateway mode is detached with `egress.AddressHeld`
+  (`egress_policy_update.go`, which takes the sandbox to be running). The
+  gateway then keeps the old sandbox's time at the address up to that
+  Detach, so later reads too, not only those in the gap, file the next
+  holder's refusals from the gap under it.
+- **How big:** the gap runs from the free to the Detach landing: the
+  teardown after `rt.Destroy`; or the die event's delivery, a Caddy call
+  and the rule clears; or 5 s and more for a failed Detach. A refusal lands
+  in the wrong log only if the next holder gets the same address in the
+  gap, is refused, and a flow read (every 2 s) falls in it. That is much
+  narrower than before this fix: the gateway filed every refusal under
+  whoever held the address at the read, on every runtime, for the
+  2 minutes a flow element lives, so a next holder got its last holder's
+  refusals as a matter of course.
+- **Where to start:**
+  1. Docker destroy order: for a container with no pause, shut the
+     address with the driver's block-all, call `NotifyReleasingAddress`
+     (the releaser then detaches with `egress.AddressHeld`), and only then
+     remove the container. The block-all keeps the workload shut once the
+     gateway no longer enforces for it.
+  2. Stop, die and OOM: the address is freed before sandboxd knows, so
+     sandboxd can only narrow this one, by sending the Detach first in
+     `markSandboxStopped`. Closing it needs the address to outlive the
+     workload, as the runc pause netns does: something like it for gVisor
+     (runsc builds its own network stack, so it can't join one today).
+  3. Failed Detach: retry it at once, a few times with a short backoff,
+     before `ReleasingAddress` returns and the runtime frees the address;
+     or let `ReleasingAddress` fail the destroy, so the address stays held
+     until the Detach lands.
+  4. The policy-update race: send `egress.AddressHeld` there only for a
+     sandbox whose address outlives its workload (not a Docker sandbox
+     with no pause), or check the container still runs under the
+     sandbox's policy lock first.
 - **Also:** `podStartGate.ReleasingAddress` (`egress_pod.go`) and
   `kmsStartGate.ReleasingAddress` (`confidential_kms_egress.go`) run before
   the address is freed too, but send `egress.AddressFreed`, so a sandbox
   that leaves through them keeps no flows. Sending `egress.AddressHeld`
   there is safe once each is checked to run before the free on every path.
-- **Effort:** human S / CC S. **Priority:** P3.
+- **Effort:** human M / CC M. **Priority:** P2 (multi-tenant: one tenant's
+  refused destinations can reach another tenant's audit log).
 
 ---
 

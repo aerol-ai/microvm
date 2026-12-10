@@ -16,6 +16,11 @@ const FlowSetTTL = 2 * time.Minute
 // so the estimate can be off by about one either way.
 const flowClockSlack = 50 * time.Millisecond
 
+// flowReadSpread is the most two reads of one packet can disagree on when
+// it passed: each read's count of the time left can be off by a jiffy, and
+// a jiffy is 10 ms at the most (HZ=100).
+const flowReadSpread = 2 * 10 * time.Millisecond
+
 // Flow is one element of a dynamic flow set, credited to the sandbox that
 // held its source address when the element's last packet passed.
 type Flow struct {
@@ -37,6 +42,17 @@ type Flow struct {
 	// Earliest and Latest bound when the last packet passed, the slack
 	// included: two reads of one packet always give overlapping bounds.
 	Earliest, Latest time.Time
+}
+
+// After reports whether f's last packet surely passed after g's: f's
+// earliest time, the slack left out, is later than g's latest by more
+// than two reads of one packet can disagree (flowReadSpread). So f is a
+// new packet of the element, not g's read again. Two reads of one packet
+// never are; packets close together may not be either. A read with no
+// time (At zero) is never after another; one with time is after one
+// without.
+func (f Flow) After(g Flow) bool {
+	return !f.At.IsZero() && f.At.Sub(g.Latest.Add(-flowClockSlack)) >= flowReadSpread
 }
 
 // tenure is one sandbox's time at a source address, kept for a while after

@@ -308,6 +308,11 @@ func TestCreateGatewayAttachFailureRollsBack(t *testing.T) {
 	if len(gw.detached) == 0 {
 		t.Fatal("rollback must detach from the gateway")
 	}
+	// The rollback detaches after the destroy, when the runtime has freed
+	// the address: it must not say the sandbox still has it.
+	if held := gw.heldFor(rt.destroyIDs[0]); len(held) == 0 || slices.Contains(held, egress.AddressHeld) {
+		t.Fatalf("rollback detach held flags %v, want only %v", held, egress.AddressFreed)
+	}
 	if slices.Contains(rt.clearNetworkBlockEgresses, "10.0.0.2") {
 		t.Fatal("the driver block must never be lifted without an attach")
 	}

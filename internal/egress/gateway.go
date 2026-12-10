@@ -626,10 +626,12 @@ func (g *Gateway) Detach(id string, ip netip.Addr, held bool) error {
 // clean is sandboxd's word that the sandbox still has its address as it
 // leaves (a Detach with AddressHeld): the flow elements made there until
 // now still go to it. Every other purge is not clean, and nothing more is
-// credited to the old holder: a Detach after the runtime freed the address
-// (Docker's own address on a plain container, a retried Detach), or a new
-// owner's Attach. In those the address may have reached another sandbox
-// while this one's entry was still there.
+// credited to the old holder: a Detach after the address was freed (a
+// Docker container with no pause netns, such as gVisor, at a destroy,
+// stop or die; a retried Detach), or a new owner's Attach. In those the
+// address may have reached another sandbox while this one's entry was
+// still there (TODOS.md: an address freed before sandboxd detaches its
+// sandbox).
 func (g *Gateway) purge(id string, clean bool) error {
 	g.mu.RLock()
 	old := g.byID[id]
