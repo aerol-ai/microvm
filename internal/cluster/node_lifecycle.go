@@ -267,7 +267,7 @@ func (c *Cluster) doNodeLifecycleJSON(ctx context.Context, client *http.Client, 
 	if c.patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.patToken)
 	}
-	resp, err := client.Do(req)
+	resp, err := DoPeer(client, req)
 	if err != nil {
 		return fmt.Errorf("cluster: node request: %w", err)
 	}

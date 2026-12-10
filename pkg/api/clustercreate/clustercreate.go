@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -544,13 +543,19 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 			writeMsg(w, http.StatusBadRequest, "sandbox spec too large to replicate across the cluster: "+err.Error())
 			return Decision{}, false
 		}
-		// An error the API table knows (a leader change, a cluster TLS
-		// failure, ...) gets that table's answer, as on every other route:
-		// its status, Retry-After and fixed words. Those words matter here:
-		// a leader-forward error names the leader's internal address, and a
-		// TLS one the certificate's host names.
-		if WriteClassifiedError(w, err, writeError, opts.Logger) ||
-			WritePeerCallFailure(w, err, "reserve placement", writeError, opts.Logger) {
+		// A reserve whose call between nodes failed, whether it never
+		// reached the other node or its answer was lost, or whose deadline
+		// ended during one, is a 503 with Retry-After, ahead of the API
+		// table (which answers a lost reply with a 502 or a 504): no create
+		// has run yet, and a reservation the call may have written expires
+		// by its TTL, or is the one a retry with the same id refreshes.
+		// Any other error the API table knows (a leader change, a cluster
+		// TLS failure, ...) gets that table's answer, as on every other
+		// route: its status, Retry-After and fixed words. Those words
+		// matter here: a leader-forward error names the leader's internal
+		// address, and a TLS one the certificate's host names.
+		if WritePeerCallFailure(w, err, "reserve placement", writeError, opts.Logger) ||
+			WriteClassifiedError(w, err, writeError, opts.Logger) {
 			return Decision{}, false
 		}
 		writeMsg(w, http.StatusServiceUnavailable, "cluster: reserve placement failed: "+err.Error())
@@ -627,15 +632,17 @@ func WriteClassifiedError(w http.ResponseWriter, err error, writeError ErrorWrit
 }
 
 // WritePeerCallFailure answers a create step (what: "reserve placement",
-// "placement commit") that failed in a call between cluster nodes that
-// Classify does not know, and reports whether it did: a transport error
-// (it holds a *url.Error, whose text names a peer's internal address and
-// can carry certificate details), or the step's deadline ending during
-// the call (a slow leader). It logs the whole error and sends fixed words
-// with a short Retry-After: the next try can reach a healthy leader.
+// "placement commit", "secret seal") that failed in a call between cluster
+// nodes (cluster.DoPeer's ErrPeerUnavailable or ErrPeerReplyLost), or
+// whose deadline ended during one or during a Raft apply on this node, and
+// reports whether it did. It logs the whole error and sends fixed words
+// with a short Retry-After: the next try can reach a healthy leader. The
+// reserve calls it first, as nothing has run yet. The steps after the local
+// create call it after the API table, which answers a lost reply with a
+// 502 or a 504, so here they meet only a deadline on this node, after the
+// local create is rolled back.
 func WritePeerCallFailure(w http.ResponseWriter, err error, what string, writeError ErrorWriter, logger *slog.Logger) bool {
-	var ue *url.Error
-	if !errors.As(err, &ue) && !errors.Is(err, context.DeadlineExceeded) {
+	if !errors.Is(err, cluster.ErrPeerUnavailable) && !errors.Is(err, cluster.ErrPeerReplyLost) && !errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	if logger != nil {

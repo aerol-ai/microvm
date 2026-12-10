@@ -337,7 +337,7 @@ func (h *handlers) createSandboxOnSelectedNode(w http.ResponseWriter, r *http.Re
 			"sandbox_id", resp.Sandbox.ID, "err", sealErr)
 		clustercreate.RollbackLocalCreate(context.Background(), h.deps.Service, h.deps.Logger, resp.Sandbox.ID)
 		setCreateServerTiming(w, createStart, createTiming, h.deps.ContainerEngine)
-		apihttp.WriteError(w, http.StatusInternalServerError, clustercreate.FormatSealError(sealErr))
+		h.writeSealError(w, sealErr)
 		return
 	}
 	if secrets.IncarnationID == "" {
@@ -373,13 +373,29 @@ func (h *handlers) createSandboxOnSelectedNode(w http.ResponseWriter, r *http.Re
 	apihttp.WriteJSON(w, http.StatusCreated, resp)
 }
 
+// writeSealError answers a create whose seal (the secret seal and its
+// authoritative placement read) failed. An error the API table knows gets
+// that table's answer, the one the facades already give for the same
+// error: a call between nodes that never reached the other node is a 503
+// with Retry-After, one that may have run a 502 or a 504, both in fixed
+// words, not a 500 carrying the peer's address. A deadline that ended on
+// this node gets WritePeerCallFailure's 503. Any other keeps the
+// historical 500.
+func (h *handlers) writeSealError(w http.ResponseWriter, err error) {
+	if clustercreate.WriteClassifiedError(w, err, apihttp.WriteErrorCode, h.deps.Logger) ||
+		clustercreate.WritePeerCallFailure(w, err, "secret seal", apihttp.WriteErrorCode, h.deps.Logger) {
+		return
+	}
+	apihttp.WriteError(w, http.StatusInternalServerError, clustercreate.FormatSealError(err))
+}
+
 // writePromoteError answers a create whose placement commit failed. An
 // error the API table knows (a leader change, a cluster TLS failure, ...)
 // gets that table's answer: its status, Retry-After and fixed words, which
-// name no internal address or certificate host. A failed call between
-// nodes that the table does not know (a raw transport error, the commit's
-// deadline) gets fixed words with a short Retry-After. Any other keeps the
-// historical 503.
+// name no internal address or certificate host; a failed call between
+// nodes is one of its cases. A deadline that ended on this node (a Raft
+// apply) gets WritePeerCallFailure's fixed words with a short Retry-After.
+// Any other keeps the historical 503.
 func (h *handlers) writePromoteError(w http.ResponseWriter, err error) {
 	if clustercreate.WriteClassifiedError(w, err, apihttp.WriteErrorCode, h.deps.Logger) ||
 		clustercreate.WritePeerCallFailure(w, err, "placement commit", apihttp.WriteErrorCode, h.deps.Logger) {
@@ -398,7 +414,7 @@ func (h *handlers) writeOverlapCreateError(w http.ResponseWriter, err error) {
 				apihttp.WriteStoreAwareError(h.deps.Logger, w, of.Err)
 				return
 			}
-			apihttp.WriteError(w, http.StatusInternalServerError, clustercreate.FormatSealError(of.Err))
+			h.writeSealError(w, of.Err)
 			return
 		case clustercreate.OverlapPhasePromote:
 			if errors.Is(of.Err, cluster.ErrNameConflict) {

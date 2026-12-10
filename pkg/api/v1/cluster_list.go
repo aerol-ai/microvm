@@ -387,7 +387,7 @@ func clusterListFromPeer[T any](parent *http.Request, c cluster.Client, peer clu
 	}
 	access, _ := controlplane.AccessFromContext(parent.Context())
 	cluster.StampForward(req, access)
-	resp, err := client.Do(req)
+	resp, err := cluster.DoPeer(client, req)
 	if err != nil {
 		return nil, err
 	}
