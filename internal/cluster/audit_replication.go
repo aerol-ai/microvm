@@ -186,9 +186,16 @@ func fetchSandboxAuditFromPeer(ctx context.Context, client *http.Client, pat, se
 		return AuditPeerPage{}, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return AuditPeerPage{}, fmt.Errorf("peer returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if readErr != nil {
+		// A 2xx whose body broke off is a lost answer (ErrPeerReplyLost,
+		// from DoPeer's body). Read as a page it was worse than a decode
+		// error: a body cut before its first byte was an empty page, as if
+		// the peer held no events.
+		return AuditPeerPage{}, fmt.Errorf("peer audit: %w", readErr)
 	}
 	var page AuditPeerPage
 	if len(body) == 0 {

@@ -692,10 +692,10 @@ func TestCutEdges(t *testing.T) {
 // between nodes answers with its store's own 503 and Retry-After, above the
 // peer-call cases. Egress profiles, identity and team quotas put the
 // error's text in that answer. The text is cluster.DoPeer's, so it names no
-// IP or port, for a refused dial, a peer that dropped the call, and a call
-// that ran out of time. The errors come
-// from real calls to loopback peers, wrapped as the cluster client and each
-// service wrap them.
+// IP or port, for a refused dial, a peer that dropped the call, a call that
+// ran out of time, and an answer whose body broke off or ran out of time
+// partway (DoPeer's body). The errors come from real calls to loopback
+// peers, wrapped as the cluster client and each service wrap them.
 func TestLeaderForwardedWritesNameNoAddress(t *testing.T) {
 	closed, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -722,11 +722,14 @@ func TestLeaderForwardedWritesNameNoAddress(t *testing.T) {
 		_, err = cluster.DoPeer(client, req)
 		return err
 	}
+	cut, stalled, read := peerReplyBodyFailures(t)
 	address := regexp.MustCompile(`\d+\.\d+\.\d+\.\d+|:\d{2,5}\b`)
 	for name, peerErr := range map[string]error{
-		"refused": call(&http.Client{}, refusedURL),
-		"dropped": call(&http.Client{}, dropped.URL+"/internal/apply"),
-		"timeout": call(&http.Client{Timeout: 100 * time.Millisecond}, slow.URL+"/internal/apply"),
+		"refused":      call(&http.Client{}, refusedURL),
+		"dropped":      call(&http.Client{}, dropped.URL+"/internal/apply"),
+		"timeout":      call(&http.Client{Timeout: 100 * time.Millisecond}, slow.URL+"/internal/apply"),
+		"body cut":     read(&http.Client{}, cut),
+		"body timeout": read(&http.Client{Timeout: 100 * time.Millisecond}, stalled),
 	} {
 		if !errors.Is(peerErr, cluster.ErrPeerUnavailable) && !errors.Is(peerErr, cluster.ErrPeerReplyLost) {
 			t.Fatalf("%s: DoPeer = %v, want a peer-call error", name, peerErr)
@@ -746,6 +749,95 @@ func TestLeaderForwardedWritesNameNoAddress(t *testing.T) {
 			if address.MatchString(cl.Message) {
 				t.Fatalf("%s %s write: answer %q names an address", name, what, cl.Message)
 			}
+		}
+	}
+}
+
+// peerReplyBodyFailures starts a peer that answers 200 and cuts its body
+// off, and one that answers 200 and stalls in its body. read calls one
+// through cluster.DoPeer and returns the error of reading the whole body.
+func peerReplyBodyFailures(t *testing.T) (cut, stalled string, read func(*http.Client, string) error) {
+	t.Helper()
+	cutSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":"sb-1",`)
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	t.Cleanup(cutSrv.Close)
+	release := make(chan struct{})
+	stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":"sb-1",`)
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(stalledSrv.Close)
+	t.Cleanup(func() { close(release) }) // before Close, which waits for the handler
+	read = func(client *http.Client, url string) error {
+		req, err := http.NewRequest(http.MethodGet, url+"/internal/apply", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := cluster.DoPeer(client, req)
+		if err != nil {
+			t.Fatalf("DoPeer = %v; the headers came", err)
+		}
+		defer resp.Body.Close()
+		_, err = io.ReadAll(resp.Body)
+		return err
+	}
+	return cutSrv.URL, stalledSrv.URL, read
+}
+
+// An answer whose body broke off partway is a reply lost like one lost
+// before its headers: a 502, a 504 when it ran out of time, never the 503
+// an SDK sends a create again on, and fixed words. It used to be the read
+// error's text, which names both ends of the connection, through the
+// catch-all's 400.
+func TestClassifyPeerReplyBodyFailures(t *testing.T) {
+	cut, stalled, read := peerReplyBodyFailures(t)
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+	}{
+		{"cut", read(&http.Client{}, cut), http.StatusBadGateway},
+		{"client timeout", read(&http.Client{Timeout: 100 * time.Millisecond}, stalled), http.StatusGatewayTimeout},
+	} {
+		c := Classify(fmt.Errorf("cluster: decode authoritative placement read: %w", tc.err))
+		if c.Status != tc.status || c.RetryAfter != 0 || c.Kind == ErrKindUnclassified || !c.Log {
+			t.Fatalf("%s: classification = %+v, want a logged %d with no Retry-After", tc.name, c, tc.status)
+		}
+		if strings.Contains(c.Message, "127.0.0.1") || strings.Contains(c.Message, "EOF") {
+			t.Fatalf("%s: message leaks the read error: %q", tc.name, c.Message)
+		}
+	}
+}
+
+// The warm-pool, identity and custom-domain refusals the other tables do
+// not reach keep their status and words.
+func TestClassifyMoreRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		err        error
+		status     int
+		retryAfter int
+		message    string
+	}{
+		{service.ErrWarmPoolNotFound, http.StatusNotFound, 0, "warm pool not found"},
+		{fmt.Errorf("pool: %w", service.ErrWarmPoolLimit), http.StatusConflict, 0, service.ErrWarmPoolLimit.Error()},
+		{fmt.Errorf("rotate: %w", cloudidentity.ErrNextKeyNotReady), http.StatusConflict, 0, "rotate: " + cloudidentity.ErrNextKeyNotReady.Error()},
+		{service.ErrIdentityRoleNotFound, http.StatusNotFound, 0, "identity role tag not found"},
+		{models.ErrCustomDomainProofUnavailable, http.StatusServiceUnavailable, customDomainProofRetryAfterSeconds, models.ErrCustomDomainProofUnavailable.Error()},
+	} {
+		c := Classify(tc.err)
+		if c.Status != tc.status || c.RetryAfter != tc.retryAfter || c.Message != tc.message {
+			t.Fatalf("Classify(%v) = %+v, want %d (Retry-After %d) %q", tc.err, c, tc.status, tc.retryAfter, tc.message)
 		}
 	}
 }

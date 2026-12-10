@@ -30,8 +30,9 @@ var (
 	// ErrPeerReplyLost is a call that failed after this node had a
 	// connection to the other node: the request may have reached it and
 	// run, and its answer was lost (a reset, an EOF, a timeout, the
-	// caller's deadline). The API answers a 502, or a 504 when the call
-	// ran out of time (PeerCallTimedOut), never a 503.
+	// caller's deadline), before its headers or partway through its body
+	// (peerReplyBody). The API answers a 502, or a 504 when the call ran
+	// out of time (PeerCallTimedOut), never a 503.
 	ErrPeerReplyLost = errors.New("cluster: a call to another cluster node may have run, and its answer was lost")
 )
 
@@ -45,8 +46,9 @@ var (
 // the failure without them: ErrClusterTLS for TLS no retry fixes
 // (isPeerTLSFailure), ErrPeerUnavailable when no connection was ready,
 // and ErrPeerReplyLost once one was, each around a peerTransportError. A
-// call that got a response returns it as is; its status is the caller's
-// to read.
+// call that got a response returns it with its status as the caller's to
+// read, and its body read the same way (peerReplyBody): a body that fails
+// partway is ErrPeerReplyLost, with no address.
 // TestPeerCallsGoThroughDoPeer keeps new peer calls on this path.
 //
 // "Had a connection" is httptrace's GotConn: nothing can be written before
@@ -59,6 +61,7 @@ func DoPeer(client *http.Client, req *http.Request) (*http.Response, error) {
 	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) }}
 	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
 	if err == nil {
+		resp.Body = &peerReplyBody{ReadCloser: resp.Body}
 		return resp, nil
 	}
 	failure := &peerTransportError{err: withoutURL(err)}
@@ -69,6 +72,28 @@ func DoPeer(client *http.Client, req *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("%w: %w", ErrPeerUnavailable, failure)
 	}
 	return nil, fmt.Errorf("%w: %w", ErrPeerReplyLost, failure)
+}
+
+// peerReplyBody is the body of a peer's answer, as DoPeer returns it. The
+// status and headers have come, so the peer got the call and may have run
+// it; a body that fails partway (a reset, an answer cut off before its
+// length, a timeout, the caller's deadline) is a reply lost like one lost
+// before its headers: ErrPeerReplyLost, a 502 or a 504, never the 503 an
+// SDK sends any call again on. Its text names no address, where net/http's
+// read error names both ends ("read tcp 10.0.3.5:51234->10.0.3.17:7443:
+// ..."), and callers pass a body error on as readily as a call error (a
+// decode error in a facade's 400, a leader-forwarded write's 503). This is
+// the one place that names it, so every reader of a peer's body, present
+// and future, gets the same answer. io.EOF, the end of a whole body,
+// passes as is: readers compare it with ==.
+type peerReplyBody struct{ io.ReadCloser }
+
+func (b *peerReplyBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == nil || err == io.EOF {
+		return n, err
+	}
+	return n, fmt.Errorf("%w: %w", ErrPeerReplyLost, &peerTransportError{err: err})
 }
 
 // peerTransportError is a failed peer call's transport error. Its text
