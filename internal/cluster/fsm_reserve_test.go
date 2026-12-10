@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -646,5 +647,52 @@ func TestFSMPendingReservationIndexUpdatesOnReservedSpecUpsert(t *testing.T) {
 	got := fsm.pendingReservationsByNode(time.Now().Unix())["B"]
 	if got.CPU != 3 || got.MemoryMB != 2048 {
 		t.Fatalf("pending after reserved spec upsert = %+v, want CPU=3 MemoryMB=2048", got)
+	}
+}
+
+// A write to a sandbox another owner holds is refused with
+// ErrReservationConflict, and the refusal names the sandbox, not the owner.
+// The text reaches tenants (a v1 create's placement-commit answer, a
+// facade's 400), and tenants never see node names.
+func TestFSMReservationConflictNamesNoOwner(t *testing.T) {
+	const owner = "owner-node-7f3"
+	spec := &models.CreateSandboxRequest{Image: "i"}
+	live := time.Now().Add(time.Minute).Unix()
+	for _, tc := range []struct {
+		name  string
+		setup []command
+		cmd   command
+	}{
+		{"place on a placed sandbox",
+			[]command{{Op: opPlace, SandboxID: "sb-1", OwnerNodeID: owner, Spec: spec, IncarnationID: "inc-1"}},
+			command{Op: opPlace, SandboxID: "sb-1", OwnerNodeID: "other", Spec: spec, IncarnationID: "inc-1", ExpectedIncarnationID: "inc-1"}},
+		{"claim a live placement",
+			[]command{{Op: opPlace, SandboxID: "sb-1", OwnerNodeID: owner, Spec: spec, IncarnationID: "inc-1"}},
+			command{Op: opClaimOrphan, SandboxID: "sb-1", OwnerNodeID: "other", IncarnationID: "inc-1"}},
+		{"reserve a placed sandbox",
+			[]command{{Op: opPlace, SandboxID: "sb-1", OwnerNodeID: owner, Spec: spec, IncarnationID: "inc-1"}},
+			command{Op: opReserve, SandboxID: "sb-1", OwnerNodeID: "other", Spec: spec, IncarnationID: "inc-2", ExpiresUnix: live}},
+		{"reserve over a live reservation",
+			[]command{{Op: opReserve, SandboxID: "sb-1", OwnerNodeID: owner, Spec: spec, IncarnationID: "inc-1", ExpiresUnix: live}},
+			command{Op: opReserve, SandboxID: "sb-1", OwnerNodeID: "other", Spec: spec, IncarnationID: "inc-2", ExpiresUnix: live}},
+		{"begin delete with a stale owner",
+			[]command{{Op: opPlace, SandboxID: "sb-1", OwnerNodeID: owner, Spec: spec, IncarnationID: "inc-1"}},
+			command{Op: opBeginDelete, SandboxID: "sb-1", ExpectedIncarnationID: "inc-1", ExpectedOwnerNodeID: "other", ExpectedOwnerNodeIDSet: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fsm := newPlacementFSM()
+			for _, c := range tc.setup {
+				if got := applyOp(t, fsm, c); asError(got) != nil {
+					t.Fatalf("setup: %v", got)
+				}
+			}
+			err := asError(applyOp(t, fsm, tc.cmd))
+			if !errors.Is(err, ErrReservationConflict) {
+				t.Fatalf("err = %v, want ErrReservationConflict", err)
+			}
+			if strings.Contains(err.Error(), owner) || !strings.Contains(err.Error(), "sb-1") {
+				t.Fatalf("err = %q: want the sandbox named and the owner not", err)
+			}
+		})
 	}
 }

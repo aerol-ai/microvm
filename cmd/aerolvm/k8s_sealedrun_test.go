@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,9 +31,11 @@ import (
 type sealedAPI struct {
 	mu       sync.Mutex
 	profiles []string
-	// create answers POST /v1/sandboxes: a status and a body.
+	// create answers POST /v1/sandboxes: a status and a body, after
+	// createDelay (a slow boot).
 	createStatus int
 	createBody   string
+	createDelay  time.Duration
 	// health answers each GET of the probe's /health, in order (the last
 	// repeats): a status, and the error text for one that is not 200.
 	health []sealedHealth
@@ -54,12 +57,29 @@ type sealedAPI struct {
 	healths  int
 	destroys int
 	audits   int
+	// createdAt is when the create's answer was written, ranAt when the
+	// run's request came in.
+	createdAt, ranAt time.Time
+	// egress serves GET .../audit?kind=egress: the page for each cursor ("" is
+	// the first), or, in egressStatus, a status that refuses it. paths is
+	// every request's path, egressReads the egress reads.
+	egress       map[string]sdktypes.AuditPage
+	egressStatus map[string]int
+	egressReads  int
+	paths        []string
+	// attest, when set, serves GET .../audit?kind=guest_attestation the same
+	// way, in place of the one page below; attestStatus refuses a cursor.
+	attest       map[string]sdktypes.AuditPage
+	attestStatus map[string]int
 }
 
 type sealedHealth struct {
 	status int
 	err    string
 }
+
+// sealedAttestedAt is the fake's verified guest_attestation record's time.
+var sealedAttestedAt = time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
 
 func newSealedAPI() *sealedAPI {
 	return &sealedAPI{
@@ -94,10 +114,16 @@ func (s *sealedAPI) handler(t *testing.T) http.Handler {
 		}
 		s.mu.Lock()
 		s.created = &req
+		delay := s.createDelay
 		s.mu.Unlock()
+		time.Sleep(delay)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(s.createStatus)
 		_, _ = io.WriteString(w, s.createBody)
+		// Before the handler returns, so before the client has the answer.
+		s.mu.Lock()
+		s.createdAt = time.Now()
+		s.mu.Unlock()
 	})
 	mux.HandleFunc("POST /v1/sandboxes/sb-probe/ports/{port}", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
@@ -127,7 +153,7 @@ func (s *sealedAPI) handler(t *testing.T) http.Handler {
 	mux.HandleFunc("POST /v1/sandboxes/sb-probe/toolbox/proxy/8790/run", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		s.mu.Lock()
-		s.ran = body
+		s.ran, s.ranAt = body, time.Now()
 		s.mu.Unlock()
 		if s.runStatus != http.StatusOK {
 			writeErr(w, s.runStatus, "this probe's runs need its key (the request's key field)", "")
@@ -140,6 +166,19 @@ func (s *sealedAPI) handler(t *testing.T) http.Handler {
 		_ = json.NewEncoder(w).Encode(s.runAnswer)
 	})
 	mux.HandleFunc("GET /v1/sandboxes/sb-probe/audit", func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query(); q.Get("kind") == k8sRejectKind {
+			s.mu.Lock()
+			s.egressReads++
+			page, ok := s.egress[q.Get("cursor")]
+			status := s.egressStatus[q.Get("cursor")]
+			s.mu.Unlock()
+			if status != 0 || !ok {
+				writeErr(w, cmp.Or(status, http.StatusNotFound), "no such audit page", "")
+				return
+			}
+			_ = json.NewEncoder(w).Encode(page)
+			return
+		}
 		s.mu.Lock()
 		s.audits++
 		s.mu.Unlock()
@@ -150,9 +189,25 @@ func (s *sealedAPI) handler(t *testing.T) http.Handler {
 		if r.URL.Query().Get("kind") != "guest_attestation" {
 			t.Errorf("audit read for kind %q", r.URL.Query().Get("kind"))
 		}
+		if s.attest != nil {
+			cursor := r.URL.Query().Get("cursor")
+			s.mu.Lock()
+			page, ok := s.attest[cursor]
+			status := s.attestStatus[cursor]
+			s.mu.Unlock()
+			if status != 0 || !ok {
+				writeErr(w, cmp.Or(status, http.StatusNotFound), "no such audit page", "")
+				return
+			}
+			_ = json.NewEncoder(w).Encode(page)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(sdktypes.AuditPage{Events: []sdktypes.AuditEvent{
 			{Kind: "guest_attestation", Result: "failure", Reason: "pcr", Actor: "node-old"},
-			{Kind: "guest_attestation", Result: "success", Reason: "verified", Actor: "node-a"},
+			{Kind: "guest_attestation", Result: "success", Reason: "verified", Actor: "node-a", Time: sealedAttestedAt},
+			// A failed attestation after the verified one (a later boot that did
+			// not check, say): it must not move the window's start.
+			{Kind: "guest_attestation", Result: "failure", Reason: "pcr", Actor: "node-late", Time: sealedAttestedAt.Add(time.Hour)},
 		}})
 	})
 	mux.HandleFunc("DELETE /v1/sandboxes/sb-probe", func(w http.ResponseWriter, _ *http.Request) {
@@ -165,7 +220,12 @@ func (s *sealedAPI) handler(t *testing.T) http.Handler {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.paths = append(s.paths, r.Method+" "+r.URL.Path)
+		s.mu.Unlock()
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func sealedClient(t *testing.T, api *sealedAPI) *microvm.Client {
@@ -190,9 +250,9 @@ func sealedTestSpec() k8sSealedSpec {
 }
 
 func fastSealedPolls(t *testing.T) {
-	every, ready := k8sSealedPollEvery, k8sSealedReadyTimeout
-	k8sSealedPollEvery, k8sSealedReadyTimeout = 5*time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { k8sSealedPollEvery, k8sSealedReadyTimeout = every, ready })
+	every, ready, after := k8sSealedPollEvery, k8sSealedReadyTimeout, k8sSealedRunAfter
+	k8sSealedPollEvery, k8sSealedReadyTimeout, k8sSealedRunAfter = 5*time.Millisecond, 200*time.Millisecond, 0
+	t.Cleanup(func() { k8sSealedPollEvery, k8sSealedReadyTimeout, k8sSealedRunAfter = every, ready, after })
 }
 
 // The real path: what it sends, what it reads back, and the delete on
@@ -211,7 +271,7 @@ func TestK8sRunSealedProbe(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if run.SandboxID != "sb-probe" || run.Owner != "team:payments" || run.Profile != confidential.ProfileSealed || run.Node != "node-a" ||
+		if run.SandboxID != "sb-probe" || run.Owner != "team:payments" || run.Profile != confidential.ProfileSealed || run.Node != "node-a" || !run.AttestedAt.Equal(sealedAttestedAt) ||
 			string(run.Answer.Document) != "doc" || run.Got.Before(run.Sent) || run.DestroyErr != nil {
 			t.Fatalf("run %+v", run)
 		}
@@ -323,6 +383,77 @@ func TestK8sRunSealedProbe(t *testing.T) {
 		})
 	}
 
+	// Only the verified guest_attestation record names the worker and starts
+	// the gateway records' window: a failed one after it moves neither.
+	t.Run("a failed attestation after the verified one", func(t *testing.T) {
+		api := newSealedAPI()
+		run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(string, ...any) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if run.Node != "node-a" || !run.AttestedAt.Equal(sealedAttestedAt) {
+			t.Fatalf("node %q at %s, want node-a at %s (the verified record, not the failed one after it)", run.Node, run.AttestedAt, sealedAttestedAt)
+		}
+	})
+
+	// The read of the guest_attestation records: every page, the newest
+	// verified record, and no start for the window when the read is cut
+	// short (a newer record may be in what was not read). The node's gap
+	// markers are on every sandbox's pages, oldest first, so enough of them
+	// push the record off the first page.
+	verified := func(node string, at time.Time) sdktypes.AuditEvent {
+		return sdktypes.AuditEvent{Kind: "guest_attestation", Result: "success", Reason: "verified", Actor: node, Time: at}
+	}
+	gaps := func(n int) []sdktypes.AuditEvent {
+		var out []sdktypes.AuditEvent
+		for i := range n {
+			out = append(out, sdktypes.AuditEvent{Kind: "gap", Result: "gap", Reason: "overflow", Dropped: 1, Time: sealedAttestedAt.Add(-time.Duration(n-i) * time.Hour)})
+		}
+		return out
+	}
+	later := sealedAttestedAt.Add(time.Minute)
+	for _, tc := range []struct {
+		name   string
+		pages  map[string]sdktypes.AuditPage
+		status map[string]int
+		node   string
+		at     time.Time
+	}{
+		{name: "two verified records: the newest", node: "node-b", at: later, pages: map[string]sdktypes.AuditPage{
+			"": {Events: []sdktypes.AuditEvent{verified("node-a", sealedAttestedAt), verified("node-b", later)}},
+		}},
+		{name: "the newest on the first page, an older one on the next", node: "node-b", at: later, pages: map[string]sdktypes.AuditPage{
+			"":   {Events: []sdktypes.AuditEvent{verified("node-b", later)}, NextCursor: "c2"},
+			"c2": {Events: []sdktypes.AuditEvent{verified("node-a", sealedAttestedAt)}},
+		}},
+		{name: "gap markers fill the first page", node: "node-a", at: sealedAttestedAt, pages: map[string]sdktypes.AuditPage{
+			"":   {Events: gaps(150), NextCursor: "c2"},
+			"c2": {Events: []sdktypes.AuditEvent{verified("node-a", sealedAttestedAt)}},
+		}},
+		{name: "a later page that fails: no start", node: "node-a", pages: map[string]sdktypes.AuditPage{
+			"": {Events: []sdktypes.AuditEvent{verified("node-a", sealedAttestedAt)}, NextCursor: "c2"},
+		}, status: map[string]int{"c2": http.StatusInternalServerError}},
+		{name: "a node that did not answer: no start", node: "node-a", pages: map[string]sdktypes.AuditPage{
+			"": {Events: []sdktypes.AuditEvent{verified("node-a", sealedAttestedAt)}, Coverage: sdktypes.AuditCoverage{Partial: true, Missing: []string{"node-b"}}},
+		}},
+		{name: "the same reason of another kind is no attestation", node: "node-a", at: sealedAttestedAt, pages: map[string]sdktypes.AuditPage{
+			"": {Events: []sdktypes.AuditEvent{verified("node-a", sealedAttestedAt), {Kind: "egress", Result: "success", Reason: "verified", Actor: "node-x", Time: later}}},
+		}},
+		{name: "only gap markers: no record", pages: map[string]sdktypes.AuditPage{"": {Events: gaps(3)}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newSealedAPI()
+			api.attest, api.attestStatus = tc.pages, tc.status
+			run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(string, ...any) {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if run.Node != tc.node || !run.AttestedAt.Equal(tc.at) {
+				t.Fatalf("node %q at %s, want %q at %s", run.Node, run.AttestedAt, tc.node, tc.at)
+			}
+		})
+	}
+
 	// The worker is best effort: an audit read refused leaves it unnamed,
 	// and the run stands.
 	t.Run("the audit read refused", func(t *testing.T) {
@@ -351,6 +482,52 @@ func TestK8sRunSealedProbe(t *testing.T) {
 		}
 		if time.Since(start) > 10*time.Second || api.destroys != 1 {
 			t.Fatalf("took %s, %d deletes", time.Since(start), api.destroys)
+		}
+	})
+
+	// The run is not asked for until k8sSealedRunAfter has passed since the
+	// create returned, however fast the expose and the program are: else
+	// the probe's own tries, and the gateway's records of them, fall before
+	// the window's start. The attestation record is written inside the
+	// create, so the clock starts when the create returns, not when it was
+	// sent: a slow create must not shorten the wait.
+	t.Run("the run waits for the window's start", func(t *testing.T) {
+		k8sSealedRunAfter = 300 * time.Millisecond
+		t.Cleanup(func() { k8sSealedRunAfter = 0 })
+		api := newSealedAPI()
+		api.createDelay = k8sSealedRunAfter
+		if _, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(string, ...any) {}); err != nil {
+			t.Fatal(err)
+		}
+		if api.ran == nil || api.ranAt.Sub(api.createdAt) < k8sSealedRunAfter {
+			t.Fatalf("the run came %s after the create's answer, want at least %s", api.ranAt.Sub(api.createdAt), k8sSealedRunAfter)
+		}
+	})
+
+	// Ctrl-C while the run waits for the window's start: the wait ends at
+	// once, the run is never asked for, and the delete still runs.
+	t.Run("cancelled before the run", func(t *testing.T) {
+		k8sSealedRunAfter = time.Minute
+		t.Cleanup(func() { k8sSealedRunAfter = 0 })
+		api := newSealedAPI()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		// Cancelled a while after the port answers, so the wait for the
+		// program is over by then.
+		api.onHealth = func() {
+			api.mu.Lock()
+			last := api.healths == len(api.health)
+			api.mu.Unlock()
+			if last {
+				go func() { time.Sleep(100 * time.Millisecond); cancel() }()
+			}
+		}
+		start := time.Now()
+		if _, err := k8sRunSealedProbe(ctx, sealedClient(t, api), spec, func(string, ...any) {}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err %v, want the cancel", err)
+		}
+		if time.Since(start) > 10*time.Second || api.ran != nil || api.healths != len(api.health) || api.destroys != 1 {
+			t.Fatalf("took %s, run %q, %d health reads, %d deletes", time.Since(start), api.ran, api.healths, api.destroys)
 		}
 	})
 

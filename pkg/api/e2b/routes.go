@@ -91,6 +91,7 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	runtimeForward := clusterroute.Wrap(h.deps.Service, clusterroute.Options{
 		ID:         func(r *http.Request) string { return r.Header.Get("E2b-Sandbox-Id") },
 		WriteError: WriteError,
+		Logger:     h.deps.Logger,
 	}, http.HandlerFunc(h.runtimeProxy))
 	mux.Handle(RuntimePath, runtimeForward)
 	mux.Handle(RuntimePath+"/", runtimeForward)

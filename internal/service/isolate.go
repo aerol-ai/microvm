@@ -80,7 +80,13 @@ func (s *Service) createIsolateSandbox(ctx context.Context, req models.CreateSan
 	}
 	if nodeBound {
 		if c := s.Cluster(); s.ClusterEnabled() && c != nil && c.SelfNodeID() != boundNodeID {
-			return nil, fmt.Errorf("isolate bundle is bound to worker %q", boundNodeID)
+			// The answer names no worker (tenants never see node names);
+			// the log does.
+			if s.logger != nil {
+				s.logger.Warn("isolate create reached a worker that does not hold its bundle",
+					"bound_worker", boundNodeID, "self", c.SelfNodeID())
+			}
+			return nil, errors.New("isolate bundle is bound to another worker")
 		}
 		bundleRef = localBundleRef
 	}

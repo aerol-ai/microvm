@@ -257,8 +257,10 @@ func TestClusterBuildImageWrapReturnsBadGatewayWhenPeerBuildFails(t *testing.T) 
 	if rr.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want %d; body=%s", rr.Code, http.StatusBadGateway, rr.Body.String())
 	}
-	if !strings.Contains(rr.Body.String(), "worker-docker") || !strings.Contains(rr.Body.String(), "remote build failed") {
-		t.Fatalf("body = %q, want worker id and peer error", rr.Body.String())
+	// The build's own error is passed on; the worker is not named (tenants
+	// never see node names).
+	if strings.Contains(rr.Body.String(), "worker-docker") || !strings.Contains(rr.Body.String(), "remote build failed") {
+		t.Fatalf("body = %q, want the peer's error and no worker id", rr.Body.String())
 	}
 }
 

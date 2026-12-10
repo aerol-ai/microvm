@@ -515,7 +515,7 @@ func TestAgentMiscWrappers(t *testing.T) {
 
 	agent := &Agent{
 		internalClient: internalClient,
-		mtlsProxies:    newProxyCache(),
+		mtlsProxies:    newProxyCache(nil),
 		internalServer: &internalServer{},
 		placementCache: []Placement{{SandboxID: "sb-cache"}},
 		shardCache: map[string][]Placement{
