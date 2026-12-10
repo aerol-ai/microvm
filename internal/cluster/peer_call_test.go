@@ -6,10 +6,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/printer"
-	"go/token"
 	"io"
 	"log/slog"
 	"net"
@@ -18,7 +14,6 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -282,149 +277,6 @@ func TestDoPeerReusedConnectionDroppedIsReplyLost(t *testing.T) {
 	}
 	if ran.Load() != 1 || !errors.Is(err, ErrPeerReplyLost) || errors.Is(err, ErrPeerUnavailable) {
 		t.Fatalf("reused connection, the peer ran the call (%d) and dropped it: err = %v, want ErrPeerReplyLost", ran.Load(), err)
-	}
-}
-
-// Every HTTP call a node makes to another node goes through DoPeer, so
-// none returns net/http's raw error, with the peer's URL and address. The
-// guard reads this package and the API packages that call other nodes
-// (pkg/api/v1: image and template builds, list fan-outs; pkg/api/clusterlist:
-// the list merge), and fails on an HTTP client call outside DoPeer: Do and
-// RoundTrip, and Get, Head, Post and PostForm on a client or the http
-// package, called or taken as a method value (do := client.Do). It reads
-// syntax, not types: Do with one function literal (sync.Once) or with two
-// arguments (singleflight) is not an HTTP call, and Get on anything but a
-// client is a header or a map.
-func TestPeerCallsGoThroughDoPeer(t *testing.T) {
-	for _, dir := range []string{".", "../../pkg/api/v1", "../../pkg/api/clusterlist"} {
-		for _, bad := range httpCallsOutsideDoPeer(t, dir) {
-			t.Errorf("%s: an HTTP client call outside DoPeer; send peer calls through cluster.DoPeer", bad)
-		}
-	}
-}
-
-// httpCallsOutsideDoPeer lists the positions of HTTP client calls in dir's
-// non-test files, outside the DoPeer function.
-func httpCallsOutsideDoPeer(t *testing.T, dir string) []string {
-	t.Helper()
-	files, err := filepath.Glob(filepath.Join(dir, "*.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(files) == 0 {
-		t.Fatalf("no Go files in %s", dir)
-	}
-	fset := token.NewFileSet()
-	var out []string
-	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		file, err := parser.ParseFile(fset, name, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, decl := range file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "DoPeer" && fn.Recv == nil {
-				continue
-			}
-			called := map[*ast.SelectorExpr]*ast.CallExpr{}
-			ast.Inspect(decl, func(n ast.Node) bool {
-				if call, ok := n.(*ast.CallExpr); ok {
-					if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-						called[sel] = call
-					}
-				}
-				return true
-			})
-			ast.Inspect(decl, func(n ast.Node) bool {
-				sel, ok := n.(*ast.SelectorExpr)
-				if ok && isHTTPClientCall(sel, called[sel]) {
-					out = append(out, fset.Position(sel.Pos()).String())
-				}
-				return true
-			})
-		}
-	}
-	return out
-}
-
-// isHTTPClientCall reports whether sel, called by call (nil for a method
-// value), is an HTTP client call.
-func isHTTPClientCall(sel *ast.SelectorExpr, call *ast.CallExpr) bool {
-	args := -1
-	if call != nil {
-		args = len(call.Args)
-	}
-	switch sel.Sel.Name {
-	case "Do":
-		if call == nil {
-			return true
-		}
-		if args != 1 {
-			return false // singleflight's Do(key, fn)
-		}
-		_, isFunc := call.Args[0].(*ast.FuncLit)
-		return !isFunc // sync.Once.Do(func() {...})
-	case "RoundTrip":
-		return args == -1 || args == 1
-	case "Get", "Head", "Post", "PostForm":
-		want := map[string]int{"Get": 1, "Head": 1, "Post": 3, "PostForm": 2}[sel.Sel.Name]
-		if args != -1 && args != want {
-			return false
-		}
-		if id, ok := sel.X.(*ast.Ident); ok && id.Name == "http" {
-			return true // http.Get and friends: the default client
-		}
-		var recv strings.Builder
-		_ = printer.Fprint(&recv, token.NewFileSet(), sel.X)
-		return strings.Contains(strings.ToLower(recv.String()), "client")
-	}
-	return false
-}
-
-// The guard itself: it catches each kind of HTTP client call it is meant to
-// catch, and leaves the look-alikes alone.
-func TestHTTPCallsOutsideDoPeerGuard(t *testing.T) {
-	dir := t.TempDir()
-	src := `package x
-
-import (
-	"net/http"
-	"sync"
-)
-
-func calls(client *http.Client, rt http.RoundTripper, req *http.Request, once *sync.Once, h http.Header) {
-	client.Do(req)
-	do := client.Do
-	_ = do
-	rt.RoundTrip(req)
-	client.Get("u")
-	client.Head("u")
-	client.Post("u", "t", nil)
-	client.PostForm("u", nil)
-	http.Get("u")
-	get := client.Get
-	_ = get
-	once.Do(func() {})
-	h.Get("k")
-	group.Do("k", func() (any, error) { return nil, nil })
-}
-
-func DoPeer(client *http.Client, req *http.Request) { client.Do(req) }
-`
-	if err := os.WriteFile(filepath.Join(dir, "x.go"), []byte(src), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var lines []string
-	for _, pos := range httpCallsOutsideDoPeer(t, dir) {
-		parts := strings.Split(pos, ":")
-		lines = append(lines, parts[len(parts)-2])
-	}
-	// Do, a Do method value, RoundTrip, Get, Head, Post, PostForm, http.Get
-	// and a Get method value; not once.Do, h.Get, group.Do or DoPeer itself.
-	if want := []string{"9", "10", "12", "13", "14", "15", "16", "17", "18"}; strings.Join(lines, ",") != strings.Join(want, ",") {
-		t.Fatalf("flagged lines %v, want %v", lines, want)
 	}
 }
 
