@@ -1192,6 +1192,11 @@ class MicroVMClientTest {
                     "status_reason", "program_exited", "exit_code", 0));
                 return;
             }
+            if ("/v1/sandboxes/sb-conv".equals(path)) {
+                writeJson(exchange, 200, mapOf("id", "sb-conv", "image", "alpine", "status", "stopped",
+                    "status_reason", "format_conversion"));
+                return;
+            }
             writeJson(exchange, 200, mapOf("id", "sb-plain", "image", "alpine", "status", "started"));
         });
         try {
@@ -1205,6 +1210,10 @@ class MicroVMClientTest {
             assertNull(plain.statusReason);
             assertNull(plain.exitCode);
             assertEquals(Integer.valueOf(3), crashed.toData().exitCode, "copy keeps the exit code");
+            // A drain stopped it to boot it again in another snapshot format.
+            Sandbox converting = clientFor(server).get("sb-conv");
+            assertEquals(StatusReason.FORMAT_CONVERSION, converting.statusReason);
+            assertNull(converting.exitCode);
         } finally {
             server.stop(0);
         }

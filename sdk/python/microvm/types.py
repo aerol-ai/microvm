@@ -808,9 +808,11 @@ class ExposeResult:
 
 
 # Why a sandbox is in its current status. A stopped sandbox has one of the
-# first seven (plus "program_exited" when its init ended with code 0); a
+# first eight (plus "program_exited" when its init ended with code 0); a
 # started one may have "program_exited" (its main program ended and
 # lifecycle.destroyAfterExitFor is counting), "failover" or "restarted".
+# "format_conversion" is a sandbox a drain stopped to boot it again from
+# its disks, so it can move to another node; it is started again at once.
 StatusReason = Literal[
     "user_stop",
     "idle",
@@ -819,6 +821,7 @@ StatusReason = Literal[
     "disk_limit",
     "crashed",
     "reconcile",
+    "format_conversion",
     "program_exited",
     "failover",
     "restarted",

@@ -1083,6 +1083,14 @@ class ClientTests(unittest.TestCase):
         plain = _from_api_sandbox({"id": "sb", "status": "started"})
         self.assertNotIn("statusReason", plain)
         self.assertNotIn("exitCode", plain)
+        # A drain stopped it to boot it again in another snapshot format.
+        converting = _from_api_sandbox({"id": "sb", "status": "stopped", "status_reason": "format_conversion"})
+        self.assertEqual(converting["statusReason"], "format_conversion")
+        self.assertNotIn("exitCode", converting)
+        from microvm.types import StatusReason
+        from typing import get_args
+
+        self.assertIn("format_conversion", get_args(StatusReason))
 
     def test_sandbox_maps_backend_and_warm(self):
         from microvm.client import Sandbox, _from_api_sandbox

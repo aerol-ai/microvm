@@ -12,6 +12,8 @@ export type SandboxStatus =
  * stopped it; a started one may say `"program_exited"` (its main program
  * ended and `lifecycle.destroyAfterExitFor` is counting), `"failover"`
  * (recreated on another node) or `"restarted"` (by `restartOnFailure`).
+ * `"format_conversion"` is a sandbox a drain stopped to boot it again from
+ * its disks, so it can move to another node; it is started again at once.
  */
 export type StatusReason =
   | "user_stop"
@@ -21,6 +23,7 @@ export type StatusReason =
   | "disk_limit"
   | "crashed"
   | "reconcile"
+  | "format_conversion"
   | "program_exited"
   | "failover"
   | "restarted";

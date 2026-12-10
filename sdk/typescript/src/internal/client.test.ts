@@ -14,7 +14,7 @@ import {
   MicroVMUnsupportedFeatureError,
 } from "../errors.js";
 import { Image } from "../Image.js";
-import type { CreateOptions, Sandbox } from "../types.js";
+import type { CreateOptions, Sandbox, StatusReason } from "../types.js";
 
 test("internal client uses config object and auth header", async () => {
   let seenAuthorization = "";
@@ -2181,6 +2181,7 @@ test("get maps status_reason and exit_code, keeping exit code 0", async () => {
     "sb-crash": { ...apiSandbox("sb-crash"), status: "stopped", status_reason: "crashed", exit_code: 3 },
     "sb-done": { ...apiSandbox("sb-done"), status_reason: "program_exited", exit_code: 0 },
     "sb-plain": { ...apiSandbox("sb-plain"), exit_code: null },
+    "sb-conv": { ...apiSandbox("sb-conv"), status: "stopped", status_reason: "format_conversion" },
   };
   const client = new APIClient({
     baseURL: "https://api.example.com",
@@ -2196,6 +2197,11 @@ test("get maps status_reason and exit_code, keeping exit code 0", async () => {
   const plain = await client.get("sb-plain");
   assert.equal(plain.statusReason, undefined);
   assert.equal(plain.exitCode, undefined);
+  // A drain stopped it to boot it again in another snapshot format.
+  const converting = await client.get("sb-conv");
+  const reason: StatusReason | undefined = converting.statusReason;
+  assert.equal(reason, "format_conversion");
+  assert.equal(converting.exitCode, undefined);
 });
 
 test("checkNetworkPolicy posts the policy and maps the answer", async () => {
