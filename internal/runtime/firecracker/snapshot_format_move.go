@@ -134,17 +134,21 @@ func setManifestSnapshotFormat(path string, format firecracker.SnapshotFormat) e
 	if err := os.WriteFile(tmp, append(out, '\n'), 0o600); err != nil {
 		return err
 	}
-	if err := syncFile(tmp); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	err = syncFile(tmp)
+	if err == nil {
+		err = renameManifest(tmp, path)
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
 	syncDir(filepath.Dir(path))
 	return nil
 }
+
+// renameManifest is os.Rename in production; tests swap it to fail the
+// last step of a manifest rewrite, after the new file is written.
+var renameManifest = os.Rename
 
 // movedFormatRefusal is why this node cannot load a moved KVM snapshot in
 // m's format, or nil. The binary that runs now must load it: the latched

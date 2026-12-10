@@ -248,6 +248,35 @@ func TestExportFillsTheSnapshotFormat(t *testing.T) {
 			}
 		})
 	}
+
+	// The described format must be kept before it is sent: a manifest it
+	// cannot rewrite fails the export, and the old manifest stays whole.
+	t.Run("a manifest it cannot rewrite", func(t *testing.T) {
+		fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", "echo v9.0.0")
+		f, _ := stoppedSandbox(t, fc)
+		rewriteManifest(t, f.driver, "sb-fmt", func(m *sandboxSnapshotManifest) { m.SnapshotFormat = "" })
+		_, _, _, _, _, manifestPath := f.driver.sandboxSnapshotPaths("sb-fmt")
+		before, err := os.ReadFile(manifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		renameManifest = func(string, string) error { return os.ErrPermission }
+		t.Cleanup(func() { renameManifest = os.Rename })
+		var out bytes.Buffer
+		err = f.driver.ExportSandboxSnapshot(ctx, "sb-fmt", &out)
+		if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "keep the described snapshot format") {
+			t.Fatalf("export = %v, want the rewrite's failure", err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("a failed export wrote %d bytes", out.Len())
+		}
+		if after, _ := os.ReadFile(manifestPath); !bytes.Equal(after, before) {
+			t.Fatalf("the old manifest changed:\n%s", after)
+		}
+		if _, err := os.Stat(manifestPath + ".tmp"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the new manifest's temp file was left: %v", err)
+		}
+	})
 }
 
 // tripwire reads a bundle up to the end of its first entry, the manifest,
