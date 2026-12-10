@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -910,7 +911,10 @@ func TestM2EKSPhaseOrderBrief(t *testing.T) {
 // walcore's own tests (integration-tests/k8s/m2-eks/walcore: a missing or
 // empty file, the cut at the file's size, the output and exit codes, and on
 // Linux a dropped page seen as gone), which CI reaches only from here: its
-// safety job's package list does not name the tool.
+// safety job's package list does not name the tool. On GitHub's Linux
+// runner none may skip: walcore's eviction tests skip only when the kernel
+// gives them no real drop to check against, and a quiet skip there would
+// leave the false-count check unrun on every push.
 func TestM2EKSWalcoreTool(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds a Go package")
@@ -925,6 +929,9 @@ func TestM2EKSWalcoreTool(t *testing.T) {
 		if !strings.Contains(string(out), w) {
 			t.Errorf("no %q in:\n%s", w, out)
 		}
+	}
+	if runtime.GOOS == "linux" && os.Getenv("GITHUB_ACTIONS") == "true" && strings.Contains(string(out), "--- SKIP") {
+		t.Errorf("walcore's tests skipped on the CI runner:\n%s", out)
 	}
 }
 

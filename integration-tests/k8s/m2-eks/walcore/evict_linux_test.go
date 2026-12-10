@@ -3,9 +3,12 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 )
 
 // dropPages drops the file's pages in [off, off+n) from the page cache
@@ -27,81 +30,156 @@ func dropPages(t *testing.T, p string, off, n int64) {
 	}
 }
 
-// skipOnTmpfs skips the test where DONTNEED cannot drop a page: tmpfs,
-// whose pages are the file itself (statfs magic 0x01021994). On any other
-// file system a file that still counts as all cached after DONTNEED is a
-// false count, what walcore must never print, so the test fails there.
-func skipOnTmpfs(t *testing.T, p string) {
+// mincoreSays is the test's own mincore(2) call, apart from walcore's code,
+// so a break planted in resident() can't bend the yardstick too. It returns
+// the cached bytes in [off, off+n) and outside it, with the last page
+// counted only as far as the file goes.
+func mincoreSays(t *testing.T, p string, off, n int64) (in, out int64) {
 	t.Helper()
-	const tmpfsMagic = 0x01021994
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(p, &st); err != nil {
-		t.Fatal(err)
-	}
-	if int64(st.Type) == tmpfsMagic {
-		t.Skipf("%s is on tmpfs, which keeps every page after DONTNEED", p)
-	}
-}
-
-// The case walcore is for: pages dropped from the cache count as not
-// resident, and a read brings them back. Skipped only on tmpfs.
-func TestResidentSeesDroppedPages(t *testing.T) {
-	p := writeFile(t, 64*os.Getpagesize())
-	skipOnTmpfs(t, p)
-	dropPages(t, p, 0, 0)
-	res, size, err := resident(p)
+	f, err := os.Open(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res == size {
-		t.Fatalf("after DONTNEED all %d bytes still count as cached: a false count", size)
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := fi.Size()
+	m, err := syscall.Mmap(int(f.Fd()), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Munmap(m)
+	page := int64(os.Getpagesize())
+	vec := make([]byte, (size+page-1)/page)
+	if _, _, e := syscall.Syscall(syscall.SYS_MINCORE, uintptr(unsafe.Pointer(&m[0])), uintptr(len(m)), uintptr(unsafe.Pointer(&vec[0]))); e != 0 {
+		t.Fatalf("mincore: %v", e)
+	}
+	for i, v := range vec {
+		if v&1 == 0 { // mincore(2): bit 0 is "in core"; the rest are reserved
+			continue
+		}
+		start := int64(i) * page
+		b := min(start+page, size) - start
+		if start >= off && start < off+n {
+			in += b
+		} else {
+			out += b
+		}
+	}
+	return in, out
+}
+
+// measure asks mincore, then walcore, then mincore again. When the two
+// mincore answers match, the cache held still, and walcore must agree with
+// it to the byte or the test fails. stable false: the cache moved between
+// the calls; sample again.
+func measure(t *testing.T, p string, off, n int64) (in, out int64, stable bool) {
+	t.Helper()
+	in, out = mincoreSays(t, p, off, n)
+	res, _, err := resident(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in2, out2 := mincoreSays(t, p, off, n); in2 != in || out2 != out {
+		return in, out, false
+	}
+	if res != in+out {
+		t.Fatalf("walcore counts %d bytes cached; mincore itself says %d (%d in [%d, %d), %d outside)", res, in+out, in, off, off+n, out)
+	}
+	return in, out, true
+}
+
+// where names the kernel and the file system p is on, for a skip message.
+func where(p string) string {
+	rel, _ := os.ReadFile("/proc/sys/kernel/osrelease")
+	fs := "file system unknown"
+	var st syscall.Statfs_t
+	if syscall.Statfs(p, &st) == nil {
+		fs = fmt.Sprintf("file system magic %#x", st.Type)
+		if st.Type == 0x01021994 {
+			fs += " (tmpfs)"
+		}
+	}
+	return fmt.Sprintf("kernel %s, %s", strings.TrimSpace(string(rel)), fs)
+}
+
+// Why a test can find no clean drop to check walcore against: DONTNEED
+// drops only page-cache folios that lie wholly inside the range
+// (find_lock_entries), tmpfs keeps every page, and a busy machine can drop
+// pages outside the range too.
+const keptWhy = "no clean drop to check walcore against; DONTNEED drops only whole page-cache folios inside the range, " +
+	"tmpfs keeps every page, and a busy machine can drop pages outside the range too"
+
+// The case walcore is for: pages dropped from the cache count as not
+// resident, and a read brings them back. A whole-file drop covers every
+// folio, so only tmpfs keeps the pages; the test skips only when its own
+// mincore call says the kernel kept them all.
+func TestResidentSeesDroppedPages(t *testing.T) {
+	size := int64(64 * os.Getpagesize())
+	p := writeFile(t, int(size))
+	var in int64
+	for try := 1; ; try++ {
+		dropPages(t, p, 0, 0)
+		var stable bool
+		if in, _, stable = measure(t, p, 0, size); stable && in < size {
+			break
+		}
+		if try == 3 {
+			t.Skipf("mincore itself says %d of %d bytes cached after DONTNEED, three times (%s): %s", in, size, where(p), keptWhy)
+		}
 	}
 	if _, err := os.ReadFile(p); err != nil {
 		t.Fatal(err)
 	}
-	again, _, err := resident(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again != size {
-		t.Errorf("after DONTNEED %d of %d resident; after a read %d, want all", res, size, again)
+	if again, _, stable := measure(t, p, 0, size); stable && again != size {
+		t.Errorf("after DONTNEED %d of %d cached; after a read %d, want all", in, size, again)
 	}
 }
 
 // The count is exact, page by page, at this machine's page size (one built
-// in, such as 16 KiB, miscounts on 4 KiB Linux): half the pages dropped is
+// in, such as 16 KiB, miscounts on 4 KiB Linux): half the file dropped is
 // half the file, and a last page the file fills only in part counts its
-// own bytes, not a whole page. Up to three tries, as a busy machine can
-// drop a page of the kept half too. Skipped only on tmpfs.
+// own bytes, not a whole page.
+//
+// The ranges are in 2 MiB steps. A page-cache folio (a run of pages the
+// kernel caches and drops as one) is at most 2 MiB with 4 KiB pages, and it
+// starts at a multiple of its own size, so each one lies wholly inside or
+// outside these ranges and DONTNEED drops just the range. On GitHub's
+// runner (Linux 7.0) a 256 KiB file sat in one folio, and a DONTNEED of
+// half of it dropped nothing.
+//
+// Every try checks walcore against the test's own mincore call. A case
+// passes only when that call shows the drop happened as asked; after three
+// tries without one (the kernel kept the pages, or a busy machine dropped
+// some of the rest too) it skips with the counts.
 func TestResidentCountsExactly(t *testing.T) {
-	page := int64(os.Getpagesize())
+	const step = 2 << 20
 	for _, tc := range []struct {
 		name               string
 		size, off, n, want int64
 	}{
-		{"the second half dropped", 64 * page, 32 * page, 32 * page, 32 * page},
-		{"the first half dropped, the last page part full", 64*page + 100, 0, 32 * page, 32*page + 100},
-		{"all but the part-full last page dropped", 64*page + 100, 0, 64 * page, 100},
+		{"the second half dropped", 2 * step, step, step, step},
+		{"the first half dropped, the last page part full", 2*step + 100, 0, step, step + 100},
+		{"all but the part-full last page dropped", 2*step + 100, 0, 2 * step, 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := writeFile(t, int(tc.size))
-			skipOnTmpfs(t, p)
-			var res int64
+			var in, out int64
 			for try := 1; try <= 3; try++ {
 				// All of it back in the cache, then the range out.
 				if _, err := os.ReadFile(p); err != nil {
 					t.Fatal(err)
 				}
 				dropPages(t, p, tc.off, tc.n)
-				var err error
-				if res, _, err = resident(p); err != nil {
-					t.Fatal(err)
-				}
-				if res == tc.want {
+				var stable bool
+				if in, out, stable = measure(t, p, tc.off, tc.n); stable && in == 0 && out == tc.want {
 					return
 				}
 			}
-			t.Errorf("res %d of %d after dropping %d bytes at %d, three times; want %d", res, tc.size, tc.n, tc.off, tc.want)
+			t.Skipf("after dropping %d bytes at %d, three times, mincore itself says %d of them and %d of the other %d bytes cached (%s): %s",
+				tc.n, tc.off, in, out, tc.want, where(p), keptWhy)
 		})
 	}
 }
