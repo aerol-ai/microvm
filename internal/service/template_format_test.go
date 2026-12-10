@@ -395,6 +395,7 @@ func TestEnsureTemplateLocalLearnsTheFormat(t *testing.T) {
 		manifestSum    string
 		manifestFormat string
 		describe       string
+		describeErr    error
 		closeStore     bool
 		wantErr        bool
 		wantDescribed  bool
@@ -405,6 +406,7 @@ func TestEnsureTemplateLocalLearnsTheFormat(t *testing.T) {
 			describe: "v8.0.0", wantDescribed: true, wantFormat: "v8.0.0"},
 		{name: "described after the check", rowChecksum: checksum, describe: "v8.0.0", wantDescribed: true, wantFormat: "v8.0.0"},
 		{name: "no answer", rowChecksum: checksum, wantDescribed: true},
+		{name: "describe fails", rowChecksum: checksum, describeErr: errors.New("timed out"), wantDescribed: true},
 		{name: "files fail the check", rowChecksum: "sha256:aa|sha256:bb", describe: "v8.0.0", wantErr: true},
 		{name: "no row checksum", manifestSum: checksum, manifestFormat: "v9.0.0", describe: "v8.0.0"},
 		{name: "row has its format", rowChecksum: checksum, rowFormat: "v9.0.0", describe: "v8.0.0", wantFormat: "v9.0.0"},
@@ -420,7 +422,8 @@ func TestEnsureTemplateLocalLearnsTheFormat(t *testing.T) {
 			if err := st.CreateTemplate(ctx, row); err != nil {
 				t.Fatal(err)
 			}
-			formats := &fakeTemplateFormats{binary: "v9.0.0", answers: map[string]string{"tpl.partial": tc.describe}}
+			formats := &fakeTemplateFormats{binary: "v9.0.0", answers: map[string]string{"tpl.partial": tc.describe},
+				errs: map[string]error{"tpl.partial": tc.describeErr}}
 			svc.SetTemplateSnapshotFormats(formats)
 			dk := &fakeTemplatePullDocker{exportBody: buildArtifactSaveBytes(t, TemplateArtifactManifest{
 				SchemaVersion: TemplateArtifactSchemaVersion, TemplateID: "tpl",
@@ -517,4 +520,49 @@ func TestTemplateResavesRunOneAtATime(t *testing.T) {
 			t.Fatalf("tpl-%d format %q after the re-saves, want v9.0.0", i, got.SnapshotFormat)
 		}
 	}
+}
+
+// The format seam's edges: the save timeout's default, the seam wired after
+// the puller, and store errors, which leave the format unknown (never
+// judged) and are not "the template moved on".
+func TestTemplateFormatEdges(t *testing.T) {
+	ctx := context.Background()
+	t.Run("save timeout", func(t *testing.T) {
+		for _, tc := range []struct{ set, want time.Duration }{
+			{0, defaultTemplateBuildTimeout},
+			{time.Minute, time.Minute},
+		} {
+			svc := &Service{}
+			svc.cfg.FirecrackerTemplateBuildTimeout = tc.set
+			if got := svc.templateSaveTimeout(); got != tc.want {
+				t.Fatalf("build timeout %v: save timeout %v, want %v", tc.set, got, tc.want)
+			}
+		}
+	})
+	t.Run("seam wired after the puller", func(t *testing.T) {
+		svc := &Service{}
+		svc.AttachTemplateArtifactPuller(newTestPuller(t, &fakeTemplatePullDocker{}, t.TempDir()))
+		formats := &fakeTemplateFormats{}
+		svc.SetTemplateSnapshotFormats(formats)
+		if svc.templateArtifactPuller.formats != formats {
+			t.Fatal("the puller did not get the format seam")
+		}
+	})
+	t.Run("store errors", func(t *testing.T) {
+		svc, st, templatesDir := newHealthHarness(t)
+		svc.SetTemplateSnapshotFormats(&fakeTemplateFormats{binary: "v9.0.0", answers: map[string]string{"tpl": "v8.0.0"}})
+		svc.SetTemplateSnapshotter(&fakeTemplateSnapshotter{format: "v9.0.0"})
+		svc.SetTemplateCIDAllocator(&fakeCIDAllocator{cid: 42})
+		tpl := seedTemplateFormat(t, st, templatesDir, "tpl", "")
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		svc.describeTemplateFormat(ctx, tpl)
+		if tpl.SnapshotFormat != "" {
+			t.Fatalf("format %q set, but the store did not keep it", tpl.SnapshotFormat)
+		}
+		if err := svc.resaveTemplateSnapshot(ctx, tpl); err == nil || errors.Is(err, errTemplateMovedOn) {
+			t.Fatalf("re-save with the store closed = %v, want its error", err)
+		}
+	})
 }
