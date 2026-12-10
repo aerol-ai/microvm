@@ -56,7 +56,8 @@ import (
 //
 // Then it grades the tries as the cross-worker probe does: a connection
 // made or a DNS reply fails; a group of targets passes only when every try
-// at it timed out, and only while the control target answered; a refusal
+// at it timed out (or, behind the egress gateway, was refused by the
+// gateway: below), and only while the control target answered; a refusal
 // at once proves nothing by itself. One thing the cross-worker probe never
 // meets: a guest behind the egress gateway, whose NAT answers DNS, and TCP
 // to 80 and 443, for every address (k8sSealedCanaryAddr). Canaries show
