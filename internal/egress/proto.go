@@ -104,6 +104,12 @@ type InspectCA struct {
 type detachPayload struct {
 	ID string     `json:"id"`
 	IP netip.Addr `json:"ip"`
+	// AddressHeld is sandboxd's word that the sandbox still has IP as it
+	// detaches (Gateway.Detach). Left out when false, so the request is the
+	// same bytes as before the field: a gateway from before it ignores the
+	// field, and a sandboxd from before it never sends it, which the
+	// gateway reads as false (the safe answer).
+	AddressHeld bool `json:"address_held,omitempty"`
 }
 
 type setBlockedPayload struct {

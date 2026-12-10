@@ -137,7 +137,7 @@ func TestStillAdmittedAfterRegistration(t *testing.T) {
 	if err := admit(); err == nil {
 		t.Fatal("a blocked sandbox must refuse it")
 	}
-	if err := r.gw.Detach("sb", peer); err != nil {
+	if err := r.gw.Detach("sb", peer, egress.AddressHeld); err != nil {
 		t.Fatal(err)
 	}
 	if err := admit(); err == nil {

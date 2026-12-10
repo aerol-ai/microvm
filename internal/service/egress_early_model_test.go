@@ -311,8 +311,8 @@ func (g *modelGateway) Attach(ctx context.Context, s egress.Spec) error {
 	return nil
 }
 
-func (g *modelGateway) Detach(ctx context.Context, id string, ip netip.Addr) error {
-	_ = g.fakeGateway.Detach(ctx, id, ip)
+func (g *modelGateway) Detach(ctx context.Context, id string, ip netip.Addr, held bool) error {
+	_ = g.fakeGateway.Detach(ctx, id, ip, held)
 	g.m.detach(id, ip.String())
 	return nil
 }

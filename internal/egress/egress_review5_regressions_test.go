@@ -73,7 +73,7 @@ func TestSyncKeepsAttachesAndDetachesNewerThanItsSnapshot(t *testing.T) {
 	tok := g.SyncToken()
 	snapshot := g.Specs()
 	// After the snapshot: "gone" leaves, and "new" takes over a's source.
-	if err := g.Detach("gone", ipB); err != nil {
+	if err := g.Detach("gone", ipB, AddressHeld); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.Attach(allowSpec("new", ipA, "github.com")); err != nil {

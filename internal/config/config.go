@@ -201,6 +201,12 @@ type Config struct {
 	ToolboxMountPath   string
 	ToolboxPort        int
 	IdleTimeoutMinutes int
+	// DBWALSizeLimit is the database's (DBPath) PRAGMA journal_size_limit,
+	// in bytes (SB_DB_WAL_SIZE_LIMIT): the WAL is cut back to it after a
+	// checkpoint. nil (unset, the default) keeps SQLite's own: never cut
+	// back. A pointer so the zero Config means unset, not 0. See
+	// store.WithWALSizeLimit for when to set it.
+	DBWALSizeLimit *int64
 	// DefaultDestroyIfIdleFor and MaxAge are server-wide default destroy
 	// timers (SB_DEFAULT_DESTROY_IF_IDLE_FOR, SB_MAX_AGE; 0 = off, at most
 	// 30 days), so a client that crashes before cleaning up cannot leak
@@ -3155,6 +3161,11 @@ func load(keyTool bool) (Config, error) {
 		return Config{}, err
 	}
 	cfg.DiskFloorRatio = diskFloorRatio
+	dbWALSizeLimit, err := loadDBWALSizeLimit()
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.DBWALSizeLimit = dbWALSizeLimit
 	if cfg.ToolboxDeadPeerTimeout < 0 || (cfg.ToolboxDeadPeerTimeout > 0 && cfg.ToolboxDeadPeerTimeout < toolboxhttp.MinDeadPeerTimeout) {
 		return Config{}, fmt.Errorf("SB_TOOLBOX_DEAD_PEER_TIMEOUT must be 0 (off) or at least %s", toolboxhttp.MinDeadPeerTimeout)
 	}

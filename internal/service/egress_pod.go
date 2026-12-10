@@ -208,7 +208,7 @@ func (g *podStartGate) AddressKnown(ip string) { g.ip = ip }
 // attached, and the pod is going.
 func (g *podStartGate) ReleasingAddress(ip string) {
 	sb := g.sb
-	g.s.detachSandboxEgress(context.WithoutCancel(g.ctx), &sb, ip)
+	g.s.detachSandboxEgress(context.WithoutCancel(g.ctx), &sb, ip, egress.AddressFreed)
 }
 
 func (g *podStartGate) AddressReady(ctx context.Context) error {

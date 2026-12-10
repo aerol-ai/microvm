@@ -275,6 +275,8 @@ sudo systemctl restart sandboxd
 
 The `sandboxd-jailer` user keeps each virtual machine from running as a login user. If your files live elsewhere, settings such as `SB_FIRECRACKER_BINARY`, `SB_JAILER_BINARY` and `SB_FIRECRACKER_KERNEL` point to them. The [cluster setup](/cluster/aws/#step-5-turn-on-more-kinds-of-sandbox-optional) does all of this for you with `with_firecracker = true`. Next, build images with [Firecracker templates](/firecracker-templates/).
 
+If you pause and resume VMs often on a server that is short of memory, warm creates can slow down for a while after each burst of pauses. Add `SB_DB_WAL_SIZE_LIMIT=0` to `/etc/sandboxd/local.env` and restart `sandboxd` to stop that. It is off by default. [Keep warm creates fast after pauses](/kubernetes/node-pools/#keep-warm-creates-fast-after-pauses) explains what it does and what it costs.
+
 ### Turn on WebAssembly
 
 Add `SB_ENABLE_WASM=true` to `/etc/sandboxd/sandboxd.env` and restart `sandboxd`. The server looks for modules in `/var/lib/sandboxd/wasm/modules` (change it with `SB_WASM_MODULES_DIR`). See [WASM modules](/wasm-modules/).

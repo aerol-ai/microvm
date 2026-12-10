@@ -4,6 +4,7 @@ package egress
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"testing"
@@ -20,6 +21,18 @@ func TestNFTSetsAndEncoding(t *testing.T) {
 	cfg := LayoutConfig{DNSPort: 53054, ProxyPort: 15080, FlowSetSize: 128}
 	if markerSetName(cfg) == markerSetName(LayoutConfig{}) {
 		t.Fatal("marker must change with the ports and the flow-set size")
+	}
+	// The flow-set timeout is part of the layout: a changed FlowSetTTL
+	// replaces a table whose update rules carry the old one, while the
+	// shipped timeout keeps today's marker (no replacement on upgrade).
+	if got, want := layoutMarker(cfg, shippedFlowSetTTL), fmt.Sprintf("layout_v%d_53054_15080_128", layoutVersion); got != want {
+		t.Fatalf("marker with the shipped timeout = %q, want %q", got, want)
+	}
+	if layoutMarker(cfg, 3*time.Minute) == layoutMarker(cfg, shippedFlowSetTTL) {
+		t.Fatal("marker must change with the flow-set timeout")
+	}
+	if markerSetName(cfg) != layoutMarker(cfg, FlowSetTTL) {
+		t.Fatal("the marker must name the timeout ReadFlows dates elements by")
 	}
 	if flowSize(LayoutConfig{}) != flowSetSize || flowSize(cfg) != 128 {
 		t.Fatal("flow size")
