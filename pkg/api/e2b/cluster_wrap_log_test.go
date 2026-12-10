@@ -59,12 +59,13 @@ func TestClusterWrapsLogWhatTheAnswerHides(t *testing.T) {
 			}
 		}
 	}
+	t.Run("snapshot wrap", snapshotWrapLogsWhatTheAnswerHides)
 }
 
 // The E2B template (snapshot) wrap hands this package's logger to
 // clusterroute too: a template whose node is down answers with no node,
 // and the log names the node and the snapshot.
-func TestSnapshotWrapLogsWhatTheAnswerHides(t *testing.T) {
+func snapshotWrapLogsWhatTheAnswerHides(t *testing.T) {
 	clusterroute.ResetLogLimits()
 	t.Cleanup(clusterroute.ResetLogLimits)
 	var logs bytes.Buffer
