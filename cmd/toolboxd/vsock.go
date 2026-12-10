@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/cmd/toolboxd/sandboxenv"
+	"github.com/aerol-ai/microvm/internal/toolboxwire"
 	"github.com/aerol-ai/microvm/pkg/clonegen"
 )
 
@@ -470,14 +471,14 @@ func (h *quiesceHandler) OnFreezeFS(_ context.Context, raw json.RawMessage) erro
 }
 
 // errRootOverlayFreeze answers freeze_fs on a writable overlay root. The
-// host matches its text (internal/runtime/firecracker rootOverlayRefusal).
-var errRootOverlayFreeze = errors.New("freeze_fs: the root is a writable overlay; its changes are on the overlay disk")
+// host matches its phrase (toolboxwire.RootOverlayRefusal).
+var errRootOverlayFreeze = errors.New(toolboxwire.RootOverlayFreezeError)
 
 // errRootOverlaySynced is errRootOverlayFreeze from an agent that synced
-// its disks first. The host matches the added text
-// (internal/runtime/firecracker rootOverlaySynced) and then skips its own
-// sync; an older host reads it as the plain refusal.
-var errRootOverlaySynced = errors.New(errRootOverlayFreeze.Error() + "; the guest synced its disks")
+// its disks first. The host matches the added phrase
+// (toolboxwire.RootOverlaySynced) and then skips its own sync; an older
+// host reads it as the plain refusal.
+var errRootOverlaySynced = errors.New(toolboxwire.RootOverlaySyncedError)
 
 // OnRootOverlay answers root_overlay: nil when the root is the writable
 // overlay.

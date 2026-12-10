@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/aerol-ai/microvm/internal/toolboxwire"
 )
 
 // TestMain starts every test from a read-only guest root. Tests run on
@@ -284,12 +286,13 @@ func (pingOnlyHandler) OnPostResume(context.Context, json.RawMessage) error  { r
 // refusal, and the host runs sync itself.
 func TestVsock_FreezeRefusesAnOverlayRoot(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		syncErr error
-		want    error
+		name       string
+		syncErr    error
+		want       error
+		wantSynced bool
 	}{
-		{"synced, and says so", nil, errRootOverlaySynced},
-		{"the sync fails", errors.New("EIO"), errRootOverlayFreeze},
+		{"synced, and says so", nil, errRootOverlaySynced, true},
+		{"the sync fails", errors.New("EIO"), errRootOverlayFreeze, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, q, timers := freezeHandler()
@@ -299,9 +302,13 @@ func TestVsock_FreezeRefusesAnOverlayRoot(t *testing.T) {
 			if resp.Ok || resp.Error != tc.want.Error() {
 				t.Fatalf("freeze_fs on the overlay root = %+v, want %q", resp, tc.want)
 			}
-			// Both answers keep the text an older host matches.
-			if !strings.Contains(resp.Error, "the root is a writable overlay") {
-				t.Fatalf("answer %q lost the refusal an older host reads", resp.Error)
+			// The host reads the answer by the shared phrases: the
+			// refusal in both, the sync only when it ran.
+			if !strings.Contains(resp.Error, toolboxwire.RootOverlayRefusal) {
+				t.Fatalf("answer %q lost the refusal the host reads", resp.Error)
+			}
+			if got := strings.Contains(resp.Error, toolboxwire.RootOverlaySynced); got != tc.wantSynced {
+				t.Fatalf("answer %q says synced = %v, want %v", resp.Error, got, tc.wantSynced)
 			}
 			if q.syncCalls != 1 {
 				t.Fatalf("syncs before the refusal = %d, want 1", q.syncCalls)

@@ -819,7 +819,7 @@ func TestStopAndExport_WritableRoot(t *testing.T) {
 		}
 		return true, ""
 	}
-	if got, synced := f.driver.freezeForStop(context.Background(), "sb-rw", "/v", 200); got != guestFlushRootOverlay || synced {
+	if got, synced := f.driver.freezeForStop(context.Background(), "sb-rw", "/v", 200, guestSyncTimeout); got != guestFlushRootOverlay || synced {
 		t.Fatalf("freezeForStop = %q, synced %v; want %q from an agent that did not say it synced", got, synced, guestFlushRootOverlay)
 	}
 	for _, w := range f.vsock.snapshotWrites() {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/sparsefile"
+	"github.com/aerol-ai/microvm/internal/toolboxwire"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -53,8 +54,9 @@ const rootOverlayBootArg = "aerolvm.root_overlay=vdb"
 const rootOverlayOp = "root_overlay"
 
 // rootOverlayRefusal is in the agent's answer to freeze_fs on a writable
-// overlay root (cmd/toolboxd errRootOverlayFreeze).
-const rootOverlayRefusal = "the root is a writable overlay"
+// overlay root (cmd/toolboxd errRootOverlayFreeze); toolboxd takes it from
+// the same place.
+const rootOverlayRefusal = toolboxwire.RootOverlayRefusal
 
 // maxOverlayImageBytes bounds a template's overlay image: SB_FIRECRACKER_
 // TEMPLATE_OVERLAY_GB's cap.

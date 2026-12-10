@@ -432,7 +432,25 @@ The manifest records `guest_sync`: `done`, `failed` or `skipped`.
   without them records `failed`. The call goes to the guest's address with
   the sandbox's token (`guestToolboxAddr`,
   `internal/runtime/firecracker/allowed_ports.go:60`), bounded by
-  `guestSyncTimeout` (1 minute, `sandbox_snapshot.go:273`).
+  `guestSyncTimeout` (1 minute, `sandbox_snapshot.go:273`), and only to the
+  VM's own address: when the address in the stop's context is not the
+  VM's, nothing is sent.
+- **The stop keeps time for its pause.** A wait on the guest at Stop (the
+  freeze, and this exec) takes at most half of what the stop's caller left
+  when its context has a deadline (`guestWaitBudget`,
+  `internal/runtime/firecracker/guest_sync.go`), and never more than its
+  1-minute cap. A wait that ran to the deadline would fail the pause, and
+  with it the stop, with the VM left running. With less than 1 second for
+  the wait, Stop does not wait at all: the exec's bound reaches the agent
+  in whole seconds (`timeout_seconds`), and a freeze or sync with anything
+  to write rarely ends sooner. A skipped freeze records
+  `guest_flush=failed`; a skipped exec records `guest_sync=skipped`. The
+  manifest's `guest_sync_reason` says why a sync was skipped: `no_agent`
+  (no address or token: a rollback stop), `not_the_vm`, or `no_time`.
+  For a guest that can freeze, the only change is that its freeze under a
+  short deadline gives up earlier: the stop then ends unflushed instead of
+  failing. A Nitro stop keeps its whole minute, because it cannot end
+  without the freeze.
 - **How the driver gets the token (older agents).** `stopSandboxLocked`
   (`internal/service/serverless.go:204`) puts the sandbox's guest address
   and token in the stop's context (a new runtime context value) before
@@ -448,8 +466,24 @@ The manifest records `guest_sync`: `done`, `failed` or `skipped`.
   is lost whatever the sync does (fact 9).
 - **A failed freeze** (`guest_flush=failed`) gets no extra step: toolboxd already ran its
   sync before it tried to freeze (`vsock.go:443`), unless it timed out.
+  A template sandbox's agent whose own sync outlasts the freeze wait also
+  records `failed`, and a later disk snapshot then answers "start it and
+  stop it again" (`snapshot_export.go` `errSnapshotNotFlushed`), which can
+  never work for a template sandbox. Once A1 records `root_overlay` from
+  the VM's record, the export reads that first and gives the overlay
+  answer (TODOS.md).
 - **Cost.** Only for those guests, at Stop: a few milliseconds when little
-  is dirty, up to the 1-minute bound. Create is untouched.
+  is dirty, up to the 1-minute bound or half the caller's time, whichever
+  is less. Create is untouched.
+- **A move's release step.** The leader gives a snapshot move's release
+  30 seconds (`internal/cluster/decommission.go` `moveStepTimeout`). When
+  the leader is the source, the stop's context has that deadline, so the
+  wait takes at most 15 seconds and the pause keeps the rest. A remote
+  source gets the call over HTTP (`pkg/api/v1/cluster_decommission.go`
+  `clusterNodeMove`), whose context has no deadline: it ends only when the
+  leader gives up. There the wait keeps its 1-minute cap, as the freeze
+  wait already did. Sending the leader's deadline with the move action is
+  a follow-up for the move PRs (§4.5), not this one.
 
 **The pre-step.** Stops made before Release A are not synced. So Release A
 adds one service operation: find the stopped KVM sandboxes whose manifest
@@ -901,7 +935,8 @@ purpose: it is the "too old for Nitro" example.
 | Start: a stop from before Release A | one `--describe-snapshot` exec | once per such sandbox |
 | Start: fresh boot | about a cold boot | once per old snapshot |
 | Stop | one `GET /machine-config` over the API socket | every stop |
-| Stop of a guest that can't freeze | an agent from Release A on syncs before it answers the freeze; an older agent gets one `sync` exec, bounded at 1 minute | those guests only |
+| Stop of a guest that can't freeze | an agent from Release A on syncs before it answers the freeze; an older agent gets one `sync` exec, bounded at 1 minute or half the caller's time | those guests only |
+| Stop with a caller's deadline | the freeze wait takes at most half the time left (one `ctx.Deadline()` read) | every KVM stop; no new I/O |
 | Upgrade | the pre-step, within a quarter of the node timeout | every upgrade; nothing to do when no stopped sandbox is unflushed |
 | Drain of a sandbox no node can load | a fresh boot and a stop on its own node | once per such sandbox, during a drain |
 | `LoadSnapshot` | `track_dirty_pages` in place of `enable_diff_snapshots` | same behavior |
@@ -929,7 +964,9 @@ probe runs; nothing new runs on the create path.
   is a no-op when the files already match.
 - **Failure-path consistency.** The fresh boot writes nothing to the store
   or the kept folder; it unwinds as a failed create does (§4.2). The sync
-  never fails a Stop: it records `failed` and goes on. The re-save swaps
+  never fails a Stop: it records `failed` or `skipped` and goes on, and
+  neither it nor the freeze wait takes more than half the time the
+  stop's caller left, so they cannot make the pause fail (§4.3). The re-save swaps
   the row only when it is unchanged, and the swap and the push mark are
   one `UPDATE`, so no crash leaves a re-saved template unpushed. The
   upgrader's swap keeps its existing all-or-nothing rule with `.prev`

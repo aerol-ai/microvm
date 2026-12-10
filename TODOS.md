@@ -39,6 +39,29 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## A template sandbox whose freeze timed out gets the wrong snapshot hint (Firecracker)
+
+- **What:** an agent from Release A syncs a template sandbox's overlay
+  root before it refuses freeze_fs (`cmd/toolboxd/vsock.go` `OnFreezeFS`).
+  When that sync takes longer than the stop's freeze wait, the host sees a
+  timeout, not the refusal, and records `guest_flush=failed`
+  (`internal/runtime/firecracker/sandbox_snapshot.go` `freezeForStop`). A
+  later disk snapshot of the stopped sandbox then answers "start it and
+  stop it again" (`snapshot_export.go` `errSnapshotNotFlushed`). That never
+  works for a template sandbox; the right answer is
+  `errSnapshotRootOverlay`.
+- **Why it is safe today:** the answer is wrong advice, not lost data: the
+  snapshot is refused either way. It needs a sync of more than a minute
+  (or half the stop caller's time).
+- **Where to start:** PR A1 of `plans/firecracker-v1.18-kvm.md` records
+  `root_overlay` in the VM's record and the manifest. In
+  `snapshot_export.go`, check that field before `GuestFlush`, and give
+  `errSnapshotRootOverlay` when it is set. Until A1, the driver cannot tell
+  a template sandbox's stop from another one whose freeze timed out.
+- **Found:** review of #1764 (sync before pause).
+
+---
+
 ## reap.sh cannot see EKS Auto Mode's machines (integration harness, EKS)
 
 - **What:** `integration-tests/k8s/reap.sh` (the TTL reaper) finds

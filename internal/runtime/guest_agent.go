@@ -14,7 +14,7 @@ import "context"
 // without it (a rollback stop after a failed start) skips that sync.
 type GuestAgent struct {
 	Address string
-	// Token is never marshalled or printed: see String.
+	// Token is never marshalled or printed: see String and GoString.
 	Token string `json:"-"`
 }
 
@@ -23,6 +23,10 @@ type GuestAgent struct {
 func (a GuestAgent) String() string {
 	return "guest agent at " + a.Address
 }
+
+// GoString is String: %#v would otherwise print every field, the token
+// too.
+func (a GuestAgent) GoString() string { return a.String() }
 
 type guestAgentKey struct{}
 

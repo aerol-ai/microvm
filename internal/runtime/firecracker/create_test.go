@@ -540,7 +540,13 @@ func (c *fakeClient) Action(_ context.Context, a firecracker.Action) error {
 	return err
 }
 
-func (c *fakeClient) PatchVM(_ context.Context, vm firecracker.VM) error {
+func (c *fakeClient) PatchVM(ctx context.Context, vm firecracker.VM) error {
+	// The real client sends nothing on a context that has ended
+	// (pkg/firecracker Client.do): a Stop that spent its caller's time
+	// before the pause fails here, as it would on a node.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.vmStates = append(c.vmStates, vm.State)
