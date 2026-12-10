@@ -393,3 +393,48 @@ func TestIdentityNextKeyFailures(t *testing.T) {
 		t.Errorf("rotation at once in a full set = %v", err)
 	}
 }
+
+// With the longest lead, a node whose clock is a little behind the one that
+// added the next key reads its time as more than a day ahead. Inside
+// identityNextKeyClockSkew it keeps the key; past it the key is read as
+// stamped by a clock that jumped, and replaced.
+func TestNextKeyAtTheLongestLeadAllowsClockSkew(t *testing.T) {
+	h := newIdentityHarness(t)
+	h.svc.cfg.IdentityKeyLead = cloudidentity.MaxNextKeyLead
+	start := time.Unix(1_800_000_000, 0)
+	now := start
+	h.svc.identity.now = func() time.Time { return now }
+	ctx := adminCtx()
+	if err := h.svc.EnsureIdentityKeysReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	set, _ := h.st.ReadIdentityKeys(ctx)
+	next, ok := set.Pending()
+	if !ok || next.NotBeforeUnixNano != start.Add(cloudidentity.MaxNextKeyLead).UnixNano() {
+		t.Fatalf("next key = %+v %v", next.ID, ok)
+	}
+	for _, tc := range []struct {
+		name    string
+		behind  time.Duration
+		replace bool
+	}{
+		{"a clock two minutes behind", 2 * time.Minute, false},
+		{"a clock just inside the skew", identityNextKeyClockSkew, false},
+		{"a clock ten minutes behind", 10 * time.Minute, true},
+	} {
+		now = start.Add(-tc.behind)
+		before, _ := h.st.ReadIdentityKeys(ctx)
+		added, err := h.svc.ensureIdentityNextKey(ctx)
+		if err != nil || added != tc.replace {
+			t.Fatalf("%s: replaced = %v %v, want %v", tc.name, added, err, tc.replace)
+		}
+		if !tc.replace {
+			if _, err := h.svc.RotateIdentityKey(ctx, ""); !errors.Is(err, cloudidentity.ErrNextKeyNotReady) || !strings.Contains(err.Error(), next.ID) {
+				t.Fatalf("%s: rotation = %v, want it to wait for %s", tc.name, err, next.ID)
+			}
+			if after, _ := h.st.ReadIdentityKeys(ctx); after.Generation != before.Generation {
+				t.Fatalf("%s: the next key was replaced", tc.name)
+			}
+		}
+	}
+}

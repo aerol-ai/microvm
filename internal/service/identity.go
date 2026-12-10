@@ -428,23 +428,40 @@ func (s *Service) newIdentityNextKeyRecord() (cloudidentity.KeyRecord, error) {
 	return rec, nil
 }
 
+// identityNextKeyClockSkew is how far behind the node that added a next key
+// another node's clock may be before that node reads the key's time as
+// further ahead than any lead. Without it, with SB_IDENTITY_KEY_LEAD=24h a
+// leader a few seconds behind the node that added the key would replace a
+// brand-new next key, and keep doing so.
+const identityNextKeyClockSkew = 5 * time.Minute
+
 // identityNextKeyUsable reports whether this node may make rec the signing
 // key: it opens here, once servers sign it is one only servers hold, and
-// its time is no further ahead than the longest lead. A next key that fails
-// any of these (sealed with the ring before servers signed, or with a seed
-// the servers lost, or stamped by a node whose clock had jumped ahead, which
-// would hold every rotation off until then) is replaced, never made active.
+// its time is no further ahead than the longest lead (with room for clock
+// skew). A next key that fails any of these (sealed with the ring before
+// servers signed, or with a seed the servers lost, or stamped by a node
+// whose clock had jumped ahead, which would hold every rotation off until
+// then) is replaced, never made active.
 func (s *Service) identityNextKeyUsable(rec cloudidentity.KeyRecord) bool {
-	if time.Unix(0, rec.NotBeforeUnixNano).Sub(s.identityNow()) > cloudidentity.MaxNextKeyLead {
-		return false
+	_, ok := s.openUsableIdentityNextKey(rec)
+	return ok
+}
+
+// openUsableIdentityNextKey is identityNextKeyUsable, and returns the key
+// it opened. The open (decrypt, parse, check against the record) is most of
+// the check's cost, so a caller that then uses the key (a release nonce
+// under the next key) takes this one rather than opening it again.
+func (s *Service) openUsableIdentityNextKey(rec cloudidentity.KeyRecord) (*rsa.PrivateKey, bool) {
+	if time.Unix(0, rec.NotBeforeUnixNano).Sub(s.identityNow()) > cloudidentity.MaxNextKeyLead+identityNextKeyClockSkew {
+		return nil, false
 	}
 	if rec.Seal != cloudidentity.SealServer {
 		if sealer, err := s.identityServerSealer(); err != nil || sealer != nil {
-			return false
+			return nil, false
 		}
 	}
-	_, err := s.openIdentityKey(rec)
-	return err == nil
+	key, err := s.openIdentityKey(rec)
+	return key, err == nil
 }
 
 // ensureIdentityNextKey adds the next key when the set has an active key and
@@ -555,8 +572,9 @@ func (s *Service) IdentityJWKS(ctx context.Context) ([]byte, error) {
 // RotateIdentityKey makes the next key the active signing key and publishes
 // the one after it; the old key stays in the JWKS for two hours (section
 // 4). The next key signs only once it has been in the JWKS for the lead
-// time: before then the call changes nothing and answers
-// cloudidentity.ErrNextKeyNotReady (409) with the time to rotate again. A
+// time: before then the active key does not change, and the call answers
+// cloudidentity.ErrNextKeyNotReady (409) with the time to rotate again. If
+// it found no next key it could use, it writes one first. A
 // cluster whose members do not all know next keys yet makes a new key that
 // signs at once, as before. ifActive, when set, makes the call idempotent
 // under retries: it rotates only while that key is still the active one,
