@@ -208,10 +208,10 @@ const snapshotIOStderrMax = 4096
 
 // do runs ops in the helper and returns their sums. ok is false when the
 // helper did not run: s is nil (the setting is off), or the helper cannot
-// start in its cgroup. The caller then does the ops in process, as without
-// the setting. With ok true, err is the first op's error (a fileOpError,
-// with the sums of the ops before it) or the helper's own, a start that
-// failed for a reason that passes (snapshotIOStartMayPass) included.
+// start, in its cgroup or for now. The caller then does the ops in
+// process, as without the setting. With ok true, err is the first op's
+// error (a fileOpError, with the sums of the ops before it) or the
+// helper's own.
 //
 // No context: a copy in process is not cut short either, and a stop or
 // start that gave up halfway would leave the same files as one that failed.
@@ -245,7 +245,9 @@ func (s *snapshotIO) do(ops ...fileOp) (sums []fileSum, ok bool, err error) {
 	defer runtime.UnlockOSThread()
 	if err := snapshotIOStart(cmd); err != nil {
 		if snapshotIOStartMayPass(err) {
-			return nil, true, fmt.Errorf("snapshot I/O helper: start: %w", err)
+			// This one stop or start runs in process; the next one starts
+			// the helper again.
+			return nil, false, nil
 		}
 		// The clone into the cgroup is what fails on an old kernel or
 		// without the right to the cgroup. The work is done in process,
@@ -286,13 +288,12 @@ func (s *snapshotIO) do(ops ...fileOp) (sums []fileSum, ok bool, err error) {
 
 // snapshotIOStartMayPass reports whether a helper start failed for a reason
 // that passes: the host is out of processes or memory for now (EAGAIN,
-// ENOMEM). That one stop or start fails, as on an I/O error, and the next
-// one starts the helper again. Doing its copy in sandboxd instead would
-// put its page cache in sandboxd's cgroup just when memory is short. Any
-// other start error turns the helper off for good, as before: a kernel
-// without the clone (ENOSYS, EINVAL), no right to the cgroup (EPERM,
-// EACCES, EBUSY), or one this code does not know, so that an error that
-// stays never fails every stop and start.
+// ENOMEM). That one stop or start does its work in sandboxd, as without
+// the setting, so it does not fail, and the next one starts the helper
+// again. Its page cache is then sandboxd's, once. Any other start error
+// turns the helper off for good, as before: a kernel without the clone
+// (ENOSYS, EINVAL), no right to the cgroup (EPERM, EACCES, EBUSY), or one
+// this code does not know.
 func snapshotIOStartMayPass(err error) bool {
 	return errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ENOMEM)
 }

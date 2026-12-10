@@ -28,6 +28,7 @@ func TestSnapshotIOCgroupDir(t *testing.T) {
 		on         bool
 		high       string // memory.high's content after, "" if not written
 		noKill     bool   // the kernel has no cgroup.kill
+		noHigh     bool   // the group has no memory.high
 	}{
 		{name: "no cgroup v2", tree: func(*testing.T, string) {}},
 		{name: "the directory made is not a cgroup", tree: func(t *testing.T, root string) {
@@ -37,10 +38,16 @@ func TestSnapshotIOCgroupDir(t *testing.T) {
 		{name: "a cgroup, no memory.high: a cap left from before is lifted", tree: cgroupTree, on: true, high: "max"},
 		{name: "memory.high cannot be set: the helper still runs", tree: func(t *testing.T, root string) {
 			cgroupTree(t, root)
+			removeFile(t, filepath.Join(root, snapshotIOCgroupName, "memory.high"))
 			if err := os.Mkdir(filepath.Join(root, snapshotIOCgroupName, "memory.high"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}, memoryHigh: 1 << 20, on: true},
+		// No memory controller handed down: no memory.high, and none made.
+		{name: "no memory controller: the helper still runs", tree: func(t *testing.T, root string) {
+			cgroupTree(t, root)
+			removeFile(t, filepath.Join(root, snapshotIOCgroupName, "memory.high"))
+		}, memoryHigh: 1 << 20, on: true, noHigh: true},
 		// cgroup.kill is Linux 5.14+: before it, nothing is ended, quietly,
 		// and no file is made.
 		{name: "a kernel before cgroup.kill", tree: func(t *testing.T, root string) {
@@ -62,6 +69,14 @@ func TestSnapshotIOCgroupDir(t *testing.T) {
 			dir := c.path()
 			if got, _ := os.ReadFile(filepath.Join(dir, "memory.high")); string(got) != tc.high {
 				t.Errorf("memory.high = %q, want %q", got, tc.high)
+			}
+			if tc.noHigh {
+				if _, err := os.Lstat(filepath.Join(dir, "memory.high")); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("memory.high was made: %v", err)
+				}
+				if !strings.Contains(logs.String(), "cannot set memory.high") || !strings.Contains(logs.String(), "no such file") {
+					t.Errorf("the warning does not say the file is missing: %s", logs.String())
+				}
 			}
 			if strings.Contains(logs.String(), "cannot end leftover") {
 				t.Errorf("warned: %s", logs.String())
@@ -93,7 +108,7 @@ func TestSnapshotIOProcAttr(t *testing.T) {
 
 // cgroupTree lays out a cgroup v2 root with the helper's group in it, as
 // the kernel would make it (cgroup.procs and, from Linux 5.14, cgroup.kill
-// come with the group).
+// come with the group; memory.high with the memory controller).
 func cgroupTree(t *testing.T, root string) {
 	t.Helper()
 	touch(t, filepath.Join(root, "cgroup.controllers"))
@@ -102,6 +117,7 @@ func cgroupTree(t *testing.T, root string) {
 	}
 	touch(t, filepath.Join(root, snapshotIOCgroupName, "cgroup.procs"))
 	touch(t, filepath.Join(root, snapshotIOCgroupName, "cgroup.kill"))
+	touch(t, filepath.Join(root, snapshotIOCgroupName, "memory.high"))
 }
 
 func touch(t *testing.T, path string) {

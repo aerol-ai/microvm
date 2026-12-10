@@ -99,13 +99,15 @@ func (c *cgroupDir) open() (*os.File, error) {
 	// a cap below one stop and start of the largest guest evicts pages
 	// those VMs map. Without one, the group's page cache shrinks when the
 	// parent runs short, as the VMs' own does. The helpers still run when
-	// it cannot be set (the parent hands no memory controller down): their
-	// pages are still not sandboxd's.
+	// it cannot be set: their pages are still not sandboxd's. A parent that
+	// hands no memory controller down gives the group no memory.high; as
+	// with cgroup.kill, the open makes no file, so the warning says the
+	// file is missing.
 	high := "max"
 	if c.memoryHigh > 0 {
 		high = strconv.FormatInt(c.memoryHigh, 10)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "memory.high"), []byte(high), 0o644); err != nil && c.memoryHigh > 0 {
+	if err := writeExisting(filepath.Join(dir, "memory.high"), high); err != nil && c.memoryHigh > 0 {
 		c.logger.Warn("firecracker: cannot set memory.high on the snapshot I/O cgroup; its page cache is not capped",
 			"cgroup", dir, "memory_high", c.memoryHigh, "error", err)
 	}

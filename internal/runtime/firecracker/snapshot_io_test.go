@@ -247,9 +247,10 @@ func startFails(errno syscall.Errno) func() {
 }
 
 // A start that fails for a reason that passes (the host out of processes
-// or memory for now) fails that one op and leaves the helper on: the next
-// op starts it again, and once the host has room it runs.
-func TestSnapshotIOStartThatMayPassFailsTheOp(t *testing.T) {
+// or memory for now) sends that one op back to sandboxd and leaves the
+// helper on: the next op starts it again, and once the host has room it
+// runs.
+func TestSnapshotIOStartThatMayPassRunsTheOpInProcess(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "src")
 	if err := os.WriteFile(src, []byte("data"), 0o600); err != nil {
 		t.Fatal(err)
@@ -262,9 +263,8 @@ func TestSnapshotIOStartThatMayPassFailsTheOp(t *testing.T) {
 			cg := &fakeIOCgroup{}
 			s := &snapshotIO{cgroup: cg}
 			for range 2 {
-				_, ok, err := s.do(fileOp{Op: opHash, Src: src})
-				if !ok || !errors.Is(err, errno) || !strings.HasPrefix(err.Error(), "snapshot I/O helper: start: ") {
-					t.Fatalf("do: ok=%v err=%v, want the op failed with %v", ok, err, errno)
+				if sums, ok, err := s.do(fileOp{Op: opHash, Src: src}); ok || err != nil || sums != nil {
+					t.Fatalf("do: sums=%v ok=%v err=%v, want the op sent back to sandboxd", sums, ok, err)
 				}
 			}
 			if cg.disabled != nil {
@@ -279,6 +279,35 @@ func TestSnapshotIOStartThatMayPassFailsTheOp(t *testing.T) {
 				t.Fatalf("%d helpers started, want 1", n)
 			}
 		})
+	}
+}
+
+// While the host stays out of processes (a pids limit reached), every
+// pause and resume still works, its file work done in sandboxd, and the
+// helper stays on for when the host has room again.
+func TestSnapshotIOStartStormPausesAndResumes(t *testing.T) {
+	ctx := context.Background()
+	f := snapshotIOSandbox(t, true, false, false)
+	cg := f.driver.snapIO.cgroup.(*fakeIOCgroup)
+	var tries atomic.Int32
+	snapshotIOStart = func(*exec.Cmd) error {
+		tries.Add(1)
+		return &fs.PathError{Op: "fork/exec", Path: snapshotIOExe, Err: syscall.EAGAIN}
+	}
+	const rounds = 3
+	for i := range rounds {
+		if err := f.driver.Stop(ctx, snapshotIOSandboxID); err != nil {
+			t.Fatalf("pause %d with the host out of processes: %v", i+1, err)
+		}
+		if _, err := f.driver.StartWithIdentity(ctx, snapshotIOSandboxID, snapshotIOSandboxID, "tok"); err != nil {
+			t.Fatalf("resume %d with the host out of processes: %v", i+1, err)
+		}
+	}
+	if n := tries.Load(); n < 2*rounds {
+		t.Fatalf("%d helper starts tried, want one or more for each pause and resume", n)
+	}
+	if cg.disabled != nil {
+		t.Fatalf("the helper was turned off: %v", cg.disabled)
 	}
 }
 
