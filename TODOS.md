@@ -1598,25 +1598,45 @@ the skip.
 
 ---
 
-## Handoff records queued together still fsync one at a time (audit, moves)
+## Handoff records queued together still fsync one at a time, and a pin fsyncs about five times under the ship lock (audit, moves)
 
-- **What:** each move writes its handoff record with `EmitDurableBatch`
-  (`internal/service/secret_audit.go`). The sink's one writer goroutine
-  takes those requests one at a time and fsyncs each
-  (`appendBatchAsGiven`). A burst of moves that skip or give up on their
-  pin writes N records back to back, N fsyncs. A loaded CI runner
-  stretched eight of them past a second (the #1745 flake in
-  `TestHandoffPinUnderAHangingWitness`), and one alone took up to 0.43 s
-  under fsync load.
-- **Why it waits:** it is a speed-up, and pinned records gain nothing
-  from it: a pin writes while it holds the ship lock, so only one pinned
-  record is ever in flight.
-- **Fix ideas:** group commit in the writer: take every batch request
-  queued at that moment, append them in the order they came, fsync once,
-  then answer each with its own linked records or error. Each batch must
-  stay unbroken (a verifier checks an import frame record by record), and
-  a failed fsync fails every request in the group.
-- **Found:** review of #1745 (round 5).
+- **What:** two costs, both from fsyncs that run one after another.
+  - Records: each move writes its handoff record with `EmitDurableBatch`
+    (`internal/service/secret_audit.go`). The sink's one writer goroutine
+    takes those requests one at a time and fsyncs each
+    (`appendBatchAsGiven`). A burst of moves that skip or give up on
+    their pin writes N records back to back, N fsyncs. A loaded CI runner
+    stretched eight of them past a second (the #1745 flake in
+    `TestHandoffPinUnderAHangingWitness`), and one alone took up to
+    0.43 s under fsync load.
+  - The pin's own writes, all while it holds the ship lock
+    (`appendPinnedSecretAuditRecord` in
+    `internal/service/secret_audit_witness.go`): its record (one fsync);
+    then, once the witness answers, `persistWitnessReceipt` writes the
+    chain tip (`witness_tip.json`) and rewrites the whole receipt list
+    (up to 32 lines), each with `writeFileAtomicDurable`, which fsyncs
+    the file and then its folder. That is about five fsyncs per pin. They
+    add to every pin's hold, so on a slow disk fewer pins fit the 10 s or
+    30 s lock wait, and the hold estimate pins give up by rises with the
+    disk, not only with the witness.
+- **Why it waits:** it is a speed-up. The #1745 tests that count pins
+  against a wait now allow for a slow disk.
+- **Fix ideas:**
+  - Group commit in the writer: take every batch request queued at that
+    moment, append them in the order they came, fsync once, then answer
+    each with its own linked records or error. Each batch must stay
+    unbroken (a verifier checks an import frame record by record), and a
+    failed fsync fails every request in the group.
+  - The tip and the receipt list sit in the log's folder: write both,
+    then fsync that folder once (three fsyncs, not four). Or append the
+    new receipt to the list and cut the list only now and then, rather
+    than rewrite it on every ship.
+  - The tip is what the next ship compares with (`lastWitnessShip` and
+    `localWitnessReceiptHead` read it before the list), so it must stay
+    durable before the lock is let go. Check whether the list's write
+    could move after the lock is let go; anything that reads the list
+    while a newer tip exists must then still work.
+- **Found:** review of #1745 (rounds 5 and 6).
 - **Effort:** human S / CC S. **Priority:** P3.
 
 ---
