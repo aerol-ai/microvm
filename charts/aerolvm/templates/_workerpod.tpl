@@ -677,6 +677,7 @@ containers:
       # No Docker in the pod (C2).
       - { name: SB_DOCKER_ENABLED, value: "false" }
       - { name: SB_DISK_FLOOR_RATIO, value: {{ $root.Values.worker.diskFloorRatio | quote }} }
+      {{- with include "aerolvm.dbWALSizeLimitEnv" $root }}{{ . | nindent 6 }}{{ end }}
       - { name: SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT, value: {{ $root.Values.worker.blockPrivateByDefault | quote }} }
       # Per-owner usage counters on /v1/metrics (C20), read from each
       # sandbox's cgroup under SB_CONTAINERD_CGROUP_PARENT.

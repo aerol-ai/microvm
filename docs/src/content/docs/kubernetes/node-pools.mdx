@@ -154,6 +154,24 @@ kubectl -n aerolvm-workers exec <worker pod> -c agent -- \
 
 Like a change to `machine`, a new `agentCPU` reaches only workers made after it: new workers as the pool grows, and [replacements](/kubernetes/operations/#replace-a-machine). Running workers keep their size. Set it in the values of the upgrade to the release that has it: an older CRD does not have the field, so Helm 3 drops it without a word.
 
+#### Keep warm creates fast after pauses
+
+Each worker's AerolVM server keeps its records in a small database. Every change goes first to the database's log file, called the WAL. When the log holds about 1,000 changed pages, the server copies them into the database and starts the log again from the top. By default the file keeps its largest size, about 4 MiB, so each new change writes over an old part of it.
+
+On a KVM pool, each pause and resume copies large VM files. Those copies fill the `agent` container's memory (1 GiB by default), so Linux drops the log from memory. A change that writes over a part of the log that is no longer in memory must read that part from disk first. In a test on three `m8i.xlarge` workers with nested virtualization, the median warm create took 95.9 ms before a run of pauses and resumes, and 103.8 ms after. Each create read about 47 pages from disk, for the next 20 or so creates.
+
+Set `worker.database.walSizeLimit` to `0` to cut the log file back each time it starts again. New changes then go to the end of the file, where there is nothing to read first:
+
+```yaml title="values.yaml (part)"
+worker:
+  database:
+    walSizeLimit: 0
+```
+
+In a test that pushed the log out of memory the same way, the reads went from about 42 per create to none, apart from a few on the first create. The cost: the file is cut, then grows on new disk blocks, about once every 20 creates. That is under 0.1 ms per create on a quiet machine.
+
+It is off by default. Turn it on for KVM pools whose VMs are paused and resumed. A pool that runs only gVisor or runc does not need it, and servers and gateways never get it. A worker reads it when its pod is made, so set it at install. In cluster mode, a later change reaches new workers and [replacements](/kubernetes/operations/#replace-a-machine).
+
 ### VMs on Nitro, and gVisor next to them
 
 The same layout on Nitro machines. To make every VM confidential, add `worker.firecracker.nitroMode: confidential` and remove `nitroParkedPool`: a confidential pool cannot use it. Creates for a confidential pool must then set [`confidential`](/confidential-sandboxes/#ask-for-a-confidential-node): a confidential pool takes no `firecracker-nitro` create without it, and a create without it, kubectl Sandboxes included, needs a pool in direct mode.

@@ -499,3 +499,28 @@ worker that leaves it at 0 renders as before. */ -}}
 - { name: SB_FIRECRACKER_VMM_POOL_DEPTH_DEFAULT, value: {{ int $depth | toString | quote }} }
 {{- end }}
 {{- end -}}
+
+{{- /* The database's WAL size limit (worker.database.walSizeLimit): the
+agent's SB_DB_WAL_SIZE_LIMIT, or nothing when it is empty, so a worker that
+leaves it alone renders as before. 0 is a value (cut the WAL back after
+each checkpoint), not "off". A number from a values file is a float64 to
+Helm, and toString would print 4194304 as 4.194304e+06: it is printed as a
+whole number first, and anything that is not one is refused. */ -}}
+{{- define "aerolvm.dbWALSizeLimitEnv" -}}
+{{- $v := (.Values.worker.database | default dict).walSizeLimit }}
+{{- if not (kindIs "invalid" $v) }}
+{{- $s := toString $v }}
+{{- if kindIs "float64" $v }}
+{{- $whole := printf "%.0f" $v }}
+{{- if eq (float64 $whole) $v }}{{ $s = $whole }}{{ end }}
+{{- end }}
+{{- if ne $s "" }}
+{{- if not (regexMatch "^[0-9]+$" $s) }}
+{{- fail (printf "worker.database.walSizeLimit is a whole number of bytes, 0 or more, got %q" (toString $v)) }}
+{{- end }}
+# The WAL is cut back to this size after each checkpoint, so a commit
+# writes new pages instead of reading old ones back from disk first.
+- { name: SB_DB_WAL_SIZE_LIMIT, value: {{ $s | quote }} }
+{{- end }}
+{{- end }}
+{{- end -}}
