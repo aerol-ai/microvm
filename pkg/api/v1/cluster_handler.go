@@ -57,14 +57,14 @@ const (
 // and falls through to the local handler. The X-Cluster-Forwarded header set
 // by ForwardHTTP guards against infinite loops if the placement view is stale.
 func (h *handlers) clusterForwardWrap(local http.Handler) http.Handler {
-	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError}, local)
+	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError, Logger: h.deps.Logger}, local)
 }
 
 // clusterDestroyForwardWrap is clusterForwardWrap for the sandbox DELETE: a
 // sandbox left on a deleted node is deleted by a server instead of
 // forwarded (clusterroute abandoned.go).
 func (h *handlers) clusterDestroyForwardWrap(local http.Handler) http.Handler {
-	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError, Destroy: true}, local)
+	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError, Destroy: true, Logger: h.deps.Logger}, local)
 }
 
 // clusterCreateWrap is the handler for POST /v1/sandboxes. It implements the
@@ -337,7 +337,7 @@ func (h *handlers) createSandboxOnSelectedNode(w http.ResponseWriter, r *http.Re
 			"sandbox_id", resp.Sandbox.ID, "err", sealErr)
 		clustercreate.RollbackLocalCreate(context.Background(), h.deps.Service, h.deps.Logger, resp.Sandbox.ID)
 		setCreateServerTiming(w, createStart, createTiming, h.deps.ContainerEngine)
-		apihttp.WriteError(w, http.StatusInternalServerError, clustercreate.FormatSealError(sealErr))
+		h.writeSealError(w, sealErr)
 		return
 	}
 	if secrets.IncarnationID == "" {
@@ -373,13 +373,29 @@ func (h *handlers) createSandboxOnSelectedNode(w http.ResponseWriter, r *http.Re
 	apihttp.WriteJSON(w, http.StatusCreated, resp)
 }
 
+// writeSealError answers a create whose seal (the secret seal and its
+// authoritative placement read) failed. An error the API table knows gets
+// that table's answer, the one the facades already give for the same
+// error: a call between nodes that never reached the other node is a 503
+// with Retry-After, one that may have run a 502 or a 504, both in fixed
+// words, not a 500 carrying the peer's address. A deadline that ended on
+// this node gets WritePeerCallFailure's 503. Any other keeps the
+// historical 500.
+func (h *handlers) writeSealError(w http.ResponseWriter, err error) {
+	if clustercreate.WriteClassifiedError(w, err, apihttp.WriteErrorCode, h.deps.Logger) ||
+		clustercreate.WritePeerCallFailure(w, err, "secret seal", apihttp.WriteErrorCode, h.deps.Logger) {
+		return
+	}
+	apihttp.WriteError(w, http.StatusInternalServerError, clustercreate.FormatSealError(err))
+}
+
 // writePromoteError answers a create whose placement commit failed. An
 // error the API table knows (a leader change, a cluster TLS failure, ...)
 // gets that table's answer: its status, Retry-After and fixed words, which
-// name no internal address or certificate host. A failed call between
-// nodes that the table does not know (a raw transport error, the commit's
-// deadline) gets fixed words with a short Retry-After. Any other keeps the
-// historical 503.
+// name no internal address or certificate host; a failed call between
+// nodes is one of its cases. A deadline that ended on this node (a Raft
+// apply) gets WritePeerCallFailure's fixed words with a short Retry-After.
+// Any other keeps the historical 503.
 func (h *handlers) writePromoteError(w http.ResponseWriter, err error) {
 	if clustercreate.WriteClassifiedError(w, err, apihttp.WriteErrorCode, h.deps.Logger) ||
 		clustercreate.WritePeerCallFailure(w, err, "placement commit", apihttp.WriteErrorCode, h.deps.Logger) {
@@ -398,7 +414,7 @@ func (h *handlers) writeOverlapCreateError(w http.ResponseWriter, err error) {
 				apihttp.WriteStoreAwareError(h.deps.Logger, w, of.Err)
 				return
 			}
-			apihttp.WriteError(w, http.StatusInternalServerError, clustercreate.FormatSealError(of.Err))
+			h.writeSealError(w, of.Err)
 			return
 		case clustercreate.OverlapPhasePromote:
 			if errors.Is(of.Err, cluster.ErrNameConflict) {
@@ -498,6 +514,9 @@ func (h *handlers) clusterListWrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	local = clusterlist.FilterLocalToPage(local, placements, pageToken)
+	warn := func(msg, peer string, peerErr error) {
+		h.deps.Logger.Warn(msg, "peer", peer, "error", peerErr)
+	}
 	result := clusterlist.Merge(r.Context(), peers, clusterlist.Options{
 		OwnerRef:   ownerRef,
 		AuthHeader: r.Header.Get("Authorization"),
@@ -509,14 +528,13 @@ func (h *handlers) clusterListWrap(w http.ResponseWriter, r *http.Request) {
 		Limit:      limit,
 		PageToken:  pageToken,
 		WantIDs:    clusterlist.PlacementWantIDs(placements),
-		Warn: func(msg, peer string, peerErr error) {
-			h.deps.Logger.Warn(msg, "peer", peer, "error", peerErr)
-		},
+		Warn:       warn,
 	})
 	result.Coverage.PlacementViewReady = viewReady
 	if len(missingOwners) > 0 {
 		result.Coverage.Missing = append(result.Coverage.Missing, missingOwners...)
 		result.Coverage.Partial = true
+		clusterlist.WarnMissingOwners(warn, missingOwners)
 	}
 	result.NextPageToken = next
 	clusterlist.WriteCoverageHeaders(w, result.Coverage, result.NextPageToken)
@@ -569,7 +587,8 @@ func (h *handlers) clusterListByName(w http.ResponseWriter, r *http.Request, c c
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "sandbox "+name+" lost its owner node; failover is in progress")
 		return
 	case err != nil:
-		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: resolve sandbox name: "+err.Error())
+		// Fixed words: the error can name a server's internal URL.
+		clusterroute.WriteLookupFailed(w, apihttp.WriteError, h.deps.Logger, clusterroute.SandboxNameLookup, name, err)
 		return
 	}
 	if owner.IsSelf {
@@ -577,8 +596,7 @@ func (h *handlers) clusterListByName(w http.ResponseWriter, r *http.Request, c c
 		return
 	}
 	if owner.APIURL == "" && owner.InternalURL == "" {
-		service.RecordRouteMiss()
-		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: owner "+owner.NodeID+" URL unknown")
+		clusterroute.WriteOwnerAddressUnknown(w, apihttp.WriteError, h.deps.Logger, name, owner.NodeID)
 		return
 	}
 	c.ForwardHTTP(cluster.Endpoint{NodeID: owner.NodeID, InternalURL: owner.InternalURL, APIURL: owner.APIURL}, w, r)

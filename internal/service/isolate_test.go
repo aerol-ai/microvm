@@ -1,11 +1,15 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
 	isolateruntime "github.com/aerol-ai/microvm/internal/runtime/isolate"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -331,5 +335,23 @@ func TestResolvePlatformVolumesRejectsIsolate(t *testing.T) {
 	_, err := svc.resolvePlatformVolumes(context.Background(), &req, models.RuntimeIsolate)
 	if !errors.Is(err, models.ErrPlatformVolumesUnsupportedRuntime) {
 		t.Fatalf("err = %v, want ErrPlatformVolumesUnsupportedRuntime", err)
+	}
+}
+
+// A cluster isolate create that reaches a worker without its bundle is
+// refused without naming the bundle's worker (tenants never see node
+// names); the log gets it.
+func TestIsolateCreateOnTheWrongWorkerNamesNoWorker(t *testing.T) {
+	var logs bytes.Buffer
+	svc := &Service{cfg: config.Config{EnableCluster: true}, cluster: cluster.NewNoop("self", "", ""),
+		logger: slog.New(slog.NewTextHandler(&logs, nil))}
+	_, err := svc.createIsolateSandbox(context.Background(), models.CreateSandboxRequest{
+		Runtime: models.RuntimeIsolate, ModuleRef: models.JSBundleRefForNode("sha256:abc", "bundle-node-9c1"),
+	}, "")
+	if err == nil || strings.Contains(err.Error(), "bundle-node-9c1") {
+		t.Fatalf("err = %v: want a refusal that names no worker", err)
+	}
+	if !strings.Contains(logs.String(), "bound_worker=bundle-node-9c1") {
+		t.Fatalf("log %q lacks the bundle's worker", logs.String())
 	}
 }

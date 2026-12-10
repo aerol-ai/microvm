@@ -324,7 +324,7 @@ func (c *Cluster) forwardArtifactCatalogEpochToLeader(ctx context.Context, kind,
 	if c.patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.patToken)
 	}
-	resp, err := c.ClientForPeer(leader).Do(req)
+	resp, err := DoPeer(c.ClientForPeer(leader), req)
 	if err != nil {
 		return 0, fmt.Errorf("cluster: artifact catalogue epoch allocation: %w", err)
 	}

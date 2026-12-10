@@ -7509,7 +7509,10 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	if s.cfg.EnableCluster {
 		if c := s.Cluster(); c != nil {
 			if err := s.clusterTopologyErrorFor(cluster.IdentityMembers(c)); err != nil {
-				s.logger.Warn("cluster topology violation", "error", err.Error())
+				// The error counts mixed-role nodes and names none (it
+				// reaches tenants); this line names them for the operator.
+				s.logger.Warn("cluster topology violation", "error", err.Error(),
+					"mixed_nodes", strings.Join(cluster.TopologyMixedNodes(err), ","))
 			}
 		}
 	}

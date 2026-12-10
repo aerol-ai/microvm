@@ -134,7 +134,7 @@ func (a *Agent) forwardToServer(w http.ResponseWriter, r *http.Request, retry5xx
 		if client == nil || validatePeerInternalURL(m.InternalURL) != nil {
 			continue
 		}
-		proxy, err := newPeerReverseProxy(m.InternalURL, client.Transport)
+		proxy, err := newPeerReverseProxy(m.InternalURL, client.Transport, nil)
 		if err != nil {
 			continue
 		}
@@ -153,7 +153,12 @@ func (a *Agent) forwardToServer(w http.ResponseWriter, r *http.Request, retry5xx
 		proxy.ErrorHandler = func(ew http.ResponseWriter, _ *http.Request, err error) {
 			if !retry5xx && sent.Load() {
 				auditlog.MarkForwardFailed(r.Context())
-				http.Error(ew, fmt.Sprintf("cluster: server %s took the call and gave no answer, so it may have run: %v", node, err), http.StatusBadGateway)
+				// The node and the error (with both addresses) go to this
+				// node's log; the caller gets fixed words.
+				if a.logger != nil {
+					a.logger.Warn("cluster agent: a server took a forwarded call and gave no answer", "server", node, "error", err)
+				}
+				http.Error(ew, "cluster: a server took the call and gave no answer, so it may have run", http.StatusBadGateway)
 				return
 			}
 			failed, lastErr = true, err
@@ -173,5 +178,8 @@ func (a *Agent) forwardToServer(w http.ResponseWriter, r *http.Request, retry5xx
 	}
 	// No server ran the call: the edge records the failed forward.
 	auditlog.MarkForwardFailed(r.Context())
-	http.Error(w, fmt.Sprintf("%v: %d tried, the last: %v", ErrNoServerForward, tried, lastErr), http.StatusBadGateway)
+	if a.logger != nil {
+		a.logger.Warn("cluster agent: no server took a forwarded call", "tried", tried, "last_error", lastErr)
+	}
+	http.Error(w, fmt.Sprintf("%v: %d tried", ErrNoServerForward, tried), http.StatusBadGateway)
 }

@@ -168,7 +168,7 @@ func TestWrapSnapshotWhileCatchingUp(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h, ran := local()
 			rr := httptest.NewRecorder()
-			WrapSnapshot(svcWith(t, tc.stub), name, writeErr, h).ServeHTTP(rr, snapReq(false))
+			WrapSnapshot(svcWith(t, tc.stub), name, writeErr, h, nil).ServeHTTP(rr, snapReq(false))
 			if tc.wantStatus == 0 {
 				if !*ran {
 					t.Fatalf("expected local serve; status %d", rr.Code)

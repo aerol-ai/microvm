@@ -519,7 +519,7 @@ func headSecretBlob(ctx context.Context, client *http.Client, endpoint, pat, sel
 	if pat != "" {
 		req.Header.Set("Authorization", "Bearer "+pat)
 	}
-	resp, err := client.Do(req)
+	resp, err := DoPeer(client, req)
 	if err != nil {
 		return false, err
 	}
@@ -531,7 +531,7 @@ func headSecretBlob(ctx context.Context, client *http.Client, endpoint, pat, sel
 		return false, nil
 	default:
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return false, fmt.Errorf("peer %s returned %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(msg)))
+		return false, fmt.Errorf("peer returned %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 }
 
@@ -571,14 +571,14 @@ func postSecretBlob(ctx context.Context, client *http.Client, endpoint, pat, sel
 	if pat != "" {
 		req.Header.Set("Authorization", "Bearer "+pat)
 	}
-	resp, err := client.Do(req)
+	resp, err := DoPeer(client, req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("peer %s returned %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(msg)))
+		return fmt.Errorf("peer returned %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	return nil
 }
@@ -592,7 +592,7 @@ func deleteSecretBlob(ctx context.Context, client *http.Client, endpoint, pat, s
 	if pat != "" {
 		req.Header.Set("Authorization", "Bearer "+pat)
 	}
-	resp, err := client.Do(req)
+	resp, err := DoPeer(client, req)
 	if err != nil {
 		return err
 	}
@@ -603,7 +603,7 @@ func deleteSecretBlob(ctx context.Context, client *http.Client, endpoint, pat, s
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("peer %s returned %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(msg)))
+		return fmt.Errorf("peer returned %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	return nil
 }
