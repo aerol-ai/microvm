@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -414,31 +415,73 @@ func (l kvList) orNil() map[string]string {
 	return l
 }
 
+// secondInterruptKey carries a verb's handler for a second SIGINT or
+// SIGTERM (withSecondInterrupt).
+type secondInterruptKey struct{}
+
+// withSecondInterrupt asks notifySignals to call fn on a second signal,
+// after the first has cancelled the context: `k8s verify` then names the
+// probe sandboxes it leaves before it stops at once. Without it a second
+// signal ends the process at once (notifyInterrupts).
+func withSecondInterrupt(ctx context.Context, fn func(os.Signal)) context.Context {
+	return context.WithValue(ctx, secondInterruptKey{}, fn)
+}
+
+// secondInterrupt is ctx's handler for a second signal, or nil.
+func secondInterrupt(ctx context.Context) func(os.Signal) {
+	fn, _ := ctx.Value(secondInterruptKey{}).(func(os.Signal))
+	return fn
+}
+
 // notifyInterrupts cancels ctx on SIGINT or SIGTERM and reports which one.
-// Only the first is caught: the command then cleans up (a delete, say),
-// and a second Ctrl-C ends the process at once, as it would have without
-// this. Caught for good, the second would be swallowed while that clean-up
-// hangs.
+// A second signal goes to ctx's withSecondInterrupt handler, if it has one.
+// Without one, only the first is caught: the command then cleans up (a
+// delete, say), and a second Ctrl-C ends the process at once, as it would
+// have without this. Caught for good, the second would be swallowed while
+// that clean-up hangs.
 func notifyInterrupts(ctx context.Context) (context.Context, func() os.Signal, func()) {
-	ctx, cancel := context.WithCancel(ctx)
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	return interruptsFrom(ctx, ch, func() { signal.Stop(ch) })
+}
+
+// interruptsFrom is notifyInterrupts on the signals ch delivers; unhook
+// stops their delivery. The CLI's tests send theirs on a channel of their
+// own, so every verb's tests run this same code.
+func interruptsFrom(ctx context.Context, ch <-chan os.Signal, unhook func()) (context.Context, func() os.Signal, func()) {
+	again := secondInterrupt(ctx)
+	ctx, cancel := context.WithCancel(ctx)
+	var mu sync.Mutex
 	var got os.Signal
 	done := make(chan struct{})
 	go func() {
 		select {
-		case got = <-ch:
-			signal.Stop(ch)
+		case sig := <-ch:
+			mu.Lock()
+			got = sig
+			mu.Unlock()
+			if again == nil {
+				unhook()
+			}
 			cancel()
+		case <-done:
+			return
+		}
+		if again == nil {
+			return
+		}
+		select {
+		case sig := <-ch:
+			again(sig)
 		case <-done:
 		}
 	}()
 	stop := func() {
-		signal.Stop(ch)
+		unhook()
 		close(done)
 		cancel()
 	}
-	return ctx, func() os.Signal { return got }, stop
+	return ctx, func() os.Signal { mu.Lock(); defer mu.Unlock(); return got }, stop
 }
 
 // signalExit is the conventional 128+n exit code for a local signal.
