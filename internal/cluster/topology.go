@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -128,8 +129,7 @@ func LargeClusterTopologyError(members []Member) error {
 		return nil
 	}
 	if len(mixedNodes) > 0 {
-		return fmt.Errorf("%w: clusters with more than %d live nodes cannot include mixed or hybrid-role nodes (live=%d nodes=%s); use dedicated server, worker, and ingress roles",
-			ErrInvalidTopology, MaxMixedClusterNodes, live, strings.Join(mixedNodes, ","))
+		return &mixedTopologyError{live: live, nodes: mixedNodes}
 	}
 	missing := make([]string, 0, 3)
 	if server == 0 {
@@ -150,6 +150,35 @@ func LargeClusterTopologyError(members []Member) error {
 			ErrInvalidTopology, MaxServerTierNodes, server)
 	}
 	return nil
+}
+
+// mixedTopologyError is ErrInvalidTopology for a large cluster with mixed or
+// hybrid-role nodes. Its text counts the nodes and names none: it reaches
+// tenants (a create's 503, an image build, a sandbox wake through the
+// ingress proxy), and tenants never see node names. The operator reads the
+// ids from TopologyMixedNodes, which the reconcile loop logs on every
+// cycle, and from the cluster members view, which lists each node's role.
+type mixedTopologyError struct {
+	live  int
+	nodes []string
+}
+
+func (e *mixedTopologyError) Error() string {
+	return fmt.Sprintf("%s: clusters with more than %d live nodes cannot include mixed or hybrid-role nodes (live=%d mixed=%d); use dedicated server, worker, and ingress roles",
+		ErrInvalidTopology.Error(), MaxMixedClusterNodes, e.live, len(e.nodes))
+}
+
+func (e *mixedTopologyError) Unwrap() error { return ErrInvalidTopology }
+
+// TopologyMixedNodes returns the ids of the mixed or hybrid-role nodes err
+// counted, when it is LargeClusterTopologyError's refusal of them, for an
+// operator's log line. Never put them in an answer.
+func TopologyMixedNodes(err error) []string {
+	var mixed *mixedTopologyError
+	if !errors.As(err, &mixed) {
+		return nil
+	}
+	return append([]string(nil), mixed.nodes...)
 }
 
 func invalidTopologyFromMessage(message string) error {

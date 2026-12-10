@@ -583,14 +583,18 @@ func TestOpenSecretAuditSnapshotStopsAtCompleteAppendBoundary(t *testing.T) {
 	}
 }
 
-// A sandbox's audit coverage names nodes only to a caller with host powers
-// (the operator, a fleet admin, a peer node, an internal call). Every other
-// reader is a tenant, and tenants never see node names: each id becomes a
-// label for this page, the same in the lists and in the hint, with the
-// lists as long as before and an empty list still empty.
+// A sandbox's audit coverage names nodes only to an operator role: a caller
+// with host powers (the operator, a fleet admin, a peer node, an internal
+// call) or the fleet auditor. Every other reader is a tenant, and tenants
+// never see node names: each id becomes a label for this page, the same in
+// the lists and in the hint, with the lists as long as before and an empty
+// list still empty. No tenant can claim the auditor's view: an auditor bound
+// to one team, a sandbox token and work marked without host powers all get
+// labels.
 func TestListSecretAuditCoverageHidesNodeNamesFromTenants(t *testing.T) {
 	recorded := []cluster.AuditHandoff{{From: "node-old", To: "node-new", Handoff: strings.Repeat("a", 64), Records: 4, Complete: true, Index: 9}}
 	s := &Service{
+		cfg: config.Config{EnableCluster: true},
 		cluster: &deniedMembersCluster{
 			stubMembersCluster: &stubMembersCluster{
 				Noop: cluster.NewNoop("node-self", "http://self", ""),
@@ -620,10 +624,12 @@ func TestListSecretAuditCoverageHidesNodeNamesFromTenants(t *testing.T) {
 	}
 	nodes := []string{"node-self", "node-new", "node-slow", "node-old"}
 	bg := context.Background()
+	fleetAuditor := controlplane.Access{Role: controlplane.RoleAuditor, Fleet: true, Principal: controlplane.Principal{Kind: controlplane.PrincipalToken, ID: "tok_audit"}}
 	for name, ctx := range map[string]context.Context{
 		"internal call": bg,
 		"operator":      controlplane.ContextWithAccess(bg, controlplane.Access{Principal: controlplane.Principal{Kind: controlplane.PrincipalOperator}}),
 		"fleet admin":   controlplane.ContextWithAccess(bg, controlplane.Access{Role: controlplane.RoleAdmin, Fleet: true}),
+		"fleet auditor": controlplane.ContextWithAccess(bg, fleetAuditor),
 	} {
 		cov := read(ctx)
 		if !slices.Equal(cov.Missing, []string{"node-slow"}) || !slices.Equal(cov.Removed, []string{"node-old"}) ||
@@ -631,24 +637,57 @@ func TestListSecretAuditCoverageHidesNodeNamesFromTenants(t *testing.T) {
 			t.Fatalf("%s: coverage %+v, want the real ids", name, cov)
 		}
 	}
-	for _, role := range []controlplane.Role{controlplane.RoleViewer, controlplane.RoleRunner, controlplane.RoleAuditor, controlplane.RoleAdmin} {
-		cov := read(controlplane.ContextWithAccess(bg, controlplane.Access{Identity: controlplane.Identity{OwnerRef: "tenant-a"}, Role: role}))
+	team := func(role controlplane.Role) controlplane.Access {
+		return controlplane.Access{Identity: controlplane.Identity{OwnerRef: "tenant-a"}, Role: role, Principal: controlplane.Principal{Kind: controlplane.PrincipalToken, ID: "tok_team"}}
+	}
+	fleet := func(role controlplane.Role) controlplane.Access {
+		return controlplane.Access{Role: role, Fleet: true, Principal: controlplane.Principal{Kind: controlplane.PrincipalToken, ID: "tok_fleet"}}
+	}
+	sandboxToken := fleetAuditor
+	sandboxToken.Principal = controlplane.Principal{Kind: controlplane.PrincipalSandboxToken, ID: "sbt_1"}
+	for name, ctx := range map[string]context.Context{
+		"team viewer":  controlplane.ContextWithAccess(bg, team(controlplane.RoleViewer)),
+		"team runner":  controlplane.ContextWithAccess(bg, team(controlplane.RoleRunner)),
+		"fleet viewer": controlplane.ContextWithAccess(bg, fleet(controlplane.RoleViewer)),
+		"fleet runner": controlplane.ContextWithAccess(bg, fleet(controlplane.RoleRunner)),
+		// Misbindings and claims a tenant could try: none reads real ids.
+		"auditor bound to one team":                 controlplane.ContextWithAccess(bg, team(controlplane.RoleAuditor)),
+		"admin bound to one team":                   controlplane.ContextWithAccess(bg, team(controlplane.RoleAdmin)),
+		"sandbox token claiming the auditor":        controlplane.ContextWithAccess(bg, sandboxToken),
+		"fleet auditor in work without host powers": controlplane.ContextWithoutHostPowers(controlplane.ContextWithAccess(bg, fleetAuditor)),
+	} {
+		cov := read(ctx)
 		all := strings.Join(append(append(append([]string{cov.Hint}, cov.Answered...), cov.Missing...), cov.Removed...), " ")
 		for _, id := range nodes {
 			if strings.Contains(all, id) {
-				t.Fatalf("%s: coverage %+v names %s", role, cov, id)
+				t.Fatalf("%s: coverage %+v names %s", name, cov, id)
 			}
 		}
 		if len(cov.Answered) != 2 || len(cov.Missing) != 1 || len(cov.Removed) != 1 || !cov.Partial {
-			t.Fatalf("%s: coverage %+v, want 2 answered, 1 missing, 1 removed", role, cov)
+			t.Fatalf("%s: coverage %+v, want 2 answered, 1 missing, 1 removed", name, cov)
 		}
 		removed := cov.Removed[0]
 		if !strings.HasPrefix(removed, "hidden-node-") || !strings.Contains(cov.Hint, "from "+removed+" to ") ||
 			!strings.Contains(cov.Hint, "(it did from "+removed+")") || slices.Contains(cov.Answered, removed) {
-			t.Fatalf("%s: removed %q is not the label the hint uses: %+v", role, removed, cov)
+			t.Fatalf("%s: removed %q is not the label the hint uses: %+v", name, removed, cov)
 		}
 	}
-	if newAuditNodeNames(controlplane.ContextWithAccess(bg, controlplane.Access{Role: controlplane.RoleViewer}), SecretAuditCoverage{}).list(nil) != nil {
+	if newAuditNodeNames(controlplane.ContextWithAccess(bg, controlplane.Access{Role: controlplane.RoleViewer}), SecretAuditCoverage{}, true).list(nil) != nil {
 		t.Fatal("an empty list must stay nil for a tenant, so the page reads as before")
+	}
+}
+
+// A single node has no layout to hide: its audit page names it "standalone"
+// for every reader, a viewer included, as before the labels.
+func TestListSecretAuditCoverageSingleNodeKeepsStandalone(t *testing.T) {
+	s := &Service{cluster: cluster.NewNoop("standalone", "", "")}
+	t.Cleanup(s.CloseSecretAuditSink)
+	viewer := controlplane.ContextWithAccess(context.Background(), controlplane.Access{Identity: controlplane.Identity{OwnerRef: "tenant-a"}, Role: controlplane.RoleViewer})
+	page, err := s.ListSecretAudit(viewer, "sb-1", SecretAuditQuery{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(page.Coverage.Answered, []string{"standalone"}) || page.Coverage.Partial {
+		t.Fatalf("coverage = %+v, want answered [standalone]", page.Coverage)
 	}
 }

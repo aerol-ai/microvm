@@ -23,7 +23,8 @@ import (
 // local) falls through to local serving — the pre-index behaviour, no regression.
 //
 // Its refusals name no node (tenants never see node names); logger, when
-// set, gets the node.
+// set, gets the node, spaced out like the other routing refusals
+// (refusals.go).
 func WrapSnapshot(svc *service.Service, name func(*http.Request) string, write ErrorWriter, local http.Handler, logger *slog.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
@@ -49,10 +50,7 @@ func WrapSnapshot(svc *service.Service, name func(*http.Request) string, write E
 		if err != nil {
 			// The error can name a server's internal address: the log
 			// gets it, the answer fixed words.
-			if logger != nil {
-				logger.Warn("cluster: snapshot home lookup failed", "error", err)
-			}
-			write(w, http.StatusServiceUnavailable, "cluster: snapshot home lookup failed; retry shortly")
+			WriteLookupFailed(w, write, logger, "snapshot home lookup", snapshotName, err)
 			return
 		}
 		if !ok && !cluster.CaughtUp(c) {
@@ -78,9 +76,7 @@ func WrapSnapshot(svc *service.Service, name func(*http.Request) string, write E
 			}
 			if !m.Alive || (m.APIURL == "" && m.InternalURL == "") {
 				service.RecordRouteMiss()
-				if logger != nil {
-					logger.Warn("cluster: the node holding a snapshot is unavailable", "node", node)
-				}
+				snapshotNodeLog.Warn(logger, "cluster: the node holding a snapshot is unavailable", "node", node)
 				write(w, http.StatusServiceUnavailable, "cluster: the node holding this snapshot is unavailable")
 				return
 			}
@@ -89,9 +85,7 @@ func WrapSnapshot(svc *service.Service, name func(*http.Request) string, write E
 		}
 		// The holding node left the cluster between the index read and the
 		// member lookup: its snapshot went with it, so retrying changes nothing.
-		if logger != nil {
-			logger.Warn("cluster: the node holding a snapshot left the cluster", "node", node)
-		}
+		snapshotNodeLog.Warn(logger, "cluster: the node holding a snapshot left the cluster", "node", node)
 		w.Header().Set("x-should-retry", "false")
 		write(w, http.StatusServiceUnavailable, "cluster: the node holding this snapshot has left the cluster")
 	})

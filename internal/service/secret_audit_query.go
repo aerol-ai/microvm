@@ -980,7 +980,7 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 	coverage.Removed = removedAfterCarry(coverage.Removed, carried, opts.Kind)
 	coverage.Partial = len(coverage.Missing) > 0 || len(coverage.Removed) > 0
 	sort.Strings(coverage.Removed)
-	names := newAuditNodeNames(ctx, coverage)
+	names := newAuditNodeNames(ctx, coverage, s.ClusterEnabled())
 	if len(coverage.Removed) > 0 {
 		coverage.Hint = s.secretAuditRemovedHint(sandboxID) + carriedAuditHint(coverage.Removed, carried, names.name) + droppedAuditHint(dropped, names.name)
 	}
@@ -1323,20 +1323,41 @@ func dedupeSecretAuditEvents(events []SecretAuditEvent) []SecretAuditEvent {
 	return out
 }
 
-// auditNodeNames writes node ids into one audit page for its reader. A
-// caller with host powers (controlplane.HostCapable: the operator, a fleet
-// admin, a peer node) knows the cluster's layout and reads the real ids.
-// Anyone else who can read a sandbox's audit (a team admin, viewer, runner
-// or auditor) is a tenant, and tenants never see node names: each id becomes "hidden-node-N", numbered in the order
-// the page first names it (answered, then missing, then removed), so the
-// lists and the hint agree on one page and say nothing across pages.
+// auditNodeNames writes node ids into one audit page for its reader. The
+// operator roles read the real ids (auditReaderSeesNodeNames). Anyone else
+// who can read a sandbox's audit (a viewer or a runner, bound to one team or
+// to every team, a managed identity) is a tenant, and tenants never see node
+// names: in cluster mode each id becomes "hidden-node-N", numbered in the
+// order the page first names it (answered, then missing, then removed), so
+// the lists and the hint agree on one page and say nothing across pages. A
+// single node has no layout to hide: its page names it "standalone", as it
+// always did, whoever reads it.
 type auditNodeNames struct {
 	hide   bool
 	labels map[string]string
 }
 
-func newAuditNodeNames(ctx context.Context, coverage SecretAuditCoverage) *auditNodeNames {
-	n := &auditNodeNames{hide: !controlplane.HostCapable(ctx)}
+// auditReaderSeesNodeNames reports whether the caller is an operator role,
+// which reads real node names on an audit page. Those are the callers with
+// host powers (controlplane.HostCapable: the operator, a fleet admin, a peer
+// node, a system loop, an internal call) and the fleet auditor. The auditor
+// role checks the whole fleet's evidence and is only ever bound to every
+// team (Role.RequiresFleet): Access.Can refuses an auditor bound to one
+// team, and refuses a sandbox token. A team cannot give its own members
+// either role.
+func auditReaderSeesNodeNames(ctx context.Context) bool {
+	if controlplane.HostCapable(ctx) {
+		return true
+	}
+	if controlplane.WithoutHostPowers(ctx) {
+		return false
+	}
+	access, ok := controlplane.AccessFromContext(ctx)
+	return ok && access.EffectiveRole() == controlplane.RoleAuditor && access.Can(controlplane.PermAuditRead)
+}
+
+func newAuditNodeNames(ctx context.Context, coverage SecretAuditCoverage, clustered bool) *auditNodeNames {
+	n := &auditNodeNames{hide: clustered && !auditReaderSeesNodeNames(ctx)}
 	if n.hide {
 		n.labels = make(map[string]string)
 		for _, ids := range [][]string{coverage.Answered, coverage.Missing, coverage.Removed} {

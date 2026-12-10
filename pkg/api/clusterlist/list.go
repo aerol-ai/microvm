@@ -532,7 +532,8 @@ func PeerWantIDs(r *http.Request) (map[string]struct{}, error) {
 // shape. It does not write which nodes answered or are missing: the list
 // routes answer tenants, and tenants never see node names. Nothing read
 // those lists (no SDK, CLI or facade). The partial flag says a page may
-// lack sandboxes; the merge logs each peer that failed.
+// lack sandboxes. The log names the nodes: the merge logs each peer that
+// failed (Options.Warn), and WarnMissingOwners the owners it could not ask.
 func WriteCoverageHeaders(w http.ResponseWriter, cov Coverage, nextPageToken string) {
 	if w == nil {
 		return

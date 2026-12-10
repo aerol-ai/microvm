@@ -161,6 +161,7 @@ func TestWrapSnapshotRefusalsNameNoNode(t *testing.T) {
 		{"home node left", &snapStub{Noop: cluster.NewNoop("self", "", ""), home: "node-gone", found: true, members: []cluster.Member{{NodeID: "node-b", APIURL: "http://node-b", Alive: true}}}, "node-gone"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			resetRefusalLogs(t)
 			var logs bytes.Buffer
 			logger := slog.New(slog.NewTextHandler(&logs, nil))
 			h, _ := local()

@@ -7,14 +7,14 @@ import (
 )
 
 func (h *handlers) clusterForwardWrap(local http.Handler) http.Handler {
-	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: WriteError}, local)
+	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: WriteError, Logger: h.deps.Logger}, local)
 }
 
 // clusterDestroyForwardWrap is clusterForwardWrap for the sandbox kill: a
 // sandbox left on a deleted node is deleted by a server instead of
 // forwarded (clusterroute abandoned.go).
 func (h *handlers) clusterDestroyForwardWrap(local http.Handler) http.Handler {
-	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: WriteError, Destroy: true}, local)
+	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: WriteError, Destroy: true, Logger: h.deps.Logger}, local)
 }
 
 // snapshotForwardWrap routes a template(snapshot)-by-id DELETE to the node

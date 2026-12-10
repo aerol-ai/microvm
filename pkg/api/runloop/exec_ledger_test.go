@@ -177,6 +177,9 @@ func TestForwardToNodeCases(t *testing.T) {
 		{"down", http.StatusServiceUnavailable, true},
 		{"departed", http.StatusServiceUnavailable, false},
 	} {
+		// The log lines are spaced out (snapshotNodeLog): end the gap so
+		// each case's line goes out.
+		snapshotNodeLog.Reset()
 		rr := httptest.NewRecorder()
 		env.h.forwardToNode(rr, httptest.NewRequest(http.MethodGet, "/", nil), tc.node, local)
 		if rr.Code != tc.want || (rr.Header().Get("x-should-retry") == "false") == tc.retryable {
@@ -241,5 +244,26 @@ func TestNamedWatcherStopsWhenNobodyAsks(t *testing.T) {
 	expectStatus(t, env.do(t, http.MethodPost, "/"+devbox.ID+"/executions/"+running.ExecutionID+"/wait_for_status", `{"statuses":["completed"]}`, &done), http.StatusOK)
 	if done.Status != execStatusCompleted {
 		t.Fatalf("named execution = %+v", done)
+	}
+}
+
+// A caller that repeats a refused snapshot call leaves one log line per gap,
+// not one per call.
+func TestForwardToNodeLogIsSpacedOut(t *testing.T) {
+	env := newTestEnv(t)
+	var logs bytes.Buffer
+	env.h.deps.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	env.svc.AttachCluster(&downCluster{nodeCluster: newNodeCluster("self")})
+	snapshotNodeLog.Reset()
+	t.Cleanup(snapshotNodeLog.Reset)
+	for range 4 {
+		rr := httptest.NewRecorder()
+		env.h.forwardToNode(rr, httptest.NewRequest(http.MethodGet, "/", nil), "departed", func(http.ResponseWriter, *http.Request) {})
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", rr.Code)
+		}
+	}
+	if n := strings.Count(logs.String(), "node=departed"); n != 1 {
+		t.Fatalf("log lines = %d, want 1: %q", n, logs.String())
 	}
 }

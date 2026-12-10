@@ -9,6 +9,7 @@ package clusterroute
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -39,6 +40,9 @@ type Options struct {
 	// node an operator deleted has no owner to take the delete; a server
 	// deletes its placement instead (abandoned.go).
 	Destroy bool
+	// Logger, when set, gets what a refusal leaves out: a failed lookup's
+	// error and the node of an owner with no address (refusals.go).
+	Logger *slog.Logger
 }
 
 // Wrap routes a per-sandbox request to the node that owns the sandbox,
@@ -230,8 +234,9 @@ func Wrap(svc *service.Service, opts Options, local http.Handler) http.Handler {
 			return
 		case err != nil:
 			// A transient lookup failure: retryable, so 503 (v1 used to
-			// return 500 here).
-			write(w, http.StatusServiceUnavailable, "cluster lookup: "+err.Error())
+			// return 500 here). Fixed words: the error can name a server's
+			// internal URL.
+			WriteLookupFailed(w, write, opts.Logger, "owner lookup", id, err)
 			return
 		}
 		if owner.IsSelf {
@@ -253,8 +258,7 @@ func Wrap(svc *service.Service, opts Options, local http.Handler) http.Handler {
 		if owner.APIURL == "" && owner.InternalURL == "" {
 			// Placement says a peer owns it, but no forwarding URL has
 			// surfaced yet (gossip lag, peer mid-boot).
-			service.RecordRouteMiss()
-			write(w, http.StatusServiceUnavailable, "cluster: owner "+owner.NodeID+" URL unknown")
+			WriteOwnerAddressUnknown(w, write, opts.Logger, id, owner.NodeID)
 			return
 		}
 		if r.Header.Get("X-Cluster-Forwarded") == "1" {

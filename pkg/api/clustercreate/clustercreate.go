@@ -18,6 +18,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
+	"github.com/aerol-ai/microvm/pkg/api/clusterroute"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	"github.com/aerol-ai/microvm/pkg/docker"
@@ -218,8 +219,10 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 	// both when the forward arrives.
 	snapshotHome, err := snapshotTagHome(r.Context(), svc, c, req)
 	if err != nil {
+		// Fixed words, as WrapSnapshot answers the same lookup: the error
+		// can name a server's internal URL.
 		w.Header().Set("Retry-After", strconv.Itoa(cluster.CapacityRetryAfterSeconds))
-		writeMsg(w, http.StatusServiceUnavailable, "cluster: snapshot home lookup: "+err.Error())
+		clusterroute.WriteLookupFailed(w, writeMsg, opts.Logger, "snapshot home lookup", req.Image, err)
 		return Decision{}, false
 	}
 	if snapshotHome == "" {
@@ -496,7 +499,7 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 			// moment to show the reservation (UC-367 on cluster-3-mixed: a
 			// voter ingress read no owner yet and answered 409).
 			awaitOwner(r.Context(), c, sandboxID, ownerCatchUpWait)
-			handled, local := routeExistingPlacement(w, r, c, sandboxID, writeError)
+			handled, local := routeExistingPlacement(w, r, c, sandboxID, writeError, opts.Logger)
 			if local {
 				return Decision{ReservationID: sandboxID}, true
 			}
@@ -991,7 +994,7 @@ func awaitOwner(ctx context.Context, c cluster.Client, sandboxID string, budget 
 	}
 }
 
-func routeExistingPlacement(w http.ResponseWriter, r *http.Request, c cluster.Client, sandboxID string, writeError ErrorWriter) (handled bool, local bool) {
+func routeExistingPlacement(w http.ResponseWriter, r *http.Request, c cluster.Client, sandboxID string, writeError ErrorWriter, logger *slog.Logger) (handled bool, local bool) {
 	writeMsg := func(w http.ResponseWriter, status int, message string) {
 		writeError(w, status, "", message)
 	}
@@ -1005,8 +1008,7 @@ func routeExistingPlacement(w http.ResponseWriter, r *http.Request, c cluster.Cl
 		return false, true
 	}
 	if owner.APIURL == "" && owner.InternalURL == "" {
-		service.RecordRouteMiss()
-		writeMsg(w, http.StatusServiceUnavailable, "cluster: owner "+owner.NodeID+" URL unknown")
+		clusterroute.WriteOwnerAddressUnknown(w, writeMsg, logger, sandboxID, owner.NodeID)
 		return true, false
 	}
 	c.ForwardHTTP(cluster.Endpoint{NodeID: owner.NodeID, InternalURL: owner.InternalURL, APIURL: owner.APIURL}, w, r)
