@@ -22,6 +22,13 @@ func TestSnapshotFormatCanLoad(t *testing.T) {
 		{"both unknown", SnapshotFormatUnknown, SnapshotFormatUnknown, false},
 		{"not a recorded form", "v12.0.0", "12.0", false},
 		{"binary not a recorded form", "Firecracker 12", "v12.0.0", false},
+		// Each names a format the rule would load, but not in the form
+		// ParseSnapshotFormat writes, so AerolVM did not record it: an
+		// edited manifest, say. Not judged.
+		{"snapshot with no v", "v9.1.0", "9.0.0", false},
+		{"snapshot with a padded minor", "v9.1.0", "v9.00.0", false},
+		{"snapshot with text after it", "v9.1.0", "v9.0.0 (old)", false},
+		{"binary with no v", "9.1.0", "v9.0.0", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.binary.CanLoad(tc.snapshot); got != tc.want {
@@ -48,6 +55,9 @@ func TestParseSnapshotFormat(t *testing.T) {
 		{"", SnapshotFormatUnknown, false},
 		{"no format here", SnapshotFormatUnknown, false},
 		{"v99999999999.0.0", SnapshotFormatUnknown, false},
+		// Only the first line is the answer.
+		{"v9.0.0\nv12.0.0\n", "v9.0.0", true},
+		{"loading the state\nv12.0.0\n", SnapshotFormatUnknown, false},
 	} {
 		got, ok := ParseSnapshotFormat(tc.out)
 		if got != tc.want || ok != tc.wantOK {

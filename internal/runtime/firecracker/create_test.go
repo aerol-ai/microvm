@@ -354,9 +354,10 @@ type fakeVMM struct {
 	killed   bool
 	cleaned  bool
 	stderrTl string
-	// onStart runs as Start is called; killErr is what Kill returns; kills
-	// counts the calls.
+	// onStart runs as Start is called, onWait as WaitSocket is; killErr is
+	// what Kill returns; kills counts the calls.
 	onStart func()
+	onWait  func()
 	killErr error
 	kills   int
 }
@@ -373,6 +374,9 @@ func (v *fakeVMM) Start(_ context.Context) error {
 	return v.startErr
 }
 func (v *fakeVMM) WaitSocket(_ context.Context, _ time.Duration) error {
+	if v.onWait != nil {
+		v.onWait()
+	}
 	v.waited = true
 	return v.waitErr
 }

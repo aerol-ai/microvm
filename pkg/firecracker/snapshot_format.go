@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 )
 
 // SnapshotFormat is the data format version of a Firecracker snapshot's
@@ -17,17 +18,19 @@ type SnapshotFormat string
 // AerolVM recorded it) or the binary could not be asked.
 const SnapshotFormatUnknown SnapshotFormat = ""
 
-// snapshotFormatRE finds a format in Firecracker's output. It is loose on
-// purpose (any "v1.2.3" in the text), as the driver's version match is:
+// snapshotFormatRE finds a format in Firecracker's answer line. It is loose
+// on purpose (any "v1.2.3" in the line), as the driver's version match is:
 // Firecracker prints "v12.0.0" on a line of its own.
 var snapshotFormatRE = regexp.MustCompile(`\bv?(\d+)\.(\d+)\.(\d+)\b`)
 
 // ParseSnapshotFormat reads a format from what `firecracker
 // --snapshot-version` or `--describe-snapshot` printed, and returns it as
-// "vMAJOR.MINOR.PATCH", so two formats compare as strings. false when the
-// output names none.
+// "vMAJOR.MINOR.PATCH", so two formats compare as strings. Only the first
+// line counts: that is the answer, and anything after it (a log line, say)
+// is not. false when that line names none.
 func ParseSnapshotFormat(out string) (SnapshotFormat, bool) {
-	major, minor, patch, ok := formatParts(out)
+	line, _, _ := strings.Cut(out, "\n")
+	major, minor, patch, ok := formatParts(line)
 	if !ok {
 		return SnapshotFormatUnknown, false
 	}

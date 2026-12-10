@@ -209,12 +209,13 @@ type Driver struct {
 	// probe is what the Firecracker binary said about itself: its version
 	// and the snapshot format it writes (snapshot_format.go). probeReady
 	// is the latch, set once probe holds an answer; probeMu lets one
-	// caller run the binary at a time. probeKicked is when the create path
-	// last started a background probe (UnixNano), which spaces them out.
-	probeMu     sync.Mutex
-	probeReady  atomic.Bool
-	probe       atomic.Pointer[firecrackerProbe]
-	probeKicked atomic.Int64
+	// caller run the binary at a time. probeTriedAt is when the create
+	// path's background probe or Start last tried one (UnixNano), which
+	// spaces those out.
+	probeMu      sync.Mutex
+	probeReady   atomic.Bool
+	probe        atomic.Pointer[firecrackerProbe]
+	probeTriedAt atomic.Int64
 
 	verifyMu          sync.Mutex
 	verifiedSnapshots map[snapshotVerifyKey]*snapshotVerifyEntry
@@ -900,14 +901,6 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err != nil {
 		return nil, fmt.Errorf("firecracker runtime: spawn handle: %w", err)
 	}
-	// The format this VM's stop snapshot will be in (snapshot_format.go):
-	// the latched probe's, checked with one stat of the binary; no exec.
-	// After the spawn, so a binary replaced before it reads as changed.
-	// A Nitro VM keeps no memory, so it records none.
-	var spawnFormat firecracker.SnapshotFormat
-	if !d.nitro() {
-		spawnFormat = d.spawnSnapshotFormat()
-	}
 	vmmStarted := false
 	cleanupVMM := func() {
 		if vmmStarted {
@@ -1155,6 +1148,9 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 
 	// Step 5: start the VMM process and wait for the API socket.
 	spawnStart := time.Now()
+	// The latch before the binary runs; startedSnapshotFormat checks it
+	// against the binary's file once the socket is up.
+	formatProbe := d.latchedProbe()
 	if err := handle.Start(ctx); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: vmm start: %w", err)
 	}
@@ -1168,6 +1164,15 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 			err, handle.StderrTail())
 	}
 	timing.RecordStage("fc_spawn", time.Since(spawnStart))
+	// The format this VM's stop snapshot will be in (snapshot_format.go):
+	// the latched probe's, when the binary's file is the one it probed
+	// both before Start and now, after the binary was exec'd (or copied
+	// into the jail). One stat, no exec. A Nitro VM keeps no memory, so
+	// it records none.
+	var spawnFormat firecracker.SnapshotFormat
+	if !d.nitro() {
+		spawnFormat = d.startedSnapshotFormat(formatProbe)
+	}
 
 	// Step 5b: per-sandbox overlay file. Allocated unconditionally when
 	// the request asks for one — both cold-boot (PutDrive overlay) and

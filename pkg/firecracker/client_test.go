@@ -430,8 +430,6 @@ func TestEnclaveSendsEveryField(t *testing.T) {
 	}
 }
 
-// GetMachineConfig reads back what Firecracker reports, as Firecracker
-// names the fields.
 // The load asks for dirty-page tracking by the name Firecracker keeps,
 // track_dirty_pages, and never by the deprecated enable_diff_snapshots
 // (plans/firecracker-v1.18-kvm.md §3.1 fact 3). Checked on the raw bytes the
@@ -459,6 +457,8 @@ func TestLoadSnapshotSendsTrackDirtyPages(t *testing.T) {
 	}
 }
 
+// GetMachineConfig reads back what Firecracker reports, as Firecracker
+// names the fields.
 func TestGetMachineConfig(t *testing.T) {
 	sock := startUDSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/machine-config" || r.Method != http.MethodGet {

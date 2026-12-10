@@ -15,8 +15,9 @@ package firecracker
 // process, at daemon start (ProbeFirecracker), behind the lazy-bootstrap
 // latch (atomic.Bool + sync.Mutex, as Service.EnsureLayer4Ready). A failed
 // probe is not latched. The create path never runs it: it reads the latch
-// and stats the binary (spawnSnapshotFormat), and with no answer it records
-// the format as unknown and starts a background probe.
+// before the VMM process starts and stats the binary once the VMM's API
+// socket is up (startedSnapshotFormat), and with no answer it records the
+// format as unknown and starts a background probe.
 
 import (
 	"bytes"
@@ -35,12 +36,14 @@ import (
 
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 const (
-	// firecrackerProbeRetryEvery spaces out the background probes the
-	// create path starts while nothing is latched, so a broken binary
-	// costs one probe per interval, not one per create.
+	// firecrackerProbeRetryEvery spaces out the probes tried while nothing
+	// is latched (the create path's background probe, and Start's), so a
+	// broken binary costs one probe per interval, not one per create or
+	// start.
 	firecrackerProbeRetryEvery = 30 * time.Second
 	// describeOutputLimit caps what the describe may print that sandboxd
 	// keeps: one line on success, one error line otherwise.
@@ -68,6 +71,10 @@ var (
 	// snapshot. Start refuses before it spawns anything, so the stopped
 	// folder stays as it was.
 	errSnapshotFormatMismatch = errors.New("this Firecracker cannot load the sandbox's stop snapshot; nothing was changed")
+	// errProbeNotNow: Start found no answer latched and did not probe: a
+	// probe is running, or one was tried within firecrackerProbeRetryEvery.
+	// It does not wait for one.
+	errProbeNotNow = errors.New("no probe of the binary now: one is running or was tried recently")
 )
 
 // describeRefusedError: the binary ran and exited with an error for the
@@ -144,10 +151,11 @@ func (d *Driver) latchedProbe() *firecrackerProbe {
 	return d.probe.Load()
 }
 
-// firecrackerProbeNow is the binary's answer for a caller off the create
-// path (daemon start, the health checks, Start's format check): the latched
-// one while the binary's file is the one probed, else a probe now. Callers
-// at once share one probe (probeMu). A failure leaves the latch as it was.
+// firecrackerProbeNow is the binary's answer for daemon start, the health
+// checks and the background probe: the latched one while the binary's file
+// is the one probed, else a probe now. Callers at once share one probe
+// (probeMu). A failure leaves the latch as it was. Start does not wait
+// here: it uses startProbe.
 func (d *Driver) firecrackerProbeNow(ctx context.Context) (*firecrackerProbe, error) {
 	if p := d.currentProbe(); p != nil {
 		return p, nil
@@ -158,6 +166,36 @@ func (d *Driver) firecrackerProbeNow(ctx context.Context) (*firecrackerProbe, er
 	if p := d.currentProbe(); p != nil {
 		return p, nil
 	}
+	return d.probeAndLatch(ctx)
+}
+
+// startProbe is the binary's answer for Start's format check. While
+// nothing current is latched, one Start probes, at most once per
+// firecrackerProbeRetryEvery (the same limit as the background probe's).
+// A Start that finds a probe running, or one tried within the interval,
+// does not queue behind it (a hung binary holds probeMu for up to two
+// probe timeouts): it gets errProbeNotNow and tries the load as before.
+func (d *Driver) startProbe(ctx context.Context) (*firecrackerProbe, error) {
+	if p := d.currentProbe(); p != nil {
+		return p, nil
+	}
+	if !d.probeMu.TryLock() {
+		return nil, errProbeNotNow
+	}
+	defer d.probeMu.Unlock()
+	if p := d.currentProbe(); p != nil {
+		return p, nil
+	}
+	if !d.claimProbeAttempt() {
+		return nil, errProbeNotNow
+	}
+	return d.probeAndLatch(ctx)
+}
+
+// probeAndLatch probes the binary and latches a success: the value first,
+// then the latch, so a set latch always finds one. The caller holds
+// probeMu.
+func (d *Driver) probeAndLatch(ctx context.Context) (*firecrackerProbe, error) {
 	p, err := probeFirecracker(ctx, d.cfg.FirecrackerBinary)
 	if err != nil {
 		return nil, err
@@ -165,6 +203,18 @@ func (d *Driver) firecrackerProbeNow(ctx context.Context) (*firecrackerProbe, er
 	d.probe.Store(p)
 	d.probeReady.Store(true)
 	return p, nil
+}
+
+// claimProbeAttempt reports whether the caller may try a probe now: at
+// most one try per firecrackerProbeRetryEvery, shared by the background
+// probe and Start's.
+func (d *Driver) claimProbeAttempt() bool {
+	now := time.Now().UnixNano()
+	last := d.probeTriedAt.Load()
+	if last != 0 && now-last < int64(firecrackerProbeRetryEvery) {
+		return false
+	}
+	return d.probeTriedAt.CompareAndSwap(last, now)
 }
 
 // currentProbe is the latched answer when the binary's file is still the
@@ -181,15 +231,21 @@ func (d *Driver) currentProbe() *firecrackerProbe {
 	return p
 }
 
-// spawnSnapshotFormat is the format a VM spawned now records: the latched
-// one, when the binary's file is still the one probed. This is the create
-// path's whole cost: an atomic load and one stat, no exec. Nothing latched,
-// or a binary replaced since the probe (an installer that swapped it before
-// the restart), records unknown and starts a background probe; the VM's
-// next start then asks the binary about its snapshot instead.
-func (d *Driver) spawnSnapshotFormat() firecracker.SnapshotFormat {
-	if p := d.currentProbe(); p != nil {
-		return p.format
+// startedSnapshotFormat is the format a VM records: p's, when the binary's
+// file, stat'd once after the VMM's API socket is up, is still the file p
+// read. p is the latch as it was before the VMM process started
+// (latchedProbe). The binary is read between the two: exec'd at Start, or
+// copied into the jail by the jailer after it. So a file swapped at any
+// point in that window reads as changed, even when a new probe latched the
+// new file meanwhile. This is the create path's whole cost: an atomic load
+// and one stat, no exec. No probe, or a changed file, records unknown and
+// starts a background probe; the VM's next start then asks the binary
+// about its snapshot instead.
+func (d *Driver) startedSnapshotFormat(p *firecrackerProbe) firecracker.SnapshotFormat {
+	if p != nil {
+		if fi, err := os.Stat(d.cfg.FirecrackerBinary); err == nil && p.sameBinary(fi) {
+			return p.format
+		}
 	}
 	d.kickFirecrackerProbe()
 	return firecracker.SnapshotFormatUnknown
@@ -198,16 +254,8 @@ func (d *Driver) spawnSnapshotFormat() firecracker.SnapshotFormat {
 // kickFirecrackerProbe starts a background probe, at most one per
 // firecrackerProbeRetryEvery. Never waited for.
 func (d *Driver) kickFirecrackerProbe() {
-	if d.cfg.FirecrackerBinary == "" {
+	if d.cfg.FirecrackerBinary == "" || !d.claimProbeAttempt() {
 		return
-	}
-	now := time.Now().UnixNano()
-	last := d.probeKicked.Load()
-	if last != 0 && now-last < int64(firecrackerProbeRetryEvery) {
-		return
-	}
-	if !d.probeKicked.CompareAndSwap(last, now) {
-		return // another caller just started one
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*firecrackerProbeTimeout)
@@ -235,7 +283,11 @@ func probeFirecracker(ctx context.Context, binary string) (*firecrackerProbe, er
 	if err != nil {
 		return nil, fmt.Errorf("failed to exec %q --version: %w", binary, err)
 	}
-	m := firecrackerVersionRE.FindStringSubmatch(out)
+	// Only the first line is the answer, as for the format
+	// (firecracker.ParseSnapshotFormat): a version later in the output is
+	// not the binary's.
+	versionLine, _, _ := strings.Cut(out, "\n")
+	m := firecrackerVersionRE.FindStringSubmatch(versionLine)
 	if len(m) != 4 {
 		return nil, fmt.Errorf("could not parse firecracker version from %q", strings.TrimSpace(out))
 	}
@@ -306,13 +358,14 @@ func (c stopSnapshotCheck) reason() string {
 // describes, loads under the binary that runs now. It runs before Start
 // spawns anything (plan §4.2). A manifest with a format costs a compare. A
 // manifest from before the record is described once by the binary
-// (describeSnapshotFormat): a format it can load restores as before;
-// another format, or an error exit on a file it opened, cannot load. A
-// describe that times out, cannot run, or cannot open the file is
+// (describeSnapshotFormat), and only when the state file is the one the
+// stop wrote (checkStateBeforeDescribe): a format it can load restores as
+// before; another format, or an error exit on a file it opened, cannot
+// load. A describe that times out, cannot run, or cannot open the file is
 // errSnapshotFormatUnchecked: Start fails, nothing changed, and a retry
 // asks again.
 func (d *Driver) checkStopSnapshot(ctx context.Context, sandboxID string, m *sandboxSnapshotManifest, statePath string) (stopSnapshotCheck, error) {
-	p, err := d.firecrackerProbeNow(ctx)
+	p, err := d.startProbe(ctx)
 	if err != nil {
 		// No answer from the binary: try the load, as before the record.
 		d.log().Warn("firecracker start: the binary's snapshot format is unknown; trying the load",
@@ -321,6 +374,15 @@ func (d *Driver) checkStopSnapshot(ctx context.Context, sandboxID string, m *san
 	}
 	check := stopSnapshotCheck{snapshot: m.SnapshotFormat, binary: p.format}
 	if check.snapshot == firecracker.SnapshotFormatUnknown {
+		if ok, err := checkStateBeforeDescribe(statePath, m.SnapshotChecksum); err != nil {
+			return stopSnapshotCheck{}, err
+		} else if !ok {
+			// Nothing to check the file against, so it is not described:
+			// the load reads it, as before the record.
+			d.log().Warn("firecracker start: the stop recorded no usable state checksum, so its snapshot is not described; trying the load",
+				"sandbox_id", sandboxID)
+			return stopSnapshotCheck{loadable: true, binary: p.format}, nil
+		}
 		described, err := d.describeSnapshotFormat(ctx, statePath)
 		var refused *describeRefusedError
 		switch {
@@ -340,10 +402,45 @@ func (d *Driver) checkStopSnapshot(ctx context.Context, sandboxID string, m *san
 	return check, nil
 }
 
+// checkStateBeforeDescribe reports whether the state file at statePath is
+// the one the stop wrote: its SHA-256 is the state half of the manifest's
+// checksum (formatSnapshotChecksum). The describe decodes the whole state,
+// not just its header (get_format_version in Firecracker's
+// src/vmm/src/snapshot/mod.rs deserializes the full MicrovmState, in
+// v1.15.1 and v1.18.0 alike), so it only ever reads the bytes sandboxd
+// hashed when the stop wrote them. This holds whatever
+// SnapshotVerifyOnLoad says: that setting is about the load.
+//
+// false with no error: the manifest has no usable checksum, so there is
+// nothing to check the file against. A different digest wraps
+// models.ErrSnapshotCorrupt, as verifySnapshotChecksum's does. A file that
+// cannot be read is errSnapshotFormatUnchecked, unless it is missing.
+func checkStateBeforeDescribe(statePath, checksum string) (bool, error) {
+	if checksum == "" {
+		return false, nil
+	}
+	_, want, err := parseSnapshotChecksum(checksum)
+	if err != nil {
+		return false, nil
+	}
+	got, _, err := hashFile(statePath)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return false, fmt.Errorf("the stop's state file is missing: %w", err)
+	case err != nil:
+		return false, fmt.Errorf("hash the stop's state file before describing it: %w: %w", err, errSnapshotFormatUnchecked)
+	case got != want:
+		return false, fmt.Errorf("the stop's state file %s is not the one the stop wrote (digest %s, recorded %s), so it is not described; nothing was changed: %w",
+			statePath, got, want, models.ErrSnapshotCorrupt)
+	}
+	return true, nil
+}
+
 // describeSnapshotFormat asks the binary which format the state file at
 // statePath is in: `firecracker --describe-snapshot`. The binary reads the
 // whole state with its own types, so for a format it cannot load it fails
-// rather than printing one (plan §3.1 fact 2).
+// rather than printing one (plan §3.1 fact 2). Callers check the file
+// first (checkStateBeforeDescribe).
 //
 // The state file was written by a VM, so the describe runs as the VMs do:
 // as the jailer's user and group when sandboxd is root and uses the jailer
@@ -359,17 +456,20 @@ func (d *Driver) checkStopSnapshot(ctx context.Context, sandboxID string, m *san
 func (d *Driver) describeSnapshotFormat(ctx context.Context, statePath string) (firecracker.SnapshotFormat, error) {
 	ctx, cancel := context.WithTimeout(ctx, describeSnapshotTimeout)
 	defer cancel()
+	if _, err := os.Stat(statePath); err != nil {
+		return firecracker.SnapshotFormatUnknown, fmt.Errorf("describe the stop snapshot: %w", err)
+	}
 	path := statePath
 	cred := d.describeCredential()
 	if cred != nil {
 		copied, cleanup, err := stageStateForDescribe(statePath, int(cred.Uid), int(cred.Gid))
 		if err != nil {
-			return firecracker.SnapshotFormatUnknown, fmt.Errorf("describe the stop snapshot: %w", err)
+			// The file is there; the copy for the jailer user is not (a
+			// full disk, say): no answer, and a retry stages again.
+			return firecracker.SnapshotFormatUnknown, fmt.Errorf("describe the stop snapshot: stage a copy: %w: %w", err, errSnapshotFormatUnchecked)
 		}
 		defer cleanup()
 		path = copied
-	} else if _, err := os.Stat(statePath); err != nil {
-		return firecracker.SnapshotFormatUnknown, fmt.Errorf("describe the stop snapshot: %w", err)
 	}
 	var stdout, stderr cappedBuffer
 	stdout.max, stderr.max = describeOutputLimit, describeOutputLimit
@@ -422,7 +522,10 @@ func (d *Driver) describeCredential() *syscall.Credential {
 }
 
 // stageStateForDescribe copies the state file into a new private folder
-// owned by uid:gid, readable by that user alone. cleanup removes it.
+// owned by uid:gid, readable by that user alone. cleanup removes it. The
+// copy is made 0400 before it is given away, and the folder (0700) is
+// given away last, so the user can reach the file only once it is whole
+// and theirs alone to read.
 func stageStateForDescribe(statePath string, uid, gid int) (string, func(), error) {
 	dir, err := os.MkdirTemp("", "aerolvm-describe-")
 	if err != nil {
@@ -434,15 +537,15 @@ func stageStateForDescribe(statePath string, uid, gid int) (string, func(), erro
 		cleanup()
 		return "", nil, err
 	}
-	for _, p := range []string{copied, dir} {
-		if err := os.Chown(p, uid, gid); err != nil {
+	for _, step := range []func() error{
+		func() error { return os.Chmod(copied, 0o400) },
+		func() error { return os.Chown(copied, uid, gid) },
+		func() error { return os.Chown(dir, uid, gid) },
+	} {
+		if err := step(); err != nil {
 			cleanup()
 			return "", nil, err
 		}
-	}
-	if err := os.Chmod(copied, 0o400); err != nil {
-		cleanup()
-		return "", nil, err
 	}
 	return copied, cleanup, nil
 }

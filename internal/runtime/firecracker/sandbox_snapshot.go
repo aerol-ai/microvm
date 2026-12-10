@@ -609,9 +609,6 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	if err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: spawn handle: %w", sandboxID, err)
 	}
-	// The format the restored VM's next stop writes: this binary's, read
-	// after the spawn, as Create does (spawnSnapshotFormat).
-	spawnFormat := d.spawnSnapshotFormat()
 	committed := false
 	defer func() {
 		if committed {
@@ -674,6 +671,7 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 		}
 	}()
 
+	formatProbe := d.latchedProbe()
 	if err := handle.Start(ctx); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: vmm start: %w", sandboxID, err)
 	}
@@ -681,6 +679,10 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 		return nil, fmt.Errorf("firecracker runtime: start %s: wait api socket: %w (stderr: %s)",
 			sandboxID, err, handle.StderrTail())
 	}
+	// The format the restored VM's next stop writes: the binary's that
+	// runs it, checked once its socket is up, as Create does
+	// (startedSnapshotFormat).
+	spawnFormat := d.startedSnapshotFormat(formatProbe)
 	client := d.newClient(handle.APISocket())
 	if err := d.configureSandboxSnapshotRestore(ctx, client, manifest, memPath, statePath, rootfsPath, slot, overlayPath); err != nil {
 		return nil, err

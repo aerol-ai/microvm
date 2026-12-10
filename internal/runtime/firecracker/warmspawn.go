@@ -180,9 +180,6 @@ func (d *Driver) WarmSpawn(ctx context.Context, req WarmSpawnRequest) (WarmHandl
 	if err != nil {
 		return nil, fmt.Errorf("firecracker warm-spawn: spawn handle: %w", err)
 	}
-	// The format the slot's VM writes, read now, when it is spawned: the
-	// claim, on the create path, takes it from the slot (snapshot_format.go).
-	format := d.spawnSnapshotFormat()
 	// The cleanup closure is captured before any subsequent step so
 	// every error path below can flip cleanupNeeded=true and let
 	// defer do the work — same flag-and-defer pattern Driver.Create
@@ -205,6 +202,7 @@ func (d *Driver) WarmSpawn(ctx context.Context, req WarmSpawnRequest) (WarmHandl
 	// Step 2: start the firecracker process and wait for its API
 	// socket to appear. The 5s ceiling matches Create's; cold-spawn
 	// firecracker is sub-100ms on a healthy host.
+	formatProbe := d.latchedProbe()
 	if err := handle.Start(ctx); err != nil {
 		return nil, fmt.Errorf("firecracker warm-spawn: vmm start: %w", err)
 	}
@@ -212,6 +210,10 @@ func (d *Driver) WarmSpawn(ctx context.Context, req WarmSpawnRequest) (WarmHandl
 		return nil, fmt.Errorf("firecracker warm-spawn: wait api socket: %w (stderr: %s)",
 			err, handle.StderrTail())
 	}
+	// The format the slot's VM writes, read now, as Create does
+	// (startedSnapshotFormat): the claim, on the create path, takes it
+	// from the slot.
+	format := d.startedSnapshotFormat(formatProbe)
 
 	// Step 3: optional snapshot integrity check. Same gate as
 	// Driver.configureVMMForLoad uses — operators can bypass it for
@@ -363,8 +365,8 @@ type warmHandle struct {
 	// rootOverlay: the slot was loaded from a snapshot whose guest has a
 	// writable root, with its own copy of the overlay image in its jail.
 	rootOverlay bool
-	// format is the snapshot format the slot's VM writes, read when it was
-	// spawned (spawnSnapshotFormat).
+	// format is the snapshot format the slot's VM writes, read once its
+	// API socket was up (startedSnapshotFormat).
 	format firecracker.SnapshotFormat
 }
 

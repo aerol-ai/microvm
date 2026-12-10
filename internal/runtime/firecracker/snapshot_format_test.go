@@ -14,6 +14,7 @@ import (
 
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // fakeFirecracker is a stand-in firecracker binary, as driver_coverage_test.go
@@ -84,6 +85,23 @@ func (fc *fakeFirecracker) setFailing(t *testing.T, failing bool) {
 	}
 }
 
+// writeHanging rewrites the binary as one that logs its run and then hangs
+// on every call.
+func (fc *fakeFirecracker) writeHanging(t *testing.T) {
+	t.Helper()
+	script := "#!/bin/sh\necho \"$1\" >> '" + fc.runLog + "'\nexec /bin/sleep 30\n"
+	if err := os.WriteFile(fc.bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// createFormat is the format a VM created now records, with nothing
+// changed between its Start and its socket: what Create, Start and
+// WarmSpawn do around the VMM's start.
+func createFormat(d *Driver) firecracker.SnapshotFormat {
+	return d.startedSnapshotFormat(d.latchedProbe())
+}
+
 // probedDriver is a driver whose binary is fc, probed as at daemon start.
 func probedDriver(t *testing.T, fc *fakeFirecracker) *Driver {
 	t.Helper()
@@ -140,7 +158,7 @@ func TestFirecrackerProbeRunsOnceForManyCallers(t *testing.T) {
 	}
 
 	for range 100 {
-		if got := d.spawnSnapshotFormat(); got != "v9.0.0" {
+		if got := createFormat(d); got != "v9.0.0" {
 			t.Fatalf("spawn format = %q, want v9.0.0", got)
 		}
 	}
@@ -169,13 +187,13 @@ func TestFirecrackerProbeFailureIsNotLatched(t *testing.T) {
 	}
 
 	runs := len(fc.runs(t))
-	if got := d.spawnSnapshotFormat(); got != firecracker.SnapshotFormatUnknown {
+	if got := createFormat(d); got != firecracker.SnapshotFormatUnknown {
 		t.Fatalf("spawn format with nothing latched = %q, want unknown", got)
 	}
 	waitBackgroundProbe(t, d, fc, runs+1)
 	runs = len(fc.runs(t))
 	for range 10 {
-		if got := d.spawnSnapshotFormat(); got != firecracker.SnapshotFormatUnknown {
+		if got := createFormat(d); got != firecracker.SnapshotFormatUnknown {
 			t.Fatalf("spawn format = %q, want unknown", got)
 		}
 	}
@@ -185,12 +203,12 @@ func TestFirecrackerProbeFailureIsNotLatched(t *testing.T) {
 	}
 
 	fc.setFailing(t, false)
-	d.probeKicked.Store(time.Now().Add(-2 * firecrackerProbeRetryEvery).UnixNano())
-	if got := d.spawnSnapshotFormat(); got != firecracker.SnapshotFormatUnknown {
+	d.probeTriedAt.Store(time.Now().Add(-2 * firecrackerProbeRetryEvery).UnixNano())
+	if got := createFormat(d); got != firecracker.SnapshotFormatUnknown {
 		t.Fatalf("spawn format = %q; the spawn must not wait for the probe", got)
 	}
 	waitBackgroundProbe(t, d, fc, runs+2)
-	if got := d.spawnSnapshotFormat(); got != "v9.0.0" {
+	if got := createFormat(d); got != "v9.0.0" {
 		t.Fatalf("spawn format after the background probe = %q, want v9.0.0", got)
 	}
 }
@@ -204,6 +222,7 @@ func TestProbeFirecrackerRefuses(t *testing.T) {
 		{"no binary", "", "failed to exec"},
 		{"--version fails", "#!/bin/sh\nexit 3\n", "failed to exec"},
 		{"--version unparseable", "#!/bin/sh\necho Firecracker\n", "could not parse firecracker version"},
+		{"a version past the first line is not the binary's", "#!/bin/sh\nprintf 'Firecracker\\nv1.15.1\\n'\n", "could not parse firecracker version"},
 		{"--snapshot-version fails", "#!/bin/sh\n[ \"$1\" = --version ] && echo v1.15.1 && exit 0\nexit 3\n", "--snapshot-version"},
 		{"--snapshot-version unparseable", "#!/bin/sh\n[ \"$1\" = --version ] && echo v1.15.1 && exit 0\necho nine\n", "could not parse a snapshot format"},
 		{"a log line on stderr is not the format", "#!/bin/sh\n[ \"$1\" = --version ] && echo v1.15.1 && exit 0\necho 'Running Firecracker v1.15.1' >&2\n", "could not parse a snapshot format"},
@@ -277,15 +296,15 @@ func TestSpawnSnapshotFormatSeesAChangedBinary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", "")
 			d := probedDriver(t, fc)
-			if got := d.spawnSnapshotFormat(); got != "v9.0.0" {
+			if got := createFormat(d); got != "v9.0.0" {
 				t.Fatalf("spawn format = %q, want v9.0.0", got)
 			}
 			tc.change(t, fc)
-			if got := d.spawnSnapshotFormat(); got != firecracker.SnapshotFormatUnknown {
+			if got := createFormat(d); got != firecracker.SnapshotFormatUnknown {
 				t.Fatalf("spawn format after the binary changed = %q, want unknown", got)
 			}
 			waitBackgroundProbe(t, d, fc, 4)
-			if got := d.spawnSnapshotFormat(); got != tc.format {
+			if got := createFormat(d); got != tc.format {
 				t.Fatalf("spawn format after the new probe = %q, want %q", got, tc.format)
 			}
 		})
@@ -293,8 +312,142 @@ func TestSpawnSnapshotFormatSeesAChangedBinary(t *testing.T) {
 
 	// No binary configured: unknown, and no probe to start.
 	d := New(Config{RunDir: t.TempDir()}, nil)
-	if got := d.spawnSnapshotFormat(); got != firecracker.SnapshotFormatUnknown || d.probeKicked.Load() != 0 {
-		t.Fatalf("no binary: format %q, kicked %d", got, d.probeKicked.Load())
+	if got := createFormat(d); got != firecracker.SnapshotFormatUnknown || d.probeTriedAt.Load() != 0 {
+		t.Fatalf("no binary: format %q, kicked %d", got, d.probeTriedAt.Load())
+	}
+}
+
+// The create path never waits for a probe: with the binary replaced by one
+// that hangs, a VM's format is read at once, as unknown, both when it
+// starts the background probe and while that probe still runs.
+func TestCreateNeverWaitsForTheProbe(t *testing.T) {
+	short(t, &firecrackerProbeTimeout, 2*time.Second)
+	fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", "")
+	d := probedDriver(t, fc)
+	fc.writeHanging(t)
+	for i := range 5 {
+		start := time.Now()
+		got := createFormat(d)
+		if took := time.Since(start); took > 100*time.Millisecond {
+			t.Fatalf("call %d: the format took %v; the create path waited for the probe", i, took)
+		}
+		if got != firecracker.SnapshotFormatUnknown {
+			t.Fatalf("call %d: format %q with a changed binary, want unknown", i, got)
+		}
+		if i == 0 {
+			// The background probe has started and hangs.
+			waitFor(t, func() bool { return len(fc.runs(t)) >= 3 })
+			if d.probeMu.TryLock() {
+				d.probeMu.Unlock()
+				t.Fatal("no probe is running")
+			}
+		}
+	}
+	waitBackgroundProbe(t, d, fc, 3)
+	if runs := fc.runs(t); len(runs) != 3 {
+		t.Fatalf("the binary ran %v; want one background probe", runs)
+	}
+}
+
+// Start's format check never queues behind a probe. While one Start probes
+// a hung binary, the others get no answer at once and try the load; within
+// the interval no Start probes again; after it, one does.
+func TestStartProbeDoesNotQueue(t *testing.T) {
+	short(t, &firecrackerProbeTimeout, 2*time.Second)
+	ctx := context.Background()
+	fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", "")
+	d := New(Config{FirecrackerBinary: fc.bin, RunDir: t.TempDir()}, nil)
+	fc.writeHanging(t)
+	m := &sandboxSnapshotManifest{SnapshotFormat: "v9.0.0"}
+	assertNoAnswer := func(t *testing.T, check stopSnapshotCheck, err error, took time.Duration) {
+		t.Helper()
+		if err != nil || !check.loadable || check.binary != firecracker.SnapshotFormatUnknown {
+			t.Errorf("check = %+v, %v; want no answer and the load tried", check, err)
+		}
+		if took > 200*time.Millisecond {
+			t.Errorf("the check took %v; it waited for a probe", took)
+		}
+	}
+
+	first := make(chan error, 1)
+	go func() {
+		check, err := d.checkStopSnapshot(ctx, "sb-0", m, "unused")
+		if err == nil && (!check.loadable || check.binary != firecracker.SnapshotFormatUnknown) {
+			err = errors.New("the probing start got an answer from a hung binary")
+		}
+		first <- err
+	}()
+	waitFor(t, func() bool { return len(fc.runs(t)) >= 1 })
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			start := time.Now()
+			check, err := d.checkStopSnapshot(ctx, "sb-n", m, "unused")
+			assertNoAnswer(t, check, err, time.Since(start))
+		}()
+	}
+	wg.Wait()
+	select {
+	case err := <-first:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the probing start never ended; the probe timeout did not bound it")
+	}
+
+	// The lock is free now, and the interval has not passed.
+	start := time.Now()
+	check, err := d.checkStopSnapshot(ctx, "sb-again", m, "unused")
+	assertNoAnswer(t, check, err, time.Since(start))
+	if runs := fc.runs(t); len(runs) != 1 {
+		t.Fatalf("the binary ran %v; want the one probe", runs)
+	}
+
+	d.probeTriedAt.Store(time.Now().Add(-2 * firecrackerProbeRetryEvery).UnixNano())
+	fc.write(t, "v1.15.1", "v9.0.0", "")
+	if check, err := d.checkStopSnapshot(ctx, "sb-later", m, "unused"); err != nil || !check.loadable || check.binary != "v9.0.0" {
+		t.Fatalf("check after the interval = %+v, %v; want the binary probed and v9.0.0", check, err)
+	}
+}
+
+// The describe reads only the state file the stop hashed. No usable
+// checksum: nothing to check against, so no describe. A different file is
+// corrupt. A file that cannot be read is a retry, unless it is missing.
+func TestCheckStateBeforeDescribe(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, sandboxSnapshotStateFileName)
+	if err := os.WriteFile(state, []byte("STATE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateSum, _, err := hashFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, path, checksum string
+		ok                   bool
+		wantErr              error // nil: no error
+		retry                bool
+	}{
+		{name: "the stop's file", path: state, checksum: formatSnapshotChecksum("aa", stateSum), ok: true},
+		{name: "no checksum", path: state, checksum: ""},
+		{name: "a checksum it cannot read", path: state, checksum: "md5:" + stateSum},
+		{name: "another file", path: state, checksum: formatSnapshotChecksum("aa", "bb"), wantErr: models.ErrSnapshotCorrupt},
+		{name: "missing", path: filepath.Join(dir, "missing"), checksum: formatSnapshotChecksum("aa", stateSum), wantErr: os.ErrNotExist},
+		{name: "cannot be read", path: dir, checksum: formatSnapshotChecksum("aa", stateSum), wantErr: errSnapshotFormatUnchecked, retry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, err := checkStateBeforeDescribe(tc.path, tc.checksum)
+			if ok != tc.ok || (tc.wantErr == nil) != (err == nil) || (tc.wantErr != nil && !errors.Is(err, tc.wantErr)) {
+				t.Fatalf("check = %v, %v; want %v, %v", ok, err, tc.ok, tc.wantErr)
+			}
+			if retry := errors.Is(err, capacity.ErrCapacityExceeded); retry != tc.retry {
+				t.Fatalf("check = %v: retryable %v, want %v", err, retry, tc.retry)
+			}
+		})
 	}
 }
 
@@ -377,19 +530,46 @@ func TestDescribeSnapshotFormat(t *testing.T) {
 	}
 }
 
-// A binary that prints without end keeps only the first few KiB.
+// A binary that prints without end keeps only the first few KiB, of stderr
+// and of stdout: a format printed after them is never read.
 func TestDescribeKeepsOnlyTheFirstOutput(t *testing.T) {
-	fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0",
-		`i=0; while [ $i -lt 2000 ]; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >&2; i=$((i+1)); done; exit 2`)
+	const flood = `i=0; while [ $i -lt 2000 ]; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'`
+	state := filepath.Join(t.TempDir(), "s")
+	if err := os.WriteFile(state, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", flood+` >&2; i=$((i+1)); done; exit 2`)
+	d := New(Config{FirecrackerBinary: fc.bin, RunDir: t.TempDir()}, nil)
+	_, err := d.describeSnapshotFormat(context.Background(), state)
+	var refused *describeRefusedError
+	if !errors.As(err, &refused) || refused.exitCode != 2 || len(refused.line) != describeOutputLimit {
+		t.Fatalf("describe = %v; want exit 2 with %d bytes kept", err, describeOutputLimit)
+	}
+
+	fc.write(t, "v1.15.1", "v9.0.0", flood+`; i=$((i+1)); done; echo ' v9.0.0'; exit 0`)
+	got, err := d.describeSnapshotFormat(context.Background(), state)
+	if got != firecracker.SnapshotFormatUnknown || !errors.Is(err, errSnapshotFormatUnchecked) {
+		t.Fatalf("describe = %q, %v; want the format past the limit unread, and a retry", got, err)
+	}
+}
+
+// A describe that exits but leaves a child holding its output does not
+// wait for the child: no answer after about a second, and a retry.
+func TestDescribeDoesNotWaitForItsChildren(t *testing.T) {
+	fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", `echo v9.0.0; /bin/sleep 8 & exit 0`)
 	d := New(Config{FirecrackerBinary: fc.bin, RunDir: t.TempDir()}, nil)
 	state := filepath.Join(t.TempDir(), "s")
 	if err := os.WriteFile(state, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	start := time.Now()
 	_, err := d.describeSnapshotFormat(context.Background(), state)
-	var refused *describeRefusedError
-	if !errors.As(err, &refused) || refused.exitCode != 2 || len(refused.line) != describeOutputLimit {
-		t.Fatalf("describe = %v; want exit 2 with %d bytes kept", err, describeOutputLimit)
+	if took := time.Since(start); took > 4*time.Second {
+		t.Fatalf("the describe took %v; it waited for the child holding its output", took)
+	}
+	if !errors.Is(err, errSnapshotFormatUnchecked) {
+		t.Fatalf("describe = %v, want a retry", err)
 	}
 }
 
@@ -474,30 +654,41 @@ func assertEmptyDir(t *testing.T, dir string) {
 	}
 }
 
-// A sandboxd that should drop to the jailer user but cannot (here: not
-// root, so it may not clear its groups) never runs the describe as itself:
-// no answer, retry, and the staged copy is gone.
+// A sandboxd that should drop to the jailer user but cannot never runs the
+// describe as itself: no answer, retry, and the staged copy is gone. Here
+// it is not root, so it may neither give the copy away nor clear its
+// groups.
 func TestDescribeThatCannotDropItsUserDoesNotRun(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can drop to any user; TestDescribeRunsAsTheJailerUser covers it")
 	}
-	t.Setenv("TMPDIR", t.TempDir())
 	old := describeEUID
 	describeEUID = func() int { return 0 }
 	t.Cleanup(func() { describeEUID = old })
-	fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", "echo v9.0.0")
-	d := New(Config{FirecrackerBinary: fc.bin, UseJailer: true, JailerUID: os.Getuid(), JailerGID: os.Getgid()}, nil)
-	state := filepath.Join(t.TempDir(), sandboxSnapshotStateFileName)
-	if err := os.WriteFile(state, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name string
+		uid  int
+	}{
+		{"cannot give the copy away", os.Getuid() + 1},
+		{"cannot clear its groups", os.Getuid()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TMPDIR", t.TempDir())
+			fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", "echo v9.0.0")
+			d := New(Config{FirecrackerBinary: fc.bin, UseJailer: true, JailerUID: tc.uid, JailerGID: os.Getgid()}, nil)
+			state := filepath.Join(t.TempDir(), sandboxSnapshotStateFileName)
+			if err := os.WriteFile(state, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.describeSnapshotFormat(context.Background(), state); !errors.Is(err, errSnapshotFormatUnchecked) {
+				t.Fatalf("describe = %v, want no answer", err)
+			}
+			if runs := fc.runs(t); len(runs) != 0 {
+				t.Fatalf("the describe ran as sandboxd's own user: %v", runs)
+			}
+			assertEmptyDir(t, os.Getenv("TMPDIR"))
+		})
 	}
-	if _, err := d.describeSnapshotFormat(context.Background(), state); !errors.Is(err, errSnapshotFormatUnchecked) {
-		t.Fatalf("describe = %v, want no answer", err)
-	}
-	if runs := fc.runs(t); len(runs) != 0 {
-		t.Fatalf("the describe ran as sandboxd's own user: %v", runs)
-	}
-	assertEmptyDir(t, os.Getenv("TMPDIR"))
 }
 
 // DiskLayout sits at the top of the manifest's and the record's JSON, and

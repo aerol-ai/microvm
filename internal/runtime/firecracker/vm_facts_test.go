@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
@@ -152,6 +153,7 @@ func TestStopWithoutShapeOrFormat(t *testing.T) {
 		{"the read fails", nil, errors.New("api socket gone")},
 		{"no shape", nil, nil},
 		{"an empty shape", &firecracker.MachineConfig{}, nil},
+		{"half a shape", &firecracker.MachineConfig{VcpuCount: 2}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newDriverFixture(t)
@@ -179,6 +181,153 @@ func TestStopWithoutShapeOrFormat(t *testing.T) {
 				t.Fatalf("manifest lost the disk layout: %s", raw)
 			}
 		})
+	}
+}
+
+// A Nitro VM keeps no memory, so it records no snapshot format and no disk
+// layout, even with a probed binary, in the driver, its record and its
+// stop's manifest.
+func TestNitroVMRecordsNoFormatOrLayout(t *testing.T) {
+	ctx := context.Background()
+	stubVMMHost(t) // so register writes the VM's record
+	f := newDriverFixture(t)
+	f.vmm.pid = 4242
+	fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", "")
+	f.driver.cfg.FirecrackerBinary = fc.bin
+	f.driver.ProbeFirecracker(ctx)
+	nitroRunning(t, f, "sb-nitro")
+	assertFacts(t, f.driver.vmFactsOf("sb-nitro"), vmFacts{NestedVirt: f.driver.vmFactsOf("sb-nitro").NestedVirt})
+	rec, ok := readRecord(t, f.driver, "sb-nitro")
+	if !ok {
+		t.Fatal("no VM record")
+	}
+	if rec.SnapshotFormat != firecracker.SnapshotFormatUnknown || rec.DiskLayout != nil {
+		t.Fatalf("record = format %q, layout %+v; want neither", rec.SnapshotFormat, rec.DiskLayout)
+	}
+	if err := f.driver.Stop(ctx, "sb-nitro"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	_, _, _, _, _, path := f.driver.sandboxSnapshotPaths("sb-nitro")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{`"snapshot_format"`, `"root_read_only"`, `"root_overlay"`} {
+		if bytes.Contains(raw, []byte(key)) {
+			t.Fatalf("Nitro manifest has %s: %s", key, raw)
+		}
+	}
+}
+
+// The format a VM records is checked against the binary's file after the
+// VMM process started, in all three places one starts. A binary replaced
+// as the process starts (the exec, or the jailer's copy, reads the new
+// file), or after it started and probed again before the check, records
+// unknown: the VM may run either file.
+func TestBinaryReplacedAsTheVMMStartsRecordsUnknown(t *testing.T) {
+	ctx := context.Background()
+	req := models.CreateSandboxRequest{Image: "alpine:3.20", CPU: 1, MemoryMB: 128, DiskGB: 1}
+	for _, place := range []struct {
+		name string
+		// run probes fc, sets the swap on the VMM's start, and starts a VM.
+		run func(t *testing.T, fc *fakeFirecracker, swap func(*Driver, *fakeVMM)) firecracker.SnapshotFormat
+	}{
+		{"create", func(t *testing.T, fc *fakeFirecracker, swap func(*Driver, *fakeVMM)) firecracker.SnapshotFormat {
+			f := newDriverFixture(t)
+			f.driver.cfg.FirecrackerBinary = fc.bin
+			f.driver.ProbeFirecracker(ctx)
+			swap(f.driver, f.vmm)
+			if _, err := f.driver.Create(ctx, req, "sb-swap", "tok", nil); err != nil {
+				t.Fatal(err)
+			}
+			return f.driver.vmFactsOf("sb-swap").SnapshotFormat
+		}},
+		{"start", func(t *testing.T, fc *fakeFirecracker, swap func(*Driver, *fakeVMM)) firecracker.SnapshotFormat {
+			f, _ := stoppedSandbox(t, fc)
+			swap(f.driver, f.vmm)
+			if _, err := f.driver.StartWithIdentity(ctx, "sb-fmt", "sb-fmt", "tok"); err != nil {
+				t.Fatal(err)
+			}
+			return f.driver.vmFactsOf("sb-fmt").SnapshotFormat
+		}},
+		{"warm spawn", func(t *testing.T, fc *fakeFirecracker, swap func(*Driver, *fakeVMM)) firecracker.SnapshotFormat {
+			f := newDriverFixture(t)
+			f.driver.cfg.FirecrackerBinary = fc.bin
+			f.driver.ProbeFirecracker(ctx)
+			swap(f.driver, f.vmm)
+			dir := t.TempDir()
+			for _, name := range []string{"snapshot.memory", "snapshot.state"} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h, err := f.driver.WarmSpawn(ctx, WarmSpawnRequest{SlotID: "vmms-1", TemplateID: "tpl", RootfsPath: writeTemplateRootfs(t, dir),
+				SnapshotMemoryPath: filepath.Join(dir, "snapshot.memory"), SnapshotStatePath: filepath.Join(dir, "snapshot.state"), VsockCID: 200})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return slotSnapshotFormat(h)
+		}},
+	} {
+		for _, when := range []struct {
+			name string
+			swap func(t *testing.T, fc *fakeFirecracker) func(*Driver, *fakeVMM)
+		}{
+			{"as the process starts", func(t *testing.T, fc *fakeFirecracker) func(*Driver, *fakeVMM) {
+				return func(d *Driver, v *fakeVMM) {
+					v.onStart = func() { fc.write(t, "v1.18.0", "v12.0.0", "") }
+				}
+			}},
+			{"after it started, probed again", func(t *testing.T, fc *fakeFirecracker) func(*Driver, *fakeVMM) {
+				return func(d *Driver, v *fakeVMM) {
+					v.onWait = func() {
+						fc.write(t, "v1.18.0", "v12.0.0", "")
+						if _, err := d.firecrackerProbeNow(ctx); err != nil {
+							t.Error(err)
+						}
+					}
+				}
+			}},
+		} {
+			t.Run(place.name+", "+when.name, func(t *testing.T) {
+				fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", "")
+				swap := when.swap(t, fc)
+				got := place.run(t, fc, func(d *Driver, v *fakeVMM) {
+					// No background probe: this test is about the record.
+					d.probeTriedAt.Store(time.Now().UnixNano())
+					swap(d, v)
+				})
+				if got != firecracker.SnapshotFormatUnknown {
+					t.Fatalf("the VM may run the v1.18.0 file (v12.0.0) but recorded %q; want unknown", got)
+				}
+			})
+		}
+	}
+}
+
+// Stop records the format of the VM it stops, not the latch's: a binary
+// replaced and probed again while the VM runs does not change what the VM
+// writes.
+func TestStopRecordsTheVMsOwnFormat(t *testing.T) {
+	ctx := context.Background()
+	fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", "")
+	f, _ := stoppedSandbox(t, fc)
+	if _, err := f.driver.StartWithIdentity(ctx, "sb-fmt", "sb-fmt", "tok"); err != nil {
+		t.Fatal(err)
+	}
+	fc.write(t, "v1.18.0", "v12.0.0", "")
+	if p, err := f.driver.firecrackerProbeNow(ctx); err != nil || p.format != "v12.0.0" {
+		t.Fatalf("probe = %+v, %v; want the new binary latched", p, err)
+	}
+	if err := f.driver.Stop(ctx, "sb-fmt"); err != nil {
+		t.Fatal(err)
+	}
+	m, err := f.driver.readSandboxSnapshotManifest("sb-fmt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.SnapshotFormat != "v9.0.0" {
+		t.Fatalf("stop recorded %q, want the VM's own v9.0.0", m.SnapshotFormat)
 	}
 }
 
@@ -229,9 +378,10 @@ func folderBytes(t *testing.T, d *Driver, id string) map[string]string {
 }
 
 // Start compares the stop's format with the binary's before it spawns
-// anything. A manifest from before the record is described once. A
-// snapshot the binary cannot load is refused with nothing changed; a
-// describe with no answer is a retryable error, also with nothing changed.
+// anything. A manifest from before the record is described once, and only
+// when its state file is the one the stop wrote. A snapshot the binary
+// cannot load is refused with nothing changed; a describe with no answer
+// is a retryable error, also with nothing changed.
 func TestStartChecksTheSnapshotFormat(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
@@ -241,9 +391,13 @@ func TestStartChecksTheSnapshotFormat(t *testing.T) {
 		manifest firecracker.SnapshotFormat // "" keeps the stop's (v9.0.0)
 		legacy   bool                       // the manifest has no format
 		failing  bool                       // the binary answers nothing
-		wantErr  error
-		reason   string // in the refusal
-		recorded firecracker.SnapshotFormat
+		// noChecksum: the manifest has no checksum; otherState: the state
+		// file is not the one the stop wrote.
+		noChecksum, otherState bool
+		describes              int // runs of --describe-snapshot
+		wantErr                error
+		reason                 string // in the refusal
+		recorded               firecracker.SnapshotFormat
 	}{
 		{name: "same format", binary: [3]string{"v1.15.1", "v9.0.0"}, recorded: "v9.0.0"},
 		{name: "binary of a newer minor format", binary: [3]string{"v1.15.2", "v9.1.0"}, recorded: "v9.1.0"},
@@ -251,20 +405,37 @@ func TestStartChecksTheSnapshotFormat(t *testing.T) {
 			wantErr: errSnapshotFormatMismatch, reason: "snapshot format v9.1.0, binary v9.0.0"},
 		{name: "binary of another major format", binary: [3]string{"v1.18.0", "v12.0.0"},
 			wantErr: errSnapshotFormatMismatch, reason: "snapshot format v9.0.0, binary v12.0.0"},
-		{name: "no record, described loadable", binary: [3]string{"v1.15.1", "v9.0.0", "echo v9.0.0"}, legacy: true, recorded: "v9.0.0"},
-		{name: "no record, described another format", binary: [3]string{"v1.18.0", "v12.0.0", "echo v13.0.0"}, legacy: true,
+		{name: "no record, described loadable", binary: [3]string{"v1.15.1", "v9.0.0", "echo v9.0.0"}, legacy: true, describes: 1, recorded: "v9.0.0"},
+		{name: "no record, described another format", binary: [3]string{"v1.18.0", "v12.0.0", "echo v13.0.0"}, legacy: true, describes: 1,
 			wantErr: errSnapshotFormatMismatch, reason: "snapshot format v13.0.0, binary v12.0.0"},
-		{name: "no record, the binary cannot read it", binary: [3]string{"v1.18.0", "v12.0.0", "echo 'Invalid data format version' >&2; exit 1"}, legacy: true,
+		{name: "no record, the binary cannot read it", binary: [3]string{"v1.18.0", "v12.0.0", "echo 'Invalid data format version' >&2; exit 1"}, legacy: true, describes: 1,
 			wantErr: errSnapshotFormatMismatch, reason: "the binary could not read the state file (exit 1: Invalid data format version)"},
-		{name: "no record, the describe prints nothing", binary: [3]string{"v1.15.1", "v9.0.0", "exit 0"}, legacy: true,
+		{name: "no record, the describe prints nothing", binary: [3]string{"v1.15.1", "v9.0.0", "exit 0"}, legacy: true, describes: 1,
 			wantErr: errSnapshotFormatUnchecked},
+		// The describe decodes the whole state, so it reads only the
+		// bytes the stop hashed.
+		{name: "no record, a state file the stop did not write", binary: [3]string{"v1.15.1", "v9.0.0", "echo v9.0.0"}, legacy: true, otherState: true,
+			wantErr: models.ErrSnapshotCorrupt, reason: "is not the one the stop wrote"},
+		{name: "no record and no checksum: not described, the load is tried", binary: [3]string{"v1.15.1", "v9.0.0", "echo v9.0.0"}, legacy: true, noChecksum: true,
+			recorded: "v9.0.0"},
 		{name: "the binary answers nothing", binary: [3]string{"v1.15.1", "v9.0.0"}, failing: true, recorded: firecracker.SnapshotFormatUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", "")
 			f, spawns := stoppedSandbox(t, fc)
 			if tc.manifest != "" || tc.legacy {
-				rewriteManifest(t, f.driver, "sb-fmt", func(m *sandboxSnapshotManifest) { m.SnapshotFormat = tc.manifest })
+				rewriteManifest(t, f.driver, "sb-fmt", func(m *sandboxSnapshotManifest) {
+					m.SnapshotFormat = tc.manifest
+					if tc.noChecksum {
+						m.SnapshotChecksum = ""
+					}
+				})
+			}
+			if tc.otherState {
+				_, _, statePath, _, _, _ := f.driver.sandboxSnapshotPaths("sb-fmt")
+				if err := os.WriteFile(statePath, []byte("not the state the stop wrote"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.binary != [3]string{"v1.15.1", "v9.0.0"} {
 				fc.write(t, tc.binary[0], tc.binary[1], tc.binary[2])
@@ -276,6 +447,9 @@ func TestStartChecksTheSnapshotFormat(t *testing.T) {
 			}
 			before, runs := folderBytes(t, f.driver, "sb-fmt"), len(fc.runs(t))
 			_, err := f.driver.StartWithIdentity(ctx, "sb-fmt", "sb-fmt", "tok")
+			if n := strings.Count(strings.Join(fc.runs(t)[runs:], " "), "--describe-snapshot"); n != tc.describes {
+				t.Fatalf("the start described the state %d times, want %d", n, tc.describes)
+			}
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) || !strings.Contains(err.Error(), tc.reason) || !strings.Contains(err.Error(), "nothing was changed") {
 					t.Fatalf("Start = %v, want %v naming %q", err, tc.wantErr, tc.reason)
@@ -295,8 +469,12 @@ func TestStartChecksTheSnapshotFormat(t *testing.T) {
 				t.Fatalf("Start: %v", err)
 			}
 			if tc.failing {
-				// Start's own probe, then the spawn's background one.
-				waitBackgroundProbe(t, f.driver, fc, runs+2)
+				// Start's own probe, and no background one: Start's took
+				// this interval's try.
+				time.Sleep(50 * time.Millisecond)
+				if got := fc.runs(t)[runs:]; len(got) != 1 || got[0] != "--version" {
+					t.Fatalf("the start ran the binary %v; want one --version", got)
+				}
 			}
 			if f.client.snapshotLoad == nil {
 				t.Fatal("the start did not restore the snapshot")
