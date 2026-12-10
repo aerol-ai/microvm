@@ -29,14 +29,20 @@ import (
 // cgroup, not even before a move), and the helper does that work: the
 // pages and the hashing CPU are charged there.
 //
-// Off, nothing here runs: Driver.snapIO is nil, and each caller does the
-// work in process exactly as before (snapshotIO.do is never ok). On, the
-// work still runs in process when the helper cannot start in the cgroup
-// (cgroup v1, a kernel before 5.7, no right to make the cgroup): the first
-// such failure turns the helper off for the life of the process and says
-// why, once. Privilege mode split never uses it (SetSplit): sandboxd may
-// not make cgroups there (TODOS: "Snapshot file work in its own cgroup in
-// privilege mode split").
+// One helper start per operation (a fileBatch): a stop's memory, state and
+// disks, a start's verify and disks, a template build's memory and state.
+// A start of sandboxd costs about 50 ms (most of it Go's package init), so
+// a start per file would make a resume pay it three times (TODOS: "Snapshot
+// I/O helper start cost").
+//
+// Off, nothing here runs: Driver.snapIO is nil, newFileBatch gives nil, and
+// each caller takes the code it had before the setting. On, the work still
+// runs in process when the helper cannot start in the cgroup (cgroup v1, a
+// kernel before 5.7, no right to make the cgroup): the first such failure
+// turns the helper off for the life of the process and says why, once.
+// Privilege mode split never uses it (SetSplit): sandboxd may not make
+// cgroups there (TODOS: "Snapshot file work in its own cgroup in privilege
+// mode split").
 //
 // The create path does not use it: a create's disk copies and the
 // once-per-template verify stay in process, so a create starts no process.
@@ -80,6 +86,21 @@ func runFileOp(op fileOp) (fileSum, error) {
 	return fileSum{}, fmt.Errorf("unknown file op %q", op.Op)
 }
 
+// runFileOps does ops in this process, in order, and stops at the first
+// that fails: its error is a fileOpError, after the sums of the ops before
+// it. The helper runs it; so does a batch whose helper cannot start.
+func runFileOps(ops []fileOp) ([]fileSum, error) {
+	sums := make([]fileSum, 0, len(ops))
+	for i, op := range ops {
+		sum, err := runFileOp(op)
+		if err != nil {
+			return sums, &fileOpError{index: i, err: err}
+		}
+		sums = append(sums, sum)
+	}
+	return sums, nil
+}
+
 // helperRequestMax caps the request the helper reads: a few paths.
 const helperRequestMax = 1 << 20
 
@@ -108,14 +129,13 @@ func RunSnapshotIOHelper(stdin io.Reader, stdout io.Writer) error {
 	if err := json.NewDecoder(io.LimitReader(stdin, helperRequestMax)).Decode(&ops); err != nil {
 		return fmt.Errorf("snapshot I/O helper: read the request: %w", err)
 	}
-	reply := helperReply{Sums: make([]helperSum, 0, len(ops))}
-	for i, op := range ops {
-		sum, err := runFileOp(op)
-		if err != nil {
-			reply.Failed, reply.Error, reply.NotExist = &i, err.Error(), errors.Is(err, fs.ErrNotExist)
-			break
-		}
-		reply.Sums = append(reply.Sums, helperSum{Digest: sum.digest, Size: sum.size})
+	sums, err := runFileOps(ops)
+	reply := helperReply{Sums: make([]helperSum, len(sums))}
+	for i, sum := range sums {
+		reply.Sums[i] = helperSum{Digest: sum.digest, Size: sum.size}
+	}
+	if opErr, ok := errors.AsType[*fileOpError](err); ok {
+		reply.Failed, reply.Error, reply.NotExist = &opErr.index, opErr.err.Error(), errors.Is(opErr.err, fs.ErrNotExist)
 	}
 	if err := json.NewEncoder(stdout).Encode(reply); err != nil {
 		return fmt.Errorf("snapshot I/O helper: write the reply: %w", err)
@@ -279,59 +299,89 @@ func (w *cappedWriter) Write(p []byte) (int, error) {
 
 func (w *cappedWriter) String() string { return w.buf.String() }
 
-// copySnapshotFile is copyFile, in the snapshot I/O helper when it is on.
-func (d *Driver) copySnapshotFile(src, dst string) error {
-	if _, ok, err := d.snapIO.do(fileOp{Op: opCopy, Src: src, Dst: dst}); ok {
-		return err
-	}
-	return copyFile(src, dst)
+// fileBatch is one operation's file work for one helper start: a stop's,
+// a start's or a template build's. names[i] is what op i's error is called
+// in process ("copy rootfs"); "" leaves it bare, for a caller that names it
+// itself (the verify's hashes, which verifySnapshotDigests names).
+type fileBatch struct {
+	ops   []fileOp
+	names []string
+	// ran is set once the batch has run, so a stop knows whether its
+	// snapshot step ran it (writeStopDir).
+	ran bool
 }
 
-// copyChrootSnapshotFile is copyChrootFile, in the snapshot I/O helper
-// when it is on.
-func (d *Driver) copyChrootSnapshotFile(src, dst string) error {
-	if _, ok, err := d.snapIO.do(fileOp{Op: opCopyChroot, Src: src, Dst: dst}); ok {
-		return err
+// newFileBatch is a batch for one operation, or nil with the setting off:
+// every caller then takes the code it had before the setting.
+func (d *Driver) newFileBatch() *fileBatch {
+	if d.snapIO == nil {
+		return nil
 	}
-	return copyChrootFile(src, dst)
+	return &fileBatch{}
 }
 
-// copySnapshotOut is the end of createSnapshotArtifacts under the jailer,
-// in the helper: both files copied out of the chroot and hashed in one
-// start. ok false: the helper is off, and the caller copies in process.
-func (d *Driver) copySnapshotOut(memSrc, memDst, stateSrc, stateDst string) (snapshotSums, bool, error) {
-	sums, ok, err := d.snapIO.do(fileOp{Op: opCopyHash, Src: memSrc, Dst: memDst},
-		fileOp{Op: opCopyHash, Src: stateSrc, Dst: stateDst})
+// add queues op and returns its index: its sum's, once the batch has run.
+func (b *fileBatch) add(name string, op fileOp) int {
+	b.ops = append(b.ops, op)
+	b.names = append(b.names, name)
+	return len(b.ops) - 1
+}
+
+// runFileBatch does b's ops in one helper start, or in this process, in
+// order, when the helper cannot start. The sums are those of the ops that
+// ran. The error is the first op's, named as b names it (a fileOpError
+// still, under the name), or the helper's own.
+func (d *Driver) runFileBatch(b *fileBatch) ([]fileSum, error) {
+	b.ran = true
+	sums, ok, err := d.snapIO.do(b.ops...)
 	if !ok {
-		return snapshotSums{}, false, nil
+		sums, err = runFileOps(b.ops)
 	}
-	switch {
-	case err == nil:
-		return snapshotSums{mem: sums[0], state: sums[1]}, true, nil
-	case opIndex(err) == 0:
-		return snapshotSums{}, true, fmt.Errorf("copy snapshot memory out of jailer chroot: %w", err)
-	case opIndex(err) == 1:
-		return snapshotSums{}, true, fmt.Errorf("copy snapshot state out of jailer chroot: %w", err)
+	if i := opIndex(err); i >= 0 && b.names[i] != "" {
+		err = fmt.Errorf("%s: %w", b.names[i], err)
 	}
-	return snapshotSums{}, true, fmt.Errorf("copy snapshot memory and state out of jailer chroot: %w", err)
+	return sums, err
 }
 
-// verifySnapshotFiles is verifySnapshotChecksum, with both files hashed in
-// the snapshot I/O helper when it is on.
-func (d *Driver) verifySnapshotFiles(memPath, statePath, expected string) error {
-	sums, ok, err := d.snapIO.do(fileOp{Op: opHash, Src: memPath}, fileOp{Op: opHash, Src: statePath})
-	if !ok {
-		return verifySnapshotChecksum(memPath, statePath, expected)
+// restoreFiles is a start's file work with the setting on, in one helper
+// start: the memory and state hashed (verify), then the disks copied into
+// the jail; overlayDst "" is no overlay. In process (setting off) the
+// verify runs before the VM's jail is made and the copies after; the helper
+// does both after, so a corrupt snapshot now fails a start after its jail
+// is made, which the start's cleanup removes. The errors read as in
+// process, and the integrity check's still wins over a copy's.
+func (d *Driver) restoreFiles(sandboxID, dir string, verify bool, checksum, memPath, statePath, rootfsSrc, rootfsDst, overlaySrc, overlayDst string) error {
+	b := d.newFileBatch()
+	if verify {
+		b.add("", fileOp{Op: opHash, Src: memPath})
+		b.add("", fileOp{Op: opHash, Src: statePath})
 	}
-	// The helper hashed both before either is compared; the comparison,
-	// and which error wins, is verifySnapshotChecksum's own.
-	next := 0
-	return verifySnapshotDigests(memPath, statePath, expected, func(string) (string, int64, error) {
-		i := next
-		next++
-		if i < len(sums) {
-			return sums[i].digest, sums[i].size, nil
+	b.add("stage rootfs from "+dir, fileOp{Op: opCopy, Src: rootfsSrc, Dst: rootfsDst})
+	if overlayDst != "" {
+		b.add("stage overlay from "+dir, fileOp{Op: opCopy, Src: overlaySrc, Dst: overlayDst})
+	}
+	sums, err := d.runFileBatch(b)
+	if err != nil && opIndex(err) < 0 {
+		return fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
+	}
+	if verify {
+		// The comparison, and which error wins, is verifySnapshotChecksum's
+		// own, on the helper's digests; a hash that failed is the batch's
+		// error, which stopped it there.
+		next := 0
+		if verr := verifySnapshotDigests(memPath, statePath, checksum, func(string) (string, int64, error) {
+			i := next
+			next++
+			if i < len(sums) {
+				return sums[i].digest, sums[i].size, nil
+			}
+			return "", 0, err
+		}); verr != nil {
+			return fmt.Errorf("firecracker runtime: start %s: snapshot integrity: %w", sandboxID, verr)
 		}
-		return "", 0, err
-	})
+	}
+	if err != nil {
+		return fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
+	}
+	return nil
 }

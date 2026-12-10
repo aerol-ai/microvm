@@ -12,12 +12,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 
+	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -314,13 +316,17 @@ func mustJSON(t *testing.T, v any) string {
 // snapshotIOMode is how a test runs the snapshot file work.
 type snapshotIOMode struct {
 	name string
+	// off is the setting off: the code from before it, in its order.
+	off bool
+	// inHelper is the helper doing every copy: sandboxd copies nothing.
+	inHelper bool
 	// set sets the driver up; it returns the helper starts to expect from
 	// one stop, one start and one template build, and how to count them.
 	set func(t *testing.T, d *Driver) (starts *atomic.Int32, stop, start, template int32)
 }
 
 var snapshotIOModes = []snapshotIOMode{
-	{name: "off", set: func(t *testing.T, d *Driver) (*atomic.Int32, int32, int32, int32) {
+	{name: "off", off: true, set: func(t *testing.T, d *Driver) (*atomic.Int32, int32, int32, int32) {
 		// Off is the default. Nothing of the helper may run: no start, no
 		// cgroup made, and the in-process path is the one before it.
 		if d.snapIO != nil {
@@ -345,12 +351,12 @@ var snapshotIOModes = []snapshotIOMode{
 		}
 		return new(atomic.Int32), 0, 0, 0
 	}},
-	{name: "on", set: func(t *testing.T, d *Driver) (*atomic.Int32, int32, int32, int32) {
+	{name: "on", inHelper: true, set: func(t *testing.T, d *Driver) (*atomic.Int32, int32, int32, int32) {
 		d.snapIO = &snapshotIO{cgroup: &fakeIOCgroup{}}
-		// A stop: memory and state in one start, then the rootfs and the
-		// overlay. A start: the verify, then the two disks. A template
-		// build: memory and state.
-		return testHelper(t, "1"), 3, 3, 1
+		// One start each: a stop's memory, state, rootfs and overlay; a
+		// start's verify and two disks; a template build's memory and
+		// state.
+		return testHelper(t, "1"), 1, 1, 1
 	}},
 	{name: "on, but the helper cannot start", set: func(t *testing.T, d *Driver) (*atomic.Int32, int32, int32, int32) {
 		d.snapIO = &snapshotIO{cgroup: &fakeIOCgroup{}}
@@ -365,75 +371,136 @@ var snapshotIOModes = []snapshotIOMode{
 
 // A stop and a start give the same files and digests whether the work is
 // done in process (off, or a helper that cannot start) or in the helper,
-// and a changed byte is still corrupt.
+// and a changed byte is still corrupt. Without the jailer the VMM writes
+// its snapshot in place and sandboxd hashes it, and the stop's helper
+// start (its disks) is writeStopDir's own.
+//
+// Off, the work is also done in the order it was before the setting (the
+// strace check counts syscalls, not their order): a stop copies memory,
+// state, rootfs, overlay; a start verifies before it makes the VM's jail.
 func TestSnapshotIOStopStart(t *testing.T) {
 	for _, mode := range snapshotIOModes {
-		t.Run(mode.name, func(t *testing.T) {
-			f := newDriverFixture(t)
-			f.driver.cfg.UseJailer = true
-			f.driver.cfg.SnapshotVerifyOnLoad = true
-			starts, perStop, perStart, _ := mode.set(t, f.driver)
-			client := &sparseSnapshotClient{fakeClient: f.client}
-			f.driver.SetClientFactory(func(string) VMMClient { return client })
-			ctx := context.Background()
-			const id = "sb-snapio"
-			if _, err := f.driver.Create(ctx, models.CreateSandboxRequest{
-				Image: "alpine:3.20", CPU: 1, MemoryMB: 128, DiskGB: 1, OverlaySizeGB: 1,
-			}, id, "tok", nil); err != nil {
-				t.Fatalf("Create: %v", err)
-			}
-			if n := starts.Load(); n != 0 {
-				t.Fatalf("a create started %d helpers", n)
-			}
-			_, memPath, statePath, rootfsPath, overlayPath, _ := f.driver.sandboxSnapshotPaths(id)
-			content, _ := sparseContent(vmMemorySize, vmMemoryRuns)
+		for _, jailer := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, jailer %v", mode.name, jailer), func(t *testing.T) {
+				testSnapshotIOStopStart(t, mode, jailer)
+			})
+		}
+	}
+}
 
-			if err := f.driver.Stop(ctx, id); err != nil {
-				t.Fatalf("Stop: %v", err)
-			}
-			if fileDigest(t, memPath) != sha256.Sum256(content) {
-				t.Fatal("the stopped memory file's bytes differ from the VM's")
-			}
-			for _, p := range []string{rootfsPath, overlayPath} {
-				if _, err := os.Stat(p); err != nil {
-					t.Fatalf("stopped disk: %v", err)
-				}
-			}
-			m, err := f.driver.readSandboxSnapshotManifest(id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if want := plainChecksum(t, memPath, statePath); m.SnapshotChecksum != want {
-				t.Fatalf("manifest checksum %s, want a plain read's %s", m.SnapshotChecksum, want)
-			}
-			if n := starts.Load(); n != perStop {
-				t.Fatalf("a stop started %d helpers, want %d", n, perStop)
-			}
-			if _, err := f.driver.StartWithIdentity(ctx, id, id, "tok"); err != nil {
-				t.Fatalf("Start: %v", err)
-			}
-			if n := starts.Load(); n != perStop+perStart {
-				t.Fatalf("a start started %d helpers, want %d", n-perStop, perStart)
-			}
+func testSnapshotIOStopStart(t *testing.T, mode snapshotIOMode, jailer bool) {
+	f := newDriverFixture(t)
+	f.driver.cfg.UseJailer = jailer
+	f.driver.cfg.SnapshotVerifyOnLoad = true
+	starts, perStop, perStart, _ := mode.set(t, f.driver)
+	client := &sparseSnapshotClient{fakeClient: f.client}
+	f.driver.SetClientFactory(func(string) VMMClient { return client })
+	ctx := context.Background()
+	const id = "sb-snapio"
+	if _, err := f.driver.Create(ctx, models.CreateSandboxRequest{
+		Image: "alpine:3.20", CPU: 1, MemoryMB: 128, DiskGB: 1, OverlaySizeGB: 1,
+	}, id, "tok", nil); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if n := starts.Load(); n != 0 {
+		t.Fatalf("a create started %d helpers", n)
+	}
+	_, memPath, statePath, rootfsPath, overlayPath, _ := f.driver.sandboxSnapshotPaths(id)
+	content, _ := sparseContent(vmMemorySize, vmMemoryRuns)
+	// The files sandboxd itself copies, in order, and the jails it makes.
+	var copied []string
+	openDst := copyFileOpenDst
+	t.Cleanup(func() { copyFileOpenDst = openDst })
+	copyFileOpenDst = func(path string, perm os.FileMode) (copyFileDest, error) {
+		copied = append(copied, filepath.Base(path))
+		return openDst(path, perm)
+	}
+	jails := 0
+	spawn := f.driver.spawn
+	f.driver.spawn = func(cfg Config, id string) (VMMHandle, error) {
+		jails++
+		return spawn(cfg, id)
+	}
+	inOrder := func(op string, want ...string) {
+		t.Helper()
+		if mode.off && !slices.Equal(copied, want) {
+			t.Fatalf("off: a %s copied %q, want %q: the order from before the setting", op, copied, want)
+		}
+		// A copy sandboxd makes itself lands in its own cgroup's page cache.
+		if mode.inHelper && len(copied) != 0 {
+			t.Fatalf("on: sandboxd copied %q itself in a %s, want every copy in the helper", copied, op)
+		}
+		copied = nil
+	}
 
-			if err := f.driver.Stop(ctx, id); err != nil {
-				t.Fatalf("second Stop: %v", err)
-			}
-			mem, err := os.OpenFile(memPath, os.O_WRONLY, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = mem.WriteAt([]byte{1}, vmMemorySize-1)
-			if cerr := mem.Close(); err == nil {
-				err = cerr
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := f.driver.StartWithIdentity(ctx, id, id, "tok"); !errors.Is(err, models.ErrSnapshotCorrupt) {
-				t.Fatalf("Start of a changed memory file: err = %v, want ErrSnapshotCorrupt", err)
-			}
-		})
+	if err := f.driver.Stop(ctx, id); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if jailer {
+		inOrder("stop", sandboxSnapshotMemoryFileName, sandboxSnapshotStateFileName, sandboxSnapshotRootfsFileName, sandboxSnapshotOverlayFileName)
+	} else {
+		inOrder("stop", sandboxSnapshotRootfsFileName, sandboxSnapshotOverlayFileName)
+	}
+	if fileDigest(t, memPath) != sha256.Sum256(content) {
+		t.Fatal("the stopped memory file's bytes differ from the VM's")
+	}
+	for _, p := range []string{rootfsPath, overlayPath} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("stopped disk: %v", err)
+		}
+	}
+	m, err := f.driver.readSandboxSnapshotManifest(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := plainChecksum(t, memPath, statePath); m.SnapshotChecksum != want {
+		t.Fatalf("manifest checksum %s, want a plain read's %s", m.SnapshotChecksum, want)
+	}
+	if !m.HasOverlay {
+		t.Fatal("the manifest does not say the stop kept an overlay")
+	}
+	if n := starts.Load(); n != perStop {
+		t.Fatalf("a stop started %d helpers, want %d", n, perStop)
+	}
+	if _, err := f.driver.StartWithIdentity(ctx, id, id, "tok"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	inOrder("start", rootfsFileName, overlayFileName)
+	if n := starts.Load(); n != perStop+perStart {
+		t.Fatalf("a start started %d helpers, want %d", n-perStop, perStart)
+	}
+	for _, p := range []string{rootfsFileName, overlayFileName} {
+		if _, err := os.Stat(filepath.Join(stageDirOf(f.vmm), p)); err != nil {
+			t.Fatalf("started disk: %v", err)
+		}
+	}
+
+	if err := f.driver.Stop(ctx, id); err != nil {
+		t.Fatalf("second Stop: %v", err)
+	}
+	mem, err := os.OpenFile(memPath, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = mem.WriteAt([]byte{1}, vmMemorySize-1)
+	if cerr := mem.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	jails, f.vmm.cleaned = 0, false
+	if _, err := f.driver.StartWithIdentity(ctx, id, id, "tok"); !errors.Is(err, models.ErrSnapshotCorrupt) {
+		t.Fatalf("Start of a changed memory file: err = %v, want ErrSnapshotCorrupt", err)
+	}
+	// On, the helper verifies with the disk copies, after the jail is made
+	// (restoreFiles), and the start's cleanup removes it.
+	wantJails := 1
+	if mode.off {
+		wantJails = 0
+	}
+	if jails != wantJails || f.vmm.cleaned != (wantJails == 1) {
+		t.Fatalf("a start of a corrupt snapshot made %d jails (cleaned up: %v), want %d", jails, f.vmm.cleaned, wantJails)
 	}
 }
 
@@ -477,66 +544,289 @@ func TestSnapshotIOTemplateBuild(t *testing.T) {
 	}
 }
 
+// noMemoryClient's VMM writes its snapshot's state but no memory file.
+type noMemoryClient struct{ *sparseSnapshotClient }
+
+func (c noMemoryClient) CreateSnapshot(ctx context.Context, req firecracker.SnapshotCreate) error {
+	if err := c.sparseSnapshotClient.CreateSnapshot(ctx, req); err != nil {
+		return err
+	}
+	path := req.MemFilePath
+	if !filepath.IsAbs(path) && c.snapshotBase != "" {
+		path = filepath.Join(c.snapshotBase, path)
+	}
+	return os.Remove(path)
+}
+
+const snapshotIOSandboxID = "sb-snapio"
+
+// snapshotIOSandbox is a created KVM sandbox, under the jailer unless
+// noJailer, with its snapshot file work in process (on false) or in the
+// helper.
+func snapshotIOSandbox(t *testing.T, on, noMemory, noJailer bool) *driverFixture {
+	t.Helper()
+	f := newDriverFixture(t)
+	f.driver.cfg.UseJailer = !noJailer
+	f.driver.cfg.SnapshotVerifyOnLoad = true
+	if on {
+		testHelper(t, "1")
+		f.driver.snapIO = &snapshotIO{cgroup: &fakeIOCgroup{}}
+	}
+	var client VMMClient = &sparseSnapshotClient{fakeClient: f.client}
+	if noMemory {
+		client = noMemoryClient{client.(*sparseSnapshotClient)}
+	}
+	f.driver.SetClientFactory(func(string) VMMClient { return client })
+	if _, err := f.driver.Create(context.Background(), models.CreateSandboxRequest{
+		Image: "alpine:3.20", CPU: 1, MemoryMB: 128, DiskGB: 1, OverlaySizeGB: 1,
+	}, snapshotIOSandboxID, "tok", nil); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	return f
+}
+
+// Damage to a sandbox's files: path names the file in f.
+type snapshotIODamage func(t *testing.T, path string)
+
+func removeFile(t *testing.T, path string) {
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fileToDir puts a folder where the file was: a stat finds it, a copy
+// cannot read it.
+func fileToDir(t *testing.T, path string) {
+	removeFile(t, path)
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// selfLink puts a link to itself where the file was: a stat cannot get
+// past it, and the error is not a missing file.
+func selfLink(t *testing.T, path string) {
+	removeFile(t, path)
+	if err := os.Symlink(path, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func flipFirstByte(t *testing.T, path string) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	b := make([]byte, 1)
+	if _, err := f.ReadAt(b, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte{b[0] ^ 0xff}, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Through the helper, a stop's and a start's errors read as in process:
-// the same words, the same file named, corruption still ErrSnapshotCorrupt.
+// the same damage gives the same words and names the same file, a missing
+// file is still fs.ErrNotExist and a changed one ErrSnapshotCorrupt.
 func TestSnapshotIOErrorsReadAsInProcess(t *testing.T) {
-	dir := t.TempDir()
-	mem, state := filepath.Join(dir, "snapshot.memory"), filepath.Join(dir, "snapshot.state")
-	for path, body := range map[string]string{mem: "memory", state: "state"} {
-		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-			t.Fatal(err)
+	runDisk := func(name string) func(*driverFixture) string {
+		return func(f *driverFixture) string { return filepath.Join(f.vmm.runDir, name) }
+	}
+	stopped := func(pick func(dir, mem, state, rootfs, overlay string) string) func(*driverFixture) string {
+		return func(f *driverFixture) string {
+			dir, mem, state, rootfs, overlay, _ := f.driver.sandboxSnapshotPaths(snapshotIOSandboxID)
+			return pick(dir, mem, state, rootfs, overlay)
 		}
 	}
-	missing := filepath.Join(dir, "missing")
-	good := plainChecksum(t, mem, state)
-	otherState := plainChecksum(t, mem, mem)
+	mem := stopped(func(_, mem, _, _, _ string) string { return mem })
+	state := stopped(func(_, _, state, _, _ string) string { return state })
+	rootfs := stopped(func(_, _, _, rootfs, _ string) string { return rootfs })
+	overlay := stopped(func(_, _, _, _, overlay string) string { return overlay })
+	// hurt is damage done to one file.
+	hurt := func(file func(*driverFixture) string, how snapshotIODamage) func(*testing.T, *driverFixture) {
+		return func(t *testing.T, f *driverFixture) { how(t, file(f)) }
+	}
+	type damage = func(*testing.T, *driverFixture)
 	for _, tc := range []struct {
-		name, mode string
-		run        func(d *Driver) error
-		want       string
-		corrupt    bool
+		name     string
+		noMemory bool // the VMM writes no memory file
+		noJailer bool // the VMM writes its snapshot in place
+		// damage is done before the stop, or, with start, after it, and
+		// the sandbox started.
+		damage            []damage
+		start             bool
+		want              string
+		notExist, corrupt bool
 	}{
-		{name: "copy out: memory missing", mode: "1", run: func(d *Driver) error {
-			_, _, err := d.copySnapshotOut(missing, filepath.Join(dir, "m"), state, filepath.Join(dir, "s"))
-			return err
-		}, want: "copy snapshot memory out of jailer chroot: stat " + missing},
-		{name: "copy out: state missing", mode: "1", run: func(d *Driver) error {
-			_, _, err := d.copySnapshotOut(mem, filepath.Join(dir, "m"), missing, filepath.Join(dir, "s"))
-			return err
-		}, want: "copy snapshot state out of jailer chroot: stat " + missing},
-		{name: "copy out: the helper dies", mode: "die", run: func(d *Driver) error {
-			_, _, err := d.copySnapshotOut(mem, filepath.Join(dir, "m"), state, filepath.Join(dir, "s"))
-			return err
-		}, want: "copy snapshot memory and state out of jailer chroot: snapshot I/O helper: helper boom"},
-		{name: "verify: good", mode: "1", run: func(d *Driver) error { return d.verifySnapshotFiles(mem, state, good) }},
-		{name: "verify: memory missing", mode: "1", run: func(d *Driver) error { return d.verifySnapshotFiles(missing, state, good) },
-			want: "hash memory: open " + missing},
-		{name: "verify: state missing", mode: "1", run: func(d *Driver) error { return d.verifySnapshotFiles(mem, missing, good) },
-			want: "hash state: open " + missing},
-		{name: "verify: state changed", mode: "1", run: func(d *Driver) error { return d.verifySnapshotFiles(mem, state, otherState) },
-			want: "state file " + state, corrupt: true},
-		{name: "verify: the helper dies", mode: "die", run: func(d *Driver) error { return d.verifySnapshotFiles(mem, state, good) },
-			want: "hash memory: snapshot I/O helper: helper boom"},
-		{name: "copy a disk: missing", mode: "1", run: func(d *Driver) error { return d.copySnapshotFile(missing, filepath.Join(dir, "d")) },
-			want: "stat " + missing},
+		{name: "stop: the VMM wrote no memory", noMemory: true,
+			want: "firecracker runtime: stop sb-snapio: copy snapshot memory out of jailer chroot: stat ", notExist: true},
+		{name: "stop: no rootfs", damage: []damage{hurt(runDisk(rootfsFileName), removeFile)},
+			want: "firecracker runtime: stop sb-snapio: copy rootfs: stat ", notExist: true},
+		{name: "stop: the overlay cannot be read", damage: []damage{hurt(runDisk(overlayFileName), fileToDir)},
+			want: "firecracker runtime: stop sb-snapio: copy overlay: "},
+		{name: "stop: the overlay cannot be looked at", damage: []damage{hurt(runDisk(overlayFileName), selfLink)},
+			want: "firecracker runtime: stop sb-snapio: stat overlay: stat "},
+		// The overlay's error comes after the rest, as in process.
+		{name: "stop: no rootfs, and the overlay cannot be looked at",
+			damage: []damage{hurt(runDisk(rootfsFileName), removeFile), hurt(runDisk(overlayFileName), selfLink)},
+			want:   "firecracker runtime: stop sb-snapio: copy rootfs: stat ", notExist: true},
+		// Without the jailer the disks are the batch's only work: writeStopDir
+		// runs it.
+		{name: "stop without the jailer: no rootfs", noJailer: true, damage: []damage{hurt(runDisk(rootfsFileName), removeFile)},
+			want: "firecracker runtime: stop sb-snapio: copy rootfs: stat ", notExist: true},
+		{name: "start: no memory", damage: []damage{hurt(mem, removeFile)}, start: true,
+			want: "firecracker runtime: start sb-snapio: snapshot integrity: hash memory: open ", notExist: true},
+		{name: "start: no state", damage: []damage{hurt(state, removeFile)}, start: true,
+			want: "firecracker runtime: start sb-snapio: snapshot integrity: hash state: open ", notExist: true},
+		{name: "start: the memory changed", damage: []damage{hurt(mem, flipFirstByte)}, start: true,
+			want: "firecracker runtime: start sb-snapio: snapshot integrity: memory file ", corrupt: true},
+		{name: "start: the state changed", damage: []damage{hurt(state, flipFirstByte)}, start: true,
+			want: "firecracker runtime: start sb-snapio: snapshot integrity: state file ", corrupt: true},
+		{name: "start: the rootfs cannot be read", damage: []damage{hurt(rootfs, fileToDir)}, start: true,
+			want: "firecracker runtime: start sb-snapio: stage rootfs from "},
+		{name: "start: the overlay cannot be read", damage: []damage{hurt(overlay, fileToDir)}, start: true,
+			want: "firecracker runtime: start sb-snapio: stage overlay from "},
+		// In process the verify runs first; the helper copies before the
+		// comparison, but the integrity error still wins.
+		{name: "start: the state changed and the rootfs cannot be read", damage: []damage{hurt(state, flipFirstByte), hurt(rootfs, fileToDir)}, start: true,
+			want: "firecracker runtime: start sb-snapio: snapshot integrity: state file ", corrupt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got [2]string
+			for i, on := range []bool{false, true} {
+				f := snapshotIOSandbox(t, on, tc.noMemory, tc.noJailer)
+				ctx := context.Background()
+				var err error
+				if tc.start {
+					if err := f.driver.Stop(ctx, snapshotIOSandboxID); err != nil {
+						t.Fatalf("Stop: %v", err)
+					}
+				}
+				for _, d := range tc.damage {
+					d(t, f)
+				}
+				if tc.start {
+					_, err = f.driver.StartWithIdentity(ctx, snapshotIOSandboxID, snapshotIOSandboxID, "tok")
+				} else {
+					err = f.driver.Stop(ctx, snapshotIOSandboxID)
+				}
+				if err == nil {
+					t.Fatalf("helper %v: no error", on)
+				}
+				if errors.Is(err, fs.ErrNotExist) != tc.notExist || errors.Is(err, models.ErrSnapshotCorrupt) != tc.corrupt {
+					t.Errorf("helper %v: not exist %v, corrupt %v; want %v, %v (%v)", on,
+						errors.Is(err, fs.ErrNotExist), errors.Is(err, models.ErrSnapshotCorrupt), tc.notExist, tc.corrupt, err)
+				}
+				got[i] = strings.ReplaceAll(err.Error(), f.runDir, "<run>")
+			}
+			if got[0] != got[1] {
+				t.Fatalf("errors differ:\n in process: %s\n helper:     %s", got[0], got[1])
+			}
+			if !strings.HasPrefix(got[0], tc.want) {
+				t.Fatalf("err = %q, want it to start %q", got[0], tc.want)
+			}
+		})
+	}
+
+	// The helper's own failure fails the operation, named as such.
+	t.Run("the helper dies", func(t *testing.T) {
+		ctx := context.Background()
+		f := snapshotIOSandbox(t, true, false, false)
+		testHelper(t, "die")
+		err := f.driver.Stop(ctx, snapshotIOSandboxID)
+		if want := "firecracker runtime: stop sb-snapio: snapshot I/O helper: helper boom (exit status 3)"; err == nil || err.Error() != want {
+			t.Fatalf("Stop: err = %v, want %q", err, want)
+		}
+		testHelper(t, "1")
+		if err := f.driver.Stop(ctx, snapshotIOSandboxID); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		testHelper(t, "die")
+		_, err = f.driver.StartWithIdentity(ctx, snapshotIOSandboxID, snapshotIOSandboxID, "tok")
+		if want := "firecracker runtime: start sb-snapio: snapshot I/O helper: helper boom (exit status 3)"; err == nil || err.Error() != want {
+			t.Fatalf("Start: err = %v, want %q", err, want)
+		}
+	})
+}
+
+// A batch names an op's error as its caller does in process, leaves an
+// unnamed op's bare, runs in process when the helper cannot start, and
+// gives the helper's own error as it is.
+func TestRunFileBatch(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	if err := os.WriteFile(src, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "missing")
+	cannotStart := func(*exec.Cmd) error { return errors.New("clone3: operation not permitted") }
+	for _, tc := range []struct {
+		name     string
+		mode     string                // the helper's (testHelper)
+		start    func(*exec.Cmd) error // replaces its start, when set
+		names    []string
+		ops      []fileOp
+		sums     int
+		index    int    // opIndex of the error; -1 none or the helper's
+		want     string // the error's start; "" no error
+		notExist bool
+	}{
+		{name: "every op runs", mode: "1", names: []string{"hash a", "copy b"},
+			ops:  []fileOp{{Op: opHash, Src: src}, {Op: opCopy, Src: src, Dst: filepath.Join(dir, "b")}},
+			sums: 2, index: -1},
+		{name: "a named op fails", mode: "1", names: []string{"hash a", "copy b"},
+			ops:  []fileOp{{Op: opHash, Src: src}, {Op: opCopy, Src: missing, Dst: filepath.Join(dir, "x")}},
+			sums: 1, index: 1, want: "copy b: stat " + missing, notExist: true},
+		{name: "an unnamed op fails", mode: "1", names: []string{""},
+			ops:   []fileOp{{Op: opHash, Src: missing}},
+			index: 0, want: "open " + missing, notExist: true},
+		{name: "in process, when the helper cannot start", mode: "1", start: cannotStart, names: []string{"hash a", "copy b"},
+			ops:  []fileOp{{Op: opHash, Src: src}, {Op: opCopy, Src: missing, Dst: filepath.Join(dir, "x")}},
+			sums: 1, index: 1, want: "copy b: stat " + missing, notExist: true},
+		{name: "the helper dies", mode: "die", names: []string{"hash a"},
+			ops:   []fileOp{{Op: opHash, Src: src}},
+			index: -1, want: "snapshot I/O helper: helper boom (exit status 3)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testHelper(t, tc.mode)
+			if tc.start != nil {
+				snapshotIOStart = tc.start
+			}
 			d := &Driver{snapIO: &snapshotIO{cgroup: &fakeIOCgroup{}}}
-			err := tc.run(d)
+			b := d.newFileBatch()
+			for i, op := range tc.ops {
+				if got := b.add(tc.names[i], op); got != i {
+					t.Fatalf("add gave index %d, want %d", got, i)
+				}
+			}
+			sums, err := d.runFileBatch(b)
+			if !b.ran {
+				t.Error("the batch is not marked as run")
+			}
+			if len(sums) != tc.sums {
+				t.Errorf("%d sums, want %d", len(sums), tc.sums)
+			}
+			if got := opIndex(err); got != tc.index {
+				t.Errorf("op index %d, want %d (%v)", got, tc.index, err)
+			}
+			if errors.Is(err, fs.ErrNotExist) != tc.notExist {
+				t.Errorf("not exist %v, want %v (%v)", !tc.notExist, tc.notExist, err)
+			}
 			if tc.want == "" {
 				if err != nil {
 					t.Fatal(err)
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("err = %v, want %q", err, tc.want)
-			}
-			if errors.Is(err, models.ErrSnapshotCorrupt) != tc.corrupt {
-				t.Fatalf("corrupt = %v, want %v", !tc.corrupt, tc.corrupt)
+			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want it to start %q", err, tc.want)
 			}
 		})
+	}
+	if b := (&Driver{}).newFileBatch(); b != nil {
+		t.Fatalf("a batch with the setting off: %+v", b)
 	}
 }
 

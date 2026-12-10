@@ -1357,8 +1357,12 @@ type Config struct {
 	// build's file copies and hashes in a helper process started in a
 	// cgroup of its own (aerolvm-snapshot-io, beside the VMs' cgroup)
 	// instead of in sandboxd, so their page cache and hashing CPU are not
-	// charged to sandboxd's cgroup. Off by default. Privilege mode split,
-	// cgroup v1 and kernels before 5.7 keep the work in sandboxd.
+	// charged to sandboxd's cgroup. Each of those operations then waits
+	// for one helper to start (about 50 ms), which is why it is off by
+	// default. On, the free-memory probe of a Kubernetes worker counts the
+	// sandboxes' cgroup's inactive page cache as free (the helper's page
+	// cache lands there). Privilege mode split, cgroup v1 and kernels
+	// before 5.7 keep the work in sandboxd.
 	// SB_FIRECRACKER_SNAPSHOT_IO_CGROUP.
 	FirecrackerSnapshotIOCgroup bool
 	// FirecrackerSnapshotIOMemoryHighMB is that cgroup's memory.high in
