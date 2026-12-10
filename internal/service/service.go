@@ -4366,6 +4366,11 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	}
 	// Read before anything below changes the row in memory.
 	failStatus := s.failedStartStatus(sandbox)
+	// A start of a sandbox whose row says started did not begin its run:
+	// the start API takes any status (a retry, the second of two
+	// concurrent calls), and every runtime answers a start of a running
+	// sandbox with that run (undoNewRun).
+	wasStarted := sandbox.Status == models.SandboxStatusStarted
 	// A row a move release fenced, which this process never saw (it
 	// restarted since): refused like any fenced sandbox until the fence in
 	// the row lapses (R11), and after that started only once the leader
@@ -4539,6 +4544,9 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// event of an earlier run, queued behind this start, is told apart from
 	// now on (run_starts.go).
 	s.noteRunStart(id, state.StartedAt)
+	// The row's wake arming, which a failed start leaves as it was: its
+	// rollback puts back the routes it says (undoStart).
+	wakeArmed := sandbox.WakeArmed
 	sandbox.ContainerID = state.ContainerID
 	sandbox.ContainerIP = state.ContainerIP
 	sandbox.Status = state.Status
@@ -4562,16 +4570,90 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	if cause != startForRestart {
 		sandbox.LastActiveAt = time.Now().UTC()
 	}
+	// undoStart is the one rollback of a start that fails once its runtime
+	// has started the sandbox (CLAUDE.md non-negotiable 4). Every failure
+	// below goes through it, so none can leave a run it began going behind
+	// a row that does not say started, holding its admission and its
+	// mounts: the route writes and the run-state write used to just return,
+	// and a Caddy admin error was enough. It undoes what a stop undoes
+	// (stopSandboxLocked): the run, a confidential boot's gate, the egress
+	// the start put on the new address (egressIn), the routes it published
+	// (routesIn), the mounts and the admission. The row then records the
+	// failure (rolledBackStatus), unless markFailed is false: a pod whose
+	// address the gateway did not take, and a runtime that cannot carry the
+	// stored policy, stay as they were, and a retry can start them.
+	//
+	// The stop is recorded as expected, as a stop's is, in the mode whose
+	// routes this puts back: its exit event then keeps the row's reason and
+	// the error written here, rather than naming a crash (which overwrites
+	// the error with the exit code and schedules a restart) or a program
+	// exit. A stop that fails leaves the run maybe going: as after a failed
+	// stop, its egress, mounts, admission and routes are kept (clearing its
+	// rules would leave it running unfiltered), a pod's address is attached
+	// again, and the row only records the failure. Reconcile, which finds
+	// the run, takes it back as started.
+	//
+	// The stop and the steps after it each have their own context, bounded
+	// as a create's rollback is: the caller's may be what ended (a wake's
+	// budget, a client gone), and a cancelled one fails the stop and leaves
+	// the run going; a slow stop (a VM writing a large snapshot) must not
+	// eat the budget of the route deletes and the row write. Failure paths
+	// only: a start that succeeds never calls it.
+	var egressIn, routesIn bool
+	undoStart := func(startErr error, markFailed bool) {
+		stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), createRollbackTimeout)
+		defer cancelStop()
+		if podGate != nil {
+			// A pod's address goes back to the cluster with it: the
+			// gateway lets it go first, without asking the stored policy,
+			// since an attach may be part done.
+			stopCtx = s.gatewayReleaserCtx(stopCtx, sandbox, true)
+		}
+		mode := stopModeManual
+		if wakeArmed {
+			mode = stopModeLifecycle
+		}
+		s.recordExpectedStopReason(id, mode, answered)
+		stopErr := rt.Stop(stopCtx, s.runtimeRef(sandbox))
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), createRollbackTimeout)
+		defer cancel()
+		if stopErr != nil {
+			s.consumeExpectedStop(id)
+			s.logger.Warn("start: the runtime did not stop after a failed start; its run is kept as it is", "sandbox_id", id, "start_error", startErr, "error", stopErr)
+			if isPodSandbox(sandbox) {
+				s.reattachPod(cctx, sandbox)
+			}
+		} else {
+			kmsGate.undo()
+			if egressIn {
+				s.leaveStartedAddress(cctx, rt, sandbox)
+			}
+			_ = s.mounts.UnmountAll(id)
+			releaseAdmission()
+			if routesIn {
+				// As a stop leaves them, so no public route dials a
+				// stopped sandbox: the port routes in the shape the row's
+				// wake arming says (wake routes for an armed serverless
+				// sandbox, which the start's routes replaced), the root
+				// and custom-domain routes gone. The row keeps its
+				// wake_armed: the start never wrote it.
+				s.tearDownPortRoutesForStop(cctx, sandbox, wakeArmed && s.shouldArmWake(sandbox, stopModeLifecycle))
+				if err := s.deleteSandboxPublicRoutes(cctx, sandbox); err != nil {
+					s.logger.Warn("start: public route not removed after a failed start", "sandbox_id", id, "error", err)
+				}
+			}
+		}
+		if markFailed {
+			_ = s.store.UpdateStatus(cctx, id, s.rolledBackStatus(sandbox, failStatus, cause), startErr.Error())
+		}
+		s.invalidateWarm(id)
+	}
 	// A failover.policy=recreate VM that did not reach its own group, on a
 	// node that writes the lease file, cannot be frozen alone if this node
 	// loses its lease (review V4): it does not run here. Rolled back as a
 	// failed egress restore is. One small /proc read, for such VMs only.
 	if err := s.recreateFenceReady(sandbox); err != nil {
-		_ = rt.Stop(ctx, s.runtimeRef(sandbox))
-		kmsGate.undo()
-		_ = s.mounts.UnmountAll(id)
-		releaseAdmission()
-		_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
+		undoStart(err, true)
 		return nil, err
 	}
 	// Put the stored egress policy back before the start reports success or
@@ -4587,9 +4669,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		// address leaves it to here, and a failure stops the pod again.
 		if !podGate.ran {
 			if err := s.enforcePodEgressOnStart(ctx, sandbox); err != nil {
-				_ = rt.Stop(s.gatewayReleaserCtx(ctx, sandbox, true), s.runtimeRef(sandbox))
-				_ = s.mounts.UnmountAll(id)
-				releaseAdmission()
+				undoStart(err, false)
 				return nil, err
 			}
 		}
@@ -4600,25 +4680,40 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		adoptStoredPolicy(sandbox, &kmsGate.sb)
 		clearGen = kmsGateGen
 	} else if cr, ok := runtime.AsContainerRuntime(rt); ok {
+		// From here the start's rules may be on the new address, a part
+		// of them if the apply fails half way.
+		egressIn = true
 		if err := s.enforceEgressOnStart(ctx, cr, sandbox); err != nil {
-			_ = rt.Stop(ctx, s.runtimeRef(sandbox))
-			_ = s.mounts.UnmountAll(id)
-			releaseAdmission()
-			_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
+			undoStart(err, true)
 			return nil, err
 		}
 	} else if err := egressUnsupportedOnStart(sandbox); err != nil {
-		_ = rt.Stop(ctx, s.runtimeRef(sandbox))
-		_ = s.mounts.UnmountAll(id)
-		releaseAdmission()
+		undoStart(err, false)
 		return nil, err
 	}
 
+	// From here a failure is undone only for a run this start began. A
+	// sandbox whose row said started was running before the call: its run,
+	// routes and row stay as they were and the error is returned, as
+	// before. Stopping it would take a healthy sandbox down over one Caddy
+	// error, and a Firecracker one would then lose its disk to reconcile.
+	// The fence and egress steps above fail closed instead: they stop the
+	// run whatever the row said, as they always have.
+	undoNewRun := func(err error) {
+		if !wasStarted {
+			undoStart(err, true)
+		}
+	}
+	// A private sandbox's sync only deletes routes: nothing it does dials
+	// the sandbox, so a rollback has none to take back.
+	routesIn = sandboxAllowsPublicTraffic(sandbox)
 	if err := s.syncSandboxPublicRoute(ctx, sandbox); err != nil {
+		undoNewRun(err)
 		return nil, err
 	}
 	for _, port := range sandbox.ExposedPorts {
 		if err := s.syncExposedPortRoute(ctx, sandbox, port); err != nil {
+			undoNewRun(err)
 			return nil, err
 		}
 	}
@@ -4631,6 +4726,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		run.LastActiveAt = &sandbox.LastActiveAt
 	}
 	if err := s.store.WriteRunState(ctx, id, run); err != nil {
+		undoNewRun(err)
 		return nil, err
 	}
 	// A start by a call answers a crash too: a restart still waiting for
@@ -4654,6 +4750,11 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// read; a change that starts after it reads started and applies itself.
 	refreshed, err := s.getAfterPolicyChange(ctx, id)
 	if err != nil {
+		// No undoStart: the start is committed. The row says started, as
+		// the runtime does, and a stop now would need one more row write
+		// to say so; refused by the store that just refused this read, it
+		// would leave a started row over a stopped run, which reconcile
+		// reaps, disk and all, for a Firecracker sandbox (start_failure.go).
 		return nil, err
 	}
 	// A policy change that came after this start put its policy in, and
