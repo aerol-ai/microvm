@@ -346,11 +346,17 @@ jobs:
       - name: Mark the restored Go cache
         run: scripts/go-cache-trim.sh start "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
 
+      - name: TEMP measure the restored Go cache
+        run: bash scripts/ccache-measure.sh restored ~/.cache/go-build ~/go/pkg/mod
+
+      # The cache version hashes the paths: the same two as go-race's.
       - name: TEMP probe whether a lookup refreshes last access
         if: matrix.group == 'cluster-service'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: /tmp/ccache-probe
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
           lookup-only: true
           key: go-race-rest-Linux-X64-ac87996f06ce36ec07ae2ed182b304087d8c36cd494f566bc7af16ae60ca3417-8eb422e581757d86db47f5c89177159e0ef18e5b
 
@@ -466,7 +472,7 @@ jobs:
       - name: TEMP measure the Go cache after the trim, and rebuild with it
         if: ${{ !cancelled() }}
         env:
-          MEASURE_RERUN: ${{ matrix.group == 'rest' && 'go test -count=1 -cover -exec /bin/true $(go list ./cmd/... ./internal/... ./pkg/... ./images/... ./integration-tests/suite/harness/ | grep -v -e "/internal/cluster$" -e "/internal/service$") && go test -count=1 -exec /bin/true ./setup/...' || 'go test -count=1 -cover -exec /bin/true ./internal/cluster ./internal/service' }}
+          MEASURE_RERUN: ${{ matrix.group == 'rest' && 'go test -x -count=1 -cover -exec /bin/true $(go list ./cmd/... ./internal/... ./pkg/... ./images/... ./integration-tests/suite/harness/ | grep -v -e "/internal/cluster$" -e "/internal/service$") && go test -x -count=1 -exec /bin/true ./setup/...' || 'go test -x -count=1 -cover -exec /bin/true ./internal/cluster ./internal/service' }}
         run: bash scripts/ccache-measure.sh after ~/.cache/go-build ~/go/pkg/mod
 
       - name: Save Go build cache
@@ -531,6 +537,9 @@ jobs:
       - name: Mark the restored Go cache
         run: scripts/go-cache-trim.sh start "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
 
+      - name: TEMP measure the restored Go cache
+        run: bash scripts/ccache-measure.sh restored ~/.cache/go-build ~/go/pkg/mod
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -561,7 +570,7 @@ jobs:
       - name: TEMP measure the Go cache after the trim, and rebuild with it
         if: ${{ !cancelled() }}
         env:
-          MEASURE_RERUN: ${{ matrix.group == 'rest' && 'go test -count=1 -race -exec /bin/true $(go list ./cmd/... ./internal/... ./pkg/... ./integration-tests/suite/harness/ | grep -v -e "/internal/cluster$" -e "/internal/service$")' || 'go test -count=1 -race -exec /bin/true ./internal/cluster ./internal/service' }}
+          MEASURE_RERUN: ${{ matrix.group == 'rest' && 'go test -x -count=1 -race -exec /bin/true $(go list ./cmd/... ./internal/... ./pkg/... ./integration-tests/suite/harness/ | grep -v -e "/internal/cluster$" -e "/internal/service$")' || 'go test -x -count=1 -race -exec /bin/true ./internal/cluster ./internal/service' }}
         run: bash scripts/ccache-measure.sh after ~/.cache/go-build ~/go/pkg/mod
 
       - name: Save Go build cache
@@ -1339,6 +1348,9 @@ jobs:
       # this run used (scripts/go-cache-trim.sh).
       - name: Mark the restored Go cache
         run: scripts/go-cache-trim.sh start "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod "$RUNNER_TEMP/sandboxd-go-build"
+
+      - name: TEMP measure the restored Go cache
+        run: bash scripts/ccache-measure.sh restored ~/.cache/go-build ~/go/pkg/mod "$RUNNER_TEMP/sandboxd-go-build"
 
       - name: Install Helm and kind
         run: |
