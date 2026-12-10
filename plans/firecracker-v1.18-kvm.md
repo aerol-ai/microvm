@@ -993,6 +993,7 @@ Coverage: every changed Go package stays at or above 85%
 | Moves | cluster and driver tests (A5) | none: a single node can't move; no two-node run is planned |
 | Conversion on its own node during a drain | cluster and service tests (A8) | none, for the same reason; its two halves (an old VM's stop and fresh boot, an old stop's fresh boot and stop) are the fresh boot step 5 checks |
 | Upgrader roles and the replace rule | `internal/nodeupgrade` tests (A6) | step 4 |
+| The by-hand fix for a firecracker/jailer pair a cluster rollback left (A6's Known limits): re-run the `install.sh` of the release the node is on | none: read from `install_firecracker_release`, not run | step 1 |
 | `install.sh`, Ansible and Terraform rules | safety tests (B1, B2) | none: the run upgrades through the upgrader |
 | The 6.18 kernel takes our boot line and IPv6 setting | the `kerneltest` QEMU harness (`guest_ipv6_kernel_test.go`, arm64 hosts) run with the 6.18.65 aarch64 kernel. It proves the 6.18 config, not the x86_64 build. | step 5, x86_64 |
 | v1.18.0's load path: `PATCH /drives` after load, `track_dirty_pages`, `PUT /cpu-config` | none: needs KVM | steps 5-6 |
@@ -1033,7 +1034,15 @@ not gates.
    `make integration-benchmark-fc-single FLAGS=--bench-only
    FC_SINGLE_BENCH_SAMPLES=50`. On a box that is already up, `--bench-only`
    runs only the benchmark (UC-94, Firecracker only) and provisions
-   nothing. This is the baseline. Then create one sandbox of each create
+   nothing. This is the baseline.
+   Then the by-hand fix in A6's Known limits, which comes from reading
+   the code and has not been run: put the v1.18.0 firecracker and jailer
+   (staged through S3, as in step 4) over the installed ones, as a cluster
+   rollback that lacked the pair leaves a node, and run this release's own
+   `install.sh` asset (not the newest one) again with
+   `--version <this release> --with-firecracker`. Check that both report
+   v1.15.1 again, and that the kernel, its config and `sudo sandboxd
+   version` are unchanged. Then create one sandbox of each create
    shape (§4.2), the warm-pool one included. In each, write a file and
    start a long-running process. Stop half and pause half. In a template
    sandbox with a writable root, write a file right before its stop, and

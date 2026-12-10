@@ -228,9 +228,12 @@ func stagedSizeEstimate(p Paths, asset string) uint64 {
 // rollout's and the first report of a file wins, so the pair is missing
 // there only when no node of this CPU type reported it. A cluster
 // rollback then leaves the pair on the new files, and no `sandboxd upgrade
-// node` command puts it back: it is reinstalled by hand
-// (TestNoUpgradeCommandPutsBackAPairAClusterRollbackLeft). Every Release A
-// release carries the same pair, so this matters only from Release B on
+// node` command puts it back
+// (TestNoUpgradeCommandPutsBackAPairAClusterRollbackLeft). It is
+// reinstalled by hand: the install.sh of the release the node is on,
+// re-run, replaces a pair that is not its pin
+// (install_firecracker_release). Every Release A release carries the same
+// pair, so this matters only from Release B on
 // (plans/firecracker-v1.18-kvm.md §7, B1).
 func InstalledFiles(p Paths, firecracker bool) (map[string]string, error) {
 	out := map[string]string{}

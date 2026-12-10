@@ -329,6 +329,10 @@ func (u *Upgrader) prevSet(req Request) ([]FileState, *State, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// moved names the newest op that kept req.Version's *.prev files but is
+	// skipped because a file it installed has changed since, so the refusal
+	// says why rather than that no op kept them.
+	moved := ""
 	for i := len(states) - 1; i >= 0; i-- {
 		s := states[i]
 		if s.Phase != PhaseDone || (s.Result != ResultUpgraded && s.Result != ResultCompletedAtBoot) {
@@ -341,6 +345,9 @@ func (u *Upgrader) prevSet(req Request) ([]FileState, *State, error) {
 			}
 			if cur, _ := fileSHA256(f.Path); cur != f.SHA256 {
 				installed = false
+				if moved == "" && s.Version != req.Version && (s.FromVersion == "" || s.FromVersion == req.Version) {
+					moved = fmt.Sprintf("op %s kept *.prev files of %s, but %s is no longer the file it installed", s.Op, req.Version, f.Path)
+				}
 				break
 			}
 		}
@@ -371,6 +378,9 @@ func (u *Upgrader) prevSet(req Request) ([]FileState, *State, error) {
 		}
 		u.logf("rolling back op %s: putting back the files it replaced", s.Op)
 		return files, s, nil
+	}
+	if moved != "" {
+		return nil, nil, fmt.Errorf("%s, so they are not put back; give %s's files with --sha256 (and --from)", moved, req.Version)
 	}
 	return nil, nil, fmt.Errorf("no upgrade on this node kept *.prev files of %s; give its files with --sha256 (and --from)", req.Version)
 }

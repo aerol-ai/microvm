@@ -534,8 +534,9 @@ func TestPutLocalCopyNeverFollowsALink(t *testing.T) {
 // the link and its pair, and puts the other files back (the replace
 // rule's no-pin part), when the link still leads to what the upgrade
 // installed. A link to other bytes means the upgrade's files are no longer
-// all in place, so that rollback is refused and changes nothing, as for
-// sandboxd; --sha256 then names the files to put back.
+// all in place, so that rollback is refused, says which file changed, and
+// changes nothing, as for sandboxd; --sha256 then names the files to put
+// back.
 func TestRollbackKeepsALinkMadeAfterTheUpgrade(t *testing.T) {
 	old, next := newFCSet("v1.15.1"), newFCSet("v1.18.0")
 	t.Run("a link to the kernel the upgrade installed", func(t *testing.T) {
@@ -566,7 +567,8 @@ func TestRollbackKeepsALinkMadeAfterTheUpgrade(t *testing.T) {
 		}
 		symlink(t, own, r.paths.Kernel)
 		st, err := r.u.Run(context.Background(), Request{Version: "v0.6.11", Rollback: true})
-		if err == nil || !strings.Contains(err.Error(), "no upgrade on this node kept") || st.Result != ResultFailed {
+		want := r.paths.Kernel + " is no longer the file it installed, so they are not put back"
+		if err == nil || !strings.Contains(err.Error(), want) || st.Result != ResultFailed {
 			t.Fatalf("%+v, %v\n%s", st, err, r.out)
 		}
 		if m := modeOf(t, r.paths.Kernel); m&os.ModeSymlink == 0 {
