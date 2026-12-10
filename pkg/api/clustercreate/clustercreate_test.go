@@ -25,6 +25,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
+	"github.com/aerol-ai/microvm/pkg/api/clusterroute"
 	"github.com/aerol-ai/microvm/pkg/caddy"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
@@ -534,7 +535,7 @@ func TestRouteExistingPlacement(t *testing.T) {
 				status = code
 				message = msg
 				w.WriteHeader(code)
-			})
+			}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 			if handled != tc.wantHandled || local != tc.wantLocal {
 				t.Fatalf("(handled,local) = (%v,%v), want (%v,%v)", handled, local, tc.wantHandled, tc.wantLocal)
@@ -559,8 +560,10 @@ func TestRouteExistingPlacement(t *testing.T) {
 				if w.Code != tc.wantCode {
 					t.Fatalf("status = %d, want %d", w.Code, tc.wantCode)
 				}
-				if tc.wantCode == http.StatusServiceUnavailable && !strings.Contains(message, "URL unknown") {
-					t.Fatalf("message = %q, want URL unknown", message)
+				// The owner with no address yet is named in the log only:
+				// tenants never see node names.
+				if tc.wantCode == http.StatusServiceUnavailable && (message != clusterroute.OwnerAddressUnknownMessage || strings.Contains(message, "node-b")) {
+					t.Fatalf("message = %q, want %q", message, clusterroute.OwnerAddressUnknownMessage)
 				}
 			}
 			if tc.wantCode == 0 && status != 0 {

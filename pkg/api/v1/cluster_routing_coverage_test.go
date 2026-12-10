@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -175,29 +176,48 @@ func TestClusterBuildImageWrapCoverageBranches(t *testing.T) {
 		}
 	})
 
+	// The two peer failures name neither the build node nor its address
+	// (tenants never see node names); the log gets the node. The build
+	// node's own answer is the build's error, so it is passed on.
 	t.Run("peer_network_error", func(t *testing.T) {
+		var logs bytes.Buffer
 		svc := service.New(config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer}, logger, nil, nil, nil, nil, nil, nil, nil)
 		svc.AttachCluster(dockerFanoutCluster("ingress-a", "http://127.0.0.1:1"))
-		h := &handlers{deps: Deps{Service: svc, Logger: logger}}
+		h := &handlers{deps: Deps{Service: svc, Logger: slog.New(slog.NewTextHandler(&logs, nil))}}
 		rr := httptest.NewRecorder()
 		h.clusterBuildImageWrap(rr, httptest.NewRequest(http.MethodPost, "/v1/images/build", strings.NewReader(string(body))))
 		if rr.Code != http.StatusBadGateway {
 			t.Fatalf("status = %d, want 502", rr.Code)
 		}
+		for _, hidden := range []string{"worker-docker", "127.0.0.1"} {
+			if strings.Contains(rr.Body.String(), hidden) {
+				t.Fatalf("answer %q names %q", rr.Body.String(), hidden)
+			}
+		}
+		if !strings.Contains(logs.String(), "node=worker-docker") {
+			t.Fatalf("log %q lacks the build node", logs.String())
+		}
 	})
 
 	t.Run("peer_non_200_status", func(t *testing.T) {
 		remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, "build failed", http.StatusInternalServerError)
+			http.Error(w, "build failed: step 3", http.StatusInternalServerError)
 		}))
 		defer remote.Close()
+		var logs bytes.Buffer
 		svc := service.New(config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer}, logger, nil, nil, nil, nil, nil, nil, nil)
 		svc.AttachCluster(dockerFanoutCluster("ingress-a", remote.URL))
-		h := &handlers{deps: Deps{Service: svc, Logger: logger}}
+		h := &handlers{deps: Deps{Service: svc, Logger: slog.New(slog.NewTextHandler(&logs, nil))}}
 		rr := httptest.NewRecorder()
 		h.clusterBuildImageWrap(rr, httptest.NewRequest(http.MethodPost, "/v1/images/build", strings.NewReader(string(body))))
 		if rr.Code != http.StatusBadGateway {
 			t.Fatalf("status = %d, want 502", rr.Code)
+		}
+		if strings.Contains(rr.Body.String(), "worker-docker") || !strings.Contains(rr.Body.String(), "build failed: step 3") {
+			t.Fatalf("answer %q: want the build's error and no node", rr.Body.String())
+		}
+		if !strings.Contains(logs.String(), "node=worker-docker") {
+			t.Fatalf("log %q lacks the build node", logs.String())
 		}
 	})
 }

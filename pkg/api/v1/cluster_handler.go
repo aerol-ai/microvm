@@ -57,14 +57,14 @@ const (
 // and falls through to the local handler. The X-Cluster-Forwarded header set
 // by ForwardHTTP guards against infinite loops if the placement view is stale.
 func (h *handlers) clusterForwardWrap(local http.Handler) http.Handler {
-	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError}, local)
+	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError, Logger: h.deps.Logger}, local)
 }
 
 // clusterDestroyForwardWrap is clusterForwardWrap for the sandbox DELETE: a
 // sandbox left on a deleted node is deleted by a server instead of
 // forwarded (clusterroute abandoned.go).
 func (h *handlers) clusterDestroyForwardWrap(local http.Handler) http.Handler {
-	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError, Destroy: true}, local)
+	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError, Destroy: true, Logger: h.deps.Logger}, local)
 }
 
 // clusterCreateWrap is the handler for POST /v1/sandboxes. It implements the
@@ -514,6 +514,9 @@ func (h *handlers) clusterListWrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	local = clusterlist.FilterLocalToPage(local, placements, pageToken)
+	warn := func(msg, peer string, peerErr error) {
+		h.deps.Logger.Warn(msg, "peer", peer, "error", peerErr)
+	}
 	result := clusterlist.Merge(r.Context(), peers, clusterlist.Options{
 		OwnerRef:   ownerRef,
 		AuthHeader: r.Header.Get("Authorization"),
@@ -525,14 +528,13 @@ func (h *handlers) clusterListWrap(w http.ResponseWriter, r *http.Request) {
 		Limit:      limit,
 		PageToken:  pageToken,
 		WantIDs:    clusterlist.PlacementWantIDs(placements),
-		Warn: func(msg, peer string, peerErr error) {
-			h.deps.Logger.Warn(msg, "peer", peer, "error", peerErr)
-		},
+		Warn:       warn,
 	})
 	result.Coverage.PlacementViewReady = viewReady
 	if len(missingOwners) > 0 {
 		result.Coverage.Missing = append(result.Coverage.Missing, missingOwners...)
 		result.Coverage.Partial = true
+		clusterlist.WarnMissingOwners(warn, missingOwners)
 	}
 	result.NextPageToken = next
 	clusterlist.WriteCoverageHeaders(w, result.Coverage, result.NextPageToken)
@@ -585,7 +587,8 @@ func (h *handlers) clusterListByName(w http.ResponseWriter, r *http.Request, c c
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "sandbox "+name+" lost its owner node; failover is in progress")
 		return
 	case err != nil:
-		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: resolve sandbox name: "+err.Error())
+		// Fixed words: the error can name a server's internal URL.
+		clusterroute.WriteLookupFailed(w, apihttp.WriteError, h.deps.Logger, clusterroute.SandboxNameLookup, name, err)
 		return
 	}
 	if owner.IsSelf {
@@ -593,8 +596,7 @@ func (h *handlers) clusterListByName(w http.ResponseWriter, r *http.Request, c c
 		return
 	}
 	if owner.APIURL == "" && owner.InternalURL == "" {
-		service.RecordRouteMiss()
-		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: owner "+owner.NodeID+" URL unknown")
+		clusterroute.WriteOwnerAddressUnknown(w, apihttp.WriteError, h.deps.Logger, name, owner.NodeID)
 		return
 	}
 	c.ForwardHTTP(cluster.Endpoint{NodeID: owner.NodeID, InternalURL: owner.InternalURL, APIURL: owner.APIURL}, w, r)

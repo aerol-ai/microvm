@@ -21,6 +21,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/service"
 	storepkg "github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/api/clustercreate"
+	"github.com/aerol-ai/microvm/pkg/api/clusterroute"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -1092,8 +1093,10 @@ func TestClusterForwardWrapReturns503AndBumpsMissCounterOnUnresolvedOwner(t *tes
 	if fake.forwardCalled {
 		t.Fatalf("ForwardHTTP called with no usable URL; the wrapper must short-circuit")
 	}
-	if !strings.Contains(rr.Body.String(), "node-b") {
-		t.Fatalf("body = %q, want owner node ID in message for operator diagnostics", rr.Body.String())
+	// Tenants never see node names: the owner goes to the node log
+	// (clusterroute.WriteOwnerAddressUnknown), not to the answer.
+	if strings.Contains(rr.Body.String(), "node-b") || !strings.Contains(rr.Body.String(), clusterroute.OwnerAddressUnknownMessage) {
+		t.Fatalf("body = %q, want the fixed owner-address words and no node id", rr.Body.String())
 	}
 	if got := readExpvarInt(t, "aerolvm_ingress_route_misses_total") - before; got != 1 {
 		t.Fatalf("route-miss counter delta = %d, want 1", got)

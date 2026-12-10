@@ -12,6 +12,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/service"
+	"github.com/aerol-ai/microvm/pkg/api/clusterroute"
 )
 
 func TestClusterForwardWrapExtraBranches(t *testing.T) {
@@ -153,8 +154,10 @@ func TestClusterForwardWrapExtraBranches(t *testing.T) {
 		req.SetPathValue("id", "123")
 		rr := httptest.NewRecorder()
 		wrapped.ServeHTTP(rr, req)
-		if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), "owner worker-b URL unknown") {
-			t.Fatalf("expected 503 URL unknown, got %d %q", rr.Code, rr.Body.String())
+		// Fixed words, no node: tenants never see node names.
+		if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), clusterroute.OwnerAddressUnknownMessage) ||
+			strings.Contains(rr.Body.String(), "worker-b") {
+			t.Fatalf("expected 503 with the fixed owner-address words, got %d %q", rr.Code, rr.Body.String())
 		}
 	})
 

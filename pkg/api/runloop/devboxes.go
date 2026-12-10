@@ -342,6 +342,11 @@ func (h *handlers) listClusterDevboxes(w http.ResponseWriter, r *http.Request, c
 			// every owner, so page by id here instead.
 			want = nil
 		}
+		warn := func(msg, peer string, peerErr error) {
+			if h.deps.Logger != nil {
+				h.deps.Logger.Warn(msg, "peer", peer, "error", peerErr)
+			}
+		}
 		items, cov := clusterlist.MergeJSON(r.Context(), peers, local, func(v devboxView) string { return v.ID }, clusterlist.Options{
 			OwnerRef:   ownerRef,
 			AuthHeader: r.Header.Get("Authorization"),
@@ -350,15 +355,12 @@ func (h *handlers) listClusterDevboxes(w http.ResponseWriter, r *http.Request, c
 			Transport:  clusterlist.TransportFromCluster(c),
 			SelfNodeID: c.SelfNodeID(),
 			WantIDs:    want,
-			Warn: func(msg, peer string, peerErr error) {
-				if h.deps.Logger != nil {
-					h.deps.Logger.Warn(msg, "peer", peer, "error", peerErr)
-				}
-			},
+			Warn:       warn,
 		})
 		if len(missing) > 0 {
 			cov.Missing = append(cov.Missing, missing...)
 			cov.Partial = true
+			clusterlist.WarnMissingOwners(warn, missing)
 		}
 		if cov.Partial {
 			clusterlist.WriteCoverageHeaders(w, cov, pageNext)

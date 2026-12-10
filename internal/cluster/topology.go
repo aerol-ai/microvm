@@ -1,7 +1,9 @@
 package cluster
 
 import (
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/config"
@@ -128,8 +130,7 @@ func LargeClusterTopologyError(members []Member) error {
 		return nil
 	}
 	if len(mixedNodes) > 0 {
-		return fmt.Errorf("%w: clusters with more than %d live nodes cannot include mixed or hybrid-role nodes (live=%d nodes=%s); use dedicated server, worker, and ingress roles",
-			ErrInvalidTopology, MaxMixedClusterNodes, live, strings.Join(mixedNodes, ","))
+		return &mixedTopologyError{live: live, nodes: mixedNodes}
 	}
 	missing := make([]string, 0, 3)
 	if server == 0 {
@@ -152,13 +153,64 @@ func LargeClusterTopologyError(members []Member) error {
 	return nil
 }
 
+// mixedTopologyError is ErrInvalidTopology for a large cluster with mixed or
+// hybrid-role nodes. Its text counts the nodes and names none: it reaches
+// tenants (a create's 503, an image build, a sandbox wake through the
+// ingress proxy), and tenants never see node names. The operator reads the
+// ids from TopologyMixedNodes, which the reconcile loop logs on every
+// cycle, and from the cluster members view, which lists each node's role.
+type mixedTopologyError struct {
+	live  int
+	nodes []string
+}
+
+func (e *mixedTopologyError) Error() string {
+	return fmt.Sprintf("%s: clusters with more than %d live nodes cannot include mixed or hybrid-role nodes (live=%d mixed=%d); use dedicated server, worker, and ingress roles",
+		ErrInvalidTopology.Error(), MaxMixedClusterNodes, e.live, len(e.nodes))
+}
+
+func (e *mixedTopologyError) Unwrap() error { return ErrInvalidTopology }
+
+// TopologyMixedNodes returns the ids of the mixed or hybrid-role nodes err
+// counted, when it is LargeClusterTopologyError's refusal of them, for an
+// operator's log line. Never put them in an answer.
+func TopologyMixedNodes(err error) []string {
+	var mixed *mixedTopologyError
+	if !errors.As(err, &mixed) {
+		return nil
+	}
+	return append([]string(nil), mixed.nodes...)
+}
+
+// oldMixedTopologyCounts matches the counts of the mixed-node refusal from a
+// server on an older build, which listed the nodes: "(live=11
+// nodes=node-10,node-11)". A node id has no parenthesis or comma: only
+// letters, digits, ".", "_" and "-" (ErrJoinNodeIDInvalid).
+var oldMixedTopologyCounts = regexp.MustCompile(`\(live=(\d+) nodes=([^)]*)\)`)
+
+// invalidTopologyFromMessage rebuilds a server's ErrInvalidTopology refusal
+// from its text (an agent asked the server to place a create), and returns
+// nil for any other text. The text reaches a tenant, and tenants never see
+// node names: a server on an older build lists the mixed nodes, so during
+// an upgrade that list is turned into this build's count, as an older
+// server's ErrArtifactNodeUnavailable text loses its node (agent.go).
 func invalidTopologyFromMessage(message string) error {
 	if message == ErrInvalidTopology.Error() {
 		return ErrInvalidTopology
 	}
 	prefix := ErrInvalidTopology.Error() + ": "
-	if strings.HasPrefix(message, prefix) {
-		return fmt.Errorf("%w: %s", ErrInvalidTopology, strings.TrimPrefix(message, prefix))
+	if !strings.HasPrefix(message, prefix) {
+		return nil
 	}
-	return nil
+	rest := oldMixedTopologyCounts.ReplaceAllStringFunc(strings.TrimPrefix(message, prefix), func(m string) string {
+		parts := oldMixedTopologyCounts.FindStringSubmatch(m)
+		mixed := 0
+		for _, id := range strings.Split(parts[2], ",") {
+			if strings.TrimSpace(id) != "" {
+				mixed++
+			}
+		}
+		return fmt.Sprintf("(live=%s mixed=%d)", parts[1], mixed)
+	})
+	return fmt.Errorf("%w: %s", ErrInvalidTopology, rest)
 }
