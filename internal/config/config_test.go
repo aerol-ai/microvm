@@ -83,6 +83,9 @@ func TestLoadCases(t *testing.T) {
 			"SB_ACME_DAEMON_BUDGET_CAPACITY",
 			"SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE",
 			"SB_FIRECRACKER_TEMPLATE_OVERLAY_GB",
+			"SB_FIRECRACKER_TEMPLATE_MEMORY_MB",
+			"SB_FIRECRACKER_SNAPSHOT_IO_CGROUP",
+			"SB_FIRECRACKER_SNAPSHOT_IO_MEMORY_HIGH_MB",
 		}
 		for _, key := range keys {
 			t.Setenv(key, "")
@@ -598,7 +601,7 @@ func TestLoadCases(t *testing.T) {
 		{
 			// Template sandboxes get a writable root on a 10 GiB overlay by
 			// default; 0 keeps it read-only; past 1024 GiB, or negative, is
-			// refused before anything starts.
+			// starts.
 			name: "firecracker_template_overlay_size",
 			run: func(t *testing.T) {
 				clearEnv(t)
@@ -617,6 +620,38 @@ func TestLoadCases(t *testing.T) {
 					t.Setenv("SB_FIRECRACKER_TEMPLATE_OVERLAY_GB", v)
 					if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_FIRECRACKER_TEMPLATE_OVERLAY_GB") {
 						t.Fatalf("SB_FIRECRACKER_TEMPLATE_OVERLAY_GB=%s: %v; want refused", v, err)
+					}
+				}
+			},
+		},
+		{
+			// The snapshot I/O cgroup is off unless asked for. It has no
+			// memory.high unless one is set (0 is none too); anything that
+			// is not a whole number of MiB is refused before anything
+			// starts.
+			name: "firecracker_snapshot_io_cgroup",
+			run: func(t *testing.T) {
+				clearEnv(t)
+				t.Setenv("SB_PAT_TOKEN", "token")
+				cfg, err := Load()
+				if err != nil || cfg.FirecrackerSnapshotIOCgroup || cfg.FirecrackerSnapshotIOMemoryHighMB != 0 {
+					t.Fatalf("default: on=%v high=%d, %v; want off, 0", cfg.FirecrackerSnapshotIOCgroup, cfg.FirecrackerSnapshotIOMemoryHighMB, err)
+				}
+				t.Setenv("SB_FIRECRACKER_SNAPSHOT_IO_CGROUP", "true")
+				t.Setenv("SB_FIRECRACKER_TEMPLATE_MEMORY_MB", "1024") // not the cap
+				if cfg, err = Load(); err != nil || !cfg.FirecrackerSnapshotIOCgroup || cfg.FirecrackerSnapshotIOMemoryHighMB != 0 {
+					t.Fatalf("on, 1 GiB guest: on=%v high=%d, %v; want on, 0", cfg.FirecrackerSnapshotIOCgroup, cfg.FirecrackerSnapshotIOMemoryHighMB, err)
+				}
+				for v, want := range map[string]int{"0": 0, " 2048 ": 2048} {
+					t.Setenv("SB_FIRECRACKER_SNAPSHOT_IO_MEMORY_HIGH_MB", v)
+					if cfg, err = Load(); err != nil || cfg.FirecrackerSnapshotIOMemoryHighMB != want {
+						t.Fatalf("SB_FIRECRACKER_SNAPSHOT_IO_MEMORY_HIGH_MB=%q: %d, %v; want %d", v, cfg.FirecrackerSnapshotIOMemoryHighMB, err, want)
+					}
+				}
+				for _, v := range []string{"-1", "1.5", "512MB"} {
+					t.Setenv("SB_FIRECRACKER_SNAPSHOT_IO_MEMORY_HIGH_MB", v)
+					if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_FIRECRACKER_SNAPSHOT_IO_MEMORY_HIGH_MB") {
+						t.Fatalf("SB_FIRECRACKER_SNAPSHOT_IO_MEMORY_HIGH_MB=%s: %v; want refused", v, err)
 					}
 				}
 			},

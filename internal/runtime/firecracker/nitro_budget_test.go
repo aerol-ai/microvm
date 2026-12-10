@@ -455,7 +455,7 @@ func TestNitroShareSurvivesARestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	handle := &fakeVMM{pid: 777, apiSocket: "/sock/sb-n", runDir: filepath.Join(d.cfg.RunDir, "sb-n")}
-	d.register("sb-n", newFakeClient(), handle, 9, true, firecracker.NestedVirtOff)
+	d.register("sb-n", newFakeClient(), handle, 9, true, vmFacts{NestedVirt: firecracker.NestedVirtOff})
 	rec, ok := readRecord(t, d, "sb-n")
 	if !ok || rec.NitroVcpus != 3 || rec.NitroMemMiB != 512 {
 		t.Fatalf("record = %+v (present %v), want the share", rec, ok)

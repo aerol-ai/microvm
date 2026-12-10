@@ -66,7 +66,7 @@ func (pf *parkFixture) runningSandbox(t *testing.T, id string, vm VMMHandle) (*m
 			t.Fatal(err)
 		}
 	}
-	pf.d.register(id, newFakeClient(), vm, slot.VsockCID, true, firecracker.NestedVirtOff)
+	pf.d.register(id, newFakeClient(), vm, slot.VsockCID, true, vmFacts{NestedVirt: firecracker.NestedVirtOff})
 	return &models.Sandbox{ID: id, ContainerIP: slot.GuestIP, NetworkDenyOut: holdDeny}, slot
 }
 
@@ -756,7 +756,7 @@ func TestHeldVMAddressIsBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pf.d.register("sb-open", newFakeClient(), vm, slot.VsockCID, true, firecracker.NestedVirtOff)
+	pf.d.register("sb-open", newFakeClient(), vm, slot.VsockCID, true, vmFacts{NestedVirt: firecracker.NestedVirtOff})
 	if got := pf.rules.effective(slot.GuestIP); got != "open" {
 		t.Fatalf("a sandbox with no policy starts at %q", got)
 	}
@@ -784,7 +784,7 @@ func TestWarmCreateUnderAHeldIDSaysItIsHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	stuckVM := &fakeVMM{shutdownErr: errors.New("no exit (fake)"), killErr: errors.New("no answer (fake)")}
-	f.driver.register("sb-held", newFakeClient(), stuckVM, 3, true, firecracker.NestedVirtOff)
+	f.driver.register("sb-held", newFakeClient(), stuckVM, 3, true, vmFacts{NestedVirt: firecracker.NestedVirtOff})
 	if err := f.driver.Destroy(context.Background(), &models.Sandbox{ID: "sb-held"}); !errors.Is(err, errVMStuck) {
 		t.Fatal(err)
 	}
@@ -1034,7 +1034,7 @@ func TestHoldWithNoAddressSaysSo(t *testing.T) {
 	var logs bytes.Buffer
 	pf.d.logger = slog.New(slog.NewTextHandler(&logs, nil))
 	vm := &fakeVMM{shutdownErr: errors.New("no exit (fake)"), killErr: errors.New("no answer (fake)")}
-	pf.d.register("sb-noip", newFakeClient(), vm, 3, true, firecracker.NestedVirtOff)
+	pf.d.register("sb-noip", newFakeClient(), vm, 3, true, vmFacts{NestedVirt: firecracker.NestedVirtOff})
 	if err := pf.d.Destroy(context.Background(), &models.Sandbox{ID: "sb-noip"}); !errors.Is(err, errVMStuck) {
 		t.Fatal(err)
 	}

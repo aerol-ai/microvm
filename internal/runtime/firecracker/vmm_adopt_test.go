@@ -218,7 +218,7 @@ func TestRegisterRecordsTheVMForTheNextSandboxd(t *testing.T) {
 	stubVMMHost(t)
 	d, _, _ := adoptDriver(t)
 	handle := &fakeVMM{pid: 4242, apiSocket: "/run/vm/api.sock", runDir: filepath.Join(d.cfg.RunDir, "sb-a")}
-	d.register("sb-a", newFakeClient(), handle, 9, true, firecracker.NestedVirtOff)
+	d.register("sb-a", newFakeClient(), handle, 9, true, vmFacts{NestedVirt: firecracker.NestedVirtOff})
 
 	rec, ok := readRecord(t, d, "sb-a")
 	want := vmmRecord{SandboxID: "sb-a", PID: 4242, StartTicks: 42420, BootID: "boot-1",
@@ -228,7 +228,7 @@ func TestRegisterRecordsTheVMForTheNextSandboxd(t *testing.T) {
 		t.Fatalf("record = %+v (present %v), want %+v", rec, ok, want)
 	}
 	if d.vmms["sb-a"] != handle || d.guestCID["sb-a"] != 9 || d.clients["sb-a"] == nil ||
-		d.nestedVirt["sb-a"] != firecracker.NestedVirtOff {
+		d.facts["sb-a"].NestedVirt != firecracker.NestedVirtOff {
 		t.Fatal("register did not fill the driver's maps")
 	}
 
@@ -239,7 +239,7 @@ func TestRegisterRecordsTheVMForTheNextSandboxd(t *testing.T) {
 	if _, ok := readRecord(t, d, "sb-a"); ok {
 		t.Fatal("unregister left the record")
 	}
-	if len(d.vmms)+len(d.clients)+len(d.guestCID)+len(d.nestedVirt) != 0 {
+	if len(d.vmms)+len(d.clients)+len(d.guestCID)+len(d.facts) != 0 {
 		t.Fatal("unregister left driver state")
 	}
 	if _, had := d.unregister("sb-a"); had {
@@ -276,7 +276,7 @@ func TestRegisterWithoutARecord(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			d.register("sb-b", newFakeClient(), &fakeVMM{pid: tc.pid}, 3, true, firecracker.NestedVirtOff)
+			d.register("sb-b", newFakeClient(), &fakeVMM{pid: tc.pid}, 3, true, vmFacts{NestedVirt: firecracker.NestedVirtOff})
 			if d.vmms["sb-b"] == nil {
 				t.Fatal("the VM was not registered")
 			}
@@ -524,11 +524,24 @@ func TestAdoptedVMM(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, vmmOutputName), []byte("fc said hi"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := newHandle(newFakeProcess(), true, dir).StderrTail(); got != "fc said hi" {
+		out, err := openVMMOutput(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := newHandle(newFakeProcess(syscall.SIGKILL), true, dir)
+		h.out = out
+		if got := h.StderrTail(); got != "fc said hi" {
 			t.Fatalf("StderrTail = %q", got)
 		}
+		// The VM ends: the file is closed, its head kept.
+		if err := h.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		if out.file != nil || h.StderrTail() != "fc said hi" {
+			t.Fatalf("after the exit: file %v, StderrTail = %q", out.file, h.StderrTail())
+		}
 		if newHandle(newFakeProcess(), true, "").StderrTail() != "" {
-			t.Fatal("a VM with no run dir has output")
+			t.Fatal("a VM with no output file has output")
 		}
 	})
 	t.Run("shutdown that SIGTERM ends", func(t *testing.T) {

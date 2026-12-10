@@ -12,6 +12,119 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## Snapshot file work in its own cgroup in privilege mode split
+
+- **What:** with `SB_FIRECRACKER_SNAPSHOT_IO_CGROUP` on, a KVM stop, start
+  and template build copy and hash their files in a helper started straight
+  into the cgroup `aerolvm-snapshot-io` beside the VMs'
+  (`internal/runtime/firecracker/snapshot_io.go`, `snapshotIO.do`), so the
+  page cache and the hashing CPU are not charged to sandboxd's cgroup. In
+  privilege mode split the setting does nothing: `Driver.SetSplit` drops
+  it with a warning, and sandboxd does the work in its own cgroup, as
+  before. sandboxd has no right to make or enter cgroups there; the root
+  helper does that for everything it starts (`internal/rootd`
+  `startInGroup`).
+- **What is needed:** a root helper operation that makes
+  `aerolvm-snapshot-io` under the sandboxes' parent, sets its
+  `memory.high`, and starts the snapshot I/O helper in it as the agent's
+  uid with no capabilities, no new privileges and an empty environment.
+  The helper then reads and writes only what the agent may (in split the
+  chroot files are the jailer user's: today `splitCopyOut` opens them for
+  sandboxd first, and the helper would need the same). sandboxd sends the
+  ops and reads the reply as it does now; only the start goes through the
+  root helper. `rootpolicy` needs a rule for the cgroup path and the
+  binary.
+- **Why it is deferred:** it is a new operation run as root that takes file
+  paths from the agent, so it needs its own security review (pr-review.md
+  §5 sets that bar for the mounts the root helper runs). And no deployment
+  needs it yet: the chart refuses `worker.firecracker.enabled` in split
+  mode whole, so split Firecracker runs only on hand-built nodes.
+- **Where to start:** `internal/rootd/hosts_linux.go` (`startInGroup`), the
+  split Firecracker file operations in `internal/rootd` (`e2e_fcfiles_linux_test.go`
+  shows them end to end), and `snapshotIO.do`'s start seam
+  (`snapshotIOStart`).
+- **Found:** PR 2 of the sandboxd memory cgroup work (snapshot I/O in its
+  own cgroup), kept out of scope there.
+
+---
+
+## Snapshot I/O helper start cost
+
+- **What:** with `SB_FIRECRACKER_SNAPSHOT_IO_CGROUP` on, each KVM pause,
+  resume and template build starts one helper: sandboxd itself with
+  `--firecracker-snapshot-io`, started into `aerolvm-snapshot-io`
+  (`internal/runtime/firecracker/snapshot_io.go`, `fileBatch`). The
+  operation waits for that start. Measured with the real sandboxd binary
+  started into the real cgroup, from a parent held to 0.5 CPU as the
+  chart's agent container: median 53 ms, 33 to 106 ms over 40 starts.
+  31 ms of it is Go's package init over 441 packages
+  (`GODEBUG=inittrace=1`; `internal/service` alone is 6.5 ms). One start
+  per operation is what the setting costs today, and why it is off by
+  default.
+- **Options:**
+  - *A helper started ahead and waiting.* sandboxd keeps one helper per
+    node blocked on its stdin in the cgroup, hands it the next operation's
+    ops, and starts the next one behind it. An idle helper holds 12 MiB of
+    resident memory, 0.9 MiB of it its own (the rest is the binary's pages,
+    shared with sandboxd). The operation then pays no start. Needs: a
+    helper that dies while it waits (start another and retry once), and
+    no helper left behind when sandboxd exits: today's Pdeathsig follows
+    the thread that started the helper, which `do` holds until the helper
+    ends, and a waiting helper outlives that.
+  - *A small separate helper binary.* Only the file ops, so almost no
+    package init and a smaller exec. Needs a second binary in the image,
+    the chart and the release, and a check that it matches sandboxd's
+    version (the ops travel as JSON between the two).
+- **Why it is deferred:** the setting is opt-in, and one start per
+  operation already took a resume from three starts to one. The paid run
+  that decides the default should show whether about 50 ms on a pause and
+  a resume matters before either option is built.
+- **Where to start:** `snapshotIO.do` and `snapshotIOCommand` in
+  `snapshot_io.go`; `cmd/sandboxd/main.go` dispatches the flag.
+- **Found:** PR 2 of the sandboxd memory cgroup work, after the first
+  version started a helper per file.
+
+---
+
+## A template build's overlay disk is copied and hashed in sandboxd
+
+- **What:** with `SB_FIRECRACKER_SNAPSHOT_IO_CGROUP` on, a template build
+  copies and hashes its memory and state in the snapshot I/O helper
+  (`createSnapshotArtifactsIn` in
+  `internal/runtime/firecracker/snapshot.go`), but a template with a
+  writable root still copies its overlay disk (`saveTemplateOverlay`) and
+  hashes the copy (`overlayImageDigest`) in sandboxd, so those pages are
+  charged to sandboxd's cgroup.
+- **Why it is deferred:** the overlay is saved after the snapshot step's
+  batch has run, and `saveTemplateOverlay` tries a reflink first, which
+  the helper's ops do not have. Moving it needs a helper op for a reflink
+  with a copy fallback, or a second batch, which adds a helper start to
+  each such build. A template build is rare next to pauses and resumes.
+- **Where to start:** `SnapshotTemplate` in `snapshot.go`, where it calls
+  `saveTemplateOverlay` and `overlayImageDigest`; `fileBatch` and the ops in
+  `snapshot_io.go`.
+- **Found:** review of PR 2 of the sandboxd memory cgroup work (#1778).
+
+---
+
+## One lazy cgroup directory for the helper cgroups
+
+- **What:** `cgroupDir.fd` and `cgroupDir.disable`
+  (`internal/runtime/firecracker/snapshot_io_linux.go`) are close to
+  `helperCgroup.fd` and `helperCgroup.disable` (`pkg/mounts/cgroup.go`):
+  the cgroup directory opened once on first use and kept open, and off for
+  good after a failure, said once.
+- **Why it is deferred:** sharing them means a new small package that both
+  import, and a change to the mount helpers' cgroup, which keeps
+  external-storage mounts serving across sandboxd restarts. Both packages'
+  tests reach into these types (`cgroupDir.logger`, the `openCgroupDir`
+  seam). That is more risk than the 30 lines it saves, in a follow-up PR.
+- **Where to start:** the two types; each keeps its own open and its own
+  log line, and would hold the shared part.
+- **Found:** review of PR 2 of the sandboxd memory cgroup work (#1778).
+
+---
+
 ## A plain create's env can set toolboxd's own SB_ and AEROLVM_ names (Docker, containerd)
 
 - **What:** on Docker and containerd, the create's `env` is added to the
@@ -1716,6 +1829,30 @@ the skip.
   `internal/runtime/firecracker/vmm_adopt.go`; `holdSandboxVM` in
   `internal/runtime/firecracker/vm_hold.go`.
 - **Effort:** human S (1) / M (2); CC S / S. **Priority:** P2 (2), P3 (1).
+
+## The snapshot describe has no memory limit of its own (Firecracker)
+
+- **What:** Start runs `firecracker --describe-snapshot` once on a stop
+  snapshot whose manifest has no format (one written before the format
+  was recorded). The describe runs outside the jail and outside any group
+  with a memory limit, so only the host bounds its memory. It is bounded
+  in time (10 s) and in output (4 KiB per stream), and it reads only
+  bytes whose SHA-256 is the one the stop recorded.
+- **Why:** a limit of its own would keep one describe from taking memory
+  the VMs need. No cheap way was found for the snapshot-format PR: Go's
+  `os/exec` cannot set a child's rlimits, the jailer's arguments set no
+  cgroup limit, and the VMs' own cgroups (`moveToVMMCgroup`) are for
+  freezing and set no memory limit either. Each way needs new plumbing.
+- **Fix ideas:** start the describe straight into a cgroup of its own
+  with `memory.max` and `pids.max` set (`SysProcAttr.UseCgroupFD`, so it
+  is never outside the group), next to the VMs' groups, and remove the
+  group after. Check first that the parent can turn the memory controller
+  on (`cgroup.subtree_control`) without touching a running VM's group.
+  Or exec it through a small helper that sets `RLIMIT_AS` first.
+- **Where to start:** `describeSnapshotFormat` in
+  `internal/runtime/firecracker/snapshot_format.go`; `vmmCgroupDir` and
+  `moveToVMMCgroup` in `internal/runtime/firecracker/vmm_process_linux.go`.
+- **Effort:** human S / CC S. **Priority:** P3.
 
 ---
 

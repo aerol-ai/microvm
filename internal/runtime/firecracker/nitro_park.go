@@ -1441,7 +1441,7 @@ func (d *Driver) adoptParked(ctx context.Context, vm *parkedVM, req models.Creat
 	// The VM owns its run dir (the parked one) from here, like any cold
 	// boot's; register moves its process into the sandbox's own group,
 	// which leaves the parked one empty.
-	d.register(sandboxID, vm.client, vm.handle, slot.VsockCID, true, d.hostNestedVirt())
+	d.register(sandboxID, vm.client, vm.handle, slot.VsockCID, true, vmFacts{NestedVirt: d.hostNestedVirt()})
 	removeVMMGroup(vm.id)
 	committed = true
 	d.logger.Info("firecracker create: served by a parked VM", "sandbox_id", sandboxID, "vm", vm.id, "guest_ip", slot.GuestIP)

@@ -84,7 +84,7 @@ type SpawnedHandle interface {
 //
 //   - On success: the returned handle's firecracker process MUST be
 //     in the 'Paused' state, with the snapshot at inputs.SnapshotMemoryPath
-//     / inputs.SnapshotStatePath loaded and EnableDiffSnapshots=true.
+//     / inputs.SnapshotStatePath loaded and TrackDirtyPages=true.
 //     The pool will subsequently call RecordLoaded with the handle's
 //     APISocket / RunDir / inputs.VsockCID.
 //
