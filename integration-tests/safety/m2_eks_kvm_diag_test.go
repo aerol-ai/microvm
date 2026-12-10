@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The m2-eks kit's opt-in diagnostics for the warm insert wait (live run
@@ -38,12 +39,14 @@ var diagFns = []string{"phase_order_brief", "io_phase_table", "phase_labels", "i
 
 // diagStepPre stubs step_kvm_n1's helpers: the bench call records its
 // arguments, one a line, to $sd/spa-args, prints SPA and exits RC; the
-// samplers and walcore_ship record their calls; io_sampler_stop writes a
+// samplers and walcore_ship record their calls, and the graded checks
+// after the bench (bench_up, bench, n1_stats) theirs in $sd/graded; io_sampler_stop writes a
 // sample a second from 1796852095 to 1796852175 for w1 (its disk reads
 // count up one a second), so each marked phase has samples.
 func diagStepPre(sd, spa, rc string) string {
 	return "sd=" + shellQuote(sd) + "\ndry=0\nscope=all\nK8S=/k8s\nns=aerolvm-system\ncname=aerolvm\nworkers=aerolvm-workers\nWAL_LOOK=look\nWAL_READ=read\nWALCORE_POD=/tmp/aerolvm-walcore\nSPA=" + shellQuote(spa) + "\nRC=" + rc + `
-gate() { :; }; bench_up() { :; }; bench() { :; }; n1_stats() { :; }
+gate() { :; }
+bench_up() { echo "bench_up $*" >> "$sd/graded"; }; bench() { echo "bench $1" >> "$sd/graded"; }; n1_stats() { echo "n1_stats $1" >> "$sd/graded"; }
 result() { echo "RESULT $*"; }; masked() { cat; }; ev() { masked > "$1"; }
 worker_pods() { echo w1 w2; }
 workers_cpu() { echo "w1 agent unknown"; }
@@ -172,11 +175,15 @@ func TestM2EKSKVMDiagIsOptIn(t *testing.T) {
 				}
 			}
 			// The graded phase's line has the graded window's own reads:
-			// w1's counter goes up one a second, and the window is
-			// 1796852140-1796852151 (its marks, widened to whole
-			// seconds), 20 creates.
-			if tc.samplers && !strings.Contains(out, "RESULT INFO kvm-n1-diag-graded graded, after pause/resume: disk reads charged to sandboxd 11, 0.6 per warm create of 20 (w1 11);") {
+			// w1's counter goes up one a second, and the change runs
+			// from 1796852139 (the last sample before the second the
+			// start mark, 1796852140.500, falls in) to 1796852151 (the
+			// end mark, 1796852150.100, rounded up): 12, over 20 creates.
+			if tc.samplers && !strings.Contains(out, "RESULT INFO kvm-n1-diag-graded graded, after pause/resume: disk reads charged to sandboxd 12, 0.6 per warm create of 20 (w1 12);") {
 				t.Errorf("the graded phase's reads are not its own:\n%s", out)
+			}
+			if g := readLog(t, filepath.Join(sd, "graded")); g != diagGraded {
+				t.Errorf("the graded checks after the bench: %q, want %q", g, diagGraded)
 			}
 			spaLine := ""
 			for _, l := range strings.Split(out, "\n") {
@@ -195,6 +202,38 @@ func TestM2EKSKVMDiagIsOptIn(t *testing.T) {
 	}
 }
 
+// diagGraded is the graded checks step_kvm_n1 runs after the bench, as the
+// diagStepPre stubs record them.
+const diagGraded = "bench_up firecracker\nbench cold\nbench burst\nbench exec\nn1_stats kvm\n"
+
+// The diagnostics are INFO and must never end the step: with every brief
+// failing part-way through its line (under the kit's errexit, as in a
+// run), no line is written for a phase, and the graded checks after the
+// bench (bench_up, the cold, burst and exec benches, n1_stats) all run.
+func TestM2EKSKVMDiagBriefFailureKeepsTheGradedChecks(t *testing.T) {
+	sd := t.TempDir()
+	pre := "export M2E_SPA_DIAG=1 M2E_SPA_WAL_WARM=1\n" + diagStepPre(sd, diagSPA, "1")
+	out, code := m2eFuncs(t, pre, diagFns, `io_phase_brief() { echo "half a phase line"; return 1; }
+io_brief() { echo "half an io line"; return 1; }
+phase_order_brief() { echo "half an order line"; return 1; }
+step_kvm_n1
+echo "the step ended"`)
+	if code != 0 || !strings.HasSuffix(out, "the step ended\n") {
+		t.Fatalf("a failing brief ended the step: exit %d:\n%s", code, out)
+	}
+	if g := readLog(t, filepath.Join(sd, "graded")); g != diagGraded {
+		t.Errorf("the graded checks after the bench: %q, want %q", g, diagGraded)
+	}
+	if !strings.Contains(out, "RESULT FAIL kvm-n1-spa ") {
+		t.Errorf("no kvm-n1-spa verdict:\n%s", out)
+	}
+	for _, bad := range append([]string{"half a phase line", "kvm-n1-diag-whole"}, diagPhases...) {
+		if strings.Contains(out, bad) {
+			t.Errorf("a failed brief left %q:\n%s", bad, out)
+		}
+	}
+}
+
 // A dry run says what each opt-in would do and runs none of it.
 func TestM2EKSKVMDiagDryRun(t *testing.T) {
 	sd := t.TempDir()
@@ -202,7 +241,7 @@ func TestM2EKSKVMDiagDryRun(t *testing.T) {
 gate() { :; }; bench_up() { :; }; bench() { :; }; n1_stats() { :; }
 workers_cpu() { :; }; worker_cgroup() { :; }
 worker_pods() { echo w1 w2; }
-` + shellFunc(t, "m1/m1-lib.sh", "x") + shellFunc(t, "m1/m1-lib.sh", "masked") + shellFunc(t, "m2-eks/proof.sh", "ev")
+` + shellFunc(t, "m1/m1-lib.sh", "x") + shellFunc(t, "m1/m1-lib.sh", "masked") + shellFunc(t, "m1/m1-lib.sh", "bounded") + shellFunc(t, "m2-eks/proof.sh", "ev")
 	out, code := m2eFuncs(t, pre, []string{"io_sampler_start", "walcore_ship", "warm_wal_script", "step_kvm_n1"}, "step_kvm_n1")
 	if code != 0 {
 		t.Fatalf("exit %d:\n%s", code, out)
@@ -339,6 +378,36 @@ kubectl() {
 	}
 }
 
+// io_sampler_stop ends a sampler that is still running (a real kubectl
+// exec runs until its loop's own end, 95 minutes out): it kills the kit's
+// own kubectl rather than wait for it, and keeps what it wrote so far.
+func TestM2EKSIOSamplerStopEndsARunningSampler(t *testing.T) {
+	sd := t.TempDir()
+	out := filepath.Join(sd, "evidence", "kvm-n1")
+	if err := os.MkdirAll(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	// A sample, then 20 s more, as a sampler mid-run.
+	mustWrite(t, filepath.Join(bin, "kubectl"), "#!/usr/bin/env bash\necho \"1796813456 dirty_kb=10\"\nexec sleep 20\n")
+	if err := os.Chmod(filepath.Join(bin, "kubectl"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pre := "sd=" + shellQuote(sd) + "\ndry=0\nworkers=aerolvm-workers\nIO_SAMPLER=the-sampler-script\nWALCORE_POD=/tmp/aerolvm-walcore\nexport PATH=" +
+		shellQuote(bin) + ":$PATH\n" + shellFunc(t, "m1/m1-lib.sh", "masked") + shellFunc(t, "m2-eks/proof.sh", "ev") + `
+worker_pods() { echo w1; }
+kr() { echo "containerd://0123456789abcdef"; }`
+	got, code := m2eFuncs(t, pre, []string{"io_sampler_start", "io_sampler_stop"}, `io_sampler_start 5700
+for _ in $(seq 1 100); do [[ -s "$sd/io-w1.raw" ]] && break; sleep 0.1; done
+s=$SECONDS; io_sampler_stop `+shellQuote(out)+`; echo "stop took $((SECONDS - s)) s"`)
+	if code != 0 || (!strings.Contains(got, "stop took 0 s") && !strings.Contains(got, "stop took 1 s")) {
+		t.Fatalf("io_sampler_stop waited for a running sampler: exit %d:\n%s", code, got)
+	}
+	if w1 := readLog(t, filepath.Join(out, "io-w1.txt")); w1 != "1796813456 dirty_kb=10\n" {
+		t.Errorf("io-w1.txt: %q, want the sample written before the stop", w1)
+	}
+}
+
 // IO_SAMPLER, run for real in sh on a fake tree ($3 roots every path) with
 // the real walcore ($4, this machine's build): one header line, then a
 // line at once and one a second, with the node's dirty and writeback
@@ -460,6 +529,8 @@ func TestM2EKSIOSampler(t *testing.T) {
 //     990 MiB file in the graded phase (offsets 10-20): page cache, not heap;
 //   - agent_rios 47 a second over offsets 10-20 (470 in all), then flat;
 //     refaults the same; 5 ms throttled a second;
+//   - the state volume's disk (diskstats) read twice as often, 0.5 ms a
+//     read: 940 reads in 470 ms over offsets 10-20;
 //   - the WAL 2% cached at offset 10, all of it from offset 20 on;
 //   - at offset 25, a masked read count (<account>).
 func ioSamples(at int) string {
@@ -482,10 +553,10 @@ func ioSamples(at int) string {
 		if off == 25 {
 			rkb = "<account>"
 		}
-		fmt.Fprintf(&b, "%d dirty_kb=%d writeback_kb=0 io_some_avg10=0.50 io_full_avg10=0.00 disk=nvme1n1 reads=1 agent_mem=1073741824 agent_max=1073741824 "+
+		fmt.Fprintf(&b, "%d dirty_kb=%d writeback_kb=0 io_some_avg10=0.50 io_full_avg10=0.00 disk=nvme1n1 reads=%d read_ms=%d writes=9 write_ms=9 inflight=0 agent_mem=1073741824 agent_max=1073741824 "+
 			"agent_anon=%d agent_file=%d agent_file_dirty=%d agent_workingset_refault_file=%d agent_rios=%d agent_rkb=%s agent_nr_throttled=%d agent_throttled_usec=%d "+
 			"agent_mem_some_avg10=0.00 wal_size=4124152 wal_res=%d\n",
-			at+off, dirty, 41<<20, file<<20, off*1024, rios, rios, rkb, off, off*5000, wal)
+			at+off, dirty, 100+2*rios, rios, 41<<20, file<<20, off*1024, rios, rios, rkb, off, off*5000, wal)
 		if off == 15 {
 			b.WriteString("error: an exec line that is no sample\n")
 		}
@@ -519,12 +590,14 @@ func phaseRows(t *testing.T, spa, dir string) map[string]map[string]string {
 
 // io_phase_table cuts each worker's samples by the bench's MARK lines:
 // early, cycles, graded and after, the warm ones their counted creates
-// only. Counters are the change across the phase (from the last sample at
-// or before its start to the first at or after its end); most-of values
-// are over its own samples; the WAL's share is at its first and last
-// sample. A phase with no samples, a masked value and an end mark that
-// never came all say so, and with no mark at all there is one phase of
-// every sample.
+// only. Counters are the change across the phase (from the last sample
+// before the second its start falls in, as a sample in that second can
+// come after the mark, to the first in or after the second its end falls
+// in); most-of values are over its own samples; the WAL's share is at its
+// first and last sample. A phase with no samples, a masked value, an end
+// mark that never came, and a phase the samples do not reach past both
+// edges all say so, and with no mark at all there is one phase of every
+// sample.
 func TestM2EKSIOPhaseTable(t *testing.T) {
 	needTools(t, "awk")
 	const at = 1796852700
@@ -545,17 +618,19 @@ func TestM2EKSIOPhaseTable(t *testing.T) {
 	want := map[string]map[string]string{
 		// Before the first sample: nothing to say.
 		"w1 early": {"samples": "0", "creates": "20", "dirty_kb": "?", "rios": "?", "wal_first": "?"},
-		// Offsets 3-7: the snapshots' Dirty peak is here.
-		"w1 cycles": {"samples": "5", "creates": "?", "dirty_kb": "454032", "rios": "0", "throttled": "4", "throttled_ms": "20"},
+		// Samples at offsets 3-7: the snapshots' Dirty peak is here.
+		// Counters from offset 2 to 7: 5 s throttled 5 ms a second.
+		"w1 cycles": {"samples": "5", "creates": "?", "dirty_kb": "454032", "rios": "0", "disk_reads": "0", "throttled": "5", "throttled_ms": "25"},
 		// Offsets 10-20: its own reads (470, 47 for each of 10
-		// creates), the cgroup at its limit with 990 MiB of page cache
-		// and 41 MiB of anon, Dirty only 2000 kB, the WAL 2% -> 100%.
+		// creates), the disk's 940 in 470 ms, the cgroup at its limit
+		// with 990 MiB of page cache and 41 MiB of anon, Dirty only 2000
+		// kB, the WAL 2% -> 100%. Counters from offset 9 to 20.
 		"w1 graded": {"samples": "11", "creates": "10", "dirty_kb": "2000", "agent_dirty_kb": "20", "io_psi": "0.50",
-			"anon_mib": "41", "file_mib": "990", "max_mib": "1024", "rios": "470", "rkb": "1880", "refaults": "470",
-			"throttled": "10", "throttled_ms": "50", "wal_first": "2%", "wal_last": "100%", "wal_size": "4124152"},
+			"anon_mib": "41", "file_mib": "990", "max_mib": "1024", "rios": "470", "rkb": "1880", "disk_reads": "940", "disk_read_ms": "470",
+			"refaults": "470", "throttled": "11", "throttled_ms": "55", "wal_first": "2%", "wal_last": "100%", "wal_size": "4124152"},
 		// No end mark: to the last sample. The masked rkb at offset 25 is
 		// inside, not at an end, so the change is still known.
-		"w1 after":  {"samples": "7", "creates": "?", "dirty_kb": "2000", "file_mib": "20", "rios": "0", "rkb": "0", "wal_first": "100%", "wal_last": "100%"},
+		"w1 after":  {"samples": "7", "creates": "?", "dirty_kb": "2000", "file_mib": "20", "rios": "0", "rkb": "0", "disk_reads": "0", "wal_first": "100%", "wal_last": "100%"},
 		"w2 early":  {"samples": "0", "rios": "?", "anon_mib": "?", "max_mib": "?", "wal_size": "?"},
 		"w2 graded": {"samples": "0", "creates": "10"},
 	}
@@ -586,10 +661,30 @@ func TestM2EKSIOPhaseTable(t *testing.T) {
 		t.Errorf("a masked value at the end: %v", r)
 	}
 
+	// Samples that do not reach past a marked edge: the counters are
+	// unknown, not the part of the phase the samples saw. An end after the
+	// last sample (the sampler stopped first), and a start in the second
+	// of the first sample (it may have come after the mark).
+	for _, tc := range []struct{ name, spa, dirty string }{
+		{"the end after the last sample", fmt.Sprintf("SPA MARK warm-creates start %d.000\nSPA MARK warm-creates end %d.000 n=5\n", at+25, at+40), "2000"},
+		{"the start in the first sample's second", fmt.Sprintf("SPA MARK warm-creates start %d.500\nSPA MARK warm-creates end %d.000 n=5\n", at, at+5), "454032"},
+	} {
+		mustWrite(t, spa, tc.spa)
+		r := phaseRows(t, spa, dir)["w1 graded"]
+		for _, k := range []string{"rios", "rkb", "disk_reads", "disk_read_ms", "refaults", "throttled", "throttled_ms"} {
+			if r[k] != "?" {
+				t.Errorf("%s: %s=%q, want ? (row %v)", tc.name, k, r[k], r)
+			}
+		}
+		if r["samples"] != "6" || r["dirty_kb"] != tc.dirty {
+			t.Errorf("%s: its own samples still count: %v", tc.name, r)
+		}
+	}
+
 	// No marks (a bench from before them): one phase of every sample.
 	for _, s := range []string{filepath.Join(dir, "no-such-spa.txt"), filepath.Join(dir, "io-w2.txt")} {
 		r := phaseRows(t, s, dir)["w1 whole"]
-		if r["samples"] != "31" || r["dirty_kb"] != "454032" || r["rios"] != "470" || r["wal_first"] != "2%" || r["creates"] != "?" {
+		if r["samples"] != "31" || r["dirty_kb"] != "454032" || r["rios"] != "470" || r["disk_reads"] != "940" || r["wal_first"] != "2%" || r["creates"] != "?" {
 			t.Errorf("no marks (%s): %v", filepath.Base(s), r)
 		}
 	}
@@ -601,16 +696,19 @@ func TestM2EKSIOPhaseTable(t *testing.T) {
 // 454032 kB" over the whole bench); and sandboxd's anon and page cache
 // against its limit, never "agent memory up to" the limit (m2e-1210a said
 // 1024 MiB: the limit, reached during pause/resume, nearly all of it page
-// cache). io_phase_brief
-// (kvm-n1-diag-<phase>) gives a phase across the workers: its disk reads
-// charged to sandboxd and per warm create, refaults, throttling and the
-// WAL's share in the page cache.
+// cache). io_phase_brief (kvm-n1-diag-<phase>) gives a phase across the
+// workers: its disk reads charged to sandboxd (io.stat) and per warm
+// create, beside all reads of the state volume's disk and their time
+// (diskstats: the count m2e-1210a's report gave, which is not the
+// cgroup's), refaults, throttling and the WAL's share in the page cache.
+// A worker with no count makes the sum a floor ("at least") with no per
+// create figure, as the sum of the others is not the phase's.
 func TestM2EKSIOBriefPerPhase(t *testing.T) {
 	needTools(t, "awk")
 	const at = 1796852700
 	dir := t.TempDir()
 	mustWrite(t, filepath.Join(dir, "io-w1.txt"), ioSamples(at))
-	mustWrite(t, filepath.Join(dir, "io-w2.txt"), strings.ReplaceAll(ioSamples(at), "agent_rios=", "agent_rios_x="))
+	mustWrite(t, filepath.Join(dir, "io-w2.txt"), ioSamples(at))
 	spa := filepath.Join(dir, "spa.txt")
 	mustWrite(t, spa, fmt.Sprintf("SPA MARK cycles start %d.000\nSPA MARK cycles end %d.000\nSPA MARK warm-creates start %d.400\nSPA MARK warm-creates end %d.600 n=10\n",
 		at+3, at+7, at+10, at+19))
@@ -629,14 +727,21 @@ func TestM2EKSIOBriefPerPhase(t *testing.T) {
 	}
 
 	graded, code := m2eFuncs(t, "", fns, "io_phase_brief "+shellQuote(dir)+" "+shellQuote(spa)+" graded")
-	want = "graded, after pause/resume: disk reads charged to sandboxd 470, 47.0 per warm create of 10 (w1 470, w2 ?); " +
-		"file pages read back after reclaim 940 (w1 470, w2 470); throttled 100 ms (w1 50, w2 50); " +
+	want = "graded, after pause/resume: disk reads charged to sandboxd 940, 94.0 per warm create of 10 (w1 470, w2 470); " +
+		"state volume disk reads by all readers (diskstats) 1880, 940 ms in all (w1 940 in 470 ms, w2 940 in 470 ms); " +
+		"file pages read back after reclaim 940 (w1 470, w2 470); throttled 110 ms (w1 55, w2 55); " +
 		"WAL in the page cache, first -> last sample: w1 2% -> 100% of 4124152 bytes, w2 2% -> 100% of 4124152 bytes\n"
 	if code != 0 || graded != want {
 		t.Errorf("io_phase_brief graded: exit %d:\ngot  %q\nwant %q", code, graded, want)
 	}
+	// w2 with no io.stat: the sum is the floor, and no per create figure.
+	mustWrite(t, filepath.Join(dir, "io-w2.txt"), strings.ReplaceAll(ioSamples(at), "agent_rios=", "agent_rios_x="))
+	graded, code = m2eFuncs(t, "", fns, "io_phase_brief "+shellQuote(dir)+" "+shellQuote(spa)+" graded")
+	if want := "graded, after pause/resume: disk reads charged to sandboxd at least 470 (w1 470, w2 ?); state volume disk reads by all readers (diskstats) 1880, 940 ms in all ("; code != 0 || !strings.HasPrefix(graded, want) {
+		t.Errorf("io_phase_brief graded, w2 unknown: exit %d:\ngot  %q\nwant it to start %q", code, graded, want)
+	}
 	cycles, _ := m2eFuncs(t, "", fns, "io_phase_brief "+shellQuote(dir)+" "+shellQuote(spa)+" cycles")
-	if !strings.HasPrefix(cycles, "pause/resume cycles: disk reads charged to sandboxd 0 (w1 0, w2 ?);") || strings.Contains(cycles, "per warm create") {
+	if !strings.HasPrefix(cycles, "pause/resume cycles: disk reads charged to sandboxd at least 0 (w1 0, w2 ?);") || strings.Contains(cycles, "per warm create") {
 		t.Errorf("io_phase_brief cycles: %q", cycles)
 	}
 	// A phase the bench did not mark: nothing, so the step writes no line.
@@ -653,58 +758,73 @@ func TestM2EKSIOBriefPerPhase(t *testing.T) {
 // warm_wal_script writes a script that, for each given pod at once, runs
 // WAL_LOOK in its runtime container (with walcore's path in the pod) and,
 // for WALWARM only, WAL_READ in its agent container (sandboxd's own
-// cgroup) between two looks; each call cut at 8 s (20 s for WALWARM).
+// cgroup) between two looks. bounded, copied in, kills a look at 8 s and
+// the read at 10 s, so WALWARM's three calls end inside its 30 s settle.
 func TestM2EKSWarmWALScript(t *testing.T) {
 	sd := t.TempDir()
-	out, code := m2eFuncs(t, "sd="+shellQuote(sd)+"\nworkers=aerolvm-workers\nWAL_LOOK=the-look-script\nWAL_READ=the-read-script\nWALCORE_POD=/tmp/aerolvm-walcore",
-		[]string{"warm_wal_script"}, "warm_wal_script "+shellQuote(filepath.Join(sd, "warm-wal.sh"))+" w1 w2")
+	script := filepath.Join(sd, "warm-wal.sh")
+	out, code := m2eFuncs(t, "sd="+shellQuote(sd)+"\nworkers=aerolvm-workers\nWAL_LOOK=the-look-script\nWAL_READ=the-read-script\nWALCORE_POD=/tmp/aerolvm-walcore\n"+
+		shellFunc(t, "m1/m1-lib.sh", "bounded"), []string{"warm_wal_script"}, "warm_wal_script "+shellQuote(script)+" w1 w2")
 	if code != 0 {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
+	text := string(mustRead(t, script))
+	for _, w := range []string{"\nbounded () \n", `k 8 exec "$1" -c runtime -- sh -c "$s" sh /tmp/aerolvm-walcore`, `k 10 exec "$1" -c agent -- sh -c "$rd"`} {
+		if !strings.Contains(text, w) {
+			t.Errorf("warm-wal.sh lacks %q:\n%s", w, text)
+		}
+	}
 	bin := t.TempDir()
 	// The second look of a pod (after its read) finds all of it cached;
-	// w2's read fails.
+	// w2's read fails, or with HANG set, never ends.
 	mustWrite(t, filepath.Join(bin, "kubectl"), `#!/usr/bin/env bash
 echo "$*" >> "$CALLS"
 case "$*" in
-  *" exec w2 -c agent "*) exit 1 ;;
-  *" -c agent "*) : > "$CALLS.$7.read" ;;
-  *) if [[ -f "$CALLS.$7.read" ]]; then echo '4124152 of 4124152 bytes cached'; else echo '0 of 4124152 bytes cached'; fi ;;
+  *" exec w2 -c agent "*) [[ -n "${HANG:-}" ]] && exec sleep 30; exit 1 ;;
+  *" -c agent "*) : > "$CALLS.$6.read" ;;
+  *) if [[ -f "$CALLS.$6.read" ]]; then echo '4124152 of 4124152 bytes cached'; else echo '0 of 4124152 bytes cached'; fi ;;
 esac
 `)
 	if err := os.Chmod(filepath.Join(bin, "kubectl"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		tag, timeout string
-		want         []string
+		name, tag, hang string
+		want            []string
 	}{
-		{"MAIN", "8s", []string{"w1: 0 of 4124152 bytes cached\n", "w2: 0 of 4124152 bytes cached\n"}},
-		{"EARLY", "8s", []string{"w1: 0 of 4124152 bytes cached\n"}},
-		{"WALWARM", "20s", []string{"w1: before the read: 0 of 4124152 bytes cached; after: 4124152 of 4124152 bytes cached\n",
-			"w2: the read failed; before the read: 0 of 4124152 bytes cached; after: 0 of 4124152 bytes cached\n"}},
+		{"MAIN", "MAIN", "", []string{"w1: 0 of 4124152 bytes cached\n", "w2: 0 of 4124152 bytes cached\n"}},
+		{"EARLY", "EARLY", "", []string{"w1: 0 of 4124152 bytes cached\n"}},
+		{"WALWARM", "WALWARM", "", []string{"w1: before the read: 0 of 4124152 bytes cached; after: 4124152 of 4124152 bytes cached\n",
+			"w2: the read failed or took over 10 s; before the read: 0 of 4124152 bytes cached; after: 0 of 4124152 bytes cached\n"}},
+		{"WALWARM, a read that hangs", "WALWARM", "1", []string{"w1: before the read: 0 of 4124152 bytes cached; after: 4124152 of 4124152 bytes cached\n",
+			"w2: the read failed or took over 10 s; before the read: 0 of 4124152 bytes cached; after: 0 of 4124152 bytes cached\n"}},
 	} {
 		calls := filepath.Join(t.TempDir(), "calls")
-		cmd := exec.Command("bash", filepath.Join(sd, "warm-wal.sh"), tc.tag)
-		cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "CALLS="+calls)
+		cmd := exec.Command("bash", script, tc.tag)
+		cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "CALLS="+calls, "HANG="+tc.hang)
+		start := time.Now()
 		got, err := cmd.CombinedOutput()
 		if err != nil {
-			t.Fatalf("warm-wal.sh %s: %v\n%s", tc.tag, err, got)
+			t.Fatalf("warm-wal.sh %s: %v\n%s", tc.name, err, got)
+		}
+		// Within the 30 s settle: the hung read is cut at 10 s.
+		if took := time.Since(start); took > 20*time.Second || (tc.hang != "" && took < 9*time.Second) {
+			t.Errorf("%s: took %v", tc.name, took)
 		}
 		for _, w := range tc.want {
 			if !strings.Contains(string(got), w) {
-				t.Errorf("%s: no %q in:\n%s", tc.tag, w, got)
+				t.Errorf("%s: no %q in:\n%s", tc.name, w, got)
 			}
 		}
 		c := readLog(t, calls)
 		for _, p := range []string{"w1", "w2"} {
-			look := "--kubeconfig " + filepath.Join(sd, "kubeconfig") + " --request-timeout=" + tc.timeout + " -n aerolvm-workers exec " + p + " -c runtime -- sh -c the-look-script sh /tmp/aerolvm-walcore\n"
-			read := "--kubeconfig " + filepath.Join(sd, "kubeconfig") + " --request-timeout=" + tc.timeout + " -n aerolvm-workers exec " + p + " -c agent -- sh -c the-read-script\n"
+			look := "--kubeconfig " + filepath.Join(sd, "kubeconfig") + " -n aerolvm-workers exec " + p + " -c runtime -- sh -c the-look-script sh /tmp/aerolvm-walcore\n"
+			read := "--kubeconfig " + filepath.Join(sd, "kubeconfig") + " -n aerolvm-workers exec " + p + " -c agent -- sh -c the-read-script\n"
 			if n := strings.Count(c, look); n != map[bool]int{true: 2, false: 1}[tc.tag == "WALWARM"] {
-				t.Errorf("%s: %d looks of %s in:\n%s", tc.tag, n, p, c)
+				t.Errorf("%s: %d looks of %s in:\n%s", tc.name, n, p, c)
 			}
 			if strings.Contains(c, read) != (tc.tag == "WALWARM") {
-				t.Errorf("%s: the read of %s's WAL ran: %v, want %v:\n%s", tc.tag, p, strings.Contains(c, read), tc.tag == "WALWARM", c)
+				t.Errorf("%s: the read of %s's WAL ran: %v, want %v:\n%s", tc.name, p, strings.Contains(c, read), tc.tag == "WALWARM", c)
 			}
 		}
 	}

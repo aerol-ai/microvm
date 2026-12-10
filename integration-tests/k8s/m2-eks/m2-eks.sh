@@ -1137,7 +1137,12 @@ while :; do
 done'
 # WALCORE_POD: where walcore_ship puts walcore in each worker's runtime
 # container (its own root file system, writable in single mode; gone with
-# the container).
+# the container). walcore counts by mincore(2), and since Linux 5.0
+# mincore tells a file's real pages only to a caller that owns the file,
+# has CAP_FOWNER, or may write to it; to any other caller it says every
+# page is cached. The runtime container is privileged (root, with
+# CAP_FOWNER), so its counts are real. Where they would not be, walcore
+# prints res=unknown and says why, never a false 100%.
 WALCORE_POD=/tmp/aerolvm-walcore
 # walcore_ship <pod>...: the walcore the local preflight built
 # ($sd/walcore: linux/amd64, static) into each pod's runtime container, on
@@ -1202,15 +1207,21 @@ io_sampler_stop() {
 # MARK line (a bench from before them, or one that stopped first), one
 # phase, whole, of every sample. One line a worker and phase:
 #   <pod> <phase> samples= creates= dirty_kb= agent_dirty_kb= io_psi=
-#   anon_mib= file_mib= max_mib= rios= rkb= refaults= throttled=
-#   throttled_ms= wal_first= wal_last= wal_size=
+#   anon_mib= file_mib= max_mib= rios= rkb= disk_reads= disk_read_ms=
+#   refaults= throttled= throttled_ms= wal_first= wal_last= wal_size=
 # with "?" for what the samples do not have. Most-of values (the node's
 # Dirty, io pressure, the agent's dirty pages, anon and file) are over the
 # samples from the second the phase's start falls in to the one its end
-# falls in. Counters (the agent's disk reads, refaults, throttling) are the
-# change from the last sample at or before its start to the first at or
-# after its end: up to a second more on each side. The WAL's share in the
-# page cache is at the phase's first and last sample.
+# falls in. Counters (the agent's disk reads, all reads of the state
+# volume's disk and their time from /proc/diskstats, refaults, throttling)
+# are the change from the last sample before the second its start falls
+# in (a sample in that second can come after the mark) to the first sample
+# in or after the second its end falls in, rounded up: with a sample a
+# second, up to two seconds more on each side. With no sample before the
+# start, or none at or after the end (the sampler started late or stopped
+# early), a counter is "?": never a count of part of the phase. A phase
+# with no end mark (the bench stopped in it) runs to the last sample. The
+# WAL's share in the page cache is at the phase's first and last sample.
 io_phase_table() {
   local f p spa="$1"
   [[ -f "$spa" ]] || spa=/dev/null
@@ -1244,8 +1255,8 @@ io_phase_table() {
           (lo && hi >= lo ? hi - lo + 1 : 0), n, most(lo, hi, "dirty_kb"), scaled(most(lo, hi, "agent_file_dirty"), 1024, "%.0f"),
           scaled(most(lo, hi, "io_some_avg10"), 1, "%.2f"), scaled(most(lo, hi, "agent_anon"), 1048576, "%.0f"),
           scaled(most(lo, hi, "agent_file"), 1048576, "%.0f"), mx
-        printf " rios=%s rkb=%s refaults=%s throttled=%s throttled_ms=%s wal_first=%s wal_last=%s wal_size=%s\n",
-          delta(b, f, "agent_rios"), delta(b, f, "agent_rkb"), delta(b, f, "agent_workingset_refault_file"),
+        printf " rios=%s rkb=%s disk_reads=%s disk_read_ms=%s refaults=%s throttled=%s throttled_ms=%s wal_first=%s wal_last=%s wal_size=%s\n",
+          delta(b, f, "agent_rios"), delta(b, f, "agent_rkb"), delta(b, f, "reads"), delta(b, f, "read_ms"), delta(b, f, "agent_workingset_refault_file"),
           delta(b, f, "agent_nr_throttled"), scaled(delta(b, f, "agent_throttled_usec"), 1000, "%.0f"),
           pct(lo), pct(hi), (hi && num(hi, "wal_size") ? V[hi, "wal_size"] : "?") }
       END {
@@ -1254,12 +1265,10 @@ io_phase_table() {
           ph = order[q]; s = S[ph]; e = (ph in E) ? E[ph] : (ns ? T[ns] : s)
           lo = hi = b = f = 0
           for (i = 1; i <= ns; i++) {
-            if (T[i] <= s) b = i
+            if (T[i] < s) b = i
             if (T[i] >= s && T[i] <= e) { if (!lo) lo = i; hi = i }
             if (T[i] >= e && !f) f = i
           }
-          if (!b) b = lo
-          if (!f) f = hi
           row(ph, lo, hi, b, f, (ph in N) ? N[ph] : "?")
         } }' "$spa" "$f"
   done
@@ -1287,30 +1296,35 @@ io_brief() {
 }
 # io_phase_brief <dir> <spa.txt> <phase>: kvm-n1-diag-<phase>, the phase
 # across the workers (io_phase_table): the disk reads charged to
-# sandboxd's cgroup (io.stat), and per warm create for a warm phase; the
-# file pages it read back after reclaim (workingset_refault_file); how long
-# it was throttled; and how much of each worker's WAL was in the page cache
-# at the phase's first and last sample. Each worker's own number follows
-# the sum. Nothing when no worker has the phase.
+# sandboxd's cgroup (io.stat), and per warm create for a warm phase; all
+# reads of the state volume's disk, by any reader, and the time they took
+# (/proc/diskstats); the file pages sandboxd read back after reclaim
+# (workingset_refault_file); how long it was throttled; and how much of
+# each worker's WAL was in the page cache at the phase's first and last
+# sample. Each worker's own number follows the sum. A worker with no
+# number ("?") makes the sum "at least" the others' and drops the per
+# create figure; with no worker's, "unknown". Nothing when no worker has
+# the phase.
 io_phase_brief() {
   io_phase_table "$2" "$1" | awk -v want="$3" -v labels="$(phase_labels)" '
     BEGIN { n = split(labels, l, ";"); for (i = 1; i <= n; i++) { k = index(l[i], "="); L[substr(l[i], 1, k - 1)] = substr(l[i], k + 1) } }
     $2 != want { next }
     { for (i = 3; i <= NF; i++) { k = index($i, "="); v[substr($i, 1, k - 1)] = substr($i, k + 1) }
-      w++; creates = v["creates"]
-      add("r", v["rios"]); add("f", v["refaults"]); add("t", v["throttled_ms"])
-      each["r"] = each["r"] sprintf("%s%s %s", (w > 1 ? ", " : ""), $1, v["rios"])
-      each["f"] = each["f"] sprintf("%s%s %s", (w > 1 ? ", " : ""), $1, v["refaults"])
-      each["t"] = each["t"] sprintf("%s%s %s", (w > 1 ? ", " : ""), $1, v["throttled_ms"])
-      wal = wal sprintf("%s%s %s -> %s of %s bytes", (w > 1 ? ", " : ""), $1, v["wal_first"], v["wal_last"], v["wal_size"]) }
-    function add(k, n) { if (n ~ /^-?[0-9]+$/) { sum[k] += n; known[k] = 1 } }
-    function total(k) { return (k in known) ? sum[k] : "unknown" }
+      w++; creates = v["creates"]; sep = (w > 1 ? ", " : "")
+      add("r", v["rios"]); add("d", v["disk_reads"]); add("m", v["disk_read_ms"]); add("f", v["refaults"]); add("t", v["throttled_ms"])
+      each["r"] = each["r"] sep $1 " " v["rios"]
+      each["d"] = each["d"] sep $1 " " v["disk_reads"] " in " v["disk_read_ms"] " ms"
+      each["f"] = each["f"] sep $1 " " v["refaults"]
+      each["t"] = each["t"] sep $1 " " v["throttled_ms"]
+      wal = wal sprintf("%s%s %s -> %s of %s bytes", sep, $1, v["wal_first"], v["wal_last"], v["wal_size"]) }
+    function add(k, n) { if (n ~ /^-?[0-9]+$/) { sum[k] += n; known[k] = 1 } else part[k] = 1 }
+    function total(k) { return !(k in known) ? "unknown" : (k in part) ? "at least " sum[k] : sum[k] }
     END {
       if (!w) exit
       per = ""
-      if ((want != "cycles") && ("r" in known) && creates ~ /^[1-9][0-9]*$/) per = sprintf(", %.1f per warm create of %d", sum["r"] / creates, creates)
-      printf "%s: disk reads charged to sandboxd %s%s (%s); file pages read back after reclaim %s (%s); throttled %s ms (%s); WAL in the page cache, first -> last sample: %s\n",
-        L[want], total("r"), per, each["r"], total("f"), each["f"], total("t"), each["t"], wal }'
+      if ((want != "cycles") && ("r" in known) && !("r" in part) && creates ~ /^[1-9][0-9]*$/) per = sprintf(", %.1f per warm create of %d", sum["r"] / creates, creates)
+      printf "%s: disk reads charged to sandboxd %s%s (%s); state volume disk reads by all readers (diskstats) %s, %s ms in all (%s); file pages read back after reclaim %s (%s); throttled %s ms (%s); WAL in the page cache, first -> last sample: %s\n",
+        L[want], total("r"), per, each["r"], total("d"), total("m"), each["d"], total("f"), each["f"], total("t"), each["t"], wal }'
 }
 # WAL_LOOK: what warm-wal.sh runs in each worker's runtime container at a
 # warm phase's first hit: how much of the store's WAL is in the page cache,
@@ -1332,23 +1346,27 @@ WAL_READ='cat /var/lib/sandboxd/state.db-wal > /dev/null'
 # --before-warm runs at each warm phase's first hit, with its tag (with
 # M2E_SPA_DIAG or M2E_SPA_WAL_WARM): WAL_LOOK in each pod's runtime
 # container; for WALWARM a look, WAL_READ in the agent container, and a
-# look again. The graded phase (MAIN) is only looked at. All pods at once,
-# each call cut at 8 s (20 s for WALWARM, whose settle is 30 s).
+# look again. The graded phase (MAIN) is only looked at. All pods at once.
+# The script runs here, beside the bench (it does not hold the bench up),
+# and WALWARM's read must end inside that phase's 30 s settle: so bounded
+# (the kit's own, copied in) kills each call at its time, a look at 8 s
+# and the read at 10 s, 26 s at most for a worker.
 warm_wal_script() {
   local f="$1" p
   shift
   {
     echo '#!/usr/bin/env bash'
     echo '# m2-eks.sh kvm-n1: the store WAL in the page cache before a warm phase ($1: its tag).'
-    echo 'tag="${1:-MAIN}"; t=8s; [[ "$tag" == WALWARM ]] && t=20s'
+    echo 'tag="${1:-MAIN}"'
+    declare -f bounded
     printf 's=%q\nrd=%q\n' "$WAL_LOOK" "$WAL_READ"
-    printf 'k() { kubectl --kubeconfig %q --request-timeout="$t" -n %q "$@"; }\n' "$sd/kubeconfig" "$workers"
-    printf 'look() { k exec "$1" -c runtime -- sh -c "$s" sh %q 2>&1 | tail -n 1; }\n' "$WALCORE_POD"
+    printf 'k() { local t="$1"; shift; bounded "$t" kubectl --kubeconfig %q -n %q "$@"; }\n' "$sd/kubeconfig" "$workers"
+    printf 'look() { local o; o="$(k 8 exec "$1" -c runtime -- sh -c "$s" sh %q 2>&1 | tail -n 1)"; echo "${o:-no answer in 8 s}"; }\n' "$WALCORE_POD"
     echo 'one() {'
     echo '  if [[ "$tag" != WALWARM ]]; then echo "$1: $(look "$1")"; return; fi'
     echo '  local b r=""'
     echo '  b=$(look "$1")'
-    echo '  k exec "$1" -c agent -- sh -c "$rd" > /dev/null 2>&1 || r="the read failed; "'
+    echo '  k 10 exec "$1" -c agent -- sh -c "$rd" > /dev/null 2>&1 || r="the read failed or took over 10 s; "'
     echo '  echo "$1: ${r}before the read: $b; after: $(look "$1")"'
     echo '}'
     for p in "$@"; do printf 'one %q &\n' "$p"; done
@@ -1409,10 +1427,11 @@ step_kvm_n1() {
   # evidence/kvm-n1/io-<pod>.txt), cut into the bench's phases by its MARK
   # lines: kvm-n1-diag-io gives each worker's in short, and
   # kvm-n1-diag-<phase> (early, cycles, graded, after) each phase's disk
-  # reads charged to sandboxd, refaults, throttling and WAL in the page
-  # cache. M2E_SPA_WAL_WARM=1: one more warm phase after the graded one
-  # (--walwarm-phase 1, "SPA WALWARM"), with each worker's WAL read into the
-  # page cache in its 30 s settle. With either, walcore goes into each
+  # reads charged to sandboxd, all reads of the state volume's disk,
+  # refaults, throttling and WAL in the page cache. M2E_SPA_WAL_WARM=1: one
+  # more warm phase after the graded one (--walwarm-phase 1, "SPA
+  # WALWARM"), with each worker's WAL read into the page cache in its 30 s
+  # settle. With either, walcore goes into each
   # worker (walcore_ship, evidence/kvm-n1/walcore.txt), and warm-wal.sh
   # (WAL_LOOK) says how much of the WAL is cached at each warm phase's
   # first hit; for the graded phase it only looks. Each extra warm phase
@@ -1456,12 +1475,14 @@ step_kvm_n1() {
     fi
     if [[ "$diag" == 1 ]]; then
       result INFO kvm-n1-diag-io "$(io_brief "$out" "$out/spa.txt")"
-      # One line a phase the bench marked (none for one it did not).
-      line="$(io_phase_brief "$out" "$out/spa.txt" early)"; [[ -z "$line" ]] || result INFO kvm-n1-diag-early "$line"
-      line="$(io_phase_brief "$out" "$out/spa.txt" cycles)"; [[ -z "$line" ]] || result INFO kvm-n1-diag-cycles "$line"
-      line="$(io_phase_brief "$out" "$out/spa.txt" graded)"; [[ -z "$line" ]] || result INFO kvm-n1-diag-graded "$line"
-      line="$(io_phase_brief "$out" "$out/spa.txt" after)"; [[ -z "$line" ]] || result INFO kvm-n1-diag-after "$line"
-      line="$(io_phase_brief "$out" "$out/spa.txt" whole)"; [[ -z "$line" ]] || result INFO kvm-n1-diag-whole "$line"
+      # One line a phase the bench marked (none for one it did not). These
+      # are INFO: a brief that fails gives no line, and the step's graded
+      # checks below still run.
+      line="$(io_phase_brief "$out" "$out/spa.txt" early)" || line=""; [[ -z "$line" ]] || result INFO kvm-n1-diag-early "$line"
+      line="$(io_phase_brief "$out" "$out/spa.txt" cycles)" || line=""; [[ -z "$line" ]] || result INFO kvm-n1-diag-cycles "$line"
+      line="$(io_phase_brief "$out" "$out/spa.txt" graded)" || line=""; [[ -z "$line" ]] || result INFO kvm-n1-diag-graded "$line"
+      line="$(io_phase_brief "$out" "$out/spa.txt" after)" || line=""; [[ -z "$line" ]] || result INFO kvm-n1-diag-after "$line"
+      line="$(io_phase_brief "$out" "$out/spa.txt" whole)" || line=""; [[ -z "$line" ]] || result INFO kvm-n1-diag-whole "$line"
     fi
   fi
   bench_up firecracker
@@ -1838,18 +1859,18 @@ pf_cost() {
 # their local parts run for real, as a dry run would otherwise skip them.
 # walcore: built from the build commit for the workers (linux/amd64,
 # static; walcore_ship copies it in) and checked to be that, and built for
-# this machine too and run on a real file: 64 KiB just written, so in the
-# page cache (the shipped build itself runs too when this machine is
-# linux/amd64). Neither worker image has fincore, which an earlier
-# version counted on and never had (its preflight tried a fake folder,
-# not the tool). Then on a small fake tree with that real file as its WAL:
-# IO_SAMPLER for 2 s with the real walcore, WAL_LOOK with it, and
+# this machine too and run on a real file: 64 KiB just written and read
+# back, so in the page cache (up to three counts; the shipped build itself
+# runs too when this machine is linux/amd64). Neither worker image has
+# fincore, which an earlier version counted on and never had (its
+# preflight tried a fake folder, not the tool). Then on a small fake tree with that real file as its WAL:
+# IO_SAMPLER for 3 s with the real walcore, WAL_LOOK with it, and
 # io_brief, io_phase_brief and phase_order_brief on canned lines with
 # phase marks; warm-wal.sh written and parsed, spa-pod.sh parsed, and
 # spa-bench.py compiled (into the preflight folder, not a __pycache__ in
 # the checkout) and asked for the cycles phase's help.
 pf_kvm_diag() {
-  local root="$sd/preflight/diag-root" ev="$sd/preflight/diag-ev" id=0123456789abcdef got wc res t
+  local root="$sd/preflight/diag-root" ev="$sd/preflight/diag-ev" id=0123456789abcdef got wc res="" t last try
   local cg="$root/sys/fs/cgroup/cri-containerd-$id.scope" wal
   wal="$root/var/lib/sandboxd/state.db-wal"
   mkdir -p "$root/proc/self" "$root/proc/pressure" "$cg" "$root/var/lib/sandboxd" "$ev"
@@ -1858,16 +1879,23 @@ pf_kvm_diag() {
   [[ "${got:0:10}" == 7f454c4602 && "${got:36:4}" == 3e00 ]] || { echo "$sd/walcore is not a 64-bit x86 ELF program (the workers' kind): $got"; return 1; }
   pf_get walcore-host walcore_host_build || return 1
   wc="$sd/walcore-host"
-  # Written and read back just before the count, so a loaded machine has
-  # had no time to drop it from the cache.
+  # Read back just before each count, so a loaded machine has had no time
+  # to drop it from the cache; up to three counts, as one on a busy Mac
+  # has come back 0. A walcore that never counts it fails all three.
   head -c 65536 /dev/urandom > "$wal"
-  cat "$wal" > /dev/null
-  got="$("$wc" "$wal")" || { echo "walcore failed on a real file: $got"; return 1; }
-  [[ "$got" =~ \ res=([0-9]+)\ size=65536$ && "${BASH_REMATCH[1]}" -gt 0 ]] || { echo "walcore read a 64 KiB file just written as: $got"; return 1; }
-  res="${BASH_REMATCH[1]}"
+  for try in 1 2 3; do
+    cat "$wal" > /dev/null
+    got="$("$wc" "$wal")" || { echo "walcore failed on a real file: $got"; return 1; }
+    if [[ "$got" =~ \ res=([0-9]+)\ size=65536$ && "${BASH_REMATCH[1]}" -gt 0 ]]; then res="${BASH_REMATCH[1]}"; break; fi
+  done
+  [[ -n "$res" ]] || { echo "walcore read a 64 KiB file just written and read, three times, as: $got"; return 1; }
   [[ "$("$wc" "$root/var/lib/sandboxd/no-such-file")" == *" res=0 size=0" ]] || { echo "walcore on a file that is not there is not res=0 size=0"; return 1; }
   if [[ "$(uname -s) $(uname -m)" == "Linux x86_64" ]]; then
-    got="$("$sd/walcore" "$wal")" && [[ "$got" =~ \ res=[1-9][0-9]*\ size=65536$ ]] || { echo "the workers' walcore read a 64 KiB file just written as: $got"; return 1; }
+    for try in 1 2 3; do
+      cat "$wal" > /dev/null
+      got="$("$sd/walcore" "$wal")" && [[ "$got" =~ \ res=[1-9][0-9]*\ size=65536$ ]] && break
+      [[ "$try" != 3 ]] || { echo "the workers' walcore read a 64 KiB file just written and read, three times, as: $got"; return 1; }
+    done
   fi
   printf '1 0 259:1 / /var/lib/sandboxd rw - xfs /dev/x rw\n' > "$root/proc/self/mountinfo"
   printf 'Dirty: 10 kB\nWriteback: 0 kB\n' > "$root/proc/meminfo"
@@ -1879,21 +1907,26 @@ pf_kvm_diag() {
   echo 4096 > "$cg/memory.current"
   echo max > "$cg/memory.max"
   printf 'some avg10=0.00 avg60=0 avg300=0 total=1\n' > "$cg/memory.pressure"
-  sh -c "$IO_SAMPLER" sh 2 "$id" "$root" "$wc" > "$ev/io-preflight.txt" || { echo "IO_SAMPLER failed"; cat "$ev/io-preflight.txt"; return 1; }
-  grep -q "dirty_kb=10 .*disk=x reads=1 .*agent_mem=4096 .*agent_anon=2097152 .*agent_workingset_refault_file=3 agent_rios=2 agent_rkb=8 agent_nr_throttled=1 agent_throttled_usec=2500 .*wal_size=65536 wal_res=$res\$" "$ev/io-preflight.txt" ||
+  sh -c "$IO_SAMPLER" sh 3 "$id" "$root" "$wc" > "$ev/io-preflight.txt" || { echo "IO_SAMPLER failed"; cat "$ev/io-preflight.txt"; return 1; }
+  # The WAL's count is walcore's own, read and parsed (not unknown or
+  # no-walcore); it can differ from the count above by a page dropped since.
+  grep -q "dirty_kb=10 .*disk=x reads=1 read_ms=1 .*agent_mem=4096 .*agent_anon=2097152 .*agent_workingset_refault_file=3 agent_rios=2 agent_rkb=8 agent_nr_throttled=1 agent_throttled_usec=2500 .*wal_size=65536 wal_res=[0-9][0-9]*\$" "$ev/io-preflight.txt" ||
     { echo "IO_SAMPLER's sample is not as expected:"; cat "$ev/io-preflight.txt"; return 1; }
   got="$(sh -c "$WAL_LOOK" sh "$wc" "$root")"
-  [[ "$got" == "$res of 65536 bytes cached" ]] || { echo "WAL_LOOK with walcore: $got"; return 1; }
-  # Phase marks around the samples just taken: the graded phase is all of
-  # them, so its counters are 0 (the fake files do not change) and its WAL
-  # share is the real file's, as walcore counted it.
+  [[ "$got" =~ ^[0-9]+\ of\ 65536\ bytes\ cached$ ]] || { echo "WAL_LOOK with walcore: $got"; return 1; }
+  # Phase marks inside the samples just taken: the graded phase starts in
+  # the second after the first sample (a counter's change runs from the
+  # last sample before its start) and ends at the last. Its counters are 0
+  # (the fake files do not change) and its WAL share is the real file's.
   t="$(awk '/^[0-9]+ / { print $1; exit }' "$ev/io-preflight.txt")"
-  printf 'SPA EARLY warm client round trip p50=90.0 p90=91.0 n=2\nSPA warm stage svc_persist_insert p50=7.1 p90=8.0 n=2\nSPA MARK warm-creates start %s.000\nSPA MARK warm-creates end %s.000 n=2\n' "$t" "$((t + 2))" > "$ev/spa.txt"
+  last="$(awk '/^[0-9]+ / { l = $1 } END { print l }' "$ev/io-preflight.txt")"
+  (( last > t )) || { echo "IO_SAMPLER took no two samples a second apart:"; cat "$ev/io-preflight.txt"; return 1; }
+  printf 'SPA EARLY warm client round trip p50=90.0 p90=91.0 n=2\nSPA warm stage svc_persist_insert p50=7.1 p90=8.0 n=2\nSPA MARK warm-creates start %s.000\nSPA MARK warm-creates end %s.000 n=2\n' "$((t + 1))" "$last" > "$ev/spa.txt"
   got="$(io_brief "$ev" "$ev/spa.txt")"
   [[ "$got" == "preflight: graded, after pause/resume: "*" samples, node Dirty up to 10 kB (sandboxd's 0 kB), io some avg10 up to 0.50; sandboxd anon up to 2 MiB, page cache up to 0 MiB, limit none" ]] ||
     { echo "io_brief: $got"; return 1; }
   got="$(io_phase_brief "$ev" "$ev/spa.txt" graded)"
-  [[ "$got" == "graded, after pause/resume: disk reads charged to sandboxd 0, 0.0 per warm create of 2 (preflight 0);"*"WAL in the page cache, first -> last sample: preflight "*" of 65536 bytes" ]] ||
+  [[ "$got" == "graded, after pause/resume: disk reads charged to sandboxd 0, 0.0 per warm create of 2 (preflight 0); state volume disk reads by all readers (diskstats) 0, 0 ms in all (preflight 0 in 0 ms);"*"WAL in the page cache, first -> last sample: preflight "*" of 65536 bytes" ]] ||
     { echo "io_phase_brief: $got"; return 1; }
   got="$(phase_order_brief "$ev/spa.txt")"
   [[ "$got" == "warm phase before pause/resume (ungraded): client p50 90.0 ms"*"graded, after pause/resume: client p50 ? ms, insert p50 7.1 ms"* ]] || { echo "phase_order_brief: $got"; return 1; }

@@ -52,7 +52,8 @@ func TestResident(t *testing.T) {
 				t.Errorf("size %d, want %d", size, max(tc.size, 0))
 			}
 			// Written a moment ago, so in the cache: never more than the
-			// file, even with its last page counted whole.
+			// file, as its last page counts only its own bytes (the exact
+			// count is TestResidentCountsExactly, on Linux).
 			if tc.size > 0 && (res <= 0 || res > size) {
 				t.Errorf("res %d of %d, want 1..%d", res, size, size)
 			}

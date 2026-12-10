@@ -606,8 +606,10 @@ func TestM2BenchPhaseOrderControl(t *testing.T) {
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command("python3", append([]string{"-I", k8sFile(t, "m2", "spa-bench.py")}, args...)...)
+		// A settle of 0.3 s: a warm phase's counted creates must start
+		// after it (checked on the marks below).
 		cmd.Env = append(os.Environ(), "SPA_API="+srv.URL, "SPA_HOME="+home, "SPA_CYCLE_GAP=0", "SPA_EXEC_WAIT=0.2",
-			"SPA_WARM_FIRST_HIT_WAIT=0", "SPA_WARM_POLL=0", "SPA_WARM_SETTLE=0", "SPA_WARM_GAP=0")
+			"SPA_WARM_FIRST_HIT_WAIT=0", "SPA_WARM_POLL=0", "SPA_WARM_SETTLE=0.3", "SPA_WARM_GAP=0")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("spa-bench.py %v: %v\n%s", args, err, out)
@@ -650,7 +652,8 @@ func TestM2BenchPhaseOrderControl(t *testing.T) {
 	// Each phase's edges, as m2-eks.sh's io_phase_table reads them: the
 	// tag, a name, start or end, wall-clock seconds in order (never 12
 	// digits in a row, which the kit's mask would hide), and n= on a warm
-	// phase's counted creates.
+	// phase's counted creates, which start after the settle (a
+	// --before-warm script's reads, WALWARM's, fall in it, not in them).
 	for _, tc := range []struct {
 		name, out string
 		want      []string
@@ -662,6 +665,7 @@ func TestM2BenchPhaseOrderControl(t *testing.T) {
 	} {
 		var got []string
 		last := 0.0
+		times := map[string]float64{}
 		for _, l := range strings.Split(tc.out, "\n") {
 			m := benchMark.FindStringSubmatch(l)
 			if m == nil {
@@ -676,9 +680,15 @@ func TestM2BenchPhaseOrderControl(t *testing.T) {
 			}
 			last = at
 			got = append(got, m[1]+m[3])
+			times[m[1]] = at
 		}
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("%s: marks %q, want %q:\n%s", tc.name, got, tc.want, tc.out)
+		}
+		if tag := map[string]string{"early": "SPA EARLY ", "graded": "SPA "}[tc.name]; tag != "" {
+			if gap := times[tag+"MARK warm-creates start"] - times[tag+"MARK warm start"]; gap < 0.29 {
+				t.Errorf("%s: the counted creates start %.3f s after the phase, inside its 0.3 s settle:\n%s", tc.name, gap, tc.out)
+			}
 		}
 		if twelveDigits.MatchString(tc.out) {
 			t.Errorf("%s: a 12-digit number the kit's mask would hide:\n%s", tc.name, tc.out)

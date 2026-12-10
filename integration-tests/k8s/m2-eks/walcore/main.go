@@ -14,7 +14,11 @@
 // mapping of the whole file (the vmtouch method): it reads no page, so it
 // changes neither the cache nor any cgroup's memory. A file that is not
 // there, or is empty, prints res=0 size=0. A file it cannot map or ask
-// prints res=unknown and the error, and the exit code is 1.
+// prints res=unknown and the error, and the exit code is 1. So does a file
+// mincore would not tell the truth about: since Linux 5.0 it reports the
+// real pages only to a caller that owns the file, has CAP_FOWNER, or may
+// write to it, and says every page is cached to anyone else
+// (mincore_linux.go).
 //
 //	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' .
 package main
@@ -47,6 +51,9 @@ func resident(path string) (res, size int64, err error) {
 	if fi.Size() == 0 {
 		return 0, 0, nil
 	}
+	if err := mincoreTellsTheTruth(path, fi); err != nil {
+		return 0, fi.Size(), err
+	}
 	m, err := syscall.Mmap(int(f.Fd()), 0, int(fi.Size()), syscall.PROT_READ, syscall.MAP_SHARED)
 	if err != nil {
 		return 0, fi.Size(), err
@@ -57,16 +64,15 @@ func resident(path string) (res, size int64, err error) {
 	if _, _, e := syscall.Syscall(syscall.SYS_MINCORE, uintptr(unsafe.Pointer(&m[0])), uintptr(len(m)), uintptr(unsafe.Pointer(&vec[0]))); e != 0 {
 		return 0, fi.Size(), e
 	}
-	var n int64
-	for _, b := range vec {
+	for i, b := range vec {
 		// Bit 0 is "in core" on Linux and on macOS; the other bits are
 		// macOS's own (referenced, modified) and say nothing here.
 		if b&1 == 1 {
-			n++
+			// The last page counts only the bytes of the file in it.
+			res += min(page, fi.Size()-int64(i)*page)
 		}
 	}
-	// The last page is whole in the count, the file may not be.
-	return min(n*page, fi.Size()), fi.Size(), nil
+	return res, fi.Size(), nil
 }
 
 // run prints each file's line to w and returns the exit code.

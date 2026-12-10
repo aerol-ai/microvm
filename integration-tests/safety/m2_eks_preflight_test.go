@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -70,8 +69,10 @@ func m2ePrebuilt(t *testing.T) string {
 		}
 		// walcore, as walcore_build and walcore_host_build make it: for
 		// the workers (linux/amd64) and for this machine, which
-		// pf_kvm_diag runs on a real file.
-		for name, env := range map[string][]string{"walcore": {"GOOS=linux", "GOARCH=amd64"}, "walcore-host": nil} {
+		// pf_kvm_diag runs on a real file; and for linux/arm64, a 64-bit
+		// ELF program of the wrong kind for the preflight's check.
+		for name, env := range map[string][]string{"walcore": {"GOOS=linux", "GOARCH=amd64"}, "walcore-host": nil,
+			"walcore-linux-arm64": {"GOOS=linux", "GOARCH=arm64"}} {
 			cmd = exec.Command("go", "build", "-trimpath", "-o", filepath.Join(dir, name), "./integration-tests/k8s/m2-eks/walcore")
 			cmd.Dir = root
 			cmd.Env = append(append(os.Environ(), "CGO_ENABLED=0"), env...)
@@ -134,7 +135,7 @@ func m2ePreflightPre(t *testing.T, sd, dry, steps, phases string) string {
 	pre := "sd=" + shellQuote(sd) + "\ndry=" + dry + "\nsteps=(" + steps + ")\nphases=" + phases + "\nREGION=us-east-1\nHERE=" + shellQuote(k8sFile(t, "m2-eks")) + "\n" +
 		"K8S=" + shellQuote(k8sFile(t)) + "\nCOST=(python3 -I " + shellQuote(k8sFile(t, "m2-eks", "cost.py")) +
 		" --scope all --workers 3 --system 2 --system-type m7i.xlarge --kvm-type m8i.xlarge --nitro-type m7i.xlarge)\n" +
-		shellFunc(t, "m1/m1-lib.sh", "masked") + `say() { echo "SAY $*"; }
+		shellFunc(t, "m1/m1-lib.sh", "masked") + shellFunc(t, "m1/m1-lib.sh", "bounded") + `say() { echo "SAY $*"; }
 bad() { echo "BAD $*"; exit 2; }
 `
 	for _, fn := range []string{"seal_with", "envbox_seal_build", "aerolvm_build", "netprobe_build", "walcore_build", "walcore_host_build", "sha256_hex", "presign_link"} {
@@ -1091,8 +1092,9 @@ func TestM2EKSPreflightRunsTheKVMDiagnostics(t *testing.T) {
 	vars := "workers=aerolvm-workers\n" + diagKit(t)
 	fns := append(append([]string{}, m2ePreflightFns...), "pf_kvm_diag", "io_phase_table", "phase_labels", "io_brief", "io_phase_brief", "phase_order_brief", "warm_wal_script")
 	// Prebuilt folders with one walcore swapped: the workers' copy built
-	// for this machine's kind (on a Mac or an arm64 Linux, not x86 Linux),
-	// and a walcore that counts nothing cached.
+	// for linux/arm64 (a 64-bit ELF program, only not x86: the check reads
+	// the machine field), the workers' copy a script, and a walcore that
+	// counts nothing cached.
 	swapped := func(name, with string) string {
 		dir := t.TempDir()
 		for _, f := range []string{"aerolvm", "envbox-seal", "aerolvm-netprobe", "walcore", "walcore-host"} {
@@ -1109,11 +1111,12 @@ func TestM2EKSPreflightRunsTheKVMDiagnostics(t *testing.T) {
 	}
 	blind := filepath.Join(t.TempDir(), "walcore")
 	mustWrite(t, blind, "#!/bin/sh\nfor f; do s=0; [ -f \"$f\" ] && s=$(wc -c < \"$f\" | tr -d ' '); echo \"$f res=0 size=$s\"; done\n")
-	wrongKind := swapped("walcore", filepath.Join(m2ePrebuilt(t), "walcore-host"))
-	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
-		// This machine's build is the workers' kind here: a script is not.
-		wrongKind = swapped("walcore", blind)
-	}
+	// A walcore that counts the file as 0 the first time it is asked, as one
+	// did on a busy Mac, then counts for real: the preflight asks again.
+	asked := filepath.Join(t.TempDir(), "asked")
+	once := filepath.Join(t.TempDir(), "walcore")
+	mustWrite(t, once, "#!/bin/sh\nif [ ! -f "+shellQuote(asked)+" ]; then : > "+shellQuote(asked)+"; echo \"$1 res=0 size=65536\"; exit 0; fi\nexec "+
+		shellQuote(filepath.Join(m2ePrebuilt(t), "walcore-host"))+" \"$@\"\n")
 	broken := t.TempDir()
 	for _, f := range []string{"m2/spa-pod.sh", "m2/spa-bench.py", "m4/n1-stats.py"} {
 		b, err := os.ReadFile(k8sFile(t, strings.Split(f, "/")...))
@@ -1132,14 +1135,20 @@ func TestM2EKSPreflightRunsTheKVMDiagnostics(t *testing.T) {
 		name, env, steps, k8s, prebuilt string
 		want                            string // "" for not tried, "ok" for the ok line
 		code                            int
+		why                             string // for a failure, what it must say
 	}{
-		{"diag", "export M2E_SPA_DIAG=1\n", "kvm-n1", "", "", "ok", 0},
-		{"WAL warm", "export M2E_SPA_WAL_WARM=1\n", "kvm-n1", "", "", "ok", 0},
-		{"off", "", "kvm-n1", "", "", "", 0},
-		{"no kvm-n1", "export M2E_SPA_DIAG=1\n", "kvm-verify", "", "", "", 0},
-		{"a broken spa-bench.py", "export M2E_SPA_DIAG=1\n", "kvm-n1", broken, "", failed, 2},
-		{"the workers' walcore is the wrong kind", "export M2E_SPA_DIAG=1\n", "kvm-n1", "", wrongKind, failed, 2},
-		{"a walcore that counts nothing cached", "export M2E_SPA_DIAG=1\n", "kvm-n1", "", swapped("walcore-host", blind), failed, 2},
+		{"diag", "export M2E_SPA_DIAG=1\n", "kvm-n1", "", "", "ok", 0, ""},
+		{"WAL warm", "export M2E_SPA_WAL_WARM=1\n", "kvm-n1", "", "", "ok", 0, ""},
+		{"off", "", "kvm-n1", "", "", "", 0, ""},
+		{"no kvm-n1", "export M2E_SPA_DIAG=1\n", "kvm-verify", "", "", "", 0, ""},
+		{"a broken spa-bench.py", "export M2E_SPA_DIAG=1\n", "kvm-n1", broken, "", failed, 2, "spa-bench.py does not compile"},
+		{"the workers' walcore is for arm64", "export M2E_SPA_DIAG=1\n", "kvm-n1", "", swapped("walcore", filepath.Join(m2ePrebuilt(t), "walcore-linux-arm64")),
+			failed, 2, "/walcore is not a 64-bit x86 ELF program (the workers' kind): 7f454c4602"},
+		{"the workers' walcore is a script", "export M2E_SPA_DIAG=1\n", "kvm-n1", "", swapped("walcore", blind), failed, 2,
+			"/walcore is not a 64-bit x86 ELF program (the workers' kind): 23212f62696e"},
+		{"a walcore that counts 0 once, then right", "export M2E_SPA_DIAG=1\n", "kvm-n1", "", swapped("walcore-host", once), "ok", 0, ""},
+		{"a walcore that counts nothing cached", "export M2E_SPA_DIAG=1\n", "kvm-n1", "", swapped("walcore-host", blind), failed, 2,
+			"walcore read a 64 KiB file just written and read, three times, as: "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sd := t.TempDir()
@@ -1167,6 +1176,9 @@ func TestM2EKSPreflightRunsTheKVMDiagnostics(t *testing.T) {
 				}
 			} else if !strings.Contains(out, tc.want) {
 				t.Errorf("no %q in:\n%s", tc.want, out)
+			}
+			if !strings.Contains(out, tc.why) {
+				t.Errorf("no %q in:\n%s", tc.why, out)
 			}
 			if tc.code == 2 && strings.Contains(out, "n1-stats.py: FAILED") {
 				t.Errorf("the broken kit failed n1-stats.py too, not only the diagnostics:\n%s", out)
