@@ -304,6 +304,7 @@ func TestReadFlowsSkipsStrangers(t *testing.T) {
 	stale := seenFlow{id: "sb", el: egress.Elem{Src: lo, Dst: dst, Port: 1}}
 	d.statsMu.Lock()
 	d.seenRejected[stale] = time.Now().Add(-10 * time.Minute)
+	d.counted[stale.el] = countMark{read: time.Now().Add(-10 * time.Minute)}
 	d.statsMu.Unlock()
 	d.readFlows()
 	for _, e := range d.Events().TakeAllForTest() {
@@ -320,9 +321,10 @@ func TestReadFlowsSkipsStrangers(t *testing.T) {
 	}
 	d.statsMu.Lock()
 	_, kept := d.seenRejected[stale]
+	_, marked := d.counted[stale.el]
 	d.statsMu.Unlock()
-	if kept {
-		t.Fatal("a dedupe entry older than its window must be dropped")
+	if kept || marked {
+		t.Fatalf("a dedupe entry (%v) or count mark (%v) older than its window must be dropped", kept, marked)
 	}
 	d.learnMu.Lock()
 	n := len(d.learn)
