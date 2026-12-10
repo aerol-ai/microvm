@@ -7,7 +7,7 @@ import (
 )
 
 func TestProxyCacheGet(t *testing.T) {
-	pc := newProxyCache()
+	pc := newProxyCache(nil)
 
 	p1, err := pc.getForPeer("node-1", "https://localhost:8080", http.DefaultTransport)
 	if err != nil {
@@ -30,7 +30,7 @@ func TestProxyCacheGet(t *testing.T) {
 }
 
 func TestServeProxy(t *testing.T) {
-	pc := newProxyCache()
+	pc := newProxyCache(nil)
 	req := httptest.NewRequest("GET", "http://example.com/foo", nil)
 	w := httptest.NewRecorder()
 

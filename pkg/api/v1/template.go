@@ -329,7 +329,7 @@ func templatePeerRequest(c cluster.Client, parent *http.Request, raw []byte, pee
 	if ct := parent.Header.Get("Content-Type"); ct != "" {
 		req.Header.Set("Content-Type", ct)
 	}
-	resp, err := client.Do(req)
+	resp, err := cluster.DoPeer(client, req)
 	if err != nil {
 		return 0, nil, nil, err
 	}

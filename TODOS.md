@@ -1461,46 +1461,6 @@ the skip.
 
 ---
 
-## Peer-call errors keep the peer's URL; strip it in one place (API, cluster)
-
-- **What:** net/http's `*url.Error` puts the request's URL, a peer's
-  internal address, in the text, and several peer calls in
-  `internal/cluster` wrap it as is. #1735 dropped it on the paths it
-  covers: the leader forward's TLS and deadline errors, the agent's TLS
-  errors, and fixed words for any transport error in the reserve answer
-  (`clustercreate.Prepare`, every surface) and the v1 promote answer
-  (`writePromoteError`). Legs it left:
-  - The v1 seal step: a v1 create whose seal reads placements
-    (`AuthoritativePlacementsByIDs` in `internal/cluster/client.go`
-    wraps the raw transport error) answers a 500 with `FormatSealError`
-    (`pkg/api/v1/cluster_handler.go`), which sends the whole error.
-  - The facade promote and seal steps on a worker or ingress node:
-    Daytona, E2B and Runloop answer `clustercreate.CreateOnSelectedNode`
-    errors through `Classify` (for example `writeStoreAwareError` in
-    `pkg/api/e2b/errors.go`). `Agent.RecordPlacement` and the agent's
-    pre-seal read (`Agent.AuthoritativePlacementsByIDs`) return the raw
-    transport error for a reset, a dial or a deadline, so the answer is a
-    400 with `Post "https://10.0.3.17:7443/internal/apply": connection
-    reset by peer`, and a 400 tells SDKs not to retry.
-- **Why:** a tenant can read a node's internal address in those answers,
-  and the facade 400 turns a retryable failure into a final one.
-- **Fix ideas:** strip the URL in one place in `internal/cluster`: apply
-  `withoutURL` (`internal/cluster/peer_tls_error.go`) at every peer
-  call's transport error, or wrap the peer clients' transports so they
-  never return a `*url.Error` with a peer URL. Map a transport failure to
-  a fixed, retryable error that `Classify` answers as 503 with
-  Retry-After, not the catch-all 400; then route the seal failure
-  through `Classify` like the promote failure.
-- **Where to start:** `AuthoritativePlacementsByIDs` in
-  `internal/cluster/client.go`; `RecordPlacement` and
-  `AuthoritativePlacementsByIDs` on `Agent` in `internal/cluster/agent.go`;
-  `CreateOnSelectedNode` in `pkg/api/clustercreate/clustercreate.go`;
-  `FormatSealError` in `pkg/api/clustercreate/overlap.go`; `withoutURL`
-  in `internal/cluster/peer_tls_error.go`.
-- **Effort:** human S / CC S. **Priority:** P2.
-
----
-
 ## Recreate moves and dead-owner failover carry no audit records (audit)
 
 - **What:** only a snapshot move (`ExportMove` / `ImportMove` in

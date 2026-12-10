@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1550,10 +1549,17 @@ func TestWritePromoteErrorUsesTheAPITable(t *testing.T) {
 			http.StatusServiceUnavailable, strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), []string{"10.0.3.17", "7443"}, ""},
 		{"cluster TLS", fmt.Errorf("%w: leader-forward apply: tls: failed to verify certificate: x509: certificate is valid for node-7.internal, not 10.0.3.17", cluster.ErrClusterTLS),
 			http.StatusInternalServerError, "", []string{"x509", "node-7", "10.0.3.17"}, ""},
-		{"commit deadline during a slow leader's forward", fmt.Errorf("cluster: leader-forward apply: %w", &url.Error{Op: "Post", URL: "https://10.0.3.17:7443/internal/apply", Err: context.DeadlineExceeded}),
-			http.StatusServiceUnavailable, strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), []string{"10.0.3.17", "7443"}, "cluster: placement commit failed: a call between cluster nodes failed; retry shortly"},
-		{"raw transport error from an agent", &url.Error{Op: "Post", URL: "https://10.0.3.17:7443/v1/cluster/internal/apply", Err: errors.New("read: connection reset by peer")},
-			http.StatusServiceUnavailable, strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), []string{"10.0.3.17", "7443"}, "cluster: placement commit failed: a call between cluster nodes failed; retry shortly"},
+		// The errors cluster.DoPeer returns for a slow leader and for an
+		// agent whose server dropped the call: the commit may have run, so
+		// the API table's 504 or 502, never a 503.
+		{"commit deadline during a slow leader's forward", fmt.Errorf("cluster: leader-forward apply: %w", fmt.Errorf("%w: %w", cluster.ErrPeerReplyLost, context.DeadlineExceeded)),
+			http.StatusGatewayTimeout, "", nil, "a call between cluster nodes timed out; it may have run"},
+		{"reply lost from an agent's server", fmt.Errorf("%w: %w", cluster.ErrPeerReplyLost, io.EOF),
+			http.StatusBadGateway, "", nil, "a call between cluster nodes failed; it may have run"},
+		// The commit's deadline ended in a Raft apply on this node: the
+		// local create is rolled back first, so the fixed 503.
+		{"commit deadline on this node", fmt.Errorf("raft apply: %w", context.DeadlineExceeded),
+			http.StatusServiceUnavailable, strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), []string{"deadline"}, "cluster: placement commit failed: a call between cluster nodes failed; retry shortly"},
 		{"unknown", errors.New("raft commit timed out"), http.StatusServiceUnavailable, "", nil, "cluster: placement commit failed: raft commit timed out"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
