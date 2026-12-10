@@ -1818,9 +1818,10 @@ or the machines are not on AWS. --skip-signatures reports the image check
 as skipped, for images you built yourself.
 
 A probe runtime is skipped the same way when the create policy does not
-allow it, or when its pool runs only sealed confidential sandboxes: the
-host cannot run a command in a sealed sandbox, so no probe can run there.
-The other runtimes are still probed. If no runtime could be probed, the
+allow it, or when every pool that offers it runs only confidential
+sandboxes, sealed or open: such a pool takes only creates with
+confidential set, and the probe is a plain create. The other runtimes
+are still probed. If no runtime could be probed, the
 run fails. If the probe lands on a sealed pool while the workers'
 settings show another pool it could run in, the rule fails: run verify
 again.

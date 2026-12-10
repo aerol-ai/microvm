@@ -759,6 +759,143 @@ func TestReleaseNonceAcrossAKeyRotation(t *testing.T) {
 	}
 }
 
+// A server that has read a rotation makes nonces with the old next key; a
+// server that has not read it yet still holds that key as its next key and
+// takes the nonce, so the guest's release does not fail for up to a signer
+// view's age after each rotation. A next key this node could not make the
+// signing key (here: one it cannot open, or one stamped further ahead than
+// any lead) is never tried.
+func TestReleaseNonceUnderTheNextKey(t *testing.T) {
+	h, _ := newReleaseHarness(t)
+	ctx := context.Background()
+	stale, err := h.svc.currentIdentitySigner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, ok := stale.set.Pending()
+	if !ok {
+		t.Fatal("the release harness has no next key")
+	}
+	nextKey, err := h.svc.openIdentityKey(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiry := time.Now().Add(releaseNonceTTL)
+	rotated := releaseNonce(cloudidentity.Signer{KeyID: next.ID, Key: nextKey}, "sb-conf", "", expiry)
+	if _, err := h.svc.checkReleaseNonceAnyKey(stale, rotated, "sb-conf", "", time.Now()); err != nil {
+		t.Fatalf("a nonce under the next key, on a server that has not read the rotation: %v", err)
+	}
+	if _, err := h.svc.checkReleaseNonceAnyKey(stale, rotated, "sb-other", "", time.Now()); !errors.Is(err, errReleaseNonceMAC) {
+		t.Fatalf("the next key's nonce for another sandbox = %v", err)
+	}
+
+	foreignKey := mustRSAKey(t)
+	foreign, err := cloudidentity.NewKeyRecord(foreignKey, time.Now(), newTestCipher(t).EncryptWithAAD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign.NotBeforeUnixNano = time.Now().UnixNano()
+	farAhead := next.Clone()
+	farAhead.NotBeforeUnixNano = time.Now().Add(cloudidentity.MaxNextKeyLead + identityNextKeyClockSkew + time.Hour).UnixNano()
+	for name, tc := range map[string]struct {
+		rec cloudidentity.KeyRecord
+		key cloudidentity.Signer
+	}{
+		"a next key this node cannot open":     {foreign, cloudidentity.Signer{KeyID: foreign.ID, Key: foreignKey}},
+		"a next key further ahead than a lead": {farAhead, cloudidentity.Signer{KeyID: next.ID, Key: nextKey}},
+	} {
+		set, err := stale.set.WithPending(tc.rec, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		view := &identitySigner{set: set, signer: stale.signer, loadedAt: stale.loadedAt}
+		nonce := releaseNonce(tc.key, "sb-conf", "", expiry)
+		if _, err := h.svc.checkReleaseNonceAnyKey(view, nonce, "sb-conf", "", time.Now()); !errors.Is(err, errReleaseNonceMAC) {
+			t.Errorf("%s: nonce = %v, want refused", name, err)
+		}
+	}
+}
+
+// Once servers sign, a next key sealed with the shared key (the ring,
+// which workers hold too) never counts for a release nonce, even though
+// this server opens it: a worker could have made the nonce. Without the
+// seal rule the loop's own open would take it, so this case is the one
+// that holds the rule.
+func TestReleaseNonceRefusesARingSealedNextKeyOnceServersSign(t *testing.T) {
+	h, worker, _, _ := identityPair(t)
+	ctx := context.Background()
+	if err := h.svc.EnsureIdentityKeysReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	turnOnServerSigning(t, h.svc, time.Now())
+	if err := h.svc.UpkeepServerIdentityKeys(ctx); err != nil {
+		t.Fatal(err)
+	}
+	h.svc.identity.signer.Store(nil)
+	cur, err := h.svc.currentIdentitySigner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active, _ := cur.set.Active(); active.Seal != cloudidentity.SealServer {
+		t.Fatalf("the active key is sealed %q, want %q", active.Seal, cloudidentity.SealServer)
+	}
+	ringKey := mustRSAKey(t)
+	ringRec, err := cloudidentity.NewKeyRecord(ringKey, time.Now(), h.svc.cipher.EncryptWithAAD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ringRec.NotBeforeUnixNano = time.Now().Add(15 * time.Minute).UnixNano()
+	if _, err := worker.openIdentityKey(ringRec); err != nil {
+		t.Fatalf("the worker cannot open the ring-sealed next key, so the case proves nothing: %v", err)
+	}
+	if _, err := h.svc.openIdentityKey(ringRec); err != nil {
+		t.Fatalf("the server cannot open the ring-sealed next key, so the case proves nothing: %v", err)
+	}
+	set, err := cur.set.WithPending(ringRec, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := &identitySigner{set: set, signer: cur.signer, loadedAt: cur.loadedAt}
+	nonce := releaseNonce(cloudidentity.Signer{KeyID: ringRec.ID, Key: ringKey}, "sb-conf", "inc-1", time.Now().Add(releaseNonceTTL))
+	if _, err := h.svc.checkReleaseNonceAnyKey(view, nonce, "sb-conf", "inc-1", time.Now()); !errors.Is(err, errReleaseNonceMAC) {
+		t.Fatalf("a nonce under a ring-sealed next key once servers sign = %v, want refused", err)
+	}
+}
+
+// A nonce that fails the active key opens the next key once, not once to
+// check it and again to try it. Opening a 2048-bit RSA key is most of the
+// cost of a refused nonce, so the check, counted in allocations, must stay
+// well under two opens.
+func TestReleaseNonceOpensTheNextKeyOnce(t *testing.T) {
+	h, _ := newReleaseHarness(t)
+	cur, err := h.svc.currentIdentitySigner(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, ok := cur.set.Pending()
+	if !ok {
+		t.Fatal("the release harness has no next key")
+	}
+	if len(cur.set.Keys) != 2 {
+		t.Fatalf("keys = %d, want the active and the next key only", len(cur.set.Keys))
+	}
+	bad := releaseNonce(cloudidentity.Signer{KeyID: "other", Key: mustRSAKey(t)}, "sb-conf", "", time.Now().Add(releaseNonceTTL))
+	open := testing.AllocsPerRun(20, func() {
+		if _, err := h.svc.openIdentityKey(next); err != nil {
+			t.Fatal(err)
+		}
+	})
+	check := testing.AllocsPerRun(20, func() {
+		if _, err := h.svc.checkReleaseNonceAnyKey(cur, bad, "sb-conf", "", time.Now()); !errors.Is(err, errReleaseNonceMAC) {
+			t.Fatalf("a nonce under no key of the set = %v", err)
+		}
+	})
+	t.Logf("allocations: one open of the next key %.0f, a refused nonce %.0f", open, check)
+	if check >= 1.5*open {
+		t.Fatalf("a refused nonce made %.0f allocations, one open of the next key %.0f: the next key is opened more than once", check, open)
+	}
+}
+
 // The server's own toolboxd names the agent it releases to when no list is
 // set; neither set, it releases to none.
 func TestReleaseAgents(t *testing.T) {

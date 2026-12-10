@@ -838,6 +838,7 @@ func TestK8sSealedPoolsFor(t *testing.T) {
 	}{
 		{"KMS, so sealed by default", []k8sPod{k8sWorkerPod("c-0", "conf", kms...)}, "sealed [conf], unknown []"},
 		{"sealed by name, without KMS", []k8sPod{k8sWorkerPod("c-0", "conf", with(conf, "SB_FIRECRACKER_NITRO_PROFILE", " Sealed ")...)}, "sealed [conf], unknown []"},
+		{"sealed by name, the KMS key from a Secret", []k8sPod{k8sWorkerPod("c-0", "conf", with(conf, "SB_FIRECRACKER_NITRO_PROFILE", "sealed", "SB_CONFIDENTIAL_KMS_KEY_ARN", k8sFromSecret)...)}, "sealed [conf], unknown []"},
 		{"KMS with the open profile", []k8sPod{k8sWorkerPod("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", "open")...)}, "sealed [], unknown []"},
 		{"confidential without KMS is open", []k8sPod{k8sWorkerPod("c-0", "conf", conf...)}, "sealed [], unknown []"},
 		{"direct mode", []k8sPod{k8sWorkerPod("n-0", "nitro", with(kms, "SB_FIRECRACKER_NITRO_MODE", "direct")...)}, "sealed [], unknown []"},
@@ -878,20 +879,38 @@ func TestK8sProbeRunsTheSealedProbe(t *testing.T) {
 	checks := k8sProbe(context.Background(), f.env(), pods, base)
 	if len(checks) != 2 || checks[0].Name != nitro || checks[0].Result != k8sSkip ||
 		!strings.HasPrefix(checks[0].Detail, "worker pool conf runs only confidential") ||
-		!strings.HasSuffix(checks[0].Detail, "; pass --sealed-probe to test it from inside a sealed sandbox") ||
+		!strings.HasSuffix(checks[0].Detail, "; pass --sealed-probe to test the sealed worker pool conf from inside a sealed sandbox") ||
 		checks[1].Detail != k8sNothingProbed {
 		t.Fatalf("without the flag: %+v", checks)
 	}
-	// An open pool is skipped too, but the sealed probe never lands there,
-	// so its skip says nothing of it, with the flag or without.
-	open := []k8sPod{sealedWorker(t, "o-0", "open", "node-o", "10.0.1.9", "SB_FIRECRACKER_NITRO_PROFILE", "open")}
-	for _, sealed := range []bool{false, true} {
-		o := base
-		o.sealedProbe = sealed
-		checks := k8sProbe(context.Background(), f.env(), open, o)
-		if checks[0].Name != nitro || checks[0].Result != k8sSkip || !strings.HasSuffix(checks[0].Detail, "(read from the workers' settings; no probe sandbox was made)") {
-			t.Fatalf("an open pool, --sealed-probe %v: %+v", sealed, checks)
+	// Every confidential pool is skipped, open ones too, but the sealed
+	// probe never lands on an open pool: the hint names only the pools it
+	// can test, sealed or hidden, and an open pool alone gets none.
+	open := sealedWorker(t, "o-0", "open", "node-o", "10.0.1.9", "SB_FIRECRACKER_NITRO_PROFILE", "open")
+	hidden := sealedWorker(t, "h-0", "hidden", "node-h", "10.0.1.8", "SB_FIRECRACKER_NITRO_PROFILE", k8sFromSecret)
+	hidden2 := sealedWorker(t, "i-0", "hidden-2", "node-i", "10.0.1.7", "SB_FIRECRACKER_NITRO_PROFILE", k8sFromSecret)
+	for _, tc := range []struct {
+		name string
+		pods []k8sPod
+		ends string
+	}{
+		{"an open pool", []k8sPod{open}, "(read from the workers' settings; no probe sandbox was made)"},
+		{"a sealed pool beside an open one", []k8sPod{pods[0], open}, "; pass --sealed-probe to test the sealed worker pool conf from inside a sealed sandbox"},
+		{"a pool whose profile is from a Secret", []k8sPod{hidden}, "; pass --sealed-probe to test worker pool hidden (it may be sealed: its settings are hidden) from inside a sealed sandbox"},
+		{"sealed, open and two hidden pools", []k8sPod{pods[0], open, hidden, hidden2},
+			"; pass --sealed-probe to test the sealed worker pool conf and worker pools hidden, hidden-2 (they may be sealed: their settings are hidden) from inside a sealed sandbox"},
+	} {
+		checks := k8sProbe(context.Background(), f.env(), tc.pods, base)
+		if checks[0].Name != nitro || checks[0].Result != k8sSkip || !strings.HasPrefix(checks[0].Detail, "worker pool") || !strings.HasSuffix(checks[0].Detail, tc.ends) {
+			t.Fatalf("%s: %+v", tc.name, checks)
 		}
+	}
+	// With the flag, an open pool's skip names no sealed probe either.
+	onlyOpen := base
+	onlyOpen.sealedProbe = true
+	if checks := k8sProbe(context.Background(), f.env(), []k8sPod{open}, onlyOpen); checks[0].Name != nitro ||
+		!strings.HasSuffix(checks[0].Detail, "(read from the workers' settings; no probe sandbox was made)") {
+		t.Fatalf("an open pool, with --sealed-probe: %+v", checks)
 	}
 
 	with := base
@@ -917,7 +936,7 @@ func TestK8sProbeRunsTheSealedProbe(t *testing.T) {
 	env.cosignDigest, env.sealedProbe = fake.cosignDigest, fake.sealedProbe
 	checks = k8sProbe(context.Background(), env, pods, with)
 	got := k8sResults(checks)
-	if !strings.HasPrefix(got[k8sSealedRuleName()], "pass: ") || !strings.HasSuffix(got[nitro], "; the sealed probe tests it from inside a sealed sandbox ("+k8sSealedRuleName()+")") {
+	if !strings.HasPrefix(got[k8sSealedRuleName()], "pass: ") || !strings.HasSuffix(got[nitro], "; the sealed probe tests the sealed worker pool conf from inside a sealed sandbox ("+k8sSealedRuleName()+")") {
 		t.Fatalf("with the flag: %v", got)
 	}
 	for _, c := range checks {

@@ -1200,6 +1200,33 @@ the skip.
 
 ---
 
+## An emergency "replace the next key" call (cloud identity)
+
+- **What:** the next signing key is sealed and stored with the active
+  key (`cloudidentity.KeyRecord.NotBeforeUnixNano`, `internal/store`
+  `identity_keys`, or the Raft FSM). If the stored keys leak, the next key
+  leaked too, and the first rotation makes that leaked key the one that
+  signs. Today the fix is two rotations one lead time apart
+  (`sandbox-cloud-identity.mdx`, "Rotating the signing key"), so a key
+  made after the leak signs only after a lead time (15 minutes by
+  default, up to 24 hours), and the leaked keys stay in the JWKS until two
+  hours after the second rotation.
+- **Why it waits:** no buyer has asked, and a leaked key keeps verifying
+  for its two hours in the JWKS whatever the rotation does: the cloud's
+  trust is the faster off switch ("Turning access off").
+- **Fix ideas:** an operator call (for example
+  `POST /v1/identity/keys/rotate` with `replace_next: true`) that drops the
+  next key and publishes a new one in the same write, so the next rotation
+  after one lead time makes a key from after the leak sign. Optionally a
+  `retire_now` that also takes the leaked keys out of the JWKS at once, for
+  operators who accept that tokens they signed stop working.
+- **Where to start:** `rotateIdentityKey` and `KeySet.WithPending` in
+  `internal/service/identity.go` and `internal/cloudidentity/keys.go`; the
+  route in `pkg/api/v1/identity.go`.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
 ## A node cut off from the servers serves an old JWKS for up to 30 minutes (cloud identity, cluster)
 
 - **What:** a node keeps the key set it read last for up to 30 minutes
@@ -1253,14 +1280,9 @@ the skip.
 ## `aerolvm k8s verify` cannot probe a sealed confidential pool's own network wall — BUILT behind `--sealed-probe` (opt-in); live PASS pending (CLI, confidential)
 
 - **What was missing:** verify's network probe runs a command in a test
-  sandbox, and a sealed confidential sandbox refuses exec. Since #1671
-  verify skips the probe on a pool that runs only sealed
-  `firecracker-nitro` sandboxes. Now a confidential node takes only
-  creates with `confidential`, and the probe is a plain create, so verify
-  skips every confidential pool, open ones too (`k8sConfidentialPoolsSkip`
-  in `cmd/aerolvm/k8s.go`). So nothing on a live install showed that a
-  confidential guest cannot reach the worker, another pod or the
-  Kubernetes API.
+  sandbox, and a sealed confidential sandbox refuses exec. So verify skips
+  the probe on a sealed pool, and nothing on a live install showed that a
+  sealed guest cannot reach the worker, another pod or the Kubernetes API.
 - **Built:** the probe program `cmd/aerolvm-netprobe` and its wire
   package `internal/netprobe`; the release's `aerolvm-netprobe` image;
   `--sealed-probe` in `cmd/aerolvm/k8s_sealedprobe.go`. verify makes a
@@ -1268,20 +1290,34 @@ the skip.
   the toolbox port proxy, and checks the guest's attestation document
   itself before it grades the tries. It tests sealed pools only
   (`k8sSealedPoolsFor`): a node runs one profile, so a sealed create
-  never lands on an open pool.
+  never lands on an open pool. An open pool is its own entry, below.
 - **Left:** a live PASS needs the Firecracker allowed-ports push (#1704)
   and the M2-on-EKS kit's `conf-wall` item. Then decide whether
-  `--sealed-probe` should be on by default for sealed pools. An open
-  confidential pool still has no probe, in verify or in the kit's
-  `verify-conf` (`integration-tests/k8s/m2-eks/README.md`). It is a
-  missing proof, not a known hole: the guest sits behind the same TAP
-  firewall as a direct-mode Nitro guest, which verify does probe
-  (`verify-nitro` passed in run m2e-1208a). An open pool needs only a
-  probe create with `confidential: {profile: "open"}` and an image named
-  by its digest.
+  `--sealed-probe` should be on by default for sealed pools.
 - **Where to start:** `k8sSealedProbe` and `k8sRunSealedProbe` in
-  `cmd/aerolvm/k8s_sealedprobe.go`; for an open pool,
-  `k8sConfidentialPoolsSkip` in `cmd/aerolvm/k8s.go`.
+  `cmd/aerolvm/k8s_sealedprobe.go`.
+
+---
+
+## `aerolvm k8s verify` cannot probe an open confidential pool's own network wall (CLI, confidential)
+
+- **What:** a confidential node takes only creates with `confidential`,
+  and verify's network probe is a plain create, so verify skips every
+  confidential pool, open ones too (`k8sConfidentialPoolsSkip` in
+  `cmd/aerolvm/k8s.go`). The sealed probe tests sealed pools only. So
+  nothing on a live install shows that an open confidential guest cannot
+  reach the worker, another pod or the Kubernetes API. The M2-on-EKS
+  kit's `verify-conf` has the same gap
+  (`integration-tests/k8s/m2-eks/README.md`).
+- **Why:** it is a missing proof, not a known hole: the guest sits behind
+  the same TAP firewall as a direct-mode Nitro guest, which verify does
+  probe (`verify-nitro` passed in run m2e-1208a).
+- **Fix ideas:** an open pool needs only a probe create with
+  `confidential: {profile: "open"}` and an image named by its digest.
+- **Where to start:** `k8sConfidentialPoolsSkip` and `k8sSealedLanding` in
+  `cmd/aerolvm/k8s.go`; `conf_proof` in
+  `integration-tests/k8s/m2-eks/proof.sh`.
+- **Effort:** human M / CC M. **Priority:** P3.
 
 ---
 

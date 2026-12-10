@@ -694,7 +694,15 @@ result INFO the-evidence-masks-it "$(grep -c 123456789012 "$sd/evidence/conf-wal
 WALL=none WALL_ID=sb-x210987654321 conf_wall the-run-role
 result INFO a-12-digit-id-from-the-note "$(cat "$sd/deleted")"
 result INFO the-note-in-evidence-is-masked "$(grep -c 210987654321 "$sd/evidence/cli.err" || true)"
-result INFO raw-files-left "$(ls "$sd"/conf-wall.raw.* "$sd/ecr-auth.json" 2>/dev/null | wc -l | tr -d ' ')"`)
+result INFO raw-files-left "$(ls "$sd"/conf-wall.raw.* "$sd/ecr-auth.json" 2>/dev/null | wc -l | tr -d ' ')"
+result INFO raw-modes-while-verify-runs "$(cat "$sd/wall-raw-modes")"
+# An ID that is not of the shape AerolVM gives never reaches drop_made's
+# unquoted loop.
+: > "$sd/deleted"
+WALL_ID='sb-*' conf_wall the-run-role
+result INFO an-odd-id-deleted "[$(cat "$sd/deleted")]"
+made 'a b'; made 'sb-0123456789abcdef'; made '$(x)'; made "$(printf 'x%.0s' {1..65})"
+result INFO made-kept "$(tr '\n' ' ' < "$sd/check-sandboxes")"`)
 	for _, w := range []string{
 		"PASS conf-wall the probe sandbox sb-w, on worker aerolvm-worker-a (pool conf): no answer from",
 		"INFO args k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --release aerolvm --cluster aerolvm --skip-signatures" +
@@ -711,13 +719,14 @@ result INFO raw-files-left "$(ls "$sd"/conf-wall.raw.* "$sd/ecr-auth.json" 2>/de
 		"INFO after-a-long-line went on, deleted [sb-w]",
 		"INFO a-12-digit-id-from-the-line sb-123456789012x", "INFO the-evidence-masks-it 0",
 		"INFO a-12-digit-id-from-the-note sb-x210987654321", "INFO the-note-in-evidence-is-masked 0", "INFO raw-files-left 0",
+		"INFO raw-modes-while-verify-runs 600 600", "INFO an-odd-id-deleted []", "INFO made-kept sb-0123456789abcdef",
 	} {
 		if !strings.Contains(got, w) {
 			t.Errorf("results lack %q:\n%s\n%s", w, got, out)
 		}
 	}
-	if n := len(regexp.MustCompile(`(?m)^(PASS|FAIL|NOT-PROVEN) conf-wall `).FindAllString(got, -1)); n != 6 {
-		t.Errorf("%d conf-wall lines, want one a run (six):\n%s", n, got)
+	if n := len(regexp.MustCompile(`(?m)^(PASS|FAIL|NOT-PROVEN) conf-wall `).FindAllString(got, -1)); n != 7 {
+		t.Errorf("%d conf-wall lines, want one a run (seven):\n%s", n, got)
 	}
 }
 

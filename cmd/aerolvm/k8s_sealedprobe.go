@@ -158,17 +158,39 @@ func k8sSealedRuleName() string {
 
 // k8sSealedProbeHint ends the address probe's skip of confidential pools
 // when one of them runs the sealed profile, or may (k8sSealedPoolsFor):
-// what to do about it, or where the sealed probe's answer is. A skip of
-// open pools only gets none, as the sealed probe's create never lands
-// there.
+// what to do about it, or where the sealed probe's answer is. It names
+// those pools, as the skip also covers open pools, which the sealed
+// probe's create never lands on. A skip of open pools only gets no hint.
 func k8sSealedProbeHint(o k8sVerifyOptions, pods []k8sPod) string {
-	if sealed, unknown := k8sSealedPoolsFor(pods); len(sealed) == 0 && len(unknown) == 0 {
+	sealed, unknown := k8sSealedPoolsFor(pods)
+	var which []string
+	if len(sealed) > 0 {
+		which = append(which, "the sealed "+k8sPoolList(sealed))
+	}
+	switch len(unknown) {
+	case 0:
+	case 1:
+		which = append(which, k8sPoolList(unknown)+" (it may be sealed: its settings are hidden)")
+	default:
+		which = append(which, k8sPoolList(unknown)+" (they may be sealed: their settings are hidden)")
+	}
+	if len(which) == 0 {
 		return ""
 	}
+	pools := strings.Join(which, " and ")
 	if o.sealedProbe {
-		return "; the sealed probe tests it from inside a sealed sandbox (" + k8sSealedRuleName() + ")"
+		return "; the sealed probe tests " + pools + " from inside a sealed sandbox (" + k8sSealedRuleName() + ")"
 	}
-	return "; pass --sealed-probe to test it from inside a sealed sandbox"
+	return "; pass --sealed-probe to test " + pools + " from inside a sealed sandbox"
+}
+
+// k8sPoolList names pools with no verb: "worker pool a", or "worker pools
+// a, b" (k8sPoolNames adds one).
+func k8sPoolList(pools []string) string {
+	if len(pools) == 1 {
+		return "worker pool " + pools[0]
+	}
+	return "worker pools " + strings.Join(pools, ", ")
 }
 
 // k8sReadRegistryAuth reads --sealed-probe-registry-auth-file: the
