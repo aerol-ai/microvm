@@ -497,6 +497,11 @@ func TestStartSandboxReturnsErrorWhenSandboxRouteUpsertFails(t *testing.T) {
 			http.Error(w, "boom", http.StatusInternalServerError)
 			return
 		}
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/id/") {
+			// The rollback takes back the routes, as a stop does.
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
 		t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
 	}))
 	t.Cleanup(server.Close)
@@ -519,15 +524,20 @@ func TestStartSandboxReturnsErrorWhenSandboxRouteUpsertFails(t *testing.T) {
 	if len(rt.pushes) != 0 {
 		t.Fatalf("allowlist pushes = %d, want none on failed restart", len(rt.pushes))
 	}
-	if cap := svc.Capacity(); cap.SandboxesActive != 1 || cap.ReservedCPU != 1 || cap.ReservedMemoryMB != 256 {
-		t.Fatalf("capacity snapshot after sandbox-route failure = %+v, want running reservation kept", cap)
+	// The run the start began is stopped again and gives its admission
+	// back: it used to keep running behind the stopped row.
+	if len(rt.stopRefs) != 1 || rt.stopRefs[0] != "ctr-start-sandbox-route-new" {
+		t.Fatalf("runtime Stop refs = %v, want [ctr-start-sandbox-route-new]", rt.stopRefs)
+	}
+	if cap := svc.Capacity(); cap.SandboxesActive != 0 || cap.ReservedCPU != 0 || cap.ReservedMemoryMB != 0 {
+		t.Fatalf("capacity snapshot after sandbox-route failure = %+v, want released admission", cap)
 	}
 	got, err := st.Get(ctx, "sb-start-sandbox-route-fail")
 	if err != nil {
 		t.Fatalf("store.Get() error = %v", err)
 	}
-	if got.Status != models.SandboxStatusStopped || got.ContainerID != "ctr-start-sandbox-route-old" || got.ContainerIP != "10.0.0.44" {
-		t.Fatalf("stored sandbox after failed restart = %+v, want original stopped row", got)
+	if got.Status != models.SandboxStatusError || !strings.Contains(got.LastError, "patch caddy route failed: 500") || got.ContainerID != "ctr-start-sandbox-route-old" || got.ContainerIP != "10.0.0.44" {
+		t.Fatalf("stored sandbox after failed restart = %+v, want the old row in error with the caddy failure", got)
 	}
 }
 

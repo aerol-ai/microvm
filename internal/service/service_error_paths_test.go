@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -221,12 +223,20 @@ func TestStartSandboxReturnsErrorWhenExposedPortRouteReupsertFails(t *testing.T)
 		Status:      models.SandboxStatusStarted,
 	}}
 	svc, st, _ := newServiceRuntimeHarness(t, rt)
+	var mu sync.Mutex
+	var deleted []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPatch && r.URL.Path == "/id/"+caddy.SandboxRouteID("sb-start-route-fail"):
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPatch && r.URL.Path == "/id/"+caddy.PortRouteID("sb-start-route-fail", 8080):
 			http.Error(w, "boom", http.StatusInternalServerError)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/id/"):
+			// The rollback takes back the routes, as a stop does.
+			mu.Lock()
+			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/id/"))
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
 		default:
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
@@ -281,15 +291,26 @@ func TestStartSandboxReturnsErrorWhenExposedPortRouteReupsertFails(t *testing.T)
 	if len(rt.pushes) != 0 {
 		t.Fatalf("allowlist pushes = %d, want none on failed restart", len(rt.pushes))
 	}
-	if cap := svc.Capacity(); cap.SandboxesActive != 1 || cap.ReservedCPU != 1 || cap.ReservedMemoryMB != 256 {
-		t.Fatalf("capacity snapshot after caddy failure = %+v, want running reservation kept", cap)
+	// The run the start began is stopped again and gives its admission
+	// back: it used to keep running behind the stopped row.
+	if len(rt.stopRefs) != 1 || rt.stopRefs[0] != "ctr-start-route-new" {
+		t.Fatalf("runtime Stop refs = %v, want [ctr-start-route-new]", rt.stopRefs)
+	}
+	if cap := svc.Capacity(); cap.SandboxesActive != 0 || cap.ReservedCPU != 0 || cap.ReservedMemoryMB != 0 {
+		t.Fatalf("capacity snapshot after caddy failure = %+v, want released admission", cap)
+	}
+	mu.Lock()
+	rootDeleted := slices.Contains(deleted, caddy.SandboxRouteID("sb-start-route-fail"))
+	mu.Unlock()
+	if !rootDeleted {
+		t.Fatalf("routes deleted = %v, want the public route the start wrote", deleted)
 	}
 	got, err := st.Get(ctx, "sb-start-route-fail")
 	if err != nil {
 		t.Fatalf("store.Get() error = %v", err)
 	}
-	if got.Status != models.SandboxStatusStopped || got.ContainerID != "ctr-start-route-old" || got.ContainerIP != "10.0.0.40" {
-		t.Fatalf("stored sandbox after failed restart = %+v, want original stopped row", got)
+	if got.Status != models.SandboxStatusError || !strings.Contains(got.LastError, "patch caddy route failed: 500") || got.ContainerID != "ctr-start-route-old" || got.ContainerIP != "10.0.0.40" {
+		t.Fatalf("stored sandbox after failed restart = %+v, want the old row in error with the caddy failure", got)
 	}
 }
 
@@ -343,8 +364,13 @@ func TestStartSandboxReturnsErrorWhenStoreUpsertFails(t *testing.T) {
 	if len(baseRuntime.pushes) != 0 {
 		t.Fatalf("allowlist pushes = %d, want none on failed restart", len(baseRuntime.pushes))
 	}
-	if cap := svc.Capacity(); cap.SandboxesActive != 1 || cap.ReservedCPU != 1 || cap.ReservedMemoryMB != 256 {
-		t.Fatalf("capacity snapshot after store failure = %+v, want running reservation kept", cap)
+	// With the store gone the row cannot say anything, but the run is
+	// stopped and its admission given back all the same.
+	if len(baseRuntime.stopRefs) != 1 || baseRuntime.stopRefs[0] != "ctr-start-store-new" {
+		t.Fatalf("runtime Stop refs = %v, want [ctr-start-store-new]", baseRuntime.stopRefs)
+	}
+	if cap := svc.Capacity(); cap.SandboxesActive != 0 || cap.ReservedCPU != 0 || cap.ReservedMemoryMB != 0 {
+		t.Fatalf("capacity snapshot after store failure = %+v, want released admission", cap)
 	}
 }
 

@@ -1,6 +1,11 @@
 package service
 
-import "github.com/aerol-ai/microvm/pkg/models"
+import (
+	"context"
+
+	"github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/pkg/models"
+)
 
 // A Firecracker sandbox's state lives in its kept disk (on a Nitro node,
 // with the wrapped key beside it) while no VM runs: a stop keeps the disk,
@@ -36,8 +41,9 @@ import "github.com/aerol-ai/microvm/pkg/models"
 // runtimes (a Firecracker one moved here or not, a WASM one stopped or
 // passivated, a stopped isolate; CLAUDE.md non-negotiable 4): whichever
 // step fails, the start undoes what it set up (the VM, instance or loaded
-// bundle, a TAP, the admission, mounts and egress) and writes the row
-// stopped, with the error in last_error. It never
+// bundle, a TAP, the admission, mounts, egress and the routes it wrote:
+// undoStart in startSandboxLocked, for every step after the runtime's) and
+// writes the row stopped, with the error in last_error. It never
 // deletes the disk, the durable state, the row or the placement: only a
 // destroy does, or the drop of a move that did not happen (DropMove). The
 // sandbox stays on this node, owned by it, and a later start (the
@@ -57,6 +63,37 @@ func (s *Service) failedStartStatus(sb *models.Sandbox) models.SandboxStatus {
 		return models.SandboxStatusStopped
 	}
 	return models.SandboxStatusError
+}
+
+// leaveStartedAddress takes back the egress a failed start put on sb's new
+// address, once its rollback has stopped the runtime again, as a stop does.
+// A Firecracker VM keeps its slot and address while stopped, and a stop
+// only shuts a gateway-mode guest (stopSandboxLocked): so does this. A
+// container's address goes back to its engine, which can hand it on, and
+// Docker may start the container at another one. A stop has the exit event
+// tear down the row's address (markSandboxStopped), but a failed start
+// never wrote its new address to the row: so the address its rules are on
+// is torn down here, the event's way, behind the same check that no other
+// sandbox holds it now. Both steps are idempotent, so the event's teardown
+// that follows, at the same address or the row's older one, is safe.
+func (s *Service) leaveStartedAddress(ctx context.Context, rt runtime.Runtime, sb *models.Sandbox) {
+	if s.isFirecrackerSandbox(sb) {
+		s.shutStoppedGuest(rt, sb)
+		return
+	}
+	ip := sb.ContainerIP
+	cr, ok := runtime.AsContainerRuntime(rt)
+	if !ok || ip == "" {
+		return
+	}
+	if !s.ipClaimedByOther(ctx, sb.ID, ip, cr) {
+		if err := cr.ClearNetworkRules(ip); err != nil {
+			s.logger.Warn("start: network rules not cleared after a failed start", "sandbox_id", sb.ID, "ip", ip, "error", err)
+		}
+	}
+	if err := s.teardownSandboxEgress(ctx, sb, ip); err != nil {
+		s.logger.Error("egress: rules left at a failed start's address are retried by this process only", "sandbox_id", sb.ID, "ip", ip, "error", err)
+	}
 }
 
 // reconcileKeepsUnlistedFirecracker reports whether reconcile keeps sb, a
