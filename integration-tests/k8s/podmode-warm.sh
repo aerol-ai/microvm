@@ -90,7 +90,10 @@ worker_log() {
   [[ "$failed" != 0 && "$logged" == 0 ]] || return 0
   logged=1
   echo "== the worker's log"
-  k -n "$ns" logs "$release-0" -c agent --tail=80 2>&1 || true
+  # wait_parked reads /v1/metrics once a second, and each read logs a
+  # request line: left in, they push a failed park's lines out of the
+  # last 80.
+  k -n "$ns" logs "$release-0" -c agent --tail=400 2>&1 | grep -v 'path=/v1/metrics' | tail -80 || true
 }
 # shellcheck disable=SC2329 # called from the EXIT trap below
 cleanup() {
@@ -183,9 +186,13 @@ for p in json.load(sys.stdin)["items"]:
 # (kubepod poolSpawner.Park). A create in between misses. CI run
 # 48459318616 counted a refill pod that ran but was not queued yet, and
 # its next warm create made its own pod. The gauge counts every size the
-# pool parks; the worker restart below forgets a size it learned.
+# pool parks; the worker restart below forgets a size it learned. With no
+# answer from /v1/metrics it prints nothing and fails, so a dead
+# port-forward never reads as an empty pool.
 ready_parked() {
-  curl -s --max-time 10 -H "$auth" "$api/metrics" | awk '$1 == "aerolvm_kubepod_pool_parked" { n = $2 } END { print n + 0 }'
+  local m
+  m="$(curl -sf --max-time 10 -H "$auth" "$api/metrics")" || return 1
+  awk '$1 == "aerolvm_kubepod_pool_parked" { n = $2 } END { print n + 0 }' <<<"$m"
 }
 wait_parked() { # count, timeout seconds: the pool holds count parked pods ready
   for _ in $(seq 1 "$2"); do
@@ -194,9 +201,16 @@ wait_parked() { # count, timeout seconds: the pool holds count parked pods ready
   done
   return 1
 }
-# parked_why is a failed wait's reason: the pool's count, and the pods
-# Kubernetes runs.
-parked_why() { echo "the pool holds $(ready_parked) ready; running: $(parked | tr '\n' ' ')"; }
+# parked_why is a failed wait's reason: the pool's count (or that the
+# worker did not answer), and the pods Kubernetes runs.
+parked_why() {
+  local n
+  if n="$(ready_parked)"; then
+    echo "the pool holds $n ready; running: $(parked | tr '\n' ' ')"
+  else
+    echo "no answer from /v1/metrics; running: $(parked | tr '\n' ' ')"
+  fi
+}
 
 echo "== the pool parks the pinned image"
 wait_parked "$depth" 180; step $? "the pool holds $depth parked pods of $image ready" "$(parked_why)"
@@ -297,7 +311,9 @@ done
 k -n "$ns" wait --for=condition=Ready "pod/$release-0" --timeout=3m >/dev/null
 kill "$pf" 2>/dev/null
 wait "$pf" 2>/dev/null
-start_pf
+# The waits below read the new worker's /v1/metrics through this: a
+# port-forward that does not answer fails here, not as an empty pool.
+start_pf; step $? "the port-forward to the restarted worker answers on $port" "is the port in use?"
 left=""
 for _ in $(seq 1 120); do
   left="$(k -n "$sns" get pods -l aerolvm.io/warm-pool=true -o name 2>/dev/null | sed 's#pod/##' | grep -xF -f <(printf '%s\n' "$old") || true)"
