@@ -527,3 +527,26 @@ func TestSecretReplicationHTTPStatusAndCancellation(t *testing.T) {
 		t.Fatalf("pre-cancelled backoff err=%v called=%v", err, called)
 	}
 }
+
+// A peer that answers a secret call with an error status: the error names
+// the status and the peer's message, not the peer's internal URL. A seal's
+// failure reaches a v1 create's answer (FormatSealError).
+func TestSecretBlobStatusErrorsNameNoURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "disk full", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	endpoint := srv.URL + "/v1/cluster/internal/secrets/sb-1"
+	_, headErr := headSecretBlob(ctx, srv.Client(), endpoint, "", "self")
+	for name, err := range map[string]error{
+		"head":   headErr,
+		"post":   postSecretBlob(ctx, srv.Client(), endpoint, "", "self", []byte("{}")),
+		"delete": deleteSecretBlob(ctx, srv.Client(), endpoint, "", "self"),
+	} {
+		// A HEAD answer has no body, so no message.
+		if err == nil || !strings.HasPrefix(err.Error(), "peer returned 500:") || strings.Contains(err.Error(), "127.0.0.1") || strings.Contains(err.Error(), "/internal/") {
+			t.Fatalf("%s: err = %v, want the status and the message, no URL", name, err)
+		}
+	}
+}

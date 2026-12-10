@@ -14,6 +14,7 @@ func (h *handlers) clusterForwardWrap(pathKey string, local http.Handler) http.H
 		PathKey:     pathKey,
 		ResolveName: pathKey == "idOrName",
 		WriteError:  apihttp.WriteError,
+		Logger:      h.deps.Logger,
 	}, local)
 }
 
@@ -28,6 +29,7 @@ func (h *handlers) clusterDestroyForwardWrap(local http.Handler) http.Handler {
 		ResolveName: true,
 		WriteError:  apihttp.WriteError,
 		Destroy:     true,
+		Logger:      h.deps.Logger,
 	}, local)
 }
 
@@ -38,5 +40,5 @@ func (h *handlers) clusterDestroyForwardWrap(local http.Handler) http.Handler {
 func (h *handlers) snapshotForwardWrap(local http.Handler) http.Handler {
 	return clusterroute.WrapSnapshot(h.deps.Service, func(r *http.Request) string {
 		return r.PathValue("id")
-	}, apihttp.WriteError, local)
+	}, apihttp.WriteError, local, h.deps.Logger)
 }

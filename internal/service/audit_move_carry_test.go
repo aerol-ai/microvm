@@ -1870,7 +1870,7 @@ func TestRemovedRuleCatchesADroppedHandoff(t *testing.T) {
 			}
 		})
 	}
-	if droppedAuditHandoffs(nil, []string{"x"}, nil, nil, time.Time{}) != nil || droppedAuditHint(nil) != "" {
+	if droppedAuditHandoffs(nil, []string{"x"}, nil, nil, time.Time{}) != nil || droppedAuditHint(nil, nil) != "" {
 		t.Fatal("nothing recorded, nothing dropped")
 	}
 }

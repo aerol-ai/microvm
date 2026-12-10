@@ -83,7 +83,7 @@ func fetchAuditExportStatusFromPeer(ctx context.Context, client *http.Client, pa
 	if pat != "" {
 		req.Header.Set("Authorization", "Bearer "+pat)
 	}
-	resp, err := client.Do(req)
+	resp, err := DoPeer(client, req)
 	if err != nil {
 		return AuditExportStatus{}, err
 	}

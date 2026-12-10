@@ -5,11 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -314,6 +319,53 @@ func TestClassifyClusterTLSIsNotALeaderChange(t *testing.T) {
 	}
 	if leader := Classify(cluster.ErrNotLeader); leader.Message == c.Message || leader.Status == c.Status {
 		t.Fatalf("a TLS failure reads like a leader change: %+v vs %+v", c, leader)
+	}
+}
+
+// A failed call between cluster nodes gets fixed words, never the catch-all
+// 400 that tells an SDK to give up and sent the peer's address. Its status
+// says whether the peer may have run it: a 503 with Retry-After only when
+// the call never reached the peer, and a 502 (a 504 when it ran out of
+// time) when it may have run, because an SDK sends any call again after a
+// 503, a create with no name included. A sentinel that wraps such an error
+// keeps its own answer: a leader change stays the leader change, a TLS
+// failure the TLS 500.
+func TestClassifyPeerCallFailures(t *testing.T) {
+	addr := &net.TCPAddr{IP: net.ParseIP("10.0.3.17"), Port: 7443}
+	lost := func(err error) error { return fmt.Errorf("%w: %w", cluster.ErrPeerReplyLost, err) }
+	reset := lost(&net.OpError{Op: "read", Net: "tcp", Addr: addr, Err: syscall.ECONNRESET})
+	for _, tc := range []struct {
+		name       string
+		err        error
+		status     int
+		retryAfter int
+	}{
+		{"never reached: refused", fmt.Errorf("%w: %w", cluster.ErrPeerUnavailable, &net.OpError{Op: "dial", Net: "tcp", Addr: addr, Err: syscall.ECONNREFUSED}), http.StatusServiceUnavailable, cluster.LeaderChangeRetryAfterSeconds},
+		{"never reached: deadline before a connection", fmt.Errorf("%w: %w", cluster.ErrPeerUnavailable, context.DeadlineExceeded), http.StatusServiceUnavailable, cluster.LeaderChangeRetryAfterSeconds},
+		{"reply lost: reset", reset, http.StatusBadGateway, 0},
+		{"reply lost: EOF", lost(io.ErrUnexpectedEOF), http.StatusBadGateway, 0},
+		{"reply lost: caller went away", lost(context.Canceled), http.StatusBadGateway, 0},
+		{"reply lost: caller deadline", lost(context.DeadlineExceeded), http.StatusGatewayTimeout, 0},
+		{"reply lost: read timeout", lost(&net.OpError{Op: "read", Net: "tcp", Addr: addr, Err: os.ErrDeadlineExceeded}), http.StatusGatewayTimeout, 0},
+	} {
+		c := Classify(fmt.Errorf("cluster: authoritative placement read: %w", tc.err))
+		if c.Status != tc.status || c.RetryAfter != tc.retryAfter || c.Kind == ErrKindUnclassified || !c.Log {
+			t.Fatalf("%s: classification = %+v, want a logged %d with Retry-After %d", tc.name, c, tc.status, tc.retryAfter)
+		}
+		if errors.Is(tc.err, cluster.ErrPeerReplyLost) && c.Status == http.StatusServiceUnavailable {
+			t.Fatalf("%s: a call that may have run is a 503: an SDK would send a create again", tc.name)
+		}
+		if strings.Contains(c.Message, "10.0.3.17") || strings.Contains(c.Message, "reset") {
+			t.Fatalf("%s: message leaks the transport error: %q", tc.name, c.Message)
+		}
+	}
+	leader := Classify(fmt.Errorf("%w: leader-forward apply: %w", cluster.ErrNotLeader, reset))
+	if leader.Message != Classify(cluster.ErrNotLeader).Message {
+		t.Fatalf("a leader change around a peer failure = %+v, want the leader-change answer", leader)
+	}
+	tlsErr := Classify(fmt.Errorf("%w: %w", cluster.ErrClusterTLS, reset))
+	if tlsErr.Status != http.StatusInternalServerError {
+		t.Fatalf("a TLS failure around a peer failure = %+v, want the TLS 500", tlsErr)
 	}
 }
 
@@ -631,6 +683,69 @@ func TestCutEdges(t *testing.T) {
 		err := fmt.Errorf("%w: %s", models.ErrPlacementUnsatisfiable, strings.Repeat("p", n-len(prefix)))
 		if got := Classify(err).Message; len(err.Error()) != n || len(got) != want {
 			t.Errorf("placement refusal of %d bytes: sent %d, want %d", len(err.Error()), len(got), want)
+		}
+	}
+}
+
+// A write forwarded to the leader (an API token, an egress profile, an
+// identity setting, a team quota, a warm pool) that failed in its call
+// between nodes answers with its store's own 503 and Retry-After, above the
+// peer-call cases. Egress profiles, identity and team quotas put the
+// error's text in that answer. The text is cluster.DoPeer's, so it names no
+// IP or port, for a refused dial, a peer that dropped the call, and a call
+// that ran out of time. The errors come
+// from real calls to loopback peers, wrapped as the cluster client and each
+// service wrap them.
+func TestLeaderForwardedWritesNameNoAddress(t *testing.T) {
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refusedURL := "http://" + closed.Addr().String() + "/internal/apply"
+	_ = closed.Close()
+	dropped := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
+	defer dropped.Close()
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer slow.Close()
+	defer close(release)
+	call := func(client *http.Client, url string) error {
+		req, err := http.NewRequest(http.MethodPost, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = cluster.DoPeer(client, req)
+		return err
+	}
+	address := regexp.MustCompile(`\d+\.\d+\.\d+\.\d+|:\d{2,5}\b`)
+	for name, peerErr := range map[string]error{
+		"refused": call(&http.Client{}, refusedURL),
+		"dropped": call(&http.Client{}, dropped.URL+"/internal/apply"),
+		"timeout": call(&http.Client{Timeout: 100 * time.Millisecond}, slow.URL+"/internal/apply"),
+	} {
+		if !errors.Is(peerErr, cluster.ErrPeerUnavailable) && !errors.Is(peerErr, cluster.ErrPeerReplyLost) {
+			t.Fatalf("%s: DoPeer = %v, want a peer-call error", name, peerErr)
+		}
+		for what, wrap := range map[string]error{
+			"API token":      service.ErrAPITokensUnavailable,
+			"egress profile": service.ErrEgressProfileUnavailable,
+			"identity":       service.ErrIdentityUnavailable,
+			"team quota":     service.ErrTeamQuotaUnavailable,
+			"warm pool":      service.ErrWarmPoolsUnavailable,
+		} {
+			err := fmt.Errorf("%w: %v", wrap, fmt.Errorf("cluster: %s write: %w", what, peerErr))
+			cl := Classify(err)
+			if cl.Status != http.StatusServiceUnavailable || cl.RetryAfter == 0 {
+				t.Fatalf("%s %s write: answer %d (Retry-After %d), want its store's 503", name, what, cl.Status, cl.RetryAfter)
+			}
+			if address.MatchString(cl.Message) {
+				t.Fatalf("%s %s write: answer %q names an address", name, what, cl.Message)
+			}
 		}
 	}
 }

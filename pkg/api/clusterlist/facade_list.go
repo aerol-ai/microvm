@@ -74,6 +74,7 @@ func FacadeListPage[T any](r *http.Request, c cluster.Client, local []T, idFn fu
 	if len(missingOwners) > 0 {
 		cov.Missing = append(cov.Missing, missingOwners...)
 		cov.Partial = true
+		WarnMissingOwners(opts.Warn, missingOwners)
 	}
 	return items, cov, next, true
 }

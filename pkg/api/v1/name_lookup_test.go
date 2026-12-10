@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/api/clusterroute"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -152,13 +154,19 @@ func TestClusterListByName(t *testing.T) {
 		wantStatus  int
 		wantIDs     []string
 		wantForward int
+		// wantBody, when set, is the error answer; hide must not be in it.
+		wantBody, hide string
 	}{
 		{name: "owned by a peer forwards once", stub: nameLookupStubCluster{id: "sb-remote", owner: remote}, wantStatus: http.StatusOK, wantIDs: []string{"sb-remote"}, wantForward: 1},
 		{name: "owned by self answers locally", stub: nameLookupStubCluster{id: "sb-a", owner: cluster.OwnerInfo{NodeID: "node-a", IsSelf: true}}, wantStatus: http.StatusOK, wantIDs: []string{"sb-a"}},
 		{name: "unknown to the index answers locally", stub: nameLookupStubCluster{err: cluster.ErrUnknownSandbox}, wantStatus: http.StatusOK, wantIDs: []string{"sb-a"}},
 		{name: "orphaned is retryable", stub: nameLookupStubCluster{id: "sb-x", err: cluster.ErrOrphaned}, wantStatus: http.StatusServiceUnavailable},
-		{name: "control plane failure", stub: nameLookupStubCluster{err: errors.New("control plane down")}, wantStatus: http.StatusServiceUnavailable},
-		{name: "owner url unknown", stub: nameLookupStubCluster{id: "sb-remote", owner: cluster.OwnerInfo{NodeID: "node-b"}}, wantStatus: http.StatusServiceUnavailable},
+		// Tenants never see node names: the lookup error (it can quote a
+		// server's internal URL) and the owner node go to the log.
+		{name: "control plane failure", stub: nameLookupStubCluster{err: errors.New(`Post "https://10.0.3.17:7443/internal/name": EOF`)}, wantStatus: http.StatusServiceUnavailable,
+			wantBody: "cluster: sandbox name lookup failed; retry shortly", hide: "10.0.3.17"},
+		{name: "owner url unknown", stub: nameLookupStubCluster{id: "sb-remote", owner: cluster.OwnerInfo{NodeID: "node-b"}}, wantStatus: http.StatusServiceUnavailable,
+			wantBody: clusterroute.OwnerAddressUnknownMessage, hide: "node-b"},
 		{name: "forwarded request answers locally", stub: nameLookupStubCluster{id: "sb-remote", owner: remote}, forwarded: true, wantStatus: http.StatusOK, wantIDs: []string{"sb-a"}},
 	}
 	for _, tt := range tests {
@@ -186,6 +194,13 @@ func TestClusterListByName(t *testing.T) {
 			}
 			if !tt.forwarded && (stub.gotOwnerRef != "acct-a" || stub.gotName != "agent") {
 				t.Fatalf("OwnerOfName(%q, %q), want (acct-a, agent)", stub.gotOwnerRef, stub.gotName)
+			}
+			if tt.wantBody != "" {
+				var body models.ErrorResponse
+				_ = json.Unmarshal(rr.Body.Bytes(), &body)
+				if body.Error != tt.wantBody || strings.Contains(rr.Body.String(), tt.hide) {
+					t.Fatalf("answer = %s, want %q without %q", rr.Body.String(), tt.wantBody, tt.hide)
+				}
 			}
 			if tt.wantStatus != http.StatusOK {
 				return

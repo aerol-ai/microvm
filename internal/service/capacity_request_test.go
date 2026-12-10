@@ -1,11 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -152,3 +154,45 @@ func (c *topologyCluster) Members() []cluster.Member {
 }
 
 func (c *topologyCluster) LocalMembers() []cluster.Member { return c.Members() }
+
+// A large cluster with a mixed-role node: the create's refusal and the
+// health page count the node and name none (both reach callers who must not
+// see node names), and the reconcile loop's line names it for the operator.
+func TestInvalidTopologyNamesMixedNodesOnlyInTheLog(t *testing.T) {
+	svc, _, _ := newServiceRuntimeHarness(t, &recordingRuntime{managed: map[string]*models.SandboxRuntimeState{}})
+	var logs bytes.Buffer
+	svc.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	svc.cfg.EnableCluster = true
+	svc.AttachCluster(&topologyCluster{
+		Noop: cluster.NewNoop("node-01", "http://node-01", ""),
+		members: []cluster.Member{
+			{NodeID: "server-1", Role: config.NodeRoleServer, Alive: true},
+			{NodeID: "server-2", Role: config.NodeRoleServer, Alive: true},
+			{NodeID: "server-3", Role: config.NodeRoleServer, Alive: true},
+			{NodeID: "worker-1", Role: config.NodeRoleWorker, Alive: true},
+			{NodeID: "worker-2", Role: config.NodeRoleWorker, Alive: true},
+			{NodeID: "worker-3", Role: config.NodeRoleWorker, Alive: true},
+			{NodeID: "worker-4", Role: config.NodeRoleWorker, Alive: true},
+			{NodeID: "worker-5", Role: config.NodeRoleWorker, Alive: true},
+			{NodeID: "worker-6", Role: config.NodeRoleWorker, Alive: true},
+			{NodeID: "ingress-1", Role: config.NodeRoleIngress, Alive: true},
+			{NodeID: "edge-hybrid-7", Role: "worker,ingress", Alive: true},
+		},
+	})
+	ctx := context.Background()
+
+	err := svc.ClusterTopologyError()
+	if !errors.Is(err, cluster.ErrInvalidTopology) || !strings.Contains(err.Error(), "mixed=1") || strings.Contains(err.Error(), "edge-hybrid-7") {
+		t.Fatalf("ClusterTopologyError = %v, want the count and no node id", err)
+	}
+	health, herr := svc.Health(ctx)
+	if herr != nil || health.ClusterTopology == "" || strings.Contains(health.ClusterTopology, "edge-hybrid-7") {
+		t.Fatalf("Health = %+v (%v), want the topology error without the node id", health.ClusterTopology, herr)
+	}
+	if rerr := svc.Reconcile(ctx); rerr != nil {
+		t.Fatalf("Reconcile: %v", rerr)
+	}
+	if !strings.Contains(logs.String(), "cluster topology violation") || !strings.Contains(logs.String(), "mixed_nodes=edge-hybrid-7") {
+		t.Fatalf("log = %q, want the topology line naming edge-hybrid-7", logs.String())
+	}
+}

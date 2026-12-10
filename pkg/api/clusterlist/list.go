@@ -39,10 +39,8 @@ const (
 	// Coverage header names keep the /v1/sandboxes body a bare array (SDK wire
 	// compat) while making partial results observable.
 	HeaderPartial        = "X-Cluster-List-Partial"
-	HeaderMissing        = "X-Cluster-List-Missing"
 	HeaderPlacementReady = "X-Cluster-List-Placement-Ready"
 	HeaderNextPageToken  = "X-Cluster-List-Next-Page-Token"
-	HeaderAnswered       = "X-Cluster-List-Answered"
 )
 
 // Coverage reports which peers contributed to a merged list. Clients must treat
@@ -530,19 +528,18 @@ func PeerWantIDs(r *http.Request) (map[string]struct{}, error) {
 	return want, nil
 }
 
-// WriteCoverageHeaders exposes completeness without changing the JSON body shape.
+// WriteCoverageHeaders exposes completeness without changing the JSON body
+// shape. It does not write which nodes answered or are missing: the list
+// routes answer tenants, and tenants never see node names. Nothing read
+// those lists (no SDK, CLI or facade). The partial flag says a page may
+// lack sandboxes. The log names the nodes: the merge logs each peer that
+// failed (Options.Warn), and WarnMissingOwners the owners it could not ask.
 func WriteCoverageHeaders(w http.ResponseWriter, cov Coverage, nextPageToken string) {
 	if w == nil {
 		return
 	}
 	w.Header().Set(HeaderPartial, strconv.FormatBool(cov.Partial || !cov.PlacementViewReady))
 	w.Header().Set(HeaderPlacementReady, strconv.FormatBool(cov.PlacementViewReady))
-	if len(cov.Missing) > 0 {
-		w.Header().Set(HeaderMissing, strings.Join(cov.Missing, ","))
-	}
-	if len(cov.Answered) > 0 {
-		w.Header().Set(HeaderAnswered, strings.Join(cov.Answered, ","))
-	}
 	if nextPageToken != "" {
 		w.Header().Set(HeaderNextPageToken, nextPageToken)
 	}
@@ -601,7 +598,7 @@ func fetchPeerJSON(ctx context.Context, peer cluster.Member, path string, opts O
 	access, _ := controlplane.AccessFromContext(ctx)
 	cluster.StampForward(req, access)
 	cluster.SetPeerNodeIDHeader(req, opts.SelfNodeID)
-	resp, err := client.Do(req)
+	resp, err := cluster.DoPeer(client, req)
 	if err != nil {
 		return nil, err
 	}
