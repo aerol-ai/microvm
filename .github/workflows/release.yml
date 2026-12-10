@@ -937,10 +937,12 @@ jobs:
       # is generated from the tagged tree through the pkg/release type, never
       # written by hand, and hashes the install.sh shipped above. It runs
       # before the tagged copies and checksums.txt so both cover it.
+      # -firecracker-dir makes it say the release ships the Firecracker files
+      # written just above, once each one has its pinned SHA-256.
       # integration-tests/safety TestReleaseWorkflowGeneratesReleaseJSON keeps
       # it in that place.
       - name: Generate release.json
-        run: go run ./cmd/releasemeta -version "$VERSION" -install-script dist/install.sh -o dist/release.json
+        run: go run ./cmd/releasemeta -version "$VERSION" -install-script dist/install.sh -firecracker-dir dist -o dist/release.json
 
       # The operator files from setup/ (alert rules, Alertmanager config,
       # Grafana dashboards, runbooks), so nobody needs a checkout for them

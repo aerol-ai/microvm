@@ -9,7 +9,9 @@
 package upgradewire
 
 import (
+	"fmt"
 	"regexp"
+	"sort"
 	"time"
 )
 
@@ -139,6 +141,76 @@ type ApplyRequest struct {
 	// AllowUnversioned lets dev and test builds whose versions are not
 	// release tags be targets (they cannot be ordered, so no skew check).
 	AllowUnversioned bool `json:"allow_unversioned,omitempty"`
+	// FirecrackerFiles are the KVM backend's files (FirecrackerFileRe
+	// names), for every CPU type in Files, when the target's release.json
+	// says it ships them. They have a field of their own, not a place in
+	// Files: a leader or node on a release from before them ignores a
+	// field it does not know and upgrades exactly as it did, where the
+	// same names in Files would be refused as unknown files.
+	FirecrackerFiles map[string]string `json:"firecracker_files,omitempty"`
+}
+
+// FirecrackerFileRe is a FirecrackerFiles name: firecracker, jailer, the
+// guest kernel (firecracker-kernel) or the kernel's build config (the
+// kernel's name plus ".config"), for one Linux CPU type.
+var FirecrackerFileRe = regexp.MustCompile(`^(firecracker|jailer|firecracker-kernel)_linux_([a-z0-9]+)(\.config)?$`)
+
+// FirecrackerFileArch is a FirecrackerFiles name's CPU type; ok is false
+// for any other name (a .config is only the kernel's).
+func FirecrackerFileArch(name string) (arch string, ok bool) {
+	m := FirecrackerFileRe.FindStringSubmatch(name)
+	if m == nil || (m[3] != "" && m[1] != "firecracker-kernel") {
+		return "", false
+	}
+	return m[2], true
+}
+
+// firecrackerPartner is the other file of name's pair: firecracker goes
+// with jailer, and the kernel with its config. The jailer runs the
+// firecracker beside it, and a kernel cannot be checked without its own
+// config, so an upgrade swaps both or neither.
+func firecrackerPartner(name string) string {
+	m := FirecrackerFileRe.FindStringSubmatch(name)
+	if m == nil {
+		return ""
+	}
+	suffix := "_linux_" + m[2]
+	switch {
+	case m[1] == "firecracker":
+		return "jailer" + suffix
+	case m[1] == "jailer":
+		return "firecracker" + suffix
+	case m[3] != "":
+		return "firecracker-kernel" + suffix
+	}
+	return "firecracker-kernel" + suffix + ".config"
+}
+
+// CheckFirecrackerFiles checks a FirecrackerFiles map: each name is one
+// of the four files for a Linux CPU type, each hash is lower-case hex, and
+// each file comes with the other file of its pair.
+func CheckFirecrackerFiles(files map[string]string) error {
+	for _, name := range sortedNames(files) {
+		if _, ok := FirecrackerFileArch(name); !ok {
+			return fmt.Errorf("firecracker_files: %q is not a Firecracker file (firecracker, jailer, firecracker-kernel or its .config, each _linux_<arch>)", name)
+		}
+		if !SHA256Re.MatchString(files[name]) {
+			return fmt.Errorf("firecracker_files[%s]: %q is not 64 lower-case hex digits", name, files[name])
+		}
+		if p := firecrackerPartner(name); files[p] == "" {
+			return fmt.Errorf("firecracker_files names %s but not %s: the two go together", name, p)
+		}
+	}
+	return nil
+}
+
+func sortedNames(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // DefaultNodeTimeout is the per-node health deadline (eng D6).
@@ -288,6 +360,10 @@ type NodeUpgradeRequest struct {
 	Rollback         bool   `json:"rollback,omitempty"`
 	AllowUnversioned bool   `json:"allow_unversioned,omitempty"`
 	HealthTimeout    string `json:"health_timeout,omitempty"`
+	// FirecrackerFiles are the KVM backend's files, as in
+	// ApplyRequest.FirecrackerFiles: a node too old to know them ignores
+	// the field and upgrades as it did.
+	FirecrackerFiles map[string]string `json:"firecracker_files,omitempty"`
 }
 
 // NodeUpgradeResponse is one local upgrade operation.

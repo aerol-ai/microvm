@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/egress"
+	"github.com/aerol-ai/microvm/internal/nodeupgrade"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/release"
 )
@@ -211,5 +212,62 @@ func TestReadIntConst(t *testing.T) {
 				t.Fatalf("readIntConst = %d, %v; want %d", got, err, tt.want)
 			}
 		})
+	}
+}
+
+// -firecracker-dir puts firecracker_files in release.json only once every
+// pinned file is there with its pinned hash; without the flag the line is
+// left out, as before.
+func TestRunFirecrackerFiles(t *testing.T) {
+	dir := t.TempDir()
+	script := writeFile(t, dir, "install.sh", "x")
+	writeFile(t, dir, "fsm.go", "package cluster\n\nconst fsmOpsVersion = 3\n")
+	fc := filepath.Join(dir, "dist")
+	if err := os.Mkdir(fc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum := func(body string) string { s := sha256.Sum256([]byte(body)); return hex.EncodeToString(s[:]) }
+	pin := nodeupgrade.FirecrackerPin{Arch: "amd64", FirecrackerSHA256: sum("fc"), JailerSHA256: sum("jailer"),
+		KernelSHA256: sum("kernel"), KernelConfigSHA256: sum("config")}
+	old := firecrackerPins
+	firecrackerPins = func() []nodeupgrade.FirecrackerPin { return []nodeupgrade.FirecrackerPin{pin} }
+	t.Cleanup(func() { firecrackerPins = old })
+	runIt := func(extra ...string) (release.Metadata, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		args := append([]string{"-version", "v1.0.0", "-install-script", script, "-cluster-dir", dir}, extra...)
+		if code := run(args, envOf(nil), &stdout, &stderr); code != 0 {
+			return release.Metadata{}, stderr.String()
+		}
+		m, err := release.Parse(stdout.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m, ""
+	}
+	if m, msg := runIt(); msg != "" || m.FirecrackerFiles {
+		t.Fatalf("without the flag: %+v %s", m, msg)
+	}
+	if _, msg := runIt("-firecracker-dir", fc); !strings.Contains(msg, "firecracker-kernel_linux_amd64") {
+		t.Fatalf("an empty folder = %q", msg)
+	}
+	writeFile(t, fc, "firecracker_linux_amd64", "fc")
+	writeFile(t, fc, "jailer_linux_amd64", "jailer")
+	writeFile(t, fc, "firecracker-kernel_linux_amd64", "kernel")
+	writeFile(t, fc, "firecracker-kernel_linux_amd64.config", "not the config")
+	if _, msg := runIt("-firecracker-dir", fc); !strings.Contains(msg, "firecracker-kernel_linux_amd64.config has SHA-256") {
+		t.Fatalf("a file that is not the pinned one = %q", msg)
+	}
+	writeFile(t, fc, "firecracker-kernel_linux_amd64.config", "config")
+	if m, msg := runIt("-firecracker-dir", fc); msg != "" || !m.FirecrackerFiles {
+		t.Fatalf("every file there: %+v %s", m, msg)
+	}
+	// A folder where a file should be opens but does not read.
+	odd := filepath.Join(dir, "odd")
+	if err := os.MkdirAll(filepath.Join(odd, "firecracker-kernel_linux_amd64"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, msg := runIt("-firecracker-dir", odd); !strings.Contains(msg, "-firecracker-dir "+odd) {
+		t.Fatalf("a folder in place of the kernel = %q", msg)
 	}
 }

@@ -158,8 +158,9 @@ func stageSpace(p Paths, host Host, store FileStore, req StageRequest, names []s
 	return nil
 }
 
-// assetBinary is the binary an asset name carries (sandboxd, toolboxd,
-// caddy), for any CPU type, or the release metadata.
+// assetBinary is the file an asset name carries (sandboxd, toolboxd,
+// caddy, or a Firecracker role), for any CPU type, or the release
+// metadata.
 func assetBinary(asset string) string {
 	if asset == roleRelease {
 		return roleRelease
@@ -167,27 +168,37 @@ func assetBinary(asset string) string {
 	if m := assetRe.FindStringSubmatch(asset); m != nil {
 		return m[1]
 	}
+	role, _, _ := firecrackerAssetRole(asset)
+	return role
+}
+
+// installedPath is where this node keeps the file an asset carries; ""
+// for release.json, for Caddy on a node without it, and for the
+// Firecracker files on a node that runs none.
+func installedPath(p Paths, asset string) string {
+	switch role := assetBinary(asset); role {
+	case roleSandboxd, roleToolboxd, roleCaddy, roleFirecracker, roleJailer, roleKernel, roleKernelConfig:
+		return p.rolePath(role)
+	}
 	return ""
 }
 
-// installedPath is where this node keeps the binary an asset carries; ""
-// for release.json and for Caddy on a node without it.
-func installedPath(p Paths, asset string) string {
-	switch assetBinary(asset) {
-	case roleSandboxd:
-		return p.Sandboxd
-	case roleToolboxd:
-		return p.Toolboxd
-	case roleCaddy:
-		return p.Caddy
-	}
-	return ""
+// firecrackerFileEstimate stands in for a Firecracker file with nothing
+// installed to compare it with, such as another CPU type's a server keeps
+// for the workers. They are far smaller than sandboxd, so the guess for
+// sandboxd would refuse a server with room to spare.
+var firecrackerFileEstimate = map[string]uint64{
+	roleFirecracker:  32 << 20,
+	roleJailer:       32 << 20,
+	roleKernel:       128 << 20,
+	roleKernelConfig: 1 << 20,
 }
 
 // stagedSizeEstimate guesses a file's size before it is fetched: the
 // installed binary it replaces, with room to grow, else a fixed guess.
 func stagedSizeEstimate(p Paths, asset string) uint64 {
-	if assetBinary(asset) == roleRelease {
+	role := assetBinary(asset)
+	if role == roleRelease {
 		return 1 << 20
 	}
 	if dst := installedPath(p, asset); dst != "" {
@@ -195,15 +206,21 @@ func stagedSizeEstimate(p Paths, asset string) uint64 {
 			return uint64(n) + uint64(n)/4
 		}
 	}
+	if n, ok := firecrackerFileEstimate[role]; ok {
+		return n
+	}
 	return unknownFileEstimate
 }
 
-// InstalledFiles hashes the binaries this node runs now, by role
-// (sandboxd, toolboxd, caddy): what a node reports at staging so the
-// rollout keeps the previous version's files for a rollback (§6.6).
+// InstalledFiles hashes the files this node runs now, by role (sandboxd,
+// toolboxd, caddy, and the Firecracker files when it runs Firecracker on
+// KVM): what a node reports at staging so the rollout keeps the previous
+// version's files for a rollback (§6.6). A leader too old to know the
+// Firecracker roles skips them.
 func InstalledFiles(p Paths) (map[string]string, error) {
 	out := map[string]string{}
-	for role, path := range map[string]string{roleSandboxd: p.Sandboxd, roleToolboxd: p.Toolboxd, roleCaddy: p.Caddy} {
+	for _, role := range localRoles {
+		path := p.rolePath(role)
 		if path == "" {
 			continue
 		}
@@ -238,14 +255,21 @@ func LockHolder(stateDir string) (string, bool) {
 	return strings.TrimSpace(string(raw)), true
 }
 
-// PutLocalCopy puts into store the installed binary, or its *.prev, whose
+// localRoles are the files a node reports and copies from its own disk:
+// the binaries and the Firecracker files. The root helper is not one: a
+// cluster rollout does not carry it.
+var localRoles = []string{roleSandboxd, roleToolboxd, roleCaddy, roleFirecracker, roleJailer, roleKernel, roleKernelConfig}
+
+// PutLocalCopy puts into store the installed file, or its *.prev, whose
 // hash is sum, if this node has one. A rollback uses it: a node's own
 // *.prev is the previous version's file, so it needs no copy from a server.
+// A server answers a peer's copy with it too (internal/cluster).
 func PutLocalCopy(p Paths, store FileStore, sum string) bool {
 	if store.Has(sum) {
 		return true
 	}
-	for _, path := range []string{p.Sandboxd, p.Toolboxd, p.Caddy} {
+	for _, role := range localRoles {
+		path := p.rolePath(role)
 		if path == "" {
 			continue
 		}

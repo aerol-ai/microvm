@@ -901,3 +901,182 @@ func TestFirecrackerSwapAttrs(t *testing.T) {
 		t.Fatal("FirecrackerPins is not the pin list")
 	}
 }
+
+// ownPins makes s this build's own pin for amd64, as a release's
+// firecrackerPins.
+func ownPins(t *testing.T, s fcSet) {
+	t.Helper()
+	orig := firecrackerPins
+	t.Cleanup(func() { firecrackerPins = orig })
+	firecrackerPins = []FirecrackerPin{{Arch: "amd64", FirecrackerSHA256: sum(s.firecracker), JailerSHA256: sum(s.jailer),
+		KernelSHA256: sum(s.kernel), KernelConfigSHA256: sum(s.config)}}
+}
+
+// A cluster node keeps, of the Firecracker files the leader names, only
+// its own CPU type's, and only when it runs Firecracker on KVM: a node
+// that runs none downloads none.
+func TestFirecrackerInstallSet(t *testing.T) {
+	h := strings.Repeat("a", 64)
+	files := map[string]string{
+		"firecracker_linux_amd64": h, "jailer_linux_amd64": h,
+		"firecracker-kernel_linux_amd64": h, "firecracker-kernel_linux_amd64.config": h,
+		"firecracker_linux_arm64": h, "jailer_linux_arm64": h,
+	}
+	fc := Paths{Firecracker: "/usr/local/bin/firecracker", Jailer: "/usr/local/bin/jailer", Kernel: "/var/lib/sandboxd/firecracker/vmlinux"}
+	got := FirecrackerInstallSet(fc, "amd64", files)
+	if len(got) != 4 || got["firecracker_linux_arm64"] != "" || got["firecracker-kernel_linux_amd64.config"] != h {
+		t.Fatalf("amd64 node keeps %v", got)
+	}
+	if got := FirecrackerInstallSet(fc, "arm64", files); len(got) != 2 || got["jailer_linux_arm64"] != h {
+		t.Fatalf("arm64 node keeps %v", got)
+	}
+	if got := FirecrackerInstallSet(fc, "riscv64", files); got != nil {
+		t.Fatalf("a CPU type with none keeps %v", got)
+	}
+	for _, p := range []Paths{{}, {Firecracker: fc.Firecracker, Jailer: fc.Jailer}} {
+		if got := FirecrackerInstallSet(p, "amd64", files); got != nil {
+			t.Fatalf("a node without Firecracker on KVM (%+v) keeps %v", p, got)
+		}
+	}
+}
+
+// What a rollback may put back: whole pairs of this build's own pins that
+// the target replaces, never a node's own build or an older pin.
+func TestFirecrackerPrevFiles(t *testing.T) {
+	cur, older, own := newFCSet("v1.15.1"), newFCSet("v1.14"), newFCSet("own build")
+	ownPins(t, cur)
+	pinned(t, older)
+	installed := func(fc, jailer, kernel, config []byte) map[string]string {
+		m := map[string]string{"sandboxd": "s"}
+		for role, b := range map[string][]byte{roleFirecracker: fc, roleJailer: jailer, roleKernel: kernel, roleKernelConfig: config} {
+			if b != nil {
+				m[role] = sum(b)
+			}
+		}
+		return m
+	}
+	h := strings.Repeat("b", 64)
+	target := map[string]string{"sandboxd_linux_amd64": h}
+	for _, name := range FirecrackerAssets("amd64") {
+		target[name] = h
+	}
+	assets := FirecrackerAssets("amd64")
+	for _, tc := range []struct {
+		name      string
+		installed map[string]string
+		target    map[string]string
+		arch      string
+		want      []string
+	}{
+		{"all four are this build's", installed(cur.firecracker, cur.jailer, cur.kernel, cur.config), target, "amd64",
+			[]string{roleFirecracker, roleJailer, roleKernel, roleKernelConfig}},
+		{"an own jailer drops its firecracker too", installed(cur.firecracker, own.jailer, cur.kernel, cur.config), target, "amd64",
+			[]string{roleKernel, roleKernelConfig}},
+		{"an older pin is not taken", installed(older.firecracker, older.jailer, cur.kernel, cur.config), target, "amd64",
+			[]string{roleKernel, roleKernelConfig}},
+		{"a kernel the target leaves alone", installed(cur.firecracker, cur.jailer, cur.kernel, cur.config),
+			map[string]string{assets[roleFirecracker]: h, assets[roleJailer]: h}, "amd64", []string{roleFirecracker, roleJailer}},
+		{"a node that runs none", installed(nil, nil, nil, nil), target, "amd64", nil},
+		{"a CPU type this build pins nothing for", installed(cur.firecracker, cur.jailer, cur.kernel, cur.config), target, "arm64", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := FirecrackerPrevFiles(tc.installed, tc.arch, tc.target)
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want roles %v", got, tc.want)
+			}
+			for _, role := range tc.want {
+				if got[assets[role]] != tc.installed[role] {
+					t.Fatalf("%s = %q, want %q (got %v)", assets[role], got[assets[role]], tc.installed[role], got)
+				}
+			}
+		})
+	}
+}
+
+// Staging sizes the Firecracker files from the installed ones, reports
+// them, and a rollback (or a peer) finds a node's own *.prev of them.
+func TestFirecrackerStageHelpers(t *testing.T) {
+	p, _, store := stageRig(t)
+	dir := filepath.Dir(p.Sandboxd)
+	p.Firecracker, p.Jailer, p.Kernel = filepath.Join(dir, "firecracker"), filepath.Join(dir, "jailer"), filepath.Join(dir, "vmlinux")
+	set := newFCSet("installed")
+	for role, b := range set.byRole() {
+		writeFile(t, p.rolePath(role), b)
+	}
+	for asset, want := range map[string]string{
+		"firecracker_linux_amd64": p.Firecracker, "jailer_linux_arm64": p.Jailer,
+		"firecracker-kernel_linux_amd64": p.Kernel, "firecracker-kernel_linux_amd64.config": p.Kernel + ".config",
+		"firecracker_linux_amd64.config": "",
+	} {
+		if got := installedPath(p, asset); got != want {
+			t.Errorf("installedPath(%s) = %q, want %q", asset, got, want)
+		}
+	}
+	if n := stagedSizeEstimate(p, "firecracker-kernel_linux_amd64"); n != uint64(len(set.kernel))+uint64(len(set.kernel))/4 {
+		t.Errorf("kernel estimate = %d", n)
+	}
+	none := Paths{StateDir: p.StateDir}
+	for asset, want := range map[string]uint64{
+		"firecracker_linux_arm64": 32 << 20, "firecracker-kernel_linux_arm64": 128 << 20,
+		"firecracker-kernel_linux_arm64.config": 1 << 20, "sandboxd_linux_arm64": unknownFileEstimate,
+	} {
+		if n := stagedSizeEstimate(none, asset); n != want {
+			t.Errorf("guess for %s = %d, want %d", asset, n, want)
+		}
+	}
+	got, err := InstalledFiles(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for role, b := range set.byRole() {
+		if got[role] != sum(b) {
+			t.Errorf("InstalledFiles[%s] = %q", role, got[role])
+		}
+	}
+	prev := []byte("CONFIG_VMGENID=y # previous\n")
+	writeFile(t, p.Kernel+".config.prev", prev)
+	if !PutLocalCopy(p, store, sum(prev)) || !store.Has(sum(prev)) {
+		t.Fatal("the kernel config's *.prev was not stored")
+	}
+	if !PutLocalCopy(p, store, sum(set.jailer)) {
+		t.Fatal("the installed jailer was not stored")
+	}
+}
+
+// The node's own route takes the Firecracker files from their own field,
+// under the same rules as the others; an older node ignores the field.
+func TestLocalRequestFirecrackerFiles(t *testing.T) {
+	h := func(c string) string { return strings.Repeat(c, 64) }
+	base := map[string]string{"sandboxd_linux_amd64": h("a"), "toolboxd_linux_amd64": h("b")}
+	fc := map[string]string{
+		"firecracker_linux_amd64": h("c"), "jailer_linux_amd64": h("d"),
+		"firecracker_linux_arm64": h("e"), "jailer_linux_arm64": h("f"),
+	}
+	l := &Local{GOOS: "linux", GOARCH: "amd64"}
+	req, err := l.request(upgradewire.NodeUpgradeRequest{Version: "v0.6.12", Files: base, FirecrackerFiles: fc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(req.SHA256) != 4 || req.SHA256["jailer_linux_amd64"] != h("d") || req.SHA256["jailer_linux_arm64"] != "" {
+		t.Fatalf("kept %v", req.SHA256)
+	}
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		fc    map[string]string
+		want  string
+	}{
+		{"not a Firecracker file", base, map[string]string{"sandboxd_linux_amd64": h("a")}, "is not a Firecracker file"},
+		{"half a pair", base, map[string]string{"firecracker_linux_amd64": h("c")}, "the two go together"},
+		{"without the binaries", nil, fc, "come with files"},
+		{"two hashes", map[string]string{"sandboxd_linux_amd64": h("a"), "toolboxd_linux_amd64": h("b"), "firecracker_linux_amd64": h("9"), "jailer_linux_amd64": h("d")},
+			map[string]string{"firecracker_linux_amd64": h("c"), "jailer_linux_amd64": h("d")}, "has two hashes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := l.request(upgradewire.NodeUpgradeRequest{Version: "v0.6.12", Files: tc.files, FirecrackerFiles: tc.fc})
+			if !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want a usage error with %q", err, tc.want)
+			}
+		})
+	}
+}

@@ -242,31 +242,33 @@ func allNewInPlace(st *State) bool {
 }
 
 // rolePath is where this node installs the file of role, or "" when
-// it installs none (no Caddy, no root helper).
-func (u *Upgrader) rolePath(role string) string {
+// it installs none (no Caddy, no root helper, no Firecracker).
+func (u *Upgrader) rolePath(role string) string { return u.Paths.rolePath(role) }
+
+func (p Paths) rolePath(role string) string {
 	switch role {
 	case roleSandboxd:
-		return u.Paths.Sandboxd
+		return p.Sandboxd
 	case roleToolboxd:
-		return u.Paths.Toolboxd
+		return p.Toolboxd
 	case roleCaddy:
-		return u.Paths.Caddy
+		return p.Caddy
 	case roleRootd, roleRootdManifest, roleRootdSig:
-		if u.Paths.RootdDir == "" {
+		if p.RootdDir == "" {
 			return ""
 		}
-		return filepath.Join(u.Paths.RootdDir, role)
+		return filepath.Join(p.RootdDir, role)
 	case roleFirecracker:
-		return u.Paths.Firecracker
+		return p.Firecracker
 	case roleJailer:
-		return u.Paths.Jailer
+		return p.Jailer
 	case roleKernel:
-		return u.Paths.Kernel
+		return p.Kernel
 	case roleKernelConfig:
-		if u.Paths.Kernel == "" {
+		if p.Kernel == "" {
 			return ""
 		}
-		return u.Paths.Kernel + configSuffix
+		return p.Kernel + configSuffix
 	}
 	return ""
 }

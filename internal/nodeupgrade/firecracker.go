@@ -80,24 +80,97 @@ var firecrackerAssetRe = regexp.MustCompile(`^(?:v[0-9][A-Za-z0-9.+-]*_)?(firecr
 // firecrackerRoleOf maps a Firecracker asset to its role; ok is false for
 // any other asset.
 func firecrackerRoleOf(asset, goos, goarch string) (role string, ok bool, err error) {
-	m := firecrackerAssetRe.FindStringSubmatch(asset)
-	if m == nil {
+	role, builtOS, builtArch := firecrackerAssetRole(asset)
+	if role == "" {
 		return "", false, nil
 	}
+	if builtOS != "" && (builtOS != goos || !archMatches(builtArch, goarch)) {
+		return "", true, fmt.Errorf("%s is built for %s_%s, and this node is %s_%s", asset, builtOS, builtArch, goos, goarch)
+	}
+	return role, true, nil
+}
+
+// firecrackerAssetRole is the role a Firecracker asset carries and the OS
+// and CPU type it names, if any; role is "" for any other asset.
+func firecrackerAssetRole(asset string) (role, goos, goarch string) {
+	m := firecrackerAssetRe.FindStringSubmatch(asset)
 	switch {
+	case m == nil:
+		return "", "", ""
 	case m[1] == assetKernel && m[4] != "":
 		role = roleKernelConfig
 	case m[4] != "":
-		return "", false, nil // only the kernel has a config
+		return "", "", "" // only the kernel has a config
 	case m[1] == assetKernel:
 		role = roleKernel
 	default:
 		role = m[1]
 	}
-	if m[2] != "" && (m[2] != goos || !archMatches(m[3], goarch)) {
-		return "", true, fmt.Errorf("%s is built for %s_%s, and this node is %s_%s", asset, m[2], m[3], goos, goarch)
+	return role, m[2], m[3]
+}
+
+// FirecrackerInstallSet is the part of files (upgradewire FirecrackerFiles
+// names) this node installs: the files for its CPU type, when it runs
+// Firecracker on the KVM backend. A node that runs none keeps none, so a
+// cluster rollout never downloads them to it; the leader sends the names
+// to every node, and only the node knows its own settings. The four have
+// one rule, so a pair is never split here.
+func FirecrackerInstallSet(p Paths, goarch string, files map[string]string) map[string]string {
+	if p.Firecracker == "" || p.Jailer == "" || p.Kernel == "" {
+		return nil
 	}
-	return role, true, nil
+	out := map[string]string{}
+	for name, sum := range files {
+		if role, ok, err := firecrackerRoleOf(name, "linux", goarch); ok && err == nil && role != "" {
+			out[name] = sum
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// FirecrackerPrevFiles is what a rollback may put back of the Firecracker
+// files a node reported at staging (installed, by role, from
+// InstalledFiles): each pair whose two files the target replaces and whose
+// two hashes are this build's own pins for goarch. A rollout keeps one hash
+// per file for the whole fleet (the first report wins), which is right for
+// sandboxd, the same file on every node of a version, but not for these:
+// a node may run the operator's own build. Taking only this build's pins
+// means a rollback never spreads one node's own file to the others, and
+// every node's replace rule still keeps its own. The leader stages the
+// nodes before any restart, so it runs the version a rollback goes back
+// to; when it does not, nothing is taken, and a rollback leaves these
+// files as they are.
+func FirecrackerPrevFiles(installed map[string]string, goarch string, target map[string]string) map[string]string {
+	var pin *FirecrackerPin
+	for i := range firecrackerPins {
+		if firecrackerPins[i].Arch == goarch {
+			pin = &firecrackerPins[i]
+		}
+	}
+	if pin == nil {
+		return nil
+	}
+	assets := FirecrackerAssets(goarch)
+	out := map[string]string{}
+	for _, pair := range firecrackerPairs {
+		ok := true
+		for _, role := range pair {
+			_, replaced := target[assets[role]]
+			ok = ok && replaced && installed[role] != "" && installed[role] == pin.knownSHA256(role)
+		}
+		if ok {
+			for _, role := range pair {
+				out[assets[role]] = installed[role]
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // FirecrackerAssets are the release asset names of the four Firecracker
@@ -181,6 +254,17 @@ var previousFirecrackerPins []FirecrackerPin
 
 // FirecrackerPins are the files this release installs, per CPU type.
 func FirecrackerPins() []FirecrackerPin { return slices.Clone(firecrackerPins) }
+
+// Files are the pin's four release assets (FirecrackerAssets names) with
+// their SHA-256: what cmd/releasefirecracker writes and release.json
+// vouches for.
+func (p FirecrackerPin) Files() map[string]string {
+	out := map[string]string{}
+	for role, name := range FirecrackerAssets(p.Arch) {
+		out[name] = p.knownSHA256(role)
+	}
+	return out
+}
 
 // knownSHA256 is the hash a pin gives role's file.
 func (p FirecrackerPin) knownSHA256(role string) string {
