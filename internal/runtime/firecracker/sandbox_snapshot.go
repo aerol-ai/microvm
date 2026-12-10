@@ -39,6 +39,12 @@ type sandboxSnapshotManifest struct {
 	// in manifests written before this field existed, all by releases whose
 	// agent cannot freeze.
 	GuestFlush guestFlush `json:"guest_flush,omitempty"`
+	// GuestSync records, for a guest that could not freeze (GuestFlush
+	// root_overlay or unsupported), whether its writes were synced to its
+	// disks before the pause (guest_sync.go). A start that cannot restore
+	// the memory boots fresh from those disks. Empty when the guest froze
+	// or its freeze failed, and in manifests written before this field.
+	GuestSync guestSync `json:"guest_sync,omitempty"`
 	// NestedVirt is the setting the saved VM booted under (nested_virt.go);
 	// Start restores that CPU. Empty in manifests written before it:
 	// unknown, which counts as on.
@@ -204,8 +210,12 @@ func (d *Driver) stopToSandboxSnapshot(ctx context.Context, sandboxID string) er
 		d.logger.Warn("firecracker stop: pre_snapshot send failed (continuing)",
 			"sandbox_id", sandboxID, "error", err)
 	}
-	flush := d.freezeForStop(ctx, sandboxID, vsockPath, guestCID)
+	flush, agentSynced := d.freezeForStop(ctx, sandboxID, vsockPath, guestCID)
 	frozen := flush == guestFlushDone
+	// A guest that could not freeze syncs before the pause, so a start
+	// that boots it fresh from the kept disks finds its writes
+	// (guest_sync.go). Nothing for one that froze.
+	synced := d.syncUnfrozenGuest(ctx, sandboxID, slot.GuestIP, flush, agentSynced)
 
 	vmmStopped := false
 	if err := client.PatchVM(ctx, firecracker.VM{State: firecracker.VMStatePaused}); err != nil {
@@ -241,7 +251,7 @@ func (d *Driver) stopToSandboxSnapshot(ctx context.Context, sandboxID string) er
 	if held, known := d.allowed.Held(slot.GuestIP); known {
 		allowed = &held
 	}
-	if err := d.writeSandboxSnapshot(ctx, sandboxID, handle, client, guestCID, flush, hostMAC, allowed); err != nil {
+	if err := d.writeSandboxSnapshot(ctx, sandboxID, handle, client, guestCID, flush, synced, hostMAC, allowed); err != nil {
 		return err
 	}
 	if err := handle.Shutdown(ctx, 3*time.Second); err != nil {
@@ -282,29 +292,33 @@ const guestSyncTimeout = time.Minute
 // Stop goes ahead either way: Start restores the memory, which holds any
 // write not on the disk. The saved memory holds the freeze too, so Start
 // lifts it (the agent on post_resume, and Start with thaw_fs).
-func (d *Driver) freezeForStop(ctx context.Context, sandboxID, vsockPath string, guestCID uint32) guestFlush {
+//
+// agentSynced is true when the agent refused an overlay-root freeze and
+// said it synced first (rootOverlaySynced), so Stop need not sync it
+// (guest_sync.go).
+func (d *Driver) freezeForStop(ctx context.Context, sandboxID, vsockPath string, guestCID uint32) (flush guestFlush, agentSynced bool) {
 	err := d.sendVsockOpAckWithin(ctx, guestSyncTimeout, vsockPath, guestCID, "freeze_fs",
 		map[string]int64{"thaw_after_ms": guestFreezeLimit.Milliseconds()})
 	switch {
 	case err == nil:
-		return guestFlushDone
+		return guestFlushDone, false
 	case isUnknownOp(err):
 		d.logger.Warn("firecracker stop: the guest agent predates freeze_fs; this sandbox cannot be snapshotted",
 			"sandbox_id", sandboxID)
-		return guestFlushUnsupported
+		return guestFlushUnsupported, false
 	case isRootOverlayRefusal(err):
 		// Nothing was frozen, so nothing to thaw. Start restores the
 		// memory and the overlay disk, which hold every change.
 		d.logger.Info("firecracker stop: the sandbox's root is a template overlay; its changes are saved with its overlay disk",
 			"sandbox_id", sandboxID)
-		return guestFlushRootOverlay
+		return guestFlushRootOverlay, isRootOverlaySynced(err)
 	default:
 		// Only the ack may have been lost: thaw, so the sandbox the stop
 		// may yet hand back running is not left unable to write.
 		d.thawGuest(sandboxID, vsockPath, guestCID)
 		d.logger.Warn("firecracker stop: guest filesystem not frozen; a snapshot of this stopped sandbox will be refused until a Stop freezes it",
 			"sandbox_id", sandboxID, "error", err)
-		return guestFlushFailed
+		return guestFlushFailed, false
 	}
 }
 
@@ -315,7 +329,7 @@ func isUnknownOp(err error) bool {
 	return errors.As(err, &rejected) && strings.Contains(rejected.msg, "unknown op")
 }
 
-func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, handle VMMHandle, client VMMClient, guestCID uint32, flush guestFlush, hostMAC string, allowed *[]int) error {
+func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, handle VMMHandle, client VMMClient, guestCID uint32, flush guestFlush, synced guestSync, hostMAC string, allowed *[]int) error {
 	return d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(tmpDir string) (sandboxSnapshotManifest, []string, error) {
 		tmpMem := filepath.Join(tmpDir, sandboxSnapshotMemoryFileName)
 		tmpState := filepath.Join(tmpDir, sandboxSnapshotStateFileName)
@@ -337,6 +351,7 @@ func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, han
 			SnapshotChecksum: formatSnapshotChecksum(memDigest, stateDigest),
 			CreatedAt:        time.Now().UTC(),
 			GuestFlush:       flush,
+			GuestSync:        synced,
 			NestedVirt:       d.vmNestedVirt(sandboxID),
 			HostMAC:          hostMAC,
 			AllowedPorts:     allowed,

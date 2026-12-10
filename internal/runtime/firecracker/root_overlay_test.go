@@ -819,8 +819,8 @@ func TestStopAndExport_WritableRoot(t *testing.T) {
 		}
 		return true, ""
 	}
-	if got := f.driver.freezeForStop(context.Background(), "sb-rw", "/v", 200); got != guestFlushRootOverlay {
-		t.Fatalf("freezeForStop = %q, want %q", got, guestFlushRootOverlay)
+	if got, synced := f.driver.freezeForStop(context.Background(), "sb-rw", "/v", 200); got != guestFlushRootOverlay || synced {
+		t.Fatalf("freezeForStop = %q, synced %v; want %q from an agent that did not say it synced", got, synced, guestFlushRootOverlay)
 	}
 	for _, w := range f.vsock.snapshotWrites() {
 		if bytes.Contains(w, []byte("thaw_fs")) {

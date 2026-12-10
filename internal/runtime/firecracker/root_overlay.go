@@ -85,6 +85,14 @@ func isRootOverlayRefusal(err error) bool {
 	return errors.As(err, &rejected) && strings.Contains(rejected.msg, rootOverlayRefusal)
 }
 
+// isRootOverlaySynced reports an overlay-root refusal from an agent that
+// synced its disks before it refused (guest_sync.go).
+func isRootOverlaySynced(err error) bool {
+	var rejected *guestRejectedError
+	return errors.As(err, &rejected) && strings.Contains(rejected.msg, rootOverlayRefusal) &&
+		strings.Contains(rejected.msg, rootOverlaySynced)
+}
+
 // makeTemplateOverlay makes the template snapshot VM's overlay disk: a
 // sparse file of TemplateOverlayGB formatted as ext4 (mkfs.ext4 as root in
 // single mode, the root helper in split mode). mkfs on a regular file

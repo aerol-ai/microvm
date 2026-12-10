@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -238,6 +239,14 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 	stopCtx := ctx
 	if isPodSandbox(sandbox) {
 		stopCtx = s.gatewayReleaserCtx(ctx, sandbox, false)
+	}
+	// A Firecracker guest that cannot freeze its disk, with an agent too
+	// old to sync it, gets sync over the agent's API before the pause, so
+	// a start that has to boot it fresh from the kept disks finds its
+	// writes (plans/firecracker-v1.18-kvm.md §4.3). The token stays in this
+	// context for this one call.
+	if s.isFirecrackerSandbox(sandbox) {
+		stopCtx = runtime.WithGuestAgent(stopCtx, runtime.GuestAgent{Address: sandbox.ContainerIP, Token: sandbox.ToolboxToken})
 	}
 	if err := rt.Stop(stopCtx, s.runtimeRef(sandbox)); err != nil {
 		// Stop failed → drop the expectation so a later involuntary
