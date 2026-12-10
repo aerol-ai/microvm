@@ -160,9 +160,11 @@ run() { # sandbox, shell command
   curl -s --max-time 60 -H "$auth" -H 'Content-Type: application/json' -X POST "$api/sandboxes/$1/toolbox/process/execute" -d "$body"
 }
 destroy() { curl -s --max-time 120 -o /dev/null -w '%{http_code}' -H "$auth" -X DELETE "$api/sandboxes/$1"; }
-# parked lists the pool's pods that serve no sandbox. A claimed pod keeps
-# the pool's label (a claim writes nothing to Kubernetes), so the pods this
-# script's warm sandboxes hold ($claimed) are left out by name.
+# parked lists the pool's pods that Kubernetes runs and that serve no
+# sandbox. A claimed pod keeps the pool's label (a claim writes nothing to
+# Kubernetes), so the pods this script's warm sandboxes hold ($claimed) are
+# left out by name. It only names pods: a running pod is not yet one the
+# pool can hand out, so wait_parked counts with ready_parked instead.
 claimed=""
 parked() {
   k -n "$sns" get pods -l aerolvm.io/warm-pool=true -o json 2>/dev/null | python3 -c '
@@ -174,16 +176,30 @@ for p in json.load(sys.stdin)["items"]:
         continue
     print(m["name"])' "$claimed"
 }
-wait_parked() { # count, timeout seconds
+# ready_parked is how many parked pods the pool holds ready for a create:
+# its own gauge, aerolvm_kubepod_pool_parked, on the worker's /v1/metrics.
+# The pool parks a pod in steps: the pod runs, then the pool shuts its
+# address at the gateway, proves the pod, and only then queues it
+# (kubepod poolSpawner.Park). A create in between misses. CI run
+# 48459318616 counted a refill pod that ran but was not queued yet, and
+# its next warm create made its own pod. The gauge counts every size the
+# pool parks; the worker restart below forgets a size it learned.
+ready_parked() {
+  curl -s --max-time 10 -H "$auth" "$api/metrics" | awk '$1 == "aerolvm_kubepod_pool_parked" { n = $2 } END { print n + 0 }'
+}
+wait_parked() { # count, timeout seconds: the pool holds count parked pods ready
   for _ in $(seq 1 "$2"); do
-    [[ "$(parked | grep -c .)" -ge "$1" ]] && return 0
+    [[ "$(ready_parked)" -ge "$1" ]] && return 0
     sleep 1
   done
   return 1
 }
+# parked_why is a failed wait's reason: the pool's count, and the pods
+# Kubernetes runs.
+parked_why() { echo "the pool holds $(ready_parked) ready; running: $(parked | tr '\n' ' ')"; }
 
 echo "== the pool parks the pinned image"
-wait_parked "$depth" 180; step $? "$depth parked pods of $image run" "$(parked | tr '\n' ' ')"
+wait_parked "$depth" 180; step $? "the pool holds $depth parked pods of $image ready" "$(parked_why)"
 p1="$(parked | head -1)"
 meta() { k -n "$sns" get pod "$1" -o json | python3 -c 'import json,sys; m=json.load(sys.stdin)["metadata"]; print(m["uid"], m.get("generation"), json.dumps(m.get("labels",{}), sort_keys=True), json.dumps(m.get("annotations",{}), sort_keys=True))'; }
 spec="$(k -n "$sns" get pod "$p1" -o json)"
@@ -256,14 +272,15 @@ out="$(create '{"image":"'"$image"'",'"$small"'}')"
 mid="$(j "d['id']" <<<"$out" 2>/dev/null)"
 [[ "$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)" == "$mid-0" ]]; step $? "a size not parked makes its own pod ($mid)" "$out"
 destroy "$mid" >/dev/null
-wait_parked $((depth * 2)) 180; step $? "the pool learned that size and parked it" "$(parked | tr '\n' ' ')"
+# Two sizes now, each at depth: the gauge counts both.
+wait_parked $((depth * 2)) 180; step $? "the pool learned that size and parked it" "$(parked_why)"
 out="$(create '{"image":"'"$image"'",'"$small"'}')"
 lid="$(j "d['id']" <<<"$out" 2>/dev/null)"
 [[ "$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)" == aerolvm-park-* ]]; step $? "the next create of that size is served warm ($lid)" "$out"
 destroy "$lid" >/dev/null
 
 echo "== a worker restart"
-wait_parked "$depth" 120
+wait_parked "$depth" 120 || echo "  before the restart: $(parked_why), after 120 s"
 old="$(parked | sort)"
 # sandboxd restarts with its state (the database and the kept specs): its
 # container ends, the pod stays. Deleting the pod would lose an emptyDir
@@ -288,7 +305,7 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 [[ -z "$left" ]]; step $? "the old sandboxd's parked pods are removed after its restart (restarts $restarts -> $now)" "$left"
-wait_parked "$depth" 180; step $? "the new worker parks its own" "$(parked | tr '\n' ' ')"
+wait_parked "$depth" 180; step $? "the new worker parks its own" "$(parked_why)"
 out="$(run "$wid" 'echo still-here')"
 grep -q still-here <<<"$out"; step $? "the warm sandbox still answers after the restart" "$out"
 
@@ -317,7 +334,7 @@ echo "== a parked pod Kubernetes removes"
 # next create never gets it. With another parked pod it is served from
 # that one; with none (depth 1) it makes its own. Either way the pool
 # parks again.
-wait_parked "$depth" 180
+wait_parked "$depth" 180 || echo "  before the delete: $(parked_why), after 180 s"
 gone="$(parked | head -1)"
 k -n "$sns" delete pod "$gone" --grace-period=0 --force >/dev/null 2>&1
 for _ in $(seq 1 60); do [[ -z "$(k -n "$sns" get pod "$gone" -o name 2>/dev/null)" ]] && break; sleep 1; done
@@ -330,12 +347,17 @@ else
   [[ -n "$did" && "$dpod" == "$did-0" ]]; step $? "a parked pod deleted by hand, none other parked: the next create makes its own pod ($dpod)" "$out"
 fi
 destroy "$did" >/dev/null
-wait_parked "$depth" 180; step $? "the pool parks again after the removed pod" "$(parked | tr '\n' ' ')"
+wait_parked "$depth" 180; step $? "the pool parks again after the removed pod" "$(parked_why)"
 
 echo "== latency: $n warm creates against $n cold"
-warm=() cold=()
+warm=() cold=() short=""
 for i in $(seq 1 "$n"); do
-  wait_parked "$depth" 120 || true
+  # The create before took a parked pod, and the pool parks one in its
+  # place: wait until the pool has queued it, not only until it runs.
+  if ! wait_parked "$depth" 120; then
+    short+=" $i"
+    echo "  before warm create $i: $(parked_why), after 120 s"
+  fi
   t0=$(now_ms)
   out="$(create '{"image":"'"$image"'"}')"
   ms=$(($(now_ms) - t0))
@@ -343,6 +365,7 @@ for i in $(seq 1 "$n"); do
   if [[ "$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)" == aerolvm-park-* ]]; then warm+=("$ms"); else echo "  warm create $i was not served warm: $out"; fi
   destroy "$id" >/dev/null
 done
+[[ -z "$short" ]]; step $? "the pool held $depth ready parked pods before each warm create" "not before create(s)$short"
 for i in $(seq 1 "$n"); do
   t0=$(now_ms)
   # A command keeps a create off the pool (skip reason "command").
