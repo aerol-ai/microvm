@@ -524,6 +524,11 @@ func (g *guestModel) receive(op string) (answerAt time.Time, lost bool) {
 
 func (g *guestModel) Dial(ctx context.Context, path string, cid, port uint32) (io.ReadWriteCloser, error) {
 	start := time.Now()
+	// The real dialer connects within ctx, so an op whose time is already
+	// up never reaches the agent.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if g.dialTakes > 0 {
 		select {
 		case <-time.After(g.dialTakes):
@@ -788,30 +793,70 @@ func TestStopKeepsTimeForThePause(t *testing.T) {
 // the freeze has landed, and Start sends one thaw_fs for thaw_owed, in case
 // post_resume was lost. That thaw waits for the flush the stop cut, which
 // runs again in the restored memory, so it has Start's time and the
-// post_resume bound, no more: a Start with 5 s (a serverless wake has 15)
-// ends in time while a 15 s flush still runs, and the thaw that reached
-// the agent lifts the freeze when the flush ends.
+// post_resume bound, no more: what post_resume itself waits, the shorter of
+// its setting and 2 s, and 2 s when the setting is unset. A Start with 5 s
+// (a serverless wake has 15) ends in time while a 15 s flush still runs,
+// and the thaw that reached the agent lifts the freeze when the flush ends.
 func TestStartLiftsAFreezeTheStopOwes(t *testing.T) {
+	const (
+		slack = 100 * time.Millisecond
+		unset = -1
+	)
 	for _, tc := range []struct {
 		name           string
 		flush          time.Duration
 		losePostResume bool
-		startWithin    time.Duration // 0: Start's context has no deadline
-		// afterTheFlush: Start comes once the flush has ended, on a driver
-		// with no post_resume bound set, so the thaw is answered within
-		// its fallback bound.
+		// postResume is the driver's post_resume bound at Start: 0 keeps
+		// the fixture's 20 ms; unset leaves it at zero.
+		postResume  time.Duration
+		startWithin time.Duration // 0: Start's context has no deadline
+		// afterTheFlush: Start comes once the flush has ended.
 		afterTheFlush bool
+		thawRefusal   string
+		// thawWithin is the most the owed thaw may wait, from the start
+		// of its connect; 0 skips the check.
+		thawWithin time.Duration
+		// wantErr: Start's time runs out during the thaw.
+		wantErr bool
+		wantLog string
 	}{
-		{"post_resume reaches the agent", 2 * time.Second, false, 0, false},
-		{"post_resume is lost", 2 * time.Second, true, 0, false},
-		{"a 5 s Start while a 15 s flush still runs", 15 * time.Second, true, 5 * time.Second, false},
-		{"a Start after the flush, with no post_resume bound set", 2 * time.Second, true, 0, true},
+		{name: "post_resume reaches the agent", flush: 2 * time.Second},
+		{name: "post_resume is lost", flush: 2 * time.Second, losePostResume: true},
+		{
+			name: "a 5 s Start while a 15 s flush still runs", flush: 15 * time.Second, losePostResume: true,
+			startWithin: 5 * time.Second, thawWithin: 20 * time.Millisecond,
+			wantLog: "the thaw the stop owed did not finish in time",
+		},
+		{
+			name: "the post_resume bound raised to 8 s: a 15 s Start's thaw still waits at most 2 s", flush: 15 * time.Second,
+			postResume: 8 * time.Second, startWithin: 15 * time.Second, thawWithin: defaultVsockOpTimeout,
+			wantLog: "the thaw the stop owed did not finish in time",
+		},
+		{
+			name: "no post_resume bound set: a 15 s Start's thaw waits at most 2 s while a 15 s flush still runs", flush: 15 * time.Second,
+			losePostResume: true, postResume: unset, startWithin: 15 * time.Second, thawWithin: defaultVsockOpTimeout,
+			wantLog: "the thaw the stop owed did not finish in time",
+		},
+		{
+			name: "a Start whose time runs out during the thaw ends at its deadline", flush: 15 * time.Second,
+			losePostResume: true, postResume: 8 * time.Second, startWithin: 3 * time.Second, thawWithin: defaultVsockOpTimeout,
+			wantErr: true,
+		},
+		{
+			name: "a Start after the flush, with no post_resume bound set", flush: 2 * time.Second, losePostResume: true,
+			postResume: unset, afterTheFlush: true, wantLog: "lifted the freeze the stop owed",
+		},
+		{
+			name: "a Start after the flush, and a thaw the agent refuses", flush: 2 * time.Second,
+			afterTheFlush: true, thawRefusal: "thaw root filesystem: invalid argument",
+			wantLog: "the agent answered the thaw the stop owed with an error",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			id := "sb-owed-" + strings.NewReplacer(" ", "-", ".", "", ",", "").Replace(tc.name)
+			id := "sb-owed-" + strings.NewReplacer(" ", "-", ".", "", ",", "", ":", "", "'", "").Replace(tc.name)
 			f, ip, _, logs := guestSyncFixture(t, id, "")
 			// The freeze is cut at 1.5 s, with no time left to thaw.
-			guest := &guestModel{locks: true, freezeTakes: tc.flush}
+			guest := &guestModel{locks: true, freezeTakes: tc.flush, thawRefusal: tc.thawRefusal}
 			guest.attach(f)
 			ctx := runtime.WithGuestAgent(context.Background(), runtime.GuestAgent{Address: ip, Token: syncTokenCanary})
 			ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -829,7 +874,13 @@ func TestStartLiftsAFreezeTheStopOwes(t *testing.T) {
 			guest.setLosePostResume(tc.losePostResume)
 			if tc.afterTheFlush {
 				time.Sleep(time.Until(guest.flushEnds()))
+			}
+			switch tc.postResume {
+			case 0:
+			case unset:
 				f.driver.cfg.PostResumeTimeout = 0
+			default:
+				f.driver.cfg.PostResumeTimeout = tc.postResume
 			}
 			startCtx := context.Background()
 			if tc.startWithin > 0 {
@@ -837,16 +888,42 @@ func TestStartLiftsAFreezeTheStopOwes(t *testing.T) {
 				startCtx, cancelStart = context.WithTimeout(startCtx, tc.startWithin)
 				defer cancelStart()
 			}
+			startBy, _ := startCtx.Deadline()
 			began := time.Now()
-			if _, err := f.driver.StartWithIdentity(startCtx, id, id, "tok"); err != nil {
-				t.Fatalf("Start after %v: %v\n%s", time.Since(began), err, guest.traced())
-			}
+			_, err = f.driver.StartWithIdentity(startCtx, id, id, "tok")
 			ended := time.Now()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Start after %v: err = %v, want an error %v\n%s", ended.Sub(began), err, tc.wantErr, guest.traced())
+			}
+			// The owed thaw: one try, within its bound and Start's time.
+			var thaws []guestWait
+			for _, w := range guest.waited() {
+				if w.op == "thaw_fs" && !w.start.Before(began) {
+					thaws = append(thaws, w)
+				}
+			}
+			if tc.thawWithin > 0 && len(thaws) != 1 {
+				t.Fatalf("Start sent %d thaws the host waited on, want 1\n%s", len(thaws), guest.traced())
+			}
+			for _, w := range thaws {
+				if got := w.deadline.Sub(w.start); tc.thawWithin > 0 && got > tc.thawWithin+slack {
+					t.Fatalf("Start's thaw had %v from the start of its connect, want at most %v\n%s", got, tc.thawWithin, guest.traced())
+				}
+				if !startBy.IsZero() && w.deadline.After(startBy) {
+					t.Fatalf("Start's thaw ran to %v, past Start's own deadline %v\n%s", w.deadline, startBy, guest.traced())
+				}
+			}
+			if tc.wantErr {
+				if took := ended.Sub(began); took > tc.startWithin+5*slack {
+					t.Fatalf("Start took %v, past its %v", took, tc.startWithin)
+				}
+				return
+			}
 			if guest.stillFrozen() {
 				t.Fatalf("the guest is still frozen after Start; ops %v", vsockOps(t, f.vsock))
 			}
-			if tc.afterTheFlush && !strings.Contains(logs.String(), "lifted the freeze the stop owed") {
-				t.Fatalf("the owed thaw was not answered:\n%s", logs.String())
+			if tc.wantLog != "" && !strings.Contains(logs.String(), tc.wantLog) {
+				t.Fatalf("Start did not log %q:\n%s", tc.wantLog, logs.String())
 			}
 			if tc.startWithin == 0 {
 				return
@@ -858,9 +935,6 @@ func TestStartLiftsAFreezeTheStopOwes(t *testing.T) {
 			}
 			if lifted := guest.thawedAt(); lifted.Before(guest.flushEnds()) {
 				t.Fatalf("the freeze was lifted at %v, before its flush ended (%v)", lifted, guest.flushEnds())
-			}
-			if !strings.Contains(logs.String(), "the thaw the stop owed did not finish in time") {
-				t.Fatalf("Start did not log the owed thaw's outcome:\n%s", logs.String())
 			}
 		})
 	}

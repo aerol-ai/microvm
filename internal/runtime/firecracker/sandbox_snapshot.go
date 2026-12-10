@@ -407,18 +407,28 @@ func (d *Driver) thawWithinBudget(ctx context.Context, sandboxID, vsockPath stri
 // the same flush. Waiting buys nothing either: a thaw that reached the
 // agent runs there once the flush ends, answer or not, and post_resume's
 // own thaw (cmd/toolboxd OnPostResume) lifts the freeze too.
+//
+// The post_resume bound is what post_resume really waits: its context
+// (PostResumeTimeout) and sendVsockOp's own defaultVsockOpTimeout, the
+// shorter of the two. A larger setting, or none, does not give this thaw
+// more.
 func (d *Driver) thawOwedAtStart(ctx context.Context, sandboxID, vsockPath string, guestCID uint32) {
-	wait := d.cfg.PostResumeTimeout
-	if wait <= 0 {
-		wait = defaultVsockOpTimeout
+	wait := defaultVsockOpTimeout
+	if p := d.cfg.PostResumeTimeout; p > 0 && p < wait {
+		wait = p
 	}
 	err := d.sendVsockOpAckWithin(ctx, wait, vsockPath, guestCID, "thaw_fs", nil)
-	if err == nil || isUnknownOp(err) {
+	var rejected *guestRejectedError
+	switch {
+	case err == nil || isUnknownOp(err):
 		d.logger.Info("firecracker start: lifted the freeze the stop owed", "sandbox_id", sandboxID)
-		return
+	case errors.As(err, &rejected):
+		d.logger.Warn("firecracker start: the agent answered the thaw the stop owed with an error",
+			"sandbox_id", sandboxID, "error", err)
+	default:
+		d.logger.Warn("firecracker start: the thaw the stop owed did not finish in time; once the flush the stop cut ends, a thaw that reached the guest lifts the freeze, as does post_resume",
+			"sandbox_id", sandboxID, "within", wait, "error", err)
 	}
-	d.logger.Warn("firecracker start: the thaw the stop owed did not finish in time; once the flush the stop cut ends, a thaw that reached the guest lifts the freeze, as does post_resume",
-		"sandbox_id", sandboxID, "within", wait, "error", err)
 }
 
 // isUnknownOp reports an agent that does not know the op: one built before
