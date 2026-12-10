@@ -419,6 +419,35 @@ var sparseHashCases = []struct {
 	{"runs across read buffers", 8 << 20, []sparseRun{
 		{0, pattern(sparseBlockSize, 8)}, {sparseBufSize - 10, pattern(sparseBufSize+20, 9)}, {6 << 20, pattern(3*sparseBlockSize, 10)},
 	}},
+	{"a small hole between data", 4 << 20, []sparseRun{
+		{1 << 20, pattern(60<<10, 11)}, {1<<20 + 68<<10, pattern(60<<10, 12)},
+	}},
+}
+
+func TestJoinSmallHoles(t *testing.T) {
+	const k = 1 << 10
+	for _, tc := range []struct {
+		name     string
+		in, want []byteRange
+	}{
+		{"nothing", nil, nil},
+		{"one range", []byteRange{{0, 4 * k}}, []byteRange{{0, 4 * k}}},
+		{"a hole under smallHole is joined", []byteRange{{0, 4 * k}, {8 * k, 12 * k}}, []byteRange{{0, 12 * k}}},
+		{"a hole of smallHole stays", []byteRange{{0, 4 * k}, {4*k + smallHole, 8*k + smallHole}}, []byteRange{{0, 4 * k}, {4*k + smallHole, 8*k + smallHole}}},
+		{"joins chain", []byteRange{{0, 4 * k}, {8 * k, 12 * k}, {16 * k, 20 * k}, {1 << 20, 1<<20 + 4*k}}, []byteRange{{0, 20 * k}, {1 << 20, 1<<20 + 4*k}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := joinSmallHoles(tc.in)
+			if len(got) != len(tc.want) {
+				t.Fatalf("joinSmallHoles(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("joinSmallHoles(%v) = %v, want %v", tc.in, got, tc.want)
+				}
+			}
+		})
+	}
 }
 
 // sparseContent is a case's bytes, as a plain read gives them, and its runs
@@ -539,19 +568,26 @@ func TestHashFileMatchesAPlainRead(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer f.Close()
+			// What hashFile reads, counted.
 			counted := &countingReaderAt{r: f}
-			if err := readSparse(counted, dataRanges(f, tc.size), tc.size, sha256.New(), nil); err != nil {
+			if err := readSparse(counted, joinSmallHoles(dataRanges(f, tc.size)), tc.size, sha256.New(), nil); err != nil {
 				t.Fatal(err)
 			}
-			// The written bytes, each run rounded out to whole blocks.
-			var written int64
-			for _, r := range tc.runs {
+			// The written blocks (each run rounded out to whole blocks),
+			// and the holes under 64 KiB between them. Spelled out here,
+			// not with joinSmallHoles, so a change there shows.
+			var written, lastEnd int64
+			for i, r := range tc.runs {
 				start := r.off - r.off%sparseBlockSize
 				end := min((r.off+int64(len(r.data))+sparseBlockSize-1)/sparseBlockSize*sparseBlockSize, tc.size)
+				if i > 0 && start-lastEnd < 64<<10 {
+					written += start - lastEnd
+				}
 				written += end - start
+				lastEnd = end
 			}
 			if diskUseChecked && counted.n > written {
-				t.Fatalf("the hash read %d bytes of a %d-byte file with %d bytes of written blocks", counted.n, tc.size, written)
+				t.Fatalf("the hash read %d bytes of a %d-byte file with %d bytes of written blocks and small holes", counted.n, tc.size, written)
 			}
 		})
 	}
