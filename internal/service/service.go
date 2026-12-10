@@ -4609,6 +4609,10 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 			// since an attach may be part done.
 			stopCtx = s.gatewayReleaserCtx(stopCtx, sandbox, true)
 		}
+		// The guest agent at the address this start gave the VM: a
+		// guest that cannot freeze is synced before its pause, as in any
+		// stop.
+		stopCtx = s.withStopGuestAgent(stopCtx, sandbox)
 		mode := stopModeManual
 		if wakeArmed {
 			mode = stopModeLifecycle
