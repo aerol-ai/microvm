@@ -119,6 +119,7 @@ jobs:
               - 'scripts/scale-gates.sh'
               - 'scripts/go-test-split.sh'
               - 'scripts/go-cache-trim.sh'
+              - 'scripts/ci-apt-install.sh'
               # Go tests run install.sh itself: pkg/caddy's run rig (whole
               # installs, a switch to split and back), internal/rootd and
               # internal/runtime/firecracker.
@@ -356,10 +357,9 @@ jobs:
       - name: Install build dependencies
         # softhsm2 lets pkg/secrets/pkcs11 test its real PKCS#11 adapter
         # (TestSoftHSM, TestVendorLibraryStaysInHelper); a local library, so
-        # the suite stays offline.
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential softhsm2
+        # the suite stays offline. Three tries (scripts/ci-apt-install.sh):
+        # apt sometimes could not find softhsm2 on AWS-hosted runners.
+        run: scripts/ci-apt-install.sh build-essential softhsm2
 
       # promtool for setup/prometheus's rule unit tests.
       - name: Install promtool
@@ -530,9 +530,7 @@ jobs:
         run: scripts/go-cache-trim.sh start "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
 
       - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential softhsm2
+        run: scripts/ci-apt-install.sh build-essential softhsm2
 
       - name: Race test all daemon packages
         env:
@@ -772,8 +770,7 @@ jobs:
           SB_TEST_PKCS11_KEY_LABEL: kek-a
           SB_TEST_PKCS11_KEY_LABEL_B: kek-b
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq softhsm2
+          scripts/ci-apt-install.sh softhsm2
           # Always 8 digits: filtering random bytes down to digits keeps
           # about 1 in 25, so 64 bytes often gave softhsm2 too short a PIN.
           PIN=$(printf '%08d' "$(( $(od -An -N4 -tu4 /dev/urandom) % 100000000 ))")
