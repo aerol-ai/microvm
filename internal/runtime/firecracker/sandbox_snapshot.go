@@ -841,6 +841,11 @@ func copyFrom(open func(string) (*os.File, os.FileInfo, error), src, dst string,
 		return err
 	}
 	defer in.Close()
+	return copyOpened(in, info, src, dst, sum)
+}
+
+// copyOpened is copyFrom from in, src as its opener gave it with info.
+func copyOpened(in *os.File, info os.FileInfo, src, dst string, sum io.Writer) error {
 	out, err := copyFileOpenDst(dst, info.Mode().Perm())
 	if err != nil {
 		return fmt.Errorf("create %s: %w", dst, err)
