@@ -130,8 +130,9 @@ type TemplateArtifactManifest struct {
 	SnapshotOverlay bool `json:"snapshot_overlay,omitempty"`
 	// SnapshotFormat is the Firecracker snapshot format of the snapshot
 	// ("v9.0.0"), when the producer knew it. omitempty, and older nodes
-	// ignore it, so TemplateArtifactSchemaVersion stays 1. A puller with
-	// none describes the pulled state file itself (PullOnce).
+	// ignore it, so TemplateArtifactSchemaVersion stays 1. A pull uses it
+	// only when SnapshotChecksum is the row's; else it describes the
+	// pulled state file itself (pulledSnapshotFormat).
 	SnapshotFormat string `json:"snapshot_format,omitempty"`
 }
 

@@ -2087,10 +2087,6 @@ type Template struct {
 	// template's disks for each create and saves the snapshot again.
 	// Server side only.
 	SnapshotFormat string `json:"-"`
-	// Pulled: this node's files for the template came from its registry
-	// copy (EnsureTemplateLocal), so another node built it. A snapshot this
-	// node saves again for it is never pushed. Server side only.
-	Pulled bool `json:"-"`
 	// PushState reflects the AOCR-push lifecycle for this template's
 	// artifacts (Phase 6 PR 6-B.1). See the TemplatePushState* constants.
 	// When push is disabled (or this is a warm-upgrade row) the value is

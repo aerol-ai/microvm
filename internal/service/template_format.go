@@ -5,7 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -84,8 +83,9 @@ var templateResaveRetryAfter = time.Minute
 
 // claimTemplateResave takes the template's re-save flag: false while a
 // re-save of it is queued or running, or failed less than
-// templateResaveRetryAfter ago. With withTemplateSnapshotLock, this makes
-// one re-save for any number of creates and the start sweep.
+// templateResaveRetryAfter ago. This makes one re-save for any number of
+// creates and the start sweep, and keeps each template in the queue at
+// most once (queueTemplateResave).
 func (s *Service) claimTemplateResave(templateID string) bool {
 	_, held := s.templateResaves.LoadOrStore(templateID, struct{}{})
 	return !held
@@ -104,39 +104,64 @@ func (s *Service) releaseTemplateResave(templateID string, err error) {
 // ResaveTemplateForFormat saves a template's snapshot again, in the
 // background, because this node's binary cannot load its format: a create
 // met it and booted the template's disks instead. Satisfies the driver's
-// TemplateFormatNotifier. Never blocks the create: one re-save runs for
-// the template however many creates report it, under the template's
-// snapshot lock, and it re-reads the row there, so a template another save
-// already fixed is left alone. The new snapshot is pushed only for a
-// template this node built (resaveTemplateSnapshotLocked).
+// TemplateFormatNotifier. Never blocks the create: the template is queued
+// once however many creates report it, and its save re-reads the row under
+// the template's snapshot lock, so a template another save already fixed
+// is left alone. The new snapshot is pushed when the node pushes templates
+// (resaveTemplateSnapshotLocked).
 func (s *Service) ResaveTemplateForFormat(templateID string) {
 	if s.templateSnapshotter == nil || s.templateCIDAllocator == nil || !s.claimTemplateResave(templateID) {
 		return
 	}
-	timeout := s.templateSaveTimeout()
+	s.queueTemplateResave(templateID)
+}
+
+// queueTemplateResave queues a template whose re-save flag the caller took,
+// and starts the queue's worker when none is running. One worker saves the
+// queued templates one at a time, for the start sweep and for creates
+// alike. Each save boots a template VM, which holds a TAP slot, a build
+// slot and the template VM's memory for up to the build timeout. A node
+// can meet many such templates at once: after a new binary, when its probe
+// latches late, or when the holds after failed saves end together. It must
+// not boot one VM per template then. The flag keeps each template in the
+// queue at most once, so the queue is never longer than the node's
+// template count.
+func (s *Service) queueTemplateResave(templateID string) {
+	s.templateResaveMu.Lock()
+	defer s.templateResaveMu.Unlock()
+	s.templateResaveQueue = append(s.templateResaveQueue, templateID)
+	if s.templateResaveRunning {
+		return
+	}
+	s.templateResaveRunning = true
 	s.templateRebuildWG.Add(1)
-	go func() {
-		defer s.templateRebuildWG.Done()
-		err := s.withTemplateSnapshotLock(templateID, timeout, func(ctx context.Context) error {
-			tpl, err := s.store.GetTemplate(ctx, templateID)
-			if err != nil {
-				if errors.Is(err, store.ErrNotFound) {
-					return errTemplateMovedOn
-				}
-				return err
-			}
-			return s.resaveTemplateSnapshotLocked(ctx, tpl)
+	go s.drainTemplateResaves()
+}
+
+// drainTemplateResaves is the queue's worker. It ends when the queue is
+// empty, under the same lock queueTemplateResave takes, so a template
+// queued as it ends starts the next worker.
+func (s *Service) drainTemplateResaves() {
+	defer s.templateRebuildWG.Done()
+	for {
+		s.templateResaveMu.Lock()
+		if len(s.templateResaveQueue) == 0 {
+			s.templateResaveQueue = nil
+			s.templateResaveRunning = false
+			s.templateResaveMu.Unlock()
+			return
+		}
+		templateID := s.templateResaveQueue[0]
+		s.templateResaveQueue = s.templateResaveQueue[1:]
+		s.templateResaveMu.Unlock()
+
+		err := s.withTemplateSnapshotLock(templateID, s.templateSaveTimeout(), func(ctx context.Context) error {
+			return s.resaveTemplateSnapshotLocked(ctx, templateID)
 		})
 		s.releaseTemplateResave(templateID, err)
-		switch {
-		case errors.Is(err, errTemplateMovedOn):
-			// Saved again or changed by someone else meanwhile.
-		case err != nil:
-			s.logger.Warn("template snapshot not saved again for the snapshot format; creates keep booting its disks",
+		if err != nil && !errors.Is(err, errTemplateMovedOn) {
+			s.logger.Warn("template snapshot not saved again; it keeps its old snapshot until a create or the next start asks again",
 				"template_id", templateID, "error", err)
-		default:
-			s.logger.Info("audit template snapshot saved again",
-				"template_id", templateID, "reason", "snapshot_format", "binary_format", s.binarySnapshotFormat())
 		}
-	}()
+	}
 }

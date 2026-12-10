@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,20 +11,29 @@ import (
 )
 
 // formatTemplate is a ready template with a snapshot, saved with format,
-// in push state pushState, pulled or built here.
-func formatTemplate(t *testing.T, st *Store, id, format, pushState string, pulled bool) *models.Template {
+// in push state pushState.
+func formatTemplate(t *testing.T, st *Store, id, format, pushState string) *models.Template {
 	t.Helper()
 	now := time.Now().UTC().Round(time.Second)
 	tpl := &models.Template{
 		ID: id, Image: "docker://alpine:3.19", Status: models.TemplateStatusReady,
 		CreatedAt: now, UpdatedAt: now, HasSnapshot: true, HasOverlay: true, RootfsPath: "/t/" + id + "/rootfs.ext4",
 		SnapshotMemoryPath: "/t/" + id + "/snapshot.memory", SnapshotStatePath: "/t/" + id + "/snapshot.state",
-		SnapshotChecksum: "sha256:old|sha256:old", SnapshotFormat: format, PushState: pushState, Pulled: pulled,
+		SnapshotChecksum: "sha256:old|sha256:old", SnapshotFormat: format, PushState: pushState,
 	}
 	if err := st.CreateTemplate(context.Background(), tpl); err != nil {
 		t.Fatal(err)
 	}
 	return tpl
+}
+
+// restoreFromRegistry makes tpl's row what a restored owner's row is: it
+// names the registry copy that its files came back from.
+func restoreFromRegistry(t *testing.T, st *Store, id string) {
+	t.Helper()
+	if _, err := st.db.Exec(`UPDATE firecracker_templates SET registry_ref = 'registry/tpl:latest-arm64', push_digest = 'sha256:d0' WHERE id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func templateMigration(t *testing.T, number int) *schemaMigration {
@@ -40,8 +48,7 @@ func templateMigration(t *testing.T, number int) *schemaMigration {
 }
 
 // Migration 18 only adds columns, at open, and runs again over them
-// without an error; an older database's rows read as format unknown and
-// not pulled.
+// without an error; an older database's rows read as format unknown.
 func TestTemplateSnapshotFormatMigration(t *testing.T) {
 	m18 := templateMigration(t, 18)
 	if !m18.n1Safe || m18.applyTx == nil || m18.name != "template_snapshot_format" {
@@ -83,7 +90,7 @@ func TestTemplateSnapshotFormatMigration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		formatTemplate(t, st, "tpl-old", "v9.0.0", "", true)
+		formatTemplate(t, st, "tpl-old", "v9.0.0", "")
 		if err := st.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -92,7 +99,6 @@ func TestTemplateSnapshotFormatMigration(t *testing.T) {
 		for _, stmt := range []string{
 			`ALTER TABLE firecracker_templates DROP COLUMN snapshot_format`,
 			`ALTER TABLE firecracker_templates DROP COLUMN snapshot_format_checksum`,
-			`ALTER TABLE firecracker_templates DROP COLUMN pulled`,
 			`DELETE FROM schema_migrations WHERE number = 18`,
 		} {
 			if _, err := raw.Exec(stmt); err != nil {
@@ -105,20 +111,22 @@ func TestTemplateSnapshotFormatMigration(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = st.Close() })
 		got, err := st.GetTemplate(ctx, "tpl-old")
-		if err != nil || got.SnapshotFormat != "" || got.Pulled {
-			t.Fatalf("an older row = %+v, %v; want format unknown, not pulled", got, err)
+		if err != nil || got.SnapshotFormat != "" {
+			t.Fatalf("an older row = %+v, %v; want format unknown", got, err)
 		}
 	})
 }
 
 // The format holds only for the snapshot it was recorded with: a save by a
-// release that does not record it reads as unknown. RecordTemplateSnapshotFormat
-// writes it only while the row still holds that snapshot, and leaves
-// updated_at as it was.
+// release that does not record it (it records nested virtualization, as
+// A1's save does) reads as unknown on every read path, while that save's
+// nested-virtualization record still reads. RecordTemplateSnapshotFormat
+// writes the format only while the row still holds that snapshot, and
+// leaves updated_at as it was.
 func TestTemplateSnapshotFormatFollowsItsChecksum(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
-	tpl := formatTemplate(t, st, "tpl-fmt", "", "", false)
+	tpl := formatTemplate(t, st, "tpl-fmt", "", models.TemplatePushStatePending)
 	before, err := st.GetTemplate(ctx, tpl.ID)
 	if err != nil || before.SnapshotFormat != "" {
 		t.Fatalf("a row saved with no format = %+v, %v", before, err)
@@ -135,15 +143,37 @@ func TestTemplateSnapshotFormatFollowsItsChecksum(t *testing.T) {
 		t.Fatalf("after the record: format %q, updated_at %v (was %v); want v9.0.0, unchanged", got.SnapshotFormat, got.UpdatedAt, before.UpdatedAt)
 	}
 
-	// A rollback's save: a new checksum, the format column untouched.
-	if _, err := st.db.Exec(`UPDATE firecracker_templates SET snapshot_checksum = 'sha256:new|sha256:new' WHERE id = ?`, tpl.ID); err != nil {
+	// A rollback's save: a new checksum and its nested-virtualization
+	// record, the format columns untouched.
+	if _, err := st.db.Exec(`UPDATE firecracker_templates SET snapshot_checksum = 'sha256:new|sha256:new',
+		snapshot_nested_virt = 'on', snapshot_nested_virt_checksum = 'sha256:new|sha256:new' WHERE id = ?`, tpl.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := st.GetTemplate(ctx, tpl.ID); got.SnapshotFormat != "" {
-		t.Fatalf("format %q survived a save that did not record one; want unknown", got.SnapshotFormat)
+	read := map[string]func() (*models.Template, error){
+		"GetTemplate": func() (*models.Template, error) { return st.GetTemplate(ctx, tpl.ID) },
+		"ListTemplates": func() (*models.Template, error) {
+			rows, err := st.ListTemplates(ctx)
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("listed %d, %v", len(rows), err)
+			}
+			return rows[0], nil
+		},
+		"ListTemplatesPendingPush": func() (*models.Template, error) {
+			rows, err := st.ListTemplatesPendingPush(ctx)
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("listed %d, %v", len(rows), err)
+			}
+			return rows[0], nil
+		},
 	}
-	if templates, _ := st.ListTemplates(ctx); len(templates) != 1 || templates[0].SnapshotFormat != "" {
-		t.Fatalf("listed = %+v, want the format unknown", templates)
+	for name, get := range read {
+		if got, err := get(); err != nil || got.SnapshotFormat != "" || got.SnapshotNestedVirt != "on" {
+			t.Fatalf("%s after a save that did not record a format: %+v, %v; want format unknown, nested virt on", name, got, err)
+		}
+	}
+	claimed, _, ok, err := st.ClaimTemplatePush(ctx, tpl.ID)
+	if err != nil || !ok || claimed.SnapshotFormat != "" || claimed.SnapshotNestedVirt != "on" {
+		t.Fatalf("claimed %+v, %v, %v; want format unknown, nested virt on", claimed, ok, err)
 	}
 
 	// No snapshot: nothing to record against.
@@ -161,20 +191,21 @@ func TestTemplateSnapshotFormatFollowsItsChecksum(t *testing.T) {
 	}
 }
 
-// SwapTemplateSnapshot moves the push state of a template this node built
-// from 'active' to 'pending' in its own UPDATE, when the node pushes. A
-// pulled template, a node that does not push, and a row in any other push
-// state keep their state. The swap records the new snapshot's format.
-func TestSwapTemplateSnapshotMarksABuiltTemplateForPush(t *testing.T) {
+// SwapTemplateSnapshot moves the push state from 'active' to 'pending' in
+// its own UPDATE, when the node pushes: the node holds the template's row,
+// so it is the template's owner, also when it got the files back from the
+// registry. A node that does not push, and a row in any other push state,
+// keep their state. The swap records the new snapshot's format.
+func TestSwapTemplateSnapshotMarksTheTemplateForPush(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		state     string
-		pulled    bool
+		restored  bool
 		markPush  bool
 		wantState string
 	}{
-		{"built here, pushed before", models.TemplatePushStateActive, false, true, models.TemplatePushStatePending},
-		{"pulled", models.TemplatePushStateActive, true, true, models.TemplatePushStateActive},
+		{"pushed before", models.TemplatePushStateActive, false, true, models.TemplatePushStatePending},
+		{"restored owner", models.TemplatePushStateActive, true, true, models.TemplatePushStatePending},
 		{"node does not push", models.TemplatePushStateActive, false, false, models.TemplatePushStateActive},
 		{"already pending", models.TemplatePushStatePending, false, true, models.TemplatePushStatePending},
 		{"push in flight", models.TemplatePushStatePushing, false, true, models.TemplatePushStatePushing},
@@ -183,15 +214,17 @@ func TestSwapTemplateSnapshotMarksABuiltTemplateForPush(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			st := newTestStore(t)
-			tpl := formatTemplate(t, st, "tpl", "v8.0.0", tc.state, tc.pulled)
+			tpl := formatTemplate(t, st, "tpl", "v8.0.0", tc.state)
+			if tc.restored {
+				restoreFromRegistry(t, st, tpl.ID)
+			}
 			ok, err := st.SwapTemplateSnapshot(ctx, tpl.ID, tpl.SnapshotChecksum, "/t/m2", "/t/s2", 9, "sha256:new|sha256:new", 7, "off", "v9.0.0", tc.markPush)
 			if !ok || err != nil {
 				t.Fatalf("swap = %v, %v", ok, err)
 			}
 			got, _ := st.GetTemplate(ctx, tpl.ID)
-			if got.PushState != tc.wantState || got.SnapshotFormat != "v9.0.0" || got.Pulled != tc.pulled {
-				t.Fatalf("after the swap: push %q format %q pulled %v; want %q, v9.0.0, %v",
-					got.PushState, got.SnapshotFormat, got.Pulled, tc.wantState, tc.pulled)
+			if got.PushState != tc.wantState || got.SnapshotFormat != "v9.0.0" {
+				t.Fatalf("after the swap: push %q format %q; want %q, v9.0.0", got.PushState, got.SnapshotFormat, tc.wantState)
 			}
 		})
 	}
@@ -199,22 +232,25 @@ func TestSwapTemplateSnapshotMarksABuiltTemplateForPush(t *testing.T) {
 
 // A push that was running when the snapshot was saved again ends with the
 // row 'pending', so the new copy is pushed too; one whose snapshot did not
-// change ends 'active'. A pulled template's push ends 'active' either way.
+// change ends 'active'. The same for a restored owner.
 func TestTemplatePushThatRacedASwapPushesAgain(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
-		pulled    bool
+		restored  bool
 		swap      bool
 		wantState string
 	}{
 		{"saved again during the push", false, true, models.TemplatePushStatePending},
 		{"unchanged", false, false, models.TemplatePushStateActive},
-		{"pulled, saved again", true, true, models.TemplatePushStateActive},
+		{"restored owner, saved again", true, true, models.TemplatePushStatePending},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			st := newTestStore(t)
-			formatTemplate(t, st, "tpl", "v8.0.0", models.TemplatePushStatePending, tc.pulled)
+			formatTemplate(t, st, "tpl", "v8.0.0", models.TemplatePushStatePending)
+			if tc.restored {
+				restoreFromRegistry(t, st, "tpl")
+			}
 			claimed, claimedAt, ok, err := st.ClaimTemplatePush(ctx, "tpl")
 			if err != nil || !ok {
 				t.Fatalf("claim = %v, %v", ok, err)
@@ -235,36 +271,5 @@ func TestTemplatePushThatRacedASwapPushesAgain(t *testing.T) {
 				t.Fatalf("pending rows = %d, want the template listed only when pending", len(rows))
 			}
 		})
-	}
-}
-
-// RecordTemplatePull marks a pulled template, for good, and records the
-// pulled snapshot's format only against the checksum the row holds.
-func TestRecordTemplatePull(t *testing.T) {
-	ctx := context.Background()
-	st := newTestStore(t)
-	tpl := formatTemplate(t, st, "tpl", "", "", false)
-
-	if err := st.RecordTemplatePull(ctx, tpl.ID, "sha256:other|sha256:other", "v9.0.0"); err != nil {
-		t.Fatal(err)
-	}
-	got, _ := st.GetTemplate(ctx, tpl.ID)
-	if !got.Pulled || got.SnapshotFormat != "" {
-		t.Fatalf("pull of another checksum: pulled %v, format %q; want pulled, format unknown", got.Pulled, got.SnapshotFormat)
-	}
-	if err := st.RecordTemplatePull(ctx, tpl.ID, tpl.SnapshotChecksum, "v9.0.0"); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := st.GetTemplate(ctx, tpl.ID); !got.Pulled || got.SnapshotFormat != "v9.0.0" {
-		t.Fatalf("after the pull: %+v", got)
-	}
-	if err := st.RecordTemplatePull(ctx, "tpl-missing", "c", "v9.0.0"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("pull of a missing template = %v, want ErrNotFound", err)
-	}
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.RecordTemplatePull(ctx, tpl.ID, "c", "v9.0.0"); err == nil || errors.Is(err, ErrNotFound) {
-		t.Fatalf("a closed store = %v, want its error", err)
 	}
 }

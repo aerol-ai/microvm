@@ -34,15 +34,6 @@ const snapshotPushColumns = `name, image, image_id, source_sandbox_id, created_a
 	image_distribution_mode, image_digest, image_registry_ref, image_verified_at,
 	push_state, push_error, owner_ref`
 
-// templatePushColumns is the projection scanTemplate reads.
-const templatePushColumns = `id, image, status, rootfs_path, rootfs_size_bytes, min_size_mib,
-	last_error, created_at, updated_at, ready_at,
-	snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
-	snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
-	has_overlay, push_state, push_error, registry_ref, push_digest,
-	snapshot_nested_virt, snapshot_nested_virt_checksum,
-	snapshot_format, snapshot_format_checksum, pulled`
-
 // snapshotPushQueued is the queue predicate, as two terms. The first is
 // the literal WHERE of idx_sandbox_snapshots_push_queue, so SQLite can prove
 // the partial index covers the query; the second narrows 'pushing' to rows
@@ -187,7 +178,7 @@ func (s *Store) ClaimTemplatePush(ctx context.Context, id string) (*models.Templ
 		SET push_state = 'pushing', push_error = '', push_claimed_at = ?, updated_at = ?
 		WHERE id = ? AND (push_state IN ('pending', 'error')
 			OR (push_state = 'pushing' AND (push_claimed_at IS NULL OR push_claimed_at <= ?)))
-		RETURNING `+templatePushColumns,
+		RETURNING `+templateColumns,
 		now, now, strings.TrimSpace(id), now.Add(-PushClaimLease))
 	template, err := scanTemplate(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -205,13 +196,12 @@ func (s *Store) ClaimTemplatePush(ctx context.Context, id string) (*models.Templ
 // pushed. The state is 'active' only while the row still holds it; a
 // snapshot saved again during the push (SwapTemplateSnapshot leaves a
 // 'pushing' row as it is) leaves the row 'pending', so the new copy is
-// pushed too (plans/firecracker-v1.18-kvm.md D9). Not for a template this
-// node pulled: its own save of it is never pushed.
+// pushed too (plans/firecracker-v1.18-kvm.md D9).
 func (s *Store) CompleteTemplatePush(ctx context.Context, id string, claimedAt time.Time, pushedChecksum, registryRef, digest string) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE firecracker_templates
 		SET registry_ref = ?, push_digest = ?,
-			push_state = CASE WHEN snapshot_checksum = ? OR pulled = 1 THEN 'active' ELSE 'pending' END,
+			push_state = CASE WHEN snapshot_checksum = ? THEN 'active' ELSE 'pending' END,
 			push_error = '', push_claimed_at = NULL, updated_at = ?
 		WHERE id = ? AND push_state = 'pushing' AND push_claimed_at = ?
 	`, strings.TrimSpace(registryRef), strings.TrimSpace(digest), strings.TrimSpace(pushedChecksum),

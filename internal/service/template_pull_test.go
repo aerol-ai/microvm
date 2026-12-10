@@ -23,9 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
-	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -132,26 +130,6 @@ func buildArtifactSaveBytes(t *testing.T, manifest TemplateArtifactManifest, roo
 func sha256hex(b []byte) string {
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
-}
-
-// pullTestService is a Service with a store holding a row for each of tpls:
-// a real pull records itself on the template's row (RecordTemplatePull).
-func pullTestService(t *testing.T, tpls ...*models.Template) *Service {
-	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	now := time.Now().UTC()
-	for _, tpl := range tpls {
-		row := *tpl
-		row.Image, row.Status, row.CreatedAt, row.UpdatedAt = "docker://alpine:3.19", models.TemplateStatusReady, now, now
-		if err := st.CreateTemplate(context.Background(), &row); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return &Service{store: st}
 }
 
 func newTestPuller(t *testing.T, dk TemplateArtifactPullDocker, templatesDir string) *TemplateArtifactPuller {
@@ -405,13 +383,13 @@ func TestEnsureTemplateLocal_SingleFlight(t *testing.T) {
 	}
 	tplDir := t.TempDir()
 	puller := newTestPuller(t, dk, tplDir)
+	svc := &Service{}
+	svc.AttachTemplateArtifactPuller(puller)
 	tpl := &models.Template{
 		ID:               id,
 		RegistryRef:      testHostAOCRRef("aocr.test/cluster/c1/templates/tpl-collapse:latest"),
 		SnapshotChecksum: checksum,
 	}
-	svc := pullTestService(t, tpl)
-	svc.AttachTemplateArtifactPuller(puller)
 
 	const N = 16
 	var wg sync.WaitGroup
@@ -620,13 +598,13 @@ func TestEnsureTemplateLocalEdgeBranches(t *testing.T) {
 		exportBody: buildArtifactSaveBytes(t, manifest, rootfs, mem, state),
 	}
 	puller := newTestPuller(t, dk, t.TempDir())
+	svc.AttachTemplateArtifactPuller(puller)
+
 	tpl := &models.Template{
 		ID:               "tpl-retry",
 		RegistryRef:      testHostAOCRRef("aocr.test/cluster/c1/templates/tpl-retry:latest"),
 		SnapshotChecksum: checksum,
 	}
-	svc = pullTestService(t, tpl)
-	svc.AttachTemplateArtifactPuller(puller)
 	if err := svc.EnsureTemplateLocal(ctx, tpl); err == nil || !strings.Contains(err.Error(), "pull failed") {
 		t.Fatalf("EnsureTemplateLocal first call = %v, want pull failed", err)
 	}

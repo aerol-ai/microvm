@@ -87,26 +87,17 @@ func NewTemplateArtifactPuller(d TemplateArtifactPullDocker, templatesDir string
 // On any failure, the .partial directory is removed before return so the
 // next call starts clean. Row state is untouched — the puller is purely
 // "make local files match registry_ref", not a state-machine driver.
-// EnsureTemplateLocal's pull (pullOnce with a record) also records the
-// pull and the snapshot's format before the files go into place.
+// EnsureTemplateLocal's pull (pullOnce with a format) also learns the
+// snapshot's format.
 func (p *TemplateArtifactPuller) PullOnce(ctx context.Context, tpl *models.Template) error {
 	return p.pullOnce(ctx, tpl, nil)
 }
 
-// recordTemplatePull is told about a pull whose files are checked, before
-// they go into place: the snapshot checksum they were checked against and
-// the snapshot's format ("" unknown). An error fails the pull and leaves
-// nothing in place, so this node never holds pulled files that its row
-// does not call pulled.
-type recordTemplatePull func(ctx context.Context, checksum, snapshotFormat string) error
-
-// pullOnce is PullOnce. With record set, the pulled snapshot's format is
-// learned before the files go into place: from the artifact's manifest,
-// else the row's (it names the same checksum), else described here by this
-// node's binary (one `--describe-snapshot`, bounded at 10 s). Only files
-// whose checksum was just checked are described: never with no checksum to
-// check them against. Then record is called.
-func (p *TemplateArtifactPuller) pullOnce(ctx context.Context, tpl *models.Template, record recordTemplatePull) error {
+// pullOnce is PullOnce. With format set, it also learns the pulled
+// snapshot's format into *format (pulledSnapshotFormat), from the checked
+// staging copy, before the files go into place; "" when unknown. The
+// caller reads it only when the pull worked.
+func (p *TemplateArtifactPuller) pullOnce(ctx context.Context, tpl *models.Template, format *string) error {
 	if p == nil {
 		return errors.New("template pull disabled (puller is nil)")
 	}
@@ -213,10 +204,8 @@ func (p *TemplateArtifactPuller) pullOnce(ctx context.Context, tpl *models.Templ
 		return fmt.Errorf("template pull %s: snapshot checksum mismatch (got %s, want %s) — registry or row state is corrupt",
 			id, gotChecksum, wantChecksum)
 	}
-	if record != nil {
-		if err := record(ctx, wantChecksum, p.pulledSnapshotFormat(ctx, tpl, manifest, partial, wantChecksum)); err != nil {
-			return fmt.Errorf("template pull %s: record the pull: %w", id, err)
-		}
+	if format != nil {
+		*format = p.pulledSnapshotFormat(ctx, tpl, manifest, partial)
 	}
 
 	// All checks passed. Rename the staging dir into place. os.Rename
@@ -240,18 +229,19 @@ func (p *TemplateArtifactPuller) pullOnce(ctx context.Context, tpl *models.Templ
 }
 
 // pulledSnapshotFormat is the format of a pulled snapshot whose files in
-// partial were checked against checksum: the manifest's, else the row's
-// for that checksum, else what this node's binary describes. Unknown when
-// none answers, or with no checksum: unchecked bytes are never described.
-func (p *TemplateArtifactPuller) pulledSnapshotFormat(ctx context.Context, tpl *models.Template, manifest TemplateArtifactManifest, partial, checksum string) string {
-	if format := strings.TrimSpace(manifest.SnapshotFormat); format != "" {
-		return format
-	}
+// partial were just checked against the row's checksum: the manifest's,
+// when the manifest names that same snapshot, else what this node's binary
+// describes. Unknown when neither answers. A row with no checksum learns
+// nothing: its files were checked only against the manifest that came with
+// them, and a format is kept only tied to the row's checksum (A1's rule:
+// only bytes checked against the row are described).
+func (p *TemplateArtifactPuller) pulledSnapshotFormat(ctx context.Context, tpl *models.Template, manifest TemplateArtifactManifest, partial string) string {
+	checksum := strings.TrimSpace(tpl.SnapshotChecksum)
 	if checksum == "" {
 		return ""
 	}
-	if tpl.SnapshotFormat != "" && checksum == strings.TrimSpace(tpl.SnapshotChecksum) {
-		return tpl.SnapshotFormat
+	if format := strings.TrimSpace(manifest.SnapshotFormat); format != "" && strings.TrimSpace(manifest.SnapshotChecksum) == checksum {
+		return format
 	}
 	if p.formats == nil {
 		return ""
@@ -530,26 +520,30 @@ func (s *Service) EnsureTemplateLocal(ctx context.Context, tpl *models.Template)
 	if entry.ready.Load() {
 		return nil
 	}
-	// A real pull records itself before its files go into place: the row
-	// says pulled (so this node never pushes its own save of the template
-	// over the producer's) and gets the snapshot's format, and so does tpl,
-	// which the resolver hands to this create.
-	err := s.templateArtifactPuller.pullOnce(ctx, tpl, func(ctx context.Context, checksum, format string) error {
-		if err := s.store.RecordTemplatePull(ctx, id, checksum, format); err != nil {
-			return err
-		}
-		tpl.Pulled = true
-		if checksum == strings.TrimSpace(tpl.SnapshotChecksum) {
-			tpl.SnapshotFormat = format
-		}
-		return nil
-	})
-	if err != nil {
+	// A real pull of a row with no format yet learns the snapshot's format
+	// too. It goes on the row, tied to the row's checksum, and on tpl,
+	// which the resolver hands to this create, so neither this create nor
+	// the next start has to describe it. Only a known format is written.
+	// A failed write leaves the row's format unknown, which is never judged
+	// and which the next start's sweep describes, so the pull still works.
+	var format string
+	var learn *string
+	if tpl.SnapshotFormat == "" {
+		learn = &format
+	}
+	if err := s.templateArtifactPuller.pullOnce(ctx, tpl, learn); err != nil {
 		templatePullFailedTotal.Add(1)
 		return err
 	}
 	templatePullSucceededTotal.Add(1)
 	entry.ready.Store(true)
+	if format != "" {
+		if _, err := s.store.RecordTemplateSnapshotFormat(ctx, id, tpl.SnapshotChecksum, format); err != nil {
+			s.logger.Warn("template pull: snapshot format not recorded; the next start describes it",
+				"template_id", id, "error", err)
+		}
+		tpl.SnapshotFormat = format
+	}
 	return nil
 }
 

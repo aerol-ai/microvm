@@ -362,10 +362,15 @@ type Service struct {
 	templateSnapshotLocks   map[string]*templateSnapshotLock
 	// templateFormats is the Firecracker driver's snapshot-format seam, and
 	// templateResaves holds a flag per template whose snapshot a re-save
-	// is queued for or running (template_format.go).
-	templateFormats  TemplateSnapshotFormats
-	templateResaves  sync.Map
-	testAuditFetcher cluster.AuditPeerFetcher
+	// is queued for or running (template_format.go). templateResaveMu
+	// guards the queue of those re-saves and whether its one worker runs
+	// (queueTemplateResave).
+	templateFormats       TemplateSnapshotFormats
+	templateResaves       sync.Map
+	templateResaveMu      sync.Mutex
+	templateResaveQueue   []string
+	templateResaveRunning bool
+	testAuditFetcher      cluster.AuditPeerFetcher
 	// nodeRetirements caches the operator storage-destruction attestations
 	// consulted by the delete-outbox pass. See node_storage_retirement.go.
 	nodeRetirementMu sync.Mutex

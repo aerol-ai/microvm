@@ -548,12 +548,19 @@ that template fail at `LoadSnapshot`.
   written from the latched format whenever a template snapshot is saved.
 - **Rows from before Release A** have none. The start sweep's synchronous
   scan runs `--describe-snapshot` once for each such ready template (10 s
-  timeout) and stores the answer. Once per template, ever. A pulled
-  artifact with no format is described once in `PullOnce`
-  (`internal/service/template_pull.go:86`), after extraction and before
-  the rename into place: that path already waits on a registry pull.
+  timeout) and stores the answer. Once per template, ever. A pull into a
+  row with no format learns it in `EnsureTemplateLocal`'s pull
+  (`internal/service/template_pull.go`): the manifest's format when the
+  manifest names the row's checksum, else one describe of the checked
+  files, after extraction and before the rename into place. That path
+  already waits on a registry pull. A row with no checksum learns
+  nothing, and an unknown format is never written.
 - **On create** the resolver passes the format in `TemplateResolution`, and
-  the driver compares it with the latched format: a string compare. On a
+  the driver compares it with the latched format: a string compare. The
+  resolver reads the row on every template create, warm claims included,
+  so the store ties the format (and the nested-virt record) to the
+  checksum in the `SELECT` itself, and the second checksum string never
+  leaves SQLite. On a
   mismatch the create uses the existing template boot,
   `templateBoot{sharedRoot: true, rootOverlay: <has overlay image>}`, with
   the template's CPU and memory, as a snapshot load would have had
@@ -561,28 +568,31 @@ that template fail at `LoadSnapshot`.
   `HasSnapshot=false`: that path copies the whole rootfs
   (`copyRootfsPrivate`) and boots a different disk layout than the
   template's clones have.
-- **One background re-save per template.** A per-template single-flight
-  (an atomic flag plus `withTemplateSnapshotLock`) runs
-  `resaveTemplateSnapshotLocked` (`template_health.go:248`). The start
-  sweep starts it (`templateNeedsResave`, :227, gets a "format" reason),
-  and so does the first create that meets a mismatch (a pulled template).
+- **One background re-save per template, one at a time.** A per-template
+  flag puts a template in the re-save queue once. One worker drains the
+  queue for the start sweep and for creates alike, and runs
+  `resaveTemplateSnapshotLocked` under `withTemplateSnapshotLock`. Each
+  save boots a template VM (a TAP slot, a build slot, the template's
+  memory), so many mismatched templates never boot many VMs at once. The
+  start sweep queues them (`templateNeedsResave` gets a "format" reason),
+  and so does the first create that meets a mismatch (a restored owner,
+  or a probe that latched after the sweep).
 - **The warm pool** skips a mismatched template in `ListWarmableTemplates`,
   next to the nested-virt filter (`daemon.go:2609`).
-- **Push the new copy (D9).** Only for a template this node built: its
-  row's `registry_ref` is blank, while a pulled row names the registry
-  copy it came from (`daemon.go:2491`). For such a row,
-  `SwapTemplateSnapshot`'s `UPDATE` also moves `push_state` from `active`
-  to `pending`, in the same statement, so a crash can't leave a re-saved
-  template unpushed. The re-save then wakes the push worker
+- **Push the new copy (D9).** The node that holds the template's row
+  pushes it. Rows are written only by the template's create
+  (`createTemplateRow`), so that node is the template's owner, however its
+  files arrived: an owner restored from a backup, whose files came back
+  from the registry (`EnsureTemplateLocal`), pushes its re-save too. On a
+  node that pushes, `SwapTemplateSnapshot`'s `UPDATE` also moves
+  `push_state` from `active` to `pending`, in the same statement, so a
+  crash can't leave a re-saved template unpushed. The re-save then wakes the push worker
   (`kickTemplateArtifactPushReconciler`, `service.go:5401`), as the build
   path does after `markTemplateForPush` (`service.go:5382`,
   `template.go:416`). A push already running when the swap lands must
   push again: when it finishes, the pusher sets the row `active` only if
   the row's checksum is still the one it pushed, and `pending` otherwise.
-  A node that pulled the template saves its own copy again and pushes
-  nothing, so two nodes on different formats during a rollout don't
-  fight over the registry copy. The nested-virt re-save gets the same
-  push, which it lacks today.
+  The nested-virt re-save gets the same push, which it lacks today.
 - **Metric:** `aerolvm_firecracker_template_format_boots_total`, the
   creates that booted because of a format mismatch.
 
@@ -982,7 +992,7 @@ node run A first.
 | A1 | `feat(firecracker): record the snapshot format, VM shape and disk layout` | §4.1: the probe latch shared with `requireFirecrackerVersion`, run at daemon start inside `if cfg.EnableFirecracker`, before VM adoption, the warm pool and the API; `snapshot_format` in `vmmRecord` and the manifest; the binary-identity `stat` (inode, size, mtime, ctime), after the VMM's API socket is up, against the latch read before its start (Create, Start, warm spawn); `vcpu_count`, `mem_size_mib`, `root_read_only`, `root_overlay`; the rule; the describe fallback, only on bytes whose checksum matches the manifest (on the jailer path, the staged copy it reads); Start's probe limited to one per interval, never queued; `track_dirty_pages` | the rule by table (same, older minor, newer minor, other major, unknown, a form AerolVM did not record); the latch (one exec for many callers, a failure not latched) with fake binaries, as `driver_coverage_test.go` does; the daemon probes only with Firecracker on, before it serves; Stop records each field, and the VM's own format, not the latch's; a Nitro VM records no format and no layout; a changed binary file gives unknown, also when it changes as the VMM starts, in all three places; the create path never waits on a probe; Starts never queue behind a hung probe; the describe fallback's three outcomes, its timeout, its output limit, and a child left holding its output; a state file that is not the stop's is never described; the load body has `track_dirty_pages` and no `enable_diff_snapshots`; a tag-gated test (§8) |
 | A2 | `feat(firecracker): boot fresh from kept disks when the binary can't load a stop snapshot` | §4.2: `bootFromKeptDisks` shared with `startNitro`; `runtime.WithStartSpec` set in `startSandboxLocked`; `d.allowed.Fresh`; the create path's unwind; D12's size and layout for old manifests; D13's audit line; the log lines and metrics | table-driven over the five create shapes × {new manifest, old manifest}: disks, `aerolvm.root_overlay`, boot line, size (the template's for a template-snapshot sandbox with an old manifest), `start_command` only with a command, env only from the loader, `allowed.Fresh` and never the manifest's list, adopt; a template row gone or rebuilt refuses; an unflushed old stop boots and writes one audit record; a failure at each step leaves the kept folder byte for byte unchanged; a VM that won't stop is held; a retry after success returns the running state; a start with no loader refuses; the service test that every `startSandboxLocked` caller passes the spec; the Nitro tests unchanged and green. Each manifest field is checked on its own, since A1's fields arrive apart: a format with no disk layout (a VM made before A1 and stopped after it), and a missing shape, which falls back to D12. A2 decides on purpose what a damaged state file under an old manifest means (A1 refuses it as corrupt before any describe) |
 | A3 | `feat(firecracker): sync a guest's disks before pausing it when it can't freeze` | §4.3, first half: toolboxd's `OnFreezeFS` syncs before it refuses an overlay root, and says so; for older agents, the stop context value from `stopSandboxLocked` and `sync` over the exec API; `guest_sync` | toolboxd: an overlay root is synced before the refusal, and the answer says so (extends the `OnFreezeFS` tests); driver: a new agent's answer records `done` with no exec; an old agent gets the exec; `done` and `failed` freezes get neither; no shell in the guest, a sync error or a timeout records `failed` and the stop goes on; no address or token records `skipped`; the token never reaches the manifest; extends `TestStopFreezesTheGuestBeforeThePause` |
-| A4 | `feat(templates): record each template's snapshot format; boot and save again on a mismatch` | §4.4: the column, both manifests, the sweep's describe for old rows, `PullOnce`'s describe, the resolver field, the template boot (template size) on a mismatch, the warm-pool filter, the single-flight re-save, the push mark | store test for the column (idempotent `ALTER`); the sweep describes old rows once and starts re-saves for mismatches (extends `TestResaveTemplateSnapshotsForNestedVirtAtStart`); a mismatched create takes `templateBoot{sharedRoot, rootOverlay}` with the template's CPU and memory, not the request's, and not a rootfs copy; the warm pool skips it; one re-save for many creates; `SwapTemplateSnapshot` moves an `active` row of a template this node built to `pending` in the same `UPDATE`; a push in flight when the swap lands pushes again; a pulled template's re-save pushes nothing; a template's format is recorded after `WaitSocket`, against the latch read before the VMM started, as A1 does for VMs |
+| A4 | `feat(templates): record each template's snapshot format; boot and save again on a mismatch` | §4.4: the column, both manifests, the sweep's describe for old rows, the pull's describe, the resolver field, the template boot (template size) on a mismatch, the warm-pool filter, the single-flight re-save on one queue, the push mark | store test for the column (idempotent `ALTER`); the sweep describes old rows once and starts re-saves for mismatches (extends `TestResaveTemplateSnapshotsForNestedVirtAtStart`); a mismatched create takes `templateBoot{sharedRoot, rootOverlay}` with the template's CPU and memory, not the request's, and not a rootfs copy; the warm pool skips it; one re-save for many creates; `SwapTemplateSnapshot` moves an `active` row to `pending` in the same `UPDATE` on a node that pushes; a push in flight when the swap lands pushes again; a restored owner's re-save is pushed too; creates and the sweep save one template at a time; a template's format is recorded after `WaitSocket`, against the latch read before the VMM started, as A1 does for VMs |
 | A5 | `feat(cluster): move a sandbox only to a node that can load its snapshot` | §4.5: the heartbeat field, `snapshotTargetFits`, the same-format pass in `pickSnapshotTarget`, the per-sandbox check and `needs_conversion` answer at export, `moveManifestRefusal`, the format filled at export; exported getters on the driver for the node's format (A1's latch, for the heartbeat) and each sandbox's format (its VM's facts, or its stop manifest's) | next to `internal/cluster/snapshot_move.go`: fits and refusals by table (same, loadable older minor, newer, unknown target, no source format); the same-format target wins; an old heartbeat (no field) still fits between same-build nodes that both report none; a stale heartbeat that names a loadable format while the target's binary changed is still refused at import; driver: export answers `needs_conversion` for an old VM or an old stop and stops nothing; import refuses an unloadable or empty format before the memory file; export fills an empty format |
 | A6 | `feat(upgrade): aerolvm upgrade carries firecracker, jailer and the guest kernel` | §4.6: the four roles, their paths, the replace rule with the embedded pin list, the two pairs, ownership and mode, `swapOrder`, the release assets, `release.yml` shipping them | `internal/nodeupgrade` tests: each role swapped and kept as `.prev`; an operator's own file kept and reported; firecracker and jailer both or neither, kernel and config both or neither; a swapped file keeps root ownership and its mode, and passes the root helper's file rule (`checkRootBinaryFile`: root's plain file that no one else can write) in privilege mode split; a rollback restores them (it renames each `.prev` back, and that file returns with its old inode, size and mtime; its new ctime is what lets A1's binary check (`sameBinary`) see the change, so a VM started in between records no format rather than the old one); the pin list equals `versions.env` and `install.sh`; the asset pattern takes the new names |
 | A7 | `feat(upgrade): start and stop unflushed sandboxes before the Firecracker swap` | §4.3, second half: the service operation, its `startCause`, its budget in the request; the local and cluster routes and the node's internal route; `BeforeStop` as the pre-step then `serverStopGuard`; `sandboxd upgrade prepare`; the operator's call before `swapAgent` | which sandboxes are picked (by manifest); one at a time; a sandbox started by its user meanwhile is skipped under the lock; reason and wake kept; no quota check, `LastActiveAt` kept, no usage window; the budget stops it cleanly and the rest fall to D13; a concurrent call gets the running run's progress; a second run does nothing; the pre-step runs before `serverStopGuard`, and its failure never ends the upgrade; no hook when sandboxd was not running; the cluster route forwards to the named node, refuses sandbox IDs and acts only on that node's sandboxes, and needs `permFleet`; the local route needs `permFleet` and answers in cluster mode; the internal route answers a server's certificate and gives a worker's certificate 403; the operator calls it before the swap and goes on at a 404 |

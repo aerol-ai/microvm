@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -192,6 +193,11 @@ func TestResaveTemplateForFormatRunsOnce(t *testing.T) {
 	if !svc.WaitForTemplateRebuilds(5*time.Second) || snapper.calls != 1 {
 		t.Fatal("a missing template was saved")
 	}
+	// A deleted template is not a failed save: its flag goes at once.
+	if !svc.claimTemplateResave("tpl-missing") {
+		t.Fatal("a missing template holds its re-save flag")
+	}
+	svc.releaseTemplateResave("tpl-missing", nil)
 
 	// A failed save holds the next one off, then lets it run.
 	retry := templateResaveRetryAfter
@@ -226,13 +232,15 @@ func TestResaveTemplateForFormatRunsOnce(t *testing.T) {
 	idle.ResaveTemplateForFormat(tpl.ID)
 }
 
-// A re-save, for the format or for nested virtualization, marks a template
-// this node built for a push and wakes the push worker; a pulled template,
-// or a node that does not push, keeps its push state.
+// A re-save, for the format or for nested virtualization, marks the
+// template for a push and wakes the push worker when the node pushes: the
+// node holds the template's row, so it is the template's owner, also when
+// it got the template's files back from the registry (a restored owner).
+// A node that does not push keeps the push state.
 func TestTemplateResavePushRules(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
-		pulled     bool
+		restored   bool
 		pusher     bool
 		nestedVirt bool // re-saved for nested virtualization, not the format
 		wantState  string
@@ -240,7 +248,7 @@ func TestTemplateResavePushRules(t *testing.T) {
 	}{
 		{name: "built here", pusher: true, wantState: models.TemplatePushStatePending, wantKicked: true},
 		{name: "built here, nested virt", pusher: true, nestedVirt: true, wantState: models.TemplatePushStatePending, wantKicked: true},
-		{name: "pulled", pulled: true, pusher: true, wantState: models.TemplatePushStateActive},
+		{name: "restored owner", restored: true, pusher: true, wantState: models.TemplatePushStatePending, wantKicked: true},
 		{name: "node does not push", wantState: models.TemplatePushStateActive},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -256,14 +264,28 @@ func TestTemplateResavePushRules(t *testing.T) {
 			if tc.nestedVirt {
 				format = "v9.0.0"
 			}
-			// Seeded 'active': built (or pulled) and pushed before.
+			// Seeded 'active': built and pushed before.
 			tpl := seedTemplateFormat(t, st, templatesDir, "tpl", format)
 			if tpl.PushState != models.TemplatePushStateActive {
 				t.Fatalf("seeded push state %q, want active", tpl.PushState)
 			}
-			if tc.pulled {
-				if err := st.RecordTemplatePull(ctx, "tpl", tpl.SnapshotChecksum, format); err != nil {
+			if tc.restored {
+				// A restored owner's row: active, naming the registry copy
+				// its files came back from (EnsureTemplateLocal pulls only
+				// for a row that names one).
+				if _, err := st.MarkTemplatePushPending(ctx, "tpl"); err != nil {
 					t.Fatal(err)
+				}
+				claimed, claimedAt, ok, err := st.ClaimTemplatePush(ctx, "tpl")
+				if err != nil || !ok {
+					t.Fatalf("claim = %v, %v", ok, err)
+				}
+				if done, err := st.CompleteTemplatePush(ctx, "tpl", claimedAt, claimed.SnapshotChecksum,
+					testHostAOCRRef("aocr.test/cluster/c1/templates/tpl:latest"), "sha256:d0"); !done || err != nil {
+					t.Fatalf("complete = %v, %v", done, err)
+				}
+				if got, _ := st.GetTemplate(ctx, "tpl"); got.PushState != models.TemplatePushStateActive || got.RegistryRef == "" {
+					t.Fatalf("restored row = %+v, want active with a registry ref", got)
 				}
 			}
 			var rec *TemplateArtifactPushReconciler
@@ -356,40 +378,44 @@ func TestArtifactSnapshotFormat(t *testing.T) {
 	}
 }
 
-// A real pull records itself before its files go into place: the row says
-// pulled and gets the snapshot's format, from the manifest or, with none,
-// from a describe of the pulled state file, only after its checksum is
-// checked. A pull whose files fail the check, or with no checksum to check
-// them against, describes nothing; one whose record fails leaves nothing
-// in place.
-func TestEnsureTemplateLocalRecordsThePull(t *testing.T) {
+// A real pull of a row with no format learns the snapshot's format, tied
+// to the row's checksum: from the manifest when it names that snapshot,
+// else from a describe of the pulled state file, only after its checksum
+// is checked. A row with no checksum learns nothing: its files were
+// checked only against the manifest that came with them. A row that has
+// its format already is not described. Only a known format is written,
+// and a failed write does not fail the pull.
+func TestEnsureTemplateLocalLearnsTheFormat(t *testing.T) {
 	mem, state := []byte("m"), []byte("s")
 	checksum := "sha256:" + sha256hex(mem) + "|sha256:" + sha256hex(state)
 	for _, tc := range []struct {
 		name           string
-		manifestFormat string
 		rowChecksum    string
+		rowFormat      string
 		manifestSum    string
+		manifestFormat string
 		describe       string
 		closeStore     bool
 		wantErr        bool
 		wantDescribed  bool
 		wantFormat     string
-		wantPulled     bool
 	}{
-		{name: "format in the manifest", manifestFormat: "v9.0.0", rowChecksum: checksum, wantFormat: "v9.0.0", wantPulled: true},
-		{name: "described after the check", rowChecksum: checksum, describe: "v8.0.0", wantDescribed: true, wantFormat: "v8.0.0", wantPulled: true},
-		{name: "files fail the check", rowChecksum: "sha256:aa|sha256:bb", wantErr: true},
-		{name: "no checksum anywhere", wantPulled: true},
-		{name: "manifest checksum only", manifestSum: checksum, describe: "v8.0.0", wantDescribed: true, wantPulled: true},
-		{name: "record fails", rowChecksum: checksum, manifestFormat: "v9.0.0", closeStore: true, wantErr: true},
+		{name: "format in the manifest", rowChecksum: checksum, manifestSum: checksum, manifestFormat: "v9.0.0", wantFormat: "v9.0.0"},
+		{name: "manifest names another snapshot", rowChecksum: checksum, manifestSum: "sha256:aa|sha256:bb", manifestFormat: "v9.0.0",
+			describe: "v8.0.0", wantDescribed: true, wantFormat: "v8.0.0"},
+		{name: "described after the check", rowChecksum: checksum, describe: "v8.0.0", wantDescribed: true, wantFormat: "v8.0.0"},
+		{name: "no answer", rowChecksum: checksum, wantDescribed: true},
+		{name: "files fail the check", rowChecksum: "sha256:aa|sha256:bb", describe: "v8.0.0", wantErr: true},
+		{name: "no row checksum", manifestSum: checksum, manifestFormat: "v9.0.0", describe: "v8.0.0"},
+		{name: "row has its format", rowChecksum: checksum, rowFormat: "v9.0.0", describe: "v8.0.0", wantFormat: "v9.0.0"},
+		{name: "write fails", rowChecksum: checksum, manifestSum: checksum, manifestFormat: "v9.0.0", closeStore: true, wantFormat: "v9.0.0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			svc, st, _ := newHealthHarness(t)
 			now := time.Now().UTC()
 			row := &models.Template{ID: "tpl", Image: "docker://alpine:3.19", Status: models.TemplateStatusReady,
-				HasSnapshot: true, SnapshotChecksum: tc.rowChecksum, CreatedAt: now, UpdatedAt: now,
+				HasSnapshot: true, SnapshotChecksum: tc.rowChecksum, SnapshotFormat: tc.rowFormat, CreatedAt: now, UpdatedAt: now,
 				RegistryRef: testHostAOCRRef("aocr.test/cluster/c1/templates/tpl:latest")}
 			if err := st.CreateTemplate(ctx, row); err != nil {
 				t.Fatal(err)
@@ -419,14 +445,8 @@ func TestEnsureTemplateLocalRecordsThePull(t *testing.T) {
 			if (len(described) == 1) != tc.wantDescribed || len(described) > 1 {
 				t.Fatalf("described %v, want %v", described, tc.wantDescribed)
 			}
-			if tc.wantDescribed {
-				sum := tc.rowChecksum
-				if sum == "" {
-					sum = tc.manifestSum
-				}
-				if described[0] != "tpl.partial|"+sum {
-					t.Fatalf("described %q, want the checked staging copy with its checksum", described[0])
-				}
+			if tc.wantDescribed && described[0] != "tpl.partial|"+tc.rowChecksum {
+				t.Fatalf("described %q, want the checked staging copy with the row's checksum", described[0])
 			}
 			_, statErr := os.Stat(filepath.Join(tplDir, "tpl", snapshotStateFilename))
 			if tc.wantErr {
@@ -438,13 +458,63 @@ func TestEnsureTemplateLocalRecordsThePull(t *testing.T) {
 			if statErr != nil {
 				t.Fatalf("pulled files not in place: %v", statErr)
 			}
-			if tpl.Pulled != tc.wantPulled || tpl.SnapshotFormat != tc.wantFormat {
-				t.Fatalf("the create's row: pulled %v format %q; want %v %q", tpl.Pulled, tpl.SnapshotFormat, tc.wantPulled, tc.wantFormat)
+			if tpl.SnapshotFormat != tc.wantFormat {
+				t.Fatalf("the create's row: format %q, want %q", tpl.SnapshotFormat, tc.wantFormat)
 			}
-			got, _ := st.GetTemplate(ctx, "tpl")
-			if got.Pulled != tc.wantPulled || got.SnapshotFormat != tc.wantFormat {
-				t.Fatalf("stored row: pulled %v format %q; want %v %q", got.Pulled, got.SnapshotFormat, tc.wantPulled, tc.wantFormat)
+			if tc.closeStore {
+				return
+			}
+			if got, _ := st.GetTemplate(ctx, "tpl"); got.SnapshotFormat != tc.wantFormat {
+				t.Fatalf("stored row: format %q, want %q", got.SnapshotFormat, tc.wantFormat)
 			}
 		})
+	}
+}
+
+// Creates and the start sweep share one re-save worker: however many
+// templates need a new save at once, one template VM saves at a time, and
+// each of them is saved once.
+func TestTemplateResavesRunOneAtATime(t *testing.T) {
+	setTemplateGOARCH(t, "arm64")
+	ctx := context.Background()
+	svc, st, templatesDir := newHealthHarness(t)
+	svc.SetTemplateSnapshotFormats(&fakeTemplateFormats{binary: "v9.0.0"})
+	const n = 8
+	for i := range n {
+		seedTemplateFormat(t, st, templatesDir, fmt.Sprintf("tpl-%d", i), "v8.0.0")
+	}
+	gate := make(chan struct{})
+	snapper := &serialSnapshotter{inner: &fakeTemplateSnapshotter{block: gate, format: "v9.0.0", checksum: "sha256:new|sha256:new"}}
+	svc.SetTemplateSnapshotter(snapper)
+	svc.SetTemplateCIDAllocator(&fakeCIDAllocator{cid: 42})
+
+	// Creates report half of them, twice; the start sweep finds the rest.
+	for range 2 {
+		for i := range n / 2 {
+			svc.ResaveTemplateForFormat(fmt.Sprintf("tpl-%d", i))
+		}
+	}
+	svc.ResaveTemplateSnapshotsForNestedVirtAtStart(ctx)
+	for saved := 0; saved < n; saved++ {
+		if !waitFor(10*time.Second, func() bool { return snapper.inFlight.Load() >= 1 }) {
+			t.Fatalf("%d of %d templates saved; the next save never started", saved, n)
+		}
+		// Room for any other save to start alongside this one.
+		waitFor(100*time.Millisecond, func() bool { return snapper.inFlight.Load() > 1 })
+		gate <- struct{}{}
+	}
+	if !svc.WaitForTemplateRebuilds(10 * time.Second) {
+		t.Fatal("the re-saves did not finish")
+	}
+	if most := snapper.most.Load(); most != 1 {
+		t.Fatalf("%d template VMs saved at once, want 1", most)
+	}
+	if snapper.inner.calls != n {
+		t.Fatalf("%d saves for %d templates", snapper.inner.calls, n)
+	}
+	for i := range n {
+		if got, _ := st.GetTemplate(ctx, fmt.Sprintf("tpl-%d", i)); got.SnapshotFormat != "v9.0.0" {
+			t.Fatalf("tpl-%d format %q after the re-saves, want v9.0.0", i, got.SnapshotFormat)
+		}
 	}
 }
