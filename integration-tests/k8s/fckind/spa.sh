@@ -69,15 +69,27 @@ spa_restart() {
 
 # spa_pass_b is the B pass (M2_SPA_AGENT_CPU_B): the agent at agent_b CPUs,
 # requests equal to limits as the chart keeps them (memory as it was), the
-# worker made again, and the warm creates measured again (spa-pod.sh
-# --warm-only: the worker's state is new, so a small base phase makes its
-# template first). Every line it prints starts "FCK SPA B agent_cpu=<n>"
-# or "FCK SPA-POD B": evidence for the CPU-limit question, which
-# verdict.py never grades (it reads "FCK SPA VERDICT" lines). Its Job gets
-# 20 minutes, not spa-pod.sh's 90: a B pass that hangs must not run past
-# the machine's power-off and cost the A pass its verdict.
+# worker made again, and the same bench as the graded pass, in the same
+# order (spa-pod.sh with the same samples and cycles: cold and template
+# creates, pause/resume, then the warm creates). So the two warm results
+# differ in the CPU limit, not in what ran before them. It used to run
+# only a small base phase on the new worker, with no pause/resume: that
+# compared a 2-CPU warm phase on a fresh worker with a 500m one after 60
+# pause/resume cycles, which fill the agent's memory with snapshot pages
+# and push its store WAL out of the page cache (m2e-1210a: each graded
+# warm create then made about 47 disk reads). Every line it prints starts "FCK SPA B
+# agent_cpu=<n>" or "FCK SPA-POD B": evidence for the CPU-limit question,
+# which verdict.py never grades (it reads "FCK SPA VERDICT" lines). Its Job
+# gets the minutes left before the machine's own power-off
+# (spa_minutes_left), so a B pass that hangs cannot cost the graded pass
+# its verdict; with under 15 left it does not run, and says so.
 spa_pass_b() {
-  local k="$1" pod="$2" tag="SPA B agent_cpu=$agent_b" c0a c0r
+  local k="$1" pod="$2" tag="SPA B agent_cpu=$agent_b" c0a c0r left
+  left=$(spa_minutes_left)
+  if [ "$left" -lt 15 ]; then
+    say "$tag: not run: $left minutes left before this machine powers off, too few for the same bench as the graded pass"
+    return
+  fi
   if ! helm --kube-context kind-aerolvm upgrade aerolvm charts/aerolvm -n aerolvm --reuse-values \
     --set worker.agent.resources.requests.cpu="$agent_b" --set worker.agent.resources.limits.cpu="$agent_b" >/dev/null; then
     say "$tag: helm upgrade failed"; return
@@ -86,10 +98,24 @@ spa_pass_b() {
   say "$tag: agent cpu limit now $($k get pod "$pod" -o jsonpath='{.spec.containers[?(@.name=="agent")].resources.limits.cpu}')"
   c0a=$(spa_cpu "$k" "$pod" agent) c0r=$(spa_cpu "$k" "$pod" runtime)
   KUBECTL="kubectl --context kind-aerolvm" bash integration-tests/k8s/m2/spa-pod.sh --api http://aerolvm.aerolvm:21212 \
-    --token aerolvm/aerolvm-api-token/SB_PAT_TOKEN --leg pod-m8i-b --depth 4 --samples "$samples" --cycles 0 --idle-cycles 0 \
-    --warm-only 1 --namespace aerolvm-spa-b --timeout-min 20 2>&1 | sed -u -e "s/^SPA-POD /SPA-POD B /" -e "s/^SPA /$tag /" -e 's/^/FCK /'
+    --token aerolvm/aerolvm-api-token/SB_PAT_TOKEN --leg pod-m8i-b --depth 4 --samples "$samples" --cycles "$cycles" --idle-cycles "$idle" \
+    --namespace aerolvm-spa-b --timeout-min "$left" 2>&1 | sed -u -e "s/^SPA-POD /SPA-POD B /" -e "s/^SPA /$tag /" -e 's/^/FCK /'
   say "$tag: cpu agent over the bench: $(spa_cpu_delta "$c0a" "$(spa_cpu "$k" "$pod" agent)")"
   say "$tag: cpu runtime over the bench: $(spa_cpu_delta "$c0r" "$(spa_cpu "$k" "$pod" runtime)")"
+}
+
+# spa_minutes_left prints how many minutes the B pass's Job may take: the
+# 100 minutes userdata.sh gives the machine (its shutdown -h +100, set
+# about a minute after boot) less the uptime, less 10 for the rest of the
+# proof (the Job's end and logs, the CPU lines, DONE and the 180 s the
+# console needs after it), at most spa-pod.sh's own 90. Uptime is a little
+# more than the time since the shutdown was set, so this errs short. With
+# no uptime to read, 20, the B pass's old fixed cap.
+spa_minutes_left() {
+  local f="${SPA_UPTIME_FILE:-/proc/uptime}"
+  [ -r "$f" ] || { echo 20; return; }
+  awk 'NR == 1 { m = 100 - int($1 / 60) - 10; if (m > 90) m = 90; if (m < 0) m = 0; print m; found = 1 }
+    END { if (!found) print 20 }' "$f"
 }
 
 # spa_cpu prints a worker pod container's CPU limit and counters, read from

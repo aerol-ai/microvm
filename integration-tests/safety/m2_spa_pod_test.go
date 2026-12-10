@@ -273,7 +273,7 @@ func TestSPAPodRejectsBadInput(t *testing.T) {
 		{"--api", "http://aerolvm:21212", "--token", "a/b/c", "--bogus", "1"},
 		{"--api", "http://aerolvm:21212", "--token", "a/b/c", "--phase-control", "2"},
 		{"--api", "http://aerolvm:21212", "--token", "a/b/c", "--before-warm", "/no/such/warm-wal.sh"},
-		{"--api", "http://aerolvm:21212", "--token", "a/b/c", "--phase-control", "1", "--warm-only", "1"},
+		{"--api", "http://aerolvm:21212", "--token", "a/b/c", "--warm-only", "1"},
 	} {
 		run := runSPAPod(t, "1/", spaPodPass, args...)
 		if run.code != 2 || run.calls != "" {
@@ -339,9 +339,9 @@ func TestSPAPodBeforeWarm(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "warm-wal.sh")
 	mustWrite(t, script, "#!/usr/bin/env bash\necho \"w1: looked ($1)\"\n")
-	logs := "SPA EARLY warm pool: first hit 0.5 s after the restart's health check\n" +
-		"SPA warm pool: first hit 0.4 s after the restart's health check\n" +
-		"SPA WALWARM warm pool: first hit 0.3 s after the restart's health check\n" + spaPodPass
+	logs := "SPA EARLY warm pool: first hit 0.5 s after this phase started\n" +
+		"SPA warm pool: first hit 0.4 s after this phase started\n" +
+		"SPA WALWARM warm pool: first hit 0.3 s after this phase started\n" + spaPodPass
 	for _, fails := range []string{"0", "2"} {
 		t.Run("follow restarts "+fails, func(t *testing.T) {
 			t.Setenv("FOLLOW_FAILS", fails)
@@ -684,9 +684,13 @@ func TestSPAPodSettingsReachTheMachine(t *testing.T) {
 }
 
 // fckind's spa proof reads M2_SPA, and with an agent CPU for B runs a
-// second, warm-only pass after the graded one: the chart upgraded with that
-// CPU (requests equal to limits), the worker made again, the bench's lines
-// relabelled "FCK SPA B agent_cpu=<n>" so verdict.py never reads them.
+// second pass after the graded one: the chart upgraded with that CPU
+// (requests equal to limits), the worker made again, the same bench as the
+// graded pass (its samples and cycles, so pause/resume comes before the
+// warm creates in both: no fresh-worker warm phase set against one after
+// the cycles), its Job given the minutes left before the machine powers
+// off, and the bench's lines relabelled "FCK SPA B agent_cpu=<n>" so
+// verdict.py never reads them. With under 15 minutes left it does not run.
 func TestSPAPodBPass(t *testing.T) {
 	dir, work := t.TempDir(), t.TempDir()
 	log := filepath.Join(dir, "calls")
@@ -704,10 +708,13 @@ func TestSPAPodBPass(t *testing.T) {
 	write(filepath.Join(dir, "kubectl"), "#!/bin/sh\n"+rec+"case \"$*\" in *limits.cpu*) echo 2;; esac\n")
 	write(filepath.Join(work, "integration-tests/k8s/m2/spa-pod.sh"), "#!/bin/sh\necho \"spa-pod.sh $*\" >>"+log+"\n"+
 		"echo 'SPA warm stages: {\"fc_warm\": 70.1}'\necho 'SPA VERDICT warm create p50 70.1 ms over 20 hits of 20 (go: under 100 ms) -> PASS'\necho 'SPA-POD PASS: 2 verdicts, all PASS'\n")
+	// 20 minutes up: 100 - 20 - 10 = 70 left for the Job.
+	uptime := filepath.Join(dir, "uptime")
+	write(uptime, "1234.56 4321.00\n")
 	run := func(spa, code string) string {
 		cmd := exec.Command("bash", "-c", `say() { echo "FCK $*"; }; . "$1"; `+code, "bash", k8sFile(t, "fckind", "spa.sh"))
 		cmd.Dir = work
-		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "M2_SPA="+spa)
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "M2_SPA="+spa, "SPA_UPTIME_FILE="+uptime)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("%v\n%s", err, out)
@@ -726,17 +733,20 @@ func TestSPAPodBPass(t *testing.T) {
 		}
 	}
 
-	out := run("20 0 0 2", `spa_settings; spa_pass_b "kubectl -n aerolvm" aerolvm-0`)
+	out := run("5 40 20 2", `spa_settings; spa_pass_b "kubectl -n aerolvm" aerolvm-0`)
 	calls, _ := os.ReadFile(log)
 	for _, want := range []string{
 		"helm --kube-context kind-aerolvm upgrade aerolvm charts/aerolvm -n aerolvm --reuse-values --set worker.agent.resources.requests.cpu=2 --set worker.agent.resources.limits.cpu=2",
 		"kubectl -n aerolvm delete pod aerolvm-0 --wait=true",
 		"kubectl -n aerolvm wait --for=condition=Ready pod/aerolvm-0 --timeout=300s",
-		"--leg pod-m8i-b --depth 4 --samples 20 --cycles 0 --idle-cycles 0 --warm-only 1 --namespace aerolvm-spa-b --timeout-min 20",
+		"--leg pod-m8i-b --depth 4 --samples 5 --cycles 40 --idle-cycles 20 --namespace aerolvm-spa-b --timeout-min 70\n",
 	} {
 		if !strings.Contains(string(calls), want) {
 			t.Errorf("no call %q in:\n%s", want, calls)
 		}
+	}
+	if strings.Contains(string(calls), "--warm-only") {
+		t.Errorf("the B pass ran a warm-only bench:\n%s", calls)
 	}
 	for _, want := range []string{
 		"FCK SPA B agent_cpu=2: agent cpu limit now 2",
@@ -748,6 +758,42 @@ func TestSPAPodBPass(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("no %q in:\n%s", want, out)
 		}
+	}
+
+	// The Job's minutes from the uptime: 10 kept for the proof's end, at
+	// most spa-pod.sh's 90, none below 0, 20 with no uptime to read.
+	for _, tc := range []struct{ uptime, want string }{
+		{"0.50 1.00\n", "90"},
+		{"600.00 1.00\n", "80"},
+		{"4500.99 1.00\n", "15"},
+		{"4560.00 1.00\n", "14"},
+		{"7000.00 1.00\n", "0"},
+		{"", "20"},
+		{"none", "20"},
+	} {
+		f := filepath.Join(t.TempDir(), "uptime")
+		if tc.uptime != "none" {
+			write(f, tc.uptime)
+		}
+		cmd := exec.Command("bash", "-c", `. "$1"; spa_minutes_left`, "bash", k8sFile(t, "fckind", "spa.sh"))
+		cmd.Env = append(os.Environ(), "SPA_UPTIME_FILE="+f)
+		if got, err := cmd.CombinedOutput(); err != nil || string(got) != tc.want+"\n" {
+			t.Errorf("uptime %q: %q (%v), want %s", tc.uptime, got, err, tc.want)
+		}
+	}
+
+	// 76 minutes up: 14 left, too few for the whole bench. It says so
+	// and changes nothing: no upgrade, no restart, no bench.
+	if err := os.Remove(log); err != nil {
+		t.Fatal(err)
+	}
+	write(uptime, "4560.00 1.00\n")
+	late := run("5 40 20 2", `spa_settings; spa_pass_b "kubectl -n aerolvm" aerolvm-0; echo "the proof goes on"`)
+	if !strings.Contains(late, "FCK SPA B agent_cpu=2: not run: 14 minutes left before this machine powers off") || !strings.Contains(late, "the proof goes on") {
+		t.Errorf("a late B pass:\n%s", late)
+	}
+	if b, err := os.ReadFile(log); err == nil {
+		t.Errorf("a late B pass still called:\n%s", b)
 	}
 
 	// verdict.py grades the graded pass alone: a B line, even a FAIL, is
