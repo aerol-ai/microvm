@@ -249,14 +249,22 @@ func k8sLeftNote(s *k8sProbeSet) string {
 	if len(later) > 0 {
 		parts = append(parts, "these may still appear, as their create may finish after verify stopped: "+strings.Join(later, ", "))
 	}
-	timers := fmt.Sprintf("the server deletes each after %d idle minutes anyway", int(k8sProbeIdleLimit/time.Minute))
-	if slices.ContainsFunc(slices.Concat(left, later), func(n string) bool { return strings.HasPrefix(n, k8sSealedNamePrefix) }) {
-		// The sealed probe's sandbox has no idle timer: it deletes itself
-		// at k8sSealedDestroyAtAge (k8sSealedCreate).
-		timers = fmt.Sprintf("the server deletes the sealed probe's sandbox within %d minutes of its create, and each other after %d idle minutes, anyway",
-			int(k8sSealedDestroyAtAge/time.Minute), int(k8sProbeIdleLimit/time.Minute))
+	// The sealed probe's sandbox has no idle timer: it deletes itself at
+	// k8sSealedDestroyAtAge (k8sSealedCreate). Each other probe sandbox
+	// goes after k8sProbeIdleLimit idle.
+	all := slices.Concat(left, later)
+	isSealed := func(n string) bool { return strings.HasPrefix(n, k8sSealedNamePrefix) }
+	hasSealed, hasOther := slices.ContainsFunc(all, isSealed), slices.ContainsFunc(all, func(n string) bool { return !isSealed(n) })
+	sealed := fmt.Sprintf("the sealed probe's sandbox within %d minutes of its create", int(k8sSealedDestroyAtAge/time.Minute))
+	idle := fmt.Sprintf("after %d idle minutes", int(k8sProbeIdleLimit/time.Minute))
+	timers := "each " + idle
+	switch {
+	case hasSealed && hasOther:
+		timers = sealed + ", and any other probe sandbox " + idle + ","
+	case hasSealed:
+		timers = sealed
 	}
-	return fmt.Sprintf("%s; delete each with: aerolvm destroy <name> (%s)", strings.Join(parts, "; "), timers)
+	return fmt.Sprintf("%s; delete each with: aerolvm destroy <name> (the server deletes %s anyway)", strings.Join(parts, "; "), timers)
 }
 
 type k8sVerifyOptions struct {

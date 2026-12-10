@@ -276,6 +276,32 @@ func sealedClient(t *testing.T, api *sealedAPI) *microvm.Client {
 	return c
 }
 
+// sealedStopAfter is a transport that runs stop once the client has read
+// and closed the answer to path: a Ctrl-C that lands just after that read.
+type sealedStopAfter struct {
+	path string
+	stop func()
+}
+
+func (s sealedStopAfter) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(r)
+	if err == nil && r.URL.Path == s.path {
+		resp.Body = sealedOnClose{ReadCloser: resp.Body, done: s.stop}
+	}
+	return resp, err
+}
+
+type sealedOnClose struct {
+	io.ReadCloser
+	done func()
+}
+
+func (b sealedOnClose) Close() error {
+	err := b.ReadCloser.Close()
+	b.done()
+	return err
+}
+
 // sealedRunner is the app and the run's probe set the sealed probe runs
 // with. The set's settled hook (what warn waits on after Ctrl-C) writes
 // sealedSettled before each note, so notes can tell a note sent through
@@ -380,7 +406,7 @@ func TestK8sRunSealedProbe(t *testing.T) {
 			t.Fatalf("exposed %v, %d health reads, %d deletes, %d audit reads, notes %q", api.exposed, api.healths, api.destroys, api.audits, notes)
 		}
 		// The sandbox is named before the create, and its ID once made.
-		if !strings.HasPrefix(notes[0], "aerolvm: sealed probe: making sandbox aerolvm-verify-sealed-0a0b0c0d;") || !strings.HasSuffix(notes[0], "or run aerolvm delete aerolvm-verify-sealed-0a0b0c0d") ||
+		if !strings.HasPrefix(notes[0], "aerolvm: sealed probe: making sandbox aerolvm-verify-sealed-0a0b0c0d;") || !strings.HasSuffix(notes[0], "or run aerolvm destroy aerolvm-verify-sealed-0a0b0c0d") ||
 			!strings.HasPrefix(notes[1], "aerolvm: sealed probe: sandbox sb-probe made;") {
 			t.Fatalf("notes %q", notes)
 		}
@@ -397,6 +423,32 @@ func TestK8sRunSealedProbe(t *testing.T) {
 		}
 		if notes := r.notes(t); len(notes) != 1 || !strings.Contains(notes[0], "making sandbox aerolvm-verify-sealed-0a0b0c0d") || api.created == nil {
 			t.Fatalf("notes %q (create sent: %v)", notes, api.created != nil)
+		}
+	})
+
+	// A Ctrl-C after the confidential info's read and before the create:
+	// nothing is sent, so nothing is named, looked up or warned of (a
+	// create on a stopped context fails before it leaves, and would read
+	// as one that may still finish).
+	t.Run("Ctrl-C before the create", func(t *testing.T) {
+		api := newSealedAPI()
+		srv := httptest.NewServer(api.handler(t))
+		t.Cleanup(srv.Close)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		client, err := microvm.NewClientWithConfig(&sdktypes.MicroVMConfig{APIUrl: srv.URL, PATToken: "test-token",
+			HTTPClient: &http.Client{Transport: sealedStopAfter{path: "/v1/confidential", stop: cancel}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := newSealedRunner()
+		_, err = r.run(ctx, client, spec)
+		api.mu.Lock()
+		created, lookups := api.created != nil, api.lookups
+		api.mu.Unlock()
+		if notes := r.notes(t); !errors.Is(err, context.Canceled) || created || lookups != 0 || len(notes) != 0 ||
+			len(r.probes.left()) != 0 || len(r.probes.appearing()) != 0 {
+			t.Fatalf("err %v, create sent %v, %d lookup(s), notes %q, left %v, may appear %v", err, created, lookups, notes, r.probes.left(), r.probes.appearing())
 		}
 	})
 

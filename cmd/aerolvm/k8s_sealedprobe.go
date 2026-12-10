@@ -718,7 +718,7 @@ func k8sSealedProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyO
 		c.Detail += fmt.Sprintf("; %d more targets not tried (a run takes %d)", dropped, netprobe.MaxTargets)
 	}
 	if run.DestroyErr != nil {
-		c.Detail += fmt.Sprintf("; the probe sandbox was not deleted (%v): it deletes itself within %s, or run aerolvm delete %s", run.DestroyErr, k8sSealedDestroyAtAge, run.SandboxID)
+		c.Detail += fmt.Sprintf("; the probe sandbox was not deleted (%v): it deletes itself within %s, or run aerolvm destroy %s", run.DestroyErr, k8sSealedDestroyAtAge, run.SandboxID)
 	}
 	return c
 }
@@ -1092,11 +1092,17 @@ func k8sRunSealedProbe(ctx context.Context, a *app, client *microvm.Client, prob
 		return run, k8sNotProven{"no node runs sealed confidential sandboxes now (GET /v1/confidential names the profiles " + strings.Join(info.Profiles, ", ") + ")"}
 	}
 	run.Owner = info.Owner
+	// Nothing new is made once Ctrl-C has stopped the run, as in
+	// k8sHoldFor: a create sent on a stopped context fails before it
+	// leaves, and its error would read as one the server may still finish.
+	if err := ctx.Err(); err != nil {
+		return run, err
+	}
 	name := spec.Create.Name
 	// Named before the create: a Ctrl-C while it runs (up to 10 minutes)
 	// may leave a sandbox the server made anyway, with no ID back.
 	probes.add(name)
-	probes.warn(a, "aerolvm: sealed probe: making sandbox %s; if this run stops before it is deleted, it deletes itself within %s, or run aerolvm delete %s", name, k8sSealedDestroyAtAge, name)
+	probes.warn(a, "aerolvm: sealed probe: making sandbox %s; if this run stops before it is deleted, it deletes itself within %s, or run aerolvm destroy %s", name, k8sSealedDestroyAtAge, name)
 	cctx, cancel := context.WithTimeout(ctx, k8sSealedCreateTimeout)
 	sb, err := client.Create(cctx, spec.Create)
 	made := time.Now()

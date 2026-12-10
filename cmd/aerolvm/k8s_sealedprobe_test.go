@@ -804,7 +804,7 @@ func TestK8sSealedProbe(t *testing.T) {
 		}, k8sFail, "the sealed probe: the probe sandbox was not made", true},
 		{"a delete that failed is said", pods, o, func(k8sSealedSpec) (k8sSealedRun, error) {
 			return k8sSealedRun{SandboxID: "sb-1", Profile: confidential.ProfileSealed, DestroyErr: errors.New("api 503")}, nil
-		}, k8sSkip, "the probe sandbox was not deleted (api 503): it deletes itself within 20m0s, or run aerolvm delete sb-1", true},
+		}, k8sSkip, "the probe sandbox was not deleted (api 503): it deletes itself within 20m0s, or run aerolvm destroy sb-1", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var specs []k8sSealedSpec
