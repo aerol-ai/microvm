@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/loglimit"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/google/uuid"
@@ -224,6 +225,9 @@ type Agent struct {
 	// lastControlPlaneTLSLogUnix is when this agent last logged a
 	// control-plane call that failed in TLS (peer_tls_error.go).
 	lastControlPlaneTLSLogUnix atomic.Int64
+	// secretFanoutLog spaces out the lines that name the backup node a
+	// secret push failed on (logSecretFanoutFailure).
+	secretFanoutLog loglimit.Limiter
 	// upgrade is the node side of a rollout step (upgrade_node.go);
 	// upgradePruneStop ends its file-store prune.
 	upgrade          *upgradeNode

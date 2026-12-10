@@ -88,12 +88,18 @@ func fetchAuditExportStatusFromPeer(ctx context.Context, client *http.Client, pa
 		return AuditExportStatus{}, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
 		return AuditExportStatus{}, ErrAuditExportStatusUnsupported
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
+		// The status is the peer's answer; a message cut short is only
+		// shorter.
 		return AuditExportStatus{}, fmt.Errorf("peer audit export status returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	case readErr != nil:
+		// A 2xx whose body broke off is a lost answer (ErrPeerReplyLost,
+		// from DoPeer's body), not a decode error of half a status.
+		return AuditExportStatus{}, fmt.Errorf("peer audit export status: %w", readErr)
 	}
 	var st AuditExportStatus
 	if err := json.Unmarshal(body, &st); err != nil {

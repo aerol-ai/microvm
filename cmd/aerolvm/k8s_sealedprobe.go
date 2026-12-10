@@ -103,6 +103,8 @@ const (
 	// to find.
 	k8sSealedPurposeTag = "aerolvm.io/purpose"
 	k8sSealedPurpose    = "verify-sealed-probe"
+	// k8sSealedNamePrefix starts the probe sandbox's name (k8sSealedCreate).
+	k8sSealedNamePrefix = "aerolvm-verify-sealed-"
 	// k8sAppVersionLabel is the release the chart labels its pods with.
 	k8sAppVersionLabel = "app.kubernetes.io/version"
 )
@@ -162,6 +164,9 @@ func k8sSealedRuleName() string {
 // what to do about it, or where the sealed probe's answer is. It names
 // those pools, as the skip also covers open pools, which the sealed
 // probe's create never lands on. A skip of open pools only gets no hint.
+// The probe makes one sandbox, which lands on one worker: with two or more
+// such pools, it says the run tests one of them, the one it lands on, not
+// each one named.
 func k8sSealedProbeHint(o k8sVerifyOptions, pods []k8sPod) string {
 	sealed, unknown := k8sSealedPoolsFor(pods)
 	var which []string
@@ -178,11 +183,14 @@ func k8sSealedProbeHint(o k8sVerifyOptions, pods []k8sPod) string {
 	if len(which) == 0 {
 		return ""
 	}
-	pools := strings.Join(which, " and ")
-	if o.sealedProbe {
-		return "; the sealed probe tests " + pools + " from inside a sealed sandbox (" + k8sSealedRuleName() + ")"
+	pools, tail := which[0], ""
+	if len(sealed)+len(unknown) > 1 {
+		pools, tail = "one pool", ", the one its sandbox lands on: "+strings.Join(which, ", or ")
 	}
-	return "; pass --sealed-probe to test " + pools + " from inside a sealed sandbox"
+	if o.sealedProbe {
+		return "; the sealed probe tests " + pools + " from inside a sealed sandbox (" + k8sSealedRuleName() + ")" + tail
+	}
+	return "; pass --sealed-probe to test " + pools + " from inside a sealed sandbox" + tail
 }
 
 // k8sPoolList names pools with no verb: "worker pool a", or "worker pools
@@ -518,6 +526,10 @@ func k8sSealedImage(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyO
 // (models.ConfidentialRequest), so the probe's sealed create lands only
 // on a sealed pool. k8sProbePoolsFor does not split confidential pools by
 // profile, as the address probe's plain create lands on neither.
+//
+// A pool is in one list at most: one whose workers show sealed and hide
+// their settings (a pool mid-change) is sealed, as the probe can land on
+// it either way, and a hint that names it twice reads as two pools.
 func k8sSealedPoolsFor(pods []k8sPod) (sealed, unknown []string) {
 	s, u := map[string]bool{}, map[string]bool{}
 	for _, p := range pods {
@@ -543,6 +555,9 @@ func k8sSealedPoolsFor(pods []k8sPod) (sealed, unknown []string) {
 		case isSealed:
 			s[pool] = true
 		}
+	}
+	for pool := range s {
+		delete(u, pool)
 	}
 	return slices.Sorted(maps.Keys(s)), slices.Sorted(maps.Keys(u))
 }
@@ -602,7 +617,7 @@ func k8sSealedPoolKMS(pods []k8sPod, sealed []string) (key, issuer string, known
 // it gets the operator's defaults as any sandbox does.
 func k8sSealedCreate(image string, command []string, o k8sVerifyOptions, suffix string) models.CreateSandboxRequest {
 	req := models.CreateSandboxRequest{
-		Name:             "aerolvm-verify-sealed-" + suffix,
+		Name:             k8sSealedNamePrefix + suffix,
 		Image:            image,
 		Runtime:          models.RuntimeFirecrackerNitro,
 		CPU:              1,
@@ -703,7 +718,7 @@ func k8sSealedProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyO
 		c.Detail += fmt.Sprintf("; %d more targets not tried (a run takes %d)", dropped, netprobe.MaxTargets)
 	}
 	if run.DestroyErr != nil {
-		c.Detail += fmt.Sprintf("; the probe sandbox was not deleted (%v): it deletes itself within %s, or run aerolvm delete %s", run.DestroyErr, k8sSealedDestroyAtAge, run.SandboxID)
+		c.Detail += fmt.Sprintf("; the probe sandbox was not deleted (%v): it deletes itself within %s, or run aerolvm destroy %s", run.DestroyErr, k8sSealedDestroyAtAge, run.SandboxID)
 	}
 	return c
 }
@@ -1061,7 +1076,14 @@ func k8sSealedWorker(pods []k8sPod, node string) string {
 // gateway records' window (k8sSealedRunAfter), ask for its one run, read
 // which worker booted it, and delete it on every way out, Ctrl-C included
 // (the delete runs on a context of its own).
-func k8sRunSealedProbe(ctx context.Context, client *microvm.Client, spec k8sSealedSpec, note func(string, ...any)) (run k8sSealedRun, err error) {
+//
+// It keeps the rules of the other probe sandboxes (k8sHoldFor): its name
+// is in the run's probes from before the create until it is deleted, so
+// Ctrl-C's notes count and name it; a create that failed in a way that may
+// have made it is looked up by that name and deleted (k8sDropByName); and
+// its notes go through probes.warn, so after Ctrl-C they come after the
+// "stopping" note.
+func k8sRunSealedProbe(ctx context.Context, a *app, client *microvm.Client, probes *k8sProbeSet, spec k8sSealedSpec) (run k8sSealedRun, err error) {
 	info, err := client.ConfidentialInfo(ctx)
 	if err != nil {
 		return run, fmt.Errorf("GET /v1/confidential: %w", err)
@@ -1070,25 +1092,44 @@ func k8sRunSealedProbe(ctx context.Context, client *microvm.Client, spec k8sSeal
 		return run, k8sNotProven{"no node runs sealed confidential sandboxes now (GET /v1/confidential names the profiles " + strings.Join(info.Profiles, ", ") + ")"}
 	}
 	run.Owner = info.Owner
+	// Nothing new is made once Ctrl-C has stopped the run, as in
+	// k8sHoldFor: a create sent on a stopped context fails before it
+	// leaves, and its error would read as one the server may still finish.
+	if err := ctx.Err(); err != nil {
+		return run, err
+	}
+	name := spec.Create.Name
 	// Named before the create: a Ctrl-C while it runs (up to 10 minutes)
 	// may leave a sandbox the server made anyway, with no ID back.
-	note("aerolvm: sealed probe: making sandbox %s; if this run stops before it is deleted, it deletes itself within %s, or run aerolvm delete %s", spec.Create.Name, k8sSealedDestroyAtAge, spec.Create.Name)
+	probes.add(name)
+	probes.warn(a, "aerolvm: sealed probe: making sandbox %s; if this run stops before it is deleted, it deletes itself within %s, or run aerolvm destroy %s", name, k8sSealedDestroyAtAge, name)
 	cctx, cancel := context.WithTimeout(ctx, k8sSealedCreateTimeout)
 	sb, err := client.Create(cctx, spec.Create)
 	made := time.Now()
 	cancel()
 	if err != nil {
+		// The server may have made it before the error: a lost answer, a
+		// proxy's timeout, or a create cut short by Ctrl-C.
+		if left, running := k8sCreateLeft(err); left {
+			k8sDropByName(ctx, a, client, probes, name, running && ctx.Err() != nil)
+		} else {
+			probes.drop(name)
+		}
 		if agenttools.Classify(err).Code == agenttools.CodeConfidentialUnavailable {
 			return run, k8sNotProven{"no node can take a sealed confidential sandbox now: " + err.Error()}
 		}
 		return run, fmt.Errorf("the probe sandbox was not made: %w", err)
 	}
 	run.SandboxID = sb.ID
-	note("aerolvm: sealed probe: sandbox %s made; it deletes itself within %s if this run stops", sb.ID, k8sSealedDestroyAtAge)
+	probes.warn(a, "aerolvm: sealed probe: sandbox %s made; it deletes itself within %s if this run stops", sb.ID, k8sSealedDestroyAtAge)
 	defer func() {
 		dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), k8sSealedDestroyTimeout)
 		defer dcancel()
-		run.DestroyErr = client.Destroy(dctx, sb.ID)
+		// A failed delete keeps the name, so Ctrl-C's last note names it;
+		// with no Ctrl-C the rule's detail says so (k8sSealedProbe).
+		if run.DestroyErr = client.Destroy(dctx, sb.ID); run.DestroyErr == nil {
+			probes.drop(name)
+		}
 	}()
 	if sb.Confidential != nil {
 		run.Profile = sb.Confidential.Profile

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"sort"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/loglimit"
 	"github.com/aerol-ai/microvm/pkg/secrets"
 )
 
@@ -22,6 +24,39 @@ import (
 const secretFanoutMaxAttempts = 4
 
 type peerMemberDialer func(Member) (*http.Client, string, error)
+
+// secretFanoutError is a secret push to one backup node that failed. A
+// create's seal can answer with its text (FormatSealError's 500 on v1, the
+// API table's catch-all on the facades), and tenants never see node names,
+// so the text is fixed words: what failed, never on which node. A peer's
+// own message is left out too, since it can name nodes. The node and the
+// cause's whole text go to this node's log (logSecretFanoutFailure).
+// Unwrap gives the cause, so errors.Is and errors.As still find a call
+// between nodes that failed (the API's 503, 502 or 504),
+// ErrPeerInternalURLRequired and a context error.
+type secretFanoutError struct {
+	node   string
+	reason string
+	err    error
+}
+
+func (e *secretFanoutError) Error() string { return "fanout secret to a backup node: " + e.reason }
+
+func (e *secretFanoutError) Unwrap() error { return e.err }
+
+// logSecretFanoutFailure logs the backup node and the cause that a failed
+// secret push's error leaves out of its text. A backup node that is down
+// fails every HA create's push and every put-outbox retry until it is back,
+// so the lines are spaced out (limiter), and the line after a gap names
+// the other nodes it held back.
+func logSecretFanoutFailure(logger *slog.Logger, limiter *loglimit.Limiter, sandboxID string, err error) {
+	var failure *secretFanoutError
+	if !errors.As(err, &failure) {
+		return
+	}
+	limiter.Warn(logger, failure.node, "cluster: a secret fan-out to a backup node failed",
+		"sandbox_id", sandboxID, "node", failure.node, "reason", failure.reason, "error", peerCallDetail(failure.err))
+}
 
 // PushSecretBlobToPeers POSTs the sealed blob to each non-self recipient that
 // is alive and advertises a reachable internal mTLS URL. Best-effort with
@@ -42,7 +77,9 @@ func (c *Cluster) PushSecretBlobToPeers(ctx context.Context, blob secrets.Secret
 		}
 		return nil, nil
 	}
-	return pushSecretBlobToPeersLookupDial(ctx, c.gossip.lookupMember, c.currentInternalClient(), c.PeerDialMember, c.patToken, c.nodeID, blob, recipients)
+	acked, err := pushSecretBlobToPeersLookupDial(ctx, c.gossip.lookupMember, c.currentInternalClient(), c.PeerDialMember, c.patToken, c.nodeID, blob, recipients)
+	logSecretFanoutFailure(c.logger, &c.secretFanoutLog, blob.SandboxID, err)
+	return acked, err
 }
 
 // PushSecretBlobToAnyPeer races all eligible recipients and returns as soon as
@@ -63,7 +100,9 @@ func (c *Cluster) PushSecretBlobToAnyPeer(ctx context.Context, blob secrets.Secr
 		}
 		return nil, nil
 	}
-	return pushSecretBlobToPeersLookupDialUntil(ctx, c.gossip.lookupMember, c.currentInternalClient(), c.PeerDialMember, c.patToken, c.nodeID, blob, recipients, true)
+	acked, err := pushSecretBlobToPeersLookupDialUntil(ctx, c.gossip.lookupMember, c.currentInternalClient(), c.PeerDialMember, c.patToken, c.nodeID, blob, recipients, true)
+	logSecretFanoutFailure(c.logger, &c.secretFanoutLog, blob.SandboxID, err)
+	return acked, err
 }
 
 // DeleteSecretOnPeers DELETEs the sandbox's cluster_secrets rows on peers that
@@ -118,7 +157,9 @@ func (a *Agent) PushSecretBlobToPeers(ctx context.Context, blob secrets.SecretBl
 		}
 		return nil, nil
 	}
-	return pushSecretBlobToPeersLookupDial(ctx, a.gossip.lookupMember, a.internalClient, a.PeerDialMember, a.patToken, a.nodeID, blob, recipients)
+	acked, err := pushSecretBlobToPeersLookupDial(ctx, a.gossip.lookupMember, a.internalClient, a.PeerDialMember, a.patToken, a.nodeID, blob, recipients)
+	logSecretFanoutFailure(a.logger, &a.secretFanoutLog, blob.SandboxID, err)
+	return acked, err
 }
 
 func (a *Agent) PushSecretBlobToAnyPeer(ctx context.Context, blob secrets.SecretBlob, recipients []string) (ackedNodes []string, err error) {
@@ -134,7 +175,9 @@ func (a *Agent) PushSecretBlobToAnyPeer(ctx context.Context, blob secrets.Secret
 		}
 		return nil, nil
 	}
-	return pushSecretBlobToPeersLookupDialUntil(ctx, a.gossip.lookupMember, a.internalClient, a.PeerDialMember, a.patToken, a.nodeID, blob, recipients, true)
+	acked, err := pushSecretBlobToPeersLookupDialUntil(ctx, a.gossip.lookupMember, a.internalClient, a.PeerDialMember, a.patToken, a.nodeID, blob, recipients, true)
+	logSecretFanoutFailure(a.logger, &a.secretFanoutLog, blob.SandboxID, err)
+	return acked, err
 }
 
 func (a *Agent) DeleteSecretOnPeers(ctx context.Context, sandboxID, incarnationID string, recipients []string, generation int64) (acked []string, err error) {
@@ -258,9 +301,9 @@ func pushSecretBlobToPeersLookupDialUntil(ctx context.Context, lookup func(strin
 			// incomplete, never silent success. Callers must keep put-outbox.
 			if firstErr == nil {
 				if !ok {
-					firstErr = fmt.Errorf("fanout secret to %s: recipient unknown", id)
+					firstErr = &secretFanoutError{node: id, reason: "recipient unknown"}
 				} else {
-					firstErr = fmt.Errorf("fanout secret to %s: recipient not alive", id)
+					firstErr = &secretFanoutError{node: id, reason: "recipient not alive"}
 				}
 			}
 			continue
@@ -270,7 +313,7 @@ func pushSecretBlobToPeersLookupDialUntil(ctx context.Context, lookup func(strin
 		// a healthy mTLS recipient is attempted.
 		if strings.TrimSpace(m.InternalURL) == "" {
 			if firstErr == nil {
-				firstErr = fmt.Errorf("fanout secret to %s: %w", id, ErrPeerInternalURLRequired)
+				firstErr = &secretFanoutError{node: id, reason: "no internal address", err: ErrPeerInternalURLRequired}
 			}
 			continue
 		}
@@ -286,9 +329,9 @@ func pushSecretBlobToPeersLookupDialUntil(ctx context.Context, lookup func(strin
 		if dialErr != nil || client == nil || endpoint == "" {
 			if firstErr == nil {
 				if dialErr != nil {
-					firstErr = fmt.Errorf("fanout secret to %s: %w", id, dialErr)
+					firstErr = &secretFanoutError{node: id, reason: "no usable internal address", err: dialErr}
 				} else {
-					firstErr = fmt.Errorf("fanout secret to %s: no dial path", id)
+					firstErr = &secretFanoutError{node: id, reason: "no usable internal address"}
 				}
 			}
 			continue
@@ -328,7 +371,7 @@ func pushSecretBlobToPeersLookupDialUntil(ctx context.Context, lookup func(strin
 				continue
 			}
 			if firstErr == nil {
-				firstErr = fmt.Errorf("fanout secret to %s: %w", result.nodeID, result.err)
+				firstErr = &secretFanoutError{node: result.nodeID, reason: "the push failed", err: result.err}
 			}
 		case <-ctx.Done():
 			if firstErr == nil {

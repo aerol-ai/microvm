@@ -1,4 +1,4 @@
-package apihttp
+package loglimit
 
 import (
 	"bytes"
@@ -10,25 +10,25 @@ import (
 	"time"
 )
 
-// fakeClock is a settable clock for LogLimiter.now. Its readings carry no
+// fakeClock is a settable clock for Limiter.now. Its readings carry no
 // monotonic part, like a wall clock that an operator or NTP can step.
 type fakeClock struct{ t time.Time }
 
 func (c *fakeClock) now() time.Time { return c.t }
 
-// A LogLimiter lets the first line through, holds back the lines that follow
-// within LogLimitEvery, and once the gap has passed lets the next one through
+// A Limiter lets the first line through, holds back the lines that follow
+// within Every, and once the gap has passed lets the next one through
 // with the count it held back. A nil logger neither logs nor counts.
-func TestLogLimiterSpacesOutLines(t *testing.T) {
+func TestLimiterSpacesOutLines(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	clock := &fakeClock{t: time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC)}
-	l := LogLimiter{now: clock.now}
+	l := Limiter{now: clock.now}
 
 	l.Warn(nil, "w-1", "nobody hears this")
 	l.Warn(logger, "w-1", "peer down", "node", "w-1")
 	l.Warn(logger, "w-1", "peer down", "node", "w-1")
-	clock.t = clock.t.Add(LogLimitEvery - time.Millisecond)
+	clock.t = clock.t.Add(Every - time.Millisecond)
 	l.Warn(logger, "w-1", "peer down", "node", "w-1")
 	if n := strings.Count(logs.String(), "peer down"); n != 1 {
 		t.Fatalf("lines in the gap = %d, want 1: %q", n, logs.String())
@@ -60,11 +60,11 @@ func TestLogLimiterSpacesOutLines(t *testing.T) {
 // A burst about one node does not hide another node: the line after the
 // gap names every node it held back, first held first, up to MaxHeldKeys,
 // while the count covers all of them.
-func TestLogLimiterNamesHeldBackKeys(t *testing.T) {
+func TestLimiterNamesHeldBackKeys(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	clock := &fakeClock{t: time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC)}
-	l := LogLimiter{now: clock.now}
+	l := Limiter{now: clock.now}
 
 	l.Warn(logger, "worker-a", "node down", "node", "worker-a")
 	for range 49 {
@@ -72,7 +72,7 @@ func TestLogLimiterNamesHeldBackKeys(t *testing.T) {
 	}
 	l.Warn(logger, "worker-b", "node down", "node", "worker-b")
 	l.Warn(logger, "", "node down") // no key: counted, not named
-	clock.t = clock.t.Add(LogLimitEvery)
+	clock.t = clock.t.Add(Every)
 	logs.Reset()
 	l.Warn(logger, "worker-c", "node down", "node", "worker-c")
 	if !strings.Contains(logs.String(), "suppressed=51") || !strings.Contains(logs.String(), "held_back=worker-a,worker-b\n") {
@@ -84,7 +84,7 @@ func TestLogLimiterNamesHeldBackKeys(t *testing.T) {
 	for i := range MaxHeldKeys + 5 {
 		l.Warn(logger, fmt.Sprintf("w-%02d", i), "node down")
 	}
-	clock.t = clock.t.Add(LogLimitEvery)
+	clock.t = clock.t.Add(Every)
 	ok, n, held := l.Allow("w-last")
 	if !ok || n != MaxHeldKeys+5 || len(held) != MaxHeldKeys || held[0] != "w-00" || held[MaxHeldKeys-1] != fmt.Sprintf("w-%02d", MaxHeldKeys-1) {
 		t.Fatalf("Allow after the gap = %v, %d, %v; want %d lines and the first %d keys", ok, n, held, MaxHeldKeys+5, MaxHeldKeys)
@@ -95,9 +95,9 @@ func TestLogLimiterNamesHeldBackKeys(t *testing.T) {
 // a reading earlier than the last line's lets the next line through. The
 // production clock (time.Now) measures the gap on its monotonic reading,
 // which never steps back.
-func TestLogLimiterClockStepBack(t *testing.T) {
+func TestLimiterClockStepBack(t *testing.T) {
 	clock := &fakeClock{t: time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC)}
-	l := LogLimiter{now: clock.now}
+	l := Limiter{now: clock.now}
 	if ok, _, _ := l.Allow("w-1"); !ok {
 		t.Fatal("first line held back")
 	}
@@ -115,7 +115,7 @@ func TestLogLimiterClockStepBack(t *testing.T) {
 	}
 
 	// The real clock keeps a monotonic reading in what it stores.
-	var real LogLimiter
+	var real Limiter
 	real.Allow("w-1")
 	if !strings.Contains(real.last.String(), " m=") {
 		t.Fatalf("stored time %v has no monotonic reading", real.last)
@@ -123,8 +123,8 @@ func TestLogLimiterClockStepBack(t *testing.T) {
 }
 
 // Callers racing for the same gap: exactly one wins it.
-func TestLogLimiterOneLinePerGapUnderRace(t *testing.T) {
-	var l LogLimiter
+func TestLimiterOneLinePerGapUnderRace(t *testing.T) {
+	var l Limiter
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	allowed := 0

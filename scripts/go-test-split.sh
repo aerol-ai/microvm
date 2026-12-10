@@ -72,6 +72,12 @@ if [[ -n "${GO_TEST_NETNS:-}" ]]; then
 		command -v "$tool" >/dev/null || { echo "$0: GO_TEST_NETNS needs $tool" >&2; exit 2; }
 	done
 	sudo -n true || { echo "$0: GO_TEST_NETNS needs passwordless sudo" >&2; exit 2; }
+	# A test in an isolated part can run the go command itself
+	# (internal/cluster's TestPeerCallsGoThroughDoPeer type-checks pkg/api
+	# with `go list -export`), and the namespace has no network to fetch a
+	# module with. The job's module cache holds only what its own packages
+	# import, so fetch what every package in the module imports first.
+	(cd "$("$GO" list -m -f '{{.Dir}}')" && "$GO" list -deps ./... >/dev/null)
 fi
 
 # isolated CMD... runs CMD as this user in a new network namespace with only
