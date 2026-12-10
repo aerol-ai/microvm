@@ -1299,7 +1299,7 @@ func TestHandoffPinUnderAHangingWitness(t *testing.T) {
 	// time to the budget: the wall time also holds the eight records'
 	// writes, fsynced one after another on the sink's one writer, which a
 	// loaded CI runner stretched past a second (3.6 s in all, with one
-	// budget spent; Actions job 148632844997).
+	// budget spent; Actions run 48396066444).
 	if n := hang.calls.Load(); n != 1 {
 		t.Fatalf("eight handoffs side by side called the witness %d times in %s; want 1, one pin budget in all", n, took)
 	}
