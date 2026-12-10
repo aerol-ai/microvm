@@ -180,7 +180,7 @@ func (s *Service) handOffAudit(ctx context.Context, sb *models.Sandbox, incarnat
 	// and the sandbox by a hash of its id and lifetime, never the id.
 	note := &controlplane.AuditHandoffNote{Target: target, Records: len(carried), Sandbox: auditlog.HandoffSandboxKey(sb.ID, incarnationID),
 		RetentionDays: h.RetentionDays}
-	pin, err := s.appendPinnedSecretAuditRecord(ctx, ev, note)
+	pin, err := s.appendPinnedSecretAuditRecord(ctx, ev, note, s.moveAuditPinLockWaitFor(sb))
 	linked := pin.linked
 	if err != nil {
 		return moveAudit{}, fmt.Errorf("write the handoff: %w", err)

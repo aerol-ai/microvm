@@ -1579,6 +1579,99 @@ the skip.
 
 ---
 
+## A retention change can make honest moves FAIL verify (audit)
+
+- **What:** a worker cuts old records by its own retention
+  (`SB_SECRET_AUDIT_RETENTION_DAYS`), but `aerolvm audit verify` judges a
+  stub in a carried frame, and a move held only as stubs, by the longer of
+  `--retention` and the retention the old worker pinned at the move
+  (`retentionFor` and `expectedChecker.keep` in
+  `pkg/auditlog/import_check.go`). Lowering retention from 90 to 30 days
+  makes earlier moves FAIL from day 30 to day 90; turning retention on
+  after it was off makes moves made while it was off (pinned "never cuts")
+  FAIL for good. `--retention` can only raise the limit.
+- **Why it waits:** it needs a design. Today the docs tell operators what
+  to expect (`audit-evidence.mdx`, "After you change retention").
+- **Fix ideas:** have the witness pin each node's retention changes (a
+  head with a note, like a move's), so verify knows the retention in force
+  on the new worker when a stub was cut, and judges the stub by that, not
+  by the old worker's value at the move. A retention checkpoint could also
+  carry the cutoff it applied, which verify reads from the chain itself.
+  Either way, verify must still refuse a stub cut before any retention
+  the witness shows.
+- **Found:** review of #1745.
+- **Effort:** human M / CC M. **Priority:** P2.
+
+---
+
+## Handoff records queued together still fsync one at a time, and a pin fsyncs about five times under the ship lock (audit, moves)
+
+- **What:** two costs, both from fsyncs that run one after another.
+  - Records: each move writes its handoff record with `EmitDurableBatch`
+    (`internal/service/secret_audit.go`). The sink's one writer goroutine
+    takes those requests one at a time and fsyncs each
+    (`appendBatchAsGiven`). A burst of moves that skip or give up on
+    their pin writes N records back to back, N fsyncs. A loaded CI runner
+    stretched eight of them past a second (the #1745 flake in
+    `TestHandoffPinUnderAHangingWitness`), and one alone took up to
+    0.43 s under fsync load.
+  - The pin's own writes, all while it holds the ship lock
+    (`appendPinnedSecretAuditRecord` in
+    `internal/service/secret_audit_witness.go`): its record (one fsync);
+    then, once the witness answers, `persistWitnessReceipt` writes the
+    chain tip (`witness_tip.json`) and rewrites the whole receipt list
+    (up to 32 lines), each with `writeFileAtomicDurable`, which fsyncs
+    the file and then its folder. That is about five fsyncs per pin. They
+    add to every pin's hold, so on a slow disk fewer pins fit the 10 s or
+    30 s lock wait, and the hold estimate pins give up by rises with the
+    disk, not only with the witness.
+- **Why it waits:** it is a speed-up. The #1745 tests that count pins
+  against a wait now allow for a slow disk.
+- **Fix ideas:**
+  - Group commit in the writer: take every batch request queued at that
+    moment, append them in the order they came, fsync once, then answer
+    each with its own linked records or error. Each batch must stay
+    unbroken (a verifier checks an import frame record by record), and a
+    failed fsync fails every request in the group.
+  - The tip and the receipt list sit in the log's folder: write both,
+    then fsync that folder once (three fsyncs, not four). Or append the
+    new receipt to the list and cut the list only now and then, rather
+    than rewrite it on every ship.
+  - The tip is what the next ship compares with (`lastWitnessShip` and
+    `localWitnessReceiptHead` read it before the list), so it must stay
+    durable before the lock is let go. Check whether the list's write
+    could move after the lock is let go; anything that reads the list
+    while a newer tip exists must then still work.
+- **Found:** review of #1745 (rounds 5 and 6).
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
+## A move cannot give up on a stalled audit disk (audit, moves)
+
+- **What:** `EmitDurableBatch` takes no context and waits for the
+  writer's fsync for as long as it takes. A move's handoff write
+  (`appendPinnedSecretAuditRecord` in
+  `internal/service/secret_audit_witness.go`) therefore waits as long as
+  the disk does. A pin's write runs while it holds the ship lock (its
+  2.5 s budget starts after it), so a stalled disk also holds every pin
+  queued behind it until their lock waits end, and can use up a gVisor
+  move's 60 s.
+- **Why it waits:** it needs a design. A write already handed to the
+  writer cannot be taken back, so a caller that stops waiting does not
+  know whether its record landed, and the move must not go on as if it
+  had not.
+- **Fix ideas:** `EmitDurableBatch(ctx, events)`: when ctx ends first,
+  return an error that says the write may still land. The move then
+  fails as it does on a write error, and whatever reads its records next
+  must allow for a handoff that landed after the move gave up. The pin
+  keeps holding the ship lock across its write (that is what keeps heads
+  in chain order), so it passes a ctx that ends with its lock wait.
+- **Found:** review of #1745 (round 5).
+- **Effort:** human M / CC M. **Priority:** P3.
+
+---
+
 ## Recreate moves and dead-owner failover carry no audit records (audit)
 
 - **What:** only a snapshot move (`ExportMove` / `ImportMove` in
