@@ -42,6 +42,14 @@
 #                                  # (worker.wasm.enabled,
 #                                  # worker.isolate.enabled), in either
 #                                  # privilege mode
+#   AEROL_K8S_GOCACHE=/abs/dir ... # keep the sandboxd build's Go cache in
+#                                  # this folder, so the next run compiles
+#                                  # only what changed (CI keeps it between
+#                                  # runs). Unset, the cache dies with the
+#                                  # build container, as it always did.
+#   AEROL_K8S_GO_IMAGE=<ref> ...   # the golang image that builds sandboxd
+#                                  # (default golang:1.26; CI pins it to a
+#                                  # digest)
 #
 # Needs Docker, kind, kubectl and Helm 3.8 or later (HELM names another).
 # sandboxd links glibc, so it is compiled in a golang container; toolboxd, the
@@ -86,6 +94,12 @@ esac
 tag="dev"
 [[ "$mode" == cluster || "$privilege" == split ]] && tag="${AEROL_K8S_VERSION:-v0.0.0-dev.1}"
 ldflags="-X github.com/aerol-ai/microvm/internal/version.Version=$tag"
+# test.yml reads this default to pull and pin the image: keep the form.
+go_image="${AEROL_K8S_GO_IMAGE:-golang:1.26}"
+# Docker takes a bare name in -v as a named volume, not a folder, and this
+# script runs from the repository root, not the caller's folder.
+gocache="${AEROL_K8S_GOCACHE:-}"
+[[ -z "$gocache" || "$gocache" == /* ]] || { echo "k8s-dev: AEROL_K8S_GOCACHE is an absolute path, got $gocache" >&2; exit 2; }
 helm="${HELM:-helm}"
 # cert-manager for the edge's certificate, pinned by checksum like Helm and
 # kind in CI.
@@ -132,10 +146,27 @@ fi
 # root makes in it stop a later `go install` here (CI's xcaddy step).
 # -buildvcs=false: the container's git refuses a checkout another user owns
 # (a CI runner's), and sandboxd's version comes from ldflags anyway.
+#
+# With AEROL_K8S_GOCACHE the build cache outlives the container. Go's cache
+# is content-addressed: an entry is found by the hash of everything that
+# made it (source, flags, Go and C compiler versions), so a code change
+# misses and compiles, and a missing or cut-short entry is a miss too. The
+# binary is the same either way. Go also leaves an existing
+# sandboxd_linux_<arch> alone when its build ID shows the same inputs, so
+# a second run with nothing changed writes nothing. The cache cannot see
+# the C headers and libraries cgo compiles against (go help cache), so it
+# belongs to one golang image: test.yml keys it on the image's digest.
+cache_mount=()
+if [[ -n "$gocache" ]]; then
+  # Made here, as this user: a folder Docker makes for a mount is root's.
+  mkdir -p "$gocache"
+  cache_mount=(-v "$gocache":/tmp/go-build)
+fi
+echo "k8s-dev: building sandboxd in $go_image" >&2
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e GOPATH=/tmp/go -e GOMODCACHE=/go/pkg/mod \
   -e GOCACHE=/tmp/go-build -e GOTOOLCHAIN=auto -e CGO_ENABLED=1 \
-  -v "$root":/src -v "$(go env GOMODCACHE)":/go/pkg/mod -v "$dist":/out -w /src \
-  golang:1.26 go build -buildvcs=false -trimpath -ldflags "$ldflags" -o "/out/sandboxd_linux_$arch" ./cmd/sandboxd
+  -v "$root":/src -v "$(go env GOMODCACHE)":/go/pkg/mod ${cache_mount[@]+"${cache_mount[@]}"} -v "$dist":/out -w /src \
+  "$go_image" go build -buildvcs=false -trimpath -ldflags "$ldflags" -o "/out/sandboxd_linux_$arch" ./cmd/sandboxd
 
 images="aerolvm,aerolvm-runtime"
 if [[ "$edge" == 1 ]]; then

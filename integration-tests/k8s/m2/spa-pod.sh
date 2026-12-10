@@ -7,16 +7,13 @@
 #   spa-pod.sh --api <URL> --token <namespace>/<secret>/<key>
 #              [--samples 20] [--cycles 40] [--idle-cycles 20] [--depth 4]
 #              [--leg <name>] [--namespace aerolvm-spa] [--timeout-min 90]
-#              [--warm-only 1] [--phase-control 1] [--walwarm-phase 1]
+#              [--phase-control 1] [--walwarm-phase 1]
 #              [--before-warm <script>]
 #
 # One Job runs `spa-bench.py base` (cold creates, a template, creates from
 # it, pause and resume of busy and idle VMs) and then `spa-bench.py warm`
 # (creates from the warm VM pool). When it ends, this prints the bench's
-# SPA lines and deletes the namespace it made. --warm-only 1 makes the base
-# phase as small as the warm phase allows (one cold create, the template,
-# one create from it, no pause/resume): fckind's spa proof uses it for its
-# second pass (M2_SPA_AGENT_CPU_B).
+# SPA lines and deletes the namespace it made.
 #
 # Comparison runs, which no grader counts (their lines say "SPA <TAG> ..."):
 # --phase-control 1 (m2-eks.sh M2E_SPA_DIAG) runs the warm phase right after
@@ -48,9 +45,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 read -r -a kc <<<"${KUBECTL:-kubectl}"
 
 die() { echo "spa-pod.sh: $*" >&2; exit 2; }
-usage() { sed -n '2,45p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,42p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
 
-api="" token="" samples=20 cycles=40 idle=20 depth=4 leg=pod ns=aerolvm-spa timeout_min=90 warm_only=0 phase_control=0 walwarm=0 before_warm=""
+api="" token="" samples=20 cycles=40 idle=20 depth=4 leg=pod ns=aerolvm-spa timeout_min=90 phase_control=0 walwarm=0 before_warm=""
 while [[ $# -gt 0 ]]; do
   [[ $# -ge 2 ]] || usage
   case "$1" in
@@ -63,7 +60,6 @@ while [[ $# -gt 0 ]]; do
     --leg) leg="$2" ;;
     --namespace) ns="$2" ;;
     --timeout-min) timeout_min="$2" ;;
-    --warm-only) warm_only="$2" ;;
     --phase-control) phase_control="$2" ;;
     --walwarm-phase) walwarm="$2" ;;
     --before-warm) before_warm="$2" ;;
@@ -79,11 +75,9 @@ for n in "$samples" "$cycles" "$idle" "$depth" "$timeout_min"; do
   [[ "$n" =~ ^[0-9]+$ ]] || die "--samples, --cycles, --idle-cycles, --depth and --timeout-min want whole numbers"
 done
 [[ "$leg" =~ ^[a-z0-9-]+$ ]] || die "--leg wants lower-case letters, digits and -"
-[[ "$warm_only" =~ ^[01]$ ]] || die "--warm-only wants 0 or 1"
 [[ "$phase_control" =~ ^[01]$ ]] || die "--phase-control wants 0 or 1"
 [[ "$walwarm" =~ ^[01]$ ]] || die "--walwarm-phase wants 0 or 1"
 [[ -z "$before_warm" || -f "$before_warm" ]] || die "--before-warm wants a script file, not \"$before_warm\""
-[[ "$phase_control" == 0 || "$warm_only" == 0 ]] || die "--phase-control 1 runs pause/resume between two warm phases; --warm-only 1 runs none"
 [[ "$ns" =~ ^[a-z0-9-]+$ ]] || die "--namespace wants a namespace name"
 
 k() { "${kc[@]}" "$@"; }
@@ -104,14 +98,10 @@ print(json.dumps({"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
                   "data": {"pat": data[os.environ["KEY"]]}}))' | k apply -f - >/dev/null
 
 args="--samples $samples --cycles $cycles --idle-cycles $idle --leg $leg --pat-file /token/pat"
-# --warm-only 1: a base phase just big enough to make the template the
-# warm phase reads.
-base="$args"
-[[ "$warm_only" == 1 ]] && base="--samples 1 --cycles 0 --idle-cycles 0 --leg $leg --pat-file /token/pat"
-bench="python3 -I /bench/spa-bench.py base $base; python3 -I /bench/spa-bench.py warm $args --depth $depth"
+bench="python3 -I /bench/spa-bench.py base $args; python3 -I /bench/spa-bench.py warm $args --depth $depth"
 # --phase-control 1: the warm phase before pause/resume too, its lines
 # tagged EARLY (not graded), then the cycles alone, then the graded warm.
-[[ "$phase_control" == 1 ]] && bench="python3 -I /bench/spa-bench.py base $base --defer-cycles; python3 -I /bench/spa-bench.py warm $args --depth $depth --tag EARLY; python3 -I /bench/spa-bench.py cycles $args; python3 -I /bench/spa-bench.py warm $args --depth $depth"
+[[ "$phase_control" == 1 ]] && bench="python3 -I /bench/spa-bench.py base $args --defer-cycles; python3 -I /bench/spa-bench.py warm $args --depth $depth --tag EARLY; python3 -I /bench/spa-bench.py cycles $args; python3 -I /bench/spa-bench.py warm $args --depth $depth"
 # --walwarm-phase 1: one more warm phase after the graded one, tagged, with
 # time in its settle for a --before-warm script that changes the node.
 [[ "$walwarm" == 1 ]] && bench="$bench; SPA_WARM_SETTLE=30 python3 -I /bench/spa-bench.py warm $args --depth $depth --tag WALWARM"

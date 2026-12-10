@@ -1010,6 +1010,13 @@ aerolvm_build() { (cd "$(src_tree)" && go build -o "$sd/aerolvm" ./cmd/aerolvm);
 # (cmd/aerolvm-netprobe), from the build commit into $sd, for the
 # preflight's run on loopback (pf_netprobe). Only the preflight builds it.
 netprobe_build() { (cd "$(src_tree)" && CGO_ENABLED=0 go build -o "$sd/aerolvm-netprobe" ./cmd/aerolvm-netprobe); }
+# walcore_build: kvm-n1's page-cache counter (walcore/), from the build
+# commit into $sd, for the KVM workers: static linux/amd64, which
+# walcore_ship copies into each worker. walcore_host_build: the same
+# source for this machine, which the preflight runs on a real file
+# (pf_kvm_diag). Only the preflight builds them.
+walcore_build() { (cd "$(src_tree)" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$sd/walcore" ./integration-tests/k8s/m2-eks/walcore); }
+walcore_host_build() { (cd "$(src_tree)" && CGO_ENABLED=0 go build -trimpath -o "$sd/walcore-host" ./integration-tests/k8s/m2-eks/walcore); }
 sha256_hex() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }
 # pinned_image: python:3.12-alpine on ECR Public, named by its index digest
 # (a confidential create takes only an image named by digest).
