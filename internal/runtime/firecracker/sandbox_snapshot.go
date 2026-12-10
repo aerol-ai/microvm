@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/network/tap/taphost"
@@ -319,17 +320,11 @@ func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, han
 	return d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(tmpDir string) (sandboxSnapshotManifest, []string, error) {
 		tmpMem := filepath.Join(tmpDir, sandboxSnapshotMemoryFileName)
 		tmpState := filepath.Join(tmpDir, sandboxSnapshotStateFileName)
-		if err := d.createSnapshotArtifacts(ctx, client, handle.RunDir(), tmpMem, tmpState); err != nil {
+		sums, err := d.createSnapshotArtifacts(ctx, client, handle.RunDir(), tmpMem, tmpState)
+		if err != nil {
 			return sandboxSnapshotManifest{}, nil, fmt.Errorf("firecracker runtime: stop %s: %w", sandboxID, err)
 		}
-		memDigest, _, err := hashFile(tmpMem)
-		if err != nil {
-			return sandboxSnapshotManifest{}, nil, fmt.Errorf("firecracker runtime: stop %s: hash memory: %w", sandboxID, err)
-		}
-		stateDigest, _, err := hashFile(tmpState)
-		if err != nil {
-			return sandboxSnapshotManifest{}, nil, fmt.Errorf("firecracker runtime: stop %s: hash state: %w", sandboxID, err)
-		}
+		memDigest, stateDigest := sums.mem.digest, sums.state.digest
 		return sandboxSnapshotManifest{
 			Version:          1,
 			SandboxID:        sandboxID,
@@ -383,12 +378,17 @@ func (d *Driver) writeStopDir(ctx context.Context, sandboxID, runDir string, fil
 	srcRootfs := filepath.Join(runDir, rootfsFileName)
 	tmpRootfs := filepath.Join(tmpDir, sandboxSnapshotRootfsFileName)
 	copyDisk := copyFile
-	if d.split != nil {
+	switch {
+	case d.split != nil:
 		// The disks are the jailer's user's in the chroot: the helper lets
 		// sandboxd read each before it is copied.
 		copyDisk = func(src, dst string) error {
 			return d.splitCopyOut(ctx, filepath.Dir(src), chrootFile{filepath.Base(src), dst})
 		}
+	case d.cfg.UseJailer:
+		// runDir is the VM's chroot, whose names the jailer's user can
+		// change: the same open split mode's copy makes.
+		copyDisk = copyChrootFile
 	}
 	if err := copyDisk(srcRootfs, tmpRootfs); err != nil {
 		return fmt.Errorf("firecracker runtime: stop %s: copy rootfs: %w", sandboxID, err)
@@ -780,23 +780,72 @@ var copyFileOpenDst = func(path string, perm os.FileMode) (copyFileDest, error) 
 // caller copies a VM file that is mostly zeros: a 10 GiB rootfs or overlay
 // holding a few hundred MiB, or a memory snapshot of mostly untouched RAM.
 func copyFile(src, dst string) error {
+	return copyFileSum(src, dst, nil)
+}
+
+// copyFileSum is copyFile that also gives sum, when it is not nil, the
+// bytes of the copy (copySparseSum).
+func copyFileSum(src, dst string, sum io.Writer) error {
+	return copyFrom(openCopySource, src, dst, sum)
+}
+
+// copyChrootFile is copyFile for a file in a VM's jailer chroot, in
+// privilege mode single: the source is opened without following a link
+// (openNoFollow).
+func copyChrootFile(src, dst string) error {
+	return copyFrom(openNoFollow, src, dst, nil)
+}
+
+// openCopySource is copyFile's open of its source, which may be a link.
+func openCopySource(src string) (*os.File, os.FileInfo, error) {
 	info, err := os.Stat(src)
 	if err != nil {
-		return fmt.Errorf("stat %s: %w", src, err)
+		return nil, nil, fmt.Errorf("stat %s: %w", src, err)
 	}
 	if info.IsDir() {
-		return fmt.Errorf("source %s is a directory", src)
+		return nil, nil, fmt.Errorf("source %s is a directory", src)
 	}
 	in, err := os.Open(src)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", src, err)
+		return nil, nil, fmt.Errorf("open %s: %w", src, err)
+	}
+	return in, info, nil
+}
+
+// openNoFollow opens path to read it without following a link in its last
+// element and without waiting on a FIFO, and returns it with its info when
+// it is a regular file. A VM's chroot belongs to the jailer's user, who
+// can put a link in place of any name in it: split mode's copy opens the
+// chroot's files the same way (copyFromChroot).
+func openNoFollow(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	info, err := statFile(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%s: not a regular file", path)
+	}
+	return f, info, nil
+}
+
+// copyFrom is copyFileSum with the source opened by open.
+func copyFrom(open func(string) (*os.File, os.FileInfo, error), src, dst string, sum io.Writer) error {
+	in, info, err := open(src)
+	if err != nil {
+		return err
 	}
 	defer in.Close()
 	out, err := copyFileOpenDst(dst, info.Mode().Perm())
 	if err != nil {
 		return fmt.Errorf("create %s: %w", dst, err)
 	}
-	if err := copySparse(out, in, dataRanges(in, info.Size()), info.Size()); err != nil {
+	if err := copySparseSum(out, readerOf(in), dataRanges(in, info.Size()), info.Size(), sum); err != nil {
 		_ = out.Close()
 		_ = os.Remove(dst)
 		return fmt.Errorf("copy %s to %s: %w", src, dst, err)

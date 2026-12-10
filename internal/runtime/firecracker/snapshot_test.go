@@ -1,9 +1,11 @@
 package firecracker
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -421,5 +423,186 @@ func TestSnapshotChecksum_ParseRejectsMalformed(t *testing.T) {
 		if _, _, err := parseSnapshotChecksum(in); err == nil {
 			t.Errorf("parseSnapshotChecksum(%q) = nil error; want rejection", in)
 		}
+	}
+}
+
+// vmMemorySize and vmMemoryRuns shape a fake VM's memory file the way a
+// real one looks: mostly holes, data with zero pages inside it, and a
+// hole at the end.
+const vmMemorySize = 8 << 20
+
+var vmMemoryRuns = []sparseRun{
+	{1 << 20, bytes.Join([][]byte{pattern(64<<10, 11), make([]byte, 2*sparseBlockSize), pattern(sparseBufSize, 12)}, nil)},
+	{5 << 20, pattern(sparseBlockSize, 13)},
+}
+
+// sparseSnapshotClient is a fakeClient whose snapshot memory file is
+// vmMemoryRuns in a file of vmMemorySize.
+type sparseSnapshotClient struct{ *fakeClient }
+
+func (c *sparseSnapshotClient) CreateSnapshot(ctx context.Context, req firecracker.SnapshotCreate) error {
+	if err := c.fakeClient.CreateSnapshot(ctx, req); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	path := req.MemFilePath
+	if !filepath.IsAbs(path) && c.snapshotBase != "" {
+		path = filepath.Join(c.snapshotBase, path)
+	}
+	c.mu.Unlock()
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := f.Truncate(vmMemorySize); err != nil {
+		return err
+	}
+	for _, r := range vmMemoryRuns {
+		if _, err := f.WriteAt(r.data, r.off); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// plainChecksum is the checksum an older sandboxd wrote for these files:
+// sha256 of a plain read of each.
+func plainChecksum(t *testing.T, memPath, statePath string) string {
+	t.Helper()
+	mem, state := fileDigest(t, memPath), fileDigest(t, statePath)
+	return formatSnapshotChecksum(hex.EncodeToString(mem[:]), hex.EncodeToString(state[:]))
+}
+
+// setManifestChecksum rewrites a stopped sandbox's manifest with checksum,
+// as an older sandboxd would have written it.
+func setManifestChecksum(t *testing.T, manifestPath, checksum string) {
+	t.Helper()
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m["snapshot_checksum"] = checksum
+	if raw, err = json.Marshal(m); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A stop hashes the VM's memory as it copies it out of the jail, and a
+// start verifies it reading only its data. Both must give the digests of
+// a plain read: a stopped sandbox an older sandboxd wrote must start, and
+// one written now must start on an older sandboxd. A changed byte in a
+// hole must still fail as corrupt.
+func TestStopStartVerifiesASparseMemoryFile(t *testing.T) {
+	f := newDriverFixture(t)
+	f.driver.cfg.UseJailer = true
+	f.driver.cfg.SnapshotVerifyOnLoad = true
+	client := &sparseSnapshotClient{fakeClient: f.client}
+	f.driver.SetClientFactory(func(string) VMMClient { return client })
+	ctx := context.Background()
+	const id = "sb-sparse-mem"
+	if _, err := f.driver.Create(ctx, models.CreateSandboxRequest{
+		Image: "alpine:3.20", CPU: 1, MemoryMB: 128, DiskGB: 1, OverlaySizeGB: 1,
+	}, id, "tok", nil); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	_, memPath, statePath, _, _, manifestPath := f.driver.sandboxSnapshotPaths(id)
+	content, _ := sparseContent(vmMemorySize, vmMemoryRuns)
+	stop := func(t *testing.T) *sandboxSnapshotManifest {
+		t.Helper()
+		if err := f.driver.Stop(ctx, id); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if fileDigest(t, memPath) != sha256.Sum256(content) {
+			t.Fatal("the stopped memory file's bytes differ from the VM's")
+		}
+		m, err := f.driver.readSandboxSnapshotManifest(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	start := func() error {
+		_, err := f.driver.StartWithIdentity(ctx, id, id, "tok")
+		return err
+	}
+
+	t.Run("a stop written by an older sandboxd starts", func(t *testing.T) {
+		stop(t)
+		setManifestChecksum(t, manifestPath, plainChecksum(t, memPath, statePath))
+		if err := start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+	})
+	t.Run("a stop written now starts, here and on an older sandboxd", func(t *testing.T) {
+		m := stop(t)
+		if want := plainChecksum(t, memPath, statePath); m.SnapshotChecksum != want {
+			t.Errorf("manifest checksum %s, want a plain read's %s", m.SnapshotChecksum, want)
+		}
+		if err := start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+	})
+	t.Run("a changed byte in a hole is corrupt", func(t *testing.T) {
+		stop(t)
+		mem, err := os.OpenFile(memPath, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = mem.WriteAt([]byte{1}, vmMemorySize-1)
+		if cerr := mem.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := start(); !errors.Is(err, models.ErrSnapshotCorrupt) {
+			t.Fatalf("Start of a changed memory file: err = %v, want ErrSnapshotCorrupt", err)
+		}
+	})
+}
+
+// A template build hashes its memory as it copies it out of the jail. The
+// row's checksum must be a plain read's, so templates built before and
+// after this change verify alike.
+func TestSnapshotTemplateDigestsMatchAPlainRead(t *testing.T) {
+	f := newDriverFixture(t)
+	f.driver.cfg.UseJailer = true
+	client := &sparseSnapshotClient{fakeClient: f.client}
+	f.driver.SetClientFactory(func(string) VMMClient { return client })
+	chrootRoot := filepath.Join(t.TempDir(), "jailer", "firecracker", "tpl-snap-tpl-sparse", "root")
+	f.driver.SetSpawner(func(_ Config, sandboxID string) (VMMHandle, error) {
+		f.vmm.id = sandboxID
+		f.vmm.runDir = chrootRoot
+		f.vmm.apiSocket = filepath.Join(chrootRoot, "api.sock")
+		f.client.snapshotBase = chrootRoot
+		return f.vmm, nil
+	})
+	tplDir := t.TempDir()
+	rootfs := filepath.Join(tplDir, rootfsFileName)
+	if err := os.WriteFile(rootfs, []byte("rootfs"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	memOut, stateOut := filepath.Join(tplDir, "snapshot.memory"), filepath.Join(tplDir, "snapshot.state")
+	res, err := f.driver.SnapshotTemplate(context.Background(), TemplateSnapshotRequest{
+		TemplateID: "tpl-sparse", RootfsPath: rootfs, OutMemoryPath: memOut, OutStatePath: stateOut,
+		GuestCID: 200, MemoryMB: 512, VCPU: 1,
+	})
+	if err != nil {
+		t.Fatalf("SnapshotTemplate: %v", err)
+	}
+	want := plainChecksum(t, memOut, stateOut)
+	if err := verifySnapshotChecksum(memOut, stateOut, want); err != nil {
+		t.Fatalf("a template row an older sandboxd wrote: %v", err)
+	}
+	if res.Checksum != want || res.MemorySizeBytes != vmMemorySize {
+		t.Fatalf("checksum %s, memory %d bytes; want a plain read's %s, %d", res.Checksum, res.MemorySizeBytes, want, vmMemorySize)
 	}
 }
