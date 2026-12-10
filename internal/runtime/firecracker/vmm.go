@@ -481,12 +481,16 @@ type vmmOutput struct {
 	head string   // the head, kept when the file is closed
 }
 
+// removeVMMOutputFn is createVMMOutput's remove of the name. A test swaps
+// it, to put something at the name between the remove and the open.
+var removeVMMOutputFn = os.Remove
+
 // createVMMOutput makes a VM's output file at its start. Whatever has the
 // name is removed first, and the file is made new (O_EXCL, O_NOFOLLOW), so
 // nothing left in the run dir is written through.
 func createVMMOutput(runDir string) (*vmmOutput, error) {
 	path := filepath.Join(runDir, vmmOutputName)
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := removeVMMOutputFn(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("vmm: output file: %w", err)
 	}
 	// O_APPEND: a write after a cut lands at the file's new end, not past
