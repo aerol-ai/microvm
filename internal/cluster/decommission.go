@@ -50,7 +50,10 @@ import (
 // no longer evacuated: the dead-owner failover takes it from there. A KMS
 // sandbox's move that finds no target, where only workers with another
 // KMS key or issuer could take it, is left for the next pass too, but said
-// as not moved (moveOtherKeysOnlyError): it released nothing.
+// as not moved (moveOtherKeysOnlyError): it released nothing. So is a KVM
+// sandbox whose snapshot no worker loads: its source boots it again in its
+// own format first (convertBeforeMove, D10), and a pass moves it once
+// that is done.
 //
 // A sandbox that cannot move is one of the others, whatever its policy
 // asked for: it is noticed, stopped at the deadline and orphaned (a
@@ -188,8 +191,9 @@ var (
 	// decommissionMoves counts each pass's outcome per sandbox it tried:
 	// moved; failed (a failed move or pick, with refused or given_up added
 	// when it no longer moves); not_moved (a KMS sandbox only workers with
-	// another key could take, or a sealed-env sandbox no worker opens,
-	// before the deadline). The
+	// another key could take, a sealed-env sandbox no worker opens, or a KVM
+	// sandbox its source boots again in its own snapshot format, before the
+	// deadline). The
 	// AerolVMDecommissionMovesFailing alert reads failed only.
 	decommissionMoves = expvar.NewMap("aerolvm_cluster_decommission_moves_total")
 )
@@ -198,7 +202,8 @@ var (
 type MoveAction struct {
 	// Action is release, stop, notice or prepare; for a snapshot move
 	// (snapshot_move.go) release-snapshot, import, drop, start-moved,
-	// resume or audit-handoff (fsm_move_audit.go).
+	// resume, audit-handoff (fsm_move_audit.go) or convert
+	// (snapshot_convert.go).
 	Action string   `json:"action"`
 	IDs    []string `json:"ids,omitempty"`
 	// Incarnations names, per id, the lifetime the leader read when it
@@ -281,7 +286,7 @@ func RunMoveAction(ctx context.Context, h MoveHandler, a MoveAction) (MoveAction
 			return MoveActionResult{Error: err.Error()}, nil
 		}
 		return MoveActionResult{}, nil
-	case "release-snapshot", "import", "drop", "start-moved", "resume", "audit-handoff":
+	case "release-snapshot", "import", "drop", "start-moved", "resume", "audit-handoff", "convert":
 		return runSnapshotMoveAction(ctx, h, a)
 	default:
 		return MoveActionResult{}, errors.New("unknown move action " + a.Action)
@@ -309,6 +314,11 @@ type decomMemory struct {
 	noticed   map[string]bool
 	unmovable map[string]unmovableMark
 	held      map[string]moveHold
+	// conversions are the KVM sandboxes whose source said they need
+	// converting before they can move, or that one is under way
+	// (snapshot_convert.go): their moves skip the handoff and the release
+	// while it holds.
+	conversions map[string]conversionMark
 	// pickFrom is the ID after which the next pass picks first, when the
 	// last one stopped before the end of its movable sandboxes (pickMoves);
 	// "" for the first. One ID per node, not per sandbox. A new leader
@@ -406,7 +416,8 @@ func (h *moveHandlerHolder) decomLocked(nodeID string) *decomMemory {
 	}
 	m := h.decom[nodeID]
 	if m == nil {
-		m = &decomMemory{noticed: map[string]bool{}, unmovable: map[string]unmovableMark{}, held: map[string]moveHold{}}
+		m = &decomMemory{noticed: map[string]bool{}, unmovable: map[string]unmovableMark{}, held: map[string]moveHold{},
+			conversions: map[string]conversionMark{}}
 		h.decom[nodeID] = m
 	}
 	return m
@@ -508,6 +519,11 @@ func (c *Cluster) keepDecommission(nodeID string, owned map[string]bool) {
 	for id := range m.held {
 		if !owned[id] {
 			delete(m.held, id)
+		}
+	}
+	for id := range m.conversions {
+		if !owned[id] {
+			delete(m.conversions, id)
 		}
 	}
 }
@@ -654,6 +670,7 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 		var noEnvKey *moveNoEnvKeyError
 		var noTarget *noTargetError
 		var needsConversion *moveNeedsConversionError
+		var converting *moveConvertingError
 		switch {
 		case errors.As(o.err, &refused):
 			// Trying again changes nothing: it does not move, from now on.
@@ -691,6 +708,13 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			// again. Counted as failed, as for no target: unless it runs in
 			// a format some worker loads by the deadline, it stops then.
 			notMoved(id, needsConversion.Error())
+		case errors.As(o.err, &converting):
+			// Before the deadline, a KVM sandbox its source boots again in
+			// its own format, or will once it can (snapshot_convert.go),
+			// past this pass's wait for it: no failed try, as nothing was
+			// released. The next pass asks again and moves it once done.
+			counted = "not_moved"
+			notMoved(id, converting.Error())
 		case errors.As(o.err, &noEnvKey):
 			// The same for a sealed-env sandbox no worker opens: it waits
 			// for a worker with its env key (moveNoEnvKeyError).

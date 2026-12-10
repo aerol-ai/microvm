@@ -188,17 +188,22 @@ func (*moveOtherKeysOnlyError) Error() string {
 // the sandbox's own snapshot format (format: "v9.0.0", or
 // MoveSnapshotFormatUnknown). The source stopped nothing. Until the
 // sandbox runs in a format some worker loads, it does not move: a fresh
-// boot on its own node does that (D10). Past the deadline it stops with
-// the rest.
+// boot on its own node does that (D10, convertBeforeMove). why says why
+// that was not done ("" before the leader judged it). Past the deadline
+// it stops with the rest.
 type moveNeedsConversionError struct {
-	source, format string
+	source, format, why string
 }
 
 func (e *moveNeedsConversionError) Error() string {
+	msg := "its snapshot is in format " + e.format + ", which no worker that can take it now loads; it must boot again on " + e.source + " first"
 	if e.format == MoveSnapshotFormatUnknown {
-		return "its snapshot's format is unknown (" + e.source + " cannot read it), so no worker can be shown to load it; it must boot again on " + e.source + " first"
+		msg = "its snapshot's format is unknown (" + e.source + " cannot read it), so no worker can be shown to load it; it must boot again on " + e.source + " first"
 	}
-	return "its snapshot is in format " + e.format + ", which no worker that can take it now loads; it must boot again on " + e.source + " first"
+	if e.why != "" {
+		msg += ", which is not done: " + e.why
+	}
+	return msg
 }
 
 // moveNoEnvKeyError is a sealed-env sandbox's snapshot move that found no
@@ -533,6 +538,18 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, pk movePick, source Membe
 		defer cancel()
 		importTimeout = checkpointMoveBudget
 	}
+	// A sandbox this leader knows needs converting first (D10) skips the
+	// handoff, a Raft write, and the release, which holds its lock on the
+	// source while it reads the snapshot's format, until the conversion
+	// is done (convertBeforeMove).
+	if mark, ok := c.conversionMarkFor(source.NodeID, p, time.Now()); ok {
+		if !c.ownFormatTargetNow(p, source, mark) {
+			if err := c.convertBeforeMove(pre, pk, source, mark, !resume); err != nil {
+				return err
+			}
+		}
+		c.forgetConversion(source.NodeID, p)
+	}
 	// Opened before the release: from here on, a source that takes the
 	// sandbox back (its fence lapsed during a slow import) makes the swap
 	// below fail, instead of both copies running (N3).
@@ -541,6 +558,17 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, pk movePick, source Membe
 		return fmt.Errorf("snapshot move: open the handoff: %w", err)
 	}
 	target, tm, err = c.releaseSnapshot(pre, p, source, target, tm, token)
+	if mark, ok := conversionNeeded(err); ok && movesFirecrackerMemory(p) {
+		c.markConversion(source.NodeID, p, mark)
+		if err := c.convertBeforeMove(pre, pk, source, mark, !resume); err != nil {
+			return err
+		}
+		// Converted: the sandbox's snapshot is now in its node's format,
+		// which the picked target loads. Released toward it, under the
+		// handoff already open (nothing aborts one but a source's start
+		// of a released sandbox, and this one was not released).
+		target, tm, err = c.releaseSnapshot(pre, p, source, pk.target, pk.tm, token)
+	}
 	if err != nil {
 		return err
 	}
@@ -652,6 +680,11 @@ func (c *Cluster) releaseSnapshot(ctx context.Context, p Placement, source Membe
 		r := out.Results[p.SandboxID]
 		if r == "released" {
 			return target, tm, nil
+		}
+		if r == MoveConverting {
+			// A conversion runs there, or is part way through: it must
+			// end first, whatever the target (moveSnapshotOne).
+			return target, tm, &moveConvertingError{source: source.NodeID}
 		}
 		own, ok := strings.CutPrefix(r, MoveNeedsConversionPrefix)
 		if !ok {
@@ -889,6 +922,12 @@ func runSnapshotMoveAction(ctx context.Context, h MoveHandler, a MoveAction) (Mo
 			return MoveActionResult{}, errors.New("this node cannot resume a move")
 		}
 		return MoveActionResult{Results: map[string]string{id: r.ResumeMove(ctx, id, strings.TrimSpace(a.Incarnations[id]), strings.TrimSpace(a.MoveToken))}}, nil
+	case "convert":
+		cv, ok := h.(SnapshotFormatConverter)
+		if !ok {
+			return MoveActionResult{}, errors.New("this node cannot convert a snapshot's format")
+		}
+		return MoveActionResult{Results: map[string]string{id: cv.ConvertForMove(ctx, id, strings.TrimSpace(a.Incarnations[id]))}}, nil
 	}
 	if err != nil {
 		return MoveActionResult{Error: err.Error()}, nil

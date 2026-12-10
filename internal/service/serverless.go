@@ -213,6 +213,10 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 	// a restart on failure takes this stop's reason, since its status will
 	// not change and the store keeps the reason of a write that changes none.
 	alreadyStopped := sandbox.Status == models.SandboxStatusStopped
+	// A sandbox a format conversion stopped and a crash left stopped: the
+	// user's stop makes it theirs, and no later conversion starts it
+	// (snapshot_convert.go).
+	conversionStopped := alreadyStopped && sandbox.StatusReason == models.StatusReasonFormatConversion
 	// A stop of an older build's lazy isolate must stop its wake on
 	// traffic, and the store keeps the "reconcile" reason that marks it
 	// (isolateLegacyLazyStop): the reason is written below.
@@ -317,6 +321,20 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 	// stopped the sandbox, and a change made since is the row's now.
 	if err := s.store.WriteRunState(ctx, id, store.RunStateOf(sandbox)); err != nil {
 		return nil, err
+	}
+	// A user's stop wins over a format conversion part way through: its
+	// reason stays, and the conversion puts nothing back over it
+	// (snapshot_convert.go). Written only when one is part way.
+	if reason == models.StatusReasonUserStop {
+		if sandbox.ConversionRestore != nil {
+			s.dropConversionRestore(ctx, id)
+			sandbox.ConversionRestore = nil
+		}
+		if conversionStopped {
+			if _, err := s.store.SetStatusReasonIfStatus(ctx, id, models.SandboxStatusStopped, reason, nil); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if legacyLazy {
 		// Failing the stop keeps it retried rather than reported done

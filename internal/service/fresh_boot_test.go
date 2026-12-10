@@ -187,9 +187,11 @@ func (b *specBootingFC) Start(ctx context.Context, ref string) (*models.SandboxR
 
 // The plan's start callers (plans/firecracker-v1.18-kvm.md §4.2): a user
 // start, a resume, a serverless wake (two), a restart on failure, a
-// decommission's start and a moved-in start. Each goes through
-// startSandboxLocked, which sets the start spec; nothing else in the
-// package starts a runtime. A new caller fails this test until it is
+// decommission's start and a moved-in start, and a drain's format
+// conversion (A8: a fresh boot on purpose, which needs the same spec as any
+// start, since its stop snapshot is one the node cannot load). Each goes
+// through startSandboxLocked, which sets the start spec; nothing else in
+// the package starts a runtime. A new caller fails this test until it is
 // listed, so it is checked to need nothing more.
 var reviewedStartSandboxLockedCallers = map[string]int{
 	"Service.StartSandbox":     1,
@@ -198,6 +200,7 @@ var reviewedStartSandboxLockedCallers = map[string]int{
 	"Service.restartIfDue":     1,
 	"Service.resumeLapsedMove": 1,
 	"Service.StartMoved":       1,
+	"Service.convertSteps":     1,
 }
 
 // Only startSandboxLocked starts a runtime, so every start carries the

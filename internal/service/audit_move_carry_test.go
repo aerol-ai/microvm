@@ -1010,7 +1010,7 @@ func TestMoveAuditSectionFraming(t *testing.T) {
 
 // The carried kinds in pkg/auditlog are this package's kind constants.
 func TestCarriedKindsAreTheServiceKinds(t *testing.T) {
-	want := []string{KindGuestAttestation, KindIdentityTokenIssued, secretAuditKindSecretOpen, auditKindFailoverRefused, KindDecommissionNotice,
+	want := []string{KindGuestAttestation, KindIdentityTokenIssued, secretAuditKindSecretOpen, auditKindFailoverRefused, KindDecommissionNotice, KindSnapshotFormatConversion,
 		auditlog.KindAuditHandoff, auditlog.KindAuditImport}
 	slices.Sort(want)
 	if got := auditlog.CarriedKinds(); !slices.Equal(got, want) {

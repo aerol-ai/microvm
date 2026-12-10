@@ -141,7 +141,7 @@ func TestHandoffRefsRoundTripAndRefusals(t *testing.T) {
 			t.Errorf("ParseImportHeader(%q) passed", bad)
 		}
 	}
-	if kinds := CarriedKinds(); len(kinds) != 7 || kinds[0] != KindAuditHandoff || !IsCarriedKind("guest_attestation") || IsCarriedKind("egress") || IsCarriedKind("api") {
+	if kinds := CarriedKinds(); len(kinds) != 8 || kinds[0] != KindAuditHandoff || !IsCarriedKind("guest_attestation") || IsCarriedKind("egress") || IsCarriedKind("api") {
 		t.Fatalf("carried kinds = %v", kinds)
 	}
 }

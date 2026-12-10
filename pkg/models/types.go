@@ -66,6 +66,11 @@ const (
 	// checked, without having seen it stop (it was down, or missed the
 	// event), so it cannot say more.
 	StatusReasonReconcile = "reconcile"
+	// StatusReasonFormatConversion: a drain stopped the Firecracker sandbox
+	// to start it again from its disks, because no node can load its memory
+	// snapshot's format (plans/firecracker-v1.18-kvm.md D10). It is started
+	// again at once; a sandbox seen stopped with it is part way through.
+	StatusReasonFormatConversion = "format_conversion"
 )
 
 // Reasons that also describe a started sandbox:
@@ -95,8 +100,21 @@ var StatusReasons = []string{
 	StatusReasonCrashed,
 	StatusReasonProgramExited,
 	StatusReasonReconcile,
+	StatusReasonFormatConversion,
 	StatusReasonFailover,
 	StatusReasonRestarted,
+}
+
+// ConversionRestore is a stopped sandbox's state that a snapshot format
+// conversion saves before it starts the sandbox, and puts back when it
+// stops it again: its stop reason, the exit code with it, and its wake
+// setting (Sandbox.ConversionRestore).
+type ConversionRestore struct {
+	Reason    string `json:"reason"`
+	ExitCode  *int   `json:"exit_code,omitempty"`
+	WakeArmed bool   `json:"wake_armed"`
+	// SavedAt is when it was saved.
+	SavedAt time.Time `json:"saved_at"`
 }
 
 type RegistryAuth struct {
@@ -1192,6 +1210,12 @@ type Sandbox struct {
 	// is set. Cleared on manual StopSandbox and after a successful wake.
 	// Internal-only bookkeeping; never exposed over the wire.
 	WakeArmed bool `json:"-"`
+	// ConversionRestore is what a stopped sandbox's snapshot format
+	// conversion puts back when it stops the sandbox again (the
+	// conversion_restore column; plans/firecracker-v1.18-kvm.md D10). Set
+	// only while one runs; nil otherwise. Local to the node like WakeArmed:
+	// never on the wire, and never carried by a move.
+	ConversionRestore *ConversionRestore `json:"-"`
 	// CustomDomains carries the per-hostname rows for any operator-attached
 	// public hostnames. Status is server-managed (pending_dns → issuing →
 	// ready / failed). Nil when the sandbox has no custom domains.

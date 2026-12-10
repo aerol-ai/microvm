@@ -145,6 +145,22 @@ var newerSchemaMigrations = []schemaMigration{
 		}
 		return nil
 	}},
+	// 20: what a stopped sandbox's snapshot format conversion puts back
+	// when it stops the sandbox again (models.ConversionRestore, as JSON;
+	// plans/firecracker-v1.18-kvm.md D10). NULL, the default, is what every
+	// row means outside a conversion. An added nullable column only: the
+	// previous release never reads it, and a node rolled back to it ignores
+	// it. Safe at open, no backfill. Numbered 20, not 18: 18 and 19 are
+	// taken by the template-format change and the fresh-boot fix, built at
+	// the same time. Numbers need only grow (validateSchemaMigrations); a
+	// database records each one it applied, so the gap is harmless.
+	{number: 20, name: "sandbox_conversion_restore", n1Safe: true, applyTx: func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `ALTER TABLE sandboxes ADD COLUMN conversion_restore TEXT;`)
+		if err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return err
+		}
+		return nil
+	}},
 }
 
 // ErrSchemaFromNewerRelease is Open's error for a database on which a newer

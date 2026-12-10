@@ -434,7 +434,7 @@ A move takes the sandbox's evidence records with it. When a sandbox moves with i
 | `guest_attestation` | Each check of a confidential guest's attestation. |
 | `identity.token_issued` | Each cloud token the sandbox got, a confidential guest's release included. |
 | `secret_open` | Each time the host opened one of the sandbox's secrets. |
-| `failover_refused`, `node.decommission_notice` | A failover the cluster refused, and the notice that the sandbox will stop at a decommission. |
+| `failover_refused`, `node.decommission_notice`, `node.snapshot_format_conversion` | A failover the cluster refused, the notice that the sandbox will stop at a decommission, and a decommission that booted it again so it could move. |
 | `audit_handoff`, `audit_import` | The move itself, and what earlier moves carried. |
 
 The new worker keeps them in its own audit log, and its export ships them. They outlive the old worker without an audit export. Each keeps what it says: its kind, its time, its event id and the `node_id` of the worker that wrote it. Only its two chain hashes change.

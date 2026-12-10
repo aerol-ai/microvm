@@ -747,6 +747,9 @@ type Service struct {
 	// moves holds the sandboxes released for a decommission move (C9,
 	// decommission.go); OwnershipFenced folds them in.
 	moves moveFences
+	// conversions is the drain's snapshot format conversions on this node
+	// (snapshot_convert.go).
+	conversions formatConversions
 	// moveTargets names, per sandbox released for a snapshot move, the
 	// node that may pull its bundle; movesIn holds sandboxes imported here
 	// by one until the placement names this node (snapshot_move.go). A
@@ -4327,7 +4330,7 @@ func (s *Service) StartSandbox(ctx context.Context, id string) (*models.Sandbox,
 }
 
 // startCause says who starts a sandbox: a call (API, facade, wake, fleet
-// restore) or a restart on failure.
+// restore), a restart on failure, or a drain's snapshot format conversion.
 type startCause int
 
 const (
@@ -4335,7 +4338,16 @@ const (
 	// startForRestart keeps LastActiveAt: a restart is not activity, so a
 	// sandbox that keeps crashing still reaches its idle timer.
 	startForRestart
+	// startForFormatConversion is a drain's conversion of a snapshot no
+	// node can load (snapshot_convert.go): the node's work, not the
+	// tenant's. It skips the team quota check, keeps LastActiveAt and the
+	// row's last error, and keeps the saved stop state (conversion_restore).
+	startForFormatConversion
 )
+
+// tenantActivity reports whether the start is the tenant's own doing,
+// which moves LastActiveAt (the idle timer counts from it).
+func (c startCause) tenantActivity() bool { return c == startRequested }
 
 // startSandboxLocked is the start itself. The caller holds the lifecycle
 // boundary for id.
@@ -4402,9 +4414,13 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	}
 
 	// A team over its quota (an admin lowered it) does not bring stopped
-	// sandboxes back; a start adds nothing to usage otherwise (P2).
-	if err := s.checkTeamQuotaForStart(ctx, sandbox); err != nil {
-		return nil, err
+	// sandboxes back; a start adds nothing to usage otherwise (P2). A
+	// format conversion's start is not the team's: a drain boots the
+	// sandbox again so it can move, and puts it back as it was.
+	if cause != startForFormatConversion {
+		if err := s.checkTeamQuotaForStart(ctx, sandbox); err != nil {
+			return nil, err
+		}
 	}
 	// Re-Admit against the host budget before touching Docker. StopSandbox
 	// (and the die/stop/oom event handler) releases the reservation, so a
@@ -4553,12 +4569,16 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// how a failed start shows (start_failure.go), and a started one must
 	// not keep showing it. A restart on failure keeps it: there it is the
 	// record of the crash the restart answered, shown with the restarted
-	// reason and the crash's exit code.
-	if cause != startForRestart || !isRestartFailureReason(answered) {
+	// reason and the crash's exit code. A format conversion keeps it too:
+	// the sandbox ends as it began, and a stopped one is stopped again.
+	switch {
+	case cause == startForFormatConversion:
+	case cause == startForRestart && isRestartFailureReason(answered):
+	default:
 		sandbox.LastError = ""
 	}
 	sandbox.UpdatedAt = time.Now().UTC()
-	if cause != startForRestart {
+	if cause.tenantActivity() {
 		sandbox.LastActiveAt = time.Now().UTC()
 	}
 	// A failover.policy=recreate VM that did not reach its own group, on a
@@ -4626,11 +4646,18 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// call, and a policy change, new tags or a resize made since then are
 	// the row's now (store.RunState).
 	run := store.RunStateOf(sandbox)
-	if cause != startForRestart {
+	if cause.tenantActivity() {
 		run.LastActiveAt = &sandbox.LastActiveAt
 	}
 	if err := s.store.WriteRunState(ctx, id, run); err != nil {
 		return nil, err
+	}
+	// A call's start wins over a format conversion part way through: the
+	// conversion then neither stops it nor puts back an old reason
+	// (snapshot_convert.go). A write only when something is saved, which
+	// is during a drain's conversion only: every other start pays nothing.
+	if cause == startRequested && sandbox.ConversionRestore != nil {
+		s.dropConversionRestore(ctx, id)
 	}
 	// A start by a call answers a crash too: a restart still waiting for
 	// its backoff would only start it a second time.
@@ -4639,9 +4666,12 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		// stop cancels again.
 		_ = s.cancelPendingRestart(ctx, sandbox, "")
 	}
-	if cause == startForRestart {
+	switch cause {
+	case startForRestart:
 		recordSandboxStart(startKindRestarted)
-	} else {
+	case startForFormatConversion:
+		recordSandboxStart(startKindFormatConversion)
+	default:
 		recordSandboxStart(startKindRequested)
 	}
 	s.settleEgressAttach(id)

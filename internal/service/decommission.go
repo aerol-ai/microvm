@@ -450,6 +450,11 @@ func sameLifetime(sb *models.Sandbox, lifetime string) bool {
 // (moveFormatAnswer).
 func (s *Service) stopOne(ctx context.Context, id, lifetime string, purpose stopPurpose, token, targetFormat string) string {
 	fence := purpose != stopAtDeadline
+	// A conversion holds the sandbox's lock until it ends: answered now,
+	// not after it (snapshot_convert.go).
+	if purpose == releaseForSnapshot && s.conversions.runs(id) {
+		return cluster.MoveConverting
+	}
 	unlock, err := s.lifecycleLocks.lockCtx(ctx, id)
 	if err != nil {
 		return "error: " + err.Error()
@@ -482,6 +487,11 @@ func (s *Service) stopOne(ctx context.Context, id, lifetime string, purpose stop
 	// Also before the fence: a target that cannot load the sandbox's own
 	// snapshot would cost it a stop and a failed import for nothing.
 	if purpose == releaseForSnapshot {
+		// A conversion part way through ends first, where the sandbox
+		// began: the leader's next convert finishes it.
+		if s.conversionPartWay(sb) {
+			return cluster.MoveConverting
+		}
 		if answer := s.moveFormatAnswer(ctx, sb, targetFormat); answer != "" {
 			return answer
 		}

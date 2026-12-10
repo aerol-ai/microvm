@@ -203,7 +203,9 @@ func (s *Service) emitReservedUsageAt(ctx context.Context, sandboxes []*models.S
 		if !windowStart.Before(now) {
 			continue
 		}
-		samples = appendReservedSamples(samples, sb, windowStart, now)
+		// A stopped sandbox a drain boots for a moment to convert its
+		// snapshot's format is billed as stopped (snapshot_convert.go).
+		samples = appendReservedSamples(samples, billedAs(sb), windowStart, now)
 		s.advanceUsageCursor(sb.ID, now)
 	}
 	s.emitUsage(ctx, samples)

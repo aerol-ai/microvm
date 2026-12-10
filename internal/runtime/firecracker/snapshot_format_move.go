@@ -67,11 +67,54 @@ func (d *Driver) SandboxSnapshotFormat(ctx context.Context, sandboxID string) (f
 	if err != nil {
 		return firecracker.SnapshotFormatUnknown, false, fmt.Errorf("firecracker runtime: snapshot format of %s: %w", sandboxID, err)
 	}
+	if d.describeRefusedBefore(sandboxID, m) {
+		return firecracker.SnapshotFormatUnknown, false, nil
+	}
 	var refused *describeRefusedError
-	if err := d.fillSnapshotFormat(ctx, sandboxID, m); err != nil && !errors.As(err, &refused) {
-		return firecracker.SnapshotFormatUnknown, false, fmt.Errorf("firecracker runtime: snapshot format of %s: %w", sandboxID, err)
+	if err := d.fillSnapshotFormat(ctx, sandboxID, m); err != nil {
+		if !errors.As(err, &refused) {
+			return firecracker.SnapshotFormatUnknown, false, fmt.Errorf("firecracker runtime: snapshot format of %s: %w", sandboxID, err)
+		}
+		d.rememberDescribeRefused(sandboxID, m)
 	}
 	return m.SnapshotFormat, false, nil
+}
+
+// refusedDescribe is a stop the binary could not describe: the manifest's
+// checksum of its state file, and the probe of the binary that refused it.
+type refusedDescribe struct {
+	checksum string
+	probe    *firecrackerProbe
+}
+
+// describeRefusedBefore reports whether this binary already refused m, the
+// manifest of sandboxID's stop: the same state file (its checksum) and the
+// same binary file (the probe it latched, still current). A drain asks for
+// such a sandbox's format on each pass until it is booted again in the
+// node's format (D10); the answer cannot change while neither does. One
+// stat of the binary, no exec. An entry for another stop or another binary
+// is dropped, and the caller describes again.
+func (d *Driver) describeRefusedBefore(sandboxID string, m *sandboxSnapshotManifest) bool {
+	v, ok := d.refusedDescribes.Load(sandboxID)
+	if !ok {
+		return false
+	}
+	r := v.(refusedDescribe)
+	if p := d.currentProbe(); p != nil && p == r.probe && r.checksum == m.SnapshotChecksum && m.SnapshotFormat == firecracker.SnapshotFormatUnknown {
+		return true
+	}
+	d.refusedDescribes.CompareAndDelete(sandboxID, v)
+	return false
+}
+
+// rememberDescribeRefused keeps that the binary refused m, sandboxID's
+// stop, while the binary that refused it is the latched one. Without a
+// current probe there is nothing to tell a later binary apart by, so
+// nothing is kept.
+func (d *Driver) rememberDescribeRefused(sandboxID string, m *sandboxSnapshotManifest) {
+	if p := d.currentProbe(); p != nil && m.SnapshotChecksum != "" {
+		d.refusedDescribes.Store(sandboxID, refusedDescribe{checksum: m.SnapshotChecksum, probe: p})
+	}
 }
 
 // fillSnapshotFormat gives m, a KVM stop's manifest with no format, the

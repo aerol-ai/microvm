@@ -216,6 +216,11 @@ type Driver struct {
 	probeReady   atomic.Bool
 	probe        atomic.Pointer[firecrackerProbe]
 	probeTriedAt atomic.Int64
+	// refusedDescribes holds, per stopped sandbox, the stop this binary
+	// could not describe (sandbox id → refusedDescribe), so a drain that
+	// asks again each pass does not run the binary again for the same
+	// answer (SandboxSnapshotFormat).
+	refusedDescribes sync.Map
 
 	verifyMu          sync.Mutex
 	verifiedSnapshots map[snapshotVerifyKey]*snapshotVerifyEntry
@@ -2134,6 +2139,7 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 	// Before Shutdown, so a slow Shutdown can't leave the sampler reading
 	// a dying pid for one extra tick.
 	handle, hasHandle := d.unregister(sandboxID)
+	d.refusedDescribes.Delete(sandboxID)
 
 	var firstErr error
 	rememberErr := func(err error) {

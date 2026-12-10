@@ -486,3 +486,96 @@ func TestMovedSnapshotKeepsItsFormat(t *testing.T) {
 		t.Fatalf("the moved stop's format = %q running=%v %v", got, running, err)
 	}
 }
+
+// A stop this binary could not describe is not described again for the
+// same stop: a drain asks for the sandbox's format on each pass until it
+// is booted again in the node's format (plans/firecracker-v1.18-kvm.md
+// D10), and the answer cannot change while neither the stop nor the binary
+// does. Another stop, a new binary (probed again), or a binary changed
+// with no probe since describes again; Destroy forgets it.
+func TestSandboxSnapshotFormatKeepsARefusedDescribe(t *testing.T) {
+	ctx := context.Background()
+	refuse := "echo 'cannot read' >&2; exit 1"
+	fc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", refuse)
+	f, _ := stoppedSandbox(t, fc)
+	rewriteManifest(t, f.driver, "sb-fmt", func(m *sandboxSnapshotManifest) { m.SnapshotFormat = "" })
+	describes := func() int {
+		n := 0
+		for _, r := range fc.runs(t) {
+			if r == "--describe-snapshot" {
+				n++
+			}
+		}
+		return n
+	}
+	ask := func(want firecracker.SnapshotFormat) {
+		t.Helper()
+		got, running, err := f.driver.SandboxSnapshotFormat(ctx, "sb-fmt")
+		if err != nil || running || got != want {
+			t.Fatalf("format = %q running=%v %v, want %q", got, running, err, want)
+		}
+	}
+	for range 3 {
+		ask(firecracker.SnapshotFormatUnknown)
+	}
+	if n := describes(); n != 1 {
+		t.Fatalf("described %d times, want once", n)
+	}
+
+	// Another stop: its checksum differs.
+	rewriteManifest(t, f.driver, "sb-fmt", func(m *sandboxSnapshotManifest) { m.SnapshotChecksum = "sha256:" + strings.Repeat("0", 64) })
+	ask(firecracker.SnapshotFormatUnknown)
+	if n := describes(); n != 1 {
+		t.Fatalf("a stop whose checksum does not match was described: %d", n)
+	}
+	rewriteManifest(t, f.driver, "sb-fmt", func(m *sandboxSnapshotManifest) { m.SnapshotChecksum = "" })
+	ask(firecracker.SnapshotFormatUnknown)
+
+	// A binary changed with no probe since: no current probe, so the
+	// answer is neither trusted nor kept.
+	fc2 := newFakeFirecracker(t, "v1.15.1", "v9.0.0", refuse)
+	g, _ := stoppedSandbox(t, fc2)
+	rewriteManifest(t, g.driver, "sb-fmt", func(m *sandboxSnapshotManifest) { m.SnapshotFormat = "" })
+	fc2.write(t, "v1.15.1", "v9.0.0", refuse+" ")
+	for range 2 {
+		if got, _, err := g.driver.SandboxSnapshotFormat(ctx, "sb-fmt"); err != nil || got != firecracker.SnapshotFormatUnknown {
+			t.Fatalf("format = %q %v", got, err)
+		}
+	}
+	n := 0
+	for _, r := range fc2.runs(t) {
+		if r == "--describe-snapshot" {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("with no current probe described %d times, want each time", n)
+	}
+	if _, ok := g.driver.refusedDescribes.Load("sb-fmt"); ok {
+		t.Fatal("a refusal was kept with no current probe")
+	}
+
+	// A new binary that reads it, probed: described again, and its format
+	// is the answer from then on.
+	h, _ := stoppedSandbox(t, newFakeFirecracker(t, "v1.15.1", "v9.0.0", refuse))
+	hfc := newFakeFirecracker(t, "v1.15.1", "v9.0.0", refuse)
+	h.driver.cfg.FirecrackerBinary = hfc.bin
+	h.driver.ProbeFirecracker(ctx)
+	rewriteManifest(t, h.driver, "sb-fmt", func(m *sandboxSnapshotManifest) { m.SnapshotFormat = "" })
+	if got, _, _ := h.driver.SandboxSnapshotFormat(ctx, "sb-fmt"); got != firecracker.SnapshotFormatUnknown {
+		t.Fatalf("format = %q", got)
+	}
+	swapBinary(t, h.driver, hfc, "v9.0.0")
+	if got, _, err := h.driver.SandboxSnapshotFormat(ctx, "sb-fmt"); err != nil || got != "v9.0.0" {
+		t.Fatalf("after a new binary, format = %q %v, want v9.0.0", got, err)
+	}
+
+	// Destroy forgets it.
+	f.driver.refusedDescribes.Store("sb-gone", refusedDescribe{checksum: "x", probe: f.driver.latchedProbe()})
+	if err := f.driver.Destroy(ctx, &models.Sandbox{ID: "sb-gone"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.driver.refusedDescribes.Load("sb-gone"); ok {
+		t.Fatal("Destroy kept the refusal")
+	}
+}

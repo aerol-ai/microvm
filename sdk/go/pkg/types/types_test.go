@@ -15,7 +15,7 @@ func TestStatusReasonsDecode(t *testing.T) {
 	t.Parallel()
 	sdk := []string{
 		StatusReasonUserStop, StatusReasonIdle, StatusReasonMaxAge, StatusReasonOutOfMemory,
-		StatusReasonDiskLimit, StatusReasonCrashed, StatusReasonProgramExited, StatusReasonReconcile,
+		StatusReasonDiskLimit, StatusReasonCrashed, StatusReasonProgramExited, StatusReasonReconcile, StatusReasonFormatConversion,
 		StatusReasonFailover, StatusReasonRestarted,
 	}
 	seen := map[string]bool{}

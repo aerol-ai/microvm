@@ -319,6 +319,9 @@ func TestSnapshotMoveThatNeedsConversion(t *testing.T) {
 		{"v9.0.0", "not moved: its snapshot is in format v9.0.0, which no worker that can take it now loads"},
 		{MoveSnapshotFormatUnknown, "not moved: its snapshot's format is unknown"},
 	} {
+		// What the leader learned of the first format would spare the
+		// second pass its release (snapshot_convert.go).
+		forgetDecommission(c, c.nodeID)
 		source.mu.Lock()
 		source.calls, source.ownFormats = nil, map[string]string{"sb-vm": tc.own}
 		source.mu.Unlock()

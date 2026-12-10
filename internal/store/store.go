@@ -2833,7 +2833,7 @@ func (s *Store) Get(ctx context.Context, id string) (*models.Sandbox, error) {
 			run_generation,
 			rollback_pending,
 			warm,
-			confidential_json
+			confidential_json, conversion_restore
 		FROM sandboxes
 		WHERE id = ?
 	`, id)
@@ -2923,7 +2923,7 @@ func (s *Store) List(ctx context.Context) ([]*models.Sandbox, error) {
 			run_generation,
 			rollback_pending,
 			warm,
-			confidential_json
+			confidential_json, conversion_restore
 		FROM sandboxes
 		ORDER BY created_at DESC
 	`)
@@ -3002,7 +3002,7 @@ func (s *Store) ListByOwner(ctx context.Context, ownerRef string) ([]*models.San
 			run_generation,
 			rollback_pending,
 			warm,
-			confidential_json
+			confidential_json, conversion_restore
 		FROM sandboxes
 		WHERE owner_ref = ?
 		ORDER BY created_at DESC
@@ -3068,7 +3068,7 @@ func (s *Store) ListByRuntime(ctx context.Context, runtime string) ([]*models.Sa
 			run_generation,
 			rollback_pending,
 			warm,
-			confidential_json
+			confidential_json, conversion_restore
 		FROM sandboxes
 		WHERE runtime = ?
 		ORDER BY created_at DESC
@@ -3712,6 +3712,60 @@ func (s *Store) SetWakeArmed(ctx context.Context, id string, armed bool) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// SetConversionRestore writes the conversion_restore column: r as JSON, or
+// NULL for nil (models.Sandbox.ConversionRestore). A snapshot format
+// conversion saves a stopped sandbox's reason and wake setting before it
+// starts it; a user's start or stop clears them. The caller holds the
+// sandbox's lifecycle boundary: only writes under it touch the column.
+// Returns ErrNotFound if no row matches id.
+func (s *Store) SetConversionRestore(ctx context.Context, id string, r *models.ConversionRestore) error {
+	var value any
+	if r != nil {
+		raw, err := json.Marshal(r)
+		if err != nil {
+			return fmt.Errorf("encode conversion restore: %w", err)
+		}
+		value = string(raw)
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE sandboxes
+		SET conversion_restore = ?,
+		    updated_at = ?
+		WHERE id = ?
+	`, value, time.Now().UTC(), id)
+	if err != nil {
+		return fmt.Errorf("set conversion_restore: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err == nil && affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// FinishConversionRestore is a conversion's last write: a stopped row with
+// conversion_restore set gets back r's reason and exit code, and the
+// column is cleared, in one statement, so no crash leaves the reason put
+// back with the column still set, or the other way round. The wake setting
+// is not written here: the stop already armed it or not, with its routes
+// (stopSandboxLocked's wake rule). set reports whether the row was written
+// (false for a row that is not stopped, has nothing saved, or is gone).
+func (s *Store) FinishConversionRestore(ctx context.Context, id string, r models.ConversionRestore) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE sandboxes
+		SET status_reason = ?, exit_code = ?, conversion_restore = NULL, updated_at = ?
+		WHERE id = ? AND status = ? AND conversion_restore IS NOT NULL
+	`, r.Reason, nullableInt(r.ExitCode), time.Now().UTC(), id, string(models.SandboxStatusStopped))
+	if err != nil {
+		return false, fmt.Errorf("finish conversion restore: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("finish conversion restore: %w", err)
+	}
+	return affected == 1, nil
 }
 
 // RevokeSandboxTokens moves the sandbox's tokens_not_before forward to
@@ -6212,6 +6266,7 @@ func (s *Store) scanSandbox(scanner interface {
 	var programExitedAt sql.NullTime
 	var rollbackPending int
 	var confidentialJSON string
+	var conversionRestore sql.NullString
 
 	err := scanner.Scan(
 		&sandbox.ID,
@@ -6283,6 +6338,7 @@ func (s *Store) scanSandbox(scanner interface {
 		&rollbackPending,
 		&sandbox.Warm,
 		&confidentialJSON,
+		&conversionRestore,
 	)
 	if err != nil {
 		return nil, err
@@ -6293,6 +6349,13 @@ func (s *Store) scanSandbox(scanner interface {
 			return nil, fmt.Errorf("decode sandbox confidential: %w", err)
 		}
 		sandbox.Confidential = &c
+	}
+	if conversionRestore.Valid && conversionRestore.String != "" {
+		var r models.ConversionRestore
+		if err := json.Unmarshal([]byte(conversionRestore.String), &r); err != nil {
+			return nil, fmt.Errorf("decode sandbox conversion restore: %w", err)
+		}
+		sandbox.ConversionRestore = &r
 	}
 	// Backend has no column: it follows from the runtime (the feature
 	// table), so every row reads it, an older one included.
