@@ -222,7 +222,7 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 		// Fixed words, as WrapSnapshot answers the same lookup: the error
 		// can name a server's internal URL.
 		w.Header().Set("Retry-After", strconv.Itoa(cluster.CapacityRetryAfterSeconds))
-		clusterroute.WriteLookupFailed(w, writeMsg, opts.Logger, "snapshot home lookup", req.Image, err)
+		clusterroute.WriteLookupFailed(w, writeMsg, opts.Logger, clusterroute.SnapshotHomeLookup, req.Image, err)
 		return Decision{}, false
 	}
 	if snapshotHome == "" {

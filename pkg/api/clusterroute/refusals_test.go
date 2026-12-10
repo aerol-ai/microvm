@@ -78,7 +78,7 @@ func TestRefusalLogsAreSpacedOut(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	for range 5 {
 		rr := httptest.NewRecorder()
-		WriteLookupFailed(rr, writeErr, logger, "snapshot home lookup", "snap-a", errors.New("dial tcp 10.0.3.17:7443: connection refused"))
+		WriteLookupFailed(rr, writeErr, logger, SnapshotHomeLookup, "snap-a", errors.New("dial tcp 10.0.3.17:7443: connection refused"))
 		if rr.Code != http.StatusServiceUnavailable || strings.TrimSpace(rr.Body.String()) != "cluster: snapshot home lookup failed; retry shortly" {
 			t.Fatalf("answer = %d %q", rr.Code, rr.Body.String())
 		}
@@ -102,5 +102,54 @@ func TestRefusalLogsAreSpacedOut(t *testing.T) {
 	WriteOwnerAddressUnknown(rr, writeErr, nil, "sb-1", "worker-7f3")
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("answer with no logger = %d", rr.Code)
+	}
+}
+
+// Each kind of line has its own limiter: a burst of failed owner lookups
+// does not hide a snapshot-home lookup that failed for another reason, a
+// burst of "unavailable" snapshot lines does not hide a "left" one, and a
+// burst about one owner node does not hide another: the line after the gap
+// names it.
+func TestRefusalLogKindsDoNotHideEachOther(t *testing.T) {
+	resetRefusalLogs(t)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	for range 20 {
+		WriteLookupFailed(httptest.NewRecorder(), writeErr, logger, OwnerLookup, "sb-1", errors.New("owner lookup: leader gone"))
+		WriteLookupFailed(httptest.NewRecorder(), writeErr, logger, SandboxNameLookup, "my-box", errors.New("name lookup: leader gone"))
+	}
+	WriteLookupFailed(httptest.NewRecorder(), writeErr, logger, SnapshotHomeLookup, "snap-a", errors.New("snapshot index: disk full"))
+	for _, want := range []string{`lookup="owner lookup"`, `lookup="sandbox name lookup"`, `lookup="snapshot home lookup"`, "snapshot index: disk full"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("log %q lacks %q", logs.String(), want)
+		}
+	}
+
+	// Snapshot lines, through the real wrap: a node that is down, then one
+	// that left. Both lines name the snapshot.
+	logs.Reset()
+	down := &snapStub{Noop: cluster.NewNoop("self", "", ""), home: "node-b", found: true, members: []cluster.Member{{NodeID: "node-b", Alive: false}}}
+	left := &snapStub{Noop: cluster.NewNoop("self", "", ""), home: "node-gone", found: true}
+	name := func(r *http.Request) string { return r.PathValue("id") }
+	for _, c := range []*snapStub{down, down, down, left} {
+		h, _ := local()
+		WrapSnapshot(svcWith(t, c), name, writeErr, h, logger).ServeHTTP(httptest.NewRecorder(), snapReq(false))
+	}
+	if strings.Count(logs.String(), "is unavailable") != 1 || !strings.Contains(logs.String(), "left the cluster") ||
+		strings.Count(logs.String(), "snapshot=snap-a") != 2 {
+		t.Fatalf("snapshot lines = %q, want one 'unavailable', one 'left', both naming snap-a", logs.String())
+	}
+
+	// One kind, many nodes: 50 calls for worker-a hold back worker-b; the
+	// line after the gap names both.
+	logs.Reset()
+	for range 50 {
+		WriteOwnerAddressUnknown(httptest.NewRecorder(), writeErr, logger, "sb-a", "worker-a")
+	}
+	WriteOwnerAddressUnknown(httptest.NewRecorder(), writeErr, logger, "sb-b", "worker-b")
+	ResetLogLimits() // the gap has passed
+	WriteOwnerAddressUnknown(httptest.NewRecorder(), writeErr, logger, "sb-c", "worker-c")
+	if !strings.Contains(logs.String(), "node=worker-c suppressed=50 held_back=worker-a,worker-b") {
+		t.Fatalf("log %q, want the line after the gap to name worker-a and worker-b", logs.String())
 	}
 }

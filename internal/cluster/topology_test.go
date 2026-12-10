@@ -275,3 +275,30 @@ func TestLargeClusterTopologyCountsMixedNodesWithoutNamingThem(t *testing.T) {
 		}
 	}
 }
+
+// During an upgrade an older server still sends the mixed-node refusal with
+// the node ids. An agent rebuilds that refusal from the text and passes it
+// on to the tenant, so it turns the list into this build's count: the
+// tenant sees the same words a new server sends, and the sentinel holds.
+func TestInvalidTopologyFromAnOlderServerDropsTheNodes(t *testing.T) {
+	old := ErrInvalidTopology.Error() + ": clusters with more than 10 live nodes cannot include mixed or hybrid-role nodes (live=11 nodes=node-10,edge-hybrid.7_a); use dedicated server, worker, and ingress roles"
+	got := invalidTopologyFromMessage(old)
+	want := (&mixedTopologyError{live: 11, nodes: []string{"x", "y"}}).Error()
+	if !errors.Is(got, ErrInvalidTopology) || got.Error() != want {
+		t.Fatalf("rebuilt = %v, want %q", got, want)
+	}
+	for _, id := range []string{"node-10", "edge-hybrid.7_a"} {
+		if strings.Contains(got.Error(), id) {
+			t.Fatalf("rebuilt refusal %q names %s", got, id)
+		}
+	}
+	// A new server's text, and the other topology refusals, pass as they are.
+	for _, msg := range []string{
+		want,
+		ErrInvalidTopology.Error() + ": clusters with more than 10 live nodes require dedicated server, worker, and ingress tiers (live=11 missing=ingress)",
+	} {
+		if got := invalidTopologyFromMessage(msg); got == nil || got.Error() != msg {
+			t.Fatalf("rebuilt %q as %v, want it unchanged", msg, got)
+		}
+	}
+}

@@ -572,7 +572,7 @@ func (h *handlers) clusterListByName(w http.ResponseWriter, r *http.Request, c c
 		return
 	case err != nil:
 		// Fixed words: the error can name a server's internal URL.
-		clusterroute.WriteLookupFailed(w, apihttp.WriteError, h.deps.Logger, "sandbox name lookup", name, err)
+		clusterroute.WriteLookupFailed(w, apihttp.WriteError, h.deps.Logger, clusterroute.SandboxNameLookup, name, err)
 		return
 	}
 	if owner.IsSelf {

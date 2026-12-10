@@ -22,19 +22,20 @@ var missingOwnersLog apihttp.LogLimiter
 // may be partial (HeaderPartial), because tenants never see node names, so
 // the log is where an operator finds the owners. Owners that were asked and
 // failed are logged by the merge (Options.Warn). At most one line per
-// apihttp.LogLimitEvery; a line after a gap counts the ones held back. A
-// nil warn or an empty list logs nothing.
+// apihttp.LogLimitEvery; a line after a gap counts the ones held back and
+// names up to apihttp.MaxHeldKeys of the owners they named. A nil warn or
+// an empty list logs nothing.
 func WarnMissingOwners(warn func(msg, peer string, err error), missing []string) {
 	if warn == nil || len(missing) == 0 {
 		return
 	}
-	ok, held := missingOwnersLog.Allow()
+	ok, n, held := missingOwnersLog.Allow(missing...)
 	if !ok {
 		return
 	}
 	err := ErrOwnersNotAsked
-	if held > 0 {
-		err = fmt.Errorf("%w (%d similar lines held back)", ErrOwnersNotAsked, held)
+	if n > 0 {
+		err = fmt.Errorf("%w (%d similar lines held back, naming %s)", ErrOwnersNotAsked, n, strings.Join(held, ","))
 	}
 	warn("cluster list: owners this page needs could not be asked", strings.Join(missing, ","), err)
 }

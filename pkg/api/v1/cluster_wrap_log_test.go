@@ -53,3 +53,29 @@ func TestClusterWrapsLogWhatTheAnswerHides(t *testing.T) {
 		}
 	}
 }
+
+// The v1 snapshot wrap hands this package's logger to clusterroute too: a
+// snapshot whose node is down answers with no node, and the log names the
+// node and the snapshot.
+func TestSnapshotWrapLogsWhatTheAnswerHides(t *testing.T) {
+	clusterroute.ResetLogLimits()
+	t.Cleanup(clusterroute.ResetLogLimits)
+	h, _ := newClusterCreateHarness(t, &apiRecordingRuntime{}, cluster.NewNoop("self", "", ""))
+	var logs bytes.Buffer
+	h.deps.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	h.deps.Service.AttachCluster(&v1SnapRouteStub{
+		Noop:    cluster.NewNoop("self", "", ""),
+		home:    "worker-7f3",
+		members: []cluster.Member{{NodeID: "worker-7f3", Alive: false}},
+	})
+	req := httptest.NewRequest(http.MethodGet, "/v1/snapshots/snap-a", nil)
+	req.SetPathValue("id", "snap-a")
+	rr := httptest.NewRecorder()
+	h.snapshotForwardWrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("local handler ran") })).ServeHTTP(rr, req)
+	if rr.Code != http.StatusServiceUnavailable || strings.Contains(rr.Body.String(), "worker-7f3") {
+		t.Fatalf("answer %d %s, want 503 without the node", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(logs.String(), "snapshot=snap-a node=worker-7f3") {
+		t.Fatalf("log %q lacks the snapshot and the node", logs.String())
+	}
+}

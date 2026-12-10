@@ -2,7 +2,8 @@ package apihttp
 
 import (
 	"log/slog"
-	"sync/atomic"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -12,44 +13,92 @@ import (
 // one line per gap, not one per request.
 const LogLimitEvery = 15 * time.Second
 
-// LogLimiter lets one log line through per LogLimitEvery, and counts the
-// lines it held back: the next line that goes out reports them as
-// "suppressed". Use one per kind of line, so one kind never holds back
+// MaxHeldKeys bounds how many held-back keys the next line names. The count
+// of held-back lines covers all of them.
+const MaxHeldKeys = 10
+
+// LogLimiter lets one log line through per LogLimitEvery, and remembers the
+// lines it held back: the next line that goes out reports how many there
+// were ("suppressed") and names up to MaxHeldKeys of their keys
+// ("held_back"), so a burst about one node does not hide that another node
+// failed too. Use one per kind of line, so one kind never holds back
 // another. The zero value is ready to use.
 //
 // It is for lines that carry what an answer leaves out. Tenants never see
 // node names, so a refusal that would name a node, an internal address or a
 // cluster error answers in fixed words and logs the detail. A caller can
 // repeat such a call as fast as it likes, so the line is spaced out.
+//
+// The gap is measured on the monotonic clock (time.Now keeps that reading),
+// so a step of the wall clock does not move it. A reading earlier than the
+// last line's (a clock without a monotonic reading, stepped back) lets the
+// line through rather than holding every line until the clock catches up.
+// The mutex is only taken on refusal paths, never on a call that succeeds.
 type LogLimiter struct {
-	last       atomic.Int64 // unix nanoseconds of the last line let through
-	suppressed atomic.Int64
+	mu         sync.Mutex
+	last       time.Time // when the last line went out; zero before the first
+	suppressed int64
+	held       []string
+	now        func() time.Time // tests only; nil means time.Now
 }
 
-// Allow reports whether a line may go out now and, when it may, how many
-// lines were held back since the last one.
-func (l *LogLimiter) Allow() (ok bool, suppressed int64) {
-	now := time.Now().UnixNano()
-	prev := l.last.Load()
-	if (prev != 0 && now-prev < int64(LogLimitEvery)) || !l.last.CompareAndSwap(prev, now) {
-		l.suppressed.Add(1)
-		return false, 0
+// Allow reports whether a line about keys may go out now. When it may, it
+// returns how many lines were held back since the last one, and the
+// distinct keys of those lines in the order they were first held (at most
+// MaxHeldKeys). When it may not, it counts the line and keeps its keys.
+// Empty keys are ignored.
+func (l *LogLimiter) Allow(keys ...string) (ok bool, suppressed int64, held []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	if l.now != nil {
+		now = l.now()
 	}
-	return true, l.suppressed.Swap(0)
+	if !l.last.IsZero() {
+		if gap := now.Sub(l.last); gap >= 0 && gap < LogLimitEvery {
+			l.suppressed++
+			for _, k := range keys {
+				l.hold(k)
+			}
+			return false, 0, nil
+		}
+	}
+	l.last = now
+	suppressed, held = l.suppressed, l.held
+	l.suppressed, l.held = 0, nil
+	return true, suppressed, held
 }
 
-// Warn logs msg and args at Warn when Allow lets the line through. A nil
-// logger logs nothing and counts nothing.
-func (l *LogLimiter) Warn(logger *slog.Logger, msg string, args ...any) {
+// hold keeps k for the next line, once, while there is room. l.mu is held.
+func (l *LogLimiter) hold(k string) {
+	if k == "" || len(l.held) >= MaxHeldKeys {
+		return
+	}
+	for _, h := range l.held {
+		if h == k {
+			return
+		}
+	}
+	l.held = append(l.held, k)
+}
+
+// Warn logs msg and args at Warn when Allow lets a line about key through
+// (key is what the line is about: a node, a sandbox, a snapshot). The line
+// adds "suppressed" and "held_back" when lines were held back. A nil logger
+// logs nothing and counts nothing.
+func (l *LogLimiter) Warn(logger *slog.Logger, key, msg string, args ...any) {
 	if logger == nil {
 		return
 	}
-	ok, held := l.Allow()
+	ok, n, held := l.Allow(key)
 	if !ok {
 		return
 	}
-	if held > 0 {
-		args = append(args, "suppressed", held)
+	if n > 0 {
+		args = append(args, "suppressed", n)
+	}
+	if len(held) > 0 {
+		args = append(args, "held_back", strings.Join(held, ","))
 	}
 	logger.Warn(msg, args...)
 }
@@ -57,4 +106,8 @@ func (l *LogLimiter) Warn(logger *slog.Logger, msg string, args ...any) {
 // Reset ends the current gap: the next line goes out at once, and reports
 // the lines held back so far. Tests use it, so one test's line does not
 // hold back the next test's.
-func (l *LogLimiter) Reset() { l.last.Store(0) }
+func (l *LogLimiter) Reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.last = time.Time{}
+}

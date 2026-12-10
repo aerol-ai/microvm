@@ -177,11 +177,11 @@ func TestForwardToNodeCases(t *testing.T) {
 		{"down", http.StatusServiceUnavailable, true},
 		{"departed", http.StatusServiceUnavailable, false},
 	} {
-		// The log lines are spaced out (snapshotNodeLog): end the gap so
-		// each case's line goes out.
-		snapshotNodeLog.Reset()
+		// The log lines are spaced out (one limiter per line): end the gap
+		// so each case's line goes out.
+		resetSnapshotLogs()
 		rr := httptest.NewRecorder()
-		env.h.forwardToNode(rr, httptest.NewRequest(http.MethodGet, "/", nil), tc.node, local)
+		env.h.forwardToNode(rr, httptest.NewRequest(http.MethodGet, "/", nil), "snap-x", tc.node, local)
 		if rr.Code != tc.want || (rr.Header().Get("x-should-retry") == "false") == tc.retryable {
 			t.Errorf("%s: status %d retry header %q", tc.node, rr.Code, rr.Header().Get("x-should-retry"))
 		}
@@ -191,8 +191,8 @@ func TestForwardToNodeCases(t *testing.T) {
 		if strings.Contains(rr.Body.String(), tc.node) {
 			t.Errorf("%s: answer %q names the node", tc.node, rr.Body.String())
 		}
-		if !strings.Contains(logs.String(), "node="+tc.node) {
-			t.Errorf("%s: log %q lacks the node", tc.node, logs.String())
+		if !strings.Contains(logs.String(), "snapshot=snap-x node="+tc.node) {
+			t.Errorf("%s: log %q lacks the snapshot and the node", tc.node, logs.String())
 		}
 	}
 }
@@ -254,16 +254,70 @@ func TestForwardToNodeLogIsSpacedOut(t *testing.T) {
 	var logs bytes.Buffer
 	env.h.deps.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 	env.svc.AttachCluster(&downCluster{nodeCluster: newNodeCluster("self")})
-	snapshotNodeLog.Reset()
-	t.Cleanup(snapshotNodeLog.Reset)
+	resetSnapshotLogs()
+	t.Cleanup(resetSnapshotLogs)
 	for range 4 {
 		rr := httptest.NewRecorder()
-		env.h.forwardToNode(rr, httptest.NewRequest(http.MethodGet, "/", nil), "departed", func(http.ResponseWriter, *http.Request) {})
+		env.h.forwardToNode(rr, httptest.NewRequest(http.MethodGet, "/", nil), "snap-x", "departed", func(http.ResponseWriter, *http.Request) {})
 		if rr.Code != http.StatusServiceUnavailable {
 			t.Fatalf("status = %d, want 503", rr.Code)
 		}
 	}
 	if n := strings.Count(logs.String(), "node=departed"); n != 1 {
 		t.Fatalf("log lines = %d, want 1: %q", n, logs.String())
+	}
+}
+
+// resetSnapshotLogs ends the gap of both forwardToNode log lines.
+func resetSnapshotLogs() {
+	snapshotUnavailableLog.Reset()
+	snapshotLeftLog.Reset()
+}
+
+// The two snapshot lines have a limiter each: a burst about a node that is
+// down does not hide that another snapshot's node left the cluster.
+func TestForwardToNodeLinesDoNotHideEachOther(t *testing.T) {
+	env := newTestEnv(t)
+	var logs bytes.Buffer
+	env.h.deps.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	c := newNodeCluster("self")
+	c.peers["down"] = http.NotFoundHandler()
+	env.svc.AttachCluster(&downCluster{nodeCluster: c})
+	resetSnapshotLogs()
+	t.Cleanup(resetSnapshotLogs)
+	for range 10 {
+		env.h.forwardToNode(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil), "snap-down", "down", func(http.ResponseWriter, *http.Request) {})
+	}
+	env.h.forwardToNode(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil), "snap-gone", "departed", func(http.ResponseWriter, *http.Request) {})
+	if strings.Count(logs.String(), "is unavailable") != 1 || !strings.Contains(logs.String(), "left the cluster\" snapshot=snap-gone node=departed") {
+		t.Fatalf("log = %q, want one 'unavailable' line and the 'left' line for snap-gone", logs.String())
+	}
+}
+
+// Both routes that send a call to a snapshot's node (a snapshot read and a
+// create from a snapshot) hand forwardToNode the snapshot id, so the log
+// line says which snapshot was asked for.
+func TestSnapshotRoutesLogTheSnapshot(t *testing.T) {
+	env := newTestEnv(t)
+	var logs bytes.Buffer
+	env.h.deps.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	env.svc.AttachCluster(&downCluster{nodeCluster: newNodeCluster("self")})
+	encoded, ok := models.EncodeNodeAffinity("departed")
+	if !ok {
+		t.Fatal("departed does not encode")
+	}
+	id := nativeSnapshotPrefix + encoded + "." + "c25hcA"
+	t.Cleanup(resetSnapshotLogs)
+
+	resetSnapshotLogs()
+	expectStatus(t, env.do(t, http.MethodGet, "/disk_snapshots/"+id+"/status", nil, nil), http.StatusServiceUnavailable)
+	if !strings.Contains(logs.String(), "snapshot="+id+" node=departed") {
+		t.Fatalf("snapshot read log = %q, want snapshot=%s", logs.String(), id)
+	}
+	resetSnapshotLogs()
+	logs.Reset()
+	expectStatus(t, env.do(t, http.MethodPost, "", map[string]any{"snapshot_id": id}, nil), http.StatusServiceUnavailable)
+	if !strings.Contains(logs.String(), "snapshot="+id+" node=departed") {
+		t.Fatalf("create log = %q, want snapshot=%s", logs.String(), id)
 	}
 }

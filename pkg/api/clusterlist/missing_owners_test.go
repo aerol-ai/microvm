@@ -48,8 +48,8 @@ func TestWarnMissingOwnersLogsOncePerGap(t *testing.T) {
 	}
 	ResetLogLimits() // the gap has passed
 	WarnMissingOwners(log.warn, []string{"w-dead"})
-	if len(log.lines) != 2 || !strings.Contains(log.lines[1], "2 similar lines held back") {
-		t.Fatalf("line after the gap = %q, want the held-back count", log.lines)
+	if len(log.lines) != 2 || !strings.Contains(log.lines[1], "2 similar lines held back, naming w-dead,w-nourl") {
+		t.Fatalf("line after the gap = %q, want the held-back count and owners", log.lines)
 	}
 }
 

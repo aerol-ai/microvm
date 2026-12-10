@@ -236,7 +236,7 @@ func Wrap(svc *service.Service, opts Options, local http.Handler) http.Handler {
 			// A transient lookup failure: retryable, so 503 (v1 used to
 			// return 500 here). Fixed words: the error can name a server's
 			// internal URL.
-			WriteLookupFailed(w, write, opts.Logger, "owner lookup", id, err)
+			WriteLookupFailed(w, write, opts.Logger, OwnerLookup, id, err)
 			return
 		}
 		if owner.IsSelf {

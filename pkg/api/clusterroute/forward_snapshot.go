@@ -50,7 +50,7 @@ func WrapSnapshot(svc *service.Service, name func(*http.Request) string, write E
 		if err != nil {
 			// The error can name a server's internal address: the log
 			// gets it, the answer fixed words.
-			WriteLookupFailed(w, write, logger, "snapshot home lookup", snapshotName, err)
+			WriteLookupFailed(w, write, logger, SnapshotHomeLookup, snapshotName, err)
 			return
 		}
 		if !ok && !cluster.CaughtUp(c) {
@@ -76,7 +76,7 @@ func WrapSnapshot(svc *service.Service, name func(*http.Request) string, write E
 			}
 			if !m.Alive || (m.APIURL == "" && m.InternalURL == "") {
 				service.RecordRouteMiss()
-				snapshotNodeLog.Warn(logger, "cluster: the node holding a snapshot is unavailable", "node", node)
+				snapshotUnavailableLog.Warn(logger, node, "cluster: the node holding a snapshot is unavailable", "snapshot", snapshotName, "node", node)
 				write(w, http.StatusServiceUnavailable, "cluster: the node holding this snapshot is unavailable")
 				return
 			}
@@ -85,7 +85,7 @@ func WrapSnapshot(svc *service.Service, name func(*http.Request) string, write E
 		}
 		// The holding node left the cluster between the index read and the
 		// member lookup: its snapshot went with it, so retrying changes nothing.
-		snapshotNodeLog.Warn(logger, "cluster: the node holding a snapshot left the cluster", "node", node)
+		snapshotLeftLog.Warn(logger, node, "cluster: the node holding a snapshot left the cluster", "snapshot", snapshotName, "node", node)
 		w.Header().Set("x-should-retry", "false")
 		write(w, http.StatusServiceUnavailable, "cluster: the node holding this snapshot has left the cluster")
 	})

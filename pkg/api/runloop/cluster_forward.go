@@ -9,9 +9,14 @@ import (
 	"github.com/aerol-ai/microvm/pkg/api/clusterroute"
 )
 
-// snapshotNodeLog spaces out forwardToNode's log lines: a caller can repeat
-// a refused call as fast as it likes (apihttp.LogLimiter).
-var snapshotNodeLog apihttp.LogLimiter
+// snapshotUnavailableLog and snapshotLeftLog space out forwardToNode's two
+// log lines, one limiter per line: a caller can repeat a refused call as
+// fast as it likes (apihttp.LogLimiter), and a burst of one never hides
+// the other.
+var (
+	snapshotUnavailableLog apihttp.LogLimiter
+	snapshotLeftLog        apihttp.LogLimiter
+)
 
 // clusterForwardWrap sends a devbox-scoped request to the node that owns the
 // devbox. Exec, file, and snapshot calls all dial the sandbox's toolbox or
@@ -43,8 +48,9 @@ func isShutdown(r *http.Request, segs []string) bool {
 // it was taken. A node that is not a member any more took that state with
 // it, which is a permanent 503 the SDK should not retry; an unreachable
 // member is a transient one. The answers name no node (tenants never see
-// node names); the log does, spaced out (snapshotNodeLog).
-func (h *handlers) forwardToNode(w http.ResponseWriter, r *http.Request, nodeID string, local http.HandlerFunc) {
+// node names); the log does, with snapshotID (the snapshot asked for),
+// spaced out per line.
+func (h *handlers) forwardToNode(w http.ResponseWriter, r *http.Request, snapshotID, nodeID string, local http.HandlerFunc) {
 	c := h.clusterClient()
 	if c == nil || nodeID == c.SelfNodeID() {
 		local(w, r)
@@ -61,14 +67,14 @@ func (h *handlers) forwardToNode(w http.ResponseWriter, r *http.Request, nodeID 
 		}
 		if !m.Alive || (m.APIURL == "" && m.InternalURL == "") {
 			service.RecordRouteMiss()
-			snapshotNodeLog.Warn(h.deps.Logger, "runloop: the node holding a snapshot is unavailable", "node", nodeID)
+			snapshotUnavailableLog.Warn(h.deps.Logger, nodeID, "runloop: the node holding a snapshot is unavailable", "snapshot", snapshotID, "node", nodeID)
 			WriteError(w, http.StatusServiceUnavailable, "cluster: the node holding this snapshot is unavailable")
 			return
 		}
 		c.ForwardHTTP(cluster.Endpoint{NodeID: m.NodeID, InternalURL: m.InternalURL, APIURL: m.APIURL}, w, r)
 		return
 	}
-	snapshotNodeLog.Warn(h.deps.Logger, "runloop: the node holding a snapshot left the cluster", "node", nodeID)
+	snapshotLeftLog.Warn(h.deps.Logger, nodeID, "runloop: the node holding a snapshot left the cluster", "snapshot", snapshotID, "node", nodeID)
 	w.Header().Set("x-should-retry", "false")
 	WriteError(w, http.StatusServiceUnavailable, "the node holding this snapshot has left the cluster; the snapshot went with it")
 }

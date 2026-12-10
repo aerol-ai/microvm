@@ -1395,6 +1395,13 @@ the skip.
     catch-all, which sends an unknown error's own text. After #1751, a
     peer that cannot be reached gets fixed words; a peer that answers an
     error, or a recipient with no internal address, still names the node.
+  - **The reserve fallback** in `Prepare`
+    (`pkg/api/clustercreate/clustercreate.go`) answers a reserve error that
+    neither `WritePeerCallFailure` nor the API table knows with
+    `"cluster: reserve placement failed: "+err.Error()`, a 503 with the
+    whole error. No such error names a node today, but any new one would
+    reach the tenant whole. It sits next to #1751's change to the same
+    block, so it waits for #1751: fixed words, and the error in the log.
   - **Audit events:** every event on `GET /v1/sandboxes/{id}/audit`
     carries `node_id`. The field is inside the event's hash
     (`event_hash`), so blanking it in the answer breaks a check of the
@@ -1425,15 +1432,16 @@ the skip.
   during an upgrade. No new or optional key for any of them.
 - **Where to start:** `postSecretBlob`'s caller in
   `internal/cluster/secret_replication.go`, and `writeSealError` in
-  `pkg/api/v1/cluster_handler.go` once #1751 is in; `Event` in
+  `pkg/api/v1/cluster_handler.go` once #1751 is in; the reserve fallback
+  after `WritePeerCallFailure` in `Prepare`; `Event` in
   `pkg/auditlog/event.go` and `HashEvent` in `pkg/auditlog/hash.go`;
   `secretAuditEventCursorKey` in `internal/service/secret_audit_query.go`;
   `EncodeNodeAffinity`, `DecodeNodeAffinity` and `JSBundleRefForNode` in
   `pkg/models/types.go`; `BuiltImagePlacementNode` in `pkg/docker`;
   `snapshotNodeSegment` and `splitSnapshotID` in
   `pkg/api/runloop/snapshots.go`.
-- **Effort:** human S (seal) + M (events and cursor) + M (ids) / CC S + M
-  + M. **Priority:** P2.
+- **Effort:** human S (seal and reserve fallback) + M (events and cursor)
+  + M (ids) / CC S + M + M. **Priority:** P2.
 
 ---
 

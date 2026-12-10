@@ -60,3 +60,31 @@ func TestClusterWrapsLogWhatTheAnswerHides(t *testing.T) {
 		}
 	}
 }
+
+// The E2B template (snapshot) wrap hands this package's logger to
+// clusterroute too: a template whose node is down answers with no node,
+// and the log names the node and the snapshot.
+func TestSnapshotWrapLogsWhatTheAnswerHides(t *testing.T) {
+	clusterroute.ResetLogLimits()
+	t.Cleanup(clusterroute.ResetLogLimits)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	svc := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
+	svc.AttachCluster(&snapRouteStub{
+		Noop:    cluster.NewNoop("self", "", ""),
+		home:    "worker-7f3",
+		members: []cluster.Member{{NodeID: "worker-7f3", Alive: false}},
+	})
+	h := &handlers{deps: Deps{Service: svc, Logger: logger}}
+	id := snapshotIDFromName("team/my-snap:default")
+	req := httptest.NewRequest(http.MethodDelete, "/e2b/templates/"+id, nil)
+	req.SetPathValue("id", id)
+	rr := httptest.NewRecorder()
+	h.snapshotForwardWrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("local handler ran") })).ServeHTTP(rr, req)
+	if rr.Code != http.StatusServiceUnavailable || strings.Contains(rr.Body.String(), "worker-7f3") {
+		t.Fatalf("answer %d %s, want 503 without the node", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(logs.String(), "snapshot=team/my-snap:default node=worker-7f3") {
+		t.Fatalf("log %q lacks the snapshot and the node", logs.String())
+	}
+}

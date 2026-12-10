@@ -3,6 +3,7 @@ package cluster
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/config"
@@ -181,13 +182,35 @@ func TopologyMixedNodes(err error) []string {
 	return append([]string(nil), mixed.nodes...)
 }
 
+// oldMixedTopologyCounts matches the counts of the mixed-node refusal from a
+// server on an older build, which listed the nodes: "(live=11
+// nodes=node-10,node-11)". A node id has no parenthesis or comma: only
+// letters, digits, ".", "_" and "-" (ErrJoinNodeIDInvalid).
+var oldMixedTopologyCounts = regexp.MustCompile(`\(live=(\d+) nodes=([^)]*)\)`)
+
+// invalidTopologyFromMessage rebuilds a server's ErrInvalidTopology refusal
+// from its text (an agent asked the server to place a create), and returns
+// nil for any other text. The text reaches a tenant, and tenants never see
+// node names: a server on an older build lists the mixed nodes, so during
+// an upgrade that list is turned into this build's count, as an older
+// server's ErrArtifactNodeUnavailable text loses its node (agent.go).
 func invalidTopologyFromMessage(message string) error {
 	if message == ErrInvalidTopology.Error() {
 		return ErrInvalidTopology
 	}
 	prefix := ErrInvalidTopology.Error() + ": "
-	if strings.HasPrefix(message, prefix) {
-		return fmt.Errorf("%w: %s", ErrInvalidTopology, strings.TrimPrefix(message, prefix))
+	if !strings.HasPrefix(message, prefix) {
+		return nil
 	}
-	return nil
+	rest := oldMixedTopologyCounts.ReplaceAllStringFunc(strings.TrimPrefix(message, prefix), func(m string) string {
+		parts := oldMixedTopologyCounts.FindStringSubmatch(m)
+		mixed := 0
+		for _, id := range strings.Split(parts[2], ",") {
+			if strings.TrimSpace(id) != "" {
+				mixed++
+			}
+		}
+		return fmt.Sprintf("(live=%s mixed=%d)", parts[1], mixed)
+	})
+	return fmt.Errorf("%w: %s", ErrInvalidTopology, rest)
 }
