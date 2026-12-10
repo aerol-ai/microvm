@@ -510,8 +510,8 @@ func (c *guestModelConn) Read(p []byte) (int, error) {
 }
 
 // Every wait on the guest at a KVM stop takes its time from guestWaitBudget
-// when it starts: at most half of what the caller left, and nothing under
-// the floor. Each stop here must succeed: the fake pause, like the real
+// when it starts: at most half of what is left at that moment, and nothing
+// under the floor. Each stop here must succeed: the fake pause, like the real
 // one, fails on a context that has ended, so a wait that ate the pause's
 // time would fail the stop. The guest is guestModel, so a thaw waits for
 // the flush the freeze was cut on, as toolboxd's lock makes it. The cases

@@ -119,7 +119,7 @@ var guestWaitFloor = time.Second
 //
 //	wait                        cap                         cut, or under the floor
 //	pre_snapshot                2 s (defaultVsockOpTimeout) sessions may not have written their recordings; the stop goes on
-//	freeze_fs                   1 min (guestSyncTimeout)    guest_flush=failed, then the thaw below; under the floor, no thaw
+//	freeze_fs                   1 min (guestSyncTimeout)    guest_flush=failed, then the thaw below; under the floor, neither is sent
 //	thaw_fs after a cut freeze  10 s (guestThawTimeout)     one try; no answer, or under the floor: thaw_owed, lifted at Start
 //	sync exec (guest_sync.go)   1 min (guestSyncExecTimeout) guest_sync=failed; under the floor, skipped with no_time
 //
@@ -127,7 +127,9 @@ var guestWaitFloor = time.Second
 // 10 s on a fresh context), because the sandbox then runs on and must be
 // able to write; and a Nitro stop, which keeps its minute for the freeze
 // because it cannot end without one. The rest of the stop is the host's
-// own work (the pause, the snapshot, the disk copy, the VMM's shutdown).
+// own work (the pause, the snapshot, the disk copy, the VMM's shutdown),
+// and Driver.Stop's gate, which waits for an export of the running VM and
+// ends with the context.
 //
 // The price: under a deadline, a freeze that would have ended between half
 // and all of the time left now ends unflushed (guest_flush=failed) where
