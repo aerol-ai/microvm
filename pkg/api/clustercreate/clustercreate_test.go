@@ -1057,7 +1057,7 @@ func TestPrepare_ReservePaths(t *testing.T) {
 			{name: "backpressure", err: cluster.ErrCreateBackpressure, wantStatus: http.StatusTooManyRequests, wantRetryAfter: "5"},
 			{name: "capacity_exceeded", err: cluster.ErrCapacityExceeded, wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "30"},
 			{name: "no_target_after_reserve", err: cluster.ErrNoPlacementTarget, wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "30"},
-			{name: "generic", err: errors.New("raft commit timed out"), wantStatus: http.StatusServiceUnavailable},
+			{name: "generic", err: errors.New("raft commit timed out"), wantStatus: http.StatusServiceUnavailable, wantMessage: reserveFailedMessage},
 			// A leader change and a cluster TLS failure get the API table's
 			// answers, as on every other route: before, the generic 503 with no
 			// Retry-After carried the leader's internal address or the
