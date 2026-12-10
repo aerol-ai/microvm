@@ -600,14 +600,19 @@ type TemplateResolution struct {
 	// read-only root; they get the 1 MiB placeholder.
 	SnapshotOverlayPath string
 	// ReadyAt is when the template last became ready (its build or a
-	// rebuild); zero when unknown. Unhealthy: its snapshot was found
+	// rebuild); zero when unknown. SnapshotSavedAt is no earlier than the
+	// last save of its snapshot, which a save again (with the root drive
+	// as today's settings put it) moves and ReadyAt does not
+	// (service.TemplateSnapshotSavedAt). Unhealthy: its snapshot was found
 	// corrupt, so HasSnapshot is false until it is rebuilt, though
 	// sandboxes may have been made from it. Only a fresh boot of a stop
 	// that records no disk layout or size reads them (D12,
-	// bootFreshFromStop): a template rebuilt after the sandbox was made
-	// no longer says how the sandbox's disks were attached.
-	ReadyAt   time.Time
-	Unhealthy bool
+	// bootFreshFromStop): a template rebuilt or saved again after the
+	// sandbox was made no longer says how the sandbox's disks were
+	// attached.
+	ReadyAt         time.Time
+	SnapshotSavedAt time.Time
+	Unhealthy       bool
 }
 
 // methodNotImplemented produces the canonical "not yet implemented" error

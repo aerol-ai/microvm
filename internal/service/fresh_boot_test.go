@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -326,7 +327,9 @@ func TestUnflushedFreshBootWritesOneAuditRecord(t *testing.T) {
 			svc.secretAudit = sink
 			svc.docker = &specStartRuntime{ContainerRuntime: base, start: base.Start, rec: &specRecorder{note: tc.note}}
 			sb := seedStopped(t, svc, "sb-d13", time.Now().UTC())
-			if _, err := svc.StartSandbox(context.Background(), sb.ID); err != nil {
+			// The start's caller: the record names who started the sandbox.
+			ctx := controlplane.ContextWithAccess(context.Background(), controlplane.OperatorAccess())
+			if _, err := svc.StartSandbox(ctx, sb.ID); err != nil {
 				t.Fatalf("start: %v", err)
 			}
 			var got []SecretAuditEvent
@@ -345,6 +348,9 @@ func TestUnflushedFreshBootWritesOneAuditRecord(t *testing.T) {
 			if ev.SandboxID != sb.ID || ev.OwnerRef != sb.OwnerRef || ev.Result != secretAuditResultSuccess || ev.EventID == "" ||
 				!strings.Contains(ev.Reason, tc.note) || !strings.Contains(ev.Reason, "writes made just before it may be lost") {
 				t.Fatalf("record = %+v", ev)
+			}
+			if want := AuditCallerFromContext(ctx); ev.Caller == nil || want == nil || *ev.Caller != *want {
+				t.Fatalf("record caller = %+v, want the start's %+v", ev.Caller, want)
 			}
 		})
 	}

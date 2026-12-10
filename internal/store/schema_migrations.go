@@ -145,15 +145,37 @@ var newerSchemaMigrations = []schemaMigration{
 		}
 		return nil
 	}},
+	// 19: when each template's snapshot was last saved (its build, a
+	// rebuild, or a save again, which leaves ready_at alone), and the
+	// snapshot checksum the time was recorded for. A fresh boot of a stop
+	// that recorded no disk layout trusts the template's row only when no
+	// save came after the sandbox was made (internal/runtime/firecracker
+	// kept_boot.go). Added columns only: the previous release ignores
+	// them, and NULL is what every older row means (not recorded;
+	// service.TemplateSnapshotSavedAt reads such a row from its file
+	// names). Safe at open, no backfill. The checksum covers a rollback,
+	// as for migration 15. 18 is left to the template snapshot format
+	// (plans/firecracker-v1.18-kvm.md §4.4), built on the same base.
+	{number: 19, name: "template_snapshot_saved_at", n1Safe: true, applyTx: func(ctx context.Context, tx *sql.Tx) error {
+		for _, stmt := range []string{
+			`ALTER TABLE firecracker_templates ADD COLUMN snapshot_saved_at DATETIME;`,
+			`ALTER TABLE firecracker_templates ADD COLUMN snapshot_saved_checksum TEXT NOT NULL DEFAULT '';`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		return nil
+	}},
 	// 20: what a stopped sandbox's snapshot format conversion puts back
 	// when it stops the sandbox again (models.ConversionRestore, as JSON;
 	// plans/firecracker-v1.18-kvm.md D10). NULL, the default, is what every
 	// row means outside a conversion. An added nullable column only: the
 	// previous release never reads it, and a node rolled back to it ignores
-	// it. Safe at open, no backfill. Numbered 20, not 18: 18 and 19 are
-	// taken by the template-format change and the fresh-boot fix, built at
-	// the same time. Numbers need only grow (validateSchemaMigrations); a
-	// database records each one it applied, so the gap is harmless.
+	// it. Safe at open, no backfill. Numbered 20, not 18: 18 is left to the
+	// template-format change, built at the same time. Numbers need only
+	// grow (validateSchemaMigrations); a database records each one it
+	// applied, so the gap is harmless.
 	{number: 20, name: "sandbox_conversion_restore", n1Safe: true, applyTx: func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `ALTER TABLE sandboxes ADD COLUMN conversion_restore TEXT;`)
 		if err != nil && !strings.Contains(err.Error(), "duplicate column name") {

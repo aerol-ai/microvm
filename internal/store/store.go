@@ -4879,9 +4879,12 @@ func (s *Store) CreateTemplate(ctx context.Context, template *models.Template) e
 	if status == "" {
 		status = string(models.TemplateStatusPending)
 	}
-	var readyAt any
+	var readyAt, savedAt any
 	if template.ReadyAt != nil {
 		readyAt = template.ReadyAt.UTC()
+	}
+	if template.SnapshotSavedAt != nil {
+		savedAt = template.SnapshotSavedAt.UTC()
 	}
 	// push_state defaults to "active" when the caller leaves it blank so
 	// CreateTemplate stays backward-compatible with code paths that don't
@@ -4899,8 +4902,9 @@ func (s *Store) CreateTemplate(ctx context.Context, template *models.Template) e
 			snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
 			snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
 			has_overlay, push_state, push_error, registry_ref, push_digest,
-			snapshot_nested_virt, snapshot_nested_virt_checksum
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			snapshot_nested_virt, snapshot_nested_virt_checksum,
+			snapshot_saved_at, snapshot_saved_checksum
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		id,
 		image,
@@ -4926,6 +4930,8 @@ func (s *Store) CreateTemplate(ctx context.Context, template *models.Template) e
 		strings.TrimSpace(template.PushDigest),
 		strings.TrimSpace(template.SnapshotNestedVirt),
 		strings.TrimSpace(template.SnapshotChecksum),
+		savedAt,
+		strings.TrimSpace(template.SnapshotChecksum),
 	)
 	if err != nil {
 		if isSQLiteUniqueConstraint(err) {
@@ -4943,7 +4949,8 @@ func (s *Store) GetTemplate(ctx context.Context, id string) (*models.Template, e
 			snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
 			snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
 			has_overlay, push_state, push_error, registry_ref, push_digest,
-			snapshot_nested_virt, snapshot_nested_virt_checksum
+			snapshot_nested_virt, snapshot_nested_virt_checksum,
+			snapshot_saved_at, snapshot_saved_checksum
 		FROM firecracker_templates
 		WHERE id = ?
 	`, strings.TrimSpace(id))
@@ -4964,7 +4971,8 @@ func (s *Store) ListTemplates(ctx context.Context) ([]*models.Template, error) {
 			snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
 			snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
 			has_overlay, push_state, push_error, registry_ref, push_digest,
-			snapshot_nested_virt, snapshot_nested_virt_checksum
+			snapshot_nested_virt, snapshot_nested_virt_checksum,
+			snapshot_saved_at, snapshot_saved_checksum
 		FROM firecracker_templates
 		ORDER BY created_at DESC, id ASC
 	`)
@@ -5043,7 +5051,8 @@ func (s *Store) UpdateTemplateStatus(ctx context.Context, id string, status mode
 // template) does not require a schema change. nestedVirt is the
 // SB_FIRECRACKER_NESTED_VIRT setting the snapshot's VM booted under
 // (pkg/firecracker.NestedVirt): a load restores the CPU it saved, so a node
-// loads the snapshot only where it matches.
+// loads the snapshot only where it matches. The save's time is recorded
+// with it (snapshot_saved_at), as SwapTemplateSnapshot records its own.
 func (s *Store) UpdateTemplateSnapshotReady(ctx context.Context, id, memPath, statePath string, sizeBytes int64, checksum string, vsockCID uint32, hasOverlay bool, nestedVirt string) error {
 	now := time.Now().UTC()
 	result, err := s.db.ExecContext(ctx, `
@@ -5052,6 +5061,7 @@ func (s *Store) UpdateTemplateSnapshotReady(ctx context.Context, id, memPath, st
 			snapshot_size_bytes = ?, snapshot_checksum = ?, snapshot_vsock_cid = ?,
 			snapshot_error = '', has_snapshot = 1, has_overlay = ?,
 			snapshot_nested_virt = ?, snapshot_nested_virt_checksum = ?,
+			snapshot_saved_at = ?, snapshot_saved_checksum = ?,
 			updated_at = ?, ready_at = COALESCE(?, ready_at)
 		WHERE id = ?
 	`,
@@ -5063,6 +5073,8 @@ func (s *Store) UpdateTemplateSnapshotReady(ctx context.Context, id, memPath, st
 		vsockCID,
 		boolToInt(hasOverlay),
 		strings.TrimSpace(nestedVirt),
+		strings.TrimSpace(checksum),
+		now,
 		strings.TrimSpace(checksum),
 		now,
 		now,
@@ -5088,12 +5100,20 @@ func (s *Store) UpdateTemplateSnapshotReady(ctx context.Context, id, memPath, st
 // has_overlay becomes 1, as UpdateTemplateSnapshotReady's callers set it.
 // Returns false, with no error, when the row moved on (a rebuild, a
 // delete, another swap); the caller then drops the new files.
+//
+// ready_at stays: the template did not become ready again (template
+// retirement reads it, ListTemplatesReadyBefore). The save's time goes in
+// snapshot_saved_at instead: the new snapshot may attach its clones' disks
+// otherwise than the old one did (its writable root follows today's
+// setting), and a fresh boot of an older clone's stop must know.
 func (s *Store) SwapTemplateSnapshot(ctx context.Context, id, oldChecksum, memPath, statePath string, sizeBytes int64, checksum string, vsockCID uint32, nestedVirt string) (bool, error) {
+	now := time.Now().UTC()
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE firecracker_templates
 		SET snapshot_memory_path = ?, snapshot_state_path = ?, snapshot_size_bytes = ?,
 			snapshot_checksum = ?, snapshot_vsock_cid = ?, has_overlay = 1,
-			snapshot_nested_virt = ?, snapshot_nested_virt_checksum = ?, updated_at = ?
+			snapshot_nested_virt = ?, snapshot_nested_virt_checksum = ?,
+			snapshot_saved_at = ?, snapshot_saved_checksum = ?, updated_at = ?
 		WHERE id = ? AND status = ? AND has_snapshot = 1 AND snapshot_checksum = ?
 	`,
 		strings.TrimSpace(memPath),
@@ -5103,7 +5123,9 @@ func (s *Store) SwapTemplateSnapshot(ctx context.Context, id, oldChecksum, memPa
 		vsockCID,
 		strings.TrimSpace(nestedVirt),
 		strings.TrimSpace(checksum),
-		time.Now().UTC(),
+		now,
+		strings.TrimSpace(checksum),
+		now,
 		strings.TrimSpace(id),
 		string(models.TemplateStatusReady),
 		strings.TrimSpace(oldChecksum),
@@ -5240,7 +5262,8 @@ func (s *Store) ListTemplatesPendingPush(ctx context.Context) ([]*models.Templat
 			snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
 			snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
 			has_overlay, push_state, push_error, registry_ref, push_digest,
-			snapshot_nested_virt, snapshot_nested_virt_checksum
+			snapshot_nested_virt, snapshot_nested_virt_checksum,
+			snapshot_saved_at, snapshot_saved_checksum
 		FROM firecracker_templates
 		WHERE (push_state IN ('pending', 'error')
 			OR (push_state = 'pushing' AND (push_claimed_at IS NULL OR push_claimed_at <= ?)))
@@ -5289,7 +5312,8 @@ func (s *Store) ListUnhealthyTemplates(ctx context.Context) ([]*models.Template,
 			snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
 			snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
 			has_overlay, push_state, push_error, registry_ref, push_digest,
-			snapshot_nested_virt, snapshot_nested_virt_checksum
+			snapshot_nested_virt, snapshot_nested_virt_checksum,
+			snapshot_saved_at, snapshot_saved_checksum
 		FROM firecracker_templates
 		WHERE status = ?
 		ORDER BY created_at ASC, id ASC
@@ -5329,7 +5353,8 @@ func (s *Store) ListTemplatesReadyBefore(ctx context.Context, cutoff time.Time) 
 			snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
 			snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
 			has_overlay, push_state, push_error, registry_ref, push_digest,
-			snapshot_nested_virt, snapshot_nested_virt_checksum
+			snapshot_nested_virt, snapshot_nested_virt_checksum,
+			snapshot_saved_at, snapshot_saved_checksum
 		FROM firecracker_templates
 		WHERE status = ?
 		  AND ready_at IS NOT NULL
@@ -5473,7 +5498,8 @@ func (s *Store) ListGCEligibleTemplates(ctx context.Context, olderThan time.Time
 			snapshot_memory_path, snapshot_state_path, snapshot_size_bytes,
 			snapshot_checksum, snapshot_vsock_cid, snapshot_error, has_snapshot,
 			has_overlay, push_state, push_error, registry_ref, push_digest,
-			snapshot_nested_virt, snapshot_nested_virt_checksum
+			snapshot_nested_virt, snapshot_nested_virt_checksum,
+			snapshot_saved_at, snapshot_saved_checksum
 		FROM firecracker_templates
 		WHERE status NOT IN (?, ?, ?) AND updated_at < ? AND id NOT IN (
 			SELECT template_id FROM sandboxes WHERE template_id <> ''
@@ -6551,7 +6577,8 @@ func scanTemplate(scanner interface {
 	var readyAt sql.NullTime
 	var hasSnapshot int
 	var hasOverlay int
-	var nestedVirtChecksum string
+	var nestedVirtChecksum, savedChecksum string
+	var savedAt sql.NullTime
 	err := scanner.Scan(
 		&template.ID,
 		&template.Image,
@@ -6577,6 +6604,8 @@ func scanTemplate(scanner interface {
 		&template.PushDigest,
 		&template.SnapshotNestedVirt,
 		&nestedVirtChecksum,
+		&savedAt,
+		&savedChecksum,
 	)
 	if err != nil {
 		return nil, err
@@ -6587,6 +6616,11 @@ func scanTemplate(scanner interface {
 	// VMs: unknown.
 	if nestedVirtChecksum != template.SnapshotChecksum {
 		template.SnapshotNestedVirt = ""
+	}
+	// So does the save time: a save by such a release is not recorded.
+	if savedAt.Valid && savedChecksum == template.SnapshotChecksum {
+		t := savedAt.Time.UTC()
+		template.SnapshotSavedAt = &t
 	}
 	template.CreatedAt = template.CreatedAt.UTC()
 	template.UpdatedAt = template.UpdatedAt.UTC()

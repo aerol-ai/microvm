@@ -2104,6 +2104,10 @@ type Template struct {
 	// before the setting was recorded (pkg/firecracker.NestedVirt). Server
 	// side only.
 	SnapshotNestedVirt string `json:"-"`
+	// SnapshotSavedAt is when the snapshot was last saved (its build, a
+	// rebuild, or a save again); nil when not recorded: a snapshot saved
+	// before the time was, or none yet. Server side only.
+	SnapshotSavedAt *time.Time `json:"-"`
 	// PushState reflects the AOCR-push lifecycle for this template's
 	// artifacts (Phase 6 PR 6-B.1). See the TemplatePushState* constants.
 	// When push is disabled (or this is a warm-upgrade row) the value is

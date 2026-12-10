@@ -954,6 +954,121 @@ func TestTemplateNestedVirtMigration(t *testing.T) {
 	}
 }
 
+// The save time (migration 19) round-trips through CreateTemplate, is set by
+// a build's UpdateTemplateSnapshotReady and by SwapTemplateSnapshot, which
+// moves it and leaves ready_at, and is read by every list. Like the
+// nested-virt record, it holds only for the snapshot it was written with: a
+// release before the column saves again without touching it.
+func TestTemplateSnapshotSavedAtRecord(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Round(time.Second)
+	earlier := now.Add(-time.Hour)
+
+	pulled := &models.Template{
+		ID: "tpl-saved-pulled", Image: "docker://alpine:3.19", Status: models.TemplateStatusReady,
+		CreatedAt: now, UpdatedAt: now, HasSnapshot: true, SnapshotChecksum: "sha256:aa|sha256:bb",
+		SnapshotSavedAt: &earlier,
+	}
+	if err := st.CreateTemplate(ctx, pulled); err != nil {
+		t.Fatalf("CreateTemplate: %v", err)
+	}
+	if got, _ := st.GetTemplate(ctx, pulled.ID); got == nil || got.SnapshotSavedAt == nil || !got.SnapshotSavedAt.Equal(earlier) {
+		t.Fatalf("CreateTemplate then GetTemplate: saved at = %+v, want %v", got, earlier)
+	}
+
+	built := &models.Template{
+		ID: "tpl-saved-built", Image: "docker://alpine:3.19", Status: models.TemplateStatusSnapshotting,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.CreateTemplate(ctx, built); err != nil {
+		t.Fatalf("CreateTemplate: %v", err)
+	}
+	if got, _ := st.GetTemplate(ctx, built.ID); got.SnapshotSavedAt != nil {
+		t.Fatalf("a template with no snapshot yet has a save time %v", got.SnapshotSavedAt)
+	}
+	before := time.Now().UTC()
+	if err := st.UpdateTemplateSnapshotReady(ctx, built.ID, "/t/snapshot.memory", "/t/snapshot.state", 1, "sha256:cc|sha256:dd", 7, true, "off"); err != nil {
+		t.Fatalf("UpdateTemplateSnapshotReady: %v", err)
+	}
+	got, err := st.GetTemplate(ctx, built.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SnapshotSavedAt == nil || got.SnapshotSavedAt.Before(before) || got.ReadyAt == nil || !got.ReadyAt.Equal(*got.SnapshotSavedAt) {
+		t.Fatalf("after the build: saved at %v, ready at %v; want both the save's time", got.SnapshotSavedAt, got.ReadyAt)
+	}
+	readyAt, savedAt := *got.ReadyAt, *got.SnapshotSavedAt
+
+	// A save again moves the save time and leaves ready_at.
+	if ok, err := st.SwapTemplateSnapshot(ctx, built.ID, "sha256:cc|sha256:dd", "/t/snapshot.x.memory", "/t/snapshot.x.state", 1, "sha256:ee|sha256:ff", 7, "on"); !ok || err != nil {
+		t.Fatalf("swap = %v, %v", ok, err)
+	}
+	got, err = st.GetTemplate(ctx, built.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SnapshotSavedAt == nil || !got.SnapshotSavedAt.After(savedAt) || got.ReadyAt == nil || !got.ReadyAt.Equal(readyAt) {
+		t.Fatalf("after the swap: saved at %v (was %v), ready at %v (was %v); want the save moved, ready_at kept",
+			got.SnapshotSavedAt, savedAt, got.ReadyAt, readyAt)
+	}
+	list, err := st.ListTemplates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, tpl := range list {
+		seen[tpl.ID] = tpl.SnapshotSavedAt != nil
+	}
+	if !seen[built.ID] || !seen[pulled.ID] {
+		t.Fatalf("ListTemplates save times read = %v", seen)
+	}
+
+	// What the previous release's save again writes: a new checksum, and no
+	// save time. The recorded one is not that snapshot's.
+	if _, err := st.db.ExecContext(ctx, `UPDATE firecracker_templates SET snapshot_checksum = ? WHERE id = ?`,
+		"sha256:11|sha256:22", built.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetTemplate(ctx, built.ID); got.SnapshotSavedAt != nil {
+		t.Fatalf("a snapshot saved again without the time still reads %v, want not recorded", got.SnapshotSavedAt)
+	}
+}
+
+// Migration 19 runs again harmlessly (a database whose schema_migrations
+// record was lost keeps its columns), and reports any other error.
+func TestTemplateSnapshotSavedAtMigration(t *testing.T) {
+	var m19 *schemaMigration
+	for i := range newerSchemaMigrations {
+		if newerSchemaMigrations[i].number == 19 {
+			m19 = &newerSchemaMigrations[i]
+		}
+	}
+	if m19 == nil || !m19.n1Safe || m19.applyTx == nil {
+		t.Fatalf("migration 19 = %+v, want an n1Safe applyTx migration", m19)
+	}
+	ctx := context.Background()
+	st := newTestStore(t)
+	tx, err := st.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m19.applyTx(ctx, tx); err != nil {
+		t.Fatalf("migration 19 on a database that has the columns: %v", err)
+	}
+	_ = tx.Rollback()
+
+	db := rawDB(t, filepath.Join(t.TempDir(), "no-templates.db"))
+	tx, err = db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := m19.applyTx(ctx, tx); err == nil || strings.Contains(err.Error(), "duplicate column name") {
+		t.Fatalf("migration 19 on a database without templates = %v, want its error", err)
+	}
+}
+
 // SwapTemplateSnapshot moves a ready template to a new snapshot only while
 // the row still holds the one being replaced, and the record moves with
 // the checksum it was written for.
