@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -338,31 +339,50 @@ func TestConversionMemorySparesTheHandoffAndTheRelease(t *testing.T) {
 
 // A new leader that finds the source part way through a conversion (its
 // release answers converting) does not judge the conversion again, though
-// a worker that loads the sandbox's own format would have stopped a new
-// one: it waits for the conversion to end, releases again under the same
-// handoff, and moves the sandbox.
+// the same facts would have stopped a new one: it waits for the
+// conversion to end, releases again under the same handoff, and moves the
+// sandbox. A half-done sandbox left on a node that goes away is worse
+// than either outcome of finishing it.
 func TestNewLeaderFinishesAConversionUnderWay(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test: requires real raft socket")
 	}
 	fastConvertPolls(t, 5*time.Millisecond, time.Minute)
-	c, conv, setWorkers, cleanup := convertFleet(t, "ldr-conv-underway", "v12.0.0", "v9.0.0")
-	defer cleanup()
-	setWorkers(convertWorker{id: "wkr-b", format: "v12.0.0"}, convertWorker{id: "wkr-c", format: "v9.0.0", full: true})
-	conv.script(MoveConverting, MoveConverted)
-	conv.mu.Lock()
-	conv.releaseAnswers = []string{MoveConverting}
-	conv.mu.Unlock()
-	res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
-	if err != nil || strings.Join(res.Moved, ",") != "sb-vm" {
-		t.Fatalf("pass = %+v %v", res, err)
-	}
-	want := "release sb-vm for wkr-b; convert sb-vm; convert sb-vm; release sb-vm for wkr-b"
-	if got := conv.callList(); got != want {
-		t.Fatalf("source calls %q, want %q", got, want)
-	}
-	if len(conv.tokens) != 2 || conv.tokens[0] != conv.tokens[1] {
-		t.Fatalf("the releases named tokens %q, want one handoff for both", conv.tokens)
+	for i, tc := range []struct {
+		name string
+		// heartbeat is the snapshot format the source's heartbeat reports.
+		heartbeat string
+		workers   []convertWorker
+	}{
+		{"a full worker of its own format", "v12.0.0",
+			[]convertWorker{{id: "wkr-b", format: "v12.0.0"}, {id: "wkr-c", format: "v9.0.0", full: true}}},
+		// A source restarted mid-conversion whose probe has not reported
+		// yet: a new conversion there is refused.
+		{"a source whose heartbeat has no format", "",
+			[]convertWorker{{id: "wkr-b", format: "v12.0.0"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, conv, setWorkers, cleanup := convertFleet(t, "ldr-conv-uw-"+strconv.Itoa(i), tc.heartbeat, "v9.0.0")
+			defer cleanup()
+			// Its Firecracker writes v12.0.0, whatever its heartbeat says.
+			conv.node = "v12.0.0"
+			setWorkers(tc.workers...)
+			conv.script(MoveConverting, MoveConverted)
+			conv.mu.Lock()
+			conv.releaseAnswers = []string{MoveConverting}
+			conv.mu.Unlock()
+			res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+			if err != nil || strings.Join(res.Moved, ",") != "sb-vm" {
+				t.Fatalf("pass = %+v %v", res, err)
+			}
+			want := "release sb-vm for wkr-b; convert sb-vm; convert sb-vm; release sb-vm for wkr-b"
+			if got := conv.callList(); got != want {
+				t.Fatalf("source calls %q, want %q", got, want)
+			}
+			if len(conv.tokens) != 2 || conv.tokens[0] != conv.tokens[1] {
+				t.Fatalf("the releases named tokens %q, want one handoff for both", conv.tokens)
+			}
+		})
 	}
 }
 

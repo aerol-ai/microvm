@@ -522,10 +522,44 @@ func TestSandboxSnapshotFormatKeepsARefusedDescribe(t *testing.T) {
 		t.Fatalf("described %d times, want once", n)
 	}
 
-	// Another stop: its checksum differs.
+	// The same stop with a format in its manifest: the manifest wins, and
+	// the kept refusal goes.
+	rewriteManifest(t, f.driver, "sb-fmt", func(m *sandboxSnapshotManifest) { m.SnapshotFormat = "v9.0.0" })
+	ask("v9.0.0")
+	rewriteManifest(t, f.driver, "sb-fmt", func(m *sandboxSnapshotManifest) { m.SnapshotFormat = "" })
+	ask(firecracker.SnapshotFormatUnknown)
+	if n := describes(); n != 2 {
+		t.Fatalf("after the manifest had a format, described %d times, want 2", n)
+	}
+
+	// Another stop: new state bytes, with their checksum. It is described,
+	// and then it is the one kept.
+	_, _, statePath, _, _, _ := f.driver.sandboxSnapshotPaths("sb-fmt")
+	if err := os.WriteFile(statePath, []byte("another stop"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateHex, _, err := hashFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewriteManifest(t, f.driver, "sb-fmt", func(m *sandboxSnapshotManifest) {
+		memHex, _, err := parseSnapshotChecksum(m.SnapshotChecksum)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.SnapshotChecksum = formatSnapshotChecksum(memHex, stateHex)
+	})
+	for range 2 {
+		ask(firecracker.SnapshotFormatUnknown)
+	}
+	if n := describes(); n != 3 {
+		t.Fatalf("another stop: described %d times, want 3", n)
+	}
+
+	// A checksum the state file cannot be checked against: never described.
 	rewriteManifest(t, f.driver, "sb-fmt", func(m *sandboxSnapshotManifest) { m.SnapshotChecksum = "sha256:" + strings.Repeat("0", 64) })
 	ask(firecracker.SnapshotFormatUnknown)
-	if n := describes(); n != 1 {
+	if n := describes(); n != 3 {
 		t.Fatalf("a stop whose checksum does not match was described: %d", n)
 	}
 	rewriteManifest(t, f.driver, "sb-fmt", func(m *sandboxSnapshotManifest) { m.SnapshotChecksum = "" })

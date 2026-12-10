@@ -110,9 +110,10 @@ func (d *Driver) describeRefusedBefore(sandboxID string, m *sandboxSnapshotManif
 // rememberDescribeRefused keeps that the binary refused m, sandboxID's
 // stop, while the binary that refused it is the latched one. Without a
 // current probe there is nothing to tell a later binary apart by, so
-// nothing is kept.
+// nothing is kept. m has a checksum: a stop with none is never described
+// (fillSnapshotFormat), so never refused.
 func (d *Driver) rememberDescribeRefused(sandboxID string, m *sandboxSnapshotManifest) {
-	if p := d.currentProbe(); p != nil && m.SnapshotChecksum != "" {
+	if p := d.currentProbe(); p != nil {
 		d.refusedDescribes.Store(sandboxID, refusedDescribe{checksum: m.SnapshotChecksum, probe: p})
 	}
 }

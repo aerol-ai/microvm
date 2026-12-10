@@ -3762,10 +3762,7 @@ func (s *Store) FinishConversionRestore(ctx context.Context, id string, r models
 		return false, fmt.Errorf("finish conversion restore: %w", err)
 	}
 	affected, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("finish conversion restore: %w", err)
-	}
-	return affected == 1, nil
+	return err == nil && affected == 1, nil
 }
 
 // RevokeSandboxTokens moves the sandbox's tokens_not_before forward to
