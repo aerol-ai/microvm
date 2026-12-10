@@ -54,6 +54,13 @@ func (s *syncBuffer) String() string {
 func runCapturingLogs(t *testing.T, delay time.Duration, wants ...string) (error, string) {
 	t.Helper()
 	var buf syncBuffer
+	// The log is what says where a boot stopped; without it a failure here
+	// reads only "did not report serving".
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("daemon log:\n%s", buf.String())
+		}
+	})
 	logged := func() error {
 		logs := buf.String()
 		for _, want := range wants {
@@ -65,6 +72,21 @@ func runCapturingLogs(t *testing.T, delay time.Duration, wants ...string) (error
 	}
 	_, err := runUntilServingLogged(t, delay, slog.New(slog.NewTextHandler(&buf, nil)), nil, logged)
 	return err, buf.String()
+}
+
+// hideIPTables puts an iptables that fails first on PATH, so Run builds no
+// host-port forwarder and refuses the ingress proxy routing engage at once,
+// as on a host without iptables (macOS). With the host's iptables, an
+// ingress node's engage waits up to 60 s for the system resolver to route
+// *.rt.internal to the route responder, which no test host does, and Run
+// serves only after that.
+func hideIPTables(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "iptables"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 func setNoDockerEnv(t *testing.T, paths runTestPaths) {
@@ -136,6 +158,7 @@ func TestCov96RunIngressOnlyProxyRoutingSkipsOnDemandTLS(t *testing.T) {
 	t.Setenv("SB_ENABLE_CUSTOM_DOMAINS", "true")
 	t.Setenv("SB_DOMAIN", "example.test")
 	t.Setenv("SB_INGRESS_PROXY_ROUTING", "true")
+	hideIPTables(t)
 
 	err, logs := runCapturingLogs(t, 800*time.Millisecond, "caddy on-demand TLS policy skipped")
 	if err != nil {
