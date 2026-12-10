@@ -661,16 +661,16 @@ func allocateSparse(path string, sizeBytes int64) error {
 // hashFile streams a file through SHA256 and returns the hex digest and
 // the byte count. Constant memory — the memory snapshot can be several
 // GiB on a large template; a one-shot Read would OOM. It reads only the
-// file's data (and holes under smallHole, joinSmallHoles) and hashes the
-// other holes as the zeros they hold (readSparse): the digest of a plain
-// read, without a page of zeros cached per hole.
+// file's data, asking for it ahead (readAhead), and hashes the holes as
+// the zeros they hold (readSparse): the digest of a plain read, without a
+// page of zeros cached per hole.
 func hashFile(path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", 0, fmt.Errorf("open %s: %w", path, err)
 	}
 	defer f.Close()
-	info, err := f.Stat()
+	info, err := statFile(f)
 	if err != nil {
 		return "", 0, fmt.Errorf("stat %s: %w", path, err)
 	}
@@ -679,7 +679,9 @@ func hashFile(path string) (string, int64, error) {
 	}
 	h := sha256.New()
 	size := info.Size()
-	if err := readSparse(f, joinSmallHoles(dataRanges(f, size)), size, h, nil); err != nil {
+	ranges := dataRanges(f, size)
+	src := &readAhead{f: f, r: readerOf(f), ranges: ranges}
+	if err := readSparse(src, ranges, size, h, nil); err != nil {
 		return "", 0, fmt.Errorf("read %s: %w", path, err)
 	}
 	return hex.EncodeToString(h.Sum(nil)), size, nil

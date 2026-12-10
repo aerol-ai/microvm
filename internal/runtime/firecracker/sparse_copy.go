@@ -87,6 +87,13 @@ func copySparseSum(dst copyFileDest, src io.ReaderAt, ranges []byteRange, size i
 	return nil
 }
 
+// readerOf is what hashFile and copyFile read a file through. A test
+// counts the bytes they read.
+var readerOf = func(f *os.File) io.ReaderAt { return f }
+
+// statFile is (*os.File).Stat; a test makes it fail.
+var statFile = (*os.File).Stat
+
 // zeroRun is what readSparse gives sum for the bytes it does not read. It
 // is never written, so its pages stay the kernel's shared zero page.
 var zeroRun [64 << 10]byte
@@ -138,27 +145,60 @@ func readSparse(src io.ReaderAt, ranges []byteRange, size int64, sum io.Writer, 
 	return writeZeros(sum, size-done)
 }
 
-// smallHole is the largest hole a hash reads through rather than skips.
-const smallHole = 64 << 10
+// readAheadBytes is how much data past a read readAhead keeps asked for.
+const readAheadBytes = 4 << 20
 
-// joinSmallHoles joins ranges whose gap is under smallHole, so the hole
-// between them is read. Linux takes a read that skips ahead, even by one
-// page, as random and stops reading ahead, so a file whose data is broken
-// up by small holes was read from disk in many small reads: an uncached
-// start verify of a 512 MiB memory file with 128 MiB of data took about
-// 0.9 s skipping every hole, against about 0.7 s for a plain read and
-// about 0.5 s joined. A joined hole costs at most smallHole of zero pages;
-// the large holes, most of a VM's memory, are still never read.
-func joinSmallHoles(ranges []byteRange) []byteRange {
-	var out []byteRange
-	for _, r := range ranges {
-		if n := len(out); n > 0 && r.start-out[n-1].end < smallHole {
-			out[n-1].end = r.end
-			continue
+// adviseWillNeed is fadviseWillNeed; a test swaps it to see the calls.
+var adviseWillNeed = fadviseWillNeed
+
+// readAhead is the reader hashFile gives readSparse: before each read it
+// asks the kernel (adviseWillNeed) to start reading the data ranges ahead,
+// up to readAheadBytes of data past the read. It never asks for a hole.
+//
+// Why: Linux takes a read that skips ahead, even by one page, as random,
+// reads only the pages asked for, and waits for each. Skipping every hole
+// made an uncached start verify slower than a plain read on a file whose
+// data is broken up by small holes. Reading through the holes under
+// 64 KiB instead let the guest decide how much of sandboxd's memory a
+// verify fills: with one page written in every 64 KiB it read and cached
+// the whole file, and a limit on the holes joined did not stop that,
+// since once the reads looked sequential Linux's own readahead went on
+// through the rest of the holes. Asking for the data ahead keeps the
+// reads fast and caches only the data.
+//
+// It counts on readSparse reading every byte of ranges once, in order.
+type readAhead struct {
+	f      *os.File
+	r      io.ReaderAt
+	ranges []byteRange
+	next   int   // the first range not yet wholly asked for
+	from   int64 // ranges[next] is asked for up to here
+	ahead  int64 // bytes asked for and not yet read
+}
+
+func (a *readAhead) ReadAt(p []byte, off int64) (int, error) {
+	a.ahead -= int64(len(p))
+	// Ask again once half of what was asked for has been read, then up to
+	// readAheadBytes: one call per range, or per readAheadBytes/2 of a
+	// large one.
+	if a.ahead < readAheadBytes/2 {
+		for a.ahead < readAheadBytes && a.next < len(a.ranges) {
+			r := a.ranges[a.next]
+			start := max(r.start, a.from)
+			n := min(r.end-start, readAheadBytes-a.ahead)
+			if n <= 0 { // an empty or backward range, which readSparse refuses
+				a.next++
+				continue
+			}
+			adviseWillNeed(a.f, start, n)
+			a.ahead += n
+			a.from = start + n
+			if a.from == r.end {
+				a.next++
+			}
 		}
-		out = append(out, r)
 	}
-	return out
+	return a.r.ReadAt(p, off)
 }
 
 // writeZeros gives sum n zero bytes, or nothing when sum is nil.

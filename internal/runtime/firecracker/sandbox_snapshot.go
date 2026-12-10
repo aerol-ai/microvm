@@ -796,7 +796,7 @@ func copyFileSum(src, dst string, sum io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("create %s: %w", dst, err)
 	}
-	if err := copySparseSum(out, in, dataRanges(in, info.Size()), info.Size(), sum); err != nil {
+	if err := copySparseSum(out, readerOf(in), dataRanges(in, info.Size()), info.Size(), sum); err != nil {
 		_ = out.Close()
 		_ = os.Remove(dst)
 		return fmt.Errorf("copy %s to %s: %w", src, dst, err)

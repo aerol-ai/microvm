@@ -422,32 +422,123 @@ var sparseHashCases = []struct {
 	{"a small hole between data", 4 << 20, []sparseRun{
 		{1 << 20, pattern(60<<10, 11)}, {1<<20 + 68<<10, pattern(60<<10, 12)},
 	}},
+	// A guest that writes one page in every 64 KiB of its memory: every
+	// hole is small, and none may be read.
+	{"one page in every 64 KiB", 4 << 20, onePagePer64KRuns(4 << 20)},
 }
 
-func TestJoinSmallHoles(t *testing.T) {
+// readerAtFunc is an io.ReaderAt made of a function.
+type readerAtFunc func(p []byte, off int64) (int, error)
+
+func (f readerAtFunc) ReadAt(p []byte, off int64) (int, error) { return f(p, off) }
+
+// onePagePer64K is one 4 KiB range at the start of every 64 KiB of size:
+// a guest that writes one page in every 64 KiB of its memory.
+func onePagePer64K(size int64) []byteRange {
+	var ranges []byteRange
+	for off := int64(0); off < size; off += 64 << 10 {
+		ranges = append(ranges, byteRange{off, off + sparseBlockSize})
+	}
+	return ranges
+}
+
+// onePagePer64KRuns is onePagePer64K as the runs of a file.
+func onePagePer64KRuns(size int64) []sparseRun {
+	var runs []sparseRun
+	for i, r := range onePagePer64K(size) {
+		runs = append(runs, sparseRun{r.start, pattern(sparseBlockSize, byte(i))})
+	}
+	return runs
+}
+
+// mergeTouching joins ranges that touch, so two lists that cover the same
+// bytes compare equal.
+func mergeTouching(ranges []byteRange) []byteRange {
+	var out []byteRange
+	for _, r := range ranges {
+		if n := len(out); n > 0 && out[n-1].end == r.start {
+			out[n-1].end = r.end
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// readAhead asks the kernel to read the data ahead of each read, so an
+// uncached verify is not one waited-for read per range. It must ask for
+// each data byte once, in order, before it is read; never for a hole; not
+// more than readAheadBytes past the read, so what it asks for is still
+// cached when it is read; and once per range, or per half a window of a
+// large one, not per read.
+func TestReadAheadAsksForTheDataAheadOnly(t *testing.T) {
 	const k = 1 << 10
 	for _, tc := range []struct {
-		name     string
-		in, want []byteRange
+		name   string
+		size   int64
+		ranges []byteRange
 	}{
-		{"nothing", nil, nil},
-		{"one range", []byteRange{{0, 4 * k}}, []byteRange{{0, 4 * k}}},
-		{"a hole under smallHole is joined", []byteRange{{0, 4 * k}, {8 * k, 12 * k}}, []byteRange{{0, 12 * k}}},
-		{"a hole of smallHole stays", []byteRange{{0, 4 * k}, {4*k + smallHole, 8*k + smallHole}}, []byteRange{{0, 4 * k}, {4*k + smallHole, 8*k + smallHole}}},
-		{"joins chain", []byteRange{{0, 4 * k}, {8 * k, 12 * k}, {16 * k, 20 * k}, {1 << 20, 1<<20 + 4*k}}, []byteRange{{0, 20 * k}, {1 << 20, 1<<20 + 4*k}}},
+		{"all hole", 1 << 20, nil},
+		{"one large range", 64 << 20, []byteRange{{0, 64 << 20}}},
+		{"one page per 64 KiB", 32 << 20, onePagePer64K(32 << 20)},
+		{"ranges of every size", 64 << 20, []byteRange{
+			{4 * k, 8 * k}, {1 << 20, 9 << 20}, {9<<20 + 4*k, 9<<20 + 8*k}, {20 << 20, 20<<20 + 5*k}, {21 << 20, 64 << 20},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := joinSmallHoles(tc.in)
-			if len(got) != len(tc.want) {
-				t.Fatalf("joinSmallHoles(%v) = %v, want %v", tc.in, got, tc.want)
+			orig := adviseWillNeed
+			t.Cleanup(func() { adviseWillNeed = orig })
+			var asked []byteRange
+			var askedBytes, readBytes int64
+			adviseWillNeed = func(_ *os.File, off, n int64) {
+				asked = append(asked, byteRange{off, off + n})
+				askedBytes += n
+			}
+			var dataBytes int64
+			for _, r := range tc.ranges {
+				dataBytes += r.end - r.start
+			}
+			src := &readAhead{ranges: tc.ranges, r: readerAtFunc(func(p []byte, off int64) (int, error) {
+				readBytes += int64(len(p))
+				// Both walk the same ranges in order, so the read is
+				// covered when as many bytes were asked for as read.
+				if askedBytes < readBytes {
+					t.Fatalf("read [%d, %d) before it was asked for (%d asked, %d read)", off, off+int64(len(p)), askedBytes, readBytes)
+				}
+				if askedBytes-readBytes > readAheadBytes {
+					t.Fatalf("%d bytes asked for past the read, want at most %d", askedBytes-readBytes, readAheadBytes)
+				}
+				return len(p), nil
+			})}
+			if err := readSparse(src, tc.ranges, tc.size, nil, nil); err != nil {
+				t.Fatalf("readSparse: %v", err)
+			}
+			got, want := mergeTouching(asked), mergeTouching(tc.ranges)
+			if len(got) != len(want) {
+				t.Fatalf("asked for %v, want the data ranges %v", got, want)
 			}
 			for i := range got {
-				if got[i] != tc.want[i] {
-					t.Fatalf("joinSmallHoles(%v) = %v, want %v", tc.in, got, tc.want)
+				if got[i] != want[i] {
+					t.Fatalf("asked for %v, want the data ranges %v", got, want)
 				}
+			}
+			if most := int64(len(tc.ranges)) + dataBytes/(readAheadBytes/2) + 1; int64(len(asked)) > most {
+				t.Fatalf("%d calls, want at most %d", len(asked), most)
 			}
 		})
 	}
+	// A range out of order is refused by readSparse, not hidden by the
+	// readahead: zeros must never be hashed in place of data.
+	t.Run("ranges out of order", func(t *testing.T) {
+		orig := adviseWillNeed
+		t.Cleanup(func() { adviseWillNeed = orig })
+		adviseWillNeed = func(*os.File, int64, int64) {}
+		ranges := []byteRange{{0, 100 * k}, {10 * k, 50 * k}}
+		src := &readAhead{ranges: ranges, r: bytes.NewReader(pattern(100*k, 1))}
+		if err := readSparse(src, ranges, 100*k, sha256.New(), nil); err == nil || !strings.Contains(err.Error(), "out of order") {
+			t.Fatalf("err = %v, want the ranges refused", err)
+		}
+	})
 }
 
 // sparseContent is a case's bytes, as a plain read gives them, and its runs
@@ -532,10 +623,62 @@ func writeSparseFile(t *testing.T, path string, size int64, runs []sparseRun) {
 	}
 }
 
+// countReads makes hashFile and the copies read through a counter until
+// the test ends, and returns what has been read through it so far.
+func countReads(t *testing.T) func() int64 {
+	t.Helper()
+	orig := readerOf
+	t.Cleanup(func() { readerOf = orig })
+	var counters []*countingReaderAt
+	readerOf = func(f *os.File) io.ReaderAt {
+		c := &countingReaderAt{r: orig(f)}
+		counters = append(counters, c)
+		return c
+	}
+	return func() int64 {
+		var n int64
+		for _, c := range counters {
+			n += c.n
+		}
+		return n
+	}
+}
+
+// recordAsks records, until the test ends, the ranges hashFile asks the
+// kernel to read ahead, and still asks.
+func recordAsks(t *testing.T) *[]byteRange {
+	t.Helper()
+	orig := adviseWillNeed
+	t.Cleanup(func() { adviseWillNeed = orig })
+	asked := new([]byteRange)
+	adviseWillNeed = func(f *os.File, off, n int64) {
+		*asked = append(*asked, byteRange{off, off + n})
+		orig(f, off, n)
+	}
+	return asked
+}
+
+// writtenBytes is the bytes of the blocks runs were written to, each run
+// rounded out to whole blocks and the last block cut at size: what a
+// filesystem that keeps holes lists as data.
+func writtenBytes(size int64, runs []sparseRun) int64 {
+	blocks := map[int64]bool{}
+	for _, r := range runs {
+		for b := r.off / sparseBlockSize; b*sparseBlockSize < r.off+int64(len(r.data)); b++ {
+			blocks[b] = true
+		}
+	}
+	var n int64
+	for b := range blocks {
+		n += min(sparseBlockSize, size-b*sparseBlockSize)
+	}
+	return n
+}
+
 // The same on real files: hashFile and copyFileHashed give the digest and
 // size io.Copy does, and the copy holds the same bytes. Where the
-// filesystem keeps holes (Linux, where Firecracker runs), the hash reads
-// no more than the blocks that were written.
+// filesystem keeps holes (Linux, where Firecracker runs), the hash and the
+// copy read no more than the blocks that were written.
 func TestHashFileMatchesAPlainRead(t *testing.T) {
 	for _, tc := range sparseHashCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -545,10 +688,13 @@ func TestHashFileMatchesAPlainRead(t *testing.T) {
 			want := fileDigest(t, src)
 			wantHex := hex.EncodeToString(want[:])
 
+			read := countReads(t)
+			asked := recordAsks(t)
 			got, n, err := hashFile(src)
 			if err != nil {
 				t.Fatalf("hashFile: %v", err)
 			}
+			hashRead := read()
 			if got != wantHex || n != tc.size {
 				t.Fatalf("hashFile = %s, %d; want %s, %d", got, n, wantHex, tc.size)
 			}
@@ -556,6 +702,7 @@ func TestHashFileMatchesAPlainRead(t *testing.T) {
 			if err != nil {
 				t.Fatalf("copyFileHashed: %v", err)
 			}
+			copyRead := read() - hashRead
 			if sum.digest != wantHex || sum.size != tc.size {
 				t.Fatalf("copyFileHashed = %+v; want %s, %d", sum, wantHex, tc.size)
 			}
@@ -563,31 +710,18 @@ func TestHashFileMatchesAPlainRead(t *testing.T) {
 				t.Fatal("the copy's bytes differ from the source's")
 			}
 
-			f, err := os.Open(src)
-			if err != nil {
-				t.Fatal(err)
+			// Where the filesystem keeps holes (Linux), the hash and the
+			// copy read the written blocks and no hole. The hash asks the
+			// kernel to read ahead just what it reads.
+			if written := writtenBytes(tc.size, tc.runs); diskUseChecked && (hashRead > written || copyRead > written) {
+				t.Fatalf("of a %d-byte file with %d bytes of written blocks, the hash read %d bytes and the copy %d", tc.size, written, hashRead, copyRead)
 			}
-			defer f.Close()
-			// What hashFile reads, counted.
-			counted := &countingReaderAt{r: f}
-			if err := readSparse(counted, joinSmallHoles(dataRanges(f, tc.size)), tc.size, sha256.New(), nil); err != nil {
-				t.Fatal(err)
+			var askedBytes int64
+			for _, r := range *asked {
+				askedBytes += r.end - r.start
 			}
-			// The written blocks (each run rounded out to whole blocks),
-			// and the holes under 64 KiB between them. Spelled out here,
-			// not with joinSmallHoles, so a change there shows.
-			var written, lastEnd int64
-			for i, r := range tc.runs {
-				start := r.off - r.off%sparseBlockSize
-				end := min((r.off+int64(len(r.data))+sparseBlockSize-1)/sparseBlockSize*sparseBlockSize, tc.size)
-				if i > 0 && start-lastEnd < 64<<10 {
-					written += start - lastEnd
-				}
-				written += end - start
-				lastEnd = end
-			}
-			if diskUseChecked && counted.n > written {
-				t.Fatalf("the hash read %d bytes of a %d-byte file with %d bytes of written blocks and small holes", counted.n, tc.size, written)
+			if askedBytes != hashRead {
+				t.Fatalf("the hash read %d bytes and asked for %d ahead (%v), want the same", hashRead, askedBytes, *asked)
 			}
 		})
 	}
@@ -623,6 +757,32 @@ func TestReadSparseRefusesBadInput(t *testing.T) {
 	}
 	t.Run("a directory is not hashed", func(t *testing.T) {
 		if _, _, err := hashFile(t.TempDir()); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("a failed stat", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "f")
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		orig := statFile
+		t.Cleanup(func() { statFile = orig })
+		statFile = func(*os.File) (os.FileInfo, error) { return nil, errors.New("stat boom") }
+		if _, _, err := hashFile(path); err == nil || !strings.Contains(err.Error(), "stat "+path+": stat boom") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("a failed read", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "f")
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		orig := readerOf
+		t.Cleanup(func() { readerOf = orig })
+		readerOf = func(*os.File) io.ReaderAt {
+			return readerAtFunc(func([]byte, int64) (int, error) { return 0, errors.New("read boom") })
+		}
+		if _, _, err := hashFile(path); err == nil || !strings.Contains(err.Error(), "read "+path+": read at 0: read boom") {
 			t.Fatalf("err = %v", err)
 		}
 	})
