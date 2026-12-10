@@ -97,15 +97,22 @@ func (h *handlers) clusterBuildImageWrap(w http.ResponseWriter, r *http.Request)
 		NodeID: target.NodeID, APIURL: target.APIURL, InternalURL: target.InternalURL,
 	}
 	status, header, body, err := h.runImageBuildOnTarget(c, r, raw, member, false)
+	// The answers name no node (tenants never see node names), and the
+	// call's own error stays in the log: it can name the build node's
+	// internal address. The build node's answer is the build's own error,
+	// so it is passed on.
 	if err != nil {
 		if h.deps.Logger != nil {
 			h.deps.Logger.Warn("cluster image build failed", "node", target.NodeID, "err", err)
 		}
-		apihttp.WriteError(w, http.StatusBadGateway, "cluster image build failed on "+target.NodeID+": "+err.Error())
+		apihttp.WriteError(w, http.StatusBadGateway, "cluster image build failed: the call to the build node failed")
 		return
 	}
 	if status != http.StatusOK {
-		apihttp.WriteError(w, http.StatusBadGateway, "cluster image build failed on "+target.NodeID+": "+strings.TrimSpace(string(body)))
+		if h.deps.Logger != nil {
+			h.deps.Logger.Warn("cluster image build failed", "node", target.NodeID, "status", status)
+		}
+		apihttp.WriteError(w, http.StatusBadGateway, "cluster image build failed: "+strings.TrimSpace(string(body)))
 		return
 	}
 	var built buildImageResponse
@@ -156,7 +163,7 @@ func (h *handlers) runImageBuildOnTarget(c cluster.Client, parent *http.Request,
 	if ct := parent.Header.Get("Content-Type"); ct != "" {
 		req.Header.Set("Content-Type", ct)
 	}
-	resp, err := client.Do(req)
+	resp, err := cluster.DoPeer(client, req)
 	if err != nil {
 		return 0, nil, nil, err
 	}

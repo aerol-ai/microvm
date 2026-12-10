@@ -184,7 +184,7 @@ func TestLift3TLSForwardCapacityNew(t *testing.T) {
 		t.Fatal("claimed peer mismatch")
 	}
 
-	pc := newProxyCache()
+	pc := newProxyCache(nil)
 	if _, err := pc.getForPeer("", "https://peer.internal", http.DefaultTransport); err == nil {
 		t.Fatal("empty peer id")
 	}

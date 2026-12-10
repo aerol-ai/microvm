@@ -1201,8 +1201,11 @@ func (c *Cluster) admitReservationCommand(cmd command) error {
 // confidential: a router on an older build of main picked it.
 type plainNitroOwnerError struct{ worker string }
 
+// Error names no worker: the leader's refusal reaches the tenant (Classify
+// answers ErrNoPlacementTarget with its text), and tenants never see node
+// names. plainNitroOwnerRefusal logs the worker.
 func (e *plainNitroOwnerError) Error() string {
-	return "worker " + e.worker + " runs firecracker-nitro only as confidential guests"
+	return "the reserved worker runs firecracker-nitro only as confidential guests"
 }
 
 // plainNitroOwnerRefusal is the leader's answer to a plainNitroOwnerError.
@@ -1211,6 +1214,10 @@ func (e *plainNitroOwnerError) Error() string {
 // it is the 409 placement gives, since waiting does not change a node's
 // mode. One fleet read, on this refusal only.
 func (c *Cluster) plainNitroOwnerRefusal(e *plainNitroOwnerError) error {
+	if c.logger != nil {
+		c.logger.Warn("cluster: a plain firecracker-nitro create was reserved on a worker that runs only confidential guests",
+			"worker", e.worker)
+	}
 	for _, m := range c.membersWithCapacity() {
 		if m.Alive && CanOwnSandboxRole(m.Role) && hasCapacitySnapshot(m.Capacity) && !m.Capacity.ConfidentialGuests &&
 			offersRuntime(m.Capacity, models.RuntimeFirecrackerNitro) {

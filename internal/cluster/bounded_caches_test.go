@@ -145,7 +145,7 @@ func TestCapacityLeaseRetiresDepartedNodes(t *testing.T) {
 // so a retired peer — or a peer whose advertised URL changed — left an entry
 // behind forever.
 func TestProxyCacheRetiresDepartedPeers(t *testing.T) {
-	pc := newProxyCache()
+	pc := newProxyCache(nil)
 	rt := http.DefaultTransport
 	for i := range 50 {
 		id := fmt.Sprintf("peer-%02d", i)

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -355,5 +356,35 @@ func TestSnapshotTagCreateForwardedToHomeKeepsOwnerChecks(t *testing.T) {
 				t.Fatalf("home did not record the placement of %s", resp.Sandbox.ID)
 			}
 		})
+	}
+}
+
+// The create-from-snapshot twin of WrapSnapshot's lookup refusal: when the
+// snapshot-home index cannot be read, the create answers the same fixed
+// words, with the same 503 and Retry-After as before. The index error can
+// name a server's internal address (on a worker or a gateway node the
+// lookup is a call to a server), so it goes to the log, never the answer.
+func TestPrepareSnapshotHomeLookupFailureNamesNoAddress(t *testing.T) {
+	tag := docker.SnapshotImageTagForOwner("tenant-a", "demo")
+	stub := &snapshotHomeStub{
+		clusterStub: &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")},
+		lookupErr:   errors.New(`Post "https://10.0.3.17:7443/internal/snapshot-home": dial tcp 10.0.3.17:7443: connect: connection refused`),
+	}
+	svc, _ := newCreateService(t, stub, false)
+	r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil).WithContext(tenantCtx("tenant-a"))
+	w := httptest.NewRecorder()
+	decision, ok := Prepare(w, r, svc, models.CreateSandboxRequest{Image: tag}, func(rw http.ResponseWriter, code int, errCode, msg string) {
+		apihttp.WriteErrorCode(rw, code, errCode, msg)
+	}, PrepareOptions{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if ok || decision.ReservationID != "" {
+		t.Fatalf("Prepare = (%+v, %v), want a refusal", decision, ok)
+	}
+	var body models.ErrorResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &body)
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != strconv.Itoa(cluster.CapacityRetryAfterSeconds) {
+		t.Fatalf("answer = %d (Retry-After %q), want 503 with Retry-After %d", w.Code, w.Header().Get("Retry-After"), cluster.CapacityRetryAfterSeconds)
+	}
+	if body.Error != "cluster: snapshot home lookup failed; retry shortly" || strings.Contains(w.Body.String(), "10.0.3.17") {
+		t.Fatalf("answer = %q, want the fixed words and no address", w.Body.String())
 	}
 }

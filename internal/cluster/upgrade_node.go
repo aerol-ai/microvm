@@ -655,7 +655,7 @@ func (u *upgradeNode) copyFrom(ctx context.Context, m Member, sum string) (io.Re
 	if u.patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+u.patToken)
 	}
-	resp, err := client.Do(req)
+	resp, err := DoPeer(&client, req)
 	if err != nil {
 		return nil, true, fmt.Errorf("copy from %s: %w", m.NodeID, err)
 	}

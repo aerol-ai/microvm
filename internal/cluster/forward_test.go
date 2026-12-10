@@ -21,7 +21,7 @@ func newForwardingCluster(t *testing.T, mtlsTransport http.RoundTripper) *Cluste
 	}
 	return &Cluster{
 		internalClient: &http.Client{Transport: mtlsTransport},
-		mtlsProxies:    newProxyCache(),
+		mtlsProxies:    newProxyCache(nil),
 	}
 }
 
