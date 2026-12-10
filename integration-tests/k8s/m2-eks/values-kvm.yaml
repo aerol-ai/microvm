@@ -9,6 +9,14 @@ worker:
     enabled: true
     backend: kvm
     warmPool: { depth: 4 }
+  # The store's WAL size limit (worker.database.walSizeLimit): off, as the
+  # chart ships it. 0 cuts the WAL back after each checkpoint, so the warm
+  # creates after pause/resume, which pushes the WAL out of the agent's
+  # page cache, read nothing back from disk (m2e-1210a: warm p50 95.9 ms
+  # before pause/resume, 103.8 after, about 47 disk reads per create).
+  # M2E_DB_WAL_LIMIT=0 turns it on for a run (install adds it with
+  # --set-string); or uncomment this line.
+  # database: { walSizeLimit: 0 }
 cluster:
   workerPools:
     - name: firecracker-kvm
