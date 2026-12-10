@@ -45,7 +45,7 @@ func decodeUpgradePrepare(w http.ResponseWriter, r *http.Request) (upgradewire.U
 
 // nodeUpgradePrepareStart is POST /v1/node/upgrade-prepare: 202 with a new
 // run, 200 with the run there is (one running, or the latest when the
-// request names its op).
+// request names its op and that run was not Unfinished).
 func (h *handlers) nodeUpgradePrepareStart(w http.ResponseWriter, r *http.Request) {
 	req, ok := decodeUpgradePrepare(w, r)
 	if !ok {
@@ -56,15 +56,9 @@ func (h *handlers) nodeUpgradePrepareStart(w http.ResponseWriter, r *http.Reques
 
 func (h *handlers) startLocalUpgradePrepare(w http.ResponseWriter, r *http.Request, req upgradewire.UpgradePrepareRequest) {
 	st, started, err := h.deps.Service.StartUpgradePrepare(r.Context(), req)
-	switch {
-	case errors.Is(err, upgradewire.ErrBadUpgradePrepareRequest):
-		writeNodeUpgradeError(w, http.StatusBadRequest, upgradewire.ErrorResponse{Error: "invalid_request", Reason: err.Error()})
-		return
-	case errors.Is(err, service.ErrUpgradePrepareStopping):
-		writeNodeUpgradeError(w, http.StatusServiceUnavailable, upgradewire.ErrorResponse{Error: "stopping", Reason: err.Error()})
-		return
-	case err != nil:
-		writeNodeUpgradeError(w, http.StatusInternalServerError, upgradewire.ErrorResponse{Error: "internal", Reason: err.Error()})
+	if err != nil {
+		code, ans := upgradePrepareRefusal(err)
+		writeNodeUpgradeError(w, code, ans)
 		return
 	}
 	auditlog.NoteTarget(r.Context(), st.Op)
@@ -73,6 +67,18 @@ func (h *handlers) startLocalUpgradePrepare(w http.ResponseWriter, r *http.Reque
 		code = http.StatusAccepted
 	}
 	apihttp.WriteJSON(w, code, st)
+}
+
+// upgradePrepareRefusal is the answer to a run the service did not start:
+// 400 for a request it cannot take, 503 while sandboxd stops, 500 else.
+func upgradePrepareRefusal(err error) (int, upgradewire.ErrorResponse) {
+	switch {
+	case errors.Is(err, upgradewire.ErrBadUpgradePrepareRequest):
+		return http.StatusBadRequest, upgradewire.ErrorResponse{Error: "invalid_request", Reason: err.Error()}
+	case errors.Is(err, service.ErrUpgradePrepareStopping):
+		return http.StatusServiceUnavailable, upgradewire.ErrorResponse{Error: "stopping", Reason: err.Error()}
+	}
+	return http.StatusInternalServerError, upgradewire.ErrorResponse{Error: "internal", Reason: err.Error()}
 }
 
 // nodeUpgradePrepareStatus is GET /v1/node/upgrade-prepare: the latest run,

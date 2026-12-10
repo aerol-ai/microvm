@@ -4,13 +4,19 @@ import (
 	"context"
 	"errors"
 	"expvar"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/runtime"
 	storepkg "github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/caddy"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
@@ -27,10 +33,20 @@ type flushRuntime struct {
 	readErr    map[string]error
 	tick       time.Time
 	// onStart runs at each Start, before it answers; a test blocks in it
-	// or moves the run's clock.
+	// or moves the run's clock. onStop runs at each Stop, before it acts.
 	onStart func(id string)
+	onStop  func(id string)
 	// stopFails is how many of the next Stops fail.
 	stopFails int
+	// up: the VMs a Start began and no Stop ended, as Inspect answers.
+	// Inspect answers as the Firecracker driver does: started for one that
+	// runs, nil for one it does not have; inspectNotFound answers that
+	// with ErrInstanceNotFound instead, inspectErr fails it, and
+	// inspectHides answers nil for one that runs.
+	up              map[string]bool
+	inspectNotFound bool
+	inspectErr      error
+	inspectHides    bool
 }
 
 type flushStop struct {
@@ -45,6 +61,7 @@ func newFlushRuntime() *flushRuntime {
 		cannotSync:       map[string]bool{},
 		readErr:          map[string]error{},
 		tick:             time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		up:               map[string]bool{},
 	}
 }
 
@@ -72,10 +89,43 @@ func (f *flushRuntime) Start(ctx context.Context, ref string) (*models.SandboxRu
 	if hook != nil {
 		hook(ref)
 	}
-	return f.recordingRuntime.Start(ctx, ref)
+	st, err := f.recordingRuntime.Start(ctx, ref)
+	if err == nil {
+		f.mu.Lock()
+		f.up[ref] = true
+		f.mu.Unlock()
+	}
+	return st, err
+}
+
+func (f *flushRuntime) Inspect(_ context.Context, ref string) (*models.SandboxRuntimeState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case f.inspectErr != nil:
+		return nil, f.inspectErr
+	case f.up[ref] && !f.inspectHides:
+		return &models.SandboxRuntimeState{SandboxID: ref, Status: models.SandboxStatusStarted}, nil
+	case f.inspectNotFound:
+		return nil, fmt.Errorf("vm %s: %w", ref, runtime.ErrInstanceNotFound)
+	}
+	return nil, nil
+}
+
+// running reports whether ref's VM runs, by the fake's own account.
+func (f *flushRuntime) running(ref string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.up[ref]
 }
 
 func (f *flushRuntime) Stop(ctx context.Context, ref string) error {
+	f.mu.Lock()
+	hook := f.onStop
+	f.mu.Unlock()
+	if hook != nil {
+		hook(ref)
+	}
 	f.mu.Lock()
 	if f.stopFails > 0 {
 		f.stopFails--
@@ -90,6 +140,7 @@ func (f *flushRuntime) Stop(ctx context.Context, ref string) error {
 	defer f.mu.Unlock()
 	f.tick = f.tick.Add(time.Hour)
 	f.stops[ref] = flushStop{unflushed: f.cannotSync[ref], at: f.tick}
+	delete(f.up, ref)
 	return nil
 }
 
@@ -508,6 +559,9 @@ func TestUpgradePrepareBudgetStopsCleanly(t *testing.T) {
 	if got.Found != 3 || got.Flushed != 1 || got.Left != 2 || !got.BudgetEnded || got.Budget != "30s" {
 		t.Fatalf("run = %+v", got)
 	}
+	if names := got.LeftSandboxes; len(names) != 2 || names[0] != "sb-b" || names[1] != "sb-c" {
+		t.Fatalf("left named %v, want sb-b and sb-c", names)
+	}
 	if refs := fire.started(); len(refs) != 1 || refs[0] != "sb-a" {
 		t.Fatalf("started %v, want only the first", refs)
 	}
@@ -530,6 +584,9 @@ func TestUpgradePrepareBudgetStopsCleanly(t *testing.T) {
 	got = waitPrepare(t, svc2)
 	if got.Left != 2 || !got.BudgetEnded || len(fire2.started()) != 0 {
 		t.Fatalf("run = %+v, started %v", got, fire2.started())
+	}
+	if names := got.LeftSandboxes; len(names) != 2 || names[0] != "sb-held" || names[1] != "sb-next" {
+		t.Fatalf("left named %v, want the one whose lock it waited for, then the rest", names)
 	}
 }
 
@@ -885,7 +942,7 @@ func TestUpgradePrepareClusterReadFailure(t *testing.T) {
 	svc.cfg.EnableCluster = true
 	startPrepare(t, svc, upgradewire.UpgradePrepareRequest{})
 	got := waitPrepare(t, svc)
-	if got.RunError == "" || got.Found != 1 || got.Left != 1 || len(fire.started()) != 0 {
+	if got.RunError == "" || got.Found != 1 || got.Left != 1 || len(got.LeftSandboxes) != 1 || got.LeftSandboxes[0] != "sb-1" || len(fire.started()) != 0 {
 		t.Fatalf("run = %+v, started %v", got, fire.started())
 	}
 }
@@ -898,5 +955,208 @@ func TestUpgradePrepareFailuresAreCapped(t *testing.T) {
 	}
 	if st.Failed != upgradewire.MaxUpgradePrepareFailures+5 || len(st.Failures) != upgradewire.MaxUpgradePrepareFailures {
 		t.Fatalf("failed %d, listed %d", st.Failed, len(st.Failures))
+	}
+}
+
+// The sandboxes a run left are named, the first MaxUpgradePrepareLeft of
+// them, so whoever reads the status knows which boot fresh after the swap.
+func TestUpgradePrepareLeftAreNamedAndCapped(t *testing.T) {
+	st := upgradewire.UpgradePrepareStatus{}
+	flushOutcome{kind: flushLeft}.count(&st, "sb-in-hand")
+	var rest []string
+	for i := range upgradewire.MaxUpgradePrepareLeft + 5 {
+		rest = append(rest, "sb-"+strconv.Itoa(i))
+	}
+	leave(&st, rest...)
+	if st.Left != upgradewire.MaxUpgradePrepareLeft+6 || len(st.LeftSandboxes) != upgradewire.MaxUpgradePrepareLeft ||
+		st.LeftSandboxes[0] != "sb-in-hand" || st.LeftSandboxes[1] != "sb-0" {
+		t.Fatalf("left %d, named %v", st.Left, st.LeftSandboxes)
+	}
+}
+
+// caddyAnswering500 makes svc's Caddy answer every call 500: a start's
+// public route sync fails after the runtime started the VM.
+func caddyAnswering500(t *testing.T, svc *Service) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	svc.cfg.EnableCaddy = true
+	svc.cfg.CaddyAdminURL = server.URL
+	svc.cfg.CaddyServerID = "srv0"
+	svc.cfg.Domain = "sandbox.example.com"
+	svc.cfg.HTTPClientTimeout = time.Second
+	svc.caddy = caddy.New(svc.cfg)
+}
+
+// A start that fails is not taken as one that left the VM down. Some steps
+// after the runtime started it (the public route sync, the run-state
+// write) fail without stopping it, and the row still says stopped. The
+// runtime says whether it runs; one that runs, or may (the runtime cannot
+// say), is stopped, and the row gets its stop back. A VM the run reports
+// as not running does not run.
+func TestUpgradePrepareStartFailsAfterTheVMStarted(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// set up the failure: caddy500 fails the route sync after the
+		// VM started; startErr fails the runtime's own start.
+		caddy500, rowStarted, hides, notFound bool
+		startErr, inspectErr                  error
+		stopFails                             int
+		wantStops                             int
+		wantRunning                           bool
+		wantErr                               string
+	}{
+		{name: "the route sync fails; the row still says stopped", caddy500: true, wantStops: 1, wantErr: "start: "},
+		{name: "the row says started; the runtime does not show it", caddy500: true, rowStarted: true, hides: true, wantStops: 1, wantErr: "start: "},
+		{name: "the runtime cannot say: the stop is tried", startErr: errors.New("no memory"), inspectErr: errors.New("api socket: timeout"), wantStops: 1, wantErr: "start: no memory"},
+		{name: "the runtime cannot say and the stop fails twice", startErr: errors.New("no memory"), inspectErr: errors.New("api socket: timeout"), stopFails: 2,
+			wantRunning: true, wantErr: "start: no memory; then stop: pause failed"},
+		{name: "the runtime does not have it", startErr: errors.New("no memory"), notFound: true, wantErr: "start: no memory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st, fire := newFlushHarness(t)
+			ctx := context.Background()
+			if tc.caddy500 {
+				caddyAnswering500(t, svc)
+			}
+			sb := stoppedForFlush("sb-public")
+			sb.AllowPublicTraffic = boolPtr(true)
+			createFlushRow(t, st, sb)
+			fire.keep(sb.ID, true, 1)
+			fire.recordingRuntime.startErr = tc.startErr
+			fire.inspectErr, fire.inspectHides, fire.inspectNotFound, fire.stopFails = tc.inspectErr, tc.hides, tc.notFound, tc.stopFails
+			if tc.rowStarted {
+				// As the run-state write would, before a later step fails.
+				fire.onStart = func(id string) {
+					if err := st.UpdateStatus(ctx, id, models.SandboxStatusStarted, sb.LastError); err != nil {
+						t.Errorf("UpdateStatus: %v", err)
+					}
+				}
+			}
+
+			startPrepare(t, svc, upgradewire.UpgradePrepareRequest{})
+			got := waitPrepare(t, svc)
+			if got.Found != 1 || got.Failed != 1 || len(got.Failures) != 1 {
+				t.Fatalf("run = %+v", got)
+			}
+			f := got.Failures[0]
+			if f.SandboxID != sb.ID || f.Running != tc.wantRunning || !strings.Contains(f.Error, tc.wantErr) {
+				t.Fatalf("failure = %+v, want running=%v and %q", f, tc.wantRunning, tc.wantErr)
+			}
+			if fire.running(sb.ID) && !f.Running {
+				t.Fatalf("the VM runs, and the run says it does not: %+v", f)
+			}
+			fire.recordingRuntime.mu.Lock()
+			stops := len(fire.recordingRuntime.stopRefs)
+			fire.recordingRuntime.mu.Unlock()
+			if stops != tc.wantStops {
+				t.Fatalf("runtime stops = %d, want %d", stops, tc.wantStops)
+			}
+			if tc.wantRunning {
+				return
+			}
+			row, err := st.Get(ctx, sb.ID)
+			if err != nil || row.Status != models.SandboxStatusStopped || row.StatusReason != models.StatusReasonIdle ||
+				row.ExitCode == nil || *row.ExitCode != 137 || row.LastError != "an earlier start failed" {
+				t.Fatalf("row = %+v %v, want the stop it had", row, err)
+			}
+		})
+	}
+}
+
+// A fleet suspend that lands while the flush holds a sandbox its user had
+// stopped would mark it (StopByOwner marks before it takes the lock, and
+// the flush made it look started), and the owner's restore would then
+// start it. The flush clears a mark set while it held the sandbox.
+func TestUpgradePrepareClearsAFleetMarkItCaused(t *testing.T) {
+	svc, st, fire := newFlushHarness(t)
+	ctx := context.Background()
+	sb := stoppedForFlush("sb-user-stopped")
+	sb.OwnerRef = "acct-x"
+	sb.StatusReason = models.StatusReasonUserStop
+	sb.ExitCode = nil
+	createFlushRow(t, st, sb)
+	fire.keep(sb.ID, true, 1)
+
+	errc := make(chan error, 1)
+	var once sync.Once
+	fire.onStop = func(id string) {
+		once.Do(func() {
+			// The row says started: the suspend marks it, then waits for
+			// the lock the flush holds.
+			go func() { errc <- svc.StopByOwner(ctx, "acct-x") }()
+			deadline := time.Now().Add(10 * time.Second)
+			for time.Now().Before(deadline) {
+				if row, err := st.Get(ctx, id); err == nil && row.FleetSuspended {
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			t.Errorf("the suspend never marked the row")
+		})
+	}
+	startPrepare(t, svc, upgradewire.UpgradePrepareRequest{})
+	if got := waitPrepare(t, svc); got.Flushed != 1 {
+		t.Fatalf("run = %+v", got)
+	}
+	if err := <-errc; err != nil {
+		t.Fatalf("StopByOwner: %v", err)
+	}
+	row, err := st.Get(ctx, sb.ID)
+	if err != nil || row.FleetSuspended || row.Status != models.SandboxStatusStopped {
+		t.Fatalf("after the flush and the suspend: %+v %v, want stopped with no fleet mark", row, err)
+	}
+	if err := svc.RestoreByOwner(ctx, "acct-x"); err != nil {
+		t.Fatalf("RestoreByOwner: %v", err)
+	}
+	if row, _ := st.Get(ctx, sb.ID); row.Status != models.SandboxStatusStopped {
+		t.Fatalf("the owner's restore started a sandbox its user had stopped: %s", row.Status)
+	}
+}
+
+// A run that its budget cut short is not the end of its op: the same op
+// again starts a run for what it left. What the first run did, or tried,
+// is not done again, and once nothing is left the op answers its run.
+func TestUpgradePrepareSameOpAfterBudgetTriesTheRest(t *testing.T) {
+	svc, st, fire := newFlushHarness(t)
+	var clockMu sync.Mutex
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	svc.upgradePrep.clock = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	for i, id := range []string{"sb-a", "sb-b", "sb-c"} {
+		createFlushRow(t, st, stoppedForFlush(id))
+		fire.keep(id, true, i)
+	}
+	fire.onStart = func(string) {
+		clockMu.Lock()
+		now = now.Add(time.Hour)
+		clockMu.Unlock()
+	}
+	startPrepare(t, svc, upgradewire.UpgradePrepareRequest{Op: "swap-v0.7.3", Budget: "30s"})
+	first := waitPrepare(t, svc)
+	if first.Flushed != 1 || first.Left != 2 || !first.Unfinished() || !strings.Contains(first.Summary(), "left: sb-b, sb-c") {
+		t.Fatalf("first run = %+v (%s)", first, first.Summary())
+	}
+	fire.mu.Lock()
+	fire.onStart = nil
+	fire.mu.Unlock()
+	if _, started := startPrepare(t, svc, upgradewire.UpgradePrepareRequest{Op: "swap-v0.7.3", Budget: "1h"}); !started {
+		t.Fatal("the same op after a run that left sandboxes started nothing")
+	}
+	second := waitPrepare(t, svc)
+	if second.Op != "swap-v0.7.3" || second.Found != 2 || second.Flushed != 2 || second.Left != 0 || second.Unfinished() {
+		t.Fatalf("second run = %+v", second)
+	}
+	if refs := fire.started(); len(refs) != 3 || refs[1] != "sb-b" || refs[2] != "sb-c" {
+		t.Fatalf("started %v, want each sandbox once", refs)
+	}
+	// Nothing left: the op answers its run and starts nothing.
+	if again, started := startPrepare(t, svc, upgradewire.UpgradePrepareRequest{Op: "swap-v0.7.3"}); started || again.Flushed != 2 {
+		t.Fatalf("third call = %+v started=%v", again, started)
 	}
 }

@@ -96,6 +96,17 @@ func TestStopUnflushedOnlyReads(t *testing.T) {
 	if got, _, err := d.StopUnflushed(id); err != nil || got {
 		t.Fatalf("StopUnflushed = %v, %v; want the flushed stop in place", got, err)
 	}
+	// <dir> in place with no manifest is not the crash's shape (that one
+	// has no <dir>): the .old beside it is not read, and there is no stop.
+	other := "sb-dir-no-manifest"
+	writeTestManifest(t, d, other, sandboxSnapshotManifest{Version: 1, SandboxID: other, VsockCID: 3}, true)
+	dir, _, _, _, _, _ = d.sandboxSnapshotPaths(other)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := d.StopUnflushed(other); err != nil || got {
+		t.Fatalf("StopUnflushed = %v, %v; want no stop: the .old is read only when <dir> is gone", got, err)
+	}
 }
 
 func TestStopUnflushedRefusals(t *testing.T) {

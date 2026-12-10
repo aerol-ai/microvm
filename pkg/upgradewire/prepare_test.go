@@ -68,7 +68,7 @@ func TestUpgradePrepareWireNames(t *testing.T) {
 	}
 	at := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	st := UpgradePrepareStatus{Op: "op-1", State: PrepareDone, Budget: "2m30s", StartedAt: at, FinishedAt: &at,
-		Found: 6, AlreadyTried: 3, Flushed: 1, Unflushed: 1, Skipped: 1, Failed: 1, Left: 2, BudgetEnded: true,
+		Found: 6, AlreadyTried: 3, Flushed: 1, Unflushed: 1, Skipped: 1, Failed: 1, Left: 2, LeftSandboxes: []string{"sb-3", "sb-4"}, BudgetEnded: true,
 		RunError: "no list", Current: "sb-1",
 		Failures: []UpgradePrepareFailure{{SandboxID: "sb-2", Error: "boom", Running: true}}}
 	b, err = json.Marshal(st)
@@ -76,7 +76,7 @@ func TestUpgradePrepareWireNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := `{"op":"op-1","state":"done","budget":"2m30s","started_at":"2026-12-10T00:00:00Z","finished_at":"2026-12-10T00:00:00Z",` +
-		`"found":6,"already_tried":3,"flushed":1,"unflushed":1,"skipped":1,"failed":1,"left":2,"budget_ended":true,` +
+		`"found":6,"already_tried":3,"flushed":1,"unflushed":1,"skipped":1,"failed":1,"left":2,"left_sandboxes":["sb-3","sb-4"],"budget_ended":true,` +
 		`"run_error":"no list","current":"sb-1","failures":[{"sandbox_id":"sb-2","error":"boom","running":true}]}`
 	if string(b) != want {
 		t.Fatalf("status JSON\n got %s\nwant %s", b, want)
@@ -99,5 +99,33 @@ func TestUpgradePrepareSummary(t *testing.T) {
 	st = UpgradePrepareStatus{RunError: "read the placements: down"}
 	if got := st.Summary(); !strings.HasSuffix(got, " (read the placements: down)") {
 		t.Fatalf("Summary = %q", got)
+	}
+	// The sandboxes left are named; past the cap, counted.
+	st = UpgradePrepareStatus{Budget: "30s", Found: 3, Flushed: 1, Left: 2, LeftSandboxes: []string{"sb-b", "sb-c"}, BudgetEnded: true}
+	if got := st.Summary(); !strings.HasSuffix(got, "2 left; left: sb-b, sb-c (the 30s budget ran out)") {
+		t.Fatalf("Summary = %q", got)
+	}
+	st.Left = 25
+	if got := st.Summary(); !strings.Contains(got, "; left: sb-b, sb-c and 23 more (") {
+		t.Fatalf("Summary = %q", got)
+	}
+}
+
+// A done run is unfinished when it left sandboxes or could not run: the
+// same op then starts a new run for the rest.
+func TestUpgradePrepareUnfinished(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		st   UpgradePrepareStatus
+		want bool
+	}{
+		{"done, every sandbox reached", UpgradePrepareStatus{State: PrepareDone, Found: 2, Flushed: 2}, false},
+		{"done, some left", UpgradePrepareStatus{State: PrepareDone, Found: 2, Flushed: 1, Left: 1}, true},
+		{"done, could not run", UpgradePrepareStatus{State: PrepareDone, RunError: "no list"}, true},
+		{"running, some left so far", UpgradePrepareStatus{State: PrepareRunning, Left: 1}, false},
+	} {
+		if got := tc.st.Unfinished(); got != tc.want {
+			t.Errorf("%s: Unfinished = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

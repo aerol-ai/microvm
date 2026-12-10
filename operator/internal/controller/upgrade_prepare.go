@@ -28,9 +28,9 @@ import (
 // The run need not be fresh at the swap: a stop the running sandboxd makes
 // after it syncs its disks (A3).
 //
-// No state of its own: the op is the version, so every pass asks the node
-// for the same run, and the node answers that run, running or done, rather
-// than starting another.
+// No state of its own: the op is the version, so every pass finds the same
+// run on the node, running or done, and starts no other. A done run is
+// never run again for the rest it left: the budget bounds the wait once.
 
 // upgradePrepareGrace is how long past its budget a run may go before the
 // swap stops waiting for it: the sandbox in hand when the budget ends is
@@ -52,14 +52,24 @@ func upgradePrepareOp(version string) string {
 
 // upgradePrepare runs node n's pre-step before its swap to version, and
 // reports whether the swap waits for it. A node with nothing to flush
-// answers done in its first call, so it costs one admin API call.
+// answers done in its first call, so it costs two admin API calls: the
+// read, and the call that starts the run.
 func (r *NodeReconciler) upgradePrepare(ctx context.Context, c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod, version string, api AerolAPI) bool {
 	i := containerIndex(pod.Spec.Containers, AgentContainer)
 	if n.Spec.Role == v1.RoleGateway || i < 0 || pod.Spec.Containers[i].Image == ReleaseImage(c.Spec.Images.Registry, "aerolvm", version) {
 		// A gateway runs no sandboxes; nothing to swap is nothing to wait for.
 		return false
 	}
-	st, err := api.UpgradePrepare(ctx, n.Name, upgradewire.UpgradePrepareRequest{Op: upgradePrepareOp(version)})
+	op := upgradePrepareOp(version)
+	// Read first. A run of this op that is running or done is the answer,
+	// a done one that left sandboxes too: a POST of its op would start a
+	// new run for those (Unfinished), and every pass would hold the swap
+	// for one more budget. Asked only when the node has no run of this op
+	// (none yet, another op's, or a read that failed).
+	st, err := api.UpgradePrepareStatus(ctx, n.Name)
+	if err != nil || st.Op != op {
+		st, err = api.UpgradePrepare(ctx, n.Name, upgradewire.UpgradePrepareRequest{Op: op})
+	}
 	switch {
 	case aerolapi.IsStatus(err, http.StatusNotFound):
 		return false

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
@@ -28,7 +29,8 @@ import (
 //
 // The rules:
 //   - one run at a time per node; a call while one runs gets its progress,
-//     and a call with the op of the latest run gets that run;
+//     and a call with the op of the latest run gets that run, unless that
+//     run left sandboxes or could not run: then a new run does the rest;
 //   - one sandbox at a time, each re-read under its lifecycle lock: one its
 //     user started (or stopped again, flushed) meanwhile is skipped;
 //   - the sandbox's stop reason, exit code, wake setting, last error and
@@ -47,6 +49,10 @@ const upgradeFlushReason = "upgrade-flush"
 // The stop that follows has no deadline: A3's guest waits keep their caps
 // then, and a stop cut by a deadline can leave the VM running.
 const upgradeFlushStartTimeout = restartStartTimeout
+
+// upgradeFlushInspectTimeout bounds the runtime's answer, after a failed
+// start, to whether the VM runs (flushVMMayRun).
+const upgradeFlushInspectTimeout = 10 * time.Second
 
 // auditSubsystemUpgrade names the pre-step's audit records' caller.
 const auditSubsystemUpgrade = "upgrade"
@@ -109,6 +115,7 @@ func (p *upgradePrepare) snapshotLocked() upgradewire.UpgradePrepareStatus {
 func snapshotOf(run *upgradewire.UpgradePrepareStatus) upgradewire.UpgradePrepareStatus {
 	st := *run
 	st.Failures = append([]upgradewire.UpgradePrepareFailure(nil), run.Failures...)
+	st.LeftSandboxes = append([]string(nil), run.LeftSandboxes...)
 	if st.FinishedAt != nil {
 		at := *st.FinishedAt
 		st.FinishedAt = &at
@@ -125,8 +132,8 @@ func (p *upgradePrepare) update(f func(st *upgradewire.UpgradePrepareStatus)) {
 
 // StartUpgradePrepare starts a run with req's budget, or answers the run
 // there is: the running one (whatever req says), or the latest one when
-// req names its op. started reports a new run. A request it cannot take
-// is upgradewire.ErrBadUpgradePrepareRequest.
+// req names its op and that run reached every sandbox. started reports a
+// new run. A request it cannot take is upgradewire.ErrBadUpgradePrepareRequest.
 func (s *Service) StartUpgradePrepare(ctx context.Context, req upgradewire.UpgradePrepareRequest) (st upgradewire.UpgradePrepareStatus, started bool, err error) {
 	budget, err := req.Check()
 	if err != nil {
@@ -134,7 +141,10 @@ func (s *Service) StartUpgradePrepare(ctx context.Context, req upgradewire.Upgra
 	}
 	p := &s.upgradePrep
 	p.mu.Lock()
-	if p.latest != nil && (p.latest.State == upgradewire.PrepareRunning || (req.Op != "" && req.Op == p.latest.Op)) {
+	// The latest run with req's op is answered only if it did its work: one
+	// that left sandboxes (its budget ran out) or could not run gets a new
+	// run for the rest. What it already tried is not tried again (tried).
+	if p.latest != nil && (p.latest.State == upgradewire.PrepareRunning || (req.Op != "" && req.Op == p.latest.Op && !p.latest.Unfinished())) {
 		defer p.mu.Unlock()
 		return p.snapshotLocked(), false, nil
 	}
@@ -233,9 +243,9 @@ func (s *Service) runUpgradePrepare(ctx context.Context, deadline time.Time) {
 	}
 	for i, c := range queue {
 		if ctx.Err() != nil || !p.now().Before(deadline) {
-			left := len(queue) - i
+			rest := candidateIDs(queue[i:])
 			p.update(func(st *upgradewire.UpgradePrepareStatus) {
-				st.Left += left
+				leave(st, rest...)
 				st.BudgetEnded = ctx.Err() == nil
 			})
 			return
@@ -247,14 +257,35 @@ func (s *Service) runUpgradePrepare(ctx context.Context, deadline time.Time) {
 		if out.kind == flushLeft {
 			// The budget or the shutdown ended the wait for its lock: the
 			// rest are left as well.
-			left := len(queue) - i - 1
+			rest := candidateIDs(queue[i+1:])
 			p.update(func(st *upgradewire.UpgradePrepareStatus) {
-				st.Left += left
+				leave(st, rest...)
 				st.BudgetEnded = ctx.Err() == nil
 			})
 			return
 		}
 	}
+}
+
+// leave counts ids as left by the run and names the first
+// upgradewire.MaxUpgradePrepareLeft of them, so the operator who reads the
+// status knows which sandboxes boot fresh after the swap (D13).
+func leave(st *upgradewire.UpgradePrepareStatus, ids ...string) {
+	st.Left += len(ids)
+	for _, id := range ids {
+		if len(st.LeftSandboxes) >= upgradewire.MaxUpgradePrepareLeft {
+			return
+		}
+		st.LeftSandboxes = append(st.LeftSandboxes, id)
+	}
+}
+
+func candidateIDs(cands []upgradeFlushCandidate) []string {
+	ids := make([]string, len(cands))
+	for i, c := range cands {
+		ids[i] = c.sb.ID
+	}
+	return ids
 }
 
 // upgradeFlushQueue finds the run's sandboxes: this node's stopped KVM
@@ -288,8 +319,11 @@ func (s *Service) upgradeFlushQueue(ctx context.Context) ([]upgradeFlushCandidat
 	owned, err := s.ownedHere(ctx, cands)
 	if err != nil {
 		// None is started: which of them are this node's is not known.
-		n := len(cands)
-		s.upgradePrep.update(func(st *upgradewire.UpgradePrepareStatus) { st.Found, st.Left = n, n })
+		ids := candidateIDs(cands)
+		s.upgradePrep.update(func(st *upgradewire.UpgradePrepareStatus) {
+			st.Found = len(ids)
+			leave(st, ids...)
+		})
 		return nil, err
 	}
 	cands = owned
@@ -340,10 +374,7 @@ func (s *Service) ownedHere(ctx context.Context, cands []upgradeFlushCandidate) 
 	if self == "" {
 		return nil, errors.New("cluster mode, but this node has no node ID yet: no sandbox is started")
 	}
-	ids := make([]string, len(cands))
-	for i, cand := range cands {
-		ids[i] = cand.sb.ID
-	}
+	ids := candidateIDs(cands)
 	placements := make(map[string]cluster.Placement, len(ids))
 	for start := 0; start < len(ids); start += cluster.MaxPlacementPageLimit {
 		end := min(start+cluster.MaxPlacementPageLimit, len(ids))
@@ -422,7 +453,7 @@ func (o flushOutcome) count(st *upgradewire.UpgradePrepareStatus, id string) {
 	case flushSkipped:
 		st.Skipped++
 	case flushLeft:
-		st.Left++
+		leave(st, id)
 	case flushFailed:
 		st.Failed++
 		if len(st.Failures) < upgradewire.MaxUpgradePrepareFailures {
@@ -474,6 +505,7 @@ func (s *Service) flushOne(ctx context.Context, c upgradeFlushCandidate, deadlin
 	s.hideUpgradeFlushUptime(id)
 	out := s.startAndStopForFlush(work, &orig)
 	s.endUpgradeFlushUptime(id)
+	s.dropFleetMarkFromFlush(work, id)
 	done(out.err)
 	if out.kind == flushFailed {
 		s.logger.Warn("upgrade pre-step: sandbox not flushed", "sandbox_id", id, "running", out.running, "error", out.err)
@@ -502,17 +534,19 @@ func (s *Service) startAndStopForFlush(ctx context.Context, orig *models.Sandbox
 	_, startErr := s.startSandboxLocked(startCtx, id, startForUpgradeFlush)
 	cancel()
 	if startErr != nil {
-		// A start that fails before the row says started leaves it
-		// stopped, maybe with the start's error as last_error; it gets
-		// back the error it showed. One that failed after (its routes, a
-		// late policy read) runs: it is stopped below like any other.
+		// After a failed start the VM may still run, whatever the row
+		// says. A start that fails after its row says started (the
+		// policy read after the run-state write) leaves it running. So
+		// does one that fails after the runtime started the VM but
+		// before the row says started: so far, a failed route sync or
+		// run-state write returns without stopping the VM, and the row
+		// still says stopped. So the VM is stopped below, as after a
+		// start that worked, unless the row says it is not started and
+		// the runtime says it does not run.
 		row, err := s.store.Get(ctx, id)
-		if err != nil || row.Status != models.SandboxStatusStarted {
-			if err == nil && row.Status == models.SandboxStatusStopped && row.LastError != orig.LastError {
-				if uerr := s.store.UpdateStatus(ctx, id, models.SandboxStatusStopped, orig.LastError); uerr != nil {
-					s.logger.Warn("upgrade pre-step: last error not put back", "sandbox_id", id, "error", uerr)
-				}
-			}
+		rowStarted := err == nil && row.Status == models.SandboxStatusStarted
+		if !rowStarted && !s.flushVMMayRun(ctx, orig) {
+			s.putBackFlushStop(ctx, orig)
 			return flushOutcome{kind: flushFailed, err: fmt.Errorf("start: %w", startErr)}
 		}
 	}
@@ -529,15 +563,18 @@ func (s *Service) startAndStopForFlush(ctx context.Context, orig *models.Sandbox
 		// else will stop it until its idle timer does.
 		s.logger.Warn("upgrade pre-step: stop failed; trying once more", "sandbox_id", id, "error", err)
 		if _, err = s.stopSandboxLocked(ctx, id, mode, upgradeFlushReason); err != nil {
-			return flushOutcome{kind: flushFailed, err: fmt.Errorf("stop: %w", err), running: true}
+			if startErr != nil {
+				err = fmt.Errorf("start: %v; then stop: %w", startErr, err)
+			} else {
+				err = fmt.Errorf("stop: %w", err)
+			}
+			return flushOutcome{kind: flushFailed, err: err, running: true}
 		}
 	}
-	// The row gets back the reason and exit code of the stop it had. The
-	// stop already kept its last error (the start did not clear it) and
-	// LastActiveAt (the start did not move it).
-	if _, err := s.store.SetStatusReasonIfStatus(ctx, id, models.SandboxStatusStopped, orig.StatusReason, orig.ExitCode); err != nil {
-		s.logger.Warn("upgrade pre-step: stop reason not put back", "sandbox_id", id, "error", err)
-	}
+	// The row gets back the stop it had: its reason and exit code, and its
+	// last error, which a failed start may have changed. LastActiveAt is
+	// kept (the start did not move it).
+	s.putBackFlushStop(ctx, orig)
 	if startErr != nil {
 		return flushOutcome{kind: flushFailed, err: fmt.Errorf("start: %w", startErr)}
 	}
@@ -546,6 +583,69 @@ func (s *Service) startAndStopForFlush(ctx context.Context, orig *models.Sandbox
 		return flushOutcome{kind: flushUnflushed}
 	}
 	return flushOutcome{kind: flushFlushed}
+}
+
+// dropFleetMarkFromFlush clears a fleet-suspend mark set while the flush
+// held id. The fleet's suspend (StopByOwner, managed build) marks each
+// sandbox it lists as started before it takes the sandbox's lock, and the
+// flush made this one look started. Its user had stopped it, and the run
+// skips a sandbox marked before the flush, so the mark is the flush's
+// doing: kept, the fleet's restore would start a sandbox its user stopped.
+// The suspend's own stop, which waits for the lock, then finds it stopped.
+// A suspend that listed the sandbox during the flush but marks it only
+// after the lock is let go is not caught here: that is the same race the
+// suspend has with a user's own stop.
+func (s *Service) dropFleetMarkFromFlush(ctx context.Context, id string) {
+	row, err := s.store.Get(ctx, id)
+	if err != nil || !row.FleetSuspended {
+		return
+	}
+	if err := s.store.SetFleetSuspended(ctx, id, false); err != nil {
+		s.logger.Warn("upgrade pre-step: the fleet's suspend mark, set during the flush, not cleared", "sandbox_id", id, "error", err)
+		return
+	}
+	s.logger.Info("upgrade pre-step: cleared the fleet's suspend mark set during the flush; its user had stopped it", "sandbox_id", id)
+}
+
+// flushVMMayRun reports whether sb's VM may run after a flush start that
+// failed with the row not saying started. The runtime says: one it does not
+// have, or has stopped, does not run. One it cannot answer for may run, so
+// the caller tries the stop rather than leave a VM running unseen.
+func (s *Service) flushVMMayRun(ctx context.Context, sb *models.Sandbox) bool {
+	rt, err := s.runtimeForSandbox(sb)
+	if err != nil {
+		// The start failed on this too, before any VM.
+		return false
+	}
+	inspectCtx, cancel := context.WithTimeout(ctx, upgradeFlushInspectTimeout)
+	defer cancel()
+	state, err := rt.Inspect(inspectCtx, s.runtimeRef(sb))
+	switch {
+	case errors.Is(err, runtime.ErrInstanceNotFound):
+		return false
+	case err != nil:
+		s.logger.Warn("upgrade pre-step: after a failed start, the runtime did not say whether the VM runs; stopping it", "sandbox_id", sb.ID, "error", err)
+		return true
+	}
+	return state != nil && state.Status == models.SandboxStatusStarted
+}
+
+// putBackFlushStop gives the row the stop it had before the flush: its
+// reason, exit code and last error, which the flush's stop or a failed
+// start changed. Only a row that is stopped is written. The caller holds
+// the lifecycle lock.
+func (s *Service) putBackFlushStop(ctx context.Context, orig *models.Sandbox) {
+	id := orig.ID
+	if _, err := s.store.SetStatusReasonIfStatus(ctx, id, models.SandboxStatusStopped, orig.StatusReason, orig.ExitCode); err != nil {
+		s.logger.Warn("upgrade pre-step: stop reason not put back", "sandbox_id", id, "error", err)
+	}
+	row, err := s.store.Get(ctx, id)
+	if err != nil || row.Status != models.SandboxStatusStopped || row.LastError == orig.LastError {
+		return
+	}
+	if err := s.store.UpdateStatus(ctx, id, models.SandboxStatusStopped, orig.LastError); err != nil {
+		s.logger.Warn("upgrade pre-step: last error not put back", "sandbox_id", id, "error", err)
+	}
 }
 
 // hideUpgradeFlushUptime marks id as held by a flush: the usage sweep

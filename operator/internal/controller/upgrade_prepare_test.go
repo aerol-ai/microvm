@@ -112,6 +112,56 @@ func TestUpgradePrepareNeverHoldsTheSwap(t *testing.T) {
 	}
 }
 
+// The node's run of this op is read before any call that could start one.
+// A done run that left sandboxes is the answer: a POST of its op would run
+// again for the rest, and the swap would wait one more budget each pass.
+// Only a node with no run of this op is asked.
+func TestUpgradePrepareReadsBeforeItAsks(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		read     func(now time.Time) (upgradewire.UpgradePrepareStatus, error)
+		wantPost bool
+		wantHold bool
+	}{
+		{"this op's run, done with sandboxes left", func(now time.Time) (upgradewire.UpgradePrepareStatus, error) {
+			return upgradewire.UpgradePrepareStatus{Op: "swap-v0.7.3", State: upgradewire.PrepareDone, Budget: "30s", StartedAt: now.Add(-time.Minute),
+				Found: 3, Flushed: 1, Left: 2, LeftSandboxes: []string{"sb-2", "sb-3"}, BudgetEnded: true}, nil
+		}, false, false},
+		{"this op's run, running", func(now time.Time) (upgradewire.UpgradePrepareStatus, error) {
+			return upgradewire.UpgradePrepareStatus{Op: "swap-v0.7.3", State: upgradewire.PrepareRunning, Budget: "2m30s", StartedAt: now, Found: 1}, nil
+		}, false, true},
+		{"another op's run", func(now time.Time) (upgradewire.UpgradePrepareStatus, error) {
+			return upgradewire.UpgradePrepareStatus{Op: "swap-v0.7.2", State: upgradewire.PrepareDone}, nil
+		}, true, false},
+		{"a read that failed", func(time.Time) (upgradewire.UpgradePrepareStatus, error) {
+			return upgradewire.UpgradePrepareStatus{}, errors.New("aerolvm: 502 bad_gateway")
+		}, true, false},
+		{"no run yet", nil, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, n := swapRig(t)
+			if tc.read != nil {
+				g.api.prepareStatus = func(string) (upgradewire.UpgradePrepareStatus, error) { return tc.read(g.now) }
+			}
+			g.api.prepare = func(string, upgradewire.UpgradePrepareRequest) (upgradewire.UpgradePrepareStatus, error) {
+				return upgradewire.UpgradePrepareStatus{Op: "swap-v0.7.3", State: upgradewire.PrepareDone}, nil
+			}
+			g.reconcile(n.Name)
+			if g.api.prepareReads != 1 || (len(g.api.prepareCalls) == 1) != tc.wantPost || len(g.api.prepareCalls) > 1 {
+				t.Fatalf("reads %d, calls %v; want a call: %v", g.api.prepareReads, g.api.prepareCalls, tc.wantPost)
+			}
+			if held := len(g.pullPods(testWorkerNS, n.Name)) == 0; held != tc.wantHold {
+				t.Fatalf("swap held: %v, want %v", held, tc.wantHold)
+			}
+			if !tc.wantHold && tc.name == "this op's run, done with sandboxes left" {
+				if ev := g.events(); !strings.Contains(ev, "left: sb-2, sb-3") {
+					t.Fatalf("events:\n%s", ev)
+				}
+			}
+		})
+	}
+}
+
 // Nothing to swap, nothing to ask: a node on the wanted version, and a
 // gateway, which runs no sandboxes.
 func TestUpgradePrepareOnlyBeforeASwap(t *testing.T) {
@@ -126,8 +176,8 @@ func TestUpgradePrepareOnlyBeforeASwap(t *testing.T) {
 	if g.r.upgradePrepare(t.Context(), bootstrapped(testCluster()), gw, g.pod(testWorkerNS, n.Name), "v0.7.3", g.api) {
 		t.Fatal("a gateway waits on a pre-step")
 	}
-	if len(g.api.prepareCalls) != 0 {
-		t.Fatalf("asked with nothing to swap: %v", g.api.prepareCalls)
+	if len(g.api.prepareCalls) != 0 || g.api.prepareReads != 0 {
+		t.Fatalf("asked with nothing to swap: %v, %d reads", g.api.prepareCalls, g.api.prepareReads)
 	}
 }
 

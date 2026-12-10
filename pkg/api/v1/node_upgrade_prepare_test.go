@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -101,16 +102,49 @@ func TestNodeUpgradePrepareRoute(t *testing.T) {
 	}
 }
 
-// A node shutting down refuses a new run with 503.
+// A node shutting down refuses a new run with 503, on its own route and
+// on the cluster route's call for itself. A request the service refuses
+// is a 400.
 func TestNodeUpgradePrepareRouteWhileStopping(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	svc := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
-	svc.StopUpgradePrepare(context.Background())
 	h := &handlers{deps: Deps{Service: svc, Logger: logger}}
 	rr := httptest.NewRecorder()
+	h.startLocalUpgradePrepare(rr, httptest.NewRequest(http.MethodPost, upgradewire.NodeUpgradePreparePath, nil), upgradewire.UpgradePrepareRequest{Budget: "soon"})
+	if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), `"error":"invalid_request"`) {
+		t.Fatalf("a request the service refuses = %d %s", rr.Code, rr.Body.String())
+	}
+	svc.StopUpgradePrepare(context.Background())
+	rr = httptest.NewRecorder()
 	h.nodeUpgradePrepareStart(rr, httptest.NewRequest(http.MethodPost, upgradewire.NodeUpgradePreparePath, strings.NewReader(`{}`)))
 	if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), `"error":"stopping"`) {
 		t.Fatalf("POST while stopping = %d %s", rr.Code, rr.Body.String())
+	}
+	svc.AttachCluster(newNodeStub())
+	req := httptest.NewRequest(http.MethodPost, "/v1/cluster/nodes/srv-1/upgrade-prepare", strings.NewReader(`{}`))
+	req.SetPathValue("id", "srv-1")
+	rr = httptest.NewRecorder()
+	h.clusterNodeUpgradePrepare(rr, req)
+	if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), `"error":"stopping"`) {
+		t.Fatalf("cluster POST for itself while stopping = %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+// What the service's refusals answer: 400, 503, and 500 for any other.
+func TestUpgradePrepareRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code int
+		kind string
+	}{
+		{fmt.Errorf("%w: op", upgradewire.ErrBadUpgradePrepareRequest), http.StatusBadRequest, "invalid_request"},
+		{fmt.Errorf("x: %w", service.ErrUpgradePrepareStopping), http.StatusServiceUnavailable, "stopping"},
+		{errors.New("disk full"), http.StatusInternalServerError, "internal"},
+	} {
+		code, ans := upgradePrepareRefusal(tc.err)
+		if code != tc.code || ans.Error != tc.kind || ans.Reason != tc.err.Error() {
+			t.Fatalf("%v = %d %+v, want %d %s", tc.err, code, ans, tc.code, tc.kind)
+		}
 	}
 }
 
@@ -206,6 +240,7 @@ func TestClusterInternalUpgradePrepareRoute(t *testing.T) {
 		{"a server reads", peerRequest("srv-2", "server"), http.MethodGet, http.StatusNotFound},
 		{"a server starts", peerRequest("srv-2", "server"), http.MethodPost, http.StatusAccepted},
 		{"a worker", peerRequest("wkr-2", "worker"), http.MethodPost, http.StatusForbidden},
+		{"a worker reads", peerRequest("wkr-2", "worker"), http.MethodGet, http.StatusForbidden},
 		{"a gateway", peerRequest("gw-1", "ingress"), http.MethodPost, http.StatusForbidden},
 		{"a certificate naming no role", peerRequest("old-1", ""), http.MethodPost, http.StatusForbidden},
 		{"no peer at all", httptest.NewRequest(http.MethodPost, cluster.PublicInternalUpgradePreparePath, nil), http.MethodPost, http.StatusForbidden},

@@ -362,4 +362,14 @@ func TestUpgradePrepare(t *testing.T) {
 	if !strings.Contains(got[len(got)-1], "/v1/cluster/nodes/a%2Fb/upgrade-prepare") {
 		t.Fatalf("escaped call = %q", got[len(got)-1])
 	}
+	// The read: GET, no body.
+	if st, err := c.UpgradePrepareStatus(context.Background(), "w1"); err != nil || st.Op != "swap-v0.7.13" {
+		t.Fatalf("status = %+v %v", st, err)
+	}
+	if want := "GET /v1/cluster/nodes/w1/upgrade-prepare "; got[len(got)-1] != want {
+		t.Fatalf("read = %q, want %q", got[len(got)-1], want)
+	}
+	if _, err := c.UpgradePrepareStatus(context.Background(), "a/b"); !IsStatus(err, http.StatusNotFound) || !strings.Contains(got[len(got)-1], "a%2Fb") {
+		t.Fatalf("escaped read = %v %q", err, got[len(got)-1])
+	}
 }

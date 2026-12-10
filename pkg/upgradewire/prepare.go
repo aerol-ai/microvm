@@ -22,7 +22,9 @@ const (
 	// (UpgradePrepareRequest) and answers 202 with its status. A node runs
 	// one at a time: while one runs, a POST answers 200 with that run's
 	// status and starts nothing, and so does a POST with the op of the
-	// latest run, running or done. GET answers the latest run, 404 when
+	// latest run, running or done, unless that run left sandboxes or
+	// could not run (Unfinished): then the POST starts a new run with
+	// that op for the rest. GET answers the latest run, 404 when
 	// none has run since sandboxd started. Unlike NodeUpgradePath it
 	// answers in cluster mode too: `sandboxd upgrade node` calls it at the
 	// node's local admin URL before it stops sandboxd.
@@ -76,8 +78,9 @@ type UpgradePrepareRequest struct {
 	// latest writes (D13).
 	Budget string `json:"budget,omitempty"`
 	// Op names the run. A POST with the op of the latest run answers that
-	// run and starts nothing, so a retried call never starts a second
-	// one. Empty makes one up.
+	// run and starts nothing, so a retried call never starts a second one;
+	// a run that was Unfinished is the exception, and a new run does the
+	// rest. Empty makes one up.
 	Op string `json:"op,omitempty"`
 }
 
@@ -132,12 +135,15 @@ type UpgradePrepareStatus struct {
 	// failure, suspended by the fleet, its program exited, confidential).
 	Skipped int `json:"skipped"`
 	// Failed: the start or the stop failed (Failures says why). A start
-	// that failed leaves the sandbox stopped as it was.
+	// that failed leaves the sandbox stopped as it was, its VM stopped
+	// again if the start had begun it.
 	Failed int `json:"failed"`
 	// Left: not reached before the budget ran out, sandboxd began to
 	// stop (BudgetEnded says which), or RunError ended the run.
-	Left        int  `json:"left"`
-	BudgetEnded bool `json:"budget_ended,omitempty"`
+	// LeftSandboxes names the first MaxUpgradePrepareLeft of them.
+	Left          int      `json:"left"`
+	LeftSandboxes []string `json:"left_sandboxes,omitempty"`
+	BudgetEnded   bool     `json:"budget_ended,omitempty"`
 	// RunError ended the run before any sandbox: the node could not list
 	// its sandboxes, or, in a cluster, read which of them it owns.
 	RunError string `json:"run_error,omitempty"`
@@ -151,12 +157,23 @@ type UpgradePrepareStatus struct {
 // sandboxes answers a small status.
 const MaxUpgradePrepareFailures = 20
 
+// MaxUpgradePrepareLeft bounds LeftSandboxes, for the same reason.
+const MaxUpgradePrepareLeft = 20
+
 // UpgradePrepareFailure is one sandbox the run could not flush.
 type UpgradePrepareFailure struct {
 	SandboxID string `json:"sandbox_id"`
 	Error     string `json:"error"`
-	// Running: its stop failed after its start, so it runs now.
+	// Running: its VM may still run. The start began it and the stop
+	// failed twice.
 	Running bool `json:"running,omitempty"`
+}
+
+// Unfinished reports whether a done run did not reach every sandbox: it
+// left some, or could not run. A POST with its op starts a new run, which
+// tries what is left and nothing the run already tried.
+func (s UpgradePrepareStatus) Unfinished() bool {
+	return s.State == PrepareDone && (s.Left > 0 || s.RunError != "")
 }
 
 // Summary is the one-line account the upgrader and the CLI print.
@@ -166,6 +183,12 @@ func (s UpgradePrepareStatus) Summary() string {
 		s.Found, s.Flushed, s.Unflushed, s.Skipped, s.Failed, s.Left)
 	if s.AlreadyTried > 0 {
 		fmt.Fprintf(&b, "; %d already tried", s.AlreadyTried)
+	}
+	if len(s.LeftSandboxes) > 0 {
+		fmt.Fprintf(&b, "; left: %s", strings.Join(s.LeftSandboxes, ", "))
+		if more := s.Left - len(s.LeftSandboxes); more > 0 {
+			fmt.Fprintf(&b, " and %d more", more)
+		}
 	}
 	if s.BudgetEnded {
 		fmt.Fprintf(&b, " (the %s budget ran out)", s.Budget)
