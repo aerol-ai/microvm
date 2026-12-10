@@ -437,7 +437,7 @@ func TestPinnedHandoffShipsInChainOrder(t *testing.T) {
 	var pinned []string
 	for i := range 40 {
 		ev := auditRec(fmt.Sprintf("handoff-%d", i), "sb-kms", "inc-1", auditlog.KindAuditHandoff)
-		pin, err := svc.appendPinnedSecretAuditRecord(ctx, ev, nil)
+		pin, err := svc.appendPinnedSecretAuditRecord(ctx, ev, nil, 0)
 		linked := pin.linked
 		if err != nil || !pin.pinned || pin.shipErr != nil {
 			t.Fatalf("pin %d: %+v err=%v", i, pin, err)
@@ -482,7 +482,7 @@ func TestPinnedHandoffWithoutAWorkingWitness(t *testing.T) {
 	t.Run("no witness", func(t *testing.T) {
 		svc := &Service{}
 		withAuditLog(t, svc, false, nil)
-		pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff), nil)
+		pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff), nil, 0)
 		if err != nil || pin.pinned || pin.shipErr != nil || pin.linked.EventHash == "" {
 			t.Fatalf("%+v err=%v", pin, err)
 		}
@@ -491,13 +491,13 @@ func TestPinnedHandoffWithoutAWorkingWitness(t *testing.T) {
 		svc := &Service{}
 		withAuditLog(t, svc, false, nil)
 		svc.SetWitness(&recordingWitness{})
-		pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff), nil)
+		pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("h", "sb", "inc", auditlog.KindAuditHandoff), nil, 0)
 		if err != nil || pin.pinned || !errors.Is(pin.shipErr, errSecretAuditWitnessBootPending) {
 			t.Fatalf("%+v err=%v", pin, err)
 		}
 	})
 	t.Run("no audit log", func(t *testing.T) {
-		if _, err := (&Service{}).appendPinnedSecretAuditRecord(ctx, SecretAuditEvent{}, nil); err == nil {
+		if _, err := (&Service{}).appendPinnedSecretAuditRecord(ctx, SecretAuditEvent{}, nil, 0); err == nil {
 			t.Fatal("a node with no audit log wrote a handoff")
 		}
 	})
@@ -1292,10 +1292,24 @@ func TestHandoffPinUnderAHangingWitness(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	if took := time.Since(start); took > moveAuditPinBudget+time.Second {
+	took := time.Since(start)
+	// The rule is one pin budget in all: the first pin spends its budget at
+	// the witness and trips the latch, and the seven others skip without
+	// calling it. Count the witness's calls instead of holding the wall
+	// time to the budget: the wall time also holds the eight records'
+	// writes, fsynced one after another on the sink's one writer, which a
+	// loaded CI runner stretched past a second (3.6 s in all, with one
+	// budget spent; Actions run 48396066444).
+	if n := hang.calls.Load(); n != 1 {
+		t.Fatalf("eight handoffs side by side called the witness %d times in %s; want 1, one pin budget in all", n, took)
+	}
+	// A loose bound for what the count cannot see: no handoff waited out
+	// its lock wait (30 s here) or a regular ship's 10 s read and 10 s
+	// write. Under CPU and fsync load the eight writes alone took 5.4 s.
+	if took > moveAuditPinLockWait/2 {
 		t.Fatalf("eight handoffs side by side took %s; the budget is %s", took, moveAuditPinBudget)
 	}
-	if !svc.witnessShipFailing.Load() || secretAuditWitnessFailures.Value() == failures || hang.calls.Load() == 0 {
+	if !svc.witnessShipFailing.Load() || secretAuditWitnessFailures.Value() == failures {
 		t.Fatalf("a pin that ran out of budget was not counted as a witness failure (failing %v, calls %d)", svc.witnessShipFailing.Load(), hang.calls.Load())
 	}
 	if !strings.Contains(logs.String(), "did not answer within a handoff pin") {
@@ -1304,7 +1318,8 @@ func TestHandoffPinUnderAHangingWitness(t *testing.T) {
 	start = time.Now()
 	calls := hang.calls.Load()
 	_, ok, shipErr, err := pinRecord(ctx, svc, auditRec("h-next", "sb", "inc", auditlog.KindAuditHandoff))
-	if err != nil || ok || !errors.Is(shipErr, errMoveAuditPinSkipped) || hang.calls.Load() != calls || time.Since(start) > time.Second {
+	// It skips without a call; the time only shows it spent no budget.
+	if err != nil || ok || !errors.Is(shipErr, errMoveAuditPinSkipped) || hang.calls.Load() != calls || time.Since(start) > moveAuditPinBudget {
 		t.Fatalf("a pin after a failed one: ok=%v ship=%v err=%v calls +%d after %s", ok, shipErr, err, hang.calls.Load()-calls, time.Since(start))
 	}
 	written := 0
@@ -1642,12 +1657,24 @@ func (w *slowWitness) LastWitnessedHead(ctx context.Context, node string) (strin
 // The reviewer's round-2 rows: a burst of moves on a healthy but slow
 // witness used to lose pins, because the budget counted the wait for the
 // lock behind the other pins, and the latch then tripped on a healthy
-// witness. Now every pin lands and the latch stays off.
+// witness. Now every pin lands and the latch stays off, and no pin gives up
+// at once: on a healthy witness the pins ahead fit the wait.
 func TestHandoffPinBurstOnASlowHealthyWitness(t *testing.T) {
 	for _, tc := range []struct {
 		per time.Duration
 		n   int
-	}{{100 * time.Millisecond, 16}, {150 * time.Millisecond, 8}} {
+		min int // pinned at least
+	}{{100 * time.Millisecond, 16, 16}, {150 * time.Millisecond, 8, 8},
+		// Round 3: 64 moves at once, scaled down: 64 moves at 100 ms a call
+		// pin in about 23 s against the 30 s wait. Each pin also pays about
+		// five fsyncs under the lock that do not shrink with the call time,
+		// so at 10 ms a call the 64 pins take about 5 s here and 13 s or
+		// more on a loaded CI runner, where this row once had a 12 s wait
+		// and 55 of 64 pinned. It keeps the real 30 s wait: a passing run
+		// still ends when the pins do. What it shows does not need a short
+		// wait: the budget does not count the wait (no pin fails at the
+		// witness, the latch stays off) and no pin gives up at once.
+		{10 * time.Millisecond, 64, 60}} {
 		t.Run(fmt.Sprintf("%s-a-call/%d-moves", tc.per, tc.n), func(t *testing.T) {
 			ctx := context.Background()
 			svc := &Service{}
@@ -1656,23 +1683,43 @@ func TestHandoffPinBurstOnASlowHealthyWitness(t *testing.T) {
 			svc.SetWitness(w)
 			svc.witnessBootPending.Store(false)
 			var pinned atomic.Int32
+			var slowest atomic.Int64
 			var wg sync.WaitGroup
+			var unpinned atomic.Int32
 			for i := range tc.n {
 				wg.Add(1)
 				go func(i int) {
 					defer wg.Done()
+					start := time.Now()
+					defer func() {
+						for took := int64(time.Since(start)); ; {
+							if old := slowest.Load(); took <= old || slowest.CompareAndSwap(old, took) {
+								return
+							}
+						}
+					}()
 					note := &controlplane.AuditHandoffNote{Target: "worker-b", Records: 1, Sandbox: "sha256:x", RetentionDays: 30}
-					if pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff), note); pin.pinned && pin.noted {
+					if pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff), note, 0); pin.pinned && pin.noted {
 						pinned.Add(1)
-					} else {
+					} else if err == nil && errors.Is(pin.shipErr, errMoveAuditPinQueued) {
+						t.Errorf("pin %d gave up at once on a healthy witness (hold estimate %s)", i, time.Duration(svc.moveAuditPinHold.Load()))
+					} else if err != nil || !errors.Is(pin.shipErr, errMoveAuditPinBusy) {
 						t.Errorf("pin %d: ship=%v err=%v", i, pin.shipErr, err)
+					} else {
+						unpinned.Add(1)
 					}
 				}(i)
 			}
 			wg.Wait()
-			if pinned.Load() != int32(tc.n) || svc.witnessShipFailing.Load() {
+			if pinned.Load() < int32(tc.min) || svc.witnessShipFailing.Load() {
 				t.Fatalf("%d of %d pinned; witness marked failing %v", pinned.Load(), tc.n, svc.witnessShipFailing.Load())
 			}
+			// The slowest pin stays inside the lock wait plus one budget, so a
+			// gVisor move (60 s in all) keeps room for the rest of its export.
+			if took := time.Duration(slowest.Load()); took > moveAuditPinLockWait+moveAuditPinBudget {
+				t.Fatalf("the slowest pin took %s", took)
+			}
+			t.Logf("%d of %d pinned with their notes (%d waited out the lock); the slowest took %s", pinned.Load(), tc.n, unpinned.Load(), time.Duration(slowest.Load()).Round(10*time.Millisecond))
 		})
 	}
 }
@@ -1724,8 +1771,25 @@ func TestAuditCarriedFromRereadsANewGeneration(t *testing.T) {
 // pinRecord is appendPinnedSecretAuditRecord with no note, in the shape
 // the pin tests read.
 func pinRecord(ctx context.Context, svc *Service, ev SecretAuditEvent) (SecretAuditEvent, bool, error, error) {
-	pin, err := svc.appendPinnedSecretAuditRecord(ctx, ev, nil)
+	pin, err := svc.appendPinnedSecretAuditRecord(ctx, ev, nil, 0)
 	return pin.linked, pin.pinned, pin.shipErr, err
+}
+
+// waitForQueuedPins waits until n pins count in the queue. A pin that
+// returns on done first did not wait, which fails the test at once rather
+// than leave it spinning on a count that will not come.
+func waitForQueuedPins(t *testing.T, svc *Service, n int64, done <-chan error) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for svc.moveAuditPinsWaiting.Load() < n {
+		select {
+		case err := <-done:
+			t.Fatalf("a pin returned instead of waiting for the lock: %v", err)
+		case <-deadline:
+			t.Fatalf("%d pins waiting after 10 s, want %d", svc.moveAuditPinsWaiting.Load(), n)
+		case <-time.After(time.Millisecond):
+		}
+	}
 }
 
 // Each side remembers its half of the move for the leader's compare: the
@@ -1885,5 +1949,737 @@ func TestAuditRetentionCutoff(t *testing.T) {
 		if got := s.auditRetentionCutoff(now); !got.Equal(want) {
 			t.Fatalf("days %d: cutoff %v, want %v", days, got, want)
 		}
+	}
+}
+
+// The reviewer's degraded witness: 780 ms a call, 64 gVisor checkpoint
+// moves at once, whose whole move has 60 s. Scaled ten times down: 78 ms a
+// call and a 1 s checkpoint wait (10 s for real). Every pin returns inside
+// the wait plus one ship budget, so the move keeps its time; most go
+// unpinned, a few pin, and nothing trips the latch on a witness that does
+// answer. Once a hold time is known, a second burst's late pins give up at
+// once instead of waiting the wait out.
+func TestHandoffPinOnADegradedWitnessKeepsAGvisorMoveInBudget(t *testing.T) {
+	old := moveAuditCheckpointPinLockWait
+	moveAuditCheckpointPinLockWait = time.Second
+	t.Cleanup(func() { moveAuditCheckpointPinLockWait = old })
+	ctx := context.Background()
+	svc := &Service{}
+	svc.cfg.GvisorCheckpointMoves = true
+	withAuditLog(t, svc, false, nil)
+	svc.SetWitness(&slowWitness{per: 78 * time.Millisecond})
+	svc.witnessBootPending.Store(false)
+	gvisor := &models.Sandbox{ID: "sb-g", Runtime: models.RuntimeGvisor}
+	if svc.moveAuditPinLockWaitFor(gvisor) != time.Second || svc.moveAuditPinLockWaitFor(&models.Sandbox{ID: "sb-k", Runtime: models.RuntimeFirecracker}) != moveAuditPinLockWait {
+		t.Fatal("the wait does not follow the kind of move")
+	}
+	burst := func(tag string) (pinned, busy, quick int, slowest time.Duration) {
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		for i := range 64 {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				note := &controlplane.AuditHandoffNote{Target: "worker-b", Records: 1, Sandbox: "sha256:x", RetentionDays: 30}
+				start := time.Now()
+				pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("%s-%d", tag, i), "sb", "inc", auditlog.KindAuditHandoff), note, svc.moveAuditPinLockWaitFor(gvisor))
+				took := time.Since(start)
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case err != nil:
+					t.Errorf("pin %s-%d: %v", tag, i, err)
+				case pin.pinned:
+					pinned++
+				case errors.Is(pin.shipErr, errMoveAuditPinBusy):
+					busy++
+					if errors.Is(pin.shipErr, errMoveAuditPinQueued) {
+						quick++
+					}
+				default:
+					t.Errorf("pin %s-%d: ship=%v", tag, i, pin.shipErr)
+				}
+				slowest = max(slowest, took)
+			}(i)
+		}
+		wg.Wait()
+		return
+	}
+	pinned, busy, _, slowest := burst("a")
+	t.Logf("first burst: %d pinned, %d busy; the slowest took %s", pinned, busy, slowest.Round(10*time.Millisecond))
+	// The bound adds 100 ms for each of the 64 records' own writes, fsynced
+	// one after another on the sink's one writer (a loaded CI runner once
+	// spent 1.1 s on eight; TestHandoffPinUnderAHangingWitness). It still
+	// catches a pin that waits out a 10 s or 30 s lock wait.
+	inBudget := moveAuditCheckpointPinLockWait + moveAuditPinBudget + 64*100*time.Millisecond
+	if pinned == 0 || busy == 0 || slowest > inBudget || svc.witnessShipFailing.Load() {
+		t.Fatalf("first burst: %d pinned, %d busy, slowest %s, latch %v", pinned, busy, slowest, svc.witnessShipFailing.Load())
+	}
+	pinned, busy, quick, slowest := burst("b")
+	t.Logf("second burst: %d pinned, %d busy (%d at once); the slowest took %s", pinned, busy, quick, slowest.Round(10*time.Millisecond))
+	if quick < 48 || slowest > inBudget {
+		t.Fatalf("second burst: only %d of 64 gave up at once; slowest %s", quick, slowest)
+	}
+}
+
+// A regular ship whose read times out trips the latch at once, and handoff
+// pins waiting behind it for the lock wake and skip, rather than wait out
+// the ship's write too (10 s more on a witness that hangs). A latch that
+// trips while pins wait wakes them, whoever trips it.
+func TestHandoffPinsWakeWhenTheLatchTrips(t *testing.T) {
+	ctx := context.Background()
+	t.Run("a regular ship's read times out", func(t *testing.T) {
+		old := secretAuditWitnessReadTimeout
+		secretAuditWitnessReadTimeout = 300 * time.Millisecond
+		t.Cleanup(func() { secretAuditWitnessReadTimeout = old })
+		svc := &Service{}
+		withAuditLog(t, svc, false, nil)
+		svc.SetWitness(&hangingWitness{})
+		svc.witnessBootPending.Store(false)
+		emitAudit(t, svc, auditRec("rec", "sb", "inc", KindGuestAttestation))
+		shipCtx, stopShip := context.WithCancel(ctx)
+		defer stopShip()
+		shipped := make(chan error, 1)
+		go func() { shipped <- svc.shipSecretAuditHead(shipCtx) }()
+		for svc.auditWitnessShipMu.TryLock() {
+			svc.auditWitnessShipMu.Unlock() // the ship has not taken the lock yet
+			time.Sleep(time.Millisecond)
+		}
+		start := time.Now()
+		var wg sync.WaitGroup
+		for i := range 8 {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				if _, ok, shipErr, err := pinRecord(ctx, svc, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff)); err != nil || ok || !errors.Is(shipErr, errMoveAuditPinSkipped) {
+					t.Errorf("pin %d: ok=%v ship=%v err=%v", i, ok, shipErr, err)
+				}
+			}(i)
+		}
+		wg.Wait()
+		took := time.Since(start)
+		// The pins came back while the regular ship still holds the lock in
+		// its write: the latch woke them. Without the wake they wait for the
+		// lock until that write's own 10 s timeout. The wall time also holds
+		// the eight records' writes, fsynced one after another, so it is
+		// bounded only by that timeout.
+		select {
+		case err := <-shipped:
+			t.Fatalf("the pins came back only after the regular ship let go of the lock (ship err %v, after %s)", err, took)
+		default:
+		}
+		if took > secretAuditWitnessShipTimeout {
+			t.Fatalf("pins behind a hung read took %s", took)
+		}
+		// The regular ship is still in its write, holding the lock; the
+		// latch tripped on the read alone.
+		if !svc.witnessShipFailing.Load() {
+			t.Fatal("a read that timed out did not trip the latch")
+		}
+		stopShip()
+		if err := <-shipped; err == nil {
+			t.Fatal("the regular ship to a hung witness worked")
+		}
+	})
+	t.Run("the latch trips while pins wait", func(t *testing.T) {
+		svc := &Service{}
+		withAuditLog(t, svc, false, nil)
+		// No ship loop: only the pins below take the lock.
+		svc.SetWitness(&recordingWitness{})
+		svc.witnessBootPending.Store(false)
+		svc.auditWitnessShipMu.Lock()
+		results := make(chan error, 4)
+		for i := range 4 {
+			go func(i int) {
+				_, _, shipErr, err := pinRecord(ctx, svc, auditRec(fmt.Sprintf("w-%d", i), "sb", "inc", auditlog.KindAuditHandoff))
+				if err != nil {
+					shipErr = err
+				}
+				results <- shipErr
+			}(i)
+		}
+		waitForQueuedPins(t, svc, 4, results)
+		start := time.Now()
+		svc.markWitnessShip(false)
+		for range 4 {
+			if err := <-results; !errors.Is(err, errMoveAuditPinSkipped) {
+				t.Fatalf("a waiting pin = %v, want skipped", err)
+			}
+		}
+		// Skipped while the lock is still held: woken, not timed out (their
+		// wait is 30 s). The time, which holds four fsynced writes, is
+		// bounded only at half that.
+		if took := time.Since(start); took > moveAuditPinLockWait/2 {
+			t.Fatalf("waiting pins took %s to wake", took)
+		}
+		svc.auditWitnessShipMu.Unlock()
+		svc.markWitnessShip(true)
+		if _, ok, shipErr, err := pinRecord(ctx, svc, auditRec("after", "sb", "inc", auditlog.KindAuditHandoff)); err != nil || !ok {
+			t.Fatalf("a pin once the latch clears: ok=%v ship=%v err=%v", ok, shipErr, err)
+		}
+	})
+}
+
+// A gVisor checkpoint move's handoff waits for the ship lock only the
+// checkpoint wait, not the 30 s other moves get.
+func TestHandOffAuditWaitsByTheKindOfMove(t *testing.T) {
+	ctx := context.Background()
+	oldWait, oldCheckpoint := moveAuditPinLockWait, moveAuditCheckpointPinLockWait
+	moveAuditPinLockWait, moveAuditCheckpointPinLockWait = 5*time.Second, 300*time.Millisecond
+	t.Cleanup(func() { moveAuditPinLockWait, moveAuditCheckpointPinLockWait = oldWait, oldCheckpoint })
+	src, _, _, _, _, done := kmsAuditPair(t, false, &recordingWitness{})
+	defer done()
+	src.cfg.GvisorCheckpointMoves = true
+	emitAudit(t, src, auditRec("att-1", "sb-g", "inc-1", KindGuestAttestation))
+	src.auditWitnessShipMu.Lock()
+	defer src.auditWitnessShipMu.Unlock()
+	start := time.Now()
+	a, err := src.handOffAudit(ctx, &models.Sandbox{ID: "sb-g", Runtime: models.RuntimeGvisor}, "inc-1", "worker-b")
+	if took := time.Since(start); err != nil || a.Handoff == nil || took > 2*time.Second {
+		t.Fatalf("a gVisor handoff behind a held lock: %v after %s", err, took)
+	}
+}
+
+// A pin that gets the lock and only then finds the latch tripped lets go
+// of the lock before it writes, and a latch already tripped hands a new
+// waiter a closed channel.
+func TestHandoffPinFindsTheLatchTrippedWithTheLock(t *testing.T) {
+	ctx := context.Background()
+	svc := &Service{}
+	sink := withAuditLog(t, svc, false, nil)
+	// Open the boot gate without waking the ship loop: its first regular
+	// ship would take the lock the moment the pin lets go of it, and the
+	// check below would blame the pin.
+	svc.SetWitness(&recordingWitness{})
+	svc.witnessBootPending.Store(false)
+	svc.auditWitnessShipMu.Lock()
+	result := make(chan error, 1)
+	go func() {
+		_, _, shipErr, err := pinRecord(ctx, svc, auditRec("late", "sb", "inc", auditlog.KindAuditHandoff))
+		if err != nil {
+			shipErr = err
+		}
+		result <- shipErr
+	}()
+	waitForQueuedPins(t, svc, 1, result)
+	// Tripped behind the waiter's back: no wake, so it takes the lock.
+	// Its record's write is held, and the lock must be free meanwhile.
+	gate, writing := make(chan struct{}), make(chan struct{}, 1)
+	sink.writeHook = func() {
+		writing <- struct{}{}
+		<-gate
+	}
+	svc.witnessShipFailing.Store(true)
+	svc.auditWitnessShipMu.Unlock()
+	select {
+	case <-writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the skipped pin never wrote its record")
+	}
+	free := svc.auditWitnessShipMu.TryLock()
+	if free {
+		svc.auditWitnessShipMu.Unlock()
+	}
+	close(gate)
+	if err := <-result; !errors.Is(err, errMoveAuditPinSkipped) {
+		t.Fatalf("pin = %v, want skipped", err)
+	}
+	if !free {
+		t.Fatal("a skipped pin held the ship lock while it wrote its record")
+	}
+	if !slices.ContainsFunc(readAuditChain(t, sink), func(ev SecretAuditEvent) bool { return ev.EventID == "late" }) {
+		t.Fatal("the skipped pin's record was not written")
+	}
+	svc.witnessTripped = nil
+	select {
+	case <-svc.witnessTrippedChan():
+	default:
+		t.Fatal("a latch already tripped handed out an open channel")
+	}
+}
+
+// A latch that clears hands later waiters a new channel. One that kept the
+// closed channel would wake a pin that waits after the clear, so it would
+// skip a witness that works, and the next trip would close it again and
+// panic.
+func TestWitnessLatchClearStartsANewChannel(t *testing.T) {
+	ctx := context.Background()
+	svc := &Service{}
+	withAuditLog(t, svc, false, nil)
+	svc.SetWitness(&recordingWitness{})
+	svc.witnessBootPending.Store(false)
+	first := svc.witnessTrippedChan()
+	svc.markWitnessShip(false)
+	select {
+	case <-first:
+	default:
+		t.Fatal("a trip left the channel open")
+	}
+	svc.markWitnessShip(true)
+	svc.auditWitnessShipMu.Lock()
+	defer svc.auditWitnessShipMu.Unlock()
+	result := make(chan error, 1)
+	go func() {
+		_, _, shipErr, err := pinRecord(ctx, svc, auditRec("after-clear", "sb", "inc", auditlog.KindAuditHandoff))
+		if err != nil {
+			shipErr = err
+		}
+		result <- shipErr
+	}()
+	waitForQueuedPins(t, svc, 1, result)
+	select {
+	case err := <-result:
+		t.Fatalf("a pin that waits after the latch cleared = %v; want it still waiting", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	svc.markWitnessShip(false) // the second trip: a closed channel here panics
+	select {
+	case err := <-result:
+		if !errors.Is(err, errMoveAuditPinSkipped) {
+			t.Fatalf("a waiting pin after the second trip = %v, want skipped", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second trip did not wake the waiting pin")
+	}
+}
+
+// A pin that gives up leaves the queue before it writes its unpinned
+// record: it will not take the lock, so later pins must not count it as
+// one ahead of them, however long its write takes.
+func TestHandoffPinLeavesTheQueueBeforeItsUnpinnedWrite(t *testing.T) {
+	ctx := context.Background()
+	svc := &Service{}
+	sink := withAuditLog(t, svc, false, nil)
+	svc.SetWitness(&recordingWitness{})
+	svc.witnessBootPending.Store(false)
+	// Hold the first unpinned write, once.
+	var hooked atomic.Bool
+	gate, writing := make(chan struct{}), make(chan struct{}, 1)
+	sink.writeHook = func() {
+		if hooked.CompareAndSwap(false, true) {
+			writing <- struct{}{}
+			<-gate
+		}
+	}
+	// Pins hold the lock about their whole budget, so a pin with one ahead
+	// of it and a 1 s wait gives up at once.
+	svc.moveAuditPinHold.Store(int64(moveAuditPinBudget))
+	svc.auditWitnessShipMu.Lock()
+	waiter := make(chan error, 1)
+	go func() {
+		_, ok, shipErr, err := pinRecord(ctx, svc, auditRec("waits", "sb", "inc", auditlog.KindAuditHandoff))
+		if err == nil && !ok {
+			err = fmt.Errorf("not pinned: %w", shipErr)
+		}
+		waiter <- err
+	}()
+	waitForQueuedPins(t, svc, 1, waiter)
+	gaveUp := make(chan error, 1)
+	go func() {
+		pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec("gives-up", "sb", "inc", auditlog.KindAuditHandoff), nil, time.Second)
+		if err == nil {
+			err = pin.shipErr
+		}
+		gaveUp <- err
+	}()
+	select {
+	case <-writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pin that gave up never wrote its record")
+	}
+	during := svc.moveAuditPinsWaiting.Load()
+	close(gate)
+	if err := <-gaveUp; !errors.Is(err, errMoveAuditPinQueued) {
+		t.Fatalf("the second pin = %v, want it to give up at once", err)
+	}
+	if during != 1 {
+		t.Fatalf("%d pins counted in the queue while the one that gave up wrote its record; want 1 (the one waiting)", during)
+	}
+	svc.auditWitnessShipMu.Unlock()
+	if err := <-waiter; err != nil {
+		t.Fatalf("the waiting pin: %v", err)
+	}
+	if n := svc.moveAuditPinsWaiting.Load(); n != 0 {
+		t.Fatalf("%d pins still counted in the queue after both returned", n)
+	}
+}
+
+// spikyWitness is a slowWitness whose next read takes spike instead, once.
+type spikyWitness struct {
+	slowWitness
+	spike atomic.Int64
+}
+
+func (w *spikyWitness) LastWitnessedHead(ctx context.Context, node string) (string, bool, error) {
+	if d := time.Duration(w.spike.Swap(0)); d > 0 {
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		}
+	}
+	return w.slowWitness.LastWitnessedHead(ctx, node)
+}
+
+// The reviewer's healthy witness, 100 ms a call, after one slow ship, with
+// the real waits. A regular ship has 10 s for its read and 10 s for its
+// write, a pin 2.5 s in all, so a slow regular ship must not raise the
+// estimate pins give up by. 8 moves after a regular ship that held the
+// lock 1.75 s, 5.26 s or 10.2 s used to leave 2, 6 or 7 of 8 gVisor pins
+// unpinned (KVM: 0, 2, 5). And a pin that used its whole budget on a
+// witness that then failed says nothing once a ship works again, even a
+// slow one, which lowers the budget-sized estimate too little: the latch
+// clear forgets it. Now all 8 pin, for both kinds of move.
+func TestHandoffPinsOnAHealthyWitnessAfterASlowShip(t *testing.T) {
+	kinds := []struct {
+		name string
+		sb   *models.Sandbox
+		wait time.Duration
+	}{
+		{"gvisor", &models.Sandbox{ID: "sb-g", Runtime: models.RuntimeGvisor}, moveAuditCheckpointPinLockWait},
+		{"kvm", &models.Sandbox{ID: "sb-k", Runtime: models.RuntimeFirecracker}, moveAuditPinLockWait},
+	}
+	for _, slow := range []struct {
+		name   string
+		before func(t *testing.T, svc *Service, w *spikyWitness)
+	}{
+		{"a slow regular ship", func(t *testing.T, svc *Service, w *spikyWitness) {
+			w.spike.Store(int64(3 * time.Second))
+			if err := svc.shipSecretAuditHead(context.Background()); err != nil || svc.witnessShipFailing.Load() {
+				t.Fatalf("the slow regular ship: %v (latch %v)", err, svc.witnessShipFailing.Load())
+			}
+		}},
+		{"a pin that used its budget, then a slow ship that works", func(t *testing.T, svc *Service, w *spikyWitness) {
+			w.spike.Store(int64(time.Minute))
+			if _, ok, shipErr, err := pinRecord(context.Background(), svc, auditRec("hung", "sb", "inc", auditlog.KindAuditHandoff)); err != nil || ok || shipErr == nil {
+				t.Fatalf("the pin on a hung witness: ok=%v ship=%v err=%v", ok, shipErr, err)
+			}
+			// It held the lock past its budget: the estimate keeps the budget.
+			if hold := time.Duration(svc.moveAuditPinHold.Load()); !svc.witnessShipFailing.Load() || hold != moveAuditPinBudget {
+				t.Fatalf("after the hung pin: latch %v, pin hold %s, want %s", svc.witnessShipFailing.Load(), hold, moveAuditPinBudget)
+			}
+			// A ship that works but takes 3 s: 3/2 of it is above the budget,
+			// so only the latch clear brings the estimate down.
+			w.spike.Store(int64(3 * time.Second))
+			if err := svc.shipSecretAuditHead(context.Background()); err != nil || svc.witnessShipFailing.Load() {
+				t.Fatalf("the regular ship that works: %v (latch %v)", err, svc.witnessShipFailing.Load())
+			}
+			if hold := time.Duration(svc.moveAuditPinHold.Load()); hold != 0 {
+				t.Fatalf("after the latch cleared: estimate %s, want 0 (nothing known)", hold)
+			}
+		}},
+	} {
+		for _, kind := range kinds {
+			t.Run(slow.name+"/"+kind.name, func(t *testing.T) {
+				t.Parallel()
+				ctx := context.Background()
+				svc := &Service{}
+				svc.cfg.GvisorCheckpointMoves = true
+				withAuditLog(t, svc, false, nil)
+				w := &spikyWitness{slowWitness: slowWitness{per: 100 * time.Millisecond}}
+				svc.SetWitness(w)
+				svc.witnessBootPending.Store(false)
+				if got := svc.moveAuditPinLockWaitFor(kind.sb); got != kind.wait {
+					t.Fatalf("wait %s, want %s", got, kind.wait)
+				}
+				emitAudit(t, svc, auditRec("rec", "sb", "inc", KindGuestAttestation))
+				slow.before(t, svc, w)
+				var pinned atomic.Int32
+				var slowest atomic.Int64
+				var wg sync.WaitGroup
+				for i := range 8 {
+					wg.Add(1)
+					go func(i int) {
+						defer wg.Done()
+						start := time.Now()
+						note := &controlplane.AuditHandoffNote{Target: "worker-b", Records: 1, Sandbox: "sha256:x", RetentionDays: 30}
+						pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff), note, svc.moveAuditPinLockWaitFor(kind.sb))
+						for took := int64(time.Since(start)); ; {
+							if old := slowest.Load(); took <= old || slowest.CompareAndSwap(old, took) {
+								break
+							}
+						}
+						if err != nil || !pin.pinned || !pin.noted {
+							t.Errorf("pin %d: pinned %v noted %v ship=%v err=%v", i, pin.pinned, pin.noted, pin.shipErr, err)
+							return
+						}
+						pinned.Add(1)
+					}(i)
+				}
+				wg.Wait()
+				t.Logf("%d of 8 pinned; the slowest took %s; pin hold %s", pinned.Load(), time.Duration(slowest.Load()).Round(10*time.Millisecond), time.Duration(svc.moveAuditPinHold.Load()).Round(time.Millisecond))
+				if pinned.Load() != 8 || svc.witnessShipFailing.Load() {
+					t.Fatalf("%d of 8 pinned on a healthy witness; latch %v", pinned.Load(), svc.witnessShipFailing.Load())
+				}
+			})
+		}
+	}
+}
+
+// The reviewer's round-5 probe, with the real waits: a witness slow enough
+// that pins hold the lock about 2 s, inside their budget, so the latch never
+// trips and never clears their average. Then it is fast again and a regular
+// ship lands. The average used to stay at the slow pins' (2.16 s in the
+// probe): 2 of 8 gVisor moves and 46 of 64 KVM moves gave up at once on a
+// healthy witness. Now that ship lowers it, whether it wrote a head or only
+// read its head there (the probe's ship, and every ship of an idle node).
+// No move in a burst gives up at once, nor in a second burst right after
+// the first, so a pin's hold must not count its wait behind the burst: the
+// last of 64 would count seconds of queue as its hold.
+func TestHandoffPinsAfterASlowWitnessRecovers(t *testing.T) {
+	const slowCall, fastCall = 620 * time.Millisecond, 20 * time.Millisecond
+	kinds := []struct {
+		name string
+		sb   *models.Sandbox
+		n    int
+	}{
+		{"8 gvisor moves", &models.Sandbox{ID: "sb-g", Runtime: models.RuntimeGvisor}, 8},
+		{"64 kvm moves", &models.Sandbox{ID: "sb-k", Runtime: models.RuntimeFirecracker}, 64},
+	}
+	for _, ship := range []struct {
+		name  string
+		write bool // a new record first, so the ship writes a head
+		calls time.Duration
+	}{
+		{"a regular ship that only reads", false, 1},
+		{"a regular ship that writes", true, 2},
+	} {
+		for _, kind := range kinds {
+			t.Run(ship.name+"/"+kind.name, func(t *testing.T) {
+				t.Parallel()
+				ctx := context.Background()
+				svc := &Service{}
+				svc.cfg.GvisorCheckpointMoves = true
+				withAuditLog(t, svc, false, nil)
+				w := &slowWitness{per: slowCall}
+				svc.SetWitness(w)
+				svc.witnessBootPending.Store(false)
+				wait := svc.moveAuditPinLockWaitFor(kind.sb)
+				note := &controlplane.AuditHandoffNote{Target: "worker-b", Records: 1, Sandbox: "sha256:x", RetentionDays: 30}
+				// Slow but answering: two pins of three calls each, about 2 s,
+				// inside the 2.5 s budget.
+				for i := range 2 {
+					pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("slow-%d", i), "sb", "inc", auditlog.KindAuditHandoff), note, wait)
+					if err != nil || !pin.pinned {
+						t.Fatalf("slow pin %d: pinned %v ship=%v err=%v", i, pin.pinned, pin.shipErr, err)
+					}
+				}
+				slow := time.Duration(svc.moveAuditPinHold.Load())
+				if svc.witnessShipFailing.Load() || !moveAuditPinQueueTooLong(int64(kind.n-1), slow, wait) {
+					t.Fatalf("after the slow pins: latch %v, estimate %s; %d moves would not give up on it, so this test shows nothing",
+						svc.witnessShipFailing.Load(), slow, kind.n)
+				}
+				// Fast again, and one regular ship lands. Without a new record
+				// its head is there, written today, so it only reads.
+				w.per = fastCall
+				if ship.write {
+					emitAudit(t, svc, auditRec("rec", "sb", "inc", KindGuestAttestation))
+				}
+				shipStart := time.Now()
+				if err := svc.shipSecretAuditHead(ctx); err != nil || svc.witnessShipFailing.Load() {
+					t.Fatalf("the regular ship that works: %v (latch %v)", err, svc.witnessShipFailing.Load())
+				}
+				shipTook := time.Since(shipStart)
+				// Its calls took at least fastCall each, and all of them at most
+				// what this test saw: the estimate is their time per call times
+				// a pin's three.
+				lo, hi := 3*fastCall, shipTook*3/ship.calls
+				if got := time.Duration(svc.moveAuditPinHold.Load()); got < lo || got > hi {
+					t.Fatalf("after %s (%s): estimate %s, want %s to %s (from %s)", ship.name, shipTook, got, lo, hi, slow)
+				}
+				// Each burst counts the moves that gave up at once on the
+				// estimate, not the moves that pinned: on a loaded machine
+				// (CI runs several test packages on one runner) a late pin may
+				// wait out its lock wait behind the disk, and that says nothing
+				// about the estimate.
+				for burst := 1; burst <= 2; burst++ {
+					before := time.Duration(svc.moveAuditPinHold.Load())
+					var pinned, quick, waitedOut atomic.Int32
+					var wg sync.WaitGroup
+					start := time.Now()
+					for i := range kind.n {
+						wg.Add(1)
+						go func(i int) {
+							defer wg.Done()
+							pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("b%d-%d", burst, i), "sb", "inc", auditlog.KindAuditHandoff), note, wait)
+							switch {
+							case err == nil && pin.pinned:
+								pinned.Add(1)
+							case err == nil && errors.Is(pin.shipErr, errMoveAuditPinQueued):
+								quick.Add(1)
+							case err == nil && errors.Is(pin.shipErr, errMoveAuditPinBusy):
+								waitedOut.Add(1)
+							default:
+								t.Errorf("burst %d, move %d: pinned %v ship=%v err=%v", burst, i, pin.pinned, pin.shipErr, err)
+							}
+						}(i)
+					}
+					wg.Wait()
+					t.Logf("burst %d: %d of %d pinned in %s (%d waited out the lock); estimate %s before, %s after (slow pins: %s)", burst, pinned.Load(), kind.n,
+						time.Since(start).Round(10*time.Millisecond), waitedOut.Load(), before.Round(time.Millisecond),
+						time.Duration(svc.moveAuditPinHold.Load()).Round(time.Millisecond), slow.Round(time.Millisecond))
+					if quick.Load() > 0 || svc.witnessShipFailing.Load() {
+						t.Fatalf("burst %d on a healthy witness: %d of %d gave up at once (estimate before it %s); %d pinned, %d waited out the lock; latch %v",
+							burst, quick.Load(), kind.n, before, pinned.Load(), waitedOut.Load(), svc.witnessShipFailing.Load())
+					}
+				}
+			})
+		}
+	}
+}
+
+// The real waits, not a test's. A gVisor checkpoint move has 60 s in all
+// (checkpointMoveBudget, internal/cluster/snapshot_move.go), its save and
+// pull included, so its pin may take a quarter of that. 64 KVM or disk
+// moves on a healthy witness at 100 ms a call (three calls a pin) must all
+// fit the other wait, with a quarter more for fsyncs and jitter. And the
+// give-up rule on those waits: a burst on a healthy witness waits; one whose
+// pins each use their whole budget gives up.
+func TestMoveAuditPinWaitsFitTheirMoves(t *testing.T) {
+	if got := moveAuditCheckpointPinLockWait + moveAuditPinBudget; got > 15*time.Second {
+		t.Fatalf("a gVisor move's pin may take %s of its 60 s", got)
+	}
+	if need := 64 * 3 * 100 * time.Millisecond * 5 / 4; moveAuditPinLockWait < need {
+		t.Fatalf("the wait for other moves is %s; 64 moves at 100 ms a call need %s", moveAuditPinLockWait, need)
+	}
+	// A pin's hold on a healthy witness at 100 ms a call: three calls and
+	// its fsyncs. 409 ms was the reviewer's measured hold after a burst;
+	// 480 ms is that on a busier machine.
+	const healthy, busy = 400 * time.Millisecond, 480 * time.Millisecond
+	for _, tc := range []struct {
+		name   string
+		ahead  int64
+		hold   time.Duration
+		wait   time.Duration
+		giveUp bool
+	}{
+		{"64 KVM moves, healthy", 63, healthy, moveAuditPinLockWait, false},
+		{"64 KVM moves, healthy, a busy machine", 63, busy, moveAuditPinLockWait, false},
+		{"8 gVisor moves, healthy", 7, healthy, moveAuditCheckpointPinLockWait, false},
+		{"8 gVisor moves, healthy, a busy machine", 7, busy, moveAuditCheckpointPinLockWait, false},
+		{"8 gVisor moves, every pin uses its budget", 7, moveAuditPinBudget, moveAuditCheckpointPinLockWait, true},
+		{"64 gVisor moves, every pin uses its budget", 63, moveAuditPinBudget, moveAuditCheckpointPinLockWait, true},
+		{"64 KVM moves, every pin uses its budget", 63, moveAuditPinBudget, moveAuditPinLockWait, true},
+		{"no hold known yet", 63, 0, moveAuditCheckpointPinLockWait, false},
+		{"nothing ahead", 0, moveAuditPinBudget, moveAuditCheckpointPinLockWait, false},
+	} {
+		if got := moveAuditPinQueueTooLong(tc.ahead, tc.hold, tc.wait); got != tc.giveUp {
+			t.Errorf("%s: %d ahead × %s against %s: give up %v, want %v", tc.name, tc.ahead, tc.hold, tc.wait, got, tc.giveUp)
+		}
+	}
+}
+
+// The hold estimate is a running average of pins' holds, each cut at the
+// pin budget: one slow pin moves it a quarter of the way, and jitter around
+// a healthy hold keeps 64 KVM moves well inside the give-up line.
+func TestMoveAuditPinHoldEstimate(t *testing.T) {
+	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+	if got := smoothPinHold(0, ms(400)); got != ms(400) {
+		t.Fatalf("first hold: estimate %s, want 400ms", got)
+	}
+	if got := smoothPinHold(0, 20*time.Second); got != moveAuditPinBudget {
+		t.Fatalf("a 20 s hold: estimate %s, want the budget %s", got, moveAuditPinBudget)
+	}
+	// One pin that used its budget after healthy ones: 8 gVisor moves still
+	// wait.
+	if got := smoothPinHold(ms(400), moveAuditPinBudget); got != ms(925) || moveAuditPinQueueTooLong(7, got, moveAuditCheckpointPinLockWait) {
+		t.Fatalf("one slow pin after 400 ms ones: estimate %s", got)
+	}
+	// 64 holds jittering ±27% around 410 ms: the estimate stays near the
+	// mean, so the last of 64 KVM moves still waits.
+	var est, top time.Duration
+	for i := range 64 {
+		hold := ms(300)
+		if i%2 == 1 {
+			hold = ms(520)
+		}
+		est = smoothPinHold(est, hold)
+		if i > 8 {
+			top = max(top, est)
+		}
+	}
+	if top > ms(440) || moveAuditPinQueueTooLong(63, top, moveAuditPinLockWait) {
+		t.Fatalf("jittery healthy holds: the estimate reached %s", top)
+	}
+	t.Logf("jittery healthy holds: the estimate peaked at %s; 63 ahead × that = %s against a give-up line of %s",
+		top.Round(time.Millisecond), (63 * top).Round(100*time.Millisecond), moveAuditPinLockWait+moveAuditPinLockWait/4)
+	// A regular ship that landed lowers the estimate at once, to its time
+	// per witness call times a pin's three: × 3/2 when it wrote (two
+	// calls), × 3 when it only read (one). It never raises it (its calls
+	// have 10 s each), and nothing known stays so.
+	for _, tc := range []struct {
+		name            string
+		est, ship, want time.Duration
+		calls           int
+	}{
+		{"slow pins, then a fast ship that wrote", ms(2160), ms(200), ms(300), 2},
+		{"slow pins, then a fast ship that only read", ms(2160), ms(100), ms(300), 1},
+		{"a slow ship", ms(300), 4 * time.Second, ms(300), 2},
+		{"a ship as slow as the pins", ms(300), ms(200), ms(300), 2},
+		{"nothing known yet", 0, ms(200), 0, 2},
+	} {
+		if got := lowerPinHold(tc.est, tc.ship, tc.calls); got != tc.want {
+			t.Errorf("%s: estimate %s after a %s ship of %d calls: %s, want %s", tc.name, tc.est, tc.ship, tc.calls, got, tc.want)
+		}
+	}
+}
+
+// stuckReadWitness never answers a read, and refuses every write at once.
+type stuckReadWitness struct {
+	hangingWitness
+	writes error
+}
+
+func (w *stuckReadWitness) WitnessHeads(_ context.Context, heads []controlplane.AuditHead) (controlplane.WitnessReceipt, error) {
+	if w.writes != nil {
+		return controlplane.WitnessReceipt{}, w.writes
+	}
+	return controlplane.WitnessReceipt{ReceiptID: "v1", RecordedAt: time.Now().UTC()}, nil
+}
+
+// aerolvm_secret_audit_witness_failures_total counts failed sends, as the
+// docs and the runbook say. A regular ship whose read times out trips the
+// latch at once and logs it, so waiting pins skip; but a read is not a send.
+// When its write then lands, nothing counts and the latch clears; when the
+// write fails too, that counts once.
+func TestWitnessFailuresCountFailedSendsOnly(t *testing.T) {
+	old := secretAuditWitnessReadTimeout
+	secretAuditWitnessReadTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { secretAuditWitnessReadTimeout = old })
+	for _, tc := range []struct {
+		name     string
+		writes   error
+		failures int64
+	}{
+		{"the write fails too", errors.New("witness refuses the write"), 1},
+		{"the write lands", nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &Service{}
+			withAuditLog(t, svc, false, nil)
+			var logs bytes.Buffer
+			svc.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			svc.SetWitness(&stuckReadWitness{writes: tc.writes})
+			svc.witnessBootPending.Store(false)
+			emitAudit(t, svc, auditRec("rec", "sb", "inc", KindGuestAttestation))
+			tripped := svc.witnessTrippedChan()
+			before := secretAuditWitnessFailures.Value()
+			err := svc.shipSecretAuditHead(context.Background())
+			failing := tc.writes != nil
+			if (err != nil) != failing || svc.witnessShipFailing.Load() != failing {
+				t.Fatalf("ship err=%v latch %v", err, svc.witnessShipFailing.Load())
+			}
+			select {
+			case <-tripped:
+			default:
+				t.Fatal("the read timed out, but the latch did not trip for the pins waiting")
+			}
+			if !strings.Contains(logs.String(), "did not answer a read") {
+				t.Fatalf("no log line for the read that timed out:\n%s", logs.String())
+			}
+			if n := secretAuditWitnessFailures.Value() - before; n != tc.failures {
+				t.Fatalf("counted %d witness failures, want %d (failed sends only)", n, tc.failures)
+			}
+		})
 	}
 }
