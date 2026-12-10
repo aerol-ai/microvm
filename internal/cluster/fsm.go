@@ -346,6 +346,15 @@ type reassignApplyResult struct {
 	Changed bool
 }
 
+// reservationConflictPlaced is the refusal for a write to a sandbox that
+// another owner already holds. It names the sandbox and not the owner: the
+// text reaches tenants through the API (a v1 create's placement-commit 503,
+// a facade's 400), and tenants never see node names. The owner is in the
+// placement row for an operator to read.
+func reservationConflictPlaced(sandboxID string) error {
+	return fmt.Errorf("%w: %s is already placed", ErrReservationConflict, sandboxID)
+}
+
 func encodeCommand(c command) ([]byte, error) {
 	return json.Marshal(c)
 }
@@ -1222,7 +1231,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 			return fmt.Errorf("%w: reservation recipient set changed during promotion", ErrInvalidSecretHandle)
 		}
 		if exists && !existing.IsReserved() && existing.OwnerNodeID != "" && existing.OwnerNodeID != cmd.OwnerNodeID {
-			return fmt.Errorf("%w: %s already placed by %s", ErrReservationConflict, cmd.SandboxID, existing.OwnerNodeID)
+			return reservationConflictPlaced(cmd.SandboxID)
 		}
 		// Cluster-wide name uniqueness. Without this, two concurrent creates
 		// with the same Name landing on different owners would both succeed
@@ -1439,7 +1448,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		}
 		expectedOwnerNodeID := strings.TrimSpace(cmd.ExpectedOwnerNodeID)
 		if !cmd.ExpectedOwnerNodeIDSet || strings.TrimSpace(existing.OwnerNodeID) != expectedOwnerNodeID {
-			return fmt.Errorf("%w: begin delete owner want %q have %q", ErrReservationConflict, expectedOwnerNodeID, existing.OwnerNodeID)
+			return fmt.Errorf("%w: begin delete: %s moved to another owner", ErrReservationConflict, cmd.SandboxID)
 		}
 		if existing.IsOrphaned() {
 			return fmt.Errorf("%w: sandbox %s is not an active placement", ErrReservationConflict, cmd.SandboxID)
@@ -1692,7 +1701,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 			if existing.OwnerNodeID == cmd.OwnerNodeID {
 				return nil
 			}
-			return fmt.Errorf("%w: %s already placed by %s", ErrReservationConflict, cmd.SandboxID, existing.OwnerNodeID)
+			return reservationConflictPlaced(cmd.SandboxID)
 		}
 		if existing.OrphanedOwnerNodeID != "" && existing.OrphanedOwnerNodeID != cmd.OwnerNodeID {
 			return fmt.Errorf("%w: %s orphaned from %s", ErrOrphanClaimConflict, cmd.SandboxID, existing.OrphanedOwnerNodeID)
@@ -2584,7 +2593,7 @@ func (f *placementFSM) checkReservationLocked(cmd command, existing Placement, e
 		// Reject when the slot is already materialized — a router racing a
 		// completed sandbox should back off and let the caller see 409.
 		if !existing.IsReserved() {
-			return fmt.Errorf("%w: %s already placed by %s", ErrReservationConflict, cmd.SandboxID, existing.OwnerNodeID)
+			return reservationConflictPlaced(cmd.SandboxID)
 		}
 		if isReservationRetry(existing, cmd, now) {
 			// A retry refreshes the TTL only, so it must be the same create:
@@ -2601,7 +2610,7 @@ func (f *placementFSM) checkReservationLocked(cmd command, existing Placement, e
 			return nil
 		}
 		if now <= existing.ExpiresUnix {
-			return fmt.Errorf("%w: %s reserved by %s", ErrReservationConflict, cmd.SandboxID, existing.OwnerNodeID)
+			return fmt.Errorf("%w: %s is reserved by a create in flight", ErrReservationConflict, cmd.SandboxID)
 		}
 		// Expired: the write path releases the old row's indexes and
 		// overwrites it. The old row's own name maps to this same sandbox

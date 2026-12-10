@@ -1,9 +1,12 @@
 package clustercreate
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -84,7 +87,8 @@ func TestPrepareAfterReserve(t *testing.T) {
 	})
 
 	// An image only another node holds goes there with no reservation, so
-	// there is nothing to bind its custom domains to.
+	// there is nothing to bind its custom domains to. The refusal names no
+	// node (tenants never see node names); the log gets it.
 	t.Run("node-local image with custom domains", func(t *testing.T) {
 		stub := &clusterStub{Noop: cluster.NewNoop("server-a", "http://server-a", ""),
 			selectTarget: cluster.PlacementTarget{NodeID: "worker-b", APIURL: "http://worker-b"},
@@ -92,10 +96,20 @@ func TestPrepareAfterReserve(t *testing.T) {
 		local := models.CreateSandboxRequest{Image: docker.BuiltImageNamespace + "/abc:latest", CustomDomains: []string{"app.customer.com"}}
 		var calls []seen
 		var status int
+		var message string
+		var logs bytes.Buffer
 		_, ok := Prepare(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), testServiceWithCluster(stub), local,
-			func(_ http.ResponseWriter, code int, _, _ string) { status = code }, PrepareOptions{AfterReserve: hook(&calls, true)})
+			func(_ http.ResponseWriter, code int, _, msg string) { status, message = code, msg },
+			PrepareOptions{AfterReserve: hook(&calls, true), Logger: slog.New(slog.NewTextHandler(&logs, nil))})
 		if ok || status != http.StatusBadRequest || stub.forwards != 0 || len(calls) != 0 {
 			t.Fatalf("ok=%v status=%d forwards=%d calls=%v", ok, status, stub.forwards, calls)
+		}
+		var refusalLogged bool
+		for _, line := range strings.Split(logs.String(), "\n") {
+			refusalLogged = refusalLogged || (strings.Contains(line, "custom_domains refused") && strings.Contains(line, "target=worker-b"))
+		}
+		if !strings.HasPrefix(message, "custom_domains:") || strings.Contains(message, "worker-b") || !refusalLogged {
+			t.Fatalf("answer %q (log %q): want the custom_domains refusal, naming no node, and the node in its log line", message, logs.String())
 		}
 		local.CustomDomains = nil
 		if _, ok := Prepare(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), testServiceWithCluster(stub), local, nil,

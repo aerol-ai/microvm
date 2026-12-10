@@ -327,7 +327,7 @@ func (h *handlers) routeExecution(w http.ResponseWriter, r *http.Request, devbox
 func (h *handlers) routeSnapshots(w http.ResponseWriter, r *http.Request, segs []string) {
 	if len(segs) > 0 {
 		if node, ok := snapshotHomeNode(segs[0]); ok {
-			h.forwardToNode(w, r, node, func(w http.ResponseWriter, r *http.Request) {
+			h.forwardToNode(w, r, segs[0], node, func(w http.ResponseWriter, r *http.Request) {
 				h.routeSnapshotItem(w, r, segs)
 			})
 			return

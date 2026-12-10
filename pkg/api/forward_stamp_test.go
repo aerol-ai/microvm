@@ -323,7 +323,7 @@ func TestClusterListFanOutKeepsTeamAndCorrelation(t *testing.T) {
 			t.Fatalf("list = %d %s", rec.Code, rec.Body.String())
 		}
 		if partial := rec.Header().Get("X-Cluster-List-Partial"); partial != "false" {
-			t.Fatalf("list partial = %q (missing %q)", partial, rec.Header().Get("X-Cluster-List-Missing"))
+			t.Fatalf("list partial = %q", partial)
 		}
 		var rows []models.Sandbox
 		if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil {

@@ -161,5 +161,5 @@ func (h *handlers) deleteSnapshot(w http.ResponseWriter, r *http.Request) {
 func (h *handlers) snapshotForwardWrap(local http.Handler) http.Handler {
 	return clusterroute.WrapSnapshot(h.deps.Service, func(r *http.Request) string {
 		return r.PathValue("id")
-	}, apihttp.WriteError, local)
+	}, apihttp.WriteError, local, h.deps.Logger)
 }

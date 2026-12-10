@@ -76,7 +76,7 @@ func (h *handlers) handleCreate(w http.ResponseWriter, r *http.Request) {
 		if c := h.clusterClient(); c != nil && node != c.SelfNodeID() {
 			r.Body = io.NopCloser(bytes.NewReader(raw))
 			r.ContentLength = int64(len(raw))
-			h.forwardToNode(w, r, node, h.handleCreate)
+			h.forwardToNode(w, r, trimPtr(req.SnapshotID), node, h.handleCreate)
 			return
 		}
 	}
