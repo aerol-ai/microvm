@@ -65,6 +65,23 @@ func (s *Service) failedStartStatus(sb *models.Sandbox) models.SandboxStatus {
 	return models.SandboxStatusError
 }
 
+// rolledBackStatus is the status a start's rollback (undoStart) writes in
+// place of failStatus, sb's failedStartStatus read before the start. A
+// Firecracker, WASM or isolate row says stopped, whatever it said before:
+// reconcile keeps such a row with no VM or instance, and takes one whose
+// run it still finds back as started, but reaps an error row with no VM,
+// its disk with it (reconcileKeepsUnlistedFirecracker). A container row
+// shows the failure as error, as a failed start always has, except in a
+// restart on failure: retryRestartAfterError ends the restarts at error,
+// and one Caddy error must not end them, so the row stays stopped and the
+// backoff goes on.
+func (s *Service) rolledBackStatus(sb *models.Sandbox, failStatus models.SandboxStatus, cause startCause) models.SandboxStatus {
+	if cause == startForRestart || s.isFirecrackerSandbox(sb) || s.isWasmSandbox(sb) || s.isIsolateSandbox(sb) {
+		return models.SandboxStatusStopped
+	}
+	return failStatus
+}
+
 // leaveStartedAddress takes back the egress a failed start put on sb's new
 // address, once its rollback has stopped the runtime again, as a stop does.
 // A Firecracker VM keeps its slot and address while stopped, and a stop
