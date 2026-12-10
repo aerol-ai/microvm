@@ -412,5 +412,5 @@ func (l *Local) prune() {
 
 func toResponse(st *State) upgradewire.NodeUpgradeResponse {
 	return upgradewire.NodeUpgradeResponse{Op: st.Op, State: string(st.Phase), Version: st.Version, From: st.FromVersion,
-		Rollback: st.Rollback, Error: st.Error, StartedAt: st.StartedAt, UpdatedAt: st.UpdatedAt}
+		Rollback: st.Rollback, Error: st.Error, Kept: st.KeptFiles(), StartedAt: st.StartedAt, UpdatedAt: st.UpdatedAt}
 }

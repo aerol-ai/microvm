@@ -117,6 +117,10 @@ type FileState struct {
 	// Changed is true when the installed file differed from SHA256.
 	Changed bool `json:"changed"`
 	Swapped bool `json:"swapped,omitempty"`
+	// Kept says why a Firecracker file the request names was left as it
+	// is: it, or the other file of its pair, is the operator's own
+	// (firecracker.go). Changed is false then.
+	Kept string `json:"kept,omitempty"`
 	// source is where staging reads it from: a local file (--from, or a
 	// *.prev for a rollback) or "" to download.
 	source string
@@ -126,6 +130,18 @@ type FileState struct {
 }
 
 func (s *State) terminal() bool { return s.Phase == PhaseDone || s.Phase == PhaseFailed }
+
+// KeptFiles lists the installed files the op left as they are because
+// they, or the other file of their pair, are the operator's own.
+func (s *State) KeptFiles() []string {
+	var out []string
+	for _, f := range s.Files {
+		if f.Kept != "" {
+			out = append(out, f.Path)
+		}
+	}
+	return out
+}
 
 func (s *State) file(role string) *FileState {
 	for i := range s.Files {

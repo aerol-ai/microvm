@@ -104,12 +104,19 @@ func copyFile(src, dst string, mode os.FileMode) error {
 }
 
 func copyFileFlags(src, dst string, mode os.FileMode, flags int) error {
+	return copyFileAttrs(src, dst, fileAttrs{mode: mode}, flags)
+}
+
+// copyFileAttrs is copyFileFlags with an owner as well: the copy is given
+// a's owner when a.chown, before its mode, since a chown may clear mode
+// bits.
+func copyFileAttrs(src, dst string, a fileAttrs, flags int) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, flags, mode)
+	out, err := os.OpenFile(dst, flags, a.mode)
 	if err != nil {
 		return err
 	}
@@ -117,7 +124,13 @@ func copyFileFlags(src, dst string, mode os.FileMode, flags int) error {
 		_ = out.Close()
 		return err
 	}
-	if err := out.Chmod(mode); err != nil {
+	if a.chown {
+		if err := chownIfNeeded(out, a.uid, a.gid); err != nil {
+			_ = out.Close()
+			return err
+		}
+	}
+	if err := out.Chmod(a.mode); err != nil {
 		_ = out.Close()
 		return err
 	}
@@ -192,12 +205,40 @@ func containsMarker(path string, marker []byte) bool {
 	}
 }
 
+// swapAttrs is the owner and mode role's file gets at dst: the file it
+// replaces keeps them for a Firecracker file (keepAttrs), and every other
+// file is 0755 and the upgrader's, as before.
+func swapAttrs(dst, role string) (fileAttrs, error) {
+	if !keepAttrs(role) {
+		return fileAttrs{mode: 0o755}, nil
+	}
+	return attrsOf(dst, role)
+}
+
+// chownIfNeeded gives f the owner uid:gid unless it has it already, so an
+// unprivileged run (the tests) never asks for a chown it may not make.
+func chownIfNeeded(f *os.File, uid, gid int) error {
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) == uid && int(st.Gid) == gid {
+		return nil
+	}
+	return f.Chown(uid, gid)
+}
+
 // swapIn installs staged at dst, keeping the file it replaces as dst.prev.
 // At every moment dst exists: the old file is linked to dst.prev first, and
-// the new one is renamed over dst in one step.
-func swapIn(staged, dst string) error {
+// the new one is renamed over dst in one step. role picks the new file's
+// owner and mode (swapAttrs).
+func swapIn(staged, dst, role string) error {
+	attrs, err := swapAttrs(dst, role)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", dst, err)
+	}
 	tmp := dst + ".new"
-	if err := copyFile(staged, tmp, 0o755); err != nil {
+	if err := copyFileAttrs(staged, tmp, attrs, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("copy %s: %w", dst, err)
 	}
@@ -210,7 +251,7 @@ func swapIn(staged, dst string) error {
 		if err := os.Link(dst, prev); err != nil {
 			// A file system without hard links: a copy keeps the same
 			// guarantee, with the old file's size again on disk.
-			if cerr := copyFile(dst, prev, 0o755); cerr != nil {
+			if cerr := copyFileAttrs(dst, prev, attrs, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); cerr != nil {
 				_ = os.Remove(tmp)
 				return fmt.Errorf("keep %s: %w", prev, cerr)
 			}
@@ -235,8 +276,9 @@ var errPrevMismatch = errors.New("is not the file the upgrade replaced")
 
 // putBack reinstalls dst.prev at dst, but only when it is the file the
 // operation replaced (prevSHA256). With no file before (prevSHA256 empty)
-// it removes dst.
-func putBack(dst, prevSHA256 string) error {
+// it removes dst. A Firecracker file gets back the owner and mode it had,
+// which dst.prev kept (swapAttrs).
+func putBack(dst, prevSHA256, role string) error {
 	if prevSHA256 == "" {
 		if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
 			return err
@@ -251,8 +293,12 @@ func putBack(dst, prevSHA256 string) error {
 	if got != prevSHA256 {
 		return fmt.Errorf("%s %w (sha256 %s, want %s)", prev, errPrevMismatch, orNone(got), prevSHA256)
 	}
+	attrs, err := swapAttrs(prev, role)
+	if err != nil {
+		return err
+	}
 	tmp := dst + ".new"
-	if err := copyFile(prev, tmp, 0o755); err != nil {
+	if err := copyFileAttrs(prev, tmp, attrs, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}

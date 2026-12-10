@@ -127,7 +127,7 @@ func (u *Upgrader) resolve(ctx context.Context, st *State, dbSafe bool) (bool, e
 			if cur != f.SHA256 {
 				continue // never swapped, or already put back
 			}
-			if err := putBack(f.Path, f.PrevSHA256); err != nil {
+			if err := putBack(f.Path, f.PrevSHA256, f.Role); err != nil {
 				problems = append(problems, fmt.Errorf("put back %s: %w", f.Path, err))
 				continue
 			}
@@ -256,6 +256,17 @@ func (u *Upgrader) rolePath(role string) string {
 			return ""
 		}
 		return filepath.Join(u.Paths.RootdDir, role)
+	case roleFirecracker:
+		return u.Paths.Firecracker
+	case roleJailer:
+		return u.Paths.Jailer
+	case roleKernel:
+		return u.Paths.Kernel
+	case roleKernelConfig:
+		if u.Paths.Kernel == "" {
+			return ""
+		}
+		return u.Paths.Kernel + configSuffix
 	}
 	return ""
 }

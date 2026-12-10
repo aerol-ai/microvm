@@ -166,7 +166,6 @@ func (u *Upgrader) Run(ctx context.Context, req Request) (*State, error) {
 		return u.failEarly(st, err)
 	}
 	st.Files = files
-	changed := false
 	for i := range st.Files {
 		f := &st.Files[i]
 		if f.Path == "" {
@@ -179,8 +178,17 @@ func (u *Upgrader) Run(ctx context.Context, req Request) (*State, error) {
 		if cur != f.SHA256 {
 			f.Changed = true
 			f.PrevSHA256 = cur
-			changed = true
 		}
+	}
+	if rolledBack == nil {
+		// A rollback of the last op puts back the files it replaced, which
+		// prevSet checked are the ones it installed; anything else is held
+		// to the replace rule.
+		u.applyReplaceRule(st)
+	}
+	changed := false
+	for _, f := range st.Files {
+		changed = changed || f.Changed
 	}
 	if !changed {
 		st.Phase, st.Result = PhaseDone, ResultNoop
@@ -196,6 +204,9 @@ func (u *Upgrader) Run(ctx context.Context, req Request) (*State, error) {
 		return u.failEarly(st, err)
 	}
 	if err := u.Paths.CheckStateDir(); err != nil {
+		return u.failEarly(st, err)
+	}
+	if err := u.checkSplitFirecrackerFolders(st); err != nil {
 		return u.failEarly(st, err)
 	}
 	stageDir := filepath.Join(u.Paths.StateDir, req.Version)
@@ -288,6 +299,12 @@ func (u *Upgrader) fileSet(req Request, specs []fileSpec) ([]FileState, *State, 
 				continue
 			}
 			f.Path = filepath.Join(u.Paths.RootdDir, s.role)
+		case roleFirecracker, roleJailer, roleKernel, roleKernelConfig:
+			if why := u.firecrackerSkip(s.role); why != "" {
+				u.logf("skipping %s: %s", s.asset, why)
+				continue
+			}
+			f.Path = u.rolePath(s.role)
 		}
 		if req.From != "" {
 			f.source = filepath.Join(req.From, s.asset)
@@ -810,7 +827,7 @@ func (u *Upgrader) apply(ctx context.Context, st *State, stageDir string, req Re
 		if f == nil || !f.Changed {
 			continue
 		}
-		if err := swapIn(u.stagedPath(stageDir, f), f.Path); err != nil {
+		if err := swapIn(u.stagedPath(stageDir, f), f.Path, f.Role); err != nil {
 			return u.revert(st, err, p)
 		}
 		if f.Role == roleRootdManifest || f.Role == roleRootdSig {
@@ -989,7 +1006,7 @@ func (u *Upgrader) revert(st *State, cause error, p progress) (*State, error) {
 		if f == nil || !f.Swapped {
 			continue
 		}
-		if err := putBack(f.Path, f.PrevSHA256); err != nil {
+		if err := putBack(f.Path, f.PrevSHA256, f.Role); err != nil {
 			problems = append(problems, fmt.Errorf("put back %s: %w", f.Path, err))
 			continue
 		}

@@ -920,6 +920,18 @@ jobs:
             packaging/eks/aerolvm-eks.yaml > dist/aerolvm-eks.yaml
           grep -qxF "    Default: \"${VERSION#v}\" # release-version" dist/aerolvm-eks.yaml
 
+      # The KVM backend's firecracker, jailer, guest kernel and its config,
+      # per CPU type, so `sandboxd upgrade node` carries them like the other
+      # binaries (plans/firecracker-v1.18-kvm.md §4.6). cmd/releasefirecracker
+      # takes them from where install.sh does and checks every one against
+      # the pins sandboxd embeds (internal/nodeupgrade FirecrackerPins, kept
+      # equal to install.sh's by a test). Before release.json, the tagged
+      # copies and checksums.txt, so checksums.txt covers them;
+      # integration-tests/safety TestReleaseWorkflowShipsTheFirecrackerFiles
+      # keeps it there.
+      - name: Add the Firecracker files
+        run: go run ./cmd/releasefirecracker -dist dist
+
       # release.json says which versions may upgrade straight to this one and
       # what the upgrade changes (plans/kubectl-style-cluster-ops.md §6.5). It
       # is generated from the tagged tree through the pkg/release type, never

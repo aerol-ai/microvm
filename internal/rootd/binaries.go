@@ -177,6 +177,11 @@ func checkRootBinaryFile(path string) (string, error) {
 	return file, nil
 }
 
+// CheckRootBinaryFile is checkRootBinaryFile, the rule unchanged, for the
+// code that installs such a file: the node upgrader's tests hold each
+// firecracker and jailer it swaps in to it (internal/nodeupgrade).
+func CheckRootBinaryFile(path string) (string, error) { return checkRootBinaryFile(path) }
+
 // statRoot is statRootName; tests stand one in, to give a link an owner
 // only root could give it.
 var statRoot = statRootName

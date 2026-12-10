@@ -26,6 +26,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 )
 
 // Defaults for a node install.sh set up.
@@ -40,6 +42,11 @@ const (
 	defaultToolboxd = "/usr/local/bin/toolboxd"
 	defaultCaddy    = "/usr/bin/caddy"
 	defaultGateway  = "/run/aerolvm/egress-gateway.sock"
+	// The daemon's own defaults (internal/config), which install.sh leaves
+	// unset on a single node.
+	defaultFirecracker = "/usr/local/bin/firecracker"
+	defaultJailer      = "/usr/local/bin/jailer"
+	defaultKernel      = "/var/lib/sandboxd/firecracker/vmlinux"
 
 	sandboxdUnit = "sandboxd"
 	caddyUnit    = "caddy"
@@ -83,6 +90,14 @@ type Paths struct {
 	// node (SB_ROOTD_BIN_DIR, DefaultRootdDir); empty on a single node,
 	// which runs no helper.
 	RootdDir string
+	// Firecracker, Jailer and Kernel are the KVM backend's files
+	// (SB_FIRECRACKER_BINARY, SB_JAILER_BINARY, SB_FIRECRACKER_KERNEL, with
+	// the daemon's defaults); the kernel's build config is Kernel plus
+	// ".config". All three are empty on a node that runs no Firecracker, or
+	// runs it on the Nitro backend, whose files are not these.
+	Firecracker string
+	Jailer      string
+	Kernel      string
 }
 
 // StateDirFor is the upgrade state directory for a database path: the
@@ -167,6 +182,14 @@ func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (
 	if strings.EqualFold(get("SB_PRIVILEGE_MODE", ""), "split") {
 		p.Split = true
 		p.RootdDir = filepath.Clean(get("SB_ROOTD_BIN_DIR", DefaultRootdDir))
+	}
+	// The switches as sandboxd reads them, so the upgrader carries the
+	// Firecracker files exactly when sandboxd runs them.
+	offer := runtimeoffer.FromEnv(func(k string) string { return get(k, "") })
+	if offer.Firecracker && offer.FirecrackerBackend == runtimeoffer.BackendKVM {
+		p.Firecracker = get("SB_FIRECRACKER_BINARY", defaultFirecracker)
+		p.Jailer = get("SB_JAILER_BINARY", defaultJailer)
+		p.Kernel = get("SB_FIRECRACKER_KERNEL", defaultKernel)
 	}
 	if !strings.EqualFold(get("SB_ENABLE_CADDY", "true"), "false") {
 		p.Caddy = defaultCaddy

@@ -303,8 +303,12 @@ type NodeUpgradeResponse struct {
 	From string `json:"from,omitempty"`
 	// Rollback is true when the operation was a rollback, so
 	// `aerolvm upgrade rollback` run twice does not undo its own rollback.
-	Rollback  bool      `json:"rollback,omitempty"`
-	Error     string    `json:"error,omitempty"`
+	Rollback bool   `json:"rollback,omitempty"`
+	Error    string `json:"error,omitempty"`
+	// Kept names the installed Firecracker files the operation left as
+	// they are: the node's own builds, which an upgrade never replaces, and
+	// the other file of each one's pair.
+	Kept      []string  `json:"kept,omitempty"`
 	StartedAt time.Time `json:"started_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }

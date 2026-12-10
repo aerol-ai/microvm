@@ -175,14 +175,14 @@ func InstallRootHelper(fromDir, dir string, allowOlder bool) (RootHelperResult, 
 		if err := writeFileAtomic(tmp, f.data, 0o644); err != nil {
 			return res, err
 		}
-		err := swapIn(tmp, filepath.Join(dir, f.name))
+		err := swapIn(tmp, filepath.Join(dir, f.name), f.name)
 		_ = os.Remove(tmp)
 		if err != nil {
 			return res, err
 		}
 		_ = os.Chmod(filepath.Join(dir, f.name), 0o644) // data, not a program
 	}
-	if err := swapIn(inst.Path, filepath.Join(dir, rootswap.BinaryName)); err != nil {
+	if err := swapIn(inst.Path, filepath.Join(dir, rootswap.BinaryName), roleRootd); err != nil {
 		return res, err
 	}
 	res.Changed = true
