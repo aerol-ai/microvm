@@ -202,12 +202,17 @@ func (d *Driver) copyRunningDisk(ctx context.Context, sandboxID, diskCopy string
 	}
 	frozenAt := time.Now()
 	var copyErr error
-	if d.split != nil {
+	switch {
+	case d.split != nil:
 		// The VM's disk is the jailer's user's: the helper lets sandboxd's
 		// group read it, and sandboxd copies it into the export VM's stage
 		// folder (M1 PR 18).
 		copyErr = d.splitCopyOut(ctx, handle.RunDir(), chrootFile{rootfsFileName, diskCopy})
-	} else {
+	case d.cfg.UseJailer:
+		// The disk is in the VM's chroot, whose names the jailer's user can
+		// change: the same open the stop's copy makes (copyChrootFile).
+		copyErr = copyChrootFile(filepath.Join(handle.RunDir(), rootfsFileName), diskCopy)
+	default:
 		copyErr = copyFile(filepath.Join(handle.RunDir(), rootfsFileName), diskCopy)
 	}
 	paused := time.Since(frozenAt)
