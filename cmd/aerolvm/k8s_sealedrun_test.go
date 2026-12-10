@@ -6,12 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -36,6 +36,15 @@ type sealedAPI struct {
 	createStatus int
 	createBody   string
 	createDelay  time.Duration
+	// createMade: the server made the sandbox before an error answer, so
+	// a lookup by its name finds it (an answer of 2xx made it anyway).
+	// createHangup breaks the connection in place of the answer. onCreate
+	// runs as each create comes in.
+	createMade, createHangup bool
+	onCreate                 func()
+	// lookupStatus, when set, refuses a lookup by name; lookups counts
+	// them.
+	lookupStatus, lookups int
 	// health answers each GET of the probe's /health, in order (the last
 	// repeats): a status, and the error text for one that is not 200.
 	health []sealedHealth
@@ -114,9 +123,18 @@ func (s *sealedAPI) handler(t *testing.T) http.Handler {
 		}
 		s.mu.Lock()
 		s.created = &req
-		delay := s.createDelay
+		delay, hangup, hook := s.createDelay, s.createHangup, s.onCreate
 		s.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		time.Sleep(delay)
+		if hangup {
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(s.createStatus)
 		_, _ = io.WriteString(w, s.createBody)
@@ -124,6 +142,25 @@ func (s *sealedAPI) handler(t *testing.T) http.Handler {
 		s.mu.Lock()
 		s.createdAt = time.Now()
 		s.mu.Unlock()
+	})
+	// A lookup by name (k8sDropByName) finds the probe sandbox once the
+	// server made it.
+	mux.HandleFunc("GET /v1/sandboxes", func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		s.mu.Lock()
+		s.lookups++
+		status := s.lookupStatus
+		made := s.created != nil && s.created.Name == name && (s.createStatus < 300 || s.createMade)
+		s.mu.Unlock()
+		if status != 0 {
+			writeErr(w, status, "list refused", "")
+			return
+		}
+		list := []models.Sandbox{}
+		if made {
+			list = append(list, models.Sandbox{ID: "sb-probe", Name: name})
+		}
+		_ = json.NewEncoder(w).Encode(list)
 	})
 	mux.HandleFunc("POST /v1/sandboxes/sb-probe/ports/{port}", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
@@ -239,6 +276,52 @@ func sealedClient(t *testing.T, api *sealedAPI) *microvm.Client {
 	return c
 }
 
+// sealedRunner is the app and the run's probe set the sealed probe runs
+// with. The set's settled hook (what warn waits on after Ctrl-C) writes
+// sealedSettled before each note, so notes can tell a note sent through
+// warn from one written straight to stderr.
+type sealedRunner struct {
+	app    *app
+	stderr *syncBuffer
+	probes *k8sProbeSet
+}
+
+const sealedSettled = "(settled)"
+
+func newSealedRunner() *sealedRunner {
+	r := &sealedRunner{stderr: &syncBuffer{}}
+	r.app = &app{stderr: r.stderr}
+	r.probes = &k8sProbeSet{settled: func() { _, _ = io.WriteString(r.stderr, sealedSettled+"\n") }}
+	return r
+}
+
+func (r *sealedRunner) run(ctx context.Context, client *microvm.Client, spec k8sSealedSpec) (k8sSealedRun, error) {
+	return k8sRunSealedProbe(ctx, r.app, client, r.probes, spec)
+}
+
+// notes is each note written, in order. A note written without waiting
+// for the settled hook (a.note, not warn) fails the test: after Ctrl-C it
+// would come before the "stopping" note.
+func (r *sealedRunner) notes(t *testing.T) []string {
+	t.Helper()
+	var notes []string
+	settled := false
+	for _, line := range strings.Split(r.stderr.String(), "\n") {
+		switch {
+		case line == "":
+			continue
+		case line == sealedSettled:
+			settled = true
+			continue
+		case !settled:
+			t.Errorf("the note %q did not go through warn", line)
+		}
+		notes = append(notes, line)
+		settled = false
+	}
+	return notes
+}
+
 func sealedTestSpec() k8sSealedSpec {
 	command := netprobe.Command(netprobe.DefaultPort, netprobe.KeyDigest("k"), netprobe.DefaultMaxLife)
 	return k8sSealedSpec{
@@ -263,14 +346,22 @@ func TestK8sRunSealedProbe(t *testing.T) {
 
 	t.Run("a run", func(t *testing.T) {
 		api := newSealedAPI()
-		var notes []string
+		r := newSealedRunner()
+		// The name is in the run's probe set from before the create (so
+		// Ctrl-C's notes count and name it) until the delete.
+		var during []string
+		api.onCreate = func() { during = r.probes.left() }
 		// A private registry's credential rides in the create.
 		withAuth := spec
 		withAuth.Create.Registry = &models.RegistryAuth{Server: "reg.example.com", Username: "AWS", Password: "tok"}
-		run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), withAuth, func(f string, a ...any) { notes = append(notes, fmt.Sprintf(f, a...)) })
+		run, err := r.run(context.Background(), sealedClient(t, api), withAuth)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if !slices.Equal(during, []string{spec.Create.Name}) || len(r.probes.left()) != 0 || len(r.probes.appearing()) != 0 {
+			t.Fatalf("probe set during the create %v, after the delete %v (may appear %v)", during, r.probes.left(), r.probes.appearing())
+		}
+		notes := r.notes(t)
 		if run.SandboxID != "sb-probe" || run.Owner != "team:payments" || run.Profile != confidential.ProfileSealed || run.Node != "node-a" || !run.AttestedAt.Equal(sealedAttestedAt) ||
 			string(run.Answer.Document) != "doc" || run.Got.Before(run.Sent) || run.DestroyErr != nil {
 			t.Fatalf("run %+v", run)
@@ -300,11 +391,11 @@ func TestK8sRunSealedProbe(t *testing.T) {
 	t.Run("the name before the create", func(t *testing.T) {
 		api := newSealedAPI()
 		api.createStatus, api.createBody = http.StatusGatewayTimeout, `{"error":"upstream timed out"}`
-		var notes []string
-		if _, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(f string, a ...any) { notes = append(notes, fmt.Sprintf(f, a...)) }); err == nil {
+		r := newSealedRunner()
+		if _, err := r.run(context.Background(), sealedClient(t, api), spec); err == nil {
 			t.Fatal("a failed create gave no error")
 		}
-		if len(notes) != 1 || !strings.Contains(notes[0], "making sandbox aerolvm-verify-sealed-0a0b0c0d") || api.created == nil {
+		if notes := r.notes(t); len(notes) != 1 || !strings.Contains(notes[0], "making sandbox aerolvm-verify-sealed-0a0b0c0d") || api.created == nil {
 			t.Fatalf("notes %q (create sent: %v)", notes, api.created != nil)
 		}
 	})
@@ -321,7 +412,7 @@ func TestK8sRunSealedProbe(t *testing.T) {
 		api.onHealth = func() { <-hang }
 		done := make(chan error, 1)
 		go func() {
-			_, err := k8sRunSealedProbe(context.Background(), client, spec, func(string, ...any) {})
+			_, err := newSealedRunner().run(context.Background(), client, spec)
 			done <- err
 		}()
 		select {
@@ -369,7 +460,7 @@ func TestK8sRunSealedProbe(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			api := newSealedAPI()
 			tc.edit(api)
-			run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(string, ...any) {})
+			run, err := newSealedRunner().run(context.Background(), sealedClient(t, api), spec)
 			var np k8sNotProven
 			switch {
 			case tc.notProv != "" && (!errors.As(err, &np) || !strings.Contains(np.Error(), tc.notProv)):
@@ -387,7 +478,7 @@ func TestK8sRunSealedProbe(t *testing.T) {
 	// the gateway records' window: a failed one after it moves neither.
 	t.Run("a failed attestation after the verified one", func(t *testing.T) {
 		api := newSealedAPI()
-		run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(string, ...any) {})
+		run, err := newSealedRunner().run(context.Background(), sealedClient(t, api), spec)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -444,7 +535,7 @@ func TestK8sRunSealedProbe(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			api := newSealedAPI()
 			api.attest, api.attestStatus = tc.pages, tc.status
-			run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(string, ...any) {})
+			run, err := newSealedRunner().run(context.Background(), sealedClient(t, api), spec)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -459,7 +550,7 @@ func TestK8sRunSealedProbe(t *testing.T) {
 	t.Run("the audit read refused", func(t *testing.T) {
 		api := newSealedAPI()
 		api.auditStatus = http.StatusForbidden
-		run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(string, ...any) {})
+		run, err := newSealedRunner().run(context.Background(), sealedClient(t, api), spec)
 		if err != nil || run.Node != "" || api.destroys != 1 {
 			t.Fatalf("err %v, node %q, %d deletes", err, run.Node, api.destroys)
 		}
@@ -477,7 +568,7 @@ func TestK8sRunSealedProbe(t *testing.T) {
 		defer cancel()
 		api.onHealth = func() { go func() { time.Sleep(50 * time.Millisecond); cancel() }() }
 		start := time.Now()
-		if _, err := k8sRunSealedProbe(ctx, sealedClient(t, api), spec, func(string, ...any) {}); !errors.Is(err, context.Canceled) {
+		if _, err := newSealedRunner().run(ctx, sealedClient(t, api), spec); !errors.Is(err, context.Canceled) {
 			t.Fatalf("err %v, want the cancel", err)
 		}
 		if time.Since(start) > 10*time.Second || api.destroys != 1 {
@@ -496,7 +587,7 @@ func TestK8sRunSealedProbe(t *testing.T) {
 		t.Cleanup(func() { k8sSealedRunAfter = 0 })
 		api := newSealedAPI()
 		api.createDelay = k8sSealedRunAfter
-		if _, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(string, ...any) {}); err != nil {
+		if _, err := newSealedRunner().run(context.Background(), sealedClient(t, api), spec); err != nil {
 			t.Fatal(err)
 		}
 		if api.ran == nil || api.ranAt.Sub(api.createdAt) < k8sSealedRunAfter {
@@ -523,7 +614,7 @@ func TestK8sRunSealedProbe(t *testing.T) {
 			}
 		}
 		start := time.Now()
-		if _, err := k8sRunSealedProbe(ctx, sealedClient(t, api), spec, func(string, ...any) {}); !errors.Is(err, context.Canceled) {
+		if _, err := newSealedRunner().run(ctx, sealedClient(t, api), spec); !errors.Is(err, context.Canceled) {
 			t.Fatalf("err %v, want the cancel", err)
 		}
 		if time.Since(start) > 10*time.Second || api.ran != nil || api.healths != len(api.health) || api.destroys != 1 {
@@ -531,12 +622,15 @@ func TestK8sRunSealedProbe(t *testing.T) {
 		}
 	})
 
+	// A delete that fails is kept, and so is the name in the run's probe
+	// set: after Ctrl-C the last note names it.
 	t.Run("a delete that fails is kept", func(t *testing.T) {
 		api := newSealedAPI()
 		api.destroyStatus = http.StatusConflict
-		run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(string, ...any) {})
-		if err != nil || run.DestroyErr == nil {
-			t.Fatalf("err %v, destroy err %v", err, run.DestroyErr)
+		r := newSealedRunner()
+		run, err := r.run(context.Background(), sealedClient(t, api), spec)
+		if err != nil || run.DestroyErr == nil || !slices.Equal(r.probes.left(), []string{spec.Create.Name}) {
+			t.Fatalf("err %v, destroy err %v, left %v", err, run.DestroyErr, r.probes.left())
 		}
 	})
 
@@ -548,13 +642,119 @@ func TestK8sRunSealedProbe(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		api.onHealth = cancel
-		if _, err := k8sRunSealedProbe(ctx, sealedClient(t, api), spec, func(string, ...any) {}); !errors.Is(err, context.Canceled) {
+		if _, err := newSealedRunner().run(ctx, sealedClient(t, api), spec); !errors.Is(err, context.Canceled) {
 			t.Fatalf("err %v, want the cancel", err)
 		}
 		if api.destroys != 1 {
 			t.Fatalf("%d deletes after a cancel, want 1", api.destroys)
 		}
 	})
+}
+
+// A sealed create that fails in a way that may have made the sandbox (any
+// 5xx, a 408, a 409 with no code, a broken connection, a 429 after a try
+// that made it) is looked up by its name, and what the lookup finds is
+// deleted, as for the other probe sandboxes (k8sCreateLeft, k8sDropByName).
+// A 4xx that says nothing was made, a 409 with a code included, is not
+// looked up. The name leaves the run's probe set, unless a lookup or a
+// delete failed: then a warning names it, and it stays for Ctrl-C's notes.
+// After Ctrl-C, a name not found yet may still appear, and is named.
+func TestK8sRunSealedProbeFailedCreate(t *testing.T) {
+	fastSealedPolls(t)
+	spec := sealedTestSpec()
+	name := spec.Create.Name
+	const failed, notProven = "the probe sandbox was not made", "no node can take a sealed confidential sandbox now"
+	for _, tc := range []struct {
+		name string
+		// status and body answer the create; hangup breaks the connection
+		// instead; made: the server made the sandbox first.
+		status       int
+		body         string
+		hangup, made bool
+		// lookupStatus refuses the lookup by name; destroyStatus the delete.
+		lookupStatus, destroyStatus int
+		// interrupt: Ctrl-C while the create is under way.
+		interrupt bool
+		err       string
+		lookups   int
+		destroys  int
+		// warn is the warning, "" for none; left and appear what stays in
+		// the run's probe set.
+		warn         string
+		left, appear bool
+	}{
+		{name: "500 after the server made it", status: http.StatusInternalServerError, made: true, err: failed, lookups: 1, destroys: 1},
+		{name: "502 after the server made it", status: http.StatusBadGateway, made: true, err: failed, lookups: 1, destroys: 1},
+		{name: "503 after the server made it", status: http.StatusServiceUnavailable, made: true, err: failed, lookups: 1, destroys: 1},
+		{name: "504 after the server made it", status: http.StatusGatewayTimeout, made: true, err: failed, lookups: 1, destroys: 1},
+		{name: "a proxy's 408 after the server made it", status: http.StatusRequestTimeout, made: true, err: failed, lookups: 1, destroys: 1},
+		{name: "a 409 with no code after the server made it", status: http.StatusConflict, body: `{"error":"sandbox name already in use"}`, made: true, err: failed, lookups: 1, destroys: 1},
+		{name: "a broken connection after the server made it", hangup: true, made: true, err: failed, lookups: 1, destroys: 1},
+		{name: "a 429 after a try that made it", status: http.StatusTooManyRequests, made: true, err: failed, lookups: 1, destroys: 1},
+		// Not made when verify looked: dropped with no word, as the run goes
+		// on (one that shows up later deletes itself at 20 minutes old).
+		{name: "504, nothing made", status: http.StatusGatewayTimeout, err: failed, lookups: 1},
+		{name: "a 403 refusal", status: http.StatusForbidden, err: failed},
+		{name: "a 400 refusal", status: http.StatusBadRequest, err: failed},
+		{name: "a 409 with a code: a confidential refusal", status: http.StatusConflict, body: `{"error":"the create needs identity with aws_role_arn","code":"confidential_refused"}`, err: failed},
+		{name: "a 409 with a code: no node can take it", status: http.StatusConflict, body: `{"error":"no node runs confidential sandboxes","code":"confidential_unavailable"}`, err: notProven},
+		// What verify could not finish is named, and stays.
+		{name: "504, and the lookup fails", status: http.StatusGatewayTimeout, made: true, lookupStatus: http.StatusForbidden, err: failed, lookups: 1,
+			warn: "aerolvm: warning: the probe sandbox " + name + " may be left (", left: true},
+		{name: "504 after the server made it, and the delete fails", status: http.StatusGatewayTimeout, made: true, destroyStatus: http.StatusConflict, err: failed, lookups: 1, destroys: 1,
+			warn: "aerolvm: warning: the probe sandbox " + name + " may be left (", left: true},
+		// Ctrl-C cuts the create short: one the server has not made yet may
+		// still appear after verify stopped.
+		{name: "Ctrl-C during the create, nothing made yet", status: http.StatusCreated, interrupt: true, err: failed, lookups: 1,
+			warn: "aerolvm: warning: the probe sandbox " + name + " was not made before verify stopped, but its create may still finish", appear: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newSealedAPI()
+			api.createStatus, api.createBody = tc.status, cmp.Or(tc.body, `{"error":"`+http.StatusText(tc.status)+`"}`)
+			api.createHangup, api.createMade, api.lookupStatus = tc.hangup, tc.made, tc.lookupStatus
+			if tc.destroyStatus != 0 {
+				api.destroyStatus = tc.destroyStatus
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.interrupt {
+				// The create's answer comes late; Ctrl-C comes first, and the
+				// server has made nothing by then.
+				api.createDelay = 300 * time.Millisecond
+				api.onCreate = func() {
+					api.mu.Lock()
+					api.created = nil
+					api.mu.Unlock()
+					go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+				}
+			}
+			r := newSealedRunner()
+			// No wait between the SDK's own re-sends, which meet the same
+			// answer.
+			srv := httptest.NewServer(api.handler(t))
+			t.Cleanup(srv.Close)
+			base, ceiling := 1, 2
+			client, err := microvm.NewClientWithConfig(&sdktypes.MicroVMConfig{APIUrl: srv.URL, PATToken: "test-token",
+				Retry: &sdktypes.RetryConfig{BaseDelayMs: &base, MaxDelayMs: &ceiling}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = r.run(ctx, client, spec)
+			var np k8sNotProven
+			if err == nil || !strings.Contains(err.Error(), tc.err) || errors.As(err, &np) != (tc.err == notProven) {
+				t.Fatalf("err %v, want %q", err, tc.err)
+			}
+			notes := r.notes(t)
+			warned := ""
+			if len(notes) > 1 {
+				warned = strings.Join(notes[1:], "\n")
+			}
+			if api.lookups != tc.lookups || api.destroys != tc.destroys || (tc.warn == "") != (warned == "") || !strings.Contains(warned, tc.warn) ||
+				(len(r.probes.left()) == 1) != tc.left || (len(r.probes.appearing()) == 1) != tc.appear {
+				t.Fatalf("%d lookup(s), %d delete(s), left %v, may appear %v, notes %q", api.lookups, api.destroys, r.probes.left(), r.probes.appearing(), notes)
+			}
+		})
+	}
 }
 
 // Ctrl-C during verify's address probe (the probe's command is still

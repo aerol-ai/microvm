@@ -853,6 +853,10 @@ func TestK8sSealedPoolsFor(t *testing.T) {
 		{"plain values win over envFrom", []k8sPod{k8sWorkerPod("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", "sealed", k8sEnvFrom, "worker-settings")...)}, "sealed [conf], unknown []"},
 		{"sealed, open and hidden pools", []k8sPod{k8sWorkerPod("a-0", "a", kms...), k8sWorkerPod("b-0", "b", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", "open")...),
 			k8sWorkerPod("c-0", "c", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", k8sFromSecret)...), k8sWorkerPod("a-1", "a", kms...)}, "sealed [a], unknown [c]"},
+		// A pool mid-change, one worker sealed and one hidden, is in both
+		// inputs: it is listed once, as sealed, whichever worker comes first.
+		{"a pool both sealed and hidden", []k8sPod{k8sWorkerPod("a-0", "a", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", k8sFromSecret)...), k8sWorkerPod("a-1", "a", kms...),
+			k8sWorkerPod("b-0", "b", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", k8sFromSecret)...), k8sWorkerPod("c-0", "c", kms...)}, "sealed [a c], unknown [b]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sealed, unknown := k8sSealedPoolsFor(tc.pods)
@@ -889,6 +893,10 @@ func TestK8sProbeRunsTheSealedProbe(t *testing.T) {
 	open := sealedWorker(t, "o-0", "open", "node-o", "10.0.1.9", "SB_FIRECRACKER_NITRO_PROFILE", "open")
 	hidden := sealedWorker(t, "h-0", "hidden", "node-h", "10.0.1.8", "SB_FIRECRACKER_NITRO_PROFILE", k8sFromSecret)
 	hidden2 := sealedWorker(t, "i-0", "hidden-2", "node-i", "10.0.1.7", "SB_FIRECRACKER_NITRO_PROFILE", k8sFromSecret)
+	conf2 := sealedWorker(t, "d-0", "conf-2", "node-d", "10.0.1.6")
+	// A worker of pool conf whose profile is from a Secret: conf is both
+	// sealed (c-0 shows it) and hidden (this one), mid-change.
+	confHidden := sealedWorker(t, "c-1", "conf", "node-b", "10.0.1.4", "SB_FIRECRACKER_NITRO_PROFILE", k8sFromSecret)
 	for _, tc := range []struct {
 		name string
 		pods []k8sPod
@@ -897,8 +905,16 @@ func TestK8sProbeRunsTheSealedProbe(t *testing.T) {
 		{"an open pool", []k8sPod{open}, "(read from the workers' settings; no probe sandbox was made)"},
 		{"a sealed pool beside an open one", []k8sPod{pods[0], open}, "; pass --sealed-probe to test the sealed worker pool conf from inside a sealed sandbox"},
 		{"a pool whose profile is from a Secret", []k8sPod{hidden}, "; pass --sealed-probe to test worker pool hidden (it may be sealed: its settings are hidden) from inside a sealed sandbox"},
+		// One run makes one sandbox, which lands in one pool: with more
+		// than one, the hint says it tests one of them, not each.
+		{"two sealed pools", []k8sPod{pods[0], conf2},
+			"; pass --sealed-probe to test one pool from inside a sealed sandbox, the one its sandbox lands on: the sealed worker pools conf, conf-2"},
 		{"sealed, open and two hidden pools", []k8sPod{pods[0], open, hidden, hidden2},
-			"; pass --sealed-probe to test the sealed worker pool conf and worker pools hidden, hidden-2 (they may be sealed: their settings are hidden) from inside a sealed sandbox"},
+			"; pass --sealed-probe to test one pool from inside a sealed sandbox, the one its sandbox lands on: the sealed worker pool conf, or worker pools hidden, hidden-2 (they may be sealed: their settings are hidden)"},
+		// A pool in both lists is named once, as sealed.
+		{"a pool both sealed and hidden", []k8sPod{pods[0], confHidden}, "; pass --sealed-probe to test the sealed worker pool conf from inside a sealed sandbox"},
+		{"a pool both sealed and hidden, beside a hidden pool", []k8sPod{confHidden, pods[0], hidden},
+			"; pass --sealed-probe to test one pool from inside a sealed sandbox, the one its sandbox lands on: the sealed worker pool conf, or worker pool hidden (it may be sealed: its settings are hidden)"},
 	} {
 		checks := k8sProbe(context.Background(), f.env(), tc.pods, base)
 		if checks[0].Name != nitro || checks[0].Result != k8sSkip || !strings.HasPrefix(checks[0].Detail, "worker pool") || !strings.HasSuffix(checks[0].Detail, tc.ends) {
@@ -911,6 +927,11 @@ func TestK8sProbeRunsTheSealedProbe(t *testing.T) {
 	if checks := k8sProbe(context.Background(), f.env(), []k8sPod{open}, onlyOpen); checks[0].Name != nitro ||
 		!strings.HasSuffix(checks[0].Detail, "(read from the workers' settings; no probe sandbox was made)") {
 		t.Fatalf("an open pool, with --sealed-probe: %+v", checks)
+	}
+	// With the flag and two pools it may land on, the hint says the same.
+	if got, want := k8sSealedProbeHint(onlyOpen, []k8sPod{pods[0], confHidden, hidden}),
+		"; the sealed probe tests one pool from inside a sealed sandbox ("+k8sSealedRuleName()+"), the one its sandbox lands on: the sealed worker pool conf, or worker pool hidden (it may be sealed: its settings are hidden)"; got != want {
+		t.Fatalf("with --sealed-probe, two pools: %q, want %q", got, want)
 	}
 
 	with := base
