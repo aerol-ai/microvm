@@ -408,12 +408,9 @@ func smoothPinHold(est, hold time.Duration) time.Duration {
 // makes three, so a pin now would hold the lock about shipHold × 3/2. That
 // replaces a higher estimate at once: holds averaged on a slow witness that
 // recovered without failing (so the latch never cleared them) would
-// otherwise make healthy bursts give up. It never raises est, and leaves 0
-// (nothing known) alone.
+// otherwise make healthy bursts give up. It never raises est, so 0 (nothing
+// known) stays 0.
 func lowerPinHold(est, shipHold time.Duration) time.Duration {
-	if est <= 0 {
-		return est
-	}
 	return min(est, shipHold*3/2)
 }
 

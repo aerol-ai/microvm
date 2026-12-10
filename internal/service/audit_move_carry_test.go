@@ -2323,10 +2323,12 @@ func (w *spikyWitness) LastWitnessedHead(ctx context.Context, node string) (stri
 // The reviewer's healthy witness, 100 ms a call, after one slow ship, with
 // the real waits. A regular ship has 10 s for its read and 10 s for its
 // write, a pin 2.5 s in all, so a slow regular ship must not raise the
-// estimate pins give up by. 8 moves after a regular ship that held the lock 1.75 s, 5.26 s or
-// 10.2 s used to leave 2, 6 or 7 of 8 gVisor pins unpinned (KVM: 0, 2, 5).
-// And a pin that used its whole budget on a witness that then failed says
-// nothing once a ship works again. Now all 8 pin, for both kinds of move.
+// estimate pins give up by. 8 moves after a regular ship that held the
+// lock 1.75 s, 5.26 s or 10.2 s used to leave 2, 6 or 7 of 8 gVisor pins
+// unpinned (KVM: 0, 2, 5). And a pin that used its whole budget on a
+// witness that then failed says nothing once a ship works again, even a
+// slow one, which lowers the budget-sized estimate too little: the latch
+// clear forgets it. Now all 8 pin, for both kinds of move.
 func TestHandoffPinsOnAHealthyWitnessAfterASlowShip(t *testing.T) {
 	kinds := []struct {
 		name string
@@ -2346,7 +2348,7 @@ func TestHandoffPinsOnAHealthyWitnessAfterASlowShip(t *testing.T) {
 				t.Fatalf("the slow regular ship: %v (latch %v)", err, svc.witnessShipFailing.Load())
 			}
 		}},
-		{"a pin that used its budget, then a ship that works", func(t *testing.T, svc *Service, w *spikyWitness) {
+		{"a pin that used its budget, then a slow ship that works", func(t *testing.T, svc *Service, w *spikyWitness) {
 			w.spike.Store(int64(time.Minute))
 			if _, ok, shipErr, err := pinRecord(context.Background(), svc, auditRec("hung", "sb", "inc", auditlog.KindAuditHandoff)); err != nil || ok || shipErr == nil {
 				t.Fatalf("the pin on a hung witness: ok=%v ship=%v err=%v", ok, shipErr, err)
@@ -2355,8 +2357,14 @@ func TestHandoffPinsOnAHealthyWitnessAfterASlowShip(t *testing.T) {
 			if hold := time.Duration(svc.moveAuditPinHold.Load()); !svc.witnessShipFailing.Load() || hold != moveAuditPinBudget {
 				t.Fatalf("after the hung pin: latch %v, pin hold %s, want %s", svc.witnessShipFailing.Load(), hold, moveAuditPinBudget)
 			}
+			// A ship that works but takes 3 s: 3/2 of it is above the budget,
+			// so only the latch clear brings the estimate down.
+			w.spike.Store(int64(3 * time.Second))
 			if err := svc.shipSecretAuditHead(context.Background()); err != nil || svc.witnessShipFailing.Load() {
 				t.Fatalf("the regular ship that works: %v (latch %v)", err, svc.witnessShipFailing.Load())
+			}
+			if hold := time.Duration(svc.moveAuditPinHold.Load()); hold != 0 {
+				t.Fatalf("after the latch cleared: estimate %s, want 0 (nothing known)", hold)
 			}
 		}},
 	} {
