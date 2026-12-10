@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/network/tap/taphost"
+	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -496,7 +497,17 @@ func (d *Driver) writeStopDir(ctx context.Context, sandboxID, runDir string, fil
 	return nil
 }
 
+// startFromSandboxSnapshot is startFromStop with no env loader (Start,
+// StartWithIdentity): a stop snapshot this binary cannot load is then
+// refused rather than booted fresh.
 func (d *Driver) startFromSandboxSnapshot(ctx context.Context, sandboxID, toolboxToken string) (*models.SandboxRuntimeState, error) {
+	return d.startFromStop(ctx, sandboxID, toolboxToken, nil)
+}
+
+// startFromStop is a KVM start of a stopped sandbox: a restore of its stop
+// snapshot, or, when this binary cannot load that snapshot, a fresh boot
+// from its kept disks, which reads loadEnv (bootFreshFromStop).
+func (d *Driver) startFromStop(ctx context.Context, sandboxID, toolboxToken string, loadEnv sbruntime.AdoptEnvLoader) (*models.SandboxRuntimeState, error) {
 	if state, err := d.startChecks(ctx, sandboxID); err != nil || state != nil {
 		return state, err
 	}
@@ -509,7 +520,7 @@ func (d *Driver) startFromSandboxSnapshot(ctx context.Context, sandboxID, toolbo
 	if strings.TrimSpace(toolboxToken) == "" {
 		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, errGuestTokenMissing)
 	}
-	return d.restoreSandboxSnapshot(ctx, sandboxID, toolboxToken)
+	return d.restoreSandboxSnapshot(ctx, sandboxID, toolboxToken, loadEnv)
 }
 
 // startChecks is what every start checks first: the ID, the wiring, and a
@@ -563,8 +574,10 @@ func (d *Driver) startChecks(ctx context.Context, sandboxID string) (*models.San
 }
 
 // restoreSandboxSnapshot is a KVM start: the VM's memory and state come
-// back from the snapshot Stop wrote, on the sandbox's TAP slot.
-func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxToken string) (*models.SandboxRuntimeState, error) {
+// back from the snapshot Stop wrote, on the sandbox's TAP slot. A snapshot
+// this binary cannot load boots fresh from the kept disks instead
+// (bootFreshFromStop); loadEnv is read only then.
+func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxToken string, loadEnv sbruntime.AdoptEnvLoader) (*models.SandboxRuntimeState, error) {
 	manifest, err := d.readSandboxSnapshotManifest(sandboxID)
 	if err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
@@ -581,7 +594,7 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
 	}
 	if !check.loadable {
-		return nil, fmt.Errorf("firecracker runtime: start %s: %s: %w", sandboxID, check.reason(), errSnapshotFormatMismatch)
+		return d.bootFreshFromStop(ctx, sandboxID, toolboxToken, loadEnv, manifest, check)
 	}
 	if d.cfg.SnapshotVerifyOnLoad && manifest.SnapshotChecksum != "" {
 		if err := verifySnapshotChecksum(memPath, statePath, manifest.SnapshotChecksum); err != nil {

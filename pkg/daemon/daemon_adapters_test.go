@@ -298,6 +298,18 @@ func TestTemplateResolverAdapter_Resolve(t *testing.T) {
 		t.Fatalf("unexpected resolve result: %+v", res)
 	}
 
+	// A fresh boot of an old stop (D12) reads when the template last
+	// became ready, and whether it is unhealthy: zero and false here.
+	if !res.ReadyAt.IsZero() || res.Unhealthy {
+		t.Fatalf("Resolve tpl-ready = ReadyAt %v, Unhealthy %v; want zero, false", res.ReadyAt, res.Unhealthy)
+	}
+	readyAt := now.Add(-time.Hour).Truncate(time.Second)
+	mustCreateTemplate(&models.Template{ID: "tpl-sick", Image: "alpine", Status: models.TemplateStatusUnhealthy, RootfsPath: "/tmp/rootfs.ext4",
+		CreatedAt: now, UpdatedAt: now, ReadyAt: &readyAt})
+	if res, err := a.Resolve(ctx, "tpl-sick"); err != nil || !res.ReadyAt.Equal(readyAt) || !res.Unhealthy {
+		t.Fatalf("Resolve tpl-sick = %+v, %v; want ReadyAt %v and Unhealthy", res, err, readyAt)
+	}
+
 	if _, err := a.Resolve(ctx, "tpl-pending"); err == nil {
 		t.Fatalf("expected error for pending template")
 	}

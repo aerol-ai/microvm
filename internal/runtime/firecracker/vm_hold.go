@@ -14,7 +14,8 @@ import (
 
 // vm_hold.go keeps what a sandbox's VM uses for as long as the VM may still
 // run. A failed cold create's unwind (Driver.Create), a failed warm claim's
-// rollback (tryAcquireWarm) and Driver.Destroy end the VM before they give
+// rollback (tryAcquireWarm), a failed boot from kept disks
+// (bootFromKeptDisks) and Driver.Destroy end the VM before they give
 // anything back: its TAP slot, the rules keyed by its guest IP, its group,
 // its run dir and its Nitro share. A VM that
 // neither Shutdown nor Kill ends (stopVM) may still run on that address. A
@@ -47,6 +48,10 @@ import (
 //     address's observer, then the slot.
 //   - A Destroy that holds its VM returns errVMStuck, so the service keeps
 //     the sandbox's row, and a later Destroy finds the VM held.
+//   - A failed boot of a stopped sandbox from its kept disks
+//     (bootFromKeptDisks) holds its VM the same way, except that the slot
+//     stays the sandbox's once the VM is down: it is still stopped, and
+//     its next start needs its address (heldVM.keepsSlot, clearHeldStart).
 //
 // The held set is memory only. After a sandboxd restart AdoptRunningVMs
 // kills the VM (it has no record) or adopts it again, and the slot waits
@@ -286,6 +291,28 @@ func (d *Driver) freeSandboxSlot(ctx context.Context, sandboxID string, allow, d
 		return false, firstErr
 	}
 	return true, firstErr
+}
+
+// clearHeldStart gives back what a failed start of a stopped sandbox added
+// (a held VM with keepsSlot), now that its VM is down: the hold block on
+// its address and its TAP device. Nothing else was on the address: the
+// stop cleared the sandbox's rules, and the service sets them again only
+// after a start that works. The slot stays the sandbox's, for its next
+// start. A block that cannot be cleared keeps h held, so the address stays
+// shut and the next try clears it; a TAP device left behind is logged, as
+// the next start makes it again anyway.
+func (d *Driver) clearHeldStart(ctx context.Context, h *heldVM) bool {
+	if d.netRules != nil {
+		if err := d.netRules.ClearBlockAllEgress(h.slot.GuestIP); err != nil {
+			d.logger.Warn(h.logPrefix()+"a held VM is down, but the block on its address was not cleared; trying again",
+				"vm", h.id, "guest_ip", h.slot.GuestIP, "error", err)
+			return false
+		}
+	}
+	if err := d.tapHost.Remove(ctx, h.slot.TapName); err != nil {
+		d.logger.Warn(h.logPrefix()+"a held VM's TAP device not removed; the next start makes it again", "vm", h.id, "tap", h.slot.TapName, "error", err)
+	}
+	return true
 }
 
 // freeHeldSandboxSlot is freeSandboxSlot for held VM h, now down, strict.

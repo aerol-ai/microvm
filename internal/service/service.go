@@ -4474,10 +4474,15 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// A pod's new address is attached before toolboxd starts its command
 	// (egress_pod.go): the kubepod driver waits on this gate.
 	var podGate *podStartGate
-	startCtx := ctx
+	// Every start carries the record's size, template and command
+	// (runtime.StartSpec): a Firecracker start whose binary cannot load the
+	// stop snapshot boots fresh from the kept disks with them. Set here
+	// once, so every start (a user's, a wake, a restart on failure, a
+	// decommission's, a moved-in one) has it.
+	startCtx := runtime.WithStartSpec(ctx, s.startSpecFor(ctx, sandbox))
 	if isPodSandbox(sandbox) && s.podGateway() {
 		podGate = &podStartGate{s: s, ctx: ctx, sb: *sandbox}
-		startCtx = runtime.WithAddressObserver(ctx, podGate)
+		startCtx = runtime.WithAddressObserver(startCtx, podGate)
 	}
 	// A confidential guest on a KMS node calls STS and KMS during its boot,
 	// inside Start: its egress goes in when the driver asks for it
@@ -4488,7 +4493,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	if podGate == nil {
 		if kmsGate = s.kmsStartGateFor(ctx, rt, sandbox); kmsGate != nil {
 			kmsGateGen = s.egressClears.now()
-			startCtx = runtime.WithAddressObserver(ctx, kmsGate)
+			startCtx = runtime.WithAddressObserver(startCtx, kmsGate)
 		}
 	}
 	if state == nil {
