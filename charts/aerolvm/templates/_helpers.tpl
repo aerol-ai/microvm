@@ -505,7 +505,9 @@ agent's SB_DB_WAL_SIZE_LIMIT, or nothing when it is empty, so a worker that
 leaves it alone renders as before. 0 is a value (cut the WAL back after
 each checkpoint), not "off". A number from a values file is a float64 to
 Helm, and toString would print 4194304 as 4.194304e+06: it is printed as a
-whole number first, and anything that is not one is refused. */ -}}
+whole number first, and anything that is not one is refused, as is one of
+more than 18 digits: sandboxd reads it as an int64 and would refuse to
+start on every worker. */ -}}
 {{- define "aerolvm.dbWALSizeLimitEnv" -}}
 {{- $v := (.Values.worker.database | default dict).walSizeLimit }}
 {{- if not (kindIs "invalid" $v) }}
@@ -515,9 +517,14 @@ whole number first, and anything that is not one is refused. */ -}}
 {{- if eq (float64 $whole) $v }}{{ $s = $whole }}{{ end }}
 {{- end }}
 {{- if ne $s "" }}
-{{- if not (regexMatch "^[0-9]+$" $s) }}
-{{- fail (printf "worker.database.walSizeLimit is a whole number of bytes, 0 or more, got %q" (toString $v)) }}
+{{- if not (regexMatch "^[0-9]{1,18}$" $s) }}
+{{- fail (printf "worker.database.walSizeLimit is a whole number of bytes, 0 or more, at most 18 digits, got %q" (toString $v)) }}
 {{- end }}
+{{- /* The extraEnv copy would come later on the pod and win, without a
+word. */}}
+{{- if hasKey (.Values.worker.extraEnv | default dict) "SB_DB_WAL_SIZE_LIMIT" }}
+{{- fail "SB_DB_WAL_SIZE_LIMIT is set twice: keep worker.database.walSizeLimit and remove worker.extraEnv.SB_DB_WAL_SIZE_LIMIT." }}
+{{- end -}}
 # The WAL is cut back to this size after each checkpoint, so a commit
 # writes new pages instead of reading old ones back from disk first.
 - { name: SB_DB_WAL_SIZE_LIMIT, value: {{ $s | quote }} }

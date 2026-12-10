@@ -13,7 +13,10 @@ import (
 // agent, and nothing when it is empty, so a chart that leaves it alone
 // renders as before (TestChartDefaultRendersUnchanged holds that for every
 // other value set). 0 is a value, not "off". A value sandboxd would refuse
-// fails at helm install instead of as a worker that does not start.
+// (not a whole number, below 0, past an int64) fails at helm install
+// instead of as workers that do not start: the chart takes at most 18
+// digits, which always fit. Set both here and in worker.extraEnv, the
+// render fails too: the extraEnv copy would win on the pod without a word.
 
 const dbWALEnv = "SB_DB_WAL_SIZE_LIMIT"
 
@@ -22,8 +25,12 @@ func TestChartDBWALSizeLimit(t *testing.T) {
 	dir := t.TempDir()
 	// From a values file a number reaches the chart as a float64, which
 	// toString would print as 4.194304e+06.
-	whole, fraction := filepath.Join(dir, "whole.yaml"), filepath.Join(dir, "fraction.yaml")
-	for path, body := range map[string]string{whole: "worker:\n  database:\n    walSizeLimit: 4194304\n", fraction: "worker:\n  database:\n    walSizeLimit: 2.5\n"} {
+	whole, fraction, huge := filepath.Join(dir, "whole.yaml"), filepath.Join(dir, "fraction.yaml"), filepath.Join(dir, "huge.yaml")
+	for path, body := range map[string]string{
+		whole:    "worker:\n  database:\n    walSizeLimit: 4194304\n",
+		fraction: "worker:\n  database:\n    walSizeLimit: 2.5\n",
+		huge:     "worker:\n  database:\n    walSizeLimit: 99999999999999999999\n",
+	} {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -43,10 +50,17 @@ func TestChartDBWALSizeLimit(t *testing.T) {
 		{name: "cluster mode", flags: append([]string{"--set", set + "=0"}, chartClusterFlags...), want: "0"},
 		{name: "a size from a values file", flags: []string{"-f", whole}, want: "4194304"},
 		{name: "below zero", flags: []string{"--set", set + "=-1"},
-			err: `worker.database.walSizeLimit is a whole number of bytes, 0 or more, got "-1"`},
+			err: `worker.database.walSizeLimit is a whole number of bytes, 0 or more, at most 18 digits, got "-1"`},
 		{name: "a fraction", flags: []string{"--set", set + "=1.5"}, err: `got "1.5"`},
 		{name: "a fraction from a values file", flags: []string{"-f", fraction}, err: `got "2.5"`},
 		{name: "a unit", flags: []string{"--set-string", set + "=4MB"}, err: `got "4MB"`},
+		// sandboxd reads an int64: 18 digits always fit, 20 never do.
+		{name: "18 digits", flags: []string{"--set-string", set + "=999999999999999999"}, want: "999999999999999999"},
+		{name: "past an int64", flags: []string{"--set-string", set + "=99999999999999999999"}, err: `at most 18 digits, got "99999999999999999999"`},
+		{name: "past an int64 from a values file", flags: []string{"-f", huge}, err: `at most 18 digits, got "1e+20"`},
+		{name: "worker.extraEnv alone, as before the value", flags: []string{"--set-string", "worker.extraEnv." + dbWALEnv + "=0"}, want: "0"},
+		{name: "set twice", flags: []string{"--set", set + "=0", "--set-string", "worker.extraEnv." + dbWALEnv + "=4096"},
+			err: "SB_DB_WAL_SIZE_LIMIT is set twice: keep worker.database.walSizeLimit and remove worker.extraEnv.SB_DB_WAL_SIZE_LIMIT."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := renderChart(helm, tc.flags...)
@@ -102,5 +116,31 @@ func TestChartDBWALSizeLimitReachesSandboxd(t *testing.T) {
 	}
 	if n := len(storeOptions(cfg, testLogger())); n != 1 {
 		t.Fatalf("the daemon opens its store with %d options, want 1", n)
+	}
+}
+
+// The setting adds its own lines to the worker pod and no blank one: a
+// whitespace-only line in the agent's env list is noise in every diff.
+func TestChartDBWALSizeLimitAddsNoBlankLine(t *testing.T) {
+	helm := chartHelm(t)
+	blank := func(out string) int {
+		n := 0
+		for _, l := range strings.Split(out, "\n") {
+			if l != "" && strings.TrimSpace(l) == "" {
+				n++
+			}
+		}
+		return n
+	}
+	before, err := renderChart(helm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := renderChart(helm, "--set", "worker.database.walSizeLimit=0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, a := blank(before), blank(after); a != b {
+		t.Fatalf("whitespace-only lines: %d with the value set, %d without", a, b)
 	}
 }

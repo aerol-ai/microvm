@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -84,18 +85,33 @@ func checkpointWAL(t *testing.T, st *Store) {
 	}
 }
 
+// registeredSQLiteDriver is the driver sql.Open("sqlite3", ...) uses: the
+// one go-sqlite3 registers, with no ConnectHook.
+func registeredSQLiteDriver(t *testing.T) driver.Driver {
+	t.Helper()
+	db, err := sql.Open("sqlite3", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	return db.Driver()
+}
+
 // The writer has the limit on every connection its pool opens, not just the
 // first, and the read pool keeps SQLite's default: it never commits, so it
-// never cuts the WAL.
+// never cuts the WAL. Unset, the writer is the registered driver itself, so
+// the store opens exactly as before the setting: no connector, no hook.
 func TestWALSizeLimitOnEveryWriterConnection(t *testing.T) {
+	registered := registeredSQLiteDriver(t)
 	for _, tc := range []struct {
 		name string
 		opts []Option
 		want int64
+		hook bool // the writer opens through this store's own hooked driver
 	}{
 		{name: "unset keeps SQLite's default", want: -1},
-		{name: "0", opts: []Option{WithWALSizeLimit(0)}, want: 0},
-		{name: "1 MiB", opts: []Option{WithWALSizeLimit(1 << 20)}, want: 1 << 20},
+		{name: "0", opts: []Option{WithWALSizeLimit(0)}, want: 0, hook: true},
+		{name: "1 MiB", opts: []Option{WithWALSizeLimit(1 << 20)}, want: 1 << 20, hook: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st, _ := walLimitStore(t, tc.opts...)
@@ -115,9 +131,14 @@ func TestWALSizeLimitOnEveryWriterConnection(t *testing.T) {
 			if got := journalSizeLimit(t, st.rdb); got != -1 {
 				t.Fatalf("read pool journal_size_limit = %d, want SQLite's default -1", got)
 			}
-			// The writer is still go-sqlite3's driver to database/sql.
-			if _, ok := st.db.Driver().(*sqlite3.SQLiteDriver); !ok {
+			// The writer is still go-sqlite3's driver to database/sql; unset,
+			// the very one sql.Open uses.
+			d, ok := st.db.Driver().(*sqlite3.SQLiteDriver)
+			if !ok {
 				t.Fatalf("writer driver is %T, want *sqlite3.SQLiteDriver", st.db.Driver())
+			}
+			if own := st.db.Driver() != registered; own != tc.hook || (d.ConnectHook != nil) != tc.hook {
+				t.Fatalf("writer opens through its own driver: %v, with a ConnectHook: %v; want both %v", own, d.ConnectHook != nil, tc.hook)
 			}
 			// The store still writes and reads.
 			if err := st.Create(context.Background(), sampleSandbox("sb-limit-rw")); err != nil {
@@ -164,5 +185,47 @@ func TestWALSizeLimitCutsTheWALBack(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// The path a worker takes: no checkpoint by hand. SQLite's automatic
+// checkpoint (every 1,000 frames, in the commit that crosses it) is what
+// restarts the WAL, so with the limit at 0 the file is cut back after each
+// one and never grows past about one checkpoint's worth of frames. A hook
+// that also turned the automatic checkpoint off would let the WAL grow
+// without end; the tests above checkpoint by hand and would not see it.
+func TestWALSizeLimitHoldsThroughAutoCheckpoints(t *testing.T) {
+	const walHeader, frame = 32, 24 + 4096
+	// 1,000 frames, plus room for the frames of the commit that crosses it.
+	const most = walHeader + (1000+100)*frame
+	st, wal := walLimitStore(t, WithWALSizeLimit(0))
+	var autoCheckpoint int
+	if err := st.db.QueryRow(`PRAGMA wal_autocheckpoint`).Scan(&autoCheckpoint); err != nil {
+		t.Fatal(err)
+	}
+	if autoCheckpoint != 1000 {
+		t.Fatalf("writer wal_autocheckpoint = %d, want SQLite's default 1000", autoCheckpoint)
+	}
+	var prev, peak int64
+	cuts := 0
+	for i := 0; cuts < 2; i++ {
+		if i == 20000 {
+			t.Fatalf("%d rows and the WAL was cut back %d times (now %d bytes, at most %d); want 2", i, cuts, prev, peak)
+		}
+		if err := st.Create(context.Background(), sampleSandbox(fmt.Sprintf("sb-auto-%05d", i))); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		size := walBytes(t, wal)
+		if size > most {
+			t.Fatalf("the WAL is %d bytes after %d rows; with automatic checkpoints and the limit at 0 it stays at or under %d", size, i+1, most)
+		}
+		if size < prev {
+			cuts++
+		}
+		peak = max(peak, size)
+		prev = size
+	}
+	if peak < 1000*frame {
+		t.Fatalf("the WAL was cut back at %d bytes at most, before 1,000 frames: not by an automatic checkpoint", peak)
 	}
 }

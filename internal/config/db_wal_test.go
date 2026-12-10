@@ -28,6 +28,9 @@ func TestDBWALSizeLimitConfig(t *testing.T) {
 		{name: "negative", env: "-1", err: refused + ` (0 cuts the WAL back after every checkpoint), got "-1"`},
 		{name: "a unit", env: "4MB", err: refused},
 		{name: "a fraction", env: "1.5", err: refused},
+		// Base 10 only: Go's other forms are not what the chart writes.
+		{name: "hex", env: "0x10", err: refused},
+		{name: "underscores", env: "1_000", err: refused},
 		{name: "past int64", env: "9223372036854775808", err: refused},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

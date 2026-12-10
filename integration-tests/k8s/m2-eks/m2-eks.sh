@@ -134,7 +134,7 @@ for v in M2E_KEEP M2E_TEARDOWN_ON_EXIT M2E_CREDS_RENEW M2E_SPA_DIAG M2E_SPA_WAL_
   case "${!v:-0}" in 0|1) ;; *) bad "$v must be 0 or 1" ;; esac
 done
 case "${M2E_CREDS_SOURCE:-}" in ""|imds) ;; *) bad "M2E_CREDS_SOURCE must be imds or unset" ;; esac
-[[ -z "${M2E_DB_WAL_LIMIT:-}" || "$M2E_DB_WAL_LIMIT" =~ ^[0-9]+$ ]] || bad "M2E_DB_WAL_LIMIT is a whole number of bytes (0: cut the WAL back after each checkpoint)"
+[[ -z "${M2E_DB_WAL_LIMIT:-}" || "$M2E_DB_WAL_LIMIT" =~ ^[0-9]{1,18}$ ]] || bad "M2E_DB_WAL_LIMIT is a whole number of bytes (0: cut the WAL back after each checkpoint)"
 for t in "$system_type" "$kvm_type" "$nitro_type"; do
   [[ "$t" =~ ^[a-z][a-z0-9-]*\.[0-9]*x?large$ ]] || bad "\"$t\" is not a machine type"
 done

@@ -100,7 +100,9 @@ func TestM2EKSKVMValuesLeaveTheWALLimitOff(t *testing.T) {
 // A value the chart would refuse stops the run before anything runs.
 func TestM2EKSDBWALLimitRefused(t *testing.T) {
 	root := m2eKit(t)
-	for _, v := range []string{"4MB", "-1", "1.5", "zero"} {
+	// More than 18 digits would pass a bare [0-9]+ but not sandboxd's int64:
+	// every worker would fail to start, and the run would wait 30 minutes.
+	for _, v := range []string{"4MB", "-1", "1.5", "zero", "99999999999999999999"} {
 		out, code, calls := m2eRun(t, root, nil, []string{"M2E_DB_WAL_LIMIT=" + v}, "m2t-bad", "kvm")
 		if code != 2 || !strings.Contains(out, "M2E_DB_WAL_LIMIT is a whole number of bytes") || !strings.Contains(out, "nothing ran") {
 			t.Errorf("M2E_DB_WAL_LIMIT=%s: exit %d, want 2 and the refusal:\n%s", v, code, out)
