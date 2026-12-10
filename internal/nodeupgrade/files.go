@@ -26,10 +26,63 @@ var maxFileBytes int64 = MaxFileBytes
 // the upgrader there. Nil in production.
 var midSwapHook func(dst string)
 
-// fileSHA256 hashes a file as it streams; "" with a nil error when there is
-// no file.
+// errNotPlainFile means a path holds something other than a plain file: a
+// link (where links are not followed), a folder, a FIFO or a device.
+var errNotPlainFile = errors.New("is not a plain file")
+
+// openPlainFile opens path for reading only when it is a plain file. It
+// never waits on a FIFO or a device (O_NONBLOCK), never follows a link
+// when nofollow is set (O_NOFOLLOW), and checks the open descriptor
+// itself (fstat), so the file it checked is the file it reads.
+func openPlainFile(path string, nofollow bool) (*os.File, os.FileInfo, error) {
+	flags := os.O_RDONLY | syscall.O_NONBLOCK
+	if nofollow {
+		flags |= syscall.O_NOFOLLOW
+	}
+	f, err := os.OpenFile(path, flags, 0)
+	if err != nil {
+		if nofollow && errors.Is(err, syscall.ELOOP) {
+			return nil, nil, fmt.Errorf("%s %w (a link)", path, errNotPlainFile)
+		}
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%s %w (%s)", path, errNotPlainFile, fi.Mode().Type())
+	}
+	return f, fi, nil
+}
+
+// hashOpen hashes the rest of f.
+func hashOpen(f *os.File) (string, error) {
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// fileSHA256 hashes a plain file as it streams; "" with a nil error when
+// there is no file. A link is followed, as it always was for sandboxd,
+// toolboxd and Caddy; anything that is not a plain file in the end is an
+// error, never a read that blocks or never ends.
 func fileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
+	return hashPath(path, false)
+}
+
+// prevSHA256 is fileSHA256 for a *.prev file, which the upgrader made
+// itself: a link there is no file of its making, so it is never followed.
+func prevSHA256(path string) (string, error) {
+	return hashPath(path, true)
+}
+
+func hashPath(path string, nofollow bool) (string, error) {
+	f, _, err := openPlainFile(path, nofollow)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", nil
@@ -37,11 +90,39 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+	return hashOpen(f)
+}
+
+// installedSHA256 hashes the file installed for role. A Firecracker
+// file that is not a plain file (a link, a folder, a FIFO, a device) is
+// the operator's own (isOwnFile): plain is false and it is never opened,
+// so nothing at the path can block the upgrade or be read through a link.
+// Every other role hashes as fileSHA256 does.
+func installedSHA256(path, role string) (sum string, plain bool, err error) {
+	if !isFirecrackerRole(role) {
+		sum, err = fileSHA256(path)
+		return sum, true, err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	fi, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return "", true, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", false, nil
+	}
+	f, _, err := openPlainFile(path, true)
+	if errors.Is(err, errNotPlainFile) {
+		return "", false, nil // it changed since the Lstat
+	}
+	if err != nil {
+		return "", true, err
+	}
+	defer f.Close()
+	sum, err = hashOpen(f)
+	return sum, true, err
 }
 
 func fileSize(path string) int64 {
@@ -107,6 +188,33 @@ func copyFileFlags(src, dst string, mode os.FileMode, flags int) error {
 	return copyFileAttrs(src, dst, fileAttrs{mode: mode}, flags)
 }
 
+// newFileFlags create a file only where nothing is, a link included
+// (O_EXCL refuses any name that exists; O_NOFOLLOW is a second guard).
+// The upgrader writes its temporary and *.prev files with them, as root,
+// so it only ever writes, chowns and chmods a file it has just created
+// (hardening).
+const newFileFlags = os.O_WRONLY | os.O_CREATE | os.O_EXCL | syscall.O_NOFOLLOW
+
+// beforeCreate runs right before createNew opens its file; tests plant a
+// name there. Nil in production.
+var beforeCreate func(path string)
+
+// linkFile is os.Link; tests make it fail to take swapIn's copy path.
+var linkFile = os.Link
+
+// createNew writes in to a new file at path, as copyFromAttrs does, after
+// removing what a run stopped half way left there: a temporary name is the
+// upgrader's own, so an old one is removed, never opened.
+func createNew(in io.Reader, path string, a fileAttrs) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if beforeCreate != nil {
+		beforeCreate(path)
+	}
+	return copyFromAttrs(in, path, a, newFileFlags)
+}
+
 // copyFileAttrs is copyFileFlags with an owner as well: the copy is given
 // a's owner when a.chown, before its mode, since a chown may clear mode
 // bits.
@@ -116,6 +224,11 @@ func copyFileAttrs(src, dst string, a fileAttrs, flags int) error {
 		return err
 	}
 	defer in.Close()
+	return copyFromAttrs(in, dst, a, flags)
+}
+
+// copyFromAttrs is copyFileAttrs from an open reader.
+func copyFromAttrs(in io.Reader, dst string, a fileAttrs, flags int) error {
 	out, err := os.OpenFile(dst, flags, a.mode)
 	if err != nil {
 		return err
@@ -237,8 +350,14 @@ func swapIn(staged, dst, role string) error {
 	if err != nil {
 		return fmt.Errorf("read %s: %w", dst, err)
 	}
+	in, err := os.Open(staged)
+	if err != nil {
+		return fmt.Errorf("copy %s: %w", dst, err)
+	}
 	tmp := dst + ".new"
-	if err := copyFileAttrs(staged, tmp, attrs, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); err != nil {
+	err = createNew(in, tmp, attrs)
+	_ = in.Close()
+	if err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("copy %s: %w", dst, err)
 	}
@@ -248,11 +367,12 @@ func swapIn(staged, dst, role string) error {
 			_ = os.Remove(tmp)
 			return fmt.Errorf("remove old %s: %w", prev, err)
 		}
-		if err := os.Link(dst, prev); err != nil {
+		if err := linkFile(dst, prev); err != nil {
 			// A file system without hard links: a copy keeps the same
 			// guarantee, with the old file's size again on disk.
-			if cerr := copyFileAttrs(dst, prev, attrs, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); cerr != nil {
+			if cerr := copyNew(dst, prev, attrs); cerr != nil {
 				_ = os.Remove(tmp)
+				_ = os.Remove(prev)
 				return fmt.Errorf("keep %s: %w", prev, cerr)
 			}
 		}
@@ -271,6 +391,16 @@ func swapIn(staged, dst, role string) error {
 	return nil
 }
 
+// copyNew copies the installed file src to a new file dst (createNew).
+func copyNew(src, dst string, a fileAttrs) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	return createNew(in, dst, a)
+}
+
 // errPrevMismatch means dst.prev is not the file the op replaced.
 var errPrevMismatch = errors.New("is not the file the upgrade replaced")
 
@@ -285,20 +415,34 @@ func putBack(dst, prevSHA256, role string) error {
 		}
 		return nil
 	}
+	// One descriptor, opened without following a link and checked to be a
+	// plain file, gives the hash, the owner and mode, and the bytes: what
+	// is checked is what is put back (hardening).
 	prev := dst + ".prev"
-	got, err := fileSHA256(prev)
+	in, fi, err := openPlainFile(prev, true)
+	if os.IsNotExist(err) {
+		return fmt.Errorf("%s %w (sha256 none, want %s)", prev, errPrevMismatch, prevSHA256)
+	}
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	got, err := hashOpen(in)
 	if err != nil {
 		return err
 	}
 	if got != prevSHA256 {
 		return fmt.Errorf("%s %w (sha256 %s, want %s)", prev, errPrevMismatch, orNone(got), prevSHA256)
 	}
-	attrs, err := swapAttrs(prev, role)
-	if err != nil {
+	attrs := fileAttrs{mode: 0o755}
+	if keepAttrs(role) {
+		attrs = attrsFromInfo(fi)
+	}
+	if _, err := in.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	tmp := dst + ".new"
-	if err := copyFileAttrs(prev, tmp, attrs, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); err != nil {
+	if err := createNew(in, tmp, attrs); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}

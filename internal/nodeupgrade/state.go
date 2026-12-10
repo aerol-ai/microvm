@@ -127,6 +127,9 @@ type FileState struct {
 	// verified is the root helper's checked copy in root's own folder
 	// (rootswap.Install): the swap installs it, never the staged file.
 	verified string
+	// notPlain is set when Run found no plain file at a Firecracker path
+	// (installedSHA256) and so never hashed it: the replace rule keeps it.
+	notPlain bool
 }
 
 func (s *State) terminal() bool { return s.Phase == PhaseDone || s.Phase == PhaseFailed }

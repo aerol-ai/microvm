@@ -318,14 +318,18 @@ func (u *Upgrader) firecrackerSkip(role string) string {
 
 // isOwnFile says why the installed file of a Firecracker role is the
 // operator's own, or "" when AerolVM may replace it. It is the operator's
-// own when it is a plain file whose SHA-256 is no AerolVM pin, or anything
-// at the path but a plain file (a link the operator made, even one to a
-// pinned file, stays a link). No file at all is AerolVM's to install.
-func isOwnFile(f FileState) string {
+// own when it is anything at the path but a plain file (a link the
+// operator made, even one to a pinned file, stays a link), or, when pins
+// is set, a plain file whose SHA-256 is no AerolVM pin. No file at all is
+// AerolVM's to install.
+func isOwnFile(f FileState, pins bool) string {
 	if fi, err := os.Lstat(f.Path); err == nil && !fi.Mode().IsRegular() {
 		return "it is not a plain file (" + fi.Mode().Type().String() + "), so this node set it up itself"
 	}
-	if f.PrevSHA256 != "" && !isKnownPin(f.Role, f.PrevSHA256) {
+	if f.notPlain {
+		return "it was not a plain file when the upgrade looked, so this node set it up itself"
+	}
+	if pins && f.PrevSHA256 != "" && !isKnownPin(f.Role, f.PrevSHA256) {
 		return "its SHA-256 " + f.PrevSHA256 + " is no AerolVM release's, so it is this node's own file"
 	}
 	return ""
@@ -333,14 +337,15 @@ func isOwnFile(f FileState) string {
 
 // applyReplaceRule decides, before anything is staged, which Firecracker
 // files the op changes. A file whose installed copy is the operator's own
-// is kept, and so is the other file of its pair.
-func (u *Upgrader) applyReplaceRule(st *State) {
+// is kept, and so is the other file of its pair. pins is false for a
+// rollback of the last op (isOwnFile).
+func (u *Upgrader) applyReplaceRule(st *State, pins bool) {
 	own := map[string]string{}
 	for _, f := range st.Files {
 		if !isFirecrackerRole(f.Role) || !f.Changed {
 			continue
 		}
-		if why := isOwnFile(f); why != "" {
+		if why := isOwnFile(f, pins); why != "" {
 			own[f.Role] = why
 		}
 	}
@@ -402,11 +407,16 @@ func attrsOf(path, role string) (fileAttrs, error) {
 	if !fi.Mode().IsRegular() {
 		return fileAttrs{}, fmt.Errorf("%s is not a plain file (%s)", path, fi.Mode().Type())
 	}
+	return attrsFromInfo(fi), nil
+}
+
+// attrsFromInfo is attrsOf for a plain file already looked at.
+func attrsFromInfo(fi os.FileInfo) fileAttrs {
 	a := fileAttrs{mode: fi.Mode().Perm() &^ 0o022}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
 		a.uid, a.gid, a.chown = int(st.Uid), int(st.Gid), true
 	}
-	return a, nil
+	return a
 }
 
 // checkSplitFirecrackerFolders refuses, on a privilege mode split node, to

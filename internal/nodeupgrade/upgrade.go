@@ -171,21 +171,25 @@ func (u *Upgrader) Run(ctx context.Context, req Request) (*State, error) {
 		if f.Path == "" {
 			continue
 		}
-		cur, err := fileSHA256(f.Path)
+		cur, plain, err := installedSHA256(f.Path, f.Role)
 		if err != nil {
 			return u.failEarly(st, fmt.Errorf("read installed %s: %w", f.Path, err))
+		}
+		if !plain {
+			// Never opened: the replace rule keeps it as the node's own.
+			f.Changed, f.notPlain = true, true
+			continue
 		}
 		if cur != f.SHA256 {
 			f.Changed = true
 			f.PrevSHA256 = cur
 		}
 	}
-	if rolledBack == nil {
-		// A rollback of the last op puts back the files it replaced, which
-		// prevSet checked are the ones it installed; anything else is held
-		// to the replace rule.
-		u.applyReplaceRule(st)
-	}
+	// A rollback of the last op puts back the files it replaced, which
+	// prevSet checked are the ones it installed, so only the part of the
+	// replace rule that needs no pin holds there: a path that is no plain
+	// file any more is kept. Anything else meets the whole rule.
+	u.applyReplaceRule(st, rolledBack == nil)
 	changed := false
 	for _, f := range st.Files {
 		changed = changed || f.Changed
@@ -357,7 +361,7 @@ func (u *Upgrader) prevSet(req Request) ([]FileState, *State, error) {
 				return nil, nil, fmt.Errorf("op %s installed %s where there was none, so there is nothing to put back", s.Op, f.Path)
 			}
 			prev := f.Path + ".prev"
-			if got, err := fileSHA256(prev); err != nil || got != f.PrevSHA256 {
+			if got, err := prevSHA256(prev); err != nil || got != f.PrevSHA256 {
 				return nil, nil, fmt.Errorf("%s %w (op %s); give %s's files with --sha256", prev, errPrevMismatch, s.Op, req.Version)
 			}
 			files = append(files, FileState{Role: f.Role, Asset: f.Role, Path: f.Path, SHA256: f.PrevSHA256, source: prev})

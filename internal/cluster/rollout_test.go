@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -370,5 +371,55 @@ func TestCheckSkew(t *testing.T) {
 	r.AllowUnversioned = true
 	if err := c.checkSkew(r); err != nil {
 		t.Fatalf("unversioned = %v", err)
+	}
+}
+
+// With the target's release.json in the leader's store (an upload), the
+// leader refuses a node below its upgrade_from_min. A release.json it
+// can't find or read is no reason to refuse: it checks the downgrade only.
+func TestCheckSkewReadsTheTargetReleaseJSON(t *testing.T) {
+	p := nodeupgrade.Paths{StateDir: filepath.Join(t.TempDir(), "upgrade")}
+	c := &Cluster{upgrade: &upgradeNode{paths: func() (nodeupgrade.Paths, error) { return p, nil }}}
+	store := nodeupgrade.FileStore{Dir: nodeupgrade.FileStoreDir(p.StateDir)}
+	put := func(b []byte) string {
+		t.Helper()
+		if _, _, err := store.Put(sumOf(b), bytes.NewReader(b)); err != nil {
+			t.Fatal(err)
+		}
+		return sumOf(b)
+	}
+	meta, err := release.Marshal(release.Metadata{
+		Version: "v0.7.0", UpgradeFromMin: "v0.6.12", OneWayMigrations: []int{},
+		HostSetupSHA256: strings.Repeat("a", 64), EgressGatewayProtocol: []int{1}, FSMOpsVersion: 9,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := func(releaseJSON, nodeVersion string) *RolloutRecord {
+		return &RolloutRecord{TargetVersion: "v0.7.0", Files: map[string]string{release.FileName: releaseJSON},
+			Nodes: map[string]*RolloutNodeRecord{"a": {NodeID: "a", Version: nodeVersion}}}
+	}
+	good := put(meta)
+	if err := c.checkSkew(record(good, "v0.6.11")); func() bool { _, code := rolloutErrCode(err); return code != upgradewire.ErrCodeSkew }() ||
+		!strings.Contains(err.Error(), "v0.6.12") {
+		t.Fatalf("a node below upgrade_from_min = %v", err)
+	}
+	if err := c.checkSkew(record(good, "v0.6.12")); err != nil {
+		t.Fatalf("a node at upgrade_from_min = %v", err)
+	}
+	for name, tc := range map[string]struct {
+		c   *Cluster
+		sum string
+	}{
+		"no store paths":      {&Cluster{upgrade: &upgradeNode{paths: func() (nodeupgrade.Paths, error) { return p, errors.New("no env file (fake)") }}}, good},
+		"no upgrade node":     {&Cluster{}, good},
+		"not a hash":          {c, "not-a-hash"},
+		"not in the store":    {c, strings.Repeat("e", 64)},
+		"not a release.json":  {c, put([]byte("not json"))},
+		"no release.json yet": {c, ""},
+	} {
+		if err := tc.c.checkSkew(record(tc.sum, "v0.6.11")); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

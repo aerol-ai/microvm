@@ -477,7 +477,7 @@ func (u *upgradeNode) stage(ctx context.Context, p nodeupgrade.Paths, req Upgrad
 	if err != nil {
 		return resp, stepErr(http.StatusUnprocessableEntity, "", "stage %s: %v", req.Version, err)
 	}
-	installed, err := nodeupgrade.InstalledFiles(p)
+	installed, err := nodeupgrade.InstalledFiles(p, len(nodeupgrade.FirecrackerInstallSet(p, runtime.GOARCH, req.FirecrackerFiles)) > 0)
 	if err != nil {
 		return resp, stepErr(http.StatusInternalServerError, "", "%v", err)
 	}

@@ -617,6 +617,25 @@ func TestFirecrackerRollbackRestoresThem(t *testing.T) {
 			}
 		}
 	})
+	// A rollback given files (--sha256) installs them through the normal
+	// path, so it meets the whole replace rule: the node's own kernel is
+	// kept, with its config, and only the other pair goes back.
+	t.Run("a rollback given files keeps the node's own kernel", func(t *testing.T) {
+		pinned(t, old, next)
+		r := newRig(t, newRelease("v0.6.12")).withFirecracker(&next)
+		own := []byte("a kernel this node built itself\n")
+		writeMode(t, r.paths.Kernel, own, 0o644)
+		req := r.withFC(r.from(newRelease("v0.6.11")), old)
+		req.Rollback = true
+		st, err := r.u.Run(context.Background(), req)
+		if err != nil || st.Result != ResultUpgraded || !st.Rollback {
+			t.Fatalf("%+v, %v\n%s", st, err, r.out)
+		}
+		r.assertFC(map[string][]byte{roleFirecracker: old.firecracker, roleJailer: old.jailer, roleKernel: own, roleKernelConfig: next.config})
+		if k := st.file(roleKernel); k == nil || !strings.Contains(k.Kept, "no AerolVM release's") {
+			t.Fatalf("kernel = %+v", k)
+		}
+	})
 	t.Run("a rollback is refused when the upgrade installed a file the node lacked", func(t *testing.T) {
 		pinned(t, old)
 		r := newRig(t, newRelease("v0.6.11")).withFirecracker(nil)
@@ -704,6 +723,28 @@ func TestFirecrackerPinsMatchInstallShAndVersionsEnv(t *testing.T) {
 	}
 	if isKnownPin(roleFirecracker, "") || isKnownPin(roleRelease, firecrackerPins[0].FirecrackerSHA256) {
 		t.Fatal("no file, or another role's file, matched a pin")
+	}
+}
+
+// Every node installed so far runs Firecracker v1.15.1 and kernel
+// 5.10.245 (install.sh). Those files must stay AerolVM's after a pin bump:
+// the bump moves them to previousFirecrackerPins, or the first upgrade
+// keeps every node's files as its own. These hashes are written out here,
+// not read from the pin list, so a bump cannot drop them unseen.
+func TestFirecrackerV1151StaysAKnownPin(t *testing.T) {
+	for _, f := range []struct{ arch, role, sum string }{
+		{"amd64", roleFirecracker, "7e8b57e88c459396d4680d83dcdd8c7f72305447cb55b11f4ac98ad70a3f7825"},
+		{"amd64", roleJailer, "4830a9b1fc6cece036d8992ff12f1fe9c5247aacad77f42c7aba683c7a08622e"},
+		{"amd64", roleKernel, "c453f36520d2f2792ab8e4532a814e4a647a4a41a4c94d4e9083a502800159b1"},
+		{"amd64", roleKernelConfig, "bccb4a2403d902e1e184e6281270b2b755c6ad6eff1a830c5b8bc788c7b205f8"},
+		{"arm64", roleFirecracker, "e9ce7466c3b0d879d7a9158f4bf710dd5e131bbc5e580e5269fec66d5b5a0f0a"},
+		{"arm64", roleJailer, "7faa581395fd1994ee005efc0a9c8826b4a9f0616dd942c2486adb8a8eac13f0"},
+		{"arm64", roleKernel, "f88e4f934b8d9c3f3a58a4df24c3cef4e6d94976d34a9360525c008e7e5df0a7"},
+		{"arm64", roleKernelConfig, "ecd245d7a011920456813472f5182db730884a3088dbe79aad4c1e7e23401656"},
+	} {
+		if !isKnownPin(f.role, f.sum) {
+			t.Errorf("v1.15.1's %s %s is no known pin: keep it in previousFirecrackerPins", f.arch, f.role)
+		}
 	}
 }
 
@@ -850,16 +891,21 @@ func TestFirecrackerSwapAttrs(t *testing.T) {
 	if _, err := attrsOf(filepath.Join(staged, "x"), roleKernel); err == nil {
 		t.Fatal("read the owner of a path under a file")
 	}
-	setid := filepath.Join(dir, "setid")
-	writeMode(t, setid, []byte("old"), 0o755)
-	if err := os.Chmod(setid, 0o755|os.ModeSetgid); err != nil {
-		t.Fatal(err)
-	}
-	if err := swapIn(staged, setid, roleJailer); err != nil {
-		t.Fatal(err)
-	}
-	if got := modeOf(t, setid); got != 0o755 {
-		t.Fatalf("mode %v, want 0755 and no set-id bit", got)
+	for _, bit := range []os.FileMode{os.ModeSetgid, os.ModeSetuid} {
+		setid := filepath.Join(dir, "setid-"+bit.String())
+		writeMode(t, setid, []byte("old"), 0o755)
+		if err := os.Chmod(setid, 0o755|bit); err != nil {
+			t.Fatal(err)
+		}
+		if modeOf(t, setid)&bit == 0 {
+			t.Fatalf("this file system dropped %v", bit)
+		}
+		if err := swapIn(staged, setid, roleJailer); err != nil {
+			t.Fatal(err)
+		}
+		if got := modeOf(t, setid); got != 0o755 {
+			t.Fatalf("mode %v, want 0755 and no %v bit", got, bit)
+		}
 	}
 	// A file others could write is replaced by one they cannot.
 	open := filepath.Join(dir, "open")
@@ -883,9 +929,9 @@ func TestFirecrackerSwapAttrs(t *testing.T) {
 		t.Fatal("put back a file with no .prev")
 	}
 	writeFile(t, filepath.Join(dir, "k.prev"), []byte("old"))
-	if err := os.Mkdir(filepath.Join(dir, "k.new"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	// A folder with something in it cannot be removed, so nothing is put
+	// back through it.
+	writeFile(t, filepath.Join(dir, "k.new", "inside"), []byte("x"))
 	if err := putBack(filepath.Join(dir, "k"), sum([]byte("old")), roleKernel); err == nil {
 		t.Fatal("put back through a folder in the way")
 	}
@@ -1024,7 +1070,7 @@ func TestFirecrackerStageHelpers(t *testing.T) {
 			t.Errorf("guess for %s = %d, want %d", asset, n, want)
 		}
 	}
-	got, err := InstalledFiles(p)
+	got, err := InstalledFiles(p, true)
 	if err != nil {
 		t.Fatal(err)
 	}

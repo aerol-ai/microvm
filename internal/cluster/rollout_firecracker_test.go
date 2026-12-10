@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -122,18 +123,25 @@ func TestSplitFirecrackerFiles(t *testing.T) {
 	}
 }
 
-// recordingNodes keeps every step call.
+// recordingNodes keeps every step call. With installed set, each node
+// reports it at staging in place of fakeNodes' own.
 type recordingNodes struct {
 	*fakeNodes
-	mu   sync.Mutex
-	reqs map[string][]UpgradeStepRequest
+	mu        sync.Mutex
+	reqs      map[string][]UpgradeStepRequest
+	installed map[string]string
 }
 
 func (r *recordingNodes) Step(ctx context.Context, m Member, req UpgradeStepRequest) (UpgradeStepResponse, error) {
 	r.mu.Lock()
 	r.reqs[m.NodeID+"/"+req.Step] = append(r.reqs[m.NodeID+"/"+req.Step], req)
+	installed := r.installed
 	r.mu.Unlock()
-	return r.fakeNodes.Step(ctx, m, req)
+	resp, err := r.fakeNodes.Step(ctx, m, req)
+	if installed != nil && req.Step == UpgradeStepStage {
+		resp.Installed = cloneStringMap(installed)
+	}
+	return resp, err
 }
 
 // oldStepRequest is UpgradeStepRequest as a release from before the
@@ -207,6 +215,69 @@ func TestRolloutStepsCarryFirecrackerFilesInTheirOwnFields(t *testing.T) {
 	if w := rec.reqs["w1/"+UpgradeStepStage][0]; w.CacheFiles != nil || w.FirecrackerCacheFiles != nil {
 		t.Fatalf("a worker was asked to cache %v / %v", w.CacheFiles, w.FirecrackerCacheFiles)
 	}
+}
+
+// A node's Firecracker hashes at staging go into the record's PrevFiles
+// when the target replaces those files (they come in the step's own
+// field), so a rollback sends the pair back. A rollback with no binaries
+// for a node sends it no Firecracker files either: the node puts back its
+// own *.prev files, the pair among them.
+func TestRolloutPrevFilesKeepTheFirecrackerPair(t *testing.T) {
+	var pin nodeupgrade.FirecrackerPin
+	for _, p := range nodeupgrade.FirecrackerPins() {
+		if p.Arch == "amd64" {
+			pin = p
+		}
+	}
+	pair := map[string]string{"firecracker": pin.FirecrackerSHA256, "jailer": pin.JailerSHA256}
+	rollback := func(t *testing.T, installed map[string]string) (*RolloutRecord, UpgradeStepRequest) {
+		t.Helper()
+		g := newRolloutRig(t, 1, 0, 1)
+		rec := &recordingNodes{fakeNodes: g.nodes, reqs: map[string][]UpgradeStepRequest{}, installed: installed}
+		g.driver = newRolloutDriver(g.host, rec, nil)
+		g.driver.inline, g.driver.applyResendAfter = true, time.Hour
+		g.start(func(r *RolloutRecord) {
+			r.AllowDowntime, r.Hold = true, true
+			for k, v := range fcFiles("amd64") {
+				r.Files[k] = v
+			}
+		})
+		staged := g.run(upgradewire.StateDone)
+		g.host.event(context.Background(), RolloutCommand{Event: evRollback, RolloutID: "r1"})
+		g.run(upgradewire.StateRolledBack)
+		for _, req := range rec.reqs["w1/"+UpgradeStepApply] {
+			if req.Direction == upgradewire.DirectionRollback {
+				return staged, req
+			}
+		}
+		t.Fatal("w1 got no rollback apply")
+		return nil, UpgradeStepRequest{}
+	}
+	t.Run("the pair is kept and sent back", func(t *testing.T) {
+		installed := map[string]string{"sandboxd": "prev-sd", "toolboxd": "prev-tb"}
+		for k, v := range pair {
+			installed[k] = v
+		}
+		r, req := rollback(t, installed)
+		want := map[string]string{"sandboxd_linux_amd64": "prev-sd", "toolboxd_linux_amd64": "prev-tb",
+			"firecracker_linux_amd64": pin.FirecrackerSHA256, "jailer_linux_amd64": pin.JailerSHA256}
+		if !sameFiles(r.PrevFiles, want) {
+			t.Fatalf("PrevFiles = %v, want %v", r.PrevFiles, want)
+		}
+		if !sameFiles(req.FirecrackerFiles, map[string]string{"firecracker_linux_amd64": pin.FirecrackerSHA256, "jailer_linux_amd64": pin.JailerSHA256}) ||
+			len(req.Files) != 2 {
+			t.Fatalf("rollback apply = %v / %v", req.Files, req.FirecrackerFiles)
+		}
+	})
+	t.Run("no binaries: no Firecracker files either", func(t *testing.T) {
+		r, req := rollback(t, pair)
+		if len(r.PrevFiles) != 2 {
+			t.Fatalf("PrevFiles = %v", r.PrevFiles)
+		}
+		if req.Files != nil || req.FirecrackerFiles != nil {
+			t.Fatalf("rollback apply = %v / %v", req.Files, req.FirecrackerFiles)
+		}
+	})
 }
 
 // The record holds the Firecracker names in its one Files map, so every
@@ -353,6 +424,83 @@ func TestUpgradeNodeStageAndApplyFirecrackerFiles(t *testing.T) {
 		}
 	})
 
+	// A root-only jailer (privilege mode split) is no reason to fail a
+	// stage: a step that names no Firecracker file never reads one, and
+	// one that does leaves the unreadable file out of what it reports.
+	t.Run("a worker whose jailer sandboxd cannot read", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads a file at mode 0000")
+		}
+		for _, tc := range []struct {
+			name string
+			fc   map[string]string
+			want []string // roles reported
+		}{
+			{"a step with no Firecracker files", nil, []string{"sandboxd", "toolboxd"}},
+			{"a step with them", nodeFirecrackerFiles(fc, arch), []string{"sandboxd", "toolboxd", "firecracker"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				g := newUpgradeNodeRig(t, false)
+				g.withFirecracker(t, map[string][]byte{"firecracker": []byte("old fc"), "jailer": []byte("old jailer")})
+				g.u.servers = func() []Member { return nil }
+				store := nodeupgrade.FileStore{Dir: nodeupgrade.FileStoreDir(g.paths.StateDir)}
+				for n, b := range body {
+					if _, _, err := store.Put(fc[n], bytes.NewReader(b)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, _, err := store.Put(sumOf(sd), bytes.NewReader(sd)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(g.paths.Jailer, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(g.paths.Jailer, 0o755) })
+				req := stageReq
+				req.FirecrackerFiles = tc.fc
+				files := cloneStringMap(base)
+				for k, v := range tc.fc {
+					files[k] = v
+				}
+				g.fence = UpgradeFence{Leader: "lead", Term: 1, Rollout: stepRollout(upgradewire.StateStaging, upgradewire.NodePending, files)}
+				resp, err := g.u.Step(context.Background(), "lead", req)
+				if err != nil || resp.State != UpgradeNodeStaged {
+					t.Fatalf("stage = %+v %v", resp, err)
+				}
+				var got []string
+				for role := range resp.Installed {
+					got = append(got, role)
+				}
+				slices.Sort(got)
+				want := slices.Clone(tc.want)
+				slices.Sort(want)
+				if !slices.Equal(got, want) {
+					t.Fatalf("reported %v, want %v", resp.Installed, want)
+				}
+			})
+		}
+		// Only the Firecracker files are left out: a toolboxd it can't
+		// read still fails the stage, as before.
+		t.Run("a toolboxd it cannot read", func(t *testing.T) {
+			g := newUpgradeNodeRig(t, false)
+			g.u.servers = func() []Member { return nil }
+			store := nodeupgrade.FileStore{Dir: nodeupgrade.FileStoreDir(g.paths.StateDir)}
+			if _, _, err := store.Put(sumOf(sd), bytes.NewReader(sd)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(g.paths.Toolboxd, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(g.paths.Toolboxd, 0o755) })
+			req := stageReq
+			req.FirecrackerFiles = nil
+			g.fence = UpgradeFence{Leader: "lead", Term: 1, Rollout: stepRollout(upgradewire.StateStaging, upgradewire.NodePending, base)}
+			if _, err := g.u.Step(context.Background(), "lead", req); err == nil || !strings.Contains(err.Error(), "toolboxd") {
+				t.Fatalf("stage = %v", err)
+			}
+		})
+	})
+
 	t.Run("a server that runs no Firecracker", func(t *testing.T) {
 		g := newUpgradeNodeRig(t, true)
 		serve(g)
@@ -469,6 +617,11 @@ func TestRepeatApplyAcrossFirecrackerVersions(t *testing.T) {
 		{"only the rollout names them", with(fcFiles("amd64")), base, true},
 		{"both, the same", with(fcFiles("amd64")), with(fcFiles("amd64")), true},
 		{"both, other hashes", with(fcFiles("amd64")), with(fcFiles("arm64", "amd64")), false},
+		{"both, the same, other sandboxd", with(fcFiles("amd64")), func() map[string]string {
+			out := with(fcFiles("amd64"))
+			out["sandboxd"] = strings.Repeat("c", 64)
+			return out
+		}(), false},
 		{"other base files", base, with(map[string]string{"toolboxd": strings.Repeat("b", 64)}), false},
 	} {
 		if got := sameRolloutFiles(tc.cur, tc.spec); got != tc.want {

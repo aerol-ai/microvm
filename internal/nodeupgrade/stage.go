@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -213,18 +214,31 @@ func stagedSizeEstimate(p Paths, asset string) uint64 {
 }
 
 // InstalledFiles hashes the files this node runs now, by role (sandboxd,
-// toolboxd, caddy, and the Firecracker files when it runs Firecracker on
-// KVM): what a node reports at staging so the rollout keeps the previous
+// toolboxd, caddy, and, when firecracker is set, the Firecracker files):
+// what a node reports at staging so the rollout keeps the previous
 // version's files for a rollback (§6.6). A leader too old to know the
 // Firecracker roles skips them.
-func InstalledFiles(p Paths) (map[string]string, error) {
+//
+// The Firecracker files are hashed only when the step names some for this
+// node to install (firecracker): their hashes count only for files the
+// target replaces (FirecrackerPrevFiles), so a rollout without them never
+// reads a kernel it does not need. A Firecracker file this process can't
+// read (a split node's root-only jailer) or that is not a plain file is
+// left out rather than failing the stage. Its pair is then not in the
+// rollout's PrevFiles, so a cluster rollback leaves that node's
+// Firecracker files as they are; `sandboxd upgrade node --rollback` on the
+// node puts them back from its *.prev.
+func InstalledFiles(p Paths, firecracker bool) (map[string]string, error) {
 	out := map[string]string{}
 	for _, role := range localRoles {
 		path := p.rolePath(role)
-		if path == "" {
+		if path == "" || (isFirecrackerRole(role) && !firecracker) {
 			continue
 		}
-		sum, err := fileSHA256(path)
+		sum, plain, err := installedSHA256(path, role)
+		if isFirecrackerRole(role) && (!plain || errors.Is(err, fs.ErrPermission)) {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("hash %s: %w", path, err)
 		}
@@ -273,20 +287,29 @@ func PutLocalCopy(p Paths, store FileStore, sum string) bool {
 		if path == "" {
 			continue
 		}
-		for _, cand := range []string{path + ".prev", path} {
-			if got, err := fileSHA256(cand); err != nil || got != sum {
-				continue
-			}
-			f, err := os.Open(cand)
-			if err != nil {
-				continue
-			}
-			_, _, err = store.Put(sum, f)
-			_ = f.Close()
-			if err == nil {
-				return true
-			}
+		// A *.prev is the upgrader's own file, and a Firecracker file that
+		// is a link is the operator's: neither is followed.
+		if putLocal(store, path+".prev", sum, true) || putLocal(store, path, sum, isFirecrackerRole(role)) {
+			return true
 		}
 	}
 	return false
+}
+
+// putLocal puts the plain file at path into store when its hash is sum,
+// reading it through one descriptor (openPlainFile).
+func putLocal(store FileStore, path, sum string, nofollow bool) bool {
+	f, _, err := openPlainFile(path, nofollow)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if got, err := hashOpen(f); err != nil || got != sum {
+		return false
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false
+	}
+	_, _, err = store.Put(sum, f)
+	return err == nil
 }

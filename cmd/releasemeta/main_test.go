@@ -227,10 +227,14 @@ func TestRunFirecrackerFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	sum := func(body string) string { s := sha256.Sum256([]byte(body)); return hex.EncodeToString(s[:]) }
-	pin := nodeupgrade.FirecrackerPin{Arch: "amd64", FirecrackerSHA256: sum("fc"), JailerSHA256: sum("jailer"),
-		KernelSHA256: sum("kernel"), KernelConfigSHA256: sum("config")}
+	pinOf := func(arch string) nodeupgrade.FirecrackerPin {
+		return nodeupgrade.FirecrackerPin{Arch: arch, FirecrackerSHA256: sum("fc " + arch), JailerSHA256: sum("jailer " + arch),
+			KernelSHA256: sum("kernel " + arch), KernelConfigSHA256: sum("config " + arch)}
+	}
 	old := firecrackerPins
-	firecrackerPins = func() []nodeupgrade.FirecrackerPin { return []nodeupgrade.FirecrackerPin{pin} }
+	firecrackerPins = func() []nodeupgrade.FirecrackerPin {
+		return []nodeupgrade.FirecrackerPin{pinOf("amd64"), pinOf("arm64")}
+	}
 	t.Cleanup(func() { firecrackerPins = old })
 	runIt := func(extra ...string) (release.Metadata, string) {
 		t.Helper()
@@ -251,14 +255,22 @@ func TestRunFirecrackerFiles(t *testing.T) {
 	if _, msg := runIt("-firecracker-dir", fc); !strings.Contains(msg, "firecracker-kernel_linux_amd64") {
 		t.Fatalf("an empty folder = %q", msg)
 	}
-	writeFile(t, fc, "firecracker_linux_amd64", "fc")
-	writeFile(t, fc, "jailer_linux_amd64", "jailer")
-	writeFile(t, fc, "firecracker-kernel_linux_amd64", "kernel")
+	writeFile(t, fc, "firecracker_linux_amd64", "fc amd64")
+	writeFile(t, fc, "jailer_linux_amd64", "jailer amd64")
+	writeFile(t, fc, "firecracker-kernel_linux_amd64", "kernel amd64")
 	writeFile(t, fc, "firecracker-kernel_linux_amd64.config", "not the config")
 	if _, msg := runIt("-firecracker-dir", fc); !strings.Contains(msg, "firecracker-kernel_linux_amd64.config has SHA-256") {
 		t.Fatalf("a file that is not the pinned one = %q", msg)
 	}
-	writeFile(t, fc, "firecracker-kernel_linux_amd64.config", "config")
+	writeFile(t, fc, "firecracker-kernel_linux_amd64.config", "config amd64")
+	// Every CPU type's files are checked, not only the first one's.
+	if _, msg := runIt("-firecracker-dir", fc); !strings.Contains(msg, "_linux_arm64") {
+		t.Fatalf("only amd64's files there = %q", msg)
+	}
+	writeFile(t, fc, "firecracker_linux_arm64", "fc arm64")
+	writeFile(t, fc, "jailer_linux_arm64", "jailer arm64")
+	writeFile(t, fc, "firecracker-kernel_linux_arm64", "kernel arm64")
+	writeFile(t, fc, "firecracker-kernel_linux_arm64.config", "config arm64")
 	if m, msg := runIt("-firecracker-dir", fc); msg != "" || !m.FirecrackerFiles {
 		t.Fatalf("every file there: %+v %s", m, msg)
 	}
