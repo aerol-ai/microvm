@@ -12,6 +12,80 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## Snapshot file work in its own cgroup in privilege mode split
+
+- **What:** with `SB_FIRECRACKER_SNAPSHOT_IO_CGROUP` on, a KVM stop, start
+  and template build copy and hash their files in a helper started straight
+  into the cgroup `aerolvm-snapshot-io` beside the VMs'
+  (`internal/runtime/firecracker/snapshot_io.go`, `snapshotIO.do`), so the
+  page cache and the hashing CPU are not charged to sandboxd's cgroup. In
+  privilege mode split the setting does nothing: `Driver.SetSplit` drops
+  it with a warning, and sandboxd does the work in its own cgroup, as
+  before. sandboxd has no right to make or enter cgroups there; the root
+  helper does that for everything it starts (`internal/rootd`
+  `startInGroup`).
+- **What is needed:** a root helper operation that makes
+  `aerolvm-snapshot-io` under the sandboxes' parent, sets its
+  `memory.high`, and starts the snapshot I/O helper in it as the agent's
+  uid with no capabilities, no new privileges and an empty environment.
+  The helper then reads and writes only what the agent may (in split the
+  chroot files are the jailer user's: today `splitCopyOut` opens them for
+  sandboxd first, and the helper would need the same). sandboxd sends the
+  ops and reads the reply as it does now; only the start goes through the
+  root helper. `rootpolicy` needs a rule for the cgroup path and the
+  binary.
+- **Why it is deferred:** it is a new operation run as root that takes file
+  paths from the agent, so it needs its own security review (pr-review.md
+  §5 sets that bar for the mounts the root helper runs). And no deployment
+  needs it yet: the chart refuses `worker.firecracker.enabled` in split
+  mode whole, so split Firecracker runs only on hand-built nodes.
+- **Where to start:** `internal/rootd/hosts_linux.go` (`startInGroup`), the
+  split Firecracker file operations in `internal/rootd` (`e2e_fcfiles_linux_test.go`
+  shows them end to end), and `snapshotIO.do`'s start seam
+  (`snapshotIOStart`).
+- **Found:** PR 2 of the sandboxd memory cgroup work (snapshot I/O in its
+  own cgroup), kept out of scope there.
+
+---
+
+## Snapshot I/O helper start cost
+
+- **What:** with `SB_FIRECRACKER_SNAPSHOT_IO_CGROUP` on, each KVM pause,
+  resume and template build starts one helper: sandboxd itself with
+  `--firecracker-snapshot-io`, started into `aerolvm-snapshot-io`
+  (`internal/runtime/firecracker/snapshot_io.go`, `fileBatch`). The
+  operation waits for that start. Measured with the real sandboxd binary
+  started into the real cgroup, from a parent held to 0.5 CPU as the
+  chart's agent container: median 53 ms, 33 to 106 ms over 40 starts.
+  31 ms of it is Go's package init over 441 packages
+  (`GODEBUG=inittrace=1`; `internal/service` alone is 6.5 ms). One start
+  per operation is what the setting costs today, and why it is off by
+  default.
+- **Options:**
+  - *A helper started ahead and waiting.* sandboxd keeps one helper per
+    node blocked on its stdin in the cgroup, hands it the next operation's
+    ops, and starts the next one behind it. An idle helper holds 12 MiB of
+    resident memory, 0.9 MiB of it its own (the rest is the binary's pages,
+    shared with sandboxd). The operation then pays no start. Needs: a
+    helper that dies while it waits (start another and retry once), and
+    no helper left behind when sandboxd exits: today's Pdeathsig follows
+    the thread that started the helper, which `do` holds until the helper
+    ends, and a waiting helper outlives that.
+  - *A small separate helper binary.* Only the file ops, so almost no
+    package init and a smaller exec. Needs a second binary in the image,
+    the chart and the release, and a check that it matches sandboxd's
+    version (the ops travel as JSON between the two).
+- **Why it is deferred:** the setting is opt-in, and one start per
+  operation already took a resume from three starts to one. The paid run
+  that decides the default should show whether about 50 ms on a pause and
+  a resume matters before either option is built.
+- **Where to start:** `snapshotIO.do` and `snapshotIOCommand` in
+  `snapshot_io.go`; `cmd/sandboxd/main.go` dispatches the flag.
+- **Found:** PR 2 of the sandboxd memory cgroup work, after the first
+  version started a helper per file.
+
+---
+
 ## A plain create's env can set toolboxd's own SB_ and AEROLVM_ names (Docker, containerd)
 
 - **What:** on Docker and containerd, the create's `env` is added to the

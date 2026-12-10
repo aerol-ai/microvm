@@ -317,10 +317,10 @@ func isUnknownOp(err error) bool {
 }
 
 func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, handle VMMHandle, client VMMClient, guestCID uint32, flush guestFlush, hostMAC string, allowed *[]int) error {
-	return d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(tmpDir string) (sandboxSnapshotManifest, []string, error) {
+	return d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(tmpDir string, batch *fileBatch) (sandboxSnapshotManifest, []string, error) {
 		tmpMem := filepath.Join(tmpDir, sandboxSnapshotMemoryFileName)
 		tmpState := filepath.Join(tmpDir, sandboxSnapshotStateFileName)
-		sums, err := d.createSnapshotArtifacts(ctx, client, handle.RunDir(), tmpMem, tmpState)
+		sums, err := d.createSnapshotArtifactsIn(ctx, client, handle.RunDir(), tmpMem, tmpState, batch)
 		if err != nil {
 			return sandboxSnapshotManifest{}, nil, fmt.Errorf("firecracker runtime: stop %s: %w", sandboxID, err)
 		}
@@ -345,7 +345,14 @@ func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, han
 // disks under runDir are copied here for every stop. The folder is built
 // beside the live one and swapped in by rename, so a crash leaves either
 // the old folder or the new one, never half of either.
-func (d *Driver) writeStopDir(ctx context.Context, sandboxID, runDir string, fill func(tmpDir string) (sandboxSnapshotManifest, []string, error)) error {
+//
+// With the snapshot I/O cgroup on, the stop's file work is one helper
+// start: the disks' copies go in batch first, fill adds the memory's and
+// state's copies and runs it (createSnapshotArtifactsIn), and when fill
+// copies nothing (a Nitro stop, or a VMM without the jailer, which wrote
+// its snapshot in place) it runs here. Off, batch is nil and fill ignores
+// it.
+func (d *Driver) writeStopDir(ctx context.Context, sandboxID, runDir string, fill func(tmpDir string, batch *fileBatch) (sandboxSnapshotManifest, []string, error)) error {
 	base, err := d.sandboxSnapshotBase()
 	if err != nil {
 		return err
@@ -370,39 +377,48 @@ func (d *Driver) writeStopDir(ctx context.Context, sandboxID, runDir string, fil
 		}
 	}()
 
-	manifest, syncPaths, err := fill(tmpDir)
+	srcRootfs := filepath.Join(runDir, rootfsFileName)
+	tmpRootfs := filepath.Join(tmpDir, sandboxSnapshotRootfsFileName)
+	srcOverlay := filepath.Join(runDir, overlayFileName)
+	tmpOverlay := filepath.Join(tmpDir, sandboxSnapshotOverlayFileName)
+	batch := d.newFileBatch()
+	hasOverlay := false
+	// An overlay that cannot be looked at fails the stop after the rest of
+	// its file work, as in copyStopDisks, so an earlier error still wins.
+	var overlayErr error
+	if batch != nil {
+		// The helper runs with the jailer in privilege mode single, or with
+		// no jailer; under the jailer runDir is the VM's chroot.
+		copyOp := opCopy
+		if d.cfg.UseJailer {
+			copyOp = opCopyChroot
+		}
+		batch.add("copy rootfs", fileOp{Op: copyOp, Src: srcRootfs, Dst: tmpRootfs})
+		if _, err := os.Stat(srcOverlay); err == nil {
+			hasOverlay = true
+			batch.add("copy overlay", fileOp{Op: copyOp, Src: srcOverlay, Dst: tmpOverlay})
+		} else if !errors.Is(err, os.ErrNotExist) {
+			overlayErr = fmt.Errorf("firecracker runtime: stop %s: stat overlay: %w", sandboxID, err)
+		}
+	}
+
+	manifest, syncPaths, err := fill(tmpDir, batch)
 	if err != nil {
 		return err
 	}
 
-	srcRootfs := filepath.Join(runDir, rootfsFileName)
-	tmpRootfs := filepath.Join(tmpDir, sandboxSnapshotRootfsFileName)
-	copyDisk := copyFile
-	switch {
-	case d.split != nil:
-		// The disks are the jailer's user's in the chroot: the helper lets
-		// sandboxd read each before it is copied.
-		copyDisk = func(src, dst string) error {
-			return d.splitCopyOut(ctx, filepath.Dir(src), chrootFile{filepath.Base(src), dst})
+	if batch != nil {
+		if !batch.ran {
+			if _, err := d.runFileBatch(batch); err != nil {
+				return fmt.Errorf("firecracker runtime: stop %s: %w", sandboxID, err)
+			}
 		}
-	case d.cfg.UseJailer:
-		// runDir is the VM's chroot, whose names the jailer's user can
-		// change: the same open split mode's copy makes.
-		copyDisk = copyChrootFile
-	}
-	if err := copyDisk(srcRootfs, tmpRootfs); err != nil {
-		return fmt.Errorf("firecracker runtime: stop %s: copy rootfs: %w", sandboxID, err)
-	}
-
-	srcOverlay := filepath.Join(runDir, overlayFileName)
-	tmpOverlay := filepath.Join(tmpDir, sandboxSnapshotOverlayFileName)
-	if _, err := os.Stat(srcOverlay); err == nil {
-		manifest.HasOverlay = true
-		if err := copyDisk(srcOverlay, tmpOverlay); err != nil {
-			return fmt.Errorf("firecracker runtime: stop %s: copy overlay: %w", sandboxID, err)
+		if overlayErr != nil {
+			return overlayErr
 		}
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("firecracker runtime: stop %s: stat overlay: %w", sandboxID, err)
+		manifest.HasOverlay = hasOverlay
+	} else if err := d.copyStopDisks(ctx, sandboxID, srcRootfs, tmpRootfs, srcOverlay, tmpOverlay, &manifest); err != nil {
+		return err
 	}
 
 	raw, err := json.MarshalIndent(manifest, "", "  ")
@@ -445,6 +461,38 @@ func (d *Driver) writeStopDir(ctx context.Context, sandboxID, runDir string, fil
 	if err := os.RemoveAll(oldDir); err != nil {
 		d.logger.Warn("firecracker stop: remove previous snapshot backup failed",
 			"sandbox_id", sandboxID, "error", err)
+	}
+	return nil
+}
+
+// copyStopDisks copies a stop's disks in sandboxd, one by one: the setting
+// off, or privilege mode split, where the root helper lets sandboxd read
+// each first.
+func (d *Driver) copyStopDisks(ctx context.Context, sandboxID, srcRootfs, tmpRootfs, srcOverlay, tmpOverlay string, manifest *sandboxSnapshotManifest) error {
+	copyDisk := copyFile
+	switch {
+	case d.split != nil:
+		// The disks are the jailer's user's in the chroot: the helper lets
+		// sandboxd read each before it is copied.
+		copyDisk = func(src, dst string) error {
+			return d.splitCopyOut(ctx, filepath.Dir(src), chrootFile{filepath.Base(src), dst})
+		}
+	case d.cfg.UseJailer:
+		// runDir is the VM's chroot, whose names the jailer's user can
+		// change: the same open split mode's copy makes.
+		copyDisk = copyChrootFile
+	}
+	if err := copyDisk(srcRootfs, tmpRootfs); err != nil {
+		return fmt.Errorf("firecracker runtime: stop %s: copy rootfs: %w", sandboxID, err)
+	}
+
+	if _, err := os.Stat(srcOverlay); err == nil {
+		manifest.HasOverlay = true
+		if err := copyDisk(srcOverlay, tmpOverlay); err != nil {
+			return fmt.Errorf("firecracker runtime: stop %s: copy overlay: %w", sandboxID, err)
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("firecracker runtime: stop %s: stat overlay: %w", sandboxID, err)
 	}
 	return nil
 }
@@ -526,7 +574,10 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 		return nil, fmt.Errorf("firecracker runtime: start %s: it was stopped by a Nitro node, which keeps no memory to restore", sandboxID)
 	}
 	dir, memPath, statePath, snapshotRootfs, snapshotOverlay, _ := d.sandboxSnapshotPaths(sandboxID)
-	if d.cfg.SnapshotVerifyOnLoad && manifest.SnapshotChecksum != "" {
+	verify := d.cfg.SnapshotVerifyOnLoad && manifest.SnapshotChecksum != ""
+	// With the snapshot I/O cgroup on, the verify runs with the disk
+	// copies below, in one helper start (restoreFiles).
+	if verify && d.snapIO == nil {
 		if err := verifySnapshotChecksum(memPath, statePath, manifest.SnapshotChecksum); err != nil {
 			return nil, fmt.Errorf("firecracker runtime: start %s: snapshot integrity: %w", sandboxID, err)
 		}
@@ -569,14 +620,24 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	}
 
 	rootfsPath := filepath.Join(stageDirOf(handle), rootfsFileName)
-	if err := copyFile(snapshotRootfs, rootfsPath); err != nil {
-		return nil, fmt.Errorf("firecracker runtime: start %s: stage rootfs from %s: %w", sandboxID, dir, err)
-	}
 	var overlayPath string
-	if manifest.HasOverlay {
-		overlayPath = filepath.Join(stageDirOf(handle), overlayFileName)
-		if err := copyFile(snapshotOverlay, overlayPath); err != nil {
-			return nil, fmt.Errorf("firecracker runtime: start %s: stage overlay from %s: %w", sandboxID, dir, err)
+	if d.snapIO != nil {
+		if manifest.HasOverlay {
+			overlayPath = filepath.Join(stageDirOf(handle), overlayFileName)
+		}
+		if err := d.restoreFiles(sandboxID, dir, verify, manifest.SnapshotChecksum, memPath, statePath,
+			snapshotRootfs, rootfsPath, snapshotOverlay, overlayPath); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := copyFile(snapshotRootfs, rootfsPath); err != nil {
+			return nil, fmt.Errorf("firecracker runtime: start %s: stage rootfs from %s: %w", sandboxID, dir, err)
+		}
+		if manifest.HasOverlay {
+			overlayPath = filepath.Join(stageDirOf(handle), overlayFileName)
+			if err := copyFile(snapshotOverlay, overlayPath); err != nil {
+				return nil, fmt.Errorf("firecracker runtime: start %s: stage overlay from %s: %w", sandboxID, dir, err)
+			}
 		}
 	}
 

@@ -133,7 +133,10 @@ func (h HostInfo) ClampedTo(l CgroupLimit) HostInfo {
 // room left under a cgroup's memory limit, so the free-memory floor sees
 // the pod running out, not only the machine.
 type cgroupMemProbe struct {
-	current  string // memory.current of the limiting group
+	current string // memory.current of the limiting group
+	// stat is that group's memory.stat when its inactive file pages count
+	// as free (NewCgroupWorkingSetProbe); "" counts them as used.
+	stat     string
 	limit    int64
 	fallback MemProbe
 	ttl      time.Duration
@@ -157,6 +160,23 @@ func NewCgroupMemProbe(root string, l CgroupLimit, fallback MemProbe) MemProbe {
 	}
 }
 
+// NewCgroupWorkingSetProbe is NewCgroupMemProbe that counts the group's
+// inactive file pages (inactive_file in its memory.stat) as free: the
+// group's working set, as the kubelet reads it. The kernel takes those
+// pages back first, before any process's memory. sandboxd uses it when
+// the Firecracker snapshot I/O helper runs (SB_FIRECRACKER_SNAPSHOT_IO_CGROUP):
+// the helper's cgroup sits under the sandboxes', so the page cache of
+// every stop and start would otherwise read as memory in use there. A
+// memory.stat it cannot read counts as no inactive pages: the plain
+// probe's answer.
+func NewCgroupWorkingSetProbe(root string, l CgroupLimit, fallback MemProbe) MemProbe {
+	p := NewCgroupMemProbe(root, l, fallback)
+	if c, ok := p.(*cgroupMemProbe); ok {
+		c.stat = filepath.Join(root, filepath.FromSlash(l.MemoryPath), "memory.stat")
+	}
+	return p
+}
+
 func (p *cgroupMemProbe) FreeMB() (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -171,6 +191,9 @@ func (p *cgroupMemProbe) FreeMB() (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", p.current, err)
 	}
+	if p.stat != "" {
+		used = max(used-inactiveFileBytes(p.stat), 0)
+	}
 	free := int(max(p.limit-used, 0) / (1 << 20))
 	if p.fallback != nil {
 		machine, err := p.fallback.FreeMB()
@@ -181,4 +204,25 @@ func (p *cgroupMemProbe) FreeMB() (int, error) {
 	}
 	p.cached, p.at = free, time.Now()
 	return free, nil
+}
+
+// inactiveFileBytes is inactive_file in a cgroup v2 memory.stat, or 0 when
+// the file or the line cannot be read.
+func inactiveFileBytes(stat string) int64 {
+	b, err := os.ReadFile(stat)
+	if err != nil {
+		return 0
+	}
+	for line := range strings.Lines(string(b)) {
+		name, value, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok || name != "inactive_file" {
+			continue
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || n < 0 {
+			return 0
+		}
+		return n
+	}
+	return 0
 }

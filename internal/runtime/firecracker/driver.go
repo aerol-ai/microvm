@@ -152,6 +152,10 @@ type Driver struct {
 	// cache. Production uses verifySnapshotChecksum; tests replace it to
 	// count hash invocations without timing a large file read.
 	snapshotVerifier snapshotVerifierFunc
+	// snapIO runs a stop's, start's and template build's file copies and
+	// hashes in a helper in a cgroup of its own (snapshot_io.go); nil, the
+	// default (Config.SnapshotIOCgroup off), runs them in process.
+	snapIO *snapshotIO
 	// toolboxTCPProbe is the log-only TCP reachability probe. Create
 	// schedules it out of band; tests replace it to assert the request
 	// path no longer waits for the probe tail.
@@ -310,6 +314,15 @@ type Config struct {
 	// VMs' cgroup is made under, so they outlive sandboxd; "" for the root.
 	// A worker pod sets the runtime container's sandboxes group (C14).
 	VMMCgroupParent string
+	// SnapshotIOCgroup runs a stop's, start's and template build's file
+	// copies and hashes in a helper started in the cgroup
+	// aerolvm-snapshot-io, beside the VMs', instead of in sandboxd
+	// (snapshot_io.go). Off by default. SnapshotIOMemoryHighMB is that
+	// cgroup's memory.high; 0 sets none. Mirror
+	// SB_FIRECRACKER_SNAPSHOT_IO_CGROUP and
+	// SB_FIRECRACKER_SNAPSHOT_IO_MEMORY_HIGH_MB.
+	SnapshotIOCgroup       bool
+	SnapshotIOMemoryHighMB int
 	// OverlayEnabled is the daemon-wide opt-out for the per-sandbox
 	// writable overlay drive. Mirrors
 	// internal/config.Config.FirecrackerOverlayEnabled. When false,
@@ -413,6 +426,9 @@ func FromDaemonConfig(c config.Config) Config {
 		ConfidentialKMSKeyARN: c.ConfidentialKMSKeyARN,
 		IdentityIssuerURL:     c.IdentityIssuerURL,
 		ConfidentialEnvKeyARN: c.ConfidentialEnvKeyARN,
+
+		SnapshotIOCgroup:       c.FirecrackerSnapshotIOCgroup,
+		SnapshotIOMemoryHighMB: c.FirecrackerSnapshotIOMemoryHighMB,
 	}
 }
 
@@ -451,6 +467,10 @@ func New(cfg Config, logger *slog.Logger) *Driver {
 		return firecracker.New(socketPath)
 	}
 	d.snapshotVerifier = verifySnapshotChecksum
+	if cfg.SnapshotIOCgroup {
+		root := filepath.Join(snapshotIOCgroupRoot, filepath.FromSlash(cfg.VMMCgroupParent))
+		d.snapIO = &snapshotIO{cgroup: newSnapshotIOCgroup(logger, root, int64(cfg.SnapshotIOMemoryHighMB)<<20)}
+	}
 	d.toolboxTCPProbe = d.probeToolboxTCP
 	if d.nitro() {
 		d.budget = newNitroBudget(runtime.NumCPU(), logger)

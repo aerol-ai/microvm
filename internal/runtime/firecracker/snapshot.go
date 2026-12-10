@@ -571,6 +571,14 @@ type snapshotSums struct{ mem, state fileSum }
 // hashes each file as it copies it out of the chroot, so the copy is never
 // read back.
 func (d *Driver) createSnapshotArtifacts(ctx context.Context, client VMMClient, runDir, outMemPath, outStatePath string) (snapshotSums, error) {
+	return d.createSnapshotArtifactsIn(ctx, client, runDir, outMemPath, outStatePath, d.newFileBatch())
+}
+
+// createSnapshotArtifactsIn is createSnapshotArtifacts with the operation's
+// snapshot I/O batch (nil with the setting off). Under the jailer the two
+// copies out of the chroot join it and it runs: a stop's disks, already in
+// it, are copied in the same helper start.
+func (d *Driver) createSnapshotArtifactsIn(ctx context.Context, client VMMClient, runDir, outMemPath, outStatePath string, batch *fileBatch) (snapshotSums, error) {
 	memAPIPath := outMemPath
 	stateAPIPath := outStatePath
 	memHostPath := outMemPath
@@ -610,6 +618,15 @@ func (d *Driver) createSnapshotArtifacts(ctx context.Context, client VMMClient, 
 			return snapshotSums{}, err
 		}
 		return hashSnapshotFiles(outMemPath, outStatePath)
+	}
+	if batch != nil {
+		mem := batch.add("copy snapshot memory out of jailer chroot", fileOp{Op: opCopyHash, Src: memHostPath, Dst: outMemPath})
+		state := batch.add("copy snapshot state out of jailer chroot", fileOp{Op: opCopyHash, Src: stateHostPath, Dst: outStatePath})
+		sums, err := d.runFileBatch(batch)
+		if err != nil {
+			return snapshotSums{}, err
+		}
+		return snapshotSums{mem: sums[mem], state: sums[state]}, nil
 	}
 	mem, err := copyFileHashed(memHostPath, outMemPath)
 	if err != nil {
@@ -739,11 +756,17 @@ func parseSnapshotChecksum(s string) (memHex, stateHex string, err error) {
 // (open() race, disk hiccup) and a rebuild-on-transient would churn
 // healthy templates.
 func verifySnapshotChecksum(memPath, statePath, expected string) error {
+	return verifySnapshotDigests(memPath, statePath, expected, hashFile)
+}
+
+// verifySnapshotDigests is verifySnapshotChecksum with hash in place of
+// hashFile: the snapshot I/O helper's digests (Driver.restoreFiles).
+func verifySnapshotDigests(memPath, statePath, expected string, hash func(path string) (string, int64, error)) error {
 	wantMem, wantState, err := parseSnapshotChecksum(expected)
 	if err != nil {
 		return err
 	}
-	gotMem, _, err := hashFile(memPath)
+	gotMem, _, err := hash(memPath)
 	if err != nil {
 		return fmt.Errorf("hash memory: %w", err)
 	}
@@ -751,7 +774,7 @@ func verifySnapshotChecksum(memPath, statePath, expected string) error {
 		return fmt.Errorf("memory file %s digest=%s expected=%s: %w",
 			memPath, gotMem, wantMem, models.ErrSnapshotCorrupt)
 	}
-	gotState, _, err := hashFile(statePath)
+	gotState, _, err := hash(statePath)
 	if err != nil {
 		return fmt.Errorf("hash state: %w", err)
 	}
