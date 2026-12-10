@@ -358,17 +358,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential softhsm2
 
-      - name: TEMP probe whether a prefix lookup refreshes last access
-        if: matrix.group == 'cluster-service'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: go-cache-keepalive-${{ github.sha }}
-          restore-keys: go-race-rest-${{ runner.os }}-${{ runner.arch }}-
-          lookup-only: true
-
       # promtool for setup/prometheus's rule unit tests.
       - name: Install promtool
         if: matrix.group == 'rest'
@@ -1548,10 +1537,10 @@ jobs:
   # than them: the kubernetes job runs on few pushes, so after a few
   # pushes without it, its cache is the one used longest ago, and GitHub
   # evicts it first. This job looks up the newest cache of each kind
-  # after the saves. A lookup counts as a use but downloads nothing (run
-  # 48576343606 looked up a replaced copy, and its last use moved to that
-  # second), so the replaced copies are always the ones used longest ago
-  # and go first. A lookup must name the same paths as the save: a
+  # after the saves. A lookup counts as a use but downloads nothing: in
+  # run 48581804090 a lookup like these chose the newest go-race (rest)
+  # cache and moved its last use to that second. So the replaced copies
+  # are always the ones used longest ago, and they go first. A lookup must name the same paths as the save: a
   # cache's version is a hash of them. It needs no write permission.
   go-cache-keepalive:
     needs:
