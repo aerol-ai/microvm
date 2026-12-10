@@ -1540,8 +1540,9 @@ jobs:
   # after the saves. A lookup counts as a use but downloads nothing: in
   # run 48581804090 a lookup like these chose the newest go-race (rest)
   # cache and moved its last use to that second. So the replaced copies
-  # are always the ones used longest ago, and they go first. A lookup must name the same paths as the save: a
-  # cache's version is a hash of them. It needs no write permission.
+  # are always the ones used longest ago, and they go first. A lookup
+  # must name the same paths as the save: a cache's version is a hash of
+  # them. It needs no write permission.
   go-cache-keepalive:
     needs:
       - go-tests
