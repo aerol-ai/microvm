@@ -462,6 +462,12 @@ func TestDestroyLetsTheGatewayGoBeforeTheAddress(t *testing.T) {
 			if !(stop < det && det < free) {
 				t.Fatalf("want stop < detach < free, got %d %d %d: %v", stop, det, free, h.m.events)
 			}
+			// The detach before the free says the sandbox still has the
+			// address (the gateway keeps its time there); the teardown's
+			// detach after the free says it may not.
+			if held := h.gw.heldFor(resp.ID); len(held) < 2 || held[0] != egress.AddressHeld || slices.Contains(held[1:], egress.AddressHeld) {
+				t.Fatalf("detach held flags %v, want %v then only %v", held, egress.AddressHeld, egress.AddressFreed)
+			}
 		})
 	}
 }

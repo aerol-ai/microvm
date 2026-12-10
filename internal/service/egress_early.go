@@ -50,6 +50,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/egress"
 	"github.com/aerol-ai/microvm/internal/observability"
 	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
@@ -276,7 +277,7 @@ func (e *earlyEgressAttach) undo() {
 	sb.ContainerIP = ip
 	// Even a failed Attach may have reached the gateway (a reply lost to a
 	// timeout); a Detach of a sandbox it doesn't have is a no-op.
-	e.s.detachSandboxEgress(ctx, &sb, ip)
+	e.s.detachSandboxEgress(ctx, &sb, ip, egress.AddressFreed)
 }
 
 // commit hands the attach to the create's stored row.
@@ -383,7 +384,9 @@ func (g gatewayReleaser) ReleasingAddress(ip string) {
 	if !g.any && !g.s.gatewayRouted(g.sb) {
 		return
 	}
-	g.s.detachSandboxEgress(context.WithoutCancel(g.ctx), g.sb, ip)
+	// Held: the runtime calls this before it frees the address, so the
+	// sandbox still has it and its flows there stay its own.
+	g.s.detachSandboxEgress(context.WithoutCancel(g.ctx), g.sb, ip, egress.AddressHeld)
 }
 
 // reportedAt is when the runtime reported the address.

@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/egress"
 	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -370,7 +371,7 @@ func (s *Service) leaveAddress(ctx context.Context, sb *models.Sandbox, ip strin
 		inst.Gateway = true
 	}
 	if inst.Gateway || s.gatewayRouted(sb) {
-		s.detachSandboxEgress(ctx, sb, ip)
+		s.detachSandboxEgress(ctx, sb, ip, egress.AddressFreed)
 	}
 	if ip == "" || !s.hasHostRules(sb) {
 		return "", nil

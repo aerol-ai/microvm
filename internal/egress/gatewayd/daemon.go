@@ -92,6 +92,14 @@ type Daemon struct {
 	// holder's refusal to a destination an earlier holder was refused
 	// still reaches the new holder's audit.
 	seenRejected map[seenFlow]time.Time
+	// counted is, for each rejected_flows element, the bounds of the last
+	// packet read for it (and when it was last read). A packet can be read
+	// under two names, a sandbox's and no one's, as its holder's time at
+	// the address ends or a slow read widens its bounds; it counts once,
+	// under the reason its first read gave. Two holders' packets never
+	// share bounds (their times don't overlap), so a new holder's refusal
+	// still counts.
+	counted map[egress.Elem]countMark
 
 	// lastContact is when sandboxd last sent a request (unix nanoseconds);
 	// caDropAfter is the silence after which the CA is dropped (0: never),
@@ -120,6 +128,7 @@ func New(cfg Config, deps Deps, log *slog.Logger) (*Daemon, error) {
 		denied:       map[string]uint64{},
 		started:      time.Now().UTC(),
 		seenRejected: map[seenFlow]time.Time{},
+		counted:      map[egress.Elem]countMark{},
 	}
 	if cfg.Explicit {
 		// Pod mode: the gateway dials from the worker pod, into the
@@ -502,7 +511,8 @@ func (d *Daemon) probe(p egress.ProbeRequest) (egress.ProbeResult, error) {
 			d.probeMu.Lock()
 			delete(d.probes, p.Source)
 			d.probeMu.Unlock()
-			return got, d.gw.Detach(id, p.Source)
+			// Held: sandboxd removes the probe's netns only after this returns.
+			return got, d.gw.Detach(id, p.Source, egress.AddressHeld)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -796,31 +806,60 @@ type seenFlow struct {
 	el egress.Elem
 }
 
+// countMark is the last packet read for an element (Daemon.counted).
+type countMark struct {
+	earliest, latest time.Time
+	read             time.Time
+}
+
+// samePacket reports whether f may be the packet m was counted for: their
+// bounds overlap. An element the kernel gave no time left has no bounds,
+// and is the same packet as another such read.
+func (m countMark) samePacket(f egress.Flow) bool {
+	return !f.Latest.Before(m.earliest) && !m.latest.Before(f.Earliest)
+}
+
 // readFlows turns new @rejected_flows elements into firewall_reject audit
 // events (C9) and feeds @learn_flows into learn-mode recordings (F3). Each
 // element goes to the sandbox that held its source address when its last
 // packet passed, never to whoever holds the address at the read: addresses
 // recycle, and an element outlives its sandbox (Gateway.ReadFlows). A
 // sandbox that has left still gets the elements it made; one that can't be
-// placed goes to no one and is only counted. The event's time is the
-// estimated time of the refusal, not of the read.
+// placed goes to no one and is only counted. Each refusal counts once in
+// the denied totals (Daemon.counted). The event's time is the estimated
+// time of the refusal, not of the read.
 func (d *Daemon) readFlows() {
 	now := time.Now()
 	if rejected, err := d.gw.ReadFlows(egress.SetRejectedFlows); err == nil {
 		for _, f := range rejected {
-			k := seenFlow{id: f.SandboxID, el: egress.Elem{Src: f.Src, Dst: f.Dst, Port: f.Port}}
+			el := egress.Elem{Src: f.Src, Dst: f.Dst, Port: f.Port}
+			k := seenFlow{id: f.SandboxID, el: el}
 			d.statsMu.Lock()
 			_, seen := d.seenRejected[k]
 			d.seenRejected[k] = now
+			m, marked := d.counted[el]
+			fresh := !marked || !m.samePacket(f)
+			count := !seen && fresh
+			if fresh {
+				// A repeat by the same sandbox is not counted again, but its
+				// packet is the one a later read may see under another name.
+				m.earliest, m.latest = f.Earliest, f.Latest
+			}
+			m.read = now
+			d.counted[el] = m
 			d.statsMu.Unlock()
 			if seen || strings.HasPrefix(f.SandboxID, probePrefix) {
 				continue
 			}
 			if f.SandboxID == "" {
-				d.countDenied(reasonUnattributed)
+				if count {
+					d.countDenied(reasonUnattributed)
+				}
 				continue
 			}
-			d.countDenied("firewall_reject")
+			if count {
+				d.countDenied("firewall_reject")
+			}
 			d.hub.Publish(egress.Event{Kind: "audit", SandboxID: f.SandboxID, Result: "denied", Reason: "firewall_reject",
 				Destination: netip.AddrPortFrom(f.Dst, f.Port).String(), Mode: string(f.Mode), Time: f.At.UTC()})
 		}
@@ -828,6 +867,11 @@ func (d *Daemon) readFlows() {
 		for k, at := range d.seenRejected {
 			if now.Sub(at) > 5*time.Minute {
 				delete(d.seenRejected, k)
+			}
+		}
+		for el, m := range d.counted {
+			if now.Sub(m.read) > 5*time.Minute {
+				delete(d.counted, el)
 			}
 		}
 		d.statsMu.Unlock()

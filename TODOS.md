@@ -1461,6 +1461,32 @@ the skip.
 
 ---
 
+## A Docker container on Docker's own address can briefly show its next holder's refusals (audit, egress)
+
+- **What:** a gateway-mode Docker sandbox with no pause netns (one that
+  moved to a hostname policy after a create without rules) frees its
+  address inside `rt.Destroy`, before sandboxd's teardown Detach. Its
+  gateway entry stays until that Detach lands. A refusal of the address's
+  next holder in that gap is read as the old sandbox's, as the current
+  holder, and lands in its audit log. Once the Detach lands (with
+  `egress.AddressFreed`), nothing more goes to the old sandbox. Every
+  other runtime calls `ReleasingAddress` before it frees the address, so
+  the gap is only this shape. The gap is as long as the teardown after
+  `rt.Destroy` (milliseconds), and the next holder must reach the same
+  destination's refused port in it.
+- **Why left out:** closing it means a Docker destroy that tells the
+  observer before `removeContainer` frees the IPAM address (kill, then
+  `NotifyReleasingAddress`, then remove), which changes the destroy path
+  of a driver this PR doesn't otherwise touch.
+- **Also:** `podStartGate.ReleasingAddress` (`egress_pod.go`) and
+  `kmsStartGate.ReleasingAddress` (`confidential_kms_egress.go`) run before
+  the address is freed too, but send `egress.AddressFreed`, so a sandbox
+  that leaves through them keeps no flows. Sending `egress.AddressHeld`
+  there is safe once each is checked to run before the free on every path.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
 ## A firewall_reject audit record is dated when sandboxd got it, not when the refusal happened (audit, egress)
 
 - **What:** the egress gateway now dates each `firewall_reject` event with

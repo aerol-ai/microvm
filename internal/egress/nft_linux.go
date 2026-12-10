@@ -75,8 +75,24 @@ var setDefs = []setDef{
 
 const setRejectMeter = "reject_meter"
 
-func markerSetName(cfg LayoutConfig) string {
-	return fmt.Sprintf("layout_v%d_%d_%d_%d", layoutVersion, cfg.DNSPort, cfg.ProxyPort, flowSize(cfg))
+func markerSetName(cfg LayoutConfig) string { return layoutMarker(cfg, flowSetTTL) }
+
+// shippedFlowSetTTL is the flow-set timeout every layout had before the
+// marker named it.
+const shippedFlowSetTTL = 2 * time.Minute
+
+// layoutMarker names a layout. The flow sets' timeout is part of its
+// identity: the update rules of a kept table carry the timeout it was made
+// with, and ReadFlows dates every element by FlowSetTTL, so a changed
+// FlowSetTTL must replace the table even without a layoutVersion bump. The
+// shipped timeout is left out of the name, so today's tables keep their
+// marker and an upgrade does not replace them.
+func layoutMarker(cfg LayoutConfig, ttl time.Duration) string {
+	name := fmt.Sprintf("layout_v%d_%d_%d_%d", layoutVersion, cfg.DNSPort, cfg.ProxyPort, flowSize(cfg))
+	if ttl != shippedFlowSetTTL {
+		name += fmt.Sprintf("_ttl%dms", ttl.Milliseconds())
+	}
+	return name
 }
 
 func flowSize(cfg LayoutConfig) uint32 {

@@ -483,9 +483,10 @@ func (g *Gateway) Attach(spec Spec) error {
 	policyChanged := old != nil && (old.hash != nu.hash)
 	g.mu.Lock()
 	if old != nil && old.spec.IP != spec.IP && g.bySrc[old.spec.IP] == spec.ID {
+		// A move ends its time at the old address with nothing kept:
+		// sandboxd moved it because the runtime gave it a new address, so
+		// the old one may have reached another sandbox first.
 		delete(g.bySrc, old.spec.IP)
-		// sandboxd moved it, so its time at the old address ends cleanly.
-		g.endTenureLocked(old, g.now())
 	}
 	nu.since = at
 	if old != nil && old.spec.IP == spec.IP && !old.since.IsZero() {
@@ -585,8 +586,23 @@ func (g *Gateway) Update(spec Spec) error {
 	return g.Attach(spec)
 }
 
-// Detach removes a sandbox, but only if ip is still its source (D5).
-func (g *Gateway) Detach(id string, ip netip.Addr) error {
+// AddressHeld and AddressFreed are a Detach's held argument.
+const (
+	// AddressHeld: the sandbox still has the address as sandboxd detaches
+	// it (a runtime.AddressObserver's ReleasingAddress, which comes before
+	// the runtime frees it, or a running sandbox leaving gateway mode).
+	AddressHeld = true
+	// AddressFreed: the address may be gone already, and maybe another
+	// sandbox's (a teardown after the runtime freed it, a retry).
+	AddressFreed = false
+)
+
+// Detach removes a sandbox, but only if ip is still its source (D5). held
+// says whether the sandbox still has ip as sandboxd sends the call. Only
+// then are the flow elements made at ip until now its own (ReadFlows);
+// otherwise the address may have reached another sandbox first, whose
+// packets met this sandbox's entry, so nothing more is credited to it.
+func (g *Gateway) Detach(id string, ip netip.Addr, held bool) error {
 	g.opMu.RLock()
 	defer g.opMu.RUnlock()
 	unlock := g.lockSandbox(id)
@@ -598,7 +614,7 @@ func (g *Gateway) Detach(id string, ip netip.Addr) error {
 		g.log.Info("egress: detach skipped, ip owned by another sandbox", "ip", ip, "sandbox_id", id, "owner", owner)
 		return nil
 	}
-	return g.purge(id, true)
+	return g.purge(id, held)
 }
 
 // purge removes every trace of a sandbox: set elements, learned elements,
@@ -607,11 +623,13 @@ func (g *Gateway) Detach(id string, ip netip.Addr) error {
 // Attach. Learned and conntrack cleanup that fails stays pending; the next
 // Attach of that source must finish it first.
 //
-// clean is sandboxd's word that the sandbox is leaving its address (a
-// Detach, which sandboxd sends before the runtime frees the address, or
-// right after it where the address goes with the container): the flow
-// elements it made there until now still go to it. A purge for a new
-// owner is not clean, and nothing more is credited to the old one.
+// clean is sandboxd's word that the sandbox still has its address as it
+// leaves (a Detach with AddressHeld): the flow elements made there until
+// now still go to it. Every other purge is not clean, and nothing more is
+// credited to the old holder: a Detach after the runtime freed the address
+// (Docker's own address on a plain container, a retried Detach), or a new
+// owner's Attach. In those the address may have reached another sandbox
+// while this one's entry was still there.
 func (g *Gateway) purge(id string, clean bool) error {
 	g.mu.RLock()
 	old := g.byID[id]

@@ -246,8 +246,8 @@ func (r *realGateway) Attach(_ context.Context, s egress.Spec) error {
 	return r.gw.Attach(s)
 }
 func (r *realGateway) Update(ctx context.Context, s egress.Spec) error { return r.Attach(ctx, s) }
-func (r *realGateway) Detach(_ context.Context, id string, ip netip.Addr) error {
-	return r.gw.Detach(id, ip)
+func (r *realGateway) Detach(_ context.Context, id string, ip netip.Addr, held bool) error {
+	return r.gw.Detach(id, ip, held)
 }
 func (r *realGateway) SetBlocked(_ context.Context, id string, reason egress.BlockReason, on bool) error {
 	return r.gw.SetBlocked(id, reason, on)

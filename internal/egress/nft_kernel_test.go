@@ -351,9 +351,11 @@ func TestKernelDataPath(t *testing.T) {
 		if mid > before-time.Second {
 			t.Fatalf("time left %v, then %v 1.5 s later: it must count down", before, mid)
 		}
+		dialStart := time.Now()
 		if got := dialFromSandbox(t, remote9000); got != "REFUSED" {
 			t.Fatalf("got %s, want REFUSED", got)
 		}
+		dialEnd := time.Now()
 		if after := left(); after < mid+time.Second {
 			t.Fatalf("time left %v after a new packet (was %v): the packet must reset it", after, mid)
 		}
@@ -362,10 +364,27 @@ func TestKernelDataPath(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		found := false
 		for _, f := range flows {
-			if f.Src == sbx && f.Port == 9000 && f.SandboxID != "sb" {
+			if f.Src != sbx || f.Port != 9000 {
+				continue
+			}
+			found = true
+			if f.SandboxID != "sb" {
 				t.Fatalf("flow %+v not credited to sb", f)
 			}
+			// The estimate must place the packet at the dial (a kernel
+			// tick of slack), and its bounds must hold the dial.
+			const tick = 100 * time.Millisecond
+			if f.At.Before(dialStart.Add(-tick)) || f.At.After(dialEnd.Add(tick)) {
+				t.Fatalf("flow dated %v, want within %v of the dial [%v, %v]", f.At, tick, dialStart, dialEnd)
+			}
+			if f.Earliest.After(dialEnd) || f.Latest.Before(dialStart) {
+				t.Fatalf("flow bounds [%v, %v] miss the dial [%v, %v]", f.Earliest, f.Latest, dialStart, dialEnd)
+			}
+		}
+		if !found {
+			t.Fatalf("no flow for %s: %+v", remote9000, flows)
 		}
 	})
 	t.Run("allow CIDR forwards directly", func(t *testing.T) {
@@ -462,7 +481,7 @@ func TestKernelDataPath(t *testing.T) {
 		}
 	})
 	t.Run("detach restores plain forwarding", func(t *testing.T) {
-		if err := g.Detach("sb", sbx); err != nil {
+		if err := g.Detach("sb", sbx, AddressHeld); err != nil {
 			t.Fatal(err)
 		}
 		if got := dialFromSandbox(t, remote9000); got != "OK remote-9000" {

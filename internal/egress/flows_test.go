@@ -1,9 +1,11 @@
 package egress
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -65,9 +67,20 @@ func (f *flowFixture) attach(id string, ip netip.Addr, allow ...string) {
 	}
 }
 
+// detach is sandboxd's Detach while the sandbox still has ip (a runtime's
+// ReleasingAddress: containerd, Firecracker, a pause container).
 func (f *flowFixture) detach(id string, ip netip.Addr) {
 	f.t.Helper()
-	if err := f.g.Detach(id, ip); err != nil {
+	if err := f.g.Detach(id, ip, AddressHeld); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// detachFreed is a Detach after the runtime may have freed ip (Docker's
+// own address on a plain container, a retried Detach).
+func (f *flowFixture) detachFreed(id string, ip netip.Addr) {
+	f.t.Helper()
+	if err := f.g.Detach(id, ip, AddressFreed); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -185,7 +198,36 @@ func TestReadFlowsCreditsTheHolderAtTheTime(t *testing.T) {
 			f.attach("a", ipA, "pypi.org", "github.com") // and its retry
 			f.clk.Add(time.Second)
 		}, map[uint16]want{9001: {"a", true}}},
-		{"a sandbox that moves keeps its old address's flows", func(f *flowFixture) {
+		{"a detach after the runtime freed the address credits the old holder with nothing more", func(f *flowFixture) {
+			f.attach("a", ipA, "pypi.org")
+			f.clk.Add(time.Second)
+			f.refused(ipA, 9001) // a's own
+			f.clk.Add(time.Second)
+			// Docker freed a's address with its container; b got it and
+			// met a's entry before a's Detach came.
+			f.refused(ipA, 9002)
+			f.clk.Add(100 * time.Millisecond)
+			f.detachFreed("a", ipA)
+			f.clk.Add(100 * time.Millisecond)
+			f.attach("b", ipA, "pypi.org")
+			f.clk.Add(time.Second)
+			f.refused(ipA, 9003)
+		}, map[uint16]want{9001: {"", false}, 9002: {"", false}, 9003: {"b", true}}},
+		{"a detach retried after a failed one credits the old holder with nothing more", func(f *flowFixture) {
+			f.attach("a", ipA, "pypi.org")
+			f.clk.Add(time.Second)
+			f.refused(ipA, 9001)
+			f.be.FailApply = errors.New("netlink busy")
+			if err := f.g.Detach("a", ipA, AddressHeld); !errors.Is(err, ErrUnavailable) {
+				f.t.Fatalf("detach = %v, want the kernel error", err)
+			}
+			f.be.FailApply = nil
+			f.clk.Add(time.Second)
+			f.refused(ipA, 9002) // the address went on, and its next sandbox met a's entry
+			f.clk.Add(time.Second)
+			f.detachFreed("a", ipA) // sandboxd's retry
+		}, map[uint16]want{9001: {"", false}, 9002: {"", false}}},
+		{"a sandbox that moves gives up its old address's flows", func(f *flowFixture) {
 			f.attach("a", ipA, "pypi.org")
 			f.clk.Add(time.Second)
 			f.refused(ipA, 9001)
@@ -195,7 +237,53 @@ func TestReadFlowsCreditsTheHolderAtTheTime(t *testing.T) {
 			f.attach("b", ipA, "pypi.org")
 			f.clk.Add(time.Second)
 			f.refused(ipB, 9002)
-		}, map[uint16]want{9001: {"a", false}, 9002: {"a", true}}},
+		}, map[uint16]want{9001: {"", false}, 9002: {"a", true}}},
+		{"a sandbox that moves to an address starts its time there", func(f *flowFixture) {
+			f.attach("a", ipA, "pypi.org")
+			f.attach("x", ipB, "pypi.org")
+			f.clk.Add(time.Second)
+			f.refused(ipB, 9001) // x's
+			f.clk.Add(time.Second)
+			f.detach("x", ipB)
+			f.clk.Add(100 * time.Millisecond)
+			f.attach("a", ipB, "pypi.org") // a moves into x's old address
+			f.clk.Add(time.Second)
+			f.refused(ipB, 9002)
+		}, map[uint16]want{9001: {"x", false}, 9002: {"a", true}}},
+		{"a slow dump that reads the time at its start places only what it can", func(f *flowFixture) {
+			f.attach("x", ipA, "pypi.org")
+			f.clk.Add(time.Second)
+			f.refused(ipA, 9001) // x's, 100 ms before it leaves
+			f.clk.Add(100 * time.Millisecond)
+			f.detach("x", ipA)
+			f.clk.Add(50 * time.Millisecond)
+			f.attach("b", ipA, "pypi.org")
+			f.clk.Add(time.Second)
+			// The kernel reads the time left at once, then the dump takes
+			// 1 s: the packet may be anywhere in a 1 s window, which
+			// covers the handover, so it is not b's and not surely x's.
+			f.be.DumpHook = func(after bool) {
+				if after {
+					f.clk.Add(time.Second)
+				}
+			}
+		}, map[uint16]want{9001: {"", false}}},
+		{"a slow dump that reads the time at its end places only what it can", func(f *flowFixture) {
+			f.attach("x", ipA, "pypi.org")
+			f.clk.Add(2 * time.Second)
+			f.detach("x", ipA)
+			f.clk.Add(10 * time.Millisecond)
+			f.attach("b", ipA, "pypi.org")
+			f.clk.Add(100 * time.Millisecond)
+			f.refused(ipA, 9001) // b's, 110 ms after x left
+			f.clk.Add(time.Second)
+			// The dump takes 1 s before the kernel reads the time left.
+			f.be.DumpHook = func(after bool) {
+				if !after {
+					f.clk.Add(time.Second)
+				}
+			}
+		}, map[uint16]want{9001: {"", false}}},
 		{"a sync keeps a confirmed holder's time", func(f *flowFixture) {
 			f.attach("a", ipA, "pypi.org")
 			f.clk.Add(time.Second)
@@ -228,6 +316,11 @@ func TestReadFlowsCreditsTheHolderAtTheTime(t *testing.T) {
 			if err := f.be.Apply([]Op{{Set: SetRejectedFlows, Elems: []Elem{{Src: ipA, Dst: flowDst, Port: 9001}}}}); err != nil {
 				f.t.Fatal(err)
 			}
+		}, map[uint16]want{9001: {"", false}}},
+		{"an element with more time left than the timeout is not placed", func(f *flowFixture) {
+			f.attach("a", ipA, "pypi.org")
+			f.clk.Add(time.Second)
+			f.be.Refresh(SetRejectedFlows, Elem{Src: ipA, Dst: flowDst, Port: 9001}, f.clk.Now().Add(time.Second))
 		}, map[uint16]want{9001: {"", false}}},
 		{"a source no one holds", func(f *flowFixture) {
 			f.refused(ipB, 9001)
@@ -370,6 +463,50 @@ func TestReadFlowsListFails(t *testing.T) {
 	}
 }
 
+// TestReadFlowsDetachRacingANewOwner: a Detach still writing the kernel
+// when another sandbox's Attach purges the same holder keeps no time for
+// it. The new owner's purge was not clean, so the holder's last flows may
+// be the new owner's; the late Detach must not make them the holder's.
+func TestReadFlowsDetachRacingANewOwner(t *testing.T) {
+	f := newFlowFixture(t)
+	f.attach("a", ipA, "pypi.org")
+	f.clk.Add(time.Second)
+	f.refused(ipA, 9001)
+	f.clk.Add(time.Second)
+	inWrite, release := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	f.be.BeforeApply = func(ops []Op) {
+		for _, op := range ops {
+			// The Detach's removal of a's source is held; the purge
+			// inside b's Attach, the second one, goes through.
+			if op.Del && op.Set == SetFQDNSrc && first.CompareAndSwap(false, true) {
+				close(inWrite)
+				<-release
+				return
+			}
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- f.g.Detach("a", ipA, AddressHeld) }()
+	<-inWrite
+	f.clk.Add(100 * time.Millisecond)
+	f.attach("b", ipA, "pypi.org")
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	f.clk.Add(time.Second)
+	if fl := f.credits(SetRejectedFlows)[9001]; fl.SandboxID != "" {
+		t.Fatalf("credited to %q after an unclean handover, want no one", fl.SandboxID)
+	}
+	f.g.mu.RLock()
+	n := len(f.g.past[ipA])
+	f.g.mu.RUnlock()
+	if n != 0 {
+		t.Fatalf("%d tenures kept for a holder purged by a new owner", n)
+	}
+}
+
 // TestReadFlowsDuringHandovers runs reads while one address passes from
 // sandbox to sandbox (run with -race): no read ever credits a packet to a
 // sandbox other than the one that sent it, and once the churn stops every
@@ -414,10 +551,14 @@ func TestReadFlowsDuringHandovers(t *testing.T) {
 		f.clk.Add(200 * time.Millisecond)
 		f.refused(ipA, uint16(i))
 		f.clk.Add(200 * time.Millisecond)
-		if i%3 == 0 {
+		switch {
+		case i%3 == 0:
 			continue // left for the next attach to purge
+		case i%5 == 0:
+			f.detachFreed(id, ipA) // a teardown after the runtime freed it
+		default:
+			f.detach(id, ipA)
 		}
-		f.detach(id, ipA)
 		f.clk.Add(10 * time.Millisecond)
 	}
 	close(stop)
@@ -431,10 +572,11 @@ func TestReadFlowsDuringHandovers(t *testing.T) {
 		t.Fatalf("misattributed: %v", wrong)
 	}
 	for _, fl := range flows {
-		// A holder purged by the next attach left uncleanly: nothing of it
-		// is placed after that.
+		// A holder purged by the next attach, or detached once the address
+		// may have been freed, left uncleanly: nothing of it is placed.
 		purged := fl.Port%3 == 0 && fl.Port != cycles
-		if credited := fl.SandboxID != ""; credited == purged {
+		freed := fl.Port%5 == 0 && fl.Port%3 != 0
+		if credited := fl.SandboxID != ""; credited == (purged || freed) {
 			t.Fatalf("port %d credited to %q", fl.Port, fl.SandboxID)
 		}
 	}

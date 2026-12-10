@@ -79,9 +79,18 @@ func (f *flowDaemon) attach(spec egress.Spec) {
 	}
 }
 
+// detach is a Detach while the sandbox still has ip.
 func (f *flowDaemon) detach(id string, ip netip.Addr) {
 	f.t.Helper()
-	if err := f.d.gw.Detach(id, ip); err != nil {
+	if err := f.d.gw.Detach(id, ip, egress.AddressHeld); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// detachFreed is a Detach after the runtime may have freed ip.
+func (f *flowDaemon) detachFreed(id string, ip netip.Addr) {
+	f.t.Helper()
+	if err := f.d.gw.Detach(id, ip, egress.AddressFreed); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -159,6 +168,15 @@ func TestReadFlowsPublishesToTheHolderAtTheTime(t *testing.T) {
 			f.clk.Add(time.Second)
 			f.refused(flowIP, 9002)
 		}, map[string][]uint16{"a": {9001}, "b": {9002}}, 0},
+		{"a detach after the runtime freed the address", func(f *flowDaemon) {
+			f.attach(allowSpec("a", flowIP))
+			f.clk.Add(time.Second)
+			f.refused(flowIP, 9001)
+			f.clk.Add(time.Second)
+			f.detachFreed("a", flowIP)
+			f.attach(allowSpec("b", flowIP))
+			f.clk.Add(time.Second)
+		}, map[string][]uint16{}, 1},
 		{"a same-holder re-attach", func(f *flowDaemon) {
 			f.attach(allowSpec("a", flowIP))
 			f.clk.Add(time.Second)
@@ -196,6 +214,85 @@ func TestReadFlowsPublishesToTheHolderAtTheTime(t *testing.T) {
 			}
 			if n := f.d.DeniedCounts()[reasonUnattributed]; n != tc.unattributed {
 				t.Fatalf("%s = %d, want %d", reasonUnattributed, n, tc.unattributed)
+			}
+		})
+	}
+}
+
+// TestReadFlowsCountsARefusalOnce: one refusal read under two names, a
+// sandbox's and no one's, counts once in the denied totals, under the name
+// its first read gave; the sandbox still gets its event.
+func TestReadFlowsCountsARefusalOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		run                   func(f *flowDaemon)
+		events                map[string][]uint16
+		rejects, unattributed uint64
+	}{
+		{"credited, then no one's once its holder's time is gone", func(f *flowDaemon) {
+			f.attach(allowSpec("a", flowIP))
+			f.clk.Add(time.Second)
+			f.refused(flowIP, 9001)
+			f.clk.Add(time.Second)
+			f.d.readFlows()
+			f.detachFreed("a", flowIP)
+			f.clk.Add(time.Second)
+			f.d.readFlows()
+		}, map[string][]uint16{"a": {9001}}, 1, 0},
+		{"no one's on a slow read, then credited on a fast one", func(f *flowDaemon) {
+			f.attach(allowSpec("a", flowIP))
+			f.clk.Add(time.Second)
+			f.refused(flowIP, 9001)
+			f.clk.Add(100 * time.Millisecond)
+			f.detach("a", flowIP)
+			f.clk.Add(time.Second)
+			f.be.DumpHook = func(after bool) {
+				if after {
+					f.clk.Add(time.Second)
+				}
+			}
+			f.d.readFlows()
+			f.be.DumpHook = nil
+			f.clk.Add(time.Second)
+			f.d.readFlows()
+		}, map[string][]uint16{"a": {9001}}, 0, 1},
+		{"a repeat by the same sandbox, then no one's", func(f *flowDaemon) {
+			f.attach(allowSpec("a", flowIP))
+			f.clk.Add(time.Second)
+			f.refused(flowIP, 9001)
+			f.clk.Add(time.Second)
+			f.d.readFlows()
+			f.refused(flowIP, 9001) // deduped: a was told about this destination
+			f.clk.Add(time.Second)
+			f.d.readFlows()
+			f.detachFreed("a", flowIP)
+			f.clk.Add(time.Second)
+			f.d.readFlows()
+		}, map[string][]uint16{"a": {9001}}, 1, 0},
+		{"the next holder's own refusal still counts", func(f *flowDaemon) {
+			f.attach(allowSpec("a", flowIP))
+			f.clk.Add(time.Second)
+			f.refused(flowIP, 9001)
+			f.clk.Add(time.Second)
+			f.d.readFlows()
+			f.detach("a", flowIP)
+			f.attach(allowSpec("b", flowIP))
+			f.clk.Add(time.Second)
+			f.refused(flowIP, 9001)
+			f.clk.Add(time.Second)
+			f.d.readFlows()
+		}, map[string][]uint16{"a": {9001}, "b": {9001}}, 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFlowDaemon(t)
+			tc.run(f)
+			if got := f.rejects(); fmt.Sprint(got) != fmt.Sprint(tc.events) {
+				t.Fatalf("firewall_reject events = %v, want %v", got, tc.events)
+			}
+			counts := f.d.DeniedCounts()
+			if counts["firewall_reject"] != tc.rejects || counts[reasonUnattributed] != tc.unattributed {
+				t.Fatalf("counted firewall_reject %d, %s %d; want %d, %d",
+					counts["firewall_reject"], reasonUnattributed, counts[reasonUnattributed], tc.rejects, tc.unattributed)
 			}
 		})
 	}

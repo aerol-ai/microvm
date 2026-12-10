@@ -25,6 +25,14 @@ type MemBackend struct {
 	// Clock is the time dynamic flow-set elements age by (time.Now when
 	// nil).
 	Clock func() time.Time
+	// DumpHook, when set, runs inside List just before (false) and just
+	// after (true) the time left is read: a test that moves its clock
+	// there makes the dump take time on either side of that instant.
+	DumpHook func(after bool)
+	// BeforeApply, when set, runs at the start of every Apply, before the
+	// backend's lock: a test can hold one kernel write there while other
+	// calls run.
+	BeforeApply func(ops []Op)
 	// lastPacket is, by set, when each element Refresh added last saw a
 	// packet.
 	lastPacket map[string]map[Elem]time.Time
@@ -119,6 +127,9 @@ func (m *MemBackend) DropLayout() {
 func key(e Elem) Elem { e.Timeout = 0; return e }
 
 func (m *MemBackend) Apply(ops []Op) error {
+	if m.BeforeApply != nil {
+		m.BeforeApply(ops)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.failLocked(); err != nil {
@@ -164,6 +175,9 @@ func (m *MemBackend) List(name string) ([]Elem, error) {
 		return nil, ErrLayoutMissing
 	}
 	out := make([]Elem, 0, len(m.sets[name]))
+	if m.DumpHook != nil {
+		m.DumpHook(false)
+	}
 	now := m.nowLocked()
 	for e := range m.sets[name] {
 		if at, ok := m.lastPacket[name][e]; ok {
@@ -176,6 +190,9 @@ func (m *MemBackend) List(name string) ([]Elem, error) {
 			e.Timeout = left
 		}
 		out = append(out, e)
+	}
+	if m.DumpHook != nil {
+		m.DumpHook(true)
 	}
 	return out, nil
 }

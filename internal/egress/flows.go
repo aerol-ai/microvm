@@ -21,8 +21,9 @@ const flowClockSlack = 50 * time.Millisecond
 type Flow struct {
 	// SandboxID is that sandbox, or "" when no one's time at the address
 	// surely holds the last packet: the address changed hands close to it,
-	// or the gateway restarted since, or sandboxd has not confirmed the
-	// holder yet. Such an element is credited to no sandbox.
+	// or without a Detach that vouched the old holder still had it, or the
+	// gateway restarted since, or sandboxd has not confirmed the holder
+	// yet. Such an element is credited to no sandbox.
 	SandboxID string
 	// Mode is the sandbox's class then.
 	Mode Mode
@@ -31,8 +32,11 @@ type Flow struct {
 	Src, Dst netip.Addr
 	Port     uint16
 	// At estimates when the last packet passed (zero when the kernel
-	// reported no time left).
+	// reported no usable time left).
 	At time.Time
+	// Earliest and Latest bound when the last packet passed, the slack
+	// included: two reads of one packet always give overlapping bounds.
+	Earliest, Latest time.Time
 }
 
 // tenure is one sandbox's time at a source address, kept for a while after
@@ -51,14 +55,15 @@ type tenure struct {
 // be credited with an earlier holder's flows (a firewall_reject naming
 // another tenant's destination, a learn-mode recording of its traffic).
 //
-// The element's time left places its last packet in a window: the List
-// happened between before and after, and the kernel's count can be off
-// by a jiffy. An element is credited only when that whole window is inside
-// one holder's time at the address: the current holder's since it was
-// attached (or confirmed by sandboxd after a restart), or a past one's
-// that left cleanly (Detach, a move to another address). Anything else
-// returns with no SandboxID. The kernel is never written, so a read that
-// fails changes nothing and the next one decides the same way.
+// The element's time left places its last packet in a window: the kernel
+// read the time left at some instant between before and after, and its
+// count can be off by a jiffy. An element is credited only when that whole
+// window is inside one holder's time at the address: the current holder's
+// since it was attached (or confirmed by sandboxd after a restart), or a
+// past one's that left while it still had the address (a Detach with
+// AddressHeld). Anything else returns with no SandboxID. The kernel is
+// never written, so a read that fails changes nothing and the next one
+// decides the same way.
 func (g *Gateway) ReadFlows(set string) ([]Flow, error) {
 	before := g.now()
 	elems, err := g.be.List(set)
@@ -72,8 +77,11 @@ func (g *Gateway) ReadFlows(set string) ([]Flow, error) {
 		f := Flow{Src: e.Src, Dst: e.Dst, Port: e.Port}
 		if left := e.Timeout; left > 0 && left <= FlowSetTTL {
 			age := FlowSetTTL - left
+			// The kernel read the time left between before and after, so
+			// the packet passed between before-age and after-age.
 			f.At = before.Add(-age)
-			lo, hi := f.At.Add(-flowClockSlack), after.Add(flowClockSlack-age)
+			f.Earliest, f.Latest = f.At.Add(-flowClockSlack), after.Add(flowClockSlack-age)
+			lo, hi := f.Earliest, f.Latest
 			if t, ok := cur[e.Src]; ok && !lo.Before(t.since) {
 				f.SandboxID, f.Mode, f.Current = t.id, t.mode, true
 			} else if i := slices.IndexFunc(past[e.Src], func(t tenure) bool {

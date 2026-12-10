@@ -19,7 +19,9 @@ import (
 type API interface {
 	Attach(ctx context.Context, spec Spec) error
 	Update(ctx context.Context, spec Spec) error
-	Detach(ctx context.Context, id string, ip netip.Addr) error
+	// Detach removes a sandbox from ip. held is AddressHeld only when the
+	// sandbox still has ip as the call is made (Gateway.Detach).
+	Detach(ctx context.Context, id string, ip netip.Addr, held bool) error
 	SetBlocked(ctx context.Context, id string, reason BlockReason, on bool) error
 	// SyncToken names the gateway process and its newest block write.
 	// sandboxd reads it before the snapshot a full Sync is built from.
@@ -68,7 +70,7 @@ func (Noop) Attach(context.Context, Spec) error {
 func (Noop) Update(context.Context, Spec) error {
 	return fmt.Errorf("%w: gateway disabled", ErrUnavailable)
 }
-func (Noop) Detach(context.Context, string, netip.Addr) error {
+func (Noop) Detach(context.Context, string, netip.Addr, bool) error {
 	return nil
 }
 func (Noop) SetBlocked(context.Context, string, BlockReason, bool) error { return nil }
@@ -265,8 +267,8 @@ func (c *Client) Attach(ctx context.Context, spec Spec) error {
 func (c *Client) Update(ctx context.Context, spec Spec) error {
 	return c.call(ctx, opUpdate, spec, nil)
 }
-func (c *Client) Detach(ctx context.Context, id string, ip netip.Addr) error {
-	return c.call(ctx, opDetach, detachPayload{ID: id, IP: ip}, nil)
+func (c *Client) Detach(ctx context.Context, id string, ip netip.Addr, held bool) error {
+	return c.call(ctx, opDetach, detachPayload{ID: id, IP: ip, AddressHeld: held}, nil)
 }
 func (c *Client) SetBlocked(ctx context.Context, id string, reason BlockReason, on bool) error {
 	return c.call(ctx, opSetBlocked, setBlockedPayload{ID: id, Reason: reason, On: on}, nil)

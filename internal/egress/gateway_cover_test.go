@@ -122,7 +122,7 @@ func TestGatewayCoverPurgeFailureKeepsOwner(t *testing.T) {
 	if err := g.Attach(allowSpec("new", ipA, "pypi.org")); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("attach over a failed purge = %v", err)
 	}
-	if err := g.Detach("old", ipA); !errors.Is(err, ErrUnavailable) {
+	if err := g.Detach("old", ipA, AddressHeld); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("detach with a failed write = %v", err)
 	}
 	if s, ok := g.Source(ipA); !ok || s.Spec.ID != "old" {
@@ -156,7 +156,7 @@ func TestGatewayCoverAttachLiftCleanupBlockFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	ct.err = errors.New("conntrack busy")
-	if err := g.Detach("old", ipA); err != nil {
+	if err := g.Detach("old", ipA, AddressHeld); err != nil {
 		t.Fatal(err)
 	}
 	ct.err = nil
@@ -213,7 +213,7 @@ func TestGatewayCoverRetryDirtyUnownedSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	ct.err = errors.New("conntrack busy")
-	if err := g.Detach("sb", ipA); err != nil {
+	if err := g.Detach("sb", ipA, AddressHeld); err != nil {
 		t.Fatal(err)
 	}
 	ct.err = nil
@@ -348,7 +348,7 @@ func TestGatewayCoverRetainBlocksDropsDetachedRecord(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := g.Detach("gone", ipA); err != nil {
+	if err := g.Detach("gone", ipA, AddressHeld); err != nil {
 		t.Fatal(err)
 	}
 	g.RetainBlocks(nil)
@@ -400,7 +400,7 @@ func TestGatewayCoverLearnedFlushListFails(t *testing.T) {
 	}
 	be.failApply = gatewayCoverLearnedDelete
 	be.failList = func(set string) bool { return set == SetAllowLearned }
-	if err := g.Detach("sb", ipA); err != nil {
+	if err := g.Detach("sb", ipA, AddressHeld); err != nil {
 		t.Fatal(err)
 	}
 	if !g.cleanupPending(ipA) || !be.Has(SetAllowLearned, learned) {
