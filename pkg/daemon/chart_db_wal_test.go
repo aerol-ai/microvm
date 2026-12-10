@@ -54,8 +54,10 @@ func TestChartDBWALSizeLimit(t *testing.T) {
 		{name: "a fraction", flags: []string{"--set", set + "=1.5"}, err: `got "1.5"`},
 		{name: "a fraction from a values file", flags: []string{"-f", fraction}, err: `got "2.5"`},
 		{name: "a unit", flags: []string{"--set-string", set + "=4MB"}, err: `got "4MB"`},
-		// sandboxd reads an int64: 18 digits always fit, 20 never do.
+		// sandboxd reads an int64: 18 digits always fit, 20 never do, and 19
+		// fit only up to its maximum (about 9.2e18), so the chart stops at 18.
 		{name: "18 digits", flags: []string{"--set-string", set + "=999999999999999999"}, want: "999999999999999999"},
+		{name: "19 digits, past an int64", flags: []string{"--set-string", set + "=9999999999999999999"}, err: `at most 18 digits, got "9999999999999999999"`},
 		{name: "past an int64", flags: []string{"--set-string", set + "=99999999999999999999"}, err: `at most 18 digits, got "99999999999999999999"`},
 		{name: "past an int64 from a values file", flags: []string{"-f", huge}, err: `at most 18 digits, got "1e+20"`},
 		{name: "worker.extraEnv alone, as before the value", flags: []string{"--set-string", "worker.extraEnv." + dbWALEnv + "=0"}, want: "0"},

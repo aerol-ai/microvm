@@ -409,7 +409,8 @@ worker:
   # that added about 8 ms to each warm create for the next 20 or so
   # creates. The cost of 0 falls on two writes about every 20 creates: the
   # one that cuts the log, and the next copy into the database, which must
-  # also save where the log's new disk blocks are. In a test on XFS those
+  # also save where the log's new disk blocks are. In a test on XFS, on a
+  # Linux VM on a laptop (its times are not a real disk's), those
   # took about 1.7 ms and 1.1 ms longer on average, the first 4.4 ms longer
   # at the 95th percentile; over every create, under 0.1 ms. It reaches
   # every worker pool (they share one pod template) and does no harm on
