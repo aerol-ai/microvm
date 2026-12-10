@@ -2322,8 +2322,8 @@ func (w *spikyWitness) LastWitnessedHead(ctx context.Context, node string) (stri
 
 // The reviewer's healthy witness, 100 ms a call, after one slow ship, with
 // the real waits. A regular ship has 10 s for its read and 10 s for its
-// write, a pin 2.5 s in all, so a regular ship's hold says nothing about a
-// pin's. 8 moves after a regular ship that held the lock 1.75 s, 5.26 s or
+// write, a pin 2.5 s in all, so a slow regular ship must not raise the
+// estimate pins give up by. 8 moves after a regular ship that held the lock 1.75 s, 5.26 s or
 // 10.2 s used to leave 2, 6 or 7 of 8 gVisor pins unpinned (KVM: 0, 2, 5).
 // And a pin that used its whole budget on a witness that then failed says
 // nothing once a ship works again. Now all 8 pin, for both kinds of move.
@@ -2407,6 +2407,93 @@ func TestHandoffPinsOnAHealthyWitnessAfterASlowShip(t *testing.T) {
 	}
 }
 
+// The reviewer's round-5 probe, with the real waits: a witness slow enough
+// that pins hold the lock about 2 s, inside their budget, so the latch never
+// trips and never clears their average. Then it is fast again and a regular
+// ship lands. The average used to stay at the slow pins' (2.16 s in the
+// probe): 2 of 8 gVisor moves and 46 of 64 KVM moves gave up at once on a
+// healthy witness. Now that ship lowers it. A second burst right after the
+// first pins too, so a pin's hold must not count its wait behind the
+// burst: the last of 64 would count seconds of queue as its hold.
+func TestHandoffPinsAfterASlowWitnessRecovers(t *testing.T) {
+	const slowCall, fastCall = 620 * time.Millisecond, 20 * time.Millisecond
+	for _, kind := range []struct {
+		name string
+		sb   *models.Sandbox
+		n    int
+	}{
+		{"8 gvisor moves", &models.Sandbox{ID: "sb-g", Runtime: models.RuntimeGvisor}, 8},
+		{"64 kvm moves", &models.Sandbox{ID: "sb-k", Runtime: models.RuntimeFirecracker}, 64},
+	} {
+		t.Run(kind.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			svc := &Service{}
+			svc.cfg.GvisorCheckpointMoves = true
+			withAuditLog(t, svc, false, nil)
+			w := &slowWitness{per: slowCall}
+			svc.SetWitness(w)
+			svc.witnessBootPending.Store(false)
+			wait := svc.moveAuditPinLockWaitFor(kind.sb)
+			note := &controlplane.AuditHandoffNote{Target: "worker-b", Records: 1, Sandbox: "sha256:x", RetentionDays: 30}
+			// Slow but answering: two pins of three calls each, about 2 s,
+			// inside the 2.5 s budget.
+			for i := range 2 {
+				pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("slow-%d", i), "sb", "inc", auditlog.KindAuditHandoff), note, wait)
+				if err != nil || !pin.pinned {
+					t.Fatalf("slow pin %d: pinned %v ship=%v err=%v", i, pin.pinned, pin.shipErr, err)
+				}
+			}
+			slow := time.Duration(svc.moveAuditPinHold.Load())
+			if svc.witnessShipFailing.Load() || !moveAuditPinQueueTooLong(int64(kind.n-1), slow, wait) {
+				t.Fatalf("after the slow pins: latch %v, estimate %s; %d moves would not give up on it, so this test shows nothing",
+					svc.witnessShipFailing.Load(), slow, kind.n)
+			}
+			// Fast again. A ship that only reads (the witness has its head,
+			// written today) writes nothing, so it leaves the estimate.
+			w.per = fastCall
+			if err := svc.shipSecretAuditHead(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := time.Duration(svc.moveAuditPinHold.Load()); got != slow {
+				t.Fatalf("a ship that wrote nothing moved the estimate from %s to %s", slow, got)
+			}
+			// A new record, so the regular ship writes a head.
+			emitAudit(t, svc, auditRec("rec", "sb", "inc", KindGuestAttestation))
+			if err := svc.shipSecretAuditHead(ctx); err != nil || svc.witnessShipFailing.Load() {
+				t.Fatalf("the regular ship that works: %v (latch %v)", err, svc.witnessShipFailing.Load())
+			}
+			for burst := 1; burst <= 2; burst++ {
+				before := time.Duration(svc.moveAuditPinHold.Load())
+				var pinned, quick atomic.Int32
+				var wg sync.WaitGroup
+				start := time.Now()
+				for i := range kind.n {
+					wg.Add(1)
+					go func(i int) {
+						defer wg.Done()
+						pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("b%d-%d", burst, i), "sb", "inc", auditlog.KindAuditHandoff), note, wait)
+						switch {
+						case err == nil && pin.pinned:
+							pinned.Add(1)
+						case errors.Is(pin.shipErr, errMoveAuditPinQueued):
+							quick.Add(1)
+						}
+					}(i)
+				}
+				wg.Wait()
+				t.Logf("burst %d: %d of %d pinned in %s; estimate %s before, %s after (slow pins: %s)", burst, pinned.Load(), kind.n,
+					time.Since(start).Round(10*time.Millisecond), before.Round(time.Millisecond),
+					time.Duration(svc.moveAuditPinHold.Load()).Round(time.Millisecond), slow.Round(time.Millisecond))
+				if pinned.Load() != int32(kind.n) || svc.witnessShipFailing.Load() {
+					t.Fatalf("burst %d on a healthy witness: %d of %d pinned, %d gave up at once (estimate before it %s); latch %v",
+						burst, pinned.Load(), kind.n, quick.Load(), before, svc.witnessShipFailing.Load())
+				}
+			}
+		})
+	}
+}
+
 // The real waits, not a test's. A gVisor checkpoint move has 60 s in all
 // (checkpointMoveBudget, internal/cluster/snapshot_move.go), its save and
 // pull included, so its pin may take a quarter of that. 64 KVM or disk
@@ -2482,6 +2569,22 @@ func TestMoveAuditPinHoldEstimate(t *testing.T) {
 	}
 	t.Logf("jittery healthy holds: the estimate peaked at %s; 63 ahead × that = %s against a give-up line of %s",
 		top.Round(time.Millisecond), (63 * top).Round(100*time.Millisecond), moveAuditPinLockWait+moveAuditPinLockWait/4)
+	// A regular ship that wrote and landed: two witness calls to a pin's
+	// three, so it lowers the estimate to 3/2 of its time, at once. It never
+	// raises it (its calls have 10 s each), and nothing known stays so.
+	for _, tc := range []struct {
+		name            string
+		est, ship, want time.Duration
+	}{
+		{"slow pins, then a fast ship", ms(2160), ms(200), ms(300)},
+		{"a slow ship", ms(300), 4 * time.Second, ms(300)},
+		{"a ship as slow as the pins", ms(300), ms(200), ms(300)},
+		{"nothing known yet", 0, ms(200), 0},
+	} {
+		if got := lowerPinHold(tc.est, tc.ship); got != tc.want {
+			t.Errorf("%s: estimate %s after a %s ship: %s, want %s", tc.name, tc.est, tc.ship, got, tc.want)
+		}
+	}
 }
 
 // stuckReadWitness never answers a read, and refuses every write at once.
@@ -2497,34 +2600,48 @@ func (w *stuckReadWitness) WitnessHeads(_ context.Context, heads []controlplane.
 	return controlplane.WitnessReceipt{ReceiptID: "v1", RecordedAt: time.Now().UTC()}, nil
 }
 
-// A regular ship whose read times out trips the latch and counts one
-// witness failure. When its write then fails too, that is the same ship
-// failing, not a second failure.
-func TestAHungRegularShipCountsOneWitnessFailure(t *testing.T) {
+// aerolvm_secret_audit_witness_failures_total counts failed sends, as the
+// docs and the runbook say. A regular ship whose read times out trips the
+// latch at once and logs it, so waiting pins skip; but a read is not a send.
+// When its write then lands, nothing counts and the latch clears; when the
+// write fails too, that counts once.
+func TestWitnessFailuresCountFailedSendsOnly(t *testing.T) {
 	old := secretAuditWitnessReadTimeout
 	secretAuditWitnessReadTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { secretAuditWitnessReadTimeout = old })
 	for _, tc := range []struct {
-		name    string
-		writes  error
-		failing bool
+		name     string
+		writes   error
+		failures int64
 	}{
-		{"the write fails too", errors.New("witness refuses the write"), true},
-		{"the write lands", nil, false},
+		{"the write fails too", errors.New("witness refuses the write"), 1},
+		{"the write lands", nil, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := &Service{}
 			withAuditLog(t, svc, false, nil)
+			var logs bytes.Buffer
+			svc.logger = slog.New(slog.NewTextHandler(&logs, nil))
 			svc.SetWitness(&stuckReadWitness{writes: tc.writes})
 			svc.witnessBootPending.Store(false)
 			emitAudit(t, svc, auditRec("rec", "sb", "inc", KindGuestAttestation))
+			tripped := svc.witnessTrippedChan()
 			before := secretAuditWitnessFailures.Value()
 			err := svc.shipSecretAuditHead(context.Background())
-			if (err != nil) != tc.failing || svc.witnessShipFailing.Load() != tc.failing {
+			failing := tc.writes != nil
+			if (err != nil) != failing || svc.witnessShipFailing.Load() != failing {
 				t.Fatalf("ship err=%v latch %v", err, svc.witnessShipFailing.Load())
 			}
-			if n := secretAuditWitnessFailures.Value() - before; n != 1 {
-				t.Fatalf("one ship counted %d witness failures, want 1", n)
+			select {
+			case <-tripped:
+			default:
+				t.Fatal("the read timed out, but the latch did not trip for the pins waiting")
+			}
+			if !strings.Contains(logs.String(), "did not answer a read") {
+				t.Fatalf("no log line for the read that timed out:\n%s", logs.String())
+			}
+			if n := secretAuditWitnessFailures.Value() - before; n != tc.failures {
+				t.Fatalf("counted %d witness failures, want %d (failed sends only)", n, tc.failures)
 			}
 		})
 	}

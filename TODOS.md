@@ -1457,6 +1457,54 @@ the skip.
 
 ---
 
+## Handoff records queued together still fsync one at a time (audit, moves)
+
+- **What:** each move writes its handoff record with `EmitDurableBatch`
+  (`internal/service/secret_audit.go`). The sink's one writer goroutine
+  takes those requests one at a time and fsyncs each
+  (`appendBatchAsGiven`). A burst of moves that skip or give up on their
+  pin writes N records back to back, N fsyncs. A loaded CI runner
+  stretched eight of them past a second (the #1745 flake in
+  `TestHandoffPinUnderAHangingWitness`), and one alone took up to 0.43 s
+  under fsync load.
+- **Why it waits:** it is a speed-up, and pinned records gain nothing
+  from it: a pin writes while it holds the ship lock, so only one pinned
+  record is ever in flight.
+- **Fix ideas:** group commit in the writer: take every batch request
+  queued at that moment, append them in the order they came, fsync once,
+  then answer each with its own linked records or error. Each batch must
+  stay unbroken (a verifier checks an import frame record by record), and
+  a failed fsync fails every request in the group.
+- **Found:** review of #1745 (round 5).
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
+## A move cannot give up on a stalled audit disk (audit, moves)
+
+- **What:** `EmitDurableBatch` takes no context and waits for the
+  writer's fsync for as long as it takes. A move's handoff write
+  (`appendPinnedSecretAuditRecord` in
+  `internal/service/secret_audit_witness.go`) therefore waits as long as
+  the disk does. A pin's write runs while it holds the ship lock (its
+  2.5 s budget starts after it), so a stalled disk also holds every pin
+  queued behind it until their lock waits end, and can use up a gVisor
+  move's 60 s.
+- **Why it waits:** it needs a design. A write already handed to the
+  writer cannot be taken back, so a caller that stops waiting does not
+  know whether its record landed, and the move must not go on as if it
+  had not.
+- **Fix ideas:** `EmitDurableBatch(ctx, events)`: when ctx ends first,
+  return an error that says the write may still land. The move then
+  fails as it does on a write error, and whatever reads its records next
+  must allow for a handoff that landed after the move gave up. The pin
+  keeps holding the ship lock across its write (that is what keeps heads
+  in chain order), so it passes a ctx that ends with its lock wait.
+- **Found:** review of #1745 (round 5).
+- **Effort:** human M / CC M. **Priority:** P3.
+
+---
+
 ## Peer-call errors keep the peer's URL; strip it in one place (API, cluster)
 
 - **What:** net/http's `*url.Error` puts the request's URL, a peer's

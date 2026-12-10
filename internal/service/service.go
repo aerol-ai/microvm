@@ -260,10 +260,25 @@ type Service struct {
 	witnessLatchMu sync.Mutex
 	witnessTripped chan struct{}
 	// moveAuditPinsWaiting counts the handoff pins waiting for the ship lock
-	// or holding it, and moveAuditPinHold is the running average of how long
-	// a pin holds it (ns; only pins feed it, under the ship lock): a pin
-	// gives up at once when the ones ahead would take well past its wait
-	// (moveAuditPinQueueTooLong).
+	// or holding it. moveAuditPinHold (ns) estimates how long the next pin
+	// will hold that lock on the witness as it is now: a pin gives up at
+	// once when the ones ahead would take well past its wait
+	// (moveAuditPinQueueTooLong). The freshest evidence wins. Every path
+	// that writes it holds the ship lock, so the writes never race:
+	//   - a pin letting go of the lock folds in its own hold, cut at the pin
+	//     budget (releasePinLock, smoothPinHold);
+	//   - a regular ship that writes to the witness and lands only lowers
+	//     it, to 3/2 of the time its ship took: it made two witness calls,
+	//     a pin makes three (lowerPinHold). It never raises it: its calls
+	//     have 10 s each, a pin 2.5 s in all, so a slow one says nothing
+	//     about a pin;
+	//   - a latch trip leaves it alone: pins skip the witness until the
+	//     latch clears, so nothing reads it;
+	//   - a latch clear sets it to 0 (markWitnessShip): the holds were
+	//     taken on a witness that then failed;
+	//   - a restart starts it at 0: it lives only in memory.
+	// 0 means nothing known: no pin gives up at once on it, and a regular
+	// ship leaves it at 0.
 	moveAuditPinsWaiting atomic.Int64
 	moveAuditPinHold     atomic.Int64
 	// carriedFrom remembers what AuditCarriedFrom read, per sandbox
