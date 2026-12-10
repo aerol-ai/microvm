@@ -794,15 +794,26 @@ access_denied alert that names no address, so a TLS server that answers
 the probe's ClientHello with that same alert and closes also counts as
 closed; few servers do. A refusal at once counts as closed only when the
 probe sandbox's own audit log (read in full, every page) holds the egress
-gateway's firewall_reject record of it for that address and port, from
-the probe sandbox's own guest_attestation record (the same worker's
-clock, so a record of the address's last holder cannot fall in) to the
-read; a record names no protocol, so it counts only for a TCP try at an
-address and port tried once; this needs egress attribution (SB_EGRESS_ATTRIBUTION_ENABLED,
-on by default) and trusts the worker's record, as the worker is the wall
-already. A refusal at once with no such record, a guest that gives no
-document, or a guest of another release than the CLI's is "not proven"
-(a skip). A pass proves that the wall held for that guest at
+gateway's firewall_reject record of it for that address and port, in the
+probe's window: from 3 seconds after the probe sandbox's newest verified
+guest_attestation record (one gateway read of 2 seconds and a margin, on
+the same worker's clock) to the read. If the log lost records at or
+after that attestation record, no record counts. A record names no
+protocol, so it counts only for a TCP try at an address and port tried
+once. This needs egress attribution (SB_EGRESS_ATTRIBUTION_ENABLED, on by
+default) and trusts the worker's record, as the worker is the wall
+already. A known gap, until a fix to the gateway lands: the gateway
+files a refusal under the sandbox that holds the source address when it
+reads its list of refusals, not when the refusal happened, and it
+forgets what it has filed when it restarts. So a refusal that the
+address's last holder met can be filed under the probe sandbox, inside
+the window, when the address changed hands just before a read, or when
+the gateway restarted while the probe ran. The window's late start keeps
+out the first case when the gateway reads on time and sandboxd writes
+the record at once; nothing here keeps out the second. A refusal at once
+with no such record, a guest that gives no document, or a guest of
+another release than the CLI's is "not proven" (a skip). A pass proves
+that the wall held for that guest at
 that time, seen from inside; the worker enforces the wall, so it does
 not prove the worker honest. On a pool without the customer's KMS key no
 server checks the guest's agent, and the detail says so, unless the CLI

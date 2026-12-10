@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -28,7 +29,7 @@ import (
 // egress attribution is on (SB_EGRESS_ATTRIBUTION_ENABLED, on by default).
 // So verify reads the probe sandbox's own egress records, and counts a
 // refusal at once as blocked only when a record names that address and
-// port in the probe's window.
+// port in the probe's window (k8sSealedRecordsOf).
 //
 // That trusts the worker's record. The worker is the wall already (see the
 // top of k8s_sealedprobe.go): a worker that lies can keep the wall up for
@@ -36,7 +37,9 @@ import (
 // need. A refusal with no record stays "not proven". The gateway meters
 // its reject records per source, and records a source, address and port
 // once in five minutes, so a probe whose address an earlier sandbox used
-// may find no record of a refusal that happened.
+// may find no record of a refusal that happened. The other way round, a
+// record may be the address's last holder's: k8sSealedRecordsOf says when,
+// and how far the window keeps that out.
 const (
 	// The record, as sandboxd writes it (internal/service
 	// emitEgressDecision): kind egress, result failure, reason
@@ -46,20 +49,33 @@ const (
 	k8sRejectKind   = "egress"
 	k8sRejectResult = "failure"
 	k8sRejectReason = "firewall_reject"
+	// k8sAttestKind is the audit kind of the guest's attestation records,
+	// and k8sAttestResult and k8sAttestReason a verified one's.
+	k8sAttestKind   = "guest_attestation"
+	k8sAttestResult = "success"
+	k8sAttestReason = "verified"
 	// k8sEgressAttributionEnv is the workers' setting that writes the
 	// records (internal/config EgressAttributionEnabled).
 	k8sEgressAttributionEnv = "SB_EGRESS_ATTRIBUTION_ENABLED"
 	// The read's bounds: a probe sandbox makes a few hundred records at
-	// most, so this many pages is a read that did not end.
+	// most, so this many pages is a read that did not end. Gap markers are
+	// on every sandbox's pages (see k8sSealedRejects.Lost), so a node with
+	// many has more pages, not a cut-short read.
 	k8sRejectPageSize = 1000
 	k8sRejectMaxPages = 100
+	// k8sRejectReadInterval is how often the egress gateway reads its
+	// reject set (gatewayd FlowReadInterval, fixed), and
+	// k8sRejectWindowMargin the slack on one read: a tick that runs late,
+	// and sandboxd's write of the record it sends.
+	k8sRejectReadInterval = 2 * time.Second
+	k8sRejectWindowMargin = time.Second
 )
 
 // k8sSealedRejectWait is how long verify waits after the run before it
-// reads the records: the gateway reads its reject set every 2 s (gatewayd
-// FlowReadInterval, fixed), and sandboxd writes the record after it. Two
-// reads and a second more. Tests shorten it.
-var k8sSealedRejectWait = 5 * time.Second
+// reads the records: the gateway reads its reject set every
+// k8sRejectReadInterval, and sandboxd writes the record after it. Two
+// reads and the margin. Tests shorten it.
+var k8sSealedRejectWait = 2*k8sRejectReadInterval + k8sRejectWindowMargin
 
 // k8sSealedRejects is what the probe sandbox's egress audit says of the
 // gateway's refusals.
@@ -68,11 +84,24 @@ type k8sSealedRejects struct {
 	Read bool
 	// At holds the times of each refusal's records, by address:port.
 	At map[string][]time.Time
+	// Lost holds the records that say the log lost records: gap markers,
+	// and the markers of records the sandbox's budget refused. Gap markers
+	// are filed under no sandbox, so every sandbox's pages show every one
+	// of them on the node, however old; only those at or after the probe
+	// sandbox's attestation record count (k8sSealedRecordsOf).
+	Lost []k8sAuditLoss
 	// Why, when not "", is why no record counts: attribution is off, or
 	// the read was cut short (a page that failed, a node that did not
-	// answer, records the log lost, a read that did not end). A cut-short
-	// read proves nothing: a record could be in what was not read.
+	// answer, a read that did not end). A cut-short read proves nothing: a
+	// record could be in what was not read.
 	Why string
+}
+
+// k8sAuditLoss is one record of records the log lost: its time, and how
+// many.
+type k8sAuditLoss struct {
+	At      time.Time
+	Dropped int64
 }
 
 // recorded is the set of address:port with a record in [from, to].
@@ -89,27 +118,44 @@ func (r k8sSealedRejects) recorded(from, to time.Time) map[string]bool {
 	return out
 }
 
-// k8sSealedAttribution is the sealed pools' egress attribution, read from
-// their workers' settings: "off" when a worker sets it false, "" when one
-// hides it (valueFrom, envFrom), and "on" otherwise (it is on by default).
-func k8sSealedAttribution(pods []k8sPod, sealed []string) string {
+// lostSince is how many records the log lost at or after since. A marker
+// is written after the records it stands for, on the clock of the node
+// that lost them, and the probe sandbox's records are its own worker's:
+// so a marker from before the worker's attestation record stands for none
+// in the probe's window, and one at or after it may.
+func (r k8sSealedRejects) lostSince(since time.Time) int64 {
+	var n int64
+	for _, l := range r.Lost {
+		if !l.At.Before(since) {
+			n += l.Dropped
+		}
+	}
+	return n
+}
+
+// k8sSealedAttribution is the egress attribution of the pools the probe
+// may land on, read from their workers' settings: "off" when a worker of a
+// sealed pool sets it false; "" (unknown) when a worker of a sealed pool
+// hides it (valueFrom, envFrom), or when a worker of a pool whose settings
+// do not show whether it is sealed (k8sSealedPoolsFor's unknown) does not
+// show it on; and "on" otherwise (it is on by default). Such a pool that
+// sets it false is unknown, not off: the probe may land on another pool.
+func k8sSealedAttribution(pods []k8sPod, sealed, unknown []string) string {
 	state := "on"
 	for _, p := range pods {
-		pool := p.Metadata.Labels["aerolvm.io/pool"]
-		if pool == "" {
-			pool = "(single mode)"
-		}
-		if p.Metadata.Labels[k8sComponent] != "worker" || !slices.Contains(sealed, pool) {
+		pool := cmp.Or(p.Metadata.Labels["aerolvm.io/pool"], "(single mode)")
+		isSealed, maybe := slices.Contains(sealed, pool), slices.Contains(unknown, pool)
+		if p.Metadata.Labels[k8sComponent] != "worker" || (!isSealed && !maybe) {
 			continue
 		}
 		v, known := p.k8sAgentSettingRead(k8sEgressAttributionEnv)
-		if !known {
-			state = ""
-			continue
-		}
 		// As sandboxd reads it: a value that is not a bool is the default.
-		if on, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil && !on {
+		on, err := strconv.ParseBool(strings.TrimSpace(v))
+		switch off := known && err == nil && !on; {
+		case off && isSealed:
 			return "off"
+		case off || !known:
+			state = ""
 		}
 	}
 	return state
@@ -130,52 +176,63 @@ func k8sInstantRefusals(raw []byte) bool {
 	})
 }
 
-// k8sSealedReadRejects reads every page of the probe sandbox's own egress
-// audit: GET /v1/sandboxes/{id}/audit?kind=egress, which is the
-// sandbox's alone and the caller's. Anything that leaves the read short
-// sets Why, and then no record counts.
-func k8sSealedReadRejects(ctx context.Context, sb *microvm.Sandbox) k8sSealedRejects {
-	out := k8sSealedRejects{Read: true, At: map[string][]time.Time{}}
+// k8sSealedAuditPages reads every page of the probe sandbox's own audit
+// records of one kind (GET /v1/sandboxes/{id}/audit?kind=..., which is the
+// sandbox's alone and the caller's), oldest first, and hands each record
+// to each, a partial page's too. It returns why the read was cut short,
+// or "" when it was read whole: a page that failed, a node that did not
+// answer, a cursor that came back, or a read that did not end. what names
+// the audit in that reason.
+func k8sSealedAuditPages(ctx context.Context, sb *microvm.Sandbox, kind, what string, each func(sdktypes.AuditEvent)) string {
 	cursor := ""
 	seen := map[string]bool{}
 	for page := 0; ; page++ {
 		if page == k8sRejectMaxPages {
-			out.Why = fmt.Sprintf("the read of the probe sandbox's egress audit did not end in %d pages", k8sRejectMaxPages)
-			return out
+			return fmt.Sprintf("the read of %s did not end in %d pages", what, k8sRejectMaxPages)
 		}
 		actx, cancel := context.WithTimeout(ctx, k8sSealedAuditTimeout)
-		p, err := sb.Audit(actx, sdktypes.AuditOptions{Kind: k8sRejectKind, Limit: k8sRejectPageSize, Cursor: cursor})
+		p, err := sb.Audit(actx, sdktypes.AuditOptions{Kind: kind, Limit: k8sRejectPageSize, Cursor: cursor})
 		cancel()
 		if err != nil {
-			out.Why = "the probe sandbox's egress audit could not be read: " + err.Error()
-			return out
+			return what + " could not be read: " + err.Error()
+		}
+		// A partial page's records go to each too (the worker's name is best
+		// effort); the reason says the read is not whole.
+		for _, e := range p.Events {
+			each(e)
 		}
 		if p.Coverage.Partial {
-			out.Why = "the probe sandbox's egress audit is partial (nodes that did not answer: " + strings.Join(p.Coverage.Missing, ", ") + ")"
+			why := what + " is partial (nodes that did not answer: " + strings.Join(p.Coverage.Missing, ", ") + ")"
 			if len(p.Coverage.Removed) > 0 {
-				out.Why += fmt.Sprintf("; removed nodes %s", strings.Join(p.Coverage.Removed, ", "))
+				why += "; removed nodes " + strings.Join(p.Coverage.Removed, ", ")
 			}
-			return out
-		}
-		for _, e := range p.Events {
-			if e.Dropped > 0 {
-				out.Why = fmt.Sprintf("the probe sandbox's egress audit lost %d records", e.Dropped)
-				return out
-			}
-			if e.Kind == k8sRejectKind && e.Result == k8sRejectResult && e.Reason == k8sRejectReason {
-				out.At[e.Destination] = append(out.At[e.Destination], e.Time)
-			}
+			return why
 		}
 		if p.NextCursor == "" {
-			return out
+			return ""
 		}
 		if seen[p.NextCursor] {
-			out.Why = "the read of the probe sandbox's egress audit went round (a page cursor came back again)"
-			return out
+			return "the read of " + what + " went round (a page cursor came back again)"
 		}
 		seen[p.NextCursor] = true
 		cursor = p.NextCursor
 	}
+}
+
+// k8sSealedReadRejects reads every page of the probe sandbox's own egress
+// audit. Anything that leaves the read short sets Why, and then no record
+// counts.
+func k8sSealedReadRejects(ctx context.Context, sb *microvm.Sandbox) k8sSealedRejects {
+	out := k8sSealedRejects{Read: true, At: map[string][]time.Time{}}
+	out.Why = k8sSealedAuditPages(ctx, sb, k8sRejectKind, "the probe sandbox's egress audit", func(e sdktypes.AuditEvent) {
+		switch {
+		case e.Dropped > 0:
+			out.Lost = append(out.Lost, k8sAuditLoss{At: e.Time, Dropped: e.Dropped})
+		case e.Kind == k8sRejectKind && e.Result == k8sRejectResult && e.Reason == k8sRejectReason:
+			out.At[e.Destination] = append(out.At[e.Destination], e.Time)
+		}
+	})
+	return out
 }
 
 // k8sRejectKey is a try's address and port as a record names them.
@@ -183,32 +240,57 @@ func k8sRejectKey(t netprobe.Target) string { return net.JoinHostPort(t.Addr, st
 
 // k8sSealedRecords is what the grade knows of the gateway's records: each
 // address:port refused at once that has a record in the probe's window,
-// whether the records were read at all, and why none counts, if so. Its
-// zero value is records not read.
+// whether the records were read at all, why none counts, if so, and
+// whether the workers' settings hide egress attribution. Its zero value is
+// records not read.
 type k8sSealedRecords struct {
-	refused map[string]bool
-	read    bool
-	why     string
+	refused            map[string]bool
+	read               bool
+	why                string
+	attributionUnknown bool
 }
 
+// k8sNoAttestation is why no record counts when the probe sandbox's
+// verified guest_attestation record was not read.
+const k8sNoAttestation = "verify could not read the probe sandbox's newest verified guest_attestation record (there was none, or its audit could not be read whole), so the records' window has no start: a record of the address's last holder could fall in it"
+
 // k8sSealedRecordsOf is the run's records for the grade: those in the
-// probe's window. It starts at the probe sandbox's own guest_attestation
-// record, which the same worker wrote on the same clock as the gateway's
-// records, once the guest had booted. An earlier start could take in a
-// record of the address's last holder: the gateway credits a refusal to
-// whoever holds the source address when it reads its reject list
-// (gatewayd readFlows), and a detach does not clear that list. With no
-// such record, no gateway record counts. The window ends at the read, with
-// the clock skew a document gets (that bound is on this machine's clock).
-func k8sSealedRecordsOf(run k8sSealedRun) k8sSealedRecords {
-	recs := k8sSealedRecords{read: run.Rejects.Read, why: run.Rejects.Why}
-	if run.AttestedAt.IsZero() {
-		if recs.why == "" && recs.read {
-			recs.why = "the probe sandbox's guest_attestation record could not be read, so the records' window has no start: a record of the address's last holder could fall in it"
-		}
+// probe's window. attribution is the spec's (k8sSealedAttribution).
+//
+// The window starts at the probe sandbox's own newest verified
+// guest_attestation record, which the same worker wrote on the same clock
+// as the gateway's records, once the guest had booted, plus one gateway
+// read and a margin (k8sRejectReadInterval, k8sRejectWindowMargin). It
+// ends at the read, with the clock skew a document gets (that bound is on
+// this machine's clock). With no such record, or with records the log
+// lost at or after it, no gateway record counts.
+//
+// A known gap, until a fix to the gateway lands: the window does not keep
+// out every record of the address's last holder. The gateway files a
+// refusal under the sandbox that holds the source address when it reads
+// its reject set (gatewayd readFlows), not when the refusal happened; and
+// it forgets what it has filed when it restarts. So a refusal the last
+// holder met can be filed under the probe sandbox, inside the window: when
+// the address changed hands just before a read, or when the gateway
+// restarted while the probe ran. The start one read and a margin after the
+// attestation record keeps out the first case for an address that changed
+// hands before the guest booted, as long as the gateway reads on time and
+// sandboxd writes the record at once. Nothing here keeps out the second.
+func k8sSealedRecordsOf(run k8sSealedRun, attribution string) k8sSealedRecords {
+	recs := k8sSealedRecords{read: run.Rejects.Read, why: run.Rejects.Why, attributionUnknown: attribution == ""}
+	switch {
+	case recs.why != "" || !recs.read:
+		return recs
+	case run.AttestedAt.IsZero():
+		recs.why = k8sNoAttestation
 		return recs
 	}
-	recs.refused = run.Rejects.recorded(run.AttestedAt, run.Got.Add(k8sSealedRejectWait+nitroattest.MaxClockSkew))
+	if n := run.Rejects.lostSince(run.AttestedAt); n > 0 {
+		recs.why = fmt.Sprintf("the probe sandbox's egress audit lost %d records at or after its guest_attestation record", n)
+		return recs
+	}
+	from := run.AttestedAt.Add(k8sRejectReadInterval + k8sRejectWindowMargin)
+	recs.refused = run.Rejects.recorded(from, run.Got.Add(k8sSealedRejectWait+nitroattest.MaxClockSkew))
 	return recs
 }
 
@@ -218,8 +300,12 @@ func (r k8sSealedRecords) unrecorded() string {
 	switch {
 	case r.why != "":
 		return "; the egress gateway's records of its refusals do not count: " + r.why
-	case r.read:
-		return "; the probe sandbox's egress audit has no record of the egress gateway refusing them in the probe's window (the gateway records a source, address and port once in five minutes, and meters its records)"
+	case !r.read:
+		return ""
 	}
-	return ""
+	s := "; the probe sandbox's egress audit has no record of the egress gateway refusing them in the probe's window (the gateway records a source, address and port once in five minutes, and meters its records)"
+	if r.attributionUnknown {
+		s += "; the workers' settings do not show whether egress attribution (" + k8sEgressAttributionEnv + ") is on where the probe ran, and with it off the egress gateway's refusals leave no record"
+	}
+	return s
 }

@@ -57,12 +57,16 @@ import (
 // Then it grades the tries as the cross-worker probe does: a connection
 // made or a DNS reply fails; a group of targets passes only when every try
 // at it timed out, and only while the control target answered; a refusal
-// at once proves nothing. One thing the cross-worker probe never meets: a
-// guest behind the egress gateway, whose NAT answers DNS, and TCP to 80
-// and 443, for every address (k8sSealedCanaryAddr). Canaries show where it
-// does. There the probe takes one step past the connection (netprobe.Step):
-// the gateway's own refusal, byte for byte, counts as blocked; an answer
-// the gateway never makes itself fails; anything else proves nothing.
+// at once proves nothing by itself. One thing the cross-worker probe never
+// meets: a guest behind the egress gateway, whose NAT answers DNS, and TCP
+// to 80 and 443, for every address (k8sSealedCanaryAddr). Canaries show
+// where it does. There the probe takes one step past the connection
+// (netprobe.Step): the gateway's own refusal, byte for byte, counts as
+// blocked; an answer the gateway never makes itself fails; anything else
+// proves nothing. The gateway also refuses at once what its allow list
+// does not name. Such a refusal counts as blocked too, but only with the
+// gateway's own record of it in the probe sandbox's audit log
+// (k8s_sealedrejects.go, which also says the gap that record has).
 //
 // What it cannot prove: the worker is the wall. A worker that is not
 // honest can keep the wall up for this one guest. A pass says the wall
@@ -231,8 +235,9 @@ type k8sSealedSpec struct {
 	Create models.CreateSandboxRequest
 	Port   int
 	Run    netprobe.Request
-	// Attribution is the sealed pools' egress attribution: "on", "off", or
-	// "" when a worker hides it (k8sSealedAttribution).
+	// Attribution is the egress attribution of the pools the probe may land
+	// on: "on", "off", or "" when the workers' settings do not show it
+	// (k8sSealedAttribution).
 	Attribution string
 }
 
@@ -633,8 +638,9 @@ func k8sSealedProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyO
 		Create: k8sSealedCreate(image, command, o, k8sRandomHex(4)),
 		Port:   netprobe.DefaultPort,
 		Run:    netprobe.Request{Key: runKey, Nonce: nonce, Control: control},
-		// Whether the workers record the gateway's refusals (k8s_sealedrejects.go).
-		Attribution: k8sSealedAttribution(pods, sealed),
+		// Whether the workers record the gateway's refusals (k8s_sealedrejects.go),
+		// on every pool the probe may land on.
+		Attribution: k8sSealedAttribution(pods, sealed, unknown),
 	}
 	// The worker pulls the probe image itself, with this credential when
 	// the image is in a private registry (a confidential create takes
@@ -808,7 +814,7 @@ func k8sSealedVerdict(name string, spec k8sSealedSpec, run k8sSealedRun, targets
 		return notProven("the guest's agent (%s) is not this aerolvm release's toolboxd (%s): run the aerolvm CLI of the install's own release",
 			k8sShort(res.Self.AgentSHA256), k8sShort(k8sReleaseAgentSHA256))
 	}
-	c := k8sGradeSealed(name, res, targets, k8sSealedRecordsOf(run))
+	c := k8sGradeSealed(name, res, targets, k8sSealedRecordsOf(run, spec.Attribution))
 	c.Detail += "; " + k8sSealedTrust(want, res.Self.AgentSHA256, pinned)
 	return c
 }
@@ -1150,23 +1156,24 @@ func k8sSealedReady(ctx context.Context, sb *microvm.Sandbox, port int) error {
 	return k8sNotProven{fmt.Sprintf("the probe's port %d did not answer through the toolbox port proxy in %s: %v", port, k8sSealedReadyTimeout, last)}
 }
 
-// k8sSealedAttestedNode is the node that wrote the guest's verified
+// k8sSealedAttestedNode is the node that wrote the guest's newest verified
 // guest_attestation record (the worker that booted it), and that record's
 // time, on the worker's clock: the start of the window for the egress
-// gateway's records (k8s_sealedrejects.go). Both are zero when no such
-// record could be read: then the worker goes unnamed, and no gateway
-// record counts.
+// gateway's records (k8s_sealedrejects.go). It reads every page: the
+// node's gap markers are on every sandbox's pages, oldest first, so
+// enough of them push the record off the first. The time is zero when no
+// such record was read, or the read was cut short (a newer record may be
+// in what was not read): then no gateway record counts. The node is best
+// effort, and "" when none was read.
 func k8sSealedAttestedNode(ctx context.Context, sb *microvm.Sandbox) (node string, at time.Time) {
-	actx, cancel := context.WithTimeout(ctx, k8sSealedAuditTimeout)
-	defer cancel()
-	page, err := sb.Audit(actx, sdktypes.AuditOptions{Kind: "guest_attestation", Limit: 100})
-	if err != nil {
-		return "", time.Time{}
-	}
-	for _, e := range page.Events {
-		if e.Result == "success" && e.Reason == "verified" {
-			node, at = e.Actor, e.Time
+	found := false
+	why := k8sSealedAuditPages(ctx, sb, k8sAttestKind, "the probe sandbox's guest_attestation audit", func(e sdktypes.AuditEvent) {
+		if e.Kind == k8sAttestKind && e.Result == k8sAttestResult && e.Reason == k8sAttestReason && (!found || !e.Time.Before(at)) {
+			node, at, found = e.Actor, e.Time, true
 		}
+	})
+	if why != "" {
+		return node, time.Time{}
 	}
 	return node, at
 }

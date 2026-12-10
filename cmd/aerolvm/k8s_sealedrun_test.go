@@ -62,6 +62,10 @@ type sealedAPI struct {
 	egressStatus map[string]int
 	egressReads  int
 	paths        []string
+	// attest, when set, serves GET .../audit?kind=guest_attestation the same
+	// way, in place of the one page below; attestStatus refuses a cursor.
+	attest       map[string]sdktypes.AuditPage
+	attestStatus map[string]int
 }
 
 type sealedHealth struct {
@@ -173,6 +177,19 @@ func (s *sealedAPI) handler(t *testing.T) http.Handler {
 		}
 		if r.URL.Query().Get("kind") != "guest_attestation" {
 			t.Errorf("audit read for kind %q", r.URL.Query().Get("kind"))
+		}
+		if s.attest != nil {
+			cursor := r.URL.Query().Get("cursor")
+			s.mu.Lock()
+			page, ok := s.attest[cursor]
+			status := s.attestStatus[cursor]
+			s.mu.Unlock()
+			if status != 0 || !ok {
+				writeErr(w, cmp.Or(status, http.StatusNotFound), "no such audit page", "")
+				return
+			}
+			_ = json.NewEncoder(w).Encode(page)
+			return
 		}
 		_ = json.NewEncoder(w).Encode(sdktypes.AuditPage{Events: []sdktypes.AuditEvent{
 			{Kind: "guest_attestation", Result: "failure", Reason: "pcr", Actor: "node-old"},
@@ -367,6 +384,64 @@ func TestK8sRunSealedProbe(t *testing.T) {
 			t.Fatalf("node %q at %s, want node-a at %s (the verified record, not the failed one after it)", run.Node, run.AttestedAt, sealedAttestedAt)
 		}
 	})
+
+	// The read of the guest_attestation records: every page, the newest
+	// verified record, and no start for the window when the read is cut
+	// short (a newer record may be in what was not read). The node's gap
+	// markers are on every sandbox's pages, oldest first, so enough of them
+	// push the record off the first page.
+	verified := func(node string, at time.Time) sdktypes.AuditEvent {
+		return sdktypes.AuditEvent{Kind: "guest_attestation", Result: "success", Reason: "verified", Actor: node, Time: at}
+	}
+	gaps := func(n int) []sdktypes.AuditEvent {
+		var out []sdktypes.AuditEvent
+		for i := range n {
+			out = append(out, sdktypes.AuditEvent{Kind: "gap", Result: "gap", Reason: "overflow", Dropped: 1, Time: sealedAttestedAt.Add(-time.Duration(n-i) * time.Hour)})
+		}
+		return out
+	}
+	later := sealedAttestedAt.Add(time.Minute)
+	for _, tc := range []struct {
+		name   string
+		pages  map[string]sdktypes.AuditPage
+		status map[string]int
+		node   string
+		at     time.Time
+	}{
+		{name: "two verified records: the newest", node: "node-b", at: later, pages: map[string]sdktypes.AuditPage{
+			"": {Events: []sdktypes.AuditEvent{verified("node-a", sealedAttestedAt), verified("node-b", later)}},
+		}},
+		{name: "the newest on the first page, an older one on the next", node: "node-b", at: later, pages: map[string]sdktypes.AuditPage{
+			"":   {Events: []sdktypes.AuditEvent{verified("node-b", later)}, NextCursor: "c2"},
+			"c2": {Events: []sdktypes.AuditEvent{verified("node-a", sealedAttestedAt)}},
+		}},
+		{name: "gap markers fill the first page", node: "node-a", at: sealedAttestedAt, pages: map[string]sdktypes.AuditPage{
+			"":   {Events: gaps(150), NextCursor: "c2"},
+			"c2": {Events: []sdktypes.AuditEvent{verified("node-a", sealedAttestedAt)}},
+		}},
+		{name: "a later page that fails: no start", node: "node-a", pages: map[string]sdktypes.AuditPage{
+			"": {Events: []sdktypes.AuditEvent{verified("node-a", sealedAttestedAt)}, NextCursor: "c2"},
+		}, status: map[string]int{"c2": http.StatusInternalServerError}},
+		{name: "a node that did not answer: no start", node: "node-a", pages: map[string]sdktypes.AuditPage{
+			"": {Events: []sdktypes.AuditEvent{verified("node-a", sealedAttestedAt)}, Coverage: sdktypes.AuditCoverage{Partial: true, Missing: []string{"node-b"}}},
+		}},
+		{name: "the same reason of another kind is no attestation", node: "node-a", at: sealedAttestedAt, pages: map[string]sdktypes.AuditPage{
+			"": {Events: []sdktypes.AuditEvent{verified("node-a", sealedAttestedAt), {Kind: "egress", Result: "success", Reason: "verified", Actor: "node-x", Time: later}}},
+		}},
+		{name: "only gap markers: no record", pages: map[string]sdktypes.AuditPage{"": {Events: gaps(3)}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newSealedAPI()
+			api.attest, api.attestStatus = tc.pages, tc.status
+			run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(string, ...any) {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if run.Node != tc.node || !run.AttestedAt.Equal(tc.at) {
+				t.Fatalf("node %q at %s, want %q at %s", run.Node, run.AttestedAt, tc.node, tc.at)
+			}
+		})
+	}
 
 	// The worker is best effort: an audit read refused leaves it unnamed,
 	// and the run stands.
