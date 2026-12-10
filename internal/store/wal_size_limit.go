@@ -36,9 +36,15 @@ type openOptions struct {
 // p50 went from 95.9 to 103.8 ms in live run m2e-1210a. With 0 each frame
 // after that first commit goes past the end of the file, where there is
 // nothing to read (a store bench that drops the WAL from the page cache
-// went from about 42 reads per warm create to 0). The cost is one
-// ftruncate per WAL cycle (about every 1,000 frames) and new disk blocks
-// for the file as it grows back.
+// went from about 42 reads per warm create to 0). The cost lands on two
+// commits per WAL cycle (about every 1,000 frames, one warm create in 20
+// or so): one ftruncate in the commit that restarts the WAL, plus one
+// extra journal commit at the next checkpoint, whose fsync of the WAL now
+// also saves the new blocks the file grew onto. No commit gains an fsync.
+// On a loop-mounted XFS image (a laptop VM, fsyncs of 5-20 ms) the restart
+// commit took 1.7 ms more on average (p95 +4.4 ms) and the checkpoint
+// commit 1.1 ms more; spread over every warm create, +0.06 ms. ext4 showed
+// no difference above the noise.
 //
 // Only the writer needs it: SQLite cuts the WAL in a commit (and on close
 // in persistent-WAL mode, which this store does not use), and the read

@@ -168,9 +168,11 @@ worker:
     walSizeLimit: 0
 ```
 
-In a test that pushed the log out of memory the same way, the reads went from about 42 per create to none, apart from a few on the first create. The cost: the file is cut, then grows on new disk blocks, about once every 20 creates. That is under 0.1 ms per create on a quiet machine.
+In a test that pushed the log out of memory the same way, the reads went from about 42 per create to none, apart from a few on the first create.
 
-It is off by default. Turn it on for KVM pools whose VMs are paused and resumed. A pool that runs only gVisor or runc does not need it, and servers and gateways never get it. A worker reads it when its pod is made, so set it at install. In cluster mode, a later change reaches new workers and [replacements](/kubernetes/operations/#replace-a-machine).
+The cost falls on two writes about once every 20 creates. The first cuts the file back. The second is the next copy into the database: it must also save where the file's new disk blocks are, a step the file skips when it keeps its size. No write waits for the disk more often than before. In a test on XFS (the file system EKS nodes use), on a Linux VM on a laptop, the first write took 1.7 ms longer on average and 4.4 ms longer at the 95th percentile, and the second took 1.1 ms longer on average. Spread over every create, that is under 0.1 ms. On ext4 the test showed no difference. Disks differ, so measure your own pool before you count on these numbers.
+
+It is off by default. Turn it on when KVM VMs are paused and resumed. All worker pools share one pod template, so the value reaches every worker pool. On a pool that runs only gVisor or runc it does no harm. Servers and gateways never get it. A worker reads it when its pod is made, so set it at install. In cluster mode, a later change reaches new workers and [replacements](/kubernetes/operations/#replace-a-machine).
 
 ### VMs on Nitro, and gVisor next to them
 
