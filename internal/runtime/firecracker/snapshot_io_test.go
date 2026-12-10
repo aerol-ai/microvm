@@ -107,6 +107,7 @@ func TestSnapshotIOHelperMatchesInProcess(t *testing.T) {
 				fileOp{Op: opCopyHash, Src: src, Dst: filepath.Join(dir, "copy-hash")},
 				fileOp{Op: opHash, Src: src},
 				fileOp{Op: opCopy, Src: src, Dst: filepath.Join(dir, "copy")},
+				fileOp{Op: opCopyChroot, Src: src, Dst: filepath.Join(dir, "copy-chroot")},
 			)
 			if !ok || err != nil {
 				t.Fatalf("do: ok=%v err=%v", ok, err)
@@ -120,10 +121,10 @@ func TestSnapshotIOHelperMatchesInProcess(t *testing.T) {
 					t.Errorf("%s: helper %+v, in process %+v", op.Op, sums[i], inProc)
 				}
 			}
-			if sums[2] != (fileSum{}) {
-				t.Errorf("copy: sum %+v, want none", sums[2])
+			if sums[2] != (fileSum{}) || sums[3] != (fileSum{}) {
+				t.Errorf("copies: sums %+v, %+v, want none", sums[2], sums[3])
 			}
-			for _, copied := range []string{"copy-hash", "copy"} {
+			for _, copied := range []string{"copy-hash", "copy", "copy-chroot"} {
 				if fileDigest(t, filepath.Join(dir, copied)) != want {
 					t.Errorf("%s: the copy's bytes differ from the source's", copied)
 				}
@@ -612,6 +613,19 @@ func selfLink(t *testing.T, path string) {
 	}
 }
 
+// linkElsewhere puts a link to a regular file elsewhere where the file
+// was: a copy out of the jailer chroot must not follow it.
+func linkElsewhere(t *testing.T, path string) {
+	removeFile(t, path)
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.WriteFile(target, []byte("not the VM's"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func flipFirstByte(t *testing.T, path string) {
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
@@ -661,9 +675,13 @@ func TestSnapshotIOErrorsReadAsInProcess(t *testing.T) {
 		notExist, corrupt bool
 	}{
 		{name: "stop: the VMM wrote no memory", noMemory: true,
-			want: "firecracker runtime: stop sb-snapio: copy snapshot memory out of jailer chroot: stat ", notExist: true},
+			want: "firecracker runtime: stop sb-snapio: copy snapshot memory out of jailer chroot: open ", notExist: true},
 		{name: "stop: no rootfs", damage: []damage{hurt(runDisk(rootfsFileName), removeFile)},
-			want: "firecracker runtime: stop sb-snapio: copy rootfs: stat ", notExist: true},
+			want: "firecracker runtime: stop sb-snapio: copy rootfs: open ", notExist: true},
+		// Under the jailer the disks are opened without following a link, in
+		// the helper too (opCopyChroot).
+		{name: "stop: the rootfs is a link", damage: []damage{hurt(runDisk(rootfsFileName), linkElsewhere)},
+			want: "firecracker runtime: stop sb-snapio: copy rootfs: open "},
 		{name: "stop: the overlay cannot be read", damage: []damage{hurt(runDisk(overlayFileName), fileToDir)},
 			want: "firecracker runtime: stop sb-snapio: copy overlay: "},
 		{name: "stop: the overlay cannot be looked at", damage: []damage{hurt(runDisk(overlayFileName), selfLink)},
@@ -671,7 +689,7 @@ func TestSnapshotIOErrorsReadAsInProcess(t *testing.T) {
 		// The overlay's error comes after the rest, as in process.
 		{name: "stop: no rootfs, and the overlay cannot be looked at",
 			damage: []damage{hurt(runDisk(rootfsFileName), removeFile), hurt(runDisk(overlayFileName), selfLink)},
-			want:   "firecracker runtime: stop sb-snapio: copy rootfs: stat ", notExist: true},
+			want:   "firecracker runtime: stop sb-snapio: copy rootfs: open ", notExist: true},
 		// Without the jailer the disks are the batch's only work: writeStopDir
 		// runs it.
 		{name: "stop without the jailer: no rootfs", noJailer: true, damage: []damage{hurt(runDisk(rootfsFileName), removeFile)},
