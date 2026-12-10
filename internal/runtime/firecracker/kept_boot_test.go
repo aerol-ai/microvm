@@ -1,12 +1,14 @@
 package firecracker
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -167,12 +169,7 @@ func keptFolder(t *testing.T, d *Driver, id string) map[string]string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sum := sha256.Sum256(raw)
-		out[e.Name()] = fmt.Sprintf("%v %d %d %s", fi.Mode(), fi.Size(), fi.ModTime().UnixNano(), hex.EncodeToString(sum[:]))
+		out[e.Name()] = fmt.Sprintf("%v %d %d %s", fi.Mode(), fi.Size(), fi.ModTime().UnixNano(), fileSum(t, p))
 	}
 	for _, side := range []string{".old", ".tmp"} {
 		if _, err := os.Lstat(dir + side); err == nil {
@@ -189,14 +186,107 @@ func assertKeptFolder(t *testing.T, d *Driver, id string, before map[string]stri
 	}
 }
 
+// fileSum is byte-for-byte: a sparse file and a copy of it with every zero
+// written get one sum, and any changed byte (in a data block, in a hole,
+// or one more byte of length) gets another. The tests above trust it to
+// see a fresh boot that wrote the stopped folder.
+func TestFileSumIsByteForByte(t *testing.T) {
+	const size = 8 << 20
+	dir := t.TempDir()
+	write := func(name string, edit func(*os.File)) string {
+		p := filepath.Join(dir, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := f.Truncate(size); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt([]byte("data"), 3<<20+10); err != nil {
+			t.Fatal(err)
+		}
+		if edit != nil {
+			edit(f)
+		}
+		return p
+	}
+	at := func(off int64, b []byte) func(*os.File) {
+		return func(f *os.File) {
+			if _, err := f.WriteAt(b, off); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	sparse := fileSum(t, write("sparse", nil))
+	// Every zero written over the whole file, then "data" again.
+	allWritten := func(f *os.File) { at(0, make([]byte, size))(f); at(3<<20+10, []byte("data"))(f) }
+	if dense := fileSum(t, write("dense", allWritten)); dense != sparse {
+		t.Fatalf("a dense copy's sum %s, want the sparse file's %s", dense, sparse)
+	}
+	for name, edit := range map[string]func(*os.File){
+		"a byte changed in the data block": at(3<<20+11, []byte("A")),
+		"a byte written in a hole":         at(6<<20, []byte{1}),
+		"the last byte set":                at(size-1, []byte{1}),
+		"one byte longer":                  func(f *os.File) { _ = f.Truncate(size + 1) },
+	} {
+		if got := fileSum(t, write(strings.ReplaceAll(name, " ", "-"), edit)); got == sparse {
+			t.Errorf("%s: sum unchanged", name)
+		}
+	}
+}
+
+// fileSum is a SHA-256 of a file's bytes that reads only what may hold
+// data. The kept overlay is a sparse file of a GiB or more; reading it
+// whole (os.ReadFile) held that much memory on each call and took this
+// package's -race test from about 0.5 GiB to over 5 GiB at its peak. So it
+// streams the ranges the filesystem lists as data (dataRanges, which the
+// stop's sparse copy uses), one buffer at a time, and hashes the size plus
+// each 4 KiB block that is not all zeros, with its offset. Two files of
+// one size get the same sum only if every such block matches, which is
+// byte-for-byte equality, since everything else reads as zeros. A hole
+// and a block of written zeros hash the same, so a sparse copy of a file
+// has the file's sum.
 func fileSum(t *testing.T, p string) string {
 	t.Helper()
-	raw, err := os.ReadFile(p)
+	f, err := os.Open(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := fi.Size()
+	h := sha256.New()
+	fmt.Fprintf(h, "size %d\n", size)
+	buf := make([]byte, sparseBufSize)
+	next := int64(0) // blocks before next are hashed already
+	for _, r := range dataRanges(f, size) {
+		// Whole blocks at fixed offsets, so where a range starts does not
+		// change which bytes form a block.
+		off := max(r.start-r.start%sparseBlockSize, next)
+		for off < r.end {
+			n, err := f.ReadAt(buf[:min(int64(len(buf)), size-off)], off)
+			if err != nil && !errors.Is(err, io.EOF) {
+				t.Fatal(err)
+			}
+			if n == 0 {
+				t.Fatalf("%s: no bytes at offset %d of %d", p, off, size)
+			}
+			for b := 0; b < n; b += sparseBlockSize {
+				blk := buf[b:min(b+sparseBlockSize, n)]
+				if !bytes.Equal(blk, zeroBlock[:len(blk)]) {
+					fmt.Fprintf(h, "%d\n", off+int64(b))
+					h.Write(blk)
+				}
+			}
+			off += int64(n)
+		}
+		next = off
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // A KVM start whose binary cannot load the stop snapshot boots the VM
