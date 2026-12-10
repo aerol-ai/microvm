@@ -377,6 +377,12 @@ func (t *Tools) warnIfDifferent(existing *microvm.Sandbox, spec CreateSpec) {
 	}
 }
 
+// NewName is the name GetOrCreate gives a CreateSpec with none, for a front
+// end that must know it before the create: `aerolvm k8s verify` names its
+// probe sandboxes up front, so one whose create was cut short can still be
+// found and deleted by name.
+func NewName() (string, error) { return autoName() }
+
 // autoName returns "agent-" plus 12 random lowercase base32 characters: 60
 // bits, so two agents racing to auto-name never collide in practice.
 func autoName() (string, error) {

@@ -373,8 +373,9 @@ func Classify(err error) Classification {
 	// Cloud identity per sandbox (plans/sandbox-cloud-identity.md): a tag
 	// not on the allow list, or a caller below its role, is 403 (D1.5);
 	// too many rotations inside the JWKS window is 409, and so is a rotation
-	// before the next key has been in the JWKS for the lead time (nothing
-	// changed; the text says when to rotate again); a bad option, or
+	// before the next key has been in the JWKS for the lead time (the active
+	// key did not change, though one that found no usable next key wrote a
+	// new one; the text says when to rotate again); a bad option, or
 	// identity on a deployment that is no issuer, is 400. The denial and the
 	// too-early rotation are the service's own words, sent whole; the
 	// invalid and unavailable ones wrap errors from the cluster and the

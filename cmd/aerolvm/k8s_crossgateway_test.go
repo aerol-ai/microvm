@@ -273,12 +273,27 @@ func TestK8sCrossWorkerGatewaysSecondProbe(t *testing.T) {
 			f.heldOn = map[string]string{"probe-1": "prod-worker-a", "probe-2": "prod-worker-a", "probe-3": "prod-worker-a"}
 		}, k8sSkip, "; verify's second probe sandbox landed on prod-worker-a, the probe's own worker, 2 time(s): all workers share one zone, so verify cannot place it on another. Run verify again",
 			nil, []string{"probe-2", "probe-3", "probe-1"}},
-		{"placed in another zone, it still lands on the probe's own worker", func(f *fakeK8s, pm *k8sPodModeInstall) {
+		{"a zoned landing on the probe's own worker falls back to no zone", func(f *fakeK8s, pm *k8sPodModeInstall) {
+			zones(pm, "us-east-1a", "us-east-1b")
+			f.heldOn = map[string]string{"probe-1": "prod-worker-a", "probe-2": "prod-worker-a", "probe-3": "prod-worker-b"}
+			f.sandboxPods = []string{crossItems(), crossItems(crossSandboxPod("probe-3", "prod-worker-b", "Running", false, false))}
+		}, k8sPass, "1 sandbox pod(s) before, 1 after, verify's second probe sandbox among them)$",
+			[]string{"docker alpine:3.20", "docker alpine:3.20 us-east-1b", "docker alpine:3.20"}, []string{"probe-2", "probe-3", "probe-1"}},
+		{"it lands on the probe's own worker, zoned and then not", func(f *fakeK8s, pm *k8sPodModeInstall) {
 			idle(f)
 			zones(pm, "us-east-1a", "us-east-1b")
-			f.heldOn["probe-2"] = "prod-worker-a"
-		}, k8sSkip, "; verify's second probe sandbox, placed in zone us-east-1b, landed on prod-worker-a, the probe's own worker. Run verify again",
-			nil, []string{"probe-2", "probe-1"}},
+			f.heldOn = map[string]string{"probe-1": "prod-worker-a", "probe-2": "prod-worker-a", "probe-3": "prod-worker-a"}
+		}, k8sSkip, "; verify's second probe sandbox landed on prod-worker-a, the probe's own worker, 2 time(s): the zone verify chose for it did not keep it off that worker. Run verify again",
+			[]string{"docker alpine:3.20", "docker alpine:3.20 us-east-1b", "docker alpine:3.20"}, []string{"probe-2", "probe-3", "probe-1"}},
+		{"no zone whose workers do not offer the probe's runtime", func(f *fakeK8s, pm *k8sPodModeInstall) {
+			idle(f)
+			zones(pm, "us-east-1a", "us-east-1b")
+			for i, e := range pm.workers[1].Spec.Containers[0].Env {
+				if e.Name == "SB_KUBEPOD_RUNTIME_CLASSES" {
+					pm.workers[1].Spec.Containers[0].Env[i].Value = "gvisor=gvisor"
+				}
+			}
+		}, k8sPass, passB, []string{"docker alpine:3.20", "docker alpine:3.20"}, []string{"probe-2", "probe-1"}},
 		{"its worker cannot be read", func(f *fakeK8s, _ *k8sPodModeInstall) { idle(f); delete(f.heldOn, "probe-2") }, k8sSkip,
 			`; verify's second probe sandbox was made, but its worker could not be read, so it was deleted: Error from server (NotFound): pods "probe-2" not found. Run verify again`,
 			nil, []string{"probe-2", "probe-1"}},

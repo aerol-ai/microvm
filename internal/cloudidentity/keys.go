@@ -57,8 +57,9 @@ var (
 	// ErrWeakKey is a private key under KeyBits.
 	ErrWeakKey = errors.New("cloudidentity: signing key is weaker than RSA-2048")
 	// ErrNextKeyNotReady is a rotation that would make the next key sign
-	// before it has been in the JWKS for the lead time. Rotate again once it
-	// has: nothing changed.
+	// before it has been in the JWKS for the lead time. The active key did
+	// not change. A rotation that found no next key it could use has written
+	// one, and the error names that key's time. Rotate again then.
 	ErrNextKeyNotReady = errors.New("cloudidentity: the next signing key has not been published long enough to sign")
 )
 

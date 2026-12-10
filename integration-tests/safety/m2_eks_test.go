@@ -1360,6 +1360,12 @@ cli() {
       if [[ "$prev" == --sealed-probe-registry-auth-file ]]; then cp "$a" "$sd/wall-auth"; { stat -c %a "$a" 2>/dev/null || stat -f %Lp "$a"; } > "$sd/wall-auth-mode"; fi
       prev="$a"
     done
+    # The files conf_wall keeps verify's output in, before the mask: their
+    # modes while verify runs.
+    for a in "$sd/conf-wall.raw.json" "${cli_raw_err:-/nonexistent}"; do
+      { stat -c %a "$a" 2>/dev/null || stat -f %Lp "$a" 2>/dev/null || echo none; } | tr -d '\n'
+      printf ' '
+    done > "$sd/wall-raw-modes"
     case "${WALL:-pass}" in
       none) note="aerolvm: sealed probe: sandbox ${WALL_ID:-sb-v} made; it deletes itself within 20m0s if this run stops"
         [[ -z "${cli_raw_err:-}" ]] || echo "$note" >> "$cli_raw_err"
