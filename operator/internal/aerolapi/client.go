@@ -331,6 +331,17 @@ func (c *Client) AuditExport(ctx context.Context, id string) (AuditExport, error
 	return out, err
 }
 
+// UpgradePrepare starts node id's upgrade pre-step
+// (plans/firecracker-v1.18-kvm.md §4.3), or answers the run there is: the
+// one running, or the latest when req names its op, so a retried call
+// starts nothing. A 404 is a node that is not running, or a server or node
+// from before the route: nothing to wait for.
+func (c *Client) UpgradePrepare(ctx context.Context, id string, req upgradewire.UpgradePrepareRequest) (upgradewire.UpgradePrepareStatus, error) {
+	var out upgradewire.UpgradePrepareStatus
+	err := c.do(ctx, http.MethodPost, upgradewire.ClusterNodeUpgradePreparePath(url.PathEscape(id)), req, &out)
+	return out, err
+}
+
 // Rollout reads AerolVM's own upgrade record; nil when there never was one.
 func (c *Client) Rollout(ctx context.Context) (*upgradewire.Rollout, error) {
 	var out upgradewire.Rollout

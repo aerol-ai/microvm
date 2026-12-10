@@ -328,3 +328,38 @@ func TestFallbackKeptAfterAnotherRefusal(t *testing.T) {
 		t.Fatalf("sent %q", seen)
 	}
 }
+
+// The upgrade pre-step's call (plans/firecracker-v1.18-kvm.md §4.3): a POST
+// of the budget and op to the node's cluster route, through any server. A
+// server or node from before the route answers 404, which the caller reads
+// as nothing to wait for.
+func TestUpgradePrepare(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		got = append(got, r.Method+" "+r.URL.EscapedPath()+" "+string(raw))
+		if r.URL.Path != "/v1/cluster/nodes/w1/upgrade-prepare" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(upgradewire.UpgradePrepareStatus{Op: "swap-v0.7.13", State: upgradewire.PrepareRunning, Found: 4})
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "tok")
+	st, err := c.UpgradePrepare(context.Background(), "w1", upgradewire.UpgradePrepareRequest{Op: "swap-v0.7.13", Budget: "2m30s"})
+	if err != nil || st.State != upgradewire.PrepareRunning || st.Found != 4 {
+		t.Fatalf("prepare = %+v %v", st, err)
+	}
+	if want := `POST /v1/cluster/nodes/w1/upgrade-prepare {"budget":"2m30s","op":"swap-v0.7.13"}`; got[0] != want {
+		t.Fatalf("call = %q, want %q", got[0], want)
+	}
+	if _, err := c.UpgradePrepare(context.Background(), "old", upgradewire.UpgradePrepareRequest{}); !IsStatus(err, http.StatusNotFound) {
+		t.Fatalf("a node from before the route = %v, want a 404", err)
+	}
+	// An id is one path segment, whatever it holds.
+	_, _ = c.UpgradePrepare(context.Background(), "a/b", upgradewire.UpgradePrepareRequest{})
+	if !strings.Contains(got[len(got)-1], "/v1/cluster/nodes/a%2Fb/upgrade-prepare") {
+		t.Fatalf("escaped call = %q", got[len(got)-1])
+	}
+}

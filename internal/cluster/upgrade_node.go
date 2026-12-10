@@ -532,6 +532,11 @@ func (u *upgradeNode) apply(ctx context.Context, p nodeupgrade.Paths, caller str
 	// applied with allow_downtime (one or two voters, eng D8). A worker or
 	// ingress node holds no vote.
 	nreq.AllowDowntime = !u.isServer || fence.Rollout.AllowDowntime
+	// The upgrade pre-step runs inside the node timeout, before the stop
+	// (plans/firecracker-v1.18-kvm.md §4.3): it gets a quarter of it, so
+	// the stop, the swap and the health wait keep the rest. From the
+	// committed record, as AllowDowntime is.
+	nreq.PrepareBudget = upgradewire.UpgradePrepareBudgetFor(time.Duration(fence.Rollout.NodeTimeoutNanos))
 	op, err := u.launch(lctx, u.host, p.Sandboxd, nreq)
 	if err != nil {
 		if errors.Is(err, nodeupgrade.ErrUsage) {

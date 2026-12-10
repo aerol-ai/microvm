@@ -203,6 +203,13 @@ func (s *Service) emitReservedUsageAt(ctx context.Context, sandboxes []*models.S
 		if !windowStart.Before(now) {
 			continue
 		}
+		// The upgrade pre-step's few seconds of run are not the tenant's:
+		// billed as the stopped sandbox it was (upgrade_prepare.go).
+		if s.upgradeFlushHidesUptime(sb) {
+			stopped := *sb
+			stopped.Status = models.SandboxStatusStopped
+			sb = &stopped
+		}
 		samples = appendReservedSamples(samples, sb, windowStart, now)
 		s.advanceUsageCursor(sb.ID, now)
 	}

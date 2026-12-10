@@ -59,6 +59,12 @@ type Request struct {
 	// rollout leader sets it on the calls it makes: it checked quorum and
 	// moved leadership itself before calling the node.
 	AllowDowntime bool
+	// PrepareBudget is the upgrade pre-step's budget, which the
+	// BeforeStop hook passes to the node's own route
+	// (upgradewire.UpgradePrepareRequest); zero is the route's default. A
+	// cluster rollout sets a quarter of its node timeout
+	// (upgradewire.UpgradePrepareBudgetFor).
+	PrepareBudget time.Duration
 }
 
 // DefaultHealthTimeout is how long the upgrader waits for the new sandboxd
@@ -213,6 +219,9 @@ func (r Request) Args() []string {
 	}
 	if r.AllowDowntime {
 		args = append(args, "--allow-downtime")
+	}
+	if r.PrepareBudget > 0 {
+		args = append(args, "--prepare-budget", r.PrepareBudget.String())
 	}
 	return args
 }

@@ -21,6 +21,7 @@ type AerolAPI interface {
 	Gone(ctx context.Context, id string) error
 	DeleteNode(ctx context.Context, id string, force bool) error
 	AuditExport(ctx context.Context, id string) (aerolapi.AuditExport, error)
+	UpgradePrepare(ctx context.Context, id string, req upgradewire.UpgradePrepareRequest) (upgradewire.UpgradePrepareStatus, error)
 	Rollout(ctx context.Context) (*upgradewire.Rollout, error)
 	ApplyImages(ctx context.Context, version string, req upgradewire.ApplyRequest) (*upgradewire.Rollout, error)
 	Rollback(ctx context.Context) error

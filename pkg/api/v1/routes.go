@@ -361,6 +361,18 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("GET "+upgradewire.NodeUpgradePath, op(http.HandlerFunc(h.nodeUpgradeStatus)))
 	mux.Handle("PUT "+upgradewire.NodeUpgradeFilesPath+"/{sha256}", op(http.HandlerFunc(h.nodeUpgradePutFile)))
 	mux.Handle("HEAD "+upgradewire.NodeUpgradeFilesPath+"/{sha256}", op(http.HandlerFunc(h.nodeUpgradeHeadFile)))
+	// The upgrade pre-step (plans/firecracker-v1.18-kvm.md §4.3): start and
+	// stop this node's stopped, unflushed KVM sandboxes before a swap. It
+	// answers in cluster mode too: `sandboxd upgrade node` calls it at the
+	// node's local admin URL. The cluster route sends the call to node
+	// {id}, which acts on its own sandboxes only; the internal route is
+	// that node's half, for a server's certificate only. No SDK method (D5).
+	mux.Handle("POST "+upgradewire.NodeUpgradePreparePath, op(http.HandlerFunc(h.nodeUpgradePrepareStart)))
+	mux.Handle("GET "+upgradewire.NodeUpgradePreparePath, op(http.HandlerFunc(h.nodeUpgradePrepareStatus)))
+	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}"+upgradewire.ClusterNodeUpgradePrepareSuffix, op(h.viaServers(h.otherNode, http.HandlerFunc(h.clusterNodeUpgradePrepare))))
+	mux.Handle("GET "+PathPrefix+"/cluster/nodes/{id}"+upgradewire.ClusterNodeUpgradePrepareSuffix, op(h.viaServers(h.otherNode, http.HandlerFunc(h.clusterNodeUpgradePrepare))))
+	mux.Handle("POST "+cluster.PublicInternalUpgradePreparePath, internalOp(http.HandlerFunc(h.clusterInternalUpgradePrepare)))
+	mux.Handle("GET "+cluster.PublicInternalUpgradePreparePath, internalOp(http.HandlerFunc(h.clusterInternalUpgradePrepare)))
 	// Join service (plans/kubectl-style-cluster-ops.md §4): tokens and
 	// adopt for operators; renewal, the CA key and join writes for peers.
 	// The new machine's own calls never reach this mux: they go to the join

@@ -216,6 +216,11 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res c
 	}
 	pulling := false
 	if want := n.Annotations[AnnotationAgentVersion]; want != "" {
+		// The node's upgrade pre-step first (upgrade_prepare.go), polled
+		// as the pull is while it runs.
+		pulling = r.upgradePrepare(ctx, &c, &n, pod, want, api)
+	}
+	if want := n.Annotations[AnnotationAgentVersion]; want != "" && !pulling {
 		// The new images on the machine first (prepull.go): the agent is
 		// then down for its restart alone, not for a pull.
 		ready, err := r.prePull(ctx, &c, &n, pod, want)

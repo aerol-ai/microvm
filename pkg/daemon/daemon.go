@@ -1488,6 +1488,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer shutdownCancel()
+	// An upgrade pre-step still running stops before its next sandbox; the
+	// one it started is stopped again before sandboxd goes.
+	svc.StopUpgradePrepare(shutdownCtx)
 	if cfg.EnableWasm && cfg.IsWorker() {
 		if err := svc.DrainWasmSandboxes(shutdownCtx); err != nil {
 			logger.Warn("wasm drain checkpoint failed", "error", err)

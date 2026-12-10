@@ -61,10 +61,11 @@ func (h *cliHost) StartDrain(string) (int, error)                       { return
 // cliNode is a node in a temp dir: installed binaries, the files of
 // v0.6.12 in a --from directory, and the seams pointed at them.
 type cliNode struct {
-	paths nodeupgrade.Paths
-	from  string
-	sums  map[string]string
-	host  *cliHost
+	paths   nodeupgrade.Paths
+	from    string
+	sums    map[string]string
+	host    *cliHost
+	prepare *fakePrepareAPI
 }
 
 func newCLINode(t *testing.T) *cliNode {
@@ -100,6 +101,10 @@ func newCLINode(t *testing.T) *cliNode {
 	}
 	origHost, origPaths, origSig := newUpgradeHost, resolveUpgradePaths, upgradeSignalContext
 	t.Cleanup(func() { newUpgradeHost, resolveUpgradePaths, upgradeSignalContext = origHost, origPaths, origSig })
+	// The upgrade pre-step asks a running sandboxd; this node's is from
+	// before it (upgrade_prepare_test.go drives it).
+	n.prepare = &fakePrepareAPI{startErr: errPrepareUnsupported}
+	stubPrepareAPI(t, n.prepare)
 	newUpgradeHost = func() nodeupgrade.Host { return n.host }
 	resolveUpgradePaths = func(string) (nodeupgrade.Paths, error) { return n.paths, nil }
 	upgradeSignalContext = func() (context.Context, context.CancelFunc) {
@@ -169,7 +174,7 @@ func TestParseUpgradeArgs(t *testing.T) {
 // operator is told to type; it must parse back to the same request.
 func TestUpgradeArgsRoundTrip(t *testing.T) {
 	req := nodeupgrade.Request{Version: "v0.6.12", From: "/srv/a b", Rollback: true, AllowUnversioned: true, SkipHostApply: true,
-		Op: "op-1", HealthTimeout: 90 * time.Second, SHA256: map[string]string{"sandboxd": "x", "release.json": "y"}}
+		Op: "op-1", HealthTimeout: 90 * time.Second, PrepareBudget: 150 * time.Second, SHA256: map[string]string{"sandboxd": "x", "release.json": "y"}}
 	args := req.Args()
 	if args[0] != upgradeSubcommand {
 		t.Fatalf("args = %q", args)
