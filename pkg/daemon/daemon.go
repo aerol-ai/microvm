@@ -893,6 +893,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 			withEgress.SetEgressGatewayReadyProvider(svc.EgressGatewayReady)
 		}
 		registerSlotPoolsProvider(cfg, clusterClient, svc.LocalSlotPools)
+		registerSnapshotFormatProvider(cfg, clusterClient, svc.FirecrackerSnapshotFormat)
 		if cfg.EnableWasm && cfg.IsWorker() {
 			if withModules, ok := clusterClient.(interface {
 				SetLocalWasmModuleIDsProvider(func() ([]string, bool))
@@ -2203,6 +2204,25 @@ func registerSlotPoolsProvider(cfg config.Config, client any, pools func(context
 	withSlots.SetLocalSlotPoolsProvider(func() []capacity.SlotPool {
 		return pools(context.Background())
 	})
+}
+
+// registerSnapshotFormatProvider overlays the snapshot format this node's
+// Firecracker writes onto its own capacity lease, matching what peers read
+// from /v1/capacity, so a leader that is a snapshot move's source or target
+// judges itself as its peers do (plans/firecracker-v1.18-kvm.md §4.5).
+// Only a worker with Firecracker on has one; a client without the hook (the
+// Agent, Noop) is left alone.
+func registerSnapshotFormatProvider(cfg config.Config, client any, format func() string) {
+	if !cfg.EnableFirecracker || !cfg.IsWorker() || format == nil {
+		return
+	}
+	withFormat, ok := client.(interface {
+		SetLocalSnapshotFormatProvider(func() string)
+	})
+	if !ok {
+		return
+	}
+	withFormat.SetLocalSnapshotFormatProvider(format)
 }
 
 // warnSwitchedOffRuntimes logs, once at start, the SB_HOST_RUNTIMES names

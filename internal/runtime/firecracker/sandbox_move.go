@@ -69,6 +69,13 @@ func (d *Driver) ExportSandboxSnapshot(ctx context.Context, sandboxID string, w 
 	if err != nil {
 		return fmt.Errorf("firecracker runtime: export %s: %w", sandboxID, err)
 	}
+	// A stop from before Release A goes with its format, described here
+	// once: the target refuses a snapshot with none. A binary that cannot
+	// read the file leaves it without one, and the refusal below says so.
+	var refused *describeRefusedError
+	if err := d.fillSnapshotFormat(ctx, sandboxID, manifest); err != nil && !errors.As(err, &refused) {
+		return fmt.Errorf("firecracker runtime: export %s: %w", sandboxID, err)
+	}
 	if err := d.moveManifestRefusal(sandboxID, manifest); err != nil {
 		return fmt.Errorf("firecracker runtime: export %s: %w", sandboxID, err)
 	}
@@ -192,7 +199,9 @@ func readSparseTable(r io.Reader, size, entry int64) ([]byteRange, error) {
 // sandbox and the memory and state match their checksum before anything is
 // in place; a failed import leaves nothing behind. A sandbox running here is
 // refused. A confidential Nitro sandbox's disk is refused, as soon as its
-// manifest arrives, by a node that could not start it (moveManifestRefusal).
+// manifest arrives, by a node that could not start it (moveManifestRefusal);
+// so is a KVM snapshot with no format, or one in a format this node's
+// binary cannot load (movedFormatRefusal).
 func (d *Driver) ImportSandboxSnapshot(ctx context.Context, sandboxID string, r io.Reader) error {
 	if err := validateSandboxID(sandboxID); err != nil {
 		return fmt.Errorf("firecracker runtime: import %s: %w", sandboxID, err)
@@ -264,6 +273,11 @@ func (d *Driver) ImportSandboxSnapshot(ctx context.Context, sandboxID string, r 
 			// sandbox that existed then (nested_virt.go).
 			if !d.cfg.NestedVirt && manifest.NestedVirt == firecracker.NestedVirtOn && firecracker.NestedVirtApplies(hostArch) {
 				return fmt.Errorf("firecracker runtime: import %s: %w", sandboxID, errNestedVirtMoveRefused)
+			}
+			// Refused before the memory comes over too: a snapshot this
+			// node's binary cannot load, whatever its heartbeat said.
+			if err := d.movedFormatRefusal(ctx, manifest); err != nil {
+				return fmt.Errorf("firecracker runtime: import %s: %w", sandboxID, err)
 			}
 		}
 	}

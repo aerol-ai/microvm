@@ -174,7 +174,7 @@ func movedFirecrackerSandbox(t *testing.T, ports map[int]cluster.ExposedPortRout
 	}
 	dstC.srv = srv
 	dstC.ports = ports
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", "", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	if err := dst.ImportMove(ctx, "sb-vm", "worker-a", nil); err != nil {
@@ -501,7 +501,7 @@ func TestSnapshotMoveRefusesASandboxWithMounts(t *testing.T) {
 	if err := src.store.PutMounts(ctx, "sb-mnt", []byte(`[{"sealed":"x"}]`)); err != nil {
 		t.Fatal(err)
 	}
-	got := src.ReleaseForSnapshotMove(ctx, "sb-mnt", "worker-b", "", "")
+	got := src.ReleaseForSnapshotMove(ctx, "sb-mnt", "worker-b", "", "", "")
 	if !strings.HasPrefix(got, cluster.MoveRefusedPrefix) {
 		t.Fatalf("release = %q, want a refusal", got)
 	}

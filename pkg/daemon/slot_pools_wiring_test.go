@@ -72,3 +72,38 @@ func TestWireContainerdNativeNetnsPoolWarnsPastBridgeLimit(t *testing.T) {
 		}
 	}
 }
+
+type snapshotFormatRecorder struct {
+	fn func() string
+}
+
+func (r *snapshotFormatRecorder) SetLocalSnapshotFormatProvider(fn func() string) { r.fn = fn }
+
+// A worker with Firecracker on overlays its snapshot format on its own
+// lease, as /v1/capacity does for peers. A server, a worker without
+// Firecracker, a client without the hook and a nil source are left alone.
+func TestRegisterSnapshotFormatProvider(t *testing.T) {
+	format := func() string { return "v9.0.0" }
+	worker := config.Config{NodeRole: config.NodeRoleWorker, EnableFirecracker: true}
+	rec := &snapshotFormatRecorder{}
+	registerSnapshotFormatProvider(worker, rec, format)
+	if rec.fn == nil || rec.fn() != "v9.0.0" {
+		t.Fatal("a Firecracker worker's cluster client must get the snapshot format provider")
+	}
+	for name, cfg := range map[string]config.Config{
+		"a server":                     {NodeRole: config.NodeRoleServer, EnableFirecracker: true},
+		"a worker without Firecracker": {NodeRole: config.NodeRoleWorker},
+	} {
+		none := &snapshotFormatRecorder{}
+		registerSnapshotFormatProvider(cfg, none, format)
+		if none.fn != nil {
+			t.Fatalf("%s got a snapshot format provider", name)
+		}
+	}
+	registerSnapshotFormatProvider(worker, struct{}{}, format)
+	none := &snapshotFormatRecorder{}
+	registerSnapshotFormatProvider(worker, none, nil)
+	if none.fn != nil {
+		t.Fatal("a nil format source must not register a provider")
+	}
+}

@@ -1363,3 +1363,33 @@ func TestHeartbeatSizeWithDefaultRuntimeAndPrivilegeMode(t *testing.T) {
 		}
 	}
 }
+
+// A KVM node's snapshot format crosses the heartbeat as
+// firecracker_snapshot_format and stays off the wire when empty, so a node
+// without one sends the bytes it sent before. A peer that omits it (an
+// older build, a Nitro node, a failed probe) reads as none, and a newer
+// peer's field is read by this build's decoder without harm to the rest.
+// The admitter never fills it: the service overlays it.
+func TestSnapshotCarriesFirecrackerSnapshotFormat(t *testing.T) {
+	a := New(HostInfo{CPUCores: 2, MemoryTotalMB: 2048}, Limits{}, fakeProbe{free: 100})
+	snap := a.Snapshot()
+	if snap.FirecrackerSnapshotFormat != "" {
+		t.Fatalf("the admitter filled the format: %q", snap.FirecrackerSnapshotFormat)
+	}
+	if raw, _ := json.Marshal(snap); strings.Contains(string(raw), "firecracker_snapshot_format") {
+		t.Fatalf("an empty format is on the wire: %s", raw)
+	}
+	snap.FirecrackerSnapshotFormat = "v9.0.0"
+	raw, err := json.Marshal(snap)
+	if err != nil || !strings.Contains(string(raw), `"firecracker_snapshot_format":"v9.0.0"`) {
+		t.Fatalf("wire = %s, %v", raw, err)
+	}
+	var back Snapshot
+	if err := json.Unmarshal(raw, &back); err != nil || back.FirecrackerSnapshotFormat != "v9.0.0" || back.HostCPUCores != 2 {
+		t.Fatalf("round trip = %+v, %v", back, err)
+	}
+	var old Snapshot
+	if err := json.Unmarshal([]byte(`{"host_cpu_cores":2,"can_admit":true}`), &old); err != nil || old.FirecrackerSnapshotFormat != "" || !old.CanAdmit {
+		t.Fatalf("a peer that omits the field must read as none: %+v, %v", old, err)
+	}
+}

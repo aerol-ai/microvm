@@ -132,6 +132,11 @@ type capacityLeaseCache struct {
 	// their free counts) onto our own lease, as /v1/capacity does for peers.
 	// nil = no bounded pool here, which placement reads as "no slot limit".
 	localSlotPools func() []capacity.SlotPool
+	// localSnapshotFormat overlays FirecrackerSnapshotFormat (the snapshot
+	// format this node's Firecracker writes) onto our own lease, as
+	// /v1/capacity does for peers: a leader that is a move's source or
+	// target reads its own here. nil = no KVM Firecracker here.
+	localSnapshotFormat func() string
 
 	// unreported is load the FSM stopped counting as pending that a node's
 	// heartbeat may not show yet. Each stored heartbeat clears what it
@@ -224,6 +229,7 @@ func (c *capacityLeaseCache) refreshLocal(now time.Time) {
 	wasmModuleInventory := c.localWasmModuleInventory
 	egressGatewayReady := c.localEgressGatewayReady
 	slotPools := c.localSlotPools
+	snapshotFormat := c.localSnapshotFormat
 	c.mu.RUnlock()
 	if admitter == nil {
 		return
@@ -259,6 +265,9 @@ func (c *capacityLeaseCache) refreshLocal(now time.Time) {
 	}
 	if slotPools != nil {
 		snap.SlotPools = slotPools()
+	}
+	if snapshotFormat != nil {
+		snap.FirecrackerSnapshotFormat = snapshotFormat()
 	}
 	c.setReported(c.selfID, snap, now, mark)
 }
@@ -319,6 +328,19 @@ func (c *capacityLeaseCache) SetLocalSlotPoolsProvider(fn func() []capacity.Slot
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.localSlotPools = fn
+}
+
+// SetLocalSnapshotFormatProvider installs the snapshot format callback. It
+// runs on every refreshLocal, which placement calls per create on a mixed
+// node, so it must be a load of a latched value (the driver's
+// SnapshotFormat reads its probe latch, no stat).
+func (c *capacityLeaseCache) SetLocalSnapshotFormatProvider(fn func() string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.localSnapshotFormat = fn
 }
 
 // setReported stores a snapshot requested after mark and drops the unreported

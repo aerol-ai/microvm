@@ -30,7 +30,7 @@ func TestCheckpointMoveSyncsTheAllowListOnce(t *testing.T) {
 	src, dst, _, dstRT, dstC := gvisorMovePair(t)
 	rt := &pushCountingGvisor{fakeGvisorMoveRuntime: dstRT}
 	dst.docker = rt
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", "", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	if err := dst.ImportMove(ctx, "sb-g", "worker-a", nil); err != nil {

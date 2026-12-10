@@ -308,6 +308,18 @@ type Snapshot struct {
 	// hash, as for ConfidentialKMS. A peer that leaves it out (an older
 	// build) takes no sealed-env create or move that names a key.
 	ConfidentialEnvKey string `json:"confidential_env_key,omitempty"`
+	// FirecrackerSnapshotFormat is the snapshot format this node's
+	// Firecracker writes, as the probe at daemon start latched it
+	// (internal/runtime/firecracker snapshot_format.go): "v9.0.0", say. A
+	// KVM node only; a Nitro node keeps no memory snapshot. A memory
+	// snapshot moves only to a node whose format loads the source's
+	// (internal/cluster snapshotTargetFits). The admitter does not fill it:
+	// the service overlays it on /v1/capacity and on its own lease. It can
+	// be stale when the binary changed since the probe, so the target's
+	// import checks the binary again. A peer that leaves it out (an older
+	// build, a Nitro node, or a probe that failed) takes no move from a
+	// node that reports one.
+	FirecrackerSnapshotFormat string `json:"firecracker_snapshot_format,omitempty"`
 	// OwnershipLeaseFile is true when this node writes its ownership lease
 	// for the runtime supervisor (SB_OWNERSHIP_LEASE_FILE), so its
 	// recreate-policy sandboxes freeze at the lease limit even with

@@ -152,6 +152,10 @@ const (
 	evacuateWrapUp = 30 * time.Second
 	// moveStepTimeout bounds the release call to the source.
 	moveStepTimeout = 30 * time.Second
+	// maxMoveActionTimeout caps the time a worker takes from a move
+	// action's TimeoutMillis: above the longest any leader sends (an
+	// import's importMoveTimeout), so it only bounds a bad value.
+	maxMoveActionTimeout = time.Hour
 	// MoveFenceTTL is how long a source keeps a sandbox it released for a
 	// move fenced (the worker's default, service defaultMoveFenceTTL): if
 	// the leader never swaps the placement, the source starts the sandbox
@@ -219,6 +223,23 @@ type MoveAction struct {
 	// ends only the fence of the release that named the same token, never
 	// a later release's. A worker from before it ignores it.
 	MoveToken string `json:"move_token,omitempty"`
+	// TargetSnapshotFormat is release-snapshot's for a KVM sandbox: the
+	// snapshot format the target's Firecracker writes, as its heartbeat
+	// said (capacity.Snapshot.FirecrackerSnapshotFormat). The source checks
+	// the sandbox's own format against it before it stops anything, and
+	// answers MoveNeedsConversionPrefix when the target cannot load it. ""
+	// (a target that reports none) checks nothing there; the import still
+	// refuses a format the target cannot load. A worker from before it
+	// ignores it.
+	TargetSnapshotFormat string `json:"target_snapshot_format,omitempty"`
+	// TimeoutMillis is the time the leader gives an action it sends over
+	// the network: what was left of its call's deadline when it sent it
+	// (moveCall). The worker runs the action within that time
+	// (RunMoveAction), so a source's stop for a move has the deadline the
+	// leader gave it, and each wait on the guest keeps time for the pause.
+	// A duration, not a time: two nodes' clocks may differ. A worker from
+	// before it ignores it and runs the action until the call ends.
+	TimeoutMillis int64 `json:"timeout_ms,omitempty"`
 }
 
 // MoveActionResult answers a move action.
@@ -233,10 +254,17 @@ type MoveActionResult struct {
 	AuditHandoff *AuditHandoff `json:"audit_handoff,omitempty"`
 }
 
-// RunMoveAction runs a on h: the worker side of the internal route.
+// RunMoveAction runs a on h: the worker side of the internal route. A
+// remote leader's time for the action (TimeoutMillis) bounds ctx, which
+// otherwise ends only when the leader's call does.
 func RunMoveAction(ctx context.Context, h MoveHandler, a MoveAction) (MoveActionResult, error) {
 	if h == nil {
 		return MoveActionResult{}, ErrNoMoveHandler
+	}
+	if a.TimeoutMillis > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(min(a.TimeoutMillis, maxMoveActionTimeout.Milliseconds()))*time.Millisecond)
+		defer cancel()
 	}
 	switch a.Action {
 	case "release":
@@ -495,6 +523,12 @@ func (c *Cluster) moveCall(ctx context.Context, m Member, a MoveAction) (MoveAct
 	if peer != nil {
 		return RunMoveAction(ctx, peer, a)
 	}
+	// Over the network the worker's context is the request's, which ends
+	// only when this call does: it gets this call's deadline as a time
+	// left, so its stop knows how long it has (MoveAction.TimeoutMillis).
+	if dl, ok := ctx.Deadline(); ok {
+		a.TimeoutMillis = max(time.Until(dl).Milliseconds(), 1)
+	}
 	body, err := json.Marshal(a)
 	if err != nil {
 		return MoveActionResult{}, err
@@ -619,6 +653,7 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 		var otherKeys *moveOtherKeysOnlyError
 		var noEnvKey *moveNoEnvKeyError
 		var noTarget *noTargetError
+		var needsConversion *moveNeedsConversionError
 		switch {
 		case errors.As(o.err, &refused):
 			// Trying again changes nothing: it does not move, from now on.
@@ -649,6 +684,13 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			// only "failed").
 			counted = "not_moved"
 			notMoved(id, otherKeys.Error())
+		case errors.As(o.err, &needsConversion):
+			// Before the deadline, a KVM sandbox whose own snapshot format
+			// no worker that can take it loads: its source stopped
+			// nothing, so it is said as not moved, and the next pass asks
+			// again. Counted as failed, as for no target: unless it runs in
+			// a format some worker loads by the deadline, it stops then.
+			notMoved(id, needsConversion.Error())
 		case errors.As(o.err, &noEnvKey):
 			// The same for a sealed-env sandbox no worker opens: it waits
 			// for a worker with its env key (moveNoEnvKeyError).

@@ -7306,6 +7306,10 @@ func (s *Service) Capacity() capacity.Snapshot {
 			snap.NitroMemoryFreeMB = &free
 		}
 	}
+	// The snapshot format this node's Firecracker writes: a snapshot move
+	// comes here only when it loads the source's (plans/firecracker-
+	// v1.18-kvm.md §4.5). A latched value, no I/O.
+	snap.FirecrackerSnapshotFormat = s.FirecrackerSnapshotFormat()
 	// Observability-only engine tag (not a placement attribute).
 	if s.cfg.ContainerEngine != "" {
 		snap.ContainerEngine = s.cfg.ContainerEngine

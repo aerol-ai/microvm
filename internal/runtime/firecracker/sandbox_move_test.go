@@ -20,7 +20,7 @@ import (
 // Start, keeping the snapshot's vsock CID.
 func TestSandboxSnapshotMovesToAnotherWorker(t *testing.T) {
 	ctx := context.Background()
-	a, b := newDriverFixture(t), newDriverFixture(t)
+	a, b := moveNode(t), moveNode(t)
 	if _, err := a.driver.Create(ctx, models.CreateSandboxRequest{Image: "alpine:3.20", CPU: 1, MemoryMB: 128, DiskGB: 1, OverlaySizeGB: 1},
 		"sb-move", "tok", nil); err != nil {
 		t.Fatalf("Create on A: %v", err)
@@ -59,7 +59,7 @@ func TestSandboxSnapshotMovesToAnotherWorker(t *testing.T) {
 // file, a file a snapshot does not have, a memory file changed in transit.
 func TestSandboxSnapshotImportRefuses(t *testing.T) {
 	ctx := context.Background()
-	a := newDriverFixture(t)
+	a := moveNode(t)
 	if _, err := a.driver.Create(ctx, models.CreateSandboxRequest{Image: "alpine:3.20", CPU: 1, MemoryMB: 128, DiskGB: 1},
 		"sb-src", "tok", nil); err != nil {
 		t.Fatal(err)
@@ -101,7 +101,7 @@ func TestSandboxSnapshotImportRefuses(t *testing.T) {
 		{"a stranger's file", "sb-src", build([2]any{sandboxSnapshotManifestName, m}, [2]any{"../../etc/passwd", []byte("x")}), "not part of a sandbox snapshot"},
 		{"memory changed", "sb-src", build([2]any{sandboxSnapshotManifestName, m}, [2]any{sandboxSnapshotStateFileName, st}, [2]any{sandboxSnapshotMemoryFileName, changed}, [2]any{sandboxSnapshotRootfsFileName, root}), "integrity"},
 	} {
-		b := newDriverFixture(t)
+		b := moveNode(t)
 		err := b.driver.ImportSandboxSnapshot(ctx, tc.id, bytes.NewReader(tc.bundle))
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%s: err = %v, want it to mention %q", tc.name, err, tc.want)
@@ -118,7 +118,7 @@ func TestSandboxSnapshotImportRefuses(t *testing.T) {
 // A move that does not happen drops what the import put in place.
 func TestDropImportedSnapshot(t *testing.T) {
 	ctx := context.Background()
-	a, b := newDriverFixture(t), newDriverFixture(t)
+	a, b := moveNode(t), moveNode(t)
 	if _, err := a.driver.Create(ctx, models.CreateSandboxRequest{Image: "alpine:3.20", CPU: 1, MemoryMB: 128, DiskGB: 1}, "sb-drop", "tok", nil); err != nil {
 		t.Fatal(err)
 	}

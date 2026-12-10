@@ -227,7 +227,7 @@ func TestNoPushWhenTheAgentHoldsTheList(t *testing.T) {
 		{
 			name: "KVM move to another worker",
 			run: func(t *testing.T, tb *fakeGuestToolboxd) (*Driver, string) {
-				a, b := newDriverFixture(t), newDriverFixture(t)
+				a, b := moveNode(t), moveNode(t)
 				tb.wire(a.driver)
 				tb.wire(b.driver)
 				kvmCreate(t, a, "sb-move")

@@ -259,8 +259,11 @@ func (s *Service) snapshotMoverFor(sb *models.Sandbox) (snapshotMover, error) {
 // names target as the only node that may pull its bundle. lifetime is the
 // incarnation the leader chose to move, as for ReleaseForMove (R10). token
 // is the move's handoff token: the fence keeps it, so only a resume for
-// this release ends it early (ResumeMove).
-func (s *Service) ReleaseForSnapshotMove(ctx context.Context, id, target, lifetime, token string) string {
+// this release ends it early (ResumeMove). targetFormat is the snapshot
+// format the target's Firecracker writes: a KVM sandbox whose own format
+// it cannot load answers cluster.MoveNeedsConversionPrefix, and nothing is
+// stopped or fenced (moveFormatAnswer).
+func (s *Service) ReleaseForSnapshotMove(ctx context.Context, id, target, lifetime, token, targetFormat string) string {
 	id, target = strings.TrimSpace(id), strings.TrimSpace(target)
 	sb, err := s.store.Get(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
@@ -297,7 +300,7 @@ func (s *Service) ReleaseForSnapshotMove(ctx context.Context, id, target, lifeti
 		ctx = runtime.WithCheckpoint(ctx)
 	}
 	s.moveTargets.set(id, target)
-	out := s.stopOne(ctx, id, lifetime, releaseForSnapshot, token)
+	out := s.stopOne(ctx, id, lifetime, releaseForSnapshot, token, strings.TrimSpace(targetFormat))
 	if out != MoveReleased {
 		s.moveTargets.clear(id)
 	}

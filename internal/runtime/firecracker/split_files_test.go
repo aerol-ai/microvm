@@ -131,7 +131,10 @@ func TestSplitStopAndStart(t *testing.T) {
 	if c := client.snapshotCreate; c.MemFilePath != rootpolicy.FirecrackerSavedMemory || c.SnapshotPath != rootpolicy.FirecrackerSavedState {
 		t.Fatalf("CreateSnapshot wrote %s and %s, want the saved names", c.MemFilePath, c.SnapshotPath)
 	}
-	// A move of the stopped sandbox carries the folder sandboxd owns.
+	// A move of the stopped sandbox carries the folder sandboxd owns. This
+	// driver has no binary to probe, so its stop recorded no format: give it
+	// the one a KVM node would have.
+	rewriteManifest(t, d, "sb-ss", func(m *sandboxSnapshotManifest) { m.SnapshotFormat = "v9.0.0" })
 	if err := d.ExportSandboxSnapshot(ctx, "sb-ss", io.Discard); err != nil {
 		t.Fatalf("export: %v", err)
 	}
