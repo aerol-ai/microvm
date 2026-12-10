@@ -5,11 +5,11 @@
 # main's last push saved and, on a push to main, save it again under a new
 # key. The go command deletes a build cache entry only once it has gone
 # unused for 5 days (trimLimit in cmd/go/internal/cache/cache.go), so each
-# save carried every build of the last 5 days: go-tests (rest) saved
-# 2,948 MB on 2026-12-10 (run 48544527653), most of it builds of code that
-# had changed since. All of the repository's caches share GitHub's 10 GB.
-# Over it, GitHub evicts the caches used longest ago, and the kubernetes
-# job's cache, used least, went first.
+# save carried every build of the last 5 days: go-tests (rest) restored
+# 2,948 MB in run 48544527653, most of it builds of code that had changed
+# since. All of the repository's caches share GitHub's 10 GB. Over it,
+# GitHub evicts the caches used longest ago: in run 48516735920 both
+# go-race jobs found their caches gone.
 #
 # How: when the go command uses a build cache entry, it sets the entry's
 # mtime to now, but only when the mtime is an hour old or more (markUsed
