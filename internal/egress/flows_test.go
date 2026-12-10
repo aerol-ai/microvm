@@ -417,6 +417,7 @@ func TestFlowAfter(t *testing.T) {
 		{"a jiffy off each way", read(19*time.Millisecond, 0), read(0, 0), false},
 		{"further apart than two reads of one packet", read(20*time.Millisecond, 0), read(0, 0), true},
 		{"inside a slow read's window", read(110*time.Millisecond, 0), read(0, 100*time.Millisecond), false},
+		{"a slow later read of the same packet is not after", read(0, 100*time.Millisecond), read(0, 0), false},
 		{"past a slow read's window", read(120*time.Millisecond, 0), read(0, 100*time.Millisecond), true},
 		{"before", read(0, 0), read(40*time.Millisecond, 0), false},
 		{"no time", Flow{}, read(0, 0), false},

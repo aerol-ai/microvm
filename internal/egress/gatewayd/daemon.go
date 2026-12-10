@@ -101,6 +101,13 @@ type Daemon struct {
 	// counted one, or surely passed after it (countMark.samePacket): so the
 	// next holder's refusal counts even moments after the last holder's,
 	// under its name or, if no one's time surely holds it, as no one's.
+	// One case still drops a count. z's last refusal comes just before its
+	// detach, and a slow read counts it as no one's. If the next holder a
+	// is refused the same destination inside that slow read's time span,
+	// a's read names a sandbox where the mark names no one, and is not
+	// surely later, so it is taken for z's packet read again and a's
+	// refusal is not counted. a still gets its audit event; only the
+	// denied total is one short (TODOS.md).
 	counted map[egress.Elem]countMark
 
 	// lastContact is when sandboxd last sent a request (unix nanoseconds);

@@ -1503,6 +1503,17 @@ the skip.
   gateway then keeps the old sandbox's time at the address up to that
   Detach, so later reads too, not only those in the gap, file the next
   holder's refusals from the gap under it.
+- **A counter-only drop next to it (audit events are right):** z's last
+  refusal lands just before its Detach, and a slow flow read (a node with
+  a very large reject set) counts it as no one's
+  (`firewall_reject_unattributed`). If the next holder a is refused the
+  same destination inside that slow read's time span, gatewayd takes a's
+  refusal for z's packet read again: the count mark names no one, and
+  a's read is not surely later (`countMark.samePacket` in
+  `internal/egress/gatewayd/daemon.go`). a gets its audit event, but
+  `firewall_reject` is not counted for it. The slow read's window can't
+  tell the two packets apart, so there is no cheap fix; faster reads
+  narrow it.
 - **How big:** the gap runs from the free to the Detach landing: the
   teardown after `rt.Destroy`; or the die event's delivery, a Caddy call
   and the rule clears; or 5 s and more for a failed Detach. A refusal lands

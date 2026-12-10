@@ -18,7 +18,13 @@ const flowClockSlack = 50 * time.Millisecond
 
 // flowReadSpread is the most two reads of one packet can disagree on when
 // it passed: each read's count of the time left can be off by a jiffy, and
-// a jiffy is 10 ms at the most (HZ=100).
+// a jiffy is 10 ms at the most (HZ=100). That holds only while the
+// kernel's jiffies are current. A CPU stall (VM steal time, say) can leave
+// them further behind, and then a later read of one refusal looks like a
+// new one (Flow.After), so gatewayd counts it twice. That is the safe
+// side: a refusal no read can place goes in no sandbox's log, so the
+// denied counter is its only trace, and a wider spread would drop real
+// refusals from it instead.
 const flowReadSpread = 2 * 10 * time.Millisecond
 
 // Flow is one element of a dynamic flow set, credited to the sandbox that
