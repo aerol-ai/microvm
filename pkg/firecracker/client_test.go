@@ -278,19 +278,19 @@ func TestWrapperMethods_RequestShape(t *testing.T) {
 			method: http.MethodPut,
 			path:   "/snapshot/load",
 			body: SnapshotLoad{
-				SnapshotPath:        "/tmp/vm.snap",
-				MemBackend:          &MemoryBackend{BackendType: "File", BackendPath: "/tmp/vm.mem"},
-				EnableDiffSnapshots: true,
-				ResumeVM:            false,
-				NetworkOverrides:    []NetworkOverride{{IfaceID: "eth0", HostDevName: "tap1"}},
+				SnapshotPath:     "/tmp/vm.snap",
+				MemBackend:       &MemoryBackend{BackendType: "File", BackendPath: "/tmp/vm.mem"},
+				TrackDirtyPages:  true,
+				ResumeVM:         false,
+				NetworkOverrides: []NetworkOverride{{IfaceID: "eth0", HostDevName: "tap1"}},
 			},
 			invoke: func(ctx context.Context, c *Client) error {
 				return c.LoadSnapshot(ctx, SnapshotLoad{
-					SnapshotPath:        "/tmp/vm.snap",
-					MemBackend:          &MemoryBackend{BackendType: "File", BackendPath: "/tmp/vm.mem"},
-					EnableDiffSnapshots: true,
-					ResumeVM:            false,
-					NetworkOverrides:    []NetworkOverride{{IfaceID: "eth0", HostDevName: "tap1"}},
+					SnapshotPath:     "/tmp/vm.snap",
+					MemBackend:       &MemoryBackend{BackendType: "File", BackendPath: "/tmp/vm.mem"},
+					TrackDirtyPages:  true,
+					ResumeVM:         false,
+					NetworkOverrides: []NetworkOverride{{IfaceID: "eth0", HostDevName: "tap1"}},
 				})
 			},
 		},
@@ -432,6 +432,33 @@ func TestEnclaveSendsEveryField(t *testing.T) {
 
 // GetMachineConfig reads back what Firecracker reports, as Firecracker
 // names the fields.
+// The load asks for dirty-page tracking by the name Firecracker keeps,
+// track_dirty_pages, and never by the deprecated enable_diff_snapshots
+// (plans/firecracker-v1.18-kvm.md §3.1 fact 3). Checked on the raw bytes the
+// VMM receives, so a struct tag change cannot hide it.
+func TestLoadSnapshotSendsTrackDirtyPages(t *testing.T) {
+	var raw map[string]json.RawMessage
+	sock := startUDSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+			t.Errorf("decode load body: %v", err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	if err := New(sock).LoadSnapshot(context.Background(), SnapshotLoad{
+		SnapshotPath:    "snapshot.state",
+		MemBackend:      &MemoryBackend{BackendType: "File", BackendPath: "snapshot.memory"},
+		TrackDirtyPages: true,
+	}); err != nil {
+		t.Fatalf("LoadSnapshot: %v", err)
+	}
+	if got := string(raw["track_dirty_pages"]); got != "true" {
+		t.Fatalf("track_dirty_pages = %q in the load body %v, want true", got, raw)
+	}
+	if _, ok := raw["enable_diff_snapshots"]; ok {
+		t.Fatalf("the load body still sends the deprecated enable_diff_snapshots: %v", raw)
+	}
+}
+
 func TestGetMachineConfig(t *testing.T) {
 	sock := startUDSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/machine-config" || r.Method != http.MethodGet {

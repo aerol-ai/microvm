@@ -1200,7 +1200,7 @@ func TestCreate_SnapshotLoadPath(t *testing.T) {
 	}
 
 	// LoadSnapshot MUST have been called with the template's artifact
-	// paths and EnableDiffSnapshots true (the snapshot may be a base
+	// paths and TrackDirtyPages true (the snapshot may be a base
 	// for a future diff snapshot at sandbox-stop time).
 	if f.client.snapshotLoad == nil {
 		t.Fatal("LoadSnapshot was not called on snapshot-load path")
@@ -1213,8 +1213,8 @@ func TestCreate_SnapshotLoadPath(t *testing.T) {
 		f.client.snapshotLoad.MemBackend.BackendType != "File" {
 		t.Errorf("LoadSnapshot.MemBackend wrong: %+v", f.client.snapshotLoad.MemBackend)
 	}
-	if !f.client.snapshotLoad.EnableDiffSnapshots {
-		t.Error("LoadSnapshot.EnableDiffSnapshots = false, want true")
+	if !f.client.snapshotLoad.TrackDirtyPages {
+		t.Error("LoadSnapshot.TrackDirtyPages = false, want true")
 	}
 	if f.client.snapshotLoad.ResumeVM {
 		t.Error("LoadSnapshot.ResumeVM = true; driver must Resume explicitly so PR-B can hook PATCH-then-Resume")

@@ -46,9 +46,26 @@ type sandboxSnapshotManifest struct {
 	// Cold: the stop kept the disks and no memory (a Nitro VM, nitro.go),
 	// so Start boots the VM again from them, with VcpuCount and MemSizeMib.
 	// False (absent) in every KVM manifest: memory and state are there.
-	Cold       bool `json:"cold,omitempty"`
-	VcpuCount  int  `json:"vcpu_count,omitempty"`
-	MemSizeMib int  `json:"mem_size_mib,omitempty"`
+	Cold bool `json:"cold,omitempty"`
+	// VcpuCount and MemSizeMib are the VM's shape, as the VMM reported it
+	// at the stop (GET /machine-config): a Nitro start boots with it, and
+	// a KVM start whose binary cannot load the snapshot would boot from the
+	// kept disks with it. A KVM VM's shape is not always its sandbox
+	// record's: a snapshot clone runs with its template's. Zero in a KVM
+	// manifest written before the shape was recorded, or when the stop
+	// could not read it.
+	VcpuCount  int `json:"vcpu_count,omitempty"`
+	MemSizeMib int `json:"mem_size_mib,omitempty"`
+	// SnapshotFormat is the format of the state file this stop wrote: the
+	// format the VM's Firecracker writes, recorded when the VM was made
+	// (vmFacts). Start compares it with the binary's (snapshot_format.go).
+	// Empty in a manifest written before it, and for a VM made while the
+	// binary's format was unknown: Start then asks the binary.
+	SnapshotFormat firecracker.SnapshotFormat `json:"snapshot_format,omitempty"`
+	// DiskLayout is how the VM's disks were attached when its sandbox was
+	// made (vmFacts), as root_read_only and root_overlay. nil in a manifest
+	// written before it, or for a VM whose record had none: unknown.
+	*DiskLayout
 	// HostMAC is the MAC the host end of the VM's TAP had when it stopped.
 	// The saved memory holds it in the guest's ARP cache as its gateway's
 	// MAC, and Start makes the TAP again, which gets a new MAC unless it is
@@ -315,8 +332,13 @@ func isUnknownOp(err error) bool {
 	return errors.As(err, &rejected) && strings.Contains(rejected.msg, "unknown op")
 }
 
+// writeSandboxSnapshot saves a paused KVM VM: its memory and state, its
+// disks (writeStopDir), and a manifest with what the VM was made with
+// (vmFacts) and the shape the VMM reports now.
 func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, handle VMMHandle, client VMMClient, guestCID uint32, flush guestFlush, hostMAC string, allowed *[]int) error {
 	return d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(tmpDir string) (sandboxSnapshotManifest, []string, error) {
+		facts := d.vmFactsOf(sandboxID)
+		shape := d.stopShape(ctx, sandboxID, client)
 		tmpMem := filepath.Join(tmpDir, sandboxSnapshotMemoryFileName)
 		tmpState := filepath.Join(tmpDir, sandboxSnapshotStateFileName)
 		if err := d.createSnapshotArtifacts(ctx, client, handle.RunDir(), tmpMem, tmpState); err != nil {
@@ -337,11 +359,36 @@ func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, han
 			SnapshotChecksum: formatSnapshotChecksum(memDigest, stateDigest),
 			CreatedAt:        time.Now().UTC(),
 			GuestFlush:       flush,
-			NestedVirt:       d.vmNestedVirt(sandboxID),
+			NestedVirt:       facts.NestedVirt,
+			VcpuCount:        shape.VcpuCount,
+			MemSizeMib:       shape.MemSizeMib,
+			SnapshotFormat:   facts.SnapshotFormat,
+			DiskLayout:       facts.DiskLayout,
 			HostMAC:          hostMAC,
 			AllowedPorts:     allowed,
 		}, []string{tmpMem, tmpState}, nil
 	})
+}
+
+// stopShape is the paused VM's vCPUs and memory, as stopNitro reads them. A
+// failed read is logged and records no shape: the stop goes on, since the
+// restore takes the shape from the snapshot, and only a boot from the kept
+// disks would need it.
+func (d *Driver) stopShape(ctx context.Context, sandboxID string, client VMMClient) firecracker.MachineConfig {
+	mc, err := client.GetMachineConfig(ctx)
+	switch {
+	case err != nil:
+	case mc == nil:
+		err = errors.New("the VMM reported no machine config")
+	case mc.VcpuCount < 1 || mc.MemSizeMib < 1:
+		err = fmt.Errorf("the VMM reported %d vCPUs and %d MiB", mc.VcpuCount, mc.MemSizeMib)
+	}
+	if err != nil {
+		d.log().Warn("firecracker stop: could not read the VM's shape; the manifest records none",
+			"sandbox_id", sandboxID, "error", err)
+		return firecracker.MachineConfig{}
+	}
+	return firecracker.MachineConfig{VcpuCount: mc.VcpuCount, MemSizeMib: mc.MemSizeMib}
 }
 
 // writeStopDir writes a stopped sandbox's folder and puts it in place of
@@ -526,6 +573,16 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 		return nil, fmt.Errorf("firecracker runtime: start %s: it was stopped by a Nitro node, which keeps no memory to restore", sandboxID)
 	}
 	dir, memPath, statePath, snapshotRootfs, snapshotOverlay, _ := d.sandboxSnapshotPaths(sandboxID)
+	// Can the binary that runs now load this snapshot (snapshot_format.go)?
+	// Asked before anything is spawned or read in full, so a refusal
+	// leaves the stopped folder as it was.
+	check, err := d.checkStopSnapshot(ctx, sandboxID, manifest, statePath)
+	if err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
+	}
+	if !check.loadable {
+		return nil, fmt.Errorf("firecracker runtime: start %s: %s: %w", sandboxID, check.reason(), errSnapshotFormatMismatch)
+	}
 	if d.cfg.SnapshotVerifyOnLoad && manifest.SnapshotChecksum != "" {
 		if err := verifySnapshotChecksum(memPath, statePath, manifest.SnapshotChecksum); err != nil {
 			return nil, fmt.Errorf("firecracker runtime: start %s: snapshot integrity: %w", sandboxID, err)
@@ -552,6 +609,9 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	if err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: spawn handle: %w", sandboxID, err)
 	}
+	// The format the restored VM's next stop writes: this binary's, read
+	// after the spawn, as Create does (spawnSnapshotFormat).
+	spawnFormat := d.spawnSnapshotFormat()
 	committed := false
 	defer func() {
 		if committed {
@@ -687,7 +747,13 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	}
 	d.probeToolboxTCP(ctx, "start", sandboxID, slot, true)
 
-	d.register(sandboxID, client, handle, manifest.VsockCID, true, manifest.NestedVirt)
+	// The restored VM keeps the CPU and disks it was saved with, and runs
+	// under this binary, whose format its next stop writes.
+	d.register(sandboxID, client, handle, manifest.VsockCID, true, vmFacts{
+		NestedVirt:     manifest.NestedVirt,
+		SnapshotFormat: spawnFormat,
+		DiskLayout:     manifest.DiskLayout,
+	})
 	d.noteKeptNestedVirt(sandboxID, manifest.NestedVirt)
 
 	tapCommitted = true
@@ -735,8 +801,8 @@ func (d *Driver) configureSandboxSnapshotRestore(ctx context.Context, client VMM
 			BackendType: "File",
 			BackendPath: snapshotMemoryPath,
 		},
-		EnableDiffSnapshots: true,
-		ResumeVM:            false,
+		TrackDirtyPages: true,
+		ResumeVM:        false,
 		NetworkOverrides: []firecracker.NetworkOverride{{
 			IfaceID:     primaryIfaceID,
 			HostDevName: slot.TapName,

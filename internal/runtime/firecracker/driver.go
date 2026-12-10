@@ -42,6 +42,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -167,9 +168,11 @@ type Driver struct {
 	clients  map[string]VMMClient // sandbox-id -> API client
 	vmms     map[string]VMMHandle // sandbox-id -> VMM handle (for Destroy)
 	guestCID map[string]uint32    // sandbox-id -> CID baked into the running guest
-	// nestedVirt is each running VM's nested-virtualization record, what
-	// its stop snapshot saves (nested_virt.go).
-	nestedVirt map[string]firecracker.NestedVirt
+	// facts is what each running VM was made with: its nested-
+	// virtualization record (nested_virt.go), its binary's snapshot format
+	// (snapshot_format.go) and its disk layout. Its stop snapshot saves
+	// them (vm_facts.go).
+	facts map[string]vmFacts
 	// staleTemplates holds the ids of templates already logged as saved
 	// under the other nested-virtualization setting (noteStaleTemplate).
 	staleTemplates sync.Map
@@ -202,6 +205,16 @@ type Driver struct {
 	// without adding signal.
 	runtimeHealth string
 	healthReady   bool
+
+	// probe is what the Firecracker binary said about itself: its version
+	// and the snapshot format it writes (snapshot_format.go). probeReady
+	// is the latch, set once probe holds an answer; probeMu lets one
+	// caller run the binary at a time. probeKicked is when the create path
+	// last started a background probe (UnixNano), which spaces them out.
+	probeMu     sync.Mutex
+	probeReady  atomic.Bool
+	probe       atomic.Pointer[firecrackerProbe]
+	probeKicked atomic.Int64
 
 	verifyMu          sync.Mutex
 	verifiedSnapshots map[snapshotVerifyKey]*snapshotVerifyEntry
@@ -434,7 +447,7 @@ func New(cfg Config, logger *slog.Logger) *Driver {
 		vmms:     make(map[string]VMMHandle),
 		guestCID: make(map[string]uint32),
 
-		nestedVirt:    make(map[string]firecracker.NestedVirt),
+		facts:         make(map[string]vmFacts),
 		frozenAdopted: make(map[string]frozenAdoption),
 		nitroEnded:    make(map[string]firecracker.MachineConfig),
 		guestMeasures: make(map[string]guestMeasure),
@@ -886,6 +899,14 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 	handle, err := d.spawn(d.cfg, allocID)
 	if err != nil {
 		return nil, fmt.Errorf("firecracker runtime: spawn handle: %w", err)
+	}
+	// The format this VM's stop snapshot will be in (snapshot_format.go):
+	// the latched probe's, checked with one stat of the binary; no exec.
+	// After the spawn, so a binary replaced before it reads as changed.
+	// A Nitro VM keeps no memory, so it records none.
+	var spawnFormat firecracker.SnapshotFormat
+	if !d.nitro() {
+		spawnFormat = d.spawnSnapshotFormat()
 	}
 	vmmStarted := false
 	cleanupVMM := func() {
@@ -1380,17 +1401,22 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 	nitroHeld = false  // the VM's now; Stop and Destroy give it back
 	tapRemoved = false // sandbox-owned now; Destroy will remove
 	// A cold boot got this node's setting (configureVMM); a clone has the
-	// CPU its template was saved with.
-	vmNestedVirt := d.hostNestedVirt()
+	// CPU its template was saved with. The disk layout is the boot's (a
+	// root of its own, or a template boot's), or a clone's template's.
+	facts := vmFacts{NestedVirt: d.hostNestedVirt(), SnapshotFormat: spawnFormat}
+	if !d.nitro() {
+		facts.DiskLayout = boot.layout()
+	}
 	if snapshotLoadPath {
-		vmNestedVirt = snapshotInfo.SnapshotNestedVirt
+		facts.NestedVirt = snapshotInfo.SnapshotNestedVirt
+		facts.DiskLayout = loadedLayout(snapshotInfo)
 	}
 	if measured != nil {
 		// Before register, which records it with the VM: the measure,
 		// with the wrapped disk key the guest's first boot made.
 		d.setGuestMeasure(allocID, measured.measure)
 	}
-	d.register(allocID, client, handle, handshakeCID, true, vmNestedVirt)
+	d.register(allocID, client, handle, handshakeCID, true, facts)
 
 	return &models.SandboxRuntimeState{
 		SandboxID: allocID,
@@ -1597,7 +1623,7 @@ func (d *Driver) verifyTemplateSnapshot(ctx context.Context, snap *TemplateResol
 // fault later. The check is gated by SnapshotVerifyOnLoad so operators
 // can bypass it for raw-load-cost benchmarking.
 //
-// EnableDiffSnapshots=true is set unconditionally: it costs nothing
+// TrackDirtyPages=true is set unconditionally: it costs nothing
 // on the first load and is required for PR-B's per-clone CoW
 // (writes hit a dirty bitmap rather than the shared memory file).
 // ResumeVM=false keeps the clone paused so Create's caller controls
@@ -1656,8 +1682,8 @@ func (d *Driver) configureVMMForLoad(ctx context.Context, client VMMClient, snap
 			BackendType: "File",
 			BackendPath: snapshotMemoryPath,
 		},
-		EnableDiffSnapshots: true,
-		ResumeVM:            false,
+		TrackDirtyPages: true,
+		ResumeVM:        false,
 		NetworkOverrides: []firecracker.NetworkOverride{{
 			IfaceID:     primaryIfaceID,
 			HostDevName: slot.TapName,
@@ -2378,24 +2404,17 @@ func (d *Driver) validateVMGenIDCapability(ctx context.Context) error {
 }
 
 // requireFirecrackerVersion checks the binary is at least the version
-// that what (a feature, named in the error) needs.
+// that what (a feature, named in the error) needs. It reads the probe the
+// daemon start latched (snapshot_format.go), so the vmgenid and Nitro
+// checks and the snapshot format share one run of the binary.
 func (d *Driver) requireFirecrackerVersion(ctx context.Context, what string, wantMajor, wantMinor, wantPatch int) error {
-	out, err := exec.CommandContext(ctx, d.cfg.FirecrackerBinary, "--version").CombinedOutput()
+	p, err := d.firecrackerProbeNow(ctx)
 	if err != nil {
-		return fmt.Errorf("firecracker runtime: %s capability check failed to exec %q --version: %w",
-			what, d.cfg.FirecrackerBinary, err)
+		return fmt.Errorf("firecracker runtime: %s capability check %w", what, err)
 	}
-	m := firecrackerVersionRE.FindStringSubmatch(string(out))
-	if len(m) != 4 {
-		return fmt.Errorf("firecracker runtime: %s capability check could not parse firecracker version from %q",
-			what, strings.TrimSpace(string(out)))
-	}
-	gotMajor, _ := strconv.Atoi(m[1])
-	gotMinor, _ := strconv.Atoi(m[2])
-	gotPatch, _ := strconv.Atoi(m[3])
-	if versionLess(gotMajor, gotMinor, gotPatch, wantMajor, wantMinor, wantPatch) {
+	if versionLess(p.major, p.minor, p.patch, wantMajor, wantMinor, wantPatch) {
 		return fmt.Errorf("firecracker runtime: %s requires Firecracker >= %d.%d.%d, found %d.%d.%d",
-			what, wantMajor, wantMinor, wantPatch, gotMajor, gotMinor, gotPatch)
+			what, wantMajor, wantMinor, wantPatch, p.major, p.minor, p.patch)
 	}
 	return nil
 }

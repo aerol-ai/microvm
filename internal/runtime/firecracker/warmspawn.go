@@ -86,7 +86,7 @@ type WarmHandle interface {
 //  5. Stage every file LoadSnapshot opens into the run dir: the
 //     snapshot memory and state, the template rootfs, and the overlay
 //     placeholder when the template has one.
-//  6. LoadSnapshot with EnableDiffSnapshots=true, ResumeVM=false,
+//  6. LoadSnapshot with TrackDirtyPages=true, ResumeVM=false,
 //     rebinding eth0 to the warm TAP via network_overrides.
 //  7. Return the handle without resuming — the Acquire code transfers
 //     the TAP owner and resumes.
@@ -180,6 +180,9 @@ func (d *Driver) WarmSpawn(ctx context.Context, req WarmSpawnRequest) (WarmHandl
 	if err != nil {
 		return nil, fmt.Errorf("firecracker warm-spawn: spawn handle: %w", err)
 	}
+	// The format the slot's VM writes, read now, when it is spawned: the
+	// claim, on the create path, takes it from the slot (snapshot_format.go).
+	format := d.spawnSnapshotFormat()
 	// The cleanup closure is captured before any subsequent step so
 	// every error path below can flip cleanupNeeded=true and let
 	// defer do the work — same flag-and-defer pattern Driver.Create
@@ -230,7 +233,7 @@ func (d *Driver) WarmSpawn(ctx context.Context, req WarmSpawnRequest) (WarmHandl
 		}
 	}
 
-	// Step 4: LoadSnapshot. EnableDiffSnapshots=true unconditionally
+	// Step 4: LoadSnapshot. TrackDirtyPages=true unconditionally
 	// (matches Driver.configureVMMForLoad — costs nothing on the
 	// first load, required for CoW). ResumeVM=false keeps the VMM
 	// paused so the Acquire code can PATCH per-sandbox state on top
@@ -299,8 +302,8 @@ func (d *Driver) WarmSpawn(ctx context.Context, req WarmSpawnRequest) (WarmHandl
 			BackendType: "File",
 			BackendPath: snapshotMemoryPath,
 		},
-		EnableDiffSnapshots: true,
-		ResumeVM:            false,
+		TrackDirtyPages: true,
+		ResumeVM:        false,
 		NetworkOverrides: []firecracker.NetworkOverride{{
 			IfaceID:     primaryIfaceID,
 			HostDevName: tapSlot.TapName,
@@ -332,7 +335,8 @@ func (d *Driver) WarmSpawn(ctx context.Context, req WarmSpawnRequest) (WarmHandl
 	cleanupNeeded = false
 	tapRemoved = true
 	tapReleased = true
-	return &warmHandle{handle: handle, driver: d, slotID: req.SlotID, tapName: tapSlot.TapName, tapOwner: req.SlotID, rootOverlay: rootOverlay}, nil
+	return &warmHandle{handle: handle, driver: d, slotID: req.SlotID, tapName: tapSlot.TapName, tapOwner: req.SlotID,
+		rootOverlay: rootOverlay, format: format}, nil
 }
 
 // warmHandle wraps a VMMHandle and exposes only the narrow surface
@@ -359,12 +363,16 @@ type warmHandle struct {
 	// rootOverlay: the slot was loaded from a snapshot whose guest has a
 	// writable root, with its own copy of the overlay image in its jail.
 	rootOverlay bool
+	// format is the snapshot format the slot's VM writes, read when it was
+	// spawned (spawnSnapshotFormat).
+	format firecracker.SnapshotFormat
 }
 
-func (w *warmHandle) APISocket() string    { return w.handle.APISocket() }
-func (w *warmHandle) hasRootOverlay() bool { return w.rootOverlay }
-func (w *warmHandle) RunDir() string       { return w.handle.RunDir() }
-func (w *warmHandle) Pid() int             { return w.handle.Pid() }
+func (w *warmHandle) APISocket() string                          { return w.handle.APISocket() }
+func (w *warmHandle) hasRootOverlay() bool                       { return w.rootOverlay }
+func (w *warmHandle) snapshotFormat() firecracker.SnapshotFormat { return w.format }
+func (w *warmHandle) RunDir() string                             { return w.handle.RunDir() }
+func (w *warmHandle) Pid() int                                   { return w.handle.Pid() }
 
 // Kill ends the warm VM through its own handle: in privilege mode split
 // that is the root helper's kill (splitVMM.Kill), as a signal from sandboxd

@@ -1,0 +1,84 @@
+package firecracker
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+)
+
+// SnapshotFormat is the data format version of a Firecracker snapshot's
+// state file, as Firecracker prints it: "v12.0.0". A binary writes one
+// format (`firecracker --snapshot-version`) and loads only the formats its
+// rule allows (CanLoad), so a VM saved by one Firecracker may not load
+// under another (plans/firecracker-v1.18-kvm.md §3.1 fact 1).
+type SnapshotFormat string
+
+// SnapshotFormatUnknown: the format was not recorded (a save from before
+// AerolVM recorded it) or the binary could not be asked.
+const SnapshotFormatUnknown SnapshotFormat = ""
+
+// snapshotFormatRE finds a format in Firecracker's output. It is loose on
+// purpose (any "v1.2.3" in the text), as the driver's version match is:
+// Firecracker prints "v12.0.0" on a line of its own.
+var snapshotFormatRE = regexp.MustCompile(`\bv?(\d+)\.(\d+)\.(\d+)\b`)
+
+// ParseSnapshotFormat reads a format from what `firecracker
+// --snapshot-version` or `--describe-snapshot` printed, and returns it as
+// "vMAJOR.MINOR.PATCH", so two formats compare as strings. false when the
+// output names none.
+func ParseSnapshotFormat(out string) (SnapshotFormat, bool) {
+	major, minor, patch, ok := formatParts(out)
+	if !ok {
+		return SnapshotFormatUnknown, false
+	}
+	return SnapshotFormat(fmt.Sprintf("v%d.%d.%d", major, minor, patch)), true
+}
+
+// CanLoad is Firecracker's own load rule (src/vmm/src/snapshot/mod.rs): a
+// binary whose format is f loads a snapshot of the same major version whose
+// minor version is not newer than f's. The patch version does not count.
+// An unknown format on either side cannot be judged, so it is false: the
+// caller asks the binary instead, or refuses.
+func (f SnapshotFormat) CanLoad(snapshot SnapshotFormat) bool {
+	if f == SnapshotFormatUnknown || snapshot == SnapshotFormatUnknown {
+		return false
+	}
+	if f == snapshot {
+		return true
+	}
+	binMajor, binMinor, ok := f.recorded()
+	if !ok {
+		return false
+	}
+	snapMajor, snapMinor, ok := snapshot.recorded()
+	if !ok {
+		return false
+	}
+	return binMajor == snapMajor && snapMinor <= binMinor
+}
+
+// recorded is f's major and minor version when f is in the form
+// ParseSnapshotFormat writes. Anything else was not recorded by AerolVM, and
+// is not judged.
+func (f SnapshotFormat) recorded() (major, minor uint64, ok bool) {
+	major, minor, patch, ok := formatParts(string(f))
+	if !ok || string(f) != fmt.Sprintf("v%d.%d.%d", major, minor, patch) {
+		return 0, 0, false
+	}
+	return major, minor, true
+}
+
+func formatParts(s string) (major, minor, patch uint64, ok bool) {
+	m := snapshotFormatRE.FindStringSubmatch(s)
+	if m == nil {
+		return 0, 0, 0, false
+	}
+	var err [3]error
+	major, err[0] = strconv.ParseUint(m[1], 10, 32)
+	minor, err[1] = strconv.ParseUint(m[2], 10, 32)
+	patch, err[2] = strconv.ParseUint(m[3], 10, 32)
+	if err[0] != nil || err[1] != nil || err[2] != nil {
+		return 0, 0, 0, false
+	}
+	return major, minor, patch, true
+}
