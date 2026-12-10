@@ -326,10 +326,12 @@ func TestDaemonFlowReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := netip.MustParseAddr("203.0.113.7")
-	_ = be.Apply([]egress.Op{
-		{Set: egress.SetRejectedFlows, Elems: []egress.Elem{{Src: lo, Dst: dst, Port: 9000}}},
-		{Set: egress.SetLearnFlows, Elems: []egress.Elem{{Src: learnIP, Dst: dst, Port: 5432}}},
-	})
+	// Packets a little after the attach: the read places a packet only
+	// when it is surely inside one holder's time (50 ms clock slack).
+	time.Sleep(100 * time.Millisecond)
+	at := time.Now()
+	be.Refresh(egress.SetRejectedFlows, egress.Elem{Src: lo, Dst: dst, Port: 9000}, at)
+	be.Refresh(egress.SetLearnFlows, egress.Elem{Src: learnIP, Dst: dst, Port: 5432}, at)
 	r.d.readFlows()
 	r.d.readFlows() // a second read must not duplicate the audit event
 	var rejects int

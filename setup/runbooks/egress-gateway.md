@@ -52,7 +52,7 @@ Networking dashboard (`setup/grafana/d7-ingress-networking.json`).
 | `aerolvm_egress_gateway_sync_age_seconds` | Time since sandboxd last replaced the gateway's whole state; `-1` = never. |
 | `aerolvm_egress_fqdn_sandboxes` | Gateway-mode sandboxes the gateway is filtering. |
 | `aerolvm_egress_held_sandboxes` | Gateway-mode sandboxes held without egress. |
-| `aerolvm_egress_denied_total{key=<reason>}` | Denials by reason. Exact even when audit events drop. The label is the reason only, never a sandbox, address or host. See [RefusedCallers](#refusedcallers) for `unknown_source` and `binary_unknown`. |
+| `aerolvm_egress_denied_total{key=<reason>}` | Denials by reason. Exact even when audit events drop. The label is the reason only, never a sandbox, address or host. See [RefusedCallers](#refusedcallers) for `unknown_source` and `binary_unknown`, and [UnattributedRejects](#unattributedrejects) for `firewall_reject_unattributed`. |
 | `aerolvm_egress_attach_failed_total` | Failed attaches (each one a 503 create or a held sandbox). |
 | `aerolvm_egress_layout_lost_total` | Table rebuilds after the nft table vanished. |
 | `aerolvm_egress_profile_apply_failed_total` | Sandboxes a changed egress profile could not be applied to (each one held until the next pass succeeds). |
@@ -222,6 +222,31 @@ look:
    address that is not a gateway-mode sandbox before it reaches the
    gateway, so a steady rate there points at a firewall that is out of step
    with the gateway. Check [TableLost](#tablelost) and the gateway log.
+
+## UnattributedRejects
+
+`aerolvm_egress_denied_total{key="firewall_reject_unattributed"}` counts
+packets the firewall refused (another port or protocol) that the gateway
+did not put in any sandbox's audit log. The refusal still happened; only
+the audit record is missing.
+
+The firewall notes each refused flow with its source address, and the
+gateway reads those notes every 2 seconds. Addresses are reused as
+sandboxes come and go, so the gateway files a note under the sandbox that
+held the address when the packet was sent, never under whoever holds it at
+the read. It keeps that history only in memory. A note is counted here
+instead when it can't be placed for sure:
+
+- the address changed hands within about 50 ms of the packet;
+- the address passed to a new sandbox before the old one was detached, so
+  the note could be either one's;
+- the gateway restarted, and the packet was sent before sandboxd synced it
+  again.
+
+A short burst after a gateway restart is normal. A steady rate with no
+restarts points at sandboxes that reach a recycled address before the old
+sandbox's detach lands: check the attach and detach errors in the sandboxd
+log ([AttachFailures](#attachfailures)).
 
 The gateway does not cap or slow callers it cannot place; each is answered
 and closed, and the proxy's drain of a refused connection has its own small

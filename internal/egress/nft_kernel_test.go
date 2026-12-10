@@ -326,6 +326,48 @@ func TestKernelDataPath(t *testing.T) {
 			t.Fatalf("rejected_flows = %+v, %v", flows, err)
 		}
 	})
+	// ReadFlows dates each element by the time it has left: the kernel must
+	// report it, and every packet must set it back to FlowSetTTL.
+	t.Run("a rejected flow's time left counts from its last packet", func(t *testing.T) {
+		left := func() time.Duration {
+			flows, err := NewNFTBackend().List(SetRejectedFlows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range flows {
+				if e.Src == sbx && e.Dst == netip.MustParseAddr(kRemoteIP) && e.Port == 9000 {
+					if e.Timeout <= 0 || e.Timeout > FlowSetTTL {
+						t.Fatalf("time left %v, want in (0, %v]", e.Timeout, FlowSetTTL)
+					}
+					return e.Timeout
+				}
+			}
+			t.Fatalf("no rejected_flows element for %s: %+v", remote9000, flows)
+			return 0
+		}
+		before := left()
+		time.Sleep(1500 * time.Millisecond)
+		mid := left()
+		if mid > before-time.Second {
+			t.Fatalf("time left %v, then %v 1.5 s later: it must count down", before, mid)
+		}
+		if got := dialFromSandbox(t, remote9000); got != "REFUSED" {
+			t.Fatalf("got %s, want REFUSED", got)
+		}
+		if after := left(); after < mid+time.Second {
+			t.Fatalf("time left %v after a new packet (was %v): the packet must reset it", after, mid)
+		}
+		time.Sleep(100 * time.Millisecond)
+		flows, err := g.ReadFlows(SetRejectedFlows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range flows {
+			if f.Src == sbx && f.Port == 9000 && f.SandboxID != "sb" {
+				t.Fatalf("flow %+v not credited to sb", f)
+			}
+		}
+	})
 	t.Run("allow CIDR forwards directly", func(t *testing.T) {
 		if err := g.Update(Spec{ID: "sb", IP: sbx, AllowOut: []string{"pypi.org", kRemoteIP + "/32"}}); err != nil {
 			t.Fatal(err)

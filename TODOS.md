@@ -1432,6 +1432,27 @@ the skip.
 
 ---
 
+## A firewall_reject audit record is dated when sandboxd got it, not when the refusal happened (audit, egress)
+
+- **What:** the egress gateway now dates each `firewall_reject` event with
+  the refusal's estimated time (the flow element's time left;
+  `Gateway.ReadFlows` in `internal/egress/flows.go`). sandboxd ignores
+  the event's time: `emitEgressDecision` in
+  `internal/service/egress_gateway.go` stamps `time.Now()`, so the audit
+  record can be up to one flow read (2 s) plus delivery later than the
+  refusal. The other gateway decisions (DNS, proxy) are dated by sandboxd
+  the same way.
+- **Why left out:** using the event's time changes what the hash-chained
+  audit log stores. Records would no longer be in time order within a
+  chain, and readers that page or window by time (the sealed probe's
+  window, #1730) would need a look.
+- **Fix ideas:** pass `ev.Time` into `emitEgressDecision` and store it as
+  a separate "event time" field next to the record's own time, leaving the
+  chain order as it is.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
 ## Peer-call errors keep the peer's URL; strip it in one place (API, cluster)
 
 - **What:** net/http's `*url.Error` puts the request's URL, a peer's

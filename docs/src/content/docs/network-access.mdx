@@ -245,6 +245,8 @@ The reasons you can see:
 | `conn_cap` | The sandbox has too many connections open through the filter. |
 | `upstream_proxy_unavailable` | The operator's outbound proxy could not be reached (private networks only). |
 
+A `firewall_reject` record always belongs to the sandbox that was refused. Sandboxes reuse network addresses as they come and go, so the server checks when each refusal happened and files it under the sandbox that had the address at that moment. It never shows one sandbox another sandbox's refusals. A refusal it cannot place for sure, such as one made just as an address changed hands, is counted for the server's operator but kept out of every sandbox's log.
+
 The log comes a page at a time. Pass `nextCursor` back as `cursor` to read older pages.
 
 ## Who can reach the sandbox from outside

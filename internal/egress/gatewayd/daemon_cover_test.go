@@ -284,7 +284,8 @@ func TestHeartbeatKernelWriteFailures(t *testing.T) {
 
 // TestReadFlowsSkipsStrangers (C9, F3): flows from sources the gateway
 // doesn't hold, or from a sandbox that isn't learning, produce no audit
-// event and no recording; dedupe entries age out.
+// event and no recording (a stranger's refusal is only counted); dedupe
+// entries age out.
 func TestReadFlowsSkipsStrangers(t *testing.T) {
 	be := egress.NewMemBackend()
 	d := newIdleDaemon(t, t.TempDir(), be)
@@ -293,13 +294,14 @@ func TestReadFlowsSkipsStrangers(t *testing.T) {
 	}
 	stranger := netip.MustParseAddr("127.0.0.9")
 	dst := netip.MustParseAddr("203.0.113.7")
-	if err := be.Apply([]egress.Op{
-		{Set: egress.SetRejectedFlows, Elems: []egress.Elem{{Src: stranger, Dst: dst, Port: 9000}}},
-		{Set: egress.SetLearnFlows, Elems: []egress.Elem{{Src: stranger, Dst: dst, Port: 5432}, {Src: lo, Dst: dst, Port: 5432}}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	stale := egress.Elem{Src: lo, Dst: dst, Port: 1}
+	// Packets a little after the attach: the read places a packet only
+	// when it is surely inside one holder's time (50 ms clock slack).
+	time.Sleep(100 * time.Millisecond)
+	at := time.Now()
+	be.Refresh(egress.SetRejectedFlows, egress.Elem{Src: stranger, Dst: dst, Port: 9000}, at)
+	be.Refresh(egress.SetLearnFlows, egress.Elem{Src: stranger, Dst: dst, Port: 5432}, at)
+	be.Refresh(egress.SetLearnFlows, egress.Elem{Src: lo, Dst: dst, Port: 5432}, at)
+	stale := seenFlow{id: "sb", el: egress.Elem{Src: lo, Dst: dst, Port: 1}}
 	d.statsMu.Lock()
 	d.seenRejected[stale] = time.Now().Add(-10 * time.Minute)
 	d.statsMu.Unlock()
@@ -311,6 +313,10 @@ func TestReadFlowsSkipsStrangers(t *testing.T) {
 	}
 	if n := d.DeniedCounts()["firewall_reject"]; n != 0 {
 		t.Fatalf("firewall_reject = %d", n)
+	}
+	d.readFlows() // the stranger is counted once, not on every read
+	if n := d.DeniedCounts()[reasonUnattributed]; n != 1 {
+		t.Fatalf("%s = %d, want 1", reasonUnattributed, n)
 	}
 	d.statsMu.Lock()
 	_, kept := d.seenRejected[stale]

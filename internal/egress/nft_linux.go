@@ -31,7 +31,7 @@ const layoutVersion = 3
 // Dynamic flow sets are sized explicitly so a full set is a known state (S10).
 const (
 	flowSetSize   = 65536
-	flowSetTTL    = 2 * time.Minute
+	flowSetTTL    = FlowSetTTL // ReadFlows dates each element by it
 	meterTTL      = 10 * time.Second
 	meterRate     = 20
 	meterBurst    = 100
