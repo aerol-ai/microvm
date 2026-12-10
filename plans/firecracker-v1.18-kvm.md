@@ -1,10 +1,12 @@
 # Plan: Firecracker v1.18.0 on the KVM backend
 
-Status: **DRAFT, revision 3, awaiting the owner's acceptance**
+Status: **DRAFT, revision 4, awaiting the owner's acceptance**
 Owner: firecracker runtime + service
 Dates: first draft 2026-12-09. Revision 2 on 2026-12-10, after review and
 the owner's answers to Q5–Q10. Revision 3 on 2026-12-11, after the second
-review and the owner's answers to P1, Q1–Q4, Q11 and Q12.
+review and the owner's answers to P1, Q1–Q4, Q11 and Q12. Revision 4,
+the same day, makes the third review's text fixes (auth, `convert`,
+Terraform bytes, runbook).
 Checked against: `main` at 514306e2c443c216607168e2cfeb455e0a0ebd19. Line
 numbers are from that commit. Function names are the stable anchor.
 Replaces: owner requirement **R18** ("the KVM backend keeps v1.15.1") and
@@ -145,7 +147,7 @@ Options considered and dropped:
    A fresh boot has no memory to bring back. Every guest's /tmp is a tmpfs
    (`internal/runtime/firecracker/assets/toolboxd-init.sh:29`); in a
    template guest "every write outside /tmp lands on the overlay disk"
-   (`cmd/toolboxd/root_overlay.go:21`). So /tmp lives only in memory.
+   (`cmd/toolboxd/root_overlay.go:20`). So /tmp lives only in memory.
    The agent's exec API (`POST /process/execute`, `cmd/toolboxd/main.go:631`)
    runs a command through a shell it looks for (`detectShell`, called at
    `main.go:941`).
@@ -261,18 +263,18 @@ Options considered and dropped:
     `operator/internal/controller/aerol.go:12`). A server reaches one node
     over mTLS for a node-scoped call, as `clusterNodeAuditExport` does
     (`pkg/api/v1/cluster_nodes.go:66`).
-20. **Starts and quota.** `startSandboxLocked` checks the team's quota
+18. **Starts and quota.** `startSandboxLocked` checks the team's quota
     (`checkTeamQuotaForStart`, `service.go:4379`) and takes a `startCause`
     (:4304); `startForRestart` already keeps `LastActiveAt`, so a restart
     is not activity.
-18. **Jail and seccomp.** The jailer gets `--id`, `--exec-file`, `--uid`,
+19. **Jail and seccomp.** The jailer gets `--id`, `--exec-file`, `--uid`,
     `--gid`, `--chroot-base-dir`, then `--api-sock`
     (`jailerArgv`, `internal/runtime/firecracker/jailer.go:94`). No
     `--no-seccomp` or `--seccomp-filter` is passed anywhere, so
     Firecracker's built-in seccomp filter is on. Every boot hides nested
     virtualization with `PUT /cpu-config` (`configureGuestCPU`,
     `internal/runtime/firecracker/nested_virt.go:64-68`).
-19. **User-facing snapshots are not affected.** `CreateSnapshot` exports
+20. **User-facing snapshots are not affected.** `CreateSnapshot` exports
     the disk only, so it doesn't depend on the Firecracker version.
 
 ## 4. Design
@@ -484,14 +486,19 @@ each one once, so the stop syncs it.
 
 - **On the node:** `POST /v1/node/upgrade-prepare` starts a run and
   `GET /v1/node/upgrade-prepare` reads its progress, at the node's local
-  admin URL (fact 15). Unlike the single-node upgrade routes, they answer
-  in cluster mode too. The `BeforeStop` hook and a new
-  `sandboxd upgrade prepare` command use them.
+  admin URL (fact 15). They sit under `op` (`permFleet`), as the
+  single-node upgrade routes do (`pkg/api/v1/routes.go:360-363`). Unlike
+  those routes, they answer in cluster mode too. The `BeforeStop` hook
+  and a new `sandboxd upgrade prepare` command use them.
 - **Through the cluster:** `POST` and `GET /v1/cluster/nodes/{id}/upgrade-prepare`,
   under `op` (`permFleet`), start-then-poll like the node upgrade routes.
   A server forwards the call to node `{id}` over mTLS, as
   `clusterNodeAuditExport` does, through a new internal route on the
   node. It takes no sandbox IDs: the node acts only on its own sandboxes.
+- **The internal route** sits under `internalOp` and takes only a
+  server's certificate, as `clusterInternalAuditExport` does
+  (`pkg/api/v1/cluster_nodes.go:104-108`): only a server forwards an
+  operator's call, so a worker's or gateway's certificate gets 403.
 
 Who runs it, before anything is replaced:
 
@@ -600,17 +607,40 @@ the upgrader. Another sandboxd build is already refused
 - **After a refusal** the existing rule holds: the sandbox starts again
   where it was. On the source it restores, or boots fresh by §4.2.
 
-**Convert on its own node (D10).** When the source answers
-`needs_conversion` and no live node's heartbeat names a format that can
-load it, the leader sends the source a new move action, `convert`. Under
-the sandbox's lifecycle lock, the source checks the sandbox still needs it,
-then:
+**Convert on its own node (D10).** The leader sends the source a new
+move action, `convert`, only when all of these hold: the source answered
+`needs_conversion`; no live node's heartbeat names a format that can load
+the sandbox's own format; and some live target's format can load the
+source node's own format, so the converted sandbox can then move. When no
+live target can load the source node's format either, converting would
+not help: the sandbox "cannot move yet", as today, and the leader sends
+no `convert` that would leave it stuck again on the next pass.
 
-- **a running sandbox:** stops it (its old VMM writes the old format) and
-  starts it at once. The binary can't load the old format, so the start
-  boots fresh by §4.2. It runs again, now in a VM of the node's own binary.
+`convert` carries `Incarnations` like every move action (R10,
+`MoveAction`, `internal/cluster/decommission.go:200-205`). Under the
+sandbox's lifecycle lock, the source checks the lifetime and that the
+sandbox still needs converting. It then runs the conversion detached from
+the leader's request and answers `converting` at once. A repeat `convert`
+for a sandbox whose conversion is still running answers `converting`
+again and starts nothing. The steps:
+
+- **a running sandbox:** stops it (its old VMM writes the old format) with
+  a new stop reason, `format_conversion`, and starts it at once. The
+  binary can't load the old format, so the start boots fresh by §4.2. It
+  runs again, now in a VM of the node's own binary. A crash between the
+  stop and the start leaves it stopped with reason `format_conversion`.
+  The source answers `needs_conversion` for a sandbox stopped with that
+  reason, so the leader's next pass sends `convert` again, and it
+  finishes the job with a start before the sandbox moves.
+  The stop may skip writing the memory file, since this binary can't load
+  it; its disks are synced first (§4.3) as for any stop.
 - **a stopped sandbox:** starts it (a fresh boot) and stops it again, now
-  in the node's format.
+  in the node's format. The second stop keeps the first one's reason
+  (`StatusReason`, for example `idle`) and wake setting (`WakeArmed`,
+  `pkg/models/types.go:1188-1194`), so a serverless sandbox still wakes
+  on its next request. A crash between the start and the stop leaves it
+  running in the node's format; the next pass moves it running, and its
+  audit record (below) names the conversion.
 
 Either way it ends as it began, running or stopped, with its disks kept.
 Its running programs and its /tmp are lost, as on any fresh boot. The same
@@ -641,9 +671,15 @@ the Kubernetes operator's machine turn both get it (fact 14).
   thing in the way. A sandbox that also needs another CPU type, build or
   KMS key still "cannot move yet", as today.
 - **Retries.** A second `convert` (a retry, or a new leader) finds the
-  sandbox already in the node's format and does nothing. A worker too old
-  to know the action answers an error, and the sandbox stays "cannot move
-  yet".
+  sandbox converting (`converting`), already in the node's format (it does
+  nothing), or stopped with reason `format_conversion` (it starts it). A
+  worker too old to know the action answers an error, and the sandbox
+  stays "cannot move yet".
+- **The new stop reason.** Status reasons are part of the API
+  (`pkg/models/types.go:42-45`): `format_conversion` goes in each SDK's
+  list of reasons, in the lifecycle docs' reason table and in the
+  `aerolvm_sandbox_stops_total` label list. The SDKs decode reasons as
+  plain strings at run time, so an older SDK still reads it.
 
 **What still waits** goes in the "cannot move yet" list in
 `docs/src/content/docs/kubernetes/operations.mdx` (step 2, "Replace a
@@ -718,7 +754,7 @@ SHA-256 too (hardening; today only against upstream's own `.sha256.txt`,
 fact 16).
 
 **Terraform (Release B, D11).** The bootstrap stops carrying its own
-Firecracker pins. When no URL is given, section 2d hands the install to the
+Firecracker pins. When no URL is given, the install goes to the
 `install.sh` the node already runs (fact 16): `install.sh` installs the
 firecracker, jailer, kernel and config it pins, checked against its SHA-256s,
 with its mirror fallback (`fetch_pinned`), at the paths the node is given.
@@ -726,10 +762,26 @@ with its mirror fallback (`fetch_pinned`), at the paths the node is given.
 Terraform defaults `version`, `kernel_ci_version` and `kernel_version`
 (`Terraform/variables.tf:511-513`, and the same in `Terraform/root/`) go
 away, so a later pin bump in `install.sh` changes no node's bootstrap and
-replaces no node. An operator's own URLs still work, and need their
-SHA-256s set too (a `validation` rule; hardening). The change stays inside
-the bootstrap's Firecracker block, so a node without Firecracker keeps a
-byte-for-byte equal bootstrap and is never replaced (a render test).
+replaces no node. An operator who still sets one of the three fails
+`validation` with a message to give URLs and SHA-256s instead; Terraform
+never drops a set value without a word. An operator's own URLs still
+work, and need their SHA-256s set too (a `validation` rule; hardening).
+
+Where the bytes change: the hand-off adds `install.sh` arguments, and
+those must be in `INSTALL_ARGS` before `install.sh` runs: the plain call
+(`bootstrap.sh.tftpl:380`) or, in one-line-join mode, the `init` and
+`join` calls (:405, :629). Section 2d (`%{ if with_firecracker ~}`,
+:818-964) runs after them, so it can't hold them. A new block near
+:283-289, outside the one-line-join and split guards there, adds them.
+It is guarded by `with_firecracker`, `auto_install_artifacts` and an
+empty operator URL, the same test section 2d's pinned download uses
+today (:887); that pinned download goes, and 2d keeps the operator-URL
+path. The template's header comment stays as it is (its variable list,
+:5-46, names `firecracker_version` at :13-14): it is part of every
+node's bootstrap, so editing it would replace every node, a seed without
+Firecracker too. A false guard renders no bytes, so a node without
+Firecracker keeps a byte-for-byte equal bootstrap and is never replaced
+(a render test).
 
 This one change still alters every Firecracker node's bootstrap once. The
 runbook (in `docs/src/content/docs/cluster/aws.mdx` and the release
@@ -737,7 +789,8 @@ notes):
 
 1. **Never a plain `terraform apply`** for this release. Nothing in
    `Terraform/` sets `create_before_destroy`, and replacing the seed
-   replaces every node (fact 16).
+   replaces every node (fact 16). Always apply with `-target`, and check
+   that the plan never lists `aws_instance.seed` (Q13).
 2. **Upgrade in place first** with `aerolvm upgrade`, so every node runs
    Release B before any machine is replaced.
 3. **Then one Firecracker node at a time:** `aerolvm drain <node>
@@ -745,8 +798,12 @@ notes):
    §4.5), then `aerolvm delete node <node>`. A server or mixed node needs a
    new server join token in `node_join_tokens` ("Add a node later" in
    `aws.mdx`). Then
-   `scripts/terraform.sh apply -target='aws_instance.joiner["<node>"]'`,
+   `scripts/terraform.sh apply -target='module.aerolvm.aws_instance.joiner["<node>"]'`,
    and wait until the node has joined again before the next one.
+   `scripts/terraform.sh` runs Terraform/root, which calls this module as
+   `module "aerolvm"` (`Terraform/root/main.tf:8`). An operator who uses
+   the module by URL from their own root writes `module.<name>.` with
+   their own module name instead.
 4. **The seed last**, following the seed steps in `Terraform/README.md`.
    A replaced seed runs `init` again and every joiner is replaced with it
    (fact 16), so for a seed that runs Firecracker this is a cluster
@@ -790,7 +847,7 @@ Other changes:
 |---|---|
 | `scripts/install.sh` | the x86_64 `FIRECRACKER_SHA256_*`, `FIRECRACKER_BIN_SHA256_*`, `JAILER_BIN_SHA256_*` (:347-359); `download_pins` (:389) per arch, with the x86_64 `.sha256.txt` hash (:428) and new kernel and config lines (none today); the previous-pins list for the kernel rule |
 | `packaging/images/versions.env` | the same values; the comment that cites R18 (:47) |
-| `Terraform/templates/bootstrap.sh.tftpl`, `Terraform/variables.tf`, `Terraform/root/variables.tf` | with no URL, section 2d hands the install to `install.sh` (D11, §4.6), so its own download (:887-919) and the version defaults (:511-513) go; `install.sh`'s `fetch_pinned` takes the mirror, so `mirror_path_for` (:117-134) needs no kernel case; an operator's URLs (:921-942) need their SHA-256s |
+| `Terraform/templates/bootstrap.sh.tftpl`, `Terraform/variables.tf`, `Terraform/root/variables.tf` | with no URL, a new guarded block near :283-289 adds `install.sh` arguments to `INSTALL_ARGS` before `install.sh` runs (:380, or `init` and `join` at :405 and :629; D11, §4.6), so section 2d's own pinned download (:887-919) and the version defaults (:511-513) go, and a set `version` fails `validation`; the header comment (:5-46) is not touched; `install.sh`'s `fetch_pinned` takes the mirror, so `mirror_path_for` (:117-134) needs no kernel case; an operator's URLs (:921-942) need their SHA-256s |
 | `Ansible/playbooks/configure-ops.yml` | per-arch defaults and the checksums (:531-540, :595-644, :683-706) |
 | S3 dependency mirror | add the v1.18.0 x86_64 tarball, binaries and `.sha256.txt`, and the 6.18.65 kernel and config; keep v1.15.1 (arm64 and rollbacks). Uploaded with `scripts/mirror-sync.sh` as a hard step before B1 merges (D14). |
 | `internal/runtime/firecracker/driver.go:1590`, `warmspawn.go:8` | comments say "v1.15"; make them "v1.15 to v1.18" |
@@ -804,7 +861,7 @@ purpose: it is the "too old for Nitro" example.
 
 ### 4.8 Jail, seccomp and nested virtualization
 
-- **The jailer's arguments don't change** (fact 18). The VMM still runs as
+- **The jailer's arguments don't change** (fact 19). The VMM still runs as
   the jailer's user, in its chroot, with Firecracker's built-in seccomp
   filter on. v1.18.0 ships its own filter for its own system calls.
 - **Nested-virtualization hardening holds on every new path.** A fresh
@@ -886,15 +943,15 @@ node run A first.
 | A4 | `feat(templates): record each template's snapshot format; boot and save again on a mismatch` | §4.4: the column, both manifests, the sweep's describe for old rows, `PullOnce`'s describe, the resolver field, the template boot (template size) on a mismatch, the warm-pool filter, the single-flight re-save, the push mark | store test for the column (idempotent `ALTER`); the sweep describes old rows once and starts re-saves for mismatches (extends `TestResaveTemplateSnapshotsForNestedVirtAtStart`); a mismatched create takes `templateBoot{sharedRoot, rootOverlay}` with the template's CPU and memory, not the request's, and not a rootfs copy; the warm pool skips it; one re-save for many creates; `SwapTemplateSnapshot` moves an `active` row of a template this node built to `pending` in the same `UPDATE`; a push in flight when the swap lands pushes again; a pulled template's re-save pushes nothing |
 | A5 | `feat(cluster): move a sandbox only to a node that can load its snapshot` | §4.5: the heartbeat field, `snapshotTargetFits`, the same-format pass in `pickSnapshotTarget`, the per-sandbox check and `needs_conversion` answer at export, `moveManifestRefusal`, the format filled at export | next to `internal/cluster/snapshot_move.go`: fits and refusals by table (same, loadable older minor, newer, unknown target, no source format); the same-format target wins; an old heartbeat (no field) still fits between same-build nodes that both report none; a stale heartbeat that names a loadable format while the target's binary changed is still refused at import; driver: export answers `needs_conversion` for an old VM or an old stop and stops nothing; import refuses an unloadable or empty format before the memory file; export fills an empty format |
 | A6 | `feat(upgrade): aerolvm upgrade carries firecracker, jailer and the guest kernel` | §4.6: the four roles, their paths, the replace rule with the embedded pin list, the two pairs, ownership and mode, `swapOrder`, the release assets, `release.yml` shipping them | `internal/nodeupgrade` tests: each role swapped and kept as `.prev`; an operator's own file kept and reported; firecracker and jailer both or neither, kernel and config both or neither; a swapped file keeps root ownership and its mode, and passes the root helper's file rule (`checkRootBinaryFile`: root's plain file that no one else can write) in privilege mode split; a rollback restores them; the pin list equals `versions.env` and `install.sh`; the asset pattern takes the new names |
-| A7 | `feat(upgrade): start and stop unflushed sandboxes before the Firecracker swap` | §4.3, second half: the service operation, its `startCause`, its budget in the request; the local and cluster routes and the node's internal route; `BeforeStop` as the pre-step then `serverStopGuard`; `sandboxd upgrade prepare`; the operator's call before `swapAgent` | which sandboxes are picked (by manifest); one at a time; a sandbox started by its user meanwhile is skipped under the lock; reason and wake kept; no quota check, `LastActiveAt` kept, no usage window; the budget stops it cleanly and the rest fall to D13; a concurrent call gets the running run's progress; a second run does nothing; the pre-step runs before `serverStopGuard`, and its failure never ends the upgrade; no hook when sandboxd was not running; the cluster route forwards to the named node, refuses sandbox IDs and acts only on that node's sandboxes, and needs `permFleet`; the local route answers in cluster mode; the operator calls it before the swap and goes on at a 404 |
-| A8 | `feat(cluster): convert a snapshot no node can load on its own node during a drain` | §4.5, D10: the `convert` move action, the leader's choice to send it, the source's start and stop, the audit record and metric, capacity and deadline rules | next to `internal/cluster/decommission.go`: a sandbox whose only blocker is the format is converted, then moved; one blocked by CPU type, build or KMS key is not converted; the deadline's last try includes the conversion while the pass's time lasts; a second `convert` does nothing; a worker that doesn't know the action leaves it "cannot move yet". Next to `internal/service/decommission.go`: a running sandbox is stopped and booted fresh, a stopped one booted fresh and stopped; it ends running or stopped as it began; one audit record of `node.snapshot_format_conversion`; no quota check; no room on the source waits for the next pass |
+| A7 | `feat(upgrade): start and stop unflushed sandboxes before the Firecracker swap` | §4.3, second half: the service operation, its `startCause`, its budget in the request; the local and cluster routes and the node's internal route; `BeforeStop` as the pre-step then `serverStopGuard`; `sandboxd upgrade prepare`; the operator's call before `swapAgent` | which sandboxes are picked (by manifest); one at a time; a sandbox started by its user meanwhile is skipped under the lock; reason and wake kept; no quota check, `LastActiveAt` kept, no usage window; the budget stops it cleanly and the rest fall to D13; a concurrent call gets the running run's progress; a second run does nothing; the pre-step runs before `serverStopGuard`, and its failure never ends the upgrade; no hook when sandboxd was not running; the cluster route forwards to the named node, refuses sandbox IDs and acts only on that node's sandboxes, and needs `permFleet`; the local route needs `permFleet` and answers in cluster mode; the internal route answers a server's certificate and gives a worker's certificate 403; the operator calls it before the swap and goes on at a 404 |
+| A8 | `feat(cluster): convert a snapshot no node can load on its own node during a drain` | §4.5, D10: the `convert` move action, the leader's choice to send it, the source's start and stop, the `format_conversion` stop reason (server, five SDKs, docs), the audit record and metric, capacity and deadline rules | next to `internal/cluster/decommission.go`: a sandbox whose only blocker is the format is converted, then moved; one blocked by CPU type, build or KMS key is not converted; no `convert` is sent when no live target can load the source node's own format; a `convert` whose incarnation is stale stops nothing; the deadline's last try includes the conversion while the pass's time lasts; a repeat `convert` while one runs answers `converting` and starts nothing; a `convert` after it finished does nothing; a worker that doesn't know the action leaves it "cannot move yet". Next to `internal/service/decommission.go`: a running sandbox is stopped with reason `format_conversion` and booted fresh, a stopped one booted fresh and stopped again with its first reason and `WakeArmed`; it ends running or stopped as it began; a crash after the stop leaves reason `format_conversion`, and the next `convert` starts it; one audit record of `node.snapshot_format_conversion`; no quota check; no room on the source waits for the next pass |
 
 ### Release B (the switch)
 
 | PR | Title | Holds | Tests (offline) |
 |---|---|---|---|
 | B1 | `chore(firecracker): x86_64 KVM backend to v1.18.0 and guest kernel 6.18.65` | §4.7 for `versions.env`, `install.sh` (pins, `download_pins`, the kernel rule, the hand-off of the Firecracker files, the three install paths), the Dockerfile, the comments and test data; `upgrade_from_min` | the existing equality tests (`TestFirecrackerPinsMatchInstallScript`, `TestInstallShFirecrackerPinsMatchTerraformAndAnsible`); `install.sh` kernel cases: none, old pin (replaced), new pin (kept, no download), custom (kept), in the style of `TestInstallShInstallsFirecracker` and `TestInstallSwitchBackReplacesTheGuestKernel`; the three paths honored; arm64 still gets v1.15.1 and 5.10.245; the mirror layout (`TestMirrorSyncDepsPlanCoversTheMirrorLayout`) |
-| B2 | `chore(firecracker): Terraform installs install.sh's Firecracker pins; Ansible on per-arch pins with SHA-256s` | §4.6 and §4.7 for Terraform (D11: the hand-off to `install.sh`, the version defaults removed, the `validation` rule for operator URLs, the runbook) and Ansible (per-arch defaults, checksums, the kernel rule) | Terraform render tests: a node without Firecracker renders a byte-for-byte equal bootstrap before and after; a Firecracker node with no URL calls `install.sh` and names no version; an operator URL with no SHA-256 fails `validation`; `TestBootstrapDownloadMirrorPinsMatchInstallSh` and `TestBootstrapDownloadMirrorFallsBack` still pass; Ansible: old-pinned kernel replaced, custom kernel kept, a wrong checksum fails, run with `ansible-playbook` as `integration-tests/safety/ansible_privilege_mode_test.go` does (skips when it isn't installed) |
+| B2 | `chore(firecracker): Terraform installs install.sh's Firecracker pins; Ansible on per-arch pins with SHA-256s` | §4.6 and §4.7 for Terraform (D11: the hand-off to `install.sh` in a new guarded block near :283-289, the header comment untouched, the version defaults removed, the `validation` rules for a set `version` and for operator URLs, the runbook with `module.aerolvm.` targets) and Ansible (per-arch defaults, checksums, the kernel rule) | Terraform render tests: a node without Firecracker renders a byte-for-byte equal bootstrap before and after; a Firecracker node with no URL passes the new `install.sh` arguments to the :380 call (and to `init` and `join`) and names no version; the header comment renders unchanged; a set `version`, `kernel_ci_version` or `kernel_version` fails `validation`; an operator URL with no SHA-256 fails `validation`; `TestBootstrapDownloadMirrorPinsMatchInstallSh` and `TestBootstrapDownloadMirrorFallsBack` still pass; Ansible: old-pinned kernel replaced, custom kernel kept, a wrong checksum fails, run with `ansible-playbook` as `integration-tests/safety/ansible_privilege_mode_test.go` does (skips when it isn't installed) |
 | B3 | `docs: Firecracker v1.18 on KVM` | §10: the docs pages, the Terraform runbook, the R18 and D16 marks in `plans/security-gaps-m1-m4.md`, the release notes draft | the docs build |
 
 Coverage: every changed Go package stays at or above 85%
@@ -1048,7 +1105,10 @@ Q1–Q12 are decided (§2). One is left.
   replaced; the default examples' seed is a server). For a seed that runs
   Firecracker, the runbook says to keep using `-target` applies and leave
   the seed's replacement to the next planned rebuild; `aerolvm upgrade`
-  has already moved it to v1.18.0 in place.
+  has already moved it to v1.18.0 in place. Until that rebuild, every
+  `terraform plan` shows the seed for replacement. So the runbook says:
+  always apply with `-target`, and check that the plan never lists
+  `aws_instance.seed`.
 
 ## 12. Not in scope
 
