@@ -62,6 +62,35 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## A snapshot move's stop on a remote source has no deadline (cluster, Firecracker)
+
+- **What:** the leader gives a snapshot move's release step 30 seconds
+  (`internal/cluster/decommission.go` `moveStepTimeout`). When the source
+  is another node, `moveCall` sends the action over HTTP with no deadline,
+  and the source's handler runs it on `r.Context()`
+  (`pkg/api/v1/cluster_decommission.go` `clusterNodeMove`). So the
+  source's stop has no deadline, and its waits on the guest keep their
+  caps (up to a minute each) instead of half of the time left
+  (`internal/runtime/firecracker/guest_sync.go` `guestWaitBudget`). When
+  the leader gives up at 30 s, the call is cancelled and the stop fails
+  with the sandbox still running on the source. An older gap on the same
+  path: the read of a vsock op's answer
+  (`internal/runtime/firecracker/guest_env.go` `sendVsockOpAckWithin`)
+  watches only its own deadline, not a cancel, so a cancelled stop still
+  waits out the freeze's budget.
+- **Why it is safe today:** a release that fails leaves the sandbox
+  running on the source, and the leader's retry and resume rules apply.
+  When the leader is the source, or the source is an in-process peer, the
+  stop has the deadline and keeps time for its pause.
+- **Where to start:** send the leader's deadline with the move action
+  (a field in `cluster.MoveAction`) and apply it in `clusterNodeMove` with
+  `context.WithDeadline`; have `sendVsockOpAckWithin` close the conn when
+  its context ends. PR A5 of `plans/firecracker-v1.18-kvm.md` (§7) carries
+  it.
+- **Found:** review of #1764 (sync before pause).
+
+---
+
 ## reap.sh cannot see EKS Auto Mode's machines (integration harness, EKS)
 
 - **What:** `integration-tests/k8s/reap.sh` (the TTL reaper) finds

@@ -107,12 +107,32 @@ var guestSyncExecTimeout = guestSyncTimeout
 // shorter try would only take time from the pause. A var for tests.
 var guestWaitFloor = time.Second
 
-// guestWaitBudget is how long Stop may wait on the guest (the freeze, or
-// the sync exec): limit, or half of what the stop's context has left when
-// that is less, so the pause and the snapshot always keep the other half.
-// A wait that ran to the caller's deadline would fail the pause, and with
-// it the stop, with the VM left running. ok is false when the budget is
-// under guestWaitFloor: then Stop does not wait on the guest at all.
+// guestWaitBudget is how long a KVM stop may wait on the guest: limit, or
+// half of what the stop's context has left when the wait starts, if that
+// is less. Each wait leaves the other half to what comes after it, so the
+// pause and the snapshot always keep time. A wait that ran to the caller's
+// deadline would fail the pause, and with it the stop, with the VM left
+// running. ok is false when the budget is under guestWaitFloor: then that
+// wait is not started.
+//
+// Every wait on the guest at a KVM stop (stopToSandboxSnapshot), in order:
+//
+//	wait                        cap                         cut, or under the floor
+//	pre_snapshot                2 s (defaultVsockOpTimeout) sessions may not have written their recordings; the stop goes on
+//	freeze_fs                   1 min (guestSyncTimeout)    guest_flush=failed, then the thaw below; under the floor, no thaw
+//	thaw_fs after a cut freeze  10 s (guestThawTimeout)     one try; no answer, or under the floor: thaw_owed, lifted at Start
+//	sync exec (guest_sync.go)   1 min (guestSyncExecTimeout) guest_sync=failed; under the floor, skipped with no_time
+//
+// Not on it: the thaw after the stop has failed (thawGuest: three tries of
+// 10 s on a fresh context), because the sandbox then runs on and must be
+// able to write; and a Nitro stop, which keeps its minute for the freeze
+// because it cannot end without one. The rest of the stop is the host's
+// own work (the pause, the snapshot, the disk copy, the VMM's shutdown).
+//
+// The price: under a deadline, a freeze that would have ended between half
+// and all of the time left now ends unflushed (guest_flush=failed) where
+// it would have ended done. Before, a freeze still running at the deadline
+// failed the stop. The upgrade's pre-step picks up failed stops.
 func guestWaitBudget(ctx context.Context, limit time.Duration) (budget time.Duration, ok bool) {
 	budget = limit
 	if deadline, has := ctx.Deadline(); has {

@@ -482,7 +482,14 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 // ignored. Passing data=nil omits the data field via json's "omitempty" on a
 // *json.RawMessage built from the marshal.
 func (d *Driver) sendVsockOp(ctx context.Context, socketPath string, guestCID uint32, op string, data any) error {
-	conn, cancel, err := d.openVsockOp(ctx, socketPath, guestCID, op, data)
+	return d.sendVsockOpWithin(ctx, defaultVsockOpTimeout, socketPath, guestCID, op, data)
+}
+
+// sendVsockOpWithin is sendVsockOp bounded by budget instead of the
+// default: a KVM stop's pre_snapshot, which takes its time from
+// guestWaitBudget.
+func (d *Driver) sendVsockOpWithin(ctx context.Context, budget time.Duration, socketPath string, guestCID uint32, op string, data any) error {
+	conn, cancel, err := d.openVsockOpWithin(ctx, budget, socketPath, guestCID, op, data)
 	if err != nil {
 		return err
 	}
@@ -512,11 +519,6 @@ const defaultVsockOpTimeout = 2 * time.Second
 // net.Conn).
 type deadlineConn interface {
 	SetDeadline(time.Time) error
-}
-
-// openVsockOp opens an op with the default budget.
-func (d *Driver) openVsockOp(ctx context.Context, socketPath string, guestCID uint32, op string, data any) (io.ReadWriteCloser, context.CancelFunc, error) {
-	return d.openVsockOpWithin(ctx, defaultVsockOpTimeout, socketPath, guestCID, op, data)
 }
 
 // openVsockOpWithin marshals {"op":<op>,"data":<data>}, dials the guest

@@ -228,8 +228,11 @@ func (d *Driver) stopNitro(ctx context.Context, sandboxID string) error {
 		d.logger.Warn("firecracker stop: pre_snapshot send failed (continuing)", "sandbox_id", sandboxID, "error", err)
 	}
 	// A Nitro stop keeps only the disks, so it needs the freeze itself; a
-	// guest that only synced is refused below, as before.
-	flush, _ := d.freezeForStop(ctx, sandboxID, vsockPath, guestCID, guestSyncTimeout)
+	// guest that only synced is refused below, as before. It keeps its
+	// whole minute, and thaws a failed freeze with thawGuest: the stop is
+	// refused then, and the sandbox runs on.
+	flush, _, _ := d.freezeForStop(ctx, sandboxID, vsockPath, guestCID, guestSyncTimeout,
+		func() bool { d.thawGuest(sandboxID, vsockPath, guestCID); return false })
 	if flush != guestFlushDone {
 		// freezeForStop already thawed a failed freeze.
 		return fmt.Errorf("firecracker runtime: stop %s: the guest did not flush its disk (%s), so the sandbox keeps running rather than lose its last writes; try again, or destroy it", sandboxID, flush)

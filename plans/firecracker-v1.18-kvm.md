@@ -435,22 +435,47 @@ The manifest records `guest_sync`: `done`, `failed` or `skipped`.
   `guestSyncTimeout` (1 minute, `sandbox_snapshot.go:273`), and only to the
   VM's own address: when the address in the stop's context is not the
   VM's, nothing is sent.
-- **The stop keeps time for its pause.** A wait on the guest at Stop (the
-  freeze, and this exec) takes at most half of what the stop's caller left
-  when its context has a deadline (`guestWaitBudget`,
-  `internal/runtime/firecracker/guest_sync.go`), and never more than its
-  1-minute cap. A wait that ran to the deadline would fail the pause, and
-  with it the stop, with the VM left running. With less than 1 second for
-  the wait, Stop does not wait at all: the exec's bound reaches the agent
-  in whole seconds (`timeout_seconds`), and a freeze or sync with anything
-  to write rarely ends sooner. A skipped freeze records
-  `guest_flush=failed`; a skipped exec records `guest_sync=skipped`. The
-  manifest's `guest_sync_reason` says why a sync was skipped: `no_agent`
-  (no address or token: a rollback stop), `not_the_vm`, or `no_time`.
-  For a guest that can freeze, the only change is that its freeze under a
-  short deadline gives up earlier: the stop then ends unflushed instead of
-  failing. A Nitro stop keeps its whole minute, because it cannot end
-  without the freeze.
+- **The stop keeps time for its pause.** Every wait on the guest at a KVM
+  stop takes its time from `guestWaitBudget`
+  (`internal/runtime/firecracker/guest_sync.go`) when that wait starts:
+  its own cap, or half of what the stop's context has left if that is
+  less. Each wait leaves the other half of what was left when it started
+  to what comes after it, so the pause and the snapshot always keep time.
+  Under 1 second, the wait is not started: the exec's bound reaches the
+  agent in whole seconds (`timeout_seconds`), and a flush with anything to
+  write rarely ends sooner. A wait that ran to the deadline would fail the
+  pause, and with it the stop, with the VM left running.
+
+  | Wait, in order | Cap | Cut, or under the floor |
+  |---|---|---|
+  | `pre_snapshot` | 2 s | sessions may not have written their recordings; the stop goes on |
+  | `freeze_fs` | 1 minute | `guest_flush=failed`, then the thaw below; under the floor, no freeze and no thaw |
+  | `thaw_fs` after a freeze the stop cut | 10 s, one try | no answer, or under the floor: `thaw_owed=true` in the manifest |
+  | `sync` exec (older agents) | 1 minute | `guest_sync=failed`; under the floor, `skipped` with `no_time` |
+
+  The thaw is on the budget because the agent holds its freeze lock while
+  it flushes and freezes, and its thaw takes the same lock
+  (`cmd/toolboxd/vsock.go` `OnFreezeFS`, `OnThawFS`): a thaw with time of
+  its own would wait for the very flush the stop cut the freeze to escape.
+  A thaw that reached the agent still runs there when the flush ends.
+  `thaw_owed` covers one that did not: if the stop then fails, its
+  deferred thaw lifts the freeze, as it lifts one that landed; if the
+  stop succeeds, Start sends `thaw_fs` for `thaw_owed`, as it does after a
+  freeze that landed, and the agent's `post_resume` lifts it too. Not on
+  the budget: the thaw after the stop has failed (`thawGuest`, three tries
+  of 10 s on a fresh context), because the sandbox then runs on and must
+  be able to write; and a Nitro stop, which keeps its minute for the
+  freeze because it cannot end without one. The rest of the stop is the
+  host's own work (the pause, the snapshot, the disk copy, the VMM's
+  shutdown).
+
+  The price, plainly: under a deadline, a flush that would have ended
+  between half and all of the time left now ends unflushed
+  (`guest_flush=failed`) where it would have ended `done`. In exchange,
+  the stop always succeeds; before, a flush still running at the deadline
+  failed the stop. A7's pre-step picks up `failed` stops before the
+  Firecracker swap. A stop with no deadline (every user stop through the
+  API) waits as long as before.
 - **How the driver gets the token (older agents).** `stopSandboxLocked`
   (`internal/service/serverless.go:204`) puts the sandbox's guest address
   and token in the stop's context (a new runtime context value) before
@@ -472,18 +497,25 @@ The manifest records `guest_sync`: `done`, `failed` or `skipped`.
   never work for a template sandbox. Once A1 records `root_overlay` from
   the VM's record, the export reads that first and gives the overlay
   answer (TODOS.md).
-- **Cost.** Only for those guests, at Stop: a few milliseconds when little
-  is dirty, up to the 1-minute bound or half the caller's time, whichever
-  is less. Create is untouched.
+- **Cost.** Only for guests that cannot freeze, at Stop: a few
+  milliseconds when little is dirty, up to the 1-minute bound or half the
+  time left, whichever is less. A Start after a stop that owes a thaw
+  sends one `thaw_fs`, which waits for the guest's flush if it is still
+  running (at most three tries of 10 s). Create is untouched.
 - **A move's release step.** The leader gives a snapshot move's release
   30 seconds (`internal/cluster/decommission.go` `moveStepTimeout`). When
-  the leader is the source, the stop's context has that deadline, so the
-  wait takes at most 15 seconds and the pause keeps the rest. A remote
-  source gets the call over HTTP (`pkg/api/v1/cluster_decommission.go`
-  `clusterNodeMove`), whose context has no deadline: it ends only when the
-  leader gives up. There the wait keeps its 1-minute cap, as the freeze
-  wait already did. Sending the leader's deadline with the move action is
-  a follow-up for the move PRs (§4.5), not this one.
+  the leader is the source, or the source is an in-process peer, the
+  stop's context has that deadline, so each guest wait takes at most half
+  of what is left when it starts, and the pause keeps the rest. A remote
+  source gets the call over HTTP (`moveCall` sends no deadline;
+  `pkg/api/v1/cluster_decommission.go`
+  `clusterNodeMove` passes `r.Context()`), so its stop has none: it is
+  only cancelled when the leader gives up. There the waits keep their
+  caps, as the freeze wait already did. An older gap there: the read of a
+  vsock op's answer (`sendVsockOpAckWithin`,
+  `internal/runtime/firecracker/guest_env.go`) watches only its deadline,
+  not a cancel. Sending the leader's deadline with the move action is a
+  follow-up for A5 (§7, TODOS.md).
 
 **The pre-step.** Stops made before Release A are not synced. So Release A
 adds one service operation: find the stopped KVM sandboxes whose manifest
@@ -936,7 +968,7 @@ purpose: it is the "too old for Nitro" example.
 | Start: fresh boot | about a cold boot | once per old snapshot |
 | Stop | one `GET /machine-config` over the API socket | every stop |
 | Stop of a guest that can't freeze | an agent from Release A on syncs before it answers the freeze; an older agent gets one `sync` exec, bounded at 1 minute or half the caller's time | those guests only |
-| Stop with a caller's deadline | the freeze wait takes at most half the time left (one `ctx.Deadline()` read) | every KVM stop; no new I/O |
+| Stop with a caller's deadline | each wait on the guest (`pre_snapshot`, the freeze, the thaw after a cut freeze, the sync) takes at most half the time left when it starts (one `ctx.Deadline()` read each); a flush that would have ended in the other half now ends unflushed | every KVM stop with a deadline; no new I/O |
 | Upgrade | the pre-step, within a quarter of the node timeout | every upgrade; nothing to do when no stopped sandbox is unflushed |
 | Drain of a sandbox no node can load | a fresh boot and a stop on its own node | once per such sandbox, during a drain |
 | `LoadSnapshot` | `track_dirty_pages` in place of `enable_diff_snapshots` | same behavior |
@@ -964,9 +996,12 @@ probe runs; nothing new runs on the create path.
   is a no-op when the files already match.
 - **Failure-path consistency.** The fresh boot writes nothing to the store
   or the kept folder; it unwinds as a failed create does (§4.2). The sync
-  never fails a Stop: it records `failed` or `skipped` and goes on, and
-  neither it nor the freeze wait takes more than half the time the
-  stop's caller left, so they cannot make the pause fail (§4.3). The re-save swaps
+  never fails a Stop: it records `failed` or `skipped` and goes on. Every
+  wait on the guest at a KVM stop (`pre_snapshot`, the freeze, the thaw
+  after a cut freeze, the sync) takes at most half of what the stop's
+  caller left when that wait starts, so none can make the pause fail
+  (§4.3). A freeze the stop could not take back is lifted by the failed
+  stop's thaw, or at Start (`thaw_owed`). The re-save swaps
   the row only when it is unchanged, and the swap and the push mark are
   one `UPDATE`, so no crash leaves a re-saved template unpushed. The
   upgrader's swap keeps its existing all-or-nothing rule with `.prev`
@@ -997,9 +1032,9 @@ node run A first.
 |---|---|---|---|
 | A1 | `feat(firecracker): record the snapshot format, VM shape and disk layout` | §4.1: the probe latch shared with `requireFirecrackerVersion`; `snapshot_format` in `vmmRecord` and the manifest; the binary-identity `stat`; `vcpu_count`, `mem_size_mib`, `root_read_only`, `root_overlay`; the rule; the describe fallback; `track_dirty_pages` | the rule by table (same, older minor, newer minor, other major, unknown); the latch (one exec for many callers, a failure not latched) with fake binaries, as `driver_coverage_test.go` does; Stop records each field; a changed binary file gives unknown; the describe fallback's three outcomes and its timeout; the load body has `track_dirty_pages` and no `enable_diff_snapshots`; a tag-gated test (§8) |
 | A2 | `feat(firecracker): boot fresh from kept disks when the binary can't load a stop snapshot` | §4.2: `bootFromKeptDisks` shared with `startNitro`; `runtime.WithStartSpec` set in `startSandboxLocked`; `d.allowed.Fresh`; the create path's unwind; D12's size and layout for old manifests; D13's audit line; the log lines and metrics | table-driven over the five create shapes × {new manifest, old manifest}: disks, `aerolvm.root_overlay`, boot line, size (the template's for a template-snapshot sandbox with an old manifest), `start_command` only with a command, env only from the loader, `allowed.Fresh` and never the manifest's list, adopt; a template row gone or rebuilt refuses; an unflushed old stop boots and writes one audit record; a failure at each step leaves the kept folder byte for byte unchanged; a VM that won't stop is held; a retry after success returns the running state; a start with no loader refuses; the service test that every `startSandboxLocked` caller passes the spec; the Nitro tests unchanged and green |
-| A3 | `feat(firecracker): sync a guest's disks before pausing it when it can't freeze` | §4.3, first half: toolboxd's `OnFreezeFS` syncs before it refuses an overlay root, and says so; for older agents, the stop context value from `stopSandboxLocked` and `sync` over the exec API; `guest_sync` | toolboxd: an overlay root is synced before the refusal, and the answer says so (extends the `OnFreezeFS` tests); driver: a new agent's answer records `done` with no exec; an old agent gets the exec; `done` and `failed` freezes get neither; no shell in the guest, a sync error or a timeout records `failed` and the stop goes on; no address or token records `skipped`; the token never reaches the manifest; extends `TestStopFreezesTheGuestBeforeThePause` |
+| A3 | `feat(firecracker): sync a guest's disks before pausing it when it can't freeze` | §4.3, first half: toolboxd's `OnFreezeFS` syncs before it refuses an overlay root, and says so; for older agents, the stop context value from `stopSandboxLocked` and `sync` over the exec API; `guest_sync` | toolboxd: an overlay root is synced before the refusal, and the answer says so (extends the `OnFreezeFS` tests); driver: a new agent's answer records `done` with no exec; an old agent gets the exec; `done` and `failed` freezes get neither; no shell in the guest, a sync error or a timeout records `failed` and the stop goes on; no address or token records `skipped`; the token never reaches the manifest; extends `TestStopFreezesTheGuestBeforeThePause`; every guest wait at Stop on the budget, with no deadline, 6 s, 30 s and under the floor; the thaw after a cut freeze within the budget, `thaw_owed` when it gets no answer, lifted by a failed stop and at Start |
 | A4 | `feat(templates): record each template's snapshot format; boot and save again on a mismatch` | §4.4: the column, both manifests, the sweep's describe for old rows, `PullOnce`'s describe, the resolver field, the template boot (template size) on a mismatch, the warm-pool filter, the single-flight re-save, the push mark | store test for the column (idempotent `ALTER`); the sweep describes old rows once and starts re-saves for mismatches (extends `TestResaveTemplateSnapshotsForNestedVirtAtStart`); a mismatched create takes `templateBoot{sharedRoot, rootOverlay}` with the template's CPU and memory, not the request's, and not a rootfs copy; the warm pool skips it; one re-save for many creates; `SwapTemplateSnapshot` moves an `active` row of a template this node built to `pending` in the same `UPDATE`; a push in flight when the swap lands pushes again; a pulled template's re-save pushes nothing |
-| A5 | `feat(cluster): move a sandbox only to a node that can load its snapshot` | §4.5: the heartbeat field, `snapshotTargetFits`, the same-format pass in `pickSnapshotTarget`, the per-sandbox check and `needs_conversion` answer at export, `moveManifestRefusal`, the format filled at export | next to `internal/cluster/snapshot_move.go`: fits and refusals by table (same, loadable older minor, newer, unknown target, no source format); the same-format target wins; an old heartbeat (no field) still fits between same-build nodes that both report none; a stale heartbeat that names a loadable format while the target's binary changed is still refused at import; driver: export answers `needs_conversion` for an old VM or an old stop and stops nothing; import refuses an unloadable or empty format before the memory file; export fills an empty format |
+| A5 | `feat(cluster): move a sandbox only to a node that can load its snapshot` | §4.5: the heartbeat field, `snapshotTargetFits`, the same-format pass in `pickSnapshotTarget`, the per-sandbox check and `needs_conversion` answer at export, `moveManifestRefusal`, the format filled at export; the leader's deadline sent with the move action, so a remote source's stop keeps time for its pause (§4.3 "A move's release step", TODOS.md) | next to `internal/cluster/snapshot_move.go`: fits and refusals by table (same, loadable older minor, newer, unknown target, no source format); the same-format target wins; an old heartbeat (no field) still fits between same-build nodes that both report none; a stale heartbeat that names a loadable format while the target's binary changed is still refused at import; driver: export answers `needs_conversion` for an old VM or an old stop and stops nothing; import refuses an unloadable or empty format before the memory file; export fills an empty format |
 | A6 | `feat(upgrade): aerolvm upgrade carries firecracker, jailer and the guest kernel` | §4.6: the four roles, their paths, the replace rule with the embedded pin list, the two pairs, ownership and mode, `swapOrder`, the release assets, `release.yml` shipping them | `internal/nodeupgrade` tests: each role swapped and kept as `.prev`; an operator's own file kept and reported; firecracker and jailer both or neither, kernel and config both or neither; a swapped file keeps root ownership and its mode, and passes the root helper's file rule (`checkRootBinaryFile`: root's plain file that no one else can write) in privilege mode split; a rollback restores them; the pin list equals `versions.env` and `install.sh`; the asset pattern takes the new names |
 | A7 | `feat(upgrade): start and stop unflushed sandboxes before the Firecracker swap` | §4.3, second half: the service operation, its `startCause`, its budget in the request; the local and cluster routes and the node's internal route; `BeforeStop` as the pre-step then `serverStopGuard`; `sandboxd upgrade prepare`; the operator's call before `swapAgent` | which sandboxes are picked (by manifest); one at a time; a sandbox started by its user meanwhile is skipped under the lock; reason and wake kept; no quota check, `LastActiveAt` kept, no usage window; the budget stops it cleanly and the rest fall to D13; a concurrent call gets the running run's progress; a second run does nothing; the pre-step runs before `serverStopGuard`, and its failure never ends the upgrade; no hook when sandboxd was not running; the cluster route forwards to the named node, refuses sandbox IDs and acts only on that node's sandboxes, and needs `permFleet`; the local route needs `permFleet` and answers in cluster mode; the internal route answers a server's certificate and gives a worker's certificate 403; the operator calls it before the swap and goes on at a 404 |
 | A8 | `feat(cluster): convert a snapshot no node can load on its own node during a drain` | §4.5, D10: the `convert` move action, the leader's choice to send it, the source's start and stop, the `format_conversion` stop reason (server, five SDKs, docs), a store change (the nullable `conversion_restore` column on `sandboxes`, added the `/add-store-column` way), the audit record and metric, capacity and deadline rules | next to `internal/cluster/decommission.go`: a sandbox whose only blocker is the format is converted, then moved; one blocked by CPU type, build or KMS key is not converted; no `convert` is sent when no live target can load the source node's own format; a `convert` whose incarnation is stale stops nothing; the deadline's last try includes the conversion while the pass's time lasts; a repeat `convert` while one runs answers `converting` and starts nothing; a `convert` after it finished does nothing; a worker that doesn't know the action leaves it "cannot move yet". Next to `internal/service/decommission.go`: a running sandbox is stopped with reason `format_conversion` and booted fresh, a stopped one booted fresh and stopped again with its first reason and `WakeArmed`; it ends running or stopped as it began; a crash after the stop leaves reason `format_conversion`, and the next `convert` starts it; a stopped sandbox's reason and `WakeArmed` are saved in `conversion_restore` before the start, and the column is clear when it ends; a crash after the start leaves it running with the column set, and the next `convert`, under a new leader too, stops it with the saved values, clears the column, and only then does it move; a user's start or stop in between clears the column, and a later `convert` neither stops it nor changes its reason; a repeated `convert` at each step ends in the same state; a stale incarnation touches neither the sandbox nor the column; one audit record of `node.snapshot_format_conversion`; no quota check; no room on the source waits for the next pass. Next to `internal/store/store_test.go`: the column is added idempotently (the migration run twice), reads null on an old row, and round-trips through set, read and clear |
