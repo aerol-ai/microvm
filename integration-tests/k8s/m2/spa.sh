@@ -31,7 +31,7 @@
 # M2_SPA_SAMPLES (20), M2_SPA_CYCLES (40), M2_SPA_IDLE_CYCLES (20); 0 and 0
 # cycles skip pause/resume (its verdict is SKIPPED, and a leg with a
 # skipped check is not go), M2_SPA_AGENT_CPU_B (pod-m8i only, empty: off;
-# for example 2: a second warm pass with the agent at that many CPUs,
+# for example 2: the whole bench again, the agent at that many CPUs,
 # printed as "FCK SPA B ..." evidence lines, never graded), M2_PRICE_<TYPE>
 # (cost.py).
 #
