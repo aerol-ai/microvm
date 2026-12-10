@@ -116,35 +116,6 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
-## `aerolvm k8s verify`'s sealed probe does not follow the probe-sandbox rules (CLI, confidential)
-
-- **What:** the plain probe sandboxes follow three rules (#1748), and the
-  sealed probe's sandbox (`cmd/aerolvm/k8s_sealedprobe.go`,
-  `k8sRunSealedProbe`) follows none of them:
-  - after a create error where the server may have made the sandbox (a
-    5xx, a 408, a 409 with no code, a broken connection), verify looks the
-    name up and deletes what it finds (`k8sCreateLeft`, `k8sDropByName`).
-    The sealed probe uses a plain create and only returns the error;
-  - its warnings go through `k8sProbeSet.warn`, so after Ctrl-C they come
-    after the "stopping" note. The sealed probe prints with `a.note`;
-  - its name is in the run's probe set, so the "stopping" count, the final
-    note and the second Ctrl-C's note name it. The sealed sandbox is not
-    in the set.
-- **Why it is safe today:** the sealed sandbox is named before its create
-  (`k8sSealedCreate`), verify prints that name before the create, and its
-  lifecycle deletes it within 20 minutes (`k8sSealedDestroyAtAge`), so a
-  sandbox the run misses is named on stderr and does not last.
-- **Where to start:** in `k8sRunSealedProbe`, on a create error that
-  `k8sCreateLeft` counts as made, call `k8sDropByName`. Pass the run's
-  `k8sProbeSet` in through `k8sEnv.sealedProbe` (it is built in
-  `k8sEnvFor`, next to `hold`), add the name before the create, drop it
-  after the delete, and send the notes through `warn`. Extend
-  `TestK8sVerifyInterrupted` with a sealed case.
-- **Found:** the merge of the sealed-probe stack (#1698) into #1748.
-- **Effort:** human S / CC S. **Priority:** P3.
-
----
-
 ## An orphaned recreate-policy sandbox answers 410 while it waits for room (API, cluster)
 
 - **What:** a `failover.policy=recreate` sandbox orphaned because no node had
@@ -1386,22 +1357,10 @@ the skip.
   address" answers on every route (v1, the facades, the keyed create retry
   and the v1 list by name), the snapshot-home lookup, and the
   invalid-topology refusal (it now gives a count). #1751 hides peer
-  addresses from failed calls between nodes. These still show one, all
+  addresses from failed calls between nodes; the follow-up after it hides
+  them from a peer's answer that breaks off partway, and the node from the
+  seal fan-out error and the reserve fallback. These still show one, all
   on tenant-facing routes:
-  - **The seal fan-out error** reads `fanout secret to <node>: ...`
-    (`internal/cluster/secret_replication.go`). A v1 create answers it as
-    a 500 through `FormatSealError` (`pkg/api/clustercreate/overlap.go`),
-    and Daytona, E2B and Runloop answer it as a 400 through `Classify`'s
-    catch-all, which sends an unknown error's own text. After #1751, a
-    peer that cannot be reached gets fixed words; a peer that answers an
-    error, or a recipient with no internal address, still names the node.
-  - **The reserve fallback** in `Prepare`
-    (`pkg/api/clustercreate/clustercreate.go`) answers a reserve error that
-    neither `WritePeerCallFailure` nor the API table knows with
-    `"cluster: reserve placement failed: "+err.Error()`, a 503 with the
-    whole error. No such error names a node today, but any new one would
-    reach the tenant whole. It sits next to #1751's change to the same
-    block, so it waits for #1751: fixed words, and the error in the log.
   - **Audit events:** every event on `GET /v1/sandboxes/{id}/audit`
     carries `node_id`. The field is inside the event's hash
     (`event_hash`), so blanking it in the answer breaks a check of the
@@ -1423,25 +1382,20 @@ the skip.
   The root is `Classify`'s catch-all (`pkg/api/apihttp/classify.go`): it
   answers an error it does not know with that error's text, so any new
   cluster error that names a node reaches a tenant.
-- **Fix ideas:** the seal error: fixed words at the source, and a log line
-  with the node. Audit events and the cursor: give a tenant the event
+- **Fix ideas:** audit events and the cursor: give a tenant the event
   without the node, and a way to check it that does not need the node (or
   move the node out of the hashed part in a new event version); key the
   cursor on something that is not the node. Ids: one masked encoding the
   cluster can map back to the node, shared by all three, accepting old ids
   during an upgrade. No new or optional key for any of them.
-- **Where to start:** `postSecretBlob`'s caller in
-  `internal/cluster/secret_replication.go`, and `writeSealError` in
-  `pkg/api/v1/cluster_handler.go` once #1751 is in; the reserve fallback
-  after `WritePeerCallFailure` in `Prepare`; `Event` in
-  `pkg/auditlog/event.go` and `HashEvent` in `pkg/auditlog/hash.go`;
-  `secretAuditEventCursorKey` in `internal/service/secret_audit_query.go`;
-  `EncodeNodeAffinity`, `DecodeNodeAffinity` and `JSBundleRefForNode` in
-  `pkg/models/types.go`; `BuiltImagePlacementNode` in `pkg/docker`;
-  `snapshotNodeSegment` and `splitSnapshotID` in
-  `pkg/api/runloop/snapshots.go`.
-- **Effort:** human S (seal and reserve fallback) + M (events and cursor)
-  + M (ids) / CC S + M + M. **Priority:** P2.
+- **Where to start:** `Event` in `pkg/auditlog/event.go` and `HashEvent`
+  in `pkg/auditlog/hash.go`; `secretAuditEventCursorKey` in
+  `internal/service/secret_audit_query.go`; `EncodeNodeAffinity`,
+  `DecodeNodeAffinity` and `JSBundleRefForNode` in `pkg/models/types.go`;
+  `BuiltImagePlacementNode` in `pkg/docker`; `snapshotNodeSegment` and
+  `splitSnapshotID` in `pkg/api/runloop/snapshots.go`.
+- **Effort:** human M (events and cursor) + M (ids) / CC M + M.
+  **Priority:** P2.
 
 ---
 

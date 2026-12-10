@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/loglimit"
 	"github.com/aerol-ai/microvm/internal/nodeupgrade"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -216,6 +217,9 @@ type Cluster struct {
 	// lastLeaderTLSLogUnix is when this node last logged a leader forward
 	// that failed in TLS (peer_tls_error.go): those lines are spaced out.
 	lastLeaderTLSLogUnix atomic.Int64
+	// secretFanoutLog spaces out the lines that name the backup node a
+	// secret push failed on (logSecretFanoutFailure).
+	secretFanoutLog loglimit.Limiter
 	// lastPendingCapLogUnix is when this leader last logged a pending-cap
 	// refusal (reservation_refusal.go): a create storm refuses many in a
 	// row, so those lines are spaced out; the counter still counts each.

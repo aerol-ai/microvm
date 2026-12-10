@@ -567,7 +567,7 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 			WriteClassifiedError(w, err, writeError, opts.Logger) {
 			return Decision{}, false
 		}
-		writeMsg(w, http.StatusServiceUnavailable, "cluster: reserve placement failed: "+err.Error())
+		writeReserveFailed(w, writeMsg, opts.Logger, sandboxID, err)
 		return Decision{}, false
 	}
 	r.Header.Set(HeaderTarget, target.NodeID)
@@ -660,6 +660,25 @@ func WritePeerCallFailure(w http.ResponseWriter, err error, what string, writeEr
 	w.Header().Set("Retry-After", strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds))
 	writeError(w, http.StatusServiceUnavailable, "", "cluster: "+what+" failed: a call between cluster nodes failed; retry shortly")
 	return true
+}
+
+// reserveFailedLog spaces out writeReserveFailed's lines: a caller can send
+// creates as fast as it likes, and a reserve that fails the same way for
+// each would otherwise leave one line per create.
+var reserveFailedLog apihttp.LogLimiter
+
+// reserveFailedMessage answers a reserve whose error no table knows.
+const reserveFailedMessage = "cluster: reserve placement failed; retry shortly"
+
+// writeReserveFailed answers a reserve that failed with an error neither
+// WritePeerCallFailure nor the API table knows: a 503 with no Retry-After,
+// as before, now in fixed words. Tenants never see node names, and an
+// error no table knows can carry one (a new cluster error, a leader's own
+// text), so the answer no longer quotes it. The sandbox id and the whole
+// error go to this node's log.
+func writeReserveFailed(w http.ResponseWriter, writeMsg func(http.ResponseWriter, int, string), logger *slog.Logger, sandboxID string, err error) {
+	reserveFailedLog.Warn(logger, sandboxID, "cluster create: reserve placement failed", "sandbox_id", sandboxID, "error", err)
+	writeMsg(w, http.StatusServiceUnavailable, reserveFailedMessage)
 }
 
 // forwardWithVolumeRows runs forward, the create's send to another node,

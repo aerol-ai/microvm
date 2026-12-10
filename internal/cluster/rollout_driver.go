@@ -1275,12 +1275,17 @@ func (c *Cluster) peerJSON(ctx context.Context, m Member, method, path string, b
 		return err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return decodeUpgradeStepError(resp.StatusCode, raw)
 	}
 	if out == nil {
 		return nil
+	}
+	if readErr != nil {
+		// A 2xx whose body broke off is a lost answer (ErrPeerReplyLost,
+		// from DoPeer's body), not a decode error.
+		return readErr
 	}
 	return json.Unmarshal(raw, out)
 }
