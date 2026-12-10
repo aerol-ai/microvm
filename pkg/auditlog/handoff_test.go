@@ -307,7 +307,8 @@ func TestVerifyImportFrames(t *testing.T) {
 	t.Run("not pinned", func(t *testing.T) {
 		rep := verifyLocal(t, "node-b", build(nil), &fakePins{})
 		wantResult(t, rep, ResultPass, "")
-		if rep.Imports[0].Pinned || !strings.Contains(strings.Join(rep.Warnings, "\n"), "not proven") {
+		if rep.Imports[0].Pinned || !strings.Contains(strings.Join(rep.Warnings, "\n"), "not proven") ||
+			!strings.Contains(strings.Join(rep.Warnings, "\n"), "has no head") || !strings.Contains(strings.Join(rep.Warnings, "\n"), "near that time") {
 			t.Fatalf("an unpinned handoff passed without a warning: %+v %q", rep.Imports, rep.Warnings)
 		}
 	})
@@ -355,7 +356,7 @@ func TestVerifyImportFrames(t *testing.T) {
 			t.Fatalf("summary = %q", s)
 		}
 		rep = verifyLocal(t, "node-b", stubbed(1, 2, 3, 4), &fakePins{})
-		if !strings.Contains(strings.Join(rep.Warnings, "\n"), "nothing ties this import to node-a") {
+		if w := strings.Join(rep.Warnings, "\n"); !strings.Contains(w, "nothing ties this import to node-a") || !strings.Contains(w, "near that time") {
 			t.Fatalf("an expired frame whose handoff is not witnessed passed without a warning: %q", rep.Warnings)
 		}
 	})
@@ -824,7 +825,10 @@ func TestVerifyExpectedImports(t *testing.T) {
 	}
 	// A pin older than the retention period: retention cut it, as it should.
 	retention = 24 * time.Hour
-	if rep := verifyWith(stubbed, pins, expect); rep.Result != ResultPass || len(rep.MissingImports) != 0 {
+	oneDay := 1
+	pinnedRetention := expect
+	pinnedRetention.RetentionDays = &oneDay
+	if rep := verifyWith(stubbed, pins, pinnedRetention); rep.Result != ResultPass || len(rep.MissingImports) != 0 {
 		t.Fatalf("an import retention cut: %s %q", rep.Result, rep.Problems)
 	}
 	retention = 0
@@ -869,8 +873,11 @@ func TestVerifyExpectedImportsRetention(t *testing.T) {
 		{"pin 1d, flag 60d: the flag wins", days(1), 60 * 24 * time.Hour, false, ""},
 		{"pin 1d, flag 1d: retention's", days(1), 24 * time.Hour, true, ""},
 		{"a source that never cuts", days(0), 24 * time.Hour, false, ""},
-		{"no pin (an older source), flag 1d", nil, 24 * time.Hour, true, "name no retention"},
-		{"no pin (an older source), flag 30d", nil, 30 * 24 * time.Hour, false, "name no retention"},
+		// Round 3: a note with no retention fails closed, whatever the flag.
+		// The reviewer's probe: real retention 90d, the default 30d flag, a
+		// whole stubbed move pinned 40 days ago.
+		{"no pin, flag 1d", nil, 24 * time.Hour, false, ""},
+		{"no pin, flag 30d", nil, 30 * 24 * time.Hour, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expect := ExpectedImport{Source: "node-a", Head: handoff.EventHash, At: pinnedAt, Records: 2, Sandbox: HandoffSandboxKey("sb", "inc"), RetentionDays: tc.pinned}
@@ -885,8 +892,52 @@ func TestVerifyExpectedImportsRetention(t *testing.T) {
 			if !tc.pass && !strings.Contains(strings.Join(rep.Problems, "\n"), "only as a retention stub") {
 				t.Fatalf("problems %q", rep.Problems)
 			}
+			if tc.pinned == nil && !strings.Contains(strings.Join(rep.Problems, "\n"), "names no retention") {
+				t.Fatalf("a note with no retention does not say why: %q", rep.Problems)
+			}
 			if tc.warnings != "" && !strings.Contains(strings.Join(rep.Warnings, "\n"), tc.warnings) {
 				t.Fatalf("warnings %q, want %q", rep.Warnings, tc.warnings)
+			}
+		})
+	}
+}
+
+// The reviewer's round-3 probe: the real retention is 90 days, the check
+// runs with the default 30, and a whole move cut to stubs was pinned 40
+// days ago by a source whose note names no retention. That used to pass on
+// the flag alone; it fails now, and says why.
+func TestVerifyExpectedImportsNoteWithoutRetentionFailsClosed(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	day := 24 * time.Hour
+	pinAt := now.Add(-40 * day)
+	carried, handoff := carryAt("node-a", "node-b", GenesisPrevHash, []time.Time{pinAt.Add(-3 * day), pinAt.Add(-2 * day)}, "a", pinAt.Add(-time.Second), 90)
+	pins := &fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: pinAt}}}
+	f := frameFor("node-b", "node-a", handoff, carried)
+	for i := 1; i < len(f); i++ {
+		f[i] = stubAt(f[i], f[i].Time)
+	}
+	chain := relink(GenesisPrevHash, f)
+	boot := Event{Time: now.Add(-time.Hour), EventID: "b-boot", SandboxID: "sb", IncarnationID: "inc", NodeID: "node-b", Kind: "guest_attestation", Result: "success"}
+	LinkEvent(chain[len(chain)-1].EventHash, &boot)
+	chain = append(chain, boot)
+	for _, tc := range []struct {
+		name string
+		note *int
+		pass bool
+	}{
+		{"no retention in the note", nil, false},
+		{"the note pins 90d", func() *int { n := 90; return &n }(), false},
+		{"the note pins 30d", func() *int { n := 30; return &n }(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expect := ExpectedImport{Source: "node-a", Head: handoff.EventHash, At: pinAt, Records: 2, Sandbox: HandoffSandboxKey("sb", "inc"), RetentionDays: tc.note}
+			rep, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-b", Since: now.Add(-60 * day), Now: now, MaxLag: time.Hour,
+				Local: bytes.NewReader(ndjson(chain)), NoWitness: true, Pins: pins, Expected: []ExpectedImport{expect}, Retention: 30 * day})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if held := len(rep.MissingImports) == 0; held != tc.pass {
+				t.Fatalf("held %v, want %v: %s %q", held, tc.pass, rep.Result, rep.Problems)
 			}
 		})
 	}

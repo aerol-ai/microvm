@@ -62,8 +62,9 @@ type HandoffNote struct {
 	Records int    `json:"records"`
 	Sandbox string `json:"sandbox,omitempty"`
 	// RetentionDays is the source's audit retention at the move, as its
-	// handoff pins it; 0 means it never cuts records. Nil in a note from a
-	// source before it: a verifier then has only --retention.
+	// handoff pins it; 0 means it never cuts records. Every release writes
+	// it; a verifier does not excuse a move held only as stubs under a note
+	// without it (pkg/auditlog expectedChecker.holds).
 	RetentionDays *int `json:"retention_days,omitempty"`
 }
 
