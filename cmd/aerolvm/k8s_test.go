@@ -6,14 +6,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1309,9 +1315,106 @@ func TestK8sDropByName(t *testing.T) {
 	}
 }
 
+// The left note's timer text is true for the names it lists: the sealed
+// probe's sandbox goes at an age, any other after idle minutes, and a note
+// that lists only one kind names only that kind's timer.
+func TestK8sLeftNoteTimers(t *testing.T) {
+	const plain, sealed = "agent-made0000000b", k8sSealedNamePrefix + "0a0b0c0d"
+	for _, c := range []struct {
+		name        string
+		left, later []string
+		want        string
+	}{
+		{"only plain probe sandboxes", []string{plain}, nil,
+			"these probe sandboxes may be left: " + plain + "; delete each with: aerolvm destroy <name> (the server deletes each after 30 idle minutes anyway)"},
+		{"only the sealed probe's sandbox", nil, []string{sealed},
+			"these may still appear, as their create may finish after verify stopped: " + sealed +
+				"; delete each with: aerolvm destroy <name> (the server deletes the sealed probe's sandbox within 20 minutes of its create anyway)"},
+		{"both", []string{plain}, []string{sealed},
+			"these probe sandboxes may be left: " + plain + "; these may still appear, as their create may finish after verify stopped: " + sealed +
+				"; delete each with: aerolvm destroy <name> (the server deletes the sealed probe's sandbox within 20 minutes of its create, and any other probe sandbox after 30 idle minutes, anyway)"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			probes := &k8sProbeSet{}
+			for _, n := range c.left {
+				probes.add(n)
+			}
+			for _, n := range c.later {
+				probes.mayAppear(n)
+			}
+			if got := k8sLeftNote(probes); got != c.want {
+				t.Fatalf("left note\n%q, want\n%q", got, c.want)
+			}
+		})
+	}
+}
+
+// Every command verify prints for deleting a probe sandbox runs: each
+// string in verify's source that names an aerolvm command for a sandbox
+// (with %s or <name> where the sandbox goes) goes through the CLI's own
+// parser with a real sandbox's name and its ID, and must delete it. A
+// command the CLI does not take (`aerolvm delete <name>` exits 2, "unknown
+// kind") fails here, wherever it is printed.
+func TestK8sCleanupCommandsRun(t *testing.T) {
+	files, err := filepath.Glob("k8s*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hint := regexp.MustCompile(`aerolvm ([a-z][a-z-]*(?: [a-z][a-z-]*)*) (?:%s|<name>)`)
+	commands, sites := map[string][]string{}, 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), f, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			s, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				t.Fatalf("%s: %v", f, err)
+			}
+			for _, m := range hint.FindAllStringSubmatch(s, -1) {
+				commands[m[1]] = append(commands[m[1]], f)
+				sites++
+			}
+			return true
+		})
+	}
+	// The left note, the plain probes' three warnings and the sealed
+	// probe's two notes: fewer means the scan no longer sees them.
+	if sites < 6 {
+		t.Fatalf("found %d cleanup commands (%v), want at least 6", sites, commands)
+	}
+	for command, where := range commands {
+		for _, by := range []string{"name", "id"} {
+			t.Run(command+" by "+by, func(t *testing.T) {
+				h := newHarness(t)
+				sb := h.fake.AddSandbox(models.Sandbox{Name: k8sSealedNamePrefix + "0a0b0c0d"})
+				ref := sb.Name
+				if by == "id" {
+					ref = sb.ID
+				}
+				args := append(strings.Fields(command), ref)
+				if code := h.run(args...); code != exitOK {
+					t.Fatalf("aerolvm %s (printed in %v) exits %d: %s", strings.Join(args, " "), where, code, h.stderr.String())
+				}
+				if _, ok := h.fake.Sandbox(sb.ID); ok {
+					t.Fatalf("aerolvm %s (printed in %v) left the sandbox", strings.Join(args, " "), where)
+				}
+			})
+		}
+	}
+}
+
 // k8sRealProbes is verify's environment with goodK8s's cluster and the
-// real probe path to the fake AerolVM server. kubectl, when set, wraps the
-// fake kubectl.
+// real probe paths (the address probe's and the sealed probe's) to the
+// fake AerolVM server. kubectl, when set, wraps the fake kubectl.
 func k8sRealProbes(t *testing.T, kubectl func(ctx context.Context, next func(context.Context, ...string) ([]byte, error), args ...string) ([]byte, error)) {
 	t.Helper()
 	f := goodK8s()
@@ -1320,13 +1423,74 @@ func k8sRealProbes(t *testing.T, kubectl func(ctx context.Context, next func(con
 	k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 		env := f.env()
 		real := orig(a, c, kubeContext)
-		env.probe, env.hold, env.probes = real.probe, real.hold, real.probes
+		env.probe, env.hold, env.probes, env.sealedProbe = real.probe, real.hold, real.probes, real.sealedProbe
 		if kubectl != nil {
 			next := env.kubectl
 			env.kubectl = func(ctx context.Context, args ...string) ([]byte, error) { return kubectl(ctx, next, args...) }
 		}
 		return env
 	}
+}
+
+// k8sSealedPods is goodK8s's pods with the worker made a sealed
+// confidential Nitro worker: verify's address probe of firecracker-nitro
+// is skipped there before any create, so the sealed probe's sandbox is the
+// run's only one.
+var k8sSealedPods = strings.Replace(k8sGoodPods, `{"name":"SB_ROUTE_DNS_ADDR","value":"127.0.0.1:53053"}`,
+	`{"name":"SB_ROUTE_DNS_ADDR","value":"127.0.0.1:53053"},{"name":"SB_ENABLE_FIRECRACKER","value":"true"},{"name":"SB_FIRECRACKER_BACKEND","value":"nitro"},`+
+		`{"name":"SB_FIRECRACKER_NITRO_MODE","value":"confidential"},{"name":"SB_FIRECRACKER_NITRO_PROFILE","value":"sealed"}`, 1)
+
+// k8sSealedVerify readies h for a verify run whose only probe sandbox is
+// the sealed probe's: the fake serves sealed confidential sandboxes, and
+// the kubectl wrapper it returns (for k8sRealProbes) reads k8sSealedPods.
+// It returns verify's args too.
+func k8sSealedVerify(h *harness) ([]string, func(context.Context, func(context.Context, ...string) ([]byte, error), ...string) ([]byte, error)) {
+	h.fake.Observe(func(s *agenttoolstest.Server) {
+		info := models.NewConfidentialInfo([]string{confidential.ProfileSealed})
+		s.Confidential = &info
+	})
+	args := []string{"k8s", "verify", "--probe-runtimes", models.RuntimeFirecrackerNitro, "--sealed-probe", "--skip-signatures",
+		"--sealed-probe-image", sealedImage, "--sealed-probe-control", "198.51.100.7:443"}
+	return args, func(ctx context.Context, next func(context.Context, ...string) ([]byte, error), args ...string) ([]byte, error) {
+		if len(args) > 3 && args[0] == "get" && args[1] == "pods" && args[3] == "aerolvm" {
+			return []byte(k8sSealedPods), nil
+		}
+		return next(ctx, args...)
+	}
+}
+
+// k8sSealedPortProxy stands in front of the fake API. The first read of
+// the sealed probe's port through the toolbox proxy runs onPort (a test
+// sends Ctrl-C there), and every such read answers 403 "port not exposed",
+// as a server does while the port's push is on its way. A delete waits for
+// hold to close, so Ctrl-C's "stopping" note counts the sandbox before its
+// delete can end. Everything else goes to the fake.
+func k8sSealedPortProxy(t *testing.T, fakeURL string, onPort func(), hold <-chan struct{}) string {
+	t.Helper()
+	u, err := url.Parse(fakeURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := httputil.NewSingleHostReverseProxy(u)
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/toolbox/proxy/"):
+			once.Do(onPort)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(models.ErrorResponse{Error: "port not exposed"})
+			return
+		case r.Method == http.MethodDelete:
+			select {
+			case <-hold:
+			case <-time.After(10 * time.Second):
+			}
+		}
+		fake.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
 }
 
 // k8sSlowStopping writes to w, but holds the "stopping" note back for a
@@ -1358,11 +1522,19 @@ func (s k8sSlowStopping) Write(p []byte) (int, error) {
 // final note names any that may be left. The "stopping" note is written
 // slowly (k8sSlowStopping), and still comes before every other note: the
 // final note and each probe sandbox warning (a failed delete, a create that
-// failed after Ctrl-C) wait for it.
+// failed after Ctrl-C) wait for it. The sealed probe's sandbox follows the
+// same rules: counted, deleted, named when left, and its warnings after the
+// "stopping" note.
 func TestK8sVerifyInterrupted(t *testing.T) {
 	const left = "; delete each with: aerolvm destroy <name> (the server deletes each after 30 idle minutes anyway)"
+	const sealedLeft = "; delete each with: aerolvm destroy <name> (the server deletes the sealed probe's sandbox within 20 minutes of its create anyway)"
 	for _, c := range []struct {
 		name string
+		// sealed: verify runs the sealed probe on a sealed worker, and its
+		// sandbox is the only one; Ctrl-C comes while verify waits for its
+		// port, or (failCreate) while its create is under way. Its notes
+		// from before Ctrl-C come before the "stopping" note.
+		sealed bool
 		// failDestroy: the probe sandbox's delete fails.
 		failDestroy bool
 		// beforeProbes: Ctrl-C comes during the first kubectl read, before
@@ -1398,11 +1570,39 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 			wantStopping: "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es)",
 			wantWarning:  "aerolvm: warning: the probe sandbox NAME may be left (",
 			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; these probe sandboxes may be left: NAME" + left},
+		{name: "the sealed probe's sandbox is deleted", sealed: true, wantCreates: 1,
+			wantStopping: "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es); press Ctrl-C again to stop at once and leave them",
+			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; no probe sandbox is left"},
+		{name: "the sealed probe's delete fails", sealed: true, failDestroy: true, wantCreates: 1,
+			wantStopping: "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es)",
+			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; these probe sandboxes may be left: NAME" + sealedLeft},
+		{name: "the sealed probe's create fails after Ctrl-C", sealed: true, failCreate: true,
+			wantStopping: "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es)",
+			wantWarning:  "aerolvm: warning: the probe sandbox NAME was not made before verify stopped, but its create may still finish",
+			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; these may still appear, as their create may finish after verify stopped: NAME" + sealedLeft},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
 			started := make(chan struct{}, 1)
 			h.app.stderr = k8sSlowStopping{w: h.stderr, started: started}
+			args := []string{"k8s", "verify"}
+			var kubectl func(context.Context, func(context.Context, ...string) ([]byte, error), ...string) ([]byte, error)
+			if c.sealed {
+				args, kubectl = k8sSealedVerify(h)
+				if !c.failCreate {
+					// Ctrl-C at the first read of the probe's port; the
+					// delete waits until the "stopping" note has begun.
+					stopped := make(chan struct{})
+					go func() {
+						defer close(stopped)
+						select {
+						case <-started:
+						case <-time.After(10 * time.Second):
+						}
+					}()
+					h.env["SB_API_URL"] = k8sSealedPortProxy(t, h.fake.URL, func() { h.interrupt <- os.Interrupt }, stopped)
+				}
+			}
 			if c.failCreate {
 				// The create waits at the proxy. Ctrl-C, then, once the
 				// "stopping" note has begun (so the run is stopped), the
@@ -1424,7 +1624,6 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 					}
 				}()
 			}
-			var kubectl func(context.Context, func(context.Context, ...string) ([]byte, error), ...string) ([]byte, error)
 			if c.beforeProbes {
 				var once sync.Once
 				kubectl = func(ctx context.Context, next func(context.Context, ...string) ([]byte, error), args ...string) ([]byte, error) {
@@ -1452,14 +1651,15 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 					}
 				}
 			})
-			code := h.run("k8s", "verify")
+			code := h.run(args...)
 			var name string
 			creates, execs := 0, 0
 			h.fake.Observe(func(s *agenttoolstest.Server) {
 				name, creates, execs = s.LastCreate.Name, s.CreatePosts, len(s.ExecCommands)
 				if c.failCreate {
 					// The server never saw the create: the name is the
-					// one GetOrCreate looked up first.
+					// one GetOrCreate (or, for the sealed probe, the
+					// lookup after the create) looked up.
 					for _, q := range s.ListQueries {
 						if v, _ := url.ParseQuery(q); v.Get("name") != "" {
 							name = v.Get("name")
@@ -1470,8 +1670,15 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 			stderr := h.stderr.String()
 			final := strings.ReplaceAll(c.wantFinal, "NAME", name)
 			stopping, ended := strings.Index(stderr, c.wantStopping), strings.Index(stderr, final)
-			if code != signalExit(os.Interrupt) || strings.Contains(h.stdout.String(), "RESULT") || stopping != 0 || ended < stopping ||
-				(c.beforeProbes && strings.Contains(stderr, "deleting")) || (name == "" && !c.beforeProbes) {
+			// Only the sealed probe's own notes from before Ctrl-C may come
+			// before the "stopping" note.
+			before := true
+			for _, line := range strings.Split(stderr[:max(stopping, 0)], "\n") {
+				before = before && (line == "" || c.sealed && strings.HasPrefix(line, "aerolvm: sealed probe: "))
+			}
+			if code != signalExit(os.Interrupt) || strings.Contains(h.stdout.String(), "RESULT") || stopping < 0 || !before || ended < stopping ||
+				(c.beforeProbes && strings.Contains(stderr, "deleting")) || (name == "" && !c.beforeProbes) ||
+				(c.sealed && !strings.HasPrefix(name, k8sSealedNamePrefix)) {
 				t.Fatalf("exit %d\nstdout %q\nstderr %q\nwant %q, then %q", code, h.stdout.String(), stderr, c.wantStopping, final)
 			}
 			if c.wantWarning != "" {
@@ -1481,7 +1688,8 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 				}
 			}
 			wantExecs := c.wantCreates
-			if c.failCreate {
+			if c.failCreate || c.sealed {
+				// A sealed sandbox runs no command from the host.
 				wantExecs = 0
 			}
 			if creates != c.wantCreates || execs != wantExecs {
@@ -1496,21 +1704,29 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 
 // A second Ctrl-C stops verify at once (k8sExit), naming each probe
 // sandbox that may be left and the command to delete it: one held while
-// verify deletes it, and one whose create is still under way (named before
-// it, so it is listed).
+// verify deletes it, one whose create is still under way (named before
+// it, so it is listed), and the sealed probe's while its delete is under
+// way.
 func TestK8sVerifyInterruptedTwice(t *testing.T) {
+	const left = "; delete each with: aerolvm destroy <name> (the server deletes each after 30 idle minutes anyway)"
 	for _, c := range []struct {
 		name string
 		// duringCreate: both Ctrl-Cs come while the server holds the
 		// create (CreateGate); else while the probe sandbox runs.
 		duringCreate bool
+		// sealed: verify runs the sealed probe on a sealed worker, and
+		// both Ctrl-Cs come at the first read of its port; its delete
+		// waits for the exit.
+		sealed   bool
+		wantLeft string
 	}{
-		{name: "while the probe sandbox is held"},
-		{name: "while its create is under way", duringCreate: true},
+		{name: "while the probe sandbox is held", wantLeft: left},
+		{name: "while its create is under way", duringCreate: true, wantLeft: left},
+		{name: "while the sealed probe's sandbox is deleted", sealed: true,
+			wantLeft: "; delete each with: aerolvm destroy <name> (the server deletes the sealed probe's sandbox within 20 minutes of its create anyway)"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
-			k8sRealProbes(t, nil)
 			exit := k8sExit
 			t.Cleanup(func() { k8sExit = exit })
 			exited := make(chan int, 1)
@@ -1526,7 +1742,17 @@ func TestK8sVerifyInterruptedTwice(t *testing.T) {
 				case <-time.After(10 * time.Second):
 				}
 			}
-			if c.duringCreate {
+			args := []string{"k8s", "verify"}
+			var kubectl func(context.Context, func(context.Context, ...string) ([]byte, error), ...string) ([]byte, error)
+			switch {
+			case c.sealed:
+				args, kubectl = k8sSealedVerify(h)
+				deleted := make(chan struct{})
+				h.env["SB_API_URL"] = k8sSealedPortProxy(t, h.fake.URL, func() {
+					defer close(deleted)
+					twice(func() {})
+				}, deleted)
+			case c.duringCreate:
 				gate := make(chan struct{})
 				h.fake.Observe(func(s *agenttoolstest.Server) { s.CreateGate = gate })
 				go func() {
@@ -1540,7 +1766,7 @@ func TestK8sVerifyInterruptedTwice(t *testing.T) {
 						}
 					}
 				}()
-			} else {
+			default:
 				h.fake.Observe(func(s *agenttoolstest.Server) {
 					s.ExecFunc = func(_ string, _ io.Reader, _ func(byte, []byte), killed <-chan struct{}) (int, string) {
 						// The second while the probe sandbox is still held.
@@ -1549,7 +1775,8 @@ func TestK8sVerifyInterruptedTwice(t *testing.T) {
 					}
 				})
 			}
-			h.run("k8s", "verify")
+			k8sRealProbes(t, kubectl)
+			h.run(args...)
 			var code int
 			select {
 			case code = <-exited:
@@ -1558,9 +1785,8 @@ func TestK8sVerifyInterruptedTwice(t *testing.T) {
 			}
 			var name string
 			h.fake.Observe(func(s *agenttoolstest.Server) { name = s.LastCreate.Name })
-			if want := "aerolvm: k8s verify stopped at once (interrupt); these probe sandboxes may be left: " + name +
-				"; delete each with: aerolvm destroy <name> (the server deletes each after 30 idle minutes anyway)"; code != signalExit(os.Interrupt) || name == "" ||
-				!strings.Contains(h.stderr.String(), want) {
+			if want := "aerolvm: k8s verify stopped at once (interrupt); these probe sandboxes may be left: " + name + c.wantLeft; code != signalExit(os.Interrupt) || name == "" ||
+				c.sealed != strings.HasPrefix(name, k8sSealedNamePrefix) || !strings.Contains(h.stderr.String(), want) {
 				t.Fatalf("exit %d, stderr %q, want %q", code, h.stderr.String(), want)
 			}
 		})
