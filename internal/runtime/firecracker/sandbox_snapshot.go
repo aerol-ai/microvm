@@ -879,7 +879,13 @@ func openCopySource(src string) (*os.File, os.FileInfo, error) {
 // can put a link in place of any name in it: split mode's copy opens the
 // chroot's files the same way (copyFromChroot).
 func openNoFollow(path string) (*os.File, os.FileInfo, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	return openNoFollowFlag(path, os.O_RDONLY)
+}
+
+// openNoFollowFlag is openNoFollow opening with flag (os.O_RDONLY or
+// os.O_RDWR).
+func openNoFollowFlag(path string, flag int) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open %s: %w", path, err)
 	}

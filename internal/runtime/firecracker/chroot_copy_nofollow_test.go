@@ -1,6 +1,7 @@
 package firecracker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io/fs"
@@ -147,6 +148,53 @@ func TestSaveTemplateOverlayUnderTheJailerOpensNoLink(t *testing.T) {
 			}
 		})
 	}
+	// The disk is opened once: the reflink gets that open file, and when
+	// it fails, the copy reads the same file, its size included, after the
+	// name has been changed to a link to a larger file.
+	t.Run("one open: the name changed after the reflink", func(t *testing.T) {
+		src := filepath.Join(t.TempDir(), overlayFileName)
+		want := make([]byte, 2<<20)
+		copy(want, "HEAD-OF-DISK")
+		copy(want[len(want)-12:], "TAIL-OF-DISK")
+		if err := os.WriteFile(src, want, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srcInfo, err := os.Lstat(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		larger := filepath.Join(t.TempDir(), "larger")
+		if err := os.WriteFile(larger, bytes.Repeat([]byte("X"), 3<<20), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origFrom, origFile := cloneFromFn, cloneFileFn
+		t.Cleanup(func() { cloneFromFn, cloneFileFn = origFrom, origFile })
+		var fromCalled, byName bool
+		cloneFileFn = func(string, string) error { byName = true; return errors.ErrUnsupported }
+		cloneFromFn = func(in *os.File, _ string) error {
+			fromCalled = true
+			if got, err := in.Stat(); err != nil || !os.SameFile(got, srcInfo) {
+				t.Errorf("the reflink got another file: %v", err)
+			}
+			if err := os.Remove(src); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(larger, src); err != nil {
+				t.Fatal(err)
+			}
+			return errors.ErrUnsupported
+		}
+		out := filepath.Join(t.TempDir(), "snapshot.overlay")
+		if err := jailed.saveTemplateOverlay(ctx, "", src, out); err != nil {
+			t.Fatal(err)
+		}
+		if !fromCalled || byName {
+			t.Fatalf("reflink of the open file %v, by name %v", fromCalled, byName)
+		}
+		if got, _ := os.ReadFile(out); !bytes.Equal(got, want) {
+			t.Fatalf("the copy read the changed name: %d bytes, want %d", len(got), len(want))
+		}
+	})
 	t.Run("without the jailer a link is followed", func(t *testing.T) {
 		src := filepath.Join(t.TempDir(), overlayFileName)
 		sources[0].plant(t, src)
