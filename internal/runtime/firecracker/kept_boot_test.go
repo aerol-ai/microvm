@@ -876,3 +876,119 @@ func TestFreshBootWhenTheBinaryCannotReadTheSnapshot(t *testing.T) {
 	}
 	assertKeptFolder(t, f.driver, id, before)
 }
+
+// A failed start's held VM that is down gives back its hold block and TAP
+// only once the block is lifted: a block that cannot be lifted keeps the
+// hold (the address stays shut, the next retry tries again); a TAP that
+// cannot be removed is only logged, as the next start makes it again. On a
+// node with no egress rules there is no block to lift.
+func TestClearHeldStartKeepsTheHoldUntilTheBlockIsLifted(t *testing.T) {
+	ctx := context.Background()
+	for _, withRules := range []bool{true, false} {
+		t.Run(fmt.Sprintf("egress rules %v", withRules), func(t *testing.T) {
+			f, vsock, logs, fc := freshFixture(t)
+			rules := newParkRules()
+			if withRules {
+				f.driver.SetNetRules(rules)
+			}
+			const id = "sb-lift"
+			var notes []string
+			spec := specFor(stopUnderV115(t, f, fc, freshShapes[0], id), time.Now(), &notes)
+			forgetBoots(f, vsock)
+			vsock.reply = agentReply(guestAdoptOp, `{"error":"adopt refused (fake)"}`)
+			f.vmm.shutdownErr, f.vmm.killErr = errors.New("no exit"), errors.New("no answer")
+			start := func() error {
+				_, err := f.driver.StartWithIdentityEnv(sbruntime.WithStartSpec(ctx, spec), id, id, "tok",
+					func(context.Context) (map[string]string, error) { return nil, nil })
+				return err
+			}
+			if err := start(); err == nil {
+				t.Fatal("the start should fail")
+			}
+			guestIP := f.pool.slots[id].GuestIP
+			f.vmm.killErr = nil
+			if withRules {
+				rules.mu.Lock()
+				rules.forgetErr = errors.New("iptables: resource busy (fake)")
+				rules.mu.Unlock()
+				f.driver.retryHeld(ctx, time.Now().Add(time.Hour))
+				if f.driver.heldIDError(id) == nil || rules.effective(guestIP) != "blocked" {
+					t.Fatalf("a block that was not lifted ended the hold (address %q)", rules.effective(guestIP))
+				}
+				rules.mu.Lock()
+				rules.forgetErr = nil
+				rules.mu.Unlock()
+			}
+			f.tapHost.removeErr = errors.New("ip: busy (fake)")
+			f.driver.retryHeld(ctx, time.Now().Add(2*time.Hour))
+			if err := f.driver.heldIDError(id); err != nil {
+				t.Fatalf("still held once the block is lifted: %v", err)
+			}
+			if withRules && rules.effective(guestIP) != "open" {
+				t.Fatalf("the address holds %q", rules.effective(guestIP))
+			}
+			if !strings.Contains(logs.String(), "TAP device not removed; the next start makes it again") || f.pool.release != 0 {
+				t.Fatalf("TAP failure not logged, or the slot given back (%d):\n%s", f.pool.release, logs.String())
+			}
+			vsock.reply = nil
+			f.vmm.shutdownErr = nil
+			if err := start(); err != nil {
+				t.Fatalf("the start after the hold: %v", err)
+			}
+		})
+	}
+}
+
+// A failed fresh boot's unwind that cannot remove the TAP or the run dir
+// logs it and goes on; the start's own error is what the caller gets.
+func TestFreshBootUnwindLogsWhatItCannotRemove(t *testing.T) {
+	ctx := context.Background()
+	f, vsock, logs, fc := freshFixture(t)
+	const id = "sb-unwind"
+	var notes []string
+	spec := specFor(stopUnderV115(t, f, fc, freshShapes[0], id), time.Now(), &notes)
+	forgetBoots(f, vsock)
+	f.vmm.waitErr = errors.New("timeout (fake)")
+	f.tapHost.removeErr = errors.New("ip: busy (fake)")
+	f.vmm.cleanupErr = errors.New("run dir busy (fake)")
+	_, err := f.driver.StartWithIdentityEnv(sbruntime.WithStartSpec(ctx, spec), id, id, "tok",
+		func(context.Context) (map[string]string, error) { return nil, nil })
+	if err == nil || !strings.Contains(err.Error(), "wait api socket") {
+		t.Fatalf("Start = %v, want the socket wait's error", err)
+	}
+	for _, line := range []string{"firecracker start: tap remove after error failed", "firecracker start: vmm cleanup after error failed"} {
+		if !strings.Contains(logs.String(), line) {
+			t.Fatalf("no %q log:\n%s", line, logs.String())
+		}
+	}
+	if f.driver.heldIDError(id) != nil || f.pool.release != 0 {
+		t.Fatal("a VM that stopped is held, or the slot was given back")
+	}
+}
+
+// noTemplateRow is a resolver that finds no row and no error.
+type noTemplateRow struct{}
+
+func (noTemplateRow) Resolve(context.Context, string) (*TemplateResolution, error) { return nil, nil }
+
+// A resolver that answers no row and no error refuses an old stop's fresh
+// boot like a row that is gone.
+func TestFreshBootRefusesWhenTheResolverFindsNoRow(t *testing.T) {
+	ctx := context.Background()
+	f, vsock, _, fc := freshFixture(t)
+	const id = "sb-norow"
+	var notes []string
+	spec := specFor(stopUnderV115(t, f, fc, freshShapes[2], id), time.Now(), &notes)
+	rewriteManifest(t, f.driver, id, func(m *sandboxSnapshotManifest) {
+		m.SnapshotFormat, m.DiskLayout, m.VcpuCount, m.MemSizeMib = "", nil, 0, 0
+	})
+	f.driver.templates = noTemplateRow{}
+	forgetBoots(f, vsock)
+	before := keptFolder(t, f.driver, id)
+	_, err := f.driver.StartWithIdentityEnv(sbruntime.WithStartSpec(ctx, spec), id, id, "tok",
+		func(context.Context) (map[string]string, error) { return nil, nil })
+	if !errors.Is(err, errFreshBootLayoutUnknown) || !strings.Contains(err.Error(), `its template "tpl" is gone`) {
+		t.Fatalf("Start = %v, want the template gone", err)
+	}
+	assertKeptFolder(t, f.driver, id, before)
+}
