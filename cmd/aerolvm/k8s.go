@@ -138,8 +138,8 @@ type k8sEnv struct {
 	// worker must be known before its command runs, and for the second
 	// probe sandbox that stands on another worker meanwhile.
 	hold func(ctx context.Context, image, runtime, zone string) (*k8sHeld, error)
-	// probes is what hold has asked for and not yet deleted, for the
-	// messages Ctrl-C prints; nil in tests that fake hold.
+	// probes is what hold and sealedProbe have asked for and not yet
+	// deleted, for the messages Ctrl-C prints; nil in tests that fake both.
 	probes *k8sProbeSet
 	// aws runs the aws CLI with args. It fails with errK8sNoAWSCLI or
 	// errK8sNoAWSCredentials when either is missing.
@@ -148,7 +148,8 @@ type k8sEnv struct {
 	// identity, as cosign does, and returns the digest it signed.
 	cosignDigest func(ctx context.Context, image string) (string, error)
 	// sealedProbe makes the sealed probe's sandbox, reads its one run
-	// through the toolbox port proxy, and deletes it (k8sRunSealedProbe).
+	// through the toolbox port proxy, and deletes it (k8sRunSealedProbe),
+	// keeping its name in probes as hold does.
 	sealedProbe func(ctx context.Context, spec k8sSealedSpec) (k8sSealedRun, error)
 }
 
@@ -248,8 +249,22 @@ func k8sLeftNote(s *k8sProbeSet) string {
 	if len(later) > 0 {
 		parts = append(parts, "these may still appear, as their create may finish after verify stopped: "+strings.Join(later, ", "))
 	}
-	return fmt.Sprintf("%s; delete each with: aerolvm destroy <name> (the server deletes each after %d idle minutes anyway)",
-		strings.Join(parts, "; "), int(k8sProbeIdleLimit/time.Minute))
+	// The sealed probe's sandbox has no idle timer: it deletes itself at
+	// k8sSealedDestroyAtAge (k8sSealedCreate). Each other probe sandbox
+	// goes after k8sProbeIdleLimit idle.
+	all := slices.Concat(left, later)
+	isSealed := func(n string) bool { return strings.HasPrefix(n, k8sSealedNamePrefix) }
+	hasSealed, hasOther := slices.ContainsFunc(all, isSealed), slices.ContainsFunc(all, func(n string) bool { return !isSealed(n) })
+	sealed := fmt.Sprintf("the sealed probe's sandbox within %d minutes of its create", int(k8sSealedDestroyAtAge/time.Minute))
+	idle := fmt.Sprintf("after %d idle minutes", int(k8sProbeIdleLimit/time.Minute))
+	timers := "each " + idle
+	switch {
+	case hasSealed && hasOther:
+		timers = sealed + ", and any other probe sandbox " + idle + ","
+	case hasSealed:
+		timers = sealed
+	}
+	return fmt.Sprintf("%s; delete each with: aerolvm destroy <name> (the server deletes %s anyway)", strings.Join(parts, "; "), timers)
 }
 
 type k8sVerifyOptions struct {
@@ -1832,7 +1847,7 @@ var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 			if err != nil {
 				return k8sSealedRun{}, err
 			}
-			return k8sRunSealedProbe(ctx, tools.Client(), spec, a.note)
+			return k8sRunSealedProbe(ctx, a, tools.Client(), probes, spec)
 		},
 		// The aws CLI reads the caller's own credentials (environment,
 		// profile, SSO) as it always does; verify neither asks for nor keeps
@@ -2092,8 +2107,10 @@ role tag your token may use. For a probe image in a private registry,
 --sealed-probe-registry-auth-file names a file with the registry's
 credential, {"server": ..., "username": ..., "password": ...}, that only
 you can read (mode 600): the worker pulls the image with it. The sandbox
-is deleted afterwards, and on Ctrl-C; it also deletes itself within 20
-minutes. The probe is published
+is deleted afterwards, and on Ctrl-C, as is one whose create failed in a
+way that may have made it; a second Ctrl-C names it. It also deletes
+itself within 20 minutes. With more than one sealed pool, a run tests the
+one its sandbox lands on. The probe is published
 from the same release as the CLI, and verify checks the guest against the
 measured guest of its own release, so use the aerolvm CLI of the
 install's own release: another release's guest is "not proven". A

@@ -35,6 +35,21 @@ func withAgentEnv(t *testing.T, p k8sPod, name, value string, hidden bool) k8sPo
 	return p
 }
 
+// k8sSealedRunAfterDefault is k8sSealedRunAfter as the CLI ships it, read
+// when the package starts, before any test shortens it.
+var k8sSealedRunAfterDefault = k8sSealedRunAfter
+
+// The wait before the probe's run is at least the start of the gateway
+// records' window. A shorter one lets a fast boot's tries come before the
+// window starts, and every record of them then falls outside it: "not
+// proven" for no reason (k8sSealedRunAfter). The other tests set the wait
+// to 0 or their own value, so none of them would see a shorter default.
+func TestK8sSealedRunAfterCoversTheWindowStart(t *testing.T) {
+	if k8sSealedRunAfterDefault < k8sRejectWindowStart {
+		t.Fatalf("k8sSealedRunAfter is %s, shorter than the window's start %s after the attestation record", k8sSealedRunAfterDefault, k8sRejectWindowStart)
+	}
+}
+
 // The egress attribution of the pools the probe may land on, read as
 // sandboxd reads it: on unless a worker of a sealed pool sets it false;
 // unknown when one hides it. A pool whose settings hide whether it is
@@ -319,7 +334,7 @@ func TestK8sRunSealedProbeReadsRejects(t *testing.T) {
 			api.runAnswer, api.egress, api.egressStatus = tc.answer, tc.egress, tc.status
 			spec := sealedTestSpec()
 			spec.Attribution = cmp0(tc.attribution, "on")
-			run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(string, ...any) {})
+			run, err := newSealedRunner().run(context.Background(), sealedClient(t, api), spec)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -357,7 +372,7 @@ func TestK8sRunSealedProbeReadsRejects(t *testing.T) {
 		for i := 1; i <= k8sRejectMaxPages; i++ {
 			api.egress[fmt.Sprintf("p%d", i)] = sdktypes.AuditPage{NextCursor: fmt.Sprintf("p%d", i+1)}
 		}
-		run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), sealedTestSpec(), func(string, ...any) {})
+		run, err := newSealedRunner().run(context.Background(), sealedClient(t, api), sealedTestSpec())
 		if err != nil || api.egressReads != k8sRejectMaxPages || !strings.Contains(run.Rejects.Why, fmt.Sprintf("did not end in %d pages", k8sRejectMaxPages)) {
 			t.Fatalf("err %v, %d reads, why %q", err, api.egressReads, run.Rejects.Why)
 		}
@@ -371,7 +386,7 @@ func TestK8sRunSealedProbeReadsRejects(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		go func() { time.Sleep(100 * time.Millisecond); cancel() }()
 		start := time.Now()
-		if _, err := k8sRunSealedProbe(ctx, sealedClient(t, api), sealedTestSpec(), func(string, ...any) {}); err == nil || time.Since(start) > 10*time.Second {
+		if _, err := newSealedRunner().run(ctx, sealedClient(t, api), sealedTestSpec()); err == nil || time.Since(start) > 10*time.Second {
 			t.Fatalf("err %v after %s", err, time.Since(start))
 		}
 		if api.destroys != 1 || api.egressReads != 0 {
