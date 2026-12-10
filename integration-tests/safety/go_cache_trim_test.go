@@ -66,6 +66,38 @@ func buildCacheEntries(t *testing.T, cache string) []string {
 	return names
 }
 
+// writeModule writes files (slash paths) under a new temp folder and
+// returns it.
+func writeModule(t *testing.T, files map[string]string) string {
+	t.Helper()
+	mod := t.TempDir()
+	for name, body := range files {
+		p := filepath.Join(mod, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return mod
+}
+
+// runGo runs the go command in mod with cache as GOCACHE, offline and
+// with no settings from the environment.
+func runGo(t *testing.T, mod, cache string, args ...string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd.Dir = mod
+	cmd.Env = append(os.Environ(), "GOCACHE="+cache, "GOENV=off", "GOFLAGS=", "GOTOOLCHAIN=local", "GOWORK=off", "GOPROXY=off")
+	cmd.WaitDelay = 5 * time.Second
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go %v: %v\n%s", args, err, out)
+	}
+}
+
 func newEntries(before, after []string) []string {
 	var added []string
 	for _, e := range after {
@@ -83,31 +115,17 @@ func newEntries(before, after []string) []string {
 // go command would not mark those as used unless start had set them back.
 func TestGoCacheTrimKeepsWhatTheGoCommandUsed(t *testing.T) {
 	needTools(t, "go")
-	mod := t.TempDir()
-	for name, body := range map[string]string{
+	mod := writeModule(t, map[string]string{
 		"go.mod": "module example.com/trim\n\ngo 1.22\n",
 		"a/a.go": "package a\n\nfunc A() int { return 1 }\n",
 		"b/b.go": "package b\n\nfunc B() int { return 2 }\n",
 		"c/c.go": "package c\n\nfunc C() int { return 3 }\n",
-	} {
-		p := filepath.Join(mod, filepath.FromSlash(name))
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	})
 	cache := filepath.Join(t.TempDir(), "go-build")
 	stamp := filepath.Join(t.TempDir(), "go-cache-trim.stamp")
 	goBuild := func(pkgs ...string) {
 		t.Helper()
-		cmd := exec.Command("go", append([]string{"build"}, pkgs...)...)
-		cmd.Dir = mod
-		cmd.Env = append(os.Environ(), "GOCACHE="+cache, "GOENV=off", "GOFLAGS=", "GOTOOLCHAIN=local", "GOWORK=off", "GOPROXY=off")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("go build %v: %v\n%s", pkgs, err, out)
-		}
+		runGo(t, mod, cache, append([]string{"build"}, pkgs...)...)
 	}
 
 	goBuild("./a", "./b")
@@ -145,6 +163,70 @@ func TestGoCacheTrimKeepsWhatTheGoCommandUsed(t *testing.T) {
 	}
 }
 
+// When the go command stores an output the cache already holds, it writes
+// a new action entry (-a) and leaves the output (-d) alone, mtime and all
+// (copyFile in cmd/go/internal/cache/cache.go). A push that changes a
+// package's export data does this: the vet of that package has new inputs
+// but often the same result. The trim must keep the old -d that the new
+// -a names. If it deletes it, the -a is useless and the next run vets
+// again, storing the -d anew.
+func TestGoCacheTrimKeepsTheOutputsItsEntriesName(t *testing.T) {
+	needTools(t, "go")
+	mod := writeModule(t, map[string]string{
+		"go.mod": "module example.com/trim\n\ngo 1.22\n",
+		"a/a.go": "package a\n\nfunc A() int { return 1 }\n",
+		"b/b.go": "package b\n\nimport \"example.com/trim/a\"\n\nfunc B() int { return a.A() + 1 }\n",
+	})
+	cache := filepath.Join(t.TempDir(), "go-build")
+	stamp := filepath.Join(t.TempDir(), "go-cache-trim.stamp")
+
+	runGo(t, mod, cache, "vet", "./b")
+	if out, code, _ := goCacheTrim(t, mod, "start", stamp, cache); code != 0 {
+		t.Fatalf("start: exit %d\n%s", code, out)
+	}
+	// A new exported name: a's export data changes, its vet result does not.
+	src := filepath.Join(mod, "a", "a.go")
+	f, err := os.OpenFile(src, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("\nconst X = 1\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runGo(t, mod, cache, "vet", "./b")
+	out, code, _ := goCacheTrim(t, mod, "trim", stamp, cache)
+	if code != 0 {
+		t.Fatalf("trim: exit %d\n%s", code, out)
+	}
+
+	actions, _ := filepath.Glob(filepath.Join(cache, "[0-9a-f][0-9a-f]", "*-a"))
+	if len(actions) == 0 {
+		t.Fatal("the cache holds no action entries after go vet")
+	}
+	for _, a := range actions {
+		body, err := os.ReadFile(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := strings.Fields(string(body))
+		if len(fields) < 3 || len(fields[2]) != 64 {
+			t.Fatalf("%s is not an action entry: %q", a, body)
+		}
+		output := filepath.Join(cache, fields[2][:2], fields[2]+"-d")
+		if _, err := os.Stat(output); err != nil {
+			t.Errorf("the trim kept %s but deleted the output it names, %s\n%s", filepath.Base(a), filepath.Base(output), out)
+		}
+	}
+	kept := buildCacheEntries(t, cache)
+	runGo(t, mod, cache, "vet", "./b")
+	if added := newEntries(kept, buildCacheEntries(t, cache)); len(added) != 0 {
+		t.Errorf("vetting again after the trim stored %d entries %q: the trim deleted outputs the run had used\n%s", len(added), added, out)
+	}
+}
+
 // markUsed is what the go command does to an entry it uses
 // (cmd/go/internal/cache/cache.go): it sets the mtime to now, but only
 // when the mtime is an hour old or more.
@@ -172,6 +254,9 @@ func TestGoCacheTrimRules(t *testing.T) {
 	stamp := filepath.Join(root, "go-cache-trim.stamp")
 	days := time.Now().Add(-72 * time.Hour)
 	minutes := time.Now().Add(-10 * time.Minute)
+	hour := time.Now().Add(-59 * time.Minute)
+	// An action entry (-a) names its output (-d) in its third field.
+	output := strings.Repeat("c", 64)
 	files := []struct {
 		path string
 		mod  time.Time
@@ -188,6 +273,12 @@ func TestGoCacheTrimRules(t *testing.T) {
 		// only once start has set it back.
 		{"go-build/0a/recent-a", minutes},
 		{"go-build/0a/recentunused-a", minutes},
+		// Used 59 minutes before this run: not an hour old, so start must
+		// set it back too.
+		{"go-build/0b/hour-a", hour},
+		// Used by the run, and naming an output the run did not touch.
+		{"go-build/bb/named-a", days},
+		{"go-build/cc/" + output + "-d", days},
 		// A cached program: a folder holding the binary.
 		{"go-build/ff/prog-d/prog", days},
 		{"go-build/ff/staleprog-d/prog", days},
@@ -208,6 +299,13 @@ func TestGoCacheTrimRules(t *testing.T) {
 		if err := os.Chtimes(p, f.mod, f.mod); err != nil {
 			t.Fatal(err)
 		}
+	}
+	named := filepath.Join(cache, "bb", "named-a")
+	if err := os.WriteFile(named, []byte("v1 "+strings.Repeat("b", 64)+" "+output+" 1 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(named, days, days); err != nil {
+		t.Fatal(err)
 	}
 	for _, d := range []string{"go-build/ff/prog-d", "go-build/ff/staleprog-d"} {
 		if err := os.Chtimes(filepath.Join(root, d), days, days); err != nil {
@@ -235,7 +333,7 @@ func TestGoCacheTrimRules(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("start: exit %d\n%s", code, out)
 	}
-	for _, e := range []string{"00/used-a", "00/used-d", "0a/recent-a", "ff/prog-d"} {
+	for _, e := range []string{"00/used-a", "00/used-d", "0a/recent-a", "0b/hour-a", "bb/named-a", "ff/prog-d"} {
 		markUsed(t, filepath.Join(cache, filepath.FromSlash(e)))
 	}
 	for _, f := range []string{filepath.Join(cache, "11", "new-a"), filepath.Join(modcache, "cache", "download", "example.com", "m", "@v", "v1.1.0.zip")} {
@@ -261,6 +359,9 @@ func TestGoCacheTrimRules(t *testing.T) {
 		{"go-build/00/used-a", true},
 		{"go-build/00/used-d", true},
 		{"go-build/0a/recent-a", true},
+		{"go-build/0b/hour-a", true},
+		{"go-build/bb/named-a", true},
+		{"go-build/cc/" + output + "-d", true},
 		{"go-build/ff/prog-d/prog", true},
 		{"go-build/11/new-a", true},
 		{"go-build/00/unused-a", false},
@@ -332,8 +433,9 @@ func goCacheShellPaths(t *testing.T, paths []string) string {
 // any go command runs, and trimmed right before its save, over the same
 // folders. Only pushes save, and only when the run added something. The
 // mark and the trim run on pushes only too: a pull request never saves,
-// so they would only make its jobs slower. No step uses actions/cache
-// itself: its post step saves on pull requests too, forks among them.
+// so they would only make its jobs slower. Both may fail without failing
+// the job. No step uses actions/cache itself: its post step saves on pull
+// requests too, forks among them.
 func TestEveryGoCacheSaveIsTrimmedAndPushOnly(t *testing.T) {
 	wf := readTestWorkflow(t)
 	saves := 0
@@ -364,6 +466,15 @@ func TestEveryGoCacheSaveIsTrimmedAndPushOnly(t *testing.T) {
 			}
 			if want := "scripts/go-cache-trim.sh trim " + goCacheTrimStamp + " " + paths; strings.TrimSpace(trim.Run) != want || trim.ID != "trim" || trim.If != "${{ !cancelled() && github.event_name == 'push' }}" {
 				t.Errorf("%s: the step right before the save must have id trim, if ${{ !cancelled() && github.event_name == 'push' }} and run\n  %s\ngot id %q, if %q, run %q", name, want, trim.ID, trim.If, trim.Run)
+			}
+			// A bug in the cache tool must never stop the tests, or main
+			// would quietly lose its race tests. A failed mark leaves no
+			// stamp, the trim then refuses and writes no added=, and a
+			// missing added= skips the save.
+			for _, st := range []kindStep{mark, trim} {
+				if st.ContinueOnError != true {
+					t.Errorf("%s: step %q has continue-on-error %v, want true: a failure in it would skip the job's tests", name, st.Name, st.ContinueOnError)
+				}
 			}
 			if want := "${{ !cancelled() && github.event_name == 'push' && steps.trim.outputs.added != '0' }}"; s.If != want {
 				t.Errorf("%s: the save runs on %q, want %q: only pushes to main write the caches pull requests read, and a run that added nothing has nothing to save", name, s.If, want)

@@ -187,6 +187,8 @@ type kindStep struct {
 	With map[string]any `yaml:"with"`
 	Env  map[string]any `yaml:"env"`
 	Run  string         `yaml:"run"`
+
+	ContinueOnError any `yaml:"continue-on-error"`
 }
 
 // kindWorkflow is test.yml as these checks read it.

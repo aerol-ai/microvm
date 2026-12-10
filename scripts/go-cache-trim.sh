@@ -18,8 +18,10 @@
 # ago would not be marked when used. `start` sets those mtimes back two
 # hours, so every use marks them, and writes STAMP: the time, and the
 # entries the cache holds. `trim` deletes every entry not marked since:
-# the ones no go command in the job used. The next run needs the same
-# entries, less those of the packages that change in between.
+# the ones no go command in the job used. It keeps the output (-d) that
+# each kept action entry (-a) names, which the go command does not always
+# mark. The next run needs the same entries, less those of the packages
+# that change in between.
 #
 # A module cache (GOMODCACHE, told apart by its cache/download folder) is
 # never trimmed: the go command does not mark what it reads there. trim
@@ -118,6 +120,22 @@ for dir in "$@"; do
 	fi
 	before="$(size_mb "$dir")"
 	before_n="$(find_entries "$dir" -print | wc -l | tr -d ' ')"
+	# Each -a names its output, the -d of the output ID in its third field.
+	# The go command does not always mark that -d: when it stores an output
+	# the cache already holds, it leaves the file alone (copyFile in
+	# cmd/go/internal/cache/cache.go). A vet whose inputs changed but whose
+	# result did not writes a new -a that points at an old -d. So every -a
+	# that stays keeps its -d; a deleted -d would make the -a useless.
+	outs="$stamp.outputs"
+	# shellcheck disable=SC2016 # $3 is awk's field, not a shell variable.
+	find_entries "$dir" -type f -name '*-a' -newer "$stamp" -exec env D="$dir" awk '
+		length($3) == 64 && $3 !~ /[^0-9a-f]/ { print ENVIRON["D"] "/" substr($3, 1, 2) "/" $3 "-d" }
+	' {} + >"$outs"
+	# GNU xargs runs touch once even with no input, and touch then fails.
+	if [[ -s "$outs" ]]; then
+		tr '\n' '\0' <"$outs" | xargs -0 touch -c
+	fi
+	rm -f "$outs"
 	# Not marked since start: no go command used it. A program's entry is
 	# a folder, deleted with what it holds.
 	find_entries "$dir" -type f ! -newer "$stamp" -delete

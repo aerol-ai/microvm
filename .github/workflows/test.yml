@@ -345,9 +345,12 @@ jobs:
 
       # Before any go command: the trim before the save keeps only what
       # this run used (scripts/go-cache-trim.sh). Pull requests never save,
-      # so they skip both.
+      # so they skip both. A failure in either never stops the tests: the
+      # trim then writes no added=, and the save is skipped.
       - name: Mark the restored Go cache
         if: github.event_name == 'push'
+        continue-on-error: true
+        timeout-minutes: 5
         run: scripts/go-cache-trim.sh start "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
 
       - name: Install build dependencies
@@ -449,10 +452,14 @@ jobs:
           fail_ci_if_error: false
 
       # A failed test run still leaves a good build cache. Only the entries
-      # this run used are kept, and with nothing new there is no save.
+      # this run used are kept, and with nothing new there is no save. A
+      # trim that fails writes no added=, which compares as 0 (null and '0'
+      # both become the number 0), so its cache is not saved either.
       - name: Trim the Go cache to what this run used
         id: trim
         if: ${{ !cancelled() && github.event_name == 'push' }}
+        continue-on-error: true
+        timeout-minutes: 5
         run: scripts/go-cache-trim.sh trim "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
 
       - name: Save Go build cache
@@ -514,9 +521,12 @@ jobs:
 
       # Before any go command: the trim before the save keeps only what
       # this run used (scripts/go-cache-trim.sh). Pull requests never save,
-      # so they skip both.
+      # so they skip both. A failure in either never stops the tests: the
+      # trim then writes no added=, and the save is skipped.
       - name: Mark the restored Go cache
         if: github.event_name == 'push'
+        continue-on-error: true
+        timeout-minutes: 5
         run: scripts/go-cache-trim.sh start "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
 
       - name: Install build dependencies
@@ -536,10 +546,12 @@ jobs:
           scripts/go-test-split.sh -race -count=1 -timeout 25m -- $PACKAGES
 
       # Only the entries this run used are kept, and with nothing new there
-      # is no save.
+      # is no save, nor when the trim fails (see go-tests).
       - name: Trim the Go cache to what this run used
         id: trim
         if: ${{ !cancelled() && github.event_name == 'push' }}
+        continue-on-error: true
+        timeout-minutes: 5
         run: scripts/go-cache-trim.sh trim "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
 
       - name: Save Go build cache
@@ -1315,9 +1327,12 @@ jobs:
 
       # Before any go command: the trim before the save keeps only what
       # this run used (scripts/go-cache-trim.sh). Pull requests never save,
-      # so they skip both.
+      # so they skip both. A failure in either never stops the tests: the
+      # trim then writes no added=, and the save is skipped.
       - name: Mark the restored Go cache
         if: github.event_name == 'push'
+        continue-on-error: true
+        timeout-minutes: 5
         run: scripts/go-cache-trim.sh start "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod "$RUNNER_TEMP/sandboxd-go-build"
 
       - name: Install Helm and kind
@@ -1513,10 +1528,13 @@ jobs:
         run: kubectl -n aerolvm logs aerolvm-0 --all-containers --tail=200 || true
 
       # A failed check still leaves a good build cache. Only the entries
-      # this run used are kept, and with nothing new there is no save.
+      # this run used are kept, and with nothing new there is no save, nor
+      # when the trim fails (see go-tests).
       - name: Trim the Go cache to what this run used
         id: trim
         if: ${{ !cancelled() && github.event_name == 'push' }}
+        continue-on-error: true
+        timeout-minutes: 5
         run: scripts/go-cache-trim.sh trim "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod "$RUNNER_TEMP/sandboxd-go-build"
 
       - name: Save Go build cache
