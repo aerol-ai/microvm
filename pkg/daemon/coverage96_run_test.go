@@ -24,11 +24,12 @@ func TestCov96RunOTELExporterStartFailuresAreNonFatal(t *testing.T) {
 	t.Setenv("SB_OTEL_METRICS_ENABLED", "true")
 	t.Setenv("SB_OTEL_METRICS_ENDPOINT", "http://127.0.0.1:1")
 
-	err, logs := runCapturingLogs(t, 500*time.Millisecond)
+	wants := []string{"failed to start otel trace exporter", "failed to start otel metrics exporter"}
+	err, logs := runCapturingLogs(t, 500*time.Millisecond, wants...)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	for _, want := range []string{"failed to start otel trace exporter", "failed to start otel metrics exporter"} {
+	for _, want := range wants {
 		if !strings.Contains(logs, want) {
 			t.Errorf("log lacks %q", want)
 		}
@@ -61,7 +62,7 @@ func TestCov96RunWasmWarmPoolClosedOnShutdown(t *testing.T) {
 	t.Setenv("SB_WASM_WASMTIME_LISTEN_FALLBACK", "false")
 	t.Setenv("AEROL_WASM_WASMTIME_LISTEN_FALLBACK", "")
 
-	err, logs := runCapturingLogs(t, 500*time.Millisecond)
+	err, logs := runCapturingLogs(t, 500*time.Millisecond, "wasm warm pool enabled")
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}

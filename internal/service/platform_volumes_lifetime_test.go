@@ -24,7 +24,27 @@ func lifetimeHarness(t *testing.T) (*Service, *store.Store, *fakeReclaimer) {
 	svc.cfg.PlatformVolumes = enabledVolumeService(t).cfg.PlatformVolumes
 	fr := &fakeReclaimer{}
 	svc.SetVolumeReclaimer(fr)
+	// Registered after the store's close, so it runs first: no retry a
+	// destroy started outlives the test or writes to a closed store.
+	t.Cleanup(func() { waitVolumeDeleteRetries(t, svc) })
 	return svc, st, fr
+}
+
+// waitVolumeDeleteRetries waits for the background retries
+// finishSandboxVolumeDeletes started. Their end orders all they did before
+// the test's next step.
+func waitVolumeDeleteRetries(t *testing.T, svc *Service) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		svc.volumeDeleteRetries.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the delete_with_sandbox volume retries did not end")
+	}
 }
 
 // attachVolume makes (or finds) the named volume with dws and attaches it to
@@ -421,16 +441,18 @@ func TestReconcileAndDestroyEventDeleteDeleteWithSandboxVolume(t *testing.T) {
 
 // laggingVolumeMeta answers AttachmentCount as a replica that has not yet
 // applied a placement delete: the volume still looks attached for the first
-// stale reads.
+// stale reads. reads counts every AttachmentCount call.
 type laggingVolumeMeta struct {
 	volumeMetaStore
 	mu    sync.Mutex
 	stale int
+	reads int
 }
 
 func (m *laggingVolumeMeta) AttachmentCount(ctx context.Context, tenant, id string) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.reads++
 	if m.stale > 0 {
 		m.stale--
 		return 1, nil
@@ -453,10 +475,13 @@ func TestDeleteWithSandboxRetriesWhileTheReplicaLags(t *testing.T) {
 		cluster    bool
 		stale      int
 		wantExists bool
+		// wantReads counts the attachment reads: the destroy's own try,
+		// then one per retry that ran.
+		wantReads int
 	}{
-		{"cluster: catches up after two stale reads", true, 2, false},
-		{"cluster: a holder still there after every retry is kept", true, 10, true},
-		{"single node: no retry", false, 1, true},
+		{"cluster: catches up after two stale reads", true, 2, false, 3},
+		{"cluster: a holder still there after every retry is kept", true, 10, true, 4},
+		{"single node: no retry", false, 1, true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, st, _ := lifetimeHarness(t)
@@ -468,13 +493,15 @@ func TestDeleteWithSandboxRetriesWhileTheReplicaLags(t *testing.T) {
 			svc.testVolumeMeta = lag
 			svc.cfg.EnableCluster = tc.cluster
 			svc.finishSandboxVolumeDeletes(context.Background(), "sb-lag", []models.Volume{vol})
-			deadline := time.Now().Add(2 * time.Second)
-			for volumeExists(t, svc, vol) != tc.wantExists && time.Now().Before(deadline) {
-				time.Sleep(10 * time.Millisecond)
-			}
-			time.Sleep(50 * time.Millisecond) // let any remaining retry finish
+			waitVolumeDeleteRetries(t, svc)
 			if got := volumeExists(t, svc, vol); got != tc.wantExists {
 				t.Fatalf("volume exists = %v, want %v", got, tc.wantExists)
+			}
+			lag.mu.Lock()
+			reads := lag.reads
+			lag.mu.Unlock()
+			if reads != tc.wantReads {
+				t.Fatalf("attachment reads = %d, want %d", reads, tc.wantReads)
 			}
 		})
 	}
