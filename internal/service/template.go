@@ -123,6 +123,31 @@ func TemplateSnapshotOverlayPath(tpl *models.Template) string {
 	return firecracker.SnapshotOverlayPath(tpl.SnapshotMemoryPath)
 }
 
+// TemplateSnapshotSavedAt is no earlier than the last save of tpl's
+// snapshot: its build, a rebuild, or a save again (resaveTemplateSnapshot),
+// which leaves ready_at alone. A fresh boot of a stop that recorded no disk
+// layout reads the row only if no save came after the sandbox was made: a
+// save puts the root drive as today's settings say. The row has the time
+// from migration 19 on. For a snapshot saved before that, or saved again
+// by a release without it, the file names tell: the build writes
+// snapshot.memory, a rebuild or a save again a new name
+// (newTemplateSnapshotPaths). The build's was saved when the template
+// became ready. A later one's time was not kept, and updated_at, which that
+// save and every later write of the row set, is the bound.
+func TemplateSnapshotSavedAt(tpl *models.Template) time.Time {
+	switch {
+	case tpl == nil:
+		return time.Time{}
+	case tpl.SnapshotSavedAt != nil:
+		return *tpl.SnapshotSavedAt
+	case tpl.SnapshotMemoryPath != "" && filepath.Base(tpl.SnapshotMemoryPath) != snapshotMemoryFilename:
+		return tpl.UpdatedAt
+	case tpl.ReadyAt != nil:
+		return *tpl.ReadyAt
+	}
+	return time.Time{}
+}
+
 // TemplateSnapshotter is the seam the template service uses to capture
 // the Phase 3 snapshot. Production wires this to *firecracker.Driver via
 // an adapter in cmd/sandboxd/main.go; the driver owns the transient VMM

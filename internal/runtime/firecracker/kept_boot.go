@@ -28,6 +28,9 @@ type keptBoot struct {
 	// measure is a confidential Nitro VM's (confidentialStartMeasure); nil
 	// for any other VM.
 	measure *guestMeasure
+	// slot is the sandbox's TAP slot when the caller looked it up
+	// (bootFreshFromStop reads its CID first); nil: bootFromKeptDisks does.
+	slot    *TapSlot
 	token   string
 	loadEnv sbruntime.AdoptEnvLoader
 }
@@ -63,12 +66,12 @@ func (d *Driver) bootFromKeptDisks(ctx context.Context, sandboxID string, b kept
 			return nil, fmt.Errorf("firecracker runtime: start %s: kept overlay missing: %w", sandboxID, err)
 		}
 	}
-	slot, err := d.pool.Get(ctx, sandboxID)
-	if err != nil {
-		return nil, fmt.Errorf("firecracker runtime: start %s: tap lookup: %w", sandboxID, err)
-	}
+	slot := b.slot
+	var err error
 	if slot == nil {
-		return nil, fmt.Errorf("firecracker runtime: start %s: tap slot missing; cannot start with the sandbox's address", sandboxID)
+		if slot, err = d.keptSlot(ctx, sandboxID); err != nil {
+			return nil, err
+		}
 	}
 	// Like a create, a Nitro start comes before the parked pool: it ends
 	// parked VMs when they hold the room it needs. A stopped sandbox's
@@ -226,6 +229,19 @@ func (d *Driver) bootFromKeptDisks(ctx context.Context, sandboxID string, b kept
 	}, nil
 }
 
+// keptSlot is the TAP slot a stopped sandbox kept: a kept boot runs on it,
+// with the sandbox's address.
+func (d *Driver) keptSlot(ctx context.Context, sandboxID string) (*TapSlot, error) {
+	slot, err := d.pool.Get(ctx, sandboxID)
+	if err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: tap lookup: %w", sandboxID, err)
+	}
+	if slot == nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: tap slot missing; cannot start with the sandbox's address", sandboxID)
+	}
+	return slot, nil
+}
+
 // unwindKeptBoot undoes a failed bootFromKeptDisks: the VM first, so its
 // TAP is removed only once no VM holds it. A VM that will not end is held
 // with everything it uses, and the hold gives each back once it is down.
@@ -299,7 +315,15 @@ func (d *Driver) bootFreshFromStop(ctx context.Context, sandboxID, toolboxToken 
 	if !ok {
 		return nil, fmt.Errorf("firecracker runtime: start %s: %s: %w; %w", sandboxID, reason, errSnapshotFormatMismatch, errFreshBootNeedsSpec)
 	}
-	plan, err := d.planFreshBoot(ctx, manifest, spec)
+	failed := func(err error) error {
+		return fmt.Errorf("%w (booting fresh from its kept disks, as this Firecracker cannot load its stop snapshot: %s; its stopped folder is unchanged)", err, reason)
+	}
+	// The slot's CID tells a template boot from a clone (madeFromSnapshot).
+	slot, err := d.keptSlot(ctx, sandboxID)
+	if err != nil {
+		return nil, failed(err)
+	}
+	plan, err := d.planFreshBoot(ctx, manifest, spec, slot.VsockCID)
 	if err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: this Firecracker cannot load its stop snapshot (%s), and %w", sandboxID, reason, err)
 	}
@@ -307,11 +331,12 @@ func (d *Driver) bootFreshFromStop(ctx context.Context, sandboxID, toolboxToken 
 		manifest: manifest,
 		req:      plan.req,
 		layout:   plan.layout,
+		slot:     slot,
 		token:    toolboxToken,
 		loadEnv:  loadEnv,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("%w (booting fresh from its kept disks, as this Firecracker cannot load its stop snapshot: %s; its stopped folder is unchanged)", err, reason)
+		return nil, failed(err)
 	}
 	freshBootStarts.Add(1)
 	d.logger.Info("firecracker start: booted fresh from its kept disks", "sandbox_id", sandboxID, "reason", reason,
@@ -354,8 +379,8 @@ type freshBootPlan struct {
 // template's row, and the size from the template for a sandbox made from
 // its snapshot (such a VM runs with the snapshot's size, not its
 // record's), from the record otherwise. The container_command is always
-// the record's.
-func (d *Driver) planFreshBoot(ctx context.Context, m *sandboxSnapshotManifest, spec sbruntime.StartSpec) (freshBootPlan, error) {
+// the record's. slotCID is the CID of the sandbox's own TAP slot.
+func (d *Driver) planFreshBoot(ctx context.Context, m *sandboxSnapshotManifest, spec sbruntime.StartSpec, slotCID uint32) (freshBootPlan, error) {
 	plan := freshBootPlan{req: models.CreateSandboxRequest{ContainerCommand: spec.ContainerCommand}}
 	hasSize := m.VcpuCount > 0 && m.MemSizeMib > 0
 	if hasSize {
@@ -372,13 +397,10 @@ func (d *Driver) planFreshBoot(ctx context.Context, m *sandboxSnapshotManifest, 
 	if err != nil {
 		return freshBootPlan{}, err
 	}
-	// Made from the template's snapshot (a clone, a warm VM, a
-	// CommandFromSnapshot create): the VM ran with the snapshot's CID.
-	// A template boot (a create with a command) ran with its slot's own,
-	// and the pool that gives slots their CIDs reserved the template's,
-	// so no slot of the node that saved the snapshot has it. A create
-	// with no command never boots a template that has a snapshot.
-	cloned := tmpl != nil && tmpl.HasSnapshot && (len(spec.ContainerCommand) == 0 || m.VsockCID == tmpl.SnapshotVsockCID)
+	cloned, err := madeFromSnapshot(m, spec, tmpl, slotCID)
+	if err != nil {
+		return freshBootPlan{}, err
+	}
 	if m.DiskLayout == nil {
 		plan.layoutFrom = "template"
 		switch {
@@ -408,12 +430,45 @@ func (d *Driver) planFreshBoot(ctx context.Context, m *sandboxSnapshotManifest, 
 	return plan, nil
 }
 
+// madeFromSnapshot reports whether a stopped VM was made from its
+// template's snapshot (a clone, a warm VM, a CommandFromSnapshot create),
+// which it ran with the snapshot's CID and size. A create with no command
+// never boots a template that has a snapshot. One with a command may have
+// done either, and the CIDs tell which only when exactly one matches: a
+// template boot ran with its slot's own CID. When both match, they cannot
+// tell: a node that pulled the template reserved no CID for it, so one of
+// its slots can have the snapshot's. When neither does, the VM ran on
+// another node's slot and moved here with its CID (sandbox_move.go), or
+// the template's CID changed since. Both refuse.
+func madeFromSnapshot(m *sandboxSnapshotManifest, spec sbruntime.StartSpec, tmpl *TemplateResolution, slotCID uint32) (bool, error) {
+	if tmpl == nil || !tmpl.HasSnapshot {
+		return false, nil
+	}
+	if len(spec.ContainerCommand) == 0 {
+		return true, nil
+	}
+	onTemplate, onSlot := m.VsockCID == tmpl.SnapshotVsockCID, m.VsockCID == slotCID
+	switch {
+	case onTemplate && !onSlot:
+		return true, nil
+	case onSlot && !onTemplate:
+		return false, nil
+	case onTemplate:
+		return false, fmt.Errorf("its VM ran with CID %d, which is both its template's snapshot's and its slot's, so whether it was made from the snapshot is unknown: %w",
+			m.VsockCID, errFreshBootLayoutUnknown)
+	}
+	return false, fmt.Errorf("its VM ran with CID %d, which is neither its template's snapshot's (%d) nor its slot's (%d), so whether it was made from the snapshot is unknown: %w",
+		m.VsockCID, tmpl.SnapshotVsockCID, slotCID, errFreshBootLayoutUnknown)
+}
+
 // keptTemplate is the template row a stop that recorded no layout or size
 // is read against (D12); nil for a sandbox made from an image. A row that
 // cannot be read refuses the fresh boot, and so does one that cannot say
 // how the sandbox's disks were attached: found corrupt (unhealthy, so it
-// no longer says whether it had a snapshot), or ready again after the
-// sandbox was made (a rebuild, or a snapshot added since).
+// no longer says whether it had a snapshot), ready again after the
+// sandbox was made (a rebuild, or a snapshot added since), or its snapshot
+// saved again since (a save puts the root drive as today's settings say,
+// so a clone made before may have had it otherwise).
 func (d *Driver) keptTemplate(ctx context.Context, spec sbruntime.StartSpec) (*TemplateResolution, error) {
 	if spec.TemplateID == "" {
 		return nil, nil
@@ -430,8 +485,14 @@ func (d *Driver) keptTemplate(ctx context.Context, spec sbruntime.StartSpec) (*T
 		return nil, fmt.Errorf("its template %q is gone: %w", spec.TemplateID, errFreshBootLayoutUnknown)
 	case tmpl.Unhealthy:
 		return nil, fmt.Errorf("its template %q is unhealthy: %w", spec.TemplateID, errFreshBootLayoutUnknown)
-	case tmpl.ReadyAt.IsZero() || spec.CreatedAt.IsZero() || tmpl.ReadyAt.After(spec.CreatedAt):
+	case tmpl.ReadyAt.IsZero():
+		return nil, fmt.Errorf("its template %q records no time it became ready, so it may have been rebuilt after the sandbox was made: %w", spec.TemplateID, errFreshBootLayoutUnknown)
+	case spec.CreatedAt.IsZero():
+		return nil, fmt.Errorf("its record has no creation time, so its template %q may have been rebuilt after it was made: %w", spec.TemplateID, errFreshBootLayoutUnknown)
+	case tmpl.ReadyAt.After(spec.CreatedAt):
 		return nil, fmt.Errorf("its template %q was rebuilt after the sandbox was made: %w", spec.TemplateID, errFreshBootLayoutUnknown)
+	case tmpl.SnapshotSavedAt.After(spec.CreatedAt):
+		return nil, fmt.Errorf("its template %q's snapshot was saved again after the sandbox was made: %w", spec.TemplateID, errFreshBootLayoutUnknown)
 	}
 	return tmpl, nil
 }

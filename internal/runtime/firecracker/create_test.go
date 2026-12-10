@@ -992,10 +992,10 @@ type fakeTemplateResolver struct {
 	snapshotNestedVirtSet bool
 	// snapshotOverlayPath is a writable-root snapshot's overlay image.
 	snapshotOverlayPath string
-	// readyAt and unhealthy are what a fresh boot of an old stop reads
-	// (D12, kept_boot.go).
-	readyAt   time.Time
-	unhealthy bool
+	// readyAt, snapshotSavedAt and unhealthy are what a fresh boot of an
+	// old stop reads (D12, kept_boot.go).
+	readyAt, snapshotSavedAt time.Time
+	unhealthy                bool
 }
 
 func (r *fakeTemplateResolver) Resolve(_ context.Context, id string) (*TemplateResolution, error) {
@@ -1018,6 +1018,7 @@ func (r *fakeTemplateResolver) Resolve(_ context.Context, id string) (*TemplateR
 		SnapshotNestedVirt:  r.nestedVirt(),
 		SnapshotOverlayPath: r.snapshotOverlayPath,
 		ReadyAt:             r.readyAt,
+		SnapshotSavedAt:     r.snapshotSavedAt,
 		Unhealthy:           r.unhealthy,
 	}, nil
 }

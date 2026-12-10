@@ -309,6 +309,14 @@ func TestTemplateResolverAdapter_Resolve(t *testing.T) {
 	if res, err := a.Resolve(ctx, "tpl-sick"); err != nil || !res.ReadyAt.Equal(readyAt) || !res.Unhealthy {
 		t.Fatalf("Resolve tpl-sick = %+v, %v; want ReadyAt %v and Unhealthy", res, err, readyAt)
 	}
+	// And when its snapshot was last saved, which a save again moves and
+	// ReadyAt does not (service.TemplateSnapshotSavedAt).
+	savedAt := now.Add(-time.Minute).Truncate(time.Second)
+	mustCreateTemplate(&models.Template{ID: "tpl-saved", Image: "alpine", Status: models.TemplateStatusReady, RootfsPath: "/tmp/rootfs.ext4",
+		CreatedAt: now, UpdatedAt: now, ReadyAt: &readyAt, HasSnapshot: true, SnapshotChecksum: "c", SnapshotSavedAt: &savedAt})
+	if res, err := a.Resolve(ctx, "tpl-saved"); err != nil || !res.ReadyAt.Equal(readyAt) || !res.SnapshotSavedAt.Equal(savedAt) {
+		t.Fatalf("Resolve tpl-saved = %+v, %v; want ReadyAt %v and SnapshotSavedAt %v", res, err, readyAt, savedAt)
+	}
 
 	if _, err := a.Resolve(ctx, "tpl-pending"); err == nil {
 		t.Fatalf("expected error for pending template")

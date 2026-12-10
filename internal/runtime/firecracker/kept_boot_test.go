@@ -68,6 +68,9 @@ var freshShapes = []freshShape{
 			f.driver.cfg.CommandFromSnapshot = true
 			return templateCreate(templateKinds[0], freshCommand)(t, f)
 		}},
+	{name: "snapshot clone, read-only root", layout: DiskLayout{RootReadOnly: true},
+		oldSize: [2]int{freshTemplateVCPU, freshTemplateMemoryMB}, overlay: true,
+		setup: templateCreate(templateKinds[1], nil)},
 }
 
 // freshFixture is envFixture with a probed v1.15.1 binary and the
@@ -125,6 +128,12 @@ func forgetBoots(f *driverFixture, vsock *opVsockDialer) {
 		vsock.mu.Unlock()
 	}
 	f.vmm.started, f.vmm.shutdown, f.vmm.cleaned = false, false, false
+}
+
+// asBeforeReleaseA makes m a manifest a stop before Release A wrote: no
+// format, layout or size.
+func asBeforeReleaseA(m *sandboxSnapshotManifest) {
+	m.SnapshotFormat, m.DiskLayout, m.VcpuCount, m.MemSizeMib = "", nil, 0, 0
 }
 
 // specFor is the spec the service hands a start of a sandbox made by req.
@@ -220,7 +229,7 @@ func TestFreshBootFromKeptDisks(t *testing.T) {
 					// The agent held a list at the stop; a fresh one holds none.
 					m.AllowedPorts = &[]int{8080}
 					if old {
-						m.SnapshotFormat, m.DiskLayout, m.VcpuCount, m.MemSizeMib = "", nil, 0, 0
+						asBeforeReleaseA(m)
 					}
 				})
 				before := keptFolder(t, f.driver, id)
@@ -388,7 +397,8 @@ func TestFreshBootReadsEachManifestFieldOnItsOwn(t *testing.T) {
 // A fresh boot that cannot be done right is refused before anything runs,
 // with the stopped folder as it was and a clear error: a start with no
 // loader (it would not know the env) or no spec (no command); an old stop
-// whose template row is gone, rebuilt or unhealthy, or that no size can be
+// whose template row is gone, rebuilt, saved again or unhealthy, whose
+// CIDs cannot tell a clone from a template boot, or that no size can be
 // found for (D12). A damaged state file under an old manifest stays a
 // corrupt snapshot: the fresh boot never reads past that check.
 func TestFreshBootRefusals(t *testing.T) {
@@ -427,18 +437,51 @@ func TestFreshBootRefusals(t *testing.T) {
 			setup: func(_ *testing.T, f *driverFixture, _ *startArgs) {
 				f.driver.templates.(*fakeTemplateResolver).readyAt = time.Time{}
 			},
-			is: []error{errFreshBootLayoutUnknown}, text: "was rebuilt"},
+			is: []error{errFreshBootLayoutUnknown}, text: "records no time it became ready"},
 		{name: "template unhealthy", shape: clone, old: true,
 			setup: func(_ *testing.T, f *driverFixture, _ *startArgs) {
 				f.driver.templates.(*fakeTemplateResolver).unhealthy = true
 			},
 			is: []error{errFreshBootLayoutUnknown}, text: "is unhealthy"},
+		// Its snapshot saved again since the sandbox was made, under other
+		// settings (a nested-virtualization change, a format change): the
+		// row's layout is no longer the clone's, either way round. A save
+		// again leaves the ready time alone.
+		{name: "template saved again with a read-only root after a writable-root clone was made", shape: clone, old: true,
+			setup: func(_ *testing.T, f *driverFixture, _ *startArgs) {
+				r := f.driver.templates.(*fakeTemplateResolver)
+				r.snapshotOverlayPath, r.snapshotSavedAt = "", time.Now().Add(time.Minute)
+			},
+			is: []error{errFreshBootLayoutUnknown}, text: `its template "tpl"'s snapshot was saved again after the sandbox was made`},
+		{name: "template saved again with a writable root after a read-only-root clone was made", shape: freshShapes[6], old: true,
+			setup: func(t *testing.T, f *driverFixture, _ *startArgs) {
+				r := f.driver.templates.(*fakeTemplateResolver)
+				r.snapshotOverlayPath, r.snapshotSavedAt = filepath.Join(t.TempDir(), "saved-again.overlay"), time.Now().Add(time.Minute)
+			},
+			is: []error{errFreshBootLayoutUnknown}, text: "snapshot was saved again after the sandbox was made"},
+		// A create with a command made a template boot or a clone: the CIDs
+		// tell which only when exactly one of them matches.
+		{name: "a template boot whose slot has its pulled template's CID", shape: freshShapes[4], old: true,
+			setup: func(_ *testing.T, f *driverFixture, _ *startArgs) {
+				f.driver.templates.(*fakeTemplateResolver).snapshotVsockCID = f.pool.slots["sb-refuse"].VsockCID
+			},
+			is: []error{errFreshBootLayoutUnknown}, text: "its VM ran with CID 3, which is both its template's snapshot's and its slot's"},
+		{name: "a clone with a command whose slot has its pulled template's CID", shape: freshShapes[5], old: true,
+			setup: func(_ *testing.T, f *driverFixture, _ *startArgs) {
+				f.pool.slots["sb-refuse"].VsockCID = f.driver.templates.(*fakeTemplateResolver).snapshotVsockCID
+			},
+			is: []error{errFreshBootLayoutUnknown}, text: "its VM ran with CID 200, which is both"},
+		{name: "a template boot that moved here from another node", shape: freshShapes[4], old: true,
+			setup: func(t *testing.T, f *driverFixture, _ *startArgs) {
+				rewriteManifest(t, f.driver, "sb-refuse", func(m *sandboxSnapshotManifest) { m.VsockCID = 77 })
+			},
+			is: []error{errFreshBootLayoutUnknown}, text: "its VM ran with CID 77, which is neither its template's snapshot's (200) nor its slot's (3)"},
 		{name: "no template resolver on the node", shape: clone, old: true,
 			setup: func(_ *testing.T, f *driverFixture, _ *startArgs) { f.driver.templates = nil },
 			is:    []error{errFreshBootLayoutUnknown}, text: "cannot be read on this node"},
 		{name: "no creation time", shape: clone, old: true,
 			setup: func(_ *testing.T, _ *driverFixture, a *startArgs) { a.spec.CreatedAt = time.Time{} },
-			is:    []error{errFreshBootLayoutUnknown}, text: "was rebuilt"},
+			is:    []error{errFreshBootLayoutUnknown}, text: "its record has no creation time"},
 		{name: "no template size", shape: clone, old: true,
 			setup: func(_ *testing.T, f *driverFixture, _ *startArgs) { f.driver.cfg.TemplateMemoryMB = 0 },
 			is:    []error{errFreshBootLayoutUnknown}, text: "the template gives no memory size"},
@@ -459,9 +502,7 @@ func TestFreshBootRefusals(t *testing.T) {
 			const id = "sb-refuse"
 			req := stopUnderV115(t, f, fc, tc.shape, id)
 			if tc.old {
-				rewriteManifest(t, f.driver, id, func(m *sandboxSnapshotManifest) {
-					m.SnapshotFormat, m.DiskLayout, m.VcpuCount, m.MemSizeMib = "", nil, 0, 0
-				})
+				rewriteManifest(t, f.driver, id, asBeforeReleaseA)
 			}
 			var notes []string
 			spec := specFor(req, time.Now(), &notes)
@@ -499,6 +540,117 @@ func TestFreshBootRefusals(t *testing.T) {
 			}
 			assertKeptFolder(t, f.driver, id, before)
 		})
+	}
+}
+
+// A template row is read for an old stop while its snapshot's last save is
+// no later than the sandbox's creation: the sandbox was made from that
+// snapshot or a later one with the same settings, so the fresh boot
+// attaches the disks as the row says. A save after it refuses
+// (TestFreshBootRefusals).
+func TestFreshBootReadsATemplateSavedNoLaterThanTheSandbox(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		saved func(created time.Time) time.Time
+	}{
+		{"no save time (a template saved before it was recorded, by its build)", func(time.Time) time.Time { return time.Time{} }},
+		{"saved again before the sandbox was made", func(c time.Time) time.Time { return c.Add(-time.Minute) }},
+		{"saved at the same moment", func(c time.Time) time.Time { return c }},
+	} {
+		for _, shape := range []freshShape{freshShapes[2], freshShapes[6]} {
+			t.Run(tc.name+", "+shape.name, func(t *testing.T) {
+				f, vsock, _, fc := freshFixture(t)
+				const id = "sb-saved"
+				req := stopUnderV115(t, f, fc, shape, id)
+				created := time.Now()
+				rewriteManifest(t, f.driver, id, asBeforeReleaseA)
+				r := f.driver.templates.(*fakeTemplateResolver)
+				r.mu.Lock()
+				r.snapshotSavedAt = tc.saved(created)
+				r.mu.Unlock()
+				forgetBoots(f, vsock)
+				var notes []string
+				loads := 0
+				if _, err := f.driver.StartWithIdentityEnv(sbruntime.WithStartSpec(ctx, specFor(req, created, &notes)), id, id, "tok", loaderOf(nil, &loads)); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				got := DiskLayout{RootReadOnly: f.client.drives[rootDriveID].IsReadOnly, RootOverlay: strings.Contains(f.client.bs.BootArgs, rootOverlayBootArg)}
+				if got != shape.layout {
+					t.Fatalf("layout = %+v, want the row's %+v", got, shape.layout)
+				}
+			})
+		}
+	}
+}
+
+// A create with a command made a template boot (on its slot's CID) or a
+// clone (on the snapshot's): an old stop of one is told from the other by
+// its CID only when exactly one of the two matches. Without a command it
+// is a clone whatever the CIDs, and without a snapshot never one.
+func TestMadeFromSnapshot(t *testing.T) {
+	snap := &TemplateResolution{HasSnapshot: true, SnapshotVsockCID: 200}
+	command := sbruntime.StartSpec{ContainerCommand: freshCommand}
+	for _, tc := range []struct {
+		name           string
+		tmpl           *TemplateResolution
+		spec           sbruntime.StartSpec
+		vmCID, slotCID uint32
+		want           bool
+		refused        string
+	}{
+		{name: "an image's sandbox", spec: command, vmCID: 3, slotCID: 3},
+		{name: "a template with no snapshot", tmpl: &TemplateResolution{SnapshotVsockCID: 3}, spec: command, vmCID: 3, slotCID: 3},
+		{name: "no command: a clone", tmpl: snap, vmCID: 200, slotCID: 200, want: true},
+		{name: "the snapshot's CID, not the slot's: a clone", tmpl: snap, spec: command, vmCID: 200, slotCID: 3, want: true},
+		{name: "the slot's CID, not the snapshot's: a template boot", tmpl: snap, spec: command, vmCID: 3, slotCID: 3},
+		{name: "both", tmpl: snap, spec: command, vmCID: 200, slotCID: 200, refused: "both its template's snapshot's and its slot's"},
+		{name: "neither", tmpl: snap, spec: command, vmCID: 77, slotCID: 3, refused: "neither its template's snapshot's (200) nor its slot's (3)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := madeFromSnapshot(&sandboxSnapshotManifest{VsockCID: tc.vmCID}, tc.spec, tc.tmpl, tc.slotCID)
+			if tc.refused != "" {
+				if got || !errors.Is(err, errFreshBootLayoutUnknown) || !strings.Contains(err.Error(), tc.refused) {
+					t.Fatalf("= %v, %v; want refused with %q", got, err, tc.refused)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("= %v, %v; want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// A KVM start whose snapshot loads reads no template row and needs no
+// spec, even when its stop recorded no layout or size: only a fresh boot
+// reads them.
+func TestLoadableStopReadsNoTemplateRowAndNeedsNoSpec(t *testing.T) {
+	ctx := context.Background()
+	f, vsock, _, _ := freshFixture(t)
+	const id = "sb-load"
+	req := freshShapes[2].setup(t, f)
+	r := f.driver.templates.(*fakeTemplateResolver)
+	if _, err := f.driver.Create(ctx, req, id, "tok", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.driver.Stop(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	rewriteManifest(t, f.driver, id, func(m *sandboxSnapshotManifest) { m.DiskLayout, m.VcpuCount, m.MemSizeMib = nil, 0, 0 })
+	forgetBoots(f, vsock)
+	r.mu.Lock()
+	calls := r.calls
+	r.mu.Unlock()
+	loads := 0
+	if _, err := f.driver.StartWithIdentityEnv(ctx, id, id, "tok", loaderOf(nil, &loads)); err != nil {
+		t.Fatalf("Start with no spec: %v", err)
+	}
+	r.mu.Lock()
+	after := r.calls
+	r.mu.Unlock()
+	if after != calls || loads != 0 || f.client.snapshotLoad == nil {
+		t.Fatalf("loadable start: row reads %d, env loads %d, snapshot loaded %v; want 0, 0, true", after-calls, loads, f.client.snapshotLoad != nil)
 	}
 }
 
@@ -600,6 +752,8 @@ func TestFreshBootFailureAtEachStepLeavesTheFolderUnchanged(t *testing.T) {
 			f, vsock, _, fc := freshFixture(t)
 			const id = "sb-fail"
 			req := stopUnderV115(t, f, fc, shape, id)
+			// A stop that did not flush: only a start that works notes it.
+			rewriteManifest(t, f.driver, id, func(m *sandboxSnapshotManifest) { m.GuestFlush = guestFlushFailed })
 			forgetBoots(f, vsock)
 			var envErr error
 			tc.setup(t, f, vsock, &envErr)
@@ -614,6 +768,9 @@ func TestFreshBootFailureAtEachStepLeavesTheFolderUnchanged(t *testing.T) {
 			}
 			if _, ok := f.driver.vmms[id]; ok {
 				t.Fatal("a failed start registered the VM")
+			}
+			if len(notes) != 0 {
+				t.Fatalf("a failed start noted an unflushed fresh boot: %v", notes)
 			}
 			if f.vmm.started != tc.started || (tc.started && !f.vmm.shutdown) {
 				t.Fatalf("VM started %v (want %v), ended %v", f.vmm.started, tc.started, f.vmm.shutdown)
@@ -642,6 +799,9 @@ func TestFreshBootFailureAtEachStepLeavesTheFolderUnchanged(t *testing.T) {
 			if _, err := f.driver.StartWithIdentityEnv(sbruntime.WithStartSpec(ctx, spec), id, id, "tok", loader); err != nil {
 				t.Fatalf("the retry: %v", err)
 			}
+			if len(notes) != 1 {
+				t.Fatalf("the retry noted %v, want its unflushed stop once", notes)
+			}
 		})
 	}
 }
@@ -651,7 +811,8 @@ func TestFreshBootFailureAtEachStepLeavesTheFolderUnchanged(t *testing.T) {
 // under its ID refused with a retryable error, the folder untouched. The
 // slot stays the stopped sandbox's: once a kill works, only the block and
 // the TAP go, and the next start boots it. A Destroy then frees the slot as
-// usual. The same on a Nitro start, which shares the function.
+// usual. The same on a Nitro start, which shares the function; there the
+// held VM keeps the start's share of the node until it is down.
 func TestFreshBootHoldsAVMThatWillNotStop(t *testing.T) {
 	ctx := context.Background()
 	for _, backend := range []string{"kvm", "nitro"} {
@@ -665,6 +826,9 @@ func TestFreshBootHoldsAVMThatWillNotStop(t *testing.T) {
 				var notes []string
 				spec = specFor(stopUnderV115(t, f, fc, freshShapes[0], id), time.Now(), &notes)
 			} else {
+				// A node budget, so the start takes a share for the hold
+				// to keep.
+				f.driver.budget = budgetFor(2, 0, 0)
 				nitroStopped(t, f, id)
 			}
 			start := func() error {
@@ -678,6 +842,15 @@ func TestFreshBootHoldsAVMThatWillNotStop(t *testing.T) {
 			vsock.reply = agentReply(guestAdoptOp, `{"error":"adopt refused (fake)"}`)
 			f.vmm.shutdownErr, f.vmm.killErr = errors.New("SIGTERM: no exit (fake)"), errors.New("root helper: no answer (fake)")
 			stuck := metricFirecrackerStuckVMs.Value()
+			// shares is who holds a Nitro share: the sandbox, or its held VM.
+			shares := func() [2]bool {
+				if backend != "nitro" {
+					return [2]bool{}
+				}
+				_, own := f.driver.budget.holding(id)
+				_, held := f.driver.budget.holding(nitroStuckOwner(id))
+				return [2]bool{own, held}
+			}
 
 			if err := start(); err == nil || !strings.Contains(err.Error(), "adopt") {
 				t.Fatalf("Start = %v, want the adopt failure", err)
@@ -691,6 +864,9 @@ func TestFreshBootHoldsAVMThatWillNotStop(t *testing.T) {
 			}
 			if metricFirecrackerStuckVMs.Value() != stuck+1 {
 				t.Fatal("the held VM is not counted")
+			}
+			if got := shares(); got != [2]bool{false, backend == "nitro"} {
+				t.Fatalf("Nitro share (sandbox, held VM) = %v; want the held VM's", got)
 			}
 			if err := start(); !errors.Is(err, errVMStuck) || !errors.Is(err, capacity.ErrCapacityExceeded) {
 				t.Fatalf("a start while held = %v, want errVMStuck (retryable)", err)
@@ -720,17 +896,26 @@ func TestFreshBootHoldsAVMThatWillNotStop(t *testing.T) {
 			if metricFirecrackerStuckVMs.Value() != stuck {
 				t.Fatal("the hold is still counted")
 			}
+			if got := shares(); got != [2]bool{} {
+				t.Fatalf("Nitro share (sandbox, held VM) = %v once the VM is down; want none", got)
+			}
 			// The next start boots it.
 			vsock.reply = nil
 			f.vmm.shutdownErr = nil
 			if err := start(); err != nil {
 				t.Fatalf("the start after the hold: %v", err)
 			}
+			if got := shares(); got != [2]bool{backend == "nitro", false} {
+				t.Fatalf("Nitro share (sandbox, held VM) = %v after the start; want the sandbox's", got)
+			}
 			if err := f.driver.Destroy(ctx, &models.Sandbox{ID: id}); err != nil {
 				t.Fatal(err)
 			}
 			if f.pool.release != 1 {
 				t.Fatalf("Destroy released %d slots, want the sandbox's", f.pool.release)
+			}
+			if got := shares(); got != [2]bool{} {
+				t.Fatalf("Nitro share (sandbox, held VM) = %v after Destroy; want none", got)
 			}
 		})
 	}
@@ -858,9 +1043,7 @@ func TestFreshBootWhenTheBinaryCannotReadTheSnapshot(t *testing.T) {
 	const id = "sb-unreadable"
 	var notes []string
 	spec := specFor(stopUnderV115(t, f, fc, freshShapes[0], id), time.Now(), &notes)
-	rewriteManifest(t, f.driver, id, func(m *sandboxSnapshotManifest) {
-		m.SnapshotFormat, m.DiskLayout, m.VcpuCount, m.MemSizeMib = "", nil, 0, 0
-	})
+	rewriteManifest(t, f.driver, id, asBeforeReleaseA)
 	fc.write(t, "v1.18.0", "v12.0.0", `echo 'Error: PrintSnapshotDataFormat(SnapshotVersion(InvalidFormatVersion(9)))' >&2; exit 1`)
 	forgetBoots(f, vsock)
 	before := keptFolder(t, f.driver, id)
@@ -979,9 +1162,7 @@ func TestFreshBootRefusesWhenTheResolverFindsNoRow(t *testing.T) {
 	const id = "sb-norow"
 	var notes []string
 	spec := specFor(stopUnderV115(t, f, fc, freshShapes[2], id), time.Now(), &notes)
-	rewriteManifest(t, f.driver, id, func(m *sandboxSnapshotManifest) {
-		m.SnapshotFormat, m.DiskLayout, m.VcpuCount, m.MemSizeMib = "", nil, 0, 0
-	})
+	rewriteManifest(t, f.driver, id, asBeforeReleaseA)
 	f.driver.templates = noTemplateRow{}
 	forgetBoots(f, vsock)
 	before := keptFolder(t, f.driver, id)

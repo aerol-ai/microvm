@@ -2523,6 +2523,7 @@ func (a *templateResolverAdapter) Resolve(ctx context.Context, id string) (*fcru
 		// each clone's overlay disk starts as a copy of this image.
 		SnapshotOverlayPath: service.TemplateSnapshotOverlayPath(t),
 		ReadyAt:             templateReadyAt(t),
+		SnapshotSavedAt:     service.TemplateSnapshotSavedAt(t),
 		Unhealthy:           t.Status == models.TemplateStatusUnhealthy,
 	}, nil
 }
