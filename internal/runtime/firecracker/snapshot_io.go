@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
+	"syscall"
 )
 
 // Snapshot file work in a cgroup of its own (SB_FIRECRACKER_SNAPSHOT_IO_CGROUP,
@@ -184,13 +185,12 @@ var (
 	snapshotIOCgroupRoot = "/sys/fs/cgroup"
 	// snapshotIOCommand is the helper's command: sandboxd itself with
 	// SnapshotIOFlag, and an empty environment, so no token, key or
-	// credential of sandboxd's reaches it.
+	// credential of sandboxd's reaches it. The binary is the one this
+	// process runs (/proc/self/exe), not the file at its path: an upgrade
+	// may have put a new binary there before the restart. Linux only, as
+	// the helper is (snapshot_io_other.go never starts it).
 	snapshotIOCommand = func() (*exec.Cmd, error) {
-		exe, err := os.Executable()
-		if err != nil {
-			return nil, fmt.Errorf("find the sandboxd binary: %w", err)
-		}
-		cmd := exec.Command(exe, SnapshotIOFlag)
+		cmd := exec.Command(snapshotIOExe, SnapshotIOFlag)
 		cmd.Env = []string{}
 		cmd.Dir = "/"
 		return cmd, nil
@@ -198,6 +198,9 @@ var (
 	// snapshotIOStart starts the helper.
 	snapshotIOStart = func(cmd *exec.Cmd) error { return cmd.Start() }
 )
+
+// snapshotIOExe is the binary the helper runs: this process's own.
+const snapshotIOExe = "/proc/self/exe"
 
 // snapshotIOStderrMax caps what the parent keeps of the helper's stderr:
 // it writes one line when it cannot read its request.
@@ -207,7 +210,8 @@ const snapshotIOStderrMax = 4096
 // helper did not run: s is nil (the setting is off), or the helper cannot
 // start in its cgroup. The caller then does the ops in process, as without
 // the setting. With ok true, err is the first op's error (a fileOpError,
-// with the sums of the ops before it) or the helper's own.
+// with the sums of the ops before it) or the helper's own, a start that
+// failed for a reason that passes (snapshotIOStartMayPass) included.
 //
 // No context: a copy in process is not cut short either, and a stop or
 // start that gave up halfway would leave the same files as one that failed.
@@ -240,6 +244,9 @@ func (s *snapshotIO) do(ops ...fileOp) (sums []fileSum, ok bool, err error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := snapshotIOStart(cmd); err != nil {
+		if snapshotIOStartMayPass(err) {
+			return nil, true, fmt.Errorf("snapshot I/O helper: start: %w", err)
+		}
 		// The clone into the cgroup is what fails on an old kernel or
 		// without the right to the cgroup. The work is done in process,
 		// now and from here on.
@@ -277,6 +284,19 @@ func (s *snapshotIO) do(ops ...fileOp) (sums []fileSum, ok bool, err error) {
 	return sums, true, nil
 }
 
+// snapshotIOStartMayPass reports whether a helper start failed for a reason
+// that passes: the host is out of processes or memory for now (EAGAIN,
+// ENOMEM). That one stop or start fails, as on an I/O error, and the next
+// one starts the helper again. Doing its copy in sandboxd instead would
+// put its page cache in sandboxd's cgroup just when memory is short. Any
+// other start error turns the helper off for good, as before: a kernel
+// without the clone (ENOSYS, EINVAL), no right to the cgroup (EPERM,
+// EACCES, EBUSY), or one this code does not know, so that an error that
+// stays never fails every stop and start.
+func snapshotIOStartMayPass(err error) bool {
+	return errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ENOMEM)
+}
+
 // notExistError is a helper op's error for a missing file: errors.Is finds
 // fs.ErrNotExist in it, as in the error the op gives in process.
 type notExistError struct{ msg string }
@@ -306,6 +326,12 @@ func (w *cappedWriter) String() string { return w.buf.String() }
 type fileBatch struct {
 	ops   []fileOp
 	names []string
+	// last and lastNames are ops that run after every op add queued,
+	// whenever they were queued: a stop queues its disks before its
+	// snapshot step queues the memory and state, and copies them after,
+	// as in process, so the same error wins when two files fail.
+	last      []fileOp
+	lastNames []string
 	// ran is set once the batch has run, so a stop knows whether its
 	// snapshot step ran it (writeStopDir).
 	ran bool
@@ -327,36 +353,48 @@ func (b *fileBatch) add(name string, op fileOp) int {
 	return len(b.ops) - 1
 }
 
+// addLast queues op to run after every op add queues. Its sum follows
+// theirs.
+func (b *fileBatch) addLast(name string, op fileOp) {
+	b.last = append(b.last, op)
+	b.lastNames = append(b.lastNames, name)
+}
+
 // runFileBatch does b's ops in one helper start, or in this process, in
 // order, when the helper cannot start. The sums are those of the ops that
 // ran. The error is the first op's, named as b names it (a fileOpError
 // still, under the name), or the helper's own.
 func (d *Driver) runFileBatch(b *fileBatch) ([]fileSum, error) {
 	b.ran = true
-	sums, ok, err := d.snapIO.do(b.ops...)
+	ops := append(slices.Clip(b.ops), b.last...)
+	names := append(slices.Clip(b.names), b.lastNames...)
+	sums, ok, err := d.snapIO.do(ops...)
 	if !ok {
-		sums, err = runFileOps(b.ops)
+		sums, err = runFileOps(ops)
 	}
-	if i := opIndex(err); i >= 0 && b.names[i] != "" {
-		err = fmt.Errorf("%s: %w", b.names[i], err)
+	if i := opIndex(err); i >= 0 && names[i] != "" {
+		err = fmt.Errorf("%s: %w", names[i], err)
 	}
 	return sums, err
 }
 
 // restoreFiles is a start's file work with the setting on, in one helper
 // start: the memory and state hashed (verify), then the disks copied into
-// the jail; overlayDst "" is no overlay. In process (setting off) the
-// verify runs before the VM's jail is made and the copies after; the helper
-// does both after, so a corrupt snapshot now fails a start after its jail
-// is made, which the start's cleanup removes. The errors read as in
-// process, and the integrity check's still wins over a copy's.
+// the jail; overlayDst "" is no overlay, and rootfsDst "" is the verify
+// alone (verifyFirst). In process (setting off) the verify runs before the
+// VM's jail is made and the copies after; the helper does both after, so
+// a corrupt snapshot now fails a start after its jail is made, which the
+// start's cleanup removes. The errors read as in process, and the
+// integrity check's still wins over a copy's.
 func (d *Driver) restoreFiles(sandboxID, dir string, verify bool, checksum, memPath, statePath, rootfsSrc, rootfsDst, overlaySrc, overlayDst string) error {
 	b := d.newFileBatch()
 	if verify {
 		b.add("", fileOp{Op: opHash, Src: memPath})
 		b.add("", fileOp{Op: opHash, Src: statePath})
 	}
-	b.add("stage rootfs from "+dir, fileOp{Op: opCopy, Src: rootfsSrc, Dst: rootfsDst})
+	if rootfsDst != "" {
+		b.add("stage rootfs from "+dir, fileOp{Op: opCopy, Src: rootfsSrc, Dst: rootfsDst})
+	}
 	if overlayDst != "" {
 		b.add("stage overlay from "+dir, fileOp{Op: opCopy, Src: overlaySrc, Dst: overlayDst})
 	}
