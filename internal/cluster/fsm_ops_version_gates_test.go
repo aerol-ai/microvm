@@ -96,6 +96,12 @@ func (p placementFilter) old(v int) bool { return p.activeFV > 0 && v < p.active
 		{"the only gate comparison replaced, before the version comparison", "const moveAudit = 3\nfunc (c *Cluster) m() { target := c.lowest(); if target < moveAudit { return }; cur := c.fsm.activeFVValue(); if target <= cur { return } }", "moveAudit is used as a feature gate"},
 		{"a local compared with a local that holds a version", "var moveAudit = 3\nfunc (c *Cluster) m(min int) bool { v := c.fsm.activeFVValue(); return min <= v && min >= moveAudit }", "moveAudit is a package var used as a feature gate"},
 		{"a chain of locals that holds a version only at its end", "func (f *placementFSM) m(a, b int) bool { if a < 14 { return false }; if a <= b { return false }; return b <= f.activeFVValue() }", "14: a number where a feature gate belongs"},
+		// The mark is on one variable: another of the same name holds nothing,
+		// and a closure that uses the variable itself still marks it.
+		{"a range variable of one name in two loops", "func (f *placementFSM) m(xs, ys []int) bool { for _, v := range xs { if v < f.activeFVValue() { return false } }; for _, v := range ys { if v > 10 { return true } }; return false }", ""},
+		{"a parameter of one name in two closures", "func (f *placementFSM) m() { a := func(n int) bool { return n >= f.activeFVValue() }; b := func(n int) bool { return n > 10 }; _, _ = a, b }", ""},
+		{"a variable hidden in a block by one that holds a version", "func (f *placementFSM) m(n int) bool { if n > 10 { return true }; { n := f.activeFVValue(); _ = n < aFSMOpsVersion }; return false }", ""},
+		{"a parameter compared with a gate in a closure, then with a number", "func check(active int) bool { ok := func() bool { return active >= aFSMOpsVersion }(); return ok && active >= 3 }", "a number where a feature gate belongs"},
 		{"a converted number in a gate call", "func (c *Cluster) m() error { return c.raftServersSupport(int(3), \"m\") }", "a number where a feature gate belongs"},
 		{"a converted number against the active version", "func (f *placementFSM) m() bool { return f.activeFVValue() >= int64((3)) }", "a number where a feature gate belongs"},
 		{"a converted active version", "func (f *placementFSM) m() bool { return int64(f.activeFVValue()) >= 3 }", "a number where a feature gate belongs"},
@@ -173,8 +179,11 @@ var fsmOpsVersionConversions = map[string]bool{
 //     one when the function compares it with a gate (a parameter such as
 //     checkConfidentialRecord's active, a variable, or a field), sets it
 //     from a version, or, for a local, compares it with a version (as
-//     reconcileActiveVersion's target with cur). Both sides are read
-//     through brackets and one-argument integer conversions (int(27)).
+//     reconcileActiveVersion's target with cur). The mark is on one
+//     variable, not on its name: another variable of the same name, in
+//     another loop, closure or block, holds no version through it. Both
+//     sides are read through brackets and one-argument integer conversions
+//     (int(27)).
 //
 // Known limits: forms this check does not see, so a review must.
 //
@@ -318,11 +327,17 @@ func checkFSMOpsVersionGates(fset *token.FileSet, files []*ast.File, build int) 
 			}
 		}
 	}
-	// nameOf keys a name for the version carriers: a local or parameter by
-	// its name, a field by "." and its name (whatever it is a field of).
+	// nameOf keys a name for the version carriers: a variable by its name and
+	// where the parser found it declared, so two variables of one name (two
+	// loops' v, two closures' n, a variable and one that hides it in a block)
+	// are two carriers; a field by "." and its name (whatever it is a field
+	// of); any other name by its name.
 	nameOf := func(e ast.Expr) string {
 		switch v := unconvert(e).(type) {
 		case *ast.Ident:
+			if v.Obj != nil && v.Obj.Kind == ast.Var {
+				return v.Name + "@" + strconv.Itoa(int(v.Obj.Pos()))
+			}
 			return v.Name
 		case *ast.SelectorExpr:
 			return "." + v.Sel.Name
@@ -353,16 +368,20 @@ func checkFSMOpsVersionGates(fset *token.FileSet, files []*ast.File, build int) 
 			isLocal := func(id *ast.Ident) bool {
 				return id.Obj != nil && id.Obj.Kind == ast.Var && fd.Pos() <= id.Obj.Pos() && id.Obj.Pos() < fd.End()
 			}
-			// carriers are the names that hold a version here: a name
-			// compared with a gate, a name set from a version, and a local
-			// compared with a version. They are found to a fixed point
-			// before anything is checked, so the order of the source does
-			// not matter, and a name whose one gate comparison was replaced
-			// still holds a version through its other comparisons.
+			// carriers are the names that hold a version here, keyed by
+			// nameOf: a name compared with a gate, a name set from a
+			// version, and a local compared with a version. They are found
+			// to a fixed point before anything is checked, so the order of
+			// the source does not matter, and a name whose one gate
+			// comparison was replaced still holds a version through its
+			// other comparisons.
 			carriers := map[string]bool{}
 			changed := true
 			mark := func(name string) {
-				if name != "" && !isGateName(strings.TrimPrefix(name, ".")) && !carriers[name] {
+				// A name like a gate's is never a carrier, whatever
+				// declaration nameOf put after its "@".
+				bare, _, _ := strings.Cut(strings.TrimPrefix(name, "."), "@")
+				if name != "" && !isGateName(bare) && !carriers[name] {
 					carriers[name] = true
 					changed = true
 				}
@@ -376,7 +395,7 @@ func checkFSMOpsVersionGates(fset *token.FileSet, files []*ast.File, build int) 
 				case *ast.SelectorExpr:
 					return v.Sel.Name == "FSMOpsVersion" || strings.EqualFold(v.Sel.Name, "activeFV") || carriers["."+v.Sel.Name]
 				case *ast.Ident:
-					return carriers[v.Name]
+					return carriers[nameOf(v)]
 				}
 				return false
 			}
@@ -396,7 +415,7 @@ func checkFSMOpsVersionGates(fset *token.FileSet, files []*ast.File, build int) 
 						if len(v.Names) == len(v.Values) {
 							for i, id := range v.Names {
 								if isVersion(v.Values[i]) {
-									mark(id.Name)
+									mark(nameOf(id))
 								}
 							}
 						}
@@ -410,7 +429,7 @@ func checkFSMOpsVersionGates(fset *token.FileSet, files []*ast.File, build int) 
 								mark(nameOf(side[0]))
 							case isVersion(side[1]):
 								if id, ok := unconvert(side[0]).(*ast.Ident); ok && isLocal(id) {
-									mark(id.Name)
+									mark(nameOf(id))
 								}
 							}
 						}
