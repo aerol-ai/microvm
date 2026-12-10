@@ -96,13 +96,18 @@ func TestFullSyncKeepsAQuotaBlockWrittenBeforeItsFlag(t *testing.T) {
 type detachRetryGateway struct {
 	*newerHoldSyncGateway
 	detachErr error
+	// held is each Detach call's held flag, failed ones included.
+	held []bool
 }
 
-func (g *detachRetryGateway) Detach(_ context.Context, id string, ip netip.Addr) error {
+func (g *detachRetryGateway) Detach(_ context.Context, id string, ip netip.Addr, held bool) error {
+	g.mu.Lock()
+	g.held = append(g.held, held)
+	g.mu.Unlock()
 	if g.detachErr != nil {
 		return g.detachErr
 	}
-	return g.real.Detach(id, ip)
+	return g.real.Detach(id, ip, held)
 }
 
 func (g *detachRetryGateway) RetainLearned(ctx context.Context, ids []string) error {
@@ -142,6 +147,54 @@ func TestDestroyDetachFailureIsRetried(t *testing.T) {
 	if len(real.Specs()) != 0 {
 		t.Fatalf("destroyed sandbox remains attached after recovery and retention; specs=%v retains=%d", real.Specs(), retains)
 	}
+}
+
+// TestTerminalDetachSaysTheAddressMayBeGone: only a detach made while the
+// sandbox surely still has its address says so (the gateway then keeps the
+// sandbox's flows there). A destroy on a runtime that frees the address
+// inside its own call (Docker's IPAM, no ReleasingAddress) detaches only
+// afterwards, and a failed detach is retried later: neither may vouch for
+// the address, which may be another sandbox's by then.
+func TestTerminalDetachSaysTheAddressMayBeGone(t *testing.T) {
+	ctx := context.Background()
+	t.Run("the runtime frees the address itself", func(t *testing.T) {
+		svc, gw, rt := newPolicyHarness(t)
+		sb := seedPolicySandbox(t, svc, models.Sandbox{NetworkAllowOut: []string{"pypi.org"}, AuditIncarnationID: "freed-itself"})
+		if err := svc.attachSandboxEgress(ctx, sb, rt); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.DestroySandbox(ctx, sb.ID); err != nil {
+			t.Fatal(err)
+		}
+		if held := gw.heldFor(sb.ID); len(held) == 0 || slices.Contains(held, egress.AddressHeld) {
+			t.Fatalf("detach held flags %v, want only %v", held, egress.AddressFreed)
+		}
+	})
+	t.Run("a failed detach is retried as freed", func(t *testing.T) {
+		svc, fake, _ := newPolicyHarness(t)
+		real := egress.New(egress.Options{Backend: egress.NewMemBackend()})
+		if err := real.Bootstrap(); err != nil {
+			t.Fatal(err)
+		}
+		gw := &detachRetryGateway{newerHoldSyncGateway: &newerHoldSyncGateway{fakeGateway: fake, real: real}, detachErr: errors.New("temporary detach transaction failure")}
+		svc.SetEgressGateway(gw, nil)
+		sb := &models.Sandbox{ID: "sb-retried", ContainerIP: policyIP}
+		svc.detachSandboxEgress(ctx, sb, sb.ContainerIP, egress.AddressHeld)
+		if len(svc.egressDetachPending.snapshot()) != 1 {
+			t.Fatal("a failed detach must be kept for a retry")
+		}
+		gw.detachErr = nil
+		svc.retryTerminalDetaches(ctx)
+		if len(svc.egressDetachPending.snapshot()) != 0 {
+			t.Fatal("the retry must land")
+		}
+		gw.mu.Lock()
+		held := slices.Clone(gw.held)
+		gw.mu.Unlock()
+		if !slices.Equal(held, []bool{egress.AddressHeld, egress.AddressFreed}) {
+			t.Fatalf("detach held flags %v, want the call's %v then the retry's %v", held, egress.AddressHeld, egress.AddressFreed)
+		}
+	})
 }
 
 // TestDestroyDetachesALeftoverGatewayAttachment: a transition that didn't

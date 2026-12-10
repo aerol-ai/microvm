@@ -90,7 +90,7 @@ func TestClientCallDropsABrokenConnection(t *testing.T) {
 			})
 			c := NewClient(path)
 			t.Cleanup(c.Close)
-			err := c.Detach(context.Background(), "sb", ipA)
+			err := c.Detach(context.Background(), "sb", ipA, AddressFreed)
 			if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want ErrUnavailable with %q", err, tc.want)
 			}
@@ -120,11 +120,11 @@ func TestClientCallOnAConnectionThePeerClosed(t *testing.T) {
 	c := NewClient(path)
 	t.Cleanup(c.Close)
 	ctx := context.Background()
-	if err := c.Detach(ctx, "sb", ipA); err != nil {
+	if err := c.Detach(ctx, "sb", ipA, AddressFreed); err != nil {
 		t.Fatal(err)
 	}
 	<-closed
-	if err := c.Detach(ctx, "sb", ipA); !errors.Is(err, ErrUnavailable) {
+	if err := c.Detach(ctx, "sb", ipA, AddressFreed); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("err = %v, want ErrUnavailable", err)
 	}
 	if len(c.pool) != 0 {

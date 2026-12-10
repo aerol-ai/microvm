@@ -94,7 +94,9 @@ func (s *Service) DetachParked(ctx context.Context, name, ip string) {
 	defer cancel()
 	s.egressSyncMu.RLock()
 	defer s.egressSyncMu.RUnlock()
-	if err := s.egressGateway().Detach(ctx, name, addr); err != nil && !errors.Is(err, egress.ErrNotAttached) {
+	// Freed: no tenant code ran behind a parked entry, so it made no
+	// flows worth keeping.
+	if err := s.egressGateway().Detach(ctx, name, addr, egress.AddressFreed); err != nil && !errors.Is(err, egress.ErrNotAttached) {
 		s.logger.Warn("egress: a parked pod's shut entry was not let go; the next attach or Sync drops it", "pod", name, "error", err)
 	}
 }

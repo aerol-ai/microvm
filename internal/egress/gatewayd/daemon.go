@@ -41,6 +41,9 @@ type Deps struct {
 	Guard       egresspolicy.DialGuard
 	// Upstream is the operator's proxy chain (§5.10 PC-4), or nil.
 	Upstream *egresspolicy.Upstream
+	// Now is the gateway core's clock, which dates attaches and flow-set
+	// elements (time.Now when nil).
+	Now func() time.Time
 }
 
 // Daemon is a running gateway.
@@ -83,8 +86,29 @@ type Daemon struct {
 	layoutLost bool
 	// lossGen counts detected table losses; a sandboxd Sync that started
 	// after the latest one acknowledges it (layoutSynced).
-	lossGen      uint64
-	seenRejected map[egress.Elem]time.Time
+	lossGen uint64
+	// seenRejected is when each rejected_flows element was last read, by
+	// the sandbox it went to: one event per element and sandbox, so a new
+	// holder's refusal to a destination an earlier holder was refused
+	// still reaches the new holder's audit.
+	seenRejected map[seenFlow]time.Time
+	// counted is, for each rejected_flows element, the read its last
+	// counted packet was counted from (and when the element was last
+	// read). A packet can be read under two names, a sandbox's and no
+	// one's, as its holder's time at the address ends or a slow read
+	// widens its window; it counts once, under the reason its first read
+	// gave. A read is a new packet when it names another sandbox than the
+	// counted one, or surely passed after it (countMark.samePacket): so the
+	// next holder's refusal counts even moments after the last holder's,
+	// under its name or, if no one's time surely holds it, as no one's.
+	// One case still drops a count. z's last refusal comes just before its
+	// detach, and a slow read counts it as no one's. If the next holder a
+	// is refused the same destination inside that slow read's time span,
+	// a's read names a sandbox where the mark names no one, and is not
+	// surely later, so it is taken for z's packet read again and a's
+	// refusal is not counted. a still gets its audit event; only the
+	// denied total is one short (TODOS.md).
+	counted map[egress.Elem]countMark
 
 	// lastContact is when sandboxd last sent a request (unix nanoseconds);
 	// caDropAfter is the silence after which the CA is dropped (0: never),
@@ -112,7 +136,8 @@ func New(cfg Config, deps Deps, log *slog.Logger) (*Daemon, error) {
 		probes:       map[netip.Addr]*egress.ProbeResult{},
 		denied:       map[string]uint64{},
 		started:      time.Now().UTC(),
-		seenRejected: map[egress.Elem]time.Time{},
+		seenRejected: map[seenFlow]time.Time{},
+		counted:      map[egress.Elem]countMark{},
 	}
 	if cfg.Explicit {
 		// Pod mode: the gateway dials from the worker pod, into the
@@ -128,6 +153,7 @@ func New(cfg Config, deps Deps, log *slog.Logger) (*Daemon, error) {
 		Layout:     egress.LayoutConfig{DNSPort: cfg.DNSPort, ProxyPort: cfg.ProxyPort},
 		LearnedMax: cfg.LearnedMax,
 		Logger:     log,
+		Now:        deps.Now,
 	})
 	// Creating the table is the kernel probe: a kernel without interval
 	// concatenations (< 5.6) fails here and the gateway reports unavailable.
@@ -494,7 +520,8 @@ func (d *Daemon) probe(p egress.ProbeRequest) (egress.ProbeResult, error) {
 			d.probeMu.Lock()
 			delete(d.probes, p.Source)
 			d.probeMu.Unlock()
-			return got, d.gw.Detach(id, p.Source)
+			// Held: sandboxd removes the probe's netns only after this returns.
+			return got, d.gw.Detach(id, p.Source, egress.AddressHeld)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -776,27 +803,87 @@ func (d *Daemon) flowLoop(ctx context.Context) {
 	}
 }
 
+// reasonUnattributed counts the rejected_flows elements no sandbox can be
+// credited with (Gateway.ReadFlows): the refusal happened, but its source
+// address changed hands too close to it, or the gateway restarted since.
+const reasonUnattributed = "firewall_reject_unattributed"
+
+// seenFlow is one rejected_flows element as credited to one sandbox ("" for
+// none).
+type seenFlow struct {
+	id string
+	el egress.Elem
+}
+
+// countMark is the last packet counted for an element (Daemon.counted):
+// the sandbox a read of it named ("" while none has), the Latest of the
+// read it was counted from, and when the element was last read. Only what
+// samePacket needs: the map can hold every element of a full set.
+type countMark struct {
+	id           string
+	latest, read time.Time
+}
+
+// samePacket reports whether f may be the packet m was counted for. Not
+// when f names another sandbox: a read credits a packet only inside one
+// holder's time at the address, and two holders' times never overlap, so
+// one packet is never credited to two sandboxes. Not when f surely passed
+// after it (Flow.After).
+func (m countMark) samePacket(f egress.Flow) bool {
+	if m.id != "" && f.SandboxID != "" && m.id != f.SandboxID {
+		return false
+	}
+	return !f.After(egress.Flow{Latest: m.latest})
+}
+
 // readFlows turns new @rejected_flows elements into firewall_reject audit
-// events (C9) and feeds @learn_flows into learn-mode recordings (F3).
+// events (C9) and feeds @learn_flows into learn-mode recordings (F3). Each
+// element goes to the sandbox that held its source address when its last
+// packet passed, never to whoever holds the address at the read: addresses
+// recycle, and an element outlives its sandbox (Gateway.ReadFlows). A
+// sandbox that has left still gets the elements it made; one that can't be
+// placed goes to no one and is only counted. Each refusal counts once in
+// the denied totals (Daemon.counted). The event's time is the estimated
+// time of the refusal, not of the read.
 func (d *Daemon) readFlows() {
 	now := time.Now()
-	if rejected, err := d.deps.Backend.List(egress.SetRejectedFlows); err == nil {
-		for _, e := range rejected {
-			k := egress.Elem{Src: e.Src, Dst: e.Dst, Port: e.Port}
+	if rejected, err := d.gw.ReadFlows(egress.SetRejectedFlows); err == nil {
+		for _, f := range rejected {
+			el := egress.Elem{Src: f.Src, Dst: f.Dst, Port: f.Port}
+			k := seenFlow{id: f.SandboxID, el: el}
 			d.statsMu.Lock()
 			_, seen := d.seenRejected[k]
 			d.seenRejected[k] = now
+			m, marked := d.counted[el]
+			fresh := !marked || !m.samePacket(f)
+			count := !seen && fresh
+			switch {
+			case fresh:
+				// A repeat by the same sandbox is not counted again, but its
+				// packet is the one a later read may see under another name.
+				m.id, m.latest = f.SandboxID, f.Latest
+			case f.SandboxID != "":
+				// The packet was counted as no one's and is now placed: a
+				// read under another sandbox's name is then a new packet.
+				m.id = f.SandboxID
+			}
+			m.read = now
+			d.counted[el] = m
 			d.statsMu.Unlock()
-			if seen {
+			if seen || strings.HasPrefix(f.SandboxID, probePrefix) {
 				continue
 			}
-			src, ok := d.gw.Source(e.Src)
-			if !ok || strings.HasPrefix(src.Spec.ID, probePrefix) {
+			if f.SandboxID == "" {
+				if count {
+					d.countDenied(reasonUnattributed)
+				}
 				continue
 			}
-			d.countDenied("firewall_reject")
-			d.hub.Publish(egress.Event{Kind: "audit", SandboxID: src.Spec.ID, Result: "denied", Reason: "firewall_reject",
-				Destination: netip.AddrPortFrom(e.Dst, e.Port).String(), Mode: string(src.Mode), Time: now.UTC()})
+			if count {
+				d.countDenied("firewall_reject")
+			}
+			d.hub.Publish(egress.Event{Kind: "audit", SandboxID: f.SandboxID, Result: "denied", Reason: "firewall_reject",
+				Destination: netip.AddrPortFrom(f.Dst, f.Port).String(), Mode: string(f.Mode), Time: f.At.UTC()})
 		}
 		d.statsMu.Lock()
 		for k, at := range d.seenRejected {
@@ -804,17 +891,36 @@ func (d *Daemon) readFlows() {
 				delete(d.seenRejected, k)
 			}
 		}
+		for el, m := range d.counted {
+			if now.Sub(m.read) > 5*time.Minute {
+				delete(d.counted, el)
+			}
+		}
 		d.statsMu.Unlock()
 	}
-	if flows, err := d.deps.Backend.List(egress.SetLearnFlows); err == nil {
-		for _, e := range flows {
-			src, ok := d.gw.Source(e.Src)
-			if !ok || src.Mode != egress.ModeLearn {
+	if flows, err := d.gw.ReadFlows(egress.SetLearnFlows); err == nil {
+		for _, f := range flows {
+			if f.SandboxID == "" || f.Mode != egress.ModeLearn {
 				continue
 			}
-			d.recorder(src.Spec.ID).ObserveFlow(e.Dst, e.Port)
+			r := d.heldRecorder(f.SandboxID)
+			if f.Current {
+				r = d.recorder(f.SandboxID)
+			}
+			if r != nil {
+				r.ObserveFlow(f.Dst, f.Port)
+			}
 		}
 	}
+}
+
+// heldRecorder is id's recording if it is in memory, and nil otherwise. A
+// sandbox that has left its address may be destroyed, and a late flow must
+// not bring back the recording its destroy dropped.
+func (d *Daemon) heldRecorder(id string) *egresspolicy.Recorder {
+	d.learnMu.Lock()
+	defer d.learnMu.Unlock()
+	return d.learn[id]
 }
 
 func (d *Daemon) snapshotLoop(ctx context.Context) {

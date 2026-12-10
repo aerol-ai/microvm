@@ -179,7 +179,7 @@ func (s *Server) dispatch(req request) (json.RawMessage, error) {
 		if err = json.Unmarshal(req.Payload, &p); err != nil {
 			return nil, err
 		}
-		err = s.g.Detach(p.ID, p.IP)
+		err = s.g.Detach(p.ID, p.IP, p.AddressHeld)
 	case opSetBlocked:
 		var p setBlockedPayload
 		if err = json.Unmarshal(req.Payload, &p); err != nil {

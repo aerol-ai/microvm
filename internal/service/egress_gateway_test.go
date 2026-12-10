@@ -18,9 +18,11 @@ import (
 
 // fakeGateway records the egress API calls sandboxd makes.
 type fakeGateway struct {
-	mu           sync.Mutex
-	attached     map[string]egress.Spec
-	detached     []string
+	mu       sync.Mutex
+	attached map[string]egress.Spec
+	detached []string
+	// detachHeld is each Detach's held flag, in order with detached.
+	detachHeld   []bool
 	blocked      map[string]egress.BlockReason
 	synced       [][]egress.Spec
 	tokens       []egress.SyncToken
@@ -65,12 +67,26 @@ func (f *fakeGateway) Attach(_ context.Context, s egress.Spec) error {
 	return nil
 }
 func (f *fakeGateway) Update(ctx context.Context, s egress.Spec) error { return f.Attach(ctx, s) }
-func (f *fakeGateway) Detach(_ context.Context, id string, _ netip.Addr) error {
+func (f *fakeGateway) Detach(_ context.Context, id string, _ netip.Addr, held bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.detached = append(f.detached, id)
+	f.detachHeld = append(f.detachHeld, held)
 	delete(f.attached, id)
 	return nil
+}
+
+// heldFor is the held flag of each Detach of id, in order.
+func (f *fakeGateway) heldFor(id string) []bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []bool
+	for i, d := range f.detached {
+		if d == id {
+			out = append(out, f.detachHeld[i])
+		}
+	}
+	return out
 }
 func (f *fakeGateway) SetBlocked(_ context.Context, id string, r egress.BlockReason, on bool) error {
 	f.mu.Lock()
@@ -291,6 +307,11 @@ func TestCreateGatewayAttachFailureRollsBack(t *testing.T) {
 	}
 	if len(gw.detached) == 0 {
 		t.Fatal("rollback must detach from the gateway")
+	}
+	// The rollback detaches after the destroy, when the runtime has freed
+	// the address: it must not say the sandbox still has it.
+	if held := gw.heldFor(rt.destroyIDs[0]); len(held) == 0 || slices.Contains(held, egress.AddressHeld) {
+		t.Fatalf("rollback detach held flags %v, want only %v", held, egress.AddressFreed)
 	}
 	if slices.Contains(rt.clearNetworkBlockEgresses, "10.0.0.2") {
 		t.Fatal("the driver block must never be lifted without an attach")

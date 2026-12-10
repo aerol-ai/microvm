@@ -158,10 +158,13 @@ type Elem struct {
 	Src netip.Addr `json:"src"`
 	// SrcEnd is the inclusive end of a source range (a bridge subnet in the
 	// node-wide deny_floor and node_control sets); zero means Src alone.
-	SrcEnd  netip.Addr    `json:"src_end,omitempty"`
-	Dst     netip.Addr    `json:"dst,omitempty"`
-	DstEnd  netip.Addr    `json:"dst_end,omitempty"` // inclusive end of a CIDR range
-	Port    uint16        `json:"port,omitempty"`
+	SrcEnd netip.Addr `json:"src_end,omitempty"`
+	Dst    netip.Addr `json:"dst,omitempty"`
+	DstEnd netip.Addr `json:"dst_end,omitempty"` // inclusive end of a CIDR range
+	Port   uint16     `json:"port,omitempty"`
+	// Timeout is the element's timeout when it is added. In what List
+	// returns for a set with timeouts it is the time the element has left
+	// (the kernel's expiration).
 	Timeout time.Duration `json:"timeout,omitempty"`
 }
 

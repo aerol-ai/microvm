@@ -174,6 +174,11 @@ func TestUpdateNetworkPolicyTransitions(t *testing.T) {
 			if slices.Contains(gw.detached, "sb-pol") != tc.wantDetach {
 				t.Fatalf("detached = %v, want %v", gw.detached, tc.wantDetach)
 			}
+			// A running sandbox leaving gateway mode keeps its address:
+			// its time there stays its own (the gateway keeps its flows).
+			if slices.Contains(gw.detachHeld, egress.AddressFreed) {
+				t.Fatalf("detach held flags = %v, want only %v", gw.detachHeld, egress.AddressHeld)
+			}
 			if tc.wantApplied != nil && (len(rt.applied) != 1 || !slices.Equal(rt.applied[0], tc.wantApplied)) {
 				t.Fatalf("applied = %v", rt.applied)
 			}

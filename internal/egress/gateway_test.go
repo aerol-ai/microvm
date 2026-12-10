@@ -133,7 +133,7 @@ func TestRecycledIPOwnership(t *testing.T) {
 	if be.Len(SetAllowLearned) != 0 {
 		t.Fatal("new owner inherited the old owner's learned elements")
 	}
-	if err := g.Detach("old", ipA); err != nil {
+	if err := g.Detach("old", ipA, AddressHeld); err != nil {
 		t.Fatal(err)
 	}
 	if !be.Has(SetFQDNSrc, Elem{Src: ipA}) || !be.Has(SetSrcDenyDefault, Elem{Src: ipA}) {
@@ -156,7 +156,7 @@ func TestDetachRemovesEverything(t *testing.T) {
 	c1, c2 := net.Pipe()
 	defer c2.Close()
 	g.Track("sb", "github.com", 443, c1)
-	if err := g.Detach("sb", ipA); err != nil {
+	if err := g.Detach("sb", ipA, AddressHeld); err != nil {
 		t.Fatal(err)
 	}
 	for _, s := range []string{SetFQDNSrc, SetSrcDenyDefault, SetAllowCIDR, SetAllowLearned} {
@@ -170,7 +170,7 @@ func TestDetachRemovesEverything(t *testing.T) {
 	if ct.count() == 0 {
 		t.Fatal("conntrack not flushed on Detach")
 	}
-	if err := g.Detach("sb", ipA); err != nil {
+	if err := g.Detach("sb", ipA, AddressHeld); err != nil {
 		t.Fatal("Detach must be idempotent")
 	}
 }
@@ -458,7 +458,7 @@ func TestConntrackErrorIsLoggedNotFatal(t *testing.T) {
 	if err := g.Attach(allowSpec("sb", ipA)); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.Detach("sb", ipA); err != nil {
+	if err := g.Detach("sb", ipA, AddressHeld); err != nil {
 		t.Fatalf("conntrack failure must not fail Detach: %v", err)
 	}
 }
