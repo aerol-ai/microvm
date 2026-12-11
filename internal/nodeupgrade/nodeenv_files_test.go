@@ -124,8 +124,12 @@ func TestNodeEnvFilesFollowTheDropIns(t *testing.T) {
 	if got := baseNames(rootHelperEnvFiles("/etc/sandboxd/sandboxd.env")); !slices.Equal(got, helper) {
 		t.Fatalf("rootHelperEnvFiles = %v, aerolvm-rootd.service loads %v", got, helper)
 	}
-	if strings.Contains(install, "aerolvm-rootd.service.d") {
-		t.Fatal("install.sh writes a drop-in for aerolvm-rootd.service: rootHelperEnvFiles must follow it")
+	// A drop-in for the helper, in any of the ways install.sh names one: the
+	// folder by name, through privilege_split_dropin, or beside
+	// ROOTD_UNIT_FILE.
+	helperDropIn := regexp.MustCompile(`aerolvm-rootd\.service\.d|privilege_split_dropin\s+["']?aerolvm-rootd\.service|\$\{?ROOTD_UNIT_FILE\}?\.d`)
+	if m := helperDropIn.FindString(install); m != "" {
+		t.Fatalf("install.sh writes a drop-in for aerolvm-rootd.service (%s): rootHelperEnvFiles must follow it", m)
 	}
 	if filepath.Dir(rootdEnv[1]) != "/etc/sandboxd" {
 		t.Fatalf("rootd.env is at %s, not beside sandboxd.env", rootdEnv[1])

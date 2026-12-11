@@ -1201,6 +1201,82 @@ func TestResolvePathsFirecrackerOnASplitNode(t *testing.T) {
 	}
 }
 
+// On a split node `sandboxd upgrade recover` runs as sandboxd.service's
+// ExecStartPre (install.sh's split_sandboxd_unit), so its process
+// environment is sandboxd's: sandboxd.env, cluster.env and local.env. The
+// upgrade that wrote the record ran with a clean one (Launch) or sudo's.
+// Recovery must find the same Firecracker paths; otherwise checkRecordPaths
+// refuses the upgrade's own record, and resolve leaves the files half
+// swapped and marks the op failed.
+func TestSplitRecoveryFindsTheUpgradesFirecrackerPaths(t *testing.T) {
+	const (
+		split = "SB_PRIVILEGE_MODE=split\n"
+		on    = "SB_ENABLE_FIRECRACKER=true\n"
+		mine  = "SB_FIRECRACKER_BINARY=/opt/mine/firecracker\nSB_JAILER_BINARY=/opt/mine/jailer\nSB_FIRECRACKER_KERNEL=/opt/mine/vmlinux\n"
+	)
+	for _, tc := range []struct {
+		name                     string
+		sandboxd, cluster, local string            // "" is no file
+		shell                    map[string]string // more in recovery's environment (sudo -E, say)
+		kernel                   string            // the kernel both find; "" is no Firecracker
+	}{
+		{"split: the paths in local.env", split + on, "", mine, nil, defaultKernel},
+		{"split: the switch in local.env", split, "", on + mine, nil, ""},
+		{"split: cluster.env's kernel, another in local.env", split + on, "SB_FIRECRACKER_KERNEL=/opt/cluster/vmlinux\n", mine, nil, "/opt/cluster/vmlinux"},
+		{"split: a kernel only in the process environment", split + on, "", "", map[string]string{"SB_FIRECRACKER_KERNEL": "/opt/shell/vmlinux"}, defaultKernel},
+		{"split: the switch only in the process environment", split, "", "", map[string]string{"SB_ENABLE_FIRECRACKER": "true"}, ""},
+		{"single: local.env is sandboxd's, in both", on, "", mine, nil, "/opt/mine/vmlinux"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			// What systemd hands sandboxd.service: its files, a later one winning.
+			unitEnv := map[string]string{}
+			for _, f := range [][2]string{{"sandboxd.env", tc.sandboxd}, {"cluster.env", tc.cluster}, {"local.env", tc.local}} {
+				if f[1] == "" {
+					continue
+				}
+				writeFile(t, filepath.Join(dir, f[0]), []byte(f[1]))
+				vals, err := ParseEnv([]byte(f[1]))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for k, v := range vals {
+					unitEnv[k] = v
+				}
+			}
+			for k, v := range tc.shell {
+				unitEnv[k] = v
+			}
+			env := filepath.Join(dir, "sandboxd.env")
+			forward, err := ResolvePaths(env, func(string) string { return "" }, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recovery, err := ResolvePaths(env, func(k string) string { return unitEnv[k] }, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if forward.Firecracker != recovery.Firecracker || forward.Jailer != recovery.Jailer || forward.Kernel != recovery.Kernel {
+				t.Fatalf("the upgrade found %q %q %q, recovery %q %q %q", forward.Firecracker, forward.Jailer, forward.Kernel, recovery.Firecracker, recovery.Jailer, recovery.Kernel)
+			}
+			if forward.Kernel != tc.kernel {
+				t.Fatalf("kernel %q, want %q", forward.Kernel, tc.kernel)
+			}
+			// The record the upgrade writes for the four files it swapped.
+			up := &Upgrader{Paths: forward}
+			st := &State{}
+			for _, role := range fcRoles {
+				if p := up.rolePath(role); p != "" {
+					st.Files = append(st.Files, FileState{Role: role, Path: p, Changed: true})
+				}
+			}
+			if err := (&Upgrader{Paths: recovery}).checkRecordPaths(st); err != nil {
+				t.Fatalf("recovery refuses the upgrade's own record: %v", err)
+			}
+		})
+	}
+}
+
 // An upgrade, run as a rollout runs it (a clean process environment, the
 // paths from ResolvePaths), carries the Firecracker files wherever systemd
 // hands sandboxd the switch and paths: cluster.env, where the Terraform

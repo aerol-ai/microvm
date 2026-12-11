@@ -72,7 +72,11 @@ node's own build: it is kept, with the other file of its pair, and named.
   --env-file <path>        the node's env file (default /etc/sandboxd/sandboxd.env);
                            cluster.env and then local.env beside it are read
                            after it, as systemd loads them for sandboxd; a
-                           later file wins
+                           later file wins. In privilege mode split the
+                           Firecracker switch and paths are read as the root
+                           helper loads them: sandboxd.env, cluster.env,
+                           rootd.env, and never local.env or this command's
+                           environment
   -o text|json             output; json prints the operation record
 
 Exit status: 0 when the node runs <version> (or already did), 1 when the
