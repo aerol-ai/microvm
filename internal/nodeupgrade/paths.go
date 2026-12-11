@@ -141,29 +141,36 @@ func WriteStoreOpenedMarker(dbPath, version string) error {
 // it) and returns where everything lives, so the upgrader finds the files
 // sandboxd runs. The Terraform bootstrap and Ansible write the Firecracker
 // switch and paths to cluster.env only, and Firecracker set up by hand
-// keeps them in local.env. A value in getenv wins over every file: the
-// operator's shell, or sandboxd's own environment when it calls this. A
-// rollout's `sandboxd upgrade node` runs with a clean one (Launch). An
-// env file that does not exist is not an error: the defaults are
-// install.sh's. lookCaddy finds the caddy binary on PATH, as install.sh
-// does.
+// keeps them in local.env. In privilege mode split the root helper, not
+// sandboxd, runs the VMs, so there the Firecracker switch and paths come
+// from the files the helper loads (rootHelperEnvFiles), and local.env is
+// not one of them. A value in getenv wins over every file: the operator's
+// shell, or sandboxd's own environment when it calls this. A rollout's
+// `sandboxd upgrade node` runs with a clean one (Launch). An env file that
+// does not exist is not an error: the defaults are install.sh's. lookCaddy
+// finds the caddy binary on PATH, as install.sh does.
 func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (string, error)) (Paths, error) {
 	if envFile == "" {
 		envFile = DefaultEnvFile
 	}
-	env, _, err := readNodeEnv(envFile)
+	env, _, err := readEnvFiles(NodeEnvFiles(envFile))
 	if err != nil {
 		return Paths{}, err
 	}
-	get := func(key, def string) string {
-		if v := strings.TrimSpace(getenv(key)); v != "" {
-			return v
+	// from reads key from getenv, else from env, else def. A later file's
+	// "KEY=" leaves an empty value, which falls back to def, as in sandboxd.
+	from := func(env map[string]string) func(key, def string) string {
+		return func(key, def string) string {
+			if v := strings.TrimSpace(getenv(key)); v != "" {
+				return v
+			}
+			if v := strings.TrimSpace(env[key]); v != "" {
+				return v
+			}
+			return def
 		}
-		if v := strings.TrimSpace(env[key]); v != "" {
-			return v
-		}
-		return def
 	}
+	get := from(env)
 	dbPath := get("SB_DB_PATH", defaultDBPath)
 	toolboxd := get("SB_TOOLBOX_BINARY_PATH", defaultToolboxd)
 	// In privilege mode split the upgrade folder is root's own
@@ -191,13 +198,22 @@ func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (
 		p.Split = true
 		p.RootdDir = filepath.Clean(get("SB_ROOTD_BIN_DIR", DefaultRootdDir))
 	}
-	// The switches as sandboxd reads them, so the upgrader carries the
-	// Firecracker files exactly when sandboxd runs them.
-	offer := runtimeoffer.FromEnv(func(k string) string { return get(k, "") })
+	// The switches as the process that runs the VMs reads them, so the
+	// upgrader carries the Firecracker files exactly when that process runs
+	// them, at the paths it runs them from.
+	fcGet := get
+	if p.Split {
+		helperEnv, _, err := readEnvFiles(rootHelperEnvFiles(envFile))
+		if err != nil {
+			return Paths{}, err
+		}
+		fcGet = from(helperEnv)
+	}
+	offer := runtimeoffer.FromEnv(func(k string) string { return fcGet(k, "") })
 	if offer.Firecracker && offer.FirecrackerBackend == runtimeoffer.BackendKVM {
-		p.Firecracker = get("SB_FIRECRACKER_BINARY", defaultFirecracker)
-		p.Jailer = get("SB_JAILER_BINARY", defaultJailer)
-		p.Kernel = get("SB_FIRECRACKER_KERNEL", defaultKernel)
+		p.Firecracker = fcGet("SB_FIRECRACKER_BINARY", defaultFirecracker)
+		p.Jailer = fcGet("SB_JAILER_BINARY", defaultJailer)
+		p.Kernel = fcGet("SB_FIRECRACKER_KERNEL", defaultKernel)
 	}
 	if !strings.EqualFold(get("SB_ENABLE_CADDY", "true"), "false") {
 		p.Caddy = defaultCaddy
@@ -227,10 +243,23 @@ func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (
 //
 // Why this order: systemd applies a unit's own lines first, then its
 // drop-ins sorted by file name, and "cluster.conf" sorts before
-// "local.conf". A setting in any other drop-in or file is not read here,
-// so the docs ask for Firecracker settings in one of these three.
+// "local.conf" (TestNodeEnvFilesFollowTheDropIns checks the names the
+// scripts and docs use). A setting in any other drop-in or file is not
+// read here, so the docs ask for Firecracker settings in one of these
+// three. On a split node the root helper runs the VMs, and the Firecracker
+// settings are the ones it reads: rootHelperEnvFiles.
 func NodeEnvFiles(envFile string) []string {
 	return []string{envFile, clusterEnvFile(envFile), filepath.Join(filepath.Dir(envFile), "local.env")}
+}
+
+// rootHelperEnvFiles are the env files aerolvm-rootd.service loads, in its
+// order (install.sh's rootd_unit): sandboxd.env, cluster.env, then
+// rootd.env, the helper's own. It has no drop-in, so it never loads
+// local.env: on a split node a Firecracker setting kept there reaches
+// sandboxd but not the helper that starts the VMs, and the upgrader must
+// carry the files the helper runs.
+func rootHelperEnvFiles(envFile string) []string {
+	return []string{envFile, clusterEnvFile(envFile), filepath.Join(filepath.Dir(envFile), "rootd.env")}
 }
 
 // clusterEnvFile is the cluster drop-in's env file beside envFile.
@@ -238,13 +267,12 @@ func clusterEnvFile(envFile string) string {
 	return filepath.Join(filepath.Dir(envFile), "cluster.env")
 }
 
-// readNodeEnv reads NodeEnvFiles(envFile) into one map, a later file's
-// value winning: the settings sandboxd runs with. A file that does not
-// exist is skipped; found lists the ones read. Any other error is
-// returned.
-func readNodeEnv(envFile string) (env map[string]string, found []string, err error) {
+// readEnvFiles reads files into one map, a later file's value winning, as
+// systemd loads them. A file that does not exist is skipped; found lists
+// the ones read. Any other error is returned.
+func readEnvFiles(files []string) (env map[string]string, found []string, err error) {
 	env = map[string]string{}
-	for _, path := range NodeEnvFiles(envFile) {
+	for _, path := range files {
 		vals, err := readEnvFile(path)
 		if os.IsNotExist(err) {
 			continue
