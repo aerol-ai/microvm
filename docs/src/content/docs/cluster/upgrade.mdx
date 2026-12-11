@@ -113,7 +113,7 @@ Some releases ship a new `firecracker`, jailer or guest kernel for [Firecracker 
 
 A new Firecracker may not load the memory an older one saved. Then a stopped sandbox boots fresh from its disks at its next start: its files stay, its running programs do not. So before a node swaps its files, a **pre-step** starts and stops, one at a time, each stopped Firecracker sandbox whose last stop did not write everything to disk. The new stop does.
 
-- **It has a time limit.** On a cluster, it gets a quarter of `--node-timeout`: 2 minutes 30 seconds with the default 10 minutes. On one server, it gets 2 minutes 30 seconds. A node with many stopped Firecracker sandboxes needs more: give `apply` a larger `--node-timeout`, or run `sudo sandboxd upgrade prepare --budget 15m` on the node first.
+- **It has a time limit.** On a cluster, it gets a quarter of `--node-timeout`: 2 minutes 30 seconds with the default 10 minutes. On one server, it gets 2 minutes 30 seconds, and `--node-timeout` does not change that; `sudo sandboxd upgrade node` takes `--prepare-budget` instead. A node with many stopped Firecracker sandboxes needs more: on a cluster, give `apply` a larger `--node-timeout`. Or, on any node, run `sudo sandboxd upgrade prepare --budget 15m` first.
 - **It never stops the upgrade.** Sandboxes it did not reach still boot fresh, and may lose writes made just before their last stop.
 
 **Before the move to Firecracker v1.18, every node must run v0.7.8.** `plan` and `apply` refuse to skip it. See [Firecracker upgrades](/firecracker-upgrades/) for what each sandbox sees, and the steps.

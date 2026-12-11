@@ -21,7 +21,10 @@ Each Firecracker version saves memory in its own format. A newer Firecracker can
 
 Firecracker no longer ships fixes for v1.15. Two releases make the move:
 
-1. **v0.7.8 prepares every server.** It still runs v1.15.1. It records the format of every saved VM, it can boot a sandbox fresh when it cannot load its memory, and it syncs each sandbox's disks before it saves it.
+1. **v0.7.8 prepares every server.** It still runs v1.15.1, and it:
+   - records the format of every saved VM;
+   - boots a sandbox fresh when it cannot load its memory;
+   - syncs each sandbox's disks before it saves it.
 2. **The Firecracker v1.18 release** installs v1.18.0 and kernel 6.18.65 on x86_64 KVM servers.
 
 v1.18.0 cannot load memory that v1.15.1 saved. So each Firecracker sandbox on an x86_64 KVM server **boots fresh once** after the move.
@@ -39,11 +42,14 @@ flowchart TB
 | Sandbox at the upgrade | What happens |
 |---|---|
 | Running | It keeps running, on the Firecracker it started with. Its next stop still saves in the old format, so the start after that boots fresh. |
-| Stopped or paused | Its next start boots it fresh from its disks. This holds for sandboxes made before v0.7.8 too. |
+| Stopped | Its next start boots it fresh from its disks. This holds for sandboxes made before v0.7.8 too, with one rare exception (below). |
 | Created after the upgrade | Nothing changes. It runs on v1.18.0 from the start. |
 | Created after the upgrade, from a template | The create works. It may be slower for a short time, until the server saves the template again. See [Templates](#templates). |
 
 A sandbox boots fresh only once. Its next stop saves its memory in the new format, and starts after that restore the memory as before.
+
+{/* A2 kept_boot.go (keptTemplate, madeFromSnapshot, errFreshBootLayoutUnknown); the start-time back-fill is A8's. */}
+**The rare exception.** A fresh boot needs the sandbox's disk layout and VM size. A stop on v0.7.8 or later records them. For a sandbox made from a template and stopped before v0.7.8, the server reads them from the template instead. It refuses the start when the template can no longer tell: when it was rebuilt or saved again since, is not healthy, or the server cannot match the sandbox to it for sure. v0.7.8 writes these facts down for each such sandbox when the server starts, before it saves any template again, so this is rare. To be safe, start and stop each sandbox it could not do once, while the server still runs v0.7.8. [For server operators](#for-server-operators) says how to find them.
 
 ### What a fresh boot keeps and loses
 
@@ -60,7 +66,7 @@ Start your own programs again after the start, as you would after any reboot.
 
 ### Writes made just before a stop
 
-From v0.7.8 on, the server makes each VM write its data to disk before it saves the VM. Stops made by older releases did not always do that. A sandbox made from a template keeps its changes on a disk of its own, and its last writes could still be only in memory at the stop. A restore brings them back from the memory. A fresh boot cannot.
+From v0.7.8 on, the server makes each VM write its data to disk before it saves the VM. Stops made by older releases did not always do that. A sandbox made from a template keeps its changes on a disk of its own. At an older stop, its last writes could still be only in memory. A restore brings them back from the memory. A fresh boot cannot.
 
 So before an upgrade replaces any file, it runs a **pre-step**. It finds each stopped Firecracker sandbox whose last stop did not write everything to disk. It starts that sandbox, and stops it again, while the old Firecracker is still there. The new stop writes everything to disk. See [The pre-step](#the-pre-step).
 
@@ -70,9 +76,12 @@ A sandbox the pre-step did not reach still boots fresh. Writes made just before 
 
 ### Step 1: Run v0.7.8 on every server first
 
-`aerolvm upgrade plan` and `aerolvm upgrade apply` refuse to go straight from an older release to the Firecracker v1.18 release. Other ways to install do not check:
+{/* pkg/release/release.go UpgradeAllowedFrom; the installer's hand-off is prepare_upgrader_handoff in scripts/install.sh. */}
+`aerolvm upgrade plan` and `aerolvm upgrade apply` refuse to go straight from an older release to the Firecracker v1.18 release. So does the installer (`install.sh`) on a server that runs v0.7.0 or later. There it hands the install to the server's own upgrade, which stops with `… cannot upgrade straight to …; upgrade to v0.7.8 or later first`.
 
-- running the installer (`install.sh`) again;
+Nothing checks:
+
+- the installer on a server older than v0.7.0;
 - the Ansible playbook, which installs the Firecracker files whatever release the node's server runs;
 - `helm upgrade` on Kubernetes.
 
@@ -88,7 +97,7 @@ The pre-step runs by itself on every upgrade. It needs no flag. Each sandbox tak
 | `aerolvm upgrade apply` on one server, `sudo sandboxd upgrade node`, or the installer run again | 2 minutes 30 seconds |
 | `helm upgrade` (the Kubernetes operator) | 2 minutes 30 seconds |
 
-When the budget runs out, the pre-step starts no more sandboxes, and the upgrade goes on. A node with many stopped Firecracker sandboxes made from templates may need more time. Give a cluster upgrade a larger `--node-timeout`, such as `--node-timeout 40m`. Or run the pre-step yourself on the node first, with a budget of your own:
+When the budget runs out, the pre-step starts no more sandboxes, and the upgrade goes on. A node with many stopped Firecracker sandboxes made from templates may need more time. Give a cluster upgrade a larger `--node-timeout`, such as `--node-timeout 40m`. On one server, `--node-timeout` does not change the budget; `sudo sandboxd upgrade node` takes `--prepare-budget` instead. Or run the pre-step yourself on the node first, with a budget of your own:
 
 ```bash title="On the node, while it runs v0.7.8"
 sudo sandboxd upgrade prepare --budget 15m
@@ -109,12 +118,14 @@ Upgrade as you always do. Each way installs Firecracker v1.18.0, the jailer and 
 | How you upgrade | What to do |
 |---|---|
 | One server, or a cluster | `aerolvm upgrade plan`, then `aerolvm upgrade apply`. It keeps the old files for a rollback. See [Upgrade](/cluster/upgrade/#releases-that-change-firecracker). |
-| The installer, run again | Run it with `--with-firecracker`, as before. It hands the Firecracker files to the server's own upgrade, so the pre-step runs and the old files are kept, as with `aerolvm upgrade`. |
+| The installer, run again | Run it with `--with-firecracker`, as before. On a server on v0.7.8, it hands the Firecracker files to the server's own upgrade, so the pre-step runs and the old files are kept, as with `aerolvm upgrade`. |
 | Ansible | Upgrade the nodes with `aerolvm upgrade` first. The playbook then finds the pinned Firecracker in place and leaves it. Run alone, the playbook replaces `firecracker` and `jailer` with no pre-step and keeps no old copy: then run `sudo sandboxd upgrade prepare` on each Firecracker node before it. Its guest kernel rule is the installer's (see [Installer options](/getting-started/installer-options/#turn-on-firecracker)). |
 | Kubernetes | `helm upgrade`. The operator runs the pre-step on each worker, then swaps its image. See [Operate](/kubernetes/operations/#upgrade). |
 | Terraform on AWS | Use `aerolvm upgrade`; it moves every node in place. Moving the module's `ref` later needs care, above all when the seed runs Firecracker. See [Move Firecracker nodes to v1.18](/cluster/aws/#move-firecracker-nodes-to-v118). |
 
-**Your own builds stay** with `aerolvm upgrade` and the installer. If you put your own `firecracker`, `jailer` or guest kernel on a server, the upgrade keeps it. It replaces only files that an AerolVM release installed, which it knows by their SHA-256 fingerprints, and a path with no file yet. Firecracker and the jailer go together, and so do the kernel and its `.config` file: if one of a pair is yours, both are kept. The node's upgrade log says `keeping <path>`, and `sudo sandboxd upgrade node` prints `left <path> as it is` for each one.
+**Your own builds stay** with `aerolvm upgrade`, and with the installer when it hands off to the server's own upgrade. If you put your own `firecracker`, `jailer` or guest kernel on a server, the upgrade keeps it. It puts a file where there is none yet. It replaces a file only when an AerolVM release installed it, and it tells which by the file's SHA-256 fingerprint. Firecracker and the jailer go together, and so do the kernel and its `.config` file: if one of a pair is yours, both are kept. The node's upgrade log says `keeping <path>`, and `sudo sandboxd upgrade node` prints `left <path> as it is` for each one.
+
+A direct install is different. When the installer does not hand off, as on a server older than v0.7.0, it replaces a `firecracker` and `jailer` of any other version. It keeps a guest kernel of your own; see [Installer options](/getting-started/installer-options/#turn-on-firecracker).
 
 ### Step 4: Check it
 
@@ -193,7 +204,13 @@ This is what the pre-step does on each node, before the upgrade replaces any fil
 - Each such sandbox runs for a few seconds. Its programs do whatever they do in that time.
 - It never ends an upgrade. If it fails, or its budget runs out, the upgrade goes on, and the sandboxes it did not reach boot fresh later.
 
-It leaves some sandboxes alone, because a start would change more than their disks: a confidential sandbox, one waiting for its restart after a crash, one the fleet suspended, one whose main program has ended, and one that is moving to another node or being booted again for a move.
+It leaves these sandboxes alone, because a start would change more than their disks:
+
+- a confidential sandbox;
+- one waiting for its restart after a crash;
+- one the fleet suspended;
+- one whose main program has ended;
+- one that is moving to another node, or being booted again for a move.
 
 It runs only when the server's program (`sandboxd`) was running at the upgrade. A node whose files you copy by hand gets no pre-step. Run `sudo sandboxd upgrade prepare` on it first.
 
@@ -298,19 +315,26 @@ v1.15.1 cannot load memory that v1.18.0 saved. So after a rollback, the same rul
 - a sandbox stopped on v1.18.0 boots fresh at its next start;
 - a template saved on v1.18.0 makes creates boot the slower way until the server saves it again.
 
-{/* B1 (internal/nodeupgrade/firecracker.go: FirecrackerRollbackFill, putBackFirecrackerPairs). The by-hand fix below is checked in the live run (plans/firecracker-v1.18-kvm.md §9, step 1). */}
-A cluster rollback puts the old Firecracker and jailer back even where the server could not read them before the upgrade, as with a jailer only root can read in [privilege mode split](/enterprise/privilege-mode/). The leader fills them in from the earlier release's pins, and each node can also put back its own `.prev` copies. One case is left: a node whose `firecracker.prev` or `jailer.prev` changed after the upgrade, while the leader does not run the new release, keeps v1.18.0.
+{/* B1 (internal/nodeupgrade/firecracker.go: FirecrackerRollbackFill, putBackFirecrackerPairs). The by-hand fix below is checked in the live run (plans/firecracker-v1.18-kvm.md §9, step 1). The Firecracker pins live in install.sh itself; --version changes only the sandboxd, toolboxd and Caddy downloads. */}
+A cluster rollback puts the old Firecracker and jailer back even where the server could not read them before the upgrade. That happens with a jailer only root can read, in [privilege mode split](/enterprise/privilege-mode/). The leader fills them in from the earlier release's pins, and each node can also put back its own `.prev` copies. One case is left: a node whose `firecracker.prev` or `jailer.prev` changed after the upgrade, while the leader does not run the new release, keeps v1.18.0.
 
-So after a cluster rollback, run `firecracker --version` on each x86_64 KVM node. If one still shows v1.18.0, run the installer on it again, with `--version <the release the node is on> --with-firecracker`. It puts back the Firecracker and jailer that release pins.
+So after a cluster rollback, run `firecracker --version` on each x86_64 KVM node. If one still shows v1.18.0, put v1.15.1 back with the installer **of the release the node is on**:
+
+1. On that release's page on [GitHub](https://github.com/aerol-ai/microvm/releases), download its `install.sh`. It is one of the release's files.
+2. Copy it to the node, and run it there with `sudo bash install.sh --version <that release> --with-firecracker`.
+
+That release's installer pins v1.15.1, and replaces a `firecracker` and `jailer` of any other version. The newest installer cannot do this. Each installer carries its own Firecracker pins, and `--version` does not change them. So the newest one sees v1.18.0 and says it is already installed.
 
 ## If something goes wrong
 
 | What you see | What it means | What to do |
 |---|---|---|
 | `aerolvm upgrade plan` says `can't be reached straight from …` | A node runs a release older than v0.7.8. | Step through the releases the message names, v0.7.8 first. |
+| The installer, or `sudo sandboxd upgrade node`, stops with `… cannot upgrade straight to …; upgrade to v0.7.8 or later first` | The server runs a release older than v0.7.8. It keeps its old files. | Install v0.7.8 first, then the new release. |
 | The pre-step's line ends with `left: …` and `(the 2m30s budget ran out)` | It had no time for those sandboxes. They boot fresh at their next start, and may lose their last writes. | Before you upgrade, run `sudo sandboxd upgrade prepare --budget 15m` on that node, or give the upgrade a larger `--node-timeout`. |
 | A start fails with `this stopped sandbox's disk holds the old agent` | The sandbox's disk holds an agent too old to take the sandbox's token. | Delete the sandbox and create it again. |
-| The installer prints `Keeping the guest kernel already at …: AerolVM did not install it` | The kernel is your own build, so the installer kept it. | Nothing, if you meant it. To take AerolVM's kernel, move yours away and run the installer again. |
+| A start fails with `its stop recorded no disk layout or VM size, …: start it where its stop snapshot can be loaded, or delete it and make a new one` | The [rare exception](#what-your-sandboxes-see): a template sandbox stopped before v0.7.8 whose template can no longer tell its layout. Nothing was changed, and its files stay on the node. | Start it on a server whose Firecracker can still load its memory (v1.15.1), or delete it and create it again. To avoid it, start and stop such sandboxes on v0.7.8, before the move. |
+| The installer prints `Keeping the guest kernel already at …: AerolVM did not install it` | The kernel is your own build, so the installer kept it. | Nothing, if you meant it. To take AerolVM's kernel, move your kernel and its `.config` away, and run the installer again. |
 | `aerolvm drain --evacuate` prints `sandbox … stays on …` | No other node can take it yet. The reason follows. | Wait for the next pass. If it still stays, bring the other nodes to the same release, or delete it. |
 
 ## For server operators
@@ -324,8 +348,11 @@ The server counts each case. Read the counters as described in [Dashboard](/dash
 | `aerolvm_firecracker_template_format_boots_total` | Creates that booted a template's disks, because the template was saved by another Firecracker. |
 | `aerolvm_firecracker_format_conversions_total` | Sandboxes a drain booted again on their own node so they could move. `key` is `running`, `stopped` or `failed`. |
 | `aerolvm_upgrade_flush_total` | The pre-step's sandboxes. `key` is `flushed`, `unflushed`, `skipped`, `failed` or `left`. |
+| `aerolvm_firecracker_fresh_boot_facts_total` | Template sandboxes whose fresh-boot facts (disk layout and VM size) the server checked when it started. `key` is `recorded`, `present`, `not_needed`, `unknown`, `failed` or `busy`. The last three count sandboxes it could not write them down for. |
 
 Each fresh boot also writes `firecracker start: booted fresh from its kept disks` to the server's log, with the sandbox's ID and a `reason` such as `snapshot format v9.0.0, binary v12.0.0`. `v9.0.0` is the format v1.15.1 saves, and `v12.0.0` the format v1.18.0 saves. To see the format a server's Firecracker saves, run `firecracker --snapshot-version` on it.
+
+To find the sandboxes of [the rare exception](#what-your-sandboxes-see), read the server's log after each start on v0.7.8. The line `firecracker: fresh-boot facts written down before any template is saved again` gives the counts. Each sandbox whose facts could not be written down gets a line that starts with `fresh-boot facts not written down`, with its ID or its template's. When a read or write failed, that line is a `WARN`. On the first v0.7.8 start of an x86_64 server, such a failure is final: the server saves every template again later in that same start. Start and stop each of those sandboxes once, while the server still runs v0.7.8.
 
 ## Next steps
 

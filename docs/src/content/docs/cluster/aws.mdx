@@ -200,19 +200,19 @@ firecracker = {
 }
 ```
 
-Put each file's real SHA-256 in place of the text in `< >`. Each node checks every download against it, and stops if one does not match. This is hardening: a node never runs a file it could not check. `terraform plan` stops when:
+Put each file's real SHA-256 in place of the text in `< >`. Each node checks every download against it, and stops if one does not match. This is hardening: a node never installs a download it could not check. Files already on the machine image are not checked. `terraform plan` stops when:
 
 - an address has no SHA-256, or a SHA-256 has no address. `kernel_config_sha256` is needed with `kernel_url` alone too, because the node then downloads `kernel_url` with `.config` added to the end;
-- only one of `binary_url` and `jailer_url` is set, wherever the installer puts in its own pair: always in privilege mode split, and in single when `auto_install_artifacts` is on and `binary_url` or `kernel_url` is empty. This holds with `use_jailer = false` too. One address alone would run a `firecracker` and a `jailer` from two releases, so set both or neither. In single mode, to keep your machine image's jailer with your own `firecracker`, set `kernel_url` too;
+- only one of `binary_url` and `jailer_url` is set, wherever the installer puts in its own pair: always in privilege mode split, and in single when `auto_install_artifacts` is on and `binary_url` or `kernel_url` is empty. This holds with `use_jailer = false` too. One address alone would run a `firecracker` and a `jailer` from two releases, so set both or neither. In single mode, to keep your machine image's jailer with your own `firecracker`, set `kernel_url` too, or set `auto_install_artifacts = false`;
 - `kernel_config_url` is set without `kernel_url` in those same cases: your config would describe the installer's kernel;
 - the block sets `version`, `kernel_ci_version` or `kernel_version`. Those are no longer read. Remove them.
 
 Two more things to know:
 
 - The kernel config must turn on `CONFIG_VMGENID=y`, or setup stops.
-- If your machine image already has the files, set `auto_install_artifacts = false`, and leave the addresses empty. In privilege mode split, the installer still puts its pinned `firecracker` and `jailer` in place; it keeps a kernel of your own.
+- If your machine image already has the files, set `auto_install_artifacts = false`, and leave the addresses empty. In privilege mode split, the installer still puts its pinned `firecracker` and `jailer` at its own paths, `/usr/local/bin/firecracker` and `/usr/local/bin/jailer`; it keeps a kernel of your own. So in split, keep `binary_path` and `jailer_path` both at those paths, to run the installer's pair, or move both, to run your image's pair. With only one moved, `terraform plan` stops: the node would run a `firecracker` and a `jailer` from two releases.
 
-So that a GitHub outage cannot stop a new node, add `download_mirror = "https://aerolvm-downloads.s3.us-east-1.amazonaws.com"` to the module block. Every file a node downloads then falls back to the [download mirror](/getting-started/installer-options/#where-downloads-come-from) when GitHub fails, the installer's pinned Firecracker files included. Set it before your first apply: changing it later replaces every node.
+So that a GitHub outage cannot stop a new node, add `download_mirror = "https://aerolvm-downloads.s3.us-east-1.amazonaws.com"` to the module block. Every file the node's setup script downloads then falls back to the [download mirror](/getting-started/installer-options/#where-downloads-come-from) when GitHub fails. So do the installer's pinned Firecracker files, on each Firecracker node that uses them: by default, and always in privilege mode split. Set it before your first apply: changing it later replaces every node.
 
 ### Step 6: Add a load balancer (for production)
 
@@ -324,43 +324,55 @@ Why on a node? The cluster makes a server token only when a server or mixed node
 
 From the Firecracker v1.18 release on, x86_64 Firecracker nodes run Firecracker v1.18.0 (see [Firecracker upgrades](/firecracker-upgrades/)). **You do not need Terraform for that:** [`aerolvm upgrade`](/cluster/upgrade/) installs it on every node in place.
 
-The module changes too. From that release on, it leaves the Firecracker files to the installer. So when you move `ref` to that release or a later one, the setup script of each node with `with_firecracker = true` changes once, and the next apply rebuilds each of those machines once. Nodes without Firecracker keep the same setup script, and are not touched. After that one time, a new Firecracker in the installer rebuilds no machine.
+The module changes too. From that release on, it leaves the Firecracker files to the installer. So when you move `ref` to that release or a later one, the setup script of each node with `with_firecracker = true` changes once, and the next apply rebuilds each of those machines once. After that one time, a new Firecracker in the installer rebuilds no machine.
+
+{/* Main's c92cee9963fd1e436ba18493ff46ab69312559bd (in no tag up to v0.7.7) adds a BuildKit block to Terraform/templates/bootstrap.sh.tftpl that renders on every one-line-join node; nodes use user_data_replace_on_change. */}
+**If your `ref` is v0.7.7 or older, moving it rebuilds every node,** the seed included, with or without Firecracker. The releases after v0.7.7 also change the image-build (BuildKit) part of every node's setup script, and a new setup script replaces the machine. This holds on the default join path (`one_line_join = true`). The old join path keeps its setup script, so there only the Firecracker nodes change.
 
 ### Step 1: Upgrade in place
 
 Run `aerolvm upgrade`: to v0.7.8 if any node runs an older release, then to the Firecracker v1.18 release. Every node then runs the new release, with its new Firecracker and guest kernel, on the machine it has. Keep your current `ref` for now.
 
-### Step 2: Check whether the seed runs Firecracker
+### Step 2: Check whether you can move `ref` now
 
 The seed runs Firecracker when its entry in `nodes` has `with_firecracker = true`, or leaves it out while `default_with_firecracker = true`.
 
-**If the seed runs Firecracker, stop here.** Keep your current `ref` until you rebuild the whole cluster anyway. After the move, every apply replaces the seed, and every other node with it, because each node is tied to the seed (`replace_triggered_by`). `-target` does not help: Terraform also plans what the target depends on, and every node depends on the seed. Adding a node is an apply too, so it would rebuild the cluster as well.
+**Stop here if your `ref` is v0.7.7 or older on the default join path, or if the seed runs Firecracker.** Keep your current `ref`, and move it only at a planned rebuild of the whole cluster. In both cases, the first apply after the move replaces the seed, and every other node with it, because each node is tied to the seed (`replace_triggered_by`). `-target` does not help: Terraform also plans what the target depends on, and every node depends on the seed. Adding a node is an apply too, so it would rebuild the cluster as well.
 
 Until that rebuild, keep these two rules:
 
 - **Do not add x86_64 Firecracker nodes on the old `ref`.** Such a node gets the newest AerolVM release, but then its old setup script puts in Firecracker v1.15.1 and kernel 5.10.245. It keeps them until the next release's upgrade replaces them. Its sandboxes save their memory in v1.15.1's format, which no v1.18.0 node can load, so its stopped sandboxes cannot move to another node until then. ARM nodes are not affected: they stay on v1.15.1.
-- **If you added one anyway, do not drain it before the next release.** A drain cannot move its stopped sandboxes.
+- **If you added one anyway, do not drain or replace it before the next release's upgrade.** A drain cannot move its stopped sandboxes. At the drain's deadline it stops them, and their state is lost. A sandbox with the recreate policy comes back fresh on another node.
 
-**If the seed does not run Firecracker,** go on with Step 3.
+**Otherwise** (the seed does not run Firecracker, and your `ref` is newer than v0.7.7 or you use the old join path), go on with Step 3.
 
 ### Step 3: Replace the Firecracker nodes one at a time
 
 1. **Never run a plain `terraform apply`** until every Firecracker node is done: it would replace all of them at once. The module never makes the new machine before it removes the old one.
 2. **Move `ref` in `source`** to the Firecracker v1.18 release, and run `terraform init`.
-3. **For each Firecracker node, one at a time,** here `wrk3`: empty it, delete it from the cluster, then replace its machine:
+3. **For each Firecracker node, one at a time,** here `wrk3`: empty it, delete it from the cluster, then replace its machine and its identity object:
 
    ```bash title="On your computer, in your folder"
    aerolvm drain wrk3 --evacuate --timeout 30m
    aerolvm delete node wrk3
-   terraform plan -target='module.aerolvm.aws_instance.joiner["wrk3"]'
-   terraform apply -target='module.aerolvm.aws_instance.joiner["wrk3"]'
+   terraform plan \
+     -target='module.aerolvm.aws_instance.joiner["wrk3"]' \
+     -target='module.aerolvm.aws_s3_object.joiner_identity["wrk3"]'
+   terraform apply \
+     -target='module.aerolvm.aws_instance.joiner["wrk3"]' \
+     -target='module.aerolvm.aws_s3_object.joiner_identity["wrk3"]'
    ```
 
    - Run the `drain` again until the node runs no sandboxes. `drain --evacuate` moves them to other nodes (see [Move sandboxes off the node](/cluster/nodes/#move-sandboxes-off-the-node)). If `delete node` says the node still owns sandboxes, run the drain again.
-   - Check that the plan replaces only that node.
+   - Check that the plan replaces only that node and its identity object. The identity object names the new machine's instance ID, and `-target` on the machine alone does not write it.
    - A server or mixed node needs a new server token in `node_join_tokens` before the apply, as in [Add a node later](#add-a-node-later).
    - Wait until `aerolvm get nodes` shows the node again before you start the next one.
-   - To add a node before you are done, apply with `-target` on the new node too.
+   - To add a node before you are done, add the same two `-target` flags for the new node.
+   - `-target` does not update what points at the node: its DNS records and load-balancer targets. If the node takes API or ingress traffic, some clients still reach its old address, and fail, until step 4.
+4. **Right after the last node, run a plain `terraform plan`.** Check that it changes only these, then run `terraform apply`:
+   - the DNS records (`cloudflare_record`), which use each node's public IP;
+   - the load-balancer targets (`aws_lb_target_group_attachment`), which use each machine's instance ID;
+   - with `deploy_obs = true`, the Prometheus machine (`aws_instance.obs`), whose setup script lists each node's private IP. It is replaced, with its volume attachment; the metrics volume itself is kept.
 
 If your `main.tf` names the module something other than `aerolvm`, use that name in `module.<name>.` instead. The [Terraform README](https://github.com/aerol-ai/microvm/blob/main/Terraform/README.md) has the same steps for a cluster made from a copy of the code.
 

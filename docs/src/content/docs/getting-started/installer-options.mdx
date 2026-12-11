@@ -67,7 +67,7 @@ curl -fsSL https://aerolvm.aerol.ai | sudo bash
 - **Older servers work too.** On a server set up before `node.json` existed, the first new run reads the settings back from those files once, then writes `node.json`.
 - **It starts the new version.** If the run installed a new release, or changed a setting, and the server is running, the installer restarts the server. It waits until the server answers, and only then starts Caddy.
 - **It swaps the programs safely.** When the installed server has `sandboxd upgrade node`, the installer hands the swap to it, the same way `aerolvm upgrade` does: a database backup, the old files kept, and the old files back if the new server does not start. With `--with-firecracker`, the Firecracker files go the same way, after the [pre-step](/firecracker-upgrades/#the-pre-step) that readies stopped Firecracker sandboxes for a new Firecracker.
-- **Install v0.7.8 before the Firecracker v1.18 release.** The installer does not check this; `aerolvm upgrade` does. See [Firecracker upgrades](/firecracker-upgrades/#step-1-run-v078-on-every-server-first).
+- **Install v0.7.8 before the Firecracker v1.18 release.** On a server that runs v0.7.0 or later, the installer hands off to the server's own upgrade, which stops with `… cannot upgrade straight to …; upgrade to v0.7.8 or later first`. On an older server, nothing checks this. See [Firecracker upgrades](/firecracker-upgrades/#step-1-run-v078-on-every-server-first).
 - **Sandboxes keep running.** Containers, Firecracker VMs, WebAssembly and V8 isolate sandboxes keep running while the server restarts. The new server picks them up again.
 - **Check the version** with `sudo sandboxd version`. It shows the release and never starts a second server.
 
@@ -257,8 +257,8 @@ To use your own guest kernel, put it in place before you install. The installer 
 |---|---|
 | None | Downloads the pinned kernel and its config. |
 | The pinned kernel | Keeps it, and downloads nothing. |
-| A kernel an earlier AerolVM release installed | Replaces it, and its config, with the pinned ones. It prints `Replacing the guest kernel at …: an earlier AerolVM release installed it`. |
-| Anything else, a link included | Keeps it as your own. It prints `Keeping the guest kernel already at …: AerolVM did not install it, so it is this node's own`. |
+| A kernel an earlier AerolVM release installed, with no config next to it or with a config an AerolVM release installed too | Replaces it, and its config, with the pinned ones. It prints `Replacing the guest kernel at …: an earlier AerolVM release installed it`. |
+| Anything else, a link included, or an earlier AerolVM kernel next to a config of your own | Keeps it as your own. It prints `Keeping the guest kernel already at …: AerolVM did not install it, so it is this node's own`. |
 
 The folder belongs to root, so each step needs `sudo`:
 
@@ -318,7 +318,7 @@ To use your own mirror, pass `--download-mirror <url>` or set `AEROL_DOWNLOAD_MI
 If you install the newest release and GitHub fails part way through, some files can come from GitHub's newest release and some from the mirror's. They may then be from different releases, and the checksum check stops the install. Run the installer again, or pass `--version <tag>` so every file comes from one release.
 </Aside>
 
-In the [cluster setup](/cluster/aws/#firecracker-files-and-the-download-mirror), the installer downloads the pinned Firecracker files too. It falls back to the module's `download_mirror` when that is set, and to its own default mirror otherwise.
+In the [cluster setup](/cluster/aws/#firecracker-files-and-the-download-mirror), the installer downloads the pinned Firecracker files on each Firecracker node that uses them: by default, and always in privilege mode split. There it falls back to the module's `download_mirror` when that is set, and to its own default mirror otherwise.
 
 ### More installer options
 
@@ -334,7 +334,7 @@ In the [cluster setup](/cluster/aws/#firecracker-files-and-the-download-mirror),
 | `--privilege-mode <single\|split>` | `split` runs the server as a normal user with no rights, and a small root helper does the work that needs root. Needs `--with-containerd-engine`. See [Run the server without root](#run-the-server-without-root). Default `single`. |
 | `--l4-proxy-protocol` | Domain mode only. Passes each caller's real address through Caddy to the server, so audit records and alerts show it instead of `127.0.0.1`. Off by default. |
 | `--lb-health-port <port>` | Domain mode only. For a server behind a load balancer: serves `/health` on this port over plain HTTP for the balancer's health check. It answers `200` only when the whole path a user takes works (Caddy, its port 443 and the AerolVM server), so the balancer stops sending users to this server while any part is down. Open the port to the load balancer only. Off by default. See [Put a load balancer in front](/cluster/aws/#step-6-add-a-load-balancer-for-production). |
-| `--firecracker-binary-path <path>`, `--firecracker-jailer-path <path>`, `--firecracker-kernel-path <path>` | With `--with-firecracker`: where to put `firecracker`, `jailer` and the guest kernel, instead of the default places. The kernel's config goes next to it, as `<path>.config`. Each must be a full path, and the three must differ. The installer writes them to the server's settings as `SB_FIRECRACKER_BINARY`, `SB_JAILER_BINARY` and `SB_FIRECRACKER_KERNEL`. |
+| `--firecracker-binary-path <path>`, `--firecracker-jailer-path <path>`, `--firecracker-kernel-path <path>` | With `--with-firecracker`: where to put `firecracker`, `jailer` and the guest kernel, instead of the default places. The kernel's config goes next to it, as `<path>.config`. The three must differ. Each must be a clean full path: it starts with `/`, has no `.` or `..` part, and uses only letters, digits and `/._+-`. With `--privilege-mode split`, a path under `/var/lib/sandboxd/`, `/run/` or `/etc/sandboxd/` is refused: `sandboxd`'s user owns those folders in split, and root installs these files. The installer saves them for later runs, and writes them to the server's settings as `SB_FIRECRACKER_BINARY`, `SB_JAILER_BINARY` and `SB_FIRECRACKER_KERNEL`. |
 | `--build-from-source` | Build `sandboxd` and `toolboxd` from the current checkout instead of downloading them. |
 
 ## Next steps
