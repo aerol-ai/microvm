@@ -41,7 +41,7 @@ func clusterModeOn(envFile string) (on, known bool) {
 	if envFile == "" {
 		return false, false
 	}
-	env, found, err := readNodeEnv(envFile)
+	env, found, err := readEnvFiles(NodeEnvFiles(envFile))
 	if err != nil || !slices.Contains(found, envFile) {
 		return false, false
 	}
