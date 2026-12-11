@@ -145,8 +145,10 @@ func WriteStoreOpenedMarker(dbPath, version string) error {
 // sandboxd, runs the VMs, so there the Firecracker switch and paths come
 // from the files the helper loads (rootHelperEnvFiles), and local.env is
 // not one of them. A value in getenv wins over every file: the operator's
-// shell, or sandboxd's own environment when it calls this. A rollout's
-// `sandboxd upgrade node` runs with a clean one (Launch). An env file that
+// shell, or sandboxd's own environment when it calls this. On a split node
+// that holds for every setting but the Firecracker switch and paths, which
+// come from the helper's files alone. A rollout's `sandboxd upgrade node`
+// runs with a clean environment (Launch). An env file that
 // does not exist is not an error: the defaults are install.sh's. lookCaddy
 // finds the caddy binary on PATH, as install.sh does.
 func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (string, error)) (Paths, error) {
@@ -157,11 +159,11 @@ func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (
 	if err != nil {
 		return Paths{}, err
 	}
-	// from reads key from getenv, else from env, else def. A later file's
+	// from reads key from proc, else from env, else def. A later file's
 	// "KEY=" leaves an empty value, which falls back to def, as in sandboxd.
-	from := func(env map[string]string) func(key, def string) string {
+	from := func(proc func(string) string, env map[string]string) func(key, def string) string {
 		return func(key, def string) string {
-			if v := strings.TrimSpace(getenv(key)); v != "" {
+			if v := strings.TrimSpace(proc(key)); v != "" {
 				return v
 			}
 			if v := strings.TrimSpace(env[key]); v != "" {
@@ -170,7 +172,7 @@ func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (
 			return def
 		}
 	}
-	get := from(env)
+	get := from(getenv, env)
 	dbPath := get("SB_DB_PATH", defaultDBPath)
 	toolboxd := get("SB_TOOLBOX_BINARY_PATH", defaultToolboxd)
 	// In privilege mode split the upgrade folder is root's own
@@ -207,7 +209,18 @@ func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (
 		if err != nil {
 			return Paths{}, err
 		}
-		fcGet = from(helperEnv)
+		// The helper's files only, never this process's environment: the
+		// helper runs with its unit's files and nothing else. Who calls this
+		// on a split node has some other environment. `sandboxd upgrade
+		// recover` runs as sandboxd.service's ExecStartPre and inherits
+		// sandboxd's, local.env included; the upgrade that wrote the record
+		// ran with a clean one (Launch) or sudo's. With getenv here the two
+		// would name other paths, checkRecordPaths would refuse the record,
+		// and recovery would leave the files half swapped. Nothing on a
+		// split node needs the override: its sandboxd takes no upgrade over
+		// the API (install.sh writes SB_REMOTE_UPGRADE=false) and skips boot
+		// recovery, and install.sh passes the upgrader no SB_* setting.
+		fcGet = from(func(string) string { return "" }, helperEnv)
 	}
 	offer := runtimeoffer.FromEnv(func(k string) string { return fcGet(k, "") })
 	if offer.Firecracker && offer.FirecrackerBackend == runtimeoffer.BackendKVM {
