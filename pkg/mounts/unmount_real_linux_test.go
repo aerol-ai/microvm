@@ -18,7 +18,7 @@ import (
 // never mounts anything on the host. Run it in a throwaway container:
 //
 //	docker run --rm --privileged -v "$PWD":/src -w /src \
-//	  -e AEROLVM_REAL_MOUNT_TESTS=1 golang:1.26.11 \
+//	  -e AEROLVM_REAL_MOUNT_TESTS=1 golang:1.26.12 \
 //	  go test -count=1 -run RealMount ./pkg/mounts/
 //
 // Both cases are mounts a sandboxd did not track: a helper's mount a
