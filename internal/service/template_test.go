@@ -571,7 +571,11 @@ type fakeTemplateSnapshotter struct {
 	nestedVirt string
 	// rootOverlay: the guest has a writable root, so the snapshot comes
 	// with an overlay image at OutOverlayPath and a three-part checksum.
+	// format is the snapshot format it comes back with, and checksum, when
+	// set, its checksum in place of the fixed one.
 	rootOverlay bool
+	format      string
+	checksum    string
 }
 
 func (f *fakeTemplateSnapshotter) SnapshotTemplate(_ context.Context, req TemplateSnapshotRequest) (*TemplateSnapshotResult, error) {
@@ -599,6 +603,9 @@ func (f *fakeTemplateSnapshotter) SnapshotTemplate(_ context.Context, req Templa
 		return nil, werr
 	}
 	checksum := "sha256:dead|sha256:beef"
+	if f.checksum != "" {
+		checksum = f.checksum
+	}
 	if f.rootOverlay {
 		digest, werr := writeOverlayImage(req.OutOverlayPath)
 		if werr != nil {
@@ -612,6 +619,7 @@ func (f *fakeTemplateSnapshotter) SnapshotTemplate(_ context.Context, req Templa
 		Checksum:        checksum,
 		NestedVirt:      f.nestedVirt,
 		RootOverlay:     f.rootOverlay,
+		SnapshotFormat:  f.format,
 	}, nil
 }
 

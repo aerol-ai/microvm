@@ -138,6 +138,9 @@ type Driver struct {
 	// wiring. See internal/runtime/firecracker/health.go for the
 	// interface contract.
 	healthNotifier TemplateHealthNotifier
+	// formatNotifier asks for a template's snapshot to be saved again when
+	// this node's binary cannot load its format (template_format.go).
+	formatNotifier TemplateFormatNotifier
 
 	// spawn is the seam Create uses to construct a VMMHandle for a
 	// sandbox. Default impl wraps newVMM (which is the production
@@ -153,6 +156,10 @@ type Driver struct {
 	// cache. Production uses verifySnapshotChecksum; tests replace it to
 	// count hash invocations without timing a large file read.
 	snapshotVerifier snapshotVerifierFunc
+	// snapIO runs a stop's, start's and template build's file copies and
+	// hashes in a helper in a cgroup of its own (snapshot_io.go); nil, the
+	// default (Config.SnapshotIOCgroup off), runs them in process.
+	snapIO *snapshotIO
 	// toolboxTCPProbe is the log-only TCP reachability probe. Create
 	// schedules it out of band; tests replace it to assert the request
 	// path no longer waits for the probe tail.
@@ -324,6 +331,15 @@ type Config struct {
 	// VMs' cgroup is made under, so they outlive sandboxd; "" for the root.
 	// A worker pod sets the runtime container's sandboxes group (C14).
 	VMMCgroupParent string
+	// SnapshotIOCgroup runs a stop's, start's and template build's file
+	// copies and hashes in a helper started in the cgroup
+	// aerolvm-snapshot-io, beside the VMs', instead of in sandboxd
+	// (snapshot_io.go). Off by default. SnapshotIOMemoryHighMB is that
+	// cgroup's memory.high; 0 sets none. Mirror
+	// SB_FIRECRACKER_SNAPSHOT_IO_CGROUP and
+	// SB_FIRECRACKER_SNAPSHOT_IO_MEMORY_HIGH_MB.
+	SnapshotIOCgroup       bool
+	SnapshotIOMemoryHighMB int
 	// OverlayEnabled is the daemon-wide opt-out for the per-sandbox
 	// writable overlay drive. Mirrors
 	// internal/config.Config.FirecrackerOverlayEnabled. When false,
@@ -436,6 +452,9 @@ func FromDaemonConfig(c config.Config) Config {
 		ConfidentialKMSKeyARN: c.ConfidentialKMSKeyARN,
 		IdentityIssuerURL:     c.IdentityIssuerURL,
 		ConfidentialEnvKeyARN: c.ConfidentialEnvKeyARN,
+
+		SnapshotIOCgroup:       c.FirecrackerSnapshotIOCgroup,
+		SnapshotIOMemoryHighMB: c.FirecrackerSnapshotIOMemoryHighMB,
 	}
 }
 
@@ -474,6 +493,10 @@ func New(cfg Config, logger *slog.Logger) *Driver {
 		return firecracker.New(socketPath)
 	}
 	d.snapshotVerifier = verifySnapshotChecksum
+	if cfg.SnapshotIOCgroup {
+		root := filepath.Join(snapshotIOCgroupRoot, filepath.FromSlash(cfg.VMMCgroupParent))
+		d.snapIO = &snapshotIO{cgroup: newSnapshotIOCgroup(logger, root, int64(cfg.SnapshotIOMemoryHighMB)<<20)}
+	}
 	d.toolboxTCPProbe = d.probeToolboxTCP
 	if d.nitro() {
 		d.budget = newNitroBudget(runtime.NumCPU(), logger)
@@ -608,6 +631,16 @@ type TemplateResolution struct {
 	ReadyAt         time.Time
 	SnapshotSavedAt time.Time
 	Unhealthy       bool
+	// SnapshotFormat is the Firecracker snapshot format the snapshot is in;
+	// unknown for one saved before the format was recorded. When this
+	// node's binary cannot load it, the create boots the template's disks
+	// instead (template_format.go).
+	SnapshotFormat firecracker.SnapshotFormat
+	// VCPU and MemoryMB are the size the template's snapshot VM had, which
+	// every clone resumes with. A create that boots the template's disks
+	// because of the format gets the same size. Zero: the request's.
+	VCPU     int
+	MemoryMB int
 }
 
 // methodNotImplemented produces the canonical "not yet implemented" error
@@ -821,7 +854,9 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 	var earlySnap *TemplateResolution
 	// templateBooted: a create with a command from a template that has a
 	// snapshot, which boots the template's disks instead of loading it.
-	var templateBooted bool
+	// formatBooted: booted because this node's binary cannot load the
+	// snapshot's format, not for a command.
+	var templateBooted, formatBooted bool
 	if req.TemplateID != "" && d.templates != nil {
 		var err error
 		earlySnap, err = d.templates.Resolve(ctx, req.TemplateID)
@@ -836,6 +871,14 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 		// command goes over vsock (Step 8e). The stale-template note is
 		// about the snapshot's CPU, which a boot does not use.
 		templateBooted = d.bootsForCommand(req) && earlySnap != nil && earlySnap.HasSnapshot
+		// A snapshot in a format this node's binary cannot load is booted
+		// the same way, with the size its VM had, and saved again once
+		// (template_format.go). It skips the warm pool too. A matching
+		// format costs one string compare here.
+		if !templateBooted && d.templateCannotLoad(earlySnap) {
+			templateBooted, formatBooted = true, true
+			d.noteTemplateFormatBoot(allocID, earlySnap, req.TemplateID)
+		}
 		if !templateBooted {
 			d.noteStaleTemplate(earlySnap)
 		}
@@ -847,7 +890,14 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 		}
 	}
 	warmStart := time.Now()
-	if state, hit, err := d.tryAcquireWarm(ctx, req, allocID, toolboxToken, earlySnap, nil, ""); err != nil {
+	if formatBooted {
+		// The pool's VMs loaded the snapshot this binary cannot load (the
+		// daemon's lister does not warm such a template either). Decided
+		// in Step 1, so the claim below does no extra work.
+		if d.warmPool != nil {
+			d.skipWarm("snapshot_format", allocID, req.TemplateID)
+		}
+	} else if state, hit, err := d.tryAcquireWarm(ctx, req, allocID, toolboxToken, earlySnap, nil, ""); err != nil {
 		return nil, err
 	} else if hit {
 		// UC-98's warm-hit marker: fc_warm carries both the acquire
@@ -1058,7 +1108,14 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 				// a failed create never leaves the copy writing there.
 				defer func() { _ = overlayImage.wait() }()
 			}
-			if templateBooted {
+			if formatBooted {
+				// The same disks, booted because this binary cannot load
+				// the snapshot (template_format.go), with the size the
+				// template's snapshot VM had: what a load would have given
+				// the sandbox, not the request's size.
+				boot = templateBoot{sharedRoot: true, rootOverlay: src.SnapshotOverlayPath != "",
+					vcpu: src.VCPU, memoryMiB: src.MemoryMB}
+			} else if templateBooted {
 				// A create with a command boots these same disks instead
 				// of loading the snapshot (guest_command.go): the shared
 				// read-only rootfs, and the overlay image's copy as the
@@ -1474,10 +1531,10 @@ func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.
 // (guest_command.go): the zero templateBoot is configureVMM's plain cold
 // boot, byte for byte.
 func (d *Driver) configureBoot(ctx context.Context, client VMMClient, req models.CreateSandboxRequest, rootfsPath string, slot *TapSlot, overlayPath string, boot templateBoot) error {
-	vcpu := vcpuFromRequest(req.CPU)
+	vcpu, memoryMiB := boot.size(req)
 	if err := client.PutMachineConfig(ctx, firecracker.MachineConfig{
 		VcpuCount:  vcpu,
-		MemSizeMib: req.MemoryMB,
+		MemSizeMib: memoryMiB,
 		// TrackDirtyPages must be on for any VMM we may later
 		// snapshot; flipping it post-boot requires a snapshot+restore
 		// cycle. Phase 4 will use this; Phase 1 sandboxes don't

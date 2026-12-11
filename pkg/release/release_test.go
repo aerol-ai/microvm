@@ -28,6 +28,7 @@ func TestMarshalParseRoundTrip(t *testing.T) {
 	}{
 		{name: "full", edit: func(*Metadata) {}},
 		{name: "no one-way migrations", edit: func(m *Metadata) { m.OneWayMigrations = []int{} }},
+		{name: "ships the Firecracker files", edit: func(m *Metadata) { m.FirecrackerFiles = true }},
 		{name: "prerelease upgrading from itself", edit: func(m *Metadata) {
 			m.Version, m.UpgradeFromMin, m.HostSetupNeedsNetwork = "v0.7.0-rc.1", "v0.7.0-rc.1", false
 		}},
@@ -191,5 +192,30 @@ func TestUpgradeAllowedFrom(t *testing.T) {
 	bad.UpgradeFromMin = "nope"
 	if err := bad.UpgradeAllowedFrom("v0.6.11"); err == nil || !strings.Contains(err.Error(), "upgrade_from_min") {
 		t.Fatalf("UpgradeAllowedFrom with a malformed floor = %v", err)
+	}
+}
+
+// firecracker_files is left out while false, so a release without the
+// files publishes byte for byte the release.json it did, and a file
+// without the field (every older release's) reads as false.
+func TestFirecrackerFilesField(t *testing.T) {
+	m := validMetadata()
+	data, err := Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "firecracker_files") {
+		t.Fatalf("false is written:\n%s", data)
+	}
+	got, err := Parse(data)
+	if err != nil || got.FirecrackerFiles {
+		t.Fatalf("an older release.json = %+v, %v", got, err)
+	}
+	m.FirecrackerFiles = true
+	if data, err = Marshal(m); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"firecracker_files": true`) {
+		t.Fatalf("wire name:\n%s", data)
 	}
 }

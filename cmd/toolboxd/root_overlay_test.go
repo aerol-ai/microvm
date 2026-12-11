@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/aerol-ai/microvm/internal/toolboxwire"
 )
 
 // TestMain starts every test from a read-only guest root. Tests run on
@@ -277,16 +279,44 @@ func (pingOnlyHandler) OnPostResume(context.Context, json.RawMessage) error  { r
 
 // TestVsock_FreezeRefusesAnOverlayRoot: an overlayfs cannot be frozen, and
 // a snapshot of the root disk would hold none of the sandbox's changes. The
-// refusal says so, nothing is flushed or frozen, and no safety thaw is set.
+// refusal says so, nothing is frozen, and no safety thaw is set. The agent
+// syncs before it refuses, so a VM booted fresh from its kept disks finds
+// its last writes there, and the answer says it synced, so the host does
+// not sync again. A failed sync is not claimed: the answer is the plain
+// refusal, and the host runs sync itself.
 func TestVsock_FreezeRefusesAnOverlayRoot(t *testing.T) {
-	h, q, timers := freezeHandler()
-	withOverlayRoot(t, true, nil)
-	resp := opRoundTrip(t, h, VsockMessage{Op: OpFreezeFS, Data: freezeData(60_000)})
-	if resp.Ok || resp.Error != errRootOverlayFreeze.Error() {
-		t.Fatalf("freeze_fs on the overlay root = %+v, want %q", resp, errRootOverlayFreeze)
-	}
-	if q.syncCalls != 0 || len(q.recorded()) != 0 || len(timers.timers) != 0 || h.freeze.frozen {
-		t.Fatalf("refused freeze still did work: syncs %d, calls %v, timers %d, frozen %v",
-			q.syncCalls, q.recorded(), len(timers.timers), h.freeze.frozen)
+	for _, tc := range []struct {
+		name       string
+		syncErr    error
+		want       error
+		wantSynced bool
+	}{
+		{"synced, and says so", nil, errRootOverlaySynced, true},
+		{"the sync fails", errors.New("EIO"), errRootOverlayFreeze, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, q, timers := freezeHandler()
+			q.syncErr = tc.syncErr
+			withOverlayRoot(t, true, nil)
+			resp := opRoundTrip(t, h, VsockMessage{Op: OpFreezeFS, Data: freezeData(60_000)})
+			if resp.Ok || resp.Error != tc.want.Error() {
+				t.Fatalf("freeze_fs on the overlay root = %+v, want %q", resp, tc.want)
+			}
+			// The host reads the answer by the shared phrases: the
+			// refusal in both, the sync only when it ran.
+			if !strings.Contains(resp.Error, toolboxwire.RootOverlayRefusal) {
+				t.Fatalf("answer %q lost the refusal the host reads", resp.Error)
+			}
+			if got := strings.Contains(resp.Error, toolboxwire.RootOverlaySynced); got != tc.wantSynced {
+				t.Fatalf("answer %q says synced = %v, want %v", resp.Error, got, tc.wantSynced)
+			}
+			if q.syncCalls != 1 {
+				t.Fatalf("syncs before the refusal = %d, want 1", q.syncCalls)
+			}
+			if len(q.recorded()) != 0 || len(timers.timers) != 0 || h.freeze.frozen {
+				t.Fatalf("refused freeze still froze: calls %v, timers %d, frozen %v",
+					q.recorded(), len(timers.timers), h.freeze.frozen)
+			}
+		})
 	}
 }

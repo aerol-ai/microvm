@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -180,6 +181,13 @@ func runWithAutoCancel(t *testing.T, delay time.Duration, makeProvider ProviderF
 // last error is the test's failure.
 func runUntilServing(t *testing.T, delay time.Duration, makeProvider ProviderFactory, ready func() error) (served bool, err error) {
 	t.Helper()
+	return runUntilServingLogged(t, delay, testLogger(), makeProvider, ready)
+}
+
+// runUntilServingLogged is runUntilServing with the logger Run writes to,
+// for a test that reads Run's log afterwards (runCapturingLogs).
+func runUntilServingLogged(t *testing.T, delay time.Duration, logger *slog.Logger, makeProvider ProviderFactory, ready func() error) (served bool, err error) {
+	t.Helper()
 	if delay < 500*time.Millisecond {
 		delay = 500 * time.Millisecond
 	}
@@ -221,7 +229,7 @@ func runUntilServing(t *testing.T, delay time.Duration, makeProvider ProviderFac
 		cancel()
 	}()
 
-	err = Run(ctx, testLogger(), makeProvider)
+	err = Run(ctx, logger, makeProvider)
 	close(returned)
 	if why := notReady.Load(); why != nil {
 		t.Fatalf("Run was not ready within %s: %s (Run = %v)", bootFailureSafetyNet, *why, err)

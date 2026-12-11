@@ -340,11 +340,15 @@ func TestVMM_CleanupRejectsEscape(t *testing.T) {
 
 // A VM's output goes to a file in its run dir, whose head is the "stderr
 // tail" (the first error a failed boot printed), noting how much follows.
+// Once the VM has exited the file is closed and its head kept.
 func TestVMMOutput(t *testing.T) {
 	dir := t.TempDir()
-	out, err := openVMMOutput(dir)
+	out, err := createVMMOutput(dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if info, err := os.Lstat(filepath.Join(dir, vmmOutputName)); err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		t.Fatalf("output file: %v, %v", info, err)
 	}
 	if _, err := out.file.WriteString("boot error\n"); err != nil {
 		t.Fatal(err)
@@ -355,35 +359,43 @@ func TestVMMOutput(t *testing.T) {
 	if _, err := out.file.WriteString(strings.Repeat("x", stderrTailCap)); err != nil {
 		t.Fatal(err)
 	}
-	_ = out.file.Close()
-	if got := out.String(); !strings.HasPrefix(got, "boot error\n") || !strings.HasSuffix(got, "[... 11 more bytes ...]") {
-		t.Fatalf("String = ...%q", got[len(got)-40:])
+	want := out.String()
+	if !strings.HasPrefix(want, "boot error\n") || !strings.HasSuffix(want, "[... 11 more bytes ...]") {
+		t.Fatalf("String = ...%q", want[len(want)-40:])
 	}
-	if (*vmmOutput)(nil).String() != "" || (&vmmOutput{}).String() != "" || readOutputHead(filepath.Join(dir, "missing")) != "" {
+	out.close()
+	out.close()
+	if out.file != nil || out.String() != want {
+		t.Fatalf("after close: file %v, String = ...%q", out.file, out.String())
+	}
+	out.cut(0) // a closed file is not cut
+	if (*vmmOutput)(nil).String() != "" || (&vmmOutput{}).String() != "" {
 		t.Fatal("no output file must read as empty")
 	}
-	if _, err := openVMMOutput(filepath.Join(dir, "missing", "dir")); err == nil {
-		t.Fatal("an output file in a missing dir was opened")
+	(*vmmOutput)(nil).close()
+	if _, err := createVMMOutput(filepath.Join(dir, "missing", "dir")); err == nil {
+		t.Fatal("an output file in a missing dir was made")
 	}
 }
 
 // The output file is cut back to its head once it outgrows its cap, and
-// appends land at the new end.
+// appends land at the new end; when the VM exits the file is closed.
 func TestBoundVMMOutput(t *testing.T) {
-	out, err := openVMMOutput(t.TempDir())
+	dir := t.TempDir()
+	out, err := createVMMOutput(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer out.file.Close()
+	path := filepath.Join(dir, vmmOutputName)
 	done := make(chan struct{})
 	finished := make(chan struct{})
-	go func() { boundOutput(out.path, done, int64(stderrTailCap+10), 5*time.Millisecond); close(finished) }()
+	go func() { out.bound(done, int64(stderrTailCap+10), 5*time.Millisecond); close(finished) }()
 	if _, err := out.file.WriteString(strings.Repeat("y", stderrTailCap+100)); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		info, err := os.Stat(out.path)
+		info, err := os.Stat(path)
 		if err == nil && info.Size() == int64(stderrTailCap) {
 			break
 		}
@@ -395,11 +407,14 @@ func TestBoundVMMOutput(t *testing.T) {
 	if _, err := out.file.WriteString("after"); err != nil {
 		t.Fatal(err)
 	}
-	if info, _ := os.Stat(out.path); info.Size() != int64(stderrTailCap)+5 {
+	if info, _ := os.Stat(path); info.Size() != int64(stderrTailCap)+5 {
 		t.Fatalf("an append after the cut landed at %d", info.Size())
 	}
 	close(done)
 	<-finished
+	if out.file != nil {
+		t.Fatal("the output file is still open after the VM exited")
+	}
 }
 
 // A jailed VM's chroot is <base>/firecracker/<id>/root; Cleanup removes the

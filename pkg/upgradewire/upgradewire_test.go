@@ -59,3 +59,110 @@ func TestWireNames(t *testing.T) {
 		t.Fatalf("NodeUpgradeResponse JSON\n got %s\nwant %s", b, want)
 	}
 }
+
+func TestFirecrackerFileNames(t *testing.T) {
+	cases := []struct {
+		name, arch string
+		ok         bool
+	}{
+		{"firecracker_linux_amd64", "amd64", true},
+		{"jailer_linux_arm64", "arm64", true},
+		{"firecracker-kernel_linux_amd64", "amd64", true},
+		{"firecracker-kernel_linux_amd64.config", "amd64", true},
+		{"firecracker_linux_amd64.config", "", false}, // only the kernel has a config
+		{"jailer_linux_amd64.config", "", false},
+		{"firecracker", "", false}, // a CPU type is part of the name
+		{"firecracker_darwin_arm64", "", false},
+		{"v0.7.8_firecracker_linux_amd64", "", false}, // the tagged copy is not the asset
+		{"sandboxd_linux_amd64", "", false},
+	}
+	for _, c := range cases {
+		arch, ok := FirecrackerFileArch(c.name)
+		if arch != c.arch || ok != c.ok {
+			t.Errorf("FirecrackerFileArch(%q) = %q, %v; want %q, %v", c.name, arch, ok, c.arch, c.ok)
+		}
+	}
+	for name, want := range map[string]string{
+		"firecracker_linux_amd64":               "jailer_linux_amd64",
+		"jailer_linux_amd64":                    "firecracker_linux_amd64",
+		"firecracker-kernel_linux_arm64":        "firecracker-kernel_linux_arm64.config",
+		"firecracker-kernel_linux_arm64.config": "firecracker-kernel_linux_arm64",
+		"caddy_linux_amd64":                     "",
+	} {
+		if got := firecrackerPartner(name); got != want {
+			t.Errorf("firecrackerPartner(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestCheckFirecrackerFiles(t *testing.T) {
+	h := strings.Repeat("a", 64)
+	full := func() map[string]string {
+		return map[string]string{
+			"firecracker_linux_amd64": h, "jailer_linux_amd64": h,
+			"firecracker-kernel_linux_amd64": h, "firecracker-kernel_linux_amd64.config": h,
+		}
+	}
+	cases := []struct {
+		name string
+		edit func(m map[string]string)
+		want string
+	}{
+		{"all four", func(map[string]string) {}, ""},
+		{"none", func(m map[string]string) { clear(m) }, ""},
+		{"one pair only", func(m map[string]string) {
+			delete(m, "firecracker-kernel_linux_amd64")
+			delete(m, "firecracker-kernel_linux_amd64.config")
+		}, ""},
+		{"firecracker without jailer", func(m map[string]string) { delete(m, "jailer_linux_amd64") }, "names firecracker_linux_amd64 but not jailer_linux_amd64"},
+		{"kernel without config", func(m map[string]string) { delete(m, "firecracker-kernel_linux_amd64.config") }, "but not firecracker-kernel_linux_amd64.config"},
+		{"pair split across CPU types", func(m map[string]string) {
+			delete(m, "jailer_linux_amd64")
+			m["jailer_linux_arm64"] = h
+		}, "the two go together"},
+		{"another file", func(m map[string]string) { m["sandboxd_linux_amd64"] = h }, `"sandboxd_linux_amd64" is not a Firecracker file`},
+		{"bad hash", func(m map[string]string) { m["jailer_linux_amd64"] = "XYZ" }, "is not 64 lower-case hex digits"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := full()
+			c.edit(m)
+			err := CheckFirecrackerFiles(m)
+			if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+				t.Fatalf("CheckFirecrackerFiles = %v, want %q", err, c.want)
+			}
+		})
+	}
+}
+
+// An older leader or node decodes the request into a type without the new
+// field. It must still decode, and see only today's files.
+func TestFirecrackerFilesAreIgnoredByAnOlderDecoder(t *testing.T) {
+	h := strings.Repeat("a", 64)
+	b, err := json.Marshal(ApplyRequest{Version: "v1", Source: SourceRelease, Files: map[string]string{"sandboxd_linux_amd64": h},
+		FirecrackerFiles: map[string]string{"firecracker_linux_amd64": h, "jailer_linux_amd64": h}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"firecracker_files":{"firecracker_linux_amd64"`) {
+		t.Fatalf("wire name: %s", b)
+	}
+	var old struct {
+		Version string            `json:"version"`
+		Files   map[string]string `json:"files"`
+		Source  string            `json:"source"`
+	}
+	if err := json.Unmarshal(b, &old); err != nil {
+		t.Fatal(err)
+	}
+	if len(old.Files) != 1 || old.Files["sandboxd_linux_amd64"] != h {
+		t.Fatalf("an older leader sees %v", old.Files)
+	}
+	b, err = json.Marshal(NodeUpgradeRequest{Version: "v1", Files: map[string]string{"sandboxd_linux_amd64": h}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "firecracker_files") {
+		t.Fatalf("an empty field is sent: %s", b)
+	}
+}

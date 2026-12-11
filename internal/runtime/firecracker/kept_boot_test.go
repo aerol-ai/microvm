@@ -169,7 +169,7 @@ func keptFolder(t *testing.T, d *Driver, id string) map[string]string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out[e.Name()] = fmt.Sprintf("%v %d %d %s", fi.Mode(), fi.Size(), fi.ModTime().UnixNano(), fileSum(t, p))
+		out[e.Name()] = fmt.Sprintf("%v %d %d %s", fi.Mode(), fi.Size(), fi.ModTime().UnixNano(), keptFileSum(t, p))
 	}
 	for _, side := range []string{".old", ".tmp"} {
 		if _, err := os.Lstat(dir + side); err == nil {
@@ -186,7 +186,7 @@ func assertKeptFolder(t *testing.T, d *Driver, id string, before map[string]stri
 	}
 }
 
-// fileSum is byte-for-byte: a sparse file and a copy of it with every zero
+// keptFileSum is byte-for-byte: a sparse file and a copy of it with every zero
 // written get one sum, and any changed byte (in a data block, in a hole,
 // or one more byte of length) gets another. The tests above trust it to
 // see a fresh boot that wrote the stopped folder.
@@ -218,10 +218,10 @@ func TestFileSumIsByteForByte(t *testing.T) {
 			}
 		}
 	}
-	sparse := fileSum(t, write("sparse", nil))
+	sparse := keptFileSum(t, write("sparse", nil))
 	// Every zero written over the whole file, then "data" again.
 	allWritten := func(f *os.File) { at(0, make([]byte, size))(f); at(3<<20+10, []byte("data"))(f) }
-	if dense := fileSum(t, write("dense", allWritten)); dense != sparse {
+	if dense := keptFileSum(t, write("dense", allWritten)); dense != sparse {
 		t.Fatalf("a dense copy's sum %s, want the sparse file's %s", dense, sparse)
 	}
 	for name, edit := range map[string]func(*os.File){
@@ -230,13 +230,13 @@ func TestFileSumIsByteForByte(t *testing.T) {
 		"the last byte set":                at(size-1, []byte{1}),
 		"one byte longer":                  func(f *os.File) { _ = f.Truncate(size + 1) },
 	} {
-		if got := fileSum(t, write(strings.ReplaceAll(name, " ", "-"), edit)); got == sparse {
+		if got := keptFileSum(t, write(strings.ReplaceAll(name, " ", "-"), edit)); got == sparse {
 			t.Errorf("%s: sum unchanged", name)
 		}
 	}
 }
 
-// fileSum is a SHA-256 of a file's bytes that reads only what may hold
+// keptFileSum is a SHA-256 of a file's bytes that reads only what may hold
 // data. The kept overlay is a sparse file of a GiB or more; reading it
 // whole (os.ReadFile) held that much memory on each call and took this
 // package's -race test from about 0.5 GiB to over 5 GiB at its peak. So it
@@ -247,7 +247,7 @@ func TestFileSumIsByteForByte(t *testing.T) {
 // byte-for-byte equality, since everything else reads as zeros. A hole
 // and a block of written zeros hash the same, so a sparse copy of a file
 // has the file's sum.
-func fileSum(t *testing.T, p string) string {
+func keptFileSum(t *testing.T, p string) string {
 	t.Helper()
 	f, err := os.Open(p)
 	if err != nil {
@@ -359,14 +359,14 @@ func TestFreshBootFromKeptDisks(t *testing.T) {
 					t.Fatalf("root drive read-only %v, want %v", root.IsReadOnly, shape.layout.RootReadOnly)
 				}
 				// The VM boots copies of the kept disks, never the files.
-				if root.PathOnHost == keptRootfs || fileSum(t, root.PathOnHost) != fileSum(t, keptRootfs) {
+				if root.PathOnHost == keptRootfs || keptFileSum(t, root.PathOnHost) != keptFileSum(t, keptRootfs) {
 					t.Fatalf("root drive %s is not a copy of the kept rootfs", root.PathOnHost)
 				}
 				overlay, hasOverlay := f.client.drives[overlayDriveID]
 				if hasOverlay != shape.overlay {
 					t.Fatalf("overlay drive %v, want %v", hasOverlay, shape.overlay)
 				}
-				if hasOverlay && (overlay.PathOnHost == keptOverlay || fileSum(t, overlay.PathOnHost) != fileSum(t, keptOverlay)) {
+				if hasOverlay && (overlay.PathOnHost == keptOverlay || keptFileSum(t, overlay.PathOnHost) != keptFileSum(t, keptOverlay)) {
 					t.Fatalf("overlay drive %s is not a copy of the kept overlay", overlay.PathOnHost)
 				}
 				ops := vsock.opList()

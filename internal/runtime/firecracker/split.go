@@ -102,6 +102,13 @@ func (d *Driver) SetSplit(h SplitHelper) {
 	d.split = h
 	d.spawn = d.splitSpawn
 	d.tapHost = splitTapHost{h: h}
+	if d.snapIO != nil {
+		// sandboxd may not make cgroups in split mode; the root helper
+		// would have to start the snapshot I/O helper (TODOS: "Snapshot
+		// file work in its own cgroup in privilege mode split").
+		d.logger.Warn("firecracker: SB_FIRECRACKER_SNAPSHOT_IO_CGROUP does nothing in privilege mode split; snapshot files are copied and hashed in sandboxd's own cgroup")
+		d.snapIO = nil
+	}
 }
 
 // splitSpawn is the spawner in split mode: the helper makes the jail

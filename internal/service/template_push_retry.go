@@ -21,7 +21,7 @@ import (
 type TemplateArtifactPushStore interface {
 	ListTemplatesPendingPush(ctx context.Context) ([]*models.Template, error)
 	ClaimTemplatePush(ctx context.Context, id string) (*models.Template, time.Time, bool, error)
-	CompleteTemplatePush(ctx context.Context, id string, claimedAt time.Time, registryRef, digest string) (bool, error)
+	CompleteTemplatePush(ctx context.Context, id string, claimedAt time.Time, pushedChecksum, registryRef, digest string) (bool, error)
 	ReleaseTemplatePush(ctx context.Context, id string, claimedAt time.Time, state, errMsg string) (bool, error)
 	ScheduleSnapshotRegistryRetirement(ctx context.Context, r store.SnapshotRegistryRetirement) error
 }
@@ -60,8 +60,8 @@ func (t *templatePushStoreSeam) ClaimTemplatePush(ctx context.Context, id string
 	return tpl, claimedAt, ok, err
 }
 
-func (t *templatePushStoreSeam) CompleteTemplatePush(ctx context.Context, id string, claimedAt time.Time, registryRef, digest string) (bool, error) {
-	applied, err := t.inner.CompleteTemplatePush(ctx, id, claimedAt, registryRef, digest)
+func (t *templatePushStoreSeam) CompleteTemplatePush(ctx context.Context, id string, claimedAt time.Time, pushedChecksum, registryRef, digest string) (bool, error) {
+	applied, err := t.inner.CompleteTemplatePush(ctx, id, claimedAt, pushedChecksum, registryRef, digest)
 	if applied {
 		t.svc.MarkArtifactCatalogDirty(cluster.ArtifactKindTemplate)
 	}
@@ -289,8 +289,10 @@ func (r *TemplateArtifactPushReconciler) pushOne(ctx context.Context, listed *mo
 	// Registry ref, digest and 'active' land in one fenced statement, so
 	// the pull side never sees a ref without its state or the reverse.
 	// Digest may be empty for older daemons; we store "" rather than
-	// fabricating.
-	applied, err := r.store.CompleteTemplatePush(ctx, id, claimedAt, result.RegistryRef, result.Digest)
+	// fabricating. The state is 'pending' instead when the snapshot was
+	// saved again while this push ran (the row's checksum is no longer the
+	// one pushed), so the next sweep pushes the new copy.
+	applied, err := r.store.CompleteTemplatePush(ctx, id, claimedAt, tpl.SnapshotChecksum, result.RegistryRef, result.Digest)
 	if err != nil {
 		r.release(ctx, id, claimedAt, err.Error())
 		r.logger.Warn("template push: succeeded but metadata update failed", "template", id, "error", err)

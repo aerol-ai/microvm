@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	cntr "github.com/aerol-ai/microvm/internal/runtime/containerd"
+	"github.com/aerol-ai/microvm/internal/runtime/firecracker"
 	"github.com/aerol-ai/microvm/pkg/daemon"
 	"github.com/aerol-ai/microvm/pkg/isolate"
 )
@@ -291,6 +292,32 @@ func TestMainContextUnpackDispatch(t *testing.T) {
 		main()
 		if strings.Join(got, " ") != "--max-entries 1" || code != tc.wantCode {
 			t.Fatalf("err=%v: args=%q exit=%d want %d", tc.err, got, code, tc.wantCode)
+		}
+	}
+}
+
+// The Firecracker snapshot I/O helper reads its jobs from stdin, writes its
+// reply to stdout, and exits 1 when it cannot, with the cause on stderr.
+func TestMainSnapshotIODispatch(t *testing.T) {
+	origArgs := os.Args
+	t.Cleanup(func() { os.Args = origArgs })
+	os.Args = []string{"sandboxd", firecracker.SnapshotIOFlag}
+	orig := runSnapshotIOHelper
+	t.Cleanup(func() { runSnapshotIOHelper = orig })
+	origExit := osExit
+	t.Cleanup(func() { osExit = origExit })
+	for _, tc := range []struct {
+		err      error
+		wantCode int
+	}{{nil, -1}, {errors.New("helper boom"), 1}} {
+		var in io.Reader
+		var out io.Writer
+		runSnapshotIOHelper = func(r io.Reader, w io.Writer) error { in, out = r, w; return tc.err }
+		code := -1
+		osExit = func(c int) { code = c }
+		main()
+		if in != os.Stdin || out != os.Stdout || code != tc.wantCode {
+			t.Fatalf("err=%v: stdin=%v stdout=%v exit=%d want %d", tc.err, in == os.Stdin, out == os.Stdout, code, tc.wantCode)
 		}
 	}
 }

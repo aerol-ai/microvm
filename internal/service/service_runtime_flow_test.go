@@ -55,6 +55,9 @@ type recordingRuntime struct {
 
 	stopErr  error
 	stopRefs []string
+	// stopAgents is the guest agent each Stop's context carried
+	// (runtime.GuestAgentFrom; the zero value when none).
+	stopAgents []runtime.GuestAgent
 
 	destroyErr    error
 	destroyIDs    []string
@@ -126,10 +129,11 @@ func (r *recordingRuntime) Start(_ context.Context, containerRef string) (*model
 	return &models.SandboxRuntimeState{ContainerID: containerRef, ContainerIP: "10.0.0.3", Status: models.SandboxStatusStarted}, nil
 }
 
-func (r *recordingRuntime) Stop(_ context.Context, containerRef string) error {
+func (r *recordingRuntime) Stop(ctx context.Context, containerRef string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.stopRefs = append(r.stopRefs, containerRef)
+	r.stopAgents = append(r.stopAgents, runtime.GuestAgentFrom(ctx))
 	return r.stopErr
 }
 

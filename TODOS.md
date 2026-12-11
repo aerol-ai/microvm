@@ -12,6 +12,119 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## Snapshot file work in its own cgroup in privilege mode split
+
+- **What:** with `SB_FIRECRACKER_SNAPSHOT_IO_CGROUP` on, a KVM stop, start
+  and template build copy and hash their files in a helper started straight
+  into the cgroup `aerolvm-snapshot-io` beside the VMs'
+  (`internal/runtime/firecracker/snapshot_io.go`, `snapshotIO.do`), so the
+  page cache and the hashing CPU are not charged to sandboxd's cgroup. In
+  privilege mode split the setting does nothing: `Driver.SetSplit` drops
+  it with a warning, and sandboxd does the work in its own cgroup, as
+  before. sandboxd has no right to make or enter cgroups there; the root
+  helper does that for everything it starts (`internal/rootd`
+  `startInGroup`).
+- **What is needed:** a root helper operation that makes
+  `aerolvm-snapshot-io` under the sandboxes' parent, sets its
+  `memory.high`, and starts the snapshot I/O helper in it as the agent's
+  uid with no capabilities, no new privileges and an empty environment.
+  The helper then reads and writes only what the agent may (in split the
+  chroot files are the jailer user's: today `splitCopyOut` opens them for
+  sandboxd first, and the helper would need the same). sandboxd sends the
+  ops and reads the reply as it does now; only the start goes through the
+  root helper. `rootpolicy` needs a rule for the cgroup path and the
+  binary.
+- **Why it is deferred:** it is a new operation run as root that takes file
+  paths from the agent, so it needs its own security review (pr-review.md
+  §5 sets that bar for the mounts the root helper runs). And no deployment
+  needs it yet: the chart refuses `worker.firecracker.enabled` in split
+  mode whole, so split Firecracker runs only on hand-built nodes.
+- **Where to start:** `internal/rootd/hosts_linux.go` (`startInGroup`), the
+  split Firecracker file operations in `internal/rootd` (`e2e_fcfiles_linux_test.go`
+  shows them end to end), and `snapshotIO.do`'s start seam
+  (`snapshotIOStart`).
+- **Found:** PR 2 of the sandboxd memory cgroup work (snapshot I/O in its
+  own cgroup), kept out of scope there.
+
+---
+
+## Snapshot I/O helper start cost
+
+- **What:** with `SB_FIRECRACKER_SNAPSHOT_IO_CGROUP` on, each KVM pause,
+  resume and template build starts one helper: sandboxd itself with
+  `--firecracker-snapshot-io`, started into `aerolvm-snapshot-io`
+  (`internal/runtime/firecracker/snapshot_io.go`, `fileBatch`). The
+  operation waits for that start. Measured with the real sandboxd binary
+  started into the real cgroup, from a parent held to 0.5 CPU as the
+  chart's agent container: median 53 ms, 33 to 106 ms over 40 starts.
+  31 ms of it is Go's package init over 441 packages
+  (`GODEBUG=inittrace=1`; `internal/service` alone is 6.5 ms). One start
+  per operation is what the setting costs today, and why it is off by
+  default.
+- **Options:**
+  - *A helper started ahead and waiting.* sandboxd keeps one helper per
+    node blocked on its stdin in the cgroup, hands it the next operation's
+    ops, and starts the next one behind it. An idle helper holds 12 MiB of
+    resident memory, 0.9 MiB of it its own (the rest is the binary's pages,
+    shared with sandboxd). The operation then pays no start. Needs: a
+    helper that dies while it waits (start another and retry once), and
+    no helper left behind when sandboxd exits: today's Pdeathsig follows
+    the thread that started the helper, which `do` holds until the helper
+    ends, and a waiting helper outlives that.
+  - *A small separate helper binary.* Only the file ops, so almost no
+    package init and a smaller exec. Needs a second binary in the image,
+    the chart and the release, and a check that it matches sandboxd's
+    version (the ops travel as JSON between the two).
+- **Why it is deferred:** the setting is opt-in, and one start per
+  operation already took a resume from three starts to one. The paid run
+  that decides the default should show whether about 50 ms on a pause and
+  a resume matters before either option is built.
+- **Where to start:** `snapshotIO.do` and `snapshotIOCommand` in
+  `snapshot_io.go`; `cmd/sandboxd/main.go` dispatches the flag.
+- **Found:** PR 2 of the sandboxd memory cgroup work, after the first
+  version started a helper per file.
+
+---
+
+## A template build's overlay disk is copied and hashed in sandboxd
+
+- **What:** with `SB_FIRECRACKER_SNAPSHOT_IO_CGROUP` on, a template build
+  copies and hashes its memory and state in the snapshot I/O helper
+  (`createSnapshotArtifactsIn` in
+  `internal/runtime/firecracker/snapshot.go`), but a template with a
+  writable root still copies its overlay disk (`saveTemplateOverlay`) and
+  hashes the copy (`overlayImageDigest`) in sandboxd, so those pages are
+  charged to sandboxd's cgroup.
+- **Why it is deferred:** the overlay is saved after the snapshot step's
+  batch has run, and `saveTemplateOverlay` tries a reflink first, which
+  the helper's ops do not have. Moving it needs a helper op for a reflink
+  with a copy fallback, or a second batch, which adds a helper start to
+  each such build. A template build is rare next to pauses and resumes.
+- **Where to start:** `SnapshotTemplate` in `snapshot.go`, where it calls
+  `saveTemplateOverlay` and `overlayImageDigest`; `fileBatch` and the ops in
+  `snapshot_io.go`.
+- **Found:** review of PR 2 of the sandboxd memory cgroup work (#1778).
+
+---
+
+## One lazy cgroup directory for the helper cgroups
+
+- **What:** `cgroupDir.fd` and `cgroupDir.disable`
+  (`internal/runtime/firecracker/snapshot_io_linux.go`) are close to
+  `helperCgroup.fd` and `helperCgroup.disable` (`pkg/mounts/cgroup.go`):
+  the cgroup directory opened once on first use and kept open, and off for
+  good after a failure, said once.
+- **Why it is deferred:** sharing them means a new small package that both
+  import, and a change to the mount helpers' cgroup, which keeps
+  external-storage mounts serving across sandboxd restarts. Both packages'
+  tests reach into these types (`cgroupDir.logger`, the `openCgroupDir`
+  seam). That is more risk than the 30 lines it saves, in a follow-up PR.
+- **Where to start:** the two types; each keeps its own open and its own
+  log line, and would hold the shared part.
+- **Found:** review of PR 2 of the sandboxd memory cgroup work (#1778).
+
+---
+
 ## A plain create's env can set toolboxd's own SB_ and AEROLVM_ names (Docker, containerd)
 
 - **What:** on Docker and containerd, the create's `env` is added to the
@@ -36,6 +149,58 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
   does, and check which names an existing caller (an SDK, a facade) sends
   on purpose before turning it on.
 - **Found:** review of #1712 (the first-token wait).
+
+---
+
+## A template sandbox whose freeze timed out gets the wrong snapshot hint (Firecracker)
+
+- **What:** an agent from Release A syncs a template sandbox's overlay
+  root before it refuses freeze_fs (`cmd/toolboxd/vsock.go` `OnFreezeFS`).
+  When that sync takes longer than the stop's freeze wait, the host sees a
+  timeout, not the refusal, and records `guest_flush=failed`
+  (`internal/runtime/firecracker/sandbox_snapshot.go` `freezeForStop`). A
+  later disk snapshot of the stopped sandbox then answers "start it and
+  stop it again" (`snapshot_export.go` `errSnapshotNotFlushed`). That never
+  works for a template sandbox; the right answer is
+  `errSnapshotRootOverlay`.
+- **Why it is safe today:** the answer is wrong advice, not lost data: the
+  snapshot is refused either way. It needs a sync of more than a minute
+  (or half the stop caller's time).
+- **Where to start:** PR A1 of `plans/firecracker-v1.18-kvm.md` records
+  `root_overlay` in the VM's record and the manifest. In
+  `snapshot_export.go`, check that field before `GuestFlush`, and give
+  `errSnapshotRootOverlay` when it is set. Until A1, the driver cannot tell
+  a template sandbox's stop from another one whose freeze timed out.
+- **Found:** review of #1764 (sync before pause).
+
+---
+
+## A snapshot move's stop on a remote source has no deadline (cluster, Firecracker)
+
+- **What:** the leader gives a snapshot move's release step 30 seconds
+  (`internal/cluster/decommission.go` `moveStepTimeout`). When the source
+  is another node, `moveCall` sends the action over HTTP with no deadline,
+  and the source's handler runs it on `r.Context()`
+  (`pkg/api/v1/cluster_decommission.go` `clusterNodeMove`). So the
+  source's stop has no deadline, and its waits on the guest keep their
+  caps (up to a minute each) instead of half of the time left
+  (`internal/runtime/firecracker/guest_sync.go` `guestWaitBudget`). When
+  the leader gives up at 30 s, the call is cancelled and the stop fails
+  with the sandbox still running on the source. An older gap on the same
+  path: the read of a vsock op's answer
+  (`internal/runtime/firecracker/guest_env.go` `sendVsockOpAckWithin`)
+  watches only its own deadline, not a cancel, so a cancelled stop still
+  waits out the freeze's budget.
+- **Why it is safe today:** a release that fails leaves the sandbox
+  running on the source, and the leader's retry and resume rules apply.
+  When the leader is the source, or the source is an in-process peer, the
+  stop has the deadline and keeps time for its pause.
+- **Where to start:** send the leader's deadline with the move action
+  (a field in `cluster.MoveAction`) and apply it in `clusterNodeMove` with
+  `context.WithDeadline`; have `sendVsockOpAckWithin` close the conn when
+  its context ends. PR A5 of `plans/firecracker-v1.18-kvm.md` (§7) carries
+  it.
+- **Found:** review of #1764 (sync before pause).
 
 ---
 

@@ -61,10 +61,11 @@ func (h *cliHost) StartDrain(string) (int, error)                       { return
 // cliNode is a node in a temp dir: installed binaries, the files of
 // v0.6.12 in a --from directory, and the seams pointed at them.
 type cliNode struct {
-	paths nodeupgrade.Paths
-	from  string
-	sums  map[string]string
-	host  *cliHost
+	paths   nodeupgrade.Paths
+	from    string
+	sums    map[string]string
+	host    *cliHost
+	prepare *fakePrepareAPI
 }
 
 func newCLINode(t *testing.T) *cliNode {
@@ -100,6 +101,10 @@ func newCLINode(t *testing.T) *cliNode {
 	}
 	origHost, origPaths, origSig := newUpgradeHost, resolveUpgradePaths, upgradeSignalContext
 	t.Cleanup(func() { newUpgradeHost, resolveUpgradePaths, upgradeSignalContext = origHost, origPaths, origSig })
+	// The upgrade pre-step asks a running sandboxd; this node's is from
+	// before it (upgrade_prepare_test.go drives it).
+	n.prepare = &fakePrepareAPI{startErr: errPrepareUnsupported}
+	stubPrepareAPI(t, n.prepare)
 	newUpgradeHost = func() nodeupgrade.Host { return n.host }
 	resolveUpgradePaths = func(string) (nodeupgrade.Paths, error) { return n.paths, nil }
 	upgradeSignalContext = func() (context.Context, context.CancelFunc) {
@@ -169,7 +174,7 @@ func TestParseUpgradeArgs(t *testing.T) {
 // operator is told to type; it must parse back to the same request.
 func TestUpgradeArgsRoundTrip(t *testing.T) {
 	req := nodeupgrade.Request{Version: "v0.6.12", From: "/srv/a b", Rollback: true, AllowUnversioned: true, SkipHostApply: true,
-		Op: "op-1", HealthTimeout: 90 * time.Second, SHA256: map[string]string{"sandboxd": "x", "release.json": "y"}}
+		Op: "op-1", HealthTimeout: 90 * time.Second, PrepareBudget: 150 * time.Second, SHA256: map[string]string{"sandboxd": "x", "release.json": "y"}}
 	args := req.Args()
 	if args[0] != upgradeSubcommand {
 		t.Fatalf("args = %q", args)
@@ -238,6 +243,38 @@ func TestRunUpgradeCLI(t *testing.T) {
 		}
 		if !strings.Contains(stdout.String(), "v0.6.12 is already installed") {
 			t.Fatalf("second run: %s", stdout.String())
+		}
+	})
+	t.Run("text names the node's own Firecracker files it kept", func(t *testing.T) {
+		n := newCLINode(t)
+		dir := filepath.Dir(n.paths.Sandboxd)
+		n.paths.Firecracker, n.paths.Jailer = filepath.Join(dir, "firecracker"), filepath.Join(dir, "jailer")
+		n.paths.Kernel = filepath.Join(dir, "vmlinux")
+		for path, content := range map[string]string{
+			n.paths.Firecracker: "a firecracker this node built\n", n.paths.Jailer: "its jailer\n",
+			filepath.Join(n.from, "firecracker"): "release firecracker\n", filepath.Join(n.from, "jailer"): "release jailer\n",
+		} {
+			if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		args := n.args("v0.6.12")
+		for _, name := range []string{"firecracker", "jailer"} {
+			b, _ := os.ReadFile(filepath.Join(n.from, name))
+			s := sha256.Sum256(b)
+			args = append(args, "--sha256", name+"="+hex.EncodeToString(s[:]))
+		}
+		var stdout, stderr bytes.Buffer
+		if code := runUpgradeCLI(args, &stdout, &stderr); code != 0 {
+			t.Fatalf("exit %d\n%s", code, stderr.String())
+		}
+		for _, p := range []string{n.paths.Firecracker, n.paths.Jailer} {
+			if !strings.Contains(stdout.String(), "left "+p+" as it is") {
+				t.Fatalf("stdout does not name %s:\n%s", p, stdout.String())
+			}
+		}
+		if b, _ := os.ReadFile(n.paths.Firecracker); string(b) != "a firecracker this node built\n" {
+			t.Fatalf("the node's own firecracker was replaced: %q", b)
 		}
 	})
 	t.Run("failure puts the files back and exits 1", func(t *testing.T) {

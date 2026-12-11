@@ -29,7 +29,7 @@ func TestDeleteTemplateRetiresItsRegistryCopy(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("claim = %v, %v", ok, err)
 	}
-	if _, err := h.st.CompleteTemplatePush(ctx, id, stamp, ref, retireDigestOld); err != nil {
+	if _, err := h.st.CompleteTemplatePush(ctx, id, stamp, "", ref, retireDigestOld); err != nil {
 		t.Fatal(err)
 	}
 

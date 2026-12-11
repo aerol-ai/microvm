@@ -658,8 +658,8 @@ func (d *Driver) adoptVM(ctx context.Context, rec vmmRecord, keep VMMKeeper) boo
 		d.removeVMMRecord(rec.SandboxID)
 		return false
 	}
-	if rec.RunDir != "" {
-		go boundVMMOutput(filepath.Join(rec.RunDir, vmmOutputName), proc.Done())
+	if handle.out = d.adoptedOutput(rec); handle.out != nil {
+		go boundVMMOutput(handle.out, proc.Done())
 	}
 	client := d.newClient(rec.APISocket)
 	// A VM the ownership lease froze (the agent was down past its lease)
@@ -700,6 +700,9 @@ func (d *Driver) adoptVM(ctx context.Context, rec vmmRecord, keep VMMKeeper) boo
 // touched: the VM's pid may belong to anything by now.
 func (d *Driver) adoptEndedNitroVM(rec vmmRecord) {
 	handle := &adoptedVMM{rec: rec, proc: endedProcess{}, cleanupRoot: d.runDirRoot()}
+	// The VM has ended: its output head is read now, and the file closed.
+	handle.out = d.adoptedOutput(rec)
+	handle.out.close()
 	client := d.newClient(rec.APISocket)
 	d.mu.Lock()
 	d.clients[rec.SandboxID] = client
@@ -865,6 +868,26 @@ func (d *Driver) resumeIfPaused(ctx context.Context, sandboxID string, client VM
 	d.logger.Info("firecracker adopt: resumed a VM an interrupted stop left paused", "sandbox_id", sandboxID)
 }
 
+// adoptedOutput opens the output file of a VM a previous sandboxd started,
+// once (openVMMOutput). A VM whose file cannot be opened that way keeps
+// running, with no head to report and no cut: sandboxd says so unless the
+// file is just missing (a release before the file had none). In privilege
+// mode split the VM's output goes to the root helper's host log, not here.
+func (d *Driver) adoptedOutput(rec vmmRecord) *vmmOutput {
+	if rec.RunDir == "" || d.split != nil {
+		return nil
+	}
+	out, err := openVMMOutput(rec.RunDir)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			d.logger.Warn("firecracker adopt: VM output file not opened; it is not cut while the VM runs",
+				"sandbox_id", rec.SandboxID, "error", err)
+		}
+		return nil
+	}
+	return out
+}
+
 // runDirRoot is the directory every VM's run dir is under.
 func (d *Driver) runDirRoot() string {
 	if d.cfg.UseJailer {
@@ -880,6 +903,9 @@ type adoptedVMM struct {
 	proc        liveProcess
 	cleanupRoot string
 	closeOnce   sync.Once
+	// out is the VM's output file, opened once at adoption (nil when there
+	// is none, or it could not be opened safely).
+	out *vmmOutput
 	// removeJail removes the VM's jail through the root helper (privilege
 	// mode split); nil in single mode, where Cleanup removes the run dir.
 	removeJail func() error
@@ -896,12 +922,7 @@ func (h *adoptedVMM) WaitSocket(context.Context, time.Duration) error { return n
 
 // StderrTail is the head of the VM's output file, as for a VM this sandboxd
 // started. A VM a release before the file started has none.
-func (h *adoptedVMM) StderrTail() string {
-	if h.rec.RunDir == "" {
-		return ""
-	}
-	return readOutputHead(filepath.Join(h.rec.RunDir, vmmOutputName))
-}
+func (h *adoptedVMM) StderrTail() string { return h.out.String() }
 
 func (h *adoptedVMM) Pid() int {
 	select {
@@ -947,6 +968,7 @@ func (h *adoptedVMM) Kill() error {
 
 func (h *adoptedVMM) close() {
 	h.closeOnce.Do(func() { _ = h.proc.Close() })
+	h.out.close()
 }
 
 // Cleanup removes the run dir, with vmm.Cleanup's guard against a path

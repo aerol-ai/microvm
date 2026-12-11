@@ -143,6 +143,25 @@ type templateBoot struct {
 	// disk (rootOverlayBootArg), whose image the create copied from the
 	// template's. Set only when the template's snapshot VM had one.
 	rootOverlay bool
+	// vcpu and memoryMiB, when not zero, are the VM's size in place of the
+	// request's: the size the template's snapshot VM had, for a boot in
+	// place of a load the binary cannot do (template_format.go), so the
+	// sandbox gets what a load would have given it. A create with a command
+	// keeps the request's size, as before.
+	vcpu, memoryMiB int
+}
+
+// size is the VM's vCPU count and memory: the template's where the boot
+// carries them, else the request's.
+func (b templateBoot) size(req models.CreateSandboxRequest) (vcpu, memoryMiB int) {
+	vcpu, memoryMiB = vcpuFromRequest(req.CPU), req.MemoryMB
+	if b.vcpu > 0 {
+		vcpu = b.vcpu
+	}
+	if b.memoryMiB > 0 {
+		memoryMiB = b.memoryMiB
+	}
+	return vcpu, memoryMiB
 }
 
 // bootArgs is the template boot's addition to a cold boot's line: the
