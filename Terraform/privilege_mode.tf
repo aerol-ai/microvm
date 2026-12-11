@@ -28,6 +28,14 @@ locals {
   # then pair one of those files with a file from another release.
   firecracker_from_install_sh = local.any_firecracker && (local.split_mode || (var.firecracker.auto_install_artifacts && (var.firecracker.binary_url == "" || var.firecracker.kernel_url == "")))
 
+  # Where install.sh puts its pinned firecracker and jailer when no path flag
+  # names others (FIRECRACKER_BIN and JAILER_BIN in scripts/install.sh; a
+  # safety test keeps the two in step). In split with no hand-off, the
+  # bootstrap passes --with-firecracker with no path flags, so the pair lands
+  # here whatever binary_path and jailer_path say.
+  install_sh_firecracker_bin = "/usr/local/bin/firecracker"
+  install_sh_jailer_bin      = "/usr/local/bin/jailer"
+
   # The guest kernel. The root helper links it into every VM's jail and
   # refuses a kernel in a folder sandboxd's user writes, which in split owns
   # /var/lib/sandboxd. So split moves the single default to where
