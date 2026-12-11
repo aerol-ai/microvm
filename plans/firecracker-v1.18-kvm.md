@@ -826,9 +826,11 @@ and `internal/service/decommission.go`.
 **`aerolvm upgrade` (Release A code; it runs the A→B upgrade).**
 
 - New roles: `firecracker`, `jailer`, `kernel`, `kernel_config`. Their paths
-  come from the env file: `SB_FIRECRACKER_BINARY`, `SB_JAILER_BINARY`,
-  `SB_FIRECRACKER_KERNEL` and that path plus `.config`
-  (`ResolvePaths`, `internal/nodeupgrade/paths.go:127`).
+  come from the env files, read as systemd loads them for sandboxd
+  (sandboxd.env, then cluster.env, which wins; the Terraform bootstrap and
+  Ansible write the switch and paths there only): `SB_FIRECRACKER_BINARY`,
+  `SB_JAILER_BINARY`, `SB_FIRECRACKER_KERNEL` and that path plus `.config`
+  (`ResolvePaths`, `internal/nodeupgrade/paths.go`).
 - Where the files come from: each release ships the four files per CPU
   type as release assets, listed in `checksums.txt`. The upgrader checks
   each against its `--sha256`, as for sandboxd. The asset pattern
