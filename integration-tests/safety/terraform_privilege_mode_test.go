@@ -470,9 +470,10 @@ func terraformRun(t *testing.T, dir string, args ...string) string {
 
 // A split node with each runtime gets the install.sh flags that set it up,
 // and the root helper restarts after the bootstrap's settings are written,
-// since it reads cluster.env too. Single renders as before: Terraform
-// installs Firecracker itself, the jailer runs as uid 1000, and only
-// sandboxd restarts.
+// since it reads cluster.env too. Single renders as before: no split flag
+// (its Firecracker hand-off to install.sh is its own block,
+// TestBootstrapFirecrackerHandsOffToInstallSh), the jailer runs as uid 1000,
+// and only sandboxd restarts.
 func TestBootstrapSplitRunsEveryRuntime(t *testing.T) {
 	const (
 		split       = "INSTALL_ARGS+=(--with-containerd-engine --privilege-mode split)"
@@ -535,7 +536,7 @@ func TestBootstrapSplitRunsEveryRuntime(t *testing.T) {
 				t.Error("single restarts something other than sandboxd")
 			}
 			if strings.Contains(out, withFC) {
-				t.Errorf("single passes %s; Terraform installs Firecracker itself there", withFC)
+				t.Errorf("single passes split's %s", withFC)
 			}
 		})
 	}

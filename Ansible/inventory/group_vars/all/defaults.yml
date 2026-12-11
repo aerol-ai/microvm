@@ -116,21 +116,53 @@ sandboxd_upstream_wrap_key_src: ""
 sandboxd_auto_import_cluster_pat_src: ""
 
 # Firecracker host-side artifact install. When firecracker.enabled is true
-# in config/cluster.yml, configure-ops.yml auto-detects host arch (uname -m)
-# and installs:
-#   - firecracker + jailer from the upstream GitHub release pinned to
-#     firecracker_version, SHA256-verified against the release's published
-#     .sha256.txt sidecar (same trust model install.sh uses for runsc).
-#   - a guest kernel image from the AWS spec.ccfc.min bucket pinned to
-#     firecracker_kernel_ci_version / firecracker_kernel_version, plus its
-#     .config sidecar so sandboxd can prove CONFIG_VMGENID=y.
-#     Both x86_64 and aarch64 paths exist there; unsupported arches fail fast.
+# in config/cluster.yml, configure-ops.yml detects the host's CPU type
+# (uname -m) and installs what firecracker_pins names for it. These are
+# scripts/install.sh's pins for the same CPU type (install_script_test.go
+# keeps them equal); one value cannot cover both, since x86_64 runs v1.18.0
+# and aarch64 v1.15.1 (plans/firecracker-v1.18-kvm.md §4.7).
+#   - firecracker + jailer from the upstream GitHub release `version`. The
+#     tarball is checked against `sha256`, pinned here: the release's own
+#     .sha256.txt comes from the same place as the tarball, so it cannot
+#     catch a replaced one.
+#   - the guest kernel `kernel_version` from Firecracker CI's spec.ccfc.min
+#     bucket (folder `kernel_ci_version`) and its .config, which lets
+#     sandboxd prove CONFIG_VMGENID=y, checked against `kernel_sha256` and
+#     `kernel_config_sha256`. A kernel already there is replaced only when
+#     its SHA-256 is in `previous_kernel_sha256` (an earlier release put it
+#     there) and its config is missing, pinned or in
+#     `previous_kernel_config_sha256`; any other kernel is the node's own and
+#     stays, as install.sh does. Never drop a previous hash: a node that
+#     skipped a release still has that kernel.
 # Only x86_64 / aarch64 hosts are supported (Firecracker upstream constraint).
-# Override any of the *_url vars in local.yml to pull from a private mirror
-# instead — the override skips the upstream URL construction entirely.
-firecracker_version: "v1.15.1"
-firecracker_kernel_ci_version: "v1.15"
-firecracker_kernel_version: "5.10.245"
+# To pin other files, replace a CPU type's whole entry in local.yml, or set
+# the *_url vars below to pull your own files instead. The old single
+# firecracker_version, firecracker_kernel_ci_version and
+# firecracker_kernel_version are refused (configure-ops.yml).
+firecracker_pins:
+  x86_64:
+    version: "v1.18.0"
+    sha256: "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd"
+    kernel_ci_version: "20261209-90f750c9a2cf-0"
+    kernel_version: "6.18.65"
+    kernel_sha256: "1fd20d8cca2c2e332e42eb5594e5765f2d05bb960ad55235667d74b990b33942"
+    kernel_config_sha256: "014085af24ebb9b284e54acc76ce1750c46b72c3987b67765487bb9c940acc07"
+    # 5.10.245, the kernel every x86_64 node ran before 6.18.65.
+    previous_kernel_sha256:
+      - "c453f36520d2f2792ab8e4532a814e4a647a4a41a4c94d4e9083a502800159b1"
+    previous_kernel_config_sha256:
+      - "bccb4a2403d902e1e184e6281270b2b755c6ad6eff1a830c5b8bc788c7b205f8"
+  aarch64:
+    version: "v1.15.1"
+    sha256: "00654ac1e702a22744121ea9f10a4f792ebd7c3a744cba587dfac9fcb79b41a5"
+    kernel_ci_version: "v1.15"
+    kernel_version: "5.10.245"
+    kernel_sha256: "f88e4f934b8d9c3f3a58a4df24c3cef4e6d94976d34a9360525c008e7e5df0a7"
+    kernel_config_sha256: "ecd245d7a011920456813472f5182db730884a3088dbe79aad4c1e7e23401656"
+    previous_kernel_sha256: []
+    previous_kernel_config_sha256: []
+# Where the pinned guest kernels are: <base>/<kernel_ci_version>/<arch>/vmlinux-<kernel_version>.
+firecracker_kernel_base_url: "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci"
 firecracker_binary_url: ""
 firecracker_jailer_url: ""
 firecracker_kernel_url: ""

@@ -284,9 +284,31 @@ INSTALL_ARGS+=(--with-containerd-engine --privilege-mode split)
 # Firecracker in split: the root helper runs each VM, and install.sh sets
 # the node up for it. It lets sandboxd write the jailer's folder, puts the
 # guest kernel in a folder only root writes, and makes the sandboxd-jailer
-# user. Section 2d below still fetches this cluster's own Firecracker files.
+# user. Section 2d below puts an operator's own Firecracker files in place.
 INSTALL_ARGS+=(--with-firecracker)
 %{ endif ~}
+%{ endif ~}
+%{ endif ~}
+%{ if with_firecracker && firecracker_auto_install && (firecracker_binary_url == "" || firecracker_kernel_url == "") ~}
+# Firecracker's files (plans/firecracker-v1.18-kvm.md D11): install.sh puts
+# the firecracker, jailer, guest kernel and kernel config it pins for this
+# CPU type at this node's paths, each checked against its SHA-256, and it
+# falls back to its download mirror: download_mirror when it is set (for
+# every file install.sh downloads on this node), else its own default. This
+# script names no Firecracker version, so a new pin in install.sh changes no
+# node's user data and replaces no node. Section 2d puts an operator's own file over a pinned one
+# where a URL is set. binary_url and jailer_url are both set or both empty
+# here (the plan refuses one alone, validate_cluster_ops), so firecracker and
+# the jailer always come from one release. In split the block above passes
+# --with-firecracker too; install.sh takes it twice.
+INSTALL_ARGS+=(
+  --with-firecracker
+  --firecracker-binary-path '${firecracker_binary_path}'
+  --firecracker-jailer-path '${firecracker_jailer_path}'
+  --firecracker-kernel-path '${firecracker_kernel_path}'
+)
+%{ if download_mirror != "" ~}
+INSTALL_ARGS+=(--download-mirror '${download_mirror}')
 %{ endif ~}
 %{ endif ~}
 %{ if ingress_proxy_routing == true ~}
@@ -819,11 +841,11 @@ set -x
 ###############################################################################
 # 2d. Firecracker host prerequisites
 #
-# install.sh --with-firecracker installs the same pinned release and kernel
-# for a single host, but at fixed paths and from upstream only. This block
-# stays because Terraform also takes private-mirror URLs and per-node paths.
-# URLs are optional: when omitted and auto_install_artifacts is true,
-# bootstrap pulls the arch-matched upstream release + spec.ccfc.min kernel.
+# With no URL and auto_install_artifacts true, install.sh has already put
+# its pinned firecracker, jailer, guest kernel and config at this node's
+# paths (the INSTALL_ARGS block in section 1). This block makes the folders,
+# puts an operator's own files in place, each checked against the SHA-256
+# set with its URL, and checks that every file is there.
 ###############################################################################
 
 # KVM precondition. Firecracker is a KVM-only VMM — without /dev/kvm there
@@ -882,62 +904,34 @@ install -d -m 0755 \
 install -d -m 0755 '${firecracker_jailer_chroot_base}'
 %{ endif ~}
 
-# When operator *_url fields are empty and auto_install is enabled, pull the
-# arch-matched upstream release (pins mirror Ansible configure-ops.yml).
-if [ '${firecracker_auto_install}' = 'true' ] && [ -z '${firecracker_binary_url}' ]; then
-  FC_VERSION='${firecracker_version}'
-  FC_ARCH='${firecracker_upstream_arch}'
-  FC_RELEASE_BASE="https://github.com/firecracker-microvm/firecracker/releases/download/$${FC_VERSION}"
-  FC_TARBALL="firecracker-$${FC_VERSION}-$${FC_ARCH}.tgz"
-  FC_WORKDIR="$(mktemp -d)"
-  trap 'rm -rf "$${FC_WORKDIR}"' EXIT
-  curl_download "$${FC_RELEASE_BASE}/$${FC_TARBALL}" -o "$${FC_WORKDIR}/$${FC_TARBALL}"
-  curl_download "$${FC_RELEASE_BASE}/$${FC_TARBALL}.sha256.txt" -o "$${FC_WORKDIR}/$${FC_TARBALL}.sha256.txt"
-  (cd "$${FC_WORKDIR}" && sha256sum -c "$${FC_TARBALL}.sha256.txt")
-  tar -xzf "$${FC_WORKDIR}/$${FC_TARBALL}" -C "$${FC_WORKDIR}"
-  install -m 0755 \
-    "$${FC_WORKDIR}/release-$${FC_VERSION}-$${FC_ARCH}/firecracker-$${FC_VERSION}-$${FC_ARCH}" \
-    '${firecracker_binary_path}'
-  if [ '${firecracker_use_jailer}' = 'true' ]; then
-    install -m 0755 \
-      "$${FC_WORKDIR}/release-$${FC_VERSION}-$${FC_ARCH}/jailer-$${FC_VERSION}-$${FC_ARCH}" \
-      '${firecracker_jailer_path}'
-  fi
-  rm -rf "$${FC_WORKDIR}"
-  trap - EXIT
-fi
-
-if [ '${firecracker_auto_install}' = 'true' ] && [ -z '${firecracker_kernel_url}' ]; then
-  FC_ARCH='${firecracker_upstream_arch}'
-  KERNEL_CI='${firecracker_kernel_ci_version}'
-  KERNEL_VER='${firecracker_kernel_version}'
-  KERNEL_BASE="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/$${KERNEL_CI}/$${FC_ARCH}"
-  curl_download "$${KERNEL_BASE}/vmlinux-$${KERNEL_VER}" -o /tmp/vmlinux
-  install -m 0644 /tmp/vmlinux '${firecracker_kernel_path}'
-  curl_download "$${KERNEL_BASE}/vmlinux-$${KERNEL_VER}.config" -o /tmp/vmlinux.config
-  install -m 0644 /tmp/vmlinux.config '${firecracker_kernel_path}.config'
-fi
-
+# An operator's own files: each URL comes with its SHA-256 (the firecracker
+# variable's validation refuses one without), and a download that does not
+# match it stops the bootstrap before the file is put in place.
 if [ -n '${firecracker_binary_url}' ]; then
   curl_download '${firecracker_binary_url}' -o /tmp/firecracker.bin
+  echo '${firecracker_binary_sha256}  /tmp/firecracker.bin' | sha256sum -c -
   install -m 0755 /tmp/firecracker.bin '${firecracker_binary_path}'
 fi
 
 if [ -n '${firecracker_jailer_url}' ]; then
   curl_download '${firecracker_jailer_url}' -o /tmp/jailer.bin
+  echo '${firecracker_jailer_sha256}  /tmp/jailer.bin' | sha256sum -c -
   install -m 0755 /tmp/jailer.bin '${firecracker_jailer_path}'
 fi
 
 if [ -n '${firecracker_kernel_url}' ]; then
   curl_download '${firecracker_kernel_url}' -o /tmp/vmlinux
+  echo '${firecracker_kernel_sha256}  /tmp/vmlinux' | sha256sum -c -
   install -m 0644 /tmp/vmlinux '${firecracker_kernel_path}'
 fi
 
 if [ -n '${firecracker_kernel_config_url}' ]; then
   curl_download '${firecracker_kernel_config_url}' -o /tmp/vmlinux.config
+  echo '${firecracker_kernel_config_sha256}  /tmp/vmlinux.config' | sha256sum -c -
   install -m 0644 /tmp/vmlinux.config '${firecracker_kernel_path}.config'
 elif [ -n '${firecracker_kernel_url}' ]; then
   curl_download '${firecracker_kernel_url}.config' -o /tmp/vmlinux.config
+  echo '${firecracker_kernel_config_sha256}  /tmp/vmlinux.config' | sha256sum -c -
   install -m 0644 /tmp/vmlinux.config '${firecracker_kernel_path}.config'
 fi
 

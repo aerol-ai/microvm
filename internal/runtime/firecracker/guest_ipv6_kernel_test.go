@@ -15,7 +15,7 @@ package firecracker
 //	  go test -tags kerneltest -run KernelGuestIPv6 -v ./internal/runtime/firecracker/
 //
 // The production guest kernel is the Firecracker CI build the installer
-// pins (Ansible firecracker_kernel_ci_version / firecracker_kernel_version),
+// pins (install.sh FIRECRACKER_KERNEL_*, Ansible firecracker_pins),
 // which has CONFIG_IPV6=y: the ipv6 module parameters are honoured on the
 // command line. Wired for arm64 hosts (QEMU's virt machine).
 

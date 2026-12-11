@@ -62,12 +62,3 @@ func TestHomogeneousClusterArchRejectsMixedArch(t *testing.T) {
 		t.Fatalf("mixed arch cluster should fail validation, got %q", got)
 	}
 }
-
-func TestFirecrackerUpstreamArch(t *testing.T) {
-	if got := FirecrackerUpstreamArch("arm64"); got != "aarch64" {
-		t.Fatalf("arm64 upstream = %q", got)
-	}
-	if got := FirecrackerUpstreamArch("amd64"); got != "x86_64" {
-		t.Fatalf("amd64 upstream = %q", got)
-	}
-}

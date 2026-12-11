@@ -20,6 +20,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/nodeupgrade"
 	"github.com/aerol-ai/microvm/pkg/release"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
+	"github.com/hashicorp/raft"
 )
 
 // Regression tests for the KVM backend's files in a cluster rollout
@@ -276,6 +277,130 @@ func TestRolloutPrevFilesKeepTheFirecrackerPair(t *testing.T) {
 		}
 		if req.Files != nil || req.FirecrackerFiles != nil {
 			t.Fatalf("rollback apply = %v / %v", req.Files, req.FirecrackerFiles)
+		}
+	})
+}
+
+// Plan §7, B1, gap 1 (CLAUDE.md rule 6). Every node of a CPU type left
+// the jailer out of its staging report (privilege mode split: sandboxd
+// can't read it), so the record lacks the firecracker/jailer pair. A
+// rollback's leader on this build, the rollout's target, fills it from
+// the earlier pin before any node's rollback step, through the existing
+// node-update merge: a new leader or a replay ends on the same record and
+// writes nothing more. A leader whose build is not the target fills
+// nothing (the node's upgrader puts the pair back itself, in
+// internal/nodeupgrade).
+func TestRollbackFillsTheFirecrackerPairNoNodeReported(t *testing.T) {
+	var pin nodeupgrade.FirecrackerPin
+	for _, p := range nodeupgrade.FirecrackerPins() {
+		if p.Arch == "amd64" {
+			pin = p
+		}
+	}
+	earlier := nodeupgrade.FirecrackerRollbackFill("amd64", pin.Files(), nil)
+	if len(earlier) != 4 || earlier["jailer_linux_amd64"] == pin.JailerSHA256 {
+		t.Fatalf("this build has no earlier amd64 pin to roll back to: %v", earlier)
+	}
+	// What each node reports at staging with a root-only jailer: release
+	// A's firecracker and kernel pair, no jailer.
+	installed := map[string]string{"sandboxd": "prev-sd", "toolboxd": "prev-tb", "firecracker": earlier["firecracker_linux_amd64"],
+		"kernel": earlier["firecracker-kernel_linux_amd64"], "kernel_config": earlier["firecracker-kernel_linux_amd64.config"]}
+	kernelPair := map[string]string{"firecracker-kernel_linux_amd64": earlier["firecracker-kernel_linux_amd64"],
+		"firecracker-kernel_linux_amd64.config": earlier["firecracker-kernel_linux_amd64.config"]}
+	rollback := func(t *testing.T, files, prev map[string]string) (*rolloutRig, map[string]UpgradeStepRequest) {
+		t.Helper()
+		g := newRolloutRig(t, 1, 0, 1)
+		rec := &recordingNodes{fakeNodes: g.nodes, reqs: map[string][]UpgradeStepRequest{}, installed: installed}
+		g.driver = newRolloutDriver(g.host, rec, nil)
+		g.driver.inline, g.driver.applyResendAfter = true, time.Hour
+		g.start(func(r *RolloutRecord) {
+			r.AllowDowntime, r.Hold = true, true
+			for k, v := range files {
+				r.Files[k] = v
+			}
+			// What a staging leader on release A records: its own pins'
+			// kernel pair (nodeupgrade.FirecrackerPrevFiles).
+			r.PrevFiles = cloneStringMap(prev)
+		})
+		g.run(upgradewire.StateDone)
+		g.host.event(context.Background(), RolloutCommand{Event: evRollback, RolloutID: "r1"})
+		g.run(upgradewire.StateRolledBack)
+		out := map[string]UpgradeStepRequest{}
+		for _, id := range []string{"s1", "w1"} {
+			for _, req := range rec.reqs[id+"/"+UpgradeStepApply] {
+				if req.Direction == upgradewire.DirectionRollback {
+					out[id] = req
+				}
+			}
+			if _, ok := out[id]; !ok {
+				t.Fatalf("%s got no rollback apply", id)
+			}
+		}
+		return g, out
+	}
+	t.Run("the leader fills the pair from the earlier pin", func(t *testing.T) {
+		g, reqs := rollback(t, pin.Files(), kernelPair)
+		for id, req := range reqs {
+			if !sameFiles(req.FirecrackerFiles, earlier) || len(req.Files) != 2 {
+				t.Fatalf("%s rollback apply = %v / %v, want release A's four files", id, req.Files, req.FirecrackerFiles)
+			}
+		}
+		r := g.host.rollout()
+		// A new leader on this build reads the filled record and writes
+		// nothing more.
+		before := len(g.host.log)
+		if newRolloutDriver(g.host, g.nodes, nil).fillRollbackFirecracker(context.Background(), r) || len(g.host.log) != before {
+			t.Fatal("a second fill wrote again")
+		}
+		// Every server, an older one too, replays the same entries into the
+		// same record.
+		back := newPlacementFSM()
+		for i, data := range g.host.log {
+			back.Apply(&raft.Log{Index: uint64(i + 1), Data: data})
+		}
+		if got, _ := back.rolloutView(); !sameFiles(got.PrevFiles, r.PrevFiles) {
+			t.Fatalf("replayed PrevFiles = %v, want %v", got.PrevFiles, r.PrevFiles)
+		}
+	})
+	t.Run("no pair in the record at all", func(t *testing.T) {
+		_, reqs := rollback(t, pin.Files(), nil)
+		if req := reqs["w1"]; !sameFiles(req.FirecrackerFiles, earlier) {
+			t.Fatalf("rollback apply = %v, want release A's four files", req.FirecrackerFiles)
+		}
+	})
+	// The write never stamps a node whose stamp drives a timer or a gauge;
+	// with no other node it waits a tick.
+	t.Run("the write names a node whose stamp drives nothing", func(t *testing.T) {
+		g := newRolloutRig(t, 1, 0, 1)
+		g.start(func(r *RolloutRecord) {
+			for k, v := range pin.Files() {
+				r.Files[k] = v
+			}
+			r.PrevFiles = cloneStringMap(kernelPair)
+		})
+		r := g.host.rollout()
+		r.Nodes["s1"].State = upgradewire.NodeUpgrading
+		r.Nodes["w1"].State = upgradewire.NodeManual
+		before := len(g.host.log)
+		if g.driver.fillRollbackFirecracker(context.Background(), r) || len(g.host.log) != before {
+			t.Fatal("the fill wrote with no node free to name")
+		}
+		r.Nodes["w1"].State = upgradewire.NodePending
+		if !g.driver.fillRollbackFirecracker(context.Background(), r) {
+			t.Fatal("the fill did not write")
+		}
+		cmd, err := decodeCommand(g.host.log[len(g.host.log)-1])
+		if err != nil || cmd.RolloutNode == nil || cmd.RolloutNode.NodeID != "w1" || cmd.RolloutNode.State != "" {
+			t.Fatalf("fill entry = %+v, %v; want one on w1 that moves no node", cmd.RolloutNode, err)
+		}
+		if got := g.host.rollout().PrevFiles; !sameFiles(got, earlier) {
+			t.Fatalf("PrevFiles = %v, want release A's four files", got)
+		}
+	})
+	t.Run("a target that is not this build's pins: nothing is filled", func(t *testing.T) {
+		_, reqs := rollback(t, fcFiles("amd64"), kernelPair)
+		if req := reqs["w1"]; !sameFiles(req.FirecrackerFiles, kernelPair) {
+			t.Fatalf("rollback apply = %v, want only the recorded kernel pair", req.FirecrackerFiles)
 		}
 	})
 }
