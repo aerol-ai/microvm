@@ -47,7 +47,10 @@ func (d *Driver) StopUnflushed(sandboxID string) (unflushed bool, stoppedAt time
 // stopIsUnflushed is the rule: a KVM stop with neither a freeze nor a sync
 // done. That is every stop from before guest_flush existed (empty), every
 // overlay-root or old-agent stop from before Release A (no guest_sync),
-// a freeze that failed, and a sync that failed or was skipped.
+// a freeze that failed, and a sync that failed or was skipped. It is the one
+// rule for both readers: the upgrade pre-step (StopUnflushed) and a fresh
+// boot's D13 warning, metric and audit hook (bootFreshFromStop,
+// kept_boot.go). A stop one of them counts as flushed, the other must too.
 func stopIsUnflushed(m *sandboxSnapshotManifest) bool {
 	return !m.Cold && m.GuestFlush != guestFlushDone && m.GuestSync != guestSyncDone
 }

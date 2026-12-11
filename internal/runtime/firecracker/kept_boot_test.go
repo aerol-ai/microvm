@@ -1083,31 +1083,53 @@ func TestStartWithoutAProbeAnswerThenBootsFresh(t *testing.T) {
 
 // D13: a fresh boot of a stop that did not flush the guest's disk boots
 // anyway, and tells the service once, with the reason, and counts it; a
-// flushed one says nothing.
+// flushed one says nothing. A stop flushed its guest's disk when it froze
+// it or, for a guest that cannot freeze, synced it (#1764): the same rule
+// as the upgrade pre-step's (TestStopUnflushed), so a stop the pre-step
+// leaves alone boots fresh with no warning, no count and no audit record.
 func TestUnflushedFreshBootIsNotedOnce(t *testing.T) {
 	ctx := context.Background()
-	for _, flush := range []guestFlush{guestFlushDone, guestFlushFailed, guestFlushUnsupported, guestFlushRootOverlay, ""} {
-		t.Run("guest_flush="+string(flush), func(t *testing.T) {
+	for _, tc := range []struct {
+		flush guestFlush
+		sync  guestSync
+		want  int
+	}{
+		{flush: guestFlushDone},
+		{flush: guestFlushFailed, want: 1},
+		{flush: guestFlushUnsupported, want: 1},
+		{flush: guestFlushRootOverlay, want: 1},
+		{flush: "", want: 1},
+		{flush: guestFlushRootOverlay, sync: guestSyncDone},
+		{flush: guestFlushUnsupported, sync: guestSyncDone},
+		{flush: guestFlushFailed, sync: guestSyncDone},
+		{flush: guestFlushRootOverlay, sync: guestSyncFailed, want: 1},
+		{flush: guestFlushUnsupported, sync: guestSyncSkipped, want: 1},
+	} {
+		t.Run("guest_flush="+string(tc.flush)+",guest_sync="+string(tc.sync), func(t *testing.T) {
 			f, vsock, logs, fc := freshFixture(t)
 			const id = "sb-flush"
 			var notes []string
 			spec := specFor(stopUnderV115(t, f, fc, freshShapes[0], id), time.Now(), &notes)
-			rewriteManifest(t, f.driver, id, func(m *sandboxSnapshotManifest) { m.GuestFlush = flush })
+			rewriteManifest(t, f.driver, id, func(m *sandboxSnapshotManifest) { m.GuestFlush, m.GuestSync = tc.flush, tc.sync })
+			// The upgrade pre-step reads the same stop the same way.
+			if unflushed, _, err := f.driver.StopUnflushed(id); err != nil || unflushed != (tc.want == 1) {
+				t.Fatalf("StopUnflushed = %v, %v; want %v", unflushed, err, tc.want == 1)
+			}
 			forgetBoots(f, vsock)
 			unflushed := unflushedFreshBoots.Value()
 			if _, err := f.driver.StartWithIdentityEnv(sbruntime.WithStartSpec(ctx, spec), id, id, "tok",
 				func(context.Context) (map[string]string, error) { return nil, nil }); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
-			want := 0
-			if flush != guestFlushDone {
-				want = 1
+			if len(notes) != tc.want || unflushedFreshBoots.Value()-unflushed != int64(tc.want) {
+				t.Fatalf("notes %v, counted %d; want %d", notes, unflushedFreshBoots.Value()-unflushed, tc.want)
 			}
-			if len(notes) != want || unflushedFreshBoots.Value()-unflushed != int64(want) {
-				t.Fatalf("notes %v, counted %d; want %d", notes, unflushedFreshBoots.Value()-unflushed, want)
+			warned := strings.Contains(logs.String(), "writes made just before that stop may be lost")
+			if warned != (tc.want == 1) {
+				t.Fatalf("warning logged = %v, want %v; logs:\n%s", warned, tc.want == 1, logs.String())
 			}
-			if want == 1 && (notes[0] != "snapshot format v9.0.0, binary v12.0.0" || !strings.Contains(logs.String(), "writes made just before that stop may be lost")) {
-				t.Fatalf("note %q, logs:\n%s", notes[0], logs.String())
+			if tc.want == 1 && notes[0] != "snapshot format v9.0.0, binary v12.0.0" {
+				t.Fatalf("note %q", notes[0])
 			}
 		})
 	}

@@ -343,23 +343,21 @@ func (d *Driver) bootFreshFromStop(ctx context.Context, sandboxID, toolboxToken 
 		"vcpus", vcpuFromRequest(plan.req.CPU), "memory_mb", plan.req.MemoryMB, "size_from", plan.sizeFrom,
 		"root_read_only", plan.layout.sharedRoot, "root_overlay", plan.layout.rootOverlay, "layout_from", plan.layoutFrom,
 		"container_command", d.runsGuestCommand(plan.req))
-	if unflushedStop(manifest) {
+	// The kept disks may lack writes still in the guest's page cache at a
+	// stop that neither froze nor synced the guest: a restore gets them
+	// back from the memory, a fresh boot reads the disks alone (D13). The
+	// rule is the upgrade pre-step's (stopIsUnflushed, stop_flush.go), so
+	// the stops the pre-step leaves alone are the ones that boot fresh here
+	// without a warning.
+	if stopIsUnflushed(manifest) {
 		unflushedFreshBoots.Add(1)
 		d.logger.Warn("firecracker start: its stop could not flush the guest's disk, so writes made just before that stop may be lost",
-			"sandbox_id", sandboxID, "guest_flush", manifest.GuestFlush)
+			"sandbox_id", sandboxID, "guest_flush", manifest.GuestFlush, "guest_sync", manifest.GuestSync)
 		if spec.UnflushedFreshBoot != nil {
 			spec.UnflushedFreshBoot(reason)
 		}
 	}
 	return state, nil
-}
-
-// unflushedStop: the stop did not freeze the guest's root filesystem
-// (guest_flush is not done), so the kept disks may lack writes still in
-// the guest's page cache then. A restore gets them back from the memory;
-// a fresh boot reads the disks alone (D13).
-func unflushedStop(m *sandboxSnapshotManifest) bool {
-	return m.GuestFlush != guestFlushDone
 }
 
 // freshBootPlan is a fresh boot's VM size and disk layout, the record's
