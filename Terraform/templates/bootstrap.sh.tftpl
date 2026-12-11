@@ -284,7 +284,14 @@ INSTALL_ARGS+=(--with-containerd-engine --privilege-mode split)
 # Firecracker in split: the root helper runs each VM, and install.sh sets
 # the node up for it. It lets sandboxd write the jailer's folder, puts the
 # guest kernel in a folder only root writes, and makes the sandboxd-jailer
-# user. Section 2d below puts an operator's own Firecracker files in place.
+# user. install.sh downloads its pinned Firecracker files here too, from
+# download_mirror when it is set (the flag after the hand-off below).
+# Without the hand-off's path flags it puts firecracker and the jailer at
+# its own paths in /usr/local/bin. With no binary_url to replace them, the
+# plan then refuses a binary_path and jailer_path with only one of the two
+# there, which would pair one of its programs with one from another release
+# (validate_cluster_ops). Section 2d below puts an operator's own
+# Firecracker files in place.
 INSTALL_ARGS+=(--with-firecracker)
 %{ endif ~}
 %{ endif ~}
@@ -307,9 +314,9 @@ INSTALL_ARGS+=(
   --firecracker-jailer-path '${firecracker_jailer_path}'
   --firecracker-kernel-path '${firecracker_kernel_path}'
 )
-%{ if download_mirror != "" ~}
-INSTALL_ARGS+=(--download-mirror '${download_mirror}')
 %{ endif ~}
+%{ if with_firecracker && download_mirror != "" && ((one_line_join && containerd_cfg.privilege_mode == "split") || (firecracker_auto_install && (firecracker_binary_url == "" || firecracker_kernel_url == ""))) ~}
+INSTALL_ARGS+=(--download-mirror '${download_mirror}')
 %{ endif ~}
 %{ if ingress_proxy_routing == true ~}
 INSTALL_ARGS+=(--ingress-proxy-routing)

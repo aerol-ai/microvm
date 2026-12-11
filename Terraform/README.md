@@ -412,9 +412,10 @@ download_mirror = "https://aerolvm-downloads.s3.us-east-1.amazonaws.com"
   values pinned in `install.sh`, whichever source served them. Your own
   Firecracker files are checked against the SHA-256 you set with each URL.
 - **Firecracker's pinned files** are not the bootstrap's to download:
-  `install.sh` installs them, checked against its own SHA-256 pins. Where the
-  bootstrap hands them to `install.sh`, it passes `--download-mirror` with
-  this mirror, so `install.sh` falls back to it for those files and for every
+  `install.sh` installs them, checked against its own SHA-256 pins. Where
+  `install.sh` installs them (the hand-off, and every `privilege_mode: split`
+  Firecracker node), the bootstrap passes it `--download-mirror` with this
+  mirror, so `install.sh` falls back to it for those files and for every
   other file it downloads on that node. Unset, `install.sh` falls back to its
   own default mirror (below).
 - **The mirror.** The public one above is filled by `scripts/mirror-sync.sh`
@@ -454,7 +455,7 @@ making operators smuggle everything through `extra_user_data`.
 
 - **`install.sh`'s pins (default)**: leave `firecracker.binary_url`, `jailer_url`, and `kernel_url` empty and keep `auto_install_artifacts = true` (default). The bootstrap passes `--with-firecracker` and the node's `binary_path`, `jailer_path` and `kernel_path` to `install.sh`, which installs the Firecracker release, jailer, guest kernel and kernel config it pins for the node's CPU type (x86_64 or aarch64), each checked against a pinned SHA-256, with its own download mirror as a fallback. Terraform names no Firecracker version, so a new pin in `install.sh` changes no node's start script and replaces no node; move running nodes to new pins with `aerolvm upgrade`. `firecracker.version`, `kernel_ci_version` and `kernel_version` are refused at plan time: they are no longer read.
 - **Custom artifact URLs**: set `firecracker.binary_url`, `firecracker.jailer_url`, and `firecracker.kernel_url` (and optional `kernel_config_url`), each with its SHA-256 in `binary_sha256`, `jailer_sha256`, `kernel_sha256` and `kernel_config_sha256` (64 lowercase hex digits). `kernel_config_sha256` is needed with `kernel_url` alone too, since the bootstrap then downloads `<kernel_url>.config`. The bootstrap downloads each file and stops if it does not match its SHA-256. A URL without its SHA-256 (or a SHA-256 without its URL) fails `terraform plan`. A URL you set replaces that one file. `install.sh` first installs its pinned files, and yours go over them, when `binary_url` or `kernel_url` is empty, and always with `privilege_mode: split` (its split setup installs them on every Firecracker node). `binary_url` and `jailer_url` each name one program, not a release tarball, so in those cases set both or neither: one alone would run your firecracker with `install.sh`'s jailer (or the other way round), two releases, and `terraform plan` fails. For the same reason `kernel_config_url` needs `kernel_url` there. In single mode, to keep an AMI's jailer with your own firecracker, set `kernel_url` too, so `install.sh` installs none of them.
-- **Pre-baked AMI**: set `auto_install_artifacts = false`, leave URLs empty, and ship binaries/kernel at `firecracker.binary_path`, `firecracker.jailer_path`, `firecracker.kernel_path`, and `firecracker.kernel_path + ".config"`. With `privilege_mode: split`, `install.sh` still installs its pinned firecracker and jailer at its own paths (`/usr/local/bin/firecracker`, `/usr/local/bin/jailer`) over any there; its kernel rule keeps a kernel of your own.
+- **Pre-baked AMI**: set `auto_install_artifacts = false`, leave URLs empty, and ship binaries/kernel at `firecracker.binary_path`, `firecracker.jailer_path`, `firecracker.kernel_path`, and `firecracker.kernel_path + ".config"`. With `privilege_mode: split`, `install.sh` still installs its pinned firecracker and jailer at its own paths (`/usr/local/bin/firecracker`, `/usr/local/bin/jailer`) over any there; its kernel rule keeps a kernel of your own. So in split, keep `binary_path` and `jailer_path` both at those paths (to run its pair) or move both elsewhere (to run your AMI's pair). With only one moved, the node would run a firecracker and a jailer from two releases, and the plan refuses it.
 
 Firecracker nodes need a domain. This is new in this release: before it, a
 single-mode Firecracker node with no domain booted (split already needed
@@ -543,8 +544,21 @@ firecracker and jailer v1.15.1 and kernel 5.10.245 on x86_64 (or what
 already runs skips it, so it keeps those files until the next release's
 upgrade, which replaces them (they are an earlier AerolVM pin). Until then
 its stopped sandboxes are in v1.15.1's snapshot format, which a v1.18.0
-node does not load. aarch64 nodes are not affected: their pin is still
-v1.15.1 and 5.10.245.
+node does not load. Its own v1.15.1 cannot write v1.18.0's format either,
+so the cluster refuses every v1.18.0 node as a target for them, with or
+without a format conversion (`snapshotTargetFits` in
+internal/cluster/snapshot_move.go, `conversionRefusal` in
+internal/cluster/snapshot_convert.go). They cannot leave that node until
+the next release's upgrade. A drain counts them as sandboxes that cannot
+move. At the drain's deadline it stops them, and they are lost with the
+machine. So:
+
+- Once your cluster runs v1.18.0, do not add an x86_64 Firecracker node
+  on the old `ref`.
+- If you added one, do not drain or replace it before the next release's
+  upgrade.
+
+aarch64 nodes are not affected: their pin is still v1.15.1 and 5.10.245.
 
 **If the seed does not run Firecracker**, replace the Firecracker joiners
 one at a time:

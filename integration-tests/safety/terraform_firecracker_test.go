@@ -163,6 +163,15 @@ output "fc_download_mirror" {
 output "nofc_download_mirror" {
   value = templatefile("__TEMPLATE__", merge(local.base, local.firecracker_auto, { is_seed = false, with_firecracker = false, download_mirror = "https://mirror.example.com/base" }))
 }
+output "fc_split_download_mirror" {
+  value = templatefile("__TEMPLATE__", merge(local.base, local.everything, { firecracker_auto_install = false, download_mirror = "https://mirror.example.com/base" }))
+}
+output "fc_split_handoff_download_mirror" {
+  value = templatefile("__TEMPLATE__", merge(local.base, local.everything, { download_mirror = "https://mirror.example.com/base" }))
+}
+output "fc_single_no_auto_install_download_mirror" {
+  value = templatefile("__TEMPLATE__", merge(local.base, local.everything, { containerd_cfg = merge(local.everything.containerd_cfg, { privilege_mode = "single" }), firecracker_auto_install = false, download_mirror = "https://mirror.example.com/base" }))
+}
 `
 	cases := []struct {
 		name, call, kernel string // call: the install.sh call the hand-off must precede; kernel: "" for no hand-off
@@ -180,6 +189,9 @@ output "nofc_download_mirror" {
 		{"fc_download_mirror", plainCall, "/var/lib/sandboxd/firecracker/vmlinux"},
 		{"nofc_download_mirror", plainCall, ""},
 		{"joiner_join_firecracker", joinCall, ""},
+		{"fc_split_download_mirror", joinCall, ""},
+		{"fc_split_handoff_download_mirror", joinCall, "/usr/local/lib/aerolvm-firecracker/vmlinux"},
+		{"fc_single_no_auto_install_download_mirror", joinCall, ""},
 	}
 	names := make([]string, 0, len(cases))
 	for _, c := range cases {
@@ -266,10 +278,20 @@ output "nofc_download_mirror" {
 	if m, call := strings.Index(rendered["fc_download_mirror"], firecrackerHandOff("/var/lib/sandboxd/firecracker/vmlinux")+mirrorFlag), strings.Index(rendered["fc_download_mirror"], plainCall); m < 0 || m > call {
 		t.Errorf("fc_download_mirror: want %q right after the hand-off, before install.sh", mirrorFlag)
 	}
-	for _, name := range []string{"nofc_download_mirror", "joiner_firecracker", "fc_no_auto_install"} {
+	for _, name := range []string{"nofc_download_mirror", "joiner_firecracker", "fc_no_auto_install", "fc_single_no_auto_install_download_mirror"} {
 		if strings.Contains(rendered[name], "--download-mirror") {
 			t.Errorf("%s passes install.sh --download-mirror", name)
 		}
+	}
+	// Split installs install.sh's Firecracker files with no hand-off too, so
+	// it gets the mirror there as well, once, before its call.
+	const splitFlag = "INSTALL_ARGS+=(--with-firecracker)\n"
+	out := rendered["fc_split_download_mirror"]
+	if s, m, call := strings.Index(out, splitFlag), strings.Index(out, mirrorFlag), strings.Index(out, joinCall); strings.Count(out, mirrorFlag) != 1 || s < 0 || s > m || m > call {
+		t.Errorf("fc_split_download_mirror: want %q once, after %q and before install.sh", mirrorFlag, splitFlag)
+	}
+	if out := rendered["fc_split_handoff_download_mirror"]; strings.Count(out, mirrorFlag) != 1 || !strings.Contains(out, firecrackerHandOff("/usr/local/lib/aerolvm-firecracker/vmlinux")+mirrorFlag) {
+		t.Errorf("fc_split_handoff_download_mirror: want %q once, right after the hand-off", mirrorFlag)
 	}
 }
 
@@ -358,7 +380,11 @@ func TestTerraformFirecrackerValidation(t *testing.T) {
 //   - where install.sh installs its pinned firecracker and jailer (always in
 //     split; in single under the hand-off's guard), binary_url and
 //     jailer_url are set together, and kernel_config_url needs kernel_url:
-//     one alone would pair a file with one from another release.
+//     one alone would pair a file with one from another release;
+//   - in split with no hand-off and no binary_url, install.sh puts its pair
+//     at its own paths (FIRECRACKER_BIN and JAILER_BIN, which
+//     privilege_mode.tf must name as install.sh does), so binary_path and
+//     jailer_path are both those paths or neither.
 func TestTerraformFirecrackerPlanChecks(t *testing.T) {
 	if _, err := exec.LookPath("terraform"); err != nil {
 		t.Skip("terraform not on PATH")
@@ -376,9 +402,17 @@ func TestTerraformFirecrackerPlanChecks(t *testing.T) {
 		}
 		rest = rest[i+len(p):]
 	}
-	for _, needle := range []string{"local.has_domain", "var.firecracker.jailer_url", "var.firecracker.kernel_config_url"} {
+	for _, needle := range []string{"local.has_domain", "var.firecracker.jailer_url", "var.firecracker.kernel_config_url", "local.install_sh_jailer_bin"} {
 		if !slices.ContainsFunc(pres, func(p string) bool { return strings.Contains(p, needle) }) {
 			t.Fatalf("validate_cluster_ops has no Firecracker precondition on %s", needle)
+		}
+	}
+	install, privilege := readRepoFile(t, "scripts", "install.sh"), readRepoFile(t, "Terraform", "privilege_mode.tf")
+	for sh, tf := range map[string]string{"FIRECRACKER_BIN": "install_sh_firecracker_bin", "JAILER_BIN": "install_sh_jailer_bin"} {
+		want := regexp.MustCompile(`(?m)^` + sh + `="([^"]+)"$`).FindStringSubmatch(install)
+		got := regexp.MustCompile(`(?m)^\s*` + tf + `\s*=\s*"([^"]+)"$`).FindStringSubmatch(privilege)
+		if want == nil || got == nil || got[1] != want[1] {
+			t.Fatalf("Terraform/privilege_mode.tf %s is %v, want install.sh's %s %v", tf, got, sh, want)
 		}
 	}
 	hasDomain := regexp.MustCompile(`(?m)^\s*has_domain\s*=.*$`).FindString(readRepoFile(t, "Terraform", "dns.tf"))
@@ -434,6 +468,7 @@ resource "terraform_data" "validate_cluster_ops" {
 		noDomain = "Firecracker nodes need a domain"
 		pair     = "binary_url and jailer_url must be set together"
 		config   = "kernel_config_url needs kernel_url"
+		paths    = "binary_path and jailer_path must both be install.sh's paths"
 	)
 	bin := map[string]any{"binary_url": "https://e.com/fc", "binary_sha256": sha}
 	jail := map[string]any{"jailer_url": "https://e.com/jailer", "jailer_sha256": sha}
@@ -441,6 +476,8 @@ resource "terraform_data" "validate_cluster_ops" {
 	cfg := map[string]any{"kernel_config_url": "https://e.com/vmlinux.config", "kernel_config_sha256": sha}
 	ami := map[string]any{"auto_install_artifacts": false}
 	noJailer := map[string]any{"use_jailer": false}
+	amiBin := map[string]any{"binary_path": "/opt/aerolvm/firecracker"}
+	amiJail := map[string]any{"jailer_path": "/opt/aerolvm/jailer"}
 	with := func(parts ...map[string]any) map[string]any {
 		out := map[string]any{}
 		for _, p := range parts {
@@ -481,6 +518,10 @@ resource "terraform_data" "validate_cluster_ops" {
 		{"split, a pre-baked AMI", "split", true, domain, ami, ""},
 		{"split, every URL on a pre-baked AMI", "split", true, domain, with(bin, jail, kern, cfg, ami), ""},
 		{"split, kernel_config_url alone on a pre-baked AMI", "split", true, domain, with(cfg, ami), config},
+		// No hand-off and no binary_url: install.sh's pair stays at its paths.
+		{"split, the AMI's firecracker path alone on a pre-baked AMI", "split", true, domain, with(amiBin, ami), paths},
+		{"split, the AMI's pair paths on a pre-baked AMI", "split", true, domain, with(amiBin, amiJail, ami), ""},
+		{"split, the AMI's firecracker path alone, with the hand-off", "split", true, domain, amiBin, ""},
 	}
 	for i, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
