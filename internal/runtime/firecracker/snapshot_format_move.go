@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 )
@@ -153,10 +154,31 @@ func (d *Driver) fillSnapshotFormat(ctx context.Context, sandboxID string, m *sa
 }
 
 // setManifestSnapshotFormat writes format into the manifest at path as its
-// snapshot_format. Only that key changes: the rest is kept as raw JSON, so
-// a field this build does not know survives. The new file is synced and
-// renamed over the old one, so a crash leaves one or the other whole.
+// snapshot_format (editManifest).
 func setManifestSnapshotFormat(path string, format firecracker.SnapshotFormat) error {
+	return editManifest(path, func(fields map[string]json.RawMessage) error {
+		value, err := json.Marshal(format)
+		if err != nil {
+			return err
+		}
+		fields["snapshot_format"] = value
+		return nil
+	})
+}
+
+// manifestRewrites serializes editManifest's read, edit and rename: two
+// rewrites of one manifest at once (a move's format fill and the
+// fresh-boot back-fill) would each keep only their own key.
+var manifestRewrites sync.Mutex
+
+// editManifest changes the manifest at path in place: edit changes its
+// keys, and only those change. The rest is kept as raw JSON, so a field
+// this build does not know survives. The new file is synced and renamed
+// over the old one, so a crash leaves one or the other whole. An error
+// from edit leaves the file as it was.
+func editManifest(path string, edit func(fields map[string]json.RawMessage) error) error {
+	manifestRewrites.Lock()
+	defer manifestRewrites.Unlock()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -165,11 +187,9 @@ func setManifestSnapshotFormat(path string, format firecracker.SnapshotFormat) e
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return fmt.Errorf("decode the manifest: %w", err)
 	}
-	value, err := json.Marshal(format)
-	if err != nil {
+	if err := edit(fields); err != nil {
 		return err
 	}
-	fields["snapshot_format"] = value
 	out, err := json.MarshalIndent(fields, "", "  ")
 	if err != nil {
 		return err

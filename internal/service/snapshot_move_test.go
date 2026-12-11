@@ -323,9 +323,12 @@ func TestExportMoveOfARowNotStoppedIsRetryable(t *testing.T) {
 
 // The service is the snapshot half the leader calls, and the Firecracker
 // driver the daemon hands it (SetFirecrackerRuntime) is the runtime half.
+// The driver also writes down fresh-boot facts: the back-fill finds it by a
+// type assertion, which would quietly find nothing if the method went.
 var (
 	_ cluster.SnapshotMoveHandler = (*Service)(nil)
 	_ snapshotMover               = (*fcruntime.Driver)(nil)
+	_ freshBootFactsRecorder      = (*fcruntime.Driver)(nil)
 )
 
 // fakeGvisorMoveRuntime is the containerd driver's half of a gVisor move:

@@ -335,6 +335,27 @@ func TestTemplateResolverAdapter_Resolve(t *testing.T) {
 	if _, err := a.Resolve(ctx, "does-not-exist"); err == nil {
 		t.Fatalf("expected not-found error")
 	}
+
+	// ResolveRecord reads the same row as Resolve, and refuses the same
+	// rows; it only skips the fetch (resolve_ensure_local_error).
+	for _, id := range []string{"tpl-ready", "tpl-snap", "tpl-rw", "tpl-sick", "tpl-saved"} {
+		want, _ := sized.Resolve(ctx, id)
+		got, err := sized.ResolveRecord(ctx, id)
+		if err != nil || *got != *want {
+			t.Fatalf("ResolveRecord(%s) = %+v, %v; want %+v", id, got, err, want)
+		}
+	}
+	for _, id := range []string{"tpl-pending", "tpl-no-rootfs"} {
+		if res, err := a.ResolveRecord(ctx, id); err == nil {
+			t.Fatalf("ResolveRecord(%s) = %+v; want the error Resolve gives", id, res)
+		}
+	}
+	// No row at all (a move's target without the template): no row and no
+	// error, which the driver reads as gone (its "unknown"), not the store's
+	// not-found, which it would count as a failed read on every start.
+	if res, err := a.ResolveRecord(ctx, "does-not-exist"); res != nil || err != nil {
+		t.Fatalf("ResolveRecord(does-not-exist) = %+v, %v; want nil, nil", res, err)
+	}
 }
 
 func TestFirecrackerRootfsAdapter_BuildSuccess(t *testing.T) {

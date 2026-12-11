@@ -15,7 +15,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -693,6 +695,75 @@ func TestRun_ProbesFirecrackerOnlyWhenEnabled(t *testing.T) {
 			}
 			if servingInProbe.Load() {
 				t.Fatal("Run reported serving before the probe returned")
+			}
+		})
+	}
+}
+
+// A Firecracker node writes down its template sandboxes' fresh-boot facts
+// once per start, before the start's template sweeps can save a template
+// again and before Run reports serving (a create's report or a rebuild
+// request could save one). A node without Firecracker does neither.
+func TestRun_BackfillsFreshBootFactsBeforeAnyTemplateSave(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		want    []string
+	}{
+		{name: "firecracker on", enabled: true, want: []string{"back-fill", "sweeps"}},
+		{name: "firecracker off", enabled: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths := setBaseRunEnv(t)
+			if tc.enabled {
+				t.Setenv("SB_ENABLE_FIRECRACKER", "true")
+				t.Setenv("SB_FIRECRACKER_BINARY", "/bin/true")
+				t.Setenv("SB_JAILER_BINARY", "/bin/true")
+				t.Setenv("SB_FIRECRACKER_KERNEL", paths.firecrackerKernel)
+				t.Setenv("SB_FIRECRACKER_RUN_DIR", paths.firecrackerRunDir)
+				t.Setenv("SB_FIRECRACKER_TEMPLATES_DIR", paths.templatesDir)
+				t.Setenv("SB_FIRECRACKER_USE_JAILER", "false")
+				t.Setenv("SB_FIRECRACKER_TAP_BASE_CIDR", "172.19.0.0/30")
+				t.Setenv("SB_FIRECRACKER_TAP_POOL_SIZE", "1")
+				t.Setenv("SB_FIRECRACKER_SKOPEO_BIN", "/bin/true")
+				t.Setenv("SB_FIRECRACKER_UMOCI_BIN", "/bin/true")
+				t.Setenv("SB_FIRECRACKER_MKFS_BIN", "/bin/true")
+			}
+			sock := filepath.Join(shortDir(t), "live.sock")
+			t.Setenv("SB_LIVENESS_SOCKET", sock)
+			var mu sync.Mutex
+			var events []string
+			var servingFirst atomic.Bool
+			note := func(e string) {
+				if livezServing(sock) {
+					servingFirst.Store(true)
+				}
+				mu.Lock()
+				events = append(events, e)
+				mu.Unlock()
+			}
+			oldBackfill, oldSweeps := backfillFreshBootFactsAtBoot, templateSweepsAtBoot
+			backfillFreshBootFactsAtBoot = func(svc *service.Service, ctx context.Context) {
+				note("back-fill")
+				oldBackfill(svc, ctx)
+			}
+			templateSweepsAtBoot = func(svc *service.Service, ctx context.Context) {
+				note("sweeps")
+				oldSweeps(svc, ctx)
+			}
+			t.Cleanup(func() { backfillFreshBootFactsAtBoot, templateSweepsAtBoot = oldBackfill, oldSweeps })
+
+			served, err := runUntilServing(t, 0, nil, nil)
+			if err != nil || !served {
+				t.Fatalf("Run = %v, served %v", err, served)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(events, tc.want) {
+				t.Fatalf("boot ran %v, want %v", events, tc.want)
+			}
+			if servingFirst.Load() {
+				t.Fatal("Run reported serving before the back-fill and the sweeps")
 			}
 		})
 	}

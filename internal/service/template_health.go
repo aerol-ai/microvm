@@ -362,6 +362,34 @@ func (s *Service) lockTemplateSnapshot(templateID string) func() {
 	}
 }
 
+// tryLockTemplateSnapshot is lockTemplateSnapshot without the wait: false,
+// with nothing held, while a save of the template holds the lock.
+func (s *Service) tryLockTemplateSnapshot(templateID string) (func(), bool) {
+	s.templateSnapshotLocksMu.Lock()
+	if s.templateSnapshotLocks == nil {
+		s.templateSnapshotLocks = make(map[string]*templateSnapshotLock)
+	}
+	l := s.templateSnapshotLocks[templateID]
+	if l == nil {
+		l = &templateSnapshotLock{}
+		s.templateSnapshotLocks[templateID] = l
+	}
+	if !l.mu.TryLock() {
+		s.templateSnapshotLocksMu.Unlock()
+		return nil, false
+	}
+	l.refs++
+	s.templateSnapshotLocksMu.Unlock()
+	return func() {
+		l.mu.Unlock()
+		s.templateSnapshotLocksMu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(s.templateSnapshotLocks, templateID)
+		}
+		s.templateSnapshotLocksMu.Unlock()
+	}, true
+}
+
 // templateSnapshotLock is one template's lock and the number of callers
 // holding or waiting on it.
 type templateSnapshotLock struct {
