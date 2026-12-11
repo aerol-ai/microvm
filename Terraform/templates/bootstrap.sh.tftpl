@@ -293,12 +293,13 @@ INSTALL_ARGS+=(--with-firecracker)
 # Firecracker's files (plans/firecracker-v1.18-kvm.md D11): install.sh puts
 # the firecracker, jailer, guest kernel and kernel config it pins for this
 # CPU type at this node's paths, each checked against its SHA-256, and it
-# falls back to its download mirror. This script names no Firecracker
-# version, so a new pin in install.sh changes no node's user data and
-# replaces no node. Section 2d puts an operator's own file over a pinned one
+# falls back to its download mirror: download_mirror when it is set (for
+# every file install.sh downloads on this node), else its own default. This
+# script names no Firecracker version, so a new pin in install.sh changes no
+# node's user data and replaces no node. Section 2d puts an operator's own file over a pinned one
 # where a URL is set. binary_url and jailer_url are both set or both empty
-# here (the firecracker variable refuses one alone), so firecracker and the
-# jailer always come from one release. In split the block above passes
+# here (the plan refuses one alone, validate_cluster_ops), so firecracker and
+# the jailer always come from one release. In split the block above passes
 # --with-firecracker too; install.sh takes it twice.
 INSTALL_ARGS+=(
   --with-firecracker
@@ -306,6 +307,9 @@ INSTALL_ARGS+=(
   --firecracker-jailer-path '${firecracker_jailer_path}'
   --firecracker-kernel-path '${firecracker_kernel_path}'
 )
+%{ if download_mirror != "" ~}
+INSTALL_ARGS+=(--download-mirror '${download_mirror}')
+%{ endif ~}
 %{ endif ~}
 %{ if ingress_proxy_routing == true ~}
 INSTALL_ARGS+=(--ingress-proxy-routing)

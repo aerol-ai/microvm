@@ -279,3 +279,68 @@ func dropOwners(task map[string]any) map[string]any {
 	}
 	return out
 }
+
+// Every download of a pinned Firecracker file in configure-ops.yml is
+// checked against its pin: get_url refuses a file whose SHA-256 differs
+// before it is used. TestAnsibleFirecrackerKernelRule runs the kernel's two
+// downloads; the release tarball's sits in a block it does not run, so this
+// reads it, and every other get_url of a pinned URL, from the play.
+func TestAnsibleFirecrackerPinnedDownloadsAreChecked(t *testing.T) {
+	src := readRepoFile(t, "Ansible", "playbooks", "configure-ops.yml")
+	var plays []struct {
+		Tasks []map[string]any `yaml:"tasks"`
+	}
+	if err := yaml.Unmarshal([]byte(src), &plays); err != nil || len(plays) != 1 {
+		t.Fatalf("configure-ops.yml: %d plays, %v", len(plays), err)
+	}
+	// get_url's arguments by task name, from every block, rescue and always.
+	downloads := map[string]map[string]any{}
+	var walk func(tasks []any)
+	walk = func(tasks []any) {
+		for _, v := range tasks {
+			task, ok := v.(map[string]any)
+			if !ok {
+				continue
+			}
+			if args, ok := task["ansible.builtin.get_url"].(map[string]any); ok {
+				downloads[fmt.Sprint(task["name"])] = args
+			}
+			for _, k := range []string{"block", "rescue", "always"} {
+				if sub, ok := task[k].([]any); ok {
+					walk(sub)
+				}
+			}
+		}
+	}
+	all := make([]any, 0, len(plays[0].Tasks))
+	for _, task := range plays[0].Tasks {
+		all = append(all, task)
+	}
+	walk(all)
+
+	want := map[string]string{
+		"Download Firecracker release tarball":    "sha256:{{ firecracker_pin.sha256 }}",
+		"Download the pinned guest kernel config": "sha256:{{ firecracker_pin.kernel_config_sha256 }}",
+		"Download the pinned guest kernel":        "sha256:{{ firecracker_pin.kernel_sha256 }}",
+	}
+	for name, checksum := range want {
+		args, ok := downloads[name]
+		if !ok {
+			t.Errorf("configure-ops.yml has no get_url task %q", name)
+			continue
+		}
+		if got := fmt.Sprint(args["checksum"]); got != checksum {
+			t.Errorf("%q: checksum %q, want %q", name, got, checksum)
+		}
+	}
+	// A pinned URL in any other task needs its pin too.
+	for name, args := range downloads {
+		url := fmt.Sprint(args["url"])
+		if _, listed := want[name]; listed || !(strings.Contains(url, "firecracker_release_base") || strings.Contains(url, "firecracker_kernel_default_url")) {
+			continue
+		}
+		if !strings.Contains(fmt.Sprint(args["checksum"]), "firecracker_pin.") {
+			t.Errorf("%q downloads the pinned %s with no checksum against firecracker_pin", name, url)
+		}
+	}
+}

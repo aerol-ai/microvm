@@ -383,6 +383,25 @@ resource "terraform_data" "validate_cluster_ops" {
       error_message = "Firecracker nodes need a domain (ingress.domain_name in config/cluster.yml): with no domain the bootstrap runs install.sh --local, which does not set up Firecracker. Set a domain, or turn Firecracker off (nodes[*].with_firecracker, default_with_firecracker)."
     }
 
+    # firecracker.binary_url and jailer_url each name one program, not a
+    # release tarball. Where install.sh puts its pinned pair in
+    # (local.firecracker_from_install_sh), one URL alone would replace one
+    # of the pair and leave a firecracker and a jailer from two releases.
+    # Split always runs the jailer, so there the mixed pair runs.
+    precondition {
+      condition     = !local.firecracker_from_install_sh || (var.firecracker.binary_url == "") == (var.firecracker.jailer_url == "")
+      error_message = "firecracker.binary_url and jailer_url must be set together here, each with its SHA-256, or both left empty. install.sh installs its pinned firecracker and jailer as a pair on this cluster's Firecracker nodes (always with privilege_mode: split, and in single with auto_install_artifacts true and binary_url or kernel_url empty), and one URL alone replaces only one of them: the node would run a firecracker and a jailer from different releases. In single mode, to keep your AMI's jailer with your own firecracker, set kernel_url too (install.sh then installs none of them), or set auto_install_artifacts = false."
+    }
+
+    # A pinned kernel comes with its pinned config (install.sh, and Ansible
+    # since plans/firecracker-v1.18-kvm.md D11). A config URL with no kernel
+    # URL would put another kernel's config beside it, and sandboxd reads
+    # that config to prove the kernel's vmgenid support.
+    precondition {
+      condition     = !local.firecracker_from_install_sh || var.firecracker.kernel_config_url == "" || var.firecracker.kernel_url != ""
+      error_message = "firecracker.kernel_config_url needs kernel_url here: install.sh installs its pinned guest kernel with its own config (always with privilege_mode: split, and in single with auto_install_artifacts true), and your config would then describe another kernel. Set kernel_url too (with kernel_sha256), or remove kernel_config_url."
+    }
+
     precondition {
       condition = (
         local.containerd_cfg.buildkit_rootless != "true"

@@ -412,8 +412,11 @@ download_mirror = "https://aerolvm-downloads.s3.us-east-1.amazonaws.com"
   values pinned in `install.sh`, whichever source served them. Your own
   Firecracker files are checked against the SHA-256 you set with each URL.
 - **Firecracker's pinned files** are not the bootstrap's to download:
-  `install.sh` installs them, checked against its own SHA-256 pins, and falls
-  back to its own mirror (below).
+  `install.sh` installs them, checked against its own SHA-256 pins. Where the
+  bootstrap hands them to `install.sh`, it passes `--download-mirror` with
+  this mirror, so `install.sh` falls back to it for those files and for every
+  other file it downloads on that node. Unset, `install.sh` falls back to its
+  own default mirror (below).
 - **The mirror.** The public one above is filled by `scripts/mirror-sync.sh`
   and by each release (`.github/workflows/release.yml`). You can run your own
   copy of it and point `download_mirror` there.
@@ -450,13 +453,14 @@ making operators smuggle everything through `extra_user_data`.
 3. Choose one of three bootstrap modes:
 
 - **`install.sh`'s pins (default)**: leave `firecracker.binary_url`, `jailer_url`, and `kernel_url` empty and keep `auto_install_artifacts = true` (default). The bootstrap passes `--with-firecracker` and the node's `binary_path`, `jailer_path` and `kernel_path` to `install.sh`, which installs the Firecracker release, jailer, guest kernel and kernel config it pins for the node's CPU type (x86_64 or aarch64), each checked against a pinned SHA-256, with its own download mirror as a fallback. Terraform names no Firecracker version, so a new pin in `install.sh` changes no node's start script and replaces no node; move running nodes to new pins with `aerolvm upgrade`. `firecracker.version`, `kernel_ci_version` and `kernel_version` are refused at plan time: they are no longer read.
-- **Custom artifact URLs**: set `firecracker.binary_url`, `firecracker.jailer_url`, and `firecracker.kernel_url` (and optional `kernel_config_url`), each with its SHA-256 in `binary_sha256`, `jailer_sha256`, `kernel_sha256` and `kernel_config_sha256` (64 lowercase hex digits). `kernel_config_sha256` is needed with `kernel_url` alone too, since the bootstrap then downloads `<kernel_url>.config`. The bootstrap downloads each file and stops if it does not match its SHA-256. A URL without its SHA-256 (or a SHA-256 without its URL) fails `terraform plan`. A URL you set replaces that one file; with `binary_url` or `kernel_url` empty, `install.sh` first installs its pinned files, and yours go over them. `binary_url` and `jailer_url` each name one program, not a release tarball, so in that case set both or neither: one alone would run your firecracker with `install.sh`'s jailer (or the other way round), two releases, and `terraform plan` fails. To keep an AMI's jailer with your own firecracker, set `kernel_url` too, so `install.sh` installs nothing.
-- **Pre-baked AMI**: set `auto_install_artifacts = false`, leave URLs empty, and ship binaries/kernel at `firecracker.binary_path`, `firecracker.jailer_path`, `firecracker.kernel_path`, and `firecracker.kernel_path + ".config"`.
+- **Custom artifact URLs**: set `firecracker.binary_url`, `firecracker.jailer_url`, and `firecracker.kernel_url` (and optional `kernel_config_url`), each with its SHA-256 in `binary_sha256`, `jailer_sha256`, `kernel_sha256` and `kernel_config_sha256` (64 lowercase hex digits). `kernel_config_sha256` is needed with `kernel_url` alone too, since the bootstrap then downloads `<kernel_url>.config`. The bootstrap downloads each file and stops if it does not match its SHA-256. A URL without its SHA-256 (or a SHA-256 without its URL) fails `terraform plan`. A URL you set replaces that one file. `install.sh` first installs its pinned files, and yours go over them, when `binary_url` or `kernel_url` is empty, and always with `privilege_mode: split` (its split setup installs them on every Firecracker node). `binary_url` and `jailer_url` each name one program, not a release tarball, so in those cases set both or neither: one alone would run your firecracker with `install.sh`'s jailer (or the other way round), two releases, and `terraform plan` fails. For the same reason `kernel_config_url` needs `kernel_url` there. In single mode, to keep an AMI's jailer with your own firecracker, set `kernel_url` too, so `install.sh` installs none of them.
+- **Pre-baked AMI**: set `auto_install_artifacts = false`, leave URLs empty, and ship binaries/kernel at `firecracker.binary_path`, `firecracker.jailer_path`, `firecracker.kernel_path`, and `firecracker.kernel_path + ".config"`. With `privilege_mode: split`, `install.sh` still installs its pinned firecracker and jailer at its own paths (`/usr/local/bin/firecracker`, `/usr/local/bin/jailer`) over any there; its kernel rule keeps a kernel of your own.
 
-Firecracker nodes need a domain. `install.sh --with-firecracker` does not
-run with `--local`, which the bootstrap passes when `ingress.domain_name` is
-empty, so `terraform plan` fails for a cluster with a Firecracker node and no
-domain.
+Firecracker nodes need a domain. This is new in this release: before it, a
+single-mode Firecracker node with no domain booted (split already needed
+one). `install.sh --with-firecracker` does not run with `--local`, which the
+bootstrap passes when `ingress.domain_name` is empty, so `terraform plan` now
+fails for a cluster with a Firecracker node and no domain.
 
 Example:
 
@@ -505,18 +509,50 @@ Notes:
 The release that hands Firecracker's files to `install.sh`
 (plans/firecracker-v1.18-kvm.md D11) changes the start script of every node
 with `with_firecracker = true` once. Nodes use `user_data_replace_on_change`,
-so the next apply wants to replace each of them. A node without Firecracker
-renders the same start script as before and is not replaced. After this one
-time, a new Firecracker pin in `install.sh` replaces no node.
+so once you move to this release (a new `ref` when you use the module by
+URL, or a checkout of this release for `scripts/terraform.sh`), the next
+apply wants to replace each of them. A node without Firecracker renders the
+same start script as before and is not replaced. After this one time, a new
+Firecracker pin in `install.sh` replaces no node.
 
-1. **Never a plain `terraform apply` for this release.** Nothing in this
-   module sets `create_before_destroy`, and replacing the seed replaces
-   every node. Always apply with `-target`, and check that the plan never
-   lists `aws_instance.seed`.
-2. **Upgrade in place first** with `aerolvm upgrade`, so every node runs the
-   new release, with its Firecracker and guest kernel, before any machine
-   is replaced.
-3. **Then one Firecracker node at a time.** Empty it and delete it from the
+You do not need to replace a machine to get the new Firecracker:
+`aerolvm upgrade` installs it in place. Replacing the machines only brings
+their start scripts in line.
+
+1. **Upgrade in place first** with `aerolvm upgrade`, before you move to
+   this release in Terraform. Every node then runs the new release, with
+   its Firecracker and guest kernel.
+2. **Check whether the seed runs Firecracker.** It does when the seed's
+   entry in `nodes` has `with_firecracker = true`, or leaves it unset with
+   `default_with_firecracker = true`.
+
+**If the seed runs Firecracker, stop here** and keep your current `ref`
+until a planned rebuild of the whole cluster. Once you move to this
+release, every apply replaces the seed, and every other node with it:
+each joiner reads the seed's private IP, depends on it and is replaced with
+it (`replace_triggered_by`). `-target` does not help: Terraform also plans
+what the target depends on, so `-target` on any joiner replaces the seed
+too. Adding a node is an apply, so it rebuilds the cluster as well. Plan
+the move for when you would rebuild the cluster anyway.
+
+Until then, a node you add (on the old `ref`, with the default
+`install_script_url`) runs the newest `install.sh` and sandboxd release, and
+then its start script puts in the Firecracker files the old `ref` pins:
+firecracker and jailer v1.15.1 and kernel 5.10.245 on x86_64 (or what
+`firecracker.version` names). An `aerolvm upgrade` to the release it
+already runs skips it, so it keeps those files until the next release's
+upgrade, which replaces them (they are an earlier AerolVM pin). Until then
+its stopped sandboxes are in v1.15.1's snapshot format, which a v1.18.0
+node does not load. aarch64 nodes are not affected: their pin is still
+v1.15.1 and 5.10.245.
+
+**If the seed does not run Firecracker**, replace the Firecracker joiners
+one at a time:
+
+3. **Never a plain `terraform apply`** until every Firecracker joiner is
+   done: it replaces all of them at once. Nothing in this module sets
+   `create_before_destroy`.
+4. **One Firecracker joiner at a time.** Empty it and delete it from the
    cluster, then replace its machine:
 
    ```bash
@@ -526,20 +562,16 @@ time, a new Firecracker pin in `install.sh` replaces no node.
    scripts/terraform.sh apply -target='module.aerolvm.aws_instance.joiner["<node>"]'
    ```
 
-   Run the `drain` again until the node runs no sandboxes. A `server` or
-   `mixed` node on the one-line join path needs a new server join token in
-   `node_join_tokens` first ("Add a node later" in the AWS docs). Wait until
-   `aerolvm get nodes` shows the node again before you start the next one.
+   Check that the plan replaces only that joiner. Run the `drain` again
+   until the node runs no sandboxes. A `server` or `mixed` node on the
+   one-line join path needs a new server join token in `node_join_tokens`
+   first ("Add a node later" in the AWS docs). Wait until `aerolvm get
+   nodes` shows the node again before you start the next one. To add a node
+   before you are done, apply with `-target` on the new node too.
    `scripts/terraform.sh` runs `Terraform/root`, which calls this module as
-   `module "aerolvm"`. If you use the module by URL from your own root, write
-   `module.<name>.` with your own module name, and run `terraform` there.
-4. **The seed last.** A replaced seed runs `init` again: it starts a new
-   cluster, and every joiner is replaced with it (on the old join path, see
-   "Replacing the seed on the old path" above). So for a seed that runs
-   Firecracker, keep applying with `-target` and leave the seed to the next
-   planned rebuild. `aerolvm upgrade` has already moved it to the new
-   Firecracker in place. Until then every `terraform plan` shows the seed
-   for replacement.
+   `module "aerolvm"`. If you use the module by URL from your own root,
+   write `module.<name>.` with your own module name, and run `terraform`
+   there.
 
 ### Firecracker's jailer user
 

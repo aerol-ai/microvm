@@ -481,9 +481,12 @@ variable "firecracker" {
     or kernel_url empty, the node's install.sh installs the firecracker,
     jailer, guest kernel and kernel config it pins for the node's CPU type,
     each checked against a pinned SHA-256, at the *_path values; a URL that
-    is set then puts that one file in its place. binary_url and jailer_url
-    each name one program, so they must be set together then: one alone
-    would pair it with install.sh's other program, from another release.
+    is set then puts that one file in its place. With privilege_mode: split
+    install.sh always installs them on a Firecracker node. binary_url and
+    jailer_url each name one program, so wherever install.sh installs its
+    pair they must be set together, and kernel_config_url needs kernel_url:
+    one alone would pair a file with install.sh's other one, from another
+    release. The plan fails otherwise (validate_cluster_ops in locals.tf).
     Firecracker nodes need a domain: install.sh --local (no domain) does not
     set up Firecracker, so the plan fails without one. Terraform carries no
     Firecracker version of its own, so a new install.sh pin replaces no node
@@ -608,22 +611,6 @@ variable "firecracker" {
     ])
     error_message = "Each firecracker URL needs its SHA-256 as 64 lowercase hex digits: binary_url with binary_sha256, jailer_url with jailer_sha256, kernel_url with kernel_sha256, and kernel_config_url with kernel_config_sha256 (also when only kernel_url is set: its .config is downloaded too). The bootstrap checks each download against it. A SHA-256 with no URL to check is refused."
   }
-
-  # binary_url and jailer_url each name one program, not a release tarball.
-  # When install.sh puts Firecracker's files in (the bootstrap's guard:
-  # auto_install_artifacts, and binary_url or kernel_url empty), it installs
-  # its pinned firecracker and jailer as a pair, and a URL then replaces one
-  # of them. One URL alone would leave a firecracker and a jailer from
-  # different releases. Before this check the bootstrap never installed a
-  # jailer with binary_url set: it came from jailer_url or the AMI, which
-  # install.sh would now overwrite.
-  validation {
-    condition = (
-      !(var.firecracker.auto_install_artifacts && (var.firecracker.binary_url == "" || var.firecracker.kernel_url == ""))
-      || (var.firecracker.binary_url == "") == (var.firecracker.jailer_url == "")
-    )
-    error_message = "firecracker.binary_url and jailer_url must be set together here. With auto_install_artifacts true and binary_url or kernel_url empty, the node's install.sh installs its pinned firecracker and jailer as a pair, and one URL alone replaces only one of them: the node would run a firecracker and a jailer from different releases. Set both (each with its SHA-256) or neither. To keep your AMI's jailer with your own firecracker, set kernel_url too (install.sh then installs nothing), or set auto_install_artifacts = false."
-  }
 }
 
 ###############################################################################
@@ -717,7 +704,7 @@ variable "install_script_url" {
 # (user_data_replace_on_change). Setting it changes user_data once: the next
 # apply replaces each node.
 variable "download_mirror" {
-  description = "Download mirror the node bootstrap falls back to when a file's own source fails: AerolVM release files (install.sh, cluster-init.sh, cluster-join.sh, cluster-sign-node.sh) and the CNI plugins and BuildKit it downloads, checked against install.sh's pinned SHA-256, and an operator's Firecracker URL on GitHub's release downloads. The Firecracker files install.sh pins come through install.sh, which has its own mirror fallback. The public mirror is https://aerolvm-downloads.s3.us-east-1.amazonaws.com (scripts/mirror-sync.sh fills it). null (default): no fallback, GitHub only, as before. Setting it replaces each node once. See Terraform/README.md, \"Download mirror\"."
+  description = "Download mirror the node bootstrap falls back to when a file's own source fails: AerolVM release files (install.sh, cluster-init.sh, cluster-join.sh, cluster-sign-node.sh) and the CNI plugins and BuildKit it downloads, checked against install.sh's pinned SHA-256, and an operator's Firecracker URL on GitHub's release downloads. On a node where install.sh installs the Firecracker files it pins, install.sh gets this mirror too (--download-mirror), for those files and every other file it downloads there. The public mirror is https://aerolvm-downloads.s3.us-east-1.amazonaws.com (scripts/mirror-sync.sh fills it). null (default): no fallback, GitHub only, as before. Setting it replaces each node once. See Terraform/README.md, \"Download mirror\"."
   type        = string
   default     = null
   nullable    = true

@@ -3,6 +3,7 @@ package safety
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // plans/firecracker-v1.18-kvm.md D11: with no URL, the Terraform bootstrap
@@ -154,6 +157,12 @@ output "fc_both_urls" {
 output "fc_no_auto_install" {
   value = templatefile("__TEMPLATE__", merge(local.base, local.firecracker_auto, { is_seed = false, firecracker_auto_install = false }))
 }
+output "fc_download_mirror" {
+  value = templatefile("__TEMPLATE__", merge(local.base, local.firecracker_auto, { is_seed = false, download_mirror = "https://mirror.example.com/base" }))
+}
+output "nofc_download_mirror" {
+  value = templatefile("__TEMPLATE__", merge(local.base, local.firecracker_auto, { is_seed = false, with_firecracker = false, download_mirror = "https://mirror.example.com/base" }))
+}
 `
 	cases := []struct {
 		name, call, kernel string // call: the install.sh call the hand-off must precede; kernel: "" for no hand-off
@@ -168,6 +177,8 @@ output "fc_no_auto_install" {
 		{"fc_kernel_url_only", plainCall, "/var/lib/sandboxd/firecracker/vmlinux"},
 		{"fc_both_urls", plainCall, ""},
 		{"fc_no_auto_install", plainCall, ""},
+		{"fc_download_mirror", plainCall, "/var/lib/sandboxd/firecracker/vmlinux"},
+		{"nofc_download_mirror", plainCall, ""},
 		{"joiner_join_firecracker", joinCall, ""},
 	}
 	names := make([]string, 0, len(cases))
@@ -217,8 +228,8 @@ output "fc_no_auto_install" {
 			}
 		})
 	}
-	// With binary_url and jailer_url set (the firecracker variable refuses one
-	// alone here), install.sh puts in its pinned kernel and its pinned pair, and
+	// With binary_url and jailer_url set (the plan refuses one alone here,
+	// TestTerraformFirecrackerPlanChecks), install.sh puts in its pinned kernel and its pinned pair, and
 	// the operator's pair replaces that pair after it: both programs are the
 	// operator's, never one of each.
 	pair := rendered["fc_binary_and_jailer_urls"]
@@ -227,17 +238,37 @@ output "fc_no_auto_install" {
 			t.Errorf("fc_binary_and_jailer_urls: %q is missing or comes before install.sh, which would then replace it", dest)
 		}
 	}
-	// An operator's URL is checked against its SHA-256 before it goes in
-	// place (fixture "x" values).
+	// Each operator download is checked against its SHA-256 between the
+	// download and the install: the five blocks of section 2d, whole, with the
+	// fixture's "x" values. The config has two (kernel_config_url, else
+	// <kernel_url>.config), told apart by what they download.
 	op := rendered["joiner_join_firecracker"]
-	for _, f := range []struct{ tmp, dest string }{
-		{"/tmp/firecracker.bin", "install -m 0755 /tmp/firecracker.bin 'x'"},
-		{"/tmp/jailer.bin", "install -m 0755 /tmp/jailer.bin 'x'"},
-		{"/tmp/vmlinux", "install -m 0644 /tmp/vmlinux 'x'"},
-		{"/tmp/vmlinux.config", "install -m 0644 /tmp/vmlinux.config 'x.config'"},
+	for _, f := range []struct{ url, tmp, dest string }{
+		{"x", "/tmp/firecracker.bin", "install -m 0755 /tmp/firecracker.bin 'x'"},
+		{"x", "/tmp/jailer.bin", "install -m 0755 /tmp/jailer.bin 'x'"},
+		{"x", "/tmp/vmlinux", "install -m 0644 /tmp/vmlinux 'x'"},
+		{"x", "/tmp/vmlinux.config", "install -m 0644 /tmp/vmlinux.config 'x.config'"},
+		{"x.config", "/tmp/vmlinux.config", "install -m 0644 /tmp/vmlinux.config 'x.config'"},
 	} {
-		if want := "  echo 'x  " + f.tmp + "' | sha256sum -c -\n  " + f.dest + "\n"; !strings.Contains(op, want) {
-			t.Errorf("the operator's %s is not checked against its SHA-256 before it is installed: want %q", f.tmp, want)
+		want := "  curl_download '" + f.url + "' -o " + f.tmp + "\n  echo 'x  " + f.tmp + "' | sha256sum -c -\n  " + f.dest + "\n"
+		if !strings.Contains(op, want) {
+			t.Errorf("the operator's %s from %s is not checked against its SHA-256 before it is installed: want %q", f.tmp, f.url, want)
+		}
+	}
+	// The same for kernel_url alone, as a node renders it: its .config is
+	// downloaded beside it and checked against kernel_config_sha256.
+	if want := "  curl_download 'https://example.com/vmlinux.config' -o /tmp/vmlinux.config\n  echo '" + sha + "  /tmp/vmlinux.config' | sha256sum -c -\n  install -m 0644 /tmp/vmlinux.config '/var/lib/sandboxd/firecracker/vmlinux.config'\n"; !strings.Contains(rendered["fc_kernel_url_only"], want) {
+		t.Errorf("fc_kernel_url_only: <kernel_url>.config is not checked against kernel_config_sha256: want %q", want)
+	}
+	// install.sh gets download_mirror on a node it installs Firecracker for,
+	// before its call; a node without Firecracker renders no such flag.
+	const mirrorFlag = "INSTALL_ARGS+=(--download-mirror 'https://mirror.example.com/base')\n"
+	if m, call := strings.Index(rendered["fc_download_mirror"], firecrackerHandOff("/var/lib/sandboxd/firecracker/vmlinux")+mirrorFlag), strings.Index(rendered["fc_download_mirror"], plainCall); m < 0 || m > call {
+		t.Errorf("fc_download_mirror: want %q right after the hand-off, before install.sh", mirrorFlag)
+	}
+	for _, name := range []string{"nofc_download_mirror", "joiner_firecracker", "fc_no_auto_install"} {
+		if strings.Contains(rendered[name], "--download-mirror") {
+			t.Errorf("%s passes install.sh --download-mirror", name)
 		}
 	}
 }
@@ -265,7 +296,6 @@ func TestTerraformFirecrackerValidation(t *testing.T) {
 	const (
 		gone    = "are no longer used"
 		needSHA = "needs its SHA-256"
-		pair    = "binary_url and jailer_url must be set together"
 	)
 	cases := []struct {
 		name string
@@ -285,20 +315,10 @@ func TestTerraformFirecrackerValidation(t *testing.T) {
 		{"kernel_config_url without its SHA-256", map[string]any{"kernel_config_url": "https://e.com/vmlinux.config"}, needSHA},
 		{"a SHA-256 in capitals", map[string]any{"binary_url": "https://e.com/fc", "binary_sha256": strings.ToUpper(sha)}, needSHA},
 		{"a short SHA-256", map[string]any{"binary_url": "https://e.com/fc", "binary_sha256": sha[:63]}, needSHA},
-		{"a SHA-256 that breaks out of its quotes", map[string]any{"binary_url": "https://e.com/fc", "binary_sha256": sha[:60] + "' ;x"}, needSHA},
+		{"a SHA-256 that breaks out of its quotes", map[string]any{"binary_url": "https://e.com/fc", "binary_sha256": sha + "' ;x"}, needSHA},
+		{"a SHA-256 after other text", map[string]any{"binary_url": "https://e.com/fc", "binary_sha256": "x" + sha}, needSHA},
 		{"a SHA-256 with no URL", map[string]any{"jailer_sha256": sha}, needSHA},
-		// Each URL is one program. With install.sh installing its pinned pair,
-		// one URL alone would run a firecracker and a jailer from two releases.
-		{"binary_url alone", map[string]any{"binary_url": "https://e.com/fc", "binary_sha256": sha}, pair},
-		{"jailer_url alone", map[string]any{"jailer_url": "https://e.com/jailer", "jailer_sha256": sha}, pair},
-		{"jailer_url and kernel_url", map[string]any{"jailer_url": "https://e.com/jailer", "jailer_sha256": sha,
-			"kernel_url": "https://e.com/vmlinux", "kernel_sha256": sha, "kernel_config_sha256": sha}, pair},
-		{"binary_url alone, jailer off", map[string]any{"binary_url": "https://e.com/fc", "binary_sha256": sha, "use_jailer": false}, pair},
-		{"binary_url and jailer_url", map[string]any{"binary_url": "https://e.com/fc", "binary_sha256": sha, "jailer_url": "https://e.com/jailer", "jailer_sha256": sha}, ""},
-		// No install.sh hand-off: the jailer comes from the AMI, as before.
-		{"binary_url and kernel_url (the AMI's jailer)", map[string]any{"binary_url": "https://e.com/fc", "binary_sha256": sha,
-			"kernel_url": "https://e.com/vmlinux", "kernel_sha256": sha, "kernel_config_sha256": sha}, ""},
-		{"binary_url alone on a pre-baked AMI", map[string]any{"binary_url": "https://e.com/fc", "binary_sha256": sha, "auto_install_artifacts": false}, ""},
+		{"binary_url with its SHA-256", map[string]any{"binary_url": "https://e.com/fc", "binary_sha256": sha}, ""},
 		{"kernel_url with both SHA-256s", map[string]any{"kernel_url": "https://e.com/vmlinux", "kernel_sha256": sha, "kernel_config_sha256": sha}, ""},
 		{"every URL with its SHA-256", map[string]any{"binary_url": "https://e.com/fc", "binary_sha256": sha, "jailer_url": "https://e.com/jailer",
 			"jailer_sha256": sha, "kernel_url": "https://e.com/vmlinux", "kernel_sha256": sha, "kernel_config_url": "https://e.com/vmlinux.config",
@@ -329,78 +349,146 @@ func TestTerraformFirecrackerValidation(t *testing.T) {
 	}
 }
 
-// A Firecracker node with no domain fails the plan. With no domain the
-// bootstrap runs install.sh --local, and install.sh refuses
-// --with-firecracker with --local, so the node would fail at first boot.
-// The fixture holds validate_cluster_ops's precondition and the real
-// any_firecracker and has_domain lines, beside stand-ins for what they read.
-func TestTerraformFirecrackerNeedsADomain(t *testing.T) {
+// validate_cluster_ops's Firecracker preconditions, on a fixture that holds
+// them with the real Terraform/privilege_mode.tf (split_mode, any_firecracker,
+// firecracker_from_install_sh), the real firecracker variable and the real
+// has_domain line, beside stand-ins for the rest:
+//   - a Firecracker node needs a domain: with none the bootstrap runs
+//     install.sh --local, which refuses --with-firecracker;
+//   - where install.sh installs its pinned firecracker and jailer (always in
+//     split; in single under the hand-off's guard), binary_url and
+//     jailer_url are set together, and kernel_config_url needs kernel_url:
+//     one alone would pair a file with one from another release.
+func TestTerraformFirecrackerPlanChecks(t *testing.T) {
 	if _, err := exec.LookPath("terraform"); err != nil {
 		t.Skip("terraform not on PATH")
 	}
 	block := hclBlock(readRepoFile(t, "Terraform", "locals.tf"), `resource "terraform_data" "validate_cluster_ops" {`)
-	var pre string
+	var pres []string
 	for rest := block; ; {
 		i := strings.Index(rest, "precondition {")
 		if i < 0 {
 			break
 		}
 		p := hclBlock(rest[i:], "precondition {")
-		if strings.Contains(p, "local.any_firecracker") {
-			pre = p
-			break
+		if strings.Contains(p, "local.any_firecracker") || strings.Contains(p, "local.firecracker_from_install_sh") {
+			pres = append(pres, p)
 		}
 		rest = rest[i+len(p):]
 	}
-	if pre == "" {
-		t.Fatal("validate_cluster_ops has no precondition on local.any_firecracker")
-	}
-	if !strings.Contains(pre, "local.has_domain") {
-		t.Fatalf("the Firecracker precondition does not read local.has_domain:\n%s", pre)
-	}
-	line := func(src, name string) string {
-		m := regexp.MustCompile(`(?m)^\s*` + name + `\s*=.*$`).FindString(src)
-		if m == "" {
-			t.Fatalf("no %s line", name)
+	for _, needle := range []string{"local.has_domain", "var.firecracker.jailer_url", "var.firecracker.kernel_config_url"} {
+		if !slices.ContainsFunc(pres, func(p string) bool { return strings.Contains(p, needle) }) {
+			t.Fatalf("validate_cluster_ops has no Firecracker precondition on %s", needle)
 		}
-		return m
 	}
-	anyFC := line(readRepoFile(t, "Terraform", "privilege_mode.tf"), "any_firecracker")
-	hasDomain := line(readRepoFile(t, "Terraform", "dns.tf"), "has_domain")
+	hasDomain := regexp.MustCompile(`(?m)^\s*has_domain\s*=.*$`).FindString(readRepoFile(t, "Terraform", "dns.tf"))
+	if hasDomain == "" {
+		t.Fatal("Terraform/dns.tf has no has_domain line")
+	}
+	var cluster struct {
+		Wasm struct {
+			ModulesDir string `yaml:"modules_dir"`
+			CacheDir   string `yaml:"cache_dir"`
+		} `yaml:"wasm"`
+	}
+	if err := yaml.Unmarshal([]byte(readRepoFile(t, "config", "cluster.yml")), &cluster); err != nil {
+		t.Fatal(err)
+	}
 
 	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "main.tf"), `variable "nodes_resolved" { type = any }
+	writeFile(t, filepath.Join(dir, "privilege_mode.tf"), readRepoFile(t, "Terraform", "privilege_mode.tf"))
+	writeFile(t, filepath.Join(dir, "firecracker.tf"), hclBlock(readRepoFile(t, "Terraform", "variables.tf"), `variable "firecracker" {`)+"\n")
+	writeFile(t, filepath.Join(dir, "main.tf"), fmt.Sprintf(`variable "mode" { type = string }
+variable "fc" { type = bool }
 variable "domain_name" { type = string }
+variable "one_line_join" {
+  type    = bool
+  default = true
+}
+variable "extra_sandboxd_env" {
+  type    = map(string)
+  default = {}
+}
 locals {
-  nodes_resolved = var.nodes_resolved
-  domain_name    = var.domain_name
-`+anyFC+"\n"+hasDomain+`
+  containerd_cfg   = { privilege_mode = var.mode, native_netns_pool_enabled = "true" }
+  container_engine = "containerd"
+  wasm_cfg         = { enabled = "false", modules_dir = %q, cache_dir = %q }
+  nodes_resolved = {
+    srv = { with_firecracker = false, with_isolate = false, sandboxd_env = {} }
+    wrk = { with_firecracker = var.fc, with_isolate = false, sandboxd_env = {} }
+  }
+  domain_name = var.domain_name
+%s
 }
 resource "terraform_data" "validate_cluster_ops" {
   lifecycle {
-`+pre+`
+%s
   }
 }
-`)
+`, cluster.Wasm.ModulesDir, cluster.Wasm.CacheDir, hasDomain, strings.Join(pres, "\n")))
 	terraformRun(t, dir, "init", "-backend=false", "-input=false")
 
-	const want = "Firecracker nodes need a domain"
-	srvOnly := map[string]any{"srv": map[string]any{"with_firecracker": false}}
-	withWorker := map[string]any{"srv": map[string]any{"with_firecracker": false}, "wrk": map[string]any{"with_firecracker": true}}
+	const (
+		sha      = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		domain   = "aerolvm.example.com"
+		noDomain = "Firecracker nodes need a domain"
+		pair     = "binary_url and jailer_url must be set together"
+		config   = "kernel_config_url needs kernel_url"
+	)
+	bin := map[string]any{"binary_url": "https://e.com/fc", "binary_sha256": sha}
+	jail := map[string]any{"jailer_url": "https://e.com/jailer", "jailer_sha256": sha}
+	kern := map[string]any{"kernel_url": "https://e.com/vmlinux", "kernel_sha256": sha, "kernel_config_sha256": sha}
+	cfg := map[string]any{"kernel_config_url": "https://e.com/vmlinux.config", "kernel_config_sha256": sha}
+	ami := map[string]any{"auto_install_artifacts": false}
+	noJailer := map[string]any{"use_jailer": false}
+	with := func(parts ...map[string]any) map[string]any {
+		out := map[string]any{}
+		for _, p := range parts {
+			maps.Copy(out, p)
+		}
+		return out
+	}
 	cases := []struct {
-		name   string
-		nodes  map[string]any
-		domain string
-		want   string // "" passes
+		name, mode string
+		fc         bool
+		domain     string
+		set        map[string]any
+		want       string // "" passes
 	}{
-		{"Firecracker with a domain", withWorker, "aerolvm.example.com", ""},
-		{"Firecracker without a domain", withWorker, "", want},
-		{"no Firecracker without a domain (local mode)", srvOnly, "", ""},
-		{"no Firecracker with a domain", srvOnly, "aerolvm.example.com", ""},
+		{"Firecracker with a domain", "single", true, domain, nil, ""},
+		{"Firecracker without a domain", "single", true, "", nil, noDomain},
+		{"no Firecracker without a domain (local mode)", "single", false, "", nil, ""},
+		{"no Firecracker with a domain", "single", false, domain, nil, ""},
+
+		// Single: install.sh installs its pair under the hand-off's guard.
+		{"binary_url alone", "single", true, domain, bin, pair},
+		{"jailer_url alone", "single", true, domain, jail, pair},
+		{"jailer_url and kernel_url", "single", true, domain, with(jail, kern), pair},
+		{"binary_url alone, jailer off", "single", true, domain, with(bin, noJailer), pair},
+		{"binary_url and jailer_url", "single", true, domain, with(bin, jail), ""},
+		{"binary_url and kernel_url (the AMI's jailer)", "single", true, domain, with(bin, kern), ""},
+		{"binary_url alone on a pre-baked AMI", "single", true, domain, with(bin, ami), ""},
+		{"binary_url alone, no Firecracker node", "single", false, domain, bin, ""},
+		{"kernel_config_url alone", "single", true, domain, cfg, config},
+		{"kernel_config_url alone on a pre-baked AMI", "single", true, domain, with(cfg, ami), ""},
+		{"kernel_url and kernel_config_url", "single", true, domain, with(kern, cfg), ""},
+
+		// Split: install.sh installs its pair on every Firecracker node.
+		{"split, defaults", "split", true, domain, nil, ""},
+		{"split, binary_url and kernel_url", "split", true, domain, with(bin, kern), pair},
+		{"split, binary_url alone on a pre-baked AMI", "split", true, domain, with(bin, ami), pair},
+		{"split, jailer_url alone on a pre-baked AMI", "split", true, domain, with(jail, ami), pair},
+		{"split, a pre-baked AMI", "split", true, domain, ami, ""},
+		{"split, every URL on a pre-baked AMI", "split", true, domain, with(bin, jail, kern, cfg, ami), ""},
+		{"split, kernel_config_url alone on a pre-baked AMI", "split", true, domain, with(cfg, ami), config},
 	}
 	for i, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			b, err := json.Marshal(map[string]any{"nodes_resolved": c.nodes, "domain_name": c.domain})
+			set := c.set
+			if set == nil {
+				set = map[string]any{}
+			}
+			b, err := json.Marshal(map[string]any{"mode": c.mode, "fc": c.fc, "domain_name": c.domain, "firecracker": set})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -417,6 +505,8 @@ resource "terraform_data" "validate_cluster_ops" {
 				t.Errorf("the plan passes; want it to fail with %q", c.want)
 			case c.want != "" && !strings.Contains(plain, c.want):
 				t.Errorf("the plan fails without %q:\n%s", c.want, plain)
+			case c.want != "" && strings.Count(plain, "Error: Resource precondition failed") != 1:
+				t.Errorf("the plan fails more than one check; want only %q:\n%s", c.want, plain)
 			}
 		})
 	}
