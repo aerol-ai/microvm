@@ -526,23 +526,31 @@ func (s *Service) flushOne(ctx context.Context, c upgradeFlushCandidate, deadlin
 	return out
 }
 
+// upgradeFlushStart is the flush's start: startSandboxLocked. A test wraps
+// it to act between the start's return and the flush's own read of the
+// row, as a store that refused the start's read-back of its started row
+// and then answered again does: the one way a failed start leaves the row
+// started. Nothing else changes it.
+var upgradeFlushStart = (*Service).startSandboxLocked
+
 // startAndStopForFlush is the start and the stop. The caller holds the
 // lifecycle lock; orig is the row as it was read under it.
 func (s *Service) startAndStopForFlush(ctx context.Context, orig *models.Sandbox) flushOutcome {
 	id := orig.ID
 	startCtx, cancel := context.WithTimeout(ctx, upgradeFlushStartTimeout)
-	_, startErr := s.startSandboxLocked(startCtx, id, startForUpgradeFlush)
+	_, startErr := upgradeFlushStart(s, startCtx, id, startForUpgradeFlush)
 	cancel()
 	if startErr != nil {
 		// After a failed start the VM may still run, whatever the row
 		// says. A start that fails after its row says started (the
-		// policy read after the run-state write) leaves it running. So
-		// does one that fails after the runtime started the VM but
-		// before the row says started: so far, a failed route sync or
-		// run-state write returns without stopping the VM, and the row
-		// still says stopped. So the VM is stopped below, as after a
-		// start that worked, unless the row says it is not started and
-		// the runtime says it does not run.
+		// policy read after the run-state write) is committed: the row
+		// says started and the VM runs. One that fails after the
+		// runtime started the VM but before that is rolled back
+		// (undoStart in startSandboxLocked): the VM is stopped and the
+		// row says stopped, but if the rollback's stop failed, the VM
+		// may run behind that row. So the VM is stopped below, as after
+		// a start that worked, unless the row says it is not started
+		// and the runtime says it does not run.
 		row, err := s.store.Get(ctx, id)
 		rowStarted := err == nil && row.Status == models.SandboxStatusStarted
 		if !rowStarted && !s.flushVMMayRun(ctx, orig) {

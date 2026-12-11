@@ -2,11 +2,13 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"expvar"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -154,7 +156,14 @@ func (f *flushRuntime) started() []string {
 // read, and no host admission (the start would need a real host budget).
 func newFlushHarness(t *testing.T) (*Service, *storepkg.Store, *flushRuntime) {
 	t.Helper()
-	svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+	return newFlushHarnessAt(t, filepath.Join(t.TempDir(), "state.db"))
+}
+
+// newFlushHarnessAt is newFlushHarness on a store at dbPath, for a test
+// that reaches the database underneath it.
+func newFlushHarnessAt(t *testing.T, dbPath string) (*Service, *storepkg.Store, *flushRuntime) {
+	t.Helper()
+	svc, st, _ := newServiceRuntimeHarnessAtPath(t, dbPath, &recordingRuntime{})
 	svc.cfg.EnableFirecracker = true
 	svc.admitter = nil
 	fire := newFlushRuntime()
@@ -990,33 +999,73 @@ func caddyAnswering500(t *testing.T, svc *Service) {
 	svc.caddy = caddy.New(svc.cfg)
 }
 
-// A start that fails is not taken as one that left the VM down. Some steps
-// after the runtime started it (the public route sync, the run-state
-// write) fail without stopping it, and the row still says stopped. The
-// runtime says whether it runs; one that runs, or may (the runtime cannot
-// say), is stopped, and the row gets its stop back. A VM the run reports
-// as not running does not run.
+// garbleRowOnceStarted makes the store unable to read id's row from the
+// moment a write says it started: a trigger on that write leaves its tags
+// unreadable, so the start's read-back after the run-state write fails.
+// heal drops the trigger and gives the row its tags back, as a store that
+// answers again.
+func garbleRowOnceStarted(t *testing.T, dbPath, id string) (heal func()) {
+	t.Helper()
+	db, err := sql.Open("sqlite3", sqliteDSNForTest(dbPath))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	var tags string
+	if err := db.QueryRow(`SELECT tags_json FROM sandboxes WHERE id = ?`, id).Scan(&tags); err != nil {
+		t.Fatalf("read tags: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TRIGGER garble_once_started AFTER UPDATE OF status ON sandboxes
+		WHEN NEW.id = '` + id + `' AND NEW.status = 'started'
+		BEGIN UPDATE sandboxes SET tags_json = '{' WHERE id = NEW.id; END;`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	return func() {
+		if _, err := db.Exec(`DROP TRIGGER garble_once_started`); err != nil {
+			t.Errorf("drop trigger: %v", err)
+		}
+		if _, err := db.Exec(`UPDATE sandboxes SET tags_json = ? WHERE id = ?`, tags, id); err != nil {
+			t.Errorf("heal tags: %v", err)
+		}
+	}
+}
+
+// A start that fails is not taken as one that left the VM down. One that
+// fails after the runtime started the VM and before its row says started
+// (the public route sync) is rolled back by the start itself (undoStart):
+// the VM is stopped and the row says stopped. One that fails after the row
+// says started (the read-back after the run-state write) is committed: the
+// VM runs. The row and the runtime say which; a VM that runs, or may (the
+// runtime cannot say), is stopped, and the row gets its stop back. A VM
+// the run reports as not running does not run.
 func TestUpgradePrepareStartFailsAfterTheVMStarted(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// set up the failure: caddy500 fails the route sync after the
-		// VM started; startErr fails the runtime's own start.
-		caddy500, rowStarted, hides, notFound bool
-		startErr, inspectErr                  error
-		stopFails                             int
-		wantStops                             int
-		wantRunning                           bool
-		wantErr                               string
+		// VM started; readBackFails fails the start's read of its row
+		// after the run-state write, and the store answers again
+		// before the flush reads it; startErr fails the runtime's own
+		// start.
+		caddy500, readBackFails, hides, notFound bool
+		startErr, inspectErr                     error
+		stopFails                                int
+		wantStops                                int
+		wantRunning                              bool
+		wantErr                                  string
 	}{
-		{name: "the route sync fails; the row still says stopped", caddy500: true, wantStops: 1, wantErr: "start: "},
-		{name: "the row says started; the runtime does not show it", caddy500: true, rowStarted: true, hides: true, wantStops: 1, wantErr: "start: "},
+		{name: "the route sync fails: the start's rollback stops the VM", caddy500: true, wantStops: 1, wantErr: "start: "},
+		// The row is all the flush has: a runtime that hides the VM would
+		// leave it running if the flush asked it.
+		{name: "the read-back fails: the row says started; the runtime does not show it", readBackFails: true, hides: true, wantStops: 1,
+			wantErr: "start: decode sandbox tags"},
 		{name: "the runtime cannot say: the stop is tried", startErr: errors.New("no memory"), inspectErr: errors.New("api socket: timeout"), wantStops: 1, wantErr: "start: no memory"},
 		{name: "the runtime cannot say and the stop fails twice", startErr: errors.New("no memory"), inspectErr: errors.New("api socket: timeout"), stopFails: 2,
 			wantRunning: true, wantErr: "start: no memory; then stop: pause failed"},
 		{name: "the runtime does not have it", startErr: errors.New("no memory"), notFound: true, wantErr: "start: no memory"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			svc, st, fire := newFlushHarness(t)
+			dbPath := filepath.Join(t.TempDir(), "state.db")
+			svc, st, fire := newFlushHarnessAt(t, dbPath)
 			ctx := context.Background()
 			if tc.caddy500 {
 				caddyAnswering500(t, svc)
@@ -1027,13 +1076,15 @@ func TestUpgradePrepareStartFailsAfterTheVMStarted(t *testing.T) {
 			fire.keep(sb.ID, true, 1)
 			fire.recordingRuntime.startErr = tc.startErr
 			fire.inspectErr, fire.inspectHides, fire.inspectNotFound, fire.stopFails = tc.inspectErr, tc.hides, tc.notFound, tc.stopFails
-			if tc.rowStarted {
-				// As the run-state write would, before a later step fails.
-				fire.onStart = func(id string) {
-					if err := st.UpdateStatus(ctx, id, models.SandboxStatusStarted, sb.LastError); err != nil {
-						t.Errorf("UpdateStatus: %v", err)
-					}
+			if tc.readBackFails {
+				heal := garbleRowOnceStarted(t, dbPath, sb.ID)
+				start := upgradeFlushStart
+				upgradeFlushStart = func(s *Service, ctx context.Context, id string, cause startCause) (*models.Sandbox, error) {
+					got, err := start(s, ctx, id, cause)
+					heal()
+					return got, err
 				}
+				t.Cleanup(func() { upgradeFlushStart = start })
 			}
 
 			startPrepare(t, svc, upgradewire.UpgradePrepareRequest{})
