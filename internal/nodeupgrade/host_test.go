@@ -222,4 +222,19 @@ func TestResolvePaths(t *testing.T) {
 	if _, err := ResolvePaths(dir, func(string) string { return "" }, nil); err == nil {
 		t.Fatal("read a directory as an env file")
 	}
+	// cluster.env beside the env file is read after it and wins, as systemd
+	// loads the two; one that cannot be read fails, rather than leave the
+	// upgrader with other settings than sandboxd's.
+	writeFile(t, filepath.Join(dir, "cluster.env"), []byte("SB_API_PORT=21400\n"))
+	if p, err := ResolvePaths(env, func(string) string { return "" }, nil); err != nil || p.HealthURL != "http://127.0.0.1:21400/health" || p.DBPath != "/data/state.db" {
+		t.Fatalf("with cluster.env: %+v %v", p, err)
+	}
+	sub := filepath.Join(dir, "sub")
+	writeFile(t, filepath.Join(sub, "sandboxd.env"), nil)
+	if err := os.Mkdir(filepath.Join(sub, "cluster.env"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolvePaths(filepath.Join(sub, "sandboxd.env"), func(string) string { return "" }, nil); err == nil {
+		t.Fatal("read a directory as cluster.env")
+	}
 }
