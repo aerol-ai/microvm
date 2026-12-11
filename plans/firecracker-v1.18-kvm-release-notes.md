@@ -11,8 +11,9 @@ below, on `docs/src/content/docs/firecracker-upgrades.mdx`, and in
 `cmd/releasemeta/policy.go`. Write Release B's own tag where this draft
 says vX.Y.Z.
 
-Lines marked `<!-- B2: verify -->` describe B2's Terraform and Ansible
-work. Check them against B2 as merged before the release.
+The Terraform and Ansible text follows B2 as merged
+(`Terraform/README.md`, "Moving Firecracker nodes to install.sh's pins
+(one time)", and `Ansible/README.md`).
 
 ---
 
@@ -34,6 +35,7 @@ work. Check them against B2 as merged before the release.
 ### Firecracker
 
 - **Each saved VM records its format.** A stop, a template and a move all record which snapshot format the VM was saved in. A server checks it before it loads one.
+- **Older stopped sandboxes get ready too.** When the server starts, before it saves any template again, it records in each older stopped sandbox's saved state what a fresh boot of it needs.
 - **Templates are saved again when needed.** A template saved by another Firecracker still works: a create boots the template's disks, more slowly, until the server saves the template again in the background. The warm pool skips it meanwhile.
 - **Moves go only where they can load.** A Firecracker sandbox moves with its memory only to a node whose Firecracker can load it. When none can, `aerolvm drain --evacuate` and a Kubernetes machine replacement first boot the sandbox again on its own node, in the new format, then move it. Its running programs restart; its files stay. The sandbox's audit log gets a `node.snapshot_format_conversion` record.
 - **`aerolvm upgrade` carries Firecracker files.** When a release ships its own `firecracker`, jailer or guest kernel, `aerolvm upgrade` installs them with the other files and keeps the old ones for a rollback. It replaces only files an AerolVM release installed. A file you built yourself stays, with its pair.
@@ -48,9 +50,8 @@ work. Check them against B2 as merged before the release.
 
 ### Upgrade notes
 
-- **Install this release on every server before the Firecracker v1.18 release.** `aerolvm upgrade` checks it. A direct `install.sh` run, Ansible and `helm upgrade` do not.
-- **Sandboxes made from a template before this release cannot boot fresh** after the move to Firecracker v1.18: on x86_64 this release saves every template again at its first start, and such a sandbox's stop did not record how its disks were attached. Before you move to the Firecracker v1.18 release, recreate the ones you want to keep from their template, and copy your files into the new sandbox. Sandboxes made from an image are not affected.
-- **Stopped sandboxes with many unflushed stops need time.** On a node with many stopped Firecracker sandboxes made from templates, give the next upgrade a larger `--node-timeout`, or run `sudo sandboxd upgrade prepare` first.
+- **Install this release on every server before the Firecracker v1.18 release.** `aerolvm upgrade` checks it. A direct `install.sh` run, the Ansible playbook and `helm upgrade` do not.
+- **Stopped sandboxes need time in the next upgrade.** On a node with many stopped Firecracker sandboxes made from templates, give the next upgrade a larger `--node-timeout`, or run `sudo sandboxd upgrade prepare` on the node first.
 ```
 
 ---
@@ -60,19 +61,19 @@ work. Check them against B2 as merged before the release.
 ```markdown
 ## Features in vX.Y.Z
 
-> **Firecracker users:** every server must run v0.7.8 first. On x86_64 KVM servers this release installs Firecracker v1.18.0 and guest kernel 6.18.65, and each stopped Firecracker sandbox boots fresh once. Read [Firecracker upgrades](https://microvm.aerol.ai/firecracker-upgrades/) before you upgrade.
+> **Firecracker users:** every server must run v0.7.8 first. On x86_64 KVM servers this release installs Firecracker v1.18.0 and guest kernel 6.18.65, and each stopped Firecracker sandbox boots fresh once. Read [Firecracker upgrades](https://microvm.aerol.ai/firecracker-upgrades/) before you upgrade. **Terraform users with Firecracker nodes:** read the one-time steps below before you move the module's `ref`.
 
 ### Highlights
 
 - **Firecracker v1.18.0 on x86_64 KVM servers,** with guest kernel 6.18.65. Firecracker no longer ships fixes for v1.15. ARM servers stay on Firecracker v1.15.1 and kernel 5.10.245. AWS Nitro servers already ran v1.18.0 and are not changed.
-- **Your own Firecracker files stay.** The installer, `aerolvm upgrade` and Ansible replace only a `firecracker`, jailer or guest kernel that an AerolVM release installed. <!-- B2: verify (Ansible) -->
+- **Your own Firecracker files stay.** `aerolvm upgrade` and the installer replace only a `firecracker`, jailer or guest kernel that an AerolVM release installed. The Ansible playbook keeps a guest kernel of your own.
 
 ---
 
 ### What your sandboxes see
 
 - **Running sandboxes keep running** on the Firecracker they started with. Their next stop saves in the old format, so the start after that boots fresh.
-- **Stopped and paused sandboxes boot fresh once,** at their next start. Kept: every file on disk, the sandbox's ID, links and internal IP address, its environment variables, and its `containerCommand`, which runs again. Lost: running programs, `/tmp` and `/dev/shm` (they live in memory), and open connections. The next stop saves in the new format.
+- **Stopped and paused sandboxes boot fresh once,** at their next start, those made before v0.7.8 too. Kept: every file on disk, the sandbox's ID, links and internal IP address, its environment variables, and its `containerCommand`, which runs again. Lost: running programs, `/tmp` and `/dev/shm` (they live in memory), and open connections. The next stop saves in the new format.
 - **Templates are saved again** in the background, one at a time. Until then, creates from a template boot its disks, more slowly.
 - **Drains convert first.** `aerolvm drain --evacuate`, and a Kubernetes machine replacement, boot a sandbox with old-format memory again on its own node before they move it.
 
@@ -84,33 +85,32 @@ work. Check them against B2 as merged before the release.
 
 ### Terraform on AWS
 
-<!-- B2: verify: this section describes B2's module (plan §4.6, D11). -->
-
-- **The module leaves the Firecracker version to the installer.** Each Firecracker node installs the files its AerolVM release pins, with the download mirror as a fallback.
-- **`version`, `kernel_ci_version` and `kernel_version` are gone** from the `firecracker` block. Setting one stops `terraform plan` with a message.
-- **Your own Firecracker addresses need their SHA-256s.** `terraform plan` stops without them. This is hardening: a node never runs a file it could not check.
-- **Moving `ref` to this release replaces each Firecracker machine once.** Nodes without Firecracker are not changed. Follow the one-time steps below.
+- **The module leaves the Firecracker files to the installer.** Each Firecracker node installs the files the installer pins for its CPU type. A later Firecracker pin in the installer replaces no machine.
+- **`version`, `kernel_ci_version` and `kernel_version` are refused** in the `firecracker` block: they are no longer read.
+- **Your own Firecracker addresses need their SHA-256s:** `binary_sha256`, `jailer_sha256`, `kernel_sha256` and `kernel_config_sha256`, as 64 lowercase hex digits. Each node checks every download against them. This is hardening.
+- **New plan checks.** `terraform plan` now stops when:
+  - a Firecracker node has no domain (`ingress.domain_name`);
+  - only one of `binary_url` and `jailer_url` is set, wherever the installer puts in its own pair (always in privilege mode split; in single with `auto_install_artifacts` on and `binary_url` or `kernel_url` empty), `use_jailer = false` included;
+  - `kernel_config_url` is set without `kernel_url` in those same cases.
+- **`download_mirror` covers the installer's Firecracker files too.**
 
 ### Ansible
 
-<!-- B2: verify: this section describes B2's playbook (plan §4.6). -->
-
-- **The playbook runs the pre-step first** (`sudo sandboxd upgrade prepare`) on each Firecracker node whose `sandboxd` has it.
-- **The same kernel rule as the installer,** and the Firecracker download is checked against a pinned SHA-256 too (hardening).
+- **Pins per CPU type,** in `firecracker_pins`, the same values as the installer's, each with its SHA-256. The Firecracker download is checked against a pinned SHA-256 (hardening).
+- **The installer's guest kernel rule.**
+- **The old `firecracker_version`, `firecracker_kernel_ci_version` and `firecracker_kernel_version` are refused.**
+- **The playbook runs no pre-step.** Upgrade the nodes with `aerolvm upgrade` first; the playbook then finds the pinned Firecracker in place. To run the playbook alone, run `sudo sandboxd upgrade prepare` on each Firecracker node before it.
 
 ### Upgrade notes
 
-- **Run v0.7.8 on every server first.** `aerolvm upgrade plan` and `apply` refuse to skip it. A direct `install.sh` run, Ansible and `helm upgrade` do not check: on those, install v0.7.8 everywhere first.
+- **Run v0.7.8 on every server first.** `aerolvm upgrade plan` and `apply` refuse to skip it. A direct `install.sh` run, the Ansible playbook and `helm upgrade` do not check: on those, install v0.7.8 everywhere first.
 - **Give the pre-step time.** It readies stopped Firecracker sandboxes before the files change. On a node with many of them, give `aerolvm upgrade apply` a larger `--node-timeout`, or run `sudo sandboxd upgrade prepare --budget 15m` on the node first, while it still runs v0.7.8.
-- **Sandboxes made from a template before v0.7.8 cannot start after the move.** Their start fails with `its stop recorded no disk layout or VM size`, and nothing is changed. Recreate the ones you want to keep while every server still runs v0.7.8.
 - **Expect one slower start per stopped sandbox, and slower template creates for a short time,** while each sandbox boots fresh once and each template is saved again.
-- **Rollback.** `aerolvm upgrade rollback` (before you finalize; use `--hold` to keep that choice) puts Firecracker v1.15.1 back. Sandboxes stopped on v1.18.0 then boot fresh again, and templates are saved again. After a cluster rollback, check `firecracker --version` on each x86_64 node; if one still shows v1.18.0, run the installer of the release the node is on again with `--with-firecracker`.
-- **Terraform: one-time steps.** <!-- B2: verify -->
-  1. Never run a plain `terraform apply` for this change. Always use `-target`, and check that `terraform plan` never lists `module.aerolvm.aws_instance.seed`.
-  2. Upgrade in place first with `aerolvm upgrade`: v0.7.8, then this release.
-  3. Move `ref` to this release, and run `terraform init`.
-  4. One Firecracker node at a time: `aerolvm drain <node> --evacuate --timeout 0`, then `aerolvm delete node <node>`, then `terraform apply -target='module.aerolvm.aws_instance.joiner["<node>"]'`. A server or mixed node needs a new server token in `node_join_tokens` first. Wait until it is `Ready` again before the next one.
-  5. The seed last. A new seed starts a new cluster and replaces every node, so leave a Firecracker seed on its machine (`aerolvm upgrade` already moved it to v1.18.0) until your next planned rebuild.
+- **Rollback.** `aerolvm upgrade rollback` (before you finalize; use `--hold` to keep that choice) puts Firecracker v1.15.1 back, also where a node could not read its old files. Sandboxes stopped on v1.18.0 then boot fresh again, and templates are saved again. One case is left: a node whose `firecracker.prev` or `jailer.prev` changed after the upgrade, with a leader not on this release, keeps v1.18.0. Check `firecracker --version` on each x86_64 node; on such a node, run the installer of the release it is on again with `--with-firecracker`.
+- **Terraform: one-time steps for Firecracker nodes.** You do not need Terraform to get the new Firecracker: `aerolvm upgrade` installs it in place. Moving `ref` to this release rebuilds each Firecracker machine once on the next apply; machines without Firecracker are not touched.
+  1. Upgrade in place first with `aerolvm upgrade`: v0.7.8, then this release.
+  2. **If the seed runs Firecracker, stop there,** and keep your `ref` until a planned rebuild of the whole cluster. After the move, every apply rebuilds the cluster: each node is tied to the seed (`replace_triggered_by`), so `-target` cannot help. Until then, do not add x86_64 Firecracker nodes on the old `ref`: such a node stays on Firecracker v1.15.1 until the next release, and its stopped sandboxes cannot move to another node. Do not drain such a node before the next release.
+  3. **If the seed does not run Firecracker,** never run a plain `terraform apply` until you are done. Move `ref`, run `terraform init`, then one Firecracker node at a time: `aerolvm drain <node> --evacuate --timeout 30m` (again until it runs no sandboxes), `aerolvm delete node <node>`, then `terraform plan` and `terraform apply` with `-target='module.aerolvm.aws_instance.joiner["<node>"]'`. A server or mixed node needs a new server token in `node_join_tokens` first. Wait until the node is back before the next one.
 
   The full steps are in [Build it on AWS](https://microvm.aerol.ai/cluster/aws/#move-firecracker-nodes-to-v118).
 ```

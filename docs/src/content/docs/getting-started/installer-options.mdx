@@ -318,8 +318,7 @@ To use your own mirror, pass `--download-mirror <url>` or set `AEROL_DOWNLOAD_MI
 If you install the newest release and GitHub fails part way through, some files can come from GitHub's newest release and some from the mirror's. They may then be from different releases, and the checksum check stops the install. Run the installer again, or pass `--version <tag>` so every file comes from one release.
 </Aside>
 
-{/* B2: verify */}
-In the [cluster setup](/cluster/aws/#firecracker-files-and-the-download-mirror), the installer downloads Firecracker too, so the mirror covers it when `download_mirror` is set.
+In the [cluster setup](/cluster/aws/#firecracker-files-and-the-download-mirror), the installer downloads the pinned Firecracker files too. It falls back to the module's `download_mirror` when that is set, and to its own default mirror otherwise.
 
 ### More installer options
 

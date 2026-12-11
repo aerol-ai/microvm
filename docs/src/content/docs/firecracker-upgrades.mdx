@@ -39,7 +39,7 @@ flowchart TB
 | Sandbox at the upgrade | What happens |
 |---|---|
 | Running | It keeps running, on the Firecracker it started with. Its next stop still saves in the old format, so the start after that boots fresh. |
-| Stopped or paused | Its next start boots it fresh from its disks. |
+| Stopped or paused | Its next start boots it fresh from its disks. This holds for sandboxes made before v0.7.8 too. |
 | Created after the upgrade | Nothing changes. It runs on v1.18.0 from the start. |
 | Created after the upgrade, from a template | The create works. It may be slower for a short time, until the server saves the template again. See [Templates](#templates). |
 
@@ -66,22 +66,6 @@ So before an upgrade replaces any file, it runs a **pre-step**. It finds each st
 
 A sandbox the pre-step did not reach still boots fresh. Writes made just before its last stop may be lost. Its audit log gets a `sandbox.unflushed_fresh_boot` record.
 
-### Sandboxes made from a template before v0.7.8
-
-{/* FC118 open: the fresh boot (internal/runtime/firecracker/kept_boot.go planFreshBoot, keptTemplate) reads the template row for a stop that recorded no disk layout, and refuses once the row was rebuilt, deleted or saved again after the sandbox was made. A VM made before v0.7.8 never records a layout (a restore keeps its manifest's: sandbox_snapshot.go). v0.7.8 saves every x86_64 template again at its first start (ResaveTemplateSnapshotsForNestedVirtAtStart: a pre-v0.7.8 snapshot has no nested-virt record), and Release B saves each one again for its format. So every such sandbox is refused. Drop or soften this section if A2 changes that before Release B ships. */}
-
-A fresh boot needs to know how the sandbox's disks were attached. A sandbox created on v0.7.8 or later records that. For a sandbox created from a template before v0.7.8, the server must read it from the template. It does so only if the template was not rebuilt or saved again since the sandbox was made.
-
-But on x86_64 servers, v0.7.8 saves every template again when it first starts (see [Rebuild a template](/firecracker-templates/#rebuild-a-template)), and the Firecracker v1.18 release saves it again for the new format. So such a sandbox cannot boot fresh. Its first start after the move fails with an error like this:
-
-```text
-its template "py311"'s snapshot was saved again after the sandbox was made: its stop recorded no disk layout or VM size, and nothing else can tell them for sure; nothing was changed, and its files stay on this node: start it where its stop snapshot can be loaded, or delete it and make a new one
-```
-
-Nothing is changed, and its files stay on the server. But no server on v1.18 can start it.
-
-So before you move to the Firecracker v1.18 release, while every server still runs v0.7.8: for each sandbox created from a template before v0.7.8 that you want to keep, create a new sandbox from the template, copy your files into it, and delete the old one. Sandboxes created from an image, with no template, are not affected.
-
 ## Upgrade your servers
 
 ### Step 1: Run v0.7.8 on every server first
@@ -89,7 +73,7 @@ So before you move to the Firecracker v1.18 release, while every server still ru
 `aerolvm upgrade plan` and `aerolvm upgrade apply` refuse to go straight from an older release to the Firecracker v1.18 release. Other ways to install do not check:
 
 - running the installer (`install.sh`) again;
-- Ansible;
+- the Ansible playbook, which installs the Firecracker files whatever release the node's server runs;
 - `helm upgrade` on Kubernetes.
 
 On those, install v0.7.8 on every server first. Then move to the Firecracker v1.18 release.
@@ -120,17 +104,17 @@ upgrade pre-step prepare-20261211T101500Z: 12 stopped sandboxes needed a flush: 
 
 ### Step 3: Upgrade
 
-Upgrade as you always do. Each way installs Firecracker v1.18.0, the jailer and kernel 6.18.65 on x86_64 KVM servers. Each keeps a copy of the old files, so a rollback can put them back.
+Upgrade as you always do. Each way installs Firecracker v1.18.0, the jailer and kernel 6.18.65 on x86_64 KVM servers.
 
 | How you upgrade | What to do |
 |---|---|
-| One server, or a cluster | `aerolvm upgrade plan`, then `aerolvm upgrade apply`. See [Upgrade](/cluster/upgrade/#releases-that-change-firecracker). |
-| The installer, run again | Run it with `--with-firecracker`, as before. It hands the Firecracker files to the server's own upgrade, so the pre-step runs too. |
-| Ansible | Run the playbook. It runs `sudo sandboxd upgrade prepare` on each Firecracker node first. {/* B2: verify */} |
+| One server, or a cluster | `aerolvm upgrade plan`, then `aerolvm upgrade apply`. It keeps the old files for a rollback. See [Upgrade](/cluster/upgrade/#releases-that-change-firecracker). |
+| The installer, run again | Run it with `--with-firecracker`, as before. It hands the Firecracker files to the server's own upgrade, so the pre-step runs and the old files are kept, as with `aerolvm upgrade`. |
+| Ansible | Upgrade the nodes with `aerolvm upgrade` first. The playbook then finds the pinned Firecracker in place and leaves it. Run alone, the playbook replaces `firecracker` and `jailer` with no pre-step and keeps no old copy: then run `sudo sandboxd upgrade prepare` on each Firecracker node before it. Its guest kernel rule is the installer's (see [Installer options](/getting-started/installer-options/#turn-on-firecracker)). |
 | Kubernetes | `helm upgrade`. The operator runs the pre-step on each worker, then swaps its image. See [Operate](/kubernetes/operations/#upgrade). |
-| Terraform on AWS | Use `aerolvm upgrade`. Then replace the Firecracker machines one at a time, as in [The one-time Terraform steps](/cluster/aws/#move-firecracker-nodes-to-v118). Never run a plain `terraform apply` for this release. |
+| Terraform on AWS | Use `aerolvm upgrade`; it moves every node in place. Moving the module's `ref` later needs care, above all when the seed runs Firecracker. See [Move Firecracker nodes to v1.18](/cluster/aws/#move-firecracker-nodes-to-v118). |
 
-**Your own builds stay.** If you put your own `firecracker`, `jailer` or guest kernel on a server, the upgrade keeps it. It replaces only files that an AerolVM release installed, which it knows by their SHA-256 fingerprints, and a path with no file yet. Firecracker and the jailer go together, and so do the kernel and its `.config` file: if one of a pair is yours, both are kept. The node's upgrade log says `keeping <path>`, and `sudo sandboxd upgrade node` prints `left <path> as it is` for each one.
+**Your own builds stay** with `aerolvm upgrade` and the installer. If you put your own `firecracker`, `jailer` or guest kernel on a server, the upgrade keeps it. It replaces only files that an AerolVM release installed, which it knows by their SHA-256 fingerprints, and a path with no file yet. Firecracker and the jailer go together, and so do the kernel and its `.config` file: if one of a pair is yours, both are kept. The node's upgrade log says `keeping <path>`, and `sudo sandboxd upgrade node` prints `left <path> as it is` for each one.
 
 ### Step 4: Check it
 
@@ -314,8 +298,10 @@ v1.15.1 cannot load memory that v1.18.0 saved. So after a rollback, the same rul
 - a sandbox stopped on v1.18.0 boots fresh at its next start;
 - a template saved on v1.18.0 makes creates boot the slower way until the server saves it again.
 
-{/* B1: A6's rollback gap (plan §7, B1 row). Drop this paragraph if B1 closes it. Read from install_firecracker_release; plan §9 step 1 checks it live. */}
-After a cluster rollback, run `firecracker --version` on each x86_64 KVM node. A rollback can leave v1.18.0 in place when no node of that CPU type could read its old files before the upgrade, as when every node runs [privilege mode split](/enterprise/privilege-mode/) with a jailer only root can read. On such a node, run the installer again, with `--version <the release the node is on> --with-firecracker`. It puts back the Firecracker and jailer that release pins.
+{/* B1 (internal/nodeupgrade/firecracker.go: FirecrackerRollbackFill, putBackFirecrackerPairs). The by-hand fix below is checked in the live run (plans/firecracker-v1.18-kvm.md §9, step 1). */}
+A cluster rollback puts the old Firecracker and jailer back even where the server could not read them before the upgrade, as with a jailer only root can read in [privilege mode split](/enterprise/privilege-mode/). The leader fills them in from the earlier release's pins, and each node can also put back its own `.prev` copies. One case is left: a node whose `firecracker.prev` or `jailer.prev` changed after the upgrade, while the leader does not run the new release, keeps v1.18.0.
+
+So after a cluster rollback, run `firecracker --version` on each x86_64 KVM node. If one still shows v1.18.0, run the installer on it again, with `--version <the release the node is on> --with-firecracker`. It puts back the Firecracker and jailer that release pins.
 
 ## If something goes wrong
 
@@ -323,7 +309,6 @@ After a cluster rollback, run `firecracker --version` on each x86_64 KVM node. A
 |---|---|---|
 | `aerolvm upgrade plan` says `can't be reached straight from …` | A node runs a release older than v0.7.8. | Step through the releases the message names, v0.7.8 first. |
 | The pre-step's line ends with `left: …` and `(the 2m30s budget ran out)` | It had no time for those sandboxes. They boot fresh at their next start, and may lose their last writes. | Before you upgrade, run `sudo sandboxd upgrade prepare --budget 15m` on that node, or give the upgrade a larger `--node-timeout`. |
-| A start fails with `its stop recorded no disk layout or VM size` | The sandbox was made from a template before v0.7.8 (see [above](#sandboxes-made-from-a-template-before-v078)). | Nothing was changed. Delete the sandbox and create it again. |
 | A start fails with `this stopped sandbox's disk holds the old agent` | The sandbox's disk holds an agent too old to take the sandbox's token. | Delete the sandbox and create it again. |
 | The installer prints `Keeping the guest kernel already at …: AerolVM did not install it` | The kernel is your own build, so the installer kept it. | Nothing, if you meant it. To take AerolVM's kernel, move yours away and run the installer again. |
 | `aerolvm drain --evacuate` prints `sandbox … stays on …` | No other node can take it yet. The reason follows. | Wait for the next pass. If it still stays, bring the other nodes to the same release, or delete it. |
