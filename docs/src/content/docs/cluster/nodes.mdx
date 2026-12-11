@@ -161,7 +161,7 @@ aerolvm uncordon wrk-1
 aerolvm drain wrk-1 --timeout 30m
 ```
 
-`drain` does not move sandboxes to other nodes. It waits for your users to stop or delete them. To delete them yourself instead, add `--delete-sandboxes`:
+On its own, `drain` does not move sandboxes to other nodes. It waits for your users to stop or delete them. To move the ones that can move, add `--evacuate` (see [Move sandboxes off the node](#move-sandboxes-off-the-node)). To delete them yourself instead, add `--delete-sandboxes`:
 
 ```bash title="On your computer"
 aerolvm drain wrk-1 --delete-sandboxes
@@ -176,6 +176,24 @@ It deletes every sandbox on the node: running ones, stopped ones, and ones with 
 | `--timeout 30m` | How long to wait. The default is 10 minutes. `0` waits with no limit. On a timeout, the node stays cordoned. |
 | `--delete-sandboxes` | Deletes every sandbox on the node, running or stopped, then waits until none are left. |
 | `--migrate` | First moves the node's WebAssembly sandboxes to another worker, while they run. Other kinds of sandbox cannot move this way. |
+| `--evacuate` | Moves the sandboxes that can move to other workers, again on each check, while it waits. |
+
+### Move sandboxes off the node
+
+```bash title="On your computer"
+aerolvm drain wrk-1 --evacuate --timeout 30m
+```
+
+With `--evacuate`, `drain` moves:
+
+- each sandbox with `failover.policy="recreate"`: it stops here and starts on another worker from its image, with the same ID and link;
+- each Firecracker sandbox without that policy and without mounted storage: it moves **with its memory**, so its programs carry on there.
+
+The owners of the other sandboxes get a notice in each sandbox's audit log. While a sandbox cannot move, `drain` prints `aerolvm: sandbox <id> stays on <node>: <reason>`.
+
+A Firecracker sandbox moves only to a node whose Firecracker can load its saved memory. After an upgrade to a new Firecracker, a sandbox stopped before it, or running through it, may hold memory in the old form, which no other node can load. When that is the only thing in the way, its own node first boots it again from its disks, in the new form, and then moves it. Its running programs restart, and its files stay. A stopped one is stopped again, with the same stop reason. The node does one sandbox at a time, and a stopped one needs room for one more VM on the node while it boots. The sandbox's audit log gets a `node.snapshot_format_conversion` record. See [Firecracker upgrades](/firecracker-upgrades/#moves-and-drains).
+
+If a sandbox still cannot move, bring the other nodes to the same AerolVM release, or delete it. `drain` ends once no sandbox runs on the node, so a stopped sandbox may still be there, and `delete node` refuses the node while it is. Run the drain again to give it more passes.
 
 ## Remove a node
 
