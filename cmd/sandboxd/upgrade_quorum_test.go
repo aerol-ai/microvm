@@ -255,6 +255,12 @@ func TestReadStopGuardEnv(t *testing.T) {
 	if !e.cluster || e.nodeID != "s2" || e.pat != "pat-1" || e.apiURL != "http://127.0.0.1:9999" {
 		t.Fatalf("env = %+v", e)
 	}
+	// local.env (the sandboxd.service.d/local.conf drop-in) loads last and
+	// wins over both.
+	os.WriteFile(filepath.Join(dir, "local.env"), []byte("SB_PAT_TOKEN=pat-local\nSB_NODE_ID=s3\n"), 0o600)
+	if e = readStopGuardEnv(envFile); e.nodeID != "s3" || e.pat != "pat-local" || !e.cluster {
+		t.Fatalf("with local.env: %+v", e)
+	}
 	// The admin token's own listener, when the node has one: its API port
 	// refuses the admin token (round-2 review, item 1). Only under host
 	// scope, where a node can have one at all.
