@@ -141,8 +141,8 @@ func FirecrackerInstallSet(p Paths, goarch string, files map[string]string) map[
 // means a rollback never spreads one node's own file to the others, and
 // every node's replace rule still keeps its own. The leader stages the
 // nodes before any restart, so it runs the version a rollback goes back
-// to; when it does not, nothing is taken, and a rollback leaves these
-// files as they are.
+// to; when it does not, nothing is taken here, and the rollback gets the
+// pair from FirecrackerRollbackFill or putBackFirecrackerPairs instead.
 func FirecrackerPrevFiles(installed map[string]string, goarch string, target map[string]string) map[string]string {
 	var pin *FirecrackerPin
 	for i := range firecrackerPins {
@@ -171,6 +171,171 @@ func FirecrackerPrevFiles(installed map[string]string, goarch string, target map
 		return nil
 	}
 	return out
+}
+
+// FirecrackerRollbackFill is what a rollback's leader adds to the rollout's
+// PrevFiles for goarch: each Firecracker pair the record lacks, from the
+// earlier pin the nodes ran (plans/firecracker-v1.18-kvm.md §7, B1). The
+// record lacks a pair when no node of the CPU type reported it at staging
+// (a split node's jailer, which sandboxd can't read), and a rollback would
+// then leave the new pair beside the old sandboxd, whose replace rule has
+// no pin for it and keeps it for good. A pair is filled only when:
+//
+//   - the target carries it as this build's own pin, so this build is the
+//     release the rollout went to and knows the pins before it. A leader
+//     still on the release a rollback goes back to fills nothing; each
+//     node's upgrader then puts the pair back itself
+//     (putBackFirecrackerPairs);
+//   - exactly one earlier pin of goarch fits: its pair differs from the
+//     target's, and it matches every pair the record does hold, which the
+//     nodes reported. Two that fit are a guess, and nothing is filled.
+//
+// Each node's replace rule still keeps a file that is the operator's own.
+func FirecrackerRollbackFill(goarch string, target, prev map[string]string) map[string]string {
+	cur := currentPin(goarch)
+	if cur == nil {
+		return nil
+	}
+	assets := FirecrackerAssets(goarch)
+	var missing [][2]string
+	for _, pair := range firecrackerPairs {
+		ours := true
+		for _, role := range pair {
+			_, have := prev[assets[role]]
+			ours = ours && !have && target[assets[role]] == cur.knownSHA256(role)
+		}
+		if ours {
+			missing = append(missing, pair)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	var from *FirecrackerPin
+	for i := range previousFirecrackerPins {
+		p := &previousFirecrackerPins[i]
+		if p.Arch != goarch {
+			continue
+		}
+		fits := true
+		for role, name := range assets {
+			if sum, have := prev[name]; have && sum != p.knownSHA256(role) {
+				fits = false
+			}
+		}
+		differs := false
+		for _, pair := range missing {
+			for _, role := range pair {
+				differs = differs || p.knownSHA256(role) != cur.knownSHA256(role)
+			}
+		}
+		if !fits || !differs {
+			continue
+		}
+		if from != nil {
+			return nil
+		}
+		from = p
+	}
+	if from == nil {
+		return nil
+	}
+	out := map[string]string{}
+	for _, pair := range missing {
+		for _, role := range pair {
+			out[assets[role]] = from.knownSHA256(role)
+		}
+	}
+	return out
+}
+
+// currentPin is this build's pin for goarch, or nil.
+func currentPin(goarch string) *FirecrackerPin {
+	for i := range firecrackerPins {
+		if firecrackerPins[i].Arch == goarch {
+			return &firecrackerPins[i]
+		}
+	}
+	return nil
+}
+
+// putBackFirecrackerPairs completes a rollback that names its files (a
+// cluster rollback, or --rollback with --sha256) with each Firecracker
+// pair it leaves out but an upgrade from the version rolled back to
+// swapped: the pair goes back from its *.prev files, as a rollback with
+// no files puts it back (prevSet). Without this the node would end on the
+// old sandboxd beside the new pair, which an older release's replace rule
+// takes for the operator's own and keeps even under --rollback
+// (plans/firecracker-v1.18-kvm.md §7, B1). The node's own upgrader runs
+// every rollback the leader sends, and a node with the new pair runs the
+// release that installed it, so this needs no particular leader: one
+// whose record lacks the pair leaves it out, and the node fills it here.
+//
+// A pair goes back only when the newest op that swapped it (firecrackerPairOp)
+// came from the version rolled back to, the files it installed are still
+// there, the files it replaced were an AerolVM pin, and both *.prev files
+// are still those. Anything else (a pair that op kept as the operator's
+// own, a pair no op swapped, a rollback already done, a *.prev that
+// changed) is left as before. The replace rule then still applies.
+func (u *Upgrader) putBackFirecrackerPairs(req Request, files []FileState) []FileState {
+	named := map[string]bool{}
+	for _, f := range files {
+		named[f.Role] = true
+	}
+	for _, pair := range firecrackerPairs {
+		if named[pair[0]] || named[pair[1]] || u.firecrackerSkip(pair[0]) != "" {
+			continue
+		}
+		op := u.firecrackerPairOp(pair)
+		if op == nil || op.Rollback || (op.FromVersion != "" && op.FromVersion != req.Version) {
+			continue
+		}
+		var back []FileState
+		for _, role := range pair {
+			f := op.file(role)
+			if f.Path != u.rolePath(role) || f.PrevSHA256 == "" || !isKnownPin(role, f.PrevSHA256) {
+				back = nil
+				break
+			}
+			if cur, _ := fileSHA256(f.Path); cur != f.SHA256 {
+				back = nil
+				break
+			}
+			prev := f.Path + ".prev"
+			if got, err := prevSHA256(prev); err != nil || got != f.PrevSHA256 {
+				u.logf("not putting back %s: %s is no longer the file op %s replaced", f.Path, prev, op.Op)
+				back = nil
+				break
+			}
+			back = append(back, FileState{Role: role, Asset: f.Asset, Path: f.Path, SHA256: f.PrevSHA256, source: prev})
+		}
+		if len(back) == len(pair) {
+			u.logf("putting back %s and %s from their *.prev files: the rollback names neither, and op %s swapped them", back[0].Path, back[1].Path, op.Op)
+			files = append(files, back...)
+		}
+	}
+	return files
+}
+
+// firecrackerPairOp is the newest finished op that swapped both files of
+// pair, a rollback included, or nil. An op after it that changed other
+// files (a re-run of install.sh) does not hide it.
+func (u *Upgrader) firecrackerPairOp(pair [2]string) *State {
+	states, err := listStates(u.Paths.StateDir)
+	if err != nil {
+		return nil
+	}
+	for i := len(states) - 1; i >= 0; i-- {
+		s := states[i]
+		if s.Phase != PhaseDone || (s.Result != ResultUpgraded && s.Result != ResultCompletedAtBoot) {
+			continue
+		}
+		a, b := s.file(pair[0]), s.file(pair[1])
+		if a != nil && b != nil && a.Changed && b.Changed {
+			return s
+		}
+	}
+	return nil
 }
 
 // FirecrackerAssets are the release asset names of the four Firecracker
