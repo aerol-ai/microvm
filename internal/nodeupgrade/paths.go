@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -135,16 +136,22 @@ func WriteStoreOpenedMarker(dbPath, version string) error {
 	return writeFileAtomic(StoreOpenedMarkerPath(dbPath), append(data, '\n'), 0o600)
 }
 
-// ResolvePaths reads the node's env file (as systemd hands it to sandboxd)
-// and returns where everything lives. An env file that does not exist is
-// not an error: the defaults are install.sh's. lookCaddy finds the caddy
-// binary on PATH, as install.sh does.
+// ResolvePaths reads the node's env files as systemd hands them to
+// sandboxd (readNodeEnv: envFile, then cluster.env beside it) and returns
+// where everything lives, so the upgrader finds the files sandboxd runs.
+// The Terraform bootstrap and Ansible write the Firecracker switch and
+// paths to cluster.env only. A value in getenv wins over both files: the
+// operator's shell, or sandboxd's own environment when it calls this. A
+// rollout's `sandboxd upgrade node` runs with a clean one (Launch). An
+// env file that does not exist is not an error: the defaults are
+// install.sh's. lookCaddy finds the caddy binary on PATH, as install.sh
+// does.
 func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (string, error)) (Paths, error) {
 	if envFile == "" {
 		envFile = DefaultEnvFile
 	}
-	env, err := readEnvFile(envFile)
-	if err != nil && !os.IsNotExist(err) {
+	env, _, err := readNodeEnv(envFile)
+	if err != nil {
 		return Paths{}, err
 	}
 	get := func(key, def string) string {
@@ -200,6 +207,40 @@ func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (
 		}
 	}
 	return p, nil
+}
+
+// NodeEnvFiles are the env files systemd hands sandboxd, in the order it
+// loads them: envFile (sandboxd.env), then cluster.env beside it, which
+// the cluster drop-in adds (cluster-join.sh writes it; the Terraform
+// bootstrap and Ansible add their settings to it). A key in both takes
+// the later file's value.
+func NodeEnvFiles(envFile string) []string {
+	return []string{envFile, clusterEnvFile(envFile)}
+}
+
+// clusterEnvFile is the cluster drop-in's env file beside envFile.
+func clusterEnvFile(envFile string) string {
+	return filepath.Join(filepath.Dir(envFile), "cluster.env")
+}
+
+// readNodeEnv reads NodeEnvFiles(envFile) into one map, a later file's
+// value winning: the settings sandboxd runs with. A file that does not
+// exist is skipped; found lists the ones read. Any other error is
+// returned.
+func readNodeEnv(envFile string) (env map[string]string, found []string, err error) {
+	env = map[string]string{}
+	for _, path := range NodeEnvFiles(envFile) {
+		vals, err := readEnvFile(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		maps.Copy(env, vals)
+		found = append(found, path)
+	}
+	return env, found, nil
 }
 
 // ReadEnvFile is readEnvFile for the node's other tools, so they read the

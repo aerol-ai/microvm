@@ -66,7 +66,9 @@ node's own build: it is kept, with the other file of its pair, and named.
                            up would not be a majority; without it the upgrade
                            refuses, and hands off leadership first if this
                            node leads
-  --env-file <path>        the node's env file (default /etc/sandboxd/sandboxd.env)
+  --env-file <path>        the node's env file (default /etc/sandboxd/sandboxd.env);
+                           cluster.env beside it is read after it, and wins,
+                           as systemd loads the two for sandboxd
   -o text|json             output; json prints the operation record
 
 Exit status: 0 when the node runs <version> (or already did), 1 when the
