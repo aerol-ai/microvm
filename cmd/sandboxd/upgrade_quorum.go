@@ -82,9 +82,9 @@ type stopGuardEnv struct {
 	pat     string
 }
 
-// readStopGuardEnv reads sandboxd.env, then cluster.env beside it (a later
-// file wins, as systemd loads them: nodeupgrade.NodeEnvFiles). A file it
-// cannot read is skipped.
+// readStopGuardEnv reads sandboxd.env, then cluster.env and local.env
+// beside it (a later file wins, as systemd loads them:
+// nodeupgrade.NodeEnvFiles). A file it cannot read is skipped.
 func readStopGuardEnv(envFile string) stopGuardEnv {
 	env := map[string]string{}
 	for _, p := range nodeupgrade.NodeEnvFiles(envFile) {
