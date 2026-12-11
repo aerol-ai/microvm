@@ -83,6 +83,14 @@ type sandboxSnapshotManifest struct {
 	// made (vmFacts), as root_read_only and root_overlay. nil in a manifest
 	// written before it, or for a VM whose record had none: unknown.
 	*DiskLayout
+	// FreshBoot is what a fresh boot of this stop would read from the
+	// template's row for the layout or size it does not record (D12),
+	// written down by a start of sandboxd while the row still said it,
+	// before any save of the template (fresh_boot_facts.go). A fresh boot
+	// reads it before the row, a restore takes its layout as the VM's, and
+	// a move carries it with the file. nil for a stop that records both,
+	// for one written before it, and when the row could not tell.
+	FreshBoot *freshBootFacts `json:"fresh_boot,omitempty"`
 	// HostMAC is the MAC the host end of the VM's TAP had when it stopped.
 	// The saved memory holds it in the guest's ARP cache as its gateway's
 	// MAC, and Start makes the TAP again, which gets a new MAC unless it is
@@ -970,11 +978,13 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	d.probeToolboxTCP(ctx, "start", sandboxID, slot, true)
 
 	// The restored VM keeps the CPU and disks it was saved with, and runs
-	// under this binary, whose format its next stop writes.
+	// under this binary, whose format its next stop writes. The layout is
+	// the stop's, or the one written down for it (diskLayout), so its next
+	// stop records it even once its template has been saved again.
 	d.register(sandboxID, client, handle, manifest.VsockCID, true, vmFacts{
 		NestedVirt:     manifest.NestedVirt,
 		SnapshotFormat: spawnFormat,
-		DiskLayout:     manifest.DiskLayout,
+		DiskLayout:     manifest.diskLayout(),
 	})
 	d.noteKeptNestedVirt(sandboxID, manifest.NestedVirt)
 

@@ -1509,6 +1509,11 @@ func TestCoverage95MoreWiringAndRunBranches(t *testing.T) {
 		if _, err := a.Resolve(ctx, "tpl-pull"); err == nil {
 			t.Fatal("expected ensure-local pull error")
 		}
+		// The row alone, as a fresh boot and the start-time back-fill of
+		// its facts read it: nothing is fetched, so the pull cannot fail it.
+		if res, err := a.ResolveRecord(ctx, "tpl-pull"); err != nil || res.TemplateID != "tpl-pull" || res.RootfsPath != "/tmp/rootfs.ext4" {
+			t.Fatalf("ResolveRecord = %+v, %v; want the row with nothing fetched", res, err)
+		}
 	})
 
 	t.Run("snapshot_push_wasm_pusher_fail", func(t *testing.T) {

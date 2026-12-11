@@ -36,6 +36,32 @@ type StartSpec struct {
 	UnflushedFreshBoot func(reason string)
 }
 
+// FreshBootFactsOutcome is what a Firecracker driver's RecordFreshBootFacts
+// did for one sandbox: wrote down what a fresh boot would read from its
+// template's row while the row still says it, or why it did not
+// (plans/firecracker-v1.18-kvm.md D12).
+type FreshBootFactsOutcome string
+
+const (
+	// FreshBootFactsRecorded: written down now, on the stop's manifest or
+	// the running VM's record.
+	FreshBootFactsRecorded FreshBootFactsOutcome = "recorded"
+	// FreshBootFactsPresent: nothing was missing. The stop or the VM
+	// records its layout and size already, or an earlier pass wrote them.
+	FreshBootFactsPresent FreshBootFactsOutcome = "present"
+	// FreshBootFactsNotNeeded: nothing to write. No stop and no VM here, a
+	// Nitro node, or a sandbox made from an image, whose fresh boot reads
+	// its record alone.
+	FreshBootFactsNotNeeded FreshBootFactsOutcome = "not_needed"
+	// FreshBootFactsUnknown: the template's row can no longer tell (gone,
+	// unhealthy, rebuilt or saved again since the sandbox was made, or CIDs
+	// that cannot tell a clone from a template boot). Nothing was written,
+	// and a fresh boot refuses as before.
+	FreshBootFactsUnknown FreshBootFactsOutcome = "unknown"
+	// FreshBootFactsFailed: a read or write failed. Nothing was written.
+	FreshBootFactsFailed FreshBootFactsOutcome = "failed"
+)
+
 type startSpecKey struct{}
 
 // WithStartSpec carries spec on ctx for a runtime start.
