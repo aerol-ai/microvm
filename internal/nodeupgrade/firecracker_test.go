@@ -1086,24 +1086,50 @@ func TestFirecrackerAssetNames(t *testing.T) {
 }
 
 // ResolvePaths finds the Firecracker files where sandboxd runs them from,
-// only on a node that runs Firecracker on KVM.
+// only on a node that runs Firecracker on KVM. It reads the env files as
+// systemd loads them for sandboxd: sandboxd.env, then cluster.env, which
+// wins. The Terraform bootstrap and Ansible write the switch and the paths
+// to cluster.env only. A value in the process's environment still wins
+// over both; a rollout's child has none.
 func TestResolvePathsFirecracker(t *testing.T) {
+	const (
+		tfPaths = "SB_FIRECRACKER_BINARY=/opt/fc/firecracker\nSB_JAILER_BINARY=/opt/fc/jailer\nSB_FIRECRACKER_KERNEL=/opt/fc/vmlinux\n"
+		on      = "SB_ENABLE_FIRECRACKER=true\n"
+	)
 	for _, tc := range []struct {
 		name, env               string
+		cluster                 string // cluster.env; "" is none
+		process                 map[string]string
 		firecracker, jailer, fk string
 	}{
-		{"off", "", "", "", ""},
-		{"not a switch word", "SB_ENABLE_FIRECRACKER=maybe\n", "", "", ""},
-		{"on, the daemon's defaults", "SB_ENABLE_FIRECRACKER=true\n", defaultFirecracker, defaultJailer, defaultKernel},
-		{"on, KVM named", "SB_ENABLE_FIRECRACKER=1\nSB_FIRECRACKER_BACKEND=KVM\n", defaultFirecracker, defaultJailer, defaultKernel},
-		{"on, Nitro", "SB_ENABLE_FIRECRACKER=true\nSB_FIRECRACKER_BACKEND=nitro\n", "", "", ""},
-		{"split's paths", "SB_ENABLE_FIRECRACKER=true\nSB_PRIVILEGE_MODE=split\nSB_FIRECRACKER_BINARY=/usr/local/bin/firecracker\nSB_JAILER_BINARY=/usr/local/bin/jailer\nSB_FIRECRACKER_KERNEL=/usr/local/lib/aerolvm-firecracker/vmlinux\n",
+		{"off", "", "", nil, "", "", ""},
+		{"not a switch word", "SB_ENABLE_FIRECRACKER=maybe\n", "", nil, "", "", ""},
+		{"on, the daemon's defaults", on, "", nil, defaultFirecracker, defaultJailer, defaultKernel},
+		{"on, KVM named", "SB_ENABLE_FIRECRACKER=1\nSB_FIRECRACKER_BACKEND=KVM\n", "", nil, defaultFirecracker, defaultJailer, defaultKernel},
+		{"on, Nitro", "SB_ENABLE_FIRECRACKER=true\nSB_FIRECRACKER_BACKEND=nitro\n", "", nil, "", "", ""},
+		{"split's paths", "SB_ENABLE_FIRECRACKER=true\nSB_PRIVILEGE_MODE=split\nSB_FIRECRACKER_BINARY=/usr/local/bin/firecracker\nSB_JAILER_BINARY=/usr/local/bin/jailer\nSB_FIRECRACKER_KERNEL=/usr/local/lib/aerolvm-firecracker/vmlinux\n", "", nil,
 			"/usr/local/bin/firecracker", "/usr/local/bin/jailer", "/usr/local/lib/aerolvm-firecracker/vmlinux"},
+		{"the switch only in cluster.env", "SB_API_PORT=21212\n", on, nil, defaultFirecracker, defaultJailer, defaultKernel},
+		{"the switch and paths only in cluster.env", "SB_API_PORT=21212\n", on + tfPaths, nil, "/opt/fc/firecracker", "/opt/fc/jailer", "/opt/fc/vmlinux"},
+		{"no sandboxd.env, a cluster.env", "-", on + tfPaths, nil, "/opt/fc/firecracker", "/opt/fc/jailer", "/opt/fc/vmlinux"},
+		{"the paths only in cluster.env", on, tfPaths, nil, "/opt/fc/firecracker", "/opt/fc/jailer", "/opt/fc/vmlinux"},
+		{"cluster.env's paths win", "SB_ENABLE_FIRECRACKER=true\nSB_PRIVILEGE_MODE=split\nSB_FIRECRACKER_BINARY=/usr/local/bin/firecracker\nSB_JAILER_BINARY=/usr/local/bin/jailer\nSB_FIRECRACKER_KERNEL=/usr/local/lib/aerolvm-firecracker/vmlinux\n",
+			"SB_FIRECRACKER_KERNEL=/opt/fc/vmlinux\n", nil, "/usr/local/bin/firecracker", "/usr/local/bin/jailer", "/opt/fc/vmlinux"},
+		{"cluster.env turns it off", on + tfPaths, "SB_ENABLE_FIRECRACKER=false\n", nil, "", "", ""},
+		{"cluster.env picks Nitro", on, "SB_FIRECRACKER_BACKEND=nitro\n", nil, "", "", ""},
+		{"the process's switch wins over cluster.env", "", on + tfPaths, map[string]string{"SB_ENABLE_FIRECRACKER": "false"}, "", "", ""},
+		{"the process's path wins over cluster.env", "", on + tfPaths, map[string]string{"SB_FIRECRACKER_KERNEL": "/srv/vmlinux"}, "/opt/fc/firecracker", "/opt/fc/jailer", "/srv/vmlinux"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			env := filepath.Join(t.TempDir(), "sandboxd.env")
-			writeFile(t, env, []byte(tc.env))
-			p, err := ResolvePaths(env, func(string) string { return "" }, nil)
+			dir := t.TempDir()
+			env := filepath.Join(dir, "sandboxd.env")
+			if tc.env != "-" {
+				writeFile(t, env, []byte(tc.env))
+			}
+			if tc.cluster != "" {
+				writeFile(t, filepath.Join(dir, "cluster.env"), []byte(tc.cluster))
+			}
+			p, err := ResolvePaths(env, func(k string) string { return tc.process[k] }, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1113,6 +1139,75 @@ func TestResolvePathsFirecracker(t *testing.T) {
 			u := &Upgrader{Paths: p}
 			if want := map[bool]string{true: tc.fk + ".config", false: ""}[tc.fk != ""]; u.rolePath(roleKernelConfig) != want {
 				t.Fatalf("kernel config at %q, want %q", u.rolePath(roleKernelConfig), want)
+			}
+		})
+	}
+}
+
+// An upgrade, run as a rollout runs it (a clean process environment, the
+// paths from ResolvePaths), carries the Firecracker files on a node whose
+// switch and paths are only in cluster.env, as the Terraform bootstrap and
+// Ansible write them. Read from sandboxd.env alone, every such node
+// skipped all four ("this node runs no Firecracker on the KVM backend")
+// and never got the new release's Firecracker.
+func TestUpgradeFindsFirecrackerInClusterEnv(t *testing.T) {
+	old, next := newFCSet("v1.15.1"), newFCSet("v1.18.0")
+	// @ is the rig's folder; the files sit where withFirecracker puts them.
+	const (
+		on    = "SB_ENABLE_FIRECRACKER=true\n"
+		paths = "SB_FIRECRACKER_BINARY=@/usr-local-bin/firecracker\nSB_JAILER_BINARY=@/usr-local-bin/jailer\nSB_FIRECRACKER_KERNEL=@/usr-local-lib-aerolvm-firecracker/vmlinux\n"
+		other = "SB_FIRECRACKER_BINARY=@/elsewhere/firecracker\nSB_JAILER_BINARY=@/elsewhere/jailer\nSB_FIRECRACKER_KERNEL=@/elsewhere/vmlinux\n"
+	)
+	for _, tc := range []struct {
+		name, sandboxdEnv, clusterEnv string // "" is no file
+		swapped                       bool
+	}{
+		{"the switch and paths only in cluster.env", "SB_API_PORT=21212\n", on + paths, true},
+		{"the paths only in cluster.env", on, paths, true},
+		{"cluster.env's paths win over sandboxd.env's", on + other, paths, true},
+		{"cluster.env turns it off", on + paths, "SB_ENABLE_FIRECRACKER=false\n", false},
+		{"no cluster.env: sandboxd.env alone, as before", on + paths, "", true},
+		{"neither file turns it on", paths, "SB_API_PORT=21212\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pinned(t, old)
+			r := newRig(t, newRelease("v0.6.11")).withFirecracker(&old)
+			fc := map[string]string{}
+			for _, role := range fcRoles {
+				fc[role] = r.u.rolePath(role)
+			}
+			for name, body := range map[string]string{"sandboxd.env": tc.sandboxdEnv, "cluster.env": tc.clusterEnv} {
+				if body != "" {
+					writeFile(t, filepath.Join(filepath.Dir(r.paths.EnvFile), name), []byte(strings.ReplaceAll(body, "@", r.dir)))
+				}
+			}
+			p, err := ResolvePaths(r.paths.EnvFile, func(string) string { return "" }, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.paths.Firecracker, r.paths.Jailer, r.paths.Kernel = p.Firecracker, p.Jailer, p.Kernel
+			r.u.Paths = r.paths
+			req := r.withFC(r.from(newRelease("v0.6.12")), next)
+			st, err := r.u.Run(context.Background(), req)
+			if err != nil || st.Result != ResultUpgraded {
+				t.Fatalf("%+v, %v\n%s", st, err, r.out)
+			}
+			want, skipped := old, "this node runs no Firecracker on the KVM backend"
+			if tc.swapped {
+				want = next
+				if strings.Contains(r.out.String(), skipped) {
+					t.Fatalf("skipped the Firecracker files:\n%s", r.out)
+				}
+			} else if !strings.Contains(r.out.String(), skipped) {
+				t.Fatalf("no skip logged:\n%s", r.out)
+			}
+			for role, data := range want.byRole() {
+				if got := readFile(t, fc[role]); got != string(data) {
+					t.Errorf("%s = %q, want %q", fc[role], got, data)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(r.dir, "elsewhere")); !os.IsNotExist(err) {
+				t.Errorf("wrote to sandboxd.env's paths, which cluster.env overrides: %v", err)
 			}
 		})
 	}
