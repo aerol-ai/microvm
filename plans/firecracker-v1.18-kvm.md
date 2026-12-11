@@ -870,7 +870,10 @@ and `internal/service/decommission.go`.
   cluster.env only, and Firecracker set up by hand keeps them in
   local.env): `SB_FIRECRACKER_BINARY`,
   `SB_JAILER_BINARY`, `SB_FIRECRACKER_KERNEL` and that path plus `.config`
-  (`ResolvePaths`, `internal/nodeupgrade/paths.go`).
+  (`ResolvePaths`, `internal/nodeupgrade/paths.go`). In privilege mode
+  split the root helper runs the VMs, so the switch and paths are read as
+  its unit loads them: sandboxd.env, cluster.env, rootd.env, never
+  local.env.
 - Where the files come from: each release ships the four files per CPU
   type as release assets, listed in `checksums.txt`. The upgrader checks
   each against its `--sha256`, as for sandboxd. The asset pattern
