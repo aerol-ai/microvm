@@ -556,7 +556,13 @@ func (d *Driver) tryAcquireWarm(
 	d.rssUnregister(slot.ID)
 	// The pool warms only templates whose record matches this node (the
 	// daemon's template lister), so the VM booted with this node's setting.
-	d.registerTimed(ctx, placed, sandboxID, client, wrapped, slot.VsockCID, false, d.hostNestedVirt())
+	// Its format was read when the slot was spawned; its disks are the
+	// template snapshot's (the slot's overlay check above matched them).
+	d.registerTimed(ctx, placed, sandboxID, client, wrapped, slot.VsockCID, false, vmFacts{
+		NestedVirt:     d.hostNestedVirt(),
+		SnapshotFormat: slotSnapshotFormat(handle),
+		DiskLayout:     loadedLayout(snap),
+	})
 	timing.RecordStage("fc_register", time.Since(stepStart))
 
 	committed = true

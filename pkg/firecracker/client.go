@@ -200,14 +200,14 @@ func (c *Client) PatchVM(ctx context.Context, vm VM) error {
 // CreateSnapshot writes a memory file + state file to the paths in req.
 // Callers should put the VM in the Paused state first. SnapshotType=Full is
 // the only option supported at template-build time; Diff is taken
-// automatically by enable_diff_snapshots on load and does not flow through
+// automatically by track_dirty_pages on load and does not flow through
 // this call.
 func (c *Client) CreateSnapshot(ctx context.Context, req SnapshotCreate) error {
 	return c.do(ctx, http.MethodPut, "/snapshot/create", req, nil)
 }
 
 // LoadSnapshot resumes a VMM from a memory file + state file pair. With
-// EnableDiffSnapshots=true, the loaded memory file is mmap'd as the CoW
+// TrackDirtyPages=true, the loaded memory file is mmap'd as the CoW
 // base for the clone; per-clone writes land in a dirty bitmap and do not
 // disturb the base — the property the whole plan rests on. With
 // ResumeVM=true, the action implicitly resumes execution; otherwise the

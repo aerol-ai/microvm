@@ -245,6 +245,38 @@ func TestRunUpgradeCLI(t *testing.T) {
 			t.Fatalf("second run: %s", stdout.String())
 		}
 	})
+	t.Run("text names the node's own Firecracker files it kept", func(t *testing.T) {
+		n := newCLINode(t)
+		dir := filepath.Dir(n.paths.Sandboxd)
+		n.paths.Firecracker, n.paths.Jailer = filepath.Join(dir, "firecracker"), filepath.Join(dir, "jailer")
+		n.paths.Kernel = filepath.Join(dir, "vmlinux")
+		for path, content := range map[string]string{
+			n.paths.Firecracker: "a firecracker this node built\n", n.paths.Jailer: "its jailer\n",
+			filepath.Join(n.from, "firecracker"): "release firecracker\n", filepath.Join(n.from, "jailer"): "release jailer\n",
+		} {
+			if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		args := n.args("v0.6.12")
+		for _, name := range []string{"firecracker", "jailer"} {
+			b, _ := os.ReadFile(filepath.Join(n.from, name))
+			s := sha256.Sum256(b)
+			args = append(args, "--sha256", name+"="+hex.EncodeToString(s[:]))
+		}
+		var stdout, stderr bytes.Buffer
+		if code := runUpgradeCLI(args, &stdout, &stderr); code != 0 {
+			t.Fatalf("exit %d\n%s", code, stderr.String())
+		}
+		for _, p := range []string{n.paths.Firecracker, n.paths.Jailer} {
+			if !strings.Contains(stdout.String(), "left "+p+" as it is") {
+				t.Fatalf("stdout does not name %s:\n%s", p, stdout.String())
+			}
+		}
+		if b, _ := os.ReadFile(n.paths.Firecracker); string(b) != "a firecracker this node built\n" {
+			t.Fatalf("the node's own firecracker was replaced: %q", b)
+		}
+	})
 	t.Run("failure puts the files back and exits 1", func(t *testing.T) {
 		n := newCLINode(t)
 		n.host.target = "" // the new sandboxd never answers

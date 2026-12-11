@@ -458,7 +458,7 @@ type vmDisks struct {
 	overlay         string // "", "image copy" or "placeholder"
 }
 
-func diskLayout(t *testing.T, f *driverFixture, image string) vmDisks {
+func vmDisksOf(t *testing.T, f *driverFixture, image string) vmDisks {
 	t.Helper()
 	res, err := f.driver.templates.Resolve(context.Background(), "x")
 	if err != nil {
@@ -512,7 +512,7 @@ func TestTemplateBootKeepsTheTemplatesDisks(t *testing.T) {
 			if loaded.client.snapshotLoad == nil {
 				t.Fatal("the create without a command did not load the snapshot")
 			}
-			want := diskLayout(t, loaded, loadedImage)
+			want := vmDisksOf(t, loaded, loadedImage)
 
 			// The create with one: a boot of the same disks.
 			f, vsock, _, _ := envFixture(t)
@@ -525,7 +525,7 @@ func TestTemplateBootKeepsTheTemplatesDisks(t *testing.T) {
 			if f.client.snapshotLoad != nil || !slices.Contains(f.client.actions, firecracker.ActionInstanceStart) {
 				t.Fatalf("not a boot: load=%+v actions=%v", f.client.snapshotLoad, f.client.actions)
 			}
-			if got := diskLayout(t, f, image); got != want || !got.rootIsTemplates {
+			if got := vmDisksOf(t, f, image); got != want || !got.rootIsTemplates {
 				t.Fatalf("disks = %+v, want the snapshot load's %+v (the template's rootfs, shared)", got, want)
 			}
 			if (want.overlay != "") != kind.hasOverlay {
@@ -533,7 +533,7 @@ func TestTemplateBootKeepsTheTemplatesDisks(t *testing.T) {
 			}
 
 			// The drives as attached: the rootfs read-only, the overlay
-			// read-write, the same files diskLayout checked.
+			// read-write, the same files vmDisksOf checked.
 			f.client.mu.Lock()
 			root := f.client.drives[rootDriveID]
 			overlay, hasOverlayDrive := f.client.drives[overlayDriveID]

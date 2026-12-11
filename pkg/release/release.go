@@ -40,6 +40,12 @@ type Metadata struct {
 	// FSMOpsVersion is the cluster FSM op set the release applies (gossip
 	// "fv").
 	FSMOpsVersion int `json:"fsm_ops_version"`
+	// FirecrackerFiles is true when the release ships the KVM backend's
+	// firecracker, jailer, guest kernel and kernel config for each CPU type
+	// it pins (cmd/releasefirecracker), so `aerolvm upgrade` carries them.
+	// A release.json without the field, any older release's, reads as
+	// false: its upgrade carries what it always did.
+	FirecrackerFiles bool `json:"firecracker_files,omitempty"`
 }
 
 var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)

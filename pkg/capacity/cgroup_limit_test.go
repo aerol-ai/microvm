@@ -215,3 +215,64 @@ func TestCgroupMemProbeCachesAndPassesThrough(t *testing.T) {
 		t.Fatalf("with no memory limit the probe must be the fallback itself, got %T", got)
 	}
 }
+
+// The working-set probe counts inactive file pages as free; the plain one
+// reads memory.current alone, with the same files. A memory.stat the
+// working-set probe cannot read counts as no inactive pages.
+func TestCgroupWorkingSetProbe(t *testing.T) {
+	const gib = int64(1 << 30)
+	l := CgroupLimit{MemoryBytes: gib, MemoryPath: sandboxes}
+	// 768 MiB in use, 512 MiB of it inactive page cache.
+	const current = "805306368"
+	stat := "anon 134217728\nfile 671088640\nactive_file 134217728\ninactive_file 536870912\nslab 1048576"
+	for _, tc := range []struct {
+		name        string
+		stat        string // "" no memory.stat; "/" a folder in its place
+		fallback    MemProbe
+		plain, wset int
+	}{
+		{name: "inactive page cache", stat: stat, fallback: fixedProbe{mb: 60000}, plain: 256, wset: 768},
+		{name: "the machine is fuller still", stat: stat, fallback: fixedProbe{mb: 300}, plain: 256, wset: 300},
+		{name: "no inactive page cache", stat: "anon 805306368\ninactive_file 0", plain: 256, wset: 256},
+		{name: "more inactive than in use reads as all free", stat: "inactive_file 2147483648", plain: 256, wset: 1024},
+		{name: "no inactive_file line", stat: "anon 1\nfile 2", plain: 256, wset: 256},
+		{name: "a malformed inactive_file", stat: "inactive_file lots", plain: 256, wset: 256},
+		{name: "a negative inactive_file", stat: "inactive_file -5", plain: 256, wset: 256},
+		{name: "no memory.stat", plain: 256, wset: 256},
+		{name: "memory.stat unreadable", stat: "/", plain: 256, wset: 256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"memory.current": current}
+			if tc.stat != "" && tc.stat != "/" {
+				files["memory.stat"] = tc.stat
+			}
+			root := cgTree(t, map[string]map[string]string{sandboxes: files})
+			if tc.stat == "/" {
+				if err := os.Mkdir(filepath.Join(root, filepath.FromSlash(sandboxes), "memory.stat"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, p := range []struct {
+				name string
+				new  func(string, CgroupLimit, MemProbe) MemProbe
+				want int
+			}{{"plain", NewCgroupMemProbe, tc.plain}, {"working set", NewCgroupWorkingSetProbe, tc.wset}} {
+				got, err := p.new(root, l, tc.fallback).FreeMB()
+				if err != nil || got != p.want {
+					t.Errorf("%s: FreeMB = %d, %v; want %d", p.name, got, err, p.want)
+				}
+			}
+		})
+	}
+
+	// With no memory limit both are the fallback itself, and a
+	// memory.current it cannot read is the working-set probe's error too.
+	fallback := fixedProbe{mb: 7}
+	if got := NewCgroupWorkingSetProbe(t.TempDir(), CgroupLimit{}, fallback); got != MemProbe(fallback) {
+		t.Fatalf("with no memory limit the probe must be the fallback itself, got %T", got)
+	}
+	root := cgTree(t, map[string]map[string]string{sandboxes: {"memory.stat": stat}})
+	if _, err := NewCgroupWorkingSetProbe(root, l, nil).FreeMB(); err == nil {
+		t.Fatal("no memory.current: no error")
+	}
+}

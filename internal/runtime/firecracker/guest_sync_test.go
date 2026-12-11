@@ -1,6 +1,7 @@
 package firecracker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -44,8 +45,13 @@ const (
 const syncTokenCanary = "tok-sync-canary-5e7a1c"
 
 // fakeGuestExec stands in for the exec route of the guest's agent. It
-// records each request, whether the VM was paused when it came, and the
-// guest address each call was meant for.
+// records each exec the driver sends, whether the VM was paused when the
+// driver sent it, and the guest address each call was meant for. Each is
+// recorded in the exec client's transport (sentExecs), on the driver's
+// own goroutine, before its call can return: the agent's handler can run
+// late on a loaded host, after the driver gave up on the exec and paused
+// the VM, and a pause sampled there would blame the driver for the
+// host's scheduling.
 type fakeGuestExec struct {
 	mu      sync.Mutex
 	reqs    []map[string]any
@@ -65,16 +71,10 @@ func newFakeGuestExec(t *testing.T, client *fakeClient) *fakeGuestExec {
 			http.NotFound(w, r)
 			return
 		}
-		raw, _ := io.ReadAll(r.Body)
-		var body map[string]any
-		_ = json.Unmarshal(raw, &body)
-		e.client.mu.Lock()
-		paused := slices.Contains(e.client.vmStates, "Paused")
-		e.client.mu.Unlock()
+		// Read as the agent reads it: the server notices a caller that
+		// gave up (and ends r.Context()) only once the body is read.
+		_, _ = io.Copy(io.Discard, r.Body)
 		e.mu.Lock()
-		e.reqs = append(e.reqs, body)
-		e.auths = append(e.auths, r.Header.Get("Authorization"))
-		e.paused = append(e.paused, paused)
 		answer := e.answer
 		e.mu.Unlock()
 		if answer == nil {
@@ -84,7 +84,38 @@ func newFakeGuestExec(t *testing.T, client *fakeClient) *fakeGuestExec {
 		answer(w, r)
 	}))
 	t.Cleanup(e.srv.Close)
+	old := guestExecClient
+	guestExecClient = &http.Client{Transport: sentExecs{e: e, next: old.Transport}}
+	t.Cleanup(func() { guestExecClient = old })
 	return e
+}
+
+// sentExecs records each exec as the driver sends it (fakeGuestExec), and
+// then sends it on.
+type sentExecs struct {
+	e    *fakeGuestExec
+	next http.RoundTripper
+}
+
+func (s sentExecs) RoundTrip(req *http.Request) (*http.Response, error) {
+	var raw []byte
+	if req.Body != nil {
+		raw, _ = io.ReadAll(req.Body)
+		_ = req.Body.Close()
+	}
+	var body map[string]any
+	_ = json.Unmarshal(raw, &body)
+	s.e.client.mu.Lock()
+	paused := slices.Contains(s.e.client.vmStates, "Paused")
+	s.e.client.mu.Unlock()
+	s.e.mu.Lock()
+	s.e.reqs = append(s.e.reqs, body)
+	s.e.auths = append(s.e.auths, req.Header.Get("Authorization"))
+	s.e.paused = append(s.e.paused, paused)
+	s.e.mu.Unlock()
+	out := req.Clone(req.Context())
+	out.Body, out.ContentLength = io.NopCloser(bytes.NewReader(raw)), int64(len(raw))
+	return s.next.RoundTrip(out)
 }
 
 func writeExecResult(w http.ResponseWriter, res models.ExecResult) {
@@ -228,7 +259,7 @@ func checkStopSync(t *testing.T, f *driverFixture, id, ip string, exec *fakeGues
 			t.Fatalf("exec Authorization = %q, want the stop's token", exec.auths[i])
 		}
 		if exec.paused[i] {
-			t.Fatal("the exec reached the guest after the VM was paused")
+			t.Fatal("the driver sent the exec after the VM was paused")
 		}
 	}
 	assertTokenNowhere(t, f, logs)

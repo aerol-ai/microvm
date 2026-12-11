@@ -2,12 +2,66 @@ package service
 
 import (
 	"context"
+	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/pkg/caddy"
+	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
+
+// TestStartRollbackHandsTheFirecrackerDriverItsGuestAgent: a start that
+// fails after the runtime started the VM (here, a Caddy error on its
+// public route) stops it again (undoStart). That stop is a stop of the
+// guest like any other, so it carries the guest agent at the address the
+// start gave the VM: a guest that cannot freeze, with an older agent, is
+// synced before its pause, not stopped unflushed. A container's rollback
+// carries nothing.
+func TestStartRollbackHandsTheFirecrackerDriverItsGuestAgent(t *testing.T) {
+	const ip = "10.0.0.78"
+	for _, tc := range []struct {
+		name    string
+		runtime string
+		want    runtime.GuestAgent
+	}{
+		{"firecracker", models.RuntimeFirecracker, runtime.GuestAgent{Address: ip, Token: "tok-rollback"}},
+		{"docker", models.RuntimeDocker, runtime.GuestAgent{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const id = "sb-rollback-agent"
+			rt := &recordingRuntime{
+				startState: &models.SandboxRuntimeState{SandboxID: id, ContainerID: id, ContainerIP: ip, Status: models.SandboxStatusStarted},
+				managed:    map[string]*models.SandboxRuntimeState{},
+			}
+			svc, st, _ := newServiceRuntimeHarnessAtPath(t, filepath.Join(t.TempDir(), "state.db"), rt)
+			fake := withRollbackCaddy(t, svc, false)
+			if tc.runtime == models.RuntimeFirecracker {
+				svc.SetFirecrackerRuntime(&listingVM{recordingRuntime: rt})
+				svc.admitter = capacity.New(capacity.HostInfo{CPUCores: 8, MemoryTotalMB: 16384,
+					SupportedRuntimes: []string{models.RuntimeDocker, models.RuntimeFirecracker}},
+					capacity.Limits{CPUReservationRatio: 1, MemoryReservationRatio: 1}, nil)
+			}
+			ctx := context.Background()
+			now := time.Now().UTC()
+			public := true
+			if err := st.Create(ctx, &models.Sandbox{ID: id, Name: id, AuditIncarnationID: "inc-1", Image: "alpine:3.20", Status: models.SandboxStatusStopped,
+				Runtime: tc.runtime, ToolboxToken: "tok-rollback", CPU: 1, MemoryMB: 256, DiskGB: 5, AllowPublicTraffic: &public,
+				CreatedAt: now, UpdatedAt: now, LastActiveAt: now}); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			fake.setFail(caddy.SandboxRouteID(id))
+			if _, err := svc.StartSandbox(ctx, id); err == nil {
+				t.Fatal("start: want the Caddy error")
+			}
+			if len(rt.stopRefs) != 1 || !slices.Equal(rt.stopAgents, []runtime.GuestAgent{tc.want}) {
+				t.Fatalf("the rollback's stops %v carried %v, want one with %v", rt.stopRefs, rt.stopAgents, tc.want)
+			}
+		})
+	}
+}
 
 // TestStopHandsTheFirecrackerDriverItsGuestAgent: every stop of a
 // Firecracker sandbox goes through stopSandboxLocked, which puts the

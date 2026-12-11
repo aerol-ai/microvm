@@ -140,6 +140,9 @@ func verifyOverlayImage(path, wantDigest string) error {
 // swaps it.
 var cloneFileFn = cloneFile
 
+// cloneFromFn is cloneFileFn from a source already open.
+var cloneFromFn = cloneFrom
+
 // copyOverlayImage gives a VM its overlay disk: a copy of the snapshot's
 // overlay image, its own file. A reflink where the filesystem has them,
 // else a sparse copy of the blocks that hold data (a few MiB). No fsync:
@@ -208,6 +211,16 @@ func (c *overlayCopy) wait() error {
 	return c.err
 }
 
+// openTemplateOverlayFn is saveTemplateOverlay's one open of the disk.
+// A test swaps it, to count the opens and to change the name as soon as
+// the disk is open.
+var openTemplateOverlayFn = func(path string, jailed bool) (*os.File, os.FileInfo, error) {
+	if jailed {
+		return openNoFollow(path)
+	}
+	return openCopySource(path)
+}
+
 // saveTemplateOverlay saves the template snapshot VM's overlay disk, as it
 // was when the VM paused for the snapshot, to out: the image every clone's
 // overlay disk is copied from. The paused VM issues no more I/O, so the
@@ -222,9 +235,18 @@ func (d *Driver) saveTemplateOverlay(ctx context.Context, runDir, overlayPath, o
 	if err := os.Remove(out); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("clear %s: %w", out, err)
 	}
-	if err := cloneFileFn(overlayPath, out); err != nil {
+	// Under the jailer the disk is in the VM's chroot, whose names the
+	// jailer's user can change: the source is opened as the stop's copy
+	// opens it (openNoFollow), and the reflink and the copy both read that
+	// one open file.
+	in, info, err := openTemplateOverlayFn(overlayPath, d.cfg.UseJailer)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := cloneFromFn(in, out); err != nil {
 		_ = os.Remove(out)
-		if err := copyFile(overlayPath, out); err != nil {
+		if err := copyOpened(in, info, overlayPath, out, nil); err != nil {
 			return err
 		}
 	} else if err := syncFile(out); err != nil {

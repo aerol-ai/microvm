@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -181,6 +182,54 @@ func pickUpgradeFiles(names map[string]string, arches []string) (map[string]stri
 	return out, nil
 }
 
+// pickFirecrackerFiles adds to files, from names, the KVM backend's files
+// (upgradewire.FirecrackerFileRe) of each CPU type files has a sandboxd
+// for, when release.json (meta) says the release ships them. A release
+// without that line, meta nil or any release from before it, adds none,
+// so its upgrade is what it always was. A release with the line but no
+// such file for those CPU types, or half a pair, is refused: its
+// checksums.txt and release.json disagree.
+func pickFirecrackerFiles(files, names map[string]string, meta *release.Metadata) error {
+	if meta == nil || !meta.FirecrackerFiles {
+		return nil
+	}
+	arches := (&releaseSet{files: files}).arches()
+	fc := map[string]string{}
+	for name, sum := range names {
+		if a, ok := upgradewire.FirecrackerFileArch(name); ok && slices.Contains(arches, a) {
+			fc[name] = sum
+		}
+	}
+	if len(fc) == 0 {
+		return fmt.Errorf("%s says the release ships the Firecracker files, but there are none for %s", release.FileName, strings.Join(arches, ", "))
+	}
+	if err := upgradewire.CheckFirecrackerFiles(fc); err != nil {
+		return err
+	}
+	for name, sum := range fc {
+		files[name] = sum
+	}
+	return nil
+}
+
+// split parts the set's files into what an upgrade request names in Files
+// and in FirecrackerFiles. A server too old to know the second field
+// ignores it, and upgrades as it always did.
+func (s *releaseSet) split() (files, firecracker map[string]string) {
+	files = map[string]string{}
+	for name, sum := range s.files {
+		if _, ok := upgradewire.FirecrackerFileArch(name); ok {
+			if firecracker == nil {
+				firecracker = map[string]string{}
+			}
+			firecracker[name] = sum
+			continue
+		}
+		files[name] = sum
+	}
+	return files, firecracker
+}
+
 // hashFile streams a file through SHA-256.
 func hashFile(path string) (string, int64, error) {
 	f, err := os.Open(path)
@@ -251,26 +300,46 @@ func loadDirSource(dir, version string, arches []string) (*releaseSet, error) {
 		return nil, fmt.Errorf("--from %s: %w", dir, err)
 	}
 	set := &releaseSet{version: version, origin: dir, files: files, paths: map[string]string{}, cleanup: func() {}}
-	for _, name := range set.sortedFiles() {
-		path := filepath.Join(dir, name)
-		got, size, err := hashFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("--from %s: %w", dir, err)
-		}
-		if got != files[name] {
-			return nil, fmt.Errorf("--from %s: %s has SHA-256 %s, but %s says %s; refusing to send it", dir, name, got, checksumsName, files[name])
-		}
-		if size > upgradewire.MaxUploadBytes {
-			return nil, fmt.Errorf("--from %s: %s is larger than the 256 MiB upload limit", dir, name)
-		}
-		set.paths[name] = path
+	if err := set.checkDir(dir); err != nil {
+		return nil, err
 	}
 	if p, ok := set.paths[release.FileName]; ok {
 		if set.meta, err = readMeta(p, version); err != nil {
 			return nil, fmt.Errorf("--from %s: %w", dir, err)
 		}
 	}
+	// release.json, checked above, says whether the Firecracker files come
+	// too; then they are checked like the others.
+	if err := pickFirecrackerFiles(set.files, present, set.meta); err != nil {
+		return nil, fmt.Errorf("--from %s: %w", dir, err)
+	}
+	if err := set.checkDir(dir); err != nil {
+		return nil, err
+	}
 	return set, nil
+}
+
+// checkDir hashes each file of the set not checked yet against
+// checksums.txt and the upload limit, and notes where it is.
+func (s *releaseSet) checkDir(dir string) error {
+	for _, name := range s.sortedFiles() {
+		if _, done := s.paths[name]; done {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		got, size, err := hashFile(path)
+		if err != nil {
+			return fmt.Errorf("--from %s: %w", dir, err)
+		}
+		if got != s.files[name] {
+			return fmt.Errorf("--from %s: %s has SHA-256 %s, but %s says %s; refusing to send it", dir, name, got, checksumsName, s.files[name])
+		}
+		if size > upgradewire.MaxUploadBytes {
+			return fmt.Errorf("--from %s: %s is larger than the 256 MiB upload limit", dir, name)
+		}
+		s.paths[name] = path
+	}
+	return nil
 }
 
 // bundleManifest is manifest.json in an offline bundle (§7.1).
@@ -566,6 +635,9 @@ func (f *releaseFetcher) loadReleaseSource(ctx context.Context, version string, 
 		if set.meta, err = f.meta(ctx, version, sum); err != nil {
 			return nil, err
 		}
+	}
+	if err := pickFirecrackerFiles(set.files, sums, set.meta); err != nil {
+		return nil, fmt.Errorf("release %s: %w", version, err)
 	}
 	return set, nil
 }

@@ -24,10 +24,13 @@ const (
 	roleRelease  = release.FileName
 )
 
-// The root helper's files go after Caddy and before sandboxd: manifest and
-// signature first, so the binary they name lands last of the three
-// (rootd.go).
-var swapOrder = []string{roleToolboxd, roleCaddy, roleRootdManifest, roleRootdSig, roleRootd, roleSandboxd}
+// The Firecracker files (firecracker.go) go after Caddy, the kernel's
+// config before the kernel as install.sh writes them. The root helper's
+// files go after them and before sandboxd: manifest and signature first, so
+// the binary they name lands last of the three (rootd.go), and a restarted
+// helper finds the new Firecracker files already in place.
+var swapOrder = []string{roleToolboxd, roleCaddy, roleFirecracker, roleJailer, roleKernelConfig, roleKernel,
+	roleRootdManifest, roleRootdSig, roleRootd, roleSandboxd}
 
 // Request is one `sandboxd upgrade node` invocation.
 type Request struct {
@@ -152,6 +155,9 @@ func (r *Request) validate(goos, goarch string) ([]fileSpec, error) {
 	if err := checkRootdSet(seen); err != nil {
 		return nil, err
 	}
+	if err := checkFirecrackerPairs(seen); err != nil {
+		return nil, err
+	}
 	return specs, nil
 }
 
@@ -165,9 +171,12 @@ func roleOf(asset, goos, goarch string) (string, error) {
 	if role, ok, err := rootdRoleOf(asset, goos, goarch); ok {
 		return role, err
 	}
+	if role, ok, err := firecrackerRoleOf(asset, goos, goarch); ok {
+		return role, err
+	}
 	m := assetRe.FindStringSubmatch(asset)
 	if m == nil {
-		return "", usageErr("--sha256 %s: not a release file (sandboxd, toolboxd, caddy, aerolvm-rootd and its .manifest and .sig, or release.json, optionally _linux_<arch>)", asset)
+		return "", usageErr("--sha256 %s: not a release file (sandboxd, toolboxd, caddy, aerolvm-rootd and its .manifest and .sig, firecracker, jailer, firecracker-kernel and its .config, or release.json, optionally _linux_<arch>)", asset)
 	}
 	if m[2] != "" {
 		if m[2] != goos || !archMatches(m[3], goarch) {

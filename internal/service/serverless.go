@@ -240,14 +240,7 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 	if isPodSandbox(sandbox) {
 		stopCtx = s.gatewayReleaserCtx(ctx, sandbox, false)
 	}
-	// A Firecracker guest that cannot freeze its disk, with an agent too
-	// old to sync it, gets sync over the agent's API before the pause, so
-	// a start that has to boot it fresh from the kept disks finds its
-	// writes (plans/firecracker-v1.18-kvm.md §4.3). The token stays in this
-	// context for this one call.
-	if s.isFirecrackerSandbox(sandbox) {
-		stopCtx = runtime.WithGuestAgent(stopCtx, runtime.GuestAgent{Address: sandbox.ContainerIP, Token: sandbox.ToolboxToken})
-	}
+	stopCtx = s.withStopGuestAgent(stopCtx, sandbox)
 	if err := rt.Stop(stopCtx, s.runtimeRef(sandbox)); err != nil {
 		// Stop failed → drop the expectation so a later involuntary
 		// exit is correctly classified rather than masked.
@@ -350,6 +343,24 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 		return nil, err
 	}
 	return sandbox, nil
+}
+
+// withStopGuestAgent puts sb's guest agent on the context of a runtime
+// Stop of a Firecracker sandbox. A guest that cannot freeze its disk, with
+// an agent too old to sync it, gets sync over the agent's API before the
+// pause, so a start that has to boot it fresh from the kept disks finds
+// its writes (plans/firecracker-v1.18-kvm.md §4.3). Both service stops of
+// a VM go through here: stopSandboxLocked's, and the rollback of a start
+// that failed after the VM started (undoStart in startSandboxLocked),
+// which is a stop like any other for the guest's disk. (The start event's
+// stop in events.go is a container's: a Firecracker VM sends no events.)
+// The token stays in this context for this one call; other runtimes get
+// ctx as it is.
+func (s *Service) withStopGuestAgent(ctx context.Context, sb *models.Sandbox) context.Context {
+	if !s.isFirecrackerSandbox(sb) {
+		return ctx
+	}
+	return runtime.WithGuestAgent(ctx, runtime.GuestAgent{Address: sb.ContainerIP, Token: sb.ToolboxToken})
 }
 
 // tearDownPortRoutesForStop drops the Caddy port routes for a stopping

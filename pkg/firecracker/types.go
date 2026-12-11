@@ -206,7 +206,7 @@ type VM struct {
 
 // SnapshotCreate is the PUT /snapshot/create body. SnapshotType=Full is
 // what template builds use; diff snapshots are an internal property of
-// LoadSnapshot via EnableDiffSnapshots and do not flow through this type.
+// LoadSnapshot via TrackDirtyPages and do not flow through this type.
 // Paths are host-side absolute paths (jailer chroot already resolved by
 // the runtime driver).
 type SnapshotCreate struct {
@@ -216,18 +216,21 @@ type SnapshotCreate struct {
 	Version      string `json:"version,omitempty"`
 }
 
-// SnapshotLoad is the PUT /snapshot/load body. EnableDiffSnapshots=true is
+// SnapshotLoad is the PUT /snapshot/load body. TrackDirtyPages=true is
 // the load-time flag that gives us per-clone CoW: the memory file stays
-// mmap'd read-only and per-VMM writes go to a dirty bitmap. ResumeVM=false
-// keeps the clone paused so the daemon can rebind the per-sandbox overlay
-// before issuing PATCH /vm state=Resumed. Per-sandbox TAP rebinding is part
-// of the load request itself via NetworkOverrides.
+// mmap'd read-only and per-VMM writes go to a dirty bitmap. It replaces
+// enable_diff_snapshots, which Firecracker has marked deprecated since
+// v1.13 and which means the same; v1.15 and v1.18 both take the new name
+// (plans/firecracker-v1.18-kvm.md §3.1 fact 3). ResumeVM=false keeps the
+// clone paused so the daemon can rebind the per-sandbox overlay before
+// issuing PATCH /vm state=Resumed. Per-sandbox TAP rebinding is part of the
+// load request itself via NetworkOverrides.
 type SnapshotLoad struct {
-	SnapshotPath        string            `json:"snapshot_path"`
-	MemBackend          *MemoryBackend    `json:"mem_backend,omitempty"`
-	EnableDiffSnapshots bool              `json:"enable_diff_snapshots,omitempty"`
-	ResumeVM            bool              `json:"resume_vm,omitempty"`
-	NetworkOverrides    []NetworkOverride `json:"network_overrides,omitempty"`
+	SnapshotPath     string            `json:"snapshot_path"`
+	MemBackend       *MemoryBackend    `json:"mem_backend,omitempty"`
+	TrackDirtyPages  bool              `json:"track_dirty_pages,omitempty"`
+	ResumeVM         bool              `json:"resume_vm,omitempty"`
+	NetworkOverrides []NetworkOverride `json:"network_overrides,omitempty"`
 }
 
 // NetworkOverride is one entry in SnapshotLoad.network_overrides. Firecracker

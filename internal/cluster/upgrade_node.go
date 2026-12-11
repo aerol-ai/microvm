@@ -94,12 +94,21 @@ type UpgradeStepRequest struct {
 	Files map[string]string `json:"files,omitempty"`
 	// CacheFiles are the files a server keeps for the nodes that copy from
 	// it: every CPU type in the rollout (§6.3, Codex eng finding 6).
-	CacheFiles       map[string]string `json:"cache_files,omitempty"`
-	Source           string            `json:"source,omitempty"`
-	Op               string            `json:"op,omitempty"`
-	Term             uint64            `json:"term"`
-	AllowUnversioned bool              `json:"allow_unversioned,omitempty"`
-	HealthTimeout    string            `json:"health_timeout,omitempty"`
+	CacheFiles map[string]string `json:"cache_files,omitempty"`
+	// FirecrackerFiles and FirecrackerCacheFiles are the KVM backend's
+	// files (upgradewire.FirecrackerFileRe names), split the same way: the
+	// node's CPU type's, which it installs if it runs Firecracker on KVM
+	// (nodeupgrade.FirecrackerInstallSet), and every CPU type's for a
+	// server to keep. They never ride in Files or CacheFiles: a node on a
+	// release from before them ignores these two fields and does exactly
+	// the step it did, where the names in Files would fail its upgrader.
+	FirecrackerFiles      map[string]string `json:"firecracker_files,omitempty"`
+	FirecrackerCacheFiles map[string]string `json:"firecracker_cache_files,omitempty"`
+	Source                string            `json:"source,omitempty"`
+	Op                    string            `json:"op,omitempty"`
+	Term                  uint64            `json:"term"`
+	AllowUnversioned      bool              `json:"allow_unversioned,omitempty"`
+	HealthTimeout         string            `json:"health_timeout,omitempty"`
 }
 
 // UpgradeStepResponse is a node's answer.
@@ -327,7 +336,7 @@ func checkUpgradeFence(caller, selfID string, req UpgradeStepRequest, f UpgradeF
 	if req.Version != want {
 		return stepErr(http.StatusForbidden, upgradeCodeNotInRecord, "rollout %s moves to %s, not %s", r.ID, want, req.Version)
 	}
-	for _, set := range []map[string]string{req.Files, req.CacheFiles} {
+	for _, set := range []map[string]string{req.Files, req.CacheFiles, req.FirecrackerFiles, req.FirecrackerCacheFiles} {
 		for name, sum := range set {
 			if files[name] != sum {
 				return stepErr(http.StatusForbidden, upgradeCodeNotInRecord, "%s=%s is not in rollout %s", name, sum, r.ID)
@@ -433,23 +442,42 @@ func (u *upgradeNode) checkFence(ctx context.Context, caller string, req Upgrade
 	return fence, checkUpgradeFence(caller, u.nodeID, req, fence)
 }
 
+// installFiles is what this node installs of a step: Files, and the
+// Firecracker files when it runs Firecracker on KVM. Stage and apply take
+// the same set, so an apply never needs a file staging skipped.
+func installFiles(p nodeupgrade.Paths, req UpgradeStepRequest) map[string]string {
+	out := cloneStringMap(req.Files)
+	for k, v := range nodeupgrade.FirecrackerInstallSet(p, runtime.GOARCH, req.FirecrackerFiles) {
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[k] = v
+	}
+	return out
+}
+
 func (u *upgradeNode) stage(ctx context.Context, p nodeupgrade.Paths, req UpgradeStepRequest, resp UpgradeStepResponse) (UpgradeStepResponse, error) {
-	all := cloneStringMap(req.Files)
+	install := installFiles(p, req)
+	all := cloneStringMap(install)
 	if all == nil {
 		all = map[string]string{}
 	}
 	if u.isServer {
-		for k, v := range req.CacheFiles {
-			all[k] = v
+		// A server keeps every CPU type's files, the Firecracker ones too,
+		// for the workers and ingress nodes that copy from it (§6.3).
+		for _, set := range []map[string]string{req.CacheFiles, req.FirecrackerCacheFiles} {
+			for k, v := range set {
+				all[k] = v
+			}
 		}
 	}
 	res, err := nodeupgrade.Stage(ctx, p, u.host, u.store(p), nodeupgrade.StageRequest{
-		Files: all, Install: req.Files, Fetch: u.fetcher(p, req),
+		Files: all, Install: install, Fetch: u.fetcher(p, req),
 	})
 	if err != nil {
 		return resp, stepErr(http.StatusUnprocessableEntity, "", "stage %s: %v", req.Version, err)
 	}
-	installed, err := nodeupgrade.InstalledFiles(p)
+	installed, err := nodeupgrade.InstalledFiles(p, len(nodeupgrade.FirecrackerInstallSet(p, runtime.GOARCH, req.FirecrackerFiles)) > 0)
 	if err != nil {
 		return resp, stepErr(http.StatusInternalServerError, "", "%v", err)
 	}
@@ -491,15 +519,15 @@ func (u *upgradeNode) apply(ctx context.Context, p nodeupgrade.Paths, caller str
 	if d, err := time.ParseDuration(req.HealthTimeout); err == nil && d > 0 {
 		nreq.HealthTimeout = d
 	}
-	if len(req.Files) > 0 {
+	if files := installFiles(p, req); len(files) > 0 {
 		// The leader's call may give up before a slow copy ends; the work
 		// must not die with it, or a rollback would lose its fallback.
 		mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), materializeTimeout)
-		dir, err := u.materialize(mctx, p, req, rollback)
+		dir, err := u.materialize(mctx, p, req, files, rollback)
 		cancel()
 		switch {
 		case err == nil:
-			nreq.SHA256, nreq.From = cloneStringMap(req.Files), dir
+			nreq.SHA256, nreq.From = cloneStringMap(files), dir
 		case rollback:
 			// No copy of the previous files anywhere: put back the *.prev
 			// files the last upgrade kept, which the upgrader checks.
@@ -551,11 +579,11 @@ func (u *upgradeNode) apply(ctx context.Context, p nodeupgrade.Paths, caller str
 // materialize makes sure every file is in the store (staged earlier, this
 // node's own *.prev for a rollback, or a fresh copy) and links them into a
 // directory for Request.From.
-func (u *upgradeNode) materialize(ctx context.Context, p nodeupgrade.Paths, req UpgradeStepRequest, rollback bool) (string, error) {
+func (u *upgradeNode) materialize(ctx context.Context, p nodeupgrade.Paths, req UpgradeStepRequest, files map[string]string, rollback bool) (string, error) {
 	store := u.store(p)
 	fetch := u.fetcher(p, req)
-	for _, name := range sortedKeys(req.Files) {
-		sum := req.Files[name]
+	for _, name := range sortedKeys(files) {
+		sum := files[name]
 		if store.Has(sum) || (rollback && nodeupgrade.PutLocalCopy(p, store, sum)) {
 			continue
 		}
@@ -570,7 +598,7 @@ func (u *upgradeNode) materialize(ctx context.Context, p nodeupgrade.Paths, req 
 		}
 	}
 	dir := filepath.Join(p.StateDir, "from-"+req.Op)
-	if err := store.Materialize(dir, req.Files); err != nil {
+	if err := store.Materialize(dir, files); err != nil {
 		return "", err
 	}
 	return dir, nil

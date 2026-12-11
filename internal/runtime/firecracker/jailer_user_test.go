@@ -357,7 +357,7 @@ func TestUpgradedJailerUserAdoptsAndReowns(t *testing.T) {
 	base := t.TempDir()
 	old := New(Config{RunDir: t.TempDir(), UseJailer: true, JailerChrootBase: base, JailerUID: 1000, JailerGID: 1000}, slog.New(slog.DiscardHandler))
 	runDir := filepath.Join(base, "firecracker", "sb-running", "root")
-	old.register("sb-running", newFakeClient(), &fakeVMM{pid: 4242, apiSocket: filepath.Join(runDir, "api.socket"), runDir: runDir}, 9, true, firecracker.NestedVirtOff)
+	old.register("sb-running", newFakeClient(), &fakeVMM{pid: 4242, apiSocket: filepath.Join(runDir, "api.socket"), runDir: runDir}, 9, true, vmFacts{NestedVirt: firecracker.NestedVirtOff})
 
 	cfg := old.cfg
 	cfg.JailerUID, cfg.JailerGID = 998, 998
