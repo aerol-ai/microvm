@@ -49,7 +49,7 @@ flowchart TB
 A sandbox boots fresh only once. Its next stop saves its memory in the new format, and starts after that restore the memory as before.
 
 {/* internal/runtime/firecracker/kept_boot.go (keptTemplate, madeFromSnapshot, errFreshBootLayoutUnknown). The facts are written only at a start of sandboxd (BackfillFreshBootFactsAtStart in internal/service/fresh_boot_facts.go), never at a sandbox's start: a restore takes its layout from manifest.diskLayout() (internal/runtime/firecracker/fresh_boot_facts.go), so a start and stop records nothing new. */}
-**The rare exception.** A fresh boot needs the sandbox's disk layout and VM size. A sandbox made on v0.7.8 or later records them at each stop. For a sandbox made from a template before v0.7.8, v0.7.8 writes them down when the server starts, before it saves any template again. It reads them from the template's record, so this works almost always. It fails when the template was rebuilt or saved again since the sandbox was made, is not healthy, or cannot be matched to the sandbox for sure. Then that sandbox can never boot fresh, and its first start after the move is refused.
+**The rare exception.** It matters only on x86_64 KVM servers, the only ones whose Firecracker changes. A fresh boot needs the sandbox's disk layout and VM size. A sandbox made on v0.7.8 or later records them at each stop. For a sandbox made from a template before v0.7.8, v0.7.8 writes them down when the server starts, before it saves any template again. It reads them from the template's record, so this works almost always. It fails when the template was rebuilt or saved again since the sandbox was made, is not healthy, or cannot be matched to the sandbox for sure. Then that sandbox can never boot fresh, and its first start after the move is refused.
 
 Starting and stopping such a sandbox does not help: its stop records only what the server already knows. [Find the sandboxes that cannot boot fresh](#find-the-sandboxes-that-cannot-boot-fresh) says how to find them, and what to do before the move.
 
@@ -362,10 +362,14 @@ To find the sandboxes of [the rare exception](#what-your-sandboxes-see), read th
 - **`failed`**, at `WARN`: `…; a later start tries again only if the template is not saved again first …`, with the sandbox's ID.
 - **`busy`**, at `WARN`: `…: the sandbox stayed busy`, with the sandbox's ID, or `…: a save of the template is running …`, with the template's ID.
 
-What to do, before the move to v1.18:
+**On arm64 and Nitro servers: nothing to do.** They keep their Firecracker, so their sandboxes restore as before.
 
-- **`unknown`, or `failed` or `busy` on the first v0.7.8 start of an x86_64 server:** nothing makes that sandbox boot fresh. That first start saves every template again, right after it writes the facts down. Start the sandbox while the server still runs v0.7.8, copy out what you need, and delete it. Create it again later.
-- **`failed` or `busy` on a later start, or on an arm64 server:** restart `sandboxd` while the server still runs v0.7.8. Its next start tries again, as long as the template has not been saved again.
+{/* internal/service/template_health.go templateResaveReason; pkg/firecracker/nested_virt.go NestedVirtApplies and Matches: a template saved before v0.7.8 records no setting, which matches only SB_FIRECRACKER_NESTED_VIRT=true. */}
+**On x86_64 KVM servers,** before the move to v1.18:
+
+- **`unknown`:** nothing makes that sandbox boot fresh. Start it while the server still runs v0.7.8, copy out what you need, and delete it. Create it again later.
+- **`failed` or `busy` on the first v0.7.8 start, with `SB_FIRECRACKER_NESTED_VIRT` off (the default):** do the same. Right after it writes the facts down, that first start saves every template again, so a later start cannot try again.
+- **`failed` or `busy` otherwise** (on a later start, or with `SB_FIRECRACKER_NESTED_VIRT` on): restart `sandboxd` while the server still runs v0.7.8, then read the log again. Its next start tries again, as long as the template has not been saved again.
 
 ## Next steps
 
