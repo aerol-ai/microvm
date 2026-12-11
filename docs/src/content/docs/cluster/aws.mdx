@@ -350,29 +350,38 @@ Until that rebuild, keep these two rules:
 
 1. **Never run a plain `terraform apply`** until every Firecracker node is done: it would replace all of them at once. The module never makes the new machine before it removes the old one.
 2. **Move `ref` in `source`** to the Firecracker v1.18 release, and run `terraform init`.
-3. **For each Firecracker node, one at a time,** here `wrk3`: empty it, delete it from the cluster, then replace its machine and its identity object:
+3. **For each Firecracker node, one at a time,** here `wrk3`: empty it, delete it from the cluster, then replace its machine, its identity object, and the DNS records and load-balancer targets that point at it. Plan and apply use the same list of targets:
 
    ```bash title="On your computer, in your folder"
    aerolvm drain wrk3 --evacuate --timeout 30m
    aerolvm delete node wrk3
-   terraform plan \
-     -target='module.aerolvm.aws_instance.joiner["wrk3"]' \
-     -target='module.aerolvm.aws_s3_object.joiner_identity["wrk3"]'
-   terraform apply \
-     -target='module.aerolvm.aws_instance.joiner["wrk3"]' \
-     -target='module.aerolvm.aws_s3_object.joiner_identity["wrk3"]'
+   node='wrk3'
+   targets=(
+     -target="module.aerolvm.aws_instance.joiner[\"$node\"]"
+     -target="module.aerolvm.aws_s3_object.joiner_identity[\"$node\"]"
+     -target='module.aerolvm.cloudflare_record.apex'
+     -target='module.aerolvm.cloudflare_record.wildcard'
+     -target='module.aerolvm.cloudflare_record.l4_direct'
+     -target='module.aerolvm.aws_lb_target_group_attachment.api'
+   )
+   terraform plan "${targets[@]}"
+   terraform apply "${targets[@]}"
    ```
 
    - Run the `drain` again until the node runs no sandboxes. `drain --evacuate` moves them to other nodes (see [Move sandboxes off the node](/cluster/nodes/#move-sandboxes-off-the-node)). If `delete node` says the node still owns sandboxes, run the drain again.
-   - Check that the plan replaces only that node and its identity object. The identity object names the new machine's instance ID, and `-target` on the machine alone does not write it.
+   - **Check the plan.** It replaces that node and no other. Besides the node, it may change only the node's identity object, its DNS records and its load-balancer targets.
+   - **Keep the node's own `-target` in the list.** The DNS and load-balancer resources read every node. With the node's own target, Terraform replaces only that node. Without it, Terraform replaces every Firecracker node at once.
+   - The identity object names the new machine's instance ID. `-target` on the machine alone does not write it.
+   - The DNS and load-balancer targets move traffic to the new machine right away. Without them, the records would point at the old machine's public IP for the whole rollout, and AWS may give that IP to someone else.
    - A server or mixed node needs a new server token in `node_join_tokens` before the apply, as in [Add a node later](#add-a-node-later).
    - Wait until `aerolvm get nodes` shows the node again before you start the next one.
-   - To add a node before you are done, add the same two `-target` flags for the new node.
-   - `-target` does not update what points at the node: its DNS records and load-balancer targets. If the node takes API or ingress traffic, some clients still reach its old address, and fail, until step 4.
-4. **Right after the last node, run a plain `terraform plan`.** Check that it changes only these, then run `terraform apply`:
-   - the DNS records (`cloudflare_record`), which use each node's public IP;
-   - the load-balancer targets (`aws_lb_target_group_attachment`), which use each machine's instance ID;
-   - with `deploy_obs = true`, the Prometheus machine (`aws_instance.obs`), whose setup script lists each node's private IP. It is replaced, with its volume attachment; the metrics volume itself is kept.
+   - To add a node before you are done, run the same plan and apply with `node` set to the new node's name.
+4. **Right after the last node, run a plain `terraform plan`.** With `deploy_obs = true`, it replaces the Prometheus machine (`aws_instance.obs`) and its volume attachment, because the machine's setup script lists each node's private IP.
+   - The Prometheus data is on that volume, which is kept.
+   - Grafana and the Pushgateway keep their data on the machine's own disk, so that data is lost.
+   - Until this step, Prometheus has no metrics from each node you replaced.
+
+   Check that the plan changes only these, and what the new `ref` itself changes. Then run `terraform apply`.
 
 If your `main.tf` names the module something other than `aerolvm`, use that name in `module.<name>.` instead. The [Terraform README](https://github.com/aerol-ai/microvm/blob/main/Terraform/README.md) has the same steps for a cluster made from a copy of the code.
 
