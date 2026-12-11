@@ -70,6 +70,14 @@ func bootstrapHeader(src string) string {
 // for byte, single and split, so no such node is replaced. Every fixture
 // render is either one of these or listed in firecrackerRenders, and the
 // list matches what each render holds.
+//
+// "Before" is main just before D11, not the last release tag. v0.7.7 renders
+// every one-line join node differently already: c92cee9963fd1e436ba18493ff46ab69312559bd
+// (BuildKit's build steps on the sandbox network) came after it. So a
+// cluster that moves from v0.7.7 or older with one_line_join = true has
+// every node replaced, whatever D11 does; Terraform/README.md, "Moving
+// Firecracker nodes to install.sh's pins", says so. The old join path still
+// renders as v0.6.13 did (TestBootstrapOldJoinPathRendersLikeV0613).
 func TestBootstrapWithoutFirecrackerRendersAsBefore(t *testing.T) {
 	golden := map[string]string{}
 	for _, line := range strings.Split(readRepoFile(t, "integration-tests", "safety", "testdata", "bootstrap_render", "single_renders.sha256"), "\n") {

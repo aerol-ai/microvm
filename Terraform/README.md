@@ -512,9 +512,21 @@ The release that hands Firecracker's files to `install.sh`
 with `with_firecracker = true` once. Nodes use `user_data_replace_on_change`,
 so once you move to this release (a new `ref` when you use the module by
 URL, or a checkout of this release for `scripts/terraform.sh`), the next
-apply wants to replace each of them. A node without Firecracker renders the
-same start script as before and is not replaced. After this one time, a new
+apply wants to replace each of them. After this one time, a new
 Firecracker pin in `install.sh` replaces no node.
+
+Which other nodes the move replaces depends on the `ref` you move from:
+
+- **From v0.7.7 or older, on the one-line join path** (`one_line_join =
+  true`, the default): every node, the seed included, so the whole cluster
+  is rebuilt. The start script after v0.7.7 also runs BuildKit's build
+  steps on the sandbox network (commit
+  c92cee9963fd1e436ba18493ff46ab69312559bd), which changes the start script
+  of every one-line node, whatever this release does.
+- **From the release after v0.7.7 or newer** (or a `main` that has that
+  commit), **or on the old join path** (`one_line_join = false`, which
+  still renders as v0.6.13 did): only the Firecracker nodes. A node without
+  Firecracker renders the same start script as before and is not replaced.
 
 You do not need to replace a machine to get the new Firecracker:
 `aerolvm upgrade` installs it in place. Replacing the machines only brings
@@ -523,13 +535,15 @@ their start scripts in line.
 1. **Upgrade in place first** with `aerolvm upgrade`, before you move to
    this release in Terraform. Every node then runs the new release, with
    its Firecracker and guest kernel.
-2. **Check whether the seed runs Firecracker.** It does when the seed's
-   entry in `nodes` has `with_firecracker = true`, or leaves it unset with
-   `default_with_firecracker = true`.
+2. **Check whether an apply would rebuild the whole cluster.** It would
+   when the seed runs Firecracker: the seed's entry in `nodes` has
+   `with_firecracker = true`, or leaves it unset with
+   `default_with_firecracker = true`. It would also when you move from
+   v0.7.7 or older on the one-line join path (above).
 
-**If the seed runs Firecracker, stop here** and keep your current `ref`
-until a planned rebuild of the whole cluster. Once you move to this
-release, every apply replaces the seed, and every other node with it:
+**If either is true, stop here** and keep your current `ref` until a
+planned rebuild of the whole cluster. Once you move to this release, every
+apply replaces the seed, and every other node with it:
 each joiner reads the seed's private IP, depends on it and is replaced with
 it (`replace_triggered_by`). `-target` does not help: Terraform also plans
 what the target depends on, so `-target` on any joiner replaces the seed
@@ -550,8 +564,8 @@ without a format conversion (`snapshotTargetFits` in
 internal/cluster/snapshot_move.go, `conversionRefusal` in
 internal/cluster/snapshot_convert.go). They cannot leave that node until
 the next release's upgrade. A drain counts them as sandboxes that cannot
-move. At the drain's deadline it stops them, and they are lost with the
-machine. So:
+move. At the drain's deadline it stops them, and their state is lost (a
+sandbox with the recreate policy comes back fresh on another node). So:
 
 - Once your cluster runs v1.18.0, do not add an x86_64 Firecracker node
   on the old `ref`.
@@ -560,32 +574,55 @@ machine. So:
 
 aarch64 nodes are not affected: their pin is still v1.15.1 and 5.10.245.
 
-**If the seed does not run Firecracker**, replace the Firecracker joiners
-one at a time:
+**If neither is true** (the seed does not run Firecracker, and you move
+from the release after v0.7.7 or newer, or use the old join path), replace
+the Firecracker joiners one at a time:
 
 3. **Never a plain `terraform apply`** until every Firecracker joiner is
    done: it replaces all of them at once. Nothing in this module sets
    `create_before_destroy`.
 4. **One Firecracker joiner at a time.** Empty it and delete it from the
-   cluster, then replace its machine:
+   cluster, then replace its machine and its identity object:
 
    ```bash
    aerolvm drain <node> --evacuate --timeout 30m
    aerolvm delete node <node>
-   scripts/terraform.sh plan -target='module.aerolvm.aws_instance.joiner["<node>"]'
-   scripts/terraform.sh apply -target='module.aerolvm.aws_instance.joiner["<node>"]'
+   scripts/terraform.sh plan \
+     -target='module.aerolvm.aws_instance.joiner["<node>"]' \
+     -target='module.aerolvm.aws_s3_object.joiner_identity["<node>"]'
+   scripts/terraform.sh apply \
+     -target='module.aerolvm.aws_instance.joiner["<node>"]' \
+     -target='module.aerolvm.aws_s3_object.joiner_identity["<node>"]'
    ```
 
-   Check that the plan replaces only that joiner. Run the `drain` again
-   until the node runs no sandboxes. A `server` or `mixed` node on the
-   one-line join path needs a new server join token in `node_join_tokens`
-   first ("Add a node later" in the AWS docs). Wait until `aerolvm get
-   nodes` shows the node again before you start the next one. To add a node
-   before you are done, apply with `-target` on the new node too.
-   `scripts/terraform.sh` runs `Terraform/root`, which calls this module as
-   `module "aerolvm"`. If you use the module by URL from your own root,
-   write `module.<name>.` with your own module name, and run `terraform`
-   there.
+   Check that the plan replaces only that joiner and its identity object.
+   The identity object names the new machine's instance id. On the old join
+   path the seed signs the new machine's certificate only once that object
+   is written, and `-target` on the machine alone does not write it. Run
+   the `drain` again until the node runs no sandboxes. A `server` or `mixed`
+   node on the one-line join path needs a new server join token in
+   `node_join_tokens` first ("Add a node later" in the AWS docs). Wait until
+   `aerolvm get nodes` shows the node again before you start the next one.
+   To add a node before you are done, add the same two `-target` flags for
+   the new node. `scripts/terraform.sh` runs `Terraform/root`, which calls
+   this module as `module "aerolvm"`. If you use the module by URL from
+   your own root, write `module.<name>.` with your own module name, and run
+   `terraform` there.
+5. **Last, one plain plan and apply**, right after the last joiner.
+   `-target` replaces the machines but not what points at them, so those
+   still name the old machines:
+   - the DNS records (`cloudflare_record.apex`, `cloudflare_record.wildcard`
+     and `cloudflare_record.l4_direct`), which use each node's public IP;
+   - the load-balancer targets (`aws_lb_target_group_attachment.api`),
+     which use each instance id;
+   - with `deploy_obs = true`, the Prometheus machine (`aws_instance.obs`),
+     whose start script lists each node's private IP. It is replaced, with
+     its volume attachment (`aws_volume_attachment.obs_prometheus`); the
+     metrics volume itself is kept.
+
+   Until this step, some clients still reach an old address and fail. Run
+   `scripts/terraform.sh plan`, check that it changes only these, then
+   `scripts/terraform.sh apply`.
 
 ### Firecracker's jailer user
 
