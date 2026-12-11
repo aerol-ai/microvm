@@ -582,47 +582,64 @@ the Firecracker joiners one at a time:
    done: it replaces all of them at once. Nothing in this module sets
    `create_before_destroy`.
 4. **One Firecracker joiner at a time.** Empty it and delete it from the
-   cluster, then replace its machine and its identity object:
+   cluster, then replace its machine, its identity object, and the DNS
+   records and load-balancer targets that point at it:
 
    ```bash
    aerolvm drain <node> --evacuate --timeout 30m
    aerolvm delete node <node>
-   scripts/terraform.sh plan \
-     -target='module.aerolvm.aws_instance.joiner["<node>"]' \
-     -target='module.aerolvm.aws_s3_object.joiner_identity["<node>"]'
-   scripts/terraform.sh apply \
-     -target='module.aerolvm.aws_instance.joiner["<node>"]' \
-     -target='module.aerolvm.aws_s3_object.joiner_identity["<node>"]'
+   node='<node>'
+   targets=(
+     -target="module.aerolvm.aws_instance.joiner[\"$node\"]"
+     -target="module.aerolvm.aws_s3_object.joiner_identity[\"$node\"]"
+     -target='module.aerolvm.cloudflare_record.apex'
+     -target='module.aerolvm.cloudflare_record.wildcard'
+     -target='module.aerolvm.cloudflare_record.l4_direct'
+     -target='module.aerolvm.aws_lb_target_group_attachment.api'
+   )
+   scripts/terraform.sh plan "${targets[@]}"
+   scripts/terraform.sh apply "${targets[@]}"
    ```
 
-   Check that the plan replaces only that joiner and its identity object.
-   The identity object names the new machine's instance id. On the old join
-   path the seed signs the new machine's certificate only once that object
-   is written, and `-target` on the machine alone does not write it. Run
-   the `drain` again until the node runs no sandboxes. A `server` or `mixed`
-   node on the one-line join path needs a new server join token in
-   `node_join_tokens` first ("Add a node later" in the AWS docs). Wait until
-   `aerolvm get nodes` shows the node again before you start the next one.
-   To add a node before you are done, add the same two `-target` flags for
-   the new node. `scripts/terraform.sh` runs `Terraform/root`, which calls
-   this module as `module "aerolvm"`. If you use the module by URL from
-   your own root, write `module.<name>.` with your own module name, and run
-   `terraform` there.
-5. **Last, one plain plan and apply**, right after the last joiner.
-   `-target` replaces the machines but not what points at them, so those
-   still name the old machines:
-   - the DNS records (`cloudflare_record.apex`, `cloudflare_record.wildcard`
-     and `cloudflare_record.l4_direct`), which use each node's public IP;
-   - the load-balancer targets (`aws_lb_target_group_attachment.api`),
-     which use each instance id;
-   - with `deploy_obs = true`, the Prometheus machine (`aws_instance.obs`),
-     whose start script lists each node's private IP. It is replaced, with
-     its volume attachment (`aws_volume_attachment.obs_prometheus`); the
-     metrics volume itself is kept.
+   Check that the plan replaces that joiner and no other node. Besides it,
+   the plan may change only its identity object, its DNS records and its
+   load-balancer targets.
+   - **The identity object** names the new machine's instance id. On the
+     old join path the seed signs the new machine's certificate only once
+     that object is written, and `-target` on the machine alone does not
+     write it.
+   - **The DNS records and load-balancer targets** use each node's public
+     IP and instance id. Without their targets they would point at the old
+     machine until step 5, for the whole rollout. AWS may give that public
+     IP to someone else, and the wildcard record would send your traffic
+     there.
+   - **Keep the joiner's own `-target` in the list.** The DNS and
+     load-balancer resources read every node. With the joiner's own target,
+     Terraform replaces only that joiner. Without it, Terraform replaces
+     every Firecracker joiner at once (checked offline with Terraform
+     1.15.3).
 
-   Until this step, some clients still reach an old address and fail. Run
-   `scripts/terraform.sh plan`, check that it changes only these, then
-   `scripts/terraform.sh apply`.
+   Run the `drain` again until the node runs no sandboxes. A `server` or
+   `mixed` node on the one-line join path needs a new server join token in
+   `node_join_tokens` first ("Add a node later" in the AWS docs). Wait
+   until `aerolvm get nodes` shows the node again before you start the next
+   one. To add a node before you are done, run the same plan and apply with
+   `node` set to the new node's name. `scripts/terraform.sh` runs
+   `Terraform/root`, which calls this module as `module "aerolvm"`. If you
+   use the module by URL from your own root, write `module.<name>.` with
+   your own module name, and run `terraform` there.
+5. **Last, one plain plan and apply**, right after the last joiner. With
+   `deploy_obs = true`, the Prometheus machine (`aws_instance.obs`) lists
+   each node's private IP in its start script, so this step replaces it,
+   with its volume attachment (`aws_volume_attachment.obs_prometheus`).
+   - The Prometheus data is on that volume, which is kept.
+   - Grafana and the Pushgateway keep their data in Docker volumes on the
+     machine's own disk, so that data is lost.
+   - Until this step, Prometheus still scrapes each replaced joiner's old
+     private IP, so that joiner's metrics are missing until then.
+
+   Run `scripts/terraform.sh plan`. Check that it changes only these, and
+   what the new `ref` itself changes. Then run `scripts/terraform.sh apply`.
 
 ### Firecracker's jailer user
 
