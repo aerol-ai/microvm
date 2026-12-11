@@ -413,6 +413,12 @@ func (s *Service) upgradeFlushRefusal(sb *models.Sandbox) string {
 		return "ownership fenced"
 	case !s.movedRowFence(sb).IsZero() || awaitingMovedStart(sb):
 		return "held by a move"
+	case s.conversionPartWay(sb):
+		// Its start would drop the saved stop state (startSandboxLocked)
+		// and its stop would keep reason format_conversion, which the
+		// conversion's finisher then reads as a running sandbox to boot
+		// again. The conversion finishes it first (snapshot_convert.go).
+		return "a snapshot format conversion is part way"
 	case restartPending(sb):
 		return "waiting for its restart on failure"
 	case sb.FleetSuspended:

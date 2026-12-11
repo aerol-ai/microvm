@@ -515,6 +515,12 @@ func TestUpgradeFlushRefusal(t *testing.T) {
 			sb.StatusReason, sb.UpdatedAt = statusReasonMoveReleased, now
 		}, "held by a move"},
 		{"moved in", func(sb *models.Sandbox) { sb.StatusReason = statusReasonMovedIn }, "held by a move"},
+		{"stopped by a format conversion", func(sb *models.Sandbox) {
+			sb.StatusReason = models.StatusReasonFormatConversion
+		}, "a snapshot format conversion is part way"},
+		{"its stop state saved by a format conversion", func(sb *models.Sandbox) {
+			sb.ConversionRestore = &models.ConversionRestore{Reason: models.StatusReasonIdle}
+		}, "a snapshot format conversion is part way"},
 		{"restart pending", func(sb *models.Sandbox) {
 			sb.StatusReason, sb.RestartAt = models.StatusReasonCrashed, &at
 			sb.Lifecycle.RestartOnFailure = true
