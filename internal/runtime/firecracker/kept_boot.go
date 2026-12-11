@@ -362,18 +362,24 @@ func (d *Driver) bootFreshFromStop(ctx context.Context, sandboxID, toolboxToken 
 
 // freshBootPlan is a fresh boot's VM size and disk layout, the record's
 // container_command, and where the size and layout came from (for the
-// log): "manifest", "template" or "record".
+// log): "manifest", "template" or "record", or "written down" plus one of
+// those for a fact the back-fill kept (freshBootFacts). cloned: the row
+// said the VM was made from its template's snapshot (madeFromSnapshot);
+// false when the row was not read.
 type freshBootPlan struct {
 	req                  models.CreateSandboxRequest
 	layout               templateBoot
 	sizeFrom, layoutFrom string
+	cloned               bool
 }
 
 // planFreshBoot works out a fresh boot's size and disk layout. Each comes
 // from the stop's manifest when the stop recorded it, on its own: a VM
 // made before the layout was recorded and stopped after has a size and no
 // layout, and a stop that could not read the VM's size has a layout and
-// no size. What the manifest lacks comes from D12: the layout from the
+// no size. What the stop lacks comes next from what was written down for
+// it while its template's row still said it (m.FreshBoot,
+// fresh_boot_facts.go), and only then from D12: the layout from the
 // template's row, and the size from the template for a sandbox made from
 // its snapshot (such a VM runs with the snapshot's size, not its
 // record's), from the record otherwise. The container_command is always
@@ -384,11 +390,22 @@ func (d *Driver) planFreshBoot(ctx context.Context, m *sandboxSnapshotManifest, 
 	if hasSize {
 		plan.req.CPU, plan.req.MemoryMB, plan.sizeFrom = float64(m.VcpuCount), m.MemSizeMib, "manifest"
 	}
-	if m.DiskLayout != nil {
+	hasLayout := m.DiskLayout != nil
+	if hasLayout {
 		plan.layout = templateBoot{sharedRoot: m.RootReadOnly, rootOverlay: m.RootOverlay}
 		plan.layoutFrom = "manifest"
 	}
-	if hasSize && m.DiskLayout != nil {
+	if f := m.FreshBoot; f.usable() {
+		if !hasSize {
+			plan.req.CPU, plan.req.MemoryMB, plan.sizeFrom = float64(f.VcpuCount), f.MemSizeMib, "written down from the "+f.SizeFrom
+			hasSize = true
+		}
+		if !hasLayout {
+			plan.layout = templateBoot{sharedRoot: f.RootReadOnly, rootOverlay: f.RootOverlay}
+			plan.layoutFrom, hasLayout = "written down from the "+f.LayoutFrom, true
+		}
+	}
+	if hasSize && hasLayout {
 		return plan, nil
 	}
 	tmpl, err := d.keptTemplate(ctx, spec)
@@ -399,7 +416,8 @@ func (d *Driver) planFreshBoot(ctx context.Context, m *sandboxSnapshotManifest, 
 	if err != nil {
 		return freshBootPlan{}, err
 	}
-	if m.DiskLayout == nil {
+	plan.cloned = cloned
+	if !hasLayout {
 		plan.layoutFrom = "template"
 		switch {
 		case cloned:
@@ -467,6 +485,10 @@ func madeFromSnapshot(m *sandboxSnapshotManifest, spec sbruntime.StartSpec, tmpl
 // sandbox was made (a rebuild, or a snapshot added since), or its snapshot
 // saved again since (a save puts the root drive as today's settings say,
 // so a clone made before may have had it otherwise).
+//
+// Only the row is read: the boot uses the kept disks, never the template's
+// files, so a resolver that can read the row alone (templateRecordResolver)
+// is asked that way and nothing is pulled.
 func (d *Driver) keptTemplate(ctx context.Context, spec sbruntime.StartSpec) (*TemplateResolution, error) {
 	if spec.TemplateID == "" {
 		return nil, nil
@@ -474,7 +496,11 @@ func (d *Driver) keptTemplate(ctx context.Context, spec sbruntime.StartSpec) (*T
 	if d.templates == nil {
 		return nil, fmt.Errorf("its template %q cannot be read on this node: %w", spec.TemplateID, errFreshBootLayoutUnknown)
 	}
-	tmpl, err := d.templates.Resolve(ctx, spec.TemplateID)
+	resolve := d.templates.Resolve
+	if r, ok := d.templates.(templateRecordResolver); ok {
+		resolve = r.ResolveRecord
+	}
+	tmpl, err := resolve(ctx, spec.TemplateID)
 	switch {
 	case err != nil:
 		// Not wrapped: a store's "not found" would read as the sandbox's.

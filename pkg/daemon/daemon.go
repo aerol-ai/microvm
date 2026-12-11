@@ -702,6 +702,14 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 			"tap_base_cidr", cfg.FirecrackerTapBaseCIDR,
 			"tap_pool_size", cfg.FirecrackerTapPoolSize,
 			"use_jailer", cfg.UseJailer)
+		// Each template sandbox's fresh-boot facts, written down while its
+		// template's row still tells them (plans/firecracker-v1.18-kvm.md
+		// D12). Here: after the driver is wired and its running VMs are
+		// adopted, and before anything that can save a template again runs
+		// (the warm pool below, the template sweeps, push, pull and
+		// rotation loops in the worker block, and the API). Each template's
+		// sandboxes are also done under its snapshot lock.
+		backfillFreshBootFactsAtBoot(svc, ctx)
 
 		// Phase 4 warm-VMM pool wiring. Gated on FirecrackerVMMPoolEnabled
 		// so a daemon rebuilt from this branch with the flag unset behaves
@@ -1191,11 +1199,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// CID allocator wiring above (line ~290) so the rekicked
 		// rebuilds find a working snapshot pipeline.
 		if cfg.EnableFirecracker {
-			svc.RekickUnhealthyTemplatesAtStart(ctx)
-			// After the rekick, so no template is kicked twice: this one
-			// moves only ready rows, those saved under another
-			// SB_FIRECRACKER_NESTED_VIRT setting.
-			svc.ResaveTemplateSnapshotsForNestedVirtAtStart(ctx)
+			templateSweepsAtBoot(svc, ctx)
 		}
 		if cfg.AutoImportEnabled {
 			// Wire the post-pull trigger: when the docker client finishes a
@@ -1562,6 +1566,23 @@ var clusterOwnershipReplayTick = 10 * time.Second
 // snapshot format, once, on a Firecracker node. A variable so a test can
 // see that Run calls it there and nowhere else.
 var probeFirecrackerAtBoot = (*fcruntime.Driver).ProbeFirecracker
+
+// backfillFreshBootFactsAtBoot writes down each template sandbox's
+// fresh-boot facts, once per start, on a Firecracker node. A variable so a
+// test can see that Run calls it, and before templateSweepsAtBoot.
+var backfillFreshBootFactsAtBoot = func(svc *service.Service, ctx context.Context) {
+	svc.BackfillFreshBootFactsAtStart(ctx)
+}
+
+// templateSweepsAtBoot are the start's template sweeps on a Firecracker
+// worker: the unhealthy rekick, then the re-saves (nested virtualization,
+// pre-overlay, snapshot format). After the rekick, so no template is kicked
+// twice: the re-save moves only ready rows. A variable so a test can see
+// that the fresh-boot back-fill ran before it.
+var templateSweepsAtBoot = func(svc *service.Service, ctx context.Context) {
+	svc.RekickUnhealthyTemplatesAtStart(ctx)
+	svc.ResaveTemplateSnapshotsForNestedVirtAtStart(ctx)
+}
 
 func startClusterOwnershipReplayRetry(ctx context.Context, svc *service.Service, logger *slog.Logger) {
 	logger.Warn("cluster: scheduling ownership replay retry")
@@ -2511,6 +2532,41 @@ type templateResolverAdapter struct {
 }
 
 func (a *templateResolverAdapter) Resolve(ctx context.Context, id string) (*fcruntime.TemplateResolution, error) {
+	t, err := a.usableTemplate(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	// Phase 6 PR 6-B.2: if the row was pushed from another node and our
+	// local files are missing, fetch+extract from AOCR under a per-
+	// template single-flight before handing the paths to the driver.
+	// EnsureTemplateLocal is a fast no-op when the puller is not
+	// attached (single-node mode), when registry_ref is blank (this
+	// node was the producer), or when the files are already on disk.
+	// Boot-path call-out: on the first miss for a template this blocks
+	// on docker pull of the template OCI image (rootfs.ext4 layer is
+	// the bulk — bounded by image size + link speed). The atomic.Bool
+	// latch makes every subsequent create against the same template a
+	// single load.
+	if err := a.svc.EnsureTemplateLocal(ctx, t); err != nil {
+		return nil, fmt.Errorf("template %q: ensure local: %w", id, err)
+	}
+	return a.resolution(t), nil
+}
+
+// ResolveRecord is Resolve without fetching the template's files: the row
+// alone, for a fresh boot of a stopped sandbox (which boots its own kept
+// disks) and the start-time back-fill of its facts, which must not pull
+// from a registry before sandboxd serves.
+func (a *templateResolverAdapter) ResolveRecord(ctx context.Context, id string) (*fcruntime.TemplateResolution, error) {
+	t, err := a.usableTemplate(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return a.resolution(t), nil
+}
+
+// usableTemplate is id's row when it has a rootfs a VM can boot.
+func (a *templateResolverAdapter) usableTemplate(ctx context.Context, id string) (*models.Template, error) {
 	t, err := a.svc.GetTemplate(ctx, id)
 	if err != nil {
 		return nil, err
@@ -2530,20 +2586,11 @@ func (a *templateResolverAdapter) Resolve(ctx context.Context, id string) (*fcru
 	if t.RootfsPath == "" {
 		return nil, fmt.Errorf("template %q is %s but has no rootfs path", id, t.Status)
 	}
-	// Phase 6 PR 6-B.2: if the row was pushed from another node and our
-	// local files are missing, fetch+extract from AOCR under a per-
-	// template single-flight before handing the paths to the driver.
-	// EnsureTemplateLocal is a fast no-op when the puller is not
-	// attached (single-node mode), when registry_ref is blank (this
-	// node was the producer), or when the files are already on disk.
-	// Boot-path call-out: on the first miss for a template this blocks
-	// on docker pull of the template OCI image (rootfs.ext4 layer is
-	// the bulk — bounded by image size + link speed). The atomic.Bool
-	// latch makes every subsequent create against the same template a
-	// single load.
-	if err := a.svc.EnsureTemplateLocal(ctx, t); err != nil {
-		return nil, fmt.Errorf("template %q: ensure local: %w", id, err)
-	}
+	return t, nil
+}
+
+// resolution is what the driver reads of t.
+func (a *templateResolverAdapter) resolution(t *models.Template) *fcruntime.TemplateResolution {
 	return &fcruntime.TemplateResolution{
 		TemplateID:         t.ID,
 		RootfsPath:         t.RootfsPath,
@@ -2563,7 +2610,7 @@ func (a *templateResolverAdapter) Resolve(ctx context.Context, id string) (*fcru
 		SnapshotFormat:      fcapi.SnapshotFormat(t.SnapshotFormat),
 		VCPU:                a.vcpu,
 		MemoryMB:            a.memoryMB,
-	}, nil
+	}
 }
 
 // templateReadyAt is when t last became ready; zero when it never did.

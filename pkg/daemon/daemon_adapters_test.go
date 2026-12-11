@@ -335,6 +335,21 @@ func TestTemplateResolverAdapter_Resolve(t *testing.T) {
 	if _, err := a.Resolve(ctx, "does-not-exist"); err == nil {
 		t.Fatalf("expected not-found error")
 	}
+
+	// ResolveRecord reads the same row as Resolve, and refuses the same
+	// rows; it only skips the fetch (resolve_ensure_local_error).
+	for _, id := range []string{"tpl-ready", "tpl-snap", "tpl-rw", "tpl-sick", "tpl-saved"} {
+		want, _ := sized.Resolve(ctx, id)
+		got, err := sized.ResolveRecord(ctx, id)
+		if err != nil || *got != *want {
+			t.Fatalf("ResolveRecord(%s) = %+v, %v; want %+v", id, got, err, want)
+		}
+	}
+	for _, id := range []string{"tpl-pending", "tpl-no-rootfs", "does-not-exist"} {
+		if res, err := a.ResolveRecord(ctx, id); err == nil {
+			t.Fatalf("ResolveRecord(%s) = %+v; want the error Resolve gives", id, res)
+		}
+	}
 }
 
 func TestFirecrackerRootfsAdapter_BuildSuccess(t *testing.T) {
