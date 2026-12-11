@@ -313,6 +313,13 @@ func downloadPins(t *testing.T) []pinRow {
 	return rows
 }
 
+// The guest kernel rows of download_pins (TestDownloadPinsAreWellFormed).
+var (
+	ciKernelFile   = regexp.MustCompile(`^(vmlinux-[0-9]+\.[0-9]+\.[0-9]+)-(x86_64|aarch64)(\.config)?$`)
+	ciKernelFolder = regexp.MustCompile(`^(v[0-9]+\.[0-9]+|[0-9]{8}-[0-9a-f]{12}-[0-9]+)$`)
+	ciKernelBucket = "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/"
+)
+
 // TestDownloadPinsAreWellFormed: every row has a SHA-256, a safe path on the
 // mirror and an https origin (or a member of an earlier row's file), and
 // every row install.sh downloads is fetched from its origin and then
@@ -338,6 +345,22 @@ func TestDownloadPinsAreWellFormed(t *testing.T) {
 			if !safe.MatchString(part) {
 				t.Errorf("%s: %q is not a safe path segment", key, part)
 			}
+		}
+		// Firecracker CI's guest kernels: the version is the CI folder, a
+		// release's (v1.15) or a dated one (plans/firecracker-v1.18-kvm.md
+		// D14), and the file is the kernel's own name plus its CPU type,
+		// since a mirror path segment has no slash and both CPU types'
+		// kernels have the same name.
+		if r.project == "firecracker-kernel" {
+			m := ciKernelFile.FindStringSubmatch(r.file)
+			if !ciKernelFolder.MatchString(r.version) || m == nil {
+				t.Errorf("%s: want a CI folder and vmlinux-<version>-<x86_64|aarch64>[.config]", key)
+				continue
+			}
+			if want := ciKernelBucket + r.version + "/" + m[2] + "/" + m[1] + m[3]; r.origin != want {
+				t.Errorf("%s: origin %q, want %q", key, r.origin, want)
+			}
+			continue
 		}
 		if !strings.HasPrefix(r.version, "v") {
 			t.Errorf("%s: version %q, want the v-prefixed release tag", key, r.version)

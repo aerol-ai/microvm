@@ -204,6 +204,16 @@ func TestUsageCarriesTheCommandMarkers(t *testing.T) {
 	if !strings.Contains(string(raw), "grep -aqF '"+nodeupgrade.UpgradeCommandMarker+"' \"$bin\"") {
 		t.Fatal("install.sh no longer probes for the upgrade usage text")
 	}
+	// install.sh hands the Firecracker files only to an upgrader whose
+	// usage names them (firecracker_handoff_mode); one that never matched
+	// would leave them all to install.sh, with no .prev copies.
+	const fcMarker = "firecracker-kernel_linux_"
+	if !strings.Contains(upgradeUsage, fcMarker) {
+		t.Fatalf("upgrade usage does not name %q", fcMarker)
+	}
+	if !strings.Contains(string(raw), "grep -qF '"+fcMarker+"' <<<\"$help\"") {
+		t.Fatal("install.sh no longer looks for the Firecracker files in the upgrade usage")
+	}
 }
 
 func TestRunUpgradeCLI(t *testing.T) {

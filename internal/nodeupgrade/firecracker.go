@@ -225,16 +225,18 @@ type FirecrackerPin struct {
 // firecrackerPins are the files this release installs, one entry per CPU
 // type. A pin bump keeps the old entry in previousFirecrackerPins, so an
 // upgrade still knows the files the last release installed as AerolVM's.
+// amd64 runs v1.18.0 and kernel 6.18.65; arm64 stays on v1.15.1 and
+// 5.10.245 until it can be tested live (plans/firecracker-v1.18-kvm.md D8).
 var firecrackerPins = []FirecrackerPin{
 	{
 		Arch: "amd64", UpstreamArch: "x86_64",
-		Version:           "v1.15.1",
-		TarballSHA256:     "d4a32ab2322d887ca1bc4a4e7afa9cc35393e6362dfc2b3becb389d362e4275a",
-		FirecrackerSHA256: "7e8b57e88c459396d4680d83dcdd8c7f72305447cb55b11f4ac98ad70a3f7825",
-		JailerSHA256:      "4830a9b1fc6cece036d8992ff12f1fe9c5247aacad77f42c7aba683c7a08622e",
-		KernelCIVersion:   "v1.15", KernelVersion: "5.10.245",
-		KernelSHA256:       "c453f36520d2f2792ab8e4532a814e4a647a4a41a4c94d4e9083a502800159b1",
-		KernelConfigSHA256: "bccb4a2403d902e1e184e6281270b2b755c6ad6eff1a830c5b8bc788c7b205f8",
+		Version:           "v1.18.0",
+		TarballSHA256:     "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd",
+		FirecrackerSHA256: "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba",
+		JailerSHA256:      "ddadbaa15b5c942271a83b7040ca7259c8ccf92a9e08d44cce0b86fa407ba460",
+		KernelCIVersion:   "20261209-90f750c9a2cf-0", KernelVersion: "6.18.65",
+		KernelSHA256:       "1fd20d8cca2c2e332e42eb5594e5765f2d05bb960ad55235667d74b990b33942",
+		KernelConfigSHA256: "014085af24ebb9b284e54acc76ce1750c46b72c3987b67765487bb9c940acc07",
 	},
 	{
 		Arch: "arm64", UpstreamArch: "aarch64",
@@ -248,9 +250,24 @@ var firecrackerPins = []FirecrackerPin{
 	},
 }
 
-// previousFirecrackerPins are files earlier releases installed. install.sh
-// has pinned only v1.15.1 and kernel 5.10.245 so far, so it is empty.
-var previousFirecrackerPins []FirecrackerPin
+// previousFirecrackerPins are files earlier releases installed. Never drop
+// an entry: a node that skipped a release still has its files, and they
+// are AerolVM's to replace. install.sh's FIRECRACKER_PREVIOUS_KERNEL_*
+// lists hold the same kernels and configs, and its download_pins the same
+// releases (TestPreviousFirecrackerPinsMatchInstallSh).
+var previousFirecrackerPins = []FirecrackerPin{
+	{
+		// Every amd64 node before v1.18.0.
+		Arch: "amd64", UpstreamArch: "x86_64",
+		Version:           "v1.15.1",
+		TarballSHA256:     "d4a32ab2322d887ca1bc4a4e7afa9cc35393e6362dfc2b3becb389d362e4275a",
+		FirecrackerSHA256: "7e8b57e88c459396d4680d83dcdd8c7f72305447cb55b11f4ac98ad70a3f7825",
+		JailerSHA256:      "4830a9b1fc6cece036d8992ff12f1fe9c5247aacad77f42c7aba683c7a08622e",
+		KernelCIVersion:   "v1.15", KernelVersion: "5.10.245",
+		KernelSHA256:       "c453f36520d2f2792ab8e4532a814e4a647a4a41a4c94d4e9083a502800159b1",
+		KernelConfigSHA256: "bccb4a2403d902e1e184e6281270b2b755c6ad6eff1a830c5b8bc788c7b205f8",
+	},
+}
 
 // FirecrackerPins are the files this release installs, per CPU type.
 func FirecrackerPins() []FirecrackerPin { return slices.Clone(firecrackerPins) }

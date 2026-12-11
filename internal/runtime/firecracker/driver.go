@@ -1703,7 +1703,7 @@ func (d *Driver) verifyTemplateSnapshot(ctx context.Context, snap *TemplateResol
 // is PutLogger (optional, debug-only); machine config, boot source, drives,
 // network interfaces, and vsock come from the snapshot state file. The TAP
 // host device must be overridden in LoadSnapshot.network_overrides because
-// Firecracker v1.15 rejects host_dev_name on PATCH /network-interfaces.
+// Firecracker v1.15 to v1.18 reject host_dev_name on PATCH /network-interfaces.
 // After load and before Resume, we PATCH mutable drive paths captured from
 // the template build: rootfs and optional overlay.
 //

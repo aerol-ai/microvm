@@ -5,7 +5,7 @@ package firecracker
 // snapshot artifacts, and leave the VMM paused (ResumeVM=false). The
 // returned handle is what the warm-VMM pool stores so a later sandbox
 // create can claim it, PATCH per-sandbox state onto it, and PATCH /vm
-// state=Resumed. Firecracker v1.15 requires TAP rebinding in
+// state=Resumed. Firecracker v1.15 to v1.18 require TAP rebinding in
 // LoadSnapshot.network_overrides, so warm slots own a real TAP before the
 // snapshot is loaded and transfer that TAP to the claiming sandbox on acquire.
 //

@@ -9,7 +9,7 @@ package firecracker
 // on a laptop rarely has, so the kernel runs under QEMU (TCG) instead; the
 // IPv6 behaviour is the kernel's, not the VMM's.
 //
-//	curl -fsSLo /tmp/vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/aarch64/vmlinux-5.10.245
+//	curl -fsSLo /tmp/vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261209-90f750c9a2cf-0/aarch64/vmlinux-6.18.65
 //	docker run --rm --privileged -v "$PWD":/src -v /tmp/vmlinux:/vmlinux -w /src \
 //	  -e AEROLVM_GUEST_KERNEL=/vmlinux <go 1.26 image with qemu-system-arm> \
 //	  go test -tags kerneltest -run KernelGuestIPv6 -v ./internal/runtime/firecracker/

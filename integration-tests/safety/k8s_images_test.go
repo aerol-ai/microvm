@@ -49,8 +49,15 @@ func TestKubernetesImagePins(t *testing.T) {
 		{"FIRECRACKER", "SHA256"}, {"FIRECRACKER_KERNEL", "SHA256"}, {"MOUNTPOINT_S3", "SHA256"},
 		{"FIRECRACKER_NITRO", "SHA256"},
 	} {
+		// One version for both CPU types, or one per CPU type (Firecracker
+		// on the KVM backend: plans/firecracker-v1.18-kvm.md D8), never both.
 		version := pins[c.name+"_VERSION"] + pins[c.name+"_RELEASE"]
-		if version == "" {
+		perArch := pins[c.name+"_VERSION_AMD64"] != "" || pins[c.name+"_VERSION_ARM64"] != ""
+		switch {
+		case perArch && (version != "" || pins[c.name+"_VERSION_AMD64"] == "" || pins[c.name+"_VERSION_ARM64"] == ""):
+			t.Errorf("%s needs one version for both CPU types or one for each, not %q, %q and %q", c.name,
+				version, pins[c.name+"_VERSION_AMD64"], pins[c.name+"_VERSION_ARM64"])
+		case !perArch && version == "":
 			t.Errorf("%s has no version", c.name)
 		}
 		for _, arch := range []string{"AMD64", "ARM64"} {
@@ -216,7 +223,8 @@ func TestWorkerdPinMatchesInstallScript(t *testing.T) {
 }
 
 // Firecracker pools run the Firecracker, jailer and guest kernel that
-// scripts/install.sh --with-firecracker installs on a VM.
+// scripts/install.sh --with-firecracker installs on a VM, per CPU type
+// (plans/firecracker-v1.18-kvm.md D8: amd64 and arm64 differ).
 func TestFirecrackerPinsMatchInstallScript(t *testing.T) {
 	root := repoRoot(t)
 	pins := readVersionsEnv(t, root)
@@ -226,9 +234,12 @@ func TestFirecrackerPinsMatchInstallScript(t *testing.T) {
 	}
 	script := string(raw)
 	for key, want := range map[string]string{
-		"FIRECRACKER_VERSION":                      pins["FIRECRACKER_VERSION"],
-		"FIRECRACKER_KERNEL_CI_VERSION":            pins["FIRECRACKER_KERNEL_CI_VERSION"],
-		"FIRECRACKER_KERNEL_VERSION":               pins["FIRECRACKER_KERNEL_VERSION"],
+		"FIRECRACKER_VERSION_X86_64":               pins["FIRECRACKER_VERSION_AMD64"],
+		"FIRECRACKER_VERSION_AARCH64":              pins["FIRECRACKER_VERSION_ARM64"],
+		"FIRECRACKER_KERNEL_CI_VERSION_X86_64":     pins["FIRECRACKER_KERNEL_CI_VERSION_AMD64"],
+		"FIRECRACKER_KERNEL_CI_VERSION_AARCH64":    pins["FIRECRACKER_KERNEL_CI_VERSION_ARM64"],
+		"FIRECRACKER_KERNEL_VERSION_X86_64":        pins["FIRECRACKER_KERNEL_VERSION_AMD64"],
+		"FIRECRACKER_KERNEL_VERSION_AARCH64":       pins["FIRECRACKER_KERNEL_VERSION_ARM64"],
 		"FIRECRACKER_SHA256_X86_64":                pins["FIRECRACKER_SHA256_AMD64"],
 		"FIRECRACKER_SHA256_AARCH64":               pins["FIRECRACKER_SHA256_ARM64"],
 		"FIRECRACKER_KERNEL_SHA256_X86_64":         pins["FIRECRACKER_KERNEL_SHA256_AMD64"],

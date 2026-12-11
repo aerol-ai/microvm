@@ -750,25 +750,27 @@ func TestFirecrackerPinsMatchInstallShAndVersionsEnv(t *testing.T) {
 		}
 		want := FirecrackerPin{
 			Arch: p.Arch, UpstreamArch: p.UpstreamArch,
-			Version:            shVar("FIRECRACKER_VERSION"),
+			Version:            shVar("FIRECRACKER_VERSION_" + sh),
 			TarballSHA256:      shVar("FIRECRACKER_SHA256_" + sh),
 			FirecrackerSHA256:  shVar("FIRECRACKER_BIN_SHA256_" + sh),
 			JailerSHA256:       shVar("JAILER_BIN_SHA256_" + sh),
-			KernelCIVersion:    shVar("FIRECRACKER_KERNEL_CI_VERSION"),
-			KernelVersion:      shVar("FIRECRACKER_KERNEL_VERSION"),
+			KernelCIVersion:    shVar("FIRECRACKER_KERNEL_CI_VERSION_" + sh),
+			KernelVersion:      shVar("FIRECRACKER_KERNEL_VERSION_" + sh),
 			KernelSHA256:       shVar("FIRECRACKER_KERNEL_SHA256_" + sh),
 			KernelConfigSHA256: shVar("FIRECRACKER_KERNEL_CONFIG_SHA256_" + sh),
 		}
 		if p != want {
 			t.Errorf("pin %s =\n%+v\ninstall.sh has\n%+v", p.Arch, p, want)
 		}
-		for got, name := range map[string]string{
-			p.Version: "FIRECRACKER_VERSION", p.TarballSHA256: "FIRECRACKER_SHA256_" + env,
-			p.KernelCIVersion: "FIRECRACKER_KERNEL_CI_VERSION", p.KernelVersion: "FIRECRACKER_KERNEL_VERSION",
-			p.KernelSHA256: "FIRECRACKER_KERNEL_SHA256_" + env, p.KernelConfigSHA256: "FIRECRACKER_KERNEL_CONFIG_SHA256_" + env,
+		// A slice, not a map keyed by value: two fields with one value
+		// (amd64's tarball and the Nitro one, say) must each be checked.
+		for _, c := range []struct{ got, name string }{
+			{p.Version, "FIRECRACKER_VERSION_" + env}, {p.TarballSHA256, "FIRECRACKER_SHA256_" + env},
+			{p.KernelCIVersion, "FIRECRACKER_KERNEL_CI_VERSION_" + env}, {p.KernelVersion, "FIRECRACKER_KERNEL_VERSION_" + env},
+			{p.KernelSHA256, "FIRECRACKER_KERNEL_SHA256_" + env}, {p.KernelConfigSHA256, "FIRECRACKER_KERNEL_CONFIG_SHA256_" + env},
 		} {
-			if v := envVar(name); v != got {
-				t.Errorf("pin %s: %s is %q in versions.env, %q here", p.Arch, name, v, got)
+			if v := envVar(c.name); v != c.got {
+				t.Errorf("pin %s: %s is %q in versions.env, %q here", p.Arch, c.name, v, c.got)
 			}
 		}
 		for _, role := range fcRoles {
@@ -787,11 +789,74 @@ func TestFirecrackerPinsMatchInstallShAndVersionsEnv(t *testing.T) {
 	}
 }
 
-// Every node installed so far runs Firecracker v1.15.1 and kernel
-// 5.10.245 (install.sh). Those files must stay AerolVM's after a pin bump:
-// the bump moves them to previousFirecrackerPins, or the first upgrade
-// keeps every node's files as its own. These hashes are written out here,
-// not read from the pin list, so a bump cannot drop them unseen.
+// previousFirecrackerPins and install.sh's lists of the kernels an earlier
+// release installed (FIRECRACKER_PREVIOUS_KERNEL_*) hold the same files,
+// so install.sh and the upgrader replace the same kernels and keep the
+// same ones. install.sh's download_pins keeps each previous release's
+// tarball and binaries, so the mirror (scripts/mirror-sync.sh --deps)
+// still serves them for a rollback.
+func TestPreviousFirecrackerPinsMatchInstallSh(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	installSh := string(raw)
+	shList := func(name string) []string {
+		t.Helper()
+		m := regexp.MustCompile(`(?m)^` + name + `="([^"]*)"$`).FindStringSubmatch(installSh)
+		if m == nil {
+			t.Fatalf("install.sh sets no %s", name)
+		}
+		out := strings.Fields(m[1])
+		slices.Sort(out)
+		return out
+	}
+	if len(previousFirecrackerPins) == 0 {
+		t.Fatal("no previous pins: v1.15.1 on amd64 is one")
+	}
+	for _, arch := range []struct{ goarch, sh string }{{"amd64", "X86_64"}, {"arm64", "AARCH64"}} {
+		kernels, configs := []string{}, []string{}
+		for _, p := range previousFirecrackerPins {
+			if p.Arch != arch.goarch {
+				continue
+			}
+			if strings.ToUpper(p.UpstreamArch) != arch.sh {
+				t.Errorf("previous pin %s %s names CPU type %q", p.Arch, p.Version, p.UpstreamArch)
+			}
+			kernels = append(kernels, p.KernelSHA256)
+			configs = append(configs, p.KernelConfigSHA256)
+			for _, c := range firecrackerPins {
+				if c.Arch == p.Arch && (c.Version == p.Version || c.KernelSHA256 == p.KernelSHA256) {
+					t.Errorf("previous pin %s %s is this release's own", p.Arch, p.Version)
+				}
+			}
+			rel := p.Version + "-" + p.UpstreamArch
+			for _, row := range []string{
+				"firecracker " + p.Version + " firecracker-" + rel + ".tgz " + p.TarballSHA256 + " ",
+				"firecracker " + p.Version + " firecracker-" + rel + " " + p.FirecrackerSHA256 + " ",
+				"firecracker " + p.Version + " jailer-" + rel + " " + p.JailerSHA256 + " ",
+			} {
+				if !strings.Contains(installSh, row) {
+					t.Errorf("install.sh's download_pins has no row %q", row)
+				}
+			}
+		}
+		slices.Sort(kernels)
+		slices.Sort(configs)
+		if got := shList("FIRECRACKER_PREVIOUS_KERNEL_SHA256_" + arch.sh); !slices.Equal(got, kernels) {
+			t.Errorf("install.sh's previous %s kernels %v, previousFirecrackerPins %v", arch.sh, got, kernels)
+		}
+		if got := shList("FIRECRACKER_PREVIOUS_KERNEL_CONFIG_SHA256_" + arch.sh); !slices.Equal(got, configs) {
+			t.Errorf("install.sh's previous %s kernel configs %v, previousFirecrackerPins %v", arch.sh, got, configs)
+		}
+	}
+}
+
+// Every node installed before Release B runs Firecracker v1.15.1 and
+// kernel 5.10.245 (install.sh). Those files must stay AerolVM's after a
+// pin bump: the bump moves them to previousFirecrackerPins, or the first
+// upgrade keeps every node's files as its own. These hashes are written
+// out here, not read from the pin list, so a bump cannot drop them unseen.
 func TestFirecrackerV1151StaysAKnownPin(t *testing.T) {
 	for _, f := range []struct{ arch, role, sum string }{
 		{"amd64", roleFirecracker, "7e8b57e88c459396d4680d83dcdd8c7f72305447cb55b11f4ac98ad70a3f7825"},

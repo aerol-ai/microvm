@@ -56,6 +56,15 @@ WITH_FIRECRACKER="false"
 FIRECRACKER_BIN="/usr/local/bin/firecracker"
 JAILER_BIN="/usr/local/bin/jailer"
 FIRECRACKER_KERNEL_PATH="/var/lib/sandboxd/firecracker/vmlinux"
+# --firecracker-binary-path, --firecracker-jailer-path and
+# --firecracker-kernel-path (plans/firecracker-v1.18-kvm.md D11): where a
+# node keeps these files when it does not use the defaults above. The
+# Terraform bootstrap passes its own. Empty means the default. They are
+# saved apart from the three paths above, so a split run never saves split's
+# kernel folder as the node's own choice (check_firecracker_paths).
+FIRECRACKER_BINARY_PATH_FLAG=""
+FIRECRACKER_JAILER_PATH_FLAG=""
+FIRECRACKER_KERNEL_PATH_FLAG=""
 FIRECRACKER_TEMPLATES_DIR="/var/lib/sandboxd/firecracker/templates"
 JAILER_CHROOT_BASE="/srv/jailer"
 # The V8 jail's chroot base (--with-isolate; SB_ISOLATE_JAIL_CHROOT_BASE).
@@ -243,6 +252,13 @@ SPLIT_FIRECRACKER_KERNEL_PATH="/usr/local/lib/aerolvm-firecracker/vmlinux"
 # it was downloaded to, when split had no kernel to copy.
 FIRECRACKER_KERNEL_FOR_SWITCH_BACK=""
 FIRECRACKER_KERNEL_STAGE=""
+# Set by install_firecracker when the installed sandboxd is to install the
+# Firecracker files (firecracker_handoff_mode): how they reach the node, the
+# folder they were checked into, and whether they were put in place after
+# the hand-off, so sandboxd restarts onto them.
+FIRECRACKER_HANDOFF_MODE="direct"
+FIRECRACKER_STAGE=""
+FIRECRACKER_CHANGED_AFTER_HANDOFF="false"
 # The privilege mode this node ran in before this run, read from sandboxd.env
 # (setup_privilege_mode): a change is a switch, which moves files' owners.
 PREVIOUS_PRIVILEGE_MODE=""
@@ -332,31 +348,49 @@ WORKERD_VERSION="v1.20260717.1"
 WORKERD_SHA256_LINUX_64="7ff61e052347ab3122c43b1e2419ccd68bd91e3c766f9770320591798e0e89a0"
 WORKERD_SHA256_LINUX_ARM64="3ef71b4a692d2705fa4db0636724409be833402f1c9b99094294a5901989680d"
 
-# Version-pinned Firecracker for --with-firecracker: the release and guest
-# kernel Terraform (Terraform/variables.tf) and Ansible
-# (Ansible/inventory/group_vars/all/defaults.yml) pin, so a node set up by
-# hand boots what the cluster tooling is tested on. The kernel bucket
-# publishes no checksums, and the release's .sha256.txt comes from the same
-# place as the tarball, so it cannot catch a replaced release. Every file is
-# checked against a SHA-256 pinned here instead, as for workerd. Bump the
-# versions and all six hashes together. The BIN hashes are the firecracker
-# and jailer binaries inside each tarball (its own SHA256SUMS lists the
-# same): install.sh never downloads them alone, but the mirror holds them so
-# a Terraform operator can point firecracker_binary_url and
-# firecracker_jailer_url at it.
-FIRECRACKER_VERSION="v1.15.1"
-FIRECRACKER_KERNEL_CI_VERSION="v1.15"
-FIRECRACKER_KERNEL_VERSION="5.10.245"
-FIRECRACKER_SHA256_X86_64="d4a32ab2322d887ca1bc4a4e7afa9cc35393e6362dfc2b3becb389d362e4275a"
+# Version-pinned Firecracker for --with-firecracker, per CPU type: the
+# release, the guest kernel and its build config this script installs, and
+# the files packaging/images/versions.env puts in the Kubernetes image and
+# `sandboxd upgrade node` carries (internal/nodeupgrade FirecrackerPins;
+# tests keep the three equal). The kernel bucket publishes no checksums,
+# and the release's .sha256.txt comes from the same place as the tarball,
+# so it cannot catch a replaced release. Every file is checked against a
+# SHA-256 pinned here instead, as for workerd. Bump a CPU type's versions
+# and all its hashes together. The BIN hashes are the firecracker and jailer
+# binaries inside each tarball (its own SHA256SUMS lists the same); the
+# mirror holds them so a Terraform operator can point firecracker_binary_url
+# and firecracker_jailer_url at it.
+#
+# x86_64 runs v1.18.0 and Firecracker CI's 6.18.65 kernel, from a dated CI
+# folder (plans/firecracker-v1.18-kvm.md D1, D3, D14). aarch64 stays on
+# v1.15.1 and 5.10.245 until it can be tested live (D8).
+FIRECRACKER_VERSION_X86_64="v1.18.0"
+FIRECRACKER_VERSION_AARCH64="v1.15.1"
+FIRECRACKER_KERNEL_CI_VERSION_X86_64="20261209-90f750c9a2cf-0"
+FIRECRACKER_KERNEL_CI_VERSION_AARCH64="v1.15"
+FIRECRACKER_KERNEL_VERSION_X86_64="6.18.65"
+FIRECRACKER_KERNEL_VERSION_AARCH64="5.10.245"
+FIRECRACKER_SHA256_X86_64="1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd"
 FIRECRACKER_SHA256_AARCH64="00654ac1e702a22744121ea9f10a4f792ebd7c3a744cba587dfac9fcb79b41a5"
-FIRECRACKER_KERNEL_SHA256_X86_64="c453f36520d2f2792ab8e4532a814e4a647a4a41a4c94d4e9083a502800159b1"
+FIRECRACKER_KERNEL_SHA256_X86_64="1fd20d8cca2c2e332e42eb5594e5765f2d05bb960ad55235667d74b990b33942"
 FIRECRACKER_KERNEL_SHA256_AARCH64="f88e4f934b8d9c3f3a58a4df24c3cef4e6d94976d34a9360525c008e7e5df0a7"
-FIRECRACKER_KERNEL_CONFIG_SHA256_X86_64="bccb4a2403d902e1e184e6281270b2b755c6ad6eff1a830c5b8bc788c7b205f8"
+FIRECRACKER_KERNEL_CONFIG_SHA256_X86_64="014085af24ebb9b284e54acc76ce1750c46b72c3987b67765487bb9c940acc07"
 FIRECRACKER_KERNEL_CONFIG_SHA256_AARCH64="ecd245d7a011920456813472f5182db730884a3088dbe79aad4c1e7e23401656"
-FIRECRACKER_BIN_SHA256_X86_64="7e8b57e88c459396d4680d83dcdd8c7f72305447cb55b11f4ac98ad70a3f7825"
+FIRECRACKER_BIN_SHA256_X86_64="b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba"
 FIRECRACKER_BIN_SHA256_AARCH64="e9ce7466c3b0d879d7a9158f4bf710dd5e131bbc5e580e5269fec66d5b5a0f0a"
-JAILER_BIN_SHA256_X86_64="4830a9b1fc6cece036d8992ff12f1fe9c5247aacad77f42c7aba683c7a08622e"
+JAILER_BIN_SHA256_X86_64="ddadbaa15b5c942271a83b7040ca7259c8ccf92a9e08d44cce0b86fa407ba460"
 JAILER_BIN_SHA256_AARCH64="7faa581395fd1994ee005efc0a9c8826b4a9f0616dd942c2486adb8a8eac13f0"
+# Guest kernels (and their configs) an earlier release of this script
+# installed, per CPU type, space-separated. A kernel with one of these
+# hashes is AerolVM's, so a run replaces it with the pinned one; any other
+# kernel is the node's own and stays (install_firecracker_kernel). x86_64:
+# 5.10.245, the kernel every node ran before 6.18.65. Never drop a hash
+# here: a node that skipped a release still has that kernel.
+# internal/nodeupgrade's previousFirecrackerPins holds the same list.
+FIRECRACKER_PREVIOUS_KERNEL_SHA256_X86_64="c453f36520d2f2792ab8e4532a814e4a647a4a41a4c94d4e9083a502800159b1"
+FIRECRACKER_PREVIOUS_KERNEL_CONFIG_SHA256_X86_64="bccb4a2403d902e1e184e6281270b2b755c6ad6eff1a830c5b8bc788c7b205f8"
+FIRECRACKER_PREVIOUS_KERNEL_SHA256_AARCH64=""
+FIRECRACKER_PREVIOUS_KERNEL_CONFIG_SHA256_AARCH64=""
 
 # CNI plugins and BuildKit for --with-containerd-engine: the versions the
 # Terraform bootstrap installs (Terraform/templates/bootstrap.sh.tftpl), so a
@@ -389,24 +423,43 @@ ROOTLESSKIT_SHA256_AARCH64="7a159e79ef3e65e1f2702ab89537bb79de67b433428328b9626c
 download_pins() {
 	local caddy="${CADDY_PACKAGE_URL_BASE}/v${CADDY_VERSION}"
 	local workerd="https://github.com/cloudflare/workerd/releases/download/${WORKERD_VERSION}"
-	local fc="https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}"
+	local fc="https://github.com/firecracker-microvm/firecracker/releases/download"
+	local fc_ci="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci"
 	local cni="https://github.com/containernetworking/plugins/releases/download/${CNI_PLUGINS_VERSION}"
 	local buildkit="https://github.com/moby/buildkit/releases/download/${BUILDKIT_VERSION}"
 	local rootlesskit="https://github.com/rootless-containers/rootlesskit/releases/download/${ROOTLESSKIT_VERSION}"
-	local v="$CADDY_VERSION"
+	local v="$CADDY_VERSION" k
 	echo "caddy v${v} caddy_${v}_linux_amd64.deb ${CADDY_PACKAGE_SHA256_AMD64} ${caddy}/caddy_${v}_linux_amd64.deb"
 	echo "caddy v${v} caddy_${v}_linux_arm64.deb ${CADDY_PACKAGE_SHA256_ARM64} ${caddy}/caddy_${v}_linux_arm64.deb"
 	echo "caddy v${v} caddy_${v}_linux_armv7.deb ${CADDY_PACKAGE_SHA256_ARMV7} ${caddy}/caddy_${v}_linux_armv7.deb"
 	echo "caddy v${v} caddy_${v}_linux_armv6.deb ${CADDY_PACKAGE_SHA256_ARMV6} ${caddy}/caddy_${v}_linux_armv6.deb"
 	echo "workerd ${WORKERD_VERSION} workerd-linux-64.gz ${WORKERD_SHA256_LINUX_64} ${workerd}/workerd-linux-64.gz"
 	echo "workerd ${WORKERD_VERSION} workerd-linux-arm64.gz ${WORKERD_SHA256_LINUX_ARM64} ${workerd}/workerd-linux-arm64.gz"
-	v="$FIRECRACKER_VERSION"
-	echo "firecracker ${v} firecracker-${v}-x86_64.tgz ${FIRECRACKER_SHA256_X86_64} ${fc}/firecracker-${v}-x86_64.tgz"
-	echo "firecracker ${v} firecracker-${v}-aarch64.tgz ${FIRECRACKER_SHA256_AARCH64} ${fc}/firecracker-${v}-aarch64.tgz"
+	v="$FIRECRACKER_VERSION_X86_64"
+	echo "firecracker ${v} firecracker-${v}-x86_64.tgz ${FIRECRACKER_SHA256_X86_64} ${fc}/${v}/firecracker-${v}-x86_64.tgz"
 	echo "firecracker ${v} firecracker-${v}-x86_64 ${FIRECRACKER_BIN_SHA256_X86_64} tar:firecracker-${v}-x86_64.tgz:release-${v}-x86_64/firecracker-${v}-x86_64"
 	echo "firecracker ${v} jailer-${v}-x86_64 ${JAILER_BIN_SHA256_X86_64} tar:firecracker-${v}-x86_64.tgz:release-${v}-x86_64/jailer-${v}-x86_64"
+	v="$FIRECRACKER_VERSION_AARCH64"
+	echo "firecracker ${v} firecracker-${v}-aarch64.tgz ${FIRECRACKER_SHA256_AARCH64} ${fc}/${v}/firecracker-${v}-aarch64.tgz"
 	echo "firecracker ${v} firecracker-${v}-aarch64 ${FIRECRACKER_BIN_SHA256_AARCH64} tar:firecracker-${v}-aarch64.tgz:release-${v}-aarch64/firecracker-${v}-aarch64"
 	echo "firecracker ${v} jailer-${v}-aarch64 ${JAILER_BIN_SHA256_AARCH64} tar:firecracker-${v}-aarch64.tgz:release-${v}-aarch64/jailer-${v}-aarch64"
+	# The x86_64 release before v1.18.0, which the release before this one
+	# installs: a rollback to it, or a Terraform node still on its own
+	# v1.15.1 pins, fetches these from the mirror when GitHub fails.
+	echo "firecracker v1.15.1 firecracker-v1.15.1-x86_64.tgz d4a32ab2322d887ca1bc4a4e7afa9cc35393e6362dfc2b3becb389d362e4275a ${fc}/v1.15.1/firecracker-v1.15.1-x86_64.tgz"
+	echo "firecracker v1.15.1 firecracker-v1.15.1-x86_64 7e8b57e88c459396d4680d83dcdd8c7f72305447cb55b11f4ac98ad70a3f7825 tar:firecracker-v1.15.1-x86_64.tgz:release-v1.15.1-x86_64/firecracker-v1.15.1-x86_64"
+	echo "firecracker v1.15.1 jailer-v1.15.1-x86_64 4830a9b1fc6cece036d8992ff12f1fe9c5247aacad77f42c7aba683c7a08622e tar:firecracker-v1.15.1-x86_64.tgz:release-v1.15.1-x86_64/jailer-v1.15.1-x86_64"
+	# The guest kernel and its config, from Firecracker's CI bucket, which
+	# names the file vmlinux-<version> for both CPU types. The mirror keeps
+	# them at deps/firecracker-kernel/<CI folder>/vmlinux-<version>-<arch>.
+	v="$FIRECRACKER_KERNEL_CI_VERSION_X86_64"
+	k="vmlinux-${FIRECRACKER_KERNEL_VERSION_X86_64}"
+	echo "firecracker-kernel ${v} ${k}-x86_64 ${FIRECRACKER_KERNEL_SHA256_X86_64} ${fc_ci}/${v}/x86_64/${k}"
+	echo "firecracker-kernel ${v} ${k}-x86_64.config ${FIRECRACKER_KERNEL_CONFIG_SHA256_X86_64} ${fc_ci}/${v}/x86_64/${k}.config"
+	v="$FIRECRACKER_KERNEL_CI_VERSION_AARCH64"
+	k="vmlinux-${FIRECRACKER_KERNEL_VERSION_AARCH64}"
+	echo "firecracker-kernel ${v} ${k}-aarch64 ${FIRECRACKER_KERNEL_SHA256_AARCH64} ${fc_ci}/${v}/aarch64/${k}"
+	echo "firecracker-kernel ${v} ${k}-aarch64.config ${FIRECRACKER_KERNEL_CONFIG_SHA256_AARCH64} ${fc_ci}/${v}/aarch64/${k}.config"
 	v="$CNI_PLUGINS_VERSION"
 	echo "cni-plugins ${v} cni-plugins-linux-amd64-${v}.tgz ${CNI_PLUGINS_SHA256_AMD64} ${cni}/cni-plugins-linux-amd64-${v}.tgz"
 	echo "cni-plugins ${v} cni-plugins-linux-arm64-${v}.tgz ${CNI_PLUGINS_SHA256_ARM64} ${cni}/cni-plugins-linux-arm64-${v}.tgz"
@@ -418,15 +471,16 @@ download_pins() {
 	echo "rootlesskit ${v} rootlesskit-aarch64.tar.gz ${ROOTLESSKIT_SHA256_AARCH64} ${rootlesskit}/rootlesskit-aarch64.tar.gz"
 	# Upstream's own checksum files, kept beside the files on the mirror for
 	# anyone checking by hand. install.sh does not read them, so their
-	# hashes need bumping only when CADDY_VERSION,
-	# CNI_PLUGINS_VERSION or FIRECRACKER_VERSION changes (and then these lines
-	# must change anyway). The Terraform bootstrap does read the Firecracker
-	# ones: with download_mirror set it fetches the tarball and its
-	# .sha256.txt from the mirror when GitHub fails, and checks one against
-	# the other.
-	v="$FIRECRACKER_VERSION"
-	echo "firecracker ${v} firecracker-${v}-x86_64.tgz.sha256.txt 3405b4dffd6afdbd99824de84c1eabbcc71030a3166ce1f3255b08cf61e874cc ${fc}/firecracker-${v}-x86_64.tgz.sha256.txt"
-	echo "firecracker ${v} firecracker-${v}-aarch64.tgz.sha256.txt 6215cbde7ae9981d20fafec8d3939c0b8da8d7c9055d48bd963d03199fcd7279 ${fc}/firecracker-${v}-aarch64.tgz.sha256.txt"
+	# hashes need bumping only when CADDY_VERSION, CNI_PLUGINS_VERSION or a
+	# FIRECRACKER_VERSION_* changes (and then these lines must change
+	# anyway). The Terraform bootstrap does read the Firecracker ones: with
+	# download_mirror set it fetches the tarball and its .sha256.txt from the
+	# mirror when GitHub fails, and checks one against the other.
+	v="$FIRECRACKER_VERSION_X86_64"
+	echo "firecracker ${v} firecracker-${v}-x86_64.tgz.sha256.txt 742bd137d135e55498fb11b21d0b3cf625c5e9e6cb3a4f86f7a3bba5df6e6758 ${fc}/${v}/firecracker-${v}-x86_64.tgz.sha256.txt"
+	v="$FIRECRACKER_VERSION_AARCH64"
+	echo "firecracker ${v} firecracker-${v}-aarch64.tgz.sha256.txt 6215cbde7ae9981d20fafec8d3939c0b8da8d7c9055d48bd963d03199fcd7279 ${fc}/${v}/firecracker-${v}-aarch64.tgz.sha256.txt"
+	echo "firecracker v1.15.1 firecracker-v1.15.1-x86_64.tgz.sha256.txt 3405b4dffd6afdbd99824de84c1eabbcc71030a3166ce1f3255b08cf61e874cc ${fc}/v1.15.1/firecracker-v1.15.1-x86_64.tgz.sha256.txt"
 	v="$CADDY_VERSION"
 	echo "caddy v${v} caddy_${v}_checksums.txt e4e1e43b78299733b19b8aeab8abebcf57aef4f5dae617be125016f9e4e0299f ${caddy}/caddy_${v}_checksums.txt"
 	v="$CNI_PLUGINS_VERSION"
@@ -590,12 +644,26 @@ Options:
                                nested virtualization, on x86_64 or aarch64.
                                Installs firecracker and jailer to
                                /usr/local/bin, a guest kernel to
-                               /var/lib/sandboxd/firecracker/vmlinux (one
-                               already there is kept), and skopeo, umoci and
-                               e2fsprogs. Each download is checked against a
-                               SHA-256 pinned in this script. VMs run as the
-                               sandboxd-jailer system user. Writes
-                               SB_ENABLE_FIRECRACKER=true. Not with --local.
+                               /var/lib/sandboxd/firecracker/vmlinux, and
+                               skopeo, umoci and e2fsprogs. A kernel an
+                               earlier release installed is replaced; any
+                               other kernel already there is kept. Each
+                               download is checked against a SHA-256 pinned
+                               in this script. When the installed sandboxd
+                               has 'sandboxd upgrade node', it installs them
+                               instead. VMs run as the sandboxd-jailer
+                               system user. Writes SB_ENABLE_FIRECRACKER=true.
+                               Not with --local.
+  --firecracker-binary-path <path>
+  --firecracker-jailer-path <path>
+  --firecracker-kernel-path <path>
+                               Where --with-firecracker puts firecracker,
+                               jailer and the guest kernel (its config goes
+                               next to it, as <path>.config), when not at the
+                               defaults above. Each must be a clean absolute
+                               path. Written to sandboxd.env as
+                               SB_FIRECRACKER_BINARY, SB_JAILER_BINARY and
+                               SB_FIRECRACKER_KERNEL.
   --with-nvidia-gpu            Install nvidia-container-toolkit and register
                                the nvidia OCI runtime in daemon.json. Requires
                                NVIDIA drivers already installed on the host
@@ -1112,6 +1180,9 @@ NODE_SETTINGS=(
 	WITH_ISOLATE:--with-isolate:bool
 	WORKERD_PATH:--workerd-path:string
 	WITH_FIRECRACKER:--with-firecracker:bool
+	FIRECRACKER_BINARY_PATH_FLAG:--firecracker-binary-path:string
+	FIRECRACKER_JAILER_PATH_FLAG:--firecracker-jailer-path:string
+	FIRECRACKER_KERNEL_PATH_FLAG:--firecracker-kernel-path:string
 	WITH_NVIDIA_GPU:--with-nvidia-gpu:bool
 	WITH_AMD_GPU:--with-amd-gpu:bool
 	CADDY_STORAGE_S3:--caddy-storage-s3:bool
@@ -1242,6 +1313,14 @@ migrate_node_settings() {
 	[[ "$(env_file_value "$env" SB_L4_FALLBACK_PROXY_PROTOCOL)" == "true" ]] && saved_setting l4_proxy_protocol true
 	[[ ",$(env_file_value "$env" SB_HOST_RUNTIMES)," == *,gvisor,* ]] && saved_setting with_gvisor true
 	[[ "$(env_file_value "$env" SB_ENABLE_FIRECRACKER)" == "true" ]] && saved_setting with_firecracker true
+	# A Firecracker path is the node's own choice only when it is not a
+	# default: split writes all three out, with split's kernel folder.
+	v="$(env_file_value "$env" SB_FIRECRACKER_BINARY)"
+	[[ -z "$v" || "$v" == "$FIRECRACKER_BIN" ]] || saved_setting firecracker_binary_path "$v"
+	v="$(env_file_value "$env" SB_JAILER_BINARY)"
+	[[ -z "$v" || "$v" == "$JAILER_BIN" ]] || saved_setting firecracker_jailer_path "$v"
+	v="$(env_file_value "$env" SB_FIRECRACKER_KERNEL)"
+	[[ -z "$v" || "$v" == "$FIRECRACKER_KERNEL_PATH" || "$v" == "$SPLIT_FIRECRACKER_KERNEL_PATH" ]] || saved_setting firecracker_kernel_path "$v"
 	[[ "$(env_file_value "$env" SB_ENABLE_ISOLATE)" == "true" ]] && saved_setting with_isolate true
 	saved_setting workerd_path "$(env_file_value "$env" SB_ISOLATE_WORKERD_PATH)"
 	[[ "$(env_file_value "$env" SB_CONTAINER_ENGINE)" == "containerd" ]] && saved_setting with_containerd_engine true
@@ -1362,7 +1441,78 @@ check_privilege_mode() {
 		exit 1
 	fi
 	BUILDKIT_ROOTLESS="true"
-	FIRECRACKER_KERNEL_PATH="$SPLIT_FIRECRACKER_KERNEL_PATH"
+	# A kernel path the node was given wins; the root helper checks at the
+	# first VM that root alone can write its folder.
+	[[ -n "$FIRECRACKER_KERNEL_PATH_FLAG" ]] || FIRECRACKER_KERNEL_PATH="$SPLIT_FIRECRACKER_KERNEL_PATH"
+}
+
+# clean_absolute_path reports whether $1 is an absolute path with no empty,
+# "." or ".." part and no character outside [A-Za-z0-9/._+-]: the upgrader
+# writes there as root and refuses any other path (nodeupgrade
+# firecrackerSkip), and sandboxd.env holds it unquoted.
+clean_absolute_path() {
+	[[ "$1" =~ ^/[A-Za-z0-9._+-][A-Za-z0-9/._+-]*$ && "$1" != */ && "$1" != *//* ]] || return 1
+	[[ "/$1/" != */./* && "/$1/" != */../* ]]
+}
+
+# check_firecracker_paths checks --firecracker-binary-path,
+# --firecracker-jailer-path and --firecracker-kernel-path (given now or
+# saved) and points the install at them. They are for a node that runs
+# Firecracker: given without --with-firecracker they are refused, and a
+# saved one is ignored while Firecracker is off. It runs before
+# check_privilege_mode, which puts split's kernel in a folder of root's
+# unless a path was given.
+check_firecracker_paths() {
+	local spec flag var value
+	for spec in --firecracker-binary-path:FIRECRACKER_BINARY_PATH_FLAG \
+		--firecracker-jailer-path:FIRECRACKER_JAILER_PATH_FLAG \
+		--firecracker-kernel-path:FIRECRACKER_KERNEL_PATH_FLAG; do
+		flag="${spec%%:*}"
+		var="${spec#*:}"
+		value="${!var}"
+		[[ -n "$value" ]] || continue
+		if [[ "$WITH_FIRECRACKER" != "true" ]]; then
+			if flag_given "$flag"; then
+				echo "$flag goes with --with-firecracker" >&2
+				exit 1
+			fi
+			printf -v "$var" '%s' ""
+			continue
+		fi
+		if ! clean_absolute_path "$value"; then
+			echo "$flag must be a clean absolute path (letters, digits and /._+- only, no '.' or '..' part), got '$value'" >&2
+			exit 1
+		fi
+		# In split sandboxd's user owns these folders and can leave a link
+		# in them, which root would follow when it writes the file.
+		if [[ "$PRIVILEGE_MODE" == "split" || "$(running_privilege_mode)" == "split" ]]; then
+			case "$value" in
+				/var/lib/sandboxd/* | /run/* | /etc/sandboxd/*)
+					echo "$flag ($value) is in a folder sandboxd's user owns in privilege mode split; root installs this file, so give a path in a folder only root writes" >&2
+					exit 1
+					;;
+			esac
+		fi
+	done
+	[[ -z "$FIRECRACKER_BINARY_PATH_FLAG" ]] || FIRECRACKER_BIN="$FIRECRACKER_BINARY_PATH_FLAG"
+	[[ -z "$FIRECRACKER_JAILER_PATH_FLAG" ]] || JAILER_BIN="$FIRECRACKER_JAILER_PATH_FLAG"
+	[[ -z "$FIRECRACKER_KERNEL_PATH_FLAG" ]] || FIRECRACKER_KERNEL_PATH="$FIRECRACKER_KERNEL_PATH_FLAG"
+	if [[ "$FIRECRACKER_BIN" == "$JAILER_BIN" || "$FIRECRACKER_BIN" == "$FIRECRACKER_KERNEL_PATH" || "$JAILER_BIN" == "$FIRECRACKER_KERNEL_PATH" ]]; then
+		echo "--firecracker-binary-path, --firecracker-jailer-path and --firecracker-kernel-path must name three different files" >&2
+		exit 1
+	fi
+}
+
+# check_firecracker_switch_back refuses a given kernel path on a run that
+# switches the node back from split to single. The switch back removes the
+# kernel at single's path before it puts a fresh copy there
+# (leave_split_mode), and a given path is the same in both modes, so the
+# node's own kernel there would be lost.
+check_firecracker_switch_back() {
+	[[ "$WITH_FIRECRACKER" == "true" && -n "$FIRECRACKER_KERNEL_PATH_FLAG" && "$CONFIG_ONLY" != "true" ]] || return 0
+	[[ "$PRIVILEGE_MODE" == "single" && "$(running_privilege_mode)" == "split" ]] || return 0
+	echo "A switch back from privilege mode split puts the guest kernel at its default path, and --firecracker-kernel-path ($FIRECRACKER_KERNEL_PATH_FLAG) is saved for this node. Run the switch back with --firecracker-kernel-path \"\", then set the path again in a later run." >&2
+	exit 1
 }
 
 # running_privilege_mode prints the privilege mode this node runs in now:
@@ -1790,6 +1940,18 @@ while [[ $# -gt 0 ]]; do
 			WITH_FIRECRACKER="true"
 			shift
 			;;
+		--firecracker-binary-path)
+			FIRECRACKER_BINARY_PATH_FLAG="$2"
+			shift 2
+			;;
+		--firecracker-jailer-path)
+			FIRECRACKER_JAILER_PATH_FLAG="$2"
+			shift 2
+			;;
+		--firecracker-kernel-path)
+			FIRECRACKER_KERNEL_PATH_FLAG="$2"
+			shift 2
+			;;
 		--ingress-proxy-routing)
 			INGRESS_PROXY_ROUTING="true"
 			shift
@@ -1951,8 +2113,10 @@ if [[ "$BUILDKIT_ROOTLESS" == "true" && ("$CLI_ONLY" == "true" || "$LOCAL_MODE" 
 	echo "--buildkit-rootless sets up a server node's BuildKit; it does not work with --cli-only or --local" >&2
 	exit 1
 fi
+check_firecracker_paths
 check_privilege_mode
 check_privilege_mode_change
+check_firecracker_switch_back
 # Release files from the mirror are checked against a checksums.txt from the
 # same mirror, so only TLS keeps a network attacker from swapping both.
 case "$DOWNLOAD_MIRROR" in
@@ -3255,12 +3419,16 @@ restart_sandboxd_if_reconfigured() {
 		return 0
 	fi
 	# The upgrader restarted it onto the new binary, after this run wrote
-	# the settings and the unit.
-	if [[ "${HANDOFF_UPGRADED:-}" == "true" ]]; then
-		return 0
-	fi
-	if [[ "$(sandboxd_config_fingerprint)" == "$SANDBOXD_CONFIG_BEFORE" ]]; then
-		return 0
+	# the settings and the unit. Firecracker files put in place after that
+	# (finish_firecracker_after_handoff) need one more: sandboxd reads which
+	# firecracker it runs at its start.
+	if [[ "${FIRECRACKER_CHANGED_AFTER_HANDOFF:-}" != "true" ]]; then
+		if [[ "${HANDOFF_UPGRADED:-}" == "true" ]]; then
+			return 0
+		fi
+		if [[ "$(sandboxd_config_fingerprint)" == "$SANDBOXD_CONFIG_BEFORE" ]]; then
+			return 0
+		fi
 	fi
 	echo "sandboxd binary or settings changed; restarting sandboxd before Caddy"
 	keep_firecracker_vms_running
@@ -3321,6 +3489,17 @@ handoff_add() {
 	if [[ "$file" != "$HANDOFF_DIR/$name" ]]; then
 		mv -f "$file" "$HANDOFF_DIR/$name"
 	fi
+	echo "$hash $name" >>"$HANDOFF_DIR/handoff.sha256"
+}
+
+# handoff_add_pinned puts a file checked against a SHA-256 this script pins
+# into HANDOFF_DIR under its release asset name, with that hash. The
+# release's checksums.txt lists the same one: its Firecracker assets are
+# built from the same pins (cmd/releasefirecracker, nodeupgrade
+# FirecrackerPins).
+handoff_add_pinned() {
+	local file="$1" name="$2" hash="$3"
+	mv -f "$file" "$HANDOFF_DIR/$name"
 	echo "$hash $name" >>"$HANDOFF_DIR/handoff.sha256"
 }
 
@@ -3891,72 +4070,169 @@ firecracker_verify() {
 	fi
 }
 
+# firecracker_pins_for sets the FC_* pins for one CPU type (Firecracker's
+# name for it: x86_64 or aarch64), which the steps below read. FC_GOARCH is
+# Go's name for it, which the release assets carry.
+firecracker_pins_for() {
+	case "$1" in
+		x86_64)
+			FC_GOARCH="amd64"
+			FC_VERSION="$FIRECRACKER_VERSION_X86_64"
+			FC_KERNEL_CI_VERSION="$FIRECRACKER_KERNEL_CI_VERSION_X86_64"
+			FC_KERNEL_VERSION="$FIRECRACKER_KERNEL_VERSION_X86_64"
+			FC_BIN_SHA256="$FIRECRACKER_BIN_SHA256_X86_64"
+			FC_JAILER_SHA256="$JAILER_BIN_SHA256_X86_64"
+			FC_KERNEL_SHA256="$FIRECRACKER_KERNEL_SHA256_X86_64"
+			FC_KERNEL_CONFIG_SHA256="$FIRECRACKER_KERNEL_CONFIG_SHA256_X86_64"
+			FC_PREVIOUS_KERNEL_SHA256="$FIRECRACKER_PREVIOUS_KERNEL_SHA256_X86_64"
+			FC_PREVIOUS_KERNEL_CONFIG_SHA256="$FIRECRACKER_PREVIOUS_KERNEL_CONFIG_SHA256_X86_64"
+			;;
+		aarch64)
+			FC_GOARCH="arm64"
+			FC_VERSION="$FIRECRACKER_VERSION_AARCH64"
+			FC_KERNEL_CI_VERSION="$FIRECRACKER_KERNEL_CI_VERSION_AARCH64"
+			FC_KERNEL_VERSION="$FIRECRACKER_KERNEL_VERSION_AARCH64"
+			FC_BIN_SHA256="$FIRECRACKER_BIN_SHA256_AARCH64"
+			FC_JAILER_SHA256="$JAILER_BIN_SHA256_AARCH64"
+			FC_KERNEL_SHA256="$FIRECRACKER_KERNEL_SHA256_AARCH64"
+			FC_KERNEL_CONFIG_SHA256="$FIRECRACKER_KERNEL_CONFIG_SHA256_AARCH64"
+			FC_PREVIOUS_KERNEL_SHA256="$FIRECRACKER_PREVIOUS_KERNEL_SHA256_AARCH64"
+			FC_PREVIOUS_KERNEL_CONFIG_SHA256="$FIRECRACKER_PREVIOUS_KERNEL_CONFIG_SHA256_AARCH64"
+			;;
+		*)
+			echo "--with-firecracker: no Firecracker pins for $1" >&2
+			exit 1
+			;;
+	esac
+}
+
 # install_firecracker_release installs firecracker and jailer from the pinned
 # release (GitHub, then the mirror), unless both already report the pinned
 # version. A different version is replaced, as the Ansible install does.
+# They go to FIRECRACKER_BIN and JAILER_BIN, or to the two paths given third
+# and fourth (install_firecracker's stage for the upgrader), each checked
+# against its own pin first: those are the hashes the upgrader is handed.
 install_firecracker_release() {
-	local arch="$1" tmp_dir="$2"
-	if [[ "$(firecracker_binary_version "$FIRECRACKER_BIN")" == "Firecracker $FIRECRACKER_VERSION" &&
-		"$(firecracker_binary_version "$JAILER_BIN")" == "Jailer $FIRECRACKER_VERSION" ]]; then
-		echo "firecracker and jailer $FIRECRACKER_VERSION already installed"
+	local arch="$1" tmp_dir="$2" fc_dest="${3:-$FIRECRACKER_BIN}" jailer_dest="${4:-$JAILER_BIN}"
+	if [[ "$(firecracker_binary_version "$FIRECRACKER_BIN")" == "Firecracker $FC_VERSION" &&
+		"$(firecracker_binary_version "$JAILER_BIN")" == "Jailer $FC_VERSION" ]]; then
+		echo "firecracker and jailer $FC_VERSION already installed"
 		return 0
 	fi
-	local tarball="firecracker-${FIRECRACKER_VERSION}-${arch}.tgz"
-	echo "Downloading Firecracker ${FIRECRACKER_VERSION} for ${arch}"
+	local tarball="firecracker-${FC_VERSION}-${arch}.tgz"
+	echo "Downloading Firecracker ${FC_VERSION} for ${arch}"
 	if ! fetch_pinned "${tmp_dir}/${tarball}" firecracker "$tarball"; then
 		echo "--with-firecracker: failed to download ${tarball}, or it failed its checksum" >&2
 		exit 1
 	fi
 	tar -xzf "${tmp_dir}/${tarball}" -C "$tmp_dir"
-	local release="${tmp_dir}/release-${FIRECRACKER_VERSION}-${arch}"
-	install -m 0755 "${release}/firecracker-${FIRECRACKER_VERSION}-${arch}" "$FIRECRACKER_BIN"
-	install -m 0755 "${release}/jailer-${FIRECRACKER_VERSION}-${arch}" "$JAILER_BIN"
-	echo "Installed firecracker and jailer ${FIRECRACKER_VERSION} to ${FIRECRACKER_BIN%/*}"
+	local release="${tmp_dir}/release-${FC_VERSION}-${arch}"
+	if [[ -n "${3:-}" ]]; then
+		firecracker_verify "${release}/firecracker-${FC_VERSION}-${arch}" "$FC_BIN_SHA256"
+		firecracker_verify "${release}/jailer-${FC_VERSION}-${arch}" "$FC_JAILER_SHA256"
+	fi
+	install -m 0755 "${release}/firecracker-${FC_VERSION}-${arch}" "$fc_dest"
+	install -m 0755 "${release}/jailer-${FC_VERSION}-${arch}" "$jailer_dest"
+	if [[ -n "${3:-}" ]]; then
+		echo "Downloaded and checked firecracker and jailer ${FC_VERSION}; they go in place later in this run"
+	else
+		echo "Installed firecracker and jailer ${FC_VERSION} to ${fc_dest%/*}"
+	fi
 }
 
-# install_firecracker_kernel installs the pinned guest kernel and its build
-# config, unless a kernel is already there: an operator's own kernel stays,
-# and so does the one the templates and stopped sandboxes on this node were
-# made with. Either way the config must set CONFIG_VMGENID=y. Without it,
-# VMs restored from one snapshot can start with the same random-number state,
-# and sandboxd's /health reports Firecracker degraded. The kernel goes to
-# FIRECRACKER_KERNEL_PATH, or to the path given fifth
-# (stage_switch_back_kernel).
+# firecracker_kernel_rule prints what a run does with the guest kernel at
+# $1 (plans/firecracker-v1.18-kvm.md §4.6), the rule `sandboxd upgrade node`
+# applies too (nodeupgrade isOwnFile):
+#   install  no kernel there;
+#   pinned   the pinned kernel: kept, nothing downloaded;
+#   replace  a kernel an earlier release of this script installed (its
+#            SHA-256 is a previous pin), with a config that is missing or
+#            AerolVM's too, since the two go together: both are replaced;
+#   own      anything else, a link or another kind of file included: the
+#            node's own kernel, kept.
+firecracker_kernel_rule() {
+	local kernel="$1" config="${1}.config" sum
+	if [[ -L "$kernel" || (-e "$kernel" && ! -f "$kernel") ]]; then
+		echo own
+		return 0
+	fi
+	if [[ ! -e "$kernel" ]]; then
+		echo install
+		return 0
+	fi
+	sum="$(sha256_of "$kernel")"
+	if [[ "$sum" == "$FC_KERNEL_SHA256" ]]; then
+		echo pinned
+		return 0
+	fi
+	if [[ -n "$FC_PREVIOUS_KERNEL_SHA256" && " $FC_PREVIOUS_KERNEL_SHA256 " == *" $sum "* ]]; then
+		if [[ ! -e "$config" && ! -L "$config" ]]; then
+			echo replace
+			return 0
+		fi
+		if [[ -f "$config" && ! -L "$config" ]]; then
+			sum="$(sha256_of "$config")"
+			if [[ "$sum" == "$FC_KERNEL_CONFIG_SHA256" ||
+				(-n "$FC_PREVIOUS_KERNEL_CONFIG_SHA256" && " $FC_PREVIOUS_KERNEL_CONFIG_SHA256 " == *" $sum "*) ]]; then
+				echo replace
+				return 0
+			fi
+		fi
+	fi
+	echo own
+}
+
+# install_firecracker_kernel puts the pinned guest kernel and its build
+# config in place by firecracker_kernel_rule: it installs one where there is
+# none, replaces one an earlier release installed, and keeps the pinned one
+# and the node's own. The config must set CONFIG_VMGENID=y either way.
+# Without it, VMs restored from one snapshot can start with the same
+# random-number state, and sandboxd's /health reports Firecracker degraded.
+# The kernel looked at is FIRECRACKER_KERNEL_PATH, or the path given third
+# (stage_switch_back_kernel); a download goes there, or to the path given
+# fourth (install_firecracker, for the hand-off), with its config next to it.
 install_firecracker_kernel() {
-	local arch="$1" kernel_sha="$2" config_sha="$3" tmp_dir="$4" kernel="${5:-$FIRECRACKER_KERNEL_PATH}"
-	local config="${kernel}.config" downloaded="false"
-	if [[ -f "$kernel" ]]; then
-		echo "Keeping the guest kernel already at $kernel"
-		if [[ ! -f "$config" ]]; then
-			echo "--with-firecracker: the kernel at $kernel has no build config at $config." >&2
-			echo "Put the kernel's .config there, or remove the kernel to install the pinned one." >&2
-			exit 1
-		fi
-	else
-		local base="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/${FIRECRACKER_KERNEL_CI_VERSION}/${arch}"
-		local name="vmlinux-${FIRECRACKER_KERNEL_VERSION}"
-		echo "Downloading guest kernel ${FIRECRACKER_KERNEL_VERSION} for ${arch} from ${base}/${name}"
-		if ! curl_download "${base}/${name}" -o "${tmp_dir}/vmlinux" ||
-			! curl_download "${base}/${name}.config" -o "${tmp_dir}/vmlinux.config"; then
-			echo "--with-firecracker: failed to download the guest kernel from ${base}" >&2
-			exit 1
-		fi
-		firecracker_verify "${tmp_dir}/vmlinux" "$kernel_sha"
-		firecracker_verify "${tmp_dir}/vmlinux.config" "$config_sha"
-		config="${tmp_dir}/vmlinux.config"
-		downloaded="true"
+	local arch="$1" tmp_dir="$2" kernel="${3:-$FIRECRACKER_KERNEL_PATH}"
+	local dest="${4:-$kernel}" config="${kernel}.config" downloaded="false"
+	local name="vmlinux-${FC_KERNEL_VERSION}-${arch}"
+	case "$(firecracker_kernel_rule "$kernel")" in
+		pinned) echo "Keeping the guest kernel already at $kernel: it is the pinned ${FC_KERNEL_VERSION}" ;;
+		own) echo "Keeping the guest kernel already at $kernel: AerolVM did not install it, so it is this node's own" ;;
+		*)
+			if [[ -e "$kernel" ]]; then
+				echo "Replacing the guest kernel at $kernel: an earlier AerolVM release installed it"
+			fi
+			echo "Downloading guest kernel ${FC_KERNEL_VERSION} for ${arch} (Firecracker CI ${FC_KERNEL_CI_VERSION})"
+			if ! fetch_pinned "${tmp_dir}/vmlinux" firecracker-kernel "$name" ||
+				! fetch_pinned "${tmp_dir}/vmlinux.config" firecracker-kernel "${name}.config"; then
+				echo "--with-firecracker: failed to download guest kernel ${FC_KERNEL_VERSION}, or it failed its checksum" >&2
+				exit 1
+			fi
+			config="${tmp_dir}/vmlinux.config"
+			downloaded="true"
+			;;
+	esac
+	if [[ "$downloaded" != "true" && ! -f "$config" ]]; then
+		echo "--with-firecracker: the kernel at $kernel has no build config at $config." >&2
+		echo "Put the kernel's .config there, or remove the kernel to install the pinned one." >&2
+		exit 1
 	fi
 	if ! grep -qx 'CONFIG_VMGENID=y' "$config"; then
 		echo "--with-firecracker: the guest kernel's config ($config) does not set CONFIG_VMGENID=y" >&2
 		exit 1
 	fi
 	if [[ "$downloaded" == "true" ]]; then
-		# Config first: a run cut off between the two leaves no kernel, so the
-		# next run downloads both again instead of keeping a kernel without one.
-		install -d -m 0755 "${kernel%/*}"
-		install -m 0644 "${tmp_dir}/vmlinux.config" "${kernel}.config"
-		install -m 0644 "${tmp_dir}/vmlinux" "$kernel"
-		echo "Installed guest kernel ${FIRECRACKER_KERNEL_VERSION} to $kernel"
+		# Config first: a run cut off between the two leaves the old kernel
+		# (which the next run replaces) or none, never a new kernel without
+		# its config.
+		install -d -m 0755 "${dest%/*}"
+		install -m 0644 "${tmp_dir}/vmlinux.config" "${dest}.config"
+		install -m 0644 "${tmp_dir}/vmlinux" "$dest"
+		if [[ -n "${4:-}" ]]; then
+			echo "Downloaded and checked guest kernel ${FC_KERNEL_VERSION}; it goes in place later in this run"
+		else
+			echo "Installed guest kernel ${FC_KERNEL_VERSION} to $dest"
+		fi
 	fi
 }
 
@@ -3965,24 +4241,22 @@ install_firecracker_kernel() {
 # an image into a VM disk, the template and jailer directories, and the
 # jailer's user. Every download is checked before anything is installed from
 # it. Same artifacts as the Terraform bootstrap and Ansible configure-ops.yml.
+#
+# When the installed sandboxd is to install them (firecracker_handoff_mode),
+# firecracker, jailer, the kernel and its config are only downloaded and
+# checked here, into FIRECRACKER_STAGE under their release asset names;
+# place_firecracker_files hands them over or installs them later.
 install_firecracker() {
-	local arch kernel_sha config_sha
+	local arch
 	case "$(uname -m)" in
-		x86_64 | amd64)
-			arch="x86_64"
-			kernel_sha="$FIRECRACKER_KERNEL_SHA256_X86_64"
-			config_sha="$FIRECRACKER_KERNEL_CONFIG_SHA256_X86_64"
-			;;
-		aarch64 | arm64)
-			arch="aarch64"
-			kernel_sha="$FIRECRACKER_KERNEL_SHA256_AARCH64"
-			config_sha="$FIRECRACKER_KERNEL_CONFIG_SHA256_AARCH64"
-			;;
+		x86_64 | amd64) arch="x86_64" ;;
+		aarch64 | arm64) arch="aarch64" ;;
 		*)
 			echo "--with-firecracker: unsupported architecture $(uname -m); Firecracker runs on x86_64 and aarch64" >&2
 			exit 1
 			;;
 	esac
+	firecracker_pins_for "$arch"
 
 	# skopeo and umoci unpack an image, mkfs.ext4 (e2fsprogs) makes the VM's
 	# disk from it, and ip (iproute2) makes each VM's TAP device.
@@ -3993,17 +4267,32 @@ install_firecracker() {
 	# shellcheck disable=SC2064  # capture tmp_dir at trap-install time, not at return
 	trap "rm -rf '$tmp_dir'" RETURN
 
-	install_firecracker_release "$arch" "$tmp_dir"
-	# Single's guest kernel and templates folder are in /var/lib/sandboxd.
-	# On a switch back from split, sandboxd's user still owns that folder
-	# and may have left links in it until leave_split_mode gives it back to
-	# root, so root writes nothing there before then: the main flow runs
-	# finish_firecracker_after_switch_back after leave_split_mode.
-	if [[ "${PRIVILEGE_MODE:-single}" != "split" ]] && agent_may_own_folders; then
-		stage_switch_back_kernel "$arch" "$kernel_sha" "$config_sha" "$tmp_dir"
-		echo "The guest kernel and the templates folder go in /var/lib/sandboxd once it is root's again, after the switch back"
+	FIRECRACKER_HANDOFF_MODE="$(firecracker_handoff_mode)"
+	# The upgrader skips a file whose folder is missing (nodeupgrade
+	# firecrackerSkip), and a given path may name a new folder. A folder
+	# that is there keeps its mode.
+	local d
+	for d in "${FIRECRACKER_BIN%/*}" "${JAILER_BIN%/*}"; do
+		[[ -d "$d" ]] || install -d -m 0755 "$d"
+	done
+	if [[ "$FIRECRACKER_HANDOFF_MODE" != "direct" ]]; then
+		FIRECRACKER_STAGE="$(mktemp -d)"
+		install_firecracker_release "$arch" "$tmp_dir" "$FIRECRACKER_STAGE/firecracker_linux_$FC_GOARCH" "$FIRECRACKER_STAGE/jailer_linux_$FC_GOARCH"
+		[[ -d "${FIRECRACKER_KERNEL_PATH%/*}" ]] || install -d -m 0755 "${FIRECRACKER_KERNEL_PATH%/*}"
+		install_firecracker_kernel "$arch" "$tmp_dir" "" "$FIRECRACKER_STAGE/firecracker-kernel_linux_$FC_GOARCH"
 	else
-		install_firecracker_kernel "$arch" "$kernel_sha" "$config_sha" "$tmp_dir"
+		install_firecracker_release "$arch" "$tmp_dir"
+		# Single's guest kernel and templates folder are in /var/lib/sandboxd.
+		# On a switch back from split, sandboxd's user still owns that folder
+		# and may have left links in it until leave_split_mode gives it back
+		# to root, so root writes nothing there before then: the main flow
+		# runs finish_firecracker_after_switch_back after leave_split_mode.
+		if [[ "${PRIVILEGE_MODE:-single}" != "split" ]] && agent_may_own_folders; then
+			stage_switch_back_kernel "$arch" "$tmp_dir"
+			echo "The guest kernel and the templates folder go in /var/lib/sandboxd once it is root's again, after the switch back"
+		else
+			install_firecracker_kernel "$arch" "$tmp_dir"
+		fi
 	fi
 	install -d -m 0755 "$JAILER_CHROOT_BASE"
 	[[ -n "${FIRECRACKER_KERNEL_FOR_SWITCH_BACK:-}" ]] || make_firecracker_templates_dir
@@ -4028,24 +4317,127 @@ make_firecracker_templates_dir() {
 # an earlier single period) sat in a folder sandboxd's user controlled in
 # split, so it is replaced, never kept. The new one is split's kernel, from
 # a folder only root writes (the pinned kernel, or an operator's own), or,
-# when split has none, the pinned kernel, downloaded and checked here into
-# a folder of root's. Either way nothing is downloaded after the cleanup
-# has stopped sandboxd (finish_firecracker_after_switch_back only copies),
-# and a config without CONFIG_VMGENID=y stops the run before anything of
-# the switch changes.
+# when split has none or has one an earlier release installed
+# (firecracker_kernel_rule), the pinned kernel, downloaded and checked here
+# into a folder of root's. Either way nothing is downloaded after the
+# cleanup has stopped sandboxd (finish_firecracker_after_switch_back only
+# copies), and a config without CONFIG_VMGENID=y stops the run before
+# anything of the switch changes.
 stage_switch_back_kernel() {
-	local arch="$1" kernel_sha="$2" config_sha="$3" tmp_dir="$4"
-	if [[ -f "$SPLIT_FIRECRACKER_KERNEL_PATH" && -f "${SPLIT_FIRECRACKER_KERNEL_PATH}.config" ]]; then
-		if ! grep -qx 'CONFIG_VMGENID=y' "${SPLIT_FIRECRACKER_KERNEL_PATH}.config"; then
-			echo "--with-firecracker: the guest kernel's config (${SPLIT_FIRECRACKER_KERNEL_PATH}.config) does not set CONFIG_VMGENID=y" >&2
-			exit 1
-		fi
-		FIRECRACKER_KERNEL_FOR_SWITCH_BACK="$SPLIT_FIRECRACKER_KERNEL_PATH"
+	local arch="$1" tmp_dir="$2"
+	case "$(firecracker_kernel_rule "$SPLIT_FIRECRACKER_KERNEL_PATH")" in
+		pinned | own)
+			if [[ -f "$SPLIT_FIRECRACKER_KERNEL_PATH" && -f "${SPLIT_FIRECRACKER_KERNEL_PATH}.config" ]]; then
+				if ! grep -qx 'CONFIG_VMGENID=y' "${SPLIT_FIRECRACKER_KERNEL_PATH}.config"; then
+					echo "--with-firecracker: the guest kernel's config (${SPLIT_FIRECRACKER_KERNEL_PATH}.config) does not set CONFIG_VMGENID=y" >&2
+					exit 1
+				fi
+				FIRECRACKER_KERNEL_FOR_SWITCH_BACK="$SPLIT_FIRECRACKER_KERNEL_PATH"
+				return 0
+			fi
+			;;
+	esac
+	FIRECRACKER_KERNEL_STAGE="$(mktemp -d)"
+	install_firecracker_kernel "$arch" "$tmp_dir" "${FIRECRACKER_KERNEL_STAGE}/vmlinux"
+	FIRECRACKER_KERNEL_FOR_SWITCH_BACK="${FIRECRACKER_KERNEL_STAGE}/vmlinux"
+}
+
+# firecracker_handoff_mode prints how this run's Firecracker files reach the
+# node (plans/firecracker-v1.18-kvm.md §4.6):
+#   upgrader  the installed sandboxd's `sandboxd upgrade node` installs them,
+#             with its replace rule, when this run hands it the binaries:
+#             its usage names the kernel's release asset (Release A on);
+#   deferred  it has the command but not these files (an older release).
+#             This release's upgrade_from_min refuses that hand-off, and the
+#             node's sandboxd stays the old one, which must keep the
+#             Firecracker it was built for, so they are installed only after
+#             the hand-off succeeds;
+#   direct    no hand-off (a first install, a node from before the command,
+#             a build from source), or a switch back from split, which puts
+#             single's kernel in place itself: installed now, as before.
+# The hand-off itself may still not happen (prepare_upgrader_handoff); the
+# staged files are then installed directly (place_firecracker_files).
+firecracker_handoff_mode() {
+	local bin="$INSTALL_PREFIX/sandboxd" help
+	if [[ "$BUILD_FROM_SOURCE" == "true" || ! -x "$bin" ]] || switching_back_to_single ||
+		! grep -aqF 'usage: sandboxd upgrade node' "$bin" ||
+		! help="$("$bin" upgrade node --help 2>/dev/null)"; then
+		echo direct
+	elif grep -qF 'firecracker-kernel_linux_' <<<"$help"; then
+		echo upgrader
+	else
+		echo deferred
+	fi
+}
+
+# place_firecracker_files runs once prepare_upgrader_handoff has decided on
+# the hand-off: the files install_firecracker staged go to the upgrader
+# (handoff_add_pinned) or, with no hand-off, in place now. Deferred ones
+# wait for finish_firecracker_after_handoff.
+place_firecracker_files() {
+	[[ -n "${FIRECRACKER_STAGE:-}" ]] || return 0
+	if [[ "$UPGRADER_HANDOFF" != "true" ]]; then
+		install_staged_firecracker
 		return 0
 	fi
-	FIRECRACKER_KERNEL_STAGE="$(mktemp -d)"
-	install_firecracker_kernel "$arch" "$kernel_sha" "$config_sha" "$tmp_dir" "${FIRECRACKER_KERNEL_STAGE}/vmlinux"
-	FIRECRACKER_KERNEL_FOR_SWITCH_BACK="${FIRECRACKER_KERNEL_STAGE}/vmlinux"
+	[[ "$FIRECRACKER_HANDOFF_MODE" == "upgrader" ]] || return 0
+	local name g="$FC_GOARCH"
+	for name in "firecracker_linux_$g" "jailer_linux_$g" "firecracker-kernel_linux_$g" "firecracker-kernel_linux_$g.config"; do
+		[[ -f "$FIRECRACKER_STAGE/$name" ]] || continue
+		handoff_add_pinned "$FIRECRACKER_STAGE/$name" "$name" "$(firecracker_asset_sha256 "$name")"
+	done
+	remove_firecracker_stage
+	echo "sandboxd upgrade node $HANDOFF_VERSION installs firecracker, jailer and the guest kernel; it keeps any of them that is this node's own"
+}
+
+# finish_firecracker_after_handoff installs the deferred Firecracker files
+# once the upgrader has put this release's sandboxd in place, and asks for
+# the restart that makes sandboxd read the new firecracker
+# (restart_sandboxd_if_reconfigured).
+finish_firecracker_after_handoff() {
+	[[ -n "${FIRECRACKER_STAGE:-}" && "$FIRECRACKER_HANDOFF_MODE" == "deferred" ]] || return 0
+	install_staged_firecracker
+	FIRECRACKER_CHANGED_AFTER_HANDOFF="true"
+}
+
+# firecracker_asset_sha256 prints the pinned SHA-256 of a staged Firecracker
+# file, by its release asset name.
+firecracker_asset_sha256() {
+	case "$1" in
+		firecracker_linux_*) echo "$FC_BIN_SHA256" ;;
+		jailer_linux_*) echo "$FC_JAILER_SHA256" ;;
+		firecracker-kernel_linux_*.config) echo "$FC_KERNEL_CONFIG_SHA256" ;;
+		firecracker-kernel_linux_*) echo "$FC_KERNEL_SHA256" ;;
+	esac
+}
+
+# install_staged_firecracker puts the staged Firecracker files in place, as
+# install_firecracker_release and install_firecracker_kernel would have: the
+# kernel's config before the kernel.
+install_staged_firecracker() {
+	local s="$FIRECRACKER_STAGE" g="$FC_GOARCH"
+	if [[ -f "$s/firecracker_linux_$g" ]]; then
+		install -m 0755 "$s/firecracker_linux_$g" "$FIRECRACKER_BIN"
+		install -m 0755 "$s/jailer_linux_$g" "$JAILER_BIN"
+		echo "Installed firecracker and jailer ${FC_VERSION} to ${FIRECRACKER_BIN%/*}"
+	fi
+	if [[ -f "$s/firecracker-kernel_linux_$g" ]]; then
+		install -d -m 0755 "${FIRECRACKER_KERNEL_PATH%/*}"
+		install -m 0644 "$s/firecracker-kernel_linux_$g.config" "${FIRECRACKER_KERNEL_PATH}.config"
+		install -m 0644 "$s/firecracker-kernel_linux_$g" "$FIRECRACKER_KERNEL_PATH"
+		echo "Installed guest kernel ${FC_KERNEL_VERSION} to $FIRECRACKER_KERNEL_PATH"
+	fi
+	remove_firecracker_stage
+}
+
+# remove_firecracker_stage removes FIRECRACKER_STAGE and the files in it.
+remove_firecracker_stage() {
+	local f
+	for f in "$FIRECRACKER_STAGE"/*; do
+		[[ -e "$f" ]] && rm -f "$f"
+	done
+	rmdir "$FIRECRACKER_STAGE" 2>/dev/null || true
+	FIRECRACKER_STAGE=""
 }
 
 # finish_firecracker_after_switch_back puts single's guest kernel and
@@ -4076,8 +4468,10 @@ finish_firecracker_after_switch_back() {
 # firecracker_environment prints the sandboxd.env lines for
 # --with-firecracker. SB_ENABLE_FIRECRACKER also advertises "firecracker" to
 # cluster placement, even next to the SB_HOST_RUNTIMES --with-gvisor writes
-# (pkg/runtimeoffer Settings.Runtimes appends it). In single every path
-# is the daemon's default; only the jailer's identity has to be written.
+# (pkg/runtimeoffer Settings.Runtimes appends it). In single a path is
+# written only when the node was given one (--firecracker-binary-path,
+# --firecracker-jailer-path, --firecracker-kernel-path); otherwise it is the
+# daemon's default, and only the jailer's identity has to be written.
 #
 # In split the root helper runs each VM, and it reads these from this same
 # file (aerolvm-rootd.service loads sandboxd.env first), so the helper and
@@ -4093,7 +4487,14 @@ firecracker_environment() {
 	echo "SB_ENABLE_FIRECRACKER=true"
 	echo "SB_JAILER_UID=$uid"
 	echo "SB_JAILER_GID=$gid"
-	[[ "${PRIVILEGE_MODE:-single}" == "split" ]] || return 0
+	if [[ "${PRIVILEGE_MODE:-single}" != "split" ]]; then
+		# A path given with --firecracker-*-path: sandboxd, and the upgrader
+		# that replaces the files (nodeupgrade.ResolvePaths), read it here.
+		[[ -z "${FIRECRACKER_BINARY_PATH_FLAG:-}" ]] || echo "SB_FIRECRACKER_BINARY=$FIRECRACKER_BINARY_PATH_FLAG"
+		[[ -z "${FIRECRACKER_JAILER_PATH_FLAG:-}" ]] || echo "SB_JAILER_BINARY=$FIRECRACKER_JAILER_PATH_FLAG"
+		[[ -z "${FIRECRACKER_KERNEL_PATH_FLAG:-}" ]] || echo "SB_FIRECRACKER_KERNEL=$FIRECRACKER_KERNEL_PATH_FLAG"
+		return 0
+	fi
 	echo "SB_FIRECRACKER_USE_JAILER=true"
 	echo "SB_JAILER_BINARY=$JAILER_BIN"
 	echo "SB_FIRECRACKER_BINARY=$FIRECRACKER_BIN"
@@ -5626,6 +6027,7 @@ fi
 # into the same build when --dns-provider is set so we make exactly one
 # trip to the Caddy build server.
 prepare_upgrader_handoff
+place_firecracker_files
 install_custom_caddy "$DNS_PROVIDER"
 # Before install_binaries, so the restart check sees a new binary too.
 record_sandboxd_state
@@ -5650,6 +6052,7 @@ systemctl daemon-reload
 restart_split_services
 systemctl enable --now aerolvm-egress-gateway.socket aerolvm-egress-gateway.service
 hand_off_to_upgrader
+finish_firecracker_after_handoff
 if [[ "$NO_START" == "true" ]]; then
 	# A joiner: cluster-join.sh starts sandboxd once cluster.env and the
 	# cluster's server key are in place (see --no-start).

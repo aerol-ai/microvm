@@ -168,9 +168,9 @@ func TestBootstrapDownloadMirrorFallsBack(t *testing.T) {
 			wantCalls: []string{gh + "moby/buildkit/releases/download/v0.17.2/buildkit-v0.17.2.linux-arm64.tar.gz", bootstrapTestMirror + "/deps/buildkit/v0.17.2/buildkit-v0.17.2.linux-arm64.tar.gz"},
 		},
 		{
-			name: "Firecracker checksum file", url: gh + "firecracker-microvm/firecracker/releases/download/v1.15.1/firecracker-v1.15.1-x86_64.tgz.sha256.txt",
+			name: "Firecracker checksum file", url: gh + "firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz.sha256.txt",
 			fail: gh, wantOK: true,
-			wantCalls: []string{gh + "firecracker-microvm/firecracker/releases/download/v1.15.1/firecracker-v1.15.1-x86_64.tgz.sha256.txt", bootstrapTestMirror + "/deps/firecracker/v1.15.1/firecracker-v1.15.1-x86_64.tgz.sha256.txt"},
+			wantCalls: []string{gh + "firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz.sha256.txt", bootstrapTestMirror + "/deps/firecracker/v1.18.0/firecracker-v1.18.0-x86_64.tgz.sha256.txt"},
 		},
 		{
 			name: "presigned bucket URL has no mirror copy", url: "https://bucket.s3.amazonaws.com/builds/x/install.sh?X-Amz-Signature=abc",
