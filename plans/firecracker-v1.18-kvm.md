@@ -743,8 +743,10 @@ and `internal/service/decommission.go`.
 
 - New roles: `firecracker`, `jailer`, `kernel`, `kernel_config`. Their paths
   come from the env files, read as systemd loads them for sandboxd
-  (sandboxd.env, then cluster.env, which wins; the Terraform bootstrap and
-  Ansible write the switch and paths there only): `SB_FIRECRACKER_BINARY`,
+  (sandboxd.env, then cluster.env, then local.env, a later file winning;
+  the Terraform bootstrap and Ansible write the switch and paths to
+  cluster.env only, and Firecracker set up by hand keeps them in
+  local.env): `SB_FIRECRACKER_BINARY`,
   `SB_JAILER_BINARY`, `SB_FIRECRACKER_KERNEL` and that path plus `.config`
   (`ResolvePaths`, `internal/nodeupgrade/paths.go`).
 - Where the files come from: each release ships the four files per CPU

@@ -67,8 +67,9 @@ node's own build: it is kept, with the other file of its pair, and named.
                            refuses, and hands off leadership first if this
                            node leads
   --env-file <path>        the node's env file (default /etc/sandboxd/sandboxd.env);
-                           cluster.env beside it is read after it, and wins,
-                           as systemd loads the two for sandboxd
+                           cluster.env and then local.env beside it are read
+                           after it, as systemd loads them for sandboxd; a
+                           later file wins
   -o text|json             output; json prints the operation record
 
 Exit status: 0 when the node runs <version> (or already did), 1 when the

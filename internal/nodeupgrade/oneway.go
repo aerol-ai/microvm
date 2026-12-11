@@ -31,12 +31,12 @@ import (
 // restore the previous binary could not run at all.
 
 // clusterModeOn reports whether the node's env files turn cluster mode on:
-// sandboxd.env, then cluster.env beside it (readNodeEnv), read the way
-// sandboxd reads SB_ENABLE_CLUSTER. known is false when it cannot tell: no
-// sandboxd.env, an env file it cannot read, or cluster settings (a
-// cluster.env, an SB_CLUSTER_* key) without the switch, which may then be
-// set some other way. The caller keeps the cluster rule then, which never
-// restores after boot work.
+// sandboxd.env, then cluster.env and local.env beside it (NodeEnvFiles),
+// read the way sandboxd reads SB_ENABLE_CLUSTER. known is false when it
+// cannot tell: no sandboxd.env, an env file it cannot read, or cluster
+// settings (a cluster.env, an SB_CLUSTER_* key) without the switch, which
+// may then be set some other way. The caller keeps the cluster rule then,
+// which never restores after boot work.
 func clusterModeOn(envFile string) (on, known bool) {
 	if envFile == "" {
 		return false, false
