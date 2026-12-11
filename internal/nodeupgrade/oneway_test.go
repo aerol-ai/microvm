@@ -367,10 +367,10 @@ func TestBootRecoveryAfterOneWayMigrationsOnASingleNode(t *testing.T) {
 
 func TestClusterModeOn(t *testing.T) {
 	cases := []struct {
-		name         string
-		main, extra  string
-		on, known    bool
-		noMainEnvVar bool
+		name               string
+		main, extra, local string // extra is cluster.env
+		on, known          bool
+		noMainEnvVar       bool
 	}{
 		{name: "no env file", noMainEnvVar: true},
 		{name: "no key: off", main: "SB_API_PORT=1\n", known: true},
@@ -383,6 +383,8 @@ func TestClusterModeOn(t *testing.T) {
 		{name: "an explicit off beside cluster.env is off", main: "SB_API_PORT=1\n", extra: "SB_ENABLE_CLUSTER=false\n", known: true},
 		{name: "a cluster.env without sandboxd.env cannot tell", extra: "SB_ENABLE_CLUSTER=false\n", noMainEnvVar: true},
 		{name: "a cluster.env it cannot read cannot tell", main: "SB_ENABLE_CLUSTER=false\n", extra: "-"},
+		{name: "local.env wins over cluster.env", main: "SB_API_PORT=1\n", extra: "SB_ENABLE_CLUSTER=true\n", local: "SB_ENABLE_CLUSTER=false\n", known: true},
+		{name: "local.env wins over sandboxd.env", main: "SB_ENABLE_CLUSTER=false\n", local: "SB_ENABLE_CLUSTER=true\n", on: true, known: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -399,6 +401,9 @@ func TestClusterModeOn(t *testing.T) {
 				}
 			default:
 				writeFile(t, filepath.Join(dir, "cluster.env"), []byte(tc.extra))
+			}
+			if tc.local != "" {
+				writeFile(t, filepath.Join(dir, "local.env"), []byte(tc.local))
 			}
 			if on, known := clusterModeOn(env); on != tc.on || known != tc.known {
 				t.Fatalf("= %v %v, want %v %v", on, known, tc.on, tc.known)
