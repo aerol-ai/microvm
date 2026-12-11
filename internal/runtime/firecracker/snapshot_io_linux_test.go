@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
-	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -214,5 +213,3 @@ func memoryStat(t *testing.T, dir, key string) int64 {
 	t.Fatalf("no %s in %s/memory.stat", key, dir)
 	return 0
 }
-
-func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }

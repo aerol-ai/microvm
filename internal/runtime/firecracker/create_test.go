@@ -354,9 +354,10 @@ type fakeVMM struct {
 	killed   bool
 	cleaned  bool
 	stderrTl string
-	// onStart runs as Start is called; killErr is what Kill returns; kills
-	// counts the calls.
+	// onStart runs as Start is called, onWait as WaitSocket is; killErr is
+	// what Kill returns; kills counts the calls.
 	onStart func()
+	onWait  func()
 	killErr error
 	kills   int
 }
@@ -373,6 +374,9 @@ func (v *fakeVMM) Start(_ context.Context) error {
 	return v.startErr
 }
 func (v *fakeVMM) WaitSocket(_ context.Context, _ time.Duration) error {
+	if v.onWait != nil {
+		v.onWait()
+	}
 	v.waited = true
 	return v.waitErr
 }
@@ -1206,7 +1210,7 @@ func TestCreate_SnapshotLoadPath(t *testing.T) {
 	}
 
 	// LoadSnapshot MUST have been called with the template's artifact
-	// paths and EnableDiffSnapshots true (the snapshot may be a base
+	// paths and TrackDirtyPages true (the snapshot may be a base
 	// for a future diff snapshot at sandbox-stop time).
 	if f.client.snapshotLoad == nil {
 		t.Fatal("LoadSnapshot was not called on snapshot-load path")
@@ -1219,8 +1223,8 @@ func TestCreate_SnapshotLoadPath(t *testing.T) {
 		f.client.snapshotLoad.MemBackend.BackendType != "File" {
 		t.Errorf("LoadSnapshot.MemBackend wrong: %+v", f.client.snapshotLoad.MemBackend)
 	}
-	if !f.client.snapshotLoad.EnableDiffSnapshots {
-		t.Error("LoadSnapshot.EnableDiffSnapshots = false, want true")
+	if !f.client.snapshotLoad.TrackDirtyPages {
+		t.Error("LoadSnapshot.TrackDirtyPages = false, want true")
 	}
 	if f.client.snapshotLoad.ResumeVM {
 		t.Error("LoadSnapshot.ResumeVM = true; driver must Resume explicitly so PR-B can hook PATCH-then-Resume")

@@ -105,13 +105,13 @@ func (c *Cluster) ApplyRollout(ctx context.Context, caller string, req upgradewi
 	case outcomeRefused:
 		return nil, false, verdictErr(v)
 	case outcomeExisting, outcomeNoop:
-		if !sameFiles(cur.Files, spec.Files) {
+		if !sameRolloutFiles(cur.Files, spec.Files) {
 			return nil, false, rolloutErr(http.StatusConflict, upgradewire.ErrCodeRolloutConflict,
 				fmt.Sprintf("a rollout to %s with other file hashes is %s", cur.TargetVersion, cur.State), "check the release's checksums; roll back or finalize the current rollout first")
 		}
 		return RolloutAPIView(cur, active), false, nil
 	case outcomeRestage:
-		if !sameFiles(cur.Files, spec.Files) {
+		if !sameRolloutFiles(cur.Files, spec.Files) {
 			return nil, false, rolloutErr(http.StatusConflict, upgradewire.ErrCodeRolloutConflict,
 				fmt.Sprintf("the %s rollout to %s used other file hashes", cur.State, cur.TargetVersion), "roll it back first, then apply the new files")
 		}
@@ -328,7 +328,7 @@ func (c *Cluster) validateApply(req upgradewire.ApplyRequest) (*RolloutRecord, e
 		if !c.cfg.UpgradesByOperator() {
 			return nil, bad(fmt.Sprintf("source %q is for a cluster the Kubernetes operator upgrades (SB_UPGRADE_DRIVER=operator)", upgradewire.SourceImages))
 		}
-		if len(req.Files) > 0 {
+		if len(req.Files) > 0 || len(req.FirecrackerFiles) > 0 {
 			return nil, bad(fmt.Sprintf("source %q takes no files", upgradewire.SourceImages))
 		}
 	default:
@@ -341,6 +341,17 @@ func (c *Cluster) validateApply(req upgradewire.ApplyRequest) (*RolloutRecord, e
 		if name != release.FileName && !rolloutAssetRe.MatchString(name) {
 			return nil, bad(fmt.Sprintf("files: %q is not a release file (sandboxd, toolboxd, caddy or release.json, optionally _linux_<arch>)", name))
 		}
+	}
+	if err := upgradewire.CheckFirecrackerFiles(req.FirecrackerFiles); err != nil {
+		return nil, bad(err.Error())
+	}
+	// The record keeps every file in one map, the Firecracker ones too, so
+	// the FSM is what it was: a server on an older release applies the
+	// entry and keeps the names, and as leader its rolloutAssetRe passes
+	// them over (nodeFiles), so it sends them to no node.
+	files := cloneStringMap(req.Files)
+	for name, sum := range req.FirecrackerFiles {
+		files[name] = sum
 	}
 	if _, err := ParseRolloutBatch(req.Batch, 1); err != nil {
 		return nil, bad(err.Error())
@@ -363,7 +374,7 @@ func (c *Cluster) validateApply(req upgradewire.ApplyRequest) (*RolloutRecord, e
 	return &RolloutRecord{
 		TargetVersion: target, Source: req.Source, Hold: req.Hold, Batch: batch, PauseAfter: req.PauseAfter,
 		NodeTimeoutNanos: int64(timeout), AllowDowntime: req.AllowDowntime, AllowUnversioned: req.AllowUnversioned,
-		Files: cloneStringMap(req.Files),
+		Files: files,
 	}, nil
 }
 
@@ -391,6 +402,18 @@ func ParseRolloutBatch(batch string, workers int) (int, error) {
 		return 0, fmt.Errorf("batch %q: give a count of at least 1 or a percentage such as 10%%", batch)
 	}
 	return n, nil
+}
+
+// sameRolloutFiles is whether a repeated apply names the rollout's files.
+// The Firecracker files count only when both name some. A rollout that an
+// older CLI or leader started has none (every rollout into the first
+// release with them starts on an older leader), so the same apply again
+// from a newer CLI ("apply", then "apply --wait") is that rollout, not a
+// conflict. The same goes for an older CLI repeating a newer one's.
+func sameRolloutFiles(cur, spec map[string]string) bool {
+	curRest, curFC := splitFirecracker(cur)
+	specRest, specFC := splitFirecracker(spec)
+	return sameFiles(curRest, specRest) && (len(curFC) == 0 || len(specFC) == 0 || sameFiles(curFC, specFC))
 }
 
 func sameFiles(a, b map[string]string) bool {
@@ -619,6 +642,37 @@ func nodeFiles(files map[string]string, arch string) map[string]string {
 		out[name] = sum
 	}
 	return out
+}
+
+// nodeFirecrackerFiles is the Firecracker files of files built for arch:
+// what a step sends a node in FirecrackerFiles. nil when there are none.
+func nodeFirecrackerFiles(files map[string]string, arch string) map[string]string {
+	var out map[string]string
+	for name, sum := range files {
+		if a, ok := upgradewire.FirecrackerFileArch(name); ok && a == arch {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[name] = sum
+		}
+	}
+	return out
+}
+
+// splitFirecracker parts files into the Firecracker files and the rest: a
+// server's FirecrackerCacheFiles and CacheFiles. Either is nil when empty.
+func splitFirecracker(files map[string]string) (rest, fc map[string]string) {
+	for name, sum := range files {
+		dst := &rest
+		if _, ok := upgradewire.FirecrackerFileArch(name); ok {
+			dst = &fc
+		}
+		if *dst == nil {
+			*dst = map[string]string{}
+		}
+		(*dst)[name] = sum
+	}
+	return rest, fc
 }
 
 // checkNodeFiles reports why a node of arch could not install files: no

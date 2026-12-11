@@ -487,7 +487,7 @@ func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string,
 		// Before register, which records it with the VM.
 		d.setGuestMeasure(sandboxID, measured.measure)
 	}
-	d.register(sandboxID, client, handle, slot.VsockCID, true, d.hostNestedVirt())
+	d.register(sandboxID, client, handle, slot.VsockCID, true, vmFacts{NestedVirt: d.hostNestedVirt()})
 	tapCommitted = true
 	committed = true
 	d.logger.Info("firecracker start: booted again from its kept disk (nitro)", "sandbox_id", sandboxID, "guest_ip", slot.GuestIP, "tap", slot.TapName,

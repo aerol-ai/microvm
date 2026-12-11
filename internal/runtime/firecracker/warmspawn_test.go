@@ -49,7 +49,7 @@ func TestWarmSpawn_HappyPath(t *testing.T) {
 	}
 
 	// LoadSnapshot must have been issued with ResumeVM=false +
-	// EnableDiffSnapshots=true. EnableDiffSnapshots is the CoW gate;
+	// TrackDirtyPages=true. TrackDirtyPages is the CoW gate;
 	// turning it off here would break the diff-snapshot fast-boot
 	// strategy the Phase 3 plan baked in.
 	if f.client.snapshotLoad == nil {
@@ -58,8 +58,8 @@ func TestWarmSpawn_HappyPath(t *testing.T) {
 	if f.client.snapshotLoad.ResumeVM {
 		t.Error("LoadSnapshot.ResumeVM=true; warm-spawn must leave the VMM paused")
 	}
-	if !f.client.snapshotLoad.EnableDiffSnapshots {
-		t.Error("LoadSnapshot.EnableDiffSnapshots=false; warm-spawn must enable diff snapshots")
+	if !f.client.snapshotLoad.TrackDirtyPages {
+		t.Error("LoadSnapshot.TrackDirtyPages=false; warm-spawn must track dirty pages")
 	}
 	if len(f.client.snapshotLoad.NetworkOverrides) != 1 ||
 		f.client.snapshotLoad.NetworkOverrides[0].IfaceID != primaryIfaceID ||

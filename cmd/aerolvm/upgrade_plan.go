@@ -409,6 +409,21 @@ func (p *upgradePlan) judge(ctx context.Context, fetch metaFetcher, set *release
 			p.EgressGateway = "restarts"
 		}
 	}
+	if m.FirecrackerFiles {
+		// The installed sandboxd runs each node's upgrade, so a node on a
+		// release from before these files passes them over this time.
+		note := "firecracker, jailer and the guest kernel go too; a node installs them only if it runs Firecracker on KVM"
+		var older []string
+		for _, cm := range current {
+			if !cm.FirecrackerFiles {
+				older = append(older, cm.Version)
+			}
+		}
+		if len(older) > 0 {
+			note += fmt.Sprintf("; nodes on %s pass them over this time and get them at their next upgrade", strings.Join(older, ", "))
+		}
+		p.Warnings = append(p.Warnings, note)
+	}
 	p.Allowed = len(p.Refusals) == 0
 }
 

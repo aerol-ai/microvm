@@ -104,6 +104,14 @@ type vmmRecord struct {
 	// which its stop snapshot saves. Empty in a record from a release before
 	// it: unknown.
 	NestedVirt firecracker.NestedVirt `json:"nested_virt,omitempty"`
+	// SnapshotFormat is the format the VM's Firecracker writes, and
+	// DiskLayout how its disks were attached (vm_facts.go): its stop
+	// snapshot saves both. A VM adopted after an upgrade is still the old
+	// process, so its record still names the format it writes. Absent in a
+	// record from a release before them: unknown, and the VM's stop then
+	// saves none.
+	SnapshotFormat firecracker.SnapshotFormat `json:"snapshot_format,omitempty"`
+	*DiskLayout
 	// NitroVcpus and NitroMemMiB are a Nitro VM's share of the node's Nitro
 	// budget (nitro_budget.go), taken back on adoption. Zero on KVM, and
 	// zero once the VM ended (NitroEnded): its enclave gave the share back.
@@ -120,6 +128,11 @@ type vmmRecord struct {
 	GuestMeasure *guestMeasure `json:"guest_measure,omitempty"`
 }
 
+// facts is what the recorded VM was made with.
+func (rec vmmRecord) facts() vmFacts {
+	return vmFacts{NestedVirt: rec.NestedVirt, SnapshotFormat: rec.SnapshotFormat, DiskLayout: rec.DiskLayout}
+}
+
 func (d *Driver) vmmRecordDir() string {
 	if d.cfg.RunDir == "" {
 		return ""
@@ -131,8 +144,8 @@ func (d *Driver) vmmRecordDir() string {
 // reads, the RSS sampler, and the record a restarted sandboxd adopts it
 // from. The maps come first, so a sampler tick never sees a pid the rest of
 // the driver does not know.
-func (d *Driver) register(sandboxID string, client VMMClient, handle VMMHandle, guestCID uint32, ownsRunDir bool, nestedVirt firecracker.NestedVirt) {
-	d.registerTimed(context.Background(), nil, sandboxID, client, handle, guestCID, ownsRunDir, nestedVirt)
+func (d *Driver) register(sandboxID string, client VMMClient, handle VMMHandle, guestCID uint32, ownsRunDir bool, facts vmFacts) {
+	d.registerTimed(context.Background(), nil, sandboxID, client, handle, guestCID, ownsRunDir, facts)
 }
 
 // registerTimed is register with each of its parts a stage of ctx's create
@@ -142,13 +155,13 @@ func (d *Driver) register(sandboxID string, client VMMClient, handle VMMHandle, 
 // which (M2 (a), run m2a-pod-1202c). No recorder on ctx: no time is read.
 // placed is the claim's early move (startPlaceVMM), joined already: when it
 // put the VM in its group, register leaves the cgroup alone.
-func (d *Driver) registerTimed(ctx context.Context, placed *vmmPlacement, sandboxID string, client VMMClient, handle VMMHandle, guestCID uint32, ownsRunDir bool, nestedVirt firecracker.NestedVirt) {
+func (d *Driver) registerTimed(ctx context.Context, placed *vmmPlacement, sandboxID string, client VMMClient, handle VMMHandle, guestCID uint32, ownsRunDir bool, facts vmFacts) {
 	clock := createtiming.StartClock(ctx)
 	d.mu.Lock()
 	d.clients[sandboxID] = client
 	d.vmms[sandboxID] = handle
 	d.guestCID[sandboxID] = guestCID
-	d.nestedVirt[sandboxID] = nestedVirt
+	d.facts[sandboxID] = facts
 	d.mu.Unlock()
 	d.rssRegister(sandboxID, handle.Pid())
 	clock.Mark("fc_register_rss")
@@ -156,7 +169,7 @@ func (d *Driver) registerTimed(ctx context.Context, placed *vmmPlacement, sandbo
 		d.placeVMM(sandboxID, handle.Pid())
 	}
 	clock.Mark("fc_register_cgroup")
-	if err := d.writeVMMRecord(sandboxID, handle, guestCID, ownsRunDir, nestedVirt); err != nil {
+	if err := d.writeVMMRecord(sandboxID, handle, guestCID, ownsRunDir, facts); err != nil {
 		d.logger.Warn("firecracker: running VM not recorded; a sandboxd restart will stop it",
 			"sandbox_id", sandboxID, "error", err)
 	}
@@ -347,7 +360,7 @@ func (d *Driver) unregister(sandboxID string) (VMMHandle, bool) {
 	delete(d.clients, sandboxID)
 	delete(d.vmms, sandboxID)
 	delete(d.guestCID, sandboxID)
-	delete(d.nestedVirt, sandboxID)
+	delete(d.facts, sandboxID)
 	delete(d.frozenAdopted, sandboxID)
 	delete(d.nitroEnded, sandboxID)
 	delete(d.guestMeasures, sandboxID)
@@ -357,7 +370,7 @@ func (d *Driver) unregister(sandboxID string) (VMMHandle, bool) {
 	return handle, ok
 }
 
-func (d *Driver) writeVMMRecord(sandboxID string, handle VMMHandle, guestCID uint32, ownsRunDir bool, nestedVirt firecracker.NestedVirt) error {
+func (d *Driver) writeVMMRecord(sandboxID string, handle VMMHandle, guestCID uint32, ownsRunDir bool, facts vmFacts) error {
 	dir := d.vmmRecordDir()
 	pid := handle.Pid()
 	if dir == "" || pid <= 0 {
@@ -378,7 +391,8 @@ func (d *Driver) writeVMMRecord(sandboxID string, handle VMMHandle, guestCID uin
 	rec := vmmRecord{
 		SandboxID: sandboxID, PID: pid, StartTicks: ticks, BootID: boot,
 		APISocket: handle.APISocket(), RunDir: handle.RunDir(), VsockCID: guestCID,
-		OwnsRunDir: ownsRunDir, NestedVirt: nestedVirt,
+		OwnsRunDir: ownsRunDir, NestedVirt: facts.NestedVirt,
+		SnapshotFormat: facts.SnapshotFormat, DiskLayout: facts.DiskLayout,
 		NitroVcpus: hold.vcpus, NitroMemMiB: hold.memMiB,
 	}
 	if m, ok := d.guestMeasureOf(sandboxID); ok {
@@ -661,7 +675,7 @@ func (d *Driver) adoptVM(ctx context.Context, rec vmmRecord, keep VMMKeeper) boo
 	d.clients[rec.SandboxID] = client
 	d.vmms[rec.SandboxID] = handle
 	d.guestCID[rec.SandboxID] = rec.VsockCID
-	d.nestedVirt[rec.SandboxID] = rec.NestedVirt
+	d.facts[rec.SandboxID] = rec.facts()
 	if frozen {
 		d.frozenAdopted[rec.SandboxID] = frozenAdoption{client: client, runDir: rec.RunDir, cid: rec.VsockCID}
 	}

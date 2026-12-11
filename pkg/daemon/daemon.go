@@ -622,6 +622,12 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// the same "no data, allow" cold-start behaviour the watermark
 		// check already protects against.
 		fcDriver.SetRSSSampler(rssSampler)
+		// The binary's version and the snapshot format it writes, asked
+		// once, before the warm pool spawns or the API serves: every VM
+		// then records the format its stop snapshot will be in, and the
+		// create path only reads the answer (plans/firecracker-v1.18-kvm.md
+		// §4.1). A failure is logged, not fatal: creates go on as before.
+		probeFirecrackerAtBoot(fcDriver, ctx)
 		// The VMs a previous sandboxd left running (a restart or upgrade
 		// does not stop them). Before the warm pool fills and before the
 		// first reconcile, which reaps a started sandbox whose VM the
@@ -1540,6 +1546,11 @@ func replayClusterOwnership(ctx context.Context, svc *service.Service, logger *s
 // clusterOwnershipReplayTick is the retry interval for ownership replay.
 // Tests shrink it so the goroutine body is exercised without a 10s wait.
 var clusterOwnershipReplayTick = 10 * time.Second
+
+// probeFirecrackerAtBoot asks the Firecracker binary for its version and
+// snapshot format, once, on a Firecracker node. A variable so a test can
+// see that Run calls it there and nowhere else.
+var probeFirecrackerAtBoot = (*fcruntime.Driver).ProbeFirecracker
 
 func startClusterOwnershipReplayRetry(ctx context.Context, svc *service.Service, logger *slog.Logger) {
 	logger.Warn("cluster: scheduling ownership replay retry")

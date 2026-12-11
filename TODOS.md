@@ -1882,6 +1882,30 @@ the skip.
   `internal/runtime/firecracker/vm_hold.go`.
 - **Effort:** human S (1) / M (2); CC S / S. **Priority:** P2 (2), P3 (1).
 
+## The snapshot describe has no memory limit of its own (Firecracker)
+
+- **What:** Start runs `firecracker --describe-snapshot` once on a stop
+  snapshot whose manifest has no format (one written before the format
+  was recorded). The describe runs outside the jail and outside any group
+  with a memory limit, so only the host bounds its memory. It is bounded
+  in time (10 s) and in output (4 KiB per stream), and it reads only
+  bytes whose SHA-256 is the one the stop recorded.
+- **Why:** a limit of its own would keep one describe from taking memory
+  the VMs need. No cheap way was found for the snapshot-format PR: Go's
+  `os/exec` cannot set a child's rlimits, the jailer's arguments set no
+  cgroup limit, and the VMs' own cgroups (`moveToVMMCgroup`) are for
+  freezing and set no memory limit either. Each way needs new plumbing.
+- **Fix ideas:** start the describe straight into a cgroup of its own
+  with `memory.max` and `pids.max` set (`SysProcAttr.UseCgroupFD`, so it
+  is never outside the group), next to the VMs' groups, and remove the
+  group after. Check first that the parent can turn the memory controller
+  on (`cgroup.subtree_control`) without touching a running VM's group.
+  Or exec it through a small helper that sets `RLIMIT_AS` first.
+- **Where to start:** `describeSnapshotFormat` in
+  `internal/runtime/firecracker/snapshot_format.go`; `vmmCgroupDir` and
+  `moveToVMMCgroup` in `internal/runtime/firecracker/vmm_process_linux.go`.
+- **Effort:** human S / CC S. **Priority:** P3.
+
 ---
 
 ## Done

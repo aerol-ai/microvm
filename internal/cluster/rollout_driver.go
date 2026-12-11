@@ -372,10 +372,11 @@ func (d *rolloutDriver) skip(ctx context.Context, r *RolloutRecord, n *RolloutNo
 func (d *rolloutDriver) stage(ctx context.Context, r *RolloutRecord, n *RolloutNodeRecord, m Member) {
 	req := UpgradeStepRequest{
 		RolloutID: r.ID, Step: UpgradeStepStage, Direction: upgradewire.DirectionUpgrade, Version: r.TargetVersion,
-		Files: nodeFiles(r.Files, n.Arch), Source: r.Source, Term: d.host.term(), AllowUnversioned: r.AllowUnversioned,
+		Files: nodeFiles(r.Files, n.Arch), FirecrackerFiles: nodeFirecrackerFiles(r.Files, n.Arch),
+		Source: r.Source, Term: d.host.term(), AllowUnversioned: r.AllowUnversioned,
 	}
 	if n.Tier == rolloutTierServer {
-		req.CacheFiles = cloneStringMap(r.Files)
+		req.CacheFiles, req.FirecrackerCacheFiles = splitFirecracker(r.Files)
 	}
 	rollout, node := r.ID, *n
 	d.run(n.NodeID, func() {
@@ -398,7 +399,7 @@ func (d *rolloutDriver) afterStage(ctx context.Context, rolloutID string, n Roll
 		d.update(ctx, RolloutNodeUpdate{RolloutID: rolloutID, NodeID: n.NodeID, State: upgradewire.NodeDone, ExpectState: upgradewire.NodePending, Version: resp.Version, Arch: resp.Arch, ClearError: true})
 	case err == nil:
 		d.update(ctx, RolloutNodeUpdate{RolloutID: rolloutID, NodeID: n.NodeID, State: upgradewire.NodeStaged, ExpectState: upgradewire.NodePending,
-			Version: resp.Version, Arch: resp.Arch, PrevFiles: prevFiles(resp.Installed, resp.Arch, req.Files), ClearError: true})
+			Version: resp.Version, Arch: resp.Arch, PrevFiles: prevFiles(resp.Installed, resp.Arch, stepFiles(req)), ClearError: true})
 		d.logf("cluster: rollout node staged", "rollout_id", rolloutID, "node_id", n.NodeID, "fetched", len(resp.Fetched), "bytes", resp.Bytes)
 	case stepCode(err) == upgradewire.ErrCodeOperatorDriven && d.host.operatorStepsAllowed():
 		// Staged as far as the walk goes: the operator pulls the image and
@@ -774,11 +775,14 @@ func (d *rolloutDriver) applyCall(ctx context.Context, r *RolloutRecord, n Rollo
 	}
 	req := UpgradeStepRequest{
 		RolloutID: r.ID, Step: UpgradeStepApply, Direction: r.Direction, Version: targetOf(r),
-		Files: nodeFiles(filesOf(r), n.Arch), Source: r.Source, Op: op, Term: d.host.term(),
+		Files: nodeFiles(filesOf(r), n.Arch), FirecrackerFiles: nodeFirecrackerFiles(filesOf(r), n.Arch),
+		Source: r.Source, Op: op, Term: d.host.term(),
 		AllowUnversioned: r.AllowUnversioned, HealthTimeout: health.String(),
 	}
 	if len(req.Files) == 0 {
-		req.Files = nil
+		// No binaries (a rollback with no previous files): the node puts
+		// back its own *.prev files, the Firecracker ones among them.
+		req.Files, req.FirecrackerFiles = nil, nil
 	}
 	rolloutID := r.ID
 	return func() {
@@ -1103,6 +1107,10 @@ func failedSummary(r *RolloutRecord, what string) string {
 // count: a rollback puts back what the upgrade changed, and a binary the
 // upgrade never touched (Caddy, when the release leaves it out) would only
 // make a rollback hunt for a copy it does not need.
+//
+// The Firecracker files count only as nodeupgrade.FirecrackerPrevFiles
+// takes them: whole pairs of this build's own pins, so one node's own
+// build never becomes the file a rollback puts on every node.
 func prevFiles(installed map[string]string, arch string, target map[string]string) map[string]string {
 	if len(installed) == 0 || arch == "" {
 		return nil
@@ -1113,7 +1121,10 @@ func prevFiles(installed map[string]string, arch string, target map[string]strin
 			replaced[m[1]] = true
 		}
 	}
-	out := map[string]string{}
+	out := nodeupgrade.FirecrackerPrevFiles(installed, arch, target)
+	if out == nil {
+		out = map[string]string{}
+	}
 	for role, sum := range installed {
 		if replaced[role] {
 			out[role+"_linux_"+arch] = sum
@@ -1121,6 +1132,18 @@ func prevFiles(installed map[string]string, arch string, target map[string]strin
 	}
 	if len(out) == 0 {
 		return nil
+	}
+	return out
+}
+
+// stepFiles is every file a step names for the node to install.
+func stepFiles(req UpgradeStepRequest) map[string]string {
+	out := cloneStringMap(req.Files)
+	for k, v := range req.FirecrackerFiles {
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[k] = v
 	}
 	return out
 }

@@ -37,11 +37,20 @@ the files are swapped with the old ones kept as *.prev, and sandboxd is
 started and waited on until it reports <version>. If it does not come up, the
 old files are put back. Run as root.
 
+On a node with Firecracker on KVM it also replaces firecracker, jailer and
+the guest kernel with its config, when the release ships them and the files
+installed are AerolVM's (or missing). A file of any other SHA-256 is the
+node's own build: it is kept, with the other file of its pair, and named.
+
   --sha256 <file>=<hash>   a file to install, by its release asset name
                            (sandboxd_linux_amd64, toolboxd_linux_amd64,
-                           caddy_linux_amd64, release.json) and its line in
-                           the release's checksums.txt; sandboxd and toolboxd
-                           are required
+                           caddy_linux_amd64, release.json,
+                           firecracker_linux_amd64, jailer_linux_amd64,
+                           firecracker-kernel_linux_amd64 and its .config)
+                           and its line in the release's checksums.txt;
+                           sandboxd and toolboxd are required, firecracker
+                           and jailer go together, and so do the kernel and
+                           its .config
   --from <dir>             take the files from <dir> instead of downloading
                            them from SB_RELEASE_URL/<version>/
   --rollback               allow an older version; with no --sha256, put back
@@ -204,6 +213,9 @@ func runUpgradeCLI(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "%s is already installed (op %s)\n", st.Version, st.Op)
 		default:
 			fmt.Fprintf(stdout, "upgraded to %s (op %s); the previous files are kept as *.prev\n", st.Version, st.Op)
+		}
+		for _, path := range st.KeptFiles() {
+			fmt.Fprintf(stdout, "left %s as it is: this node's own file, or its pair's\n", path)
 		}
 	}
 	return 0
