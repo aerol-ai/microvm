@@ -137,10 +137,11 @@ func WriteStoreOpenedMarker(dbPath, version string) error {
 }
 
 // ResolvePaths reads the node's env files as systemd hands them to
-// sandboxd (readNodeEnv: envFile, then cluster.env beside it) and returns
-// where everything lives, so the upgrader finds the files sandboxd runs.
-// The Terraform bootstrap and Ansible write the Firecracker switch and
-// paths to cluster.env only. A value in getenv wins over both files: the
+// sandboxd (NodeEnvFiles: envFile, then cluster.env and local.env beside
+// it) and returns where everything lives, so the upgrader finds the files
+// sandboxd runs. The Terraform bootstrap and Ansible write the Firecracker
+// switch and paths to cluster.env only, and Firecracker set up by hand
+// keeps them in local.env. A value in getenv wins over every file: the
 // operator's shell, or sandboxd's own environment when it calls this. A
 // rollout's `sandboxd upgrade node` runs with a clean one (Launch). An
 // env file that does not exist is not an error: the defaults are
@@ -210,12 +211,26 @@ func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (
 }
 
 // NodeEnvFiles are the env files systemd hands sandboxd, in the order it
-// loads them: envFile (sandboxd.env), then cluster.env beside it, which
-// the cluster drop-in adds (cluster-join.sh writes it; the Terraform
-// bootstrap and Ansible add their settings to it). A key in both takes
-// the later file's value.
+// loads them, so a key in more than one takes the last file's value:
+//
+//   - envFile (sandboxd.env), from sandboxd.service's own EnvironmentFile=
+//     line (install.sh writes the unit);
+//   - cluster.env beside it, from the drop-in
+//     /etc/systemd/system/sandboxd.service.d/cluster.conf, which
+//     cluster-join.sh and sandboxd init/join write. The Terraform bootstrap
+//     and Ansible put their settings, the Firecracker switch and paths
+//     among them, in cluster.env only;
+//   - local.env beside it, from the drop-in sandboxd.service.d/local.conf.
+//     The docs tell operators to keep there the settings install.sh must
+//     not rewrite (installer-options.mdx, "Keep your own settings"), and to
+//     put Firecracker set up by hand there too.
+//
+// Why this order: systemd applies a unit's own lines first, then its
+// drop-ins sorted by file name, and "cluster.conf" sorts before
+// "local.conf". A setting in any other drop-in or file is not read here,
+// so the docs ask for Firecracker settings in one of these three.
 func NodeEnvFiles(envFile string) []string {
-	return []string{envFile, clusterEnvFile(envFile)}
+	return []string{envFile, clusterEnvFile(envFile), filepath.Join(filepath.Dir(envFile), "local.env")}
 }
 
 // clusterEnvFile is the cluster drop-in's env file beside envFile.
