@@ -450,11 +450,13 @@ making operators smuggle everything through `extra_user_data`.
 3. Choose one of three bootstrap modes:
 
 - **`install.sh`'s pins (default)**: leave `firecracker.binary_url`, `jailer_url`, and `kernel_url` empty and keep `auto_install_artifacts = true` (default). The bootstrap passes `--with-firecracker` and the node's `binary_path`, `jailer_path` and `kernel_path` to `install.sh`, which installs the Firecracker release, jailer, guest kernel and kernel config it pins for the node's CPU type (x86_64 or aarch64), each checked against a pinned SHA-256, with its own download mirror as a fallback. Terraform names no Firecracker version, so a new pin in `install.sh` changes no node's start script and replaces no node; move running nodes to new pins with `aerolvm upgrade`. `firecracker.version`, `kernel_ci_version` and `kernel_version` are refused at plan time: they are no longer read.
-- **Custom artifact URLs**: set `firecracker.binary_url`, `firecracker.jailer_url`, and `firecracker.kernel_url` (and optional `kernel_config_url`), each with its SHA-256 in `binary_sha256`, `jailer_sha256`, `kernel_sha256` and `kernel_config_sha256` (64 lowercase hex digits). `kernel_config_sha256` is needed with `kernel_url` alone too, since the bootstrap then downloads `<kernel_url>.config`. The bootstrap downloads each file and stops if it does not match its SHA-256. A URL without its SHA-256 (or a SHA-256 without its URL) fails `terraform plan`. A URL you set replaces that one file; with `binary_url` or `kernel_url` empty, `install.sh` first installs its pinned files, and yours go over them.
+- **Custom artifact URLs**: set `firecracker.binary_url`, `firecracker.jailer_url`, and `firecracker.kernel_url` (and optional `kernel_config_url`), each with its SHA-256 in `binary_sha256`, `jailer_sha256`, `kernel_sha256` and `kernel_config_sha256` (64 lowercase hex digits). `kernel_config_sha256` is needed with `kernel_url` alone too, since the bootstrap then downloads `<kernel_url>.config`. The bootstrap downloads each file and stops if it does not match its SHA-256. A URL without its SHA-256 (or a SHA-256 without its URL) fails `terraform plan`. A URL you set replaces that one file; with `binary_url` or `kernel_url` empty, `install.sh` first installs its pinned files, and yours go over them. `binary_url` and `jailer_url` each name one program, not a release tarball, so in that case set both or neither: one alone would run your firecracker with `install.sh`'s jailer (or the other way round), two releases, and `terraform plan` fails. To keep an AMI's jailer with your own firecracker, set `kernel_url` too, so `install.sh` installs nothing.
 - **Pre-baked AMI**: set `auto_install_artifacts = false`, leave URLs empty, and ship binaries/kernel at `firecracker.binary_path`, `firecracker.jailer_path`, `firecracker.kernel_path`, and `firecracker.kernel_path + ".config"`.
 
-`install.sh --with-firecracker` needs a domain: it does not run with
-`--local`, which the bootstrap passes when `ingress.domain_name` is empty.
+Firecracker nodes need a domain. `install.sh --with-firecracker` does not
+run with `--local`, which the bootstrap passes when `ingress.domain_name` is
+empty, so `terraform plan` fails for a cluster with a Firecracker node and no
+domain.
 
 Example:
 

@@ -296,8 +296,10 @@ INSTALL_ARGS+=(--with-firecracker)
 # falls back to its download mirror. This script names no Firecracker
 # version, so a new pin in install.sh changes no node's user data and
 # replaces no node. Section 2d puts an operator's own file over a pinned one
-# where a URL is set. In split the block above passes --with-firecracker
-# too; install.sh takes it twice.
+# where a URL is set. binary_url and jailer_url are both set or both empty
+# here (the firecracker variable refuses one alone), so firecracker and the
+# jailer always come from one release. In split the block above passes
+# --with-firecracker too; install.sh takes it twice.
 INSTALL_ARGS+=(
   --with-firecracker
   --firecracker-binary-path '${firecracker_binary_path}'

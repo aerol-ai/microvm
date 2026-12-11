@@ -78,7 +78,10 @@ default_volume_type       = "gp3"
 # Firecracker host onboarding. URLs are optional. Left empty, each node's
 # install.sh installs the firecracker/jailer/kernel it pins for the node's
 # CPU type. Set them, each with its SHA-256, to use your own files instead
-# (the bootstrap checks each download against it).
+# (the bootstrap checks each download against it). Set binary_url and
+# jailer_url together: each is one program, and one alone would pair it
+# with install.sh's other program, from another release. Firecracker nodes
+# need a domain (ingress.domain_name in config/cluster.yml).
 # firecracker = {
 #   binary_url               = "https://example.com/firecracker"
 #   binary_sha256            = "<64 hex digits>"

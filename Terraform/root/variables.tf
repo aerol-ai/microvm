@@ -481,7 +481,11 @@ variable "firecracker" {
     or kernel_url empty, the node's install.sh installs the firecracker,
     jailer, guest kernel and kernel config it pins for the node's CPU type,
     each checked against a pinned SHA-256, at the *_path values; a URL that
-    is set then puts that one file in its place. Terraform carries no
+    is set then puts that one file in its place. binary_url and jailer_url
+    each name one program, so they must be set together then: one alone
+    would pair it with install.sh's other program, from another release.
+    Firecracker nodes need a domain: install.sh --local (no domain) does not
+    set up Firecracker, so the plan fails without one. Terraform carries no
     Firecracker version of its own, so a new install.sh pin replaces no node
     (plans/firecracker-v1.18-kvm.md D11). version, kernel_ci_version and
     kernel_version are refused: they are no longer read. Each *_url needs
@@ -603,6 +607,22 @@ variable "firecracker" {
       ] : pair[0] == "" ? pair[1] == "" : can(regex("^[0-9a-f]{64}$", pair[1]))
     ])
     error_message = "Each firecracker URL needs its SHA-256 as 64 lowercase hex digits: binary_url with binary_sha256, jailer_url with jailer_sha256, kernel_url with kernel_sha256, and kernel_config_url with kernel_config_sha256 (also when only kernel_url is set: its .config is downloaded too). The bootstrap checks each download against it. A SHA-256 with no URL to check is refused."
+  }
+
+  # binary_url and jailer_url each name one program, not a release tarball.
+  # When install.sh puts Firecracker's files in (the bootstrap's guard:
+  # auto_install_artifacts, and binary_url or kernel_url empty), it installs
+  # its pinned firecracker and jailer as a pair, and a URL then replaces one
+  # of them. One URL alone would leave a firecracker and a jailer from
+  # different releases. Before this check the bootstrap never installed a
+  # jailer with binary_url set: it came from jailer_url or the AMI, which
+  # install.sh would now overwrite.
+  validation {
+    condition = (
+      !(var.firecracker.auto_install_artifacts && (var.firecracker.binary_url == "" || var.firecracker.kernel_url == ""))
+      || (var.firecracker.binary_url == "") == (var.firecracker.jailer_url == "")
+    )
+    error_message = "firecracker.binary_url and jailer_url must be set together here. With auto_install_artifacts true and binary_url or kernel_url empty, the node's install.sh installs its pinned firecracker and jailer as a pair, and one URL alone replaces only one of them: the node would run a firecracker and a jailer from different releases. Set both (each with its SHA-256) or neither. To keep your AMI's jailer with your own firecracker, set kernel_url too (install.sh then installs nothing), or set auto_install_artifacts = false."
   }
 }
 

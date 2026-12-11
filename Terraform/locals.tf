@@ -374,6 +374,15 @@ resource "terraform_data" "validate_cluster_ops" {
       error_message = "privilege_mode: split in config/cluster.yml cannot run with these settings:\n- ${join("\n- ", local.split_problems)}"
     }
 
+    # With no domain the bootstrap runs install.sh --local, and install.sh
+    # refuses --with-firecracker with --local: it sets up a server node. A
+    # Firecracker node would fail at first boot, so fail the plan instead.
+    # Prod and cluster always set a domain.
+    precondition {
+      condition     = !local.any_firecracker || local.has_domain
+      error_message = "Firecracker nodes need a domain (ingress.domain_name in config/cluster.yml): with no domain the bootstrap runs install.sh --local, which does not set up Firecracker. Set a domain, or turn Firecracker off (nodes[*].with_firecracker, default_with_firecracker)."
+    }
+
     precondition {
       condition = (
         local.containerd_cfg.buildkit_rootless != "true"
