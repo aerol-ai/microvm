@@ -97,6 +97,8 @@ sudo systemctl restart sandboxd
 
 When a setting is in both files, the one in `local.env` wins. Do this before you run the installer again, so the restart it does already has your settings.
 
+Keep the drop-in's name, `local.conf`. systemd loads drop-ins in name order, and the server's own upgrade reads `local.env` last, as systemd does with that name. On a server in [privilege mode split](/enterprise/privilege-mode/), `local.env` reaches `sandboxd` only. The root helper, which starts Firecracker VMs there, does not load it.
+
 ## Add more kinds of sandbox
 
 A plain container is the default. You can add stronger walls between the sandbox and the server.
@@ -270,7 +272,7 @@ sudo grep -x CONFIG_VMGENID=y /var/lib/sandboxd/firecracker/vmlinux.config
 
 The last command must print `CONFIG_VMGENID=y`. If it prints nothing, the installer refuses the kernel.
 
-To set Firecracker up by hand instead, first load your own settings file (see [Keep your own settings](#keep-your-own-settings)). Then run these from a folder that holds `firecracker`, `jailer`, `vmlinux` and `vmlinux.config`. Every step but `id` changes the system, so it needs `sudo`:
+To set Firecracker up by hand instead, first load your own settings file (see [Keep your own settings](#keep-your-own-settings)). This works in privilege mode `single` only. In `split`, the root helper starts the VMs and does not read `local.env`, so use `--with-firecracker` there. Then run these from a folder that holds `firecracker`, `jailer`, `vmlinux` and `vmlinux.config`. Every step but `id` changes the system, so it needs `sudo`:
 
 ```bash
 sudo install -m 0755 firecracker jailer /usr/local/bin/
