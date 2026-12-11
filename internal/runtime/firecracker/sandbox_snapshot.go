@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/network/tap/taphost"
@@ -40,6 +41,21 @@ type sandboxSnapshotManifest struct {
 	// in manifests written before this field existed, all by releases whose
 	// agent cannot freeze.
 	GuestFlush guestFlush `json:"guest_flush,omitempty"`
+	// GuestSync records, for a guest that could not freeze (GuestFlush
+	// root_overlay or unsupported), whether its writes were synced to its
+	// disks before the pause (guest_sync.go). A start that cannot restore
+	// the memory boots fresh from those disks. Empty when the guest froze
+	// or its freeze failed, and in manifests written before this field.
+	GuestSync guestSync `json:"guest_sync,omitempty"`
+	// GuestSyncReason says why GuestSync is skipped (guestSyncReason).
+	// Empty otherwise.
+	GuestSyncReason guestSyncReason `json:"guest_sync_reason,omitempty"`
+	// ThawOwed: the stop gave up on a freeze and could not take it back
+	// (thawWithinBudget), so the saved memory may hold a freeze. Start
+	// sends one thaw_fs within its own time (thawOwedAtStart). Empty
+	// otherwise; an older release ignores it and leaves the thaw to the
+	// agent's post_resume.
+	ThawOwed bool `json:"thaw_owed,omitempty"`
 	// NestedVirt is the setting the saved VM booted under (nested_virt.go);
 	// Start restores that CPU. Empty in manifests written before it:
 	// unknown, which counts as on.
@@ -113,6 +129,14 @@ const (
 	// disk a snapshot exports.
 	guestFlushRootOverlay guestFlush = "root_overlay"
 )
+
+// guestStopRecord is what a KVM stop's manifest records of the guest: its
+// freeze, its sync (guest_sync.go) and a thaw it still owes.
+type guestStopRecord struct {
+	flush    guestFlush
+	sync     guestSyncRecord
+	thawOwed bool
+}
 
 func (d *Driver) sandboxSnapshotDir(sandboxID string) string {
 	base := strings.TrimSpace(d.cfg.TemplatesDir)
@@ -216,18 +240,45 @@ func (d *Driver) stopToSandboxSnapshot(ctx context.Context, sandboxID string) er
 	}
 
 	vsockPath := filepath.Join(handle.RunDir(), hostVsockUDSName)
+	// Every wait on the guest from here to the pause takes its time from
+	// guestWaitBudget, when it starts (the table there), so the pause and
+	// the snapshot always keep time.
+	//
 	// Sessions flush their recordings first: those are writes to the disk,
 	// which the freeze then holds still.
-	if err := d.sendVsockOp(ctx, vsockPath, guestCID, "pre_snapshot", nil); err != nil {
-		d.logger.Warn("firecracker stop: pre_snapshot send failed (continuing)",
-			"sandbox_id", sandboxID, "error", err)
+	if wait, ok := guestWaitBudget(ctx, defaultVsockOpTimeout); ok {
+		if err := d.sendVsockOpWithin(ctx, wait, vsockPath, guestCID, "pre_snapshot", nil); err != nil {
+			d.logger.Warn("firecracker stop: pre_snapshot send failed (continuing)",
+				"sandbox_id", sandboxID, "error", err)
+		}
+	} else {
+		d.logger.Warn("firecracker stop: too little time left for pre_snapshot; session recordings may not be on the disk",
+			"sandbox_id", sandboxID, "budget", wait)
 	}
-	flush := d.freezeForStop(ctx, sandboxID, vsockPath, guestCID)
+	// With less than the floor left, no freeze is sent and the disk is
+	// saved unflushed: the stop still ends, and a later stop freezes it.
+	flush, agentSynced, thawOwed := guestFlushFailed, false, false
+	if wait, ok := guestWaitBudget(ctx, guestSyncTimeout); ok {
+		flush, agentSynced, thawOwed = d.freezeForStop(ctx, sandboxID, vsockPath, guestCID, wait,
+			func() bool { return d.thawWithinBudget(ctx, sandboxID, vsockPath, guestCID) })
+	} else {
+		d.logger.Warn("firecracker stop: too little time left to freeze the guest; its disk is saved unflushed",
+			"sandbox_id", sandboxID, "budget", wait)
+	}
 	frozen := flush == guestFlushDone
+	// A freeze the stop cut and could not take back may still land. If the
+	// stop fails, it is lifted with one that did (the sandbox runs on and
+	// must be able to write); if the stop succeeds, Start lifts it
+	// (thaw_owed in the manifest).
+	mayBeFrozen := frozen || thawOwed
+	// A guest that could not freeze syncs before the pause, so a start
+	// that boots it fresh from the kept disks finds its writes
+	// (guest_sync.go). Nothing for one that froze.
+	synced := d.syncUnfrozenGuest(ctx, sandboxID, slot.GuestIP, flush, agentSynced)
 
 	vmmStopped := false
 	if err := client.PatchVM(ctx, firecracker.VM{State: firecracker.VMStatePaused}); err != nil {
-		if frozen {
+		if mayBeFrozen {
 			d.thawGuest(sandboxID, vsockPath, guestCID)
 		}
 		return fmt.Errorf("firecracker runtime: stop %s: patch VM Paused: %w", sandboxID, err)
@@ -242,7 +293,7 @@ func (d *Driver) stopToSandboxSnapshot(ctx context.Context, sandboxID string) er
 				"sandbox_id", sandboxID, "error", err)
 			return
 		}
-		if frozen {
+		if mayBeFrozen {
 			d.thawGuest(sandboxID, vsockPath, guestCID)
 		}
 	}()
@@ -259,7 +310,8 @@ func (d *Driver) stopToSandboxSnapshot(ctx context.Context, sandboxID string) er
 	if held, known := d.allowed.Held(slot.GuestIP); known {
 		allowed = &held
 	}
-	if err := d.writeSandboxSnapshot(ctx, sandboxID, handle, client, guestCID, flush, hostMAC, allowed); err != nil {
+	guest := guestStopRecord{flush: flush, sync: synced, thawOwed: thawOwed}
+	if err := d.writeSandboxSnapshot(ctx, sandboxID, handle, client, guestCID, guest, hostMAC, allowed); err != nil {
 		return err
 	}
 	if err := handle.Shutdown(ctx, 3*time.Second); err != nil {
@@ -300,29 +352,101 @@ const guestSyncTimeout = time.Minute
 // Stop goes ahead either way: Start restores the memory, which holds any
 // write not on the disk. The saved memory holds the freeze too, so Start
 // lifts it (the agent on post_resume, and Start with thaw_fs).
-func (d *Driver) freezeForStop(ctx context.Context, sandboxID, vsockPath string, guestCID uint32) guestFlush {
-	err := d.sendVsockOpAckWithin(ctx, guestSyncTimeout, vsockPath, guestCID, "freeze_fs",
+//
+// agentSynced is true when the agent refused an overlay-root freeze and
+// said it synced first (rootOverlaySynced), so Stop need not sync it
+// (guest_sync.go). wait bounds the answer: guestWaitBudget for a KVM stop,
+// guestSyncTimeout for a Nitro one, which cannot end without the freeze.
+//
+// A freeze that failed, or whose answer did not come in time, may still
+// land: thaw takes it back and reports whether it may still be held
+// (thawOwed). A KVM stop thaws within its budget (thawWithinBudget); a
+// Nitro stop, which is refused anyway, with thawGuest.
+func (d *Driver) freezeForStop(ctx context.Context, sandboxID, vsockPath string, guestCID uint32, wait time.Duration, thaw func() (owed bool)) (flush guestFlush, agentSynced, thawOwed bool) {
+	err := d.sendVsockOpAckWithin(ctx, wait, vsockPath, guestCID, "freeze_fs",
 		map[string]int64{"thaw_after_ms": guestFreezeLimit.Milliseconds()})
 	switch {
 	case err == nil:
-		return guestFlushDone
+		return guestFlushDone, false, false
 	case isUnknownOp(err):
 		d.logger.Warn("firecracker stop: the guest agent predates freeze_fs; this sandbox cannot be snapshotted",
 			"sandbox_id", sandboxID)
-		return guestFlushUnsupported
+		return guestFlushUnsupported, false, false
 	case isRootOverlayRefusal(err):
 		// Nothing was frozen, so nothing to thaw. Start restores the
 		// memory and the overlay disk, which hold every change.
 		d.logger.Info("firecracker stop: the sandbox's root is a template overlay; its changes are saved with its overlay disk",
 			"sandbox_id", sandboxID)
-		return guestFlushRootOverlay
+		return guestFlushRootOverlay, isRootOverlaySynced(err), false
 	default:
 		// Only the ack may have been lost: thaw, so the sandbox the stop
 		// may yet hand back running is not left unable to write.
-		d.thawGuest(sandboxID, vsockPath, guestCID)
+		owed := thaw()
 		d.logger.Warn("firecracker stop: guest filesystem not frozen; a snapshot of this stopped sandbox will be refused until a Stop freezes it",
+			"sandbox_id", sandboxID, "thaw_owed", owed, "error", err)
+		return guestFlushFailed, false, owed
+	}
+}
+
+// thawWithinBudget takes back a freeze a KVM stop gave up on: one try,
+// within guestWaitBudget, and none under the floor. A thaw with time of its
+// own would wait for the very flush the stop cut the freeze to escape: the
+// agent holds its freeze lock while it flushes and freezes, and its thaw
+// takes the same lock (cmd/toolboxd OnFreezeFS, OnThawFS).
+//
+// owed is true when a freeze may still be held: the agent refused the
+// thaw or did not answer in time, or there was no time to ask. A thaw
+// that reached the agent still runs there once the flush ends; owed covers
+// one that did not, or failed. The stop goes on to the pause either way.
+// If it fails, its deferred thaw lifts the freeze; if it succeeds, the
+// manifest says thaw_owed and Start lifts it (post_resume in the agent,
+// then thawOwedAtStart).
+func (d *Driver) thawWithinBudget(ctx context.Context, sandboxID, vsockPath string, guestCID uint32) (owed bool) {
+	wait, ok := guestWaitBudget(ctx, guestThawTimeout)
+	if !ok {
+		d.logger.Warn("firecracker stop: too little time left to thaw the guest after its freeze was cut; it is thawed at the next start",
+			"sandbox_id", sandboxID, "budget", wait)
+		return true
+	}
+	err := d.sendVsockOpAckWithin(ctx, wait, vsockPath, guestCID, "thaw_fs", nil)
+	if err == nil || isUnknownOp(err) {
+		return false
+	}
+	d.logger.Warn("firecracker stop: the thaw after a cut freeze did not finish; it is thawed at the next start",
+		"sandbox_id", sandboxID, "budget", wait, "error", err)
+	return true
+}
+
+// thawOwedAtStart lifts a freeze a stop gave up on (thaw_owed): one
+// thaw_fs, within Start's context and the post_resume bound, with no retry.
+// The memory Start restores holds the flush the stop cut, so that flush
+// runs again, and the agent's thaw waits for it (its freeze lock). A longer
+// wait, or a retry, would spend Start's time and then fail it: a serverless
+// wake has 15 s (internal/service wakeStartTimeout), and each wake restores
+// the same flush. Waiting buys nothing either: a thaw that reached the
+// agent runs there once the flush ends, answer or not, and post_resume's
+// own thaw (cmd/toolboxd OnPostResume) lifts the freeze too.
+//
+// The post_resume bound is what post_resume really waits: its context
+// (PostResumeTimeout) and sendVsockOp's own defaultVsockOpTimeout, the
+// shorter of the two. A larger setting, or none, does not give this thaw
+// more.
+func (d *Driver) thawOwedAtStart(ctx context.Context, sandboxID, vsockPath string, guestCID uint32) {
+	wait := defaultVsockOpTimeout
+	if p := d.cfg.PostResumeTimeout; p > 0 && p < wait {
+		wait = p
+	}
+	err := d.sendVsockOpAckWithin(ctx, wait, vsockPath, guestCID, "thaw_fs", nil)
+	var rejected *guestRejectedError
+	switch {
+	case err == nil || isUnknownOp(err):
+		d.logger.Info("firecracker start: lifted the freeze the stop owed", "sandbox_id", sandboxID)
+	case errors.As(err, &rejected):
+		d.logger.Warn("firecracker start: the agent answered the thaw the stop owed with an error",
 			"sandbox_id", sandboxID, "error", err)
-		return guestFlushFailed
+	default:
+		d.logger.Warn("firecracker start: the thaw the stop owed did not finish in time; once the flush the stop cut ends, a thaw that reached the guest lifts the freeze, as does post_resume",
+			"sandbox_id", sandboxID, "within", wait, "error", err)
 	}
 }
 
@@ -335,31 +459,29 @@ func isUnknownOp(err error) bool {
 
 // writeSandboxSnapshot saves a paused KVM VM: its memory and state, its
 // disks (writeStopDir), and a manifest with what the VM was made with
-// (vmFacts) and the shape the VMM reports now.
-func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, handle VMMHandle, client VMMClient, guestCID uint32, flush guestFlush, hostMAC string, allowed *[]int) error {
-	return d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(tmpDir string) (sandboxSnapshotManifest, []string, error) {
+// (vmFacts), the shape the VMM reports now, and how the stop left the
+// guest's disks (guest: its flush, its sync, a thaw owed).
+func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, handle VMMHandle, client VMMClient, guestCID uint32, guest guestStopRecord, hostMAC string, allowed *[]int) error {
+	return d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(tmpDir string, batch *fileBatch) (sandboxSnapshotManifest, []string, error) {
 		facts := d.vmFactsOf(sandboxID)
 		shape := d.stopShape(ctx, sandboxID, client)
 		tmpMem := filepath.Join(tmpDir, sandboxSnapshotMemoryFileName)
 		tmpState := filepath.Join(tmpDir, sandboxSnapshotStateFileName)
-		if err := d.createSnapshotArtifacts(ctx, client, handle.RunDir(), tmpMem, tmpState); err != nil {
+		sums, err := d.createSnapshotArtifactsIn(ctx, client, handle.RunDir(), tmpMem, tmpState, batch)
+		if err != nil {
 			return sandboxSnapshotManifest{}, nil, fmt.Errorf("firecracker runtime: stop %s: %w", sandboxID, err)
 		}
-		memDigest, _, err := hashFile(tmpMem)
-		if err != nil {
-			return sandboxSnapshotManifest{}, nil, fmt.Errorf("firecracker runtime: stop %s: hash memory: %w", sandboxID, err)
-		}
-		stateDigest, _, err := hashFile(tmpState)
-		if err != nil {
-			return sandboxSnapshotManifest{}, nil, fmt.Errorf("firecracker runtime: stop %s: hash state: %w", sandboxID, err)
-		}
+		memDigest, stateDigest := sums.mem.digest, sums.state.digest
 		return sandboxSnapshotManifest{
 			Version:          1,
 			SandboxID:        sandboxID,
 			VsockCID:         guestCID,
 			SnapshotChecksum: formatSnapshotChecksum(memDigest, stateDigest),
 			CreatedAt:        time.Now().UTC(),
-			GuestFlush:       flush,
+			GuestFlush:       guest.flush,
+			GuestSync:        guest.sync.sync,
+			GuestSyncReason:  guest.sync.reason,
+			ThawOwed:         guest.thawOwed,
 			NestedVirt:       facts.NestedVirt,
 			VcpuCount:        shape.VcpuCount,
 			MemSizeMib:       shape.MemSizeMib,
@@ -398,7 +520,14 @@ func (d *Driver) stopShape(ctx context.Context, sandboxID string, client VMMClie
 // disks under runDir are copied here for every stop. The folder is built
 // beside the live one and swapped in by rename, so a crash leaves either
 // the old folder or the new one, never half of either.
-func (d *Driver) writeStopDir(ctx context.Context, sandboxID, runDir string, fill func(tmpDir string) (sandboxSnapshotManifest, []string, error)) error {
+//
+// With the snapshot I/O cgroup on, the stop's file work is one helper
+// start: the disks' copies are queued here to run last (addLast), as in
+// process; fill adds the memory's and state's copies and runs it
+// (createSnapshotArtifactsIn); and when fill copies nothing (a Nitro
+// stop, or a VMM without the jailer, which wrote its snapshot in place) it
+// runs here. Off, batch is nil and fill ignores it.
+func (d *Driver) writeStopDir(ctx context.Context, sandboxID, runDir string, fill func(tmpDir string, batch *fileBatch) (sandboxSnapshotManifest, []string, error)) error {
 	base, err := d.sandboxSnapshotBase()
 	if err != nil {
 		return err
@@ -423,34 +552,48 @@ func (d *Driver) writeStopDir(ctx context.Context, sandboxID, runDir string, fil
 		}
 	}()
 
-	manifest, syncPaths, err := fill(tmpDir)
+	srcRootfs := filepath.Join(runDir, rootfsFileName)
+	tmpRootfs := filepath.Join(tmpDir, sandboxSnapshotRootfsFileName)
+	srcOverlay := filepath.Join(runDir, overlayFileName)
+	tmpOverlay := filepath.Join(tmpDir, sandboxSnapshotOverlayFileName)
+	batch := d.newFileBatch()
+	hasOverlay := false
+	// An overlay that cannot be looked at fails the stop after the rest of
+	// its file work, as in copyStopDisks, so an earlier error still wins.
+	var overlayErr error
+	if batch != nil {
+		// The helper runs with the jailer in privilege mode single, or with
+		// no jailer; under the jailer runDir is the VM's chroot.
+		copyOp := opCopy
+		if d.cfg.UseJailer {
+			copyOp = opCopyChroot
+		}
+		batch.addLast("copy rootfs", fileOp{Op: copyOp, Src: srcRootfs, Dst: tmpRootfs})
+		if _, err := os.Stat(srcOverlay); err == nil {
+			hasOverlay = true
+			batch.addLast("copy overlay", fileOp{Op: copyOp, Src: srcOverlay, Dst: tmpOverlay})
+		} else if !errors.Is(err, os.ErrNotExist) {
+			overlayErr = fmt.Errorf("firecracker runtime: stop %s: stat overlay: %w", sandboxID, err)
+		}
+	}
+
+	manifest, syncPaths, err := fill(tmpDir, batch)
 	if err != nil {
 		return err
 	}
 
-	srcRootfs := filepath.Join(runDir, rootfsFileName)
-	tmpRootfs := filepath.Join(tmpDir, sandboxSnapshotRootfsFileName)
-	copyDisk := copyFile
-	if d.split != nil {
-		// The disks are the jailer's user's in the chroot: the helper lets
-		// sandboxd read each before it is copied.
-		copyDisk = func(src, dst string) error {
-			return d.splitCopyOut(ctx, filepath.Dir(src), chrootFile{filepath.Base(src), dst})
+	if batch != nil {
+		if !batch.ran {
+			if _, err := d.runFileBatch(batch); err != nil {
+				return fmt.Errorf("firecracker runtime: stop %s: %w", sandboxID, err)
+			}
 		}
-	}
-	if err := copyDisk(srcRootfs, tmpRootfs); err != nil {
-		return fmt.Errorf("firecracker runtime: stop %s: copy rootfs: %w", sandboxID, err)
-	}
-
-	srcOverlay := filepath.Join(runDir, overlayFileName)
-	tmpOverlay := filepath.Join(tmpDir, sandboxSnapshotOverlayFileName)
-	if _, err := os.Stat(srcOverlay); err == nil {
-		manifest.HasOverlay = true
-		if err := copyDisk(srcOverlay, tmpOverlay); err != nil {
-			return fmt.Errorf("firecracker runtime: stop %s: copy overlay: %w", sandboxID, err)
+		if overlayErr != nil {
+			return overlayErr
 		}
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("firecracker runtime: stop %s: stat overlay: %w", sandboxID, err)
+		manifest.HasOverlay = hasOverlay
+	} else if err := d.copyStopDisks(ctx, sandboxID, srcRootfs, tmpRootfs, srcOverlay, tmpOverlay, &manifest); err != nil {
+		return err
 	}
 
 	raw, err := json.MarshalIndent(manifest, "", "  ")
@@ -493,6 +636,38 @@ func (d *Driver) writeStopDir(ctx context.Context, sandboxID, runDir string, fil
 	if err := os.RemoveAll(oldDir); err != nil {
 		d.logger.Warn("firecracker stop: remove previous snapshot backup failed",
 			"sandbox_id", sandboxID, "error", err)
+	}
+	return nil
+}
+
+// copyStopDisks copies a stop's disks in sandboxd, one by one: the setting
+// off, or privilege mode split, where the root helper lets sandboxd read
+// each first.
+func (d *Driver) copyStopDisks(ctx context.Context, sandboxID, srcRootfs, tmpRootfs, srcOverlay, tmpOverlay string, manifest *sandboxSnapshotManifest) error {
+	copyDisk := copyFile
+	switch {
+	case d.split != nil:
+		// The disks are the jailer's user's in the chroot: the helper lets
+		// sandboxd read each before it is copied.
+		copyDisk = func(src, dst string) error {
+			return d.splitCopyOut(ctx, filepath.Dir(src), chrootFile{filepath.Base(src), dst})
+		}
+	case d.cfg.UseJailer:
+		// runDir is the VM's chroot, whose names the jailer's user can
+		// change: the same open split mode's copy makes.
+		copyDisk = copyChrootFile
+	}
+	if err := copyDisk(srcRootfs, tmpRootfs); err != nil {
+		return fmt.Errorf("firecracker runtime: stop %s: copy rootfs: %w", sandboxID, err)
+	}
+
+	if _, err := os.Stat(srcOverlay); err == nil {
+		manifest.HasOverlay = true
+		if err := copyDisk(srcOverlay, tmpOverlay); err != nil {
+			return fmt.Errorf("firecracker runtime: stop %s: copy overlay: %w", sandboxID, err)
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("firecracker runtime: stop %s: stat overlay: %w", sandboxID, err)
 	}
 	return nil
 }
@@ -573,6 +748,19 @@ func (d *Driver) startChecks(ctx context.Context, sandboxID string) (*models.San
 	return nil, nil
 }
 
+// verifyFirst is a start's error for a missing disk. In process the verify
+// runs before the disks are looked at, so its error wins. With the snapshot
+// I/O cgroup on it runs later, with the copies (restoreFiles), so on this
+// error path it runs here first, alone: the error is the same either way.
+func (d *Driver) verifyFirst(sandboxID, dir string, verify bool, checksum, memPath, statePath string, missing error) error {
+	if verify && d.snapIO != nil {
+		if err := d.restoreFiles(sandboxID, dir, true, checksum, memPath, statePath, "", "", "", ""); err != nil {
+			return err
+		}
+	}
+	return missing
+}
+
 // restoreSandboxSnapshot is a KVM start: the VM's memory and state come
 // back from the snapshot Stop wrote, on the sandbox's TAP slot. A snapshot
 // this binary cannot load boots fresh from the kept disks instead
@@ -596,17 +784,22 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	if !check.loadable {
 		return d.bootFreshFromStop(ctx, sandboxID, toolboxToken, loadEnv, manifest, check)
 	}
-	if d.cfg.SnapshotVerifyOnLoad && manifest.SnapshotChecksum != "" {
+	verify := d.cfg.SnapshotVerifyOnLoad && manifest.SnapshotChecksum != ""
+	// With the snapshot I/O cgroup on, the verify runs with the disk
+	// copies below, in one helper start (restoreFiles).
+	if verify && d.snapIO == nil {
 		if err := verifySnapshotChecksum(memPath, statePath, manifest.SnapshotChecksum); err != nil {
 			return nil, fmt.Errorf("firecracker runtime: start %s: snapshot integrity: %w", sandboxID, err)
 		}
 	}
 	if _, err := os.Stat(snapshotRootfs); err != nil {
-		return nil, fmt.Errorf("firecracker runtime: start %s: snapshot rootfs missing: %w", sandboxID, err)
+		return nil, d.verifyFirst(sandboxID, dir, verify, manifest.SnapshotChecksum, memPath, statePath,
+			fmt.Errorf("firecracker runtime: start %s: snapshot rootfs missing: %w", sandboxID, err))
 	}
 	if manifest.HasOverlay {
 		if _, err := os.Stat(snapshotOverlay); err != nil {
-			return nil, fmt.Errorf("firecracker runtime: start %s: snapshot overlay missing: %w", sandboxID, err)
+			return nil, d.verifyFirst(sandboxID, dir, verify, manifest.SnapshotChecksum, memPath, statePath,
+				fmt.Errorf("firecracker runtime: start %s: snapshot overlay missing: %w", sandboxID, err))
 		}
 	}
 
@@ -639,14 +832,24 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	}
 
 	rootfsPath := filepath.Join(stageDirOf(handle), rootfsFileName)
-	if err := copyFile(snapshotRootfs, rootfsPath); err != nil {
-		return nil, fmt.Errorf("firecracker runtime: start %s: stage rootfs from %s: %w", sandboxID, dir, err)
-	}
 	var overlayPath string
-	if manifest.HasOverlay {
-		overlayPath = filepath.Join(stageDirOf(handle), overlayFileName)
-		if err := copyFile(snapshotOverlay, overlayPath); err != nil {
-			return nil, fmt.Errorf("firecracker runtime: start %s: stage overlay from %s: %w", sandboxID, dir, err)
+	if d.snapIO != nil {
+		if manifest.HasOverlay {
+			overlayPath = filepath.Join(stageDirOf(handle), overlayFileName)
+		}
+		if err := d.restoreFiles(sandboxID, dir, verify, manifest.SnapshotChecksum, memPath, statePath,
+			snapshotRootfs, rootfsPath, snapshotOverlay, overlayPath); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := copyFile(snapshotRootfs, rootfsPath); err != nil {
+			return nil, fmt.Errorf("firecracker runtime: start %s: stage rootfs from %s: %w", sandboxID, dir, err)
+		}
+		if manifest.HasOverlay {
+			overlayPath = filepath.Join(stageDirOf(handle), overlayFileName)
+			if err := copyFile(snapshotOverlay, overlayPath); err != nil {
+				return nil, fmt.Errorf("firecracker runtime: start %s: stage overlay from %s: %w", sandboxID, dir, err)
+			}
 		}
 	}
 
@@ -748,9 +951,13 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	cancel()
 	// Stop froze the root filesystem before saving the memory, so the VM
 	// comes back frozen. The agent thaws itself on post_resume; this covers
-	// a post_resume that did not land.
-	if manifest.GuestFlush == guestFlushDone {
+	// a post_resume that did not land. After a freeze the stop gave up on
+	// (thaw_owed), the flush it cut may still be running: thawOwedAtStart.
+	switch {
+	case manifest.GuestFlush == guestFlushDone:
 		d.thawGuest(sandboxID, vsockPath, manifest.VsockCID)
+	case manifest.ThawOwed:
+		d.thawOwedAtStart(ctx, sandboxID, vsockPath, manifest.VsockCID)
 	}
 	// The restored agent's identity. It normally holds this token already
 	// (it was adopted at create, and Stop snapshotted its memory) and the op
@@ -861,23 +1068,83 @@ var copyFileOpenDst = func(path string, perm os.FileMode) (copyFileDest, error) 
 // caller copies a VM file that is mostly zeros: a 10 GiB rootfs or overlay
 // holding a few hundred MiB, or a memory snapshot of mostly untouched RAM.
 func copyFile(src, dst string) error {
+	return copyFileSum(src, dst, nil)
+}
+
+// copyFileSum is copyFile that also gives sum, when it is not nil, the
+// bytes of the copy (copySparseSum).
+func copyFileSum(src, dst string, sum io.Writer) error {
+	return copyFrom(openCopySource, src, dst, sum)
+}
+
+// copyChrootFile is copyFile for a file in a VM's jailer chroot, in
+// privilege mode single: the source is opened without following a link
+// (openNoFollow).
+func copyChrootFile(src, dst string) error {
+	return copyFrom(openNoFollow, src, dst, nil)
+}
+
+// openCopySource is copyFile's open of its source, which may be a link.
+func openCopySource(src string) (*os.File, os.FileInfo, error) {
 	info, err := os.Stat(src)
 	if err != nil {
-		return fmt.Errorf("stat %s: %w", src, err)
+		return nil, nil, fmt.Errorf("stat %s: %w", src, err)
 	}
 	if info.IsDir() {
-		return fmt.Errorf("source %s is a directory", src)
+		return nil, nil, fmt.Errorf("source %s is a directory", src)
 	}
 	in, err := os.Open(src)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", src, err)
+		return nil, nil, fmt.Errorf("open %s: %w", src, err)
+	}
+	return in, info, nil
+}
+
+// openNoFollow opens path to read it without following a link in its last
+// element and without waiting on a FIFO, and returns it with its info when
+// it is a regular file. A VM's chroot belongs to the jailer's user, who
+// can put a link in place of any name in it: split mode's copy opens the
+// chroot's files the same way (copyFromChroot).
+func openNoFollow(path string) (*os.File, os.FileInfo, error) {
+	return openNoFollowFlag(path, os.O_RDONLY)
+}
+
+// openNoFollowFlag is openNoFollow opening with flag (os.O_RDONLY or
+// os.O_RDWR).
+func openNoFollowFlag(path string, flag int) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	info, err := statFile(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%s: not a regular file", path)
+	}
+	return f, info, nil
+}
+
+// copyFrom is copyFileSum with the source opened by open.
+func copyFrom(open func(string) (*os.File, os.FileInfo, error), src, dst string, sum io.Writer) error {
+	in, info, err := open(src)
+	if err != nil {
+		return err
 	}
 	defer in.Close()
+	return copyOpened(in, info, src, dst, sum)
+}
+
+// copyOpened is copyFrom from in, src as its opener gave it with info.
+func copyOpened(in *os.File, info os.FileInfo, src, dst string, sum io.Writer) error {
 	out, err := copyFileOpenDst(dst, info.Mode().Perm())
 	if err != nil {
 		return fmt.Errorf("create %s: %w", dst, err)
 	}
-	if err := copySparse(out, in, dataRanges(in, info.Size()), info.Size()); err != nil {
+	if err := copySparseSum(out, readerOf(in), dataRanges(in, info.Size()), info.Size(), sum); err != nil {
 		_ = out.Close()
 		_ = os.Remove(dst)
 		return fmt.Errorf("copy %s to %s: %w", src, dst, err)

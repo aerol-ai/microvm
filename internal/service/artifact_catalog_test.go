@@ -590,7 +590,7 @@ func TestTemplatePushMetadataInvalidatesTheCatalogue(t *testing.T) {
 	if err != nil || !claimed {
 		t.Fatalf("claim = %v, %v", claimed, err)
 	}
-	if applied, err := pushStore.CompleteTemplatePush(ctx, "tpl-push", claimedAt, "aocr.example.com/tpl-push:latest", "sha256:abc"); err != nil || !applied {
+	if applied, err := pushStore.CompleteTemplatePush(ctx, "tpl-push", claimedAt, "", "aocr.example.com/tpl-push:latest", "sha256:abc"); err != nil || !applied {
 		t.Fatalf("complete = %v, %v", applied, err)
 	}
 	svc.ReconcileArtifactCatalog(ctx)
@@ -688,7 +688,7 @@ func TestTemplatePushStoreSeamBehaviour(t *testing.T) {
 	if applied, err := seam.ReleaseTemplatePush(ctx, "tpl-missing", time.Now(), models.TemplatePushStateError, "x"); err != nil || applied {
 		t.Fatalf("release of a missing row = %v, %v", applied, err)
 	}
-	if applied, err := seam.CompleteTemplatePush(ctx, "tpl-missing", time.Now(), "ref", "sha256:x"); err != nil || applied {
+	if applied, err := seam.CompleteTemplatePush(ctx, "tpl-missing", time.Now(), "", "ref", "sha256:x"); err != nil || applied {
 		t.Fatalf("completion of a missing row = %v, %v", applied, err)
 	}
 	if changed, err := svc.store.MarkTemplatePushPending(ctx, "tpl-seam"); err != nil || !changed {

@@ -2762,7 +2762,7 @@ func TestCB96TemplatePushOneStateFaults(t *testing.T) {
 	// A completion whose claim is gone is not a success, and the seam
 	// marks nothing dirty for it.
 	seam := (&Service{}).TemplatePushStore(fs)
-	if applied, err := seam.CompleteTemplatePush(ctx, "cb96-missing", time.Now(), "ref", "digest"); err != nil || applied {
+	if applied, err := seam.CompleteTemplatePush(ctx, "cb96-missing", time.Now(), "", "ref", "digest"); err != nil || applied {
 		t.Fatalf("seam completion of a missing row = %v, %v", applied, err)
 	}
 }

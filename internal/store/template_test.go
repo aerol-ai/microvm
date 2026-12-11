@@ -323,7 +323,7 @@ func TestUpdateTemplateSnapshotReady(t *testing.T) {
 	if err := st.UpdateTemplateSnapshotReady(ctx, tpl.ID,
 		"/var/lib/aerolvm/templates/tpl-snap-ok/snapshot.memory",
 		"/var/lib/aerolvm/templates/tpl-snap-ok/snapshot.state",
-		1<<24, "sha256:deadbeef|sha256:cafef00d", 42, true, "off",
+		1<<24, "sha256:deadbeef|sha256:cafef00d", 42, true, "off", "v9.0.0",
 	); err != nil {
 		t.Fatalf("UpdateTemplateSnapshotReady: %v", err)
 	}
@@ -352,6 +352,9 @@ func TestUpdateTemplateSnapshotReady(t *testing.T) {
 	}
 	if got.SnapshotVsockCID != 42 {
 		t.Errorf("SnapshotVsockCID = %d, want 42", got.SnapshotVsockCID)
+	}
+	if got.SnapshotFormat != "v9.0.0" {
+		t.Errorf("SnapshotFormat = %q, want v9.0.0", got.SnapshotFormat)
 	}
 	// snapshot_error must be cleared on a successful capture — a stale
 	// error string from a prior failed attempt would confuse operators
@@ -894,7 +897,7 @@ func TestTemplateSnapshotNestedVirtRecord(t *testing.T) {
 	if got, _ := st.GetTemplate(ctx, built.ID); got.SnapshotNestedVirt != "" {
 		t.Fatalf("a template with no snapshot yet has record %q, want empty", got.SnapshotNestedVirt)
 	}
-	if err := st.UpdateTemplateSnapshotReady(ctx, built.ID, "/m", "/s", 1, "sha256:cc|sha256:dd", 7, true, "on"); err != nil {
+	if err := st.UpdateTemplateSnapshotReady(ctx, built.ID, "/m", "/s", 1, "sha256:cc|sha256:dd", 7, true, "on", ""); err != nil {
 		t.Fatalf("UpdateTemplateSnapshotReady: %v", err)
 	}
 	list, err := st.ListTemplates(ctx)
@@ -988,7 +991,7 @@ func TestTemplateSnapshotSavedAtRecord(t *testing.T) {
 		t.Fatalf("a template with no snapshot yet has a save time %v", got.SnapshotSavedAt)
 	}
 	before := time.Now().UTC()
-	if err := st.UpdateTemplateSnapshotReady(ctx, built.ID, "/t/snapshot.memory", "/t/snapshot.state", 1, "sha256:cc|sha256:dd", 7, true, "off"); err != nil {
+	if err := st.UpdateTemplateSnapshotReady(ctx, built.ID, "/t/snapshot.memory", "/t/snapshot.state", 1, "sha256:cc|sha256:dd", 7, true, "off", ""); err != nil {
 		t.Fatalf("UpdateTemplateSnapshotReady: %v", err)
 	}
 	got, err := st.GetTemplate(ctx, built.ID)
@@ -1001,7 +1004,7 @@ func TestTemplateSnapshotSavedAtRecord(t *testing.T) {
 	readyAt, savedAt := *got.ReadyAt, *got.SnapshotSavedAt
 
 	// A save again moves the save time and leaves ready_at.
-	if ok, err := st.SwapTemplateSnapshot(ctx, built.ID, "sha256:cc|sha256:dd", "/t/snapshot.x.memory", "/t/snapshot.x.state", 1, "sha256:ee|sha256:ff", 7, "on"); !ok || err != nil {
+	if ok, err := st.SwapTemplateSnapshot(ctx, built.ID, "sha256:cc|sha256:dd", "/t/snapshot.x.memory", "/t/snapshot.x.state", 1, "sha256:ee|sha256:ff", 7, "on", "", false); !ok || err != nil {
 		t.Fatalf("swap = %v, %v", ok, err)
 	}
 	got, err = st.GetTemplate(ctx, built.ID)
@@ -1087,14 +1090,14 @@ func TestSwapTemplateSnapshot(t *testing.T) {
 	}
 
 	// The row moved on: another checksum, then another status.
-	if ok, err := st.SwapTemplateSnapshot(ctx, tpl.ID, "sha256:other|sha256:other", "/t/m2", "/t/s2", 9, "sha256:new|sha256:new", 7, "off"); ok || err != nil {
+	if ok, err := st.SwapTemplateSnapshot(ctx, tpl.ID, "sha256:other|sha256:other", "/t/m2", "/t/s2", 9, "sha256:new|sha256:new", 7, "off", "", false); ok || err != nil {
 		t.Fatalf("swap against a changed checksum = %v, %v; want false, nil", ok, err)
 	}
-	if ok, err := st.SwapTemplateSnapshot(ctx, "tpl-missing", tpl.SnapshotChecksum, "/t/m2", "/t/s2", 9, "c", 7, "off"); ok || err != nil {
+	if ok, err := st.SwapTemplateSnapshot(ctx, "tpl-missing", tpl.SnapshotChecksum, "/t/m2", "/t/s2", 9, "c", 7, "off", "", false); ok || err != nil {
 		t.Fatalf("swap of a missing template = %v, %v; want false, nil", ok, err)
 	}
 
-	ok, err := st.SwapTemplateSnapshot(ctx, tpl.ID, tpl.SnapshotChecksum, "/t/snapshot.x.memory", "/t/snapshot.x.state", 9, "sha256:new|sha256:new", 7, "off")
+	ok, err := st.SwapTemplateSnapshot(ctx, tpl.ID, tpl.SnapshotChecksum, "/t/snapshot.x.memory", "/t/snapshot.x.state", 9, "sha256:new|sha256:new", 7, "off", "", false)
 	if !ok || err != nil {
 		t.Fatalf("swap = %v, %v", ok, err)
 	}
@@ -1112,13 +1115,13 @@ func TestSwapTemplateSnapshot(t *testing.T) {
 	if _, err := st.MarkTemplateUnhealthy(ctx, tpl.ID, "rebuild"); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := st.SwapTemplateSnapshot(ctx, tpl.ID, "sha256:new|sha256:new", "/t/m3", "/t/s3", 9, "c3", 7, "off"); ok {
+	if ok, _ := st.SwapTemplateSnapshot(ctx, tpl.ID, "sha256:new|sha256:new", "/t/m3", "/t/s3", 9, "c3", 7, "off", "", false); ok {
 		t.Fatal("swapped a template that is no longer ready")
 	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.SwapTemplateSnapshot(ctx, tpl.ID, "x", "/m", "/s", 1, "c", 1, "off"); err == nil {
+	if _, err := st.SwapTemplateSnapshot(ctx, tpl.ID, "x", "/m", "/s", 1, "c", 1, "off", "", false); err == nil {
 		t.Fatal("a closed store swapped without an error")
 	}
 }

@@ -18,10 +18,10 @@ import (
 //     out_of_memory, disk_limit, crashed, program_exited, reconcile,
 //     format_conversion).
 //   - aerolvm_sandbox_starts_total{key=requested|restarted|failover|moved|
-//     format_conversion}: a stopped sandbox started by a call (API, facade,
-//     wake, fleet restore), by restart on failure, recreated by failover,
-//     moved in with its memory, or booted again by a drain's format
-//     conversion.
+//     upgrade_flush|format_conversion}: a stopped sandbox started by a call
+//     (API, facade, wake, fleet restore), by restart on failure, recreated
+//     by failover, moved here with its memory, started and stopped again by
+//     the upgrade pre-step, or booted again by a drain's format conversion.
 //   - aerolvm_sandbox_expired_total{key=idle|max_age|program_exited}: a
 //     lifecycle timer deleted a sandbox, by the timer (program_exited is
 //     destroy_after_exit_for; destroy_at counts as max_age).
@@ -47,6 +47,9 @@ const (
 	startKindFailover  = "failover"
 	// startKindMoved: a decommission moved it here with its memory (C21).
 	startKindMoved = "moved"
+	// startKindUpgradeFlush: the upgrade pre-step started it to stop it
+	// again at once, so the stop syncs its disks (upgrade_prepare.go).
+	startKindUpgradeFlush = "upgrade_flush"
 	// startKindFormatConversion: a drain booted it again from its disks in
 	// this node's snapshot format, so it could move (snapshot_convert.go).
 	startKindFormatConversion = "format_conversion"

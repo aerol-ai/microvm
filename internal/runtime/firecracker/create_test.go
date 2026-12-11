@@ -544,7 +544,13 @@ func (c *fakeClient) Action(_ context.Context, a firecracker.Action) error {
 	return err
 }
 
-func (c *fakeClient) PatchVM(_ context.Context, vm firecracker.VM) error {
+func (c *fakeClient) PatchVM(ctx context.Context, vm firecracker.VM) error {
+	// The real client sends nothing on a context that has ended
+	// (pkg/firecracker Client.do): a Stop that spent its caller's time
+	// before the pause fails here, as it would on a node.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.vmStates = append(c.vmStates, vm.State)
@@ -990,6 +996,10 @@ type fakeTemplateResolver struct {
 	// snapshotNestedVirtSet; otherwise "off", the fixture node's setting.
 	snapshotNestedVirt    firecracker.NestedVirt
 	snapshotNestedVirtSet bool
+	// snapshotFormat, vcpu and memoryMB are the template's snapshot format
+	// and size (template_format.go).
+	snapshotFormat firecracker.SnapshotFormat
+	vcpu, memoryMB int
 	// snapshotOverlayPath is a writable-root snapshot's overlay image.
 	snapshotOverlayPath string
 	// readyAt, snapshotSavedAt and unhealthy are what a fresh boot of an
@@ -1020,6 +1030,9 @@ func (r *fakeTemplateResolver) Resolve(_ context.Context, id string) (*TemplateR
 		ReadyAt:             r.readyAt,
 		SnapshotSavedAt:     r.snapshotSavedAt,
 		Unhealthy:           r.unhealthy,
+		SnapshotFormat:      r.snapshotFormat,
+		VCPU:                r.vcpu,
+		MemoryMB:            r.memoryMB,
 	}, nil
 }
 

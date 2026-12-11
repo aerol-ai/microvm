@@ -3,6 +3,7 @@ package daemon
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -93,5 +94,53 @@ func TestRunStopsOnUnreadableCgroupParentLimits(t *testing.T) {
 	err, _ := runCapturingLogs(t, 3*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "read the limits of the sandboxes' cgroup") {
 		t.Fatalf("Run = %v, want the cgroup limit error", err)
+	}
+}
+
+// With SB_FIRECRACKER_SNAPSHOT_IO_CGROUP on, the free-memory probe counts
+// the sandboxes' group's inactive page cache as free: the snapshot I/O
+// helper's page cache lands there. Off, the probe is exactly the one from
+// before the setting: the same probe, the same answer, memory.stat unread.
+func TestCapacityProbeSnapshotIOCgroup(t *testing.T) {
+	machine := capacity.HostInfo{CPUCores: 16, MemoryTotalMB: 63000}
+	const parent = "/kubepods.slice/kubepods-pod1.slice/cri-containerd-a.scope/sandboxes"
+	for _, tc := range []struct {
+		name string
+		on   bool
+		// limit is the group's memory.max; "max" leaves the machine's probe.
+		limit string
+		want  int
+	}{
+		{name: "off: memory.current, page cache and all", limit: "1073741824", want: 256},
+		{name: "on: inactive page cache counts as free", on: true, limit: "1073741824", want: 768},
+		{name: "on, no memory limit: the machine's probe", on: true, limit: "max", want: 60000},
+		{name: "off, no memory limit: the machine's probe", limit: "max", want: 60000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 768 MiB in use, 512 MiB of it inactive page cache.
+			fakeCgroupRoot(t, map[string]map[string]string{parent: {
+				"memory.max": tc.limit, "memory.current": "805306368",
+				"memory.stat": "anon 268435456\nfile 536870912\ninactive_file 536870912",
+			}})
+			machineProbe := fixedMemProbe(60000)
+			cfg := config.Config{ContainerdCgroupParent: parent, FirecrackerSnapshotIOCgroup: tc.on}
+			_, probe, err := capacityFromCgroupParent(cfg, testLogger(), machine, machineProbe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.on {
+				// Compared before either is read: a read fills its cache.
+				l, err := capacity.ReadCgroupLimit(cntr.CgroupRoot, parent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if before := capacity.NewCgroupMemProbe(cntr.CgroupRoot, l, machineProbe); !reflect.DeepEqual(probe, before) {
+					t.Fatalf("off: probe %#v, want the one from before the setting %#v", probe, before)
+				}
+			}
+			if free, err := probe.FreeMB(); err != nil || free != tc.want {
+				t.Fatalf("FreeMB = %d, %v; want %d", free, err, tc.want)
+			}
+		})
 	}
 }

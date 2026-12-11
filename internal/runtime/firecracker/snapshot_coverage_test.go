@@ -32,7 +32,7 @@ func TestCreateSnapshotArtifacts_JailerMode(t *testing.T) {
 	d := &Driver{cfg: Config{UseJailer: true}}
 	client := newFakeClient()
 	client.snapshotBase = runDir
-	if err := d.createSnapshotArtifacts(context.Background(), client, runDir, memOut, stateOut); err != nil {
+	if _, err := d.createSnapshotArtifacts(context.Background(), client, runDir, memOut, stateOut); err != nil {
 		t.Fatalf("createSnapshotArtifacts: %v", err)
 	}
 	for _, p := range []string{memOut, stateOut} {
@@ -72,7 +72,7 @@ func TestCreateSnapshotArtifacts_JailerCopyFailure(t *testing.T) {
 	}
 	memOut := filepath.Join(outDir, "mem")
 	stateOut := filepath.Join(outDir, "state")
-	if err := d.createSnapshotArtifacts(context.Background(), client, runDir, memOut, stateOut); err == nil || !strings.Contains(err.Error(), "copy snapshot memory") {
+	if _, err := d.createSnapshotArtifacts(context.Background(), client, runDir, memOut, stateOut); err == nil || !strings.Contains(err.Error(), "copy snapshot memory") {
 		t.Fatalf("jailer copy failure: got %v", err)
 	}
 }
@@ -127,7 +127,7 @@ func TestCreateSnapshotArtifacts_JailerStateCopyFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	stateOut := stateDir
-	if err := d.createSnapshotArtifacts(context.Background(), client, runDir, memOut, stateOut); err == nil || !strings.Contains(err.Error(), "copy snapshot state") {
+	if _, err := d.createSnapshotArtifacts(context.Background(), client, runDir, memOut, stateOut); err == nil || !strings.Contains(err.Error(), "copy snapshot state") {
 		t.Fatalf("state copy failure: got %v", err)
 	}
 }

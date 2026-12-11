@@ -203,8 +203,15 @@ func (s *Service) emitReservedUsageAt(ctx context.Context, sandboxes []*models.S
 		if !windowStart.Before(now) {
 			continue
 		}
-		// A stopped sandbox a drain boots for a moment to convert its
-		// snapshot's format is billed as stopped (snapshot_convert.go).
+		// Two runs that are not the tenant's are billed as the stopped
+		// sandbox each was: the upgrade pre-step's few seconds of run
+		// (upgrade_prepare.go), and a drain's boot of a stopped sandbox to
+		// convert its snapshot's format (snapshot_convert.go).
+		if s.upgradeFlushHidesUptime(sb) {
+			stopped := *sb
+			stopped.Status = models.SandboxStatusStopped
+			sb = &stopped
+		}
 		samples = appendReservedSamples(samples, billedAs(sb), windowStart, now)
 		s.advanceUsageCursor(sb.ID, now)
 	}

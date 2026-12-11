@@ -169,7 +169,7 @@ func keptFolder(t *testing.T, d *Driver, id string) map[string]string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out[e.Name()] = fmt.Sprintf("%v %d %d %s", fi.Mode(), fi.Size(), fi.ModTime().UnixNano(), fileSum(t, p))
+		out[e.Name()] = fmt.Sprintf("%v %d %d %s", fi.Mode(), fi.Size(), fi.ModTime().UnixNano(), keptFileSum(t, p))
 	}
 	for _, side := range []string{".old", ".tmp"} {
 		if _, err := os.Lstat(dir + side); err == nil {
@@ -186,7 +186,7 @@ func assertKeptFolder(t *testing.T, d *Driver, id string, before map[string]stri
 	}
 }
 
-// fileSum is byte-for-byte: a sparse file and a copy of it with every zero
+// keptFileSum is byte-for-byte: a sparse file and a copy of it with every zero
 // written get one sum, and any changed byte (in a data block, in a hole,
 // or one more byte of length) gets another. The tests above trust it to
 // see a fresh boot that wrote the stopped folder.
@@ -218,10 +218,10 @@ func TestFileSumIsByteForByte(t *testing.T) {
 			}
 		}
 	}
-	sparse := fileSum(t, write("sparse", nil))
+	sparse := keptFileSum(t, write("sparse", nil))
 	// Every zero written over the whole file, then "data" again.
 	allWritten := func(f *os.File) { at(0, make([]byte, size))(f); at(3<<20+10, []byte("data"))(f) }
-	if dense := fileSum(t, write("dense", allWritten)); dense != sparse {
+	if dense := keptFileSum(t, write("dense", allWritten)); dense != sparse {
 		t.Fatalf("a dense copy's sum %s, want the sparse file's %s", dense, sparse)
 	}
 	for name, edit := range map[string]func(*os.File){
@@ -230,13 +230,13 @@ func TestFileSumIsByteForByte(t *testing.T) {
 		"the last byte set":                at(size-1, []byte{1}),
 		"one byte longer":                  func(f *os.File) { _ = f.Truncate(size + 1) },
 	} {
-		if got := fileSum(t, write(strings.ReplaceAll(name, " ", "-"), edit)); got == sparse {
+		if got := keptFileSum(t, write(strings.ReplaceAll(name, " ", "-"), edit)); got == sparse {
 			t.Errorf("%s: sum unchanged", name)
 		}
 	}
 }
 
-// fileSum is a SHA-256 of a file's bytes that reads only what may hold
+// keptFileSum is a SHA-256 of a file's bytes that reads only what may hold
 // data. The kept overlay is a sparse file of a GiB or more; reading it
 // whole (os.ReadFile) held that much memory on each call and took this
 // package's -race test from about 0.5 GiB to over 5 GiB at its peak. So it
@@ -247,7 +247,7 @@ func TestFileSumIsByteForByte(t *testing.T) {
 // byte-for-byte equality, since everything else reads as zeros. A hole
 // and a block of written zeros hash the same, so a sparse copy of a file
 // has the file's sum.
-func fileSum(t *testing.T, p string) string {
+func keptFileSum(t *testing.T, p string) string {
 	t.Helper()
 	f, err := os.Open(p)
 	if err != nil {
@@ -359,14 +359,14 @@ func TestFreshBootFromKeptDisks(t *testing.T) {
 					t.Fatalf("root drive read-only %v, want %v", root.IsReadOnly, shape.layout.RootReadOnly)
 				}
 				// The VM boots copies of the kept disks, never the files.
-				if root.PathOnHost == keptRootfs || fileSum(t, root.PathOnHost) != fileSum(t, keptRootfs) {
+				if root.PathOnHost == keptRootfs || keptFileSum(t, root.PathOnHost) != keptFileSum(t, keptRootfs) {
 					t.Fatalf("root drive %s is not a copy of the kept rootfs", root.PathOnHost)
 				}
 				overlay, hasOverlay := f.client.drives[overlayDriveID]
 				if hasOverlay != shape.overlay {
 					t.Fatalf("overlay drive %v, want %v", hasOverlay, shape.overlay)
 				}
-				if hasOverlay && (overlay.PathOnHost == keptOverlay || fileSum(t, overlay.PathOnHost) != fileSum(t, keptOverlay)) {
+				if hasOverlay && (overlay.PathOnHost == keptOverlay || keptFileSum(t, overlay.PathOnHost) != keptFileSum(t, keptOverlay)) {
 					t.Fatalf("overlay drive %s is not a copy of the kept overlay", overlay.PathOnHost)
 				}
 				ops := vsock.opList()
@@ -1083,31 +1083,53 @@ func TestStartWithoutAProbeAnswerThenBootsFresh(t *testing.T) {
 
 // D13: a fresh boot of a stop that did not flush the guest's disk boots
 // anyway, and tells the service once, with the reason, and counts it; a
-// flushed one says nothing.
+// flushed one says nothing. A stop flushed its guest's disk when it froze
+// it or, for a guest that cannot freeze, synced it (#1764): the same rule
+// as the upgrade pre-step's (TestStopUnflushed), so a stop the pre-step
+// leaves alone boots fresh with no warning, no count and no audit record.
 func TestUnflushedFreshBootIsNotedOnce(t *testing.T) {
 	ctx := context.Background()
-	for _, flush := range []guestFlush{guestFlushDone, guestFlushFailed, guestFlushUnsupported, guestFlushRootOverlay, ""} {
-		t.Run("guest_flush="+string(flush), func(t *testing.T) {
+	for _, tc := range []struct {
+		flush guestFlush
+		sync  guestSync
+		want  int
+	}{
+		{flush: guestFlushDone},
+		{flush: guestFlushFailed, want: 1},
+		{flush: guestFlushUnsupported, want: 1},
+		{flush: guestFlushRootOverlay, want: 1},
+		{flush: "", want: 1},
+		{flush: guestFlushRootOverlay, sync: guestSyncDone},
+		{flush: guestFlushUnsupported, sync: guestSyncDone},
+		{flush: guestFlushFailed, sync: guestSyncDone},
+		{flush: guestFlushRootOverlay, sync: guestSyncFailed, want: 1},
+		{flush: guestFlushUnsupported, sync: guestSyncSkipped, want: 1},
+	} {
+		t.Run("guest_flush="+string(tc.flush)+",guest_sync="+string(tc.sync), func(t *testing.T) {
 			f, vsock, logs, fc := freshFixture(t)
 			const id = "sb-flush"
 			var notes []string
 			spec := specFor(stopUnderV115(t, f, fc, freshShapes[0], id), time.Now(), &notes)
-			rewriteManifest(t, f.driver, id, func(m *sandboxSnapshotManifest) { m.GuestFlush = flush })
+			rewriteManifest(t, f.driver, id, func(m *sandboxSnapshotManifest) { m.GuestFlush, m.GuestSync = tc.flush, tc.sync })
+			// The upgrade pre-step reads the same stop the same way.
+			if unflushed, _, err := f.driver.StopUnflushed(id); err != nil || unflushed != (tc.want == 1) {
+				t.Fatalf("StopUnflushed = %v, %v; want %v", unflushed, err, tc.want == 1)
+			}
 			forgetBoots(f, vsock)
 			unflushed := unflushedFreshBoots.Value()
 			if _, err := f.driver.StartWithIdentityEnv(sbruntime.WithStartSpec(ctx, spec), id, id, "tok",
 				func(context.Context) (map[string]string, error) { return nil, nil }); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
-			want := 0
-			if flush != guestFlushDone {
-				want = 1
+			if len(notes) != tc.want || unflushedFreshBoots.Value()-unflushed != int64(tc.want) {
+				t.Fatalf("notes %v, counted %d; want %d", notes, unflushedFreshBoots.Value()-unflushed, tc.want)
 			}
-			if len(notes) != want || unflushedFreshBoots.Value()-unflushed != int64(want) {
-				t.Fatalf("notes %v, counted %d; want %d", notes, unflushedFreshBoots.Value()-unflushed, want)
+			warned := strings.Contains(logs.String(), "writes made just before that stop may be lost")
+			if warned != (tc.want == 1) {
+				t.Fatalf("warning logged = %v, want %v; logs:\n%s", warned, tc.want == 1, logs.String())
 			}
-			if want == 1 && (notes[0] != "snapshot format v9.0.0, binary v12.0.0" || !strings.Contains(logs.String(), "writes made just before that stop may be lost")) {
-				t.Fatalf("note %q, logs:\n%s", notes[0], logs.String())
+			if tc.want == 1 && notes[0] != "snapshot format v9.0.0, binary v12.0.0" {
+				t.Fatalf("note %q", notes[0])
 			}
 		})
 	}

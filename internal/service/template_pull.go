@@ -48,6 +48,10 @@ type TemplateArtifactPuller struct {
 	docker       TemplateArtifactPullDocker
 	templatesDir string
 	logger       *slog.Logger
+	// formats describes a pulled snapshot whose artifact names no format.
+	// Set at wiring (Service.AttachTemplateArtifactPuller or
+	// SetTemplateSnapshotFormats), before any pull; nil describes nothing.
+	formats TemplateSnapshotFormats
 }
 
 // NewTemplateArtifactPuller mirrors NewTemplateArtifactPusher: returns
@@ -83,7 +87,17 @@ func NewTemplateArtifactPuller(d TemplateArtifactPullDocker, templatesDir string
 // On any failure, the .partial directory is removed before return so the
 // next call starts clean. Row state is untouched — the puller is purely
 // "make local files match registry_ref", not a state-machine driver.
+// EnsureTemplateLocal's pull (pullOnce with a format) also learns the
+// snapshot's format.
 func (p *TemplateArtifactPuller) PullOnce(ctx context.Context, tpl *models.Template) error {
+	return p.pullOnce(ctx, tpl, nil)
+}
+
+// pullOnce is PullOnce. With format set, it also learns the pulled
+// snapshot's format into *format (pulledSnapshotFormat), from the checked
+// staging copy, before the files go into place; "" when unknown. The
+// caller reads it only when the pull worked.
+func (p *TemplateArtifactPuller) pullOnce(ctx context.Context, tpl *models.Template, format *string) error {
 	if p == nil {
 		return errors.New("template pull disabled (puller is nil)")
 	}
@@ -190,6 +204,9 @@ func (p *TemplateArtifactPuller) PullOnce(ctx context.Context, tpl *models.Templ
 		return fmt.Errorf("template pull %s: snapshot checksum mismatch (got %s, want %s) — registry or row state is corrupt",
 			id, gotChecksum, wantChecksum)
 	}
+	if format != nil {
+		*format = p.pulledSnapshotFormat(ctx, tpl, manifest, partial)
+	}
 
 	// All checks passed. Rename the staging dir into place. os.Rename
 	// across the same filesystem is atomic; we MkdirAll the parent
@@ -209,6 +226,35 @@ func (p *TemplateArtifactPuller) PullOnce(ctx context.Context, tpl *models.Templ
 			"template", id, "registry_ref", ref)
 	}
 	return nil
+}
+
+// pulledSnapshotFormat is the format of a pulled snapshot whose files in
+// partial were just checked against the row's checksum: the manifest's,
+// when the manifest names that same snapshot, else what this node's binary
+// describes. Unknown when neither answers. A row with no checksum learns
+// nothing: its files were checked only against the manifest that came with
+// them, and a format is kept only tied to the row's checksum (A1's rule:
+// only bytes checked against the row are described).
+func (p *TemplateArtifactPuller) pulledSnapshotFormat(ctx context.Context, tpl *models.Template, manifest TemplateArtifactManifest, partial string) string {
+	checksum := strings.TrimSpace(tpl.SnapshotChecksum)
+	if checksum == "" {
+		return ""
+	}
+	if format := strings.TrimSpace(manifest.SnapshotFormat); format != "" && strings.TrimSpace(manifest.SnapshotChecksum) == checksum {
+		return format
+	}
+	if p.formats == nil {
+		return ""
+	}
+	format, err := p.formats.DescribeTemplateSnapshot(ctx, filepath.Join(partial, snapshotStateFilename), checksum)
+	if err != nil {
+		if p.logger != nil {
+			p.logger.Warn("template pull: snapshot format not described; the next start asks again",
+				"template", tpl.ID, "error", err)
+		}
+		return ""
+	}
+	return format
 }
 
 // templateLocalFilesPresent is the fast-path skip: a node that built or
@@ -474,12 +520,30 @@ func (s *Service) EnsureTemplateLocal(ctx context.Context, tpl *models.Template)
 	if entry.ready.Load() {
 		return nil
 	}
-	if err := s.templateArtifactPuller.PullOnce(ctx, tpl); err != nil {
+	// A real pull of a row with no format yet learns the snapshot's format
+	// too. It goes on the row, tied to the row's checksum, and on tpl,
+	// which the resolver hands to this create, so neither this create nor
+	// the next start has to describe it. Only a known format is written.
+	// A failed write leaves the row's format unknown, which is never judged
+	// and which the next start's sweep describes, so the pull still works.
+	var format string
+	var learn *string
+	if tpl.SnapshotFormat == "" {
+		learn = &format
+	}
+	if err := s.templateArtifactPuller.pullOnce(ctx, tpl, learn); err != nil {
 		templatePullFailedTotal.Add(1)
 		return err
 	}
 	templatePullSucceededTotal.Add(1)
 	entry.ready.Store(true)
+	if format != "" {
+		if _, err := s.store.RecordTemplateSnapshotFormat(ctx, id, tpl.SnapshotChecksum, format); err != nil {
+			s.logger.Warn("template pull: snapshot format not recorded; the next start describes it",
+				"template_id", id, "error", err)
+		}
+		tpl.SnapshotFormat = format
+	}
 	return nil
 }
 
@@ -510,6 +574,7 @@ func (s *Service) AttachTemplateArtifactPuller(p *TemplateArtifactPuller) {
 	if p == nil {
 		return
 	}
+	p.formats = s.templateFormats
 	s.templateArtifactPuller = p
 }
 

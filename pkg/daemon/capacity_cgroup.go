@@ -22,6 +22,13 @@ import (
 // applied after this and still win. A limit that cannot be read stops the
 // boot, as C7's own check does: admission sized from the machine is the
 // bug this fixes.
+//
+// With SB_FIRECRACKER_SNAPSHOT_IO_CGROUP on, the probe reads the group's
+// working set: its inactive file pages count as free. The snapshot I/O
+// helper's cgroup is under the sandboxes' (the chart sets the setting only
+// with Firecracker on KVM), so the page cache of every stop and start would
+// otherwise read as memory in use and refuse creates the kernel has room
+// for. Off, the probe is the one it was before the setting.
 func capacityFromCgroupParent(cfg config.Config, logger *slog.Logger, host capacity.HostInfo, probe capacity.MemProbe) (capacity.HostInfo, capacity.MemProbe, error) {
 	if cfg.ContainerdCgroupParent == "" {
 		return host, probe, nil
@@ -40,5 +47,10 @@ func capacityFromCgroupParent(cfg config.Config, logger *slog.Logger, host capac
 		"cpu_cores", clamped.CPUCores,
 		"memory_mb", clamped.MemoryTotalMB,
 	)
+	if cfg.FirecrackerSnapshotIOCgroup && l.MemoryBytes > 0 {
+		logger.Info("capacity: free memory under the sandboxes' cgroup counts its inactive page cache as free (SB_FIRECRACKER_SNAPSHOT_IO_CGROUP)",
+			"cgroup", l.MemoryPath)
+		return clamped, capacity.NewCgroupWorkingSetProbe(cntr.CgroupRoot, l, probe), nil
+	}
 	return clamped, capacity.NewCgroupMemProbe(cntr.CgroupRoot, l, probe), nil
 }

@@ -127,7 +127,10 @@ func (s *Service) finishSandboxVolumeDeletes(ctx context.Context, sandboxID stri
 			// delete yet: retry briefly off the destroy's path. One node's
 			// SQLite has no lag, so there the holder is real.
 			if s.cfg.EnableCluster {
-				go s.retrySandboxVolumeDelete(sandboxID, vol)
+				// The delays are read here, not in the retry, so a test that
+				// swaps them back after this call is ordered after the read.
+				delays := deleteWithSandboxRetryDelays
+				s.volumeDeleteRetries.Go(func() { s.retrySandboxVolumeDelete(sandboxID, vol, delays) })
 			}
 		case errors.Is(err, store.ErrNotFound):
 			// A concurrent destroy already deleted it.
@@ -139,13 +142,13 @@ func (s *Service) finishSandboxVolumeDeletes(ctx context.Context, sandboxID stri
 }
 
 // retrySandboxVolumeDelete retries finishSandboxVolumeDeletes' delete of
-// one volume while it still looks attached, with deleteWithSandboxRetryDelays
-// between tries. It stops once the row is gone or another error says the
-// sweep should handle it.
-func (s *Service) retrySandboxVolumeDelete(sandboxID string, vol models.Volume) {
+// one volume while it still looks attached, waiting each of delays (the
+// caller's copy of deleteWithSandboxRetryDelays) before a try. It stops
+// once the row is gone or another error says the sweep should handle it.
+func (s *Service) retrySandboxVolumeDelete(sandboxID string, vol models.Volume, delays []time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	for _, delay := range deleteWithSandboxRetryDelays {
+	for _, delay := range delays {
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():

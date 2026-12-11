@@ -150,7 +150,7 @@ type RootHelperResult struct {
 // skips the downgrade check (a rollback).
 func InstallRootHelper(fromDir, dir string, allowOlder bool) (RootHelperResult, error) {
 	if err := checkRootOnlyFolder(fromDir); err != nil {
-		return RootHelperResult{}, err
+		return RootHelperResult{}, fmt.Errorf("root helper: the staged helper must sit in root's own folder: %w", err)
 	}
 	inst, signed, err := verifyRootHelper(fromDir, dir, allowOlder)
 	if err != nil {
@@ -175,14 +175,14 @@ func InstallRootHelper(fromDir, dir string, allowOlder bool) (RootHelperResult, 
 		if err := writeFileAtomic(tmp, f.data, 0o644); err != nil {
 			return res, err
 		}
-		err := swapIn(tmp, filepath.Join(dir, f.name))
+		err := swapIn(tmp, filepath.Join(dir, f.name), f.name)
 		_ = os.Remove(tmp)
 		if err != nil {
 			return res, err
 		}
 		_ = os.Chmod(filepath.Join(dir, f.name), 0o644) // data, not a program
 	}
-	if err := swapIn(inst.Path, filepath.Join(dir, rootswap.BinaryName)); err != nil {
+	if err := swapIn(inst.Path, filepath.Join(dir, rootswap.BinaryName), roleRootd); err != nil {
 		return res, err
 	}
 	res.Changed = true
@@ -193,25 +193,25 @@ func InstallRootHelper(fromDir, dir string, allowOlder bool) (RootHelperResult, 
 // process's user) owns or can write, or that a link leads to.
 func checkRootOnlyFolder(dir string) error {
 	if !filepath.IsAbs(dir) {
-		return fmt.Errorf("root helper: %s: want an absolute path", dir)
+		return fmt.Errorf("%s: want an absolute path", dir)
 	}
 	dir = filepath.Clean(dir)
 	owner := uint32(os.Geteuid())
 	for at := dir; ; at = filepath.Dir(at) {
 		st, err := os.Lstat(at)
 		if err != nil {
-			return fmt.Errorf("root helper: %w", err)
+			return err
 		}
 		uid, mode := statOwner(st)
 		switch {
 		case st.Mode()&os.ModeSymlink != 0:
-			return fmt.Errorf("root helper: %s is a link", at)
+			return fmt.Errorf("%s is a link", at)
 		case !st.IsDir():
-			return fmt.Errorf("root helper: %s is not a folder", at)
+			return fmt.Errorf("%s is not a folder", at)
 		case uid != 0 && uid != owner:
-			return fmt.Errorf("root helper: %s belongs to uid %d; the staged helper must sit in root's own folder", at, uid)
+			return fmt.Errorf("%s belongs to uid %d, not root", at, uid)
 		case mode&0o022 != 0 && !(at != dir && mode&os.ModeSticky != 0):
-			return fmt.Errorf("root helper: %s can be written by others", at)
+			return fmt.Errorf("%s can be written by others", at)
 		}
 		if at == "/" {
 			return nil

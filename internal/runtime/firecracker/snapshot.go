@@ -65,6 +65,12 @@ type TemplateSnapshotResult struct {
 	// is at the request's OutOverlayPath. The checksum then has its third
 	// part, the image's digest.
 	RootOverlay bool
+	// SnapshotFormat is the Firecracker snapshot format the snapshot is in:
+	// the format of the binary that ran the template's VM, read as Create
+	// reads a VM's (startedSnapshotFormat). Unknown when no probe had
+	// worked or the binary's file changed around the VM's start; the
+	// daemon's next start asks the binary about the file instead.
+	SnapshotFormat firecracker.SnapshotFormat
 }
 
 // snapshotVMMIDPrefix scopes the synthetic sandbox ID used for the
@@ -214,7 +220,13 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 		}
 	}()
 
-	// Step 5: start the VMM and wait for its API socket.
+	// Step 5: start the VMM and wait for its API socket. The snapshot is
+	// in the format of the binary this VM runs: the latch is read before
+	// the process starts and checked against the binary's file once the
+	// socket is up, as Create does for a VM (snapshot_format.go). Read any
+	// earlier, a binary swapped as the VMM starts would be recorded under
+	// the old file's format.
+	formatProbe := d.latchedProbe()
 	if err := handle.Start(ctx); err != nil {
 		return nil, fmt.Errorf("firecracker snapshot: vmm start: %w", err)
 	}
@@ -223,6 +235,7 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 		return nil, fmt.Errorf("firecracker snapshot: wait api socket: %w (stderr: %s)",
 			err, handle.StderrTail())
 	}
+	snapshotFormat := d.startedSnapshotFormat(formatProbe)
 
 	// Step 6: REST orchestration. Order mirrors Create's configureVMM,
 	// with three differences:
@@ -381,7 +394,8 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 	// Step 11: write the snapshot. SnapshotType=Full because there is
 	// no base snapshot to diff against. Diff snapshots are a Phase 4+
 	// optimization (per-clone deltas above the shared template state).
-	if err := d.createSnapshotArtifacts(ctx, client, handle.RunDir(), req.OutMemoryPath, req.OutStatePath); err != nil {
+	sums, err := d.createSnapshotArtifacts(ctx, client, handle.RunDir(), req.OutMemoryPath, req.OutStatePath)
+	if err != nil {
 		// On failure, drop any partial artifact files — better to have
 		// no snapshot.memory than a half-written one that integrity
 		// verification would reject hours later.
@@ -440,19 +454,11 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 	}
 	released = true
 
-	// Step 13: integrity. Hash both artifacts so a later load can
-	// detect bit-rot or tampering. We use streaming sha256 (constant
-	// memory regardless of file size — the memory snapshot can be GiB).
-	memDigest, memSize, err := hashFile(req.OutMemoryPath)
-	if err != nil {
-		dropOutputs()
-		return nil, fmt.Errorf("firecracker snapshot: hash memory: %w", err)
-	}
-	stateDigest, stateSize, err := hashFile(req.OutStatePath)
-	if err != nil {
-		dropOutputs()
-		return nil, fmt.Errorf("firecracker snapshot: hash state: %w", err)
-	}
+	// Step 13: integrity. Both artifacts' digests, so a later load can
+	// detect bit-rot or tampering. Step 11 made them as it wrote the
+	// files (createSnapshotArtifacts): streaming sha256, constant memory.
+	memDigest, memSize := sums.mem.digest, sums.mem.size
+	stateDigest, stateSize := sums.state.digest, sums.state.size
 	checksum := formatSnapshotChecksum(memDigest, stateDigest)
 	if rootOverlay {
 		overlayDigest, err := overlayImageDigest(req.OutOverlayPath)
@@ -469,6 +475,7 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 		Checksum:        checksum,
 		NestedVirt:      string(d.hostNestedVirt()),
 		RootOverlay:     rootOverlay,
+		SnapshotFormat:  snapshotFormat,
 	}, nil
 }
 
@@ -482,7 +489,14 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 // ignored. Passing data=nil omits the data field via json's "omitempty" on a
 // *json.RawMessage built from the marshal.
 func (d *Driver) sendVsockOp(ctx context.Context, socketPath string, guestCID uint32, op string, data any) error {
-	conn, cancel, err := d.openVsockOp(ctx, socketPath, guestCID, op, data)
+	return d.sendVsockOpWithin(ctx, defaultVsockOpTimeout, socketPath, guestCID, op, data)
+}
+
+// sendVsockOpWithin is sendVsockOp bounded by budget instead of the
+// default: a KVM stop's pre_snapshot, which takes its time from
+// guestWaitBudget.
+func (d *Driver) sendVsockOpWithin(ctx context.Context, budget time.Duration, socketPath string, guestCID uint32, op string, data any) error {
+	conn, cancel, err := d.openVsockOpWithin(ctx, budget, socketPath, guestCID, op, data)
 	if err != nil {
 		return err
 	}
@@ -514,11 +528,6 @@ type deadlineConn interface {
 	SetDeadline(time.Time) error
 }
 
-// openVsockOp opens an op with the default budget.
-func (d *Driver) openVsockOp(ctx context.Context, socketPath string, guestCID uint32, op string, data any) (io.ReadWriteCloser, context.CancelFunc, error) {
-	return d.openVsockOpWithin(ctx, defaultVsockOpTimeout, socketPath, guestCID, op, data)
-}
-
 // openVsockOpWithin marshals {"op":<op>,"data":<data>}, dials the guest
 // agent through Firecracker's host-side vsock proxy and writes the line. The
 // caller reads the ack, then closes the conn and calls cancel.
@@ -528,6 +537,8 @@ func (d *Driver) openVsockOp(ctx context.Context, socketPath string, guestCID ui
 // op with a longer budget, such as a flush of a lot of dirty data, moves the
 // conn's deadline out to its budget (or the caller's deadline, if sooner);
 // without that, every op's ack had 2 s, whatever budget the caller gave.
+// The budget runs from before the connect, so a slow connect takes from it:
+// a KVM stop's waits must each stay within what guestWaitBudget gave them.
 func (d *Driver) openVsockOpWithin(ctx context.Context, budget time.Duration, socketPath string, guestCID uint32, op string, data any) (io.ReadWriteCloser, context.CancelFunc, error) {
 	payload := struct {
 		Op   string          `json:"op"`
@@ -544,6 +555,7 @@ func (d *Driver) openVsockOpWithin(ctx context.Context, budget time.Duration, so
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshal op: %w", err)
 	}
+	start := time.Now()
 	dialCtx, cancel := context.WithTimeout(ctx, min(budget, defaultVsockOpTimeout))
 	conn, err := d.vsockDial.Dial(dialCtx, socketPath, guestCID, defaultVsockPort)
 	if err != nil {
@@ -551,7 +563,7 @@ func (d *Driver) openVsockOpWithin(ctx context.Context, budget time.Duration, so
 		return nil, nil, fmt.Errorf("dial cid=%d: %w", guestCID, err)
 	}
 	if dc, ok := conn.(deadlineConn); ok && budget > defaultVsockOpTimeout {
-		deadline := time.Now().Add(budget)
+		deadline := start.Add(budget)
 		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 			deadline = ctxDeadline
 		}
@@ -569,7 +581,23 @@ func (d *Driver) openVsockOpWithin(ctx context.Context, budget time.Duration, so
 	return conn, cancel, nil
 }
 
-func (d *Driver) createSnapshotArtifacts(ctx context.Context, client VMMClient, runDir, outMemPath, outStatePath string) error {
+// snapshotSums are the sha256 digests and sizes of a snapshot's memory and
+// state files.
+type snapshotSums struct{ mem, state fileSum }
+
+// createSnapshotArtifacts has the VMM write its snapshot to outMemPath and
+// outStatePath, and returns the two files' digests. Under the jailer it
+// hashes each file as it copies it out of the chroot, so the copy is never
+// read back.
+func (d *Driver) createSnapshotArtifacts(ctx context.Context, client VMMClient, runDir, outMemPath, outStatePath string) (snapshotSums, error) {
+	return d.createSnapshotArtifactsIn(ctx, client, runDir, outMemPath, outStatePath, d.newFileBatch())
+}
+
+// createSnapshotArtifactsIn is createSnapshotArtifacts with the operation's
+// snapshot I/O batch (nil with the setting off). Under the jailer the two
+// copies out of the chroot join it and it runs: a stop's disks, already in
+// it, are copied in the same helper start.
+func (d *Driver) createSnapshotArtifactsIn(ctx context.Context, client VMMClient, runDir, outMemPath, outStatePath string, batch *fileBatch) (snapshotSums, error) {
 	memAPIPath := outMemPath
 	stateAPIPath := outStatePath
 	memHostPath := outMemPath
@@ -596,24 +624,53 @@ func (d *Driver) createSnapshotArtifacts(ctx context.Context, client VMMClient, 
 		SnapshotPath: stateAPIPath,
 		MemFilePath:  memAPIPath,
 	}); err != nil {
-		return fmt.Errorf("CreateSnapshot: %w", err)
+		return snapshotSums{}, fmt.Errorf("CreateSnapshot: %w", err)
 	}
 	if !d.cfg.UseJailer {
-		return nil
+		return hashSnapshotFiles(outMemPath, outStatePath)
 	}
 	if d.split != nil {
 		// firecracker wrote both as the jailer's user: the helper lets
 		// sandboxd read them, and sandboxd copies them out.
-		return d.splitCopyOut(ctx, runDir, chrootFile{rootpolicy.FirecrackerSavedMemory, outMemPath},
-			chrootFile{rootpolicy.FirecrackerSavedState, outStatePath})
+		if err := d.splitCopyOut(ctx, runDir, chrootFile{rootpolicy.FirecrackerSavedMemory, outMemPath},
+			chrootFile{rootpolicy.FirecrackerSavedState, outStatePath}); err != nil {
+			return snapshotSums{}, err
+		}
+		return hashSnapshotFiles(outMemPath, outStatePath)
 	}
-	if err := copyFile(memHostPath, outMemPath); err != nil {
-		return fmt.Errorf("copy snapshot memory out of jailer chroot: %w", err)
+	if batch != nil {
+		mem := batch.add("copy snapshot memory out of jailer chroot", fileOp{Op: opCopyHash, Src: memHostPath, Dst: outMemPath})
+		state := batch.add("copy snapshot state out of jailer chroot", fileOp{Op: opCopyHash, Src: stateHostPath, Dst: outStatePath})
+		sums, err := d.runFileBatch(batch)
+		if err != nil {
+			return snapshotSums{}, err
+		}
+		return snapshotSums{mem: sums[mem], state: sums[state]}, nil
 	}
-	if err := copyFile(stateHostPath, outStatePath); err != nil {
-		return fmt.Errorf("copy snapshot state out of jailer chroot: %w", err)
+	mem, err := copyFileHashed(memHostPath, outMemPath)
+	if err != nil {
+		return snapshotSums{}, fmt.Errorf("copy snapshot memory out of jailer chroot: %w", err)
 	}
-	return nil
+	state, err := copyFileHashed(stateHostPath, outStatePath)
+	if err != nil {
+		return snapshotSums{}, fmt.Errorf("copy snapshot state out of jailer chroot: %w", err)
+	}
+	return snapshotSums{mem: mem, state: state}, nil
+}
+
+// hashSnapshotFiles hashes a snapshot's memory and state files where no
+// copy hashed them: the VMM wrote them in place (no jailer), or split
+// mode's copy-out made them.
+func hashSnapshotFiles(memPath, statePath string) (snapshotSums, error) {
+	var s snapshotSums
+	var err error
+	if s.mem.digest, s.mem.size, err = hashFile(memPath); err != nil {
+		return snapshotSums{}, fmt.Errorf("hash memory: %w", err)
+	}
+	if s.state.digest, s.state.size, err = hashFile(statePath); err != nil {
+		return snapshotSums{}, fmt.Errorf("hash state: %w", err)
+	}
+	return s, nil
 }
 
 // allocateSparse creates (or truncates) path to be sizeBytes long
@@ -639,19 +696,31 @@ func allocateSparse(path string, sizeBytes int64) error {
 
 // hashFile streams a file through SHA256 and returns the hex digest and
 // the byte count. Constant memory — the memory snapshot can be several
-// GiB on a large template; a one-shot Read would OOM.
+// GiB on a large template; a one-shot Read would OOM. It reads only the
+// file's data, asking for it ahead (readAhead), and hashes the holes as
+// the zeros they hold (readSparse): the digest of a plain read, without a
+// page of zeros cached per hole.
 func hashFile(path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", 0, fmt.Errorf("open %s: %w", path, err)
 	}
 	defer f.Close()
-	h := sha256.New()
-	n, err := io.Copy(h, f)
+	info, err := statFile(f)
 	if err != nil {
+		return "", 0, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, fmt.Errorf("read %s: not a regular file", path)
+	}
+	h := sha256.New()
+	size := info.Size()
+	ranges := dataRanges(f, size)
+	src := &readAhead{f: f, r: readerOf(f), ranges: ranges}
+	if err := readSparse(src, ranges, size, h, nil); err != nil {
 		return "", 0, fmt.Errorf("read %s: %w", path, err)
 	}
-	return hex.EncodeToString(h.Sum(nil)), n, nil
+	return hex.EncodeToString(h.Sum(nil)), size, nil
 }
 
 // formatSnapshotChecksum joins the memory and state digests into the
@@ -706,11 +775,17 @@ func parseSnapshotChecksum(s string) (memHex, stateHex string, err error) {
 // (open() race, disk hiccup) and a rebuild-on-transient would churn
 // healthy templates.
 func verifySnapshotChecksum(memPath, statePath, expected string) error {
+	return verifySnapshotDigests(memPath, statePath, expected, hashFile)
+}
+
+// verifySnapshotDigests is verifySnapshotChecksum with hash in place of
+// hashFile: the snapshot I/O helper's digests (Driver.restoreFiles).
+func verifySnapshotDigests(memPath, statePath, expected string, hash func(path string) (string, int64, error)) error {
 	wantMem, wantState, err := parseSnapshotChecksum(expected)
 	if err != nil {
 		return err
 	}
-	gotMem, _, err := hashFile(memPath)
+	gotMem, _, err := hash(memPath)
 	if err != nil {
 		return fmt.Errorf("hash memory: %w", err)
 	}
@@ -718,7 +793,7 @@ func verifySnapshotChecksum(memPath, statePath, expected string) error {
 		return fmt.Errorf("memory file %s digest=%s expected=%s: %w",
 			memPath, gotMem, wantMem, models.ErrSnapshotCorrupt)
 	}
-	gotState, _, err := hashFile(statePath)
+	gotState, _, err := hash(statePath)
 	if err != nil {
 		return fmt.Errorf("hash state: %w", err)
 	}

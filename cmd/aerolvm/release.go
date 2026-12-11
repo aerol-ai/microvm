@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,7 +29,9 @@ Usage: aerolvm release pull <version> [-o <file>.tgz] [--arch amd64,arm64] [--re
 
 pull downloads the release's checksums.txt, then sandboxd, toolboxd and
 caddy for every Linux CPU type the release builds (or only --arch), and its
-release.json. Each file is checked against checksums.txt as it downloads;
+release.json; and firecracker, jailer and the guest kernel for those CPU
+types when release.json says the release ships them. Each file is checked
+against checksums.txt as it downloads;
 one mismatch stops the pull and nothing is written. The bundle also holds
 checksums.txt and the SLSA provenance (<version>.intoto.jsonl) unchanged,
 and a manifest.json with every file's SHA-256 and the bundle format.
@@ -151,17 +154,34 @@ func (a *app) pullRelease(ctx context.Context, f *releaseFetcher, version string
 	if err := add(checksumsName); err != nil {
 		return nil, 0, err
 	}
-	for _, name := range set.sortedFiles() {
+	fetch := func(name string) error {
 		a.note("aerolvm: downloading %s", name)
 		if _, err := f.download(ctx, version, name, filepath.Join(tmp, name), files[name], upgradewire.MaxUploadBytes); err != nil {
+			return err
+		}
+		return add(name)
+	}
+	var meta *release.Metadata
+	for _, name := range set.sortedFiles() {
+		if err := fetch(name); err != nil {
 			return nil, 0, err
 		}
 		if name == release.FileName {
-			if _, err := readMeta(filepath.Join(tmp, name), version); err != nil {
+			if meta, err = readMeta(filepath.Join(tmp, name), version); err != nil {
 				return nil, 0, err
 			}
 		}
-		if err := add(name); err != nil {
+	}
+	// release.json says whether the Firecracker files come too.
+	have := maps.Clone(files)
+	if err := pickFirecrackerFiles(files, sums, meta); err != nil {
+		return nil, 0, fmt.Errorf("release %s: %w", version, err)
+	}
+	for _, name := range set.sortedFiles() {
+		if _, done := have[name]; done {
+			continue
+		}
+		if err := fetch(name); err != nil {
 			return nil, 0, err
 		}
 	}
