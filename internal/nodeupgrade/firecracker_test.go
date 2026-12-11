@@ -938,29 +938,39 @@ func TestResolvePathsFirecracker(t *testing.T) {
 }
 
 // An upgrade, run as a rollout runs it (a clean process environment, the
-// paths from ResolvePaths), carries the Firecracker files on a node whose
-// switch and paths are only in cluster.env, as the Terraform bootstrap and
-// Ansible write them. Read from sandboxd.env alone, every such node
-// skipped all four ("this node runs no Firecracker on the KVM backend")
-// and never got the new release's Firecracker.
-func TestUpgradeFindsFirecrackerInClusterEnv(t *testing.T) {
+// paths from ResolvePaths), carries the Firecracker files wherever systemd
+// hands sandboxd the switch and paths: cluster.env, where the Terraform
+// bootstrap and Ansible write them, or local.env, where the docs put
+// Firecracker set up by hand. Read from sandboxd.env alone, every such
+// node skipped all four ("this node runs no Firecracker on the KVM
+// backend") and never got the new release's Firecracker. A later file
+// wins, in systemd's order: sandboxd.env, cluster.env, local.env.
+func TestUpgradeFindsFirecrackerInTheNodeEnvFiles(t *testing.T) {
 	old, next := newFCSet("v1.15.1"), newFCSet("v1.18.0")
 	// @ is the rig's folder; the files sit where withFirecracker puts them.
 	const (
 		on    = "SB_ENABLE_FIRECRACKER=true\n"
+		off   = "SB_ENABLE_FIRECRACKER=false\n"
+		port  = "SB_API_PORT=21212\n"
 		paths = "SB_FIRECRACKER_BINARY=@/usr-local-bin/firecracker\nSB_JAILER_BINARY=@/usr-local-bin/jailer\nSB_FIRECRACKER_KERNEL=@/usr-local-lib-aerolvm-firecracker/vmlinux\n"
 		other = "SB_FIRECRACKER_BINARY=@/elsewhere/firecracker\nSB_JAILER_BINARY=@/elsewhere/jailer\nSB_FIRECRACKER_KERNEL=@/elsewhere/vmlinux\n"
 	)
 	for _, tc := range []struct {
-		name, sandboxdEnv, clusterEnv string // "" is no file
-		swapped                       bool
+		name, sandboxdEnv, clusterEnv, localEnv string // "" is no file
+		swapped                                 bool
 	}{
-		{"the switch and paths only in cluster.env", "SB_API_PORT=21212\n", on + paths, true},
-		{"the paths only in cluster.env", on, paths, true},
-		{"cluster.env's paths win over sandboxd.env's", on + other, paths, true},
-		{"cluster.env turns it off", on + paths, "SB_ENABLE_FIRECRACKER=false\n", false},
-		{"no cluster.env: sandboxd.env alone, as before", on + paths, "", true},
-		{"neither file turns it on", paths, "SB_API_PORT=21212\n", false},
+		{"the switch and paths only in cluster.env", port, on + paths, "", true},
+		{"the paths only in cluster.env", on, paths, "", true},
+		{"cluster.env's paths win over sandboxd.env's", on + other, paths, "", true},
+		{"cluster.env turns it off", on + paths, off, "", false},
+		{"no cluster.env: sandboxd.env alone, as before", on + paths, "", "", true},
+		{"neither file turns it on", paths, port, "", false},
+		{"the switch and paths only in local.env (set up by hand)", port, "", on + paths, true},
+		{"local.env's paths win over cluster.env's", on, other, paths, true},
+		{"local.env turns it off over cluster.env", port, on + paths, off, false},
+		{"local.env turns it on over cluster.env", port + paths, off, on, true},
+		{"local.env turns it off over sandboxd.env", on + paths, "", off, false},
+		{"a local.env without Firecracker settings changes nothing", port, on + paths, port, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pinned(t, old)
@@ -969,7 +979,7 @@ func TestUpgradeFindsFirecrackerInClusterEnv(t *testing.T) {
 			for _, role := range fcRoles {
 				fc[role] = r.u.rolePath(role)
 			}
-			for name, body := range map[string]string{"sandboxd.env": tc.sandboxdEnv, "cluster.env": tc.clusterEnv} {
+			for name, body := range map[string]string{"sandboxd.env": tc.sandboxdEnv, "cluster.env": tc.clusterEnv, "local.env": tc.localEnv} {
 				if body != "" {
 					writeFile(t, filepath.Join(filepath.Dir(r.paths.EnvFile), name), []byte(strings.ReplaceAll(body, "@", r.dir)))
 				}
