@@ -340,8 +340,9 @@ warm pool (`containerd.pool.enabled`). What changes for them:
 - **Firecracker.** A node with `with_firecracker` also gets `install.sh
   --with-firecracker`. That lets sandboxd write in `/srv/jailer`, puts the
   guest kernel in a folder only root writes, and makes the `sandboxd-jailer`
-  user. The bootstrap still downloads this cluster's own Firecracker files
-  (section 2d). The default `firecracker.kernel_path` becomes
+  user. `install.sh` also installs its pinned Firecracker files, and the
+  bootstrap puts your own in place where you set a URL (section 2d; see
+  "Onboarding Firecracker nodes"). The default `firecracker.kernel_path` becomes
   `/usr/local/lib/aerolvm-firecracker/vmlinux`, because the helper refuses a
   kernel in a folder sandboxd writes. The default `firecracker.mkfs_bin`
   becomes `/usr/sbin/mkfs.ext4`: `/sbin` is a link on Ubuntu, Debian and
@@ -387,7 +388,8 @@ The plan fails, and lists each problem, when split is set with:
 ### Download mirror
 
 The bootstrap downloads `install.sh`, the cluster scripts, and on containerd
-nodes the CNI plugins and BuildKit (and Firecracker where you turn it on).
+nodes the CNI plugins and BuildKit (and your own Firecracker files where you
+set their URLs).
 Most of these come from GitHub release downloads, and those can fail for
 hours while GitHub's status page stays green. That happened on 2026-11-09: a
 GitHub `504` on the CNI plugins stopped the bootstrap on two servers and the
@@ -402,13 +404,16 @@ download_mirror = "https://aerolvm-downloads.s3.us-east-1.amazonaws.com"
 - **What happens.** Each file is tried at its own source first, with a few
   quick retries. If that fails, the same file is fetched from the mirror: AerolVM
   release files from `aerolvm/<tag>/` (the mirror's `aerolvm/latest.txt`
-  names the latest release), and the CNI plugins, BuildKit and Firecracker
-  from `deps/<project>/<version>/`. A URL the mirror has no copy of (your own
-  `install_script_url` server, a presigned bucket URL, the Firecracker CI
-  kernel) is downloaded as before.
+  names the latest release), and the CNI plugins, BuildKit and a Firecracker
+  URL on GitHub's release downloads from `deps/<project>/<version>/`. A URL
+  the mirror has no copy of (your own `install_script_url` server, a
+  presigned bucket URL, your own kernel) is downloaded as before.
 - **Checks.** The CNI plugins and BuildKit are checked against the SHA-256
-  values pinned in `install.sh`, whichever source served them. Firecracker is
-  checked against its own `.sha256.txt`, as before.
+  values pinned in `install.sh`, whichever source served them. Your own
+  Firecracker files are checked against the SHA-256 you set with each URL.
+- **Firecracker's pinned files** are not the bootstrap's to download:
+  `install.sh` installs them, checked against its own SHA-256 pins, and falls
+  back to its own mirror (below).
 - **The mirror.** The public one above is filled by `scripts/mirror-sync.sh`
   and by each release (`.github/workflows/release.yml`). You can run your own
   copy of it and point `download_mirror` there.
@@ -444,9 +449,12 @@ making operators smuggle everything through `extra_user_data`.
 2. Fill the `firecracker` object in `config/terraform.tfvars`.
 3. Choose one of three bootstrap modes:
 
-- **Upstream auto-install (default)**: leave `firecracker.binary_url`, `jailer_url`, and `kernel_url` empty and keep `auto_install_artifacts = true` (default). Bootstrap downloads the arch-matched Firecracker release tarball and the spec.ccfc.min guest kernel for the cluster's homogeneous arch (`x86_64` on amd64 metal, `aarch64` on Graviton). Pins match Ansible `configure-ops.yml` (`version`, `kernel_ci_version`, `kernel_version` are overridable).
-- **Custom artifact URLs**: set `firecracker.binary_url`, `firecracker.jailer_url`, and `firecracker.kernel_url` (and optional `kernel_config_url`). Bootstrap curls those instead of upstream.
+- **`install.sh`'s pins (default)**: leave `firecracker.binary_url`, `jailer_url`, and `kernel_url` empty and keep `auto_install_artifacts = true` (default). The bootstrap passes `--with-firecracker` and the node's `binary_path`, `jailer_path` and `kernel_path` to `install.sh`, which installs the Firecracker release, jailer, guest kernel and kernel config it pins for the node's CPU type (x86_64 or aarch64), each checked against a pinned SHA-256, with its own download mirror as a fallback. Terraform names no Firecracker version, so a new pin in `install.sh` changes no node's start script and replaces no node; move running nodes to new pins with `aerolvm upgrade`. `firecracker.version`, `kernel_ci_version` and `kernel_version` are refused at plan time: they are no longer read.
+- **Custom artifact URLs**: set `firecracker.binary_url`, `firecracker.jailer_url`, and `firecracker.kernel_url` (and optional `kernel_config_url`), each with its SHA-256 in `binary_sha256`, `jailer_sha256`, `kernel_sha256` and `kernel_config_sha256` (64 lowercase hex digits). `kernel_config_sha256` is needed with `kernel_url` alone too, since the bootstrap then downloads `<kernel_url>.config`. The bootstrap downloads each file and stops if it does not match its SHA-256. A URL without its SHA-256 (or a SHA-256 without its URL) fails `terraform plan`. A URL you set replaces that one file; with `binary_url` or `kernel_url` empty, `install.sh` first installs its pinned files, and yours go over them.
 - **Pre-baked AMI**: set `auto_install_artifacts = false`, leave URLs empty, and ship binaries/kernel at `firecracker.binary_path`, `firecracker.jailer_path`, `firecracker.kernel_path`, and `firecracker.kernel_path + ".config"`.
+
+`install.sh --with-firecracker` needs a domain: it does not run with
+`--local`, which the bootstrap passes when `ingress.domain_name` is empty.
 
 Example:
 
@@ -455,9 +463,13 @@ default_with_firecracker = false
 
 firecracker = {
   binary_url               = "https://example.com/firecracker"
+  binary_sha256            = "<sha256 of the firecracker binary>"
   jailer_url               = "https://example.com/jailer"
+  jailer_sha256            = "<sha256 of the jailer binary>"
   kernel_url               = "https://example.com/vmlinux"
+  kernel_sha256            = "<sha256 of vmlinux>"
   kernel_config_url        = "https://example.com/vmlinux.config"
+  kernel_config_sha256     = "<sha256 of vmlinux.config>"
   kernel_path              = "/var/lib/sandboxd/firecracker/vmlinux"
   use_jailer               = true
   tap_base_cidr            = "172.16.0.0/20"
@@ -485,6 +497,47 @@ Notes:
 - `with_firecracker` is validated at plan time and may only be set on worker-capable nodes (`worker`, `server,worker`, `worker,ingress`, or `mixed`).
 - The host default runtime stays Docker; Firecracker is selected per sandbox via `runtime: "firecracker"` or template-backed create calls.
 - The bootstrap writes the runtime env only on nodes with `with_firecracker = true`, so server-only and ingress-only nodes keep the old Docker-only shape.
+
+### Moving Firecracker nodes to install.sh's pins (one time)
+
+The release that hands Firecracker's files to `install.sh`
+(plans/firecracker-v1.18-kvm.md D11) changes the start script of every node
+with `with_firecracker = true` once. Nodes use `user_data_replace_on_change`,
+so the next apply wants to replace each of them. A node without Firecracker
+renders the same start script as before and is not replaced. After this one
+time, a new Firecracker pin in `install.sh` replaces no node.
+
+1. **Never a plain `terraform apply` for this release.** Nothing in this
+   module sets `create_before_destroy`, and replacing the seed replaces
+   every node. Always apply with `-target`, and check that the plan never
+   lists `aws_instance.seed`.
+2. **Upgrade in place first** with `aerolvm upgrade`, so every node runs the
+   new release, with its Firecracker and guest kernel, before any machine
+   is replaced.
+3. **Then one Firecracker node at a time.** Empty it and delete it from the
+   cluster, then replace its machine:
+
+   ```bash
+   aerolvm drain <node> --evacuate --timeout 30m
+   aerolvm delete node <node>
+   scripts/terraform.sh plan -target='module.aerolvm.aws_instance.joiner["<node>"]'
+   scripts/terraform.sh apply -target='module.aerolvm.aws_instance.joiner["<node>"]'
+   ```
+
+   Run the `drain` again until the node runs no sandboxes. A `server` or
+   `mixed` node on the one-line join path needs a new server join token in
+   `node_join_tokens` first ("Add a node later" in the AWS docs). Wait until
+   `aerolvm get nodes` shows the node again before you start the next one.
+   `scripts/terraform.sh` runs `Terraform/root`, which calls this module as
+   `module "aerolvm"`. If you use the module by URL from your own root, write
+   `module.<name>.` with your own module name, and run `terraform` there.
+4. **The seed last.** A replaced seed runs `init` again: it starts a new
+   cluster, and every joiner is replaced with it (on the old join path, see
+   "Replacing the seed on the old path" above). So for a seed that runs
+   Firecracker, keep applying with `-target` and leave the seed to the next
+   planned rebuild. `aerolvm upgrade` has already moved it to the new
+   Firecracker in place. Until then every `terraform plan` shows the seed
+   for replacement.
 
 ### Firecracker's jailer user
 

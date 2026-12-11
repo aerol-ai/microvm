@@ -38,14 +38,6 @@ func ExplicitArchMatchesInstance(explicit, instanceType string) bool {
 	return explicit == DerivedNodeArch(instanceType)
 }
 
-// FirecrackerUpstreamArch maps cluster arch to Firecracker release bucket arch.
-func FirecrackerUpstreamArch(clusterArch string) string {
-	if clusterArch == "arm64" {
-		return "aarch64"
-	}
-	return "x86_64"
-}
-
 // HomogeneousClusterArch returns the single arch when all nodes agree, or "".
 func HomogeneousClusterArch(nodeArch map[string]string) string {
 	if len(nodeArch) == 0 {

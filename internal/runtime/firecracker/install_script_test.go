@@ -6,12 +6,16 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/aerol-ai/microvm/internal/config"
 )
@@ -751,44 +755,133 @@ func TestInstallShFirecrackerEnvironmentLoadsIntoTheDaemonConfig(t *testing.T) {
 	}
 }
 
-// install.sh, Terraform and Ansible install the same Firecracker and kernel,
-// so a node set up by hand runs what the cluster tooling is tested on.
-// Terraform and Ansible still pin one release for both CPU types, and move
-// in Release B's next PR (plans/firecracker-v1.18-kvm.md §7, B2: Terraform
-// takes install.sh's pins, Ansible pins per CPU type). Until then their
-// pins are install.sh's aarch64 ones, v1.15.1, which B2 checks per CPU
-// type.
+// install.sh, the Kubernetes image (versions.env), Terraform and Ansible
+// install the same Firecracker and kernel for each CPU type, so a node set
+// up by hand runs what the cluster tooling is tested on
+// (plans/firecracker-v1.18-kvm.md §4.7). Ansible keeps a copy of every pin
+// per CPU type, and must equal install.sh's. Terraform keeps none (D11): its
+// bootstrap hands the install to install.sh, so it must name no version,
+// and a version set in its variable must fail.
 func TestInstallShFirecrackerPinsMatchTerraformAndAnsible(t *testing.T) {
 	src := installShSource(t)
-	tf, err := os.ReadFile("../../../Terraform/variables.tf")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ansible, err := os.ReadFile("../../../Ansible/inventory/group_vars/all/defaults.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range []struct{ shVar, tfKey, ansibleKey string }{
-		{"FIRECRACKER_VERSION_AARCH64", "version", "firecracker_version"},
-		{"FIRECRACKER_KERNEL_CI_VERSION_AARCH64", "kernel_ci_version", "firecracker_kernel_ci_version"},
-		{"FIRECRACKER_KERNEL_VERSION_AARCH64", "kernel_version", "firecracker_kernel_version"},
-	} {
-		want := installShVar(t, src, p.shVar)
-		tfm := regexp.MustCompile(`(?m)^\s+` + p.tfKey + `\s+= optional\(string, "([^"]+)"\)`).FindSubmatch(tf)
-		if tfm == nil || string(tfm[1]) != want {
-			t.Errorf("Terraform firecracker.%s = %q, install.sh %s = %q", p.tfKey, tfm, p.shVar, want)
+	read := func(rel string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join("../../..", rel))
+		if err != nil {
+			t.Fatal(err)
 		}
-		am := regexp.MustCompile(`(?m)^` + p.ansibleKey + `: "([^"]+)"$`).FindSubmatch(ansible)
-		if am == nil || string(am[1]) != want {
-			t.Errorf("Ansible %s = %q, install.sh %s = %q", p.ansibleKey, am, p.shVar, want)
+		return string(b)
+	}
+
+	// versions.env and Ansible, per CPU type.
+	versions := map[string]string{}
+	for _, line := range strings.Split(read("packaging/images/versions.env"), "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok && !strings.HasPrefix(k, "#") {
+			versions[k] = v
+		}
+	}
+	var defaults struct {
+		Pins map[string]struct {
+			Version                    string   `yaml:"version"`
+			SHA256                     string   `yaml:"sha256"`
+			KernelCIVersion            string   `yaml:"kernel_ci_version"`
+			KernelVersion              string   `yaml:"kernel_version"`
+			KernelSHA256               string   `yaml:"kernel_sha256"`
+			KernelConfigSHA256         string   `yaml:"kernel_config_sha256"`
+			PreviousKernelSHA256       []string `yaml:"previous_kernel_sha256"`
+			PreviousKernelConfigSHA256 []string `yaml:"previous_kernel_config_sha256"`
+		} `yaml:"firecracker_pins"`
+		Old map[string]any `yaml:",inline"`
+	}
+	if err := yaml.Unmarshal([]byte(read("Ansible/inventory/group_vars/all/defaults.yml")), &defaults); err != nil {
+		t.Fatal(err)
+	}
+	if len(defaults.Pins) != 2 {
+		t.Errorf("Ansible firecracker_pins has CPU types %v, want x86_64 and aarch64", slices.Sorted(maps.Keys(defaults.Pins)))
+	}
+	for _, old := range []string{"firecracker_version", "firecracker_kernel_ci_version", "firecracker_kernel_version"} {
+		if _, ok := defaults.Old[old]; ok {
+			t.Errorf("Ansible still sets the single %s for both CPU types", old)
 		}
 	}
 	hexSHA := regexp.MustCompile(`^[0-9a-f]{64}$`)
-	for _, v := range []string{"FIRECRACKER_SHA256", "FIRECRACKER_KERNEL_SHA256", "FIRECRACKER_KERNEL_CONFIG_SHA256"} {
-		for _, arch := range []string{"X86_64", "AARCH64"} {
-			if got := installShVar(t, src, v+"_"+arch); !hexSHA.MatchString(got) {
-				t.Errorf("%s_%s = %q, want a SHA-256", v, arch, got)
+	for _, arch := range []struct{ sh, goarch string }{{"x86_64", "amd64"}, {"aarch64", "arm64"}} {
+		sh, env := "_"+strings.ToUpper(arch.sh), "_"+strings.ToUpper(arch.goarch)
+		pin, ok := defaults.Pins[arch.sh]
+		if !ok {
+			t.Errorf("Ansible firecracker_pins has no %s", arch.sh)
+		}
+		for _, p := range []struct {
+			shVar, envKey, ansible string
+			sha                    bool
+		}{
+			{"FIRECRACKER_VERSION", "FIRECRACKER_VERSION", pin.Version, false},
+			{"FIRECRACKER_SHA256", "FIRECRACKER_SHA256", pin.SHA256, true},
+			{"FIRECRACKER_KERNEL_CI_VERSION", "FIRECRACKER_KERNEL_CI_VERSION", pin.KernelCIVersion, false},
+			{"FIRECRACKER_KERNEL_VERSION", "FIRECRACKER_KERNEL_VERSION", pin.KernelVersion, false},
+			{"FIRECRACKER_KERNEL_SHA256", "FIRECRACKER_KERNEL_SHA256", pin.KernelSHA256, true},
+			{"FIRECRACKER_KERNEL_CONFIG_SHA256", "FIRECRACKER_KERNEL_CONFIG_SHA256", pin.KernelConfigSHA256, true},
+		} {
+			want := installShVar(t, src, p.shVar+sh)
+			if want == "" || (p.sha && !hexSHA.MatchString(want)) {
+				t.Errorf("install.sh %s%s = %q", p.shVar, sh, want)
 			}
+			if got := versions[p.envKey+env]; got != want {
+				t.Errorf("versions.env %s%s = %q, install.sh %s%s = %q", p.envKey, env, got, p.shVar, sh, want)
+			}
+			if p.ansible != want {
+				t.Errorf("Ansible firecracker_pins.%s (%s) = %q, install.sh %s%s = %q", arch.sh, p.shVar, p.ansible, p.shVar, sh, want)
+			}
+		}
+		// The kernels an earlier release installed: the same list, or
+		// Ansible keeps a kernel install.sh replaces (or replaces one it
+		// keeps).
+		for _, p := range []struct {
+			shVar   string
+			ansible []string
+		}{
+			{"FIRECRACKER_PREVIOUS_KERNEL_SHA256", pin.PreviousKernelSHA256},
+			{"FIRECRACKER_PREVIOUS_KERNEL_CONFIG_SHA256", pin.PreviousKernelConfigSHA256},
+		} {
+			want := strings.Fields(installShVar(t, src, p.shVar+sh))
+			if !slices.Equal(p.ansible, want) && !(len(want) == 0 && len(p.ansible) == 0) {
+				t.Errorf("Ansible firecracker_pins.%s previous list = %q, install.sh %s%s = %q", arch.sh, p.ansible, p.shVar, sh, want)
+			}
+		}
+	}
+
+	// Terraform carries no pin: the three fields have no default (a set one
+	// fails validation, Terraform/variables.tf), and the bootstrap names no
+	// version, hands the install to install.sh, and downloads no pinned file
+	// itself. A pin bump in install.sh then changes no node's user data.
+	for _, f := range []string{"Terraform/variables.tf", "Terraform/root/variables.tf"} {
+		vars := read(f)
+		for _, key := range []string{"version", "kernel_ci_version", "kernel_version"} {
+			if m := regexp.MustCompile(`(?m)^\s+` + key + `\s+= optional\(string(, [^)]*)?\)$`).FindStringSubmatch(vars); m == nil || m[1] != "" {
+				t.Errorf("%s: firecracker.%s = %q, want optional(string) with no default", f, key, m)
+			}
+		}
+	}
+	tpl := read("Terraform/templates/bootstrap.sh.tftpl")
+	body := tpl[strings.Index(tpl, "\nset -euxo pipefail\n"):] // the header names the old variables, and stays as it is
+	for _, gone := range []string{"${firecracker_version}", "${firecracker_upstream_arch}", "${firecracker_kernel_ci_version}",
+		"${firecracker_kernel_version}", "spec.ccfc.min", "firecracker-ci/", ".sha256.txt"} {
+		if strings.Contains(body, gone) {
+			t.Errorf("bootstrap.sh.tftpl still has %q: Terraform carries a Firecracker pin of its own", gone)
+		}
+	}
+	for _, v := range []string{"FIRECRACKER_VERSION_X86_64", "FIRECRACKER_VERSION_AARCH64", "FIRECRACKER_KERNEL_VERSION_X86_64", "FIRECRACKER_KERNEL_VERSION_AARCH64"} {
+		if pin := installShVar(t, src, v); strings.Contains(body, pin) {
+			t.Errorf("bootstrap.sh.tftpl names install.sh's %s (%s)", v, pin)
+		}
+	}
+	if !strings.Contains(body, "  --with-firecracker\n  --firecracker-binary-path '${firecracker_binary_path}'\n") {
+		t.Error("bootstrap.sh.tftpl does not hand Firecracker's files to install.sh --with-firecracker")
+	}
+	nodes := read("Terraform/nodes.tf")
+	for _, gone := range []string{"firecracker_version", "firecracker_upstream_arch", "firecracker_kernel_ci_version", "firecracker_kernel_version"} {
+		if strings.Contains(nodes, gone) {
+			t.Errorf("Terraform/nodes.tf still passes %s", gone)
 		}
 	}
 }

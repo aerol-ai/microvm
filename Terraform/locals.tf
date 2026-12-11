@@ -346,13 +346,13 @@ locals {
     refill_interval = try(local.cluster_ops.containerd.pool.refill_interval, "5s")
   }
 
-  # Homogeneous per-arch clusters (D5): one GOARCH for snapshot tagging and
-  # Firecracker upstream artifact selection. The precondition on
-  # validate_cluster_ops enforces a single distinct arch across nodes.
+  # Homogeneous per-arch clusters (D5): one GOARCH for snapshot tagging. The
+  # precondition on validate_cluster_ops enforces a single distinct arch
+  # across nodes. Firecracker's files no longer depend on it here: install.sh
+  # picks its pins by the node's own CPU type (plans/firecracker-v1.18-kvm.md
+  # D11).
   cluster_arch_values = distinct([for _, arch in local.node_arch : arch])
   cluster_arch        = length(local.cluster_arch_values) == 1 ? local.cluster_arch_values[0] : "mixed"
-
-  firecracker_upstream_arch = local.cluster_arch == "arm64" ? "aarch64" : "x86_64"
 }
 
 # Plan-time validation of values that come from local.cluster_ops. Terraform

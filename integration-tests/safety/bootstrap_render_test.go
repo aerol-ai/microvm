@@ -87,6 +87,7 @@ func TestBootstrapTemplateRenders(t *testing.T) {
 		"joiner_join_privilege_split_firecracker", "joiner_join_privilege_split_isolate",
 		"joiner_join_privilege_split_wasm", "joiner_join_privilege_split_pool", "joiner_join_firecracker",
 		"joiner_join_privilege_split_everything", "joiner_join_everything_single",
+		"seed_firecracker", "joiner_firecracker", "seed_join_firecracker", "joiner_join_firecracker_auto",
 	} {
 		t.Run(branch, func(t *testing.T) {
 			out, err := run("output", "-raw", branch)
@@ -362,6 +363,14 @@ func bootstrapTemplatePath(t *testing.T) string {
 // the named outputs, so a test can compare two templates branch by branch.
 func renderBootstrapOutputs(t *testing.T, tplPath string, outputs ...string) map[string]string {
 	t.Helper()
+	return renderBootstrapWith(t, tplPath, "", outputs...)
+}
+
+// renderBootstrapWith is renderBootstrapOutputs with extra HCL added to the
+// fixture: outputs a single test needs, which the fixture's pinned renders
+// (single_renders.sha256) then do not have to list.
+func renderBootstrapWith(t *testing.T, tplPath, extra string, outputs ...string) map[string]string {
+	t.Helper()
 	tf, err := exec.LookPath("terraform")
 	if err != nil {
 		t.Skip("terraform not on PATH")
@@ -377,7 +386,7 @@ func renderBootstrapOutputs(t *testing.T, tplPath string, outputs ...string) map
 	}
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "main.tf"),
-		[]byte(strings.ReplaceAll(string(fixture), "__TEMPLATE__", tplPath)), 0o644); err != nil {
+		[]byte(strings.ReplaceAll(string(fixture)+extra, "__TEMPLATE__", tplPath)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	run := func(args ...string) (string, error) {
