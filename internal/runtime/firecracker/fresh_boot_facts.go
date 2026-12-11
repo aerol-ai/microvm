@@ -92,7 +92,9 @@ func (p freshBootPlan) facts(templateID string, now time.Time) freshBootFacts {
 // templateRecordResolver is a TemplateResolver that can read a template's
 // row without fetching its files (the daemon's adapter). A fresh boot and
 // the back-fill need the row alone, and a back-fill at the start of
-// sandboxd must not pull a template from a registry.
+// sandboxd must not pull a template from a registry. ResolveRecord answers
+// (nil, nil) for a row that is not there, which keptTemplate reads as gone
+// (FreshBootFactsUnknown); an error is a row that could not be read.
 type templateRecordResolver interface {
 	ResolveRecord(ctx context.Context, templateID string) (*TemplateResolution, error)
 }

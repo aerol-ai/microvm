@@ -2556,9 +2556,15 @@ func (a *templateResolverAdapter) Resolve(ctx context.Context, id string) (*fcru
 // ResolveRecord is Resolve without fetching the template's files: the row
 // alone, for a fresh boot of a stopped sandbox (which boots its own kept
 // disks) and the start-time back-fill of its facts, which must not pull
-// from a registry before sandboxd serves.
+// from a registry before sandboxd serves. A row that is not there is
+// (nil, nil), the driver's "gone": the driver cannot tell the store's
+// not-found (whose text names a sandbox) from any other error, and a
+// moved stop on a node without the template's row is the common case.
 func (a *templateResolverAdapter) ResolveRecord(ctx context.Context, id string) (*fcruntime.TemplateResolution, error) {
 	t, err := a.usableTemplate(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

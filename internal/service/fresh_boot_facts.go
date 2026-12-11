@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"expvar"
+	"fmt"
 	"slices"
 	"time"
 
@@ -39,7 +40,12 @@ import (
 // time under its lifecycle lock (a bounded wait). No network: the
 // template's row is read, never its files. Not on the create path. A
 // sandbox whose facts are written already is read and left alone, so a
-// second start writes nothing.
+// second start writes nothing. A failure is retried by a later start only
+// while the row still tells; on Release A's first start on x86_64 the
+// nested-virtualization re-save runs later in that same start, so a
+// failure there is final (freshBootFactsFailedLog). The sweep is not held
+// back for it, on purpose: one stop that cannot be written would otherwise
+// keep its template on the old save.
 
 // freshBootFactsRecorder is what the back-fill needs of the Firecracker
 // driver (internal/runtime/firecracker fresh_boot_facts.go).
@@ -59,6 +65,13 @@ var freshBootFactsLockWait = 10 * time.Second
 // freshBootFactsLogSample caps the sandbox IDs the summary names for an
 // outcome that is not logged one by one.
 const freshBootFactsLogSample = 10
+
+// freshBootFactsFailedLog is the one WARN line a failed sandbox gets, with
+// its ID and the reason. A later start tries again, but only while the
+// template's row still tells: on Release A's first start on x86_64 the
+// nested-virtualization re-save later in that same start moves the row, so
+// a failure there is final and that stop's fresh boot refuses as before.
+const freshBootFactsFailedLog = "fresh-boot facts not written down; a later start tries again only if the template is not saved again first (on Release A's first x86_64 start it is, later in this start), else a fresh boot of this stop refuses"
 
 // freshBootFactsTotal counts the back-fill's outcomes since sandboxd
 // started, by outcome.
@@ -165,7 +178,7 @@ func (s *Service) backfillFreshBootFacts(ctx context.Context, rec freshBootFacts
 	case errors.Is(err, store.ErrNotFound):
 		return runtime.FreshBootFactsNotNeeded
 	case err != nil:
-		s.logger.Warn("fresh-boot facts not written down: the sandbox's row could not be read", "sandbox_id", id, "error", err)
+		s.logger.Warn(freshBootFactsFailedLog, "sandbox_id", id, "error", fmt.Errorf("read the sandbox's row: %w", err))
 		return runtime.FreshBootFactsFailed
 	case sb.Runtime != models.RuntimeFirecracker || sb.TemplateID == "" || sb.Status == models.SandboxStatusDestroyed:
 		return runtime.FreshBootFactsNotNeeded
@@ -173,8 +186,7 @@ func (s *Service) backfillFreshBootFacts(ctx context.Context, rec freshBootFacts
 	outcome, err := rec.RecordFreshBootFacts(ctx, id, s.startSpecFor(ctx, sb))
 	switch outcome {
 	case runtime.FreshBootFactsFailed:
-		s.logger.Warn("fresh-boot facts not written down; the next start tries again while its template's row still tells them",
-			"sandbox_id", id, "template_id", sb.TemplateID, "error", err)
+		s.logger.Warn(freshBootFactsFailedLog, "sandbox_id", id, "template_id", sb.TemplateID, "error", err)
 	case runtime.FreshBootFactsUnknown:
 		// Each start meets it again: one line each time, not a warning.
 		s.logger.Info("fresh-boot facts not written down: its template's row no longer tells them, so a fresh boot of it refuses as before",

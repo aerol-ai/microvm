@@ -18,6 +18,7 @@ import (
 	"time"
 
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -1261,13 +1262,23 @@ func TestFreshBootUnwindLogsWhatItCannotRemove(t *testing.T) {
 	}
 }
 
-// noTemplateRow is a resolver that finds no row and no error.
+// noTemplateRow is the daemon's adapter on a node without the template's
+// row, as on a move's target: Resolve fails with the store's not-found
+// (whose text names a sandbox), and ResolveRecord, the read a fresh boot
+// and the fresh-boot back-fill use, answers no row and no error.
 type noTemplateRow struct{}
 
-func (noTemplateRow) Resolve(context.Context, string) (*TemplateResolution, error) { return nil, nil }
+func (noTemplateRow) Resolve(context.Context, string) (*TemplateResolution, error) {
+	return nil, store.ErrNotFound
+}
 
-// A resolver that answers no row and no error refuses an old stop's fresh
-// boot like a row that is gone.
+func (noTemplateRow) ResolveRecord(context.Context, string) (*TemplateResolution, error) {
+	return nil, nil
+}
+
+// A node without the template's row refuses an old stop's fresh boot as a
+// template that is gone (the record read finds no row), not as a row that
+// could not be read.
 func TestFreshBootRefusesWhenTheResolverFindsNoRow(t *testing.T) {
 	ctx := context.Background()
 	f, vsock, _, fc := freshFixture(t)

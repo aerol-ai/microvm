@@ -53,7 +53,7 @@ The KVM backend runs Firecracker **v1.15.1**. The Nitro backend already runs
 | D9 (Q10) | 12-10 | After a template is saved again for a new format, its **push state goes to `pending`**, so the registry serves the new copy. |
 | D10 (P1) | 12-11 | **Convert on its own node.** When a drain finds no node that can load a sandbox's snapshot, it boots the sandbox fresh on its current node (disks kept, running programs lost), stops it again in the new format, and then moves it as usual. D6 holds: a target never boots a moved sandbox fresh. Each conversion goes in the sandbox's own audit log and a metric (§4.5). |
 | D11 (Q12) | 12-11 | **Terraform takes the Firecracker pins from `install.sh`.** When no URL is given, the node bootstrap installs the files `install.sh` pins, instead of carrying its own copy of the pins. Later pin bumps then never replace nodes, and one of the three pin copies goes away. For this one change, a runbook replaces Firecracker nodes one at a time; never a plain `terraform apply` (§4.6). |
-| D12 (Q1) | 12-11 | **Size and layout for a stop from before Release A.** The layout comes from the template row. The size is the template's for a sandbox made from a template snapshot (a snapshot clone, a warm-pool VM, a `CommandFromSnapshot` create), and the sandbox record's otherwise. A template row that is gone, or was rebuilt after the sandbox's `CreatedAt`, refuses the fresh boot with a clear error; the files stay on the node (§4.2). |
+| D12 (Q1) | 12-11 | **Size and layout for a stop from before Release A.** The layout comes from the template row. The size is the template's for a sandbox made from a template snapshot (a snapshot clone, a warm-pool VM, a `CommandFromSnapshot` create), and the sandbox record's otherwise. A template row that is gone, or was rebuilt after the sandbox's `CreatedAt`, refuses the fresh boot with a clear error; the files stay on the node (§4.2). Because Release A's first start and Release B save templates again, each start of sandboxd writes these facts down first, on the stop's manifest as `fresh_boot`, while the row still tells them; a fresh boot reads them before the row (§4.2). |
 | D13 (Q2) | 12-11 | **A stop still unflushed after the pre-step boots anyway.** The start writes a line to the sandbox's own audit log and counts it. Writes made just before that stop may be lost; ext4 replays its journal. |
 | D14 (Q3) | 12-11 | **Dated CI kernel folders now, our own kernel build later.** The S3 mirror upload of the new files is a hard step before B1 merges (§4.7). |
 | D15 (Q4) | 12-11 | **Keep the two Firecracker pins** (KVM and Nitro), even while both are v1.18.0 on x86_64. |
@@ -375,13 +375,13 @@ Where each input comes from:
 
 | Input | A restore gets it from | A fresh boot gets it from |
 |---|---|---|
-| vCPU, memory | the snapshot | the manifest's `vcpu_count` and `mem_size_mib` (Release A on). For an older manifest (D12): the template's size for a sandbox made from a template snapshot, else the sandbox record's `CPU` and `MemoryMB`. |
+| vCPU, memory | the snapshot | the manifest's `vcpu_count` and `mem_size_mib` (Release A on). For an older manifest (D12): its `fresh_boot` facts if written down, else the template's size for a sandbox made from a template snapshot, else the sandbox record's `CPU` and `MemoryMB`. |
 | env | the snapshot's memory | `loadEnv` only, the service's `adoptEnvLoader`, so egress secrets that are withheld stay placeholders (hardening). Nothing else is read for env. A start with no loader (`Start`, `StartWithIdentity`) refuses a fresh boot with a clear error. |
 | toolbox token | adopt | the same adopt, as `startNitro` does |
 | network | `post_resume` | the kernel `ip=` arg plus `post_resume`, as `startNitro` does |
 | allowed ports | the manifest's list (`d.allowed.Set`, `sandbox_snapshot.go:640`), because the restored agent still holds it | `d.allowed.Fresh` after the boot, as the Nitro start does. Never the manifest's list: a freshly booted agent holds none, and the service pushes the current one. |
 | `container_command` | the running process | the record's `ContainerCommand`, on the boot line plus `start_command`, as a template boot does |
-| disk layout | the snapshot | the manifest's `root_read_only` and `root_overlay`. For an older manifest, the template row (D12). |
+| disk layout | the snapshot | the manifest's `root_read_only` and `root_overlay`. For an older manifest, its `fresh_boot` facts if written down, else the template row (D12). |
 | nested virtualization | the snapshot's CPU | `configureGuestCPU`, as on any boot: the node's current setting |
 
 The service hands the record's fields to the driver in a new context value,
@@ -408,6 +408,27 @@ it, and only on a fresh boot. No runtime interface changes.
 A template sandbox keeps the user's changes on its overlay disk. Booted
 without `aerolvm.root_overlay`, those changes would seem gone. The layout
 fields make that explicit from Release A on.
+
+**Old stops: written down before any save (D12).** The template row tells
+an old stop's layout and size only until the template's snapshot is saved
+again, and Release A's first start (nested virtualization, x86_64) and
+Release B (the format) save every template again. So each start of sandboxd
+runs `BackfillFreshBootFactsAtStart` (`internal/service/fresh_boot_facts.go`)
+right after the driver is wired, before the warm pool, the template sweeps
+and loops, and the API. For each of the node's template sandboxes it writes
+what the fresh boot would read from the row today, under the template's
+snapshot lock and the sandbox's lifecycle lock. A stopped sandbox gets it in
+its manifest as `fresh_boot` (layout, size, made from the snapshot, where
+each came from), with A5's key-keeping rewrite. A running VM taken over from
+before Release A gets its layout in its facts and its record, so its next
+stop records it. A fresh boot reads `fresh_boot` before the row, a restore
+keeps its layout, and a move carries it in the manifest. The row is read
+with the adapter's `ResolveRecord`, which never fetches the template, and a
+row that is not there is "gone". A row that can no longer tell writes
+nothing ("unknown"), and that fresh boot refuses as before. A failure is
+logged once at WARN and retried by a later start, but on Release A's first
+x86_64 start the re-save later in that start makes it final. Outcomes are
+counted in `aerolvm_firecracker_fresh_boot_facts_total`.
 
 **Failure path.** The fresh boot uses the create path's unwind
 (`cleanupVMM`, `driver.go:891-921`): `stopVM`, and for a VM that won't stop,

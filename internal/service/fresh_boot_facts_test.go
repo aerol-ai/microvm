@@ -155,11 +155,27 @@ func TestBackfillFreshBootFactsAsksForEachTemplateSandbox(t *testing.T) {
 		}
 	}
 	out := logs.String()
-	for _, want := range []string{"unknown_sandboxes=[sb-c]", "disk full", "recorded=1", "failed=1"} {
+	for _, want := range []string{"unknown_sandboxes=[sb-c]", "recorded=1", "failed=1"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("log lacks %q:\n%s", want, out)
 		}
 	}
+	// A failed sandbox gets one WARN line, naming it and the reason: on
+	// Release A's first x86_64 start nothing retries it before the save.
+	if warns := warnLinesFor(out, "sb-d"); len(warns) != 1 || !strings.Contains(warns[0], "disk full") {
+		t.Fatalf("WARN lines for sb-d: %q; want one with its reason", warns)
+	}
+}
+
+// warnLinesFor is the WARN lines of out that name sandbox id.
+func warnLinesFor(out, id string) []string {
+	var lines []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, "sandbox_id="+id+" ") {
+			lines = append(lines, line)
+		}
+	}
+	return lines
 }
 
 // Nothing to do: no Firecracker driver, a driver that cannot write facts
@@ -277,6 +293,21 @@ func TestBackfillFreshBootFactsAndATemplateSave(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("a template's snapshot lock was left held")
 		}
+
+		// The next pass (the next start) asks about the sandboxes it
+		// skipped, and finds the one it wrote down already there.
+		rec.outcome["sb-c"] = runtime.FreshBootFactsPresent
+		rec.mu.Lock()
+		rec.calls = nil
+		rec.mu.Unlock()
+		again := svc.BackfillFreshBootFactsAtStart(ctx)
+		if got := rec.called(); !slices.Equal(got, []string{"sb-a", "sb-b", "sb-c"}) {
+			t.Fatalf("second pass asked about %v, want all three", got)
+		}
+		want := map[runtime.FreshBootFactsOutcome]int{runtime.FreshBootFactsRecorded: 2, runtime.FreshBootFactsPresent: 1}
+		if got := factsCounts(again); !maps.Equal(got, want) {
+			t.Fatalf("second pass %v, want %v", got, want)
+		}
 	})
 }
 
@@ -340,15 +371,17 @@ func TestBackfillFreshBootFactsUnderTheLifecycleLock(t *testing.T) {
 		}, map[runtime.FreshBootFactsOutcome]int{runtime.FreshBootFactsRecorded: 1, runtime.FreshBootFactsFailed: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			svc, st, rec, _ := newFactsHarness(t)
+			svc, st, rec, logs := newFactsHarness(t)
 			all := []string{"sb-a", "sb-b", "sb-c"}
 			for _, id := range all {
 				createFlushRow(t, st, templateSandbox(id, "tpl-1", models.SandboxStatusStopped))
 			}
 			var once sync.Once
+			var others []string
 			rec.during = func(first string) {
 				once.Do(func() {
-					tc.change(t, st, slices.DeleteFunc(slices.Clone(all), func(id string) bool { return id == first }))
+					others = slices.DeleteFunc(slices.Clone(all), func(id string) bool { return id == first })
+					tc.change(t, st, others)
 				})
 			}
 			sum := svc.BackfillFreshBootFactsAtStart(ctx)
@@ -357,6 +390,14 @@ func TestBackfillFreshBootFactsUnderTheLifecycleLock(t *testing.T) {
 			}
 			if got := factsCounts(sum); !maps.Equal(got, tc.want) {
 				t.Fatalf("summary %v, want %v", got, tc.want)
+			}
+			// Each failed sandbox: one WARN line with its ID and reason.
+			if tc.want[runtime.FreshBootFactsFailed] > 0 {
+				for _, id := range others {
+					if warns := warnLinesFor(logs.String(), id); len(warns) != 1 || !strings.Contains(warns[0], "read the sandbox's row") {
+						t.Fatalf("WARN lines for %s: %q; want one with its reason", id, warns)
+					}
+				}
 			}
 		})
 	}
