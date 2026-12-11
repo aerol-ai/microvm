@@ -114,7 +114,7 @@ func TestStageHelpers(t *testing.T) {
 	if n := stagedSizeEstimate(p, "sandboxd"); n != uint64(len("installed sandboxd"))+uint64(len("installed sandboxd"))/4 {
 		t.Fatalf("installed estimate = %d", n)
 	}
-	got, err := InstalledFiles(p)
+	got, err := InstalledFiles(p, true)
 	if err != nil || got["sandboxd"] != sum([]byte("installed sandboxd")) || got["toolboxd"] == "" || got["caddy"] != "" {
 		t.Fatalf("installed = %v %v", got, err)
 	}

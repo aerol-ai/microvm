@@ -118,6 +118,8 @@ jobs:
               - '.github/workflows/test.yml'
               - 'scripts/scale-gates.sh'
               - 'scripts/go-test-split.sh'
+              - 'scripts/go-cache-trim.sh'
+              - 'scripts/ci-apt-install.sh'
               # Go tests run install.sh itself: pkg/caddy's run rig (whole
               # installs, a switch to split and back), internal/rootd and
               # internal/runtime/firecracker.
@@ -242,6 +244,7 @@ jobs:
               - 'scripts/build-images.sh'
               - 'scripts/k8s-dev.sh'
               - 'scripts/k8s-smoke.sh'
+              - 'scripts/go-cache-trim.sh'
               - 'integration-tests/k8s/split.sh'
               - 'integration-tests/k8s/minio-store.sh'
               - 'cmd/aerolvm/k8s*.go'
@@ -292,7 +295,9 @@ jobs:
   # only the Go SDK build (28 MB). go-tests and go-race then restored that,
   # rebuilt every package (2-4 min) and could not save their own. These
   # caches are saved only from pushes to main; pull requests restore main's
-  # newest one.
+  # newest one. Each is trimmed to what its run used before the save
+  # (scripts/go-cache-trim.sh), and go-cache-keepalive below keeps the
+  # newest from being evicted.
   go-tests:
     needs: paths
     if: needs.paths.outputs.go_main == 'true'
@@ -339,13 +344,22 @@ jobs:
             ${{ github.job }}-${{ matrix.group }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
             ${{ github.job }}-${{ matrix.group }}-${{ runner.os }}-${{ runner.arch }}-
 
+      # Before any go command: the trim before the save keeps only what
+      # this run used (scripts/go-cache-trim.sh). Pull requests never save,
+      # so they skip both. A failure in either never stops the tests: the
+      # trim then writes no added=, and the save is skipped.
+      - name: Mark the restored Go cache
+        if: github.event_name == 'push'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: scripts/go-cache-trim.sh start "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
+
       - name: Install build dependencies
         # softhsm2 lets pkg/secrets/pkcs11 test its real PKCS#11 adapter
         # (TestSoftHSM, TestVendorLibraryStaysInHelper); a local library, so
-        # the suite stays offline.
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential softhsm2
+        # the suite stays offline. Three tries (scripts/ci-apt-install.sh):
+        # apt sometimes could not find softhsm2 on AWS-hosted runners.
+        run: scripts/ci-apt-install.sh build-essential softhsm2
 
       # promtool for setup/prometheus's rule unit tests.
       - name: Install promtool
@@ -437,9 +451,19 @@ jobs:
           flags: go-main
           fail_ci_if_error: false
 
-      # A failed test run still leaves a good build cache.
-      - name: Save Go build cache
+      # A failed test run still leaves a good build cache. Only the entries
+      # this run used are kept, and with nothing new there is no save. A
+      # trim that fails writes no added=, which compares as 0 (null and '0'
+      # both become the number 0), so its cache is not saved either.
+      - name: Trim the Go cache to what this run used
+        id: trim
         if: ${{ !cancelled() && github.event_name == 'push' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: scripts/go-cache-trim.sh trim "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
+
+      - name: Save Go build cache
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.trim.outputs.added != '0' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -495,10 +519,18 @@ jobs:
             ${{ github.job }}-${{ matrix.group }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
             ${{ github.job }}-${{ matrix.group }}-${{ runner.os }}-${{ runner.arch }}-
 
+      # Before any go command: the trim before the save keeps only what
+      # this run used (scripts/go-cache-trim.sh). Pull requests never save,
+      # so they skip both. A failure in either never stops the tests: the
+      # trim then writes no added=, and the save is skipped.
+      - name: Mark the restored Go cache
+        if: github.event_name == 'push'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: scripts/go-cache-trim.sh start "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
+
       - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential softhsm2
+        run: scripts/ci-apt-install.sh build-essential softhsm2
 
       - name: Race test all daemon packages
         env:
@@ -511,8 +543,17 @@ jobs:
           # shellcheck disable=SC2086
           scripts/go-test-split.sh -race -count=1 -timeout 25m -- $PACKAGES
 
-      - name: Save Go build cache
+      # Only the entries this run used are kept, and with nothing new there
+      # is no save, nor when the trim fails (see go-tests).
+      - name: Trim the Go cache to what this run used
+        id: trim
         if: ${{ !cancelled() && github.event_name == 'push' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: scripts/go-cache-trim.sh trim "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod
+
+      - name: Save Go build cache
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.trim.outputs.added != '0' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -729,8 +770,7 @@ jobs:
           SB_TEST_PKCS11_KEY_LABEL: kek-a
           SB_TEST_PKCS11_KEY_LABEL_B: kek-b
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq softhsm2
+          scripts/ci-apt-install.sh softhsm2
           # Always 8 digits: filtering random bytes down to digits keeps
           # about 1 in 25, so 64 bytes often gave softhsm2 too short a PIN.
           PIN=$(printf '%08d' "$(( $(od -An -N4 -tu4 /dev/urandom) % 100000000 ))")
@@ -1282,6 +1322,16 @@ jobs:
             ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.go-version }}-${{ steps.golang.outputs.digest }}-${{ hashFiles('go.mod', 'go.sum') }}-
             ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.go-version }}-${{ steps.golang.outputs.digest }}-
 
+      # Before any go command: the trim before the save keeps only what
+      # this run used (scripts/go-cache-trim.sh). Pull requests never save,
+      # so they skip both. A failure in either never stops the tests: the
+      # trim then writes no added=, and the save is skipped.
+      - name: Mark the restored Go cache
+        if: github.event_name == 'push'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: scripts/go-cache-trim.sh start "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod "$RUNNER_TEMP/sandboxd-go-build"
+
       - name: Install Helm and kind
         run: |
           curl -fsSL -o helm.tgz https://get.helm.sh/helm-v3.22.1-linux-amd64.tar.gz
@@ -1474,9 +1524,18 @@ jobs:
         if: failure()
         run: kubectl -n aerolvm logs aerolvm-0 --all-containers --tail=200 || true
 
-      # A failed check still leaves a good build cache.
-      - name: Save Go build cache
+      # A failed check still leaves a good build cache. Only the entries
+      # this run used are kept, and with nothing new there is no save, nor
+      # when the trim fails (see go-tests).
+      - name: Trim the Go cache to what this run used
+        id: trim
         if: ${{ !cancelled() && github.event_name == 'push' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: scripts/go-cache-trim.sh trim "$RUNNER_TEMP/go-cache-trim.stamp" ~/.cache/go-build ~/go/pkg/mod "$RUNNER_TEMP/sandboxd-go-build"
+
+      - name: Save Go build cache
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.trim.outputs.added != '0' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -1484,6 +1543,80 @@ jobs:
             ~/go/pkg/mod
             ${{ runner.temp }}/sandboxd-go-build
           key: ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.go-version }}-${{ steps.golang.outputs.digest }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ github.sha }}
+
+  # GitHub keeps up to 10 GB of caches for the repository. Over that, it
+  # evicts the caches used longest ago. Each push to main that changes Go
+  # code saves new copies of the caches above, under keys that end in the
+  # commit. The copies they replace are never restored again, but they
+  # stay until GitHub needs the room. A cache still in use can be older
+  # than them: the kubernetes job runs on few pushes, so after a few
+  # pushes without it, its cache is the one used longest ago, and GitHub
+  # evicts it first. This job looks up the newest cache of each kind
+  # after the saves. A lookup counts as a use but downloads nothing: in
+  # run 48581804090 a lookup like these chose the newest go-race (rest)
+  # cache and moved its last use to that second. So the replaced copies
+  # are always the ones used longest ago, and they go first. A lookup
+  # must name the same paths as the save: a cache's version is a hash of
+  # them. It needs no write permission.
+  go-cache-keepalive:
+    needs:
+      - go-tests
+      - go-race
+      - kubernetes
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Keep go-tests (cluster-service)'s newest cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-cache-keepalive-${{ github.sha }}
+          restore-keys: go-tests-cluster-service-${{ runner.os }}-${{ runner.arch }}-
+          lookup-only: true
+
+      - name: Keep go-tests (rest)'s newest cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-cache-keepalive-${{ github.sha }}
+          restore-keys: go-tests-rest-${{ runner.os }}-${{ runner.arch }}-
+          lookup-only: true
+
+      - name: Keep go-race (cluster-service)'s newest cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-cache-keepalive-${{ github.sha }}
+          restore-keys: go-race-cluster-service-${{ runner.os }}-${{ runner.arch }}-
+          lookup-only: true
+
+      - name: Keep go-race (rest)'s newest cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-cache-keepalive-${{ github.sha }}
+          restore-keys: go-race-rest-${{ runner.os }}-${{ runner.arch }}-
+          lookup-only: true
+
+      - name: Keep kubernetes's newest cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ${{ runner.temp }}/sandboxd-go-build
+          key: go-cache-keepalive-${{ github.sha }}
+          restore-keys: kubernetes-${{ runner.os }}-${{ runner.arch }}-
+          lookup-only: true
 
   # Job id stays `changes` because ruleset 16186085 requires that check.
   # It gates the merge on the DCO sign-off (checked in `paths`) and the

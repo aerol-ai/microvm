@@ -105,6 +105,7 @@ func TestClusterInternalNeedsTheNodePrincipal(t *testing.T) {
 		"GET " + cluster.PublicInternalMovePath + "{id}/bundle":        "no snapshot move of this sandbox names this node",
 		"GET " + cluster.PublicInternalWasmMigratePath + "{id}/export": "a WASM migration export goes only to a server",
 		"GET " + cluster.PublicInternalAuditExportPath:                 "only a server reads a node's audit export status",
+		"GET " + cluster.PublicInternalUpgradePreparePath:              "only a server runs a node's upgrade pre-step",
 	}
 	wildcard := regexp.MustCompile(`\{[^}]*\}`)
 	var gets []string

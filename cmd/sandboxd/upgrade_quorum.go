@@ -223,6 +223,14 @@ func guardServerStop(ctx context.Context, e stopGuardEnv, api stopGuardAPI, allo
 	return nil
 }
 
+// localAPIError is an answer of the local daemon that is not 2xx.
+type localAPIError struct {
+	code int
+	msg  string
+}
+
+func (e *localAPIError) Error() string { return e.msg }
+
 // localAPI calls this node's own sandboxd with the node's PAT.
 type localAPI struct {
 	base string
@@ -258,7 +266,7 @@ func (a *localAPI) do(ctx context.Context, method, path string, body any, out an
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("%s %s: %s %s", method, path, resp.Status, strings.TrimSpace(string(msg)))
+		return &localAPIError{code: resp.StatusCode, msg: fmt.Sprintf("%s %s: %s %s", method, path, resp.Status, strings.TrimSpace(string(msg)))}
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(out); err != nil {
 		return fmt.Errorf("%s %s: %w", method, path, err)
