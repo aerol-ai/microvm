@@ -909,6 +909,8 @@ func TestResolvePathsFirecracker(t *testing.T) {
 		{"cluster.env's paths win", "SB_ENABLE_FIRECRACKER=true\nSB_PRIVILEGE_MODE=split\nSB_FIRECRACKER_BINARY=/usr/local/bin/firecracker\nSB_JAILER_BINARY=/usr/local/bin/jailer\nSB_FIRECRACKER_KERNEL=/usr/local/lib/aerolvm-firecracker/vmlinux\n",
 			"SB_FIRECRACKER_KERNEL=/opt/fc/vmlinux\n", nil, "/usr/local/bin/firecracker", "/usr/local/bin/jailer", "/opt/fc/vmlinux"},
 		{"cluster.env turns it off", on + tfPaths, "SB_ENABLE_FIRECRACKER=false\n", nil, "", "", ""},
+		// systemd sets an empty value, and sandboxd takes its default.
+		{"a later KEY= clears the earlier path: the default kernel", on + "SB_FIRECRACKER_KERNEL=/x\n", "SB_FIRECRACKER_KERNEL=\n", nil, defaultFirecracker, defaultJailer, defaultKernel},
 		{"cluster.env picks Nitro", on, "SB_FIRECRACKER_BACKEND=nitro\n", nil, "", "", ""},
 		{"the process's switch wins over cluster.env", "", on + tfPaths, map[string]string{"SB_ENABLE_FIRECRACKER": "false"}, "", "", ""},
 		{"the process's path wins over cluster.env", "", on + tfPaths, map[string]string{"SB_FIRECRACKER_KERNEL": "/srv/vmlinux"}, "/opt/fc/firecracker", "/opt/fc/jailer", "/srv/vmlinux"},
@@ -937,6 +939,61 @@ func TestResolvePathsFirecracker(t *testing.T) {
 	}
 }
 
+// In privilege mode split the root helper starts the VMs, so the
+// Firecracker switch and paths are the ones its unit hands it: sandboxd.env,
+// cluster.env, rootd.env, and never local.env, which only sandboxd's
+// drop-in loads. Every other setting is still sandboxd's (local.env
+// included): the health URL is sandboxd's API port.
+func TestResolvePathsFirecrackerOnASplitNode(t *testing.T) {
+	const (
+		split = "SB_PRIVILEGE_MODE=split\n"
+		on    = "SB_ENABLE_FIRECRACKER=true\n"
+		off   = "SB_ENABLE_FIRECRACKER=false\n"
+		mine  = "SB_FIRECRACKER_BINARY=/opt/mine/firecracker\nSB_JAILER_BINARY=/opt/mine/jailer\nSB_FIRECRACKER_KERNEL=/opt/mine/vmlinux\n"
+	)
+	for _, tc := range []struct {
+		name                        string
+		sandboxd, cluster, local    string // "" is no file
+		rootd                       string // "" is none
+		firecracker, kernel, health string
+	}{
+		{"the switch only in local.env: the helper runs none", split, "", on, "", "", "", "21212"},
+		{"local.env's paths are not the helper's", split + on, "", mine, "", defaultFirecracker, defaultKernel, "21212"},
+		{"local.env cannot turn it off for the helper", split + on, "", off, "", defaultFirecracker, defaultKernel, "21212"},
+		{"cluster.env is the helper's too", split, on + mine, "", "", "/opt/mine/firecracker", "/opt/mine/vmlinux", "21212"},
+		{"rootd.env loads last for the helper", split + on, mine, "", "SB_FIRECRACKER_KERNEL=/opt/rootd/vmlinux\n", "/opt/mine/firecracker", "/opt/rootd/vmlinux", "21212"},
+		{"sandboxd's other settings still come from local.env", split + on, "", "SB_API_PORT=21500\n", "", defaultFirecracker, defaultKernel, "21500"},
+		{"single: local.env is sandboxd's, and sandboxd runs the VMs", "", "", on + mine, "", "/opt/mine/firecracker", "/opt/mine/vmlinux", "21212"},
+		{"single: rootd.env is not sandboxd's", on, "", "", "SB_FIRECRACKER_KERNEL=/opt/rootd/vmlinux\n", defaultFirecracker, defaultKernel, "21212"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, body := range map[string]string{"sandboxd.env": tc.sandboxd, "cluster.env": tc.cluster, "local.env": tc.local, "rootd.env": tc.rootd} {
+				if body != "" {
+					writeFile(t, filepath.Join(dir, name), []byte(body))
+				}
+			}
+			p, err := ResolvePaths(filepath.Join(dir, "sandboxd.env"), func(string) string { return "" }, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.Firecracker != tc.firecracker || p.Kernel != tc.kernel || p.HealthURL != "http://127.0.0.1:"+tc.health+"/health" {
+				t.Fatalf("firecracker %q kernel %q health %q", p.Firecracker, p.Kernel, p.HealthURL)
+			}
+		})
+	}
+	// A rootd.env it cannot read fails on a split node, as any env file
+	// does, rather than guess the helper's paths.
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "sandboxd.env"), []byte(split+on))
+	if err := os.Mkdir(filepath.Join(dir, "rootd.env"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolvePaths(filepath.Join(dir, "sandboxd.env"), func(string) string { return "" }, nil); err == nil {
+		t.Fatal("read a directory as rootd.env")
+	}
+}
+
 // An upgrade, run as a rollout runs it (a clean process environment, the
 // paths from ResolvePaths), carries the Firecracker files wherever systemd
 // hands sandboxd the switch and paths: cluster.env, where the Terraform
@@ -952,6 +1009,7 @@ func TestUpgradeFindsFirecrackerInTheNodeEnvFiles(t *testing.T) {
 		on    = "SB_ENABLE_FIRECRACKER=true\n"
 		off   = "SB_ENABLE_FIRECRACKER=false\n"
 		port  = "SB_API_PORT=21212\n"
+		split = "SB_PRIVILEGE_MODE=split\n"
 		paths = "SB_FIRECRACKER_BINARY=@/usr-local-bin/firecracker\nSB_JAILER_BINARY=@/usr-local-bin/jailer\nSB_FIRECRACKER_KERNEL=@/usr-local-lib-aerolvm-firecracker/vmlinux\n"
 		other = "SB_FIRECRACKER_BINARY=@/elsewhere/firecracker\nSB_JAILER_BINARY=@/elsewhere/jailer\nSB_FIRECRACKER_KERNEL=@/elsewhere/vmlinux\n"
 	)
@@ -971,6 +1029,9 @@ func TestUpgradeFindsFirecrackerInTheNodeEnvFiles(t *testing.T) {
 		{"local.env turns it on over cluster.env", port + paths, off, on, true},
 		{"local.env turns it off over sandboxd.env", on + paths, "", off, false},
 		{"a local.env without Firecracker settings changes nothing", port, on + paths, port, true},
+		// Split: the root helper runs the VMs and never loads local.env.
+		{"split: the switch only in local.env, which the helper never sees", split + port, "", on + paths, false},
+		{"split: the helper's paths from cluster.env, not local.env's", split + port, on + paths, other, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pinned(t, old)
