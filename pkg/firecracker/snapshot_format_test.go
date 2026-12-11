@@ -38,6 +38,32 @@ func TestSnapshotFormatCanLoad(t *testing.T) {
 	}
 }
 
+// CannotLoad judges only when both sides are known: unknown is tried, as
+// before formats were recorded. "unreadable" (a describe the binary
+// refused) is never loadable.
+func TestSnapshotFormatCannotLoad(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		binary, snapshot SnapshotFormat
+		want             bool
+	}{
+		{"same", "v12.0.0", "v12.0.0", false},
+		{"older minor", "v11.2.0", "v11.0.0", false},
+		{"newer minor", "v11.0.0", "v11.2.0", true},
+		{"older major", "v12.0.0", "v9.0.0", true},
+		{"unreadable", "v12.0.0", SnapshotFormatUnreadable, true},
+		{"unknown snapshot", "v12.0.0", SnapshotFormatUnknown, false},
+		{"unknown binary", SnapshotFormatUnknown, "v9.0.0", false},
+		{"both unknown", SnapshotFormatUnknown, SnapshotFormatUnknown, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.binary.CannotLoad(tc.snapshot); got != tc.want {
+				t.Fatalf("SnapshotFormat(%q).CannotLoad(%q) = %v, want %v", tc.binary, tc.snapshot, got, tc.want)
+			}
+		})
+	}
+}
+
 // Firecracker prints "v12.0.0\n"; the recorded form is always
 // "vMAJOR.MINOR.PATCH", so two formats compare as strings.
 func TestParseSnapshotFormat(t *testing.T) {

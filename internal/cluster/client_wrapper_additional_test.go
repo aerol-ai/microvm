@@ -14,7 +14,6 @@ import (
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
 	secretspkg "github.com/aerol-ai/microvm/pkg/secrets"
-	"github.com/hashicorp/raft"
 )
 
 func TestClusterLocalClientReadWrappers(t *testing.T) {
@@ -356,32 +355,56 @@ func TestAgentMembershipAndSecretRecipientUpdate(t *testing.T) {
 }
 
 func TestClusterRemoveMemberLocalForcePath(t *testing.T) {
-	leader, cleanupLeader := newTestCluster(t, "leader-remove", true, nil)
-	defer cleanupLeader()
-	follower, cleanupFollower := newTestCluster(t, "follower-remove", false, []string{leader.gossip.ml.LocalNode().Address()})
-	defer cleanupFollower()
+	a, cleanupA := newTestCluster(t, "leader-remove", true, nil)
+	defer cleanupA()
+	b, cleanupB := newTestCluster(t, "follower-remove", false, []string{a.gossip.ml.LocalNode().Address()})
+	defer cleanupB()
 
-	waitForLeader(t, leader, 5*time.Second)
-	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitForLeader(t, a, 5*time.Second)
+	waitForVoter(t, a, b.nodeID, 20*time.Second)
 
+	// Two voters, so the forced removal's first two writes (the drain mark
+	// and the orphaning of the node's placements) need both nodes, and the
+	// leader must hear from b within its lease (main_test.go: 250 ms).
+	// waitForVoter returns once the leader's newest configuration lists b,
+	// which can be before b has heard from the leader at all: in the
+	// failures b was still at term 0 with no leader. The leader then
+	// stepped down during the writes and RemoveMember said ErrNotLeader.
+	// On a busy runner under -race a leader can also lose its lease later.
+	// That is Raft working, not the removal failing. So each try waits
+	// (twoVoterLeader) until one node leads and the other follows it, runs
+	// on that leader and removes the other node, as
+	// TestEvictDeadOwnerRemovesRaftVoter does. A try that lost its leader
+	// starts again.
 	ctx := context.Background()
-	if err := leader.RemoveMember(ctx, "", false); err == nil {
-		t.Fatal("RemoveMember() accepted an empty node id")
-	}
-	if err := leader.RemoveMember(ctx, follower.nodeID, false); !errors.Is(err, ErrMemberStillAlive) {
-		t.Fatalf("RemoveMember(alive follower) error = %v, want ErrMemberStillAlive", err)
-	}
-	if err := leader.RemoveMember(ctx, follower.nodeID, true); err != nil {
-		t.Fatalf("RemoveMember(force) error = %v", err)
-	}
-	cfgFuture := leader.raft.raft.GetConfiguration()
-	if err := cfgFuture.Error(); err != nil {
-		t.Fatalf("GetConfiguration() error = %v", err)
-	}
-	for _, srv := range cfgFuture.Configuration().Servers {
-		if srv.ID == raft.ServerID(follower.nodeID) {
-			t.Fatalf("removed follower still present in raft config: %+v", cfgFuture.Configuration().Servers)
+	deadline := time.Now().Add(60 * time.Second)
+	for try := 1; ; try++ {
+		leader, other := twoVoterLeader(t, a, b, time.Until(deadline))
+		if err := leader.RemoveMember(ctx, "", false); err == nil {
+			t.Fatal("RemoveMember() accepted an empty node id")
 		}
+		if err := leader.RemoveMember(ctx, other.nodeID, false); !errors.Is(err, ErrMemberStillAlive) {
+			if errors.Is(err, ErrNotLeader) {
+				t.Logf("try %d: %q stopped leading before the alive check (%v); trying again", try, leader.nodeID, err)
+				continue
+			}
+			t.Fatalf("RemoveMember(alive %q) error = %v, want ErrMemberStillAlive", other.nodeID, err)
+		}
+		if err := leader.RemoveMember(ctx, other.nodeID, true); err != nil {
+			if errors.Is(err, ErrNotLeader) {
+				t.Logf("try %d: %q stopped leading during the forced removal (%v); trying again", try, leader.nodeID, err)
+				continue
+			}
+			t.Fatalf("RemoveMember(force) error = %v", err)
+		}
+		cfgFuture := leader.raft.raft.GetConfiguration()
+		if err := cfgFuture.Error(); err != nil {
+			t.Fatalf("GetConfiguration() error = %v", err)
+		}
+		if raftConfigHas(cfgFuture.Configuration(), other.nodeID) {
+			t.Fatalf("removed %q still present in raft config: %+v", other.nodeID, cfgFuture.Configuration().Servers)
+		}
+		return
 	}
 }
 

@@ -249,7 +249,7 @@ func TestSnapshotPushQueueClosedStore(t *testing.T) {
 	if _, _, _, err := st.ClaimTemplatePush(ctx, "x"); err == nil {
 		t.Error("template claim on a closed store")
 	}
-	if _, err := st.CompleteTemplatePush(ctx, "x", time.Now(), "", ""); err == nil {
+	if _, err := st.CompleteTemplatePush(ctx, "x", time.Now(), "", "", ""); err == nil {
 		t.Error("template complete on a closed store")
 	}
 	if _, err := st.ReleaseTemplatePush(ctx, "x", time.Now(), models.TemplatePushStateError, ""); err == nil {
@@ -289,7 +289,7 @@ func TestTemplatePushClaimLeaseAndFence(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("takeover: %v %v", ok, err)
 	}
-	if applied, err := st.CompleteTemplatePush(ctx, "tpl", stale, "ref:old", "sha256:old"); err != nil || applied {
+	if applied, err := st.CompleteTemplatePush(ctx, "tpl", stale, "", "ref:old", "sha256:old"); err != nil || applied {
 		t.Fatalf("stale completion applied = %v, %v", applied, err)
 	}
 	if applied, err := st.ReleaseTemplatePush(ctx, "tpl", stale, models.TemplatePushStateError, "late"); err != nil || applied {
@@ -309,7 +309,7 @@ func TestTemplatePushClaimLeaseAndFence(t *testing.T) {
 	if _, err := st.ReleaseTemplatePush(ctx, "tpl", fresh, models.TemplatePushStatePushing, ""); err == nil {
 		t.Fatal("a release to 'pushing' was accepted")
 	}
-	if applied, err := st.CompleteTemplatePush(ctx, "tpl", fresh, "registry/tpl:latest", "sha256:new"); err != nil || !applied {
+	if applied, err := st.CompleteTemplatePush(ctx, "tpl", fresh, "", "registry/tpl:latest", "sha256:new"); err != nil || !applied {
 		t.Fatalf("completion = %v, %v", applied, err)
 	}
 	row, _ = st.GetTemplate(ctx, "tpl")

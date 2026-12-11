@@ -201,7 +201,7 @@ func TestCheckRootBinaryFile(t *testing.T) {
 			if want == "" {
 				want = path
 			}
-			file, err := checkRootBinaryFile(path)
+			file, err := CheckRootBinaryFile(path) // the exported rule is the same rule
 			if tc.want == "" {
 				if err != nil {
 					t.Fatalf("refused: %v", err)

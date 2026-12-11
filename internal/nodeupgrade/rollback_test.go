@@ -83,7 +83,14 @@ func TestRollbackRefusesWhatItCannotTrust(t *testing.T) {
 				r.t.Fatal(err)
 			}
 			writeFile(r.t, r.paths.Sandboxd, fakeBinary("v0.6.13", true))
-		}, ver: "v0.6.11", want: "no upgrade on this node kept"},
+		}, ver: "v0.6.11", want: "bin/sandboxd is no longer the file it installed, so they are not put back"},
+		// The op that moved on kept another version's files: none kept these.
+		{name: "installed files moved on after an upgrade from another version", setup: func(r *rig) {
+			if _, err := r.u.Run(context.Background(), r.from(newRelease("v0.6.12"))); err != nil {
+				r.t.Fatal(err)
+			}
+			writeFile(r.t, r.paths.Sandboxd, fakeBinary("v0.6.13", true))
+		}, ver: "v0.6.10", want: "no upgrade on this node kept"},
 		{name: "upgrade installed a file where there was none", setup: func(r *rig) {
 			req := r.from(newRelease("v0.6.12"))
 			if err := removeFile(r.paths.Caddy); err != nil {

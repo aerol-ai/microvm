@@ -27,7 +27,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -191,7 +190,7 @@ func (v *vmm) Start(ctx context.Context) error {
 	// stdout and stderr go to one file in the run dir (vmmOutput): the
 	// boot diagnostics on stderr, and the guest's serial console on stdout.
 	// Not a pipe to sandboxd, which the VM outlives.
-	out, err := openVMMOutput(v.runDir)
+	out, err := createVMMOutput(v.runDir)
 	if err != nil {
 		return err
 	}
@@ -200,9 +199,8 @@ func (v *vmm) Start(ctx context.Context) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	err = cmd.Start()
-	// The child has its own descriptor now.
-	_ = out.file.Close()
 	if err != nil {
+		out.close()
 		return fmt.Errorf("vmm: spawn %s: %w", v.cfg.FirecrackerBinary, err)
 	}
 	// Out of sandboxd's cgroup, so a sandboxd restart leaves the VM
@@ -220,10 +218,13 @@ func (v *vmm) Start(ctx context.Context) error {
 	v.cmd = cmd
 	v.waitCh = make(chan struct{})
 	v.started = true
-	go boundVMMOutput(out.path, v.waitCh)
+	go boundVMMOutput(out, v.waitCh)
 
 	go func() {
 		v.waitErr = cmd.Wait()
+		// The VM has exited: its output is complete. Keep its head and
+		// close the file, so a VM holds the descriptor only while it runs.
+		v.stderr.close()
 		attrs := []any{
 			"sandbox_id", v.sandboxID,
 			"pid", cmd.Process.Pid,
@@ -469,39 +470,65 @@ const (
 // reports: the most useful line from a Firecracker that fails to boot is the
 // first error, not the last (later output is often noise from a flailing
 // kernel).
+//
+// sandboxd holds the file open from the VM's start (or its adoption) until
+// the VM exits, and reads and cuts it only through that one descriptor,
+// never by its name again: under the jailer the run dir is the VM's chroot,
+// whose names the jailer's user can change. One descriptor per running VM.
 type vmmOutput struct {
-	path string
-	file *os.File // set between open and the spawn only
+	mu   sync.Mutex
+	file *os.File // nil once the VM has exited
+	head string   // the head, kept when the file is closed
 }
 
-func openVMMOutput(runDir string) (*vmmOutput, error) {
+// removeVMMOutputFn is createVMMOutput's remove of the name. A test swaps
+// it, to put something at the name between the remove and the open.
+var removeVMMOutputFn = os.Remove
+
+// createVMMOutput makes a VM's output file at its start. Whatever has the
+// name is removed first, and the file is made new (O_EXCL, O_NOFOLLOW), so
+// nothing left in the run dir is written through.
+func createVMMOutput(runDir string) (*vmmOutput, error) {
 	path := filepath.Join(runDir, vmmOutputName)
-	// O_APPEND: a write after boundVMMOutput cut the file lands at its new
-	// end, not past it.
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_APPEND, 0o600)
+	if err := removeVMMOutputFn(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("vmm: output file: %w", err)
+	}
+	// O_APPEND: a write after a cut lands at the file's new end, not past
+	// it. O_RDWR: sandboxd reads the head through this descriptor too.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_APPEND|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("vmm: output file: %w", err)
 	}
-	return &vmmOutput{path: path, file: f}, nil
+	return &vmmOutput{file: f}, nil
+}
+
+// openVMMOutput opens the output file of a VM a previous sandboxd started,
+// once, as openNoFollow opens a chroot's file, but to read and cut it.
+func openVMMOutput(runDir string) (*vmmOutput, error) {
+	f, _, err := openNoFollowFlag(filepath.Join(runDir, vmmOutputName), os.O_RDWR)
+	if err != nil {
+		return nil, err
+	}
+	return &vmmOutput{file: f}, nil
 }
 
 // String is the first stderrTailCap bytes of the output, noting how much
 // more there is.
 func (o *vmmOutput) String() string {
-	if o == nil || o.path == "" {
+	if o == nil {
 		return ""
 	}
-	return readOutputHead(o.path)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.file == nil {
+		return o.head
+	}
+	return outputHead(o.file)
 }
 
-func readOutputHead(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
+func outputHead(f *os.File) string {
 	head := make([]byte, stderrTailCap)
-	n, _ := io.ReadFull(f, head)
+	n, _ := f.ReadAt(head, 0)
 	info, err := f.Stat()
 	if err != nil || info.Size() <= int64(n) {
 		return string(head[:n])
@@ -509,23 +536,50 @@ func readOutputHead(path string) string {
 	return fmt.Sprintf("%s\n[... %d more bytes ...]", head[:n], info.Size()-int64(n))
 }
 
-// boundVMMOutput keeps a VM's output file under vmmOutputMax until done is
-// closed (the VM exited).
-func boundVMMOutput(path string, done <-chan struct{}) {
-	boundOutput(path, done, vmmOutputMax, vmmOutputCheckEvery)
+// cut cuts the file back to its head once it is larger than max.
+func (o *vmmOutput) cut(max int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.file == nil {
+		return
+	}
+	if info, err := o.file.Stat(); err == nil && info.Size() > max {
+		_ = o.file.Truncate(stderrTailCap)
+	}
 }
 
-func boundOutput(path string, done <-chan struct{}, max int64, every time.Duration) {
+// close keeps the head and closes the file, once the VM has exited.
+// Safe to call more than once.
+func (o *vmmOutput) close() {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.file == nil {
+		return
+	}
+	o.head = outputHead(o.file)
+	_ = o.file.Close()
+	o.file = nil
+}
+
+// boundVMMOutput keeps a VM's output file under vmmOutputMax until done is
+// closed (the VM exited), then closes it.
+func boundVMMOutput(o *vmmOutput, done <-chan struct{}) {
+	o.bound(done, vmmOutputMax, vmmOutputCheckEvery)
+}
+
+func (o *vmmOutput) bound(done <-chan struct{}, max int64, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
 		select {
 		case <-done:
+			o.close()
 			return
 		case <-t.C:
-			if info, err := os.Stat(path); err == nil && info.Size() > max {
-				_ = os.Truncate(path, stderrTailCap)
-			}
+			o.cut(max)
 		}
 	}
 }

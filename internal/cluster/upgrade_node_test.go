@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -480,6 +481,49 @@ func TestUpgradeNodeApplyAllowDowntimeFromTheRollout(t *testing.T) {
 			}
 			if g.launched[0].AllowDowntime != tc.want {
 				t.Fatalf("AllowDowntime = %v, want %v", g.launched[0].AllowDowntime, tc.want)
+			}
+		})
+	}
+}
+
+// The upgrade pre-step (plans/firecracker-v1.18-kvm.md §4.3) runs inside
+// the node timeout, before the upgrader stops sandboxd: the node passes it
+// a quarter of the committed rollout's node timeout, on a server and on a
+// worker alike. A record from before node timeouts (zero) gets the
+// default's quarter.
+func TestUpgradeNodeApplyGivesThePreStepAQuarterOfTheNodeTimeout(t *testing.T) {
+	sd, tb := []byte("new sandboxd"), []byte("new toolboxd")
+	files := map[string]string{"sandboxd_linux_amd64": sumOf(sd), "toolboxd_linux_amd64": sumOf(tb)}
+	for _, tc := range []struct {
+		name    string
+		server  bool
+		timeout time.Duration
+		want    time.Duration
+	}{
+		{"server, the default timeout", true, upgradewire.DefaultNodeTimeout, 150 * time.Second},
+		{"worker, a longer timeout", false, 40 * time.Minute, 10 * time.Minute},
+		{"a record with no timeout", false, 0, upgradewire.DefaultUpgradePrepareBudget},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newUpgradeNodeRig(t, tc.server)
+			store := nodeupgrade.FileStore{Dir: nodeupgrade.FileStoreDir(g.paths.StateDir)}
+			for _, b := range [][]byte{sd, tb} {
+				if _, _, err := store.Put(sumOf(b), bytes.NewReader(b)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := stepRollout(upgradewire.StateRunning, upgradewire.NodeUpgrading, files)
+			r.NodeTimeoutNanos = int64(tc.timeout)
+			g.fence = UpgradeFence{Leader: "lead", Term: 2, Rollout: r}
+			req := UpgradeStepRequest{RolloutID: "r1", Step: UpgradeStepApply, Direction: upgradewire.DirectionUpgrade, Version: "v2", Files: files, Op: stepOp, Term: 2}
+			if _, err := g.u.Step(context.Background(), "lead", req); err != nil || len(g.launched) != 1 {
+				t.Fatalf("apply = %v, %d launches", err, len(g.launched))
+			}
+			if got := g.launched[0].PrepareBudget; got != tc.want {
+				t.Fatalf("PrepareBudget = %s, want %s", got, tc.want)
+			}
+			if !slices.Contains(g.launched[0].Args(), "--prepare-budget") {
+				t.Fatalf("the upgrader's arguments %v carry no budget", g.launched[0].Args())
 			}
 		})
 	}

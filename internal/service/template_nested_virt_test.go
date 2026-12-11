@@ -31,7 +31,7 @@ func seedTemplateSavedWith(t *testing.T, st *store.Store, templatesDir, id, save
 		return tpl
 	}
 	if err := st.UpdateTemplateSnapshotReady(context.Background(), id, tpl.SnapshotMemoryPath, tpl.SnapshotStatePath,
-		tpl.SnapshotSizeBytes, tpl.SnapshotChecksum, tpl.SnapshotVsockCID, true, saved); err != nil {
+		tpl.SnapshotSizeBytes, tpl.SnapshotChecksum, tpl.SnapshotVsockCID, true, saved, ""); err != nil {
 		t.Fatal(err)
 	}
 	got, err := st.GetTemplate(context.Background(), id)
@@ -185,7 +185,7 @@ func TestResaveTemplateSnapshotLeavesTheTemplateAsItWas(t *testing.T) {
 		{"moved on", func(st *store.Store, s *serialSnapshotter) {
 			s.hook = func(req TemplateSnapshotRequest) {
 				if err := st.UpdateTemplateSnapshotReady(ctx, req.TemplateID, "/elsewhere.memory", "/elsewhere.state", 1,
-					"sha256:rebuilt|sha256:rebuilt", 42, true, ""); err != nil {
+					"sha256:rebuilt|sha256:rebuilt", 42, true, "", ""); err != nil {
 					t.Error(err)
 				}
 			}
@@ -368,7 +368,7 @@ func TestResaveSkipsATemplateThatNoLongerNeedsIt(t *testing.T) {
 	listed := seedReadyTemplate(t, st, templatesDir, "tpl-fixed")
 	// Saved again with this node's setting after the sweep listed it.
 	if err := st.UpdateTemplateSnapshotReady(ctx, listed.ID, listed.SnapshotMemoryPath, listed.SnapshotStatePath,
-		listed.SnapshotSizeBytes, listed.SnapshotChecksum, listed.SnapshotVsockCID, true, "off"); err != nil {
+		listed.SnapshotSizeBytes, listed.SnapshotChecksum, listed.SnapshotVsockCID, true, "off", ""); err != nil {
 		t.Fatal(err)
 	}
 	snapper := &fakeTemplateSnapshotter{done: make(chan struct{}, 1)}
@@ -527,7 +527,7 @@ func TestResaveSavesPreOverlayTemplatesAgain(t *testing.T) {
 	svc, st, templatesDir := newHealthHarness(t)
 	old := seedReadyTemplate(t, st, templatesDir, "tpl-pre-overlay")
 	if err := st.UpdateTemplateSnapshotReady(ctx, old.ID, old.SnapshotMemoryPath, old.SnapshotStatePath,
-		old.SnapshotSizeBytes, old.SnapshotChecksum, old.SnapshotVsockCID, false, "off"); err != nil {
+		old.SnapshotSizeBytes, old.SnapshotChecksum, old.SnapshotVsockCID, false, "off", ""); err != nil {
 		t.Fatal(err)
 	}
 	seedTemplateSavedWith(t, st, templatesDir, "tpl-current", "off")

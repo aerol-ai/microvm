@@ -109,6 +109,10 @@ type TemplateSnapshotResult struct {
 	// overlay image is at OutOverlayPath. The checksum says so too (its
 	// third part, firecracker.HasRootOverlay), and is what the row keeps.
 	RootOverlay bool
+	// SnapshotFormat is the Firecracker snapshot format the snapshot is in
+	// (pkg/firecracker.SnapshotFormat; "" unknown), recorded on the row
+	// with the checksum.
+	SnapshotFormat string
 }
 
 // TemplateSnapshotOverlayPath is the overlay image every sandbox made from
@@ -121,6 +125,31 @@ func TemplateSnapshotOverlayPath(tpl *models.Template) string {
 		return ""
 	}
 	return firecracker.SnapshotOverlayPath(tpl.SnapshotMemoryPath)
+}
+
+// TemplateSnapshotSavedAt is no earlier than the last save of tpl's
+// snapshot: its build, a rebuild, or a save again (resaveTemplateSnapshot),
+// which leaves ready_at alone. A fresh boot of a stop that recorded no disk
+// layout reads the row only if no save came after the sandbox was made: a
+// save puts the root drive as today's settings say. The row has the time
+// from migration 19 on. For a snapshot saved before that, or saved again
+// by a release without it, the file names tell: the build writes
+// snapshot.memory, a rebuild or a save again a new name
+// (newTemplateSnapshotPaths). The build's was saved when the template
+// became ready. A later one's time was not kept, and updated_at, which that
+// save and every later write of the row set, is the bound.
+func TemplateSnapshotSavedAt(tpl *models.Template) time.Time {
+	switch {
+	case tpl == nil:
+		return time.Time{}
+	case tpl.SnapshotSavedAt != nil:
+		return *tpl.SnapshotSavedAt
+	case tpl.SnapshotMemoryPath != "" && filepath.Base(tpl.SnapshotMemoryPath) != snapshotMemoryFilename:
+		return tpl.UpdatedAt
+	case tpl.ReadyAt != nil:
+		return *tpl.ReadyAt
+	}
+	return time.Time{}
 }
 
 // TemplateSnapshotter is the seam the template service uses to capture
@@ -399,7 +428,7 @@ func (s *Service) kickTemplateBuild(template *models.Template) {
 		// the placeholder logic keep has_overlay=0 via the column
 		// default, and the runtime rejects an overlay request against
 		// them with a clear "rebuild template" error.
-		if uerr := s.store.UpdateTemplateSnapshotReady(ctx, id, memOut, stateOut, snapshotSize, snap.Checksum, cid, true, snap.NestedVirt); uerr != nil {
+		if uerr := s.store.UpdateTemplateSnapshotReady(ctx, id, memOut, stateOut, snapshotSize, snap.Checksum, cid, true, snap.NestedVirt, snap.SnapshotFormat); uerr != nil {
 			s.logger.Warn("template build: snapshot ready update failed", "template_id", id, "error", uerr)
 			// Don't try to roll back — the on-disk artifacts are valid,
 			// the row is just stale. Operators can re-trigger the build.
@@ -423,6 +452,7 @@ func (s *Service) kickTemplateBuild(template *models.Template) {
 			SnapshotChecksum: snap.Checksum,
 			VsockCID:         cid,
 			NestedVirt:       snap.NestedVirt,
+			SnapshotFormat:   snap.SnapshotFormat,
 			WritableRoot:     snap.RootOverlay,
 			CreatedAt:        time.Now().UTC(),
 		}); mErr != nil {
@@ -442,6 +472,9 @@ type templateManifest struct {
 	SnapshotChecksum string `json:"snapshot_checksum"`
 	VsockCID         uint32 `json:"vsock_cid"`
 	NestedVirt       string `json:"nested_virt,omitempty"`
+	// SnapshotFormat is the Firecracker snapshot format of the snapshot
+	// ("v9.0.0"); empty when not known.
+	SnapshotFormat string `json:"snapshot_format,omitempty"`
 	// WritableRoot: the template's sandboxes have a writable root on their
 	// overlay disk. False for a template built before that, whose
 	// sandboxes can write only to /tmp.

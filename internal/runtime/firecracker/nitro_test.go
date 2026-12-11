@@ -347,6 +347,8 @@ func TestNitroStopRefusedWithoutAFlushOrAShape(t *testing.T) {
 		name  string
 		setup func(f *driverFixture)
 		want  string
+		// thaws: how many thaw_fs the stop sends at least.
+		thaws int
 	}{
 		{"freeze fails", func(f *driverFixture) {
 			f.vsock.replyFor = func(op string) (bool, string) {
@@ -355,8 +357,24 @@ func TestNitroStopRefusedWithoutAFlushOrAShape(t *testing.T) {
 				}
 				return true, ""
 			}
-		}, "the guest did not flush its disk"},
-		{"no shape", func(f *driverFixture) { f.client.getMachineErr = errors.New("api down") }, "read the VM's shape"},
+		}, "the guest did not flush its disk", 1},
+		// The stop is refused and the sandbox runs on, so its thaw keeps
+		// its retries (thawGuest), unlike a KVM stop's one budgeted try.
+		{"freeze fails, and so does the first thaw", func(f *driverFixture) {
+			thaws := 0
+			f.vsock.replyFor = func(op string) (bool, string) {
+				switch op {
+				case "freeze_fs":
+					return false, "freeze: device busy"
+				case "thaw_fs":
+					if thaws++; thaws == 1 {
+						return false, "thaw: device busy"
+					}
+				}
+				return true, ""
+			}
+		}, "the guest did not flush its disk", 2},
+		{"no shape", func(f *driverFixture) { f.client.getMachineErr = errors.New("api down") }, "read the VM's shape", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newDriverFixture(t)
@@ -372,8 +390,8 @@ func TestNitroStopRefusedWithoutAFlushOrAShape(t *testing.T) {
 			if f.vmm.shutdown {
 				t.Fatal("a refused stop ended the VM")
 			}
-			if !strings.Contains(opsWritten(f), `"thaw_fs"`) {
-				t.Fatal("a refused stop left the guest frozen")
+			if got := strings.Count(opsWritten(f), `"thaw_fs"`); got < tc.thaws {
+				t.Fatalf("%d thaw_fs sent, want at least %d: a refused stop left the guest frozen", got, tc.thaws)
 			}
 			if _, err := f.driver.readSandboxSnapshotManifest("sb-busy"); err == nil {
 				t.Fatal("a refused stop wrote a stopped folder")

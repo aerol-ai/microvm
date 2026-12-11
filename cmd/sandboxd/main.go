@@ -9,6 +9,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/egress/gatewayd"
 	cntr "github.com/aerol-ai/microvm/internal/runtime/containerd"
+	"github.com/aerol-ai/microvm/internal/runtime/firecracker"
 	"github.com/aerol-ai/microvm/pkg/daemon"
 	"github.com/aerol-ai/microvm/pkg/isolate"
 	"github.com/aerol-ai/microvm/pkg/secrets/pkcs11"
@@ -22,6 +23,7 @@ var (
 	runWasmPrecompileCLI   = worker.RunPrecompileCLI
 	runIsolateJailShim     = isolate.RunJailShim
 	runContextUnpack       = cntr.RunContextUnpack
+	runSnapshotIOHelper    = firecracker.RunSnapshotIOHelper
 	runEgressGatewayCLI    = gatewayd.RunCLI
 	runPKCS11Helper        = pkcs11.RunHelper
 	osExit                 = os.Exit
@@ -150,6 +152,19 @@ func main() {
 		return
 	}
 
+	// Firecracker snapshot I/O helper: the daemon re-exec'd straight into a
+	// cgroup of its own to copy and hash a stop's, start's or template
+	// build's files (SB_FIRECRACKER_SNAPSHOT_IO_CGROUP), so their page
+	// cache is not charged to sandboxd's cgroup
+	// (internal/runtime/firecracker/snapshot_io.go). Its jobs come on stdin.
+	if len(os.Args) >= 2 && os.Args[1] == firecracker.SnapshotIOFlag {
+		if err := runSnapshotIOHelper(os.Stdin, os.Stdout); err != nil {
+			os.Stderr.WriteString(err.Error() + "\n")
+			osExit(1)
+		}
+		return
+	}
+
 	// Resident-module host: one process compiles a module once and hosts many
 	// isolated sandbox instances (plans/wasm-resident-module-host.md). Spawned
 	// only when SB_WASM_RESIDENT_HOST_ENABLED routes a create here.
@@ -198,7 +213,8 @@ func isDaemonArgv(argv []string) bool {
 		a == upgradeSubcommand, a == hostSubcommand, a == keySubcommand,
 		a == backupSubcommand, a == restoreSubcommand, a == recoverQuorumSubcommand,
 		a == "--wasm-worker", a == "--wasm-resident-host", a == worker.PrecompileFlag, a == pkcs11.HelperFlag,
-		a == isolate.JailShimFlag, a == cntr.ContextUnpackFlag, a == gatewayd.Subcommand:
+		a == isolate.JailShimFlag, a == cntr.ContextUnpackFlag, a == gatewayd.Subcommand,
+		a == firecracker.SnapshotIOFlag:
 		return false
 	}
 	return true

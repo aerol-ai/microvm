@@ -88,7 +88,7 @@ func (f *fakeTemplatePushStore) holds(id string, claimedAt time.Time) (*models.T
 	return r, true
 }
 
-func (f *fakeTemplatePushStore) CompleteTemplatePush(_ context.Context, id string, claimedAt time.Time, ref, digest string) (bool, error) {
+func (f *fakeTemplatePushStore) CompleteTemplatePush(_ context.Context, id string, claimedAt time.Time, _, ref, digest string) (bool, error) {
 	if f.completeErr != nil {
 		return false, f.completeErr
 	}
@@ -526,7 +526,7 @@ func TestTemplatePushWorkerKickAndSingleFlight(t *testing.T) {
 // took the template over while the push ran.
 type fencedTemplatePushStore struct{ *fakeTemplatePushStore }
 
-func (fencedTemplatePushStore) CompleteTemplatePush(context.Context, string, time.Time, string, string) (bool, error) {
+func (fencedTemplatePushStore) CompleteTemplatePush(context.Context, string, time.Time, string, string, string) (bool, error) {
 	return false, nil
 }
 

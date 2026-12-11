@@ -289,6 +289,14 @@ func TestTemplateResolverAdapter_Resolve(t *testing.T) {
 	if res, err := a.Resolve(ctx, "tpl-rw"); err != nil || res.SnapshotOverlayPath != "/t/rw/snapshot.k1.overlay" {
 		t.Fatalf("Resolve tpl-rw = %+v, %v; want the overlay image /t/rw/snapshot.k1.overlay", res, err)
 	}
+	// The snapshot's format, and the size this node saves templates with:
+	// a create the binary cannot load boots with it.
+	mustCreateTemplate(&models.Template{ID: "tpl-fmt", Image: "alpine", Status: models.TemplateStatusReady, RootfsPath: "/tmp/rootfs.ext4",
+		CreatedAt: now, UpdatedAt: now, HasSnapshot: true, SnapshotChecksum: "c-fmt", SnapshotFormat: "v8.0.0"})
+	sized := &templateResolverAdapter{svc: svc, vcpu: 2, memoryMB: 384}
+	if res, err := sized.Resolve(ctx, "tpl-fmt"); err != nil || res.SnapshotFormat != "v8.0.0" || res.VCPU != 2 || res.MemoryMB != 384 {
+		t.Fatalf("Resolve tpl-fmt = %+v, %v; want format v8.0.0 and the template size 2/384", res, err)
+	}
 
 	res, err := a.Resolve(ctx, "tpl-ready")
 	if err != nil {
@@ -296,6 +304,26 @@ func TestTemplateResolverAdapter_Resolve(t *testing.T) {
 	}
 	if res == nil || res.RootfsPath != "/tmp/rootfs.ext4" || res.HasSnapshot {
 		t.Fatalf("unexpected resolve result: %+v", res)
+	}
+
+	// A fresh boot of an old stop (D12) reads when the template last
+	// became ready, and whether it is unhealthy: zero and false here.
+	if !res.ReadyAt.IsZero() || res.Unhealthy {
+		t.Fatalf("Resolve tpl-ready = ReadyAt %v, Unhealthy %v; want zero, false", res.ReadyAt, res.Unhealthy)
+	}
+	readyAt := now.Add(-time.Hour).Truncate(time.Second)
+	mustCreateTemplate(&models.Template{ID: "tpl-sick", Image: "alpine", Status: models.TemplateStatusUnhealthy, RootfsPath: "/tmp/rootfs.ext4",
+		CreatedAt: now, UpdatedAt: now, ReadyAt: &readyAt})
+	if res, err := a.Resolve(ctx, "tpl-sick"); err != nil || !res.ReadyAt.Equal(readyAt) || !res.Unhealthy {
+		t.Fatalf("Resolve tpl-sick = %+v, %v; want ReadyAt %v and Unhealthy", res, err, readyAt)
+	}
+	// And when its snapshot was last saved, which a save again moves and
+	// ReadyAt does not (service.TemplateSnapshotSavedAt).
+	savedAt := now.Add(-time.Minute).Truncate(time.Second)
+	mustCreateTemplate(&models.Template{ID: "tpl-saved", Image: "alpine", Status: models.TemplateStatusReady, RootfsPath: "/tmp/rootfs.ext4",
+		CreatedAt: now, UpdatedAt: now, ReadyAt: &readyAt, HasSnapshot: true, SnapshotChecksum: "c", SnapshotSavedAt: &savedAt})
+	if res, err := a.Resolve(ctx, "tpl-saved"); err != nil || !res.ReadyAt.Equal(readyAt) || !res.SnapshotSavedAt.Equal(savedAt) {
+		t.Fatalf("Resolve tpl-saved = %+v, %v; want ReadyAt %v and SnapshotSavedAt %v", res, err, readyAt, savedAt)
 	}
 
 	if _, err := a.Resolve(ctx, "tpl-pending"); err == nil {
@@ -525,7 +553,39 @@ func TestVMMTemplateListerAdapter_ListWarmableTemplates(t *testing.T) {
 	if got, err = arm.ListWarmableTemplates(ctx); err != nil || len(got) != 3 {
 		t.Fatalf("arm64 lister warms %d templates (%v), want all 3 with snapshots", len(got), err)
 	}
+
+	// A snapshot this node's binary cannot load is not warmed; one it can,
+	// or one with no recorded format, is. With no format to judge by (no
+	// probe yet), nothing is held back.
+	for id, format := range map[string]string{"tpl-fmt-old": "v8.0.0", "tpl-fmt-same": "v9.1.0", "tpl-fmt-minor": "v9.0.0"} {
+		mustCreateTemplate(&models.Template{
+			ID: id, Image: "alpine", Status: models.TemplateStatusReady,
+			RootfsPath: "/tmp/rootfs.ext4", CreatedAt: now, UpdatedAt: now,
+			HasSnapshot: true, HasOverlay: true, SnapshotMemoryPath: "/tmp/m", SnapshotStatePath: "/tmp/s", SnapshotChecksum: "c-" + id,
+			SnapshotFormat: format,
+		})
+	}
+	ids = map[string]bool{}
+	formats := &vmmTemplateListerAdapter{svc: svc, binary: fixedBinaryFormat("v9.1.0")}
+	if got, err = formats.ListWarmableTemplates(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, tpl := range got {
+		ids[tpl.TemplateID] = true
+	}
+	if ids["tpl-fmt-old"] || !ids["tpl-fmt-same"] || !ids["tpl-fmt-minor"] || !ids["tpl-warm"] {
+		t.Fatalf("a v9.1.0 binary's lister warms %v; want all but tpl-fmt-old", ids)
+	}
+	unprobed := &vmmTemplateListerAdapter{svc: svc, binary: fixedBinaryFormat("")}
+	if got, err = unprobed.ListWarmableTemplates(ctx); err != nil || len(got) != 6 {
+		t.Fatalf("a lister with no probed format warms %d (%v), want all 6", len(got), err)
+	}
 }
+
+// fixedBinaryFormat is the driver's latched snapshot format.
+type fixedBinaryFormat string
+
+func (f fixedBinaryFormat) BinarySnapshotFormat() string { return string(f) }
 
 func TestFirecrackerWarmPoolDepthCapsByTapBudget(t *testing.T) {
 	for _, tc := range []struct {

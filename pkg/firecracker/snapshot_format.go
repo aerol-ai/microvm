@@ -18,6 +18,14 @@ type SnapshotFormat string
 // AerolVM recorded it) or the binary could not be asked.
 const SnapshotFormatUnknown SnapshotFormat = ""
 
+// SnapshotFormatUnreadable is what a template records when the node's
+// binary could not read its snapshot to name the format: `--describe-snapshot`
+// exited with an error on a file it opened, as a binary does for a format
+// it cannot load (plans/firecracker-v1.18-kvm.md §3.1 fact 2). It is not a
+// format: no binary CanLoad it, so the template is booted, not loaded, and
+// saved again.
+const SnapshotFormatUnreadable SnapshotFormat = "unreadable"
+
 // snapshotFormatRE finds a format in Firecracker's answer line. It is loose
 // on purpose (any "v1.2.3" in the line), as the driver's version match is:
 // Firecracker prints "v12.0.0" on a line of its own.
@@ -58,6 +66,18 @@ func (f SnapshotFormat) CanLoad(snapshot SnapshotFormat) bool {
 		return false
 	}
 	return binMajor == snapMajor && snapMinor <= binMinor
+}
+
+// CannotLoad reports a snapshot that a binary writing f is known not to
+// load: both sides are known, and the rule (CanLoad) says no. Unknown on
+// either side is not judged: the load is tried, as before formats were
+// recorded. The same strings are equal on the first compare, so a match
+// costs one string compare.
+func (f SnapshotFormat) CannotLoad(snapshot SnapshotFormat) bool {
+	if f == snapshot || f == SnapshotFormatUnknown || snapshot == SnapshotFormatUnknown {
+		return false
+	}
+	return !f.CanLoad(snapshot)
 }
 
 // recorded is f's major and minor version when f is in the form

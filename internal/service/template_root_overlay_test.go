@@ -51,7 +51,7 @@ func TestCreateTemplate_WritableRoot(t *testing.T) {
 	svc, st, templatesDir := newTemplateHarness(t)
 	svc.cfg.FirecrackerSnapshotEnabled = true
 	svc.SetTemplateBuilder(&fakeTemplateBuilder{})
-	snap := &fakeTemplateSnapshotter{rootOverlay: true}
+	snap := &fakeTemplateSnapshotter{rootOverlay: true, format: "v9.0.0"}
 	svc.SetTemplateSnapshotter(snap)
 	svc.SetTemplateCIDAllocator(&fakeCIDAllocator{cid: 42})
 
@@ -72,6 +72,10 @@ func TestCreateTemplate_WritableRoot(t *testing.T) {
 	manifest := readManifest(t, filepath.Join(dir, templateManifestFilename))
 	if !manifest.WritableRoot {
 		t.Fatalf("manifest %+v does not say writable root", manifest)
+	}
+	// The build records the format the snapshot was saved in.
+	if got.SnapshotFormat != "v9.0.0" || manifest.SnapshotFormat != "v9.0.0" {
+		t.Fatalf("snapshot format: row %q, manifest %q; want v9.0.0", got.SnapshotFormat, manifest.SnapshotFormat)
 	}
 }
 
@@ -102,7 +106,7 @@ func seedWritableRootTemplate(t *testing.T, svc *Service, st *store.Store, templ
 	}
 	checksum := firecracker.JoinRootOverlayChecksum(tpl.SnapshotChecksum, digest)
 	if err := svc.store.UpdateTemplateSnapshotReady(context.Background(), id, tpl.SnapshotMemoryPath, tpl.SnapshotStatePath,
-		tpl.SnapshotSizeBytes, checksum, tpl.SnapshotVsockCID, true, "off"); err != nil {
+		tpl.SnapshotSizeBytes, checksum, tpl.SnapshotVsockCID, true, "off", ""); err != nil {
 		t.Fatal(err)
 	}
 	got, err := svc.store.GetTemplate(context.Background(), id)
@@ -121,7 +125,7 @@ func TestRebuildTemplateSnapshot_RotatesTheOverlayImage(t *testing.T) {
 	svc, st, templatesDir := newHealthHarness(t)
 	old := seedWritableRootTemplate(t, svc, st, templatesDir, "tpl-rw")
 	oldOverlay := TemplateSnapshotOverlayPath(old)
-	snap := &fakeTemplateSnapshotter{rootOverlay: true}
+	snap := &fakeTemplateSnapshotter{rootOverlay: true, format: "v9.0.0"}
 	svc.SetTemplateSnapshotter(snap)
 	svc.SetTemplateCIDAllocator(&fakeCIDAllocator{cid: 42})
 	if _, err := svc.store.MarkTemplateUnhealthy(ctx, "tpl-rw", "test"); err != nil {
@@ -143,6 +147,12 @@ func TestRebuildTemplateSnapshot_RotatesTheOverlayImage(t *testing.T) {
 	}
 	if _, err := os.Stat(oldOverlay); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("old image left: %v", err)
+	}
+	if got.SnapshotFormat != "v9.0.0" {
+		t.Fatalf("the rebuild recorded format %q, want v9.0.0", got.SnapshotFormat)
+	}
+	if m := readManifest(t, filepath.Join(templatesDir, "tpl-rw", templateManifestFilename)); m.SnapshotFormat != "v9.0.0" {
+		t.Fatalf("the rebuild's manifest says format %q, want v9.0.0", m.SnapshotFormat)
 	}
 }
 

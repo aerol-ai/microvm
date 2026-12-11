@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -158,8 +159,9 @@ func stageSpace(p Paths, host Host, store FileStore, req StageRequest, names []s
 	return nil
 }
 
-// assetBinary is the binary an asset name carries (sandboxd, toolboxd,
-// caddy), for any CPU type, or the release metadata.
+// assetBinary is the file an asset name carries (sandboxd, toolboxd,
+// caddy, or a Firecracker role), for any CPU type, or the release
+// metadata.
 func assetBinary(asset string) string {
 	if asset == roleRelease {
 		return roleRelease
@@ -167,27 +169,37 @@ func assetBinary(asset string) string {
 	if m := assetRe.FindStringSubmatch(asset); m != nil {
 		return m[1]
 	}
+	role, _, _ := firecrackerAssetRole(asset)
+	return role
+}
+
+// installedPath is where this node keeps the file an asset carries; ""
+// for release.json, for Caddy on a node without it, and for the
+// Firecracker files on a node that runs none.
+func installedPath(p Paths, asset string) string {
+	switch role := assetBinary(asset); role {
+	case roleSandboxd, roleToolboxd, roleCaddy, roleFirecracker, roleJailer, roleKernel, roleKernelConfig:
+		return p.rolePath(role)
+	}
 	return ""
 }
 
-// installedPath is where this node keeps the binary an asset carries; ""
-// for release.json and for Caddy on a node without it.
-func installedPath(p Paths, asset string) string {
-	switch assetBinary(asset) {
-	case roleSandboxd:
-		return p.Sandboxd
-	case roleToolboxd:
-		return p.Toolboxd
-	case roleCaddy:
-		return p.Caddy
-	}
-	return ""
+// firecrackerFileEstimate stands in for a Firecracker file with nothing
+// installed to compare it with, such as another CPU type's a server keeps
+// for the workers. They are far smaller than sandboxd, so the guess for
+// sandboxd would refuse a server with room to spare.
+var firecrackerFileEstimate = map[string]uint64{
+	roleFirecracker:  32 << 20,
+	roleJailer:       32 << 20,
+	roleKernel:       128 << 20,
+	roleKernelConfig: 1 << 20,
 }
 
 // stagedSizeEstimate guesses a file's size before it is fetched: the
 // installed binary it replaces, with room to grow, else a fixed guess.
 func stagedSizeEstimate(p Paths, asset string) uint64 {
-	if assetBinary(asset) == roleRelease {
+	role := assetBinary(asset)
+	if role == roleRelease {
 		return 1 << 20
 	}
 	if dst := installedPath(p, asset); dst != "" {
@@ -195,19 +207,45 @@ func stagedSizeEstimate(p Paths, asset string) uint64 {
 			return uint64(n) + uint64(n)/4
 		}
 	}
+	if n, ok := firecrackerFileEstimate[role]; ok {
+		return n
+	}
 	return unknownFileEstimate
 }
 
-// InstalledFiles hashes the binaries this node runs now, by role
-// (sandboxd, toolboxd, caddy): what a node reports at staging so the
-// rollout keeps the previous version's files for a rollback (§6.6).
-func InstalledFiles(p Paths) (map[string]string, error) {
+// InstalledFiles hashes the files this node runs now, by role (sandboxd,
+// toolboxd, caddy, and, when firecracker is set, the Firecracker files):
+// what a node reports at staging so the rollout keeps the previous
+// version's files for a rollback (§6.6). A leader too old to know the
+// Firecracker roles skips them.
+//
+// The Firecracker files are hashed only when the step names some for this
+// node to install (firecracker): their hashes count only for files the
+// target replaces (FirecrackerPrevFiles), so a rollout without them never
+// reads a kernel it does not need. A Firecracker file this process can't
+// read (a split node's root-only jailer) or that is not a plain file is
+// left out rather than failing the stage. PrevFiles is the whole
+// rollout's and the first report of a file wins, so the pair is missing
+// there only when no node of this CPU type reported it. A cluster
+// rollback then leaves the pair on the new files, and no `sandboxd upgrade
+// node` command puts it back
+// (TestNoUpgradeCommandPutsBackAPairAClusterRollbackLeft). It is
+// reinstalled by hand: the install.sh of the release the node is on,
+// re-run, replaces a pair that is not its pin
+// (install_firecracker_release). Every Release A release carries the same
+// pair, so this matters only from Release B on
+// (plans/firecracker-v1.18-kvm.md §7, B1).
+func InstalledFiles(p Paths, firecracker bool) (map[string]string, error) {
 	out := map[string]string{}
-	for role, path := range map[string]string{roleSandboxd: p.Sandboxd, roleToolboxd: p.Toolboxd, roleCaddy: p.Caddy} {
-		if path == "" {
+	for _, role := range localRoles {
+		path := p.rolePath(role)
+		if path == "" || (isFirecrackerRole(role) && !firecracker) {
 			continue
 		}
-		sum, err := fileSHA256(path)
+		sum, plain, err := installedSHA256(path, role)
+		if isFirecrackerRole(role) && (!plain || errors.Is(err, fs.ErrPermission)) {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("hash %s: %w", path, err)
 		}
@@ -238,31 +276,47 @@ func LockHolder(stateDir string) (string, bool) {
 	return strings.TrimSpace(string(raw)), true
 }
 
-// PutLocalCopy puts into store the installed binary, or its *.prev, whose
+// localRoles are the files a node reports and copies from its own disk:
+// the binaries and the Firecracker files. The root helper is not one: a
+// cluster rollout does not carry it.
+var localRoles = []string{roleSandboxd, roleToolboxd, roleCaddy, roleFirecracker, roleJailer, roleKernel, roleKernelConfig}
+
+// PutLocalCopy puts into store the installed file, or its *.prev, whose
 // hash is sum, if this node has one. A rollback uses it: a node's own
 // *.prev is the previous version's file, so it needs no copy from a server.
+// A server answers a peer's copy with it too (internal/cluster).
 func PutLocalCopy(p Paths, store FileStore, sum string) bool {
 	if store.Has(sum) {
 		return true
 	}
-	for _, path := range []string{p.Sandboxd, p.Toolboxd, p.Caddy} {
+	for _, role := range localRoles {
+		path := p.rolePath(role)
 		if path == "" {
 			continue
 		}
-		for _, cand := range []string{path + ".prev", path} {
-			if got, err := fileSHA256(cand); err != nil || got != sum {
-				continue
-			}
-			f, err := os.Open(cand)
-			if err != nil {
-				continue
-			}
-			_, _, err = store.Put(sum, f)
-			_ = f.Close()
-			if err == nil {
-				return true
-			}
+		// A *.prev is the upgrader's own file, and a Firecracker file that
+		// is a link is the operator's: neither is followed.
+		if putLocal(store, path+".prev", sum, true) || putLocal(store, path, sum, isFirecrackerRole(role)) {
+			return true
 		}
 	}
 	return false
+}
+
+// putLocal puts the plain file at path into store when its hash is sum,
+// reading it through one descriptor (openPlainFile).
+func putLocal(store FileStore, path, sum string, nofollow bool) bool {
+	f, _, err := openPlainFile(path, nofollow)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if got, err := hashOpen(f); err != nil || got != sum {
+		return false
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false
+	}
+	_, _, err = store.Put(sum, f)
+	return err == nil
 }

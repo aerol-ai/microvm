@@ -18,6 +18,9 @@
 //   - fsm_ops_version: the fsmOpsVersion constant, read from the source of
 //     -cluster-dir. Importing internal/cluster for one integer would build
 //     Raft, gossip and the rest of the server into a release helper.
+//   - firecracker_files: true with -firecracker-dir, once every file of
+//     internal/nodeupgrade FirecrackerPins is in that folder with its
+//     pinned SHA-256 (cmd/releasefirecracker writes them first).
 package main
 
 import (
@@ -27,8 +30,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"sort"
 
 	"github.com/aerol-ai/microvm/internal/egress"
+	"github.com/aerol-ai/microvm/internal/nodeupgrade"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/release"
 )
@@ -45,6 +51,7 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	needsNetwork := fs.Bool("host-setup-needs-network", hostSetupNeedsNetwork, "the release's host changes need packages or network access")
 	installScript := fs.String("install-script", "scripts/install.sh", "the install.sh this release ships")
 	clusterDir := fs.String("cluster-dir", "internal/cluster", "source directory holding the fsmOpsVersion constant")
+	fcDir := fs.String("firecracker-dir", "", "folder holding the Firecracker files cmd/releasefirecracker wrote; release.json then says the release ships them")
 	out := fs.String("o", "", "write release.json here instead of stdout")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -54,7 +61,7 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 		return 2
 	}
 
-	data, err := build(*version, *upgradeFrom, *needsNetwork, *installScript, *clusterDir)
+	data, err := build(*version, *upgradeFrom, *needsNetwork, *installScript, *clusterDir, *fcDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "releasemeta: %v\n", err)
 		return 1
@@ -73,7 +80,7 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	return 0
 }
 
-func build(version, upgradeFrom string, needsNetwork bool, installScript, clusterDir string) ([]byte, error) {
+func build(version, upgradeFrom string, needsNetwork bool, installScript, clusterDir, fcDir string) ([]byte, error) {
 	script, err := os.ReadFile(installScript)
 	if err != nil {
 		return nil, fmt.Errorf("read install script: %w", err)
@@ -83,6 +90,13 @@ func build(version, upgradeFrom string, needsNetwork bool, installScript, cluste
 	if err != nil {
 		return nil, err
 	}
+	fcFiles := false
+	if fcDir != "" {
+		if err := checkFirecrackerFiles(fcDir); err != nil {
+			return nil, err
+		}
+		fcFiles = true
+	}
 	return release.Marshal(release.Metadata{
 		Version:               version,
 		UpgradeFromMin:        upgradeFrom,
@@ -91,6 +105,7 @@ func build(version, upgradeFrom string, needsNetwork bool, installScript, cluste
 		HostSetupNeedsNetwork: needsNetwork,
 		EgressGatewayProtocol: gatewayProtocols(egress.ProtocolVersion),
 		FSMOpsVersion:         fsmOps,
+		FirecrackerFiles:      fcFiles,
 	})
 }
 
@@ -101,4 +116,45 @@ func gatewayProtocols(current int) []int {
 		return []int{current}
 	}
 	return []int{current - 1, current}
+}
+
+// firecrackerPins are the files -firecracker-dir must hold; a test swaps in
+// pins of its own files.
+var firecrackerPins = nodeupgrade.FirecrackerPins
+
+// checkFirecrackerFiles makes sure dir holds every Firecracker file this
+// tree pins, each with its pinned SHA-256, before release.json says the
+// release ships them: `aerolvm upgrade` trusts that line to carry them.
+func checkFirecrackerFiles(dir string) error {
+	for _, pin := range firecrackerPins() {
+		files := pin.Files()
+		names := make([]string, 0, len(files))
+		for name := range files {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			got, err := fileSHA256(filepath.Join(dir, name))
+			if err != nil {
+				return fmt.Errorf("-firecracker-dir %s: %w (cmd/releasefirecracker writes it)", dir, err)
+			}
+			if got != files[name] {
+				return fmt.Errorf("-firecracker-dir %s: %s has SHA-256 %s, and the pin is %s", dir, name, got, files[name])
+			}
+		}
+	}
+	return nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
