@@ -48,7 +48,9 @@ its disks after the upgrade, and may lose its last writes.
 
   --budget <dur>     stop starting sandboxes after <dur> (default 2m30s)
   --op <id>          the run's ID; a repeated ID answers with that run
-  --env-file <path>  the node's env file (default /etc/sandboxd/sandboxd.env)
+  --env-file <path>  the node's env file (default /etc/sandboxd/sandboxd.env);
+                     cluster.env and then local.env beside it are read after
+                     it, as systemd loads them for sandboxd; a later file wins
   -o text|json       output; json prints the run's status
 
 Exit status: 0 when the run ended (its counts say what it did), 1 when it
