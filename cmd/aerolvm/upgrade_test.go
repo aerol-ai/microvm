@@ -451,6 +451,12 @@ func TestUpgradeClusterStatusStopRollbackTable(t *testing.T) {
 		t.Fatalf("rollback = %d %s", code, h.stderr.String())
 	}
 	checkGoldenIn(t, "upgrade", "rollback-cluster-wait.golden", h.transcript(code))
+	// A rollback's status names the version its nodes go back to, and the one
+	// they come from: the record keeps the upgrade's target.
+	if code := h.run("upgrade", "status"); code != exitOK {
+		t.Fatal(h.stderr.String())
+	}
+	checkGoldenIn(t, "upgrade", "status-cluster-rollback.golden", h.transcript(exitOK))
 	if code := h.run("upgrade", "rollback", "-o", "yaml"); code != exitOK || !strings.Contains(h.stdout.String(), "state: rolled-back") {
 		t.Fatalf("rollback again = %d %q", code, h.stdout.String())
 	}

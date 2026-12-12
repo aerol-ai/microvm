@@ -1000,10 +1000,17 @@ func (a *app) printRollout(ro upgradewire.Rollout) {
 	if ro.AllowDowntime {
 		settings = append(settings, "allow downtime")
 	}
+	// A rollback keeps the record's target_version and turns only its
+	// direction (fsm_rollout.go, evRollback), so its nodes go to
+	// previous_version.
+	to, from := ro.TargetVersion, dash(ro.PreviousVersion)
+	if ro.Direction == upgradewire.DirectionRollback {
+		to, from = dash(ro.PreviousVersion), ro.TargetVersion
+	}
 	rows := [][2]string{
 		{"Rollout:", fmt.Sprintf("%s (%s)", ro.ID, dash(ro.Direction))},
 		{"State:", ro.State},
-		{"Target:", fmt.Sprintf("%s, from %s", ro.TargetVersion, dash(ro.PreviousVersion))},
+		{"Target:", fmt.Sprintf("%s, from %s", to, from)},
 		{"Source:", dash(ro.Source)},
 		{"Started by:", dash(ro.Caller)},
 		{"Settings:", strings.Join(settings, ", ")},
