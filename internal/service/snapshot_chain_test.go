@@ -233,7 +233,7 @@ func TestSnapshotPushRefIsValidForEveryName(t *testing.T) {
 				t.Errorf("%q and %q share %q", other, owner+"/"+name, got)
 			}
 			seen[got] = owner + "/" + name
-			if namespace, ok := snapshotRefNamespace(got); !ok || namespace != snapshotOwnerNamespace(owner) {
+			if namespace, ok := testSnapshotRefNamespace(got); !ok || namespace != snapshotOwnerNamespace(owner) {
 				t.Errorf("ref(%q, %q) = %q sits in namespace %q", owner, name, got, namespace)
 			}
 		}

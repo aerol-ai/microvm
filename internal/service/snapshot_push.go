@@ -302,53 +302,6 @@ func snapshotOwnerNamespace(ownerRef string) string {
 // the snapshot's name rather than by the name itself.
 const snapshotHashedRepoPrefix = "hashed-"
 
-// snapshotRefNamespace parses ref as a ref into some cluster's snapshot
-// registry (`[host/]cluster/<id>/snapshots/...`) and returns the owner
-// namespace it points into: "" for the unnamespaced (operator and legacy)
-// path. ok is false for anything that is not a snapshot registry ref. The
-// host is not compared: the push and pull hosts can differ, and a ref with
-// the shape but a foreign host is refused to a tenant at no cost.
-func snapshotRefNamespace(ref string) (namespace string, ok bool) {
-	named, err := reference.ParseNormalizedNamed(strings.TrimSpace(ref))
-	if err != nil {
-		return "", false
-	}
-	parts := strings.Split(reference.Path(named), "/")
-	if len(parts) < 4 || parts[0] != "cluster" || parts[2] != "snapshots" {
-		return "", false
-	}
-	if len(parts) >= 5 && strings.HasPrefix(parts[3], "tenant-") {
-		return parts[3], true
-	}
-	return "", true
-}
-
-// isClusterImportedRef reports whether ref points into a cluster's auto-import
-// registry namespace (`[host/]cluster/<id>/_imported/...`), where the post-pull
-// auto-import re-homes tenants' private upstream images. The daemon pulls this
-// namespace with the cluster PAT, so a tenant must never be allowed to name a
-// ref here — it would borrow the cluster credential to pull another tenant's
-// imported image. Tenants reference the ORIGINAL upstream ref; the auto-import
-// rewrite to this namespace is server-side only.
-func isClusterImportedRef(ref string) bool {
-	// String parsing, mirroring docker.AOCRPullAuth: the "_imported" path
-	// component starts with an underscore, which reference.ParseNormalizedNamed
-	// rejects, so the ref cannot be parsed as a normal image name. Strip an
-	// optional transport scheme and registry host, then match the cluster path.
-	ref = strings.TrimSpace(ref)
-	if _, after, ok := strings.Cut(ref, "://"); ok {
-		ref = after
-	}
-	rest := ref
-	if i := strings.IndexByte(ref, '/'); i >= 0 {
-		if first := ref[:i]; strings.ContainsAny(first, ".:") || first == "localhost" {
-			rest = ref[i+1:]
-		}
-	}
-	parts := strings.Split(rest, "/")
-	return len(parts) >= 4 && parts[0] == "cluster" && parts[2] == "_imported"
-}
-
 // snapshotAOCRRef is the AOCR destination convention for cluster-local
 // snapshots: `<host>/cluster/<id>/snapshots/[<owner namespace>/]<repo>:latest<arch><suffix>`.
 // Mirrors the auto-import path's `cluster/<id>/_imported/...` namespace

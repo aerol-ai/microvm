@@ -78,6 +78,7 @@ var reviewedHostCapableUses = map[string]scopeUse{
 	"customDomainProofToken":               {1, "the owner-less legacy DNS proof on attach"},
 	"wasmResolveContext":                   {1, "#537: raw host-path WASM module refs read off the host"},
 	"Service.DeleteWasmModule":             {1, "#537: reclaiming WASM module bytes on delete"},
+	"requireRegistryImage":                 {1, "an image read off the host: oci-archive: and other transports skopeo reads inside sandboxd"},
 }
 
 // reviewedFleetReads lists every function that reads Access.Fleet directly

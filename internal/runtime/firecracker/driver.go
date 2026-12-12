@@ -2065,19 +2065,18 @@ func postResumeData(slot *TapSlot) map[string]any {
 // "oci-archive:") prefix; sandbox callers pass refs without it.
 //
 // Edge cases:
-//   - "docker://..." passes through unchanged (caller already
-//     specified the transport).
+//   - "docker://..." and "oci-archive:..." pass through unchanged (the
+//     caller already specified the transport). Which refs carry one is
+//     dockerpkg.SplitImageTransport's call, the reading the service checks
+//     a user token's ref by; this driver trusts that check.
 //   - Anything else gets "docker://" prepended.
 func ociImageRefFor(ref string) string {
 	if ref == "" {
 		return ""
 	}
-	// strings.HasPrefix would work but pulls in the strings package
-	// for one comparison; inline the check.
-	if len(ref) > 9 && ref[:9] == "docker://" {
-		return ref
-	}
-	if len(ref) > 12 && ref[:12] == "oci-archive:" {
+	switch transport, name := dockerpkg.SplitImageTransport(ref); {
+	case name == "":
+	case transport == dockerpkg.RegistryTransport, transport == dockerpkg.OCIArchiveTransport:
 		return ref
 	}
 	return "docker://" + ref

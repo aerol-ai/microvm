@@ -157,3 +157,39 @@ func TestColdBootFallsBackToThePushedCopyOfASnapshot(t *testing.T) {
 		t.Fatalf("built from %q auth %+v, want the pushed copy with the cluster PAT", rec.sources[0], rec.auths[0])
 	}
 }
+
+// The driver trusts the service with transports: a docker:// or oci-archive:
+// ref reaches skopeo as written, and the cluster PAT goes with a docker://
+// ref into the cluster registry whatever namespace it names. So the service
+// decides which refs a user token may name (authorizeTenantImageRef, and
+// its TestCreateSandboxKeepsTenantTransportsFromTheFirecrackerDriver).
+func TestColdBootHandsTransportRefsToSkopeo(t *testing.T) {
+	pat := filepath.Join(t.TempDir(), "cluster.pat")
+	if err := os.WriteFile(pat, []byte("pat-value"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, image, source string
+		pat                 bool
+	}{
+		{"registry transport into the cluster registry", "docker://aocr.example.com/cluster/c1/snapshots/tenant-x/app:latest", "docker://aocr.example.com/cluster/c1/snapshots/tenant-x/app:latest", true},
+		{"OCI archive on the host", "oci-archive:/srv/images/app.tar", "oci-archive:/srv/images/app.tar", false},
+		{"no other transport is read as one", "dir:/etc", "docker://dir:/etc", false},
+		{"nor another scheme", "oci://aocr.example.com/cluster/c1/snapshots/app:latest", "docker://oci://aocr.example.com/cluster/c1/snapshots/app:latest", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDriverFixture(t)
+			f.driver.ConfigureAOCRPullAuth([]string{"aocr.example.com"}, "c1", pat)
+			rec, err := createWithSource(t, f, "sb-transport", models.CreateSandboxRequest{Image: tc.image})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			if rec.sources[0] != tc.source {
+				t.Fatalf("skopeo source = %q, want %q", rec.sources[0], tc.source)
+			}
+			if got := rec.auths[0] != nil; got != tc.pat {
+				t.Fatalf("cluster PAT presented = %v (%+v), want %v", got, rec.auths[0], tc.pat)
+			}
+		})
+	}
+}
