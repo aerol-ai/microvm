@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && !386
 
 package main
 
@@ -34,7 +34,7 @@ func TestKernelStructLayout(t *testing.T) {
 	}
 	// _IOWR(0x0A, 0, struct nsm_raw), computed from the parts.
 	if want := uintptr(3)<<30 | unsafe.Sizeof(raw)<<16 | 0x0A<<8; nsmIoctlRaw != want {
-		t.Errorf("nsmIoctlRaw = %#x, want %#x", nsmIoctlRaw, want)
+		t.Errorf("nsmIoctlRaw = %#x, want %#x", uintptr(nsmIoctlRaw), want)
 	}
 }
 

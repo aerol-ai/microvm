@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux || 386
 
 package main
 
@@ -10,7 +10,12 @@ import (
 )
 
 // errLinuxOnly: the measured guest is a Linux VM. This file lets the
-// module build and test on a developer's Mac.
+// module build and test on a developer's Mac, and on linux/386, where
+// package syscall has no SYS_CONNECT for sys_linux.go's vsock connect
+// (386 makes socket calls through socketcall). The guest is built for
+// amd64 only. Only sys_linux.go's build line names 386: a comment added
+// there would move its code's line numbers, which the binary holds, and
+// with them the initrd's bytes and the PCRs nitro.env pins.
 var errLinuxOnly = errors.New("aerolvm-guest-init runs only in a Linux guest")
 
 type otherSystem struct{}

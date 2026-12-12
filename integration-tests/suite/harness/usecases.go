@@ -569,7 +569,7 @@ var Registry = []UseCase{
 	// spawned, the bundle loaded, and the fetch handler served.
 	{ID: "UC-103", Title: "Isolate-runtime sandbox runs (upload bundle + create + exec-fetch)", Requires: []Capability{CapIsolate}, Implemented: true},
 	// UC-104 is the per-sandbox egress-attribution proof (the §4 redesign shipped
-	// in v0.7.16 / PR #340). Two isolate sandboxes in the SAME tenant group get
+	// in PR #340, July 2026). Two isolate sandboxes in the SAME tenant group get
 	// DIFFERENT egress policies enforced: an allow-listed sandbox reaches its
 	// allowed host but is refused a non-allowed one, while a block-all sandbox in
 	// the same group is refused everything. Attribution is the egress slot socket,

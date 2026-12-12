@@ -1036,8 +1036,8 @@ type Config struct {
 	// It collapses the ~2.8s cold CompileModule to a ~9ms Instantiate. It shares
 	// one process across co-tenant sandboxes, so it went through eng-review +
 	// per-instance egress isolation (owner-scoped buckets keep customers apart) +
-	// a green live bench (v0.7.12) before the default flipped. DEFAULT ON as of
-	// v0.7.12; set SB_WASM_RESIDENT_HOST_ENABLED=false to force the per-sandbox
+	// a green live bench (July 2026) before the default flipped. DEFAULT ON since
+	// a July 2026 release; set SB_WASM_RESIDENT_HOST_ENABLED=false to force the per-sandbox
 	// worker path.
 	WasmResidentHostEnabled bool
 	// WasmResidentHostMaxInstances caps co-tenant instances per resident host

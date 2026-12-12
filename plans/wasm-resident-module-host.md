@@ -4,6 +4,12 @@ Status: **Proposed / design** (2026-07-15). Phase 0 (measurement) is implemented
 Phases 1–4 are unbuilt and gated on the Phase 0 numbers + an eng-review, because
 this changes the WASM isolation model.
 
+The benches below ran on July 2026 builds. The release names they had then
+(v0.7.8, v0.7.9, v0.7.12) came from an older tag series that no longer
+exists: the only July tag today is v0.5.5, and today's v0.7.x series started
+at v0.7.0 on 2026-11-11, so its v0.7.8 and v0.7.9 are December releases.
+This file names no version for them.
+
 Owner rules that apply: this plan changes `CreateSandbox` callees
 (`/touch-create-sandbox`) and the WASM warm-worker pool (`internal/pool/wasm/` —
 regression tests mandatory next to the file, same bar as the TCP host-port
@@ -23,7 +29,7 @@ put warm creates in the 23ms class), `plans/firecracker-create-latency.md` (the
 
 ## Problem
 
-The 2026-07-15 `cluster-3-mixed-wasm` bench (release v0.7.8, warm depth 2, 10
+The 2026-07-15 `cluster-3-mixed-wasm` bench (a July build, warm depth 2, 10
 samples, 0 failures) measured:
 
 | metric | value |
@@ -73,8 +79,8 @@ must show the breakdown before Phase 1 starts. Interpretation → lever:
 | `wasm_load_runtime` + `_newengine` | resident **runtime** (a lighter variant of this plan — reuse the runtime, still re-`InstantiateModule`) |
 | `wasm_load_read` | mmap / keep module bytes resident (small, separate change) |
 
-**Gate result — GREEN (2026-07-15, `cluster-3-mixed-wasm`, v0.7.9, 10 samples,
-0 failures).** The breakdown of the cold miss (`wasm_load` p50 2843ms, n=2):
+**Gate result — GREEN (2026-07-15, `cluster-3-mixed-wasm`, a July build, 10
+samples, 0 failures).** The breakdown of the cold miss (`wasm_load` p50 2843ms, n=2):
 
 | sub-stage | p50 | share |
 |---|---|---|
@@ -561,7 +567,7 @@ resident instance's host-shared cost.
   (`MAX_INSTANCES` shipped in PR-A; exact Admitter reservation deferred.)
 - **Flag flip** (`SB_WASM_RESIDENT_HOST_ENABLED` default → true) is a **4th,
   separate** change, only after A+B+C land and the live CPython bench is green.
-  **Live bench GREEN (2026-07-17, v0.7.12)** — see Validation below. Still one
+  **Live bench GREEN (2026-07-17, a July build)** — see Validation below. Still one
   pre-flip cleanup: enabling the resident host should **skip the warm pool**, not
   just supersede it at create time (see Validation).
 
@@ -572,7 +578,7 @@ target is cold-miss `wasm_load` collapsing toward `wasm_instantiate` (~10ms) and
 the p99 tail flattening. Stays default-off; eng-review + the isolation risk
 enumeration gate the default flip.
 
-**Result — GREEN (2026-07-17, v0.7.12, `cluster-3-mixed-wasm`, flag on via
+**Result — GREEN (2026-07-17, a July build, `cluster-3-mixed-wasm`, flag on via
 `extra_user_data`, 10 samples, 0 failures):** every create took the resident
 path — the only create stage recorded is `wasm_instantiate` (p50 **11ms**), with
 NO `wasm_load`/`wasm_load_compile` and NO `wasm_warm` (the cold/warm-pool

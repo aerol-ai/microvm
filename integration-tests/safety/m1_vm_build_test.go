@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1004,6 +1006,63 @@ func (f *m1VMFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// unansweredPort holds a port on 127.0.0.1 until the test ends, and closes
+// each connection to it without a byte: to vm-build.py's host probe a
+// target the VM cannot reach (host=blocked). A port from freePort was only
+// free until some other listener took it: the worlds run in parallel, and
+// each binds ports of its own (the fake's server, vm-build.py's node
+// listener). When one took it first, the probe got an answer there
+// (host=reached; metadata-host-down in installer-and-harness, run
+// 48962152236 attempt 1). A port this holds, nothing else can bind.
+func unansweredPort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// TestUnansweredPortStaysUnreachable: while a "cannot reach" world runs,
+// a listener of another world, bound the way vm-build.py binds its node
+// listener, cannot take the port, and vm-build.py's own host probe
+// (host_get) finds no answer there. With a port from freePort the
+// listener took it and the probe said reached, as in the CI failure.
+func TestUnansweredPortStaysUnreachable(t *testing.T) {
+	needTools(t, "python3")
+	port := unansweredPort(t)
+	const script = `import importlib.util, sys, threading
+spec = importlib.util.spec_from_file_location("vm_build", sys.argv[1])
+vm = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(vm)
+port = int(sys.argv[2])
+try:
+    srv = vm.http.server.ThreadingHTTPServer(("127.0.0.1", port), vm._Hello)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print("other-listener=bound")
+except OSError:
+    print("other-listener=refused")
+print("host=" + vm.host_get("http://127.0.0.1:%d/latest/api/token" % port, "PUT", timeout=2))
+`
+	out, err := exec.Command("python3", "-I", "-B", "-c", script, filepath.Join(k8sFile(t, "m1"), "vm-build.py"), strconv.Itoa(port)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("python3: %v\n%s", err, out)
+	}
+	if got, want := strings.Fields(string(out)), []string{"other-listener=refused", "host=blocked"}; !slices.Equal(got, want) {
+		t.Errorf("on the held port: %q, want %q", got, want)
+	}
+}
+
 // m1VMWorldRun runs the kit's vm-build.py (from m1) on the fake VM w and
 // grades its lines with the kit's grade_build. It returns the grades
 // (check -> line), the evidence and what vm-build.py printed.
@@ -1071,13 +1130,13 @@ func m1VMWorldRun(t *testing.T, m1 string, w m1VMWorld) (map[string]string, stri
 	t.Cleanup(srv.Close)
 	md := srv.URL + "/md"
 	if w.metadataDown {
-		md = fmt.Sprintf("http://127.0.0.1:%d", freePort(t))
+		md = fmt.Sprintf("http://127.0.0.1:%d", unansweredPort(t))
 	}
 	// The sandbox's address is 127.0.0.1 (the fake's exec), so its
-	// toolbox port is the fake's own, which answers; or a closed one.
+	// toolbox port is the fake's own, which answers; or one that never does.
 	tbPort := srv.Listener.Addr().(*net.TCPAddr).Port
 	if w.toolboxDown {
-		tbPort = freePort(t)
+		tbPort = unansweredPort(t)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()

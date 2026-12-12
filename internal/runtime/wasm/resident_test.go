@@ -122,7 +122,7 @@ func TestCreateResidentRetryIsIdempotent(t *testing.T) {
 // after PrewarmResidentHosts brings up + compiles a module's host, the first
 // create for that module must NOT re-spawn or re-compile — it's a cached
 // (ready) bucket, so the create is instantiate-only. This is what moves the
-// one-time compile off the create path (the v0.7.10 tail fix).
+// one-time compile off the create path (the July 2026 tail fix).
 func TestPrewarmResidentHostsSkipsFirstCreateBringup(t *testing.T) {
 	d, _, resident, client := residentTestDriver(t, true)
 

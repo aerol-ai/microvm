@@ -89,7 +89,7 @@ func TestClientAndSandboxWrappers(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/sb1/toolbox/files/download":
 			_, _ = w.Write([]byte("file-data"))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/sb1/toolbox/clone-generation":
-			_ = json.NewEncoder(w).Encode(map[string]any{"generation": "2d0d8c69", "resumed_at": 1700000000000000000})
+			_ = json.NewEncoder(w).Encode(map[string]any{"generation": "2d0d8c69", "resumed_at": int64(1700000000000000000)})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes/sb1/ports/8080":
 			_ = json.NewEncoder(w).Encode(models.ExposePortResponse{Protocol: "http", PublicURL: "https://example.test"})
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/sandboxes/sb1/ports/8080":

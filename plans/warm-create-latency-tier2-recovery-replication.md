@@ -1,6 +1,6 @@
 # Warm create latency Tier 2: inline recovery payloads (40ms → ≤30ms gate unlock)
 
-Status: **DONE — shipped in v0.6.0 (PR #307); T4 live bench run 2026-07-12.**
+Status: **DONE — shipped in a July 2026 release (PR #307); T4 live bench run 2026-07-12.**
 T4 results (fresh 3× t3.medium, all-WAL raft, netlink verified by
 `AEROL_BENCH_EXPECT_NETRULES`, release build): `cluster_promote` p50
 **23–25ms → 10–11ms**; warm `create;dur` p50 **40–44ms → 28ms sparse

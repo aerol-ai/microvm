@@ -20,7 +20,7 @@ import (
 // and its fetch handler is driven by mapping a toolbox exec command to a fetch
 // URL path (internal/runtime/isolate/exec.go). These UCs are the repeatable live
 // coverage that make the runtime — and specifically the per-sandbox egress
-// attribution shipped in v0.7.16 — non-experimental. They gate on CapIsolate, so
+// attribution shipped in PR #340 (July 2026) — non-experimental. They gate on CapIsolate, so
 // they skip (not-applicable) on any scenario whose node was not provisioned
 // --with-isolate.
 
@@ -154,7 +154,7 @@ const egressProbeBundle = `export default { async fetch(req) {
   }
 }};`
 
-// UC-104 — per-sandbox egress attribution (the §4 redesign, v0.7.16 / PR #340).
+// UC-104 — per-sandbox egress attribution (the §4 redesign, PR #340, July 2026).
 // Two isolate sandboxes in the SAME tenant group get DIFFERENT egress policies
 // enforced: an allow-listed sandbox reaches its allowed host but is refused a
 // non-allowed one, while a block-all sandbox in the same group is refused

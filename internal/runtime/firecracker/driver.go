@@ -2062,7 +2062,9 @@ func postResumeData(slot *TapSlot) map[string]any {
 
 // ociImageRefFor expands a bare Docker-style image reference into a
 // skopeo transport ref. The OCI builder requires the "docker://" (or
-// "oci-archive:") prefix; sandbox callers pass refs without it.
+// "oci-archive:") prefix. A caller may write the transport itself:
+// "docker://" anyone, any other only with host powers, which the service
+// checks before the driver sees the ref.
 //
 // Edge cases:
 //   - "docker://..." and "oci-archive:..." pass through unchanged (the
