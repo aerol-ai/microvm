@@ -216,6 +216,29 @@ func (r m1Run) waitLog(t *testing.T, line string) {
 	}
 }
 
+// waitCommand waits until a process in the run's process group has exactly
+// args as its arguments: a core step's command has been exec'd. A signal
+// sent only after its "start" line can still miss that command. If it
+// reaches the group before bash forks the command, the command is not in
+// the group yet; if it comes while the new child still runs bash's code,
+// bash's handler takes it there and exec drops it. bash runs its trap only
+// once a foreground command has ended, so the run then waits out the whole
+// command (`sleep 20`, the length of waitLog's deadline: CI run 49034275321).
+// A check needs no wait: it runs in the background, and bash runs the trap
+// at once in the `wait` for it.
+func (r m1Run) waitCommand(t *testing.T, args string) {
+	t.Helper()
+	needTools(t, "pgrep")
+	pgid := strconv.Itoa(r.cmd.Process.Pid)
+	deadline := time.Now().Add(20 * time.Second)
+	for exec.Command("pgrep", "-g", pgid, "-x", "-f", args).Run() != nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("no %q in the run's process group after 20 s:\n%s", args, r.log(t))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // end waits up to 30 s for the run to end and returns its exit code.
 func (r m1Run) end(t *testing.T) int {
 	t.Helper()
@@ -294,6 +317,9 @@ func TestM1CtrlCInAllTearsDownWhole(t *testing.T) {
 		t.Run(step, func(t *testing.T) {
 			r := startM1(t, []string{"all"}, "FAIL_STEP="+step, "FAIL_HOW=sleep")
 			r.waitLog(t, "start "+step)
+			if step == "setup" {
+				r.waitCommand(t, "sleep 20")
+			}
 			_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGINT)
 			r.waitLog(t, "down-start")
 			_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGINT)
@@ -344,6 +370,7 @@ func TestM1StoppedOnTheTerminalStillTearsDown(t *testing.T) {
 func TestM1HangupInAllTearsDown(t *testing.T) {
 	r := startM1(t, []string{"all"}, "FAIL_STEP=setup", "FAIL_HOW=sleep")
 	r.waitLog(t, "start setup")
+	r.waitCommand(t, "sleep 20")
 	_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGHUP)
 	if code := r.end(t); code != 129 {
 		t.Errorf("exit %d, want 129", code)
