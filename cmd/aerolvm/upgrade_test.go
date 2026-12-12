@@ -560,19 +560,23 @@ func TestUpgradeStatusSkippedNodes(t *testing.T) {
 		mustNot []string
 	}{
 		{ro: upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateDone, Direction: upgradewire.DirectionUpgrade, TargetVersion: "v2", PreviousVersion: "v1", Nodes: nodes},
-			want:    []string{"finalize waits for them", "the leader upgrades it", "aerolvm delete node w2"},
-			mustNot: []string{"rolls it back"}},
-		{ro: upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateStopped, Direction: upgradewire.DirectionRollback, TargetVersion: "v2", PreviousVersion: "v1", Nodes: nodes},
-			want:    []string{"The rollback does not wait for them", "the leader rolls it back, then uncordons it", "aerolvm delete node w3"},
-			mustNot: []string{"finalize waits"}},
+			want:    []string{"finalize waits for them", "the leader upgrades it", "aerolvm delete node w2", "One added after it began is taken off too"},
+			mustNot: []string{"rolls it back", "before the next upgrade"}},
+		{ro: upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateRollingBack, Direction: upgradewire.DirectionRollback, TargetVersion: "v2", PreviousVersion: "v1", Nodes: nodes},
+			want:    []string{"The rollback does not wait for them", "start it again before the rollback ends: it stays cordoned, the leader rolls it back, then uncordons it", "aerolvm delete node w3"},
+			mustNot: []string{"finalize waits", "before the next upgrade"}},
+		// The CLI cannot tell a node that may run v2 from one that never did,
+		// nor whose cordon is on it: one text for every skipped node, and
+		// never "uncordon it" (it may be the operator's own cordon).
 		{ro: upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateRolledBack, Direction: upgradewire.DirectionRollback, TargetVersion: "v2", PreviousVersion: "v1", Nodes: nodes},
 			want: []string{
-				"w3 never ran v2, so it is not cordoned for the rollout",
-				"w2 may still run v2, so it stays cordoned",
-				"sandboxd upgrade node v1 --rollback",
-				"then: aerolvm uncordon w2 (or delete it: aerolvm delete node w2)",
+				"Each stays cordoned until it runs v1 again",
+				"If it runs v1, the leader uncordons it. If it runs v2, first run on it: sudo sandboxd upgrade node v1 --rollback",
+				"aerolvm delete node w2", "aerolvm delete node w3",
+				"A cordon that was on before the rollout began stays on. One added after it began is taken off too.",
+				"Do this before the next upgrade: it keeps every cordon that is on when it begins.",
 			},
-			mustNot: []string{"finalize waits", "the leader upgrades it", "uncordon w3"}},
+			mustNot: []string{"finalize waits", "the leader upgrades it", "aerolvm uncordon", "never ran"}},
 	} {
 		h := newHarness(t)
 		h.app.printRollout(tc.ro)

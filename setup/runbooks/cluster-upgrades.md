@@ -82,12 +82,17 @@ version.
   good: `aerolvm delete node <id>`.
 
 Finalize waits for every skipped node to be upgraded or deleted. A
-rollback does not wait. When it ends, the leader takes off the cordon the
-rollout set on each skipped node that never got the new version. A
-skipped node whose last report was the new version may still run it, so
-it stays cordoned: when it is back, run `sudo sandboxd upgrade node
-<previous version> --rollback` on it, then `aerolvm uncordon <id>`.
-`aerolvm upgrade status` lists which is which.
+rollback does not wait, and a node it skipped stays cordoned while it is
+down. When the node is back on the previous version, the leader takes
+off the rollout's cordon and marks it done, also after the rollback has
+ended. A node that comes back on the new version (its restart finished
+after the leader gave up on it) stays cordoned: run `sudo sandboxd
+upgrade node <previous version> --rollback` on it, and the leader lets it
+in. A cordon that was on before the rollout began stays on. The cordon
+mark has no owner, so one added after the rollout began is taken off
+too: cordon the node again if you still need it. Start or delete every
+skipped node before the next upgrade: a new rollout keeps every cordon
+that is on when it begins, so it never takes this one off.
 
 ## Member below the active version
 

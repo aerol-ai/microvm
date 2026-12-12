@@ -19,6 +19,9 @@ ORDER   NODE    ROLE      ARCH    BATCH   STATE     VERSION   NOTE
 6       wkr-2   worker    amd64   1       skipped   v0.6.12   down when its turn came
 7       wkr-3   worker    amd64   1       done      v0.6.12   -
 
-Skipped nodes were down during this rollout:
-  wkr-2 never ran v0.6.13, so it is not cordoned for the rollout: it runs its old version when it starts again
+Skipped nodes were down during the rollback. Each stays cordoned until it runs v0.6.12 again. For each one:
+  start it again. If it runs v0.6.12, the leader uncordons it. If it runs v0.6.13, first run on it: sudo sandboxd upgrade node v0.6.12 --rollback; or
+  delete it: aerolvm delete node wkr-2
+A cordon that was on before the rollout began stays on. One added after it began is taken off too.
+Do this before the next upgrade: it keeps every cordon that is on when it begins.
 --- stderr
