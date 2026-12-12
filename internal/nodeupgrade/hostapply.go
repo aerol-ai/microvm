@@ -84,6 +84,15 @@ func HostApply(ctx context.Context, o HostApplyOptions) error {
 // newer install.sh does not fail an older one; install.sh still reads the
 // file itself and refuses a format it does not know. No node.json means no
 // flags: install.sh then reads the settings back from sandboxd.env.
+//
+// Whether a flag takes a value comes from its case arm, the same way
+// install.sh's parser decides: "shift 2" takes the next argument, any other
+// arm is a switch. A saved value the flag cannot carry is left out rather
+// than guessed at, and install.sh's own read of node.json applies it. The
+// case that needs this: a switch whose default depends on other settings
+// (NODE_SETTINGS kind "auto", such as ingress_proxy_routing) is saved as the
+// text "auto", and "--ingress-proxy-routing auto" made install.sh stop at
+// "Unknown argument: auto" on every --domain node.
 func nodeSettingsArgs(path string, script []byte) ([]string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -112,32 +121,47 @@ func nodeSettingsArgs(path string, script []byte) ([]string, error) {
 			return nil, fmt.Errorf("%s: key %q is not a setting name", path, k)
 		}
 		flag := "--" + strings.ReplaceAll(k, "_", "-")
-		if !bytes.Contains(script, []byte("\n\t\t"+flag+")\n")) {
+		arm, ok := flagArm(script, flag)
+		if !ok {
 			continue
 		}
+		takesValue := strings.Contains(arm, "shift 2")
 		switch v := settings[k].(type) {
 		case bool:
 			// A false switch is the default; install.sh has no --no-*
 			// flags, and reads the false from node.json itself.
-			if v {
+			if v && !takesValue {
 				args = append(args, flag)
 			}
 		case string:
 			if strings.ContainsAny(v, "\x00\n\r") {
 				return nil, fmt.Errorf("%s: %s holds a control character", path, k)
 			}
-			if v != "" {
+			if v != "" && takesValue {
 				args = append(args, flag, v)
 			}
 		case json.Number:
 			if _, err := strconv.ParseInt(v.String(), 10, 64); err != nil {
 				return nil, fmt.Errorf("%s: %s is not a whole number", path, k)
 			}
-			args = append(args, flag, v.String())
+			if takesValue {
+				args = append(args, flag, v.String())
+			}
 		case nil:
 		default:
 			return nil, fmt.Errorf("%s: %s is not a string, number or true/false", path, k)
 		}
 	}
 	return args, nil
+}
+
+// flagArm returns the body of install.sh's case arm for flag, up to its
+// ";;", and whether the script has that arm.
+func flagArm(script []byte, flag string) (string, bool) {
+	_, rest, ok := bytes.Cut(script, []byte("\n\t\t"+flag+")\n"))
+	if !ok {
+		return "", false
+	}
+	body, _, _ := bytes.Cut(rest, []byte(";;"))
+	return string(body), true
 }
