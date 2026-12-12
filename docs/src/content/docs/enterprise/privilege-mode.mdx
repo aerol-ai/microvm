@@ -279,7 +279,12 @@ This setting changes every node's setup. On a running cluster, Terraform then re
 
 Ansible never switches a node. Install each node with `--privilege-mode split` first. Then set `privilege_mode: split` in `config/cluster.yml`. `configure-ops.yml` checks that each node runs the mode the file names. It also refuses settings split cannot run with, before it changes anything. See the [Ansible README](https://github.com/aerol-ai/microvm/blob/main/Ansible/README.md#privilege-mode-split).
 
-When you add a node with the installer, pass `--privilege-mode` with the mode `config/cluster.yml` names, `single` or `split`. Without it, a new node with `--with-containerd-engine` gets split from v0.7.9, and `configure-ops.yml` refuses it in a `single` fleet. The refusal names both ways out: run the installer on that node again with the file's mode, or change the file if every node runs the node's mode.
+When you add a node with the installer, pass `--privilege-mode` with the mode `config/cluster.yml` names, `single` or `split`. Without it, a new node with `--with-containerd-engine` gets split from v0.7.9. In a `single` fleet, `configure-ops.yml` then refuses it. The refusal names two ways out:
+
+- Run the installer on that node again with the file's mode.
+- Or, if all your nodes already run that node's mode, change the file to match.
+
+On a cluster built with Terraform, use the first way. Terraform reads the same file. A new `privilege_mode` there replaces every node at the next `terraform apply`, and the sandboxes on them are lost.
 
 ### Kubernetes
 

@@ -307,6 +307,9 @@ func TestAnsibleRefusesANodeInAnotherMode(t *testing.T) {
 		"--privilege-mode {{ sandboxd_privilege_mode }}",
 		`privilege_mode: "{{ sandboxd_node_privilege_mode }}"`,
 		"config/cluster.yml",
+		// Terraform reads the same file, and a new privilege_mode there
+		// replaces every node it built.
+		"On a cluster built with Terraform, use the first way.",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("the refusal does not name %q:\n%s", want, msg)
@@ -324,6 +327,8 @@ func TestAnsibleRefusesANodeInAnotherMode(t *testing.T) {
 		"split_node_single_fleet": {"SB_PAT_TOKEN=x\nSB_PRIVILEGE_MODE=split\n", "single"},
 		"single_node_split_fleet": {"SB_PAT_TOKEN=x\n", "split"},
 		"split_node_split_fleet":  {"SB_PAT_TOKEN=x\nSB_PRIVILEGE_MODE=split\n", "split"},
+		// A node from before split: sandboxd.env has no SB_PRIVILEGE_MODE.
+		"single_node_single_fleet": {"SB_PAT_TOKEN=x\n", "single"},
 	}
 	dir := t.TempDir()
 	var inventory strings.Builder
@@ -362,17 +367,22 @@ func TestAnsibleRefusesANodeInAnotherMode(t *testing.T) {
 	}
 	for name, tc := range map[string]struct{ want, not []string }{
 		"split_node_single_fleet": {want: []string{
-			"split_node_single_fleet runs in privilege mode split and config/cluster.yml asks for single.",
+			"split_node_single_fleet runs in privilege mode split, but config/cluster.yml asks for single.",
 			"From v0.7.9, install.sh makes a new node split when it has --with-containerd-engine and no --privilege-mode.",
 			"run install.sh on the node again with --privilege-mode single",
-			`if every node runs split, set privilege_mode: "split" in config/cluster.yml.`,
-		}},
+			"It stops the root helper and gives sandboxd's files back to root.",
+			`if all your nodes already run split, set privilege_mode: "split" in config/cluster.yml to match.`,
+			"On a cluster built with Terraform, use the first way. Terraform reads the same file. A new privilege_mode there replaces every node at the next terraform apply, and the sandboxes on them are lost. Then run this play again.",
+		}, not: []string{"It makes the users"}},
 		"single_node_split_fleet": {want: []string{
-			"runs in privilege mode single and config/cluster.yml asks for split.",
+			"runs in privilege mode single, but config/cluster.yml asks for split.",
 			"run install.sh on the node again with --privilege-mode split",
-			`if every node runs single, set privilege_mode: "single" in config/cluster.yml.`,
-		}, not: []string{"From v0.7.9"}},
-		"split_node_split_fleet": {},
+			"It makes the users, both units and the root helper, and moves the files' owners.",
+			`if all your nodes already run single, set privilege_mode: "single" in config/cluster.yml to match.`,
+			"On a cluster built with Terraform, use the first way.",
+		}, not: []string{"From v0.7.9", "back to root"}},
+		"split_node_split_fleet":   {},
+		"single_node_single_fleet": {},
 	} {
 		t.Run(name, func(t *testing.T) {
 			msg, ok := got[name]
