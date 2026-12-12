@@ -390,4 +390,4 @@ Before you upgrade:
 - [Helm values](/kubernetes/values/#worker-pools): every worker pool field.
 - [Hardware isolation on EKS](/hardware-isolation-on-eks/): Firecracker with KVM or Nitro on EKS.
 - [Pod mode](/kubernetes/pod-mode/): no privileged pod.
-- [Run the server without root](/enterprise/privilege-mode/): the privilege mode. On Kubernetes, Firecracker needs `privilegeMode: single`, the default, for now.
+- [Run the server without root](/enterprise/privilege-mode/): the privilege mode. On Kubernetes, Firecracker needs `privilegeMode: single` for now. The default, `auto`, picks `single` for a new install with Firecracker on.

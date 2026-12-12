@@ -185,6 +185,10 @@ aerolvm upgrade apply v0.7.1 --wait
 
 Its API is down for a few seconds while `sandboxd` restarts. Its sandboxes keep running.
 
+## The privilege mode stays
+
+From v0.7.9, a new install runs [privilege mode split](/enterprise/privilege-mode/) where it can. An upgrade never changes a node's mode: a node made before v0.7.9 stays `single`, through `aerolvm upgrade`, `sudo sandboxd upgrade node` and the installer alike. A new node you add later gets the default for a new machine. To keep every node in one mode, add it with `--privilege-mode` set to the cluster's mode. [Which mode an install gets](/enterprise/privilege-mode/#which-mode-an-install-gets) covers Terraform, Ansible and Kubernetes.
+
 ## The first upgrade from a release before v0.7.0
 
 Releases before v0.7.0 do not have `aerolvm upgrade`. Upgrade those once with the installer, one node at a time: server nodes first, then ingress nodes, then workers. On each node, run:

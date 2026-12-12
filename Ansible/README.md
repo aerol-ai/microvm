@@ -163,14 +163,21 @@ playbooks/
 
 ## Privilege mode split
 
-`privilege_mode: split` in `config/cluster.yml` runs sandboxd as a user with
-no rights, and a small root helper does the root work. `install.sh
---privilege-mode split` sets a node up for it; this play never switches a
-node. It checks that each node runs the mode `cluster.yml` names.
+Split runs sandboxd as a user with no rights, and a small root helper does
+the root work. `install.sh` sets each node's mode: from 0.7.9 a new machine
+gets split where it can run (`--privilege-mode` names one). These plays
+never switch a node. `privilege_mode` in `config/cluster.yml` says what they
+expect:
+
+- `auto` (the shipped value from 0.7.9, and what a `cluster.yml` with no
+  `privilege_mode` gets): each node's own mode, read from its
+  `sandboxd.env` (none there is `single`). A fleet may mix both modes.
+- `split` or `single`: every node must run that mode, and
+  `configure-ops.yml` refuses a node that runs the other.
 
 Split runs Firecracker, WASM, V8 isolates and the containerd warm pool. Before
-it changes anything, `configure-ops.yml` refuses what split cannot run with,
-and says what to change:
+it changes anything, `configure-ops.yml` refuses what split cannot run with on
+a split node, and says what to change:
 
 - `container_engine` other than `containerd`, or
   `containerd.native_netns_pool_enabled: false`;

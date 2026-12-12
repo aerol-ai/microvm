@@ -323,15 +323,36 @@ the nodes.
 
 ### Privilege mode split
 
-Set `privilege_mode: "split"` in `config/cluster.yml` to run sandboxd as the
-`sandboxd` user with no rights, while `aerolvm-rootd.service`, the root helper,
-does its root work (plans/security-gaps-m1-m4.md M1 PR 10). The bootstrap
-passes `install.sh --with-containerd-engine --privilege-mode split`, which
-installs the signed helper and both units (see
+Split runs sandboxd as the `sandboxd` user with no rights, while
+`aerolvm-rootd.service`, the root helper, does its root work
+(plans/security-gaps-m1-m4.md M1 PR 10). The bootstrap passes `install.sh
+--with-containerd-engine --privilege-mode split`, which installs the signed
+helper and both units (see
 `docs/src/content/docs/getting-started/installer-options.mdx`, "Run the server
-without root"). `single` (the default) renders the bootstrap exactly as
-before. Changing it changes each node's user data, so Terraform replaces the
-nodes.
+without root"). `single` renders the bootstrap exactly as before. Changing
+the mode changes each node's user data, so Terraform replaces the nodes.
+
+`privilege_mode` in `config/cluster.yml` takes three values:
+
+- `auto`, the shipped value from 0.7.9, and what a `cluster.yml` with no
+  `privilege_mode` gets. A new cluster gets `split`, unless one of the
+  problems listed below stops it; then it gets `single`, and the plan shows
+  a warning that lists them. Terraform keeps the choice in the input of
+  `terraform_data.validate_cluster_ops`, which ignores later changes, so a
+  cluster keeps its mode on every later plan. A cluster made before 0.7.9
+  has that resource with no input, which means `single`. A cluster that
+  later gains one of the problems below while in split fails the plan by
+  name; it is never switched for you.
+- `split` or `single`: that mode, whatever the cluster was made with.
+
+`terraform output privilege_mode` prints the mode the cluster runs.
+
+One case `auto` cannot tell apart: a state from before May 2026 has no
+`validate_cluster_ops`, so `auto` makes it as for a new cluster, which can
+be `split` and replace every node. On such a cluster set `privilege_mode:
+"single"` before you upgrade, and check that the plan replaces no node.
+And a cluster made in split before 0.7.9 keeps `privilege_mode: "split"`
+named: `auto` reads its empty input as `single`.
 
 Split runs every runtime through the helper: Firecracker (with its warm VM
 pool), V8 isolates (`with_isolate`), WASM (`wasm.enabled`) and the containerd
@@ -363,7 +384,9 @@ warm pool (`containerd.pool.enabled`). What changes for them:
   shared SSH host key go there, as files the `sandboxd` user owns, and
   `SB_SSH_HOST_KEY_PATH` points at the key there.
 
-The plan fails, and lists each problem, when split is set with:
+The plan fails, and lists each problem, when the cluster runs split (named,
+or chosen by `auto`) with any of these. For a new cluster on `auto`, they
+make the choice `single` instead:
 
 - `container_engine` other than `containerd`, or `one_line_join = false`;
 - `containerd.native_netns_pool_enabled: false`;
