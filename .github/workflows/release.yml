@@ -1056,6 +1056,40 @@ jobs:
           BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
         run: cp "$BUNDLE_PATH" "dist/${VERSION}.intoto.jsonl"
 
+      # The publish step below appends GitHub's list of merged pull requests
+      # (## What's Changed) to the body, and does so before it uploads. A
+      # re-run after a failed upload or a failed "Mark the release as latest"
+      # would append it a second time. So cut the body at its first line
+      # starting "## What's Changed", as the docs changelog does
+      # (docs/src/utils/release-notes.mjs splitNotes), and drop the blank
+      # lines left at its end. On a first run the body holds only the
+      # written notes and this saves nothing.
+      # integration-tests/safety TestReleaseWorkflowCutsAnEarlierList runs it.
+      - name: Remove the list of merged pull requests an earlier run added
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          body="$RUNNER_TEMP/release-body.md"
+          cut="$RUNNER_TEMP/release-body-cut.md"
+          gh release view "$VERSION" --json body --jq .body > "$body"
+          awk '
+            /^## What'\''s Changed/ { found = 1; exit }
+            { line[++n] = $0 }
+            END {
+              if (!found) { for (i = 1; i <= n; i++) print line[i]; exit }
+              while (n > 0 && line[n] ~ /^[ \t\r]*$/) n--
+              for (i = 1; i <= n; i++) print line[i]
+            }
+          ' "$body" > "$cut"
+          if cmp -s "$body" "$cut"; then
+            echo "The release body has no list of merged pull requests yet."
+            exit 0
+          fi
+          gh release edit "$VERSION" --notes-file "$cut"
+          echo "Removed the list of merged pull requests an earlier run added."
+
       - name: Publish GitHub release assets
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
