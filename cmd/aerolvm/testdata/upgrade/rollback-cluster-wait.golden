@@ -7,7 +7,7 @@ aerolvm: rollout r-1: rolling-back
 aerolvm:   node wkr-1 (worker): done, runs v0.6.12
 aerolvm:   node wkr-3 (worker): done, runs v0.6.12
 aerolvm:   node ing-1 (ingress): done, runs v0.6.12
+aerolvm:   node srv-a (server): done, runs v0.6.12
 aerolvm:   node srv-b (server): done, runs v0.6.12
 aerolvm:   node srv-c (server): done, runs v0.6.12
-aerolvm:   node srv-a (server): done, runs v0.6.12
 aerolvm: rollout r-1: rolled-back

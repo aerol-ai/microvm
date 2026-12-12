@@ -222,7 +222,7 @@ The installer picks `single` for a new server when any of these is true:
 - It has `--no-buildkit-rootless`.
 - It installs a release with no signed helper. That is a release older than v0.7.8 (`--version`), which has no helper at all, or one built without AerolVM's release key. The installer checks for the helper's signature file before it changes anything.
 - User ID 65531, which split runs the server as, belongs to another user on the machine.
-- It installs v0.7.8. That release has the signed helper. But its own installer made new servers `single`, so today's installer does the same for it. A server that joins a v0.7.8 cluster gets `single` too, like the servers that took v0.7.8's default. To run split on v0.7.8, add `--privilege-mode split`. Do that when you join a v0.7.8 cluster whose servers were installed with it.
+- It installs v0.7.8. That release has the signed helper. But its own installer made new servers `single`, so today's installer does the same for it. A server that joins a v0.7.8 cluster gets `single` too, like the servers that took v0.7.8's default. To run split on v0.7.8, add `--privilege-mode split`. Do that when you join a v0.7.8 cluster whose servers run split.
 
 To keep the old mode on a new install, name it:
 
@@ -284,7 +284,7 @@ When you add a node with the installer, pass `--privilege-mode` with the mode `c
 - Run the installer on that node again with the file's mode.
 - Or, if all your nodes already run that node's mode, change the file to match.
 
-On a cluster built with Terraform, use the first way. Terraform reads the same file. A new `privilege_mode` there replaces every node at the next `terraform apply`, and the sandboxes on them are lost.
+On a cluster built with Terraform, run the installer again and leave the file as it is. Terraform reads the same file. A new `privilege_mode` there replaces every node at the next `terraform apply`, and the sandboxes on them are lost.
 
 ### Kubernetes
 

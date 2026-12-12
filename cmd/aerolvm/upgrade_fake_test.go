@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -430,26 +429,14 @@ func (f *fakeUpgrade) step() {
 		}
 		ro.State = upgradewire.StateRunning
 	case upgradewire.StateRunning:
-		doneWorkers := 0
-		for i := range ro.Nodes {
-			n := &ro.Nodes[i]
-			switch n.State {
-			case upgradewire.NodeUpgrading:
-				n.State, n.Version = upgradewire.NodeDone, ro.TargetVersion
-				if n.Role == "worker" {
-					doneWorkers++
-				}
-				if ro.PauseAfter > 0 && n.Role == "worker" && countDone(ro, "worker") == ro.PauseAfter {
-					ro.State = upgradewire.StatePaused
-					ro.PauseAfter = -ro.PauseAfter // once per rollout
-				}
-				return
-			case upgradewire.NodeStaged:
-				n.State = upgradewire.NodeUpgrading
-				return
-			}
+		if !f.walk(ro) {
+			ro.State = upgradewire.StateDone
+			return
 		}
-		ro.State = upgradewire.StateDone
+		if ro.PauseAfter > 0 && countDone(ro, "worker") >= ro.PauseAfter {
+			ro.State = upgradewire.StatePaused
+			ro.PauseAfter = -ro.PauseAfter // once per rollout
+		}
 	case upgradewire.StateDone:
 		if !ro.Hold {
 			ro.State = upgradewire.StateFinalizing
@@ -457,53 +444,79 @@ func (f *fakeUpgrade) step() {
 	case upgradewire.StateFinalizing:
 		ro.State, ro.ActiveVersion = upgradewire.StateFinalized, ro.TargetVersion
 	case upgradewire.StateRollingBack:
-		// Each node left goes back to the old version and is done, at once
-		// if it already runs it. A skipped node stays skipped.
-		if n := f.nextToRollBack(ro); n != nil {
-			n.Version, n.State = ro.PreviousVersion, upgradewire.NodeDone
-			return
+		// A skipped node stays skipped.
+		if !f.walk(ro) {
+			ro.State = upgradewire.StateRolledBack
 		}
-		ro.State = upgradewire.StateRolledBack
 	}
 }
 
-// nextToRollBack is the node a rollback takes next, in the leader's order
-// (rollout_driver.go, tickMoving and stepTier): workers, then ingress, then
-// servers; within a tier by order, then name; the leader last of the
-// servers.
-func (f *fakeUpgrade) nextToRollBack(ro *upgradewire.Rollout) *upgradewire.RolloutNode {
-	leader := ""
-	for _, m := range f.members {
-		if l, _ := m["leader"].(bool); l {
-			leader, _ = m["node_id"].(string)
+// walk takes one step of the leader's walk (tickMoving and stepTier in
+// internal/cluster/rollout_driver.go) and says whether a node was left
+// to step. A node upgrading finishes first. Then the first tier with a
+// node pending or staged takes the step: servers, ingress, workers on an
+// upgrade; workers, ingress, servers on a rollback. Every node in it that
+// already runs the version it goes to is done at once, in node order: no
+// restart, so no leader-last rule. Otherwise the next node restarts (an
+// upgrade stages a pending one first), and the leader goes last of the
+// servers. The fake keeps what a node runs in its record, as its members
+// never change version. It restarts one worker at a time, as the default
+// batch (10%, rounded up) of three workers is one, and it has no
+// single-voter order: its fleets have three voters.
+func (f *fakeUpgrade) walk(ro *upgradewire.Rollout) bool {
+	target, tiers := ro.TargetVersion, []string{"server", "ingress", "worker"}
+	if ro.Direction == upgradewire.DirectionRollback {
+		target, tiers = ro.PreviousVersion, []string{"worker", "ingress", "server"}
+	}
+	for i := range ro.Nodes {
+		if n := &ro.Nodes[i]; n.State == upgradewire.NodeUpgrading {
+			n.State, n.Version = upgradewire.NodeDone, target
+			return true
 		}
 	}
-	tier := map[string]int{"worker": 0, "ingress": 1, "server": 2}
-	var next *upgradewire.RolloutNode
-	for i := range ro.Nodes {
-		n := &ro.Nodes[i]
-		switch n.State {
-		case upgradewire.NodePending, upgradewire.NodeStaged, upgradewire.NodeUpgrading:
-		default:
+	for _, tier := range tiers {
+		var left []*upgradewire.RolloutNode
+		for i := range ro.Nodes {
+			n := &ro.Nodes[i]
+			if n.Role == tier && (n.State == upgradewire.NodePending || n.State == upgradewire.NodeStaged) {
+				left = append(left, n)
+			}
+		}
+		if len(left) == 0 {
 			continue
 		}
-		if next == nil || cmp.Or(
-			cmp.Compare(tier[n.Role], tier[next.Role]),
-			cmp.Compare(boolInt(n.NodeID == leader), boolInt(next.NodeID == leader)),
-			cmp.Compare(n.Order, next.Order),
-			cmp.Compare(n.NodeID, next.NodeID),
-		) < 0 {
-			next = n
+		settled := false
+		for _, n := range left {
+			if n.Version == target {
+				n.State, settled = upgradewire.NodeDone, true
+			}
 		}
+		if settled {
+			return true
+		}
+		next := left[0]
+		if tier == "server" && next.NodeID == f.leader() && len(left) > 1 {
+			next = left[1]
+		}
+		if ro.Direction == upgradewire.DirectionUpgrade && next.State == upgradewire.NodePending {
+			next.State = upgradewire.NodeStaged
+		} else {
+			next.State = upgradewire.NodeUpgrading
+		}
+		return true
 	}
-	return next
+	return false
 }
 
-func boolInt(b bool) int {
-	if b {
-		return 1
+// leader is the member marked leader: the node the walk runs on.
+func (f *fakeUpgrade) leader() string {
+	for _, m := range f.members {
+		if l, _ := m["leader"].(bool); l {
+			id, _ := m["node_id"].(string)
+			return id
+		}
 	}
-	return 0
+	return ""
 }
 
 func countDone(ro *upgradewire.Rollout, role string) int {

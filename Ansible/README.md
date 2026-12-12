@@ -179,9 +179,10 @@ installed with `--with-containerd-engine` runs split. In a `single` fleet,
 - Or, if all your nodes already run that node's mode, change
   `privilege_mode` in `cluster.yml` to match.
 
-On a cluster built with Terraform, use the first way. Terraform reads the
-same `cluster.yml`. A new `privilege_mode` there replaces every node at the
-next `terraform apply`, and the sandboxes on them are lost.
+On a cluster built with Terraform, run `install.sh` again and leave
+`cluster.yml` as it is. Terraform reads the same file. A new
+`privilege_mode` there replaces every node at the next `terraform apply`,
+and the sandboxes on them are lost.
 
 Split runs Firecracker, WASM, V8 isolates and the containerd warm pool. Before
 it changes anything, `configure-ops.yml` refuses what split cannot run with,

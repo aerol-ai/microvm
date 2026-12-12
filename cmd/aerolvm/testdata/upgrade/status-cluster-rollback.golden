@@ -8,7 +8,7 @@ Started by:      operator
 Settings:        batch 10%, node timeout 10m0s, hold
 Active version:  v0.6.12
 Created:         2026-11-07T10:00:01Z
-Updated:         2026-11-07T10:00:12Z
+Updated:         2026-11-07T10:00:09Z
 
 ORDER   NODE    ROLE      ARCH    BATCH   STATE     VERSION   NOTE
 1       srv-a   server    amd64   -       done      v0.6.12   -
