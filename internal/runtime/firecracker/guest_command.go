@@ -176,7 +176,9 @@ func (b templateBoot) bootArgs(line string) string {
 // startGuestCommand has the agent behind socketPath/guestCID start argv.
 // booted says the guest was booted with it on its boot line, so the op
 // carries no data, byte for byte as before; otherwise (a snapshot clone, a
-// warm VM) the op carries argv. Nothing is sent without a command. The
+// warm VM) the op carries argv. A fresh boot of kept disks has it on its
+// boot line and still sends argv: its agent may be newer than its init
+// (kept_boot.go). Nothing is sent without a command. The
 // agent starts it at most once, so a re-send after a lost ack converges. A
 // command that cannot start (a missing program) is still acked: the
 // sandbox runs on, and its main program reads as exited with 127, as on

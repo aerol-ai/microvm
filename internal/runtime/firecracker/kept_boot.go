@@ -233,8 +233,19 @@ func (d *Driver) bootFromKeptDisks(ctx context.Context, sandboxID string, b kept
 	// The container_command, as a create's cold boot runs it: the guest
 	// holds it from its boot line, and starts it once it has the env and
 	// its identity (guest_command.go). Nothing is sent without one.
+	//
+	// The op carries the argv as well (booted false), though the boot line
+	// has it: the kept disk's agent can be newer than its init (a
+	// template's, or one from SB_TOOLBOX_BINARY_PATH), and an init that
+	// never read the boot line hands the agent nothing to hold. Such a
+	// sandbox made by a CommandFromSnapshot create ran its command from the
+	// op's data, so it gets it the same way here. An agent that holds the
+	// command from its boot line takes only the same one and starts it once
+	// (cmd/toolboxd startHeldCommand); an agent from before the data
+	// ignores it. No init starts the command itself: each one execs the
+	// agent with no arguments.
 	if d.runsGuestCommand(b.req) {
-		if err := d.startGuestCommand(ctx, vsockPath, slot.VsockCID, sandboxID, b.req.ContainerCommand, true); err != nil {
+		if err := d.startGuestCommand(ctx, vsockPath, slot.VsockCID, sandboxID, b.req.ContainerCommand, false); err != nil {
 			// An agent older than container_command never ran this
 			// sandbox's command: before guest_command.go a Firecracker
 			// create dropped it, and since then a create with such an

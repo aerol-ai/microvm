@@ -380,7 +380,7 @@ Where each input comes from:
 | toolbox token | adopt | the same adopt, as `startNitro` does |
 | network | `post_resume` | the kernel `ip=` arg plus `post_resume`, as `startNitro` does |
 | allowed ports | the manifest's list (`d.allowed.Set`, `sandbox_snapshot.go:640`), because the restored agent still holds it | `d.allowed.Fresh` after the boot, as the Nitro start does. Never the manifest's list: a freshly booted agent holds none, and the service pushes the current one. |
-| `container_command` | the running process | the record's `ContainerCommand`, on the boot line plus `start_command`, as a template boot does |
+| `container_command` | the running process | the record's `ContainerCommand`, on the boot line plus `start_command`, as a template boot does. `start_command` carries the argv as its data too, because the kept disk's agent can be newer than its init (#1795). A stored command the boot line cannot carry is left out, with a warning once the boot has gone ahead. |
 | disk layout | the snapshot | the manifest's `root_read_only` and `root_overlay`. For an older manifest, its `fresh_boot` facts if written down, else the template row (D12). |
 | nested virtualization | the snapshot's CPU | `configureGuestCPU`, as on any boot: the node's current setting |
 

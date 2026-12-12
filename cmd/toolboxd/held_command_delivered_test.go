@@ -90,9 +90,12 @@ func TestStartHeldCommandDelivered(t *testing.T) {
 			wantStarts: [][]string{heldArgv},
 		},
 		{
+			// A fresh boot of kept disks: the boot line and the op both
+			// carry it (internal/runtime/firecracker kept_boot.go), and the
+			// host re-sends the op after a lost ack.
 			name:       "booted with the same command: started once",
 			srv:        &server{authToken: "t", heldCmd: heldArgv},
-			calls:      []call{{argv: heldArgv, wantStarted: true}, {argv: nil}},
+			calls:      []call{{argv: heldArgv, wantStarted: true}, {argv: heldArgv}, {argv: nil}},
 			wantStarts: [][]string{heldArgv},
 		},
 		{
