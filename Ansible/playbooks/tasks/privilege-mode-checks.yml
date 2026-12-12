@@ -11,9 +11,8 @@
 # from taking a healthy node down. Terraform refuses the same settings at plan
 # time (Terraform/privilege_mode.tf).
 #
-# Reads sandboxd_privilege_mode_asked, sandboxd_privilege_mode (with auto,
-# the mode the node runs) and sandboxd_firecracker_kernel_path (the play's
-# vars), cluster.yml's values, and sandboxd_unit: `systemctl cat` of
+# Reads sandboxd_privilege_mode and sandboxd_firecracker_kernel_path (the
+# play's vars), cluster.yml's values, and sandboxd_unit: `systemctl cat` of
 # sandboxd's unit, read only for split with Firecracker on.
 # integration-tests/safety/ansible_privilege_mode_test.go runs this file with
 # cluster.yml values of its own.
@@ -47,12 +46,8 @@
 - name: Refuse an unknown privilege_mode
   ansible.builtin.assert:
     that:
-      - sandboxd_privilege_mode_asked in ['auto', 'single', 'split']
       - sandboxd_privilege_mode in ['single', 'split']
-    fail_msg: >-
-      privilege_mode in config/cluster.yml must be auto, single or split, got
-      {{ sandboxd_privilege_mode_asked }}; with auto, the node's SB_PRIVILEGE_MODE
-      must be single or split, got {{ sandboxd_privilege_mode }}.
+    fail_msg: "privilege_mode in config/cluster.yml must be single or split, got {{ sandboxd_privilege_mode }}."
 
 - name: Refuse a split node without the containerd engine or its netns pool
   when: sandboxd_privilege_mode == 'split'

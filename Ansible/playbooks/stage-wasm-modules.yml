@@ -23,37 +23,13 @@
   # link there then leads only where that user could write anyway. Becoming
   # a user with no rights needs pipelining (ansible.cfg sets it) or ACLs on
   # the node; without either the play stops before it writes anything.
-  become_user: "{{ 'sandboxd' if stage_wasm_privilege_mode == 'split' else 'root' }}"
+  become_user: "{{ 'sandboxd' if (privilege_mode | default('single')) == 'split' else 'root' }}"
   serial: 1
   any_errors_fatal: true
   gather_facts: false
 
   vars_files:
     - "../../config/cluster.yml"
-
-  vars:
-    # cluster.yml's privilege_mode; auto, the shipped value from 0.7.9 (T4),
-    # and no value at all, take the mode the node runs, read first below.
-    stage_wasm_privilege_mode_asked: "{{ privilege_mode | default('auto') }}"
-    stage_wasm_privilege_mode: >-
-      {{ (stage_wasm_node_privilege_mode | default('single'))
-         if stage_wasm_privilege_mode_asked == 'auto' else stage_wasm_privilege_mode_asked }}
-
-  pre_tasks:
-    # As root: /etc/sandboxd is root's in both modes. Read before any task
-    # picks its user from stage_wasm_privilege_mode.
-    - name: Read the privilege mode this node runs in
-      become_user: root
-      ansible.builtin.shell: >-
-        sed -n 's/^SB_PRIVILEGE_MODE=//p' {{ sandboxd_env_file | default('/etc/sandboxd/sandboxd.env') | quote }} | tail -n 1
-      register: stage_wasm_node_mode
-      changed_when: false
-      failed_when: false
-      check_mode: false
-
-    - name: Keep the privilege mode this node runs in
-      ansible.builtin.set_fact:
-        stage_wasm_node_privilege_mode: "{{ stage_wasm_node_mode.stdout | default('') | trim | default('single', true) }}"
 
   tasks:
     - name: Ensure WASM modules dir exists

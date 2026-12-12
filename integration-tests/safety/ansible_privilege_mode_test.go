@@ -48,7 +48,6 @@ const (
 
 type ansibleCase struct {
 	set        map[string]any // cluster.yml values over the shipped file, by dotted path
-	node       string         // the SB_PRIVILEGE_MODE the node runs; "" is none (single)
 	unit       string         // what `systemctl cat sandboxd` prints
 	wantFailed string         // the check task that fails, or ""
 	wantKernel string         // sandboxd_firecracker_kernel_path, when not ""
@@ -56,19 +55,10 @@ type ansibleCase struct {
 
 var ansibleCases = map[string]ansibleCase{
 	// Single is untouched.
-	"single_every_runtime": {set: map[string]any{"privilege_mode": "single", "firecracker.enabled": true, "firecracker.use_jailer": false,
+	"single_every_runtime": {set: map[string]any{"firecracker.enabled": true, "firecracker.use_jailer": false,
 		"firecracker.jailer_chroot_base": "/data/jailer", "wasm.enabled": true, "containerd.pool.enabled": true},
 		wantKernel: "/var/lib/sandboxd/firecracker/vmlinux"},
-	"single_docker": {set: map[string]any{"privilege_mode": "single", "container_engine": "docker", "containerd.native_netns_pool_enabled": false}},
-
-	// auto, the shipped cluster.yml's value (T4), checks each node in the
-	// mode it runs: a single node as single, a split one as split.
-	"auto_single_node": {set: map[string]any{"firecracker.enabled": true, "firecracker.use_jailer": false, "container_engine": "docker"},
-		wantKernel: "/var/lib/sandboxd/firecracker/vmlinux"},
-	"auto_split_node": {set: map[string]any{"firecracker.enabled": true}, node: "split", unit: splitUnit,
-		wantKernel: "/usr/local/lib/aerolvm-firecracker/vmlinux"},
-	"auto_split_node_docker": {set: map[string]any{"container_engine": "docker"}, node: "split", wantFailed: aEngine},
-	"auto_node_unknown_mode": {node: "dual", wantFailed: aUnknownMode},
+	"single_docker": {set: map[string]any{"container_engine": "docker", "containerd.native_netns_pool_enabled": false}},
 
 	// Split runs every runtime with the shipped cluster.yml.
 	"split_every_runtime": {set: map[string]any{"privilege_mode": "split", "firecracker.enabled": true,
@@ -143,9 +133,6 @@ func TestAnsiblePrivilegeChecks(t *testing.T) {
 			setDotted(t, vars, path, v)
 		}
 		vars["sandboxd_unit"] = map[string]any{"stdout": c.unit}
-		if c.node != "" {
-			vars["sandboxd_node_privilege_mode"] = c.node
-		}
 		writeYAML(t, filepath.Join(dir, "host_vars", name+".yml"), vars)
 	}
 	writeFile(t, filepath.Join(dir, "hosts.ini"), inventory.String())
@@ -153,7 +140,6 @@ func TestAnsiblePrivilegeChecks(t *testing.T) {
 	writeYAML(t, filepath.Join(dir, "play.yml"), []any{map[string]any{
 		"hosts": "all", "gather_facts": false,
 		"vars": map[string]any{
-			"sandboxd_privilege_mode_asked":    playVars["sandboxd_privilege_mode_asked"],
 			"sandboxd_privilege_mode":          playVars["sandboxd_privilege_mode"],
 			"sandboxd_firecracker_kernel_path": playVars["sandboxd_firecracker_kernel_path"],
 		},
@@ -236,19 +222,8 @@ func TestAnsiblePrivilegeChecks(t *testing.T) {
 // so this part runs without it.
 func TestAnsiblePrivilegeWiring(t *testing.T) {
 	play := configureOpsPlay(t)
-	// auto (T4) takes the node's own mode, so that is read before any task
-	// reads sandboxd_privilege_mode: the first is the unit read below.
-	if got := fmt.Sprint(play.Vars["sandboxd_privilege_mode_asked"]); got != "{{ privilege_mode | default('auto') }}" {
-		t.Errorf("sandboxd_privilege_mode_asked = %q: a cluster.yml with no privilege_mode is not auto", got)
-	}
-	var imported, readsUnit, readsMode bool
+	var imported, readsUnit bool
 	for _, task := range play.PreTasks {
-		if sf, ok := task["ansible.builtin.set_fact"].(map[string]any); ok && sf["sandboxd_node_privilege_mode"] != nil {
-			readsMode = true
-		}
-		if strings.Contains(fmt.Sprint(task["when"]), "sandboxd_privilege_mode") && !readsMode {
-			t.Errorf("pre_task %q reads sandboxd_privilege_mode before the node's mode is read", task["name"])
-		}
 		if task["ansible.builtin.import_tasks"] == "tasks/privilege-mode-checks.yml" {
 			if !readsUnit {
 				t.Error("configure-ops.yml imports the privilege checks before it reads sandboxd's unit")
@@ -261,9 +236,6 @@ func TestAnsiblePrivilegeWiring(t *testing.T) {
 	}
 	if !imported {
 		t.Error("configure-ops.yml's pre_tasks do not import tasks/privilege-mode-checks.yml")
-	}
-	if !readsMode {
-		t.Error("configure-ops.yml's pre_tasks never set sandboxd_node_privilege_mode, which auto reads")
 	}
 	// Split runs these now; a refusal of one by name is a regression.
 	for _, f := range []string{"Ansible/playbooks/configure-ops.yml", privilegeChecks} {
@@ -523,7 +495,7 @@ func TestAnsibleSplitRootCheckFindsTheBugs(t *testing.T) {
 			"        - firecracker.enabled | default(false) | bool\n        - sandboxd_privilege_mode != 'split'\n      ansible.builtin.file:\n        path: \"{{ item }}\"\n        state: directory\n        mode: \"0755\"\n        owner: root",
 			"        - firecracker.enabled | default(false) | bool\n      ansible.builtin.file:\n        path: \"{{ item }}\"\n        state: directory\n        mode: \"0755\"\n        owner: root"},
 		"root stages the WASM modules": {"stage-wasm-modules.yml",
-			"  become_user: \"{{ 'sandboxd' if stage_wasm_privilege_mode == 'split' else 'root' }}\"\n", ""},
+			"  become_user: \"{{ 'sandboxd' if (privilege_mode | default('single')) == 'split' else 'root' }}\"\n", ""},
 		"the secrets folder is sandboxd's": {"configure-ops.yml",
 			"        owner: root\n        group: \"{{ sandboxd_file_owner }}\"\n",
 			"        owner: \"{{ sandboxd_file_owner }}\"\n        group: \"{{ sandboxd_file_owner }}\"\n"},

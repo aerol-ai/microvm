@@ -133,13 +133,9 @@ docker:
 # --with-containerd-engine. Terraform/Ansible install the CNI plugins under
 # /opt/cni/bin when this is containerd.
 container_engine: "containerd" # containerd (default) | docker
-# Privilege mode (plans/security-gaps-m1-m4.md M1 PR 10, T4): "split" runs
-# sandboxd as the sandboxd user with no rights, and aerolvm-rootd.service,
-# the root helper, does its root work. "single" runs sandboxd as root, as
-# before. "auto" (the default from 0.7.9) keeps the mode a cluster was made
-# in: Terraform makes a new cluster split, or single when a setting below
-# rules split out (the plan warns which), and a cluster made before 0.7.9
-# stays single. Ansible leaves each node in the mode it runs.
+# Privilege mode (plans/security-gaps-m1-m4.md M1 PR 10): "single" (default)
+# runs sandboxd as root, as before. "split" runs it as the sandboxd user with
+# no rights, and aerolvm-rootd.service, the root helper, does its root work.
 # Split needs container_engine: containerd and
 # containerd.native_netns_pool_enabled: true, and turns on rootless BuildKit.
 # It runs Firecracker, V8 isolates, WASM and the containerd warm pool through
@@ -148,11 +144,11 @@ container_engine: "containerd" # containerd (default) | docker
 # /usr/local/lib/aerolvm-firecracker/vmlinux, a folder only root writes.
 # Terraform passes install.sh --with-containerd-engine --privilege-mode split
 # (and --with-firecracker on Firecracker nodes) on the one-line join path
-# only; changing the mode a cluster runs replaces each node. Ansible checks
-# each node runs the mode this file names (a switch is install.sh's job:
-# users, units, the helper, the files' owners). Both refuse what a named
-# split cannot run with, and say what to change.
-privilege_mode: "auto" # auto (default) | split | single
+# only; changing it replaces each node. Ansible checks each node runs the
+# mode this file names (a switch is install.sh's job: users, units, the
+# helper, the files' owners). Both refuse what split cannot run with, and
+# say what to change.
+privilege_mode: "single" # single (default) | split
 containerd:
   socket: "/run/containerd/containerd.sock"
   namespace: "aerolvm"

@@ -10,42 +10,13 @@
 # split_problems names each one that is set, and validate_cluster_ops
 # (locals.tf) fails the plan with that list, before any node is touched.
 #
-# Which mode (T4, plans/security-gaps-m1-m4.md D22): privilege_mode single
-# or split runs that mode. auto, the shipped cluster.yml's value from 0.7.9
-# (and a cluster.yml without the key), runs the mode the cluster was made
-# in. validate_cluster_ops (locals.tf) keeps privilege_mode_birth as its
-# input from the cluster's first apply on, and privilege_mode_record reads
-# it back. So:
-#   - a new cluster gets split, or single when split_gaps names a setting
-#     split cannot run with (the check below says which), so a default
-#     cluster.yml never fails a plan that worked before;
-#   - a cluster made before 0.7.9 has no record and keeps single: a newer
-#     module never flips its nodes, and a node added to it, or one that
-#     replaces another, gets single like the rest;
-#   - a cluster keeps its mode on every later apply, even when a setting
-#     changes: a mode change replaces every node
-#     (user_data_replace_on_change), so only a named mode switches one.
-#
 # These locals live in a file of their own so a test can load it, unchanged,
 # into a fixture module (integration-tests/safety/terraform_privilege_mode_test.go).
-# It reads only local.privilege_mode_asked, local.privilege_mode_record,
-# local.containerd_cfg, local.container_engine, local.wasm_cfg,
+# It reads only local.containerd_cfg, local.container_engine, local.wasm_cfg,
 # local.nodes_resolved, var.one_line_join, var.firecracker and
 # var.extra_sandboxd_env.
 locals {
-  # What validate_cluster_ops keeps when it is made: a named mode, or for
-  # auto split where it can run.
-  privilege_mode_birth = (
-    contains(["single", "split"], local.privilege_mode_asked) ? local.privilege_mode_asked
-    : length(local.split_gaps) == 0 ? "split" : "single"
-  )
-  # The mode every node runs. No record (a cluster made before 0.7.9) is
-  # single.
-  privilege_mode = (
-    local.privilege_mode_asked == "auto" ? coalesce(local.privilege_mode_record, "single")
-    : local.privilege_mode_asked
-  )
-  split_mode      = local.privilege_mode == "split"
+  split_mode      = local.containerd_cfg.privilege_mode == "split"
   any_firecracker = anytrue([for name, n in local.nodes_resolved : n.with_firecracker])
 
   # Whether install.sh puts its pinned firecracker, jailer, guest kernel and
@@ -70,14 +41,12 @@ locals {
   # /var/lib/sandboxd. So split moves the single default to where
   # install.sh --privilege-mode split puts it, a folder only root writes. A
   # path the operator chose stays as it is; split_problems refuses one in
-  # sandboxd's folders. split_gaps checks split's path whatever the mode,
-  # so auto can ask before it picks one.
-  split_firecracker_kernel_path = (
-    var.firecracker.kernel_path == "/var/lib/sandboxd/firecracker/vmlinux"
+  # sandboxd's folders.
+  firecracker_kernel_path = (
+    local.split_mode && var.firecracker.kernel_path == "/var/lib/sandboxd/firecracker/vmlinux"
     ? "/usr/local/lib/aerolvm-firecracker/vmlinux"
     : var.firecracker.kernel_path
   )
-  firecracker_kernel_path = local.split_mode ? local.split_firecracker_kernel_path : var.firecracker.kernel_path
 
   # mkfs.ext4, which the root helper runs. Single keeps its default,
   # /sbin/mkfs.ext4. On Ubuntu, Debian and Amazon Linux 2023 /sbin is a link
@@ -87,12 +56,11 @@ locals {
   # it, which the helper takes (a program's last name may be a link).
   # A path the operator chose stays as it is; split_problems refuses one
   # under a folder that is a link.
-  split_firecracker_mkfs_bin = (
-    var.firecracker.mkfs_bin == "/sbin/mkfs.ext4"
+  firecracker_mkfs_bin = (
+    local.split_mode && var.firecracker.mkfs_bin == "/sbin/mkfs.ext4"
     ? "/usr/sbin/mkfs.ext4"
     : var.firecracker.mkfs_bin
   )
-  firecracker_mkfs_bin = local.split_mode ? local.split_firecracker_mkfs_bin : var.firecracker.mkfs_bin
 
   # The jailer's user. Unset is uid and gid 1000 in single, as before. In
   # split the bootstrap writes no SB_JAILER_UID or SB_JAILER_GID, so the VMs
@@ -120,8 +88,8 @@ locals {
   # the jailer and firecracker (the helper runs the jailer), the guest kernel,
   # mkfs.ext4 and, when set, ip (the helper runs both).
   split_root_files = local.any_firecracker ? compact([
-    var.firecracker.jailer_path, var.firecracker.binary_path, local.split_firecracker_kernel_path,
-    local.split_firecracker_mkfs_bin, var.firecracker.ip_binary,
+    var.firecracker.jailer_path, var.firecracker.binary_path, local.firecracker_kernel_path,
+    local.firecracker_mkfs_bin, var.firecracker.ip_binary,
   ]) : []
   # The top folders a merged /usr makes links into /usr. Terraform cannot see
   # the node, so it refuses these by name, as the helper's own path rule does
@@ -143,10 +111,7 @@ locals {
     local.any_firecracker ? [var.firecracker.jailer_chroot_base] : [],
   )
 
-  # What split cannot run with, in either mode: in split the plan fails on
-  # it (split_problems, validate_privilege_mode in locals.tf), and auto
-  # makes a new cluster single on it.
-  split_gaps = compact([
+  split_problems = local.split_mode ? compact([
     local.container_engine == "containerd" ? "" : "container_engine must be containerd: Docker's socket is as good as root, and nothing checks what is sent to it.",
     var.one_line_join ? "" : "one_line_join must be true: only that bootstrap passes install.sh --privilege-mode split.",
     local.containerd_cfg.native_netns_pool_enabled == "true" ? "" : "containerd.native_netns_pool_enabled must be true: the root helper makes every sandbox's network namespace for that pool.",
@@ -156,17 +121,5 @@ locals {
     alltrue([for f in local.split_root_files : !anytrue([for a in local.split_agent_dirs : startswith(f, "${a}/")])]) ? "" : "firecracker.kernel_path, binary_path, jailer_path, mkfs_bin and ip_binary must not be in a folder sandboxd owns (${join(", ", local.split_agent_dirs)}): root runs or links them, and sandboxd could swap them.",
     alltrue([for f in local.split_root_files : !anytrue([for l in local.split_merged_usr_links : startswith(f, "${l}/")])]) ? "" : "firecracker.kernel_path, binary_path, jailer_path, mkfs_bin and ip_binary must not be under ${join(", ", local.split_merged_usr_links)}: on Ubuntu, Debian and Amazon Linux 2023 those are links into /usr, and the root helper follows no link in a folder. Name each by the path `readlink -f` prints for it on a node.",
     alltrue([for d in local.split_runtime_dirs : anytrue([for a in ["/var/lib/sandboxd", "/run/sandboxd"] : d == a || startswith(d, "${a}/")])]) ? "" : "firecracker.run_dir, firecracker.templates_dir, wasm.modules_dir and wasm.cache_dir must be in /var/lib/sandboxd or /run/sandboxd: sandboxd writes them, and in split it may write nowhere else.",
-  ])
-  split_problems = local.split_mode ? local.split_gaps : []
-}
-
-# A warning, not an error, like old_join_mode (join.tf): auto made this
-# cluster single because split could not run with its settings. A cluster
-# made before 0.7.9 has no record and gets no warning; naming the mode
-# drops it.
-check "privilege_mode_auto" {
-  assert {
-    condition     = !(local.privilege_mode_asked == "auto" && local.privilege_mode_record == "single" && length(local.split_gaps) > 0)
-    error_message = "privilege_mode auto runs single on this cluster. Split, the default for a new cluster, cannot run with these settings:\n- ${join("\n- ", local.split_gaps)}\nSet privilege_mode: single in config/cluster.yml to keep single and drop this warning. Setting split replaces every node."
-  }
+  ]) : []
 }
