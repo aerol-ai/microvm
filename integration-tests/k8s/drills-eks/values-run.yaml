@@ -15,6 +15,10 @@
 #     machine).
 #   - the shard-aware opt-in is on every node from the start, so the
 #     gateways11 step only has to add gateways (a node reads it when made).
+#   - privilegeMode single, named: the chart's default, auto, makes a new
+#     install split (T4), and cell.sh's build carries a root helper no
+#     release signed.
+privilegeMode: single
 image:
   registry: "@@REGISTRY@@"
   tag: "@@TAG@@"

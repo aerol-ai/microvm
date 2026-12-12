@@ -3,13 +3,13 @@ Privilege mode (plans/security-gaps-m1-m4.md M1, eng review D5 and D22): the
 chart value privilegeMode, rendered into the worker as SB_PRIVILEGE_MODE.
 
   single  the agent container (sandboxd) is privileged and does its root
-          work itself. The default, and every worker made before the value.
+          work itself. Every worker made before the value.
   split   the agent runs with no rights; the root helper, aerolvm-rootd,
           does the root work in the runtime container (_workerpod.tpl).
-  auto    a new install gets split, unless a value below needs single; an
-          upgrade keeps the mode its worker template has now (D22). Making
-          auto the default later is the one line in values.yaml that says
-          privilegeMode: single today.
+  auto    the default from 0.7.9 (T4): a new install gets split, unless a
+          value below needs single; an upgrade keeps the mode its worker
+          template has now (D22), so an install made before 0.7.9, whose
+          default was single, stays single.
 
 A pod takes its mode when it is made. A chart upgrade changes the template;
 running workers keep the mode they started with until the operator
@@ -20,7 +20,9 @@ single, as before (D5).
 
 {{- /* aerolvm.privilegeMode is the mode the worker template renders:
 "single" or "split". It refuses a value it does not know, and split with
-any value split cannot run yet (aerolvm.splitGaps). */ -}}
+any value split cannot run yet (aerolvm.splitGaps). No value at all is
+single, not auto: helm upgrade --reuse-values renders with the old chart's
+values, and a chart from before this value had none. */ -}}
 {{- define "aerolvm.privilegeMode" -}}
 {{- $mode := .Values.privilegeMode | default "single" | toString | trim -}}
 {{- if not (has $mode (list "single" "split" "auto")) -}}
@@ -43,16 +45,62 @@ any value split cannot run yet (aerolvm.splitGaps). */ -}}
 worker template says now; an upgrade whose template cannot be read (helm
 upgrade --dry-run=client) keeps single, the mode of every install made
 before this value. A new install gets split unless a value needs single.
-helm template cannot read the cluster, so it renders auto as a new install:
-GitOps tools that render with helm template should set the mode, not auto. */ -}}
+A render that cannot see the cluster is single too: helm template, so Argo
+CD, renders every sync as an install, and an install made before 0.7.9
+would turn split as its pods are made again. helm install and upgrade (the
+CLI, Flux's helm-controller) see the cluster and tell a new install from
+one that exists. A new install over a state volume that may hold an older
+worker's database is single too (aerolvm.keptState). */ -}}
 {{- define "aerolvm.autoPrivilegeMode" -}}
 {{- $previous := include "aerolvm.previousPrivilegeMode" .root -}}
 {{- if $previous -}}
 {{- $previous -}}
-{{- else if or .root.Release.IsUpgrade .gaps -}}
+{{- else if or .root.Release.IsUpgrade .gaps (not (include "aerolvm.seesCluster" .root)) (include "aerolvm.keptState" .root) -}}
 single
 {{- else -}}
 split
+{{- end -}}
+{{- end -}}
+
+{{- /* aerolvm.keptState says why worker.stateVolume may hold a database an
+older worker wrote, or is "" when it cannot. It is install.sh's rule (any
+sandboxd state on the machine is a node that exists) for a release with no
+worker template to read: helm uninstall leaves a claim the user made, and
+a new install over it has none. A single agent writes its database as
+root, mode 0600. A split agent runs as uid 65531 with no rights, and the
+split-folders init container gives it the folder, not the files in it, so
+split could not open that database. An emptyDir or an ephemeral volume is
+new with each pod. A claim that does not exist yet is new; one that exists
+may hold a database. Any other source, such as a host path or NFS, this
+render cannot look into, so it counts as kept. Only a claim is looked up,
+so an install with the default emptyDir needs no right to read claims. */ -}}
+{{- define "aerolvm.keptState" -}}
+{{- $src := .Values.worker.stateVolume | default dict -}}
+{{- $kinds := without (keys $src | sortAlpha) "emptyDir" "ephemeral" -}}
+{{- $claim := (($src.persistentVolumeClaim | default dict).claimName | default "") | toString -}}
+{{- $ns := ternary .Values.cluster.workerNamespace .Release.Namespace (eq (toString .Values.mode) "cluster") -}}
+{{- if $claim -}}
+{{- if lookup "v1" "PersistentVolumeClaim" $ns $claim -}}
+worker.stateVolume names the claim {{ $claim }}, which exists already.
+{{- end -}}
+{{- else if $kinds -}}
+worker.stateVolume is a {{ first $kinds }} volume, which this render cannot look into.
+{{- end -}}
+{{- end -}}
+
+{{- /* aerolvm.seesCluster is "true" when this render reads a live cluster,
+"" when lookup answers nothing (helm template, --dry-run=client). Every
+namespace has the ConfigMap kube-root-ca.crt (Kubernetes 1.21 and later),
+and reading a ConfigMap in the release's namespace is a right the
+pod-templates lookup needs already, so a user whose rights stop at that
+namespace installs as before. helm install --create-namespace renders
+before it makes the namespace, so then the kube-system Namespace answers:
+whoever may make a namespace may read one. */ -}}
+{{- define "aerolvm.seesCluster" -}}
+{{- if lookup "v1" "ConfigMap" .Release.Namespace "kube-root-ca.crt" -}}
+true
+{{- else if lookup "v1" "Namespace" "" "kube-system" -}}
+true
 {{- end -}}
 {{- end -}}
 
@@ -142,15 +190,30 @@ helper's container too. */}}
 auto install runs, and what to do after an upgrade that changed it. The
 worker template still in the cluster while helm upgrade renders the notes
 is the previous release's (aerolvm.previousPrivilegeMode). A single install
-that stays single gets no line. */ -}}
+that stays single gets no line, and pod mode none: it has no root work to
+split and ignores the value. */ -}}
 {{- define "aerolvm.privilegeModeNotes" -}}
+{{- if ne (include "aerolvm.installMode" .) "pod" -}}
 {{- $mode := include "aerolvm.privilegeMode" . -}}
 {{- $previous := "" -}}
 {{- if .Release.IsUpgrade }}{{ $previous = include "aerolvm.previousPrivilegeMode" . }}{{ end -}}
 {{- if and (eq (toString .Values.privilegeMode) "auto") (eq $mode "single") (not .Release.IsUpgrade) }}
+{{- if include "aerolvm.splitGaps" . | trim }}
 
 privilegeMode auto chose single, because split cannot run with these values yet:
 {{ include "aerolvm.splitGaps" . | trim | indent 2 }}
+{{- else if not (include "aerolvm.seesCluster" .) }}
+
+privilegeMode auto chose single: this render cannot read the cluster, so it
+cannot tell a new install from one made before 0.7.9. For split, set
+privilegeMode: split.
+{{- else if include "aerolvm.keptState" . }}
+
+privilegeMode auto chose single: {{ include "aerolvm.keptState" . }}
+It may hold a database a single worker wrote, as root, and a split worker
+could not open it. If the volume is new, or a split worker's, set
+privilegeMode: split.
+{{- end }}
 {{- end }}
 {{- if eq $mode "split" }}
 
@@ -170,6 +233,7 @@ modes run side by side meanwhile.
 {{- else }}
 Delete pod {{ include "aerolvm.name" . }}-0 when no sandbox is running: it is made again
 in {{ $mode }} mode, and deleting it ends every sandbox on it.
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end -}}

@@ -96,6 +96,8 @@ Watch it: `kubectl -n aerolvm-system get aerolcluster` shows `VERSION` (wanted) 
 
 **Worker size, from v0.7.8.** A worker pool that leaves `machine.allocatableMemoryMiB` empty gets smaller worker pods: 4 to 12% smaller on 16 to 128 GiB machines, and a 2 CPU, 4 GiB machine is refused. Workers that are already running keep their size. Only workers made after the upgrade get the new size: new workers as the cluster grows, and replacements, such as each `maxMachineAge` turn. With smaller workers, the operator may add machines to keep its headroom. Before you upgrade, move a pool on 4 GiB machines to machines with 8 GiB or more: from v0.7.8 such a pool cannot add or replace a worker. To keep about the old size, set `allocatableMemoryMiB` in the values of the upgrade to v0.7.8 itself, not in an earlier upgrade on v0.7.7 (Helm 3 drops the field there, and Helm 4 refuses it). If your Karpenter takes 4% off, use the "Karpenter at 4%" column. See [When you upgrade to v0.7.8](/kubernetes/node-pools/#when-you-upgrade-to-v078).
 
+**Privilege mode, from v0.7.9.** The chart's default `privilegeMode` changes from `single` to `auto`. With `helm upgrade`, `auto` reads the workers the cluster has and keeps their mode, so an install made before v0.7.9 stays `single`, new workers included. A new install gets `split`, or `single` with Firecracker on or over a state volume you kept from an earlier install. `helm template` cannot read the cluster, so there `auto` renders `single`: an install that Argo CD renders keeps `single`, and a new one needs `privilegeMode: split` set (see [GitOps with Argo CD](#gitops-with-argo-cd)). Flux runs `helm install` and `helm upgrade`, so `auto` works there. In split, gVisor moves with memory are off unless you set `worker.gvisor.checkpointMoves: true`, and an S3 mount needs its own keys. See [Switch the privilege mode](#switch-the-privilege-mode) to move it later.
+
 **Pod mode:** a sandbox pod keeps the name it was made with. So after the upgrade to pod names of the form `<sandbox-id>-0`, pods made before keep their old names until the sandbox is deleted, and on EKS they share one network policy group. Finish the upgrade on every worker, then make those sandboxes again. See [Pod mode upgrades](/kubernetes/pod-mode/#upgrades).
 
 **To roll back**, run `helm upgrade` again with the old `--version`, or set `cluster.version` back. A `helm rollback` works too, and keeps the newer CRDs: their new fields do no harm to an older operator.
@@ -118,7 +120,7 @@ Apply them first, before the operator upgrade. A CRD that is behind silently dro
 
 `privilegeMode` decides whether a worker's `agent` container is privileged (`single`) or has no rights beside a root helper (`split`). See [Privilege mode](/kubernetes/security/#privilege-mode).
 
-A worker gets its mode when its pod is made. A normal upgrade swaps only the `agent` image in place, so it never changes a worker's mode, and a worker made before this setting stays `single`. To switch:
+A worker gets its mode when its pod is made. A normal upgrade swaps only the `agent` image in place, so it never changes a worker's mode, and a worker made before this setting stays `single`. With the chart's default, `auto`, an upgrade also keeps the mode for the workers it makes next. To switch:
 
 1. **Change the value** with `helm upgrade`, for example `--set privilegeMode=split`. Split refuses Firecracker; turn it off first, or the upgrade fails and names it. WASM and V8 isolates work in split. New workers now get the new mode. Running workers keep theirs, and keep working.
 2. **Move the workers over one at a time.** In cluster mode, cordon one worker's machine. The operator [decommissions](#replace-a-machine) that worker, its sandboxes move or stop as their failover policy says, and a new worker takes its place in the new mode. Wait until the new worker's `AerolNode` says `Serving`, then do the next.
@@ -151,9 +153,10 @@ kubectl -n aerolvm-system annotate aerolnode aerolvm-server-0 aerolvm.io/mainten
 
 ## GitOps with Argo CD
 
-You can manage the release, or the `AerolCluster` object directly, from Argo CD. Two things to set:
+You can manage the release, or the `AerolCluster` object directly, from Argo CD. Three things to set:
 
 - **CRDs.** Argo CD applies the chart's CRDs on every sync, so set `cluster.operator.upgradeCRDs: false`.
+- **Privilege mode.** Argo CD renders the chart without reading the cluster, so the default, `auto`, renders `single`. That keeps an install made before v0.7.9 as it is. For split on a new install, set `privilegeMode: split`.
 - **Health.** Argo CD does not know an `AerolCluster`'s or `AerolNode`'s health. Add these checks to the `argocd-cm` ConfigMap. An app then shows Progressing while the cluster builds or upgrades, Healthy when it is Ready, and Degraded when a server is missing or a worker's machine failed its checks:
 
 ```yaml title="argocd-cm"

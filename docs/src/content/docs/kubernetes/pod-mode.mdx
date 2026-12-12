@@ -32,7 +32,7 @@ flowchart TB
 
 Choose pod mode when your cluster's policy refuses privileged pods, or your security team will not sign off on one. Choose the default install when you need what pod mode leaves out: fast starts, snapshots, moves with memory, sandbox links, SSH, Firecracker, WASM or V8 isolates.
 
-| | Default install | Default install, `privilegeMode: split` | Pod mode |
+| | Default install, `privilegeMode: single` | Default install, `privilegeMode: split` | Pod mode |
 |---|---|---|---|
 | Privileged pods | The worker's `runtime` and `agent` containers | The worker's `runtime` container only | **None** |
 | What `sandboxd` can do on the machine | Everything (root) | Nothing; root work goes through a signed helper | Nothing; it can only make pods in one namespace |

@@ -25,7 +25,7 @@ what you do, and what to ask each marketplace.
 
 | File | What it is |
 |---|---|
-| `values.yaml` | The add-on's defaults: single mode, the token Secret, the Marketplace registry. |
+| `values.yaml` | The add-on's defaults: single mode, privilege mode split (set, since an add-on renders without the cluster), the token Secret, the Marketplace registry. |
 | `values-cluster-example.yaml` | A cluster-mode setup (three zones, a gVisor pool). Cluster mode needs cert-manager first. |
 | `configuration-schema.json` | The settings a customer may change on the add-on (the "configuration values" schema). |
 | `check.sh` | Renders the chart as an add-on is rendered and checks it. |

@@ -110,6 +110,45 @@ func TestReleaseWorkflowSignsTheRootHelper(t *testing.T) {
 	}
 }
 
+// Split is the default for a new node from 0.7.9 (T4), and a Terraform
+// cluster that names split passes --privilege-mode split, which skips
+// install.sh's fall-back to single when a release has no signature. So a
+// release of aerol-ai/microvm itself must not ship an unsigned helper:
+// sign-rootd fails there, before anything else, when the signing key is
+// not set. A fork has no key of AerolVM's and keeps the warning; its
+// chart's default falls back to single (TestReleaseChartKeepsSingleForAnUnsignedHelper).
+func TestReleaseRefusesAnUnsignedHelperUpstream(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := strings.TrimPrefix(strings.Fields(string(mod))[1], "github.com/")
+	if repo != "aerol-ai/microvm" {
+		t.Fatalf("go.mod names %q; the upstream check below names aerol-ai/microvm", repo)
+	}
+	sign := job(string(raw), "sign-rootd")
+	refuse := regexp.MustCompile(`(?s)      - name: Refuse an unsigned root helper upstream\n        if: env\.HAVE_ROOTD_SIGNING_KEY != 'true' && github\.repository == '` + repo + `'\n        run: \|\n(.*?)\n\n`).FindStringSubmatchIndex(sign)
+	if refuse == nil {
+		t.Fatalf("sign-rootd has no step that refuses a missing signing key on %s:\n%s", repo, sign)
+	}
+	if body := sign[refuse[2]:refuse[3]]; !strings.Contains(body, "::error::") || !strings.Contains(body, "exit 1") {
+		t.Errorf("the refusal must print an error and exit 1:\n%s", body)
+	}
+	// First after the tag check: nothing is built for a release that stops.
+	tag, build := strings.Index(sign, "- name: Reject a release tag that is not a version"), strings.Index(sign, "- name: Check out repository")
+	if tag < 0 || build < 0 || refuse[0] < tag || refuse[0] > build {
+		t.Errorf("the refusal (at %d) must come after the tag check (%d) and before the checkout (%d)", refuse[0], tag, build)
+	}
+	if !strings.Contains(sign, "      - name: Say the root helper is unsigned\n        if: env.HAVE_ROOTD_SIGNING_KEY != 'true' && github.repository != '"+repo+"'\n") {
+		t.Error("the unsigned-helper warning must be for forks alone")
+	}
+}
+
 // job returns one job of a workflow: from its "  <name>:" line to the next
 // job's.
 func job(wf, name string) string {
