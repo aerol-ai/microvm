@@ -293,9 +293,12 @@ func parseUpstreamFromRegistryRef(registryRef, image string) (host, repo, tag st
 	if !ok {
 		return "", "", ""
 	}
-	// Same host detection as docker.splitHostRepo — must contain `.`/`:`
-	// or be `localhost`. Bare names like `library/redis` are docker.io
-	// and have no upstream host.
+	// A host is a first segment with a `.` or `:`, or `localhost`; bare
+	// names like `library/redis` are docker.io and have no upstream host.
+	// This is its own, older copy of the rule, not docker.ParseRegistryRepo
+	// (the reading the pull credential and the tenant checks share): it
+	// strips no "docker://", and an upper-case first segment is not a host
+	// here, so such a ref gets no auto-import.
 	if first != "localhost" && !containsAny(first, ".:") {
 		return "", "", ""
 	}
@@ -312,8 +315,7 @@ func parseUpstreamFromRegistryRef(registryRef, image string) (host, repo, tag st
 	return host, repo, tag
 }
 
-// Trivial string helpers kept local to avoid pulling pkg/docker into the
-// service package just for substring math.
+// Trivial string helpers for parseUpstreamFromRegistryRef.
 func splitOnce(s, sep string) (a, b string, ok bool) {
 	for i := 0; i+len(sep) <= len(s); i++ {
 		if s[i:i+len(sep)] == sep {
