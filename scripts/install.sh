@@ -1435,14 +1435,20 @@ load_saved_node_settings() {
 # another user has, and a release with no signed helper to download (one
 # built without the signing key, or "latest" while that is still an older
 # release). --local, --cli-only and macOS are single without a word: split
-# never applies there.
+# never applies there. --cli-only comes first: it installs no node, so the
+# mode of a node on the same machine is not its own (a split node's mode
+# would have check_privilege_mode refuse --cli-only).
 resolve_privilege_mode() {
 	[[ -z "$PRIVILEGE_MODE" ]] || return 0
+	if [[ "$CLI_ONLY" == "true" ]]; then
+		PRIVILEGE_MODE="single"
+		return 0
+	fi
 	if [[ -f "$SANDBOXD_ENV_FILE" || -f "$NODE_SETTINGS_FILE" || -e "$PRIVILEGE_SWITCH_BACK_MARKER" || -e /var/lib/sandboxd/state.db ]]; then
 		PRIVILEGE_MODE="$(running_privilege_mode)"
 		return 0
 	fi
-	if [[ "$CLI_ONLY" == "true" || "$LOCAL_MODE" == "true" || "$(uname -s)" != "Linux" ]]; then
+	if [[ "$LOCAL_MODE" == "true" || "$(uname -s)" != "Linux" ]]; then
 		PRIVILEGE_MODE="single"
 		return 0
 	fi

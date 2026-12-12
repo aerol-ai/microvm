@@ -176,6 +176,32 @@ func TestInstallPrivilegeModeDefaultWithNoHelperSaysHowToKeepSingle(t *testing.T
 	}
 }
 
+// --cli-only installs the CLI alone, so a node's mode means nothing to it:
+// root installing the CLI on a split node (its sandboxd.env, and node.json,
+// say split) gets the CLI, not split's refusal of --cli-only.
+func TestInstallCLIOnlyOnASplitNode(t *testing.T) {
+	r := newRunRig(t)
+	const cli = "the aerolvm CLI\n"
+	r.write("rel/aerolvm_linux_amd64", cli, 0o755)
+	r.write("rel/checksums.txt", sha256Hex([]byte(cli))+"  aerolvm_linux_amd64\n", 0o644)
+	r.write("sandboxd/sandboxd.env", "SB_PAT_TOKEN=kept-pat\nSB_CONTAINER_ENGINE=containerd\nSB_PRIVILEGE_MODE=split\n", 0o600)
+	r.write("sandboxd/node.json", "{\n  \"format\": 1,\n  \"with_containerd_engine\": true,\n  \"privilege_mode\": \"split\"\n}\n", 0o600)
+	rel := "file://" + r.path("rel")
+	out, err := r.run(r.env(), "--cli-only", "--cli-url", rel+"/aerolvm_linux_amd64", "--checksums-url", rel+"/checksums.txt", "--install-prefix", r.path("cli"))
+	if err != nil {
+		t.Fatalf("--cli-only on a split node: %v\n%s", err, out)
+	}
+	if got := r.read("cli/aerolvm"); got != cli {
+		t.Errorf("the CLI installed is %q, want %q", got, cli)
+	}
+	if strings.Contains(out, "Privilege mode: ") {
+		t.Errorf("--cli-only was told of a privilege mode:\n%s", out)
+	}
+	if env := r.read("sandboxd/sandboxd.env"); !strings.Contains(env, "SB_PRIVILEGE_MODE=split\n") {
+		t.Errorf("--cli-only changed the node's sandboxd.env:\n%s", env)
+	}
+}
+
 // edit replaces old, which must be in the rig's script once, with new.
 func (r *runRig) edit(old, new string) {
 	r.t.Helper()
