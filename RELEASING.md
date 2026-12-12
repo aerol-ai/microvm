@@ -1,6 +1,6 @@
 # Releasing
 
-The maintainer publishes releases, as [GOVERNANCE.md](GOVERNANCE.md) describes. A release takes five steps.
+The maintainer publishes releases, as [GOVERNANCE.md](GOVERNANCE.md) describes. A release takes six steps.
 
 ## 1. Write the release notes
 
@@ -74,7 +74,19 @@ npm run releases:sync
 - **The docs Changelog page updates itself** at the next docs build. This step keeps `CHANGELOG.md` current, and keeps the copy the page uses when GitHub cannot be reached during a build.
 - **Set `GITHUB_TOKEN`** if GitHub rate-limits the script.
 
-## 5. Publish SDKs, if they changed
+## 5. Put the tag on new node settings
+
+After a release ships, open `internal/nodeupgrade/testdata/released-node-settings.txt`. Replace every `next` in it with the release's tag. You can do it in the pull request from step 4.
+
+- **Why:** a `next` line may still change. A line with a tag must not: nodes on that release saved the setting, so `TestReleasedNodeSettingsKeepTheirKind` fails if a later release drops it or changes its kind.
+- **Only after a stable release.** The test takes `vX.Y.Z` or `next`, so leave `next` in place after a prerelease.
+- **Check the list against the tag.** This prints every setting the tag's `install.sh` saves. Each one must have a line:
+
+  ```bash
+  git show vX.Y.Z:scripts/install.sh | grep -E '^[[:blank:]][A-Z0-9_]+:--[a-z0-9-]+:(string|bool|auto)$'
+  ```
+
+## 6. Publish SDKs, if they changed
 
 SDK packages are published separately, with the **Publish SDKs** workflow, run by hand. A server release does not need an SDK release.
 

@@ -11,8 +11,9 @@
 # A new setting: add its line in the same change, with "next" as its
 # release. A "next" line may still change until that release ships.
 #
-# After each release: replace "next" with the release's tag. This prints
-# the settings a tag's install.sh saves, to check the list against:
+# After each stable release (RELEASING.md, step 5): replace "next" with
+# the release's tag. This prints the settings a tag's install.sh saves, to
+# check the list against:
 #   git show v0.8.0:scripts/install.sh | grep -E '^[[:blank:]][A-Z0-9_]+:--[a-z0-9-]+:(string|bool|auto)$'
 # (a key is the flag without "--", with "_" for "-").
 #
