@@ -54,6 +54,12 @@ func goTestCommands(t *testing.T, step int, run string) []goTestCommand {
 	return cmds
 }
 
+// releaseTestJobSlack is the release test job's time outside its go test
+// -timeouts: its other steps took under a minute in the v0.7.8 and v0.7.9
+// releases (runs 48989702022 and 48997788485), and go test waits a minute
+// past -timeout before it kills a test binary that hung.
+const releaseTestJobSlack = 5 * time.Minute
+
 // TestReleaseTestJobRunsSafetyOnItsOwn: the release's test job ran every
 // package in one `go test ./...` with one -timeout. integration-tests/safety
 // is by far the slowest package (733-936 s in the v0.7.8 and v0.7.9
@@ -61,9 +67,10 @@ func goTestCommands(t *testing.T, step int, run string) []goTestCommand {
 // every kit, so it gets a step and a -timeout of its own, as test.yml's
 // installer-and-harness job gives it. Every other package keeps its
 // coverage summary in the first step, and the job has a timeout-minutes
-// above every go test -timeout, so go test's own timeout (which prints the
-// stuck goroutines) fires first and a hang no longer holds a runner for 6
-// hours.
+// above the go test -timeouts added up plus releaseTestJobSlack: the steps
+// run one after another, so a test that hangs in the last one is reported
+// by go test's own timeout (which prints the stuck goroutines) before the
+// job is cut, and a hang no longer holds a runner for 6 hours.
 func TestReleaseTestJobRunsSafetyOnItsOwn(t *testing.T) {
 	var wf struct {
 		Jobs map[string]struct {
@@ -152,9 +159,11 @@ func TestReleaseTestJobRunsSafetyOnItsOwn(t *testing.T) {
 	if !isInt || minutes <= 0 {
 		t.Fatalf("the release's test job has timeout-minutes %v; without one a hang holds the runner for 6 hours", job.TimeoutMinutes)
 	}
+	var sum time.Duration
 	for _, c := range cmds {
-		if time.Duration(minutes)*time.Minute <= c.timeout {
-			t.Errorf("the test job's timeout-minutes %d is not above %q's -timeout %v: the job would be cut before go test reports which test hung", minutes, c.line, c.timeout)
-		}
+		sum += c.timeout
+	}
+	if limit := time.Duration(minutes) * time.Minute; limit <= sum+releaseTestJobSlack {
+		t.Errorf("the test job's timeout-minutes %d is not above its go test -timeouts added up (%v) plus %v for its other steps: a test that hangs in the last go test step would be cut by the job before go test reports it", minutes, sum, releaseTestJobSlack)
 	}
 }
