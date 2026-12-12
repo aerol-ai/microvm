@@ -49,15 +49,42 @@ A render that cannot see the cluster is single too: helm template, so Argo
 CD, renders every sync as an install, and an install made before 0.7.9
 would turn split as its pods are made again. helm install and upgrade (the
 CLI, Flux's helm-controller) see the cluster and tell a new install from
-one that exists. */ -}}
+one that exists. A new install over a state volume that may hold an older
+worker's database is single too (aerolvm.keptState). */ -}}
 {{- define "aerolvm.autoPrivilegeMode" -}}
 {{- $previous := include "aerolvm.previousPrivilegeMode" .root -}}
 {{- if $previous -}}
 {{- $previous -}}
-{{- else if or .root.Release.IsUpgrade .gaps (not (include "aerolvm.seesCluster" .root)) -}}
+{{- else if or .root.Release.IsUpgrade .gaps (not (include "aerolvm.seesCluster" .root)) (include "aerolvm.keptState" .root) -}}
 single
 {{- else -}}
 split
+{{- end -}}
+{{- end -}}
+
+{{- /* aerolvm.keptState says why worker.stateVolume may hold a database an
+older worker wrote, or is "" when it cannot. It is install.sh's rule (any
+sandboxd state on the machine is a node that exists) for a release with no
+worker template to read: helm uninstall leaves a claim the user made, and
+a new install over it has none. A single agent writes its database as
+root, mode 0600. A split agent runs as uid 65531 with no rights, and the
+split-folders init container gives it the folder, not the files in it, so
+split could not open that database. An emptyDir or an ephemeral volume is
+new with each pod. A claim that does not exist yet is new; one that exists
+may hold a database. Any other source, such as a host path or NFS, this
+render cannot look into, so it counts as kept. Only a claim is looked up,
+so an install with the default emptyDir needs no right to read claims. */ -}}
+{{- define "aerolvm.keptState" -}}
+{{- $src := .Values.worker.stateVolume | default dict -}}
+{{- $kinds := without (keys $src | sortAlpha) "emptyDir" "ephemeral" -}}
+{{- $claim := (($src.persistentVolumeClaim | default dict).claimName | default "") | toString -}}
+{{- $ns := ternary .Values.cluster.workerNamespace .Release.Namespace (eq (toString .Values.mode) "cluster") -}}
+{{- if $claim -}}
+{{- if lookup "v1" "PersistentVolumeClaim" $ns $claim -}}
+worker.stateVolume names the claim {{ $claim }}, which exists already.
+{{- end -}}
+{{- else if $kinds -}}
+worker.stateVolume is a {{ first $kinds }} volume, which this render cannot look into.
 {{- end -}}
 {{- end -}}
 
@@ -179,6 +206,12 @@ privilegeMode auto chose single, because split cannot run with these values yet:
 
 privilegeMode auto chose single: this render cannot read the cluster, so it
 cannot tell a new install from one made before 0.7.9. For split, set
+privilegeMode: split.
+{{- else if include "aerolvm.keptState" . }}
+
+privilegeMode auto chose single: {{ include "aerolvm.keptState" . }}
+It may hold a database a single worker wrote, as root, and a split worker
+could not open it. If the volume is new, or a split worker's, set
 privilegeMode: split.
 {{- end }}
 {{- end }}

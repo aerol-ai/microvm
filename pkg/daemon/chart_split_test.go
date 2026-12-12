@@ -1086,6 +1086,105 @@ func TestChartPrivilegeModeDefault(t *testing.T) {
 	}
 }
 
+// TestChartAutoKeepsSingleOverAKeptStateVolume: a new install whose
+// worker.stateVolume may hold an older worker's database gets single with
+// auto, as install.sh treats any sandboxd state on a machine as a node that
+// exists. The case is a reinstall: a single install from before 0.7.9 on
+// the user's own claim, helm uninstall (which leaves the claim), then helm
+// install with the same values. There is no worker template to read, the
+// claim's state.db is root's with mode 0600, and a split agent (uid 65531,
+// no rights) could not open it.
+func TestChartAutoKeepsSingleOverAKeptStateVolume(t *testing.T) {
+	helm := chartHelm(t)
+	const claim = "aerolvm-state"
+	onClaim := []string{"--set", "worker.stateVolume.emptyDir=null", "--set", "worker.stateVolume.persistentVolumeClaim.claimName=" + claim}
+	hostPath := []string{"--set", "worker.stateVolume.emptyDir=null", "--set", "worker.stateVolume.hostPath.path=/var/lib/aerolvm-state"}
+	ephemeral := []string{"--set", "worker.stateVolume.emptyDir=null",
+		"--set", "worker.stateVolume.ephemeral.volumeClaimTemplate.spec.accessModes={ReadWriteOnce}",
+		"--set", "worker.stateVolume.ephemeral.volumeClaimTemplate.spec.resources.requests.storage=1Gi"}
+	cluster := func(flags ...string) []string { return append(slices.Clone(chartClusterFlags), flags...) }
+	live := chartOnACluster(t, "", "", namespaceExists)
+	// The claim exists in the namespace the workers run in: the release's in
+	// single mode, cluster.workerNamespace in cluster mode.
+	keptSingle, keptCluster := withStateClaim(t, live, "aerolvm-system", claim), withStateClaim(t, live, "aerolvm-workers", claim)
+	for _, tc := range []struct {
+		name  string
+		chart string
+		flags []string
+		want  string // the agent's SB_PRIVILEGE_MODE; "" is single
+		note  string // the notes' reason; "" for none
+	}{
+		{"reinstall over the claim", keptSingle, onClaim, "", "worker.stateVolume names the claim aerolvm-state, which exists already."},
+		{"cluster mode, the claim in the worker namespace", keptCluster, cluster(onClaim...), "", "names the claim aerolvm-state"},
+		{"cluster mode, a claim of that name in the release namespace only", keptSingle, cluster(onClaim...), "split", ""},
+		{"new claim", live, onClaim, "split", ""},
+		{"host path", live, hostPath, "", "worker.stateVolume is a hostPath volume, which this render cannot look into."},
+		{"ephemeral volume", live, ephemeral, "split", ""},
+		{"the default emptyDir", keptSingle, nil, "split", ""},
+		{"split named over the claim", keptSingle, append([]string{"--set", "privilegeMode=split"}, onClaim...), "split", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := renderChartDir(helm, tc.chart, tc.flags...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := workerEnv(t, out, "agent")["SB_PRIVILEGE_MODE"]; got != tc.want {
+				t.Errorf("the worker's agent has SB_PRIVILEGE_MODE %q, want %q", got, tc.want)
+			}
+			notes := renderNotesOf(t, helm, tc.chart, tc.flags...)
+			if tc.note == "" {
+				if strings.Contains(notes, "chose single") {
+					t.Errorf("the notes say auto chose single:\n%s", notes)
+				}
+				return
+			}
+			for _, w := range []string{"privilegeMode auto chose single: worker.stateVolume ", tc.note, "set\nprivilegeMode: split."} {
+				if !strings.Contains(notes, w) {
+					t.Errorf("the notes lack %q:\n%s", w, notes)
+				}
+			}
+		})
+	}
+
+	// An upgrade keeps the workers' mode over a kept claim too: the claim is
+	// theirs.
+	old, err := renderChartDir(helm, filepath.Join("..", "..", "charts", "aerolvm"), append([]string{"--set", "privilegeMode=split"}, onClaim...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upgrade := withStateClaim(t, chartOnACluster(t, "StatefulSet", renderedDoc(t, old, "StatefulSet"), namespaceExists), "aerolvm-system", claim)
+	out, err := renderChartDir(helm, upgrade, append([]string{"--is-upgrade"}, onClaim...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := workerEnv(t, out, "agent")["SB_PRIVILEGE_MODE"]; got != "split" {
+		t.Errorf("an upgrade of split workers over their claim has SB_PRIVILEGE_MODE %q, want split", got)
+	}
+}
+
+// withStateClaim is a copy of dir, a chart from chartOnACluster, whose
+// lookup of worker.stateVolume's claim answers as a cluster holding the
+// claim name in namespace ns would. A chart that looks up no claim renders
+// as before, so the tests that need the answer fail on it.
+func withStateClaim(t *testing.T, dir, ns, name string) string {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "aerolvm")
+	if err := os.CopyFS(out, os.DirFS(dir)); err != nil {
+		t.Fatal(err)
+	}
+	tpl := filepath.Join(out, "templates", "_privilegemode.tpl")
+	raw, err := os.ReadFile(tpl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stand := fmt.Sprintf(`(ternary (dict "kind" "PersistentVolumeClaim") dict (and (eq $ns %q) (eq $claim %q)))`, ns, name)
+	src := strings.ReplaceAll(string(raw), `lookup "v1" "PersistentVolumeClaim" $ns $claim`, stand)
+	if err := os.WriteFile(tpl, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
 // TestChartAutoUpgradeKeepsTheWorkersMode: with auto, the default, a helm
 // upgrade keeps the mode the release's worker template has in the cluster
 // (D22), whatever a new install would get. lookup needs a cluster, so a
