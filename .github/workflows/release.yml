@@ -657,9 +657,10 @@ jobs:
 
       # The chart's default, privilegeMode auto, makes a new install split
       # (plans/security-gaps-m1-m4.md T4), and a split worker runs only a
-      # root helper a release key signed. A release built without the key
-      # (a fork, or the secret unset) ships its chart with single as the
-      # default instead, so a default install still starts.
+      # root helper a release key signed. A fork's release, built without
+      # AerolVM's key (sign-rootd stops aerol-ai/microvm's own without it),
+      # ships its chart with single as the default instead, so a default
+      # install still starts.
       - name: Keep single the default when the root helper is unsigned
         if: needs.sign-rootd.outputs.signed != 'true'
         run: |
@@ -783,6 +784,18 @@ jobs:
             exit 1
           fi
 
+      # Split is the default for a new node from v0.7.9
+      # (plans/security-gaps-m1-m4.md T4), and a node or Terraform cluster
+      # that names split takes no unsigned helper. So AerolVM's own releases
+      # must sign it: without the key this release stops here. A fork has no
+      # key of AerolVM's; it goes on, unsigned, and its chart defaults to
+      # single (job chart).
+      - name: Refuse an unsigned root helper upstream
+        if: env.HAVE_ROOTD_SIGNING_KEY != 'true' && github.repository == 'aerol-ai/microvm'
+        run: |
+          echo "::error::AEROLVM_ROOTD_SIGNING_KEY is not set for the release environment. A release of aerol-ai/microvm must sign aerolvm-rootd: split, the default for a new node, refuses an unsigned one."
+          exit 1
+
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -833,8 +846,9 @@ jobs:
           mkdir -p signed
           cp dist/aerolvm-rootd_linux_*.manifest dist/aerolvm-rootd_linux_*.sig signed/
 
+      # A fork's release alone gets here unsigned (see the refusal above).
       - name: Say the root helper is unsigned
-        if: env.HAVE_ROOTD_SIGNING_KEY != 'true'
+        if: env.HAVE_ROOTD_SIGNING_KEY != 'true' && github.repository != 'aerol-ai/microvm'
         run: echo "::warning::AEROLVM_ROOTD_SIGNING_KEY is not set for the release environment, so this release's aerolvm-rootd is unsigned and install.sh --privilege-mode split refuses it."
 
       - name: Upload the signatures

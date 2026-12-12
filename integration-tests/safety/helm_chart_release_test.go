@@ -110,9 +110,10 @@ func TestReleaseWorkflowPublishesHelmChart(t *testing.T) {
 
 // The chart's default, privilegeMode auto, makes a new install split (T4,
 // plans/security-gaps-m1-m4.md), and a split worker runs only a root
-// helper a release key signed. A release whose helper is unsigned (no
-// signing key: a fork, or the secret unset) publishes its chart with
-// single as the default, so a default install still starts. sign-rootd
+// helper a release key signed. A release whose helper is unsigned (a
+// fork's, with no key of AerolVM's; TestReleaseRefusesAnUnsignedHelperUpstream
+// stops AerolVM's own) publishes its chart with single as the default,
+// so a default install still starts. sign-rootd
 // says which, after its signatures checked out; the chart job edits
 // values.yaml before it packages, and the edit must match the line the
 // chart ships.
