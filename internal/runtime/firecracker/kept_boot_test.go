@@ -290,30 +290,60 @@ func keptFileSum(t *testing.T, p string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// freshLongCommand is over the boot line's cap as JSON
+// (models.MaxFirecrackerCommandJSONBytes): only a sandbox made before the
+// command's rules holds one.
+var freshLongCommand = []string{"bash", "-c", strings.Repeat("echo too long for the boot line; ", 30)}
+
+// The warnings of a fresh boot that starts a sandbox without its command:
+// its guest cannot start one (keptBootWithoutCommand), or the boot line
+// cannot carry it (keptBootCommandUnfit). Literals, not the constants, so
+// a test fails on a build without the second.
+const (
+	warnAgentPredates = "predates container_command, so the sandbox starts without it"
+	warnCommandUnfit  = "breaks a rule for commands on Firecracker (see reason), so the sandbox starts without it"
+)
+
 // A sandbox made before Firecracker ran container_command (v0.7.7 dropped
 // it) still holds the command in its record, and its agent does not know
 // start_command, or its init never read one. Its fresh boot starts it as it
 // always ran, without the command, instead of leaving it stopped. So does
 // one whose command the boot line cannot carry: only a sandbox made before
-// the command's rules holds one, and it never ran it. Any other failure of
-// the command still fails the start, and the sandbox stays stopped with its
-// kept folder untouched.
+// the command's rules holds one, and it never ran it. Its warning says how
+// to make a command that fits, not to use a new template (a create refuses
+// the command whatever the template), and the boot's log line says it ran
+// no command. Any other failure of the command still fails the start, and
+// the sandbox stays stopped with its kept folder untouched.
+//
+// An agent newer than its init (a template's old init, an agent from
+// SB_TOOLBOX_BINARY_PATH) holds no command from the boot line, but takes
+// the one start_command carries, as a CommandFromSnapshot create gave it:
+// its fresh boot runs the command, with no warning.
 func TestFreshBootOfAnAgentThatPredatesTheCommand(t *testing.T) {
 	ctx := context.Background()
-	// Over the boot line's cap as JSON (models.MaxFirecrackerCommandJSONBytes).
-	long := []string{"bash", "-c", strings.Repeat("echo too long for the boot line; ", 30)}
+	const noCommand = `{"error":"start_command: no command was passed to this agent at boot"}`
 	for _, tc := range []struct {
 		name    string
 		command []string
 		reply   string
-		wantErr string
+		// takesData: the agent takes the argv in start_command's data and
+		// answers reply only to an op without one.
+		takesData bool
+		wantErr   string
 		// noSend: the boot carries no command, so start_command is not sent.
 		noSend bool
+		// wantWarn is the warning's text; wantAdvice is in it, and
+		// notAdvice is not.
+		wantWarn, wantAdvice, notAdvice string
 	}{
-		{name: "agent predates the op", reply: `{"error":"unknown op \"start_command\""}`},
-		{name: "init predates the command", reply: `{"error":"start_command: no command was passed to this agent at boot"}`},
+		{name: "agent predates the op", reply: `{"error":"unknown op \"start_command\""}`,
+			wantWarn: warnAgentPredates, wantAdvice: "from a new template"},
+		{name: "init predates the command, the agent ignores the op's argv", reply: noCommand,
+			wantWarn: warnAgentPredates, wantAdvice: "from a new template"},
+		{name: "init predates the command, the agent takes the op's argv", reply: noCommand, takesData: true},
 		{name: "other refusal", reply: `{"error":"start_command: the agent has no identity yet"}`, wantErr: "no identity yet"},
-		{name: "command the boot line cannot carry", command: long, reply: `{"error":"unknown op \"start_command\""}`, noSend: true},
+		{name: "command the boot line cannot carry", command: freshLongCommand, reply: `{"error":"unknown op \"start_command\""}`, noSend: true,
+			wantWarn: warnCommandUnfit, wantAdvice: "shorten a long command, or put it in a file in the image", notAdvice: "new template"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, vsock, logs, fc := freshFixture(t)
@@ -330,11 +360,16 @@ func TestFreshBootOfAnAgentThatPredatesTheCommand(t *testing.T) {
 			}
 			before := keptFolder(t, f.driver, id)
 			forgetBoots(f, vsock)
-			vsock.reply = func(op string, _ int) string {
-				if op == guestCommandOp {
-					return tc.reply
+			vsock.reply = func(op string, nth int) string {
+				if op != guestCommandOp {
+					return ""
 				}
-				return ""
+				// Write holds vsock.mu while it asks: the op's data is
+				// read as it is.
+				if data := vsock.payloads[op][nth-1]; tc.takesData && len(data) > 0 && string(data) != "null" {
+					return ""
+				}
+				return tc.reply
 			}
 			var notes []string
 			loads := 0
@@ -349,19 +384,178 @@ func TestFreshBootOfAnAgentThatPredatesTheCommand(t *testing.T) {
 				assertKeptFolder(t, f.driver, id, before)
 				return
 			}
+			if tc.takesData {
+				if err != nil || st.Status != models.SandboxStatusStarted {
+					t.Fatalf("Start = %+v, %v; want started with the command", st, err)
+				}
+				if got := startCommandArgv(t, vsock); len(got) != 1 || !slices.Equal(got[0], req.ContainerCommand) {
+					t.Errorf("start_command carried %q, want the command %q once", got, req.ContainerCommand)
+				}
+				if w := logLineWith(logs.String(), "so the sandbox starts without it"); w != "" {
+					t.Errorf("the agent took the command, yet a warning says it did not run:\n%s", w)
+				}
+				return
+			}
 			if err != nil || st.Status != models.SandboxStatusStarted {
 				t.Fatalf("Start = %+v, %v; want started without the command", st, err)
 			}
-			if !strings.Contains(logs.String(), "predates container_command, so the sandbox starts without it") {
+			// Each check on its own (Errorf), so a wrong line shows every
+			// way it is wrong.
+			warning := logLineWith(logs.String(), "so the sandbox starts without it")
+			if warning == "" {
 				t.Fatalf("no warning that the command was not run:\n%s", logs.String())
+			}
+			if !strings.Contains(warning, tc.wantWarn) {
+				t.Errorf("the warning: want %q in\n%s", tc.wantWarn, warning)
+			}
+			if !strings.Contains(warning, tc.wantAdvice) || (tc.notAdvice != "" && strings.Contains(warning, tc.notAdvice)) {
+				t.Errorf("the warning's advice: want %q and not %q in\n%s", tc.wantAdvice, tc.notAdvice, warning)
+			}
+			// The boot's line says whether it ran a command: the boot's
+			// own request, not the record's.
+			booted := logLineWith(logs.String(), "booted fresh from its kept disks")
+			if want := logKV("container_command", fmt.Sprint(!tc.noSend)); !strings.Contains(booted, want) {
+				t.Errorf("the boot's log line lacks %s:\n%s", want, booted)
 			}
 			if tc.noSend {
 				if args := f.client.bs.BootArgs; strings.Contains(args, guestCommandBootArg+"=") {
-					t.Fatalf("boot line %q carries the command", args)
+					t.Errorf("boot line %q carries the command", args)
 				}
-				if !strings.Contains(logs.String(), "bytes as JSON") {
-					t.Fatalf("the warning does not say why:\n%s", logs.String())
+				if !strings.Contains(warning, "bytes as JSON") {
+					t.Errorf("the warning does not say why:\n%s", warning)
 				}
+			}
+		})
+	}
+}
+
+// A fresh boot sends start_command with the argv though the boot line
+// carries it too: an agent newer than its init holds none from the line.
+// An agent that holds the boot line's command takes only the same one in
+// the op (cmd/toolboxd startHeldCommand), so both must decode to one argv,
+// whatever bytes the command holds; else a current guest would refuse the
+// start. Both go through JSON, which turns invalid UTF-8 into U+FFFD in
+// each.
+func TestFreshBootSendsTheBootLinesCommandInTheOp(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		command []string
+		// asIs: the guest gets the record's argv byte for byte.
+		asIs bool
+	}{
+		{name: "plain", command: freshCommand, asIs: true},
+		{name: "every byte a shell or the kernel acts on", command: trickyCommand, asIs: true},
+		{name: "invalid UTF-8", command: []string{"printf", "\xff\xfe", "a\x80b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, vsock, _, fc := freshFixture(t)
+			const id = "sb-op-argv"
+			req := stopUnderV115(t, f, fc, freshShapes[0], id)
+			req.ContainerCommand = tc.command
+			forgetBoots(f, vsock)
+			var notes []string
+			loads := 0
+			if _, err := f.driver.StartWithIdentityEnv(sbruntime.WithStartSpec(ctx, specFor(req, time.Now(), &notes)), id, id, "tok", loaderOf(map[string]string{}, &loads)); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			line, ok := bootLineCommand(t, f.client.bs.BootArgs)
+			if !ok {
+				t.Fatalf("boot line %q carries no command", f.client.bs.BootArgs)
+			}
+			sent := startCommandArgv(t, vsock)
+			if len(sent) != 1 || sent[0] == nil {
+				t.Fatalf("start_command carried %q, want the argv once", sent)
+			}
+			if !slices.Equal(sent[0], line) {
+				t.Fatalf("start_command's argv %q is not the boot line's %q: the agent would refuse it", sent[0], line)
+			}
+			if tc.asIs && !slices.Equal(line, tc.command) {
+				t.Fatalf("the guest gets %q, want the record's %q", line, tc.command)
+			}
+		})
+	}
+}
+
+// A fresh boot that leaves out a command the boot line cannot carry says
+// that the sandbox starts without it only once the sandbox has started: a
+// start that fails after the command was left out, at the kept-disk checks
+// or any later step, says nothing of it, and neither does a retry that
+// fails again. The start that works says it once, and its log line says it
+// ran no command.
+func TestFreshBootWarnsOfALeftOutCommandOnlyOnceItStarted(t *testing.T) {
+	ctx := context.Background()
+	const id = "sb-unfit"
+	keptRootfs := func(f *driverFixture) string {
+		_, _, _, rootfs, _, _ := f.driver.sandboxSnapshotPaths(id)
+		return rootfs
+	}
+	move := func(t *testing.T, from, to string) {
+		t.Helper()
+		if err := os.Rename(from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		fail, heal func(t *testing.T, f *driverFixture, vsock *opVsockDialer)
+		want       string
+	}{
+		{name: "kept rootfs gone", want: "kept rootfs missing",
+			fail: func(t *testing.T, f *driverFixture, _ *opVsockDialer) { move(t, keptRootfs(f), keptRootfs(f)+".away") },
+			heal: func(t *testing.T, f *driverFixture, _ *opVsockDialer) { move(t, keptRootfs(f)+".away", keptRootfs(f)) }},
+		{name: "vmm start", want: "vmm start",
+			fail: func(_ *testing.T, f *driverFixture, _ *opVsockDialer) { f.vmm.startErr = errors.New("exec") },
+			heal: func(_ *testing.T, f *driverFixture, _ *opVsockDialer) { f.vmm.startErr = nil }},
+		{name: "env push", want: guestEnvOp,
+			fail: func(_ *testing.T, _ *driverFixture, vsock *opVsockDialer) {
+				vsock.reply = agentReply(guestEnvOp, `{"error":"set_env refused (fake)"}`)
+			},
+			heal: func(_ *testing.T, _ *driverFixture, vsock *opVsockDialer) { vsock.reply = nil }},
+		{name: "adopt", want: "adopt",
+			fail: func(_ *testing.T, _ *driverFixture, vsock *opVsockDialer) {
+				vsock.reply = agentReply(guestAdoptOp, `{"error":"adopt refused (fake)"}`)
+			},
+			heal: func(_ *testing.T, _ *driverFixture, vsock *opVsockDialer) { vsock.reply = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, vsock, logs, fc := freshFixture(t)
+			req := stopUnderV115(t, f, fc, freshShapes[0], id)
+			req.ContainerCommand = freshLongCommand
+			forgetBoots(f, vsock)
+			var notes []string
+			spec := specFor(req, time.Now(), &notes)
+			loads := 0
+			// An env to push: an empty one sends no set_env.
+			start := func() (*models.SandboxRuntimeState, error) {
+				return f.driver.StartWithIdentityEnv(sbruntime.WithStartSpec(ctx, spec), id, id, "tok", loaderOf(map[string]string{"K": "v"}, &loads))
+			}
+			tc.fail(t, f, vsock)
+			for attempt := 1; attempt <= 2; attempt++ {
+				if _, err := start(); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("attempt %d: Start = %v, want the %q step named", attempt, err, tc.want)
+				}
+				if n := strings.Count(logs.String(), "so the sandbox starts without it"); n != 0 {
+					t.Fatalf("attempt %d failed, yet %d warnings say the sandbox started without its command:\n%s", attempt, n, logs.String())
+				}
+				_ = os.RemoveAll(filepath.Join(f.runDir, id))
+			}
+			tc.heal(t, f, vsock)
+			if st, err := start(); err != nil || st.Status != models.SandboxStatusStarted {
+				t.Fatalf("Start = %+v, %v; want started without the command", st, err)
+			}
+			if n := strings.Count(logs.String(), warnCommandUnfit); n != 1 {
+				t.Fatalf("%d warnings that the command was left out, want 1:\n%s", n, logs.String())
+			}
+			if booted := logLineWith(logs.String(), "booted fresh from its kept disks"); !strings.Contains(booted, logKV("container_command", "false")) {
+				t.Fatalf("the boot's log line says it ran a command:\n%s", booted)
+			}
+			// A retry finds it running: no boot, no warning.
+			if _, err := start(); err != nil {
+				t.Fatal(err)
+			}
+			if n := strings.Count(logs.String(), warnCommandUnfit); n != 1 {
+				t.Fatalf("after a retry, %d warnings, want 1", n)
 			}
 		})
 	}
@@ -453,6 +647,13 @@ func TestFreshBootFromKeptDisks(t *testing.T) {
 				}
 				if got := slices.Contains(ops, guestCommandOp); got != (len(req.ContainerCommand) > 0) {
 					t.Fatalf("ops %v: command started %v, want %v", ops, got, len(req.ContainerCommand) > 0)
+				}
+				// The op carries the argv too: an agent newer than its init
+				// holds none from the boot line.
+				if len(req.ContainerCommand) > 0 {
+					if got := startCommandArgv(t, vsock); len(got) != 1 || !slices.Equal(got[0], req.ContainerCommand) {
+						t.Fatalf("start_command carried %q, want %q once", got, req.ContainerCommand)
+					}
 				}
 				if pushes := vsock.envPushes(t); loads != 1 || len(pushes) != 1 || !maps.Equal(pushes[0], env) {
 					t.Fatalf("env: %d loads, pushes %v; want the loader's env once", loads, pushes)

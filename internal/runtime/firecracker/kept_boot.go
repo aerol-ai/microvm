@@ -19,8 +19,9 @@ import (
 // whose binary cannot load the stop snapshot (bootFreshFromStop).
 type keptBoot struct {
 	manifest *sandboxSnapshotManifest
-	// req is the VM's shape (CPU, MemoryMB) and, on KVM, the sandbox's
-	// container_command, as a create's request carries them.
+	// req is the VM's shape (CPU, MemoryMB) and, on KVM, the
+	// container_command the boot runs (freshBootCommand), as a create's
+	// request carries them.
 	req models.CreateSandboxRequest
 	// layout attaches the disks the way the sandbox's create did; the zero
 	// value (a root disk of its own) on Nitro.
@@ -35,27 +36,37 @@ type keptBoot struct {
 	loadEnv sbruntime.AdoptEnvLoader
 }
 
-// keptBootWithoutCommand is the warning of a fresh boot that starts a
-// sandbox without its container_command, because the sandbox never ran it.
+// keptBootWithoutCommand is the warning of a fresh boot whose guest cannot
+// start the sandbox's container_command (errGuestCommandPredates), so the
+// sandbox starts without it: it never ran it.
 const keptBootWithoutCommand = "firecracker start: the guest agent predates container_command, so the sandbox starts without it, as it always ran; create it again from a new template to run the command"
 
-// keptBootRequest is the request a fresh boot boots with. A stored command
-// the boot line cannot carry (models.FirecrackerCommandJSON) was saved
-// before the command's rules: a create has refused one since, and the first
-// release that ran the command on Firecracker (guest_command.go) already
-// had them. Before it, a Firecracker create dropped the command. So this
-// sandbox never ran it, and it starts without, as it always ran, instead
-// of staying stopped. The stored command is unchanged; only this boot
-// leaves it out.
-func (d *Driver) keptBootRequest(sandboxID string, req models.CreateSandboxRequest) models.CreateSandboxRequest {
-	if !d.runsGuestCommand(req) {
-		return req
+// keptBootCommandUnfit is the warning of a fresh boot that leaves out a
+// stored command a Firecracker VM cannot take (freshBootCommand). A new
+// template would not help: a create refuses such a command. The logged
+// reason names the rule it breaks; for the length, the fix is the one that
+// reason gives.
+const keptBootCommandUnfit = "firecracker start: the sandbox's container_command breaks a rule for commands on Firecracker (see reason), so the sandbox starts without it, as it always ran; a create refuses such a command, so to run one, create the sandbox again with a command that keeps the rule: shorten a long command, or put it in a file in the image and run that file"
+
+// freshBootCommand is the container_command a fresh boot runs: the
+// record's, or none when the boot line cannot carry it
+// (models.FirecrackerCommandJSON), with the reason. Such a command was
+// saved before the command's rules: a create has refused one since, and
+// the first release that ran the command on Firecracker (guest_command.go)
+// already had them. Before it, a Firecracker create dropped the command.
+// So this sandbox never ran it, and it starts without, as it always ran,
+// instead of staying stopped. The stored command is unchanged; only this
+// boot leaves it out. Nothing is logged here: bootFreshFromStop warns
+// (keptBootCommandUnfit) once the boot has gone ahead, so a boot that
+// fails, and each retry of it, does not say the sandbox started.
+func (d *Driver) freshBootCommand(argv []string) ([]string, error) {
+	if !d.runsGuestCommand(models.CreateSandboxRequest{ContainerCommand: argv}) {
+		return argv, nil
 	}
-	if _, err := encodeGuestCommand(req.ContainerCommand); err != nil {
-		d.logger.Warn(keptBootWithoutCommand, "sandbox_id", sandboxID, "reason", err.Error())
-		req.ContainerCommand = nil
+	if _, err := encodeGuestCommand(argv); err != nil {
+		return nil, err
 	}
-	return req
+	return argv, nil
 }
 
 // bootFromKeptDisks boots a stopped sandbox's VM again from the disks its
@@ -80,7 +91,6 @@ func (d *Driver) keptBootRequest(sandboxID string, req models.CreateSandboxReque
 // TAP and run dir and gives its share back.
 func (d *Driver) bootFromKeptDisks(ctx context.Context, sandboxID string, b keptBoot) (*models.SandboxRuntimeState, error) {
 	manifest := b.manifest
-	b.req = d.keptBootRequest(sandboxID, b.req)
 	_, _, _, keptRootfs, keptOverlay, _ := d.sandboxSnapshotPaths(sandboxID)
 	if _, err := os.Stat(keptRootfs); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: kept rootfs missing: %w", sandboxID, err)
@@ -223,8 +233,19 @@ func (d *Driver) bootFromKeptDisks(ctx context.Context, sandboxID string, b kept
 	// The container_command, as a create's cold boot runs it: the guest
 	// holds it from its boot line, and starts it once it has the env and
 	// its identity (guest_command.go). Nothing is sent without one.
+	//
+	// The op carries the argv as well (booted false), though the boot line
+	// has it: the kept disk's agent can be newer than its init (a
+	// template's, or one from SB_TOOLBOX_BINARY_PATH), and an init that
+	// never read the boot line hands the agent nothing to hold. Such a
+	// sandbox made by a CommandFromSnapshot create ran its command from the
+	// op's data, so it gets it the same way here. An agent that holds the
+	// command from its boot line takes only the same one and starts it once
+	// (cmd/toolboxd startHeldCommand); an agent from before the data
+	// ignores it. No init starts the command itself: each one execs the
+	// agent with no arguments.
 	if d.runsGuestCommand(b.req) {
-		if err := d.startGuestCommand(ctx, vsockPath, slot.VsockCID, sandboxID, b.req.ContainerCommand, true); err != nil {
+		if err := d.startGuestCommand(ctx, vsockPath, slot.VsockCID, sandboxID, b.req.ContainerCommand, false); err != nil {
 			// An agent older than container_command never ran this
 			// sandbox's command: before guest_command.go a Firecracker
 			// create dropped it, and since then a create with such an
@@ -372,10 +393,17 @@ func (d *Driver) bootFreshFromStop(ctx context.Context, sandboxID, toolboxToken 
 		return nil, failed(err)
 	}
 	freshBootStarts.Add(1)
+	// plan.req is the request the boot used: its command is the one the
+	// boot ran, without one freshBootCommand left out.
 	d.logger.Info("firecracker start: booted fresh from its kept disks", "sandbox_id", sandboxID, "reason", reason,
 		"vcpus", vcpuFromRequest(plan.req.CPU), "memory_mb", plan.req.MemoryMB, "size_from", plan.sizeFrom,
 		"root_read_only", plan.layout.sharedRoot, "root_overlay", plan.layout.rootOverlay, "layout_from", plan.layoutFrom,
 		"container_command", d.runsGuestCommand(plan.req))
+	// Only now, once the sandbox has started: a boot that failed after the
+	// command was left out did not start it without the command.
+	if plan.commandLeftOut != nil {
+		d.logger.Warn(keptBootCommandUnfit, "sandbox_id", sandboxID, "reason", plan.commandLeftOut.Error())
+	}
 	// The kept disks may lack writes still in the guest's page cache at a
 	// stop that neither froze nor synced the guest: a restore gets them
 	// back from the memory, a fresh boot reads the disks alone (D13). The
@@ -393,17 +421,20 @@ func (d *Driver) bootFreshFromStop(ctx context.Context, sandboxID, toolboxToken 
 	return state, nil
 }
 
-// freshBootPlan is a fresh boot's VM size and disk layout, the record's
-// container_command, and where the size and layout came from (for the
-// log): "manifest", "template" or "record", or "written down" plus one of
-// those for a fact the back-fill kept (freshBootFacts). cloned: the row
-// said the VM was made from its template's snapshot (madeFromSnapshot);
-// false when the row was not read.
+// freshBootPlan is a fresh boot's VM size and disk layout, the
+// container_command it runs (freshBootCommand), and where the size and
+// layout came from (for the log): "manifest", "template" or "record", or
+// "written down" plus one of those for a fact the back-fill kept
+// (freshBootFacts). cloned: the row said the VM was made from its
+// template's snapshot (madeFromSnapshot); false when the row was not read.
+// commandLeftOut is why the boot leaves out the record's command; nil when
+// it runs it, or there is none.
 type freshBootPlan struct {
 	req                  models.CreateSandboxRequest
 	layout               templateBoot
 	sizeFrom, layoutFrom string
 	cloned               bool
+	commandLeftOut       error
 }
 
 // planFreshBoot works out a fresh boot's size and disk layout. Each comes
@@ -415,10 +446,12 @@ type freshBootPlan struct {
 // fresh_boot_facts.go), and only then from D12: the layout from the
 // template's row, and the size from the template for a sandbox made from
 // its snapshot (such a VM runs with the snapshot's size, not its
-// record's), from the record otherwise. The container_command is always
-// the record's. slotCID is the CID of the sandbox's own TAP slot.
+// record's), from the record otherwise. The container_command is the
+// record's, unless the boot line cannot carry it (freshBootCommand).
+// slotCID is the CID of the sandbox's own TAP slot.
 func (d *Driver) planFreshBoot(ctx context.Context, m *sandboxSnapshotManifest, spec sbruntime.StartSpec, slotCID uint32) (freshBootPlan, error) {
-	plan := freshBootPlan{req: models.CreateSandboxRequest{ContainerCommand: spec.ContainerCommand}}
+	command, leftOut := d.freshBootCommand(spec.ContainerCommand)
+	plan := freshBootPlan{req: models.CreateSandboxRequest{ContainerCommand: command}, commandLeftOut: leftOut}
 	hasSize := m.VcpuCount > 0 && m.MemSizeMib > 0
 	if hasSize {
 		plan.req.CPU, plan.req.MemoryMB, plan.sizeFrom = float64(m.VcpuCount), m.MemSizeMib, "manifest"
