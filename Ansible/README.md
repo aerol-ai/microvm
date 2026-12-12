@@ -168,6 +168,21 @@ no rights, and a small root helper does the root work. `install.sh
 --privilege-mode split` sets a node up for it; this play never switches a
 node. It checks that each node runs the mode `cluster.yml` names.
 
+When you add a node with `install.sh`, pass `--privilege-mode` with the mode
+`cluster.yml` names (`single` or `split`). If you paste a join command, put
+the flag before the word `join`. Without it, from v0.7.9, a new node
+installed with `--with-containerd-engine` runs split. In a `single` fleet,
+`configure-ops.yml` then refuses it. The refusal names two ways out:
+
+- Run `install.sh` on that node again with `--privilege-mode` set to the
+  file's mode.
+- Or, if all your nodes already run that node's mode, change
+  `privilege_mode` in `cluster.yml` to match.
+
+On a cluster built with Terraform, use the first way. Terraform reads the
+same `cluster.yml`. A new `privilege_mode` there replaces every node at the
+next `terraform apply`, and the sandboxes on them are lost.
+
 Split runs Firecracker, WASM, V8 isolates and the containerd warm pool. Before
 it changes anything, `configure-ops.yml` refuses what split cannot run with,
 and says what to change:

@@ -254,6 +254,13 @@
       failed_when: false
       check_mode: false
 
+    # The usual cause is a node added by hand: from v0.7.9, install.sh makes
+    # a new node split when it has --with-containerd-engine and no
+    # --privilege-mode, whatever mode the fleet runs. So the message names
+    # both ways out (ansible_privilege_mode_test.go). The second one is
+    # wrong for a Terraform-built fleet: Terraform reads the same
+    # cluster.yml, privilege_mode changes every node's user_data, and
+    # user_data_replace_on_change makes the next apply replace every node.
     - name: Refuse a node whose privilege mode is not cluster.yml's
       vars:
         sandboxd_node_privilege_mode: "{{ sandboxd_current_privilege_mode.stdout | default('') | trim | default('single', true) }}"
@@ -261,11 +268,20 @@
         that:
           - sandboxd_node_privilege_mode == sandboxd_privilege_mode
         fail_msg: >-
-          {{ inventory_hostname }} runs in privilege mode {{ sandboxd_node_privilege_mode }}
-          and config/cluster.yml asks for {{ sandboxd_privilege_mode }}. Switch it with
-          install.sh --privilege-mode {{ sandboxd_privilege_mode }} on the node (it makes
-          the users, both units and the root helper, and moves the files' owners), then
-          run this play again.
+          {{ inventory_hostname }} runs in privilege mode {{ sandboxd_node_privilege_mode }},
+          but config/cluster.yml asks for {{ sandboxd_privilege_mode }}.
+          {% if sandboxd_node_privilege_mode == 'split' %}From v0.7.9, install.sh makes a new
+          node split when it has --with-containerd-engine and no --privilege-mode.
+          {% endif %}To fix it, run install.sh on the node again with --privilege-mode
+          {{ sandboxd_privilege_mode }} and the node's other flags.
+          {% if sandboxd_privilege_mode == 'split' %}It makes the users, both units and the root
+          helper, and moves the files' owners.{% else %}It stops the root helper and gives
+          sandboxd's files back to root.{% endif %} Or, if all your nodes
+          already run {{ sandboxd_node_privilege_mode }}, set
+          privilege_mode: "{{ sandboxd_node_privilege_mode }}" in config/cluster.yml to match.
+          On a cluster built with Terraform, use the first way. Terraform reads the same
+          file. A new privilege_mode there replaces every node at the next terraform apply,
+          and the sandboxes on them are lost. Then run this play again.
 
     # SB_NODE_ID is identity: the Raft member id and the node:<id> certificate
     # SAN in a cluster, and the witness key on every node. Read the value the

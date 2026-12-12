@@ -71,9 +71,17 @@ root, mode 0600. A split agent runs as uid 65531 with no rights, and the
 split-folders init container gives it the folder, not the files in it, so
 split could not open that database. An emptyDir or an ephemeral volume is
 new with each pod. A claim that does not exist yet is new; one that exists
-may hold a database. Any other source, such as a host path or NFS, this
-render cannot look into, so it counts as kept. Only a claim is looked up,
-so an install with the default emptyDir needs no right to read claims. */ -}}
+may hold a database. That holds for a claim no pod has used yet too (phase
+Pending, no volumeName, dataSource or selector): Kubernetes still binds
+it to a volume made before it, at its first pod to an Available volume of
+its class an admin made, or within seconds to one whose claimRef reserves
+it, and either may hold an old database. Telling those apart needs a read
+of every PersistentVolume, a cluster-wide right an install may not have,
+and a lookup the API refuses fails the install
+(TestChartAutoKeepsSingleOverAKeptStateVolume). Any other source, such as
+a host path or NFS, this render cannot look into, so it counts as kept.
+Only a claim is looked up, so an install with the default emptyDir needs
+no right to read claims. */ -}}
 {{- define "aerolvm.keptState" -}}
 {{- $src := .Values.worker.stateVolume | default dict -}}
 {{- $kinds := without (keys $src | sortAlpha) "emptyDir" "ephemeral" -}}

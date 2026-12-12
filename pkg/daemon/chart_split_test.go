@@ -1094,6 +1094,16 @@ func TestChartPrivilegeModeDefault(t *testing.T) {
 // install with the same values. There is no worker template to read, the
 // claim's state.db is root's with mode 0600, and a split agent (uid 65531,
 // no rights) could not open it.
+//
+// A claim no pod has used yet (phase Pending, no volumeName, dataSource,
+// dataSourceRef or selector) is kept too, on purpose. On kind (v1.37,
+// local-path, WaitForFirstConsumer) such a claim bound, at its first pod, an
+// Available PersistentVolume an admin had made over an old install's folder,
+// root-owned state.db and all; and a claim a PersistentVolume reserved by
+// claimRef read Pending right after it was made and was Bound to that
+// volume 5 s later. Only a read of every PersistentVolume could rule these
+// out, a cluster-wide right a namespaced install lacks, and lookup fails
+// the install when the API refuses it.
 func TestChartAutoKeepsSingleOverAKeptStateVolume(t *testing.T) {
 	helm := chartHelm(t)
 	const claim = "aerolvm-state"
@@ -1107,6 +1117,11 @@ func TestChartAutoKeepsSingleOverAKeptStateVolume(t *testing.T) {
 	// The claim exists in the namespace the workers run in: the release's in
 	// single mode, cluster.workerNamespace in cluster mode.
 	keptSingle, keptCluster := withStateClaim(t, live, "aerolvm-system", claim), withStateClaim(t, live, "aerolvm-workers", claim)
+	// The claim single-node.mdx has the user make before helm install, as
+	// the API returns it before any pod has used it.
+	unused := withStateClaimAs(t, live, "aerolvm-system", claim, `(dict "kind" "PersistentVolumeClaim"`+
+		` "spec" (dict "accessModes" (list "ReadWriteOnce") "storageClassName" "standard" "resources" (dict "requests" (dict "storage" "1Gi")))`+
+		` "status" (dict "phase" "Pending"))`)
 	for _, tc := range []struct {
 		name  string
 		chart string
@@ -1115,6 +1130,7 @@ func TestChartAutoKeepsSingleOverAKeptStateVolume(t *testing.T) {
 		note  string // the notes' reason; "" for none
 	}{
 		{"reinstall over the claim", keptSingle, onClaim, "", "worker.stateVolume names the claim aerolvm-state, which exists already."},
+		{"a claim no pod has used yet", unused, onClaim, "", "worker.stateVolume names the claim aerolvm-state, which exists already."},
 		{"cluster mode, the claim in the worker namespace", keptCluster, cluster(onClaim...), "", "names the claim aerolvm-state"},
 		{"cluster mode, a claim of that name in the release namespace only", keptSingle, cluster(onClaim...), "split", ""},
 		{"new claim", live, onClaim, "split", ""},
@@ -1168,6 +1184,13 @@ func TestChartAutoKeepsSingleOverAKeptStateVolume(t *testing.T) {
 // as before, so the tests that need the answer fail on it.
 func withStateClaim(t *testing.T, dir, ns, name string) string {
 	t.Helper()
+	return withStateClaimAs(t, dir, ns, name, `(dict "kind" "PersistentVolumeClaim")`)
+}
+
+// withStateClaimAs is withStateClaim whose claim is obj, a template
+// expression for the object the API would return.
+func withStateClaimAs(t *testing.T, dir, ns, name, obj string) string {
+	t.Helper()
 	out := filepath.Join(t.TempDir(), "aerolvm")
 	if err := os.CopyFS(out, os.DirFS(dir)); err != nil {
 		t.Fatal(err)
@@ -1177,7 +1200,7 @@ func withStateClaim(t *testing.T, dir, ns, name string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stand := fmt.Sprintf(`(ternary (dict "kind" "PersistentVolumeClaim") dict (and (eq $ns %q) (eq $claim %q)))`, ns, name)
+	stand := fmt.Sprintf(`(ternary %s dict (and (eq $ns %q) (eq $claim %q)))`, obj, ns, name)
 	src := strings.ReplaceAll(string(raw), `lookup "v1" "PersistentVolumeClaim" $ns $claim`, stand)
 	if err := os.WriteFile(tpl, []byte(src), 0o600); err != nil {
 		t.Fatal(err)

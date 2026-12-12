@@ -203,7 +203,8 @@ The SSH gateway listens on `0.0.0.0:2220`. Change it with `SB_SSH_LISTEN_ADDR`.
 From v0.7.9, split is the default for a new server:
 
 - **A new server** with `--with-containerd-engine` gets split. The installer prints a line that says so.
-- **A new server that cannot run split** gets `single`, and the installer prints why. That happens with the Docker engine (no `--with-containerd-engine`), with `--no-buildkit-rootless`, with a release older than v0.7.9 or one with no signed helper, or when user ID 65531 belongs to another user.
+- **A new server that cannot run split** gets `single`, and the installer prints why. That happens with the Docker engine (no `--with-containerd-engine`) or with `--no-buildkit-rootless`. It also happens with a release that has no signed helper, such as one older than v0.7.8. And it happens when user ID 65531 belongs to another user.
+- **A new server on v0.7.8** also gets `single`, v0.7.8's own default, and the installer says so. To run split on it, add `--privilege-mode split`.
 - **A server you installed before** keeps its mode. The installer reads it from the server's own files. It never switches a server unless you pass `--privilege-mode`.
 - **To keep the old mode** on a new server, pass `--privilege-mode single`.
 

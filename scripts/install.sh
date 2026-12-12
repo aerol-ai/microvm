@@ -90,8 +90,11 @@ PRIVILEGE_MODE=""
 # true when resolve_privilege_mode chose split on its own, so a refusal
 # later can say how to keep single.
 PRIVILEGE_MODE_DEFAULTED="false"
-# The first release that ships the signed root helper split needs. A new
-# node installing an older --version gets single.
+# The first release that ships the signed root helper split needs, and the
+# first whose default for a new node is split. A new node installing an
+# older --version gets single: before v0.7.8 there is no helper, and
+# v0.7.8 runs split only when it is named, as its own installer did.
+FIRST_ROOTD_RELEASE="v0.7.8"
 FIRST_SPLIT_RELEASE="v0.7.9"
 LOCAL_MODE="false"
 # --cli-only installs just the aerolvm agent CLI: no daemon, Docker or root.
@@ -1434,7 +1437,11 @@ load_saved_node_settings() {
 # --version from before the signed helper, a uid split's user needs that
 # another user has, and a release with no signed helper to download (one
 # built without the signing key, or "latest" while that is still an older
-# release). --local, --cli-only and macOS are single without a word: split
+# release). A --version that has the helper but predates split as the
+# default (v0.7.8) gets that release's own default, single: its installer
+# made every node single, and a node that joins a cluster on it installs
+# it (resolve_join_version), so the cluster stays in one mode. Named, split
+# runs on it. --local, --cli-only and macOS are single without a word: split
 # never applies there. --cli-only comes first: it installs no node, so the
 # mode of a node on the same machine is not its own (a split node's mode
 # would have check_privilege_mode refuse --cli-only).
@@ -1458,10 +1465,14 @@ resolve_privilege_mode() {
 		why="it runs on the containerd engine only (add --with-containerd-engine)"
 	elif flag_given --no-buildkit-rootless; then
 		why="it builds images with rootless BuildKit only (drop --no-buildkit-rootless)"
-	elif release_predates_split "$VERSION"; then
-		why="release $VERSION has no signed root helper ($FIRST_SPLIT_RELEASE is the first)"
+	elif release_predates "$VERSION" "$FIRST_ROOTD_RELEASE"; then
+		why="release $VERSION has no root helper ($FIRST_ROOTD_RELEASE is the first release with one)"
 	elif [[ -n "$owner" && "$owner" != "$SANDBOXD_USER" ]]; then
 		why="uid $SANDBOXD_UID, which it runs sandboxd as, belongs to the user $owner"
+	elif release_predates "$VERSION" "$FIRST_SPLIT_RELEASE"; then
+		PRIVILEGE_MODE="single"
+		echo "Privilege mode: single, release $VERSION's default for a new node. Split is the default from $FIRST_SPLIT_RELEASE; to run split on $VERSION, run with --privilege-mode split."
+		return 0
 	elif ! building_from_source && ! { resolve_release_urls && split_helper_published; }; then
 		why="its release has no signed root helper to download ($(basename "${ROOTD_URL%%\?*}").sig)"
 	fi
@@ -1503,14 +1514,14 @@ split_helper_published() {
 	return "$ok"
 }
 
-# release_predates_split reports whether release tag $1 (vX.Y.Z, any
-# suffix) is older than FIRST_SPLIT_RELEASE. "latest", or anything that is
-# not a release tag, is not.
-release_predates_split() {
+# release_predates reports whether release tag $1 (vX.Y.Z, any suffix) is
+# older than release tag $2. "latest", or anything that is not a release
+# tag, is not.
+release_predates() {
 	local re='^v([0-9]+)\.([0-9]+)\.([0-9]+)'
 	[[ "$1" =~ $re ]] || return 1
 	local have=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
-	[[ "$FIRST_SPLIT_RELEASE" =~ $re ]] || return 1
+	[[ "$2" =~ $re ]] || return 1
 	local want=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}") i
 	for i in 0 1 2; do
 		if ((10#${have[i]} < 10#${want[i]})); then
