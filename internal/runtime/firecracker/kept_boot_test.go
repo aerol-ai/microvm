@@ -290,30 +290,30 @@ func keptFileSum(t *testing.T, p string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// A KVM start whose binary cannot load the stop snapshot boots the VM
-// fresh from the kept disks, for every way a sandbox is made, whether the
-// stop recorded the VM's layout and size (Release A on) or not (D12): the
-// disks attached as the create attached them, the writable root asked for
-// on the boot line and checked, the container_command on the boot line and
-// started, the size the VM ran with, the env from the loader alone, the
-// token adopted, a port list the agent holds none of, and the stopped
-// folder untouched. Its next stop writes the binary's format.
 // A sandbox made before Firecracker ran container_command (v0.7.7 dropped
 // it) still holds the command in its record, and its agent does not know
 // start_command, or its init never read one. Its fresh boot starts it as it
-// always ran, without the command, instead of leaving it stopped. Any other
-// failure of the command still fails the start, and the sandbox stays
-// stopped with its kept folder untouched.
+// always ran, without the command, instead of leaving it stopped. So does
+// one whose command the boot line cannot carry: only a sandbox made before
+// the command's rules holds one, and it never ran it. Any other failure of
+// the command still fails the start, and the sandbox stays stopped with its
+// kept folder untouched.
 func TestFreshBootOfAnAgentThatPredatesTheCommand(t *testing.T) {
 	ctx := context.Background()
+	// Over the boot line's cap as JSON (models.MaxFirecrackerCommandJSONBytes).
+	long := []string{"bash", "-c", strings.Repeat("echo too long for the boot line; ", 30)}
 	for _, tc := range []struct {
 		name    string
+		command []string
 		reply   string
 		wantErr string
+		// noSend: the boot carries no command, so start_command is not sent.
+		noSend bool
 	}{
 		{name: "agent predates the op", reply: `{"error":"unknown op \"start_command\""}`},
 		{name: "init predates the command", reply: `{"error":"start_command: no command was passed to this agent at boot"}`},
 		{name: "other refusal", reply: `{"error":"start_command: the agent has no identity yet"}`, wantErr: "no identity yet"},
+		{name: "command the boot line cannot carry", command: long, reply: `{"error":"unknown op \"start_command\""}`, noSend: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, vsock, logs, fc := freshFixture(t)
@@ -322,6 +322,12 @@ func TestFreshBootOfAnAgentThatPredatesTheCommand(t *testing.T) {
 			// overlay drive, made with no command run, as v0.7.7 made it.
 			req := stopUnderV115(t, f, fc, freshShapes[6], id)
 			req.ContainerCommand = freshCommand
+			if tc.command != nil {
+				req.ContainerCommand = tc.command
+				if _, err := models.FirecrackerCommandJSON(tc.command); err == nil {
+					t.Fatal("the long command fits the boot line; the case tests nothing")
+				}
+			}
 			before := keptFolder(t, f.driver, id)
 			forgetBoots(f, vsock)
 			vsock.reply = func(op string, _ int) string {
@@ -333,8 +339,8 @@ func TestFreshBootOfAnAgentThatPredatesTheCommand(t *testing.T) {
 			var notes []string
 			loads := 0
 			st, err := f.driver.StartWithIdentityEnv(sbruntime.WithStartSpec(ctx, specFor(req, time.Now(), &notes)), id, id, "tok-start", loaderOf(map[string]string{}, &loads))
-			if sends := slices.Index(vsock.opList(), guestCommandOp); sends < 0 {
-				t.Fatalf("ops %v: start_command never sent", vsock.opList())
+			if sent := slices.Contains(vsock.opList(), guestCommandOp); sent == tc.noSend {
+				t.Fatalf("ops %v: start_command sent = %v, want %v", vsock.opList(), sent, !tc.noSend)
 			}
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
@@ -349,10 +355,26 @@ func TestFreshBootOfAnAgentThatPredatesTheCommand(t *testing.T) {
 			if !strings.Contains(logs.String(), "predates container_command, so the sandbox starts without it") {
 				t.Fatalf("no warning that the command was not run:\n%s", logs.String())
 			}
+			if tc.noSend {
+				if args := f.client.bs.BootArgs; strings.Contains(args, guestCommandBootArg+"=") {
+					t.Fatalf("boot line %q carries the command", args)
+				}
+				if !strings.Contains(logs.String(), "bytes as JSON") {
+					t.Fatalf("the warning does not say why:\n%s", logs.String())
+				}
+			}
 		})
 	}
 }
 
+// A KVM start whose binary cannot load the stop snapshot boots the VM
+// fresh from the kept disks, for every way a sandbox is made, whether the
+// stop recorded the VM's layout and size (Release A on) or not (D12): the
+// disks attached as the create attached them, the writable root asked for
+// on the boot line and checked, the container_command on the boot line and
+// started, the size the VM ran with, the env from the loader alone, the
+// token adopted, a port list the agent holds none of, and the stopped
+// folder untouched. Its next stop writes the binary's format.
 func TestFreshBootFromKeptDisks(t *testing.T) {
 	ctx := context.Background()
 	for _, shape := range freshShapes {
