@@ -174,7 +174,8 @@ func TestK8sSmokeRestartsAPortForwardThatNeverAnswers(t *testing.T) {
 
 // When no forward ever answers, the script gives up after 60 checks with a
 // new forward after every 10 failed ones: 6 in all. A 7th, started after the
-// last check, would serve nothing before the script stops it.
+// 60th check, would get only the caller's one last check, a second later,
+// before the script gives up and stops it.
 func TestK8sSmokeStartsNoForwardAfterItsLastCheck(t *testing.T) {
 	run := runK8sSmoke(t, "none answer")
 	if !strings.Contains(run.output, "k8s-smoke: the API never answered through kubectl port-forward") {
