@@ -1,19 +1,25 @@
-# Every setting a released install.sh saves to node.json: its key, its kind
-# in install.sh's NODE_SETTINGS table, and the first release that saved it.
+# Every setting install.sh saves to node.json: its key, its kind in
+# install.sh's NODE_SETTINGS table, and the first release that saved it.
 #
 # An upgrade runs the new release's install.sh (through sandboxd host apply)
 # on a node.json an older release wrote. TestReleasedNodeSettingsKeepTheirKind
 # fails when a key here is gone from this tree's NODE_SETTINGS or has another
 # kind there: old values could then fail that node's upgrade, or be dropped.
+# It also fails when a key in NODE_SETTINGS is not listed here, so a new
+# setting cannot ship without this check.
 #
-# After each release, add the keys its install.sh saves that are not listed
-# yet, with that release. This prints them all:
+# A new setting: add its line in the same change, with "next" as its
+# release. A "next" line may still change until that release ships.
+#
+# After each release: replace "next" with the release's tag. This prints
+# the settings a tag's install.sh saves, to check the list against:
 #   git show v0.8.0:scripts/install.sh | grep -E '^[[:blank:]][A-Z0-9_]+:--[a-z0-9-]+:(string|bool|auto)$'
 # (a key is the flag without "--", with "_" for "-").
 #
-# Never change or remove a line. If a release changes a key's kind or drops
-# it, make host apply and install.sh's reader take every value the old kind
-# saved, test that, then end the key's line with "handled: <how>".
+# Never change or remove a released line. If a release changes a key's kind
+# or drops it, make host apply and install.sh's reader take every value the
+# old kind saved, test that, then end the key's line with "handled: <how>"
+# (and, for a new kind, add a line with it and its release).
 #
 # key                          kind    since
 domain                       string  v0.7.0

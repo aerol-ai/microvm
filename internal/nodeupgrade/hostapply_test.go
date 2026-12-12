@@ -5,22 +5,33 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/scripts"
 )
 
-// A script that knows these flags, as install.sh's case arms spell them.
-const fakeInstallSh = "#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do\n\tcase \"$1\" in\n" +
+// A script that knows these flags, as install.sh's NODE_SETTINGS table and
+// case arms spell them.
+const fakeInstallSh = "#!/usr/bin/env bash\nNODE_SETTINGS=(\n" +
+	"\tDOMAIN:--domain:string\n" +
+	"\tNODE_NAME:--node-name:string\n" +
+	"\tIDLE_TIMEOUT_MIN:--idle-timeout-min:string\n" +
+	"\tWITH_GVISOR:--with-gvisor:bool\n" +
+	"\tWITH_ISOLATE:--with-isolate:bool\n" +
+	"\tINGRESS_PROXY_ROUTING:--ingress-proxy-routing:auto\n" +
+	")\nwhile [[ $# -gt 0 ]]; do\n\tcase \"$1\" in\n" +
 	"\t\t--domain)\n\t\t\tshift 2 ;;\n" +
 	"\t\t--node-name)\n\t\t\tshift 2 ;;\n" +
 	"\t\t--with-gvisor)\n\t\t\tshift ;;\n" +
 	"\t\t--with-isolate)\n\t\t\tshift ;;\n" +
+	"\t\t--ingress-proxy-routing)\n\t\t\tshift ;;\n" +
 	"\t\t--idle-timeout-min)\n\t\t\tshift 2 ;;\n" +
 	"\t\t*)\n\t\t\tshift ;;\n" +
 	"\tesac\ndone\n"
@@ -94,11 +105,13 @@ func TestHostApplyRunsTheScriptWithBash(t *testing.T) {
 
 // A saved value goes on the command line only in the shape its flag takes,
 // read from the flag's case arm the way install.sh's parser reads it. A
-// switch's false and "auto" are left out on purpose: leaving the switch out
-// means the same. A switch takes "true" and "false" as text too, because
-// install.sh's reader does. Any other value the flag cannot carry fails,
-// because with --node-json <other path> install.sh never reads that file,
-// and a value left out would be lost without a word.
+// switch's false is left out on purpose, and so is "auto" for a setting
+// whose NODE_SETTINGS kind is auto: leaving the switch out means the same.
+// A switch takes "true" and "false" as text too, because install.sh's
+// reader does. Any other value the flag cannot carry fails, "auto" for a
+// bool setting included, as install.sh's reader refuses it: with
+// --node-json <other path> install.sh never reads that file, and a value
+// left out would be lost without a word.
 func TestNodeSettingsArgsFollowTheFlagShape(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -108,7 +121,9 @@ func TestNodeSettingsArgsFollowTheFlagShape(t *testing.T) {
 	}{
 		{name: "switch on", node: `{"with_gvisor": true}`, want: []string{"--with-gvisor"}},
 		{name: "switch off", node: `{"with_gvisor": false}`},
-		{name: "auto switch", node: `{"with_isolate": "auto"}`},
+		{name: "auto switch", node: `{"ingress_proxy_routing": "auto"}`},
+		{name: "auto switch set", node: `{"ingress_proxy_routing": true}`, want: []string{"--ingress-proxy-routing"}},
+		{name: "auto for a bool switch", node: `{"with_isolate": "auto"}`, wantErr: `with_isolate is a switch: it takes true or false, not "auto"`},
 		{name: "value", node: `{"domain": "sb.example.com"}`, want: []string{"--domain", "sb.example.com"}},
 		{name: "value auto is text", node: `{"domain": "auto"}`, want: []string{"--domain", "auto"}},
 		{name: "number", node: `{"idle_timeout_min": 0}`, want: []string{"--idle-timeout-min", "0"}},
@@ -146,9 +161,6 @@ func TestNodeSettingsArgsFollowTheFlagShape(t *testing.T) {
 	}
 }
 
-// nodeSettingRe reads install.sh's NODE_SETTINGS table (VARIABLE:--flag:kind).
-var nodeSettingRe = regexp.MustCompile(`(?m)^\t[A-Z0-9_]+:(--[a-z0-9-]+):(string|bool|auto)$`)
-
 // Every setting install.sh saves has a flag whose arm matches its kind: a
 // string takes a value, a bool or auto setting is a switch. host apply reads
 // the shape from the arm, so this keeps the arm and the kind in step.
@@ -170,10 +182,13 @@ func TestInstallShSettingFlagsMatchTheirKinds(t *testing.T) {
 	}
 }
 
-// releasedNodeSettings lists every setting a released install.sh saves, with
-// its kind and the first release that saved it; its header says how to add
-// a release.
+// releasedNodeSettings lists every setting install.sh saves, with its kind
+// and the first release that saved it ("next" for one not released yet);
+// its header says how to keep it up to date.
 const releasedNodeSettings = "testdata/released-node-settings.txt"
+
+// releaseRe is a release in releasedNodeSettings: a tag, or "next".
+var releaseRe = regexp.MustCompile(`^(v[0-9]+\.[0-9]+\.[0-9]+|next)$`)
 
 // An upgrade runs the new release's install.sh, through host apply, on a
 // node.json an older release wrote. So every setting a release ever saved
@@ -181,22 +196,26 @@ const releasedNodeSettings = "testdata/released-node-settings.txt"
 // the old values fail host apply on that node's upgrade, and a dropped key
 // is ignored, so the node would lose that setting. Same kind is enough:
 // TestHostApplyArgsParseInTheRealInstallSh passes every value a kind saves.
+// Every setting in NODE_SETTINGS must be listed too, so a new one cannot
+// ship without the check.
 func TestReleasedNodeSettingsKeepTheirKind(t *testing.T) {
 	head := map[string]string{}
 	for _, e := range nodeSettingRe.FindAllSubmatch(scripts.InstallSh, -1) {
 		head[strings.ReplaceAll(strings.TrimPrefix(string(e[1]), "--"), "-", "_")] = string(e[2])
 	}
 	listed := 0
+	seen := map[string]bool{}
 	for i, line := range strings.Split(readFile(t, releasedNodeSettings), "\n") {
 		f := strings.Fields(line)
 		if len(f) == 0 || strings.HasPrefix(f[0], "#") {
 			continue
 		}
-		if len(f) < 3 || (len(f) > 3 && (f[3] != "handled:" || len(f) == 4)) {
-			t.Fatalf("%s line %d: want <key> <kind> <release> [handled: <how>], got %q", releasedNodeSettings, i+1, line)
+		if len(f) < 3 || !releaseRe.MatchString(f[2]) || (len(f) > 3 && (f[3] != "handled:" || len(f) == 4)) {
+			t.Fatalf("%s line %d: want <key> <kind> <release or next> [handled: <how>], got %q", releasedNodeSettings, i+1, line)
 		}
 		listed++
 		key, kind, since := f[0], f[1], f[2]
+		seen[key] = true
 		if len(f) > 3 {
 			continue // its line says how old values are taken
 		}
@@ -205,6 +224,11 @@ func TestReleasedNodeSettingsKeepTheirKind(t *testing.T) {
 			t.Errorf("%s, saved since %s, is gone from install.sh's NODE_SETTINGS: a node that saved it would lose it on upgrade. Keep it, or see %s", key, since, releasedNodeSettings)
 		case got != kind:
 			t.Errorf("%s was saved as %s since %s, but install.sh's NODE_SETTINGS now says %s: old values could fail that node's upgrade. Keep the kind, or see %s", key, kind, since, got, releasedNodeSettings)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(head)) {
+		if !seen[key] {
+			t.Errorf("%s is in install.sh's NODE_SETTINGS but not in %s: add the line %q", key, releasedNodeSettings, key+" "+head[key]+" next")
 		}
 	}
 	// v0.7.9's install.sh alone saves 35: fewer means the file was cut.
