@@ -451,6 +451,12 @@ func TestUpgradeClusterStatusStopRollbackTable(t *testing.T) {
 		t.Fatalf("rollback = %d %s", code, h.stderr.String())
 	}
 	checkGoldenIn(t, "upgrade", "rollback-cluster-wait.golden", h.transcript(code))
+	// A rollback's status names the version its nodes go back to, and the one
+	// they come from: the record keeps the upgrade's target.
+	if code := h.run("upgrade", "status"); code != exitOK {
+		t.Fatal(h.stderr.String())
+	}
+	checkGoldenIn(t, "upgrade", "status-cluster-rollback.golden", h.transcript(exitOK))
 	if code := h.run("upgrade", "rollback", "-o", "yaml"); code != exitOK || !strings.Contains(h.stdout.String(), "state: rolled-back") {
 		t.Fatalf("rollback again = %d %q", code, h.stdout.String())
 	}
@@ -491,6 +497,10 @@ func TestRolloutEnd(t *testing.T) {
 		{upgradewire.Rollout{State: upgradewire.StateStopped}, false, true, false, "was stopped"},
 		{upgradewire.Rollout{State: upgradewire.StateRolledBack}, false, true, false, "rolled back"},
 		{upgradewire.Rollout{State: upgradewire.StateRolledBack}, true, true, true, "rolled back"},
+		// The FSM keeps the record's target on a rollback and turns only its
+		// direction: the nodes went back to the version it started from.
+		{upgradewire.Rollout{ID: "r-1", State: upgradewire.StateRolledBack, Direction: upgradewire.DirectionRollback, TargetVersion: "v2", PreviousVersion: "v1"},
+			true, true, true, "rollout r-1 rolled back: every node runs v1 again"},
 		{upgradewire.Rollout{State: upgradewire.StateFailed, Direction: upgradewire.DirectionRollback}, true, true, false, "failed"},
 		{upgradewire.Rollout{State: upgradewire.StateFinalizing}, false, false, false, ""},
 		{upgradewire.Rollout{State: upgradewire.StateFinalizing, Nodes: []upgradewire.RolloutNode{{NodeID: "w1", State: upgradewire.NodeFailed, Error: "migration 7"}}},
