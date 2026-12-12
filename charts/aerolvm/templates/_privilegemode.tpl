@@ -3,13 +3,13 @@ Privilege mode (plans/security-gaps-m1-m4.md M1, eng review D5 and D22): the
 chart value privilegeMode, rendered into the worker as SB_PRIVILEGE_MODE.
 
   single  the agent container (sandboxd) is privileged and does its root
-          work itself. The default, and every worker made before the value.
+          work itself. Every worker made before the value.
   split   the agent runs with no rights; the root helper, aerolvm-rootd,
           does the root work in the runtime container (_workerpod.tpl).
-  auto    a new install gets split, unless a value below needs single; an
-          upgrade keeps the mode its worker template has now (D22). Making
-          auto the default later is the one line in values.yaml that says
-          privilegeMode: single today.
+  auto    the default from 0.7.9 (T4): a new install gets split, unless a
+          value below needs single; an upgrade keeps the mode its worker
+          template has now (D22), so an install made before 0.7.9, whose
+          default was single, stays single.
 
 A pod takes its mode when it is made. A chart upgrade changes the template;
 running workers keep the mode they started with until the operator
@@ -20,7 +20,9 @@ single, as before (D5).
 
 {{- /* aerolvm.privilegeMode is the mode the worker template renders:
 "single" or "split". It refuses a value it does not know, and split with
-any value split cannot run yet (aerolvm.splitGaps). */ -}}
+any value split cannot run yet (aerolvm.splitGaps). No value at all is
+single, not auto: helm upgrade --reuse-values renders with the old chart's
+values, and a chart from before this value had none. */ -}}
 {{- define "aerolvm.privilegeMode" -}}
 {{- $mode := .Values.privilegeMode | default "single" | toString | trim -}}
 {{- if not (has $mode (list "single" "split" "auto")) -}}
@@ -142,8 +144,10 @@ helper's container too. */}}
 auto install runs, and what to do after an upgrade that changed it. The
 worker template still in the cluster while helm upgrade renders the notes
 is the previous release's (aerolvm.previousPrivilegeMode). A single install
-that stays single gets no line. */ -}}
+that stays single gets no line, and pod mode none: it has no root work to
+split and ignores the value. */ -}}
 {{- define "aerolvm.privilegeModeNotes" -}}
+{{- if ne (include "aerolvm.installMode" .) "pod" -}}
 {{- $mode := include "aerolvm.privilegeMode" . -}}
 {{- $previous := "" -}}
 {{- if .Release.IsUpgrade }}{{ $previous = include "aerolvm.previousPrivilegeMode" . }}{{ end -}}
@@ -170,6 +174,7 @@ modes run side by side meanwhile.
 {{- else }}
 Delete pod {{ include "aerolvm.name" . }}-0 when no sandbox is running: it is made again
 in {{ $mode }} mode, and deleting it ends every sandbox on it.
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end -}}

@@ -3,6 +3,9 @@
 # public domain for the edge, a Prometheus). Placeholders in @@...@@ are
 # filled by cell.sh.
 mode: cluster
+# Named: the chart's default, auto, makes a new install split (T4), and a
+# cell built from a commit carries a root helper no release signed.
+privilegeMode: single
 image:
   registry: "@@REGISTRY@@"
   tag: "@@TAG@@"

@@ -22,14 +22,18 @@ mode: single
 #           the runtime container runs it only when a release key signed it.
 #           External storage is on by default. Firecracker does not run in
 #           split yet: the chart refuses it by name.
-#   auto    split for a new install, unless a value needs single; an upgrade
-#           keeps the mode the workers have now. helm template cannot see
-#           the cluster and renders auto as a new install, so set the mode
-#           itself when a GitOps tool renders the chart.
+#   auto    the default from 0.7.9 (D22): split for a new install, unless a
+#           value needs single (Firecracker, for one); NOTES.txt then says
+#           which. An upgrade keeps the mode the workers have now, so an
+#           install made before 0.7.9 stays single. helm template cannot see
+#           the cluster and renders auto as a new install: when a GitOps tool
+#           (Argo CD) or the EKS add-on renders the chart, set the mode itself,
+#           single for an install made before 0.7.9. Images you build yourself
+#           carry an unsigned helper, which split refuses: set single.
 # A pod gets its mode when it is made. A change reaches each worker when the
 # worker is replaced (cluster mode: decommission it; single mode: delete the
 # pod), which ends its sandboxes. Workers in the two modes work side by side.
-privilegeMode: single
+privilegeMode: auto
 
 # Which install (plans/security-gaps-m1-m4.md §6, M4):
 #   default  the worker pod holds containerd and every sandbox, as above.

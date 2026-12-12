@@ -1685,7 +1685,13 @@ func TestKubernetesChartEnterpriseMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for want, n := range map[string]int{`SB_ENTERPRISE_MODE, value: "true"`: 3, "SB_PAT_SCOPE, value: host": 3,
+	// A new install renders privilege mode split (auto, T4), so the worker's
+	// runtime container, where the root helper runs, reads enterprise mode
+	// too: the fourth.
+	if !strings.Contains(bank, "SB_PRIVILEGE_MODE, value: split") {
+		t.Errorf("the bank preset's new install does not render privilege mode split")
+	}
+	for want, n := range map[string]int{`SB_ENTERPRISE_MODE, value: "true"`: 4, "SB_PAT_SCOPE, value: host": 3,
 		`SB_AUDIT_WITNESS_S3_BUCKET, value: "<audit-witness-bucket>"`: 3, "SB_AUDIT_EXPORT_BACKEND, value: s3": 3,
 		"serviceAccountName: t-node": 3, "eks.amazonaws.com/role-arn:": 2, "reverse_proxy unix//run/sandboxd-public/api/api.sock": 2} {
 		if got := strings.Count(bank, want); got != n {

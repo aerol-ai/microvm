@@ -64,6 +64,10 @@ func chartValueSets() []chartValueSet {
 		{"split", []string{"--set", "privilegeMode=split"}},
 		{"split edge, hosts, moves", append(append([]string{"--set", "privilegeMode=split", "--set", "worker.gvisor.checkpointMoves=true"}, edge...), hosts...)},
 		{"auto", []string{"--set", "privilegeMode=auto"}},
+		// Single named: what the default rendered before T4 made auto the
+		// default, byte for byte (TestChartPrivilegeModeDefault).
+		{"privilege single", []string{"--set", "privilegeMode=single"}},
+		{"cluster privilege single", cluster("--set", "privilegeMode=single")},
 		{"single identity and cloud identity", []string{"--set", "identity.enabled=true", "--set", "identity.tokenMaxTTL=2160h",
 			"--set", "identity.file.content=issuers: []", "--set", "cloudIdentity.issuerURL=https://api.example.com"}},
 		{"single audit to S3 with IRSA", []string{"--set", "audit.witness.bucket=w", "--set", "audit.witness.region=eu-west-1",

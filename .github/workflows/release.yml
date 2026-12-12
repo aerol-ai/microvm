@@ -633,7 +633,7 @@ jobs:
   # v0.7.3 shipped Chart.yaml on v0.7.1). Signed and attested like the images.
   chart:
     name: Helm chart
-    needs: images
+    needs: [images, sign-rootd]
     runs-on: ubuntu-latest
     permissions:
       attestations: write
@@ -654,6 +654,18 @@ jobs:
           echo "896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea  helm.tgz" | sha256sum -c -
           tar -xzf helm.tgz linux-amd64/helm
           sudo install -m 0755 linux-amd64/helm /usr/local/bin/helm
+
+      # The chart's default, privilegeMode auto, makes a new install split
+      # (plans/security-gaps-m1-m4.md T4), and a split worker runs only a
+      # root helper a release key signed. A release built without the key
+      # (a fork, or the secret unset) ships its chart with single as the
+      # default instead, so a default install still starts.
+      - name: Keep single the default when the root helper is unsigned
+        if: needs.sign-rootd.outputs.signed != 'true'
+        run: |
+          sed -i 's/^privilegeMode: auto$/privilegeMode: single/' charts/aerolvm/values.yaml
+          grep -qx 'privilegeMode: single' charts/aerolvm/values.yaml
+          echo "::warning::this release's aerolvm-rootd is unsigned, so its chart's default privilegeMode is single, not auto"
 
       - name: Package and push
         env:
@@ -755,6 +767,9 @@ jobs:
     environment: release
     permissions:
       contents: read
+    # "true" when this release's helper is signed, for the chart job.
+    outputs:
+      signed: ${{ steps.signed.outputs.signed }}
     env:
       VERSION: ${{ github.event.release.tag_name }}
       # Whether the secret is set, never its value.
@@ -829,6 +844,11 @@ jobs:
           name: dist-rootd-signatures
           path: signed/
           if-no-files-found: error
+
+      # Last, so it says "true" only once the signatures checked out.
+      - name: Say whether the root helper is signed
+        id: signed
+        run: echo "signed=$HAVE_ROOTD_SIGNING_KEY" >> "$GITHUB_OUTPUT"
 
   release:
     name: Publish release
