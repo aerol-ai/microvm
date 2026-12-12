@@ -31,7 +31,7 @@ caddy_shared_cert_storage = {
 }
 
 # Bench the resident compile-once/instantiate-many host with egress isolation
-# (PR #339, v0.7.12): SB_WASM_RESIDENT_HOST_ENABLED must be on for creates to
+# (PR #339, July 2026): SB_WASM_RESIDENT_HOST_ENABLED must be on for creates to
 # route to the shared resident host instead of the per-sandbox cold/warm path.
 # extra_user_data runs after the bootstrap env-write + sandboxd start, so it's
 # append-and-restart (same hook the docker netlink bench uses); the restart lands

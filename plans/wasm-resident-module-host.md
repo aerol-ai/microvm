@@ -4,9 +4,11 @@ Status: **Proposed / design** (2026-07-15). Phase 0 (measurement) is implemented
 Phases 1–4 are unbuilt and gated on the Phase 0 numbers + an eng-review, because
 this changes the WASM isolation model.
 
-The benches below ran on July builds. The release names they had then
-(v0.7.8, v0.7.9, v0.7.12) were used again later: today's v0.7.8 and v0.7.9 are
-December releases. So this file names no version for them.
+The benches below ran on July 2026 builds. The release names they had then
+(v0.7.8, v0.7.9, v0.7.12) came from an older tag series that no longer
+exists: the only July tag today is v0.5.5, and today's v0.7.x series started
+at v0.7.0 on 2026-11-11, so its v0.7.8 and v0.7.9 are December releases.
+This file names no version for them.
 
 Owner rules that apply: this plan changes `CreateSandbox` callees
 (`/touch-create-sandbox`) and the WASM warm-worker pool (`internal/pool/wasm/` —

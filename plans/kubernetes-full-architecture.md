@@ -1543,7 +1543,7 @@ Run `helm upgrade` with the new version. Then:
    this: delete one worker pod, wait until the new one is ready and has its
    sandboxes back, then move to the next.
 
-Why so careful with workers? In an earlier release (v0.7.10), restarting every
+Why so careful with workers? In a July 2026 release, restarting every
 node at the same time split the cluster's member list. One at a time avoids
 that.
 

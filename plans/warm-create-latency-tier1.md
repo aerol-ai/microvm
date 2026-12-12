@@ -1,6 +1,6 @@
 # Warm create latency Tier 1: 43ms → ≤30ms acceptance (semantics-preserving)
 
-Status: **DONE — shipped in v0.6.0; final T4 bench 2026-07-12 (live, fresh
+Status: **DONE — shipped in a July 2026 release; final T4 bench 2026-07-12 (live, fresh
 3× t3.medium, release build, netlink verified, all-WAL): sparse warm p50
 28ms — ≤30ms gate PASS; burst 32ms (2ms over, 2/10 in-burst warm-pool
 misses).** With Tier 2 (inline recovery, PR #307) merged, `cluster_promote`

@@ -178,7 +178,7 @@ green.
   `setup/prometheus/` rules + new ones in §9), Grafana dashboards as
   ConfigMaps.
 - **Upgrades:** DaemonSet `updateStrategy: OnDelete`; node-by-node runbook
-  (a rolling restart of every SWIM member split the cluster in the v0.7.10
+  (a rolling restart of every SWIM member split the cluster in a July 2026
   WASM deploy). The chart pins the agent-sandbox CRD version; `helm rollback`
   does **not** revert CRDs, so CRD bumps go through the conformance job.
 - Namespace carries `pod-security.kubernetes.io/enforce: privileged`.

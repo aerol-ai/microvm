@@ -1046,7 +1046,7 @@ corrections, all verified against source.
 Confirmed unchanged: D8/D15's flag conventions match the house pattern
 (`getEnvBool("SB_X_ENABLED", false)`, rationale in `setup/config-defaults.md`,
 which already has a "rule for flipping a default on" section). `config.go:562`
-shows `SB_WASM_RESIDENT_HOST_ENABLED` was flipped default-on in v0.7.12 with a
+shows `SB_WASM_RESIDENT_HOST_ENABLED` was flipped default-on in a July 2026 release with a
 documented escape hatch — precedent for D15's defect-fixes-default-on posture.
 
 ## Follow-up — audit read index (2026-09-11)

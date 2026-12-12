@@ -71,7 +71,7 @@ with Deno Sandbox (microVMs).
 - **2026-07-18 — Live integration + UC-94 bench.** `single-node-isolate`
   scenario (`make integration-single-isolate`): UC-103 (runs), UC-104
   (per-sandbox egress allowlist in one tenant group), UC-105 (js-bundle
-  catalogue CRUD) green on released v0.7.16 + workerd. UC-94 via
+  catalogue CRUD) green on a July 2026 release + workerd. UC-94 via
   `make integration-benchmark-isolate`: warm isolate server p50=4ms (artifact
   `reports/single-node-isolate-bench.{json,md}`). Jail left off until
   chroot-populate lands.
