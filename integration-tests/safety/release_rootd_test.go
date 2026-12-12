@@ -66,6 +66,14 @@ func TestReleaseWorkflowSignsTheRootHelper(t *testing.T) {
 	if !strings.Contains(checkJob, "-check-version") || strings.Contains(checkJob, "environment:") || strings.Contains(checkJob, "secrets.") {
 		t.Errorf("check-rootd must run -check-version with no environment and no secret:\n%s", checkJob)
 	}
+	// A downloaded artifact loses its execute bit (v0.7.8's first runs:
+	// "fork/exec dist/aerolvm-rootd_linux_amd64: permission denied"), so the
+	// job must make the helper it runs executable first.
+	chmodAt := strings.Index(checkJob, "chmod 0755 dist/aerolvm-rootd_linux_amd64")
+	runAt := strings.Index(checkJob, "-check-version")
+	if chmodAt < 0 || runAt < 0 || chmodAt > runAt {
+		t.Errorf("check-rootd must chmod 0755 dist/aerolvm-rootd_linux_amd64 (%d) before it runs -check-version (%d)", chmodAt, runAt)
+	}
 	for _, bad := range []string{"-check-version", "--version", "cache: true"} {
 		if strings.Contains(signJob, bad) {
 			t.Errorf("sign-rootd has %q: it must run no helper and restore no cache", bad)

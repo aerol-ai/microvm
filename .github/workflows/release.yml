@@ -747,6 +747,8 @@ jobs:
       # release and API level. The arm64 one is named by -version.
       - name: Check the helper's version
         run: |
+          # A downloaded artifact has lost its execute bit.
+          chmod 0755 dist/aerolvm-rootd_linux_amd64
           go build -trimpath -o "$RUNNER_TEMP/aerolvm-rootd-sign" ./cmd/aerolvm-rootd-sign
           "$RUNNER_TEMP/aerolvm-rootd-sign" -check-version "$VERSION" dist/aerolvm-rootd_linux_amd64 dist/aerolvm-rootd_linux_arm64
 
