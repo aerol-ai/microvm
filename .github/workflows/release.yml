@@ -747,6 +747,8 @@ jobs:
       # release and API level. The arm64 one is named by -version.
       - name: Check the helper's version
         run: |
+          # A downloaded artifact has lost its execute bit.
+          chmod 0755 dist/aerolvm-rootd_linux_amd64
           go build -trimpath -o "$RUNNER_TEMP/aerolvm-rootd-sign" ./cmd/aerolvm-rootd-sign
           "$RUNNER_TEMP/aerolvm-rootd-sign" -check-version "$VERSION" dist/aerolvm-rootd_linux_amd64 dist/aerolvm-rootd_linux_arm64
 
@@ -1007,6 +1009,9 @@ jobs:
         with:
           tag_name: ${{ env.VERSION }}
           generate_release_notes: true
+          # Keep the notes the maintainer wrote and add the list after them:
+          # without it, v3.0.5 replaces the release body.
+          append_body: true
           files: dist/*
           # Latest moves only in the next step, once every file is attached.
           make_latest: "false"
