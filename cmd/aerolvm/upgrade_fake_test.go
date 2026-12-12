@@ -456,9 +456,13 @@ func (f *fakeUpgrade) step() {
 	case upgradewire.StateFinalizing:
 		ro.State, ro.ActiveVersion = upgradewire.StateFinalized, ro.TargetVersion
 	case upgradewire.StateRollingBack:
+		// As the leader's walk (rollout_driver.go, stepTier), workers first:
+		// each node left goes back to the old version and is done, at once
+		// if it already runs it. A skipped node stays skipped.
 		for i := len(ro.Nodes) - 1; i >= 0; i-- {
 			n := &ro.Nodes[i]
-			if n.Version != ro.PreviousVersion && n.State != upgradewire.NodeSkipped {
+			switch n.State {
+			case upgradewire.NodePending, upgradewire.NodeStaged, upgradewire.NodeUpgrading:
 				n.Version, n.State = ro.PreviousVersion, upgradewire.NodeDone
 				return
 			}
@@ -593,11 +597,21 @@ func (f *fakeUpgrade) serveRollout(w http.ResponseWriter, r *http.Request, path 
 	case upgradewire.ClusterUpgradeRollbackPath:
 		switch {
 		case state == upgradewire.StateDone || state == upgradewire.StateFailed || state == upgradewire.StateStopped || state == upgradewire.StatePaused:
-			// As the cluster's FSM (fsm_rollout.go, evRollback): only the
-			// direction turns; the record keeps its target and the version
-			// it started from, which is the one a rollback goes back to.
+			// As the cluster's FSM (fsm_rollout.go, evRollback): the
+			// direction turns and the error clears; the record keeps its
+			// target and the version it started from, which is the one a
+			// rollback goes back to. Every node but a skipped or upgrading
+			// one goes back to pending with no error or manual command
+			// (resetNode).
 			ro.Direction = upgradewire.DirectionRollback
 			ro.State = upgradewire.StateRollingBack
+			ro.Error = ""
+			for i := range ro.Nodes {
+				n := &ro.Nodes[i]
+				if n.State != upgradewire.NodeSkipped && n.State != upgradewire.NodeUpgrading {
+					n.State, n.Error, n.ManualCommand = upgradewire.NodePending, "", ""
+				}
+			}
 		case state == upgradewire.StateRollingBack || state == upgradewire.StateRolledBack:
 		default:
 			f.conflict(w, "rollout "+ro.ID+" is "+state+"; after finalize there is no rollback", "")
