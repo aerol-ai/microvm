@@ -7,6 +7,11 @@ output "seed_node" {
   value       = local.seed_name
 }
 
+output "privilege_mode" {
+  description = "The privilege mode every node runs: split or single (privilege_mode in config/cluster.yml; with auto, the mode the cluster was made in, Terraform/privilege_mode.tf)."
+  value       = local.privilege_mode
+}
+
 output "nodes" {
   description = "Per-node summary: role, public IP, private IP, instance type."
   value = {

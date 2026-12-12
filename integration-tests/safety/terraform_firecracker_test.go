@@ -397,7 +397,11 @@ func TestTerraformFirecrackerPlanChecks(t *testing.T) {
 	if _, err := exec.LookPath("terraform"); err != nil {
 		t.Skip("terraform not on PATH")
 	}
-	block := hclBlock(readRepoFile(t, "Terraform", "locals.tf"), `resource "terraform_data" "validate_cluster_ops" {`)
+	// The checks that read the resolved privilege mode sit on
+	// validate_privilege_mode (T4); the domain check on validate_cluster_ops.
+	locals := readRepoFile(t, "Terraform", "locals.tf")
+	block := hclBlock(locals, `resource "terraform_data" "validate_cluster_ops" {`) +
+		hclBlock(locals, `resource "terraform_data" "validate_privilege_mode" {`)
 	var pres []string
 	for rest := block; ; {
 		i := strings.Index(rest, "precondition {")
@@ -412,7 +416,7 @@ func TestTerraformFirecrackerPlanChecks(t *testing.T) {
 	}
 	for _, needle := range []string{"local.has_domain", "var.firecracker.jailer_url", "var.firecracker.kernel_config_url", "local.install_sh_jailer_bin"} {
 		if !slices.ContainsFunc(pres, func(p string) bool { return strings.Contains(p, needle) }) {
-			t.Fatalf("validate_cluster_ops has no Firecracker precondition on %s", needle)
+			t.Fatalf("validate_cluster_ops and validate_privilege_mode have no Firecracker precondition on %s", needle)
 		}
 	}
 	install, privilege := readRepoFile(t, "scripts", "install.sh"), readRepoFile(t, "Terraform", "privilege_mode.tf")
@@ -452,7 +456,9 @@ variable "extra_sandboxd_env" {
   default = {}
 }
 locals {
-  containerd_cfg   = { privilege_mode = var.mode, native_netns_pool_enabled = "true" }
+  privilege_mode_asked  = var.mode
+  privilege_mode_record = null
+  containerd_cfg   = { native_netns_pool_enabled = "true" }
   container_engine = "containerd"
   wasm_cfg         = { enabled = "false", modules_dir = %q, cache_dir = %q }
   nodes_resolved = {

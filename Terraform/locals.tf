@@ -322,13 +322,20 @@ locals {
     # and renders nothing for false, so turning it on is what changes a
     # node's user data (and replaces it), never this default.
     buildkit_rootless = try(local.cluster_ops.containerd.buildkit_rootless, false) ? "true" : "false"
-    # Privilege mode (cluster.yml privilege_mode, M1 PR 10). Kept with the
-    # containerd settings because split runs only the containerd engine, so
-    # the bootstrap reads it from the map it already gets. Like
-    # buildkit_rootless, "single" renders nothing new. What split changes
-    # and refuses is in privilege_mode.tf.
-    privilege_mode = try(local.cluster_ops.privilege_mode, "single")
+    # The privilege mode is not in this map: auto reads it back from
+    # validate_cluster_ops, whose checks read this map (privilege_mode.tf).
+    # nodes.tf adds it for the bootstrap, which reads it from here.
   }
+
+  # Privilege mode (cluster.yml privilege_mode, M1 PR 10, T4): single,
+  # split, or auto, the shipped cluster.yml's value from 0.7.9, which a
+  # cluster.yml without the key gets too. privilege_mode.tf resolves auto
+  # from the mode validate_cluster_ops recorded when the cluster was made.
+  privilege_mode_asked  = try(local.cluster_ops.privilege_mode, "auto")
+  privilege_mode_record = terraform_data.validate_cluster_ops.input
+  # What the bootstrap reads: the containerd settings and the mode. Single
+  # renders nothing new, so a cluster that stays single keeps its user data.
+  bootstrap_containerd_cfg = merge(local.containerd_cfg, { privilege_mode = local.privilege_mode })
 
   # containerd warm container pool (park + adopt), from cluster.yml's
   # containerd.pool block. Mirrors docker_pool_cfg, including the try()
@@ -360,18 +367,25 @@ locals {
 # preconditions off a free terraform_data resource (no apply-time side
 # effects). All four mirror what var.aocr's validation blocks did before
 # config/cluster.yml became the source of those fields.
+#
+# It also keeps the privilege mode a cluster was made in (T4): its input is
+# set when it is made, on the cluster's first apply, and never changed
+# after (ignore_changes), so privilege_mode auto keeps that mode for good
+# (privilege_mode.tf). It is the record because it is old: every cluster's
+# state has had it since 2026-05-25 (Terraform/root/moved.tf moves it into
+# the module), with no input, and no input means single. A new resource
+# would be made with split on a cluster that already runs single. Its own
+# checks therefore must not read the resolved mode (Terraform calls that a
+# cycle); those are on validate_privilege_mode below.
 resource "terraform_data" "validate_cluster_ops" {
-  lifecycle {
-    precondition {
-      condition     = contains(["single", "split"], local.containerd_cfg.privilege_mode)
-      error_message = "privilege_mode in config/cluster.yml must be single or split."
-    }
+  input = local.privilege_mode_birth
 
-    # Split runs every runtime (privilege_mode.tf); split_problems is what
-    # it still cannot run with, one line each.
+  lifecycle {
+    ignore_changes = [input]
+
     precondition {
-      condition     = length(local.split_problems) == 0
-      error_message = "privilege_mode: split in config/cluster.yml cannot run with these settings:\n- ${join("\n- ", local.split_problems)}"
+      condition     = contains(["auto", "single", "split"], local.privilege_mode_asked)
+      error_message = "privilege_mode in config/cluster.yml must be auto, single or split."
     }
 
     # With no domain the bootstrap runs install.sh --local, and install.sh
@@ -381,39 +395,6 @@ resource "terraform_data" "validate_cluster_ops" {
     precondition {
       condition     = !local.any_firecracker || local.has_domain
       error_message = "Firecracker nodes need a domain (ingress.domain_name in config/cluster.yml): with no domain the bootstrap runs install.sh --local, which does not set up Firecracker. Set a domain, or turn Firecracker off (nodes[*].with_firecracker, default_with_firecracker)."
-    }
-
-    # firecracker.binary_url and jailer_url each name one program, not a
-    # release tarball. Where install.sh puts its pinned pair in
-    # (local.firecracker_from_install_sh), one URL alone would replace one
-    # of the pair and leave a firecracker and a jailer from two releases.
-    # Split always runs the jailer, so there the mixed pair runs.
-    precondition {
-      condition     = !local.firecracker_from_install_sh || (var.firecracker.binary_url == "") == (var.firecracker.jailer_url == "")
-      error_message = "firecracker.binary_url and jailer_url must be set together here, each with its SHA-256, or both left empty. install.sh installs its pinned firecracker and jailer as a pair on this cluster's Firecracker nodes (always with privilege_mode: split, and in single with auto_install_artifacts true and binary_url or kernel_url empty), and one URL alone replaces only one of them: the node would run a firecracker and a jailer from different releases. In single mode, to keep your AMI's jailer with your own firecracker, set kernel_url too (install.sh then installs none of them), or set auto_install_artifacts = false."
-    }
-
-    # The same pair, by path. In split with auto_install_artifacts false the
-    # bootstrap has no hand-off, so install.sh gets no path flags and puts
-    # its pair at its own paths. With no binary_url, nothing replaces that
-    # pair, and sandboxd runs binary_path and jailer_path: when only one of
-    # them is install.sh's path, the node runs install.sh's program with a
-    # pre-baked AMI's other one.
-    precondition {
-      condition = (
-        !(local.split_mode && local.any_firecracker && !var.firecracker.auto_install_artifacts && var.firecracker.binary_url == "")
-        || ((var.firecracker.binary_path == local.install_sh_firecracker_bin) == (var.firecracker.jailer_path == local.install_sh_jailer_bin))
-      )
-      error_message = "firecracker.binary_path and jailer_path must both be install.sh's paths (${local.install_sh_firecracker_bin} and ${local.install_sh_jailer_bin}) or both other paths here. With privilege_mode: split, auto_install_artifacts false and no binary_url, install.sh puts its pinned firecracker and jailer at its own paths and nothing replaces them, so with only one of the two there the node would run a firecracker and a jailer from different releases. Keep both paths at install.sh's to run its pair, move both to run your AMI's pair, or set binary_url and jailer_url to run your own."
-    }
-
-    # A pinned kernel comes with its pinned config (install.sh, and Ansible
-    # since plans/firecracker-v1.18-kvm.md D11). A config URL with no kernel
-    # URL would put another kernel's config beside it, and sandboxd reads
-    # that config to prove the kernel's vmgenid support.
-    precondition {
-      condition     = !local.firecracker_from_install_sh || var.firecracker.kernel_config_url == "" || var.firecracker.kernel_url != ""
-      error_message = "firecracker.kernel_config_url needs kernel_url here: install.sh installs its pinned guest kernel with its own config (always with privilege_mode: split, and in single with auto_install_artifacts true), and your config would then describe another kernel. Set kernel_url too (with kernel_sha256), or remove kernel_config_url."
     }
 
     precondition {
@@ -555,6 +536,56 @@ resource "terraform_data" "validate_cluster_ops" {
     precondition {
       condition     = contains(["docker", "containerd"], local.container_engine)
       error_message = "container_engine in config/cluster.yml must be \"docker\" or \"containerd\" (plans/containerd-engine.md)."
+    }
+  }
+}
+
+# The checks that read the resolved privilege mode (privilege_mode.tf). They
+# cannot sit on validate_cluster_ops, which keeps the record the mode is
+# read from. A failed one fails the plan just the same, before any node is
+# touched.
+resource "terraform_data" "validate_privilege_mode" {
+  lifecycle {
+    # Split runs every runtime (privilege_mode.tf); split_problems is what
+    # it still cannot run with, one line each. With privilege_mode auto,
+    # only a cluster that already runs split gets here: a new one with
+    # these settings is made single (privilege_mode_birth).
+    precondition {
+      condition     = length(local.split_problems) == 0
+      error_message = "This cluster runs privilege mode split (privilege_mode: ${local.privilege_mode_asked} in config/cluster.yml), and split cannot run with these settings:\n- ${join("\n- ", local.split_problems)}"
+    }
+
+    # firecracker.binary_url and jailer_url each name one program, not a
+    # release tarball. Where install.sh puts its pinned pair in
+    # (local.firecracker_from_install_sh), one URL alone would replace one
+    # of the pair and leave a firecracker and a jailer from two releases.
+    # Split always runs the jailer, so there the mixed pair runs.
+    precondition {
+      condition     = !local.firecracker_from_install_sh || (var.firecracker.binary_url == "") == (var.firecracker.jailer_url == "")
+      error_message = "firecracker.binary_url and jailer_url must be set together here, each with its SHA-256, or both left empty. install.sh installs its pinned firecracker and jailer as a pair on this cluster's Firecracker nodes (always with privilege_mode: split, and in single with auto_install_artifacts true and binary_url or kernel_url empty), and one URL alone replaces only one of them: the node would run a firecracker and a jailer from different releases. In single mode, to keep your AMI's jailer with your own firecracker, set kernel_url too (install.sh then installs none of them), or set auto_install_artifacts = false."
+    }
+
+    # The same pair, by path. In split with auto_install_artifacts false the
+    # bootstrap has no hand-off, so install.sh gets no path flags and puts
+    # its pair at its own paths. With no binary_url, nothing replaces that
+    # pair, and sandboxd runs binary_path and jailer_path: when only one of
+    # them is install.sh's path, the node runs install.sh's program with a
+    # pre-baked AMI's other one.
+    precondition {
+      condition = (
+        !(local.split_mode && local.any_firecracker && !var.firecracker.auto_install_artifacts && var.firecracker.binary_url == "")
+        || ((var.firecracker.binary_path == local.install_sh_firecracker_bin) == (var.firecracker.jailer_path == local.install_sh_jailer_bin))
+      )
+      error_message = "firecracker.binary_path and jailer_path must both be install.sh's paths (${local.install_sh_firecracker_bin} and ${local.install_sh_jailer_bin}) or both other paths here. With privilege_mode: split, auto_install_artifacts false and no binary_url, install.sh puts its pinned firecracker and jailer at its own paths and nothing replaces them, so with only one of the two there the node would run a firecracker and a jailer from different releases. Keep both paths at install.sh's to run its pair, move both to run your AMI's pair, or set binary_url and jailer_url to run your own."
+    }
+
+    # A pinned kernel comes with its pinned config (install.sh, and Ansible
+    # since plans/firecracker-v1.18-kvm.md D11). A config URL with no kernel
+    # URL would put another kernel's config beside it, and sandboxd reads
+    # that config to prove the kernel's vmgenid support.
+    precondition {
+      condition     = !local.firecracker_from_install_sh || var.firecracker.kernel_config_url == "" || var.firecracker.kernel_url != ""
+      error_message = "firecracker.kernel_config_url needs kernel_url here: install.sh installs its pinned guest kernel with its own config (always with privilege_mode: split, and in single with auto_install_artifacts true), and your config would then describe another kernel. Set kernel_url too (with kernel_sha256), or remove kernel_config_url."
     }
   }
 }

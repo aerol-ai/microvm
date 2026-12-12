@@ -14,6 +14,10 @@ output "seed_node" {
   value = module.aerolvm.seed_node
 }
 
+output "privilege_mode" {
+  value = module.aerolvm.privilege_mode
+}
+
 output "nodes" {
   value = module.aerolvm.nodes
 }

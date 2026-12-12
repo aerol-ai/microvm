@@ -481,12 +481,12 @@ variable "firecracker" {
     or kernel_url empty, the node's install.sh installs the firecracker,
     jailer, guest kernel and kernel config it pins for the node's CPU type,
     each checked against a pinned SHA-256, at the *_path values; a URL that
-    is set then puts that one file in its place. With privilege_mode: split
+    is set then puts that one file in its place. In privilege mode split
     install.sh always installs them on a Firecracker node. binary_url and
     jailer_url each name one program, so wherever install.sh installs its
     pair they must be set together, and kernel_config_url needs kernel_url:
     one alone would pair a file with install.sh's other one, from another
-    release. The plan fails otherwise (validate_cluster_ops in locals.tf).
+    release. The plan fails otherwise (validate_privilege_mode in locals.tf).
     Firecracker nodes need a domain: install.sh --local (no domain) does not
     set up Firecracker, so the plan fails without one. Terraform carries no
     Firecracker version of its own, so a new install.sh pin replaces no node
@@ -500,7 +500,7 @@ variable "firecracker" {
     sandboxd restarts or health will degrade because vmgenid support cannot be
     proven.
 
-    With privilege_mode: split in config/cluster.yml, the default kernel_path
+    In privilege mode split (config/cluster.yml privilege_mode), the default kernel_path
     becomes /usr/local/lib/aerolvm-firecracker/vmlinux (a folder only root
     writes), the default mkfs_bin becomes /usr/sbin/mkfs.ext4 (/sbin is a
     link on Ubuntu, Debian and Amazon Linux 2023, and the root helper follows

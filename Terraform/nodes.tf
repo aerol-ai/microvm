@@ -222,7 +222,7 @@ resource "aws_instance" "seed" {
     docker_pool_cfg        = local.docker_pool_cfg
     docker_netns_pool_cfg  = local.docker_netns_pool_cfg
     container_engine       = local.container_engine
-    containerd_cfg         = local.containerd_cfg
+    containerd_cfg         = local.bootstrap_containerd_cfg
     containerd_pool_cfg    = local.containerd_pool_cfg
     platform_volumes_cfg   = local.platform_volumes_cfg
     # One-line join (join.tf): the seed registers a token per role.
@@ -486,7 +486,7 @@ resource "aws_instance" "joiner" {
     docker_pool_cfg        = local.docker_pool_cfg
     docker_netns_pool_cfg  = local.docker_netns_pool_cfg
     container_engine       = local.container_engine
-    containerd_cfg         = local.containerd_cfg
+    containerd_cfg         = local.bootstrap_containerd_cfg
     containerd_pool_cfg    = local.containerd_pool_cfg
     platform_volumes_cfg   = local.platform_volumes_cfg
     # One-line join (join.tf): a joiner holds only its own role's token.

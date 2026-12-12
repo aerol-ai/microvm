@@ -157,6 +157,9 @@ func TestSplitRunsEveryRuntimeAndRefusesOnlyWhatItCannotRun(t *testing.T) {
 	var outputs map[string]struct {
 		Value struct {
 			Problems   []string          `json:"problems"`
+			Gaps       []string          `json:"gaps"`
+			Mode       string            `json:"mode"`
+			Birth      string            `json:"birth"`
 			KernelPath string            `json:"kernel_path"`
 			JailerUID  json.RawMessage   `json:"jailer_uid"`
 			JailerGID  json.RawMessage   `json:"jailer_gid"`
@@ -172,6 +175,18 @@ func TestSplitRunsEveryRuntimeAndRefusesOnlyWhatItCannotRun(t *testing.T) {
 	for _, name := range names {
 		c, got := splitCases[name], outputs[name].Value
 		t.Run(name, func(t *testing.T) {
+			// A named mode runs and is kept as named. split_gaps, what
+			// auto asks of a new cluster, are split's problems in either
+			// mode: a single case with none could have been split.
+			if got.Mode != c.mode || got.Birth != c.mode {
+				t.Errorf("privilege_mode %q runs %q and is kept as %q", c.mode, got.Mode, got.Birth)
+			}
+			if c.mode == "split" && !slices.Equal(got.Gaps, got.Problems) {
+				t.Errorf("split_gaps %q, split_problems %q: in split they are one list", got.Gaps, got.Problems)
+			}
+			if c.mode == "single" && len(got.Problems) != 0 {
+				t.Errorf("single has split_problems %q", got.Problems)
+			}
 			if len(got.Problems) != len(c.want) {
 				t.Fatalf("split_problems = %q, want lines starting %q", got.Problems, c.want)
 			}
@@ -234,18 +249,28 @@ func splitRootFilesMatchTheHelper(t *testing.T, files, agentDirs, problems []str
 }
 
 // The plan itself fails on a refused setting and names every problem, and
-// passes split with every runtime. This is validate_cluster_ops's own
+// passes split with every runtime. This is validate_privilege_mode's own
 // precondition, cut from locals.tf.
 func TestSplitPlanFailsWithEveryProblemNamed(t *testing.T) {
-	block := hclBlock(readRepoFile(t, "Terraform", "locals.tf"), `resource "terraform_data" "validate_cluster_ops" {`)
+	locals := readRepoFile(t, "Terraform", "locals.tf")
+	block := hclBlock(locals, `resource "terraform_data" "validate_cluster_ops" {`)
 	if block == "" {
 		t.Fatal("Terraform/locals.tf has no validate_cluster_ops")
 	}
-	// Split's only refusals are split_problems: the one other precondition
-	// that reads the mode checks its spelling.
-	if n := strings.Count(block, "local.containerd_cfg.privilege_mode"); n != 1 {
-		t.Errorf("validate_cluster_ops reads privilege_mode in %d places, want 1 (its spelling); "+
-			"a refusal of split belongs in split_problems (Terraform/privilege_mode.tf)", n)
+	// validate_cluster_ops keeps the record the mode is read from (T4), so
+	// it reads only what was asked, for its spelling; a check of the
+	// resolved mode there would be a cycle. Split's refusals are
+	// split_problems, on validate_privilege_mode.
+	if n := strings.Count(block, "local.privilege_mode_asked"); n != 1 {
+		t.Errorf("validate_cluster_ops reads privilege_mode_asked in %d places, want 1 (its spelling)", n)
+	}
+	for _, never := range []string{"local.privilege_mode ", "local.privilege_mode)", "local.split_mode", "local.split_problems", "local.firecracker_from_install_sh", "local.containerd_cfg.privilege_mode"} {
+		if strings.Contains(block, never) {
+			t.Errorf("validate_cluster_ops reads %s: it belongs on validate_privilege_mode", strings.TrimRight(never, " )"))
+		}
+	}
+	if hclBlock(locals, `resource "terraform_data" "validate_privilege_mode" {`) == "" {
+		t.Fatal("Terraform/locals.tf has no validate_privilege_mode")
 	}
 	dir := splitFixture(t, []string{"split_every_problem", "split_every_runtime"}, true)
 	out, err := terraformCmd(dir, "plan", "-input=false", "-no-color")
@@ -254,7 +279,7 @@ func TestSplitPlanFailsWithEveryProblemNamed(t *testing.T) {
 	}
 	// Terraform wraps the message; compare with each run of space as one.
 	plain := strings.Join(strings.Fields(strings.ReplaceAll(out, "│", " ")), " ")
-	if !strings.Contains(plain, "privilege_mode: split in config/cluster.yml cannot run with these settings:") {
+	if !strings.Contains(plain, "This cluster runs privilege mode split (privilege_mode: split in config/cluster.yml), and split cannot run with these settings:") {
 		t.Errorf("the plan failed without the split message:\n%s", plain)
 	}
 	for _, w := range splitCases["split_every_problem"].want {
@@ -274,8 +299,9 @@ func TestSplitPlanFailsWithEveryProblemNamed(t *testing.T) {
 
 // splitFixture writes a root with one module call per case, each a copy of
 // Terraform/privilege_mode.tf beside stand-ins for the locals it reads, and
-// runs terraform init. check gives each module validate_cluster_ops's split
-// precondition.
+// runs terraform init. check gives each module validate_privilege_mode's
+// split precondition. A case's mode is what cluster.yml asks; no record
+// stands behind auto, as on a cluster made before 0.7.9.
 func splitFixture(t *testing.T, names []string, check bool) string {
 	t.Helper()
 	if _, err := exec.LookPath("terraform"); err != nil {
@@ -300,7 +326,8 @@ func splitFixture(t *testing.T, names []string, check bool) string {
 	if err := os.MkdirAll(mod, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	inputs := `variable "containerd_cfg" { type = any }
+	inputs := `variable "privilege_mode_asked" { type = string }
+variable "containerd_cfg" { type = any }
 variable "container_engine" { type = string }
 variable "one_line_join" { type = bool }
 variable "wasm_cfg" { type = any }
@@ -309,12 +336,17 @@ variable "firecracker" { type = any }
 variable "extra_sandboxd_env" { type = map(string) }
 variable "check" { type = bool }
 locals {
-  containerd_cfg   = var.containerd_cfg
-  container_engine = var.container_engine
-  wasm_cfg         = var.wasm_cfg
-  nodes_resolved   = var.nodes_resolved
+  privilege_mode_asked  = var.privilege_mode_asked
+  privilege_mode_record = null
+  containerd_cfg        = var.containerd_cfg
+  container_engine      = var.container_engine
+  wasm_cfg              = var.wasm_cfg
+  nodes_resolved        = var.nodes_resolved
 }
 output "problems" { value = local.split_problems }
+output "gaps" { value = local.split_gaps }
+output "mode" { value = local.privilege_mode }
+output "birth" { value = local.privilege_mode_birth }
 output "kernel_path" { value = local.firecracker_kernel_path }
 output "jailer_uid" { value = local.firecracker_jailer_uid }
 output "jailer_gid" { value = local.firecracker_jailer_gid }
@@ -376,9 +408,10 @@ output "programs" {
 			env[k] = fmt.Sprintf("%q", v)
 		}
 		fmt.Fprintf(&root, `module %q {
-  source             = "./split"
-  check              = %t
-  containerd_cfg     = { privilege_mode = %q, native_netns_pool_enabled = %q }
+  source               = "./split"
+  check                = %t
+  privilege_mode_asked = %q
+  containerd_cfg       = { native_netns_pool_enabled = %q }
   container_engine   = %q
   one_line_join      = %t
   wasm_cfg           = { enabled = %q, modules_dir = %q, cache_dir = %q }
@@ -419,10 +452,11 @@ func firecrackerDefaults(t *testing.T) map[string]string {
 	return out
 }
 
-// splitPrecondition is validate_cluster_ops's precondition on split_problems.
+// splitPrecondition is validate_privilege_mode's precondition on
+// split_problems.
 func splitPrecondition(t *testing.T) string {
 	t.Helper()
-	block := hclBlock(readRepoFile(t, "Terraform", "locals.tf"), `resource "terraform_data" "validate_cluster_ops" {`)
+	block := hclBlock(readRepoFile(t, "Terraform", "locals.tf"), `resource "terraform_data" "validate_privilege_mode" {`)
 	for rest := block; ; {
 		i := strings.Index(rest, "precondition {")
 		if i < 0 {
@@ -434,7 +468,7 @@ func splitPrecondition(t *testing.T) string {
 		}
 		rest = rest[i+len(pre):]
 	}
-	t.Fatal("validate_cluster_ops has no precondition on local.split_problems")
+	t.Fatal("validate_privilege_mode has no precondition on local.split_problems")
 	return ""
 }
 
