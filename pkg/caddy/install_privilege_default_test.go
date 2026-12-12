@@ -31,8 +31,14 @@ func TestInstallPrivilegeModeDefault(t *testing.T) {
 		// too: its bootstrap passes no --with-containerd-engine.
 		{"new machine, Docker", nil, nil, "single", fellBack + "it runs on the containerd engine only (add --with-containerd-engine)."},
 		{"new machine, root BuildKit", nil, []string{"--with-containerd-engine", "--no-buildkit-rootless"}, "single", fellBack + "it builds images with rootless BuildKit only"},
-		{"new machine, release v0.7.8", nil, []string{"--with-containerd-engine", "--version", "v0.7.8"}, "single", fellBack + "release v0.7.8 has no signed root helper (v0.7.9 is the first)."},
-		{"new machine, release v0.6.12", nil, []string{"--with-containerd-engine", "--version", "v0.6.12"}, "single", fellBack + "release v0.6.12 has no signed root helper"},
+		// v0.7.8 ships the signed helper and runs split when named, but its
+		// own installer made a new node single, and so every node of a
+		// cluster on it; a node that joins one gets that release.
+		{"new machine, release v0.7.8", nil, []string{"--with-containerd-engine", "--version", "v0.7.8"}, "single",
+			"Privilege mode: single, release v0.7.8's default for a new node. Split is the default from v0.7.9; to run split on v0.7.8, run with --privilege-mode split."},
+		{"new machine, release v0.7.8, split named", nil, []string{"--with-containerd-engine", "--version", "v0.7.8", "--privilege-mode", "split"}, "split", ""},
+		{"new machine, release v0.7.7", nil, []string{"--with-containerd-engine", "--version", "v0.7.7"}, "single", fellBack + "release v0.7.7 has no root helper (v0.7.8 is the first release with one)."},
+		{"new machine, release v0.6.12", nil, []string{"--with-containerd-engine", "--version", "v0.6.12"}, "single", fellBack + "release v0.6.12 has no root helper"},
 		{"new machine, sandboxd's uid taken", func(r *runRig) {
 			r.edit("getent() { return 0; }", `getent() { [[ "$*" == "passwd 65531" ]] && echo 'builder:x:65531:65531::/home/builder:/bin/sh'; return 0; }`)
 		}, []string{"--with-containerd-engine"}, "single", fellBack + "uid 65531, which it runs sandboxd as, belongs to the user builder."},

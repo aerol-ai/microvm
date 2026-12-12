@@ -208,7 +208,7 @@ The installer picks `single` for a new server when any of these is true:
 
 - It runs the Docker engine: no `--with-containerd-engine`. Every local install (`--local`) is in this group.
 - It has `--no-buildkit-rootless`.
-- It installs a release with no signed helper: a release older than v0.7.9 (`--version`), or one built without AerolVM's release key. The installer checks for the helper's signature file before it changes anything.
+- It installs a release with no signed helper: a release older than v0.7.8 (`--version`), which has no helper at all, or one built without AerolVM's release key. The installer checks for the helper's signature file before it changes anything.
 - User ID 65531, which split runs the server as, belongs to another user on the machine.
 
 To keep the old mode on a new install, name it:
@@ -222,6 +222,7 @@ Modes can differ between nodes. A cluster can run some nodes in `single` and som
 `helm template` cannot read your cluster, so it cannot tell a new install from one made before v0.7.9. With the default, `auto`, such a render gets `single`. For split on a new install, set `privilegeMode: split` in its values. To move a split install to such a tool, set `privilegeMode: split` first: otherwise its first sync renders `single`, and the workers made after it run `single`. `helm install` and `helm upgrade` read the cluster, and so does Flux, which runs them. They tell a new install from an old one. The EKS add-on sets `split` itself.
 </Aside>
 
+- It installs v0.7.8. That release has the signed helper, but its own installer made new servers `single`, so this one does too. A server that joins a v0.7.8 cluster then matches the servers already in it. Add `--privilege-mode split` to run split on v0.7.8.
 ### What split by default means
 
 A server or Kubernetes install that the default makes split differs from a `single` one in these ways. [Other differences](#other-differences) has the details.
