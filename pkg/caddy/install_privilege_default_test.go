@@ -1,6 +1,7 @@
 package caddy
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -42,6 +43,11 @@ func TestInstallPrivilegeModeDefault(t *testing.T) {
 		{"new machine, sandboxd's uid taken", func(r *runRig) {
 			r.edit("getent() { return 0; }", `getent() { [[ "$*" == "passwd 65531" ]] && echo 'builder:x:65531:65531::/home/builder:/bin/sh'; return 0; }`)
 		}, []string{"--with-containerd-engine"}, "single", fellBack + "uid 65531, which it runs sandboxd as, belongs to the user builder."},
+		// On v0.7.8 a taken uid comes first: --privilege-mode split, which
+		// the v0.7.8 note suggests, could not run there either.
+		{"new machine, release v0.7.8, sandboxd's uid taken", func(r *runRig) {
+			r.edit("getent() { return 0; }", `getent() { [[ "$*" == "passwd 65531" ]] && echo 'builder:x:65531:65531::/home/builder:/bin/sh'; return 0; }`)
+		}, []string{"--with-containerd-engine", "--version", "v0.7.8"}, "single", fellBack + "uid 65531, which it runs sandboxd as, belongs to the user builder."},
 		// Nodes that exist keep their mode, whatever a new machine gets.
 		{"node from before node.json", func(r *runRig) {
 			r.write("sandboxd/sandboxd.env", "SB_PAT_TOKEN=kept-pat\nSB_CONTAINER_ENGINE=containerd\n", 0o600)
@@ -126,6 +132,74 @@ func TestInstallPrivilegeModeDefaultIsKeptOnARerun(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A join installs the release the cluster runs, and so that release's
+// default: a server that joins a v0.7.8 cluster is single, like the
+// servers v0.7.8's installer made, and one that joins a v0.7.9 cluster is
+// split. The cluster's answer is stubbed (install_join_test.go in
+// integration-tests/safety checks the real one); the release comes from
+// the GitHub path install.sh builds for that version, moved to the rig.
+func TestInstallPrivilegeModeDefaultOnAJoin(t *testing.T) {
+	const token = "abcdef.0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		cluster, want, say string
+	}{
+		{"v0.7.8", "single", "Privilege mode: single, release v0.7.8's default for a new node. Split is the default from v0.7.9; to run split on v0.7.8, run with --privilege-mode split."},
+		{"v0.7.9", "split", "Privilege mode: split, the default for a new node"},
+	} {
+		t.Run("cluster on "+tc.cluster, func(t *testing.T) {
+			r := newRunRig(t)
+			r.stubEngineSteps()
+			r.stubRuntimeSteps()
+			r.edit("\trelease_base=\"https://github.com/${GITHUB_REPO}/releases\"\n\n", "\trelease_base=\"file://"+r.path("gh")+"\"\n\n")
+			r.edit("\nresolve_join_version() {\n", "\njoin_cluster_version() { echo \"join_cluster_version $*\" >>\"$LOG\"; echo "+tc.cluster+"; }\nresolve_join_version() {\n")
+			r.githubRelease(tc.cluster)
+			out, err := r.run(r.env("SANDBOXD_ACTIVE=false"), "--with-containerd-engine",
+				"--caddy-binary-url", "file://"+r.path("gh/download/"+tc.cluster+"/toolboxd_linux_amd64"),
+				"--install-prefix", r.path("bin"), "--public-host", "203.0.113.9",
+				"join", "https://10.0.0.5:7003", "--token", token)
+			if err != nil {
+				t.Fatalf("install.sh join: %v\n%s", err, out)
+			}
+			calls := r.calls()
+			r.mustCall(calls, "join_cluster_version https://10.0.0.5:7003 "+token)
+			r.mustCall(calls, "SANDBOXD RAN join https://10.0.0.5:7003 --token "+token)
+			for _, want := range []string{"The cluster runs " + tc.cluster + "; installing that version.", tc.say} {
+				if !strings.Contains(out, want) {
+					t.Errorf("the run does not say %q:\n%s", want, out)
+				}
+			}
+			if split := lines(r.read("sandboxd/sandboxd.env"))["SB_PRIVILEGE_MODE=split"]; split != (tc.want == "split") {
+				t.Errorf("sandboxd.env says split: %v, want mode %s", split, tc.want)
+			}
+			if !strings.Contains(r.read("sandboxd/node.json"), `"privilege_mode": "`+tc.want+`"`) {
+				t.Errorf("node.json does not save %s:\n%s", tc.want, r.read("sandboxd/node.json"))
+			}
+		})
+	}
+}
+
+// githubRelease writes the release at the rig's stand-in for GitHub's
+// download/<tag>/ folder: splitRelease's files, with a sandboxd that has
+// `sandboxd join`.
+func (r *runRig) githubRelease(tag string) {
+	r.t.Helper()
+	r.splitRelease("helper " + tag + "\n")
+	joiner := strings.Replace(fakeSplitSandboxd, "echo \"sandboxd $*\" >>\"$LOG\"\n",
+		"echo \"sandboxd $*\" >>\"$LOG\"\n[[ \"${1:-}\" == version ]] && { echo '{\"commands\":[\"init\",\"join\"]}'; exit 0; }\n", 1)
+	if joiner == fakeSplitSandboxd {
+		r.t.Fatal("could not give the fake sandboxd a version command")
+	}
+	r.write("rel/sandboxd_linux_amd64", joiner, 0o755)
+	var sums strings.Builder
+	for _, line := range strings.Split(strings.TrimSpace(r.read("rel/checksums.txt")), "\n") {
+		name := strings.Fields(line)[1]
+		raw := []byte(r.read("rel/" + name))
+		fmt.Fprintf(&sums, "%s  %s\n", sha256Hex(raw), name)
+		r.write("gh/download/"+tag+"/"+name, string(raw), 0o755)
+	}
+	r.write("gh/download/"+tag+"/checksums.txt", sums.String(), 0o644)
 }
 
 // A release with no signed helper (built without the signing key, or an
