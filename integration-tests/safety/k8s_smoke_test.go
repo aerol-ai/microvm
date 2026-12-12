@@ -30,8 +30,8 @@ type k8sSmokeRun struct {
 
 // runK8sSmoke runs k8s-smoke.sh with a kubectl whose first port-forward
 // behaves as firstForward says ("exits" or "stays up") and whose later
-// forwards reach the new pod. sleep returns at once, so the script's 60 s
-// wait takes about a second.
+// forwards reach the new pod; with "none answer", no forward ever does.
+// sleep returns at once, so the script's 60 s wait takes about a second.
 func runK8sSmoke(t *testing.T, firstForward string) k8sSmokeRun {
 	t.Helper()
 	for _, tool := range []string{"bash", "base64", "git", "mktemp", "seq", "wc"} {
@@ -63,7 +63,7 @@ case " $* " in
 	echo "$$" >> "$FAKE_DIR/forwards"
 	n="$(wc -l < "$FAKE_DIR/forwards")"
 	if [ "$n" -eq 1 ] && [ "$FIRST_FORWARD" = exits ]; then exit 1; fi
-	if [ "$n" -gt 1 ]; then echo "$$" > "$FAKE_DIR/fresh.pid"; fi
+	if [ "$n" -gt 1 ] && [ "$FIRST_FORWARD" != "none answer" ]; then echo "$$" > "$FAKE_DIR/fresh.pid"; fi
 	exec "$REAL_SLEEP" 300
 	;;
 *" get secret aerolvm-api-token "*) printf 'dG9rZW4=' ;;
@@ -169,5 +169,26 @@ func TestK8sSmokeRestartsAPortForwardThatNeverAnswers(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// When no forward ever answers, the script gives up after 60 checks with a
+// new forward after every 10 failed ones: 6 in all. A 7th, started after the
+// last check, would serve nothing before the script stops it.
+func TestK8sSmokeStartsNoForwardAfterItsLastCheck(t *testing.T) {
+	run := runK8sSmoke(t, "none answer")
+	if !strings.Contains(run.output, "k8s-smoke: the API never answered through kubectl port-forward") {
+		t.Fatalf("the script did not give up on the API:\n%s", run.output)
+	}
+	if got, want := len(run.forwards), 6; got != want {
+		t.Errorf("the script started %d port-forwards, want %d: the first, and one after each 10 failed checks but the last", got, want)
+	}
+	if n := strings.Count(run.aerolvm, "health "); n != 61 {
+		t.Errorf("the fake aerolvm saw %d health checks, want 60 and the script's last one:\n%s", n, run.aerolvm)
+	}
+	for i, pid := range run.forwards {
+		if processRuns(pid) {
+			t.Errorf("port-forward %d (PID %d) still runs after the script ended", i+1, pid)
+		}
 	}
 }
