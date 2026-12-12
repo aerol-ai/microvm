@@ -458,8 +458,8 @@ func (f *fakeUpgrade) step() {
 	case upgradewire.StateRollingBack:
 		for i := len(ro.Nodes) - 1; i >= 0; i-- {
 			n := &ro.Nodes[i]
-			if n.Version != ro.TargetVersion && n.State != upgradewire.NodeSkipped {
-				n.Version, n.State = ro.TargetVersion, upgradewire.NodeDone
+			if n.Version != ro.PreviousVersion && n.State != upgradewire.NodeSkipped {
+				n.Version, n.State = ro.PreviousVersion, upgradewire.NodeDone
 				return
 			}
 		}
@@ -593,10 +593,10 @@ func (f *fakeUpgrade) serveRollout(w http.ResponseWriter, r *http.Request, path 
 	case upgradewire.ClusterUpgradeRollbackPath:
 		switch {
 		case state == upgradewire.StateDone || state == upgradewire.StateFailed || state == upgradewire.StateStopped || state == upgradewire.StatePaused:
-			if ro.Direction == upgradewire.DirectionUpgrade {
-				ro.Direction = upgradewire.DirectionRollback
-				ro.TargetVersion, ro.PreviousVersion = ro.PreviousVersion, ro.TargetVersion
-			}
+			// As the cluster's FSM (fsm_rollout.go, evRollback): only the
+			// direction turns; the record keeps its target and the version
+			// it started from, which is the one a rollback goes back to.
+			ro.Direction = upgradewire.DirectionRollback
 			ro.State = upgradewire.StateRollingBack
 		case state == upgradewire.StateRollingBack || state == upgradewire.StateRolledBack:
 		default:

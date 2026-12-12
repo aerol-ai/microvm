@@ -803,7 +803,7 @@ func rolloutEnd(ro upgradewire.Rollout, rollback bool) (ended bool, ok bool, msg
 	case upgradewire.StateStopped:
 		return true, false, fmt.Sprintf("rollout %s was stopped", ro.ID), "run the same apply again to go on, or: aerolvm upgrade rollback"
 	case upgradewire.StateRolledBack:
-		return true, rollback, fmt.Sprintf("rollout %s rolled back: every node runs %s again", ro.ID, dash(ro.TargetVersion)), ""
+		return true, rollback, fmt.Sprintf("rollout %s rolled back: every node runs %s again", ro.ID, dash(ro.PreviousVersion)), ""
 	case upgradewire.StateFinalizing:
 		for _, n := range ro.Nodes {
 			if n.State == upgradewire.NodeFailed {
@@ -1138,7 +1138,7 @@ func runUpgradeRollback(ctx context.Context, a *app, args []string) int {
 			a.printValue(format, ro)
 			return exitOK
 		}
-		fmt.Fprintf(a.stdout, "rollout %s: %s, back to %s\n", ro.ID, ro.State, dash(ro.TargetVersion))
+		fmt.Fprintf(a.stdout, "rollout %s: %s, back to %s\n", ro.ID, ro.State, dash(ro.PreviousVersion))
 		return exitOK
 	}
 	return a.rollbackSingle(ctx, c, t, wait, timeout, format)
