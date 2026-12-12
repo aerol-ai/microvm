@@ -273,9 +273,11 @@ What is proven so far, and how:
   - Firecracker in a split worker pod. The chart refuses it.
 
   From 0.7.9 the chart's default is `auto`: `split` for a new install,
-  and an upgrade keeps the workers' mode. A release built without the
-  signing key publishes its chart with `single` as the default
-  (release.yml, job `chart`). The speed run it also waited on passed on both
+  and an upgrade keeps the workers' mode. A render that cannot read the
+  cluster (`helm template`, Argo CD) gets `single`. A fork's release,
+  built without AerolVM's signing key, publishes its chart with `single`
+  as the default; AerolVM's own release stops without the key
+  (release.yml, jobs `sign-rootd` and `chart`). The speed run it also waited on passed on both
   numbers on 8 December (below). The default itself has no live run yet;
   `TestChartPrivilegeModeDefault` and
   `TestChartAutoUpgradeKeepsTheWorkersMode` (`pkg/daemon`) render it.
@@ -573,7 +575,7 @@ same as the server's.
 | WebAssembly (`wasm`) | Each sandbox | The WebAssembly runtime: the module makes no system calls of its own; its worker runs as its own user (61000) with a system call filter | A bug in the runtime; there is no virtual machine or container around the worker | Runs one WASI module, not a container image | Any worker; `worker.wasm.enabled` |
 | V8 isolate (`isolate`) | Each sandbox | A V8 isolate in a jailed `workerd` process, one process per tenant | A bug in V8 or `workerd`; the jail is what is left around them | Runs one JavaScript or TypeScript `fetch` handler, not a container image | Any worker; `worker.isolate.enabled` |
 | Pod mode (`install.mode: pod`) | The whole install | Each sandbox is a pod with the RuntimeClass the operator maps (gVisor, Kata, or `isolated-sandbox` on EKS). No AerolVM pod is privileged; the worker has no rights on its machine | A bug in the RuntimeClass's runtime, or in the machine's own container runtime, which starts the pod | Slower creates (about 2 s cold on kind). No snapshots, moves, sandbox links, SSH, attached storage, Firecracker, WASM or V8 isolates. Each sandbox is one pod create on the Kubernetes API server, and one pod delete when it ends (a create from the warm pool writes nothing itself) | Any Kubernetes 1.30 or later cluster with the RuntimeClass; `podMode.runtimeClasses` |
-| `privilegeMode: single` | Each worker | None: the `agent` is privileged | A bug in `sandboxd` has the `agent`'s rights | None | Every worker made before 0.7.9; `privilegeMode: single`, or `auto` with Firecracker on |
+| `privilegeMode: single` | Each worker | None: the `agent` is privileged | A bug in `sandboxd` has the `agent`'s rights | None | Every worker made before 0.7.9; `privilegeMode: single`, or `auto` with Firecracker on or in a render that cannot read the cluster |
 | `privilegeMode: split` | Each worker | The `agent` has no rights; the root helper checks each request; containerd only through the gate | A bug in the helper, containerd, runc, `runsc` or the jailer; the `agent`'s own reach ([above](#what-split-does-not-cover)) | No Firecracker in the chart yet. In the latest EKS run (8 December), creates were inside the speed budget ([above](#create-speed-in-split)) | Every worker; `privilegeMode: split`, or the default (`auto`) on a new install |
 
 ## 7. Verify the images yourself

@@ -94,7 +94,7 @@ The chart's default, `privilegeMode: auto`, picks the mode:
 
 - **A new install** gets `split`, unless Firecracker is on. Then it gets `single`, and the install notes say why.
 - **An upgrade** keeps the mode the workers have now. An install made before v0.7.9 stays `single`.
-- **`helm template`** cannot see the cluster, so it renders `auto` as a new install. When a GitOps tool such as Argo CD renders the chart, set the mode yourself. Set `single` for an install made before v0.7.9.
+- **`helm template`** cannot read the cluster, so it cannot tell a new install from an old one, and `auto` renders `single`. When a tool such as Argo CD renders the chart that way, set `privilegeMode: split` for a new install. Flux runs `helm install` and `helm upgrade`, which read the cluster.
 
 To keep the old mode on a new install:
 

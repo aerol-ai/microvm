@@ -9,7 +9,7 @@ The AerolVM server, `sandboxd`, reads every API request. It also sets up each sa
 
 **Privilege mode split** cuts that work in two. `sandboxd` runs as a normal user with no rights, user ID (uid) 65531. A small root helper, `aerolvm-rootd`, does the root work. `sandboxd` asks it over one local socket, and the helper checks every request against fixed rules before it acts. The code that reads requests from the network then holds no root rights at all.
 
-Split is new in v0.7.8. From v0.7.9 it is the default for a new install, wherever it can run. An install made before v0.7.9 keeps `single` until you switch it. See [Which mode an install gets](#which-mode-an-install-gets).
+Split is new in v0.7.8. From v0.7.9 it is the default for a new server from the installer and a new Kubernetes install, wherever it can run. Terraform clusters stay `single` unless you name `split`. An install made before v0.7.9 keeps its mode until you switch it. See [Which mode an install gets](#which-mode-an-install-gets).
 
 ## Before you start
 
@@ -184,14 +184,20 @@ For a public bucket, add `--no-sign-request` to the mount's `extra_args` instead
 
 ## Which mode an install gets
 
-From v0.7.9, a new install runs split, unless it uses something split cannot run. Then it runs `single` and says why. An install made before v0.7.9 keeps `single`. Nothing switches a running install for you.
+From v0.7.9, a new server from the installer and a new Kubernetes install run split, where split can run. Where it cannot, they run `single` and say why. Terraform clusters stay `single` unless you name `split`. An install made before v0.7.9 keeps its mode. Nothing switches a running install for you.
 
 | Install | A new install | An install made before v0.7.9 | A new or replaced node in a running install | Firecracker |
 |---|---|---|---|---|
 | The installer, one server | `split` with `--with-containerd-engine`. Otherwise `single`, and the installer prints why. | Keeps its mode. The installer reads it from the server's files. | A machine with no AerolVM files is a new install: `split` with `--with-containerd-engine`. | Runs in split. |
-| Terraform | `split`, unless a setting needs `single`. Then `single`, and `terraform plan` warns. | Stays `single`. | Gets the cluster's mode. | Runs in split. |
-| Ansible | Ansible installs nothing. Each node keeps the mode the installer gave it. | Keeps its mode. | Keeps the mode the installer gave it. | Runs in split. |
-| Kubernetes (Helm chart) | `split`, unless Firecracker is on. Then `single`, and the install notes say why. A chart from a release built without AerolVM's release key defaults to `single`. | `helm upgrade` keeps the workers' mode. | Gets the install's mode. | Needs `single`. |
+| Terraform | `single`, as before. Set `privilege_mode: "split"` for split. | Keeps its mode. | Gets the cluster's mode. | Runs in split. |
+| Ansible | Ansible installs nothing. It checks that each node runs the mode `config/cluster.yml` names. | The same. | The same. | Runs in split. |
+| Kubernetes (Helm chart) | `split`, unless Firecracker is on. Then `single`, and the install notes say why. | `helm upgrade` keeps the workers' mode. | Gets the install's mode. | Needs `single`. |
+| The EKS one-click stack | `split`. With a Firecracker option on (Nitro or nested virtualization), `single`. | A stack update keeps the workers' mode. | Gets the stack's mode. Turning a Firecracker option on later makes new workers `single`. | Needs `single`. |
+
+On Kubernetes, two kinds of install get `single` from the default:
+
+- A render that cannot read the cluster, such as `helm template`. It cannot tell a new install from one made before v0.7.9. See the caution below.
+- A chart from a release built without AerolVM's release key, such as a fork's. Its helper is unsigned, and split would not start.
 
 The installer picks `single` for a new server when any of these is true:
 
@@ -203,14 +209,24 @@ The installer picks `single` for a new server when any of these is true:
 To keep the old mode on a new install, name it:
 
 - the installer: `--privilege-mode single`;
-- Terraform: `privilege_mode: "single"` in `config/cluster.yml`;
 - the Helm chart: `privilegeMode: single`.
 
-Modes can differ between nodes. A cluster can run some nodes in `single` and some in `split`. A new server that joins a running cluster through the installer gets the default for a new machine. The installer installs the release the cluster runs, so if that release is older than v0.7.9, the new server gets `single`. To keep every node in one mode, pass `--privilege-mode` with the cluster's mode.
+Modes can differ between nodes. A cluster can run some nodes in `single` and some in `split`. A new server that joins a running cluster through the installer gets the default for a new machine. The installer installs the release the cluster runs, so if that release is older than v0.7.9, the new server gets `single`. To keep every node in one mode, pass `--privilege-mode` with the cluster's mode. Do that on a Terraform or Ansible cluster: Ansible refuses a node in another mode than `config/cluster.yml` names.
 
-<Aside type="caution" title="Upgrading a Kubernetes install that helm template renders">
-`helm template` cannot see your cluster, so it treats every render as a new install. Argo CD and Flux work this way. With the chart's default, `auto`, such a render would make every new worker `split`. Before you upgrade an install made before v0.7.9, set `privilegeMode: single` in its values. Then switch on purpose later, if you want to. The EKS add-on renders the same way, so it sets `split` itself.
+<Aside type="caution" title="Argo CD and other tools that render with helm template">
+`helm template` cannot read your cluster, so it cannot tell a new install from one made before v0.7.9. With the default, `auto`, such a render gets `single`. For split on a new install, set `privilegeMode: split` in its values. `helm install` and `helm upgrade` read the cluster, and so does Flux, which runs them. They tell a new install from an old one. The EKS add-on sets `split` itself.
 </Aside>
+
+### What split by default means
+
+A server or Kubernetes install that the default makes split differs from a `single` one in these ways. [Other differences](#other-differences) has the details.
+
+- **Upgrades over the API.** `aerolvm upgrade apply` does not upgrade a split server. It lists the server as one to upgrade by hand. On that server, run the installer again, or `sudo sandboxd upgrade node`.
+- **gVisor moves on Kubernetes.** When a worker is replaced, a gVisor sandbox moves to another worker with its memory only if `worker.gvisor.checkpointMoves` is `true`. The default is off in split. Otherwise it is rebuilt or stopped, as its failover policy says.
+- **S3 mounts.** A mount must carry its own keys. It cannot use the server's cloud login, such as an EC2 instance role, unless an operator allows that.
+- **Image builds on a server.** Split builds with rootless BuildKit, which cannot see the images already on the machine. Every `FROM` image comes from its registry.
+
+If any of these matter to you, keep `single`: pass `--privilege-mode single` to the installer, or set `privilegeMode: single` in the chart's values. You can switch later; see [Switch a running install](#switch-a-running-install).
 
 ## Turn it on
 
@@ -228,25 +244,22 @@ Split also runs image builds in rootless BuildKit: the image builder runs as a n
 
 ### A Terraform cluster
 
-`privilege_mode` in `config/cluster.yml` picks the mode:
+Terraform's default stays `single`, so `aerolvm upgrade apply` keeps working on its nodes. For split, set `privilege_mode` in `config/cluster.yml`:
 
 ```yaml title="config/cluster.yml"
 container_engine: "containerd"
-privilege_mode: "auto" # auto (the default) | split | single
+privilege_mode: "split"
 ```
 
-- **`auto`**, the default from v0.7.9, or no `privilege_mode` line at all. A new cluster gets `split`, unless a setting needs `single`. Terraform saves that choice in its state on the first apply, and keeps it after that. A cluster made before v0.7.9 has an empty choice in its state, and an empty choice means `single`. If `auto` picks `single`, `terraform plan` warns and lists what stops split.
-- **`split`** or **`single`**: that mode. If you name `split` with a setting split cannot run with, `terraform plan` fails and lists each problem.
-
-In split, the module passes `--privilege-mode split` to the installer on every node. It needs the module's default join (`one_line_join = true`). A cluster built from a copy of the code (`Terraform/root`, through `scripts/terraform.sh`) has `one_line_join = false` by default, so there `auto` picks `single`. Setting it to `true` on such a running cluster replaces every node. The [Terraform README](https://github.com/aerol-ai/microvm/blob/main/Terraform/README.md#privilege-mode-split) has the full list of what split needs. `terraform output privilege_mode` prints the mode the cluster runs.
+The module passes `--privilege-mode split` to the installer on every node. It needs the module's default join (`one_line_join = true`). A cluster built from a copy of the code (`Terraform/root`, through `scripts/terraform.sh`) has `one_line_join = false` by default, so split's plan fails there. Setting it to `true` on such a running cluster replaces every node. If you set something split cannot run with, `terraform plan` fails and lists each problem. The [Terraform README](https://github.com/aerol-ai/microvm/blob/main/Terraform/README.md#privilege-mode-split) has the full list.
 
 <Aside type="caution" title="Choose it before your first apply">
-The mode changes every node's setup. On a running cluster, a change of mode makes Terraform replace every node, and the sandboxes on them are lost. `auto` never changes the mode of a cluster whose state holds the choice. One kind of state does not: a state made before May 2026 has no place for it, so `auto` treats that cluster as new. For such a cluster, set `privilege_mode: "single"` before you upgrade, and check that `terraform plan` replaces no node. A cluster you made in split before v0.7.9 must keep `privilege_mode: "split"` in its file: `auto` reads its empty choice as `single`.
+This setting changes every node's setup. On a running cluster, Terraform then replaces every node, and the sandboxes on them are lost. So once you name a mode, keep it named. A file with no `privilege_mode` line means `single`: taking the line out of a split cluster's file replaces every node too.
 </Aside>
 
 ### An Ansible fleet
 
-Ansible never switches a node. The installer sets each node's mode. With `privilege_mode: auto` in `config/cluster.yml`, or no line at all, the playbooks take each node's own mode, so a fleet may mix both. Name `split` or `single` to make every node run that mode: `configure-ops.yml` then refuses a node in the other mode. In both cases it refuses settings split cannot run with on a split node, before it changes anything. See the [Ansible README](https://github.com/aerol-ai/microvm/blob/main/Ansible/README.md#privilege-mode-split).
+Ansible never switches a node. Install each node with `--privilege-mode split` first. Then set `privilege_mode: split` in `config/cluster.yml`. `configure-ops.yml` checks that each node runs the mode the file names. It also refuses settings split cannot run with, before it changes anything. See the [Ansible README](https://github.com/aerol-ai/microvm/blob/main/Ansible/README.md#privilege-mode-split).
 
 ### Kubernetes
 
@@ -258,11 +271,11 @@ privilegeMode: split
 
 | Value | What it does |
 |---|---|
-| `auto` | The default from v0.7.9. `split` for a new install, unless you turned on something split cannot run yet, such as Firecracker. Then `single`, and the install notes say why. An upgrade keeps the mode the workers have now. |
+| `auto` | The default from v0.7.9. `split` for a new install, unless you turned on something split cannot run yet, such as Firecracker. Then `single`, and the install notes say why. An upgrade keeps the mode the workers have now. A render that cannot read the cluster gets `single`. |
 | `single` | The worker's `agent` container is privileged and does the root work itself. Every install made before v0.7.9 runs this way. |
 | `split` | The `agent` container runs as uid 65531 with no capabilities and a read-only root. The helper runs in the `runtime` container, which is privileged in both modes. |
 
-`helm template` cannot see the cluster, so it renders `auto` as a new install. That is `split`, or `single` when you turned on something split cannot run yet, such as Firecracker. Every worker made after that would come up in that mode. So if a GitOps tool such as Argo CD or Flux renders the chart, set `single` or `split` yourself. The EKS add-on sets `split`. [Security](/kubernetes/security/#privilege-mode) shows every container and folder in a split worker pod.
+`helm template` cannot read the cluster, so `auto` renders `single` there. If a tool such as Argo CD renders the chart that way, set `split` yourself for a new install. Flux runs `helm install` and `helm upgrade`, which read the cluster, so `auto` works there. The EKS add-on sets `split`. [Security](/kubernetes/security/#privilege-mode) shows every container and folder in a split worker pod.
 
 ## What runs in split
 
@@ -280,7 +293,7 @@ privilegeMode: split
 
 - **One server.** Run the installer again with `--privilege-mode split` and your other flags. Running sandboxes keep running. To go back, run it with `--privilege-mode single`. If you think the server was broken into, rebuild the machine instead of switching back.
 - **Terraform.** Changing `privilege_mode` replaces every node, as the caution above says.
-- **Ansible.** Switch each node with the installer. With `privilege_mode: auto`, nothing else changes. With a named mode, change it to match once every node runs the new one.
+- **Ansible.** Switch each node with the installer, then change `privilege_mode` to match.
 - **Kubernetes.** A worker gets its mode when its pod is made. Change the value with `helm upgrade`, then replace the workers one at a time. In cluster mode, replacing a worker moves or stops its sandboxes, as each one's failover policy says. In single mode the worker is one pod, and deleting it ends every sandbox on it. Workers of both modes run side by side while you switch. [Switch the privilege mode](/kubernetes/operations/#switch-the-privilege-mode) has the steps.
 
 ## What it costs

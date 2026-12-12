@@ -38,7 +38,7 @@ These facts shape how AerolVM should be secured.
 | Holds your secrets | Yes: environment variables, registry passwords and storage credentials, sealed at rest |
 | Stores data at rest | Sandbox files on the server's disk. Records and sealed secrets in a SQLite database. |
 | Exposed to the network | The HTTPS API and public links, shared TCP ports, SSH if on, and cluster ports in a cluster |
-| Runs as root on the server | In privilege mode single, yes: `sandboxd` manages containers, virtual machines, firewall rules and mounts. Installs made before v0.7.9, and the Docker engine, run this way. In [privilege mode split](/enterprise/privilege-mode/), the default for a new install from v0.7.9 where it can run, `sandboxd` runs as a user with no rights, and a small root helper does that work after checking each request. |
+| Runs as root on the server | In privilege mode single, yes: `sandboxd` manages containers, virtual machines, firewall rules and mounts. Installs made before v0.7.9, and the Docker engine, run this way. In [privilege mode split](/enterprise/privilege-mode/), the default from v0.7.9 for a new install with the installer or the Helm chart where it can run, `sandboxd` runs as a user with no rights, and a small root helper does that work after checking each request. |
 | Identity model | One server token by default. With access control on: company sign-in (OIDC) for people, scoped API tokens for services, four roles bound to teams. Certificates between cluster servers. |
 | Hosting | Self-hosted only. You run the servers. |
 
@@ -93,7 +93,7 @@ flowchart TB
 | WI‑4 | Lifetime timers | No | You | `stopIfIdleFor` and `destroyAtAge`, up to 30 days. See [Lifecycle](/lifecycle/). |
 | WI‑5 | Non-root code | Partial. Code runs as the image's default user. | You | Build images with a non-root `USER` |
 | WI‑6 | Privileged mode off | Yes | AerolVM | Leave `SB_CONTAINER_PRIVILEGED` off |
-| WI‑7 | The server runs without root | On a new install from v0.7.9, where split can run | You | `install.sh --privilege-mode split`, Terraform's `privilege_mode`, or the chart's `privilegeMode: split`. An install made before v0.7.9 keeps `single` until you switch it. See [Run the server without root](/enterprise/privilege-mode/). |
+| WI‑7 | The server runs without root | On a new install with the installer or the Helm chart from v0.7.9, where split can run | You | `install.sh --privilege-mode split`, Terraform's `privilege_mode`, or the chart's `privilegeMode: split`. An install made before v0.7.9 keeps `single` until you switch it. See [Run the server without root](/enterprise/privilege-mode/). |
 
 How strong the wall is depends on the runtime:
 

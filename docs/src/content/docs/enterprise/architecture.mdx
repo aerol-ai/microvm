@@ -11,7 +11,7 @@ This page describes how an AerolVM deployment is put together from a security po
 
 | Component | Runs on | What it does | Trust level |
 |---|---|---|---|
-| `sandboxd` | The server: as root in privilege mode single, as a user with no rights in split | The AerolVM server. It serves the API, starts sandboxes, seals secrets and writes the audit log. [Privilege mode split](/enterprise/privilege-mode/) is the default for a new install from v0.7.9. | Trusted |
+| `sandboxd` | The server: as root in privilege mode single, as a user with no rights in split | The AerolVM server. It serves the API, starts sandboxes, seals secrets and writes the audit log. [Privilege mode split](/enterprise/privilege-mode/) is the default from v0.7.9 for a new install with the installer or the Helm chart. | Trusted |
 | Root helper (`aerolvm-rootd`) | The server, in privilege mode split only | Does the root work for `sandboxd`: networks, firewall rules, cgroups, mounts and containerd writes. It checks every request first. | Trusted |
 | Caddy | The server | The web server in front. It handles HTTPS, public links and shared TCP ports. | Trusted |
 | Network filter | The server | Enforces each sandbox's outbound policy: name lookups, site checks and inject rules. | Trusted |
