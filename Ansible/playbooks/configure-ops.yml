@@ -39,7 +39,14 @@
     # the mode cluster.yml names, and in split gives the files it writes for
     # sandboxd (the secrets folder, the shared SSH host key) to sandboxd's
     # user, which reads them. It never writes SB_PRIVILEGE_MODE.
-    sandboxd_privilege_mode: "{{ privilege_mode | default('single') }}"
+    # auto, the shipped cluster.yml's value from 0.7.9 (T4), and a
+    # cluster.yml without the key, take each node's own mode: the one
+    # install.sh gave it, which the pre_tasks read (sandboxd_node_privilege_mode)
+    # before anything uses this. So a fleet with nodes in both modes passes.
+    sandboxd_privilege_mode_asked: "{{ privilege_mode | default('auto') }}"
+    sandboxd_privilege_mode: >-
+      {{ (sandboxd_node_privilege_mode | default('single'))
+         if sandboxd_privilege_mode_asked == 'auto' else sandboxd_privilege_mode_asked }}
     sandboxd_file_owner: "{{ 'sandboxd' if sandboxd_privilege_mode == 'split' else 'root' }}"
     # Root never creates, changes or writes a path inside a folder sandboxd's
     # user owns in split (/var/lib/sandboxd, /run/sandboxd and the rest): that
@@ -219,6 +226,19 @@
           - sandboxd_base_env.stat.exists
         fail_msg: "{{ sandboxd_env_file }} is missing; run install.sh/bootstrap first."
 
+    # Before any task reads sandboxd_privilege_mode: with auto, it is this.
+    - name: Read the privilege mode this node runs in
+      ansible.builtin.shell: >-
+        sed -n 's/^SB_PRIVILEGE_MODE=//p' {{ sandboxd_env_file | quote }} | tail -n 1
+      register: sandboxd_current_privilege_mode
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Keep the privilege mode this node runs in
+      ansible.builtin.set_fact:
+        sandboxd_node_privilege_mode: "{{ sandboxd_current_privilege_mode.stdout | default('') | trim | default('single', true) }}"
+
     - name: Check cluster env file
       ansible.builtin.stat:
         path: "{{ sandboxd_cluster_env_file }}"
@@ -246,17 +266,8 @@
     - name: Check the privilege mode's settings
       ansible.builtin.import_tasks: tasks/privilege-mode-checks.yml
 
-    - name: Read the privilege mode this node runs in
-      ansible.builtin.shell: >-
-        sed -n 's/^SB_PRIVILEGE_MODE=//p' {{ sandboxd_env_file | quote }} | tail -n 1
-      register: sandboxd_current_privilege_mode
-      changed_when: false
-      failed_when: false
-      check_mode: false
-
+    # With auto the two are one by definition (vars above).
     - name: Refuse a node whose privilege mode is not cluster.yml's
-      vars:
-        sandboxd_node_privilege_mode: "{{ sandboxd_current_privilege_mode.stdout | default('') | trim | default('single', true) }}"
       ansible.builtin.assert:
         that:
           - sandboxd_node_privilege_mode == sandboxd_privilege_mode
