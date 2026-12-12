@@ -1895,8 +1895,10 @@ while [[ $# -gt 0 ]]; do
 			exit 0
 			;;
 		*)
-			echo "Unknown argument: $1" >&2
+			# The error goes after the long usage text: sandboxd host apply
+			# reports only the end of this script's output.
 			usage
+			echo "Unknown argument: $1" >&2
 			exit 1
 			;;
 	esac

@@ -285,7 +285,7 @@ func TestRunHostCLI(t *testing.T) {
 	n := newCLINode(t)
 	orig := hostApplyScript
 	t.Cleanup(func() { hostApplyScript = orig })
-	hostApplyScript = []byte("#!/usr/bin/env bash\n\t\t--domain)\n")
+	hostApplyScript = []byte("#!/usr/bin/env bash\n\t\t--domain)\n\t\t\tDOMAIN=\"$2\"\n\t\t\tshift 2\n\t\t\t;;\n")
 	if err := os.WriteFile(n.paths.NodeJSON, []byte(`{"format": 1, "domain": "sb.example.com"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}

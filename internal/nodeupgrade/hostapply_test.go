@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/aerol-ai/microvm/scripts"
 )
 
 // A script that knows these flags, as install.sh's case arms spell them.
@@ -86,6 +90,125 @@ func TestHostApplyRunsTheScriptWithBash(t *testing.T) {
 	if got := readFile(t, filepath.Join(dir, "argv")); got != "[--config-only][--node-name][a b $(c)]" {
 		t.Fatalf("argv = %s", got)
 	}
+}
+
+// A saved value goes on the command line only in the shape its flag takes,
+// read from the flag's case arm the way install.sh's parser reads it. A
+// value the flag cannot carry is left out: install.sh reads node.json itself.
+func TestNodeSettingsArgsFollowTheFlagShape(t *testing.T) {
+	cases := []struct {
+		name string
+		node string
+		want []string
+	}{
+		{name: "auto switch", node: `{"with_isolate": "auto"}`},
+		{name: "switch saved as text", node: `{"with_gvisor": "true"}`},
+		{name: "number for a switch", node: `{"with_gvisor": 1}`},
+		{name: "true for a value flag", node: `{"domain": true}`},
+		{name: "switch on", node: `{"with_gvisor": true}`, want: []string{"--with-gvisor"}},
+		{name: "value", node: `{"domain": "sb.example.com"}`, want: []string{"--domain", "sb.example.com"}},
+		{name: "number", node: `{"idle_timeout_min": 0}`, want: []string{"--idle-timeout-min", "0"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := filepath.Join(t.TempDir(), "node.json")
+			writeFile(t, node, []byte(tc.node))
+			got, err := nodeSettingsArgs(node, []byte(fakeInstallSh))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Join(got, "\x00") != strings.Join(tc.want, "\x00") {
+				t.Fatalf("args = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// nodeSettingRe reads install.sh's NODE_SETTINGS table (VARIABLE:--flag:kind).
+var nodeSettingRe = regexp.MustCompile(`(?m)^\t[A-Z0-9_]+:(--[a-z0-9-]+):(string|bool|auto)$`)
+
+// Every setting install.sh saves has a flag whose arm matches its kind: a
+// string takes a value, a bool or auto setting is a switch. host apply reads
+// the shape from the arm, so this keeps the arm and the kind in step.
+func TestInstallShSettingFlagsMatchTheirKinds(t *testing.T) {
+	entries := nodeSettingRe.FindAllSubmatch(scripts.InstallSh, -1)
+	if len(entries) < 20 {
+		t.Fatalf("found %d NODE_SETTINGS entries; did the table's format change?", len(entries))
+	}
+	for _, e := range entries {
+		flag, kind := string(e[1]), string(e[2])
+		arm, ok := flagArm(scripts.InstallSh, flag)
+		if !ok {
+			t.Errorf("%s: install.sh has no case arm for it", flag)
+			continue
+		}
+		if takes := strings.Contains(arm, "shift 2"); takes != (kind == "string") {
+			t.Errorf("%s: kind %s, but its arm takes a value = %v", flag, kind, takes)
+		}
+	}
+}
+
+// The live failure: node.json as install.sh writes it on a --domain node,
+// ingress_proxy_routing saved as "auto", went to install.sh as
+// "--ingress-proxy-routing auto" and stopped it at "Unknown argument: auto".
+// Every saved setting goes through the real script's flag parser here;
+// --help after them stops the script once the parser has taken them all.
+// The tools that could install anything are stubs, should --help ever stop
+// stopping it.
+func TestHostApplyArgsParseInTheRealInstallSh(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not found")
+	}
+	stubs := t.TempDir()
+	for _, tool := range []string{"curl", "wget", "launchctl", "systemctl", "apt-get", "sudo", "docker", "brew", "go", "tar", "unzip"} {
+		writeFile(t, filepath.Join(stubs, tool), []byte("#!/bin/sh\necho \"blocked: $0\" >&2\nexit 97\n"))
+		if err := os.Chmod(filepath.Join(stubs, tool), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, auto := range []string{`"auto"`, "true", "false"} {
+		t.Run(auto, func(t *testing.T) {
+			dir := t.TempDir()
+			var b strings.Builder
+			b.WriteString(`{"format": 1`)
+			for _, e := range nodeSettingRe.FindAllSubmatch(scripts.InstallSh, -1) {
+				key := strings.ReplaceAll(strings.TrimPrefix(string(e[1]), "--"), "-", "_")
+				value := `"x"`
+				switch string(e[2]) {
+				case "bool":
+					value = "true"
+				case "auto":
+					value = auto
+				}
+				fmt.Fprintf(&b, ",\n  %q: %s", key, value)
+			}
+			b.WriteString("\n}\n")
+			node := filepath.Join(dir, "node.json")
+			writeFile(t, node, []byte(b.String()))
+			args, err := nodeSettingsArgs(node, scripts.InstallSh)
+			if err != nil {
+				t.Fatal(err)
+			}
+			script := filepath.Join(dir, "install.sh")
+			writeFile(t, script, scripts.InstallSh)
+			cmd := exec.Command("bash", append(append([]string{script, "--config-only"}, args...), "--help")...)
+			cmd.Dir = dir
+			cmd.Env = []string{"HOME=" + dir, "PATH=" + stubs + string(os.PathListSeparator) + os.Getenv("PATH")}
+			out, err := cmd.CombinedOutput()
+			if err != nil || strings.Contains(string(out), "Unknown argument") || !strings.Contains(string(out), "Usage: install.sh") {
+				t.Fatalf("install.sh --config-only %q --help = %v:\n%s", args, err, tailLines(string(out), 5))
+			}
+		})
+	}
+}
+
+// tailLines is the last n lines of s.
+func tailLines(s string, n int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
 }
 
 func TestHostApplyFailures(t *testing.T) {
