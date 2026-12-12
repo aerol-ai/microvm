@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	fcruntime "github.com/aerol-ai/microvm/internal/runtime/firecracker"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -632,6 +633,68 @@ func TestRun_PlatformVolumesS3(t *testing.T) {
 
 	if err := runWithAutoCancel(t, 150*time.Millisecond, nil); err != nil {
 		t.Fatalf("Run returned error: %v", err)
+	}
+}
+
+// The binary is probed once at boot on a Firecracker node, before Run
+// reports serving, and never on a node without Firecracker.
+func TestRun_ProbesFirecrackerOnlyWhenEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		want    int32
+	}{
+		{name: "firecracker on", enabled: true, want: 1},
+		{name: "firecracker off", enabled: false, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths := setBaseRunEnv(t)
+			if tc.enabled {
+				t.Setenv("SB_ENABLE_FIRECRACKER", "true")
+				t.Setenv("SB_FIRECRACKER_BINARY", "/bin/true")
+				t.Setenv("SB_JAILER_BINARY", "/bin/true")
+				t.Setenv("SB_FIRECRACKER_KERNEL", paths.firecrackerKernel)
+				t.Setenv("SB_FIRECRACKER_RUN_DIR", paths.firecrackerRunDir)
+				t.Setenv("SB_FIRECRACKER_TEMPLATES_DIR", paths.templatesDir)
+				t.Setenv("SB_FIRECRACKER_USE_JAILER", "false")
+				t.Setenv("SB_FIRECRACKER_TAP_BASE_CIDR", "172.19.0.0/30")
+				t.Setenv("SB_FIRECRACKER_TAP_POOL_SIZE", "1")
+				t.Setenv("SB_FIRECRACKER_SKOPEO_BIN", "/bin/true")
+				t.Setenv("SB_FIRECRACKER_UMOCI_BIN", "/bin/true")
+				t.Setenv("SB_FIRECRACKER_MKFS_BIN", "/bin/true")
+			}
+			var calls atomic.Int32
+			var servingInProbe atomic.Bool
+			sock := filepath.Join(shortDir(t), "live.sock")
+			t.Setenv("SB_LIVENESS_SOCKET", sock)
+			old := probeFirecrackerAtBoot
+			// A slow probe: Run must wait for it, so it reports serving
+			// only after the probe returns. Serving seen at any point in
+			// the probe means Run did not wait (it ran the probe on the
+			// side, say).
+			probeFirecrackerAtBoot = func(d *fcruntime.Driver, ctx context.Context) {
+				calls.Add(1)
+				old(d, ctx)
+				for end := time.Now().Add(200 * time.Millisecond); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+					if livezServing(sock) {
+						servingInProbe.Store(true)
+						return
+					}
+				}
+			}
+			t.Cleanup(func() { probeFirecrackerAtBoot = old })
+
+			served, err := runUntilServing(t, 0, nil, nil)
+			if err != nil || !served {
+				t.Fatalf("Run = %v, served %v", err, served)
+			}
+			if got := calls.Load(); got != tc.want {
+				t.Fatalf("the binary was probed %d times at boot, want %d", got, tc.want)
+			}
+			if servingInProbe.Load() {
+				t.Fatal("Run reported serving before the probe returned")
+			}
+		})
 	}
 }
 

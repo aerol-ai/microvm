@@ -74,9 +74,7 @@ func (d *Driver) configureGuestCPU(ctx context.Context, client VMMClient) error 
 // vmNestedVirt is the record of a running VM: what its stop snapshot
 // saves. Unknown for a VM a release before the record started.
 func (d *Driver) vmNestedVirt(sandboxID string) firecracker.NestedVirt {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.nestedVirt[sandboxID]
+	return d.vmFactsOf(sandboxID).NestedVirt
 }
 
 // noteKeptNestedVirt logs and counts the start of a stopped sandbox whose
