@@ -1059,11 +1059,20 @@ jobs:
       # The publish step below appends GitHub's list of merged pull requests
       # (## What's Changed) to the body, and does so before it uploads. A
       # re-run after a failed upload or a failed "Mark the release as latest"
-      # would append it a second time. So cut the body at its first line
+      # would append it a second time. So this cuts the body at its first line
       # starting "## What's Changed", as the docs changelog does
-      # (docs/src/utils/release-notes.mjs splitNotes), and drop the blank
-      # lines left at its end. On a first run the body holds only the
-      # written notes and this saves nothing.
+      # (docs/src/utils/release-notes.mjs splitNotes), and drops the blank
+      # lines left at its end. A release with no merged pull requests gets no
+      # heading, only a closing "**Full Changelog**: .../compare/..." line, so
+      # with no heading it cuts such lines at the end instead.
+      # It cuts only GitHub's own lines: the heading, "## New Contributors",
+      # "* ... in https://github.com/<repo>/pull/N", the Full Changelog line
+      # and blanks (every line it would remove from the 45 releases up to
+      # v0.7.9 has that shape). Anything else there is a maintainer's text
+      # (written below the list, a heading of their own that starts the same,
+      # the heading inside a code block), so it warns and saves nothing. It
+      # prints the body first, so text a cut removed can be copied back. On a
+      # first run the body holds only the written notes and it saves nothing.
       # integration-tests/safety TestReleaseWorkflowCutsAnEarlierList runs it.
       - name: Remove the list of merged pull requests an earlier run added
         shell: bash
@@ -1074,15 +1083,61 @@ jobs:
           body="$RUNNER_TEMP/release-body.md"
           cut="$RUNNER_TEMP/release-body-cut.md"
           gh release view "$VERSION" --json body --jq .body > "$body"
-          awk '
-            /^## What'\''s Changed/ { found = 1; exit }
+          # No line of the body is read as a workflow command.
+          token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          echo "::group::The release body before this step"
+          echo "::stop-commands::$token"
+          cat "$body"
+          printf '\n::%s::\n' "$token"
+          echo "::endgroup::"
+          status=0
+          awk -v gh="https://github.com/$GH_REPO/" '
+            function trim(s) { sub(/[ \t\r]+$/, "", s); return s }
+            function changelog(s, kind,   p, rest) {
+              p = "**Full Changelog**: " gh kind
+              if (substr(s, 1, length(p)) != p) return 0
+              rest = substr(s, length(p) + 1)
+              return rest != "" && rest !~ /[ \t]/
+            }
+            function generated(s,   t, tail) {
+              s = trim(s)
+              if (s == "" || s == "## What'\''s Changed" || s == "## New Contributors") return 1
+              if (substr(s, 1, 2) == "* " && s ~ /[0-9]$/) {
+                t = s
+                sub(/[0-9]+$/, "", t)
+                tail = " in " gh "pull/"
+                if (length(t) > length(tail) + 2 && substr(t, length(t) - length(tail) + 1) == tail) return 1
+              }
+              return changelog(s, "compare/") || changelog(s, "commits/")
+            }
             { line[++n] = $0 }
             END {
-              if (!found) { for (i = 1; i <= n; i++) print line[i]; exit }
-              while (n > 0 && line[n] ~ /^[ \t\r]*$/) n--
+              for (start = 1; start <= n; start++) if (line[start] ~ /^## What'\''s Changed/) break
+              if (start > n) {
+                start = 0
+                for (i = n; i >= 1; i--) {
+                  if (trim(line[i]) == "") continue
+                  if (!changelog(trim(line[i]), "compare/")) break
+                  start = i
+                }
+              }
+              if (start == 0) { for (i = 1; i <= n; i++) print line[i]; exit }
+              for (i = start; i <= n; i++) {
+                if (!generated(line[i])) {
+                  print "line " i " is not in the shape of the generated list: " line[i] > "/dev/stderr"
+                  exit 3
+                }
+              }
+              n = start - 1
+              while (n > 0 && trim(line[n]) == "") n--
               for (i = 1; i <= n; i++) print line[i]
             }
-          ' "$body" > "$cut"
+          ' "$body" > "$cut" || status=$?
+          if [ "$status" -eq 3 ]; then
+            echo "::warning title=Release notes left alone::After its first '## What's Changed' line (or in its closing Full Changelog lines) the release body has text GitHub did not generate, so this step changes nothing. If a re-run left two lists, remove one by hand with gh release edit; the body is printed above."
+            exit 0
+          fi
+          [ "$status" -eq 0 ] || exit "$status"
           if cmp -s "$body" "$cut"; then
             echo "The release body has no list of merged pull requests yet."
             exit 0

@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -72,10 +73,12 @@ func TestReleaseWorkflowKeepsTheWrittenNotes(t *testing.T) {
 // a file. A re-run of the job after a failed upload or a failed "Mark the
 // release as latest" step would list the merged pull requests twice. A
 // step before it cuts the body at its first "## What's Changed" line, the
-// line the docs changelog cuts at (docs/src/utils/release-notes.mjs), and
-// saves the body only when that changed it. This runs that step's script
-// against a fake gh, so the first-run case (written notes only) is proved
-// to save nothing.
+// line the docs changelog cuts at (docs/src/utils/release-notes.mjs), or,
+// with no such line, at the "**Full Changelog**" lines a release with no
+// merged pull requests gets. It cuts only lines in the shape GitHub writes
+// them; when a maintainer's text is among them it warns and saves nothing.
+// It prints the body before anything else. This runs that step's script
+// against a fake gh.
 func TestReleaseWorkflowCutsAnEarlierList(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available")
@@ -98,85 +101,91 @@ func TestReleaseWorkflowCutsAnEarlierList(t *testing.T) {
 		t.Errorf("the cut step's env = %v; gh needs GH_TOKEN and GH_REPO", step.Env)
 	}
 
+	// The shapes GitHub writes, as on every published release up to v0.7.9.
+	const (
+		notes     = "## Features in v1.2.3\n\n- A.\n"
+		changelog = "**Full Changelog**: https://github.com/aerol-ai/microvm/compare/v1.2.2...v1.2.3"
+		list      = "## What's Changed\n" +
+			"* fix(api): keep `x` in https://example.com/doc by @a in https://github.com/aerol-ai/microvm/pull/41\n" +
+			"* build(deps): bump y from 1 to 2 by @dependabot[bot] in https://github.com/aerol-ai/microvm/pull/42\n\n" +
+			"## New Contributors\n* @a made their first contribution in https://github.com/aerol-ai/microvm/pull/41\n\n" +
+			changelog
+	)
 	for _, tc := range []struct {
 		name string
 		body string
-		// edit says the step must save the body, as notes.
-		edit  bool
-		notes string
+		// edit says the step must save the body, as want; warn, that it
+		// must leave the body alone and warn.
+		edit bool
+		want string
+		warn bool
 	}{
+		{name: "first run: the written notes only", body: "## Features in v1.2.3\n\nLead.\n\n### Highlights\n\n- **A.** B.\n\n---\n\n### Upgrade notes\n\n- C."},
+		{name: "first run: written notes that end in blank lines", body: notes + "\n\n"},
+		{name: "one list from an earlier run", body: notes + "\n" + list, edit: true, want: notes},
+		{name: "two lists from two earlier runs", body: notes + "\n" + list + "\n\n" + list + "\n", edit: true, want: notes},
 		{
-			name: "first run: the written notes only",
-			body: "## Features in v1.2.3\n\nLead.\n\n### Highlights\n\n- **A.** B.\n\n---\n\n### Upgrade notes\n\n- C.",
+			name: "Windows line ends",
+			body: strings.ReplaceAll(notes+"\n"+list+"\n", "\n", "\r\n"),
+			edit: true,
+			want: strings.ReplaceAll(notes, "\n", "\r\n"),
 		},
-		{
-			name: "first run: written notes that end in blank lines",
-			body: "## Features in v1.2.3\n\n- A.\n\n\n",
-		},
-		{
-			name:  "one list from an earlier run",
-			body:  "## Features in v1.2.3\n\n- A.\n\n## What's Changed\n* fix: x by @a in https://github.com/aerol-ai/microvm/pull/1\n\n## New Contributors\n* @a made their first contribution\n\n**Full Changelog**: https://github.com/aerol-ai/microvm/compare/v1.2.2...v1.2.3",
-			edit:  true,
-			notes: "## Features in v1.2.3\n\n- A.\n",
-		},
-		{
-			name:  "two lists from two earlier runs",
-			body:  "## Features in v1.2.3\n\n- A.\n\n## What's Changed\n* x\n\n**Full Changelog**: u\n\n## What's Changed\n* x\n\n**Full Changelog**: u\n",
-			edit:  true,
-			notes: "## Features in v1.2.3\n\n- A.\n",
-		},
-		{
-			name:  "Windows line ends",
-			body:  "## Features in v1.2.3\r\n\r\n- A.\r\n\r\n## What's Changed\r\n* x\r\n",
-			edit:  true,
-			notes: "## Features in v1.2.3\r\n\r\n- A.\r\n",
-		},
-		{
-			name:  "a heading with more after it, as the docs cut it",
-			body:  "- A.\n## What's Changed since v1.2.2\n* x\n",
-			edit:  true,
-			notes: "- A.\n",
-		},
-		{
-			name:  "the list and nothing written",
-			body:  "## What's Changed\n* x\n",
-			edit:  true,
-			notes: "",
-		},
-		{
-			name: "a deeper heading is not the list",
-			body: "- A.\n\n### What's Changed in the API\n\n- B.\n",
-		},
-		{
-			name: "the heading's text inside a line is not the list",
-			body: "- Leave out `## What's Changed`: the workflow adds it.\n",
-		},
-		{
-			name: "an empty body",
-			body: "",
-		},
+		{name: "the list and nothing written", body: list + "\n", edit: true, want: ""},
+		{name: "no merged pull requests: one Full Changelog line", body: notes + "\n" + changelog, edit: true, want: notes},
+		{name: "no merged pull requests: two runs' lines", body: notes + "\n" + changelog + "\n\n" + changelog + "\n", edit: true, want: notes},
+		{name: "a Full Changelog line with text after it is written", body: "- A.\n\n" + changelog + "\n\n- B.\n"},
+		{name: "another repository's Full Changelog line is written", body: "- A.\n\n**Full Changelog**: https://github.com/other/repo/compare/v1...v2\n"},
+		{name: "a deeper heading is not the list", body: "- A.\n\n### What's Changed in the API\n\n- B.\n"},
+		{name: "the heading's text inside a line is not the list", body: "- Leave out `## What's Changed`: the workflow adds it.\n"},
+		{name: "an empty body", body: ""},
+		// A maintainer's text after the cut line stays, with a warning.
+		{name: "text written below the list", body: notes + "\n" + list + "\n\nThanks to everyone who tested this release.\n", warn: true},
+		{name: "a written heading that starts the same", body: "- A.\n\n## What's Changed for operators\n\n- Rotate the keys.\n", warn: true},
+		{name: "the heading inside a code block", body: "- A.\n\n```markdown\n## What's Changed\n* fix: x by @a in https://github.com/aerol-ai/microvm/pull/1\n```\n\n- B.\n", warn: true},
+		{name: "another repository's pull request in the list", body: notes + "\n## What's Changed\n* fix: x by @a in https://github.com/other/repo/pull/1\n", warn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			edit, notes, view := runReleaseNotesCut(t, step.Run, tc.body)
-			if want := "release\nview\nv1.2.3\n--json\nbody\n--jq\n.body\n"; view != want {
-				t.Errorf("gh release view got args:\n%s\nwant:\n%s", view, want)
+			run := runReleaseNotesCut(t, step.Run, tc.body)
+			if want := "release\nview\nv1.2.3\n--json\nbody\n--jq\n.body\n"; run.viewArgs != want {
+				t.Errorf("gh release view got args:\n%s\nwant:\n%s", run.viewArgs, want)
 			}
-			if edit != tc.edit {
-				t.Fatalf("saved the body = %v, want %v (notes %q)", edit, tc.edit, notes)
+			if run.edited != tc.edit {
+				t.Fatalf("saved the body = %v, want %v (notes %q)\n%s", run.edited, tc.edit, run.notes, run.output)
 			}
-			if tc.edit && notes != tc.notes {
-				t.Errorf("saved notes:\n%q\nwant:\n%q", notes, tc.notes)
+			if tc.edit && run.notes != tc.want {
+				t.Errorf("saved notes:\n%q\nwant:\n%q", run.notes, tc.want)
+			}
+			if warned := strings.Contains(run.output, "::warning title=Release notes left alone::"); warned != tc.warn {
+				t.Errorf("warned = %v, want %v:\n%s", warned, tc.warn, run.output)
+			}
+			// The body is in the log, untouched and never read as a
+			// workflow command, before the step can change it.
+			m := regexp.MustCompile(`(?s)::group::The release body before this step\n::stop-commands::([0-9a-f]{32})\n(.*)\n::([0-9a-f]{32})::\n::endgroup::\n`).FindStringSubmatch(run.output)
+			if m == nil || m[1] != m[3] {
+				t.Fatalf("the step did not print the body in a group with workflow commands stopped:\n%s", run.output)
+			}
+			if m[2] != tc.body+"\n" {
+				t.Errorf("printed body %q, want %q", m[2], tc.body+"\n")
+			}
+			if i := strings.Index(run.output, "fake gh: release edit"); i >= 0 && i < strings.Index(run.output, "::endgroup::") {
+				t.Errorf("the step edited the release before it printed the body:\n%s", run.output)
 			}
 		})
 	}
 }
 
+// releaseNotesCutRun is what one run of the cut step did.
+type releaseNotesCutRun struct {
+	edited   bool   // it ran gh release edit
+	notes    string // the notes it passed
+	viewArgs string // gh release view's arguments, one per line
+	output   string // its log
+}
+
 // runReleaseNotesCut runs script as GitHub runs a bash step, with VERSION
-// v1.2.3 and a fake gh whose release view prints body the way gh's --jq
-// prints a string (with a newline after it). It reports whether the script
-// ran gh release edit, the notes it passed, and gh release view's
-// arguments, one per line.
-func runReleaseNotesCut(t *testing.T, script, body string) (edited bool, notes, viewArgs string) {
+// v1.2.3, GH_REPO aerol-ai/microvm and a fake gh whose release view prints
+// body the way gh's --jq prints a string (with a newline after it).
+func runReleaseNotesCut(t *testing.T, script, body string) releaseNotesCutRun {
 	t.Helper()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "bin")
@@ -194,6 +203,7 @@ case "$1 $2" in
 	;;
 "release edit")
 	[[ "$3" == v1.2.3 && "$4" == --notes-file && $# -eq 5 ]] || { echo "unexpected gh release edit $*" >&2; exit 1; }
+	echo "fake gh: release edit"
 	cp "$5" "$FAKE_GH_DIR/notes"
 	;;
 *)
@@ -213,20 +223,24 @@ esac
 	// GitHub runs a step with shell: bash as bash --noprofile --norc -eo pipefail {0}.
 	cmd := exec.Command("bash", "--noprofile", "--norc", "-eo", "pipefail", filepath.Join(dir, "step.sh"))
 	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"FAKE_GH_DIR="+dir, "VERSION=v1.2.3", "RUNNER_TEMP="+runnerTemp)
-	if out, err := cmd.CombinedOutput(); err != nil {
+		"FAKE_GH_DIR="+dir, "VERSION=v1.2.3", "RUNNER_TEMP="+runnerTemp, "GH_REPO=aerol-ai/microvm")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("the cut step failed: %v\n%s", err, out)
 	}
+	run := releaseNotesCutRun{output: string(out)}
 	view, err := os.ReadFile(filepath.Join(dir, "view-args"))
 	if err != nil {
 		t.Fatalf("the cut step never ran gh release view: %v", err)
 	}
+	run.viewArgs = string(view)
 	saved, err := os.ReadFile(filepath.Join(dir, "notes"))
 	if os.IsNotExist(err) {
-		return false, "", string(view)
+		return run
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	return true, string(saved), string(view)
+	run.edited, run.notes = true, string(saved)
+	return run
 }
