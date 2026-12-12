@@ -35,6 +35,29 @@ type keptBoot struct {
 	loadEnv sbruntime.AdoptEnvLoader
 }
 
+// keptBootWithoutCommand is the warning of a fresh boot that starts a
+// sandbox without its container_command, because the sandbox never ran it.
+const keptBootWithoutCommand = "firecracker start: the guest agent predates container_command, so the sandbox starts without it, as it always ran; create it again from a new template to run the command"
+
+// keptBootRequest is the request a fresh boot boots with. A stored command
+// the boot line cannot carry (models.FirecrackerCommandJSON) was saved
+// before the command's rules: a create has refused one since, and the first
+// release that ran the command on Firecracker (guest_command.go) already
+// had them. Before it, a Firecracker create dropped the command. So this
+// sandbox never ran it, and it starts without, as it always ran, instead
+// of staying stopped. The stored command is unchanged; only this boot
+// leaves it out.
+func (d *Driver) keptBootRequest(sandboxID string, req models.CreateSandboxRequest) models.CreateSandboxRequest {
+	if !d.runsGuestCommand(req) {
+		return req
+	}
+	if _, err := encodeGuestCommand(req.ContainerCommand); err != nil {
+		d.logger.Warn(keptBootWithoutCommand, "sandbox_id", sandboxID, "reason", err.Error())
+		req.ContainerCommand = nil
+	}
+	return req
+}
+
 // bootFromKeptDisks boots a stopped sandbox's VM again from the disks its
 // Stop kept, on the sandbox's own TAP slot: the cold boot Create does, then
 // the same steps after the boot (the network applied again, the env from
@@ -57,6 +80,7 @@ type keptBoot struct {
 // TAP and run dir and gives its share back.
 func (d *Driver) bootFromKeptDisks(ctx context.Context, sandboxID string, b keptBoot) (*models.SandboxRuntimeState, error) {
 	manifest := b.manifest
+	b.req = d.keptBootRequest(sandboxID, b.req)
 	_, _, _, keptRootfs, keptOverlay, _ := d.sandboxSnapshotPaths(sandboxID)
 	if _, err := os.Stat(keptRootfs); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: kept rootfs missing: %w", sandboxID, err)
@@ -210,8 +234,7 @@ func (d *Driver) bootFromKeptDisks(ctx context.Context, sandboxID string, b kept
 			if !errors.Is(err, errGuestCommandPredates) {
 				return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
 			}
-			d.logger.Warn("firecracker start: the guest agent predates container_command, so the sandbox starts without it, as it always ran; create it again from a new template to run the command",
-				"sandbox_id", sandboxID)
+			d.logger.Warn(keptBootWithoutCommand, "sandbox_id", sandboxID)
 		}
 	}
 	d.scheduleToolboxTCPProbe("start", sandboxID, slot, false)
