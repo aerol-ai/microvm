@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -456,19 +457,53 @@ func (f *fakeUpgrade) step() {
 	case upgradewire.StateFinalizing:
 		ro.State, ro.ActiveVersion = upgradewire.StateFinalized, ro.TargetVersion
 	case upgradewire.StateRollingBack:
-		// As the leader's walk (rollout_driver.go, stepTier), workers first:
-		// each node left goes back to the old version and is done, at once
+		// Each node left goes back to the old version and is done, at once
 		// if it already runs it. A skipped node stays skipped.
-		for i := len(ro.Nodes) - 1; i >= 0; i-- {
-			n := &ro.Nodes[i]
-			switch n.State {
-			case upgradewire.NodePending, upgradewire.NodeStaged, upgradewire.NodeUpgrading:
-				n.Version, n.State = ro.PreviousVersion, upgradewire.NodeDone
-				return
-			}
+		if n := f.nextToRollBack(ro); n != nil {
+			n.Version, n.State = ro.PreviousVersion, upgradewire.NodeDone
+			return
 		}
 		ro.State = upgradewire.StateRolledBack
 	}
+}
+
+// nextToRollBack is the node a rollback takes next, in the leader's order
+// (rollout_driver.go, tickMoving and stepTier): workers, then ingress, then
+// servers; within a tier by order, then name; the leader last of the
+// servers.
+func (f *fakeUpgrade) nextToRollBack(ro *upgradewire.Rollout) *upgradewire.RolloutNode {
+	leader := ""
+	for _, m := range f.members {
+		if l, _ := m["leader"].(bool); l {
+			leader, _ = m["node_id"].(string)
+		}
+	}
+	tier := map[string]int{"worker": 0, "ingress": 1, "server": 2}
+	var next *upgradewire.RolloutNode
+	for i := range ro.Nodes {
+		n := &ro.Nodes[i]
+		switch n.State {
+		case upgradewire.NodePending, upgradewire.NodeStaged, upgradewire.NodeUpgrading:
+		default:
+			continue
+		}
+		if next == nil || cmp.Or(
+			cmp.Compare(tier[n.Role], tier[next.Role]),
+			cmp.Compare(boolInt(n.NodeID == leader), boolInt(next.NodeID == leader)),
+			cmp.Compare(n.Order, next.Order),
+			cmp.Compare(n.NodeID, next.NodeID),
+		) < 0 {
+			next = n
+		}
+	}
+	return next
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func countDone(ro *upgradewire.Rollout, role string) int {
