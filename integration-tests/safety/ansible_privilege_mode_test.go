@@ -309,7 +309,7 @@ func TestAnsibleRefusesANodeInAnotherMode(t *testing.T) {
 		"config/cluster.yml",
 		// Terraform reads the same file, and a new privilege_mode there
 		// replaces every node it built.
-		"On a cluster built with Terraform, use the first way.",
+		"On a cluster built with Terraform, run install.sh again and leave the file as it is.",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("the refusal does not name %q:\n%s", want, msg)
@@ -372,14 +372,14 @@ func TestAnsibleRefusesANodeInAnotherMode(t *testing.T) {
 			"run install.sh on the node again with --privilege-mode single",
 			"It stops the root helper and gives sandboxd's files back to root.",
 			`if all your nodes already run split, set privilege_mode: "split" in config/cluster.yml to match.`,
-			"On a cluster built with Terraform, use the first way. Terraform reads the same file. A new privilege_mode there replaces every node at the next terraform apply, and the sandboxes on them are lost. Then run this play again.",
+			"On a cluster built with Terraform, run install.sh again and leave the file as it is. Terraform reads the same file. A new privilege_mode there replaces every node at the next terraform apply, and the sandboxes on them are lost. Then run this play again.",
 		}, not: []string{"It makes the users"}},
 		"single_node_split_fleet": {want: []string{
 			"runs in privilege mode single, but config/cluster.yml asks for split.",
 			"run install.sh on the node again with --privilege-mode split",
 			"It makes the users, both units and the root helper, and moves the files' owners.",
 			`if all your nodes already run single, set privilege_mode: "single" in config/cluster.yml to match.`,
-			"On a cluster built with Terraform, use the first way.",
+			"On a cluster built with Terraform, run install.sh again and leave the file as it is.",
 		}, not: []string{"From v0.7.9", "back to root"}},
 		"split_node_split_fleet":   {},
 		"single_node_single_fleet": {},
