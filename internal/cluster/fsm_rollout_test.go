@@ -582,3 +582,122 @@ func TestFSMRolloutDeletedNodeLeavesTheRollout(t *testing.T) {
 		t.Fatalf("new rollout over a deleted node: %s", describeNodes(res.Rollout))
 	}
 }
+
+// forwardCmd is the same apply again, as the leader writes it after a
+// failed or stopped rollback (ApplyRollout).
+func forwardCmd() command {
+	cmd := applyCmd("again", "v2")
+	cmd.RolloutCmd.Forward = true
+	return cmd
+}
+
+// Issue #1795: the same apply after a rollback failed. An entry with
+// Forward turns the rollout toward its target and stages every node again,
+// one mid-restart excepted. One without it (every entry written before the
+// field) restages the rollback as it always did, so a replay applies an
+// old log as it first applied. Forward on a restage that is already an
+// upgrade changes nothing, and every cut of the log through a snapshot
+// reaches the same record.
+func TestFSMRolloutApplyAfterFailedRollback(t *testing.T) {
+	nodes := append(twoNodes(), &RolloutNodeRecord{NodeID: "w2", Tier: rolloutTierWorker, Arch: "amd64", State: upgradewire.NodePending, Order: 3, Batch: 1})
+	failedRollback := []command{applyCmd("r1", "v2", nodes...)}
+	for _, id := range []string{"s1", "w1", "w2"} {
+		failedRollback = append(failedRollback, nodeCmd(RolloutNodeUpdate{RolloutID: "r1", NodeID: id, State: upgradewire.NodeDone, Version: "v2"}, 11))
+	}
+	failedRollback = append(failedRollback,
+		eventCmd("r1", evStop, 12),
+		eventCmd("r1", evRollback, 13),
+		nodeCmd(RolloutNodeUpdate{RolloutID: "r1", NodeID: "w1", State: upgradewire.NodeUpgrading, Op: "r1-b1", DeadlineUnixNano: 900}, 14),
+		nodeCmd(RolloutNodeUpdate{RolloutID: "r1", NodeID: "w2", State: upgradewire.NodeUpgrading, Op: "r1-b1", DeadlineUnixNano: 900}, 14),
+		nodeCmd(RolloutNodeUpdate{RolloutID: "r1", NodeID: "w2", State: upgradewire.NodeDone, Version: "v1"}, 15),
+		nodeCmd(RolloutNodeUpdate{RolloutID: "r1", NodeID: "s1", State: upgradewire.NodeFailed, Error: "boom"}, 16),
+		eventCmd("r1", evNodeFailed, 17),
+	)
+	run := func(t *testing.T, log []command) *placementFSM {
+		t.Helper()
+		f := newPlacementFSM()
+		for i, cmd := range log {
+			if err := asApplyErr(applyDenyLogAt(t, f, uint64(i+1), cmd)); err != nil {
+				t.Fatalf("entry %d: %v", i+1, err)
+			}
+		}
+		return f
+	}
+	if r := run(t, failedRollback).rollout; r.State != upgradewire.StateFailed || r.Direction != upgradewire.DirectionRollback || r.Attempt != 1 {
+		t.Fatalf("setup: %s %s attempt %d", r.State, r.Direction, r.Attempt)
+	}
+
+	t.Run("an entry from before Forward restages the rollback", func(t *testing.T) {
+		r := run(t, append(append([]command(nil), failedRollback...), applyCmd("again", "v2"))).rollout
+		if r.State != upgradewire.StateStaging || r.Direction != upgradewire.DirectionRollback || r.Attempt != 2 ||
+			r.Nodes["w2"].State != upgradewire.NodeDone || r.Nodes["s1"].State != upgradewire.NodePending {
+			t.Fatalf("old entry = %s %s attempt %d %s", r.State, r.Direction, r.Attempt, describeNodes(r))
+		}
+	})
+
+	t.Run("Forward turns it toward the target", func(t *testing.T) {
+		log := append(append([]command(nil), failedRollback...), forwardCmd())
+		f := run(t, log)
+		r := f.rollout
+		if r.State != upgradewire.StateStaging || r.Direction != upgradewire.DirectionUpgrade || r.Attempt != 2 || r.Error != "" || r.TargetVersion != "v2" {
+			t.Fatalf("forward = %s %s attempt %d error %q", r.State, r.Direction, r.Attempt, r.Error)
+		}
+		// w2 rolled back to v1 and s1 failed: both stage again. w1 is
+		// still restarting: it keeps its op and deadline, so the
+		// dead-owner loop never fails it over.
+		for _, id := range []string{"s1", "w2"} {
+			if n := r.Nodes[id]; n.State != upgradewire.NodePending || n.Error != "" || n.Op != "" {
+				t.Fatalf("forward %s = %+v", id, n)
+			}
+		}
+		if dl, ok := f.upgradingDeadline("w1"); !ok || dl.UnixNano() != 900 || r.Nodes["w1"].Op != "r1-b1" {
+			t.Fatalf("forward lost w1's restart: %+v", r.Nodes["w1"])
+		}
+		// Its staging is what the node's fence takes now.
+		stage := UpgradeStepRequest{RolloutID: "r1", Step: UpgradeStepStage, Direction: upgradewire.DirectionUpgrade, Version: "v2", Term: 3,
+			Files: nodeFiles(r.Files, "amd64")}
+		if err := checkUpgradeFence("s1", "w2", stage, UpgradeFence{Leader: "s1", Term: 3, Rollout: trimFence(r, "w2")}); err != nil {
+			t.Fatalf("fence refuses the forward staging: %v", err)
+		}
+		// A retry of the apply (its answer lost) finds staging: no entry.
+		if res := rolloutRes(t, applyDenyLogAt(t, f, uint64(len(log)+1), forwardCmd())); res.Changed || res.Verdict.Outcome != outcomeExisting {
+			t.Fatalf("apply again while staging = %+v", res.Verdict)
+		}
+
+		want := rolloutViewOf(f)
+		for cut := 1; cut < len(log); cut++ {
+			prefix := run(t, log[:cut])
+			snap, err := prefix.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			sink := &memSnapshotSink{}
+			if err := snap.Persist(sink); err != nil {
+				t.Fatal(err)
+			}
+			snap.Release()
+			resumed := newPlacementFSM()
+			if err := resumed.Restore(io.NopCloser(bytes.NewReader(sink.Bytes()))); err != nil {
+				t.Fatal(err)
+			}
+			for i := cut; i < len(log); i++ {
+				applyDenyLogAt(t, resumed, uint64(i+1), log[i])
+			}
+			if got := rolloutViewOf(resumed); !reflect.DeepEqual(got, want) {
+				t.Fatalf("cut at %d: resumed %+v\nwant %+v", cut, got.rollout, want.rollout)
+			}
+		}
+	})
+
+	t.Run("Forward on an upgrade restage changes nothing more", func(t *testing.T) {
+		log := []command{
+			applyCmd("r1", "v2", twoNodes()...),
+			nodeCmd(RolloutNodeUpdate{RolloutID: "r1", NodeID: "s1", State: upgradewire.NodeDone, Version: "v2"}, 11),
+			eventCmd("r1", evStop, 12),
+		}
+		plain, fwd := run(t, append(append([]command(nil), log...), applyCmd("again", "v2"))), run(t, append(log, forwardCmd()))
+		if !reflect.DeepEqual(rolloutViewOf(plain), rolloutViewOf(fwd)) || fwd.rollout.Nodes["s1"].State != upgradewire.NodeDone {
+			t.Fatalf("forward on an upgrade = %+v\nplain %+v", fwd.rollout, plain.rollout)
+		}
+	})
+}

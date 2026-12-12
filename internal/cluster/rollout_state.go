@@ -51,6 +51,8 @@ const (
 	outcomeNew = "new"
 	// outcomeRestage sends a failed or stopped rollout back to staging with
 	// the same target: the same record, its unfinished nodes pending again.
+	// A rollback goes forward again only when the entry says so
+	// (RolloutCommand.Forward), and then its done nodes stage again too.
 	outcomeRestage = "restage"
 	// outcomeExisting answers apply with the current rollout, unchanged
 	// (200).
