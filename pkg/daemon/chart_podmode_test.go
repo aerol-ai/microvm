@@ -60,7 +60,9 @@ func chartValueSets() []chartValueSet {
 			"--set", "worker.firecracker.nitroParkedPool[0].count=2"}},
 		{"single Firecracker Nitro confidential", []string{"--set", "worker.firecracker.enabled=true", "--set", "worker.firecracker.backend=nitro",
 			"--set", "worker.firecracker.nitroMode=confidential"}},
-		{"single external storage, no moves", []string{"--set", "worker.externalStorage.enabled=true", "--set", "worker.gvisor.checkpointMoves=false"}},
+		// Single named: it records single mode's F13 pieces, which a split
+		// render leaves out (the root helper mounts), whatever the default.
+		{"single external storage, no moves", []string{"--set", "privilegeMode=single", "--set", "worker.externalStorage.enabled=true", "--set", "worker.gvisor.checkpointMoves=false"}},
 		{"split", []string{"--set", "privilegeMode=split"}},
 		{"split edge, hosts, moves", append(append([]string{"--set", "privilegeMode=split", "--set", "worker.gvisor.checkpointMoves=true"}, edge...), hosts...)},
 		{"auto", []string{"--set", "privilegeMode=auto"}},

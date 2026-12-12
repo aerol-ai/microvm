@@ -45,16 +45,35 @@ values, and a chart from before this value had none. */ -}}
 worker template says now; an upgrade whose template cannot be read (helm
 upgrade --dry-run=client) keeps single, the mode of every install made
 before this value. A new install gets split unless a value needs single.
-helm template cannot read the cluster, so it renders auto as a new install:
-GitOps tools that render with helm template should set the mode, not auto. */ -}}
+A render that cannot see the cluster is single too: helm template, so Argo
+CD, renders every sync as an install, and an install made before 0.7.9
+would turn split as its pods are made again. helm install and upgrade (the
+CLI, Flux's helm-controller) see the cluster and tell a new install from
+one that exists. */ -}}
 {{- define "aerolvm.autoPrivilegeMode" -}}
 {{- $previous := include "aerolvm.previousPrivilegeMode" .root -}}
 {{- if $previous -}}
 {{- $previous -}}
-{{- else if or .root.Release.IsUpgrade .gaps -}}
+{{- else if or .root.Release.IsUpgrade .gaps (not (include "aerolvm.seesCluster" .root)) -}}
 single
 {{- else -}}
 split
+{{- end -}}
+{{- end -}}
+
+{{- /* aerolvm.seesCluster is "true" when this render reads a live cluster,
+"" when lookup answers nothing (helm template, --dry-run=client). Every
+namespace has the ConfigMap kube-root-ca.crt (Kubernetes 1.21 and later),
+and reading a ConfigMap in the release's namespace is a right the
+pod-templates lookup needs already, so a user whose rights stop at that
+namespace installs as before. helm install --create-namespace renders
+before it makes the namespace, so then the kube-system Namespace answers:
+whoever may make a namespace may read one. */ -}}
+{{- define "aerolvm.seesCluster" -}}
+{{- if lookup "v1" "ConfigMap" .Release.Namespace "kube-root-ca.crt" -}}
+true
+{{- else if lookup "v1" "Namespace" "" "kube-system" -}}
+true
 {{- end -}}
 {{- end -}}
 
@@ -152,9 +171,16 @@ split and ignores the value. */ -}}
 {{- $previous := "" -}}
 {{- if .Release.IsUpgrade }}{{ $previous = include "aerolvm.previousPrivilegeMode" . }}{{ end -}}
 {{- if and (eq (toString .Values.privilegeMode) "auto") (eq $mode "single") (not .Release.IsUpgrade) }}
+{{- if include "aerolvm.splitGaps" . | trim }}
 
 privilegeMode auto chose single, because split cannot run with these values yet:
 {{ include "aerolvm.splitGaps" . | trim | indent 2 }}
+{{- else if not (include "aerolvm.seesCluster" .) }}
+
+privilegeMode auto chose single: this render cannot read the cluster, so it
+cannot tell a new install from one made before 0.7.9. For split, set
+privilegeMode: split.
+{{- end }}
 {{- end }}
 {{- if eq $mode "split" }}
 

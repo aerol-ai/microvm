@@ -25,11 +25,12 @@ mode: single
 #   auto    the default from 0.7.9 (D22): split for a new install, unless a
 #           value needs single (Firecracker, for one); NOTES.txt then says
 #           which. An upgrade keeps the mode the workers have now, so an
-#           install made before 0.7.9 stays single. helm template cannot see
-#           the cluster and renders auto as a new install: when a GitOps tool
-#           (Argo CD) or the EKS add-on renders the chart, set the mode itself,
-#           single for an install made before 0.7.9. Images you build yourself
-#           carry an unsigned helper, which split refuses: set single.
+#           install made before 0.7.9 stays single. A render that cannot
+#           see the cluster (helm template, so Argo CD) cannot tell a new
+#           install from an old one and renders single: set split there for
+#           a new install. helm install and upgrade (Flux too) see it. Images
+#           you build yourself carry an unsigned helper, which split
+#           refuses: set single.
 # A pod gets its mode when it is made. A change reaches each worker when the
 # worker is replaced (cluster mode: decommission it; single mode: delete the
 # pod), which ends its sandboxes. Workers in the two modes work side by side.

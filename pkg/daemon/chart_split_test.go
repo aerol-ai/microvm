@@ -996,15 +996,17 @@ func TestChartSingleHasNoSplit(t *testing.T) {
 }
 
 // TestChartPrivilegeModeDefault: privilegeMode's default is auto (T4, D22).
-// A new install renders split, in single and in cluster mode; a value
-// split cannot run with (Firecracker in a worker pod) falls back to single
-// and the notes say why, so a default install that rendered yesterday
-// still renders; an upgrade whose old worker template cannot be read
-// (helm upgrade --dry-run=client, here --is-upgrade) keeps single, the mode
-// of every install made before the default moved; and pod mode, which has
-// no root work, says nothing of it. The upgrade that reads the old template
-// is _privilegemode.tpl's lookup, which needs a cluster
-// (integration-tests/k8s/split.sh).
+// A new install on a cluster renders split, in single and in cluster mode,
+// with its namespace there already or made by helm install
+// --create-namespace; a value split cannot run with (Firecracker in a
+// worker pod) falls back to single and the notes say why, so a default
+// install that rendered yesterday still renders; an upgrade whose old
+// worker template cannot be read (helm upgrade --dry-run=client, here
+// --is-upgrade) keeps single, the mode of every install made before the
+// default moved; a render that cannot see the cluster (helm template, so
+// Argo CD) is single, since it cannot tell a new install from an old one;
+// and pod mode, which has no root work, says nothing of it. The upgrade
+// that reads the old template is TestChartAutoUpgradeKeepsTheWorkersMode.
 func TestChartPrivilegeModeDefault(t *testing.T) {
 	helm := chartHelm(t)
 	values, err := os.ReadFile(filepath.Join("..", "..", "charts", "aerolvm", "values.yaml"))
@@ -1014,24 +1016,34 @@ func TestChartPrivilegeModeDefault(t *testing.T) {
 	if !regexp.MustCompile(`(?m)^privilegeMode: auto$`).Match(values) {
 		t.Fatal("charts/aerolvm/values.yaml: privilegeMode's default is not auto")
 	}
+	offline := filepath.Join("..", "..", "charts", "aerolvm")
+	live, made := chartOnACluster(t, "", "", namespaceExists), chartOnACluster(t, "", "", namespaceMade)
 	cluster := func(flags ...string) []string { return append(slices.Clone(chartClusterFlags), flags...) }
 	fc := []string{"--set", "worker.firecracker.enabled=true"}
 	for _, tc := range []struct {
 		name  string
+		chart string
 		flags []string
 		want  string // the agent's SB_PRIVILEGE_MODE; "" is single
 	}{
-		{"single new install", nil, "split"},
-		{"cluster new install", chartClusterFlags, "split"},
-		{"single upgrade, no template to read", []string{"--is-upgrade"}, ""},
-		{"cluster upgrade, no template to read", cluster("--is-upgrade"), ""},
-		{"single Firecracker", fc, ""},
-		{"cluster Firecracker", cluster(fc...), ""},
-		{"single named", []string{"--set", "privilegeMode=single"}, ""},
-		{"split named on an upgrade", []string{"--set", "privilegeMode=split", "--is-upgrade"}, "split"},
+		{"single new install", live, nil, "split"},
+		{"cluster new install", live, chartClusterFlags, "split"},
+		{"single new install in a namespace helm makes", made, nil, "split"},
+		{"cluster new install in a namespace helm makes", made, chartClusterFlags, "split"},
+		{"single upgrade, no template to read", live, []string{"--is-upgrade"}, ""},
+		{"cluster upgrade, no template to read", live, cluster("--is-upgrade"), ""},
+		{"single Firecracker", live, fc, ""},
+		{"cluster Firecracker", live, cluster(fc...), ""},
+		{"single named", live, []string{"--set", "privilegeMode=single"}, ""},
+		{"split named on an upgrade", live, []string{"--set", "privilegeMode=split", "--is-upgrade"}, "split"},
+		// helm template: Argo CD renders an install made before 0.7.9 this
+		// way on every sync.
+		{"single, render that cannot see the cluster", offline, nil, ""},
+		{"cluster, render that cannot see the cluster", offline, chartClusterFlags, ""},
+		{"split named, render that cannot see the cluster", offline, []string{"--set", "privilegeMode=split"}, "split"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := renderChart(helm, tc.flags...)
+			out, err := renderChartDir(helm, tc.chart, tc.flags...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1043,18 +1055,23 @@ func TestChartPrivilegeModeDefault(t *testing.T) {
 
 	for _, tc := range []struct {
 		name      string
+		chart     string
 		flags     []string
 		want, not []string
 	}{
-		{"new install", nil, []string{"Privilege mode split: each worker's agent container runs as uid 65531"}, []string{"chose single"}},
-		{"Firecracker", fc,
+		{"new install", live, nil, []string{"Privilege mode split: each worker's agent container runs as uid 65531"}, []string{"chose single"}},
+		{"Firecracker", live, fc,
 			[]string{"privilegeMode auto chose single, because split cannot run with these values yet:", "worker.firecracker.enabled is true"},
-			[]string{"Privilege mode split:"}},
-		{"named single", []string{"--set", "privilegeMode=single"}, nil, []string{"chose single", "Privilege mode split:"}},
-		{"pod mode", podClusterFlags, nil, []string{"chose single", "Privilege mode split:", "privilegeMode"}},
+			[]string{"Privilege mode split:", "cannot read the cluster"}},
+		{"render that cannot see the cluster", offline, nil,
+			[]string{"privilegeMode auto chose single: this render cannot read the cluster", "set\nprivilegeMode: split"},
+			[]string{"Privilege mode split:", "because split cannot run"}},
+		{"named single", live, []string{"--set", "privilegeMode=single"}, nil, []string{"chose single", "Privilege mode split:"}},
+		{"named single, render that cannot see the cluster", offline, []string{"--set", "privilegeMode=single"}, nil, []string{"chose single"}},
+		{"pod mode", live, podClusterFlags, nil, []string{"chose single", "Privilege mode split:", "privilegeMode"}},
 	} {
 		t.Run("notes "+tc.name, func(t *testing.T) {
-			notes := renderNotes(t, helm, tc.flags...)
+			notes := renderNotesOf(t, helm, tc.chart, tc.flags...)
 			for _, w := range tc.want {
 				if !strings.Contains(notes, w) {
 					t.Errorf("the notes lack %q:\n%s", w, notes)
@@ -1109,7 +1126,7 @@ func TestChartAutoUpgradeKeepsTheWorkersMode(t *testing.T) {
 			if tc.cluster {
 				kind = "ConfigMap"
 			}
-			dir := chartWithClusterObject(t, kind, renderedDoc(t, old, kind))
+			dir := chartOnACluster(t, kind, renderedDoc(t, old, kind), namespaceExists)
 			out, err := renderChartDir(helm, dir, append(append(slices.Clone(base), tc.flags...), "--is-upgrade")...)
 			if tc.want == "refused" {
 				if err == nil || !strings.Contains(err.Error(), "privilegeMode split cannot run") {
@@ -1140,10 +1157,22 @@ func renderedDoc(t *testing.T, rendered, kind string) string {
 	return ""
 }
 
-// chartWithClusterObject is a copy of the chart whose privilege-mode lookup
-// of kind answers obj, as lookup would on a cluster that holds it; the
-// other lookup answers nothing, as on a cluster without it.
-func chartWithClusterObject(t *testing.T, kind, obj string) string {
+// The namespace a render on a cluster finds: one that exists (it holds the
+// ConfigMap kube-root-ca.crt), or none yet (helm install
+// --create-namespace renders before it makes it; the kube-system
+// Namespace answers).
+const (
+	namespaceExists = true
+	namespaceMade   = false
+)
+
+// chartOnACluster is a copy of the chart whose privilege-mode lookups
+// answer as a live cluster's would, since lookup needs one: the release's
+// namespace as nsExists says, and the worker template of kind answers obj
+// (kind "" for none), as on a cluster that holds it; the other answers
+// nothing. The real chart, rendered by helm template, is the render that
+// cannot see a cluster.
+func chartOnACluster(t *testing.T, kind, obj string, nsExists bool) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "aerolvm")
 	if err := os.CopyFS(dir, os.DirFS(filepath.Join("..", "..", "charts", "aerolvm"))); err != nil {
@@ -1157,17 +1186,28 @@ func chartWithClusterObject(t *testing.T, kind, obj string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	rootCA := "dict"
+	if nsExists {
+		rootCA = `(dict "kind" "ConfigMap")`
+	}
 	src := string(raw)
 	for k, call := range map[string]string{
 		"StatefulSet": `lookup "apps/v1" "StatefulSet" .Release.Namespace $name`,
 		"ConfigMap":   `lookup "v1" "ConfigMap" .Release.Namespace (printf "%s-pod-templates" $name)`,
+		"root CA":     `lookup "v1" "ConfigMap" .Release.Namespace "kube-root-ca.crt"`,
+		"kube-system": `lookup "v1" "Namespace" "" "kube-system"`,
 	} {
-		if !strings.Contains(src, call) {
-			t.Fatalf("_privilegemode.tpl no longer has %s; update this test", call)
+		if strings.Count(src, call) != 1 {
+			t.Fatalf("_privilegemode.tpl no longer has %s once; update this test", call)
 		}
 		stand := "dict"
-		if k == kind {
+		switch {
+		case k == kind:
 			stand = `(.Files.Get "cluster-object.yaml" | fromYaml)`
+		case k == "root CA":
+			stand = rootCA
+		case k == "kube-system":
+			stand = `(dict "kind" "Namespace")`
 		}
 		src = strings.Replace(src, call, stand, 1)
 	}

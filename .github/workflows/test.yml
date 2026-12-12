@@ -1193,8 +1193,8 @@ jobs:
 
       - name: Render the chart's pod templates and operator RBAC
         run: |
-          # privilegeMode=single where the test checks single's worker: the
-          # chart's default, auto, renders split for a new install (T4).
+          # privilegeMode named: each render checks one mode's worker, whatever
+          # the default picks (auto: split for a new install on a cluster, T4).
           scripts/chart-pod-templates.sh --set privilegeMode=single > "$RUNNER_TEMP/pod-templates.yaml"
           scripts/chart-pod-templates.sh --set privilegeMode=single --set worker.externalStorage.enabled=true > "$RUNNER_TEMP/pod-templates-external-storage.yaml"
           scripts/chart-pod-templates.sh --set privilegeMode=split > "$RUNNER_TEMP/pod-templates-split.yaml"
@@ -1394,14 +1394,15 @@ jobs:
             exit 1
           fi
           ranges="--set worker.egressDenyFloor={10.96.0.1} --set worker.egressPrivateRanges={10.244.0.0/16} --set networkPolicy.extraEgressCIDRs={10.50.0.0/16}"
-          # The default, privilegeMode auto, renders split for a new install
-          # (T4): the root helper in the runtime container reads them too.
+          # The default, privilegeMode auto, renders single here: helm
+          # template cannot see a cluster (T4). In split the root helper in
+          # the runtime container reads them too.
           out="$(helm template t charts/aerolvm $ranges)"
-          [ "$(grep -c 'SB_EGRESS_DENY_FLOOR_CIDRS, value: "10.96.0.1"' <<<"$out")" = 3 ]
-          [ "$(grep -c 'SB_EGRESS_PRIVATE_DEFAULT_CIDRS, value: "10.244.0.0/16"' <<<"$out")" = 3 ]
-          single="$(helm template t charts/aerolvm $ranges --set privilegeMode=single)"
-          [ "$(grep -c 'SB_EGRESS_DENY_FLOOR_CIDRS, value: "10.96.0.1"' <<<"$single")" = 2 ]
-          [ "$(grep -c 'SB_EGRESS_PRIVATE_DEFAULT_CIDRS, value: "10.244.0.0/16"' <<<"$single")" = 2 ]
+          [ "$(grep -c 'SB_EGRESS_DENY_FLOOR_CIDRS, value: "10.96.0.1"' <<<"$out")" = 2 ]
+          [ "$(grep -c 'SB_EGRESS_PRIVATE_DEFAULT_CIDRS, value: "10.244.0.0/16"' <<<"$out")" = 2 ]
+          split="$(helm template t charts/aerolvm $ranges --set privilegeMode=split)"
+          [ "$(grep -c 'SB_EGRESS_DENY_FLOOR_CIDRS, value: "10.96.0.1"' <<<"$split")" = 3 ]
+          [ "$(grep -c 'SB_EGRESS_PRIVATE_DEFAULT_CIDRS, value: "10.244.0.0/16"' <<<"$split")" = 3 ]
           grep -q -- '- 10.96.0.1/32' <<<"$out"
           grep -q -- '- 10.244.0.0/16' <<<"$out"
           grep -q 'cidr: 10.50.0.0/16' <<<"$out"
