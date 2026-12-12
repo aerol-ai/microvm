@@ -201,7 +201,17 @@ func (d *Driver) bootFromKeptDisks(ctx context.Context, sandboxID string, b kept
 	// its identity (guest_command.go). Nothing is sent without one.
 	if d.runsGuestCommand(b.req) {
 		if err := d.startGuestCommand(ctx, vsockPath, slot.VsockCID, sandboxID, b.req.ContainerCommand, true); err != nil {
-			return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
+			// An agent older than container_command never ran this
+			// sandbox's command: before guest_command.go a Firecracker
+			// create dropped it, and since then a create with such an
+			// agent is refused. So the sandbox starts as it always ran,
+			// without the command, instead of staying stopped. Any other
+			// failure of the command still fails the start.
+			if !errors.Is(err, errGuestCommandPredates) {
+				return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
+			}
+			d.logger.Warn("firecracker start: the guest agent predates container_command, so the sandbox starts without it, as it always ran; create it again from a new template to run the command",
+				"sandbox_id", sandboxID)
 		}
 	}
 	d.scheduleToolboxTCPProbe("start", sandboxID, slot, false)
