@@ -52,7 +52,7 @@ func TestSwapInKeepsThePreviousFileAndPutBackChecksIt(t *testing.T) {
 	writeFile(t, dst, []byte("old"))
 	writeFile(t, dst+".prev", []byte("older"))
 	writeFile(t, staged, []byte("new"))
-	if err := swapIn(staged, dst); err != nil {
+	if err := swapIn(staged, dst, roleSandboxd); err != nil {
 		t.Fatal(err)
 	}
 	if readFile(t, dst) != "new" || readFile(t, dst+".prev") != "old" {
@@ -61,10 +61,10 @@ func TestSwapInKeepsThePreviousFileAndPutBackChecksIt(t *testing.T) {
 	if st, _ := os.Stat(dst); st.Mode().Perm() != 0o755 {
 		t.Fatalf("mode %v", st.Mode())
 	}
-	if err := putBack(dst, sum([]byte("not old"))); !errors.Is(err, errPrevMismatch) {
+	if err := putBack(dst, sum([]byte("not old")), roleSandboxd); !errors.Is(err, errPrevMismatch) {
 		t.Fatalf("put back a .prev with the wrong hash: %v", err)
 	}
-	if err := putBack(dst, sum([]byte("old"))); err != nil {
+	if err := putBack(dst, sum([]byte("old")), roleSandboxd); err != nil {
 		t.Fatal(err)
 	}
 	if readFile(t, dst) != "old" {
@@ -72,23 +72,23 @@ func TestSwapInKeepsThePreviousFileAndPutBackChecksIt(t *testing.T) {
 	}
 	// Nothing installed before: the swap installs, and putting back removes.
 	fresh := filepath.Join(dir, "caddy")
-	if err := swapIn(staged, fresh); err != nil {
+	if err := swapIn(staged, fresh, roleSandboxd); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(fresh + ".prev"); !os.IsNotExist(err) {
 		t.Fatal("a .prev for a file that did not exist")
 	}
-	if err := putBack(fresh, ""); err != nil {
+	if err := putBack(fresh, "", roleSandboxd); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(fresh); !os.IsNotExist(err) {
 		t.Fatal("put back did not remove a file the op added")
 	}
-	if err := putBack(fresh, ""); err != nil {
+	if err := putBack(fresh, "", roleSandboxd); err != nil {
 		t.Fatalf("put back twice: %v", err)
 	}
 	// A staged file that is gone fails without touching dst.
-	if err := swapIn(filepath.Join(dir, "missing"), dst); err == nil || readFile(t, dst) != "old" {
+	if err := swapIn(filepath.Join(dir, "missing"), dst, roleSandboxd); err == nil || readFile(t, dst) != "old" {
 		t.Fatalf("swap of a missing file: %v, dst %q", err, readFile(t, dst))
 	}
 }

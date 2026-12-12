@@ -429,7 +429,7 @@ func (s *Service) stopEach(ctx context.Context, ids []string, lifetimes map[stri
 		if id == "" {
 			continue
 		}
-		out[id] = s.stopOne(ctx, id, lifetimes[id], purpose, "")
+		out[id] = s.stopOne(ctx, id, lifetimes[id], purpose, "", "")
 	}
 	return out
 }
@@ -444,9 +444,17 @@ func sameLifetime(sb *models.Sandbox, lifetime string) bool {
 
 // stopOne stops id for purpose, and fences it unless it stops at the
 // deadline. token is the snapshot move's handoff token, which the fence
-// keeps for ResumeMove ("" for none).
-func (s *Service) stopOne(ctx context.Context, id, lifetime string, purpose stopPurpose, token string) string {
+// keeps for ResumeMove ("" for none). targetFormat is the snapshot format
+// of the snapshot move's target ("" for none, and for any other purpose):
+// a sandbox whose own format it cannot load is not stopped
+// (moveFormatAnswer).
+func (s *Service) stopOne(ctx context.Context, id, lifetime string, purpose stopPurpose, token, targetFormat string) string {
 	fence := purpose != stopAtDeadline
+	// A conversion holds the sandbox's lock until it ends: answered now,
+	// not after it (snapshot_convert.go).
+	if purpose == releaseForSnapshot && s.conversions.runs(id) {
+		return cluster.MoveConverting
+	}
 	unlock, err := s.lifecycleLocks.lockCtx(ctx, id)
 	if err != nil {
 		return "error: " + err.Error()
@@ -475,6 +483,18 @@ func (s *Service) stopOne(ctx context.Context, id, lifetime string, purpose stop
 	// Before the fence: nothing about it changes.
 	if err := s.refuseConfidentialDecommission(sb, purpose); err != nil {
 		return moveErrorAnswer(err)
+	}
+	// Also before the fence: a target that cannot load the sandbox's own
+	// snapshot would cost it a stop and a failed import for nothing.
+	if purpose == releaseForSnapshot {
+		// A conversion part way through ends first, where the sandbox
+		// began: the leader's next convert finishes it.
+		if s.conversionPartWay(sb) {
+			return cluster.MoveConverting
+		}
+		if answer := s.moveFormatAnswer(ctx, sb, targetFormat); answer != "" {
+			return answer
+		}
 	}
 	// Fence before the stop, under the lifecycle lock: once the lock is
 	// released, nothing may start it here again.

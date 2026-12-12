@@ -37,11 +37,20 @@ the files are swapped with the old ones kept as *.prev, and sandboxd is
 started and waited on until it reports <version>. If it does not come up, the
 old files are put back. Run as root.
 
+On a node with Firecracker on KVM it also replaces firecracker, jailer and
+the guest kernel with its config, when the release ships them and the files
+installed are AerolVM's (or missing). A file of any other SHA-256 is the
+node's own build: it is kept, with the other file of its pair, and named.
+
   --sha256 <file>=<hash>   a file to install, by its release asset name
                            (sandboxd_linux_amd64, toolboxd_linux_amd64,
-                           caddy_linux_amd64, release.json) and its line in
-                           the release's checksums.txt; sandboxd and toolboxd
-                           are required
+                           caddy_linux_amd64, release.json,
+                           firecracker_linux_amd64, jailer_linux_amd64,
+                           firecracker-kernel_linux_amd64 and its .config)
+                           and its line in the release's checksums.txt;
+                           sandboxd and toolboxd are required, firecracker
+                           and jailer go together, and so do the kernel and
+                           its .config
   --from <dir>             take the files from <dir> instead of downloading
                            them from SB_RELEASE_URL/<version>/
   --rollback               allow an older version; with no --sha256, put back
@@ -53,17 +62,27 @@ old files are put back. Run as root.
   --op <id>                the operation ID; a repeated ID answers with what
                            it did
   --health-timeout <dur>   how long to wait for the new sandboxd (default 2m)
+  --prepare-budget <dur>   how long the pre-step may start and stop stopped
+                           sandboxes before sandboxd stops (default 2m30s;
+                           see sandboxd upgrade prepare)
   --allow-downtime         on a Raft server, stop it even if the servers left
                            up would not be a majority; without it the upgrade
                            refuses, and hands off leadership first if this
                            node leads
-  --env-file <path>        the node's env file (default /etc/sandboxd/sandboxd.env)
+  --env-file <path>        the node's env file (default /etc/sandboxd/sandboxd.env);
+                           cluster.env and then local.env beside it are read
+                           after it, as systemd loads them for sandboxd; a
+                           later file wins. In privilege mode split the
+                           Firecracker switch and paths are read as the root
+                           helper loads them: sandboxd.env, cluster.env,
+                           rootd.env, and never local.env or this command's
+                           environment
   -o text|json             output; json prints the operation record
 
 Exit status: 0 when the node runs <version> (or already did), 1 when the
 upgrade failed (the previous files are back), 2 for a usage error.
 
-` + upgradeSplitUsage
+` + upgradeSplitUsage + "\n" + upgradePrepareUsage
 
 // Seams for tests: the machine the command acts on.
 var (
@@ -99,7 +118,7 @@ func parseUpgradeArgs(args []string) (req nodeupgrade.Request, envFile, output s
 				return req, "", "", flag.ErrHelp
 			}
 		}
-		return req, "", "", errors.New("the upgrade commands are `sandboxd upgrade node`, `recover` and `root-helper`")
+		return req, "", "", errors.New("the upgrade commands are `sandboxd upgrade node`, `prepare`, `recover` and `root-helper`")
 	}
 	sums := shaFlags{}
 	fs := flag.NewFlagSet("sandboxd upgrade node", flag.ContinueOnError)
@@ -112,6 +131,7 @@ func parseUpgradeArgs(args []string) (req nodeupgrade.Request, envFile, output s
 	fs.StringVar(&req.Op, "op", "", "")
 	fs.DurationVar(&req.HealthTimeout, "health-timeout", 0, "")
 	fs.BoolVar(&req.AllowDowntime, "allow-downtime", false, "")
+	fs.DurationVar(&req.PrepareBudget, "prepare-budget", 0, "")
 	fs.StringVar(&envFile, "env-file", nodeupgrade.DefaultEnvFile, "")
 	fs.StringVar(&output, "o", "text", "")
 	fs.StringVar(&output, "output", "text", "")
@@ -153,6 +173,8 @@ func runUpgradeCLI(args []string, stdout, stderr io.Writer) int {
 			return runUpgradeRecover(args[1:], stdout, stderr)
 		case upgradeRootHelperCommand:
 			return runUpgradeRootHelper(args[1:], stdout, stderr)
+		case upgradePrepareCommand:
+			return runUpgradePrepare(args[1:], stdout, stderr)
 		}
 	}
 	req, envFile, output, err := parseUpgradeArgs(args)
@@ -180,7 +202,8 @@ func runUpgradeCLI(args []string, stdout, stderr io.Writer) int {
 		Host:                newUpgradeHost(),
 		Out:                 progress,
 		SelfHostSetupSHA256: scripts.InstallShSHA256(),
-		BeforeStop:          serverStopGuard(paths, progress),
+		// The pre-step first, then the quorum guard right before the stop.
+		BeforeStop: beforeStopSteps(prepareBeforeStop(paths, progress, req), serverStopGuard(paths, progress)),
 	}
 	ctx, cancel := upgradeSignalContext()
 	defer cancel()
@@ -204,6 +227,9 @@ func runUpgradeCLI(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "%s is already installed (op %s)\n", st.Version, st.Op)
 		default:
 			fmt.Fprintf(stdout, "upgraded to %s (op %s); the previous files are kept as *.prev\n", st.Version, st.Op)
+		}
+		for _, path := range st.KeptFiles() {
+			fmt.Fprintf(stdout, "left %s as it is: this node's own file, or its pair's\n", path)
 		}
 	}
 	return 0

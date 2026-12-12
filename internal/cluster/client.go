@@ -2187,6 +2187,17 @@ func (c *Cluster) SetLocalSlotPoolsProvider(fn func() []capacity.SlotPool) {
 	c.capacityLeases.SetLocalSlotPoolsProvider(fn)
 }
 
+// SetLocalSnapshotFormatProvider registers the callback whose answer, the
+// snapshot format this node's Firecracker writes, is overlaid onto this
+// node's own capacity lease, matching what peers read from its
+// /v1/capacity (plans/firecracker-v1.18-kvm.md §4.5).
+func (c *Cluster) SetLocalSnapshotFormatProvider(fn func() string) {
+	if c == nil || c.capacityLeases == nil {
+		return
+	}
+	c.capacityLeases.SetLocalSnapshotFormatProvider(fn)
+}
+
 func (c *Cluster) membersWithCapacity() []Member {
 	members := c.gossip.members()
 	if c.capacityLeases == nil {

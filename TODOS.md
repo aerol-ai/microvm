@@ -152,6 +152,58 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## A template sandbox whose freeze timed out gets the wrong snapshot hint (Firecracker)
+
+- **What:** an agent from Release A syncs a template sandbox's overlay
+  root before it refuses freeze_fs (`cmd/toolboxd/vsock.go` `OnFreezeFS`).
+  When that sync takes longer than the stop's freeze wait, the host sees a
+  timeout, not the refusal, and records `guest_flush=failed`
+  (`internal/runtime/firecracker/sandbox_snapshot.go` `freezeForStop`). A
+  later disk snapshot of the stopped sandbox then answers "start it and
+  stop it again" (`snapshot_export.go` `errSnapshotNotFlushed`). That never
+  works for a template sandbox; the right answer is
+  `errSnapshotRootOverlay`.
+- **Why it is safe today:** the answer is wrong advice, not lost data: the
+  snapshot is refused either way. It needs a sync of more than a minute
+  (or half the stop caller's time).
+- **Where to start:** PR A1 of `plans/firecracker-v1.18-kvm.md` records
+  `root_overlay` in the VM's record and the manifest. In
+  `snapshot_export.go`, check that field before `GuestFlush`, and give
+  `errSnapshotRootOverlay` when it is set. Until A1, the driver cannot tell
+  a template sandbox's stop from another one whose freeze timed out.
+- **Found:** review of #1764 (sync before pause).
+
+---
+
+## A snapshot move's stop on a remote source has no deadline (cluster, Firecracker)
+
+- **What:** the leader gives a snapshot move's release step 30 seconds
+  (`internal/cluster/decommission.go` `moveStepTimeout`). When the source
+  is another node, `moveCall` sends the action over HTTP with no deadline,
+  and the source's handler runs it on `r.Context()`
+  (`pkg/api/v1/cluster_decommission.go` `clusterNodeMove`). So the
+  source's stop has no deadline, and its waits on the guest keep their
+  caps (up to a minute each) instead of half of the time left
+  (`internal/runtime/firecracker/guest_sync.go` `guestWaitBudget`). When
+  the leader gives up at 30 s, the call is cancelled and the stop fails
+  with the sandbox still running on the source. An older gap on the same
+  path: the read of a vsock op's answer
+  (`internal/runtime/firecracker/guest_env.go` `sendVsockOpAckWithin`)
+  watches only its own deadline, not a cancel, so a cancelled stop still
+  waits out the freeze's budget.
+- **Why it is safe today:** a release that fails leaves the sandbox
+  running on the source, and the leader's retry and resume rules apply.
+  When the leader is the source, or the source is an in-process peer, the
+  stop has the deadline and keeps time for its pause.
+- **Where to start:** send the leader's deadline with the move action
+  (a field in `cluster.MoveAction`) and apply it in `clusterNodeMove` with
+  `context.WithDeadline`; have `sendVsockOpAckWithin` close the conn when
+  its context ends. PR A5 of `plans/firecracker-v1.18-kvm.md` (§7) carries
+  it.
+- **Found:** review of #1764 (sync before pause).
+
+---
+
 ## reap.sh cannot see EKS Auto Mode's machines (integration harness, EKS)
 
 - **What:** `integration-tests/k8s/reap.sh` (the TTL reaper) finds

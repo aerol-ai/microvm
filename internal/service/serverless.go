@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -213,6 +214,10 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 	// a restart on failure takes this stop's reason, since its status will
 	// not change and the store keeps the reason of a write that changes none.
 	alreadyStopped := sandbox.Status == models.SandboxStatusStopped
+	// A sandbox a format conversion stopped and a crash left stopped: the
+	// user's stop makes it theirs, and no later conversion starts it
+	// (snapshot_convert.go).
+	conversionStopped := alreadyStopped && sandbox.StatusReason == models.StatusReasonFormatConversion
 	// A stop of an older build's lazy isolate must stop its wake on
 	// traffic, and the store keeps the "reconcile" reason that marks it
 	// (isolateLegacyLazyStop): the reason is written below.
@@ -239,6 +244,7 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 	if isPodSandbox(sandbox) {
 		stopCtx = s.gatewayReleaserCtx(ctx, sandbox, false)
 	}
+	stopCtx = s.withStopGuestAgent(stopCtx, sandbox)
 	if err := rt.Stop(stopCtx, s.runtimeRef(sandbox)); err != nil {
 		// Stop failed → drop the expectation so a later involuntary
 		// exit is correctly classified rather than masked.
@@ -318,6 +324,20 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 	if err := s.store.WriteRunState(ctx, id, store.RunStateOf(sandbox)); err != nil {
 		return nil, err
 	}
+	// A user's stop wins over a format conversion part way through: its
+	// reason stays, and the conversion puts nothing back over it
+	// (snapshot_convert.go). Written only when one is part way.
+	if reason == models.StatusReasonUserStop {
+		if sandbox.ConversionRestore != nil {
+			s.dropConversionRestore(ctx, id)
+			sandbox.ConversionRestore = nil
+		}
+		if conversionStopped {
+			if _, err := s.store.SetStatusReasonIfStatus(ctx, id, models.SandboxStatusStopped, reason, nil); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if legacyLazy {
 		// Failing the stop keeps it retried rather than reported done
 		// while traffic still wakes the sandbox.
@@ -341,6 +361,24 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 		return nil, err
 	}
 	return sandbox, nil
+}
+
+// withStopGuestAgent puts sb's guest agent on the context of a runtime
+// Stop of a Firecracker sandbox. A guest that cannot freeze its disk, with
+// an agent too old to sync it, gets sync over the agent's API before the
+// pause, so a start that has to boot it fresh from the kept disks finds
+// its writes (plans/firecracker-v1.18-kvm.md §4.3). Both service stops of
+// a VM go through here: stopSandboxLocked's, and the rollback of a start
+// that failed after the VM started (undoStart in startSandboxLocked),
+// which is a stop like any other for the guest's disk. (The start event's
+// stop in events.go is a container's: a Firecracker VM sends no events.)
+// The token stays in this context for this one call; other runtimes get
+// ctx as it is.
+func (s *Service) withStopGuestAgent(ctx context.Context, sb *models.Sandbox) context.Context {
+	if !s.isFirecrackerSandbox(sb) {
+		return ctx
+	}
+	return runtime.WithGuestAgent(ctx, runtime.GuestAgent{Address: sb.ContainerIP, Token: sb.ToolboxToken})
 }
 
 // tearDownPortRoutesForStop drops the Caddy port routes for a stopping

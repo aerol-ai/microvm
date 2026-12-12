@@ -165,22 +165,40 @@ func (u *Upgrader) Run(ctx context.Context, req Request) (*State, error) {
 	if err != nil {
 		return u.failEarly(st, err)
 	}
+	if req.Rollback && len(specs) > 0 {
+		files = u.putBackFirecrackerPairs(req, files)
+	}
 	st.Files = files
-	changed := false
 	for i := range st.Files {
 		f := &st.Files[i]
 		if f.Path == "" {
 			continue
 		}
-		cur, err := fileSHA256(f.Path)
+		cur, plain, err := installedSHA256(f.Path, f.Role)
 		if err != nil {
 			return u.failEarly(st, fmt.Errorf("read installed %s: %w", f.Path, err))
+		}
+		if !plain {
+			// Never opened: the replace rule keeps it as the node's own.
+			f.Changed, f.notPlain = true, true
+			continue
 		}
 		if cur != f.SHA256 {
 			f.Changed = true
 			f.PrevSHA256 = cur
-			changed = true
 		}
+	}
+	// A rollback of the last op puts back the files it replaced, which
+	// prevSet checked are the ones it installed, so only the part of the
+	// replace rule that needs no pin holds there: a path that is no plain
+	// file any more (a link the operator made to the file the upgrade
+	// installed, which prevSet's check follows) is kept
+	// (TestRollbackKeepsALinkMadeAfterTheUpgrade). Anything else meets the
+	// whole rule.
+	u.applyReplaceRule(st, rolledBack == nil)
+	changed := false
+	for _, f := range st.Files {
+		changed = changed || f.Changed
 	}
 	if !changed {
 		st.Phase, st.Result = PhaseDone, ResultNoop
@@ -196,6 +214,9 @@ func (u *Upgrader) Run(ctx context.Context, req Request) (*State, error) {
 		return u.failEarly(st, err)
 	}
 	if err := u.Paths.CheckStateDir(); err != nil {
+		return u.failEarly(st, err)
+	}
+	if err := u.checkSplitFirecrackerFolders(st); err != nil {
 		return u.failEarly(st, err)
 	}
 	stageDir := filepath.Join(u.Paths.StateDir, req.Version)
@@ -288,6 +309,12 @@ func (u *Upgrader) fileSet(req Request, specs []fileSpec) ([]FileState, *State, 
 				continue
 			}
 			f.Path = filepath.Join(u.Paths.RootdDir, s.role)
+		case roleFirecracker, roleJailer, roleKernel, roleKernelConfig:
+			if why := u.firecrackerSkip(s.role); why != "" {
+				u.logf("skipping %s: %s", s.asset, why)
+				continue
+			}
+			f.Path = u.rolePath(s.role)
 		}
 		if req.From != "" {
 			f.source = filepath.Join(req.From, s.asset)
@@ -305,6 +332,10 @@ func (u *Upgrader) prevSet(req Request) ([]FileState, *State, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// moved names the newest op that kept req.Version's *.prev files but is
+	// skipped because a file it installed has changed since, so the refusal
+	// says why rather than that no op kept them.
+	moved := ""
 	for i := len(states) - 1; i >= 0; i-- {
 		s := states[i]
 		if s.Phase != PhaseDone || (s.Result != ResultUpgraded && s.Result != ResultCompletedAtBoot) {
@@ -317,6 +348,9 @@ func (u *Upgrader) prevSet(req Request) ([]FileState, *State, error) {
 			}
 			if cur, _ := fileSHA256(f.Path); cur != f.SHA256 {
 				installed = false
+				if moved == "" && s.Version != req.Version && (s.FromVersion == "" || s.FromVersion == req.Version) {
+					moved = fmt.Sprintf("op %s kept *.prev files of %s, but %s is no longer the file it installed", s.Op, req.Version, f.Path)
+				}
 				break
 			}
 		}
@@ -340,13 +374,16 @@ func (u *Upgrader) prevSet(req Request) ([]FileState, *State, error) {
 				return nil, nil, fmt.Errorf("op %s installed %s where there was none, so there is nothing to put back", s.Op, f.Path)
 			}
 			prev := f.Path + ".prev"
-			if got, err := fileSHA256(prev); err != nil || got != f.PrevSHA256 {
+			if got, err := prevSHA256(prev); err != nil || got != f.PrevSHA256 {
 				return nil, nil, fmt.Errorf("%s %w (op %s); give %s's files with --sha256", prev, errPrevMismatch, s.Op, req.Version)
 			}
 			files = append(files, FileState{Role: f.Role, Asset: f.Role, Path: f.Path, SHA256: f.PrevSHA256, source: prev})
 		}
 		u.logf("rolling back op %s: putting back the files it replaced", s.Op)
 		return files, s, nil
+	}
+	if moved != "" {
+		return nil, nil, fmt.Errorf("%s, so they are not put back; give %s's files with --sha256 (and --from)", moved, req.Version)
 	}
 	return nil, nil, fmt.Errorf("no upgrade on this node kept *.prev files of %s; give its files with --sha256 (and --from)", req.Version)
 }
@@ -510,7 +547,7 @@ func (u *Upgrader) stage(ctx context.Context, f *FileState, stageDir, version st
 	)
 	if f.source != "" {
 		from = f.source
-		r, err = os.Open(f.source)
+		r, err = openSource(f)
 	} else {
 		from = u.Paths.ReleaseURL + "/" + url.PathEscape(version) + "/" + url.PathEscape(f.Asset)
 		r, _, err = u.Host.Fetch(ctx, from)
@@ -539,6 +576,23 @@ func (u *Upgrader) stage(ctx context.Context, f *FileState, stageDir, version st
 	f.Size = n
 	u.logf("%s: staged and verified (%d bytes)", f.Asset, n)
 	return nil
+}
+
+// openSource opens a local file to stage. A rollback's *.prev is the
+// upgrader's own file, which prevSet hashed through a no-follow,
+// non-blocking open, so it is opened the same way here: a name put in its
+// place since then is refused, never read through or waited on while the
+// rollback holds the upgrade lock (hardening). A --from file is the
+// operator's, opened as before.
+func openSource(f *FileState) (io.ReadCloser, error) {
+	if f.source != f.Path+".prev" {
+		return os.Open(f.source)
+	}
+	pf, _, err := openPlainFile(f.source, true)
+	if err != nil {
+		return nil, err
+	}
+	return pf, nil
 }
 
 // stagedPath is where a file is staged. The root helper's three files are
@@ -810,7 +864,7 @@ func (u *Upgrader) apply(ctx context.Context, st *State, stageDir string, req Re
 		if f == nil || !f.Changed {
 			continue
 		}
-		if err := swapIn(u.stagedPath(stageDir, f), f.Path); err != nil {
+		if err := swapIn(u.stagedPath(stageDir, f), f.Path, f.Role); err != nil {
 			return u.revert(st, err, p)
 		}
 		if f.Role == roleRootdManifest || f.Role == roleRootdSig {
@@ -989,7 +1043,7 @@ func (u *Upgrader) revert(st *State, cause error, p progress) (*State, error) {
 		if f == nil || !f.Swapped {
 			continue
 		}
-		if err := putBack(f.Path, f.PrevSHA256); err != nil {
+		if err := putBack(f.Path, f.PrevSHA256, f.Role); err != nil {
 			problems = append(problems, fmt.Errorf("put back %s: %w", f.Path, err))
 			continue
 		}

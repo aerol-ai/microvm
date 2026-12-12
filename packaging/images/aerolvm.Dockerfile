@@ -30,11 +30,14 @@ ARG CNI_PLUGINS_SHA256_ARM64
 ARG WORKERD_VERSION
 ARG WORKERD_SHA256_AMD64
 ARG WORKERD_SHA256_ARM64
-ARG FIRECRACKER_VERSION
+ARG FIRECRACKER_VERSION_AMD64
+ARG FIRECRACKER_VERSION_ARM64
 ARG FIRECRACKER_SHA256_AMD64
 ARG FIRECRACKER_SHA256_ARM64
-ARG FIRECRACKER_KERNEL_CI_VERSION
-ARG FIRECRACKER_KERNEL_VERSION
+ARG FIRECRACKER_KERNEL_CI_VERSION_AMD64
+ARG FIRECRACKER_KERNEL_CI_VERSION_ARM64
+ARG FIRECRACKER_KERNEL_VERSION_AMD64
+ARG FIRECRACKER_KERNEL_VERSION_ARM64
 ARG FIRECRACKER_KERNEL_SHA256_AMD64
 ARG FIRECRACKER_KERNEL_SHA256_ARM64
 ARG FIRECRACKER_KERNEL_CONFIG_SHA256_AMD64
@@ -76,20 +79,22 @@ RUN set -eu; \
     echo "$sum  workerd.gz" | sha256sum -c --quiet -; \
     gunzip -c workerd.gz > /out/workerd; \
     chmod 0755 /out/workerd
-# Firecracker names CPU types its own way (x86_64, aarch64).
+# Firecracker names CPU types its own way (x86_64, aarch64). Each CPU type
+# has its own pins: amd64 runs a newer release and kernel than arm64
+# (versions.env says why).
 RUN set -eu; \
     case "$TARGETARCH" in \
-      amd64) arch=x86_64; fc="$FIRECRACKER_SHA256_AMD64"; k="$FIRECRACKER_KERNEL_SHA256_AMD64"; kc="$FIRECRACKER_KERNEL_CONFIG_SHA256_AMD64" ;; \
-      arm64) arch=aarch64; fc="$FIRECRACKER_SHA256_ARM64"; k="$FIRECRACKER_KERNEL_SHA256_ARM64"; kc="$FIRECRACKER_KERNEL_CONFIG_SHA256_ARM64" ;; \
+      amd64) arch=x86_64; v="$FIRECRACKER_VERSION_AMD64"; kci="$FIRECRACKER_KERNEL_CI_VERSION_AMD64"; kv="$FIRECRACKER_KERNEL_VERSION_AMD64"; fc="$FIRECRACKER_SHA256_AMD64"; k="$FIRECRACKER_KERNEL_SHA256_AMD64"; kc="$FIRECRACKER_KERNEL_CONFIG_SHA256_AMD64" ;; \
+      arm64) arch=aarch64; v="$FIRECRACKER_VERSION_ARM64"; kci="$FIRECRACKER_KERNEL_CI_VERSION_ARM64"; kv="$FIRECRACKER_KERNEL_VERSION_ARM64"; fc="$FIRECRACKER_SHA256_ARM64"; k="$FIRECRACKER_KERNEL_SHA256_ARM64"; kc="$FIRECRACKER_KERNEL_CONFIG_SHA256_ARM64" ;; \
       *) echo "unsupported architecture $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     get() { curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 -o "$1" "$2"; echo "$3  $1" | sha256sum -c --quiet -; }; \
-    get fc.tgz "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-${arch}.tgz" "$fc"; \
+    get fc.tgz "https://github.com/firecracker-microvm/firecracker/releases/download/${v}/firecracker-${v}-${arch}.tgz" "$fc"; \
     tar -xzf fc.tgz; \
     mkdir -p /out/fc; \
-    install -m 0755 "release-${FIRECRACKER_VERSION}-${arch}/firecracker-${FIRECRACKER_VERSION}-${arch}" /out/fc/firecracker; \
-    install -m 0755 "release-${FIRECRACKER_VERSION}-${arch}/jailer-${FIRECRACKER_VERSION}-${arch}" /out/fc/jailer; \
-    kernel="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/${FIRECRACKER_KERNEL_CI_VERSION}/${arch}/vmlinux-${FIRECRACKER_KERNEL_VERSION}"; \
+    install -m 0755 "release-${v}-${arch}/firecracker-${v}-${arch}" /out/fc/firecracker; \
+    install -m 0755 "release-${v}-${arch}/jailer-${v}-${arch}" /out/fc/jailer; \
+    kernel="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/${kci}/${arch}/vmlinux-${kv}"; \
     get /out/fc/vmlinux "$kernel" "$k"; \
     get /out/fc/vmlinux.config "$kernel.config" "$kc"
 # The Nitro backend's set, in a folder of its own (versions.env says why).

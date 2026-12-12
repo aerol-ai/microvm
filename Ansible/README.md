@@ -527,16 +527,28 @@ What the play actually does, per host:
    Anything else fails fast - Firecracker upstream only publishes those two.
 2. Stats `/dev/kvm`. Missing? Fails fast (the host is a non-nested VM or virt
    is off in BIOS - cheaper to fail here than at first `CreateSandbox`).
-3. Probes `firecracker --version`. If the installed binary already matches
-   `firecracker_version`, skips the download. Idempotent re-runs are cheap.
-4. Downloads `firecracker-<ver>-<arch>.tgz` + its `.sha256.txt` sidecar
-   from `github.com/firecracker-microvm/firecracker/releases`, verifies with
-   `sha256sum -c`, extracts, installs binary + jailer.
-5. Downloads the guest kernel and matching `.config` sidecar from
-   `s3.amazonaws.com/spec.ccfc.min` (the upstream-blessed CI bucket) to
-   `firecracker.kernel_path` and `firecracker.kernel_path + ".config"`.
-   The defaults are pinned to a known-good combination (see below), and the
-   playbook fails fast if the config does not enable `CONFIG_VMGENID=y`.
+3. Picks this CPU type's entry in `firecracker_pins` (see below). Probes
+   `firecracker --version`. If the installed binary already matches the
+   pinned `version`, skips the download. Idempotent re-runs are cheap.
+4. Downloads `firecracker-<ver>-<arch>.tgz` from
+   `github.com/firecracker-microvm/firecracker/releases`, checks it against
+   the pinned `sha256`, extracts it, and installs binary + jailer.
+5. Installs the guest kernel and its `.config` from
+   `s3.amazonaws.com/spec.ccfc.min` (the upstream-blessed CI bucket) at
+   `firecracker.kernel_path` and `firecracker.kernel_path + ".config"`, by
+   the same rule as `install.sh`. It reads the SHA-256 of the kernel already
+   there:
+   - none there: downloads both;
+   - the pinned kernel: keeps it and downloads nothing;
+   - a kernel an earlier release installed (its SHA-256 is in
+     `previous_kernel_sha256`), with a config that is missing, pinned or
+     earlier too: replaces both;
+   - anything else, a link included: keeps it, and says so. It is your own
+     kernel.
+
+   Each download is checked against its pinned SHA-256, and nothing is put
+   in place that does not match. The play fails if the config does not
+   enable `CONFIG_VMGENID=y`.
 6. Creates `firecracker.run_dir`, `templates_dir`, and `jailer_chroot_base`.
 7. In privilege mode single, makes `sandboxd-jailer`, the system user the
    jailer runs every VM as (its own group, no login shell, no other group),
@@ -551,29 +563,33 @@ What the play actually does, per host:
 
 ### Pins and overrides
 
-Defaults in `inventory/group_vars/all/defaults.yml`:
+Defaults in `inventory/group_vars/all/defaults.yml`. One value cannot cover
+both CPU types (x86_64 runs Firecracker v1.18.0, aarch64 v1.15.1), so the
+pins are per CPU type, in `firecracker_pins`. They are the same values as
+`scripts/install.sh`'s, and a test keeps them equal.
+
+| Key in `firecracker_pins.<arch>` | x86_64 | aarch64 | What it controls |
+|---|---|---|---|
+| `version` | `v1.18.0` | `v1.15.1` | GitHub release tag; binary + jailer come from `firecracker-microvm/firecracker/releases/download/<ver>/` |
+| `sha256` | pinned | pinned | SHA-256 of the release tarball |
+| `kernel_ci_version` | `20261209-90f750c9a2cf-0` | `v1.15` | CI bucket folder |
+| `kernel_version` | `6.18.65` | `5.10.245` | Guest kernel version |
+| `kernel_sha256`, `kernel_config_sha256` | pinned | pinned | SHA-256 of the kernel and its config |
+| `previous_kernel_sha256`, `previous_kernel_config_sha256` | 5.10.245's | none | Kernels an earlier release installed, which a run replaces |
 
 | Var | Default | What it controls |
 |---|---|---|
-| `firecracker_version` | `v1.15.1` | GitHub release tag; binary + jailer come from `firecracker-microvm/firecracker/releases/download/<ver>/` |
-| `firecracker_kernel_ci_version` | `v1.15` | CI bucket directory; usually `v<major>.<minor>` of the release |
-| `firecracker_kernel_version` | `5.10.245` | Guest kernel patch level; the bucket also ships 6.1 if you need a newer guest |
+| `firecracker_kernel_base_url` | `https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci` | Where the pinned kernels are |
 | `firecracker_binary_url` | `""` | Set in `local.yml` to pull binary from a private mirror; bypasses upstream + checksum |
 | `firecracker_jailer_url` | `""` | Same for the jailer |
-| `firecracker_kernel_url` | `""` | Same for the kernel; useful if you ship a hand-built `vmlinux` |
-| `firecracker_kernel_config_url` | `""` | Same for the kernel config; defaults to `firecracker_kernel_url + ".config"` when the kernel URL is overridden |
+| `firecracker_kernel_url` | `""` | Same for the kernel; useful if you ship a hand-built `vmlinux`. Skips the kernel rule above |
+| `firecracker_kernel_config_url` | `""` | Same for the kernel config; defaults to `firecracker_kernel_url + ".config"`. Read only with `firecracker_kernel_url`: set alone, the play fails |
 
-Bump the version pins together: when Firecracker releases `v1.16.0`, set
-`firecracker_version: "v1.16.0"` and `firecracker_kernel_ci_version: "v1.16"`,
-then list the bucket to pick the latest patch:
-
-```bash
-curl -s 'https://s3.amazonaws.com/spec.ccfc.min/?prefix=firecracker-ci/v1.16/x86_64/vmlinux-5.10&list-type=2' \
-  | grep -oE '<Key>[^<]+</Key>' | sort -V | tail -3
-```
-
-Both `x86_64` and `aarch64` ship the same kernel patch in lockstep, so one
-`firecracker_kernel_version` value covers a mixed fleet.
+The old `firecracker_version`, `firecracker_kernel_ci_version` and
+`firecracker_kernel_version` are no longer read. The play fails if your
+inventory still sets one: remove it. To pin other files for a CPU type,
+replace that CPU type's whole entry in `firecracker_pins` in `local.yml`,
+with every key and its SHA-256s.
 
 ### Limit to specific hosts
 

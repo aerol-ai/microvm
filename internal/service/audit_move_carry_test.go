@@ -252,7 +252,7 @@ func TestMoveCarriesTheSandboxsEvidence(t *testing.T) {
 			attID := ofKind(readAuditChain(t, srcSink), KindGuestAttestation)[0].EventID
 			handoffsBefore := auditMoveHandoffsTotal.Value()
 
-			if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
+			if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", "", ""); got != MoveReleased {
 				t.Fatalf("release = %q", got)
 			}
 			if err := dst.ImportMove(ctx, "sb-kms", "worker-a", nil); err != nil {
@@ -344,7 +344,7 @@ func TestMoveCarriesARecordStillQueued(t *testing.T) {
 	src.secretAudit.Emit(auditRec("queued-att", "sb-kms", "inc-1", KindGuestAttestation))
 	timer := time.AfterFunc(300*time.Millisecond, func() { close(gate) })
 	defer timer.Stop()
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", "", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	if err := dst.ImportMove(ctx, "sb-kms", "worker-a", nil); err != nil {
@@ -386,7 +386,7 @@ func TestMoveCarriesAuditRecordsSetting(t *testing.T) {
 			dst, _, dstC := moveWorker(t, "worker-b", cipher)
 			dstC.srv = srv
 			dstSink := withAuditLog(t, dst, false, nil)
-			if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", ""); got != MoveReleased {
+			if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", "", ""); got != MoveReleased {
 				t.Fatalf("release = %q", got)
 			}
 			if err := dst.ImportMove(ctx, "sb-vm", "worker-a", nil); err != nil {
@@ -517,7 +517,7 @@ func TestMoveGoesOnWhenThePinFails(t *testing.T) {
 	w.shipErr = errors.New("s3 down")
 	w.mu.Unlock()
 	before := auditMoveHandoffUnpinnedTotal.Value()
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", "", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	if err := dst.ImportMove(ctx, "sb-kms", "worker-a", nil); err != nil {
@@ -640,7 +640,7 @@ func TestImportFailsWhenTheCarriedRecordsCannotBeWritten(t *testing.T) {
 	dstSink.chainMu.Lock()
 	dstSink.writePoison = errors.New("disk gone")
 	dstSink.chainMu.Unlock()
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", "", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	err := dst.ImportMove(ctx, "sb-kms", "worker-a", nil)
@@ -777,7 +777,7 @@ func TestMovesAcrossThreeWorkersKeepEveryAttestation(t *testing.T) {
 	b, bRT, bC := kmsMoveWorker(t, "worker-b", cipher)
 	bC.srv = srvA
 	withAuditLog(t, b, false, wB)
-	if got := a.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
+	if got := a.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", "", ""); got != MoveReleased {
 		t.Fatalf("release on a = %q", got)
 	}
 	if err := b.ImportMove(ctx, "sb-kms", "worker-a", nil); err != nil {
@@ -795,7 +795,7 @@ func TestMovesAcrossThreeWorkersKeepEveryAttestation(t *testing.T) {
 	c, _, cC := kmsMoveWorker(t, "worker-c", cipher)
 	cC.srv, cC.owner = srvB, "worker-b"
 	cSink := withAuditLog(t, c, true, nil)
-	if got := b.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-c", "inc-1", ""); got != MoveReleased {
+	if got := b.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-c", "inc-1", "", ""); got != MoveReleased {
 		t.Fatalf("release on b = %q", got)
 	}
 	if err := c.ImportMove(ctx, "sb-kms", "worker-b", nil); err != nil {
@@ -1010,7 +1010,7 @@ func TestMoveAuditSectionFraming(t *testing.T) {
 
 // The carried kinds in pkg/auditlog are this package's kind constants.
 func TestCarriedKindsAreTheServiceKinds(t *testing.T) {
-	want := []string{KindGuestAttestation, KindIdentityTokenIssued, secretAuditKindSecretOpen, auditKindFailoverRefused, KindDecommissionNotice,
+	want := []string{KindGuestAttestation, KindIdentityTokenIssued, secretAuditKindSecretOpen, auditKindFailoverRefused, KindDecommissionNotice, KindSnapshotFormatConversion,
 		auditlog.KindAuditHandoff, auditlog.KindAuditImport}
 	slices.Sort(want)
 	if got := auditlog.CarriedKinds(); !slices.Equal(got, want) {
@@ -1235,7 +1235,7 @@ func TestAuditCarriedFromEdges(t *testing.T) {
 	src, dst, _, _, _, done := kmsAuditPair(t, false, nil)
 	defer done()
 	emitAudit(t, src, auditRec("att-1", "sb-kms", "inc-1", KindGuestAttestation))
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", "", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	if err := dst.ImportMove(ctx, "sb-kms", "worker-a", nil); err != nil {
@@ -1543,7 +1543,7 @@ func TestHandoffPinCarriesItsNote(t *testing.T) {
 			src.logger = slog.New(slog.NewTextHandler(&logs, nil))
 			emitAudit(t, src, auditRec("att-1", "sb-kms", "inc-1", KindGuestAttestation))
 			before := auditMoveHandoffUnnotedTotal.Value()
-			if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
+			if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", "", ""); got != MoveReleased {
 				t.Fatalf("release = %q", got)
 			}
 			if err := dst.ImportMove(ctx, "sb-kms", "worker-a", nil); err != nil {
@@ -1803,7 +1803,7 @@ func TestMoveRemembersItsAuditSummary(t *testing.T) {
 	if _, known := src.HandedOffAudit("sb-kms", "worker-b", "inc-1"); known {
 		t.Fatal("a summary before any move")
 	}
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", "", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	if err := dst.ImportMove(ctx, "sb-kms", "worker-a", nil); err != nil {

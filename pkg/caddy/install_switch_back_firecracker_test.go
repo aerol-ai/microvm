@@ -22,15 +22,24 @@ func (r *runRig) stubFirecrackerDownloads() {
 		r.t.Fatal(err)
 	}
 	const mainFlow = "\nif [[ \"$CONFIG_ONLY\" == \"true\" ]]; then\n\tif [[ $FAKE_EUID -ne 0 ]]; then\n"
+	// A release or kernel step given a stage (the hand-off of the files to
+	// the upgrader) writes there; the hand-off tests read what it wrote.
 	stubs := `firecracker_preflight() { echo "firecracker_preflight" >>"$LOG"; }
-install_firecracker_release() { echo "install_firecracker_release $1" >>"$LOG"; }
+install_firecracker_release() {
+	echo "install_firecracker_release $1${3:+ stage=$3}" >>"$LOG"
+	if [[ -n "${3:-}" ]]; then
+		printf 'pinned firecracker\n' >"$3"
+		printf 'pinned jailer\n' >"$4"
+	fi
+}
 install_firecracker_kernel() {
-	local kernel="${5:-$FIRECRACKER_KERNEL_PATH}"
-	echo "install_firecracker_kernel path=$kernel" >>"$LOG"
+	local kernel="${3:-$FIRECRACKER_KERNEL_PATH}"
+	local dest="${4:-$kernel}"
+	echo "install_firecracker_kernel path=$kernel${4:+ stage=$4}" >>"$LOG"
 	if [[ ! -f "$kernel" ]]; then
-		mkdir -p "${kernel%/*}"
-		printf 'pinned kernel\n' >"$kernel"
-		printf 'CONFIG_VMGENID=y\n' >"$kernel.config"
+		mkdir -p "${dest%/*}"
+		printf 'pinned kernel\n' >"$dest"
+		printf 'CONFIG_VMGENID=y\n' >"$dest.config"
 	fi
 }
 `

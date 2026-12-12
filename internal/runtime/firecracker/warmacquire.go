@@ -69,8 +69,10 @@ type warmTapOwnerSetter interface {
 // "no_snapshot" (the template has none to warm), "egress_block_all"
 // (block-all, whose lift the egress gateway attach drives) and
 // "egress_not_cidr" (lists that are not a CIDR policy: hostnames for the
-// gateway, or lists that do not compile, which the cold path refuses). An
-// empty pool is a pool miss (aerolvm_vmm_pool_acquire_total), not a skip.
+// gateway, or lists that do not compile, which the cold path refuses) and
+// "snapshot_format" (this node's binary cannot load the template's
+// snapshot; Create counts it, template_format.go). An empty pool is a pool
+// miss (aerolvm_vmm_pool_acquire_total), not a skip.
 var warmSkips = expvar.NewMap("aerolvm_firecracker_warm_skips_total")
 
 // skipWarm records and logs why a template create took the cold path

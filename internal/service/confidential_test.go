@@ -379,7 +379,7 @@ func TestConfidentialSandboxIsNotMoved(t *testing.T) {
 	for name, answer := range map[string]map[string]string{
 		"release for a move":          svc.ReleaseForMove(ctx, []string{id}, nil),
 		"stop for decommission":       svc.StopForDecommission(ctx, []string{id}, nil),
-		"release for a snapshot move": {id: svc.ReleaseForSnapshotMove(ctx, id, "worker-b", "", "")},
+		"release for a snapshot move": {id: svc.ReleaseForSnapshotMove(ctx, id, "worker-b", "", "", "")},
 	} {
 		if got := answer[id]; !strings.HasPrefix(got, cluster.MoveRefusedPrefix) || !strings.Contains(got, "confidential") {
 			t.Errorf("%s answered %q", name, got)

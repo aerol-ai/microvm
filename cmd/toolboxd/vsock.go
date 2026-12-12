@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/cmd/toolboxd/sandboxenv"
+	"github.com/aerol-ai/microvm/internal/toolboxwire"
 	"github.com/aerol-ai/microvm/pkg/clonegen"
 )
 
@@ -93,7 +94,9 @@ const (
 	// VM, so the saved disk holds every write made before Stop; the VM then
 	// resumes frozen, and post_resume thaws it. Optional like set_env: an
 	// older agent answers "unknown op", and the host refuses to snapshot a
-	// sandbox whose disk it could not freeze.
+	// sandbox whose disk it could not freeze. On a writable overlay root,
+	// which cannot be frozen, the agent syncs and then refuses, and its
+	// answer says it synced (errRootOverlaySynced).
 	OpFreezeFS VsockOp = "freeze_fs"
 	// OpThawFS releases a freeze_fs. Thawing a filesystem that is not
 	// frozen succeeds, so the host can always send it.
@@ -433,8 +436,17 @@ func (h *quiesceHandler) OnFreezeFS(_ context.Context, raw json.RawMessage) erro
 	// An overlayfs cannot be frozen, and the host saves only the root
 	// disk, which holds none of this sandbox's writes: say so plainly
 	// (errRootOverlayFreeze), so the host can tell this from a failure.
+	// Sync first, though, and say that it ran (errRootOverlaySynced): a
+	// start that cannot restore this VM's memory boots fresh from the
+	// kept disks (plans/firecracker-v1.18-kvm.md §4.2), and then only what
+	// reached the overlay disk is left. The host runs sync itself for an
+	// agent whose answer does not say so.
 	if over, err := rootIsOverlayFn(); err == nil && over {
-		return errRootOverlayFreeze
+		if err := h.quiesce.SyncFilesystems(); err != nil {
+			h.logger.Warn("vsock: freeze_fs on the overlay root: sync failed", "error", err)
+			return errRootOverlayFreeze
+		}
+		return errRootOverlaySynced
 	}
 
 	h.freeze.mu.Lock()
@@ -459,8 +471,14 @@ func (h *quiesceHandler) OnFreezeFS(_ context.Context, raw json.RawMessage) erro
 }
 
 // errRootOverlayFreeze answers freeze_fs on a writable overlay root. The
-// host matches its text (internal/runtime/firecracker rootOverlayRefusal).
-var errRootOverlayFreeze = errors.New("freeze_fs: the root is a writable overlay; its changes are on the overlay disk")
+// host matches its phrase (toolboxwire.RootOverlayRefusal).
+var errRootOverlayFreeze = errors.New(toolboxwire.RootOverlayFreezeError)
+
+// errRootOverlaySynced is errRootOverlayFreeze from an agent that synced
+// its disks first. The host matches the added phrase
+// (toolboxwire.RootOverlaySynced) and then skips its own sync; an older
+// host reads it as the plain refusal.
+var errRootOverlaySynced = errors.New(toolboxwire.RootOverlaySyncedError)
 
 // OnRootOverlay answers root_overlay: nil when the root is the writable
 // overlay.

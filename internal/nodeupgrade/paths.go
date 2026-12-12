@@ -22,10 +22,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 )
 
 // Defaults for a node install.sh set up.
@@ -40,6 +43,11 @@ const (
 	defaultToolboxd = "/usr/local/bin/toolboxd"
 	defaultCaddy    = "/usr/bin/caddy"
 	defaultGateway  = "/run/aerolvm/egress-gateway.sock"
+	// The daemon's own defaults (internal/config), which install.sh leaves
+	// unset on a single node.
+	defaultFirecracker = "/usr/local/bin/firecracker"
+	defaultJailer      = "/usr/local/bin/jailer"
+	defaultKernel      = "/var/lib/sandboxd/firecracker/vmlinux"
 
 	sandboxdUnit = "sandboxd"
 	caddyUnit    = "caddy"
@@ -83,6 +91,14 @@ type Paths struct {
 	// node (SB_ROOTD_BIN_DIR, DefaultRootdDir); empty on a single node,
 	// which runs no helper.
 	RootdDir string
+	// Firecracker, Jailer and Kernel are the KVM backend's files
+	// (SB_FIRECRACKER_BINARY, SB_JAILER_BINARY, SB_FIRECRACKER_KERNEL, with
+	// the daemon's defaults); the kernel's build config is Kernel plus
+	// ".config". All three are empty on a node that runs no Firecracker, or
+	// runs it on the Nitro backend, whose files are not these.
+	Firecracker string
+	Jailer      string
+	Kernel      string
 }
 
 // StateDirFor is the upgrade state directory for a database path: the
@@ -120,27 +136,43 @@ func WriteStoreOpenedMarker(dbPath, version string) error {
 	return writeFileAtomic(StoreOpenedMarkerPath(dbPath), append(data, '\n'), 0o600)
 }
 
-// ResolvePaths reads the node's env file (as systemd hands it to sandboxd)
-// and returns where everything lives. An env file that does not exist is
-// not an error: the defaults are install.sh's. lookCaddy finds the caddy
-// binary on PATH, as install.sh does.
+// ResolvePaths reads the node's env files as systemd hands them to
+// sandboxd (NodeEnvFiles: envFile, then cluster.env and local.env beside
+// it) and returns where everything lives, so the upgrader finds the files
+// sandboxd runs. The Terraform bootstrap and Ansible write the Firecracker
+// switch and paths to cluster.env only, and Firecracker set up by hand
+// keeps them in local.env. In privilege mode split the root helper, not
+// sandboxd, runs the VMs, so there the Firecracker switch and paths come
+// from the files the helper loads (rootHelperEnvFiles), and local.env is
+// not one of them. A value in getenv wins over every file: the operator's
+// shell, or sandboxd's own environment when it calls this. On a split node
+// that holds for every setting but the Firecracker switch and paths, which
+// come from the helper's files alone. A rollout's `sandboxd upgrade node`
+// runs with a clean environment (Launch). An env file that
+// does not exist is not an error: the defaults are install.sh's. lookCaddy
+// finds the caddy binary on PATH, as install.sh does.
 func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (string, error)) (Paths, error) {
 	if envFile == "" {
 		envFile = DefaultEnvFile
 	}
-	env, err := readEnvFile(envFile)
-	if err != nil && !os.IsNotExist(err) {
+	env, _, err := readEnvFiles(NodeEnvFiles(envFile))
+	if err != nil {
 		return Paths{}, err
 	}
-	get := func(key, def string) string {
-		if v := strings.TrimSpace(getenv(key)); v != "" {
-			return v
+	// from reads key from proc, else from env, else def. A later file's
+	// "KEY=" leaves an empty value, which falls back to def, as in sandboxd.
+	from := func(proc func(string) string, env map[string]string) func(key, def string) string {
+		return func(key, def string) string {
+			if v := strings.TrimSpace(proc(key)); v != "" {
+				return v
+			}
+			if v := strings.TrimSpace(env[key]); v != "" {
+				return v
+			}
+			return def
 		}
-		if v := strings.TrimSpace(env[key]); v != "" {
-			return v
-		}
-		return def
 	}
+	get := from(getenv, env)
 	dbPath := get("SB_DB_PATH", defaultDBPath)
 	toolboxd := get("SB_TOOLBOX_BINARY_PATH", defaultToolboxd)
 	// In privilege mode split the upgrade folder is root's own
@@ -168,6 +200,34 @@ func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (
 		p.Split = true
 		p.RootdDir = filepath.Clean(get("SB_ROOTD_BIN_DIR", DefaultRootdDir))
 	}
+	// The switches as the process that runs the VMs reads them, so the
+	// upgrader carries the Firecracker files exactly when that process runs
+	// them, at the paths it runs them from.
+	fcGet := get
+	if p.Split {
+		helperEnv, _, err := readEnvFiles(rootHelperEnvFiles(envFile))
+		if err != nil {
+			return Paths{}, err
+		}
+		// The helper's files only, never this process's environment: the
+		// helper runs with its unit's files and nothing else. Who calls this
+		// on a split node has some other environment. `sandboxd upgrade
+		// recover` runs as sandboxd.service's ExecStartPre and inherits
+		// sandboxd's, local.env included; the upgrade that wrote the record
+		// ran with a clean one (Launch) or sudo's. With getenv here the two
+		// would name other paths, checkRecordPaths would refuse the record,
+		// and recovery would leave the files half swapped. Nothing on a
+		// split node needs the override: its sandboxd takes no upgrade over
+		// the API (install.sh writes SB_REMOTE_UPGRADE=false) and skips boot
+		// recovery, and install.sh passes the upgrader no SB_* setting.
+		fcGet = from(func(string) string { return "" }, helperEnv)
+	}
+	offer := runtimeoffer.FromEnv(func(k string) string { return fcGet(k, "") })
+	if offer.Firecracker && offer.FirecrackerBackend == runtimeoffer.BackendKVM {
+		p.Firecracker = fcGet("SB_FIRECRACKER_BINARY", defaultFirecracker)
+		p.Jailer = fcGet("SB_JAILER_BINARY", defaultJailer)
+		p.Kernel = fcGet("SB_FIRECRACKER_KERNEL", defaultKernel)
+	}
 	if !strings.EqualFold(get("SB_ENABLE_CADDY", "true"), "false") {
 		p.Caddy = defaultCaddy
 		if lookCaddy != nil {
@@ -177,6 +237,66 @@ func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (
 		}
 	}
 	return p, nil
+}
+
+// NodeEnvFiles are the env files systemd hands sandboxd, in the order it
+// loads them, so a key in more than one takes the last file's value:
+//
+//   - envFile (sandboxd.env), from sandboxd.service's own EnvironmentFile=
+//     line (install.sh writes the unit);
+//   - cluster.env beside it, from the drop-in
+//     /etc/systemd/system/sandboxd.service.d/cluster.conf, which
+//     cluster-join.sh and sandboxd init/join write. The Terraform bootstrap
+//     and Ansible put their settings, the Firecracker switch and paths
+//     among them, in cluster.env only;
+//   - local.env beside it, from the drop-in sandboxd.service.d/local.conf.
+//     The docs tell operators to keep there the settings install.sh must
+//     not rewrite (installer-options.mdx, "Keep your own settings"), and to
+//     put Firecracker set up by hand there too.
+//
+// Why this order: systemd applies a unit's own lines first, then its
+// drop-ins sorted by file name, and "cluster.conf" sorts before
+// "local.conf" (TestNodeEnvFilesFollowTheDropIns checks the names the
+// scripts and docs use). A setting in any other drop-in or file is not
+// read here, so the docs ask for Firecracker settings in one of these
+// three. On a split node the root helper runs the VMs, and the Firecracker
+// settings are the ones it reads: rootHelperEnvFiles.
+func NodeEnvFiles(envFile string) []string {
+	return []string{envFile, clusterEnvFile(envFile), filepath.Join(filepath.Dir(envFile), "local.env")}
+}
+
+// rootHelperEnvFiles are the env files aerolvm-rootd.service loads, in its
+// order (install.sh's rootd_unit): sandboxd.env, cluster.env, then
+// rootd.env, the helper's own. It has no drop-in, so it never loads
+// local.env: on a split node a Firecracker setting kept there reaches
+// sandboxd but not the helper that starts the VMs, and the upgrader must
+// carry the files the helper runs.
+func rootHelperEnvFiles(envFile string) []string {
+	return []string{envFile, clusterEnvFile(envFile), filepath.Join(filepath.Dir(envFile), "rootd.env")}
+}
+
+// clusterEnvFile is the cluster drop-in's env file beside envFile.
+func clusterEnvFile(envFile string) string {
+	return filepath.Join(filepath.Dir(envFile), "cluster.env")
+}
+
+// readEnvFiles reads files into one map, a later file's value winning, as
+// systemd loads them. A file that does not exist is skipped; found lists
+// the ones read. Any other error is returned.
+func readEnvFiles(files []string) (env map[string]string, found []string, err error) {
+	env = map[string]string{}
+	for _, path := range files {
+		vals, err := readEnvFile(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		maps.Copy(env, vals)
+		found = append(found, path)
+	}
+	return env, found, nil
 }
 
 // ReadEnvFile is readEnvFile for the node's other tools, so they read the

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/network/tap/taphost"
+	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -40,6 +41,21 @@ type sandboxSnapshotManifest struct {
 	// in manifests written before this field existed, all by releases whose
 	// agent cannot freeze.
 	GuestFlush guestFlush `json:"guest_flush,omitempty"`
+	// GuestSync records, for a guest that could not freeze (GuestFlush
+	// root_overlay or unsupported), whether its writes were synced to its
+	// disks before the pause (guest_sync.go). A start that cannot restore
+	// the memory boots fresh from those disks. Empty when the guest froze
+	// or its freeze failed, and in manifests written before this field.
+	GuestSync guestSync `json:"guest_sync,omitempty"`
+	// GuestSyncReason says why GuestSync is skipped (guestSyncReason).
+	// Empty otherwise.
+	GuestSyncReason guestSyncReason `json:"guest_sync_reason,omitempty"`
+	// ThawOwed: the stop gave up on a freeze and could not take it back
+	// (thawWithinBudget), so the saved memory may hold a freeze. Start
+	// sends one thaw_fs within its own time (thawOwedAtStart). Empty
+	// otherwise; an older release ignores it and leaves the thaw to the
+	// agent's post_resume.
+	ThawOwed bool `json:"thaw_owed,omitempty"`
 	// NestedVirt is the setting the saved VM booted under (nested_virt.go);
 	// Start restores that CPU. Empty in manifests written before it:
 	// unknown, which counts as on.
@@ -67,6 +83,14 @@ type sandboxSnapshotManifest struct {
 	// made (vmFacts), as root_read_only and root_overlay. nil in a manifest
 	// written before it, or for a VM whose record had none: unknown.
 	*DiskLayout
+	// FreshBoot is what a fresh boot of this stop would read from the
+	// template's row for the layout or size it does not record (D12),
+	// written down by a start of sandboxd while the row still said it,
+	// before any save of the template (fresh_boot_facts.go). A fresh boot
+	// reads it before the row, a restore takes its layout as the VM's, and
+	// a move carries it with the file. nil for a stop that records both,
+	// for one written before it, and when the row could not tell.
+	FreshBoot *freshBootFacts `json:"fresh_boot,omitempty"`
 	// HostMAC is the MAC the host end of the VM's TAP had when it stopped.
 	// The saved memory holds it in the guest's ARP cache as its gateway's
 	// MAC, and Start makes the TAP again, which gets a new MAC unless it is
@@ -113,6 +137,14 @@ const (
 	// disk a snapshot exports.
 	guestFlushRootOverlay guestFlush = "root_overlay"
 )
+
+// guestStopRecord is what a KVM stop's manifest records of the guest: its
+// freeze, its sync (guest_sync.go) and a thaw it still owes.
+type guestStopRecord struct {
+	flush    guestFlush
+	sync     guestSyncRecord
+	thawOwed bool
+}
 
 func (d *Driver) sandboxSnapshotDir(sandboxID string) string {
 	base := strings.TrimSpace(d.cfg.TemplatesDir)
@@ -216,18 +248,45 @@ func (d *Driver) stopToSandboxSnapshot(ctx context.Context, sandboxID string) er
 	}
 
 	vsockPath := filepath.Join(handle.RunDir(), hostVsockUDSName)
+	// Every wait on the guest from here to the pause takes its time from
+	// guestWaitBudget, when it starts (the table there), so the pause and
+	// the snapshot always keep time.
+	//
 	// Sessions flush their recordings first: those are writes to the disk,
 	// which the freeze then holds still.
-	if err := d.sendVsockOp(ctx, vsockPath, guestCID, "pre_snapshot", nil); err != nil {
-		d.logger.Warn("firecracker stop: pre_snapshot send failed (continuing)",
-			"sandbox_id", sandboxID, "error", err)
+	if wait, ok := guestWaitBudget(ctx, defaultVsockOpTimeout); ok {
+		if err := d.sendVsockOpWithin(ctx, wait, vsockPath, guestCID, "pre_snapshot", nil); err != nil {
+			d.logger.Warn("firecracker stop: pre_snapshot send failed (continuing)",
+				"sandbox_id", sandboxID, "error", err)
+		}
+	} else {
+		d.logger.Warn("firecracker stop: too little time left for pre_snapshot; session recordings may not be on the disk",
+			"sandbox_id", sandboxID, "budget", wait)
 	}
-	flush := d.freezeForStop(ctx, sandboxID, vsockPath, guestCID)
+	// With less than the floor left, no freeze is sent and the disk is
+	// saved unflushed: the stop still ends, and a later stop freezes it.
+	flush, agentSynced, thawOwed := guestFlushFailed, false, false
+	if wait, ok := guestWaitBudget(ctx, guestSyncTimeout); ok {
+		flush, agentSynced, thawOwed = d.freezeForStop(ctx, sandboxID, vsockPath, guestCID, wait,
+			func() bool { return d.thawWithinBudget(ctx, sandboxID, vsockPath, guestCID) })
+	} else {
+		d.logger.Warn("firecracker stop: too little time left to freeze the guest; its disk is saved unflushed",
+			"sandbox_id", sandboxID, "budget", wait)
+	}
 	frozen := flush == guestFlushDone
+	// A freeze the stop cut and could not take back may still land. If the
+	// stop fails, it is lifted with one that did (the sandbox runs on and
+	// must be able to write); if the stop succeeds, Start lifts it
+	// (thaw_owed in the manifest).
+	mayBeFrozen := frozen || thawOwed
+	// A guest that could not freeze syncs before the pause, so a start
+	// that boots it fresh from the kept disks finds its writes
+	// (guest_sync.go). Nothing for one that froze.
+	synced := d.syncUnfrozenGuest(ctx, sandboxID, slot.GuestIP, flush, agentSynced)
 
 	vmmStopped := false
 	if err := client.PatchVM(ctx, firecracker.VM{State: firecracker.VMStatePaused}); err != nil {
-		if frozen {
+		if mayBeFrozen {
 			d.thawGuest(sandboxID, vsockPath, guestCID)
 		}
 		return fmt.Errorf("firecracker runtime: stop %s: patch VM Paused: %w", sandboxID, err)
@@ -242,7 +301,7 @@ func (d *Driver) stopToSandboxSnapshot(ctx context.Context, sandboxID string) er
 				"sandbox_id", sandboxID, "error", err)
 			return
 		}
-		if frozen {
+		if mayBeFrozen {
 			d.thawGuest(sandboxID, vsockPath, guestCID)
 		}
 	}()
@@ -259,7 +318,8 @@ func (d *Driver) stopToSandboxSnapshot(ctx context.Context, sandboxID string) er
 	if held, known := d.allowed.Held(slot.GuestIP); known {
 		allowed = &held
 	}
-	if err := d.writeSandboxSnapshot(ctx, sandboxID, handle, client, guestCID, flush, hostMAC, allowed); err != nil {
+	guest := guestStopRecord{flush: flush, sync: synced, thawOwed: thawOwed}
+	if err := d.writeSandboxSnapshot(ctx, sandboxID, handle, client, guestCID, guest, hostMAC, allowed); err != nil {
 		return err
 	}
 	if err := handle.Shutdown(ctx, 3*time.Second); err != nil {
@@ -300,29 +360,101 @@ const guestSyncTimeout = time.Minute
 // Stop goes ahead either way: Start restores the memory, which holds any
 // write not on the disk. The saved memory holds the freeze too, so Start
 // lifts it (the agent on post_resume, and Start with thaw_fs).
-func (d *Driver) freezeForStop(ctx context.Context, sandboxID, vsockPath string, guestCID uint32) guestFlush {
-	err := d.sendVsockOpAckWithin(ctx, guestSyncTimeout, vsockPath, guestCID, "freeze_fs",
+//
+// agentSynced is true when the agent refused an overlay-root freeze and
+// said it synced first (rootOverlaySynced), so Stop need not sync it
+// (guest_sync.go). wait bounds the answer: guestWaitBudget for a KVM stop,
+// guestSyncTimeout for a Nitro one, which cannot end without the freeze.
+//
+// A freeze that failed, or whose answer did not come in time, may still
+// land: thaw takes it back and reports whether it may still be held
+// (thawOwed). A KVM stop thaws within its budget (thawWithinBudget); a
+// Nitro stop, which is refused anyway, with thawGuest.
+func (d *Driver) freezeForStop(ctx context.Context, sandboxID, vsockPath string, guestCID uint32, wait time.Duration, thaw func() (owed bool)) (flush guestFlush, agentSynced, thawOwed bool) {
+	err := d.sendVsockOpAckWithin(ctx, wait, vsockPath, guestCID, "freeze_fs",
 		map[string]int64{"thaw_after_ms": guestFreezeLimit.Milliseconds()})
 	switch {
 	case err == nil:
-		return guestFlushDone
+		return guestFlushDone, false, false
 	case isUnknownOp(err):
 		d.logger.Warn("firecracker stop: the guest agent predates freeze_fs; this sandbox cannot be snapshotted",
 			"sandbox_id", sandboxID)
-		return guestFlushUnsupported
+		return guestFlushUnsupported, false, false
 	case isRootOverlayRefusal(err):
 		// Nothing was frozen, so nothing to thaw. Start restores the
 		// memory and the overlay disk, which hold every change.
 		d.logger.Info("firecracker stop: the sandbox's root is a template overlay; its changes are saved with its overlay disk",
 			"sandbox_id", sandboxID)
-		return guestFlushRootOverlay
+		return guestFlushRootOverlay, isRootOverlaySynced(err), false
 	default:
 		// Only the ack may have been lost: thaw, so the sandbox the stop
 		// may yet hand back running is not left unable to write.
-		d.thawGuest(sandboxID, vsockPath, guestCID)
+		owed := thaw()
 		d.logger.Warn("firecracker stop: guest filesystem not frozen; a snapshot of this stopped sandbox will be refused until a Stop freezes it",
+			"sandbox_id", sandboxID, "thaw_owed", owed, "error", err)
+		return guestFlushFailed, false, owed
+	}
+}
+
+// thawWithinBudget takes back a freeze a KVM stop gave up on: one try,
+// within guestWaitBudget, and none under the floor. A thaw with time of its
+// own would wait for the very flush the stop cut the freeze to escape: the
+// agent holds its freeze lock while it flushes and freezes, and its thaw
+// takes the same lock (cmd/toolboxd OnFreezeFS, OnThawFS).
+//
+// owed is true when a freeze may still be held: the agent refused the
+// thaw or did not answer in time, or there was no time to ask. A thaw
+// that reached the agent still runs there once the flush ends; owed covers
+// one that did not, or failed. The stop goes on to the pause either way.
+// If it fails, its deferred thaw lifts the freeze; if it succeeds, the
+// manifest says thaw_owed and Start lifts it (post_resume in the agent,
+// then thawOwedAtStart).
+func (d *Driver) thawWithinBudget(ctx context.Context, sandboxID, vsockPath string, guestCID uint32) (owed bool) {
+	wait, ok := guestWaitBudget(ctx, guestThawTimeout)
+	if !ok {
+		d.logger.Warn("firecracker stop: too little time left to thaw the guest after its freeze was cut; it is thawed at the next start",
+			"sandbox_id", sandboxID, "budget", wait)
+		return true
+	}
+	err := d.sendVsockOpAckWithin(ctx, wait, vsockPath, guestCID, "thaw_fs", nil)
+	if err == nil || isUnknownOp(err) {
+		return false
+	}
+	d.logger.Warn("firecracker stop: the thaw after a cut freeze did not finish; it is thawed at the next start",
+		"sandbox_id", sandboxID, "budget", wait, "error", err)
+	return true
+}
+
+// thawOwedAtStart lifts a freeze a stop gave up on (thaw_owed): one
+// thaw_fs, within Start's context and the post_resume bound, with no retry.
+// The memory Start restores holds the flush the stop cut, so that flush
+// runs again, and the agent's thaw waits for it (its freeze lock). A longer
+// wait, or a retry, would spend Start's time and then fail it: a serverless
+// wake has 15 s (internal/service wakeStartTimeout), and each wake restores
+// the same flush. Waiting buys nothing either: a thaw that reached the
+// agent runs there once the flush ends, answer or not, and post_resume's
+// own thaw (cmd/toolboxd OnPostResume) lifts the freeze too.
+//
+// The post_resume bound is what post_resume really waits: its context
+// (PostResumeTimeout) and sendVsockOp's own defaultVsockOpTimeout, the
+// shorter of the two. A larger setting, or none, does not give this thaw
+// more.
+func (d *Driver) thawOwedAtStart(ctx context.Context, sandboxID, vsockPath string, guestCID uint32) {
+	wait := defaultVsockOpTimeout
+	if p := d.cfg.PostResumeTimeout; p > 0 && p < wait {
+		wait = p
+	}
+	err := d.sendVsockOpAckWithin(ctx, wait, vsockPath, guestCID, "thaw_fs", nil)
+	var rejected *guestRejectedError
+	switch {
+	case err == nil || isUnknownOp(err):
+		d.logger.Info("firecracker start: lifted the freeze the stop owed", "sandbox_id", sandboxID)
+	case errors.As(err, &rejected):
+		d.logger.Warn("firecracker start: the agent answered the thaw the stop owed with an error",
 			"sandbox_id", sandboxID, "error", err)
-		return guestFlushFailed
+	default:
+		d.logger.Warn("firecracker start: the thaw the stop owed did not finish in time; once the flush the stop cut ends, a thaw that reached the guest lifts the freeze, as does post_resume",
+			"sandbox_id", sandboxID, "within", wait, "error", err)
 	}
 }
 
@@ -335,8 +467,9 @@ func isUnknownOp(err error) bool {
 
 // writeSandboxSnapshot saves a paused KVM VM: its memory and state, its
 // disks (writeStopDir), and a manifest with what the VM was made with
-// (vmFacts) and the shape the VMM reports now.
-func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, handle VMMHandle, client VMMClient, guestCID uint32, flush guestFlush, hostMAC string, allowed *[]int) error {
+// (vmFacts), the shape the VMM reports now, and how the stop left the
+// guest's disks (guest: its flush, its sync, a thaw owed).
+func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, handle VMMHandle, client VMMClient, guestCID uint32, guest guestStopRecord, hostMAC string, allowed *[]int) error {
 	return d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(tmpDir string, batch *fileBatch) (sandboxSnapshotManifest, []string, error) {
 		facts := d.vmFactsOf(sandboxID)
 		shape := d.stopShape(ctx, sandboxID, client)
@@ -353,7 +486,10 @@ func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, han
 			VsockCID:         guestCID,
 			SnapshotChecksum: formatSnapshotChecksum(memDigest, stateDigest),
 			CreatedAt:        time.Now().UTC(),
-			GuestFlush:       flush,
+			GuestFlush:       guest.flush,
+			GuestSync:        guest.sync.sync,
+			GuestSyncReason:  guest.sync.reason,
+			ThawOwed:         guest.thawOwed,
 			NestedVirt:       facts.NestedVirt,
 			VcpuCount:        shape.VcpuCount,
 			MemSizeMib:       shape.MemSizeMib,
@@ -544,7 +680,17 @@ func (d *Driver) copyStopDisks(ctx context.Context, sandboxID, srcRootfs, tmpRoo
 	return nil
 }
 
+// startFromSandboxSnapshot is startFromStop with no env loader (Start,
+// StartWithIdentity): a stop snapshot this binary cannot load is then
+// refused rather than booted fresh.
 func (d *Driver) startFromSandboxSnapshot(ctx context.Context, sandboxID, toolboxToken string) (*models.SandboxRuntimeState, error) {
+	return d.startFromStop(ctx, sandboxID, toolboxToken, nil)
+}
+
+// startFromStop is a KVM start of a stopped sandbox: a restore of its stop
+// snapshot, or, when this binary cannot load that snapshot, a fresh boot
+// from its kept disks, which reads loadEnv (bootFreshFromStop).
+func (d *Driver) startFromStop(ctx context.Context, sandboxID, toolboxToken string, loadEnv sbruntime.AdoptEnvLoader) (*models.SandboxRuntimeState, error) {
 	if state, err := d.startChecks(ctx, sandboxID); err != nil || state != nil {
 		return state, err
 	}
@@ -557,7 +703,7 @@ func (d *Driver) startFromSandboxSnapshot(ctx context.Context, sandboxID, toolbo
 	if strings.TrimSpace(toolboxToken) == "" {
 		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, errGuestTokenMissing)
 	}
-	return d.restoreSandboxSnapshot(ctx, sandboxID, toolboxToken)
+	return d.restoreSandboxSnapshot(ctx, sandboxID, toolboxToken, loadEnv)
 }
 
 // startChecks is what every start checks first: the ID, the wiring, and a
@@ -624,8 +770,10 @@ func (d *Driver) verifyFirst(sandboxID, dir string, verify bool, checksum, memPa
 }
 
 // restoreSandboxSnapshot is a KVM start: the VM's memory and state come
-// back from the snapshot Stop wrote, on the sandbox's TAP slot.
-func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxToken string) (*models.SandboxRuntimeState, error) {
+// back from the snapshot Stop wrote, on the sandbox's TAP slot. A snapshot
+// this binary cannot load boots fresh from the kept disks instead
+// (bootFreshFromStop); loadEnv is read only then.
+func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxToken string, loadEnv sbruntime.AdoptEnvLoader) (*models.SandboxRuntimeState, error) {
 	manifest, err := d.readSandboxSnapshotManifest(sandboxID)
 	if err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
@@ -642,7 +790,7 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
 	}
 	if !check.loadable {
-		return nil, fmt.Errorf("firecracker runtime: start %s: %s: %w", sandboxID, check.reason(), errSnapshotFormatMismatch)
+		return d.bootFreshFromStop(ctx, sandboxID, toolboxToken, loadEnv, manifest, check)
 	}
 	verify := d.cfg.SnapshotVerifyOnLoad && manifest.SnapshotChecksum != ""
 	// With the snapshot I/O cgroup on, the verify runs with the disk
@@ -811,9 +959,13 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	cancel()
 	// Stop froze the root filesystem before saving the memory, so the VM
 	// comes back frozen. The agent thaws itself on post_resume; this covers
-	// a post_resume that did not land.
-	if manifest.GuestFlush == guestFlushDone {
+	// a post_resume that did not land. After a freeze the stop gave up on
+	// (thaw_owed), the flush it cut may still be running: thawOwedAtStart.
+	switch {
+	case manifest.GuestFlush == guestFlushDone:
 		d.thawGuest(sandboxID, vsockPath, manifest.VsockCID)
+	case manifest.ThawOwed:
+		d.thawOwedAtStart(ctx, sandboxID, vsockPath, manifest.VsockCID)
 	}
 	// The restored agent's identity. It normally holds this token already
 	// (it was adopted at create, and Stop snapshotted its memory) and the op
@@ -826,11 +978,13 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	d.probeToolboxTCP(ctx, "start", sandboxID, slot, true)
 
 	// The restored VM keeps the CPU and disks it was saved with, and runs
-	// under this binary, whose format its next stop writes.
+	// under this binary, whose format its next stop writes. The layout is
+	// the stop's, or the one written down for it (diskLayout), so its next
+	// stop records it even once its template has been saved again.
 	d.register(sandboxID, client, handle, manifest.VsockCID, true, vmFacts{
 		NestedVirt:     manifest.NestedVirt,
 		SnapshotFormat: spawnFormat,
-		DiskLayout:     manifest.DiskLayout,
+		DiskLayout:     manifest.diskLayout(),
 	})
 	d.noteKeptNestedVirt(sandboxID, manifest.NestedVirt)
 

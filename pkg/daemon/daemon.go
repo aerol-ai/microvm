@@ -679,7 +679,8 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 			templates.split = fcDriver
 		}
 		svc.SetTemplateBuilder(templates)
-		fcDriver.SetTemplateResolver(&templateResolverAdapter{svc: svc})
+		fcDriver.SetTemplateResolver(&templateResolverAdapter{svc: svc,
+			vcpu: cfg.FirecrackerTemplateVCPU, memoryMB: cfg.FirecrackerTemplateMemoryMB})
 		// Phase 3 snapshot pipeline: the snapshotter is the driver
 		// itself (it owns the transient VMM seams); the CID allocator
 		// wraps the same TAP pool used for per-sandbox slots, keyed by
@@ -689,12 +690,26 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// terminal state; leaving either nil keeps templates at
 		// ready_no_snapshot (cold-boot only).
 		svc.SetTemplateSnapshotter(&firecrackerTemplateSnapshotterAdapter{driver: fcDriver})
+		// Template snapshot formats (plans/firecracker-v1.18-kvm.md §4.4):
+		// the start sweep and PullOnce describe a snapshot saved with no
+		// recorded format, and a create that meets one this binary cannot
+		// load asks the service to save it again.
+		svc.SetTemplateSnapshotFormats(fcDriver)
+		fcDriver.SetTemplateFormatNotifier(svc)
 		svc.SetTemplateCIDAllocator(&firecrackerCIDAllocatorAdapter{pool: pool})
 		registerFirecrackerRuntime(svc, fcDriver)
 		logger.Info("firecracker runtime enabled",
 			"tap_base_cidr", cfg.FirecrackerTapBaseCIDR,
 			"tap_pool_size", cfg.FirecrackerTapPoolSize,
 			"use_jailer", cfg.UseJailer)
+		// Each template sandbox's fresh-boot facts, written down while its
+		// template's row still tells them (plans/firecracker-v1.18-kvm.md
+		// D12). Here: after the driver is wired and its running VMs are
+		// adopted, and before anything that can save a template again runs
+		// (the warm pool below, the template sweeps, push, pull and
+		// rotation loops in the worker block, and the API). Each template's
+		// sandboxes are also done under its snapshot lock.
+		backfillFreshBootFactsAtBoot(svc, ctx)
 
 		// Phase 4 warm-VMM pool wiring. Gated on FirecrackerVMMPoolEnabled
 		// so a daemon rebuilt from this branch with the flag unset behaves
@@ -733,7 +748,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 			}
 			vmmPool.SetDefaultDepth(warmDepth)
 			fcDriver.SetWarmPool(vmmPool)
-			lister := &vmmTemplateListerAdapter{svc: svc, nestedVirt: cfg.FirecrackerNestedVirt,
+			lister := &vmmTemplateListerAdapter{svc: svc, nestedVirt: cfg.FirecrackerNestedVirt, binary: fcDriver,
 				checkNestedVirt: fcapi.NestedVirtApplies(goruntime.GOARCH)}
 			spawner := fcruntime.NewPoolSpawner(fcDriver)
 			// The same adapter tears down a released slot the pool has no
@@ -893,6 +908,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 			withEgress.SetEgressGatewayReadyProvider(svc.EgressGatewayReady)
 		}
 		registerSlotPoolsProvider(cfg, clusterClient, svc.LocalSlotPools)
+		registerSnapshotFormatProvider(cfg, clusterClient, svc.FirecrackerSnapshotFormat)
 		if cfg.EnableWasm && cfg.IsWorker() {
 			if withModules, ok := clusterClient.(interface {
 				SetLocalWasmModuleIDsProvider(func() ([]string, bool))
@@ -1183,11 +1199,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// CID allocator wiring above (line ~290) so the rekicked
 		// rebuilds find a working snapshot pipeline.
 		if cfg.EnableFirecracker {
-			svc.RekickUnhealthyTemplatesAtStart(ctx)
-			// After the rekick, so no template is kicked twice: this one
-			// moves only ready rows, those saved under another
-			// SB_FIRECRACKER_NESTED_VIRT setting.
-			svc.ResaveTemplateSnapshotsForNestedVirtAtStart(ctx)
+			templateSweepsAtBoot(svc, ctx)
 		}
 		if cfg.AutoImportEnabled {
 			// Wire the post-pull trigger: when the docker client finishes a
@@ -1494,6 +1506,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer shutdownCancel()
+	// An upgrade pre-step still running stops before its next sandbox; the
+	// one it started is stopped again before sandboxd goes.
+	svc.StopUpgradePrepare(shutdownCtx)
 	if cfg.EnableWasm && cfg.IsWorker() {
 		if err := svc.DrainWasmSandboxes(shutdownCtx); err != nil {
 			logger.Warn("wasm drain checkpoint failed", "error", err)
@@ -1551,6 +1566,23 @@ var clusterOwnershipReplayTick = 10 * time.Second
 // snapshot format, once, on a Firecracker node. A variable so a test can
 // see that Run calls it there and nowhere else.
 var probeFirecrackerAtBoot = (*fcruntime.Driver).ProbeFirecracker
+
+// backfillFreshBootFactsAtBoot writes down each template sandbox's
+// fresh-boot facts, once per start, on a Firecracker node. A variable so a
+// test can see that Run calls it, and before templateSweepsAtBoot.
+var backfillFreshBootFactsAtBoot = func(svc *service.Service, ctx context.Context) {
+	svc.BackfillFreshBootFactsAtStart(ctx)
+}
+
+// templateSweepsAtBoot are the start's template sweeps on a Firecracker
+// worker: the unhealthy rekick, then the re-saves (nested virtualization,
+// pre-overlay, snapshot format). After the rekick, so no template is kicked
+// twice: the re-save moves only ready rows. A variable so a test can see
+// that the fresh-boot back-fill ran before it.
+var templateSweepsAtBoot = func(svc *service.Service, ctx context.Context) {
+	svc.RekickUnhealthyTemplatesAtStart(ctx)
+	svc.ResaveTemplateSnapshotsForNestedVirtAtStart(ctx)
+}
 
 func startClusterOwnershipReplayRetry(ctx context.Context, svc *service.Service, logger *slog.Logger) {
 	logger.Warn("cluster: scheduling ownership replay retry")
@@ -2205,6 +2237,25 @@ func registerSlotPoolsProvider(cfg config.Config, client any, pools func(context
 	})
 }
 
+// registerSnapshotFormatProvider overlays the snapshot format this node's
+// Firecracker writes onto its own capacity lease, matching what peers read
+// from /v1/capacity, so a leader that is a snapshot move's source or target
+// judges itself as its peers do (plans/firecracker-v1.18-kvm.md §4.5).
+// Only a worker with Firecracker on has one; a client without the hook (the
+// Agent, Noop) is left alone.
+func registerSnapshotFormatProvider(cfg config.Config, client any, format func() string) {
+	if !cfg.EnableFirecracker || !cfg.IsWorker() || format == nil {
+		return
+	}
+	withFormat, ok := client.(interface {
+		SetLocalSnapshotFormatProvider(func() string)
+	})
+	if !ok {
+		return
+	}
+	withFormat.SetLocalSnapshotFormatProvider(format)
+}
+
 // warnSwitchedOffRuntimes logs, once at start, the SB_HOST_RUNTIMES names
 // this node does not advertise because their switch is off.
 func warnSwitchedOffRuntimes(logger *slog.Logger, switchedOff []string) {
@@ -2473,9 +2524,55 @@ func (a *templateBuilderAdapter) build(ctx context.Context, req service.Template
 // API caller instead of staging a half-built rootfs.
 type templateResolverAdapter struct {
 	svc *service.Service
+	// vcpu and memoryMB are the size this node saves template snapshots
+	// with (SB_FIRECRACKER_TEMPLATE_VCPU / _MEMORY_MB): what a clone gets.
+	// A create that boots a template's disks because its snapshot's format
+	// does not load here boots with it.
+	vcpu, memoryMB int
 }
 
 func (a *templateResolverAdapter) Resolve(ctx context.Context, id string) (*fcruntime.TemplateResolution, error) {
+	t, err := a.usableTemplate(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	// Phase 6 PR 6-B.2: if the row was pushed from another node and our
+	// local files are missing, fetch+extract from AOCR under a per-
+	// template single-flight before handing the paths to the driver.
+	// EnsureTemplateLocal is a fast no-op when the puller is not
+	// attached (single-node mode), when registry_ref is blank (this
+	// node was the producer), or when the files are already on disk.
+	// Boot-path call-out: on the first miss for a template this blocks
+	// on docker pull of the template OCI image (rootfs.ext4 layer is
+	// the bulk — bounded by image size + link speed). The atomic.Bool
+	// latch makes every subsequent create against the same template a
+	// single load.
+	if err := a.svc.EnsureTemplateLocal(ctx, t); err != nil {
+		return nil, fmt.Errorf("template %q: ensure local: %w", id, err)
+	}
+	return a.resolution(t), nil
+}
+
+// ResolveRecord is Resolve without fetching the template's files: the row
+// alone, for a fresh boot of a stopped sandbox (which boots its own kept
+// disks) and the start-time back-fill of its facts, which must not pull
+// from a registry before sandboxd serves. A row that is not there is
+// (nil, nil), the driver's "gone": the driver cannot tell the store's
+// not-found (whose text names a sandbox) from any other error, and a
+// moved stop on a node without the template's row is the common case.
+func (a *templateResolverAdapter) ResolveRecord(ctx context.Context, id string) (*fcruntime.TemplateResolution, error) {
+	t, err := a.usableTemplate(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return a.resolution(t), nil
+}
+
+// usableTemplate is id's row when it has a rootfs a VM can boot.
+func (a *templateResolverAdapter) usableTemplate(ctx context.Context, id string) (*models.Template, error) {
 	t, err := a.svc.GetTemplate(ctx, id)
 	if err != nil {
 		return nil, err
@@ -2495,20 +2592,11 @@ func (a *templateResolverAdapter) Resolve(ctx context.Context, id string) (*fcru
 	if t.RootfsPath == "" {
 		return nil, fmt.Errorf("template %q is %s but has no rootfs path", id, t.Status)
 	}
-	// Phase 6 PR 6-B.2: if the row was pushed from another node and our
-	// local files are missing, fetch+extract from AOCR under a per-
-	// template single-flight before handing the paths to the driver.
-	// EnsureTemplateLocal is a fast no-op when the puller is not
-	// attached (single-node mode), when registry_ref is blank (this
-	// node was the producer), or when the files are already on disk.
-	// Boot-path call-out: on the first miss for a template this blocks
-	// on docker pull of the template OCI image (rootfs.ext4 layer is
-	// the bulk — bounded by image size + link speed). The atomic.Bool
-	// latch makes every subsequent create against the same template a
-	// single load.
-	if err := a.svc.EnsureTemplateLocal(ctx, t); err != nil {
-		return nil, fmt.Errorf("template %q: ensure local: %w", id, err)
-	}
+	return t, nil
+}
+
+// resolution is what the driver reads of t.
+func (a *templateResolverAdapter) resolution(t *models.Template) *fcruntime.TemplateResolution {
 	return &fcruntime.TemplateResolution{
 		TemplateID:         t.ID,
 		RootfsPath:         t.RootfsPath,
@@ -2522,7 +2610,21 @@ func (a *templateResolverAdapter) Resolve(ctx context.Context, id string) (*fcru
 		// Set only when the snapshot's guest has a writable root: then
 		// each clone's overlay disk starts as a copy of this image.
 		SnapshotOverlayPath: service.TemplateSnapshotOverlayPath(t),
-	}, nil
+		ReadyAt:             templateReadyAt(t),
+		SnapshotSavedAt:     service.TemplateSnapshotSavedAt(t),
+		Unhealthy:           t.Status == models.TemplateStatusUnhealthy,
+		SnapshotFormat:      fcapi.SnapshotFormat(t.SnapshotFormat),
+		VCPU:                a.vcpu,
+		MemoryMB:            a.memoryMB,
+	}
+}
+
+// templateReadyAt is when t last became ready; zero when it never did.
+func templateReadyAt(t *models.Template) time.Time {
+	if t.ReadyAt == nil {
+		return time.Time{}
+	}
+	return *t.ReadyAt
 }
 
 // firecrackerTemplateSnapshotterAdapter satisfies
@@ -2556,6 +2658,7 @@ func (a *firecrackerTemplateSnapshotterAdapter) SnapshotTemplate(ctx context.Con
 		Checksum:        res.Checksum,
 		NestedVirt:      res.NestedVirt,
 		RootOverlay:     res.RootOverlay,
+		SnapshotFormat:  string(res.SnapshotFormat),
 	}, nil
 }
 
@@ -2600,12 +2703,21 @@ type vmmTemplateListerAdapter struct {
 	// false where nothing is hidden (fcapi.NestedVirtApplies).
 	nestedVirt      bool
 	checkNestedVirt bool
+	// binary is the driver's latched snapshot format: a template whose
+	// snapshot it cannot load is not warmed (each warm load would fail)
+	// until the service saves it again. nil checks nothing.
+	binary interface{ BinarySnapshotFormat() string }
 }
 
 func (a *vmmTemplateListerAdapter) ListWarmableTemplates(ctx context.Context) ([]vmmpool.TemplateWarmInput, error) {
 	templates, err := a.svc.ListTemplates(ctx)
 	if err != nil {
 		return nil, err
+	}
+	// Read once per listing, on the refill goroutine: never on a claim.
+	binaryFormat := fcapi.SnapshotFormatUnknown
+	if a.binary != nil {
+		binaryFormat = fcapi.SnapshotFormat(a.binary.BinarySnapshotFormat())
 	}
 	out := make([]vmmpool.TemplateWarmInput, 0, len(templates))
 	for _, t := range templates {
@@ -2618,6 +2730,9 @@ func (a *vmmTemplateListerAdapter) ListWarmableTemplates(ctx context.Context) ([
 			continue
 		}
 		if a.checkNestedVirt && !fcapi.NestedVirt(t.SnapshotNestedVirt).Matches(a.nestedVirt) {
+			continue
+		}
+		if binaryFormat.CannotLoad(fcapi.SnapshotFormat(t.SnapshotFormat)) {
 			continue
 		}
 		// A snapshot from before the overlay placeholder holds the root

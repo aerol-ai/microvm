@@ -372,10 +372,11 @@ func (d *rolloutDriver) skip(ctx context.Context, r *RolloutRecord, n *RolloutNo
 func (d *rolloutDriver) stage(ctx context.Context, r *RolloutRecord, n *RolloutNodeRecord, m Member) {
 	req := UpgradeStepRequest{
 		RolloutID: r.ID, Step: UpgradeStepStage, Direction: upgradewire.DirectionUpgrade, Version: r.TargetVersion,
-		Files: nodeFiles(r.Files, n.Arch), Source: r.Source, Term: d.host.term(), AllowUnversioned: r.AllowUnversioned,
+		Files: nodeFiles(r.Files, n.Arch), FirecrackerFiles: nodeFirecrackerFiles(r.Files, n.Arch),
+		Source: r.Source, Term: d.host.term(), AllowUnversioned: r.AllowUnversioned,
 	}
 	if n.Tier == rolloutTierServer {
-		req.CacheFiles = cloneStringMap(r.Files)
+		req.CacheFiles, req.FirecrackerCacheFiles = splitFirecracker(r.Files)
 	}
 	rollout, node := r.ID, *n
 	d.run(n.NodeID, func() {
@@ -398,7 +399,7 @@ func (d *rolloutDriver) afterStage(ctx context.Context, rolloutID string, n Roll
 		d.update(ctx, RolloutNodeUpdate{RolloutID: rolloutID, NodeID: n.NodeID, State: upgradewire.NodeDone, ExpectState: upgradewire.NodePending, Version: resp.Version, Arch: resp.Arch, ClearError: true})
 	case err == nil:
 		d.update(ctx, RolloutNodeUpdate{RolloutID: rolloutID, NodeID: n.NodeID, State: upgradewire.NodeStaged, ExpectState: upgradewire.NodePending,
-			Version: resp.Version, Arch: resp.Arch, PrevFiles: prevFiles(resp.Installed, resp.Arch, req.Files), ClearError: true})
+			Version: resp.Version, Arch: resp.Arch, PrevFiles: prevFiles(resp.Installed, resp.Arch, stepFiles(req)), ClearError: true})
 		d.logf("cluster: rollout node staged", "rollout_id", rolloutID, "node_id", n.NodeID, "fetched", len(resp.Fetched), "bytes", resp.Bytes)
 	case stepCode(err) == upgradewire.ErrCodeOperatorDriven && d.host.operatorStepsAllowed():
 		// Staged as far as the walk goes: the operator pulls the image and
@@ -423,6 +424,11 @@ func (d *rolloutDriver) afterStage(ctx context.Context, rolloutID string, n Roll
 // tickMoving walks the nodes in order (running, rolling-back) and catches
 // up returning nodes (also done).
 func (d *rolloutDriver) tickMoving(ctx context.Context, r *RolloutRecord, members map[string]Member) {
+	if r.Direction == upgradewire.DirectionRollback && d.fillRollbackFirecracker(ctx, r) {
+		if r = d.host.rollout(); r == nil {
+			return
+		}
+	}
 	if d.watchUpgrading(ctx, r, members) {
 		return
 	}
@@ -774,11 +780,14 @@ func (d *rolloutDriver) applyCall(ctx context.Context, r *RolloutRecord, n Rollo
 	}
 	req := UpgradeStepRequest{
 		RolloutID: r.ID, Step: UpgradeStepApply, Direction: r.Direction, Version: targetOf(r),
-		Files: nodeFiles(filesOf(r), n.Arch), Source: r.Source, Op: op, Term: d.host.term(),
+		Files: nodeFiles(filesOf(r), n.Arch), FirecrackerFiles: nodeFirecrackerFiles(filesOf(r), n.Arch),
+		Source: r.Source, Op: op, Term: d.host.term(),
 		AllowUnversioned: r.AllowUnversioned, HealthTimeout: health.String(),
 	}
 	if len(req.Files) == 0 {
-		req.Files = nil
+		// No binaries (a rollback with no previous files): the node puts
+		// back its own *.prev files, the Firecracker ones among them.
+		req.Files, req.FirecrackerFiles = nil, nil
 	}
 	rolloutID := r.ID
 	return func() {
@@ -1098,11 +1107,67 @@ func failedSummary(r *RolloutRecord, what string) string {
 	return strings.Join(parts, "; ")
 }
 
+// fillRollbackFirecracker writes into a rollback's PrevFiles each
+// Firecracker pair the nodes of a CPU type did not report at staging (a
+// split node's jailer, which sandboxd can't read), from the earlier pin
+// this build knows they ran (nodeupgrade.FirecrackerRollbackFill), before
+// any node's rollback step reads the record. It reports whether it wrote.
+//
+// Cluster correctness: it is the leader's only, through the existing
+// opRolloutNode PrevFiles merge, so every server applies the same values
+// from the log entry, an older one too, and a replay or a snapshot gives
+// the same record. The merge keeps the first value per asset, so a second
+// write (a new leader, a retry) changes nothing, and a filled record
+// computes no fill. A leader still on the release the rollback goes back
+// to has no pin for the target and fills nothing; each node's upgrader
+// then puts the pair back from its own *.prev files
+// (nodeupgrade.putBackFirecrackerPairs). Each node's replace rule still
+// keeps an operator's own files.
+//
+// The write names a node, and the FSM stamps that node's UpdatedUnixNano.
+// An upgrading node's stamp times its abandon check (followUpgrading) and
+// a skipped or manual one's feeds the waiting-since gauge, so the write
+// takes another node, and waits a tick when there is none: a node is
+// pending before the walk sends it a rollback step, and this runs before
+// the walk.
+func (d *rolloutDriver) fillRollbackFirecracker(ctx context.Context, r *RolloutRecord) bool {
+	fill := map[string]string{}
+	at, seen := "", map[string]bool{}
+	for _, n := range r.sortedNodes() {
+		switch n.State {
+		case upgradewire.NodeUpgrading, upgradewire.NodeSkipped, upgradewire.NodeManual:
+		default:
+			if at == "" {
+				at = n.NodeID
+			}
+		}
+		if n.Arch == "" || seen[n.Arch] {
+			continue
+		}
+		seen[n.Arch] = true
+		for k, v := range nodeupgrade.FirecrackerRollbackFill(n.Arch, r.Files, r.PrevFiles) {
+			fill[k] = v
+		}
+	}
+	if len(fill) == 0 || at == "" {
+		return false
+	}
+	if !d.update(ctx, RolloutNodeUpdate{RolloutID: r.ID, NodeID: at, PrevFiles: fill}) {
+		return false
+	}
+	d.logf("cluster: rollback fills the Firecracker files no node reported at staging", "rollout_id", r.ID, "files", strings.Join(sortedKeys(fill), ","))
+	return true
+}
+
 // prevFiles names the binaries a node reported at staging as the previous
 // version's assets for its CPU type. Only binaries the target replaces
 // count: a rollback puts back what the upgrade changed, and a binary the
 // upgrade never touched (Caddy, when the release leaves it out) would only
 // make a rollback hunt for a copy it does not need.
+//
+// The Firecracker files count only as nodeupgrade.FirecrackerPrevFiles
+// takes them: whole pairs of this build's own pins, so one node's own
+// build never becomes the file a rollback puts on every node.
 func prevFiles(installed map[string]string, arch string, target map[string]string) map[string]string {
 	if len(installed) == 0 || arch == "" {
 		return nil
@@ -1113,7 +1178,10 @@ func prevFiles(installed map[string]string, arch string, target map[string]strin
 			replaced[m[1]] = true
 		}
 	}
-	out := map[string]string{}
+	out := nodeupgrade.FirecrackerPrevFiles(installed, arch, target)
+	if out == nil {
+		out = map[string]string{}
+	}
 	for role, sum := range installed {
 		if replaced[role] {
 			out[role+"_linux_"+arch] = sum
@@ -1121,6 +1189,18 @@ func prevFiles(installed map[string]string, arch string, target map[string]strin
 	}
 	if len(out) == 0 {
 		return nil
+	}
+	return out
+}
+
+// stepFiles is every file a step names for the node to install.
+func stepFiles(req UpgradeStepRequest) map[string]string {
+	out := cloneStringMap(req.Files)
+	for k, v := range req.FirecrackerFiles {
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[k] = v
 	}
 	return out
 }

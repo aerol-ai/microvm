@@ -58,6 +58,12 @@ upgrade there; --batch, --pause-after and --hold are cluster-only. Running
 apply again for the same version is safe: it returns the same rollout, or
 does nothing when the node already runs it.
 
+When the release's release.json says it ships them, apply also carries
+firecracker, jailer and the guest kernel. A node installs them only if it
+runs Firecracker on KVM, and keeps any it built itself. A node or leader on
+a release from before them ignores them and upgrades as it did; its next
+upgrade carries them.
+
 status prints the current rollout (cluster) or the latest node upgrade.
 stop finishes the nodes in progress and starts no new one. resume continues
 a paused rollout. finalize turns on the new cluster version after a --hold
@@ -635,7 +641,8 @@ func (a *app) applySingle(ctx context.Context, c *commonFlags, t upgradeTarget, 
 		}
 		source = upgradewire.SourceUpload
 	}
-	req := upgradewire.NodeUpgradeRequest{Version: o.version, Files: set.files, Source: source, AllowUnversioned: o.unversioned}
+	files, firecracker := set.split()
+	req := upgradewire.NodeUpgradeRequest{Version: o.version, Files: files, FirecrackerFiles: firecracker, Source: source, AllowUnversioned: o.unversioned}
 	if o.nodeTimeoutSet {
 		req.HealthTimeout = o.nodeTimeout.String()
 	}
@@ -748,7 +755,8 @@ func (a *app) applyCluster(ctx context.Context, c *commonFlags, t upgradeTarget,
 		}
 		source = upgradewire.SourceUpload
 	}
-	req := upgradewire.ApplyRequest{Version: o.version, Files: set.files, Source: source, Hold: o.hold, Batch: o.batch,
+	files, firecracker := set.split()
+	req := upgradewire.ApplyRequest{Version: o.version, Files: files, FirecrackerFiles: firecracker, Source: source, Hold: o.hold, Batch: o.batch,
 		PauseAfter: o.pauseAfter, NodeTimeout: o.nodeTimeout.String(), AllowDowntime: o.allowDowntime, AllowUnversioned: o.unversioned}
 	var ro upgradewire.Rollout
 	status, err := a.upgradeDo(ctx, c, t.conn, upgradeCall{method: http.MethodPost, path: upgradewire.ClusterUpgradePath, in: req, out: &ro, timeout: upgradeCallTimeout})

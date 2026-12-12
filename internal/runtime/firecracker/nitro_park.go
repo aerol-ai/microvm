@@ -440,6 +440,12 @@ type heldVM struct {
 	sandbox   bool
 	source    string
 	releasing func(ip string)
+	// keepsSlot: a sandbox's VM that a failed start (bootFromKeptDisks)
+	// held. The sandbox is still stopped and keeps its slot for its next
+	// start, so once the VM is down the hold gives back only what the start
+	// added (the hold block and the TAP device), and never the slot
+	// (clearHeldStart). A Destroy then frees the slot as usual.
+	keepsSlot bool
 	// blocked is the address the hold block shuts (holdSandboxVM), ""
 	// when none: no one lifts a block there while h is held
 	// (heldAddressError).
@@ -1250,6 +1256,10 @@ func (d *Driver) forgetHeld(h *heldVM) {
 	d.unblockHeld(h)
 	d.held.mu.Unlock()
 	h.gauge().Add(-1)
+	if h.keepsSlot {
+		d.logger.Info(h.logPrefix()+"a held VM is gone; its TAP slot stays the stopped sandbox's", "vm", h.id)
+		return
+	}
 	d.logger.Info(h.logPrefix()+"a held VM is gone and its TAP slot is back in the pool", "vm", h.id)
 }
 
@@ -1285,6 +1295,9 @@ func (d *Driver) retryHeldVM(ctx context.Context, h *heldVM) bool {
 			d.budget.release(h.budgetOwner)
 			h.budgetOwner = ""
 		}
+	}
+	if h.keepsSlot {
+		return d.clearHeldStart(ctx, h)
 	}
 	if h.sandbox {
 		// The VM is down: its slot goes back the way Destroy gives it

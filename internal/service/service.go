@@ -360,7 +360,17 @@ type Service struct {
 	// map and each entry's refs.
 	templateSnapshotLocksMu sync.Mutex
 	templateSnapshotLocks   map[string]*templateSnapshotLock
-	testAuditFetcher        cluster.AuditPeerFetcher
+	// templateFormats is the Firecracker driver's snapshot-format seam, and
+	// templateResaves holds a flag per template whose snapshot a re-save
+	// is queued for or running (template_format.go). templateResaveMu
+	// guards the queue of those re-saves and whether its one worker runs
+	// (queueTemplateResave).
+	templateFormats       TemplateSnapshotFormats
+	templateResaves       sync.Map
+	templateResaveMu      sync.Mutex
+	templateResaveQueue   []string
+	templateResaveRunning bool
+	testAuditFetcher      cluster.AuditPeerFetcher
 	// nodeRetirements caches the operator storage-destruction attestations
 	// consulted by the delete-outbox pass. See node_storage_retirement.go.
 	nodeRetirementMu sync.Mutex
@@ -753,6 +763,11 @@ type Service struct {
 	// moves holds the sandboxes released for a decommission move (C9,
 	// decommission.go); OwnershipFenced folds them in.
 	moves moveFences
+	// upgradePrep is the upgrade pre-step's runs (upgrade_prepare.go).
+	upgradePrep upgradePrepare
+	// conversions is the drain's snapshot format conversions on this node
+	// (snapshot_convert.go).
+	conversions formatConversions
 	// moveTargets names, per sandbox released for a snapshot move, the
 	// node that may pull its bundle; movesIn holds sandboxes imported here
 	// by one until the placement names this node (snapshot_move.go). A
@@ -1840,6 +1855,7 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 	s.invalidateWarm(sandbox.ID)
 	s.forgetNetstatsActivity(sandbox.ID)
 	s.runStarts.forget(sandbox.ID)
+	s.conversions.forget(sandbox.ID)
 	if s.admitter != nil {
 		s.admitter.Release(sandbox.ID)
 	}
@@ -4333,7 +4349,8 @@ func (s *Service) StartSandbox(ctx context.Context, id string) (*models.Sandbox,
 }
 
 // startCause says who starts a sandbox: a call (API, facade, wake, fleet
-// restore) or a restart on failure.
+// restore), a restart on failure, the upgrade pre-step, or a drain's
+// snapshot format conversion.
 type startCause int
 
 const (
@@ -4341,11 +4358,42 @@ const (
 	// startForRestart keeps LastActiveAt: a restart is not activity, so a
 	// sandbox that keeps crashing still reaches its idle timer.
 	startForRestart
+	// startForUpgradeFlush is the upgrade pre-step's start
+	// (upgrade_prepare.go): the node's work, not the tenant's. It skips
+	// the team quota check, keeps LastActiveAt and the row's last error,
+	// and the pre-step stops the sandbox again at once.
+	startForUpgradeFlush
+	// startForFormatConversion is a drain's conversion of a snapshot no
+	// node can load (snapshot_convert.go): the node's work, not the
+	// tenant's. It skips the team quota check, keeps LastActiveAt and the
+	// row's last error, and keeps the saved stop state (conversion_restore).
+	// Two causes for the node's work for now; one shared cause is a listed
+	// follow-up.
+	startForFormatConversion
 )
+
+// tenantActivity reports whether the start is the tenant's own doing,
+// which moves LastActiveAt (the idle timer counts from it).
+func (c startCause) tenantActivity() bool { return c == startRequested }
 
 // startSandboxLocked is the start itself. The caller holds the lifecycle
 // boundary for id.
 func (s *Service) startSandboxLocked(ctx context.Context, id string, cause startCause) (_ *models.Sandbox, err error) {
+	// A format conversion admitted the sandbox before it called this
+	// start, so a node with no room changes nothing (snapshot_convert.go).
+	// That room is this start's from the call on, so one owner lets it go:
+	// a failure before the start's own admission below lets it go here,
+	// and from that admission on it is the start's own, which each failure
+	// lets go of, or keeps while the VM may still run. Every other start
+	// skips this.
+	var admitted bool
+	if cause == startForFormatConversion && s.admitter != nil {
+		defer func() {
+			if err != nil && !admitted {
+				s.admitter.Release(id)
+			}
+		}()
+	}
 	// A fenced sandbox may be running on another node by now: no start of
 	// any kind (API, wake, restart on failure) until ownership is confirmed
 	// (ownership_lease.go).
@@ -4413,9 +4461,15 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	}
 
 	// A team over its quota (an admin lowered it) does not bring stopped
-	// sandboxes back; a start adds nothing to usage otherwise (P2).
-	if err := s.checkTeamQuotaForStart(ctx, sandbox); err != nil {
-		return nil, err
+	// sandboxes back; a start adds nothing to usage otherwise (P2). The
+	// node's own starts are not the team's: the upgrade pre-step stops the
+	// sandbox again at once, so a team over its quota still gets its disks
+	// synced, and a drain's format conversion boots the sandbox again so it
+	// can move, and puts it back as it was.
+	if cause != startForUpgradeFlush && cause != startForFormatConversion {
+		if err := s.checkTeamQuotaForStart(ctx, sandbox); err != nil {
+			return nil, err
+		}
 	}
 	// Re-Admit against the host budget before touching Docker. StopSandbox
 	// (and the die/stop/oom event handler) releases the reservation, so a
@@ -4426,6 +4480,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		if err := s.admitter.Admit(id, capacityRequestFromSandbox(sandbox)); err != nil {
 			return nil, err
 		}
+		admitted = true
 	}
 	releaseAdmission := func() {
 		if s.admitter != nil {
@@ -4485,10 +4540,15 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// A pod's new address is attached before toolboxd starts its command
 	// (egress_pod.go): the kubepod driver waits on this gate.
 	var podGate *podStartGate
-	startCtx := ctx
+	// Every start carries the record's size, template and command
+	// (runtime.StartSpec): a Firecracker start whose binary cannot load the
+	// stop snapshot boots fresh from the kept disks with them. Set here
+	// once, so every start (a user's, a wake, a restart on failure, a
+	// decommission's, a moved-in one) has it.
+	startCtx := runtime.WithStartSpec(ctx, s.startSpecFor(ctx, sandbox))
 	if isPodSandbox(sandbox) && s.podGateway() {
 		podGate = &podStartGate{s: s, ctx: ctx, sb: *sandbox}
-		startCtx = runtime.WithAddressObserver(ctx, podGate)
+		startCtx = runtime.WithAddressObserver(startCtx, podGate)
 	}
 	// A confidential guest on a KMS node calls STS and KMS during its boot,
 	// inside Start: its egress goes in when the driver asks for it
@@ -4499,7 +4559,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	if podGate == nil {
 		if kmsGate = s.kmsStartGateFor(ctx, rt, sandbox); kmsGate != nil {
 			kmsGateGen = s.egressClears.now()
-			startCtx = runtime.WithAddressObserver(ctx, kmsGate)
+			startCtx = runtime.WithAddressObserver(startCtx, kmsGate)
 		}
 	}
 	if state == nil {
@@ -4562,12 +4622,17 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// how a failed start shows (start_failure.go), and a started one must
 	// not keep showing it. A restart on failure keeps it: there it is the
 	// record of the crash the restart answered, shown with the restarted
-	// reason and the crash's exit code.
-	if cause != startForRestart || !isRestartFailureReason(answered) {
+	// reason and the crash's exit code. The upgrade pre-step and a format
+	// conversion keep it too: each puts the sandbox back as it began, and a
+	// stopped row shows what it showed.
+	switch {
+	case cause == startForUpgradeFlush || cause == startForFormatConversion:
+	case cause == startForRestart && isRestartFailureReason(answered):
+	default:
 		sandbox.LastError = ""
 	}
 	sandbox.UpdatedAt = time.Now().UTC()
-	if cause != startForRestart {
+	if cause.tenantActivity() {
 		sandbox.LastActiveAt = time.Now().UTC()
 	}
 	// undoStart is the one rollback of a start that fails once its runtime
@@ -4609,6 +4674,10 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 			// since an attach may be part done.
 			stopCtx = s.gatewayReleaserCtx(stopCtx, sandbox, true)
 		}
+		// The guest agent at the address this start gave the VM: a
+		// guest that cannot freeze is synced before its pause, as in any
+		// stop.
+		stopCtx = s.withStopGuestAgent(stopCtx, sandbox)
 		mode := stopModeManual
 		if wakeArmed {
 			mode = stopModeLifecycle
@@ -4722,12 +4791,22 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// call, and a policy change, new tags or a resize made since then are
 	// the row's now (store.RunState).
 	run := store.RunStateOf(sandbox)
-	if cause != startForRestart {
+	if cause.tenantActivity() {
 		run.LastActiveAt = &sandbox.LastActiveAt
 	}
 	if err := s.store.WriteRunState(ctx, id, run); err != nil {
 		undoNewRun(err)
 		return nil, err
+	}
+	// Any start but the conversion's own wins over a format conversion part
+	// way through: the conversion then neither stops it nor puts back an
+	// old reason (snapshot_convert.go), and the usage sweep bills it as
+	// running, which it is. A lapsed move's resume (startForRestart) is one:
+	// it runs the sandbox for its tenant. A write only when something is
+	// saved, which is during a conversion only: every other start pays
+	// nothing.
+	if cause != startForFormatConversion && sandbox.ConversionRestore != nil {
+		s.dropConversionRestore(ctx, id)
 	}
 	// A start by a call answers a crash too: a restart still waiting for
 	// its backoff would only start it a second time.
@@ -4736,9 +4815,14 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		// stop cancels again.
 		_ = s.cancelPendingRestart(ctx, sandbox, "")
 	}
-	if cause == startForRestart {
+	switch cause {
+	case startForRestart:
 		recordSandboxStart(startKindRestarted)
-	} else {
+	case startForUpgradeFlush:
+		recordSandboxStart(startKindUpgradeFlush)
+	case startForFormatConversion:
+		recordSandboxStart(startKindFormatConversion)
+	default:
 		recordSandboxStart(startKindRequested)
 	}
 	s.settleEgressAttach(id)
@@ -4986,6 +5070,7 @@ func (s *Service) destroySandboxLocked(ctx context.Context, id string) error {
 	s.invalidateWarm(id)
 	s.forgetNetstatsActivity(id)
 	s.runStarts.forget(id)
+	s.conversions.forget(id)
 	if s.admitter != nil {
 		s.admitter.Release(id)
 	}
@@ -7413,6 +7498,10 @@ func (s *Service) Capacity() capacity.Snapshot {
 			snap.NitroMemoryFreeMB = &free
 		}
 	}
+	// The snapshot format this node's Firecracker writes: a snapshot move
+	// comes here only when it loads the source's (plans/firecracker-
+	// v1.18-kvm.md §4.5). A latched value, no I/O.
+	snap.FirecrackerSnapshotFormat = s.FirecrackerSnapshotFormat()
 	// Observability-only engine tag (not a placement attribute).
 	if s.cfg.ContainerEngine != "" {
 		snap.ContainerEngine = s.cfg.ContainerEngine
@@ -7907,6 +7996,7 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			s.invalidateWarm(sandbox.ID)
 			s.forgetNetstatsActivity(sandbox.ID)
 			s.runStarts.forget(sandbox.ID)
+			s.conversions.forget(sandbox.ID)
 			// Again for a request that read the row before it went.
 			s.endToolboxCalls(sandbox.ID, toolboxEndGone, "runtime gone")
 			if s.admitter != nil {
@@ -8245,6 +8335,11 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	if dockerListed || s.cfg.DockerDisabled {
 		s.mounts.Sweep(keep)
 	}
+
+	// Format conversions a crash or an ended drain left part way, from the
+	// rows this pass read: nothing to read and nothing to do while none is.
+	// After the row repairs above, so they see the runtime's truth.
+	s.finishStrandedConversions(ctx, known)
 
 	// Reuse this sweep's already-loaded snapshot to emit one window of reserved
 	// usage (uptime + cpu/mem/disk/gpu). No-op on the open-source build (no

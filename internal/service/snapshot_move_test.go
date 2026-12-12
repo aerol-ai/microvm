@@ -69,9 +69,13 @@ type moveStubCluster struct {
 	confidential bool
 	// ports is the placement's exposed ports (recordClusterExposedPort).
 	ports map[int]cluster.ExposedPortRoute
+	// drained: the FSM drains this node.
+	drained bool
 }
 
 func (c *moveStubCluster) SelfNodeID() string { return c.self }
+
+func (c *moveStubCluster) IsNodeDrained(id string) bool { return c.drained && id == c.self }
 
 func (c *moveStubCluster) PlacementOf(id string) (cluster.Placement, bool) {
 	return cluster.Placement{SandboxID: id, OwnerNodeID: c.owner, IncarnationID: "inc-1", Spec: c.spec, Confidential: c.confidential, ExposedPortRoutes: c.ports}, true
@@ -161,7 +165,7 @@ func TestSnapshotMoveBetweenTwoWorkers(t *testing.T) {
 	var logs bytes.Buffer
 	dst.logger = slog.New(slog.NewTextHandler(&logs, nil))
 
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", "", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	if err := dst.ImportMove(ctx, "sb-vm", "worker-a", nil); err != nil {
@@ -215,7 +219,7 @@ func TestSnapshotMoveRefusals(t *testing.T) {
 	if err := src.ExportMove(ctx, "sb-vm", "worker-b", &out); !errors.Is(err, ErrMoveNotForThisNode) {
 		t.Fatalf("export of an unreleased sandbox = %v", err)
 	}
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", "", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	if err := src.ExportMove(ctx, "sb-vm", "worker-c", &out); !errors.Is(err, ErrMoveNotForThisNode) {
@@ -263,7 +267,7 @@ func TestSnapshotMoveRefusals(t *testing.T) {
 		Status: models.SandboxStatusStarted, ContainerID: "vm-late", ToolboxToken: "guest-token"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-late", "worker-b", "", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-late", "worker-b", "", "", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	changed := changedBundles(src, "worker-b")
@@ -285,10 +289,10 @@ func TestSnapshotMoveRefusals(t *testing.T) {
 	// A sandbox that is not Firecracker is not moved by snapshot, and never
 	// will be from here: refused for good, so the leader stops asking.
 	_ = src.store.Create(ctx, &models.Sandbox{ID: "sb-ctr", Name: "sb-ctr", Image: "alpine", Runtime: models.RuntimeGvisor, Status: models.SandboxStatusStarted})
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-ctr", "worker-b", "", ""); !strings.HasPrefix(got, cluster.MoveRefusedPrefix) {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-ctr", "worker-b", "", "", ""); !strings.HasPrefix(got, cluster.MoveRefusedPrefix) {
 		t.Fatalf("release of a gVisor sandbox = %q", got)
 	}
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-none", "worker-b", "", ""); got != MoveGone {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-none", "worker-b", "", "", ""); got != MoveGone {
 		t.Fatalf("release of no sandbox = %q", got)
 	}
 }
@@ -305,7 +309,7 @@ func TestExportMoveOfARowNotStoppedIsRetryable(t *testing.T) {
 		Status: models.SandboxStatusStarted, ContainerID: "vm", ToolboxToken: "guest-token"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", "", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	if err := src.store.UpdateStatus(ctx, "sb-vm", models.SandboxStatusStarted, ""); err != nil {
@@ -319,9 +323,12 @@ func TestExportMoveOfARowNotStoppedIsRetryable(t *testing.T) {
 
 // The service is the snapshot half the leader calls, and the Firecracker
 // driver the daemon hands it (SetFirecrackerRuntime) is the runtime half.
+// The driver also writes down fresh-boot facts: the back-fill finds it by a
+// type assertion, which would quietly find nothing if the method went.
 var (
 	_ cluster.SnapshotMoveHandler = (*Service)(nil)
 	_ snapshotMover               = (*fcruntime.Driver)(nil)
+	_ freshBootFactsRecorder      = (*fcruntime.Driver)(nil)
 )
 
 // fakeGvisorMoveRuntime is the containerd driver's half of a gVisor move:
@@ -402,7 +409,7 @@ func TestCheckpointMoveBetweenTwoWorkers(t *testing.T) {
 	ctx := context.Background()
 	src, dst, srcRT, dstRT, dstC := gvisorMovePair(t)
 
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", "", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	if !srcRT.stopCheckpointed {
@@ -454,7 +461,7 @@ func TestCheckpointMoveFallsBackToItsImage(t *testing.T) {
 	ctx := context.Background()
 	src, dst, _, dstRT, dstC := gvisorMovePair(t)
 	dstRT.restoreErr = errors.New("runsc restore: incompatible CPU features")
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", "", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	if err := dst.ImportMove(ctx, "sb-g", "worker-a", nil); err != nil {
@@ -491,14 +498,14 @@ func TestCheckpointMoveRefusals(t *testing.T) {
 	// The kill switch: off, a gVisor sandbox does not move with its memory,
 	// whatever the leader retries (refused for good).
 	src.cfg.GvisorCheckpointMoves = false
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", ""); !strings.HasPrefix(got, cluster.MoveRefusedPrefix) {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", "", ""); !strings.HasPrefix(got, cluster.MoveRefusedPrefix) {
 		t.Fatalf("release with the switch off = %q", got)
 	}
 	src.cfg.GvisorCheckpointMoves = true
 	// A stopped one has no memory to save. Someone may start it again, so
 	// this one is an error the leader retries until the deadline.
 	_ = src.store.Create(ctx, &models.Sandbox{ID: "sb-off", Name: "sb-off", Image: "alpine:3.20", Runtime: models.RuntimeGvisor, Status: models.SandboxStatusStopped})
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-off", "worker-b", "", ""); !strings.HasPrefix(got, "error:") || !strings.Contains(got, "no memory") {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-off", "worker-b", "", "", ""); !strings.HasPrefix(got, "error:") || !strings.Contains(got, "no memory") {
 		t.Fatalf("release of a stopped sandbox = %q", got)
 	}
 	if srcRT.stopCheckpointed {
@@ -508,7 +515,7 @@ func TestCheckpointMoveRefusals(t *testing.T) {
 	// the pool's park socket) before it stops anything. Refused for good;
 	// it keeps running, unfenced, and nothing names a target for it.
 	srcRT.checkpointErr = runtime.NotMovable("a sandbox from the warm pool moves by recreate only")
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", ""); got != cluster.MoveRefusedPrefix+"a sandbox from the warm pool moves by recreate only" {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", "", ""); got != cluster.MoveRefusedPrefix+"a sandbox from the warm pool moves by recreate only" {
 		t.Fatalf("release of a warm-pool sandbox = %q", got)
 	}
 	if row, _ := src.store.Get(ctx, "sb-g"); row.Status != models.SandboxStatusStarted || src.moveFenced("sb-g") || src.moveTargets.get("sb-g") != "" {
@@ -516,13 +523,13 @@ func TestCheckpointMoveRefusals(t *testing.T) {
 	}
 	// A failure that may pass is still a plain error.
 	srcRT.checkpointErr = errors.New("runsc: checkpoint timed out")
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", ""); got != "error: runsc: checkpoint timed out" {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", "", ""); got != "error: runsc: checkpoint timed out" {
 		t.Fatalf("release with a passing failure = %q", got)
 	}
 	srcRT.checkpointErr = nil
 
 	// A move that does not happen leaves nothing on the target.
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", "", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	if err := dst.ImportMove(ctx, "sb-g", "worker-a", nil); err != nil {

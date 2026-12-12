@@ -14,6 +14,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -43,6 +44,16 @@ type fakeSnapshotMoves struct {
 	// the whole time whatever the context says.
 	importHold  map[string]time.Duration
 	holdPastCtx bool
+	// ownFormats is each sandbox's own snapshot format, as the service's
+	// release check reads it; a sandbox not in it is not checked.
+	ownFormats map[string]string
+	// targetFormats is the target format each release named, in order;
+	// releaseCtx the context each release ran with.
+	targetFormats []string
+	releaseCtx    []context.Context
+	// releaseAnswers are the next releases' answers, in order, before the
+	// format check and releaseTo.
+	releaseAnswers []string
 }
 
 func (f *fakeSnapshotMoves) note(s string) {
@@ -51,11 +62,25 @@ func (f *fakeSnapshotMoves) note(s string) {
 	f.calls = append(f.calls, s)
 }
 
-func (f *fakeSnapshotMoves) ReleaseForSnapshotMove(_ context.Context, id, target, lifetime, token string) string {
+func (f *fakeSnapshotMoves) ReleaseForSnapshotMove(ctx context.Context, id, target, lifetime, token, targetFormat string) string {
 	f.note("release " + id + " for " + target)
 	f.mu.Lock()
 	f.lifetime, f.token = lifetime, token
+	f.targetFormats = append(f.targetFormats, targetFormat)
+	own, hasOwn := f.ownFormats[id]
+	f.releaseCtx = append(f.releaseCtx, ctx)
+	if len(f.releaseAnswers) > 0 {
+		answer := f.releaseAnswers[0]
+		f.releaseAnswers = f.releaseAnswers[1:]
+		f.mu.Unlock()
+		return answer
+	}
 	f.mu.Unlock()
+	// The service's check (moveFormatAnswer): a sandbox whose own format
+	// the target cannot load is not stopped.
+	if hasOwn && targetFormat != "" && (own == MoveSnapshotFormatUnknown || !firecracker.SnapshotFormat(targetFormat).CanLoad(firecracker.SnapshotFormat(own))) {
+		return MoveNeedsConversionPrefix + own
+	}
 	if f.releaseTo != "" {
 		return f.releaseTo
 	}
@@ -303,11 +328,11 @@ type resumingMoves struct {
 	beforeRelease func()
 }
 
-func (r *resumingMoves) ReleaseForSnapshotMove(ctx context.Context, id, target, lifetime, token string) string {
+func (r *resumingMoves) ReleaseForSnapshotMove(ctx context.Context, id, target, lifetime, token, targetFormat string) string {
 	if r.beforeRelease != nil {
 		r.beforeRelease()
 	}
-	return r.fakeSnapshotMoves.ReleaseForSnapshotMove(ctx, id, target, lifetime, token)
+	return r.fakeSnapshotMoves.ReleaseForSnapshotMove(ctx, id, target, lifetime, token, targetFormat)
 }
 
 // ResumeMove acts as the service's does: only for the release that holds

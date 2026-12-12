@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -94,6 +95,19 @@ const (
 	CheckpointMovesLabel  = "aerolvm.io/gvisor-checkpoint-moves"
 	CheckpointMovesSingle = "true"
 	CheckpointMovesSplit  = "split"
+	// MoveNeedsConversionPrefix starts a source's answer to a KVM
+	// sandbox's release when the target the release named cannot load the
+	// sandbox's own snapshot format, followed by that format
+	// (plans/firecracker-v1.18-kvm.md §4.5). The source stopped and fenced
+	// nothing. The sandbox's format can be older than its node's: a VM that
+	// still runs the Firecracker it started with, or a stop it made. A
+	// leader from before reads it as an error and tries again.
+	MoveNeedsConversionPrefix = "needs_conversion: "
+	// MoveSnapshotFormatUnknown follows MoveNeedsConversionPrefix for a
+	// stopped sandbox whose snapshot's format the source cannot tell: its
+	// binary cannot read the state file, or the stop kept no checksum to
+	// check the file against. No node can be shown to load it.
+	MoveSnapshotFormatUnknown = "unknown"
 )
 
 // SnapshotMoveHandler is the worker's half of a snapshot move. It is
@@ -102,7 +116,11 @@ type SnapshotMoveHandler interface {
 	// ReleaseForSnapshotMove is ReleaseForMove for one sandbox, naming the
 	// only node that may pull its bundle. token is the move's handoff
 	// token (MoveAction.MoveToken), kept with the fence for ResumeMove.
-	ReleaseForSnapshotMove(ctx context.Context, id, target, lifetime, token string) string
+	// targetFormat is the snapshot format the target's Firecracker writes
+	// (MoveAction.TargetSnapshotFormat; "" checks nothing): a KVM sandbox
+	// whose own format it cannot load answers MoveNeedsConversionPrefix,
+	// and nothing is stopped.
+	ReleaseForSnapshotMove(ctx context.Context, id, target, lifetime, token, targetFormat string) string
 	// ImportMove pulls id's bundle from source and puts it in place,
 	// durably before it answers (a stopped row, or a stored row with rc for
 	// a runtime that rebuilds), so a restart before the start loses nothing.
@@ -163,6 +181,29 @@ type moveOtherKeysOnlyError struct{}
 
 func (*moveOtherKeysOnlyError) Error() string {
 	return "only workers with another KMS key or issuer than the source can take it now"
+}
+
+// moveNeedsConversionError is a KVM sandbox's snapshot move whose source
+// answered MoveNeedsConversionPrefix: no worker that can take it now loads
+// the sandbox's own snapshot format (format: "v9.0.0", or
+// MoveSnapshotFormatUnknown). The source stopped nothing. Until the
+// sandbox runs in a format some worker loads, it does not move: a fresh
+// boot on its own node does that (D10, convertBeforeMove). why says why
+// that was not done ("" before the leader judged it). Past the deadline
+// it stops with the rest.
+type moveNeedsConversionError struct {
+	source, format, why string
+}
+
+func (e *moveNeedsConversionError) Error() string {
+	msg := "its snapshot is in format " + e.format + ", which no worker that can take it now loads; it must boot again on " + e.source + " first"
+	if e.format == MoveSnapshotFormatUnknown {
+		msg = "its snapshot's format is unknown (" + e.source + " cannot read it), so no worker can be shown to load it; it must boot again on " + e.source + " first"
+	}
+	if e.why != "" {
+		msg += ", which is not done: " + e.why
+	}
+	return msg
 }
 
 // moveNoEnvKeyError is a sealed-env sandbox's snapshot move that found no
@@ -283,6 +324,11 @@ func checkpointMode(m Member) string {
 // none (an older build, or no KMS key) never matches, the source
 // included: unknown is refused, as a refused target costs nothing. Any
 // other sandbox ignores fingerprints.
+//
+// A KVM sandbox's memory goes only to a node whose Firecracker loads the
+// source's snapshot format (snapshotFormatRefusal): the same build need not
+// mean the same Firecracker (an upgrade that swapped it, an operator's own
+// binary).
 func snapshotTargetFits(p Placement, source, target Member) string {
 	switch {
 	case p.Confidential && !target.Capacity.ConfidentialGuests:
@@ -302,6 +348,40 @@ func snapshotTargetFits(p Placement, source, target Member) string {
 		return fmt.Sprintf("target %s is %s, the source %s", target.NodeID, target.Arch, source.Arch)
 	case source.Version != "" && target.Version != source.Version:
 		return fmt.Sprintf("target %s runs %s, the source %s", target.NodeID, target.Version, source.Version)
+	}
+	return snapshotFormatRefusal(p, source, target)
+}
+
+// movesFirecrackerMemory reports whether p's snapshot move carries a KVM
+// VM's memory, whose snapshot format a target must load. A Nitro sandbox
+// moves its disk only, and a gVisor one its runsc checkpoint.
+func movesFirecrackerMemory(p Placement) bool {
+	return p.Spec != nil && strings.TrimSpace(p.Spec.Runtime) == models.RuntimeFirecracker && !p.Confidential
+}
+
+// snapshotFormatRefusal is why target cannot load the snapshot format of
+// p's memory move off source, or "". The format is the source's heartbeat's
+// (capacity.Snapshot.FirecrackerSnapshotFormat), or the sandbox's own when
+// its source said it is older (releaseSnapshot puts it in source). A target
+// that reports none is refused when the source reports one: unknown is
+// refused, as for KMS fingerprints, and a refused target costs nothing. A
+// source that reports none (an older build, or its probe failed) refuses no
+// target here: its own check of the sandbox's format at the release, and
+// the target's at the import, decide. So two nodes of a build before the
+// field still move between each other, as before.
+func snapshotFormatRefusal(p Placement, source, target Member) string {
+	if !movesFirecrackerMemory(p) {
+		return ""
+	}
+	want := firecracker.SnapshotFormat(source.Capacity.FirecrackerSnapshotFormat)
+	have := firecracker.SnapshotFormat(target.Capacity.FirecrackerSnapshotFormat)
+	switch {
+	case want == firecracker.SnapshotFormatUnknown:
+		return ""
+	case have == firecracker.SnapshotFormatUnknown:
+		return fmt.Sprintf("target %s reports no Firecracker snapshot format: an older build, or its probe of the binary failed", target.NodeID)
+	case !have.CanLoad(want):
+		return fmt.Sprintf("target %s's Firecracker writes snapshot format %s and cannot load %s", target.NodeID, have, want)
 	}
 	return ""
 }
@@ -354,12 +434,14 @@ func (r *snapshotRestorers) refusal(p Placement) string {
 			// Its labels ride its heartbeats, and none is fresh (a new
 			// leader has none for its first seconds): judge it by what
 			// gossip carries, as if it moved gVisor sandboxes in the
-			// source's mode and ran confidential guests under the source's
-			// KMS key, as the source does. Never "cannot move" for want of
-			// a heartbeat: the move itself checks the target's own.
+			// source's mode, ran confidential guests under the source's
+			// KMS key and wrote the source's snapshot format, as the source
+			// does. Never "cannot move" for want of a heartbeat: the move
+			// itself checks the target's own.
 			m.Capacity.Labels = map[string]string{CheckpointMovesLabel: r.source.Capacity.Labels[CheckpointMovesLabel]}
 			m.Capacity.ConfidentialGuests = r.source.Capacity.ConfidentialGuests
 			m.Capacity.ConfidentialKMS = r.source.Capacity.ConfidentialKMS
+			m.Capacity.FirecrackerSnapshotFormat = r.source.Capacity.FirecrackerSnapshotFormat
 		}
 		w := snapshotTargetFits(p, r.source, m)
 		if w == "" {
@@ -387,13 +469,34 @@ func (r *snapshotRestorers) refusal(p Placement) string {
 // pick that finds none costs a pass no move (pickMoves). It scans v, the
 // pass's view, or the fleet read now when v is nil; the target's own
 // check below is always a fresh read.
+//
+// A KVM sandbox's memory goes first to a worker of the source's own
+// snapshot format, then, only when none of those can take it, to any
+// worker whose format loads it (a newer minor format): a sandbox moved to
+// a newer format writes that format at its next stop, which the source's
+// format cannot load again. The second scan runs only when the first finds
+// none, as otherKMSKeyTakes does, so a move that finds one pays nothing.
 func (c *Cluster) pickSnapshotTarget(p Placement, source Member, v *evacuateView) (PlacementTarget, Member, error) {
 	// Only a worker that can restore the snapshot: with any target, a fleet
 	// of both gVisor privilege modes failed every move that drew the other
 	// mode, though a worker of the source's mode had room.
 	restores := func(m Member) bool { return snapshotTargetFits(p, source, m) == "" }
 	zone := c.lastKnownZone(source.NodeID)
-	target, err := c.selectRecreationTargetIn(v, p, zone, restores, source.NodeID)
+	format := firecracker.SnapshotFormat(source.Capacity.FirecrackerSnapshotFormat)
+	sameFormatFirst := movesFirecrackerMemory(p) && format.CanLoad(format)
+	first := restores
+	if sameFormatFirst {
+		// The same format both ways: each loads what the other writes (the
+		// same major and minor; a patch apart is still the same format).
+		first = func(m Member) bool {
+			have := firecracker.SnapshotFormat(m.Capacity.FirecrackerSnapshotFormat)
+			return format.CanLoad(have) && restores(m)
+		}
+	}
+	target, err := c.selectRecreationTargetIn(v, p, zone, first, source.NodeID)
+	if sameFormatFirst && errors.Is(err, ErrNoReassignTarget) {
+		target, err = c.selectRecreationTargetIn(v, p, zone, restores, source.NodeID)
+	}
 	if errors.Is(err, ErrNoReassignTarget) && placementMovesDisk(p) && c.otherKMSKeyTakes(p, source, zone, v) {
 		return PlacementTarget{}, Member{}, &moveOtherKeysOnlyError{}
 	}
@@ -435,6 +538,18 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, pk movePick, source Membe
 		defer cancel()
 		importTimeout = checkpointMoveBudget
 	}
+	// A sandbox this leader knows needs converting first (D10) skips the
+	// handoff, a Raft write, and the release, which holds its lock on the
+	// source while it reads the snapshot's format, until the conversion
+	// is done (convertBeforeMove).
+	if mark, ok := c.conversionMarkFor(source.NodeID, p, time.Now()); ok {
+		if !c.ownFormatTargetNow(p, source, mark) {
+			if err := c.convertBeforeMove(pre, pk, source, mark, !resume); err != nil {
+				return err
+			}
+		}
+		c.forgetConversion(source.NodeID, p)
+	}
 	// Opened before the release: from here on, a source that takes the
 	// sandbox back (its fence lapsed during a slow import) makes the swap
 	// below fail, instead of both copies running (N3).
@@ -442,17 +557,20 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, pk movePick, source Membe
 	if err != nil {
 		return fmt.Errorf("snapshot move: open the handoff: %w", err)
 	}
-	rctx, cancel := context.WithTimeout(pre, moveStepTimeout)
-	release := releaseAction("release-snapshot", p)
-	release.Target = target.NodeID
-	release.MoveToken = token
-	out, err := c.moveCall(rctx, source, release)
-	cancel()
+	target, tm, err = c.releaseSnapshot(pre, p, source, target, tm, token)
+	if mark, ok := conversionNeeded(err); ok && movesFirecrackerMemory(p) {
+		c.markConversion(source.NodeID, p, mark)
+		if err := c.convertBeforeMove(pre, pk, source, mark, !resume); err != nil {
+			return err
+		}
+		// Converted: the sandbox's snapshot is now in its node's format,
+		// which the picked target loads. Released toward it, under the
+		// handoff already open (nothing aborts one but a source's start
+		// of a released sandbox, and this one was not released).
+		target, tm, err = c.releaseSnapshot(pre, p, source, pk.target, pk.tm, token)
+	}
 	if err != nil {
 		return err
-	}
-	if r := out.Results[p.SandboxID]; r != "released" {
-		return releaseRefusal(source.NodeID, r)
 	}
 	drop := func(why error) error {
 		dctx, cancel := context.WithTimeout(context.Background(), moveStepTimeout)
@@ -472,7 +590,7 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, pk movePick, source Membe
 	// The recreate inputs go with the import too: a gVisor target stores
 	// them with the row, and rebuilds from them itself if its agent
 	// restarts before the start (N4). A worker from before ignores them.
-	out, err = c.moveCall(ictx, tm, MoveAction{Action: "import", IDs: []string{p.SandboxID}, Source: source.NodeID, Recreate: moveRecreateFor(p)})
+	out, err := c.moveCall(ictx, tm, MoveAction{Action: "import", IDs: []string{p.SandboxID}, Source: source.NodeID, Recreate: moveRecreateFor(p)})
 	cancel()
 	if err == nil && out.Error != "" {
 		err = errors.New(out.Error)
@@ -533,6 +651,65 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, pk movePick, source Membe
 	}
 	c.logger.Warn("cluster: snapshot move: moved, but the start on the target failed; the target's own check starts it", "sandbox_id", p.SandboxID, "target", tm.NodeID, "err", err)
 	return nil
+}
+
+// releaseSnapshot releases p on source for its snapshot move to target (tm,
+// read with its fresh capacity), and returns the target the release named.
+// For a KVM sandbox the release names the target's snapshot format, and
+// the source checks the sandbox's own format against it before it stops
+// anything. A sandbox older than its node (a VM that still runs the
+// Firecracker it started with, or a stop it made) may need a target of an
+// older format: on MoveNeedsConversionPrefix with a format, the target is
+// picked once more for that format, over the fleet as read now, and
+// released toward. When none can take it, or the format is unknown, the
+// move ends with moveNeedsConversionError, and nothing was stopped.
+func (c *Cluster) releaseSnapshot(ctx context.Context, p Placement, source Member, target PlacementTarget, tm Member, token string) (PlacementTarget, Member, error) {
+	for retargeted := false; ; retargeted = true {
+		rctx, cancel := context.WithTimeout(ctx, moveStepTimeout)
+		release := releaseAction("release-snapshot", p)
+		release.Target = target.NodeID
+		release.MoveToken = token
+		if movesFirecrackerMemory(p) {
+			release.TargetSnapshotFormat = tm.Capacity.FirecrackerSnapshotFormat
+		}
+		out, err := c.moveCall(rctx, source, release)
+		cancel()
+		if err != nil {
+			return target, tm, err
+		}
+		r := out.Results[p.SandboxID]
+		if r == "released" {
+			return target, tm, nil
+		}
+		if r == MoveConverting {
+			// A conversion runs there, or is part way through: it must
+			// end first, whatever the target (moveSnapshotOne).
+			return target, tm, &moveConvertingError{source: source.NodeID}
+		}
+		own, ok := strings.CutPrefix(r, MoveNeedsConversionPrefix)
+		if !ok {
+			return target, tm, releaseRefusal(source.NodeID, r)
+		}
+		own = strings.TrimSpace(own)
+		needs := &moveNeedsConversionError{source: source.NodeID, format: own}
+		if retargeted || own == "" || own == MoveSnapshotFormatUnknown {
+			return target, tm, needs
+		}
+		// The sandbox's own format stands in for its node's, for this
+		// sandbox only: a worker that loads it may load nothing else the
+		// source writes.
+		older := source
+		older.Capacity.FirecrackerSnapshotFormat = own
+		next, nm, err := c.pickSnapshotTarget(p, older, nil)
+		if err != nil {
+			c.logger.Info("cluster: snapshot move: no worker that can take the sandbox loads its own snapshot format",
+				"sandbox_id", p.SandboxID, "source", source.NodeID, "snapshot_format", own, "err", err)
+			return target, tm, needs
+		}
+		c.logger.Info("cluster: snapshot move: the sandbox's snapshot is older than its node; moving it to a worker that loads it",
+			"sandbox_id", p.SandboxID, "source", source.NodeID, "snapshot_format", own, "first_target", target.NodeID, "target", next.NodeID)
+		target, tm = next, nm
+	}
 }
 
 // otherKMSKeyTakes reports whether a worker with another KMS fingerprint
@@ -709,7 +886,8 @@ func runSnapshotMoveAction(ctx context.Context, h MoveHandler, a MoveAction) (Mo
 		if strings.TrimSpace(a.Target) == "" {
 			return MoveActionResult{}, errors.New("release-snapshot needs the target")
 		}
-		return MoveActionResult{Results: map[string]string{id: sh.ReleaseForSnapshotMove(ctx, id, strings.TrimSpace(a.Target), a.Incarnations[id], strings.TrimSpace(a.MoveToken))}}, nil
+		return MoveActionResult{Results: map[string]string{id: sh.ReleaseForSnapshotMove(ctx, id, strings.TrimSpace(a.Target), a.Incarnations[id],
+			strings.TrimSpace(a.MoveToken), strings.TrimSpace(a.TargetSnapshotFormat))}}, nil
 	case "import":
 		if strings.TrimSpace(a.Source) == "" {
 			return MoveActionResult{}, errors.New("import needs the source")
@@ -744,6 +922,12 @@ func runSnapshotMoveAction(ctx context.Context, h MoveHandler, a MoveAction) (Mo
 			return MoveActionResult{}, errors.New("this node cannot resume a move")
 		}
 		return MoveActionResult{Results: map[string]string{id: r.ResumeMove(ctx, id, strings.TrimSpace(a.Incarnations[id]), strings.TrimSpace(a.MoveToken))}}, nil
+	case "convert":
+		cv, ok := h.(SnapshotFormatConverter)
+		if !ok {
+			return MoveActionResult{}, errors.New("this node cannot convert a snapshot's format")
+		}
+		return MoveActionResult{Results: map[string]string{id: cv.ConvertForMove(ctx, id, strings.TrimSpace(a.Incarnations[id]))}}, nil
 	}
 	if err != nil {
 		return MoveActionResult{Error: err.Error()}, nil

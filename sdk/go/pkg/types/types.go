@@ -134,18 +134,21 @@ type SessionStatus = models.SessionStatus
 
 // Status reasons say why a sandbox is in its current status
 // (Sandbox.StatusReason). ExitCode is set for out_of_memory, crashed,
-// program_exited and restarted.
+// program_exited and restarted. StatusReasonFormatConversion is a sandbox
+// a drain stopped to boot it again from its disks, so it can move to
+// another node; it is started again at once.
 const (
-	StatusReasonUserStop      = models.StatusReasonUserStop
-	StatusReasonIdle          = models.StatusReasonIdle
-	StatusReasonMaxAge        = models.StatusReasonMaxAge
-	StatusReasonOutOfMemory   = models.StatusReasonOutOfMemory
-	StatusReasonDiskLimit     = models.StatusReasonDiskLimit
-	StatusReasonCrashed       = models.StatusReasonCrashed
-	StatusReasonReconcile     = models.StatusReasonReconcile
-	StatusReasonProgramExited = models.StatusReasonProgramExited
-	StatusReasonFailover      = models.StatusReasonFailover
-	StatusReasonRestarted     = models.StatusReasonRestarted
+	StatusReasonUserStop         = models.StatusReasonUserStop
+	StatusReasonIdle             = models.StatusReasonIdle
+	StatusReasonMaxAge           = models.StatusReasonMaxAge
+	StatusReasonOutOfMemory      = models.StatusReasonOutOfMemory
+	StatusReasonDiskLimit        = models.StatusReasonDiskLimit
+	StatusReasonCrashed          = models.StatusReasonCrashed
+	StatusReasonReconcile        = models.StatusReasonReconcile
+	StatusReasonFormatConversion = models.StatusReasonFormatConversion
+	StatusReasonProgramExited    = models.StatusReasonProgramExited
+	StatusReasonFailover         = models.StatusReasonFailover
+	StatusReasonRestarted        = models.StatusReasonRestarted
 )
 
 const (

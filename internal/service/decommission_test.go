@@ -545,7 +545,7 @@ func resumeTestSource(t *testing.T) (*Service, *fakeMoverRuntime, *moveStubClust
 func releaseForPass(t *testing.T, src *Service, ledger *handoffLedger, token string) {
 	t.Helper()
 	ledger.begin(token, "worker-a")
-	if got := src.ReleaseForSnapshotMove(context.Background(), "sb-vm", "worker-b", "", token); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(context.Background(), "sb-vm", "worker-b", "", token, ""); got != MoveReleased {
 		t.Fatalf("release for %s = %q", token, got)
 	}
 }

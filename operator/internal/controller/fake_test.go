@@ -57,6 +57,15 @@ type fakeAPI struct {
 	auditExportErr   error
 	auditExportReads int
 
+	// prepare answers UpgradePrepare; nil answers a 404, as a server
+	// from before the route does. prepareCalls are the calls, by node.
+	// prepareStatus answers UpgradePrepareStatus the same way; nil is a
+	// 404, as a node with no run yet answers. prepareReads count its calls.
+	prepare       func(id string, req upgradewire.UpgradePrepareRequest) (upgradewire.UpgradePrepareStatus, error)
+	prepareCalls  []string
+	prepareStatus func(id string) (upgradewire.UpgradePrepareStatus, error)
+	prepareReads  int
+
 	// The token routes (operator_token.go): every call with the base URL
 	// and credential its client was made with.
 	tokenCalls []tokenCall
@@ -240,6 +249,26 @@ func (f *fakeAPI) AuditExport(_ context.Context, id string) (aerolapi.AuditExpor
 		return aerolapi.AuditExport{}, f.auditExportErr
 	}
 	return aerolapi.AuditExport{}, &aerolapi.Error{Status: http.StatusNotFound, Reason: "404 page not found"}
+}
+func (f *fakeAPI) UpgradePrepare(_ context.Context, id string, req upgradewire.UpgradePrepareRequest) (upgradewire.UpgradePrepareStatus, error) {
+	f.mu.Lock()
+	f.prepareCalls = append(f.prepareCalls, id+" "+req.Op)
+	answer := f.prepare
+	f.mu.Unlock()
+	if answer == nil {
+		return upgradewire.UpgradePrepareStatus{}, &aerolapi.Error{Status: http.StatusNotFound, Reason: "404 page not found"}
+	}
+	return answer(id, req)
+}
+func (f *fakeAPI) UpgradePrepareStatus(_ context.Context, id string) (upgradewire.UpgradePrepareStatus, error) {
+	f.mu.Lock()
+	f.prepareReads++
+	answer := f.prepareStatus
+	f.mu.Unlock()
+	if answer == nil {
+		return upgradewire.UpgradePrepareStatus{}, &aerolapi.Error{Status: http.StatusNotFound, Reason: "not_found"}
+	}
+	return answer(id)
 }
 func (f *fakeAPI) Rollout(context.Context) (*upgradewire.Rollout, error) {
 	return f.rollout, f.rolloutErr

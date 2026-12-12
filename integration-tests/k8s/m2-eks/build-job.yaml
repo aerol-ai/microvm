@@ -2,11 +2,11 @@
 # (m2-eks.sh build), as the cell and M4 kits build theirs
 # (cell/build-job.yaml, m4/build-job.yaml). Default mode needs the runtime
 # container's image too:
-#   aerolvm:@@T1@@            sandboxd and toolboxd @@T1@@, Firecracker v1.15.1
-#                             (KVM) and v1.18.0 (Nitro), and, when the run
-#                             stages them, AerolVM's Nitro guest kernel and
-#                             measured guest (the image build checks each
-#                             against the SHA-256 the commit pins)
+#   aerolvm:@@T1@@            sandboxd and toolboxd @@T1@@, Firecracker v1.18.0
+#                             for KVM (v1.15.1 on arm64) and Nitro, and, when
+#                             the run stages them, AerolVM's Nitro guest
+#                             kernel and measured guest (the image build
+#                             checks each against the SHA-256 the commit pins)
 #   aerolvm-runtime:@@T1@@    containerd, runc, gVisor and the supervisor
 #   aerolvm-operator:@@T1@@
 #   aerolvm-netprobe:@@T1@@   the probe conf-wall runs in a sealed sandbox

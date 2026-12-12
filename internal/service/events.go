@@ -470,6 +470,7 @@ func (s *Service) handleDestroyEvent(ctx context.Context, sandbox *models.Sandbo
 	}
 	s.closeUsageMetrics(sandbox.ID)
 	s.runStarts.forget(sandbox.ID)
+	s.conversions.forget(sandbox.ID)
 	s.finishSandboxVolumeDeletes(ctx, sandbox.ID, dwsVolumes)
 	if s.admitter != nil {
 		s.admitter.Release(sandbox.ID)

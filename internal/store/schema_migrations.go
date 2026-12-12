@@ -145,6 +145,64 @@ var newerSchemaMigrations = []schemaMigration{
 		}
 		return nil
 	}},
+	// 18: each template snapshot's Firecracker snapshot format ("v9.0.0";
+	// pkg/firecracker.SnapshotFormat) and the snapshot checksum it was
+	// recorded for (plans/firecracker-v1.18-kvm.md §4.4). Added columns
+	// only: the previous release ignores them, and their defaults are what
+	// every older row means: format unknown (the start sweep asks the
+	// binary once). Safe at open, no backfill. The checksum covers a
+	// rollback, as for migration 15: the previous release saves a snapshot
+	// again without touching the format, the checksums then differ, and
+	// templateColumns reads the format as unknown.
+	{number: 18, name: "template_snapshot_format", n1Safe: true, applyTx: func(ctx context.Context, tx *sql.Tx) error {
+		for _, stmt := range []string{
+			`ALTER TABLE firecracker_templates ADD COLUMN snapshot_format TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE firecracker_templates ADD COLUMN snapshot_format_checksum TEXT NOT NULL DEFAULT '';`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		return nil
+	}},
+	// 19: when each template's snapshot was last saved (its build, a
+	// rebuild, or a save again, which leaves ready_at alone), and the
+	// snapshot checksum the time was recorded for. A fresh boot of a stop
+	// that recorded no disk layout trusts the template's row only when no
+	// save came after the sandbox was made (internal/runtime/firecracker
+	// kept_boot.go). Added columns only: the previous release ignores
+	// them, and NULL is what every older row means (not recorded;
+	// service.TemplateSnapshotSavedAt reads such a row from its file
+	// names). Safe at open, no backfill. The checksum covers a rollback,
+	// as for migration 15 and 18 (18, just above, is the template
+	// snapshot format: plans/firecracker-v1.18-kvm.md §4.4).
+	{number: 19, name: "template_snapshot_saved_at", n1Safe: true, applyTx: func(ctx context.Context, tx *sql.Tx) error {
+		for _, stmt := range []string{
+			`ALTER TABLE firecracker_templates ADD COLUMN snapshot_saved_at DATETIME;`,
+			`ALTER TABLE firecracker_templates ADD COLUMN snapshot_saved_checksum TEXT NOT NULL DEFAULT '';`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		return nil
+	}},
+	// 20: what a stopped sandbox's snapshot format conversion puts back
+	// when it stops the sandbox again (models.ConversionRestore, as JSON;
+	// plans/firecracker-v1.18-kvm.md D10). NULL, the default, is what every
+	// row means outside a conversion. An added nullable column only: the
+	// previous release never reads it, and a node rolled back to it ignores
+	// it. Safe at open, no backfill. Numbered 20, not 18: 18 is left to the
+	// template-format change, built at the same time. Numbers need only
+	// grow (validateSchemaMigrations); a database records each one it
+	// applied, so the gap is harmless.
+	{number: 20, name: "sandbox_conversion_restore", n1Safe: true, applyTx: func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `ALTER TABLE sandboxes ADD COLUMN conversion_restore TEXT;`)
+		if err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return err
+		}
+		return nil
+	}},
 }
 
 // ErrSchemaFromNewerRelease is Open's error for a database on which a newer

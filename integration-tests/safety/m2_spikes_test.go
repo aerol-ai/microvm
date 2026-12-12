@@ -396,7 +396,7 @@ func (s *m2StandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Command string `json:"command"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		out := "agent-ok\n5.10.245"
+		out := "agent-ok\n6.18.65"
 		switch {
 		case strings.Contains(body.Command, "setsid nohup"):
 			g.busy, out = true, ""

@@ -150,11 +150,17 @@ var templateGOARCH = runtime.GOARCH
 // ResaveTemplateSnapshotsForNestedVirtAtStart saves again, with this node's
 // SB_FIRECRACKER_NESTED_VIRT setting, every ready template whose snapshot
 // was saved under the other setting (or before the setting was recorded),
-// and every template snapshotted before the overlay placeholder, whose
-// read-write root drive no longer loads (templateNeedsResave).
+// every template snapshotted before the overlay placeholder, whose
+// read-write root drive no longer loads, and every template whose snapshot
+// is in a format this node's binary cannot load (templateResaveReason).
 // A snapshot load restores the CPU the VM saved, so until then each clone
 // of such a template gets the old CPU, as before the setting existed; the
-// warm pool skips the template meanwhile.
+// warm pool skips the template meanwhile. Creates from a template in a
+// format the binary cannot load boot its disks until then.
+//
+// A ready template saved before formats were recorded is described first,
+// in this call (one `--describe-snapshot` each, once ever:
+// describeTemplateFormat).
 //
 // The template stays in service the whole time: resaveTemplateSnapshot
 // saves to new file names and swaps the row only if it is unchanged, so
@@ -178,57 +184,63 @@ func (s *Service) ResaveTemplateSnapshotsForNestedVirtAtStart(ctx context.Contex
 		return
 	}
 	allowed := s.cfg.FirecrackerNestedVirt
-	var stale []*models.Template
+	binary := s.binarySnapshotFormat()
+	var stale []string
 	for _, tpl := range templates {
 		if tpl.Status != models.TemplateStatusReady || !tpl.HasSnapshot {
 			continue
 		}
 		s.removeUnusedTemplateSnapshotFiles(tpl)
-		if templateNeedsResave(tpl, allowed) {
-			stale = append(stale, tpl)
+		// A snapshot saved before formats were recorded is described here,
+		// once: the answer is kept with its checksum, so no later start
+		// asks again (template_format.go).
+		s.describeTemplateFormat(ctx, tpl)
+		if templateResaveReason(tpl, allowed, binary) != "" && s.claimTemplateResave(tpl.ID) {
+			stale = append(stale, tpl.ID)
 		}
 	}
 	if len(stale) == 0 {
 		return
 	}
-	s.logger.Info("audit saving template snapshots again for the nested virtualization setting or a pre-overlay snapshot, one at a time",
-		"count", len(stale), "nested_virt", firecracker.NestedVirtSetting(allowed))
-	timeout := s.cfg.FirecrackerTemplateBuildTimeout
-	if timeout <= 0 {
-		timeout = defaultTemplateBuildTimeout
+	s.logger.Info("audit saving template snapshots again for the nested virtualization setting, a pre-overlay snapshot or a snapshot format this Firecracker cannot load, one at a time",
+		"count", len(stale), "nested_virt", firecracker.NestedVirtSetting(allowed), "binary_format", binary)
+	for _, id := range stale {
+		s.queueTemplateResave(id)
 	}
-	s.templateRebuildWG.Add(1)
-	go func() {
-		defer s.templateRebuildWG.Done()
-		for _, tpl := range stale {
-			err := s.withTemplateSnapshotLock(tpl.ID, timeout, func(ctx context.Context) error {
-				return s.resaveTemplateSnapshotLocked(ctx, tpl)
-			})
-			if err != nil {
-				s.logger.Warn("template snapshot not saved again; it keeps its old snapshot until the next start",
-					"template_id", tpl.ID, "error", err)
-				continue
-			}
-			s.logger.Info("audit template snapshot saved again",
-				"template_id", tpl.ID, "nested_virt", firecracker.NestedVirtSetting(allowed))
-		}
-	}()
 }
 
-// templateNeedsResave reports whether a ready template's snapshot must be
-// saved again at start:
-//   - it was saved before the overlay placeholder (HasOverlay false). Those
-//     snapshots hold the root drive read-write, and the driver stages a
-//     template's rootfs read-only for every load (chrootSharedFile), so
-//     such a snapshot no longer loads until it is saved again, which puts
-//     the root drive read-only and adds the placeholder;
-//   - or it was saved under the other SB_FIRECRACKER_NESTED_VIRT setting
-//     (amd64 only, where the setting does something).
-func templateNeedsResave(tpl *models.Template, nestedVirtAllowed bool) bool {
-	if !tpl.HasOverlay {
-		return true
+// templateSaveTimeout bounds one VM that saves a template's snapshot.
+func (s *Service) templateSaveTimeout() time.Duration {
+	if timeout := s.cfg.FirecrackerTemplateBuildTimeout; timeout > 0 {
+		return timeout
 	}
-	return firecracker.NestedVirtApplies(templateGOARCH) && !firecracker.NestedVirt(tpl.SnapshotNestedVirt).Matches(nestedVirtAllowed)
+	return defaultTemplateBuildTimeout
+}
+
+// templateResaveReason says why a ready template's snapshot must be saved
+// again, or "" when it need not be:
+//   - "pre_overlay": it was saved before the overlay placeholder
+//     (HasOverlay false). Those snapshots hold the root drive read-write,
+//     and the driver stages a template's rootfs read-only for every load
+//     (chrootSharedFile), so such a snapshot no longer loads until it is
+//     saved again, which puts the root drive read-only and adds the
+//     placeholder;
+//   - "nested_virt": it was saved under the other SB_FIRECRACKER_NESTED_VIRT
+//     setting (amd64 only, where the setting does something);
+//   - "snapshot_format": this node's binary (binary, its latched format)
+//     cannot load the snapshot's format. Creates boot the template's disks
+//     until the new save is in place. Unknown on either side is not
+//     judged, as on the create path.
+func templateResaveReason(tpl *models.Template, nestedVirtAllowed bool, binary firecracker.SnapshotFormat) string {
+	switch {
+	case !tpl.HasOverlay:
+		return "pre_overlay"
+	case firecracker.NestedVirtApplies(templateGOARCH) && !firecracker.NestedVirt(tpl.SnapshotNestedVirt).Matches(nestedVirtAllowed):
+		return "nested_virt"
+	case binary.CannotLoad(firecracker.SnapshotFormat(tpl.SnapshotFormat)):
+		return "snapshot_format"
+	}
+	return ""
 }
 
 // errTemplateMovedOn: the template changed while its snapshot was being
@@ -236,23 +248,28 @@ func templateNeedsResave(tpl *models.Template, nestedVirtAllowed bool) bool {
 // dropped and the row is left to whoever changed it.
 var errTemplateMovedOn = errors.New("the template changed while its snapshot was saved again")
 
-// resaveTemplateSnapshot saves a ready template's snapshot again under this
-// node's setting without taking the template out of service.
+// resaveTemplateSnapshot saves a ready template's snapshot again, with this
+// node's setting and binary, without taking the template out of service.
 func (s *Service) resaveTemplateSnapshot(ctx context.Context, listed *models.Template) error {
 	defer s.lockTemplateSnapshot(listed.ID)()
-	return s.resaveTemplateSnapshotLocked(ctx, listed)
+	return s.resaveTemplateSnapshotLocked(ctx, listed.ID)
 }
 
 // resaveTemplateSnapshotLocked is resaveTemplateSnapshot for a caller that
 // holds the template's snapshot lock.
-func (s *Service) resaveTemplateSnapshotLocked(ctx context.Context, listed *models.Template) error {
-	// Read the row again under the lock: a rebuild or another save may have
-	// replaced the snapshot since the sweep listed it.
-	tpl, err := s.store.GetTemplate(ctx, listed.ID)
+func (s *Service) resaveTemplateSnapshotLocked(ctx context.Context, templateID string) error {
+	// Read the row under the lock: a rebuild, a delete or another save may
+	// have changed it since the sweep listed it or a create reported it.
+	tpl, err := s.store.GetTemplate(ctx, templateID)
+	if errors.Is(err, store.ErrNotFound) {
+		return errTemplateMovedOn
+	}
 	if err != nil {
 		return fmt.Errorf("get template: %w", err)
 	}
-	if tpl.Status != models.TemplateStatusReady || !tpl.HasSnapshot || !templateNeedsResave(tpl, s.cfg.FirecrackerNestedVirt) {
+	binary := s.binarySnapshotFormat()
+	reason := templateResaveReason(tpl, s.cfg.FirecrackerNestedVirt, binary)
+	if tpl.Status != models.TemplateStatusReady || !tpl.HasSnapshot || reason == "" {
 		return errTemplateMovedOn
 	}
 	cid, err := s.templateCIDAllocator.AllocateForTemplate(ctx, tpl.ID)
@@ -280,8 +297,14 @@ func (s *Service) resaveTemplateSnapshotLocked(ctx context.Context, listed *mode
 		drop()
 		return fmt.Errorf("snapshotter: %w", err)
 	}
+	// A node that pushes templates marks the template for a push in the
+	// swap's own statement, so the registry serves the new copy and a
+	// crash cannot leave it unpushed (D9). This node holds the template's
+	// row, so it is the template's owner, even when its files were pulled
+	// back from the registry (SwapTemplateSnapshot).
+	markPush := s.templateArtifactPusher != nil
 	swapped, err := s.store.SwapTemplateSnapshot(ctx, tpl.ID, tpl.SnapshotChecksum, memOut, stateOut,
-		snap.MemorySizeBytes+snap.StateSizeBytes, snap.Checksum, cid, snap.NestedVirt)
+		snap.MemorySizeBytes+snap.StateSizeBytes, snap.Checksum, cid, snap.NestedVirt, snap.SnapshotFormat, markPush)
 	if err != nil || !swapped {
 		drop()
 		if err == nil {
@@ -289,17 +312,23 @@ func (s *Service) resaveTemplateSnapshotLocked(ctx context.Context, listed *mode
 		}
 		return err
 	}
+	if markPush {
+		s.kickTemplateArtifactPushReconciler(tpl.ID)
+	}
 	s.MarkArtifactCatalogDirty(cluster.ArtifactKindTemplate)
 	if mErr := writeTemplateManifest(filepath.Join(filepath.Dir(tpl.RootfsPath), templateManifestFilename), templateManifest{
 		SourceImage:      tpl.Image,
 		SnapshotChecksum: snap.Checksum,
 		VsockCID:         cid,
 		NestedVirt:       snap.NestedVirt,
+		SnapshotFormat:   snap.SnapshotFormat,
 		WritableRoot:     snap.RootOverlay,
 		CreatedAt:        time.Now().UTC(),
 	}); mErr != nil {
 		s.logger.Warn("template snapshot save: manifest write failed", "template_id", tpl.ID, "error", mErr)
 	}
+	s.logger.Info("audit template snapshot saved again", "template_id", tpl.ID, "reason", reason,
+		"nested_virt", firecracker.NestedVirtSetting(s.cfg.FirecrackerNestedVirt), "binary_format", binary)
 	return nil
 }
 
@@ -331,6 +360,34 @@ func (s *Service) lockTemplateSnapshot(templateID string) func() {
 		}
 		s.templateSnapshotLocksMu.Unlock()
 	}
+}
+
+// tryLockTemplateSnapshot is lockTemplateSnapshot without the wait: false,
+// with nothing held, while a save of the template holds the lock.
+func (s *Service) tryLockTemplateSnapshot(templateID string) (func(), bool) {
+	s.templateSnapshotLocksMu.Lock()
+	if s.templateSnapshotLocks == nil {
+		s.templateSnapshotLocks = make(map[string]*templateSnapshotLock)
+	}
+	l := s.templateSnapshotLocks[templateID]
+	if l == nil {
+		l = &templateSnapshotLock{}
+		s.templateSnapshotLocks[templateID] = l
+	}
+	if !l.mu.TryLock() {
+		s.templateSnapshotLocksMu.Unlock()
+		return nil, false
+	}
+	l.refs++
+	s.templateSnapshotLocksMu.Unlock()
+	return func() {
+		l.mu.Unlock()
+		s.templateSnapshotLocksMu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(s.templateSnapshotLocks, templateID)
+		}
+		s.templateSnapshotLocksMu.Unlock()
+	}, true
 }
 
 // templateSnapshotLock is one template's lock and the number of callers
@@ -621,7 +678,7 @@ func (s *Service) rebuildTemplateSnapshotLocked(ctx context.Context, templateID 
 
 	snapshotSize := snap.MemorySizeBytes + snap.StateSizeBytes
 	if uerr := s.store.UpdateTemplateSnapshotReady(ctx, templateID, memOut, stateOut,
-		snapshotSize, snap.Checksum, cid, true, snap.NestedVirt); uerr != nil {
+		snapshotSize, snap.Checksum, cid, true, snap.NestedVirt, snap.SnapshotFormat); uerr != nil {
 		s.logger.Warn("snapshot rebuild: snapshot ready update failed",
 			"template_id", templateID, "error", uerr)
 		return fmt.Errorf("snapshot ready update: %w", uerr)
@@ -639,6 +696,7 @@ func (s *Service) rebuildTemplateSnapshotLocked(ctx context.Context, templateID 
 		SnapshotChecksum: snap.Checksum,
 		VsockCID:         cid,
 		NestedVirt:       snap.NestedVirt,
+		SnapshotFormat:   snap.SnapshotFormat,
 		WritableRoot:     snap.RootOverlay,
 		CreatedAt:        time.Now().UTC(),
 	}); mErr != nil {

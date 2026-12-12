@@ -223,8 +223,26 @@ func (l *Local) request(req upgradewire.NodeUpgradeRequest) (Request, error) {
 		}
 		out.HealthTimeout = d
 	}
-	kept := map[string]string{}
+	if err := upgradewire.CheckFirecrackerFiles(req.FirecrackerFiles); err != nil {
+		return out, usageErr("%v", err)
+	}
+	// The Firecracker files come in a field of their own, which an older
+	// node ignores; here they join the others and meet the same rules.
+	if len(req.FirecrackerFiles) > 0 && len(req.Files) == 0 {
+		return out, usageErr("firecracker_files come with files: the release's sandboxd and toolboxd")
+	}
+	all := make(map[string]string, len(req.Files)+len(req.FirecrackerFiles))
+	for name, sum := range req.FirecrackerFiles {
+		if other, dup := req.Files[name]; dup && other != sum {
+			return out, usageErr("%s has two hashes: %s in files and %s in firecracker_files", name, other, sum)
+		}
+		all[name] = sum
+	}
 	for name, sum := range req.Files {
+		all[name] = sum
+	}
+	kept := map[string]string{}
+	for name, sum := range all {
 		if !upgradewire.SHA256Re.MatchString(sum) {
 			return out, usageErr("files: %s: %q is not a lower-case hex SHA-256", name, sum)
 		}
@@ -412,5 +430,5 @@ func (l *Local) prune() {
 
 func toResponse(st *State) upgradewire.NodeUpgradeResponse {
 	return upgradewire.NodeUpgradeResponse{Op: st.Op, State: string(st.Phase), Version: st.Version, From: st.FromVersion,
-		Rollback: st.Rollback, Error: st.Error, StartedAt: st.StartedAt, UpdatedAt: st.UpdatedAt}
+		Rollback: st.Rollback, Error: st.Error, Kept: st.KeptFiles(), StartedAt: st.StartedAt, UpdatedAt: st.UpdatedAt}
 }

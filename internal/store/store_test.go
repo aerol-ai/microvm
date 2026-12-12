@@ -3139,3 +3139,204 @@ func TestCountLive(t *testing.T) {
 		t.Fatal("CountLive on a closed store: want an error")
 	}
 }
+
+// TestConversionRestoreMigration: migration 20 adds the nullable
+// conversion_restore column; run twice it keeps the column, any other
+// failure stops the open, and an older database's rows read nothing saved.
+func TestConversionRestoreMigration(t *testing.T) {
+	var m20 *schemaMigration
+	for i := range newerSchemaMigrations {
+		if newerSchemaMigrations[i].number == 20 {
+			m20 = &newerSchemaMigrations[i]
+		}
+	}
+	if m20 == nil || !m20.n1Safe || m20.applyTx == nil || m20.name != "sandbox_conversion_restore" {
+		t.Fatalf("migration 20 = %+v, want the n1Safe applyTx sandbox_conversion_restore", m20)
+	}
+
+	t.Run("run twice, the column is kept", func(t *testing.T) {
+		st := newTestStore(t)
+		for i := range 2 {
+			tx, err := st.db.BeginTx(context.Background(), nil)
+			if err != nil {
+				t.Fatalf("begin: %v", err)
+			}
+			if err := m20.applyTx(context.Background(), tx); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("migration 20, run %d = %v, want nil", i+1, err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatalf("commit: %v", err)
+			}
+		}
+	})
+
+	t.Run("any other error stops the open", func(t *testing.T) {
+		db := rawDB(t, filepath.Join(t.TempDir(), "no-sandboxes.db"))
+		tx, err := db.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer tx.Rollback()
+		if err := m20.applyTx(context.Background(), tx); err == nil || strings.Contains(err.Error(), "duplicate column name") {
+			t.Fatalf("migration 20 on a database without sandboxes = %v, want its error", err)
+		}
+	})
+
+	t.Run("an older database gets the column, its rows read none", func(t *testing.T) {
+		ctx := context.Background()
+		path := filepath.Join(t.TempDir(), "old.db")
+		st, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if err := st.Create(ctx, sampleSandbox("sb-old")); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		// Back to the previous release's shape: no column, no record of 20.
+		raw := rawDB(t, path)
+		for _, stmt := range []string{
+			`ALTER TABLE sandboxes DROP COLUMN conversion_restore`,
+			`DELETE FROM schema_migrations WHERE number = 20`,
+		} {
+			if _, err := raw.Exec(stmt); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		st, err = Open(path)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		got, err := st.Get(ctx, "sb-old")
+		if err != nil || got.ConversionRestore != nil {
+			t.Fatalf("an older row = %+v %v, want nothing saved", got, err)
+		}
+	})
+}
+
+// TestConversionRestoreRoundTrip: what SetConversionRestore saves, every
+// full-row read returns, nil clears it, and Create and Upsert never write
+// it. FinishConversionRestore puts back the reason and exit code and
+// clears the column in one write, only on a stopped row with something
+// saved, so a repeat changes nothing.
+func TestConversionRestoreRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	sb := sampleSandbox("sb-conv")
+	sb.Runtime = models.RuntimeFirecracker
+	sb.ConversionRestore = &models.ConversionRestore{Reason: "ignored"}
+	if err := st.Create(ctx, sb); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	read := func() *models.ConversionRestore {
+		t.Helper()
+		got, err := st.Get(ctx, "sb-conv")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		return got.ConversionRestore
+	}
+	if got := read(); got != nil {
+		t.Fatalf("Create wrote %+v, want nothing saved", got)
+	}
+	code := 137
+	saved := models.ConversionRestore{Reason: models.StatusReasonOutOfMemory, ExitCode: &code, WakeArmed: true, SavedAt: time.Now().UTC().Round(0)}
+	if err := st.SetConversionRestore(ctx, "sb-conv", &saved); err != nil {
+		t.Fatalf("SetConversionRestore: %v", err)
+	}
+	same := func(where string, got *models.ConversionRestore) {
+		t.Helper()
+		if got == nil || got.Reason != saved.Reason || got.ExitCode == nil || *got.ExitCode != code || !got.WakeArmed || !got.SavedAt.Equal(saved.SavedAt) {
+			t.Fatalf("%s read %+v, want %+v", where, got, saved)
+		}
+	}
+	same("Get", read())
+	lists := map[string]func() ([]*models.Sandbox, error){
+		"List":          func() ([]*models.Sandbox, error) { return st.List(ctx) },
+		"ListByOwner":   func() ([]*models.Sandbox, error) { return st.ListByOwner(ctx, sb.OwnerRef) },
+		"ListByRuntime": func() ([]*models.Sandbox, error) { return st.ListByRuntime(ctx, models.RuntimeFirecracker) },
+	}
+	for name, list := range lists {
+		rows, err := list()
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("%s = %d rows, %v", name, len(rows), err)
+		}
+		same(name, rows[0].ConversionRestore)
+	}
+	// An Upsert of the row as read does not write the column.
+	up, _ := st.Get(ctx, "sb-conv")
+	up.ConversionRestore = nil
+	if err := st.Upsert(ctx, up); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	same("Get after Upsert", read())
+	if err := st.SetConversionRestore(ctx, "sb-conv", nil); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	if got := read(); got != nil {
+		t.Fatalf("cleared, read %+v", got)
+	}
+	if err := st.SetConversionRestore(ctx, "sb-none", &saved); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetConversionRestore of no row = %v, want ErrNotFound", err)
+	}
+
+	// Started (the conversion's start ran): nothing put back.
+	if err := st.SetConversionRestore(ctx, "sb-conv", &saved); err != nil {
+		t.Fatalf("SetConversionRestore: %v", err)
+	}
+	if set, err := st.FinishConversionRestore(ctx, "sb-conv", saved); err != nil || set {
+		t.Fatalf("Finish on a started row = %v %v, want nothing written", set, err)
+	}
+	same("Get after a refused Finish", read())
+	if _, err := st.SetStatusReasonIfStatus(ctx, "sb-conv", models.SandboxStatusStarted, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateStatus(ctx, "sb-conv", models.SandboxStatusStopped, ""); err != nil {
+		t.Fatalf("UpdateStatus: %v", err)
+	}
+	if _, err := st.SetStatusReasonIfStatus(ctx, "sb-conv", models.SandboxStatusStopped, models.StatusReasonFormatConversion, nil); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []bool{true, false} {
+		set, err := st.FinishConversionRestore(ctx, "sb-conv", saved)
+		if err != nil || set != want {
+			t.Fatalf("Finish %d = %v %v, want %v", i+1, set, err, want)
+		}
+		got, _ := st.Get(ctx, "sb-conv")
+		if got.ConversionRestore != nil || got.StatusReason != models.StatusReasonOutOfMemory || got.ExitCode == nil || *got.ExitCode != code {
+			t.Fatalf("Finish %d left reason %q exit %v saved %+v", i+1, got.StatusReason, got.ExitCode, got.ConversionRestore)
+		}
+	}
+	if set, err := st.FinishConversionRestore(ctx, "sb-none", saved); err != nil || set {
+		t.Fatalf("Finish of no row = %v %v", set, err)
+	}
+
+	// A column a read cannot decode fails the read loudly.
+	if _, err := st.db.ExecContext(ctx, `UPDATE sandboxes SET conversion_restore = '{' WHERE id = ?`, "sb-conv"); err != nil {
+		t.Fatalf("corrupt: %v", err)
+	}
+	if _, err := st.Get(ctx, "sb-conv"); err == nil || !strings.Contains(err.Error(), "decode sandbox conversion restore") {
+		t.Fatalf("Get of a bad column = %v, want the decode error", err)
+	}
+
+	// A value it cannot encode (a time past year 9999) is refused before
+	// any write.
+	if err := st.SetConversionRestore(ctx, "sb-conv", &models.ConversionRestore{SavedAt: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}); err == nil || !strings.Contains(err.Error(), "encode conversion restore") {
+		t.Fatalf("Set of a value it cannot encode = %v", err)
+	}
+
+	// A write that fails says which write.
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetConversionRestore(ctx, "sb-conv", &saved); err == nil || !strings.Contains(err.Error(), "set conversion_restore") {
+		t.Fatalf("Set on a closed store = %v", err)
+	}
+	if _, err := st.FinishConversionRestore(ctx, "sb-conv", saved); err == nil || !strings.Contains(err.Error(), "finish conversion restore") {
+		t.Fatalf("Finish on a closed store = %v", err)
+	}
+}

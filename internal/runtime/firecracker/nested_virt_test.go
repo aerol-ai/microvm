@@ -212,7 +212,7 @@ func TestNestedVirtOnArm64ChecksNothing(t *testing.T) {
 	}
 
 	on := exportBundle(t, "sb-arm-mv", firecracker.NestedVirtOn)
-	if err := newDriverFixture(t).driver.ImportSandboxSnapshot(ctx, "sb-arm-mv", bytes.NewReader(on)); err != nil {
+	if err := moveNode(t).driver.ImportSandboxSnapshot(ctx, "sb-arm-mv", bytes.NewReader(on)); err != nil {
 		t.Fatalf("arm64 refused a move: %v", err)
 	}
 }
@@ -295,7 +295,7 @@ func TestStoppedSandboxKeepsItsNestedVirt(t *testing.T) {
 func exportBundle(t *testing.T, id string, saved firecracker.NestedVirt) []byte {
 	t.Helper()
 	ctx := context.Background()
-	a := newDriverFixture(t)
+	a := moveNode(t)
 	if _, err := a.driver.Create(ctx, models.CreateSandboxRequest{Image: "alpine:3.20", CPU: 1, MemoryMB: 128, DiskGB: 1}, id, "tok", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +318,7 @@ func TestMoveOfANestedVirtVM(t *testing.T) {
 	ctx := context.Background()
 	on := exportBundle(t, "sb-mv-on", firecracker.NestedVirtOn)
 
-	b := newDriverFixture(t)
+	b := moveNode(t)
 	err := b.driver.ImportSandboxSnapshot(ctx, "sb-mv-on", bytes.NewReader(on))
 	if !errors.Is(err, errNestedVirtMoveRefused) {
 		t.Fatalf("import to a node that hides nested virt = %v, want errNestedVirtMoveRefused", err)
@@ -327,14 +327,14 @@ func TestMoveOfANestedVirtVM(t *testing.T) {
 		t.Fatalf("a refused import left a folder (%v) or took a slot (%d)", err, b.pool.alloc)
 	}
 
-	allows := newDriverFixture(t)
+	allows := moveNode(t)
 	allows.driver.cfg.NestedVirt = true
 	if err := allows.driver.ImportSandboxSnapshot(ctx, "sb-mv-on", bytes.NewReader(on)); err != nil {
 		t.Fatalf("import to a node that allows nested virt: %v", err)
 	}
 
 	legacy := exportBundle(t, "sb-mv-legacy", firecracker.NestedVirtUnknown)
-	if err := newDriverFixture(t).driver.ImportSandboxSnapshot(ctx, "sb-mv-legacy", bytes.NewReader(legacy)); err != nil {
+	if err := moveNode(t).driver.ImportSandboxSnapshot(ctx, "sb-mv-legacy", bytes.NewReader(legacy)); err != nil {
 		t.Fatalf("a sandbox saved before the record does not move: %v", err)
 	}
 }

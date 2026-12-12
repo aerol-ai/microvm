@@ -3,6 +3,7 @@ package firecracker
 import (
 	"fmt"
 
+	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -27,10 +28,18 @@ import (
 // here, a releaser). The target makes them as soon as the manifest arrives,
 // before the disk comes over; the source makes them before it sends a
 // byte. A KVM node takes no Nitro disk: it has no measured guest to boot it.
+//
+// A KVM memory snapshot moves only with its format (plans/firecracker-
+// v1.18-kvm.md §4.5): the export fills in a stop's from before Release A
+// (fillSnapshotFormat), so one still without a format is one the source's
+// binary could not read, and no target can be shown to load it. The import
+// also checks that its own binary loads the format (movedFormatRefusal).
 func (d *Driver) moveManifestRefusal(sandboxID string, m *sandboxSnapshotManifest) error {
 	switch {
 	case !d.nitro() && m.Cold:
 		return fmt.Errorf("a Nitro sandbox's disk boots only on a Nitro node: %w", models.ErrRuntimeNotImplemented)
+	case !d.nitro() && m.SnapshotFormat == firecracker.SnapshotFormatUnknown:
+		return fmt.Errorf("the snapshot's format is unknown, so no node can be shown to load it: %w", errSnapshotFormatMismatch)
 	case !d.nitro():
 		return nil
 	case !d.confidential():

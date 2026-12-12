@@ -987,7 +987,7 @@ pub struct Sandbox {
 }
 
 /// Status reasons: why a sandbox is in its current status
-/// (`Sandbox::status_reason`). The first seven are reasons a sandbox is
+/// (`Sandbox::status_reason`). The first eight are reasons a sandbox is
 /// stopped; `program_exited`, `failover` and `restarted` can also describe a
 /// started one.
 pub const STATUS_REASON_USER_STOP: &str = "user_stop";
@@ -997,6 +997,9 @@ pub const STATUS_REASON_OUT_OF_MEMORY: &str = "out_of_memory";
 pub const STATUS_REASON_DISK_LIMIT: &str = "disk_limit";
 pub const STATUS_REASON_CRASHED: &str = "crashed";
 pub const STATUS_REASON_RECONCILE: &str = "reconcile";
+/// A drain stopped the sandbox to boot it again from its disks, so it can
+/// move to another node. It is started again at once.
+pub const STATUS_REASON_FORMAT_CONVERSION: &str = "format_conversion";
 pub const STATUS_REASON_PROGRAM_EXITED: &str = "program_exited";
 pub const STATUS_REASON_FAILOVER: &str = "failover";
 pub const STATUS_REASON_RESTARTED: &str = "restarted";
@@ -2270,5 +2273,15 @@ mod status_reason_tests {
         let plain = sandbox("");
         assert_eq!(plain.status_reason, None);
         assert_eq!(plain.exit_code, None);
+    }
+
+    #[test]
+    fn reads_format_conversion() {
+        let converting = sandbox(r#","status_reason":"format_conversion""#);
+        assert_eq!(
+            converting.status_reason.as_deref(),
+            Some(super::STATUS_REASON_FORMAT_CONVERSION)
+        );
+        assert_eq!(converting.exit_code, None);
     }
 }

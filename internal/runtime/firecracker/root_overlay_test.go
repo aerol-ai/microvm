@@ -828,8 +828,9 @@ func TestStopAndExport_WritableRoot(t *testing.T) {
 		}
 		return true, ""
 	}
-	if got := f.driver.freezeForStop(context.Background(), "sb-rw", "/v", 200); got != guestFlushRootOverlay {
-		t.Fatalf("freezeForStop = %q, want %q", got, guestFlushRootOverlay)
+	noThaw := func() bool { t.Fatal("thawed a filesystem that was never frozen"); return false }
+	if got, synced, owed := f.driver.freezeForStop(context.Background(), "sb-rw", "/v", 200, guestSyncTimeout, noThaw); got != guestFlushRootOverlay || synced || owed {
+		t.Fatalf("freezeForStop = %q, synced %v, thaw owed %v; want %q from an agent that did not say it synced", got, synced, owed, guestFlushRootOverlay)
 	}
 	for _, w := range f.vsock.snapshotWrites() {
 		if bytes.Contains(w, []byte("thaw_fs")) {

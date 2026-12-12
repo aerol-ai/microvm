@@ -138,6 +138,9 @@ type Driver struct {
 	// wiring. See internal/runtime/firecracker/health.go for the
 	// interface contract.
 	healthNotifier TemplateHealthNotifier
+	// formatNotifier asks for a template's snapshot to be saved again when
+	// this node's binary cannot load its format (template_format.go).
+	formatNotifier TemplateFormatNotifier
 
 	// spawn is the seam Create uses to construct a VMMHandle for a
 	// sandbox. Default impl wraps newVMM (which is the production
@@ -220,6 +223,11 @@ type Driver struct {
 	probeReady   atomic.Bool
 	probe        atomic.Pointer[firecrackerProbe]
 	probeTriedAt atomic.Int64
+	// refusedDescribes holds, per stopped sandbox, the stop this binary
+	// could not describe (sandbox id → refusedDescribe), so a drain that
+	// asks again each pass does not run the binary again for the same
+	// answer (SandboxSnapshotFormat).
+	refusedDescribes sync.Map
 
 	verifyMu          sync.Mutex
 	verifiedSnapshots map[snapshotVerifyKey]*snapshotVerifyEntry
@@ -364,6 +372,13 @@ type Config struct {
 	// (root_overlay.go). 0 keeps template sandboxes' roots read-only, as
 	// before. Mirrors internal/config.Config.FirecrackerTemplateOverlayGB.
 	TemplateOverlayGB int
+	// TemplateVCPU and TemplateMemoryMB are the shape a template's snapshot
+	// VM is saved with, so every clone's. Only a fresh boot of a template
+	// clone whose stop recorded no shape reads them (D12,
+	// bootFreshFromStop). Mirror internal/config.Config's
+	// FirecrackerTemplateVCPU and FirecrackerTemplateMemoryMB.
+	TemplateVCPU     int
+	TemplateMemoryMB int
 	// PostResumeTimeout bounds the best-effort post_resume vsock send
 	// (carries host wall clock to the guest for clock+RNG resync).
 	// Mirrors internal/config.Config.FirecrackerSnapshotPostResumeTimeout.
@@ -429,6 +444,8 @@ func FromDaemonConfig(c config.Config) Config {
 		OverlayMkfs:           c.FirecrackerOverlayMkfs,
 		Mkfs4Bin:              c.FirecrackerMkfs4Bin,
 		TemplateOverlayGB:     c.FirecrackerTemplateOverlayGB,
+		TemplateVCPU:          c.FirecrackerTemplateVCPU,
+		TemplateMemoryMB:      c.FirecrackerTemplateMemoryMB,
 		PostResumeTimeout:     c.FirecrackerSnapshotPostResumeTimeout,
 		ToolboxBinaryPath:     c.ToolboxBinaryPath,
 		VMMCgroupParent:       c.HostProcessCgroupParent,
@@ -605,6 +622,30 @@ type TemplateResolution struct {
 	// starts as a copy of it. Empty for a snapshot whose clones keep a
 	// read-only root; they get the 1 MiB placeholder.
 	SnapshotOverlayPath string
+	// ReadyAt is when the template last became ready (its build or a
+	// rebuild); zero when unknown. SnapshotSavedAt is no earlier than the
+	// last save of its snapshot, which a save again (with the root drive
+	// as today's settings put it) moves and ReadyAt does not
+	// (service.TemplateSnapshotSavedAt). Unhealthy: its snapshot was found
+	// corrupt, so HasSnapshot is false until it is rebuilt, though
+	// sandboxes may have been made from it. Only a fresh boot of a stop
+	// that records no disk layout or size reads them (D12,
+	// bootFreshFromStop): a template rebuilt or saved again after the
+	// sandbox was made no longer says how the sandbox's disks were
+	// attached.
+	ReadyAt         time.Time
+	SnapshotSavedAt time.Time
+	Unhealthy       bool
+	// SnapshotFormat is the Firecracker snapshot format the snapshot is in;
+	// unknown for one saved before the format was recorded. When this
+	// node's binary cannot load it, the create boots the template's disks
+	// instead (template_format.go).
+	SnapshotFormat firecracker.SnapshotFormat
+	// VCPU and MemoryMB are the size the template's snapshot VM had, which
+	// every clone resumes with. A create that boots the template's disks
+	// because of the format gets the same size. Zero: the request's.
+	VCPU     int
+	MemoryMB int
 }
 
 // methodNotImplemented produces the canonical "not yet implemented" error
@@ -818,7 +859,9 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 	var earlySnap *TemplateResolution
 	// templateBooted: a create with a command from a template that has a
 	// snapshot, which boots the template's disks instead of loading it.
-	var templateBooted bool
+	// formatBooted: booted because this node's binary cannot load the
+	// snapshot's format, not for a command.
+	var templateBooted, formatBooted bool
 	if req.TemplateID != "" && d.templates != nil {
 		var err error
 		earlySnap, err = d.templates.Resolve(ctx, req.TemplateID)
@@ -833,6 +876,14 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 		// command goes over vsock (Step 8e). The stale-template note is
 		// about the snapshot's CPU, which a boot does not use.
 		templateBooted = d.bootsForCommand(req) && earlySnap != nil && earlySnap.HasSnapshot
+		// A snapshot in a format this node's binary cannot load is booted
+		// the same way, with the size its VM had, and saved again once
+		// (template_format.go). It skips the warm pool too. A matching
+		// format costs one string compare here.
+		if !templateBooted && d.templateCannotLoad(earlySnap) {
+			templateBooted, formatBooted = true, true
+			d.noteTemplateFormatBoot(allocID, earlySnap, req.TemplateID)
+		}
 		if !templateBooted {
 			d.noteStaleTemplate(earlySnap)
 		}
@@ -844,7 +895,14 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 		}
 	}
 	warmStart := time.Now()
-	if state, hit, err := d.tryAcquireWarm(ctx, req, allocID, toolboxToken, earlySnap, nil, ""); err != nil {
+	if formatBooted {
+		// The pool's VMs loaded the snapshot this binary cannot load (the
+		// daemon's lister does not warm such a template either). Decided
+		// in Step 1, so the claim below does no extra work.
+		if d.warmPool != nil {
+			d.skipWarm("snapshot_format", allocID, req.TemplateID)
+		}
+	} else if state, hit, err := d.tryAcquireWarm(ctx, req, allocID, toolboxToken, earlySnap, nil, ""); err != nil {
 		return nil, err
 	} else if hit {
 		// UC-98's warm-hit marker: fc_warm carries both the acquire
@@ -1055,7 +1113,14 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 				// a failed create never leaves the copy writing there.
 				defer func() { _ = overlayImage.wait() }()
 			}
-			if templateBooted {
+			if formatBooted {
+				// The same disks, booted because this binary cannot load
+				// the snapshot (template_format.go), with the size the
+				// template's snapshot VM had: what a load would have given
+				// the sandbox, not the request's size.
+				boot = templateBoot{sharedRoot: true, rootOverlay: src.SnapshotOverlayPath != "",
+					vcpu: src.VCPU, memoryMiB: src.MemoryMB}
+			} else if templateBooted {
 				// A create with a command boots these same disks instead
 				// of loading the snapshot (guest_command.go): the shared
 				// read-only rootfs, and the overlay image's copy as the
@@ -1471,10 +1536,10 @@ func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.
 // (guest_command.go): the zero templateBoot is configureVMM's plain cold
 // boot, byte for byte.
 func (d *Driver) configureBoot(ctx context.Context, client VMMClient, req models.CreateSandboxRequest, rootfsPath string, slot *TapSlot, overlayPath string, boot templateBoot) error {
-	vcpu := vcpuFromRequest(req.CPU)
+	vcpu, memoryMiB := boot.size(req)
 	if err := client.PutMachineConfig(ctx, firecracker.MachineConfig{
 		VcpuCount:  vcpu,
-		MemSizeMib: req.MemoryMB,
+		MemSizeMib: memoryMiB,
 		// TrackDirtyPages must be on for any VMM we may later
 		// snapshot; flipping it post-boot requires a snapshot+restore
 		// cycle. Phase 4 will use this; Phase 1 sandboxes don't
@@ -1638,7 +1703,7 @@ func (d *Driver) verifyTemplateSnapshot(ctx context.Context, snap *TemplateResol
 // is PutLogger (optional, debug-only); machine config, boot source, drives,
 // network interfaces, and vsock come from the snapshot state file. The TAP
 // host device must be overridden in LoadSnapshot.network_overrides because
-// Firecracker v1.15 rejects host_dev_name on PATCH /network-interfaces.
+// Firecracker v1.15 to v1.18 reject host_dev_name on PATCH /network-interfaces.
 // After load and before Resume, we PATCH mutable drive paths captured from
 // the template build: rootfs and optional overlay.
 //
@@ -2047,14 +2112,16 @@ func (d *Driver) StartWithIdentity(ctx context.Context, containerRef, sandboxID,
 
 // StartWithIdentityEnv implements runtime.EnvIdentityStarter, which the
 // service prefers. On KVM it is StartWithIdentity: the restored memory
-// holds the env, and loadEnv is never called. On Nitro the guest boots
-// afresh from its kept disk (startNitro), so its env is handed over again.
+// holds the env, and loadEnv is called only when the binary cannot load
+// the stop snapshot and the VM boots fresh from its kept disks instead
+// (bootFreshFromStop). On Nitro the guest always boots afresh from its
+// kept disk (startNitro), so its env is handed over again.
 func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandboxID, toolboxToken string, loadEnv sbruntime.AdoptEnvLoader) (*models.SandboxRuntimeState, error) {
 	if containerRef != sandboxID {
 		return nil, fmt.Errorf("firecracker runtime: start %q: runtime reference does not name sandbox %q", containerRef, sandboxID)
 	}
 	if !d.nitro() {
-		return d.startFromSandboxSnapshot(ctx, sandboxID, toolboxToken)
+		return d.startFromStop(ctx, sandboxID, toolboxToken, loadEnv)
 	}
 	if _, ended := d.nitroEndedShape(sandboxID); ended {
 		// The last Stop ended the VM but has not kept its disks yet. The VM
@@ -2067,13 +2134,9 @@ func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandbox
 	if state, err := d.startChecks(ctx, sandboxID); err != nil || state != nil {
 		return state, err
 	}
-	state, err := d.startNitro(ctx, sandboxID, toolboxToken, loadEnv)
-	if err == nil && state != nil {
-		// A Nitro start boots the guest afresh: whatever list its agent
-		// held before the stop is gone (allowed_ports.go).
-		d.allowed.Fresh(state.ContainerIP, toolboxToken)
-	}
-	return state, err
+	// The guest boots afresh, so bootFromKeptDisks records that its agent
+	// holds no port list (allowed_ports.go).
+	return d.startNitro(ctx, sandboxID, toolboxToken, loadEnv)
 }
 
 // Stop captures a full per-sandbox snapshot, persists the root/overlay disk
@@ -2138,6 +2201,7 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 	// Before Shutdown, so a slow Shutdown can't leave the sampler reading
 	// a dying pid for one extra tick.
 	handle, hasHandle := d.unregister(sandboxID)
+	d.refusedDescribes.Delete(sandboxID)
 
 	var firstErr error
 	rememberErr := func(err error) {

@@ -91,6 +91,37 @@ func TestVsockOpBudgetLimits(t *testing.T) {
 			t.Fatalf("err = %v, want the ack read to time out at the caller's deadline", err)
 		}
 	})
+	// A3's follow-up: a caller that gives up (a snapshot move's release
+	// the leader abandoned) ends the wait for the ack at once, though the
+	// op's own deadline is a minute away.
+	t.Run("a cancel ends the wait", func(t *testing.T) {
+		d := New(Config{}, nil)
+		d.SetVsockDialer(&pipeDialer{ackDelay: 3 * time.Second})
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(50*time.Millisecond, cancel)
+		start := time.Now()
+		err := d.sendVsockOpAckWithin(ctx, time.Minute, "/sock", 3, "sync_fs", nil)
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "read ack") {
+			t.Fatalf("err = %v, want the ack read ended by the cancel", err)
+		}
+		if waited := time.Since(start); waited > time.Second {
+			t.Fatalf("waited %s after the cancel", waited)
+		}
+	})
+	// The create path's ops (post_resume, set_env, the root-overlay check)
+	// are short: their conn's deadline is the connect's 2 s, which bounds
+	// the wait already, so they do not watch their context and pay nothing
+	// for it (a watch costs a few allocations per op). A cancel then leaves
+	// a short op's ack wait as it was before: the ack is still read.
+	t.Run("a short op does not watch its context", func(t *testing.T) {
+		d := New(Config{}, nil)
+		d.SetVsockDialer(&pipeDialer{ackDelay: 500 * time.Millisecond})
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(20*time.Millisecond, cancel)
+		if err := d.sendVsockOpAck(ctx, "/sock", 3, "set_env", nil); err != nil {
+			t.Fatalf("err = %v, want the ack read: a short op does not watch its context", err)
+		}
+	})
 	t.Run("a conn whose deadline cannot move", func(t *testing.T) {
 		d := New(Config{}, nil)
 		d.SetVsockDialer(&pipeDialer{setDeadline: errors.New("closed")})

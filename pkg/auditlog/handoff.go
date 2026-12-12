@@ -51,13 +51,14 @@ const (
 // node itself, not the sandbox, have no sandbox id and are never selected.
 // The literals are the service's kind constants; a service test pins them.
 var carriedKinds = map[string]bool{
-	"guest_attestation":        true,
-	"identity.token_issued":    true,
-	"secret_open":              true,
-	"failover_refused":         true,
-	"node.decommission_notice": true,
-	KindAuditHandoff:           true,
-	KindAuditImport:            true,
+	"guest_attestation":               true,
+	"identity.token_issued":           true,
+	"secret_open":                     true,
+	"failover_refused":                true,
+	"node.decommission_notice":        true,
+	"node.snapshot_format_conversion": true,
+	KindAuditHandoff:                  true,
+	KindAuditImport:                   true,
 }
 
 // IsCarriedKind reports whether a move carries records of kind.

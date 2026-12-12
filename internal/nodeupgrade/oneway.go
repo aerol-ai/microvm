@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,9 +31,9 @@ import (
 // restore the previous binary could not run at all.
 
 // clusterModeOn reports whether the node's env files turn cluster mode on:
-// sandboxd.env, then cluster.env beside it (a later file wins, as systemd
-// loads them), read the way sandboxd reads SB_ENABLE_CLUSTER. known is
-// false when it cannot tell: an env file it cannot read, or cluster
+// sandboxd.env, then cluster.env and local.env beside it (NodeEnvFiles),
+// read the way sandboxd reads SB_ENABLE_CLUSTER. known is false when it
+// cannot tell: no sandboxd.env, an env file it cannot read, or cluster
 // settings (a cluster.env, an SB_CLUSTER_* key) without the switch, which
 // may then be set some other way. The caller keeps the cluster rule then,
 // which never restores after boot work.
@@ -42,21 +41,11 @@ func clusterModeOn(envFile string) (on, known bool) {
 	if envFile == "" {
 		return false, false
 	}
-	env, err := readEnvFile(envFile)
-	if err != nil {
+	env, found, err := readEnvFiles(NodeEnvFiles(envFile))
+	if err != nil || !slices.Contains(found, envFile) {
 		return false, false
 	}
-	clusterSettings := false
-	extra, err := readEnvFile(filepath.Join(filepath.Dir(envFile), "cluster.env"))
-	switch {
-	case err == nil:
-		clusterSettings = true
-		for k, v := range extra {
-			env[k] = v
-		}
-	case !os.IsNotExist(err):
-		return false, false
-	}
+	clusterSettings := slices.Contains(found, clusterEnvFile(envFile))
 	raw := strings.TrimSpace(env["SB_ENABLE_CLUSTER"])
 	if raw == "" {
 		for k := range env {

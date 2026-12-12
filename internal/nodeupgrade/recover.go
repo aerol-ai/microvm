@@ -127,7 +127,7 @@ func (u *Upgrader) resolve(ctx context.Context, st *State, dbSafe bool) (bool, e
 			if cur != f.SHA256 {
 				continue // never swapped, or already put back
 			}
-			if err := putBack(f.Path, f.PrevSHA256); err != nil {
+			if err := putBack(f.Path, f.PrevSHA256, f.Role); err != nil {
 				problems = append(problems, fmt.Errorf("put back %s: %w", f.Path, err))
 				continue
 			}
@@ -242,20 +242,33 @@ func allNewInPlace(st *State) bool {
 }
 
 // rolePath is where this node installs the file of role, or "" when
-// it installs none (no Caddy, no root helper).
-func (u *Upgrader) rolePath(role string) string {
+// it installs none (no Caddy, no root helper, no Firecracker).
+func (u *Upgrader) rolePath(role string) string { return u.Paths.rolePath(role) }
+
+func (p Paths) rolePath(role string) string {
 	switch role {
 	case roleSandboxd:
-		return u.Paths.Sandboxd
+		return p.Sandboxd
 	case roleToolboxd:
-		return u.Paths.Toolboxd
+		return p.Toolboxd
 	case roleCaddy:
-		return u.Paths.Caddy
+		return p.Caddy
 	case roleRootd, roleRootdManifest, roleRootdSig:
-		if u.Paths.RootdDir == "" {
+		if p.RootdDir == "" {
 			return ""
 		}
-		return filepath.Join(u.Paths.RootdDir, role)
+		return filepath.Join(p.RootdDir, role)
+	case roleFirecracker:
+		return p.Firecracker
+	case roleJailer:
+		return p.Jailer
+	case roleKernel:
+		return p.Kernel
+	case roleKernelConfig:
+		if p.Kernel == "" {
+			return ""
+		}
+		return p.Kernel + configSuffix
 	}
 	return ""
 }

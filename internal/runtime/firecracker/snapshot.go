@@ -65,6 +65,12 @@ type TemplateSnapshotResult struct {
 	// is at the request's OutOverlayPath. The checksum then has its third
 	// part, the image's digest.
 	RootOverlay bool
+	// SnapshotFormat is the Firecracker snapshot format the snapshot is in:
+	// the format of the binary that ran the template's VM, read as Create
+	// reads a VM's (startedSnapshotFormat). Unknown when no probe had
+	// worked or the binary's file changed around the VM's start; the
+	// daemon's next start asks the binary about the file instead.
+	SnapshotFormat firecracker.SnapshotFormat
 }
 
 // snapshotVMMIDPrefix scopes the synthetic sandbox ID used for the
@@ -214,7 +220,13 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 		}
 	}()
 
-	// Step 5: start the VMM and wait for its API socket.
+	// Step 5: start the VMM and wait for its API socket. The snapshot is
+	// in the format of the binary this VM runs: the latch is read before
+	// the process starts and checked against the binary's file once the
+	// socket is up, as Create does for a VM (snapshot_format.go). Read any
+	// earlier, a binary swapped as the VMM starts would be recorded under
+	// the old file's format.
+	formatProbe := d.latchedProbe()
 	if err := handle.Start(ctx); err != nil {
 		return nil, fmt.Errorf("firecracker snapshot: vmm start: %w", err)
 	}
@@ -223,6 +235,7 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 		return nil, fmt.Errorf("firecracker snapshot: wait api socket: %w (stderr: %s)",
 			err, handle.StderrTail())
 	}
+	snapshotFormat := d.startedSnapshotFormat(formatProbe)
 
 	// Step 6: REST orchestration. Order mirrors Create's configureVMM,
 	// with three differences:
@@ -462,6 +475,7 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 		Checksum:        checksum,
 		NestedVirt:      string(d.hostNestedVirt()),
 		RootOverlay:     rootOverlay,
+		SnapshotFormat:  snapshotFormat,
 	}, nil
 }
 
@@ -475,7 +489,14 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 // ignored. Passing data=nil omits the data field via json's "omitempty" on a
 // *json.RawMessage built from the marshal.
 func (d *Driver) sendVsockOp(ctx context.Context, socketPath string, guestCID uint32, op string, data any) error {
-	conn, cancel, err := d.openVsockOp(ctx, socketPath, guestCID, op, data)
+	return d.sendVsockOpWithin(ctx, defaultVsockOpTimeout, socketPath, guestCID, op, data)
+}
+
+// sendVsockOpWithin is sendVsockOp bounded by budget instead of the
+// default: a KVM stop's pre_snapshot, which takes its time from
+// guestWaitBudget.
+func (d *Driver) sendVsockOpWithin(ctx context.Context, budget time.Duration, socketPath string, guestCID uint32, op string, data any) error {
+	conn, cancel, err := d.openVsockOpWithin(ctx, budget, socketPath, guestCID, op, data)
 	if err != nil {
 		return err
 	}
@@ -507,11 +528,6 @@ type deadlineConn interface {
 	SetDeadline(time.Time) error
 }
 
-// openVsockOp opens an op with the default budget.
-func (d *Driver) openVsockOp(ctx context.Context, socketPath string, guestCID uint32, op string, data any) (io.ReadWriteCloser, context.CancelFunc, error) {
-	return d.openVsockOpWithin(ctx, defaultVsockOpTimeout, socketPath, guestCID, op, data)
-}
-
 // openVsockOpWithin marshals {"op":<op>,"data":<data>}, dials the guest
 // agent through Firecracker's host-side vsock proxy and writes the line. The
 // caller reads the ack, then closes the conn and calls cancel.
@@ -521,6 +537,8 @@ func (d *Driver) openVsockOp(ctx context.Context, socketPath string, guestCID ui
 // op with a longer budget, such as a flush of a lot of dirty data, moves the
 // conn's deadline out to its budget (or the caller's deadline, if sooner);
 // without that, every op's ack had 2 s, whatever budget the caller gave.
+// The budget runs from before the connect, so a slow connect takes from it:
+// a KVM stop's waits must each stay within what guestWaitBudget gave them.
 func (d *Driver) openVsockOpWithin(ctx context.Context, budget time.Duration, socketPath string, guestCID uint32, op string, data any) (io.ReadWriteCloser, context.CancelFunc, error) {
 	payload := struct {
 		Op   string          `json:"op"`
@@ -537,6 +555,7 @@ func (d *Driver) openVsockOpWithin(ctx context.Context, budget time.Duration, so
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshal op: %w", err)
 	}
+	start := time.Now()
 	dialCtx, cancel := context.WithTimeout(ctx, min(budget, defaultVsockOpTimeout))
 	conn, err := d.vsockDial.Dial(dialCtx, socketPath, guestCID, defaultVsockPort)
 	if err != nil {
@@ -544,7 +563,7 @@ func (d *Driver) openVsockOpWithin(ctx context.Context, budget time.Duration, so
 		return nil, nil, fmt.Errorf("dial cid=%d: %w", guestCID, err)
 	}
 	if dc, ok := conn.(deadlineConn); ok && budget > defaultVsockOpTimeout {
-		deadline := time.Now().Add(budget)
+		deadline := start.Add(budget)
 		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 			deadline = ctxDeadline
 		}

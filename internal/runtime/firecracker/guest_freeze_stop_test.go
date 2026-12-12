@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -54,9 +55,15 @@ func indexOf(ops []string, op string) int {
 }
 
 func TestStopFreezesTheGuestBeforeThePause(t *testing.T) {
-	f := stoppedFixtureSandbox(t, "sb-freeze-ok")
+	f := newDriverFixture(t)
+	ip := kvmCreate(t, f, "sb-freeze-ok")
+	// The stop carries the agent's address and token, as every service
+	// stop does; a guest that froze must still get no exec.
+	exec := newFakeGuestExec(t, f.client)
+	exec.wire(f.driver)
+	ctx := runtime.WithGuestAgent(context.Background(), runtime.GuestAgent{Address: ip, Token: syncTokenCanary})
 	before := len(vsockOps(t, f.vsock))
-	if err := f.driver.Stop(context.Background(), "sb-freeze-ok"); err != nil {
+	if err := f.driver.Stop(ctx, "sb-freeze-ok"); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	ops := vsockOps(t, f.vsock)[before:]
@@ -71,6 +78,11 @@ func TestStopFreezesTheGuestBeforeThePause(t *testing.T) {
 	}
 	if manifest.GuestFlush != guestFlushDone {
 		t.Fatalf("manifest.GuestFlush = %q after the guest acked freeze_fs, want done", manifest.GuestFlush)
+	}
+	// The freeze flushed the disk: no sync is recorded and none is sent,
+	// so the stop of a guest that can freeze is as it was.
+	if manifest.GuestSync != "" || exec.calls() != 0 {
+		t.Fatalf("guest_sync=%q, %d execs for a frozen guest; want neither", manifest.GuestSync, exec.calls())
 	}
 }
 
