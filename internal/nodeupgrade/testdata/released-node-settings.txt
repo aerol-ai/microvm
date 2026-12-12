@@ -1,0 +1,53 @@
+# Every setting a released install.sh saves to node.json: its key, its kind
+# in install.sh's NODE_SETTINGS table, and the first release that saved it.
+#
+# An upgrade runs the new release's install.sh (through sandboxd host apply)
+# on a node.json an older release wrote. TestReleasedNodeSettingsKeepTheirKind
+# fails when a key here is gone from this tree's NODE_SETTINGS or has another
+# kind there: old values could then fail that node's upgrade, or be dropped.
+#
+# After each release, add the keys its install.sh saves that are not listed
+# yet, with that release. This prints them all:
+#   git show v0.8.0:scripts/install.sh | grep -E '^[[:blank:]][A-Z0-9_]+:--[a-z0-9-]+:(string|bool|auto)$'
+# (a key is the flag without "--", with "_" for "-").
+#
+# Never change or remove a line. If a release changes a key's kind or drops
+# it, make host apply and install.sh's reader take every value the old kind
+# saved, test that, then end the key's line with "handled: <how>".
+#
+# key                          kind    since
+domain                       string  v0.7.0
+public_host                  string  v0.7.0
+node_name                    string  v0.7.0
+github_repo                  string  v0.7.0
+install_prefix               string  v0.7.0
+idle_timeout_min             string  v0.7.0
+dns_provider                 string  v0.7.0
+acme_email                   string  v0.7.0
+acme_ca                      string  v0.7.0
+acme_ca_root                 string  v0.7.0
+tls_issuer                   string  v0.7.0
+local                        bool    v0.7.0
+ingress_proxy_routing        auto    v0.7.0
+with_gvisor                  bool    v0.7.0
+runsc_path                   string  v0.7.0
+with_containerd_engine       bool    v0.7.0
+with_isolate                 bool    v0.7.0
+workerd_path                 string  v0.7.0
+with_firecracker             bool    v0.7.0
+with_nvidia_gpu              bool    v0.7.0
+with_amd_gpu                 bool    v0.7.0
+caddy_storage_s3             bool    v0.7.0
+caddy_storage_s3_bucket      string  v0.7.0
+caddy_storage_s3_region      string  v0.7.0
+caddy_storage_s3_endpoint    string  v0.7.0
+caddy_storage_s3_prefix      string  v0.7.0
+pat_scope                    string  v0.7.0
+l4_proxy_protocol            bool    v0.7.0
+lb_health_port               string  v0.7.0
+key_custody                  string  v0.7.0
+buildkit_rootless            bool    v0.7.8
+privilege_mode               string  v0.7.8
+firecracker_binary_path      string  v0.7.9
+firecracker_jailer_path      string  v0.7.9
+firecracker_kernel_path      string  v0.7.9

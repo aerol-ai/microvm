@@ -170,6 +170,49 @@ func TestInstallShSettingFlagsMatchTheirKinds(t *testing.T) {
 	}
 }
 
+// releasedNodeSettings lists every setting a released install.sh saves, with
+// its kind and the first release that saved it; its header says how to add
+// a release.
+const releasedNodeSettings = "testdata/released-node-settings.txt"
+
+// An upgrade runs the new release's install.sh, through host apply, on a
+// node.json an older release wrote. So every setting a release ever saved
+// must still be in NODE_SETTINGS with the same kind: a new kind could make
+// the old values fail host apply on that node's upgrade, and a dropped key
+// is ignored, so the node would lose that setting. Same kind is enough:
+// TestHostApplyArgsParseInTheRealInstallSh passes every value a kind saves.
+func TestReleasedNodeSettingsKeepTheirKind(t *testing.T) {
+	head := map[string]string{}
+	for _, e := range nodeSettingRe.FindAllSubmatch(scripts.InstallSh, -1) {
+		head[strings.ReplaceAll(strings.TrimPrefix(string(e[1]), "--"), "-", "_")] = string(e[2])
+	}
+	listed := 0
+	for i, line := range strings.Split(readFile(t, releasedNodeSettings), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 || strings.HasPrefix(f[0], "#") {
+			continue
+		}
+		if len(f) < 3 || (len(f) > 3 && (f[3] != "handled:" || len(f) == 4)) {
+			t.Fatalf("%s line %d: want <key> <kind> <release> [handled: <how>], got %q", releasedNodeSettings, i+1, line)
+		}
+		listed++
+		key, kind, since := f[0], f[1], f[2]
+		if len(f) > 3 {
+			continue // its line says how old values are taken
+		}
+		switch got, ok := head[key]; {
+		case !ok:
+			t.Errorf("%s, saved since %s, is gone from install.sh's NODE_SETTINGS: a node that saved it would lose it on upgrade. Keep it, or see %s", key, since, releasedNodeSettings)
+		case got != kind:
+			t.Errorf("%s was saved as %s since %s, but install.sh's NODE_SETTINGS now says %s: old values could fail that node's upgrade. Keep the kind, or see %s", key, kind, since, got, releasedNodeSettings)
+		}
+	}
+	// v0.7.9's install.sh alone saves 35: fewer means the file was cut.
+	if listed < 35 {
+		t.Fatalf("%s lists %d settings, want at least 35", releasedNodeSettings, listed)
+	}
+}
+
 // The live failure: node.json as install.sh writes it on a --domain node,
 // ingress_proxy_routing saved as "auto", went to install.sh as
 // "--ingress-proxy-routing auto" and stopped it at "Unknown argument: auto".
