@@ -5,9 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -179,10 +182,13 @@ func TestInstallShSettingFlagsMatchTheirKinds(t *testing.T) {
 	}
 }
 
-// releasedNodeSettings lists every setting a released install.sh saves, with
-// its kind and the first release that saved it; its header says how to add
-// a release.
+// releasedNodeSettings lists every setting install.sh saves, with its kind
+// and the first release that saved it ("next" for one not released yet);
+// its header says how to keep it up to date.
 const releasedNodeSettings = "testdata/released-node-settings.txt"
+
+// releaseRe is a release in releasedNodeSettings: a tag, or "next".
+var releaseRe = regexp.MustCompile(`^(v[0-9]+\.[0-9]+\.[0-9]+|next)$`)
 
 // An upgrade runs the new release's install.sh, through host apply, on a
 // node.json an older release wrote. So every setting a release ever saved
@@ -190,22 +196,26 @@ const releasedNodeSettings = "testdata/released-node-settings.txt"
 // the old values fail host apply on that node's upgrade, and a dropped key
 // is ignored, so the node would lose that setting. Same kind is enough:
 // TestHostApplyArgsParseInTheRealInstallSh passes every value a kind saves.
+// Every setting in NODE_SETTINGS must be listed too, so a new one cannot
+// ship without the check.
 func TestReleasedNodeSettingsKeepTheirKind(t *testing.T) {
 	head := map[string]string{}
 	for _, e := range nodeSettingRe.FindAllSubmatch(scripts.InstallSh, -1) {
 		head[strings.ReplaceAll(strings.TrimPrefix(string(e[1]), "--"), "-", "_")] = string(e[2])
 	}
 	listed := 0
+	seen := map[string]bool{}
 	for i, line := range strings.Split(readFile(t, releasedNodeSettings), "\n") {
 		f := strings.Fields(line)
 		if len(f) == 0 || strings.HasPrefix(f[0], "#") {
 			continue
 		}
-		if len(f) < 3 || (len(f) > 3 && (f[3] != "handled:" || len(f) == 4)) {
-			t.Fatalf("%s line %d: want <key> <kind> <release> [handled: <how>], got %q", releasedNodeSettings, i+1, line)
+		if len(f) < 3 || !releaseRe.MatchString(f[2]) || (len(f) > 3 && (f[3] != "handled:" || len(f) == 4)) {
+			t.Fatalf("%s line %d: want <key> <kind> <release or next> [handled: <how>], got %q", releasedNodeSettings, i+1, line)
 		}
 		listed++
 		key, kind, since := f[0], f[1], f[2]
+		seen[key] = true
 		if len(f) > 3 {
 			continue // its line says how old values are taken
 		}
@@ -214,6 +224,11 @@ func TestReleasedNodeSettingsKeepTheirKind(t *testing.T) {
 			t.Errorf("%s, saved since %s, is gone from install.sh's NODE_SETTINGS: a node that saved it would lose it on upgrade. Keep it, or see %s", key, since, releasedNodeSettings)
 		case got != kind:
 			t.Errorf("%s was saved as %s since %s, but install.sh's NODE_SETTINGS now says %s: old values could fail that node's upgrade. Keep the kind, or see %s", key, kind, since, got, releasedNodeSettings)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(head)) {
+		if !seen[key] {
+			t.Errorf("%s is in install.sh's NODE_SETTINGS but not in %s: add the line %q", key, releasedNodeSettings, key+" "+head[key]+" next")
 		}
 	}
 	// v0.7.9's install.sh alone saves 35: fewer means the file was cut.
