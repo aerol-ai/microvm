@@ -279,9 +279,10 @@
           sandboxd's files back to root.{% endif %} Or, if all your nodes
           already run {{ sandboxd_node_privilege_mode }}, set
           privilege_mode: "{{ sandboxd_node_privilege_mode }}" in config/cluster.yml to match.
-          On a cluster built with Terraform, use the first way. Terraform reads the same
-          file. A new privilege_mode there replaces every node at the next terraform apply,
-          and the sandboxes on them are lost. Then run this play again.
+          On a cluster built with Terraform, run install.sh again and leave the file as it is.
+          Terraform reads the same file. A new privilege_mode there replaces every node at
+          the next terraform apply, and the sandboxes on them are lost. Then run this play
+          again.
 
     # SB_NODE_ID is identity: the Raft member id and the node:<id> certificate
     # SAN in a cluster, and the witness key on every node. Read the value the

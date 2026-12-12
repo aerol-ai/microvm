@@ -386,6 +386,26 @@ func TestUpgradeClusterApplyWaitPauseResumeFinalize(t *testing.T) {
 	}
 }
 
+// A rollback from the canary pause, in the leader's order (stepTier in
+// internal/cluster/rollout_driver.go): the workers first, where the two
+// never upgraded are done at once with no restart and then the canary
+// restarts; then ingress; then the servers, the leader last.
+func TestUpgradeClusterRollbackAfterCanary(t *testing.T) {
+	f := newFakeUpgrade(t, true, "v0.6.12")
+	stdFleet(f, "v0.6.12")
+	f.advance = true
+	h := upgradeHarness(t, f)
+	dir, _ := distDir(t, "v0.6.13", true)
+	if code := h.run("upgrade", "apply", "v0.6.13", "--from", dir, "--pause-after", "1", "--wait"); code != exitOK || f.rollout.State != upgradewire.StatePaused {
+		t.Fatalf("apply = %d %s %s", code, f.rollout.State, h.stderr.String())
+	}
+	code := h.run("upgrade", "rollback", "--wait")
+	if code != exitOK || f.rollout.State != upgradewire.StateRolledBack {
+		t.Fatalf("rollback = %d %s %s", code, f.rollout.State, h.stderr.String())
+	}
+	checkGoldenIn(t, "upgrade", "rollback-cluster-paused-wait.golden", h.transcript(code))
+}
+
 func TestUpgradeClusterStatusStopRollbackTable(t *testing.T) {
 	f := newFakeUpgrade(t, true, "v0.6.12")
 	stdFleet(f, "v0.6.12")
