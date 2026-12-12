@@ -33,6 +33,9 @@ type HostApplyOptions struct {
 
 var nodeKeyRe = regexp.MustCompile(`^[a-z0-9_]+$`)
 
+// nodeSettingRe reads install.sh's NODE_SETTINGS table (VARIABLE:--flag:kind).
+var nodeSettingRe = regexp.MustCompile(`(?m)^\t[A-Z0-9_]+:(--[a-z0-9-]+):(string|bool|auto)$`)
+
 // HostApply re-renders this node's configuration (§6.3 step 7, §7): it
 // runs Script with --config-only, which never downloads or replaces a
 // binary, never installs a package and never starts or restarts a service.
@@ -88,11 +91,14 @@ func HostApply(ctx context.Context, o HostApplyOptions) error {
 // Whether a flag takes a value comes from its case arm, the same way
 // install.sh's parser decides: "shift 2" takes the next argument, any other
 // arm is a switch. Two values a switch cannot carry are left out on purpose,
-// because leaving the switch out says the same: false, and "auto". A switch
-// whose default depends on other settings (NODE_SETTINGS kind "auto", such
-// as ingress_proxy_routing) is saved as the text "auto", and
-// "--ingress-proxy-routing auto" made install.sh stop at "Unknown argument:
-// auto" on every --domain node. An empty string or null is no value, like a
+// because leaving the switch out says the same: false, and "auto" for a
+// switch whose default depends on other settings (NODE_SETTINGS kind
+// "auto", such as ingress_proxy_routing). install.sh saves that one as the
+// text "auto" unless a flag set it, and "--ingress-proxy-routing auto" made
+// install.sh stop at "Unknown argument: auto" on every --domain node. The
+// kind comes from the script's own NODE_SETTINGS table: install.sh's reader
+// refuses "auto" for any other setting, and so does host apply. An empty
+// string or null is no value, like a
 // missing key; install.sh reads an empty value as the default too. A switch
 // takes "true" and "false" as text the same as true and false: install.sh's
 // reader (read_node_settings) drops the quotes before load_saved_node_settings
@@ -124,6 +130,12 @@ func nodeSettingsArgs(path string, script []byte) ([]string, error) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	autoKind := map[string]bool{}
+	for _, e := range nodeSettingRe.FindAllSubmatch(script, -1) {
+		if string(e[2]) == "auto" {
+			autoKind[string(e[1])] = true
+		}
+	}
 	var args []string
 	for _, k := range keys {
 		if k == "format" {
@@ -159,7 +171,8 @@ func nodeSettingsArgs(path string, script []byte) ([]string, error) {
 				args = append(args, flag, v)
 			case v == "true":
 				args = append(args, flag)
-			case v != "false" && v != "auto":
+			case v == "false", v == "auto" && autoKind[flag]:
+			default:
 				return nil, fmt.Errorf("%s: %s is a switch: it takes true or false, not %q", path, k, v)
 			}
 		case json.Number:

@@ -8,19 +8,27 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/scripts"
 )
 
-// A script that knows these flags, as install.sh's case arms spell them.
-const fakeInstallSh = "#!/usr/bin/env bash\nwhile [[ $# -gt 0 ]]; do\n\tcase \"$1\" in\n" +
+// A script that knows these flags, as install.sh's NODE_SETTINGS table and
+// case arms spell them.
+const fakeInstallSh = "#!/usr/bin/env bash\nNODE_SETTINGS=(\n" +
+	"\tDOMAIN:--domain:string\n" +
+	"\tNODE_NAME:--node-name:string\n" +
+	"\tIDLE_TIMEOUT_MIN:--idle-timeout-min:string\n" +
+	"\tWITH_GVISOR:--with-gvisor:bool\n" +
+	"\tWITH_ISOLATE:--with-isolate:bool\n" +
+	"\tINGRESS_PROXY_ROUTING:--ingress-proxy-routing:auto\n" +
+	")\nwhile [[ $# -gt 0 ]]; do\n\tcase \"$1\" in\n" +
 	"\t\t--domain)\n\t\t\tshift 2 ;;\n" +
 	"\t\t--node-name)\n\t\t\tshift 2 ;;\n" +
 	"\t\t--with-gvisor)\n\t\t\tshift ;;\n" +
 	"\t\t--with-isolate)\n\t\t\tshift ;;\n" +
+	"\t\t--ingress-proxy-routing)\n\t\t\tshift ;;\n" +
 	"\t\t--idle-timeout-min)\n\t\t\tshift 2 ;;\n" +
 	"\t\t*)\n\t\t\tshift ;;\n" +
 	"\tesac\ndone\n"
@@ -94,11 +102,13 @@ func TestHostApplyRunsTheScriptWithBash(t *testing.T) {
 
 // A saved value goes on the command line only in the shape its flag takes,
 // read from the flag's case arm the way install.sh's parser reads it. A
-// switch's false and "auto" are left out on purpose: leaving the switch out
-// means the same. A switch takes "true" and "false" as text too, because
-// install.sh's reader does. Any other value the flag cannot carry fails,
-// because with --node-json <other path> install.sh never reads that file,
-// and a value left out would be lost without a word.
+// switch's false is left out on purpose, and so is "auto" for a setting
+// whose NODE_SETTINGS kind is auto: leaving the switch out means the same.
+// A switch takes "true" and "false" as text too, because install.sh's
+// reader does. Any other value the flag cannot carry fails, "auto" for a
+// bool setting included, as install.sh's reader refuses it: with
+// --node-json <other path> install.sh never reads that file, and a value
+// left out would be lost without a word.
 func TestNodeSettingsArgsFollowTheFlagShape(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -108,7 +118,9 @@ func TestNodeSettingsArgsFollowTheFlagShape(t *testing.T) {
 	}{
 		{name: "switch on", node: `{"with_gvisor": true}`, want: []string{"--with-gvisor"}},
 		{name: "switch off", node: `{"with_gvisor": false}`},
-		{name: "auto switch", node: `{"with_isolate": "auto"}`},
+		{name: "auto switch", node: `{"ingress_proxy_routing": "auto"}`},
+		{name: "auto switch set", node: `{"ingress_proxy_routing": true}`, want: []string{"--ingress-proxy-routing"}},
+		{name: "auto for a bool switch", node: `{"with_isolate": "auto"}`, wantErr: `with_isolate is a switch: it takes true or false, not "auto"`},
 		{name: "value", node: `{"domain": "sb.example.com"}`, want: []string{"--domain", "sb.example.com"}},
 		{name: "value auto is text", node: `{"domain": "auto"}`, want: []string{"--domain", "auto"}},
 		{name: "number", node: `{"idle_timeout_min": 0}`, want: []string{"--idle-timeout-min", "0"}},
@@ -145,9 +157,6 @@ func TestNodeSettingsArgsFollowTheFlagShape(t *testing.T) {
 		})
 	}
 }
-
-// nodeSettingRe reads install.sh's NODE_SETTINGS table (VARIABLE:--flag:kind).
-var nodeSettingRe = regexp.MustCompile(`(?m)^\t[A-Z0-9_]+:(--[a-z0-9-]+):(string|bool|auto)$`)
 
 // Every setting install.sh saves has a flag whose arm matches its kind: a
 // string takes a value, a bool or auto setting is a switch. host apply reads
