@@ -3,6 +3,7 @@ package firecracker
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -140,7 +141,7 @@ func TestGuestInitDialTimeout(t *testing.T) {
 		{256 << 10, 30*time.Second + 1024*time.Second},
 		{442 << 10, 30*time.Second + 1768*time.Second},
 		{443 << 10, 30 * time.Minute},
-		{1 << 40, 30 * time.Minute},
+		{math.MaxInt, 30 * time.Minute}, // past the 1<<30 MiB clamp on any int size
 	} {
 		if got := guestInitDialTimeout(tc.memMiB); got != tc.want {
 			t.Errorf("guestInitDialTimeout(%d) = %s, want %s", tc.memMiB, got, tc.want)
