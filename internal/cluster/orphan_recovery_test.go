@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -613,6 +614,70 @@ func TestOrphanRetryResumesAtTheRowItFailed(t *testing.T) {
 	}
 	if next, _ := c.fsm.orphanedRecoveryPage(c.orphanRetry.after, 10); !slices.Equal(keyIDs(next), []string{"sb-resume-b", "sb-resume-c"}) {
 		t.Fatalf("the next pass starts at %v, want the failed row first", keyIDs(next))
+	}
+}
+
+// When the loop's context ends while a move is in flight (Close stops the
+// loop), raft may still commit the move. The pass logs its outcome as
+// unknown, not failed, counts nothing, and ends; the move then lands once,
+// and the next pass leaves the row alone. The hook holds the state
+// machine, so raft cannot answer before the context ends: the branch runs
+// every time.
+func TestOrphanRetryLoopStopMidMoveLogsTheOutcomeUnknown(t *testing.T) {
+	var logs strings.Builder
+	lw := &lockedWriter{w: &logs}
+	readLogs := func() string {
+		lw.mu.Lock()
+		defer lw.mu.Unlock()
+		return logs.String()
+	}
+	c, cleanup := newTestClusterLogged(t, "srv-recovery-stop", config.NodeRoleServer, true, nil, nil, lw)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	quietOrphanLoop(c)
+	seedGossipView(t, c, []Member{recreateCandidate("room", config.NodeRoleWorker, 128)})
+	p := placeFailoverPlacement(t, c, "sb-stop", "gone")
+	if err := c.applyCommand(context.Background(), command{Op: opOrphanOwner, NodeID: "gone"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	held := false
+	c.orphanRetryBeforeApply = func(string) {
+		// Nothing on the leader's way to raft.Apply reads the state
+		// machine, so the move is proposed and commits, but raft cannot
+		// apply it, nor answer, until the test lets go.
+		c.fsm.mu.Lock()
+		held = true
+		cancel()
+	}
+	recovered := failoverRecoveryRecovered.Value()
+	moved, stop := c.retryOrphan(ctx, p.SandboxID, time.Now())
+	if held {
+		c.fsm.mu.Unlock()
+	}
+	if !held || moved || !stop {
+		t.Fatalf("a move cut off by the loop stopping: held %v, moved %v, stop %v; want a stop", held, moved, stop)
+	}
+	if got := readLogs(); !strings.Contains(got, "the move may still commit") || strings.Contains(got, "moving an orphaned failover sandbox failed") {
+		t.Fatalf("log does not say the outcome is unknown:\n%s", got)
+	}
+	if failoverRecoveryRecovered.Value() != recovered {
+		t.Fatalf("counted a move it never saw commit: %d -> %d", recovered, failoverRecoveryRecovered.Value())
+	}
+	if err := c.raft.raft.Barrier(10 * time.Second).Error(); err != nil {
+		t.Fatal(err)
+	}
+	// It committed after all: the log must not have called it failed.
+	if after, _ := c.fsm.get(p.SandboxID); after.IsOrphaned() || after.OwnerNodeID != "room" || after.IncarnationID != p.IncarnationID {
+		t.Fatalf("the move did not land: owner %q, orphaned %v", after.OwnerNodeID, after.IsOrphaned())
+	}
+	// The next pass finds nothing to move.
+	if moved := c.retryOrphanedRecoveries(context.Background()); moved != 0 || failoverRecoveryRecovered.Value() != recovered {
+		t.Fatalf("the next pass moved %d", moved)
+	}
+	if after, _ := c.fsm.get(p.SandboxID); after.OwnerNodeID != "room" {
+		t.Fatalf("moved twice: owner %q", after.OwnerNodeID)
 	}
 }
 
