@@ -1009,6 +1009,9 @@ jobs:
         with:
           tag_name: ${{ env.VERSION }}
           generate_release_notes: true
+          # Keep the notes the maintainer wrote and add the list after them:
+          # without it, v3.0.5 replaces the release body.
+          append_body: true
           files: dist/*
           # Latest moves only in the next step, once every file is attached.
           make_latest: "false"
