@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+
+	"github.com/aerol-ai/microvm/pkg/docker"
 )
 
 // hostGOARCH is runtime.GOARCH in production; tests override to exercise both
@@ -41,20 +43,16 @@ func archTagSuffix(arch string) string {
 	return archTagMarker + arch
 }
 
+// clusterArtifactRefRequiresArchGuard reports a ref into a cluster's
+// snapshot or template registry paths, read by docker.ParseRegistryRepo,
+// the reading the pull credential and the tenant check use.
 func clusterArtifactRefRequiresArchGuard(ref string) bool {
-	ref = strings.TrimSpace(ref)
-	if ref == "" {
+	repo, ok := docker.ParseRegistryRepo(ref)
+	if !ok || len(repo.Cluster) < 4 {
 		return false
 	}
-	if _, after, ok := strings.Cut(ref, "://"); ok {
-		ref = after
-	}
-	firstSlash := strings.Index(ref, "/")
-	if firstSlash < 0 {
-		return false
-	}
-	segments := strings.Split(ref[firstSlash+1:], "/")
-	return len(segments) >= 4 && segments[0] == "cluster" && (segments[2] == "snapshots" || segments[2] == "templates")
+	kind := repo.Cluster[2]
+	return kind == "snapshots" || kind == "templates"
 }
 
 func validateClusterArtifactRefArch(ref, hostArch string) error {

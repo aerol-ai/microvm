@@ -3404,6 +3404,14 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 	var rollback rollbackBudget
 	defer rollback.Release()
 
+	// A cold boot hands the image to skopeo as written (a template create
+	// boots the template and reads no image). The image and registry ref
+	// are final here: every snapshot name is resolved.
+	if cluster.FirecrackerColdBoot(req) {
+		if err := requireRegistryImage(ctx, req.Image, req.ImageRegistryRef); err != nil {
+			return nil, err
+		}
+	}
 	if len(req.Mounts) > models.MaxMountsPerSandbox {
 		return nil, fmt.Errorf("too many mounts: max %d", models.MaxMountsPerSandbox)
 	}
@@ -5262,6 +5270,11 @@ func (s *Service) RegisterSnapshot(ctx context.Context, snapshot *models.Sandbox
 	}
 	if strings.TrimSpace(snapshot.Image) == "" {
 		return nil, errors.New("snapshot image is required")
+	}
+	// A pointer a later create follows: no caller records one to an image
+	// read off the host unless it may start one.
+	if err := requireRegistryImage(ctx, snapshot.Image); err != nil {
+		return nil, err
 	}
 	if err := s.normalizeSnapshotImageDistribution(ctx, snapshot, false); err != nil {
 		return nil, err

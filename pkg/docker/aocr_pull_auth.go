@@ -80,9 +80,9 @@ func NewAOCRPullAuth(hosts []string, clusterID, patPath string) *AOCRPullAuth {
 // a configured AOCR host under the `cluster/` namespace.
 //
 //   - (nil, nil): out of scope (other host, non-cluster repo, bare Docker Hub
-//     ref) or a nil receiver. The pull stays anonymous, which is correct for
-//     public images. The PAT file is not read, so an unrelated pull pays no
-//     file I/O.
+//     ref, a transport other than docker://) or a nil receiver. The pull
+//     stays anonymous, which is correct for public images. The PAT file is
+//     not read, so an unrelated pull pays no file I/O.
 //   - (auth, nil): in scope. Server is the ref's host as written, Username the
 //     cluster ID, Password the PAT read fresh from disk.
 //   - (nil, err): in scope, but the PAT file is missing, unreadable, or blank.
@@ -92,25 +92,22 @@ func (a *AOCRPullAuth) Resolve(imageRef string) (*models.RegistryAuth, error) {
 	if a == nil {
 		return nil, nil
 	}
-	ref := strings.TrimSpace(imageRef)
-	if ref == "" {
+	// A registry credential goes only with a registry pull: a plain ref or
+	// docker://. Any other transport reads something on the host, which
+	// needs no credential, and skopeo would not read it as this ref anyway.
+	// The host and the cluster namespace are read by ParseRegistryRepo, the
+	// same reading the service checks a tenant's image by.
+	repo, ok := ParseRegistryRepo(imageRef)
+	if !ok || repo.Host == "" {
 		return nil, nil
 	}
-	// Strip any transport prefix (docker://, oci:, etc.) before splitting host.
-	if _, after, ok := strings.Cut(ref, "://"); ok {
-		ref = after
-	}
-	host, rest := splitHostRepo(ref)
-	if host == "" {
-		return nil, nil
-	}
-	if !slices.Contains(a.hosts, normalizeAOCRHost(host)) {
+	if !slices.Contains(a.hosts, normalizeAOCRHost(repo.Host)) {
 		return nil, nil
 	}
 	// Only the cluster-owned namespace is in scope for this credential; a
 	// non-cluster repo on the same host (e.g. a user push) must not silently
 	// borrow the cluster PAT.
-	if rest != "cluster" && !strings.HasPrefix(rest, "cluster/") {
+	if repo.Cluster == nil {
 		return nil, nil
 	}
 
@@ -119,7 +116,7 @@ func (a *AOCRPullAuth) Resolve(imageRef string) (*models.RegistryAuth, error) {
 		return nil, fmt.Errorf("read AOCR cluster PAT file %s: %w", a.patPath, err)
 	}
 	return &models.RegistryAuth{
-		Server:   host,
+		Server:   repo.Host,
 		Username: a.clusterID,
 		Password: pat,
 	}, nil

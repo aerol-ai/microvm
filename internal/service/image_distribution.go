@@ -56,46 +56,104 @@ func (p defaultImageDistributionProvider) ClassifyImage(_ context.Context, image
 }
 
 // authorizeTenantImageRef refuses the reference forms a user token could use
-// to reach a snapshot it does not own without naming it:
+// to reach an image it does not own without naming it:
 //
 //   - an image id, which the engine resolves by content (a short prefix is
 //     enough), so it reaches any image on the node whatever its name;
-//   - a ref into the cluster's snapshot registry outside the caller's own
-//     namespace: the cluster's pull credential would fetch another
-//     tenant's snapshot, or an operator one, for anyone who could spell it;
+//   - a ref into a cluster's own registry paths (`cluster/<id>/...`) other
+//     than the caller's own snapshot namespace. The node pulls every path
+//     there with the cluster's pull credential, so the ref would fetch
+//     another tenant's snapshot, an operator one, a template artifact, a
+//     WASM checkpoint or a re-homed private image (auto-import) for anyone
+//     who could spell it. Tenants name the original upstream ref; the
+//     re-home is server-side only;
 //   - a built image under another owner's namespace (Service.BuildImage
 //     tags a tenant's builds with its own).
 //
-// Both read as not found, the answer a cross-tenant snapshot name gets. The
-// equivalent spellings of a snapshot's name are covered by the lookup itself
+// Every check reads the registry name the way the engines and the pull
+// credential do (docker.ParseRegistryRepo), so "docker://" in front, or an
+// upper-case registry host, changes no answer. A ref with any other
+// transport is no registry name and has no namespace to check: whether the
+// caller may have it read off the host is a host power, which
+// requireRegistryImage asks where the host read happens. All read as not
+// found, the answer another owner's snapshot name gets. The equivalent
+// spellings of a snapshot's name are covered by the lookup itself
 // (docker.EquivalentImageNames). Operator and internal callers are not
 // checked: they may start any image.
 func authorizeTenantImageRef(owner string, refs ...string) error {
+	namespace := snapshotOwnerNamespace(owner)
 	for _, ref := range refs {
 		ref = strings.TrimSpace(ref)
-		if ref == "" {
+		repo, registry := docker.ParseRegistryRepo(ref)
+		if !registry {
 			continue
 		}
-		if docker.LooksLikeImageID(ref) {
+		_, name := docker.SplitImageTransport(ref)
+		if docker.LooksLikeImageID(name) {
 			return fmt.Errorf("%w: image %q (start a snapshot by its name)", store.ErrNotFound, ref)
 		}
-		if namespace, ok := snapshotRefNamespace(ref); ok && namespace != snapshotOwnerNamespace(owner) {
-			return fmt.Errorf("%w: image %q", store.ErrNotFound, ref)
+		if repo.Cluster != nil {
+			// Only the caller's own snapshots were ever pushed to its
+			// namespace, so that is the one place there its ref may point.
+			if snapshotNamespace, snapshot := repo.SnapshotNamespace(); !snapshot || snapshotNamespace != namespace {
+				return fmt.Errorf("%w: image %q", store.ErrNotFound, ref)
+			}
 		}
-		// The cluster auto-import namespace is pulled with the cluster PAT, so
-		// a tenant naming a ref there would borrow that credential to pull
-		// another tenant's re-homed private image. Tenants name the original
-		// upstream ref; the re-home is server-side only.
-		if isClusterImportedRef(ref) {
-			return fmt.Errorf("%w: image %q", store.ErrNotFound, ref)
-		}
-		if docker.IsBuiltImageRef(ref) {
-			if namespace := docker.BuiltImageOwnerNamespace(ref); namespace != "" && namespace != snapshotOwnerNamespace(owner) {
+		if docker.IsBuiltImageRef(name) {
+			if built := docker.BuiltImageOwnerNamespace(name); built != "" && built != namespace {
 				return fmt.Errorf("%w: image %q", store.ErrNotFound, ref)
 			}
 		}
 	}
 	return nil
+}
+
+// requireRegistryImage refuses, for a caller without host powers, an image
+// that is not pulled from a registry: any transport but the plain name or
+// "docker://" ("oci-archive:<file>", "dir:" and the rest), or "docker://"
+// around one. The Firecracker cold boot hands a reference to skopeo as
+// written, and skopeo runs inside sandboxd, so such a ref reads a file on
+// the host as sandboxd's user. Reading the host is a host power, so the
+// gate is hostCapable, never scope: a runner bound to every team is
+// unscoped and still refused, and so is a rebuild on another node
+// (rebuildContext), as for a raw mount.
+//
+// It is asked where a ref is read off the host, of the ref that is read:
+// the Firecracker cold boot's final image and registry ref, after every
+// snapshot name is resolved (createFirecrackerSandbox), and a snapshot row
+// a later create follows (RegisterSnapshot). A create whose image is
+// pulled by its reference (pullsImageByRef) is also asked at intake, so a
+// cluster router refuses it before placing it. It reads the ref with
+// docker.IsRegistryImageRef alone, never as one of the equivalent
+// spellings of a snapshot name: "oci-archive:app.tar" is also a valid
+// image name, but skopeo reads it as a file. A WASM module ref
+// ("oci://...") or a template's source image is never read this way, so
+// those creates are not asked. The answer is not found, the one
+// authorizeTenantImageRef gives.
+func requireRegistryImage(ctx context.Context, refs ...string) error {
+	if hostCapable(ctx) {
+		return nil
+	}
+	for _, ref := range refs {
+		if !docker.IsRegistryImageRef(ref) {
+			return fmt.Errorf("%w: image %q", store.ErrNotFound, strings.TrimSpace(ref))
+		}
+	}
+	return nil
+}
+
+// pullsImageByRef reports a create whose engine pulls its image by its
+// reference: a container runtime (the node's default included) or a
+// Firecracker cold boot. Not a WASM or isolate create, whose image carries
+// a module or bundle ref ("oci://..." among them) its own runtime reads,
+// nor a template create, which boots the template and takes the image only
+// as the name it was built from.
+func pullsImageByRef(req models.CreateSandboxRequest) bool {
+	switch strings.TrimSpace(req.Runtime) {
+	case models.RuntimeWasm, models.RuntimeIsolate:
+		return false
+	}
+	return strings.TrimSpace(req.TemplateID) == ""
 }
 
 // maxSnapshotChain bounds how many snapshots one image reference may pass
@@ -298,6 +356,16 @@ func (s *Service) NormalizeCreateImageDistribution(ctx context.Context, req *mod
 		return nil
 	}
 	req.Image = strings.TrimSpace(req.Image)
+	// A create whose engine pulls its image by reference: a Firecracker
+	// cold boot hands these refs to skopeo, and a container engine refuses
+	// a transport prefix anyway. Refuse early what the cold boot would
+	// refuse, so a cluster router refuses it before placing it. The cold
+	// boot still checks the image every snapshot name resolves to.
+	if pullsImageByRef(*req) {
+		if err := requireRegistryImage(ctx, req.Image, req.ImageRegistryRef); err != nil {
+			return err
+		}
+	}
 	// fromRegistry: a node without the snapshot starts its pushed
 	// registry copy, so the image is resolved here, not replayed.
 	fromRegistry := false

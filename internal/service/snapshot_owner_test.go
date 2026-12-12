@@ -579,13 +579,13 @@ func TestSnapshotPushUsesTheOwnerNamespace(t *testing.T) {
 		if err != nil || res.RegistryRef != want {
 			t.Fatalf("owner %q pushed to %q (%v), want %q", owner, res.RegistryRef, err, want)
 		}
-		namespace, ok := snapshotRefNamespace(res.RegistryRef)
+		namespace, ok := testSnapshotRefNamespace(res.RegistryRef)
 		if !ok || namespace != snapshotOwnerNamespace(owner) {
 			t.Fatalf("owner %q ref %q parses to namespace %q, %v", owner, res.RegistryRef, namespace, ok)
 		}
 	}
 	for _, ref := range []string{"ubuntu:22.04", "aocr.test/cluster/c/templates/x:latest", "aocr.test/cluster/c/snapshots", "Not A Ref"} {
-		if _, ok := snapshotRefNamespace(ref); ok {
+		if _, ok := testSnapshotRefNamespace(ref); ok {
 			t.Errorf("%q parsed as a snapshot registry ref", ref)
 		}
 	}

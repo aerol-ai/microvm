@@ -121,12 +121,7 @@ func (p *RegistryPusher) livePush(ctx context.Context, source, dest string, auth
 	}
 	opts := []cntr.RemoteOpt{
 		cntr.WithResolver(ctddocker.NewResolver(ctddocker.ResolverOptions{
-			Authorizer: ctddocker.NewDockerAuthorizer(ctddocker.WithAuthCreds(func(host string) (string, string, error) {
-				if host != scopeHost {
-					return "", "", nil
-				}
-				return auth.Username, auth.Password, nil
-			})),
+			Authorizer: ctddocker.NewDockerAuthorizer(ctddocker.WithAuthCreds(scopedRegistryCreds(scopeHost, &auth))),
 		})),
 	}
 	if err := deps.push(ctx, dest, target, opts...); err != nil {

@@ -1614,7 +1614,7 @@ func registryRefNeedsTenantAuth(req models.CreateSandboxRequest) bool {
 		return false
 	}
 	// A cluster AOCR ref ("[host/]cluster/<id>/...") is authorized elsewhere.
-	if _, rest := splitHostRepo(image); rest == "cluster" || strings.HasPrefix(rest, "cluster/") {
+	if repo, ok := ParseRegistryRepo(image); ok && repo.Cluster != nil {
 		return false
 	}
 	return true

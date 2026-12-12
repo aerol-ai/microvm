@@ -93,6 +93,11 @@ func TestRebuildSpecWithoutHostPowers(t *testing.T) {
 		{name: "a wasm module from a file", owner: owner, refused: "module_ref", spec: models.CreateSandboxRequest{Runtime: models.RuntimeWasm, ModuleRef: "file:///etc/x.wasm"}},
 		{name: "a wasm keyword", owner: owner, spec: models.CreateSandboxRequest{Runtime: models.RuntimeWasm, ModuleRef: "python"}},
 		{name: "a js bundle from a file", owner: owner, refused: "module_ref", spec: models.CreateSandboxRequest{Runtime: models.RuntimeIsolate, ModuleRef: "file:///srv/w.js"}},
+		{name: "an image read off the host", owner: owner, refused: "image", spec: models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "oci-archive:/srv/app.tar"}},
+		{name: "an operator's image read off the host", owner: "", refused: "image", spec: models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "oci-archive:/srv/app.tar"}},
+		{name: "a registry image behind docker://", owner: owner, spec: models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "docker://alpine:3.20"}},
+		{name: "a template's archive source image", owner: owner, spec: models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, TemplateID: "py311", Image: "oci-archive:/srv/py311.tar"}},
+		{name: "a wasm module ref as the image", owner: owner, spec: models.CreateSandboxRequest{Runtime: models.RuntimeWasm, Image: "oci://r.example/m:1", ModuleRef: "oci://r.example/m:1", ImageRegistryRef: "oci://r.example/m:1"}},
 		{name: "unresolved platform volumes", owner: owner, refused: "platform_volumes", spec: models.CreateSandboxRequest{Image: "alpine",
 			PlatformVolumes: []models.PlatformVolumeMount{{Name: "data", Path: "/d"}}}},
 		{name: "custom hostnames the cluster binds to it", owner: owner, spec: models.CreateSandboxRequest{Image: "alpine",
@@ -148,6 +153,14 @@ func TestRebuildContextHasNoHostPowers(t *testing.T) {
 	if err := svc.validateCreateMounts(rebuildContext(ctx), mounts, "sb", nil); err != nil {
 		t.Fatalf("rebuilt mounts = %v", err)
 	}
+	// Nor does it read an image off the host, unlike the failover replay
+	// on the node that had the sandbox.
+	if err := requireRegistryImage(rebuildContext(ctx), "oci-archive:/srv/app.tar"); !errors.Is(err, storepkg.ErrNotFound) {
+		t.Fatalf("an image read off the host in a rebuild = %v", err)
+	}
+	if err := requireRegistryImage(contextWithStoredSpecReplay(ctx), "oci-archive:/srv/app.tar"); err != nil {
+		t.Fatalf("an image read off the host in a failover replay here = %v", err)
+	}
 }
 
 // A failover recreate of a sandbox with a raw mount is refused before
@@ -167,6 +180,15 @@ func TestRecreateRefusesHostOnlySettings(t *testing.T) {
 	}
 	if _, err := st.Get(ctx, "sb-host"); !errors.Is(err, storepkg.ErrNotFound) {
 		t.Fatalf("row after a refused rebuild = %v", err)
+	}
+	// An image read off the host is a host-only setting too.
+	archive := models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "oci-archive:/srv/app.tar",
+		Failover: &models.Failover{Policy: models.FailoverPolicyRecreate}}
+	if err := svc.RecreateSandbox(ctx, "sb-archive", archive, cluster.PlacementSecrets{}, nil); !errors.Is(err, cluster.ErrHostOnlySpec) {
+		t.Fatalf("recreate of an image read off the host = %v, want ErrHostOnlySpec", err)
+	}
+	if rt.createCalls != 0 {
+		t.Fatalf("runtime Create calls = %d", rt.createCalls)
 	}
 }
 

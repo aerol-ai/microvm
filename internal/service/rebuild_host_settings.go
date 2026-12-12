@@ -33,6 +33,11 @@ import (
 //	module_ref     a WASM module from a host path, or a JS bundle from a
 //	               file, is refused (the resolver would refuse it anyway
 //	               under WithHostPathsDenied; this says why first).
+//	image          a Firecracker cold boot from an image or image registry
+//	               ref read off the host (a transport other than a
+//	               registry's) is refused (requireRegistryImage would
+//	               refuse it anyway; this says why first). A template
+//	               create and a WASM module ref read no image off the host.
 //	custom domains only the hostnames the cluster already binds to this
 //	               sandbox are kept (no DNS proof is asked for them again);
 //	               the rest are dropped, as a new owner can prove nothing.
