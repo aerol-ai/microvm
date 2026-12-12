@@ -54,6 +54,11 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    # The Go tests took 19-20 minutes in the v0.7.8 and v0.7.9 releases.
+    # Without a limit a hang holds the runner for GitHub's 6 hours. Above
+    # the safety step's -timeout, so go test names a hung test before the
+    # job is cut (integration-tests/safety TestReleaseTestJobRunsSafetyOnItsOwn).
+    timeout-minutes: 60
     env:
       VERSION: ${{ github.event.release.tag_name }}
     steps:
@@ -87,12 +92,25 @@ jobs:
         working-directory: sdk/typescript
         run: npm ci
 
+      # Every package but integration-tests/safety, with coverage. The
+      # slowest of these, internal/cluster, took 566-585 s in the v0.7.8 and
+      # v0.7.9 releases; -timeout is per package.
       - name: Run Go tests
+        shell: bash
         run: |
-          # integration-tests/safety alone takes about 12 minutes (test.yml gives
-          # it 25), past go test's default 10: without -timeout the release fails.
-          go test -count=1 -timeout 30m -coverprofile=coverage.out ./...
+          packages="$(go list ./... | grep -vxF github.com/aerol-ai/microvm/integration-tests/safety)"
+          # One import path per line: let the shell split them.
+          # shellcheck disable=SC2086
+          go test -count=1 -timeout 20m -coverprofile=coverage.out $packages
           go tool cover -func=coverage.out | tail -n 1
+
+      # The safety package runs every kit against fakes, one after another,
+      # and grows with each kit: 733-936 s in the v0.7.8 and v0.7.9 releases,
+      # past go test's default 10 minutes. A step of its own gives it its own
+      # limit, as test.yml's installer-and-harness job does, and names it
+      # when it is the one that fails. It reports no coverage of its own.
+      - name: Run the harness safety tests
+        run: go test -count=1 -timeout 45m ./integration-tests/safety/
 
       - name: Run TypeScript SDK build and tests
         working-directory: sdk/typescript
