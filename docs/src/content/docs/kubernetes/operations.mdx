@@ -82,7 +82,6 @@ What happens:
 1. **The CRDs update first.** Helm installs a chart's CRDs on the first install and never updates them, so the chart runs a short Job that updates `AerolCluster` and `AerolNode`, then removes itself. That Job may touch those two CRDs and nothing else.
 2. **The operator rolls**, as a normal Deployment.
 3. **The operator upgrades the cluster in order:** servers one at a time with the Raft leader last, then gateways, then workers in batches. On each worker it swaps the AerolVM server in place. **Sandboxes keep running.**
-   The swap also brings the new image's `firecracker` and guest kernel. Running Firecracker VMs keep the one they started with. A new Firecracker may not load the memory an older one saved: a stopped Firecracker sandbox then boots fresh from its disks at its next start, with its files and without its running programs. So before it swaps a worker, the operator runs a pre-step there, for up to 2 minutes 30 seconds: it starts and stops each stopped Firecracker sandbox whose last stop did not write everything to disk, so the new stop does. See [Firecracker upgrades](/firecracker-upgrades/).
 
 **Creates with no runtime keep working during the walk.** For most of it, the gateways are new and the workers are old. An old worker does not report its default runtime, so the gateway reads it from the runtimes the worker offers:
 

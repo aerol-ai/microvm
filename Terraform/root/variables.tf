@@ -477,24 +477,9 @@ variable "firecracker" {
 
     The *_url fields are optional so pre-baked AMIs remain supported:
     leave them empty if the AMI already ships the artifacts at the matching
-    *_path values. With auto_install_artifacts true (default) and binary_url
-    or kernel_url empty, the node's install.sh installs the firecracker,
-    jailer, guest kernel and kernel config it pins for the node's CPU type,
-    each checked against a pinned SHA-256, at the *_path values; a URL that
-    is set then puts that one file in its place. With privilege_mode: split
-    install.sh always installs them on a Firecracker node. binary_url and
-    jailer_url each name one program, so wherever install.sh installs its
-    pair they must be set together, and kernel_config_url needs kernel_url:
-    one alone would pair a file with install.sh's other one, from another
-    release. The plan fails otherwise (validate_cluster_ops in locals.tf).
-    Firecracker nodes need a domain: install.sh --local (no domain) does not
-    set up Firecracker, so the plan fails without one. Terraform carries no
-    Firecracker version of its own, so a new install.sh pin replaces no node
-    (plans/firecracker-v1.18-kvm.md D11). version, kernel_ci_version and
-    kernel_version are refused: they are no longer read. Each *_url needs
-    its SHA-256 in the matching *_sha256 field (kernel_config_sha256 also
-    when only kernel_url is set, since its .config is downloaded too), and
-    the bootstrap checks each download against it.
+    *_path values. When all *_url fields are empty and auto_install_artifacts
+    is true (default), bootstrap downloads the arch-matched upstream Firecracker
+    release + spec.ccfc.min guest kernel (same pins as Ansible configure-ops.yml).
     kernel_path must point at a real vmlinux image on the host
     and kernel_path.config must point at that image's kernel config by the time
     sandboxd restarts or health will degrade because vmgenid support cannot be
@@ -520,16 +505,12 @@ variable "firecracker" {
   EOT
   type = object({
     binary_url                   = optional(string, "")
-    binary_sha256                = optional(string, "")
     jailer_url                   = optional(string, "")
-    jailer_sha256                = optional(string, "")
     kernel_url                   = optional(string, "")
-    kernel_sha256                = optional(string, "")
     kernel_config_url            = optional(string, "")
-    kernel_config_sha256         = optional(string, "")
-    version                      = optional(string)
-    kernel_ci_version            = optional(string)
-    kernel_version               = optional(string)
+    version                      = optional(string, "v1.15.1")
+    kernel_ci_version            = optional(string, "v1.15")
+    kernel_version               = optional(string, "5.10.245")
     auto_install_artifacts       = optional(bool, true)
     binary_path                  = optional(string, "/usr/local/bin/firecracker")
     jailer_path                  = optional(string, "/usr/local/bin/jailer")
@@ -579,37 +560,6 @@ variable "firecracker" {
       && var.firecracker.rss_watermark_ratio <= 1
     )
     error_message = "firecracker.tap_pool_size and template resource knobs must be positive, vmm_pool_depth_default must be >= 0, and rss_watermark_ratio must be between 0 and 1."
-  }
-
-  # The bootstrap installs the Firecracker files install.sh pins
-  # (plans/firecracker-v1.18-kvm.md D11), so these three are no longer
-  # read. They stay in the type only so that a value someone still sets
-  # fails here: an object type drops an attribute it does not declare, and
-  # the node would quietly run another release than the one asked for.
-  validation {
-    condition = (
-      var.firecracker.version == null
-      && var.firecracker.kernel_ci_version == null
-      && var.firecracker.kernel_version == null
-    )
-    error_message = "firecracker.version, kernel_ci_version and kernel_version are no longer used: the node bootstrap installs the Firecracker, jailer and guest kernel that the node's install.sh pins for its CPU type. Remove them. To run other files, set binary_url, jailer_url, kernel_url and kernel_config_url, each with its SHA-256 (binary_sha256, jailer_sha256, kernel_sha256, kernel_config_sha256)."
-  }
-
-  # Each URL the bootstrap downloads is checked against its SHA-256
-  # (hardening: before, only an upstream .sha256.txt from the same place, or
-  # nothing). The SHA-256 is written into the bootstrap in quotes, so only
-  # 64 hex digits pass. A SHA-256 with no URL would check nothing and is
-  # refused too.
-  validation {
-    condition = alltrue([
-      for pair in [
-        [var.firecracker.binary_url, var.firecracker.binary_sha256],
-        [var.firecracker.jailer_url, var.firecracker.jailer_sha256],
-        [var.firecracker.kernel_url, var.firecracker.kernel_sha256],
-        [var.firecracker.kernel_config_url != "" ? var.firecracker.kernel_config_url : var.firecracker.kernel_url, var.firecracker.kernel_config_sha256],
-      ] : pair[0] == "" ? pair[1] == "" : can(regex("^[0-9a-f]{64}$", pair[1]))
-    ])
-    error_message = "Each firecracker URL needs its SHA-256 as 64 lowercase hex digits: binary_url with binary_sha256, jailer_url with jailer_sha256, kernel_url with kernel_sha256, and kernel_config_url with kernel_config_sha256 (also when only kernel_url is set: its .config is downloaded too). The bootstrap checks each download against it. A SHA-256 with no URL to check is refused."
   }
 }
 
@@ -704,7 +654,7 @@ variable "install_script_url" {
 # (user_data_replace_on_change). Setting it changes user_data once: the next
 # apply replaces each node.
 variable "download_mirror" {
-  description = "Download mirror the node bootstrap falls back to when a file's own source fails: AerolVM release files (install.sh, cluster-init.sh, cluster-join.sh, cluster-sign-node.sh) and the CNI plugins and BuildKit it downloads, checked against install.sh's pinned SHA-256, and an operator's Firecracker URL on GitHub's release downloads. On a node where install.sh installs the Firecracker files it pins, install.sh gets this mirror too (--download-mirror), for those files and every other file it downloads there. The public mirror is https://aerolvm-downloads.s3.us-east-1.amazonaws.com (scripts/mirror-sync.sh fills it). null (default): no fallback, GitHub only, as before. Setting it replaces each node once. See Terraform/README.md, \"Download mirror\"."
+  description = "Download mirror the node bootstrap falls back to when a file's own source fails: AerolVM release files (install.sh, cluster-init.sh, cluster-join.sh, cluster-sign-node.sh) and the CNI plugins, BuildKit and Firecracker it downloads, with the CNI plugins and BuildKit checked against install.sh's pinned SHA-256. The public mirror is https://aerolvm-downloads.s3.us-east-1.amazonaws.com (scripts/mirror-sync.sh fills it). null (default): no fallback, GitHub only, as before. Setting it replaces each node once. See Terraform/README.md, \"Download mirror\"."
   type        = string
   default     = null
   nullable    = true

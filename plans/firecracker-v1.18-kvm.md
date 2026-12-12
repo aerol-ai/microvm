@@ -887,9 +887,7 @@ and `internal/service/decommission.go`.
   kernel with its config.
 - Ownership: each file keeps the owner and mode of the file it replaces
   (root, 0755 for the binaries and 0644 for the kernel, as `install.sh`
-  writes them; on a node where VMs run as the jailer user the kernel is
-  root's with the jailer's group, 0640, and the live run saw it keep
-  that). In privilege mode split the root helper runs only a
+  writes them). In privilege mode split the root helper runs only a
   firecracker and jailer that root owns, and checks the kernel at the
   first VM (fact 16), so a file written as sandboxd's user would stop every
   VM.
@@ -1212,9 +1210,7 @@ not gates.
    start a long-running process. Stop half and pause half. In a template
    sandbox with a writable root, write a file right before its stop, and
    one in /tmp. Keep one throwaway sandbox's state file for the tag-gated
-   test. (On v0.7.7 a template sandbox's root is read-only, so the live
-   run did the writable-root template check on a template built under
-   Release A, in step 2.)
+   test.
 2. **Release A.** Stage the A build through S3 with `stage_to_node`
    (`integration-tests/lib/stage.sh`), never `scp`, and upgrade with
    `sandboxd upgrade node`. Check: the sweep recorded each template's

@@ -42,18 +42,10 @@ locals {
     lb_health_port = 0
     l4_public_host = ""
     firecracker_binary_url = "x"
-    firecracker_binary_sha256 = "x"
     firecracker_jailer_url = "x"
-    firecracker_jailer_sha256 = "x"
     firecracker_kernel_url = "x"
-    firecracker_kernel_sha256 = "x"
     firecracker_kernel_config_url = "x"
-    firecracker_kernel_config_sha256 = "x"
     firecracker_auto_install = false
-    # Today's template no longer reads these four (plans/firecracker-v1.18-
-    # kvm.md D11; nodes.tf no longer passes them). They stay so the fixture
-    # still renders an older template, which the pinned hashes' recipes
-    # need (bootstrap_render_oldpath_test.go, single_renders.sha256).
     firecracker_version = "x"
     firecracker_upstream_arch = "x"
     firecracker_kernel_ci_version = "x"
@@ -506,10 +498,8 @@ output "joiner_join_everything_single" {
   }))
 }
 
-# Single with Firecracker on and operator URLs ("x" in local.base) with
-# auto_install_artifacts false: section 2d downloads the operator's files and
-# checks each against its SHA-256, install.sh gets no --with-firecracker, and
-# the jailer runs as uid 1000.
+# Single with Firecracker on: Terraform installs it itself, as before, so
+# install.sh gets no --with-firecracker, and the jailer runs as uid 1000.
 output "joiner_join_firecracker" {
   value = templatefile("__TEMPLATE__", merge(local.base, {
     is_seed                = false
@@ -520,80 +510,6 @@ output "joiner_join_firecracker" {
     firecracker_use_jailer = true
     firecracker_jailer_uid = 1000
     firecracker_jailer_gid = 1000
-  }))
-}
-
-# Single with Firecracker on and no URL, as nodes.tf passes the defaults
-# (plans/firecracker-v1.18-kvm.md D11): the bootstrap hands Firecracker's
-# files to install.sh, with this node's paths, on each install.sh call: the
-# old path's plain call (seed_firecracker, joiner_firecracker), init
-# (seed_join_firecracker) and join (joiner_join_firecracker_auto).
-# TestBootstrapFirecrackerHandsOffToInstallSh reads them.
-locals {
-  firecracker_auto = {
-    with_firecracker                 = true
-    firecracker_auto_install         = true
-    firecracker_binary_url           = ""
-    firecracker_binary_sha256        = ""
-    firecracker_jailer_url           = ""
-    firecracker_jailer_sha256        = ""
-    firecracker_kernel_url           = ""
-    firecracker_kernel_sha256        = ""
-    firecracker_kernel_config_url    = ""
-    firecracker_kernel_config_sha256 = ""
-    firecracker_binary_path          = "/usr/local/bin/firecracker"
-    firecracker_jailer_path          = "/usr/local/bin/jailer"
-    firecracker_kernel_path          = "/var/lib/sandboxd/firecracker/vmlinux"
-    firecracker_run_dir              = "/run/sandboxd/firecracker"
-    firecracker_templates_dir        = "/var/lib/sandboxd/firecracker/templates"
-    firecracker_use_jailer           = true
-    firecracker_jailer_chroot_base   = "/srv/jailer"
-    firecracker_jailer_uid           = 1000
-    firecracker_jailer_gid           = 1000
-  }
-}
-
-output "seed_firecracker" {
-  value = templatefile("__TEMPLATE__", merge(local.base, local.firecracker_auto, { is_seed = true }))
-}
-
-output "joiner_firecracker" {
-  value = templatefile("__TEMPLATE__", merge(local.base, local.firecracker_auto, { is_seed = false, role = "worker" }))
-}
-
-output "seed_join_firecracker" {
-  value = templatefile("__TEMPLATE__", merge(local.base, local.firecracker_auto, {
-    is_seed            = true
-    one_line_join      = true
-    join_token_worker  = "aaaaaa.00000000000000000000000000000000"
-    join_token_ingress = "bbbbbb.00000000000000000000000000000000"
-    join_token_server  = "cccccc.00000000000000000000000000000000"
-  }))
-}
-
-# A node without Firecracker with the firecracker values nodes.tf passes
-# every node by default: auto_install_artifacts true and no URL. Only
-# with_firecracker keeps the hand-off out of its bootstrap, so these pin it
-# (the other renders have auto_install_artifacts false).
-output "seed_firecracker_off" {
-  value = templatefile("__TEMPLATE__", merge(local.base, local.firecracker_auto, { is_seed = true, with_firecracker = false }))
-}
-
-output "joiner_join_firecracker_off" {
-  value = templatefile("__TEMPLATE__", merge(local.base, local.firecracker_auto, {
-    is_seed          = false
-    with_firecracker = false
-    one_line_join    = true
-    join_token       = "aaaaaa.00000000000000000000000000000000"
-  }))
-}
-
-output "joiner_join_firecracker_auto" {
-  value = templatefile("__TEMPLATE__", merge(local.base, local.firecracker_auto, {
-    is_seed       = false
-    role          = "worker"
-    one_line_join = true
-    join_token    = "aaaaaa.00000000000000000000000000000000"
   }))
 }
 

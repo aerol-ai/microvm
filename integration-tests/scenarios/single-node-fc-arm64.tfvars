@@ -18,8 +18,8 @@ caddy_shared_cert_storage = {
 }
 
 firecracker = {
-  # Empty *_url + auto_install_artifacts (default true): install.sh installs
-  # its pinned firecracker/jailer/vmlinux for the CPU type — no staging needed.
+  # Empty *_url + auto_install_artifacts (default true) pulls arch-matched
+  # upstream firecracker/jailer/vmlinux on first boot — no custom staging needed.
 }
 
 nodes = {

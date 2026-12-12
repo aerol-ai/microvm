@@ -9,13 +9,13 @@ package firecracker
 // on a laptop rarely has, so the kernel runs under QEMU (TCG) instead; the
 // IPv6 behaviour is the kernel's, not the VMM's.
 //
-//	curl -fsSLo /tmp/vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261209-90f750c9a2cf-0/aarch64/vmlinux-6.18.65
+//	curl -fsSLo /tmp/vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/aarch64/vmlinux-5.10.245
 //	docker run --rm --privileged -v "$PWD":/src -v /tmp/vmlinux:/vmlinux -w /src \
 //	  -e AEROLVM_GUEST_KERNEL=/vmlinux <go 1.26 image with qemu-system-arm> \
 //	  go test -tags kerneltest -run KernelGuestIPv6 -v ./internal/runtime/firecracker/
 //
 // The production guest kernel is the Firecracker CI build the installer
-// pins (install.sh FIRECRACKER_KERNEL_*, Ansible firecracker_pins),
+// pins (Ansible firecracker_kernel_ci_version / firecracker_kernel_version),
 // which has CONFIG_IPV6=y: the ipv6 module parameters are honoured on the
 // command line. Wired for arm64 hosts (QEMU's virt machine).
 

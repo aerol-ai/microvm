@@ -75,24 +75,14 @@ default_volume_type       = "gp3"
 # Terraform/README.md, "Ingress proxy routing", has the details.
 # default_ingress_proxy_routing = true
 
-# Firecracker host onboarding. URLs are optional. Left empty, each node's
-# install.sh installs the firecracker/jailer/kernel it pins for the node's
-# CPU type. Set them, each with its SHA-256, to use your own files instead
-# (the bootstrap checks each download against it). Where install.sh
-# installs its files (always with privilege_mode: split), set binary_url and
-# jailer_url together, and kernel_config_url only with kernel_url: each URL
-# is one file, and one alone would pair it with install.sh's other one, from
-# another release. Firecracker nodes need a domain (ingress.domain_name in
-# config/cluster.yml).
+# Firecracker host onboarding. URLs are optional: set them to let Terraform
+# bootstrap download the firecracker/jailer/kernel artifacts, or leave them
+# empty when the AMI already contains those files at the matching *_path.
 # firecracker = {
 #   binary_url               = "https://example.com/firecracker"
-#   binary_sha256            = "<64 hex digits>"
 #   jailer_url               = "https://example.com/jailer"
-#   jailer_sha256            = "<64 hex digits>"
 #   kernel_url               = "https://example.com/vmlinux"
-#   kernel_sha256            = "<64 hex digits>"
 #   kernel_config_url        = "https://example.com/vmlinux.config"
-#   kernel_config_sha256     = "<64 hex digits>"
 #   kernel_path              = "/var/lib/sandboxd/firecracker/vmlinux"
 #   use_jailer               = true
 #   tap_base_cidr            = "172.16.0.0/20"

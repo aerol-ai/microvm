@@ -226,14 +226,15 @@ func stagedSizeEstimate(p Paths, asset string) uint64 {
 // read (a split node's root-only jailer) or that is not a plain file is
 // left out rather than failing the stage. PrevFiles is the whole
 // rollout's and the first report of a file wins, so the pair is missing
-// there only when no node of this CPU type reported it. A rollback still
-// ends on the earlier pair (plans/firecracker-v1.18-kvm.md §7, B1): a
-// leader on the target fills it from the earlier pin
-// (FirecrackerRollbackFill), and the node's upgrader puts it back from
-// its own *.prev files when the rollback leaves it out
-// (putBackFirecrackerPairs). Only a *.prev that changed since leaves the
-// new pair, which the install.sh of the release the node is on, re-run,
-// replaces (TestNoUpgradeCommandPutsBackAPairAClusterRollbackLeft).
+// there only when no node of this CPU type reported it. A cluster
+// rollback then leaves the pair on the new files, and no `sandboxd upgrade
+// node` command puts it back
+// (TestNoUpgradeCommandPutsBackAPairAClusterRollbackLeft). It is
+// reinstalled by hand: the install.sh of the release the node is on,
+// re-run, replaces a pair that is not its pin
+// (install_firecracker_release). Every Release A release carries the same
+// pair, so this matters only from Release B on
+// (plans/firecracker-v1.18-kvm.md §7, B1).
 func InstalledFiles(p Paths, firecracker bool) (map[string]string, error) {
 	out := map[string]string{}
 	for _, role := range localRoles {

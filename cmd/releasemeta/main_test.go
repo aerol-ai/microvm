@@ -283,31 +283,3 @@ func TestRunFirecrackerFiles(t *testing.T) {
 		t.Fatalf("a folder in place of the kernel = %q", msg)
 	}
 }
-
-// Release B (plans/firecracker-v1.18-kvm.md §4.6, §7): a node must run
-// Release A, which records snapshot formats and boots a stop its binary
-// can't load fresh from its kept disks, before it gets a Firecracker newer
-// than v1.15.1. So once this tree pins one, upgrade_from_min is Release A
-// or later, and `aerolvm upgrade`, the upgrader and the cluster rollout
-// refuse a jump from an older release.
-func TestUpgradeFromMinIsReleaseAOnceFirecrackerMoves(t *testing.T) {
-	const releaseA = "v0.7.8"
-	moved := false
-	for _, p := range nodeupgrade.FirecrackerPins() {
-		moved = moved || p.Version != "v1.15.1"
-	}
-	if !moved {
-		t.Skip("every CPU type still pins Firecracker v1.15.1")
-	}
-	got, err := release.ParseVersion(upgradeFromMin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, err := release.ParseVersion(releaseA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Compare(want) < 0 {
-		t.Fatalf("upgrade_from_min %s lets a node older than Release A (%s) take Firecracker v1.18", upgradeFromMin, releaseA)
-	}
-}

@@ -1257,7 +1257,7 @@ direct mode, AerolVM's jailer argv):
 | Change | Where |
 |---|---|
 | New settings: `SB_FIRECRACKER_BACKEND=kvm\|nitro` (per node, default `kvm`) and `SB_FIRECRACKER_NITRO_MODE=direct\|confidential`. A Nitro node offers a new runtime name, `firecracker-nitro` (final name settled in the PR); `runtime: "firecracker"` keeps meaning today's KVM VM, and a create is never moved to another backend silently: if no node offers the runtime it asked for, it gets a clear error (owner requirement R18) | `internal/config/config.go`, `pkg/models` runtime constants, `internal/cluster/placement.go` |
-| **The KVM backend keeps today's v1.15.1** and its whole fast path (owner requirement R18). v1.18.x ships only on Nitro node pools; Nitro and nested virtualization or metal never share a machine, so each pool carries its own binary. If the KVM backend is ever moved to v1.18 later, D16's rule applies then: each sandbox snapshot records its Firecracker version and restore runs that version's binary until no v1.15 snapshots remain. **Replaced, 2026-12-09, by `plans/firecracker-v1.18-kvm.md`:** the KVM backend on x86_64 moves to v1.18.0 (D1); arm64 KVM stays on v1.15.1; a stop snapshot the node's binary cannot load boots fresh from its kept disks, with one binary per backend, so D16's two-binary rule does not apply (D2). The rest of this row (the add-on rule, the fast path, separate pins per pool) stands. | `packaging/images/versions.env`, `scripts/install.sh`, `Terraform/variables.tf`, `Ansible/` |
+| **The KVM backend keeps today's v1.15.1** and its whole fast path (owner requirement R18). v1.18.x ships only on Nitro node pools; Nitro and nested virtualization or metal never share a machine, so each pool carries its own binary. If the KVM backend is ever moved to v1.18 later, D16's rule applies then: each sandbox snapshot records its Firecracker version and restore runs that version's binary until no v1.15 snapshots remain. | `packaging/images/versions.env`, `scripts/install.sh`, `Terraform/variables.tf`, `Ansible/` |
 | `PutEnclave` call before `InstanceStart` | `pkg/firecracker/client.go`, `driver.go:configureVMM` |
 | No `TrackDirtyPages` and no vmgenid check on Nitro | `driver.go:configureVMM`, `validateVMGenIDCapability` |
 | A second guest kernel: EFI `bzImage`, virtio-pci, PCIe hot-plug; for confidential mode, the DMB patches and `CONFIG_NSM`. **New pipeline:** AerolVM builds no guest kernel today; it pins Firecracker CI's v1.15 `vmlinux` 5.10.245 by SHA-256 (`scripts/install.sh:265-272`). M2 (b) adds a kernel build in CI, published per release with its config and checksum; M3 needs that build to be reproducible. | New CI job; `packaging/images/versions.env`, `scripts/install.sh`, `Terraform/variables.tf` |
@@ -3029,7 +3029,6 @@ State: approved
 Actual answer: superseded by owner requirement R18, 2026-11-20 (the KVM backend keeps v1.15.1, so its snapshots never meet v1.18)
 Accepted scope: the KVM backend stays on v1.15.1; v1.18.x ships only on Nitro node pools; D16's per-snapshot version rule applies only if the KVM backend is later moved to v1.18; the SP-A step that loads a v1.15.1 snapshot in v1.18 is dropped; plan §4.2 and §4.3 amended
 History: D16 answer A) Apply this change (recommended), 2026-11-19, accepted scope: pin v1.18 for both backends, two binaries per node chosen per snapshot until no v1.15 snapshots remain; reopened 2026-11-20 because the owner required that new options never replace the existing fast path
-Replaced: 2026-12-09, by `plans/firecracker-v1.18-kvm.md`. The KVM backend on x86_64 moves to v1.18.0 (D1), so its snapshots do meet v1.18. The two-binary rule above is not used: a node ships one Firecracker binary per backend, and a stop snapshot its binary cannot load boots fresh from its kept disks (D2). Each snapshot records its format, and a move goes only to a node that can load it.
 
 ### R17: A fence for pod-mode failover (outside review O8)
 Finding: O8, HIGH, confidence 8/10, plans/security-gaps-m1-m4.md §6.2 and §6.4 ("Failover recreates, because a rescheduled pod is a new sandbox"), reviewer Codex (outside voice), checked by /plan-eng-review
@@ -3186,7 +3185,6 @@ Accepted scope (owner requirement, no option menu): every new strategy is opt-in
 State: approved
 Actual answer: owner requirement, 2026-11-20
 History: none
-Replaced in part: 2026-12-09, by `plans/firecracker-v1.18-kvm.md`. "The KVM backend keeps v1.15.1" no longer holds: x86_64 KVM moves to v1.18.0 (D1), arm64 KVM stays on v1.15.1, and a stop snapshot the binary cannot load boots fresh from its kept disks (D2). The rest stands: new strategies are opt-in, the KVM fast path stays, Nitro keeps its own runtime name and pins, and nothing falls back between backends.
 
 ### R19: A warm pool for Nitro Firecracker
 Finding: owner concern 2026-11-20 ("warm boot will not happen"); reviewer /plan-eng-review (Claude)
@@ -3389,7 +3387,7 @@ Inline diagrams needed when built: the hot-swap handover state machine in `inter
 | Hot swap mid-burst | old and new helper overlap | exclusive handover; Remove/Realize straddle test (O6) | nothing |
 | Old pod, new agent | no helper socket | dual mode, in-process root (D5); tested both modes | nothing |
 | Nitro VM limits | 6th VM per vCPU, pool full | admission `429`; pause `409` (§4.3) | clear error |
-| Firecracker versions | a KVM snapshot meets v1.18 | ~~cannot happen: the KVM backend stays on v1.15.1 and v1.18 runs only on Nitro pools (R18)~~ Replaced by `plans/firecracker-v1.18-kvm.md` (D1, D2): x86_64 KVM moves to v1.18.0; a stop snapshot the binary cannot load boots fresh from its kept disks | the sandbox's files stay; its running programs and `/tmp` do not |
+| Firecracker versions | a KVM snapshot meets v1.18 | cannot happen: the KVM backend stays on v1.15.1 and v1.18 runs only on Nitro pools (R18) | nothing |
 | Nitro parked pool | no parked VM for the image, or the pool is empty | the create cold-boots, as without a pool (D21); SP-B times both | slower create, no error |
 | `privilegeMode` switch | an operator flips an existing install to `split` | workers move node by node through decommission (D5, D22); both modes tested | nothing |
 | Confidential release | wrong image, sandbox or host | no token, no key (D12, D13); checker tests | create fails with a reason |

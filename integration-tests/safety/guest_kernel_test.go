@@ -496,11 +496,8 @@ func TestAgentImageTakesThePinnedGuestKernel(t *testing.T) {
 		`echo "${NITRO_KERNEL_CONFIG_SHA256_X86_64}  /nitro-guest-kernel/bzImage.config" | sha256sum -c --quiet -;`,
 		"install -m 0644 /nitro-guest-kernel/bzImage /nitro-guest-kernel/bzImage.config /out/fc-nitro/\n",
 		"COPY --from=fetch /out/fc-nitro/ /opt/aerolvm/firecracker-nitro/\n",
-		// The KVM guest kernel is Firecracker CI's vmlinux, with each CPU
-		// type's own pins (plans/firecracker-v1.18-kvm.md D3, D8).
-		`amd64) arch=x86_64; v="$FIRECRACKER_VERSION_AMD64"; kci="$FIRECRACKER_KERNEL_CI_VERSION_AMD64"; kv="$FIRECRACKER_KERNEL_VERSION_AMD64";`,
-		`arm64) arch=aarch64; v="$FIRECRACKER_VERSION_ARM64"; kci="$FIRECRACKER_KERNEL_CI_VERSION_ARM64"; kv="$FIRECRACKER_KERNEL_VERSION_ARM64";`,
-		`kernel="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/${kci}/${arch}/vmlinux-${kv}"`,
+		// R18: the KVM guest kernel stays Firecracker CI's vmlinux.
+		`kernel="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/${FIRECRACKER_KERNEL_CI_VERSION}/${arch}/vmlinux-${FIRECRACKER_KERNEL_VERSION}"`,
 		"COPY --from=fetch /out/fc/vmlinux /out/fc/vmlinux.config /opt/aerolvm/firecracker/\n",
 	} {
 		if !strings.Contains(dockerfile, want) {

@@ -165,9 +165,6 @@ func (u *Upgrader) Run(ctx context.Context, req Request) (*State, error) {
 	if err != nil {
 		return u.failEarly(st, err)
 	}
-	if req.Rollback && len(specs) > 0 {
-		files = u.putBackFirecrackerPairs(req, files)
-	}
 	st.Files = files
 	for i := range st.Files {
 		f := &st.Files[i]

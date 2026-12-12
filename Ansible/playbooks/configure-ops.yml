@@ -483,31 +483,6 @@
           Either disable firecracker.enabled in config/cluster.yml or
           exclude this host from the run.
 
-    # The pins are per CPU type (firecracker_pins in group_vars, the same
-    # values as scripts/install.sh's). A single firecracker_version,
-    # firecracker_kernel_ci_version or firecracker_kernel_version left in an
-    # inventory would now do nothing, and the node would run another release
-    # than the one asked for, so it is refused.
-    - name: Refuse the old single Firecracker pins
-      when: firecracker.enabled | default(false) | bool
-      ansible.builtin.assert:
-        that:
-          - firecracker_version is not defined
-          - firecracker_kernel_ci_version is not defined
-          - firecracker_kernel_version is not defined
-        fail_msg: >-
-          firecracker_version, firecracker_kernel_ci_version and
-          firecracker_kernel_version are no longer read: the pins are per CPU
-          type, in firecracker_pins (Ansible/inventory/group_vars/all/defaults.yml).
-          Remove them from your inventory. To run other files, replace this
-          CPU type's entry in firecracker_pins, or set firecracker_binary_url,
-          firecracker_jailer_url and firecracker_kernel_url.
-
-    - name: Pick this CPU type's Firecracker pins
-      when: firecracker.enabled | default(false) | bool
-      ansible.builtin.set_fact:
-        firecracker_pin: "{{ firecracker_pins[firecracker_arch] }}"
-
     - name: Check for /dev/kvm on host
       when: firecracker.enabled | default(false) | bool
       ansible.builtin.stat:
@@ -553,13 +528,16 @@
       ansible.builtin.set_fact:
         # Tarball layout: release-<ver>-<arch>/firecracker-<ver>-<arch>
         #                 release-<ver>-<arch>/jailer-<ver>-<arch>
+        # Sidecar checksum: <tarball>.sha256.txt (single-line "<hash>  <file>").
         firecracker_release_base: >-
-          https://github.com/firecracker-microvm/firecracker/releases/download/{{ firecracker_pin.version }}
-        firecracker_release_tarball: "firecracker-{{ firecracker_pin.version }}-{{ firecracker_arch }}.tgz"
+          https://github.com/firecracker-microvm/firecracker/releases/download/{{ firecracker_version }}
+        firecracker_release_tarball: "firecracker-{{ firecracker_version }}-{{ firecracker_arch }}.tgz"
         # Kernel: spec.ccfc.min is the upstream-blessed kernel bucket. Path
         # layout is firecracker-ci/<ci_version>/<arch>/vmlinux-<kernel_version>.
         firecracker_kernel_default_url: >-
-          {{ firecracker_kernel_base_url }}/{{ firecracker_pin.kernel_ci_version }}/{{ firecracker_arch }}/vmlinux-{{ firecracker_pin.kernel_version }}
+          https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/{{ firecracker_kernel_ci_version }}/{{ firecracker_arch }}/vmlinux-{{ firecracker_kernel_version }}
+        firecracker_kernel_config_default_url: >-
+          https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/{{ firecracker_kernel_ci_version }}/{{ firecracker_arch }}/vmlinux-{{ firecracker_kernel_version }}.config
 
     - name: Ensure Firecracker install directories exist
       when: firecracker.enabled | default(false) | bool
@@ -616,7 +594,7 @@
       when:
         - firecracker.enabled | default(false) | bool
         - firecracker_binary_url | length == 0
-        - (not firecracker_installed_bin.stat.exists) or (firecracker_pin.version not in (firecracker_installed_version.stdout | default('')))
+        - (not firecracker_installed_bin.stat.exists) or (firecracker_version not in (firecracker_installed_version.stdout | default('')))
       block:
         - name: Create temp workspace for Firecracker release
           ansible.builtin.tempfile:
@@ -624,16 +602,25 @@
             suffix: firecracker
           register: firecracker_tmp
 
-        # Checked against the SHA-256 pinned for this CPU type (hardening):
-        # the release's own .sha256.txt comes from the same place as the
-        # tarball, so it cannot catch a replaced one. get_url refuses a
-        # download that does not match before it is used.
         - name: Download Firecracker release tarball
           ansible.builtin.get_url:
             url: "{{ firecracker_release_base }}/{{ firecracker_release_tarball }}"
             dest: "{{ firecracker_tmp.path }}/{{ firecracker_release_tarball }}"
-            checksum: "sha256:{{ firecracker_pin.sha256 }}"
             mode: "0644"
+
+        - name: Download Firecracker release SHA256 sidecar
+          ansible.builtin.get_url:
+            url: "{{ firecracker_release_base }}/{{ firecracker_release_tarball }}.sha256.txt"
+            dest: "{{ firecracker_tmp.path }}/{{ firecracker_release_tarball }}.sha256.txt"
+            mode: "0644"
+
+        - name: Verify Firecracker release tarball SHA256
+          # sha256sum -c reads "<hash>  <file>" and exits non-zero on mismatch.
+          # Run from the tmp dir so the relative <file> in the sidecar resolves.
+          ansible.builtin.command:
+            cmd: "sha256sum -c {{ firecracker_release_tarball }}.sha256.txt"
+            chdir: "{{ firecracker_tmp.path }}"
+          changed_when: false
 
         - name: Extract Firecracker release tarball
           ansible.builtin.unarchive:
@@ -643,7 +630,7 @@
 
         - name: Install Firecracker binary
           ansible.builtin.copy:
-            src: "{{ firecracker_tmp.path }}/release-{{ firecracker_pin.version }}-{{ firecracker_arch }}/firecracker-{{ firecracker_pin.version }}-{{ firecracker_arch }}"
+            src: "{{ firecracker_tmp.path }}/release-{{ firecracker_version }}-{{ firecracker_arch }}/firecracker-{{ firecracker_version }}-{{ firecracker_arch }}"
             dest: "{{ firecracker.binary_path | default('/usr/local/bin/firecracker') }}"
             mode: "0755"
             owner: root
@@ -652,7 +639,7 @@
 
         - name: Install jailer binary
           ansible.builtin.copy:
-            src: "{{ firecracker_tmp.path }}/release-{{ firecracker_pin.version }}-{{ firecracker_arch }}/jailer-{{ firecracker_pin.version }}-{{ firecracker_arch }}"
+            src: "{{ firecracker_tmp.path }}/release-{{ firecracker_version }}-{{ firecracker_arch }}/jailer-{{ firecracker_version }}-{{ firecracker_arch }}"
             dest: "{{ firecracker.jailer_path | default('/usr/local/bin/jailer') }}"
             mode: "0755"
             owner: root
@@ -693,118 +680,25 @@
         group: root
         force: no
 
-    # A pinned kernel comes with its own pinned config, as in install.sh, so
-    # a config URL alone would put another kernel's config next to it.
-    - name: Refuse a kernel config URL without its kernel URL
-      when:
-        - firecracker.enabled | default(false) | bool
-        - firecracker_kernel_config_url | length > 0
-        - firecracker_kernel_url | length == 0
-      ansible.builtin.fail:
-        msg: >-
-          firecracker_kernel_config_url is read only with
-          firecracker_kernel_url: the pinned guest kernel comes with its
-          pinned config. Set both, or neither.
-
-    # The pinned guest kernel and its config, by install.sh's rule
-    # (firecracker_kernel_rule; plans/firecracker-v1.18-kvm.md §4.6):
-    #   install  no kernel there: download both;
-    #   pinned   the pinned kernel: keep it, download nothing;
-    #   replace  a kernel an earlier release put there (its SHA-256 is in
-    #            previous_kernel_sha256), with a config that is missing,
-    #            pinned or in previous_kernel_config_sha256: replace both;
-    #   own      anything else, a link or another kind of file included: the
-    #            node's own kernel, kept.
-    # Each download is checked against its pinned SHA-256 (hardening; before,
-    # nothing checked the kernel), and get_url puts nothing in place that
-    # does not match. The config goes first: a run cut off between the two
-    # leaves the old kernel, which the next run replaces, never a new kernel
-    # without its config. ansible_firecracker_kernel_test.go runs this block.
-    - name: Install the pinned guest kernel by install.sh's rule
-      when:
-        - firecracker.enabled | default(false) | bool
-        - firecracker_kernel_url | length == 0
-      block:
-        - name: Read the guest kernel's SHA-256
-          ansible.builtin.stat:
-            path: "{{ sandboxd_firecracker_kernel_path }}"
-            follow: false
-            checksum_algorithm: sha256
-          register: firecracker_kernel_stat
-
-        - name: Read the guest kernel config's SHA-256
-          ansible.builtin.stat:
-            path: "{{ sandboxd_firecracker_kernel_path }}.config"
-            follow: false
-            checksum_algorithm: sha256
-          register: firecracker_kernel_config_stat
-
-        - name: Decide what to do with the guest kernel
-          vars:
-            k: "{{ firecracker_kernel_stat.stat }}"
-            c: "{{ firecracker_kernel_config_stat.stat }}"
-            config_ours: >-
-              {{ (not c.exists) or (c.isreg and not c.islnk
-                 and (c.checksum == firecracker_pin.kernel_config_sha256
-                      or c.checksum in firecracker_pin.previous_kernel_config_sha256)) }}
-          ansible.builtin.set_fact:
-            firecracker_kernel_action: >-
-              {{ 'install' if not k.exists
-                 else 'own' if (k.islnk or not k.isreg)
-                 else 'pinned' if k.checksum == firecracker_pin.kernel_sha256
-                 else 'replace' if (k.checksum in firecracker_pin.previous_kernel_sha256 and config_ours | bool)
-                 else 'own' }}
-
-        - name: Keep the guest kernel already there
-          when: firecracker_kernel_action in ['pinned', 'own']
-          ansible.builtin.debug:
-            msg: >-
-              Keeping the guest kernel at {{ sandboxd_firecracker_kernel_path }}:
-              {{ 'it is the pinned ' ~ firecracker_pin.kernel_version if firecracker_kernel_action == 'pinned'
-                 else "AerolVM did not install it, so it is this node's own" }}
-
-        - name: Download the pinned guest kernel config
-          # sandboxd uses this file to prove CONFIG_VMGENID=y before
-          # advertising snapshot-clone entropy correctness on /health.
-          when: firecracker_kernel_action in ['install', 'replace']
-          ansible.builtin.get_url:
-            url: "{{ firecracker_kernel_default_url }}.config"
-            dest: "{{ sandboxd_firecracker_kernel_path }}.config"
-            checksum: "sha256:{{ firecracker_pin.kernel_config_sha256 }}"
-            mode: "0644"
-            owner: root
-            group: root
-
-        - name: Download the pinned guest kernel
-          when: firecracker_kernel_action in ['install', 'replace']
-          ansible.builtin.get_url:
-            url: "{{ firecracker_kernel_default_url }}"
-            dest: "{{ sandboxd_firecracker_kernel_path }}"
-            checksum: "sha256:{{ firecracker_pin.kernel_sha256 }}"
-            mode: "0644"
-            owner: root
-            group: root
-
-    # An operator's own kernel (firecracker_kernel_url), as before: force: no
-    # keeps a kernel already there.
-    - name: Download Firecracker guest kernel from operator-supplied URL
-      when:
-        - firecracker.enabled | default(false) | bool
-        - firecracker_kernel_url | length > 0
+    - name: Download Firecracker guest kernel image
+      # Operator URL wins when set; otherwise pull the arch-matched vmlinux
+      # from the upstream spec.ccfc.min bucket. force: no preserves any
+      # locally-built kernel an operator dropped in by hand.
+      when: firecracker.enabled | default(false) | bool
       ansible.builtin.get_url:
-        url: "{{ firecracker_kernel_url }}"
+        url: "{{ firecracker_kernel_url if (firecracker_kernel_url | length > 0) else firecracker_kernel_default_url }}"
         dest: "{{ sandboxd_firecracker_kernel_path }}"
         mode: "0644"
         owner: root
         group: root
         force: no
 
-    - name: Download Firecracker guest kernel config from operator-supplied URL
-      when:
-        - firecracker.enabled | default(false) | bool
-        - firecracker_kernel_url | length > 0
+    - name: Download Firecracker guest kernel config
+      # sandboxd uses this sidecar to prove CONFIG_VMGENID=y before advertising
+      # snapshot-clone entropy correctness on /health.
+      when: firecracker.enabled | default(false) | bool
       ansible.builtin.get_url:
-        url: "{{ firecracker_kernel_config_url if (firecracker_kernel_config_url | length > 0) else firecracker_kernel_url ~ '.config' }}"
+        url: "{{ firecracker_kernel_config_url if (firecracker_kernel_config_url | length > 0) else (firecracker_kernel_url ~ '.config' if (firecracker_kernel_url | length > 0) else firecracker_kernel_config_default_url) }}"
         dest: "{{ sandboxd_firecracker_kernel_path }}.config"
         mode: "0644"
         owner: root

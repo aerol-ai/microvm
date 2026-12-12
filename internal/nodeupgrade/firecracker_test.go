@@ -649,172 +649,30 @@ func TestFirecrackerRollbackRestoresThem(t *testing.T) {
 	})
 }
 
-// clusterRollbackRig is a node release B (v0.6.12) upgraded from release
-// A (v0.6.11): the firecracker/jailer pair went from old to next, and
-// installed (nil: old) was the node's set before. Release B's upgrader
-// pins both sets.
-func clusterRollbackRig(t *testing.T, old, next fcSet, installed *fcSet) *rig {
-	t.Helper()
-	pinned(t, old, next)
-	if installed == nil {
-		installed = &old
-	}
-	r := newRig(t, newRelease("v0.6.11")).withFirecracker(installed)
-	if st, err := r.u.Run(context.Background(), r.withFC(r.from(newRelease("v0.6.12")), next)); err != nil || st.Result != ResultUpgraded {
-		t.Fatalf("upgrade: %+v, %v\n%s", st, err, r.out)
-	}
-	return r
-}
-
-// clusterRollback is the rollback a leader sends when no node of the CPU
-// type reported the firecracker/jailer pair at staging (a split node's
-// jailer, which sandboxd can't read: InstalledFiles), and the leader did
-// not fill it (one still on release A: FirecrackerRollbackFill): release
-// A's files and kernel pair, no firecracker or jailer.
-func (r *rig) clusterRollback(old fcSet) (*State, error) {
-	r.t.Helper()
-	rb := r.withFC(r.from(newRelease("v0.6.11")), old, roleKernel, roleKernelConfig)
-	rb.Rollback = true
-	return r.u.Run(context.Background(), rb)
-}
-
-// Release B's side of plan §7, B1, gap 2: a rollback that leaves out the
-// firecracker/jailer pair still ends on release A's pair, from the *.prev
-// files the upgrade kept, so release A's replace rule, which has no pin
-// for B's pair, never meets it. Every rollback the leader sends runs on
-// the node's own upgrader, which is release B's on every node B's pair
-// reached, so this holds whichever node led (putBackFirecrackerPairs).
-func TestClusterRollbackPutsBackThePairItLeavesOut(t *testing.T) {
-	old, next := newFCSet("v1.15.1"), newFCSet("v1.18.0")
-	t.Run("the pair goes back from its *.prev files", func(t *testing.T) {
-		r := clusterRollbackRig(t, old, next, nil)
-		st, err := r.clusterRollback(old)
-		if err != nil || st.Result != ResultUpgraded || !st.Rollback {
-			t.Fatalf("cluster rollback: %+v, %v\n%s", st, err, r.out)
-		}
-		r.assertFC(old.byRole())
-		r.assertPrev(r.paths.Firecracker, next.firecracker)
-		r.assertPrev(r.paths.Jailer, next.jailer)
-		for _, role := range []string{roleFirecracker, roleJailer} {
-			if f := st.file(role); f == nil || !f.Swapped || f.SHA256 != sum(old.byRole()[role]) {
-				t.Fatalf("%s = %+v; want it recorded as put back", role, f)
-			}
-		}
-		if !strings.Contains(r.out.String(), "the rollback names neither") {
-			t.Fatalf("no log line:\n%s", r.out)
-		}
-	})
-	// The plan's "a B to A rollback of a node with that gap ends on A's
-	// pair": release A pins only old, and its upgrader, given A's every
-	// file, finds them all its own and installed.
-	t.Run("the node then holds release A's own pins", func(t *testing.T) {
-		r := clusterRollbackRig(t, old, next, nil)
-		if _, err := r.clusterRollback(old); err != nil {
-			t.Fatalf("%v\n%s", err, r.out)
-		}
-		pinned(t, old)
-		orig := firecrackerPins
-		t.Cleanup(func() { firecrackerPins = orig })
-		firecrackerPins = nil
-		req := r.withFC(r.from(newRelease("v0.6.11")), old)
-		req.Rollback = true
-		st, err := r.u.Run(context.Background(), req)
-		if err != nil || st.Result != ResultNoop || len(st.KeptFiles()) != 0 {
-			t.Fatalf("%+v, %v\n%s", st, err, r.out)
-		}
-	})
-	t.Run("an operator's own pair stays", func(t *testing.T) {
-		own := old
-		own.firecracker, own.jailer = []byte("my firecracker\n"), []byte("my jailer\n")
-		r := clusterRollbackRig(t, old, next, &own)
-		r.assertFC(map[string][]byte{roleFirecracker: own.firecracker, roleJailer: own.jailer, roleKernel: next.kernel})
-		if _, err := r.clusterRollback(old); err != nil {
-			t.Fatalf("%v\n%s", err, r.out)
-		}
-		r.assertFC(map[string][]byte{roleFirecracker: own.firecracker, roleJailer: own.jailer, roleKernel: old.kernel, roleKernelConfig: old.config})
-		// The same when the leader filled the pair (FirecrackerRollbackFill):
-		// the replace rule keeps the operator's own.
-		r2 := clusterRollbackRig(t, old, next, &own)
-		rb := r2.withFC(r2.from(newRelease("v0.6.11")), old)
-		rb.Rollback = true
-		st, err := r2.u.Run(context.Background(), rb)
-		if err != nil {
-			t.Fatalf("%v\n%s", err, r2.out)
-		}
-		r2.assertFC(map[string][]byte{roleFirecracker: own.firecracker, roleJailer: own.jailer, roleKernel: old.kernel})
-		if j := st.file(roleJailer); j == nil || j.Kept == "" {
-			t.Fatalf("jailer = %+v; want it kept as the operator's own", j)
-		}
-	})
-	t.Run("a pair the upgrade left alone stays", func(t *testing.T) {
-		// The release rolled back to has this pair too (a later release
-		// with the same pins): the upgrade did not swap it, so the
-		// rollback has nothing of it to undo.
-		same := next
-		same.kernel, same.config = old.kernel, old.config
-		r := clusterRollbackRig(t, old, next, &same)
-		if _, err := r.clusterRollback(old); err != nil {
-			t.Fatalf("%v\n%s", err, r.out)
-		}
-		r.assertFC(map[string][]byte{roleFirecracker: next.firecracker, roleJailer: next.jailer, roleKernel: old.kernel})
-	})
-	t.Run("a later op that changed other files does not hide it", func(t *testing.T) {
-		// A re-run of release B's install.sh that swapped only Caddy.
-		r := clusterRollbackRig(t, old, next, nil)
-		rerun := newRelease("v0.6.12")
-		rerun.caddy = []byte("caddy for v0.6.12, rebuilt\n")
-		if st, err := r.u.Run(context.Background(), r.from(rerun)); err != nil || st.Result != ResultUpgraded {
-			t.Fatalf("re-run: %+v, %v\n%s", st, err, r.out)
-		}
-		if _, err := r.clusterRollback(old); err != nil {
-			t.Fatalf("%v\n%s", err, r.out)
-		}
-		r.assertFC(old.byRole())
-	})
-	t.Run("a rollback already done is not undone", func(t *testing.T) {
-		r := clusterRollbackRig(t, old, next, nil)
-		if _, err := r.clusterRollback(old); err != nil {
-			t.Fatalf("%v\n%s", err, r.out)
-		}
-		st, err := r.clusterRollback(old)
-		if err != nil || st.Result != ResultNoop {
-			t.Fatalf("again: %+v, %v\n%s", st, err, r.out)
-		}
-		r.assertFC(old.byRole())
-	})
-	t.Run("a rollback that names the pair takes it as named", func(t *testing.T) {
-		// The leader filled it (FirecrackerRollbackFill): nothing is added.
-		r := clusterRollbackRig(t, old, next, nil)
-		rb := r.withFC(r.from(newRelease("v0.6.11")), old)
-		rb.Rollback = true
-		st, err := r.u.Run(context.Background(), rb)
-		if err != nil || st.Result != ResultUpgraded || strings.Contains(r.out.String(), "the rollback names neither") {
-			t.Fatalf("%+v, %v\n%s", st, err, r.out)
-		}
-		r.assertFC(old.byRole())
-	})
-}
-
-// The limit that remains, pinned down so a change to it is seen: when the
-// *.prev pair is no longer the one the upgrade replaced, a rollback that
-// leaves the pair out leaves it on the new files, and no `sandboxd upgrade
-// node` command puts it back after that. Back on release A, whose replace
-// rule has no pin for B's pair, it is the operator's own even under
-// --rollback with every file named. The operator reinstalls it by hand:
-// release A's install.sh, re-run, replaces a pair that is not its pin.
+// A known limit, pinned down so a change to it is seen (plan §7, Release
+// B). A rollout's PrevFiles lack the firecracker/jailer pair when no node
+// of a CPU type reported it (a split node whose jailer sandboxd can't
+// read: InstalledFiles). The cluster rollback then puts back sandboxd,
+// toolboxd and the kernel pair, and leaves the new pair. No `sandboxd
+// upgrade node` command puts it back after that: the old pair is still in
+// the *.prev files, and the operator reinstalls it by hand.
 func TestNoUpgradeCommandPutsBackAPairAClusterRollbackLeft(t *testing.T) {
 	old, next := newFCSet("v1.15.1"), newFCSet("v1.18.0")
 	setup := func(t *testing.T) *rig {
 		t.Helper()
-		r := clusterRollbackRig(t, old, next, nil)
-		writeFile(t, r.paths.Jailer+".prev", []byte("not the jailer it replaced\n"))
-		if st, err := r.clusterRollback(old); err != nil || st.Result != ResultUpgraded {
+		pinned(t, old, next)
+		r := newRig(t, newRelease("v0.6.11")).withFirecracker(&old)
+		if st, err := r.u.Run(context.Background(), r.withFC(r.from(newRelease("v0.6.12")), next)); err != nil || st.Result != ResultUpgraded {
+			t.Fatalf("upgrade: %+v, %v\n%s", st, err, r.out)
+		}
+		rb := r.withFC(r.from(newRelease("v0.6.11")), old, roleKernel, roleKernelConfig)
+		rb.Rollback = true
+		if st, err := r.u.Run(context.Background(), rb); err != nil || st.Result != ResultUpgraded {
 			t.Fatalf("cluster rollback: %+v, %v\n%s", st, err, r.out)
 		}
 		r.assertFC(map[string][]byte{roleFirecracker: next.firecracker, roleJailer: next.jailer, roleKernel: old.kernel, roleKernelConfig: old.config})
-		if !strings.Contains(r.out.String(), "is no longer the file op") {
-			t.Fatalf("no log line:\n%s", r.out)
-		}
+		r.assertPrev(r.paths.Firecracker, old.firecracker)
+		r.assertPrev(r.paths.Jailer, old.jailer)
 		return r
 	}
 	t.Run("a --rollback with no files finds the cluster rollback and does nothing", func(t *testing.T) {
@@ -892,27 +750,25 @@ func TestFirecrackerPinsMatchInstallShAndVersionsEnv(t *testing.T) {
 		}
 		want := FirecrackerPin{
 			Arch: p.Arch, UpstreamArch: p.UpstreamArch,
-			Version:            shVar("FIRECRACKER_VERSION_" + sh),
+			Version:            shVar("FIRECRACKER_VERSION"),
 			TarballSHA256:      shVar("FIRECRACKER_SHA256_" + sh),
 			FirecrackerSHA256:  shVar("FIRECRACKER_BIN_SHA256_" + sh),
 			JailerSHA256:       shVar("JAILER_BIN_SHA256_" + sh),
-			KernelCIVersion:    shVar("FIRECRACKER_KERNEL_CI_VERSION_" + sh),
-			KernelVersion:      shVar("FIRECRACKER_KERNEL_VERSION_" + sh),
+			KernelCIVersion:    shVar("FIRECRACKER_KERNEL_CI_VERSION"),
+			KernelVersion:      shVar("FIRECRACKER_KERNEL_VERSION"),
 			KernelSHA256:       shVar("FIRECRACKER_KERNEL_SHA256_" + sh),
 			KernelConfigSHA256: shVar("FIRECRACKER_KERNEL_CONFIG_SHA256_" + sh),
 		}
 		if p != want {
 			t.Errorf("pin %s =\n%+v\ninstall.sh has\n%+v", p.Arch, p, want)
 		}
-		// A slice, not a map keyed by value: two fields with one value
-		// (amd64's tarball and the Nitro one, say) must each be checked.
-		for _, c := range []struct{ got, name string }{
-			{p.Version, "FIRECRACKER_VERSION_" + env}, {p.TarballSHA256, "FIRECRACKER_SHA256_" + env},
-			{p.KernelCIVersion, "FIRECRACKER_KERNEL_CI_VERSION_" + env}, {p.KernelVersion, "FIRECRACKER_KERNEL_VERSION_" + env},
-			{p.KernelSHA256, "FIRECRACKER_KERNEL_SHA256_" + env}, {p.KernelConfigSHA256, "FIRECRACKER_KERNEL_CONFIG_SHA256_" + env},
+		for got, name := range map[string]string{
+			p.Version: "FIRECRACKER_VERSION", p.TarballSHA256: "FIRECRACKER_SHA256_" + env,
+			p.KernelCIVersion: "FIRECRACKER_KERNEL_CI_VERSION", p.KernelVersion: "FIRECRACKER_KERNEL_VERSION",
+			p.KernelSHA256: "FIRECRACKER_KERNEL_SHA256_" + env, p.KernelConfigSHA256: "FIRECRACKER_KERNEL_CONFIG_SHA256_" + env,
 		} {
-			if v := envVar(c.name); v != c.got {
-				t.Errorf("pin %s: %s is %q in versions.env, %q here", p.Arch, c.name, v, c.got)
+			if v := envVar(name); v != got {
+				t.Errorf("pin %s: %s is %q in versions.env, %q here", p.Arch, name, v, got)
 			}
 		}
 		for _, role := range fcRoles {
@@ -931,74 +787,11 @@ func TestFirecrackerPinsMatchInstallShAndVersionsEnv(t *testing.T) {
 	}
 }
 
-// previousFirecrackerPins and install.sh's lists of the kernels an earlier
-// release installed (FIRECRACKER_PREVIOUS_KERNEL_*) hold the same files,
-// so install.sh and the upgrader replace the same kernels and keep the
-// same ones. install.sh's download_pins keeps each previous release's
-// tarball and binaries, so the mirror (scripts/mirror-sync.sh --deps)
-// still serves them for a rollback.
-func TestPreviousFirecrackerPinsMatchInstallSh(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	installSh := string(raw)
-	shList := func(name string) []string {
-		t.Helper()
-		m := regexp.MustCompile(`(?m)^` + name + `="([^"]*)"$`).FindStringSubmatch(installSh)
-		if m == nil {
-			t.Fatalf("install.sh sets no %s", name)
-		}
-		out := strings.Fields(m[1])
-		slices.Sort(out)
-		return out
-	}
-	if len(previousFirecrackerPins) == 0 {
-		t.Fatal("no previous pins: v1.15.1 on amd64 is one")
-	}
-	for _, arch := range []struct{ goarch, sh string }{{"amd64", "X86_64"}, {"arm64", "AARCH64"}} {
-		kernels, configs := []string{}, []string{}
-		for _, p := range previousFirecrackerPins {
-			if p.Arch != arch.goarch {
-				continue
-			}
-			if strings.ToUpper(p.UpstreamArch) != arch.sh {
-				t.Errorf("previous pin %s %s names CPU type %q", p.Arch, p.Version, p.UpstreamArch)
-			}
-			kernels = append(kernels, p.KernelSHA256)
-			configs = append(configs, p.KernelConfigSHA256)
-			for _, c := range firecrackerPins {
-				if c.Arch == p.Arch && (c.Version == p.Version || c.KernelSHA256 == p.KernelSHA256) {
-					t.Errorf("previous pin %s %s is this release's own", p.Arch, p.Version)
-				}
-			}
-			rel := p.Version + "-" + p.UpstreamArch
-			for _, row := range []string{
-				"firecracker " + p.Version + " firecracker-" + rel + ".tgz " + p.TarballSHA256 + " ",
-				"firecracker " + p.Version + " firecracker-" + rel + " " + p.FirecrackerSHA256 + " ",
-				"firecracker " + p.Version + " jailer-" + rel + " " + p.JailerSHA256 + " ",
-			} {
-				if !strings.Contains(installSh, row) {
-					t.Errorf("install.sh's download_pins has no row %q", row)
-				}
-			}
-		}
-		slices.Sort(kernels)
-		slices.Sort(configs)
-		if got := shList("FIRECRACKER_PREVIOUS_KERNEL_SHA256_" + arch.sh); !slices.Equal(got, kernels) {
-			t.Errorf("install.sh's previous %s kernels %v, previousFirecrackerPins %v", arch.sh, got, kernels)
-		}
-		if got := shList("FIRECRACKER_PREVIOUS_KERNEL_CONFIG_SHA256_" + arch.sh); !slices.Equal(got, configs) {
-			t.Errorf("install.sh's previous %s kernel configs %v, previousFirecrackerPins %v", arch.sh, got, configs)
-		}
-	}
-}
-
-// Every node installed before Release B runs Firecracker v1.15.1 and
-// kernel 5.10.245 (install.sh). Those files must stay AerolVM's after a
-// pin bump: the bump moves them to previousFirecrackerPins, or the first
-// upgrade keeps every node's files as its own. These hashes are written
-// out here, not read from the pin list, so a bump cannot drop them unseen.
+// Every node installed so far runs Firecracker v1.15.1 and kernel
+// 5.10.245 (install.sh). Those files must stay AerolVM's after a pin bump:
+// the bump moves them to previousFirecrackerPins, or the first upgrade
+// keeps every node's files as its own. These hashes are written out here,
+// not read from the pin list, so a bump cannot drop them unseen.
 func TestFirecrackerV1151StaysAKnownPin(t *testing.T) {
 	for _, f := range []struct{ arch, role, sum string }{
 		{"amd64", roleFirecracker, "7e8b57e88c459396d4680d83dcdd8c7f72305447cb55b11f4ac98ad70a3f7825"},
@@ -1546,80 +1339,6 @@ func TestFirecrackerPrevFiles(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// Plan §7, B1, gap 1: a rollback's leader fills a pair the record lacks
-// from the one earlier pin the nodes ran, and only when the target is
-// this build's own pins (a leader still on the older release fills
-// nothing). It never guesses between two earlier pins, and never fills a
-// pair the record holds.
-func TestFirecrackerRollbackFill(t *testing.T) {
-	cur, prev, older := newFCSet("v1.18.0"), newFCSet("v1.15.1"), newFCSet("v1.14")
-	ownPins(t, cur)
-	pinned(t, prev)
-	assets := FirecrackerAssets("amd64")
-	files := func(s fcSet, roles ...string) map[string]string {
-		out := map[string]string{"sandboxd_linux_amd64": strings.Repeat("s", 64)}
-		for _, role := range roles {
-			out[assets[role]] = sum(s.byRole()[role])
-		}
-		return out
-	}
-	all := []string{roleFirecracker, roleJailer, roleKernel, roleKernelConfig}
-	kernelPair := []string{roleKernel, roleKernelConfig}
-	fcPair := []string{roleFirecracker, roleJailer}
-	for _, tc := range []struct {
-		name         string
-		target, prev map[string]string
-		arch         string
-		older        bool // a second earlier pin that fits as well
-		want         []string
-	}{
-		{"no node reported the jailer: the pair comes from the earlier pin", files(cur, all...), files(prev, kernelPair...), "amd64", false, fcPair},
-		{"no node reported either pair", files(cur, all...), files(prev), "amd64", false, all},
-		{"the record holds both pairs", files(cur, all...), files(prev, all...), "amd64", false, nil},
-		{"a target that is not this build's (a leader still on the older release)", files(prev, all...), files(prev, kernelPair...), "amd64", false, nil},
-		{"the record's kernel pair is no earlier pin", files(cur, all...), files(older, kernelPair...), "amd64", false, nil},
-		{"two earlier pins fit: no guess", files(cur, all...), files(prev), "amd64", true, nil},
-		{"two earlier pins, the record's kernel pair picks one", files(cur, all...), files(prev, kernelPair...), "amd64", true, fcPair},
-		{"a CPU type with no earlier pin", files(cur, all...), files(prev), "arm64", false, nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.older {
-				pinned(t, older, prev)
-			}
-			got := FirecrackerRollbackFill(tc.arch, tc.target, tc.prev)
-			if len(got) != len(tc.want) {
-				t.Fatalf("got %v, want roles %v", got, tc.want)
-			}
-			for _, role := range tc.want {
-				if want := sum(prev.byRole()[role]); got[assets[role]] != want {
-					t.Fatalf("%s = %q, want the earlier pin's %q (got %v)", assets[role], got[assets[role]], want, got)
-				}
-			}
-		})
-	}
-}
-
-// With this release's own pins, a rollback whose record lacks every
-// Firecracker file fills release A's amd64 set, and nothing for arm64,
-// whose pins did not move (D8).
-func TestFirecrackerRollbackFillWithThisReleasesPins(t *testing.T) {
-	if len(previousFirecrackerPins) != 1 {
-		t.Fatalf("%d earlier pins; this test expects release A's amd64 one", len(previousFirecrackerPins))
-	}
-	for _, pin := range FirecrackerPins() {
-		got := FirecrackerRollbackFill(pin.Arch, pin.Files(), nil)
-		if pin.Arch != "amd64" {
-			if got != nil {
-				t.Fatalf("%s: filled %v with no earlier pin", pin.Arch, got)
-			}
-			continue
-		}
-		if want := previousFirecrackerPins[0].Files(); !reflect.DeepEqual(got, want) {
-			t.Fatalf("amd64 fill = %v, want release A's %v", got, want)
-		}
 	}
 }
 

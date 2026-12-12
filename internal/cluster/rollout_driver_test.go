@@ -36,8 +36,6 @@ type fakeRolloutHost struct {
 	clock   time.Time
 	// oldServer stands for a Raft server too old for the operator flag.
 	oldServer bool
-	// log holds every entry applied, in order, for a replay.
-	log [][]byte
 }
 
 func newFakeRolloutHost(fsm *placementFSM, self string) *fakeRolloutHost {
@@ -97,9 +95,6 @@ func (h *fakeRolloutHost) apply(cmd command) (rolloutApplyResult, error) {
 	if err != nil {
 		return rolloutApplyResult{}, err
 	}
-	h.mu.Lock()
-	h.log = append(h.log, data)
-	h.mu.Unlock()
 	out := h.fsm.Apply(&raft.Log{Index: idx, Data: data})
 	if e, ok := out.(error); ok {
 		return rolloutApplyResult{}, e
