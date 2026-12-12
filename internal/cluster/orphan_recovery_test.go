@@ -517,18 +517,46 @@ func TestOrphanRetryLosesRacesAndStopsOnErrors(t *testing.T) {
 		t.Fatalf("owner %q, want the racing move's", after.OwnerNodeID)
 	}
 
-	// A move that fails outright (here: its context is gone) ends the pass.
-	q := placeFailoverPlacement(t, c, "sb-fail", "gone-too")
+	// Two rows, so a pass that went on past a failed move would try the
+	// second one.
+	failed := []string{"sb-fail-a", "sb-fail-b"}
+	for _, id := range failed {
+		placeFailoverPlacement(t, c, id, "gone-too")
+	}
 	if err := c.applyCommand(context.Background(), command{Op: opOrphanOwner, NodeID: "gone-too"}); err != nil {
 		t.Fatal(err)
 	}
+	tries := 0
+	c.orphanRetryBeforeApply = func(string) { tries++ }
+
+	// A pass whose context has ended (the loop is stopping) tries no row.
 	ctx, cancel := context.WithCancel(context.Background())
-	c.orphanRetryBeforeApply = func(string) { cancel() }
-	if moved := c.retryOrphanedRecoveries(ctx); moved != 0 {
-		t.Fatalf("moved %d with the context gone", moved)
+	cancel()
+	if moved := c.retryOrphanedRecoveries(ctx); moved != 0 || tries != 0 {
+		t.Fatalf("a pass with its context gone moved %d after %d tries", moved, tries)
 	}
-	if after, _ := c.fsm.get(q.SandboxID); !after.IsOrphaned() {
-		t.Fatalf("a failed move changed the row: owner %q", after.OwnerNodeID)
+
+	// A move that fails outright ends the pass. Here this server stops
+	// leading just before the move, so the write never reaches Raft
+	// (ErrNotLeader) and both rows stay orphaned for the next pass.
+	//
+	// Cancelling the context in this hook is not a failure the test can
+	// rely on: the leader proposes the move anyway, and awaitApply only
+	// stops waiting for it. The move may still land, and the pass may even
+	// count it, depending on timing (the flake this replaced).
+	c.orphanRetryBeforeApply = func(string) {
+		tries++
+		if err := c.raft.raft.Shutdown().Error(); err != nil {
+			t.Errorf("shutdown raft: %v", err)
+		}
+	}
+	if moved := c.retryOrphanedRecoveries(context.Background()); moved != 0 || tries != 1 {
+		t.Fatalf("a failed move: moved %d after %d tries, want 0 after 1", moved, tries)
+	}
+	for _, id := range failed {
+		if after, _ := c.fsm.get(id); !after.IsOrphaned() {
+			t.Fatalf("a failed move changed %s: owner %q", id, after.OwnerNodeID)
+		}
 	}
 }
 
