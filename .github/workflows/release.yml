@@ -89,7 +89,9 @@ jobs:
 
       - name: Run Go tests
         run: |
-          go test -count=1 -coverprofile=coverage.out ./...
+          # integration-tests/safety alone takes about 12 minutes (test.yml gives
+          # it 25), past go test's default 10: without -timeout the release fails.
+          go test -count=1 -timeout 30m -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out | tail -n 1
 
       - name: Run TypeScript SDK build and tests
