@@ -253,6 +253,9 @@ func TestInstallRerunWithNoFlagsRebuildsTheSameNode(t *testing.T) {
 			"--caddy-storage-s3-encryption-key", "enc-key",
 			"--pat-scope", "host", "--l4-proxy-protocol", "--lb-health-port", "21280",
 			"--key-custody", "wrapped", "--secret-provider-env", providerEnv,
+			// Split is a new node's default with the containerd engine (T4);
+			// this rig renders single's files.
+			"--privilege-mode", "single",
 		}},
 		{"domain mode, S3 on a custom endpoint", []string{
 			"--domain", "sb.example.com", "--dns-provider", "cloudflare", "--dns-api-token", "cf-token",
