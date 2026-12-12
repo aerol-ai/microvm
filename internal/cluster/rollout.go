@@ -101,6 +101,7 @@ func (c *Cluster) ApplyRollout(ctx context.Context, caller string, req upgradewi
 	}
 	cur, active := c.fsm.rolloutView()
 	v := decideRollout(cur, rolloutEvent{Kind: evApply, Target: spec.TargetVersion})
+	forward := false
 	switch v.Outcome {
 	case outcomeRefused:
 		return nil, false, verdictErr(v)
@@ -115,6 +116,18 @@ func (c *Cluster) ApplyRollout(ctx context.Context, caller string, req upgradewi
 			return nil, false, rolloutErr(http.StatusConflict, upgradewire.ErrCodeRolloutConflict,
 				fmt.Sprintf("the %s rollout to %s used other file hashes", cur.State, cur.TargetVersion), "roll it back first, then apply the new files")
 		}
+		// An apply goes to its target. Forward tells the FSM so, and the
+		// FSM turns the rollout forward only if it is a rollback when the
+		// entry applies (a failed or stopped one), so a rollback that lands
+		// after this read goes forward too. Without the field such an entry
+		// restages the rollback, which stages nothing: a cluster below the
+		// version is told what still works instead.
+		err := c.raftServersSupport(rolloutForwardFSMOpsVersion, "rollouts that go forward after a rollback")
+		if err != nil && cur.Direction == upgradewire.DirectionRollback {
+			return nil, false, rolloutErr(http.StatusConflict, "cluster_version", err.Error(),
+				"finish the rollback (aerolvm upgrade rollback); then apply this version again, which starts a new rollout")
+		}
+		forward = err == nil
 	}
 	if req.Source == upgradewire.SourceUpload {
 		if missing := c.missingUploads(spec.Files); len(missing) > 0 {
@@ -132,7 +145,7 @@ func (c *Cluster) ApplyRollout(ctx context.Context, caller string, req upgradewi
 		}
 		spec = rec
 	}
-	res, err := c.proposeRolloutCommand(ctx, RolloutCommand{Event: evApply, New: spec, Target: spec.TargetVersion})
+	res, err := c.proposeRolloutCommand(ctx, RolloutCommand{Event: evApply, New: spec, Target: spec.TargetVersion, Forward: forward})
 	if err != nil {
 		return nil, false, err
 	}

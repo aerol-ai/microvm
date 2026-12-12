@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -1223,5 +1224,114 @@ func TestRolloutDriverDeletedSkippedNodeLetsFinalizeRun(t *testing.T) {
 	r = g.run(upgradewire.StateFinalized)
 	if r.Nodes["w2"] != nil {
 		t.Fatalf("finalized with a deleted node: %s", describeNodes(r))
+	}
+}
+
+// fencedNodes is fakeNodes behind each node's own fence (checkUpgradeFence),
+// read from the committed record as a server serves it (trimFence): a step
+// the record does not hold is refused as a real node refuses it.
+type fencedNodes struct{ *fakeNodes }
+
+func (f fencedNodes) Step(ctx context.Context, m Member, req UpgradeStepRequest) (UpgradeStepResponse, error) {
+	h := f.host
+	fence := UpgradeFence{Leader: h.self, Term: h.term(), Rollout: trimFence(h.rollout(), m.NodeID)}
+	if err := checkUpgradeFence(h.self, m.NodeID, req, fence); err != nil {
+		return UpgradeStepResponse{NodeID: m.NodeID, Step: req.Step}, err
+	}
+	return f.fakeNodes.Step(ctx, m, req)
+}
+
+// Issue #1795: a rollback that fails on a node tells the operator to run
+// the same apply again (aerolvm upgrade apply --wait). That apply restages
+// the rollout, and it must go forward to the target from there. Before,
+// the restage kept the rollback direction while staging sent upgrade steps,
+// so every node's fence refused them (not_in_record) and the rollout failed
+// again at once.
+func TestRolloutDriverApplyAfterFailedRollbackGoesForward(t *testing.T) {
+	ctx := context.Background()
+	g := newRolloutRig(t, 1, 0, 3)
+	fenced := fencedNodes{g.nodes}
+	g.driver.nodes = fenced
+	start := g.start(func(r *RolloutRecord) { r.AllowDowntime = true; r.Hold = true; r.Batch = "100%" })
+	g.run(upgradewire.StateDone)
+
+	// The rollback restarts the workers together (one batch): w3 goes back
+	// to v1, w1 is still restarting when w2's upgrader fails, and that fails
+	// the rollback before it reaches the server.
+	g.nodes.mu.Lock()
+	g.nodes.nodes["w1"].neverHealth = true
+	g.nodes.nodes["w2"].opFails = true
+	g.nodes.mu.Unlock()
+	if res, _ := g.host.event(ctx, RolloutCommand{Event: evRollback, RolloutID: "r1"}); res.Rollout == nil || res.Rollout.State != upgradewire.StateRollingBack {
+		t.Fatalf("rollback = %+v", res.Verdict)
+	}
+	r := g.run(upgradewire.StateFailed)
+	if r.Direction != upgradewire.DirectionRollback || r.Nodes["w2"].State != upgradewire.NodeFailed ||
+		r.Nodes["w1"].State != upgradewire.NodeUpgrading || r.Nodes["w3"].State != upgradewire.NodeDone || r.Nodes["s1"].State != upgradewire.NodePending {
+		t.Fatalf("failed rollback = %s %s", r.Direction, describeNodes(r))
+	}
+
+	// The operator fixes w2 and runs the same apply again: the entry
+	// ApplyRollout writes, with the header validateApply builds.
+	g.nodes.mu.Lock()
+	g.nodes.nodes["w2"].opFails = false
+	g.nodes.mu.Unlock()
+	again := RolloutCommand{Event: evApply, Target: "v2", Forward: true, New: &RolloutRecord{
+		TargetVersion: "v2", Source: start.Source, Batch: start.Batch, NodeTimeoutNanos: start.NodeTimeoutNanos,
+		Hold: true, AllowDowntime: true, AllowUnversioned: true, Files: start.Files}}
+	res, err := g.host.event(ctx, again)
+	if err != nil || res.Verdict.Outcome != outcomeRestage {
+		t.Fatalf("apply again = %+v %v", res.Verdict, err)
+	}
+
+	// Staging follows w1's rollback to its end, keeping its deadline, and
+	// fails nothing meanwhile.
+	for i := 0; i < 5; i++ {
+		g.driver.tick(ctx)
+	}
+	r = g.host.rollout()
+	if _, ok := g.fsm.upgradingDeadline("w1"); !ok || r.State != upgradewire.StateStaging || len(r.nodesIn(upgradewire.NodeFailed)) > 0 {
+		t.Fatalf("apply again: %s %s (error %q)", r.State, describeNodes(r), r.Error)
+	}
+	if r.Direction != upgradewire.DirectionUpgrade || r.Nodes["s1"].State != upgradewire.NodeDone || r.Nodes["w2"].State != upgradewire.NodeDone ||
+		r.Nodes["w3"].State != upgradewire.NodeStaged {
+		t.Fatalf("apply again did not turn forward: %s %s", r.Direction, describeNodes(r))
+	}
+	// w1's rollback ends, back on v1.
+	g.nodes.mu.Lock()
+	g.nodes.nodes["w1"].neverHealth, g.nodes.nodes["w1"].version = false, "v1"
+	g.nodes.mu.Unlock()
+	g.host.setVersion("w1", "v1")
+
+	// A new leader with no memory of the calls finishes the rollout.
+	d2 := newRolloutDriver(g.host, fenced, nil)
+	d2.inline, d2.applyResendAfter = true, time.Hour
+	g.driver = d2
+	r = g.run(upgradewire.StateDone)
+	for _, n := range r.sortedNodes() {
+		if n.State != upgradewire.NodeDone || g.host.memberM[n.NodeID].Version != "v2" {
+			t.Fatalf("after apply again: %s; %s runs %s", describeNodes(r), n.NodeID, g.host.memberM[n.NodeID].Version)
+		}
+	}
+	// Each restart once per pass: w1 and w3 up, back and up again; w2 up
+	// and its failed rollback (it still ran v2, so staging found it done);
+	// s1 up only (the rollback never reached it).
+	for id, want := range map[string]int{"w1": 3, "w2": 2, "w3": 3, "s1": 1} {
+		if got := g.nodes.nodes[id].applies; got != want {
+			t.Fatalf("%s restarted %d times, want %d (order %v)", id, got, want, g.nodes.applyOrder())
+		}
+	}
+	if order := g.nodes.applyOrder(); strings.Join(order[len(order)-2:], ",") != "upgrade:w1,upgrade:w3" {
+		t.Fatalf("restarts = %v, want w1 and w3 upgraded again last", order)
+	}
+	// Every replica that applies the same log reaches the same record.
+	replay := newPlacementFSM()
+	for i, data := range g.host.log {
+		if e, ok := replay.Apply(&raft.Log{Index: uint64(i + 1), Data: data}).(error); ok {
+			t.Fatalf("replay entry %d: %v", i+1, e)
+		}
+	}
+	if got, _ := replay.rolloutView(); !reflect.DeepEqual(got, g.host.rollout()) {
+		t.Fatalf("replay = %+v\nwant %+v", got, g.host.rollout())
 	}
 }

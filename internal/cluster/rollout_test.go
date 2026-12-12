@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/version"
 	"github.com/aerol-ai/microvm/pkg/release"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
+	"github.com/hashicorp/raft"
 )
 
 // Tests for the rollout commands (rollout.go): input checks, the batch
@@ -422,4 +424,91 @@ func TestCheckSkewReadsTheTargetReleaseJSON(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+}
+
+// Issue #1795, the leader's half: the same apply after a rollback failed
+// writes Forward only once the active cluster version carries it. Before
+// that it answers what still works and writes nothing, since an entry
+// without Forward would restage a rollback that stages nothing; a stopped
+// upgrade still restages there, as it did.
+func TestApplyRolloutAfterFailedRollback(t *testing.T) {
+	c, cleanup := rolloutTestCluster(t)
+	defer cleanup()
+	ctx := context.Background()
+	out, _, err := c.ApplyRollout(ctx, "pat:op", goodApply())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.writeActiveVersion(ctx, ActiveVersionCommand{FV: rolloutForwardFSMOpsVersion - 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.RolloutCommand(ctx, "pat:op", RolloutStop); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := c.ApplyRollout(ctx, "pat:op", goodApply()); err != nil || got.State != upgradewire.StateStaging || got.Direction != upgradewire.DirectionUpgrade {
+		t.Fatalf("apply after a stop, below the cluster version = %+v %v", got, err)
+	}
+	// A server on the previous build would drop Forward, so no entry
+	// carries it below the version.
+	if lastApplyEntry(t, c).Forward {
+		t.Fatal("an apply below the cluster version carries Forward")
+	}
+	for _, cmd := range []string{RolloutStop, RolloutRollback} {
+		if _, err := c.RolloutCommand(ctx, "pat:op", cmd); err != nil {
+			t.Fatalf("%s: %v", cmd, err)
+		}
+	}
+	if _, err := c.proposeRolloutNode(ctx, RolloutNodeUpdate{RolloutID: out.ID, NodeID: "ro-1", State: upgradewire.NodeFailed, Error: "boom"}); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := c.proposeRolloutCommand(ctx, RolloutCommand{Event: evNodeFailed, RolloutID: out.ID}); err != nil ||
+		res.Rollout.State != upgradewire.StateFailed || res.Rollout.Direction != upgradewire.DirectionRollback {
+		t.Fatalf("failed rollback = %+v %v", res, err)
+	}
+	failed, _ := c.fsm.rolloutView()
+
+	_, _, err = c.ApplyRollout(ctx, "pat:op", goodApply())
+	var re *RolloutError
+	if !errors.As(err, &re) || re.Status != http.StatusConflict || re.Body.Error != "cluster_version" || !strings.Contains(re.Body.Hint, "aerolvm upgrade rollback") {
+		t.Fatalf("apply below the cluster version = %v", err)
+	}
+	if r, _ := c.fsm.rolloutView(); !reflect.DeepEqual(r, failed) {
+		t.Fatalf("a refused apply wrote: %+v", r)
+	}
+
+	if _, err := c.writeActiveVersion(ctx, ActiveVersionCommand{FV: rolloutForwardFSMOpsVersion, ExpectFV: rolloutForwardFSMOpsVersion - 1}); err != nil {
+		t.Fatal(err)
+	}
+	got, created, err := c.ApplyRollout(ctx, "pat:op", goodApply())
+	if err != nil || created || got.ID != out.ID || got.State != upgradewire.StateStaging || got.Direction != upgradewire.DirectionUpgrade ||
+		len(got.Nodes) != 1 || got.Nodes[0].State != upgradewire.NodePending {
+		t.Fatalf("apply after the rollback failed = %+v %v %v", got, created, err)
+	}
+	if !lastApplyEntry(t, c).Forward {
+		t.Fatal("the apply that went forward carries no Forward")
+	}
+	// A retry (the answer was lost) is the same rollout.
+	if again, _, err := c.ApplyRollout(ctx, "pat:op", goodApply()); err != nil || again.ID != out.ID || again.State != upgradewire.StateStaging || again.Direction != upgradewire.DirectionUpgrade {
+		t.Fatalf("repeat = %+v %v", again, err)
+	}
+}
+
+// lastApplyEntry is the newest rollout apply entry in c's Raft log: what
+// the leader wrote, as every replica reads it.
+func lastApplyEntry(t *testing.T, c *Cluster) RolloutCommand {
+	t.Helper()
+	for i := c.raft.raft.LastIndex(); i > 0; i-- {
+		var l raft.Log
+		if err := c.raft.logStore.GetLog(i, &l); err != nil {
+			t.Fatalf("read log %d: %v", i, err)
+		}
+		if l.Type != raft.LogCommand {
+			continue
+		}
+		if cmd, err := decodeCommand(l.Data); err == nil && cmd.Op == opRolloutCommand && cmd.RolloutCmd != nil && cmd.RolloutCmd.Event == evApply {
+			return *cmd.RolloutCmd
+		}
+	}
+	t.Fatal("no apply entry in the log")
+	return RolloutCommand{}
 }

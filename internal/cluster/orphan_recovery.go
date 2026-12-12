@@ -171,8 +171,9 @@ func (c *Cluster) retryOrphanedRecoveries(ctx context.Context) int {
 }
 
 // retryOrphan moves one orphan to a node with room, if there is one now.
-// stop is true after a move failed for a reason other than losing a race:
-// the pass ends, and the row stays orphaned for the next one.
+// stop is true after a move failed for a reason other than losing a race,
+// or the loop stopped while it was in flight: the pass ends, and the next
+// one starts at this row.
 func (c *Cluster) retryOrphan(ctx context.Context, id string, now time.Time) (moved, stop bool) {
 	p, ok := c.fsm.get(id)
 	if !ok || !p.IsOrphaned() || !placementRebuildsElsewhere(p) {
@@ -218,6 +219,18 @@ func (c *Cluster) retryOrphan(ctx context.Context, id string, now time.Time) (mo
 		// Reclaimed, replaced by a new lifetime, or being deleted since
 		// the read: nothing to recover.
 		return false, false
+	case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+		// The loop is stopping (Close) and stopped waiting for raft, which
+		// may still commit the move: its outcome is unknown, not failed.
+		// The pass ends as for a failure. A later pass, here or on the
+		// next leader, finds the row moved or still orphaned; the move is
+		// fenced on owner "" and this lifetime, so it never lands twice.
+		// Nothing here sees a later commit, so it is not counted as
+		// recovered (raft's answer still counts the reassign itself,
+		// applyAnswerOf).
+		c.logger.Info("cluster: the orphan retry loop stopped while moving an orphaned failover sandbox; the move may still commit and is not counted as recovered",
+			"sandbox_id", id, "new_owner", target.NodeID, "err", err)
+		return false, true
 	default:
 		c.logger.Warn("cluster: moving an orphaned failover sandbox failed; will retry on the next pass",
 			"sandbox_id", id, "new_owner", target.NodeID, "err", err)

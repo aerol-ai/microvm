@@ -26,6 +26,15 @@ func newTestClusterWithRole(t *testing.T, nodeID, role string, bootstrap bool, g
 // setting after New races with them.
 func newTestClusterWithRoleCfg(t *testing.T, nodeID, role string, bootstrap bool, gossipPeers []string, edit func(*config.Config)) (*Cluster, func()) {
 	t.Helper()
+	return newTestClusterLogged(t, nodeID, role, bootstrap, gossipPeers, edit, io.Discard)
+}
+
+// newTestClusterLogged is newTestClusterWithRoleCfg with the cluster's log
+// written to logs, which must be safe for concurrent writes. The logger is
+// set before the cluster's loops start, so a test that reads what they log
+// does not race on c.logger.
+func newTestClusterLogged(t *testing.T, nodeID, role string, bootstrap bool, gossipPeers []string, edit func(*config.Config), logs io.Writer) (*Cluster, func()) {
+	t.Helper()
 	testClusterMu.Lock()
 	dir := t.TempDir()
 	apiURL := fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t))
@@ -51,7 +60,7 @@ func newTestClusterWithRoleCfg(t *testing.T, nodeID, role string, bootstrap bool
 		edit(&cfg)
 	}
 
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	logger := slog.New(slog.NewTextHandler(logs, nil))
 	c, err := New(cfg, logger, nil)
 	testClusterMu.Unlock()
 	if err != nil {

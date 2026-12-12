@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 27
+	fsmOpsVersion              = 28
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -91,7 +91,9 @@ const (
 // fsm_confidential.go); 26 is the next cloud identity signing key, in the
 // JWKS before it signs (identityPendingKeyFSMOpsVersion in fsm_identity.go);
 // 27 is opRecordMoveAudit, a snapshot move's audit summary on its placement
-// (moveAuditFSMOpsVersion in fsm_move_audit.go).
+// (moveAuditFSMOpsVersion in fsm_move_audit.go); 28 is an apply that turns a
+// failed or stopped rollback forward again (rolloutForwardFSMOpsVersion in
+// fsm_rollout.go).
 // Versions
 // 6 to 8 are the gates in the block above.
 

@@ -156,7 +156,22 @@ type RolloutCommand struct {
 	Error  string `json:"error,omitempty"`
 	// Active is finalize's new active version.
 	Active *ActiveVersion `json:"active,omitempty"`
+	// Forward, on an apply that restages a failed or stopped rollback,
+	// turns the rollout back toward its target (issue #1795). Without it
+	// that restage stays a rollback, as every entry from before the field
+	// does, so a replay applies old entries as they first applied. The
+	// leader writes it only once the active cluster version is
+	// rolloutForwardFSMOpsVersion (ApplyRollout), so no Raft server that
+	// would drop it ever applies the entry: a server below the active
+	// version is taken out of Raft (removeObsoleteServers), and a rollback
+	// goes back to a build every server ran when that version was set.
+	Forward bool `json:"forward,omitempty"`
 }
+
+// rolloutForwardFSMOpsVersion: opRolloutCommand's Forward. An older server
+// drops the field and restages the rollback instead, so the replicas would
+// disagree on the rollout's direction.
+const rolloutForwardFSMOpsVersion = 28
 
 // RolloutNodeUpdate is opRolloutNode.
 type RolloutNodeUpdate struct {
@@ -322,12 +337,21 @@ func (f *placementFSM) applyRolloutCommandLocked(cmd command) (any, error) {
 		f.rollout = next
 	case outcomeRestage:
 		next := cloneRollout(cur)
+		// Staging and the nodes' fence take only upgrade steps, so a
+		// rollback restaged as a rollback fails every node it stages.
+		// Forward turns it toward the target; its done nodes are back on
+		// the previous version, so they stage again too, and staging marks
+		// a node already on the target done.
+		forward := in.Forward && next.Direction == upgradewire.DirectionRollback
+		if forward {
+			next.Direction = upgradewire.DirectionUpgrade
+		}
 		next.State = upgradewire.StateStaging
 		next.Error = ""
 		next.Attempt++
 		next.UpdatedUnixNano, next.StateUnixNano = stamp, stamp
 		for _, n := range next.Nodes {
-			if n.State == upgradewire.NodeDone || n.State == upgradewire.NodeUpgrading {
+			if n.State == upgradewire.NodeUpgrading || (n.State == upgradewire.NodeDone && !forward) {
 				continue
 			}
 			resetNode(n, stamp)
