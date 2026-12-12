@@ -95,9 +95,10 @@ func TestHostApplyRunsTheScriptWithBash(t *testing.T) {
 // A saved value goes on the command line only in the shape its flag takes,
 // read from the flag's case arm the way install.sh's parser reads it. A
 // switch's false and "auto" are left out on purpose: leaving the switch out
-// means the same. Any other value the flag cannot carry fails, because with
-// --node-json <other path> install.sh never reads that file, and a value
-// left out would be lost without a word.
+// means the same. A switch takes "true" and "false" as text too, because
+// install.sh's reader does. Any other value the flag cannot carry fails,
+// because with --node-json <other path> install.sh never reads that file,
+// and a value left out would be lost without a word.
 func TestNodeSettingsArgsFollowTheFlagShape(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -113,8 +114,13 @@ func TestNodeSettingsArgsFollowTheFlagShape(t *testing.T) {
 		{name: "number", node: `{"idle_timeout_min": 0}`, want: []string{"--idle-timeout-min", "0"}},
 		{name: "empty value", node: `{"domain": "", "with_gvisor": ""}`},
 		{name: "null", node: `{"domain": null, "with_gvisor": null}`},
+		// install.sh's reader drops the quotes before it checks a switch, so
+		// a hand-edited "true" or "false" works there; an upgrade must not
+		// start failing on it.
+		{name: "switch on as text", node: `{"with_gvisor": "true"}`, want: []string{"--with-gvisor"}},
+		{name: "switch off as text", node: `{"with_gvisor": "false"}`},
 		{name: "text for a switch", node: `{"with_gvisor": "yes"}`, wantErr: `with_gvisor is a switch: it takes true or false, not "yes"`},
-		{name: "switch saved as text", node: `{"with_gvisor": "true"}`, wantErr: `with_gvisor is a switch: it takes true or false, not "true"`},
+		{name: "switch text is exact", node: `{"with_gvisor": "True"}`, wantErr: `with_gvisor is a switch: it takes true or false, not "True"`},
 		{name: "number for a switch", node: `{"with_gvisor": 1}`, wantErr: "with_gvisor is a switch: it takes true or false, not 1"},
 		{name: "true for a value flag", node: `{"domain": true}`, wantErr: "domain takes a value, not true"},
 		{name: "false for a value flag", node: `{"domain": false}`, wantErr: "domain takes a value, not false"},

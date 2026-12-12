@@ -93,7 +93,11 @@ func HostApply(ctx context.Context, o HostApplyOptions) error {
 // as ingress_proxy_routing) is saved as the text "auto", and
 // "--ingress-proxy-routing auto" made install.sh stop at "Unknown argument:
 // auto" on every --domain node. An empty string or null is no value, like a
-// missing key; install.sh reads an empty value as the default too.
+// missing key; install.sh reads an empty value as the default too. A switch
+// takes "true" and "false" as text the same as true and false: install.sh's
+// reader (read_node_settings) drops the quotes before load_saved_node_settings
+// checks the value, so a hand-edited "true" works there, and an upgrade
+// must not start failing on it.
 //
 // Any other value the flag cannot carry ("yes" or 1 for a switch, true for
 // a value flag) fails, as it did before switches were told apart. Leaving
@@ -153,7 +157,9 @@ func nodeSettingsArgs(path string, script []byte) ([]string, error) {
 			case v == "":
 			case takesValue:
 				args = append(args, flag, v)
-			case v != "auto":
+			case v == "true":
+				args = append(args, flag)
+			case v != "false" && v != "auto":
 				return nil, fmt.Errorf("%s: %s is a switch: it takes true or false, not %q", path, k, v)
 			}
 		case json.Number:
