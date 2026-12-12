@@ -798,10 +798,19 @@ func rolloutEnd(ro upgradewire.Rollout, rollback bool) (ended bool, ok bool, msg
 		return true, true, fmt.Sprintf("rollout %s paused after its canary workers", ro.ID),
 			"check them, then: aerolvm upgrade resume (or aerolvm upgrade rollback)"
 	case upgradewire.StateFailed:
-		return true, false, fmt.Sprintf("rollout %s failed: %s", ro.ID, dash(ro.Error)),
-			"fix the node, then run the same apply again, or: aerolvm upgrade rollback"
+		hint := "fix the node, then run the same apply again, or: aerolvm upgrade rollback"
+		if ro.Direction == upgradewire.DirectionRollback {
+			// The same apply goes forward to the target again (refused with
+			// cluster_version on a cluster too old for it, with its own hint).
+			hint = fmt.Sprintf("fix the node, then finish going back: aerolvm upgrade rollback; or go forward to %s: run the same apply again", ro.TargetVersion)
+		}
+		return true, false, fmt.Sprintf("rollout %s failed: %s", ro.ID, dash(ro.Error)), hint
 	case upgradewire.StateStopped:
-		return true, false, fmt.Sprintf("rollout %s was stopped", ro.ID), "run the same apply again to go on, or: aerolvm upgrade rollback"
+		hint := "run the same apply again to go on, or: aerolvm upgrade rollback"
+		if ro.Direction == upgradewire.DirectionRollback {
+			hint = fmt.Sprintf("go on going back: aerolvm upgrade rollback; or go forward to %s: run the same apply again", ro.TargetVersion)
+		}
+		return true, false, fmt.Sprintf("rollout %s was stopped", ro.ID), hint
 	case upgradewire.StateRolledBack:
 		return true, rollback, fmt.Sprintf("rollout %s rolled back: every node runs %s again", ro.ID, dash(ro.PreviousVersion)), ""
 	case upgradewire.StateFinalizing:

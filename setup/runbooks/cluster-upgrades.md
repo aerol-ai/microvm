@@ -42,6 +42,13 @@ version.
    - run `aerolvm upgrade rollback` to put every node back on the previous
      version (§6.8).
 
+   A failed rollback has the same two ways out: `aerolvm upgrade rollback`
+   again finishes going back, and the same `apply` goes forward to the
+   target again (nodes that went back are upgraded again). Going forward
+   needs cluster version 28; below it `apply` answers `409
+   cluster_version` and changes nothing: finish the rollback, then apply
+   again, which starts a new rollout.
+
 ## Rollout stuck
 
 `SandboxdRolloutStuck`: one state for over an hour.

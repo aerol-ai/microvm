@@ -513,6 +513,33 @@ func TestRolloutEnd(t *testing.T) {
 	}
 }
 
+// --wait's hints say which way a rollout can go from where it ended: a
+// failed or stopped rollback goes on with rollback, or forward with the same
+// apply (issue #1795).
+func TestRolloutEndHints(t *testing.T) {
+	for _, tc := range []struct {
+		ro            upgradewire.Rollout
+		rollback      bool
+		ok            bool
+		inMsg, inHint string
+		none          string
+	}{
+		{ro: upgradewire.Rollout{State: upgradewire.StateFailed, Direction: upgradewire.DirectionUpgrade, TargetVersion: "v2"},
+			inMsg: "failed", inHint: "run the same apply again, or: aerolvm upgrade rollback"},
+		{ro: upgradewire.Rollout{State: upgradewire.StateFailed, Direction: upgradewire.DirectionRollback, TargetVersion: "v2"}, rollback: true,
+			inMsg: "failed", inHint: "finish going back: aerolvm upgrade rollback; or go forward to v2: run the same apply again"},
+		{ro: upgradewire.Rollout{State: upgradewire.StateStopped, Direction: upgradewire.DirectionUpgrade},
+			inMsg: "was stopped", inHint: "run the same apply again to go on"},
+		{ro: upgradewire.Rollout{State: upgradewire.StateStopped, Direction: upgradewire.DirectionRollback, TargetVersion: "v2"},
+			inMsg: "was stopped", inHint: "go on going back: aerolvm upgrade rollback; or go forward to v2"},
+	} {
+		ended, ok, msg, hint := rolloutEnd(tc.ro, tc.rollback)
+		if !ended || ok != tc.ok || !strings.Contains(msg, tc.inMsg) || !strings.Contains(hint, tc.inHint) || (tc.none != "" && hint != "") {
+			t.Errorf("%s %s = %v %v %q %q", tc.ro.State, tc.ro.Direction, ended, ok, msg, hint)
+		}
+	}
+}
+
 func TestUpgradeClusterWaitFailureAndErrors(t *testing.T) {
 	f := newFakeUpgrade(t, true, "v0.6.12")
 	stdFleet(f, "v0.6.12")
