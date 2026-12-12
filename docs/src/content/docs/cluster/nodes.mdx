@@ -102,7 +102,7 @@ export CLOUDFLARE_API_TOKEN=your-cloudflare-token
 
 A worker node checks your admin token against a fingerprint of it. It does not keep the token itself. See [Keep it safe](/cluster/security/#which-nodes-hold-the-admin-token).
 
-**Keep the cluster in one privilege mode.** The new machine gets the installer's default [privilege mode](/enterprise/privilege-mode/#which-mode-an-install-gets). From v0.7.9 that is `split` when you add `--with-containerd-engine`. If your nodes all run one mode, add `--privilege-mode single` or `--privilege-mode split` to the join command, before the word `join`. A cluster managed with Ansible needs this: its `configure-ops.yml` refuses a node in another mode than `config/cluster.yml` names.
+**Keep the cluster in one privilege mode.** The new machine gets the installer's default [privilege mode](/enterprise/privilege-mode/#which-mode-an-install-gets). From v0.7.9 that is `split` when you add `--with-containerd-engine`. If your nodes all run one mode, add `--privilege-mode single` or `--privilege-mode split` to the join command, before the word `join`. A cluster managed with Ansible needs this: its `configure-ops.yml` refuses a node whose mode is not the one in `config/cluster.yml`.
 
 ### Other roles
 
