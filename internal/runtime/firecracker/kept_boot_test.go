@@ -297,6 +297,61 @@ func keptFileSum(t *testing.T, p string) string {
 // started, the size the VM ran with, the env from the loader alone, the
 // token adopted, a port list the agent holds none of, and the stopped
 // folder untouched. Its next stop writes the binary's format.
+// A sandbox made before Firecracker ran container_command (v0.7.7 dropped
+// it) still holds the command in its record, and its agent does not know
+// start_command, or its init never read one. Its fresh boot starts it as it
+// always ran, without the command, instead of leaving it stopped. Any other
+// failure of the command still fails the start, and the sandbox stays
+// stopped with its kept folder untouched.
+func TestFreshBootOfAnAgentThatPredatesTheCommand(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		reply   string
+		wantErr string
+	}{
+		{name: "agent predates the op", reply: `{"error":"unknown op \"start_command\""}`},
+		{name: "init predates the command", reply: `{"error":"start_command: no command was passed to this agent at boot"}`},
+		{name: "other refusal", reply: `{"error":"start_command: the agent has no identity yet"}`, wantErr: "no identity yet"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, vsock, logs, fc := freshFixture(t)
+			const id = "sb-old-cmd"
+			// A read-only-root clone of a template saved before the
+			// overlay drive, made with no command run, as v0.7.7 made it.
+			req := stopUnderV115(t, f, fc, freshShapes[6], id)
+			req.ContainerCommand = freshCommand
+			before := keptFolder(t, f.driver, id)
+			forgetBoots(f, vsock)
+			vsock.reply = func(op string, _ int) string {
+				if op == guestCommandOp {
+					return tc.reply
+				}
+				return ""
+			}
+			var notes []string
+			loads := 0
+			st, err := f.driver.StartWithIdentityEnv(sbruntime.WithStartSpec(ctx, specFor(req, time.Now(), &notes)), id, id, "tok-start", loaderOf(map[string]string{}, &loads))
+			if sends := slices.Index(vsock.opList(), guestCommandOp); sends < 0 {
+				t.Fatalf("ops %v: start_command never sent", vsock.opList())
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Start = %+v, %v; want %q", st, err, tc.wantErr)
+				}
+				assertKeptFolder(t, f.driver, id, before)
+				return
+			}
+			if err != nil || st.Status != models.SandboxStatusStarted {
+				t.Fatalf("Start = %+v, %v; want started without the command", st, err)
+			}
+			if !strings.Contains(logs.String(), "predates container_command, so the sandbox starts without it") {
+				t.Fatalf("no warning that the command was not run:\n%s", logs.String())
+			}
+		})
+	}
+}
+
 func TestFreshBootFromKeptDisks(t *testing.T) {
 	ctx := context.Background()
 	for _, shape := range freshShapes {
