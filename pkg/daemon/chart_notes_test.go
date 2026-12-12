@@ -16,8 +16,14 @@ import (
 // renders it with tpl, in the chart's own template set.
 func renderNotes(t *testing.T, helm string, args ...string) string {
 	t.Helper()
+	return renderNotesOf(t, helm, filepath.Join("..", "..", "charts", "aerolvm"), args...)
+}
+
+// renderNotesOf is renderNotes of the chart in src (chartOnACluster's copy).
+func renderNotesOf(t *testing.T, helm, src string, args ...string) string {
+	t.Helper()
 	dir := filepath.Join(t.TempDir(), "aerolvm")
-	if err := os.CopyFS(dir, os.DirFS(filepath.Join("..", "..", "charts", "aerolvm"))); err != nil {
+	if err := os.CopyFS(dir, os.DirFS(src)); err != nil {
 		t.Fatal(err)
 	}
 	notes, err := os.ReadFile(filepath.Join(dir, "templates", "NOTES.txt"))

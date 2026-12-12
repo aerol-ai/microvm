@@ -63,7 +63,7 @@ replaces today's paths; each new strategy is chosen by a setting:
 | Firecracker through Nitro (M2 b) | `runtime: "firecracker-nitro"`; Nitro node pools set `SB_FIRECRACKER_BACKEND=nitro`; optional parked warm pool per node pool and image (D21) | off | untouched |
 | Confidential (M3) | `confidential: true` on a Nitro create | off | untouched |
 | Pod mode (M4) | chart `install.mode: pod` | off | untouched |
-| Root split (M1) | `privilegeMode: split \| single` | `split` for new installs; existing installs keep their mode until switched (D22) | `single` is today's mode, kept and tested |
+| Root split (M1) | `privilegeMode: split \| single` (`auto`, the default from v0.7.9, picks) | `split` for new installs with the installer or the chart (Terraform stays `single` unless named); existing installs keep their mode until switched (D22; T4, v0.7.9) | `single` is today's mode, kept and tested |
 
 Order: start M1 and both M2 spikes now. Build M2 next. M3 comes after M2 (b).
 Write up the M4 design now and build it on a buyer trigger (section 7).
@@ -3432,12 +3432,13 @@ finding above. Run with Claude Code or Codex; checkbox as you ship.
   - Files: `internal/supervisor/`, `cmd/aerolvm-supervisor/`, release workflow signing step
   - Verify: tests for unsigned, older, swapped-after-check binaries and a Remove/Realize straddling a swap
   - Done: the supervisor copies the staged helper to a root-only folder, checks that copy's signature and version, runs those bytes, and hands the socket over only after the old helper drains (#1385); release key 1 (#1396); the release job signs the helper (`sign-rootd`, #1421); the version floor survives a runtime restart (#1465, #1468). Tests: `TestVerifyRefuses`, `TestCheckNewer`, `TestInstallRefuses`, `TestStagedFileReplacedAfterTheCheck`, `TestRemoveThenMakeStraddlingASwap`. Live (m1d-2): a rollout swapped every helper in place with every sandbox kept; a helper signed by another key, and an older one, were refused. No release has run the signing job yet: v0.7.7 (19 Nov) came before M1.
-- [ ] **T4 (P1, human: ~1 week / CC: ~1 day)** — M1 setting — lasting `privilegeMode: split | single`; split for new installs, existing installs keep their mode; node-by-node switch
+- [x] **T4 (P1, human: ~1 week / CC: ~1 day)** — M1 setting — lasting `privilegeMode: split | single`; split for new installs, existing installs keep their mode; node-by-node switch
   - Surfaced by: Architecture — R2 (D5); owner requirement R18 → R20 (D22)
   - Files: `pkg/daemon/`, `charts/aerolvm/templates/_workerpod.tpl`, operator rollout
   - Verify: kind proof with a mixed fleet; in-place agent swap onto an old pod
   - Built: `privilegeMode: single | split | auto` in the chart and `SB_PRIVILEGE_MODE` (#1388, #1424); `install.sh --privilege-mode`, Terraform's `privilege_mode` and the Ansible checks (#1421, #1440). A pod made before the setting runs `single` (D5). The mixed fleet ran on EKS, not kind (kind cannot hold the cluster): drill m1d-2 switched three workers from single to split one at a time, and `aerolvm k8s verify` passed at each stage; S2 swapped every agent in place.
-  - Left: "split for new installs" is not true yet. The chart, `install.sh` and Terraform all default to `single`; the chart's `auto` (split for a new install) is opt-in. The owner already chose split for new installs (D22), so no new decision is needed, only the timing: the flip waits only on the next release, the first to ship a release-signed helper. The N1 run it also waited on is done (T7, run m1d-7, 8 Dec). Also left: the chart refuses Firecracker in a split worker pod, so M2 and M3 pools run `single`.
+  - Was left: "split for new installs" was not true yet; every surface defaulted to `single`, waiting on the first release with a signed helper and the N1 run (done, T7, m1d-7).
+  - Done (for v0.7.9, branch `feat/t4-split-default`): split is the default for a new install with the installer or the Helm chart, and an install that exists keeps its mode. Owner decision, 12 Dec: Terraform's default stays `single`, so `aerolvm upgrade apply` keeps working on its nodes (a split node turns remote upgrades off); naming `split` works as before, and Terraform and Ansible are unchanged. Chart: `privilegeMode: auto` is the default; an upgrade reads the worker StatefulSet or the pod-templates ConfigMap and keeps that mode, an upgrade with nothing to read is `single`, a new install with a value split cannot run (Firecracker) is `single` and NOTES.txt says why, and a render that cannot read the cluster (`helm template`, so Argo CD; `aerolvm.seesCluster` finds no `kube-root-ca.crt` ConfigMap and no `kube-system` Namespace) is `single`, and so is a new install over a `worker.stateVolume` that may hold an older worker's database (a claim that exists, or a kind the chart cannot look into, such as `hostPath`; `aerolvm.keptState`, review P2-7: a reinstall over a kept claim would turn split and could not open its root-owned `state.db`); the EKS add-on sets `split` (no add-on is listed yet); the EKS one-click stack's Nitro and nested-virtualization values name `single`, so turning either on in a stack update over a split stack does not fail. Release: `sign-rootd` fails on `aerol-ai/microvm` without the signing key (`TestReleaseRefusesAnUnsignedHelperUpstream`); a fork's release publishes its chart with `single` as the default (`TestReleaseChartKeepsSingleForAnUnsignedHelper`). `install.sh`: no `--privilege-mode` and no `node.json` mode means `--cli-only` is `single`, any sandboxd state on the machine keeps the mode it runs, and a machine with none gets split where it can run, else `single` with the reason (Docker engine, `--no-buildkit-rootless`, a release before v0.7.9 or with no signed helper to download, uid 65531 taken). `integration-tests/run.sh` names `single` for every scenario (its builds carry an unsigned helper). Tests: `pkg/daemon/chart_split_test.go` (`TestChartPrivilegeModeDefault`, `TestChartAutoUpgradeKeepsTheWorkersMode`, `TestChartAutoKeepsSingleOverAKeptStateVolume`), `pkg/caddy/install_privilege_default_test.go`, `integration-tests/safety/eks_stack_privilege_test.go`, `run_privilege_mode_test.go`, `release_rootd_test.go`, `helm_chart_release_test.go` and `bootstrap_render_test.go` (no Terraform single node passes `--with-containerd-engine` without a mode, so install.sh's default never reaches one). No live run: kind and EKS proofs of the default are not made. Still left, outside T4: the chart refuses Firecracker in a split worker pod, so M2 and M3 pools run `single`.
 - [x] **T5 (P1, human: ~1 day / CC: ~1 hour)** — M1 refusals — audit event, `aerolvm_rootd_refusals_total`, alert rule and its test
   - Surfaced by: Code quality — R6 (D9)
   - Files: `internal/supervisor/`, `internal/service/` audit, `setup/prometheus/sandboxd-alerts.yml`, `setup/prometheus/alerts_test.go`
@@ -3514,6 +3515,16 @@ None (no finding scored below 5).
 
 ## Status at close (8 Dec 2026)
 
+**Update, 12 Dec 2026: T4 is done, so all 13 tasks are done.** `split` is
+the default from v0.7.9 for a new install with the installer or the Helm
+chart, and an install that exists keeps its mode (T4's "Done" line says
+how each surface tells them apart). Terraform's default stays `single` by
+the owner's decision: a split node takes no `aerolvm upgrade apply`. The
+chart's `auto` still gives `single` when Firecracker is
+on, because the chart refuses Firecracker in a split worker pod; that
+stays an open item of M2/M3, not of T4. The default has no live run yet
+(kind or EKS).
+
 **Update, 8 Dec 2026, after both runs.** T6 and T7 are done. Now 12 of
 the 13 tasks are done (T1 to T3, T5 to T13). Only T4 is left: the
 `split` default waits only on the next release, the first with a signed
@@ -3553,6 +3564,7 @@ passed the regression list (S2, OV-E2, F8, F10). Four things are left:
   current `main`, graded on both numbers, settles it.
 - The default is still `single` everywhere (T4). The switch waits on the
   next release, which ships the first signed helper, and on that N1 run.
+  (Done 12 Dec: see the update at the top of this section.)
 - An image build on a real VM has not run (T6).
 - The chart does not run Firecracker in a split worker pod yet.
 

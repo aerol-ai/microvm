@@ -451,13 +451,13 @@ func TestInstallPrivilegeModeSwitchForgetsTheUpgradeFolder(t *testing.T) {
 	r.inOrder(r.calls(), "find "+r.path("varlib/upgrade")+" -xdev -delete", "systemctl stop sandboxd", "systemctl enable --now aerolvm-rootd")
 }
 
-// Single, the default, writes what install.sh wrote before privilege mode
-// existed: sandboxd.service byte for byte, the gateway's units with no
-// drop-in, no helper.
+// Single, the mode of every node installed before 0.7.9, writes what
+// install.sh wrote before privilege mode existed: sandboxd.service byte for
+// byte, the gateway's units with no drop-in, no helper.
 func TestInstallPrivilegeModeSingleIsUnchanged(t *testing.T) {
 	r := newRunRig(t)
 	r.stubEngineSteps()
-	out, err := r.run(r.env(), append(r.splitRelease("unused\n"), "--with-containerd-engine")...)
+	out, err := r.run(r.env(), append(r.splitRelease("unused\n"), "--with-containerd-engine", "--privilege-mode", "single")...)
 	if err != nil {
 		t.Fatalf("install.sh: %v\n%s", err, out)
 	}
@@ -655,7 +655,7 @@ func TestInstallPrivilegeModeSingleRuntimesUnchanged(t *testing.T) {
 	r := newRunRig(t)
 	r.stubEngineSteps()
 	r.stubRuntimeSteps()
-	out, err := r.run(r.env(), append(r.splitRelease("unused\n"), "--with-containerd-engine", "--with-isolate", "--with-firecracker")...)
+	out, err := r.run(r.env(), append(r.splitRelease("unused\n"), "--with-containerd-engine", "--with-isolate", "--with-firecracker", "--privilege-mode", "single")...)
 	if err != nil {
 		t.Fatalf("install.sh: %v\n%s", err, out)
 	}

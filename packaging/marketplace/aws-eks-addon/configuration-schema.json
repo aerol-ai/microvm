@@ -10,6 +10,11 @@
       "enum": ["single", "cluster"],
       "description": "single: one worker pod. cluster: servers, gateways and worker pools run by the operator; needs cert-manager."
     },
+    "privilegeMode": {
+      "type": "string",
+      "enum": ["single", "split"],
+      "description": "split (the add-on's default): the worker's agent runs with no rights and a signed root helper does the root work. single: the agent does the root work itself; Firecracker needs it. Set it when you install: a change reaches a worker only when the worker is replaced."
+    },
     "apiToken": {
       "type": "object",
       "additionalProperties": false,

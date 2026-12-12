@@ -210,7 +210,7 @@ A mount namespace is a container's private view of which file systems are mounte
 
 AerolVM turns this around: **the mount runs on the host.** The host creates `/var/lib/sandboxd/mounts/<sandbox_id>/<i>/` and runs `mountpoint-s3 ... <that_path>` as the daemon's user. Then it bind-mounts that path into the container at the target you asked for. (A bind mount makes one folder appear at a second place.)
 
-On a default install, the daemon's user is root. `packaging/sandboxd.service` sets no `User=`, and `sandboxd` needs root to drive the container engine, iptables and bind mounts. In [privilege mode split](/enterprise/privilege-mode/), the root helper runs the mount tools instead: NFS as root with fixed `nosuid,nodev` options, and the FUSE tools (mountpoint-s3, sshfs, rclone) as a user of their own, `aerolvm-mounts`, with no rights.
+In privilege mode single, the daemon's user is root. Installs made before v0.7.9 and Docker-engine installs run this way. `packaging/sandboxd.service` sets no `User=`, and `sandboxd` needs root to drive the container engine, iptables and bind mounts. In [privilege mode split](/enterprise/privilege-mode/), the root helper runs the mount tools instead: NFS as root with fixed `nosuid,nodev` options, and the FUSE tools (mountpoint-s3, sshfs, rclone) as a user of their own, `aerolvm-mounts`, with no rights.
 
 The container sees a file system. It does not see the credentials, the tool, or anything outside its own mount namespace. The mount supervisor (`Manager`) watches the host-side process and restarts it if it crashes. If it fails too many times in a row, the supervisor disables the mount to stop a restart loop.
 

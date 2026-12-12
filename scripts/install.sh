@@ -83,7 +83,16 @@ BUILDKIT_ROOTLESS="false"
 # today's sandboxd, root, doing its root work itself. "split" runs sandboxd
 # as the sandboxd user with no rights, and aerolvm-rootd.service, the root
 # helper, does the root work over a unix socket (see setup_privilege_mode).
-PRIVILEGE_MODE="single"
+# Empty until resolve_privilege_mode picks it (T4): --privilege-mode, else
+# the mode node.json saved, else the mode a node already installed runs,
+# else, on a machine with no sandboxd state, split where it can run.
+PRIVILEGE_MODE=""
+# true when resolve_privilege_mode chose split on its own, so a refusal
+# later can say how to keep single.
+PRIVILEGE_MODE_DEFAULTED="false"
+# The first release that ships the signed root helper split needs. A new
+# node installing an older --version gets single.
+FIRST_SPLIT_RELEASE="v0.7.9"
 LOCAL_MODE="false"
 # --cli-only installs just the aerolvm agent CLI: no daemon, Docker or root.
 CLI_ONLY="false"
@@ -599,12 +608,16 @@ Options:
                                the containerd engine. --no-buildkit-rootless
                                goes back to the root BuildKit.
   --privilege-mode <single|split>
-                               single (default) runs sandboxd as root, as
-                               before. split runs sandboxd as the sandboxd
-                               user with no rights (no capabilities,
-                               NoNewPrivileges, a read-only system) and
-                               aerolvm-rootd.service, the root helper, does
-                               its root work. Needs --with-containerd-engine;
+                               split runs sandboxd as the sandboxd user with
+                               no rights (no capabilities, NoNewPrivileges,
+                               a read-only system) and aerolvm-rootd.service,
+                               the root helper, does its root work. single
+                               runs sandboxd as root, as before. Without the
+                               flag a new machine gets split where it can run
+                               (Linux, --with-containerd-engine) and single
+                               elsewhere, and says which; a node installed
+                               before keeps its mode. split needs
+                               --with-containerd-engine;
                                turns on --buildkit-rootless. Installs the
                                helper only once its release signature checks.
                                With --with-isolate and --with-firecracker the
@@ -1407,6 +1420,109 @@ load_saved_node_settings() {
 	return 0
 }
 
+# resolve_privilege_mode picks the privilege mode when neither
+# --privilege-mode nor node.json named one (plans/security-gaps-m1-m4.md
+# D22, T4): split is the default for a new node, and a node that exists
+# keeps its mode. "Exists" is any sandboxd state on the machine: a node
+# from before node.json, or one whose node.json predates the setting, runs
+# what its sandboxd.env says (running_privilege_mode: none is single). On a
+# machine with none, split where it can run, single elsewhere with the
+# reason, so a default install never fails where single worked: Docker
+# (split runs the containerd engine only, and install.sh's default engine
+# is Docker, which keeps a Terraform node in single mode, whose bootstrap
+# never passes --with-containerd-engine), --no-buildkit-rootless, a
+# --version from before the signed helper, a uid split's user needs that
+# another user has, and a release with no signed helper to download (one
+# built without the signing key, or "latest" while that is still an older
+# release). --local, --cli-only and macOS are single without a word: split
+# never applies there. --cli-only comes first: it installs no node, so the
+# mode of a node on the same machine is not its own (a split node's mode
+# would have check_privilege_mode refuse --cli-only).
+resolve_privilege_mode() {
+	[[ -z "$PRIVILEGE_MODE" ]] || return 0
+	if [[ "$CLI_ONLY" == "true" ]]; then
+		PRIVILEGE_MODE="single"
+		return 0
+	fi
+	if [[ -f "$SANDBOXD_ENV_FILE" || -f "$NODE_SETTINGS_FILE" || -e "$PRIVILEGE_SWITCH_BACK_MARKER" || -e /var/lib/sandboxd/state.db ]]; then
+		PRIVILEGE_MODE="$(running_privilege_mode)"
+		return 0
+	fi
+	if [[ "$LOCAL_MODE" == "true" || "$(uname -s)" != "Linux" ]]; then
+		PRIVILEGE_MODE="single"
+		return 0
+	fi
+	local why="" owner
+	owner="$(getent passwd "$SANDBOXD_UID" 2>/dev/null | cut -d: -f1 || true)"
+	if [[ "$WITH_CONTAINERD_ENGINE" != "true" ]]; then
+		why="it runs on the containerd engine only (add --with-containerd-engine)"
+	elif flag_given --no-buildkit-rootless; then
+		why="it builds images with rootless BuildKit only (drop --no-buildkit-rootless)"
+	elif release_predates_split "$VERSION"; then
+		why="release $VERSION has no signed root helper ($FIRST_SPLIT_RELEASE is the first)"
+	elif [[ -n "$owner" && "$owner" != "$SANDBOXD_USER" ]]; then
+		why="uid $SANDBOXD_UID, which it runs sandboxd as, belongs to the user $owner"
+	elif ! building_from_source && ! { resolve_release_urls && split_helper_published; }; then
+		why="its release has no signed root helper to download ($(basename "${ROOTD_URL%%\?*}").sig)"
+	fi
+	if [[ -n "$why" ]]; then
+		PRIVILEGE_MODE="single"
+		echo "Privilege mode: single. Split, the default for a new node, cannot run here: $why."
+		return 0
+	fi
+	PRIVILEGE_MODE="split"
+	PRIVILEGE_MODE_DEFAULTED="true"
+	echo "Privilege mode: split, the default for a new node: sandboxd runs with no rights, and a signed root helper does its root work. To keep the old mode, run with --privilege-mode single."
+}
+
+# building_from_source reports whether this run builds sandboxd from the
+# checkout it runs in: --build-from-source, or the default (auto) with a
+# go.mod here. Such a run installs the helper it builds, unsigned.
+building_from_source() {
+	[[ "$BUILD_FROM_SOURCE" == "true" || ("$BUILD_FROM_SOURCE" == "auto" && -f ./go.mod) ]]
+}
+
+# split_helper_published reports whether the release this run downloads
+# ships the root helper's signature, which install_binaries needs for split.
+# A release built without the signing key has none (release.yml sign-rootd).
+# The source, then the mirror, with quick tries only: a missing file costs
+# seconds, not curl's patient retries. The file is a few hundred bytes.
+split_helper_published() {
+	local sig dest mirror_path ok=1
+	sig="${ROOTD_URL%/*}/$(basename "${ROOTD_URL%%\?*}").sig"
+	dest="$(mktemp)"
+	if fetch_source "$sig" "$dest" quick 2>/dev/null; then
+		ok=0
+	else
+		mirror_path="$(release_mirror_path "$sig")"
+		if [[ -n "$mirror_path" ]] && mirror_url_for "$mirror_path" && fetch_source "$MIRROR_URL" "$dest" quick 2>/dev/null; then
+			ok=0
+		fi
+	fi
+	rm -f "$dest"
+	return "$ok"
+}
+
+# release_predates_split reports whether release tag $1 (vX.Y.Z, any
+# suffix) is older than FIRST_SPLIT_RELEASE. "latest", or anything that is
+# not a release tag, is not.
+release_predates_split() {
+	local re='^v([0-9]+)\.([0-9]+)\.([0-9]+)'
+	[[ "$1" =~ $re ]] || return 1
+	local have=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
+	[[ "$FIRST_SPLIT_RELEASE" =~ $re ]] || return 1
+	local want=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}") i
+	for i in 0 1 2; do
+		if ((10#${have[i]} < 10#${want[i]})); then
+			return 0
+		fi
+		if ((10#${have[i]} > 10#${want[i]})); then
+			return 1
+		fi
+	done
+	return 1
+}
+
 # check_privilege_mode checks --privilege-mode once the flags and the saved
 # settings are in (plans/security-gaps-m1-m4.md M1 PR 10). Split runs only
 # what the root helper does: the containerd engine (Docker's socket is as
@@ -2115,12 +2231,10 @@ if [[ "$BUILDKIT_ROOTLESS" == "true" && ("$CLI_ONLY" == "true" || "$LOCAL_MODE" 
 	echo "--buildkit-rootless sets up a server node's BuildKit; it does not work with --cli-only or --local" >&2
 	exit 1
 fi
-check_firecracker_paths
-check_privilege_mode
-check_privilege_mode_change
-check_firecracker_switch_back
 # Release files from the mirror are checked against a checksums.txt from the
 # same mirror, so only TLS keeps a network attacker from swapping both.
+# Before resolve_privilege_mode: its default looks for the release's signed
+# root helper, on the mirror too.
 case "$DOWNLOAD_MIRROR" in
 	"" | off) ;;
 	https://*) DOWNLOAD_MIRROR="${DOWNLOAD_MIRROR%/}" ;;
@@ -2129,6 +2243,11 @@ case "$DOWNLOAD_MIRROR" in
 		exit 1
 		;;
 esac
+resolve_privilege_mode
+check_firecracker_paths
+check_privilege_mode
+check_privilege_mode_change
+check_firecracker_switch_back
 
 if [[ "$CLI_ONLY" == "true" ]]; then
 	install_cli
@@ -2720,6 +2839,9 @@ install_binaries() {
 			for a in "${rootd_assets[@]}"; do
 				if ! download_asset "${ROOTD_URL%/*}/$a" "$tmp_dir/$a"; then
 					echo "--privilege-mode split: the release has no $a; it needs a release that ships the signed root helper" >&2
+					if [[ "$PRIVILEGE_MODE_DEFAULTED" == "true" ]]; then
+						echo "Split is the default for a new node. To install this release in the old mode, run again with --privilege-mode single." >&2
+					fi
 					exit 1
 				fi
 			done

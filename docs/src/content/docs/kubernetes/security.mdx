@@ -73,11 +73,11 @@ During a cluster-mode `helm upgrade`, a short Job also runs with rights to get a
 
 ## Privilege mode
 
-The `agent` container runs `sandboxd`, which reads every API request. By default (`privilegeMode: single`) it is privileged, because it also does the root work for each sandbox.
+The `agent` container runs `sandboxd`, which reads every API request. With `privilegeMode: single`, the mode of every install made before v0.7.9, it is privileged, because it also does the root work for each sandbox.
 
-With `privilegeMode: split`, the `agent` has no rights at all. A small root helper, `aerolvm-rootd`, does the root work instead. It runs in the `runtime` container, which is privileged anyway. The `agent` asks it over one socket, and the helper checks every request before it acts.
+With `privilegeMode: split`, the default for a new install from v0.7.9, the `agent` has no rights at all. A small root helper, `aerolvm-rootd`, does the root work instead. It runs in the `runtime` container, which is privileged anyway. The `agent` asks it over one socket, and the helper checks every request before it acts.
 
-| | `single` (default) | `split` |
+| | `single` | `split` (default for a new install) |
 |---|---|---|
 | `agent` runs as | root, privileged | uid 65531, no capabilities, read-only root, `RuntimeDefault` seccomp |
 | Network namespaces, firewall rules, cgroups, external mounts | made by `agent` | made by the root helper |
@@ -90,19 +90,26 @@ The helper ships in the `aerolvm` image with a signature. The `agent` copies it 
 
 No root process writes in a folder the `agent` can write. The `runtime` and `egress` containers, which start as root, mount the folders the `agent` writes read only, or not at all. The one exception is a shared folder that belongs to root: the `agent` writes only in a folder of its own inside it. The egress gateway's control socket sits in a folder of the `egress` container's own, which the `agent` can read but not write. A short first container, `split-folders`, sets those owners before anything else starts.
 
-Turn it on at install:
+The chart's default, `privilegeMode: auto`, picks the mode:
+
+- **A new install** gets `split`, unless a value needs `single`, such as Firecracker on. Then it gets `single`, and the install notes give the reason.
+- **A new install over a kept state volume** gets `single`: a `worker.stateVolume` claim that exists already, or a volume kind the chart cannot look into, such as `hostPath`. It may hold a database a `single` worker wrote as root, which a split worker cannot open. This is the case when you reinstall over a claim you kept. On a new, empty volume, set `privilegeMode: split`.
+- **An upgrade** keeps the mode the workers have now. An install made before v0.7.9 stays `single`.
+- **`helm template`** cannot read the cluster, so it cannot tell a new install from an old one, and `auto` renders `single`. When a tool such as Argo CD renders the chart that way, set `privilegeMode: split` for a new install, and before you move a split install to it. Flux runs `helm install` and `helm upgrade`, which read the cluster.
+
+`auto` needs read rights in the release's namespace (and, right after the namespace is made, on the `kube-system` Namespace). A user without them should name the mode. [Which mode an install gets](/enterprise/privilege-mode/#which-mode-an-install-gets) lists what it reads.
+
+To keep the old mode on a new install:
 
 ```bash
-helm install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --set privilegeMode=split
+helm install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --set privilegeMode=single
 ```
 
 A worker gets its mode when its pod is made. To move a running install, see [Switch the privilege mode](/kubernetes/operations/#switch-the-privilege-mode).
 
-Split does not run Firecracker (`worker.firecracker.enabled`) yet. The chart refuses it by name, so `helm install` fails instead of a worker that never starts.
+Split does not run Firecracker (`worker.firecracker.enabled`) yet. With `privilegeMode: split`, the chart refuses it by name, so `helm install` fails instead of a worker that never starts. With `auto`, a new install with Firecracker gets `single`. An install already in split that turns Firecracker on is refused by name too: switch it to `single` first.
 
 Split does run the container warm pool, the kubectl API's warm pools, and gVisor moves with memory. `worker.gvisor.checkpointMoves` is off by default in split; set it to `true` to turn moves on. A gVisor sandbox moves only to a worker of the same privilege mode. While you switch modes, a move to a worker of the other mode is refused before anything is saved, and the sandbox keeps running where it is.
-
-`privilegeMode: auto` picks `split` for a new install, unless Firecracker is on. An upgrade with `auto` keeps the mode the workers have now. `helm template` cannot see the cluster, so set the mode itself when a GitOps tool renders the chart.
 
 `aerolvm k8s verify` reports each worker pool's mode ([below](#check-a-live-install)).
 

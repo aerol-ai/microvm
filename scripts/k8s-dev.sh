@@ -74,8 +74,9 @@ identity_flags=()
 # second version to upgrade to).
 privilege="${AEROL_K8S_PRIVILEGE_MODE:-single}"
 case "$privilege" in single|split) ;; *) echo "k8s-dev: AEROL_K8S_PRIVILEGE_MODE is single or split, got $privilege" >&2; exit 2 ;; esac
-privilege_flags=()
-[[ "$privilege" == split ]] && privilege_flags=(--set privilegeMode=split)
+# Named either way: the chart's default, auto, makes a new install split
+# (T4), and only split's build below signs the helper.
+privilege_flags=(--set "privilegeMode=$privilege")
 hosts_flags=()
 [[ "${AEROL_K8S_WASM_V8:-0}" == 1 ]] && hosts_flags=(--set worker.wasm.enabled=true --set worker.isolate.enabled=true)
 install_mode="${AEROL_K8S_INSTALL_MODE:-default}"

@@ -974,7 +974,8 @@ func TestChartSingleHasNoSplit(t *testing.T) {
 		"single V8 isolates": {v8, true}, "cluster V8 isolates": {cluster(v8), true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			out, err := renderChart(helm, tc.flags...)
+			// Single is no longer the default (auto is, T4), so it is named.
+			out, err := renderChart(helm, append(slices.Clone(tc.flags), "--set", "privilegeMode=single")...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -992,6 +993,327 @@ func TestChartSingleHasNoSplit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestChartPrivilegeModeDefault: privilegeMode's default is auto (T4, D22).
+// A new install on a cluster renders split, in single and in cluster mode,
+// with its namespace there already or made by helm install
+// --create-namespace; a value split cannot run with (Firecracker in a
+// worker pod) falls back to single and the notes say why, so a default
+// install that rendered yesterday still renders; an upgrade whose old
+// worker template cannot be read (helm upgrade --dry-run=client, here
+// --is-upgrade) keeps single, the mode of every install made before the
+// default moved; a render that cannot see the cluster (helm template, so
+// Argo CD) is single, since it cannot tell a new install from an old one;
+// and pod mode, which has no root work, says nothing of it. The upgrade
+// that reads the old template is TestChartAutoUpgradeKeepsTheWorkersMode.
+func TestChartPrivilegeModeDefault(t *testing.T) {
+	helm := chartHelm(t)
+	values, err := os.ReadFile(filepath.Join("..", "..", "charts", "aerolvm", "values.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`(?m)^privilegeMode: auto$`).Match(values) {
+		t.Fatal("charts/aerolvm/values.yaml: privilegeMode's default is not auto")
+	}
+	offline := filepath.Join("..", "..", "charts", "aerolvm")
+	live, made := chartOnACluster(t, "", "", namespaceExists), chartOnACluster(t, "", "", namespaceMade)
+	cluster := func(flags ...string) []string { return append(slices.Clone(chartClusterFlags), flags...) }
+	fc := []string{"--set", "worker.firecracker.enabled=true"}
+	for _, tc := range []struct {
+		name  string
+		chart string
+		flags []string
+		want  string // the agent's SB_PRIVILEGE_MODE; "" is single
+	}{
+		{"single new install", live, nil, "split"},
+		{"cluster new install", live, chartClusterFlags, "split"},
+		{"single new install in a namespace helm makes", made, nil, "split"},
+		{"cluster new install in a namespace helm makes", made, chartClusterFlags, "split"},
+		{"single upgrade, no template to read", live, []string{"--is-upgrade"}, ""},
+		{"cluster upgrade, no template to read", live, cluster("--is-upgrade"), ""},
+		{"single Firecracker", live, fc, ""},
+		{"cluster Firecracker", live, cluster(fc...), ""},
+		{"single named", live, []string{"--set", "privilegeMode=single"}, ""},
+		{"split named on an upgrade", live, []string{"--set", "privilegeMode=split", "--is-upgrade"}, "split"},
+		// helm template: Argo CD renders an install made before 0.7.9 this
+		// way on every sync.
+		{"single, render that cannot see the cluster", offline, nil, ""},
+		{"cluster, render that cannot see the cluster", offline, chartClusterFlags, ""},
+		{"split named, render that cannot see the cluster", offline, []string{"--set", "privilegeMode=split"}, "split"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := renderChartDir(helm, tc.chart, tc.flags...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := workerEnv(t, out, "agent")["SB_PRIVILEGE_MODE"]; got != tc.want {
+				t.Errorf("the worker's agent has SB_PRIVILEGE_MODE %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		chart     string
+		flags     []string
+		want, not []string
+	}{
+		{"new install", live, nil, []string{"Privilege mode split: each worker's agent container runs as uid 65531"}, []string{"chose single"}},
+		{"Firecracker", live, fc,
+			[]string{"privilegeMode auto chose single, because split cannot run with these values yet:", "worker.firecracker.enabled is true"},
+			[]string{"Privilege mode split:", "cannot read the cluster"}},
+		{"render that cannot see the cluster", offline, nil,
+			[]string{"privilegeMode auto chose single: this render cannot read the cluster", "set\nprivilegeMode: split"},
+			[]string{"Privilege mode split:", "because split cannot run"}},
+		{"named single", live, []string{"--set", "privilegeMode=single"}, nil, []string{"chose single", "Privilege mode split:"}},
+		{"named single, render that cannot see the cluster", offline, []string{"--set", "privilegeMode=single"}, nil, []string{"chose single"}},
+		{"pod mode", live, podClusterFlags, nil, []string{"chose single", "Privilege mode split:", "privilegeMode"}},
+	} {
+		t.Run("notes "+tc.name, func(t *testing.T) {
+			notes := renderNotesOf(t, helm, tc.chart, tc.flags...)
+			for _, w := range tc.want {
+				if !strings.Contains(notes, w) {
+					t.Errorf("the notes lack %q:\n%s", w, notes)
+				}
+			}
+			for _, n := range tc.not {
+				if strings.Contains(notes, n) {
+					t.Errorf("the notes say %q:\n%s", n, notes)
+				}
+			}
+		})
+	}
+}
+
+// TestChartAutoKeepsSingleOverAKeptStateVolume: a new install whose
+// worker.stateVolume may hold an older worker's database gets single with
+// auto, as install.sh treats any sandboxd state on a machine as a node that
+// exists. The case is a reinstall: a single install from before 0.7.9 on
+// the user's own claim, helm uninstall (which leaves the claim), then helm
+// install with the same values. There is no worker template to read, the
+// claim's state.db is root's with mode 0600, and a split agent (uid 65531,
+// no rights) could not open it.
+func TestChartAutoKeepsSingleOverAKeptStateVolume(t *testing.T) {
+	helm := chartHelm(t)
+	const claim = "aerolvm-state"
+	onClaim := []string{"--set", "worker.stateVolume.emptyDir=null", "--set", "worker.stateVolume.persistentVolumeClaim.claimName=" + claim}
+	hostPath := []string{"--set", "worker.stateVolume.emptyDir=null", "--set", "worker.stateVolume.hostPath.path=/var/lib/aerolvm-state"}
+	ephemeral := []string{"--set", "worker.stateVolume.emptyDir=null",
+		"--set", "worker.stateVolume.ephemeral.volumeClaimTemplate.spec.accessModes={ReadWriteOnce}",
+		"--set", "worker.stateVolume.ephemeral.volumeClaimTemplate.spec.resources.requests.storage=1Gi"}
+	cluster := func(flags ...string) []string { return append(slices.Clone(chartClusterFlags), flags...) }
+	live := chartOnACluster(t, "", "", namespaceExists)
+	// The claim exists in the namespace the workers run in: the release's in
+	// single mode, cluster.workerNamespace in cluster mode.
+	keptSingle, keptCluster := withStateClaim(t, live, "aerolvm-system", claim), withStateClaim(t, live, "aerolvm-workers", claim)
+	for _, tc := range []struct {
+		name  string
+		chart string
+		flags []string
+		want  string // the agent's SB_PRIVILEGE_MODE; "" is single
+		note  string // the notes' reason; "" for none
+	}{
+		{"reinstall over the claim", keptSingle, onClaim, "", "worker.stateVolume names the claim aerolvm-state, which exists already."},
+		{"cluster mode, the claim in the worker namespace", keptCluster, cluster(onClaim...), "", "names the claim aerolvm-state"},
+		{"cluster mode, a claim of that name in the release namespace only", keptSingle, cluster(onClaim...), "split", ""},
+		{"new claim", live, onClaim, "split", ""},
+		{"host path", live, hostPath, "", "worker.stateVolume is a hostPath volume, which this render cannot look into."},
+		{"ephemeral volume", live, ephemeral, "split", ""},
+		{"the default emptyDir", keptSingle, nil, "split", ""},
+		{"split named over the claim", keptSingle, append([]string{"--set", "privilegeMode=split"}, onClaim...), "split", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := renderChartDir(helm, tc.chart, tc.flags...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := workerEnv(t, out, "agent")["SB_PRIVILEGE_MODE"]; got != tc.want {
+				t.Errorf("the worker's agent has SB_PRIVILEGE_MODE %q, want %q", got, tc.want)
+			}
+			notes := renderNotesOf(t, helm, tc.chart, tc.flags...)
+			if tc.note == "" {
+				if strings.Contains(notes, "chose single") {
+					t.Errorf("the notes say auto chose single:\n%s", notes)
+				}
+				return
+			}
+			for _, w := range []string{"privilegeMode auto chose single: worker.stateVolume ", tc.note, "set\nprivilegeMode: split."} {
+				if !strings.Contains(notes, w) {
+					t.Errorf("the notes lack %q:\n%s", w, notes)
+				}
+			}
+		})
+	}
+
+	// An upgrade keeps the workers' mode over a kept claim too: the claim is
+	// theirs.
+	old, err := renderChartDir(helm, filepath.Join("..", "..", "charts", "aerolvm"), append([]string{"--set", "privilegeMode=split"}, onClaim...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upgrade := withStateClaim(t, chartOnACluster(t, "StatefulSet", renderedDoc(t, old, "StatefulSet"), namespaceExists), "aerolvm-system", claim)
+	out, err := renderChartDir(helm, upgrade, append([]string{"--is-upgrade"}, onClaim...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := workerEnv(t, out, "agent")["SB_PRIVILEGE_MODE"]; got != "split" {
+		t.Errorf("an upgrade of split workers over their claim has SB_PRIVILEGE_MODE %q, want split", got)
+	}
+}
+
+// withStateClaim is a copy of dir, a chart from chartOnACluster, whose
+// lookup of worker.stateVolume's claim answers as a cluster holding the
+// claim name in namespace ns would. A chart that looks up no claim renders
+// as before, so the tests that need the answer fail on it.
+func withStateClaim(t *testing.T, dir, ns, name string) string {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "aerolvm")
+	if err := os.CopyFS(out, os.DirFS(dir)); err != nil {
+		t.Fatal(err)
+	}
+	tpl := filepath.Join(out, "templates", "_privilegemode.tpl")
+	raw, err := os.ReadFile(tpl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stand := fmt.Sprintf(`(ternary (dict "kind" "PersistentVolumeClaim") dict (and (eq $ns %q) (eq $claim %q)))`, ns, name)
+	src := strings.ReplaceAll(string(raw), `lookup "v1" "PersistentVolumeClaim" $ns $claim`, stand)
+	if err := os.WriteFile(tpl, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// TestChartAutoUpgradeKeepsTheWorkersMode: with auto, the default, a helm
+// upgrade keeps the mode the release's worker template has in the cluster
+// (D22), whatever a new install would get. lookup needs a cluster, so a
+// copy of the chart reads "the cluster's" StatefulSet or pod-templates
+// ConfigMap from a file instead; that object is the chart's own render in
+// the old mode, so the test also holds _privilegemode.tpl's reading of it
+// to what _workerpod.tpl writes.
+func TestChartAutoUpgradeKeepsTheWorkersMode(t *testing.T) {
+	helm := chartHelm(t)
+	for _, tc := range []struct {
+		name     string
+		cluster  bool
+		previous string // the old release's privilegeMode
+		flags    []string
+		want     string // the agent's SB_PRIVILEGE_MODE after the upgrade; "" is single
+	}{
+		{"single stays single", false, "single", nil, ""},
+		{"split stays split", false, "split", nil, "split"},
+		{"cluster single stays single", true, "single", nil, ""},
+		{"cluster split stays split", true, "split", nil, "split"},
+		// Firecracker makes auto choose single only on a new install. On a
+		// split one it is refused by name, never a silent switch.
+		{"split, then Firecracker on: refused", false, "split", []string{"--set", "worker.firecracker.enabled=true"}, "refused"},
+		// Named, the value wins over the cluster's: that is the switch.
+		{"single switched to split", false, "single", []string{"--set", "privilegeMode=split"}, "split"},
+		{"cluster split switched back", true, "split", []string{"--set", "privilegeMode=single"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var base []string
+			if tc.cluster {
+				base = chartClusterFlags
+			}
+			old, err := renderChart(helm, append(slices.Clone(base), "--set", "privilegeMode="+tc.previous)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			kind := "StatefulSet"
+			if tc.cluster {
+				kind = "ConfigMap"
+			}
+			dir := chartOnACluster(t, kind, renderedDoc(t, old, kind), namespaceExists)
+			out, err := renderChartDir(helm, dir, append(append(slices.Clone(base), tc.flags...), "--is-upgrade")...)
+			if tc.want == "refused" {
+				if err == nil || !strings.Contains(err.Error(), "privilegeMode split cannot run") {
+					t.Fatalf("the upgrade rendered split with Firecracker on: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := workerEnv(t, out, "agent")["SB_PRIVILEGE_MODE"]; got != tc.want {
+				t.Errorf("after the upgrade the agent has SB_PRIVILEGE_MODE %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// renderedDoc is the one document of kind in a render: the worker
+// StatefulSet, or cluster mode's pod-templates ConfigMap.
+func renderedDoc(t *testing.T, rendered, kind string) string {
+	t.Helper()
+	for _, doc := range strings.Split(rendered, "\n---\n") {
+		if strings.Contains(doc, "\nkind: "+kind+"\n") && (kind != "ConfigMap" || strings.Contains(doc, "-pod-templates\n")) {
+			return doc
+		}
+	}
+	t.Fatalf("the render has no %s", kind)
+	return ""
+}
+
+// The namespace a render on a cluster finds: one that exists (it holds the
+// ConfigMap kube-root-ca.crt), or none yet (helm install
+// --create-namespace renders before it makes it; the kube-system
+// Namespace answers).
+const (
+	namespaceExists = true
+	namespaceMade   = false
+)
+
+// chartOnACluster is a copy of the chart whose privilege-mode lookups
+// answer as a live cluster's would, since lookup needs one: the release's
+// namespace as nsExists says, and the worker template of kind answers obj
+// (kind "" for none), as on a cluster that holds it; the other answers
+// nothing. The real chart, rendered by helm template, is the render that
+// cannot see a cluster.
+func chartOnACluster(t *testing.T, kind, obj string, nsExists bool) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "aerolvm")
+	if err := os.CopyFS(dir, os.DirFS(filepath.Join("..", "..", "charts", "aerolvm"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cluster-object.yaml"), []byte(obj), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tpl := filepath.Join(dir, "templates", "_privilegemode.tpl")
+	raw, err := os.ReadFile(tpl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootCA := "dict"
+	if nsExists {
+		rootCA = `(dict "kind" "ConfigMap")`
+	}
+	src := string(raw)
+	for k, call := range map[string]string{
+		"StatefulSet": `lookup "apps/v1" "StatefulSet" .Release.Namespace $name`,
+		"ConfigMap":   `lookup "v1" "ConfigMap" .Release.Namespace (printf "%s-pod-templates" $name)`,
+		"root CA":     `lookup "v1" "ConfigMap" .Release.Namespace "kube-root-ca.crt"`,
+		"kube-system": `lookup "v1" "Namespace" "" "kube-system"`,
+	} {
+		if strings.Count(src, call) != 1 {
+			t.Fatalf("_privilegemode.tpl no longer has %s once; update this test", call)
+		}
+		stand := "dict"
+		switch {
+		case k == kind:
+			stand = `(.Files.Get "cluster-object.yaml" | fromYaml)`
+		case k == "root CA":
+			stand = rootCA
+		case k == "kube-system":
+			stand = `(dict "kind" "Namespace")`
+		}
+		src = strings.Replace(src, call, stand, 1)
+	}
+	if err := os.WriteFile(tpl, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 // rootdSettings are the SB_ names the root helper reads, from its config's

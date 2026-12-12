@@ -1659,8 +1659,12 @@ run_one() {
   fi
   # Upstream auto-import (pulling private prod images through AOCR hooks) and
   # the fleet control plane are prod-only side effects we always neutralize.
+  # privilege_mode single, whatever config/cluster.yml says: these builds
+  # carry an aerolvm-rootd no release key signed, which split refuses at
+  # bootstrap (safety/run_privilege_mode_test.go).
   yq '.auto_import.enabled = false
       | .fleet_control_plane.enabled = false
+      | .privilege_mode = "single"
       | .wasm.enabled = '"$caps_wasm"'
       | .wasm.pool.enabled = '"$wasm_pool_enabled"'
       | .wasm.pool.depth_default = '"$wasm_pool_depth"'

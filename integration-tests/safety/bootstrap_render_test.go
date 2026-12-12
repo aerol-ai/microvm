@@ -209,6 +209,14 @@ func TestBootstrapTemplateRenders(t *testing.T) {
 			if !strings.HasPrefix(branch, "joiner_join_privilege_split") && strings.Contains(out, "--privilege-mode") {
 				t.Errorf("rendered %s bootstrap passes --privilege-mode", branch)
 			}
+			// A single node names no mode, so it keeps its user_data (a
+			// change would replace every node). install.sh's own default
+			// (T4) is split on a new machine with --with-containerd-engine
+			// and single without it, so a single node must never pass it:
+			// the bootstrap sets containerd up itself.
+			if !strings.Contains(out, "--privilege-mode") && regexp.MustCompile(`(?m)^[^#\n]*--with-containerd-engine`).MatchString(out) {
+				t.Errorf("rendered %s bootstrap passes --with-containerd-engine with no --privilege-mode: install.sh would make a new node split", branch)
+			}
 			// A one-line worker or ingress joiner never carries the PAT.
 			if branch == "joiner_join_worker" && strings.Contains(out, "--pat-token") {
 				t.Errorf("a one-line worker's bootstrap passes --pat-token")

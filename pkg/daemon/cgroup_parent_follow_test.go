@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -62,7 +63,7 @@ func TestChartAgentFollowsTheRuntimeCgroupParentFile(t *testing.T) {
 	helm := chartHelm(t)
 	for name, flags := range map[string][]string{"single": nil, "cluster": chartClusterFlags} {
 		t.Run(name, func(t *testing.T) {
-			out, err := renderChart(helm, flags...)
+			out, err := renderChart(helm, append(slices.Clone(flags), "--set", "privilegeMode=single")...)
 			if err != nil {
 				t.Fatal(err)
 			}

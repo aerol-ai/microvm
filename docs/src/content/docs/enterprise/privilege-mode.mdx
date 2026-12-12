@@ -5,18 +5,18 @@ description: Privilege mode split runs the AerolVM server as a user with no righ
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 
-The AerolVM server, `sandboxd`, reads every API request. It also sets up each sandbox: its network, its firewall rules, its CPU and memory limits, and its mounts. That setup needs root, so by default `sandboxd` runs as root.
+The AerolVM server, `sandboxd`, reads every API request. It also sets up each sandbox: its network, its firewall rules, its CPU and memory limits, and its mounts. That setup needs root. In **privilege mode single**, the mode of every install made before v0.7.9, `sandboxd` runs as root.
 
 **Privilege mode split** cuts that work in two. `sandboxd` runs as a normal user with no rights, user ID (uid) 65531. A small root helper, `aerolvm-rootd`, does the root work. `sandboxd` asks it over one local socket, and the helper checks every request against fixed rules before it acts. The code that reads requests from the network then holds no root rights at all.
 
-Use split when you run code from people you do not trust. Use it too when your security team asks that no internet-facing code runs as root. It is new in v0.7.8. The default is still `single`, the mode every earlier release used.
+Split is new in v0.7.8. From v0.7.9 it is the default for a new server from the installer and a new Kubernetes install, wherever it can run. Terraform clusters stay `single` unless you name `split`. An install made before v0.7.9 keeps its mode until you switch it. See [Which mode an install gets](#which-mode-an-install-gets).
 
 ## Before you start
 
 - **AerolVM v0.7.8 or later, with a signed helper.** Split runs only a helper signed with an AerolVM release key. The one exception is an install with `--build-from-source`: it runs the helper built from that checkout, which has no signature. See [Limits](#limits).
-- **The containerd engine.** Docker, and so every local install (`--local`), runs in `single` only. Split also needs containerd's pool of network namespaces turned on. The installer turns both on with `--with-containerd-engine`, and refuses split without that flag. The Helm chart turns both on. Terraform and Ansible refuse a config without them.
+- **The containerd engine.** Docker, and so every local install (`--local`), runs in `single` only. Split also needs containerd's pool of network namespaces turned on. The installer turns both on with `--with-containerd-engine`. Without that flag it installs `single` and says why, and it refuses `--privilege-mode split`. The Helm chart turns both on. Terraform and Ansible refuse a split config without them.
 - **The runtimes' fences left on.** Firecracker runs through its jailer, and V8 isolates in their jail. WebAssembly runs on the default engine, wazero, with each worker dropped to its own user. All three are the defaults.
-- **On Kubernetes, Firecracker off.** The chart does not run Firecracker in a split worker pod yet.
+- **On Kubernetes, Firecracker off.** The chart does not run Firecracker in a split worker pod yet. A new install with Firecracker on gets `single`.
 - **On Terraform, the module's one-line join.** See [A Terraform cluster](#a-terraform-cluster). The plan lists anything else split cannot run with.
 - **For image builds on a server, a kernel with ACLs on `/run`** (tmpfs ACLs, as Ubuntu and Amazon Linux have). Without them, sandboxes still work but builds fail.
 - **S3 mounts with their own keys.** See [What changes for your code](#what-changes-for-your-code).
@@ -182,13 +182,64 @@ The API is the same in both modes, and sandboxes look and act the same. One thin
 
 For a public bucket, add `--no-sign-request` to the mount's `extra_args` instead. [Attach cloud storage](/external-storage/) has the other mount rules.
 
+## Which mode an install gets
+
+From v0.7.9, a new server from the installer and a new Kubernetes install run split, where split can run. Where it cannot, they run `single` and say why. Terraform clusters stay `single` unless you name `split`. An install made before v0.7.9 keeps its mode. Nothing switches a running install for you.
+
+| Install | A new install | An install made before v0.7.9 | A new or replaced node in a running install | Firecracker |
+|---|---|---|---|---|
+| The installer, one server | `split` with `--with-containerd-engine`. Otherwise `single`, and the installer prints why. | Keeps its mode. The installer reads it from the server's files. | A machine with no AerolVM files is a new install: `split` with `--with-containerd-engine`. | Runs in split. |
+| Terraform | `single`, as before. Set `privilege_mode: "split"` for split. | Keeps its mode. | Gets the cluster's mode. | Runs in split. |
+| Ansible | Ansible installs nothing. It checks that each node runs the mode `config/cluster.yml` names. | The same. | The same. | Runs in split. |
+| Kubernetes (Helm chart) | `split`, unless a value needs `single`, such as Firecracker on, `SB_CONTAINER_ENGINE` set to another engine, or a root helper setting the chart sets itself (most `SB_ROOTD_` names) in `worker.extraEnv`. Then `single`, and the install notes give the reason. | `helm upgrade` keeps the workers' mode. | Gets the install's mode. | Needs `single`. |
+| The EKS one-click stack | `split`. With a Firecracker option on (Nitro or nested virtualization), `single`. | A stack update keeps the workers' mode. | Gets the stack's mode. Turning a Firecracker option on later makes new workers `single`. | Needs `single`. |
+
+On Kubernetes, these installs also get `single` from the default:
+
+- A render that cannot read the cluster, such as `helm template`. It cannot tell a new install from one made before v0.7.9. See the caution below.
+- A new install whose `worker.stateVolume` may hold a database from an earlier install: a claim that exists already, or a volume kind the chart cannot look into, such as `hostPath`. This happens when you reinstall over a claim you kept. A `single` worker wrote that database as root, and a split worker could not open it. On a new, empty volume, set `privilegeMode: split`.
+- A chart from a release built without AerolVM's release key, such as a fork's. Its helper is unsigned, and split would not start.
+
+To choose, `auto` reads the cluster. In the release's namespace it reads the worker StatefulSet, the `<release>-pod-templates` ConfigMap, the `kube-root-ca.crt` ConfigMap, and the claim `worker.stateVolume` names, if any (in cluster mode, the claim in the worker namespace). In a namespace that is not made yet, as with `helm install --create-namespace`, or one made seconds before, `kube-root-ca.crt` is not there yet, so it reads the `kube-system` Namespace instead. A user without those read rights gets an error from `helm install`: name the mode instead.
+
+`helm upgrade --dry-run=client`, and `helm diff upgrade` without `--dry-run=server`, render the chart without reading these objects. For a split install they show `single`. To preview an upgrade, use `--dry-run=server`: both take it.
+
+The installer picks `single` for a new server when any of these is true:
+
+- It runs the Docker engine: no `--with-containerd-engine`. Every local install (`--local`) is in this group.
+- It has `--no-buildkit-rootless`.
+- It installs a release with no signed helper: a release older than v0.7.9 (`--version`), or one built without AerolVM's release key. The installer checks for the helper's signature file before it changes anything.
+- User ID 65531, which split runs the server as, belongs to another user on the machine.
+
+To keep the old mode on a new install, name it:
+
+- the installer: `--privilege-mode single`;
+- the Helm chart: `privilegeMode: single`.
+
+Modes can differ between nodes. A cluster can run some nodes in `single` and some in `split`. A new server that joins a running cluster through the installer gets the default for a new machine. The installer installs the release the cluster runs, so if that release is older than v0.7.9, the new server gets `single`. To keep every node in one mode, pass `--privilege-mode` with the cluster's mode. Do that on a Terraform or Ansible cluster: Ansible refuses a node in another mode than `config/cluster.yml` names.
+
+<Aside type="caution" title="Argo CD and other tools that render with helm template">
+`helm template` cannot read your cluster, so it cannot tell a new install from one made before v0.7.9. With the default, `auto`, such a render gets `single`. For split on a new install, set `privilegeMode: split` in its values. To move a split install to such a tool, set `privilegeMode: split` first: otherwise its first sync renders `single`, and the workers made after it run `single`. `helm install` and `helm upgrade` read the cluster, and so does Flux, which runs them. They tell a new install from an old one. The EKS add-on sets `split` itself.
+</Aside>
+
+### What split by default means
+
+A server or Kubernetes install that the default makes split differs from a `single` one in these ways. [Other differences](#other-differences) has the details.
+
+- **Upgrades over the API.** `aerolvm upgrade apply` does not upgrade a split server. It lists the server as one to upgrade by hand. On that server, run the installer again, or `sudo sandboxd upgrade node`.
+- **gVisor moves on Kubernetes.** When a worker is replaced, a gVisor sandbox moves to another worker with its memory only if `worker.gvisor.checkpointMoves` is `true`. The default is off in split. Otherwise it is rebuilt or stopped, as its failover policy says.
+- **S3 mounts.** A mount must carry its own keys. It cannot use the server's cloud login, such as an EC2 instance role, unless an operator allows that.
+- **Image builds on a server.** Split builds with rootless BuildKit, which cannot see the images already on the machine. Every `FROM` image comes from its registry.
+
+If any of these matter to you, keep `single`: pass `--privilege-mode single` to the installer, or set `privilegeMode: single` in the chart's values. You can switch later; see [Switch a running install](#switch-a-running-install).
+
 ## Turn it on
 
 Split needs the containerd engine. A server on the Docker engine, which includes every local install (`--local`), runs in `single` only. Docker's socket is as good as root, and nothing can check what is sent to it.
 
 ### One server
 
-Add `--with-containerd-engine --privilege-mode split` to the [install command](/getting-started/installer-options/). The installer makes:
+On a new server from v0.7.9, `--with-containerd-engine` on the [install command](/getting-started/installer-options/) is enough. Add `--privilege-mode split` too if you want the installer to stop, not fall back to `single`, when split cannot run. On a server you installed before, `--privilege-mode split` switches it. The installer makes:
 
 - the `sandboxd` user (uid 65531), which the server runs as;
 - `aerolvm-rootd.service`, which runs the helper as root;
@@ -198,7 +249,7 @@ Split also runs image builds in rootless BuildKit: the image builder runs as a n
 
 ### A Terraform cluster
 
-Set `privilege_mode` in `config/cluster.yml`:
+Terraform's default stays `single`, so `aerolvm upgrade apply` keeps working on its nodes. For split, set `privilege_mode` in `config/cluster.yml`:
 
 ```yaml title="config/cluster.yml"
 container_engine: "containerd"
@@ -208,7 +259,7 @@ privilege_mode: "split"
 The module passes `--privilege-mode split` to the installer on every node. It needs the module's default join (`one_line_join = true`). A cluster built from a copy of the code (`Terraform/root`, through `scripts/terraform.sh`) has `one_line_join = false` by default, so split's plan fails there. Setting it to `true` on such a running cluster replaces every node. If you set something split cannot run with, `terraform plan` fails and lists each problem. The [Terraform README](https://github.com/aerol-ai/microvm/blob/main/Terraform/README.md#privilege-mode-split) has the full list.
 
 <Aside type="caution" title="Choose it before your first apply">
-This setting changes every node's setup. On a running cluster, Terraform then replaces every node, and the sandboxes on them are lost.
+This setting changes every node's setup. On a running cluster, Terraform then replaces every node, and the sandboxes on them are lost. So once you name a mode, keep it named. A file with no `privilege_mode` line means `single`: taking the line out of a split cluster's file replaces every node too.
 </Aside>
 
 ### An Ansible fleet
@@ -225,11 +276,11 @@ privilegeMode: split
 
 | Value | What it does |
 |---|---|
-| `single` | The default. The worker's `agent` container is privileged and does the root work itself. |
+| `auto` | The default from v0.7.9. `split` for a new install, unless a value needs `single`, such as Firecracker on. Then `single`, and the install notes give the reason. An upgrade keeps the mode the workers have now. A render that cannot read the cluster gets `single`, and so does a new install over a state volume that may hold an earlier install's database. |
+| `single` | The worker's `agent` container is privileged and does the root work itself. Every install made before v0.7.9 runs this way. |
 | `split` | The `agent` container runs as uid 65531 with no capabilities and a read-only root. The helper runs in the `runtime` container, which is privileged in both modes. |
-| `auto` | `split` for a new install, unless you turned on something split cannot run yet, such as Firecracker. An upgrade keeps the mode the workers have now. |
 
-`helm template` cannot see the cluster, so it renders `auto` as a new install. That is `split`, or `single` when you turned on something split cannot run yet, such as Firecracker. Every worker made after that would come up in that mode. So if a GitOps tool such as Argo CD or Flux renders the chart, set `single` or `split` yourself. [Security](/kubernetes/security/#privilege-mode) shows every container and folder in a split worker pod.
+`helm template` cannot read the cluster, so `auto` renders `single` there. If a tool such as Argo CD renders the chart that way, set `split` yourself for a new install. Flux runs `helm install` and `helm upgrade`, which read the cluster, so `auto` works there. The EKS add-on sets `split`. [Security](/kubernetes/security/#privilege-mode) shows every container and folder in a split worker pod.
 
 ## What runs in split
 
@@ -296,8 +347,7 @@ Bold numbers are over the budget. "Not kept" means our records have that run's p
 
 ## Limits
 
-- **The default stays `single`.** The chart's default will change to `auto` once a release ships a signed helper. The speed run it also waited for passed on 8 December (see [Speed](#speed)).
-- **Split needs a signed helper.** A release built without AerolVM's release key ships its helper unsigned, and split will not start with it. The installer stops. An install with `--build-from-source` is the exception: you trust the checkout you build, so the installer runs its unsigned helper, as it runs its `sandboxd`. On Kubernetes, the `agent` container stops and says `privilege mode split needs a signed root helper`.
+- **Split needs a signed helper.** A release built without AerolVM's release key ships its helper unsigned, and split will not start with it. With `--privilege-mode split`, the installer stops. With no `--privilege-mode`, it installs `single` and says why. An install with `--build-from-source` is the exception: you trust the checkout you build, so the installer runs its unsigned helper, as it runs its `sandboxd`. On Kubernetes, the `agent` container stops and says `privilege mode split needs a signed root helper`. The chart cannot check the image when it installs, so if you run images you built yourself, set `privilegeMode: single`.
 - **Some parts still run as root.** The helper, containerd, runc, gVisor (`runsc`) and the Firecracker jailer still run as root. On Kubernetes, the `runtime` container stays privileged in both modes.
 - **`sandboxd` still holds its sandboxes' secrets.** On its machine, it holds three things:
   - each sandbox's toolbox token, which lets it run commands there;
@@ -317,7 +367,7 @@ systemctl show -p User --value sandboxd
 systemctl is-active aerolvm-rootd
 ```
 
-The first line prints `sandboxd`, the second `active`. Run them on each node of a Terraform or Ansible cluster. On Ansible, `configure-ops.yml` also checks that each node runs the mode `config/cluster.yml` names.
+The first line prints `sandboxd`, the second `active`. Run them on each node of a Terraform or Ansible cluster. On Ansible, when `config/cluster.yml` names a mode, `configure-ops.yml` also checks that each node runs it.
 
 Each time `sandboxd` connects, the helper logs both versions, as `agent_version` and `helper_version`. Two different releases there mean an upgrade did not finish:
 
