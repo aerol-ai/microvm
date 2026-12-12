@@ -87,12 +87,20 @@ func HostApply(ctx context.Context, o HostApplyOptions) error {
 //
 // Whether a flag takes a value comes from its case arm, the same way
 // install.sh's parser decides: "shift 2" takes the next argument, any other
-// arm is a switch. A saved value the flag cannot carry is left out rather
-// than guessed at, and install.sh's own read of node.json applies it. The
-// case that needs this: a switch whose default depends on other settings
-// (NODE_SETTINGS kind "auto", such as ingress_proxy_routing) is saved as the
-// text "auto", and "--ingress-proxy-routing auto" made install.sh stop at
-// "Unknown argument: auto" on every --domain node.
+// arm is a switch. Two values a switch cannot carry are left out on purpose,
+// because leaving the switch out says the same: false, and "auto". A switch
+// whose default depends on other settings (NODE_SETTINGS kind "auto", such
+// as ingress_proxy_routing) is saved as the text "auto", and
+// "--ingress-proxy-routing auto" made install.sh stop at "Unknown argument:
+// auto" on every --domain node. An empty string or null is no value, like a
+// missing key; install.sh reads an empty value as the default too.
+//
+// Any other value the flag cannot carry ("yes" or 1 for a switch, true for
+// a value flag) fails, as it did before switches were told apart. Leaving
+// it out would lean on install.sh reading node.json itself, and install.sh
+// reads only /etc/sandboxd/node.json: from a file given with --node-json,
+// the value would be lost without a word. Every value install.sh itself
+// saves fits its flag (TestHostApplyArgsParseInTheRealInstallSh).
 func nodeSettingsArgs(path string, script []byte) ([]string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -128,25 +136,34 @@ func nodeSettingsArgs(path string, script []byte) ([]string, error) {
 		takesValue := strings.Contains(arm, "shift 2")
 		switch v := settings[k].(type) {
 		case bool:
-			// A false switch is the default; install.sh has no --no-*
-			// flags, and reads the false from node.json itself.
-			if v && !takesValue {
+			if takesValue {
+				return nil, fmt.Errorf("%s: %s takes a value, not %t", path, k, v)
+			}
+			// false is left out: most switches have no --no-<flag>, and
+			// --no-buildkit-rootless is refused in split mode, where the
+			// saved false is not.
+			if v {
 				args = append(args, flag)
 			}
 		case string:
 			if strings.ContainsAny(v, "\x00\n\r") {
 				return nil, fmt.Errorf("%s: %s holds a control character", path, k)
 			}
-			if v != "" && takesValue {
+			switch {
+			case v == "":
+			case takesValue:
 				args = append(args, flag, v)
+			case v != "auto":
+				return nil, fmt.Errorf("%s: %s is a switch: it takes true or false, not %q", path, k, v)
 			}
 		case json.Number:
 			if _, err := strconv.ParseInt(v.String(), 10, 64); err != nil {
 				return nil, fmt.Errorf("%s: %s is not a whole number", path, k)
 			}
-			if takesValue {
-				args = append(args, flag, v.String())
+			if !takesValue {
+				return nil, fmt.Errorf("%s: %s is a switch: it takes true or false, not %s", path, k, v)
 			}
+			args = append(args, flag, v.String())
 		case nil:
 		default:
 			return nil, fmt.Errorf("%s: %s is not a string, number or true/false", path, k)
