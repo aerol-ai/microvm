@@ -94,26 +94,42 @@ func TestHostApplyRunsTheScriptWithBash(t *testing.T) {
 
 // A saved value goes on the command line only in the shape its flag takes,
 // read from the flag's case arm the way install.sh's parser reads it. A
-// value the flag cannot carry is left out: install.sh reads node.json itself.
+// switch's false and "auto" are left out on purpose: leaving the switch out
+// means the same. Any other value the flag cannot carry fails, because with
+// --node-json <other path> install.sh never reads that file, and a value
+// left out would be lost without a word.
 func TestNodeSettingsArgsFollowTheFlagShape(t *testing.T) {
 	cases := []struct {
-		name string
-		node string
-		want []string
+		name    string
+		node    string
+		want    []string
+		wantErr string
 	}{
-		{name: "auto switch", node: `{"with_isolate": "auto"}`},
-		{name: "switch saved as text", node: `{"with_gvisor": "true"}`},
-		{name: "number for a switch", node: `{"with_gvisor": 1}`},
-		{name: "true for a value flag", node: `{"domain": true}`},
 		{name: "switch on", node: `{"with_gvisor": true}`, want: []string{"--with-gvisor"}},
+		{name: "switch off", node: `{"with_gvisor": false}`},
+		{name: "auto switch", node: `{"with_isolate": "auto"}`},
 		{name: "value", node: `{"domain": "sb.example.com"}`, want: []string{"--domain", "sb.example.com"}},
+		{name: "value auto is text", node: `{"domain": "auto"}`, want: []string{"--domain", "auto"}},
 		{name: "number", node: `{"idle_timeout_min": 0}`, want: []string{"--idle-timeout-min", "0"}},
+		{name: "empty value", node: `{"domain": "", "with_gvisor": ""}`},
+		{name: "null", node: `{"domain": null, "with_gvisor": null}`},
+		{name: "text for a switch", node: `{"with_gvisor": "yes"}`, wantErr: `with_gvisor is a switch: it takes true or false, not "yes"`},
+		{name: "switch saved as text", node: `{"with_gvisor": "true"}`, wantErr: `with_gvisor is a switch: it takes true or false, not "true"`},
+		{name: "number for a switch", node: `{"with_gvisor": 1}`, wantErr: "with_gvisor is a switch: it takes true or false, not 1"},
+		{name: "true for a value flag", node: `{"domain": true}`, wantErr: "domain takes a value, not true"},
+		{name: "false for a value flag", node: `{"domain": false}`, wantErr: "domain takes a value, not false"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			node := filepath.Join(t.TempDir(), "node.json")
+			node := filepath.Join(t.TempDir(), "other.json")
 			writeFile(t, node, []byte(tc.node))
 			got, err := nodeSettingsArgs(node, []byte(fakeInstallSh))
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != node+": "+tc.wantErr {
+					t.Fatalf("args = %q, err = %v, want error %q", got, err, tc.wantErr)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -166,19 +182,26 @@ func TestHostApplyArgsParseInTheRealInstallSh(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, auto := range []string{`"auto"`, "true", "false"} {
-		t.Run(auto, func(t *testing.T) {
+	// Every value write_node_settings saves for each kind: a string kind as
+	// text ("" when unset), a bool as true or false, an auto as "auto", true
+	// or false. None may fail host apply, or an upgrade fails on that node.
+	for _, tc := range []struct{ name, str, boolean, auto string }{
+		{name: "auto", str: `"x"`, boolean: "true", auto: `"auto"`},
+		{name: "on", str: `"x"`, boolean: "true", auto: "true"},
+		{name: "off", str: `""`, boolean: "false", auto: "false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			var b strings.Builder
 			b.WriteString(`{"format": 1`)
 			for _, e := range nodeSettingRe.FindAllSubmatch(scripts.InstallSh, -1) {
 				key := strings.ReplaceAll(strings.TrimPrefix(string(e[1]), "--"), "-", "_")
-				value := `"x"`
+				value := tc.str
 				switch string(e[2]) {
 				case "bool":
-					value = "true"
+					value = tc.boolean
 				case "auto":
-					value = auto
+					value = tc.auto
 				}
 				fmt.Fprintf(&b, ",\n  %q: %s", key, value)
 			}
