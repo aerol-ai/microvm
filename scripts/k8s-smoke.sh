@@ -19,23 +19,54 @@ port="${AEROL_SMOKE_PORT:-21290}"
 root="$(git rev-parse --show-toplevel)"
 k() { kubectl --context "kind-$cluster" -n "$namespace" "$@"; }
 
+# start_forward VAR SVC PORTS: start `kubectl port-forward svc/SVC PORTS` in
+# the background and keep its PID in VAR (pf or epf). kubectl itself is the
+# background job, not k around it: bash runs a function in a subshell, so
+# $! was that subshell, and killing it left kubectl holding the local port.
+start_forward() {
+  kubectl --context "kind-$cluster" -n "$namespace" port-forward "svc/$2" "$3" >/dev/null 2>&1 &
+  printf -v "$1" '%s' "$!"
+}
+# stop_forward VAR: stop the port-forward whose PID is in VAR, one this
+# script started, and wait for it, so its local port is free again.
+stop_forward() {
+  local pid="${!1}"
+  printf -v "$1" '%s' ""
+  [[ -n "$pid" ]] || return 0
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+# forward_until VAR SVC PORTS CHECK: start a port-forward and run CHECK once
+# a second until it passes, for up to 60 s. A port-forward exits when its
+# pod goes away, and right after `make k8s-dev` replaced the pod it can
+# attach to the old one and stay up while nothing answers through it. So
+# start it again when it exited, and also after 10 failed checks in a row.
+forward_until() {
+  local var="$1" svc="$2" ports="$3" check="$4" failed=0
+  start_forward "$var" "$svc" "$ports"
+  for _ in $(seq 1 60); do
+    "$check" && return 0
+    failed=$((failed + 1))
+    if ! kill -0 "${!var}" 2>/dev/null || ((failed >= 10)); then
+      stop_forward "$var"
+      start_forward "$var" "$svc" "$ports"
+      failed=0
+    fi
+    sleep 1
+  done
+}
+
 tmp="$(mktemp -d)"
+# The port-forwards' PIDs, set and read by name (start_forward, stop_forward).
+# shellcheck disable=SC2034
 pf="" epf=""
-trap 'for p in $pf $epf; do kill "$p" 2>/dev/null; done; rm -rf "$tmp"' EXIT
+trap 'stop_forward pf; stop_forward epf; rm -rf "$tmp"' EXIT
 (cd "$root" && go build -o "$tmp/aerolvm" ./cmd/aerolvm)
-# A port-forward exits when its pod goes away, and right after `make
-# k8s-dev` replaced the pod it can still pick the old one: start it again
-# until the API answers.
-forward_api() { k port-forward svc/aerolvm "$port:21212" >/dev/null 2>&1 & pf=$!; }
-forward_api
 export SB_API_URL="http://127.0.0.1:$port"
 SB_PAT_TOKEN="$(k get secret aerolvm-api-token -o jsonpath='{.data.SB_PAT_TOKEN}' | base64 -d)"
 export SB_PAT_TOKEN
-for _ in $(seq 1 60); do
-  "$tmp/aerolvm" health >/dev/null 2>&1 && break
-  kill -0 "$pf" 2>/dev/null || forward_api
-  sleep 1
-done
+api_ok() { "$tmp/aerolvm" health >/dev/null 2>&1; }
+forward_until pf aerolvm "$port:21212" api_ok
 "$tmp/aerolvm" health >/dev/null || { echo "k8s-smoke: the API never answered through kubectl port-forward" >&2; exit 1; }
 
 pod_ip="$(k get pod aerolvm-0 -o jsonpath='{.status.podIP}')"
@@ -74,16 +105,11 @@ k delete pod aerolvm-violation --wait=false >/dev/null
 
 if k get svc aerolvm-edge >/dev/null 2>&1; then
   edge_port="${AEROL_SMOKE_EDGE_PORT:-21291}"
-  forward_edge() { k port-forward svc/aerolvm-edge "$edge_port:443" >/dev/null 2>&1 & epf=$!; }
-  forward_edge
   domain="$(k get pod aerolvm-0 -o jsonpath='{.spec.containers[?(@.name=="agent")].env[?(@.name=="SB_DOMAIN")].value}')"
   https() { curl -sk --max-time 10 --resolve "$1:$edge_port:127.0.0.1" "https://$1:$edge_port${2:-/}"; }
   served() { openssl s_client -connect "127.0.0.1:$edge_port" -servername "$domain" </dev/null 2>/dev/null | openssl x509 -noout -serial 2>/dev/null; }
-  for _ in $(seq 1 60); do
-    https "$domain" /health | grep -q '"status":"ok"' && break
-    kill -0 "$epf" 2>/dev/null || forward_edge
-    sleep 1
-  done
+  edge_ok() { https "$domain" /health | grep -q '"status":"ok"'; }
+  forward_until epf aerolvm-edge "$edge_port:443" edge_ok
   https "$domain" /health | grep -q '"status":"ok"' || { echo "k8s-smoke: the API does not answer at https://$domain" >&2; exit 1; }
   echo "k8s-smoke: the API answers at https://$domain"
 
@@ -117,10 +143,10 @@ if k get svc aerolvm-edge >/dev/null 2>&1; then
   [[ "$restarts" =~ ^(0 )+$ ]] || { echo "k8s-smoke: containers restarted ($restarts) for the new certificate" >&2; exit 1; }
   echo "k8s-smoke: the renewed certificate served after $(( $(date +%s) - start )) s with no restart"
   [[ "$(https "$link")" == hello ]] || { echo "k8s-smoke: the sandbox link failed after the renewal" >&2; exit 1; }
-  kill "$epf"; epf=""
+  stop_forward epf
 fi
 
-kill "$pf"; pf=""
+stop_forward pf
 start=$(date +%s)
 if ! k delete pod aerolvm-0 --wait=true --timeout=90s >/dev/null; then
   echo "k8s-smoke: the worker pod did not go away with sandboxes running (finding F8)" >&2
