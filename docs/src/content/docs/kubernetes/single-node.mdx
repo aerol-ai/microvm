@@ -188,7 +188,7 @@ worker:
 
 Each value is a Kubernetes volume source, so any kind works. Without `emptyDir: null`, Helm keeps the default `emptyDir` beside your claim, and Kubernetes refuses the pod.
 
-A state claim that exists before `helm install` may hold a database from an earlier install. So with the default `privilegeMode: auto`, such an install runs `single`, and its notes say why. On a new, empty claim, set `privilegeMode: split` for [split](/kubernetes/security/#privilege-mode). Avoid `hostPath`: [`aerolvm k8s verify`](/kubernetes/security/#check-a-live-install) fails an install that mounts a folder from the node.
+A state claim that exists before `helm install` may hold a database from an earlier install. So with the default `privilegeMode: auto`, such an install runs `single`, and its notes say why. This holds even when no pod has used the claim yet. Kubernetes may give a new claim a volume that an admin made or kept, with an old database on it, and the chart cannot see which volume it will get. If the claim is new and empty, or one a split worker used, set `privilegeMode: split` for [split](/kubernetes/security/#privilege-mode). Avoid `hostPath`: [`aerolvm k8s verify`](/kubernetes/security/#check-a-live-install) fails an install that mounts a folder from the node.
 
 ## Upgrade
 
