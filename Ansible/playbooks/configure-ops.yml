@@ -254,6 +254,10 @@
       failed_when: false
       check_mode: false
 
+    # The usual cause is a node added by hand: from v0.7.9, install.sh makes
+    # a new node split when it has --with-containerd-engine and no
+    # --privilege-mode, whatever mode the fleet runs. So the message names
+    # both ways out (ansible_privilege_mode_test.go).
     - name: Refuse a node whose privilege mode is not cluster.yml's
       vars:
         sandboxd_node_privilege_mode: "{{ sandboxd_current_privilege_mode.stdout | default('') | trim | default('single', true) }}"
@@ -262,10 +266,14 @@
           - sandboxd_node_privilege_mode == sandboxd_privilege_mode
         fail_msg: >-
           {{ inventory_hostname }} runs in privilege mode {{ sandboxd_node_privilege_mode }}
-          and config/cluster.yml asks for {{ sandboxd_privilege_mode }}. Switch it with
-          install.sh --privilege-mode {{ sandboxd_privilege_mode }} on the node (it makes
-          the users, both units and the root helper, and moves the files' owners), then
-          run this play again.
+          and config/cluster.yml asks for {{ sandboxd_privilege_mode }}.
+          {% if sandboxd_node_privilege_mode == 'split' %}From v0.7.9, install.sh makes a new
+          node split when it has --with-containerd-engine and no --privilege-mode.
+          {% endif %}To fix it, run install.sh on the node again with --privilege-mode
+          {{ sandboxd_privilege_mode }} and the node's other flags (it makes the users, both
+          units and the root helper, and moves the files' owners). Or, if every node runs
+          {{ sandboxd_node_privilege_mode }}, set privilege_mode: "{{ sandboxd_node_privilege_mode }}"
+          in config/cluster.yml. Then run this play again.
 
     # SB_NODE_ID is identity: the Raft member id and the node:<id> certificate
     # SAN in a cluster, and the witness key on every node. Read the value the

@@ -272,6 +272,130 @@ func TestAnsiblePrivilegeWiring(t *testing.T) {
 	}
 }
 
+// configure-ops.yml refuses a node whose mode is not the one cluster.yml
+// names, and its message names both ways out: install.sh on the node again
+// with the file's mode, or the file set to the node's mode. The common case
+// is a node added by hand with install.sh --with-containerd-engine and no
+// --privilege-mode, which install.sh makes split from v0.7.9 while the
+// fleet's file says single; the message says that too. The wording is read
+// from the playbook always (CI has no Ansible); with ansible-playbook on
+// PATH the two tasks also run, against a sandboxd.env per node.
+func TestAnsibleRefusesANodeInAnotherMode(t *testing.T) {
+	const (
+		readTask   = "Read the privilege mode this node runs in"
+		refuseTask = "Refuse a node whose privilege mode is not cluster.yml's"
+	)
+	play := configureOpsPlay(t)
+	var read, refuse map[string]any
+	for _, task := range play.PreTasks {
+		switch task["name"] {
+		case readTask:
+			read = task
+		case refuseTask:
+			if read == nil {
+				t.Fatalf("configure-ops.yml refuses a node's mode before it reads it")
+			}
+			refuse = task
+		}
+	}
+	if read == nil || refuse == nil {
+		t.Fatalf("configure-ops.yml's pre_tasks lack %q or %q", readTask, refuseTask)
+	}
+	assert, _ := refuse["ansible.builtin.assert"].(map[string]any)
+	msg, _ := assert["fail_msg"].(string)
+	for _, want := range []string{
+		"--privilege-mode {{ sandboxd_privilege_mode }}",
+		`privilege_mode: "{{ sandboxd_node_privilege_mode }}"`,
+		"config/cluster.yml",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("the refusal does not name %q:\n%s", want, msg)
+		}
+	}
+
+	playbook, err := exec.LookPath("ansible-playbook")
+	if err != nil {
+		t.Skip("ansible-playbook not on PATH: the refusal's wording was checked, not run")
+	}
+	type node struct{ env, cluster string }
+	nodes := map[string]node{
+		// install.sh --with-containerd-engine with no --privilege-mode, in a
+		// fleet whose file says single.
+		"split_node_single_fleet": {"SB_PAT_TOKEN=x\nSB_PRIVILEGE_MODE=split\n", "single"},
+		"single_node_split_fleet": {"SB_PAT_TOKEN=x\n", "split"},
+		"split_node_split_fleet":  {"SB_PAT_TOKEN=x\nSB_PRIVILEGE_MODE=split\n", "split"},
+	}
+	dir := t.TempDir()
+	var inventory strings.Builder
+	for name, n := range nodes {
+		fmt.Fprintf(&inventory, "%s ansible_connection=local\n", name)
+		env := filepath.Join(dir, name+".env")
+		writeFile(t, env, n.env)
+		writeYAML(t, filepath.Join(dir, "host_vars", name+".yml"), map[string]any{"privilege_mode": n.cluster, "sandboxd_env_file": env})
+	}
+	writeFile(t, filepath.Join(dir, "hosts.ini"), inventory.String())
+	writeYAML(t, filepath.Join(dir, "play.yml"), []any{map[string]any{
+		"hosts": "all", "gather_facts": false,
+		"vars": map[string]any{"sandboxd_privilege_mode": play.Vars["sandboxd_privilege_mode"]},
+		"tasks": []any{
+			map[string]any{
+				"block":  []any{read, refuse},
+				"rescue": []any{map[string]any{"ansible.builtin.set_fact": map[string]any{"refused": "{{ ansible_failed_result.msg }}"}}},
+			},
+			map[string]any{"ansible.builtin.debug": map[string]any{"msg": "RESULT {{ inventory_hostname }} {{ refused | default('') }}|END"}},
+		},
+	}})
+	writeFile(t, filepath.Join(dir, "ansible.cfg"), "[defaults]\nhost_key_checking = False\nretry_files_enabled = False\n"+
+		"local_tmp = "+filepath.Join(dir, "tmp")+"\n[inventory]\nenable_plugins = ini\n")
+	cmd := exec.Command(playbook, "-i", "hosts.ini", "play.yml")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "ANSIBLE_CONFIG="+filepath.Join(dir, "ansible.cfg"),
+		"ANSIBLE_HOME="+filepath.Join(dir, "home"), "ANSIBLE_NOCOLOR=1", "ANSIBLE_FORCE_COLOR=0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("ansible-playbook: %v\n%s", err, out)
+	}
+	got := map[string]string{}
+	// debug prints its msg as a JSON string, so a quote comes out as \".
+	for _, m := range regexp.MustCompile(`RESULT (\S+) ([^|]*)\|END`).FindAllStringSubmatch(string(out), -1) {
+		got[m[1]] = strings.ReplaceAll(m[2], `\"`, `"`)
+	}
+	for name, tc := range map[string]struct{ want, not []string }{
+		"split_node_single_fleet": {want: []string{
+			"split_node_single_fleet runs in privilege mode split and config/cluster.yml asks for single.",
+			"From v0.7.9, install.sh makes a new node split when it has --with-containerd-engine and no --privilege-mode.",
+			"run install.sh on the node again with --privilege-mode single",
+			`if every node runs split, set privilege_mode: "split" in config/cluster.yml.`,
+		}},
+		"single_node_split_fleet": {want: []string{
+			"runs in privilege mode single and config/cluster.yml asks for split.",
+			"run install.sh on the node again with --privilege-mode split",
+			`if every node runs single, set privilege_mode: "single" in config/cluster.yml.`,
+		}, not: []string{"From v0.7.9"}},
+		"split_node_split_fleet": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			msg, ok := got[name]
+			if !ok {
+				t.Fatalf("no result for %s:\n%s", name, out)
+			}
+			if len(tc.want) == 0 && msg != "" {
+				t.Fatalf("a node in the file's mode was refused: %s", msg)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(msg, w) {
+					t.Errorf("the refusal lacks %q:\n%s", w, msg)
+				}
+			}
+			for _, n := range tc.not {
+				if strings.Contains(msg, n) {
+					t.Errorf("the refusal says %q:\n%s", n, msg)
+				}
+			}
+		})
+	}
+}
+
 // splitPlaybooks are the playbooks that run on a split node and write files.
 var splitPlaybooks = []string{"configure-ops.yml", "stage-wasm-modules.yml"}
 

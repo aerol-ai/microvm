@@ -216,7 +216,7 @@ To keep the old mode on a new install, name it:
 - the installer: `--privilege-mode single`;
 - the Helm chart: `privilegeMode: single`.
 
-Modes can differ between nodes. A cluster can run some nodes in `single` and some in `split`. A new server that joins a running cluster through the installer gets the default for a new machine. The installer installs the release the cluster runs, so if that release is older than v0.7.9, the new server gets `single`. To keep every node in one mode, pass `--privilege-mode` with the cluster's mode. Do that on a Terraform or Ansible cluster: Ansible refuses a node in another mode than `config/cluster.yml` names.
+Modes can differ between nodes. A cluster can run some nodes in `single` and some in `split`. A new server that joins a running cluster through the installer gets the default for a new machine. The installer installs the release the cluster runs, so if that release is older than v0.7.9, the new server gets `single`. To keep every node in one mode, pass `--privilege-mode` with the cluster's mode, before the word `join` in the join command. Do that on a Terraform or Ansible cluster: Ansible refuses a node in another mode than `config/cluster.yml` names.
 
 <Aside type="caution" title="Argo CD and other tools that render with helm template">
 `helm template` cannot read your cluster, so it cannot tell a new install from one made before v0.7.9. With the default, `auto`, such a render gets `single`. For split on a new install, set `privilegeMode: split` in its values. To move a split install to such a tool, set `privilegeMode: split` first: otherwise its first sync renders `single`, and the workers made after it run `single`. `helm install` and `helm upgrade` read the cluster, and so does Flux, which runs them. They tell a new install from an old one. The EKS add-on sets `split` itself.
@@ -279,6 +279,8 @@ privilegeMode: split
 |---|---|
 | `auto` | The default from v0.7.9. `split` for a new install, unless a value needs `single`, such as Firecracker on. Then `single`, and the install notes give the reason. An upgrade keeps the mode the workers have now. A render that cannot read the cluster gets `single`, and so does a new install over a state volume that may hold an earlier install's database. |
 | `single` | The worker's `agent` container is privileged and does the root work itself. Every install made before v0.7.9 runs this way. |
+When you add a node with the installer, pass `--privilege-mode` with the mode `config/cluster.yml` names, `single` or `split`. Without it, a new node with `--with-containerd-engine` gets split from v0.7.9, and `configure-ops.yml` refuses it in a `single` fleet. The refusal names both ways out: run the installer on that node again with the file's mode, or change the file if every node runs the node's mode.
+
 | `split` | The `agent` container runs as uid 65531 with no capabilities and a read-only root. The helper runs in the `runtime` container, which is privileged in both modes. |
 
 `helm template` cannot read the cluster, so `auto` renders `single` there. If a tool such as Argo CD renders the chart that way, set `split` yourself for a new install. Flux runs `helm install` and `helm upgrade`, which read the cluster, so `auto` works there. The EKS add-on sets `split`. [Security](/kubernetes/security/#privilege-mode) shows every container and folder in a split worker pod.
