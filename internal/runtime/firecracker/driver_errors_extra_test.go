@@ -80,6 +80,19 @@ func TestOciImageRefFor(t *testing.T) {
 		{"docker://ubuntu", "docker://ubuntu"},
 		{"oci-archive:/path/to/archive", "oci-archive:/path/to/archive"},
 		{"ubuntu", "docker://ubuntu"},
+		// Unchanged since the driver reads transports through
+		// dockerpkg.SplitImageTransport: only docker:// and oci-archive:
+		// pass through.
+		{"docker:///abs", "docker:///abs"},
+		{"oci-archive://srv/app.tar", "oci-archive://srv/app.tar"},
+		{"oci-archive:/x://y", "oci-archive:/x://y"},
+		{"docker:27-dind", "docker://docker:27-dind"},
+		{"dir:/etc", "docker://dir:/etc"},
+		{"docker-daemon:alpine", "docker://docker-daemon:alpine"},
+		{"DOCKER://ubuntu", "docker://DOCKER://ubuntu"},
+		{"https://ghcr.io/org/app", "docker://https://ghcr.io/org/app"},
+		{"docker://", "docker://docker://"},
+		{"oci-archive:", "docker://oci-archive:"},
 	}
 	for _, tc := range tests {
 		if got := ociImageRefFor(tc.in); got != tc.out {

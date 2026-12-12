@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/jsbundle"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/volumes"
@@ -18,8 +19,10 @@ import (
 // stuck-placement reassign, a move, a WASM import) reads the spec the
 // sandbox's last owner replicated, with no caller behind it. Some settings
 // only a host-capable caller (the operator, an admin) may set: raw mounts,
-// which run on the host; and a WASM module or JS bundle read from a host
-// path. The rebuilding node runs its create without host powers
+// which run on the host; a WASM module or JS bundle read from a host path;
+// and a Firecracker cold boot from an image read off the host (a transport
+// other than a registry's, such as "oci-archive:<file>"). The rebuilding
+// node runs its create without host powers
 // (controlplane.ContextWithoutHostPowers), so it refuses those settings
 // instead of taking them on the last owner's word, and says so
 // (ErrHostOnlySpec). A platform volume is not one: the replicated spec
@@ -38,7 +41,7 @@ import (
 // ErrHostOnlySpec is a rebuild refused because the sandbox has settings
 // only its original owner may run (see above). It is permanent for the
 // node that returned it: the owner watcher does not retry or move it.
-var ErrHostOnlySpec = errors.New("cluster: the sandbox has host-only settings (raw mounts, or a module or bundle read from a host path), which are not rebuilt on another node")
+var ErrHostOnlySpec = errors.New("cluster: the sandbox has host-only settings (raw mounts, a module or bundle read from a host path, or a Firecracker image read off the host), which are not rebuilt on another node")
 
 // FailoverRefusalReasonHostOnly names a move or rebuild refused because of
 // ErrHostOnlySpec.
@@ -47,9 +50,11 @@ const FailoverRefusalReasonHostOnly = "host_only_settings"
 // HostOnlySettings lists the settings in p's spec that rule out a rebuild
 // on another node, as far as anyone can tell without that node's volume and
 // module configuration: a mount that is not shaped like one of the
-// sandbox's own platform volumes, and a WASM module or JS bundle reference
-// that is a host path. The node that rebuilds checks again with its own
-// configuration; this is the leader's filter for where it moves sandboxes.
+// sandbox's own platform volumes, a WASM module or JS bundle reference
+// that is a host path, and a Firecracker cold boot whose image or image
+// registry ref is not a registry name (FirecrackerColdBoot). The node that
+// rebuilds checks again with its own configuration; this is the leader's
+// filter for where it moves sandboxes.
 func HostOnlySettings(p Placement) []string {
 	spec := p.Spec
 	if spec == nil {
@@ -69,6 +74,9 @@ func HostOnlySettings(p Placement) []string {
 			break
 		}
 	}
+	if FirecrackerColdBoot(*spec) && (!docker.IsRegistryImageRef(spec.Image) || !docker.IsRegistryImageRef(spec.ImageRegistryRef)) {
+		out = append(out, "image")
+	}
 	ref := models.ModuleRefForCreate(*spec)
 	switch strings.TrimSpace(spec.Runtime) {
 	case models.RuntimeWasm:
@@ -82,6 +90,17 @@ func HostOnlySettings(p Placement) []string {
 		}
 	}
 	return out
+}
+
+// FirecrackerColdBoot reports a Firecracker cold boot: the only create that
+// hands its image (and, for a snapshot this node does not hold, its image
+// registry ref) to skopeo, which reads any transport but a registry's off
+// the host. A template create boots the template and reads no image; a
+// WASM module ref ("oci://...") or an isolate bundle in Image is read by its
+// own runtime. An empty runtime is the node's default, which is never
+// Firecracker (config refuses SB_CONTAINER_RUNTIME=firecracker).
+func FirecrackerColdBoot(spec models.CreateSandboxRequest) bool {
+	return models.IsFirecracker(strings.TrimSpace(spec.Runtime)) && strings.TrimSpace(spec.TemplateID) == ""
 }
 
 // hostPathModuleRef reports whether a WASM module reference names a host

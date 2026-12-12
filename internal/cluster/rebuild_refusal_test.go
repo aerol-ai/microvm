@@ -49,6 +49,17 @@ func TestHostOnlySettings(t *testing.T) {
 		{"a wasm keyword", owner, &models.CreateSandboxRequest{Runtime: models.RuntimeWasm, ModuleRef: "python"}, ""},
 		{"a js bundle from a file", owner, &models.CreateSandboxRequest{Runtime: models.RuntimeIsolate, ModuleRef: "file:///srv/w.js"}, "module_ref"},
 		{"a js bundle by digest", owner, &models.CreateSandboxRequest{Runtime: models.RuntimeIsolate, ModuleRef: "sha256:abc"}, ""},
+		{"a registry image behind docker://", owner, &models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "docker://alpine:3.20"}, ""},
+		{"an image read off the host", owner, &models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "oci-archive:/srv/app.tar"}, "image"},
+		{"an operator's image read off the host", "", &models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "oci-archive:/srv/app.tar"}, "image"},
+		{"a registry ref read off the host", owner, &models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "alpine", ImageRegistryRef: "dir:/srv/tree"}, "image"},
+		{"no runtime: the node's default container runtime", owner, &models.CreateSandboxRequest{Image: "oci-archive:/srv/app.tar"}, ""},
+		{"a nitro cold boot read off the host", owner, &models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro, Image: "oci-archive:/srv/app.tar"}, "image"},
+		// Read by no skopeo: a template boots the template, a WASM module
+		// ref is the WASM runtime's.
+		{"a template's archive source image", owner, &models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, TemplateID: "py311", Image: "oci-archive:/srv/py311.tar"}, ""},
+		{"a wasm module ref as the image", owner, &models.CreateSandboxRequest{Runtime: models.RuntimeWasm, Image: "oci://r.example/m:1", ModuleRef: "oci://r.example/m:1", ImageRegistryRef: "oci://r.example/m:1"}, ""},
+		{"a container image read off the host", owner, &models.CreateSandboxRequest{Runtime: models.RuntimeDocker, Image: "oci-archive:/srv/app.tar"}, ""},
 	} {
 		got := strings.Join(HostOnlySettings(Placement{OwnerRef: tc.owner, Spec: tc.spec}), ",")
 		if got != tc.want {

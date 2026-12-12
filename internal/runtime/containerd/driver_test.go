@@ -1,9 +1,14 @@
 package containerd
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	dockerpkg "github.com/aerol-ai/microvm/pkg/docker"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 func TestFromDaemonConfigLogDirFollowsRunDir(t *testing.T) {
@@ -42,10 +47,59 @@ func TestRegistryHost(t *testing.T) {
 		{"ghcr.io/org/app:v1", "ghcr.io"},
 		{"localhost:5000/app", "localhost:5000"},
 		{"registry.example.com:443/team/app@sha256:abc", "registry.example.com:443"},
+		// The cluster pull credential's reading (distribution/reference's):
+		// an upper-case first segment is a host.
+		{"AOCR/cluster/c1/snapshots/app:latest", "AOCR"},
+		{"LOCALHOST/team/app", "LOCALHOST"},
+		{"docker://aocr.test/team/app", "aocr.test"},
+		{"oci-archive:/srv/app.tar", ""},
 	}
 	for _, tc := range cases {
 		if got := registryHost(tc.ref); got != tc.want {
 			t.Errorf("registryHost(%q) = %q, want %q", tc.ref, got, tc.want)
+		}
+	}
+}
+
+// A pull or push credential goes to the ref's own registry host alone, compared
+// without case, and to no host at all when the ref names none. Every ref
+// the cluster pull credential is presented for names the host it is
+// scoped to here.
+func TestRegistryCredsScopedToTheRefHost(t *testing.T) {
+	a := &models.RegistryAuth{Server: "AOCR", Username: "c1", Password: "pat"}
+	for _, tc := range []struct {
+		refHost, host string
+		want          bool
+	}{
+		{"aocr.test", "aocr.test", true},
+		{"AOCR", "aocr", true},
+		{"aocr.test", "cdn.example.com", false},
+		{"", "aocr.test", false},
+		{"", "", false},
+	} {
+		user, pass, err := scopedRegistryCreds(tc.refHost, a)(tc.host)
+		if err != nil || (user != "") != tc.want || (tc.want && pass != "pat") {
+			t.Errorf("scopedRegistryCreds(%q)(%q) = (%q, %q, %v), want creds %v", tc.refHost, tc.host, user, pass, err, tc.want)
+		}
+	}
+	pat := filepath.Join(t.TempDir(), "pat")
+	if err := os.WriteFile(pat, []byte("tok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		hosts []string
+		ref   string
+	}{
+		{[]string{"aocr"}, "AOCR/cluster/c1/snapshots/tenant-x/app:latest"},
+		{[]string{"localhost"}, "LOCALHOST/cluster/c1/snapshots/tenant-x/app:latest"},
+		{[]string{"aocr.aerol.ai"}, "AOCR.AEROL.AI/cluster/c1/snapshots/tenant-x/app:latest"},
+	} {
+		auth, err := dockerpkg.NewAOCRPullAuth(tc.hosts, "c1", pat).Resolve(tc.ref)
+		if err != nil || auth == nil {
+			t.Fatalf("Resolve(%q) = %+v, %v", tc.ref, auth, err)
+		}
+		if h := registryHost(tc.ref); h == "" || !strings.EqualFold(h, auth.Server) {
+			t.Errorf("%q: credential for %q scoped to %q", tc.ref, auth.Server, h)
 		}
 	}
 }

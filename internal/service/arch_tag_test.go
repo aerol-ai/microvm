@@ -104,6 +104,9 @@ func TestClusterArtifactRefRequiresArchGuard(t *testing.T) {
 		{"aocr.test/cluster/c1/_imported/ghcr/org/img:latest--idle-90d", false},
 		{"aocr.test/team/app:latest", false},
 		{"ubuntu:22.04", false},
+		// Read as the engines read it (docker.ParseRegistryRepo).
+		{"AOCR/cluster/c1/snapshots/snap:latest", true},
+		{"oci-archive:aocr.test/cluster/c1/snapshots/snap.tar", false},
 	}
 	for _, tc := range cases {
 		if got := clusterArtifactRefRequiresArchGuard(tc.ref); got != tc.want {

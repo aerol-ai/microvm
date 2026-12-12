@@ -153,6 +153,29 @@ func TestHostCapableGates(t *testing.T) {
 			if gone := os.IsNotExist(statErr); gone != tc.host {
 				t.Errorf("staged module reclaimed = %v, host %v", gone, tc.host)
 			}
+
+			// Gate 7: a Firecracker cold boot from an image read off the
+			// host (an oci-archive: or other non-registry transport, which
+			// the driver hands to skopeo inside sandboxd), and a snapshot
+			// row a later create follows (service.go createFirecrackerSandbox
+			// and RegisterSnapshot, through image_distribution.go
+			// requireRegistryImage). A registry image is everyone's.
+			isvc, _, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+			fc := &recordingRuntime{createErr: errors.New("driver reached")}
+			isvc.cfg.EnableFirecracker = true
+			isvc.SetFirecrackerRuntime(fc)
+			_, err = isvc.CreateSandbox(tc.ctx, models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "oci-archive:/srv/app.tar"})
+			if reached := fc.createCalls > 0; reached != tc.host || (!tc.host && !errors.Is(err, store.ErrNotFound)) {
+				t.Errorf("firecracker cold boot from an image read off the host: err = %v, driver reached %v, host %v", err, reached, tc.host)
+			}
+			_, err = isvc.RegisterSnapshot(tc.ctx, &models.SandboxSnapshot{Name: "gate7", Image: "oci-archive:/srv/app.tar"})
+			if tc.host != (err == nil) || (!tc.host && !errors.Is(err, store.ErrNotFound)) {
+				t.Errorf("snapshot of an image read off the host: err = %v, host %v", err, tc.host)
+			}
+			fc.createCalls = 0
+			if _, err := isvc.CreateSandbox(tc.ctx, models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "docker://alpine:3.20"}); fc.createCalls != 1 {
+				t.Errorf("registry image: err = %v, driver not reached", err)
+			}
 		})
 	}
 }

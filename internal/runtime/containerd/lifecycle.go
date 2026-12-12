@@ -1554,17 +1554,8 @@ func (d *Driver) pullImage(ctx context.Context, client *Client, ref string, auth
 		// one cross-node snapshot read it once.
 		pullAuth, patErr := d.pullAuthFor(ref, auth)
 		if a := pullAuth; a != nil && a.Username != "" {
-			refHost := registryHost(ref)
 			opts = append(opts, cntr.WithResolver(docker.NewResolver(docker.ResolverOptions{
-				// Scope creds to the ref's own registry host. Returning creds
-				// for every host would leak them to foreign-layer / redirect
-				// hosts the manifest resolution touches.
-				Authorizer: docker.NewDockerAuthorizer(docker.WithAuthCreds(func(host string) (string, string, error) {
-					if refHost != "" && host != refHost {
-						return "", "", nil
-					}
-					return a.Username, a.Password, nil
-				})),
+				Authorizer: docker.NewDockerAuthorizer(docker.WithAuthCreds(scopedRegistryCreds(registryHost(ref), a))),
 			})))
 		}
 		image, pullErr := client.PullImage(ctx, ref, opts...)
@@ -1655,19 +1646,31 @@ func refHasTag(ref string) bool {
 	return strings.ContainsAny(last, ":@")
 }
 
-// registryHost extracts the registry hostname from an image ref. Docker Hub
-// short refs (no host component) return "" so the authorizer matches the
-// resolver's own default-registry canonicalization.
+// registryHost extracts the registry hostname from an image ref, as
+// written; "" for a Docker Hub short ref (no host component). It reads the
+// host the way the cluster pull credential does (dockerpkg.ParseRegistryRepo,
+// distribution/reference's rule), so a ref the credential is presented for
+// always has the host the credential is scoped to here.
 func registryHost(ref string) string {
-	slash := strings.IndexByte(ref, '/')
-	if slash < 0 {
+	repo, ok := dockerpkg.ParseRegistryRepo(ref)
+	if !ok {
 		return ""
 	}
-	first := ref[:slash]
-	if strings.ContainsAny(first, ".:") || first == "localhost" {
-		return first
+	return repo.Host
+}
+
+// scopedRegistryCreds is a pull's or push's credential callback: a's
+// credential for refHost alone. Returning it for every host would send it
+// to foreign-layer or redirect hosts the manifest resolution touches, so a
+// ref that names no host (one the resolver could not have parsed either)
+// gets none at all. Hosts compare without case, as DNS names do.
+func scopedRegistryCreds(refHost string, a *models.RegistryAuth) func(host string) (string, string, error) {
+	return func(host string) (string, string, error) {
+		if refHost == "" || !strings.EqualFold(host, refHost) {
+			return "", "", nil
+		}
+		return a.Username, a.Password, nil
 	}
-	return ""
 }
 
 func (d *Driver) ensureToolboxBinary() error {

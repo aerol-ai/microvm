@@ -158,17 +158,21 @@ func RewriteImageRefForMirror(ref string, cfg MirrorConfig) MirrorRewrite {
 // Returns `("", ref)` when there is no host prefix (Docker Hub
 // shortcut form like `library/redis` or `redis:tag`).
 //
-// The host-detection heuristic matches what Docker itself uses: the
-// first slash-delimited segment is a host if it contains `:` (port) or
-// `.` (FQDN), or is literally `localhost`. Anything else is treated as
-// a Docker Hub namespace, not a host.
+// The host rule is distribution/reference's (splitDockerDomain), which
+// Docker, containerd and skopeo all use: the first slash-delimited segment
+// is a host if it contains `:` (port) or `.` (FQDN), is literally
+// `localhost`, or has an upper-case letter (a Docker Hub namespace is
+// lower case). Anything else is a Docker Hub namespace, not a host. It is
+// the package's one copy of the rule: ParseRegistryRepo, and through it
+// the cluster pull credential and the service's image checks, read hosts
+// here.
 func splitHostRepo(ref string) (host, repo string) {
 	first, rest, ok := strings.Cut(ref, "/")
 	if !ok {
 		// No slash → bare image name → no host.
 		return "", ref
 	}
-	if first == "localhost" || strings.Contains(first, ".") || strings.Contains(first, ":") {
+	if first == "localhost" || strings.ContainsAny(first, ".:") || strings.ToLower(first) != first {
 		return first, rest
 	}
 	return "", ref
