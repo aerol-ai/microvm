@@ -37,6 +37,8 @@ type fakeRolloutHost struct {
 	clock   time.Time
 	// oldServer stands for a Raft server too old for the operator flag.
 	oldServer bool
+	// drainErr, when set, fails a cordon write it returns an error for.
+	drainErr func(id string, drained bool) error
 	// log holds every entry applied, in order, for a replay.
 	log [][]byte
 }
@@ -80,6 +82,11 @@ func (h *fakeRolloutHost) appliedIndex() uint64 { return h.applied }
 func (h *fakeRolloutHost) setDrain(_ context.Context, id string, d bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.drainErr != nil {
+		if err := h.drainErr(id, d); err != nil {
+			return err
+		}
+	}
 	h.drain[id] = d
 	verb := "uncordon"
 	if d {
@@ -1323,6 +1330,110 @@ func TestRolloutDriverApplyAfterFailedRollbackGoesForward(t *testing.T) {
 	}
 	if order := g.nodes.applyOrder(); strings.Join(order[len(order)-2:], ",") != "upgrade:w1,upgrade:w3" {
 		t.Fatalf("restarts = %v, want w1 and w3 upgraded again last", order)
+	}
+	// Every replica that applies the same log reaches the same record.
+	replay := newPlacementFSM()
+	for i, data := range g.host.log {
+		if e, ok := replay.Apply(&raft.Log{Index: uint64(i + 1), Data: data}).(error); ok {
+			t.Fatalf("replay entry %d: %v", i+1, e)
+		}
+	}
+	if got, _ := replay.rolloutView(); !reflect.DeepEqual(got, g.host.rollout()) {
+		t.Fatalf("replay = %+v\nwant %+v", got, g.host.rollout())
+	}
+}
+
+// Issue #1795 (comment 7658130543, item 1): a rolled-back rollout is final
+// and the leader's tick does nothing for it, so a node the rollout skipped,
+// and cordoned for that, stayed cordoned for good, and the next rollout
+// took the cordon for the operator's. The rollback's end now takes off the
+// cordons the rollout set on skipped nodes that never ran the target, and
+// ends only once it has. An operator's own cordon stays, and so does the
+// rollout's on a node that may still run the target. A new leader does not
+// write an uncordon the old one already committed.
+func TestRolloutDriverRollbackReleasesSkippedCordons(t *testing.T) {
+	ctx := context.Background()
+	g := newRolloutRig(t, 1, 0, 4)
+	g.host.drain["w4"] = true // the operator's own cordon
+	g.host.setAlive("w3", false)
+	g.host.setAlive("w4", false)
+	g.start(func(r *RolloutRecord) { r.AllowDowntime = true; r.Hold = true; r.Batch = "100%" })
+	r := g.run(upgradewire.StateDone)
+	if r.Nodes["w3"].State != upgradewire.NodeSkipped || r.Nodes["w4"].State != upgradewire.NodeSkipped || !g.host.drain["w3"] {
+		t.Fatalf("upgrade = %s, cordons %v", describeNodes(r), g.host.drain)
+	}
+
+	// w2 ran v2 and is down when the rollback reaches it.
+	g.host.setAlive("w2", false)
+	if res, _ := g.host.event(ctx, RolloutCommand{Event: evRollback, RolloutID: "r1"}); res.Rollout == nil || res.Rollout.State != upgradewire.StateRollingBack {
+		t.Fatalf("rollback = %+v", res.Verdict)
+	}
+	// Taking off w3's cordon fails (this leader is losing its lead): the
+	// rollback must not end with the rollout's cordon still on.
+	g.host.drainErr = func(id string, drained bool) error {
+		if id == "w3" && !drained {
+			return ErrNotLeader
+		}
+		return nil
+	}
+	for i := 0; i < 40; i++ {
+		g.driver.tick(ctx)
+	}
+	r = g.host.rollout()
+	if r.State != upgradewire.StateRollingBack || r.Nodes["w1"].State != upgradewire.NodeDone || r.Nodes["s1"].State != upgradewire.NodeDone ||
+		r.Nodes["w2"].State != upgradewire.NodeSkipped || !g.host.drain["w3"] {
+		t.Fatalf("with w3's cordon stuck: %s %s, cordons %v", r.State, describeNodes(r), g.host.drain)
+	}
+	// Then the uncordon commits, but the leader loses its lead before it
+	// can end the rollback.
+	g.host.drainErr = func(id string, drained bool) error {
+		if id == "w3" && !drained {
+			g.host.leader = false // setDrain holds h.mu
+		}
+		return nil
+	}
+	g.driver.tick(ctx)
+	if r = g.host.rollout(); r.State != upgradewire.StateRollingBack || g.host.drain["w3"] {
+		t.Fatalf("after w3's uncordon, leader lost: %s, cordons %v", r.State, g.host.drain)
+	}
+
+	// The next leader ends it, and does not write w3's uncordon again.
+	g.host.drainErr = nil
+	g.host.leader = true
+	d2 := newRolloutDriver(g.host, g.nodes, nil)
+	d2.inline, d2.applyResendAfter = true, time.Hour
+	g.driver = d2
+	r = g.run(upgradewire.StateRolledBack)
+	if g.host.drain["w3"] || !g.host.drain["w2"] || !g.host.drain["w4"] {
+		t.Fatalf("cordons after the rollback = %v, want only w2 (may run v2) and w4 (the operator's)", g.host.drain)
+	}
+	w3Uncordons := 0
+	for _, d := range g.host.drains {
+		switch d {
+		case "uncordon w4":
+			t.Fatalf("the rollout took off the operator's cordon: %v", g.host.drains)
+		case "uncordon w3":
+			w3Uncordons++
+		}
+	}
+	if w3Uncordons != 1 {
+		t.Fatalf("w3 uncordoned %d times, want once: %v", w3Uncordons, g.host.drains)
+	}
+
+	// Rolled back is final: w3 starts again on v1 and nothing more is
+	// written for it.
+	entries := len(g.host.log)
+	g.host.setAlive("w3", true)
+	for i := 0; i < 5; i++ {
+		g.driver.tick(ctx)
+	}
+	if len(g.host.log) != entries || g.host.drain["w3"] || !reflect.DeepEqual(g.host.rollout(), r) {
+		t.Fatalf("a rolled-back rollout wrote %d entries; cordons %v", len(g.host.log)-entries, g.host.drain)
+	}
+	// The next rollout takes w3 as never cordoned, and w4 as the operator's.
+	next := g.start(func(r *RolloutRecord) { r.ID = "r2"; r.AllowDowntime = true; r.Batch = "100%" })
+	if next.Nodes["w3"].WasCordoned || !next.Nodes["w4"].WasCordoned {
+		t.Fatalf("next rollout's cordon marks: w3 %v, w4 %v", next.Nodes["w3"].WasCordoned, next.Nodes["w4"].WasCordoned)
 	}
 	// Every replica that applies the same log reaches the same record.
 	replay := newPlacementFSM()

@@ -515,8 +515,9 @@ func TestRolloutEnd(t *testing.T) {
 
 // --wait's hints say which way a rollout can go from where it ended: a
 // failed or stopped rollback goes on with rollback, or forward with the same
-// apply (issue #1795).
+// apply (issue #1795), and a finished rollback names the nodes it missed.
 func TestRolloutEndHints(t *testing.T) {
+	skipped := []upgradewire.RolloutNode{{NodeID: "w1", State: upgradewire.NodeDone}, {NodeID: "w3", State: upgradewire.NodeSkipped}}
 	for _, tc := range []struct {
 		ro            upgradewire.Rollout
 		rollback      bool
@@ -532,10 +533,59 @@ func TestRolloutEndHints(t *testing.T) {
 			inMsg: "was stopped", inHint: "run the same apply again to go on"},
 		{ro: upgradewire.Rollout{State: upgradewire.StateStopped, Direction: upgradewire.DirectionRollback, TargetVersion: "v2"},
 			inMsg: "was stopped", inHint: "go on going back: aerolvm upgrade rollback; or go forward to v2"},
+		{ro: upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateRolledBack, PreviousVersion: "v1", Nodes: skipped}, rollback: true, ok: true,
+			inMsg: "rolled back to v1; these nodes were down and missed it: w3", inHint: "aerolvm upgrade status"},
+		{ro: upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateRolledBack, PreviousVersion: "v1", Nodes: skipped[:1]}, rollback: true, ok: true,
+			inMsg: "every node runs v1 again", none: "no hint"},
 	} {
 		ended, ok, msg, hint := rolloutEnd(tc.ro, tc.rollback)
 		if !ended || ok != tc.ok || !strings.Contains(msg, tc.inMsg) || !strings.Contains(hint, tc.inHint) || (tc.none != "" && hint != "") {
 			t.Errorf("%s %s = %v %v %q %q", tc.ro.State, tc.ro.Direction, ended, ok, msg, hint)
+		}
+	}
+}
+
+// status says what to do with skipped nodes for where the rollout is: an
+// upgrade waits for them; a rollback does not; a finished rollback took
+// the rollout's cordon off a node that never ran the target, and kept it on
+// one that may still run it.
+func TestUpgradeStatusSkippedNodes(t *testing.T) {
+	nodes := []upgradewire.RolloutNode{
+		{NodeID: "w2", Order: 2, State: upgradewire.NodeSkipped, Version: "v2"},
+		{NodeID: "w3", Order: 3, State: upgradewire.NodeSkipped, Version: "v1"},
+	}
+	for _, tc := range []struct {
+		ro      upgradewire.Rollout
+		want    []string
+		mustNot []string
+	}{
+		{ro: upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateDone, Direction: upgradewire.DirectionUpgrade, TargetVersion: "v2", PreviousVersion: "v1", Nodes: nodes},
+			want:    []string{"finalize waits for them", "the leader upgrades it", "aerolvm delete node w2"},
+			mustNot: []string{"rolls it back"}},
+		{ro: upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateStopped, Direction: upgradewire.DirectionRollback, TargetVersion: "v2", PreviousVersion: "v1", Nodes: nodes},
+			want:    []string{"The rollback does not wait for them", "the leader rolls it back, then uncordons it", "aerolvm delete node w3"},
+			mustNot: []string{"finalize waits"}},
+		{ro: upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateRolledBack, Direction: upgradewire.DirectionRollback, TargetVersion: "v2", PreviousVersion: "v1", Nodes: nodes},
+			want: []string{
+				"w3 never ran v2, so it is not cordoned for the rollout",
+				"w2 may still run v2, so it stays cordoned",
+				"sandboxd upgrade node v1 --rollback",
+				"then: aerolvm uncordon w2 (or delete it: aerolvm delete node w2)",
+			},
+			mustNot: []string{"finalize waits", "the leader upgrades it", "uncordon w3"}},
+	} {
+		h := newHarness(t)
+		h.app.printRollout(tc.ro)
+		out := h.stdout.String()
+		for _, w := range tc.want {
+			if !strings.Contains(out, w) {
+				t.Errorf("%s %s: status lacks %q:\n%s", tc.ro.State, tc.ro.Direction, w, out)
+			}
+		}
+		for _, w := range tc.mustNot {
+			if strings.Contains(out, w) {
+				t.Errorf("%s %s: status says %q:\n%s", tc.ro.State, tc.ro.Direction, w, out)
+			}
 		}
 	}
 }

@@ -812,6 +812,16 @@ func rolloutEnd(ro upgradewire.Rollout, rollback bool) (ended bool, ok bool, msg
 		}
 		return true, false, fmt.Sprintf("rollout %s was stopped", ro.ID), hint
 	case upgradewire.StateRolledBack:
+		var missed []string
+		for _, n := range ro.Nodes {
+			if n.State == upgradewire.NodeSkipped {
+				missed = append(missed, n.NodeID)
+			}
+		}
+		if len(missed) > 0 {
+			return true, rollback, fmt.Sprintf("rollout %s rolled back to %s; these nodes were down and missed it: %s", ro.ID, dash(ro.PreviousVersion), strings.Join(missed, ", ")),
+				"see what to do with them: aerolvm upgrade status"
+		}
 		return true, rollback, fmt.Sprintf("rollout %s rolled back: every node runs %s again", ro.ID, dash(ro.PreviousVersion)), ""
 	case upgradewire.StateFinalizing:
 		for _, n := range ro.Nodes {
@@ -1063,16 +1073,46 @@ func (a *app) printRollout(ro upgradewire.Rollout) {
 	}
 	_ = tw.Flush()
 	if len(skipped) > 0 {
-		fmt.Fprintln(a.stdout, "\nSkipped nodes were down when their turn came, and finalize waits for them. For each one:")
-		fmt.Fprintln(a.stdout, "  start it again: it stays cordoned, the leader upgrades it, then uncordons it; or")
-		for _, n := range skipped {
-			fmt.Fprintf(a.stdout, "  delete it: aerolvm delete node %s\n", n.NodeID)
-		}
+		a.printSkipped(ro, skipped)
 	}
 	if len(manual) > 0 {
 		fmt.Fprintln(a.stdout, "\nThese nodes take no upgrade over the API (SB_REMOTE_UPGRADE=false). Run this on each, as root:")
 		for _, n := range manual {
 			fmt.Fprintf(a.stdout, "  %s: %s\n", n.NodeID, dash(n.ManualCommand))
+		}
+	}
+}
+
+// printSkipped says what to do with the nodes a rollout skipped, which
+// depends on where it is. An upgrade waits for them before it finalizes. A
+// rollback does not wait. When a rollback has ended, the leader has taken
+// off the cordon the rollout set on a node that never ran the target, and
+// kept it on one whose last report was the target: that node may still run
+// the build the cluster went back from (releaseSkipped in internal/cluster).
+func (a *app) printSkipped(ro upgradewire.Rollout, skipped []upgradewire.RolloutNode) {
+	switch {
+	case ro.State == upgradewire.StateRolledBack:
+		fmt.Fprintln(a.stdout, "\nSkipped nodes were down during this rollout:")
+		for _, n := range skipped {
+			if n.Version != ro.TargetVersion {
+				fmt.Fprintf(a.stdout, "  %s never ran %s, so it is not cordoned for the rollout: it runs its old version when it starts again\n", n.NodeID, ro.TargetVersion)
+				continue
+			}
+			fmt.Fprintf(a.stdout, "  %s may still run %s, so it stays cordoned. When it is back, run on it, as root:\n", n.NodeID, ro.TargetVersion)
+			fmt.Fprintf(a.stdout, "    sandboxd upgrade node %s --rollback\n", dash(ro.PreviousVersion))
+			fmt.Fprintf(a.stdout, "    then: aerolvm uncordon %s (or delete it: aerolvm delete node %s)\n", n.NodeID, n.NodeID)
+		}
+	case ro.Direction == upgradewire.DirectionRollback:
+		fmt.Fprintln(a.stdout, "\nSkipped nodes were down when their turn came. The rollback does not wait for them. For each one:")
+		fmt.Fprintln(a.stdout, "  start it again before the rollback ends: it stays cordoned, the leader rolls it back, then uncordons it; or")
+		for _, n := range skipped {
+			fmt.Fprintf(a.stdout, "  delete it: aerolvm delete node %s\n", n.NodeID)
+		}
+	default:
+		fmt.Fprintln(a.stdout, "\nSkipped nodes were down when their turn came, and finalize waits for them. For each one:")
+		fmt.Fprintln(a.stdout, "  start it again: it stays cordoned, the leader upgrades it, then uncordons it; or")
+		for _, n := range skipped {
+			fmt.Fprintf(a.stdout, "  delete it: aerolvm delete node %s\n", n.NodeID)
 		}
 	}
 }

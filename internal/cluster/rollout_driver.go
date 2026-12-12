@@ -486,6 +486,9 @@ func (d *rolloutDriver) tickMoving(ctx context.Context, r *RolloutRecord, member
 	case upgradewire.StateRunning:
 		d.event(ctx, RolloutCommand{Event: evAllDone, RolloutID: r.ID})
 	case upgradewire.StateRollingBack:
+		if !d.releaseSkipped(ctx, r) {
+			return
+		}
 		d.event(ctx, RolloutCommand{Event: evRolledBack, RolloutID: r.ID})
 	case upgradewire.StateDone:
 		if !r.Hold && len(r.nodesIn(upgradewire.NodeSkipped)) == 0 && decideRollout(r, rolloutEvent{Kind: evFinalize}).Outcome == outcomeMove {
@@ -497,6 +500,45 @@ func (d *rolloutDriver) tickMoving(ctx context.Context, r *RolloutRecord, member
 			d.event(ctx, RolloutCommand{Event: evFinalize, RolloutID: r.ID, Active: &a})
 		}
 	}
+}
+
+// releaseSkipped gives the nodes a rollback leaves skipped their own cordon
+// mark back, just before the rollback ends (issue #1795). Rolled back is
+// final: the leader's tick does nothing for it and nothing finalizes after
+// it, so a cordon the rollout set when it skipped a node (skip) would stay
+// for good, and the next rollout would record it as the operator's.
+//
+// A node is released only if its last report was not the target: the
+// rollout never got it onto the new build, so it runs the build it ran
+// before, which is what the rollback puts back. One that last reported the
+// target was upgraded and then down when the rollback reached it: it may
+// still run the build being left, so it stays cordoned until someone rolls
+// it back by hand (aerolvm upgrade status says how). The record keeps only
+// a node's last report: one whose restart timed out (failed at its
+// deadline), and that then stayed down through the rollback, last reported
+// the build before and is released too, though that restart may have
+// finished late. An operator's own cordon (WasCordoned) is never touched.
+//
+// It writes only the drain command, so the FSM applies nothing new: no
+// version gate, and a replay applies the same entries. It reads the live
+// drain state, so a new leader repeats it safely. It reports false when a
+// release failed: the rollback then ends on a later tick, never with the
+// rollout's cordon still on.
+func (d *rolloutDriver) releaseSkipped(ctx context.Context, r *RolloutRecord) bool {
+	drained := d.host.drained()
+	ok := true
+	for _, n := range r.sortedNodes() {
+		if n.State != upgradewire.NodeSkipped || n.WasCordoned || !drained[n.NodeID] || n.Version == r.TargetVersion {
+			continue
+		}
+		if err := d.host.setDrain(ctx, n.NodeID, false); err != nil {
+			d.warnf("cluster: rollback could not uncordon a node it skipped; it ends once it can", "rollout_id", r.ID, "node_id", n.NodeID, "err", err)
+			ok = false
+			continue
+		}
+		d.logf("cluster: rollback uncordoned a node the rollout skipped and cordoned", "rollout_id", r.ID, "node_id", n.NodeID)
+	}
+	return ok
 }
 
 // remainingIn lists a tier's nodes that still need a step, in order:

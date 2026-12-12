@@ -19,7 +19,6 @@ ORDER   NODE    ROLE      ARCH    BATCH   STATE     VERSION   NOTE
 6       wkr-2   worker    amd64   1       skipped   v0.6.12   down when its turn came
 7       wkr-3   worker    amd64   1       done      v0.6.12   -
 
-Skipped nodes were down when their turn came, and finalize waits for them. For each one:
-  start it again: it stays cordoned, the leader upgrades it, then uncordons it; or
-  delete it: aerolvm delete node wkr-2
+Skipped nodes were down during this rollout:
+  wkr-2 never ran v0.6.13, so it is not cordoned for the rollout: it runs its old version when it starts again
 --- stderr
