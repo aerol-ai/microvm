@@ -92,9 +92,12 @@ No root process writes in a folder the `agent` can write. The `runtime` and `egr
 
 The chart's default, `privilegeMode: auto`, picks the mode:
 
-- **A new install** gets `split`, unless Firecracker is on. Then it gets `single`, and the install notes say why.
+- **A new install** gets `split`, unless a value needs `single`, such as Firecracker on. Then it gets `single`, and the install notes give the reason.
+- **A new install over a kept state volume** gets `single`: a `worker.stateVolume` claim that exists already, or a volume kind the chart cannot look into, such as `hostPath`. It may hold a database a `single` worker wrote as root, which a split worker cannot open. This is the case when you reinstall over a claim you kept. On a new, empty volume, set `privilegeMode: split`.
 - **An upgrade** keeps the mode the workers have now. An install made before v0.7.9 stays `single`.
-- **`helm template`** cannot read the cluster, so it cannot tell a new install from an old one, and `auto` renders `single`. When a tool such as Argo CD renders the chart that way, set `privilegeMode: split` for a new install. Flux runs `helm install` and `helm upgrade`, which read the cluster.
+- **`helm template`** cannot read the cluster, so it cannot tell a new install from an old one, and `auto` renders `single`. When a tool such as Argo CD renders the chart that way, set `privilegeMode: split` for a new install, and before you move a split install to it. Flux runs `helm install` and `helm upgrade`, which read the cluster.
+
+`auto` needs read rights in the release's namespace (and, right after the namespace is made, on the `kube-system` Namespace). A user without them should name the mode. [Which mode an install gets](/enterprise/privilege-mode/#which-mode-an-install-gets) lists what it reads.
 
 To keep the old mode on a new install:
 

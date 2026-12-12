@@ -179,12 +179,16 @@ By default, images and sandbox files live in `emptyDir` volumes, so they are los
 ```yaml title="values.yaml"
 worker:
   containerdVolume:
+    emptyDir: null   # removes the default, so the volume has one source
     persistentVolumeClaim: { claimName: aerolvm-containerd }
   stateVolume:
+    emptyDir: null
     persistentVolumeClaim: { claimName: aerolvm-state }
 ```
 
-Each value is a Kubernetes volume source, so any kind works. Avoid `hostPath`: [`aerolvm k8s verify`](/kubernetes/security/#check-a-live-install) fails an install that mounts a folder from the node.
+Each value is a Kubernetes volume source, so any kind works. Without `emptyDir: null`, Helm keeps the default `emptyDir` beside your claim, and Kubernetes refuses the pod.
+
+A state claim that exists before `helm install` may hold a database from an earlier install. So with the default `privilegeMode: auto`, such an install runs `single`, and its notes say why. On a new, empty claim, set `privilegeMode: split` for [split](/kubernetes/security/#privilege-mode). Avoid `hostPath`: [`aerolvm k8s verify`](/kubernetes/security/#check-a-live-install) fails an install that mounts a folder from the node.
 
 ## Upgrade
 
