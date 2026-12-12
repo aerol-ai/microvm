@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/containerd/containerd/v2/core/remotes/docker"
+
 	"github.com/aerol-ai/microvm/internal/config"
 	dockerpkg "github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -76,6 +78,18 @@ func TestRegistryCredsScopedToTheRefHost(t *testing.T) {
 		{"aocr.test", "cdn.example.com", false},
 		{"", "aocr.test", false},
 		{"", "", false},
+		// A Docker Hub ref names docker.io (ParseDockerRef adds it to a short
+		// name), but containerd sends the pull to DefaultHost's host and asks
+		// for that host's credential. Only Docker Hub's own hosts match it.
+		{"docker.io", dockerHubPullHost(t), true},
+		{"DOCKER.IO", "registry-1.docker.io", true},
+		{"index.docker.io", "registry-1.docker.io", true},
+		{"docker.io", "docker.io", true},
+		{"docker.io", "registry-1.docker.io.evil.test", false},
+		{"docker.io", "auth.docker.io", false},
+		{"registry-1.docker.io", "registry-1.docker.io", true},
+		{"ghcr.io", "registry-1.docker.io", false},
+		{"aocr.test", "registry-1.docker.io", false},
 	} {
 		user, pass, err := scopedRegistryCreds(tc.refHost, a)(tc.host)
 		if err != nil || (user != "") != tc.want || (tc.want && pass != "pat") {
@@ -119,4 +133,15 @@ func TestNewInitializesPullState(t *testing.T) {
 	if d2.pullSem != nil {
 		t.Fatal("no semaphore expected when PullMaxConcurrent == 0")
 	}
+}
+
+// dockerHubPullHost is the host containerd's resolver sends a Docker Hub pull
+// to, and so the host its authorizer asks the credential callback about.
+func dockerHubPullHost(t *testing.T) string {
+	t.Helper()
+	host, err := docker.DefaultHost(registryHost("docker.io/library/alpine:latest"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return host
 }

@@ -1666,11 +1666,21 @@ func registryHost(ref string) string {
 // gets none at all. Hosts compare without case, as DNS names do.
 func scopedRegistryCreds(refHost string, a *models.RegistryAuth) func(host string) (string, string, error) {
 	return func(host string) (string, string, error) {
-		if refHost == "" || !strings.EqualFold(host, refHost) {
+		if refHost == "" || !(strings.EqualFold(host, refHost) || isDockerHubHost(refHost) && isDockerHubHost(host)) {
 			return "", "", nil
 		}
 		return a.Username, a.Password, nil
 	}
+}
+
+// isDockerHubHost reports a name of Docker Hub's registry. A Docker Hub ref
+// names docker.io (or index.docker.io), but containerd's resolver sends the
+// pull to registry-1.docker.io (docker.DefaultHost) and asks the callback
+// about that host, so an exact match would never send a Docker Hub login.
+// auth.docker.io is left out: the authorizer asks about the registry host,
+// never the token realm.
+func isDockerHubHost(h string) bool {
+	return strings.EqualFold(h, "docker.io") || strings.EqualFold(h, "index.docker.io") || strings.EqualFold(h, "registry-1.docker.io")
 }
 
 func (d *Driver) ensureToolboxBinary() error {
