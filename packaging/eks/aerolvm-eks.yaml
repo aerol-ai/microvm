@@ -1103,9 +1103,13 @@ Resources:
                   # with the warm VM pool (4 per template; SP-A: warm create p50 75 ms on an
                   # m8i.xlarge), and one worker pool on the machines above that runs both
                   # gVisor and Firecracker. Helm takes this workerPools list in place of the
-                  # stack's own.
+                  # stack's own. privilegeMode single: the chart runs no Firecracker in a
+                  # split worker pod, and a stack made with this option off is split (the
+                  # chart's default for a new install), so turning it on in a stack update
+                  # moves the workers to single instead of failing the upgrade.
                   nested_values() {
                     cat <<EOF
+                  privilegeMode: single
                   worker:
                     firecracker:
                       enabled: true
@@ -1580,10 +1584,13 @@ Resources:
                     # of the two options is on (checked before any worker NodePool).
                     # NitroSandboxes: every worker runs Firecracker on Nitro too, in one
                     # pool on the Nitro machines. A second values file: helm takes its
-                    # workerPools list in place of the first's.
+                    # workerPools list in place of the first's. privilegeMode single, as in
+                    # nested_values: a stack made with the option off is split, which runs
+                    # no Firecracker in a worker pod.
                     local nitro_values=()
                     if [ "$NITRO_SANDBOXES" = Enabled ]; then
                       cat > /tmp/values-nitro.yaml <<EOF
+                  privilegeMode: single
                   worker:
                     firecracker:
                       enabled: true

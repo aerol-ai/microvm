@@ -239,8 +239,9 @@ func TestEKSStackNestedValues(t *testing.T) {
 	if at(got, "worker", "firecracker", "enabled") != true || at(got, "worker", "firecracker", "warmPool", "depth") != 4 {
 		t.Errorf("worker.firecracker = %v, want enabled with a warm pool of 4", at(got, "worker", "firecracker"))
 	}
-	if len(got) != 2 || at(got, "cluster", "workerPools") == nil || len(at(got, "cluster").(map[string]any)) != 1 {
-		t.Errorf("nested_values sets more than worker.firecracker and cluster.workerPools: %v", got)
+	// privilegeMode single: TestEKSStackFirecrackerOptionsUpgradeASplitCluster.
+	if len(got) != 3 || at(got, "privilegeMode") != "single" || at(got, "cluster", "workerPools") == nil || len(at(got, "cluster").(map[string]any)) != 1 {
+		t.Errorf("nested_values sets more than privilegeMode single, worker.firecracker and cluster.workerPools: %v", got)
 	}
 
 	var chart map[string]any
