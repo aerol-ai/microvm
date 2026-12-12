@@ -7,6 +7,8 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -624,6 +626,9 @@ func TestOrphanRetryResumesAtTheRowItFailed(t *testing.T) {
 // machine, so raft cannot answer before the context ends: the branch runs
 // every time.
 func TestOrphanRetryLoopStopMidMoveLogsTheOutcomeUnknown(t *testing.T) {
+	// How long the hook may hold the state machine before the test gives
+	// up: the move takes milliseconds once the hook returns.
+	const watchdogAfter = 10 * time.Second
 	var logs strings.Builder
 	lw := &lockedWriter{w: &logs}
 	readLogs := func() string {
@@ -643,6 +648,9 @@ func TestOrphanRetryLoopStopMidMoveLogsTheOutcomeUnknown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	held := false
+	release := sync.OnceFunc(c.fsm.mu.Unlock)
+	var watchdog *time.Timer
+	var stuck atomic.Bool
 	c.orphanRetryBeforeApply = func(string) {
 		// Nothing on the leader's way to raft.Apply reads the state
 		// machine, so the move is proposed and commits, but raft cannot
@@ -650,11 +658,22 @@ func TestOrphanRetryLoopStopMidMoveLogsTheOutcomeUnknown(t *testing.T) {
 		c.fsm.mu.Lock()
 		held = true
 		cancel()
+		// If a later change reads the state machine on that way, this
+		// goroutine waits on the lock it holds, until go test's own
+		// timeout. Let go after a while instead, and fail with the reason.
+		watchdog = time.AfterFunc(watchdogAfter, func() {
+			stuck.Store(true)
+			release()
+		})
 	}
 	recovered := failoverRecoveryRecovered.Value()
 	moved, stop := c.retryOrphan(ctx, p.SandboxID, time.Now())
 	if held {
-		c.fsm.mu.Unlock()
+		watchdog.Stop()
+		release()
+	}
+	if stuck.Load() {
+		t.Fatalf("retryOrphan still waited %s after the hook took the state machine lock: something on its way to raft.Apply now reads the state machine, so this test cannot hold the apply this way any more", watchdogAfter)
 	}
 	if !held || moved || !stop {
 		t.Fatalf("a move cut off by the loop stopping: held %v, moved %v, stop %v; want a stop", held, moved, stop)

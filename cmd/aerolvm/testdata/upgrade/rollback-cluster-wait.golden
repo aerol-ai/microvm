@@ -1,6 +1,6 @@
 exit 0
 --- stdout
-rollout r-1 rolled back: every node runs v0.6.12 again
+rollout r-1 rolled back to v0.6.12; these nodes were down and missed it: wkr-2
 --- stderr
 aerolvm:   node wkr-2 (worker): skipped: down when its turn came
 aerolvm: rollout r-1: rolling-back
@@ -11,3 +11,4 @@ aerolvm:   node srv-a (server): done, runs v0.6.12
 aerolvm:   node srv-b (server): done, runs v0.6.12
 aerolvm:   node srv-c (server): done, runs v0.6.12
 aerolvm: rollout r-1: rolled-back
+aerolvm: see what to do with them: aerolvm upgrade status

@@ -136,6 +136,13 @@ Each of these is safe to run again.
 
 `rollback` works only while the upgrade is paused, stopped or failed. A running upgrade must be stopped first. When an upgrade finishes, it turns on the new version by itself (this is called **finalize**). After that, `rollback` no longer works. To keep the choice to roll back after every node is done, use `--hold`, below.
 
+A rollback that fails can still go either way. Fix the node first. Then:
+
+- To finish going back, run `aerolvm upgrade rollback --wait` again.
+- To go forward instead, run `aerolvm upgrade apply v0.7.1 --wait` again, with the version you were upgrading to. Nodes that went back are upgraded again.
+
+Going forward after a rollback needs cluster version 28: every server runs a release that has it, and its upgrade is finalized. Below that, `apply` stops with `409 cluster_version` and changes nothing. Then finish the rollback with `aerolvm upgrade rollback --wait`, and run `apply` again. That starts a new upgrade.
+
 ### Keep new features off until you are sure
 
 A release can change the cluster's records in a way the old version cannot read. `plan` says so in its `One-way migrations` line. For those releases, use `--hold`:
@@ -215,7 +222,9 @@ From then on, `aerolvm join-command` works, and every node renews its own node c
 |---|---|---|
 | `plan` exits with an error | The upgrade would be refused, for example a version jump that is not allowed. | Read the reason. Upgrade through the releases it lists first. |
 | `status` shows a node `failed` | That node's new version did not come up. It went back to the old version, and the upgrade stopped. | Read its log (`sudo journalctl -u sandboxd -n 50` on that node). Then `aerolvm upgrade rollback --wait`. Or fix the node, then run `aerolvm upgrade apply v0.7.1 --wait` again. |
-| `status` shows a node `skipped` | The node was down when its turn came. The upgrade waits at `done`, and does not finalize, until that node is upgraded or deleted. | Start the machine again. The leader upgrades it when it is back. Or remove it with `aerolvm delete node`. |
+| `status` shows a node `skipped` | The node was down when its turn came. The upgrade waits at `done`, and does not finalize, until that node is upgraded or deleted. A rollback does not wait for it. | Start the machine again. The leader upgrades it (or, during a rollback, rolls it back) when it is back. Or remove it with `aerolvm delete node`. |
+| A rollback ended, and `status` still shows a node `skipped` | The node was down during the rollback. It stays cordoned until it is back on the old version. | Start it again. If it runs the old version, the leader takes off the rollout's cordon and marks it `done`. If it runs the new version, run `sudo sandboxd upgrade node <old version> --rollback` on it first. Or remove it with `aerolvm delete node`. A cordon that was on before the upgrade began stays on. One you added after it began is taken off too, so cordon the node again if you still need it. Do this before the next upgrade: a new upgrade keeps every cordon that is on when it begins. |
+| `rollback` fails on a node | The rollback ends as `failed`. Some nodes may still run the new version. | Read the node's log. Then run `aerolvm upgrade rollback --wait` again to finish going back, or `aerolvm upgrade apply v0.7.1 --wait` to go forward. See [Watch, pause, stop and undo](#watch-pause-stop-and-undo). |
 | `status` shows a node `manual` | That node does not take upgrades from the API. | Run the command `status` prints for it, on that node. |
 
 The [cluster upgrades runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md) has more.

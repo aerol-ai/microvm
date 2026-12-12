@@ -42,6 +42,13 @@ version.
    - run `aerolvm upgrade rollback` to put every node back on the previous
      version (§6.8).
 
+   A failed rollback has the same two ways out: `aerolvm upgrade rollback`
+   again finishes going back, and the same `apply` goes forward to the
+   target again (nodes that went back are upgraded again). Going forward
+   needs cluster version 28; below it `apply` answers `409
+   cluster_version` and changes nothing: finish the rollback, then apply
+   again, which starts a new rollout.
+
 ## Rollout stuck
 
 `SandboxdRolloutStuck`: one state for over an hour.
@@ -70,10 +77,22 @@ version.
   on that node: `sudo sandboxd upgrade node <version> --sha256 ...`. The
   rollout marks it done once it reports the version.
 - `skipped`: the node was down when its turn came. It stays cordoned; when
-  it comes back the leader stages and upgrades it first, then uncordons it.
-  A node that is gone for good: `aerolvm delete node <id>`.
+  it comes back the leader stages and upgrades it first, then uncordons it
+  (during a rollback, it rolls it back instead). A node that is gone for
+  good: `aerolvm delete node <id>`.
 
-Finalize waits for every skipped node to be upgraded or deleted.
+Finalize waits for every skipped node to be upgraded or deleted. A
+rollback does not wait, and a node it skipped stays cordoned while it is
+down. When the node is back on the previous version, the leader takes
+off the rollout's cordon and marks it done, also after the rollback has
+ended. A node that comes back on the new version (its restart finished
+after the leader gave up on it) stays cordoned: run `sudo sandboxd
+upgrade node <previous version> --rollback` on it, and the leader lets it
+in. A cordon that was on before the rollout began stays on. The cordon
+mark has no owner, so one added after the rollout began is taken off
+too: cordon the node again if you still need it. Start or delete every
+skipped node before the next upgrade: a new rollout keeps every cordon
+that is on when it begins, so it never takes this one off.
 
 ## Member below the active version
 
