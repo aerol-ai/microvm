@@ -545,6 +545,9 @@ func TestM2CtrlCInAPhaseRunTearsDownWhole(t *testing.T) {
 		t.Run(step, func(t *testing.T) {
 			r := startM2(t, []string{"all"}, "FAIL_STEP="+step, "FAIL_HOW=sleep")
 			r.waitLog(t, "start "+step)
+			if step == "nitro-nodes" { // a core step (see m1Run.waitCommand)
+				r.waitCommand(t, "sleep 20")
+			}
 			_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGINT)
 			waitLogWithin(t, r, "down-start", time.Minute)
 			_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGINT)

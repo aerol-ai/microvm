@@ -41,7 +41,8 @@ stop_forward() {
 # pod goes away, and right after `make k8s-dev` replaced the pod it can
 # attach to the old one and stay up while nothing answers through it. So
 # start it again when it exited, and also after 10 failed checks in a row.
-# After the 60th failed check the caller gives up, so no new forward then.
+# After the 60th failed check the caller checks once more and gives up, so
+# no new forward then: it would get only that one check.
 forward_until() {
   local var="$1" svc="$2" ports="$3" check="$4" failed=0 round
   start_forward "$var" "$svc" "$ports"

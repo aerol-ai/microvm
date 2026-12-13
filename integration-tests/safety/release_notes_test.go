@@ -143,6 +143,14 @@ func TestReleaseWorkflowCutsAnEarlierList(t *testing.T) {
 		{name: "a written heading that starts the same", body: "- A.\n\n## What's Changed for operators\n\n- Rotate the keys.\n", warn: true},
 		{name: "the heading inside a code block", body: "- A.\n\n```markdown\n## What's Changed\n* fix: x by @a in https://github.com/aerol-ai/microvm/pull/1\n```\n\n- B.\n", warn: true},
 		{name: "another repository's pull request in the list", body: notes + "\n## What's Changed\n* fix: x by @a in https://github.com/other/repo/pull/1\n", warn: true},
+		// Lines close to GitHub's shapes, each one check of the shape away.
+		{name: "words after a Full Changelog link below the list", body: notes + "\n" + list + "\n" + changelog + " (read the upgrade notes)\n", warn: true},
+		{name: "no merged pull requests: words after the Full Changelog link", body: notes + "\n" + changelog + " and the notes above\n"},
+		{name: "a sentence that ends in a pull request link", body: notes + "\n" + list + "\n\nFixed in https://github.com/aerol-ai/microvm/pull/12\n", warn: true},
+		{name: "a list item with no title", body: notes + "\n" + list + "\n* in https://github.com/aerol-ai/microvm/pull/7\n", warn: true},
+		// The refused line is shown only in the group above, where no line
+		// runs as a workflow command; a bare CR must not start one after it.
+		{name: "a refused line with a bare CR", body: notes + "\n" + list + "\n\nThanks\r::warning title=From the body::x\n", warn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := runReleaseNotesCut(t, step.Run, tc.body)
@@ -169,6 +177,16 @@ func TestReleaseWorkflowCutsAnEarlierList(t *testing.T) {
 			}
 			if i := strings.Index(run.output, "fake gh: release edit"); i >= 0 && i < strings.Index(run.output, "::endgroup::") {
 				t.Errorf("the step edited the release before it printed the body:\n%s", run.output)
+			}
+			// After the group, commands run again: no text of the body.
+			after := run.output[strings.Index(run.output, "::endgroup::\n")+len("::endgroup::\n"):]
+			for _, l := range strings.Split(after, "\n") {
+				if strings.HasPrefix(l, "line ") && !regexp.MustCompile(`^line [0-9]+ of the body is not in the shape of the generated list$`).MatchString(l) {
+					t.Errorf("the step printed a line of the body after the group, where it can run as a workflow command: %q", l)
+				}
+			}
+			if strings.Contains(after, "From the body") {
+				t.Errorf("text of the body reached the log after the group:\n%s", after)
 			}
 		})
 	}

@@ -1127,7 +1127,10 @@ jobs:
               if (start == 0) { for (i = 1; i <= n; i++) print line[i]; exit }
               for (i = start; i <= n; i++) {
                 if (!generated(line[i])) {
-                  print "line " i " is not in the shape of the generated list: " line[i] > "/dev/stderr"
+                  # The number only: the body is in the group above, and a
+                  # line of it printed here, outside stop-commands, could
+                  # run as a workflow command (one with a bare CR in it).
+                  print "line " i " of the body is not in the shape of the generated list" > "/dev/stderr"
                   exit 3
                 }
               }
