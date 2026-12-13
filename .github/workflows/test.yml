@@ -615,6 +615,26 @@ jobs:
           CC: ${{ matrix.cc }}
         run: go build -trimpath -o /tmp/sandboxd_${{ matrix.suffix }} ./cmd/sandboxd
 
+      # The build above covers sandboxd's own code. The 32-bit breaks #1812
+      # fixed were elsewhere: in test files (an untyped constant past a
+      # 32-bit int) and in the guest init (a syscall linux/386 lacks). So
+      # the 32-bit legs also vet the whole tree, tests included. 386 and
+      # armv7 build different files (the guest init's sys_linux.go is
+      # linux && !386), so both run it. -trimpath as in the build: it is
+      # part of each package's cache key, so only then does the vet reuse
+      # what the build compiled. After a build from an empty cache, on a
+      # laptop with 4 builds at a time (-p 4), it took 22 s (386) and 19 s
+      # (armv7); a plain go vet ./... took 69 s and 65 s.
+      - name: Vet every package for this 32-bit target
+        if: matrix.suffix == 'linux_386' || matrix.suffix == 'linux_armv7'
+        env:
+          CGO_ENABLED: "1"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+          CC: ${{ matrix.cc }}
+        run: go vet -trimpath ./...
+
       # macOS kills an arm64 binary that has no code signature at launch. The
       # zig link adds an ad-hoc one; a toolchain bump must not lose it.
       - name: Check the darwin binary is signed
@@ -731,14 +751,34 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # A pull from Docker Hub can fail on a dropped connection: in run
+      # 48962152236 (attempt 1) one OpenBao layer got "connection reset by
+      # peer", docker run exited 125, and the re-run passed. So each image
+      # is pulled first, up to 3 times, 5 s and then 10 s apart (at most
+      # 30 s of waiting in the job's 5 minutes); docker run then finds it
+      # here. integration-tests/safety TestKeyCustodyJobRetriesItsImagePulls
+      # runs this step.
       - name: Start Vault and OpenBao dev servers
         run: |
+          vault=hashicorp/vault:1.18@sha256:750bb37c1638fa194ab37053a81618c61bb0491ddec6fccac87c07a8e6cd8166
+          openbao=openbao/openbao:2.1@sha256:af40ca17625ec44aa1ffe3698f85162d71d9cc97adc9e97821ef393ac94b6e42
+          for image in "$vault" "$openbao"; do
+            for try in 1 2 3; do
+              if docker pull -q "$image"; then
+                break
+              fi
+              if [ "$try" -eq 3 ]; then
+                echo "::error::docker pull $image failed 3 times"
+                exit 1
+              fi
+              echo "::warning::docker pull $image failed (try $try of 3); trying again in $((5 * try)) s"
+              sleep $((5 * try))
+            done
+          done
           docker run -d --name vault --cap-add IPC_LOCK -p 18200:8200 -e VAULT_DEV_ROOT_TOKEN_ID=root \
-            hashicorp/vault:1.18@sha256:750bb37c1638fa194ab37053a81618c61bb0491ddec6fccac87c07a8e6cd8166 \
-            server -dev -dev-listen-address=0.0.0.0:8200
+            "$vault" server -dev -dev-listen-address=0.0.0.0:8200
           docker run -d --name openbao -p 18300:8200 -e BAO_DEV_ROOT_TOKEN_ID=root -e BAO_DEV_LISTEN_ADDRESS=0.0.0.0:8200 \
-            openbao/openbao:2.1@sha256:af40ca17625ec44aa1ffe3698f85162d71d9cc97adc9e97821ef393ac94b6e42 \
-            server -dev
+            "$openbao" server -dev
           for port in 18200 18300; do
             for _ in $(seq 1 30); do
               curl -sf "http://127.0.0.1:$port/v1/sys/health" >/dev/null && break

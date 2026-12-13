@@ -31,7 +31,7 @@ func TestReleaseCLIPinsTheReleaseAgent(t *testing.T) {
 		t.Fatal("release.yml has no cli job")
 	}
 	steps := []string{
-		"needs: [test, build]\n",
+		"needs: [test, safety, build]\n",
 		"name: dist-linux_amd64\n",
 		`sha256sum "$RUNNER_TEMP/agent/toolboxd_linux_amd64"`,
 		`echo "LDFLAGS=$LDFLAGS -X main.k8sReleaseAgentSHA256=sha256:$sum" >> "$GITHUB_ENV"`,
