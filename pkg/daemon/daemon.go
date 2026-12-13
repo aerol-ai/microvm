@@ -1903,11 +1903,10 @@ func runAutoImportSweeps(ctx context.Context, logger *slog.Logger, r autoImportS
 }
 
 // firstSweepDelay is a random delay in [0, interval) from randN, which
-// takes n and returns a number in [0, n), like rand.Int64N.
+// takes n and returns a number in [0, n), like rand.Int64N. interval is
+// always > 0: Load refuses any other SB_AUTO_IMPORT_RECONCILE_INTERVAL, and
+// the sweep's time.NewTicker could not take one either.
 func firstSweepDelay(interval time.Duration, randN func(int64) int64) time.Duration {
-	if interval <= 0 {
-		return 0
-	}
 	return time.Duration(randN(int64(interval)))
 }
 

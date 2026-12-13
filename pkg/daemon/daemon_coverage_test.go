@@ -472,12 +472,11 @@ func TestFirstSweepDelay(t *testing.T) {
 		{name: "lowest draw", interval: time.Minute, pick: func(int64) int64 { return 0 }, want: 0},
 		{name: "highest draw", interval: time.Minute, pick: func(n int64) int64 { return n - 1 }, want: time.Minute - 1},
 		{name: "middle draw", interval: time.Minute, pick: func(n int64) int64 { return n / 2 }, want: 30 * time.Second},
-		{name: "no interval", pick: func(int64) int64 { panic("randN called with no interval") }, want: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var asked int64
 			got := firstSweepDelay(tc.interval, func(n int64) int64 { asked = n; return tc.pick(n) })
-			if got != tc.want || (tc.interval > 0 && asked != int64(tc.interval)) {
+			if got != tc.want || asked != int64(tc.interval) {
 				t.Fatalf("firstSweepDelay = %v (asked randN for [0, %d)), want %v from [0, %d)", got, asked, tc.want, int64(tc.interval))
 			}
 		})

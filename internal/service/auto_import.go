@@ -188,7 +188,9 @@ func (b importBody) targetTag() string {
 // errAutoImportTagTooLong is an import whose copy's tag would pass the
 // registry's tag limit. AOCR does not check the length, so the registry
 // would refuse the copy on every sweep; the tag is the spec's and the
-// suffix is this node's config, so no later sweep can do better.
+// suffix is this node's config, so no sweep can do better until the node
+// restarts with a shorter suffix. A row already dropped for it is not
+// flagged again then: that sandbox stays unimported.
 var errAutoImportTagTooLong = errors.New("auto-import: imported tag too long")
 
 // Import calls the AOCR ImportAPI once. Idempotent on (upstream_digest,
