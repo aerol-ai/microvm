@@ -260,9 +260,9 @@ Every create fails with an error like this one (the time can differ):
 firecracker runtime: vsock handshake: the guest agent did not answer within 5s: raise SB_FIRECRACKER_HANDSHAKE_TIMEOUT for slow hosts, such as a server that runs inside another VM (nested KVM)
 ```
 
-The server answers with HTTP status 504, so each SDK raises its timeout error. As for any 504, the SDK first sends the create again, up to 3 more times, so the error can take a few times the wait to reach you. The server's log has the same words, with the low-level error in front of them, such as `vsock dial cid=3 port=1024: context deadline exceeded`.
+The server answers with HTTP status 500, and each SDK raises its usual API error with these words. The SDK does not send the create again, because the server must be changed before a new try can work. The server's log has the same words, with the low-level error in front of them, such as `vsock dial cid=3 port=1024: context deadline exceeded`.
 
-A template build does not fail on it. The template becomes `ready_no_snapshot`, its `snapshotError` holds the error, and sandboxes made from it boot the slow way, so they meet the same wait.
+A template build does not fail on it. The template becomes `ready_no_snapshot`, its `snapshot_error` field holds the error, and sandboxes made from it boot the slow way, so they meet the same wait.
 
 Releases before this setting do not name it in the error, and have no setting to raise. Upgrade first.
 

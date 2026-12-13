@@ -8,10 +8,10 @@ import (
 
 // ErrGuestAgentTimeout marks a VM whose guest agent did not answer within
 // the node's handshake timeout (SB_FIRECRACKER_HANDSHAKE_TIMEOUT) while the
-// caller still waited. The API answers 504, with words that name the
-// setting (apihttp.Classify): the node ran out of time, the request was not
-// bad, and an operator on a slow host can raise the setting (issue #1499).
-// GuestAgentTimeoutError carries it.
+// caller still waited. The API answers 500, with words that name the
+// setting (apihttp.Classify): the request was not bad, the node knows the
+// call failed and undid it, and an operator on a slow host can raise the
+// setting (issue #1499). GuestAgentTimeoutError carries it.
 var ErrGuestAgentTimeout = errors.New("the guest agent did not answer in time")
 
 // GuestAgentTimeoutError is ErrGuestAgentTimeout with the time that ran

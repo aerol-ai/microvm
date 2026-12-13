@@ -20,26 +20,30 @@ import (
 )
 
 // A Daytona create whose VM's guest agent did not answer within the node's
-// handshake timeout gets the 504 every surface gives it (apihttp.Classify),
-// whose message names the setting to raise, not this handler's fixed
-// "sandbox create exceeded timeout", which says nothing an operator can
-// act on (issue #1499). A create that ran out of the service's own create
-// timeout keeps the fixed words.
-func TestCreateGuestAgentTimeoutIs504WithTheHint(t *testing.T) {
+// handshake timeout gets the 500 every surface gives it (apihttp.Classify),
+// with no Retry-After, whose message names the setting to raise, not this
+// handler's 504 "sandbox create exceeded timeout", which says nothing an
+// operator can act on and tells a client the create may have run (issue
+// #1499). A create that ran out of the service's own create timeout keeps
+// the 504 and its fixed words.
+func TestCreateGuestAgentTimeoutIs500WithTheHint(t *testing.T) {
 	dial := fmt.Errorf("vsock dial cid=3 port=1024: %w (last error: vsock dial socket=/srv/jailer/firecracker/sb-1/root/vsock.sock cid=3 port=1024: read connect ack: EOF)", context.DeadlineExceeded)
 	for _, tc := range []struct {
 		name        string
 		createErr   error
+		wantStatus  int
 		wantMessage string
 	}{
 		{
 			name:        "the guest agent did not answer",
 			createErr:   fmt.Errorf("firecracker runtime: vsock handshake: %w", &models.GuestAgentTimeoutError{Limit: 300 * time.Millisecond, Err: dial}),
+			wantStatus:  http.StatusInternalServerError,
 			wantMessage: "firecracker runtime: vsock handshake: the guest agent did not answer within 300ms: raise SB_FIRECRACKER_HANDSHAKE_TIMEOUT for slow hosts, such as a server that runs inside another VM (nested KVM)",
 		},
 		{
 			name:        "the service's own create timeout",
 			createErr:   fmt.Errorf("pull image: %w", context.DeadlineExceeded),
+			wantStatus:  http.StatusGatewayTimeout,
 			wantMessage: "sandbox create exceeded timeout",
 		},
 	} {
@@ -61,8 +65,8 @@ func TestCreateGuestAgentTimeoutIs504WithTheHint(t *testing.T) {
 			if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
 				t.Fatalf("body %q: %v", rr.Body.String(), err)
 			}
-			if rr.Code != http.StatusGatewayTimeout || got.Error != tc.wantMessage {
-				t.Fatalf("create = %d %q, want 504 %q", rr.Code, got.Error, tc.wantMessage)
+			if rr.Code != tc.wantStatus || got.Error != tc.wantMessage || rr.Header().Get("Retry-After") != "" {
+				t.Fatalf("create = %d %q (Retry-After %q), want %d %q and no Retry-After", rr.Code, got.Error, rr.Header().Get("Retry-After"), tc.wantStatus, tc.wantMessage)
 			}
 		})
 	}

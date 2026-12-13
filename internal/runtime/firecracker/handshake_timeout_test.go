@@ -132,7 +132,7 @@ func TestVsockHandshakeWaitsTheConfiguredTimeout(t *testing.T) {
 			if got := strings.Contains(err.Error(), handshakeSetting); got != tc.wantHint {
 				t.Fatalf("handshake = %v; names %s: %v, want %v", err, handshakeSetting, got, tc.wantHint)
 			}
-			// Only an error that names the setting gets the API's 504 with it.
+			// Only an error that names the setting gets the API's 500 with it.
 			if got := errors.Is(err, models.ErrGuestAgentTimeout); got != tc.wantHint {
 				t.Fatalf("handshake = %v; is models.ErrGuestAgentTimeout: %v, want %v", err, got, tc.wantHint)
 			}
@@ -225,7 +225,7 @@ func TestCreateHandshakeTimeoutNamesTheSetting(t *testing.T) {
 	if !strings.Contains(err.Error(), handshakeSetting) || !strings.Contains(err.Error(), "within 50ms") {
 		t.Fatalf("Create = %v, want it to name %s and the time it waited", err, handshakeSetting)
 	}
-	// The API answers this type with a 504 whose message is the hint
+	// The API answers this type with a 500 whose message is the hint
 	// (apihttp.Classify); a plain error would fall to the 400 catch-all,
 	// cut before the hint.
 	if got, ok := errors.AsType[*models.GuestAgentTimeoutError](err); !ok || got.Limit != 50*time.Millisecond {

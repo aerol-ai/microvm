@@ -1975,7 +1975,7 @@ func (d *Driver) handshakeTimeout() time.Duration {
 // operator on a slow host knows what to raise. When the caller's own
 // deadline came first, or the caller gave up, raising the setting would
 // not help, and the error is left as it was. The result is a
-// models.GuestAgentTimeoutError: the API answers it with a 504 whose
+// models.GuestAgentTimeoutError: the API answers it with a 500 whose
 // message is the hint, and it still wraps err, such as the
 // context.DeadlineExceeded the create metrics count as a timeout.
 func handshakeTimedOut(ctx context.Context, ownLimit bool, limit time.Duration, err error) error {

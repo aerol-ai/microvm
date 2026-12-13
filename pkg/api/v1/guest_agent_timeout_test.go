@@ -34,15 +34,17 @@ func handshakeTimeoutErr() error {
 const handshakeTimeoutMessage = "firecracker runtime: vsock handshake: the guest agent did not answer within 300ms: " +
 	"raise SB_FIRECRACKER_HANDSHAKE_TIMEOUT for slow hosts, such as a server that runs inside another VM (nested KVM)"
 
-// A Firecracker create whose guest agent did not answer in time is a 504
-// whose message tells the caller which setting the operator can raise, on
-// every way a v1 create reaches the service. Before, a running daemon
+// A Firecracker create whose guest agent did not answer in time is a 500,
+// with no Retry-After, whose message tells the caller which setting the
+// operator can raise, on every way a v1 create reaches the service. Not a
+// 504: no SDK sends a create again after a 500, and the node knows the
+// create failed and was undone. Before, a running daemon
 // (which always has a cluster client, cluster.Noop on a single node) sent
 // it through the cluster create path to the 400 catch-all, cut at 200
 // bytes before the hint; only the plain handler, which no running daemon
 // reaches, gave a 504, with fixed words and no hint. A create that ran out
 // of the service's own create timeout keeps the plain handler's fixed 504.
-func TestCreateGuestAgentTimeoutIs504WithTheHint(t *testing.T) {
+func TestCreateGuestAgentTimeoutIs500WithTheHint(t *testing.T) {
 	const body = `{"runtime":"firecracker","image":"docker://alpine"}`
 	singleNode := func(h *handlers, rr *httptest.ResponseRecorder, req *http.Request) { h.clusterCreateWrap(rr, req) }
 	plain := func(h *handlers, rr *httptest.ResponseRecorder, req *http.Request) { h.createSandbox(rr, req) }
@@ -59,11 +61,11 @@ func TestCreateGuestAgentTimeoutIs504WithTheHint(t *testing.T) {
 	}{
 		{
 			name: "a single-node daemon (cluster.Noop)", stub: cluster.NewNoop("node-a", "http://node-a", ""), serve: singleNode,
-			createErr: handshakeTimeoutErr(), wantStatus: http.StatusGatewayTimeout, wantMessage: handshakeTimeoutMessage,
+			createErr: handshakeTimeoutErr(), wantStatus: http.StatusInternalServerError, wantMessage: handshakeTimeoutMessage,
 		},
 		{
 			name: "a single-node daemon, with an Idempotency-Key", stub: cluster.NewNoop("node-a", "http://node-a", ""), serve: singleNode,
-			key: "key-guest-timeout", createErr: handshakeTimeoutErr(), wantStatus: http.StatusGatewayTimeout, wantMessage: handshakeTimeoutMessage,
+			key: "key-guest-timeout", createErr: handshakeTimeoutErr(), wantStatus: http.StatusInternalServerError, wantMessage: handshakeTimeoutMessage,
 		},
 		{
 			name: "a cluster worker's local create (no reservation)",
@@ -71,11 +73,11 @@ func TestCreateGuestAgentTimeoutIs504WithTheHint(t *testing.T) {
 			serve: func(h *handlers, rr *httptest.ResponseRecorder, req *http.Request) {
 				h.createSandboxOnSelectedNode(rr, req, models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "docker://alpine"}, "")
 			},
-			createErr: handshakeTimeoutErr(), wantStatus: http.StatusGatewayTimeout, wantMessage: handshakeTimeoutMessage,
+			createErr: handshakeTimeoutErr(), wantStatus: http.StatusInternalServerError, wantMessage: handshakeTimeoutMessage,
 		},
 		{
 			name: "the plain handler (no cluster client)", serve: plain,
-			createErr: handshakeTimeoutErr(), wantStatus: http.StatusGatewayTimeout, wantMessage: handshakeTimeoutMessage,
+			createErr: handshakeTimeoutErr(), wantStatus: http.StatusInternalServerError, wantMessage: handshakeTimeoutMessage,
 		},
 		{
 			name: "the plain handler, the service's own create timeout", serve: plain,
@@ -108,8 +110,8 @@ func TestCreateGuestAgentTimeoutIs504WithTheHint(t *testing.T) {
 			if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
 				t.Fatalf("body %q: %v", rr.Body.String(), err)
 			}
-			if rr.Code != tc.wantStatus || got.Error != tc.wantMessage {
-				t.Fatalf("create = %d %q, want %d %q", rr.Code, got.Error, tc.wantStatus, tc.wantMessage)
+			if rr.Code != tc.wantStatus || got.Error != tc.wantMessage || rr.Header().Get("Retry-After") != "" {
+				t.Fatalf("create = %d %q (Retry-After %q), want %d %q and no Retry-After", rr.Code, got.Error, rr.Header().Get("Retry-After"), tc.wantStatus, tc.wantMessage)
 			}
 		})
 	}
