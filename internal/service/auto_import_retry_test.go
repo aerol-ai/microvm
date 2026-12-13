@@ -302,7 +302,7 @@ func TestParseUpstreamFromRegistryRef(t *testing.T) {
 	}{
 		{"prefers ref", "ghcr.io/foo/bar:v1", "", "ghcr.io", "foo/bar", "v1"},
 		{"falls back to image", "", "ghcr.io/foo/bar:v1", "ghcr.io", "foo/bar", "v1"},
-		{"no tag", "ghcr.io/foo/bar", "", "ghcr.io", "foo/bar", ""},
+		{"no tag", "ghcr.io/foo/bar", "", "ghcr.io", "foo/bar", "latest"},
 		{"dockerhub bare returns empty", "", "redis:7", "", "", ""},
 		{"dockerhub library returns empty", "", "library/redis", "", "", ""},
 		{"localhost host", "localhost:5000/foo:bar", "", "localhost:5000", "foo", "bar"},
@@ -352,12 +352,30 @@ func TestAutoImportRequestFromSpecRefShapes(t *testing.T) {
 		// before: no host, so no import.
 		{name: "upper-case host without dot", ref: "MYREG/org/app:v1", ok: true, host: "myreg", repo: "org/app", tag: "v1"},
 		{name: "localhost with port", ref: "localhost:5000/app:1", ok: true, host: "localhost:5000", repo: "app", tag: "1"},
-		{name: "localhost", ref: "localhost/team/app", ok: true, host: "localhost", repo: "team/app"},
+		// No tag and no digest: every engine reads the name at "latest", so
+		// that is the tag sent. AOCR refuses an import with no tag.
+		{name: "localhost", ref: "localhost/team/app", ok: true, host: "localhost", repo: "team/app", tag: "latest"},
 		{name: "host and port", ref: "reg.example.com:5000/team/app:1.0", ok: true, host: "reg.example.com:5000", repo: "team/app", tag: "1.0"},
+		{name: "name only", ref: "ghcr.io/org/app", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
+		{name: "name with latest written", ref: "ghcr.io/org/app:latest", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
+		{name: "docker.io one segment, no tag", ref: "docker.io/alpine", ok: true, host: "docker.io", repo: "library/alpine", tag: "latest"},
+		{name: "upper-case host, no tag", ref: "MYREG/org/app", ok: true, host: "myreg", repo: "org/app", tag: "latest"},
+		{name: "upper-case host with dot, no tag", ref: "GHCR.IO/Org/App", ok: true, host: "ghcr.io", repo: "Org/App", tag: "latest"},
+		{name: "docker:// prefix, no tag", ref: "docker://ghcr.io/org/app", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
+		{name: "image only, no tag", image: "ghcr.io/org/app", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
+		// No engine pulls a name ending in a bare ":" or "@"; the reader
+		// finds no tag and no digest in them, so they read like the name
+		// alone.
+		{name: "colon with no tag", ref: "ghcr.io/org/app:", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
+		{name: "at with no digest", ref: "ghcr.io/org/app@", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
+		// A digest alone keeps no tag, so AOCR still refuses it: "latest"
+		// would label the pinned content with a tag the caller never named.
 		// before: repo "app@sha256", tag = the digest's hex.
 		{name: "digest only", ref: "reg.example.com/app@" + dgst, ok: true, host: "reg.example.com", repo: "app"},
+		{name: "docker:// prefix, digest only", ref: "docker://ghcr.io/org/app@" + dgst, ok: true, host: "ghcr.io", repo: "org/app"},
 		// before: repo "app:1.0@sha256", tag = the digest's hex.
 		{name: "tag and digest", ref: "reg.example.com/app:1.0@" + dgst, ok: true, host: "reg.example.com", repo: "app", tag: "1.0"},
+		{name: "latest and digest", ref: "reg.example.com/app:latest@" + dgst, ok: true, host: "reg.example.com", repo: "app", tag: "latest"},
 		// The mirror leaves its own host alone, so a pull of this never
 		// flags an import. Read the same either way.
 		{name: "AOCR mirror ref", ref: "mirror.aocr.aerol.ai/aocr/ghcr/org/app:v1", ok: true, host: "mirror.aocr.aerol.ai", repo: "aocr/ghcr/org/app", tag: "v1"},
