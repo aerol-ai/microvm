@@ -314,6 +314,32 @@ func TestClusterMembersListsRaftVoters(t *testing.T) {
 	}
 }
 
+// raft_servers lists every Raft server, voter or not, as the rollout
+// leader puts each one in its server tier (`aerolvm upgrade plan` reads
+// it): one gossip forgot too, but not a deleted one. A node with no Raft
+// view leaves it out, so the CLI can tell an answer without it.
+func TestClusterMembersListsRaftServers(t *testing.T) {
+	stub := newNodeStub()
+	stub.members = []cluster.Member{{NodeID: "srv-1", Alive: true}, {NodeID: "mix-6", Alive: true, Role: "mixed"}, {NodeID: "wkr-1", Alive: true}}
+	stub.roles = cluster.RaftRoles{Servers: map[string]bool{"srv-1": true, "srv-2": true, "mix-6": false, "srv-gone": false, "srv-deleted": true}, Leader: "srv-1"}
+	stub.deniedIDs = map[string]bool{"srv-deleted": true}
+	rr := serve(nodeRoutesMux(t, stub), http.MethodGet, "/v1/cluster/members")
+	var body struct {
+		RaftServers []string `json:"raft_servers"`
+	}
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &body) != nil {
+		t.Fatalf("members = %d %s", rr.Code, rr.Body.String())
+	}
+	if got := strings.Join(body.RaftServers, ","); got != "mix-6,srv-1,srv-2,srv-gone" {
+		t.Fatalf("raft_servers = %q, want every Raft server but the deleted one", got)
+	}
+	stub.roles = cluster.RaftRoles{}
+	rr = serve(nodeRoutesMux(t, stub), http.MethodGet, "/v1/cluster/members")
+	if rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "raft_servers") {
+		t.Fatalf("no Raft view = %d %s", rr.Code, rr.Body.String())
+	}
+}
+
 // active_fsm_ops_version is the server's active cluster version, which
 // `sandboxd upgrade node` reads to refuse a build below it (issue #1795).
 // A node with no Raft view, and a version never written, leave it out.
