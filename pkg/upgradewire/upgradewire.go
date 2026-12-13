@@ -273,8 +273,13 @@ type Rollout struct {
 	// ActiveFSMOpsVersion is the active version's FSM op number, the one
 	// cross-node writes gate on. It moves only when a new build's op set
 	// is finalized, so two builds of one tree share it.
-	ActiveFSMOpsVersion int           `json:"active_fsm_ops_version,omitempty"`
-	Nodes               []RolloutNode `json:"nodes"`
+	ActiveFSMOpsVersion int `json:"active_fsm_ops_version,omitempty"`
+	// KeepsOperatorCordons is true when the leader keeps a cordon the
+	// operator adds while the rollout runs (cluster version 29 and up).
+	// When false, it keeps only the cordons that were on when the rollout
+	// began, and takes off one added later when it is done with the node.
+	KeepsOperatorCordons bool          `json:"keeps_operator_cordons,omitempty"`
+	Nodes                []RolloutNode `json:"nodes"`
 }
 
 // ServerSigningStatus is ClusterUpgradeSigningPath's answer.

@@ -493,6 +493,63 @@ func TestApplyRolloutAfterFailedRollback(t *testing.T) {
 	}
 }
 
+// Issue #1795 (final comment, item 2), on a real Raft node. The live
+// host marks the rollout's own cordon writes, so from cluster version 29
+// the FSM refuses the rollout's uncordon of a node the operator cordoned,
+// and takes the operator's own uncordon.
+func TestClusterRolloutHostKeepsOperatorCordon(t *testing.T) {
+	c, cleanup := rolloutTestCluster(t)
+	defer cleanup()
+	ctx := context.Background()
+	if _, err := c.writeActiveVersion(ctx, ActiveVersionCommand{FV: rolloutCordonFSMOpsVersion}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.ApplyRollout(ctx, "pat:op", goodApply()); err != nil {
+		t.Fatal(err)
+	}
+	h := clusterRolloutHost{c: c}
+	if err := h.setDrain(ctx, "", true); err == nil {
+		t.Fatal("a drain write with no node")
+	}
+	if err := c.SetNodeDrainState(ctx, "ro-1", true); err != nil { // aerolvm cordon ro-1
+		t.Fatal(err)
+	}
+	if err := h.setDrain(ctx, "ro-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := c.fsm.rolloutView(); !c.fsm.isNodeDrained("ro-1") || !r.Nodes["ro-1"].WasCordoned || !lastDrainEntry(t, c).RolloutDrain {
+		t.Fatalf("the rollout's uncordon took off the operator's cordon: cordoned %v, %+v", c.fsm.isNodeDrained("ro-1"), r.Nodes["ro-1"])
+	}
+	if err := c.SetNodeDrainState(ctx, "ro-1", false); err != nil { // aerolvm uncordon ro-1
+		t.Fatal(err)
+	}
+	if err := h.setDrain(ctx, "ro-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.setDrain(ctx, "ro-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := c.fsm.rolloutView(); c.fsm.isNodeDrained("ro-1") || r.Nodes["ro-1"].WasCordoned {
+		t.Fatalf("the rollout's own cordon stayed: cordoned %v, %+v", c.fsm.isNodeDrained("ro-1"), r.Nodes["ro-1"])
+	}
+}
+
+// lastDrainEntry is the newest cordon write in c's Raft log.
+func lastDrainEntry(t *testing.T, c *Cluster) command {
+	t.Helper()
+	for i := c.raft.raft.LastIndex(); i > 0; i-- {
+		var l raft.Log
+		if err := c.raft.logStore.GetLog(i, &l); err != nil {
+			t.Fatalf("read log %d: %v", i, err)
+		}
+		if cmd, err := decodeCommand(l.Data); l.Type == raft.LogCommand && err == nil && cmd.Op == opSetNodeDrainState {
+			return cmd
+		}
+	}
+	t.Fatal("no cordon write in the log")
+	return command{}
+}
+
 // lastApplyEntry is the newest rollout apply entry in c's Raft log: what
 // the leader wrote, as every replica reads it.
 func lastApplyEntry(t *testing.T, c *Cluster) RolloutCommand {

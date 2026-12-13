@@ -124,8 +124,11 @@ type RolloutNodeRecord struct {
 	Order   int    `json:"order"`
 	Batch   int    `json:"batch,omitempty"`
 	Error   string `json:"error,omitempty"`
-	// WasCordoned is the node's own cordon mark when the rollout began; the
-	// leader puts it back after the node's step (§6.2).
+	// WasCordoned is a cordon on the node that is not the rollout's own:
+	// the one it had when the rollout began (or a join added it), and from
+	// rolloutCordonFSMOpsVersion every cordon or uncordon the operator
+	// gives it since. The leader leaves such a cordon on after the node's
+	// step (§6.2).
 	WasCordoned bool `json:"was_cordoned,omitempty"`
 	// Op, Term and DeadlineUnixNano describe the step in flight: the node's
 	// operation ID, the leader term that started it, and when the node
@@ -172,6 +175,88 @@ type RolloutCommand struct {
 // drops the field and restages the rollback instead, so the replicas would
 // disagree on the rollout's direction.
 const rolloutForwardFSMOpsVersion = 28
+
+// rolloutCordonFSMOpsVersion: the rollout keeps a cordon the operator adds
+// while it runs (issue #1795). The drain map has no owner. Before this
+// version, a cordon added after the rollout began looked like the
+// rollout's own, and the leader took it off when it was done with the
+// node. From this active version, opSetNodeDrainState also does this for a
+// node in the rollout record:
+//
+//   - The operator's cordon or uncordon (no RolloutDrain) sets the node's
+//     WasCordoned to match. The last one wins, so cordon, uncordon, cordon
+//     leaves it set. A node the rollout has not reached yet counts too.
+//   - The rollout's own uncordon (RolloutDrain) of a node with WasCordoned
+//     set changes nothing. The cordon stays, and so does the storage wipe
+//     job it opened (applyDrainObligationLocked). The leader reads
+//     WasCordoned before it uncordons, but an operator cordon can land
+//     after that read; this check closes that gap.
+//   - The rollout's own uncordon of a deleted node (a deny record) changes
+//     nothing either. The delete takes the node out of the record and
+//     cordons it only if it has no cordon yet, so without this a rollout
+//     uncordon that landed after the delete took off the cordon and the
+//     node's wipe job. That bug is older than this version; a change to
+//     how an entry applies needs a version gate, so it is fixed under
+//     this one.
+//     A fresh join under the same ID ends the deny record (admitKeyLocked),
+//     so from then on the rollout's writes apply to it as to any node.
+//
+// For the same reason, a new rollout and a node a join adds take
+// WasCordoned from the drain map as their entry applies, not from the
+// leader's earlier read.
+//
+// The rule reads only the entry and replicated state, and the active
+// version only moves forward. So every replica applies an entry alike, and
+// a log written below this version replays as it first applied. The leader
+// marks its own drain writes at every version: below this one nothing
+// reads the mark, and an older build drops it. A server below the active
+// version is kept out of Raft (removeObsoleteServers), so no replica that
+// would drop the mark applies an entry once the version is on.
+const rolloutCordonFSMOpsVersion = 29
+
+// rolloutDrainAppliesLocked is opSetNodeDrainState's part in the rollout
+// record (rolloutCordonFSMOpsVersion). It reports false for a drain write
+// that must change nothing. Caller holds f.mu.
+func (f *placementFSM) rolloutDrainAppliesLocked(cmd command) bool {
+	if f.activeFVValue() < rolloutCordonFSMOpsVersion {
+		return true
+	}
+	if cmd.RolloutDrain && !cmd.Drained && f.isDeniedLocked(cmd.NodeID) {
+		// A delete that landed after the leader read the record: the
+		// delete left the cordon on (the node had one), and with it the
+		// node's storage wipe job, which its retirement needs.
+		return false
+	}
+	if f.rollout == nil {
+		return true
+	}
+	n := f.rollout.Nodes[cmd.NodeID]
+	if n == nil {
+		return true
+	}
+	if cmd.RolloutDrain {
+		return cmd.Drained || !n.WasCordoned
+	}
+	if n.WasCordoned != cmd.Drained {
+		next := cloneRollout(f.rollout)
+		next.Nodes[cmd.NodeID].WasCordoned = cmd.Drained
+		f.rollout = next
+		f.rolloutVersion++
+	}
+	return true
+}
+
+// takeCordonsLocked sets each node's WasCordoned from the drain map, for a
+// record about to enter the FSM (rolloutCordonFSMOpsVersion). Caller holds
+// f.mu.
+func (f *placementFSM) takeCordonsLocked(nodes map[string]*RolloutNodeRecord) {
+	if f.activeFVValue() < rolloutCordonFSMOpsVersion {
+		return
+	}
+	for id, n := range nodes {
+		n.WasCordoned = f.drainedNodes[id]
+	}
+}
 
 // RolloutNodeUpdate is opRolloutNode.
 type RolloutNodeUpdate struct {
@@ -332,8 +417,10 @@ func (f *placementFSM) applyRolloutCommandLocked(cmd command) (any, error) {
 			n.UpdatedUnixNano = stamp
 		}
 		// The leader built the node list before this entry; a delete that
-		// landed in between must not put the node back.
+		// landed in between must not put the node back, nor a cordon
+		// change be missed.
 		next.dropDeleted(f.isDeniedLocked)
+		f.takeCordonsLocked(next.Nodes)
 		f.rollout = next
 	case outcomeRestage:
 		next := cloneRollout(cur)
@@ -451,6 +538,7 @@ func (f *placementFSM) applyRolloutNodeLocked(cmd command) (any, error) {
 			add.State = upgradewire.NodePending
 		}
 		next.Nodes[in.NodeID] = &add
+		f.takeCordonsLocked(map[string]*RolloutNodeRecord{in.NodeID: &add})
 	case !ok:
 		return rolloutApplyResult{Verdict: refusedIn(next.State, fmt.Sprintf("node %s is not in the rollout", in.NodeID), ""), Rollout: cloneRollout(cur)}, nil
 	default:
@@ -605,7 +693,8 @@ func RolloutAPIView(r *RolloutRecord, active ActiveVersion) *upgradewire.Rollout
 		AllowDowntime: r.AllowDowntime, CreatedAt: time.Unix(0, r.CreatedUnixNano).UTC(),
 		UpdatedAt: time.Unix(0, r.UpdatedUnixNano).UTC(), Error: r.Error,
 		ActiveVersion: active.Release, ActiveFSMOpsVersion: active.FV,
-		Nodes: []upgradewire.RolloutNode{},
+		KeepsOperatorCordons: active.FV >= rolloutCordonFSMOpsVersion,
+		Nodes:                []upgradewire.RolloutNode{},
 	}
 	for _, n := range r.sortedNodes() {
 		out.Nodes = append(out.Nodes, upgradewire.RolloutNode{

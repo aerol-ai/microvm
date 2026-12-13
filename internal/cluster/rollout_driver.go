@@ -78,6 +78,10 @@ type rolloutHost interface {
 	isRaftServer(nodeID string) bool
 	drained() map[string]bool
 	appliedIndex() uint64
+	// setDrain is the rollout's own cordon or uncordon. It is marked as
+	// the rollout's (command.RolloutDrain), so from
+	// rolloutCordonFSMOpsVersion the FSM refuses an uncordon of a node the
+	// operator cordoned.
 	setDrain(ctx context.Context, nodeID string, drained bool) error
 	nodeUpdate(ctx context.Context, u RolloutNodeUpdate) (rolloutApplyResult, error)
 	event(ctx context.Context, rc RolloutCommand) (rolloutApplyResult, error)
@@ -291,6 +295,11 @@ func (d *rolloutDriver) adoptMembers(ctx context.Context, r *RolloutRecord, memb
 			// Refused: deleted since gossip last saw it, or the rollout
 			// changed. Nothing to cordon.
 			continue
+		}
+		if res.Rollout != nil && res.Rollout.Nodes[id] != nil {
+			// The FSM's mark, taken as the entry applied
+			// (rolloutCordonFSMOpsVersion).
+			n.WasCordoned = res.Rollout.Nodes[id].WasCordoned
 		}
 		if n.State == upgradewire.NodePending && !n.WasCordoned {
 			_ = d.host.setDrain(ctx, id, true)
@@ -514,17 +523,30 @@ func (d *rolloutDriver) tickMoving(ctx context.Context, r *RolloutRecord, member
 // cordon, and with it the storage wipe job a cordon starts
 // (applyDrainObligationLocked). One that comes back on the target (its
 // restart finished after the leader gave up on it) stays cordoned until
-// it is rolled back by hand, then it is let in like the others.
+// it is rolled back by hand, then it is let in like the others. So does a
+// node back on any other version: the leader cannot tell whether that
+// build is safe to let in, so the operator decides (aerolvm upgrade status
+// says so).
 //
-// The drain map has no owner, so a cordon the operator added after the
-// rollout began looks like the rollout's own and is taken off too: the
+// A cordon the operator added after the rollout began stays from cluster
+// version 29: the FSM marks it in WasCordoned, and refuses this uncordon
+// if the mark lands after this tick read the record
+// (rolloutCordonFSMOpsVersion). Below 29 the drain map has no owner, so
+// such a cordon looks like the rollout's own and is taken off too: the
 // same rule every node's step follows (restoreCordon).
 //
 // The uncordon goes first, so one that fails is tried again on the next
-// tick. A new leader that finds the node already uncordoned only marks it
-// done. Done is final here, so a cordon put on the node later is left
-// alone. Both writes are existing commands: no FSM change, no version
-// gate. Cluster mode only: rollouts exist only with *Cluster.
+// tick. The done write expects the node still skipped: if anything moved
+// it since this tick read the record, the write changes nothing, and the
+// next tick decides again from the record. A new apply that lands between
+// the read and the writes replaces the record: the done write is refused,
+// and from 29 so is the uncordon (the new rollout took the cordon as the
+// operator's), so the node stays cordoned, the safe side. So does a node
+// deleted in between: the delete takes it out of the record, and from 29
+// the FSM refuses a rollout uncordon of a deleted node. A new leader
+// that finds the node already uncordoned only marks it done. Done is final
+// here, so a cordon put on the node later is left alone. Cluster mode
+// only: rollouts exist only with *Cluster.
 func (d *rolloutDriver) tickRolledBack(ctx context.Context, r *RolloutRecord, members map[string]Member) {
 	target := targetOf(r)
 	drained := d.host.drained()
@@ -1008,8 +1030,11 @@ func (d *rolloutDriver) healthy(n *RolloutNodeRecord, m Member, st UpgradeNodeSt
 	return true
 }
 
-// restoreCordon gives a node back its own cordon mark from the start of
-// the rollout (§6.2).
+// restoreCordon gives a node back its own cordon mark (§6.2): the one from
+// the start of the rollout, and from cluster version 29 the operator's
+// last cordon or uncordon since. n may be this tick's copy of the record;
+// a cordon the operator adds after that read is kept by the FSM, which
+// refuses this uncordon (rolloutCordonFSMOpsVersion).
 func (d *rolloutDriver) restoreCordon(ctx context.Context, n *RolloutNodeRecord) {
 	if n.WasCordoned || !d.host.drained()[n.NodeID] {
 		return
@@ -1321,7 +1346,10 @@ func (h clusterRolloutHost) isRaftServer(id string) bool {
 func (h clusterRolloutHost) drained() map[string]bool { return h.c.fsm.drainedNodesSnapshot() }
 func (h clusterRolloutHost) appliedIndex() uint64     { return h.c.fsm.currentVersion() }
 func (h clusterRolloutHost) setDrain(ctx context.Context, id string, drained bool) error {
-	return h.c.SetNodeDrainState(ctx, id, drained)
+	if id == "" {
+		return fmt.Errorf("cluster: rollout drain requires a node id")
+	}
+	return h.c.applyCommand(ctx, command{Op: opSetNodeDrainState, NodeID: id, Drained: drained, RolloutDrain: true, StampUnixNano: time.Now().UnixNano()})
 }
 func (h clusterRolloutHost) nodeUpdate(ctx context.Context, u RolloutNodeUpdate) (rolloutApplyResult, error) {
 	return h.c.proposeRolloutNode(ctx, u)

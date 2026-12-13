@@ -22,6 +22,9 @@ ORDER   NODE    ROLE      ARCH    BATCH   STATE     VERSION   NOTE
 Skipped nodes were down during the rollback. Each stays cordoned until it runs v0.6.12 again. For each one:
   start it again. If it runs v0.6.12, the leader uncordons it. If it runs v0.6.13, first run on it: sudo sandboxd upgrade node v0.6.12 --rollback; or
   delete it: aerolvm delete node wkr-2
+A node back on any other version stays cordoned too: the leader lets a node in only on v0.6.12. To see what each node runs: aerolvm get nodes. For such a node:
+  install v0.6.12 on it with sudo sandboxd upgrade node v0.6.12 and the --sha256 values from that release's checksums.txt (add --rollback if the node runs a newer version); the leader then uncordons it; or
+  keep it on its version, and uncordon it yourself: aerolvm uncordon <node>
 A cordon that was on before the rollout began stays on. One added after it began is taken off too.
 Do this before the next upgrade: it keeps every cordon that is on when it begins.
 --- stderr
