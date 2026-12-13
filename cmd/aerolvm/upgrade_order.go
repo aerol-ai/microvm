@@ -66,8 +66,8 @@ func rolloutTiers(rollback, oneVoter bool) []string {
 	return []string{rolloutTierServer, rolloutTierIngress, rolloutTierWorker}
 }
 
-// rolloutMember is a node as the order needs it: RaftServer for its tier,
-// Voter to count the voters.
+// rolloutMember is a node as the order needs it: RaftServer for its tier.
+// Voter is for plan to show; the order takes the voter count from Raft.
 type rolloutMember struct {
 	ID, Role, Version string
 	RaftServer, Voter bool
@@ -90,16 +90,14 @@ type rolloutPlace struct {
 // takes a place and a batch slot, one already on the target or down too:
 // the leader orders every member it knows, counts one on the target as
 // done, and skips one that is down when staging starts. members must hold
-// every Raft server, as the leader adds the ones gossip has dropped.
-func rolloutOrder(members []rolloutMember, leader, target, batch string, pauseAfter int) []rolloutPlace {
+// every Raft server, as the leader adds the ones gossip has dropped, but
+// no deleted node. oneVoter says the Raft configuration has one voter, as
+// orderRolloutNodes is told: a deleted voter Raft still lists counts.
+func rolloutOrder(members []rolloutMember, leader, target, batch string, pauseAfter int, oneVoter bool) []rolloutPlace {
 	byTier := map[string][]rolloutMember{}
-	voters := 0
 	for _, m := range members {
 		tier := rolloutTier(m.Role, m.RaftServer)
 		byTier[tier] = append(byTier[tier], m)
-		if m.Voter {
-			voters++
-		}
 	}
 	for _, list := range byTier {
 		sort.Slice(list, func(i, j int) bool {
@@ -115,7 +113,7 @@ func rolloutOrder(members []rolloutMember, leader, target, batch string, pauseAf
 		first = pauseAfter
 	}
 	var out []rolloutPlace
-	for _, tier := range rolloutTiers(false, voters == 1) {
+	for _, tier := range rolloutTiers(false, oneVoter) {
 		batchNo, inBatch := 1, 0
 		for _, m := range byTier[tier] {
 			p := rolloutPlace{rolloutMember: m, Tier: tier, Order: len(out) + 1, Done: m.Version == target}

@@ -296,6 +296,34 @@ func TestPlanCountsTheRaftServersGossipDropped(t *testing.T) {
 	}
 }
 
+// A deleted server whose Raft remove failed is still a Raft voter until
+// the delete is retried. raft_servers and the members list leave it out,
+// and the leader skips it, so plan must not list it; but the leader still
+// counts it, down (gossip refuses a deleted node), for the majority and
+// for the one-voter order.
+func TestPlanSkipsADeletedServerStillInRaft(t *testing.T) {
+	l := nodeList(
+		nodeRecord{NodeID: "srv-1", Role: "server", Version: "v1", Alive: true, Voter: true, Leader: true},
+		nodeRecord{NodeID: "wkr-1", Role: "worker", Version: "v1", Alive: true},
+	)
+	l.raftVoters = []string{"srv-1", "srv-deleted"}
+	l.raftServers = []string{"srv-1"}
+	p := upgradePlan{Target: "v2"}
+	p.planCluster(l, "10%", 0)
+	var order []string
+	for _, n := range p.Nodes {
+		order = append(order, fmt.Sprintf("%s:%d:%s", n.NodeID, n.Order, n.Action))
+	}
+	// Two voters, so the servers go first; with one, srv-1 would go last.
+	if got, want := strings.Join(order, " "), "srv-1:1:upgrade wkr-1:2:upgrade"; got != want {
+		t.Errorf("order\n got  %s\n want %s", got, want)
+	}
+	all := strings.Join(p.Warnings, "\n")
+	if !strings.Contains(all, "1 of 2 Raft voters are down") || strings.Contains(all, "one Raft voter") || strings.Contains(all, "srv-deleted") {
+		t.Errorf("warnings %q, want the 1 of 2 one and no srv-deleted", p.Warnings)
+	}
+}
+
 func TestRolloutTier(t *testing.T) {
 	for _, tc := range []struct {
 		role       string

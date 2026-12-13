@@ -237,12 +237,25 @@ func (p *upgradePlan) planCluster(l memberList, batch string, pauseAfter int) {
 	}
 	// A Raft server gossip has dropped (down a while) is not a member any
 	// more; the leader orders it anyway, as a server it knows no more of.
-	for _, id := range append(slices.Clone(l.raftServers), l.raftVoters...) {
+	// It skips a deleted node, which raft_servers leaves out but
+	// raft_voters does not (the node's Raft remove can fail and wait for a
+	// retry), so raft_voters names them only when raft_servers is missing.
+	gone := l.raftServers
+	if gone == nil {
+		gone = l.raftVoters
+	}
+	for _, id := range gone {
 		if _, ok := recs[id]; !ok {
 			recs[id] = nodeRecord{NodeID: id, Role: "server"}
 		}
 	}
-	voters, votersDown := 0, 0
+	// The leader counts every voter Raft lists, a deleted one too.
+	voters, votersDown := len(isVoter), 0
+	for id := range isVoter {
+		if r, ok := recs[id]; !ok || !r.Alive {
+			votersDown++
+		}
+	}
 	leader := ""
 	var members []rolloutMember
 	var guessed []string
@@ -259,12 +272,6 @@ func (p *upgradePlan) planCluster(l memberList, batch string, pauseAfter int) {
 		if r.Leader {
 			leader = id
 		}
-		if isVoter[id] {
-			voters++
-			if !r.Alive {
-				votersDown++
-			}
-		}
 	}
 	if len(guessed) > 0 {
 		p.Warnings = append(p.Warnings, fmt.Sprintf("this sandboxd does not say which nodes are Raft servers, so plan puts %s with the servers; the leader puts a node there only if it is one, so its order may differ", strings.Join(guessed, ", ")))
@@ -273,7 +280,7 @@ func (p *upgradePlan) planCluster(l memberList, batch string, pauseAfter int) {
 	if p.Batch == "" {
 		p.Batch = "10%"
 	}
-	places := rolloutOrder(members, leader, p.Target, p.Batch, pauseAfter)
+	places := rolloutOrder(members, leader, p.Target, p.Batch, pauseAfter, voters == 1)
 	var down []string
 	isDown := map[string]bool{}
 	workers, workersOnTarget, steps := 0, 0, map[string]int{}

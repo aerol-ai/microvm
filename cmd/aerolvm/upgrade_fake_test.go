@@ -440,7 +440,7 @@ func (f *fakeUpgrade) orderNodes(target, batch string, pauseAfter int) []upgrade
 		}
 	}
 	var out []upgradewire.RolloutNode
-	for _, p := range rolloutOrder(members, f.leader(), target, batch, pauseAfter) {
+	for _, p := range rolloutOrder(members, f.leader(), target, batch, pauseAfter, len(f.voters()) == 1) {
 		n := upgradewire.RolloutNode{NodeID: p.ID, Role: p.Role, Arch: "amd64", State: upgradewire.NodePending, Version: p.Version, Order: p.Order, Batch: p.Batch}
 		if p.Done {
 			n.State = upgradewire.NodeDone
