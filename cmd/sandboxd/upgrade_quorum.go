@@ -72,6 +72,11 @@ type memberList struct {
 	// RaftVoters is the Raft configuration's voters. nil means the daemon
 	// did not send it (a build from before the field).
 	RaftVoters []string `json:"raft_voters"`
+	// ActiveFSMOpsVersion is the active cluster version in the daemon's
+	// FSM. 0 when it holds no Raft state (a worker or ingress node), the
+	// version was never written, or the daemon is a build from before
+	// the field.
+	ActiveFSMOpsVersion int `json:"active_fsm_ops_version"`
 }
 
 // stopGuardEnv is what the guard reads from the node's env files.
@@ -127,6 +132,54 @@ func serverStopGuard(paths nodeupgrade.Paths, out io.Writer) func(context.Contex
 		}
 		return guardServerStop(ctx, e, api, allowDowntime, out)
 	}
+}
+
+// activeVersionGuard returns the Upgrader.CheckFSMOpsVersion hook for this
+// node (issue #1795). On a node that holds the Raft state it refuses a
+// sandboxd whose FSM op version is below the cluster's active version. Such
+// a server replays every Raft entry, and from the active version on the
+// leader writes ops this build does not know: it would skip or misread
+// them, and its copy of the cluster state would part from the others'
+// before the leader takes it out of Raft (removeObsoleteServers). Only
+// the local sandboxd knows the version, so the hook asks it, as the
+// quorum guard does. A worker or ingress node holds no Raft state and is
+// not checked: below the version it only gets no new sandboxes. When the
+// local sandboxd cannot be asked, the hook warns and the quorum guard
+// that runs next refuses, unless --allow-downtime was given.
+func activeVersionGuard(paths nodeupgrade.Paths, out io.Writer) func(context.Context, int) error {
+	return func(ctx context.Context, fv int) error {
+		e := readStopGuardEnv(paths.EnvFile)
+		if !e.cluster {
+			return nil
+		}
+		api := newStopGuardAPI(e)
+		if inCluster, err := api.ClusterMode(ctx); err == nil && !inCluster {
+			return nil
+		}
+		list, err := api.Members(ctx)
+		if err != nil {
+			fmt.Fprintf(out, "warning: could not read the active cluster version from the local sandboxd, so this build cannot be checked against it: %v\n", err)
+			return nil
+		}
+		return refuseBelowActiveVersion(e.nodeID, list.ActiveFSMOpsVersion, fv)
+	}
+}
+
+// refuseBelowActiveVersion refuses a sandboxd that applies FSM op version
+// fv (0: it does not say, so it is older still) on server nodeID of a
+// cluster whose active version is active (0: unknown or none, so nothing
+// to check).
+func refuseBelowActiveVersion(nodeID string, active, fv int) error {
+	if active <= 0 || fv >= active {
+		return nil
+	}
+	has := fmt.Sprintf("applies FSM ops version %d", fv)
+	if fv <= 0 {
+		has = "does not say its FSM ops version, so it is older than the version check"
+	}
+	return fmt.Errorf("refusing to install this sandboxd on server %s: it %s, and the cluster's active version is %d. "+
+		"A Raft server replays every entry the leader writes, and this build cannot apply the newer ones. "+
+		"Install a release whose `sandboxd version` shows fsm ops version %d or more", nodeID, has, active, active)
 }
 
 func guardServerStop(ctx context.Context, e stopGuardEnv, api stopGuardAPI, allowDowntime bool, out io.Writer) error {
