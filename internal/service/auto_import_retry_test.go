@@ -185,6 +185,50 @@ func TestReconciler_ForeignTargetRefNeverReachesSpec(t *testing.T) {
 	}
 }
 
+// The spec is written before the flag is cleared. A spec write that fails
+// leaves the row pending, so the next sweep writes it again; cleared first,
+// it was never retried.
+func TestReconciler_SpecWriteBeforeFlagClear(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(importResponse{AlreadyPresent: true, TargetRef: "cluster/cl-prod-us-east/_imported/ghcr.io/aerol-ai/sandbox:v1--idle-90d"})
+	}))
+	defer srv.Close()
+	imp, err := NewAutoImporter(validImportCfg(srv.URL))
+	if err != nil {
+		t.Fatalf("importer: %v", err)
+	}
+	specs := &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": eligibleSpec()}}
+
+	t.Run("spec write fails, then lands", func(t *testing.T) {
+		store := newFakeStore()
+		store.seed("sb-1", true)
+		r := NewAutoImportReconciler(imp, store, specs, slog.Default(), 1)
+		mut := &markImportedSpy{err: errors.New("no leader")}
+		r.SetSpecMutator(mut)
+		stats, err := r.RunOnce(context.Background())
+		if err != nil || stats.Failed != 1 || mut.calls != 1 || !store.pending["sb-1"] {
+			t.Fatalf("err=%v stats=%+v writes=%d pending=%v, want 1 failed, 1 write, still pending", err, stats, mut.calls, store.pending["sb-1"])
+		}
+		mut.err = nil
+		stats, err = r.RunOnce(context.Background())
+		if err != nil || stats.Succeeded != 1 || mut.calls != 2 || store.pending["sb-1"] {
+			t.Fatalf("err=%v stats=%+v writes=%d pending=%v, want 1 succeeded, 2 writes, cleared", err, stats, mut.calls, store.pending["sb-1"])
+		}
+	})
+	t.Run("flag clear fails after the write", func(t *testing.T) {
+		store := newFakeStore()
+		store.seed("sb-1", true)
+		store.setErr = errors.New("flag clear boom")
+		r := NewAutoImportReconciler(imp, store, specs, slog.Default(), 1)
+		mut := &markImportedSpy{}
+		r.SetSpecMutator(mut)
+		if got := r.retryOne(context.Background(), "sb-1"); got != retryFailed || mut.calls != 1 {
+			t.Fatalf("outcome=%v writes=%d, want retryFailed after 1 write", got, mut.calls)
+		}
+	})
+}
+
 func TestReconciler_NoSpecSkipsAndClears(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatalf("import endpoint hit despite missing spec")

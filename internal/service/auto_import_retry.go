@@ -39,21 +39,20 @@ type AutoImportSpecResolver interface {
 
 // AutoImportSpecMutator is the optional write-back hook. After a successful
 // import, the reconciler calls MarkImported so the replicated spec carries
-// the new cluster registry ref and `aocr_imported` distribution mode. Future
-// failovers then pull from the cluster namespace with the cluster PAT, fully
-// decoupled from the original upstream credential.
+// the new cluster registry ref and `aocr_imported` distribution mode. No
+// recreate pulls that ref yet (see AutoImportResult).
 //
 // Implementations must be safe to call on a non-leader node: the leader-
 // forwarding lives below this surface (cluster.UpsertSpec proposes through
-// the Raft FSM regardless of caller node). Errors are absorbed inside the
-// implementation — the reconciler always treats import success as a clean
-// retryOutcome even if the mutator can't reach the leader, because the
-// imported bytes are already in AOCR.
+// the Raft FSM regardless of caller node). An error means the spec was not
+// written: the reconciler leaves the row pending and tries again next
+// sweep, when AOCR answers "already present" and the write is retried. So a
+// write that changes nothing must return nil without writing.
 //
 // A nil mutator disables write-through cleanly; the reconciler logs the new
 // ref and moves on. This is the standalone-mode default.
 type AutoImportSpecMutator interface {
-	MarkImported(ctx context.Context, sandboxID string, registryRef string)
+	MarkImported(ctx context.Context, sandboxID string, registryRef string) error
 }
 
 // AutoImportReconciler walks the rows the post-pull path flagged
@@ -225,18 +224,22 @@ func (r *AutoImportReconciler) retryOne(ctx context.Context, sandboxID string) r
 		return retryFailed
 	}
 
-	// Import succeeded — clear the flag, then (best-effort) propose the
-	// spec mutation through the cluster. The spec write-through goes via
-	// the leader regardless of which node we're on; failures are absorbed
-	// by the mutator since the bytes are already in AOCR and future
-	// pulls of the original ref still resolve cleanly through the mirror.
+	// Import succeeded: write the spec, then clear the flag. In that order,
+	// a failed spec write leaves the row pending, so the next sweep writes
+	// it again; the other way round it was never retried. A spec write that
+	// landed before a failed flag clear is not repeated either: the next
+	// sweep finds the spec already imported and only drops the flag.
+	if r.mutator != nil {
+		if err := r.mutator.MarkImported(ctx, sandboxID, result.RegistryRef); err != nil {
+			r.logger.Warn("auto-import retry: imported but spec write failed; retrying next sweep",
+				"sandbox_id", sandboxID, "ref", result.RegistryRef, "error", err)
+			return retryFailed
+		}
+	}
 	if err := r.store.SetAutoImportPending(ctx, sandboxID, false); err != nil {
 		r.logger.Warn("auto-import retry: succeeded but flag clear failed",
 			"sandbox_id", sandboxID, "ref", result.RegistryRef, "error", err)
 		return retryFailed
-	}
-	if r.mutator != nil {
-		r.mutator.MarkImported(ctx, sandboxID, result.RegistryRef)
 	}
 	r.logger.Info("auto-import retry: succeeded",
 		"sandbox_id", sandboxID, "registry_ref", result.RegistryRef,

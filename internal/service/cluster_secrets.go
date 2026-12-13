@@ -44,10 +44,15 @@ func (s *Service) replicateSpecPatch(ctx context.Context, id string, patch func(
 // replicateSpecPatchUnless is replicateSpecPatch that also skips the write
 // when current, given the replicated spec before the patch, reports it close
 // enough to what the patch would write. It runs under the spec lock.
-func (s *Service) replicateSpecPatchUnless(ctx context.Context, id string, patch func(*models.CreateSandboxRequest), current func(*models.CreateSandboxRequest) bool) {
+//
+// It logs a failure itself and also returns it, for the one caller that
+// retries (MarkImported's reconciler); the rest drop it. nil covers a write
+// that landed and one there was no need for (no cluster, no spec, nothing
+// changed).
+func (s *Service) replicateSpecPatchUnless(ctx context.Context, id string, patch func(*models.CreateSandboxRequest), current func(*models.CreateSandboxRequest) bool) error {
 	c := s.Cluster()
 	if c == nil {
-		return
+		return nil
 	}
 	unlock, err := s.lockSpec(ctx, id)
 	if err != nil {
@@ -55,7 +60,7 @@ func (s *Service) replicateSpecPatchUnless(ctx context.Context, id string, patch
 			s.logger.Warn("cluster: spec write-through skipped; FSM spec stale until next mutation",
 				"sandbox_id", id, "err", err)
 		}
-		return
+		return err
 	}
 	defer unlock()
 	commitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -81,6 +86,7 @@ func (s *Service) replicateSpecPatchUnless(ctx context.Context, id string, patch
 		s.logger.Warn("cluster: spec write-through failed; FSM spec stale until next mutation",
 			"sandbox_id", id, "err", err)
 	}
+	return err
 }
 
 // replicateRecoverySpecPatch is replicateSpecPatch for the fields that only a
