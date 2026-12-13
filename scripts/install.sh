@@ -3462,6 +3462,10 @@ ExecStart=$INSTALL_PREFIX/sandboxd
 MountFlags=shared
 Restart=always
 RestartSec=5
+# A cluster server whose build is below the cluster's active version exits
+# 78. Starting the same build again cannot help, so the unit stays failed
+# until another release is installed and sandboxd is started again.
+RestartPreventExitStatus=78
 TimeoutStartSec=60
 TimeoutStopSec=30
 # Stopping sandboxd stops what runs in its cgroup. Firecracker VMs are not
@@ -3726,6 +3730,8 @@ write_healthcheck_script() {
 #     a start, stop or restart of the unit is already under way, and it
 #     asks systemd for the restart without waiting for it, so its next run
 #     sees the restart in progress instead of probing a half-booted daemon.
+# A failed unit is started again, except one that exited REFUSED_EXIT_STATUS:
+# a cluster server whose build is below the cluster's active version.
 
 set -euo pipefail
 
@@ -3738,6 +3744,8 @@ fi
 UNIT="sandboxd.service"
 STATE_DIR="${SANDBOXD_HEALTHCHECK_STATE_DIR:-/run/sandboxd-healthcheck}"
 STATE_FILE="$STATE_DIR/streak"
+REFUSED_FILE="$STATE_DIR/refused"
+REFUSED_EXIT_STATUS=78
 LIVENESS_SOCKET="${SB_LIVENESS_SOCKET:-/run/sandboxd/live.sock}"
 FAILS_TO_RESTART=3
 FAIL_WINDOW_SECONDS=90
@@ -3763,6 +3771,21 @@ chmod 0700 "$STATE_DIR"
 if command -v flock >/dev/null 2>&1; then
 	exec 9>"$STATE_DIR/lock"
 	flock -n 9 || exit 0
+fi
+
+# A cluster server whose build is below the cluster's active version exits
+# REFUSED_EXIT_STATUS, and its unit does not restart it: the same build
+# would refuse again (cmd/sandboxd exitBelowActiveVersion). Leave it failed
+# too, so the node does not boot a daemon every 30 s only to have it refuse,
+# and say so once for each failed run.
+if systemctl is-failed --quiet "$UNIT" && [[ "$(unit_prop ExecMainStatus)" == "$REFUSED_EXIT_STATUS" ]]; then
+	clear_streak
+	refused_run="$(unit_prop InvocationID)"
+	if [[ "$(cat "$REFUSED_FILE" 2>/dev/null || true)" != "$refused_run" ]]; then
+		log "sandboxd.service exited $REFUSED_EXIT_STATUS: this server's sandboxd is below the cluster's active version, so it is left stopped. journalctl -u sandboxd names the release to install; start sandboxd after installing it"
+		printf '%s\n' "$refused_run" >"$REFUSED_FILE"
+	fi
+	exit 0
 fi
 
 # systemd stops restarting a unit that failed StartLimitBurst times within
@@ -5452,6 +5475,9 @@ PrivateTmp=yes
 ReadWritePaths=/var/lib/sandboxd -$SPLIT_PROCID_DIR -/etc/sandboxd/tls -/etc/sandboxd/cluster-ca$writable
 Restart=always
 RestartSec=5
+# Exit 78: a cluster server below the cluster's active version (see the
+# single unit).
+RestartPreventExitStatus=78
 TimeoutStartSec=60
 TimeoutStopSec=30
 # Stopping sandboxd stops what runs in its cgroup: sandboxd alone. Every

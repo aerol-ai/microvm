@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/egress/gatewayd"
 	"github.com/aerol-ai/microvm/pkg/wasm/worker"
 	"io"
@@ -102,6 +104,63 @@ func TestMainError(t *testing.T) {
 
 	if exitCode != 1 {
 		t.Fatalf("expected main to call osExit(1) on error, got %d", exitCode)
+	}
+}
+
+// TestMainExitsWithItsOwnStatusBelowTheActiveVersion: a server that refuses
+// to start on a build below the cluster's active version exits 78, which
+// the systemd units do not restart; any other error stays 1.
+func TestMainExitsWithItsOwnStatusBelowTheActiveVersion(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{name: "below the active version", err: fmt.Errorf("start cluster mode: cluster.New: raft: %w", &cluster.BelowActiveVersionError{NodeID: "srv-1", BuildFV: 29, ActiveFV: 30}), want: 78},
+		{name: "any other error", err: errors.New("start cluster mode: cluster.New: raft: bind: address already in use"), want: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origDaemon := runDaemon
+			t.Cleanup(func() { runDaemon = origDaemon })
+			runDaemon = func(context.Context, *slog.Logger, daemon.ProviderFactory) error { return tc.err }
+			origExit := osExit
+			t.Cleanup(func() { osExit = origExit })
+			exitCode := -1
+			osExit = func(code int) { exitCode = code }
+
+			main()
+
+			if exitCode != tc.want {
+				t.Fatalf("osExit(%d), want %d", exitCode, tc.want)
+			}
+		})
+	}
+}
+
+// TestUnitsDoNotRestartBelowTheActiveVersion: every sandboxd unit we ship,
+// and the healthcheck timer's script, know exitBelowActiveVersion. A unit
+// that restarted it would start the same build every few seconds, only to
+// have it refuse again.
+func TestUnitsDoNotRestartBelowTheActiveVersion(t *testing.T) {
+	stop := fmt.Sprintf("RestartPreventExitStatus=%d\n", exitBelowActiveVersion)
+	for _, tc := range []struct {
+		file string
+		want map[string]int
+	}{
+		{file: "../../packaging/sandboxd.service", want: map[string]int{stop: 1}},
+		// The single unit, the split unit, and the healthcheck's status.
+		{file: "../../scripts/install.sh", want: map[string]int{stop: 2, fmt.Sprintf("REFUSED_EXIT_STATUS=%d\n", exitBelowActiveVersion): 1}},
+	} {
+		raw, err := os.ReadFile(tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line, n := range tc.want {
+			if got := strings.Count(string(raw), "\n"+line); got != n {
+				t.Errorf("%s has %d lines %q, want %d", tc.file, got, strings.TrimSpace(line), n)
+			}
+		}
 	}
 }
 

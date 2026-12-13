@@ -475,6 +475,43 @@ func TestUpgradeFailureRestoresTheBackupOnlyWhenTheStoreNeverOpened(t *testing.T
 	}
 }
 
+// On a cluster server the active version can move to the new release while
+// the upgrade runs (the last node; the cluster moves on by itself). If the
+// upgrade then fails, the previous sandboxd it puts back refuses to start
+// (exit 78) and stays stopped: the error says so and what to do, where it
+// used to say only that sandboxd did not report its version.
+func TestUpgradeRevertSaysThePreviousBuildIsBelowTheActiveVersion(t *testing.T) {
+	const said = "the previous sandboxd refused to start (exit status 78): it is below the cluster's active version"
+	cases := []struct {
+		name string
+		prev []byte
+		want bool
+	}{
+		{name: "the previous sandboxd refuses", prev: fakeBinary("v0.6.11", true, "REFUSES"), want: true},
+		{name: "the previous sandboxd fails another way", prev: fakeBinary("v0.6.11", true, "UNHEALTHY")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			old := newRelease("v0.6.11")
+			old.sandboxd = tc.prev
+			r := newRig(t, old)
+			rel := newRelease("v0.6.12")
+			rel.sandboxd = fakeBinary("v0.6.12", true, "UNHEALTHY")
+			st, err := r.u.Run(context.Background(), r.from(rel))
+			if err == nil {
+				t.Fatalf("a failing new binary passed\n%s", r.out)
+			}
+			r.assertInstalled(old, old.caddy)
+			if got := strings.Contains(err.Error(), said); got != tc.want {
+				t.Fatalf("error says the refusal: %v, want %v\n%v", got, tc.want, err)
+			}
+			if tc.want && (!strings.Contains(err.Error(), "Install v0.6.12 again") || !strings.Contains(st.Error, said)) {
+				t.Fatalf("error %q (state %q) does not say what to install", err, st.Error)
+			}
+		})
+	}
+}
+
 // Failures after the stop and before the start: files back, database
 // untouched (the new binary never ran), old sandboxd started again, and
 // services the swap restarted are restarted onto the old files.

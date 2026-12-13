@@ -16,6 +16,8 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
+
+	"github.com/aerol-ai/microvm/internal/nodeupgrade"
 )
 
 // fakeHost stands in for systemd and sandboxd's /health.
@@ -27,7 +29,11 @@ type fakeHost struct {
 	startErr error
 	// healthFails is how many /health asks fail before one answers.
 	healthFails int
-	healthURL   string
+	// refuses is a cluster server below the active version: a start
+	// exits nodeupgrade.ExitBelowActiveVersion and the unit stays down.
+	refuses    bool
+	exitStatus int
+	healthURL  string
 	// onStart runs when sandboxd is started (sandboxd applying peers.json).
 	onStart func()
 }
@@ -57,6 +63,11 @@ func (h *fakeHost) StartUnit(_ context.Context, unit string) error {
 		h.mu.Unlock()
 		return h.startErr
 	}
+	if h.refuses {
+		h.active, h.exitStatus = false, nodeupgrade.ExitBelowActiveVersion
+		h.mu.Unlock()
+		return nil
+	}
 	h.active = true
 	fn := h.onStart
 	h.mu.Unlock()
@@ -64,6 +75,12 @@ func (h *fakeHost) StartUnit(_ context.Context, unit string) error {
 		fn()
 	}
 	return nil
+}
+
+func (h *fakeHost) UnitExitStatus(_ context.Context, unit string) (int, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.exitStatus, true
 }
 
 func (h *fakeHost) HealthVersion(_ context.Context, url string) (string, error) {

@@ -188,6 +188,27 @@ func TestRecoverQuorumStart(t *testing.T) {
 	if _, _, err := recoverQuorum(t, n, QuorumOptions{NoBackup: true, Start: true, Host: h, Timeout: 20 * time.Millisecond}); err == nil || !strings.Contains(err.Error(), "did not apply") {
 		t.Fatalf("err = %v", err)
 	}
+	// sandboxd refuses to start: this server's release is below the
+	// cluster's active version. The error says so at the first failed
+	// ask, not at the deadline, and keeps the reason it did not answer.
+	n = survivor(t, "")
+	h = &fakeHost{refuses: true, healthFails: -1}
+	start := time.Now()
+	_, _, err = recoverQuorum(t, n, QuorumOptions{NoBackup: true, Start: true, Host: h, Timeout: 5 * time.Second})
+	if err == nil || !strings.Contains(err.Error(), "sandboxd refused to start (exit status 78): this server's release is below the cluster's active version") ||
+		!strings.Contains(err.Error(), "It left its Raft files and peers.json as they were") ||
+		!strings.Contains(err.Error(), "did not answer http://127.0.0.1:21212/health: connection refused") {
+		t.Fatalf("err = %v", err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the refusal took %s: it waited for the deadline", took)
+	}
+	// sandboxd starts and never answers, for another reason.
+	n = survivor(t, "")
+	h = &fakeHost{healthFails: -1}
+	if _, _, err := recoverQuorum(t, n, QuorumOptions{NoBackup: true, Start: true, Host: h, Timeout: 20 * time.Millisecond}); err == nil || !strings.Contains(err.Error(), "did not answer") || strings.Contains(err.Error(), "refused to start") {
+		t.Fatalf("err = %v", err)
+	}
 	// sandboxd never comes up.
 	n = survivor(t, "")
 	h = &fakeHost{startErr: errors.New("unit failed")}

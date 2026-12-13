@@ -239,6 +239,16 @@ func startAndWait(ctx context.Context, h Host, out io.Writer, url string, timeou
 			return v, nil
 		}
 		last = err
+		// A cluster server below the active version exits at once and
+		// stays stopped, so say so now, not at the deadline. It stopped
+		// before it wrote to Raft, so the recovery runs once a new enough
+		// release is installed.
+		if nodeupgrade.RefusedBelowActiveVersion(ctx, h, sandboxdUnit) {
+			return "", fmt.Errorf("sandboxd refused to start (exit status %d): this server's release is below the cluster's active version. "+
+				"It left its Raft files and peers.json as they were. journalctl -u sandboxd names the release to install; install it, then start sandboxd "+
+				"(sandboxd did not answer %s: %w)",
+				nodeupgrade.ExitBelowActiveVersion, url, last)
+		}
 		if time.Now().After(deadline) {
 			return "", fmt.Errorf("sandboxd did not answer %s within %s (last: %v); see journalctl -u sandboxd", url, timeout, last)
 		}

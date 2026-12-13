@@ -93,6 +93,29 @@ the incident log.
 
 Expected: `peers.json.applied.<unix>` exists and plain `peers.json` is gone.
 
+### sandboxd refuses to start (exit status 78)
+
+`recover-quorum --start` stops with `sandboxd refused to start (exit status
+78): this server's release is below the cluster's active version`, or, when
+you start sandboxd yourself, `systemctl status sandboxd` shows `failed` with
+`status=78` and `journalctl -u sandboxd` has a line that begins `refusing to
+start server <id>`. This node has an older release than the cluster's state
+on its disk needs, for example after a backup taken on a newer release was
+restored on it, or an older binary was put back by hand. Recovery would
+apply the whole Raft log with that release and save the result as the new
+snapshot, so it stops before it writes to Raft: `peers.json`, the snapshots
+and the log stay as they were.
+
+1. Install the release the log line names, or a newer one, on this node
+   (`sudo sandboxd upgrade node <version> --sha256 ...` with the values from
+   that release's `checksums.txt`, or install.sh). Do not pick another node
+   on the same old release: it refuses the same way.
+2. Start sandboxd: `sudo systemctl start sandboxd`. It applies the
+   `peers.json` still in place; check step 3 above.
+
+See [cluster-upgrades.md](cluster-upgrades.md), "Server refuses to start
+below the active version".
+
 ## Verification Before Rejoining Nodes
 
 ```bash

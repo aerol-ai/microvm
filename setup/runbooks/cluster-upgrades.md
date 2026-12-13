@@ -127,6 +127,83 @@ back on its old build keeps the old sandbox token and SSH rules for the
 sandboxes it runs, until it is upgraded. Upgrade it, or drain it
 (`aerolvm drain`) and delete it.
 
+### Server refuses to start below the active version
+
+`sandboxd` on a server stops at start, `systemctl status sandboxd` shows
+`failed` with `status=78`, and `journalctl -u sandboxd` has a line that
+begins `refusing to start server <id>`. The server has a release older than
+the cluster's active version: someone put an older release on it by hand,
+or put back an older one after the cluster moved on. That release could not
+read the newest changes to the cluster state, so its copy would drift from
+the other servers'. It stops before it joins Raft and leaves its Raft files
+as they are. The message names the active version, where it found it (the
+snapshot or a log entry), and the release to install.
+
+systemd does not start it again on its own (the unit has
+`RestartPreventExitStatus=78`), and the `sandboxd-healthcheck` timer leaves
+it stopped and logs that once. A unit written by an older install.sh does
+not have that line yet: it starts sandboxd again every 5 s, and each start
+refuses the same way and leaves the Raft files as they are. On Kubernetes
+the server pod goes into `CrashLoopBackOff` with the same log line.
+Lost-quorum recovery (`peers.json`) is refused the same way, before it
+writes to Raft, and runs once a new enough release is installed (see
+lost-quorum-recovery.md).
+
+1. Install the release the message names, or a newer one:
+   `sudo sandboxd upgrade node <version> --sha256 ...` (with the values from
+   that release's `checksums.txt`), or install.sh.
+2. Start it: `sudo systemctl start sandboxd`.
+
+To retire the server instead, run `aerolvm delete node <id>` from another
+server. Do not wipe its Raft folder to start it on the old release: the
+leader keeps a server below the active version out of Raft, so it would not
+rejoin until it is upgraded anyway. Worker and ingress nodes keep no Raft
+state and are not checked.
+
+**A mixed node stops its worker side too.** A node with `SB_NODE_ROLE=mixed`
+(the default, and the usual choice for a small cluster) is a server, so the
+refusal stops its whole sandboxd. Its sandboxes keep running on the host
+with nothing serving them: no API, no exec, no lifecycle timers. The
+leader then starts its `failover.policy=recreate` sandboxes on other nodes
+and orphans the rest, as for any node that is down. How long it waits
+depends on how the last sandboxd that ran on this node stopped (the
+refusing one stops before it joins the cluster, so it changes nothing
+here):
+
+- It stopped cleanly and announced a restart: 120 s
+  (`SB_CLUSTER_RESTART_WINDOW`). This is the usual case: a
+  `systemctl restart` onto the older release, an upgrade that put the
+  previous files back, or a host reboot.
+- It crashed or was killed: 30 s (`SB_DEAD_OWNER_GRACE`).
+
+On a systemd host nothing pauses the old
+copies meanwhile: the ownership lease that pauses them is kept by sandboxd
+itself, and the runtime supervisor that keeps it with sandboxd down
+(`SB_OWNERSHIP_LEASE_FILE`) runs only in Kubernetes worker pods. So a
+recreated sandbox runs twice until sandboxd starts again on this node and
+removes the copy that moved. This is the same as any long sandboxd outage on
+a systemd host. Install the new release on such a node soon.
+
+**A majority of servers on an older release takes the cluster down.** If
+more than half of the servers are put on a release below the active version
+(for example a config tool pins the old release on 2 of 3 servers after a
+finalize), every one of them refuses. The cluster has no quorum, and
+creates, deletes and every other cluster change fail until they are
+upgraded. Before this check they started, and the leader took them out of
+Raft, which left a smaller cluster running while their copies drifted.
+Install the release the message names on those servers and start them;
+the cluster comes back as soon as a majority runs it. Do not run lost-quorum
+recovery on one of them on the old release: it refuses the same way.
+
+**An upgrade that fails on the last server can leave it stopped.** The
+cluster moves its active version to the new release by itself once every
+member runs it, which can happen while `sandboxd upgrade node` on the last
+server still waits for it to answer. If that upgrade then fails and puts the
+previous files back, the previous sandboxd refuses to start, and the
+upgrade's error says `the previous sandboxd refused to start (exit status
+78)`. Install the new release again with `sandboxd upgrade node`, then
+start sandboxd.
+
 ## Server signing held
 
 `SandboxdServerSigningHeld`. From cluster version 22 only servers sign
