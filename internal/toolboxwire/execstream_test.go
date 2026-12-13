@@ -40,7 +40,16 @@ func TestWireJSONShapes(t *testing.T) {
 	}
 }
 
+// The client stays quiet for three PongWaits, so the stream outlives it only
+// if the pongs move the server's read deadline. Then a message goes to the
+// server and back. A write alone does not prove the stream is up: after the
+// server closes, the first write still succeeds.
+//
+// PongWait is far above the ping interval. With 20 ms pings and a 200 ms
+// PongWait, a 200 ms stall of either side's reader on a loaded runner let
+// the deadline pass (the same shape as the PTY test in #1812).
 func TestUpgraderEchoesBearerAndLivenessPings(t *testing.T) {
+	live := Liveness{PingInterval: 50 * time.Millisecond, PongWait: time.Second, PingWriteWait: time.Second}
 	var pings atomic.Int32
 	upgrader := NewExecStreamUpgrader()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -49,14 +58,18 @@ func TestUpgraderEchoesBearerAndLivenessPings(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		extend, stop := ArmLiveness(conn, Liveness{PingInterval: 20 * time.Millisecond, PongWait: 200 * time.Millisecond, PingWriteWait: time.Second})
+		extend, stop := ArmLiveness(conn, live)
 		defer stop()
 		defer stop() // safe twice
 		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
+			kind, data, err := conn.ReadMessage()
+			if err != nil {
 				return
 			}
 			extend()
+			if err := conn.WriteMessage(kind, data); err != nil {
+				return
+			}
 		}
 	}))
 	defer srv.Close()
@@ -75,19 +88,34 @@ func TestUpgraderEchoesBearerAndLivenessPings(t *testing.T) {
 		return conn.WriteControl(websocket.PongMessage, nil, time.Now().Add(time.Second))
 	})
 	// Read in the background so pings are answered; the pongs keep the
-	// server's 200ms read deadline moving well past it.
+	// server's read deadline moving.
+	echoes := make(chan string, 1)
+	readErr := make(chan error, 1)
 	go func() {
 		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				readErr <- err
 				return
 			}
+			echoes <- string(data)
 		}
 	}()
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(3 * live.PongWait)
 	if pings.Load() < 3 {
 		t.Fatalf("pings = %d", pings.Load())
 	}
 	if err := conn.WriteMessage(websocket.TextMessage, []byte("still here")); err != nil {
+		t.Fatalf("write after the quiet spell: %v", err)
+	}
+	select {
+	case got := <-echoes:
+		if got != "still here" {
+			t.Fatalf("echo = %q", got)
+		}
+	case err := <-readErr:
 		t.Fatalf("server dropped a live stream: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("no echo in 10 s")
 	}
 }

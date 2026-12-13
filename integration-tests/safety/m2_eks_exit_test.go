@@ -541,6 +541,7 @@ say() { echo "SAY $*"; }`
 // waitLog's 20 s once under the whole safety suite with bash 3.2 (review
 // of #1670), so down-start has 60 s.
 func TestM2CtrlCInAPhaseRunTearsDownWhole(t *testing.T) {
+	needSIGINT(t)
 	for _, step := range []string{"nitro-nodes", "kvm-cluster"} {
 		t.Run(step, func(t *testing.T) {
 			r := startM2(t, []string{"all"}, "FAIL_STEP="+step, "FAIL_HOW=sleep")

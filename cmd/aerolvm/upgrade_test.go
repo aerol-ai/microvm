@@ -389,7 +389,9 @@ func TestUpgradeClusterApplyWaitPauseResumeFinalize(t *testing.T) {
 // A rollback from the canary pause, in the leader's order (stepTier in
 // internal/cluster/rollout_driver.go): the workers first, where the two
 // never upgraded are done at once with no restart and then the canary
-// restarts; then ingress; then the servers, the leader last.
+// restarts; then ingress; then the servers, the leader last. The leader is
+// srv-b by then: srv-a handed leadership to it before its own upgrade, so
+// the servers go srv-c, srv-a, srv-b.
 func TestUpgradeClusterRollbackAfterCanary(t *testing.T) {
 	f := newFakeUpgrade(t, true, "v0.6.12")
 	stdFleet(f, "v0.6.12")
