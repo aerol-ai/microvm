@@ -31,10 +31,14 @@ import (
 func TestMarkImportedNoOpsAndWriteThrough(t *testing.T) {
 	ctx := context.Background()
 	var nilSvc *Service
-	nilSvc.MarkImported(ctx, "sb", "ref") // nil receiver
+	if err := nilSvc.MarkImported(ctx, "sb", "ref"); err != nil { // nil receiver
+		t.Fatalf("nil service: %v", err)
+	}
 
 	svc := &Service{}
-	svc.MarkImported(ctx, "sb", "   ") // empty ref
+	if err := svc.MarkImported(ctx, "sb", "   "); err != nil { // empty ref
+		t.Fatalf("empty ref: %v", err)
+	}
 
 	stub := &specWriteThroughCluster{
 		Noop: cluster.NewNoop("self", "http://self", ""),
@@ -44,7 +48,10 @@ func TestMarkImportedNoOpsAndWriteThrough(t *testing.T) {
 		},
 	}
 	svc.AttachCluster(stub)
-	svc.MarkImported(ctx, "sb-1", "aocr.aerol.ai/cluster/cl/_imported/ghcr.io/foo:v1--idle-90d")
+	const ref = "aocr.aerol.ai/cluster/cl/_imported/ghcr.io/foo:v1--idle-90d"
+	if err := svc.MarkImported(ctx, "sb-1", ref); err != nil {
+		t.Fatalf("MarkImported: %v", err)
+	}
 
 	calls := stub.calls()
 	if len(calls) != 1 {
@@ -55,6 +62,60 @@ func TestMarkImportedNoOpsAndWriteThrough(t *testing.T) {
 	}
 	if calls[0].ImageRegistryRef == "" {
 		t.Fatal("registry ref not written through")
+	}
+	// The reconciler retries a failed write, so a repeat must write nothing.
+	if err := svc.MarkImported(ctx, "sb-1", ref); err != nil || len(stub.calls()) != 1 {
+		t.Fatalf("repeat: err=%v UpsertSpec calls=%d, want nil and still 1", err, len(stub.calls()))
+	}
+
+	// Single-node mode keeps no replicated spec: nothing to write, no error.
+	standalone := &Service{}
+	standalone.AttachCluster(cluster.NewNoop("self", "http://self", ""))
+	if err := standalone.MarkImported(ctx, "sb-1", ref); err != nil {
+		t.Fatalf("single node: %v", err)
+	}
+}
+
+// LookupReplicatedSpec returns a failed read as an error, where SpecOf
+// answers nil: the reconciler keeps the row pending on an error and drops
+// it for good on no spec.
+func TestLookupReplicatedSpec(t *testing.T) {
+	readErr := errors.New("no leader")
+	spec := &models.CreateSandboxRequest{Image: "alpine"}
+	for _, tc := range []struct {
+		name     string
+		client   cluster.Client
+		wantSpec bool
+		wantErr  error
+	}{
+		{name: "no cluster"},
+		{name: "single node", client: cluster.NewNoop("self", "http://self", "")},
+		{name: "lookup finds the spec", client: &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(spec, 0)}, wantSpec: true},
+		{name: "lookup finds no spec", client: &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(nil, 0)}},
+		{name: "lookup fails", client: &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(spec, 0), err: readErr}, wantErr: readErr},
+		{name: "client without LookupSpec", client: unversioned{newLaggingSpecCluster(spec, 0)}, wantSpec: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &Service{}
+			if tc.client != nil {
+				svc.AttachCluster(tc.client)
+			}
+			got, err := svc.LookupReplicatedSpec(context.Background(), "sb-1")
+			if !errors.Is(err, tc.wantErr) || (got != nil) != tc.wantSpec || (got != nil && got.Image != "alpine") {
+				t.Fatalf("LookupReplicatedSpec = (%+v, %v), want a spec %v, error %v", got, err, tc.wantSpec, tc.wantErr)
+			}
+		})
+	}
+}
+
+// A spec write that fails comes back to the reconciler, which keeps the row
+// pending and writes again next sweep.
+func TestMarkImportedReturnsFailedWrite(t *testing.T) {
+	svc := &Service{}
+	svc.AttachCluster(&failingSpecCluster{Noop: cluster.NewNoop("self", "http://self", ""), err: errors.New("no leader")})
+	err := svc.MarkImported(context.Background(), "sb-1", "aocr.aerol.ai/cluster/cl/_imported/ghcr.io/foo:v1--idle-90d")
+	if err == nil || !strings.Contains(err.Error(), "no leader") {
+		t.Fatalf("err = %v, want the write's error", err)
 	}
 }
 
@@ -110,10 +171,14 @@ func TestAutoImporterEndpointAndValidation(t *testing.T) {
 	if got := imp.Endpoint(); got != "" {
 		t.Fatalf("nil Endpoint = %q, want empty", got)
 	}
+	if got := imp.RegistryHost(); got != "" {
+		t.Fatalf("nil RegistryHost = %q, want empty", got)
+	}
 	imp, err := NewAutoImporter(AutoImportConfig{
 		Enabled:      true,
 		HooksBaseURL: "://bad",
 		ClusterID:    "c",
+		RegistryHost: "aocr.test",
 		ClusterPAT:   "p",
 	})
 	if err == nil {
@@ -121,13 +186,14 @@ func TestAutoImporterEndpointAndValidation(t *testing.T) {
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"status":"imported","registry_ref":"r"}`))
+		_, _ = w.Write([]byte(`{"imported":true,"already_present":false,"target_ref":"cluster/c/_imported/ghcr.io/org/app:v1--idle-90d"}`))
 	}))
 	defer srv.Close()
 	imp, err = NewAutoImporter(AutoImportConfig{
 		Enabled:      true,
 		HooksBaseURL: srv.URL,
 		ClusterID:    "c",
+		RegistryHost: "aocr.test",
 		ClusterPAT:   "p",
 	})
 	if err != nil {
@@ -135,6 +201,9 @@ func TestAutoImporterEndpointAndValidation(t *testing.T) {
 	}
 	if !strings.HasSuffix(imp.Endpoint(), "/v1/internal/imports") {
 		t.Fatalf("endpoint = %q", imp.Endpoint())
+	}
+	if got := imp.RegistryHost(); got != "aocr.test" {
+		t.Fatalf("RegistryHost = %q, want aocr.test", got)
 	}
 }
 
@@ -147,7 +216,7 @@ func TestAutoImportReconcilerSetSpecMutator(t *testing.T) {
 	store := newFakeStore()
 	store.seed("sb-1", true)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(importResponse{Status: "imported", RegistryRef: "cluster/ref"})
+		_ = json.NewEncoder(w).Encode(importedReply("ghcr.io/aerol-ai/sandbox:v1--idle-90d"))
 	}))
 	defer srv.Close()
 	imp, _ := NewAutoImporter(validImportCfg(srv.URL))
@@ -170,11 +239,24 @@ func TestAutoImportReconcilerSetSpecMutator(t *testing.T) {
 	if stats.Succeeded != 1 || mut.calls != 1 {
 		t.Fatalf("stats=%+v mut.calls=%d, want success+mutator", stats, mut.calls)
 	}
+	// The spec gets the registry host in front of AOCR's target_ref.
+	if want := "aocr.aerol.ai/cluster/cl-prod-us-east/_imported/ghcr.io/aerol-ai/sandbox:v1--idle-90d"; mut.ref != want {
+		t.Fatalf("MarkImported ref = %q, want %q", mut.ref, want)
+	}
 }
 
-type markImportedSpy struct{ calls int }
+type markImportedSpy struct {
+	calls int
+	ref   string
+	// err is what MarkImported returns: a spec write that failed.
+	err error
+}
 
-func (m *markImportedSpy) MarkImported(_ context.Context, _ string, _ string) { m.calls++ }
+func (m *markImportedSpy) MarkImported(_ context.Context, _ string, ref string) error {
+	m.calls++
+	m.ref = ref
+	return m.err
+}
 
 // --- cluster_ownership.go ---
 

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -1822,9 +1823,12 @@ func startAutoImportReconciler(ctx context.Context, logger *slog.Logger, cfg con
 		return
 	}
 	importer, err := service.NewAutoImporter(service.AutoImportConfig{
-		Enabled:         true,
-		HooksBaseURL:    cfg.AutoImportHooksBaseURL,
-		ClusterID:       cfg.AutoImportClusterID,
+		Enabled:      true,
+		HooksBaseURL: cfg.AutoImportHooksBaseURL,
+		ClusterID:    cfg.AutoImportClusterID,
+		// The host snapshots are pushed to. Load refuses auto-import
+		// without one; a Config built in code fails the importer's check.
+		RegistryHost:    cfg.AOCRRegistryHost(),
 		ClusterPAT:      string(bytesTrimSpace(pat)),
 		RetentionSuffix: cfg.AutoImportRetentionSuffix,
 		RequestTimeout:  cfg.AutoImportRequestTimeout,
@@ -1843,40 +1847,67 @@ func startAutoImportReconciler(ctx context.Context, logger *slog.Logger, cfg con
 	}
 	// Wire the spec write-back so successful imports flip the replicated
 	// CreateSandboxRequest to ImageDistributionAOCRImported and point
-	// ImageRegistryRef at the new cluster-side ref. Subsequent failovers
-	// then pull through the cluster PAT, fully decoupled from the original
-	// upstream credential.
+	// ImageRegistryRef at the new cluster-side ref. No recreate pulls that
+	// ref yet: it still pulls the spec's Image (see service.AutoImportResult).
 	r.SetSpecMutator(svc)
 	logger.Info("auto-import reconciler started",
 		"hooks_url", importer.Endpoint(),
+		"registry_host", importer.RegistryHost(),
 		"interval", cfg.AutoImportReconcileInterval,
 		"max_in_flight", cfg.AutoImportMaxInFlight,
 	)
-	go func() {
-		t := time.NewTicker(cfg.AutoImportReconcileInterval)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				stats, err := r.RunOnce(ctx)
-				if err != nil {
-					logger.Warn("auto-import reconcile sweep failed", "error", err)
-					continue
-				}
-				if stats.Scanned == 0 {
-					continue
-				}
-				logger.Info("auto-import reconcile sweep",
-					"scanned", stats.Scanned,
-					"succeeded", stats.Succeeded,
-					"failed", stats.Failed,
-					"skipped", stats.Skipped,
-				)
-			}
+	go runAutoImportSweeps(ctx, logger, r, cfg.AutoImportReconcileInterval, rand.Int64N)
+}
+
+// autoImportSweeper is the part of the reconciler the sweep loop drives.
+type autoImportSweeper interface {
+	RunOnce(ctx context.Context) (service.AutoImportReconcileStats, error)
+}
+
+// runAutoImportSweeps sweeps once after a random delay within one interval,
+// then every interval, until ctx ends. A fleet restarted together (2000
+// nodes after an upgrade) would otherwise sweep all at once one interval
+// later, and so call AOCR and write specs all at once, every interval. The
+// delay spreads the first sweeps over one interval, and each node's ticker
+// keeps its place from then on. randN is the random source
+// (rand.Int64N; tests pass a fixed one).
+func runAutoImportSweeps(ctx context.Context, logger *slog.Logger, r autoImportSweeper, interval time.Duration, randN func(int64) int64) {
+	first := time.NewTimer(firstSweepDelay(interval, randN))
+	defer first.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-first.C:
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		stats, err := r.RunOnce(ctx)
+		switch {
+		case err != nil:
+			logger.Warn("auto-import reconcile sweep failed", "error", err)
+		case stats.Scanned > 0:
+			logger.Info("auto-import reconcile sweep",
+				"scanned", stats.Scanned,
+				"succeeded", stats.Succeeded,
+				"failed", stats.Failed,
+				"skipped", stats.Skipped,
+			)
 		}
-	}()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// firstSweepDelay is a random delay in [0, interval) from randN, which
+// takes n and returns a number in [0, n), like rand.Int64N. interval is
+// always > 0: Load refuses any other SB_AUTO_IMPORT_RECONCILE_INTERVAL, and
+// the sweep's time.NewTicker could not take one either.
+func firstSweepDelay(interval time.Duration, randN func(int64) int64) time.Duration {
+	return time.Duration(randN(int64(interval)))
 }
 
 // startSnapshotPushReconciler builds the optional AOCR snapshot pusher +
@@ -1884,18 +1915,13 @@ func startAutoImportReconciler(ctx context.Context, logger *slog.Logger, cfg con
 // disabled (or when the pusher fails to build) we log and return without
 // scheduling anything — the snapshot path runs unchanged.
 //
-// Push host falls back to ImageDistributionAOCRHost when MirrorPushHost is
-// unset; both have non-empty defaults so the destination is always
-// resolvable. Auth reuses the auto-import cluster PAT path (re-read on
-// every push so rotation works without a restart).
+// The push host is cfg.AOCRRegistryHost. Auth reuses the auto-import cluster
+// PAT path (re-read on every push so rotation works without a restart).
 func startSnapshotPushReconciler(ctx context.Context, logger *slog.Logger, cfg config.Config, db *store.Store, svc *service.Service, dockerClient *docker.Client, ctd *containerdEngineWiring) {
 	if !cfg.SnapshotPushEnabled {
 		return
 	}
-	host := strings.TrimSpace(cfg.MirrorPushHost)
-	if host == "" {
-		host = strings.TrimSpace(cfg.ImageDistributionAOCRHost)
-	}
+	host := cfg.AOCRRegistryHost()
 	// Snapshots created under the containerd engine live in the aerolvm
 	// namespace — dockerd cannot push them. Prefer the containerd registry
 	// pusher when that engine owns the host (plans/containerd-engine.md §3).
@@ -2083,10 +2109,7 @@ func startTemplateArtifactPushReconciler(ctx context.Context, logger *slog.Logge
 	if !cfg.EnableFirecracker || !cfg.SnapshotPushEnabled {
 		return
 	}
-	host := strings.TrimSpace(cfg.MirrorPushHost)
-	if host == "" {
-		host = strings.TrimSpace(cfg.ImageDistributionAOCRHost)
-	}
+	host := cfg.AOCRRegistryHost()
 	pusher, err := service.NewTemplateArtifactPusher(service.SnapshotPushConfig{
 		Enabled:   true,
 		Host:      host,
@@ -2134,22 +2157,16 @@ func logTemplatePushSweep(logger *slog.Logger, stats service.TemplateArtifactPus
 
 // autoImportSpecResolver adapts the service+cluster surface to the
 // AutoImportSpecResolver interface. The replicated CreateSandboxRequest lives
-// in the cluster FSM (via cluster.SpecOf); we go through svc.Cluster() so the
-// adapter works under both Noop (standalone) and Cluster/Agent modes.
+// in the cluster FSM; svc.LookupReplicatedSpec reads it under both Noop
+// (standalone) and Cluster/Agent modes, and returns a failed read as an
+// error rather than as no spec.
 type autoImportSpecResolver struct {
 	svc *service.Service
 }
 
-func (r autoImportSpecResolver) GetSandboxSpec(sandboxID string) (*models.CreateSandboxRequest, bool) {
-	c := r.svc.Cluster()
-	if c == nil {
-		return nil, false
-	}
-	spec := c.SpecOf(sandboxID)
-	if spec == nil {
-		return nil, false
-	}
-	return spec, true
+func (r autoImportSpecResolver) GetSandboxSpec(ctx context.Context, sandboxID string) (*models.CreateSandboxRequest, bool, error) {
+	spec, err := r.svc.LookupReplicatedSpec(ctx, sandboxID)
+	return spec, spec != nil, err
 }
 
 // clusterAwareDomainResolver answers TLS-ask lookups from the cluster FSM

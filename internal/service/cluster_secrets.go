@@ -49,18 +49,35 @@ func (s *Service) replicateSpecPatchUnless(ctx context.Context, id string, patch
 	if c == nil {
 		return
 	}
+	locked, err := s.patchReplicatedSpec(ctx, c, id, false, patch, current)
+	if err == nil || s.logger == nil {
+		return
+	}
+	if !locked {
+		s.logger.Warn("cluster: spec write-through skipped; FSM spec stale until next mutation",
+			"sandbox_id", id, "err", err)
+		return
+	}
+	s.logger.Warn("cluster: spec write-through failed; FSM spec stale until next mutation",
+		"sandbox_id", id, "err", err)
+}
+
+// patchReplicatedSpec is the read, patch and write of id's replicated spec,
+// under its spec lock, that replicateSpecPatchUnless and MarkImported
+// share. It logs nothing: each caller words its own warning, since only
+// MarkImported's caller tries again. locked is false when the lock was not
+// taken (the caller's ctx ended first). strictRead is writeReplicatedSpecWith's.
+// nil covers a write that landed and one there was no need for (no spec, or
+// nothing changed).
+func (s *Service) patchReplicatedSpec(ctx context.Context, c cluster.Client, id string, strictRead bool, patch func(*models.CreateSandboxRequest), current func(*models.CreateSandboxRequest) bool) (locked bool, err error) {
 	unlock, err := s.lockSpec(ctx, id)
 	if err != nil {
-		if s.logger != nil {
-			s.logger.Warn("cluster: spec write-through skipped; FSM spec stale until next mutation",
-				"sandbox_id", id, "err", err)
-		}
-		return
+		return false, err
 	}
 	defer unlock()
 	commitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	err = s.writeReplicatedSpec(commitCtx, c, id, func(spec *models.CreateSandboxRequest) (bool, error) {
+	return true, s.writeReplicatedSpecWith(commitCtx, c, id, strictRead, func(spec *models.CreateSandboxRequest) (bool, error) {
 		if spec == nil || (current != nil && current(spec)) {
 			return false, nil
 		}
@@ -77,10 +94,6 @@ func (s *Service) replicateSpecPatchUnless(ctx context.Context, id string, patch
 		}
 		return true, nil
 	})
-	if err != nil && s.logger != nil {
-		s.logger.Warn("cluster: spec write-through failed; FSM spec stale until next mutation",
-			"sandbox_id", id, "err", err)
-	}
 }
 
 // replicateRecoverySpecPatch is replicateSpecPatch for the fields that only a

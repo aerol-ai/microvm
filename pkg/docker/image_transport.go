@@ -103,6 +103,10 @@ type RegistryRepo struct {
 	// or a digest alone). In "app:1@sha256:..." the tag is "1": the
 	// digest is cut off first, so its "sha256:" is never read as a tag.
 	Tag string
+	// Digest is what follows the "@" as written ("sha256:..."), or "" when
+	// there is none. A caller that must tell "no tag" from "a digest alone"
+	// reads it: both have an empty Tag.
+	Digest string
 	// Cluster is Path's segments when the repository is in a cluster's
 	// own registry paths, nil otherwise: "cluster" or "cluster/..." on a
 	// named registry (what the cluster pull credential is presented for),
@@ -130,19 +134,12 @@ func ParseRegistryRepo(ref string) (RegistryRepo, bool) {
 		return RegistryRepo{}, false
 	}
 	host, rest := splitHostRepo(name)
-	if at := strings.IndexByte(rest, '@'); at >= 0 {
-		rest = rest[:at]
-	}
-	tag := ""
-	if colon := strings.LastIndexByte(rest, ':'); colon > strings.LastIndexByte(rest, '/') {
-		tag = rest[colon+1:]
-		rest = rest[:colon]
-	}
+	rest, tag, digest := splitRepoRefTag(rest)
 	dockerHub := host == "" || host == "docker.io" || host == "index.docker.io"
 	if dockerHub && !strings.Contains(rest, "/") {
 		rest = "library/" + rest
 	}
-	repo := RegistryRepo{Host: host, Path: rest, Tag: tag}
+	repo := RegistryRepo{Host: host, Path: rest, Tag: tag, Digest: digest}
 	parts := strings.Split(rest, "/")
 	if parts[0] == "cluster" && (!dockerHub || len(parts) >= 3) {
 		repo.Cluster = parts

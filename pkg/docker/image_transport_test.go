@@ -121,25 +121,30 @@ func TestParseRegistryRepo(t *testing.T) {
 }
 
 // The tag is what follows the last ":" after the last "/", once a digest is
-// cut off. A port is never a tag, and neither is a digest's "sha256:".
+// cut off. A port is never a tag, and neither is a digest's "sha256:". The
+// digest is what follows the "@", so a name alone and a digest alone, which
+// both have no tag, can be told apart.
 func TestParseRegistryRepoTag(t *testing.T) {
 	const dgst = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	for _, tc := range []struct{ ref, path, tag string }{
-		{"alpine", "library/alpine", ""},
-		{"alpine:3.20", "library/alpine", "3.20"},
-		{"ghcr.io/org/app", "org/app", ""},
-		{"ghcr.io/org/app:v1", "org/app", "v1"},
-		{"ghcr.io/org/app@" + dgst, "org/app", ""},
-		{"ghcr.io/org/app:v1@" + dgst, "org/app", "v1"},
-		{"localhost:5000/app", "app", ""},
-		{"localhost:5000/app:1", "app", "1"},
-		{"docker://ghcr.io/org/app:v1", "org/app", "v1"},
-		{"[::1]:5000/app:1", "app", "1"},
-		{"ghcr.io/org/app:", "org/app", ""},
+	for _, tc := range []struct{ ref, path, tag, digest string }{
+		{"alpine", "library/alpine", "", ""},
+		{"alpine:3.20", "library/alpine", "3.20", ""},
+		{"ghcr.io/org/app", "org/app", "", ""},
+		{"ghcr.io/org/app:v1", "org/app", "v1", ""},
+		{"ghcr.io/org/app@" + dgst, "org/app", "", dgst},
+		{"ghcr.io/org/app:v1@" + dgst, "org/app", "v1", dgst},
+		{"localhost:5000/app", "app", "", ""},
+		{"localhost:5000/app:1", "app", "1", ""},
+		{"localhost:5000/app@" + dgst, "app", "", dgst},
+		{"docker://ghcr.io/org/app:v1", "org/app", "v1", ""},
+		{"docker://ghcr.io/org/app@" + dgst, "org/app", "", dgst},
+		{"[::1]:5000/app:1", "app", "1", ""},
+		{"ghcr.io/org/app:", "org/app", "", ""},
+		{"ghcr.io/org/app@", "org/app", "", ""},
 	} {
 		repo, ok := ParseRegistryRepo(tc.ref)
-		if !ok || repo.Path != tc.path || repo.Tag != tc.tag {
-			t.Errorf("ParseRegistryRepo(%q) = (%+v, %v), want path %q tag %q", tc.ref, repo, ok, tc.path, tc.tag)
+		if !ok || repo.Path != tc.path || repo.Tag != tc.tag || repo.Digest != tc.digest {
+			t.Errorf("ParseRegistryRepo(%q) = (%+v, %v), want path %q tag %q digest %q", tc.ref, repo, ok, tc.path, tc.tag, tc.digest)
 		}
 	}
 }

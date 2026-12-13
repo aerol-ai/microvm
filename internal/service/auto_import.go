@@ -9,8 +9,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/aerol-ai/microvm/internal/config"
 )
 
 // AutoImportConfig wires the post-pull auto-import path to a specific AOCR
@@ -22,9 +25,10 @@ import (
 // motivation. Short version: the first time a private upstream image is
 // pulled on a sandbox with `failover.policy: recreate`, sandboxd asks AOCR
 // to re-mount the just-cached bytes under
-// `cluster/<id>/_imported/<host>/<repo>`. Future recreates pull from the
-// cluster namespace with a cluster PAT — surviving an upstream credential
-// rotation that would otherwise break the F17 wrap-creds path.
+// `cluster/<id>/_imported/<host>/<repo>`. The plan is for future recreates
+// to pull from the cluster namespace with a cluster PAT, surviving an
+// upstream credential rotation that would otherwise break the F17
+// wrap-creds path. That pull is not wired yet: see AutoImportResult.
 type AutoImportConfig struct {
 	// Enabled gates the whole feature. When false the post-pull path
 	// short-circuits and the auto-importer is never built.
@@ -36,6 +40,12 @@ type AutoImportConfig struct {
 	// ClusterID identifies this sandboxd cluster to AOCR. Goes into the
 	// import request body and constrains the cluster PAT's scope.
 	ClusterID string
+	// RegistryHost is the AOCR registry host the imported copy lives on
+	// (e.g. `aocr.aerol.ai`): the push host snapshots go to, and one the
+	// cluster pull credential is presented for. AOCR answers with a
+	// repository path and no host, so the importer puts this in front.
+	// It is not the hooks URL's host: the two are set apart.
+	RegistryHost string
 	// ClusterPAT is the bearer token presented to the ImportAPI. Treat as
 	// secret; do not log. Sourced from a file path at startup, not env.
 	ClusterPAT string
@@ -64,11 +74,16 @@ func (c AutoImportConfig) Validate() error {
 	if strings.TrimSpace(c.ClusterID) == "" {
 		return errors.New("AutoImportConfig: ClusterID required when Enabled")
 	}
+	// The host is the front of a pull ref, so a scheme or a path in it
+	// would make every imported ref wrong.
+	if host := strings.TrimSpace(c.RegistryHost); host == "" || strings.ContainsAny(host, "/ ") {
+		return fmt.Errorf("AutoImportConfig: RegistryHost must be a registry host (like aocr.aerol.ai), got %q", c.RegistryHost)
+	}
 	if strings.TrimSpace(c.ClusterPAT) == "" {
 		return errors.New("AutoImportConfig: ClusterPAT required when Enabled")
 	}
-	if c.RetentionSuffix != "" && !strings.HasPrefix(c.RetentionSuffix, "--") {
-		return fmt.Errorf("AutoImportConfig: RetentionSuffix must start with `--`, got %q", c.RetentionSuffix)
+	if c.RetentionSuffix != "" && !config.ValidAutoImportRetentionSuffix(c.RetentionSuffix) {
+		return fmt.Errorf("AutoImportConfig: RetentionSuffix must match AOCR's suffix pattern (like --idle-90d), got %q", c.RetentionSuffix)
 	}
 	return nil
 }
@@ -84,11 +99,16 @@ type AutoImportRequest struct {
 }
 
 // AutoImportResult is what comes back. RegistryRef is the *cluster-side*
-// pull reference the caller should write onto the sandbox spec (replacing
-// the user's upstream ref for future recreates). AlreadyPresent=true
-// means the destination tag already existed at the right digest — the
-// importer treats that as success but the caller may want to suppress
-// the spec mutation to avoid an unnecessary Raft write.
+// reference the caller should write onto the sandbox spec (replacing
+// the user's upstream ref for future recreates): RegistryHost plus AOCR's
+// target_ref. It names a tag, and AOCR moves that tag when another import
+// of the same name brings another digest, so a reader that ever pulls it
+// must pin it to the spec's ImageDigest. None does today: a recreate pulls
+// the spec's Image (pinned to that digest at create, since #83).
+//
+// AlreadyPresent=true means the destination tag already existed at the
+// right digest — the importer treats that as success but the caller may
+// want to suppress the spec mutation to avoid an unnecessary Raft write.
 type AutoImportResult struct {
 	RegistryRef    string
 	AlreadyPresent bool
@@ -138,12 +158,40 @@ type importBody struct {
 	TargetTagSuffix string `json:"target_tag_suffix,omitempty"`
 }
 
-// importResponse is the success shape. status is one of "imported" /
-// "already_present" per ImportAPI.ts.
+// importResponse is the success shape ImportAPI.ts sends (201 for a new
+// copy, 200 when the tag already names the digest). It has always been
+// these keys; an older reading here expected "status" and "registry_ref",
+// which AOCR never sent, so every import was read as a failure.
+// target_ref is "cluster/<cluster_id>/_imported/<host>/<repo>:<tag><suffix>",
+// a repository path with no registry host. digest is the copy's manifest
+// digest.
 type importResponse struct {
-	Status      string `json:"status"`
-	RegistryRef string `json:"registry_ref"`
+	Imported       bool   `json:"imported"`
+	AlreadyPresent bool   `json:"already_present"`
+	TargetRef      string `json:"target_ref"`
+	Digest         string `json:"digest"`
 }
+
+// aocrDefaultTargetTagSuffix is the suffix ImportAPI.ts adds to the tag
+// when the request sends none (its DEFAULT_TAG_SUFFIX).
+const aocrDefaultTargetTagSuffix = "--idle-90d"
+
+// targetTag is the tag AOCR gives the imported copy: the upstream tag plus
+// the suffix sent, or AOCR's default suffix when none was sent.
+func (b importBody) targetTag() string {
+	if b.TargetTagSuffix == "" {
+		return b.UpstreamTag + aocrDefaultTargetTagSuffix
+	}
+	return b.UpstreamTag + b.TargetTagSuffix
+}
+
+// errAutoImportTagTooLong is an import whose copy's tag would pass the
+// registry's tag limit. AOCR does not check the length, so the registry
+// would refuse the copy on every sweep; the tag is the spec's and the
+// suffix is this node's config, so no sweep can do better until the node
+// restarts with a shorter suffix. A row already dropped for it is not
+// flagged again then: that sandbox stays unimported.
+var errAutoImportTagTooLong = errors.New("auto-import: imported tag too long")
 
 // Import calls the AOCR ImportAPI once. Idempotent on (upstream_digest,
 // cluster_id, target_tag): re-posting an already-imported sandbox returns
@@ -167,6 +215,9 @@ func (a *AutoImporter) Import(ctx context.Context, req AutoImportRequest) (AutoI
 		UpstreamDigest:  strings.TrimSpace(req.UpstreamDigest),
 		ClusterID:       strings.TrimSpace(a.cfg.ClusterID),
 		TargetTagSuffix: strings.TrimSpace(a.cfg.RetentionSuffix),
+	}
+	if tag := body.targetTag(); len(tag) > config.ImageTagMaxLen {
+		return AutoImportResult{}, fmt.Errorf("%w: %q is %d characters, the limit is %d", errAutoImportTagTooLong, tag, len(tag), config.ImageTagMaxLen)
 	}
 	encoded, err := json.Marshal(body)
 	if err != nil {
@@ -200,13 +251,46 @@ func (a *AutoImporter) Import(ctx context.Context, req AutoImportRequest) (AutoI
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
 		return AutoImportResult{}, fmt.Errorf("auto-import: decode response: %w", err)
 	}
-	if strings.TrimSpace(parsed.RegistryRef) == "" {
-		return AutoImportResult{}, errors.New("auto-import: AOCR returned empty registry_ref")
+	// AOCR's two success replies set one of these. A body that sets neither
+	// did not import anything, whatever ref it names.
+	if !parsed.Imported && !parsed.AlreadyPresent {
+		return AutoImportResult{}, fmt.Errorf("auto-import: AOCR returned HTTP %d with neither imported nor already_present set", resp.StatusCode)
+	}
+	ref, err := a.importedRegistryRef(body, parsed)
+	if err != nil {
+		return AutoImportResult{}, err
 	}
 	return AutoImportResult{
-		RegistryRef:    parsed.RegistryRef,
-		AlreadyPresent: parsed.Status == "already_present",
+		RegistryRef:    ref,
+		AlreadyPresent: parsed.AlreadyPresent,
 	}, nil
+}
+
+// importedRegistryRef checks AOCR's reply against the request it answers and
+// turns target_ref into the full ref the sandbox spec keeps.
+//
+// AOCR builds target_ref from the request alone, so it must be exactly
+// "cluster/<cluster id>/_imported/<host>/<repo>:<tag><suffix>" for what was
+// sent: the host lower-cased, as AOCR files it, and the suffix the one sent
+// or AOCR's default. The ref goes onto the replicated spec, and "_imported"
+// is shared by every tenant of the cluster, so a reply that names any other
+// image (another tenant's, another cluster's, a snapshot) is an AOCR bug and
+// is refused. So is a digest other than the one asked for. No segment may be
+// empty, "." or "..", even one the request carried: a proxy that cleans the
+// path could otherwise walk out of the imported space.
+func (a *AutoImporter) importedRegistryRef(sent importBody, got importResponse) (string, error) {
+	want := "cluster/" + sent.ClusterID + "/_imported/" + strings.ToLower(sent.UpstreamHost) +
+		"/" + sent.UpstreamRepo + ":" + sent.targetTag()
+	targetRef := strings.TrimSpace(got.TargetRef)
+	if targetRef != want || slices.ContainsFunc(strings.Split(targetRef, "/"), func(seg string) bool {
+		return seg == "" || seg == "." || seg == ".."
+	}) {
+		return "", fmt.Errorf("auto-import: AOCR returned target_ref %q, want %q", got.TargetRef, want)
+	}
+	if d := strings.TrimSpace(got.Digest); d != "" && !strings.EqualFold(d, sent.UpstreamDigest) {
+		return "", fmt.Errorf("auto-import: AOCR returned digest %q for target_ref %q, want %q", got.Digest, targetRef, sent.UpstreamDigest)
+	}
+	return strings.TrimSpace(a.cfg.RegistryHost) + "/" + targetRef, nil
 }
 
 // Endpoint is exposed for log/debug use. Returns "" for a nil importer so
@@ -216,4 +300,13 @@ func (a *AutoImporter) Endpoint() string {
 		return ""
 	}
 	return a.endpoint
+}
+
+// RegistryHost is the host imported refs start with, exposed for log/debug
+// use like Endpoint. Returns "" for a nil importer.
+func (a *AutoImporter) RegistryHost() string {
+	if a == nil {
+		return ""
+	}
+	return strings.TrimSpace(a.cfg.RegistryHost)
 }

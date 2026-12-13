@@ -243,6 +243,102 @@ func TestWriteReplicatedSpecReadsPastStaleCopies(t *testing.T) {
 	}
 }
 
+// lookupSpecCluster adds cluster.SpecLookupClient to laggingSpecCluster.
+// With err set its reads fail the way a worker's do when no server
+// answers: LookupSpec returns err, and SpecOf and SpecAndVersionOf answer
+// nil, as Agent's do.
+type lookupSpecCluster struct {
+	*laggingSpecCluster
+	err     error
+	lookups int
+}
+
+func (l *lookupSpecCluster) SpecAndVersionOf(id string) (*models.CreateSandboxRequest, uint64) {
+	if l.err != nil {
+		return nil, 0
+	}
+	return l.laggingSpecCluster.SpecAndVersionOf(id)
+}
+
+func (l *lookupSpecCluster) SpecOf(id string) *models.CreateSandboxRequest {
+	spec, _ := l.SpecAndVersionOf(id)
+	return spec
+}
+
+func (l *lookupSpecCluster) LookupSpec(_ context.Context, id string) (*models.CreateSandboxRequest, uint64, error) {
+	l.mu.Lock()
+	l.lookups++
+	l.mu.Unlock()
+	if l.err != nil {
+		return nil, 0, l.err
+	}
+	spec, version := l.laggingSpecCluster.SpecAndVersionOf(id)
+	return spec, version, nil
+}
+
+// TestWriteReplicatedSpecStrictRead: with strictRead a failed read or no
+// spec is an error, not "nothing to write", so MarkImported cannot report
+// an import it never wrote. Without it (every other spec write-through)
+// both still mean "nothing to write", and LookupSpec is never called.
+func TestWriteReplicatedSpecStrictRead(t *testing.T) {
+	readErr := errors.New("no leader")
+	for _, tc := range []struct {
+		name      string
+		client    func() (cluster.Client, *laggingSpecCluster, *lookupSpecCluster)
+		strict    bool
+		wantErr   error
+		wantWrite bool
+	}{
+		{name: "strict, read works", strict: true, wantWrite: true, client: func() (cluster.Client, *laggingSpecCluster, *lookupSpecCluster) {
+			l := &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(&models.CreateSandboxRequest{Image: "a", CPU: 1}, 0)}
+			return l, l.laggingSpecCluster, l
+		}},
+		{name: "strict, read fails", strict: true, wantErr: readErr, client: func() (cluster.Client, *laggingSpecCluster, *lookupSpecCluster) {
+			l := &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(&models.CreateSandboxRequest{Image: "a", CPU: 1}, 0), err: readErr}
+			return l, l.laggingSpecCluster, l
+		}},
+		{name: "strict, no spec", strict: true, wantErr: errNoReplicatedSpec, client: func() (cluster.Client, *laggingSpecCluster, *lookupSpecCluster) {
+			l := &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(nil, 0)}
+			return l, l.laggingSpecCluster, l
+		}},
+		{name: "strict, versioned client without LookupSpec, no spec", strict: true, wantErr: errNoReplicatedSpec, client: func() (cluster.Client, *laggingSpecCluster, *lookupSpecCluster) {
+			l := newLaggingSpecCluster(nil, 0)
+			return l, l, nil
+		}},
+		{name: "strict, unversioned, no spec", strict: true, wantErr: errNoReplicatedSpec, client: func() (cluster.Client, *laggingSpecCluster, *lookupSpecCluster) {
+			l := newLaggingSpecCluster(nil, 0)
+			return unversioned{l}, l, nil
+		}},
+		{name: "strict, unversioned, spec", strict: true, wantWrite: true, client: func() (cluster.Client, *laggingSpecCluster, *lookupSpecCluster) {
+			l := newLaggingSpecCluster(&models.CreateSandboxRequest{Image: "a", CPU: 1}, 0)
+			return unversioned{l}, l, nil
+		}},
+		{name: "not strict, read fails", client: func() (cluster.Client, *laggingSpecCluster, *lookupSpecCluster) {
+			l := &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(&models.CreateSandboxRequest{Image: "a", CPU: 1}, 0), err: readErr}
+			return l, l.laggingSpecCluster, l
+		}},
+		{name: "not strict, no spec", client: func() (cluster.Client, *laggingSpecCluster, *lookupSpecCluster) {
+			l := &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(nil, 0)}
+			return l, l.laggingSpecCluster, l
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, store, lookup := tc.client()
+			s := &Service{}
+			err := s.writeReplicatedSpecWith(context.Background(), c, "sb-1", tc.strict, setCPU(2))
+			if tc.wantErr == nil && err != nil || tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if wrote := store.writes == 1; wrote != tc.wantWrite || store.writes > 1 {
+				t.Fatalf("writes = %d, want a write %v", store.writes, tc.wantWrite)
+			}
+			if lookup != nil && !tc.strict && lookup.lookups != 0 {
+				t.Fatalf("LookupSpec called %d times on a non-strict write", lookup.lookups)
+			}
+		})
+	}
+}
+
 // TestResizeThenTagsKeepsTheNewSize is the lost update end to end through
 // the service: a failover sandbox resized and then given tags at once, on a
 // worker whose next read reaches a follower that has not applied the

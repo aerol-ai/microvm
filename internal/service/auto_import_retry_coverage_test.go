@@ -58,9 +58,7 @@ func TestAutoImportRequestFromSpecWave16(t *testing.T) {
 func TestAutoImportRetryFlagClearFailWave26(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(importResponse{
-			Status: "imported", RegistryRef: "aocr.test/x:1",
-		})
+		_ = json.NewEncoder(w).Encode(importedReply("ghcr.io/aerol-ai/sandbox:v1--idle-90d"))
 	}))
 	t.Cleanup(srv.Close)
 

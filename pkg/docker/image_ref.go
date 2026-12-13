@@ -8,6 +8,11 @@ import (
 	"github.com/distribution/reference"
 )
 
+// DefaultImageTag is the tag Docker, containerd and skopeo read into a name
+// written with no tag and no digest ("ghcr.io/org/app" is
+// "ghcr.io/org/app:latest").
+const DefaultImageTag = "latest"
+
 // SnapshotImageNamespace is the local repository namespace committed
 // snapshots live under. Only SnapshotImageTag names images in it, so a
 // snapshot never shares a tag with an ordinary image or with another
@@ -115,7 +120,7 @@ func EquivalentImageNames(ref string) []string {
 	if _, digested := named.(reference.Digested); digested {
 		return names
 	}
-	tag := "latest"
+	tag := DefaultImageTag
 	if tagged, ok := named.(reference.Tagged); ok {
 		tag = tagged.Tag()
 	}
@@ -129,7 +134,7 @@ func EquivalentImageNames(ref string) []string {
 		paths = append(paths, short)
 	}
 	tags := []string{":" + tag}
-	if tag == "latest" {
+	if tag == DefaultImageTag {
 		tags = append(tags, "")
 	}
 	seen := map[string]bool{ref: true}

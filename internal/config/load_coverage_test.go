@@ -128,7 +128,7 @@ func TestLoad_ValidationErrors(t *testing.T) {
 				"SB_AUTO_IMPORT_CLUSTER_PAT_PATH": "/tmp/pat",
 				"SB_AUTO_IMPORT_RETENTION_SUFFIX": "nodashes",
 			},
-			want: "SB_AUTO_IMPORT_RETENTION_SUFFIX must start with",
+			want: "SB_AUTO_IMPORT_RETENTION_SUFFIX must be `--` and then lowercase letters and digits",
 		},
 		{
 			name: "invalid l4 port range",
@@ -231,6 +231,109 @@ func TestLoad_ValidationErrors(t *testing.T) {
 				"SB_AUTO_IMPORT_RECONCILE_INTERVAL": "0s",
 			},
 			want: "SB_AUTO_IMPORT_RECONCILE_INTERVAL must be > 0",
+		},
+		{
+			name: "auto import with both AOCR registry hosts cleared",
+			env: map[string]string{
+				"SB_AUTO_IMPORT_ENABLED":          "true",
+				"SB_AUTO_IMPORT_HOOKS_URL":        "https://hooks.example.com",
+				"SB_AUTO_IMPORT_CLUSTER_ID":       "cluster-1",
+				"SB_AUTO_IMPORT_CLUSTER_PAT_PATH": "/tmp/pat",
+				"SB_MIRROR_PUSH_HOST":             "",
+				"SB_IMAGE_DISTRIBUTION_AOCR_HOST": envClearSentinel,
+			},
+			want: "SB_MIRROR_PUSH_HOST and SB_IMAGE_DISTRIBUTION_AOCR_HOST are both empty",
+		},
+		{
+			name: "auto import with a push host that is a URL",
+			env: map[string]string{
+				"SB_AUTO_IMPORT_ENABLED":          "true",
+				"SB_AUTO_IMPORT_HOOKS_URL":        "https://hooks.example.com",
+				"SB_AUTO_IMPORT_CLUSTER_ID":       "cluster-1",
+				"SB_AUTO_IMPORT_CLUSTER_PAT_PATH": "/tmp/pat",
+				"SB_MIRROR_PUSH_HOST":             "https://aocr.example.com",
+			},
+			want: `SB_MIRROR_PUSH_HOST must be a bare AOCR registry host (like aocr.aerol.ai) when SB_AUTO_IMPORT_ENABLED=true, got "https://aocr.example.com"`,
+		},
+		{
+			name: "auto import with a push host with a space, AOCR host good",
+			env: map[string]string{
+				"SB_AUTO_IMPORT_ENABLED":          "true",
+				"SB_AUTO_IMPORT_HOOKS_URL":        "https://hooks.example.com",
+				"SB_AUTO_IMPORT_CLUSTER_ID":       "cluster-1",
+				"SB_AUTO_IMPORT_CLUSTER_PAT_PATH": "/tmp/pat",
+				"SB_MIRROR_PUSH_HOST":             "aocr example.com",
+				"SB_IMAGE_DISTRIBUTION_AOCR_HOST": "aocr.example.com",
+			},
+			want: `SB_MIRROR_PUSH_HOST must be a bare AOCR registry host`,
+		},
+		{
+			name: "auto import with no push host and an AOCR host with a path",
+			env: map[string]string{
+				"SB_AUTO_IMPORT_ENABLED":          "true",
+				"SB_AUTO_IMPORT_HOOKS_URL":        "https://hooks.example.com",
+				"SB_AUTO_IMPORT_CLUSTER_ID":       "cluster-1",
+				"SB_AUTO_IMPORT_CLUSTER_PAT_PATH": "/tmp/pat",
+				"SB_IMAGE_DISTRIBUTION_AOCR_HOST": "aocr.example.com/v2",
+			},
+			want: `SB_IMAGE_DISTRIBUTION_AOCR_HOST must be a bare AOCR registry host (like aocr.aerol.ai) when SB_AUTO_IMPORT_ENABLED=true, got "aocr.example.com/v2"`,
+		},
+		{
+			name: "auto import with no push host and an AOCR host with a space",
+			env: map[string]string{
+				"SB_AUTO_IMPORT_ENABLED":          "true",
+				"SB_AUTO_IMPORT_HOOKS_URL":        "https://hooks.example.com",
+				"SB_AUTO_IMPORT_CLUSTER_ID":       "cluster-1",
+				"SB_AUTO_IMPORT_CLUSTER_PAT_PATH": "/tmp/pat",
+				"SB_IMAGE_DISTRIBUTION_AOCR_HOST": "aocr example.com",
+			},
+			want: `SB_IMAGE_DISTRIBUTION_AOCR_HOST must be a bare AOCR registry host`,
+		},
+		// AOCR's SUFFIX_PATTERN refuses each of these with a 400, on every
+		// import, so Load refuses them at start.
+		{
+			name: "auto import retention suffix with a capital",
+			env: map[string]string{
+				"SB_AUTO_IMPORT_ENABLED":          "true",
+				"SB_AUTO_IMPORT_HOOKS_URL":        "https://hooks.example.com",
+				"SB_AUTO_IMPORT_CLUSTER_ID":       "cluster-1",
+				"SB_AUTO_IMPORT_CLUSTER_PAT_PATH": "/tmp/pat",
+				"SB_AUTO_IMPORT_RETENTION_SUFFIX": "--Idle-90d",
+			},
+			want: `SB_AUTO_IMPORT_RETENTION_SUFFIX must be ` + "`--`" + ` and then lowercase letters and digits, in words joined by single dashes, under 128 characters (like --idle-90d), got "--Idle-90d"`,
+		},
+		{
+			name: "auto import retention suffix with an underscore",
+			env: map[string]string{
+				"SB_AUTO_IMPORT_ENABLED":          "true",
+				"SB_AUTO_IMPORT_HOOKS_URL":        "https://hooks.example.com",
+				"SB_AUTO_IMPORT_CLUSTER_ID":       "cluster-1",
+				"SB_AUTO_IMPORT_CLUSTER_PAT_PATH": "/tmp/pat",
+				"SB_AUTO_IMPORT_RETENTION_SUFFIX": "--idle_90d",
+			},
+			want: `got "--idle_90d"`,
+		},
+		{
+			name: "auto import retention suffix that is only dashes",
+			env: map[string]string{
+				"SB_AUTO_IMPORT_ENABLED":          "true",
+				"SB_AUTO_IMPORT_HOOKS_URL":        "https://hooks.example.com",
+				"SB_AUTO_IMPORT_CLUSTER_ID":       "cluster-1",
+				"SB_AUTO_IMPORT_CLUSTER_PAT_PATH": "/tmp/pat",
+				"SB_AUTO_IMPORT_RETENTION_SUFFIX": "--",
+			},
+			want: `got "--"`,
+		},
+		{
+			name: "auto import retention suffix too long for any tag",
+			env: map[string]string{
+				"SB_AUTO_IMPORT_ENABLED":          "true",
+				"SB_AUTO_IMPORT_HOOKS_URL":        "https://hooks.example.com",
+				"SB_AUTO_IMPORT_CLUSTER_ID":       "cluster-1",
+				"SB_AUTO_IMPORT_CLUSTER_PAT_PATH": "/tmp/pat",
+				"SB_AUTO_IMPORT_RETENTION_SUFFIX": "--" + strings.Repeat("a", 126),
+			},
+			want: "SB_AUTO_IMPORT_RETENTION_SUFFIX must be",
 		},
 		{
 			name: "snapshot push reconcile interval must be positive",
@@ -509,6 +612,93 @@ func TestLoad_OTELEndpointEnablesExporters(t *testing.T) {
 	if !cfg.OTELMetricsEnabled || !cfg.OTELTracesEnabled {
 		t.Fatalf("expected OTEL exporters enabled by generic endpoint, got metrics=%v traces=%v",
 			cfg.OTELMetricsEnabled, cfg.OTELTracesEnabled)
+	}
+}
+
+// The imported, pushed and pulled cluster artifacts all name one registry
+// host: the push host, else the AOCR image-distribution host.
+func TestConfigAOCRRegistryHost(t *testing.T) {
+	for _, tc := range []struct {
+		name, push, aocr, want string
+	}{
+		{name: "push host wins", push: "push.example", aocr: "aocr.example", want: "push.example"},
+		{name: "falls back to the AOCR host", aocr: "aocr.example", want: "aocr.example"},
+		{name: "blank push host falls back", push: "  ", aocr: " aocr.example ", want: "aocr.example"},
+		{name: "push host trimmed", push: " push.example ", want: "push.example"},
+		{name: "neither", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := (Config{MirrorPushHost: tc.push, ImageDistributionAOCRHost: tc.aocr}).AOCRRegistryHost(); got != tc.want {
+				t.Fatalf("AOCRRegistryHost = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// The AOCR host and suffix checks run only with auto-import on: a node
+// that never imports loads with no AOCR host and any suffix.
+func TestLoad_AutoImportChecksOnlyWhenOn(t *testing.T) {
+	autoImport := map[string]string{
+		"SB_AUTO_IMPORT_ENABLED":          "true",
+		"SB_AUTO_IMPORT_HOOKS_URL":        "https://hooks.example.com",
+		"SB_AUTO_IMPORT_CLUSTER_ID":       "cluster-1",
+		"SB_AUTO_IMPORT_CLUSTER_PAT_PATH": "/tmp/pat",
+	}
+	for _, tc := range []struct {
+		name string
+		on   bool
+		env  map[string]string
+	}{
+		{name: "off, both hosts cleared", env: map[string]string{
+			"SB_MIRROR_PUSH_HOST": "", "SB_IMAGE_DISTRIBUTION_AOCR_HOST": envClearSentinel}},
+		{name: "off, bad suffix", env: map[string]string{"SB_AUTO_IMPORT_RETENTION_SUFFIX": "--Idle_90d"}},
+		{name: "on, default suffix", on: true},
+		{name: "on, one-word suffix", on: true, env: map[string]string{"SB_AUTO_IMPORT_RETENTION_SUFFIX": "--keep"}},
+		{name: "on, longest suffix", on: true, env: map[string]string{"SB_AUTO_IMPORT_RETENTION_SUFFIX": "--" + strings.Repeat("a", 125)}},
+		{name: "on, suffix cleared to AOCR's default", on: true, env: map[string]string{"SB_AUTO_IMPORT_RETENTION_SUFFIX": envClearSentinel}},
+		{name: "on, push host only", on: true, env: map[string]string{
+			"SB_MIRROR_PUSH_HOST": "push.example.com", "SB_IMAGE_DISTRIBUTION_AOCR_HOST": envClearSentinel}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SB_PAT_TOKEN", "operator-pat")
+			if tc.on {
+				for k, v := range autoImport {
+					t.Setenv(k, v)
+				}
+			}
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			cfg, err := Load()
+			if err != nil || cfg.AutoImportEnabled != tc.on {
+				t.Fatalf("Load = (auto-import %v, %v), want it to load with auto-import %v", cfg.AutoImportEnabled, err, tc.on)
+			}
+		})
+	}
+}
+
+func TestValidAutoImportRetentionSuffix(t *testing.T) {
+	for suffix, want := range map[string]bool{
+		"--idle-90d":                    true,
+		"--keep":                        true,
+		"--a1-b2-c3":                    true,
+		"--" + strings.Repeat("a", 125): true, // 127 characters: room for a 1-character tag
+		"--" + strings.Repeat("a", 126): false,
+		"":                              false,
+		"--":                            false,
+		"-idle":                         false,
+		"idle-90d":                      false,
+		"--Idle-90d":                    false,
+		"--idle_90d":                    false,
+		"--idle--90d":                   false,
+		"--idle-":                       false,
+		"--idle.90d":                    false,
+		"--idle-90d\n":                  false,
+		" --idle-90d":                   false,
+	} {
+		if got := ValidAutoImportRetentionSuffix(suffix); got != want {
+			t.Errorf("ValidAutoImportRetentionSuffix(%q) = %v, want %v", suffix, got, want)
+		}
 	}
 }
 

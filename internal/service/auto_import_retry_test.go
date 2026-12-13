@@ -1,17 +1,20 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -91,12 +94,26 @@ func (f *fakePendingStore) SetAutoImportPending(ctx context.Context, id string, 
 }
 
 type fakeSpecResolver struct {
+	mu    sync.Mutex
 	specs map[string]*models.CreateSandboxRequest
+	// err is a spec read that failed: a worker that reached no server.
+	err error
 }
 
-func (r *fakeSpecResolver) GetSandboxSpec(id string) (*models.CreateSandboxRequest, bool) {
+func (r *fakeSpecResolver) GetSandboxSpec(_ context.Context, id string) (*models.CreateSandboxRequest, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.err != nil {
+		return nil, false, r.err
+	}
 	s, ok := r.specs[id]
-	return s, ok
+	return s, ok, nil
+}
+
+func (r *fakeSpecResolver) set(id string, spec *models.CreateSandboxRequest) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.specs[id] = spec
 }
 
 func eligibleSpec() *models.CreateSandboxRequest {
@@ -126,9 +143,7 @@ func runReconciler(t *testing.T, store *fakePendingStore, specs map[string]*mode
 func TestReconciler_SuccessClearsPending(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(importResponse{
-			Status: "imported", RegistryRef: "aocr.aerol.ai/cluster/cl/_imported/ghcr.io/aerol-ai/sandbox:v1--idle-90d",
-		})
+		_ = json.NewEncoder(w).Encode(importedReply("ghcr.io/aerol-ai/sandbox:v1--idle-90d"))
 	}))
 	defer srv.Close()
 
@@ -157,6 +172,247 @@ func TestReconciler_FailureLeavesPending(t *testing.T) {
 	}
 	if !store.pending["sb-1"] {
 		t.Fatalf("pending flag must remain set on failure for next sweep")
+	}
+}
+
+// A success reply that points outside this cluster's imported path is an
+// AOCR bug. It must not reach the spec, and the row stays pending.
+func TestReconciler_ForeignTargetRefNeverReachesSpec(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(importResponse{Imported: true, TargetRef: "cluster/cl-other/_imported/ghcr.io/aerol-ai/sandbox:v1--idle-90d"})
+	}))
+	defer srv.Close()
+
+	store := newFakeStore()
+	store.seed("sb-1", true)
+	imp, err := NewAutoImporter(validImportCfg(srv.URL))
+	if err != nil {
+		t.Fatalf("importer: %v", err)
+	}
+	r := NewAutoImportReconciler(imp, store, &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": eligibleSpec()}}, slog.Default(), 1)
+	mut := &markImportedSpy{}
+	r.SetSpecMutator(mut)
+	stats, err := r.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if stats.Failed != 1 || mut.calls != 0 || !store.pending["sb-1"] {
+		t.Fatalf("stats=%+v mutator calls=%d pending=%v, want 1 failed, no spec write, still pending", stats, mut.calls, store.pending["sb-1"])
+	}
+}
+
+// The spec is written before the flag is cleared. A spec write that fails
+// leaves the row pending, so the next sweep writes it again; cleared first,
+// it was never retried.
+func TestReconciler_SpecWriteBeforeFlagClear(t *testing.T) {
+	var aocrCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aocrCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(importResponse{AlreadyPresent: true, TargetRef: "cluster/cl-prod-us-east/_imported/ghcr.io/aerol-ai/sandbox:v1--idle-90d"})
+	}))
+	defer srv.Close()
+	imp, err := NewAutoImporter(validImportCfg(srv.URL))
+	if err != nil {
+		t.Fatalf("importer: %v", err)
+	}
+	specs := &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": eligibleSpec()}}
+
+	t.Run("spec write fails, then lands", func(t *testing.T) {
+		store := newFakeStore()
+		store.seed("sb-1", true)
+		r := NewAutoImportReconciler(imp, store, specs, slog.Default(), 1)
+		mut := &markImportedSpy{err: errors.New("no leader")}
+		r.SetSpecMutator(mut)
+		stats, err := r.RunOnce(context.Background())
+		if err != nil || stats.Failed != 1 || mut.calls != 1 || !store.pending["sb-1"] {
+			t.Fatalf("err=%v stats=%+v writes=%d pending=%v, want 1 failed, 1 write, still pending", err, stats, mut.calls, store.pending["sb-1"])
+		}
+		mut.err = nil
+		stats, err = r.RunOnce(context.Background())
+		if err != nil || stats.Succeeded != 1 || mut.calls != 2 || store.pending["sb-1"] {
+			t.Fatalf("err=%v stats=%+v writes=%d pending=%v, want 1 succeeded, 2 writes, cleared", err, stats, mut.calls, store.pending["sb-1"])
+		}
+	})
+	t.Run("flag clear fails after the write", func(t *testing.T) {
+		store := newFakeStore()
+		store.seed("sb-1", true)
+		store.setErr = errors.New("flag clear boom")
+		specs := &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": eligibleSpec()}}
+		r := NewAutoImportReconciler(imp, store, specs, slog.Default(), 1)
+		mut := &markImportedSpy{}
+		r.SetSpecMutator(mut)
+		calls := aocrCalls.Load()
+		if got := r.retryOne(context.Background(), "sb-1"); got != retryFailed || mut.calls != 1 || !store.pending["sb-1"] {
+			t.Fatalf("outcome=%v writes=%d pending=%v, want retryFailed after 1 write, still pending", got, mut.calls, store.pending["sb-1"])
+		}
+		// The next sweep reads the spec the first one wrote: it only drops
+		// the flag, with no second import and no second write.
+		imported := eligibleSpec()
+		imported.ImageDistributionMode = models.ImageDistributionAOCRImported
+		imported.ImageRegistryRef = mut.ref
+		specs.set("sb-1", imported)
+		store.setErr = nil
+		stats, err := r.RunOnce(context.Background())
+		if err != nil || stats.Skipped != 1 || stats.Succeeded != 0 || mut.calls != 1 || store.pending["sb-1"] || aocrCalls.Load() != calls+1 {
+			t.Fatalf("err=%v stats=%+v writes=%d pending=%v AOCR calls=%d, want 1 skipped, still 1 write, cleared, 1 AOCR call",
+				err, stats, mut.calls, store.pending["sb-1"], aocrCalls.Load()-calls)
+		}
+	})
+	t.Run("spec read fails", func(t *testing.T) {
+		store := newFakeStore()
+		store.seed("sb-1", true)
+		var logs bytes.Buffer
+		specs := &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": eligibleSpec()}, err: errors.New("no leader")}
+		r := NewAutoImportReconciler(imp, store, specs, slog.New(slog.NewTextHandler(&logs, nil)), 1)
+		mut := &markImportedSpy{}
+		r.SetSpecMutator(mut)
+		calls := aocrCalls.Load()
+		stats, err := r.RunOnce(context.Background())
+		if err != nil || stats.Failed != 1 || stats.Skipped != 0 || mut.calls != 0 || !store.pending["sb-1"] || aocrCalls.Load() != calls {
+			t.Fatalf("err=%v stats=%+v writes=%d pending=%v AOCR calls=%d, want 1 failed, no import, no write, still pending",
+				err, stats, mut.calls, store.pending["sb-1"], aocrCalls.Load()-calls)
+		}
+		if !strings.Contains(logs.String(), "spec read failed; retrying next sweep") {
+			t.Fatalf("log %q, want the read failure", logs.String())
+		}
+	})
+}
+
+// A worker's spec write-back reads the spec again before it writes. A read
+// that fails there must not count as "no spec, nothing to write": that
+// cleared the flag and logged success with no spec written.
+func TestReconciler_WriteBackReadFailureKeepsRowPending(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(importResponse{AlreadyPresent: true, TargetRef: "cluster/cl-prod-us-east/_imported/ghcr.io/aerol-ai/sandbox:v1--idle-90d"})
+	}))
+	defer srv.Close()
+	imp, err := NewAutoImporter(validImportCfg(srv.URL))
+	if err != nil {
+		t.Fatalf("importer: %v", err)
+	}
+	for _, tc := range []struct {
+		name    string
+		lookErr error
+		gone    bool
+	}{
+		{name: "write-back read fails", lookErr: errors.New("no leader")},
+		{name: "write-back read finds no spec", gone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			c := &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(eligibleSpec(), 0), err: tc.lookErr}
+			if tc.gone {
+				c.spec, c.prev = nil, nil
+			}
+			svc := &Service{logger: logger}
+			svc.AttachCluster(c)
+			store := newFakeStore()
+			store.seed("sb-1", true)
+			specs := &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": eligibleSpec()}}
+			r := NewAutoImportReconciler(imp, store, specs, logger, 1)
+			r.SetSpecMutator(svc)
+			stats, err := r.RunOnce(context.Background())
+			if err != nil || stats.Failed != 1 || stats.Succeeded != 0 || !store.pending["sb-1"] || c.writes != 0 {
+				t.Fatalf("err=%v stats=%+v pending=%v writes=%d, want 1 failed, still pending, no write", err, stats, store.pending["sb-1"], c.writes)
+			}
+			if strings.Contains(logs.String(), "auto-import retry: succeeded") {
+				t.Fatalf("log claims success:\n%s", logs.String())
+			}
+			// One warning, worded for a caller that retries.
+			if n := strings.Count(logs.String(), "level=WARN"); n != 1 || !strings.Contains(logs.String(), "spec write failed; retrying next sweep") {
+				t.Fatalf("%d warnings, want 1 saying it retries:\n%s", n, logs.String())
+			}
+		})
+	}
+}
+
+// serviceSpecResolver is the daemon's resolver: it reads through
+// Service.LookupReplicatedSpec.
+type serviceSpecResolver struct{ svc *Service }
+
+func (r serviceSpecResolver) GetSandboxSpec(ctx context.Context, id string) (*models.CreateSandboxRequest, bool, error) {
+	spec, err := r.svc.LookupReplicatedSpec(ctx, id)
+	return spec, spec != nil, err
+}
+
+// A restarted server (a mixed node) reads its own replica, which lacks every
+// sandbox placed since its last snapshot until it catches up; its LookupSpec
+// answers ErrNotCaughtUp then. The row stays pending with no AOCR call and
+// no write, and the read is not a warning per row: a fleet restart would
+// otherwise log one for every pending row on every node. Once caught up, the
+// next sweep imports it.
+func TestReconciler_CatchingUpServerKeepsRowPending(t *testing.T) {
+	var aocrCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aocrCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(importResponse{AlreadyPresent: true, TargetRef: "cluster/cl-prod-us-east/_imported/ghcr.io/aerol-ai/sandbox:v1--idle-90d"})
+	}))
+	defer srv.Close()
+	imp, err := NewAutoImporter(validImportCfg(srv.URL))
+	if err != nil {
+		t.Fatalf("importer: %v", err)
+	}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	c := &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(eligibleSpec(), 0), err: cluster.ErrNotCaughtUp}
+	svc := &Service{logger: logger}
+	svc.AttachCluster(c)
+	store := newFakeStore()
+	store.seed("sb-1", true)
+	r := NewAutoImportReconciler(imp, store, serviceSpecResolver{svc: svc}, logger, 1)
+	r.SetSpecMutator(svc)
+
+	stats, err := r.RunOnce(context.Background())
+	if err != nil || stats.Failed != 1 || stats.Skipped != 0 || !store.pending["sb-1"] || aocrCalls.Load() != 0 || c.writes != 0 {
+		t.Fatalf("catching up: err=%v stats=%+v pending=%v AOCR calls=%d writes=%d, want 1 failed, still pending, no AOCR call, no write",
+			err, stats, store.pending["sb-1"], aocrCalls.Load(), c.writes)
+	}
+	if strings.Contains(logs.String(), "level=WARN") || strings.Contains(logs.String(), "succeeded") {
+		t.Fatalf("catching up logged a warning or a success:\n%s", logs.String())
+	}
+
+	c.err = nil // caught up; set between sweeps, when no read runs
+	stats, err = r.RunOnce(context.Background())
+	if err != nil || stats.Succeeded != 1 || store.pending["sb-1"] || c.writes != 1 {
+		t.Fatalf("caught up: err=%v stats=%+v pending=%v writes=%d, want 1 succeeded, cleared, 1 write", err, stats, store.pending["sb-1"], c.writes)
+	}
+}
+
+// An imported tag over the registry limit can never be imported: the row is
+// dropped with one warning, AOCR is never called, and the spec is untouched.
+func TestReconciler_TooLongTagDropsRowOnce(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("import endpoint hit for a tag past the limit")
+	}))
+	defer srv.Close()
+	imp, err := NewAutoImporter(validImportCfg(srv.URL))
+	if err != nil {
+		t.Fatalf("importer: %v", err)
+	}
+	spec := eligibleSpec()
+	spec.Image = "ghcr.io/aerol-ai/sandbox:" + strings.Repeat("t", 120) // 120 + "--idle-90d" = 130
+	spec.ImageRegistryRef = spec.Image
+	store := newFakeStore()
+	store.seed("sb-1", true)
+	var logs bytes.Buffer
+	r := NewAutoImportReconciler(imp, store, &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": spec}}, slog.New(slog.NewTextHandler(&logs, nil)), 1)
+	mut := &markImportedSpy{}
+	r.SetSpecMutator(mut)
+	for sweep := 1; sweep <= 2; sweep++ {
+		if _, err := r.RunOnce(context.Background()); err != nil {
+			t.Fatalf("sweep %d: %v", sweep, err)
+		}
+	}
+	if store.pending["sb-1"] || mut.calls != 0 {
+		t.Fatalf("pending=%v writes=%d, want the row dropped and no spec write", store.pending["sb-1"], mut.calls)
+	}
+	if n := strings.Count(logs.String(), "imported tag would be too long"); n != 1 {
+		t.Fatalf("%d warnings over two sweeps, want 1:\n%s", n, logs.String())
 	}
 }
 
@@ -256,7 +512,7 @@ func TestReconciler_BoundedConcurrency(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 		inFlight.Add(-1)
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(importResponse{Status: "imported", RegistryRef: "x"})
+		_ = json.NewEncoder(w).Encode(importedReply("ghcr.io/aerol-ai/sandbox:v1--idle-90d"))
 	}))
 	defer srv.Close()
 
@@ -302,7 +558,7 @@ func TestParseUpstreamFromRegistryRef(t *testing.T) {
 	}{
 		{"prefers ref", "ghcr.io/foo/bar:v1", "", "ghcr.io", "foo/bar", "v1"},
 		{"falls back to image", "", "ghcr.io/foo/bar:v1", "ghcr.io", "foo/bar", "v1"},
-		{"no tag", "ghcr.io/foo/bar", "", "ghcr.io", "foo/bar", ""},
+		{"no tag", "ghcr.io/foo/bar", "", "ghcr.io", "foo/bar", "latest"},
 		{"dockerhub bare returns empty", "", "redis:7", "", "", ""},
 		{"dockerhub library returns empty", "", "library/redis", "", "", ""},
 		{"localhost host", "localhost:5000/foo:bar", "", "localhost:5000", "foo", "bar"},
@@ -352,12 +608,32 @@ func TestAutoImportRequestFromSpecRefShapes(t *testing.T) {
 		// before: no host, so no import.
 		{name: "upper-case host without dot", ref: "MYREG/org/app:v1", ok: true, host: "myreg", repo: "org/app", tag: "v1"},
 		{name: "localhost with port", ref: "localhost:5000/app:1", ok: true, host: "localhost:5000", repo: "app", tag: "1"},
-		{name: "localhost", ref: "localhost/team/app", ok: true, host: "localhost", repo: "team/app"},
+		// No tag and no digest: every engine reads the name at "latest", so
+		// that is the tag sent. AOCR refuses an import with no tag.
+		{name: "localhost", ref: "localhost/team/app", ok: true, host: "localhost", repo: "team/app", tag: "latest"},
+		// The ":" of a port is never a tag.
+		{name: "localhost with port, no tag", ref: "localhost:5000/app", ok: true, host: "localhost:5000", repo: "app", tag: "latest"},
 		{name: "host and port", ref: "reg.example.com:5000/team/app:1.0", ok: true, host: "reg.example.com:5000", repo: "team/app", tag: "1.0"},
+		{name: "name only", ref: "ghcr.io/org/app", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
+		{name: "name with latest written", ref: "ghcr.io/org/app:latest", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
+		{name: "docker.io one segment, no tag", ref: "docker.io/alpine", ok: true, host: "docker.io", repo: "library/alpine", tag: "latest"},
+		{name: "upper-case host, no tag", ref: "MYREG/org/app", ok: true, host: "myreg", repo: "org/app", tag: "latest"},
+		{name: "upper-case host with dot, no tag", ref: "GHCR.IO/Org/App", ok: true, host: "ghcr.io", repo: "Org/App", tag: "latest"},
+		{name: "docker:// prefix, no tag", ref: "docker://ghcr.io/org/app", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
+		{name: "image only, no tag", image: "ghcr.io/org/app", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
+		// No engine pulls a name ending in a bare ":" or "@"; the reader
+		// finds no tag and no digest in them, so they read like the name
+		// alone.
+		{name: "colon with no tag", ref: "ghcr.io/org/app:", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
+		{name: "at with no digest", ref: "ghcr.io/org/app@", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
+		// A digest alone keeps no tag, so AOCR still refuses it: "latest"
+		// would label the pinned content with a tag the caller never named.
 		// before: repo "app@sha256", tag = the digest's hex.
 		{name: "digest only", ref: "reg.example.com/app@" + dgst, ok: true, host: "reg.example.com", repo: "app"},
+		{name: "docker:// prefix, digest only", ref: "docker://ghcr.io/org/app@" + dgst, ok: true, host: "ghcr.io", repo: "org/app"},
 		// before: repo "app:1.0@sha256", tag = the digest's hex.
 		{name: "tag and digest", ref: "reg.example.com/app:1.0@" + dgst, ok: true, host: "reg.example.com", repo: "app", tag: "1.0"},
+		{name: "latest and digest", ref: "reg.example.com/app:latest@" + dgst, ok: true, host: "reg.example.com", repo: "app", tag: "latest"},
 		// The mirror leaves its own host alone, so a pull of this never
 		// flags an import. Read the same either way.
 		{name: "AOCR mirror ref", ref: "mirror.aocr.aerol.ai/aocr/ghcr/org/app:v1", ok: true, host: "mirror.aocr.aerol.ai", repo: "aocr/ghcr/org/app", tag: "v1"},

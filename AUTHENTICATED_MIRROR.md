@@ -27,9 +27,14 @@ AOCR mirror vhost. Two things follow:
 When `SB_AUTO_IMPORT_ENABLED=true` is added on top, sandboxd asks AOCR to
 re-mount the just-cached bytes under the cluster's own namespace
 (`cluster/<id>/_imported/<host>/<repo>`) after each successful private
-pull. Subsequent failovers pull from the cluster namespace with a cluster
-PAT — fully decoupled from the original upstream credential, surviving
-upstream password rotations that would otherwise break F17 wrap-creds.
+pull of a sandbox that can be recreated on failover. When AOCR confirms
+the copy, sandboxd records its ref on the sandbox's replicated spec.
+
+Nothing pulls that copy yet. A failover recreate still pulls the original
+image, pinned to its digest, through the mirror with the upstream
+credential. The plan is for a recreate to pull the copy with the cluster
+PAT instead, so it survives an upstream password change that would
+otherwise break F17 wrap-creds.
 
 Docker Hub (`docker.io`) is intentionally **not** rewritten — operators
 should configure that on the daemon's `registry-mirrors` setting instead.
@@ -40,7 +45,7 @@ should configure that on the daemon's `registry-mirrors` setting instead.
 |---------------------------------------------|--------------------------------------------------------------------------------------------------------------------|
 | Mirror-cached public pulls                  | `SB_MIRROR_HOST`                                                                                                   |
 | Mirror-cached **private** pulls (no leak)   | `SB_MIRROR_HOST` + `SB_UPSTREAM_WRAP_KEY_PATH`                                                                     |
-| + Post-pull auto-import into cluster ns     | All of the above + `SB_AUTO_IMPORT_ENABLED=true` + `SB_AUTO_IMPORT_HOOKS_URL` + `SB_AUTO_IMPORT_CLUSTER_ID` + `SB_AUTO_IMPORT_CLUSTER_PAT_PATH` |
+| + Post-pull auto-import into cluster ns     | All of the above + `SB_AUTO_IMPORT_ENABLED=true` + `SB_AUTO_IMPORT_HOOKS_URL` + `SB_AUTO_IMPORT_CLUSTER_ID` + `SB_AUTO_IMPORT_CLUSTER_PAT_PATH` + the AOCR registry host: `SB_MIRROR_PUSH_HOST`, else `SB_IMAGE_DISTRIBUTION_AOCR_HOST` (default `aocr.aerol.ai`; a self-hosted AOCR must set one) |
 
 `SB_MIRROR_HOST` is the only piece that has to be in place for any of this
 to function — everything else is additive.
@@ -70,15 +75,21 @@ the first deploy.
 | `SB_AUTO_IMPORT_HOOKS_URL`            | *(required)*   | AOCR hooks service root, no trailing slash, e.g. `https://aocr.aerol.ai`. The importer appends `/v1/internal/imports`.                          |
 | `SB_AUTO_IMPORT_CLUSTER_ID`           | *(required)*   | Identifies this sandboxd cluster on the AOCR side. Goes into the import payload and scopes the cluster PAT.                                      |
 | `SB_AUTO_IMPORT_CLUSTER_PAT_PATH`     | *(required)*   | Path to a file containing the cluster PAT bearer token. Sourced from file (not env) so it can be a Kubernetes Secret without escaping the value. |
-| `SB_AUTO_IMPORT_RETENTION_SUFFIX`     | `--idle-90d`   | Suffix appended to the imported tag in the cluster namespace. Must start with `--`. Drives the reaper's idle-eviction window (see `RETENTION.md`). |
+| `SB_MIRROR_PUSH_HOST`, else `SB_IMAGE_DISTRIBUTION_AOCR_HOST` | `aocr.aerol.ai` | The AOCR registry host. AOCR answers an import with a path and no host, so sandboxd puts this host in front of the recorded ref. It is the host snapshots are pushed to, not the hooks URL's host. A self-hosted AOCR must set one of the two, or the recorded refs name `aocr.aerol.ai`. |
+| `SB_AUTO_IMPORT_RETENTION_SUFFIX`     | `--idle-90d`   | Suffix appended to the imported tag in the cluster namespace. Must be `--` and then lowercase letters and digits in words joined by single dashes, under 128 characters (AOCR's rule; sandboxd refuses to start with any other when auto-import is on). An upstream tag plus this suffix over 128 characters is not imported: that sandbox is dropped from the queue with one warning, and is not queued again if the suffix is shortened later. Drives the reaper's idle-eviction window (see `RETENTION.md`). |
 | `SB_AUTO_IMPORT_REQUEST_TIMEOUT`      | `15s`          | Per-call timeout for the ImportAPI POST. The mount-from-repo flow is normally sub-second; the timeout guards against an upstream layer-list hang.|
 | `SB_AUTO_IMPORT_RECONCILE_INTERVAL`   | `5m`           | Ticker period for the local `auto_import_pending` reconciler. Must be > 0. Lower values increase Docker daemon load on recovery.                 |
 | `SB_AUTO_IMPORT_MAX_IN_FLIGHT`        | `4`            | Bounded fan-out cap for one sweep. Keeps a recovery storm from saturating the local Docker daemon or AOCR.                                       |
 
-If `SB_AUTO_IMPORT_ENABLED=true` is set without one of the three
-required pieces (`HOOKS_URL`, `CLUSTER_ID`, `CLUSTER_PAT_PATH`),
-sandboxd refuses to start with a config-validation error rather than
-silently degrading.
+If `SB_AUTO_IMPORT_ENABLED=true` is set without one of the four
+required pieces (`HOOKS_URL`, `CLUSTER_ID`, `CLUSTER_PAT_PATH`, and an
+AOCR registry host from `SB_MIRROR_PUSH_HOST` or
+`SB_IMAGE_DISTRIBUTION_AOCR_HOST`), sandboxd refuses to start with a
+config-validation error rather than silently degrading. The registry
+host must be a bare host such as `aocr.aerol.ai`, not a URL. It is only
+missing when both variables are cleared on purpose. When
+`SB_MIRROR_PUSH_HOST` is set, it is the one used and the one the error
+names; otherwise the error names `SB_IMAGE_DISTRIBUTION_AOCR_HOST`.
 
 ## Operational notes
 
@@ -93,16 +104,29 @@ silently degrading.
   own ticker against its local `auto_import_pending` rows. The reconciler
   is idempotent: a second successful import for an already-imported tag
   is a no-op (`AlreadyPresent=true`).
-- **Spec write-back is best-effort.** A successful import flips the
+- **Spec write-back is retried.** A successful import flips the
   replicated `CreateSandboxRequest.ImageDistributionMode` to
   `aocr_imported` and rewrites `ImageRegistryRef` to point at the
-  cluster-side ref. The write goes through the Raft leader; non-leader
-  forwarding failures are logged and absorbed because the imported
-  bytes are already in AOCR and future pulls of the original ref still
-  resolve cleanly through the mirror.
-- **Standalone (single-node) mode.** With no cluster, `cluster.Client.SpecOf`
-  returns nil. The reconciler treats that as "drop the flag, nothing to
-  retry" — recreate is already impossible without a replicated spec.
+  cluster-side ref. The write goes through the Raft leader, and the
+  pending flag is cleared only after it lands. If it fails, the row stays
+  pending: the next sweep gets AOCR's "already present" answer and writes
+  again. A write that changes nothing is skipped. A worker that cannot
+  read the spec (no server answers for a while) also keeps the row
+  pending, and so does a server or mixed node that restarted and has not
+  caught up with the cluster yet (its own copy of the specs is behind
+  until then). A row is dropped for a missing spec only when a caught-up
+  read finds none. Either way, recreates keep pulling the original image
+  through the mirror.
+- **After an upgrade, the backlog drains in one sweep.** Rows flagged
+  before an upgrade that reads AOCR's reply correctly are all retried on
+  the first sweep: one AOCR call and one Raft spec write per sandbox, at
+  most `SB_AUTO_IMPORT_MAX_IN_FLIGHT` at a time per node. Each node's
+  first sweep comes at a random time within one
+  `SB_AUTO_IMPORT_RECONCILE_INTERVAL` after it starts, so nodes restarted
+  together do not all sweep at once.
+- **Standalone (single-node) mode.** With no cluster, there is no
+  replicated spec. The reconciler treats that as "drop the flag, nothing
+  to retry" — recreate is already impossible without a replicated spec.
 
 ## Kubernetes example
 
@@ -140,4 +164,5 @@ restart-thrash the ConfigMap.
 | Private upstream pulls 401 at the mirror.                    | `SB_UPSTREAM_WRAP_KEY_PATH` missing or wrong format. Sandboxd logs a warning at startup; mirror logs the unwrap failure.        |
 | `auto-import reconcile sweep failed: ...`                    | `auto_import_pending` rows piling up. Check `SB_AUTO_IMPORT_HOOKS_URL` reachability + cluster PAT validity at AOCR `/v1/internal/imports`. |
 | Reconciler logs `drop pending flag: no spec`.                | The sandbox row was flagged but no replicated spec exists (standalone mode, or pre-cluster sandbox). Expected; not an error.    |
-| Spec still shows `external_registry` after import succeeded. | Spec write-back hit a non-leader/Raft error. Bytes are imported and pullable; the spec refreshes on the next mutation.          |
+| Spec still shows `external_registry` after import succeeded. | Spec write-back hit a non-leader/Raft error (`imported but spec write failed; retrying next sweep`). The row stays pending and the next sweep writes it again. |
+| `auto-import retry: import call failed` with `target_ref` or `digest` in the error. | AOCR answered with a copy other than the one asked for (another name, tag, suffix or digest). Nothing is written; the row stays pending. Check the AOCR version and its `target_tag_suffix` default. |

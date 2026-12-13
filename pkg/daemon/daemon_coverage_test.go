@@ -10,10 +10,13 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"log/slog"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -391,10 +394,181 @@ func TestStartAutoImportReconciler_Enabled(t *testing.T) {
 		AutoImportClusterPATPath:    patPath,
 		AutoImportHooksBaseURL:      "https://hooks.example",
 		AutoImportClusterID:         "cluster-1",
+		ImageDistributionAOCRHost:   "aocr.example",
 		AutoImportReconcileInterval: 5 * time.Millisecond,
 		AutoImportMaxInFlight:       2,
 	}, st, svc)
 	time.Sleep(40 * time.Millisecond)
+}
+
+// startedLine is the line of logs whose message is msg, or "" when none.
+func startedLine(logs, msg string) string {
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, `msg="`+msg+`"`) {
+			return line
+		}
+	}
+	return ""
+}
+
+// The importer gets the host snapshots are pushed to (cfg.AOCRRegistryHost):
+// the push host, else the AOCR image-distribution host. The started line
+// logs the host the importer holds, so a wiring that hands it another host
+// fails here.
+func TestStartAutoImportReconciler_RegistryHost(t *testing.T) {
+	st := openTestStore(t)
+	svc := service.New(config.Config{}, testLogger(), st, nil, nil, nil, nil, nil, nil)
+	patPath := filepath.Join(t.TempDir(), "pat")
+	if err := os.WriteFile(patPath, []byte("cluster-pat\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, push, aocr, want string
+	}{
+		{name: "push host wins", push: "push.example", aocr: "aocr.example", want: "push.example"},
+		{name: "falls back to the AOCR host", aocr: "aocr.example", want: "aocr.example"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs syncBuffer
+			startAutoImportReconciler(t.Context(), slog.New(slog.NewTextHandler(&logs, nil)), config.Config{
+				AutoImportEnabled:           true,
+				AutoImportClusterPATPath:    patPath,
+				AutoImportHooksBaseURL:      "https://hooks.example",
+				AutoImportClusterID:         "cluster-1",
+				MirrorPushHost:              tc.push,
+				ImageDistributionAOCRHost:   tc.aocr,
+				AutoImportReconcileInterval: time.Hour,
+			}, st, svc)
+			line := startedLine(logs.String(), "auto-import reconciler started")
+			if !strings.Contains(line, " registry_host="+tc.want+" ") {
+				t.Fatalf("started line %q, want registry_host=%s; log:\n%s", line, tc.want, logs.String())
+			}
+		})
+	}
+}
+
+// fakeSweeper stands in for the reconciler in the sweep loop.
+type fakeSweeper struct {
+	sweeps chan struct{}
+	stats  service.AutoImportReconcileStats
+	err    error
+}
+
+func (f *fakeSweeper) RunOnce(context.Context) (service.AutoImportReconcileStats, error) {
+	select {
+	case f.sweeps <- struct{}{}:
+	default:
+	}
+	return f.stats, f.err
+}
+
+func TestFirstSweepDelay(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		interval time.Duration
+		pick     func(n int64) int64
+		want     time.Duration
+	}{
+		{name: "lowest draw", interval: time.Minute, pick: func(int64) int64 { return 0 }, want: 0},
+		{name: "highest draw", interval: time.Minute, pick: func(n int64) int64 { return n - 1 }, want: time.Minute - 1},
+		{name: "middle draw", interval: time.Minute, pick: func(n int64) int64 { return n / 2 }, want: 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked int64
+			got := firstSweepDelay(tc.interval, func(n int64) int64 { asked = n; return tc.pick(n) })
+			if got != tc.want || asked != int64(tc.interval) {
+				t.Fatalf("firstSweepDelay = %v (asked randN for [0, %d)), want %v from [0, %d)", got, asked, tc.want, int64(tc.interval))
+			}
+		})
+	}
+	// rand.Int64N is the source in production: its draws stay in range.
+	for range 1000 {
+		if d := firstSweepDelay(5*time.Minute, rand.Int64N); d < 0 || d >= 5*time.Minute {
+			t.Fatalf("firstSweepDelay = %v, want within [0, 5m)", d)
+		}
+	}
+}
+
+// The first sweep comes after the drawn delay, not one whole interval after
+// start, so a fleet restarted together spreads its first sweeps out.
+func TestRunAutoImportSweeps(t *testing.T) {
+	waitSweep := func(t *testing.T, f *fakeSweeper, within time.Duration) bool {
+		t.Helper()
+		select {
+		case <-f.sweeps:
+			return true
+		case <-time.After(within):
+			return false
+		}
+	}
+	run := func(t *testing.T, f *fakeSweeper, interval time.Duration, randN func(int64) int64) (*syncBuffer, context.CancelFunc, chan struct{}) {
+		t.Helper()
+		var logs syncBuffer
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runAutoImportSweeps(ctx, slog.New(slog.NewTextHandler(&logs, nil)), f, interval, randN)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("sweep loop did not stop after cancel")
+			}
+		})
+		return &logs, cancel, done
+	}
+
+	t.Run("first sweep after the drawn delay, not after the interval", func(t *testing.T) {
+		f := &fakeSweeper{sweeps: make(chan struct{}, 8)}
+		var asked atomic.Int64
+		run(t, f, time.Hour, func(n int64) int64 { asked.Store(n); return 0 })
+		if !waitSweep(t, f, 5*time.Second) {
+			t.Fatal("no sweep within 5s with a zero delay and a one-hour interval")
+		}
+		if asked.Load() != int64(time.Hour) {
+			t.Fatalf("delay drawn from [0, %d), want [0, %d)", asked.Load(), int64(time.Hour))
+		}
+	})
+	t.Run("no sweep before the drawn delay; cancel stops the wait", func(t *testing.T) {
+		f := &fakeSweeper{sweeps: make(chan struct{}, 8)}
+		_, cancel, done := run(t, f, time.Hour, func(n int64) int64 { return n - 1 })
+		if waitSweep(t, f, 100*time.Millisecond) {
+			t.Fatal("swept before the drawn delay")
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("cancel did not end the first wait")
+		}
+	})
+	t.Run("then every interval, logging each sweep", func(t *testing.T) {
+		f := &fakeSweeper{sweeps: make(chan struct{}, 8), stats: service.AutoImportReconcileStats{Scanned: 1, Skipped: 1}}
+		logs, _, _ := run(t, f, 10*time.Millisecond, func(int64) int64 { return 0 })
+		for i := range 3 {
+			if !waitSweep(t, f, 5*time.Second) {
+				t.Fatalf("sweep %d did not come", i+1)
+			}
+		}
+		if !strings.Contains(logs.String(), `msg="auto-import reconcile sweep" scanned=1`) {
+			t.Fatalf("log %q, want the sweep line", logs.String())
+		}
+	})
+	t.Run("a failed sweep is logged and the loop goes on", func(t *testing.T) {
+		f := &fakeSweeper{sweeps: make(chan struct{}, 8), err: errors.New("store closed")}
+		logs, _, _ := run(t, f, 10*time.Millisecond, func(int64) int64 { return 0 })
+		for i := range 2 {
+			if !waitSweep(t, f, 5*time.Second) {
+				t.Fatalf("sweep %d did not come", i+1)
+			}
+		}
+		if !strings.Contains(logs.String(), "auto-import reconcile sweep failed") {
+			t.Fatalf("log %q, want the failure", logs.String())
+		}
+	})
 }
 
 // TestStartSnapshotPushReconciler_Enabled: a valid push config builds the
@@ -426,7 +600,8 @@ func TestStartSnapshotPushReconciler_HostFallback(t *testing.T) {
 	svc := service.New(config.Config{}, testLogger(), st, nil, nil, nil, nil, nil, nil)
 	dc := newTestDockerClient(t)
 
-	startSnapshotPushReconciler(t.Context(), testLogger(), config.Config{
+	var logs syncBuffer
+	startSnapshotPushReconciler(t.Context(), slog.New(slog.NewTextHandler(&logs, nil)), config.Config{
 		SnapshotPushEnabled:           true,
 		MirrorPushHost:                "",
 		ImageDistributionAOCRHost:     "aocr.example",
@@ -435,6 +610,9 @@ func TestStartSnapshotPushReconciler_HostFallback(t *testing.T) {
 		SnapshotPushReconcileInterval: time.Hour,
 		SnapshotPushMaxInFlight:       1,
 	}, st, svc, dc, nil)
+	if line := startedLine(logs.String(), "snapshot push reconciler started"); !strings.Contains(line, " host=aocr.example ") {
+		t.Fatalf("started line %q, want host=aocr.example; log:\n%s", line, logs.String())
+	}
 }
 
 // TestStartTemplateRotationReconciler_Enabled: firecracker on with both a
@@ -492,7 +670,8 @@ func TestStartTemplateArtifactPushReconciler_HostFallback(t *testing.T) {
 	svc := service.New(config.Config{}, testLogger(), st, nil, nil, nil, nil, nil, nil)
 	dc := newTestDockerClient(t)
 
-	startTemplateArtifactPushReconciler(t.Context(), testLogger(), config.Config{
+	var logs syncBuffer
+	startTemplateArtifactPushReconciler(t.Context(), slog.New(slog.NewTextHandler(&logs, nil)), config.Config{
 		EnableFirecracker:             true,
 		SnapshotPushEnabled:           true,
 		MirrorPushHost:                "",
@@ -503,6 +682,9 @@ func TestStartTemplateArtifactPushReconciler_HostFallback(t *testing.T) {
 		SnapshotPushReconcileInterval: time.Hour,
 		SnapshotPushMaxInFlight:       1,
 	}, st, svc, dc)
+	if line := startedLine(logs.String(), "template push reconciler started"); !strings.Contains(line, " host=aocr.example ") {
+		t.Fatalf("started line %q, want host=aocr.example; log:\n%s", line, logs.String())
+	}
 }
 
 // TestGetSandboxSpec_NilCluster: a service with no cluster attached returns
@@ -510,8 +692,8 @@ func TestStartTemplateArtifactPushReconciler_HostFallback(t *testing.T) {
 func TestGetSandboxSpec_NilCluster(t *testing.T) {
 	svc := service.New(config.Config{}, testLogger(), nil, nil, nil, nil, nil, nil, nil)
 	resolver := autoImportSpecResolver{svc: svc}
-	if spec, ok := resolver.GetSandboxSpec("anything"); ok || spec != nil {
-		t.Fatalf("GetSandboxSpec on nil cluster = (%+v, %v), want (nil, false)", spec, ok)
+	if spec, ok, err := resolver.GetSandboxSpec(context.Background(), "anything"); err != nil || ok || spec != nil {
+		t.Fatalf("GetSandboxSpec on nil cluster = (%+v, %v, %v), want (nil, false, nil)", spec, ok, err)
 	}
 }
 
@@ -882,8 +1064,8 @@ func TestCoverage95DaemonAdapterSuccessPaths(t *testing.T) {
 
 	t.Run("get_sandbox_spec_nil_cluster", func(t *testing.T) {
 		resolver := autoImportSpecResolver{svc: &service.Service{}}
-		if spec, ok := resolver.GetSandboxSpec("x"); ok || spec != nil {
-			t.Fatalf("GetSandboxSpec = (%+v, %v), want (nil,false)", spec, ok)
+		if spec, ok, err := resolver.GetSandboxSpec(ctx, "x"); err != nil || ok || spec != nil {
+			t.Fatalf("GetSandboxSpec = (%+v, %v, %v), want (nil,false,nil)", spec, ok, err)
 		}
 	})
 
@@ -989,6 +1171,7 @@ func TestCoverage95ReconcilerSweepPaths(t *testing.T) {
 			AutoImportClusterPATPath:    patPath,
 			AutoImportHooksBaseURL:      "https://hooks.example",
 			AutoImportClusterID:         "cluster-1",
+			ImageDistributionAOCRHost:   "aocr.example",
 			AutoImportReconcileInterval: 5 * time.Millisecond,
 			AutoImportMaxInFlight:       1,
 		}, st, svc)
@@ -1578,6 +1761,7 @@ func TestCoverage95MoreWiringAndRunBranches(t *testing.T) {
 			AutoImportClusterPATPath:    patPath,
 			AutoImportHooksBaseURL:      "https://hooks.example",
 			AutoImportClusterID:         "cluster-1",
+			ImageDistributionAOCRHost:   "aocr.example",
 			AutoImportReconcileInterval: 5 * time.Millisecond,
 			AutoImportMaxInFlight:       1,
 		}, st, svc)

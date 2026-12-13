@@ -2339,8 +2339,9 @@ type Config struct {
 	// SB_AUTO_IMPORT_CLUSTER_PAT_PATH.
 	AutoImportClusterPATPath string
 	// AutoImportRetentionSuffix is appended to the imported tag in the
-	// cluster namespace (e.g. `--idle-90d`). Must begin with `--` to match
-	// AOCR's retention parser; empty falls back to the server-side default.
+	// cluster namespace (e.g. `--idle-90d`). Must match AOCR's suffix
+	// pattern (ValidAutoImportRetentionSuffix); empty falls back to the
+	// server-side default.
 	// SB_AUTO_IMPORT_RETENTION_SUFFIX.
 	AutoImportRetentionSuffix string
 	// AutoImportRequestTimeout caps a single ImportAPI call. The mount-from-
@@ -3238,8 +3239,20 @@ func load(keyTool bool) (Config, error) {
 		if cfg.AutoImportReconcileInterval <= 0 {
 			return Config{}, errors.New("SB_AUTO_IMPORT_RECONCILE_INTERVAL must be > 0 when auto-import is enabled")
 		}
-		if cfg.AutoImportRetentionSuffix != "" && !strings.HasPrefix(cfg.AutoImportRetentionSuffix, "--") {
-			return Config{}, fmt.Errorf("SB_AUTO_IMPORT_RETENTION_SUFFIX must start with `--`, got %q", cfg.AutoImportRetentionSuffix)
+		// The imported copy's ref starts with this host. With none (both
+		// cleared on purpose) or one that is not a bare host, the importer
+		// could not record any import.
+		if host := cfg.AOCRRegistryHost(); host == "" {
+			return Config{}, errors.New("SB_MIRROR_PUSH_HOST and SB_IMAGE_DISTRIBUTION_AOCR_HOST are both empty; one must name the AOCR registry host (like aocr.aerol.ai) when SB_AUTO_IMPORT_ENABLED=true")
+		} else if strings.ContainsAny(host, "/ ") {
+			from := "SB_IMAGE_DISTRIBUTION_AOCR_HOST"
+			if strings.TrimSpace(cfg.MirrorPushHost) != "" {
+				from = "SB_MIRROR_PUSH_HOST" // AOCRRegistryHost: the push host wins when set
+			}
+			return Config{}, fmt.Errorf("%s must be a bare AOCR registry host (like aocr.aerol.ai) when SB_AUTO_IMPORT_ENABLED=true, got %q", from, host)
+		}
+		if cfg.AutoImportRetentionSuffix != "" && !ValidAutoImportRetentionSuffix(cfg.AutoImportRetentionSuffix) {
+			return Config{}, fmt.Errorf("SB_AUTO_IMPORT_RETENTION_SUFFIX must be `--` and then lowercase letters and digits, in words joined by single dashes, under %d characters (like --idle-90d), got %q", ImageTagMaxLen, cfg.AutoImportRetentionSuffix)
 		}
 	}
 
@@ -4136,6 +4149,35 @@ func resolveJoinListenAddr(raw string, clusterServer bool) string {
 		return ""
 	}
 	return strings.TrimSpace(raw)
+}
+
+// AOCRRegistryHost is the AOCR registry host the cluster's own artifacts
+// live on: snapshots, template artifacts and auto-imported images. It is
+// SB_MIRROR_PUSH_HOST, else SB_IMAGE_DISTRIBUTION_AOCR_HOST (default
+// aocr.aerol.ai), the hosts the cluster pull credential is presented for.
+// One rule, so a pushed and an imported ref name the same registry.
+func (c Config) AOCRRegistryHost() string {
+	if host := strings.TrimSpace(c.MirrorPushHost); host != "" {
+		return host
+	}
+	return strings.TrimSpace(c.ImageDistributionAOCRHost)
+}
+
+// autoImportSuffixPattern is AOCR's SUFFIX_PATTERN (hooks ImportAPI.ts).
+// AOCR answers 400 to an import with any other target_tag_suffix, so a
+// suffix it refuses would fail every import, every sweep.
+var autoImportSuffixPattern = regexp.MustCompile(`^--[a-z0-9]+(?:-[a-z0-9]+)*$`)
+
+// ImageTagMaxLen is the longest tag a registry takes: the OCI distribution
+// tag grammar allows 128 characters. An auto-imported copy's tag is the
+// upstream tag plus SB_AUTO_IMPORT_RETENTION_SUFFIX.
+const ImageTagMaxLen = 128
+
+// ValidAutoImportRetentionSuffix reports whether AOCR takes suffix as an
+// imported copy's tag suffix: it matches AOCR's pattern and leaves room for
+// a tag of at least one character.
+func ValidAutoImportRetentionSuffix(suffix string) bool {
+	return len(suffix) < ImageTagMaxLen && autoImportSuffixPattern.MatchString(suffix)
 }
 
 // KeyRingPath is custody=file's server-key ring: SB_CREDENTIAL_KEY_RING_PATH,

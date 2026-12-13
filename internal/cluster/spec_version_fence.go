@@ -113,15 +113,52 @@ func (c *Cluster) UpsertSpecIfVersion(ctx context.Context, sandboxID string, spe
 // SpecAndVersionOf implements VersionedSpecClient with one control-plane
 // read, the same one SpecOf makes.
 func (a *Agent) SpecAndVersionOf(sandboxID string) (*models.CreateSandboxRequest, uint64) {
-	lookup, ok, err := a.lookupPlacement(context.Background(), sandboxID)
+	spec, version, err := a.LookupSpec(context.Background(), sandboxID)
 	if err != nil {
 		a.logger.Warn("cluster agent: SpecAndVersionOf control-plane lookup failed", "sandbox_id", sandboxID, "err", err)
 		return nil, 0
 	}
-	if !ok || lookup.Placement.Spec == nil {
-		return nil, 0
+	return spec, version
+}
+
+// SpecLookupClient is implemented by the cluster clients that can tell a
+// spec read that failed from a sandbox with no spec: Cluster and Agent.
+// SpecOf and SpecAndVersionOf answer nil for both. That suits a caller that
+// only skips work when there is no spec, not one that would record its work
+// as done: a worker's read fails while no server can answer (no leader for
+// a while, a timeout), and a restarted server's own replica lacks every
+// sandbox placed since its last snapshot until it catches up. In both cases
+// the spec is still there.
+type SpecLookupClient interface {
+	// LookupSpec is SpecAndVersionOf with the read's error. (nil, 0, nil)
+	// means the cluster holds no spec for sandboxID.
+	LookupSpec(ctx context.Context, sandboxID string) (*models.CreateSandboxRequest, uint64, error)
+}
+
+// LookupSpec implements SpecLookupClient from this server's FSM. Until a
+// restarted node's view has caught up (catch_up.go) the FSM is a past state
+// of the cluster, where a missing spec is no evidence of absence and a
+// present one may be stale, so it answers ErrNotCaughtUp; the caller tries
+// again later. After that a read cannot fail.
+func (c *Cluster) LookupSpec(_ context.Context, sandboxID string) (*models.CreateSandboxRequest, uint64, error) {
+	if !c.PlacementViewCaughtUp() {
+		return nil, 0, ErrNotCaughtUp
 	}
-	return cloneCreateSandboxRequest(lookup.Placement.Spec), lookup.Placement.Version
+	spec, version := c.SpecAndVersionOf(sandboxID)
+	return spec, version, nil
+}
+
+// LookupSpec implements SpecLookupClient with SpecAndVersionOf's
+// control-plane read, returning its error rather than no spec.
+func (a *Agent) LookupSpec(ctx context.Context, sandboxID string) (*models.CreateSandboxRequest, uint64, error) {
+	lookup, ok, err := a.lookupPlacement(ctx, sandboxID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !ok || lookup.Placement.Spec == nil {
+		return nil, 0, nil
+	}
+	return cloneCreateSandboxRequest(lookup.Placement.Spec), lookup.Placement.Version, nil
 }
 
 // UpsertSpecIfVersion implements VersionedSpecClient.

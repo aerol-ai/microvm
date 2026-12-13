@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -26,34 +27,37 @@ type AutoImportPendingStore interface {
 // CreateSandboxRequest that owns a given sandbox. The reconciler needs
 // this because the spec carries the original upstream ref + the failover
 // policy (the gate for whether import should happen at all), but the
-// sandbox row only carries the runtime view. In standalone mode this is
-// backed by an in-memory map; in cluster mode by the Raft FSM.
+// sandbox row only carries the runtime view. In cluster mode the spec is
+// in the Raft FSM: a server node reads its own replica, a worker asks a
+// server. Standalone mode (cluster.Noop) keeps no replicated spec, so every
+// lookup finds none and the flag is dropped.
 //
-// Returns nil, false when no replicated spec exists — the reconciler
-// treats that as "drop the flag, nothing to retry" rather than as an
-// error, since a sandbox without a spec cannot meaningfully be recreated
-// elsewhere anyway.
+// Returns nil, false, nil when no replicated spec exists — the reconciler
+// treats that as "drop the flag, nothing to retry", since a sandbox
+// without a spec cannot meaningfully be recreated elsewhere anyway. A read
+// that failed, or one from a restarted server whose replica has not caught
+// up, must return its error instead (Service.LookupReplicatedSpec): the
+// spec may well be there, so the row stays pending for the next sweep.
 type AutoImportSpecResolver interface {
-	GetSandboxSpec(sandboxID string) (*models.CreateSandboxRequest, bool)
+	GetSandboxSpec(ctx context.Context, sandboxID string) (*models.CreateSandboxRequest, bool, error)
 }
 
 // AutoImportSpecMutator is the optional write-back hook. After a successful
 // import, the reconciler calls MarkImported so the replicated spec carries
-// the new cluster registry ref and `aocr_imported` distribution mode. Future
-// failovers then pull from the cluster namespace with the cluster PAT, fully
-// decoupled from the original upstream credential.
+// the new cluster registry ref and `aocr_imported` distribution mode. No
+// recreate pulls that ref yet (see AutoImportResult).
 //
 // Implementations must be safe to call on a non-leader node: the leader-
 // forwarding lives below this surface (cluster.UpsertSpec proposes through
-// the Raft FSM regardless of caller node). Errors are absorbed inside the
-// implementation — the reconciler always treats import success as a clean
-// retryOutcome even if the mutator can't reach the leader, because the
-// imported bytes are already in AOCR.
+// the Raft FSM regardless of caller node). An error means the spec was not
+// written: the reconciler leaves the row pending and tries again next
+// sweep, when AOCR answers "already present" and the write is retried. So a
+// write that changes nothing must return nil without writing.
 //
 // A nil mutator disables write-through cleanly; the reconciler logs the new
 // ref and moves on. This is the standalone-mode default.
 type AutoImportSpecMutator interface {
-	MarkImported(ctx context.Context, sandboxID string, registryRef string)
+	MarkImported(ctx context.Context, sandboxID string, registryRef string) error
 }
 
 // AutoImportReconciler walks the rows the post-pull path flagged
@@ -195,7 +199,19 @@ func (r *AutoImportReconciler) retryOne(ctx context.Context, sandboxID string) r
 		return retrySkipped
 	}
 
-	spec, ok := r.specs.GetSandboxSpec(sandboxID)
+	spec, ok, err := r.specs.GetSandboxSpec(ctx, sandboxID)
+	if err != nil {
+		// A restarted server answers ErrNotCaughtUp for every row until its
+		// replica catches up, and the first sweep may run then: that is
+		// expected, so it does not warn once per pending row.
+		level := slog.LevelWarn
+		if errors.Is(err, cluster.ErrNotCaughtUp) {
+			level = slog.LevelDebug
+		}
+		r.logger.Log(ctx, level, "auto-import retry: spec read failed; retrying next sweep",
+			"sandbox_id", sandboxID, "error", err)
+		return retryFailed
+	}
 	if !ok || spec == nil {
 		// No replicated spec → no useful import. Clear the flag so we
 		// don't keep scanning this row forever; recreate is already
@@ -219,24 +235,42 @@ func (r *AutoImportReconciler) retryOne(ctx context.Context, sandboxID string) r
 	}
 
 	result, err := r.importer.Import(ctx, req)
+	if errors.Is(err, errAutoImportTagTooLong) {
+		// No sweep can import this one before a restart with a shorter
+		// suffix (see errAutoImportTagTooLong), so drop the row and say so
+		// once, not every sweep. A dropped row is not flagged again after
+		// such a restart. The spec is left as it is: a recreate pulls the
+		// upstream image, as with auto-import off.
+		r.logger.Warn("auto-import retry: imported tag would be too long; not importing this sandbox",
+			"sandbox_id", sandboxID, "upstream", req.UpstreamHost+"/"+req.UpstreamRepo, "error", err)
+		if err := r.store.SetAutoImportPending(ctx, sandboxID, false); err != nil {
+			r.logger.Warn("auto-import retry: drop pending flag failed",
+				"sandbox_id", sandboxID, "error", err)
+		}
+		return retrySkipped
+	}
 	if err != nil {
 		r.logger.Warn("auto-import retry: import call failed",
 			"sandbox_id", sandboxID, "upstream", req.UpstreamHost+"/"+req.UpstreamRepo, "error", err)
 		return retryFailed
 	}
 
-	// Import succeeded — clear the flag, then (best-effort) propose the
-	// spec mutation through the cluster. The spec write-through goes via
-	// the leader regardless of which node we're on; failures are absorbed
-	// by the mutator since the bytes are already in AOCR and future
-	// pulls of the original ref still resolve cleanly through the mirror.
+	// Import succeeded: write the spec, then clear the flag. In that order,
+	// a failed spec write leaves the row pending, so the next sweep writes
+	// it again; the other way round it was never retried. A spec write that
+	// landed before a failed flag clear is not repeated either: the next
+	// sweep finds the spec already imported and only drops the flag.
+	if r.mutator != nil {
+		if err := r.mutator.MarkImported(ctx, sandboxID, result.RegistryRef); err != nil {
+			r.logger.Warn("auto-import retry: imported but spec write failed; retrying next sweep",
+				"sandbox_id", sandboxID, "ref", result.RegistryRef, "error", err)
+			return retryFailed
+		}
+	}
 	if err := r.store.SetAutoImportPending(ctx, sandboxID, false); err != nil {
 		r.logger.Warn("auto-import retry: succeeded but flag clear failed",
 			"sandbox_id", sandboxID, "ref", result.RegistryRef, "error", err)
 		return retryFailed
-	}
-	if r.mutator != nil {
-		r.mutator.MarkImported(ctx, sandboxID, result.RegistryRef)
 	}
 	r.logger.Info("auto-import retry: succeeded",
 		"sandbox_id", sandboxID, "registry_ref", result.RegistryRef,
@@ -281,9 +315,19 @@ func autoImportRequestFromSpec(spec *models.CreateSandboxRequest) (AutoImportReq
 // parseUpstreamFromRegistryRef splits a reference into the upstream host,
 // repository path and tag that auto-import asks AOCR to copy. Prefers the
 // explicit ImageRegistryRef (set during pull classification) and falls
-// back to the user-supplied Image string. Tag is optional — the digest is
-// what makes the import authoritative. All three are "" when the ref names
-// no upstream to import from.
+// back to the user-supplied Image string. The digest is what makes the
+// import authoritative; the tag only names the cluster's copy. All three
+// are "" when the ref names no upstream to import from.
+//
+// A name with no tag and no digest gets the tag "latest". AOCR refuses an
+// import with no tag, so with none the reconciler would ask again on every
+// sweep and never import. The tag is only a label: every request carries
+// the create's digest, and neither the pull nor AOCR checks that upstream
+// "latest" points at it, the same as for a tag the caller writes. "latest"
+// is used because Docker reads it into a bare name, so the caller did name
+// it, and the request is the one "ghcr.io/org/app:latest" already sends.
+// A digest alone names no tag, so it keeps none: "latest" there would be a
+// tag the caller never wrote.
 //
 // It reads the ref with docker.ParseRegistryRepo, the one reading the
 // pull, its credential and the tenant checks share, so a ref names the
@@ -308,9 +352,13 @@ func parseUpstreamFromRegistryRef(registryRef, image string) (host, repo, tag st
 	if !ok || ref.Host == "" || slices.Contains(strings.Split(ref.Path, "/"), "") {
 		return "", "", ""
 	}
+	tag = ref.Tag
+	if tag == "" && ref.Digest == "" {
+		tag = docker.DefaultImageTag
+	}
 	// Hosts are case-insensitive. The mirror matches them that way and AOCR
 	// files an import under the lower-case host, so send that.
-	return strings.ToLower(ref.Host), ref.Path, ref.Tag
+	return strings.ToLower(ref.Host), ref.Path, tag
 }
 
 // AutoImportDisabledError is returned by callsites that want to distinguish
