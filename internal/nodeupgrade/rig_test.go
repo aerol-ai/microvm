@@ -42,7 +42,12 @@ type fakeHost struct {
 	fail map[string]error
 	// A started sandboxd whose file holds "BROKEN" dies before its store
 	// opens (no marker, no health); one holding "UNHEALTHY" opens its
-	// store and then never answers (boot).
+	// store and then never answers (boot). One holding "REFUSES" is a
+	// cluster server below the active version: it exits
+	// ExitBelowActiveVersion before its store opens, and the unit stays
+	// down.
+	// exitStatus is the last exit status of sandboxd's main process.
+	exitStatus int
 	gateway    int
 	gatewayErr error
 	fetches    []string
@@ -107,6 +112,10 @@ func (h *fakeHost) boot() {
 	raw, _ := os.ReadFile(h.paths.Sandboxd)
 	content := string(raw)
 	h.running = ""
+	if strings.Contains(content, "REFUSES") {
+		h.active[sandboxdUnit], h.exitStatus = false, ExitBelowActiveVersion
+		return
+	}
 	if strings.Contains(content, "BROKEN") {
 		return // dies before its store opens
 	}
@@ -118,6 +127,12 @@ func (h *fakeHost) boot() {
 		return // opened its store, then never became healthy
 	}
 	h.running = binaryVersion(content)
+}
+
+func (h *fakeHost) UnitExitStatus(_ context.Context, unit string) (int, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.exitStatus, unit == sandboxdUnit
 }
 
 func (h *fakeHost) StopUnit(_ context.Context, unit string) error    { return h.unit("stop", unit) }

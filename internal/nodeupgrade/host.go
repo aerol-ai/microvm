@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -69,6 +70,43 @@ func (h *SystemHost) systemctl() string {
 
 func (h *SystemHost) UnitActive(ctx context.Context, unit string) bool {
 	return exec.CommandContext(ctx, h.systemctl(), "is-active", "--quiet", unit).Run() == nil
+}
+
+// ExitBelowActiveVersion is sandboxd's exit status when a cluster server
+// refuses to start because its build is below the cluster's active version
+// (cmd/sandboxd exitBelowActiveVersion). The units install.sh writes do not
+// restart sandboxd after it.
+const ExitBelowActiveVersion = 78
+
+// UnitExitStatus is the exit status of the unit's main process the last
+// time it exited (systemd's ExecMainStatus). ok is false when systemd does
+// not say.
+func (h *SystemHost) UnitExitStatus(ctx context.Context, unit string) (status int, ok bool) {
+	out, err := exec.CommandContext(ctx, h.systemctl(), "show", "-p", "ExecMainStatus", "--value", unit).Output()
+	if err != nil {
+		return 0, false
+	}
+	status, err = strconv.Atoi(strings.TrimSpace(string(out)))
+	return status, err == nil
+}
+
+// RefusedBelowActiveVersion reports whether sandboxd is down because its
+// last run refused to start below the cluster's active version: the unit
+// is not active and its main process last exited ExitBelowActiveVersion.
+// It tells a person why sandboxd never answered, where the caller would
+// otherwise only say it timed out. A host that cannot say (a pod, a test
+// fake without UnitExitStatus) answers false.
+func RefusedBelowActiveVersion(ctx context.Context, h interface {
+	UnitActive(ctx context.Context, unit string) bool
+}, unit string) bool {
+	s, ok := h.(interface {
+		UnitExitStatus(ctx context.Context, unit string) (int, bool)
+	})
+	if !ok || h.UnitActive(ctx, unit) {
+		return false
+	}
+	status, ok := s.UnitExitStatus(ctx, unit)
+	return ok && status == ExitBelowActiveVersion
 }
 
 func (h *SystemHost) unitCmd(ctx context.Context, verb, unit string) error {

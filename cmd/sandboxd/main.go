@@ -10,6 +10,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/egress/gatewayd"
+	"github.com/aerol-ai/microvm/internal/nodeupgrade"
 	cntr "github.com/aerol-ai/microvm/internal/runtime/containerd"
 	"github.com/aerol-ai/microvm/internal/runtime/firecracker"
 	"github.com/aerol-ai/microvm/pkg/daemon"
@@ -205,8 +206,10 @@ func main() {
 // (cluster.ErrBelowActiveVersion). Starting the same build again cannot
 // help, so the systemd units install.sh writes do not restart sandboxd
 // after it (RestartPreventExitStatus), and the healthcheck timer leaves it
-// stopped. 78 is EX_CONFIG: the install, not the daemon, is wrong.
-const exitBelowActiveVersion = 78
+// stopped. 78 is EX_CONFIG: the install, not the daemon, is wrong. The
+// node tools read it back from systemd (nodeupgrade.RefusedBelowActiveVersion)
+// to say why sandboxd never answered.
+const exitBelowActiveVersion = nodeupgrade.ExitBelowActiveVersion
 
 // daemonExitCode is the exit status for an error the daemon returned.
 func daemonExitCode(err error) int {

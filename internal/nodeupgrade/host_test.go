@@ -28,6 +28,9 @@ func fakeSystemctl(t *testing.T) (path, log string) {
 		"  'is-active --quiet up') exit 0 ;;\n" +
 		"  'is-active --quiet '*) exit 3 ;;\n" +
 		"  'show -p ControlGroup --value sandboxd') echo /system.slice/sandboxd.service ;;\n" +
+		"  'show -p ExecMainStatus --value refused'|'show -p ExecMainStatus --value up') echo 78 ;;\n" +
+		"  'show -p ExecMainStatus --value crashed') echo 1 ;;\n" +
+		"  'show -p ExecMainStatus --value garbled') echo x ;;\n" +
 		"  *broken*) echo 'unit broken' >&2; exit 1 ;;\n" +
 		"esac\n"
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
@@ -245,3 +248,40 @@ func TestResolvePaths(t *testing.T) {
 		}
 	}
 }
+
+// TestRefusedBelowActiveVersion: sandboxd is down because it refused to
+// start below the cluster's active version only when its unit is not
+// active and its main process last exited 78. A running unit whose earlier
+// run exited 78 is not, and a host that cannot say answers no.
+func TestRefusedBelowActiveVersion(t *testing.T) {
+	sc, _ := fakeSystemctl(t)
+	h := &SystemHost{Systemctl: sc}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		unit string
+		want bool
+	}{
+		{unit: "refused", want: true},
+		{unit: "crashed"},
+		{unit: "up"}, // running now; 78 was an earlier run
+		{unit: "garbled"},
+	} {
+		if got := RefusedBelowActiveVersion(ctx, h, tc.unit); got != tc.want {
+			t.Errorf("RefusedBelowActiveVersion(%s) = %v, want %v", tc.unit, got, tc.want)
+		}
+	}
+	if status, ok := h.UnitExitStatus(ctx, "refused"); !ok || status != ExitBelowActiveVersion {
+		t.Fatalf("UnitExitStatus(refused) = %d, %v", status, ok)
+	}
+	if _, ok := (&SystemHost{Systemctl: filepath.Join(t.TempDir(), "none")}).UnitExitStatus(ctx, "refused"); ok {
+		t.Fatal("UnitExitStatus without systemctl says a status")
+	}
+	if RefusedBelowActiveVersion(ctx, onlyActive{}, "refused") {
+		t.Fatal("a host without UnitExitStatus says sandboxd refused")
+	}
+}
+
+// onlyActive is a host that can say whether a unit runs, and nothing more.
+type onlyActive struct{}
+
+func (onlyActive) UnitActive(context.Context, string) bool { return false }

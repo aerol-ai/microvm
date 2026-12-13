@@ -188,6 +188,24 @@ func TestRecoverQuorumStart(t *testing.T) {
 	if _, _, err := recoverQuorum(t, n, QuorumOptions{NoBackup: true, Start: true, Host: h, Timeout: 20 * time.Millisecond}); err == nil || !strings.Contains(err.Error(), "did not apply") {
 		t.Fatalf("err = %v", err)
 	}
+	// sandboxd refuses to start: this server's release is below the
+	// cluster's active version. The error says so, and peers.json stays
+	// for a start on a new enough release.
+	n = survivor(t, "")
+	h = &fakeHost{refuses: true, healthFails: -1}
+	_, _, err = recoverQuorum(t, n, QuorumOptions{NoBackup: true, Start: true, Host: h, Timeout: 20 * time.Millisecond})
+	if err == nil || !strings.Contains(err.Error(), "sandboxd refused to start (exit status 78): this server's release is below the cluster's active version") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(n.lib, "raft", "peers.json")); statErr != nil {
+		t.Fatalf("peers.json after a refused start: %v", statErr)
+	}
+	// sandboxd starts and never answers, for another reason.
+	n = survivor(t, "")
+	h = &fakeHost{healthFails: -1}
+	if _, _, err := recoverQuorum(t, n, QuorumOptions{NoBackup: true, Start: true, Host: h, Timeout: 20 * time.Millisecond}); err == nil || !strings.Contains(err.Error(), "did not answer") || strings.Contains(err.Error(), "refused to start") {
+		t.Fatalf("err = %v", err)
+	}
 	// sandboxd never comes up.
 	n = survivor(t, "")
 	h = &fakeHost{startErr: errors.New("unit failed")}

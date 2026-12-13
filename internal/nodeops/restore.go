@@ -240,6 +240,14 @@ func startAndWait(ctx context.Context, h Host, out io.Writer, url string, timeou
 		}
 		last = err
 		if time.Now().After(deadline) {
+			// A cluster server below the active version refuses to start
+			// and stays stopped; a recovery or restore it refused changed
+			// nothing, so it runs once a new enough release is installed.
+			if nodeupgrade.RefusedBelowActiveVersion(ctx, h, sandboxdUnit) {
+				return "", fmt.Errorf("sandboxd refused to start (exit status %d): this server's release is below the cluster's active version, "+
+					"and it changed nothing on disk. journalctl -u sandboxd names the release to install; install it, then start sandboxd",
+					nodeupgrade.ExitBelowActiveVersion)
+			}
 			return "", fmt.Errorf("sandboxd did not answer %s within %s (last: %v); see journalctl -u sandboxd", url, timeout, last)
 		}
 		select {

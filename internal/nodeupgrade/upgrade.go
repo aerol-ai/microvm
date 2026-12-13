@@ -1099,6 +1099,17 @@ func (u *Upgrader) revert(st *State, cause error, p progress) (*State, error) {
 		if err := u.Host.RestartUnit(ctx, sandboxdUnit); err != nil {
 			problems = append(problems, err)
 		} else if err := u.waitHealthy(ctx, st.FromVersion, p.healthTimeout); err != nil {
+			// On a cluster server the active version can move to the new
+			// release while it runs (the last node of an upgrade), and
+			// then the previous one refuses to start and stays stopped.
+			// Say so: "did not report version" alone sends a person
+			// looking for a crash.
+			if RefusedBelowActiveVersion(ctx, u.Host, sandboxdUnit) {
+				err = fmt.Errorf("%w; the previous sandboxd refused to start (exit status %d): it is below the cluster's active version, "+
+					"which moved to the new release while this upgrade ran, so it stays stopped. "+
+					"Install %s again (sandboxd upgrade node), then start sandboxd; journalctl -u sandboxd names the release",
+					err, ExitBelowActiveVersion, st.Version)
+			}
 			problems = append(problems, fmt.Errorf("after putting the previous files back: %w", err))
 		}
 	}
