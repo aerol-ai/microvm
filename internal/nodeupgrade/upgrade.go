@@ -60,6 +60,15 @@ type Upgrader struct {
 	// Raft server to keep quorum and hand off leadership (§6.3); nil skips
 	// it.
 	BeforeStop func(ctx context.Context, allowDowntime bool) error
+	// CheckFSMOpsVersion runs just before BeforeStop when the op installs
+	// another sandboxd and sandboxd runs (so it can be asked). fv is the
+	// cluster FSM op version the new sandboxd applies, from its `version
+	// -o json`; 0 when it does not say, which only a build older than the
+	// active cluster version does. An error ends the op as failed with
+	// nothing on the node changed. `sandboxd upgrade node` uses it on a
+	// Raft server to refuse a build below the cluster's active version
+	// (issue #1795); nil skips it.
+	CheckFSMOpsVersion func(ctx context.Context, fv int) error
 	// hook is called at named points of apply; the crash-safety tests stop
 	// the upgrader there. Nil in production.
 	hook func(point string)
@@ -235,7 +244,8 @@ func (u *Upgrader) Run(ctx context.Context, req Request) (*State, error) {
 	if err != nil {
 		return u.failEarly(st, err)
 	}
-	if err := u.checkStagedVersion(ctx, st, stageDir); err != nil {
+	newFV, newSandboxd, err := u.checkStagedVersion(ctx, st, stageDir)
+	if err != nil {
 		return u.failEarly(st, err)
 	}
 	if err := u.checkRootHelper(ctx, st, stageDir, req); err != nil {
@@ -255,7 +265,12 @@ func (u *Upgrader) Run(ctx context.Context, req Request) (*State, error) {
 		return nil, err
 	}
 	// Last, so a refusal costs nothing and a staging failure never moves
-	// leadership for nothing.
+	// leadership for nothing. The build check goes first: it only reads.
+	if st.WasActive && newSandboxd && u.CheckFSMOpsVersion != nil {
+		if err := u.CheckFSMOpsVersion(ctx, newFV); err != nil {
+			return u.failEarly(st, err)
+		}
+	}
 	if st.WasActive && u.BeforeStop != nil {
 		if err := u.BeforeStop(ctx, req.AllowDowntime); err != nil {
 			return u.failEarly(st, err)
@@ -403,7 +418,7 @@ func currentSet(s *State) []FileState {
 // /health, else unknown ("").
 func (u *Upgrader) installedVersion(ctx context.Context) string {
 	if containsMarker(u.Paths.Sandboxd, []byte(VersionCommandMarker)) {
-		if v, err := u.binaryVersion(ctx, u.Paths.Sandboxd); err == nil {
+		if v, _, err := u.binaryVersion(ctx, u.Paths.Sandboxd); err == nil {
 			return v
 		}
 	}
@@ -413,18 +428,22 @@ func (u *Upgrader) installedVersion(ctx context.Context) string {
 	return ""
 }
 
-func (u *Upgrader) binaryVersion(ctx context.Context, bin string) (string, error) {
+// binaryVersion runs bin's `version -o json` and returns its release
+// version and the cluster FSM op version it applies (0 when it does not
+// say).
+func (u *Upgrader) binaryVersion(ctx context.Context, bin string) (string, int, error) {
 	out, err := u.Host.Run(ctx, bin, "version", "-o", "json")
 	if err != nil {
-		return "", fmt.Errorf("%s version: %w: %s", bin, err, strings.TrimSpace(string(out)))
+		return "", 0, fmt.Errorf("%s version: %w: %s", bin, err, strings.TrimSpace(string(out)))
 	}
 	var info struct {
-		Version string `json:"version"`
+		Version       string `json:"version"`
+		FSMOpsVersion int    `json:"fsm_ops_version"`
 	}
 	if err := json.Unmarshal(out, &info); err != nil || info.Version == "" {
-		return "", fmt.Errorf("%s version -o json printed no version", bin)
+		return "", 0, fmt.Errorf("%s version -o json printed no version", bin)
 	}
-	return info.Version, nil
+	return info.Version, info.FSMOpsVersion, nil
 }
 
 // checkOrder refuses a downgrade unless the request is a rollback (§6.3
@@ -682,24 +701,27 @@ func (u *Upgrader) readMeta(st *State, stageDir string) (*release.Metadata, erro
 }
 
 // checkStagedVersion asks the staged sandboxd its version, when it can be
-// asked, so a wrong version argument fails before anything stops.
-func (u *Upgrader) checkStagedVersion(ctx context.Context, st *State, stageDir string) error {
+// asked, so a wrong version argument fails before anything stops. replaced
+// is false when the op keeps the installed sandboxd. fv is the cluster op
+// set the staged one applies, 0 when it does not say: a build from before
+// `sandboxd version`, which printed fv from the start.
+func (u *Upgrader) checkStagedVersion(ctx context.Context, st *State, stageDir string) (fv int, replaced bool, err error) {
 	f := st.file(roleSandboxd)
 	if f == nil || !f.Changed {
-		return nil
+		return 0, false, nil
 	}
 	bin := u.stagedPath(stageDir, f)
 	if !containsMarker(bin, []byte(VersionCommandMarker)) {
-		return nil
+		return 0, true, nil
 	}
-	v, err := u.binaryVersion(ctx, bin)
+	v, fv, err := u.binaryVersion(ctx, bin)
 	if err != nil {
-		return err
+		return 0, true, err
 	}
 	if v != st.Version {
-		return fmt.Errorf("the staged sandboxd is %s, not %s", v, st.Version)
+		return 0, true, fmt.Errorf("the staged sandboxd is %s, not %s", v, st.Version)
 	}
-	return nil
+	return fv, true, nil
 }
 
 // InstalledHostSetup is the hash of the install.sh that last set this host

@@ -202,6 +202,8 @@ func runUpgradeCLI(args []string, stdout, stderr io.Writer) int {
 		Host:                newUpgradeHost(),
 		Out:                 progress,
 		SelfHostSetupSHA256: scripts.InstallShSHA256(),
+		// A server never takes a build below the active cluster version.
+		CheckFSMOpsVersion: activeVersionGuard(paths, progress),
 		// The pre-step first, then the quorum guard right before the stop.
 		BeforeStop: beforeStopSteps(prepareBeforeStop(paths, progress, req), serverStopGuard(paths, progress)),
 	}

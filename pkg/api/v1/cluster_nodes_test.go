@@ -38,7 +38,10 @@ type nodeStubCluster struct {
 	deniedIDs   map[string]bool
 	members     []cluster.Member
 	roles       cluster.RaftRoles
+	activeFV    int
 }
+
+func (c *nodeStubCluster) ActiveFSMOpsVersion() int { return c.activeFV }
 
 func (c *nodeStubCluster) DeleteNode(_ context.Context, nodeID string, force bool) (cluster.NodeDeleteResult, error) {
 	c.deleteCalls = append(c.deleteCalls, removeMemberCall{nodeID: nodeID, force: force})
@@ -308,6 +311,42 @@ func TestClusterMembersListsRaftVoters(t *testing.T) {
 	rr = serve(nodeRoutesMux(t, stub), http.MethodGet, "/v1/cluster/members")
 	if rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "raft_voters") {
 		t.Fatalf("no Raft view = %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+// active_fsm_ops_version is the server's active cluster version, which
+// `sandboxd upgrade node` reads to refuse a build below it (issue #1795).
+// A node with no Raft view, and a version never written, leave it out.
+func TestClusterMembersCarriesTheActiveVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		roles  cluster.RaftRoles
+		active int
+		want   int
+	}{
+		{"a server gives its active version", cluster.RaftRoles{Servers: map[string]bool{"srv-1": true}, Leader: "srv-1"}, 27, 27},
+		{"a version never written is left out", cluster.RaftRoles{Servers: map[string]bool{"srv-1": true}, Leader: "srv-1"}, 0, 0},
+		{"a node with no Raft view leaves it out", cluster.RaftRoles{}, 27, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := newNodeStub()
+			stub.members = []cluster.Member{{NodeID: "srv-1", Alive: true}}
+			stub.roles, stub.activeFV = tc.roles, tc.active
+			rr := serve(nodeRoutesMux(t, stub), http.MethodGet, "/v1/cluster/members")
+			var body struct {
+				Active *int `json:"active_fsm_ops_version"`
+			}
+			if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &body) != nil {
+				t.Fatalf("members = %d %s", rr.Code, rr.Body.String())
+			}
+			got := 0
+			if body.Active != nil {
+				got = *body.Active
+			}
+			if got != tc.want || (tc.want == 0 && body.Active != nil) {
+				t.Fatalf("active_fsm_ops_version = %d (sent: %t) in %s, want %d", got, body.Active != nil, rr.Body.String(), tc.want)
+			}
+		})
 	}
 }
 

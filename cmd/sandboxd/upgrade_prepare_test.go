@@ -105,8 +105,10 @@ func (h orderHost) StopUnit(ctx context.Context, unit string) error {
 	return h.cliHost.StopUnit(ctx, unit)
 }
 
-// `sandboxd upgrade node` runs the pre-step first, then the quorum guard
-// right before the stop, with its own op and its --prepare-budget.
+// `sandboxd upgrade node` checks the new build against the active cluster
+// version first (it only reads), then runs the pre-step, then the quorum
+// guard right before the stop, with its own op and its --prepare-budget.
+// The check and the guard both ask the local daemon, so both note "guard".
 func TestUpgradeNodeRunsThePreStepBeforeTheGuard(t *testing.T) {
 	n := newCLINode(t)
 	var order []string
@@ -123,8 +125,8 @@ func TestUpgradeNodeRunsThePreStepBeforeTheGuard(t *testing.T) {
 	if code := runUpgradeCLI(n.args("v0.6.12", "--op", "op-7", "--prepare-budget", "90s"), &stdout, &stderr); code != 0 {
 		t.Fatalf("exit %d\n%s", code, stderr.String())
 	}
-	if len(order) < 3 || order[0] != "prepare" || order[1] != "guard" || !strings.HasPrefix(order[2], "stop ") {
-		t.Fatalf("order = %v, want the pre-step, the guard, then the stop", order)
+	if len(order) < 4 || order[0] != "guard" || order[1] != "prepare" || order[2] != "guard" || !strings.HasPrefix(order[3], "stop ") {
+		t.Fatalf("order = %v, want the build check, the pre-step, the guard, then the stop", order)
 	}
 	if got := n.prepare.reqs; len(got) != 1 || got[0] != (upgradewire.UpgradePrepareRequest{Op: "op-7", Budget: "1m30s"}) {
 		t.Fatalf("pre-step request = %+v", got)

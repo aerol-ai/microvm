@@ -155,6 +155,9 @@ func (h *fakeHost) Run(_ context.Context, name string, args ...string) ([]byte, 
 		if err != nil {
 			return nil, err
 		}
+		if fv := binaryFSMOpsVersion(string(raw)); fv > 0 {
+			return []byte(fmt.Sprintf(`{"version": %q, "fsm_ops_version": %d}`, binaryVersion(string(raw)), fv)), nil
+		}
 		return []byte(fmt.Sprintf(`{"version": %q}`, binaryVersion(string(raw)))), nil
 	}
 	if len(args) >= 2 && args[0] == "host" && args[1] == "apply" {
@@ -210,6 +213,18 @@ func fakeBinary(version string, withVersionCmd bool, extra ...string) []byte {
 		s += VersionCommandMarker + " [-o text|json]\n"
 	}
 	return []byte(s + strings.Join(extra, "\n"))
+}
+
+// binaryFSMOpsVersion is the FSM op version a fake binary's `version -o
+// json` prints: its "fsm N" line, or none (0).
+func binaryFSMOpsVersion(content string) int {
+	for line := range strings.SplitSeq(content, "\n") {
+		var fv int
+		if n, _ := fmt.Sscanf(line, "fsm %d", &fv); n == 1 {
+			return fv
+		}
+	}
+	return 0
 }
 
 func binaryVersion(content string) string {
