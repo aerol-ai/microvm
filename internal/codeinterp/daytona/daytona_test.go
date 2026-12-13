@@ -266,25 +266,51 @@ func TestExecuteLimitsAndLaunchFailure(t *testing.T) {
 		t.Fatalf("over the limit = %d %q", res.closeCode, res.closeReason)
 	}
 
-	// One run in flight fills the queue of one; the next is refused.
+	// One run in flight fills the queue of one, so one of the next two
+	// runs is refused. Which one depends on which reaches the queue first,
+	// so both are read at once and the first to end must be the refused
+	// one. A fixed sleep used to stand in for "the second run is in the
+	// queue"; on a loaded runner it was not, and the third run waited in
+	// line instead.
 	busy := e.dial(t, nil)
 	if err := busy.WriteJSON(ExecuteRequest{Code: "sleep", ContextID: info.ID}); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, "run in flight", func() bool { k := l.last(); return k != nil && k.runs.Load() == 1 })
-	queued := e.dial(t, nil)
-	if err := queued.WriteJSON(ExecuteRequest{Code: "print q", ContextID: info.ID}); err != nil {
-		t.Fatal(err)
+	type ended struct {
+		res wsResult
+		err error
 	}
-	time.Sleep(100 * time.Millisecond)
-	if res := e.run(t, ExecuteRequest{Code: "x", ContextID: info.ID}); res.closeCode != websocket.ClosePolicyViolation || !strings.Contains(res.closeReason, "too many runs") {
-		t.Fatalf("queue full = %d %q", res.closeCode, res.closeReason)
+	ends := make(chan ended, 2)
+	for i := 0; i < 2; i++ {
+		conn := e.dial(t, nil)
+		go func() {
+			res, err := readToClose(conn, ExecuteRequest{Code: "print q", ContextID: info.ID})
+			ends <- ended{res, err}
+		}()
+	}
+	select {
+	case got := <-ends:
+		if got.err != nil || got.res.closeCode != websocket.ClosePolicyViolation || !strings.Contains(got.res.closeReason, "too many runs") {
+			t.Fatalf("queue full = %d %q (%v)", got.res.closeCode, got.res.closeReason, got.err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("no run refused with one run in flight and one in the queue")
 	}
 	if err := e.m.Interrupt(info.ID); err != nil {
 		t.Fatal(err)
 	}
 	if res := readAll(t, busy, nil); res.text("control") != "interrupted" || res.closeCode != websocket.CloseNormalClosure {
 		t.Fatalf("interrupted run = %v %d", res.frames, res.closeCode)
+	}
+	// The run that waited in line goes next.
+	select {
+	case got := <-ends:
+		if got.err != nil || got.res.text("stdout") != "q" || got.res.closeCode != websocket.CloseNormalClosure {
+			t.Fatalf("queued run = %v %d (%v)", got.res.frames, got.res.closeCode, got.err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the queued run did not end after the run before it")
 	}
 
 	// A kernel that cannot start: 1011 with the reason.
