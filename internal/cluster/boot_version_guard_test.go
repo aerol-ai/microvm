@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/raft"
+	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -40,6 +41,9 @@ type bootDisk struct {
 	keepFrom uint64
 	// rollout is in the FSM before entry 1.
 	rollout *RolloutRecord
+	// bolt keeps the log in raft-log.bolt, as a node set up before
+	// raft-wal does, instead of raft-wal.
+	bolt bool
 }
 
 func cmdEntry(t *testing.T, c command) raft.Log {
@@ -76,6 +80,19 @@ func doneRollout() *RolloutRecord {
 
 func writeBootDisk(t *testing.T, dir string, d bootDisk) {
 	t.Helper()
+	if d.bolt {
+		// openRaftLogStore keeps using a raft-log.bolt it finds.
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		b, err := raftboltdb.NewBoltStore(filepath.Join(dir, raftLogBoltFilename))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	logs, err := openRaftLogStore(dir, "", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -195,11 +212,26 @@ func TestServerRefusesToStartBelowTheActiveVersion(t *testing.T) {
 		{name: "the record does not name a release", want: "this server's Raft snapshot", wantFV: above, disk: func(t *testing.T) bootDisk {
 			return bootDisk{log: []raft.Log{bootSetActive(t, above, 0, "")}, snaps: []uint64{1}}
 		}},
+		// A node set up before raft-wal keeps its log in raft-log.bolt, and
+		// the guard reads it there.
+		{name: "bolt log: the entry after the snapshot moves it above", want: "Raft log entry 3", wantFV: above, release: "v9.9.9", disk: func(t *testing.T) bootDisk {
+			return bootDisk{bolt: true, log: []raft.Log{bootSetActive(t, fsmOpsVersion, 0, "v1"), filler(t), bootSetActive(t, above, fsmOpsVersion, "v9.9.9")}, snaps: []uint64{2}}
+		}},
+		{name: "bolt log: no snapshot, the log moves it above", want: "Raft log entry 2", wantFV: above, release: "v9.9.9", disk: func(t *testing.T) bootDisk {
+			return bootDisk{bolt: true, log: []raft.Log{filler(t), bootSetActive(t, above, 0, "v9.9.9")}}
+		}},
+		{name: "bolt log: the log stays at this build", disk: func(t *testing.T) bootDisk {
+			return bootDisk{bolt: true, log: []raft.Log{bootSetActive(t, fsmOpsVersion, 0, "v1"), filler(t), filler(t)}, snaps: []uint64{1}}
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			writeBootDisk(t, dir, tc.disk(t))
+			disk := tc.disk(t)
+			writeBootDisk(t, dir, disk)
+			if disk.bolt && detectRaftLogStoreFormat(dir) != "bolt" {
+				t.Fatal("the log is not in raft-log.bolt")
+			}
 			fsm, err := startServer(t, dir)
 			if tc.want == "" {
 				if err != nil {

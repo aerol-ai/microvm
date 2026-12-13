@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"sync"
 
@@ -194,11 +193,13 @@ func (g *bootVersionGuard) checkTail(raw []byte, from uint64) error {
 // refuses at the first entry that moves the active version above this
 // build. The throwaway FSM keeps sandbox specs in memory, not on disk, so
 // nothing on this node changes. It runs only when the scan found an entry
-// that names a newer version.
+// that names a newer version. While it runs, the node holds the snapshot
+// twice over: the real Restore's bytes and decoded copy, and the throwaway
+// FSM built from the same bytes (not a second read of them).
 func (g *bootVersionGuard) replay(raw []byte, from, to uint64) error {
 	scratch := newPlacementFSM()
 	if raw != nil {
-		if err := scratch.Restore(io.NopCloser(bytes.NewReader(raw))); err != nil {
+		if err := scratch.restoreSnapshot(raw); err != nil {
 			return fmt.Errorf("replay the raft snapshot: %w", err)
 		}
 	}

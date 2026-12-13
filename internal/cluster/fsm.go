@@ -4480,6 +4480,14 @@ func (f *placementFSM) Restore(rc io.ReadCloser) (err error) {
 	if err != nil {
 		return fmt.Errorf("placementFSM: restore read: %w", err)
 	}
+	return f.restoreSnapshot(raw)
+}
+
+// restoreSnapshot is Restore on a snapshot already read. The boot version
+// guard's replay (boot_version_guard.go) restores the bytes Restore read
+// into a throwaway FSM through it: no second copy of the snapshot, and no
+// restore in this node's metrics.
+func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	var payload fsmSnapshotPayload
 	if decErr := gob.NewDecoder(bytes.NewReader(raw)).Decode(&payload); decErr != nil {
 		// Legacy on-disk format is the bare map. Fall back so a snapshot
