@@ -135,7 +135,9 @@ machine.
 
 - **Enforced.** `safety/stage_test.go` fails on any `scp` upload in a harness
   script. Copying a file *from* a node (`scp user@host:path .`) is allowed:
-  that uses your downlink.
+  that uses your downlink. It also fails on any `scp` in the Go suite
+  (`suite/`), a download too: a Go case puts files on a node with
+  `stageOnNode` and reads a node's file with ssh.
 
 ### When GitHub's downloads fail
 

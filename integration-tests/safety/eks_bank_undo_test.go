@@ -252,6 +252,7 @@ func TestScaleStoppedPutsTheCellBack(t *testing.T) {
 // with the teardown), then down runs whole, a second Ctrl-C to the whole
 // group notwithstanding.
 func TestScaleStoppedInAllTearsDownWhole(t *testing.T) {
+	needSIGINT(t)
 	r := startUndo(t, "scale step_scale", "12 0 12", "RUN_ALL=1", "DRILL_SLEEP=20")
 	r.waitLog(t, "drills ecr-storm")
 	_ = syscall.Kill(r.cmd.Process.Pid, syscall.SIGTERM)

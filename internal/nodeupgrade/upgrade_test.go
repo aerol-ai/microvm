@@ -3,6 +3,7 @@ package nodeupgrade
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -661,4 +662,78 @@ func TestUpgradeStopGuardRunsOnceBeforeTheStop(t *testing.T) {
 		r.u.BeforeStop = func(context.Context, bool) error { t.Error("guard ran with sandboxd stopped"); return nil }
 		_, _ = r.u.Run(context.Background(), r.from(newRelease("v0.6.12")))
 	})
+}
+
+// The build check gets the FSM op version the new sandboxd prints, once,
+// before the stop guard; a refusal fails the op with nothing on the node
+// changed. It is not asked when the op keeps the installed sandboxd, or
+// when sandboxd is stopped and cannot be asked. A sandboxd that does not
+// print the version (or has no version command at all) is checked as 0.
+// Issue #1795.
+func TestUpgradeChecksTheNewSandboxdsFSMOpsVersion(t *testing.T) {
+	withFSM := func(version string, fv int) releaseFiles {
+		rel := newRelease(version)
+		rel.sandboxd = fakeBinary(version, true, fmt.Sprintf("fsm %d", fv))
+		return rel
+	}
+	cases := []struct {
+		name string
+		rel  func(installed releaseFiles) releaseFiles
+		// stopped runs the op with sandboxd stopped; refuse makes the
+		// check fail.
+		stopped, refuse bool
+		// wantFV is what the check gets, -1 when it must not run.
+		wantFV int
+	}{
+		{name: "a sandboxd that prints its version", rel: func(releaseFiles) releaseFiles { return withFSM("v0.6.12", 27) }, wantFV: 27},
+		{name: "a sandboxd that does not print it", rel: func(releaseFiles) releaseFiles { return newRelease("v0.6.12") }, wantFV: 0},
+		{name: "a sandboxd with no version command", rel: func(releaseFiles) releaseFiles {
+			rel := newRelease("v0.6.12")
+			rel.sandboxd = fakeBinary("v0.6.12", false)
+			return rel
+		}, wantFV: 0},
+		{name: "a refusal fails the op before anything stops", rel: func(releaseFiles) releaseFiles { return withFSM("v0.6.12", 26) }, refuse: true, wantFV: 26},
+		{name: "not when the op keeps the installed sandboxd", rel: func(installed releaseFiles) releaseFiles {
+			rel := newRelease("v0.6.12")
+			rel.sandboxd = installed.sandboxd
+			return rel
+		}, wantFV: -1},
+		{name: "not when sandboxd is stopped", rel: func(releaseFiles) releaseFiles { return withFSM("v0.6.12", 26) }, stopped: true, wantFV: -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			installed := withFSM("v0.6.11", 27)
+			r := newRig(t, installed)
+			r.host.active[sandboxdUnit] = !tc.stopped
+			got, calls, guards := -1, 0, 0
+			r.u.CheckFSMOpsVersion = func(_ context.Context, fv int) error {
+				got, calls = fv, calls+1
+				if guards > 0 {
+					t.Error("the build check ran after the stop guard")
+				}
+				if tc.refuse {
+					return errors.New("refusing to install this sandboxd")
+				}
+				return nil
+			}
+			r.u.BeforeStop = func(context.Context, bool) error { guards++; return nil }
+			st, err := r.u.Run(context.Background(), r.from(tc.rel(installed)))
+			if got != tc.wantFV || (tc.wantFV >= 0 && calls != 1) {
+				t.Fatalf("the check got fv %d after %d calls, want %d once", got, calls, tc.wantFV)
+			}
+			if !tc.refuse {
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "refusing to install") || st == nil || st.Phase != PhaseFailed {
+				t.Fatalf("a refused op = %v, record %+v", err, st)
+			}
+			if guards != 0 {
+				t.Fatal("the stop guard ran after a refusal")
+			}
+			r.never("stop sandboxd")
+			if readFile(t, r.paths.Sandboxd) != string(installed.sandboxd) {
+				t.Fatal("sandboxd changed after a refusal")
+			}
+		})
+	}
 }

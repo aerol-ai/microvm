@@ -10,21 +10,21 @@ id: r-1
 node_timeout: 10m0s
 nodes:
     - arch: amd64
-      node_id: srv-a
+      node_id: srv-b
       order: 1
       role: server
       state: pending
       updated_at: "2026-11-07T10:00:01Z"
       version: v0.6.12
     - arch: amd64
-      node_id: srv-b
+      node_id: srv-c
       order: 2
       role: server
       state: pending
       updated_at: "2026-11-07T10:00:01Z"
       version: v0.6.12
     - arch: amd64
-      node_id: srv-c
+      node_id: srv-a
       order: 3
       role: server
       state: pending
@@ -46,7 +46,7 @@ nodes:
       updated_at: "2026-11-07T10:00:01Z"
       version: v0.6.12
     - arch: amd64
-      batch: 1
+      batch: 2
       error: down when its turn came
       node_id: wkr-2
       order: 6
@@ -55,7 +55,7 @@ nodes:
       updated_at: "2026-11-07T10:00:01Z"
       version: v0.6.12
     - arch: amd64
-      batch: 1
+      batch: 3
       error: remote upgrade is off
       manual_command: sudo sandboxd upgrade node v0.6.13 --sha256 sandboxd_linux_amd64=169ef2fd27b0f984408ea500a8ef8446cf7cf301b86d178fbd66d372574d3c94
       node_id: wkr-3

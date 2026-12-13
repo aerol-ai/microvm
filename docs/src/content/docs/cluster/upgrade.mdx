@@ -83,6 +83,12 @@ flowchart TB
 
 On each node, the upgrade backs up the node's database and keeps the old files. If the new version does not come up healthy, the node goes back to the old files by itself. The upgrade then stops, so one bad release cannot reach every node.
 
+The upgrade [cordons](/cluster/nodes/#pause-a-node) each node before it restarts, so no new sandboxes start there. When the node is back, the upgrade takes that cordon off. It leaves your own cordons on:
+
+- A node you cordoned before the upgrade began stays cordoned.
+- From cluster version 29, a cordon you add while the upgrade runs stays on too. So does an uncordon. Version 29 means every node runs a release that has it (workers and ingress nodes too), and its upgrade is finalized.
+- Below version 29, the upgrade cannot tell a cordon you add while it runs from its own. It takes that cordon off when it is done with the node. Cordon the node again then, if you still need it.
+
 ## What running sandboxes see
 
 On each node, `sandboxd` stops for a few seconds while it swaps its files. The sandboxes on the node keep running:
@@ -141,7 +147,7 @@ A rollback that fails can still go either way. Fix the node first. Then:
 - To finish going back, run `aerolvm upgrade rollback --wait` again.
 - To go forward instead, run `aerolvm upgrade apply v0.7.1 --wait` again, with the version you were upgrading to. Nodes that went back are upgraded again.
 
-Going forward after a rollback needs cluster version 28: every server runs a release that has it, and its upgrade is finalized. Below that, `apply` stops with `409 cluster_version` and changes nothing. Then finish the rollback with `aerolvm upgrade rollback --wait`, and run `apply` again. That starts a new upgrade.
+Going forward after a rollback needs cluster version 28: every node runs a release that has it (workers and ingress nodes too), and its upgrade is finalized. Below that, `apply` stops with `409 cluster_version` and changes nothing. Then finish the rollback with `aerolvm upgrade rollback --wait`, and run `apply` again. That starts a new upgrade.
 
 ### Keep new features off until you are sure
 
@@ -223,9 +229,11 @@ From then on, `aerolvm join-command` works, and every node renews its own node c
 | `plan` exits with an error | The upgrade would be refused, for example a version jump that is not allowed. | Read the reason. Upgrade through the releases it lists first. |
 | `status` shows a node `failed` | That node's new version did not come up. It went back to the old version, and the upgrade stopped. | Read its log (`sudo journalctl -u sandboxd -n 50` on that node). Then `aerolvm upgrade rollback --wait`. Or fix the node, then run `aerolvm upgrade apply v0.7.1 --wait` again. |
 | `status` shows a node `skipped` | The node was down when its turn came. The upgrade waits at `done`, and does not finalize, until that node is upgraded or deleted. A rollback does not wait for it. | Start the machine again. The leader upgrades it (or, during a rollback, rolls it back) when it is back. Or remove it with `aerolvm delete node`. |
-| A rollback ended, and `status` still shows a node `skipped` | The node was down during the rollback. It stays cordoned until it is back on the old version. | Start it again. If it runs the old version, the leader takes off the rollout's cordon and marks it `done`. If it runs the new version, run `sudo sandboxd upgrade node <old version> --rollback` on it first. Or remove it with `aerolvm delete node`. A cordon that was on before the upgrade began stays on. One you added after it began is taken off too, so cordon the node again if you still need it. Do this before the next upgrade: a new upgrade keeps every cordon that is on when it begins. |
+| A rollback ended, and `status` still shows a node `skipped` | The node was down during the rollback. It stays cordoned until it is back on the old version. | Start it again. If it runs the old version, the leader takes off the rollout's cordon and marks it `done`. If it runs the new version, run `sudo sandboxd upgrade node <old version> --rollback` on it first. Or remove it with `aerolvm delete node`. Your own cordons stay on, as [above](#what-happens-in-order). Below cluster version 29, a cordon you added after the upgrade began is taken off too, so cordon the node again if you still need it. Do this before the next upgrade: a new upgrade keeps every cordon that is on when it begins. |
+| A rollback ended, and a `skipped` node came back on some other version | The node runs neither the old version nor the new one. The leader lets a node back in only on the old version, so it keeps the node cordoned. It cannot tell if that other version is safe to run in this cluster. `aerolvm get nodes` shows what each node runs. | Pick one. Put the old version on the node: run `sudo sandboxd upgrade node <old version>` on it, with the `--sha256` values from that release's `checksums.txt`. Add `--rollback` if the node runs a newer version. The leader then uncordons it and marks it `done`. Or, to keep the node on its version, uncordon it yourself with `aerolvm uncordon <node>`. |
 | `rollback` fails on a node | The rollback ends as `failed`. Some nodes may still run the new version. | Read the node's log. Then run `aerolvm upgrade rollback --wait` again to finish going back, or `aerolvm upgrade apply v0.7.1 --wait` to go forward. See [Watch, pause, stop and undo](#watch-pause-stop-and-undo). |
 | `status` shows a node `manual` | That node does not take upgrades from the API. | Run the command `status` prints for it, on that node. |
+| `sudo sandboxd upgrade node` says `refusing to install this sandboxd on server` | The release is older than the cluster's active version. A server keeps a copy of the cluster state, and that release could not read the newest changes to it. Nothing on the node was changed. | Install a release whose `sandboxd version` shows an `fsm ops version` at or above the one the message names. Worker and ingress nodes are not checked. |
 
 The [cluster upgrades runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md) has more.
 

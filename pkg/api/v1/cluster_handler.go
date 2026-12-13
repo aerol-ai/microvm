@@ -812,6 +812,16 @@ func (h *handlers) clusterMembers(w http.ResponseWriter, r *http.Request) {
 	// counts voters from here when it checks quorum before a stop.
 	if voters != nil {
 		resp["raft_voters"] = voters
+		// active_fsm_ops_version (a new field, beside raft_voters) is the
+		// active cluster version in this server's FSM, left out while it
+		// was never written. `sandboxd upgrade node` reads it from here to
+		// refuse a build below it on this server: that build would replay
+		// ops it does not know (issue #1795).
+		if reader, ok := c.(interface{ ActiveFSMOpsVersion() int }); ok {
+			if fv := reader.ActiveFSMOpsVersion(); fv > 0 {
+				resp["active_fsm_ops_version"] = fv
+			}
+		}
 	}
 	apihttp.WriteJSON(w, http.StatusOK, resp)
 }

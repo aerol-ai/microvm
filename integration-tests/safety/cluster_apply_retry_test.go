@@ -120,6 +120,7 @@ ls -a "$(dirname "$s")" > "$STUB_DIR/statedir"
 // to the whole group, as a terminal's Ctrl-C does.
 func interruptOnce(mark string, after time.Duration) func(t *testing.T, cmd *exec.Cmd, world string) {
 	return func(t *testing.T, cmd *exec.Cmd, world string) {
+		needSIGINT(t)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)

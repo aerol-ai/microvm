@@ -603,17 +603,20 @@ func TestDaytonaPTYDeletedAsASession(t *testing.T) {
 }
 
 // A quiet terminal stays connected: toolboxd pings, the SDK answers, and
-// the read deadline moves on. The quiet spell is three pongWaits, so the
+// the read deadline moves on. The quiet spell is two pongWaits, so the
 // terminal outlives it only if the pongs move the deadline. pongWait is
 // far above the ping interval: with 150 ms against 20 ms pings, a 130 ms
 // stall of either side's reader (a loaded CI runner, run 49017249670)
-// closed the terminal.
+// closed the terminal. With 1 s, it failed 5 runs in 800 on one CPU
+// shared with eight busy loops (#1795): each time toolboxd's read timed
+// out 1.1 to 1.9 s after the last pong, and passing runs there had pong
+// gaps of up to 956 ms.
 func TestDaytonaPTYQuietConnectionStaysOpen(t *testing.T) {
 	env := newPTYTestEnv(t, 1<<16)
-	liveness := execStreamLiveness{pingInterval: 50 * time.Millisecond, pongWait: time.Second}
+	liveness := execStreamLiveness{pingInterval: 50 * time.Millisecond, pongWait: 2 * time.Second}
 	env.srv.execLiveness = liveness
 	handle := connectPTY(t, env, "quiet", true)
-	time.Sleep(3 * liveness.pongWait)
+	time.Sleep(2 * liveness.pongWait)
 	if !handle.IsConnected() {
 		reason := "no error"
 		if e := handle.Error(); e != nil {

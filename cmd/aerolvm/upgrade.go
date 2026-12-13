@@ -1088,22 +1088,27 @@ func (a *app) printRollout(ro upgradewire.Rollout) {
 // rollback does not wait, and a node it skipped stays cordoned while it is
 // down. Once the node is back on the version the cluster went back to, the
 // leader uncordons it (tickMoving while the rollback runs, tickRolledBack
-// after it ends, in internal/cluster). A node back on the target after the
-// rollback ended stays cordoned until it is rolled back by hand. The leader
-// keeps a cordon that was on when the rollout began, but the cordon mark
-// has no owner, so it takes off one added after the start too. The CLI
-// cannot see which cordon is whose, so it never says "uncordon it".
+// after it ends, in internal/cluster). A node back on any other version
+// after the rollback ended stays cordoned: on the target until it is
+// rolled back by hand, on a third version until the operator installs the
+// old one or uncordons it (the leader cannot tell whether that build may
+// serve). The record's version of a skipped node is its last report, not
+// what it runs now, so the text covers every case instead of naming one.
+// The leader keeps a cordon that was on when the rollout began. From
+// cluster version 29 (KeepsOperatorCordons) it also keeps one the operator
+// added since; below that the cordon mark has no owner, so it takes that
+// one off too. The CLI cannot see which cordon is whose, so it says
+// "uncordon it yourself" only for a node the leader will never let in.
 func (a *app) printSkipped(ro upgradewire.Rollout, skipped []upgradewire.RolloutNode) {
+	rolledBack := ro.State == upgradewire.StateRolledBack
+	prev := dash(ro.PreviousVersion)
 	switch {
+	case ro.Direction == upgradewire.DirectionRollback && rolledBack:
+		fmt.Fprintf(a.stdout, "\nSkipped nodes were down during the rollback. Each stays cordoned until it runs %s again. For each one:\n", prev)
+		fmt.Fprintf(a.stdout, "  start it again. If it runs %s, the leader uncordons it. If it runs %s, first run on it: sudo sandboxd upgrade node %s --rollback; or\n", prev, ro.TargetVersion, prev)
 	case ro.Direction == upgradewire.DirectionRollback:
-		prev := dash(ro.PreviousVersion)
-		if ro.State == upgradewire.StateRolledBack {
-			fmt.Fprintf(a.stdout, "\nSkipped nodes were down during the rollback. Each stays cordoned until it runs %s again. For each one:\n", prev)
-			fmt.Fprintf(a.stdout, "  start it again. If it runs %s, the leader uncordons it. If it runs %s, first run on it: sudo sandboxd upgrade node %s --rollback; or\n", prev, ro.TargetVersion, prev)
-		} else {
-			fmt.Fprintln(a.stdout, "\nSkipped nodes were down when their turn came. The rollback does not wait for them. For each one:")
-			fmt.Fprintln(a.stdout, "  start it again before the rollback ends: it stays cordoned, the leader rolls it back, then uncordons it; or")
-		}
+		fmt.Fprintln(a.stdout, "\nSkipped nodes were down when their turn came. The rollback does not wait for them. For each one:")
+		fmt.Fprintln(a.stdout, "  start it again before the rollback ends: it stays cordoned, the leader rolls it back, then uncordons it; or")
 	default:
 		fmt.Fprintln(a.stdout, "\nSkipped nodes were down when their turn came, and finalize waits for them. For each one:")
 		fmt.Fprintln(a.stdout, "  start it again: it stays cordoned, the leader upgrades it, then uncordons it; or")
@@ -1111,8 +1116,17 @@ func (a *app) printSkipped(ro upgradewire.Rollout, skipped []upgradewire.Rollout
 	for _, n := range skipped {
 		fmt.Fprintf(a.stdout, "  delete it: aerolvm delete node %s\n", n.NodeID)
 	}
-	fmt.Fprintln(a.stdout, "A cordon that was on before the rollout began stays on. One added after it began is taken off too.")
-	if ro.State == upgradewire.StateRolledBack {
+	if ro.Direction == upgradewire.DirectionRollback && rolledBack {
+		fmt.Fprintf(a.stdout, "A node back on any other version stays cordoned too: the leader lets a node in only on %s. To see what each node runs: aerolvm get nodes. For such a node:\n", prev)
+		fmt.Fprintf(a.stdout, "  install %s on it with sudo sandboxd upgrade node %s and the --sha256 values from that release's checksums.txt (add --rollback if the node runs a newer version); the leader then uncordons it; or\n", prev, prev)
+		fmt.Fprintln(a.stdout, "  keep it on its version, and uncordon it yourself: aerolvm uncordon <node>")
+	}
+	if ro.KeepsOperatorCordons {
+		fmt.Fprintln(a.stdout, "A cordon that was on before the rollout began, or that you added since, stays on.")
+	} else {
+		fmt.Fprintln(a.stdout, "A cordon that was on before the rollout began stays on. One added after it began is taken off too.")
+	}
+	if rolledBack {
 		// A new rollout records every cordon on at its start as the
 		// operator's (buildRollout), so it would never take this one off.
 		fmt.Fprintln(a.stdout, "Do this before the next upgrade: it keeps every cordon that is on when it begins.")

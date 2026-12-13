@@ -3,12 +3,15 @@ package cluster
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
@@ -700,4 +703,208 @@ func TestFSMRolloutApplyAfterFailedRollback(t *testing.T) {
 			t.Fatalf("forward on an upgrade = %+v\nplain %+v", fwd.rollout, plain.rollout)
 		}
 	})
+}
+
+// drainCmd is one cordon write: the operator's (aerolvm cordon, uncordon,
+// drain), or with rollout the rollout leader's own (rollout_driver.go).
+func drainCmd(node string, drained, rollout bool, stamp int64) command {
+	return command{Op: opSetNodeDrainState, NodeID: node, Drained: drained, RolloutDrain: rollout, StampUnixNano: stamp}
+}
+
+// cordonFSMView is what the cordon rule touches: the rollout, the drain
+// map and the storage wipe jobs.
+type cordonFSMView struct {
+	rollout rolloutFSMView
+	drained map[string]bool
+	jobs    map[string]StorageObligation
+}
+
+func cordonViewOf(f *placementFSM) cordonFSMView {
+	return cordonFSMView{rollout: rolloutViewOf(f), drained: f.drainedNodesSnapshot(), jobs: jobs(f)}
+}
+
+// cordonRuleLog is one rollout at active version fv, with the operator's
+// and the rollout's own cordon writes mixed:
+//
+//	w1  the rollout cordons it for its restart, the operator cordons it
+//	    too, then the rollout uncordons it after its step
+//	w2  before its turn the operator cordons, uncordons and cordons it;
+//	    then the rollout cordons and uncordons it
+//	w3  only the rollout's own cordon and uncordon
+//	w4  cordoned before the rollout (the leader read it); the operator
+//	    uncordons it while the rollout runs
+//	w5  the operator cordons it after the leader read the drain map, before
+//	    the rollout's entry
+//	w6  the same, for a node a join adds
+//	x9  not in the rollout: the rollout's uncordon applies as always
+//	w8  the rollout cordons it; the operator deletes it (it leaves the
+//	    record, and the delete writes no cordon: it has one); then the
+//	    rollout's uncordon, from before the delete, lands
+//
+// w1, w2 and w8 hold a sandbox's secret copy, so a cordon opens their
+// storage wipe job.
+func cordonRuleLog(fv int) []command {
+	nodes := []*RolloutNodeRecord{{NodeID: "s1", Tier: rolloutTierServer, Arch: "amd64", State: upgradewire.NodePending, Order: 1}}
+	for i := 1; i <= 5; i++ {
+		nodes = append(nodes, &RolloutNodeRecord{NodeID: fmt.Sprintf("w%d", i), Tier: rolloutTierWorker, Arch: "amd64", State: upgradewire.NodePending, Order: i + 1, Batch: 1})
+	}
+	nodes[4].WasCordoned = true // w4
+	nodes = append(nodes, &RolloutNodeRecord{NodeID: "w8", Tier: rolloutTierWorker, Arch: "amd64", State: upgradewire.NodePending, Order: 8, Batch: 1})
+	join := &RolloutNodeRecord{Tier: rolloutTierWorker, Arch: "amd64", State: upgradewire.NodePending, Order: 7, Batch: 2}
+	return []command{
+		activeCmd(fv, 0, "v1", 1),
+		{Op: opPlace, SandboxID: "sb-1", OwnerNodeID: "w1", IncarnationID: "inc-1", Spec: &models.CreateSandboxRequest{Image: "alpine"}, SecretRecipients: []string{"w1", "w2", "w8"}},
+		drainCmd("w4", true, false, 2),
+		drainCmd("w5", true, false, 3),
+		applyCmd("r1", "v2", nodes...),
+		drainCmd("w1", true, true, 11),
+		drainCmd("w1", true, false, 12),
+		drainCmd("w1", false, true, 13),
+		drainCmd("w2", true, false, 14),
+		drainCmd("w2", false, false, 15),
+		drainCmd("w2", true, false, 16),
+		drainCmd("w2", true, true, 17),
+		drainCmd("w2", false, true, 18),
+		drainCmd("w3", true, true, 19),
+		drainCmd("w3", false, true, 20),
+		drainCmd("w4", false, false, 21),
+		drainCmd("w6", true, false, 22),
+		nodeCmd(RolloutNodeUpdate{RolloutID: "r1", NodeID: "w6", Add: join}, 23),
+		drainCmd("x9", true, false, 24),
+		drainCmd("x9", false, true, 25),
+		drainCmd("w8", true, true, 26),
+		denyCmd("w8", 27),
+		drainCmd("w8", false, true, 28),
+	}
+}
+
+// Issue #1795 (final comment, item 2). The drain map has no owner, so a
+// cordon the operator adds while a rollout runs looked like the rollout's
+// own, and the rollout took it off, with its storage wipe job. From
+// cluster version 29 the FSM marks the operator's last cordon or uncordon
+// on the node's record (WasCordoned) and refuses the rollout's uncordon of
+// a node so marked, or of a deleted node (review of #1820). Below 29
+// every entry applies as it did before: the rollout's mark changes
+// nothing, so a log an older leader wrote, without the mark, gives the
+// same state. Every cut of the log through a snapshot gives the same
+// state too.
+func TestFSMRolloutKeepsOperatorCordon(t *testing.T) {
+	run := func(t *testing.T, log []command) *placementFSM {
+		t.Helper()
+		f := newPlacementFSM()
+		for i, cmd := range log {
+			if err := asApplyErr(applyDenyLogAt(t, f, uint64(i+1), cmd)); err != nil {
+				t.Fatalf("entry %d: %v", i+1, err)
+			}
+		}
+		return f
+	}
+	type want struct{ drained, mark, job bool }
+	for _, tc := range []struct {
+		fv    int
+		nodes map[string]want
+	}{
+		// Before: every cordon the operator added is taken off with its
+		// wipe job, and an uncordon of w4 is put back at its step. The
+		// deleted w8 loses its cordon and wipe job too (the old bug).
+		{rolloutForwardFSMOpsVersion, map[string]want{
+			"w1": {}, "w2": {}, "w3": {}, "w4": {mark: true}, "w5": {drained: true}, "w6": {drained: true}, "x9": {}, "w8": {},
+		}},
+		{rolloutCordonFSMOpsVersion, map[string]want{
+			"w1": {drained: true, mark: true, job: true}, "w2": {drained: true, mark: true, job: true}, "w3": {},
+			"w4": {}, "w5": {drained: true, mark: true}, "w6": {drained: true, mark: true}, "x9": {}, "w8": {drained: true, job: true},
+		}},
+	} {
+		t.Run(fmt.Sprintf("version %d", tc.fv), func(t *testing.T) {
+			log := cordonRuleLog(tc.fv)
+			f := run(t, log)
+			got := cordonViewOf(f)
+			for id, w := range tc.nodes {
+				mark := false
+				if n := got.rollout.rollout.Nodes[id]; n != nil {
+					mark = n.WasCordoned
+				}
+				_, job := got.jobs[id]
+				if got.drained[id] != w.drained || mark != w.mark || job != w.job {
+					t.Errorf("%s: drained %v, marked %v, wipe job %v; want %+v", id, got.drained[id], mark, job, w)
+				}
+			}
+			if v := RolloutAPIView(got.rollout.rollout, got.rollout.active); v.KeepsOperatorCordons != (tc.fv >= rolloutCordonFSMOpsVersion) {
+				t.Errorf("API view keeps operator cordons = %v", v.KeepsOperatorCordons)
+			}
+
+			if tc.fv < rolloutCordonFSMOpsVersion {
+				// An older leader wrote no mark: the same state.
+				var old []command
+				for _, cmd := range log {
+					cmd.RolloutDrain = false
+					old = append(old, cmd)
+				}
+				if again := cordonViewOf(run(t, old)); !reflect.DeepEqual(again, got) {
+					t.Fatalf("a log without the rollout's mark = %+v\nwant %+v", again, got)
+				}
+			}
+			for cut := 1; cut < len(log); cut++ {
+				prefix := run(t, log[:cut])
+				snap, err := prefix.Snapshot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				sink := &memSnapshotSink{}
+				if err := snap.Persist(sink); err != nil {
+					t.Fatal(err)
+				}
+				snap.Release()
+				resumed := newPlacementFSM()
+				if err := resumed.Restore(io.NopCloser(bytes.NewReader(sink.Bytes()))); err != nil {
+					t.Fatal(err)
+				}
+				for i := cut; i < len(log); i++ {
+					if err := asApplyErr(applyDenyLogAt(t, resumed, uint64(i+1), log[i])); err != nil {
+						t.Fatalf("cut at %d, entry %d: %v", cut, i+1, err)
+					}
+				}
+				if again := cordonViewOf(resumed); !reflect.DeepEqual(again, got) {
+					t.Fatalf("cut at %d: resumed %+v\nwant %+v", cut, again, got)
+				}
+			}
+		})
+	}
+}
+
+// Review of #1820. From cluster version 29 the rollout's uncordon of a
+// deleted node changes nothing (cordonRuleLog's w8). The refusal lasts
+// only while the deny record does: a fresh join under the same ID ends it.
+// The node comes back cordoned (the delete's cordon; that was so before
+// this version too), and from then on the rollout's writes apply to it as
+// to any node.
+func TestFSMRolloutUncordonOfADeletedNodeThatRejoins(t *testing.T) {
+	l := newJoinLog(t)
+	_, tok := testJoinToken(t, config.NodeRoleWorker, 1, 0, false)
+	for _, cmd := range []command{
+		activeCmd(rolloutCordonFSMOpsVersion, 0, "v1", 1),
+		putTokenCmd(tok, 2),
+		drainCmd("w8", true, false, 3),
+		denyCmd("w8", 4),
+		drainCmd("w8", false, true, 5),
+	} {
+		if err := asApplyErr(l.apply(cmd)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !l.f.isNodeDrained("w8") {
+		t.Fatal("the rollout uncordoned a deleted node")
+	}
+	if err := asApplyErr(l.apply(admitCmd(tok.ID, "w8", config.NodeRoleWorker, testKey("w8-new"), 6))); err != nil {
+		t.Fatal(err)
+	}
+	if l.f.isNodeDenied("w8") || !l.f.isNodeDrained("w8") {
+		t.Fatalf("after the rejoin: denied %v, cordoned %v; want false, true", l.f.isNodeDenied("w8"), l.f.isNodeDrained("w8"))
+	}
+	if err := asApplyErr(l.apply(drainCmd("w8", false, true, 7))); err != nil {
+		t.Fatal(err)
+	}
+	if l.f.isNodeDrained("w8") {
+		t.Fatal("the rollout's uncordon of the rejoined node changed nothing")
+	}
 }
