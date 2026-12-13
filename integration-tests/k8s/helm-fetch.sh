@@ -68,6 +68,8 @@ stop_pid_tree() {
 
 # run_bounded <seconds> <cmd...>: runs cmd. Past <seconds> it stops cmd and
 # its children and returns 124 (timeout(1)'s code); otherwise cmd's status.
+# The watchdog writes nothing to stdout, but its stderr stays open: when it
+# cannot list the processes under cmd (no ps), child_pids says so there.
 run_bounded() {
   local limit="$1"; shift
   local mark rc=0
@@ -85,7 +87,7 @@ run_bounded() {
       sleep 1
       n=$((n + 1))
     done
-  ) </dev/null >/dev/null 2>&1 &
+  ) </dev/null >/dev/null &
   local dog=$!
   wait "$pid" || rc=$?
   wait "$dog" 2>/dev/null || true

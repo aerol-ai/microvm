@@ -82,6 +82,20 @@ echo "rc=$rc"`, "DIR="+dir)
 	}
 }
 
+// Without ps, run_bounded's watchdog cannot list what runs under the
+// command, so past the limit it stops the command alone, and says why. The
+// watchdog's stderr went to /dev/null, which hid that word.
+func TestRunBoundedSaysWhenItCannotListProcesses(t *testing.T) {
+	path := toolsOnlyPath(t, "bash", "sleep", "mktemp", "rm")
+	out, code := fetchShell(t, `rc=0; run_bounded 1 sleep 30 || rc=$?; echo "rc=$rc"`, "PATH="+path)
+	if code != 0 || !strings.Contains(out, "rc=124") {
+		t.Fatalf("run_bounded 1 sleep 30 with no ps: %s (exit %d), want rc=124", out, code)
+	}
+	if !strings.Contains(out, "cannot list processes (ps failed), so what runs under PID") {
+		t.Errorf("run_bounded with no ps said nothing about it:\n%s", out)
+	}
+}
+
 // The stub Helm records what helm_fetch gives it: the credential folder,
 // its contents, and its arguments.
 func TestHelmFetchGivesHelmNoCredentials(t *testing.T) {

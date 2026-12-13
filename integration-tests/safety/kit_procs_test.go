@@ -147,6 +147,54 @@ wait "$b"; echo "bystander=$?"
 	}
 }
 
+// kill_matching spares its own shell and every shell above it, as pkill
+// does on macOS, even when their command lines hold the pattern. Here the
+// outer shell holds it because it started the target (as the operator's
+// zsh -c '… port-forward …; ./k8s/cell.sh drills' does), and the inner one
+// holds it as text; its subshell is a fork of it, with the same command
+// line. Before, only $$ was spared: the call in the inner shell sent TERM
+// to the outer one, and the call in the subshell to itself.
+func TestKillMatchingSparesTheShellsAboveIt(t *testing.T) {
+	needTools(t, "ps", "sleep")
+	// A sleep length no other process uses, so only this test's processes
+	// match (never the shell that runs go test).
+	marker := fmt.Sprintf("%d.%d", 60+os.Getpid()%30, time.Now().UnixNano()%1e9)
+	pattern := "sleep " + regexp.QuoteMeta(marker)
+	path := toolsOnlyPath(t, "bash", "ps", "sleep")
+	for _, src := range []string{"../lib/common.sh", "lib.sh"} {
+		t.Run(src, func(t *testing.T) {
+			out := t.TempDir()
+			script := shellFunc(t, src, "kill_matching") + `
+export -f kill_matching
+sleep ` + marker + ` & v=$!
+echo "$v" > "$OUT/target"
+sleep 0.3
+bash -c '( kill_matching "$0" ); echo "sub=$?"; kill_matching "$0"; echo "rc=$?"; : sleep ` + marker + `' '` + pattern + `'
+echo "outer=alive"
+kill -KILL "$v" 2>/dev/null
+wait "$v"; echo "target=$?"
+`
+			// The target, when the outer shell was stopped before its own kill.
+			t.Cleanup(func() {
+				if b, err := os.ReadFile(filepath.Join(out, "target")); err == nil {
+					if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+						killIfStillMarked(n, "sleep "+marker)
+					}
+				}
+			})
+			cmd := exec.Command("bash", "-c", script)
+			cmd.Env = append(cleanEnviron(), "PATH="+path, "OUT="+out)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			// 143: the target got kill_matching's TERM, not the KILL above.
+			if want := "sub=0\nrc=0\nouter=alive\ntarget=143\n"; err != nil || stdout.String() != want {
+				t.Errorf("outer shell: %v; got\n%swant\n%s%s", err, stdout.String(), want, stderr.String())
+			}
+		})
+	}
+}
+
 // Each helper has two copies, because the scripts that use them cannot
 // source one file (m1-lib.sh is copied into the run's state folder, and
 // run.sh and cell.sh source different libraries). The copies stay the same.
@@ -157,6 +205,68 @@ func TestKitProcessHelperCopiesMatch(t *testing.T) {
 	} {
 		if a, b := shellFunc(t, c.a, c.fn), shellFunc(t, c.b, c.fn); a != b {
 			t.Errorf("%s differs between %s and %s:\n%s\n%s", c.fn, c.a, c.b, a, b)
+		}
+	}
+}
+
+// inSingleQuotes reports whether byte at of a shell line is inside single
+// quotes. A ' inside double quotes ("can't") or after a backslash (it\'s)
+// is a plain character, not a quote: counting every ' took the pgrep after
+// say "can't stop it"; for one sent to a pod, and let it through. Inside
+// $( … ) quoting starts again, even within double quotes, so the stack
+// holds one entry per open quote, $( or (.
+func inSingleQuotes(line string, at int) bool {
+	const code, double, single = 0, 1, 2
+	stack := []int{code}
+	for i := 0; i < at && i < len(line); i++ {
+		c, top := line[i], stack[len(stack)-1]
+		switch {
+		case top == single:
+			if c == '\'' {
+				stack = stack[:len(stack)-1]
+			}
+		case c == '\\':
+			i++ // the next character is plain
+		case c == '$' && i+1 < len(line) && line[i+1] == '(':
+			stack = append(stack, code)
+			i++
+		case top == double:
+			if c == '"' {
+				stack = stack[:len(stack)-1]
+			}
+		case c == '"':
+			stack = append(stack, double)
+		case c == '\'':
+			stack = append(stack, single)
+		case c == '(':
+			stack = append(stack, code)
+		case c == ')' && len(stack) > 1:
+			stack = stack[:len(stack)-1]
+		}
+	}
+	return stack[len(stack)-1] == single
+}
+
+func TestInSingleQuotes(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		in   bool
+	}{
+		{`kubectl exec "$pod" -- sh -c 'pgrep -f sandboxd'`, true},
+		{`ssh n 'echo "x"; pgrep -f y'`, true},
+		{`echo "it's" 'pgrep -f y'`, true},
+		// c6.sh: the quotes in $( … ) are quotes again, inside "…".
+		{`say "gw: $(kubectl exec "$P" -- sh -c 'p=$(pgrep -f x | head -1)')"`, true},
+		{`say "can't stop it"; pgrep -f x`, false},
+		{`echo "$(pgrep -f x)"`, false},
+		{`n=$((1 + 2)); pgrep -f x`, false},
+		{`echo it\'s; pgrep -f x`, false},
+		{`echo 'a'; pgrep -f x`, false},
+		{`sh -c "pgrep -f x"`, false},
+		{`pgrep -f x`, false},
+	} {
+		if got := inSingleQuotes(tc.line, strings.Index(tc.line, "pgrep")); got != tc.in {
+			t.Errorf("%s: pgrep inside single quotes %v, want %v", tc.line, got, tc.in)
 		}
 	}
 }
@@ -207,7 +317,7 @@ func TestKitScriptsDoNotNeedPgrep(t *testing.T) {
 				continue
 			}
 			for _, m := range call.FindAllStringIndex(code, -1) {
-				if strings.Count(code[:m[0]], "'")%2 == 0 {
+				if !inSingleQuotes(code, m[0]) {
 					bad = append(bad, rel+":"+strconv.Itoa(n)+": "+code)
 					break
 				}
