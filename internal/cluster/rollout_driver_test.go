@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/nodeupgrade"
+	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 	"github.com/hashicorp/raft"
 )
@@ -38,7 +39,12 @@ type fakeRolloutHost struct {
 	// oldServer stands for a Raft server too old for the operator flag.
 	oldServer bool
 	// drainErr, when set, fails a cordon write it returns an error for.
+	// It runs with mu held.
 	drainErr func(id string, drained bool) error
+	// beforeDrain, when set, runs first in every cordon write of the
+	// rollout, without mu: a write of its own that lands between the
+	// driver's read of the record and its cordon write.
+	beforeDrain func(id string, drained bool)
 	// log holds every entry applied, in order, for a replay.
 	log [][]byte
 }
@@ -79,21 +85,59 @@ func (h *fakeRolloutHost) drained() map[string]bool {
 	return out
 }
 func (h *fakeRolloutHost) appliedIndex() uint64 { return h.applied }
+
+// setDrain is the rollout's own cordon write, through the FSM marked as
+// the rollout's, as clusterRolloutHost writes it.
 func (h *fakeRolloutHost) setDrain(_ context.Context, id string, d bool) error {
+	if h.beforeDrain != nil {
+		h.beforeDrain(id, d)
+	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.drainErr != nil {
 		if err := h.drainErr(id, d); err != nil {
+			h.mu.Unlock()
 			return err
 		}
 	}
-	h.drain[id] = d
 	verb := "uncordon"
 	if d {
 		verb = "cordon"
 	}
 	h.drains = append(h.drains, verb+" "+id)
+	h.mu.Unlock()
+	return h.writeDrain(id, d, true)
+}
+
+// operatorDrain is aerolvm cordon (d) or uncordon on id: a write with no
+// rollout mark.
+func (h *fakeRolloutHost) operatorDrain(t *testing.T, id string, d bool) {
+	t.Helper()
+	if err := h.writeDrain(id, d, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeDrain applies one cordon write through the FSM, then copies the
+// FSM's mark into drain: a cordon the FSM keeps stays on.
+func (h *fakeRolloutHost) writeDrain(id string, d, rollout bool) error {
+	if _, err := h.apply(command{Op: opSetNodeDrainState, NodeID: id, Drained: d, RolloutDrain: rollout}); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	h.drain[id] = h.fsm.isNodeDrained(id)
+	h.mu.Unlock()
 	return nil
+}
+
+// setActive writes the active cluster version, as a finalize would.
+func (h *fakeRolloutHost) setActive(t *testing.T, fv int) {
+	t.Helper()
+	if _, err := h.apply(command{Op: opSetActiveVersion, ActiveVersion: &ActiveVersionCommand{FV: fv, ExpectFV: h.fsm.activeFVValue(), Release: "v1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.fsm.activeFVValue(); got != fv {
+		t.Fatalf("active version = %d, want %d", got, fv)
+	}
 }
 func (h *fakeRolloutHost) apply(cmd command) (rolloutApplyResult, error) {
 	h.mu.Lock()
@@ -1452,9 +1496,7 @@ func TestRolloutDriverRolledBackLetsSkippedNodesBackIn(t *testing.T) {
 	}
 
 	// Done is final: a cordon put on w3 now is the operator's, and stays.
-	if err := g.host.setDrain(ctx, "w3", true); err != nil {
-		t.Fatal(err)
-	}
+	g.host.operatorDrain(t, "w3", true)
 	for i := 0; i < 5; i++ {
 		g.driver.tick(ctx)
 	}
@@ -1483,37 +1525,261 @@ func TestRolloutDriverRolledBackLetsSkippedNodesBackIn(t *testing.T) {
 	}
 }
 
-// Review of #1813 (P2-1). The operator cordons w3 after the rollout began,
-// so the record does not mark it as theirs, and stops it: maintenance, or
-// a retirement, where the cordon also keeps the node's storage wipe job.
-// The rollback skips w3 and ends; while w3 is down nothing takes its
-// cordon off. The drain map has no owner, so once w3 is back on v1 its
-// cordon is taken off like the rollout's own: the stated limit, the same
-// as at any node's step.
-func TestRolloutDriverRolledBackOperatorCordonAddedAfterStart(t *testing.T) {
-	ctx := context.Background()
-	g := newRolloutRig(t, 1, 0, 4)
-	g.start(func(r *RolloutRecord) { r.AllowDowntime = true; r.Hold = true; r.Batch = "100%" })
-	if err := g.host.setDrain(ctx, "w3", true); err != nil { // aerolvm cordon w3
+// placeHolder writes a sandbox whose secret copy the nodes hold, so a
+// cordon of one of them opens its storage wipe job.
+func (h *fakeRolloutHost) placeHolder(t *testing.T, holders ...string) {
+	t.Helper()
+	if _, err := h.apply(command{Op: opPlace, SandboxID: "sb-held", OwnerNodeID: holders[0], IncarnationID: "inc-held",
+		Spec: &models.CreateSandboxRequest{Image: "alpine"}, SecretRecipients: holders}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// replayCordons applies the host's log to a new FSM and checks that it
+// reaches the same rollout, cordons and wipe jobs.
+func (g *rolloutRig) replayCordons() {
+	g.t.Helper()
+	replay := newPlacementFSM()
+	for i, data := range g.host.log {
+		if e, ok := replay.Apply(&raft.Log{Index: uint64(i + 1), Data: data}).(error); ok {
+			g.t.Fatalf("replay entry %d: %v", i+1, e)
+		}
+	}
+	if got, want := cordonViewOf(replay), cordonViewOf(g.fsm); !reflect.DeepEqual(got, want) {
+		g.t.Fatalf("replay = %+v\nwant %+v", got, want)
+	}
+}
+
+// Review of #1813 (P2-1), and issue #1795 (final comment, item 2). The
+// operator cordons w3 after the rollout began, and stops it: maintenance,
+// or a retirement, where the cordon also keeps the node's storage wipe
+// job. The rollback skips w3 and ends; while w3 is down nothing takes its
+// cordon off. Below cluster version 29 the drain map has no owner, so once
+// w3 is back on v1 its cordon is taken off like the rollout's own, with
+// the wipe job. From 29 the FSM marks the cordon as the operator's, so w3
+// is let back in (done) and keeps it.
+func TestRolloutDriverRolledBackOperatorCordonAddedAfterStart(t *testing.T) {
+	for _, tc := range []struct {
+		fv   int
+		kept bool
+	}{{rolloutForwardFSMOpsVersion, false}, {rolloutCordonFSMOpsVersion, true}} {
+		t.Run(fmt.Sprintf("version %d", tc.fv), func(t *testing.T) {
+			ctx := context.Background()
+			g := newRolloutRig(t, 1, 0, 4)
+			g.host.setActive(t, tc.fv)
+			g.host.placeHolder(t, "w1", "w3")
+			g.start(func(r *RolloutRecord) { r.AllowDowntime = true; r.Hold = true; r.Batch = "100%" })
+			g.host.operatorDrain(t, "w3", true) // aerolvm cordon w3
+			g.host.setAlive("w3", false)
+			g.run(upgradewire.StateDone)
+			if res, _ := g.host.event(ctx, RolloutCommand{Event: evRollback, RolloutID: "r1"}); res.Rollout == nil || res.Rollout.State != upgradewire.StateRollingBack {
+				t.Fatalf("rollback = %+v", res.Verdict)
+			}
+			g.run(upgradewire.StateRolledBack)
+			for i := 0; i < 5; i++ {
+				g.driver.tick(ctx)
+			}
+			if r := g.host.rollout(); r.Nodes["w3"].State != upgradewire.NodeSkipped || r.Nodes["w3"].WasCordoned != tc.kept || !g.host.drain["w3"] ||
+				countDrains(g.host.drains, "uncordon w3") != 0 || jobs(g.fsm)["w3"].NodeID != "w3" {
+				t.Fatalf("w3 down after the rollback: %s, cordons %v, writes %v, wipe jobs %v", describeNodes(r), g.host.drain, g.host.drains, jobs(g.fsm))
+			}
+
+			g.host.setAlive("w3", true)
+			g.driver.tick(ctx)
+			_, job := jobs(g.fsm)["w3"]
+			if r := g.host.rollout(); r.Nodes["w3"].State != upgradewire.NodeDone || g.host.drain["w3"] != tc.kept || g.fsm.isNodeDrained("w3") != tc.kept || job != tc.kept {
+				t.Fatalf("w3 back on v1: %s, cordoned %v, wipe job %v; want both %v", describeNodes(r), g.fsm.isNodeDrained("w3"), job, tc.kept)
+			}
+			g.replayCordons()
+		})
+	}
+}
+
+// Issue #1795 (final comment, item 2), on the walk. From cluster version
+// 29 the rollout keeps every cordon the operator gives a node while it
+// runs, and drops one the operator takes off. The FSM holds the mark, so a
+// new leader keeps it too. Below 29 the rollout restores each node to its
+// cordon from the start, as before:
+//
+//	w1  the operator cordons it just as the leader uncordons it after its
+//	    restart, after the leader read the record
+//	w2  the operator cordons, uncordons and cordons it before its turn
+//	w3  no operator write: the rollout's own cordon comes off
+//	w4  cordoned before the rollout; the operator uncordons it before its
+//	    turn
+//
+// w1 and w2 hold a secret copy: a cordon the rollout keeps keeps its wipe
+// job too.
+func TestRolloutDriverKeepsOperatorCordonAddedMidRollout(t *testing.T) {
+	for _, tc := range []struct {
+		fv      int
+		drained map[string]bool
+	}{
+		{rolloutForwardFSMOpsVersion, map[string]bool{"w4": true}},
+		{rolloutCordonFSMOpsVersion, map[string]bool{"w1": true, "w2": true}},
+	} {
+		t.Run(fmt.Sprintf("version %d", tc.fv), func(t *testing.T) {
+			ctx := context.Background()
+			g := newRolloutRig(t, 1, 0, 4)
+			g.host.setActive(t, tc.fv)
+			g.host.placeHolder(t, "w1", "w2")
+			g.host.operatorDrain(t, "w4", true)
+			g.start(func(r *RolloutRecord) { r.AllowDowntime = true; r.Hold = true; r.Batch = "1" })
+			for _, d := range []bool{true, false, true} {
+				g.host.operatorDrain(t, "w2", d)
+			}
+			g.host.operatorDrain(t, "w4", false)
+			raced := false
+			g.host.beforeDrain = func(id string, drained bool) {
+				if id == "w1" && !drained && !raced {
+					raced = true
+					g.host.operatorDrain(t, "w1", true)
+				}
+			}
+			for i := 0; i < 200 && g.host.rollout().Nodes["w1"].State != upgradewire.NodeDone; i++ {
+				g.driver.tick(ctx)
+			}
+			if !raced {
+				t.Fatalf("the leader never uncordoned w1: %s", describeNodes(g.host.rollout()))
+			}
+			// A new leader, with nothing in memory, finishes the walk.
+			d2 := newRolloutDriver(g.host, g.nodes, nil)
+			d2.inline, d2.applyResendAfter = true, time.Hour
+			g.driver = d2
+			r := g.run(upgradewire.StateDone)
+			for _, id := range []string{"s1", "w1", "w2", "w3", "w4"} {
+				_, job := jobs(g.fsm)[id]
+				holder := id == "w1" || id == "w2"
+				if r.Nodes[id].State != upgradewire.NodeDone || g.fsm.isNodeDrained(id) != tc.drained[id] || job != (holder && tc.drained[id]) {
+					t.Errorf("%s: %s, cordoned %v, wipe job %v; want cordoned %v", id, r.Nodes[id].State, g.fsm.isNodeDrained(id), job, tc.drained[id])
+				}
+			}
+			g.replayCordons()
+		})
+	}
+}
+
+// A node that joins during the rollout is caught up before it takes work:
+// the leader cordons it unless it has a cordon of its own. From cluster
+// version 29 that is the cordon as the FSM applies the join, not as the
+// leader read it: here the operator took w7's cordon off in between, so
+// the leader cordons it for its catch-up and takes the cordon off after.
+// Below 29 the leader's earlier read decides, as before: w7 joins with no
+// cordon, and gets the stale one back after its step.
+func TestRolloutDriverAdoptTakesTheCordonTheFSMSees(t *testing.T) {
+	for _, tc := range []struct {
+		fv          int
+		mark, after bool
+	}{{rolloutForwardFSMOpsVersion, true, true}, {rolloutCordonFSMOpsVersion, false, false}} {
+		t.Run(fmt.Sprintf("version %d", tc.fv), func(t *testing.T) {
+			g := newRolloutRig(t, 1, 0, 1)
+			g.host.setActive(t, tc.fv)
+			g.start(func(r *RolloutRecord) { r.AllowDowntime = true; r.Hold = true })
+			g.host.memberM["w7"] = Member{NodeID: "w7", Role: "worker", Alive: true, Version: "v1"}
+			g.nodes.nodes["w7"] = &fakeNode{version: "v1"}
+			g.host.drain["w7"] = true // the leader's read, before the operator's uncordon applied
+			g.driver.tick(context.Background())
+			if r := g.host.rollout(); r.Nodes["w7"] == nil || r.Nodes["w7"].WasCordoned != tc.mark || g.fsm.isNodeDrained("w7") == tc.mark {
+				t.Fatalf("adopted w7: %+v, cordoned %v", r.Nodes["w7"], g.fsm.isNodeDrained("w7"))
+			}
+			// The leader's view catches up with the FSM.
+			g.host.mu.Lock()
+			g.host.drain["w7"] = g.fsm.isNodeDrained("w7")
+			g.host.mu.Unlock()
+			g.run(upgradewire.StateDone)
+			if g.nodes.nodes["w7"].applies != 1 || g.fsm.isNodeDrained("w7") != tc.after {
+				t.Fatalf("w7 after its step: %d applies, cordoned %v", g.nodes.nodes["w7"].applies, g.fsm.isNodeDrained("w7"))
+			}
+		})
+	}
+}
+
+// Issue #1795 (final comment, item 3). tickRolledBack's done write expects
+// the node still skipped. Here another write moves w3 after the tick read
+// the record and before that write (a write from a leader that just lost
+// its lead): the done write changes nothing, and the record keeps what the
+// other write said. The uncordon before it has applied: w3 runs v1.
+func TestRolloutDriverRolledBackDoneWriteExpectsSkipped(t *testing.T) {
+	ctx := context.Background()
+	g := newRolloutRig(t, 1, 0, 3)
 	g.host.setAlive("w3", false)
+	g.start(func(r *RolloutRecord) { r.AllowDowntime = true; r.Hold = true; r.Batch = "100%" })
 	g.run(upgradewire.StateDone)
 	if res, _ := g.host.event(ctx, RolloutCommand{Event: evRollback, RolloutID: "r1"}); res.Rollout == nil || res.Rollout.State != upgradewire.StateRollingBack {
 		t.Fatalf("rollback = %+v", res.Verdict)
 	}
-	g.run(upgradewire.StateRolledBack)
-	for i := 0; i < 5; i++ {
-		g.driver.tick(ctx)
+	if r := g.run(upgradewire.StateRolledBack); r.Nodes["w3"].State != upgradewire.NodeSkipped || !g.host.drain["w3"] {
+		t.Fatalf("rolled back: %s, cordons %v", describeNodes(r), g.host.drain)
 	}
-	if r := g.host.rollout(); r.Nodes["w3"].State != upgradewire.NodeSkipped || r.Nodes["w3"].WasCordoned || !g.host.drain["w3"] || countDrains(g.host.drains, "uncordon w3") != 0 {
-		t.Fatalf("w3 down after the rollback: %s, cordons %v, writes %v", describeNodes(r), g.host.drain, g.host.drains)
+	g.host.beforeDrain = func(id string, drained bool) {
+		if id == "w3" && !drained {
+			if res, err := g.host.apply(command{Op: opRolloutNode, RolloutNode: &RolloutNodeUpdate{RolloutID: "r1", NodeID: "w3",
+				State: upgradewire.NodePending, ExpectState: upgradewire.NodeSkipped, ClearError: true}}); err != nil || !res.Changed {
+				t.Fatalf("the other write = %+v %v", res, err)
+			}
+		}
 	}
-
 	g.host.setAlive("w3", true)
 	g.driver.tick(ctx)
-	if r := g.host.rollout(); r.Nodes["w3"].State != upgradewire.NodeDone || g.host.drain["w3"] {
-		t.Fatalf("w3 back on v1: %s, cordons %v", describeNodes(r), g.host.drain)
+	if r := g.host.rollout(); r.State != upgradewire.StateRolledBack || r.Nodes["w3"].State != upgradewire.NodePending || g.host.drain["w3"] {
+		t.Fatalf("w3 moved before the done write: %s, cordons %v", describeNodes(r), g.host.drain)
+	}
+}
+
+// Issue #1795 (final comment, item 3). The operator applies v2 again while
+// the leader lets w3, which the rollback skipped, back in: the new
+// rollout's entry lands after the tick read the old record and before its
+// writes. The new rollout read w3's cordon (the old rollout's) as the
+// operator's, so it never takes it off: w3 stays cordoned, the safe side.
+// The old rollout's done write is refused (the rollout changed). From
+// cluster version 29 the uncordon is refused too, so w3 is never
+// uncordoned and its wipe job never dropped. Below 29 the uncordon
+// applies, and drops the wipe job, until the new rollout cordons w3 again
+// at its step.
+func TestRolloutDriverRolledBackRacesANewApply(t *testing.T) {
+	for _, tc := range []struct {
+		fv   int
+		kept bool
+	}{{rolloutForwardFSMOpsVersion, false}, {rolloutCordonFSMOpsVersion, true}} {
+		t.Run(fmt.Sprintf("version %d", tc.fv), func(t *testing.T) {
+			ctx := context.Background()
+			g := newRolloutRig(t, 1, 0, 3)
+			g.host.setActive(t, tc.fv)
+			g.host.placeHolder(t, "w1", "w3")
+			g.host.setAlive("w3", false)
+			g.start(func(r *RolloutRecord) { r.AllowDowntime = true; r.Hold = true; r.Batch = "100%" })
+			g.run(upgradewire.StateDone)
+			if res, _ := g.host.event(ctx, RolloutCommand{Event: evRollback, RolloutID: "r1"}); res.Rollout == nil || res.Rollout.State != upgradewire.StateRollingBack {
+				t.Fatalf("rollback = %+v", res.Verdict)
+			}
+			if r := g.run(upgradewire.StateRolledBack); r.Nodes["w3"].State != upgradewire.NodeSkipped || !g.fsm.isNodeDrained("w3") || jobs(g.fsm)["w3"].NodeID != "w3" {
+				t.Fatalf("rolled back: %s, cordons %v, wipe jobs %v", describeNodes(r), g.host.drain, jobs(g.fsm))
+			}
+
+			applied := false
+			g.host.beforeDrain = func(id string, drained bool) {
+				if id == "w3" && !drained && !applied {
+					applied = true
+					g.start(func(r *RolloutRecord) { r.ID = "r2"; r.AllowDowntime = true; r.Hold = true; r.Batch = "100%" })
+				}
+			}
+			g.host.setAlive("w3", true)
+			g.driver.tick(ctx)
+			r := g.host.rollout()
+			_, job := jobs(g.fsm)["w3"]
+			if !applied || r.ID != "r2" || r.Nodes["w3"].State != upgradewire.NodePending || !r.Nodes["w3"].WasCordoned ||
+				g.fsm.isNodeDrained("w3") != tc.kept || job != tc.kept {
+				t.Fatalf("after the race: %s %s (w3 %+v), cordoned %v, wipe job %v; want both %v", r.ID, describeNodes(r), r.Nodes["w3"], g.fsm.isNodeDrained("w3"), job, tc.kept)
+			}
+
+			g.host.beforeDrain = nil
+			r = g.run(upgradewire.StateDone)
+			_, job = jobs(g.fsm)["w3"]
+			if r.Nodes["w3"].State != upgradewire.NodeDone || !g.fsm.isNodeDrained("w3") || !job {
+				t.Fatalf("after the new rollout: %s, cordoned %v, wipe job %v", describeNodes(r), g.fsm.isNodeDrained("w3"), job)
+			}
+			g.replayCordons()
+		})
 	}
 }
 
