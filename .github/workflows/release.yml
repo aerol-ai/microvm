@@ -1174,7 +1174,7 @@ jobs:
             }
           ' "$body" > "$cut" || status=$?
           if [ "$status" -eq 3 ]; then
-            echo "::warning title=Release notes left alone::After its first '## What's Changed' line (or in its closing Full Changelog lines) the release body has text GitHub did not generate, so this step changes nothing. If a re-run left two lists, remove one by hand with gh release edit; the body is printed above."
+            echo "::warning title=Release notes left alone::After its first '## What's Changed' line (or in its closing Full Changelog lines) the release body has text GitHub did not generate, so this step changes nothing. If a re-run left two lists, remove one by hand with gh release edit, as RELEASING.md says; the body is printed above."
             exit 0
           fi
           [ "$status" -eq 0 ] || exit "$status"

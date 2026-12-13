@@ -28,7 +28,7 @@ An optional lead paragraph, or a `>` note for something every user must act on.
 
 - **Keep the `### Highlights` and `### Upgrade notes` headings exactly.** The docs Changelog page and `CHANGELOG.md` show the lead, the highlights and the upgrade notes. They leave the detail sections on GitHub.
 - **Make every claim match the code.** The changelog repeats the notes word for word.
-- **Leave out `## What's Changed`.** The workflow appends it. Before it does, it removes the list an earlier run added, so a rerun lists the merged pull requests once: everything from the first line that starts `## What's Changed` to the end, or, with no such line, the `**Full Changelog**` lines at the end. It removes only lines in the shape GitHub writes them, and a line you write in that shape (a `* ... in https://github.com/aerol-ai/microvm/pull/N` line, or a `**Full Changelog**` line) is removed with them. If it finds anything else there, such as other text you wrote below the list or a heading of yours that starts `## What's Changed`, it changes nothing and warns, and a doubled list is yours to remove. Its log shows the body as it was before the step.
+- **Leave out `## What's Changed`.** The workflow appends it. Before it does, it removes the list an earlier run added, so a rerun lists the merged pull requests once: everything from the first line that starts `## What's Changed` to the end, or, with no such line, the `**Full Changelog**` lines at the end. It removes only lines in the shape GitHub writes them, and a line you write in that shape (a `* ... in https://github.com/aerol-ai/microvm/pull/N` line, or a `**Full Changelog**` line) is removed with them. If it finds anything else there, such as other text you wrote below the list or a heading of yours that starts `## What's Changed`, it changes nothing and warns, and a doubled list is yours to remove (see "A release that lists the merged pull requests twice" below). Its log shows the body as it was before the step.
 
 ## 2. Publish the release
 
@@ -41,6 +41,7 @@ gh release create vX.Y.Z --target <main commit> --title "vX.Y.Z: <short summary>
 - **Do not pass `--generate-notes`.** The workflow appends GitHub's generated list itself, and removes a list that is already there first.
 - **Publish with `--latest=false`.** The installer downloads from the latest release, so a release with no files yet would break every new install. The workflow marks the release as latest once it has attached the files. If you publish with `--latest` by mistake, the workflow points latest back at the previous release first.
 - **The workflow runs the tests, builds every binary and attaches the files.** Until it finishes, the release has no downloads and the previous release stays latest. If the workflow fails, the previous release stays latest until a rerun succeeds. If a test fails for a timing reason, rerun the failed jobs with `gh run rerun <run id> --failed`.
+- **A rerun uses the workflow file at the release's tag.** On a tag up to v0.7.9, a rerun of the release job after its publish step ran lists the merged pull requests twice: see "A release that lists the merged pull requests twice" below.
 - **Re-running the workflow for an older release does not make it latest.** Only the newest stable release becomes latest. A prerelease never does.
 - **The workflow also copies the files to the download mirror,** in its `mirror` job: see "The download mirror" below.
 - **The workflow publishes the Helm chart** to `oci://ghcr.io/aerol-ai/charts/aerolvm`, in its `chart` job, after the images. Its version is the tag without the `v`, and its `appVersion` is stamped from the tag. **Once, after the first release that publishes it,** make the package public: GitHub creates a new package private, and `helm install` then fails for everyone outside the org. In the org's Packages, open `charts/aerolvm`, then Package settings, then Change visibility to Public. Check it with `gh api /orgs/aerol-ai/packages/container/charts%2Faerolvm --jq .visibility`.
@@ -80,6 +81,7 @@ After a release ships, open `internal/nodeupgrade/testdata/released-node-setting
 
 - **Why:** a `next` line may still change. A line with a tag must not: nodes on that release saved the setting, so `TestReleasedNodeSettingsKeepTheirKind` fails if a later release drops it or changes its kind.
 - **Only after a stable release.** The test takes `vX.Y.Z` or `next`, so leave `next` in place after a prerelease.
+- **After a prerelease, do not change the kind of a `next` line, and do not remove it.** The prerelease already shipped that setting with that kind, and nodes that installed it saved it in `node.json`. A later release with another kind could fail their upgrade, or drop the value. The test cannot catch it, because the line still says `next`. Treat the line as released until the stable release puts its tag on it.
 - **Check the list against the tag.** This prints every setting the tag's `install.sh` saves. Each one must have a line:
 
   ```bash
@@ -103,4 +105,20 @@ https://aerolvm-downloads.s3.us-east-1.amazonaws.com/aerolvm/<tag>/<file>
 - **The role can only write and list under `aerolvm/`, `deps/` and `tf-providers/`.** It cannot delete, and cannot touch any other prefix or bucket. Only a workflow run of `aerol-ai/microvm` for a `v*` tag can assume it (GitHub's token names the repository and the ref, not the workflow file); only people who can push tags or start workflows here can start such a run, and only the release workflow uses the role. Its policies are `setup/release-mirror/trust-policy.json` and `permissions-policy.json`.
 - **One-time setup** (already done for this repo): run `setup/release-mirror/create-role.sh` with AWS credentials that can manage IAM, then set the variable to the ARN it prints: `gh variable set AEROLVM_MIRROR_ROLE_ARN -R aerol-ai/microvm --body <arn>`. Running the script again updates the role in place.
 - **Third-party files** (CNI plugins, BuildKit, Firecracker, the Caddy package, workerd) live under `deps/<project>/<version>/` in the same bucket. They change only when `install.sh` pins a new version. The release workflow's `mirror` job copies any it lacks, after the release files (see step 3), and the `installer-and-harness` check flags a missing one on the pull request that bumps the pin.
+
+## A release that lists the merged pull requests twice
+
+A rerun uses the workflow file at the release's tag, and nothing can change an old tag's workflow. Tags up to v0.7.9 have no step that removes the list an earlier run added, so a rerun of their release job after its publish step ran adds the list a second time. On newer tags the step can also leave two lists, with a warning, when it finds text it did not expect. Fix the body by hand:
+
+```bash
+gh release view vX.Y.Z --json body --jq .body > body.md
+# Keep every line up to the first "**Full Changelog**" line, and that line.
+awk '{ print } /^\*\*Full Changelog\*\*: /{ exit }' body.md > fixed.md
+diff body.md fixed.md
+gh release edit vX.Y.Z --notes-file fixed.md
+```
+
+- **Why it works:** every list GitHub adds ends with a `**Full Changelog**` line, so the first such line closes the first list. A release with no merged pull requests gets only that line, and the second copy of it goes too.
+- **Read the diff before you save.** It must remove only the second list: a `## What's Changed` heading, `* ... in https://github.com/aerol-ai/microvm/pull/N` lines, maybe `## New Contributors` and its lines, and a last `**Full Changelog**` line, plus blank lines. If it removes anything you wrote, edit `fixed.md` by hand instead.
+- **Then sync the changelog** (step 4), because the notes changed.
 

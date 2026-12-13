@@ -9,7 +9,9 @@
 # setting cannot ship without this check.
 #
 # A new setting: add its line in the same change, with "next" as its
-# release. A "next" line may still change until that release ships.
+# release. A "next" line may still change until that release ships. A
+# prerelease ships it too: after one, keep the line's kind and keep the
+# line (RELEASING.md, step 5).
 #
 # After each stable release (RELEASING.md, step 5): replace "next" with
 # the release's tag. This prints the settings a tag's install.sh saves, to
