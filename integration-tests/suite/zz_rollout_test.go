@@ -920,9 +920,12 @@ func TestRolloutLive08ReleaseSourceAndFinalize(t *testing.T) {
 // skipped and cordoned, and status names the hand rollback. Once that has
 // run on W2, the leader lets it in too.
 //
-// The leader builds a new rollout's node list from gossip, so a worker that
-// is down at apply is not in the rollout at all. That is why W1 is stopped
-// at the pause, after the rollout took it in.
+// A worker that is down at apply never gets an upgrade turn. The leader
+// builds a new rollout's node list from gossip: once gossip has dropped the
+// worker, it is not in the rollout; just after it left, it is still listed
+// as down, so it is taken in and skipped at once at staging ("down when
+// staging started"). Neither is the skip this case checks. That is why W1
+// is stopped at the pause, after it was staged.
 func TestRolloutLive09SkippedNodesAfterRollback(t *testing.T) {
 	harness.Require(t, sc, "UC-658")
 	c, targets := requireRolloutLive(t)
@@ -963,6 +966,26 @@ func TestRolloutLive09SkippedNodesAfterRollback(t *testing.T) {
 		t.Fatalf("no canary worker and next worker to pick: %s", rolloutNodes(r))
 	}
 	t.Logf("W1 (down for its upgrade turn) %s, W2 (down for its rollback turn) %s", w1, w2)
+	handRollback := "sandboxd upgrade node " + rb.base + " --rollback --allow-unversioned 2>&1; echo exit=$?"
+	// If the case stops after the rollback but before W2 was put back, W2
+	// is left on D and cordoned, and case 10 and the next file stop at their
+	// start check. Put it back by hand, as status tells an operator to. Only
+	// then: before the rollback ends the cluster is mid-rollout, and one
+	// node's hand rollback would not fix that. Registered before the stops,
+	// so it runs after both restores (cleanups run last first).
+	t.Cleanup(func() {
+		r, _ := getRollout(t)
+		if r == nil || r.ID != created.ID || r.State != upgradewire.StateRolledBack || memberVersions(t, c)[w2] != rb.target {
+			return
+		}
+		t.Logf("CLEANUP: W2 %s still runs %s after the rollback; hand rollback to %s", w2, rb.target, rb.base)
+		if out := sshRoot(t, workers[w2], handRollback); !strings.Contains(out, "exit=0") {
+			t.Errorf("CLEANUP: hand rollback on %s:\n%s", w2, out)
+			return
+		}
+		waitMemberOn(t, c, w2, rb.base, 5*time.Minute)
+		waitLetBackIn(t, c, w2, rb.base)
+	})
 
 	restoreW1 := stopWorkerDaemon(t, c, workers[w1], w1)
 	if code, b := upgradeCall(t, http.MethodPost, upgradewire.ClusterUpgradeResumePath, nil); code != http.StatusOK {
@@ -1020,15 +1043,32 @@ func TestRolloutLive09SkippedNodesAfterRollback(t *testing.T) {
 		t.FailNow()
 	}
 	waitMemberOn(t, c, w2, rb.target, 2*time.Minute)
+	// The API answers from ingress-1, which asks a server for each node's
+	// cordon and answers "not cordoned" when that one lookup fails
+	// (Agent.IsNodeDrained). So one such answer is not a lost cordon: fail
+	// only on two in a row (reads are 4 s apart). The rollout record comes
+	// from the leader and has no such gap.
+	uncordoned := 0
 	holdRollout(t, 30*time.Second, func(r *upgradewire.Rollout) string {
 		if n := rolloutNode(r, w2); n.State != upgradewire.NodeSkipped {
 			return fmt.Sprintf("W2 %s, back on %s, became %s", w2, rb.target, n.State)
 		}
-		if m, ok := memberView(t, c, w2); !ok || !m.Drained {
-			return fmt.Sprintf("W2 %s, back on %s, is not cordoned (listed: %v)", w2, rb.target, ok)
+		m, ok := memberView(t, c, w2)
+		if ok && m.Drained {
+			uncordoned = 0
+			return ""
 		}
+		if uncordoned++; uncordoned >= 2 {
+			return fmt.Sprintf("W2 %s, back on %s, is not cordoned in %d reads in a row (listed: %v)", w2, rb.target, uncordoned, ok)
+		}
+		t.Logf("W2 %s read as not cordoned once (listed: %v); reading again", w2, ok)
 		return ""
 	})
+	if uncordoned > 0 { // the window ended on a single miss: read once more
+		if m, ok := memberView(t, c, w2); !ok || !m.Drained {
+			t.Fatalf("W2 %s, back on %s, is not cordoned in 2 reads in a row (listed: %v)", w2, rb.target, ok)
+		}
+	}
 	// TODO(fix/cluster-rollout-cordon-owner): that PR makes status say why a
 	// node back on the new build stays cordoned. Check its words here once
 	// it lands. Until then this checks the parts that stay: the node's row
@@ -1039,7 +1079,7 @@ func TestRolloutLive09SkippedNodesAfterRollback(t *testing.T) {
 	}
 
 	// The hand rollback status names, run on W2. Then the leader lets it in.
-	out := sshRoot(t, workers[w2], "sandboxd upgrade node "+rb.base+" --rollback --allow-unversioned 2>&1; echo exit=$?")
+	out := sshRoot(t, workers[w2], handRollback)
 	if !strings.Contains(out, "exit=0") {
 		t.Fatalf("hand rollback on %s:\n%s", w2, out)
 	}
@@ -1075,6 +1115,7 @@ func TestRolloutLive10ApplyAfterFailedRollbackGoesForward(t *testing.T) {
 	if len(workers) < 2 {
 		t.Skipf("needs 2 SSH-reachable live workers, have %d", len(workers))
 	}
+	requireGoForward(t, c)
 	code, b := upgradeCall(t, http.MethodPost, upgradewire.ClusterUpgradePath, rollbackApply())
 	if code != http.StatusCreated {
 		t.Fatalf("apply %s = %d %s, want a new rollout", rb.target, code, b)
@@ -1082,14 +1123,6 @@ func TestRolloutLive10ApplyAfterFailedRollbackGoesForward(t *testing.T) {
 	var created upgradewire.Rollout
 	if err := json.Unmarshal(b, &created); err != nil {
 		t.Fatalf("decode the apply answer: %v: %s", err, b)
-	}
-	// Going forward needs cluster version 28 (rolloutForwardFSMOpsVersion
-	// in internal/cluster/fsm_rollout.go). Below it the leader refuses the
-	// second apply with 409 cluster_version, on purpose. The rule follows
-	// raftServersSupport: 0 means no active version was written yet, and
-	// then the servers' own builds decide (this tree's, which have 28).
-	if v := created.ActiveFSMOpsVersion; v > 0 && v < 28 {
-		t.Fatalf("the active cluster version is %d, below 28: this cluster cannot go forward after a failed rollback", v)
 	}
 	r := waitRollout(t, 40*time.Minute, "done", inState(upgradewire.StateDone, upgradewire.StateFailed))
 	if r.State != upgradewire.StateDone {
@@ -1229,6 +1262,52 @@ func prepRollbackCases(t *testing.T, c *harness.Client) {
 			uploadBuild(t, rb.target, rb.dir, rb.files)
 			break
 		}
+	}
+}
+
+// requireGoForward fails case 10 before it applies anything when this
+// cluster cannot go forward after a failed rollback. That needs cluster
+// version 28 (rolloutForwardFSMOpsVersion in internal/cluster/fsm_rollout.go);
+// below it the leader refuses the second apply with 409 cluster_version, on
+// purpose. Checked after the first apply, a refusal would leave the cluster
+// mid-rollout. The rule is raftServersSupport's
+// (internal/cluster/active_version.go): the active version decides once it
+// is written; while it is 0, every Raft server's own build decides. The
+// last rollout's view carries the active version; with no rollout yet, the
+// member list carries each server's.
+func requireGoForward(t *testing.T, c *harness.Client) {
+	t.Helper()
+	const forwardFV = 28
+	if r, _ := getRollout(t); r != nil && r.ActiveFSMOpsVersion > 0 {
+		if r.ActiveFSMOpsVersion < forwardFV {
+			t.Fatalf("the active cluster version is %d, below %d: this cluster cannot go forward after a failed rollback", r.ActiveFSMOpsVersion, forwardFV)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var resp struct {
+		Members []struct {
+			NodeID        string `json:"node_id"`
+			Voter         bool   `json:"voter"`
+			FSMOpsVersion int    `json:"fsm_ops_version"`
+		} `json:"members"`
+	}
+	if err := c.GetJSON(ctx, "/v1/cluster/members", &resp); err != nil {
+		t.Fatalf("GET /v1/cluster/members: %v", err)
+	}
+	voters := 0
+	for _, m := range resp.Members {
+		if !m.Voter {
+			continue
+		}
+		voters++
+		if m.FSMOpsVersion < forwardFV {
+			t.Fatalf("no active cluster version yet, and server %s runs cluster version %d, below %d: this cluster cannot go forward after a failed rollback", m.NodeID, m.FSMOpsVersion, forwardFV)
+		}
+	}
+	if voters == 0 {
+		t.Fatal("no Raft voter in /v1/cluster/members: cannot tell whether this cluster can go forward")
 	}
 }
 
