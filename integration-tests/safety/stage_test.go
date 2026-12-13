@@ -15,6 +15,8 @@ import (
 	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
+	"go/scanner"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -72,6 +74,51 @@ func TestNoScpUploadsToNodes(t *testing.T) {
 	}
 	if len(bad) > 0 {
 		t.Fatalf("scp uploads to a node (use stage_to_node from lib/stage.sh, which goes through S3):\n  %s", strings.Join(bad, "\n  "))
+	}
+}
+
+// TestNoScpInTheGoSuite is the same tripwire for the live suite's Go code
+// (suite/, with harness/ and sims/). A case puts files on a node with
+// stageOnNode (scripts/stage-to-node.sh, through S3). The guard above reads
+// only .sh files, so an exec.Command("scp", …) or an "scp …" shell string in
+// a case got past it. It reads every Go string, raw strings too, and skips
+// comments. No case needs scp today, so a download is refused as well: read
+// a node's file with ssh instead.
+func TestNoScpInTheGoSuite(t *testing.T) {
+	root := integrationDir(t)
+	var bad []string
+	err := filepath.WalkDir(filepath.Join(root, "suite"), func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
+			return err
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		fset := token.NewFileSet()
+		var s scanner.Scanner
+		s.Init(fset.AddFile(path, -1, len(src)), src, nil, 0) // mode 0 skips comments
+		for {
+			pos, tok, lit := s.Scan()
+			if tok == token.EOF {
+				return nil
+			}
+			if tok != token.STRING {
+				continue
+			}
+			// "scp" alone is exec.Command's program; "scp -q a b" is a
+			// shell string (sshRoot, bash -c).
+			if v, err := strconv.Unquote(lit); err == nil && scpCall.MatchString(v) {
+				rel, _ := filepath.Rel(root, path)
+				bad = append(bad, rel+":"+strconv.Itoa(fset.Position(pos).Line)+": "+lit)
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bad) > 0 {
+		t.Fatalf("scp in the Go suite (put files on a node with stageOnNode, which goes through S3):\n  %s", strings.Join(bad, "\n  "))
 	}
 }
 
