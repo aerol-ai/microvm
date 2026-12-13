@@ -426,7 +426,7 @@ func TestRefreshEndsAPromptingCredentialHelper(t *testing.T) {
 				// Only a process of this run has the marker in its command line.
 				if f := strings.Fields(line); len(f) > 0 {
 					if n, err := strconv.Atoi(f[0]); err == nil {
-						_ = syscall.Kill(n, syscall.SIGKILL)
+						killIfStillMarked(n, marker+"-helper")
 					}
 				}
 			}
@@ -444,6 +444,62 @@ func TestRefreshEndsAPromptingCredentialHelper(t *testing.T) {
 				t.Errorf("no %q:\n%s", tr.down, log)
 			}
 		})
+	}
+}
+
+// killIfStillMarked sends SIGKILL to pid only while its command line still
+// holds mark. The PID comes from a process list taken earlier: by now that
+// process may have ended and its PID gone to another, which is not ours to
+// kill.
+func killIfStillMarked(pid int, mark string) {
+	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-ww", "-o", "command=").Output()
+	if err == nil && strings.Contains(string(out), mark) {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+}
+
+// killIfStillMarked kills a process that still holds the mark, and leaves
+// one that does not (a PID that went to another process) alone.
+func TestKillIfStillMarkedLeavesAnotherProcessAlone(t *testing.T) {
+	needTools(t, "ps", "sleep")
+	mark := fmt.Sprintf("kill-if-marked-%d-%d", os.Getpid(), time.Now().UnixNano())
+	// start runs a process and reports its end on the channel. (A killed
+	// process that is not waited for still answers signal 0, so ending is
+	// read from Wait.)
+	start := func(args ...string) (int, <-chan error) {
+		cmd := exec.Command(args[0], args[1:]...)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		t.Cleanup(func() { _ = cmd.Process.Kill() })
+		return cmd.Process.Pid, done
+	}
+	// The mark is in bash's command line; sleep is not its last command, so
+	// bash stays (it does not exec sleep).
+	marked, markedEnd := start("bash", "-c", "sleep 30; : "+mark)
+	other, otherEnd := start("sleep", "30")
+	for i := 0; i < 50; i++ { // until bash has started and ps shows the mark
+		if out, _ := exec.Command("ps", "-p", strconv.Itoa(marked), "-ww", "-o", "command=").Output(); strings.Contains(string(out), mark) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	killIfStillMarked(marked, mark)
+	killIfStillMarked(other, mark)
+	select {
+	case err := <-markedEnd:
+		if err == nil || !strings.Contains(err.Error(), "killed") {
+			t.Errorf("the marked process ended with %v, want killed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Errorf("the marked process is still running")
+	}
+	select {
+	case err := <-otherEnd:
+		t.Errorf("the process without the mark was stopped (%v): its PID was not ours to kill", err)
+	case <-time.After(500 * time.Millisecond):
 	}
 }
 

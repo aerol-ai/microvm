@@ -1292,7 +1292,7 @@ func requireGoForward(t *testing.T, c *harness.Client) {
 		}
 		err := c.GetJSON(ctx, "/v1/cluster/members", &resp)
 		return resp.Members, err
-	}, 5, 3*time.Second)
+	}, time.Sleep)
 	if err != nil {
 		t.Fatalf("%v: cannot tell whether this cluster can go forward", err)
 	}
@@ -1311,24 +1311,35 @@ type raftMember struct {
 	FSMOpsVersion int    `json:"fsm_ops_version"`
 }
 
+// voterReads and voterReadWait bound how often readRaftVoters reads a
+// member list with no voter: at most 12 s of waits before the case stops.
+const (
+	voterReads    = 5
+	voterReadWait = 3 * time.Second
+)
+
 // readRaftVoters reads the member list until it names a Raft voter, at
-// most tries times, wait apart, and returns the voters. Only a Raft server
-// knows who votes. The node the suite talks to asks a server for the list;
-// when that call fails, the node answers from its own gossip view, which
-// marks no voter (Agent.Members in internal/cluster/agent.go). So one list
-// with no voter does not mean the cluster has none, and stopping the case
-// on it would end a paid run for nothing. The error says what each read
+// most voterReads times, voterReadWait apart (sleep waits; the test gives
+// a fake), and returns the voters. Only a Raft server knows who votes. The
+// node the suite talks to asks a server for the list; when that call
+// fails, the node answers from its own gossip view, which marks no voter
+// (Agent.Members in internal/cluster/agent.go). So one list with no voter
+// does not mean the cluster has none, and stopping the case on it would
+// end a paid run for nothing. A failed read stops at once: GetJSON has
+// already retried what a restarting node gives (502, 503, 504, a refused
+// or reset connection), and the rest (401, 404, a body that is not the
+// list) does not change on another read. The error says what each read
 // gave.
-func readRaftVoters(read func() ([]raftMember, error), tries int, wait time.Duration) ([]raftMember, error) {
+func readRaftVoters(read func() ([]raftMember, error), sleep func(time.Duration)) ([]raftMember, error) {
 	var reads []string
-	for i := 1; i <= tries; i++ {
+	for i := 1; i <= voterReads; i++ {
 		if i > 1 {
-			time.Sleep(wait)
+			sleep(voterReadWait)
 		}
 		members, err := read()
 		if err != nil {
 			reads = append(reads, fmt.Sprintf("read %d: %v", i, err))
-			continue
+			return nil, fmt.Errorf("reading /v1/cluster/members failed (%s)", strings.Join(reads, "; "))
 		}
 		var voters []raftMember
 		ids := make([]string, 0, len(members))
@@ -1343,43 +1354,57 @@ func readRaftVoters(read func() ([]raftMember, error), tries int, wait time.Dura
 		}
 		reads = append(reads, fmt.Sprintf("read %d: %d members, none marked voter [%s]", i, len(members), strings.Join(ids, " ")))
 	}
-	return nil, fmt.Errorf("no Raft voter in /v1/cluster/members after %d reads, %s apart (%s)", tries, wait, strings.Join(reads, "; "))
+	return nil, fmt.Errorf("no Raft voter in /v1/cluster/members after %d reads, %s apart (%s)", voterReads, voterReadWait, strings.Join(reads, "; "))
 }
 
 // TestReadRaftVotersReadsAgainAfterAGossipAnswer holds readRaftVoters
-// offline, with a fake member list: a list from gossip (no voter) or a
-// failed read is read again, and the error names what every read gave.
-// CI runs it (test.yml, "Compile the live suite and run its offline
-// guards").
+// offline, with a fake member list and a fake sleep: a list from gossip
+// (no voter) is read again, up to 5 times, 3 s apart, with no wait before
+// the first read; a failed read stops at once; and the error names what
+// every read gave. CI runs it (test.yml, "Compile the live suite and run
+// its offline guards").
 func TestReadRaftVotersReadsAgainAfterAGossipAnswer(t *testing.T) {
 	server := []raftMember{{NodeID: "server-1", Voter: true, FSMOpsVersion: 28}, {NodeID: "ingress-1", FSMOpsVersion: 28}}
 	gossip := []raftMember{{NodeID: "server-1", FSMOpsVersion: 28}, {NodeID: "ingress-1", FSMOpsVersion: 28}}
+	var page struct{ Members []raftMember }
+	notJSON := json.Unmarshal([]byte("<html>bad gateway</html>"), &page) // the error GetJSON gives
 	type answer struct {
 		members []raftMember
 		err     error
 	}
+	read, wait := "read", "sleep 3s"
 	for _, tc := range []struct {
 		name      string
 		answers   []answer
-		reads     int
+		events    []string
 		wantVoter string
 		wantErr   []string
 	}{
-		{name: "a server's answer at once", answers: []answer{{members: server}}, reads: 1, wantVoter: "server-1"},
-		{name: "gossip, then a server's answer", answers: []answer{{members: gossip}, {members: gossip}, {members: server}}, reads: 3, wantVoter: "server-1"},
-		{name: "a failed read, then a server's answer", answers: []answer{{err: fmt.Errorf("status 502")}, {members: server}}, reads: 2, wantVoter: "server-1"},
-		{name: "never a voter", answers: []answer{{members: gossip}, {err: fmt.Errorf("status 502")}, {members: gossip}}, reads: 3,
-			wantErr: []string{"after 3 reads", "read 1: 2 members, none marked voter [server-1 ingress-1]", "read 2: status 502", "read 3: 2 members"}},
+		{name: "a server's answer at once", answers: []answer{{members: server}},
+			events: []string{read}, wantVoter: "server-1"},
+		{name: "gossip, then a server's answer", answers: []answer{{members: gossip}, {members: gossip}, {members: server}},
+			events: []string{read, wait, read, wait, read}, wantVoter: "server-1"},
+		{name: "a 401 stops at once", answers: []answer{{err: fmt.Errorf("GET /v1/cluster/members: status 401: unauthorized")}},
+			events: []string{read}, wantErr: []string{"read 1: GET /v1/cluster/members: status 401"}},
+		{name: "a body that is not the list stops at once", answers: []answer{{err: notJSON}},
+			events: []string{read}, wantErr: []string{"read 1: " + notJSON.Error()}},
+		{name: "gossip, then a 404", answers: []answer{{members: gossip}, {err: fmt.Errorf("GET /v1/cluster/members: status 404: not found")}},
+			events: []string{read, wait, read}, wantErr: []string{"read 1: 2 members, none marked voter [server-1 ingress-1]", "read 2: GET /v1/cluster/members: status 404"}},
+		{name: "never a voter", answers: []answer{{members: gossip}},
+			events:  []string{read, wait, read, wait, read, wait, read, wait, read},
+			wantErr: []string{"after 5 reads, 3s apart", "read 1: 2 members, none marked voter [server-1 ingress-1]", "read 5: 2 members"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var events []string
 			n := 0
 			voters, err := readRaftVoters(func() ([]raftMember, error) {
+				events = append(events, read)
 				a := tc.answers[min(n, len(tc.answers)-1)]
 				n++
 				return a.members, a.err
-			}, 3, 0)
-			if n != tc.reads {
-				t.Errorf("read the list %d times, want %d", n, tc.reads)
+			}, func(d time.Duration) { events = append(events, "sleep "+d.String()) })
+			if !slices.Equal(events, tc.events) {
+				t.Errorf("reads and waits %v, want %v", events, tc.events)
 			}
 			if tc.wantErr == nil {
 				if err != nil || len(voters) != 1 || voters[0].NodeID != tc.wantVoter {
