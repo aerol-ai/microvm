@@ -15,12 +15,12 @@ timeline
     September 2026 : 3 releases : v0.5.6 to v0.6.0
     October 2026 : 8 releases : v0.6.1 to v0.6.8
     November 2026 : 13 releases : v0.6.9 to v0.7.7
-    December 2026 : 2 releases : v0.7.8 to v0.7.9
+    December 2026 : 3 releases : v0.7.8 to v0.7.10
 ```
 
 | Release line | Releases | Dates | Latest |
 |---|---|---|---|
-| [0.7](#07-release-line) | 10 | Nov 10, 2026 to Dec 12, 2026 | [v0.7.9](#v079-firecracker-v118-on-kvm-servers-and-new-installs-run-without-root) |
+| [0.7](#07-release-line) | 11 | Nov 10, 2026 to Dec 13, 2026 | [v0.7.10](#v0710-safer-cluster-upgrades-and-rollbacks-and-auto-import-fixes) |
 | [0.6](#06-release-line) | 14 | Sep 28, 2026 to Nov 9, 2026 | [v0.6.13](#v0613-cluster-writes-that-never-hang-creates-right-after-a-leader-change-and-a-mirror-fallback-for-terraform-nodes) |
 | [0.5](#05-release-line) | 7 | Jun 1, 2026 to Sep 28, 2026 | [v0.5.7](#v057-dependency-updates) |
 | [0.4](#04-release-line) | 1 | May 28, 2026 | [v0.4.1](#v041-firecracker-runtime-wiring) |
@@ -29,6 +29,33 @@ timeline
 | [0.1](#01-release-line) | 8 | May 8, 2026 to May 16, 2026 | [v0.1.7](#v017-daytona-and-e2b-compatibility-snapshots-image-builds) |
 
 ## 0.7 release line
+
+### v0.7.10: safer cluster upgrades and rollbacks, and auto-import fixes
+
+*December 13, 2026* · [Full notes](https://github.com/aerol-ai/microvm/releases/tag/v0.7.10)
+
+This release fixes cluster upgrades, rollbacks and auto-import.
+
+> **Most rollout fixes help your next upgrade, not this one.** They start when the cluster's active version reaches v0.7.10. The active version is the set of cluster changes every server has agreed to use. `aerolvm upgrade status` shows it once a rollout has run, and `GET /v1/cluster/members` shows it as `active_fsm_ops_version` (29 for v0.7.10). It moves when a rollout to v0.7.10 finalizes (with `--hold`, when you run `aerolvm upgrade finalize`). If you upgrade by hand, it moves once every Raft server, down ones too, and every live node runs v0.7.10.
+
+- **A server too old for its cluster refuses to start.** A cluster server whose build is older than the cluster's active version now stops before it votes, applies or serves. Its log names the active version and the release to install. With the v0.7.10 systemd unit, systemd and the health check timer leave it stopped. On Kubernetes, the pod goes into CrashLoopBackOff. The check is in the v0.7.10 binary, so it guards later downgrades. It cannot stop an older binary, such as v0.7.9.
+- **The active version waits for every Raft server.** The leader no longer turns on new cluster changes while a server is down but still part of Raft. On a server, `sudo sandboxd upgrade node` (from v0.7.10 on) refuses a release below the active version. It asks the running `sandboxd`, so it checks only while `sandboxd` runs. Worker and ingress nodes are not checked.
+- **Rollouts keep your cordons.** Once the active version is v0.7.10, a cordon or uncordon you give a node while a rollout runs stays as you set it, also across a leader change. After a rollback, the leader takes the rollout's cordon off a skipped node once that node is back on the version the cluster went back to. That needs a leader on v0.7.10 or later, so it helps rollbacks from later releases, not a rollback of this upgrade.
+- **You can go forward after a failed rollback.** Once the active version is v0.7.10, running the same `aerolvm upgrade apply` again after a failed rollback moves the cluster forward. Before, it failed again on every node.
+- **`aerolvm upgrade plan` shows the order and pause the leader uses.** It puts Raft servers that do not vote with the servers, and leaves out a deleted server that Raft still lists. The server order needs a server on v0.7.10. Asked through a worker or an older server, plan guesses as before and says so.
+
+**Before you upgrade:**
+
+- **One rollout change starts before the active version moves.** Once the servers run v0.7.10, running the same `aerolvm upgrade apply` after a failed rollback answers 409 `cluster_version` until the active version is v0.7.10. Finish with `aerolvm upgrade rollback` first.
+- **The new systemd unit comes with the release's host setup.** `aerolvm upgrade apply` and the installer write it. `sudo sandboxd upgrade node` writes it only when you pass the `--sha256` for `release.json` and leave out `--skip-host-apply`. Ansible does not install `sandboxd`, so it does not change the unit.
+- **From now on, a server below the active version stays stopped.** This cannot happen during this upgrade. It matters later, when a newer release is active and an older build, v0.7.10 or later, is put back on a server. That server exits with status 78. Install the release its log names, then start `sandboxd` (on Kubernetes, `helm upgrade --version`). On a mixed node (the default role), its worker and ingress parts stop too. If more than half of the voting servers refuse, the cluster has no quorum until you upgrade them. An older build such as v0.7.9 has no check and starts anyway.
+- **New fields and changed output.** `GET /v1/cluster/members` has two new fields, `raft_servers` and `active_fsm_ops_version`. The rollout status has `keeps_operator_cordons`. `aerolvm upgrade rollback --wait` now lists the nodes that were down and missed the rollback. `aerolvm upgrade plan -o json` gives skipped nodes an `order` and `batch`, so later nodes' numbers shift. Check scripts that read this output.
+- **Auto-import users: check two settings before you upgrade.** With auto-import on, `sandboxd` now refuses to start when:
+  - the registry host is not a plain host name (it holds a `/` or a space), or is empty. The host is `SB_MIRROR_PUSH_HOST`, or `SB_IMAGE_DISTRIBUTION_AOCR_HOST` when that is empty. The second defaults to `aocr.aerol.ai`, so it is empty only if you cleared both.
+  - `SB_AUTO_IMPORT_RETENTION_SUFFIX` does not match AOCR's rule: `--` followed by lowercase letters and digits, in groups split by single dashes, under 128 characters. The default (`--idle-90d`) and the `--idle-7d` example pass.
+
+  With auto-import off, neither is checked.
+- **Auto-import users: expect one retry of the whole queue.** After the upgrade, each node tries every queued sandbox again: one AOCR call each, and one Raft spec write for each import that succeeds, 4 at a time by default (`SB_AUTO_IMPORT_MAX_IN_FLIGHT`).
 
 ### v0.7.9: Firecracker v1.18 on KVM servers, and new installs run without root
 
