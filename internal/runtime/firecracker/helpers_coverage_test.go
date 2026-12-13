@@ -37,8 +37,12 @@ func TestFromDaemonConfig(t *testing.T) {
 
 		FirecrackerSnapshotIOCgroup:       true,
 		FirecrackerSnapshotIOMemoryHighMB: 256,
+		FirecrackerHandshakeTimeout:       30 * time.Second,
 	}
 	got := FromDaemonConfig(c)
+	if got.HandshakeTimeout != 30*time.Second {
+		t.Fatalf("HandshakeTimeout = %v, want the daemon's 30s", got.HandshakeTimeout)
+	}
 	if got.FirecrackerBinary != c.FirecrackerBinary ||
 		got.KernelImage != c.FirecrackerKernelImage ||
 		got.RunDir != c.FirecrackerRunDir ||

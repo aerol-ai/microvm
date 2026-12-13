@@ -250,6 +250,34 @@ On a cluster, set `with_firecracker = true` and a bare-metal `instance_type` on 
 
 For how the VMs, snapshots and networking work inside, see [Firecracker architecture](/firecracker-architecture/).
 
+## If something goes wrong
+
+### A create fails with `vsock handshake` on a slow server
+
+Every create, or every template build, fails with an error like this one (the numbers can differ):
+
+```text
+firecracker runtime: vsock handshake: vsock dial cid=3 port=1024: context deadline exceeded (last error: …); the guest agent did not answer within 5s: raise SB_FIRECRACKER_HANDSHAKE_TIMEOUT for slow hosts, such as a server that runs inside another VM (nested KVM)
+```
+
+Releases before this setting do not name it in the error, and have no setting to raise. Upgrade first.
+
+After the server starts a VM, it waits for the agent inside the VM to answer. By default it waits 5 seconds. A server that is itself a VM (nested KVM, as on many VPS plans) can take longer than that to boot a VM, so every create fails.
+
+To give it more time, add `SB_FIRECRACKER_HANDSHAKE_TIMEOUT` to your own settings file (see [Keep your own settings](/getting-started/installer-options/#keep-your-own-settings)), then restart `sandboxd`:
+
+```bash
+echo 'SB_FIRECRACKER_HANDSHAKE_TIMEOUT=30s' | sudo tee -a /etc/sandboxd/local.env
+sudo systemctl restart sandboxd
+```
+
+- Use a time above `0` and up to `2m`, such as `15s` or `30s`. With any other value, `sandboxd` does not start, and its log says why.
+- A VM that answers in time starts just as fast as before. The server only waits longer for a VM that has not answered yet.
+- The same wait covers every VM start: a create, a template build, a start after a stop, and a warm VM handed to a create.
+- On Kubernetes, set `worker.extraEnv.SB_FIRECRACKER_HANDSHAKE_TIMEOUT: "30s"` in the Helm chart and replace the worker pods.
+
+If creates still fail after you raise it, the VM may not boot at all. Read the server's log with `sudo journalctl -u sandboxd -n 100`.
+
 ## Next steps
 
 - [Choose a runtime](/choose-isolation/): compare every runtime and pick one per sandbox.

@@ -1466,6 +1466,13 @@ type Config struct {
 	// template's clock/entropy for a little longer.
 	// SB_FIRECRACKER_SNAPSHOT_POST_RESUME_TIMEOUT.
 	FirecrackerSnapshotPostResumeTimeout time.Duration
+	// FirecrackerHandshakeTimeout is how long the driver waits for a VM's
+	// guest agent to give its first answer over vsock (the handshake
+	// after a boot, a start or a warm claim). Default 5s, the fixed bound
+	// it had before. A server that runs inside another VM (nested KVM)
+	// can boot a guest slower than that (issue #1499).
+	// SB_FIRECRACKER_HANDSHAKE_TIMEOUT; loadFirecrackerHandshakeTimeout.
+	FirecrackerHandshakeTimeout time.Duration
 
 	// FirecrackerVMMPoolEnabled gates the Phase 4 warm-VMM pool. The pool
 	// is fully wired: pkg/daemon constructs it, runs the refill goroutine,
@@ -3215,6 +3222,9 @@ func load(keyTool bool) (Config, error) {
 	if cfg.FirecrackerTemplateOverlayGB < 0 || cfg.FirecrackerTemplateOverlayGB > 1024 {
 		return Config{}, errors.New("SB_FIRECRACKER_TEMPLATE_OVERLAY_GB must be between 0 (template sandboxes keep a read-only root) and 1024")
 	}
+	if err := cfg.loadFirecrackerHandshakeTimeout(); err != nil {
+		return Config{}, err
+	}
 	if err := validateFirecrackerBackend(cfg); err != nil {
 		return Config{}, err
 	}
@@ -4699,6 +4709,39 @@ func (c *Config) loadReadyLeaderGrace() error {
 		return fmt.Errorf("SB_READY_LEADER_GRACE must be a positive duration such as 10s, got %q", v)
 	}
 	c.ReadyLeaderGrace = d
+	return nil
+}
+
+// DefaultFirecrackerHandshakeTimeout is FirecrackerHandshakeTimeout's
+// default: the fixed bound the handshake had before the setting, so a node
+// that does not set it waits exactly as long as before.
+const DefaultFirecrackerHandshakeTimeout = 5 * time.Second
+
+// MaxFirecrackerHandshakeTimeout caps SB_FIRECRACKER_HANDSHAKE_TIMEOUT. Why
+// two minutes: the daemon gives a whole restart of a failed sandbox two
+// minutes, and a cluster holds a create's placement for 120 s
+// (clustercreate.ReservationTTL), so a longer wait could not finish inside
+// them anyway. A guest that has not answered in two minutes is stuck, not
+// slow, and each second it waits holds the VM's memory and network slot
+// while its caller waits too. The cap also catches a unit slip, such as
+// 30m for 30s.
+const MaxFirecrackerHandshakeTimeout = 2 * time.Minute
+
+// loadFirecrackerHandshakeTimeout reads SB_FIRECRACKER_HANDSHAKE_TIMEOUT
+// strictly. The lenient getEnvDuration would turn a typo into the 5 s
+// default, so an operator who raised it for a slow host would still see
+// every boot fail, with nothing to say why.
+func (c *Config) loadFirecrackerHandshakeTimeout() error {
+	c.FirecrackerHandshakeTimeout = DefaultFirecrackerHandshakeTimeout
+	v := strings.TrimSpace(os.Getenv("SB_FIRECRACKER_HANDSHAKE_TIMEOUT"))
+	if v == "" {
+		return nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 || d > MaxFirecrackerHandshakeTimeout {
+		return fmt.Errorf("SB_FIRECRACKER_HANDSHAKE_TIMEOUT must be a duration above 0 and at most %s, such as 30s, got %q", MaxFirecrackerHandshakeTimeout, v)
+	}
+	c.FirecrackerHandshakeTimeout = d
 	return nil
 }
 
