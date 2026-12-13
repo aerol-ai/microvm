@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -304,6 +305,11 @@ func autoImportRequestFromSpec(spec *models.CreateSandboxRequest) (AutoImportReq
 	if host == "" || repo == "" {
 		return AutoImportRequest{}, false
 	}
+	if tag == "" {
+		// The ref names a digest and no tag. AOCR refuses an import with
+		// no tag, so the copy is named by the digest it holds.
+		tag = digestImportTag(spec.ImageDigest)
+	}
 	return AutoImportRequest{
 		UpstreamHost:   host,
 		UpstreamRepo:   repo,
@@ -326,8 +332,9 @@ func autoImportRequestFromSpec(spec *models.CreateSandboxRequest) (AutoImportReq
 // "latest" points at it, the same as for a tag the caller writes. "latest"
 // is used because Docker reads it into a bare name, so the caller did name
 // it, and the request is the one "ghcr.io/org/app:latest" already sends.
-// A digest alone names no tag, so it keeps none: "latest" there would be a
-// tag the caller never wrote.
+// A digest alone gets no tag here: "latest" there would be a tag the caller
+// never wrote. autoImportRequestFromSpec names that copy by its digest
+// instead (digestImportTag).
 //
 // It reads the ref with docker.ParseRegistryRepo, the one reading the
 // pull, its credential and the tenant checks share, so a ref names the
@@ -359,6 +366,36 @@ func parseUpstreamFromRegistryRef(registryRef, image string) (host, repo, tag st
 	// Hosts are case-insensitive. The mirror matches them that way and AOCR
 	// files an import under the lower-case host, so send that.
 	return strings.ToLower(ref.Host), ref.Path, tag
+}
+
+// importDigestPattern is AOCR's DIGEST_PATTERN, for a digest already in
+// lower case: the only digests its import takes.
+var importDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// digestImportTag is the tag for a ref with a digest and no tag: "sha256-"
+// and the digest's 64 hex digits, in lower case (71 characters). Unlike
+// "latest", it names the content itself.
+//
+// It is made from the request's digest (the spec's ImageDigest), not the
+// digest written in the ref. AOCR fetches the manifest at the request's
+// digest and uses the tag only to name the copy, so this way the tag names
+// what AOCR copied. The two digests can differ: the registry ref is the
+// name as the caller wrote it, and nothing checks its digest against
+// image_digest (a caller can set image_registry_ref, and a spec stored
+// before #83 can pair a multi-arch index in the ref with one platform's
+// manifest in image_digest). Named by the ref, that platform copy would
+// carry the index's name, and sandboxes on two platforms would move one
+// tag back and forth between their two copies.
+//
+// Lower case, because AOCR fetches the digest in lower case: two spellings
+// of one digest name one copy. A digest that is not sha256 gets no tag.
+// AOCR refuses its digest anyway, so nothing changes for it.
+func digestImportTag(digest string) string {
+	d := strings.ToLower(digest)
+	if !importDigestPattern.MatchString(d) {
+		return ""
+	}
+	return "sha256-" + strings.TrimPrefix(d, "sha256:")
 }
 
 // AutoImportDisabledError is returned by callsites that want to distinguish

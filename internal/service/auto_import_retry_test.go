@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -386,33 +387,114 @@ func TestReconciler_CatchingUpServerKeepsRowPending(t *testing.T) {
 // An imported tag over the registry limit can never be imported: the row is
 // dropped with one warning, AOCR is never called, and the spec is untouched.
 func TestReconciler_TooLongTagDropsRowOnce(t *testing.T) {
+	const dgst = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("import endpoint hit for a tag past the limit")
+	}))
+	defer srv.Close()
+	for _, tc := range []struct {
+		name, image, digest string
+		// suffix is the configured suffix when set; validImportCfg's otherwise.
+		suffix string
+	}{
+		{name: "long tag", image: "ghcr.io/aerol-ai/sandbox:" + strings.Repeat("t", 120)}, // 120 + "--idle-90d" = 130
+		// A digest alone is imported as "sha256-<hex>", 71 characters.
+		// 71 + 58 = 129.
+		{name: "digest only, 58-character suffix", image: "ghcr.io/aerol-ai/sandbox@" + dgst, digest: dgst, suffix: "--" + strings.Repeat("a", 56)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validImportCfg(srv.URL)
+			if tc.suffix != "" {
+				cfg.RetentionSuffix = tc.suffix
+			}
+			imp, err := NewAutoImporter(cfg)
+			if err != nil {
+				t.Fatalf("importer: %v", err)
+			}
+			spec := eligibleSpec()
+			spec.Image = tc.image
+			spec.ImageRegistryRef = spec.Image
+			if tc.digest != "" {
+				spec.ImageDigest = tc.digest
+			}
+			store := newFakeStore()
+			store.seed("sb-1", true)
+			var logs bytes.Buffer
+			r := NewAutoImportReconciler(imp, store, &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": spec}}, slog.New(slog.NewTextHandler(&logs, nil)), 1)
+			mut := &markImportedSpy{}
+			r.SetSpecMutator(mut)
+			for sweep := 1; sweep <= 2; sweep++ {
+				if _, err := r.RunOnce(context.Background()); err != nil {
+					t.Fatalf("sweep %d: %v", sweep, err)
+				}
+			}
+			if store.pending["sb-1"] || mut.calls != 0 {
+				t.Fatalf("pending=%v writes=%d, want the row dropped and no spec write", store.pending["sb-1"], mut.calls)
+			}
+			if n := strings.Count(logs.String(), "imported tag would be too long"); n != 1 {
+				t.Fatalf("%d warnings over two sweeps, want 1:\n%s", n, logs.String())
+			}
+		})
+	}
+}
+
+// A ref with a digest and no tag is imported under "sha256-<hex>", made
+// from the request's digest. The fake AOCR checks the tag with
+// ImportAPI.ts's TAG_PATTERN (it refused the empty tag sent before) and
+// builds target_ref from the request as ImportAPI.ts does, so the reply
+// must pass the exact target_ref check for the spec to get the copy's ref.
+func TestReconciler_DigestOnlyRefImportsUnderDigestTag(t *testing.T) {
+	const dgstHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const dgst = "sha256:" + dgstHex
+	const wantRef = "aocr.aerol.ai/cluster/cl-prod-us-east/_imported/ghcr.io/org/app:sha256-" + dgstHex + "--idle-90d"
+	aocrTagPattern := regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+	var mu sync.Mutex
+	var got importBody
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body importBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		got = body
+		mu.Unlock()
+		if !aocrTagPattern.MatchString(body.UpstreamTag) {
+			http.Error(w, `{"error":"invalid upstream_tag"}`, http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(importResponse{Imported: true, Digest: strings.ToLower(body.UpstreamDigest),
+			TargetRef: "cluster/" + body.ClusterID + "/_imported/" + strings.ToLower(body.UpstreamHost) + "/" + body.UpstreamRepo + ":" + body.UpstreamTag + body.TargetTagSuffix})
 	}))
 	defer srv.Close()
 	imp, err := NewAutoImporter(validImportCfg(srv.URL))
 	if err != nil {
 		t.Fatalf("importer: %v", err)
 	}
-	spec := eligibleSpec()
-	spec.Image = "ghcr.io/aerol-ai/sandbox:" + strings.Repeat("t", 120) // 120 + "--idle-90d" = 130
-	spec.ImageRegistryRef = spec.Image
-	store := newFakeStore()
-	store.seed("sb-1", true)
-	var logs bytes.Buffer
-	r := NewAutoImportReconciler(imp, store, &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": spec}}, slog.New(slog.NewTextHandler(&logs, nil)), 1)
-	mut := &markImportedSpy{}
-	r.SetSpecMutator(mut)
-	for sweep := 1; sweep <= 2; sweep++ {
-		if _, err := r.RunOnce(context.Background()); err != nil {
-			t.Fatalf("sweep %d: %v", sweep, err)
-		}
-	}
-	if store.pending["sb-1"] || mut.calls != 0 {
-		t.Fatalf("pending=%v writes=%d, want the row dropped and no spec write", store.pending["sb-1"], mut.calls)
-	}
-	if n := strings.Count(logs.String(), "imported tag would be too long"); n != 1 {
-		t.Fatalf("%d warnings over two sweeps, want 1:\n%s", n, logs.String())
+	for _, tc := range []struct{ name, ref, digest string }{
+		{name: "digest only", ref: "ghcr.io/org/app@" + dgst, digest: dgst},
+		{name: "upper-case hex", ref: "ghcr.io/org/app@sha256:" + strings.ToUpper(dgstHex), digest: "sha256:" + strings.ToUpper(dgstHex)},
+		// AOCR fetches the request's digest; the copy is named for it.
+		{name: "the ref names another digest", ref: "ghcr.io/org/app@sha256:" + strings.Repeat("f", 64), digest: dgst},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := eligibleSpec()
+			spec.Image = "ghcr.io/org/app@" + tc.digest
+			spec.ImageRegistryRef = tc.ref
+			spec.ImageDigest = tc.digest
+			store := newFakeStore()
+			store.seed("sb-1", true)
+			r := NewAutoImportReconciler(imp, store, &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": spec}}, slog.Default(), 1)
+			mut := &markImportedSpy{}
+			r.SetSpecMutator(mut)
+			stats, err := r.RunOnce(context.Background())
+			if err != nil || stats.Succeeded != 1 || store.pending["sb-1"] || mut.ref != wantRef {
+				t.Fatalf("err=%v stats=%+v pending=%v ref=%q, want 1 succeeded, cleared, ref %q", err, stats, store.pending["sb-1"], mut.ref, wantRef)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if got.UpstreamTag != "sha256-"+dgstHex || got.UpstreamDigest != tc.digest {
+				t.Fatalf("sent tag %q digest %q, want tag %q digest %q", got.UpstreamTag, got.UpstreamDigest, "sha256-"+dgstHex, tc.digest)
+			}
+		})
 	}
 }
 
@@ -579,11 +661,19 @@ func TestParseUpstreamFromRegistryRef(t *testing.T) {
 // sends. "before" notes what the older host rule of this file gave, where
 // it differed.
 func TestAutoImportRequestFromSpecRefShapes(t *testing.T) {
-	const dgst = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const dgstHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const dgst = "sha256:" + dgstHex
+	// dgstTag is the tag a digest alone is imported under.
+	const dgstTag = "sha256-" + dgstHex
+	upperDgst := "sha256:" + strings.ToUpper(dgstHex)
+	otherDgst := "sha256:" + strings.Repeat("f", 64)
+	sha512Dgst := "sha512:" + strings.Repeat("ab", 64)
 	cases := []struct {
 		name, ref, image string
-		ok               bool
-		host, repo, tag  string
+		// digest is the spec's image_digest when set; dgst otherwise.
+		digest          string
+		ok              bool
+		host, repo, tag string
 	}{
 		// Docker Hub: no host, so no import. Unchanged.
 		{name: "bare name", ref: "alpine"},
@@ -626,11 +716,23 @@ func TestAutoImportRequestFromSpecRefShapes(t *testing.T) {
 		// alone.
 		{name: "colon with no tag", ref: "ghcr.io/org/app:", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
 		{name: "at with no digest", ref: "ghcr.io/org/app@", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
-		// A digest alone keeps no tag, so AOCR still refuses it: "latest"
-		// would label the pinned content with a tag the caller never named.
-		// before: repo "app@sha256", tag = the digest's hex.
-		{name: "digest only", ref: "reg.example.com/app@" + dgst, ok: true, host: "reg.example.com", repo: "app"},
-		{name: "docker:// prefix, digest only", ref: "docker://ghcr.io/org/app@" + dgst, ok: true, host: "ghcr.io", repo: "org/app"},
+		// A digest alone is sent as "sha256-" and the hex of the spec's
+		// digest, the content AOCR fetches. "latest" would label the pinned
+		// content with a tag the caller never named. before: no tag, which
+		// AOCR refused on every sweep (and before that, repo "app@sha256"
+		// and tag = the digest's hex).
+		{name: "digest only", ref: "reg.example.com/app@" + dgst, ok: true, host: "reg.example.com", repo: "app", tag: dgstTag},
+		{name: "docker:// prefix, digest only", ref: "docker://ghcr.io/org/app@" + dgst, ok: true, host: "ghcr.io", repo: "org/app", tag: dgstTag},
+		// AOCR fetches the digest in lower case, so the tag is lower case:
+		// two spellings of one digest name one copy.
+		{name: "digest only, upper-case hex", ref: "reg.example.com/app@" + upperDgst, digest: upperDgst, ok: true, host: "reg.example.com", repo: "app", tag: dgstTag},
+		// The ref's digest is not checked against image_digest. AOCR copies
+		// the spec's digest, so the tag is made from it, not from the ref.
+		{name: "digest only, the ref names another digest", ref: "reg.example.com/app@" + otherDgst, ok: true, host: "reg.example.com", repo: "app", tag: dgstTag},
+		// AOCR takes only sha256 digests, so this one is still refused
+		// there. It gets no tag, as before.
+		{name: "digest only, not sha256", ref: "reg.example.com/app@" + sha512Dgst, digest: sha512Dgst, ok: true, host: "reg.example.com", repo: "app"},
+		{name: "tag and digest, the ref names another digest", ref: "reg.example.com/app:1.0@" + otherDgst, ok: true, host: "reg.example.com", repo: "app", tag: "1.0"},
 		// before: repo "app:1.0@sha256", tag = the digest's hex.
 		{name: "tag and digest", ref: "reg.example.com/app:1.0@" + dgst, ok: true, host: "reg.example.com", repo: "app", tag: "1.0"},
 		{name: "latest and digest", ref: "reg.example.com/app:latest@" + dgst, ok: true, host: "reg.example.com", repo: "app", tag: "latest"},
@@ -660,9 +762,13 @@ func TestAutoImportRequestFromSpecRefShapes(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			digest := c.digest
+			if digest == "" {
+				digest = dgst
+			}
 			req, ok := autoImportRequestFromSpec(&models.CreateSandboxRequest{
 				Failover:         &models.Failover{Policy: models.FailoverPolicyRecreate},
-				ImageDigest:      dgst,
+				ImageDigest:      digest,
 				Image:            c.image,
 				ImageRegistryRef: c.ref,
 			})
@@ -671,8 +777,8 @@ func TestAutoImportRequestFromSpecRefShapes(t *testing.T) {
 					c.ref, c.image, ok, req.UpstreamHost, req.UpstreamRepo, req.UpstreamTag,
 					c.ok, c.host, c.repo, c.tag)
 			}
-			if ok && req.UpstreamDigest != dgst {
-				t.Fatalf("digest %q, want %q", req.UpstreamDigest, dgst)
+			if ok && req.UpstreamDigest != digest {
+				t.Fatalf("digest %q, want %q", req.UpstreamDigest, digest)
 			}
 		})
 	}

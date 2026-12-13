@@ -76,7 +76,7 @@ the first deploy.
 | `SB_AUTO_IMPORT_CLUSTER_ID`           | *(required)*   | Identifies this sandboxd cluster on the AOCR side. Goes into the import payload and scopes the cluster PAT.                                      |
 | `SB_AUTO_IMPORT_CLUSTER_PAT_PATH`     | *(required)*   | Path to a file containing the cluster PAT bearer token. Sourced from file (not env) so it can be a Kubernetes Secret without escaping the value. |
 | `SB_MIRROR_PUSH_HOST`, else `SB_IMAGE_DISTRIBUTION_AOCR_HOST` | `aocr.aerol.ai` | The AOCR registry host. AOCR answers an import with a path and no host, so sandboxd puts this host in front of the recorded ref. It is the host snapshots are pushed to, not the hooks URL's host. A self-hosted AOCR must set one of the two, or the recorded refs name `aocr.aerol.ai`. |
-| `SB_AUTO_IMPORT_RETENTION_SUFFIX`     | `--idle-90d`   | Suffix appended to the imported tag in the cluster namespace. Must be `--` and then lowercase letters and digits in words joined by single dashes, under 128 characters (AOCR's rule; sandboxd refuses to start with any other when auto-import is on). An upstream tag plus this suffix over 128 characters is not imported: that sandbox is dropped from the queue with one warning, and is not queued again if the suffix is shortened later. Drives the reaper's idle-eviction window (see `RETENTION.md`). |
+| `SB_AUTO_IMPORT_RETENTION_SUFFIX`     | `--idle-90d`   | Suffix appended to the imported tag in the cluster namespace. Must be `--` and then lowercase letters and digits in words joined by single dashes, under 128 characters (AOCR's rule; sandboxd refuses to start with any other when auto-import is on). An upstream tag plus this suffix over 128 characters is not imported: that sandbox is dropped from the queue with one warning, and is not queued again if the suffix is shortened later. An image named by a digest alone gets a 71-character tag (see "The copy's tag" below), so for it a suffix over 57 characters is too long. Drives the reaper's idle-eviction window (see `RETENTION.md`). |
 | `SB_AUTO_IMPORT_REQUEST_TIMEOUT`      | `15s`          | Per-call timeout for the ImportAPI POST. The mount-from-repo flow is normally sub-second; the timeout guards against an upstream layer-list hang.|
 | `SB_AUTO_IMPORT_RECONCILE_INTERVAL`   | `5m`           | Ticker period for the local `auto_import_pending` reconciler. Must be > 0. Lower values increase Docker daemon load on recovery.                 |
 | `SB_AUTO_IMPORT_MAX_IN_FLIGHT`        | `4`            | Bounded fan-out cap for one sweep. Keeps a recovery storm from saturating the local Docker daemon or AOCR.                                       |
@@ -104,6 +104,24 @@ names; otherwise the error names `SB_IMAGE_DISTRIBUTION_AOCR_HOST`.
   own ticker against its local `auto_import_pending` rows. The reconciler
   is idempotent: a second successful import for an already-imported tag
   is a no-op (`AlreadyPresent=true`).
+- **The copy's tag.** AOCR names the copy with a tag plus the suffix,
+  and it refuses an import with no tag. sandboxd picks the tag from the
+  image name:
+
+  | Image name                     | Tag sent                                       |
+  |--------------------------------|------------------------------------------------|
+  | `ghcr.io/org/app:1.0`          | `1.0`, as written                              |
+  | `ghcr.io/org/app:1.0@sha256:…` | `1.0`, as written                              |
+  | `ghcr.io/org/app`              | `latest`                                       |
+  | `ghcr.io/org/app@sha256:…`     | `sha256-` and the 64 hex digits, in lower case |
+
+  For a digest alone, the hex digits come from the sandbox's
+  `image_digest`, not from the digest written in the name. AOCR copies
+  the content at `image_digest`, so the tag names exactly what was
+  copied when the import runs. A tag of the same name written by hand
+  (`ghcr.io/org/app:sha256-…` with another `image_digest`) can move it
+  later, so anything that pulls the copy must pin it to `image_digest`.
+  A digest that is not sha256 gets no tag; AOCR refuses it anyway.
 - **Spec write-back is retried.** A successful import flips the
   replicated `CreateSandboxRequest.ImageDistributionMode` to
   `aocr_imported` and rewrites `ImageRegistryRef` to point at the
