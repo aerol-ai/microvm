@@ -105,11 +105,13 @@ func TestEKSBankNoAssignmentFromAnEarlyReader(t *testing.T) {
 }
 
 // checkHarness is run_check, check_exit, stop_check and kill_tree from
-// eks-bank.sh with a result that writes to $OUT/bank.txt.
+// eks-bank.sh (with child_pids from helm-fetch.sh) with a result that
+// writes to $OUT/bank.txt.
 func checkHarness(t *testing.T) string {
 	t.Helper()
 	var b strings.Builder
 	b.WriteString("set -euo pipefail\nsd=\"$OUT\"\nin_scale=\"\"\nresult() { echo \"$1 $2 $3\" >> \"$OUT/bank.txt\"; }\nscale_back() { echo scale_back >> \"$OUT/log\"; }\nstop_scale_drills() { :; }\n")
+	b.WriteString(shellFunc(t, "helm-fetch.sh", "child_pids"))
 	for _, fn := range []string{"kill_tree", "run_check", "check_exit", "stop_check"} {
 		b.WriteString(shellFunc(t, "eks-bank.sh", fn))
 	}

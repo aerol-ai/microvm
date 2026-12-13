@@ -329,6 +329,23 @@ gw_keeper_start() {
   gwkeeper=$!
   echo "$gwkeeper" > "$sd/gw-keeper.pid"
 }
+# child_pids <pid>: the PIDs whose parent is <pid>, one a line, from ps
+# (macOS and Linux both have it), for kill_tree in m1-eks.sh, m2-eks.sh and
+# m4-eks.sh. pgrep -P was used before; a Linux host without pgrep found no
+# child that way, so only the top process was stopped. When ps fails too,
+# it says so on stderr and returns 1: the processes under <pid> may still
+# run. The same as helm-fetch.sh's (a guard test keeps them the same): this
+# file is copied into the run's state folder, so it cannot source that one.
+child_pids() {
+  local all pid ppid
+  if ! all="$(ps -A -o pid=,ppid= 2>/dev/null)"; then
+    echo "${0##*/}: cannot list processes (ps failed), so what runs under PID $1 is not stopped" >&2
+    return 1
+  fi
+  while read -r pid ppid; do
+    [[ "$ppid" != "$1" ]] || echo "$pid"
+  done <<<"$all"
+}
 # pid_runs <pid> <text>: that process is alive and its command line holds
 # text.
 pid_runs() {

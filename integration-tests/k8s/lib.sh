@@ -25,6 +25,39 @@ lib_init() {
 say() { echo "$*" | tee -a "$report"; }
 ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
 
+# kill_matching <ERE>: TERM to every process whose command line matches
+# <ERE>, as pkill -f does, but read from ps, which macOS and Linux both
+# have. pkill is not on every Linux host, and without it nothing was
+# stopped, with no word said. Like pkill on macOS, it spares its own shell
+# and every process above it: the shell that started the run can hold the
+# pattern too (zsh -c '… port-forward svc/aerolvm-gateway 21212 …;
+# ./k8s/cell.sh drills'), and a TERM to it would end the run. $BASHPID is
+# its own shell when it runs in a subshell, a pipe or with &; $$ is the
+# script. bash 3.2 (macOS's /bin/bash) has no $BASHPID: there a sh run
+# with exec from $( ) gives its parent, which is that same shell. When ps
+# fails, it says so on stderr and returns 1. lib/common.sh has the same
+# function (a guard test keeps them the same).
+kill_matching() {
+  local all pid ppid cmd p up spare=" "
+  if ! all="$(ps -A -ww -o pid=,ppid=,command= 2>/dev/null)"; then
+    echo "${0##*/}: cannot list processes (ps failed), so nothing matching '$1' is stopped" >&2
+    return 1
+  fi
+  for p in "${BASHPID:-$(exec sh -c 'echo "$PPID"')}" "$$"; do
+    while [[ "$p" =~ ^[1-9][0-9]*$ && "$spare" != *" $p "* ]]; do
+      spare+="$p "
+      up=""
+      while read -r pid ppid cmd; do
+        if [[ "$pid" == "$p" ]]; then up="$ppid"; break; fi
+      done <<<"$all"
+      p="$up"
+    done
+  done
+  while read -r pid ppid cmd; do
+    if [[ "$spare" != *" $pid "* && "$cmd" =~ $1 ]]; then kill -TERM "$pid" 2>/dev/null || true; fi
+  done <<<"$all"
+}
+
 # publish_build puts this branch's sandboxd and toolboxd in S3 and writes
 # presigned URLs to $sd/urls.tfvars. Built from the last commit, not the
 # working tree: harness files do not go into sandboxd, so editing them must

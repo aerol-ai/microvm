@@ -1550,6 +1550,8 @@ step_up() { made_here=1; behave up; }
 		b.WriteString("step_" + s + "() { behave " + s + "; }\n")
 	}
 	b.WriteString(shellFunc(t, "m4/m4-eks.sh", "stop_run"))
+	// child_pids: kill_tree's child lookup (in the running steps below).
+	b.WriteString(shellFunc(t, "m1/m1-lib.sh", "child_pids"))
 	b.WriteString(string(src[i:]))
 	return b.String()
 }

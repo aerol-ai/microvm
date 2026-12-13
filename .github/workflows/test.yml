@@ -1200,7 +1200,7 @@ jobs:
         run: |
           go vet -tags integration ./integration-tests/...
           go test -tags integration -count=1 \
-            -run '^(TestEveryCaseThatStopsSandboxdWaitsForTheRejoin|TestTheRejoinWaitIsWiredEndToEnd|TestDisruptiveCasesChooseANonSeedVictim|TestParseMachineConfigRealScenarios)$' \
+            -run '^(TestEveryCaseThatStopsSandboxdWaitsForTheRejoin|TestTheRejoinWaitIsWiredEndToEnd|TestDisruptiveCasesChooseANonSeedVictim|TestParseMachineConfigRealScenarios|TestReadRaftVotersReadsAgainAfterAGossipAnswer)$' \
             ./integration-tests/suite/
 
   # The operator (plans/kubernetes-v2-architecture.md P2): generated files

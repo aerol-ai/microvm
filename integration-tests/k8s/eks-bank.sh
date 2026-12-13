@@ -111,7 +111,8 @@ shift
 [[ $# -gt 0 ]] || { echo "eks-bank.sh: name the steps (or all)" >&2; exit 2; }
 HELM="${HELM:-helm}"
 # helm_fetch: every chart this run fetches comes through it, with no registry
-# credentials and a time limit (HELM_FETCH_SECONDS).
+# credentials and a time limit (HELM_FETCH_SECONDS). child_pids (kill_tree)
+# is from there too.
 # shellcheck source=helm-fetch.sh
 source "$HERE/helm-fetch.sh"
 # pf_start / pf_stop: every port-forward the run makes is kubectl itself,
@@ -1072,10 +1073,12 @@ set_min_workers() {
 }
 # kill_tree <pid>: a process and everything under it, deepest first, so a
 # drills-eks.sh in it runs its EXIT trap (callers stopped, faults cleared,
-# port-forwards ended) as soon as its foreground child is gone.
+# port-forwards ended) as soon as its foreground child is gone. The
+# children come from child_pids (helm-fetch.sh), not pgrep, which some
+# Linux hosts lack.
 kill_tree() {
   local kid
-  for kid in $(pgrep -P "$1" 2>/dev/null || true); do kill_tree "$kid"; done
+  for kid in $(child_pids "$1"); do kill_tree "$kid"; done
   kill -TERM "$1" 2>/dev/null || true
 }
 drill_pid=""

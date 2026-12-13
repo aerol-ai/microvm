@@ -273,7 +273,7 @@ preflight() {
 gateway_forward() {
   local _
   if [[ -z "${pf:-}" ]] || ! kill -0 "$pf" 2>/dev/null; then
-    pkill -f "port-forward svc/aerolvm-gateway 21212" 2>/dev/null || true
+    kill_matching "port-forward svc/aerolvm-gateway 21212" || true
     kubectl -n "$ns" port-forward svc/aerolvm-gateway 21212:21212 >/dev/null 2>&1 &
     pf=$!
   fi

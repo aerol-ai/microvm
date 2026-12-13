@@ -402,6 +402,12 @@ open("/dev/tty").readline()' "$0"
 // answered: the refresh's time limit ends it with aws, and the run goes on
 // to down. Before, only aws ended, and the helper read the terminal on
 // after the run.
+//
+// The process list is taken with ps, which runUnderTTY requires (needTools),
+// while the wrapper still holds the terminal. It was taken with pgrep,
+// which nothing required: on a host without pgrep the list was empty, and
+// the test passed without checking anything. The list must show the
+// wrapper itself, so a list that failed cannot pass for one with no helper.
 func TestRefreshEndsAPromptingCredentialHelper(t *testing.T) {
 	for _, tr := range teardownRuns() {
 		t.Run(tr.name, func(t *testing.T) {
@@ -409,24 +415,92 @@ func TestRefreshEndsAPromptingCredentialHelper(t *testing.T) {
 			script, args, env := tr.harness(t, dir)
 			r, marker := runUnderTTY(t, dir, script, ttyOpts{args: args, ready: tr.ready, awsMode: "helper",
 				env:   append(env, "CRED_REFRESH_SECONDS=2"),
-				after: `sleep 1; pgrep -f "$HELPER_MARK" > "$OUT/helper-after.txt"`})
-			left, _ := exec.Command("pgrep", "-f", marker+"-helper").Output()
-			for _, pid := range strings.Fields(string(left)) {
-				if n, err := strconv.Atoi(pid); err == nil {
-					_ = syscall.Kill(n, syscall.SIGKILL)
+				after: `sleep 1; ps -A -ww -o pid=,command= > "$OUT/procs-after.txt"`})
+			procs := readLog(t, filepath.Join(dir, "procs-after.txt"))
+			var helpers []string
+			for _, line := range strings.Split(procs, "\n") {
+				if !strings.Contains(line, marker+"-helper") {
+					continue
+				}
+				helpers = append(helpers, strings.TrimSpace(line))
+				// Only a process of this run has the marker in its command line.
+				if f := strings.Fields(line); len(f) > 0 {
+					if n, err := strconv.Atoi(f[0]); err == nil {
+						killIfStillMarked(n, marker+"-helper")
+					}
 				}
 			}
 			log := readLog(t, filepath.Join(dir, "log"))
 			if !r.Ended || r.Code == nil || *r.Code != 130 {
 				t.Fatalf("ended %v, exit %v; want exit 130 (processes %v):\n%s", r.Ended, r.Code, r.Stuck, log)
 			}
-			if after := strings.Fields(readLog(t, filepath.Join(dir, "helper-after.txt"))); len(after) > 0 {
-				t.Errorf("the credential helper outlived the refresh's time limit and the run: pids %s", after)
+			if !strings.Contains(procs, marker+".sh") {
+				t.Fatalf("the process list taken after the run does not show the run's own wrapper, so it cannot show a helper that is left either:\n%s", procs)
+			}
+			if len(helpers) > 0 {
+				t.Errorf("the credential helper outlived the refresh's time limit and the run:\n%s", strings.Join(helpers, "\n"))
 			}
 			if !strings.Contains(log, tr.down) {
 				t.Errorf("no %q:\n%s", tr.down, log)
 			}
 		})
+	}
+}
+
+// killIfStillMarked sends SIGKILL to pid only while its command line still
+// holds mark. The PID comes from a process list taken earlier: by now that
+// process may have ended and its PID gone to another, which is not ours to
+// kill.
+func killIfStillMarked(pid int, mark string) {
+	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-ww", "-o", "command=").Output()
+	if err == nil && strings.Contains(string(out), mark) {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+}
+
+// killIfStillMarked kills a process that still holds the mark, and leaves
+// one that does not (a PID that went to another process) alone.
+func TestKillIfStillMarkedLeavesAnotherProcessAlone(t *testing.T) {
+	needTools(t, "ps", "sleep")
+	// The mark is the marked sleep's own length, one no other process uses:
+	// it is in the killed process's own command line, so the kill leaves no
+	// child behind (a bash that ran the sleep left the sleep running).
+	mark := fmt.Sprintf("30.%09d", time.Now().UnixNano()%1e9)
+	// start runs a process and reports its end on the channel. (A killed
+	// process that is not waited for still answers signal 0, so ending is
+	// read from Wait.)
+	start := func(args ...string) (int, <-chan error) {
+		cmd := exec.Command(args[0], args[1:]...)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		t.Cleanup(func() { _ = cmd.Process.Kill() })
+		return cmd.Process.Pid, done
+	}
+	marked, markedEnd := start("sleep", mark)
+	other, otherEnd := start("sleep", "29")
+	for i := 0; i < 50; i++ { // until sleep has started and ps shows the mark
+		if out, _ := exec.Command("ps", "-p", strconv.Itoa(marked), "-ww", "-o", "command=").Output(); strings.Contains(string(out), mark) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	killIfStillMarked(marked, mark)
+	killIfStillMarked(other, mark)
+	select {
+	case err := <-markedEnd:
+		if err == nil || !strings.Contains(err.Error(), "killed") {
+			t.Errorf("the marked process ended with %v, want killed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Errorf("the marked process is still running")
+	}
+	select {
+	case err := <-otherEnd:
+		t.Errorf("the process without the mark was stopped (%v): its PID was not ours to kill", err)
+	case <-time.After(500 * time.Millisecond):
 	}
 }
 

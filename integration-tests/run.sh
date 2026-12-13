@@ -1805,7 +1805,7 @@ run_one() {
     if wait_for_cloud_init "ubuntu@${seed_ip}"; then
       # Reap any tunnel a previous (crashed) run leaked on this port — it would
       # otherwise win the bind and point the health probe at a destroyed box.
-      pkill -f "ssh.* -L ${LOCAL_API_PORT}:localhost:21212 " 2>/dev/null || true
+      kill_matching "ssh.* -L ${LOCAL_API_PORT}:localhost:21212 " || true
       # Foreground-backgrounded (not -f) so we keep the PID for teardown.
       # ExitOnForwardFailure makes ssh exit immediately if the local bind
       # fails, instead of staying up forwarding nothing for 300s of health.

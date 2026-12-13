@@ -706,8 +706,10 @@ exit 0`,
 // The Ctrl-C nit: stopping the peak drills ended drills-eks.sh but left its
 // port-forward loop running. kill_tree (eks-bank.sh's own, read from the
 // script) ends the whole tree, deepest first, and the child's EXIT trap
-// still runs.
+// still runs. Also on a host without pgrep (a PATH that has only the tools
+// the tree needs): kill_tree used pgrep -P, and there it found no child.
 func TestEKSBankKillTreeEndsTheDrillsTree(t *testing.T) {
+	needTools(t, "ps", "sleep", "cat")
 	src, err := os.ReadFile(k8sFile(t, "eks-bank.sh"))
 	if err != nil {
 		t.Fatal(err)
@@ -716,6 +718,18 @@ func TestEKSBankKillTreeEndsTheDrillsTree(t *testing.T) {
 	if fn == nil {
 		t.Fatal("no kill_tree in eks-bank.sh")
 	}
+	for _, tc := range []struct{ name, path string }{
+		{"this host's PATH", os.Getenv("PATH")},
+		{"no pgrep", toolsOnlyPath(t, "bash", "ps", "sleep", "cat")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			killTreeEndsTheDrillsTree(t, shellFunc(t, "helm-fetch.sh", "child_pids")+string(fn), tc.path)
+		})
+	}
+}
+
+func killTreeEndsTheDrillsTree(t *testing.T, fn, path string) {
+	t.Helper()
 	dir := t.TempDir()
 	child := filepath.Join(dir, "child.sh")
 	// drills-eks.sh's shape: an EXIT trap, a background loop (keep_forward),
@@ -730,7 +744,7 @@ sleep 30
 		t.Fatal(err)
 	}
 	out := filepath.Join(dir, "out")
-	script := string(fn) + `
+	script := fn + `
 drills() { "` + child + `" "` + out + `"; }
 drills & pid=$!
 sleep 2
@@ -741,7 +755,9 @@ k=$(cat "` + out + `.keeper")
 if kill -0 "$k" 2>/dev/null; then echo "LOOP-LEFT $k"; kill "$k"; else echo loop-gone; fi
 echo "trap: $(cat "` + out + `" 2>/dev/null)"
 `
-	got, err := exec.Command("bash", "-c", script).CombinedOutput()
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Env = append(cleanEnviron(), "PATH="+path)
+	got, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v\n%s", err, got)
 	}

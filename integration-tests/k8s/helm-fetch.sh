@@ -1,5 +1,6 @@
 # helm-fetch.sh: fetch a Helm chart with a time limit, and without anyone's
-# registry credentials. Sourced by cluster.sh, eks-bank.sh and drills-lib.sh.
+# registry credentials. Sourced by cluster.sh, eks-bank.sh, drills-lib.sh
+# and drills.sh, which also use its process-tree helpers (child_pids).
 #
 # bank-1's third run (2026-11-18) waited 9.5 minutes on the Karpenter chart
 # with the cluster billing. Helm looks up registry credentials even for a
@@ -26,10 +27,29 @@
 
 helm_fetch_seconds="${HELM_FETCH_SECONDS:-180}"
 
+# child_pids <pid>: the PIDs whose parent is <pid>, one a line. Every
+# process tree the runs stop is walked with it: pid_tree here, kill_tree in
+# eks-bank.sh, the keepers in drills-lib.sh and drills.sh. It reads ps,
+# which macOS and Linux both have. pgrep -P was used before; a Linux host
+# without pgrep found no child that way, so only the top process was
+# stopped and a drill outlived its run. When ps fails too, it says so on
+# stderr and returns 1: the processes under <pid> may still run.
+# m1/m1-lib.sh has the same function (a guard test keeps them the same).
+child_pids() {
+  local all pid ppid
+  if ! all="$(ps -A -o pid=,ppid= 2>/dev/null)"; then
+    echo "${0##*/}: cannot list processes (ps failed), so what runs under PID $1 is not stopped" >&2
+    return 1
+  fi
+  while read -r pid ppid; do
+    [[ "$ppid" != "$1" ]] || echo "$pid"
+  done <<<"$all"
+}
+
 # pid_tree <pid>: the PID and its descendants, deepest first.
 pid_tree() {
   local kid
-  for kid in $(pgrep -P "$1" 2>/dev/null || true); do pid_tree "$kid"; done
+  for kid in $(child_pids "$1"); do pid_tree "$kid"; done
   echo "$1"
 }
 
@@ -48,6 +68,8 @@ stop_pid_tree() {
 
 # run_bounded <seconds> <cmd...>: runs cmd. Past <seconds> it stops cmd and
 # its children and returns 124 (timeout(1)'s code); otherwise cmd's status.
+# The watchdog writes nothing to stdout, but its stderr stays open: when it
+# cannot list the processes under cmd (no ps), child_pids says so there.
 run_bounded() {
   local limit="$1"; shift
   local mark rc=0
@@ -65,7 +87,7 @@ run_bounded() {
       sleep 1
       n=$((n + 1))
     done
-  ) </dev/null >/dev/null 2>&1 &
+  ) </dev/null >/dev/null &
   local dog=$!
   wait "$pid" || rc=$?
   wait "$dog" 2>/dev/null || true
