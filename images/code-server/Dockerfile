@@ -12,7 +12,7 @@
 #
 # The base image is pinned by digest, so a re-pushed tag cannot change what
 # we build. Dependabot moves the tag and the digest together.
-FROM codercom/code-server:4.146.0@sha256:fc708b18f6c613b5a9d00f1d1801e58376d3df9c5b5de77f5c02d67b711f99c9
+FROM codercom/code-server:4.150.0@sha256:7d9dc40e24bc3629179e3faf6902b3878b2947897e1c0ffa57e4f9b4fe201ceb
 
 USER root
 RUN rm -f /etc/sudoers.d/nopasswd \
