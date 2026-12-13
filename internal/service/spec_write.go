@@ -50,18 +50,48 @@ const specWriteRetryDelay = 10 * time.Millisecond
 // only a stale read or another node's write, never this node's own. ctx
 // bounds the writes and the waits between them.
 func (s *Service) writeReplicatedSpec(ctx context.Context, c cluster.Client, id string, edit func(*models.CreateSandboxRequest) (bool, error)) error {
+	return s.writeReplicatedSpecWith(ctx, c, id, false, edit)
+}
+
+// errNoReplicatedSpec is a strict spec read that found no spec.
+var errNoReplicatedSpec = errors.New("no replicated spec")
+
+// writeReplicatedSpecWith is writeReplicatedSpec. With strictRead, a spec
+// read that failed (a worker that reached no server) or found no spec
+// returns an error rather than reaching edit as "nothing to write". That is
+// for a caller that would otherwise record its work as done: SpecOf and
+// SpecAndVersionOf answer nil for a failed read too, and a spec that is
+// really gone is the caller's to find out by reading again later.
+func (s *Service) writeReplicatedSpecWith(ctx context.Context, c cluster.Client, id string, strictRead bool, edit func(*models.CreateSandboxRequest) (bool, error)) error {
 	vc, ok := c.(cluster.VersionedSpecClient)
 	if !ok {
 		spec := c.SpecOf(id)
+		if strictRead && spec == nil {
+			return fmt.Errorf("read spec of %s: %w", id, errNoReplicatedSpec)
+		}
 		write, err := edit(spec)
 		if err != nil || !write {
 			return err
 		}
 		return c.UpsertSpec(ctx, id, spec, cluster.PlacementSecrets{})
 	}
+	lc, canLookup := c.(cluster.SpecLookupClient)
 	delay := specWriteRetryDelay
 	for attempt := 1; ; attempt++ {
-		spec, version := vc.SpecAndVersionOf(id)
+		var spec *models.CreateSandboxRequest
+		var version uint64
+		if strictRead && canLookup {
+			var readErr error
+			spec, version, readErr = lc.LookupSpec(ctx, id)
+			if readErr != nil {
+				return fmt.Errorf("read spec of %s: %w", id, readErr)
+			}
+		} else {
+			spec, version = vc.SpecAndVersionOf(id)
+		}
+		if strictRead && spec == nil {
+			return fmt.Errorf("read spec of %s: %w", id, errNoReplicatedSpec)
+		}
 		var err error
 		if floor := s.specFloors.get(id); version != 0 && version < floor {
 			err = fmt.Errorf("%w: read %s at version %d, this node wrote it past %d", cluster.ErrSpecVersionConflict, id, version, floor-1)

@@ -67,6 +67,45 @@ func TestMarkImportedNoOpsAndWriteThrough(t *testing.T) {
 	if err := svc.MarkImported(ctx, "sb-1", ref); err != nil || len(stub.calls()) != 1 {
 		t.Fatalf("repeat: err=%v UpsertSpec calls=%d, want nil and still 1", err, len(stub.calls()))
 	}
+
+	// Single-node mode keeps no replicated spec: nothing to write, no error.
+	standalone := &Service{}
+	standalone.AttachCluster(cluster.NewNoop("self", "http://self", ""))
+	if err := standalone.MarkImported(ctx, "sb-1", ref); err != nil {
+		t.Fatalf("single node: %v", err)
+	}
+}
+
+// LookupReplicatedSpec returns a failed read as an error, where SpecOf
+// answers nil: the reconciler keeps the row pending on an error and drops
+// it for good on no spec.
+func TestLookupReplicatedSpec(t *testing.T) {
+	readErr := errors.New("no leader")
+	spec := &models.CreateSandboxRequest{Image: "alpine"}
+	for _, tc := range []struct {
+		name     string
+		client   cluster.Client
+		wantSpec bool
+		wantErr  error
+	}{
+		{name: "no cluster"},
+		{name: "single node", client: cluster.NewNoop("self", "http://self", "")},
+		{name: "lookup finds the spec", client: &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(spec, 0)}, wantSpec: true},
+		{name: "lookup finds no spec", client: &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(nil, 0)}},
+		{name: "lookup fails", client: &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(spec, 0), err: readErr}, wantErr: readErr},
+		{name: "client without LookupSpec", client: unversioned{newLaggingSpecCluster(spec, 0)}, wantSpec: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &Service{}
+			if tc.client != nil {
+				svc.AttachCluster(tc.client)
+			}
+			got, err := svc.LookupReplicatedSpec(context.Background(), "sb-1")
+			if !errors.Is(err, tc.wantErr) || (got != nil) != tc.wantSpec || (got != nil && got.Image != "alpine") {
+				t.Fatalf("LookupReplicatedSpec = (%+v, %v), want a spec %v, error %v", got, err, tc.wantSpec, tc.wantErr)
+			}
+		})
+	}
 }
 
 // A spec write that fails comes back to the reconciler, which keeps the row

@@ -2129,22 +2129,16 @@ func logTemplatePushSweep(logger *slog.Logger, stats service.TemplateArtifactPus
 
 // autoImportSpecResolver adapts the service+cluster surface to the
 // AutoImportSpecResolver interface. The replicated CreateSandboxRequest lives
-// in the cluster FSM (via cluster.SpecOf); we go through svc.Cluster() so the
-// adapter works under both Noop (standalone) and Cluster/Agent modes.
+// in the cluster FSM; svc.LookupReplicatedSpec reads it under both Noop
+// (standalone) and Cluster/Agent modes, and returns a failed read as an
+// error rather than as no spec.
 type autoImportSpecResolver struct {
 	svc *service.Service
 }
 
-func (r autoImportSpecResolver) GetSandboxSpec(sandboxID string) (*models.CreateSandboxRequest, bool) {
-	c := r.svc.Cluster()
-	if c == nil {
-		return nil, false
-	}
-	spec := c.SpecOf(sandboxID)
-	if spec == nil {
-		return nil, false
-	}
-	return spec, true
+func (r autoImportSpecResolver) GetSandboxSpec(ctx context.Context, sandboxID string) (*models.CreateSandboxRequest, bool, error) {
+	spec, err := r.svc.LookupReplicatedSpec(ctx, sandboxID)
+	return spec, spec != nil, err
 }
 
 // clusterAwareDomainResolver answers TLS-ask lookups from the cluster FSM

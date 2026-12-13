@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -455,6 +456,7 @@ func TestFirecrackerCIDAllocatorAdapter_RoundTrip(t *testing.T) {
 }
 
 func TestAutoImportSpecResolver_GetSandboxSpec(t *testing.T) {
+	ctx := context.Background()
 	logger := testLogger()
 	svc := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
 	stub := &specStubCluster{
@@ -466,13 +468,31 @@ func TestAutoImportSpecResolver_GetSandboxSpec(t *testing.T) {
 	svc.AttachCluster(stub)
 
 	resolver := autoImportSpecResolver{svc: svc}
-	spec, ok := resolver.GetSandboxSpec("sb-1")
-	if !ok || spec == nil || spec.Image != "alpine:3.20" {
-		t.Fatalf("GetSandboxSpec hit = (%+v, %v), want image alpine:3.20 + true", spec, ok)
+	spec, ok, err := resolver.GetSandboxSpec(ctx, "sb-1")
+	if err != nil || !ok || spec == nil || spec.Image != "alpine:3.20" {
+		t.Fatalf("GetSandboxSpec hit = (%+v, %v, %v), want image alpine:3.20 + true", spec, ok, err)
 	}
-	if miss, ok := resolver.GetSandboxSpec("missing"); ok || miss != nil {
-		t.Fatalf("GetSandboxSpec miss = (%+v, %v), want (nil,false)", miss, ok)
+	if miss, ok, err := resolver.GetSandboxSpec(ctx, "missing"); err != nil || ok || miss != nil {
+		t.Fatalf("GetSandboxSpec miss = (%+v, %v, %v), want (nil,false,nil)", miss, ok, err)
 	}
+
+	// A worker whose read reached no server: an error, not "no spec", so
+	// the reconciler keeps the row pending.
+	failing := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
+	failing.AttachCluster(&lookupFailingCluster{specStubCluster: stub, err: errors.New("no leader")})
+	if spec, ok, err := (autoImportSpecResolver{svc: failing}).GetSandboxSpec(ctx, "sb-1"); err == nil || ok || spec != nil {
+		t.Fatalf("GetSandboxSpec on a failed read = (%+v, %v, %v), want the error", spec, ok, err)
+	}
+}
+
+// lookupFailingCluster is a cluster.SpecLookupClient whose reads fail.
+type lookupFailingCluster struct {
+	*specStubCluster
+	err error
+}
+
+func (l *lookupFailingCluster) LookupSpec(context.Context, string) (*models.CreateSandboxRequest, uint64, error) {
+	return nil, 0, l.err
 }
 
 func TestVMMTemplateListerAdapter_ListWarmableTemplates(t *testing.T) {

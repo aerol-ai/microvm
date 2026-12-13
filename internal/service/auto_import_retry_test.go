@@ -1,12 +1,14 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -91,12 +93,26 @@ func (f *fakePendingStore) SetAutoImportPending(ctx context.Context, id string, 
 }
 
 type fakeSpecResolver struct {
+	mu    sync.Mutex
 	specs map[string]*models.CreateSandboxRequest
+	// err is a spec read that failed: a worker that reached no server.
+	err error
 }
 
-func (r *fakeSpecResolver) GetSandboxSpec(id string) (*models.CreateSandboxRequest, bool) {
+func (r *fakeSpecResolver) GetSandboxSpec(_ context.Context, id string) (*models.CreateSandboxRequest, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.err != nil {
+		return nil, false, r.err
+	}
 	s, ok := r.specs[id]
-	return s, ok
+	return s, ok, nil
+}
+
+func (r *fakeSpecResolver) set(id string, spec *models.CreateSandboxRequest) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.specs[id] = spec
 }
 
 func eligibleSpec() *models.CreateSandboxRequest {
@@ -189,7 +205,9 @@ func TestReconciler_ForeignTargetRefNeverReachesSpec(t *testing.T) {
 // leaves the row pending, so the next sweep writes it again; cleared first,
 // it was never retried.
 func TestReconciler_SpecWriteBeforeFlagClear(t *testing.T) {
+	var aocrCalls atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aocrCalls.Add(1)
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(importResponse{AlreadyPresent: true, TargetRef: "cluster/cl-prod-us-east/_imported/ghcr.io/aerol-ai/sandbox:v1--idle-90d"})
 	}))
@@ -220,13 +238,95 @@ func TestReconciler_SpecWriteBeforeFlagClear(t *testing.T) {
 		store := newFakeStore()
 		store.seed("sb-1", true)
 		store.setErr = errors.New("flag clear boom")
+		specs := &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": eligibleSpec()}}
 		r := NewAutoImportReconciler(imp, store, specs, slog.Default(), 1)
 		mut := &markImportedSpy{}
 		r.SetSpecMutator(mut)
-		if got := r.retryOne(context.Background(), "sb-1"); got != retryFailed || mut.calls != 1 {
-			t.Fatalf("outcome=%v writes=%d, want retryFailed after 1 write", got, mut.calls)
+		calls := aocrCalls.Load()
+		if got := r.retryOne(context.Background(), "sb-1"); got != retryFailed || mut.calls != 1 || !store.pending["sb-1"] {
+			t.Fatalf("outcome=%v writes=%d pending=%v, want retryFailed after 1 write, still pending", got, mut.calls, store.pending["sb-1"])
+		}
+		// The next sweep reads the spec the first one wrote: it only drops
+		// the flag, with no second import and no second write.
+		imported := eligibleSpec()
+		imported.ImageDistributionMode = models.ImageDistributionAOCRImported
+		imported.ImageRegistryRef = mut.ref
+		specs.set("sb-1", imported)
+		store.setErr = nil
+		stats, err := r.RunOnce(context.Background())
+		if err != nil || stats.Skipped != 1 || stats.Succeeded != 0 || mut.calls != 1 || store.pending["sb-1"] || aocrCalls.Load() != calls+1 {
+			t.Fatalf("err=%v stats=%+v writes=%d pending=%v AOCR calls=%d, want 1 skipped, still 1 write, cleared, 1 AOCR call",
+				err, stats, mut.calls, store.pending["sb-1"], aocrCalls.Load()-calls)
 		}
 	})
+	t.Run("spec read fails", func(t *testing.T) {
+		store := newFakeStore()
+		store.seed("sb-1", true)
+		var logs bytes.Buffer
+		specs := &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": eligibleSpec()}, err: errors.New("no leader")}
+		r := NewAutoImportReconciler(imp, store, specs, slog.New(slog.NewTextHandler(&logs, nil)), 1)
+		mut := &markImportedSpy{}
+		r.SetSpecMutator(mut)
+		calls := aocrCalls.Load()
+		stats, err := r.RunOnce(context.Background())
+		if err != nil || stats.Failed != 1 || stats.Skipped != 0 || mut.calls != 0 || !store.pending["sb-1"] || aocrCalls.Load() != calls {
+			t.Fatalf("err=%v stats=%+v writes=%d pending=%v AOCR calls=%d, want 1 failed, no import, no write, still pending",
+				err, stats, mut.calls, store.pending["sb-1"], aocrCalls.Load()-calls)
+		}
+		if !strings.Contains(logs.String(), "spec read failed; retrying next sweep") {
+			t.Fatalf("log %q, want the read failure", logs.String())
+		}
+	})
+}
+
+// A worker's spec write-back reads the spec again before it writes. A read
+// that fails there must not count as "no spec, nothing to write": that
+// cleared the flag and logged success with no spec written.
+func TestReconciler_WriteBackReadFailureKeepsRowPending(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(importResponse{AlreadyPresent: true, TargetRef: "cluster/cl-prod-us-east/_imported/ghcr.io/aerol-ai/sandbox:v1--idle-90d"})
+	}))
+	defer srv.Close()
+	imp, err := NewAutoImporter(validImportCfg(srv.URL))
+	if err != nil {
+		t.Fatalf("importer: %v", err)
+	}
+	for _, tc := range []struct {
+		name    string
+		lookErr error
+		gone    bool
+	}{
+		{name: "write-back read fails", lookErr: errors.New("no leader")},
+		{name: "write-back read finds no spec", gone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			c := &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(eligibleSpec(), 0), err: tc.lookErr}
+			if tc.gone {
+				c.spec, c.prev = nil, nil
+			}
+			svc := &Service{logger: logger}
+			svc.AttachCluster(c)
+			store := newFakeStore()
+			store.seed("sb-1", true)
+			specs := &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": eligibleSpec()}}
+			r := NewAutoImportReconciler(imp, store, specs, logger, 1)
+			r.SetSpecMutator(svc)
+			stats, err := r.RunOnce(context.Background())
+			if err != nil || stats.Failed != 1 || stats.Succeeded != 0 || !store.pending["sb-1"] || c.writes != 0 {
+				t.Fatalf("err=%v stats=%+v pending=%v writes=%d, want 1 failed, still pending, no write", err, stats, store.pending["sb-1"], c.writes)
+			}
+			if strings.Contains(logs.String(), "auto-import retry: succeeded") {
+				t.Fatalf("log claims success:\n%s", logs.String())
+			}
+			// One warning, worded for a caller that retries.
+			if n := strings.Count(logs.String(), "level=WARN"); n != 1 || !strings.Contains(logs.String(), "spec write failed; retrying next sweep") {
+				t.Fatalf("%d warnings, want 1 saying it retries:\n%s", n, logs.String())
+			}
+		})
+	}
 }
 
 func TestReconciler_NoSpecSkipsAndClears(t *testing.T) {

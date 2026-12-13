@@ -285,3 +285,62 @@ func TestAgentSpecWritesCarryTheVersion(t *testing.T) {
 		t.Fatal("a nil agent cannot enable the fence")
 	}
 }
+
+// LookupSpec tells a spec read that failed from a sandbox with no spec; the
+// auto-import write-back must not record an import on a failed read.
+// SpecAndVersionOf still answers nil for both.
+func TestLookupSpecTellsAFailedReadFromNoSpec(t *testing.T) {
+	spec := models.CreateSandboxRequest{Image: "alpine", CPU: 2}
+	agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case PublicInternalPlacementPath + "sb-a":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(PlacementLookupResponse{SandboxID: "sb-a",
+				Placement: Placement{SandboxID: "sb-a", Version: 42, Spec: &spec}})
+		case PublicInternalPlacementPath + "sb-no-spec":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(PlacementLookupResponse{SandboxID: "sb-no-spec",
+				Placement: Placement{SandboxID: "sb-no-spec", Version: 9}})
+		case PublicInternalPlacementPath + "sb-no-leader":
+			http.Error(w, "no leader", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}), Member{NodeID: "worker-self", Alive: true, Role: config.NodeRoleWorker})
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		name        string
+		ctx         context.Context
+		id          string
+		wantCPU     float64
+		wantVersion uint64
+		wantErr     bool
+	}{
+		{name: "spec", ctx: context.Background(), id: "sb-a", wantCPU: 2, wantVersion: 42},
+		{name: "placement with no spec", ctx: context.Background(), id: "sb-no-spec"},
+		{name: "no placement", ctx: context.Background(), id: "sb-missing"},
+		{name: "no server can answer", ctx: context.Background(), id: "sb-no-leader", wantErr: true},
+		{name: "caller gone", ctx: cancelled, id: "sb-a", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, version, err := agent.LookupSpec(tc.ctx, tc.id)
+			if (err != nil) != tc.wantErr || version != tc.wantVersion || (got == nil) != (tc.wantCPU == 0) || (got != nil && got.CPU != tc.wantCPU) {
+				t.Fatalf("LookupSpec = (%+v, %d, %v), want CPU %v at %d, error %v", got, version, err, tc.wantCPU, tc.wantVersion, tc.wantErr)
+			}
+		})
+	}
+	if s, v := agent.SpecAndVersionOf("sb-no-leader"); s != nil || v != 0 {
+		t.Fatalf("SpecAndVersionOf on a failed read = %+v %d, want nil 0 as before", s, v)
+	}
+
+	f := newPlacementFSM()
+	placeForSpecFence(t, f)
+	c := &Cluster{fsm: f}
+	if got, version, err := c.LookupSpec(context.Background(), "sb-x"); err != nil || got == nil || got.CPU != 1 || version != 1 {
+		t.Fatalf("server LookupSpec = (%+v, %d, %v), want CPU 1 at 1", got, version, err)
+	}
+	if got, version, err := c.LookupSpec(context.Background(), "sb-missing"); err != nil || got != nil || version != 0 {
+		t.Fatalf("server LookupSpec of a missing sandbox = (%+v, %d, %v), want none", got, version, err)
+	}
+}

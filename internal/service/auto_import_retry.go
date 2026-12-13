@@ -29,12 +29,13 @@ type AutoImportPendingStore interface {
 // sandbox row only carries the runtime view. In standalone mode this is
 // backed by an in-memory map; in cluster mode by the Raft FSM.
 //
-// Returns nil, false when no replicated spec exists — the reconciler
-// treats that as "drop the flag, nothing to retry" rather than as an
-// error, since a sandbox without a spec cannot meaningfully be recreated
-// elsewhere anyway.
+// Returns nil, false, nil when no replicated spec exists — the reconciler
+// treats that as "drop the flag, nothing to retry", since a sandbox
+// without a spec cannot meaningfully be recreated elsewhere anyway. A read
+// that failed must return its error instead (Service.LookupReplicatedSpec):
+// the spec may well be there, so the row stays pending for the next sweep.
 type AutoImportSpecResolver interface {
-	GetSandboxSpec(sandboxID string) (*models.CreateSandboxRequest, bool)
+	GetSandboxSpec(ctx context.Context, sandboxID string) (*models.CreateSandboxRequest, bool, error)
 }
 
 // AutoImportSpecMutator is the optional write-back hook. After a successful
@@ -194,7 +195,12 @@ func (r *AutoImportReconciler) retryOne(ctx context.Context, sandboxID string) r
 		return retrySkipped
 	}
 
-	spec, ok := r.specs.GetSandboxSpec(sandboxID)
+	spec, ok, err := r.specs.GetSandboxSpec(ctx, sandboxID)
+	if err != nil {
+		r.logger.Warn("auto-import retry: spec read failed; retrying next sweep",
+			"sandbox_id", sandboxID, "error", err)
+		return retryFailed
+	}
 	if !ok || spec == nil {
 		// No replicated spec → no useful import. Clear the flag so we
 		// don't keep scanning this row forever; recreate is already

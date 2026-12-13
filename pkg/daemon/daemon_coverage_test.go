@@ -566,8 +566,8 @@ func TestStartTemplateArtifactPushReconciler_HostFallback(t *testing.T) {
 func TestGetSandboxSpec_NilCluster(t *testing.T) {
 	svc := service.New(config.Config{}, testLogger(), nil, nil, nil, nil, nil, nil, nil)
 	resolver := autoImportSpecResolver{svc: svc}
-	if spec, ok := resolver.GetSandboxSpec("anything"); ok || spec != nil {
-		t.Fatalf("GetSandboxSpec on nil cluster = (%+v, %v), want (nil, false)", spec, ok)
+	if spec, ok, err := resolver.GetSandboxSpec(context.Background(), "anything"); err != nil || ok || spec != nil {
+		t.Fatalf("GetSandboxSpec on nil cluster = (%+v, %v, %v), want (nil, false, nil)", spec, ok, err)
 	}
 }
 
@@ -938,8 +938,8 @@ func TestCoverage95DaemonAdapterSuccessPaths(t *testing.T) {
 
 	t.Run("get_sandbox_spec_nil_cluster", func(t *testing.T) {
 		resolver := autoImportSpecResolver{svc: &service.Service{}}
-		if spec, ok := resolver.GetSandboxSpec("x"); ok || spec != nil {
-			t.Fatalf("GetSandboxSpec = (%+v, %v), want (nil,false)", spec, ok)
+		if spec, ok, err := resolver.GetSandboxSpec(ctx, "x"); err != nil || ok || spec != nil {
+			t.Fatalf("GetSandboxSpec = (%+v, %v, %v), want (nil,false,nil)", spec, ok, err)
 		}
 	})
 
