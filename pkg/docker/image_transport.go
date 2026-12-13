@@ -99,6 +99,10 @@ type RegistryRepo struct {
 	// Path is the repository path, with no tag or digest. A Docker Hub
 	// name of one segment gets its implicit "library/".
 	Path string
+	// Tag is the tag as written, or "" when there is none (a name alone,
+	// or a digest alone). In "app:1@sha256:..." the tag is "1": the
+	// digest is cut off first, so its "sha256:" is never read as a tag.
+	Tag string
 	// Cluster is Path's segments when the repository is in a cluster's
 	// own registry paths, nil otherwise: "cluster" or "cluster/..." on a
 	// named registry (what the cluster pull credential is presented for),
@@ -108,8 +112,8 @@ type RegistryRepo struct {
 }
 
 // ParseRegistryRepo reads ref, plain or behind docker://, as the registry
-// host and repository path the engines pull it from. ok is false for an
-// empty ref or any other transport (IsRegistryImageRef).
+// host, repository path and tag the engines pull it from. ok is false for
+// an empty ref or any other transport (IsRegistryImageRef).
 //
 // The host is split off the way distribution/reference does it, and so
 // Docker, containerd and skopeo: the first segment is a host when it holds
@@ -129,14 +133,16 @@ func ParseRegistryRepo(ref string) (RegistryRepo, bool) {
 	if at := strings.IndexByte(rest, '@'); at >= 0 {
 		rest = rest[:at]
 	}
+	tag := ""
 	if colon := strings.LastIndexByte(rest, ':'); colon > strings.LastIndexByte(rest, '/') {
+		tag = rest[colon+1:]
 		rest = rest[:colon]
 	}
 	dockerHub := host == "" || host == "docker.io" || host == "index.docker.io"
 	if dockerHub && !strings.Contains(rest, "/") {
 		rest = "library/" + rest
 	}
-	repo := RegistryRepo{Host: host, Path: rest}
+	repo := RegistryRepo{Host: host, Path: rest, Tag: tag}
 	parts := strings.Split(rest, "/")
 	if parts[0] == "cluster" && (!dockerHub || len(parts) >= 3) {
 		repo.Cluster = parts

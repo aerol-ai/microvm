@@ -120,6 +120,30 @@ func TestParseRegistryRepo(t *testing.T) {
 	}
 }
 
+// The tag is what follows the last ":" after the last "/", once a digest is
+// cut off. A port is never a tag, and neither is a digest's "sha256:".
+func TestParseRegistryRepoTag(t *testing.T) {
+	const dgst = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct{ ref, path, tag string }{
+		{"alpine", "library/alpine", ""},
+		{"alpine:3.20", "library/alpine", "3.20"},
+		{"ghcr.io/org/app", "org/app", ""},
+		{"ghcr.io/org/app:v1", "org/app", "v1"},
+		{"ghcr.io/org/app@" + dgst, "org/app", ""},
+		{"ghcr.io/org/app:v1@" + dgst, "org/app", "v1"},
+		{"localhost:5000/app", "app", ""},
+		{"localhost:5000/app:1", "app", "1"},
+		{"docker://ghcr.io/org/app:v1", "org/app", "v1"},
+		{"[::1]:5000/app:1", "app", "1"},
+		{"ghcr.io/org/app:", "org/app", ""},
+	} {
+		repo, ok := ParseRegistryRepo(tc.ref)
+		if !ok || repo.Path != tc.path || repo.Tag != tc.tag {
+			t.Errorf("ParseRegistryRepo(%q) = (%+v, %v), want path %q tag %q", tc.ref, repo, ok, tc.path, tc.tag)
+		}
+	}
+}
+
 // The cluster PAT goes only with a registry pull. A transport that reads
 // the host needs none, and skopeo would not read the ref as this registry
 // name anyway.

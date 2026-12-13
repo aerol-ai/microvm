@@ -316,3 +316,84 @@ func TestParseUpstreamFromRegistryRef(t *testing.T) {
 		})
 	}
 }
+
+// Auto-import reads a ref the way the pull, its credential and the tenant
+// checks do (docker.ParseRegistryRepo). Each row is one ref shape: whether
+// the reconciler asks AOCR for an import, and the host, repo and tag it
+// sends. "before" notes what the older host rule of this file gave, where
+// it differed.
+func TestAutoImportRequestFromSpecRefShapes(t *testing.T) {
+	const dgst = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	cases := []struct {
+		name, ref, image string
+		ok               bool
+		host, repo, tag  string
+	}{
+		// Docker Hub: no host, so no import. Unchanged.
+		{name: "bare name", ref: "alpine"},
+		{name: "bare name with tag", ref: "alpine:3.20"},
+		{name: "hub library path", ref: "library/redis"},
+		{name: "hub user path", ref: "user/app:1"},
+		// Docker Hub named by host: a request is built, as before. The
+		// mirror does not front docker.io, so a pull of it never flags one.
+		{name: "docker.io user", ref: "docker.io/user/app:1", ok: true, host: "docker.io", repo: "user/app", tag: "1"},
+		// before: repo "alpine". Docker Hub's real name has "library/".
+		{name: "docker.io one segment", ref: "docker.io/alpine:3.20", ok: true, host: "docker.io", repo: "library/alpine", tag: "3.20"},
+		{name: "index.docker.io", ref: "index.docker.io/user/app:1", ok: true, host: "index.docker.io", repo: "user/app", tag: "1"},
+		{name: "registry-1.docker.io", ref: "registry-1.docker.io/library/alpine:3.20", ok: true, host: "registry-1.docker.io", repo: "library/alpine", tag: "3.20"},
+		// before: host "docker:", repo "/ghcr.io/org/app".
+		{name: "docker:// prefix", ref: "docker://ghcr.io/org/app:v1", ok: true, host: "ghcr.io", repo: "org/app", tag: "v1"},
+		// before: host "GHCR.IO" (AOCR lower-cases it, so the same import).
+		{name: "upper-case host with dot", ref: "GHCR.IO/org/app:v1", ok: true, host: "ghcr.io", repo: "org/app", tag: "v1"},
+		// before: no host, so no import.
+		{name: "upper-case host without dot", ref: "MYREG/org/app:v1", ok: true, host: "myreg", repo: "org/app", tag: "v1"},
+		{name: "localhost with port", ref: "localhost:5000/app:1", ok: true, host: "localhost:5000", repo: "app", tag: "1"},
+		{name: "localhost", ref: "localhost/team/app", ok: true, host: "localhost", repo: "team/app"},
+		{name: "host and port", ref: "reg.example.com:5000/team/app:1.0", ok: true, host: "reg.example.com:5000", repo: "team/app", tag: "1.0"},
+		// before: repo "app@sha256", tag = the digest's hex.
+		{name: "digest only", ref: "reg.example.com/app@" + dgst, ok: true, host: "reg.example.com", repo: "app"},
+		// before: repo "app:1.0@sha256", tag = the digest's hex.
+		{name: "tag and digest", ref: "reg.example.com/app:1.0@" + dgst, ok: true, host: "reg.example.com", repo: "app", tag: "1.0"},
+		// The mirror leaves its own host alone, so a pull of this never
+		// flags an import. Read the same either way.
+		{name: "AOCR mirror ref", ref: "mirror.aocr.aerol.ai/aocr/ghcr/org/app:v1", ok: true, host: "mirror.aocr.aerol.ai", repo: "aocr/ghcr/org/app", tag: "v1"},
+		{name: "IPv6 host", ref: "[::1]:5000/app:1", ok: true, host: "[::1]:5000", repo: "app", tag: "1"},
+		// before: host " ghcr.io", tag "v1 ".
+		{name: "spaces around", ref: " ghcr.io/org/app:v1 ", ok: true, host: "ghcr.io", repo: "org/app", tag: "v1"},
+		{name: "image when no ref", image: "ghcr.io/org/app:v1", ok: true, host: "ghcr.io", repo: "org/app", tag: "v1"},
+		{name: "ref wins over image", ref: "library/redis", image: "ghcr.io/org/app:v1"},
+		{name: "empty"},
+		// Junk: never a request.
+		{name: "only spaces", ref: "   "},
+		{name: "host without repo", ref: "ghcr.io/"},
+		{name: "docker.io without repo", ref: "docker.io/"},
+		{name: "slash only", ref: "/"},
+		{name: "colons only", ref: "::::"},
+		// before: host "ghcr.io", repo "/app".
+		{name: "empty path segment", ref: "ghcr.io//app"},
+		// before: host "docker:", repo "/".
+		{name: "docker:// alone", ref: "docker://"},
+		// Not a registry pull. before: host "oci-archive:", "https:", "DOCKER:".
+		{name: "oci-archive transport", ref: "oci-archive:/srv/app.tar"},
+		{name: "https scheme", ref: "https://ghcr.io/org/app"},
+		{name: "upper-case DOCKER://", ref: "DOCKER://ghcr.io/org/app"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req, ok := autoImportRequestFromSpec(&models.CreateSandboxRequest{
+				Failover:         &models.Failover{Policy: models.FailoverPolicyRecreate},
+				ImageDigest:      dgst,
+				Image:            c.image,
+				ImageRegistryRef: c.ref,
+			})
+			if ok != c.ok || req.UpstreamHost != c.host || req.UpstreamRepo != c.repo || req.UpstreamTag != c.tag {
+				t.Fatalf("ref %q image %q: got ok=%v (%q, %q, %q), want ok=%v (%q, %q, %q)",
+					c.ref, c.image, ok, req.UpstreamHost, req.UpstreamRepo, req.UpstreamTag,
+					c.ok, c.host, c.repo, c.tag)
+			}
+			if ok && req.UpstreamDigest != dgst {
+				t.Fatalf("digest %q, want %q", req.UpstreamDigest, dgst)
+			}
+		})
+	}
+}
