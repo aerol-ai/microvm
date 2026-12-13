@@ -426,6 +426,11 @@ func TestUpgradeClusterStatusStopRollbackTable(t *testing.T) {
 	if req := f.applyReqs[0]; req.Source != upgradewire.SourceUpload || !req.Hold || len(req.Files) != 4 {
 		t.Fatalf("apply = %+v", req)
 	}
+	// The leader's first look at the rollout skips wkr-2, down when
+	// staging starts, and stages the rest; it is still staging.
+	f.advance = true
+	f.step()
+	f.advance = false
 	for _, tc := range []struct {
 		args   []string
 		golden string

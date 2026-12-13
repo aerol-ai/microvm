@@ -52,12 +52,14 @@ func TestUpgradePlanCluster(t *testing.T) {
 		t.Fatal(h.stderr.String())
 	}
 	h.jsonOut(&p)
-	// The leader goes last of the servers; workers in batches of 10%, at least 1.
+	// The leader goes last of the servers; workers in batches of 10%, at
+	// least 1. A node the leader skips or has nothing to do for keeps its
+	// place, as in `upgrade status`.
 	order := map[string]int{}
 	for _, n := range p.Nodes {
 		order[n.NodeID] = n.Order
 	}
-	if order["srv-a"] != 3 || order["srv-b"] != 1 || order["ing-1"] != 4 || order["wkr-2"] != 0 || order["wkr-3"] != 0 || p.BatchSize != 1 ||
+	if order["srv-a"] != 3 || order["srv-b"] != 1 || order["ing-1"] != 4 || order["wkr-2"] != 6 || order["wkr-3"] != 7 || p.BatchSize != 1 ||
 		p.HostSetup != "changes" || p.EgressGateway != "stays up" || p.RollbackAfterFinalize || p.OneWayMigrations[0] != 7 || !p.Allowed {
 		t.Fatalf("plan = %+v", p)
 	}
@@ -207,9 +209,6 @@ func TestStepChain(t *testing.T) {
 	}
 	if lowest([]string{"v0.6.12", "v0.6.9", "v0.7.0"}) != "v0.6.9" {
 		t.Fatal("lowest")
-	}
-	if tierOf("") != tierServers || tierOf("mixed") != tierServers || tierOf("ingress") != tierIngress {
-		t.Fatal("tierOf")
 	}
 }
 

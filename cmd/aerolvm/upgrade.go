@@ -1107,10 +1107,10 @@ func (a *app) printSkipped(ro upgradewire.Rollout, skipped []upgradewire.Rollout
 		fmt.Fprintf(a.stdout, "\nSkipped nodes were down during the rollback. Each stays cordoned until it runs %s again. For each one:\n", prev)
 		fmt.Fprintf(a.stdout, "  start it again. If it runs %s, the leader uncordons it. If it runs %s, first run on it: sudo sandboxd upgrade node %s --rollback; or\n", prev, ro.TargetVersion, prev)
 	case ro.Direction == upgradewire.DirectionRollback:
-		fmt.Fprintln(a.stdout, "\nSkipped nodes were down when their turn came. The rollback does not wait for them. For each one:")
+		fmt.Fprintln(a.stdout, "\nSkipped nodes were down when staging started or when their turn came. The rollback does not wait for them. For each one:")
 		fmt.Fprintln(a.stdout, "  start it again before the rollback ends: it stays cordoned, the leader rolls it back, then uncordons it; or")
 	default:
-		fmt.Fprintln(a.stdout, "\nSkipped nodes were down when their turn came, and finalize waits for them. For each one:")
+		fmt.Fprintln(a.stdout, "\nSkipped nodes were down when staging started or when their turn came, and finalize waits for them. For each one:")
 		fmt.Fprintln(a.stdout, "  start it again: it stays cordoned, the leader upgrades it, then uncordons it; or")
 	}
 	for _, n := range skipped {

@@ -24,8 +24,9 @@ type rolloutWalkCase struct {
 	Leader     string `json:"leader"`
 	Batch      string `json:"batch"`
 	PauseAfter int    `json:"pause_after"`
-	// Nodes are "id role version"; servers are the Raft voters, in this
-	// order.
+	// Nodes are "id role version", with "voter" after them for a Raft
+	// voter whose role is not "server" (a mixed one, say). The Raft voters
+	// are the servers and those, in this order.
 	Nodes []string `json:"nodes"`
 	// RollbackAt is when the rollback starts: "paused" (at the pause),
 	// "done" (resume at a pause, then roll back once every node is done)
@@ -114,12 +115,12 @@ func TestRolloutWalkMatchesTheSharedCases(t *testing.T) {
 			nodes := &fakeNodes{host: host, nodes: map[string]*fakeNode{}}
 			for _, line := range c.Nodes {
 				f := strings.Fields(line)
-				if len(f) != 3 {
-					t.Fatalf("node %q: want id role version", line)
+				if len(f) != 3 && (len(f) != 4 || f[3] != "voter") {
+					t.Fatalf("node %q: want id role version, then voter or nothing", line)
 				}
 				host.memberM[f[0]] = Member{NodeID: f[0], Role: f[1], Alive: true, Version: f[2], Arch: "amd64", InternalURL: "https://" + f[0]}
 				nodes.nodes[f[0]] = &fakeNode{version: f[2]}
-				if f[1] == "server" {
+				if f[1] == "server" || len(f) == 4 {
 					host.servers[f[0]] = true
 					host.voterL = append(host.voterL, f[0])
 				}

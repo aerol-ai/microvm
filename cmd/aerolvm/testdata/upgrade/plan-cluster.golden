@@ -9,10 +9,10 @@ ORDER   NODE    ROLE      VERSION   STATUS         BATCH   ACTION
 3       srv-a   server    v0.6.12   Ready,Leader   -       upgrade (last server: it hands off leadership first)
 4       ing-1   ingress   v0.6.12   Ready          -       upgrade
 5       wkr-1   worker    v0.6.12   Ready          1       upgrade
--       wkr-2   worker    v0.6.12   NotReady       -       skip: down (upgraded when it is back)
--       wkr-3   worker    v0.6.13   Ready          -       skip: already on the target
-6       wkr-4   worker    v0.6.12   Ready          2       upgrade
-7       wkr-5   worker    v0.6.12   Ready          2       upgrade
+6       wkr-2   worker    v0.6.12   NotReady       2       skip: down (upgraded when it is back)
+7       wkr-3   worker    v0.6.13   Ready          2       skip: already on the target
+8       wkr-4   worker    v0.6.12   Ready          3       upgrade
+9       wkr-5   worker    v0.6.12   Ready          3       upgrade
 
 Version skew:        allowed (upgrade_from_min v0.6.12)
 One-way migrations:  finalize runs 7: after finalize there is no rollback
@@ -36,7 +36,7 @@ What a running sandbox sees while sandboxd restarts, on every node:
   Caddy                                  restarts only when its file changes
 
 Warnings:
-  - the rollout pauses after the first 1 worker(s); go on with: aerolvm upgrade resume
+  - the rollout pauses before it restarts any node: 1 worker(s) already run v0.6.13, and --pause-after 1 counts them; go on with: aerolvm upgrade resume
   - down nodes are skipped and upgraded when they come back; finalize waits for them: wkr-2
   - 2 WASM and 1 V8-isolate sandbox(es) run now: they keep running through each node's restart, but on a node whose running sandboxd predates the hand-over, each restarts once: a WASM sandbox keeps its /work files, an isolate starts fresh on its next request
 

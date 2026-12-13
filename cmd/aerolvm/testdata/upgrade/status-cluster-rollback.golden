@@ -8,7 +8,7 @@ Started by:      operator
 Settings:        batch 10%, node timeout 10m0s, hold
 Active version:  v0.6.12
 Created:         2026-11-07T10:00:01Z
-Updated:         2026-11-07T10:00:09Z
+Updated:         2026-11-07T10:00:10Z
 
 ORDER   NODE    ROLE      ARCH    BATCH   STATE     VERSION   NOTE
 1       srv-b   server    amd64   -       done      v0.6.12   -
@@ -16,7 +16,7 @@ ORDER   NODE    ROLE      ARCH    BATCH   STATE     VERSION   NOTE
 3       srv-a   server    amd64   -       done      v0.6.12   -
 4       ing-1   ingress   amd64   -       done      v0.6.12   -
 5       wkr-1   worker    amd64   1       done      v0.6.12   -
-6       wkr-2   worker    amd64   2       skipped   v0.6.12   down when its turn came
+6       wkr-2   worker    amd64   2       skipped   v0.6.12   down when staging started
 7       wkr-3   worker    amd64   3       done      v0.6.12   -
 
 Skipped nodes were down during the rollback. Each stays cordoned until it runs v0.6.12 again. For each one:

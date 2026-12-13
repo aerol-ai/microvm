@@ -13,28 +13,28 @@ nodes:
       node_id: srv-b
       order: 1
       role: server
-      state: pending
+      state: staged
       updated_at: "2026-11-07T10:00:01Z"
       version: v0.6.12
     - arch: amd64
       node_id: srv-c
       order: 2
       role: server
-      state: pending
+      state: staged
       updated_at: "2026-11-07T10:00:01Z"
       version: v0.6.12
     - arch: amd64
       node_id: srv-a
       order: 3
       role: server
-      state: pending
+      state: staged
       updated_at: "2026-11-07T10:00:01Z"
       version: v0.6.12
     - arch: amd64
       node_id: ing-1
       order: 4
       role: ingress
-      state: pending
+      state: staged
       updated_at: "2026-11-07T10:00:01Z"
       version: v0.6.12
     - arch: amd64
@@ -42,12 +42,12 @@ nodes:
       node_id: wkr-1
       order: 5
       role: worker
-      state: pending
+      state: staged
       updated_at: "2026-11-07T10:00:01Z"
       version: v0.6.12
     - arch: amd64
       batch: 2
-      error: down when its turn came
+      error: down when staging started
       node_id: wkr-2
       order: 6
       role: worker
@@ -68,5 +68,5 @@ previous_version: v0.6.12
 source: upload
 state: staging
 target_version: v0.6.13
-updated_at: "2026-11-07T10:00:01Z"
+updated_at: "2026-11-07T10:00:02Z"
 --- stderr

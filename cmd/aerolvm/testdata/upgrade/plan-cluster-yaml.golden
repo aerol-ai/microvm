@@ -54,29 +54,33 @@ nodes:
       version: v0.6.12
     - action: 'skip: down (upgraded when it is back)'
       alive: false
+      batch: 2
       node_id: wkr-2
+      order: 6
       role: worker
       tier: workers
       version: v0.6.12
     - action: 'skip: already on the target'
       alive: true
+      batch: 3
       node_id: wkr-3
+      order: 7
       role: worker
       tier: workers
       version: v0.6.13
     - action: upgrade
       alive: true
-      batch: 2
+      batch: 4
       node_id: wkr-4
-      order: 6
+      order: 8
       role: worker
       tier: workers
       version: v0.6.12
     - action: upgrade
       alive: true
-      batch: 3
+      batch: 5
       node_id: wkr-5
-      order: 7
+      order: 9
       role: worker
       tier: workers
       version: v0.6.12

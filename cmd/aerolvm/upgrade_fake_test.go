@@ -8,8 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -396,15 +394,11 @@ func (f *fakeUpgrade) newRollout(req upgradewire.ApplyRequest, caller string) *u
 		TargetVersion: req.Version, PreviousVersion: f.running, Source: req.Source, Caller: caller, Hold: req.Hold, Batch: batch,
 		PauseAfter: req.PauseAfter, NodeTimeout: req.NodeTimeout, AllowDowntime: req.AllowDowntime, CreatedAt: now, UpdatedAt: now,
 		ActiveVersion: f.running}
+	// A down node stays pending here: the leader skips it when staging
+	// starts (step).
 	for _, n := range f.orderNodes(req.Version, batch, req.PauseAfter) {
 		n.UpdatedAt = now
-		m := f.member(n.NodeID)
-		alive, _ := m["alive"].(bool)
-		switch {
-		case n.State == upgradewire.NodeDone:
-		case !alive:
-			n.State, n.Error = upgradewire.NodeSkipped, "down when its turn came"
-		case f.manual[n.NodeID]:
+		if n.State != upgradewire.NodeDone && f.manual[n.NodeID] {
 			n.State, n.Error = upgradewire.NodeManual, "remote upgrade is off"
 			n.ManualCommand = "sudo sandboxd upgrade node " + req.Version + " --sha256 sandboxd_linux_amd64=" + req.Files["sandboxd_linux_amd64"]
 		}
@@ -413,82 +407,37 @@ func (f *fakeUpgrade) newRollout(req upgradewire.ApplyRequest, caller string) *u
 	return ro
 }
 
-// orderNodes is orderRolloutNodes (internal/cluster/rollout.go) over the
-// fake's members, which the CLI may not import: in each tier the nodes
-// sorted by name with the leader last; servers, ingress, then workers (with
-// one voter: ingress, workers, then the server); workers in batches, the
-// first cut to pause-after; a node already on the target done. The list
-// is in order, as the API's view (RolloutAPIView) is.
-// TestFakeRolloutWalkMatchesTheLeader checks it against the shared cases.
+// orderNodes is the leader's order (rolloutOrder, which plan prints too)
+// over the fake's members. The list is in order, as the API's view
+// (RolloutAPIView) is.
 func (f *fakeUpgrade) orderNodes(target, batch string, pauseAfter int) []upgradewire.RolloutNode {
-	byTier := map[string][]map[string]any{}
+	var members []rolloutMember
 	for _, m := range f.members {
-		role, _ := m["role"].(string)
-		byTier[fakeTier(role)] = append(byTier[fakeTier(role)], m)
+		rm := rolloutMember{}
+		rm.ID, _ = m["node_id"].(string)
+		rm.Role, _ = m["role"].(string)
+		rm.Version, _ = m["version"].(string)
+		rm.Voter, _ = m["voter"].(bool)
+		members = append(members, rm)
 	}
-	leader := f.leader()
-	for _, list := range byTier {
-		sort.SliceStable(list, func(i, j int) bool {
-			a, _ := list[i]["node_id"].(string)
-			b, _ := list[j]["node_id"].(string)
-			if (a == leader) != (b == leader) {
-				return b == leader
-			}
-			return a < b
-		})
-	}
-	size := batchSize(batch, len(byTier["worker"]))
 	var out []upgradewire.RolloutNode
-	for _, tier := range f.tierOrder(upgradewire.DirectionUpgrade) {
-		batchNo, inBatch, first := 1, 0, size
-		if pauseAfter > 0 && pauseAfter < first {
-			first = pauseAfter
+	for _, p := range rolloutOrder(members, f.leader(), target, batch, pauseAfter) {
+		n := upgradewire.RolloutNode{NodeID: p.ID, Role: p.Role, Arch: "amd64", State: upgradewire.NodePending, Version: p.Version, Order: p.Order, Batch: p.Batch}
+		if p.Done {
+			n.State = upgradewire.NodeDone
 		}
-		for _, m := range byTier[tier] {
-			id, _ := m["node_id"].(string)
-			role, _ := m["role"].(string)
-			version, _ := m["version"].(string)
-			n := upgradewire.RolloutNode{NodeID: id, Role: role, Arch: "amd64", State: upgradewire.NodePending, Version: version, Order: len(out) + 1}
-			if tier == "worker" {
-				limit := size
-				if batchNo == 1 {
-					limit = first
-				}
-				if inBatch >= limit {
-					batchNo, inBatch = batchNo+1, 0
-				}
-				n.Batch = batchNo
-				inBatch++
-			}
-			if version == target {
-				n.State = upgradewire.NodeDone
-			}
-			out = append(out, n)
-		}
+		out = append(out, n)
 	}
 	return out
 }
 
-// fakeTier is rolloutTierOf for the fake's roles.
-func fakeTier(role string) string {
-	switch role {
-	case "server", "ingress":
-		return role
-	}
-	return "worker"
-}
-
-// tierOrder is the order the leader walks the tiers in (tickMoving): a
-// rollback goes back from the workers; an upgrade of a cluster with one
-// voter leaves its server for last.
-func (f *fakeUpgrade) tierOrder(direction string) []string {
-	switch {
-	case direction == upgradewire.DirectionRollback:
-		return []string{"worker", "ingress", "server"}
-	case len(f.voters()) == 1:
-		return []string{"ingress", "worker", "server"}
-	}
-	return []string{"server", "ingress", "worker"}
+// tierOf is a node's tier, from its member record as the leader reads it
+// (rolloutTier): a voter is a server whatever its role.
+func (f *fakeUpgrade) tierOf(id string) string {
+	m := f.member(id)
+	role, _ := m["role"].(string)
+	voter, _ := m["voter"].(bool)
+	return rolloutTier(role, voter)
 }
 
 // voters lists the members marked voter, in member order: the fake's Raft
@@ -521,20 +470,37 @@ func (f *fakeUpgrade) step() {
 	ro.UpdatedAt = f.tick()
 	switch ro.State {
 	case upgradewire.StateStaging:
+		// tickStaging: a node down when staging starts is skipped, and the
+		// rest are staged. Running starts at the next look, once no node
+		// is left pending (evAllStaged): the leader's stage calls answer
+		// later.
+		pending := false
 		for i := range ro.Nodes {
-			if ro.Nodes[i].State == upgradewire.NodePending {
-				ro.Nodes[i].State = upgradewire.NodeStaged
+			n := &ro.Nodes[i]
+			if n.State != upgradewire.NodePending {
+				continue
+			}
+			pending = true
+			if alive, _ := f.member(n.NodeID)["alive"].(bool); alive {
+				n.State = upgradewire.NodeStaged
+			} else {
+				n.State, n.Error = upgradewire.NodeSkipped, "down when staging started"
 			}
 		}
-		ro.State = upgradewire.StateRunning
-	case upgradewire.StateRunning:
-		if !f.walk(ro) {
-			ro.State = upgradewire.StateDone
-			return
+		if !pending {
+			ro.State = upgradewire.StateRunning
 		}
-		if ro.PauseAfter > 0 && countDone(ro, "worker") >= ro.PauseAfter {
+	case upgradewire.StateRunning:
+		// tickMoving looks for the pause before it takes a step, so a
+		// worker already on the target can pause the rollout before any
+		// restart.
+		if ro.PauseAfter > 0 && f.countDone(ro, rolloutTierWorker) >= ro.PauseAfter {
 			ro.State = upgradewire.StatePaused
 			ro.PauseAfter = -ro.PauseAfter // once per rollout
+			return
+		}
+		if !f.walk(ro) {
+			ro.State = upgradewire.StateDone
 		}
 	case upgradewire.StateDone:
 		if !ro.Hold {
@@ -553,7 +519,7 @@ func (f *fakeUpgrade) step() {
 // walk takes one step of the leader's walk (tickMoving and stepTier in
 // internal/cluster/rollout_driver.go) and says whether a node was left
 // to step. The first tier with a node pending, staged or upgrading takes
-// the step, in tierOrder. A tier with a node upgrading waits for it: the
+// the step, in rolloutTiers order. A tier with a node upgrading waits for it: the
 // fake's nodes come back at once, so the step finishes them. Nodes in
 // other tiers wait for their own tier's turn. Else every node in the tier
 // that already runs the version it goes to is done at once: no restart,
@@ -580,13 +546,13 @@ func (f *fakeUpgrade) walk(ro *upgradewire.Rollout) bool {
 			n.State, n.Version = upgradewire.NodePending, earlier
 		}
 	}
-	for _, tier := range f.tierOrder(ro.Direction) {
+	for _, tier := range rolloutTiers(ro.Direction == upgradewire.DirectionRollback, len(f.voters()) == 1) {
 		var left []*upgradewire.RolloutNode
 		for i := range ro.Nodes {
 			n := &ro.Nodes[i]
 			switch n.State {
 			case upgradewire.NodePending, upgradewire.NodeStaged, upgradewire.NodeUpgrading:
-				if fakeTier(n.Role) == tier {
+				if f.tierOf(n.NodeID) == tier {
 					left = append(left, n)
 				}
 			}
@@ -693,10 +659,13 @@ func (f *fakeUpgrade) leader() string {
 	return ""
 }
 
-func countDone(ro *upgradewire.Rollout, role string) int {
+// countDone counts the nodes of tier that are done: what --pause-after
+// counts for workers (workersDone), by tier and not by role, as a mixed
+// voter is a server.
+func (f *fakeUpgrade) countDone(ro *upgradewire.Rollout, tier string) int {
 	n := 0
 	for _, x := range ro.Nodes {
-		if x.Role == role && x.State == upgradewire.NodeDone {
+		if f.tierOf(x.NodeID) == tier && x.State == upgradewire.NodeDone {
 			n++
 		}
 	}
@@ -918,33 +887,10 @@ func (f *fakeUpgrade) serveSigning(w http.ResponseWriter, r *http.Request, path 
 // orderRolloutNodes and stepTier again. A case is a fleet on v1 that
 // upgrades to v2 and rolls back; see the file for its fields.
 func TestFakeRolloutWalkMatchesTheLeader(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "internal", "cluster", "testdata", "rollout_walk_cases.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var file struct {
-		Cases []struct {
-			Name, Leader, Batch      string
-			PauseAfter               int    `json:"pause_after"`
-			RollbackAt               string `json:"rollback_at"`
-			Nodes                    []string
-			Order, Upgrade, Rollback string
-		} `json:"cases"`
-	}
-	if err := json.Unmarshal(raw, &file); err != nil || len(file.Cases) == 0 {
-		t.Fatalf("cases: %v (%d)", err, len(file.Cases))
-	}
-	for _, c := range file.Cases {
+	for _, c := range readRolloutWalkCases(t) {
 		t.Run(c.Name, func(t *testing.T) {
 			f := newFakeUpgrade(t, true, "v1")
-			for _, line := range c.Nodes {
-				fl := strings.Fields(line)
-				if len(fl) != 3 {
-					t.Fatalf("node %q: want id role version", line)
-				}
-				f.members = append(f.members, map[string]any{"node_id": fl[0], "role": fl[1], "version": fl[2], "alive": true,
-					"voter": fl[1] == "server", "leader": fl[0] == c.Leader})
-			}
+			f.members = c.members(t)
 			ro := f.newRollout(upgradewire.ApplyRequest{Version: "v2", Batch: c.Batch, PauseAfter: c.PauseAfter, Hold: true}, "operator")
 			f.rollout, f.advance = ro, true
 			var order []string
