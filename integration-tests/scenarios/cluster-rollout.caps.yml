@@ -1,5 +1,5 @@
 # The rollout gate (plans/kubectl-style-cluster-ops.md §9 Phase 3b,
-# UC-641..657 in zz_rollout_test.go): cluster-hetero-lite's 8-member
+# UC-641..659 in zz_rollout_test.go): cluster-hetero-lite's 8-member
 # role-separated topology (3 server / 1 ingress / 4 worker) under its own
 # name, so its Terraform state never meets another run of
 # cluster-hetero-lite. Run it with AEROL_TEST_RUN='TestRolloutLive': every

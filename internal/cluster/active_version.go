@@ -3,7 +3,9 @@ package cluster
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"sort"
 	"sync"
 	"time"
 
@@ -30,7 +32,9 @@ import (
 //     or rolled back), the leader moves it up to the lowest fv every live
 //     member reports, servers, workers and ingress nodes alike. This keeps
 //     `sandboxd upgrade node` and install.sh upgrades, which make no rollout,
-//     turning features on once the whole fleet runs the new build.
+//     turning features on once the whole fleet runs the new build. It never
+//     moves past a server in the Raft configuration, a down one included
+//     (raftServerFloor): see there for why.
 //
 // Until the first write the old check stands, so a cluster mid-way through
 // its first upgrade into this release behaves as it always did.
@@ -148,30 +152,51 @@ func (c *Cluster) raftServersRunAtLeast(min int, feature string) error {
 }
 
 // reconcileActiveVersion is the leader's step for points 1 and 3 above.
+//
+// Every server in the Raft configuration must apply op 48 (the check below
+// on rolloutFSMOpsVersion) and every op the new version turns on. So the
+// version never passes the lowest fv among those servers, down ones
+// included, and a server gossip knows nothing about holds it where it is.
 func (c *Cluster) reconcileActiveVersion(ctx context.Context) {
 	if c == nil || c.raft == nil || c.raft.raft == nil || c.raft.raft.State() != raft.Leader {
 		return
 	}
-	if c.raftServersRunAtLeast(rolloutFSMOpsVersion, "the active cluster version") != nil {
+	floor, err := c.raftServerFloor()
+	if err != nil {
 		return
 	}
 	cur := c.fsm.activeFVValue()
-	var (
-		target  int
-		release string
-	)
-	if cur == 0 {
-		target, release = c.lowestServerFV()
-	} else {
+	target, release := floor.fv, floor.release
+	if cur > 0 {
 		r, _ := c.fsm.rolloutView()
 		if !rolloutTerminal(r) {
 			return
 		}
-		target, release = c.lowestLiveMemberFV()
-		if target <= cur {
+		live, liveRelease := c.lowestLiveMemberFV()
+		if live <= cur {
+			// Nothing to move to, so no server holds the version back.
+			c.activeHold.clear()
 			return
 		}
+		if live < target {
+			target, release = live, liveRelease
+		}
 	}
+	if len(floor.unknown) > 0 {
+		c.activeHold.hold(c.logger, fmt.Sprintf("unknown %v at %d", floor.unknown, cur),
+			"cluster: "+activeVersionWaitsLog+": gossip has no version for these Raft servers, and each may replay the log on an older build",
+			"servers", floor.unknown, "active_fv", cur, "way_out", activeVersionWayOut)
+		return
+	}
+	if target <= cur {
+		// Every live member runs a newer build, so the server at the
+		// floor is down: a live one would be in the live floor too.
+		c.activeHold.hold(c.logger, fmt.Sprintf("down %s at %d from %d", floor.nodeID, floor.fv, cur),
+			"cluster: "+activeVersionWaitsLog+" for a Raft server that is down: it replays the log on the build it last reported when it comes back",
+			"node_id", floor.nodeID, "fv", floor.fv, "build", floor.release, "active_fv", cur, "way_out", activeVersionWayOut)
+		return
+	}
+	c.activeHold.clear()
 	if target < rolloutFSMOpsVersion {
 		return
 	}
@@ -183,6 +208,43 @@ func (c *Cluster) reconcileActiveVersion(ctx context.Context) {
 	if res.Changed {
 		c.logger.Info("cluster: active cluster version moved", "from_fv", cur, "to_fv", res.Active.FV, "release", res.Active.Release)
 	}
+}
+
+// activeVersionWaitsLog starts both lines reconcileActiveVersion logs when
+// a server holds the version back; activeVersionWayOut is what they tell
+// the operator.
+const (
+	activeVersionWaitsLog = "the active cluster version waits"
+	activeVersionWayOut   = "the leader takes a server out of Raft once it has been down for SB_DEAD_OWNER_GRACE (or its restart window); `aerolvm delete node` removes one that is gone for good"
+)
+
+// activeVersionHold is the hold reconcileActiveVersion last logged. The
+// leader runs the step every activeVersionReconcileEvery, and a server can
+// hold the version back for minutes, so it logs a hold once per change,
+// not on every run.
+type activeVersionHold struct {
+	mu    sync.Mutex
+	state string
+}
+
+// hold logs msg with args when state differs from the last hold.
+func (h *activeVersionHold) hold(logger *slog.Logger, state, msg string, args ...any) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if state == h.state {
+		return
+	}
+	h.state = state
+	if logger != nil {
+		logger.Warn(msg, args...)
+	}
+}
+
+// clear forgets the last hold, so the next one logs again.
+func (h *activeVersionHold) clear() {
+	h.mu.Lock()
+	h.state = ""
+	h.mu.Unlock()
 }
 
 // writeActiveVersion proposes opSetActiveVersion on this leader.
@@ -199,28 +261,55 @@ func (c *Cluster) writeActiveVersion(ctx context.Context, cmd ActiveVersionComma
 	return res, nil
 }
 
-// lowestServerFV is the lowest fv among the Raft servers and the build of
-// a server that reports it.
-func (c *Cluster) lowestServerFV() (int, string) {
+// serverFloor is raftServerFloor's answer.
+type serverFloor struct {
+	// fv is the lowest fv a server in the Raft configuration reports, and
+	// release and nodeID the build and ID of the server that reports it.
+	fv      int
+	release string
+	nodeID  string
+	// unknown lists, sorted, the servers gossip has no fv for.
+	unknown []string
+}
+
+// raftServerFloor reads the lowest fv among the servers in the Raft
+// configuration, self included. A server counts at the fv its gossip meta
+// last carried, alive or not. A server that is down is still in Raft, and
+// when it comes back the leader sends it every entry it missed, often
+// before gossip shows it alive again; removeObsoleteServers takes it out
+// only after that. So it would apply ops it does not know if the version
+// had moved past it. Gossip keeps a dead member's meta only until its next
+// refresh (a few seconds); after that the server is unknown, as is one
+// whose meta carries no fv. An unknown server may run any build, so the
+// caller must not move the version while there is one. A server leaves
+// this count only when it leaves the configuration: the dead-owner loop
+// removes it after its grace, or an operator deletes the node.
+//
+// Every server in the configuration counts, voter or not: a non-voter
+// replays the log too. Workers and ingress nodes outside Raft replay
+// nothing, so they do not count here.
+func (c *Cluster) raftServerFloor() (serverFloor, error) {
 	future := c.raft.raft.GetConfiguration()
-	if future.Error() != nil {
-		return 0, ""
+	if err := future.Error(); err != nil {
+		return serverFloor{}, fmt.Errorf("cluster: read raft configuration: %w", err)
 	}
-	low, release := fsmOpsVersion, version.Version
+	out := serverFloor{fv: fsmOpsVersion, release: version.Version, nodeID: c.nodeID}
 	for _, srv := range future.Configuration().Servers {
 		id := string(srv.ID)
 		if id == c.nodeID {
 			continue
 		}
 		m, ok := c.gossip.lookupMember(id)
-		if !ok {
-			return 0, ""
+		if !ok || m.FSMOpsVersion == 0 {
+			out.unknown = append(out.unknown, id)
+			continue
 		}
-		if m.FSMOpsVersion < low {
-			low, release = m.FSMOpsVersion, m.Version
+		if m.FSMOpsVersion < out.fv {
+			out.fv, out.release, out.nodeID = m.FSMOpsVersion, m.Version, id
 		}
 	}
-	return low, release
+	sort.Strings(out.unknown)
+	return out, nil
 }
 
 // lowestLiveMemberFV is the lowest fv any live member reports (self

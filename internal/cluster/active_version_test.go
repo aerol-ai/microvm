@@ -1,7 +1,9 @@
 package cluster
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -13,6 +15,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/version"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 	"github.com/hashicorp/memberlist"
+	"github.com/hashicorp/raft"
 )
 
 // Regression tests for the active cluster version's effects outside the
@@ -187,5 +190,196 @@ func TestAgentActiveVersionFailureWaitsTheTTL(t *testing.T) {
 	agent.activeVersion.mu.Unlock()
 	if got := agent.ActiveFSMOpsVersion(); got != 0 || calls.Load() != 2 {
 		t.Fatalf("after the TTL: fv %d after %d asks, want 0 after 2", got, calls.Load())
+	}
+}
+
+// activeVersionCluster is a one-server Raft cluster for the no-rollout
+// step of the active version (reconcileActiveVersion). Its rollout loop is
+// stopped, so only the test runs the step, and its log is kept so a test
+// can count what the step said.
+func activeVersionCluster(t *testing.T) (*Cluster, func() string) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("starts a raft node")
+	}
+	var logs strings.Builder
+	lw := &lockedWriter{w: &logs}
+	c, cleanup := newTestClusterLogged(t, "srv-a", config.NodeRoleServer, true, nil, nil, lw)
+	t.Cleanup(cleanup)
+	waitForLeader(t, c, 10*time.Second)
+	c.rolloutStop()
+	return c, func() string {
+		lw.mu.Lock()
+		defer lw.mu.Unlock()
+		return logs.String()
+	}
+}
+
+// fakeRaftPorts numbers the addresses addRaftServer gives out.
+var fakeRaftPorts atomic.Int32
+
+// addRaftServer puts nodeID in the Raft configuration as a server the
+// leader cannot reach. It is a non-voter so the one-server test cluster
+// keeps its quorum: the active version counts every server in the
+// configuration alike, since each one replays the log.
+func addRaftServer(t *testing.T, c *Cluster, nodeID string) {
+	t.Helper()
+	// Raft refuses two servers on one address; low ports nothing listens on.
+	addr := raft.ServerAddress(fmt.Sprintf("127.0.0.1:%d", fakeRaftPorts.Add(1)%1000+1))
+	if err := c.raft.raft.AddNonvoter(raft.ServerID(nodeID), addr, 0, 2*time.Second).Error(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func removeRaftServer(t *testing.T, c *Cluster, nodeID string) {
+	t.Helper()
+	if err := c.raft.raft.RemoveServer(raft.ServerID(nodeID), 0, 2*time.Second).Error(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// avMember is a gossip member on the build of fv.
+func avMember(id, role string, alive bool, fv int) Member {
+	return Member{NodeID: id, Role: role, Alive: alive, FSMOpsVersion: fv, Version: fmt.Sprintf("v0.%d.0", fv)}
+}
+
+// activeVersionHoldLog is the start of both lines the step logs when it
+// holds the version back.
+const activeVersionHoldLog = "the active cluster version waits"
+
+// The no-rollout step moves the active version up to the lowest version
+// every live member runs, and never past a server in the Raft
+// configuration: a server that is down still replays the log when it comes
+// back, before the leader can take it out of Raft, so it counts at the
+// version gossip last heard from it. A server gossip knows nothing about
+// may run any build, so it holds the version where it is. A worker or
+// ingress node is not in Raft and replays nothing, so a dead one does not
+// count. Issue #1795.
+func TestReconcileActiveVersionCountsEveryRaftServer(t *testing.T) {
+	newFV, oldFV := fsmOpsVersion, fsmOpsVersion-1
+	const server, worker = config.NodeRoleServer, config.NodeRoleWorker
+	cases := []struct {
+		name string
+		// servers are in the Raft configuration besides this one.
+		servers []string
+		// members are gossip's view besides this one.
+		members []Member
+		// from is the active version before the step; 0 is never written.
+		from int
+		// want is the active version after it, and wantRelease its build
+		// when it moved.
+		want        int
+		wantRelease string
+		// wantHold is a word the step's one hold line must carry; empty
+		// means it logs no hold.
+		wantHold string
+	}{
+		{name: "a dead server holds the version at its last build", servers: []string{"srv-b"},
+			members: []Member{avMember("srv-b", server, false, oldFV), avMember("wkr-1", worker, true, newFV)},
+			from:    oldFV, want: oldFV, wantHold: "srv-b"},
+		{name: "a dead worker does not hold it",
+			members: []Member{avMember("wkr-dead", worker, false, oldFV), avMember("wkr-1", worker, true, newFV)},
+			from:    oldFV, want: newFV, wantRelease: version.Version},
+		{name: "a server gossip has never heard of holds it", servers: []string{"srv-c"},
+			members: []Member{avMember("wkr-1", worker, true, newFV)},
+			from:    oldFV, want: oldFV, wantHold: "srv-c"},
+		{name: "a dead server whose meta has no version holds it", servers: []string{"srv-b"},
+			members: []Member{avMember("srv-b", server, false, 0), avMember("wkr-1", worker, true, newFV)},
+			from:    oldFV, want: oldFV, wantHold: "srv-b"},
+		{name: "a dead server already on the new build does not hold it", servers: []string{"srv-b"},
+			members: []Member{avMember("srv-b", server, false, newFV), avMember("wkr-1", worker, true, newFV)},
+			from:    oldFV, want: newFV, wantRelease: version.Version},
+		{name: "a dead server between the two: the version moves only up to it", servers: []string{"srv-b"},
+			members: []Member{avMember("srv-b", server, false, oldFV), avMember("wkr-1", worker, true, newFV)},
+			from:    oldFV - 1, want: oldFV, wantRelease: fmt.Sprintf("v0.%d.0", oldFV)},
+		{name: "a live server on the old build holds it, as before", servers: []string{"srv-b"},
+			members: []Member{avMember("srv-b", server, true, oldFV), avMember("wkr-1", worker, true, newFV)},
+			from:    oldFV, want: oldFV},
+		{name: "one server: the live members decide",
+			members: []Member{avMember("wkr-1", worker, true, newFV), avMember("wkr-dead", worker, false, oldFV)},
+			from:    oldFV, want: newFV, wantRelease: version.Version},
+		{name: "one server with a live worker on the old build", members: []Member{avMember("wkr-1", worker, true, oldFV)},
+			from: oldFV, want: oldFV},
+		{name: "the first write waits for a server gossip has never heard of", servers: []string{"srv-c"},
+			from: 0, want: 0, wantHold: "srv-c"},
+		{name: "the first write counts a dead server at its last build", servers: []string{"srv-b"},
+			members: []Member{avMember("srv-b", server, false, oldFV)},
+			from:    0, want: oldFV, wantRelease: fmt.Sprintf("v0.%d.0", oldFV)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, logs := activeVersionCluster(t)
+			if tc.from > 0 {
+				setActive(t, c, 1, tc.from, 0, "")
+			}
+			for _, id := range tc.servers {
+				addRaftServer(t, c, id)
+			}
+			seedGossipView(t, c, append([]Member{c.gossip.selfMember()}, tc.members...))
+			c.reconcileActiveVersion(context.Background())
+			got, _ := c.ActiveVersion()
+			if got.FV != tc.want {
+				t.Fatalf("active version %d after the step from %d, want %d", got.FV, tc.from, tc.want)
+			}
+			if tc.wantRelease != "" && got.Release != tc.wantRelease {
+				t.Fatalf("active release %q, want %q", got.Release, tc.wantRelease)
+			}
+			held := strings.Count(logs(), activeVersionHoldLog)
+			switch {
+			case tc.wantHold == "" && held != 0:
+				t.Fatalf("logged a hold:\n%s", logs())
+			case tc.wantHold != "" && (held != 1 || !strings.Contains(logs(), tc.wantHold)):
+				t.Fatalf("want one hold line naming %s, got %d:\n%s", tc.wantHold, held, logs())
+			}
+		})
+	}
+}
+
+// The leader runs the step every 10 seconds; it says why the version waits
+// once per change, not on every run. The way out for a server that does
+// not come back is to take it out of Raft: the dead-owner loop does that
+// once the server has been down for its grace, and an operator can do it
+// at once. Then it holds nothing.
+func TestReconcileActiveVersionLogsAHoldOncePerChange(t *testing.T) {
+	newFV, oldFV := fsmOpsVersion, fsmOpsVersion-1
+	ctx := context.Background()
+	c, logs := activeVersionCluster(t)
+	setActive(t, c, 1, oldFV, 0, "")
+	addRaftServer(t, c, "srv-c")
+	seedGossipView(t, c, []Member{c.gossip.selfMember(), avMember("wkr-1", config.NodeRoleWorker, true, newFV)})
+	run := func(n int) {
+		for range n {
+			c.reconcileActiveVersion(ctx)
+		}
+	}
+	run(3)
+	if n := strings.Count(logs(), activeVersionHoldLog); n != 1 {
+		t.Fatalf("%d hold lines after 3 runs, want 1:\n%s", n, logs())
+	}
+	// A second server gossip does not know: a new state, one more line.
+	addRaftServer(t, c, "srv-d")
+	run(3)
+	if n := strings.Count(logs(), activeVersionHoldLog); n != 2 || !strings.Contains(logs(), "srv-d") {
+		t.Fatalf("%d hold lines after a second unknown server, want 2:\n%s", n, logs())
+	}
+	// Both are taken out of Raft: nothing holds the version.
+	removeRaftServer(t, c, "srv-c")
+	removeRaftServer(t, c, "srv-d")
+	run(1)
+	if fv := c.ActiveFSMOpsVersion(); fv != newFV {
+		t.Fatalf("active version %d once the servers left Raft, want %d", fv, newFV)
+	}
+	if n := strings.Count(logs(), activeVersionHoldLog); n != 2 {
+		t.Fatalf("%d hold lines after the move, want 2:\n%s", n, logs())
+	}
+}
+
+// Cluster mode off, or a node with no Raft: the step does nothing.
+func TestReconcileActiveVersionWithoutRaftIsANoop(t *testing.T) {
+	(*Cluster)(nil).reconcileActiveVersion(context.Background())
+	c := &Cluster{fsm: newPlacementFSM()}
+	c.reconcileActiveVersion(context.Background())
+	if c.ActiveFSMOpsVersion() != 0 {
+		t.Fatal("a cluster with no Raft wrote an active version")
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -391,29 +392,36 @@ func TestExecuteInterruptMessageAndDisconnect(t *testing.T) {
 	}
 }
 
+// The run is quiet for three pongWaits, so its client is still there at the
+// end only if the pongs move the read deadline. pongWait is far above the
+// ping interval: with 300 ms against 50 ms pings, a 250 ms stall of either
+// side's reader on a loaded runner let the deadline pass, and the client
+// got 1006 instead of "done" (the same shape as the PTY test in #1812).
 func TestExecutePingsAndSilentClient(t *testing.T) {
 	l := &fakeLauncher{}
 	e := newTestEnv(t, l, nil)
-	e.h.live = liveness{interval: 50 * time.Millisecond, pongWait: 300 * time.Millisecond, writeWait: time.Second}
+	e.h.live = liveness{interval: 50 * time.Millisecond, pongWait: time.Second, writeWait: time.Second}
 
 	conn := e.dial(t, nil)
-	pings := make(chan struct{}, 16)
+	// A counter, not a channel: a full channel would block the ping
+	// handler, and with it the client's reader and every pong after it.
+	var pings atomic.Int32
 	conn.SetPingHandler(func(string) error {
-		pings <- struct{}{}
+		pings.Add(1)
 		return conn.WriteControl(websocket.PongMessage, nil, time.Now().Add(time.Second))
 	})
-	if err := conn.WriteJSON(ExecuteRequest{Code: "wait 400ms\nprint done"}); err != nil {
+	if err := conn.WriteJSON(ExecuteRequest{Code: "wait 3s\nprint done"}); err != nil {
 		t.Fatal(err)
 	}
 	res := readAll(t, conn, nil)
-	if len(pings) < 2 || res.text("stdout") != "done" || res.closeCode != websocket.CloseNormalClosure {
-		t.Fatalf("%d pings, frames %v, close %d", len(pings), res.frames, res.closeCode)
+	if pings.Load() < 2 || res.text("stdout") != "done" || res.closeCode != websocket.CloseNormalClosure {
+		t.Fatalf("%d pings, frames %v, close %d", pings.Load(), res.frames, res.closeCode)
 	}
 
 	// A client that sends its run and then never reads (so never answers a
-	// ping) is dropped; the run still ends.
+	// ping) is dropped; the run, longer than pongWait, still ends.
 	silent := e.dial(t, nil)
-	if err := silent.WriteJSON(ExecuteRequest{Code: "wait 600ms\nprint unseen"}); err != nil {
+	if err := silent.WriteJSON(ExecuteRequest{Code: "wait 1500ms\nprint unseen"}); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, "silent client's run to end", func() bool { return l.last().finished.Load() == 2 })

@@ -710,6 +710,7 @@ func TestEKSBankClosingLineNamesDrillFails(t *testing.T) {
 // 5 s wait for the mark, so the mark, not the undo's end, is what keeps
 // kill_tree away.
 func TestStopCheckLeavesAnUndoThatBegan(t *testing.T) {
+	needSIGINT(t)
 	extra := `
 slow_undo() { log undo-start; bash -c 'sleep 6; echo undo-done >> "$OUT/log"'; }
 # The check's own PID: sh's parent. bash 3.2 (macOS) has no BASHPID.

@@ -198,6 +198,12 @@ type command struct {
 	// from SelectPlacement, false = uncordon). All other ops leave them zero.
 	NodeID  string `json:"node_id,omitempty"`
 	Drained bool   `json:"drained,omitempty"`
+	// RolloutDrain marks opSetNodeDrainState as the rollout leader's own
+	// cordon or uncordon (rollout_driver.go), not the operator's. From
+	// rolloutCordonFSMOpsVersion the FSM keeps the operator's cordon
+	// through the rollout by it (fsm_rollout.go). Below that version it
+	// changes nothing, and an older build drops it.
+	RolloutDrain bool `json:"rollout_drain,omitempty"`
 	// Hostname carries the single custom-domain hostname for
 	// opAddCustomDomain/opRemoveCustomDomain. Callers MUST canonicalize
 	// (trim + lower-case) before encoding so the replicated index uses
@@ -2002,6 +2008,11 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		// that isn't drained drops nothing.
 		if cmd.NodeID == "" {
 			return fmt.Errorf("placementFSM: opSetNodeDrainState requires node_id")
+		}
+		if !f.rolloutDrainAppliesLocked(cmd) {
+			// The rollout's uncordon of a node the operator cordoned: the
+			// cordon and its wipe job stay (fsm_rollout.go).
+			return nil
 		}
 		if cmd.Drained {
 			if f.drainedNodes == nil {

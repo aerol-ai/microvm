@@ -18,6 +18,16 @@ package suite
 //	   no restarts, no failover
 //	07 rollback to A                UC-654
 //	08 source release + finalize    UC-655, UC-642
+//	09 skipped nodes after a        UC-658
+//	   rollback
+//	10 apply again after a failed   UC-659
+//	   rollback goes forward
+//
+// 09 and 10 (issue #1795) use build D: the build the cluster runs when they
+// start, with "-d" added to its version. They need only a finished rollout
+// (or none) and no cordoned node, so each one also runs alone. 10 ends
+// finalized on D, so the file after this one starts from a finished
+// rollout, as it did before.
 //
 // Every node restarts several times: run it alone,
 // AEROL_TEST_RUN='TestRolloutLive' on cluster-rollout (a copy of cluster-hetero-lite
@@ -37,8 +47,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -355,6 +367,35 @@ func headFile(t *testing.T, sum string) int {
 	return code
 }
 
+// uploadBuild puts a build's files in the leader's store. The PUTs run
+// from a node inside AWS (client_in_vpc_test.go): the files go to S3 once
+// (never scp) and the node sends them to the upload route. A file the
+// leader already has is not sent again. It returns the node and the folder
+// the files are in there.
+func uploadBuild(t *testing.T, version, dir string, files map[string]string) (harness.IntegrationNode, string) {
+	t.Helper()
+	client := clientNode(t)
+	var local []string
+	for name := range files {
+		local = append(local, filepath.Join(dir, name))
+	}
+	sort.Strings(local)
+	staged := clientRoot + "/b-" + version
+	stageOnNode(t, client, staged, local...)
+	for name, sum := range files {
+		if headFile(t, sum) == http.StatusOK {
+			continue
+		}
+		start := time.Now()
+		code, body := putFileFromNode(t, client, staged+"/"+name, sum)
+		if code != http.StatusCreated && code != http.StatusOK {
+			t.Fatalf("PUT %s = %d %s", name, code, body)
+		}
+		t.Logf("uploaded %s from %s in %s: %d", name, client.Name, time.Since(start).Round(time.Second), code)
+	}
+	return client, staged
+}
+
 // sshRoot runs script as root on node and fails the case on error.
 func sshRoot(t *testing.T, node harness.IntegrationNode, script string) string {
 	t.Helper()
@@ -469,27 +510,7 @@ func TestRolloutLive02UploadRoutes(t *testing.T) {
 	rl.versionB = rl.versionA + "-b"
 	rl.buildDir, rl.filesB = buildB(t, rl.versionB)
 	t.Logf("build A %s, build B %s: %v", rl.versionA, rl.versionB, rl.filesB)
-	// The PUTs run from a node inside AWS (client_in_vpc_test.go): B goes
-	// to S3 once and the node sends it to the same route.
-	client := clientNode(t)
-	var local []string
-	for name := range rl.filesB {
-		local = append(local, filepath.Join(rl.buildDir, name))
-	}
-	sort.Strings(local)
-	staged := clientRoot + "/b-" + rl.versionB
-	stageOnNode(t, client, staged, local...)
-	for name, sum := range rl.filesB {
-		if headFile(t, sum) == http.StatusOK {
-			continue
-		}
-		start := time.Now()
-		code, body := putFileFromNode(t, client, staged+"/"+name, sum)
-		if code != http.StatusCreated && code != http.StatusOK {
-			t.Fatalf("PUT %s = %d %s", name, code, body)
-		}
-		t.Logf("uploaded %s from %s in %s: %d", name, client.Name, time.Since(start).Round(time.Second), code)
-	}
+	client, staged := uploadBuild(t, rl.versionB, rl.buildDir, rl.filesB)
 	for name, sum := range rl.filesB {
 		if code := headFile(t, sum); code != http.StatusOK {
 			t.Fatalf("HEAD %s = %d after upload", name, code)
@@ -887,4 +908,529 @@ func TestRolloutLive08ReleaseSourceAndFinalize(t *testing.T) {
 	if code, b := upgradeCall(t, http.MethodPost, upgradewire.ClusterUpgradeRollbackPath, nil); code != http.StatusConflict {
 		t.Fatalf("rollback after finalize = %d %s", code, b)
 	}
+}
+
+// UC-658 — after a rollback, a node the rollout skipped is let back in only
+// once it runs the build the cluster went back to (#1813,
+// rolloutDriver.tickRolledBack). Worker W1 is down when its upgrade turn
+// comes, so it stays on the base build. Worker W2 is upgraded to D, then is
+// down when its rollback turn comes, so it stays on D. Both are skipped, and
+// they stay skipped while they are down. W1 comes back on the base build:
+// the leader uncordons it and marks it done. W2 comes back on D: it stays
+// skipped and cordoned, and status names the hand rollback. Once that has
+// run on W2, the leader lets it in too.
+//
+// A worker that is down at apply never gets an upgrade turn. The leader
+// builds a new rollout's node list from gossip: once gossip has dropped the
+// worker, it is not in the rollout; just after it left, it is still listed
+// as down, so it is taken in and skipped at once at staging ("down when
+// staging started"). Neither is the skip this case checks. That is why W1
+// is stopped at the pause, after it was staged.
+func TestRolloutLive09SkippedNodesAfterRollback(t *testing.T) {
+	harness.Require(t, sc, "UC-658")
+	c, targets := requireRolloutLive(t)
+	prepRollbackCases(t, c)
+	workers := liveWorkers(t, c, targets)
+	if len(workers) < 2 {
+		t.Skipf("needs 2 SSH-reachable live workers, have %d", len(workers))
+	}
+	req := rollbackApply()
+	req.PauseAfter = 1
+	code, b := upgradeCall(t, http.MethodPost, upgradewire.ClusterUpgradePath, req)
+	if code != http.StatusCreated {
+		t.Fatalf("apply %s = %d %s, want a new rollout", rb.target, code, b)
+	}
+	var created upgradewire.Rollout
+	if err := json.Unmarshal(b, &created); err != nil {
+		t.Fatalf("decode the apply answer: %v: %s", err, b)
+	}
+	r := waitRollout(t, 30*time.Minute, "paused", inState(upgradewire.StatePaused, upgradewire.StateFailed))
+	if r.State != upgradewire.StatePaused || r.ID != created.ID {
+		t.Fatalf("rollout = %s (%s): %s", r.State, r.ID, rolloutNodes(r))
+	}
+	// W2 is the canary worker, now on D. W1 is the next worker in line.
+	var w1, w2 string
+	next := 1 << 30
+	for _, n := range r.Nodes {
+		if _, ok := workers[n.NodeID]; !ok {
+			continue
+		}
+		switch {
+		case n.State == upgradewire.NodeDone:
+			w2 = n.NodeID
+		case n.Order < next:
+			w1, next = n.NodeID, n.Order
+		}
+	}
+	if w1 == "" || w2 == "" {
+		t.Fatalf("no canary worker and next worker to pick: %s", rolloutNodes(r))
+	}
+	t.Logf("W1 (down for its upgrade turn) %s, W2 (down for its rollback turn) %s", w1, w2)
+	handRollback := "sandboxd upgrade node " + rb.base + " --rollback --allow-unversioned 2>&1; echo exit=$?"
+	// If the case stops after the rollback but before W2 was put back, W2
+	// is left on D and cordoned, and case 10 and the next file stop at their
+	// start check. Put it back by hand, as status tells an operator to. Only
+	// then: before the rollback ends the cluster is mid-rollout, and one
+	// node's hand rollback would not fix that. Registered before the stops,
+	// so it runs after both restores (cleanups run last first).
+	t.Cleanup(func() {
+		r, _ := getRollout(t)
+		if r == nil || r.ID != created.ID || r.State != upgradewire.StateRolledBack || memberVersions(t, c)[w2] != rb.target {
+			return
+		}
+		t.Logf("CLEANUP: W2 %s still runs %s after the rollback; hand rollback to %s", w2, rb.target, rb.base)
+		if out := sshRoot(t, workers[w2], handRollback); !strings.Contains(out, "exit=0") {
+			t.Errorf("CLEANUP: hand rollback on %s:\n%s", w2, out)
+			return
+		}
+		waitMemberOn(t, c, w2, rb.base, 5*time.Minute)
+		waitLetBackIn(t, c, w2, rb.base)
+	})
+
+	restoreW1 := stopWorkerDaemon(t, c, workers[w1], w1)
+	if code, b := upgradeCall(t, http.MethodPost, upgradewire.ClusterUpgradeResumePath, nil); code != http.StatusOK {
+		t.Fatalf("resume = %d %s", code, b)
+	}
+	r = waitRollout(t, 30*time.Minute, "done", inState(upgradewire.StateDone, upgradewire.StateFailed))
+	if r.State != upgradewire.StateDone {
+		t.Fatalf("rollout = %s: %s (%s)", r.State, rolloutNodes(r), r.Error)
+	}
+	// The reason is the driver's own text (stepTier in
+	// internal/cluster/rollout_driver.go).
+	if n := rolloutNode(r, w1); n.State != upgradewire.NodeSkipped || !strings.Contains(n.Error, "down when its turn came") {
+		t.Fatalf("W1 %s = %+v, want skipped: it was down when its turn came", w1, n)
+	}
+
+	restoreW2 := stopWorkerDaemon(t, c, workers[w2], w2)
+	if code, b := upgradeCall(t, http.MethodPost, upgradewire.ClusterUpgradeRollbackPath, nil); code != http.StatusOK || !strings.Contains(string(b), upgradewire.StateRollingBack) {
+		t.Fatalf("rollback = %d %s", code, b)
+	}
+	r = waitRollout(t, 30*time.Minute, "rolled-back", inState(upgradewire.StateRolledBack, upgradewire.StateFailed))
+	if r.State != upgradewire.StateRolledBack {
+		t.Fatalf("rollback = %s: %s (%s)", r.State, rolloutNodes(r), r.Error)
+	}
+	for _, n := range r.Nodes {
+		want := upgradewire.NodeDone
+		if n.NodeID == w1 || n.NodeID == w2 {
+			want = upgradewire.NodeSkipped
+		}
+		if n.State != want {
+			t.Fatalf("after the rollback %s is %s, want %s: %s", n.NodeID, n.State, want, rolloutNodes(r))
+		}
+	}
+	waitAllOn(t, c, rb.base, 5*time.Minute)
+	// Rolled back is final, and both nodes are down: the leader must write
+	// nothing for them (a tick is every 2 s).
+	holdRollout(t, 20*time.Second, func(r *upgradewire.Rollout) string {
+		for _, id := range []string{w1, w2} {
+			if n := rolloutNode(r, id); n.State != upgradewire.NodeSkipped {
+				return fmt.Sprintf("%s became %s while it was down", id, n.State)
+			}
+		}
+		return ""
+	})
+
+	// W1 is back on the base build: the leader lets it in.
+	restoreW1()
+	if t.Failed() {
+		t.FailNow() // the restore said why
+	}
+	waitLetBackIn(t, c, w1, rb.base)
+
+	// W2 is back on D: it stays out.
+	restoreW2()
+	if t.Failed() {
+		t.FailNow()
+	}
+	waitMemberOn(t, c, w2, rb.target, 2*time.Minute)
+	// The API answers from ingress-1, which asks a server for each node's
+	// cordon and answers "not cordoned" when that one lookup fails
+	// (Agent.IsNodeDrained). So one such answer is not a lost cordon: fail
+	// only on two in a row (reads are 4 s apart). The rollout record comes
+	// from the leader and has no such gap.
+	uncordoned := 0
+	holdRollout(t, 30*time.Second, func(r *upgradewire.Rollout) string {
+		if n := rolloutNode(r, w2); n.State != upgradewire.NodeSkipped {
+			return fmt.Sprintf("W2 %s, back on %s, became %s", w2, rb.target, n.State)
+		}
+		m, ok := memberView(t, c, w2)
+		if ok && m.Drained {
+			uncordoned = 0
+			return ""
+		}
+		if uncordoned++; uncordoned >= 2 {
+			return fmt.Sprintf("W2 %s, back on %s, is not cordoned in %d reads in a row (listed: %v)", w2, rb.target, uncordoned, ok)
+		}
+		t.Logf("W2 %s read as not cordoned once (listed: %v); reading again", w2, ok)
+		return ""
+	})
+	if uncordoned > 0 { // the window ended on a single miss: read once more
+		if m, ok := memberView(t, c, w2); !ok || !m.Drained {
+			t.Fatalf("W2 %s, back on %s, is not cordoned in 2 reads in a row (listed: %v)", w2, rb.target, ok)
+		}
+	}
+	// TODO(fix/cluster-rollout-cordon-owner): that PR makes status say why a
+	// node back on the new build stays cordoned. Check its words here once
+	// it lands. Until then this checks the parts that stay: the node's row
+	// and the hand rollback status tells the operator to run.
+	st := aerolvmLong(t, "upgrade", "status")
+	if st.code != 0 || !statusRowHas(st.stdout, w2, upgradewire.NodeSkipped) || !strings.Contains(st.stdout, "sandboxd upgrade node "+rb.base+" --rollback") {
+		t.Fatalf("status = %d, want W2 %s skipped and the hand rollback to %s:\n%s\n%s", st.code, w2, rb.base, st.stdout, st.stderr)
+	}
+
+	// The hand rollback status names, run on W2. Then the leader lets it in.
+	out := sshRoot(t, workers[w2], handRollback)
+	if !strings.Contains(out, "exit=0") {
+		t.Fatalf("hand rollback on %s:\n%s", w2, out)
+	}
+	waitMemberOn(t, c, w2, rb.base, 5*time.Minute)
+	waitLetBackIn(t, c, w2, rb.base)
+
+	r, code = getRollout(t)
+	if r == nil || r.State != upgradewire.StateRolledBack || r.ID != created.ID {
+		t.Fatalf("rollout once both came back = %+v (GET %d), want %s rolled-back", r, code, created.ID)
+	}
+	for _, n := range r.Nodes {
+		if n.State != upgradewire.NodeDone {
+			t.Fatalf("%s is %s once both came back: %s", n.NodeID, n.State, rolloutNodes(r))
+		}
+	}
+	waitAllOn(t, c, rb.base, 5*time.Minute)
+}
+
+// UC-659 — applying again after a failed rollback goes forward (#1809:
+// RolloutCommand.Forward, cluster version 28). The rollout to D finishes
+// and holds. Its rollback then fails on the last worker it walks: that
+// worker's sandboxd is made immutable (chattr +i, as in UC-644), so its
+// upgrader cannot swap the file and puts D back, while the workers walked
+// before it are back on the base build. With the file fixed, the same apply
+// answers the same rollout, turned toward D: it upgrades those workers
+// again and ends done, every node on D and none cordoned. Finalize then
+// makes D the active version and leaves a finished rollout behind.
+func TestRolloutLive10ApplyAfterFailedRollbackGoesForward(t *testing.T) {
+	harness.Require(t, sc, "UC-659")
+	c, targets := requireRolloutLive(t)
+	prepRollbackCases(t, c)
+	workers := liveWorkers(t, c, targets)
+	if len(workers) < 2 {
+		t.Skipf("needs 2 SSH-reachable live workers, have %d", len(workers))
+	}
+	requireGoForward(t, c)
+	code, b := upgradeCall(t, http.MethodPost, upgradewire.ClusterUpgradePath, rollbackApply())
+	if code != http.StatusCreated {
+		t.Fatalf("apply %s = %d %s, want a new rollout", rb.target, code, b)
+	}
+	var created upgradewire.Rollout
+	if err := json.Unmarshal(b, &created); err != nil {
+		t.Fatalf("decode the apply answer: %v: %s", err, b)
+	}
+	r := waitRollout(t, 40*time.Minute, "done", inState(upgradewire.StateDone, upgradewire.StateFailed))
+	if r.State != upgradewire.StateDone {
+		t.Fatalf("rollout = %s: %s (%s)", r.State, rolloutNodes(r), r.Error)
+	}
+	waitAllOn(t, c, rb.target, 5*time.Minute)
+
+	// A rollback walks the workers first, in order, so the last one fails
+	// after the others went back.
+	var last upgradewire.RolloutNode
+	for _, n := range r.Nodes {
+		if _, ok := workers[n.NodeID]; ok && (last.NodeID == "" || n.Order > last.Order) {
+			last = n
+		}
+	}
+	failing := workers[last.NodeID]
+	sshRoot(t, failing, "chattr +i /usr/local/bin/sandboxd")
+	fixed := false
+	defer func() {
+		if !fixed {
+			sshRoot(t, failing, "chattr -i /usr/local/bin/sandboxd")
+		}
+	}()
+	if code, b := upgradeCall(t, http.MethodPost, upgradewire.ClusterUpgradeRollbackPath, nil); code != http.StatusOK || !strings.Contains(string(b), upgradewire.StateRollingBack) {
+		t.Fatalf("rollback = %d %s", code, b)
+	}
+	r = waitRollout(t, 30*time.Minute, "failed", inState(upgradewire.StateFailed, upgradewire.StateRolledBack))
+	if r.State != upgradewire.StateFailed || r.Direction != upgradewire.DirectionRollback {
+		t.Fatalf("rollback = %s (%s), want failed on %s: %s", r.State, r.Direction, last.NodeID, rolloutNodes(r))
+	}
+	if n := rolloutNode(r, last.NodeID); n.State != upgradewire.NodeFailed || !strings.Contains(n.Error, "put the previous files back") {
+		t.Fatalf("the failing worker = %+v", n)
+	}
+	var back []string
+	for _, n := range r.Nodes {
+		if _, ok := workers[n.NodeID]; ok && n.State == upgradewire.NodeDone && n.Version == rb.base {
+			back = append(back, n.NodeID)
+		}
+	}
+	if len(back) == 0 {
+		t.Fatalf("no worker went back to %s before the failure, so going forward would restart nothing: %s", rb.base, rolloutNodes(r))
+	}
+	waitMemberOn(t, c, last.NodeID, rb.target, 2*time.Minute)
+	sshRoot(t, failing, "chattr -i /usr/local/bin/sandboxd")
+	fixed = true
+
+	code, b = upgradeCall(t, http.MethodPost, upgradewire.ClusterUpgradePath, rollbackApply())
+	if code != http.StatusOK {
+		t.Fatalf("apply again after the failed rollback = %d %s, want 200: the same rollout, going forward", code, b)
+	}
+	var again upgradewire.Rollout
+	if err := json.Unmarshal(b, &again); err != nil || again.ID != created.ID || again.Direction != upgradewire.DirectionUpgrade {
+		t.Fatalf("apply again = %s (decode: %v), want rollout %s with direction upgrade", b, err, created.ID)
+	}
+	r = waitRollout(t, 40*time.Minute, "done", inState(upgradewire.StateDone, upgradewire.StateFailed))
+	if r.State != upgradewire.StateDone || r.ID != created.ID || r.Direction != upgradewire.DirectionUpgrade {
+		t.Fatalf("rollout = %s (%s, %s): %s (%s)", r.State, r.ID, r.Direction, rolloutNodes(r), r.Error)
+	}
+	for _, n := range r.Nodes {
+		if n.State != upgradewire.NodeDone {
+			t.Fatalf("%s is %s in a done rollout", n.NodeID, n.State)
+		}
+	}
+	waitAllOn(t, c, rb.target, 5*time.Minute)
+	t.Logf("back on %s before going forward, now on %s: %v", rb.base, rb.target, back)
+	for _, m := range listNodeViews(t, c) {
+		if m.Alive && m.Drained {
+			t.Fatalf("%s is still cordoned after the rollout finished", m.NodeID)
+		}
+	}
+
+	if code, b := upgradeCall(t, http.MethodPost, upgradewire.ClusterUpgradeFinalizePath, nil); code != http.StatusOK {
+		t.Fatalf("finalize = %d %s", code, b)
+	}
+	r = waitRollout(t, 30*time.Minute, "finalized", inState(upgradewire.StateFinalized, upgradewire.StateFailed))
+	if r.State != upgradewire.StateFinalized || r.ActiveVersion != rb.target {
+		t.Fatalf("finalize = %s, active version %q, want %s: %s (%s)", r.State, r.ActiveVersion, rb.target, rolloutNodes(r), r.Error)
+	}
+}
+
+// rb is what 09 and 10 share: the build every member ran when the first of
+// them started (base), and build D, the target both apply.
+var rb struct {
+	base, target string
+	dir          string
+	files        map[string]string
+}
+
+// prepRollbackCases checks that the cluster can take a new rollout to D,
+// and builds and uploads D the first time. Every live member must run one
+// build, the base. The last rollout must be finished (finalized or rolled
+// back), or there must be none, so the apply starts a new rollout. No live
+// member may be cordoned: a rollout keeps a cordon that was on when it
+// began, and these cases check the rollout's own cordons.
+//
+// D is the base with "-d" added to its version. It is never B (01..08) or
+// C (zz_upgrade_cluster_cli_test.go), so no case applies a version that
+// another rollout of the same run already used.
+func prepRollbackCases(t *testing.T, c *harness.Client) {
+	t.Helper()
+	base := ""
+	for id, v := range memberVersions(t, c) {
+		if base == "" {
+			base = v
+		}
+		if v != base {
+			t.Fatalf("members run more than one build (%s runs %s, another runs %s): an earlier case left the cluster mixed", id, v, base)
+		}
+	}
+	if base == "" {
+		t.Fatal("no live member in /v1/cluster/members")
+	}
+	switch {
+	case rb.target == "":
+		rb.base, rb.target = base, base+"-d"
+		rb.dir, rb.files = buildB(t, rb.target)
+		t.Logf("base build %s, build D %s: %v", rb.base, rb.target, rb.files)
+	case base != rb.base:
+		t.Fatalf("members run %s, but the case before left them on %s", base, rb.base)
+	}
+	r, code := getRollout(t)
+	switch {
+	case r == nil && code == http.StatusNotFound:
+		// No rollout yet: the apply starts the first one.
+	case r == nil:
+		t.Fatalf("GET rollout = %d", code)
+	case r.State != upgradewire.StateFinalized && r.State != upgradewire.StateRolledBack:
+		t.Fatalf("rollout %s to %s is %s: finalize it or roll it back first, so the apply starts a new one", r.ID, r.TargetVersion, r.State)
+	}
+	for _, m := range listNodeViews(t, c) {
+		if m.Alive && m.Drained {
+			t.Fatalf("%s is cordoned before the case: a rollout keeps a cordon that was on when it began, so this case cannot check its own", m.NodeID)
+		}
+	}
+	for _, sum := range rb.files {
+		if headFile(t, sum) != http.StatusOK {
+			uploadBuild(t, rb.target, rb.dir, rb.files)
+			break
+		}
+	}
+}
+
+// requireGoForward fails case 10 before it applies anything when this
+// cluster cannot go forward after a failed rollback. That needs cluster
+// version 28 (rolloutForwardFSMOpsVersion in internal/cluster/fsm_rollout.go);
+// below it the leader refuses the second apply with 409 cluster_version, on
+// purpose. Checked after the first apply, a refusal would leave the cluster
+// mid-rollout. The rule is raftServersSupport's
+// (internal/cluster/active_version.go): the active version decides once it
+// is written; while it is 0, every Raft server's own build decides. The
+// last rollout's view carries the active version; with no rollout yet, the
+// member list carries each server's.
+func requireGoForward(t *testing.T, c *harness.Client) {
+	t.Helper()
+	const forwardFV = 28
+	if r, _ := getRollout(t); r != nil && r.ActiveFSMOpsVersion > 0 {
+		if r.ActiveFSMOpsVersion < forwardFV {
+			t.Fatalf("the active cluster version is %d, below %d: this cluster cannot go forward after a failed rollback", r.ActiveFSMOpsVersion, forwardFV)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var resp struct {
+		Members []struct {
+			NodeID        string `json:"node_id"`
+			Voter         bool   `json:"voter"`
+			FSMOpsVersion int    `json:"fsm_ops_version"`
+		} `json:"members"`
+	}
+	if err := c.GetJSON(ctx, "/v1/cluster/members", &resp); err != nil {
+		t.Fatalf("GET /v1/cluster/members: %v", err)
+	}
+	voters := 0
+	for _, m := range resp.Members {
+		if !m.Voter {
+			continue
+		}
+		voters++
+		if m.FSMOpsVersion < forwardFV {
+			t.Fatalf("no active cluster version yet, and server %s runs cluster version %d, below %d: this cluster cannot go forward after a failed rollback", m.NodeID, m.FSMOpsVersion, forwardFV)
+		}
+	}
+	if voters == 0 {
+		t.Fatal("no Raft voter in /v1/cluster/members: cannot tell whether this cluster can go forward")
+	}
+}
+
+// rollbackApply is the apply 09 and 10 send: build D, held at done so the
+// case decides when to roll back or finalize, and one worker per batch so
+// the walk follows the record's order.
+func rollbackApply() upgradewire.ApplyRequest {
+	return upgradewire.ApplyRequest{
+		Version: rb.target, Files: rb.files, Source: upgradewire.SourceUpload, Hold: true, Batch: "1",
+		NodeTimeout: "10m", AllowUnversioned: true,
+	}
+}
+
+// liveWorkers maps the node id of every SSH-reachable worker that is
+// listed alive to its node. A worker an earlier case deleted is not listed
+// (cluster-rollout-join deletes one before this file), so it is never
+// picked.
+func liveWorkers(t *testing.T, c *harness.Client, targets *harness.IntegrationTargets) map[string]harness.IntegrationNode {
+	t.Helper()
+	views := listNodeViews(t, c)
+	out := map[string]harness.IntegrationNode{}
+	for _, w := range rolloutNodesOfRole(t, targets, "worker") {
+		for _, m := range views {
+			if m.Alive && (m.NodeID == w.Name || strings.HasSuffix(m.NodeID, "-"+w.Name)) {
+				out[m.NodeID] = w
+			}
+		}
+	}
+	return out
+}
+
+// rolloutNode is the record's entry for id, or an empty one.
+func rolloutNode(r *upgradewire.Rollout, id string) upgradewire.RolloutNode {
+	if r != nil {
+		for _, n := range r.Nodes {
+			if n.NodeID == id {
+				return n
+			}
+		}
+	}
+	return upgradewire.RolloutNode{}
+}
+
+// memberView is id's entry in the member list, if it is listed. A node
+// that is down drops out of the list.
+func memberView(t *testing.T, c *harness.Client, id string) (nodeView, bool) {
+	t.Helper()
+	for _, m := range listNodeViews(t, c) {
+		if m.NodeID == id {
+			return m, true
+		}
+	}
+	return nodeView{}, false
+}
+
+// stopWorkerDaemon stops sandboxd on a worker, as when its host goes down
+// in the middle of a rollout: the node leaves gossip, so the leader skips
+// it when its turn comes. It returns the restore: start sandboxd again and
+// wait for the node to rejoin. The restore runs once, and t.Cleanup runs
+// it too, so a failed case never leaves the node down.
+func stopWorkerDaemon(t *testing.T, c *harness.Client, node harness.IntegrationNode, id string) func() {
+	t.Helper()
+	requireNonSeedVictim(t, node)
+	target, ok := harness.SSHTarget(node)
+	if !ok {
+		t.Fatalf("no SSH address for %s", node.Name)
+	}
+	var once sync.Once
+	restore := func() { once.Do(func() { restoreNodeDaemon(t, node, target) }) }
+	t.Cleanup(restore)
+	harness.MarkNodeDown(node.PublicIP)
+	sshRoot(t, node, "systemctl stop sandboxd")
+	waitVoter(t, c, id, false)
+	// The node that answered sees it down. Give the leader's own gossip
+	// view a moment too, so the walk finds it down when its turn comes.
+	time.Sleep(10 * time.Second)
+	return restore
+}
+
+// holdRollout reads the rollout for d and fails the case as soon as check
+// names a problem: for what must not change while the leader keeps ticking.
+func holdRollout(t *testing.T, d time.Duration, check func(*upgradewire.Rollout) string) {
+	t.Helper()
+	end := time.Now().Add(d)
+	for time.Now().Before(end) {
+		r, code := getRollout(t)
+		if r == nil {
+			t.Fatalf("GET rollout = %d", code)
+		}
+		if why := check(r); why != "" {
+			t.Fatalf("%s: %s", why, rolloutNodes(r))
+		}
+		time.Sleep(4 * time.Second)
+	}
+}
+
+// waitLetBackIn waits until the leader has let a skipped node back in:
+// done in the rollout on version, listed alive, and not cordoned.
+func waitLetBackIn(t *testing.T, c *harness.Client, id, version string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		r, _ := getRollout(t)
+		n := rolloutNode(r, id)
+		m, listed := memberView(t, c, id)
+		if n.State == upgradewire.NodeDone && n.Version == version && listed && m.Alive && !m.Drained {
+			t.Logf("%s is back in: done on %s, not cordoned", id, version)
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s was not let back in on %s: rollout node %+v, member %+v (listed: %v)", id, version, n, m, listed)
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
+
+// statusRowHas reports whether a row of the node table aerolvm upgrade
+// status prints names the node in that state.
+func statusRowHas(out, id, state string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Fields(line); slices.Contains(f, id) && slices.Contains(f, state) {
+			return true
+		}
+	}
+	return false
 }

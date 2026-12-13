@@ -389,7 +389,9 @@ func TestUpgradeClusterApplyWaitPauseResumeFinalize(t *testing.T) {
 // A rollback from the canary pause, in the leader's order (stepTier in
 // internal/cluster/rollout_driver.go): the workers first, where the two
 // never upgraded are done at once with no restart and then the canary
-// restarts; then ingress; then the servers, the leader last.
+// restarts; then ingress; then the servers, the leader last. The leader is
+// srv-b by then: srv-a handed leadership to it before its own upgrade, so
+// the servers go srv-c, srv-a, srv-b.
 func TestUpgradeClusterRollbackAfterCanary(t *testing.T) {
 	f := newFakeUpgrade(t, true, "v0.6.12")
 	stdFleet(f, "v0.6.12")
@@ -581,22 +583,37 @@ func TestUpgradeStatusSkippedNodes(t *testing.T) {
 	}{
 		{ro: upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateDone, Direction: upgradewire.DirectionUpgrade, TargetVersion: "v2", PreviousVersion: "v1", Nodes: nodes},
 			want:    []string{"finalize waits for them", "the leader upgrades it", "aerolvm delete node w2", "One added after it began is taken off too"},
-			mustNot: []string{"rolls it back", "before the next upgrade"}},
+			mustNot: []string{"rolls it back", "before the next upgrade", "any other version", "aerolvm uncordon"}},
 		{ro: upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateRollingBack, Direction: upgradewire.DirectionRollback, TargetVersion: "v2", PreviousVersion: "v1", Nodes: nodes},
 			want:    []string{"The rollback does not wait for them", "start it again before the rollback ends: it stays cordoned, the leader rolls it back, then uncordons it", "aerolvm delete node w3"},
-			mustNot: []string{"finalize waits", "before the next upgrade"}},
+			mustNot: []string{"finalize waits", "before the next upgrade", "any other version", "aerolvm uncordon"}},
 		// The CLI cannot tell a node that may run v2 from one that never did,
-		// nor whose cordon is on it: one text for every skipped node, and
-		// never "uncordon it" (it may be the operator's own cordon).
+		// nor whose cordon is on it: one text for every skipped node. It
+		// never says to uncordon a named node (it may be the operator's own
+		// cordon), only one on a version the leader never lets in, which
+		// is the operator's call (issue #1795, final comment, item 4).
 		{ro: upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateRolledBack, Direction: upgradewire.DirectionRollback, TargetVersion: "v2", PreviousVersion: "v1", Nodes: nodes},
 			want: []string{
 				"Each stays cordoned until it runs v1 again",
 				"If it runs v1, the leader uncordons it. If it runs v2, first run on it: sudo sandboxd upgrade node v1 --rollback",
 				"aerolvm delete node w2", "aerolvm delete node w3",
+				"A node back on any other version stays cordoned too: the leader lets a node in only on v1. To see what each node runs: aerolvm get nodes.",
+				"install v1 on it with sudo sandboxd upgrade node v1 and the --sha256 values from that release's checksums.txt (add --rollback if the node runs a newer version); the leader then uncordons it; or",
+				"keep it on its version, and uncordon it yourself: aerolvm uncordon <node>",
 				"A cordon that was on before the rollout began stays on. One added after it began is taken off too.",
 				"Do this before the next upgrade: it keeps every cordon that is on when it begins.",
 			},
-			mustNot: []string{"finalize waits", "the leader upgrades it", "aerolvm uncordon", "never ran"}},
+			mustNot: []string{"finalize waits", "the leader upgrades it", "aerolvm uncordon w", "never ran", "or that you added since"}},
+		// From cluster version 29 the leader keeps a cordon the operator
+		// added while the rollout ran.
+		{ro: upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateRolledBack, Direction: upgradewire.DirectionRollback, TargetVersion: "v2", PreviousVersion: "v1", Nodes: nodes,
+			ActiveFSMOpsVersion: 29, KeepsOperatorCordons: true},
+			want:    []string{"A cordon that was on before the rollout began, or that you added since, stays on.", "aerolvm uncordon <node>"},
+			mustNot: []string{"taken off too"}},
+		{ro: upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateDone, Direction: upgradewire.DirectionUpgrade, TargetVersion: "v2", PreviousVersion: "v1", Nodes: nodes,
+			KeepsOperatorCordons: true},
+			want:    []string{"finalize waits for them", "or that you added since, stays on."},
+			mustNot: []string{"taken off too", "any other version", "aerolvm uncordon"}},
 	} {
 		h := newHarness(t)
 		h.app.printRollout(tc.ro)

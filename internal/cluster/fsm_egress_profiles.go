@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 28
+	fsmOpsVersion              = 29
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -93,7 +93,8 @@ const (
 // 27 is opRecordMoveAudit, a snapshot move's audit summary on its placement
 // (moveAuditFSMOpsVersion in fsm_move_audit.go); 28 is an apply that turns a
 // failed or stopped rollback forward again (rolloutForwardFSMOpsVersion in
-// fsm_rollout.go).
+// fsm_rollout.go); 29 is a rollout that keeps a cordon the operator adds
+// while it runs (rolloutCordonFSMOpsVersion in fsm_rollout.go).
 // Versions
 // 6 to 8 are the gates in the block above.
 

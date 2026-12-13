@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
+	"strings"
 	"sync"
 
+	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -275,10 +278,19 @@ func autoImportRequestFromSpec(spec *models.CreateSandboxRequest) (AutoImportReq
 	}, true
 }
 
-// parseUpstreamFromRegistryRef splits a `host/repo[:tag]` reference into
-// its components. Prefers the explicit ImageRegistryRef (set during pull
-// classification) and falls back to the user-supplied Image string. Tag
-// is optional — the digest is what makes the import authoritative.
+// parseUpstreamFromRegistryRef splits a reference into the upstream host,
+// repository path and tag that auto-import asks AOCR to copy. Prefers the
+// explicit ImageRegistryRef (set during pull classification) and falls
+// back to the user-supplied Image string. Tag is optional — the digest is
+// what makes the import authoritative. All three are "" when the ref names
+// no upstream to import from.
+//
+// It reads the ref with docker.ParseRegistryRepo, the one reading the
+// pull, its credential and the tenant checks share, so a ref names the
+// same upstream here as everywhere else: "docker://" in front is the same
+// registry pull, a first segment with an upper-case letter is a host, and
+// a digest is never read as a tag. A ref with no host is Docker Hub, which
+// the mirror does not front, so it gets no auto-import.
 //
 // This deliberately does NOT understand AOCR mirror-prefix rewriting
 // (`mirror.aocr.aerol.ai/aocr/ghcr/...`): the AutoImport path runs against
@@ -289,60 +301,16 @@ func parseUpstreamFromRegistryRef(registryRef, image string) (host, repo, tag st
 	if pick == "" {
 		pick = image
 	}
-	first, rest, ok := splitOnce(pick, "/")
-	if !ok {
+	ref, ok := docker.ParseRegistryRepo(pick)
+	// A path with an empty segment ("ghcr.io//app", "docker.io/") names no
+	// repository. AOCR would refuse it, and the reconciler would ask again
+	// on every sweep, so it gets no request.
+	if !ok || ref.Host == "" || slices.Contains(strings.Split(ref.Path, "/"), "") {
 		return "", "", ""
 	}
-	// A host is a first segment with a `.` or `:`, or `localhost`; bare
-	// names like `library/redis` are docker.io and have no upstream host.
-	// This is its own, older copy of the rule, not docker.ParseRegistryRepo
-	// (the reading the pull credential and the tenant checks share): it
-	// strips no "docker://", and an upper-case first segment is not a host
-	// here, so such a ref gets no auto-import.
-	if first != "localhost" && !containsAny(first, ".:") {
-		return "", "", ""
-	}
-	host = first
-	repo = rest
-	if at := lastIndexByte(repo, ':'); at >= 0 {
-		// Only treat as tag if the colon is after the last slash —
-		// otherwise it's part of a port we already split.
-		if lastIndexByte(repo, '/') < at {
-			tag = repo[at+1:]
-			repo = repo[:at]
-		}
-	}
-	return host, repo, tag
-}
-
-// Trivial string helpers for parseUpstreamFromRegistryRef.
-func splitOnce(s, sep string) (a, b string, ok bool) {
-	for i := 0; i+len(sep) <= len(s); i++ {
-		if s[i:i+len(sep)] == sep {
-			return s[:i], s[i+len(sep):], true
-		}
-	}
-	return s, "", false
-}
-
-func containsAny(s, chars string) bool {
-	for i := 0; i < len(s); i++ {
-		for j := 0; j < len(chars); j++ {
-			if s[i] == chars[j] {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func lastIndexByte(s string, c byte) int {
-	for i := len(s) - 1; i >= 0; i-- {
-		if s[i] == c {
-			return i
-		}
-	}
-	return -1
+	// Hosts are case-insensitive. The mirror matches them that way and AOCR
+	// files an import under the lower-case host, so send that.
+	return strings.ToLower(ref.Host), ref.Path, ref.Tag
 }
 
 // AutoImportDisabledError is returned by callsites that want to distinguish

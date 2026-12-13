@@ -208,11 +208,21 @@ func idleClosingProxy(t *testing.T, target string, idle time.Duration) (addr str
 // TestExecStreamKeepaliveSurvivesIdleProxy is the RR1 proof, scaled down: a
 // command that prints nothing for longer than the proxy's idle timeout still
 // completes, because the pings keep bytes moving.
+//
+// Two waits can end the stream when the test's goroutines stall, as they do
+// on a loaded runner. The proxy closes after idleProxy with no byte, and a
+// ping goes every 50 ms, so a stall of about idleProxy closes it. toolboxd
+// drops the stream when no pong comes for pongWait (toolboxwire.ArmLiveness).
+// With 250 ms and 600 ms it failed 94 runs in 400 on one CPU shared with
+// four busy loops (#1795); with 1 s and 2 s, 1 in 400. The command stays
+// quiet for three proxy timeouts, so without the pings the proxy still
+// closes the stream.
 func TestExecStreamKeepaliveSurvivesIdleProxy(t *testing.T) {
-	base := newExecStreamTestServer(t, execStreamLiveness{pingInterval: 50 * time.Millisecond, pongWait: 600 * time.Millisecond})
-	proxyAddr, closedIdle := idleClosingProxy(t, strings.TrimPrefix(base, "http://"), 250*time.Millisecond)
+	const idleProxy = time.Second
+	base := newExecStreamTestServer(t, execStreamLiveness{pingInterval: 50 * time.Millisecond, pongWait: 2 * time.Second})
+	proxyAddr, closedIdle := idleClosingProxy(t, strings.TrimPrefix(base, "http://"), idleProxy)
 	conn := dialExecStream(t, "http://"+proxyAddr)
-	if err := conn.WriteJSON(map[string]any{"command": "sleep 1.2"}); err != nil {
+	if err := conn.WriteJSON(map[string]any{"command": "sleep 3"}); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	// readExit keeps the client reading, so gorilla's default ping handler

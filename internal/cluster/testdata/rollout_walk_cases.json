@@ -1,0 +1,49 @@
+{
+ "comment": "How the leader orders and walks a rollout from v1 to v2 and back. internal/cluster (orderRolloutNodes and the driver: TestRolloutWalkMatchesTheSharedCases) and cmd/aerolvm's fake cluster (TestFakeRolloutWalkMatchesTheLeader) both check them, so the fake the CLI tests use cannot drift from the leader. Change the leader, then this file, then the fake.",
+ "cases": [
+  {
+   "name": "the CLI tests' fleet, rolled back at the canary pause",
+   "leader": "srv-a",
+   "batch": "10%",
+   "pause_after": 1,
+   "nodes": ["srv-a server v1", "srv-b server v1", "srv-c server v1", "ing-1 ingress v1", "wkr-1 worker v1", "wkr-2 worker v1", "wkr-3 worker v1"],
+   "rollback_at": "paused",
+   "order": "srv-b srv-c srv-a ing-1 wkr-1/1 wkr-2/2 wkr-3/3",
+   "upgrade": "restart srv-b; restart srv-c; restart srv-a; restart ing-1; restart wkr-1; paused",
+   "rollback": "settle wkr-2 wkr-3; restart wkr-1; restart ing-1; restart srv-c; restart srv-a; restart srv-b"
+  },
+  {
+   "name": "a leader in the middle, batches of 2 after a canary of 1, rolled back once done",
+   "leader": "srv-b",
+   "batch": "2",
+   "pause_after": 1,
+   "nodes": ["srv-a server v1", "srv-b server v1", "srv-c server v1", "ing-1 ingress v1", "wkr-1 worker v1", "wkr-2 worker v1", "wkr-3 worker v1", "wkr-4 worker v1", "wkr-5 worker v1"],
+   "rollback_at": "done",
+   "order": "srv-a srv-c srv-b ing-1 wkr-1/1 wkr-2/2 wkr-3/2 wkr-4/3 wkr-5/3",
+   "upgrade": "restart srv-a; restart srv-c; restart srv-b; restart ing-1; restart wkr-1; paused; restart wkr-2 wkr-3; restart wkr-4 wkr-5",
+   "rollback": "restart wkr-1; restart wkr-2 wkr-3; restart wkr-4 wkr-5; restart ing-1; restart srv-c; restart srv-b; restart srv-a"
+  },
+  {
+   "name": "one voter: ingress and workers before the server; a worker already on the target",
+   "leader": "solo",
+   "batch": "2",
+   "pause_after": 0,
+   "nodes": ["solo server v1", "ing-1 ingress v1", "wkr-1 worker v1", "wkr-2 worker v1", "wkr-3 worker v2", "wkr-4 worker v1", "wkr-5 worker v1"],
+   "rollback_at": "done",
+   "order": "ing-1 wkr-1/1 wkr-2/1 wkr-3/2=done wkr-4/2 wkr-5/3 solo",
+   "upgrade": "restart ing-1; restart wkr-1 wkr-2; restart wkr-4; restart wkr-5; restart solo",
+   "rollback": "restart wkr-1 wkr-2; restart wkr-3 wkr-4; restart wkr-5; restart ing-1; restart solo"
+  },
+  {
+   "name": "rolled back while a server restarts: its restart ends on v2, then it goes back with the rest",
+   "leader": "srv-a",
+   "batch": "10%",
+   "pause_after": 0,
+   "nodes": ["srv-a server v1", "srv-b server v1", "srv-c server v1", "ing-1 ingress v1", "wkr-1 worker v1", "wkr-2 worker v1", "wkr-3 worker v1"],
+   "rollback_at": "restart srv-c",
+   "order": "srv-b srv-c srv-a ing-1 wkr-1/1 wkr-2/2 wkr-3/3",
+   "upgrade": "restart srv-b; restart srv-c",
+   "rollback": "settle wkr-1 wkr-2 wkr-3; settle ing-1; settle srv-a; restart srv-b; restart srv-c"
+  }
+ ]
+}
