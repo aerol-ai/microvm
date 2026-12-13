@@ -136,6 +136,9 @@ func TestAutoImporter_DecodesAOCRReply(t *testing.T) {
 		return replyWith(imported, already, targetRef, dgst)
 	}
 	sameName := AutoImportRequest{UpstreamHost: "ghcr.io", UpstreamRepo: "org/app", UpstreamTag: "latest", UpstreamDigest: dgst}
+	// A digest alone is sent with the tag "sha256-<hex>".
+	digestName := AutoImportRequest{UpstreamHost: "ghcr.io", UpstreamRepo: "org/app", UpstreamTag: "sha256-" + strings.TrimPrefix(dgst, "sha256:"), UpstreamDigest: dgst}
+	const digestTarget = "cluster/cl-prod-us-east/_imported/ghcr.io/org/app:sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef--idle-90d"
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -157,6 +160,11 @@ func TestAutoImporter_DecodesAOCRReply(t *testing.T) {
 		{name: "upper-case host asked for", status: http.StatusCreated, body: reply(true, false, target), req: AutoImportRequest{UpstreamHost: "GHCR.IO", UpstreamRepo: "org/app", UpstreamTag: "latest", UpstreamDigest: dgst}, wantRef: ref},
 		{name: "no suffix sent, AOCR's default", status: http.StatusCreated, body: reply(true, false, target), suffix: "none", wantRef: ref},
 		{name: "own suffix", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/ghcr.io/org/app:latest--keep-7d"), suffix: "--keep-7d", wantRef: "aocr.aerol.ai/cluster/cl-prod-us-east/_imported/ghcr.io/org/app:latest--keep-7d"},
+		{name: "digest tag", status: http.StatusCreated, body: reply(true, false, digestTarget), req: digestName, wantRef: "aocr.aerol.ai/" + digestTarget},
+		{name: "digest tag, already present", status: http.StatusOK, body: reply(false, true, digestTarget), req: digestName, wantRef: "aocr.aerol.ai/" + digestTarget, wantPresent: true},
+		// The copy must carry the tag that was sent, the digest one.
+		{name: "digest tag, reply names latest", status: http.StatusCreated, body: reply(true, false, target), req: digestName, wantErr: "target_ref"},
+		{name: "digest tag, reply names the digest with a colon", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/ghcr.io/org/app:"+dgst+"--idle-90d"), req: digestName, wantErr: "target_ref"},
 		// The reply sandboxd used to expect. AOCR never sent it.
 		{name: "old status and registry_ref keys", status: http.StatusCreated, body: `{"status":"imported","registry_ref":"` + ref + `"}`, wantErr: "neither imported nor already_present"},
 		{name: "neither imported nor already present", status: http.StatusCreated, body: reply(false, false, target), wantErr: "neither imported nor already_present"},
@@ -282,8 +290,12 @@ func TestAutoImporter_RefusesTooLongTargetTag(t *testing.T) {
 			TargetRef: "cluster/" + body.ClusterID + "/_imported/" + body.UpstreamHost + "/" + body.UpstreamRepo + ":" + body.targetTag()})
 	}))
 	defer srv.Close()
+	// digestTag is the tag a digest alone is sent with: 71 characters.
+	const digestTag = "sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	for _, tc := range []struct {
-		name    string
+		name string
+		// tag is the upstream tag when set; tagLen "t"s otherwise.
+		tag     string
 		tagLen  int
 		suffix  string // "" keeps validImportCfg's --idle-90d; "none" sends none
 		refused bool
@@ -293,6 +305,10 @@ func TestAutoImporter_RefusesTooLongTargetTag(t *testing.T) {
 		{name: "129 with AOCR's default suffix", tagLen: 129 - len(aocrDefaultTargetTagSuffix), suffix: "none", refused: true},
 		{name: "128 with a longer suffix", tagLen: 128 - len("--keep-for-a-year"), suffix: "--keep-for-a-year"},
 		{name: "129 with a longer suffix", tagLen: 129 - len("--keep-for-a-year"), suffix: "--keep-for-a-year", refused: true},
+		// 71 + 10 = 81, 71 + 57 = 128 and 71 + 58 = 129.
+		{name: "digest tag with the suffix", tag: digestTag},
+		{name: "digest tag with a 57-character suffix", tag: digestTag, suffix: "--" + strings.Repeat("a", 55)},
+		{name: "digest tag with a 58-character suffix", tag: digestTag, suffix: "--" + strings.Repeat("a", 56), refused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := validImportCfg(srv.URL)
@@ -307,9 +323,13 @@ func TestAutoImporter_RefusesTooLongTargetTag(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewAutoImporter: %v", err)
 			}
+			tag := tc.tag
+			if tag == "" {
+				tag = strings.Repeat("t", tc.tagLen)
+			}
 			before := calls.Load()
 			_, err = imp.Import(context.Background(), AutoImportRequest{UpstreamHost: "ghcr.io", UpstreamRepo: "org/app",
-				UpstreamTag: strings.Repeat("t", tc.tagLen), UpstreamDigest: dgst})
+				UpstreamTag: tag, UpstreamDigest: dgst})
 			if refused := errors.Is(err, errAutoImportTagTooLong); refused != tc.refused || (!tc.refused && err != nil) {
 				t.Fatalf("err = %v, want refused %v", err, tc.refused)
 			}
