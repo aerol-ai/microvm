@@ -164,9 +164,8 @@ func TestFetchSandboxAuditCarriedFromPeerFailures(t *testing.T) {
 			t.Fatalf("%s: a peer with no address = %v", name, err)
 		}
 	}
-	dead := httptest.NewServer(http.NotFoundHandler())
-	dead.Close()
-	if _, err := fetchSandboxAuditFromPeer(context.Background(), dead.Client(), "", "self", dead.URL, "sb", 1, "", "", "", "", true); err == nil {
+	// downAddr, not a freed port, which another test's server can take.
+	if _, err := fetchSandboxAuditFromPeer(context.Background(), http.DefaultClient, "", "self", "http://"+downAddr, "sb", 1, "", "", "", "", true); err == nil {
 		t.Fatal("a peer that does not answer answered")
 	}
 	if _, err := fetchSandboxAuditFromPeer(context.Background(), http.DefaultClient, "", "self", "http://bad\x7fhost", "sb", 1, "", "", "", "", true); err == nil {

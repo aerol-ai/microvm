@@ -90,9 +90,8 @@ func TestFollowerEgressProfileWriteForwardErrors(t *testing.T) {
 		_, _ = io.WriteString(w, body.Load().(string))
 	}))
 	defer srv.Close()
-	closed := httptest.NewServer(http.NotFoundHandler())
-	closedURL := closed.URL
-	closed.Close()
+	// downAddr, not a freed port, which another test's server can take.
+	closedURL := "http://" + downAddr
 
 	newFollower := func(internalURL string) *Cluster {
 		index := newGossipMemberIndex()
