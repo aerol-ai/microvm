@@ -118,8 +118,10 @@ names; otherwise the error names `SB_IMAGE_DISTRIBUTION_AOCR_HOST`.
   For a digest alone, the hex digits come from the sandbox's
   `image_digest`, not from the digest written in the name. AOCR copies
   the content at `image_digest`, so the tag names exactly what was
-  copied. A digest that is not sha256 gets no tag; AOCR refuses it
-  anyway.
+  copied when the import runs. A tag of the same name written by hand
+  (`ghcr.io/org/app:sha256-…` with another `image_digest`) can move it
+  later, so anything that pulls the copy must pin it to `image_digest`.
+  A digest that is not sha256 gets no tag; AOCR refuses it anyway.
 - **Spec write-back is retried.** A successful import flips the
   replicated `CreateSandboxRequest.ImageDistributionMode` to
   `aocr_imported` and rewrites `ImageRegistryRef` to point at the

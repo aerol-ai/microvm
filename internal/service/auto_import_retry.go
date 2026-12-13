@@ -391,7 +391,7 @@ var importDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 // of one digest name one copy. A digest that is not sha256 gets no tag.
 // AOCR refuses its digest anyway, so nothing changes for it.
 func digestImportTag(digest string) string {
-	d := strings.ToLower(strings.TrimSpace(digest))
+	d := strings.ToLower(digest)
 	if !importDigestPattern.MatchString(d) {
 		return ""
 	}
