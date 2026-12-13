@@ -172,6 +172,8 @@ type fakeUpgrade struct {
 	advance bool
 	// onGet changes the rollout before a GET answers it.
 	onGet func(*upgradewire.Rollout)
+	// onNew changes a new rollout record before the apply answers it.
+	onNew func(*upgradewire.Rollout)
 	// failRolloutGets answers this many reads of a rollout 503, as the
 	// API does while a server restarts.
 	failRolloutGets int
@@ -415,6 +417,9 @@ func (f *fakeUpgrade) newRollout(req upgradewire.ApplyRequest, caller string) *u
 			n.ManualCommand = "sudo sandboxd upgrade node " + req.Version + " --sha256 sandboxd_linux_amd64=" + req.Files["sandboxd_linux_amd64"]
 		}
 		ro.Nodes = append(ro.Nodes, n)
+	}
+	if f.onNew != nil {
+		f.onNew(ro)
 	}
 	return ro
 }

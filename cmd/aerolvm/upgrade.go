@@ -764,7 +764,7 @@ func (a *app) applyCluster(ctx context.Context, c *commonFlags, t upgradeTarget,
 		return a.fail(c, err, exitError)
 	}
 	if status == http.StatusCreated {
-		a.warnEarlyPause(ro, o.pauseAfter)
+		a.warnEarlyPause(ro)
 	}
 	if !o.wait {
 		if o.output != "" {
@@ -790,8 +790,10 @@ func (a *app) applyCluster(ctx context.Context, c *commonFlags, t upgradeTarget,
 // warnEarlyPause says when --pause-after already counts enough workers:
 // the leader counts a worker that runs the target as done from the start
 // (workersDone), so its one pause comes before any restart. ro is the
-// leader's new record; a worker is a node with a batch.
-func (a *app) warnEarlyPause(ro upgradewire.Rollout, pauseAfter int) {
+// leader's new record: its PauseAfter, not this apply's flag, is what the
+// leader pauses at. A worker is a node with a batch.
+func (a *app) warnEarlyPause(ro upgradewire.Rollout) {
+	pauseAfter := ro.PauseAfter
 	if pauseAfter <= 0 {
 		return
 	}

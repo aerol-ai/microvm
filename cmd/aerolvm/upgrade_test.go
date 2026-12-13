@@ -388,21 +388,27 @@ func TestUpgradeClusterApplyWaitPauseResumeFinalize(t *testing.T) {
 
 // apply says when --pause-after already counts enough workers on the
 // target, as the leader then pauses before any restart. It reads the
-// leader's new record, so it says it only for a rollout it started.
+// leader's new record, so it says it only for a rollout it started, and
+// counts to the leader's pause_after, not the flag (the cases with leader
+// >= 0 make the two differ).
 func TestUpgradeClusterApplySaysThePauseComesFirst(t *testing.T) {
 	const warn = "aerolvm: 1 worker(s) already run v0.6.13, and --pause-after 1 counts them: the canary pause will come before any restart. After you resume, it does not pause again."
 	dir, _ := distDir(t, "v0.6.13", true)
 	for _, tc := range []struct {
 		pauseAfter string
+		leader     int // the leader's pause_after; -1 is the flag's
 		want       bool
-	}{{"1", true}, {"2", false}, {"0", false}} {
+	}{{"1", -1, true}, {"2", -1, false}, {"0", -1, false}, {"1", 0, false}, {"2", 1, true}} {
 		f := newFakeUpgrade(t, true, "v0.6.12")
 		stdFleet(f, "v0.6.12")
 		f.member("wkr-3")["version"] = "v0.6.13"
+		if tc.leader >= 0 {
+			f.onNew = func(ro *upgradewire.Rollout) { ro.PauseAfter = tc.leader }
+		}
 		h := upgradeHarness(t, f)
 		code := h.run("upgrade", "apply", "v0.6.13", "--from", dir, "--pause-after", tc.pauseAfter)
 		if code != exitOK || strings.Contains(h.stderr.String(), "canary pause will come before") != tc.want {
-			t.Fatalf("--pause-after %s = %d, stderr %q; want the warning: %v", tc.pauseAfter, code, h.stderr.String(), tc.want)
+			t.Fatalf("--pause-after %s (leader %d) = %d, stderr %q; want the warning: %v", tc.pauseAfter, tc.leader, code, h.stderr.String(), tc.want)
 		}
 		if tc.want && !strings.Contains(h.stderr.String(), warn) {
 			t.Fatalf("stderr %q, want %q", h.stderr.String(), warn)
