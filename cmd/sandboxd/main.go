@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/egress/gatewayd"
 	cntr "github.com/aerol-ai/microvm/internal/runtime/containerd"
 	"github.com/aerol-ai/microvm/internal/runtime/firecracker"
@@ -194,8 +196,24 @@ func main() {
 
 	if err := run(ctx, logger); err != nil {
 		logger.Error("sandboxd exited with error", "error", err)
-		osExit(1)
+		osExit(daemonExitCode(err))
 	}
+}
+
+// exitBelowActiveVersion is the exit status of a server that refuses to
+// start because its build is below the cluster's active version
+// (cluster.ErrBelowActiveVersion). Starting the same build again cannot
+// help, so the systemd units install.sh writes do not restart sandboxd
+// after it (RestartPreventExitStatus), and the healthcheck timer leaves it
+// stopped. 78 is EX_CONFIG: the install, not the daemon, is wrong.
+const exitBelowActiveVersion = 78
+
+// daemonExitCode is the exit status for an error the daemon returned.
+func daemonExitCode(err error) int {
+	if errors.Is(err, cluster.ErrBelowActiveVersion) {
+		return exitBelowActiveVersion
+	}
+	return 1
 }
 
 // isDaemonArgv reports whether a sandboxd command line runs the daemon:

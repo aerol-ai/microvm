@@ -20,7 +20,9 @@ import (
 // mode existed (origin/main at f4e97b0b2), with PREFIX for the install
 // prefix, plus one condition: it does not start while a switch back from
 // split is unfinished (TestInstallRootUnitWaitsForTheSwitchBack in
-// integration-tests/safety). Single mode must write exactly this.
+// integration-tests/safety), and no restart after exit 78, a cluster server
+// below the cluster's active version (cmd/sandboxd exitBelowActiveVersion).
+// Single mode must write exactly this.
 const singleUnit = `[Unit]
 Description=AerolVM daemon
 After=docker.service caddy.service network-online.target
@@ -46,6 +48,10 @@ ExecStart=PREFIX/sandboxd
 MountFlags=shared
 Restart=always
 RestartSec=5
+# A cluster server whose build is below the cluster's active version exits
+# 78. Starting the same build again cannot help, so the unit stays failed
+# until another release is installed and sandboxd is started again.
+RestartPreventExitStatus=78
 TimeoutStartSec=60
 TimeoutStopSec=30
 # Stopping sandboxd stops what runs in its cgroup. Firecracker VMs are not
@@ -202,6 +208,7 @@ func TestInstallPrivilegeModeSplit(t *testing.T) {
 		"ExecStartPre=+/usr/bin/install -d -m 0755 -o sandboxd -g sandboxd /run/aerolvm-procid",
 		"ExecStart=" + prefix + "/sandboxd",
 		"Restart=always",
+		"RestartPreventExitStatus=78",
 		"KillMode=control-group",
 	} {
 		if !got[want] {

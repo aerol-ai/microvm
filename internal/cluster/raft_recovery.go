@@ -46,6 +46,11 @@ func maybeRecoverRaftClusterFromPeersFile(
 		return fmt.Errorf("raft recovery: parse %s: %w", path, err)
 	}
 	recoveryFSM := newPlacementFSMWithRecoveryStore(fsm.recoveryStore)
+	// Recovery applies the whole local log with this build and saves the
+	// result as the new snapshot, so it asks setupRaft's version guard too
+	// (boot_version_guard.go): a refusal leaves peers.json and the Raft
+	// files as they are.
+	recoveryFSM.bootGuard.Store(fsm.bootGuard.Load())
 	if err := raft.RecoverCluster(rcfg, recoveryFSM, logStore, stableStore, snaps, transport, configuration); err != nil {
 		return fmt.Errorf("raft recovery: recover cluster from %s: %w", path, err)
 	}

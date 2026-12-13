@@ -127,6 +127,38 @@ back on its old build keeps the old sandbox token and SSH rules for the
 sandboxes it runs, until it is upgraded. Upgrade it, or drain it
 (`aerolvm drain`) and delete it.
 
+### Server refuses to start below the active version
+
+`sandboxd` on a server stops at start, `systemctl status sandboxd` shows
+`failed` with `status=78`, and `journalctl -u sandboxd` has a line that
+begins `refusing to start server <id>`. The server has a release older than
+the cluster's active version: someone put an older release on it by hand,
+or put back an older one after the cluster moved on. That release could not
+read the newest changes to the cluster state, so its copy would drift from
+the other servers'. It stops before it joins Raft and leaves its Raft files
+as they are. The message names the active version, where it found it (the
+snapshot or a log entry), and the release to install.
+
+systemd does not start it again on its own (the unit has
+`RestartPreventExitStatus=78`), and the `sandboxd-healthcheck` timer leaves
+it stopped and logs that once. A unit written by an older install.sh does
+not have that line yet: it starts sandboxd again every 5 s, and each start
+refuses the same way and changes nothing. On Kubernetes the server pod goes
+into `CrashLoopBackOff` with the same log line. Lost-quorum recovery
+(`peers.json`) is refused the same way, before it writes anything, and runs
+once a new enough release is installed.
+
+1. Install the release the message names, or a newer one:
+   `sudo sandboxd upgrade node <version> --sha256 ...` (with the values from
+   that release's `checksums.txt`), or install.sh.
+2. Start it: `sudo systemctl start sandboxd`.
+
+To retire the server instead, run `aerolvm delete node <id>` from another
+server. Do not wipe its Raft folder to start it on the old release: the
+leader keeps a server below the active version out of Raft, so it would not
+rejoin until it is upgraded anyway. Worker and ingress nodes keep no Raft
+state and are not checked.
+
 ## Server signing held
 
 `SandboxdServerSigningHeld`. From cluster version 22 only servers sign

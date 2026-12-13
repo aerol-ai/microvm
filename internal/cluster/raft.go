@@ -144,6 +144,19 @@ func setupRaft(cfg raftSetupConfig, fsm *placementFSM, logger *slog.Logger) (*ra
 		return nil, fmt.Errorf("raft setup: snapshot store: %w", err)
 	}
 
+	// A server whose build is below the cluster's active version refuses to
+	// start before Raft can vote, apply or serve (boot_version_guard.go).
+	// With no snapshot it reads the log here, before the Raft port opens;
+	// otherwise Restore asks the guard, in recovery and in NewRaft below.
+	guard := newBootVersionGuard(cfg.NodeID, fsmOpsVersion, logStore)
+	if err := guard.checkWithoutSnapshot(snaps); err != nil {
+		_ = logStore.Close()
+		_ = stableStore.Close()
+		return nil, guard.refusedOr(fmt.Errorf("raft setup: %w", err), logger)
+	}
+	fsm.bootGuard.Store(guard)
+	defer fsm.bootGuard.Store(nil)
+
 	advertise, err := raftAdvertiseAddr(cfg.AdvertiseAddr)
 	if err != nil {
 		_ = logStore.Close()
@@ -194,18 +207,21 @@ func setupRaft(cfg raftSetupConfig, fsm *placementFSM, logger *slog.Logger) (*ra
 		_ = transport.Close()
 		_ = logStore.Close()
 		_ = stableStore.Close()
-		return nil, err
+		return nil, guard.refusedOr(err, logger)
 	}
 
 	pipelines := newPipelineGuardTransport(transport, raftPipelineStallFactor*raftTransportTimeout, logger)
 	heartbeats := newHeartbeatGateTransport(pipelines)
 	installRaftStepMetrics()
 	r, err := raft.NewRaft(rcfg, fsm, logStore, stableStore, snaps, heartbeats)
+	// Raft's goroutines run from here: a snapshot the leader sends later is
+	// not this check's business.
+	fsm.bootGuard.Store(nil)
 	if err != nil {
 		_ = transport.Close()
 		_ = logStore.Close()
 		_ = stableStore.Close()
-		return nil, fmt.Errorf("raft setup: NewRaft: %w", err)
+		return nil, guard.refusedOr(fmt.Errorf("raft setup: NewRaft: %w", err), logger)
 	}
 
 	if cfg.BootstrapCluster {

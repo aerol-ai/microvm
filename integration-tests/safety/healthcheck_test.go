@@ -37,6 +37,7 @@ case "$1" in
   show)
     case "$3" in
       ActiveState) printf '%s\n' "$FAKE_UNIT" ;;
+      ExecMainStatus) printf '%s\n' "${FAKE_EXIT_STATUS:-1}" ;;
       MainPID) printf '4242\n' ;;
       InvocationID)
         # FAKE_INVOCATION_LATER, when set, is what every read after the
@@ -162,6 +163,7 @@ type tick struct {
 	invocation string
 	later      string // InvocationID on every read after the first
 	jobs       string // queued jobs on the unit
+	exitStatus string // the unit's ExecMainStatus ("" reads 1)
 	env        []string
 }
 
@@ -190,6 +192,7 @@ func (r *watchdogRig) tick(tk tick) string {
 		"FAKE_UNIT="+tk.unit, "FAKE_LIVE="+b(tk.live), "FAKE_HEALTHY="+b(tk.healthy),
 		"FAKE_NOW="+strconv.Itoa(tk.now), "FAKE_AGE="+strconv.Itoa(tk.age),
 		"FAKE_INVOCATION="+tk.invocation, "FAKE_INVOCATION_LATER="+tk.later, "FAKE_JOBS="+tk.jobs,
+		"FAKE_EXIT_STATUS="+tk.exitStatus,
 	)
 	cmd.Env = append(cmd.Env, tk.env...)
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -247,6 +250,34 @@ func TestHealthcheckRestartsAFailedUnitOnly(t *testing.T) {
 			mustNotCall(t, calls, tc.never...)
 		})
 	}
+}
+
+// A cluster server whose build is below the cluster's active version exits
+// 78, and its unit does not restart it: the same build would refuse again
+// (cmd/sandboxd exitBelowActiveVersion). The watchdog leaves it failed too,
+// and says so once for each failed run, not every 30 s. Any other failure
+// is still reset and started again.
+func TestHealthcheckLeavesAServerBelowTheActiveVersionStopped(t *testing.T) {
+	rig := newWatchdogRig(t)
+	rig.withSocket()
+	const said = "below the cluster's active version, so it is left stopped"
+	never := []string{"reset-failed", "systemctl start", "restart", "curl "}
+
+	calls := rig.tick(tick{unit: "failed", exitStatus: "78", invocation: "inv-a"})
+	mustCall(t, calls, said)
+	mustNotCall(t, calls, never...)
+	for range 2 {
+		calls = rig.tick(tick{unit: "failed", exitStatus: "78", invocation: "inv-a"})
+		mustNotCall(t, calls, append(never, said)...)
+	}
+	// An operator started the same build again, and it refused again.
+	calls = rig.tick(tick{unit: "failed", exitStatus: "78", invocation: "inv-b"})
+	mustCall(t, calls, said)
+	mustNotCall(t, calls, never...)
+
+	calls = rig.tick(tick{unit: "failed", exitStatus: "1", invocation: "inv-c"})
+	mustCall(t, calls, "systemctl reset-failed sandboxd.service", "systemctl start sandboxd.service")
+	mustNotCall(t, calls, said)
 }
 
 // The ramp's failure: a daemon slow to answer once is busy, not dead. Only a
