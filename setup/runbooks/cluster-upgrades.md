@@ -104,10 +104,12 @@ after. It keeps a cordon that was on when the rollout began. From
 cluster version 29 it also keeps one you add while it runs (and an
 uncordon you give): the FSM marks it as yours in the rollout record, and
 refuses the rollout's own uncordon of a node so marked, so a new leader
-keeps it too, along with the node's storage wipe job. `aerolvm upgrade
-status` says which rule is on. Below 29 the cordon mark has no owner, so
-a cordon added after the rollout began is taken off too: cordon the node
-again if you still need it.
+keeps it too, along with the node's storage wipe job. When `aerolvm
+upgrade status` lists skipped nodes, it also says which rule is on.
+Below 29 the cordon mark has no owner, so a cordon added after the
+rollout began is taken off too: cordon the node again if you still need
+it. From 29 the rollout also never uncordons a node you deleted while it
+ran, so the node keeps its storage wipe job.
 
 ## Member below the active version
 

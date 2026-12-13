@@ -86,7 +86,7 @@ On each node, the upgrade backs up the node's database and keeps the old files. 
 The upgrade [cordons](/cluster/nodes/#pause-a-node) each node before it restarts, so no new sandboxes start there. When the node is back, the upgrade takes that cordon off. It leaves your own cordons on:
 
 - A node you cordoned before the upgrade began stays cordoned.
-- From cluster version 29, a cordon you add while the upgrade runs stays on too. So does an uncordon. Version 29 means every server runs a release that has it, and its upgrade is finalized.
+- From cluster version 29, a cordon you add while the upgrade runs stays on too. So does an uncordon. Version 29 means every node runs a release that has it (workers and ingress nodes too), and its upgrade is finalized.
 - Below version 29, the upgrade cannot tell a cordon you add while it runs from its own. It takes that cordon off when it is done with the node. Cordon the node again then, if you still need it.
 
 ## What running sandboxes see
@@ -147,7 +147,7 @@ A rollback that fails can still go either way. Fix the node first. Then:
 - To finish going back, run `aerolvm upgrade rollback --wait` again.
 - To go forward instead, run `aerolvm upgrade apply v0.7.1 --wait` again, with the version you were upgrading to. Nodes that went back are upgraded again.
 
-Going forward after a rollback needs cluster version 28: every server runs a release that has it, and its upgrade is finalized. Below that, `apply` stops with `409 cluster_version` and changes nothing. Then finish the rollback with `aerolvm upgrade rollback --wait`, and run `apply` again. That starts a new upgrade.
+Going forward after a rollback needs cluster version 28: every node runs a release that has it (workers and ingress nodes too), and its upgrade is finalized. Below that, `apply` stops with `409 cluster_version` and changes nothing. Then finish the rollback with `aerolvm upgrade rollback --wait`, and run `apply` again. That starts a new upgrade.
 
 ### Keep new features off until you are sure
 

@@ -541,7 +541,9 @@ func (d *rolloutDriver) tickMoving(ctx context.Context, r *RolloutRecord, member
 // next tick decides again from the record. A new apply that lands between
 // the read and the writes replaces the record: the done write is refused,
 // and from 29 so is the uncordon (the new rollout took the cordon as the
-// operator's), so the node stays cordoned, the safe side. A new leader
+// operator's), so the node stays cordoned, the safe side. So does a node
+// deleted in between: the delete takes it out of the record, and from 29
+// the FSM refuses a rollout uncordon of a deleted node. A new leader
 // that finds the node already uncordoned only marks it done. Done is final
 // here, so a cordon put on the node later is left alone. Cluster mode
 // only: rollouts exist only with *Cluster.

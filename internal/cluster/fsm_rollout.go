@@ -191,6 +191,15 @@ const rolloutForwardFSMOpsVersion = 28
 //     job it opened (applyDrainObligationLocked). The leader reads
 //     WasCordoned before it uncordons, but an operator cordon can land
 //     after that read; this check closes that gap.
+//   - The rollout's own uncordon of a deleted node (a deny record) changes
+//     nothing either. The delete takes the node out of the record and
+//     cordons it only if it has no cordon yet, so without this a rollout
+//     uncordon that landed after the delete took off the cordon and the
+//     node's wipe job. That bug is older than this version; a change to
+//     how an entry applies needs a version gate, so it is fixed under
+//     this one.
+//     A fresh join under the same ID ends the deny record (admitKeyLocked),
+//     so from then on the rollout's writes apply to it as to any node.
 //
 // For the same reason, a new rollout and a node a join adds take
 // WasCordoned from the drain map as their entry applies, not from the
@@ -209,7 +218,16 @@ const rolloutCordonFSMOpsVersion = 29
 // record (rolloutCordonFSMOpsVersion). It reports false for a drain write
 // that must change nothing. Caller holds f.mu.
 func (f *placementFSM) rolloutDrainAppliesLocked(cmd command) bool {
-	if f.activeFVValue() < rolloutCordonFSMOpsVersion || f.rollout == nil {
+	if f.activeFVValue() < rolloutCordonFSMOpsVersion {
+		return true
+	}
+	if cmd.RolloutDrain && !cmd.Drained && f.isDeniedLocked(cmd.NodeID) {
+		// A delete that landed after the leader read the record: the
+		// delete left the cordon on (the node had one), and with it the
+		// node's storage wipe job, which its retirement needs.
+		return false
+	}
+	if f.rollout == nil {
 		return true
 	}
 	n := f.rollout.Nodes[cmd.NodeID]

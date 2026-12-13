@@ -1726,6 +1726,56 @@ func TestRolloutDriverRolledBackDoneWriteExpectsSkipped(t *testing.T) {
 	}
 }
 
+// Review of #1820: an old bug, fixed under cluster version 29. The
+// operator deletes w3, which the rollback skipped, while the leader lets
+// it back in: the delete lands after the tick read the record and before
+// its uncordon. The delete takes w3 out of the record and writes no cordon
+// (w3 has one). Below 29 the late uncordon then takes off w3's cordon and
+// the wipe job its retirement needs. From 29 the FSM refuses a rollout
+// uncordon of a deleted node, so both stay.
+func TestRolloutDriverRolledBackRacesADelete(t *testing.T) {
+	for _, tc := range []struct {
+		fv   int
+		kept bool
+	}{{rolloutForwardFSMOpsVersion, false}, {rolloutCordonFSMOpsVersion, true}} {
+		t.Run(fmt.Sprintf("version %d", tc.fv), func(t *testing.T) {
+			ctx := context.Background()
+			g := newRolloutRig(t, 1, 0, 3)
+			g.host.setActive(t, tc.fv)
+			g.host.placeHolder(t, "w1", "w3")
+			g.host.setAlive("w3", false)
+			g.start(func(r *RolloutRecord) { r.AllowDowntime = true; r.Hold = true; r.Batch = "100%" })
+			g.run(upgradewire.StateDone)
+			if res, _ := g.host.event(ctx, RolloutCommand{Event: evRollback, RolloutID: "r1"}); res.Rollout == nil || res.Rollout.State != upgradewire.StateRollingBack {
+				t.Fatalf("rollback = %+v", res.Verdict)
+			}
+			if r := g.run(upgradewire.StateRolledBack); r.Nodes["w3"].State != upgradewire.NodeSkipped || !g.fsm.isNodeDrained("w3") || jobs(g.fsm)["w3"].NodeID != "w3" {
+				t.Fatalf("rolled back: %s, cordons %v, wipe jobs %v", describeNodes(r), g.host.drain, jobs(g.fsm))
+			}
+
+			deleted := false
+			g.host.beforeDrain = func(id string, drained bool) {
+				if id == "w3" && !drained && !deleted {
+					deleted = true
+					if _, err := g.host.apply(denyCmd("w3", 0)); err != nil { // aerolvm delete node w3
+						t.Fatal(err)
+					}
+				}
+			}
+			g.host.setAlive("w3", true)
+			for i := 0; i < 3; i++ {
+				g.driver.tick(ctx)
+			}
+			_, job := jobs(g.fsm)["w3"]
+			if r := g.host.rollout(); !deleted || r.State != upgradewire.StateRolledBack || r.Nodes["w3"] != nil ||
+				g.fsm.isNodeDrained("w3") != tc.kept || job != tc.kept {
+				t.Fatalf("after the delete: %s, cordoned %v, wipe job %v; want both %v", describeNodes(r), g.fsm.isNodeDrained("w3"), job, tc.kept)
+			}
+			g.replayCordons()
+		})
+	}
+}
+
 // Issue #1795 (final comment, item 3). The operator applies v2 again while
 // the leader lets w3, which the rollback skipped, back in: the new
 // rollout's entry lands after the tick read the old record and before its
