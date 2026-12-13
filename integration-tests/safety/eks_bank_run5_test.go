@@ -575,6 +575,7 @@ func TestScaleFullNeedsAnotherWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	var fns strings.Builder
+	fns.WriteString(shellFunc(t, "helm-fetch.sh", "child_pids"))
 	for _, fn := range []string{"kill_tree", "stop_scale_drills", "scale_back", "read_workers", "step_scale"} {
 		fns.WriteString(shellFunc(t, "eks-bank.sh", fn))
 	}
@@ -1128,6 +1129,7 @@ func TestScaleWaitAfterAFillPastTheBox(t *testing.T) {
 		t.Fatal(err)
 	}
 	var fns strings.Builder
+	fns.WriteString(shellFunc(t, "helm-fetch.sh", "child_pids"))
 	for _, fn := range []string{"wait_until", "kill_tree", "stop_scale_drills", "scale_back", "read_workers", "step_scale"} {
 		fns.WriteString(shellFunc(t, "eks-bank.sh", fn))
 	}

@@ -92,6 +92,9 @@ drills() {
 	for _, fn := range []string{"detach", "teardown_detached", "keep_copy"} {
 		b.WriteString(shellFuncIf(t, "eks-bank.sh", fn))
 	}
+	// kill_tree walks the tree with child_pids, which eks-bank.sh sources
+	// from helm-fetch.sh.
+	b.WriteString(shellFunc(t, "helm-fetch.sh", "child_pids"))
 	for _, fn := range []string{"kill_tree", "run_check", "check_exit", "stop_check", "on_exit",
 		"stop_scale_drills", "scale_back", "read_workers", "step_scale", "step_gateways11"} {
 		b.WriteString(shellFunc(t, "eks-bank.sh", fn))

@@ -35,6 +35,7 @@ release="${AEROL_HELM_RELEASE:-aerolvm}"
 cluster_name="${AEROL_CLUSTER_NAME:-aerolvm}"
 HELM="${HELM:-helm}"
 # helm_fetch: the chart fetch with no registry credentials and a time limit.
+# child_pids (cleanup) is from there too.
 # shellcheck source=helm-fetch.sh
 source "$HERE/helm-fetch.sh"
 # pf_start / pf_stop: a one-call port-forward that is kubectl itself, waited
@@ -134,7 +135,7 @@ cleanup() {
   local p kids
   for p in ${keepers[@]+"${keepers[@]}"}; do
     kill -STOP "$p" 2>/dev/null || true
-    kids="$(pgrep -P "$p" 2>/dev/null || true)"
+    kids="$(child_pids "$p" || true)"
     # shellcheck disable=SC2086
     [[ -z "$kids" ]] || kill -KILL $kids 2>/dev/null || true
     kill -KILL "$p" 2>/dev/null || true

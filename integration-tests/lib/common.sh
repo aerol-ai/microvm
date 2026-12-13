@@ -139,6 +139,23 @@ tfvar_from_files() {
   printf '%s' "$found"
 }
 
+# kill_matching <ERE>: TERM to every process whose command line matches
+# <ERE>, as pkill -f does, but read from ps, which macOS and Linux both
+# have. pkill is not on every Linux host, and without it nothing was
+# stopped, with no word said. When ps fails too, it says so on stderr and
+# returns 1. k8s/lib.sh has the same function (a guard test keeps them the
+# same).
+kill_matching() {
+  local all pid cmd
+  if ! all="$(ps -A -ww -o pid=,command= 2>/dev/null)"; then
+    echo "${0##*/}: cannot list processes (ps failed), so nothing matching '$1' is stopped" >&2
+    return 1
+  fi
+  while read -r pid cmd; do
+    if [[ "$pid" != "$$" && "$cmd" =~ $1 ]]; then kill -TERM "$pid" 2>/dev/null || true; fi
+  done <<<"$all"
+}
+
 # wait_for_cloud_init <ssh_target> [timeout_s]
 # Blocks until the instance's user-data (cloud-init) has finished. Domain
 # scenarios get this slack for free from the DNS+TLS waits that run before the

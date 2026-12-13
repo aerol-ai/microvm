@@ -1183,7 +1183,7 @@ check_exit() {
 }
 kill_tree() {
   local kid
-  for kid in $(pgrep -P "$1" 2>/dev/null || true); do kill_tree "$kid"; done
+  for kid in $(child_pids "$1"); do kill_tree "$kid"; done
   kill -TERM "$1" 2>/dev/null || true
 }
 # stop_check: on_exit's first act while a check runs: TERM to the check's

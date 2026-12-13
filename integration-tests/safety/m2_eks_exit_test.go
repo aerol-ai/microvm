@@ -119,7 +119,8 @@ behave() {
 		b.WriteString(shellFunc(t, "m2-eks/m2-eks.sh", fn))
 	}
 	b.WriteString(m2eLine(t, "stop_run") + "\n")
-	for _, fn := range []string{"bounded", "refresh_credentials", "detach", "teardown_detached", "cluster_up"} {
+	// child_pids: kill_tree's child lookup (in the running steps below).
+	for _, fn := range []string{"bounded", "refresh_credentials", "detach", "teardown_detached", "cluster_up", "child_pids"} {
 		b.WriteString(shellFunc(t, "m1/m1-lib.sh", fn))
 	}
 	b.WriteString(string(src[i:]))

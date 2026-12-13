@@ -26,7 +26,14 @@ import (
 	"testing"
 )
 
-var scpCall = regexp.MustCompile(`(^|[\s;&|({])scp(\s|$)`)
+// scpCall finds scp run as a command. Before it, a shell can put a space or
+// an operator (`; & | ( {`), a path (/usr/bin/scp), a quote ("scp"), a
+// backslash (\scp, which skips an alias), a backtick, or `=` (SCP=scp, run
+// later as $SCP). After it come closing quotes or parens, then a space or
+// the end. `command scp`, `env scp` and `sudo -E scp` have a space before
+// it. The first pattern had no `/`, quote, backslash, backtick or `=`, so
+// /usr/bin/scp and "scp" got past both guards.
+var scpCall = regexp.MustCompile(`(^|[\s;&|({/="'` + "`" + `\\])scp[)"'` + "`" + `]*(\s|$)`)
 
 // TestNoScpUploadsToNodes keeps every harness script on stage_to_node: an
 // scp whose source is a local file is an upload over this machine's uplink.
@@ -34,6 +41,18 @@ var scpCall = regexp.MustCompile(`(^|[\s;&|({])scp(\s|$)`)
 // allowed.
 func TestNoScpUploadsToNodes(t *testing.T) {
 	root := integrationDir(t)
+	bad, err := scpUploadsIn(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bad) > 0 {
+		t.Fatalf("scp uploads to a node (use stage_to_node from lib/stage.sh, which goes through S3):\n  %s", strings.Join(bad, "\n  "))
+	}
+}
+
+// scpUploadsIn lists every scp upload in the .sh files under root, as
+// file:line: code.
+func scpUploadsIn(root string) ([]string, error) {
 	var bad []string
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -69,12 +88,7 @@ func TestNoScpUploadsToNodes(t *testing.T) {
 		}
 		return sc.Err()
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(bad) > 0 {
-		t.Fatalf("scp uploads to a node (use stage_to_node from lib/stage.sh, which goes through S3):\n  %s", strings.Join(bad, "\n  "))
-	}
+	return bad, err
 }
 
 // TestNoScpInTheGoSuite is the same tripwire for the live suite's Go code
@@ -86,8 +100,20 @@ func TestNoScpUploadsToNodes(t *testing.T) {
 // a node's file with ssh instead.
 func TestNoScpInTheGoSuite(t *testing.T) {
 	root := integrationDir(t)
+	bad, err := scpInGoStrings(root, filepath.Join(root, "suite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bad) > 0 {
+		t.Fatalf("scp in the Go suite (put files on a node with stageOnNode, which goes through S3):\n  %s", strings.Join(bad, "\n  "))
+	}
+}
+
+// scpInGoStrings lists every Go string under dir that runs scp, as
+// file:line: literal, with file relative to root.
+func scpInGoStrings(root, dir string) ([]string, error) {
 	var bad []string
-	err := filepath.WalkDir(filepath.Join(root, "suite"), func(path string, d os.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
 			return err
 		}
@@ -114,11 +140,85 @@ func TestNoScpInTheGoSuite(t *testing.T) {
 			}
 		}
 	})
-	if err != nil {
-		t.Fatal(err)
+	return bad, err
+}
+
+// Every way a shell or a Go case can run scp is caught by both guards: as
+// an upload line in a .sh file, and in a Go string. Each form is planted in
+// a tree of its own. The lines that are not an scp call, and a download in
+// a script, pass.
+func TestScpGuardsCatchEveryForm(t *testing.T) {
+	plant := func(t *testing.T, name, body string) string {
+		t.Helper()
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return root
 	}
-	if len(bad) > 0 {
-		t.Fatalf("scp in the Go suite (put files on a node with stageOnNode, which goes through S3):\n  %s", strings.Join(bad, "\n  "))
+	check := func(t *testing.T, line string) (sh, goStr []string) {
+		t.Helper()
+		sh, err := scpUploadsIn(plant(t, "kit.sh", "#!/usr/bin/env bash\n"+line+"\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		goRoot := plant(t, "case_test.go", "package suite\n\nvar planted = "+strconv.Quote(line)+"\n")
+		goStr, err = scpInGoStrings(goRoot, goRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sh, goStr
+	}
+	uploads := []string{
+		// The forms the first pattern caught already.
+		`scp -q "$f" "${tgt}:/tmp/"`,
+		`if ! scp "$f" "$tgt:/tmp/"; then echo no; fi`,
+		`command scp "$f" "$tgt:/tmp/"`,
+		`env scp "$f" "$tgt:/tmp/"`,
+		`sudo -E scp "$f" "$tgt:/tmp/"`,
+		`out=$(scp "$f" "$tgt:/tmp/")`,
+		// The forms it missed.
+		`/usr/bin/scp -q "$f" "${tgt}:/tmp/"`,
+		`command /usr/bin/scp "$f" "$tgt:/tmp/"`,
+		`env /usr/bin/scp "$f" "$tgt:/tmp/"`,
+		`sudo -E /usr/bin/scp "$f" "$tgt:/tmp/"`,
+		`"scp" -q "$f" "$tgt:/tmp/"`,
+		`'scp' -q "$f" "$tgt:/tmp/"`,
+		`\scp -q "$f" "$tgt:/tmp/"`,
+		"out=`scp \"$f\" \"$tgt:/tmp/\"`",
+		`"$(command -v scp)" -q "$f" "$tgt:/tmp/"`,
+		`SCP=/usr/bin/scp`,
+		`SCP=scp`,
+	}
+	for _, line := range uploads {
+		t.Run(line, func(t *testing.T) {
+			sh, goStr := check(t, line)
+			if len(sh) != 1 {
+				t.Errorf("the script guard missed %q in a .sh file (found %v)", line, sh)
+			}
+			if len(goStr) != 1 {
+				t.Errorf("the Go guard missed %q in a Go string (found %v)", line, goStr)
+			}
+		})
+	}
+	// The Go guard also reads a bare program name (exec.Command's first
+	// argument).
+	for _, prog := range []string{"scp", "/usr/bin/scp"} {
+		if _, goStr := check(t, prog); len(goStr) != 1 {
+			t.Errorf("the Go guard missed exec.Command(%q, …) (found %v)", prog, goStr)
+		}
+	}
+	for _, line := range []string{
+		`scp "${SSH_OPTS[@]}" "ubuntu@${ip}:/var/log/x" ./x`, // a download, in a script
+		`myscp -q "$f" "$tgt:/tmp/"`,
+		`bash scp.sh "$f"`,
+		`cp "$HOME/.ssh/scp_key" "$d/"`,
+		`stage_to_node "$tgt" /tmp/aerol-stage "$f"`,
+		`# scp "$f" "$tgt:/tmp/" was slow`,
+	} {
+		if sh, _ := check(t, line); len(sh) != 0 {
+			t.Errorf("the script guard flagged %q: %v", line, sh)
+		}
 	}
 }
 

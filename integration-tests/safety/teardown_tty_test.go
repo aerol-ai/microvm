@@ -402,6 +402,12 @@ open("/dev/tty").readline()' "$0"
 // answered: the refresh's time limit ends it with aws, and the run goes on
 // to down. Before, only aws ended, and the helper read the terminal on
 // after the run.
+//
+// The process list is taken with ps, which runUnderTTY requires (needTools),
+// while the wrapper still holds the terminal. It was taken with pgrep,
+// which nothing required: on a host without pgrep the list was empty, and
+// the test passed without checking anything. The list must show the
+// wrapper itself, so a list that failed cannot pass for one with no helper.
 func TestRefreshEndsAPromptingCredentialHelper(t *testing.T) {
 	for _, tr := range teardownRuns() {
 		t.Run(tr.name, func(t *testing.T) {
@@ -409,19 +415,30 @@ func TestRefreshEndsAPromptingCredentialHelper(t *testing.T) {
 			script, args, env := tr.harness(t, dir)
 			r, marker := runUnderTTY(t, dir, script, ttyOpts{args: args, ready: tr.ready, awsMode: "helper",
 				env:   append(env, "CRED_REFRESH_SECONDS=2"),
-				after: `sleep 1; pgrep -f "$HELPER_MARK" > "$OUT/helper-after.txt"`})
-			left, _ := exec.Command("pgrep", "-f", marker+"-helper").Output()
-			for _, pid := range strings.Fields(string(left)) {
-				if n, err := strconv.Atoi(pid); err == nil {
-					_ = syscall.Kill(n, syscall.SIGKILL)
+				after: `sleep 1; ps -A -ww -o pid=,command= > "$OUT/procs-after.txt"`})
+			procs := readLog(t, filepath.Join(dir, "procs-after.txt"))
+			var helpers []string
+			for _, line := range strings.Split(procs, "\n") {
+				if !strings.Contains(line, marker+"-helper") {
+					continue
+				}
+				helpers = append(helpers, strings.TrimSpace(line))
+				// Only a process of this run has the marker in its command line.
+				if f := strings.Fields(line); len(f) > 0 {
+					if n, err := strconv.Atoi(f[0]); err == nil {
+						_ = syscall.Kill(n, syscall.SIGKILL)
+					}
 				}
 			}
 			log := readLog(t, filepath.Join(dir, "log"))
 			if !r.Ended || r.Code == nil || *r.Code != 130 {
 				t.Fatalf("ended %v, exit %v; want exit 130 (processes %v):\n%s", r.Ended, r.Code, r.Stuck, log)
 			}
-			if after := strings.Fields(readLog(t, filepath.Join(dir, "helper-after.txt"))); len(after) > 0 {
-				t.Errorf("the credential helper outlived the refresh's time limit and the run: pids %s", after)
+			if !strings.Contains(procs, marker+".sh") {
+				t.Fatalf("the process list taken after the run does not show the run's own wrapper, so it cannot show a helper that is left either:\n%s", procs)
+			}
+			if len(helpers) > 0 {
+				t.Errorf("the credential helper outlived the refresh's time limit and the run:\n%s", strings.Join(helpers, "\n"))
 			}
 			if !strings.Contains(log, tr.down) {
 				t.Errorf("no %q:\n%s", tr.down, log)

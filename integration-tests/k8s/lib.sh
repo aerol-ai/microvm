@@ -25,6 +25,23 @@ lib_init() {
 say() { echo "$*" | tee -a "$report"; }
 ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
 
+# kill_matching <ERE>: TERM to every process whose command line matches
+# <ERE>, as pkill -f does, but read from ps, which macOS and Linux both
+# have. pkill is not on every Linux host, and without it nothing was
+# stopped, with no word said. When ps fails too, it says so on stderr and
+# returns 1. lib/common.sh has the same function (a guard test keeps them
+# the same).
+kill_matching() {
+  local all pid cmd
+  if ! all="$(ps -A -ww -o pid=,command= 2>/dev/null)"; then
+    echo "${0##*/}: cannot list processes (ps failed), so nothing matching '$1' is stopped" >&2
+    return 1
+  fi
+  while read -r pid cmd; do
+    if [[ "$pid" != "$$" && "$cmd" =~ $1 ]]; then kill -TERM "$pid" 2>/dev/null || true; fi
+  done <<<"$all"
+}
+
 # publish_build puts this branch's sandboxd and toolboxd in S3 and writes
 # presigned URLs to $sd/urls.tfvars. Built from the last commit, not the
 # working tree: harness files do not go into sandboxd, so editing them must

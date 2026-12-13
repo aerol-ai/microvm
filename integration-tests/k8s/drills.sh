@@ -79,6 +79,9 @@ port="${DRILL_PORT:-21310}"
 internet="${DRILL_INTERNET_URL:-http://example.com/}"
 results="$sd/drills.txt"
 : > "$results"
+# child_pids (stop_forward): the keeper's children, without pgrep.
+# shellcheck source=helm-fetch.sh
+source "$HERE/helm-fetch.sh"
 kc() { kubectl ${KUBECTL_CONTEXT:+--context "$KUBECTL_CONTEXT"} "$@"; }
 hm() { "$HELM" ${KUBECTL_CONTEXT:+--kube-context "$KUBECTL_CONTEXT"} "$@"; }
 say() { echo "$*" | tee -a "$sd/drills.log"; }
@@ -102,7 +105,7 @@ pf=""
 stop_forward() {
   [[ -n "$pf" ]] || return 0
   local kids
-  kids="$(pgrep -P "$pf" 2>/dev/null || true)"
+  kids="$(child_pids "$pf" || true)"
   kill "$pf" 2>/dev/null || true
   [[ -z "$kids" ]] || kill $kids 2>/dev/null || true
   pf=""
