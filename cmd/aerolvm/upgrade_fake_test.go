@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -184,6 +185,13 @@ type fakeUpgrade struct {
 	applyReqs   []upgradewire.ApplyRequest
 	manual      map[string]bool
 	nextID      int
+	// raftServers and raftVoters are the fake's Raft configuration, which
+	// the members list sends as raft_servers and raft_voters. When nil,
+	// the members marked voter are both. A Raft server that is no member
+	// is one gossip has dropped. noRaftServers leaves raft_servers out, as
+	// a server on an older build does.
+	raftServers, raftVoters []string
+	noRaftServers           bool
 	// signing is the server signing status the signing routes answer.
 	signing upgradewire.ServerSigningStatus
 }
@@ -229,7 +237,11 @@ func (f *fakeUpgrade) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case path == "/v1/cluster/members":
-		writeFakeJSON(w, http.StatusOK, map[string]any{"members": f.members})
+		resp := map[string]any{"members": f.members, "raft_voters": f.voters()}
+		if !f.noRaftServers {
+			resp["raft_servers"] = f.servers()
+		}
+		writeFakeJSON(w, http.StatusOK, resp)
 	case path == "/v1/sandboxes" && f.sandboxPages != nil:
 		page, _ := strconv.Atoi(r.URL.Query().Get("page_token"))
 		if page >= len(f.sandboxPages) {
@@ -417,8 +429,15 @@ func (f *fakeUpgrade) orderNodes(target, batch string, pauseAfter int) []upgrade
 		rm.ID, _ = m["node_id"].(string)
 		rm.Role, _ = m["role"].(string)
 		rm.Version, _ = m["version"].(string)
-		rm.Voter, _ = m["voter"].(bool)
+		rm.RaftServer, rm.Voter = f.isRaftServer(rm.ID), slices.Contains(f.voters(), rm.ID)
 		members = append(members, rm)
+	}
+	// buildRollout adds a Raft server gossip has dropped, as a server with
+	// no version.
+	for _, id := range f.servers() {
+		if f.member(id) == nil {
+			members = append(members, rolloutMember{ID: id, Role: "server", RaftServer: true, Voter: slices.Contains(f.voters(), id)})
+		}
 	}
 	var out []upgradewire.RolloutNode
 	for _, p := range rolloutOrder(members, f.leader(), target, batch, pauseAfter) {
@@ -431,19 +450,20 @@ func (f *fakeUpgrade) orderNodes(target, batch string, pauseAfter int) []upgrade
 	return out
 }
 
-// tierOf is a node's tier, from its member record as the leader reads it
-// (rolloutTier): a voter is a server whatever its role.
+// tierOf is a node's tier as the leader reads it (rolloutTier): a Raft
+// server is a server whatever its role.
 func (f *fakeUpgrade) tierOf(id string) string {
-	m := f.member(id)
-	role, _ := m["role"].(string)
-	voter, _ := m["voter"].(bool)
-	return rolloutTier(role, voter)
+	role, _ := f.member(id)["role"].(string)
+	return rolloutTier(role, f.isRaftServer(id))
 }
 
-// voters lists the members marked voter, in member order: the fake's Raft
-// configuration.
+// voters lists the Raft voters: raftVoters, else the members marked
+// voter, in member order.
 func (f *fakeUpgrade) voters() []string {
-	var out []string
+	if f.raftVoters != nil {
+		return f.raftVoters
+	}
+	out := []string{}
 	for _, m := range f.members {
 		if v, _ := m["voter"].(bool); v {
 			id, _ := m["node_id"].(string)
@@ -452,6 +472,16 @@ func (f *fakeUpgrade) voters() []string {
 	}
 	return out
 }
+
+// servers lists every Raft server: raftServers, else the voters.
+func (f *fakeUpgrade) servers() []string {
+	if f.raftServers != nil {
+		return f.raftServers
+	}
+	return f.voters()
+}
+
+func (f *fakeUpgrade) isRaftServer(id string) bool { return slices.Contains(f.servers(), id) }
 
 func (f *fakeUpgrade) member(id string) map[string]any {
 	for _, m := range f.members {
@@ -890,7 +920,7 @@ func TestFakeRolloutWalkMatchesTheLeader(t *testing.T) {
 	for _, c := range readRolloutWalkCases(t) {
 		t.Run(c.Name, func(t *testing.T) {
 			f := newFakeUpgrade(t, true, "v1")
-			f.members = c.members(t)
+			f.members, f.raftServers, f.raftVoters = c.fleet(t)
 			ro := f.newRollout(upgradewire.ApplyRequest{Version: "v2", Batch: c.Batch, PauseAfter: c.PauseAfter, Hold: true}, "operator")
 			f.rollout, f.advance = ro, true
 			var order []string

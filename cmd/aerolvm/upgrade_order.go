@@ -20,15 +20,13 @@ const (
 	rolloutTierWorker  = "worker"
 )
 
-// rolloutTier is the tier the leader puts a node in. A Raft voter is a
-// server. Then a node that cannot own sandboxes but can serve the control
-// plane is a server, and one that cannot own sandboxes is ingress. Every
-// other node is a worker. The leader puts every Raft server in the server
-// tier, and the members list marks only the voters, so here a Raft server
-// that is not a voter goes by its role.
-func rolloutTier(role string, voter bool) string {
+// rolloutTier is the tier the leader puts a node in. A Raft server, voter
+// or not, is a server. Then a node that cannot own sandboxes but can serve
+// the control plane is a server, and one that cannot own sandboxes is
+// ingress. Every other node is a worker: a mixed node outside Raft too.
+func rolloutTier(role string, raftServer bool) string {
 	switch {
-	case voter:
+	case raftServer:
 		return rolloutTierServer
 	case !roleHas(role, rolloutTierWorker) && roleHas(role, rolloutTierServer):
 		return rolloutTierServer
@@ -68,10 +66,11 @@ func rolloutTiers(rollback, oneVoter bool) []string {
 	return []string{rolloutTierServer, rolloutTierIngress, rolloutTierWorker}
 }
 
-// rolloutMember is a node as the order needs it.
+// rolloutMember is a node as the order needs it: RaftServer for its tier,
+// Voter to count the voters.
 type rolloutMember struct {
 	ID, Role, Version string
-	Voter             bool
+	RaftServer, Voter bool
 }
 
 // rolloutPlace is a node's place in a rollout: its tier, its order (from
@@ -90,12 +89,13 @@ type rolloutPlace struct {
 // batches of batch (batchSize), the first one cut to pauseAfter. Every node
 // takes a place and a batch slot, one already on the target or down too:
 // the leader orders every member it knows, counts one on the target as
-// done, and skips one that is down when staging starts.
+// done, and skips one that is down when staging starts. members must hold
+// every Raft server, as the leader adds the ones gossip has dropped.
 func rolloutOrder(members []rolloutMember, leader, target, batch string, pauseAfter int) []rolloutPlace {
 	byTier := map[string][]rolloutMember{}
 	voters := 0
 	for _, m := range members {
-		tier := rolloutTier(m.Role, m.Voter)
+		tier := rolloutTier(m.Role, m.RaftServer)
 		byTier[tier] = append(byTier[tier], m)
 		if m.Voter {
 			voters++

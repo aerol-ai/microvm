@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -62,6 +63,45 @@ func TestUpgradePlanCluster(t *testing.T) {
 	if order["srv-a"] != 3 || order["srv-b"] != 1 || order["ing-1"] != 4 || order["wkr-2"] != 6 || order["wkr-3"] != 7 || p.BatchSize != 1 ||
 		p.HostSetup != "changes" || p.EgressGateway != "stays up" || p.RollbackAfterFinalize || p.OneWayMigrations[0] != 7 || !p.Allowed {
 		t.Fatalf("plan = %+v", p)
+	}
+}
+
+// plan reads raft_servers and raft_voters from the members list: a mixed
+// Raft server that does not vote goes with the servers, a mixed node
+// outside Raft with the workers, and a voter gossip has dropped is listed,
+// down. With no raft_servers (an older server), plan guesses as before and
+// says so.
+func TestUpgradePlanReadsTheRaftServers(t *testing.T) {
+	h, f, _ := planHarness(t, true, "v0.6.12")
+	stdFleet(f, "v0.6.12")
+	f.members = append(f.members, map[string]any{"node_id": "mix-6", "role": "mixed", "alive": true, "version": "v0.6.12"},
+		map[string]any{"node_id": "mix-11", "role": "mixed", "alive": true, "version": "v0.6.12"})
+	f.raftVoters = []string{"srv-a", "srv-b", "srv-c", "srv-d", "srv-e"}
+	f.raftServers = append(slices.Clone(f.raftVoters), "mix-6")
+	tiers := func() map[string]string {
+		t.Helper()
+		var p upgradePlan
+		if code := h.run("upgrade", "plan", "v0.6.13", "-o", "json"); code != exitOK {
+			t.Fatal(h.stderr.String())
+		}
+		h.jsonOut(&p)
+		out := map[string]string{}
+		for _, n := range p.Nodes {
+			out[n.NodeID] = n.Tier + "/" + n.Action
+		}
+		out["warnings"] = strings.Join(p.Warnings, "\n")
+		return out
+	}
+	got := tiers()
+	if got["mix-6"] != "servers/upgrade" || got["mix-11"] != "workers/upgrade" || got["srv-d"] != "servers/"+actionDown || got["srv-e"] != "servers/"+actionDown ||
+		strings.Contains(got["warnings"], "does not say which nodes are Raft servers") {
+		t.Fatalf("with the lists: %v", got)
+	}
+	f.noRaftServers = true
+	got = tiers()
+	if got["mix-6"] != "servers/upgrade" || got["mix-11"] != "servers/upgrade" ||
+		!strings.Contains(got["warnings"], "this sandboxd does not say which nodes are Raft servers, so plan puts mix-11, mix-6 with the servers") {
+		t.Fatalf("with no raft_servers: %v", got)
 	}
 }
 

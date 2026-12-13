@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -374,6 +376,14 @@ func (g *rolloutRig) start(edit func(r *RolloutRecord)) *RolloutRecord {
 	for _, id := range sortedMemberIDs(g.host.memberM) {
 		m := g.host.memberM[id]
 		members = append(members, rolloutMember{Member: m, tier: rolloutTierOf(m, g.host.servers[id])})
+	}
+	// buildRollout adds every Raft server gossip no longer lists, as a
+	// server it knows nothing more of.
+	for _, id := range slices.Sorted(maps.Keys(g.host.servers)) {
+		if _, ok := g.host.memberM[id]; !ok {
+			m := Member{NodeID: id, Role: "server"}
+			members = append(members, rolloutMember{Member: m, tier: rolloutTierOf(m, true)})
+		}
 	}
 	if err := orderRolloutNodes(r, members, g.host.self, len(g.host.voterL) == 1); err != nil {
 		g.t.Fatal(err)

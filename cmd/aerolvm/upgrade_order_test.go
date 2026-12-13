@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -36,19 +37,69 @@ func readRolloutWalkCases(t *testing.T) []rolloutWalkCase {
 	return file.Cases
 }
 
-// members is the case's fleet as the members list gives it: "id role
-// version", then "voter" for a Raft voter whose role is not "server". The
-// servers are voters too.
-func (c rolloutWalkCase) members(t *testing.T) []map[string]any {
+// fleet is the case's fleet as GET /v1/cluster/members sends it: the
+// members, and the Raft servers and voters (raft_servers, raft_voters), in
+// line order. A line is "id role version", then any of the words
+// internal/cluster's walkNode explains: voter (a voter whose role is not
+// "server"), raft (a Raft server that does not vote), down (a member that
+// is down) and gone (a Raft server gossip has dropped, so no member). A
+// "server" node is a voter unless it has raft.
+func (c rolloutWalkCase) fleet(t *testing.T) (members []map[string]any, servers, voters []string) {
 	t.Helper()
-	var out []map[string]any
+	servers, voters = []string{}, []string{}
 	for _, line := range c.Nodes {
 		f := strings.Fields(line)
-		if len(f) != 3 && (len(f) != 4 || f[3] != "voter") {
-			t.Fatalf("node %q: want id role version, then voter or nothing", line)
+		if len(f) < 3 {
+			t.Fatalf("node %q: want id role version, then voter, raft, down or gone", line)
 		}
-		out = append(out, map[string]any{"node_id": f[0], "role": f[1], "version": f[2], "alive": true,
-			"voter": f[1] == "server" || len(f) == 4, "leader": f[0] == c.Leader})
+		w := map[string]bool{}
+		for _, word := range f[3:] {
+			switch word {
+			case "voter", "raft", "down", "gone":
+				w[word] = true
+			default:
+				t.Fatalf("node %q: %q is not voter, raft, down or gone", line, word)
+			}
+		}
+		voter := w["voter"] || f[1] == "server" && !w["raft"]
+		if voter {
+			voters = append(voters, f[0])
+		}
+		if voter || w["raft"] {
+			servers = append(servers, f[0])
+		}
+		if w["gone"] {
+			continue
+		}
+		members = append(members, map[string]any{"node_id": f[0], "role": f[1], "version": f[2], "alive": !w["down"],
+			"voter": voter, "leader": f[0] == c.Leader})
+	}
+	return members, servers, voters
+}
+
+// memberList is the case's fleet as listMembers reads it.
+func (c rolloutWalkCase) memberList(t *testing.T) memberList {
+	t.Helper()
+	members, servers, voters := c.fleet(t)
+	l := memberList{raftServers: servers, raftVoters: voters}
+	for _, m := range members {
+		raw, _ := json.Marshal(m)
+		var rec nodeRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			t.Fatal(err)
+		}
+		l.nodes = append(l.nodes, nodeRaw{raw: raw, rec: rec})
+	}
+	return l
+}
+
+// pauseWarnings are plan's lines about the pause.
+func pauseWarnings(p upgradePlan) []string {
+	var out []string
+	for _, w := range p.Warnings {
+		if strings.HasPrefix(w, "the rollout pauses ") || strings.HasPrefix(w, "the rollout should not pause") {
+			out = append(out, w)
+		}
 	}
 	return out
 }
@@ -93,17 +144,8 @@ func (c rolloutWalkCase) pausedAfter(t *testing.T) int {
 func TestPlanOrderMatchesTheLeader(t *testing.T) {
 	for _, c := range readRolloutWalkCases(t) {
 		t.Run(c.Name, func(t *testing.T) {
-			var nodes []nodeRaw
-			for _, m := range c.members(t) {
-				raw, _ := json.Marshal(m)
-				var rec nodeRecord
-				if err := json.Unmarshal(raw, &rec); err != nil {
-					t.Fatal(err)
-				}
-				nodes = append(nodes, nodeRaw{raw: raw, rec: rec})
-			}
 			p := upgradePlan{Target: "v2"}
-			p.planCluster(nodes, c.Batch, c.PauseAfter)
+			p.planCluster(c.memberList(t), c.Batch, c.PauseAfter)
 			var order []string
 			for _, n := range p.Nodes {
 				s := n.NodeID
@@ -118,61 +160,152 @@ func TestPlanOrderMatchesTheLeader(t *testing.T) {
 			if got := strings.Join(order, " "); got != c.Order {
 				t.Errorf("order:\n got  %s\n want %s", got, c.Order)
 			}
+			// Exactly the one line for where the leader pauses: none with
+			// no --pause-after.
 			want := ""
 			switch at := c.pausedAfter(t); {
 			case at == 0:
-				want = "the rollout pauses before it restarts any node"
+				want = "the rollout pauses before it restarts any node:"
 			case at > 0:
-				want = fmt.Sprintf("after worker batch %d;", at)
+				// The leader leaves a manual worker to the operator, and it
+				// is not done until then (remainingIn), so the line says so.
+				want = fmt.Sprintf("the rollout pauses once %d worker(s) run v2, after worker batch %d; a worker with remote upgrade off (SB_REMOTE_UPGRADE=false) waits for you to upgrade it, which delays the pause;", c.PauseAfter, at)
+			case c.PauseAfter > 0:
+				want = "the rollout should not pause:"
 			}
-			var pauses []string
-			for _, w := range p.Warnings {
-				if strings.Contains(w, "pauses") {
-					pauses = append(pauses, w)
-				}
+			pauses := pauseWarnings(p)
+			if want == "" && len(pauses) > 0 || want != "" && (len(pauses) != 1 || !strings.HasPrefix(pauses[0], want)) {
+				t.Errorf("pause: got %q, want one starting %q", pauses, want)
 			}
-			if want == "" && len(pauses) > 0 || want != "" && (len(pauses) != 1 || !strings.Contains(pauses[0], want)) {
-				t.Errorf("pause: got %q, want one with %q", pauses, want)
+			if strings.Contains(strings.Join(p.Warnings, "\n"), "does not say which nodes are Raft servers") {
+				t.Errorf("plan guessed with the Raft servers listed: %q", p.Warnings)
 			}
 		})
 	}
 }
 
+// nodeList is a memberList of recs with no Raft lists, as a server on a
+// build older than raft_voters sends it.
+func nodeList(recs ...nodeRecord) memberList {
+	var l memberList
+	for _, r := range recs {
+		l.nodes = append(l.nodes, nodeRaw{rec: r})
+	}
+	return l
+}
+
 // A --pause-after above the workers that can ever get done: the leader
-// never pauses, and plan says so rather than promise a pause.
+// should not pause, and plan says so rather than promise a pause.
 func TestPlanSaysWhenThereIsNoPause(t *testing.T) {
-	var nodes []nodeRaw
-	for _, r := range []nodeRecord{
-		{NodeID: "srv-a", Role: "server", Version: "v1", Alive: true, Voter: true, Leader: true},
-		{NodeID: "wkr-1", Role: "worker", Version: "v1", Alive: true},
-		{NodeID: "wkr-2", Role: "worker", Version: "v1"}, // down: skipped, never done
-	} {
-		nodes = append(nodes, nodeRaw{rec: r})
-	}
+	l := nodeList(
+		nodeRecord{NodeID: "srv-a", Role: "server", Version: "v1", Alive: true, Voter: true, Leader: true},
+		nodeRecord{NodeID: "wkr-1", Role: "worker", Version: "v1", Alive: true},
+		nodeRecord{NodeID: "wkr-2", Role: "worker", Version: "v1"}, // down: skipped, never done
+	)
 	p := upgradePlan{Target: "v2"}
-	p.planCluster(nodes, "1", 2)
-	found := false
-	for _, w := range p.Warnings {
-		if strings.Contains(w, "the rollout pauses") {
-			t.Fatalf("warning %q promises a pause", w)
-		}
-		found = found || strings.Contains(w, "the rollout never pauses: fewer than 2 worker(s) will run v2")
+	p.planCluster(l, "1", 2)
+	want := "the rollout should not pause: fewer than 2 worker(s) can run v2 now (a worker that comes back or joins can still bring the pause)"
+	if got := pauseWarnings(p); len(got) != 1 || got[0] != want {
+		t.Fatalf("pause lines = %q, want only %q", got, want)
 	}
-	if !found {
-		t.Fatalf("warnings = %q, want the no-pause one", p.Warnings)
+}
+
+// With no raft_servers in the answer (an older server, or a worker
+// answered), plan cannot tell a mixed node in Raft from one outside it. It
+// keeps its old rule, a node that can serve the control plane goes with the
+// servers, and says the leader's order may differ. With the list, a mixed
+// node goes where the leader puts it, and plan says nothing.
+func TestPlanGuessesTheServersOnlyWithoutTheList(t *testing.T) {
+	recs := []nodeRecord{
+		{NodeID: "srv-a", Role: "server", Version: "v1", Alive: true, Voter: true, Leader: true},
+		{NodeID: "srv-b", Role: "server", Version: "v1", Alive: true, Voter: true},
+		{NodeID: "srv-c", Role: "server", Version: "v1", Alive: true, Voter: true},
+		{NodeID: "mix-n", Role: "mixed", Version: "v1", Alive: true},
+		{NodeID: "old-1", Version: "v1", Alive: true}, // no role: an older build, mixed
+		{NodeID: "ing-1", Role: "ingress", Version: "v1", Alive: true},
+		{NodeID: "wkr-1", Role: "worker", Version: "v1", Alive: true},
+	}
+	tiers := func(p upgradePlan) string {
+		var out []string
+		for _, n := range p.Nodes {
+			out = append(out, n.NodeID+"="+n.Tier)
+		}
+		return strings.Join(out, " ")
+	}
+	note := "this sandboxd does not say which nodes are Raft servers, so plan puts mix-n, old-1 with the servers; the leader puts a node there only if it is one, so its order may differ"
+	for _, tc := range []struct {
+		name       string
+		servers    []string
+		tiers      string
+		guessNoted bool
+	}{
+		{"no list: the old rule, and the note", nil,
+			"mix-n=servers old-1=servers srv-b=servers srv-c=servers srv-a=servers ing-1=ingress wkr-1=workers", true},
+		{"mix-n is a Raft server", []string{"mix-n", "srv-a", "srv-b", "srv-c"},
+			"mix-n=servers srv-b=servers srv-c=servers srv-a=servers ing-1=ingress old-1=workers wkr-1=workers", false},
+		{"neither is in Raft", []string{"srv-a", "srv-b", "srv-c"},
+			"srv-b=servers srv-c=servers srv-a=servers ing-1=ingress mix-n=workers old-1=workers wkr-1=workers", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := nodeList(recs...)
+			l.raftServers = tc.servers
+			p := upgradePlan{Target: "v2"}
+			p.planCluster(l, "10%", 0)
+			if got := tiers(p); got != tc.tiers {
+				t.Errorf("tiers:\n got  %s\n want %s", got, tc.tiers)
+			}
+			if got := slices.Contains(p.Warnings, note); got != tc.guessNoted {
+				t.Errorf("note shown = %v, want %v: %q", got, tc.guessNoted, p.Warnings)
+			}
+		})
+	}
+}
+
+// A Raft server gossip has dropped (down a while) is no member, but the
+// leader still orders it and counts it for the majority: plan lists it,
+// down, and warns from the Raft voters, not from the members.
+func TestPlanCountsTheRaftServersGossipDropped(t *testing.T) {
+	l := nodeList(
+		nodeRecord{NodeID: "srv-a", Role: "server", Version: "v1", Alive: true, Voter: true, Leader: true},
+		nodeRecord{NodeID: "srv-b", Role: "server", Version: "v1", Alive: true, Voter: true},
+		nodeRecord{NodeID: "wkr-1", Role: "worker", Version: "v1", Alive: true},
+	)
+	l.raftVoters = []string{"srv-a", "srv-b", "srv-c", "srv-d", "srv-e"}
+	for _, servers := range [][]string{nil, {"srv-a", "srv-b", "srv-c", "srv-d", "srv-e", "srv-f"}} {
+		l.raftServers = servers
+		p := upgradePlan{Target: "v2"}
+		p.planCluster(l, "10%", 0)
+		var order []string
+		for _, n := range p.Nodes {
+			order = append(order, fmt.Sprintf("%s:%d:%s", n.NodeID, n.Order, n.Action))
+		}
+		want := "srv-b:1:upgrade srv-c:2:" + actionDown + " srv-d:3:" + actionDown + " srv-e:4:" + actionDown
+		if servers != nil {
+			// srv-f is a Raft server that does not vote: only raft_servers names it.
+			want += " srv-f:5:" + actionDown + " srv-a:6:upgrade wkr-1:7:upgrade"
+		} else {
+			want += " srv-a:5:upgrade wkr-1:6:upgrade"
+		}
+		if got := strings.Join(order, " "); got != want {
+			t.Errorf("servers %v: order\n got  %s\n want %s", servers, got, want)
+		}
+		all := strings.Join(p.Warnings, "\n")
+		if !strings.Contains(all, "3 of 5 Raft servers are down: restarting another would lose the majority") || strings.Contains(all, "two Raft servers") {
+			t.Errorf("servers %v: warnings %q, want the 3 of 5 one", servers, p.Warnings)
+		}
 	}
 }
 
 func TestRolloutTier(t *testing.T) {
 	for _, tc := range []struct {
-		role  string
-		voter bool
-		want  string
+		role       string
+		raftServer bool
+		want       string
 	}{
 		{"server", true, rolloutTierServer},
 		{"mixed", true, rolloutTierServer},
 		{"", true, rolloutTierServer},
-		{"worker", true, rolloutTierServer}, // a Raft voter is a server, whatever its role
+		{"worker", true, rolloutTierServer}, // a Raft server is a server, whatever its role
 		{"server", false, rolloutTierServer},
 		{"server,ingress", false, rolloutTierServer},
 		{"ingress", false, rolloutTierIngress},
@@ -182,8 +315,8 @@ func TestRolloutTier(t *testing.T) {
 		{" Ingress , Worker ", false, rolloutTierWorker},
 		{"server,worker", false, rolloutTierWorker},
 	} {
-		if got := rolloutTier(tc.role, tc.voter); got != tc.want {
-			t.Errorf("rolloutTier(%q, %v) = %s, want %s", tc.role, tc.voter, got, tc.want)
+		if got := rolloutTier(tc.role, tc.raftServer); got != tc.want {
+			t.Errorf("rolloutTier(%q, %v) = %s, want %s", tc.role, tc.raftServer, got, tc.want)
 		}
 	}
 }
