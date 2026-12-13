@@ -462,7 +462,10 @@ func killIfStillMarked(pid int, mark string) {
 // one that does not (a PID that went to another process) alone.
 func TestKillIfStillMarkedLeavesAnotherProcessAlone(t *testing.T) {
 	needTools(t, "ps", "sleep")
-	mark := fmt.Sprintf("kill-if-marked-%d-%d", os.Getpid(), time.Now().UnixNano())
+	// The mark is the marked sleep's own length, one no other process uses:
+	// it is in the killed process's own command line, so the kill leaves no
+	// child behind (a bash that ran the sleep left the sleep running).
+	mark := fmt.Sprintf("30.%09d", time.Now().UnixNano()%1e9)
 	// start runs a process and reports its end on the channel. (A killed
 	// process that is not waited for still answers signal 0, so ending is
 	// read from Wait.)
@@ -476,11 +479,9 @@ func TestKillIfStillMarkedLeavesAnotherProcessAlone(t *testing.T) {
 		t.Cleanup(func() { _ = cmd.Process.Kill() })
 		return cmd.Process.Pid, done
 	}
-	// The mark is in bash's command line; sleep is not its last command, so
-	// bash stays (it does not exec sleep).
-	marked, markedEnd := start("bash", "-c", "sleep 30; : "+mark)
-	other, otherEnd := start("sleep", "30")
-	for i := 0; i < 50; i++ { // until bash has started and ps shows the mark
+	marked, markedEnd := start("sleep", mark)
+	other, otherEnd := start("sleep", "29")
+	for i := 0; i < 50; i++ { // until sleep has started and ps shows the mark
 		if out, _ := exec.Command("ps", "-p", strconv.Itoa(marked), "-ww", "-o", "command=").Output(); strings.Contains(string(out), mark) {
 			break
 		}

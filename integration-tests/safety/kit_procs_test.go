@@ -153,18 +153,25 @@ wait "$b"; echo "bystander=$?"
 // zsh -c '… port-forward …; ./k8s/cell.sh drills' does), and the inner one
 // holds it as text; its subshell is a fork of it, with the same command
 // line. Before, only $$ was spared: the call in the inner shell sent TERM
-// to the outer one, and the call in the subshell to itself.
+// to the outer one, and the call in the subshell to itself. It runs under
+// the bash on PATH and under /bin/bash when that is bash 3 (macOS's 3.2,
+// which has no $BASHPID): run.sh sources lib/common.sh under whatever bash
+// the operator has.
 func TestKillMatchingSparesTheShellsAboveIt(t *testing.T) {
 	needTools(t, "ps", "sleep")
-	// A sleep length no other process uses, so only this test's processes
-	// match (never the shell that runs go test).
-	marker := fmt.Sprintf("%d.%d", 60+os.Getpid()%30, time.Now().UnixNano()%1e9)
-	pattern := "sleep " + regexp.QuoteMeta(marker)
-	path := toolsOnlyPath(t, "bash", "ps", "sleep")
 	for _, src := range []string{"../lib/common.sh", "lib.sh"} {
 		t.Run(src, func(t *testing.T) {
-			out := t.TempDir()
-			script := shellFunc(t, src, "kill_matching") + `
+			for _, leg := range bashLegs(t) {
+				t.Run(leg.name, func(t *testing.T) {
+					if leg.skip != "" {
+						t.Skip(leg.skip)
+					}
+					// A sleep length no other process uses, so only this
+					// test's processes match (never the shell that runs go test).
+					marker := fmt.Sprintf("%d.%d", 60+os.Getpid()%30, time.Now().UnixNano()%1e9)
+					pattern := "sleep " + regexp.QuoteMeta(marker)
+					out := t.TempDir()
+					script := shellFunc(t, src, "kill_matching") + `
 export -f kill_matching
 sleep ` + marker + ` & v=$!
 echo "$v" > "$OUT/target"
@@ -174,25 +181,58 @@ echo "outer=alive"
 kill -KILL "$v" 2>/dev/null
 wait "$v"; echo "target=$?"
 `
-			// The target, when the outer shell was stopped before its own kill.
-			t.Cleanup(func() {
-				if b, err := os.ReadFile(filepath.Join(out, "target")); err == nil {
-					if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
-						killIfStillMarked(n, "sleep "+marker)
+					// The target, when the outer shell was stopped before its own kill.
+					t.Cleanup(func() {
+						if b, err := os.ReadFile(filepath.Join(out, "target")); err == nil {
+							if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+								killIfStillMarked(n, "sleep "+marker)
+							}
+						}
+					})
+					cmd := exec.Command(leg.bash, "-c", script)
+					// sh: under bash 3.2, kill_matching asks a sh for its shell's PID.
+					cmd.Env = append(cleanEnviron(), "PATH="+toolsWithBash(t, leg.bash, "ps", "sleep", "sh"), "OUT="+out)
+					var stdout, stderr bytes.Buffer
+					cmd.Stdout, cmd.Stderr = &stdout, &stderr
+					err := cmd.Run()
+					// 143: the target got kill_matching's TERM, not the KILL above.
+					if want := "sub=0\nrc=0\nouter=alive\ntarget=143\n"; err != nil || stdout.String() != want {
+						t.Errorf("outer shell: %v; got\n%swant\n%s%s", err, stdout.String(), want, stderr.String())
 					}
-				}
-			})
-			cmd := exec.Command("bash", "-c", script)
-			cmd.Env = append(cleanEnviron(), "PATH="+path, "OUT="+out)
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout, cmd.Stderr = &stdout, &stderr
-			err := cmd.Run()
-			// 143: the target got kill_matching's TERM, not the KILL above.
-			if want := "sub=0\nrc=0\nouter=alive\ntarget=143\n"; err != nil || stdout.String() != want {
-				t.Errorf("outer shell: %v; got\n%swant\n%s%s", err, stdout.String(), want, stderr.String())
+				})
 			}
 		})
 	}
+}
+
+// bashLeg is a bash to run a kit helper under; skip, when set, says why
+// this machine has no such bash.
+type bashLeg struct{ name, bash, skip string }
+
+// bashLegs: the bash on PATH, and /bin/bash when it is bash 3.
+func bashLegs(t *testing.T) []bashLeg {
+	t.Helper()
+	onPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not on PATH")
+	}
+	old := bashLeg{name: "bin bash 3", bash: "/bin/bash"}
+	if out, err := exec.Command("/bin/bash", "-c", `echo "${BASH_VERSINFO[0]}"`).Output(); err != nil {
+		old.skip = "no /bin/bash here: " + err.Error()
+	} else if v := strings.TrimSpace(string(out)); v != "3" {
+		old.skip = "/bin/bash is bash " + v + ", not 3.x (macOS ships 3.2)"
+	}
+	return []bashLeg{{name: "PATH bash", bash: onPath}, old}
+}
+
+// toolsWithBash is toolsOnlyPath with bash taken from the given file.
+func toolsWithBash(t *testing.T, bash string, tools ...string) string {
+	t.Helper()
+	bin := toolsOnlyPath(t, tools...)
+	if err := os.Symlink(bash, filepath.Join(bin, "bash")); err != nil {
+		t.Fatal(err)
+	}
+	return bin
 }
 
 // Each helper has two copies, because the scripts that use them cannot

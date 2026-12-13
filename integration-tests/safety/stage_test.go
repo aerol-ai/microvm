@@ -29,13 +29,14 @@ import (
 // scpCall finds scp run as a command. Before it, a shell can put a space or
 // an operator (`; & | ( {`), a path (/usr/bin/scp), a quote ("scp"), a
 // backslash (\scp, which skips an alias), a backtick, `=` (SCP=scp, run
-// later as $SCP) or `:-` ("${SCP:-scp}"). After it come closing quotes,
-// parens or braces, then a space or the end. `command scp`, `env scp` and
-// `sudo -E scp` have a space before it. The first pattern had no `/`,
-// quote, backslash, backtick, `=` or `:-`, so /usr/bin/scp and "scp" got
-// past both guards. It also flags scp at the end of a quoted sentence
-// (echo "we never use scp"): a word to reword, never an upload let through.
-var scpCall = regexp.MustCompile(`(^|[\s;&|({/="'` + "`" + `\\]|:-)scp[)}"'` + "`" + `]*(\s|$)`)
+// later as $SCP, and "${SCP:=scp}") or a default ("${SCP:-scp}",
+// "${SCP-scp}"). After it come closing quotes, parens or braces, then a
+// space or the end. `command scp`, `env scp` and `sudo -E scp` have a
+// space before it. The first pattern had no `/`, quote, backslash,
+// backtick, `=` or default, so /usr/bin/scp and "scp" got past both
+// guards. It also flags scp at the end of a quoted sentence (echo "we
+// never use scp"): a word to reword, never an upload let through.
+var scpCall = regexp.MustCompile(`(^|[\s;&|({/="'` + "`" + `\\]|\$\{\w+:?-)scp[)}"'` + "`" + `]*(\s|$)`)
 
 // TestNoScpUploadsToNodes keeps every harness script on stage_to_node: an
 // scp whose source is a local file is an upload over this machine's uplink.
@@ -192,6 +193,8 @@ func TestScpGuardsCatchEveryForm(t *testing.T) {
 		`SCP=/usr/bin/scp`,
 		`SCP=scp`,
 		`"${SCP:-scp}" -q "$f" "$tgt:/tmp/"`,
+		`"${SCP-scp}" -q "$f" "$tgt:/tmp/"`,
+		`"${SCP:=scp}" -q "$f" "$tgt:/tmp/"`,
 	}
 	for _, line := range uploads {
 		t.Run(line, func(t *testing.T) {

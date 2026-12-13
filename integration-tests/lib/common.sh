@@ -146,7 +146,9 @@ tfvar_from_files() {
 # and every process above it: the shell that started the run can hold the
 # pattern too (zsh -c '… port-forward svc/aerolvm-gateway 21212 …;
 # ./k8s/cell.sh drills'), and a TERM to it would end the run. $BASHPID is
-# its own shell when it runs in a subshell; $$ is the script. When ps
+# its own shell when it runs in a subshell, a pipe or with &; $$ is the
+# script. bash 3.2 (macOS's /bin/bash) has no $BASHPID: there a sh run
+# with exec from $( ) gives its parent, which is that same shell. When ps
 # fails, it says so on stderr and returns 1. k8s/lib.sh has the same
 # function (a guard test keeps them the same).
 kill_matching() {
@@ -155,7 +157,7 @@ kill_matching() {
     echo "${0##*/}: cannot list processes (ps failed), so nothing matching '$1' is stopped" >&2
     return 1
   fi
-  for p in "${BASHPID:-$$}" "$$"; do
+  for p in "${BASHPID:-$(exec sh -c 'echo "$PPID"')}" "$$"; do
     while [[ "$p" =~ ^[1-9][0-9]*$ && "$spare" != *" $p "* ]]; do
       spare+="$p "
       up=""
