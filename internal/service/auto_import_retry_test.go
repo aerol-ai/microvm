@@ -345,6 +345,10 @@ func TestAutoImportRequestFromSpecRefShapes(t *testing.T) {
 		{name: "docker:// prefix", ref: "docker://ghcr.io/org/app:v1", ok: true, host: "ghcr.io", repo: "org/app", tag: "v1"},
 		// before: host "GHCR.IO" (AOCR lower-cases it, so the same import).
 		{name: "upper-case host with dot", ref: "GHCR.IO/org/app:v1", ok: true, host: "ghcr.io", repo: "org/app", tag: "v1"},
+		// Only the host is lower-cased. The repo and tag are sent as written:
+		// lower-casing them would ask AOCR for another image than the one
+		// the sandbox runs. before: host "GHCR.IO".
+		{name: "upper-case host, repo and tag", ref: "GHCR.IO/Org/App:V1", ok: true, host: "ghcr.io", repo: "Org/App", tag: "V1"},
 		// before: no host, so no import.
 		{name: "upper-case host without dot", ref: "MYREG/org/app:v1", ok: true, host: "myreg", repo: "org/app", tag: "v1"},
 		{name: "localhost with port", ref: "localhost:5000/app:1", ok: true, host: "localhost:5000", repo: "app", tag: "1"},
