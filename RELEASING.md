@@ -119,6 +119,6 @@ gh release edit vX.Y.Z --notes-file fixed.md
 ```
 
 - **Why it works:** every list GitHub adds ends with a `**Full Changelog**` line, so the first such line closes the first list. A release with no merged pull requests gets only that line, and the second copy of it goes too.
-- **Read the diff before you save.** It must remove only the second list: a `## What's Changed` heading, `* ... in https://github.com/aerol-ai/microvm/pull/N` lines, maybe `## New Contributors` and its lines, and a last `**Full Changelog**` line, plus blank lines. If it removes anything you wrote, edit `fixed.md` by hand instead.
+- **Read the diff before you save.** It must remove only the second list: a `## What's Changed` heading, `* ... in https://github.com/aerol-ai/microvm/pull/N` lines, maybe `## New Contributors` and its lines, and a last `**Full Changelog**` line, plus blank lines. If you wrote text below the list, the recipe removes it too: move it back in `fixed.md`. If you wrote a `**Full Changelog**: ` line of your own, the recipe stops at it and removes everything after it, the first list too: write `fixed.md` by hand.
 - **Then sync the changelog** (step 4), because the notes changed.
 
