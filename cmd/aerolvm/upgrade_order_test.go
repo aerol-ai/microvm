@@ -138,6 +138,31 @@ func TestPlanOrderMatchesTheLeader(t *testing.T) {
 	}
 }
 
+// A --pause-after above the workers that can ever get done: the leader
+// never pauses, and plan says so rather than promise a pause.
+func TestPlanSaysWhenThereIsNoPause(t *testing.T) {
+	var nodes []nodeRaw
+	for _, r := range []nodeRecord{
+		{NodeID: "srv-a", Role: "server", Version: "v1", Alive: true, Voter: true, Leader: true},
+		{NodeID: "wkr-1", Role: "worker", Version: "v1", Alive: true},
+		{NodeID: "wkr-2", Role: "worker", Version: "v1"}, // down: skipped, never done
+	} {
+		nodes = append(nodes, nodeRaw{rec: r})
+	}
+	p := upgradePlan{Target: "v2"}
+	p.planCluster(nodes, "1", 2)
+	found := false
+	for _, w := range p.Warnings {
+		if strings.Contains(w, "the rollout pauses") {
+			t.Fatalf("warning %q promises a pause", w)
+		}
+		found = found || strings.Contains(w, "the rollout never pauses: fewer than 2 worker(s) will run v2")
+	}
+	if !found {
+		t.Fatalf("warnings = %q, want the no-pause one", p.Warnings)
+	}
+}
+
 func TestRolloutTier(t *testing.T) {
 	for _, tc := range []struct {
 		role  string
