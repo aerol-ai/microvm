@@ -232,7 +232,19 @@ func TestServerRefusesToStartBelowTheActiveVersion(t *testing.T) {
 			if disk.bolt && detectRaftLogStoreFormat(dir) != "bolt" {
 				t.Fatal("the log is not in raft-log.bolt")
 			}
+			restores := raftSnapshotRestore.Value()
 			fsm, err := startServer(t, dir)
+			// Raft restores the newest snapshot at a start, and each older
+			// one after a refusal. The guard's replay restores into a
+			// throwaway FSM from the bytes Raft already read: it is not a
+			// restore of this node and must not show in its metrics.
+			wantRestores := min(len(disk.snaps), 1)
+			if tc.want != "" {
+				wantRestores = len(disk.snaps)
+			}
+			if got := raftSnapshotRestore.Value() - restores; got != int64(wantRestores) {
+				t.Fatalf("snapshot restores counted: %d, want %d (Raft's own)", got, wantRestores)
+			}
 			if tc.want == "" {
 				if err != nil {
 					t.Fatalf("setupRaft: %v, want a start", err)

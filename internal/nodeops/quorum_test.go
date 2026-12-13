@@ -189,16 +189,19 @@ func TestRecoverQuorumStart(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	// sandboxd refuses to start: this server's release is below the
-	// cluster's active version. The error says so, and peers.json stays
-	// for a start on a new enough release.
+	// cluster's active version. The error says so at the first failed
+	// ask, not at the deadline, and keeps the reason it did not answer.
 	n = survivor(t, "")
 	h = &fakeHost{refuses: true, healthFails: -1}
-	_, _, err = recoverQuorum(t, n, QuorumOptions{NoBackup: true, Start: true, Host: h, Timeout: 20 * time.Millisecond})
-	if err == nil || !strings.Contains(err.Error(), "sandboxd refused to start (exit status 78): this server's release is below the cluster's active version") {
+	start := time.Now()
+	_, _, err = recoverQuorum(t, n, QuorumOptions{NoBackup: true, Start: true, Host: h, Timeout: 5 * time.Second})
+	if err == nil || !strings.Contains(err.Error(), "sandboxd refused to start (exit status 78): this server's release is below the cluster's active version") ||
+		!strings.Contains(err.Error(), "It left its Raft files and peers.json as they were") ||
+		!strings.Contains(err.Error(), "did not answer http://127.0.0.1:21212/health: connection refused") {
 		t.Fatalf("err = %v", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(n.lib, "raft", "peers.json")); statErr != nil {
-		t.Fatalf("peers.json after a refused start: %v", statErr)
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the refusal took %s: it waited for the deadline", took)
 	}
 	// sandboxd starts and never answers, for another reason.
 	n = survivor(t, "")
