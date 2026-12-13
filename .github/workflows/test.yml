@@ -620,9 +620,11 @@ jobs:
       # 32-bit int) and in the guest init (a syscall linux/386 lacks). So
       # the 32-bit legs also vet the whole tree, tests included. 386 and
       # armv7 build different files (the guest init's sys_linux.go is
-      # linux && !386), so both run it. With the build cache the step above
-      # just filled, it took 27 s (386) and 21 s (armv7) on a laptop with
-      # 4 builds at a time (go vet -p 4).
+      # linux && !386), so both run it. -trimpath as in the build: it is
+      # part of each package's cache key, so only then does the vet reuse
+      # what the build compiled. After a build from an empty cache, on a
+      # laptop with 4 builds at a time (-p 4), it took 22 s (386) and 19 s
+      # (armv7); a plain go vet ./... took 69 s and 65 s.
       - name: Vet every package for this 32-bit target
         if: matrix.suffix == 'linux_386' || matrix.suffix == 'linux_armv7'
         env:
@@ -631,7 +633,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           GOARM: ${{ matrix.goarm }}
           CC: ${{ matrix.cc }}
-        run: go vet ./...
+        run: go vet -trimpath ./...
 
       # macOS kills an arm64 binary that has no code signature at launch. The
       # zig link adds an ad-hoc one; a toolchain bump must not lose it.
