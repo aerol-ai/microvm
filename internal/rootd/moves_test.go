@@ -494,7 +494,11 @@ func TestMoveImportCutByTheAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
-	if _, err := s.CloseAndRecv(); err == nil {
+	// RecvMsg, not CloseAndRecv: rootclient.ImportMove never closes a stream
+	// it cuts. CloseAndRecv would send the stream's end, which can reach the
+	// helper before the cancel does; the helper then reads a whole stream
+	// that holds half a bundle, a refusal the agent never sends.
+	if err := s.RecvMsg(new(rootdpb.ImportMoveResponse)); err == nil {
 		t.Fatal("a cancelled import was staged")
 	}
 	in := filepath.Join(r.cfg.Policy.MovesDir, "in")
