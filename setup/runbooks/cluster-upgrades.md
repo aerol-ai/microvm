@@ -143,10 +143,11 @@ systemd does not start it again on its own (the unit has
 `RestartPreventExitStatus=78`), and the `sandboxd-healthcheck` timer leaves
 it stopped and logs that once. A unit written by an older install.sh does
 not have that line yet: it starts sandboxd again every 5 s, and each start
-refuses the same way and changes nothing. On Kubernetes the server pod goes
-into `CrashLoopBackOff` with the same log line. Lost-quorum recovery
-(`peers.json`) is refused the same way, before it writes anything, and runs
-once a new enough release is installed (see lost-quorum-recovery.md).
+refuses the same way and leaves the Raft files as they are. On Kubernetes
+the server pod goes into `CrashLoopBackOff` with the same log line.
+Lost-quorum recovery (`peers.json`) is refused the same way, before it
+writes to Raft, and runs once a new enough release is installed (see
+lost-quorum-recovery.md).
 
 1. Install the release the message names, or a newer one:
    `sudo sandboxd upgrade node <version> --sha256 ...` (with the values from
@@ -162,10 +163,20 @@ state and are not checked.
 **A mixed node stops its worker side too.** A node with `SB_NODE_ROLE=mixed`
 (the default, and the usual choice for a small cluster) is a server, so the
 refusal stops its whole sandboxd. Its sandboxes keep running on the host
-with nothing serving them: no API, no exec, no lifecycle timers. After the
-dead-owner grace (`SB_DEAD_OWNER_GRACE`, 30 s by default) the leader starts
-its `failover.policy=recreate` sandboxes on other nodes and orphans the
-rest, as for any node that is down. On a systemd host nothing pauses the old
+with nothing serving them: no API, no exec, no lifecycle timers. The
+leader then starts its `failover.policy=recreate` sandboxes on other nodes
+and orphans the rest, as for any node that is down. How long it waits
+depends on how the last sandboxd that ran on this node stopped (the
+refusing one stops before it joins the cluster, so it changes nothing
+here):
+
+- It stopped cleanly and announced a restart: 120 s
+  (`SB_CLUSTER_RESTART_WINDOW`). This is the usual case: a
+  `systemctl restart` onto the older release, an upgrade that put the
+  previous files back, or a host reboot.
+- It crashed or was killed: 30 s (`SB_DEAD_OWNER_GRACE`).
+
+On a systemd host nothing pauses the old
 copies meanwhile: the ownership lease that pauses them is kept by sandboxd
 itself, and the runtime supervisor that keeps it with sandboxd down
 (`SB_OWNERSHIP_LEASE_FILE`) runs only in Kubernetes worker pods. So a
