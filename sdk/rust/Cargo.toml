@@ -10,7 +10,9 @@ repository = "https://github.com/aerol-ai/microvm"
 [dependencies]
 reqwest = { version = "0.13", features = ["blocking", "json", "multipart"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# 1.0.157 fixes RUSTSEC-2026-0649, -0650 and -0659. The SDK parses JSON
+# from the server, so apps that use it should not resolve an older one.
+serde_json = "1.0.157"
 urlencoding = "2.1.2"
 futures-util = { version = "0.3", features = ["sink"] }
 http = "1.3"
