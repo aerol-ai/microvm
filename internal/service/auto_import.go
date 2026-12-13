@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/aerol-ai/microvm/internal/config"
 )
 
 // AutoImportConfig wires the post-pull auto-import path to a specific AOCR
@@ -80,8 +82,8 @@ func (c AutoImportConfig) Validate() error {
 	if strings.TrimSpace(c.ClusterPAT) == "" {
 		return errors.New("AutoImportConfig: ClusterPAT required when Enabled")
 	}
-	if c.RetentionSuffix != "" && !strings.HasPrefix(c.RetentionSuffix, "--") {
-		return fmt.Errorf("AutoImportConfig: RetentionSuffix must start with `--`, got %q", c.RetentionSuffix)
+	if c.RetentionSuffix != "" && !config.ValidAutoImportRetentionSuffix(c.RetentionSuffix) {
+		return fmt.Errorf("AutoImportConfig: RetentionSuffix must match AOCR's suffix pattern (like --idle-90d), got %q", c.RetentionSuffix)
 	}
 	return nil
 }
@@ -174,6 +176,21 @@ type importResponse struct {
 // when the request sends none (its DEFAULT_TAG_SUFFIX).
 const aocrDefaultTargetTagSuffix = "--idle-90d"
 
+// targetTag is the tag AOCR gives the imported copy: the upstream tag plus
+// the suffix sent, or AOCR's default suffix when none was sent.
+func (b importBody) targetTag() string {
+	if b.TargetTagSuffix == "" {
+		return b.UpstreamTag + aocrDefaultTargetTagSuffix
+	}
+	return b.UpstreamTag + b.TargetTagSuffix
+}
+
+// errAutoImportTagTooLong is an import whose copy's tag would pass the
+// registry's tag limit. AOCR does not check the length, so the registry
+// would refuse the copy on every sweep; the tag is the spec's and the
+// suffix is this node's config, so no later sweep can do better.
+var errAutoImportTagTooLong = errors.New("auto-import: imported tag too long")
+
 // Import calls the AOCR ImportAPI once. Idempotent on (upstream_digest,
 // cluster_id, target_tag): re-posting an already-imported sandbox returns
 // AlreadyPresent=true without an error. Network/HTTP failures return a
@@ -196,6 +213,9 @@ func (a *AutoImporter) Import(ctx context.Context, req AutoImportRequest) (AutoI
 		UpstreamDigest:  strings.TrimSpace(req.UpstreamDigest),
 		ClusterID:       strings.TrimSpace(a.cfg.ClusterID),
 		TargetTagSuffix: strings.TrimSpace(a.cfg.RetentionSuffix),
+	}
+	if tag := body.targetTag(); len(tag) > config.ImageTagMaxLen {
+		return AutoImportResult{}, fmt.Errorf("%w: %q is %d characters, the limit is %d", errAutoImportTagTooLong, tag, len(tag), config.ImageTagMaxLen)
 	}
 	encoded, err := json.Marshal(body)
 	if err != nil {
@@ -257,12 +277,8 @@ func (a *AutoImporter) Import(ctx context.Context, req AutoImportRequest) (AutoI
 // empty, "." or "..", even one the request carried: a proxy that cleans the
 // path could otherwise walk out of the imported space.
 func (a *AutoImporter) importedRegistryRef(sent importBody, got importResponse) (string, error) {
-	suffix := sent.TargetTagSuffix
-	if suffix == "" {
-		suffix = aocrDefaultTargetTagSuffix
-	}
 	want := "cluster/" + sent.ClusterID + "/_imported/" + strings.ToLower(sent.UpstreamHost) +
-		"/" + sent.UpstreamRepo + ":" + sent.UpstreamTag + suffix
+		"/" + sent.UpstreamRepo + ":" + sent.targetTag()
 	targetRef := strings.TrimSpace(got.TargetRef)
 	if targetRef != want || slices.ContainsFunc(strings.Split(targetRef, "/"), func(seg string) bool {
 		return seg == "" || seg == "." || seg == ".."

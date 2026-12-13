@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -46,6 +47,9 @@ func TestAutoImportConfig_ValidateRequiresFields(t *testing.T) {
 		"registry host with space": {Enabled: true, HooksBaseURL: "https://x", ClusterID: "x", RegistryHost: "aocr aerol", ClusterPAT: "y"},
 		"no pat":                   {Enabled: true, HooksBaseURL: "https://x", ClusterID: "y", RegistryHost: "r"},
 		"bad suffix":               {Enabled: true, HooksBaseURL: "https://x", ClusterID: "y", RegistryHost: "r", ClusterPAT: "z", RetentionSuffix: "idle-90d"},
+		"suffix with a capital":    {Enabled: true, HooksBaseURL: "https://x", ClusterID: "y", RegistryHost: "r", ClusterPAT: "z", RetentionSuffix: "--Idle-90d"},
+		"suffix with underscore":   {Enabled: true, HooksBaseURL: "https://x", ClusterID: "y", RegistryHost: "r", ClusterPAT: "z", RetentionSuffix: "--idle_90d"},
+		"suffix only dashes":       {Enabled: true, HooksBaseURL: "https://x", ClusterID: "y", RegistryHost: "r", ClusterPAT: "z", RetentionSuffix: "--"},
 	}
 	for name, cfg := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -260,5 +264,58 @@ func TestAutoImporter_NilImporterReturnsError(t *testing.T) {
 		UpstreamHost: "ghcr.io", UpstreamRepo: "foo/bar", UpstreamDigest: "sha256:x",
 	}); err == nil {
 		t.Fatalf("expected error from nil importer")
+	}
+}
+
+// AOCR does not check the length of the copy's tag (upstream tag plus
+// suffix); the registry would refuse one over 128 characters, every sweep.
+// The importer refuses it first and never calls AOCR.
+func TestAutoImporter_RefusesTooLongTargetTag(t *testing.T) {
+	const dgst = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body importBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(importResponse{Imported: true, Digest: dgst,
+			TargetRef: "cluster/" + body.ClusterID + "/_imported/" + body.UpstreamHost + "/" + body.UpstreamRepo + ":" + body.targetTag()})
+	}))
+	defer srv.Close()
+	for _, tc := range []struct {
+		name    string
+		tagLen  int
+		suffix  string // "" keeps validImportCfg's --idle-90d; "none" sends none
+		refused bool
+	}{
+		{name: "128 with the suffix", tagLen: 128 - len("--idle-90d")},
+		{name: "129 with the suffix", tagLen: 129 - len("--idle-90d"), refused: true},
+		{name: "129 with AOCR's default suffix", tagLen: 129 - len(aocrDefaultTargetTagSuffix), suffix: "none", refused: true},
+		{name: "128 with a longer suffix", tagLen: 128 - len("--keep-for-a-year"), suffix: "--keep-for-a-year"},
+		{name: "129 with a longer suffix", tagLen: 129 - len("--keep-for-a-year"), suffix: "--keep-for-a-year", refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validImportCfg(srv.URL)
+			switch tc.suffix {
+			case "":
+			case "none":
+				cfg.RetentionSuffix = ""
+			default:
+				cfg.RetentionSuffix = tc.suffix
+			}
+			imp, err := NewAutoImporter(cfg)
+			if err != nil {
+				t.Fatalf("NewAutoImporter: %v", err)
+			}
+			before := calls.Load()
+			_, err = imp.Import(context.Background(), AutoImportRequest{UpstreamHost: "ghcr.io", UpstreamRepo: "org/app",
+				UpstreamTag: strings.Repeat("t", tc.tagLen), UpstreamDigest: dgst})
+			if refused := errors.Is(err, errAutoImportTagTooLong); refused != tc.refused || (!tc.refused && err != nil) {
+				t.Fatalf("err = %v, want refused %v", err, tc.refused)
+			}
+			if called := calls.Load() != before; called == tc.refused {
+				t.Fatalf("AOCR called %v, want %v", called, !tc.refused)
+			}
+		})
 	}
 }

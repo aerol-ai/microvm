@@ -329,6 +329,39 @@ func TestReconciler_WriteBackReadFailureKeepsRowPending(t *testing.T) {
 	}
 }
 
+// An imported tag over the registry limit can never be imported: the row is
+// dropped with one warning, AOCR is never called, and the spec is untouched.
+func TestReconciler_TooLongTagDropsRowOnce(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("import endpoint hit for a tag past the limit")
+	}))
+	defer srv.Close()
+	imp, err := NewAutoImporter(validImportCfg(srv.URL))
+	if err != nil {
+		t.Fatalf("importer: %v", err)
+	}
+	spec := eligibleSpec()
+	spec.Image = "ghcr.io/aerol-ai/sandbox:" + strings.Repeat("t", 120) // 120 + "--idle-90d" = 130
+	spec.ImageRegistryRef = spec.Image
+	store := newFakeStore()
+	store.seed("sb-1", true)
+	var logs bytes.Buffer
+	r := NewAutoImportReconciler(imp, store, &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": spec}}, slog.New(slog.NewTextHandler(&logs, nil)), 1)
+	mut := &markImportedSpy{}
+	r.SetSpecMutator(mut)
+	for sweep := 1; sweep <= 2; sweep++ {
+		if _, err := r.RunOnce(context.Background()); err != nil {
+			t.Fatalf("sweep %d: %v", sweep, err)
+		}
+	}
+	if store.pending["sb-1"] || mut.calls != 0 {
+		t.Fatalf("pending=%v writes=%d, want the row dropped and no spec write", store.pending["sb-1"], mut.calls)
+	}
+	if n := strings.Count(logs.String(), "imported tag would be too long"); n != 1 {
+		t.Fatalf("%d warnings over two sweeps, want 1:\n%s", n, logs.String())
+	}
+}
+
 func TestReconciler_NoSpecSkipsAndClears(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatalf("import endpoint hit despite missing spec")

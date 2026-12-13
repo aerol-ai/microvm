@@ -224,6 +224,19 @@ func (r *AutoImportReconciler) retryOne(ctx context.Context, sandboxID string) r
 	}
 
 	result, err := r.importer.Import(ctx, req)
+	if errors.Is(err, errAutoImportTagTooLong) {
+		// No sweep can import this one (see errAutoImportTagTooLong), so
+		// drop the row and say so once, not every sweep. The spec is left
+		// as it is: a recreate pulls the upstream image, as with auto-import
+		// off.
+		r.logger.Warn("auto-import retry: imported tag would be too long; not importing this sandbox",
+			"sandbox_id", sandboxID, "upstream", req.UpstreamHost+"/"+req.UpstreamRepo, "error", err)
+		if err := r.store.SetAutoImportPending(ctx, sandboxID, false); err != nil {
+			r.logger.Warn("auto-import retry: drop pending flag failed",
+				"sandbox_id", sandboxID, "error", err)
+		}
+		return retrySkipped
+	}
 	if err != nil {
 		r.logger.Warn("auto-import retry: import call failed",
 			"sandbox_id", sandboxID, "upstream", req.UpstreamHost+"/"+req.UpstreamRepo, "error", err)
