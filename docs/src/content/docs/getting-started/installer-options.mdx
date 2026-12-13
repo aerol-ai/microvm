@@ -97,7 +97,7 @@ sudo systemctl restart sandboxd
 
 When a setting is in both files, the one in `local.env` wins. Do this before you run the installer again, so the restart it does already has your settings.
 
-Keep the drop-in's name, `local.conf`. systemd loads drop-ins in name order, and the server's own upgrade reads `local.env` last, as systemd does with that name. On a server in [privilege mode split](/enterprise/privilege-mode/), `local.env` reaches `sandboxd` only. The root helper, which starts Firecracker VMs there, does not load it.
+Keep the drop-in's name, `local.conf`. systemd loads drop-ins in name order, and the server's own upgrade reads `local.env` last, as systemd does with that name. On a server in [privilege mode split](/enterprise/privilege-mode/), `local.env` reaches `sandboxd` only. The root helper, which starts Firecracker VMs there, does not load it. A setting that `sandboxd` uses itself still works from `local.env` in that mode, such as `SB_FIRECRACKER_HANDSHAKE_TIMEOUT`: `sandboxd`, not the root helper, waits for each new VM to answer.
 
 ## Add more kinds of sandbox
 

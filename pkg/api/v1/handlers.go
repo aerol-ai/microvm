@@ -151,7 +151,10 @@ func (h *handlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	setCreateServerTiming(w, createStart, createTiming, h.deps.ContainerEngine)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+		// A guest agent that did not answer in its node's handshake time is
+		// a deadline too, but its 504 names the setting to raise
+		// (apihttp.Classify), so it does not get these fixed words.
+		if errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, models.ErrGuestAgentTimeout) {
 			apihttp.WriteError(w, http.StatusGatewayTimeout, "sandbox create exceeded timeout")
 			return
 		}

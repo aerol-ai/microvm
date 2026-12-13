@@ -1974,14 +1974,15 @@ func (d *Driver) handshakeTimeout() time.Duration {
 // that ran out of its own time while its caller still waited, so an
 // operator on a slow host knows what to raise. When the caller's own
 // deadline came first, or the caller gave up, raising the setting would
-// not help, and the error is left as it was. %w keeps the wrapped error,
-// such as the context.DeadlineExceeded the create metrics count as a
-// timeout.
+// not help, and the error is left as it was. The result is a
+// models.GuestAgentTimeoutError: the API answers it with a 504 whose
+// message is the hint, and it still wraps err, such as the
+// context.DeadlineExceeded the create metrics count as a timeout.
 func handshakeTimedOut(ctx context.Context, ownLimit bool, limit time.Duration, err error) error {
 	if !ownLimit || ctx.Err() != nil {
 		return err
 	}
-	return fmt.Errorf("%w; the guest agent did not answer within %s: raise SB_FIRECRACKER_HANDSHAKE_TIMEOUT for slow hosts, such as a server that runs inside another VM (nested KVM)", err, limit)
+	return &models.GuestAgentTimeoutError{Limit: limit, Err: err}
 }
 
 // isTornVsockConn reports a connection the guest closed under us: the end

@@ -181,7 +181,7 @@ Firecracker runs each sandbox in a **microVM**: a small, fast virtual machine. T
 | `SB_FIRECRACKER_TAP_BASE_CIDR` | The IP address range for the virtual network cards that link microVMs to the machine. | `172.16.0.0/20` |
 | `SB_FIRECRACKER_TAP_POOL_SIZE` | How many of those virtual network cards to set aside. This is the most Firecracker sandboxes the node runs at once. | `256` |
 | `SB_FIRECRACKER_NESTED_VIRT` | `true` lets code in a microVM start a VM of its own. Off, every microVM the node starts has the CPU's virtualization features hidden. See [Firecracker sandboxes](/firecracker-sandbox/#good-to-know). | `false` |
-| `SB_FIRECRACKER_HANDSHAKE_TIMEOUT` | How long sandboxd waits for the agent inside a microVM to answer after the microVM starts. Raise it on a slow server, such as one that is itself a VM (nested KVM). Any time above `0` and up to `2m`, such as `30s`. Terraform does not write it; set it in `extra_sandboxd_env` if you need it. See [Firecracker sandboxes](/firecracker-sandbox/#a-create-fails-with-vsock-handshake-on-a-slow-server). | `5s` |
+| `SB_FIRECRACKER_HANDSHAKE_TIMEOUT` | How long sandboxd waits for the agent inside a microVM to answer after the microVM starts. Raise it on a slow server, such as one that is itself a VM (nested KVM). Any time from `1s` to `2m`, such as `30s`; on a cluster, stay well below `2m`. Terraform does not write it; set it in `extra_sandboxd_env` if you need it. See [Firecracker sandboxes](/firecracker-sandbox/#a-create-fails-with-vsock-handshake-on-a-slow-server). | `5s` |
 
 ### A microVM that will not stop
 

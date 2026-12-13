@@ -254,11 +254,15 @@ For how the VMs, snapshots and networking work inside, see [Firecracker architec
 
 ### A create fails with `vsock handshake` on a slow server
 
-Every create, or every template build, fails with an error like this one (the numbers can differ):
+Every create fails with an error like this one (the time can differ):
 
 ```text
-firecracker runtime: vsock handshake: vsock dial cid=3 port=1024: context deadline exceeded (last error: …); the guest agent did not answer within 5s: raise SB_FIRECRACKER_HANDSHAKE_TIMEOUT for slow hosts, such as a server that runs inside another VM (nested KVM)
+firecracker runtime: vsock handshake: the guest agent did not answer within 5s: raise SB_FIRECRACKER_HANDSHAKE_TIMEOUT for slow hosts, such as a server that runs inside another VM (nested KVM)
 ```
+
+The server answers with HTTP status 504, so each SDK raises its timeout error. As for any 504, the SDK first sends the create again, up to 3 more times, so the error can take a few times the wait to reach you. The server's log has the same words, with the low-level error in front of them, such as `vsock dial cid=3 port=1024: context deadline exceeded`.
+
+A template build does not fail on it. The template becomes `ready_no_snapshot`, its `snapshotError` holds the error, and sandboxes made from it boot the slow way, so they meet the same wait.
 
 Releases before this setting do not name it in the error, and have no setting to raise. Upgrade first.
 
@@ -271,9 +275,11 @@ echo 'SB_FIRECRACKER_HANDSHAKE_TIMEOUT=30s' | sudo tee -a /etc/sandboxd/local.en
 sudo systemctl restart sandboxd
 ```
 
-- Use a time above `0` and up to `2m`, such as `15s` or `30s`. With any other value, `sandboxd` does not start, and its log says why.
+- Use a time from `1s` to `2m`, such as `15s` or `30s`. With any other value, `sandboxd` does not start, and its log says why.
+- On a cluster, stay well below `2m`, such as `30s`. A cluster holds each create's place for 2 minutes, and that time also covers the image download and the disk build before the VM starts.
 - A VM that answers in time starts just as fast as before. The server only waits longer for a VM that has not answered yet.
-- The same wait covers every VM start: a create, a template build, a start after a stop, and a warm VM handed to a create.
+- The same wait covers a create, a template build, a start after a stop, and a warm VM handed to a create. Two cases keep a shorter wait of their own. A stopped sandbox that wakes up because traffic reached it has 15 seconds in all. On a Nitro node, a create that takes a VM the node started ahead of time gives it 1 second to answer.
+- In privilege mode `split`, this setting works from `local.env` too. The root helper does not read that file, but the wait runs in `sandboxd`, which does.
 - On Kubernetes, set `worker.extraEnv.SB_FIRECRACKER_HANDSHAKE_TIMEOUT: "30s"` in the Helm chart and replace the worker pods.
 
 If creates still fail after you raise it, the VM may not boot at all. Read the server's log with `sudo journalctl -u sandboxd -n 100`.

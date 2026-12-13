@@ -247,6 +247,60 @@ func TestClassifyImagePullUnavailableIsLogged(t *testing.T) {
 	}
 }
 
+// A VM whose guest agent did not answer within the node's handshake timeout
+// is a 504 whose message is the whole hint, not the 400 catch-all cut at
+// 200 bytes before it (issue #1499). The dial's error, which names the
+// VM's jail path, stays in the log; no Retry-After (the SDKs back off on
+// their own), and the class holds however the driver's callers wrap it.
+func TestClassifyGuestAgentTimeout(t *testing.T) {
+	dial := fmt.Errorf("vsock dial cid=3 port=1024: %w (last error: vsock dial socket=/srv/jailer/firecracker/sb-5f0de909afe73a29/root/vsock.sock cid=3 port=1024: read connect ack: EOF)", context.DeadlineExceeded)
+	read := fmt.Errorf("vsock read: %w", os.ErrDeadlineExceeded)
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantMsg string
+	}{
+		{
+			name:    "a create, the dial loop ran out",
+			err:     fmt.Errorf("firecracker runtime: vsock handshake: %w", &models.GuestAgentTimeoutError{Limit: 300 * time.Millisecond, Err: dial}),
+			wantMsg: "firecracker runtime: vsock handshake: the guest agent did not answer within 300ms: raise SB_FIRECRACKER_HANDSHAKE_TIMEOUT for slow hosts, such as a server that runs inside another VM (nested KVM)",
+		},
+		{
+			name:    "a start, the ping read ran out",
+			err:     fmt.Errorf("firecracker runtime: start sb-1: vsock handshake: %w", &models.GuestAgentTimeoutError{Limit: 90 * time.Second, Err: read}),
+			wantMsg: "firecracker runtime: vsock handshake: the guest agent did not answer within 1m30s: raise SB_FIRECRACKER_HANDSHAKE_TIMEOUT for slow hosts, such as a server that runs inside another VM (nested KVM)",
+		},
+		{
+			// A runtime the deployment does not list on offer wraps the
+			// refusal; the class still holds.
+			name: "wrapped in a runtime-not-offered refusal",
+			err: &models.RuntimeNotOfferedError{Runtime: models.RuntimeFirecracker,
+				Err: fmt.Errorf("firecracker runtime: vsock handshake: %w", &models.GuestAgentTimeoutError{Limit: 5 * time.Second, Err: dial})},
+			wantMsg: "firecracker runtime: vsock handshake: the guest agent did not answer within 5s: raise SB_FIRECRACKER_HANDSHAKE_TIMEOUT for slow hosts, such as a server that runs inside another VM (nested KVM)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Classify(tc.err)
+			if c.Status != http.StatusGatewayTimeout || c.Message != tc.wantMsg || c.RetryAfter != 0 || c.Code != "" {
+				t.Fatalf("Classify = %d %q (Retry-After %d, code %q), want 504 %q", c.Status, c.Message, c.RetryAfter, c.Code, tc.wantMsg)
+			}
+			if !c.Log || c.LogLevel != slog.LevelWarn {
+				t.Fatalf("logs=%v at %v, want a warning with the whole error", c.Log, c.LogLevel)
+			}
+			rec := httptest.NewRecorder()
+			WriteStoreAwareError(nil, rec, tc.err)
+			if rec.Code != http.StatusGatewayTimeout || strings.Contains(rec.Body.String(), "/srv/jailer") {
+				t.Fatalf("answer %d %s, want 504 without the host path", rec.Code, rec.Body.String())
+			}
+		})
+	}
+	// A deadline with no hint (the caller's own deadline came first) is not
+	// this class: it keeps the answer it had.
+	if c := Classify(fmt.Errorf("firecracker runtime: vsock handshake: %w", dial)); c.Status == http.StatusGatewayTimeout {
+		t.Fatalf("a bare handshake deadline is %d, want the answer it had", c.Status)
+	}
+}
+
 // A root helper refusal is a 500 with fixed text and no Retry-After: the
 // call, the reason and the gate's detail (which can name a path from the
 // spec) stay in the node's log, the audit record and the metric, logged as

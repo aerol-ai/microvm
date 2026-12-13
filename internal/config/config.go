@@ -4717,14 +4717,20 @@ func (c *Config) loadReadyLeaderGrace() error {
 // that does not set it waits exactly as long as before.
 const DefaultFirecrackerHandshakeTimeout = 5 * time.Second
 
+// MinFirecrackerHandshakeTimeout is the least SB_FIRECRACKER_HANDSHAKE_TIMEOUT
+// takes. A healthy KVM guest answers in under half a second, so a shorter
+// wait leaves no room for a busy host and fails sound boots. The setting is
+// there to give a slow host more time, not to fail sooner, so a value under
+// a second is almost always a unit slip, such as 5ms for 5s.
+const MinFirecrackerHandshakeTimeout = time.Second
+
 // MaxFirecrackerHandshakeTimeout caps SB_FIRECRACKER_HANDSHAKE_TIMEOUT. Why
 // two minutes: the daemon gives a whole restart of a failed sandbox two
-// minutes, and a cluster holds a create's placement for 120 s
-// (clustercreate.ReservationTTL), so a longer wait could not finish inside
-// them anyway. A guest that has not answered in two minutes is stuck, not
-// slow, and each second it waits holds the VM's memory and network slot
-// while its caller waits too. The cap also catches a unit slip, such as
-// 30m for 30s.
+// minutes (restartStartTimeout in internal/service), and that start runs
+// the same handshake, so a longer wait could never finish there. A guest
+// that has not answered in two minutes is stuck, not slow, and each second
+// it waits holds the VM's memory and network slot while its caller waits
+// too. The cap also catches a unit slip, such as 30m for 30s.
 const MaxFirecrackerHandshakeTimeout = 2 * time.Minute
 
 // loadFirecrackerHandshakeTimeout reads SB_FIRECRACKER_HANDSHAKE_TIMEOUT
@@ -4738,8 +4744,8 @@ func (c *Config) loadFirecrackerHandshakeTimeout() error {
 		return nil
 	}
 	d, err := time.ParseDuration(v)
-	if err != nil || d <= 0 || d > MaxFirecrackerHandshakeTimeout {
-		return fmt.Errorf("SB_FIRECRACKER_HANDSHAKE_TIMEOUT must be a duration above 0 and at most %s, such as 30s, got %q", MaxFirecrackerHandshakeTimeout, v)
+	if err != nil || d < MinFirecrackerHandshakeTimeout || d > MaxFirecrackerHandshakeTimeout {
+		return fmt.Errorf("SB_FIRECRACKER_HANDSHAKE_TIMEOUT must be a duration from %s to %s, such as 30s, got %q", MinFirecrackerHandshakeTimeout, MaxFirecrackerHandshakeTimeout, v)
 	}
 	c.FirecrackerHandshakeTimeout = d
 	return nil
