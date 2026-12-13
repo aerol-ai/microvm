@@ -334,13 +334,31 @@ func TestLookupSpecTellsAFailedReadFromNoSpec(t *testing.T) {
 		t.Fatalf("SpecAndVersionOf on a failed read = %+v %d, want nil 0 as before", s, v)
 	}
 
-	f := newPlacementFSM()
-	placeForSpecFence(t, f)
-	c := &Cluster{fsm: f}
-	if got, version, err := c.LookupSpec(context.Background(), "sb-x"); err != nil || got == nil || got.CPU != 1 || version != 1 {
-		t.Fatalf("server LookupSpec = (%+v, %d, %v), want CPU 1 at 1", got, version, err)
-	}
-	if got, version, err := c.LookupSpec(context.Background(), "sb-missing"); err != nil || got != nil || version != 0 {
-		t.Fatalf("server LookupSpec of a missing sandbox = (%+v, %d, %v), want none", got, version, err)
+	// A server reads its own replica. Restarted, that replica lacks every
+	// sandbox placed since its last snapshot until it catches up, so no
+	// answer from it counts until then: a mixed node's auto-import would
+	// otherwise drop a row for good on a spec that still exists.
+	for _, tc := range []struct {
+		name        string
+		catchingUp  bool
+		id          string
+		wantCPU     float64
+		wantVersion uint64
+		wantErr     error
+	}{
+		{name: "caught up, spec", id: "sb-x", wantCPU: 1, wantVersion: 1},
+		{name: "caught up, no spec", id: "sb-missing"},
+		{name: "catching up, spec missing from the replica", catchingUp: true, id: "sb-missing", wantErr: ErrNotCaughtUp},
+		{name: "catching up, spec maybe stale", catchingUp: true, id: "sb-x", wantErr: ErrNotCaughtUp},
+	} {
+		t.Run("server "+tc.name, func(t *testing.T) {
+			c := catchUpTestCluster(t)
+			c.catchingUp.Store(tc.catchingUp)
+			placeForSpecFence(t, c.fsm)
+			got, version, err := c.LookupSpec(context.Background(), tc.id)
+			if !errors.Is(err, tc.wantErr) || version != tc.wantVersion || (got == nil) != (tc.wantCPU == 0) || (got != nil && got.CPU != tc.wantCPU) {
+				t.Fatalf("server LookupSpec = (%+v, %d, %v), want CPU %v at %d, error %v", got, version, err, tc.wantCPU, tc.wantVersion, tc.wantErr)
+			}
+		})
 	}
 }

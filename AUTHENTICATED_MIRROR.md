@@ -112,8 +112,11 @@ names; otherwise the error names `SB_IMAGE_DISTRIBUTION_AOCR_HOST`.
   pending: the next sweep gets AOCR's "already present" answer and writes
   again. A write that changes nothing is skipped. A worker that cannot
   read the spec (no server answers for a while) also keeps the row
-  pending; only a spec that is really gone drops it. Either way,
-  recreates keep pulling the original image through the mirror.
+  pending, and so does a server or mixed node that restarted and has not
+  caught up with the cluster yet (its own copy of the specs is behind
+  until then). A row is dropped for a missing spec only when a caught-up
+  read finds none. Either way, recreates keep pulling the original image
+  through the mirror.
 - **After an upgrade, the backlog drains in one sweep.** Rows flagged
   before an upgrade that reads AOCR's reply correctly are all retried on
   the first sweep: one AOCR call and one Raft spec write per sandbox, at

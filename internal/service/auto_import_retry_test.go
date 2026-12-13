@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -326,6 +327,59 @@ func TestReconciler_WriteBackReadFailureKeepsRowPending(t *testing.T) {
 				t.Fatalf("%d warnings, want 1 saying it retries:\n%s", n, logs.String())
 			}
 		})
+	}
+}
+
+// serviceSpecResolver is the daemon's resolver: it reads through
+// Service.LookupReplicatedSpec.
+type serviceSpecResolver struct{ svc *Service }
+
+func (r serviceSpecResolver) GetSandboxSpec(ctx context.Context, id string) (*models.CreateSandboxRequest, bool, error) {
+	spec, err := r.svc.LookupReplicatedSpec(ctx, id)
+	return spec, spec != nil, err
+}
+
+// A restarted server (a mixed node) reads its own replica, which lacks every
+// sandbox placed since its last snapshot until it catches up; its LookupSpec
+// answers ErrNotCaughtUp then. The row stays pending with no AOCR call and
+// no write, and the read is not a warning per row: a fleet restart would
+// otherwise log one for every pending row on every node. Once caught up, the
+// next sweep imports it.
+func TestReconciler_CatchingUpServerKeepsRowPending(t *testing.T) {
+	var aocrCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aocrCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(importResponse{AlreadyPresent: true, TargetRef: "cluster/cl-prod-us-east/_imported/ghcr.io/aerol-ai/sandbox:v1--idle-90d"})
+	}))
+	defer srv.Close()
+	imp, err := NewAutoImporter(validImportCfg(srv.URL))
+	if err != nil {
+		t.Fatalf("importer: %v", err)
+	}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	c := &lookupSpecCluster{laggingSpecCluster: newLaggingSpecCluster(eligibleSpec(), 0), err: cluster.ErrNotCaughtUp}
+	svc := &Service{logger: logger}
+	svc.AttachCluster(c)
+	store := newFakeStore()
+	store.seed("sb-1", true)
+	r := NewAutoImportReconciler(imp, store, serviceSpecResolver{svc: svc}, logger, 1)
+	r.SetSpecMutator(svc)
+
+	stats, err := r.RunOnce(context.Background())
+	if err != nil || stats.Failed != 1 || stats.Skipped != 0 || !store.pending["sb-1"] || aocrCalls.Load() != 0 || c.writes != 0 {
+		t.Fatalf("catching up: err=%v stats=%+v pending=%v AOCR calls=%d writes=%d, want 1 failed, still pending, no AOCR call, no write",
+			err, stats, store.pending["sb-1"], aocrCalls.Load(), c.writes)
+	}
+	if strings.Contains(logs.String(), "level=WARN") || strings.Contains(logs.String(), "succeeded") {
+		t.Fatalf("catching up logged a warning or a success:\n%s", logs.String())
+	}
+
+	c.err = nil // caught up; set between sweeps, when no read runs
+	stats, err = r.RunOnce(context.Background())
+	if err != nil || stats.Succeeded != 1 || store.pending["sb-1"] || c.writes != 1 {
+		t.Fatalf("caught up: err=%v stats=%+v pending=%v writes=%d, want 1 succeeded, cleared, 1 write", err, stats, store.pending["sb-1"], c.writes)
 	}
 }
 

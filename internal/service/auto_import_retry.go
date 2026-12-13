@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -26,14 +27,17 @@ type AutoImportPendingStore interface {
 // CreateSandboxRequest that owns a given sandbox. The reconciler needs
 // this because the spec carries the original upstream ref + the failover
 // policy (the gate for whether import should happen at all), but the
-// sandbox row only carries the runtime view. In standalone mode this is
-// backed by an in-memory map; in cluster mode by the Raft FSM.
+// sandbox row only carries the runtime view. In cluster mode the spec is
+// in the Raft FSM: a server node reads its own replica, a worker asks a
+// server. Standalone mode (cluster.Noop) keeps no replicated spec, so every
+// lookup finds none and the flag is dropped.
 //
 // Returns nil, false, nil when no replicated spec exists — the reconciler
 // treats that as "drop the flag, nothing to retry", since a sandbox
 // without a spec cannot meaningfully be recreated elsewhere anyway. A read
-// that failed must return its error instead (Service.LookupReplicatedSpec):
-// the spec may well be there, so the row stays pending for the next sweep.
+// that failed, or one from a restarted server whose replica has not caught
+// up, must return its error instead (Service.LookupReplicatedSpec): the
+// spec may well be there, so the row stays pending for the next sweep.
 type AutoImportSpecResolver interface {
 	GetSandboxSpec(ctx context.Context, sandboxID string) (*models.CreateSandboxRequest, bool, error)
 }
@@ -197,7 +201,14 @@ func (r *AutoImportReconciler) retryOne(ctx context.Context, sandboxID string) r
 
 	spec, ok, err := r.specs.GetSandboxSpec(ctx, sandboxID)
 	if err != nil {
-		r.logger.Warn("auto-import retry: spec read failed; retrying next sweep",
+		// A restarted server answers ErrNotCaughtUp for every row until its
+		// replica catches up, and the first sweep may run then: that is
+		// expected, so it does not warn once per pending row.
+		level := slog.LevelWarn
+		if errors.Is(err, cluster.ErrNotCaughtUp) {
+			level = slog.LevelDebug
+		}
+		r.logger.Log(ctx, level, "auto-import retry: spec read failed; retrying next sweep",
 			"sandbox_id", sandboxID, "error", err)
 		return retryFailed
 	}

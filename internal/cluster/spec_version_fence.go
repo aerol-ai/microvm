@@ -126,16 +126,24 @@ func (a *Agent) SpecAndVersionOf(sandboxID string) (*models.CreateSandboxRequest
 // SpecOf and SpecAndVersionOf answer nil for both. That suits a caller that
 // only skips work when there is no spec, not one that would record its work
 // as done: a worker's read fails while no server can answer (no leader for
-// a while, a timeout), and the spec is still there.
+// a while, a timeout), and a restarted server's own replica lacks every
+// sandbox placed since its last snapshot until it catches up. In both cases
+// the spec is still there.
 type SpecLookupClient interface {
 	// LookupSpec is SpecAndVersionOf with the read's error. (nil, 0, nil)
 	// means the cluster holds no spec for sandboxID.
 	LookupSpec(ctx context.Context, sandboxID string) (*models.CreateSandboxRequest, uint64, error)
 }
 
-// LookupSpec implements SpecLookupClient from this server's FSM, which a
-// read cannot fail on.
+// LookupSpec implements SpecLookupClient from this server's FSM. Until a
+// restarted node's view has caught up (catch_up.go) the FSM is a past state
+// of the cluster, where a missing spec is no evidence of absence and a
+// present one may be stale, so it answers ErrNotCaughtUp; the caller tries
+// again later. After that a read cannot fail.
 func (c *Cluster) LookupSpec(_ context.Context, sandboxID string) (*models.CreateSandboxRequest, uint64, error) {
+	if !c.PlacementViewCaughtUp() {
+		return nil, 0, ErrNotCaughtUp
+	}
 	spec, version := c.SpecAndVersionOf(sandboxID)
 	return spec, version, nil
 }
