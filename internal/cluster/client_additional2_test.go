@@ -111,9 +111,10 @@ func TestDoLeaderApply(t *testing.T) {
 // 400 an unclassified error became. Found live: UC-160 stopped the node that
 // was the leader, and the next forward reported "connection refused" as 400.
 func TestDoLeaderApplyUnreachableLeaderIsALeaderChange(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	endpoint, client := ts.URL, ts.Client()
-	ts.Close() // the old leader's listener is gone
+	// The old leader's listener is gone. downAddr, not a closed server's
+	// port: a server that took the port would answer, and its status is no
+	// leader change.
+	endpoint, client := "http://"+downAddr, &http.Client{}
 
 	c := &Cluster{}
 	tests := []struct {
@@ -133,7 +134,7 @@ func TestDoLeaderApplyUnreachableLeaderIsALeaderChange(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := c.doLeaderApply(tc.ctx(), client, endpoint, []byte("payload"))
 			if err == nil {
-				t.Fatal("expected an error from a closed listener")
+				t.Fatal("expected an error from a leader that is down")
 			}
 			if got := errors.Is(err, ErrNotLeader); got != tc.wantLeader {
 				t.Fatalf("errors.Is(ErrNotLeader) = %v, want %v: %v", got, tc.wantLeader, err)

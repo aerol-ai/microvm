@@ -182,10 +182,21 @@ func (c *Cluster) reconcileActiveVersion(ctx context.Context) {
 			target, release = live, liveRelease
 		}
 	}
-	if len(floor.unknown) > 0 {
-		c.activeHold.hold(c.logger, fmt.Sprintf("unknown %v at %d", floor.unknown, cur),
-			"cluster: "+activeVersionWaitsLog+": gossip has no version for these Raft servers, and each may replay the log on an older build",
-			"servers", floor.unknown, "active_fv", cur, "way_out", activeVersionWayOut)
+	if len(floor.unseen) > 0 || len(floor.noVersion) > 0 {
+		// One line per kind, as each has its own way out. Past the first
+		// write a live server that sends no version never gets here: it
+		// holds the live floor at 0 (lowestLiveMemberFV), and the alert on
+		// members below the active version counts it.
+		if c.activeHold.changed(fmt.Sprintf("unseen %v, no version %v at %d", floor.unseen, floor.noVersion, cur)) {
+			if len(floor.unseen) > 0 {
+				c.logger.Warn("cluster: "+activeVersionWaitsLog+": gossip has not seen these Raft servers alive with a version, and each may replay the log on an older build",
+					"servers", floor.unseen, "active_fv", cur, "way_out", activeVersionWayOut)
+			}
+			if len(floor.noVersion) > 0 {
+				c.logger.Warn("cluster: "+activeVersionWaitsLog+": these Raft servers are up but send no version, so each may run an older build",
+					"servers", floor.noVersion, "active_fv", cur, "way_out", activeVersionNoVersionWayOut)
+			}
+		}
 		return
 	}
 	if target <= cur {
@@ -210,12 +221,16 @@ func (c *Cluster) reconcileActiveVersion(ctx context.Context) {
 	}
 }
 
-// activeVersionWaitsLog starts both lines reconcileActiveVersion logs when
-// a server holds the version back; activeVersionWayOut is what they tell
-// the operator.
+// activeVersionWaitsLog starts every line reconcileActiveVersion logs when
+// a server holds the version back. activeVersionWayOut is what the lines
+// for a server that is down tell the operator. A server that is up but
+// sends no version needs its own (activeVersionNoVersionWayOut): the
+// leader never takes it out of Raft for that. The dead-owner loop skips a
+// live node, and removeObsoleteServers skips one that sends no version.
 const (
-	activeVersionWaitsLog = "the active cluster version waits"
-	activeVersionWayOut   = "the leader takes a server out of Raft once it has been down for SB_DEAD_OWNER_GRACE (or its restart window); `aerolvm delete node` removes one that is gone for good"
+	activeVersionWaitsLog        = "the active cluster version waits"
+	activeVersionWayOut          = "the leader takes a server out of Raft once it has been down for SB_DEAD_OWNER_GRACE (or its restart window); `aerolvm delete node` removes one that is gone for good"
+	activeVersionNoVersionWayOut = "the leader does not take it out of Raft for this: upgrade it if it runs an old build; if it runs a new one, its own log says its gossip record is over the size limit, so shorten its node ID and addresses until the record fits"
 )
 
 // activeVersionHold is the hold reconcileActiveVersion last logged. The
@@ -229,15 +244,21 @@ type activeVersionHold struct {
 
 // hold logs msg with args when state differs from the last hold.
 func (h *activeVersionHold) hold(logger *slog.Logger, state, msg string, args ...any) {
+	if h.changed(state) && logger != nil {
+		logger.Warn(msg, args...)
+	}
+}
+
+// changed makes state the last hold and reports whether it differs from
+// the one before: the caller logs only then.
+func (h *activeVersionHold) changed(state string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if state == h.state {
-		return
+		return false
 	}
 	h.state = state
-	if logger != nil {
-		logger.Warn(msg, args...)
-	}
+	return true
 }
 
 // clear forgets the last hold, so the next one logs again.
@@ -268,8 +289,12 @@ type serverFloor struct {
 	fv      int
 	release string
 	nodeID  string
-	// unknown lists, sorted, the servers gossip has no fv for.
-	unknown []string
+	// unseen and noVersion list, sorted, the servers gossip has no fv
+	// for. unseen are not alive in gossip: down, or never heard of.
+	// noVersion are alive but send none: an old build, or a record cut
+	// down below its fv to fit the size limit.
+	unseen    []string
+	noVersion []string
 }
 
 // raftServerFloor reads the lowest fv among the servers in the Raft
@@ -281,9 +306,11 @@ type serverFloor struct {
 // had moved past it. Gossip keeps a dead member's meta only until its next
 // refresh (a few seconds); after that the server is unknown, as is one
 // whose meta carries no fv. An unknown server may run any build, so the
-// caller must not move the version while there is one. A server leaves
-// this count only when it leaves the configuration: the dead-owner loop
-// removes it after its grace, or an operator deletes the node.
+// caller must not move the version while there is one. A server that is
+// down leaves this count only when it leaves the configuration: the
+// dead-owner loop removes it after its grace, or an operator deletes the
+// node. A live server that sends no fv stays until it sends one, so it is
+// listed apart (noVersion).
 //
 // Every server in the configuration counts, voter or not: a non-voter
 // replays the log too. Workers and ingress nodes outside Raft replay
@@ -300,15 +327,20 @@ func (c *Cluster) raftServerFloor() (serverFloor, error) {
 			continue
 		}
 		m, ok := c.gossip.lookupMember(id)
-		if !ok || m.FSMOpsVersion == 0 {
-			out.unknown = append(out.unknown, id)
+		switch {
+		case ok && m.Alive && m.FSMOpsVersion == 0:
+			out.noVersion = append(out.noVersion, id)
+			continue
+		case !ok || m.FSMOpsVersion == 0:
+			out.unseen = append(out.unseen, id)
 			continue
 		}
 		if m.FSMOpsVersion < out.fv {
 			out.fv, out.release, out.nodeID = m.FSMOpsVersion, m.Version, id
 		}
 	}
-	sort.Strings(out.unknown)
+	sort.Strings(out.unseen)
+	sort.Strings(out.noVersion)
 	return out, nil
 }
 

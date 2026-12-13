@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,12 +24,7 @@ import (
 // log instead.
 func TestSecretFanoutErrorNamesNoNode(t *testing.T) {
 	const node = "worker-7f3"
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	refused := "http://" + closed.Addr().String()
-	_ = closed.Close()
+	refused := "http://" + downAddr
 	dropped := httptest.NewServer(abortHandler)
 	defer dropped.Close()
 	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -94,7 +88,7 @@ func TestSecretFanoutErrorNamesNoNode(t *testing.T) {
 				}
 			case "refused":
 				// The log keeps the address the error's text leaves out.
-				if !strings.Contains(logs.String(), closed.Addr().String()) {
+				if !strings.Contains(logs.String(), downAddr) {
 					t.Fatalf("log %q lacks the peer's address", logs.String())
 				}
 			case "the peer refused it":

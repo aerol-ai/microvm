@@ -231,22 +231,40 @@ func retryableRead(err error) bool {
 }
 
 func (a *app) listNodes(ctx context.Context, c *commonFlags) ([]nodeRaw, error) {
+	l, err := a.listMembers(ctx, c)
+	return l.nodes, err
+}
+
+// memberList is GET /v1/cluster/members: the members, sorted by ID, and
+// the Raft configuration of the server that answered.
+type memberList struct {
+	nodes []nodeRaw
+	// raftServers is every Raft server, voter or not, and raftVoters the
+	// voters; both list the servers gossip has dropped too. Each is nil
+	// when the answer leaves it out: a worker answered, or a server
+	// whose build is older than the field (raft_servers is the newer).
+	raftServers, raftVoters []string
+}
+
+func (a *app) listMembers(ctx context.Context, c *commonFlags) (memberList, error) {
 	var resp struct {
-		Members []json.RawMessage `json:"members"`
+		Members     []json.RawMessage `json:"members"`
+		RaftServers []string          `json:"raft_servers"`
+		RaftVoters  []string          `json:"raft_voters"`
 	}
 	if err := a.clusterCall(ctx, c, http.MethodGet, "/v1/cluster/members", nil, &resp); err != nil {
-		return nil, err
+		return memberList{}, err
 	}
 	nodes := make([]nodeRaw, 0, len(resp.Members))
 	for _, raw := range resp.Members {
 		var rec nodeRecord
 		if err := json.Unmarshal(raw, &rec); err != nil {
-			return nil, fmt.Errorf("sandboxd sent an unreadable member: %w", err)
+			return memberList{}, fmt.Errorf("sandboxd sent an unreadable member: %w", err)
 		}
 		nodes = append(nodes, nodeRaw{raw: raw, rec: rec})
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].rec.NodeID < nodes[j].rec.NodeID })
-	return nodes, nil
+	return memberList{nodes: nodes, raftServers: resp.RaftServers, raftVoters: resp.RaftVoters}, nil
 }
 
 func (a *app) getNode(ctx context.Context, c *commonFlags, id string, sandboxIDs int) (nodeRaw, error) {

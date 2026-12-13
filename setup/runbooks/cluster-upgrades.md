@@ -76,10 +76,10 @@ version.
   enterprise mode). Run the command `aerolvm upgrade status` prints for it,
   on that node: `sudo sandboxd upgrade node <version> --sha256 ...`. The
   rollout marks it done once it reports the version.
-- `skipped`: the node was down when its turn came. It stays cordoned; when
-  it comes back the leader stages and upgrades it first, then uncordons it
-  (during a rollback, it rolls it back instead). A node that is gone for
-  good: `aerolvm delete node <id>`.
+- `skipped`: the node was down when staging started or when its turn came.
+  It stays cordoned; when it comes back the leader stages and upgrades it
+  first, then uncordons it (during a rollback, it rolls it back instead).
+  A node that is gone for good: `aerolvm delete node <id>`.
 
 Finalize waits for every skipped node to be upgraded or deleted. A
 rollback does not wait, and a node it skipped stays cordoned while it is

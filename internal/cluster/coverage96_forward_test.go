@@ -102,13 +102,12 @@ func TestCov96ForwardArtifactEpochToLeader(t *testing.T) {
 	})
 
 	t.Run("transport error", func(t *testing.T) {
-		dead := httptest.NewServer(http.NotFoundHandler())
-		deadURL := dead.URL
-		dead.Close()
-		cov96FwdSetSelfInternalURL(c, deadURL)
+		// downAddr, not a freed port: a server that took the port would
+		// answer, and this would test a status error.
+		cov96FwdSetSelfInternalURL(c, "http://"+downAddr)
 		defer cov96FwdSetSelfInternalURL(c, srv.URL+"/")
 		_, err := c.forwardArtifactCatalogEpochToLeader(ctx, "templates", c.nodeID, "holder")
-		if err == nil || !strings.Contains(err.Error(), "cluster: artifact catalogue epoch allocation:") {
+		if err == nil || !strings.Contains(err.Error(), "cluster: artifact catalogue epoch allocation:") || strings.Contains(err.Error(), "status") {
 			t.Fatalf("err = %v, want transport error", err)
 		}
 	})

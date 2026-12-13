@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -17,9 +18,10 @@ import (
 
 // `aerolvm upgrade plan` (plans/kubectl-style-cluster-ops.md §6.1): what
 // apply would do, from the members list and the target's release.json. It
-// changes nothing. The order and batches it prints are the rules the leader
-// follows (§6.2); the leader still decides at run time (a node that goes
-// down later is skipped then).
+// changes nothing. The order, batches and pause it prints follow the
+// leader's rules (§6.2, upgrade_order.go, checked against the leader's own
+// cases); the leader still decides at run time (a node that goes down
+// later is skipped then).
 
 // planStepEstimate is the time one node step (or one worker batch) takes:
 // stop, swap, start and the leader's health check. [estimated: the Phase 3a
@@ -173,11 +175,11 @@ func runUpgradePlan(ctx context.Context, a *app, args []string) int {
 	}
 	if t.cluster {
 		p.Mode = "cluster"
-		nodes, err := a.listNodes(ctx, c)
+		members, err := a.listMembers(ctx, c)
 		if err != nil {
 			return a.fail(c, err, exitError)
 		}
-		p.planCluster(nodes, batch, pauseAfter)
+		p.planCluster(members, batch, pauseAfter)
 	} else {
 		p.planSingle(t.version)
 	}
@@ -206,111 +208,145 @@ func (p *upgradePlan) planSingle(running string) {
 	p.Warnings = append(p.Warnings, "a single node's API is down while sandboxd restarts; its sandboxes keep running")
 }
 
-// tierOf maps a role to its tier. A node with no role is an older build,
-// which sandboxd reads as mixed: a Raft server that also runs sandboxes.
-func tierOf(role string) string {
-	switch role {
-	case "ingress":
-		return tierIngress
-	case "worker":
-		return tierWorkers
-	}
-	return tierServers
-}
+// planTierNames are plan's names for the leader's tiers.
+var planTierNames = map[string]string{rolloutTierServer: tierServers, rolloutTierIngress: tierIngress, rolloutTierWorker: tierWorkers}
 
-func (p *upgradePlan) planCluster(nodes []nodeRaw, batch string, pauseAfter int) {
-	byTier := map[string][]planNode{}
-	voters, votersDown := 0, 0
-	var down []string
-	for _, nr := range nodes {
-		r := nr.rec
-		n := planNode{NodeID: r.NodeID, Role: r.role(), Version: r.Version, Alive: r.Alive, Voter: r.Voter, Leader: r.Leader, Tier: tierOf(r.Role)}
-		switch {
-		case !r.Alive:
-			n.Action = actionDown
-			down = append(down, r.NodeID)
-		case r.Version == p.Target:
-			n.Action = actionOnTarget
-		default:
-			n.Action = actionUpgrade
+// planCluster gives each node the order and batch the leader will give it
+// (rolloutOrder), the ones it skips too, so plan's numbers are the ones
+// `aerolvm upgrade status` shows once the rollout runs. The leader puts
+// every Raft server in the server tier, voter or not, and orders the ones
+// gossip has dropped too; l's Raft lists name them. An answer with no
+// raft_servers (a server on an older build, or a worker answered) leaves
+// plan to guess, by its rule from before: a node that can serve the
+// control plane may be a Raft server, so it goes with the servers, and
+// plan says the leader's order may differ.
+func (p *upgradePlan) planCluster(l memberList, batch string, pauseAfter int) {
+	isServer, isVoter := map[string]bool{}, map[string]bool{}
+	for _, id := range l.raftServers {
+		isServer[id] = true
+	}
+	for _, id := range l.raftVoters {
+		isVoter[id] = true
+	}
+	recs := map[string]nodeRecord{}
+	for _, nr := range l.nodes {
+		recs[nr.rec.NodeID] = nr.rec
+		if l.raftVoters == nil && nr.rec.Voter {
+			isVoter[nr.rec.NodeID] = true
 		}
-		if r.Voter {
-			voters++
-			if !r.Alive {
-				votersDown++
+	}
+	// A Raft server gossip has dropped (down a while) is not a member any
+	// more; the leader orders it anyway, as a server it knows no more of.
+	// It skips a deleted node, which raft_servers leaves out but
+	// raft_voters does not (the node's Raft remove can fail and wait for a
+	// retry), so raft_voters names them only when raft_servers is missing.
+	gone := l.raftServers
+	if gone == nil {
+		gone = l.raftVoters
+	}
+	for _, id := range gone {
+		if _, ok := recs[id]; !ok {
+			recs[id] = nodeRecord{NodeID: id, Role: "server"}
+		}
+	}
+	// The leader counts every voter Raft lists, a deleted one too.
+	voters, votersDown := len(isVoter), 0
+	for id := range isVoter {
+		if r, ok := recs[id]; !ok || !r.Alive {
+			votersDown++
+		}
+	}
+	leader := ""
+	var members []rolloutMember
+	var guessed []string
+	for _, id := range slices.Sorted(maps.Keys(recs)) {
+		r := recs[id]
+		server := isServer[id] || isVoter[id]
+		if l.raftServers == nil && !server && roleHas(r.Role, rolloutTierServer) {
+			server = true
+			if rolloutTier(r.Role, true) != rolloutTier(r.Role, false) {
+				guessed = append(guessed, id)
 			}
 		}
-		byTier[n.Tier] = append(byTier[n.Tier], n)
+		members = append(members, rolloutMember{ID: id, Role: r.Role, Version: r.Version, RaftServer: server, Voter: isVoter[id]})
+		if r.Leader {
+			leader = id
+		}
 	}
-	// Servers: the leader goes last, after handing off leadership (§6.2).
-	servers := byTier[tierServers]
-	sort.SliceStable(servers, func(i, j int) bool {
-		if servers[i].Leader != servers[j].Leader {
-			return !servers[i].Leader
-		}
-		return servers[i].NodeID < servers[j].NodeID
-	})
-	ingress := byTier[tierIngress]
-	sort.Slice(ingress, func(i, j int) bool { return ingress[i].NodeID < ingress[j].NodeID })
-	workers := byTier[tierWorkers]
-	sort.Slice(workers, func(i, j int) bool { return workers[i].NodeID < workers[j].NodeID })
-
-	order := 0
-	steps := map[string]int{}
-	for _, list := range [][]planNode{servers, ingress} {
-		for i := range list {
-			if list[i].Action == actionUpgrade {
-				order++
-				list[i].Order = order
-				steps[list[i].Tier]++
-			}
-		}
+	if len(guessed) > 0 {
+		p.Warnings = append(p.Warnings, fmt.Sprintf("this sandboxd does not say which nodes are Raft servers, so plan puts %s with the servers; the leader puts a node there only if it is one, so its order may differ", strings.Join(guessed, ", ")))
 	}
 	p.Batch = batch
 	if p.Batch == "" {
 		p.Batch = "10%"
 	}
-	p.BatchSize = batchSize(p.Batch, len(workers))
-	batchNo, inBatch, size := 0, 0, p.BatchSize
-	if pauseAfter > 0 {
-		size = min(size, pauseAfter)
-	}
-	for i := range workers {
-		if workers[i].Action != actionUpgrade {
-			continue
-		}
-		if batchNo == 0 || inBatch == size {
-			batchNo++
-			inBatch = 0
-			if batchNo > 1 {
-				size = p.BatchSize
+	places := rolloutOrder(members, leader, p.Target, p.Batch, pauseAfter, voters == 1)
+	var down []string
+	isDown := map[string]bool{}
+	workers, workersOnTarget, steps := 0, 0, map[string]int{}
+	workerBatches := map[int]bool{}
+	for _, pl := range places {
+		r := recs[pl.ID]
+		n := planNode{NodeID: r.NodeID, Role: r.role(), Version: r.Version, Alive: r.Alive, Voter: pl.Voter, Leader: r.Leader,
+			Tier: planTierNames[pl.Tier], Order: pl.Order, Batch: pl.Batch}
+		switch {
+		case pl.Done:
+			// Done from the start, down or not: the leader skips only a
+			// node it still has to upgrade.
+			n.Action = actionOnTarget
+			if pl.Tier == rolloutTierWorker {
+				workersOnTarget++
+			}
+		case !r.Alive:
+			n.Action = actionDown
+			down = append(down, r.NodeID)
+			isDown[r.NodeID] = true
+		default:
+			n.Action = actionUpgrade
+			// A worker batch restarts as one step; a batch with nothing
+			// to restart is no step.
+			if pl.Tier == rolloutTierWorker {
+				workerBatches[pl.Batch] = true
+			} else {
+				steps[pl.Tier]++
 			}
 		}
-		inBatch++
-		order++
-		workers[i].Order = order
-		workers[i].Batch = batchNo
-	}
-	steps[tierWorkers] = batchNo
-	p.Nodes = append(append(append([]planNode{}, servers...), ingress...), workers...)
-	for _, tier := range []string{tierServers, tierIngress, tierWorkers} {
-		list := byTier[tier]
-		if len(list) == 0 {
-			continue
+		if pl.Tier == rolloutTierWorker {
+			workers++
 		}
-		p.Tiers = append(p.Tiers, planTier{Name: tier, Nodes: len(list), Steps: steps[tier], Estimate: estimate(steps[tier])})
+		p.Nodes = append(p.Nodes, n)
 	}
-	if pauseAfter > 0 && batchNo > 0 {
-		p.Warnings = append(p.Warnings, fmt.Sprintf("the rollout pauses after the first %d worker(s); go on with: aerolvm upgrade resume", min(pauseAfter, p.BatchSize)))
+	steps[rolloutTierWorker] = len(workerBatches)
+	p.BatchSize = batchSize(p.Batch, workers)
+	for _, tier := range rolloutTiers(false, voters == 1) {
+		count := 0
+		for _, pl := range places {
+			if pl.Tier == tier {
+				count++
+			}
+		}
+		if count > 0 {
+			p.Tiers = append(p.Tiers, planTier{Name: planTierNames[tier], Nodes: count, Steps: steps[tier], Estimate: estimate(steps[tier])})
+		}
+	}
+	switch at := rolloutPausePoint(places, isDown, pauseAfter); {
+	case at == 0:
+		p.Warnings = append(p.Warnings, fmt.Sprintf("the rollout pauses before it restarts any node: %d worker(s) already run %s, and --pause-after %d counts them; go on with: aerolvm upgrade resume", workersOnTarget, p.Target, pauseAfter))
+	case at > 0:
+		// The leader does not restart a worker with remote upgrade off,
+		// and it is not done until someone upgrades it by hand.
+		p.Warnings = append(p.Warnings, fmt.Sprintf("the rollout pauses once %d worker(s) run %s, after worker batch %d; a worker with remote upgrade off (SB_REMOTE_UPGRADE=false) waits for you to upgrade it, which delays the pause; go on with: aerolvm upgrade resume", pauseAfter, p.Target, at))
+	case pauseAfter > 0:
+		p.Warnings = append(p.Warnings, fmt.Sprintf("the rollout should not pause: fewer than %d worker(s) can run %s now (a worker that comes back or joins can still bring the pause)", pauseAfter, p.Target))
 	}
 	switch {
 	case voters == 1:
-		p.Warnings = append(p.Warnings, "this cluster has one Raft server: the API is down while it restarts (sandboxes keep running); apply needs --allow-downtime")
+		p.Warnings = append(p.Warnings, "this cluster has one Raft voter: the API is down while it restarts (sandboxes keep running); apply needs --allow-downtime")
 	case voters == 2 && votersDown == 0:
-		p.Warnings = append(p.Warnings, "this cluster has two Raft servers: while either one restarts, one of two is up, which is no majority, so the API is down during each server restart (sandboxes keep running); apply needs --allow-downtime")
+		p.Warnings = append(p.Warnings, "this cluster has two Raft voters: while either one restarts, one of two is up, which is no majority, so the API is down during each server restart (sandboxes keep running); apply needs --allow-downtime")
 	}
 	if votersDown > 0 && voters-votersDown-1 <= voters/2 {
-		p.Warnings = append(p.Warnings, fmt.Sprintf("%d of %d Raft servers are down: restarting another would lose the majority, so the rollout will fail at the servers; bring them back or delete them first", votersDown, voters))
+		p.Warnings = append(p.Warnings, fmt.Sprintf("%d of %d Raft voters are down: restarting another would lose the majority, so the rollout will fail at the servers; bring them back or delete them first", votersDown, voters))
 	}
 	if len(down) > 0 {
 		p.Warnings = append(p.Warnings, fmt.Sprintf("down nodes are skipped and upgraded when they come back; finalize waits for them: %s", strings.Join(down, ", ")))
@@ -465,6 +501,12 @@ func (a *app) printPlan(p upgradePlan) {
 			alive++
 		}
 	}
+	voters := 0
+	for _, n := range p.Nodes {
+		if n.Voter {
+			voters++
+		}
+	}
 	fmt.Fprintf(a.stdout, "Upgrade plan: %s (%s, %d node(s), %d up)\n", p.Target, p.Mode, len(p.Nodes), alive)
 	fmt.Fprintf(a.stdout, "Source: %s; %d file(s) checked against checksums.txt\n\n", p.Source, len(p.Files))
 
@@ -486,7 +528,10 @@ func (a *app) printPlan(p upgradePlan) {
 			batch = strconv.Itoa(n.Batch)
 		}
 		action := n.Action
-		if n.Leader && n.Action == actionUpgrade {
+		// With one voter there is no one to hand off to: the leader
+		// restarts last of all, and the API is down meanwhile (a warning
+		// says so).
+		if n.Leader && n.Action == actionUpgrade && voters > 1 {
 			action += " (last server: it hands off leadership first)"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", order, n.NodeID, n.Role, dash(n.Version), status, batch, action)

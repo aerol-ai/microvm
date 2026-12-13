@@ -84,6 +84,8 @@ exit 0
       "version": "v0.6.12",
       "alive": false,
       "tier": "workers",
+      "order": 6,
+      "batch": 2,
       "action": "skip: down (upgraded when it is back)"
     },
     {
@@ -92,6 +94,8 @@ exit 0
       "version": "v0.6.13",
       "alive": true,
       "tier": "workers",
+      "order": 7,
+      "batch": 3,
       "action": "skip: already on the target"
     },
     {
@@ -100,8 +104,8 @@ exit 0
       "version": "v0.6.12",
       "alive": true,
       "tier": "workers",
-      "order": 6,
-      "batch": 2,
+      "order": 8,
+      "batch": 4,
       "action": "upgrade"
     },
     {
@@ -110,8 +114,8 @@ exit 0
       "version": "v0.6.12",
       "alive": true,
       "tier": "workers",
-      "order": 7,
-      "batch": 3,
+      "order": 9,
+      "batch": 5,
       "action": "upgrade"
     }
   ],

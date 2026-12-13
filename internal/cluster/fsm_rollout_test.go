@@ -873,7 +873,9 @@ func TestFSMRolloutKeepsOperatorCordon(t *testing.T) {
 }
 
 // Review of #1820. From cluster version 29 the rollout's uncordon of a
-// deleted node changes nothing (cordonRuleLog's w8). The refusal lasts
+// deleted node changes nothing (cordonRuleLog's w8). The operator's own
+// uncordon of that node still applies: the refusal is for the rollout's
+// writes only. The refusal lasts
 // only while the deny record does: a fresh join under the same ID ends it.
 // The node comes back cordoned (the delete's cordon; that was so before
 // this version too), and from then on the rollout's writes apply to it as
@@ -895,13 +897,24 @@ func TestFSMRolloutUncordonOfADeletedNodeThatRejoins(t *testing.T) {
 	if !l.f.isNodeDrained("w8") {
 		t.Fatal("the rollout uncordoned a deleted node")
 	}
-	if err := asApplyErr(l.apply(admitCmd(tok.ID, "w8", config.NodeRoleWorker, testKey("w8-new"), 6))); err != nil {
+	// Only the rollout's own uncordon of a deleted node changes nothing.
+	// The operator's still applies: the node is theirs to let go.
+	if err := asApplyErr(l.apply(drainCmd("w8", false, false, 6))); err != nil {
+		t.Fatal(err)
+	}
+	if l.f.isNodeDrained("w8") {
+		t.Fatal("the operator's uncordon of a deleted node changed nothing")
+	}
+	if err := asApplyErr(l.apply(drainCmd("w8", true, false, 7))); err != nil {
+		t.Fatal(err)
+	}
+	if err := asApplyErr(l.apply(admitCmd(tok.ID, "w8", config.NodeRoleWorker, testKey("w8-new"), 8))); err != nil {
 		t.Fatal(err)
 	}
 	if l.f.isNodeDenied("w8") || !l.f.isNodeDrained("w8") {
 		t.Fatalf("after the rejoin: denied %v, cordoned %v; want false, true", l.f.isNodeDenied("w8"), l.f.isNodeDrained("w8"))
 	}
-	if err := asApplyErr(l.apply(drainCmd("w8", false, true, 7))); err != nil {
+	if err := asApplyErr(l.apply(drainCmd("w8", false, true, 9))); err != nil {
 		t.Fatal(err)
 	}
 	if l.f.isNodeDrained("w8") {

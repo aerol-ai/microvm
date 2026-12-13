@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -370,10 +372,22 @@ func (g *rolloutRig) start(edit func(r *RolloutRecord)) *RolloutRecord {
 	if edit != nil {
 		edit(r)
 	}
+	// As buildRollout does (TestBuildRolloutTakesEveryRaftServerButDeletedOnes
+	// pins it): a deleted node is left out, and every Raft server gossip no
+	// longer lists is added, as a server it knows nothing more of.
+	denied := g.fsm.deniedNodeSet()
 	var members []rolloutMember
 	for _, id := range sortedMemberIDs(g.host.memberM) {
 		m := g.host.memberM[id]
-		members = append(members, rolloutMember{Member: m, tier: rolloutTierOf(m, g.host.servers[id])})
+		if !denied[id] {
+			members = append(members, rolloutMember{Member: m, tier: rolloutTierOf(m, g.host.servers[id])})
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(g.host.servers)) {
+		if _, ok := g.host.memberM[id]; !ok && !denied[id] {
+			m := Member{NodeID: id, Role: "server"}
+			members = append(members, rolloutMember{Member: m, tier: rolloutTierOf(m, true)})
+		}
 	}
 	if err := orderRolloutNodes(r, members, g.host.self, len(g.host.voterL) == 1); err != nil {
 		g.t.Fatal(err)

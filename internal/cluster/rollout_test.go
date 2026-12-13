@@ -98,6 +98,63 @@ func TestOrderRolloutNodes(t *testing.T) {
 	}
 }
 
+// buildRollout takes its nodes from gossip and Raft together: a Raft
+// server is a server whether it votes or not, one gossip has dropped is
+// added as a server, and a deleted node is left out even while Raft still
+// lists it (its Raft remove can fail and wait for a retry). The leader's
+// test rig (rolloutRig.start) and `aerolvm upgrade plan` copy this step,
+// so it is pinned here on the real code.
+func TestBuildRolloutTakesEveryRaftServerButDeletedOnes(t *testing.T) {
+	servers := []raft.Server{
+		{ID: "srv-a", Address: "srv-a", Suffrage: raft.Voter},
+		{ID: "srv-b", Address: "srv-b", Suffrage: raft.Voter},
+		{ID: "srv-c", Address: "srv-c", Suffrage: raft.Voter},    // gossip has dropped it
+		{ID: "mix-n", Address: "mix-n", Suffrage: raft.Nonvoter}, // a Raft server that does not vote
+		{ID: "srv-x", Address: "srv-x", Suffrage: raft.Voter},    // deleted, still running
+		{ID: "srv-y", Address: "srv-y", Suffrage: raft.Nonvoter}, // deleted, and gossip has dropped it
+	}
+	_, trans := raft.NewInmemTransport("srv-a")
+	// A follower that never campaigns: buildRollout only reads the
+	// configuration.
+	r := newEgressInmemRaft(t, "srv-a", trans, servers, time.Hour)
+	fsm := newPlacementFSM()
+	for i, id := range []string{"srv-x", "srv-y"} {
+		data, err := encodeCommand(command{Op: opDenyNode, StampUnixNano: int64(i + 1), NodeDeny: &NodeDenyRecord{NodeID: id}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e, ok := fsm.Apply(&raft.Log{Index: uint64(i + 1), Data: data}).(error); ok {
+			t.Fatal(e)
+		}
+	}
+	index := newGossipMemberIndex()
+	for _, m := range []Member{
+		{NodeID: "srv-a", Role: "server"}, {NodeID: "srv-b", Role: "server"}, {NodeID: "mix-n", Role: "mixed"},
+		{NodeID: "mix-w", Role: "mixed"}, {NodeID: "wkr-1", Role: "worker"}, {NodeID: "srv-x", Role: "server"},
+	} {
+		m.Alive, m.Version, m.Arch = true, "v1", "amd64"
+		index.upsert(m)
+	}
+	c := &Cluster{nodeID: "srv-a", fsm: fsm, raft: &raftNode{raft: r}, gossip: &gossipNode{memberIndex: index}}
+	rec, err := c.buildRollout("pat:op", &RolloutRecord{TargetVersion: "v2", Source: upgradewire.SourceImages, Batch: "1"}, upgradewire.ApplyRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Four voters (srv-x still votes), so the servers go first, the leader
+	// last; mix-w is outside Raft, so it is a worker.
+	if got, want := walkOrder(rec), "mix-n srv-b srv-c srv-a mix-w/1 wkr-1/2"; got != want {
+		t.Fatalf("order:\n got  %s\n want %s", got, want)
+	}
+	for id, tier := range map[string]string{"mix-n": rolloutTierServer, "srv-c": rolloutTierServer, "mix-w": rolloutTierWorker} {
+		if n := rec.Nodes[id]; n.Tier != tier {
+			t.Errorf("%s is in tier %s, want %s", id, n.Tier, tier)
+		}
+	}
+	if n := rec.Nodes["srv-c"]; n.Role != "server" || n.Version != "" {
+		t.Errorf("srv-c = role %q version %q, want a server with no version", n.Role, n.Version)
+	}
+}
+
 func TestNodeFilesPerArch(t *testing.T) {
 	h := func(c string) string { return strings.Repeat(c, 64) }
 	files := map[string]string{

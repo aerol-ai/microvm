@@ -1,5 +1,5 @@
 {
- "comment": "How the leader orders and walks a rollout from v1 to v2 and back. internal/cluster (orderRolloutNodes and the driver: TestRolloutWalkMatchesTheSharedCases) and cmd/aerolvm's fake cluster (TestFakeRolloutWalkMatchesTheLeader) both check them, so the fake the CLI tests use cannot drift from the leader. Change the leader, then this file, then the fake.",
+ "comment": "How the leader orders and walks a rollout from v1 to v2 and back. internal/cluster (orderRolloutNodes and the driver: TestRolloutWalkMatchesTheSharedCases) and cmd/aerolvm (the fake cluster the CLI tests use: TestFakeRolloutWalkMatchesTheLeader; the order and pause `aerolvm upgrade plan` prints: TestPlanOrderMatchesTheLeader) all check them, so neither copy in cmd/aerolvm can drift from the leader. A node line is \"id role version\", then words for how Raft and gossip see it: voter, raft, down, gone (walkNode in rollout_walk_cases_test.go). Change the leader, then this file, then cmd/aerolvm/upgrade_order.go and the fake.",
  "cases": [
   {
    "name": "the CLI tests' fleet, rolled back at the canary pause",
@@ -44,6 +44,50 @@
    "order": "srv-b srv-c srv-a ing-1 wkr-1/1 wkr-2/2 wkr-3/3",
    "upgrade": "restart srv-b; restart srv-c",
    "rollback": "settle wkr-1 wkr-2 wkr-3; settle ing-1; settle srv-a; restart srv-b; restart srv-c"
+  },
+  {
+   "name": "pause after 1 with a worker already on the target: the pause comes before any restart",
+   "leader": "srv-a",
+   "batch": "10%",
+   "pause_after": 1,
+   "nodes": ["srv-a server v1", "srv-b server v1", "srv-c server v1", "ing-1 ingress v1", "wkr-1 worker v1", "wkr-2 worker v1", "wkr-3 worker v2"],
+   "rollback_at": "done",
+   "order": "srv-b srv-c srv-a ing-1 wkr-1/1 wkr-2/2 wkr-3/3=done",
+   "upgrade": "paused; restart srv-b; restart srv-c; restart srv-a; restart ing-1; restart wkr-1; restart wkr-2",
+   "rollback": "restart wkr-1; restart wkr-2; restart wkr-3; restart ing-1; restart srv-c; restart srv-a; restart srv-b"
+  },
+  {
+   "name": "a mixed voter is a server; a mixed node outside Raft is a worker",
+   "leader": "srv-a",
+   "batch": "1",
+   "pause_after": 0,
+   "nodes": ["srv-a server v1", "srv-b server v1", "mix-c mixed v1 voter", "ing-1 ingress v1", "mix-w mixed v1", "wkr-1 worker v1"],
+   "rollback_at": "done",
+   "order": "mix-c srv-b srv-a ing-1 mix-w/1 wkr-1/2",
+   "upgrade": "restart mix-c; restart srv-b; restart srv-a; restart ing-1; restart mix-w; restart wkr-1",
+   "rollback": "restart mix-w; restart wkr-1; restart ing-1; restart mix-c; restart srv-a; restart srv-b"
+  },
+  {
+   "name": "a Raft server that does not vote is a server (nodes 6 to 10 of a default cluster); a mixed node outside Raft is a worker",
+   "leader": "srv-a",
+   "batch": "1",
+   "pause_after": 1,
+   "nodes": ["srv-a server v1", "srv-b server v1", "srv-c server v1", "mix-n mixed v1 raft", "mix-w mixed v1", "wkr-1 worker v1"],
+   "rollback_at": "paused",
+   "order": "mix-n srv-b srv-c srv-a mix-w/1 wkr-1/2",
+   "upgrade": "restart mix-n; restart srv-b; restart srv-c; restart srv-a; restart mix-w; paused",
+   "rollback": "settle wkr-1; restart mix-w; restart mix-n; restart srv-c; restart srv-a; restart srv-b"
+  },
+  {
+   "name": "a worker down when staging starts is skipped and not done; a Raft server gossip has dropped keeps its place",
+   "leader": "srv-a",
+   "batch": "1",
+   "pause_after": 2,
+   "nodes": ["srv-a server v1", "srv-b server v1", "srv-c server v1", "srv-g server - raft gone", "ing-1 ingress v1", "wkr-1 worker v1", "wkr-2 worker v1 down", "wkr-3 worker v1"],
+   "rollback_at": "paused",
+   "order": "srv-b srv-c srv-g srv-a ing-1 wkr-1/1 wkr-2/2 wkr-3/3",
+   "upgrade": "restart srv-b; restart srv-c; restart srv-a; restart ing-1; restart wkr-1; restart wkr-3; paused",
+   "rollback": "restart wkr-1; restart wkr-3; restart ing-1; restart srv-c; restart srv-a; restart srv-b"
   }
  ]
 }

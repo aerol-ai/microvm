@@ -24,8 +24,8 @@ type rolloutWalkCase struct {
 	Leader     string `json:"leader"`
 	Batch      string `json:"batch"`
 	PauseAfter int    `json:"pause_after"`
-	// Nodes are "id role version"; servers are the Raft voters, in this
-	// order.
+	// Nodes are "id role version", then words that say how Raft and
+	// gossip see the node (walkNode). The Raft voters are in this order.
 	Nodes []string `json:"nodes"`
 	// RollbackAt is when the rollback starts: "paused" (at the pause),
 	// "done" (resume at a pause, then roll back once every node is done)
@@ -55,6 +55,53 @@ func readRolloutWalkCases(t *testing.T) []rolloutWalkCase {
 		t.Fatalf("cases: %v (%d)", err, len(file.Cases))
 	}
 	return file.Cases
+}
+
+// walkNode is one line of a case's nodes: "id role version", then any of
+// these words:
+//
+//	voter  a Raft voter whose role is not "server";
+//	raft   a Raft server that does not vote (a "server" node too);
+//	down   gossip lists it, as down;
+//	gone   a Raft server gossip no longer lists (down a while): the leader
+//	       knows it from Raft alone, as a server with no version
+//	       (buildRollout), so its role must be "server" and its version "-".
+//
+// A "server" node is a Raft voter unless it has raft. cmd/aerolvm reads
+// the lines the same way (rolloutWalkCase.fleet).
+type walkNode struct {
+	ID, Role, Version             string
+	Voter, RaftServer, Down, Gone bool
+}
+
+func parseWalkNode(t *testing.T, line string) walkNode {
+	t.Helper()
+	f := strings.Fields(line)
+	if len(f) < 3 {
+		t.Fatalf("node %q: want id role version, then voter, raft, down or gone", line)
+	}
+	n := walkNode{ID: f[0], Role: f[1], Version: f[2]}
+	raft, voter := false, false
+	for _, w := range f[3:] {
+		switch w {
+		case "voter":
+			voter = true
+		case "raft":
+			raft = true
+		case "down":
+			n.Down = true
+		case "gone":
+			n.Gone = true
+		default:
+			t.Fatalf("node %q: %q is not voter, raft, down or gone", line, w)
+		}
+	}
+	if voter && raft || n.Gone && (n.Role != "server" || n.Version != "-" || n.Down) {
+		t.Fatalf("node %q: voter and raft together, or a gone node that is not \"server -\"", line)
+	}
+	n.Voter = voter || n.Role == "server" && !raft
+	n.RaftServer = n.Voter || raft
+	return n
 }
 
 // walkOrder renders the order as the cases write it.
@@ -113,16 +160,18 @@ func TestRolloutWalkMatchesTheSharedCases(t *testing.T) {
 			host := newFakeRolloutHost(fsm, c.Leader)
 			nodes := &fakeNodes{host: host, nodes: map[string]*fakeNode{}}
 			for _, line := range c.Nodes {
-				f := strings.Fields(line)
-				if len(f) != 3 {
-					t.Fatalf("node %q: want id role version", line)
+				n := parseWalkNode(t, line)
+				if n.RaftServer {
+					host.servers[n.ID] = true
 				}
-				host.memberM[f[0]] = Member{NodeID: f[0], Role: f[1], Alive: true, Version: f[2], Arch: "amd64", InternalURL: "https://" + f[0]}
-				nodes.nodes[f[0]] = &fakeNode{version: f[2]}
-				if f[1] == "server" {
-					host.servers[f[0]] = true
-					host.voterL = append(host.voterL, f[0])
+				if n.Voter {
+					host.voterL = append(host.voterL, n.ID)
 				}
+				if n.Gone {
+					continue // rolloutRig.start adds it as buildRollout does
+				}
+				host.memberM[n.ID] = Member{NodeID: n.ID, Role: n.Role, Alive: !n.Down, Version: n.Version, Arch: "amd64", InternalURL: "https://" + n.ID}
+				nodes.nodes[n.ID] = &fakeNode{version: n.Version}
 			}
 			// A hand-off makes the voter it picks the leader; this driver
 			// then acts as that node, as the next leader's would.

@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -38,12 +39,7 @@ var abortHandler = http.HandlerFunc(func(http.ResponseWriter, *http.Request) { p
 // 504): a peer that ran the call and then dropped the connection is never
 // "unavailable", or a create with no name would be made twice.
 func TestDoPeerNamesTheFailureWithoutTheURL(t *testing.T) {
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	refusedURL := "http://" + closed.Addr().String() + "/internal/apply"
-	_ = closed.Close()
+	refusedURL := "http://" + downAddr + "/internal/apply"
 
 	var ran atomic.Int32
 	ranThenDropped := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -79,10 +75,13 @@ func TestDoPeerNamesTheFailureWithoutTheURL(t *testing.T) {
 			// The text names no address, but the error inside keeps it,
 			// and so does the log's text.
 			var op *net.OpError
-			if !errors.As(err, &op) || op.Addr == nil || !strings.Contains(peerCallDetail(err), closed.Addr().String()) {
+			if !errors.As(err, &op) || op.Addr == nil || !strings.Contains(peerCallDetail(err), downAddr) {
 				t.Fatalf("%v: the real error is gone (detail %q)", err, peerCallDetail(err))
 			}
-			if !strings.Contains(err.Error(), "dial tcp: connection refused") {
+			// The reason is the system's: "connection refused" on Linux,
+			// "can't assign requested address" on macOS.
+			var errno syscall.Errno
+			if !errors.As(err, &errno) || !strings.Contains(err.Error(), "dial tcp: "+errno.Error()) {
 				t.Fatalf("%q: want the operation and the reason", err)
 			}
 		}},
@@ -193,12 +192,7 @@ func TestAgentPromoteAndSealReadNameNoURL(t *testing.T) {
 // skipped for the next one, and a server that got the call and dropped it
 // is final (it may have applied it), whatever order the servers come in.
 func TestAgentServerSelectionUnchangedByPeerErrors(t *testing.T) {
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	gone := "https://" + closed.Addr().String()
-	_ = closed.Close()
+	gone := "https://" + downAddr // down for the whole test: see downAddr
 	down := Member{NodeID: "server-0", APIURL: gone, InternalURL: gone, Alive: true, Role: config.NodeRoleServer}
 
 	var served atomic.Int32
@@ -231,7 +225,7 @@ func TestAgentServerSelectionUnchangedByPeerErrors(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		dropped.Store(0)
 		agent := &Agent{logger: slog.New(slog.NewTextHandler(io.Discard, nil)), nodeID: "worker-self", internalClient: client, gossip: &gossipNode{memberIndex: index}}
-		err = agent.applyEncodedToControlPlane(context.Background(), []byte("x"))
+		err := agent.applyEncodedToControlPlane(context.Background(), []byte("x"))
 		if !errors.Is(err, ErrPeerReplyLost) || errors.Is(err, ErrPeerUnavailable) || dropped.Load() != 1 {
 			t.Fatalf("try %d: a dropped write = %v after %d calls, want ErrPeerReplyLost after 1 (never sent twice)", i, err, dropped.Load())
 		}
@@ -288,14 +282,9 @@ func TestDoPeerReusedConnectionDroppedIsReplyLost(t *testing.T) {
 // ending during the forward is ErrPeerReplyLost around the context error
 // (a 504: the leader may have applied it). None carries the leader's URL.
 func TestLeaderForwardMeaningsUnchanged(t *testing.T) {
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	gone := "http://" + closed.Addr().String() + InternalAPIPath
-	_ = closed.Close()
+	gone := "http://" + downAddr + InternalAPIPath
 	c := &Cluster{nodeID: "fol"}
-	err = c.doLeaderApply(context.Background(), &http.Client{}, gone, []byte("x"))
+	err := c.doLeaderApply(context.Background(), &http.Client{}, gone, []byte("x"))
 	if !IsLeaderUnavailable(err) || errors.Is(err, ErrPeerUnavailable) || errors.Is(err, ErrPeerReplyLost) || strings.Contains(err.Error(), "http://") {
 		t.Fatalf("a gone leader = %v, want ErrNotLeader only, with no URL", err)
 	}
@@ -330,12 +319,7 @@ func TestLeaderForwardMeaningsUnchanged(t *testing.T) {
 // retry for any call; one the peer may have run stays a 502.
 func TestForwardFailureNamesNoAddress(t *testing.T) {
 	dropped, client := newNodeBoundForwardServer(t, "edge-1", "owner-1", abortHandler)
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	gone := "https://" + closed.Addr().String()
-	_ = closed.Close()
+	gone := "https://" + downAddr
 
 	var logs bytes.Buffer
 	lw := &lockedWriter{w: &logs}
@@ -372,12 +356,7 @@ func TestForwardFailureNamesNoAddress(t *testing.T) {
 // hangs up cannot fill the log or hide a real failure behind the spacing.
 func TestForwardFailureSkipsTheLogWhenTheCallerLeft(t *testing.T) {
 	_, client := newNodeBoundForwardServer(t, "edge-1", "owner-1", abortHandler)
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	gone := "https://" + closed.Addr().String()
-	_ = closed.Close()
+	gone := "https://" + downAddr
 	var logs bytes.Buffer
 	lw := &lockedWriter{w: &logs}
 	c := newForwardingCluster(t, client.Transport)

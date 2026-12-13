@@ -782,15 +782,22 @@ func (h *handlers) clusterMembers(w http.ResponseWriter, r *http.Request) {
 	// Voter and leader come from this server's Raft view; on a worker the
 	// control plane's answer already carries them.
 	members := c.Members()
-	var voters []string
+	denied, _ := c.(cluster.DeniedNodeChecker)
+	var voters, servers []string
 	if reader, ok := c.(cluster.RaftRoleReader); ok {
 		if roles, ok := reader.RaftRoles(); ok {
 			members = roles.Annotate(members)
 			voters = roles.Voters()
+			servers = make([]string, 0, len(roles.Servers))
+			for id := range roles.Servers {
+				if denied == nil || !denied.IsNodeDenied(id) {
+					servers = append(servers, id)
+				}
+			}
+			sort.Strings(servers)
 		}
 	}
 	view := make([]memberView, 0, len(members))
-	denied, _ := c.(cluster.DeniedNodeChecker)
 	for _, m := range members {
 		// A deleted node may still be running and gossiping until someone
 		// stops the machine; it is not a member any more, so it is not listed.
@@ -812,6 +819,13 @@ func (h *handlers) clusterMembers(w http.ResponseWriter, r *http.Request) {
 	// counts voters from here when it checks quorum before a stop.
 	if voters != nil {
 		resp["raft_voters"] = voters
+		// raft_servers (a new field, beside raft_voters) is every server
+		// in the Raft configuration, voter or not, less deleted nodes:
+		// the servers a rollout's leader puts in its server tier, the
+		// ones gossip has dropped too (buildRollout). `aerolvm upgrade
+		// plan` reads it to print the leader's order, as the members
+		// list marks only the voters.
+		resp["raft_servers"] = servers
 		// active_fsm_ops_version (a new field, beside raft_voters) is the
 		// active cluster version in this server's FSM, left out while it
 		// was never written. `sandboxd upgrade node` reads it from here to

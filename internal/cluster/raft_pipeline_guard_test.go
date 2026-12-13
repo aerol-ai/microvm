@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -145,14 +144,9 @@ func TestRaftPipelineSendWithNoReaderBlocksUntilTheGuardClosesIt(t *testing.T) {
 	t.Run("a pipeline that cannot open is not tracked", func(t *testing.T) {
 		pp := newPipelinePair(t, timeout)
 		g := newPipelineGuardTransport(pp.leader, time.Second, nil)
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		closed := l.Addr().String()
-		_ = l.Close()
-		if _, err := g.AppendEntriesPipeline("gone", raft.ServerAddress(closed)); err == nil {
-			t.Fatal("pipeline to a closed port opened")
+		// downAddr, not a freed port, which another listener can take.
+		if _, err := g.AppendEntriesPipeline("gone", raft.ServerAddress(downAddr)); err == nil {
+			t.Fatal("pipeline to a down address opened")
 		}
 		if n := g.openPipelines(); n != 0 {
 			t.Fatalf("%d pipelines tracked after a failed open", n)

@@ -243,9 +243,15 @@ func avMember(id, role string, alive bool, fv int) Member {
 	return Member{NodeID: id, Role: role, Alive: alive, FSMOpsVersion: fv, Version: fmt.Sprintf("v0.%d.0", fv)}
 }
 
-// activeVersionHoldLog is the start of both lines the step logs when it
-// holds the version back.
-const activeVersionHoldLog = "the active cluster version waits"
+// activeVersionHoldLog is the start of every line the step logs when it
+// holds the version back. downWayOut and noVersionWayOut are words of the
+// two ways out a line gives: for a server that is down, and for a live one
+// that sends no version.
+const (
+	activeVersionHoldLog = "the active cluster version waits"
+	downWayOut           = "SB_DEAD_OWNER_GRACE"
+	noVersionWayOut      = "gossip record is over the size limit"
+)
 
 // The no-rollout step moves the active version up to the lowest version
 // every live member runs, and never past a server in the Raft
@@ -271,8 +277,12 @@ func TestReconcileActiveVersionCountsEveryRaftServer(t *testing.T) {
 		want        int
 		wantRelease string
 		// wantHold is a word the step's one hold line must carry; empty
-		// means it logs no hold.
-		wantHold string
+		// means it logs no hold. wantWayOut is the way out that line
+		// gives (the down one when empty).
+		wantHold   string
+		wantWayOut string
+		// rollout is the state of a rollout in the FSM; empty is none.
+		rollout string
 	}{
 		{name: "a dead server holds the version at its last build", servers: []string{"srv-b"},
 			members: []Member{avMember("srv-b", server, false, oldFV), avMember("wkr-1", worker, true, newFV)},
@@ -286,6 +296,22 @@ func TestReconcileActiveVersionCountsEveryRaftServer(t *testing.T) {
 		{name: "a dead server whose meta has no version holds it", servers: []string{"srv-b"},
 			members: []Member{avMember("srv-b", server, false, 0), avMember("wkr-1", worker, true, newFV)},
 			from:    oldFV, want: oldFV, wantHold: "srv-b"},
+		// The live floor stops the move too: one live worker between
+		// the active version and the servers' floor.
+		{name: "a live worker between the two: the version moves only up to it",
+			members: []Member{avMember("wkr-1", worker, true, oldFV)},
+			from:    oldFV - 1, want: oldFV, wantRelease: fmt.Sprintf("v0.%d.0", oldFV)},
+		// A rollout that is not over owns the version (finalize moves
+		// it), even when every member already runs the new build.
+		{name: "a rollout that is not over: no move and no hold line",
+			members: []Member{avMember("wkr-1", worker, true, newFV)},
+			from:    oldFV, want: oldFV, rollout: upgradewire.StatePaused},
+		// A live server that sends no version is not down: the leader
+		// never takes it out of Raft for that, so its line gives its own
+		// way out.
+		{name: "the first write waits for a live server that sends no version", servers: []string{"srv-b"},
+			members: []Member{avMember("srv-b", server, true, 0)},
+			from:    0, want: 0, wantHold: "srv-b", wantWayOut: noVersionWayOut},
 		{name: "a dead server already on the new build does not hold it", servers: []string{"srv-b"},
 			members: []Member{avMember("srv-b", server, false, newFV), avMember("wkr-1", worker, true, newFV)},
 			from:    oldFV, want: newFV, wantRelease: version.Version},
@@ -315,6 +341,12 @@ func TestReconcileActiveVersionCountsEveryRaftServer(t *testing.T) {
 			for _, id := range tc.servers {
 				addRaftServer(t, c, id)
 			}
+			if tc.rollout != "" {
+				c.fsm.mu.Lock()
+				c.fsm.rollout = newTestRollout("r1", "v2")
+				c.fsm.rollout.State = tc.rollout
+				c.fsm.mu.Unlock()
+			}
 			seedGossipView(t, c, append([]Member{c.gossip.selfMember()}, tc.members...))
 			c.reconcileActiveVersion(context.Background())
 			got, _ := c.ActiveVersion()
@@ -330,6 +362,15 @@ func TestReconcileActiveVersionCountsEveryRaftServer(t *testing.T) {
 				t.Fatalf("logged a hold:\n%s", logs())
 			case tc.wantHold != "" && (held != 1 || !strings.Contains(logs(), tc.wantHold)):
 				t.Fatalf("want one hold line naming %s, got %d:\n%s", tc.wantHold, held, logs())
+			}
+			if tc.wantHold != "" {
+				wayOut, other := downWayOut, noVersionWayOut
+				if tc.wantWayOut != "" {
+					wayOut, other = tc.wantWayOut, downWayOut
+				}
+				if !strings.Contains(logs(), wayOut) || strings.Contains(logs(), other) {
+					t.Fatalf("the hold line gives the wrong way out, want %q:\n%s", wayOut, logs())
+				}
 			}
 		})
 	}
@@ -371,6 +412,61 @@ func TestReconcileActiveVersionLogsAHoldOncePerChange(t *testing.T) {
 	}
 	if n := strings.Count(logs(), activeVersionHoldLog); n != 2 {
 		t.Fatalf("%d hold lines after the move, want 2:\n%s", n, logs())
+	}
+}
+
+// A server gossip has not seen alive and a live one that sends no version
+// hold the first write together. Each kind gets its own line with its own
+// way out: the leader takes the first out of Raft after its grace, never
+// the second. Each line comes once per change: when the live server starts
+// to send its version, only the other is left, and its line comes again
+// once. Review of #1822.
+func TestReconcileActiveVersionSplitsUnseenFromNoVersion(t *testing.T) {
+	ctx := context.Background()
+	c, logs := activeVersionCluster(t)
+	addRaftServer(t, c, "srv-b")
+	addRaftServer(t, c, "srv-c")
+	holdLines := func() []string {
+		var out []string
+		for _, line := range strings.Split(logs(), "\n") {
+			if strings.Contains(line, activeVersionHoldLog) {
+				out = append(out, line)
+			}
+		}
+		return out
+	}
+	run := func(view ...Member) {
+		seedGossipView(t, c, append([]Member{c.gossip.selfMember()}, view...))
+		for range 3 {
+			c.reconcileActiveVersion(ctx)
+		}
+	}
+	run(avMember("srv-b", config.NodeRoleServer, true, 0))
+	lines := holdLines()
+	if len(lines) != 2 {
+		t.Fatalf("%d hold lines after 3 runs, want 2 (one per kind):\n%s", len(lines), logs())
+	}
+	for _, line := range lines {
+		switch {
+		case strings.Contains(line, "srv-c"):
+			if strings.Contains(line, "srv-b") || !strings.Contains(line, downWayOut) || strings.Contains(line, noVersionWayOut) {
+				t.Fatalf("the line for the server gossip never saw: %s", line)
+			}
+		case strings.Contains(line, "srv-b"):
+			if !strings.Contains(line, noVersionWayOut) || strings.Contains(line, downWayOut) {
+				t.Fatalf("the line for the live server with no version: %s", line)
+			}
+		default:
+			t.Fatalf("a hold line names neither server: %s", line)
+		}
+	}
+	run(avMember("srv-b", config.NodeRoleServer, true, fsmOpsVersion))
+	lines = holdLines()
+	if len(lines) != 3 || !strings.Contains(lines[2], "srv-c") || strings.Contains(lines[2], "srv-b") {
+		t.Fatalf("after srv-b sends its version: want one more line, for srv-c only:\n%s", logs())
+	}
+	if fv := c.ActiveFSMOpsVersion(); fv != 0 {
+		t.Fatalf("the first write went ahead at %d while srv-c is unseen", fv)
 	}
 }
 

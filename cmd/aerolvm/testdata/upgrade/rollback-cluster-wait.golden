@@ -2,7 +2,7 @@ exit 0
 --- stdout
 rollout r-1 rolled back to v0.6.12; these nodes were down and missed it: wkr-2
 --- stderr
-aerolvm:   node wkr-2 (worker): skipped: down when its turn came
+aerolvm:   node wkr-2 (worker): skipped: down when staging started
 aerolvm: rollout r-1: rolling-back
 aerolvm:   node wkr-1 (worker): done, runs v0.6.12
 aerolvm:   node wkr-3 (worker): done, runs v0.6.12
