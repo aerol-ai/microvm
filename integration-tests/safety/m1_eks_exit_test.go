@@ -225,13 +225,12 @@ func (r m1Run) waitLog(t *testing.T, line string) {
 // once a foreground command has ended, so the run then waits out the whole
 // command (`sleep 20`, the length of waitLog's deadline: CI run 49034275321).
 // A check needs no wait: it runs in the background, and bash runs the trap
-// at once in the `wait` for it.
+// at once in the `wait` for it. Without pgrep, the processes come from
+// /proc (groupHasCommand).
 func (r m1Run) waitCommand(t *testing.T, args string) {
 	t.Helper()
-	needTools(t, "pgrep")
-	pgid := strconv.Itoa(r.cmd.Process.Pid)
 	deadline := time.Now().Add(20 * time.Second)
-	for exec.Command("pgrep", "-g", pgid, "-x", "-f", args).Run() != nil {
+	for !groupHasCommand(t, r.cmd.Process.Pid, args) {
 		if time.Now().After(deadline) {
 			t.Fatalf("no %q in the run's process group after 20 s:\n%s", args, r.log(t))
 		}
@@ -313,6 +312,7 @@ func TestM1ExitTearsDownWhatAllMade(t *testing.T) {
 // check, tears an `all` run down; a second Ctrl-C and a TERM while down
 // runs do not stop it (it runs in a process group of its own).
 func TestM1CtrlCInAllTearsDownWhole(t *testing.T) {
+	needSIGINT(t)
 	for _, step := range []string{"setup", "kernel"} {
 		t.Run(step, func(t *testing.T) {
 			r := startM1(t, []string{"all"}, "FAIL_STEP="+step, "FAIL_HOW=sleep")
@@ -344,6 +344,7 @@ func TestM1CtrlCInAllTearsDownWhole(t *testing.T) {
 // ended and the teardown never ran (review of #1439). A Ctrl-C then still
 // tears an `all` run down.
 func TestM1StoppedOnTheTerminalStillTearsDown(t *testing.T) {
+	needSIGINT(t)
 	r := startM1(t, []string{"all"}, "FAIL_STEP=kernel", "FAIL_HOW=stopself")
 	r.waitLog(t, "stopping kernel ")
 	// The stopped check is in a process group of its own, which the
@@ -437,32 +438,30 @@ func TestM1FailedCheckFailsTheRun(t *testing.T) {
 // minute), and neither its AerolVM cordon nor a switch's Kubernetes cordon
 // of the machine (review of #1434).
 func TestM1StoppedCheckLeavesNothing(t *testing.T) {
-	needTools(t, "pgrep")
+	needSIGINT(t)
 	t.Run("background children", func(t *testing.T) {
 		// A sleep length no other process uses, to find the children by.
 		marker := fmt.Sprintf("%d.%03d", 40+os.Getpid()%50, time.Now().Nanosecond()/1e6)
 		r := startM1(t, []string{"f10"}, "FAIL_STEP=f10", "FAIL_HOW=spawn", "SPAWN_SLEEP="+marker)
 		r.waitLog(t, "spawned f10")
-		if out, _ := exec.Command("pgrep", "-f", "sleep "+marker).Output(); len(strings.Fields(string(out))) < 3 {
-			t.Fatalf("the children did not start: %q", out)
+		if pids := pidsRunning(t, "sleep "+marker); len(pids) < 3 {
+			t.Fatalf("the children did not start: pids %v", pids)
 		}
 		_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGINT)
 		if code := r.end(t); code != 130 {
 			t.Errorf("exit %d, want 130", code)
 		}
-		var left []byte
+		var left []int
 		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-			if left, _ = exec.Command("pgrep", "-f", "sleep "+marker).Output(); len(strings.TrimSpace(string(left))) == 0 {
+			if left = pidsRunning(t, "sleep "+marker); len(left) == 0 {
 				break
 			}
 		}
-		if len(strings.TrimSpace(string(left))) != 0 {
-			for _, pid := range strings.Fields(string(left)) {
-				if n, err := strconv.Atoi(pid); err == nil {
-					_ = syscall.Kill(n, syscall.SIGKILL)
-				}
+		if len(left) != 0 {
+			for _, pid := range left {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
 			}
-			t.Errorf("children of the stopped check still run: pids %s", strings.Fields(string(left)))
+			t.Errorf("children of the stopped check still run: pids %v", left)
 		}
 	})
 	t.Run("cordons", func(t *testing.T) {

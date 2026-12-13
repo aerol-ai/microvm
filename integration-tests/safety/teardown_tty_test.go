@@ -546,6 +546,7 @@ func tickingRun(t *testing.T, script string, ticks int) (m1Run, string, []string
 	var env []string
 	switch script {
 	case "m1-eks.sh":
+		needSIGINT(t)
 		r = startM1(t, []string{"all"}, "FAIL_STEP=kernel", "FAIL_HOW=sleep", tk)
 		harness = filepath.Join(r.dir, "checkout", "m1-eks.sh")
 		env = []string{"M1_DIR=" + k8sFile(t, "m1")}
