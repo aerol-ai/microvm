@@ -1,0 +1,9 @@
+# AerolVM docs. Search engines and AI tools are welcome to read every page.
+#
+# What AerolVM is, with a link to every page:  https://microvm.aerol.ai/llms.txt
+# Every docs page as Markdown, in one file:     https://microvm.aerol.ai/llms-full.txt
+
+User-agent: *
+Allow: /
+
+Sitemap: https://microvm.aerol.ai/sitemap-index.xml
