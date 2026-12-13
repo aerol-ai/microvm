@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -1855,31 +1856,59 @@ func startAutoImportReconciler(ctx context.Context, logger *slog.Logger, cfg con
 		"interval", cfg.AutoImportReconcileInterval,
 		"max_in_flight", cfg.AutoImportMaxInFlight,
 	)
-	go func() {
-		t := time.NewTicker(cfg.AutoImportReconcileInterval)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				stats, err := r.RunOnce(ctx)
-				if err != nil {
-					logger.Warn("auto-import reconcile sweep failed", "error", err)
-					continue
-				}
-				if stats.Scanned == 0 {
-					continue
-				}
-				logger.Info("auto-import reconcile sweep",
-					"scanned", stats.Scanned,
-					"succeeded", stats.Succeeded,
-					"failed", stats.Failed,
-					"skipped", stats.Skipped,
-				)
-			}
+	go runAutoImportSweeps(ctx, logger, r, cfg.AutoImportReconcileInterval, rand.Int64N)
+}
+
+// autoImportSweeper is the part of the reconciler the sweep loop drives.
+type autoImportSweeper interface {
+	RunOnce(ctx context.Context) (service.AutoImportReconcileStats, error)
+}
+
+// runAutoImportSweeps sweeps once after a random delay within one interval,
+// then every interval, until ctx ends. A fleet restarted together (2000
+// nodes after an upgrade) would otherwise sweep all at once one interval
+// later, and so call AOCR and write specs all at once, every interval. The
+// delay spreads the first sweeps over one interval, and each node's ticker
+// keeps its place from then on. randN is the random source
+// (rand.Int64N; tests pass a fixed one).
+func runAutoImportSweeps(ctx context.Context, logger *slog.Logger, r autoImportSweeper, interval time.Duration, randN func(int64) int64) {
+	first := time.NewTimer(firstSweepDelay(interval, randN))
+	defer first.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-first.C:
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		stats, err := r.RunOnce(ctx)
+		switch {
+		case err != nil:
+			logger.Warn("auto-import reconcile sweep failed", "error", err)
+		case stats.Scanned > 0:
+			logger.Info("auto-import reconcile sweep",
+				"scanned", stats.Scanned,
+				"succeeded", stats.Succeeded,
+				"failed", stats.Failed,
+				"skipped", stats.Skipped,
+			)
 		}
-	}()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// firstSweepDelay is a random delay in [0, interval) from randN, which
+// takes n and returns a number in [0, n), like rand.Int64N.
+func firstSweepDelay(interval time.Duration, randN func(int64) int64) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	return time.Duration(randN(int64(interval)))
 }
 
 // startSnapshotPushReconciler builds the optional AOCR snapshot pusher +

@@ -110,15 +110,20 @@ names; otherwise the error names `SB_IMAGE_DISTRIBUTION_AOCR_HOST`.
   cluster-side ref. The write goes through the Raft leader, and the
   pending flag is cleared only after it lands. If it fails, the row stays
   pending: the next sweep gets AOCR's "already present" answer and writes
-  again. A write that changes nothing is skipped. Either way, recreates
-  keep pulling the original image through the mirror.
+  again. A write that changes nothing is skipped. A worker that cannot
+  read the spec (no server answers for a while) also keeps the row
+  pending; only a spec that is really gone drops it. Either way,
+  recreates keep pulling the original image through the mirror.
 - **After an upgrade, the backlog drains in one sweep.** Rows flagged
   before an upgrade that reads AOCR's reply correctly are all retried on
   the first sweep: one AOCR call and one Raft spec write per sandbox, at
-  most `SB_AUTO_IMPORT_MAX_IN_FLIGHT` at a time per node.
-- **Standalone (single-node) mode.** With no cluster, `cluster.Client.SpecOf`
-  returns nil. The reconciler treats that as "drop the flag, nothing to
-  retry" — recreate is already impossible without a replicated spec.
+  most `SB_AUTO_IMPORT_MAX_IN_FLIGHT` at a time per node. Each node's
+  first sweep comes at a random time within one
+  `SB_AUTO_IMPORT_RECONCILE_INTERVAL` after it starts, so nodes restarted
+  together do not all sweep at once.
+- **Standalone (single-node) mode.** With no cluster, there is no
+  replicated spec. The reconciler treats that as "drop the flag, nothing
+  to retry" — recreate is already impossible without a replicated spec.
 
 ## Kubernetes example
 

@@ -11,10 +11,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -443,6 +445,131 @@ func TestStartAutoImportReconciler_RegistryHost(t *testing.T) {
 			}
 		})
 	}
+}
+
+// fakeSweeper stands in for the reconciler in the sweep loop.
+type fakeSweeper struct {
+	sweeps chan struct{}
+	stats  service.AutoImportReconcileStats
+	err    error
+}
+
+func (f *fakeSweeper) RunOnce(context.Context) (service.AutoImportReconcileStats, error) {
+	select {
+	case f.sweeps <- struct{}{}:
+	default:
+	}
+	return f.stats, f.err
+}
+
+func TestFirstSweepDelay(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		interval time.Duration
+		pick     func(n int64) int64
+		want     time.Duration
+	}{
+		{name: "lowest draw", interval: time.Minute, pick: func(int64) int64 { return 0 }, want: 0},
+		{name: "highest draw", interval: time.Minute, pick: func(n int64) int64 { return n - 1 }, want: time.Minute - 1},
+		{name: "middle draw", interval: time.Minute, pick: func(n int64) int64 { return n / 2 }, want: 30 * time.Second},
+		{name: "no interval", pick: func(int64) int64 { panic("randN called with no interval") }, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked int64
+			got := firstSweepDelay(tc.interval, func(n int64) int64 { asked = n; return tc.pick(n) })
+			if got != tc.want || (tc.interval > 0 && asked != int64(tc.interval)) {
+				t.Fatalf("firstSweepDelay = %v (asked randN for [0, %d)), want %v from [0, %d)", got, asked, tc.want, int64(tc.interval))
+			}
+		})
+	}
+	// rand.Int64N is the source in production: its draws stay in range.
+	for range 1000 {
+		if d := firstSweepDelay(5*time.Minute, rand.Int64N); d < 0 || d >= 5*time.Minute {
+			t.Fatalf("firstSweepDelay = %v, want within [0, 5m)", d)
+		}
+	}
+}
+
+// The first sweep comes after the drawn delay, not one whole interval after
+// start, so a fleet restarted together spreads its first sweeps out.
+func TestRunAutoImportSweeps(t *testing.T) {
+	waitSweep := func(t *testing.T, f *fakeSweeper, within time.Duration) bool {
+		t.Helper()
+		select {
+		case <-f.sweeps:
+			return true
+		case <-time.After(within):
+			return false
+		}
+	}
+	run := func(t *testing.T, f *fakeSweeper, interval time.Duration, randN func(int64) int64) (*syncBuffer, context.CancelFunc, chan struct{}) {
+		t.Helper()
+		var logs syncBuffer
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runAutoImportSweeps(ctx, slog.New(slog.NewTextHandler(&logs, nil)), f, interval, randN)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("sweep loop did not stop after cancel")
+			}
+		})
+		return &logs, cancel, done
+	}
+
+	t.Run("first sweep after the drawn delay, not after the interval", func(t *testing.T) {
+		f := &fakeSweeper{sweeps: make(chan struct{}, 8)}
+		var asked atomic.Int64
+		run(t, f, time.Hour, func(n int64) int64 { asked.Store(n); return 0 })
+		if !waitSweep(t, f, 5*time.Second) {
+			t.Fatal("no sweep within 5s with a zero delay and a one-hour interval")
+		}
+		if asked.Load() != int64(time.Hour) {
+			t.Fatalf("delay drawn from [0, %d), want [0, %d)", asked.Load(), int64(time.Hour))
+		}
+	})
+	t.Run("no sweep before the drawn delay; cancel stops the wait", func(t *testing.T) {
+		f := &fakeSweeper{sweeps: make(chan struct{}, 8)}
+		_, cancel, done := run(t, f, time.Hour, func(n int64) int64 { return n - 1 })
+		if waitSweep(t, f, 100*time.Millisecond) {
+			t.Fatal("swept before the drawn delay")
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("cancel did not end the first wait")
+		}
+	})
+	t.Run("then every interval, logging each sweep", func(t *testing.T) {
+		f := &fakeSweeper{sweeps: make(chan struct{}, 8), stats: service.AutoImportReconcileStats{Scanned: 1, Skipped: 1}}
+		logs, _, _ := run(t, f, 10*time.Millisecond, func(int64) int64 { return 0 })
+		for i := range 3 {
+			if !waitSweep(t, f, 5*time.Second) {
+				t.Fatalf("sweep %d did not come", i+1)
+			}
+		}
+		if !strings.Contains(logs.String(), `msg="auto-import reconcile sweep" scanned=1`) {
+			t.Fatalf("log %q, want the sweep line", logs.String())
+		}
+	})
+	t.Run("a failed sweep is logged and the loop goes on", func(t *testing.T) {
+		f := &fakeSweeper{sweeps: make(chan struct{}, 8), err: errors.New("store closed")}
+		logs, _, _ := run(t, f, 10*time.Millisecond, func(int64) int64 { return 0 })
+		for i := range 2 {
+			if !waitSweep(t, f, 5*time.Second) {
+				t.Fatalf("sweep %d did not come", i+1)
+			}
+		}
+		if !strings.Contains(logs.String(), "auto-import reconcile sweep failed") {
+			t.Fatalf("log %q, want the failure", logs.String())
+		}
+	})
 }
 
 // TestStartSnapshotPushReconciler_Enabled: a valid push config builds the
