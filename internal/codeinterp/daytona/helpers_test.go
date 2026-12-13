@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -248,6 +249,16 @@ func (e *testEnv) run(t *testing.T, first any) wsResult {
 
 func readAll(t *testing.T, conn *websocket.Conn, first any) wsResult {
 	t.Helper()
+	res, err := readToClose(conn, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+// readToClose is readAll for a goroutine, which must not call t.Fatal: it
+// returns the error instead.
+func readToClose(conn *websocket.Conn, first any) (wsResult, error) {
 	res := wsResult{subprotocol: conn.Subprotocol()}
 	var err error
 	switch first := first.(type) {
@@ -259,7 +270,7 @@ func readAll(t *testing.T, conn *websocket.Conn, first any) wsResult {
 		err = conn.WriteJSON(first)
 	}
 	if err != nil {
-		t.Fatal(err)
+		return res, err
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 	for {
@@ -267,14 +278,14 @@ func readAll(t *testing.T, conn *websocket.Conn, first any) wsResult {
 		if err != nil {
 			var ce *websocket.CloseError
 			if !errors.As(err, &ce) {
-				t.Fatalf("read: %v (frames %v)", err, res.frames)
+				return res, fmt.Errorf("read: %v (frames %v)", err, res.frames)
 			}
 			res.closeCode, res.closeReason = ce.Code, ce.Text
-			return res
+			return res, nil
 		}
 		var f map[string]any
 		if err := json.Unmarshal(data, &f); err != nil {
-			t.Fatalf("frame %q is not JSON", data)
+			return res, fmt.Errorf("frame %q is not JSON", data)
 		}
 		res.frames = append(res.frames, f)
 	}

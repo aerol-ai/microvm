@@ -273,24 +273,70 @@ func TestInterpreterLimitsOnWasm(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		// The fake interpreter never answers a run: the first holds the
-		// context, the next eight wait.
+		// context, the next eight wait. Each step waits for the state it
+		// needs. A fixed sleep used to stand in for that, and on a loaded
+		// runner the tenth run found a free place in the queue.
 		var wg sync.WaitGroup
 		t.Cleanup(wg.Wait)
 		t.Cleanup(cancel)
-		for i := 0; i < 1+8; i++ {
+		ended := make(chan error, 1+8)
+		run := func(ctx context.Context) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				_, _ = m.Run(ctx, info.ID, codeinterp.Request{Code: "x"}, nil, codeinterp.RunPolicy{InterruptOnCancel: true})
+				_, err := m.Run(ctx, info.ID, codeinterp.Request{Code: "x"}, nil, codeinterp.RunPolicy{InterruptOnCancel: true})
+				ended <- err
 			}()
 		}
-		time.Sleep(200 * time.Millisecond)
-		short, stop := context.WithTimeout(ctx, 2*time.Second)
+		// The first run starts the interpreter with the context held. The
+		// eight must come after it: the queue counts a run that is about
+		// to take a free context, so nine runs at once can refuse one of
+		// the nine.
+		run(ctx)
+		waitFor(t, "the first run to hold the context", func() bool {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			return len(e.streams) == 1
+		})
+		inQueue := make(chan struct{}, 8)
+		for i := 0; i < 8; i++ {
+			run(&queuedCtx{Context: ctx, queued: inQueue})
+		}
+		deadline := time.After(30 * time.Second)
+		for n := 0; n < 8; n++ {
+			select {
+			case <-inQueue:
+			case err := <-ended:
+				t.Fatalf("a run ended with %v while the queue filled", err)
+			case <-deadline:
+				t.Fatalf("%d of 8 runs in the queue after 30s", n)
+			}
+		}
+		// The queue is full, so the tenth run is refused before it looks at
+		// its context. The short deadline only matters when it is not
+		// refused: then the test fails fast. InterruptOnCancel makes the
+		// deadline end the run even if it took the context, where the fake
+		// interpreter would keep it for good.
+		short, stop := context.WithTimeout(ctx, 500*time.Millisecond)
 		defer stop()
-		if _, err := m.Run(short, info.ID, codeinterp.Request{Code: "x"}, nil, codeinterp.RunPolicy{}); !errors.Is(err, codeinterp.ErrQueueFull) {
+		if _, err := m.Run(short, info.ID, codeinterp.Request{Code: "x"}, nil, codeinterp.RunPolicy{InterruptOnCancel: true}); !errors.Is(err, codeinterp.ErrQueueFull) {
 			t.Fatalf("tenth run = %v, want ErrQueueFull", err)
 		}
 	})
+}
+
+// queuedCtx tells when a run is in its context's queue. Manager.Run counts
+// the run in the queue first, and only then waits on ctx.Done for the
+// context to be free. So the first call to Done means the run is counted.
+type queuedCtx struct {
+	context.Context
+	once   sync.Once
+	queued chan<- struct{}
+}
+
+func (c *queuedCtx) Done() <-chan struct{} {
+	c.once.Do(func() { c.queued <- struct{}{} })
+	return c.Context.Done()
 }
 
 func TestInterpreterSettings(t *testing.T) {

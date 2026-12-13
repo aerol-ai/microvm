@@ -806,6 +806,88 @@ func TestQueuedRunOfGoneClientDoesNotStart(t *testing.T) {
 	}
 }
 
+// doneProbe records how many runs the context's queue counts the first
+// time anything calls Done on it.
+type doneProbe struct {
+	context.Context
+	once  sync.Once
+	count func() int32
+	seen  chan int32
+}
+
+func (c *doneProbe) Done() <-chan struct{} {
+	c.once.Do(func() { c.seen <- c.count() })
+	return c.Context.Done()
+}
+
+// Run must count a run in its context's queue before it calls ctx.Done. A
+// WASM test (queuedCtx in internal/runtime/wasm) reads the first Done call
+// as "this run is counted" to know when the queue is full. A
+// context.WithCancel, WithTimeout or AfterFunc on ctx, or an early select
+// on ctx.Done, placed before the count would quietly break that test's
+// wait; here it fails.
+func TestRunCountsBeforeItCallsDone(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		busy bool // another run holds the context, so this one waits
+	}{
+		{"free context", false},
+		{"busy context", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := &fakeLauncher{}
+			m := newTestManager(t, l, nil)
+			info, _ := m.Create(context.Background(), "python", "")
+			e, err := m.lookup(info.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var holder *fakeKernel
+			first := make(chan struct{})
+			if tc.busy {
+				go func() {
+					defer close(first)
+					_, _ = m.Run(context.Background(), info.ID, Request{Code: "sleep"}, func(Event) {}, RunPolicy{})
+				}()
+				waitFor(t, func() bool {
+					l.mu.Lock()
+					defer l.mu.Unlock()
+					return len(l.launched) == 1 && l.launched[0].runCount() == 1
+				})
+				holder = l.launched[0]
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			probe := &doneProbe{Context: ctx, count: e.waiting.Load, seen: make(chan int32, 1)}
+			ended := make(chan error, 1)
+			go func() {
+				_, err := m.Run(probe, info.ID, Request{Code: "x"}, func(Event) {}, RunPolicy{InterruptOnCancel: true})
+				ended <- err
+			}()
+			select {
+			case n := <-probe.seen:
+				if n < 1 {
+					t.Errorf("Run called ctx.Done with %d runs counted; it must count the run first", n)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Run never called ctx.Done")
+			}
+			if !tc.busy {
+				if err := <-ended; err != nil {
+					t.Fatalf("run on a free context = %v", err)
+				}
+				return
+			}
+			cancel()
+			if err := <-ended; !errors.Is(err, context.Canceled) {
+				t.Fatalf("waiting run after cancel = %v, want context.Canceled", err)
+			}
+			_ = holder.Interrupt()
+			<-first
+		})
+	}
+}
+
 func TestRunPolicyInterruptHitsOnlyItsRun(t *testing.T) {
 	l := &fakeLauncher{}
 	m := newTestManager(t, l, nil)
