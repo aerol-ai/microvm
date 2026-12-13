@@ -64,6 +64,7 @@ type releaseJob struct {
 	TimeoutMinutes  any    `yaml:"timeout-minutes"`
 	Steps           []struct {
 		Name            string `yaml:"name"`
+		If              string `yaml:"if"`
 		Shell           string `yaml:"shell"`
 		Run             string `yaml:"run"`
 		ContinueOnError any    `yaml:"continue-on-error"`
@@ -217,9 +218,11 @@ var releaseJobsBeforeTests = map[string]string{
 	"guest-kernel": "it builds and checks the Nitro guest and hands it over as artifacts, with contents: read; the release job waits for it",
 }
 
-// statusFunction is a status check in an if: expression. With one, a job
-// runs even when a job it needs failed or was skipped.
-var statusFunction = regexp.MustCompile(`\b(always|failure|cancelled)\s*\(`)
+// statusFunction is a status check in an if: expression. An if: with none
+// gets success() && added in front, so the job is skipped when a job it
+// needs failed. An if: with one does not, so even success() can let the job
+// run then: `success() || x` runs it whenever x holds.
+var statusFunction = regexp.MustCompile(`\b(success|always|failure|cancelled)\s*\(`)
 
 // TestReleasePublishesOnlyAfterBothTestJobs: the release's Go tests run in
 // two jobs at the same time (TestReleaseRunsSafetyInAJobOfItsOwn). A job
@@ -227,9 +230,11 @@ var statusFunction = regexp.MustCompile(`\b(always|failure|cancelled)\s*\(`)
 // the release while the other one still runs, or after it failed. So every
 // job but the two test jobs and releaseJobsBeforeTests needs both, directly
 // or through a job it needs. No such job has a status function in its if:
-// (always(), failure(), cancelled()), which would run it when a test job
-// failed. And no test job or step has continue-on-error, which would let a
-// failed test pass its job.
+// (success(), always(), failure(), cancelled()), which can run it when a
+// test job failed. No test job or step has continue-on-error, which would
+// let a failed test pass its job. And no go test step has an if: (it could
+// skip the tests) or a | on its go test line (|| true, or a pipe without
+// pipefail, would hide a failed test).
 func TestReleasePublishesOnlyAfterBothTestJobs(t *testing.T) {
 	jobs := readReleaseJobs(t)
 	r := findReleaseGoTests(t, jobs)
@@ -275,7 +280,7 @@ func TestReleasePublishesOnlyAfterBothTestJobs(t *testing.T) {
 			}
 		}
 		if statusFunction.MatchString(jobs[id].If) {
-			t.Errorf("release.yml job %s has if: %q; a status function there runs it even when a test job failed", id, jobs[id].If)
+			t.Errorf("release.yml job %s has if: %q; a status function there can run it when a test job failed: leave it out, and GitHub adds success() &&", id, jobs[id].If)
 		}
 	}
 	if gated == 0 {
@@ -289,6 +294,15 @@ func TestReleasePublishesOnlyAfterBothTestJobs(t *testing.T) {
 			if v := s.ContinueOnError; v != nil && v != false {
 				t.Errorf("release.yml test job %s, step %q, has continue-on-error %v: a failed test would not stop the release", tj, s.Name, v)
 			}
+		}
+	}
+	for _, c := range r.all {
+		s := jobs[c.job].Steps[c.step]
+		if s.If != "" {
+			t.Errorf("release.yml job %s, step %q, runs %q under if: %q; the step could be skipped and the release go on with its tests not run", c.job, s.Name, c.line, s.If)
+		}
+		if strings.Contains(c.line, "|") {
+			t.Errorf("release.yml job %s, step %q: %q has a |; || or a pipe can hide a failed test from the step", c.job, s.Name, c.line)
 		}
 	}
 }

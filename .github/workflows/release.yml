@@ -120,10 +120,11 @@ jobs:
   # go test's default 10 minutes. test.yml's installer-and-harness job runs
   # it with two small packages in 13-16 minutes. As a step after the
   # coverage run it made the test job that much longer. A job of its own
-  # runs it at the same time, on a second runner, with its own limit (25m
-  # in test.yml); its name says which part failed. 30m is 1.9 times the
-  # slowest run. It needs Go only and reports no coverage. Every job that waits for test waits for this
-  # one too, so nothing is built or published unless both pass
+  # runs it at the same time, on a second runner, with its own go test
+  # -timeout (30m here; 25m in test.yml); its name says which part failed.
+  # 30m is 1.9 times the slowest run. It needs Go only and reports no
+  # coverage. Every job that waits for test waits for this one too, so
+  # nothing is built or published unless both pass
   # (integration-tests/safety TestReleasePublishesOnlyAfterBothTestJobs).
   safety:
     name: Test - harness safety
