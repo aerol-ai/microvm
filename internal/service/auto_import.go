@@ -161,12 +161,18 @@ type importBody struct {
 // these keys; an older reading here expected "status" and "registry_ref",
 // which AOCR never sent, so every import was read as a failure.
 // target_ref is "cluster/<cluster_id>/_imported/<host>/<repo>:<tag><suffix>",
-// a repository path with no registry host.
+// a repository path with no registry host. digest is the copy's manifest
+// digest.
 type importResponse struct {
 	Imported       bool   `json:"imported"`
 	AlreadyPresent bool   `json:"already_present"`
 	TargetRef      string `json:"target_ref"`
+	Digest         string `json:"digest"`
 }
+
+// aocrDefaultTargetTagSuffix is the suffix ImportAPI.ts adds to the tag
+// when the request sends none (its DEFAULT_TAG_SUFFIX).
+const aocrDefaultTargetTagSuffix = "--idle-90d"
 
 // Import calls the AOCR ImportAPI once. Idempotent on (upstream_digest,
 // cluster_id, target_tag): re-posting an already-imported sandbox returns
@@ -223,7 +229,12 @@ func (a *AutoImporter) Import(ctx context.Context, req AutoImportRequest) (AutoI
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
 		return AutoImportResult{}, fmt.Errorf("auto-import: decode response: %w", err)
 	}
-	ref, err := a.importedRegistryRef(parsed.TargetRef)
+	// AOCR's two success replies set one of these. A body that sets neither
+	// did not import anything, whatever ref it names.
+	if !parsed.Imported && !parsed.AlreadyPresent {
+		return AutoImportResult{}, fmt.Errorf("auto-import: AOCR returned HTTP %d with neither imported nor already_present set", resp.StatusCode)
+	}
+	ref, err := a.importedRegistryRef(body, parsed)
 	if err != nil {
 		return AutoImportResult{}, err
 	}
@@ -233,21 +244,33 @@ func (a *AutoImporter) Import(ctx context.Context, req AutoImportRequest) (AutoI
 	}, nil
 }
 
-// importedRegistryRef turns AOCR's target_ref into the full ref the sandbox
-// spec keeps. The ref goes onto the spec, so a wrong one from an AOCR bug
-// must not point this sandbox at another cluster's space or a tenant's
-// snapshots: it must sit under this cluster's own imported path, with no
-// empty, "." or ".." segment (a proxy that cleans the path could
-// otherwise walk out of it).
-func (a *AutoImporter) importedRegistryRef(targetRef string) (string, error) {
-	targetRef = strings.TrimSpace(targetRef)
-	prefix := "cluster/" + strings.TrimSpace(a.cfg.ClusterID) + "/_imported/"
-	rest, ok := strings.CutPrefix(targetRef, prefix)
-	if !ok || rest == "" || strings.ContainsAny(rest, " \t\r\n") ||
-		slices.ContainsFunc(strings.Split(rest, "/"), func(seg string) bool {
-			return seg == "" || seg == "." || seg == ".."
-		}) {
-		return "", fmt.Errorf("auto-import: AOCR returned target_ref %q, want one under %q", targetRef, prefix)
+// importedRegistryRef checks AOCR's reply against the request it answers and
+// turns target_ref into the full ref the sandbox spec keeps.
+//
+// AOCR builds target_ref from the request alone, so it must be exactly
+// "cluster/<cluster id>/_imported/<host>/<repo>:<tag><suffix>" for what was
+// sent: the host lower-cased, as AOCR files it, and the suffix the one sent
+// or AOCR's default. The ref goes onto the replicated spec, and "_imported"
+// is shared by every tenant of the cluster, so a reply that names any other
+// image (another tenant's, another cluster's, a snapshot) is an AOCR bug and
+// is refused. So is a digest other than the one asked for. No segment may be
+// empty, "." or "..", even one the request carried: a proxy that cleans the
+// path could otherwise walk out of the imported space.
+func (a *AutoImporter) importedRegistryRef(sent importBody, got importResponse) (string, error) {
+	suffix := sent.TargetTagSuffix
+	if suffix == "" {
+		suffix = aocrDefaultTargetTagSuffix
+	}
+	want := "cluster/" + sent.ClusterID + "/_imported/" + strings.ToLower(sent.UpstreamHost) +
+		"/" + sent.UpstreamRepo + ":" + sent.UpstreamTag + suffix
+	targetRef := strings.TrimSpace(got.TargetRef)
+	if targetRef != want || slices.ContainsFunc(strings.Split(targetRef, "/"), func(seg string) bool {
+		return seg == "" || seg == "." || seg == ".."
+	}) {
+		return "", fmt.Errorf("auto-import: AOCR returned target_ref %q, want %q", got.TargetRef, want)
+	}
+	if d := strings.TrimSpace(got.Digest); d != "" && !strings.EqualFold(d, sent.UpstreamDigest) {
+		return "", fmt.Errorf("auto-import: AOCR returned digest %q for target_ref %q, want %q", got.Digest, targetRef, sent.UpstreamDigest)
 	}
 	return strings.TrimSpace(a.cfg.RegistryHost) + "/" + targetRef, nil
 }

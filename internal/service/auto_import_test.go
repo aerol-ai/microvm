@@ -116,37 +116,69 @@ func TestAutoImporter_ImportSuccess(t *testing.T) {
 }
 
 // The fake AOCR answers with the bodies ImportAPI.ts sends, written out as
-// raw JSON so the test pins the wire keys, not this package's struct.
+// raw JSON so the test pins the wire keys, not this package's struct. Every
+// row asks for ghcr.io/org/app:latest at dgst with the suffix "--idle-90d"
+// unless it says otherwise.
 func TestAutoImporter_DecodesAOCRReply(t *testing.T) {
 	const dgst = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	const ref = "aocr.aerol.ai/cluster/cl-prod-us-east/_imported/ghcr.io/org/app:latest--idle-90d"
-	reply := func(imported, already bool, targetRef string) string {
+	const otherDgst = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	const target = "cluster/cl-prod-us-east/_imported/ghcr.io/org/app:latest--idle-90d"
+	const ref = "aocr.aerol.ai/" + target
+	replyWith := func(imported, already bool, targetRef, digest string) string {
 		return fmt.Sprintf(`{"imported":%t,"already_present":%t,"target_repository":"cluster/cl-prod-us-east/_imported/ghcr.io/org/app","target_tag":"latest--idle-90d","target_ref":%q,"digest":%q}`,
-			imported, already, targetRef, dgst)
+			imported, already, targetRef, digest)
 	}
+	reply := func(imported, already bool, targetRef string) string {
+		return replyWith(imported, already, targetRef, dgst)
+	}
+	sameName := AutoImportRequest{UpstreamHost: "ghcr.io", UpstreamRepo: "org/app", UpstreamTag: "latest", UpstreamDigest: dgst}
 	for _, tc := range []struct {
-		name        string
-		status      int
-		body        string
+		name   string
+		status int
+		body   string
+		// req is the request when set; sameName otherwise.
+		req AutoImportRequest
+		// suffix is the configured suffix when set; "none" sends none.
+		suffix      string
 		wantRef     string
 		wantPresent bool
 		wantErr     string
 	}{
-		{name: "imported", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/ghcr.io/org/app:latest--idle-90d"), wantRef: ref},
-		{name: "already present", status: http.StatusOK, body: reply(false, true, "cluster/cl-prod-us-east/_imported/ghcr.io/org/app:latest--idle-90d"), wantRef: ref, wantPresent: true},
-		{name: "spaces around target_ref", status: http.StatusOK, body: reply(false, true, " cluster/cl-prod-us-east/_imported/ghcr.io/org/app:latest--idle-90d "), wantRef: ref, wantPresent: true},
-		// The reply sandboxd used to expect. AOCR never sent it, and it
-		// has no target_ref.
-		{name: "old status and registry_ref keys", status: http.StatusCreated, body: `{"status":"imported","registry_ref":"` + ref + `"}`, wantErr: "target_ref"},
+		{name: "imported", status: http.StatusCreated, body: reply(true, false, target), wantRef: ref},
+		{name: "already present", status: http.StatusOK, body: reply(false, true, target), wantRef: ref, wantPresent: true},
+		{name: "spaces around target_ref", status: http.StatusOK, body: reply(false, true, " "+target+" "), wantRef: ref, wantPresent: true},
+		{name: "no digest in the reply", status: http.StatusCreated, body: `{"imported":true,"already_present":false,"target_ref":"` + target + `"}`, wantRef: ref},
+		{name: "digest in another case", status: http.StatusCreated, body: replyWith(true, false, target, strings.ToUpper(dgst)), wantRef: ref},
+		// AOCR files the host lower-cased.
+		{name: "upper-case host asked for", status: http.StatusCreated, body: reply(true, false, target), req: AutoImportRequest{UpstreamHost: "GHCR.IO", UpstreamRepo: "org/app", UpstreamTag: "latest", UpstreamDigest: dgst}, wantRef: ref},
+		{name: "no suffix sent, AOCR's default", status: http.StatusCreated, body: reply(true, false, target), suffix: "none", wantRef: ref},
+		{name: "own suffix", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/ghcr.io/org/app:latest--keep-7d"), suffix: "--keep-7d", wantRef: "aocr.aerol.ai/cluster/cl-prod-us-east/_imported/ghcr.io/org/app:latest--keep-7d"},
+		// The reply sandboxd used to expect. AOCR never sent it.
+		{name: "old status and registry_ref keys", status: http.StatusCreated, body: `{"status":"imported","registry_ref":"` + ref + `"}`, wantErr: "neither imported nor already_present"},
+		{name: "neither imported nor already present", status: http.StatusCreated, body: reply(false, false, target), wantErr: "neither imported nor already_present"},
 		{name: "no target_ref", status: http.StatusCreated, body: `{"imported":true,"already_present":false}`, wantErr: "target_ref"},
 		{name: "another cluster", status: http.StatusCreated, body: reply(true, false, "cluster/cl-other/_imported/ghcr.io/org/app:latest--idle-90d"), wantErr: "target_ref"},
 		{name: "cluster id that only starts the same", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east-2/_imported/ghcr.io/org/app:latest--idle-90d"), wantErr: "target_ref"},
 		{name: "this cluster's snapshots", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/snapshots/tenant-ab/app:latest"), wantErr: "target_ref"},
+		// "_imported" is shared by every tenant of the cluster.
+		{name: "another tenant's image", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/ghcr.io/other-tenant/private:v1--idle-90d"), wantErr: "target_ref"},
+		{name: "another host", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/quay.io/org/app:latest--idle-90d"), wantErr: "target_ref"},
+		{name: "a repo that only starts the same", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/ghcr.io/org/app-private:latest--idle-90d"), wantErr: "target_ref"},
+		{name: "a repo below the one asked for", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/ghcr.io/org/app/private:latest--idle-90d"), wantErr: "target_ref"},
+		{name: "another tag", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/ghcr.io/org/app:v2--idle-90d"), wantErr: "target_ref"},
+		{name: "no suffix", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/ghcr.io/org/app:latest"), wantErr: "target_ref"},
+		{name: "another suffix than sent", status: http.StatusCreated, body: reply(true, false, target), suffix: "--keep-7d", wantErr: "target_ref"},
+		{name: "another suffix than AOCR's default", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/ghcr.io/org/app:latest--keep-7d"), suffix: "none", wantErr: "target_ref"},
+		{name: "another digest", status: http.StatusCreated, body: replyWith(true, false, target, otherDgst), wantErr: "digest"},
+		{name: "already present at another digest", status: http.StatusOK, body: replyWith(false, true, target, otherDgst), wantErr: "digest"},
+		// AOCR refuses such a repo, but a buggy one that echoed it back must
+		// not get it onto the spec either.
+		{name: "walks out with .. as asked", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/ghcr.io/org/../../snapshots/app:latest--idle-90d"), req: AutoImportRequest{UpstreamHost: "ghcr.io", UpstreamRepo: "org/../../snapshots/app", UpstreamTag: "latest", UpstreamDigest: dgst}, wantErr: "target_ref"},
 		{name: "walks out with ..", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/../../cl-other/snapshots/app:latest"), wantErr: "target_ref"},
 		{name: "empty segment", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported//app:latest"), wantErr: "target_ref"},
 		{name: "prefix only", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/"), wantErr: "target_ref"},
 		{name: "space inside", status: http.StatusCreated, body: reply(true, false, "cluster/cl-prod-us-east/_imported/ghcr.io/org/app:latest other"), wantErr: "target_ref"},
-		{name: "host in front", status: http.StatusCreated, body: reply(true, false, "evil.example/cluster/cl-prod-us-east/_imported/ghcr.io/org/app:latest"), wantErr: "target_ref"},
+		{name: "host in front", status: http.StatusCreated, body: reply(true, false, "evil.example/"+target), wantErr: "target_ref"},
 		{name: "not JSON", status: http.StatusCreated, body: `imported`, wantErr: "decode"},
 		{name: "refused request", status: http.StatusBadRequest, body: `{"error":"invalid upstream_tag"}`, wantErr: "HTTP 400"},
 		{name: "mount failed", status: http.StatusBadGateway, body: `{"error":"mount_failed"}`, wantErr: "HTTP 502"},
@@ -159,13 +191,23 @@ func TestAutoImporter_DecodesAOCRReply(t *testing.T) {
 				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer srv.Close()
-			imp, err := NewAutoImporter(validImportCfg(srv.URL))
+			cfg := validImportCfg(srv.URL)
+			switch tc.suffix {
+			case "":
+			case "none":
+				cfg.RetentionSuffix = ""
+			default:
+				cfg.RetentionSuffix = tc.suffix
+			}
+			imp, err := NewAutoImporter(cfg)
 			if err != nil {
 				t.Fatalf("NewAutoImporter: %v", err)
 			}
-			res, err := imp.Import(context.Background(), AutoImportRequest{
-				UpstreamHost: "ghcr.io", UpstreamRepo: "org/app", UpstreamTag: "latest", UpstreamDigest: dgst,
-			})
+			req := tc.req
+			if req == (AutoImportRequest{}) {
+				req = sameName
+			}
+			res, err := imp.Import(context.Background(), req)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want one containing %q (result %+v)", err, tc.wantErr, res)
