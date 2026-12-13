@@ -763,6 +763,9 @@ func (a *app) applyCluster(ctx context.Context, c *commonFlags, t upgradeTarget,
 	if err != nil {
 		return a.fail(c, err, exitError)
 	}
+	if status == http.StatusCreated {
+		a.warnEarlyPause(ro, o.pauseAfter)
+	}
 	if !o.wait {
 		if o.output != "" {
 			a.printValue(o.output, ro)
@@ -782,6 +785,26 @@ func (a *app) applyCluster(ctx context.Context, c *commonFlags, t upgradeTarget,
 		a.progress(c, "aerolvm: rollout %s to %s is already %s", ro.ID, ro.TargetVersion, ro.State)
 	}
 	return a.waitRollout(ctx, c, t.conn, ro, false, o.output)
+}
+
+// warnEarlyPause says when --pause-after already counts enough workers:
+// the leader counts a worker that runs the target as done from the start
+// (workersDone), so its one pause comes before any restart. ro is the
+// leader's new record; a worker is a node with a batch.
+func (a *app) warnEarlyPause(ro upgradewire.Rollout, pauseAfter int) {
+	if pauseAfter <= 0 {
+		return
+	}
+	done := 0
+	for _, n := range ro.Nodes {
+		if n.Batch > 0 && n.State == upgradewire.NodeDone {
+			done++
+		}
+	}
+	if done >= pauseAfter {
+		a.note("aerolvm: %d worker(s) already run %s, and --pause-after %d counts them: the canary pause will come before any restart. After you resume, it does not pause again.",
+			done, ro.TargetVersion, pauseAfter)
+	}
 }
 
 // rolloutEnd says whether a rollout followed by --wait has ended, and how.
@@ -1104,7 +1127,7 @@ func (a *app) printSkipped(ro upgradewire.Rollout, skipped []upgradewire.Rollout
 	prev := dash(ro.PreviousVersion)
 	switch {
 	case ro.Direction == upgradewire.DirectionRollback && rolledBack:
-		fmt.Fprintf(a.stdout, "\nSkipped nodes were down during the rollback. Each stays cordoned until it runs %s again. For each one:\n", prev)
+		fmt.Fprintf(a.stdout, "\nSkipped nodes were down when staging started or when their turn came. Each stays cordoned until it runs %s again. For each one:\n", prev)
 		fmt.Fprintf(a.stdout, "  start it again. If it runs %s, the leader uncordons it. If it runs %s, first run on it: sudo sandboxd upgrade node %s --rollback; or\n", prev, ro.TargetVersion, prev)
 	case ro.Direction == upgradewire.DirectionRollback:
 		fmt.Fprintln(a.stdout, "\nSkipped nodes were down when staging started or when their turn came. The rollback does not wait for them. For each one:")

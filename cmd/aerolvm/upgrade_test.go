@@ -386,6 +386,34 @@ func TestUpgradeClusterApplyWaitPauseResumeFinalize(t *testing.T) {
 	}
 }
 
+// apply says when --pause-after already counts enough workers on the
+// target, as the leader then pauses before any restart. It reads the
+// leader's new record, so it says it only for a rollout it started.
+func TestUpgradeClusterApplySaysThePauseComesFirst(t *testing.T) {
+	const warn = "aerolvm: 1 worker(s) already run v0.6.13, and --pause-after 1 counts them: the canary pause will come before any restart. After you resume, it does not pause again."
+	dir, _ := distDir(t, "v0.6.13", true)
+	for _, tc := range []struct {
+		pauseAfter string
+		want       bool
+	}{{"1", true}, {"2", false}, {"0", false}} {
+		f := newFakeUpgrade(t, true, "v0.6.12")
+		stdFleet(f, "v0.6.12")
+		f.member("wkr-3")["version"] = "v0.6.13"
+		h := upgradeHarness(t, f)
+		code := h.run("upgrade", "apply", "v0.6.13", "--from", dir, "--pause-after", tc.pauseAfter)
+		if code != exitOK || strings.Contains(h.stderr.String(), "canary pause will come before") != tc.want {
+			t.Fatalf("--pause-after %s = %d, stderr %q; want the warning: %v", tc.pauseAfter, code, h.stderr.String(), tc.want)
+		}
+		if tc.want && !strings.Contains(h.stderr.String(), warn) {
+			t.Fatalf("stderr %q, want %q", h.stderr.String(), warn)
+		}
+		// The same apply again finds the rollout it started: no new record, no warning.
+		if code := h.run("upgrade", "apply", "v0.6.13", "--from", dir, "--pause-after", tc.pauseAfter); code != exitOK || strings.Contains(h.stderr.String(), "canary pause") {
+			t.Fatalf("apply again = %d %q", code, h.stderr.String())
+		}
+	}
+}
+
 // A rollback from the canary pause, in the leader's order (stepTier in
 // internal/cluster/rollout_driver.go): the workers first, where the two
 // never upgraded are done at once with no restart and then the canary
