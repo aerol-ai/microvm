@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -164,9 +165,10 @@ func TestFetchSandboxAuditCarriedFromPeerFailures(t *testing.T) {
 			t.Fatalf("%s: a peer with no address = %v", name, err)
 		}
 	}
-	// downAddr, not a freed port, which another test's server can take.
-	if _, err := fetchSandboxAuditFromPeer(context.Background(), http.DefaultClient, "", "self", "http://"+downAddr, "sb", 1, "", "", "", "", true); err == nil {
-		t.Fatal("a peer that does not answer answered")
+	// downAddr, not a freed port: a server that took the port would
+	// answer, and this would test a status error.
+	if _, err := fetchSandboxAuditFromPeer(context.Background(), http.DefaultClient, "", "self", "http://"+downAddr, "sb", 1, "", "", "", "", true); !errors.Is(err, ErrPeerUnavailable) || !neverReachedPeer(err) || strings.Contains(fmt.Sprint(err), "peer returned") {
+		t.Fatalf("a peer that is down = %v, want a dial error", err)
 	}
 	if _, err := fetchSandboxAuditFromPeer(context.Background(), http.DefaultClient, "", "self", "http://bad\x7fhost", "sb", 1, "", "", "", "", true); err == nil {
 		t.Fatal("a peer address that is not a URL was asked")
