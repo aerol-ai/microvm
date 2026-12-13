@@ -42,12 +42,7 @@ func TestIsPeerTLSFailure(t *testing.T) {
 	mutual.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
 	mutual.StartTLS()
 	defer mutual.Close()
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	closedURL := "https://" + closed.Addr().String()
-	closed.Close()
+	closedURL := "https://" + downAddr
 	trusting := tlsSrv.Client()
 	plain := &http.Client{Timeout: 5 * time.Second} // trusts only the system roots
 
@@ -118,12 +113,7 @@ func TestLeaderForwardTLSFailureIsNotALeaderChange(t *testing.T) {
 	}
 
 	// A leader that went away: "not leader", retried until a leader answers.
-	gone, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	goneURL := "https://" + gone.Addr().String() + InternalAPIPath
-	gone.Close()
+	goneURL := "https://" + downAddr + InternalAPIPath
 	calls = 0
 	err = whileLeaderUnavailable(t, func() error {
 		calls++

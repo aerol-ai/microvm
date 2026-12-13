@@ -159,12 +159,7 @@ func TestInternalTransportBoundsDeadPeers(t *testing.T) {
 // dropped the connection does not, since it may have applied it.
 func TestNeverReachedPeerSeesThroughTheHTTPClient(t *testing.T) {
 	t.Parallel()
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	refused := closed.Addr().String()
-	_ = closed.Close()
+	refused := downAddr
 
 	took := make(chan struct{}, 4)
 	dropper := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -180,7 +175,7 @@ func TestNeverReachedPeerSeesThroughTheHTTPClient(t *testing.T) {
 	defer dropper.Close()
 
 	client := &http.Client{Transport: newInternalTransport(nil), Timeout: 5 * time.Second}
-	_, err = client.Post("http://"+refused+"/apply", "application/json", nil)
+	_, err := client.Post("http://"+refused+"/apply", "application/json", nil)
 	if !neverReachedPeer(err) {
 		t.Fatalf("refused connect: neverReachedPeer(%v) = false, want true", err)
 	}
