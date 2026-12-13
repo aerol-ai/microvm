@@ -134,16 +134,7 @@ func ParseRegistryRepo(ref string) (RegistryRepo, bool) {
 		return RegistryRepo{}, false
 	}
 	host, rest := splitHostRepo(name)
-	digest := ""
-	if at := strings.IndexByte(rest, '@'); at >= 0 {
-		digest = rest[at+1:]
-		rest = rest[:at]
-	}
-	tag := ""
-	if colon := strings.LastIndexByte(rest, ':'); colon > strings.LastIndexByte(rest, '/') {
-		tag = rest[colon+1:]
-		rest = rest[:colon]
-	}
+	rest, tag, digest := splitRepoRefTag(rest)
 	dockerHub := host == "" || host == "docker.io" || host == "index.docker.io"
 	if dockerHub && !strings.Contains(rest, "/") {
 		rest = "library/" + rest

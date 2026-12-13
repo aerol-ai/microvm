@@ -285,14 +285,15 @@ func autoImportRequestFromSpec(spec *models.CreateSandboxRequest) (AutoImportReq
 // import authoritative; the tag only names the cluster's copy. All three
 // are "" when the ref names no upstream to import from.
 //
-// A name with no tag and no digest gets the tag "latest". Every engine
-// reads such a name as the same name at "latest", so it is sent the way
-// "ghcr.io/org/app:latest" already is. AOCR refuses an import with no tag,
-// so with none the reconciler would ask again on every sweep and never
-// import. A digest alone keeps no tag: the caller named no tag, and
-// AOCR files the copy under the tag it is sent (moving that tag if it
-// points elsewhere), so "latest" there could label content upstream's
-// "latest" never was.
+// A name with no tag and no digest gets the tag "latest". AOCR refuses an
+// import with no tag, so with none the reconciler would ask again on every
+// sweep and never import. The tag is only a label: every request carries
+// the create's digest, and neither the pull nor AOCR checks that upstream
+// "latest" points at it, the same as for a tag the caller writes. "latest"
+// is used because Docker reads it into a bare name, so the caller did name
+// it, and the request is the one "ghcr.io/org/app:latest" already sends.
+// A digest alone names no tag, so it keeps none: "latest" there would be a
+// tag the caller never wrote.
 //
 // It reads the ref with docker.ParseRegistryRepo, the one reading the
 // pull, its credential and the tenant checks share, so a ref names the
@@ -319,16 +320,12 @@ func parseUpstreamFromRegistryRef(registryRef, image string) (host, repo, tag st
 	}
 	tag = ref.Tag
 	if tag == "" && ref.Digest == "" {
-		tag = implicitImageTag
+		tag = docker.DefaultImageTag
 	}
 	// Hosts are case-insensitive. The mirror matches them that way and AOCR
 	// files an import under the lower-case host, so send that.
 	return strings.ToLower(ref.Host), ref.Path, tag
 }
-
-// implicitImageTag is the tag Docker, containerd and skopeo read into a
-// name written with no tag and no digest.
-const implicitImageTag = "latest"
 
 // AutoImportDisabledError is returned by callsites that want to distinguish
 // "feature off" from "feature on, but failed". main() can switch on it to

@@ -380,6 +380,8 @@ func TestAutoImportRequestFromSpecRefShapes(t *testing.T) {
 		// No tag and no digest: every engine reads the name at "latest", so
 		// that is the tag sent. AOCR refuses an import with no tag.
 		{name: "localhost", ref: "localhost/team/app", ok: true, host: "localhost", repo: "team/app", tag: "latest"},
+		// The ":" of a port is never a tag.
+		{name: "localhost with port, no tag", ref: "localhost:5000/app", ok: true, host: "localhost:5000", repo: "app", tag: "latest"},
 		{name: "host and port", ref: "reg.example.com:5000/team/app:1.0", ok: true, host: "reg.example.com:5000", repo: "team/app", tag: "1.0"},
 		{name: "name only", ref: "ghcr.io/org/app", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},
 		{name: "name with latest written", ref: "ghcr.io/org/app:latest", ok: true, host: "ghcr.io", repo: "org/app", tag: "latest"},

@@ -1265,7 +1265,7 @@ func withDefaultTag(imageRef string) string {
 	if err != nil || !reference.IsNameOnly(named) {
 		return imageRef
 	}
-	return imageRef + ":latest"
+	return imageRef + ":" + DefaultImageTag
 }
 
 func (c *Client) pullImage(ctx context.Context, imageRef string, auth *models.RegistryAuth) error {
