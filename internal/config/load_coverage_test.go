@@ -233,6 +233,28 @@ func TestLoad_ValidationErrors(t *testing.T) {
 			want: "SB_AUTO_IMPORT_RECONCILE_INTERVAL must be > 0",
 		},
 		{
+			name: "auto import with both AOCR registry hosts cleared",
+			env: map[string]string{
+				"SB_AUTO_IMPORT_ENABLED":          "true",
+				"SB_AUTO_IMPORT_HOOKS_URL":        "https://hooks.example.com",
+				"SB_AUTO_IMPORT_CLUSTER_ID":       "cluster-1",
+				"SB_AUTO_IMPORT_CLUSTER_PAT_PATH": "/tmp/pat",
+				"SB_IMAGE_DISTRIBUTION_AOCR_HOST": envClearSentinel,
+			},
+			want: "SB_MIRROR_PUSH_HOST or SB_IMAGE_DISTRIBUTION_AOCR_HOST must name the AOCR registry host",
+		},
+		{
+			name: "auto import with an AOCR registry host that is a URL",
+			env: map[string]string{
+				"SB_AUTO_IMPORT_ENABLED":          "true",
+				"SB_AUTO_IMPORT_HOOKS_URL":        "https://hooks.example.com",
+				"SB_AUTO_IMPORT_CLUSTER_ID":       "cluster-1",
+				"SB_AUTO_IMPORT_CLUSTER_PAT_PATH": "/tmp/pat",
+				"SB_MIRROR_PUSH_HOST":             "https://aocr.example.com",
+			},
+			want: "SB_MIRROR_PUSH_HOST or SB_IMAGE_DISTRIBUTION_AOCR_HOST must name the AOCR registry host",
+		},
+		{
 			name: "snapshot push reconcile interval must be positive",
 			env: map[string]string{
 				"SB_SNAPSHOT_PUSH_ENABLED":            "true",
@@ -509,6 +531,26 @@ func TestLoad_OTELEndpointEnablesExporters(t *testing.T) {
 	if !cfg.OTELMetricsEnabled || !cfg.OTELTracesEnabled {
 		t.Fatalf("expected OTEL exporters enabled by generic endpoint, got metrics=%v traces=%v",
 			cfg.OTELMetricsEnabled, cfg.OTELTracesEnabled)
+	}
+}
+
+// The imported, pushed and pulled cluster artifacts all name one registry
+// host: the push host, else the AOCR image-distribution host.
+func TestConfigAOCRRegistryHost(t *testing.T) {
+	for _, tc := range []struct {
+		name, push, aocr, want string
+	}{
+		{name: "push host wins", push: "push.example", aocr: "aocr.example", want: "push.example"},
+		{name: "falls back to the AOCR host", aocr: "aocr.example", want: "aocr.example"},
+		{name: "blank push host falls back", push: "  ", aocr: " aocr.example ", want: "aocr.example"},
+		{name: "push host trimmed", push: " push.example ", want: "push.example"},
+		{name: "neither", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := (Config{MirrorPushHost: tc.push, ImageDistributionAOCRHost: tc.aocr}).AOCRRegistryHost(); got != tc.want {
+				t.Fatalf("AOCRRegistryHost = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

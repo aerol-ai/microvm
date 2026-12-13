@@ -283,3 +283,12 @@ func (a *AutoImporter) Endpoint() string {
 	}
 	return a.endpoint
 }
+
+// RegistryHost is the host imported refs start with, exposed for log/debug
+// use like Endpoint. Returns "" for a nil importer.
+func (a *AutoImporter) RegistryHost() string {
+	if a == nil {
+		return ""
+	}
+	return strings.TrimSpace(a.cfg.RegistryHost)
+}

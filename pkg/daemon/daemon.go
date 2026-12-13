@@ -1822,10 +1822,12 @@ func startAutoImportReconciler(ctx context.Context, logger *slog.Logger, cfg con
 		return
 	}
 	importer, err := service.NewAutoImporter(service.AutoImportConfig{
-		Enabled:         true,
-		HooksBaseURL:    cfg.AutoImportHooksBaseURL,
-		ClusterID:       cfg.AutoImportClusterID,
-		RegistryHost:    aocrRegistryHost(cfg),
+		Enabled:      true,
+		HooksBaseURL: cfg.AutoImportHooksBaseURL,
+		ClusterID:    cfg.AutoImportClusterID,
+		// The host snapshots are pushed to. Load refuses auto-import
+		// without one; a Config built in code fails the importer's check.
+		RegistryHost:    cfg.AOCRRegistryHost(),
 		ClusterPAT:      string(bytesTrimSpace(pat)),
 		RetentionSuffix: cfg.AutoImportRetentionSuffix,
 		RequestTimeout:  cfg.AutoImportRequestTimeout,
@@ -1849,6 +1851,7 @@ func startAutoImportReconciler(ctx context.Context, logger *slog.Logger, cfg con
 	r.SetSpecMutator(svc)
 	logger.Info("auto-import reconciler started",
 		"hooks_url", importer.Endpoint(),
+		"registry_host", importer.RegistryHost(),
 		"interval", cfg.AutoImportReconcileInterval,
 		"max_in_flight", cfg.AutoImportMaxInFlight,
 	)
@@ -1879,31 +1882,18 @@ func startAutoImportReconciler(ctx context.Context, logger *slog.Logger, cfg con
 	}()
 }
 
-// aocrRegistryHost is the AOCR registry host the cluster's own artifacts
-// live on: snapshots, template artifacts and auto-imported images. It is
-// MirrorPushHost, else ImageDistributionAOCRHost (which has a non-empty
-// default), the hosts the cluster pull credential is presented for
-// (configureAOCRPullAuth). One rule, so a pushed and an imported ref name
-// the same registry.
-func aocrRegistryHost(cfg config.Config) string {
-	if host := strings.TrimSpace(cfg.MirrorPushHost); host != "" {
-		return host
-	}
-	return strings.TrimSpace(cfg.ImageDistributionAOCRHost)
-}
-
 // startSnapshotPushReconciler builds the optional AOCR snapshot pusher +
 // reconciler and starts a ticker goroutine if the feature is enabled. When
 // disabled (or when the pusher fails to build) we log and return without
 // scheduling anything — the snapshot path runs unchanged.
 //
-// The push host is aocrRegistryHost. Auth reuses the auto-import cluster
+// The push host is cfg.AOCRRegistryHost. Auth reuses the auto-import cluster
 // PAT path (re-read on every push so rotation works without a restart).
 func startSnapshotPushReconciler(ctx context.Context, logger *slog.Logger, cfg config.Config, db *store.Store, svc *service.Service, dockerClient *docker.Client, ctd *containerdEngineWiring) {
 	if !cfg.SnapshotPushEnabled {
 		return
 	}
-	host := aocrRegistryHost(cfg)
+	host := cfg.AOCRRegistryHost()
 	// Snapshots created under the containerd engine live in the aerolvm
 	// namespace — dockerd cannot push them. Prefer the containerd registry
 	// pusher when that engine owns the host (plans/containerd-engine.md §3).
@@ -2091,7 +2081,7 @@ func startTemplateArtifactPushReconciler(ctx context.Context, logger *slog.Logge
 	if !cfg.EnableFirecracker || !cfg.SnapshotPushEnabled {
 		return
 	}
-	host := aocrRegistryHost(cfg)
+	host := cfg.AOCRRegistryHost()
 	pusher, err := service.NewTemplateArtifactPusher(service.SnapshotPushConfig{
 		Enabled:   true,
 		Host:      host,

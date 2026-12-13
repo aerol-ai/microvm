@@ -132,6 +132,9 @@ func TestAutoImporterEndpointAndValidation(t *testing.T) {
 	if got := imp.Endpoint(); got != "" {
 		t.Fatalf("nil Endpoint = %q, want empty", got)
 	}
+	if got := imp.RegistryHost(); got != "" {
+		t.Fatalf("nil RegistryHost = %q, want empty", got)
+	}
 	imp, err := NewAutoImporter(AutoImportConfig{
 		Enabled:      true,
 		HooksBaseURL: "://bad",
@@ -159,6 +162,9 @@ func TestAutoImporterEndpointAndValidation(t *testing.T) {
 	}
 	if !strings.HasSuffix(imp.Endpoint(), "/v1/internal/imports") {
 		t.Fatalf("endpoint = %q", imp.Endpoint())
+	}
+	if got := imp.RegistryHost(); got != "aocr.test" {
+		t.Fatalf("RegistryHost = %q, want aocr.test", got)
 	}
 }
 

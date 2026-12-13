@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -398,21 +399,47 @@ func TestStartAutoImportReconciler_Enabled(t *testing.T) {
 	time.Sleep(40 * time.Millisecond)
 }
 
-// The imported, pushed and pulled cluster artifacts all name one registry
-// host: the push host, else the AOCR image-distribution host.
-func TestAOCRRegistryHost(t *testing.T) {
+// startedLine is the line of logs whose message is msg, or "" when none.
+func startedLine(logs, msg string) string {
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, `msg="`+msg+`"`) {
+			return line
+		}
+	}
+	return ""
+}
+
+// The importer gets the host snapshots are pushed to (cfg.AOCRRegistryHost):
+// the push host, else the AOCR image-distribution host. The started line
+// logs the host the importer holds, so a wiring that hands it another host
+// fails here.
+func TestStartAutoImportReconciler_RegistryHost(t *testing.T) {
+	st := openTestStore(t)
+	svc := service.New(config.Config{}, testLogger(), st, nil, nil, nil, nil, nil, nil)
+	patPath := filepath.Join(t.TempDir(), "pat")
+	if err := os.WriteFile(patPath, []byte("cluster-pat\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name, push, aocr, want string
 	}{
 		{name: "push host wins", push: "push.example", aocr: "aocr.example", want: "push.example"},
 		{name: "falls back to the AOCR host", aocr: "aocr.example", want: "aocr.example"},
-		{name: "blank push host falls back", push: "  ", aocr: " aocr.example ", want: "aocr.example"},
-		{name: "push host trimmed", push: " push.example ", want: "push.example"},
-		{name: "neither", want: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := aocrRegistryHost(config.Config{MirrorPushHost: tc.push, ImageDistributionAOCRHost: tc.aocr}); got != tc.want {
-				t.Fatalf("aocrRegistryHost = %q, want %q", got, tc.want)
+			var logs syncBuffer
+			startAutoImportReconciler(t.Context(), slog.New(slog.NewTextHandler(&logs, nil)), config.Config{
+				AutoImportEnabled:           true,
+				AutoImportClusterPATPath:    patPath,
+				AutoImportHooksBaseURL:      "https://hooks.example",
+				AutoImportClusterID:         "cluster-1",
+				MirrorPushHost:              tc.push,
+				ImageDistributionAOCRHost:   tc.aocr,
+				AutoImportReconcileInterval: time.Hour,
+			}, st, svc)
+			line := startedLine(logs.String(), "auto-import reconciler started")
+			if !strings.Contains(line, " registry_host="+tc.want+" ") {
+				t.Fatalf("started line %q, want registry_host=%s; log:\n%s", line, tc.want, logs.String())
 			}
 		})
 	}
@@ -447,7 +474,8 @@ func TestStartSnapshotPushReconciler_HostFallback(t *testing.T) {
 	svc := service.New(config.Config{}, testLogger(), st, nil, nil, nil, nil, nil, nil)
 	dc := newTestDockerClient(t)
 
-	startSnapshotPushReconciler(t.Context(), testLogger(), config.Config{
+	var logs syncBuffer
+	startSnapshotPushReconciler(t.Context(), slog.New(slog.NewTextHandler(&logs, nil)), config.Config{
 		SnapshotPushEnabled:           true,
 		MirrorPushHost:                "",
 		ImageDistributionAOCRHost:     "aocr.example",
@@ -456,6 +484,9 @@ func TestStartSnapshotPushReconciler_HostFallback(t *testing.T) {
 		SnapshotPushReconcileInterval: time.Hour,
 		SnapshotPushMaxInFlight:       1,
 	}, st, svc, dc, nil)
+	if line := startedLine(logs.String(), "snapshot push reconciler started"); !strings.Contains(line, " host=aocr.example ") {
+		t.Fatalf("started line %q, want host=aocr.example; log:\n%s", line, logs.String())
+	}
 }
 
 // TestStartTemplateRotationReconciler_Enabled: firecracker on with both a
@@ -513,7 +544,8 @@ func TestStartTemplateArtifactPushReconciler_HostFallback(t *testing.T) {
 	svc := service.New(config.Config{}, testLogger(), st, nil, nil, nil, nil, nil, nil)
 	dc := newTestDockerClient(t)
 
-	startTemplateArtifactPushReconciler(t.Context(), testLogger(), config.Config{
+	var logs syncBuffer
+	startTemplateArtifactPushReconciler(t.Context(), slog.New(slog.NewTextHandler(&logs, nil)), config.Config{
 		EnableFirecracker:             true,
 		SnapshotPushEnabled:           true,
 		MirrorPushHost:                "",
@@ -524,6 +556,9 @@ func TestStartTemplateArtifactPushReconciler_HostFallback(t *testing.T) {
 		SnapshotPushReconcileInterval: time.Hour,
 		SnapshotPushMaxInFlight:       1,
 	}, st, svc, dc)
+	if line := startedLine(logs.String(), "template push reconciler started"); !strings.Contains(line, " host=aocr.example ") {
+		t.Fatalf("started line %q, want host=aocr.example; log:\n%s", line, logs.String())
+	}
 }
 
 // TestGetSandboxSpec_NilCluster: a service with no cluster attached returns

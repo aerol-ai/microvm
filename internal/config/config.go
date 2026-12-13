@@ -3238,6 +3238,12 @@ func load(keyTool bool) (Config, error) {
 		if cfg.AutoImportReconcileInterval <= 0 {
 			return Config{}, errors.New("SB_AUTO_IMPORT_RECONCILE_INTERVAL must be > 0 when auto-import is enabled")
 		}
+		// The imported copy's ref starts with this host. With none (both
+		// cleared on purpose) or one that is not a bare host, the importer
+		// could not record any import.
+		if host := cfg.AOCRRegistryHost(); host == "" || strings.ContainsAny(host, "/ ") {
+			return Config{}, fmt.Errorf("SB_MIRROR_PUSH_HOST or SB_IMAGE_DISTRIBUTION_AOCR_HOST must name the AOCR registry host (like aocr.aerol.ai) when SB_AUTO_IMPORT_ENABLED=true, got %q", host)
+		}
 		if cfg.AutoImportRetentionSuffix != "" && !strings.HasPrefix(cfg.AutoImportRetentionSuffix, "--") {
 			return Config{}, fmt.Errorf("SB_AUTO_IMPORT_RETENTION_SUFFIX must start with `--`, got %q", cfg.AutoImportRetentionSuffix)
 		}
@@ -4136,6 +4142,18 @@ func resolveJoinListenAddr(raw string, clusterServer bool) string {
 		return ""
 	}
 	return strings.TrimSpace(raw)
+}
+
+// AOCRRegistryHost is the AOCR registry host the cluster's own artifacts
+// live on: snapshots, template artifacts and auto-imported images. It is
+// SB_MIRROR_PUSH_HOST, else SB_IMAGE_DISTRIBUTION_AOCR_HOST (default
+// aocr.aerol.ai), the hosts the cluster pull credential is presented for.
+// One rule, so a pushed and an imported ref name the same registry.
+func (c Config) AOCRRegistryHost() string {
+	if host := strings.TrimSpace(c.MirrorPushHost); host != "" {
+		return host
+	}
+	return strings.TrimSpace(c.ImageDistributionAOCRHost)
 }
 
 // KeyRingPath is custody=file's server-key ring: SB_CREDENTIAL_KEY_RING_PATH,
