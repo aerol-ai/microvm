@@ -383,6 +383,11 @@ type Config struct {
 	// (carries host wall clock to the guest for clock+RNG resync).
 	// Mirrors internal/config.Config.FirecrackerSnapshotPostResumeTimeout.
 	PostResumeTimeout time.Duration
+	// HandshakeTimeout bounds vsockHandshake, the wait for the guest
+	// agent's first answer. 0 (a Config built by hand, as tests do) is
+	// config.DefaultFirecrackerHandshakeTimeout. Mirrors
+	// internal/config.Config.FirecrackerHandshakeTimeout.
+	HandshakeTimeout time.Duration
 	// ToolboxBinaryPath is the host path to the toolboxd agent binary,
 	// baked into every cold-boot rootfs so the guest has something
 	// listening on vsock (the Create readiness handshake) and HTTP (exec /
@@ -447,6 +452,7 @@ func FromDaemonConfig(c config.Config) Config {
 		TemplateVCPU:          c.FirecrackerTemplateVCPU,
 		TemplateMemoryMB:      c.FirecrackerTemplateMemoryMB,
 		PostResumeTimeout:     c.FirecrackerSnapshotPostResumeTimeout,
+		HandshakeTimeout:      c.FirecrackerHandshakeTimeout,
 		ToolboxBinaryPath:     c.ToolboxBinaryPath,
 		VMMCgroupParent:       c.HostProcessCgroupParent,
 		NestedVirt:            c.FirecrackerNestedVirt,
@@ -1876,10 +1882,14 @@ func (d *Driver) probeToolboxTCP(ctx context.Context, operation, sandboxID strin
 //   - send: {"op":"ping"}\n
 //   - recv: {"ok":true}\n
 //
-// We bound the whole handshake under a 5s deadline derived from ctx
-// (or its own deadline if ctx has none). Cold-boot is usually under
-// 500ms but the headroom keeps a slow host (CI under load) from
-// flaking.
+// We bound the whole handshake by handshakeTimeout (5s unless
+// SB_FIRECRACKER_HANDSHAKE_TIMEOUT says otherwise), or by ctx's deadline
+// when that comes first. Cold-boot is usually under 500ms but the
+// headroom keeps a slow host (CI under load) from flaking. A server that
+// runs inside another VM (nested KVM) can take longer than 5s to bring
+// the guest's agent up, so the operator can raise it (issue #1499).
+// Raising it never slows a handshake that succeeds: the retry pace is
+// the same, only a guest that has not answered yet is waited for longer.
 //
 // A connection the guest accepted and then closed before answering (EOF,
 // reset, broken pipe) is dialed again inside the same deadline. On every
@@ -1891,10 +1901,13 @@ func (d *Driver) probeToolboxTCP(ctx context.Context, operation, sandboxID strin
 // that tear with no redial and none with it. The success path is unchanged:
 // one dial, one ping, one answer.
 func (d *Driver) vsockHandshake(ctx context.Context, socketPath string, guestCID uint32) error {
-	deadline := 5 * time.Second
+	limit := d.handshakeTimeout()
+	// ownLimit: the setting, not ctx, sets the deadline. Only then does a
+	// timeout name the setting (handshakeTimedOut).
+	deadline, ownLimit := limit, true
 	if dl, ok := ctx.Deadline(); ok {
 		if remaining := time.Until(dl); remaining > 0 && remaining < deadline {
-			deadline = remaining
+			deadline, ownLimit = remaining, false
 		}
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, deadline)
@@ -1916,7 +1929,15 @@ func (d *Driver) vsockHandshake(ctx context.Context, socketPath string, guestCID
 			_ = conn.Close()
 			// Only a torn connection is dialed again (see above); a
 			// refusal, a bad answer or a timeout keeps today's result.
-			if err == nil || !isTornVsockConn(err) {
+			// A timeout here is the guest's agent taking the connection
+			// and not answering before the deadline the dialer put on it.
+			if err == nil {
+				return nil
+			}
+			if !isTornVsockConn(err) {
+				if errors.Is(err, os.ErrDeadlineExceeded) {
+					return handshakeTimedOut(ctx, ownLimit, limit, err)
+				}
 				return err
 			}
 			if d.logger != nil {
@@ -1924,17 +1945,44 @@ func (d *Driver) vsockHandshake(ctx context.Context, socketPath string, guestCID
 			}
 		}
 		if dialCtx.Err() != nil {
-			return fmt.Errorf("vsock dial cid=%d port=%d: %w (last error: %v)", guestCID, defaultVsockPort, dialCtx.Err(), err)
+			return handshakeTimedOut(ctx, ownLimit, limit,
+				fmt.Errorf("vsock dial cid=%d port=%d: %w (last error: %v)", guestCID, defaultVsockPort, dialCtx.Err(), err))
 		}
 		// Bounded sleep so a kernel that's permanently failing
 		// doesn't burn the CPU.
 		select {
 		case <-dialCtx.Done():
-			return fmt.Errorf("vsock dial cid=%d port=%d: %w (last error: %v)", guestCID, defaultVsockPort, dialCtx.Err(), err)
+			return handshakeTimedOut(ctx, ownLimit, limit,
+				fmt.Errorf("vsock dial cid=%d port=%d: %w (last error: %v)", guestCID, defaultVsockPort, dialCtx.Err(), err))
 		case <-time.After(delay):
 		}
 		delay = nextRetryDelay(delay, vsockPollMax)
 	}
+}
+
+// handshakeTimeout is how long vsockHandshake waits for the guest agent's
+// first answer: the configured HandshakeTimeout, or the 5s default when it
+// is unset (a Config built by hand).
+func (d *Driver) handshakeTimeout() time.Duration {
+	if d.cfg.HandshakeTimeout > 0 {
+		return d.cfg.HandshakeTimeout
+	}
+	return config.DefaultFirecrackerHandshakeTimeout
+}
+
+// handshakeTimedOut adds the setting's name to the error of a handshake
+// that ran out of its own time while its caller still waited, so an
+// operator on a slow host knows what to raise. When the caller's own
+// deadline came first, or the caller gave up, raising the setting would
+// not help, and the error is left as it was. The result is a
+// models.GuestAgentTimeoutError: the API answers it with a 500 whose
+// message is the hint, and it still wraps err, such as the
+// context.DeadlineExceeded the create metrics count as a timeout.
+func handshakeTimedOut(ctx context.Context, ownLimit bool, limit time.Duration, err error) error {
+	if !ownLimit || ctx.Err() != nil {
+		return err
+	}
+	return &models.GuestAgentTimeoutError{Limit: limit, Err: err}
 }
 
 // isTornVsockConn reports a connection the guest closed under us: the end

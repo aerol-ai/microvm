@@ -144,6 +144,7 @@ func cutAtRune(message string, max int) string {
 // the one that used to live inline in WriteStoreAwareError; it now has one
 // home so v1, Daytona, E2B and Runloop cannot drift (plan D1).
 func Classify(err error) Classification {
+	var guestTimeout *models.GuestAgentTimeoutError
 	switch {
 	// The node's root helper (internal/rootclient) refused a call this node
 	// made (plans/security-gaps-m1-m4.md §3.3, eng review D9). The agent
@@ -203,6 +204,23 @@ func Classify(err error) Classification {
 	// Cut to 200 bytes: the error wraps the registry's own answer.
 	case errors.Is(err, models.ErrImagePullUnavailable):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: imagePullRetryAfter(err), Code: models.ErrorCodeImagePullUnavailable, Message: truncate(err.Error()), Log: true, LogLevel: slog.LevelWarn}
+
+	// A VM whose guest agent did not answer within this node's handshake
+	// timeout, on a create or a start (issue #1499). The request was not
+	// bad, so not the 400 catch-all, which also cut the error at 200 bytes,
+	// before the hint. A 500 with no Retry-After, as for the other things
+	// an operator must fix on this node (rootclient.ErrRefused,
+	// cluster.ErrClusterTLS): the node knows the call failed and rolled it
+	// back, and a retry on this node meets the same wait. Not a 502 or 504:
+	// here those mean the call may have run and its answer was lost (see
+	// cluster.PeerCallTimedOut below), so the SDKs would send it again and
+	// a cluster router would keep a forwarded create's volume rows
+	// (clustercreate answerStatus.refused). The message is the hint alone,
+	// all this server's words, so the caller learns which setting the
+	// operator can raise; the dial's own error names host paths and stays
+	// in the log, as the catch-all logged it.
+	case errors.As(err, &guestTimeout):
+		return Classification{Status: http.StatusInternalServerError, Message: "firecracker runtime: vsock handshake: " + guestTimeout.Hint(), Log: true, LogLevel: slog.LevelWarn}
 
 	// A sandbox whose container engine is not wired on this node: host
 	// wiring state, not client fault. 503+Retry-After so SDKs back off.

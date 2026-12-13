@@ -120,7 +120,10 @@ func (h *handlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 		}
 		// Service-side createSandbox timeout fires as DeadlineExceeded;
 		// map it to 504 consistent with the v1 and image-build handlers.
-		if errors.Is(err, context.DeadlineExceeded) {
+		// A guest agent that did not answer in its node's handshake time
+		// gets its own answer, a 500 that names the setting to raise
+		// (apihttp.Classify), not this 504 and its fixed words.
+		if errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, models.ErrGuestAgentTimeout) {
 			apihttp.WriteError(w, http.StatusGatewayTimeout, "sandbox create exceeded timeout")
 			return
 		}
