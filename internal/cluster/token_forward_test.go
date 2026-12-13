@@ -186,8 +186,9 @@ func TestForwardToServerTriesTheNextServer(t *testing.T) {
 			w.WriteHeader(code)
 		})
 	}
-	closed := tokenForwardServer(t, ca, "srv-gone", JoinRoleServer, nil)
-	closed.Close()
+	// downAddr, not a closed server's port, which another server can take:
+	// "unreachable" stays a dial error.
+	gone := "https://" + downAddr
 	agentWith := func(members ...Member) *Agent {
 		index := newGossipMemberIndex()
 		for _, m := range members {
@@ -207,10 +208,10 @@ func TestForwardToServerTriesTheNextServer(t *testing.T) {
 		wantHits int
 	}{
 		{"a 503 then a server that answers", []Member{server("srv-a", 503), server("srv-b", 201)}, 201, -1},
-		{"an unreachable server then one that answers", []Member{{NodeID: "srv-gone", InternalURL: closed.URL}, server("srv-b", 201)}, 201, 1},
+		{"an unreachable server then one that answers", []Member{{NodeID: "srv-gone", InternalURL: gone}, server("srv-b", 201)}, 201, 1},
 		{"a 401 is the answer", []Member{server("srv-a", 401), server("srv-b", 401)}, 401, 1},
 		{"every server answers 503", []Member{server("srv-a", 503), server("srv-b", 503)}, http.StatusBadGateway, 2},
-		{"every server unreachable", []Member{{NodeID: "srv-gone", InternalURL: closed.URL}, {NodeID: "srv-gone-2", InternalURL: closed.URL}}, http.StatusBadGateway, 0},
+		{"every server unreachable", []Member{{NodeID: "srv-gone", InternalURL: gone}, {NodeID: "srv-gone-2", InternalURL: gone}}, http.StatusBadGateway, 0},
 	} {
 		mu.Lock()
 		hits = nil
@@ -286,8 +287,9 @@ func TestForwardToServerOnce(t *testing.T) {
 			w.WriteHeader(code)
 		})
 	}
-	closed := tokenForwardServer(t, ca, "srv-gone", JoinRoleServer, nil)
-	closed.Close()
+	// downAddr, not a closed server's port, which another server can take:
+	// "unreachable" stays a dial error.
+	gone := "https://" + downAddr
 	agentWith := func(members ...Member) *Agent {
 		index := newGossipMemberIndex()
 		for _, m := range members {
@@ -308,7 +310,7 @@ func TestForwardToServerOnce(t *testing.T) {
 	}{
 		// The agent tries servers in a random order: each case holds either way.
 		{"a 503 is the answer", []Member{server("srv-a", 503), server("srv-b", 503)}, 503, []string{"one"}},
-		{"an unreachable server, then one that answers", []Member{{NodeID: "srv-gone", InternalURL: closed.URL}, server("srv-b", 201)}, 201, []string{"srv-b"}},
+		{"an unreachable server, then one that answers", []Member{{NodeID: "srv-gone", InternalURL: gone}, server("srv-b", 201)}, 201, []string{"srv-b"}},
 		{"a server that took it and gave no answer", []Member{server("srv-a", 0), server("srv-b", 0)}, http.StatusBadGateway, []string{"one"}},
 	} {
 		mu.Lock()

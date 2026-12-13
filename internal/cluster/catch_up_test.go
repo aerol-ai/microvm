@@ -290,9 +290,10 @@ func TestRequestReadIndexStatuses(t *testing.T) {
 		})
 	}
 
-	srv.Close()
-	if _, err := c.requestReadIndex(context.Background(), srv.Client(), srv.URL+InternalReadIndexPath, "leader"); err == nil {
-		t.Fatal("transport failure must be an error, not a read index")
+	// downAddr, not srv's port once closed: a server that took the port
+	// would answer, and this would test a status error.
+	if _, err := c.requestReadIndex(context.Background(), &http.Client{}, "http://"+downAddr+InternalReadIndexPath, "leader"); !errors.Is(err, ErrPeerUnavailable) || !neverReachedPeer(err) {
+		t.Fatalf("transport failure = %v, want a dial error, not a read index", err)
 	}
 	if _, err := c.requestReadIndex(context.Background(), srv.Client(), "://bad", "leader"); err == nil {
 		t.Fatal("malformed endpoint must be an error")
