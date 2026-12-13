@@ -420,7 +420,12 @@ func (r *RolloutRecord) nodesIn(state string) []string {
 }
 
 // workersDone counts worker-tier nodes done in the upgrade direction: what
-// --pause-after counts (§6.7: only workers count).
+// --pause-after counts (§6.7: only workers count). A worker that already ran
+// the target when the rollout began counts too, so with N such workers
+// --pause-after N pauses before any node restarts (a case in
+// testdata/rollout_walk_cases.json; `aerolvm upgrade plan` says so). The
+// FSM runs this count too (decideProgress), so a change to what it counts
+// changes FSM apply and needs a cluster-version gate.
 func (r *RolloutRecord) workersDone() int {
 	n := 0
 	for _, node := range r.Nodes {

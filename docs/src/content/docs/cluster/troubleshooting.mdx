@@ -77,7 +77,7 @@ A node that Terraform made also has a setup log: `sudo tail -n 50 /var/log/aerol
 | What you see | What it means | What to do |
 |---|---|---|
 | `status` shows a node `failed` | Its new version did not come up. It went back to its old version, and the upgrade stopped. | Read its log. Then `aerolvm upgrade rollback --wait`. Or fix it, then run the same `aerolvm upgrade apply` again. |
-| `status` shows a node `skipped` | The node was down when its turn came. The upgrade waits until that node is upgraded or deleted. | Start it again. The leader upgrades it when it is back. |
+| `status` shows a node `skipped` | The node was down when staging started or when its turn came. The upgrade waits until that node is upgraded or deleted. | Start it again. The leader upgrades it when it is back. |
 | `plan` says the jump is not allowed | The new release cannot be reached in one step. | Upgrade through the releases `plan` lists. |
 | `apply` asks for `--allow-downtime` | The cluster has only one or two server nodes. | Add `--allow-downtime`. The cluster's API is down for a few seconds, each time one of those nodes restarts. Sandboxes keep running. |
 
