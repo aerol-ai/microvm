@@ -245,6 +245,9 @@ type Cluster struct {
 	driver      *rolloutDriver
 	rolloutStop context.CancelFunc
 	rolloutWake chan struct{}
+	// activeHold is the last reason the leader logged for not moving the
+	// active cluster version (active_version.go).
+	activeHold activeVersionHold
 }
 
 // New constructs the server-role Cluster for cfg.EnableCluster=true. Caller
