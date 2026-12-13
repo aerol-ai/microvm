@@ -290,7 +290,7 @@ func TestPlanCountsTheRaftServersGossipDropped(t *testing.T) {
 			t.Errorf("servers %v: order\n got  %s\n want %s", servers, got, want)
 		}
 		all := strings.Join(p.Warnings, "\n")
-		if !strings.Contains(all, "3 of 5 Raft servers are down: restarting another would lose the majority") || strings.Contains(all, "two Raft servers") {
+		if !strings.Contains(all, "3 of 5 Raft voters are down: restarting another would lose the majority") || strings.Contains(all, "two Raft voters") {
 			t.Errorf("servers %v: warnings %q, want the 3 of 5 one", servers, p.Warnings)
 		}
 	}

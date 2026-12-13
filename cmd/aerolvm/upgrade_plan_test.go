@@ -149,7 +149,7 @@ func TestUpgradePlanNeedsNetworkAndUnversioned(t *testing.T) {
 	}
 	// From the release URL it is fine; from a bundle it is refused.
 	if code := h.run("upgrade", "plan", "v0.6.13"); code != exitOK || !strings.Contains(h.stdout.String(), "needs packages or network access") ||
-		!strings.Contains(h.stdout.String(), "one Raft server") {
+		!strings.Contains(h.stdout.String(), "one Raft voter") {
 		t.Fatalf("online = %d %q", code, h.stdout.String())
 	}
 	if code := h.run("upgrade", "plan", "v0.6.13", "--from", out); code != exitError || !strings.Contains(h.stdout.String(), "can't be applied from --from or a bundle") {
@@ -177,7 +177,7 @@ func TestUpgradePlanNeedsNetworkAndUnversioned(t *testing.T) {
 		{"node_id": "s2", "role": "server", "alive": false, "version": "v0.6.12", "voter": true},
 		{"node_id": "s3", "alive": true, "version": "v0.6.12", "voter": true},
 	}
-	if code := h.run("upgrade", "plan", "v0.6.13"); code != exitOK || !strings.Contains(h.stdout.String(), "1 of 3 Raft servers are down") ||
+	if code := h.run("upgrade", "plan", "v0.6.13"); code != exitOK || !strings.Contains(h.stdout.String(), "1 of 3 Raft voters are down") ||
 		!strings.Contains(h.stdout.String(), " mixed ") {
 		t.Fatalf("quorum = %d %q", code, h.stdout.String())
 	}
@@ -187,7 +187,7 @@ func TestUpgradePlanNeedsNetworkAndUnversioned(t *testing.T) {
 		{"node_id": "s1", "role": "server", "alive": true, "version": "v0.6.12", "voter": true, "leader": true},
 		{"node_id": "s2", "role": "server", "alive": true, "version": "v0.6.12", "voter": true},
 	}
-	if code := h.run("upgrade", "plan", "v0.6.13"); code != exitOK || !strings.Contains(h.stdout.String(), "two Raft servers") ||
+	if code := h.run("upgrade", "plan", "v0.6.13"); code != exitOK || !strings.Contains(h.stdout.String(), "two Raft voters") ||
 		!strings.Contains(h.stdout.String(), "--allow-downtime") {
 		t.Fatalf("two voters = %d %q", code, h.stdout.String())
 	}

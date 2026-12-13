@@ -95,7 +95,7 @@ Flags (plan, apply):
 Flags (apply):
   --hold               stop at "done" and wait for "aerolvm upgrade finalize"
   --node-timeout D     how long each node may take (default 10m)
-  --allow-downtime     needed when the cluster has one or two Raft servers:
+  --allow-downtime     needed when the cluster has one or two Raft voters:
                        the API is down while each restarts (sandboxes keep
                        running)
   --allow-unversioned  allow a dev or test build whose version is not vX.Y.Z
