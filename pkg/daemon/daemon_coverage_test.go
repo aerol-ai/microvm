@@ -391,10 +391,31 @@ func TestStartAutoImportReconciler_Enabled(t *testing.T) {
 		AutoImportClusterPATPath:    patPath,
 		AutoImportHooksBaseURL:      "https://hooks.example",
 		AutoImportClusterID:         "cluster-1",
+		ImageDistributionAOCRHost:   "aocr.example",
 		AutoImportReconcileInterval: 5 * time.Millisecond,
 		AutoImportMaxInFlight:       2,
 	}, st, svc)
 	time.Sleep(40 * time.Millisecond)
+}
+
+// The imported, pushed and pulled cluster artifacts all name one registry
+// host: the push host, else the AOCR image-distribution host.
+func TestAOCRRegistryHost(t *testing.T) {
+	for _, tc := range []struct {
+		name, push, aocr, want string
+	}{
+		{name: "push host wins", push: "push.example", aocr: "aocr.example", want: "push.example"},
+		{name: "falls back to the AOCR host", aocr: "aocr.example", want: "aocr.example"},
+		{name: "blank push host falls back", push: "  ", aocr: " aocr.example ", want: "aocr.example"},
+		{name: "push host trimmed", push: " push.example ", want: "push.example"},
+		{name: "neither", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := aocrRegistryHost(config.Config{MirrorPushHost: tc.push, ImageDistributionAOCRHost: tc.aocr}); got != tc.want {
+				t.Fatalf("aocrRegistryHost = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 // TestStartSnapshotPushReconciler_Enabled: a valid push config builds the

@@ -126,9 +126,7 @@ func runReconciler(t *testing.T, store *fakePendingStore, specs map[string]*mode
 func TestReconciler_SuccessClearsPending(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(importResponse{
-			Status: "imported", RegistryRef: "aocr.aerol.ai/cluster/cl/_imported/ghcr.io/aerol-ai/sandbox:v1--idle-90d",
-		})
+		_ = json.NewEncoder(w).Encode(importedReply("ghcr.io/aerol-ai/sandbox:v1--idle-90d"))
 	}))
 	defer srv.Close()
 
@@ -157,6 +155,33 @@ func TestReconciler_FailureLeavesPending(t *testing.T) {
 	}
 	if !store.pending["sb-1"] {
 		t.Fatalf("pending flag must remain set on failure for next sweep")
+	}
+}
+
+// A success reply that points outside this cluster's imported path is an
+// AOCR bug. It must not reach the spec, and the row stays pending.
+func TestReconciler_ForeignTargetRefNeverReachesSpec(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(importResponse{Imported: true, TargetRef: "cluster/cl-other/_imported/ghcr.io/aerol-ai/sandbox:v1--idle-90d"})
+	}))
+	defer srv.Close()
+
+	store := newFakeStore()
+	store.seed("sb-1", true)
+	imp, err := NewAutoImporter(validImportCfg(srv.URL))
+	if err != nil {
+		t.Fatalf("importer: %v", err)
+	}
+	r := NewAutoImportReconciler(imp, store, &fakeSpecResolver{specs: map[string]*models.CreateSandboxRequest{"sb-1": eligibleSpec()}}, slog.Default(), 1)
+	mut := &markImportedSpy{}
+	r.SetSpecMutator(mut)
+	stats, err := r.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if stats.Failed != 1 || mut.calls != 0 || !store.pending["sb-1"] {
+		t.Fatalf("stats=%+v mutator calls=%d pending=%v, want 1 failed, no spec write, still pending", stats, mut.calls, store.pending["sb-1"])
 	}
 }
 
@@ -256,7 +281,7 @@ func TestReconciler_BoundedConcurrency(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 		inFlight.Add(-1)
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(importResponse{Status: "imported", RegistryRef: "x"})
+		_ = json.NewEncoder(w).Encode(importedReply("ghcr.io/aerol-ai/sandbox:v1--idle-90d"))
 	}))
 	defer srv.Close()
 

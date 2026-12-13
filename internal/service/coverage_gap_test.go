@@ -114,6 +114,7 @@ func TestAutoImporterEndpointAndValidation(t *testing.T) {
 		Enabled:      true,
 		HooksBaseURL: "://bad",
 		ClusterID:    "c",
+		RegistryHost: "aocr.test",
 		ClusterPAT:   "p",
 	})
 	if err == nil {
@@ -121,13 +122,14 @@ func TestAutoImporterEndpointAndValidation(t *testing.T) {
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"status":"imported","registry_ref":"r"}`))
+		_, _ = w.Write([]byte(`{"imported":true,"already_present":false,"target_ref":"cluster/c/_imported/ghcr.io/org/app:v1--idle-90d"}`))
 	}))
 	defer srv.Close()
 	imp, err = NewAutoImporter(AutoImportConfig{
 		Enabled:      true,
 		HooksBaseURL: srv.URL,
 		ClusterID:    "c",
+		RegistryHost: "aocr.test",
 		ClusterPAT:   "p",
 	})
 	if err != nil {
@@ -147,7 +149,7 @@ func TestAutoImportReconcilerSetSpecMutator(t *testing.T) {
 	store := newFakeStore()
 	store.seed("sb-1", true)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(importResponse{Status: "imported", RegistryRef: "cluster/ref"})
+		_ = json.NewEncoder(w).Encode(importedReply("ghcr.io/aerol-ai/sandbox:v1--idle-90d"))
 	}))
 	defer srv.Close()
 	imp, _ := NewAutoImporter(validImportCfg(srv.URL))
@@ -170,11 +172,21 @@ func TestAutoImportReconcilerSetSpecMutator(t *testing.T) {
 	if stats.Succeeded != 1 || mut.calls != 1 {
 		t.Fatalf("stats=%+v mut.calls=%d, want success+mutator", stats, mut.calls)
 	}
+	// The spec gets the registry host in front of AOCR's target_ref.
+	if want := "aocr.aerol.ai/cluster/cl-prod-us-east/_imported/ghcr.io/aerol-ai/sandbox:v1--idle-90d"; mut.ref != want {
+		t.Fatalf("MarkImported ref = %q, want %q", mut.ref, want)
+	}
 }
 
-type markImportedSpy struct{ calls int }
+type markImportedSpy struct {
+	calls int
+	ref   string
+}
 
-func (m *markImportedSpy) MarkImported(_ context.Context, _ string, _ string) { m.calls++ }
+func (m *markImportedSpy) MarkImported(_ context.Context, _ string, ref string) {
+	m.calls++
+	m.ref = ref
+}
 
 // --- cluster_ownership.go ---
 
