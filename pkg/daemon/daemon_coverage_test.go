@@ -1010,6 +1010,7 @@ func TestCoverage95ReconcilerSweepPaths(t *testing.T) {
 			AutoImportClusterPATPath:    patPath,
 			AutoImportHooksBaseURL:      "https://hooks.example",
 			AutoImportClusterID:         "cluster-1",
+			ImageDistributionAOCRHost:   "aocr.example",
 			AutoImportReconcileInterval: 5 * time.Millisecond,
 			AutoImportMaxInFlight:       1,
 		}, st, svc)
@@ -1599,6 +1600,7 @@ func TestCoverage95MoreWiringAndRunBranches(t *testing.T) {
 			AutoImportClusterPATPath:    patPath,
 			AutoImportHooksBaseURL:      "https://hooks.example",
 			AutoImportClusterID:         "cluster-1",
+			ImageDistributionAOCRHost:   "aocr.example",
 			AutoImportReconcileInterval: 5 * time.Millisecond,
 			AutoImportMaxInFlight:       1,
 		}, st, svc)

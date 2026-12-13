@@ -801,10 +801,11 @@ func TestStartAutoImportReconciler_ImporterBuildError(t *testing.T) {
 	}
 
 	startAutoImportReconciler(t.Context(), testLogger(), config.Config{
-		AutoImportEnabled:        true,
-		AutoImportClusterPATPath: patPath,
-		AutoImportHooksBaseURL:   "http://[::1",
-		AutoImportClusterID:      "cluster-1",
+		AutoImportEnabled:         true,
+		AutoImportClusterPATPath:  patPath,
+		AutoImportHooksBaseURL:    "http://[::1",
+		AutoImportClusterID:       "cluster-1",
+		ImageDistributionAOCRHost: "aocr.example",
 	}, st, svc)
 }
 

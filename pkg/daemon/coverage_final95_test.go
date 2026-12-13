@@ -81,6 +81,7 @@ func TestFinal95ReconcilerNilStoreGuards(t *testing.T) {
 		AutoImportClusterPATPath:    patPath,
 		AutoImportHooksBaseURL:      "https://hooks.example",
 		AutoImportClusterID:         "cluster-1",
+		ImageDistributionAOCRHost:   "aocr.example",
 		AutoImportReconcileInterval: time.Hour,
 	}, nil, svc)
 
