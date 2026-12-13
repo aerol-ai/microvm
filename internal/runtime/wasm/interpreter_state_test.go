@@ -314,10 +314,12 @@ func TestInterpreterLimitsOnWasm(t *testing.T) {
 		}
 		// The queue is full, so the tenth run is refused before it looks at
 		// its context. The short deadline only matters when it is not
-		// refused: it would wait in line, and the test fails fast.
+		// refused: then the test fails fast. InterruptOnCancel makes the
+		// deadline end the run even if it took the context, where the fake
+		// interpreter would keep it for good.
 		short, stop := context.WithTimeout(ctx, 500*time.Millisecond)
 		defer stop()
-		if _, err := m.Run(short, info.ID, codeinterp.Request{Code: "x"}, nil, codeinterp.RunPolicy{}); !errors.Is(err, codeinterp.ErrQueueFull) {
+		if _, err := m.Run(short, info.ID, codeinterp.Request{Code: "x"}, nil, codeinterp.RunPolicy{InterruptOnCancel: true}); !errors.Is(err, codeinterp.ErrQueueFull) {
 			t.Fatalf("tenth run = %v, want ErrQueueFull", err)
 		}
 	})
