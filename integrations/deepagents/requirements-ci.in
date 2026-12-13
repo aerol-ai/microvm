@@ -4,6 +4,12 @@
 #     --output-file=requirements-ci.txt requirements-ci.in
 # The framework is pinned to the one release the tests cover.
 deepagents==0.7.34
+# orjson 3.13.0, its newest release, has four open advisories and no fix
+# (PYSEC-2026-4403 to 4406). These releases are the first of each package
+# to use meteorjson, Trail of Bits' patched drop-in fork, in its place.
+# Older ones bring orjson back.
+langsmith>=0.16.11
+langgraph-sdk>=0.4.16
 # The AerolVM SDK's only dependency. The SDK itself is installed from
 # sdk/python with --no-deps.
 websocket-client>=1.8.0,<2
