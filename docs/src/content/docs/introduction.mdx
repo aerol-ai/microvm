@@ -1,51 +1,52 @@
 ---
 title: Introduction
-description: A self-hosted sandbox server for code you do not trust.
+description: AerolVM is an open-source sandbox server for code you do not trust. Sandboxes start in milliseconds, pack densely, and run self-hosted, in your own cloud or managed.
+hero:
+  title: Run code you do not trust, on servers you control
+  tagline: AerolVM gives AI agents, your users' code and CI jobs a short-lived Linux machine of their own. Pick the wall for each one, from a container to a Firecracker microVM. Open source under the MIT license.
+  actions:
+    - text: Quickstart
+      link: /quick-start/
+      variant: primary
+    - text: Compare with E2B and Daytona
+      link: /aerolvm-vs-daytona-vs-e2b/
+      variant: secondary
+    - text: View on GitHub
+      link: https://github.com/aerol-ai/microvm
+      variant: secondary
 ---
 
 import { CardGrid, LinkCard, Tabs, TabItem } from '@astrojs/starlight/components';
+import ProofStats from '../../components/ProofStats.astro';
 
-AerolVM is a self-hosted sandbox server for code you do not trust: AI agents, user code, plugins, package installs, CI jobs, dev environments, scrapers and automation.
+<ProofStats
+  stats={[
+    {
+      value: '34 ms',
+      label: 'Median start of a Firecracker microVM, with its own kernel',
+      href: '/aerolvm-vs-daytona-vs-e2b/#what-the-start-times-measure',
+    },
+    {
+      value: '512',
+      label: 'Sandboxes at once on one 48-core server, with CPU and memory to spare',
+      href: '#pack-more-sandboxes-on-each-server',
+    },
+    {
+      value: '5 runtimes',
+      label: 'From a container to a microVM, picked for each sandbox',
+      href: '/choose-isolation/',
+    },
+    {
+      value: 'Any cloud',
+      label: 'Self-hosted, BYOC in your own cloud account, or managed by us',
+      href: '#run-it-where-you-want',
+    },
+  ]}
+/>
 
-A sandbox is a short-lived Linux machine with its own files, its own network and its own CPU and memory limits. Code inside it cannot read or change your app, your server's files or another sandbox's files.
+A sandbox has its own files, network, CPU and memory limits. Code inside it cannot read or change your app, your server or another sandbox. Your app creates one with an SDK, runs commands in it, and throws it away.
 
-Your app asks the AerolVM server for a sandbox through an SDK in TypeScript, Python, Go, Rust or Java, or through the `aerolvm` command-line tool. It runs commands, moves files in and out, and deletes the sandbox when it is done. Sandboxes start from the Docker images you already use.
-
-You run the server yourself: on your laptop, on one Linux server, or on a cluster of servers.
-
-## Why AerolVM
-
-- **Choose how strong the wall is.** Five execution environments, from a plain container to a small virtual machine. See [Where your code runs](#where-your-code-runs).
-- **Private until you open it.** A new sandbox has no public web address. Open a port when you want a preview link.
-- **You decide what it can reach.** Block the internet, or allow only the sites you list, such as `pypi.org`.
-- **Fast enough to create from code.** Once the image is on the server, most sandboxes start in under a second. The lightest start in tens of milliseconds.
-- **One server or many.** Start on your laptop, then move to one Linux server or a cluster. If a server fails, its sandboxes can be recreated on a healthy one.
-- **Works with Daytona and E2B code.** Apps written for the Daytona or E2B SDKs can point at AerolVM with small changes.
-- **Open source.** MIT licensed. Your code and data stay on your own machines.
-
-## Where your code runs
-
-Each sandbox runs in one of five environments. Docker is the default.
-
-| Environment | What it is | Best for |
-|---|---|---|
-| [Docker](/sandboxes/) | A standard Linux container | Most work |
-| [gVisor](/gvisor-sandbox/) | A container with an extra security layer | Untrusted code |
-| [Firecracker](/firecracker-sandbox/) | A small virtual machine with its own kernel | The riskiest code |
-| [WebAssembly](/wasm-sandbox/) | One compiled program, no operating system | Small, fast jobs |
-| [V8 isolate](/isolate-sandbox/) | A JavaScript/TypeScript function | Tiny web handlers |
-
-## What people build with it
-
-- **AI agents.** Give a coding agent its own machine to install packages, run tests and edit files.
-- **Running user code.** Run the scripts, notebooks and plugins your users submit, away from your servers.
-- **Package installs.** Run `pip install` or `npm install` on code you have not read. A bad package only harms a sandbox you throw away.
-- **CI and builds.** Give every test job a fresh sandbox and throw it away afterward.
-- **Dev environments.** Hand out short-lived Linux machines with SSH, a terminal and a preview link.
-- **Scrapers and automation.** Run scripts and browsers on the open web, and limit which sites they can reach.
-- **Data jobs.** Attach cloud storage, process files and keep the results.
-
-## A minimal example
+## See it in code
 
 This creates a sandbox, runs one line of Python inside it, prints the answer and deletes the sandbox.
 
@@ -125,27 +126,127 @@ This creates a sandbox, runs one line of Python inside it, prints the answer and
   </TabItem>
 </Tabs>
 
-The client class is called `MicroVM` (`MicroVMClient` in Java) after the project's GitHub repository, `aerol-ai/microvm`. It is the AerolVM SDK.
+The SDK class is called `MicroVM` (`MicroVMClient` in Java) after the GitHub repository, `aerol-ai/microvm`. The SDKs come in TypeScript, Python, Go, Rust and Java.
 
-## How it fits together
+## Pick the wall for each sandbox
+
+Even the strongest wall starts fast. So you can make a fresh sandbox for every task instead of reusing one.
+
+| Runtime | What it is | Best for | Median start |
+|---|---|---|---|
+| [Container](/sandboxes/) | A standard Linux container, on Docker or containerd. The default. | Most work | 189 ms |
+| [gVisor](/gvisor-sandbox/) | A container whose system calls go to a kernel in user space | Untrusted code | see note |
+| [Firecracker](/firecracker-sandbox/) | A small virtual machine with its own kernel, kept apart by KVM | The riskiest code | 34 ms |
+| [WebAssembly](/wasm-sandbox/) | One compiled program, with no operating system | Small, fast jobs | 22 ms |
+| [V8 isolate](/isolate-sandbox/) | A JavaScript or TypeScript function | Tiny web handlers | 4 ms |
+
+Start times are medians, measured inside the server on AWS with the image already there. Your network trip comes on top. Firecracker starts from its warm pool of already-booted VMs. gVisor was not in that test, but the [benchmark page](/performance-benchmark/) times it. See [how each number was measured](/aerolvm-vs-daytona-vs-e2b/#what-the-start-times-measure).
+
+## Pack more sandboxes on each server
+
+A sandbox platform is only cheap if each server holds many sandboxes. AerolVM shares everything it safely can.
+
+- **Clones share memory.** Every Firecracker sandbox made from one template maps the same memory file. The server keeps one copy of each page until a clone changes it. This is called copy-on-write.
+- **Clones share the disk.** The template's disk is shared read-only. Each sandbox writes only to a small disk of its own.
+- **Disks stay small.** A sandbox's 10 GiB disk uses a few hundred MiB of real space, even after it is stopped and started again.
+- **Lighter walls pack tighter.** WebAssembly and V8 isolates give up a full Linux system to fit even more sandboxes on a server.
+
+In one density test, a single 48-core server ran 256 containers and 256 Firecracker VMs at once. It still had CPU and memory to spare. Read [how clones share memory](/firecracker-hydration/#how-clones-share-memory-copy-on-write).
+
+## How AerolVM handles sandbox security
+
+AerolVM treats the code in every sandbox as hostile. A request passes several guards, and each guard stands on its own. So one failure does not open everything.
 
 ```mermaid
-flowchart LR
-    App["Your app"] -->|SDK or CLI| Server["AerolVM server"]
-    Server --> S1["Docker Sandbox"]
-    Server --> S2["gVisor Sandbox"]
-    Server --> S3["Firecracker"]
-    Server --> S4["Wasm"]
-    Server --> S5["v8 isolate"]
+flowchart TB
+    subgraph Callers["1. Who can call in"]
+        direction TB
+        App["Your app or AI agent<br/>API token with one role"]
+        People["Your people<br/>SSO: Okta, Entra ID, Google"]
+        Visitors["Visitors and SSH users<br/>only ports you shared,<br/>or with that sandbox's SSH key"]
+    end
+    subgraph Server["2. AerolVM server, can run with no root rights"]
+        direction TB
+        API["API<br/>checks every caller and role"]
+        Secrets[("Sealed secrets<br/>AES-256-GCM")]
+        Audit[("Hash-chained<br/>audit log")]
+    end
+    subgraph Walls["3. One wall per sandbox, with no public address"]
+        direction TB
+        Container["Container<br/>namespaces and a<br/>system-call filter"]
+        GVisor["gVisor<br/>a kernel in<br/>user space"]
+        Firecracker["Firecracker<br/>its own kernel on<br/>KVM or AWS Nitro"]
+        Light["WASM and V8 isolate<br/>a locked-down engine"]
+    end
+    subgraph Net["4. Network filter on every way out"]
+        direction TB
+        Block["Always blocked<br/>cloud metadata service,<br/>the server itself"]
+        Allow["Your policy<br/>only the sites you list"]
+        Inject["Inject rules<br/>add real API keys<br/>outside the sandbox"]
+    end
+    subgraph Yours["Kept in your hands"]
+        direction LR
+        KMS["Your key store<br/>Vault, OpenBao, HSM or AWS KMS<br/>unlocks the server's key"]
+        Witness["Locked S3 bucket<br/>audit fingerprints"]
+        SIEM["Your SIEM<br/>every audit record"]
+        Peers["Other cluster servers<br/>mutual TLS"]
+    end
+    Callers -- "HTTPS" --> Server
+    Server -- "a separate token for each sandbox" --> Walls
+    Walls -- "every outbound request" --> Net
+    Net --> Internet["The internet"]
+    Server <-.-> Yours
 ```
 
-Your app never runs the risky code itself. It sends requests to the AerolVM server. The server starts the sandbox, runs your commands inside it and sends back the output.
+- **Private by default.** A new sandbox has no public address. Nothing can reach it until you share a port.
+- **Some places are always off limits.** A sandbox can never reach the server itself, or the cloud metadata service where the server's cloud credentials live. Other sandboxes are closed off too, unless the operator opens them.
+- **You choose what else it can reach.** Outbound traffic is open until you set a policy. Block the internet, or allow only the sites you list, such as `pypi.org`.
+- **Real API keys stay outside.** The network filter adds the key to allowed requests on their way out. Code in the sandbox never sees it.
+- **Secrets are sealed, with your key if you want.** Secrets are encrypted before they touch the disk. Keep the master key in Vault, OpenBao, an HSM or AWS KMS. Disable it, and every server stops using your data within minutes.
+- **A rewrite of the audit log gets caught.** Each secret read and each change goes into a hash-chained log that names who did it. Its fingerprints go to a locked S3 bucket, and its records can go to your SIEM.
+- **The strongest wall is real hardware.** A Firecracker sandbox runs its own kernel, kept apart by KVM or AWS Nitro. It cannot start a VM of its own unless the server owner allows it. A confidential sandbox on Nitro gets its disk key from your AWS KMS key only after it proves what it runs.
+- **One sandbox cannot starve the rest.** Each runtime puts CPU and memory limits on every sandbox, and containers also get a cap on processes.
+- **Little trust on the server, too.** The server can run with no root rights, with a small helper that checks each root task. Cluster servers talk over mutual TLS. Each release ships with checksums and a signed build record.
+
+| If this happens | What still protects you |
+|---|---|
+| Code in a sandbox turns hostile | The runtime's wall, the network filter, and keys that never enter the sandbox |
+| A sandbox reaches for the cloud's credentials | Several layers drop the traffic. The server puts its firewall rule back if it goes missing. |
+| Someone tries a port you never shared | Nothing answers, because there is no route to it |
+| Someone copies the database file | The secrets in it are sealed. Without the key, they cannot be read. |
+| Someone rewrites the audit log | The chain breaks and the server refuses to start. A full rebuild still fails to match the locked bucket. |
+
+We also say where protection stops: whoever controls the server controls AerolVM. See [Responsibility and limits](/enterprise/responsibility/), the full tour in [How AerolVM keeps everything safe](/engineering-security-overview/), and the [SOC 2 and NIST SP 800-53 mapping](/enterprise/audit-evidence/). To report a problem, open a private [GitHub security advisory](https://github.com/aerol-ai/microvm/security/advisories/new).
+
+## Run it where you want
+
+- **Self-hosted.** Run one program on your laptop, on one Linux server or on a cluster of servers. If a server fails, its sandboxes can be recreated on a healthy one. See [Choose a setup](/getting-started/).
+- **BYOC, in your own cloud.** Install it in your Kubernetes cluster with one [Helm chart](/kubernetes/), or build a new [EKS cluster](/kubernetes/eks/) with one CloudFormation stack in about 25 minutes. Your code, data and keys stay in your account.
+- **Managed by us.** AerolVM SaaS will run the same sandboxes and SDKs for you, with no servers to look after. [Join the waitlist](/waitlist/) for early access.
+
+Already using another sandbox? The official [E2B](/using-e2b-sdk/), [Daytona](/using-daytona-sdk/) and [Runloop](/using-runloop-sdk/) SDKs work with AerolVM after a few setting changes. AI agents can use it through the [MCP server](/mcp/).
+
+## Our top engineering marvels
+
+The hardest problems we solved, each written up by the people who built it:
+
+- **[Why AerolVM exists](/engineering-distributed-sandbox-runtime/).** No self-hosted sandbox platform could span many servers. Here is how one Go program does it.
+- **[Engine, chassis, runtime](/engineering-runtime-layers/).** Where Firecracker, Cloud Hypervisor, Kata and gVisor each sit, and why we drive Firecracker ourselves.
+- **[Firecracker snapshot restore](/firecracker-hydration/).** How a create becomes "attach and resume", and how clones share one copy of memory.
+- **[Stop and start without filling the disk](/engineering-sparse-disks/).** A saved sandbox shrank from 11 GiB to 597 MiB. Start went from 88 seconds to 3.6.
+- **[The frozen-kernel problem](/engineering-frozen-kernel-problem/).** Clones of one snapshot start out as the same machine. How each one becomes unique before your code runs.
+- **[Hardware isolation on EKS](/hardware-isolation-on-eks/).** Firecracker VMs on ordinary EC2 machines, with AWS Nitro as the wall, so your nodes stay normal EKS nodes.
+- **[Placement and failover](/engineering-placement-failover/).** How a cluster places sandboxes with no central scheduler, and recovers them when a server dies.
+- **[Why sandbox requests waited past 100 names](/engineering-route-lookup/).** We found a queue in Caddy's code and wrote a plugin that handled 7.6 times more requests in a laptop test.
+- **[Staying up under overload](/overload-protection-architecture/).** How a health check turned slowness into an outage, and the fix that served 2,084 lists a second with 0 errors.
+
+See [all posts](/blog/).
 
 ## Next steps
 
 <CardGrid>
   <LinkCard title="Quickstart" description="Install AerolVM and run your first sandbox in about five minutes." href="/quick-start/" />
-  <LinkCard title="Choose a setup" description="Your computer, one server, or a cluster: which one fits you." href="/getting-started/" />
-  <LinkCard title="Create and manage sandboxes" description="Start, stop, resize and delete sandboxes." href="/sandboxes/" />
-  <LinkCard title="Run commands" description="Run programs, stream their output and read exit codes." href="/exec-streaming/" />
+  <LinkCard title="AerolVM vs Daytona vs E2B" description="Features, start times and cost, side by side." href="/aerolvm-vs-daytona-vs-e2b/" />
+  <LinkCard title="Choose a runtime" description="Pick the right wall for each sandbox you create." href="/choose-isolation/" />
+  <LinkCard title="AerolVM for enterprise" description="Single sign-on, audit evidence, your own keys, and how to roll it out." href="/enterprise/" />
 </CardGrid>

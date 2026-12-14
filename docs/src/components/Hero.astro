@@ -51,23 +51,35 @@ const { title = data?.title, tagline, actions = [] } = data?.hero || {}
     margin-top: 24px;
   }
 
+  /* Same look as the header's "Join waitlist" button, so the hero uses the
+     site's own colors in both themes instead of a gradient. */
   .hero-action {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     border-radius: 999px;
-    padding: 10px 16px;
-    font-family: var(--font-mono);
-    font-size: 0.82rem;
-    text-transform: uppercase;
+    padding: 10px 18px;
+    font-size: 0.95rem;
+    font-weight: 600;
     color: var(--primary-text-color);
     border: 1px solid var(--border-extra);
+    text-decoration: none;
+    transition: background-color 0.2s ease, border-color 0.2s ease;
+  }
+
+  .hero-action:hover {
+    border-color: var(--primary-text-color);
   }
 
   .hero-action.primary {
-    background: var(--gradient-hover-color);
-    border-color: transparent;
-    color: #081017;
+    background: var(--primary-text-color);
+    border-color: var(--primary-text-color);
+    color: var(--bg-color);
+  }
+
+  .hero-action.primary:hover {
+    background: var(--hover-color);
+    border-color: var(--hover-color);
   }
 
   @media (max-width: 650px) {
