@@ -18,6 +18,7 @@ hero:
 
 import { CardGrid, LinkCard, Tabs, TabItem } from '@astrojs/starlight/components';
 import ProofStats from '../../components/ProofStats.astro';
+import SecurityFlow from '../../components/flow/SecurityFlow.tsx';
 
 <ProofStats
   stats={[
@@ -157,46 +158,7 @@ In one density test, a single 48-core server ran 256 containers and 256 Firecrac
 
 AerolVM treats the code in every sandbox as hostile. A request passes several guards, and each guard stands on its own. So one failure does not open everything.
 
-```mermaid
-flowchart TB
-    subgraph Callers["1. Who can call in"]
-        direction TB
-        App["Your app or AI agent<br/>API token with one role"]
-        People["Your people<br/>SSO: Okta, Entra ID, Google"]
-        Visitors["Visitors and SSH users<br/>only ports you shared,<br/>or with that sandbox's SSH key"]
-    end
-    subgraph Server["2. AerolVM server, can run with no root rights"]
-        direction TB
-        API["API<br/>checks every caller and role"]
-        Secrets[("Sealed secrets<br/>AES-256-GCM")]
-        Audit[("Hash-chained<br/>audit log")]
-    end
-    subgraph Walls["3. One wall per sandbox, with no public address"]
-        direction TB
-        Container["Container<br/>namespaces and a<br/>system-call filter"]
-        GVisor["gVisor<br/>a kernel in<br/>user space"]
-        Firecracker["Firecracker<br/>its own kernel on<br/>KVM or AWS Nitro"]
-        Light["WASM and V8 isolate<br/>a locked-down engine"]
-    end
-    subgraph Net["4. Network filter on every way out"]
-        direction TB
-        Block["Always blocked<br/>cloud metadata service,<br/>the server itself"]
-        Allow["Your policy<br/>only the sites you list"]
-        Inject["Inject rules<br/>add real API keys<br/>outside the sandbox"]
-    end
-    subgraph Yours["Kept in your hands"]
-        direction LR
-        KMS["Your key store<br/>Vault, OpenBao, HSM or AWS KMS<br/>unlocks the server's key"]
-        Witness["Locked S3 bucket<br/>audit fingerprints"]
-        SIEM["Your SIEM<br/>every audit record"]
-        Peers["Other cluster servers<br/>mutual TLS"]
-    end
-    Callers -- "HTTPS" --> Server
-    Server -- "a separate token for each sandbox" --> Walls
-    Walls -- "every outbound request" --> Net
-    Net --> Internet["The internet"]
-    Server <-.-> Yours
-```
+<SecurityFlow client:visible />
 
 - **Private by default.** A new sandbox has no public address. Nothing can reach it until you share a port.
 - **Some places are always off limits.** A sandbox can never reach the server itself, or the cloud metadata service where the server's cloud credentials live. Other sandboxes are closed off too, unless the operator opens them.

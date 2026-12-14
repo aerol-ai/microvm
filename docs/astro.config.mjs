@@ -1,4 +1,5 @@
 import { satteri } from '@astrojs/markdown-satteri'
+import react from '@astrojs/react'
 import starlight from '@astrojs/starlight'
 import { defineConfig } from 'astro/config'
 import mermaid from 'astro-mermaid'
@@ -54,6 +55,9 @@ export default defineConfig({
       theme: 'default',
       autoTheme: true,
     }),
+    // React islands for interactive diagrams (React Flow), such as the
+    // security diagram on the introduction page.
+    react(),
     starlight({
       title: 'AerolVM',
       favicon: '/favicon.svg',
