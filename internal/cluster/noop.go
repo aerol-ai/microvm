@@ -123,6 +123,12 @@ func (n *Noop) SnapshotHomeNode(_ context.Context, snapshotName string) (string,
 	return "", false, nil
 }
 
+// SnapshotIndexPage: single-node has no index; the local store is the whole
+// list.
+func (n *Noop) SnapshotIndexPage(_ context.Context, owner string, allOwners bool, after string, limit int) ([]SnapshotIndexEntry, bool, error) {
+	return nil, true, nil
+}
+
 func (n *Noop) DeletePlacement(_ context.Context, sandboxID string) error {
 	n.volMu.Lock()
 	defer n.volMu.Unlock()

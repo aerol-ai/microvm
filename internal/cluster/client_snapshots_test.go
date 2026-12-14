@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 )
@@ -40,6 +41,21 @@ func TestClusterSnapshotNodeClientRoundTrip(t *testing.T) {
 	}
 	if _, found, _ := c.SnapshotHomeNode(ctx, "snap-a"); found {
 		t.Fatal("snapshot still has a home after forget")
+	}
+
+	// The index page reads the same FSM, through the real apply path, and
+	// says ready once the replica has caught up.
+	if err := c.RegisterSnapshotNode(ctx, SnapshotHomeKey("team-a", "web"), "node-x"); err != nil {
+		t.Fatalf("register team-a/web: %v", err)
+	}
+	if err := c.RegisterSnapshotNode(ctx, SnapshotHomeKey("team-b", "web"), "node-y"); err != nil {
+		t.Fatalf("register team-b/web: %v", err)
+	}
+	if entries, ready, err := c.SnapshotIndexPage(ctx, "team-a", false, "", 10); err != nil || !ready || !slices.Equal(entryStrings(entries), []string{"team-a/web@node-x"}) {
+		t.Fatalf("page(team-a) = %v,%v,%v, want [team-a/web@node-x],true,nil", entryStrings(entries), ready, err)
+	}
+	if entries, _, _ := c.SnapshotIndexPage(ctx, "", true, "", 10); !slices.Equal(entryStrings(entries), []string{"team-a/web@node-x", "team-b/web@node-y"}) {
+		t.Fatalf("page(all) = %v, want [team-a/web@node-x team-b/web@node-y]", entryStrings(entries))
 	}
 
 	// Validation + no-op forget.

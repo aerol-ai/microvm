@@ -999,6 +999,14 @@ type Client interface {
 	RegisterSnapshotNode(ctx context.Context, snapshotName, nodeID string) error
 	ForgetSnapshotNode(ctx context.Context, snapshotName string) error
 	SnapshotHomeNode(ctx context.Context, snapshotName string) (string, bool, error)
+	// SnapshotIndexPage reads the same index in name order: up to limit of
+	// owner's snapshots named after `after` (allOwners: every owner's,
+	// ordered by name, then owner), each with the node that holds it. A
+	// cluster-wide snapshot list asks only the nodes of one such page.
+	// ready=false means the answer may be short: the replica is still
+	// catching up after a restart. A snapshot whose best-effort register
+	// failed is not in the index, so only its own node lists it.
+	SnapshotIndexPage(ctx context.Context, owner string, allOwners bool, after string, limit int) (entries []SnapshotIndexEntry, ready bool, err error)
 
 	// RemoveMember explicitly removes nodeID from the raft configuration after
 	// marking it drained and orphaning any placements it owned. Unknown raft

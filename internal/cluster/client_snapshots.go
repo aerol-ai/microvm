@@ -90,3 +90,18 @@ func (c *Cluster) SnapshotHomeNode(_ context.Context, snapshotName string) (stri
 	node, ok := c.fsm.snapshotHomeNode(snapshotName)
 	return node, ok, nil
 }
+
+// SnapshotIndexEntry is one snapshot in the cluster's snapshot-home index:
+// its owner ("" for an operator's or a legacy snapshot), its name, and the
+// node whose store holds it.
+type SnapshotIndexEntry struct {
+	Owner string `json:"owner,omitempty"`
+	Name  string `json:"name"`
+	Node  string `json:"node"`
+}
+
+// SnapshotIndexPage answers from the local replicated FSM. A replica still
+// catching up after a restart answers what it has, with ready=false.
+func (c *Cluster) SnapshotIndexPage(_ context.Context, owner string, allOwners bool, after string, limit int) ([]SnapshotIndexEntry, bool, error) {
+	return c.fsm.snapshotIndexPage(owner, allOwners, after, limit), CaughtUp(c), nil
+}

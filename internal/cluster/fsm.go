@@ -668,6 +668,13 @@ type placementFSM struct {
 	// holder. The entry is tiny (name + node), carries no recovery payload, and
 	// is dropped when the snapshot is deleted or its node leaves the cluster.
 	snapshotNodeIndex map[string]string
+	// snapshotsByOwner (owner, name) and snapshotsByName (name, owner) order
+	// snapshotNodeIndex's name keys, each with its node. They are derived and
+	// never replicated: a cluster-wide snapshot list reads one page of them
+	// and asks only the nodes that page names. setSnapshotHomeLocked and
+	// dropSnapshotHomeLocked keep them in step; Restore rebuilds them.
+	snapshotsByOwner *btree.BTreeG[snapshotIndexItem]
+	snapshotsByName  *btree.BTreeG[snapshotIndexItem]
 	// volumeAttachments is the cluster-wide live-reference index. It mirrors the
 	// single-node SQLite volume_attachments table but lives in raft so a delete
 	// request on any node sees sandboxes attached on every worker.
@@ -841,6 +848,8 @@ func newPlacementFSMWithRecoveryStore(store placementRecoveryStore) *placementFS
 		volumes:                      make(map[string]models.Volume),
 		volumeNameIndex:              make(map[string]string),
 		snapshotNodeIndex:            make(map[string]string),
+		snapshotsByOwner:             newSnapshotsByOwner(),
+		snapshotsByName:              newSnapshotsByName(),
 		volumeAttachments:            make(map[string]models.VolumeAttachment),
 		volumeAttachmentsByVolume:    make(map[string]map[string]struct{}),
 		volumeAttachmentsBySandbox:   make(map[string]map[string]struct{}),
@@ -1681,7 +1690,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		// release the dead node's placements.
 		for name, node := range f.snapshotNodeIndex {
 			if node == cmd.NodeID {
-				delete(f.snapshotNodeIndex, name)
+				f.dropSnapshotHomeLocked(name)
 			}
 		}
 		return nil
@@ -2448,7 +2457,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		if name == "" || node == "" {
 			return fmt.Errorf("placementFSM: opRegisterSnapshotNode requires snapshot_name and node_id")
 		}
-		f.snapshotNodeIndex[name] = node
+		f.setSnapshotHomeLocked(name, node)
 		return nil
 	case opForgetSnapshotNode:
 		name := strings.TrimSpace(cmd.SnapshotName)
@@ -2457,7 +2466,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		}
 		// Idempotent: forgetting an unknown name is a no-op (a delete that races
 		// a never-registered snapshot, or a double delete).
-		delete(f.snapshotNodeIndex, name)
+		f.dropSnapshotHomeLocked(name)
 		return nil
 	case opPutVolumeAttach:
 		if len(cmd.VolumeAttachments) == 0 {
@@ -4677,6 +4686,7 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	} else {
 		f.snapshotNodeIndex = payload.SnapshotNodes
 	}
+	f.rebuildSnapshotIndexesLocked()
 	// Snapshots written before storage retirement existed carry none.
 	if payload.StorageRetirements == nil {
 		f.storageRetirements = make(map[string]NodeStorageRetirement)
