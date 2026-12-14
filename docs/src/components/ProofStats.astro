@@ -1,0 +1,100 @@
+---
+// A row of headline numbers for a landing page. Each number links to the page
+// that shows how it was measured, so a reader can check it in one click.
+// Uses the site's color tokens, so it reads well in both themes.
+interface Stat {
+  value: string
+  label: string
+  href?: string
+}
+
+interface Props {
+  stats: Stat[]
+}
+
+const { stats } = Astro.props
+---
+
+<div class="proof-stats not-content">
+  {
+    stats.map(stat => {
+      const Tag = stat.href ? 'a' : 'div'
+      return (
+        <Tag class="proof-stat" href={stat.href}>
+          <span class="proof-stat__value">{stat.value}</span>
+          <span class="proof-stat__label">{stat.label}</span>
+        </Tag>
+      )
+    })
+  }
+</div>
+
+<style>
+  .proof-stats {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0;
+    margin: 0 0 2.5rem;
+    border: var(--border);
+    background: var(--block-bg-color);
+  }
+
+  .proof-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 18px 20px;
+    border-left: var(--border);
+    color: inherit;
+    text-decoration: none;
+  }
+
+  .proof-stat:first-child {
+    border-left: 0;
+  }
+
+  .proof-stat__value {
+    font-family: var(--font-mono);
+    font-size: 1.25rem;
+    font-weight: 600;
+    white-space: nowrap;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+    color: var(--primary-text-color);
+  }
+
+  .proof-stat__label {
+    font-size: 0.88rem;
+    line-height: 1.4;
+    color: var(--secondary-text-color);
+  }
+
+  a.proof-stat:hover .proof-stat__label {
+    color: var(--primary-text-color);
+  }
+
+  @media (max-width: 900px) {
+    .proof-stats {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .proof-stat:nth-child(3) {
+      border-left: 0;
+    }
+
+    .proof-stat:nth-child(n + 3) {
+      border-top: var(--border);
+    }
+  }
+
+  @media (max-width: 480px) {
+    .proof-stat {
+      padding: 14px;
+    }
+
+    .proof-stat__value {
+      font-size: 1.05rem;
+      white-space: normal;
+    }
+  }
+</style>

@@ -223,6 +223,13 @@ export async function buildLlmsTxt(site: URL | undefined): Promise<string> {
 
 const COMPONENT = /^<\/?(Tabs|TabItem|Aside|CardGrid|LinkCard|LinkButton|BookCall)\b/
 
+/** The proof boxes' `value` and `label` props, as a Markdown list. */
+function proofStatsToList(block: string): string[] {
+  const quoted = `'((?:[^'\\\\]|\\\\.)*)'`
+  const pair = new RegExp(`value:\\s*${quoted},\\s*label:\\s*${quoted}`, 'g')
+  return [...block.matchAll(pair)].map(([, value, label]) => `- **${value}:** ${label}`)
+}
+
 function attr(tag: string, name: string): string | undefined {
   return new RegExp(`${name}="([^"]*)"`).exec(tag)?.[1]
 }
@@ -236,6 +243,8 @@ function mdxToMarkdown(body: string, site: Site): string {
   const out: string[] = []
   let inFence = false
   let tabIndent: number | null = null
+  // Lines of a <ProofStats .../> block, which spans many lines of props.
+  let stats: string[] | null = null
   for (const raw of body.split('\n')) {
     let line = raw
     // Tab content is indented under its <TabItem>; take that indent off.
@@ -253,6 +262,16 @@ function mdxToMarkdown(body: string, site: Site): string {
       continue
     }
     const trimmed = line.trim()
+    if (stats !== null || trimmed.startsWith('<ProofStats')) {
+      stats = [...(stats ?? []), trimmed]
+      if (trimmed.endsWith('/>')) {
+        out.push(...proofStatsToList(stats.join('\n')), '')
+        stats = null
+      }
+      continue
+    }
+    // An interactive diagram; the page's own text says the same thing.
+    if (/^<SecurityFlow\b.*\/>$/.test(trimmed)) continue
     if (/^import\s.+\sfrom\s+['"][^'"]+['"];?$/.test(trimmed)) continue
     if (/^export\s+(const|let|function)\s/.test(trimmed)) continue
     if (/^\{\/\*.*\*\/\}$/.test(trimmed)) continue

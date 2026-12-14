@@ -14,19 +14,25 @@
   "dependencies": {
     "@amplitude/analytics-browser": "2.52.0",
     "@astrojs/markdown-satteri": "0.4.10",
+    "@astrojs/react": "^7.1.10",
     "@astrojs/starlight": "^0.43.2",
     "@fontsource/ibm-plex-sans-condensed": "^5.3.0",
     "@fontsource/inter": "^5.1.1",
     "@fontsource/space-mono": "^5.3.0",
+    "@xyflow/react": "^13.1.0",
     "astro": "7.4.14",
     "astro-mermaid": "^2.2.1",
     "http-cache-semantics": "file:../third_party/http-cache-semantics",
     "mermaid": "^11.17.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "sass": "^1.108.2",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2"
   },
   "devDependencies": {
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
     "prettier": "^3.10.2",
     "prettier-plugin-astro": "^1.1.2",
     "wrangler": "4.171.0"

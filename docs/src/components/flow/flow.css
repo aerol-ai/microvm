@@ -1,0 +1,221 @@
+/* Styles for the React Flow charts in the docs. Only the site's neutral
+   theme variables are used, so a chart matches the light and dark themes
+   with no extra code and adds no colors of its own. React Flow's base.css
+   gives the structure; everything you see is styled here. */
+
+.sf-wrap {
+  /* Font scale for the chart's text; phones use a larger one, and the
+     layout code sizes the boxes with the same factor. */
+  --sf-k: 1;
+  position: relative;
+  width: 100%;
+  margin: 1.75rem 0 2rem;
+  border: var(--border);
+  border-radius: 16px;
+  background: var(--block-bg-color);
+  overflow: hidden;
+  font-family: var(--font-sans);
+}
+
+.sf-wrap--phone {
+  --sf-k: 1.1;
+}
+
+.sf-wrap:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  border: 0;
+  border-radius: 0;
+}
+
+.sf-wrap .react-flow__background circle {
+  fill: var(--border-color);
+}
+
+/* A component. */
+.sf-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border: 1px solid var(--border-extra);
+  border-radius: 10px;
+  background: var(--bg-color);
+  padding: 10px 14px;
+  text-align: center;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.05), 0 4px 12px -6px rgb(0 0 0 / 0.12);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.react-flow__node-box.draggable:hover .sf-box {
+  border-color: var(--secondary-text-color);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.06), 0 8px 20px -8px rgb(0 0 0 / 0.22);
+}
+
+/* Systems you run yourself. */
+.sf-box--yours {
+  border-style: dashed;
+}
+
+/* Places a sandbox can never reach. */
+.sf-box--blocked {
+  border-style: dashed;
+  background: transparent;
+  box-shadow: none;
+}
+
+.sf-box--blocked .sf-box__title {
+  color: var(--secondary-text-color);
+}
+
+.sf-box__title {
+  font-size: calc(14px * var(--sf-k));
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--primary-text-color);
+}
+
+.sf-box__detail {
+  font-size: calc(12.5px * var(--sf-k));
+  line-height: 1.38;
+  color: var(--secondary-text-color);
+}
+
+/* A group, like a Mermaid subgraph. */
+.sf-group {
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  border: 1px solid var(--border-color);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--primary-text-color) 3.5%, transparent);
+}
+
+.sf-group__title {
+  position: absolute;
+  top: 12px;
+  left: 16px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--secondary-text-color);
+}
+
+
+/* Where the flow ends. */
+.sf-end {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--primary-text-color);
+  color: var(--bg-color);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+/* Arrows. */
+.sf-wrap .react-flow__edge-path.sf-edge {
+  stroke: var(--secondary-text-color);
+  stroke-width: 1.4;
+}
+
+.sf-wrap .react-flow__edge-path.sf-edge--dashed {
+  stroke-dasharray: 5 4;
+}
+
+.sf-edge__label {
+  position: absolute;
+  pointer-events: none;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: var(--bg-color);
+  padding: 2px 8px;
+  font-size: calc(11.5px * var(--sf-k));
+  line-height: 1.45;
+  white-space: nowrap;
+  color: var(--secondary-text-color);
+}
+
+.sf-edge__block {
+  position: absolute;
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--secondary-text-color);
+  border-radius: 999px;
+  background: var(--bg-color);
+  font-size: 15px;
+  line-height: 1;
+  color: var(--primary-text-color);
+}
+
+/* Zoom, fit and full-screen buttons. */
+.sf-wrap .react-flow__controls {
+  display: flex;
+  overflow: hidden;
+  border: var(--border);
+  border-radius: 8px;
+  box-shadow: 0 4px 12px -8px rgb(0 0 0 / 0.3);
+}
+
+.sf-wrap .react-flow__controls-button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 7px;
+  border: 0;
+  border-right: var(--border);
+  background: var(--bg-color);
+  color: var(--secondary-text-color);
+  cursor: pointer;
+}
+
+.sf-wrap .react-flow__controls-button:last-child {
+  border-right: 0;
+}
+
+.sf-wrap .react-flow__controls-button:hover {
+  background: var(--block-bg-color);
+  color: var(--primary-text-color);
+}
+
+.sf-wrap .react-flow__controls-button svg {
+  width: 13px;
+  height: 13px;
+  fill: currentColor;
+}
+
+.sf-wrap .react-flow__controls-button svg .sf-stroke {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.sf-wrap .react-flow__attribution {
+  margin: 0 8px 6px 0;
+  background: transparent;
+  line-height: 1;
+}
+
+.sf-wrap .react-flow__attribution a {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--nav-color);
+  text-decoration: none;
+}
