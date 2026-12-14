@@ -69,10 +69,26 @@ func promoteToVoter(t *testing.T, leader, follower *Cluster) {
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 }
 
+// skipLivePeerAddressChangeUnderRace skips a test that moves a live follower
+// to a new Raft address, when the tests run under -race. hashicorp/raft
+// v1.7.3 and v1.8.0 swap the peer in place under peerLock
+// (startStopReplication), while updateLastAppended reads s.peer.ID with no
+// lock, so the race detector fails the test now and then (#1857). The ID
+// does not change, so the read is right either way. The fix is upstream in
+// hashicorp/raft#749 (issue hashicorp/raft#681); drop this skip once a raft
+// release has it. The tests still run without -race.
+func skipLivePeerAddressChangeUnderRace(t *testing.T) {
+	t.Helper()
+	if raceEnabled {
+		t.Skip("hashicorp/raft races on a live peer's address change; see #1857")
+	}
+}
+
 func TestVoterAutoJoinAddrChangeAndAddErrors(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
+	skipLivePeerAddressChangeUnderRace(t)
 	leader, cleanupLeader := newTestClusterWithCfg(t, "ldr-vaj", true, nil, maxAutoVoters(1))
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
@@ -108,6 +124,7 @@ func TestVoterAutoJoinReAddVoterAndNonvoterPaths(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
+	skipLivePeerAddressChangeUnderRace(t)
 	leader, cleanupLeader := newTestClusterWithCfg(t, "ldr-vaj2", true, nil, maxAutoVoters(1))
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
