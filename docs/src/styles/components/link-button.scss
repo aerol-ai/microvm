@@ -1,0 +1,31 @@
+// Starlight's <LinkButton> uses its accent color, which this theme leaves as
+// a bright blue with dark text. Give it the look of the header's "Join
+// waitlist" button and the hero buttons instead, in both themes.
+.sl-link-button {
+  padding: 10px 18px;
+  font-size: 0.95rem;
+  font-weight: 600;
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.sl-link-button.primary,
+.sl-link-button.primary:hover {
+  background: var(--primary-text-color);
+  border-color: var(--primary-text-color);
+  color: var(--bg-color);
+}
+
+.sl-link-button.primary:hover {
+  background: var(--hover-color);
+  border-color: var(--hover-color);
+}
+
+.sl-link-button.secondary {
+  border-color: var(--border-extra);
+  color: var(--primary-text-color);
+}
+
+.sl-link-button svg {
+  width: 1.1em;
+  height: 1.1em;
+}
