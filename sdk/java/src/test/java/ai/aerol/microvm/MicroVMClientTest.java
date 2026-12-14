@@ -913,7 +913,8 @@ class MicroVMClientTest {
                         "source_sandbox_id", "",
                         "created_at", "2026-05-15T10:00:00Z"
                     )),
-                    "has_more", true
+                    "has_more", true,
+                    "partial", true
                 ));
                 return;
             }
@@ -931,6 +932,7 @@ class MicroVMClientTest {
             SnapshotList page = client.listSnapshots(new ListSnapshotsOptions().setLimit(1).setStartingAfter("cursor"));
             assertEquals("limit=1&starting_after=cursor", listQuery.get());
             assertTrue(page.hasMore);
+            assertTrue(page.partial);
             assertEquals(1, page.snapshots.size());
             assertEquals("py-base", page.snapshots.get(0).name);
 
@@ -960,6 +962,8 @@ class MicroVMClientTest {
             assertNull(listQuery.get());
             assertTrue(page.snapshots.isEmpty());
             assertFalse(page.hasMore);
+            // The response has no `partial` field; absent reads as false.
+            assertFalse(page.partial);
         } finally {
             server.stop(0);
         }

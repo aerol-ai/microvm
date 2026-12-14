@@ -1959,6 +1959,8 @@ class _MicroVMCore:
         return {
             "snapshots": [_from_api_sandbox_snapshot(s) for s in payload.get("snapshots") or []],
             "hasMore": bool(payload.get("has_more")),
+            # The server omits `partial` on a complete page.
+            "partial": bool(payload.get("partial")),
         }
 
     def _op_delete_snapshot(self, name: str):

@@ -29,9 +29,14 @@ type SandboxSnapshot = models.SandboxSnapshot
 // SnapshotList is one page of ListSnapshots. HasMore mirrors the wire
 // `has_more` flag — true when more snapshots remain after this page, so a
 // caller can keep paging by passing the last name as StartingAfter.
+// Partial mirrors the wire `partial` flag — true when this page may be
+// missing some of your snapshots. Most often a cluster node that holds some
+// of them did not answer: list again with the same StartingAfter. The server
+// leaves it out when the page is complete.
 type SnapshotList struct {
 	Snapshots []SandboxSnapshot `json:"snapshots"`
 	HasMore   bool              `json:"has_more"`
+	Partial   bool              `json:"partial,omitempty"`
 }
 
 // ListSnapshotsOptions pages ListSnapshots by name. Both fields are optional:

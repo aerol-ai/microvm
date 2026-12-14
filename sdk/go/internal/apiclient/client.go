@@ -808,7 +808,7 @@ func (c *Client) GetSnapshot(ctx context.Context, name string) (SandboxSnapshot,
 
 // ListSnapshots reads one page of named snapshots. Limit and StartingAfter
 // map to the `limit` and `starting_after` query params; the wire `has_more`
-// flag is surfaced on SnapshotList.HasMore.
+// and `partial` flags are surfaced on SnapshotList.HasMore and .Partial.
 func (c *Client) ListSnapshots(ctx context.Context, opts sdktypes.ListSnapshotsOptions) (sdktypes.SnapshotList, error) {
 	values := make(url.Values)
 	if opts.Limit > 0 {
