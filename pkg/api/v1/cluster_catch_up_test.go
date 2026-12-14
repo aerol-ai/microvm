@@ -232,6 +232,11 @@ func TestClusterInternalLookupsWhileCatchingUp(t *testing.T) {
 			h.clusterInternalSnapshotNode(rr, httptest.NewRequest(http.MethodGet, cluster.PublicInternalSnapshotNodePath+"?name=snap-a", nil))
 			return rr
 		}},
+		{name: "snapshot index", caughtUp: http.StatusOK, call: func(h *handlers) *httptest.ResponseRecorder {
+			rr := httptest.NewRecorder()
+			h.clusterInternalSnapshotIndex(rr, httptest.NewRequest(http.MethodGet, cluster.PublicInternalSnapshotIndexPath+"?owner=team-a&limit=10", nil))
+			return rr
+		}},
 	}
 	for _, tc := range calls {
 		t.Run(tc.name, func(t *testing.T) {

@@ -1740,8 +1740,11 @@ test("MicroVM getSnapshot/listSnapshots/deleteSnapshot hit the v1 snapshot surfa
         );
       }
       if (u.pathname === "/v1/snapshots") {
+        // The cursor page reports `partial: true`; the bare page leaves the
+        // field out, as the server does when a page is complete.
+        const partial = u.searchParams.has("starting_after") ? { partial: true } : {};
         return new Response(
-          JSON.stringify({ snapshots: [{ name: "py-base", image: "python:3.12", source_sandbox_id: "", created_at: "2026-05-15T10:00:00Z" }], has_more: true }),
+          JSON.stringify({ snapshots: [{ name: "py-base", image: "python:3.12", source_sandbox_id: "", created_at: "2026-05-15T10:00:00Z" }], has_more: true, ...partial }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
@@ -1754,8 +1757,12 @@ test("MicroVM getSnapshot/listSnapshots/deleteSnapshot hit the v1 snapshot surfa
 
   const page = await sdk.listSnapshots({ limit: 1, startingAfter: "cursor" });
   assert.equal(page.hasMore, true);
+  assert.equal(page.partial, true);
   assert.equal(page.snapshots.length, 1);
   assert.equal(page.snapshots[0]?.name, "py-base");
+
+  const whole = await sdk.listSnapshots();
+  assert.equal(whole.partial, false);
 
   await sdk.deleteSnapshot("py-base");
 

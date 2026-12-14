@@ -5574,7 +5574,8 @@ mod tests {
                     "created_at": "2026-05-16T11:00:00Z"
                 }
             ],
-            "has_more": true
+            "has_more": true,
+            "partial": true
         })
         .to_string();
         let (url, request_rx) = spawn_json_server(body);
@@ -5599,13 +5600,14 @@ mod tests {
         assert_eq!(page.snapshots[0].name, "a");
         assert_eq!(page.snapshots[1].name, "b");
         assert!(page.has_more);
+        assert!(page.partial);
     }
 
     #[test]
     fn list_snapshots_defaults_params_and_null_array_to_empty() {
-        // A null `snapshots` array and an absent `has_more` must decode to an
-        // empty page, and no query string should be sent when both options are
-        // unset.
+        // A null `snapshots` array and absent `has_more` / `partial` must
+        // decode to an empty, complete page, and no query string should be
+        // sent when both options are unset.
         let (url, request_rx) =
             spawn_json_server(serde_json::json!({ "snapshots": null }).to_string());
 
@@ -5622,6 +5624,7 @@ mod tests {
         );
         assert!(page.snapshots.is_empty());
         assert!(!page.has_more);
+        assert!(!page.partial);
     }
 
     #[test]

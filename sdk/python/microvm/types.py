@@ -779,6 +779,10 @@ class SnapshotList(TypedDict, total=False):
     snapshots: List[SandboxSnapshot]
     # True when more snapshots remain after this page.
     hasMore: bool
+    # True when this page may be missing some of your snapshots. Most often a
+    # cluster node that holds some of them did not answer: list again with
+    # the same starting_after.
+    partial: bool
 
 
 # Wire protocol an exposure publishes through. "http" maps to the Caddy HTTP

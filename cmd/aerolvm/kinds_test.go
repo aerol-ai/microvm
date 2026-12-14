@@ -43,6 +43,7 @@ type fakeKinds struct {
 	runtimeNodes bool
 	runtimeFree  map[string][]models.RuntimeFree
 	pageCap      int            // the most snapshots or sandboxes one page holds
+	partialAfter string         // the snapshot page after this cursor says partial
 	status       map[string]int // "METHOD path" -> answer with this status
 	sameToken    bool           // every sandbox page says "more: same"
 	queries      []string
@@ -115,7 +116,11 @@ func (f *fakeKinds) serve(w http.ResponseWriter, r *http.Request) bool {
 			}
 			page = append(page, f.snapshots[n])
 		}
-		writeFakeJSON(w, http.StatusOK, map[string]any{"snapshots": page, "has_more": more})
+		body := map[string]any{"snapshots": page, "has_more": more}
+		if f.partialAfter != "" && after == f.partialAfter {
+			body["partial"] = true
+		}
+		writeFakeJSON(w, http.StatusOK, body)
 	case strings.HasPrefix(path, "/v1/snapshots/"):
 		name := strings.TrimPrefix(path, "/v1/snapshots/")
 		snap, ok := f.snapshots[name]
@@ -398,6 +403,34 @@ func TestSnapshotKind(t *testing.T) {
 	f.mu.Unlock()
 	if code := h.run("get", "snapshots"); code != exitError {
 		t.Fatalf("list refused = %d", code)
+	}
+}
+
+// A page marked partial (a cluster node did not answer) still lists what it
+// has, and the whole walk, and says on stderr that snapshots may be
+// missing; stdout stays data only.
+func TestGetSnapshotsSaysWhenAPageIsPartial(t *testing.T) {
+	h, f := newKindsHarness(t)
+	f.mu.Lock()
+	for _, n := range []string{"a", "b", "c"} {
+		f.snapshots[n] = map[string]any{"name": n, "image": "snapshots/" + n}
+	}
+	f.partialAfter = "b"
+	f.mu.Unlock()
+	if code := h.run("get", "snapshots", "-o", "name"); code != exitOK {
+		t.Fatalf("get = %d %q", code, h.stderr.String())
+	}
+	if got := h.stdout.String(); got != "snapshot/a\nsnapshot/b\nsnapshot/c\n" {
+		t.Fatalf("stdout = %q", got)
+	}
+	if !strings.Contains(h.stderr.String(), "may be missing snapshots") {
+		t.Fatalf("stderr = %q", h.stderr.String())
+	}
+	f.mu.Lock()
+	f.partialAfter = ""
+	f.mu.Unlock()
+	if code := h.run("get", "snapshots"); code != exitOK || strings.Contains(h.stderr.String(), "missing") {
+		t.Fatalf("whole list = %d %q", code, h.stderr.String())
 	}
 }
 

@@ -1,14 +1,17 @@
 package v1
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/api/clusterlist"
 	"github.com/aerol-ai/microvm/pkg/api/clusterroute"
+	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -95,14 +98,25 @@ func (h *handlers) registerSnapshot(w http.ResponseWriter, r *http.Request) {
 
 // snapshotListResponse is the v1-native page shape for GET /v1/snapshots. It
 // pages in the store (keyset by name), so a list costs one bounded range scan
-// however large the catalogue is — never a whole-table read.
+// however large the catalogue is — never a whole-table read. In a cluster,
+// Partial says the page may be missing some of the caller's snapshots: a
+// node that holds some did not answer (list again), or the index's entries
+// were stale past the widest window (ListSnapshotPage).
 type snapshotListResponse struct {
 	Snapshots []*models.SandboxSnapshot `json:"snapshots"`
 	HasMore   bool                      `json:"has_more"`
+	Partial   bool                      `json:"partial,omitempty"`
 }
 
 // listSnapshots is GET /v1/snapshots — one name-ordered page of the caller's
 // snapshots. starting_after is the exclusive name cursor; limit caps the page.
+//
+// A snapshot lives in the store of the node that made it. In a cluster, the
+// page is the caller's snapshots on every node: this node reads the page's
+// entries from the cluster index (Client.SnapshotIndexPage), asks only the
+// nodes they name for their rows, and merges them by name
+// (clusterlist.MergeSnapshotPage). A peer hop (X-Cluster-Forwarded) and a
+// single node answer from the local store alone.
 func (h *handlers) listSnapshots(w http.ResponseWriter, r *http.Request) {
 	limit := 100
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
@@ -115,6 +129,19 @@ func (h *handlers) listSnapshots(w http.ResponseWriter, r *http.Request) {
 	}
 	limit = min(limit, clusterlist.MaxPageLimit)
 	after := strings.TrimSpace(r.URL.Query().Get("starting_after"))
+
+	c := h.deps.Service.Cluster()
+	clusterList := clusterlist.ListMode(c, r)
+	if clusterList {
+		// A list that fans out takes one of this node's list slots, or is
+		// answered 503 + Retry-After at once when they are all taken.
+		release, err := clusterlist.Admit(h.deps.ListGate, c, r)
+		if err != nil {
+			apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
+			return
+		}
+		defer release()
+	}
 
 	// Read one extra row to decide has_more without a second count query.
 	rows, err := h.deps.Service.ListSnapshotPage(r.Context(), "", "", after, limit+1)
@@ -130,7 +157,53 @@ func (h *handlers) listSnapshots(w http.ResponseWriter, r *http.Request) {
 	for _, row := range rows {
 		snapshots = append(snapshots, row.Snapshot)
 	}
-	apihttp.WriteJSON(w, http.StatusOK, snapshotListResponse{Snapshots: snapshots, HasMore: hasMore})
+	if !clusterList {
+		apihttp.WriteJSON(w, http.StatusOK, snapshotListResponse{Snapshots: snapshots, HasMore: hasMore})
+		return
+	}
+	page := h.clusterSnapshotPage(r, c, snapshots, hasMore, after, limit)
+	clusterlist.WriteCoverageHeaders(w, page.Coverage, "")
+	partial := page.Coverage.Partial || !page.Coverage.PlacementViewReady
+	apihttp.WriteJSON(w, http.StatusOK, snapshotListResponse{Snapshots: page.Snapshots, HasMore: page.HasMore, Partial: partial})
+}
+
+// clusterSnapshotPage merges this node's page with the rows of the nodes
+// that hold the page's snapshots. A tenant reads its own index entries; the
+// fleet token, which sees every owner's snapshots, reads every owner's.
+// When the index cannot be read, or may be short (a replica catching up),
+// the page is what this node and the nodes it knows of have, marked
+// partial: a short list must never look whole.
+func (h *handlers) clusterSnapshotPage(r *http.Request, c cluster.Client, local []*models.SandboxSnapshot, localHasMore bool, after string, limit int) clusterlist.SnapshotPage {
+	ctx := r.Context()
+	access, ok := controlplane.AccessFromContext(ctx)
+	scoped := ok && !access.Fleet
+	owner := ""
+	if scoped {
+		owner = strings.TrimSpace(access.Identity.OwnerRef)
+	}
+	warn := func(msg, peer string, peerErr error) {
+		h.deps.Logger.Warn(msg, "peer", peer, "error", peerErr)
+	}
+	return clusterlist.ListSnapshotPage(ctx, local, clusterlist.SnapshotListOptions{
+		SnapshotPageOptions: clusterlist.SnapshotPageOptions{
+			Path:         PathPrefix + "/snapshots",
+			After:        after,
+			Limit:        limit,
+			LocalHasMore: localHasMore,
+			Scoped:       scoped,
+			// v1 reads only the bearer token (X-API-KEY is the E2B surface's).
+			AuthHeader: r.Header.Get("Authorization"),
+			Transport:  clusterlist.TransportFromCluster(c),
+			SelfNodeID: c.SelfNodeID(),
+			Warn:       warn,
+		},
+		Index: func(ctx context.Context, after string, window int) ([]cluster.SnapshotIndexEntry, bool, error) {
+			return c.SnapshotIndexPage(ctx, owner, !scoped, after, window)
+		},
+		Peers: func(nodes []string) ([]cluster.Member, []string) {
+			return clusterlist.SnapshotPeers(c, nodes)
+		},
+	})
 }
 
 // getSnapshot is GET /v1/snapshots/{id} — a snapshot looked up by name (or

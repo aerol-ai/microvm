@@ -48,6 +48,7 @@ const (
 	PublicInternalSelectPlacementPath = "/v1/cluster/internal/select-placement"
 	PublicInternalVolumePath          = "/v1/cluster/internal/volume"
 	PublicInternalSnapshotNodePath    = "/v1/cluster/internal/snapshot-node"
+	PublicInternalSnapshotIndexPath   = "/v1/cluster/internal/snapshot-index"
 	PublicInternalDrainStatePath      = "/v1/cluster/internal/drain/"
 	PublicInternalAuditACLPath        = "/v1/cluster/internal/audit-acl/"
 	PublicInternalClusterLeaderPath   = "/v1/cluster/leader"

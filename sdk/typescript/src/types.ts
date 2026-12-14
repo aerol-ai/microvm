@@ -805,6 +805,13 @@ export interface SnapshotList {
   snapshots: SandboxSnapshot[];
   /** True when more snapshots remain after this page. */
   hasMore: boolean;
+  /**
+   * True when this page may be missing some of your snapshots. Most often a
+   * cluster node that holds some of them did not answer: list again with
+   * the same `startingAfter`. `listSnapshots` always sets it (false on a complete
+   * page); it is optional so a `SnapshotList` built by hand still compiles.
+   */
+  partial?: boolean;
 }
 
 /**

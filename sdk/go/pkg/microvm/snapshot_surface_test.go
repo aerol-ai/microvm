@@ -15,7 +15,7 @@ import (
 // TestSnapshotSurfaceHitsV1 verifies the read/list/delete snapshot wrappers
 // thread through to the v1 snapshot surface: GetSnapshot/DeleteSnapshot hit
 // /v1/snapshots/<name>, and ListSnapshots forwards limit + starting_after and
-// parses {snapshots, has_more} back into SnapshotList.
+// parses {snapshots, has_more, partial} back into SnapshotList.
 func TestSnapshotSurfaceHitsV1(t *testing.T) {
 	ctx := context.Background()
 	var (
@@ -42,6 +42,7 @@ func TestSnapshotSurfaceHitsV1(t *testing.T) {
 					{Name: "py-base", Image: "python:3.12-slim"},
 				},
 				"has_more": true,
+				"partial":  true,
 			})
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/snapshots/py-base":
 			gotDeletePath = r.URL.Path
@@ -87,6 +88,9 @@ func TestSnapshotSurfaceHitsV1(t *testing.T) {
 	}
 	if !page.HasMore {
 		t.Fatalf("ListSnapshots HasMore = false, want true")
+	}
+	if !page.Partial {
+		t.Fatalf("ListSnapshots Partial = false, want true")
 	}
 	if len(page.Snapshots) != 1 || page.Snapshots[0].Name != "py-base" {
 		t.Fatalf("ListSnapshots snapshots = %+v", page.Snapshots)
@@ -143,6 +147,10 @@ func TestListSnapshotsNoOptsOmitsQuery(t *testing.T) {
 	}
 	if page.HasMore {
 		t.Fatalf("ListSnapshots HasMore = true, want false")
+	}
+	// The server omits `partial` on a complete page; absent must read false.
+	if page.Partial {
+		t.Fatalf("ListSnapshots Partial = true, want false")
 	}
 	if page.Snapshots == nil {
 		t.Fatalf("ListSnapshots Snapshots = nil, want non-nil empty slice")

@@ -82,6 +82,11 @@ func TestNoopSnapshotHomeNode(t *testing.T) {
 	if err != nil || found || node != "" {
 		t.Fatalf("SnapshotHomeNode = %q,%v,%v, want ''/false/nil (serve locally)", node, found, err)
 	}
+	// Single-node: there is no index, and the local store is the whole
+	// list, so the answer is empty and ready.
+	if entries, ready, err := n.SnapshotIndexPage(context.Background(), "team-a", true, "", 10); err != nil || !ready || entries != nil {
+		t.Fatalf("SnapshotIndexPage = %v,%v,%v, want nil/true/nil", entries, ready, err)
+	}
 }
 
 func TestNoopIgnoresTemplateAwarePlacement(t *testing.T) {

@@ -945,6 +945,18 @@ class ClientTests(unittest.TestCase):
 
         self.assertEqual(client.calls[0], ("GET", "/v1/snapshots", None))
         self.assertEqual(page["hasMore"], True)
+        # The recorded response has no `partial` field; absent reads False.
+        self.assertIs(page["partial"], False)
+
+    def test_list_snapshots_parses_partial_page(self):
+        client = RecordingMicroVM()
+        client._do_json = lambda *a, **k: {"snapshots": [], "has_more": False, "partial": True}  # type: ignore[assignment]
+
+        page = client.list_snapshots()
+
+        self.assertIs(page["partial"], True)
+        self.assertIs(page["hasMore"], False)
+        self.assertEqual(page["snapshots"], [])
 
     def test_delete_snapshot_issues_versioned_delete(self):
         client = RecordingMicroVM()

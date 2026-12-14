@@ -1426,13 +1426,15 @@ export class APIClient {
     if (options.limit) params.set("limit", String(options.limit));
     if (options.startingAfter) params.set("starting_after", options.startingAfter);
     const query = params.toString();
-    const response = await this.doJSON<{ snapshots: ApiSandboxSnapshot[] | null; has_more?: boolean }>(
+    const response = await this.doJSON<{ snapshots: ApiSandboxSnapshot[] | null; has_more?: boolean; partial?: boolean }>(
       "GET",
       this.versioned(`/snapshots${query ? `?${query}` : ""}`),
     );
     return {
       snapshots: (response.snapshots ?? []).map(fromApiSandboxSnapshot),
       hasMore: response.has_more ?? false,
+      // The server omits `partial` on a complete page.
+      partial: response.partial ?? false,
     };
   }
 

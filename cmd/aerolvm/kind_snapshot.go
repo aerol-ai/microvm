@@ -25,8 +25,10 @@ type snapshotRaw struct {
 	rec models.SandboxSnapshot
 }
 
-func (a *app) listSnapshots(ctx context.Context, c *commonFlags) ([]snapshotRaw, error) {
-	var out []snapshotRaw
+// listSnapshots reads every page. partial says a page was marked partial:
+// in a cluster, the list may be missing some snapshots, most often because a
+// node that holds some of them did not answer.
+func (a *app) listSnapshots(ctx context.Context, c *commonFlags) (out []snapshotRaw, partial bool, err error) {
 	after := ""
 	for {
 		q := url.Values{"limit": {strconv.Itoa(snapshotListPage)}}
@@ -36,22 +38,24 @@ func (a *app) listSnapshots(ctx context.Context, c *commonFlags) ([]snapshotRaw,
 		var page struct {
 			Snapshots []json.RawMessage `json:"snapshots"`
 			HasMore   bool              `json:"has_more"`
+			Partial   bool              `json:"partial"`
 		}
 		if err := a.clusterCall(ctx, c, http.MethodGet, "/v1/snapshots?"+q.Encode(), nil, &page); err != nil {
-			return nil, err
+			return nil, false, err
 		}
+		partial = partial || page.Partial
 		last := after
 		for _, raw := range page.Snapshots {
 			s, err := decodeSnapshot(raw)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			out = append(out, s)
 			last = s.rec.Name
 		}
 		// The cursor is the last name; one that does not move would loop.
 		if !page.HasMore || last == after {
-			return out, nil
+			return out, partial, nil
 		}
 		after = last
 	}
@@ -97,9 +101,14 @@ func getSnapshots(ctx context.Context, a *app, c *commonFlags, call kindCall) in
 			snaps = append(snaps, s)
 		}
 	} else {
+		var partial bool
 		var err error
-		if snaps, err = a.listSnapshots(ctx, c); err != nil {
+		if snaps, partial, err = a.listSnapshots(ctx, c); err != nil {
 			return a.fail(c, err, exitError)
+		}
+		if partial {
+			// stderr, so -o json and -o name stay data only.
+			a.note("aerolvm: this list may be missing snapshots, most likely because a cluster node that holds some of them did not answer. Run the command again.")
 		}
 	}
 	switch format {

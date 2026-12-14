@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -63,6 +65,40 @@ func TestAgentDelegatesSnapshotHomeToControlPlane(t *testing.T) {
 	}
 	if !found || node != "wkr-agent-snap" {
 		t.Fatalf("agent SnapshotHomeNode after register = %q,%v, want wkr-agent-snap/true", node, found)
+	}
+	// The index read goes to a server too, with the cursor and limit.
+	// "snap-agent" is an owner-less name key: a snapshot of owner "", in the
+	// fleet page, and not tenant-x's.
+	if err := agent.RegisterSnapshotNode(ctx, SnapshotHomeKey("tenant-x", "b-web"), "wkr-agent-snap"); err != nil {
+		t.Fatalf("agent RegisterSnapshotNode(tenant-x): %v", err)
+	}
+	for _, tc := range []struct {
+		owner string
+		all   bool
+		after string
+		limit int
+		want  []string
+	}{
+		{owner: "", limit: 10, want: []string{"/snap-agent@wkr-agent-snap"}},
+		{owner: "tenant-x", all: true, limit: 10, want: []string{"tenant-x/b-web@wkr-agent-snap", "/snap-agent@wkr-agent-snap"}},
+		{owner: "tenant-x", all: true, after: "b-web", limit: 10, want: []string{"/snap-agent@wkr-agent-snap"}},
+		{owner: "tenant-x", all: true, limit: 1, want: []string{"tenant-x/b-web@wkr-agent-snap"}},
+		{owner: "tenant-x", limit: 10, want: []string{"tenant-x/b-web@wkr-agent-snap"}},
+		{owner: "tenant-y", limit: 10, want: []string{}},
+	} {
+		entries, ready, err := agent.SnapshotIndexPage(ctx, tc.owner, tc.all, tc.after, tc.limit)
+		if got := entryStrings(entries); err != nil || !ready || !slices.Equal(got, tc.want) {
+			t.Fatalf("agent SnapshotIndexPage(%q, all=%v, after=%q, limit=%d) = %v,%v,%v, want %v,true,nil", tc.owner, tc.all, tc.after, tc.limit, got, ready, err, tc.want)
+		}
+	}
+	// A server that cannot answer (the test mux answers 503 for "busy", as a
+	// server still catching up does) is an error with ready=false: the list
+	// is then marked partial, never shown as whole.
+	if entries, ready, err := agent.SnapshotIndexPage(ctx, "busy", false, "", 10); err == nil || ready || entries != nil {
+		t.Fatalf("agent SnapshotIndexPage(busy) = %v,%v,%v, want nil,false,error", entries, ready, err)
+	}
+	if err := agent.ForgetSnapshotNode(ctx, SnapshotHomeKey("tenant-x", "b-web")); err != nil {
+		t.Fatalf("agent ForgetSnapshotNode(tenant-x): %v", err)
 	}
 	if err := agent.ForgetSnapshotNode(ctx, "snap-agent"); err != nil {
 		t.Fatalf("agent ForgetSnapshotNode: %v", err)
@@ -163,6 +199,20 @@ func startAgentControlPlaneServerWithSnapshots(t *testing.T, c *Cluster, ln net.
 			return
 		}
 		_ = json.NewEncoder(w).Encode(SnapshotNodeQueryResponse{NodeID: node, Found: found})
+	})
+	mux.HandleFunc(PublicInternalSnapshotIndexPath, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("owner") == "busy" {
+			http.Error(w, "catching up", http.StatusServiceUnavailable)
+			return
+		}
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		entries, _, err := c.SnapshotIndexPage(r.Context(), q.Get("owner"), q.Get("all") == "1", q.Get("after"), limit)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(SnapshotIndexQueryResponse{Entries: entries})
 	})
 	c.AttachInternalHandler(mux)
 	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: mux}}

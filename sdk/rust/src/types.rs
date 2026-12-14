@@ -1054,6 +1054,12 @@ pub struct SnapshotList {
     /// `starting_after`.
     #[serde(rename = "has_more", default)]
     pub has_more: bool,
+    /// `true` when this page may be missing some of your snapshots. Most
+    /// often a cluster node that holds some of them did not answer: list
+    /// again with the same `starting_after`. The server leaves it out when
+    /// the page is complete.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 fn null_as_empty_snapshots<'de, D>(d: D) -> Result<Vec<SandboxSnapshot>, D::Error>

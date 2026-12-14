@@ -77,9 +77,12 @@ type Options struct {
 	// so an X-API-KEY-only caller's remote sandboxes are not dropped (B9).
 	APIKeyHeader string
 	RawQuery     string
-	Path         string
-	Local        []*models.Sandbox
-	Transport    Transport
+	// PeerQuery, when set, is the query sent to one peer in place of
+	// RawQuery: a snapshot page asks each node for its own row count.
+	PeerQuery func(nodeID string) string
+	Path      string
+	Local     []*models.Sandbox
+	Transport Transport
 	// SelfNodeID is stamped on X-Cluster-Peer-Node-ID for inbound mTLS binding.
 	SelfNodeID string
 	// Limit/PageToken drive PlacementPage-backed peer selection.
@@ -402,11 +405,41 @@ func MergeJSON[T any](ctx context.Context, peers []cluster.Member, local []T, id
 	if len(peers) == 0 {
 		return items, cov
 	}
+	fanOutPeers(ctx, peers, opts, &cov, func(raw []byte) ([]T, error) {
+		var decoded []T
+		err := json.Unmarshal(raw, &decoded)
+		return decoded, err
+	}, func(_ string, decoded []T) {
+		for _, it := range decoded {
+			if idFn != nil {
+				id := idFn(it)
+				if id != "" {
+					if !wantIDOK(opts.WantIDs, id) {
+						continue
+					}
+					if _, dup := seen[id]; dup {
+						continue
+					}
+					seen[id] = struct{}{}
+				}
+			}
+			items = append(items, it)
+		}
+	})
+	return items, cov
+}
+
+// fanOutPeers GETs opts.Path from every peer, at most MaxConcurrentPeerReads
+// at once and within MergeTimeout in all. decode runs on the peer's
+// goroutine; apply runs on the caller's, one peer at a time, so it may
+// append to the caller's slices without a lock. A peer that fails, or whose
+// body decode refuses, is recorded on cov as missing and makes it partial.
+func fanOutPeers[V any](ctx context.Context, peers []cluster.Member, opts Options, cov *Coverage, decode func([]byte) (V, error), apply func(nodeID string, v V)) {
 	mergeCtx, cancel := context.WithTimeout(ctx, MergeTimeout)
 	defer cancel()
 	type peerResult struct {
 		nodeID string
-		items  []T
+		v      V
 		err    error
 	}
 	results := make(chan peerResult, len(peers))
@@ -423,19 +456,23 @@ func MergeJSON[T any](ctx context.Context, peers []cluster.Member, local []T, id
 			continue
 		}
 		started++
+		peerOpts := opts
+		if opts.PeerQuery != nil {
+			peerOpts.RawQuery = opts.PeerQuery(peer.NodeID)
+		}
 		go func() {
 			defer func() { <-sem }()
-			raw, err := fetchPeerJSON(mergeCtx, peer, path, opts)
+			raw, err := fetchPeerJSON(mergeCtx, peer, path, peerOpts)
 			if err != nil {
 				results <- peerResult{nodeID: peer.NodeID, err: err}
 				return
 			}
-			var decoded []T
-			if err := json.Unmarshal(raw, &decoded); err != nil {
+			v, err := decode(raw)
+			if err != nil {
 				results <- peerResult{nodeID: peer.NodeID, err: err}
 				return
 			}
-			results <- peerResult{nodeID: peer.NodeID, items: decoded}
+			results <- peerResult{nodeID: peer.NodeID, v: v}
 		}()
 	}
 	for i := 0; i < started; i++ {
@@ -449,26 +486,11 @@ func MergeJSON[T any](ctx context.Context, peers []cluster.Member, local []T, id
 			continue
 		}
 		cov.Answered = append(cov.Answered, pr.nodeID)
-		for _, it := range pr.items {
-			if idFn != nil {
-				id := idFn(it)
-				if id != "" {
-					if !wantIDOK(opts.WantIDs, id) {
-						continue
-					}
-					if _, dup := seen[id]; dup {
-						continue
-					}
-					seen[id] = struct{}{}
-				}
-			}
-			items = append(items, it)
-		}
+		apply(pr.nodeID, pr.v)
 	}
 	if mergeCtx.Err() != nil {
 		cov.Partial = true
 	}
-	return items, cov
 }
 
 func wantIDOK(want map[string]struct{}, id string) bool {

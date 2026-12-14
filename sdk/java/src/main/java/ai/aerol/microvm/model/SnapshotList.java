@@ -12,4 +12,13 @@ public class SnapshotList {
     /** True when more snapshots remain after this page. */
     @JsonProperty("has_more")
     public boolean hasMore;
+
+    /**
+     * True when this page may be missing some of your snapshots. Most often a
+     * cluster node that holds some of them did not answer: list again with
+     * the same startingAfter. The server leaves it out when the page is complete, so
+     * absent reads as false.
+     */
+    @JsonProperty("partial")
+    public boolean partial;
 }
