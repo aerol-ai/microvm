@@ -1631,6 +1631,39 @@ func (h *handlers) clusterInternalSnapshotNode(w http.ResponseWriter, r *http.Re
 	apihttp.WriteJSON(w, http.StatusOK, cluster.SnapshotNodeQueryResponse{NodeID: node, Found: found})
 }
 
+// clusterInternalSnapshotIndex answers an agent's snapshot-index read
+// (cluster.Agent.SnapshotIndexPage) from this server's replicated FSM. A
+// server still catching up answers 503, so the agent asks another server or
+// marks its list partial, never taking a short page as the whole one. The
+// limit is capped at the widest window a list page reads.
+func (h *handlers) clusterInternalSnapshotIndex(w http.ResponseWriter, r *http.Request) {
+	c := h.deps.Service.Cluster()
+	if c == nil {
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not enabled on this node")
+		return
+	}
+	q := r.URL.Query()
+	limit, err := strconv.Atoi(q.Get("limit"))
+	if err != nil || limit <= 0 {
+		apihttp.WriteError(w, http.StatusBadRequest, "limit must be a positive integer")
+		return
+	}
+	limit = min(limit, clusterlist.MaxSnapshotIndexWindow)
+	entries, ready, err := c.SnapshotIndexPage(r.Context(), q.Get("owner"), q.Get("all") == "1", q.Get("after"), limit)
+	if err != nil {
+		apihttp.WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !ready || !cluster.CaughtUp(c) {
+		clusterroute.WriteNotCaughtUp(w, apihttp.WriteError)
+		return
+	}
+	if entries == nil {
+		entries = []cluster.SnapshotIndexEntry{}
+	}
+	apihttp.WriteJSON(w, http.StatusOK, cluster.SnapshotIndexQueryResponse{Entries: entries})
+}
+
 func (h *handlers) clusterInternalPlacements(w http.ResponseWriter, r *http.Request) {
 	c := h.deps.Service.Cluster()
 	if c == nil {
