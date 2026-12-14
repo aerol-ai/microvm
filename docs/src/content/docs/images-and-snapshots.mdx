@@ -530,7 +530,7 @@ If the image does not exist yet, send a Dockerfile. The server builds it and poi
 
 ### Find, list, and delete snapshots
 
-Once you have snapshots, you can look one up by name, page through all of them, and delete the ones you no longer need. In a cluster, a look-up or delete is routed to the node that holds the image, so it works from any node.
+Once you have snapshots, you can look one up by name, page through all of them, and delete the ones you no longer need. In a cluster, all three work from any node. A look-up or delete is sent to the node that holds the snapshot, and a list shows your snapshots from every node.
 
 <Tabs syncKey="lang">
   <TabItem label="TypeScript">
@@ -614,7 +614,11 @@ Once you have snapshots, you can look one up by name, page through all of them, 
   </TabItem>
 </Tabs>
 
-Listing returns one name-ordered page at a time. Pass `limit` to cap the page and `starting_after` (the last name you saw) to get the next one. Deleting a name that does not exist returns a not-found error. Deleting a snapshot only removes the snapshot's own saved image, and only when no other snapshot still points at it.
+Listing returns one name-ordered page at a time. Pass `limit` to cap the page and `starting_after` (the last name you saw) to get the next one.
+
+In a cluster, each snapshot is stored on the node that made it. The cluster keeps a shared record of which node holds each snapshot. A list reads the next names from that record, asks only the nodes that hold them, and puts their answers together in name order. If one of those nodes does not answer, you still get a page, but it is marked partial: `page.partial` is true (`page["partial"]` in Python, `page.Partial` in Go). Some of your snapshots may be missing from that page, so list it again later with the same `starting_after`. In rare cases a page stays partial: the shared record still lists many snapshots that were deleted, and the list could not get past them. A snapshot the shared record does not know about shows only in lists that its own node answers. That can happen when the record could not be updated as the snapshot was saved (for example, during a leader election), and for snapshots saved before v0.6.8.
+
+Deleting a name that does not exist returns a not-found error. Deleting a snapshot only removes the snapshot's own saved image, and only when no other snapshot still points at it.
 
 ### What a snapshot keeps
 
