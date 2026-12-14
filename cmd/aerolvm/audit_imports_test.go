@@ -15,11 +15,18 @@ import (
 )
 
 // nodeFromEvents lays a chain out in export batches, as newAuditNode does.
+// A batch ships no earlier than the one before it, as the exporter's
+// ShippedAt (time.Now) does: a batch of carried copies holds only their old
+// times, and keyed by them it could fall on the day before the batch ahead
+// of it when the test runs near midnight UTC.
 func nodeFromEvents(id string, evs []auditlog.Event) *auditNode {
 	node := &auditNode{id: id, evs: evs}
 	for start := 0; start < len(evs); start += 6 {
 		end := min(start+6, len(evs))
 		last := maxTime(evs[start:end]).Add(time.Second)
+		if n := len(node.batches); n > 0 && !last.After(node.batches[n-1].last) {
+			last = node.batches[n-1].last.Add(time.Second)
+		}
 		batchID := fmt.Sprintf("%s:%d:%x", id, start*512, start)
 		node.batches = append(node.batches, auditBatch{key: auditexport.ObjectKey("audit", id, batchID, last), evs: evs[start:end], last: last})
 	}
