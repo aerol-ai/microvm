@@ -15,12 +15,12 @@ timeline
     September 2026 : 3 releases : v0.5.6 to v0.6.0
     October 2026 : 8 releases : v0.6.1 to v0.6.8
     November 2026 : 13 releases : v0.6.9 to v0.7.7
-    December 2026 : 3 releases : v0.7.8 to v0.7.10
+    December 2026 : 4 releases : v0.7.8 to v0.7.11
 ```
 
 | Release line | Releases | Dates | Latest |
 |---|---|---|---|
-| [0.7](#07-release-line) | 11 | Nov 10, 2026 to Dec 13, 2026 | [v0.7.10](#v0710-safer-cluster-upgrades-and-rollbacks-and-auto-import-fixes) |
+| [0.7](#07-release-line) | 12 | Nov 10, 2026 to Dec 14, 2026 | [v0.7.11](#v0711-firecracker-on-slow-servers-cluster-wide-snapshot-lists-and-auto-import-of-images-named-by-digest) |
 | [0.6](#06-release-line) | 14 | Sep 28, 2026 to Nov 9, 2026 | [v0.6.13](#v0613-cluster-writes-that-never-hang-creates-right-after-a-leader-change-and-a-mirror-fallback-for-terraform-nodes) |
 | [0.5](#05-release-line) | 7 | Jun 1, 2026 to Sep 28, 2026 | [v0.5.7](#v057-dependency-updates) |
 | [0.4](#04-release-line) | 1 | May 28, 2026 | [v0.4.1](#v041-firecracker-runtime-wiring) |
@@ -29,6 +29,28 @@ timeline
 | [0.1](#01-release-line) | 8 | May 8, 2026 to May 16, 2026 | [v0.1.7](#v017-daytona-and-e2b-compatibility-snapshots-image-builds) |
 
 ## 0.7 release line
+
+### v0.7.11: Firecracker on slow servers, cluster-wide snapshot lists, and auto-import of images named by digest
+
+*December 14, 2026* · [Full notes](https://github.com/aerol-ai/microvm/releases/tag/v0.7.11)
+
+This release lets Firecracker sandboxes run on slow servers, such as a server that is itself a VM. On a cluster, a snapshot list now shows your snapshots from every node. It also lets auto-import copy an image named only by its digest.
+
+- **You can now set how long the server waits for a new Firecracker VM.** After the server starts a VM, it waits for the agent inside the VM to answer. Before, that wait was always 5 seconds. A server that is itself a VM (nested KVM, as on many VPS plans) can take longer than that to boot a VM, so every create failed. Set `SB_FIRECRACKER_HANDSHAKE_TIMEOUT` to a time from `1s` to `2m`, such as `30s`, in your own settings file, `/etc/sandboxd/local.env`, then restart `sandboxd`. If you have not set up that file yet, see [Keep your own settings](https://microvm.aerol.ai/getting-started/installer-options/#keep-your-own-settings). The default stays `5s`. Thanks to harrisonclewis for the report (#1499).
+  - The same wait covers a create, a template build, a start after a stop, and a warm VM handed to a create.
+  - A VM that answers in time starts just as fast as before.
+  - Two waits keep their own limit. A stopped sandbox that wakes up because traffic reached it has 15 seconds in all. On a Nitro node, a VM the node started ahead of time gets 1 second; if it does not answer, the create boots a VM the normal way, which uses the setting.
+- **When the wait runs out, the error names the setting.** The create fails with HTTP 500, and the message is: `firecracker runtime: vsock handshake: the guest agent did not answer within 5s: raise SB_FIRECRACKER_HANDSHAKE_TIMEOUT for slow hosts, such as a server that runs inside another VM (nested KVM)`. The server's log has the same words, with the low-level error in front of them. On the Runloop facade, a create that is still running after 25 seconds answers at once, and later shows `failure` without this message.
+- **On a cluster, a snapshot list now shows your snapshots from every node.** A snapshot is stored on the node that made it. Before, a list showed only the snapshots on the node that answered, though a sandbox could start from any of them. Now the list finds which nodes hold your next snapshots, asks only those nodes, and puts the answers in name order. `limit` and `starting_after` work as before. If one of those nodes does not answer, you still get a page, marked `"partial": true`, so you know the page may be short. List it again with the same `starting_after`. `aerolvm get snapshots` says so on stderr, and the SDKs read the flag from their next release. Thanks to harrisonclewis for the report (#1498).
+  - A snapshot the cluster's shared record does not know about shows only in lists that its own node answers, and the page is not marked partial. That is a snapshot saved before v0.6.8, or one whose record update failed (for example, during a leader election).
+
+**Before you upgrade:**
+
+- **A create that fails this way now answers HTTP 500.** Before, `/v1` and the E2B facade answered 400 and the Daytona facade answered 504 (`sandbox create exceeded timeout`), and the message named no fix. None of the five AerolVM SDKs retries a 400 or a 500. If a script checks for the old status on this error, change it to 500.
+- **A bad `SB_FIRECRACKER_HANDSHAKE_TIMEOUT` stops `sandboxd`.** A value that is not a time, or is below `1s` or above `2m`, makes `sandboxd` refuse to start, and its log says why. This check runs on every node, even one that does not run Firecracker. If you do not set it, the wait stays 5 seconds.
+- **On a cluster, stay well below `2m`, such as `30s`.** A cluster holds each create's place for 2 minutes, and that time also covers the image download and the disk build before the VM starts.
+- **On a cluster, upgrade the servers before the agents.** An agent asks a server where your snapshots are. A server on an older version cannot answer, so until it is upgraded, a snapshot list from that agent shows only the agent's own snapshots, marked `"partial": true`.
+- **On Kubernetes,** set `worker.extraEnv.SB_FIRECRACKER_HANDSHAKE_TIMEOUT: "30s"` in the Helm chart and replace the worker pods. Replacing a worker pod ends every sandbox on it.
 
 ### v0.7.10: safer cluster upgrades and rollbacks, and auto-import fixes
 
