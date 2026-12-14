@@ -17,6 +17,8 @@ These posts go deeper than the docs. They explain how AerolVM works inside, why 
 | Post | What it covers |
 |---|---|
 | [Why AerolVM exists](/engineering-distributed-sandbox-runtime/) | Why no self-hosted sandbox platform could span many servers, and how one program fills that gap. |
+| [How and why we built our k8s substrate](/engineering-k8s-substrate/) | Why a sandbox is not a Kubernetes pod, how one worker pod per machine holds hundreds of sandboxes, the hard parts on EKS, and what we measured. |
+| [How we fixed CoW, making sandboxes extremely simple](/engineering-copy-on-write/) | How sandboxes made from one template share its memory and disk, why they once could write only to `/tmp`, and the overlay fix. |
 | [Engine, chassis, runtime](/engineering-runtime-layers/) | Why Firecracker, Cloud Hypervisor, Kata and gVisor sit at different layers, and why AerolVM drives Firecracker itself. |
 | [Safe retries (idempotency)](/engineering-idempotency/) | How retried and duplicate API calls stay safe. |
 | [Placement and failover](/engineering-placement-failover/) | How a cluster picks a server for each sandbox, agrees on who owns it, and recovers sandboxes when a server dies. |

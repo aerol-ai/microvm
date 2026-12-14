@@ -101,7 +101,7 @@ These calls are in `configureVMMForLoad` in `driver.go`. On the warm path, the T
 
 Only then does the resume call start the vCPUs: `PatchVM`, which is Firecracker's `PATCH /vm` with state `Resumed`. The guest kernel never runs against the template's disk or network card. It runs against its own from the first instant.
 
-`EnableDiffSnapshots` does the same job for memory. Without it, the memory image is mapped read/write, and clone writes corrupt the template directly. With it, the mapping is `MAP_PRIVATE`, and the kernel's copy-on-write handler sends each first write to a fresh private page.
+Memory needs no swap. Firecracker maps the template's memory file with `MAP_PRIVATE`, so the kernel's copy-on-write handler sends each clone's first write to a page to a fresh private page. The template's file never changes. The `track_dirty_pages` flag on the load only logs which pages changed; it does not cause the copy-on-write. See [How we fixed CoW](/engineering-copy-on-write/).
 
 ### 2. vsock: a channel that works before the network does
 

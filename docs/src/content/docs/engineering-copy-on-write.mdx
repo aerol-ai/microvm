@@ -1,0 +1,269 @@
+---
+title: How we fixed CoW, making sandboxes extremely simple
+description: How every Firecracker sandbox made from one template shares its memory and disk, why those sandboxes once could write only to /tmp, and the overlay fix that gives each one a writable disk of its own in a few milliseconds.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import CowFlow from '../../components/flow/CowFlow.tsx';
+
+*By [Suman Saurabh](https://www.linkedin.com/in/ssumansaurabh/), maintainer of AerolVM.*
+
+A Firecracker **template** is a booted VM saved to disk. Every sandbox made from it is a **clone** of that VM. Clones should share everything they have not changed, and copy only what they change. That idea is called **copy-on-write**, or CoW.
+
+Memory was easy. The disk took three tries. This post explains what broke and how we fixed it. The result is simple to use: a sandbox from a template behaves like any normal machine.
+
+**In short:**
+
+- A clone maps the template's saved memory as copy-on-write. Mapping it took 3 ms on a bare-metal server, and no page is copied until the clone writes it.
+- The template's disk must never change, so clones attach it read-only. For a while, that meant they could write only to `/tmp`. `pip install` failed with "Read-only file system".
+- The fix mounts an overlay inside the VM while the template is built, before it is saved. Each clone then gets its own copy of a small overlay disk, about 2 MiB of data.
+- That copy took 2.8 ms (tmpfs) to 7.9 ms (ext4) at the median in our test. Where the filesystem supports reflinks, it copies no data at all.
+- Now a sandbox from a template can write anywhere, keeps its changes through stop and start, and never sees another sandbox's files.
+- Copies of a stopped VM keep their empty space empty. One saved sandbox shrank from 11,265 MiB to 597 MiB.
+
+## What a template is
+
+A template holds three files: the VM's memory, the VM's device state, and its root disk. To make a sandbox, AerolVM loads those files into a new Firecracker process and resumes the VM. The guest kernel is already booted, so there is nothing to boot.
+
+<CowFlow client:visible />
+
+**What this shows:** every sandbox made from a template shares the template's memory and root disk. Each one keeps only what it changed: its own memory pages and its own overlay disk. Your code sees one ordinary, writable `/`.
+
+## Memory: copy-on-write from the kernel
+
+Firecracker loads a template's memory file with `mmap` and the `MAP_PRIVATE` flag. This asks Linux for a private view of a shared file:
+
+- **Reads** come from the server's page cache. Every clone of one template reads the same physical pages.
+- **The first write** to a page makes the kernel copy that one page for that clone only. The template's file never changes.
+
+Nothing is copied up front, so loading is fast. On one `c5.metal` server, loading the memory took 3 ms, and starting the Firecracker process 7 ms. A whole create from a template took 34 ms at the median.
+
+The load also sets `track_dirty_pages`. That flag only logs which pages a clone changed. It does not cause the copy-on-write; the kernel does that on its own. [How clones share memory](/firecracker-hydration/#how-clones-share-memory-copy-on-write) covers the details and the costs.
+
+## The disk took three tries
+
+### Try 1: share the disk, writable
+
+The first clones shared the template's root disk directly, with write access. A write from one clone landed in the file every other clone was reading.
+
+Each VM caches its filesystem in its own memory. Two VMs writing one disk, each trusting its own cache, corrupt it. One bad clone could break every sandbox made from that template.
+
+### Try 2: read-only, with nowhere to write
+
+In May 2026 we made the template's root disk read-only for every clone. A clone that tries to change it now gets an error, instead of quietly corrupting the shared image.
+
+Each clone also got a second disk, the **overlay disk**, meant for its writes. But nothing inside the VM mounted it. It was a 1 MiB placeholder that no program used.
+
+So a sandbox made from a template could write only to `/tmp`, which lives in memory. Everyday commands such as `pip install`, `apt-get install` and `echo hi > /root/x` all failed with "Read-only file system". A sandbox made straight from an image could write anywhere. A user had to know which kind they had, and which folders worked. That is the opposite of simple.
+
+This try also had a hole. A template with no saved snapshot boots its kernel from scratch, a **cold boot**. A cold boot hard-linked the template's disk file into the VM's folder and opened it with write access. A crashed create could leave that link behind. The next create's copy could then open the link and empty the template through it.
+
+We fixed that hole first, in November. A cold boot now gets its own sparse copy of the disk. The copy is always a new file, created with `O_EXCL`, so a leftover link is replaced, never written through. Files that many VMs share stay owned by root. The VMs can read them but cannot write them.
+
+### Try 3: an overlay inside the VM, set up before the save
+
+An **overlay filesystem** stacks two layers. The lower layer is read-only. The upper layer takes every write. Reads look in the upper layer first, then fall through to the lower one. Docker images use the same idea.
+
+The trick is *when* to mount it. We mount it while the template is built, before the VM is saved:
+
+1. The template's VM boots with a flag on its kernel command line.
+2. Its first program, AerolVM's in-VM agent, mounts an overlay. The lower layer is the read-only root disk. The upper layer is the overlay disk.
+3. The agent moves `/` onto the overlay with `pivot_root`, before anything else runs.
+4. The server checks that the VM did it. It then saves the VM with the overlay mounted, and saves the overlay disk exactly as it was, next to the memory file.
+
+Every clone then gets its own copy of that saved overlay disk, before its VM loads. It cannot be a fresh empty disk. The saved memory already holds the VM's filesystem state for that exact disk: open files, cached blocks, the journal. A different disk would not match, and the guest would corrupt it.
+
+So the template's checksum covers the overlay too. The server checks it before it loads a template.
+
+The copy is small and fast:
+
+- The overlay is a 10 GiB **sparse file**: space nobody wrote takes no room on the server. We format it with settings that write 168 KiB instead of 69,868 KiB. After the template's boot it holds about 1.3 to 2.4 MiB of data.
+- On XFS and Btrfs the copy is a **reflink**: the new file shares the old one's blocks until either side writes. Elsewhere it is a sparse copy of the data alone.
+- In a laptop test of 50 runs, the sparse copy's median was 2.8 ms on tmpfs and 7.9 ms on ext4 with no reflink.
+- A cold load runs the copy while the VM process starts, so the two overlap. The warm pool copies when it prepares a VM, before any create asks for it.
+- The VM does nothing extra when it resumes. The mount was saved with the template.
+
+We have not re-measured the 34 ms create on a bare-metal server since this change.
+
+| | Before (try 2) | Now (try 3) |
+|---|---|---|
+| `pip install`, `apt-get install`, files in `/root` | "Read-only file system" | Works |
+| Where a sandbox's writes go | `/tmp`, in memory | Its own overlay disk |
+| The template's disk | Shared, read-only | Shared, read-only, unchanged |
+| One sandbox sees another's files | No | No |
+
+## Copies that keep their holes
+
+Stop saves a sandbox's memory and disks to the server's disk, and Start brings them back. Both steps copy files that are mostly empty space.
+
+An ordinary copy reads each empty stretch as zeros and writes the zeros out. A 10 GiB disk then takes the full 10 GiB on every copy. AerolVM's copy asks the filesystem where the data is, and copies only that. On one bare-metal server:
+
+| | Ordinary copy | AerolVM's copy |
+|---|---|---|
+| Saved copy of one sandbox | 11,265 MiB | 597 MiB |
+| Stop | 105 to 108 s | 15 s |
+| Start | 88 s | 3.6 s |
+
+[Stop and start without filling the disk](/engineering-sparse-disks/) tells that story in full.
+
+The same holes caused a second problem. When a sandbox stops or starts, the server checks its memory file with a hash, and that check read every empty page too. Linux counted each page it read against `sandboxd`'s own memory limit. To make room, Linux pushed out `sandboxd`'s database log, which it then had to read back from disk.
+
+Now the hash reads only the data, and counts each hole as zeros. The hash comes out the same, so files already saved still load. In a test at a quarter of the live run's size, `sandboxd` hit its memory limit 2,243 times before the fix, and 0 times after. A template build there went from 487 ms to 215 ms.
+
+## The rules that keep clones safe
+
+Sharing is only safe when no clone can change what others read. These rules hold on every path that starts a VM:
+
+- **The template's files are read-only to VMs.** The root disk is attached read-only. Shared files are owned by root, with mode 0640.
+- **Every file a VM writes is its own.** Each copy is a new file, created with `O_EXCL`.
+- **The overlay matches the memory.** Its fingerprint is part of the template's checksum, checked before a load.
+- **A template outlives its clones.** The server refuses to delete a template while any sandbox or warm VM uses it.
+- **Each clone becomes unique before your code runs.** It gets its own network, identity and fresh randomness. See [The frozen-kernel problem](/engineering-frozen-kernel-problem/) and [Randomness in clones](/randomness-in-cloned-sandboxes/).
+- **Shared pages stay within a tenant.** Two clones of one template share physical memory until they write it. Attacks such as Rowhammer can work across shared pages. In a multi-tenant setup, give each tenant its own templates.
+
+[Correct snapshot clones](/engineering-snapshot-correctness/) lists five ways a clone can go wrong, and the check for each.
+
+## What it looks like from your code
+
+This is the "extremely simple" part. A server operator builds a template once, here named `py311`. After that, you create sandboxes from it and use them like any machine. This one installs a package, stops, starts again, and still has it:
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { MicroVM } from "@aerol-ai/aerolvm-sdk";
+
+    const client = new MicroVM(); // reads SB_API_URL and SB_PAT_TOKEN
+
+    const sandbox = await client.create({
+      image: "python:3.11",
+      runtime: "firecracker",
+      templateId: "py311",
+    });
+    await sandbox.exec("pip install requests");
+
+    await sandbox.stop();
+    await sandbox.start();
+
+    const result = await sandbox.exec(`python3 -c "import requests; print(requests.__version__)"`);
+    console.log(result.stdout);
+
+    await sandbox.destroy();
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    from microvm import MicroVM
+
+    client = MicroVM()  # reads SB_API_URL and SB_PAT_TOKEN
+
+    sandbox = client.create(
+        image="python:3.11",
+        runtime="firecracker",
+        templateId="py311",
+    )
+    sandbox.exec("pip install requests")
+
+    sandbox.stop()
+    sandbox.start()
+
+    result = sandbox.exec("python3 -c \"import requests; print(requests.__version__)\"")
+    print(result["stdout"])
+
+    sandbox.destroy()
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    client, err := microvm.NewClient() // reads SB_API_URL and SB_PAT_TOKEN
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    sandbox, err := client.Create(ctx, sdktypes.CreateSandboxOptions{
+        Image:      "python:3.11",
+        Runtime:    sdktypes.RuntimeFirecracker,
+        TemplateID: "py311",
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer sandbox.Destroy(ctx)
+
+    if _, err := sandbox.ExecCommand(ctx, "pip install requests"); err != nil {
+        log.Fatal(err)
+    }
+    if err := sandbox.Stop(ctx); err != nil {
+        log.Fatal(err)
+    }
+    if err := sandbox.Start(ctx); err != nil {
+        log.Fatal(err)
+    }
+
+    result, err := sandbox.ExecCommand(ctx, `python3 -c "import requests; print(requests.__version__)"`)
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Print(result.Stdout)
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use aerolvm_sdk::{Client, CreateOptions};
+
+    let client = Client::new(None, None)?; // reads SB_API_URL and SB_PAT_TOKEN
+
+    let mut sandbox = client.create(CreateOptions {
+        image: "python:3.11".into(),
+        runtime: Some("firecracker".into()),
+        template_id: Some("py311".into()),
+        ..Default::default()
+    })?;
+    sandbox.exec("pip install requests")?;
+
+    sandbox.stop()?;
+    sandbox.start()?;
+
+    let result = sandbox.exec(r#"python3 -c "import requests; print(requests.__version__)""#)?;
+    print!("{}", result.stdout);
+
+    sandbox.destroy()?;
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    MicroVMClient client = new MicroVMClient(); // reads SB_API_URL and SB_PAT_TOKEN
+
+    Sandbox sandbox = client.create(
+        new CreateOptions()
+            .setImage("python:3.11")
+            .setRuntime("firecracker")
+            .setTemplateId("py311")
+    );
+    sandbox.exec("pip install requests");
+
+    sandbox.stop();
+    sandbox.start();
+
+    ExecResult result = sandbox.exec("python3 -c \"import requests; print(requests.__version__)\"");
+    System.out.print(result.stdout);
+
+    sandbox.destroy();
+    ```
+  </TabItem>
+</Tabs>
+
+There is no special folder to write to, no volume to attach, and no copy step. The sandbox shares the template's memory and disk, and pays only for what it changes.
+
+## What is not done yet
+
+- **Saving a template sandbox as a snapshot.** `createSnapshot` on a sandbox with the writable overlay is refused with a plain error. Stop and start still save and restore everything.
+- **Choosing the overlay's size per sandbox.** `overlay_size_gb` on such a create is refused. The server setting `SB_FIRECRACKER_TEMPLATE_OVERLAY_GB` sets it for all, 10 GiB by default.
+- **Older templates.** A template built before this change keeps the read-only root, even after a rebuild. Delete it and create it again. See [Writing inside the sandbox](/firecracker-templates/#writing-inside-the-sandbox).
+
+## Related
+
+- [Firecracker snapshot restore](/firecracker-hydration/): what is shared, what is not, and how a template sandbox writes to its disk.
+- [Firecracker templates](/firecracker-templates/): build, list and delete templates.
+- [Stop and start without filling the disk](/engineering-sparse-disks/): the sparse copy, measured.
+- [Correct snapshot clones](/engineering-snapshot-correctness/): five ways a clone can go wrong.
+- [The frozen-kernel problem](/engineering-frozen-kernel-problem/): how each clone becomes unique.
