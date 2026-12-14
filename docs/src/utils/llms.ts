@@ -271,7 +271,7 @@ function mdxToMarkdown(body: string, site: Site): string {
       continue
     }
     // An interactive diagram; the page's own text says the same thing.
-    if (/^<SecurityFlow\b.*\/>$/.test(trimmed)) continue
+    if (/^<[A-Z]\w*Flow\b.*\/>$/.test(trimmed)) continue
     if (/^import\s.+\sfrom\s+['"][^'"]+['"];?$/.test(trimmed)) continue
     if (/^export\s+(const|let|function)\s/.test(trimmed)) continue
     if (/^\{\/\*.*\*\/\}$/.test(trimmed)) continue
