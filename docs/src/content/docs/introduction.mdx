@@ -152,7 +152,7 @@ A sandbox platform is only cheap if each server holds many sandboxes. AerolVM sh
 - **Disks stay small.** A sandbox's 10 GiB disk uses a few hundred MiB of real space, even after it is stopped and started again.
 - **Lighter walls pack tighter.** WebAssembly and V8 isolates give up a full Linux system to fit even more sandboxes on a server.
 
-In one density test, a single 48-core server ran 256 containers and 256 Firecracker VMs at once. It still had CPU and memory to spare. Read [how clones share memory](/firecracker-hydration/#how-clones-share-memory-copy-on-write).
+In one density test, a single 48-core server ran 256 containers and 256 Firecracker VMs at once. It still had CPU and memory to spare. Those VMs each booted on their own, with no template to share. Read [how we fixed CoW](/engineering-copy-on-write/).
 
 ## How AerolVM handles sandbox security
 
@@ -193,6 +193,8 @@ Already using another sandbox? The official [E2B](/using-e2b-sdk/), [Daytona](/u
 The hardest problems we solved, each written up by the people who built it:
 
 - **[Why AerolVM exists](/engineering-distributed-sandbox-runtime/).** No self-hosted sandbox platform could span many servers. Here is how one Go program does it.
+- **[How and why we built our k8s substrate](/engineering-k8s-substrate/).** A sandbox is not a pod. On EKS, a cold create took 232 ms, against 1,078 ms for one pod per sandbox, with zero Kubernetes writes.
+- **[How we fixed CoW, making sandboxes extremely simple](/engineering-copy-on-write/).** Clones share one template's memory and disk, and still write anywhere. Each one copies about 2 MiB.
 - **[Engine, chassis, runtime](/engineering-runtime-layers/).** Where Firecracker, Cloud Hypervisor, Kata and gVisor each sit, and why we drive Firecracker ourselves.
 - **[Firecracker snapshot restore](/firecracker-hydration/).** How a create becomes "attach and resume", and how clones share one copy of memory.
 - **[Stop and start without filling the disk](/engineering-sparse-disks/).** A saved sandbox shrank from 11 GiB to 597 MiB. Start went from 88 seconds to 3.6.

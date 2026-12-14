@@ -223,6 +223,8 @@ const getBlogSidebarConfig = (): NavigationGroup[] => [
     category: NavigationCategory.ENGINEERING,
     entries: [
       link('/engineering-distributed-sandbox-runtime', '- Why AerolVM exists?'),
+      link('/engineering-k8s-substrate', '- Our k8s substrate'),
+      link('/engineering-copy-on-write', '- How we fixed CoW'),
       link('/engineering-runtime-layers', '- Engine, chassis, runtime'),
       link('/engineering-idempotency', '- Safe retries (idempotency)'),
       link('/engineering-placement-failover', '- Placement and failover'),

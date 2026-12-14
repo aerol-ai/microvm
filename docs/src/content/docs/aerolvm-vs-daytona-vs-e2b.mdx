@@ -3,11 +3,15 @@ title: AerolVM vs Daytona vs E2B
 description: See how AerolVM compares with Daytona and E2B on hosting, isolation, start time, features and cost.
 ---
 
-import { Aside } from '@astrojs/starlight/components';
+import { Aside, LinkButton } from '@astrojs/starlight/components';
 
 Daytona and E2B are two other products that run code in sandboxes. This page compares them with AerolVM, and explains why we built AerolVM.
 
 The Daytona and E2B columns come from their own docs and code repositories, as we read them in October 2026. Check their docs for the latest.
+
+Want to try AerolVM in your own AWS account? One CloudFormation stack builds a new EKS cluster and installs AerolVM in about 25 minutes. See [what the stack makes](/kubernetes/eks/#what-the-stack-makes).
+
+<LinkButton href="https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=https%3A%2F%2Faerolvm-downloads.s3.us-east-1.amazonaws.com%2Faerolvm%2Flatest%2Faerolvm-eks.yaml&stackName=aerolvm" icon="external">Deploy on EKS</LinkButton>
 
 ## Side by side
 
@@ -70,7 +74,7 @@ Each AerolVM number is a median: half of the sandbox creates were faster. We mea
 |---|---|---|
 | V8 isolate | about 4 ms | One `t3.medium`. The tenant's isolate group was already running. |
 | WASM | about 22 ms | Three `t3.large` servers in a cluster, with the WASM module already loaded |
-| Firecracker | about 34 ms | One `c5.metal`, using the snapshot warm pool (copies of an already-booted VM, ready to resume) |
+| Firecracker | about 34 ms | One `c5.metal`, creating from a template's snapshot (a saved, already-booted VM that each sandbox resumes) |
 | Containers on containerd | about 189 ms | Three `t3.medium` servers in a cluster |
 
 The E2B and Daytona numbers are the vendors' own published figures. We did not measure them.

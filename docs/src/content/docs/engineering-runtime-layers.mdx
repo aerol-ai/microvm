@@ -376,7 +376,7 @@ flowchart TB
 |---|---|---|
 | Max compatibility, lowest overhead, trusted-ish code | `runc` via containerd (`runtime: "docker"`) | Namespaces. Default OCI engine (~189 ms server-side create on our test servers). |
 | Untrusted code, container UX, no VM cost | gVisor (`runsc`) | Userspace kernel. Strong boundary, some syscall-compat gaps. |
-| Hardware-VM isolation with ~34 ms warm boot | Firecracker | Our hand-rolled driver + snapshot warm pool. Default microVM. |
+| Hardware-VM isolation with ~34 ms start from a template | Firecracker | Our hand-rolled driver + template snapshots. Default microVM. |
 | GPU passthrough / confidential VMs / hotplug | Cloud Hypervisor *(candidate engine)* | Same layer as Firecracker; swap the engine, reuse the chassis. |
 | Smallest possible footprint, WASI modules | WASM | Language-VM layer; resident host ~22 ms warm create. |
 | JS/TS `fetch` handlers, Workers density | Isolate (V8 / workerd) | Language-VM layer; ~4 ms warm server create; off by default. |

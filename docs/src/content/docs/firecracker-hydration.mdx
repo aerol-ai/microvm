@@ -259,9 +259,9 @@ graph TB
 
 ### What `track_dirty_pages` does, and what it costs
 
-This section covers a related flag that is easy to confuse with copy-on-write. We also set `track_dirty_pages=true` and `enable_diff_snapshots=true` on every load (in `driver.go`, `snapshot.go` and `warmspawn.go`). These do not cause the copy-on-write; the kernel already does that.
+This section covers a related flag that is easy to confuse with copy-on-write. We also set `track_dirty_pages=true` on every load (in `driver.go`, `snapshot.go` and `warmspawn.go`). It replaces the older `enable_diff_snapshots` flag, which Firecracker deprecated in v1.13. It does not cause the copy-on-write; the kernel already does that.
 
-They tell **KVM** (the Linux kernel's hardware virtualization) to keep a log of dirty, or changed, pages. Firecracker can then write a diff snapshot that holds only the pages a clone changed since restore.
+It tells **KVM** (the Linux kernel's hardware virtualization) to keep a log of dirty, or changed, pages. Firecracker can then write a diff snapshot that holds only the pages a clone changed since restore.
 
 [Firecracker's docs][fc-snap] say dirty-page tracking has a runtime cost. KVM write-protects pages, and the first write to each clean page causes a VM exit (a trip from the guest back to the host). We pay that cost on every clone today, even clones that will never be snapshotted again.
 
@@ -439,7 +439,7 @@ This section lists what this page does not claim. Keep these in mind before you 
 - **`overlay_size_gb` cannot be set for a template with a writable root.** The overlay disk is the root's write layer, and its size was fixed when the template was built (`SB_FIRECRACKER_TEMPLATE_OVERLAY_GB`). Such a request is refused before anything is set up.
 - **Disk admission counts `disk_gb`, not the overlay's size.** The server reserves each sandbox's `disk_gb` (10 GiB by default) when it checks for room. A sandbox made from a template can fill its overlay up to `SB_FIRECRACKER_TEMPLATE_OVERLAY_GB` of host disk, so keep that setting at or below the disk you plan per sandbox.
 - **The UFFD memory backend is not turned on.** With the File backend, the kernel handles page faults. UFFD would let a user program control faulting (prefetch, pre-warm, remote paging), but it is not wired up today.
-- **The diff-snapshot API is not public.** The groundwork (`track_dirty_pages=true`, `enable_diff_snapshots=true`) is on. But there is no public endpoint to *take* a diff snapshot of a running sandbox today.
+- **The diff-snapshot API is not public.** The groundwork (`track_dirty_pages=true`) is on. But there is no public endpoint to *take* a diff snapshot of a running sandbox today.
 - **Secrets must not live in the template snapshot.** `post_resume` carries no secrets. Per-sandbox secrets must arrive by a separate path: the cluster's sealed-secret system in `pkg/secrets/` and `internal/cluster/recovery_replication.go`. Never bake them into `snapshot.memory`, which every clone shares.
 - **Snapshot integrity is not authenticity.** The checksum check on load catches a corrupt memory file before it is mapped. It lives in `warmspawn.go` and `driver.go`, and is switched by `SB_FIRECRACKER_SNAPSHOT_VERIFY_ON_LOAD` (on by default). It does not stop a tenant who can write to the snapshot folder and produce a matching checksum.
 - **Shared copy-on-write pages are a tenant-isolation concern.** Two tenants whose VMs come from the same template share physical RAM for every page neither has written. Rowhammer, flush+reload and prime+probe attacks work across `MAP_PRIVATE` pages until one side writes them.

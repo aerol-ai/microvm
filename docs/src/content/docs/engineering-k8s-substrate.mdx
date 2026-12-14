@@ -1,0 +1,302 @@
+---
+title: How and why we built our k8s substrate
+description: Why an AerolVM sandbox is not a Kubernetes pod, how one worker pod per machine holds hundreds of sandboxes, the hard parts we hit on EKS, and what we measured against one pod per sandbox.
+---
+
+import { LinkButton, Tabs, TabItem } from '@astrojs/starlight/components';
+import K8sSubstrateFlow from '../../components/flow/K8sSubstrateFlow.tsx';
+
+*By [Suman Saurabh](https://www.linkedin.com/in/ssumansaurabh/), maintainer of AerolVM.*
+
+Most ways to run sandboxes on Kubernetes make each sandbox a pod. We measured that, and built something else. In AerolVM's Kubernetes install, Kubernetes runs one large **worker pod** on each machine. AerolVM runs the sandboxes inside it.
+
+We call this layer our **substrate**: the ground AerolVM stands on when it runs on Kubernetes. This post explains why we built it this way, how it works, the hard parts we hit on EKS, and what it measured.
+
+**In short:**
+
+- A sandbox is not a pod. Each machine runs one worker pod, sized to the machine, and many sandboxes live inside it.
+- Creating a sandbox writes nothing to the Kubernetes API. Ten sandboxes made as pods wrote 231 objects.
+- On EKS with gVisor, a cold create took 232 ms at the median and 358 ms at p99. One pod per sandbox took 1,078 ms and 14,174 ms.
+- On an m7i.xlarge, one pod per sandbox stopped at 37 sandboxes. AerolVM reached its default limit of 256. On a larger machine, one worker pod ran 1,000.
+- Every sandbox sits inside the pod's cgroup, so Kubernetes still sees the true CPU and memory use.
+- An AerolVM upgrade leaves running sandboxes alone. Their processes kept the same IDs through it.
+
+## Why a pod is too heavy for a sandbox
+
+A sandbox for an AI agent often lives for seconds or minutes. Agents start many at once, and they wait on each start. Kubernetes is built for the opposite: a few long-lived pods per machine, started in seconds.
+
+| | Kubernetes pod | AerolVM sandbox |
+|---|---|---|
+| Start time | Kubernetes' own goal is 99% of pods within 5 seconds | 4 ms (V8 isolate) to about 240 ms (a cold gVisor create on EKS) |
+| How many per machine | 110 by default. On EKS each pod also takes a VPC address, so an m7i.8xlarge holds at most 234 pods. | As many as CPU, memory and disk allow |
+| Network address | One VPC address each | Private to the worker pod. One VPC address per machine. |
+| Cost to Kubernetes | Several etcd writes each | None |
+| What it can run | Containers. VMs only through add-ons such as Kata. | Containers, gVisor, Firecracker VMs, WASM and V8 isolates |
+
+**etcd** is the database behind the Kubernetes API. Every pod, and every event about it, is written there. At thousands of sandboxes a minute, those writes become the bottleneck for the whole cluster.
+
+## Four designs we turned down
+
+We compared seven designs before writing code. These four show the problem best:
+
+- **One pod per sandbox.** This is how the Kubernetes [agent-sandbox](/moving-from-agent-sandbox/) project works. It costs slow cold starts, etcd writes per sandbox, a 110-pod cap per machine and a VPC address per sandbox. It also cannot run WASM or V8 isolates.
+- **Husk pods.** Empty pods wait, and a sandbox moves into one when it is claimed. The empty pods hold capacity while they wait. Two schedulers then meet in the middle, and Kubernetes ends up choosing the machine anyway.
+- **A privileged DaemonSet that uses the machine's own containerd.** This was our earlier plan. It changes the machine outside the pod: firewall rules next to kube-proxy, cgroups at the top of the machine, binaries in `/usr/local/bin`. Kubernetes could not see the sandboxes' use, so the autoscaler saw busy machines as empty.
+- **One Gateway API route per sandbox.** A route can only send traffic to a Kubernetes Service, and a sandbox is not one. We would need about 100,000 route objects in etcd, written on every create and delete.
+
+Another design, one Raft group per slice of sandboxes, was not needed yet. Separate [cells](/cells/) solve the same problem more simply. The design we chose is next.
+
+## What we built: one worker pod per machine
+
+The rule is one owner per job. **Kubernetes owns machines and pods. AerolVM owns sandboxes.** Ray and Spark split the work the same way: Kubernetes runs their processes, and their own schedulers place the small, fast work inside them.
+
+<K8sSubstrateFlow client:visible />
+
+**What this shows:** your app talks to a gateway. The gateway looks up the sandbox's worker in the servers' records and sends the call there. Inside the worker pod, the agent asks its own containerd to run the sandbox.
+
+The parts:
+
+- **The operator** makes one worker pod for each machine. It asks for nearly the whole machine. That is the memory the machine offers pods, less 1 GiB, and about 97% of its CPUs, less half a CPU. Its requests equal its limits, so Kubernetes gives it the Guaranteed class.
+- **The worker pod** has three main containers. `runtime` holds a small supervisor, the pod's own containerd, and every sandbox. `agent` runs `sandboxd`, AerolVM's daemon. `egress` filters every outbound request.
+- **Servers** keep the placement records in Raft, a way for several servers to agree on one shared record. The [placement post](/engineering-placement-failover/) explains how they pick a worker for each sandbox.
+- **Gateways** carry all client traffic. Workers open no ports to clients.
+- **Two custom resources**, `AerolCluster` and `AerolNode`, describe the cluster and each pod in it. Sandboxes never become Kubernetes objects.
+
+So Kubernetes schedules about one pod per machine. AerolVM schedules hundreds of sandboxes onto those pods, in milliseconds, with its own records.
+
+## Zero Kubernetes writes per sandbox
+
+The worker pod has no Kubernetes API token at all (`automountServiceAccountToken: false`). It could not write to the API if it tried. A create goes from the gateway to the worker and stops there.
+
+We counted the writes on EKS for 10 cold sandboxes, each created and deleted:
+
+| | Kubernetes API writes |
+|---|---|
+| One pod per sandbox (agent-sandbox) | 231: 50 Sandbox objects, 110 pod writes, 71 events |
+| AerolVM | 0 |
+
+This also means AerolVM keeps working when the Kubernetes API does not. In one test we cut AerolVM off from the Kubernetes API for 10 minutes. All 39 create-and-run rounds in that time worked.
+
+## The hard parts
+
+The idea is simple. Making it hold on real EKS machines took six problems.
+
+### Sandboxes escaped the pod's cgroup
+
+A **cgroup** is the kernel's box for counting and capping a group of processes' CPU and memory. Kubernetes caps each pod with one. A sandbox must sit inside the worker pod's cgroup, or Kubernetes cannot see its use and the pod's limit does not cap it.
+
+Our first test on EKS put the sandboxes outside. containerd's Kubernetes plugin gives a privileged container no private cgroup namespace. So our containerd used its default path, `/aerolvm/<sandbox id>`, at the top of the machine. Only a few helper processes stayed inside the pod.
+
+The fix is a small supervisor, the first process in the `runtime` container. It reshapes the container's own cgroup before anything else starts:
+
+```
+<the runtime container's cgroup>/
+├── supervisor/        the supervisor, with a memory reserve
+└── sandboxes/         every sandbox, capped at the pod's limit less the reserve
+    ├── _runtime/      containerd, and every shim and gVisor helper
+    └── <sandbox id>/  one per sandbox
+```
+
+Once this is set, `sandboxd` places every sandbox under `sandboxes/`. No code path can place one anywhere else. We checked it on Amazon Linux 2023 and on Bottlerocket: every process of every sandbox sat inside the pod.
+
+### One out-of-memory event killed every sandbox
+
+Next we started 1,000 sandboxes in one worker pod and had each write 48 MB. After 684 had written, the pod hit its 54 GiB limit. One out-of-memory event then killed everything in the container: every sandbox, every shim, containerd and `sandboxd`.
+
+The kubelet, which runs pods on each machine, kills all of a container's processes as one group by default. We had assumed the kernel would pick one sandbox first. On EKS it did not.
+
+It took seven test runs to get right. Now three rules hold:
+
+- **The machinery is never picked.** containerd and `sandboxd` run with an out-of-memory score of -999. Every sandbox process gets 500, so the kernel always picks a sandbox.
+- **A sandbox dies whole.** Each sandbox's cgroup is set to kill all its processes together. A gVisor sandbox's memory is one file shared by several processes. Killing just one of them freed nothing, and the pod stayed at its limit.
+- **Nothing above a sandbox dies as a group.** The groups above each sandbox do not kill as one, so one event never takes the machinery or another sandbox.
+
+Now a full pod loses one sandbox, and the other sandboxes keep running.
+
+### The network stays inside the pod
+
+Each sandbox gets a private network. The bridge, each sandbox's links, and a pool of ready network namespaces all live inside the worker pod's own network. On EKS, the machine's own network showed none of them.
+
+So the whole machine uses one VPC address for the worker pod, not one per sandbox. VPC addresses stop being a limit on density.
+
+Public traffic reaches sandboxes through gateways behind a load balancer. An AWS Network Load Balancer allows at most 50 listeners, so it cannot carry one port per sandbox. [TLS ports](/tcp-vs-tls-ports/) avoid that: they all share port 443, routed by hostname.
+
+### Upgrades must not stop sandboxes
+
+A worker pod can hold hundreds of sandboxes. Restarting it to upgrade AerolVM would stop every one of them.
+
+So the pod is split in two. The `runtime` container holds containerd and the sandboxes, and it rarely changes. The `agent` container holds `sandboxd`, which changes with every release. The operator upgrades a worker by changing the `agent` image in place, along with the small `egress` and `edge` containers. It never touches `runtime`, so Kubernetes restarts only the containers that changed. The sandboxes keep running.
+
+In our test, a gVisor sandbox made before the swap kept running. Its uptime went on counting, a file it wrote was still there, and its ten processes had the same IDs before and after. In a later test, an upgrade under load restarted no `runtime` container, and 9 sandboxes kept their sessions.
+
+### Machines go away
+
+Kubernetes clusters replace machines all the time: a new machine image, a Kubernetes upgrade, a smaller pool. Karpenter, the EKS autoscaler, would happily delete a machine full of sandboxes.
+
+So the operator owns the exit:
+
+- Worker pods carry Karpenter's `do-not-disrupt` annotation, and worker pools use `expireAfter: Never`. The operator retires old machines itself.
+- A cordon is the signal. When a machine is cordoned or marked drifted, the operator starts a **decommission**.
+- A decommission drains the worker, then moves its sandboxes to another worker. Firecracker and gVisor sandboxes can move with their memory: programs keep running, and only open connections drop.
+- A webhook and a PodDisruptionBudget refuse a plain delete of a live worker pod.
+
+On EKS managed node groups, the whole decommission takes at most 14 minutes, inside their 15-minute limit. The [operations guide](/kubernetes/operations/#replace-a-machine) lists every step.
+
+### Zones fail too
+
+New sandboxes go to the zone with the most free room. When a sandbox fails over, placement moves it to another zone if one has room. In a zone-loss test, 1 of 18 creates failed. The longest gap between working creates was 28 seconds, and the zone's 4 sandboxes set to be recreated were all back within 46 seconds.
+
+## Measured on EKS
+
+We ran AerolVM and agent-sandbox v1.0.10 side by side on EKS 1.36, with two m7i.xlarge machines. Both ran the same sandbox: `alpine:3.20` under gVisor, with 0.1 CPU and 64 MB. Every timing came from one pod inside the cluster.
+
+| | One pod per sandbox (agent-sandbox) | AerolVM |
+|---|---|---|
+| Cold create, 50 runs: p50 / p90 / p99 | 1,078 / 1,323 / 14,174 ms | 232 / 328 / 358 ms |
+| `python:3.12-slim`, cold, p50 | 1,100 ms | 231 ms |
+| Create from a warm pool of 5, p50 | 290 ms | 19 ms |
+| A burst of 20 against a pool of 5 | All ready in about 5 s | All created in 1.2 to 1.3 s |
+| Sandboxes on one machine until the next was refused | 37 ("Insufficient cpu") | 256 (a setting: the size of the network pool) |
+
+How to read it:
+
+- The agent-sandbox times include `kubectl` itself, about 70 to 165 ms. Even without that, its warm path is about 3 to 5 times slower than AerolVM's 19 ms.
+- AerolVM's worker had 3 of the machine's 4 CPUs. agent-sandbox had a whole machine.
+- Both fills stopped on a rule, not on the machine. Kubernetes counts each pod's CPU request. AerolVM stopped at its network pool size.
+
+To see how far one pod goes, we filled a larger machine, an m7i.4xlarge, with the same sandboxes:
+
+| Sandboxes in one worker pod | Time to create that step | kubelet memory | Worker pod memory |
+|---|---|---|---|
+| 0 | | 94 MB | 1.5 GB |
+| 100 | 7 s for 100 | 108 MB | 3.6 GB |
+| 500 | 25 s for 400 | 121 MB | 12.0 GB |
+| 1,000 | 34 s for 500 | 170 MB | 22.7 GB |
+
+These creates ran 20 at a time through a port-forward from a laptop. So the rate, about 15 a second, is a floor, not a limit.
+
+## Your code does not see Kubernetes
+
+The SDKs talk to the gateway's API, the same API a single server has. Point `SB_API_URL` at the gateway, and the same code runs on a laptop, one server or an EKS cluster. This sandbox uses gVisor and asks to start again on another machine if its machine dies:
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { MicroVM } from "@aerol-ai/aerolvm-sdk";
+
+    const client = new MicroVM(); // reads SB_API_URL and SB_PAT_TOKEN
+
+    const sandbox = await client.create({
+      image: "ubuntu:22.04",
+      runtime: "gvisor",
+      failover: { policy: "recreate" },
+    });
+    const result = await sandbox.exec("echo hello from the cluster");
+    console.log(result.stdout);
+
+    await sandbox.destroy();
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    from microvm import MicroVM
+
+    client = MicroVM()  # reads SB_API_URL and SB_PAT_TOKEN
+
+    sandbox = client.create(
+        image="ubuntu:22.04",
+        runtime="gvisor",
+        failover={"policy": "recreate"},
+    )
+    result = sandbox.exec("echo hello from the cluster")
+    print(result["stdout"])
+
+    sandbox.destroy()
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    client, err := microvm.NewClient() // reads SB_API_URL and SB_PAT_TOKEN
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    sandbox, err := client.Create(ctx, sdktypes.CreateSandboxOptions{
+        Image:    "ubuntu:22.04",
+        Runtime:  sdktypes.RuntimeGvisor,
+        Failover: &sdktypes.Failover{Policy: sdktypes.FailoverPolicyRecreate},
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer sandbox.Destroy(ctx)
+
+    result, err := sandbox.ExecCommand(ctx, "echo hello from the cluster")
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Print(result.Stdout)
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use aerolvm_sdk::{Client, CreateOptions, Failover};
+
+    let client = Client::new(None, None)?; // reads SB_API_URL and SB_PAT_TOKEN
+
+    let sandbox = client.create(CreateOptions {
+        image: "ubuntu:22.04".into(),
+        runtime: Some("gvisor".into()),
+        failover: Some(Failover { policy: "recreate".into() }),
+        ..Default::default()
+    })?;
+    let result = sandbox.exec("echo hello from the cluster")?;
+    print!("{}", result.stdout);
+
+    sandbox.destroy()?;
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    MicroVMClient client = new MicroVMClient(); // reads SB_API_URL and SB_PAT_TOKEN
+
+    Sandbox sandbox = client.create(
+        new CreateOptions()
+            .setImage("ubuntu:22.04")
+            .setRuntime("gvisor")
+            .setFailover(new Failover().setPolicy("recreate"))
+    );
+    ExecResult result = sandbox.exec("echo hello from the cluster");
+    System.out.print(result.stdout);
+
+    sandbox.destroy();
+    ```
+  </TabItem>
+</Tabs>
+
+No pod is made for this sandbox. The create goes to a worker pod, which starts it under gVisor in its own containerd.
+
+## What it costs you
+
+This design asks for two things that a pod per sandbox does not:
+
+- **A privileged worker.** The worker's `runtime` and `agent` containers run privileged, because they build sandboxes. With [split privilege mode](/kubernetes/security/#privilege-mode), only `runtime` is. Servers, gateways and the operator run under the `restricted` Pod Security level. `aerolvm k8s verify` checks the rules on a live cluster.
+- **A little node setup.** Amazon Linux 2023 does not load the `br_netfilter` kernel module, so the node's user data loads it. Bottlerocket needs one sysctl raised for gVisor.
+
+If your cluster refuses privileged pods, use [pod mode](/kubernetes/pod-mode/). There each sandbox is its own pod, under a RuntimeClass such as gVisor or Kata. No AerolVM pod is privileged. You pay two Kubernetes writes per sandbox and slower creates, and you lose snapshots, moves, SSH and Firecracker.
+
+## Try it
+
+The one-click EKS stack builds a new EKS cluster with this design in about 25 minutes. AerolVM itself installs in about 6.
+
+<LinkButton href="https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=https%3A%2F%2Faerolvm-downloads.s3.us-east-1.amazonaws.com%2Faerolvm%2Flatest%2Faerolvm-eks.yaml&stackName=aerolvm" icon="external">Deploy on EKS</LinkButton>
+
+On a cluster you already run, install the signed Helm chart, `oci://ghcr.io/aerol-ai/charts/aerolvm`. The [Kubernetes guide](/kubernetes/) covers both.
+
+## Related
+
+- [AerolVM on Kubernetes](/kubernetes/): the install guide, starting with "A sandbox is not a pod".
+- [Moving from agent-sandbox](/moving-from-agent-sandbox/): the same `kubectl` objects, backed by AerolVM.
+- [Hardware isolation on EKS](/hardware-isolation-on-eks/): Firecracker VMs on ordinary EKS machines.
+- [Placement and failover](/engineering-placement-failover/): how servers pick a worker and recover sandboxes.
+- [How AerolVM isolates sandboxes](/engineering-isolation/): the wall each runtime puts around a sandbox.
