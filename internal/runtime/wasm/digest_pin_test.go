@@ -39,7 +39,15 @@ func newDigestPinDriver(t *testing.T) (*Driver, string) {
 	t.Helper()
 	dir := t.TempDir()
 	// macOS sun_path is capped at 104 bytes — keep worker sockets under /tmp.
-	runDir := filepath.Join(os.TempDir(), "aw-pin")
+	// A new folder per test, not a fixed one: CI runs this package as parts
+	// side by side, each its own process (scripts/go-test-split.sh), and a
+	// fixed /tmp/aw-pin was shared. One part's cleanup removed it while a
+	// test in the other was binding a worker socket in it ("bind: no such
+	// file or directory").
+	runDir, err := os.MkdirTemp("", "aw-pin")
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = os.RemoveAll(runDir) })
 	modulesDir := filepath.Join(dir, "modules")
 	if err := os.MkdirAll(modulesDir, 0o700); err != nil {
