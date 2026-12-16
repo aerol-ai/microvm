@@ -163,11 +163,36 @@ func (l *ReadyListener) EnvVars() []string {
 
 // Wait accepts connections until a valid ready signal arrives or ctx expires.
 func (l *ReadyListener) Wait(ctx context.Context) error {
-	if l == nil || l.listener == nil {
+	if l == nil {
 		return errors.New("ready listener is not configured")
 	}
+	// Read the field once, under the lock Close takes. Close sets it to nil,
+	// and on Docker the caller closes the listener as soon as the health
+	// check wins, maybe while this goroutine is only starting. Wait and the
+	// AfterFunc below (which can run after Wait returns) use this copy only.
+	l.closeMu.Lock()
+	ln, ok := l.listener.(*net.UnixListener)
+	l.closeMu.Unlock()
+	if !ok {
+		return errors.New("ready listener is not configured")
+	}
+	// Accept does not watch ctx, only the listener's deadline. Without this
+	// a cancelled create (its caller went away) waited until ctx's deadline,
+	// and with no deadline until the end of its 30 s step.
+	stop := context.AfterFunc(ctx, func() { _ = ln.SetDeadline(time.Now()) })
+	defer stop()
 	invalid := 0
 	for {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			deadline = time.Now().Add(30 * time.Second)
+		}
+		// Set the deadline BEFORE checking ctx: this SetDeadline can
+		// overwrite the AfterFunc's "now". ctx.Err is set before the
+		// AfterFunc runs, so a cancel that came before this point is seen
+		// by the check below, and a later one moves the deadline again and
+		// wakes Accept.
+		_ = ln.SetDeadline(deadline)
 		if err := ctx.Err(); err != nil {
 			recordReadySocketTimeout()
 			return fmt.Errorf("ready socket wait: %w", err)
@@ -177,13 +202,7 @@ func (l *ReadyListener) Wait(ctx context.Context) error {
 			return errors.New("ready socket: too many invalid attempts")
 		}
 
-		deadline, ok := ctx.Deadline()
-		if !ok {
-			deadline = time.Now().Add(30 * time.Second)
-		}
-		_ = l.listener.(*net.UnixListener).SetDeadline(deadline)
-
-		conn, err := l.listener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				if ctx.Err() != nil {

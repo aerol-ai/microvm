@@ -29,11 +29,12 @@ import (
 // refused; there the port is freed on stop as before (heldport_other_test.go).
 func holdPort(t *testing.T) int {
 	t.Helper()
-	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, 0)
+	// SOCK_CLOEXEC: set in the same call, so a child started in between
+	// cannot inherit the fd (and the port).
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		t.Fatalf("hold port: socket: %v", err)
 	}
-	unix.CloseOnExec(fd)
 	fail := func(step string, err error) {
 		_ = unix.Close(fd)
 		t.Fatalf("hold port: %s: %v", step, err)

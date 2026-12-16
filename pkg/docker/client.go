@@ -1681,6 +1681,21 @@ func (c *Client) waitForToolboxReady(ctx context.Context, containerIP string, li
 	return c.waitForToolboxReadyAt(ctx, c.containerToolboxAddr(containerIP), listener)
 }
 
+// raceOverErr is the race context's error once its time is up, and nil
+// before. It also reads the clock: the context's own timer goroutine sets
+// Err, and a scheduler stall at the deadline can wake the health arm first.
+// Err alone would then say the time is not up, and the create would fail
+// with the poll's plain error (400) instead of the deadline (504).
+func raceOverErr(raceCtx context.Context) error {
+	if err := raceCtx.Err(); err != nil {
+		return err
+	}
+	if dl, ok := raceCtx.Deadline(); ok && !time.Now().Before(dl) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // waitForToolboxReadyAt is waitForToolboxReady against an already-resolved
 // toolbox host:port (see toolboxAddr).
 func (c *Client) waitForToolboxReadyAt(ctx context.Context, toolboxAddr string, listener *ReadyListener) (string, error) {
@@ -1727,8 +1742,10 @@ func (c *Client) waitForToolboxReadyAt(ctx context.Context, toolboxAddr string, 
 			// once the race is over. That failure IS the race's deadline;
 			// say so, so the create still matches context.DeadlineExceeded
 			// (the v1 handler's 504).
-			if err != nil && raceCtx.Err() != nil {
-				err = raceCtx.Err()
+			if err != nil {
+				if rerr := raceOverErr(raceCtx); rerr != nil {
+					err = rerr
+				}
 			}
 			ch <- result{source: "health", err: err}
 		case <-raceCtx.Done():
