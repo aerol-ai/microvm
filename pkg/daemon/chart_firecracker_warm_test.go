@@ -172,36 +172,7 @@ func TestChartNestedVirtEKSStackValues(t *testing.T) {
 // m7i.xlarge stack's values.
 func nestedVirtStackValues(t *testing.T) (base, nested string) {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "packaging", "eks", "aerolvm-eks.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stack struct {
-		Resources struct {
-			Installer struct {
-				Properties struct {
-					Source struct {
-						BuildSpec string `yaml:"BuildSpec"`
-					} `yaml:"Source"`
-				} `yaml:"Properties"`
-			} `yaml:"Installer"`
-		} `yaml:"Resources"`
-	}
-	// The template's !Ref and !Sub tags are on nodes this struct skips.
-	if err := yaml.Unmarshal(raw, &stack); err != nil {
-		t.Fatal(err)
-	}
-	var spec struct {
-		Phases struct {
-			Build struct {
-				Commands []string `yaml:"commands"`
-			} `yaml:"build"`
-		} `yaml:"phases"`
-	}
-	if err := yaml.Unmarshal([]byte(stack.Resources.Installer.Properties.Source.BuildSpec), &spec); err != nil || len(spec.Phases.Build.Commands) != 1 {
-		t.Fatalf("the installer's buildspec: %v", err)
-	}
-	script := spec.Phases.Build.Commands[0]
+	script := eksInstallerScript(t)
 	vars := strings.NewReplacer("${z1}", "us-east-1a", "${z2}", "us-east-1b", "${z3}", "us-east-1c",
 		"${WORKER_CPU}", "4", "${WORKER_MEMORY_GIB}", "16", "${MAX_WORKERS}", "6",
 		// An m7i.xlarge stack with a release whose CRD has the field

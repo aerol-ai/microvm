@@ -169,9 +169,11 @@ func TestChartNitroEKSStackValues(t *testing.T) {
 	}
 }
 
-// eksStackValuesFiles is each values file the stack's installer writes,
-// with its ${VARIABLES} given an m7i.xlarge stack's values.
-func eksStackValuesFiles(t *testing.T) map[string]string {
+// eksInstallerScript is the stack installer's bash script. It rides in the
+// Installer project's INSTALLER_SCRIPT environment variable: its buildspec
+// only writes it out and runs it, since a buildspec may be at most 25,600
+// bytes (integration-tests/safety TestEKSStackFitsCodeBuild).
+func eksInstallerScript(t *testing.T) string {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "packaging", "eks", "aerolvm-eks.yaml"))
 	if err != nil {
@@ -181,29 +183,37 @@ func eksStackValuesFiles(t *testing.T) map[string]string {
 		Resources struct {
 			Installer struct {
 				Properties struct {
-					Source struct {
-						BuildSpec string `yaml:"BuildSpec"`
-					} `yaml:"Source"`
+					Environment struct {
+						EnvironmentVariables []struct {
+							Name  string    `yaml:"Name"`
+							Value yaml.Node `yaml:"Value"`
+						} `yaml:"EnvironmentVariables"`
+					} `yaml:"Environment"`
 				} `yaml:"Properties"`
 			} `yaml:"Installer"`
 		} `yaml:"Resources"`
 	}
-	// The template's !Ref and !Sub tags are on nodes this struct skips.
+	// The template's !Ref and !Sub tags are on nodes this struct skips, or
+	// keeps as a yaml.Node.
 	if err := yaml.Unmarshal(raw, &stack); err != nil {
 		t.Fatal(err)
 	}
-	var spec struct {
-		Phases struct {
-			Build struct {
-				Commands []string `yaml:"commands"`
-			} `yaml:"build"`
-		} `yaml:"phases"`
+	for _, v := range stack.Resources.Installer.Properties.Environment.EnvironmentVariables {
+		if v.Name == "INSTALLER_SCRIPT" && v.Value.Tag == "!!str" && v.Value.Value != "" {
+			return v.Value.Value
+		}
 	}
-	if err := yaml.Unmarshal([]byte(stack.Resources.Installer.Properties.Source.BuildSpec), &spec); err != nil || len(spec.Phases.Build.Commands) != 1 {
-		t.Fatalf("the installer's buildspec: %v", err)
-	}
+	t.Fatal("the Installer project has no INSTALLER_SCRIPT environment variable with a plain string value")
+	return ""
+}
+
+// eksStackValuesFiles is each values file the stack's installer writes,
+// with its ${VARIABLES} given an m7i.xlarge stack's values.
+func eksStackValuesFiles(t *testing.T) map[string]string {
+	t.Helper()
+	script := eksInstallerScript(t)
 	// The Raft log disk's size, as the installer sets it.
-	gib := regexp.MustCompile(`(?m)^\s*RAFT_LOG_GIB=([0-9]+)\s*$`).FindStringSubmatch(spec.Phases.Build.Commands[0])
+	gib := regexp.MustCompile(`(?m)^\s*RAFT_LOG_GIB=([0-9]+)\s*$`).FindStringSubmatch(script)
 	if gib == nil {
 		t.Fatal("the installer sets no RAFT_LOG_GIB")
 	}
@@ -216,7 +226,7 @@ func eksStackValuesFiles(t *testing.T) map[string]string {
 		// The default RaftLogDisk, gp3: the stack's aerolvm-gp3 class.
 		"${RAFT_LOG_GIB}", gib[1], "${raft_log_class}", "aerolvm-gp3")
 	files := map[string]string{}
-	for _, m := range regexp.MustCompile(`(?s)cat > /tmp/(values[a-z-]*\.yaml) <<EOF\n(.*?\n)EOF\n`).FindAllStringSubmatch(spec.Phases.Build.Commands[0], -1) {
+	for _, m := range regexp.MustCompile(`(?s)cat > /tmp/(values[a-z-]*\.yaml) <<EOF\n(.*?\n)EOF\n`).FindAllStringSubmatch(script, -1) {
 		files[m[1]] = vars.Replace(m[2])
 	}
 	return files
