@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1285,22 +1286,76 @@ func TestCreateWithReadySocketPath(t *testing.T) {
 	}
 }
 
+// TestCreateReadySocketWaitFailure: a failed socket wait fails the create
+// only when the toolbox does not answer health either. A process in the
+// sandbox can make the wait fail (bad pushes up to the listener's cap), and
+// that must not fail the create of a healthy sandbox. Past the create's
+// deadline nothing is asked: the socket error fails the create.
 func TestCreateReadySocketWaitFailure(t *testing.T) {
-	stubToolboxProbe(t)
-	orig := createReadyWaitFn
-	createReadyWaitFn = func(context.Context, *docker.ReadyListener) error {
-		return errors.New("ready timeout")
+	cases := []struct {
+		name       string
+		healthErr  error
+		cancelCtx  bool
+		wantErr    []string // substrings of the create error; nil = success
+		wantProbes bool
+	}{
+		{name: "toolbox answers health", wantProbes: true},
+		{name: "toolbox down too", healthErr: errors.New("down"),
+			wantErr: []string{"ready socket: ready timeout", "health:"}, wantProbes: true},
+		{name: "create deadline passed", cancelCtx: true,
+			wantErr: []string{"ready socket: context canceled"}},
 	}
-	t.Cleanup(func() { createReadyWaitFn = orig })
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stubToolboxProbe(t)
+			var probes atomic.Int64
+			pollToolboxHealthFn = func(context.Context, string, int) error {
+				probes.Add(1)
+				return tc.healthErr
+			}
+			ctx, timing := createtiming.With(context.Background())
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			orig := createReadyWaitFn
+			createReadyWaitFn = func(context.Context, *docker.ReadyListener) error {
+				if tc.cancelCtx {
+					cancel()
+					return context.Canceled
+				}
+				return errors.New("ready timeout")
+			}
+			t.Cleanup(func() { createReadyWaitFn = orig })
 
-	d := newTestDriver(t)
-	d.cfg.ReadyEnabled = true
-	d.cfg.ReadyDir = shortReadyDirForCreate(t)
-	_, err := d.Create(context.Background(), models.CreateSandboxRequest{
-		Image: "alpine:3.20", ContainerCommand: []string{"sleep"},
-	}, "s2", "tok", nil)
-	if err == nil || !strings.Contains(err.Error(), "ready socket") {
-		t.Fatalf("err=%v", err)
+			d := newTestDriver(t)
+			d.cfg.ReadyEnabled = true
+			d.cfg.ReadyDir = shortReadyDirForCreate(t)
+			d.cfg.ToolboxWaitTimeout = 100 * time.Millisecond
+			d.cfg.ReadinessPollInit = 5 * time.Millisecond
+			_, err := d.Create(ctx, models.CreateSandboxRequest{
+				Image: "alpine:3.20", ContainerCommand: []string{"sleep"},
+			}, "s2", "tok", nil)
+
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("create: %v", err)
+				}
+				if timing.Source != "health" {
+					t.Fatalf("source = %q, want health", timing.Source)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("create succeeded, want an error")
+				}
+				for _, want := range tc.wantErr {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("err = %v, want it to contain %q", err, want)
+					}
+				}
+			}
+			if got := probes.Load() > 0; got != tc.wantProbes {
+				t.Fatalf("health probed = %v, want %v", got, tc.wantProbes)
+			}
+		})
 	}
 }
 
