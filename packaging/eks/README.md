@@ -277,13 +277,22 @@ groups, the Lambdas. It looks at every input and fails the stack within
 about a minute, with every problem it found and what to change, as
 `Input check: ...`. It refuses only what is certainly wrong. When a lookup
 fails, it lets the stack go on, and the step that needs the value decides.
+It never stops a stack on its own trouble: each AWS call waits at most
+5 s to connect and 10 s for an answer, and with 25 s of the Lambda's 120 s
+left it stops checking and answers. Without an answer, CloudFormation would
+fail `InputCheck` after 300 s, and a rollback that ends that way is stuck.
 
 - **On an update**, it checks an input only when it changed: a value that
   did not change was taken before, and refusing it would block every
-  update. Zones are compared with the stack's subnets, and Kubernetes with
-  the cluster: zones cannot change, and Kubernetes cannot go back. The
-  first update from a template made before this check has no old values,
-  so it checks those two and the release. During a rollback it checks
+  update. Zones are compared with the stack's subnets: they cannot change.
+  Kubernetes is compared with its old value: it cannot go back. The first
+  update from a template made before this check has no old values, so it
+  checks the zones and the release. It leaves Kubernetes to EKS then: EKS
+  upgrades a cluster whose version's support has ended, so the cluster
+  may run a newer version than that template names, and CloudFormation
+  does not touch the version while the parameter stays the same. A zone is
+  refused only when it is `impaired` or `unavailable`; one in `information`
+  or `constrained` state still runs machines. During a rollback it checks
   nothing: the old inputs passed before, and refusing them would leave the
   stack in `UPDATE_ROLLBACK_FAILED`.
 - **A new parameter** must go to `InputCheck` by its own name and get an
@@ -302,8 +311,11 @@ fails, it lets the stack go on, and the step that needs the value decides.
   `TestEKSStackPaidResourcesWaitForTheInputCheck` lists the free types.
 - **Tests.** `TestEKSStackInputCheck` runs the Lambda's own code against a
   fake AWS and GHCR, one case for each refusal and each "go on".
-  `integration-tests/k8s/eks-stack-inputs/run.sh` makes one stack for each
-  wrong input in real CloudFormation, checks the message, and deletes it.
+  `TestEKSStackInputCheckReadsTheChart` runs its chart reader on a real
+  chart archive. `integration-tests/k8s/eks-stack-inputs/run.sh` makes one
+  stack for each wrong input in real CloudFormation, checks the message,
+  and deletes it. If `InputCheck` lets a wrong input through, the kit
+  deletes that stack at once, before the NAT gateway and the cluster start.
   It makes nothing that costs money and takes about 15 minutes. Do not edit
   it while it runs: bash reads a script as it goes.
 

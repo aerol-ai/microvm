@@ -73,6 +73,7 @@ awsr s3 cp "$template" "s3://$bucket/$key" >/dev/null
 url="https://$bucket.s3.$region.amazonaws.com/$key"
 long="aerolvm-in-$(printf 'x%.0s' $(seq 1 90))"
 # make integration-reap finds a stack this run leaves behind.
+# shellcheck disable=SC2054 # the commas are the AWS CLI's Key=...,Value=... form
 tags=(Key=aerol:purpose,Value=eks-stack-inputs Key=aerol:owner,Value=itest
   "Key=aerol:ttl,Value=$(python3 -I -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ"))')")
 
@@ -90,7 +91,7 @@ cases=(
   "fractional-workers|-|MaxWorkers=3.5|Input check: MaxWorkers must be a whole number|"
   "cidr-host-bits|-|ApiAccessCidr=203.0.113.5/24|Input check: ApiAccessCidr 203.0.113.5/24;;use 203.0.113.0/24|"
   "no-such-admin|-|AdminPrincipalArn=arn:aws:iam::$account:role/aerolvm-no-such-role|Input check: AdminPrincipalArn names role aerolvm-no-such-role, which does not exist|"
-  "nitro-pool-too-big|-|NitroSandboxes=Enabled NitroMemoryPoolGiB=12|Input check: A 12 GiB Nitro pool is more than three quarters of an m7i.xlarge's memory;;11 or less|"
+  "nitro-pool-too-big|-|NitroSandboxes=Enabled NitroMemoryPoolGiB=12|Input check: A 12 GiB Nitro pool is more than three quarters of an m7i.xlarge's memory;;11 or less|has no Nitro worker pools"
   "both-firecracker|-|NitroSandboxes=Enabled NestedVirtSandboxes=Enabled|cannot both be Enabled|"
   # CloudFormation's early validation stops this one itself (2026-12-16);
   # the input check is there for when it does not.
@@ -190,9 +191,18 @@ while [ "$i" -lt "${#cases[@]}" ]; do
       for _ in $(seq 1 90); do
         st="$(status_of "${stacks[$k]}")"
         case "$st" in *_COMPLETE|*_FAILED|GONE) break ;; esac
+        # Every case is a wrong input. If the check lets one through, stop
+        # here: what waits for InputCheck (the NAT gateway, the cluster) is
+        # slow and paid.
+        if [ "$(awsr cloudformation describe-stack-resource --stack-name "${stacks[$k]}" --logical-resource-id InputCheck \
+          --query StackResourceDetail.ResourceStatus --output text 2>/dev/null)" = CREATE_COMPLETE ]; then
+          st=INPUT_CHECK_PASSED
+          break
+        fi
         sleep 10
       done
       reason="$(reasons_of "${stacks[$k]}")"
+      [ "$st" = INPUT_CHECK_PASSED ] && reason="InputCheck passed (the wrong input got through; the stack is deleted before anything paid starts) $reason"
       [ "$st" = CREATE_COMPLETE ] && reason="CREATE_COMPLETE (the stack was made: the wrong input got through) $reason"
       awsr cloudformation delete-stack --stack-name "${stacks[$k]}" >/dev/null || true
     fi
@@ -200,7 +210,8 @@ while [ "$i" -lt "${#cases[@]}" ]; do
   done
   for k in "${!names[@]}"; do
     [ -n "${sync[$k]}" ] && continue
-    for _ in $(seq 1 90); do
+    # A stack that got as far as its cluster takes about 25 minutes to go.
+    for _ in $(seq 1 180); do
       st="$(status_of "${stacks[$k]}")"
       case "$st" in GONE|DELETE_COMPLETE) break ;; DELETE_FAILED) echo "DELETE_FAILED: ${stacks[$k]}" | tee -a "$results"; break ;; esac
       sleep 10

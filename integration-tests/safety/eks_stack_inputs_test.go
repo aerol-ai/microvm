@@ -1,6 +1,10 @@
 package safety
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -194,6 +198,7 @@ type inputCase struct {
 	props   map[string]string
 	old     map[string]string
 	stack   string // the stack's name, in its StackId
+	leftMS  int    // the Lambda's time left; 0 means plenty
 	aws     map[string]any
 	charts  map[string]any
 	// Each must appear in the FAILED reason; none means SUCCESS.
@@ -213,6 +218,10 @@ func TestEKSStackInputCheck(t *testing.T) {
 		{name: "the same zone twice", props: map[string]string{"Zones": "us-east-1a,us-east-1a,us-east-1b"}, want: []string{"three different zones"}},
 		{name: "a Local Zone", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1-bos-1a"}, want: []string{"us-east-1-bos-1a is a local-zone"}},
 		{name: "an impaired zone", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1f"}, want: []string{"Zone us-east-1f is impaired"}},
+		{name: "a zone with a notice still runs machines", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1g"}},
+		// Never stop a stack on the check's own trouble: with too little
+		// time left to check, it answers SUCCESS before the Lambda times out.
+		{name: "the Lambda nearly out of time: go on", props: map[string]string{"Zones": "us-east-1a"}, leftMS: 20000},
 		{name: "a zone without the machine type", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1e"},
 			aws: map[string]any{"not_sold": [][]string{{"m7i.xlarge", "us-east-1e"}}}, want: []string{"AWS does not sell m7i.xlarge in us-east-1e"}},
 		{name: "a zone without the nested-virtualization type", props: map[string]string{"NestedVirtSandboxes": "Enabled"},
@@ -279,8 +288,10 @@ func TestEKSStackInputCheck(t *testing.T) {
 		// created on a running stack, with no old properties.
 		{name: "the first update from an older template", request: "Create",
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "clusters": map[string]string{"aerolvm": "1.36"}, "quota": 0}},
-		{name: "the first update from an older template lowers Kubernetes", request: "Create", props: map[string]string{"KubernetesVersion": "1.35"},
-			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "clusters": map[string]string{"aerolvm": "1.36"}}, want: []string{"cannot go back to 1.35"}},
+		// EKS upgraded the cluster past what the older template names:
+		// CloudFormation leaves the version alone, so the check does too.
+		{name: "the first update from an older template, on a cluster EKS upgraded", request: "Create", props: map[string]string{"KubernetesVersion": "1.35"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "clusters": map[string]string{"aerolvm": "1.36"}}},
 		{name: "the first update from an older template changes a zone", request: "Create", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1d"},
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "clusters": map[string]string{"aerolvm": "1.36"}}, want: []string{"Zones cannot change"}},
 		{name: "the stack cannot be read: go on", props: map[string]string{"Zones": "us-east-1a"},
@@ -407,6 +418,56 @@ func TestEKSStackHelperStartsTheInstallerOnlyForInstall(t *testing.T) {
 	}
 }
 
+// The input check reads a release's chart from GHCR as helm would: the
+// chart's own values.yaml (not a subchart's) and its CRDs. The other tests
+// replace chart_files; this one runs it on a real chart archive, so a
+// reader that lost values.yaml (and so refused every Nitro stack as "no
+// Nitro worker pools") fails here.
+func TestEKSStackInputCheckReadsTheChart(t *testing.T) {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, f := range []struct{ name, body string }{
+		{"aerolvm/Chart.yaml", "name: aerolvm\nversion: 0.7.12\n"},
+		{"aerolvm/values.yaml", "worker:\n  nitroMode: false\n"},
+		{"aerolvm/charts/sub/values.yaml", "sub: true\n"},
+		{"aerolvm/crds/aerolclusters.yaml", "allocatableMemoryMiB:\n"},
+		{"aerolvm/crds/aerolnodes.yaml", "kind: CustomResourceDefinition\n"},
+	} {
+		if err := tw.WriteHeader(&tar.Header{Name: f.name, Mode: 0o644, Size: int64(len(f.body)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(f.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	in := map[string]any{
+		"charts": map[string]string{"0.7.12": base64.StdEncoding.EncodeToString(buf.Bytes())},
+		"ask":    []string{"0.7.12", "0.7.99"},
+	}
+	var got map[string]*[2]string
+	runLambda(t, eksStack(t), "InputCheckFunction", "charts", in, &got)
+	c := got["0.7.12"]
+	if c == nil {
+		t.Fatalf("chart 0.7.12 was not read: %v", got)
+	}
+	if c[0] != "worker:\n  nitroMode: false\n" {
+		t.Errorf("values.yaml read as %q, want the chart's own values.yaml, not a subchart's", c[0])
+	}
+	if !strings.Contains(c[1], "allocatableMemoryMiB:") || !strings.Contains(c[1], "kind: CustomResourceDefinition") {
+		t.Errorf("the CRDs read as %q, want both files under crds/", c[1])
+	}
+	if got["0.7.99"] != nil {
+		t.Errorf("a release GHCR does not have read as %v, want None", got["0.7.99"])
+	}
+}
+
 // Only Install and NetworkCleanup may use the Helper, the resources it has
 // served since the stack's first release (v0.7.7). When an update fails,
 // CloudFormation puts the Helper's older code back and then deletes what
@@ -446,6 +507,7 @@ func runInputCheck(t *testing.T, stack *yaml.Node, mode string, cases []inputCas
 		Event  event          `json:"event"`
 		AWS    map[string]any `json:"aws"`
 		Charts map[string]any `json:"charts"`
+		LeftMS int            `json:"left_ms"`
 	}
 	defaults := inputCheckDefaults(t, stack)
 	var runs []run
@@ -489,7 +551,7 @@ func runInputCheck(t *testing.T, stack *yaml.Node, mode string, cases []inputCas
 		runs = append(runs, run{
 			Event: event{RequestType: req, StackID: "arn:aws:cloudformation:us-east-1:111122223333:stack/" + name + "/0f1e2d3c",
 				LogicalResourceID: "InputCheck", ResourceProperties: props, OldResourceProperties: old},
-			AWS: awsState, Charts: charts,
+			AWS: awsState, Charts: charts, LeftMS: c.leftMS,
 		})
 	}
 	runLambda(t, stack, "InputCheckFunction", mode, runs, out)
@@ -516,6 +578,7 @@ func runLambda(t *testing.T, stack *yaml.Node, resource, mode string, runs, out 
 		"boto3.py":               inputCheckBoto3,
 		"botocore/__init__.py":   "",
 		"botocore/exceptions.py": inputCheckBotocore,
+		"botocore/config.py":     "class Config:\n    def __init__(self, **kwargs):\n        self.kwargs = kwargs\n",
 		"runner.py":              inputCheckRunner,
 	} {
 		path := filepath.Join(dir, name)
@@ -589,6 +652,7 @@ ZONES = {z: {"ZoneType": "availability-zone", "State": "available", "ZoneId": "u
 # In this account, us-east-1d is use1-az3, a zone EKS does not run in.
 ZONES["us-east-1d"] = {"ZoneType": "availability-zone", "State": "available", "ZoneId": "use1-az3"}
 ZONES["us-east-1f"] = {"ZoneType": "availability-zone", "State": "impaired", "ZoneId": "use1-az5"}
+ZONES["us-east-1g"] = {"ZoneType": "availability-zone", "State": "information", "ZoneId": "use1-az7"}
 ZONES["us-east-1-bos-1a"] = {"ZoneType": "local-zone", "State": "available", "ZoneId": "use1-bos1-az1"}
 
 
@@ -677,7 +741,7 @@ class CodeBuild:
         raise RuntimeError("no CodeBuild in this test")
 
 
-def client(name):
+def client(name, config=None):
     CLIENTS.append(name)
     return {"cloudformation": CloudFormation, "ec2": EC2, "eks": EKS, "iam": IAM,
             "service-quotas": ServiceQuotas, "codebuild": CodeBuild}[name]()
@@ -698,6 +762,29 @@ if sys.argv[2] == "keys":
 
 # The code logs with print; keep stdout for the answers.
 answers, sys.stdout = sys.stdout, sys.stderr
+
+if sys.argv[2] == "charts":
+    import base64
+    import urllib.error
+    spec = json.load(sys.stdin)
+
+    def fetch(url, headers=None, timeout=10):
+        if "/token?" in url:
+            return json.dumps({"token": "t"}).encode()
+        if "/manifests/" in url:
+            version = url.rsplit("/", 1)[1]
+            if version not in spec["charts"]:
+                raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+            return json.dumps({"layers": [
+                {"mediaType": "application/vnd.cncf.helm.config.v1+json", "digest": "sha256:config"},
+                {"mediaType": "application/vnd.cncf.helm.chart.content.v1.tar+gzip", "digest": "sha256:" + version}]}).encode()
+        if "/blobs/sha256:" in url:
+            return base64.b64decode(spec["charts"][url.rsplit(":", 1)[1]])
+        raise AssertionError("unexpected fetch " + url)
+
+    index.fetch = fetch
+    answers.write(json.dumps({v: index.chart_files(v) for v in spec["ask"]}))
+    sys.exit(0)
 
 if sys.argv[2] == "helper":
     class Context:
@@ -736,11 +823,15 @@ for run in json.load(sys.stdin):
         def sleep(self, seconds):
             self.now += seconds
 
+    class Context:
+        def get_remaining_time_in_millis(self, left=run.get("left_ms") or 600000):
+            return left
+
     sent = []
     index.time = Clock()
     index.chart_files = chart_files
     index.respond = lambda event, status, reason="": sent.append([status, reason])
-    index.answer_input_check(run["event"])
+    index.answer_input_check(run["event"], Context())
     out.append(sent)
 answers.write(json.dumps(out))
 `
