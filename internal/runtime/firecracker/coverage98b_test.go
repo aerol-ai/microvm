@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/aerol-ai/microvm/internal/fileflag"
 	"golang.org/x/sys/unix"
 )
 
@@ -108,9 +109,9 @@ func TestCoverage98CopyFailures(t *testing.T) {
 		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
 			return err
 		}
-		return unix.Chflags(path, unix.UF_IMMUTABLE)
+		return fileflag.Set(path, true)
 	}
-	t.Cleanup(func() { _ = unix.Chflags(out, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(out, false) })
 	if err := d.saveTemplateOverlay(context.Background(), "", src, out); err == nil {
 		t.Fatal("chmod immutable")
 	}

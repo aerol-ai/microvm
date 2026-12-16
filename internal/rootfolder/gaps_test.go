@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aerol-ai/microvm/internal/fileflag"
 	"golang.org/x/sys/unix"
 )
 
@@ -14,6 +15,9 @@ import (
 // and then refuses chmod. That is the only way the mode set fails while
 // the socket is still the one just bound.
 func TestListenChmodOfAnImmutableSocket(t *testing.T) {
+	if fileflag.Set(t.TempDir(), false) != nil {
+		t.Skip("chmod is refused here by the user-immutable flag, which this OS does not have")
+	}
 	dir := shortDir(t)
 	var tmp string
 	afterBind = func(_ int, name string) {
@@ -21,12 +25,12 @@ func TestListenChmodOfAnImmutableSocket(t *testing.T) {
 		// The flag has to be set on the path. The same flag on the
 		// descriptor this open returns does not stick, and chmod then
 		// succeeds.
-		_ = unix.Chflags(filepath.Join(dir, name), unix.UF_IMMUTABLE)
+		_ = fileflag.Set(filepath.Join(dir, name), true)
 	}
 	t.Cleanup(func() {
 		afterBind = nil
 		if tmp != "" {
-			_ = unix.Chflags(filepath.Join(dir, tmp), 0)
+			_ = fileflag.Set(filepath.Join(dir, tmp), false)
 		}
 	})
 	ln, _, err := Listen(filepath.Join(dir, "root.sock"), os.Getgid())

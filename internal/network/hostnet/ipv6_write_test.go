@@ -13,7 +13,7 @@ import (
 // and then rejects the write: RLIMIT_FSIZE of 0 does that, and SIGXFSZ
 // has to be ignored or the kernel kills the process instead of returning
 // EFBIG. /dev/full is Linux-only.
-func TestWriteDisableIPv6WriteError(t *testing.T) {
+func TestWriteDisableIPv6HitsTheFileSizeLimit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "disable_ipv6")
 	if err := os.WriteFile(path, []byte("0\n"), 0o644); err != nil {
 		t.Fatal(err)

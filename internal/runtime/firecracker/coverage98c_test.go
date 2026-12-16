@@ -14,9 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/fileflag"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -32,10 +31,10 @@ func cov98Immutable(t *testing.T, path string) {
 	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(path, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(path, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(path, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(path, false) })
 }
 
 func cov98Driver(t *testing.T) *Driver {
@@ -162,7 +161,7 @@ func TestCoverage98StopDirAndFiles(t *testing.T) {
 	kept := cov98Driver(t)
 	keptFinal, _, _, _, _, _ := kept.sandboxSnapshotPaths("kept")
 	cov98Immutable(t, filepath.Join(keptFinal, "keep"))
-	t.Cleanup(func() { _ = unix.Chflags(filepath.Join(keptFinal+".old", "keep"), 0) })
+	t.Cleanup(func() { _ = fileflag.Set(filepath.Join(keptFinal+".old", "keep"), false) })
 	if err := kept.writeStopDir(ctx, "kept", run, fillOK); err != nil {
 		t.Fatal(err)
 	}

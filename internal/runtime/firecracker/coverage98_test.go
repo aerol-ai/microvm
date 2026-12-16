@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/fileflag"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
-	"golang.org/x/sys/unix"
 )
 
 func TestCoverage98HostSeams(t *testing.T) {
@@ -213,14 +213,14 @@ func TestCoverage98SandboxMove(t *testing.T) {
 	if err := os.WriteFile(stuck, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(stuck, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(stuck, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(stuck, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	if err := d.DropImportedSnapshot(ctx, "sb-1"); err == nil {
 		t.Fatal("drop an immutable snapshot")
 	}
-	_ = unix.Chflags(stuck, 0)
+	_ = fileflag.Set(stuck, false)
 	d.pool = nil
 	if err := d.DropImportedSnapshot(ctx, "sb-2"); err != nil {
 		t.Fatal(err)

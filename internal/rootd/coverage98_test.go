@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/aerol-ai/microvm/internal/fileflag"
 	"github.com/aerol-ai/microvm/internal/rootd/rootdpb"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
 )
@@ -379,10 +380,10 @@ func TestCoverage98FirecrackerEdges(t *testing.T) {
 	if err := os.WriteFile(stuck, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(stuck, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(stuck, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(stuck, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	bdfd, err := unix.Open(idDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -391,7 +392,7 @@ func TestCoverage98FirecrackerEdges(t *testing.T) {
 	if err := removeFolder(bdfd, "stuck"); err == nil {
 		t.Fatal("removeFolder of an immutable file")
 	}
-	_ = unix.Chflags(stuck, 0)
+	_ = fileflag.Set(stuck, false)
 
 	filesDir := t.TempDir()
 	body := []byte("hello")

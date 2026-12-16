@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/fileflag"
 	"golang.org/x/sys/unix"
 )
 
@@ -53,6 +54,9 @@ func TestWriteResolvConfEdges(t *testing.T) {
 // while the write itself succeeded. The flag is raced on because nothing
 // in the write takes a hook.
 func TestWriteResolvConfChmodRefused(t *testing.T) {
+	if fileflag.Set(t.TempDir(), false) != nil {
+		t.Skip("chmod is refused here by the user-immutable flag, which this OS does not have")
+	}
 	dir := t.TempDir()
 	src := filepath.Join(dir, "host.conf")
 	if err := os.WriteFile(src, []byte("nameserver 1.1.1.1\n"), 0o644); err != nil {
@@ -82,7 +86,7 @@ func TestWriteResolvConfChmodRefused(t *testing.T) {
 					if err != nil || info.Size() == 0 {
 						continue
 					}
-					_ = unix.Chflags(filepath.Join(dstDir, e.Name()), unix.UF_IMMUTABLE)
+					_ = fileflag.Set(filepath.Join(dstDir, e.Name()), true)
 				}
 			}
 		}
@@ -94,7 +98,7 @@ func TestWriteResolvConfChmodRefused(t *testing.T) {
 		<-done
 		ents, _ := os.ReadDir(dstDir)
 		for _, e := range ents {
-			_ = unix.Chflags(filepath.Join(dstDir, e.Name()), 0)
+			_ = fileflag.Set(filepath.Join(dstDir, e.Name()), false)
 		}
 	})
 	deadline := time.Now().Add(3 * time.Second)
@@ -104,7 +108,7 @@ func TestWriteResolvConfChmodRefused(t *testing.T) {
 		ents, _ := os.ReadDir(dstDir)
 		for _, e := range ents {
 			p := filepath.Join(dstDir, e.Name())
-			_ = unix.Chflags(p, 0)
+			_ = fileflag.Set(p, false)
 			if e.Name() != "resolv.conf" {
 				_ = os.Remove(p)
 			}
