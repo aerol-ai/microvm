@@ -1758,9 +1758,11 @@ func (c *Client) waitForToolboxReadyAt(ctx context.Context, toolboxAddr string, 
 		}
 		return res.source, nil
 	}
-	// Both arms failed. The health error says what the sandbox did; the
-	// socket error only says what happened to the push channel.
-	return "", fmt.Errorf("%w (ready socket: %v)", healthErr, socketErr)
+	// Both arms failed. At the deadline the health error is the bare context
+	// error, so name the wait and its timeout, and keep both causes: when a
+	// process in the sandbox sent bad pushes, only the socket error says so.
+	return "", fmt.Errorf("toolbox not ready within %s: health: %w; ready socket: %v",
+		c.toolboxWaitTimeout, healthErr, socketErr)
 }
 
 func (c *Client) pollToolboxHealth(ctx context.Context, containerIP string) error {

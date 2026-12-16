@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -374,10 +375,12 @@ func TestCreate_SocketErrorFallsBackToHealth(t *testing.T) {
 	requireLinuxUnix(t)
 	readyDir := shortReadyDir(t)
 	before := readySocketInvalidAttempts.Value()
-	// Wait counts each bad push, then once more as it gives up.
-	tripped := before + maxInvalidReadyAttempts + 1
-	// The toolbox turns healthy only some time after the socket arm has
-	// given up, so the socket error is always the FIRST result: the case
+	// After this many bad pushes Wait gives up on its next loop turn. Key on
+	// the pushes, not on the extra count Wait also records as it gives up,
+	// so the test does not depend on that detail.
+	tripped := before + maxInvalidReadyAttempts
+	// The toolbox turns healthy only 50 ms after the last bad push is
+	// counted, so the socket error is always the FIRST result: the case
 	// the old code got wrong.
 	var trippedAt atomic.Int64
 	ip, port, closeFn := toolboxServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -488,6 +491,13 @@ func TestWaitForToolboxReady_BothArmsFailNeverHangs(t *testing.T) {
 			_ = l.Close()
 			if err == nil {
 				done <- errors.New("wait succeeded with no push and an unhealthy toolbox")
+				return
+			}
+			// Both causes stay in the error, and the deadline stays matchable.
+			if !strings.Contains(err.Error(), "toolbox not ready within") ||
+				!strings.Contains(err.Error(), "ready socket:") ||
+				!errors.Is(err, context.DeadlineExceeded) {
+				done <- fmt.Errorf("unhelpful error: %v", err)
 				return
 			}
 		}

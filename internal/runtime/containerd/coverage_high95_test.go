@@ -1289,20 +1289,24 @@ func TestCreateWithReadySocketPath(t *testing.T) {
 // TestCreateReadySocketWaitFailure: a failed socket wait fails the create
 // only when the toolbox does not answer health either. A process in the
 // sandbox can make the wait fail (bad pushes up to the listener's cap), and
-// that must not fail the create of a healthy sandbox. Past the create's
-// deadline nothing is asked: the socket error fails the create.
+// that must not fail the create of a healthy sandbox. Once the create's
+// context is done (deadline or cancel) nothing is asked: the socket error
+// fails the create. A good push asks nothing either.
 func TestCreateReadySocketWaitFailure(t *testing.T) {
 	cases := []struct {
 		name       string
+		socketOK   bool
 		healthErr  error
 		cancelCtx  bool
 		wantErr    []string // substrings of the create error; nil = success
+		wantSource string
 		wantProbes bool
 	}{
-		{name: "toolbox answers health", wantProbes: true},
+		{name: "good push", socketOK: true, wantSource: "socket"},
+		{name: "toolbox answers health", wantSource: "health", wantProbes: true},
 		{name: "toolbox down too", healthErr: errors.New("down"),
 			wantErr: []string{"ready socket: ready timeout", "health:"}, wantProbes: true},
-		{name: "create deadline passed", cancelCtx: true,
+		{name: "create context done", cancelCtx: true,
 			wantErr: []string{"ready socket: context canceled"}},
 	}
 	for _, tc := range cases {
@@ -1318,7 +1322,10 @@ func TestCreateReadySocketWaitFailure(t *testing.T) {
 			defer cancel()
 			orig := createReadyWaitFn
 			createReadyWaitFn = func(context.Context, *docker.ReadyListener) error {
-				if tc.cancelCtx {
+				switch {
+				case tc.socketOK:
+					return nil
+				case tc.cancelCtx:
 					cancel()
 					return context.Canceled
 				}
@@ -1339,8 +1346,8 @@ func TestCreateReadySocketWaitFailure(t *testing.T) {
 				if err != nil {
 					t.Fatalf("create: %v", err)
 				}
-				if timing.Source != "health" {
-					t.Fatalf("source = %q, want health", timing.Source)
+				if timing.Source != tc.wantSource {
+					t.Fatalf("source = %q, want %q", timing.Source, tc.wantSource)
 				}
 			} else {
 				if err == nil {
