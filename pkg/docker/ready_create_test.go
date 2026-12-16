@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -361,6 +363,189 @@ func TestCreate_HostnameStyleIDPushFallsBack(t *testing.T) {
 	}
 	if readySocketInvalidAttempts.Value() <= before {
 		t.Fatalf("invalid attempts = %d, want > %d", readySocketInvalidAttempts.Value(), before)
+	}
+}
+
+// TestCreate_SocketErrorFallsBackToHealth: a process in the sandbox that
+// sends bad pushes until the listener gives up makes the socket arm return
+// an error. That error must not fail the create of a healthy sandbox; the
+// health arm still decides. Before the fix the first result won, error or
+// not, and this create failed with "ready socket: too many invalid attempts".
+func TestCreate_SocketErrorFallsBackToHealth(t *testing.T) {
+	requireLinuxUnix(t)
+	readyDir := shortReadyDir(t)
+	before := readySocketInvalidAttempts.Value()
+	// After this many bad pushes Wait gives up on its next loop turn. Key on
+	// the pushes, not on the extra count Wait also records as it gives up,
+	// so the test does not depend on that detail.
+	tripped := before + maxInvalidReadyAttempts
+	// The toolbox turns healthy only 50 ms after the last bad push is
+	// counted, so the socket error is always the FIRST result: the case
+	// the old code got wrong.
+	var trippedAt atomic.Int64
+	ip, port, closeFn := toolboxServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if readySocketInvalidAttempts.Value() >= tripped {
+			trippedAt.CompareAndSwap(0, time.Now().UnixNano())
+			if time.Since(time.Unix(0, trippedAt.Load())) >= 50*time.Millisecond {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	t.Cleanup(closeFn)
+
+	d := fakeCreateDaemon(t)
+	c := newCreateClient(t, d, false, func(c *Client) {
+		c.readyEnabled = true
+		c.readyDir = readyDir
+		c.toolboxPort = port
+		c.readinessPollInit = 5 * time.Millisecond
+		c.readinessPollMax = 10 * time.Millisecond
+		// Generous: the test asserts which arm decides, not how fast.
+		c.toolboxWaitTimeout = 30 * time.Second
+	})
+	d.containerGet = func() *http.Response {
+		return textResponse(http.StatusOK, inspectBody("cid", "/sb-err", ip, true, "running", 7))
+	}
+
+	// One bad push (wrong nonce) per connection, until the listener's cap.
+	// Retry refused dials: the socket file exists from bind(), before listen().
+	createDone := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for sent := 0; sent < maxInvalidReadyAttempts; {
+			select {
+			case <-createDone:
+				return
+			case <-time.After(2 * time.Millisecond):
+			}
+			matches, _ := filepath.Glob(filepath.Join(readyDir, "sb-err.*.sock"))
+			if len(matches) == 0 {
+				continue
+			}
+			conn, err := net.Dial("unix", matches[0])
+			if err != nil {
+				continue
+			}
+			err = readyproto.Encode(conn, readyproto.ReadySignal{
+				Event: readyproto.EventReady, SandboxID: "sb-err", Token: "tok", Nonce: "wrong-nonce",
+			})
+			_ = conn.Close()
+			if err == nil {
+				sent++
+			}
+		}
+	}()
+
+	ctx, timing := WithCreateTiming(context.Background())
+	_, err := c.Create(ctx, models.CreateSandboxRequest{Image: "img"}, "sb-err", "tok", nil)
+	close(createDone)
+	wg.Wait()
+	if err != nil {
+		t.Fatalf("a socket error must not fail a healthy create: %v", err)
+	}
+	if timing.Source != "health" {
+		t.Fatalf("source = %q, want health", timing.Source)
+	}
+	if got := readySocketInvalidAttempts.Value(); got < tripped {
+		t.Fatalf("invalid attempts = %d, want >= %d (the socket arm never gave up)", got, tripped)
+	}
+}
+
+// TestWaitForToolboxReady_BothArmsFailNeverHangs: when neither arm succeeds
+// before the deadline, the wait must return an error. Each arm used to pick
+// at random between sending its result and raceCtx.Done(); when both picked
+// Done (1 in 4), nothing was sent and the create blocked forever. Twenty
+// rounds make an old-code pass about 0.3% likely.
+func TestWaitForToolboxReady_BothArmsFailNeverHangs(t *testing.T) {
+	requireLinuxUnix(t)
+	ip, port, closeFn := toolboxServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	t.Cleanup(closeFn)
+	c := newCreateClient(t, fakeCreateDaemon(t), false, func(c *Client) {
+		c.toolboxPort = port
+		c.readinessPollInit = 5 * time.Millisecond
+		c.readinessPollMax = 10 * time.Millisecond
+		c.toolboxWaitTimeout = 80 * time.Millisecond
+	})
+	dir := shortReadyDir(t)
+
+	done := make(chan error, 1)
+	go func() {
+		for range 20 {
+			nonce, err := MintReadyNonce()
+			if err != nil {
+				done <- err
+				return
+			}
+			l, err := NewReadyListener(dir, "sb-hang", "tok", nonce)
+			if err != nil {
+				done <- err
+				return
+			}
+			_, err = c.waitForToolboxReady(context.Background(), ip, l)
+			_ = l.Close()
+			if err == nil {
+				done <- errors.New("wait succeeded with no push and an unhealthy toolbox")
+				return
+			}
+			// Both causes stay in the error, and the deadline stays matchable.
+			if !strings.Contains(err.Error(), "toolbox not ready within") ||
+				!strings.Contains(err.Error(), "ready socket:") ||
+				!errors.Is(err, context.DeadlineExceeded) {
+				done <- fmt.Errorf("unhelpful error: %v", err)
+				return
+			}
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("wait hung after both arms failed")
+	}
+}
+
+// TestWaitForToolboxReady_BothArmsFailIsADeadline: a toolbox that never
+// comes up fails the create as a deadline, so the v1 handler answers 504,
+// not 400. It runs the production poll backoff (20 ms up to 300 ms): its
+// last sleep can end past the poll's own deadline, which is 50 ms later
+// than the race's, and the poll then returns its plain "did not become
+// healthy" error instead of the context's.
+func TestWaitForToolboxReady_BothArmsFailIsADeadline(t *testing.T) {
+	requireLinuxUnix(t)
+	ip, port, closeFn := toolboxServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	t.Cleanup(closeFn)
+	c := newCreateClient(t, fakeCreateDaemon(t), false, func(c *Client) {
+		c.toolboxPort = port
+		c.readinessPollInit = 20 * time.Millisecond
+		c.readinessPollMax = 300 * time.Millisecond
+		c.toolboxWaitTimeout = 500 * time.Millisecond
+	})
+	dir := shortReadyDir(t)
+	for range 3 {
+		nonce, err := MintReadyNonce()
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := NewReadyListener(dir, "sb-dl", "tok", nonce)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.waitForToolboxReady(context.Background(), ip, l)
+		_ = l.Close()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("both arms failed: err = %v, want it to match context.DeadlineExceeded (504)", err)
+		}
 	}
 }
 

@@ -561,7 +561,22 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 	} else if d.cfg.ReadyEnabled && readyListener != nil {
 		readinessSource = "socket"
 		if err := createReadyWaitFn(ctx, readyListener); err != nil {
-			return nil, fmt.Errorf("ready socket: %w", err)
+			// The push channel failing does not mean the sandbox did: a
+			// process in it can send bad pushes until the listener gives up,
+			// or accept can fail. Ask the toolbox itself before failing the
+			// create, as the docker driver's health arm does. Past the
+			// create's deadline there is nothing left to ask with.
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("ready socket: %w", err)
+			}
+			if herr := d.waitToolboxHTTP(ctx, state.ContainerIP, toolboxToken); herr != nil {
+				return nil, fmt.Errorf("ready socket: %v; health: %w", err, herr)
+			}
+			n, reason := readyListener.InvalidAttempts()
+			d.logger.Warn("containerd: ready socket failed; the toolbox answered health",
+				"sandbox_id", sandboxID, "socket_err", err,
+				"invalid_pushes", n, "last_reason", reason)
+			readinessSource = "health"
 		}
 		keepReadySocket = true
 	} else if err := d.waitToolboxHTTP(ctx, state.ContainerIP, toolboxToken); err != nil {
