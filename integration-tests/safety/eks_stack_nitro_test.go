@@ -119,6 +119,12 @@ func TestEKSStackNitroPool(t *testing.T) {
 	if want := strings.TrimSuffix(nitroNodeScript(t, "6G@0"), "\n"); part[1] != want {
 		t.Errorf("the Nitro machines' user data is not packaging/eks/nitro-node.sh with the pool 6G@0:\n%s", lineDiff(want, part[1]))
 	}
+	// EC2 takes at most 16 KB of user data, and Karpenter adds its own
+	// nodeadm part (the cluster's CA and endpoint, a few KB) to this one.
+	// A launch over it fails only when a Nitro machine starts.
+	if n := len(userData); n > 12*1024 {
+		t.Errorf("the Nitro machines' user data is %d bytes; keep it under 12 KiB, so Karpenter's part fits EC2's 16 KB", n)
+	}
 	if strings.Contains(userData, "pcie_slots") {
 		t.Error("the node setup writes pcie_slots; sandboxd grows them itself")
 	}

@@ -1,0 +1,746 @@
+package safety
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+// The stack's inputs come from a console form. CloudFormation checks a
+// parameter's AllowedValues, AllowedPattern and MinValue/MaxValue at submit
+// and nothing else: its Rules cannot count a list or look anything up, and
+// it checks a zone's name only once the stack has started (live probes,
+// 2026-12-16). An empty zone list once failed as "Fn::Select cannot select
+// nonexistent value at index 1", and other wrong inputs failed 10 to 20
+// minutes in. The InputCheck custom resource, on a Lambda of its own
+// (InputCheckFunction; the template says why), catches those in about a
+// minute, before anything slow or paid. These keep it complete.
+
+// Every parameter reaches the input check by its own name, and
+// InputCheckFunction's INPUT_CHECKS names a check for it, or None for a parameter that
+// AllowedValues checks whole at submit. A new parameter fails here until
+// someone decides how it is checked.
+func TestEKSStackInputCheckCoversEveryParameter(t *testing.T) {
+	stack := eksStack(t)
+	params := mappingKeys(node(stack, "Parameters"))
+	props := mappingKeys(node(stack, "Resources", "InputCheck", "Properties"))
+	for _, p := range params {
+		if !slices.Contains(props, p) {
+			t.Errorf("parameter %s is not passed to InputCheck; add %s: !Ref %s (a List as !Join [\",\", !Ref %s])", p, p, p, p)
+		}
+	}
+	var keys struct {
+		Checked    []string `json:"checked"`
+		SubmitOnly []string `json:"submit_only"`
+	}
+	runInputCheck(t, stack, "keys", nil, &keys)
+	for _, p := range params {
+		if !slices.Contains(keys.Checked, p) {
+			t.Errorf("parameter %s has no entry in InputCheckFunction's INPUT_CHECKS; give it a check, or None if AllowedValues covers it whole", p)
+		}
+	}
+	for _, k := range keys.Checked {
+		if !slices.Contains(params, k) {
+			t.Errorf("INPUT_CHECKS names %s, which is not a parameter", k)
+		}
+	}
+	for _, p := range keys.SubmitOnly {
+		if node(stack, "Parameters", p, "AllowedValues") == nil {
+			t.Errorf("INPUT_CHECKS maps %s to None, but it has no AllowedValues: submit does not check it whole", p)
+		}
+	}
+}
+
+// A Select on a List parameter fails the whole template when the list is
+// shorter than the index: an empty Zones is a one-item list [""], so
+// index 1 failed before the input check could say what was wrong. Pick
+// from a padded copy instead: !Select [i, !Split [",", !Sub ["${Z},,,",
+// { Z: !Join [",", !Ref Zones] }]]].
+func TestEKSStackNeverSelectsFromAListParameter(t *testing.T) {
+	stack := eksStack(t)
+	lists := map[string]bool{}
+	ps := node(stack, "Parameters")
+	for _, p := range mappingKeys(ps) {
+		typ := node(ps, p, "Type")
+		if typ != nil && (strings.HasPrefix(typ.Value, "List<") || typ.Value == "CommaDelimitedList") {
+			lists[p] = true
+		}
+	}
+	if !lists["Zones"] {
+		t.Fatal("Zones is no longer a List parameter; update this test")
+	}
+	// refs: the List parameters a node refers to; padded: whether it holds
+	// the padding Sub ("${Z},,," and the like).
+	var refs func(n *yaml.Node) []string
+	refs = func(n *yaml.Node) []string {
+		var out []string
+		if n.Tag == "!Ref" && lists[n.Value] {
+			out = append(out, n.Value)
+		}
+		if n.Kind == yaml.MappingNode && len(n.Content) == 2 && n.Content[0].Value == "Ref" && lists[n.Content[1].Value] {
+			out = append(out, n.Content[1].Value)
+		}
+		for _, c := range n.Content {
+			out = append(out, refs(c)...)
+		}
+		return out
+	}
+	var padded func(n *yaml.Node) bool
+	padded = func(n *yaml.Node) bool {
+		if n.Kind == yaml.ScalarNode && strings.HasSuffix(n.Value, ",,,") {
+			return true
+		}
+		for _, c := range n.Content {
+			if padded(c) {
+				return true
+			}
+		}
+		return false
+	}
+	var walk func(n *yaml.Node, where string)
+	walk = func(n *yaml.Node, where string) {
+		var sel *yaml.Node
+		if n.Tag == "!Select" && n.Kind == yaml.SequenceNode {
+			sel = n
+		}
+		if n.Kind == yaml.MappingNode && len(n.Content) == 2 && n.Content[0].Value == "Fn::Select" && n.Content[1].Kind == yaml.SequenceNode {
+			sel = n.Content[1]
+		}
+		if sel != nil && len(sel.Content) == 2 {
+			if from := refs(sel.Content[1]); len(from) > 0 && !padded(sel.Content[1]) {
+				t.Errorf("%s selects from the List parameter %s without padding it; a short list fails the template at submit. Select from a padded copy", where, from[0])
+			}
+		}
+		for i, c := range n.Content {
+			w := where
+			if n.Kind == yaml.MappingNode && i%2 == 1 {
+				w = where + "." + n.Content[i-1].Value
+			}
+			walk(c, w)
+		}
+	}
+	walk(stack, "template")
+}
+
+// Install's ZONES is the first three zones, as it has been since the stack's
+// first release: a stack made then with more than three zones still sends
+// the same value, so an update does not re-run its installer. The input
+// check keeps a new stack to three.
+func TestEKSStackInstallGetsTheFirstThreeZones(t *testing.T) {
+	z := node(eksStack(t), "Resources", "Install", "Properties", "ZONES")
+	if z == nil || z.Tag != "!Join" || len(z.Content) != 2 || z.Content[1].Kind != yaml.SequenceNode || len(z.Content[1].Content) != 3 {
+		t.Fatal(`Install's ZONES must be !Join [",", [three !Select]], the first three zones`)
+	}
+	for i, sel := range z.Content[1].Content {
+		if sel.Tag != "!Select" || len(sel.Content) != 2 || sel.Content[0].Value != strconv.Itoa(i) {
+			t.Errorf("ZONES item %d is not !Select [%d, ...]", i, i)
+		}
+	}
+}
+
+// What a stack makes before the input check answers is made for nothing
+// when the check refuses. Only resources that cost nothing and are quick to
+// make and delete may start first; everything else waits for InputCheck,
+// directly or through what it uses.
+func TestEKSStackPaidResourcesWaitForTheInputCheck(t *testing.T) {
+	stack := eksStack(t)
+	names, dependents := eksDependents(stack)
+	free := []string{
+		"AWS::EC2::VPC", "AWS::EC2::InternetGateway", "AWS::EC2::VPCGatewayAttachment",
+		"AWS::EC2::RouteTable", "AWS::EC2::Route", "AWS::EC2::SecurityGroup",
+		"AWS::EC2::LaunchTemplate", "AWS::IAM::Role", "AWS::Logs::LogGroup", "AWS::Lambda::Function",
+	}
+	after := map[string]bool{}
+	queue := []string{"InputCheck"}
+	for len(queue) > 0 {
+		r := queue[0]
+		queue = queue[1:]
+		for _, d := range dependents[r] {
+			if !after[d] {
+				after[d] = true
+				queue = append(queue, d)
+			}
+		}
+	}
+	for _, name := range names {
+		if name == "InputCheck" || after[name] {
+			continue
+		}
+		typ := node(stack, "Resources", name, "Type")
+		if typ == nil || !slices.Contains(free, typ.Value) {
+			t.Errorf("%s starts before the input check answers; make it (or what it uses) DependsOn InputCheck", name)
+		}
+	}
+	for _, s := range []string{"PublicSubnet1", "PrivateSubnet1", "NatAddress", "Cluster", "SystemNodes", "Install"} {
+		if !after[s] {
+			t.Errorf("%s does not wait for the input check", s)
+		}
+	}
+}
+
+// inputCase is one run of the Helper's input check against a fake AWS.
+type inputCase struct {
+	name string
+	// Event overrides: RequestType, property values, OldResourceProperties.
+	request string
+	props   map[string]string
+	old     map[string]string
+	stack   string // the stack's name, in its StackId
+	aws     map[string]any
+	charts  map[string]any
+	// Each must appear in the FAILED reason; none means SUCCESS.
+	want []string
+}
+
+func TestEKSStackInputCheck(t *testing.T) {
+	sso := "arn:aws:iam::111122223333:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Admin_0a1b2c"
+	cases := []inputCase{
+		{name: "good inputs pass"},
+		{name: "every option on passes", props: map[string]string{"NitroSandboxes": "Enabled", "NitroMemoryPoolGiB": "9", "AdminPrincipalArn": sso, "ApiAccessCidr": "203.0.113.0/24", "MaxWorkers": "300"}},
+		{name: "nested virtualization passes", props: map[string]string{"NestedVirtSandboxes": "Enabled", "WorkerInstanceType": "m7i.2xlarge"}},
+		{name: "no zones", props: map[string]string{"Zones": ""}, want: []string{"Pick exactly three zones", "0 picked"}},
+		{name: "one zone", props: map[string]string{"Zones": "us-east-1a"}, want: []string{"Pick exactly three zones", "1 picked: us-east-1a"}},
+		{name: "two zones", props: map[string]string{"Zones": "us-east-1a,us-east-1b"}, want: []string{"2 picked"}},
+		{name: "four zones", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1c,us-east-1d"}, want: []string{"4 picked"}},
+		{name: "the same zone twice", props: map[string]string{"Zones": "us-east-1a,us-east-1a,us-east-1b"}, want: []string{"three different zones"}},
+		{name: "a Local Zone", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1-bos-1a"}, want: []string{"us-east-1-bos-1a is a local-zone"}},
+		{name: "an impaired zone", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1f"}, want: []string{"Zone us-east-1f is impaired"}},
+		{name: "a zone without the machine type", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1e"},
+			aws: map[string]any{"not_sold": [][]string{{"m7i.xlarge", "us-east-1e"}}}, want: []string{"AWS does not sell m7i.xlarge in us-east-1e"}},
+		{name: "a zone without the nested-virtualization type", props: map[string]string{"NestedVirtSandboxes": "Enabled"},
+			aws: map[string]any{"not_sold": [][]string{{"m8i.xlarge", "us-east-1c"}}}, want: []string{"AWS does not sell m8i.xlarge in us-east-1c"}},
+		{name: "a release that does not exist", props: map[string]string{"AerolvmVersion": "0.7.99"}, want: []string{"AerolVM 0.7.99 does not exist"}},
+		{name: "GHCR cannot be asked: go on", props: map[string]string{"AerolvmVersion": "0.8.0"}, charts: map[string]any{"0.8.0": "error"}},
+		{name: "Nitro on a release without Nitro pools", props: map[string]string{"AerolvmVersion": "0.7.7", "NitroSandboxes": "Enabled"}, want: []string{"AerolVM 0.7.7 has no Nitro worker pools"}},
+		{name: "nested virtualization on an old release", props: map[string]string{"AerolvmVersion": "0.7.7", "NestedVirtSandboxes": "Enabled"}, want: []string{"AerolVM 0.7.7 has no Firecracker with nested virtualization"}},
+		{name: "an old release on its own passes", props: map[string]string{"AerolvmVersion": "0.7.7"}},
+		{name: "a fractional MaxWorkers", props: map[string]string{"MaxWorkers": "3.5"}, want: []string{"MaxWorkers must be a whole number", "not 3.5"}},
+		{name: "a fractional WorkerDiskGiB", props: map[string]string{"WorkerDiskGiB": "100.0"}, want: []string{"WorkerDiskGiB must be a whole number"}},
+		{name: "a Nitro pool too big for the machine", props: map[string]string{"NitroSandboxes": "Enabled", "NitroMemoryPoolGiB": "12"}, want: []string{"A 12 GiB Nitro pool is more than three quarters of an m7i.xlarge's memory", "set NitroMemoryPoolGiB to 11 or less"}},
+		{name: "the biggest Nitro pool an m7i.xlarge takes", props: map[string]string{"NitroSandboxes": "Enabled", "NitroMemoryPoolGiB": "11"}},
+		{name: "a Nitro pool that leaves the worker pod too little", props: map[string]string{"NitroSandboxes": "Enabled", "NitroMemoryPoolGiB": "8", "WorkerAllocMiB": "9000"},
+			want: []string{"A 8 GiB Nitro pool leaves the worker pod -216 MiB", "under the 2176 MiB it needs", "set NitroMemoryPoolGiB to 5 or less"}},
+		{name: "a fractional Nitro pool", props: map[string]string{"NitroSandboxes": "Enabled", "NitroMemoryPoolGiB": "6.5"}, want: []string{"NitroMemoryPoolGiB must be a whole number"}},
+		{name: "a Nitro pool with Nitro off is unused", props: map[string]string{"NitroMemoryPoolGiB": "96"}},
+		{name: "a CIDR with host bits", props: map[string]string{"ApiAccessCidr": "203.0.113.5/24"}, want: []string{"use 203.0.113.0/24"}},
+		{name: "an admin role that does not exist", props: map[string]string{"AdminPrincipalArn": "arn:aws:iam::111122223333:role/team/ghost"}, want: []string{"names role ghost, which does not exist"}},
+		{name: "an admin user that does not exist", props: map[string]string{"AdminPrincipalArn": "arn:aws:iam::111122223333:user/bob"}, want: []string{"names user bob, which does not exist"}},
+		{name: "an admin user that exists", props: map[string]string{"AdminPrincipalArn": "arn:aws:iam::111122223333:user/alice"}},
+		{name: "an admin in another account is not looked up", props: map[string]string{"AdminPrincipalArn": "arn:aws:iam::444455556666:role/admins"}},
+		{name: "a stack name too long for EKS", stack: strings.Repeat("a", 101), want: []string{"101 characters", "allows 100"}},
+		{name: "an EKS cluster already has the name", aws: map[string]any{"clusters": map[string]string{"aerolvm": "1.36"}}, want: []string{"An EKS cluster named aerolvm already exists"}},
+		{name: "a vCPU quota too small", aws: map[string]any{"quota": 16}, want: []string{"may run 16 vCPUs", "starts 24"}},
+		{name: "a vCPU quota that cannot be read: go on", aws: map[string]any{"quota": "error"}},
+		{name: "a vCPU quota refused at first: try again", aws: map[string]any{"quota": 16, "quota_denied": 2}, want: []string{"may run 16 vCPUs"}},
+		{name: "a quota refused for good keeps the other problems", stack: strings.Repeat("a", 101), aws: map[string]any{"quota": "error"}, want: []string{"101 characters"}},
+		{name: "several problems at once", props: map[string]string{"Zones": "us-east-1a", "ApiAccessCidr": "10.1.2.3/16"}, want: []string{"1 picked", "use 10.1.0.0/16"}},
+		{name: "a delete is never checked", request: "Delete", props: map[string]string{"Zones": ""}},
+
+		// Updates. The stack's subnets exist, and so does its cluster.
+		{name: "an update with nothing wrong", request: "Update", old: map[string]string{"AerolvmVersion": "0.7.11"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "clusters": map[string]string{"aerolvm": "1.36"}, "quota": 0}},
+		{name: "an update that changes a zone", request: "Update", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1d"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}, want: []string{"Zones cannot change once the stack is made", "Set Zones back to us-east-1a,us-east-1b,us-east-1c"}},
+		{name: "an update that reorders the zones", request: "Update", props: map[string]string{"Zones": "us-east-1b,us-east-1a,us-east-1c"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}, want: []string{"Zones cannot change"}},
+		{name: "an update to a release that does not exist", request: "Update", props: map[string]string{"AerolvmVersion": "0.7.99"}, old: map[string]string{"AerolvmVersion": "0.7.12"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}, want: []string{"AerolVM 0.7.99 does not exist"}},
+		{name: "an update that keeps a release GHCR no longer has", request: "Update", props: map[string]string{"AerolvmVersion": "0.7.1", "MaxWorkers": "9"}, old: map[string]string{"AerolvmVersion": "0.7.1", "MaxWorkers": "6"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		{name: "an update that lowers Kubernetes", request: "Update", props: map[string]string{"KubernetesVersion": "1.35"}, old: map[string]string{"KubernetesVersion": "1.36"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}, want: []string{"cannot go back to 1.35"}},
+		// A running stack's value that did not change passed before, or the
+		// stack was made before this check: it is not refused now.
+		{name: "an update that keeps a Nitro pool this check would refuse", request: "Update",
+			props: map[string]string{"NitroSandboxes": "Enabled", "NitroMemoryPoolGiB": "12", "MaxWorkers": "9"}, old: map[string]string{"NitroSandboxes": "Enabled", "NitroMemoryPoolGiB": "12", "MaxWorkers": "6"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		{name: "an update that changes a Nitro pool to one too big", request: "Update",
+			props: map[string]string{"NitroSandboxes": "Enabled", "NitroMemoryPoolGiB": "12"}, old: map[string]string{"NitroSandboxes": "Enabled", "NitroMemoryPoolGiB": "8"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}, want: []string{"A 12 GiB Nitro pool"}},
+		{name: "an update of a stack with four zones that keeps them", request: "Update", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1c,us-east-1d"}, old: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1c,us-east-1d"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		{name: "an update of a stack with four zones that changes one of its three", request: "Update", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1e,us-east-1d"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}, want: []string{"Zones cannot change"}},
+		{name: "the first update from an older template keeps a leading zero", request: "Create", props: map[string]string{"MaxWorkers": "010", "ApiAccessCidr": "203.0.113.5/24"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "clusters": map[string]string{"aerolvm": "1.36"}}},
+		{name: "the first update from an older template to a release that does not exist", request: "Create", props: map[string]string{"AerolvmVersion": "0.7.99"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "clusters": map[string]string{"aerolvm": "1.36"}}, want: []string{"AerolVM 0.7.99 does not exist"}},
+		{name: "an update that raises Kubernetes", request: "Update", props: map[string]string{"KubernetesVersion": "1.36"}, old: map[string]string{"KubernetesVersion": "1.35"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		// A stack made from a template before this check: InputCheck is
+		// created on a running stack, with no old properties.
+		{name: "the first update from an older template", request: "Create",
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "clusters": map[string]string{"aerolvm": "1.36"}, "quota": 0}},
+		{name: "the first update from an older template lowers Kubernetes", request: "Create", props: map[string]string{"KubernetesVersion": "1.35"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "clusters": map[string]string{"aerolvm": "1.36"}}, want: []string{"cannot go back to 1.35"}},
+		{name: "the first update from an older template changes a zone", request: "Create", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1d"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "clusters": map[string]string{"aerolvm": "1.36"}}, want: []string{"Zones cannot change"}},
+		{name: "the stack cannot be read: go on", props: map[string]string{"Zones": "us-east-1a"},
+			aws: map[string]any{"stack_error": "AccessDenied"}},
+
+		// Found by the failure-mode audit of the stack (2026-12-16).
+		{name: "a zone EKS does not run in", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1d"}, want: []string{"EKS does not run in us-east-1d (zone ID use1-az3"}},
+		{name: "a MaxWorkers with a leading zero", props: map[string]string{"MaxWorkers": "010"}, want: []string{"MaxWorkers must be a whole number", "not 010"}},
+		{name: "an admin ARN in another partition", props: map[string]string{"AdminPrincipalArn": "arn:aws-us-gov:iam::111122223333:role/admins"}, want: []string{"aws-us-gov partition", "this stack is in aws"}},
+		{name: "VPC Block Public Access both ways", aws: map[string]any{"bpa": "block-bidirectional"}, want: []string{"VPC Block Public Access blocks internet traffic both ways"}},
+		{name: "VPC Block Public Access ingress-only passes", aws: map[string]any{"bpa": "block-ingress"}},
+		{name: "a boto3 without Block Public Access: go on", aws: map[string]any{"bpa": "missing"}},
+		{name: "a new role's first calls are refused: try again", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1d"},
+			aws: map[string]any{"zones_denied": 2}, want: []string{"EKS does not run in us-east-1d"}},
+		{name: "a call refused for good: go on", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1d"},
+			aws: map[string]any{"zones_denied": 100}},
+		// An update's rollback sends the old properties again; refusing them
+		// would leave the stack in UPDATE_ROLLBACK_FAILED.
+		{name: "an update's rollback is never checked", request: "Update", props: map[string]string{"KubernetesVersion": "1.35"}, old: map[string]string{"KubernetesVersion": "1.36"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "stack_status": "UPDATE_ROLLBACK_IN_PROGRESS"}},
+		{name: "an update when the stack's state cannot be read: go on", request: "Update", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1d"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "stack_status": "error"}},
+	}
+	stack := eksStack(t)
+	var got [][][]string
+	runInputCheck(t, stack, "cases", cases, &got)
+	if len(got) != len(cases) {
+		t.Fatalf("the input check answered %d cases, want %d", len(got), len(cases))
+	}
+	for i, c := range cases {
+		sent := got[i]
+		if len(sent) != 1 {
+			t.Errorf("%s: answered CloudFormation %d times, want once: %v", c.name, len(sent), sent)
+			continue
+		}
+		status, reason := sent[0][0], sent[0][1]
+		if len(c.want) == 0 {
+			if status != "SUCCESS" {
+				t.Errorf("%s: %s %q, want SUCCESS", c.name, status, reason)
+			}
+			continue
+		}
+		if status != "FAILED" {
+			t.Errorf("%s: %s, want FAILED with %q", c.name, status, c.want)
+			continue
+		}
+		if !strings.HasPrefix(reason, "Input check: ") {
+			t.Errorf("%s: reason %q does not start with \"Input check: \"", c.name, reason)
+		}
+		for _, w := range c.want {
+			if !strings.Contains(reason, w) {
+				t.Errorf("%s: reason %q lacks %q", c.name, reason, w)
+			}
+		}
+	}
+}
+
+// The stack's name is the cluster's name, and the installer writes it into
+// YAML and helm values. Unquoted, a stack named yes, off or null becomes a
+// boolean or nothing there, and the install fails 25 minutes in.
+func TestEKSStackInstallerQuotesTheStackName(t *testing.T) {
+	raw := readRepoFile(t, "packaging", "eks", "aerolvm-eks.yaml")
+	unquoted := regexp.MustCompile(`:\s+\$\{?CLUSTER_NAME\b`)
+	for i, line := range strings.Split(string(raw), "\n") {
+		if unquoted.MatchString(line) {
+			t.Errorf("aerolvm-eks.yaml:%d puts the stack name into YAML unquoted; write \"${CLUSTER_NAME}\": %s", i+1, strings.TrimSpace(line))
+		}
+		if strings.Contains(line, "--set settings.clusterName") {
+			t.Errorf("aerolvm-eks.yaml:%d gives helm the stack name with --set, which reads true, false and null as YAML; use --set-string", i+1)
+		}
+	}
+}
+
+// When an update from an older template fails, CloudFormation rolls the
+// Helper back and then deletes what the newer template added. So the
+// Helper starts the installer for the Install resource only: for any other
+// resource's delete it answers SUCCESS and does nothing, since starting
+// the installer there would run its delete path on a running cluster.
+func TestEKSStackHelperStartsTheInstallerOnlyForInstall(t *testing.T) {
+	type call struct {
+		Event map[string]any `json:"event"`
+	}
+	ev := func(req, id string, props map[string]string) call {
+		p := map[string]any{"ServiceToken": "arn:aws:lambda:us-east-1:111122223333:function:helper"}
+		for k, v := range props {
+			p[k] = v
+		}
+		return call{Event: map[string]any{"RequestType": req, "LogicalResourceId": id, "ResourceProperties": p,
+			"StackId": "arn:aws:cloudformation:us-east-1:111122223333:stack/aerolvm/0f1e2d3c", "RequestId": "r", "ResponseURL": "https://example.invalid/"}}
+	}
+	cases := []struct {
+		name    string
+		call    call
+		status  string
+		clients []string
+	}{
+		{"a newer template's InputCheck, deleted in a rollback", ev("Delete", "InputCheck", map[string]string{"Zones": "us-east-1a"}), "SUCCESS", nil},
+		{"any unknown resource, deleted", ev("Delete", "SomethingNewer", map[string]string{"Kind": "something-newer"}), "SUCCESS", nil},
+		{"an unknown resource, created", ev("Create", "SomethingNewer", nil), "FAILED", nil},
+		{"an unknown resource, updated", ev("Update", "InputCheck", nil), "FAILED", nil},
+		{"the network cleanup, created", ev("Create", "NetworkCleanup", map[string]string{"Kind": "network-cleanup"}), "SUCCESS", nil},
+		{"the Install resource starts the installer", ev("Create", "Install", map[string]string{"AEROLVM_VERSION": "0.7.12"}), "FAILED", []string{"codebuild"}},
+		{"the Install resource's delete starts the installer's delete path", ev("Delete", "Install", map[string]string{"AEROLVM_VERSION": "0.7.12"}), "FAILED", []string{"codebuild"}},
+	}
+	var calls []call
+	for _, c := range cases {
+		calls = append(calls, c.call)
+	}
+	var got []struct {
+		Sent    [][]string `json:"sent"`
+		Clients []string   `json:"clients"`
+	}
+	runLambda(t, eksStack(t), "Helper", "helper", calls, &got)
+	if len(got) != len(cases) {
+		t.Fatalf("the Helper answered %d cases, want %d", len(got), len(cases))
+	}
+	for i, c := range cases {
+		if len(got[i].Sent) != 1 || got[i].Sent[0][0] != c.status {
+			t.Errorf("%s: answered %v, want one %s", c.name, got[i].Sent, c.status)
+		}
+		if !slices.Equal(got[i].Clients, c.clients) {
+			t.Errorf("%s: used AWS clients %v, want %v", c.name, got[i].Clients, c.clients)
+		}
+	}
+}
+
+// Only Install and NetworkCleanup may use the Helper, the resources it has
+// served since the stack's first release (v0.7.7). When an update fails,
+// CloudFormation puts the Helper's older code back and then deletes what
+// the update added; a resource the older code does not know would reach
+// its installer and remove AerolVM from a running cluster. A new custom
+// resource gets a Lambda of its own, as InputCheck does.
+func TestEKSStackOnlyInstallAndNetworkCleanupUseTheHelper(t *testing.T) {
+	stack := eksStack(t)
+	res := node(stack, "Resources")
+	var users []string
+	for _, name := range mappingKeys(res) {
+		tok := node(res, name, "Properties", "ServiceToken")
+		if tok != nil && tok.Tag == "!GetAtt" && tok.Value == "Helper.Arn" {
+			users = append(users, name)
+		}
+	}
+	if want := []string{"NetworkCleanup", "Install"}; !slices.Equal(users, want) {
+		t.Errorf("the Helper serves %v, want only %v; give a new custom resource a Lambda of its own", users, want)
+	}
+	if tok := node(res, "InputCheck", "Properties", "ServiceToken"); tok == nil || tok.Value != "InputCheckFunction.Arn" {
+		t.Errorf("InputCheck must use InputCheckFunction, not %v", tok)
+	}
+}
+
+// runInputCheck runs InputCheckFunction's code with a fake AWS and GHCR,
+// in mode "keys" (what INPUT_CHECKS names) or "cases".
+func runInputCheck(t *testing.T, stack *yaml.Node, mode string, cases []inputCase, out any) {
+	t.Helper()
+	type event struct {
+		RequestType           string            `json:"RequestType"`
+		StackID               string            `json:"StackId"`
+		LogicalResourceID     string            `json:"LogicalResourceId"`
+		ResourceProperties    map[string]string `json:"ResourceProperties"`
+		OldResourceProperties map[string]string `json:"OldResourceProperties,omitempty"`
+	}
+	type run struct {
+		Event  event          `json:"event"`
+		AWS    map[string]any `json:"aws"`
+		Charts map[string]any `json:"charts"`
+	}
+	defaults := inputCheckDefaults(t, stack)
+	var runs []run
+	for _, c := range cases {
+		props := map[string]string{}
+		for k, v := range defaults {
+			props[k] = v
+		}
+		for k, v := range c.props {
+			props[k] = v
+		}
+		var old map[string]string
+		if c.old != nil {
+			old = map[string]string{}
+			for k, v := range props {
+				old[k] = v
+			}
+			for k, v := range c.old {
+				old[k] = v
+			}
+		}
+		req, name := c.request, c.stack
+		if req == "" {
+			req = "Create"
+		}
+		if name == "" {
+			name = "aerolvm"
+		}
+		awsState := map[string]any{}
+		for k, v := range c.aws {
+			awsState[k] = v
+		}
+		charts := map[string]any{
+			"0.7.12": map[string]string{"values": "worker:\n  firecracker:\n    warmPool:\n      size: 0\n  nitroMode: false\n", "crds": "allocatableMemoryMiB:\n"},
+			"0.7.11": map[string]string{"values": "worker:\n  firecracker:\n    warmPool:\n      size: 0\n  nitroMode: false\n", "crds": "allocatableMemoryMiB:\n"},
+			"0.7.7":  map[string]string{"values": "worker: {}\n", "crds": ""},
+		}
+		for k, v := range c.charts {
+			charts[k] = v
+		}
+		runs = append(runs, run{
+			Event: event{RequestType: req, StackID: "arn:aws:cloudformation:us-east-1:111122223333:stack/" + name + "/0f1e2d3c",
+				LogicalResourceID: "InputCheck", ResourceProperties: props, OldResourceProperties: old},
+			AWS: awsState, Charts: charts,
+		})
+	}
+	runLambda(t, stack, "InputCheckFunction", mode, runs, out)
+}
+
+// runLambda runs a Lambda's inline code from the template under python3,
+// with a fake boto3 (and, for the input check, a fake GHCR), feeding it
+// the runs as JSON and decoding its answers into out.
+func runLambda(t *testing.T, stack *yaml.Node, resource, mode string, runs, out any) {
+	t.Helper()
+	if _, err := exec.LookPath("python3"); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("python3 is not installed; CI must run the stack's Lambda tests")
+		}
+		t.Skip("python3 is not installed")
+	}
+	code := node(stack, "Resources", resource, "Properties", "Code", "ZipFile")
+	if code == nil {
+		t.Fatalf("%s has no inline code", resource)
+	}
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"index.py":               code.Value,
+		"boto3.py":               inputCheckBoto3,
+		"botocore/__init__.py":   "",
+		"botocore/exceptions.py": inputCheckBotocore,
+		"runner.py":              inputCheckRunner,
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in, err := json.Marshal(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("python3", "-I", filepath.Join(dir, "runner.py"), dir, mode)
+	cmd.Stdin = strings.NewReader(string(in))
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("%s's runner: %v\n%s", resource, err, stderr.String())
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		t.Fatalf("the runner's answer %q: %v\n%s", raw, err, stderr.String())
+	}
+}
+
+// inputCheckDefaults gives InputCheck's properties as the template sets
+// them for a stack made with every default and three zones.
+func inputCheckDefaults(t *testing.T, stack *yaml.Node) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	props := node(stack, "Resources", "InputCheck", "Properties")
+	for _, k := range mappingKeys(props) {
+		v := node(props, k)
+		switch {
+		case k == "Zones":
+			out[k] = "us-east-1a,us-east-1b,us-east-1c"
+		case v.Tag == "!Ref":
+			d := node(stack, "Parameters", v.Value, "Default")
+			if d == nil {
+				t.Fatalf("InputCheck's %s refers to %s, which has no Default; give the test a value for it", k, v.Value)
+			}
+			out[k] = d.Value
+		case v.Tag == "!FindInMap" && len(v.Content) == 3:
+			typ := node(stack, "Parameters", v.Content[1].Value, "Default").Value
+			out[k] = node(stack, "Mappings", v.Content[0].Value, typ, v.Content[2].Value).Value
+		case v.Kind == yaml.ScalarNode && v.Tag != "!GetAtt":
+			out[k] = v.Value
+		}
+	}
+	return out
+}
+
+const inputCheckBotocore = `
+class ClientError(Exception):
+    def __init__(self, response, operation):
+        e = response["Error"]
+        super().__init__("An error occurred (%s) when calling the %s operation: %s" % (e["Code"], operation, e["Message"]))
+        self.response = response
+`
+
+// A fake AWS for one case: STATE holds its answers.
+const inputCheckBoto3 = `
+from botocore.exceptions import ClientError
+
+STATE = {}
+CLIENTS = []
+ZONES = {z: {"ZoneType": "availability-zone", "State": "available", "ZoneId": "use1-az%d" % i} for i, z in
+         ((1, "us-east-1a"), (2, "us-east-1b"), (4, "us-east-1c"), (6, "us-east-1e"))}
+# In this account, us-east-1d is use1-az3, a zone EKS does not run in.
+ZONES["us-east-1d"] = {"ZoneType": "availability-zone", "State": "available", "ZoneId": "use1-az3"}
+ZONES["us-east-1f"] = {"ZoneType": "availability-zone", "State": "impaired", "ZoneId": "use1-az5"}
+ZONES["us-east-1-bos-1a"] = {"ZoneType": "local-zone", "State": "available", "ZoneId": "use1-bos1-az1"}
+
+
+def err(code, msg, op):
+    return ClientError({"Error": {"Code": code, "Message": msg}}, op)
+
+
+class CloudFormation:
+    def describe_stack_resource(self, StackName, LogicalResourceId):
+        if STATE.get("stack_error"):
+            raise err(STATE["stack_error"], "not allowed", "DescribeStackResource")
+        if not STATE.get("stack_subnets"):
+            raise err("ValidationError", "Resource %s does not exist for stack aerolvm" % LogicalResourceId, "DescribeStackResource")
+        return {"StackResourceDetail": {"PhysicalResourceId": "subnet-000%s" % LogicalResourceId[-1]}}
+
+    def describe_stacks(self, StackName):
+        status = STATE.get("stack_status", "UPDATE_IN_PROGRESS")
+        if status == "error":
+            raise err("AccessDenied", "not allowed", "DescribeStacks")
+        return {"Stacks": [{"StackName": StackName, "StackStatus": status}]}
+
+
+class EC2:
+    def __getattribute__(self, name):
+        # An older boto3, made before VPC Block Public Access.
+        if name == "describe_vpc_block_public_access_options" and STATE.get("bpa") == "missing":
+            raise AttributeError(name)
+        return object.__getattribute__(self, name)
+
+    def describe_vpc_block_public_access_options(self):
+        return {"VpcBlockPublicAccessOptions": {"InternetGatewayBlockMode": STATE.get("bpa", "off")}}
+
+    def describe_subnets(self, SubnetIds):
+        zones = STATE["stack_subnets"]
+        return {"Subnets": [{"SubnetId": s, "AvailabilityZone": zones[int(s[-1]) - 1]} for s in SubnetIds]}
+
+    def describe_availability_zones(self, ZoneNames):
+        # A new role's first calls, refused until IAM has its policy.
+        if STATE.get("zones_denied", 0) > 0:
+            STATE["zones_denied"] -= 1
+            raise err("UnauthorizedOperation", "You are not authorized to perform this operation.", "DescribeAvailabilityZones")
+        return {"AvailabilityZones": [dict(ZONES[z], ZoneName=z) for z in ZoneNames]}
+
+    def describe_instance_type_offerings(self, LocationType, Filters):
+        assert LocationType == "availability-zone"
+        f = {x["Name"]: x["Values"] for x in Filters}
+        gone = {tuple(x) for x in STATE.get("not_sold", [])}
+        return {"InstanceTypeOfferings": [{"InstanceType": t, "Location": z}
+                                          for t in f["instance-type"] for z in f["location"] if (t, z) not in gone]}
+
+
+class EKS:
+    def describe_cluster(self, name):
+        clusters = STATE.get("clusters", {})
+        if name not in clusters:
+            raise err("ResourceNotFoundException", "No cluster found for name: " + name, "DescribeCluster")
+        return {"cluster": {"name": name, "version": clusters[name]}}
+
+
+class IAM:
+    def get_role(self, RoleName):
+        if RoleName not in ("admins", "AWSReservedSSO_Admin_0a1b2c"):
+            raise err("NoSuchEntity", "The role with name %s cannot be found." % RoleName, "GetRole")
+        return {"Role": {"RoleName": RoleName}}
+
+    def get_user(self, UserName):
+        if UserName != "alice":
+            raise err("NoSuchEntity", "The user with name %s cannot be found." % UserName, "GetUser")
+        return {"User": {"UserName": UserName}}
+
+
+class ServiceQuotas:
+    def get_service_quota(self, ServiceCode, QuotaCode):
+        assert (ServiceCode, QuotaCode) == ("ec2", "L-1216C47A")
+        q = STATE.get("quota", 640)
+        if STATE.get("quota_denied", 0) > 0:
+            STATE["quota_denied"] -= 1
+            raise err("AccessDeniedException", "not allowed yet", "GetServiceQuota")
+        if q == "error":
+            raise err("AccessDeniedException", "not allowed", "GetServiceQuota")
+        return {"Quota": {"Value": float(q)}}
+
+
+class CodeBuild:
+    def start_build(self, **kwargs):
+        raise RuntimeError("no CodeBuild in this test")
+
+
+def client(name):
+    CLIENTS.append(name)
+    return {"cloudformation": CloudFormation, "ec2": EC2, "eks": EKS, "iam": IAM,
+            "service-quotas": ServiceQuotas, "codebuild": CodeBuild}[name]()
+`
+
+const inputCheckRunner = `
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import boto3
+import index
+
+if sys.argv[2] == "keys":
+    print(json.dumps({"checked": sorted(index.INPUT_CHECKS),
+                      "submit_only": sorted(k for k, v in index.INPUT_CHECKS.items() if v is None)}))
+    sys.exit(0)
+
+# The code logs with print; keep stdout for the answers.
+answers, sys.stdout = sys.stdout, sys.stderr
+
+if sys.argv[2] == "helper":
+    class Context:
+        def get_remaining_time_in_millis(self):
+            return 600000
+
+    out = []
+    for run in json.load(sys.stdin):
+        sent = []
+        del boto3.CLIENTS[:]
+        index.respond = lambda event, status, reason="": sent.append([status, reason])
+        index.handler(run["event"], Context())
+        out.append({"sent": sent, "clients": list(boto3.CLIENTS)})
+    answers.write(json.dumps(out))
+    sys.exit(0)
+
+out = []
+for run in json.load(sys.stdin):
+    boto3.STATE.clear()
+    boto3.STATE.update(run["aws"])
+    charts = run["charts"]
+
+    def chart_files(version, charts=charts):
+        c = charts.get(version)
+        if c == "error":
+            raise OSError("ghcr.io is not answering")
+        return None if c is None else (c["values"], c["crds"])
+
+    class Clock:
+        # The retries wait on this clock, not the real one.
+        now = 1000.0
+
+        def time(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    sent = []
+    index.time = Clock()
+    index.chart_files = chart_files
+    index.respond = lambda event, status, reason="": sent.append([status, reason])
+    index.answer_input_check(run["event"])
+    out.append(sent)
+answers.write(json.dumps(out))
+`

@@ -46,7 +46,7 @@ Traffic through the NAT gateway costs extra. More worker machines cost more. Aer
 ## Before you start
 
 - **An AWS identity that can create IAM roles, a VPC and an EKS cluster.** In practice, an admin of the account. The identity that creates the stack becomes the cluster's admin.
-- **Room in your EC2 quota** for at least 24 vCPUs of standard instances (six 4-vCPU machines). New accounts sometimes have less. Check **Service Quotas > Amazon EC2 > Running On-Demand Standard instances**.
+- **Room in your EC2 quota** for the six machines the stack starts: three system machines and three workers. With the default machine types, that is 24 vCPUs of standard instances. Bigger types need more, such as 108 vCPUs with `m7i.8xlarge` workers. New accounts sometimes have less. Check **Service Quotas > Amazon EC2 > Running On-Demand Standard instances**. The stack checks this when it starts.
 - **With the io2 Raft log disk only: room in your EBS quota** for 18,000 io2 IOPS (three 6,000 IOPS disks). Check **Service Quotas > Amazon Elastic Block Store (Amazon EBS) > IOPS for Provisioned IOPS SSD (io2) volumes**.
 - **On your machine**, to connect afterward: the AWS CLI v2 and kubectl.
 
@@ -87,7 +87,7 @@ aws cloudformation wait stack-create-complete --stack-name aerolvm
 | Raft log disk for each server | `gp3` | A second disk for each AerolVM server's Raft log. `gp3`: 40 GiB with 3,000 IOPS, $3.20 a month per server. `io2`: 40 GiB with 6,000 IOPS, $395 a month per server, for a big cluster or a tight Raft commit time. `Disabled`: no second disk; the log stays on the server's gp3 disk. Needs an AerolVM version newer than 0.7.7. Set it when you create the stack. See [The Raft log disk](#the-raft-log-disk). |
 | Firecracker VMs with nested virtualization | `Disabled` | `Enabled` makes every worker machine an `m8i` of the size you picked, with nested virtualization turned on. Each worker then also runs [Firecracker VMs](/firecracker-sandbox/) (`runtime: "firecracker"`) next to gVisor, and keeps 4 VMs ready for each template. An `m8i` costs about 5% more than an `m7i`. Needs an AerolVM version newer than 0.7.7. Set it when you create the stack. |
 | Who may reach the Kubernetes API | `0.0.0.0/0` | Addresses that may reach the cluster's API from the internet. EKS still checks credentials. Narrow it to your office or VPN. |
-| Another cluster admin | none | An IAM role or user that also gets cluster admin, such as your team's SSO role. |
+| Another cluster admin | none | An IAM role or user that also gets cluster admin, such as your team's SSO role. Leave it empty if it is the identity you create the stack with. That one is already an admin, and naming it again fails the stack about 12 minutes in. |
 | Firecracker VMs on AWS Nitro | `Disabled` | `Enabled` launches every worker machine with AWS Nitro Enclaves on, so it also runs Firecracker VMs (`firecracker-nitro`) next to gVisor. Needs an AerolVM version newer than 0.7.7. Set it when you create the stack. See [Hardware isolation on EKS](/hardware-isolation-on-eks/). |
 | Memory for Nitro VMs per machine (GiB) | `0` | The memory each worker machine sets aside for its Nitro VMs. `0` sizes it for the machine type, such as 6 GiB on an `m7i.xlarge`. The worker pod on each machine gets that much less memory. Used only with Nitro on. |
 
@@ -256,10 +256,15 @@ With an AerolVM version of 0.7.7 or older, the servers have no second disk, what
 
 ## If something goes wrong
 
+First, the stack checks its settings. Before it makes anything that costs money, it checks that you picked three zones where EKS and the machine types run, that the AerolVM version exists, that the numbers and addresses make sense, and that the account has room. If a setting is wrong, the stack stops within a few minutes. **InputCheck** fails with a message that starts with `Input check:`. It names every wrong setting and what to change. Fix them and create the stack again. On an update, the stack rolls back and the cluster keeps running as it was.
+
 The stack's **Events** tab shows which part failed. For the install itself, the reason names the step, such as `installing AerolVM 0.7.12`. The **InstallerLog** output links to the installer's full log in CloudWatch. When a step fails, the log ends with the state of the cluster's nodes and pods.
 
 | What you see | Why, and what to do |
 |---|---|
+| **InputCheck** fails with `Input check: ...` | A setting is wrong. The message says which one and what to change. |
+| `Parameter validation failed: parameter value  for parameter name Zones does not exist` | No zones were picked, or a zone is not in this region. Pick three zones under **Three Availability Zones**. |
+| **Installer** fails with `Max buildspec length is 25600` | The template is from AerolVM 0.7.8 to 0.7.12. CodeBuild refuses its installer, so no stack can be made from it. Use the template of a later release. |
 | The cluster or node group fails with an instance or capacity error | The zones or the account cannot run the machine type. Pick other zones, or ask AWS to raise your EC2 vCPU quota. |
 | The stack fails at `waiting for the AerolVM cluster to be Ready` | Usually a worker machine did not start. In the log, look at `nodeclaims` and the `aerolvm-workers` pods. |
 | A server pod stays `Pending`, and so does its claim `raftlog-aerolvm-server-0` (or `-1`, `-2`) | With `io2`: EBS could not make the io2 Raft log disk, most often because of the account's io2 IOPS quota. `kubectl -n aerolvm-system describe pvc raftlog-aerolvm-server-0` says why. Raise the quota, or delete the stack and create it again with the default `gp3`. |

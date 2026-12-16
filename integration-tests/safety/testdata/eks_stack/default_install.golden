@@ -15,7 +15,7 @@ parameters:
 ---- end
 kubectl apply --server-side --force-conflicts -f /tmp/cert-manager.yaml
 kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
-helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter --version 1.15.1 --namespace kube-system --set settings.clusterName=aerolvm --set settings.vmMemoryOverheadPercent=0.04 --wait --timeout 10m
+helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter --version 1.15.1 --namespace kube-system --set-string settings.clusterName=aerolvm --set settings.vmMemoryOverheadPercent=0.04 --wait --timeout 10m
 helm show crds oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.7.7
 kubectl apply -f -
 apiVersion: karpenter.k8s.aws/v1
@@ -25,13 +25,13 @@ metadata:
 spec:
   amiSelectorTerms: [{ alias: al2023@latest }]
   role: aerolvm-NodeRole-1
-  subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: aerolvm } }]
+  subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: "aerolvm" } }]
   securityGroupSelectorTerms: [{ id: sg-0123456789abcdef0 }]
   metadataOptions: { httpEndpoint: enabled, httpTokens: required, httpPutResponseHopLimit: 1 }
   blockDeviceMappings:
     - deviceName: /dev/xvda
       ebs: { volumeSize: 100Gi, volumeType: gp3, encrypted: true }
-  tags: { aerolvm.io/stack: aerolvm }
+  tags: { aerolvm.io/stack: "aerolvm" }
   userData: |
     MIME-Version: 1.0
     Content-Type: multipart/mixed; boundary="//"
