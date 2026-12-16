@@ -1704,14 +1704,15 @@ func (c *Client) waitForToolboxReadyAt(ctx context.Context, toolboxAddr string, 
 		source string
 		err    error
 	}
+	// Room for both results, and each arm sends exactly once, so no send
+	// blocks: the loser leaves its result in the buffer and exits. An arm
+	// must never skip its send. A select between the send and
+	// raceCtx.Done() picks at random once the deadline passes, so both arms
+	// could skip and the receive below would block the create forever.
 	ch := make(chan result, 2)
 
 	go func() {
-		err := listener.Wait(raceCtx)
-		select {
-		case ch <- result{source: "socket", err: err}:
-		case <-raceCtx.Done():
-		}
+		ch <- result{source: "socket", err: listener.Wait(raceCtx)}
 	}()
 
 	go func() {
@@ -1719,45 +1720,47 @@ func (c *Client) waitForToolboxReadyAt(ctx context.Context, toolboxAddr string, 
 		defer timer.Stop()
 		select {
 		case <-timer.C:
+			ch <- result{source: "health", err: c.pollToolboxHealthAt(raceCtx, toolboxAddr)}
 		case <-raceCtx.Done():
-			return
-		}
-		err := c.pollToolboxHealthAt(raceCtx, toolboxAddr)
-		select {
-		case ch <- result{source: "health", err: err}:
-		case <-raceCtx.Done():
+			ch <- result{source: "health", err: raceCtx.Err()}
 		}
 	}()
 
-	res := <-ch
-	cancel()
-	// Drain the loser so its goroutine can exit without leaking a dial.
-	go func() {
-		select {
-		case <-ch:
-		case <-time.After(c.toolboxWaitTimeout):
-		}
-	}()
-
-	if res.err != nil {
-		return "", res.err
-	}
-	waitMS := time.Since(start).Milliseconds()
-	if res.source == "socket" {
-		recordReadySocketHit(waitMS)
-	} else {
-		recordReadySocketFallback(waitMS)
-		if listener != nil {
-			n, reason := listener.InvalidAttempts()
-			if n > 0 {
-				c.logger.Warn("ready socket fell back to health poll",
-					"sandbox_id", listener.sandboxID,
-					"invalid_pushes", n,
-					"last_reason", reason)
+	// The first arm to SUCCEED wins. An error from one arm does not end the
+	// wait while the other can still succeed, so the health poll backs up a
+	// socket that errors, not only a silent one: a process in the sandbox
+	// that sends more than maxInvalidReadyAttempts bad pushes, or an accept
+	// error, must not fail the create of a healthy sandbox.
+	var socketErr, healthErr error
+	for range 2 {
+		res := <-ch
+		if res.err != nil {
+			if res.source == "socket" {
+				socketErr = res.err
+			} else {
+				healthErr = res.err
 			}
+			continue
 		}
+		cancel()
+		waitMS := time.Since(start).Milliseconds()
+		if res.source == "socket" {
+			recordReadySocketHit(waitMS)
+			return res.source, nil
+		}
+		recordReadySocketFallback(waitMS)
+		if n, reason := listener.InvalidAttempts(); n > 0 || socketErr != nil {
+			c.logger.Warn("ready socket fell back to health poll",
+				"sandbox_id", listener.sandboxID,
+				"socket_err", socketErr,
+				"invalid_pushes", n,
+				"last_reason", reason)
+		}
+		return res.source, nil
 	}
-	return res.source, nil
+	// Both arms failed. The health error says what the sandbox did; the
+	// socket error only says what happened to the push channel.
+	return "", fmt.Errorf("%w (ready socket: %v)", healthErr, socketErr)
 }
 
 func (c *Client) pollToolboxHealth(ctx context.Context, containerIP string) error {
