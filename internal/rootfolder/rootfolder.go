@@ -214,12 +214,17 @@ func WalkFolder(dir string, mk bool, check func(at string, st *unix.Stat_t, last
 	return fd, nil
 }
 
+// ReadRand is crypto/rand.Read. Tests replace it: the kernel RNG does not
+// fail, so TmpName's error would otherwise never run. It is exported so a
+// caller in another package (rootswap) can fail the same draw.
+var ReadRand = rand.Read
+
 // TmpName is a name for a file before it is ready (a socket before its
 // mode is set, a file before its content is written): no one else can
 // write the folder, so it only has to differ from what root left there.
 func TmpName(name string) (string, error) {
 	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	if _, err := ReadRand(b[:]); err != nil {
 		return "", err
 	}
 	return "." + name + "." + hex.EncodeToString(b[:]), nil

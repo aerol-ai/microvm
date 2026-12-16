@@ -49,6 +49,12 @@ func runFakeDriver() int {
 		_ = codeinterp.WriteFrame(ev, "COUNT", []byte("1"))
 		time.Sleep(time.Minute)
 		return 0
+	case "stderr-flood":
+		// More than the idle tail, while no run is reading stderr.
+		_ = codeinterp.WriteFrame(ev, "READY", []byte("1"))
+		_, _ = os.Stderr.WriteString(strings.Repeat("e", 8<<10))
+		time.Sleep(time.Minute)
+		return 0
 	case "env":
 		// Launch-time environment, for the env test.
 		_ = codeinterp.WriteFrame(ev, "READY", []byte("1"))
@@ -196,6 +202,16 @@ func runFakeDriver() int {
 				os.Exit(0)
 			case "status":
 				status = arg
+			case "holdsync":
+				// Keep both output pipes open after the driver exits, and
+				// announce a marker that is never written, so the host's
+				// drain timer — not EOF — ends the wait.
+				bg := exec.Command("sleep", "30")
+				bg.Stdout = os.Stdout
+				bg.Stderr = os.Stderr
+				_ = bg.Start()
+				_ = codeinterp.WriteFrame(ev, "SYNC", []byte("1"))
+				os.Exit(0)
 			}
 		}
 		env = nil

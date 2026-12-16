@@ -28,10 +28,17 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"strings"
 	"time"
 )
+
+// randReader is the entropy for the toolbox's ephemeral certificate. Tests
+// point it at a reader that fails: the key, the serial and the signature
+// are otherwise well formed, so those errors never happen on a healthy
+// host. The default is crypto/rand.Reader.
+var randReader io.Reader = rand.Reader
 
 const (
 	// AdoptPath is the adopt call: POST a readyproto.AdoptFrame, get a
@@ -235,11 +242,11 @@ func checkWorker(chains [][]*x509.Certificate, worker string) error {
 const ephemeralCertLife = 10 * 365 * 24 * time.Hour
 
 func ephemeralCert() (tls.Certificate, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), randReader)
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("podtrust: key: %w", err)
 	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	serial, err := rand.Int(randReader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("podtrust: serial: %w", err)
 	}
@@ -252,7 +259,7 @@ func ephemeralCert() (tls.Certificate, error) {
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	der, err := x509.CreateCertificate(randReader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("podtrust: certificate: %w", err)
 	}
