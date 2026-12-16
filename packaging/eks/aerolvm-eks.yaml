@@ -2048,7 +2048,8 @@ Resources:
               }).encode()
               req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
                                            headers={"Content-Type": ""})
-              urllib.request.urlopen(req, timeout=30)
+              # Inside the ANSWER_MS the checks leave.
+              urllib.request.urlopen(req, timeout=20)
 
 
           # Runs before anything slow or paid: the subnets wait for it, and the

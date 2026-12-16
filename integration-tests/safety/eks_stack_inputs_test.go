@@ -203,6 +203,8 @@ type inputCase struct {
 	charts  map[string]any
 	// Each must appear in the FAILED reason; none means SUCCESS.
 	want []string
+	// None may appear in the FAILED reason.
+	refuse []string
 }
 
 func TestEKSStackInputCheck(t *testing.T) {
@@ -222,11 +224,13 @@ func TestEKSStackInputCheck(t *testing.T) {
 		// Never stop a stack on the check's own trouble: with too little
 		// time left to check, it answers SUCCESS before the Lambda times out.
 		{name: "the Lambda nearly out of time: go on", props: map[string]string{"Zones": "us-east-1a"}, leftMS: 20000},
-		// check_machine_types's call hangs for 8 s, past the 1 s the time
-		// limit leaves: the problems found before it are kept, and
-		// check_counts, after it, never runs (it refuses 3.5).
-		{name: "an AWS call that hangs: answer in time with what was found", props: map[string]string{"Zones": "us-east-1a"}, aws: map[string]any{"hang": 8}, leftMS: 26000, want: []string{"Pick exactly three zones", "1 picked"}},
-		{name: "an AWS call that hangs: the checks after it do not run", props: map[string]string{"MaxWorkers": "3.5"}, aws: map[string]any{"hang": 8}, leftMS: 26000},
+		// check_machine_types's call hangs for 8 s, past the 2 s the time
+		// limit leaves: the problem check_zones found before it is kept,
+		// and check_counts, after it, never runs (it refuses 3.5). Three
+		// zones, or check_machine_types stops before its call.
+		{name: "an AWS call that hangs: answer in time with what was found", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1f", "MaxWorkers": "3.5"}, aws: map[string]any{"hang": 8}, leftMS: 27000,
+			want: []string{"Zone us-east-1f is impaired"}, refuse: []string{"MaxWorkers"}},
+		{name: "an AWS call that hangs: the checks after it do not run", props: map[string]string{"MaxWorkers": "3.5"}, aws: map[string]any{"hang": 8}, leftMS: 27000},
 		{name: "a zone without the machine type", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1e"},
 			aws: map[string]any{"not_sold": [][]string{{"m7i.xlarge", "us-east-1e"}}}, want: []string{"AWS does not sell m7i.xlarge in us-east-1e"}},
 		{name: "a zone without the nested-virtualization type", props: map[string]string{"NestedVirtSandboxes": "Enabled"},
@@ -345,6 +349,11 @@ func TestEKSStackInputCheck(t *testing.T) {
 		}
 		if !strings.HasPrefix(reason, "Input check: ") {
 			t.Errorf("%s: reason %q does not start with \"Input check: \"", c.name, reason)
+		}
+		for _, r := range c.refuse {
+			if strings.Contains(reason, r) {
+				t.Errorf("%s: reason %q has %q", c.name, reason, r)
+			}
 		}
 		for _, w := range c.want {
 			if !strings.Contains(reason, w) {
