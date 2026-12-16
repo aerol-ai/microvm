@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/fileflag"
 	"github.com/aerol-ai/microvm/internal/rootd/rootdpb"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
 	"golang.org/x/sys/unix"
@@ -110,10 +111,10 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stage, "stuck"), []byte("c"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(stuck, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(stuck, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(stuck, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	f.cfg.AgentUID = uint32(os.Getuid())
 	// The chroot already has the name, and it cannot be cleared.
 	if err := f.stageDisk(sfd, rfd, "stuck"); err == nil {
@@ -176,10 +177,10 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 	if err := os.WriteFile(ca, []byte("ca"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(ca, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(ca, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(ca, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(ca, false) })
 	hostFiles := &files{hosts: hfd, owner: uint32(os.Getuid()), dirs: FileDirs{Hosts: hosts}}
 	// A request with no CA drops the one already there. A flag that blocks
 	// the unlink must surface.
@@ -235,10 +236,10 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 	if err := os.WriteFile(stuckFile, []byte("f"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(stuckFile, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(stuckFile, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(stuckFile, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(stuckFile, false) })
 	if err := removeFolder(bfd, "held"); err == nil {
 		t.Fatal("remove a folder with an immutable file")
 	}
@@ -246,10 +247,10 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 	if err := os.Mkdir(empty, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(empty, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(empty, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(empty, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(empty, false) })
 	if err := removeFolder(bfd, "empty"); err == nil {
 		t.Fatal("remove an immutable folder")
 	}
@@ -266,10 +267,10 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 	if err := os.WriteFile(nameFile, []byte("old\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(nameFile, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(nameFile, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(nameFile, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(nameFile, false) })
 	writer := &files{hosts: hfd2, owner: uint32(os.Getuid()), dirs: FileDirs{Hosts: host}}
 	if _, err := writer.ensureHostFiles(&rootdpb.EnsureHostFilesRequest{ContainerId: "sb-2", Hostname: "new"}); err == nil {
 		t.Fatal("replace an immutable hostname")
@@ -306,10 +307,10 @@ func TestCoverage98KernelAndShare(t *testing.T) {
 	if err := os.WriteFile(stuck, []byte("old"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(stuck, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(stuck, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(stuck, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	if err := f.stageKernel(wfd); err == nil {
 		t.Fatal("kernel name is immutable")
 	}

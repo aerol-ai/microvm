@@ -12,14 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	cntr "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/containers"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 
+	"github.com/aerol-ai/microvm/internal/fileflag"
 	"github.com/aerol-ai/microvm/internal/rootd/rootdpb"
 )
 
@@ -272,10 +271,10 @@ func TestCoverage98GiveBackAndFiles(t *testing.T) {
 	if err := os.WriteFile(df, []byte("FROM scratch\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(df, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(df, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(df, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(df, false) })
 	// The context's own Dockerfile is removed before the request's is
 	// written; a flag that blocks the remove must stop the build.
 	if err := writeDockerfile(ctxDir, "FROM scratch\n"); err == nil {
@@ -288,10 +287,10 @@ func TestCoverage98GiveBackAndFiles(t *testing.T) {
 	if err := os.MkdirAll(mountDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(mountDir, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(mountDir, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(mountDir, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(mountDir, false) })
 	legacy := hostFilesDir(run, "sandboxtwo")
 	if err := os.MkdirAll(legacy, 0o700); err != nil {
 		t.Fatal(err)
@@ -338,10 +337,10 @@ func TestCoverage98MoveAndDockerfile(t *testing.T) {
 	if err := os.WriteFile(stuck, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(stuck, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(stuck, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(stuck, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	// A checkpoint replaces the previous folder. A file in it that cannot
 	// be unlinked stops the move before runsc is asked.
 	running := &fakeContainer{

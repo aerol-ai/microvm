@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/aerol-ai/microvm/internal/fileflag"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
-	"golang.org/x/sys/unix"
 )
 
 func TestCoverage98MoveAndReclaim(t *testing.T) {
@@ -19,10 +19,10 @@ func TestCoverage98MoveAndReclaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The folder opens, then its mode cannot be set.
-	if err := unix.Chflags(out, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(out, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(out, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(out, false) })
 	cfg.Policy.MovesDir = moves
 	cfg.Moves = &MovesConfig{
 		Runsc:          "/usr/local/bin/runsc",
@@ -40,10 +40,10 @@ func TestCoverage98MoveAndReclaim(t *testing.T) {
 	if err := os.MkdirAll(scratch, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(scratch, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(scratch, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(scratch, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(scratch, false) })
 	rcfg := testConfig(t)
 	rcfg.Reclaim = &ReclaimConfig{Export: rootpolicy.NFSExport{Server: "h", Export: "/e"}, ScratchDir: scratch}
 	if _, err := newReclaimCalls(rcfg, &keyedLocks{}, nil); err == nil {

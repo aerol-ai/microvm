@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/fileflag"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/wasm/worker"
 	"github.com/aerol-ai/microvm/pkg/wasmmod"
@@ -128,10 +129,10 @@ func TestCoverage98ErrorBranches(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An immutable staging folder cannot be cleared for a new checkpoint.
-	if err := unix.Chflags(stuck, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(stuck, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(stuck, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	if _, err := d.stageCheckpoint(filepath.Join(parent, "out")); err == nil {
 		t.Fatal("stage over an immutable folder")
 	}
@@ -154,10 +155,10 @@ func TestCoverage98ErrorBranches(t *testing.T) {
 	if err := os.WriteFile(final, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(final, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(final, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(final, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(final, false) })
 	// The published snapshot is replaced only after the stage is ours;
 	// a flag that blocks that replace must surface.
 	if err := d.promoteCheckpoint(snap, final); err == nil {
@@ -185,12 +186,12 @@ func TestCoverage98ErrorBranches(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = unix.Chflags(vdir, 0)
+		_ = fileflag.Set(vdir, false)
 		_ = os.Chmod(vdir, 0o755)
 	})
 	// chmod of an immutable directory fails, and mode 0 then fails the read.
-	if err := unix.Chflags(vdir, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(vdir, true); err != nil {
+		t.Skip(err.Error())
 	}
 	if err := sealShared(cache); err == nil {
 		t.Fatal("seal immutable")
@@ -212,10 +213,10 @@ func TestCoverage98ErrorBranches(t *testing.T) {
 	if err := os.WriteFile(artifact, []byte("m"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(artifact, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(artifact, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(artifact, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(artifact, false) })
 	rd := New(Config{ModulesDir: mods}, nil)
 	rd.resolver = cov98Resolver{}
 	if err := rd.RemoveImage(context.Background(), ref); err == nil {
@@ -297,10 +298,10 @@ func TestCoverage98MoreBranches(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(closed, socketsDirName), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(closed, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(closed, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(closed, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(closed, false) })
 	owned := New(Config{RunDir: closed, Worker: worker.Confinement{UID: 1, GID: 1}}, nil)
 	if err := owned.ensureHostDirs(); err == nil {
 		t.Fatal("close an immutable run dir")
@@ -372,11 +373,11 @@ func TestCoverage98MoreBranches(t *testing.T) {
 	if err := os.Mkdir(staged, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(staged, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(staged, true); err != nil {
+		t.Skip(err.Error())
 	}
 	t.Cleanup(func() {
-		_ = unix.Chflags(staged, 0)
+		_ = fileflag.Set(staged, false)
 		_ = os.Chmod(staged, 0o755)
 	})
 	if err := d.promoteCheckpoint(staged, filepath.Join(t.TempDir(), "final")); err == nil {
@@ -389,10 +390,10 @@ func TestCoverage98MoreBranches(t *testing.T) {
 	if err := os.Mkdir(stageRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(stageRoot, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(stageRoot, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(stageRoot, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(stageRoot, false) })
 	if err := cd.compileShared(context.Background(), filepath.Join(t.TempDir(), "m.wasm"), "abc"); err == nil {
 		t.Fatal("compile into an immutable stage")
 	}
@@ -463,7 +464,7 @@ func TestCoverage98MoreBranches(t *testing.T) {
 		if err := os.Mkdir(v, 0); err != nil {
 			return err
 		}
-		return unix.Chflags(v, unix.UF_IMMUTABLE)
+		return fileflag.Set(v, true)
 	}
 	if err := compiler.compileShared(context.Background(), "m.wasm", "abc"); err == nil {
 		t.Fatal("seal an immutable compile")
@@ -471,7 +472,7 @@ func TestCoverage98MoreBranches(t *testing.T) {
 	// The stage sweep and the compile's own cleanup both have to drop the flag.
 	t.Cleanup(func() {
 		_ = filepath.Walk(cache2, func(path string, _ os.FileInfo, _ error) error {
-			_ = unix.Chflags(path, 0)
+			_ = fileflag.Set(path, false)
 			_ = os.Chmod(path, 0o755)
 			return nil
 		})

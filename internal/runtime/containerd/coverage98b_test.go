@@ -26,6 +26,7 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/emptypb"
 
+	"github.com/aerol-ai/microvm/internal/fileflag"
 	"github.com/aerol-ai/microvm/internal/pool/containerdpool"
 	"github.com/aerol-ai/microvm/internal/rootd/rootdpb"
 	"github.com/aerol-ai/microvm/internal/runscwrap"
@@ -256,10 +257,10 @@ func TestCoverage98BuildFailures(t *testing.T) {
 	if err := os.WriteFile(stuck, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(stuck, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(stuck, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(stuck, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	if err := tw.WriteHeader(&tar.Header{Name: "stuck", Mode: 0o644, Size: 1}); err != nil {
@@ -699,10 +700,10 @@ func TestCoverage98LastBodies(t *testing.T) {
 	if err := os.WriteFile(final, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(final, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(final, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(final, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(final, false) })
 	if err := imp.ImportSandboxSnapshot(ctx, "sbimp", bytes.NewReader(buf.Bytes())); err == nil {
 		t.Fatal("import over immutable file")
 	}

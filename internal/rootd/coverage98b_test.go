@@ -17,6 +17,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/aerol-ai/microvm/internal/fileflag"
 	"github.com/aerol-ai/microvm/internal/rootd/rootdpb"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
 	"github.com/aerol-ai/microvm/pkg/mounts"
@@ -71,14 +72,14 @@ func TestCoverage98FirecrackerFolders(t *testing.T) {
 	if err := os.WriteFile(stuck, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(stuck, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(stuck, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(stuck, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	if err := freshChroot(jail); err == nil {
 		t.Fatal("freshChroot of an immutable tree")
 	}
-	_ = unix.Chflags(stuck, 0)
+	_ = fileflag.Set(stuck, false)
 
 	if err := f.kernelIsRoots("/dev/null"); err == nil {
 		t.Fatal("kernelIsRoots accepted /dev/null")
