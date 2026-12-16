@@ -333,7 +333,6 @@ func TestCoverage98BuildFailures(t *testing.T) {
 func TestCoverage98SplitReadyAndEvents(t *testing.T) {
 	ctx := context.Background()
 	d := newTestDriver(t)
-	d.logger = d.logger
 	if d.logger == nil {
 		d.logger = newTestDriver(t).logger
 	}
