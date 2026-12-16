@@ -163,15 +163,22 @@ func (l *ReadyListener) EnvVars() []string {
 
 // Wait accepts connections until a valid ready signal arrives or ctx expires.
 func (l *ReadyListener) Wait(ctx context.Context) error {
-	if l == nil || l.listener == nil {
+	if l == nil {
 		return errors.New("ready listener is not configured")
 	}
-	// Close sets l.listener to nil, and the AfterFunc below can run after
-	// Wait returns: both use this copy, never the field.
-	ln := l.listener.(*net.UnixListener)
+	// Read the field once, under the lock Close takes. Close sets it to nil,
+	// and on Docker the caller closes the listener as soon as the health
+	// check wins, maybe while this goroutine is only starting. Wait and the
+	// AfterFunc below (which can run after Wait returns) use this copy only.
+	l.closeMu.Lock()
+	ln, ok := l.listener.(*net.UnixListener)
+	l.closeMu.Unlock()
+	if !ok {
+		return errors.New("ready listener is not configured")
+	}
 	// Accept does not watch ctx, only the listener's deadline. Without this
 	// a cancelled create (its caller went away) waited until ctx's deadline,
-	// and with no deadline for ever.
+	// and with no deadline until the end of its 30 s step.
 	stop := context.AfterFunc(ctx, func() { _ = ln.SetDeadline(time.Now()) })
 	defer stop()
 	invalid := 0

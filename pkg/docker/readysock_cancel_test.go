@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -11,7 +12,8 @@ import (
 // A ready-socket wait ends when its context is cancelled. Accept does not
 // watch ctx, so before, a create whose caller went away still waited on the
 // socket until the context's deadline (SB_TOOLBOX_WAIT_TIMEOUT for docker,
-// the create timeout for containerd), and with no deadline for ever.
+// the create timeout for containerd), and with no deadline until the end of
+// its 30 s step.
 func TestReadyListenerWaitEndsOnCancel(t *testing.T) {
 	requireLinuxUnix(t)
 	for _, tc := range []struct {
@@ -46,6 +48,39 @@ func TestReadyListenerWaitEndsOnCancel(t *testing.T) {
 				t.Fatal("Wait still blocked 5s after its context was cancelled")
 			}
 		})
+	}
+}
+
+// A Close that runs while Wait is starting must not crash it. On Docker,
+// when the health check wins, the caller cancels and closes the listener
+// while the socket goroutine may only be starting Wait. Wait read
+// l.listener twice with no lock (a nil check, then a type assertion), so a
+// Close between the two made the assertion panic. Run under -race, which
+// also reports that unlocked read.
+func TestReadyListenerWaitRacesClose(t *testing.T) {
+	requireLinuxUnix(t)
+	dir := shortReadyDir(t)
+	for i := range 300 {
+		ln, err := NewReadyListener(dir, "sb", "token", "n"+strconv.Itoa(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		done := make(chan any, 1)
+		go func() {
+			defer func() { done <- recover() }()
+			_ = ln.Wait(ctx)
+		}()
+		cancel()
+		_ = ln.Close()
+		select {
+		case p := <-done:
+			if p != nil {
+				t.Fatalf("round %d: Wait panicked: %v", i, p)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("round %d: Wait still blocked 5s after cancel and Close", i)
+		}
 	}
 }
 
