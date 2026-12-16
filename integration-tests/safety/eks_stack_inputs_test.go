@@ -222,6 +222,11 @@ func TestEKSStackInputCheck(t *testing.T) {
 		// Never stop a stack on the check's own trouble: with too little
 		// time left to check, it answers SUCCESS before the Lambda times out.
 		{name: "the Lambda nearly out of time: go on", props: map[string]string{"Zones": "us-east-1a"}, leftMS: 20000},
+		// check_machine_types's call hangs for 8 s, past the 1 s the time
+		// limit leaves: the problems found before it are kept, and
+		// check_counts, after it, never runs (it refuses 3.5).
+		{name: "an AWS call that hangs: answer in time with what was found", props: map[string]string{"Zones": "us-east-1a"}, aws: map[string]any{"hang": 8}, leftMS: 26000, want: []string{"Pick exactly three zones", "1 picked"}},
+		{name: "an AWS call that hangs: the checks after it do not run", props: map[string]string{"MaxWorkers": "3.5"}, aws: map[string]any{"hang": 8}, leftMS: 26000},
 		{name: "a zone without the machine type", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1e"},
 			aws: map[string]any{"not_sold": [][]string{{"m7i.xlarge", "us-east-1e"}}}, want: []string{"AWS does not sell m7i.xlarge in us-east-1e"}},
 		{name: "a zone without the nested-virtualization type", props: map[string]string{"NestedVirtSandboxes": "Enabled"},
@@ -643,6 +648,9 @@ class ClientError(Exception):
 
 // A fake AWS for one case: STATE holds its answers.
 const inputCheckBoto3 = `
+# The real clock: the Lambda's own time is a fake one.
+import time as real_time
+
 from botocore.exceptions import ClientError
 
 STATE = {}
@@ -697,6 +705,8 @@ class EC2:
         return {"AvailabilityZones": [dict(ZONES[z], ZoneName=z) for z in ZoneNames]}
 
     def describe_instance_type_offerings(self, LocationType, Filters):
+        # A call that hangs: only the input check's time limit stops it.
+        real_time.sleep(STATE.get("hang", 0))
         assert LocationType == "availability-zone"
         f = {x["Name"]: x["Values"] for x in Filters}
         gone = {tuple(x) for x in STATE.get("not_sold", [])}

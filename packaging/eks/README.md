@@ -277,10 +277,12 @@ groups, the Lambdas. It looks at every input and fails the stack within
 about a minute, with every problem it found and what to change, as
 `Input check: ...`. It refuses only what is certainly wrong. When a lookup
 fails, it lets the stack go on, and the step that needs the value decides.
-It never stops a stack on its own trouble: each AWS call waits at most
-5 s to connect and 10 s for an answer, and with 25 s of the Lambda's 120 s
-left it stops checking and answers. Without an answer, CloudFormation would
-fail `InputCheck` after 300 s, and a rollback that ends that way is stuck.
+It never stops a stack on its own trouble. One time limit covers all its
+checks and leaves 25 s of the Lambda's 120 s for the answer: when it runs
+out, the problems found so far are reported and the rest go unchecked.
+(The AWS and GHCR timeouts are per try, so they cannot bound the checks.)
+Without an answer, CloudFormation would fail `InputCheck` after 300 s, and
+a rollback that ends that way is stuck.
 
 - **On an update**, it checks an input only when it changed: a value that
   did not change was taken before, and refusing it would block every
@@ -315,7 +317,8 @@ fail `InputCheck` after 300 s, and a rollback that ends that way is stuck.
   chart archive. `integration-tests/k8s/eks-stack-inputs/run.sh` makes one
   stack for each wrong input in real CloudFormation, checks the message,
   and deletes it. If `InputCheck` lets a wrong input through, the kit
-  deletes that stack at once, before the NAT gateway and the cluster start.
+  deletes that stack as soon as it sees it, not when the whole stack is
+  made.
   It makes nothing that costs money and takes about 15 minutes. Do not edit
   it while it runs: bash reads a script as it goes.
 
