@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"math"
+	"net"
 	"strings"
 	"testing"
 
@@ -116,6 +117,10 @@ func TestToolErrorAndFormatBranches(t *testing.T) {
 
 	down := agenttoolstest.New(t)
 	down.Close()
+	// Down, but keeping its port: a closed fake's port can go to a test in
+	// another package on the same runner, whose 404 reads as "already gone",
+	// so the destroy below "succeeded" (CI run 49780257133).
+	down.URL = downServerURL(t)
 	if _, _, err := connect(t, down, Options{Toolsets: []string{"all"}}).server.sandboxList(t.Context(), listIn{}); err == nil {
 		t.Fatal("list against a closed server succeeded")
 	}
@@ -161,4 +166,26 @@ func TestCoverage97EphemeralShutdownDestroyFails(t *testing.T) {
 	if err := env.server.Shutdown(context.Background()); err == nil {
 		t.Fatal("ephemeral shutdown ignored a destroy failure")
 	}
+}
+
+// downServerURL is a sandboxd that is down for the whole test: it takes each
+// connection and closes it without an answer, so every call fails. Unlike a
+// closed server, it keeps its port until the test ends.
+func downServerURL(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	return "http://" + ln.Addr().String()
 }
