@@ -49,6 +49,11 @@ func (k *fakeKernel) Execute(req Request, sink Sink) (Outcome, error) {
 	case "die":
 		_ = k.Close()
 		return Outcome{Died: true}, nil
+	case "quiet-die":
+		// The process is gone, but the driver never said so. afterRun has
+		// to notice Done itself.
+		_ = k.Close()
+		return Outcome{Status: "ok"}, nil
 	case "fail":
 		sink(Event{Kind: EventError, ErrName: "ValueError", ErrValue: "bad"})
 		return Outcome{Status: "error"}, nil

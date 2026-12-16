@@ -280,11 +280,18 @@ func (i *Issuer) MintWith(t testing.TB, claims map[string]any, opts MintOptions)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := jws.CompactSerialize()
+	out, err := compactSerialize(jws)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// compactSerialize is JSONWebSignature.CompactSerialize. A token signed
+// here always has one protected signature, so compact form does not fail;
+// tests replace this to cover that refusal.
+var compactSerialize = func(jws *jose.JSONWebSignature) (string, error) {
+	return jws.CompactSerialize()
 }
 
 // MintHMAC signs claims with HS256 and secret: the HMAC-confusion attack,
@@ -301,7 +308,7 @@ func MintHMAC(t testing.TB, claims map[string]any, secret []byte, kid string) st
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := jws.CompactSerialize()
+	out, err := compactSerialize(jws)
 	if err != nil {
 		t.Fatal(err)
 	}

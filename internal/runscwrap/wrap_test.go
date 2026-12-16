@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -124,3 +125,36 @@ var (
 	syscallExec = execFn
 	pathLookup  = lookPath
 )
+
+// The real PATH walk is what a shim uses when no runsc sits beside the
+// wrapper. Tests of Main replace lookPath, so they never enter it.
+func TestLookPath(t *testing.T) {
+	bin := t.TempDir()
+	miss := filepath.Join(bin, "miss")
+	hit := filepath.Join(bin, "hit")
+	if err := os.Mkdir(miss, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(miss, "runsc"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(miss, "runsc.d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(hit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(hit, "runsc")
+	if err := os.WriteFile(want, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", strings.Join([]string{miss, hit}, string(os.PathListSeparator)))
+	got, err := pathLookup("runsc")
+	if err != nil || got != want {
+		t.Fatalf("lookPath = %q, %v; want %s", got, err, want)
+	}
+	t.Setenv("PATH", miss)
+	if _, err := pathLookup("runsc"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a directory of non-executables: %v", err)
+	}
+}

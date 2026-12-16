@@ -20,6 +20,7 @@ type splitFirewall struct {
 	mu    sync.Mutex
 	calls []string
 	off   bool
+	err   error
 }
 
 func (f *splitFirewall) rec(format string, args ...any) error {
@@ -64,6 +65,9 @@ func (f *splitFirewall) ReassertFloor() (bool, error)                { return fa
 func (f *splitFirewall) FoldsIntoBuild() bool                        { return true }
 func (f *splitFirewall) ClearsOnRelease() bool                       { return true }
 func (f *splitFirewall) ApplyCreateRules(_ context.Context, netns, ip string, block bool, a, d []string) error {
+	if f.err != nil {
+		return f.err
+	}
 	return f.rec("create %s %s %v %v %v", netns, ip, block, a, d)
 }
 

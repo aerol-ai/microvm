@@ -216,6 +216,9 @@ func (h *fakeHost) StartDrain(path string) (int, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.drains = append(h.drains, path)
+	if err := h.fail["drain"]; err != nil {
+		return 0, err
+	}
 	h.nextPID++
 	return h.nextPID, nil
 }

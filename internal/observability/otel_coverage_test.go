@@ -48,6 +48,37 @@ func TestStartOTELMetricsGaugeError(t *testing.T) {
 	}
 }
 
+func TestStartOTELMetricsRegisterCallbackError(t *testing.T) {
+	// RegisterCallback fails when an observable belongs to another meter.
+	// The int-gauge seam is the only way to hand it one: Float64ObservableGauge
+	// and RegisterCallback are not themselves replaceable, and a real meter
+	// never fails those calls on the names this function uses.
+	other := sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewManualReader()))
+	t.Cleanup(func() { _ = other.Shutdown(context.Background()) })
+	foreign, err := other.Meter("other").Int64ObservableGauge("foreign.int")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := newInt64ObservableGauge
+	t.Cleanup(func() { newInt64ObservableGauge = prev })
+	newInt64ObservableGauge = func(otelmetric.Meter, string, ...otelmetric.Int64ObservableGaugeOption) (otelmetric.Int64ObservableGauge, error) {
+		return foreign, nil
+	}
+	if _, err := StartOTELMetrics(context.Background(), nil, OTELMetricsConfig{Enabled: true}); err == nil {
+		t.Fatal("want RegisterCallback error for a gauge from another meter")
+	}
+}
+
+func TestObserveAerolVMExpvarsCancelledContext(t *testing.T) {
+	// The periodic reader does not invoke the callback with an already
+	// cancelled context, so the early return has to be called directly.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := observeAerolVMExpvars(ctx, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestObserveAerolVMExpvarsCancelledAndHappy(t *testing.T) {
 	// metric.Observer has an unexported method, so drive observeAerolVMExpvars
 	// through a real Meter callback rather than a hand-rolled fake.
