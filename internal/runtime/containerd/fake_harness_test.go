@@ -391,6 +391,7 @@ type fakeTask struct {
 	status    cntr.ProcessStatus
 	statusErr error
 	pids      []cntr.ProcessInfo
+	pidsErr   error
 	pauseErr  error
 	startErr  error
 	onStart   func()
@@ -457,6 +458,9 @@ func (t *fakeTask) Wait(context.Context) (<-chan cntr.ExitStatus, error) {
 func (t *fakeTask) IO() cio.IO                                          { return nil }
 func (t *fakeTask) CloseIO(context.Context, ...cntr.IOCloserOpts) error { return nil }
 func (t *fakeTask) Pids(context.Context) ([]cntr.ProcessInfo, error) {
+	if t.pidsErr != nil {
+		return nil, t.pidsErr
+	}
 	if t.pids != nil {
 		return t.pids, nil
 	}

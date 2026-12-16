@@ -3,6 +3,7 @@
 package nsbuild
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -19,6 +20,10 @@ func TestStepsNeedLinux(t *testing.T) {
 		if !errors.Is(err, ErrNeedsLinux) {
 			t.Errorf("%s: %v, want %v", name, err, ErrNeedsLinux)
 		}
+	}
+	// The marked create is the root helper's path; off Linux it is the same refusal.
+	if err := CreateNamedMarked(context.Background(), t.TempDir(), "sb-1", Mark{}); !errors.Is(err, ErrNeedsLinux) {
+		t.Fatalf("CreateNamedMarked: %v, want %v", err, ErrNeedsLinux)
 	}
 }
 

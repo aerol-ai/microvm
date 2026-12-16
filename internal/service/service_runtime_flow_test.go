@@ -68,6 +68,15 @@ type recordingRuntime struct {
 
 	pingErr error
 	health  string
+	// listErr makes ListManaged fail. A zero value keeps the recorded map.
+	listErr error
+	// onDestroy runs at the start of Destroy, before destroyErr is returned.
+	onDestroy func()
+	// onCreate runs before Create records the call, so a test can insert the
+	// sandbox row the runtime collision then finds. Nil does nothing.
+	onCreate func(sandboxID string)
+	// clearErr is what ClearEgressPolicy returns. A zero value still clears.
+	clearErr error
 
 	pushes []allowedPortsPush
 
@@ -89,6 +98,9 @@ type leaderCluster struct {
 func (c *leaderCluster) Leader() string { return c.leader }
 
 func (r *recordingRuntime) Create(ctx context.Context, req models.CreateSandboxRequest, sandboxID, toolboxToken string, binds []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
+	if r.onCreate != nil {
+		r.onCreate(sandboxID)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.createCalls++
@@ -138,6 +150,9 @@ func (r *recordingRuntime) Stop(ctx context.Context, containerRef string) error 
 }
 
 func (r *recordingRuntime) Destroy(_ context.Context, sandbox *models.Sandbox) error {
+	if r.onDestroy != nil {
+		r.onDestroy()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if sandbox != nil {
@@ -188,6 +203,9 @@ func (r *recordingRuntime) setInspect(ref string, st *models.SandboxRuntimeState
 }
 
 func (r *recordingRuntime) ListManaged(_ context.Context) (map[string]*models.SandboxRuntimeState, error) {
+	if r.listErr != nil {
+		return nil, r.listErr
+	}
 	out := make(map[string]*models.SandboxRuntimeState, len(r.managed))
 	for id, state := range r.managed {
 		copy := *state
@@ -223,7 +241,7 @@ func (r *recordingRuntime) PushAllowedPorts(_ context.Context, containerIP, tool
 func (r *recordingRuntime) ClearNetworkRules(string) error { return nil }
 
 func (r *recordingRuntime) ApplyEgressPolicy(string, []string, []string) error { return nil }
-func (r *recordingRuntime) ClearEgressPolicy(string, []string, []string) error { return nil }
+func (r *recordingRuntime) ClearEgressPolicy(string, []string, []string) error { return r.clearErr }
 func (r *recordingRuntime) ApplyNetworkBlockAll(containerIP string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

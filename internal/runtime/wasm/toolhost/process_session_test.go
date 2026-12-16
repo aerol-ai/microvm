@@ -28,6 +28,7 @@ type fakeSessions struct {
 	execAsync  []bool
 
 	logsQuery      toolboxwire.LogQuery
+	logsErr        error
 	stdout, stderr toolboxwire.LogWindow
 
 	inputs   []string
@@ -121,7 +122,7 @@ func (f *fakeSessions) Logs(sid, cid string, q toolboxwire.LogQuery) (toolboxwir
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.logsQuery = q
-	return f.stdout, f.stderr, nil
+	return f.stdout, f.stderr, f.logsErr
 }
 
 func (f *fakeSessions) Follow(sid, cid string) (*LogFollow, error) {
