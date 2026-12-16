@@ -166,8 +166,26 @@ func (l *ReadyListener) Wait(ctx context.Context) error {
 	if l == nil || l.listener == nil {
 		return errors.New("ready listener is not configured")
 	}
+	// Close sets l.listener to nil, and the AfterFunc below can run after
+	// Wait returns: both use this copy, never the field.
+	ln := l.listener.(*net.UnixListener)
+	// Accept does not watch ctx, only the listener's deadline. Without this
+	// a cancelled create (its caller went away) waited until ctx's deadline,
+	// and with no deadline for ever.
+	stop := context.AfterFunc(ctx, func() { _ = ln.SetDeadline(time.Now()) })
+	defer stop()
 	invalid := 0
 	for {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			deadline = time.Now().Add(30 * time.Second)
+		}
+		// Set the deadline BEFORE checking ctx: this SetDeadline can
+		// overwrite the AfterFunc's "now". ctx.Err is set before the
+		// AfterFunc runs, so a cancel that came before this point is seen
+		// by the check below, and a later one moves the deadline again and
+		// wakes Accept.
+		_ = ln.SetDeadline(deadline)
 		if err := ctx.Err(); err != nil {
 			recordReadySocketTimeout()
 			return fmt.Errorf("ready socket wait: %w", err)
@@ -177,13 +195,7 @@ func (l *ReadyListener) Wait(ctx context.Context) error {
 			return errors.New("ready socket: too many invalid attempts")
 		}
 
-		deadline, ok := ctx.Deadline()
-		if !ok {
-			deadline = time.Now().Add(30 * time.Second)
-		}
-		_ = l.listener.(*net.UnixListener).SetDeadline(deadline)
-
-		conn, err := l.listener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				if ctx.Err() != nil {
