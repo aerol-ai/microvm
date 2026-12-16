@@ -513,6 +513,42 @@ func TestWaitForToolboxReady_BothArmsFailNeverHangs(t *testing.T) {
 	}
 }
 
+// TestWaitForToolboxReady_BothArmsFailIsADeadline: a toolbox that never
+// comes up fails the create as a deadline, so the v1 handler answers 504,
+// not 400. It runs the production poll backoff (20 ms up to 300 ms): its
+// last sleep can end past the poll's own deadline, which is 50 ms later
+// than the race's, and the poll then returns its plain "did not become
+// healthy" error instead of the context's.
+func TestWaitForToolboxReady_BothArmsFailIsADeadline(t *testing.T) {
+	requireLinuxUnix(t)
+	ip, port, closeFn := toolboxServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	t.Cleanup(closeFn)
+	c := newCreateClient(t, fakeCreateDaemon(t), false, func(c *Client) {
+		c.toolboxPort = port
+		c.readinessPollInit = 20 * time.Millisecond
+		c.readinessPollMax = 300 * time.Millisecond
+		c.toolboxWaitTimeout = 500 * time.Millisecond
+	})
+	dir := shortReadyDir(t)
+	for range 3 {
+		nonce, err := MintReadyNonce()
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := NewReadyListener(dir, "sb-dl", "tok", nonce)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.waitForToolboxReady(context.Background(), ip, l)
+		_ = l.Close()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("both arms failed: err = %v, want it to match context.DeadlineExceeded (504)", err)
+		}
+	}
+}
+
 func envValueFromCreate(captured map[string]any, key string) string {
 	envs, _ := captured["Env"].([]any)
 	prefix := key + "="

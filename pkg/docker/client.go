@@ -1720,7 +1720,17 @@ func (c *Client) waitForToolboxReadyAt(ctx context.Context, toolboxAddr string, 
 		defer timer.Stop()
 		select {
 		case <-timer.C:
-			ch <- result{source: "health", err: c.pollToolboxHealthAt(raceCtx, toolboxAddr)}
+			err := c.pollToolboxHealthAt(raceCtx, toolboxAddr)
+			// The poll's own deadline starts after the grace, so it ends
+			// after raceCtx's, and its last sleep does not watch ctx: it
+			// can come back with its plain "did not become healthy" error
+			// once the race is over. That failure IS the race's deadline;
+			// say so, so the create still matches context.DeadlineExceeded
+			// (the v1 handler's 504).
+			if err != nil && raceCtx.Err() != nil {
+				err = raceCtx.Err()
+			}
+			ch <- result{source: "health", err: err}
 		case <-raceCtx.Done():
 			ch <- result{source: "health", err: raceCtx.Err()}
 		}
@@ -1759,9 +1769,10 @@ func (c *Client) waitForToolboxReadyAt(ctx context.Context, toolboxAddr string, 
 		return res.source, nil
 	}
 	// Both arms failed. At the deadline the health error is the bare context
-	// error, so name the wait and its timeout, and keep both causes: when a
-	// process in the sandbox sent bad pushes, only the socket error says so.
-	return "", fmt.Errorf("toolbox not ready within %s: health: %w; ready socket: %v",
+	// error, so name the wait and its timeout, and keep both causes, both
+	// wrapped: when a process in the sandbox sent bad pushes, only the
+	// socket error says so.
+	return "", fmt.Errorf("toolbox not ready within %s: health: %w; ready socket: %w",
 		c.toolboxWaitTimeout, healthErr, socketErr)
 }
 
