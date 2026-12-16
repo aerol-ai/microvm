@@ -158,17 +158,23 @@ func (f *fakeToolboxd) snapshot() (calls []string, frames []readyproto.AdoptFram
 }
 
 // serve starts (or, after stop, starts again on the same port, with a new
-// key) the listener.
+// key) the listener. On Linux the port is held from the first serve to the
+// end of the test (holdPort), so between a stop and a serve it refuses
+// dials, as a pod's port does before toolboxd listens, and nothing else can
+// take it.
 func (f *fakeToolboxd) serve(pool *podtrustPool) {
 	cfg, err := podtrust.ServerConfig(pool.cas, "worker-0")
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	addr := "127.0.0.1:0"
-	if f.port != 0 {
-		addr = "127.0.0.1:" + strconv.Itoa(f.port)
+	f.mu.Lock()
+	port := f.port
+	f.mu.Unlock()
+	if port == 0 {
+		port = holdPort(f.t)
 	}
-	ln, err := net.Listen("tcp", addr)
+	lc := net.ListenConfig{Control: reusePort}
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:"+strconv.Itoa(port))
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -184,9 +190,14 @@ func (f *fakeToolboxd) serve(pool *podtrustPool) {
 
 func (f *fakeToolboxd) stop() {
 	f.mu.Lock()
-	srv := f.srv
+	srv, ln := f.srv, f.ln
 	f.mu.Unlock()
 	_ = srv.Close()
+	// srv.Close closes only the listeners Serve has picked up. A stop right
+	// after a serve can run before the ServeTLS goroutine does, and the
+	// port then still listened when stop returned: a dial that wanted the
+	// refusal was accepted instead.
+	_ = ln.Close()
 }
 
 // podtrustPool is a cell CA in the cluster's shape, and worker-0's node
