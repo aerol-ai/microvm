@@ -18,7 +18,8 @@ import (
 )
 
 // packaging/eks/aerolvm-eks.yaml is the one-click EKS stack. Its installer
-// is a bash script inside a CodeBuild buildspec inside the template, and
+// is a bash script in a CodeBuild project's environment variable inside the
+// template (INSTALLER_SCRIPT; the buildspec runs it), and
 // nothing runs it until someone launches the stack, 30 minutes and real AWS
 // money later. A typo in a variable name only shows there, as set -u
 // stopping the install. These keep the script, its inputs and its pins
@@ -71,9 +72,36 @@ func mappingKeys(n *yaml.Node) []string {
 
 func eksInstallerScript(t *testing.T, stack *yaml.Node) string {
 	t.Helper()
+	vars := node(stack, "Resources", "Installer", "Properties", "Environment", "EnvironmentVariables")
+	if vars != nil {
+		for _, v := range vars.Content {
+			if name := node(v, "Name"); name != nil && name.Value == "INSTALLER_SCRIPT" {
+				if value := node(v, "Value"); value != nil && value.Tag == "!!str" {
+					return value.Value
+				}
+				t.Fatal("INSTALLER_SCRIPT's value is not a plain string")
+			}
+		}
+	}
+	t.Fatal("the Installer project has no INSTALLER_SCRIPT environment variable")
+	return ""
+}
+
+// The installer must fit CodeBuild. A buildspec may be at most 25,600 bytes,
+// in a project and in a build's override alike: CreateProject refused the
+// 43,008-byte one that every stack from v0.7.8 to v0.7.12 carried, so none
+// of them could be made (live, 2026-12-16). So the script rides in a
+// project environment variable, which carried 127,886 bytes whole in a live
+// probe; Linux caps one environment string at 128 KiB, so it stays under
+// 120,000 bytes. The buildspec only writes it to a file and runs it.
+func TestEKSStackFitsCodeBuild(t *testing.T) {
+	stack := eksStack(t)
 	bs := node(stack, "Resources", "Installer", "Properties", "Source", "BuildSpec")
 	if bs == nil {
 		t.Fatal("the Installer project has no BuildSpec")
+	}
+	if n := len(bs.Value); n > 25600 {
+		t.Errorf("the Installer's BuildSpec is %d bytes; CodeBuild takes at most 25,600", n)
 	}
 	var spec struct {
 		Phases struct {
@@ -85,10 +113,20 @@ func eksInstallerScript(t *testing.T, stack *yaml.Node) string {
 	if err := yaml.Unmarshal([]byte(bs.Value), &spec); err != nil {
 		t.Fatalf("the BuildSpec is not YAML: %v", err)
 	}
-	if len(spec.Phases.Build.Commands) != 1 {
-		t.Fatalf("the BuildSpec has %d build commands, want the one installer script", len(spec.Phases.Build.Commands))
+	want := []string{
+		`printf '%s' "$INSTALLER_SCRIPT" >/tmp/aerolvm-installer.sh`,
+		`env -u INSTALLER_SCRIPT bash /tmp/aerolvm-installer.sh`,
 	}
-	return spec.Phases.Build.Commands[0]
+	if !slices.Equal(spec.Phases.Build.Commands, want) {
+		t.Errorf("the BuildSpec runs %q, want only %q: the installer belongs in INSTALLER_SCRIPT", spec.Phases.Build.Commands, want)
+	}
+	script := eksInstallerScript(t, stack)
+	if n := len(script); n > 120000 {
+		t.Errorf("INSTALLER_SCRIPT is %d bytes; keep it under 120,000 (Linux caps one environment string at 128 KiB)", n)
+	}
+	if !strings.HasPrefix(script, "set -Eeuo pipefail\n") {
+		t.Errorf("INSTALLER_SCRIPT starts %q, want set -Eeuo pipefail first", script[:min(len(script), 40)])
+	}
 }
 
 // withoutQuotedHeredocs drops the body of every <<'WORD' heredoc.
@@ -359,7 +397,24 @@ func checkValuesNameChartSettings(t *testing.T, file, raw string, chart []byte) 
 // must have a dependent. AdminAccess is the one other: no part of the
 // delete needs a person's access.
 func TestEKSStackEveryResourceOutlivesTheInstaller(t *testing.T) {
-	stack := eksStack(t)
+	names, dependents := eksDependents(eksStack(t))
+	for _, name := range names {
+		if name == "Install" || name == "AdminAccess" {
+			continue
+		}
+		if len(dependents[name]) == 0 {
+			t.Errorf("nothing depends on %s, so a stack delete removes it while the installer still runs; add it to a DependsOn (NetworkCleanup's, for network parts)", name)
+		}
+	}
+	if len(dependents["Install"]) != 0 {
+		t.Errorf("%v depend on Install; it must be the first thing a delete removes", dependents["Install"])
+	}
+}
+
+// eksDependents gives the stack's resources and, for each, the resources
+// that depend on it: through DependsOn, !Ref, !GetAtt or a ${Name} in a
+// !Sub.
+func eksDependents(stack *yaml.Node) ([]string, map[string][]string) {
 	resources := node(stack, "Resources")
 	names := mappingKeys(resources)
 	dependents := map[string][]string{}
@@ -401,17 +456,7 @@ func TestEKSStackEveryResourceOutlivesTheInstaller(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range names {
-		if name == "Install" || name == "AdminAccess" {
-			continue
-		}
-		if len(dependents[name]) == 0 {
-			t.Errorf("nothing depends on %s, so a stack delete removes it while the installer still runs; add it to a DependsOn (NetworkCleanup's, for network parts)", name)
-		}
-	}
-	if len(dependents["Install"]) != 0 {
-		t.Errorf("%v depend on Install; it must be the first thing a delete removes", dependents["Install"])
-	}
+	return names, dependents
 }
 
 // The chart is told each worker type's size; a type with no size would

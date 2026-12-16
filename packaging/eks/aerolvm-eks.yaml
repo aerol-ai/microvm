@@ -55,7 +55,7 @@ Metadata:
 Parameters:
   Zones:
     Type: List<AWS::EC2::AvailabilityZone::Name>
-    Description: Pick exactly three zones. AerolVM puts one server in each, so the cluster keeps working when one zone fails.
+    Description: Pick exactly three zones. AerolVM puts one server in each, so the cluster keeps working when one zone fails. They cannot change once the stack is made.
   AerolvmVersion:
     Type: String
     # The release workflow sets this to the release it ships with, on the
@@ -150,7 +150,7 @@ Parameters:
     Type: String
     Default: ""
     AllowedPattern: '^$|^arn:aws[a-z-]*:iam::[0-9]{12}:(role|user)/.+$'
-    Description: An IAM role or user that also gets cluster admin, such as your team's SSO role. The identity that creates the stack always gets it.
+    Description: An IAM role or user that also gets cluster admin, such as your team's SSO role. Leave it empty if it is the identity you are making the stack with; that one always gets cluster admin, and naming it again fails the stack.
   # M2 (a) (plans/security-gaps-m1-m4.md section 4.4): the worker machines launch
   # with nested virtualization on, so each has KVM and also runs Firecracker
   # VMs, the runtime firecracker, next to gVisor. In cluster mode the
@@ -232,9 +232,10 @@ Resources:
 
   PublicSubnet1:
     Type: AWS::EC2::Subnet
+    DependsOn: InputCheck
     Properties:
       VpcId: !Ref Vpc
-      AvailabilityZone: !Select [0, !Ref Zones]
+      AvailabilityZone: !Select [0, !Split [",", !Sub ["${Z},,,", { Z: !Join [",", !Ref Zones] }]]]
       CidrBlock: 10.0.0.0/22
       Tags:
         - { Key: Name, Value: !Sub "${AWS::StackName}-public-1" }
@@ -242,9 +243,10 @@ Resources:
 
   PublicSubnet2:
     Type: AWS::EC2::Subnet
+    DependsOn: InputCheck
     Properties:
       VpcId: !Ref Vpc
-      AvailabilityZone: !Select [1, !Ref Zones]
+      AvailabilityZone: !Select [1, !Split [",", !Sub ["${Z},,,", { Z: !Join [",", !Ref Zones] }]]]
       CidrBlock: 10.0.4.0/22
       Tags:
         - { Key: Name, Value: !Sub "${AWS::StackName}-public-2" }
@@ -252,9 +254,10 @@ Resources:
 
   PublicSubnet3:
     Type: AWS::EC2::Subnet
+    DependsOn: InputCheck
     Properties:
       VpcId: !Ref Vpc
-      AvailabilityZone: !Select [2, !Ref Zones]
+      AvailabilityZone: !Select [2, !Split [",", !Sub ["${Z},,,", { Z: !Join [",", !Ref Zones] }]]]
       CidrBlock: 10.0.8.0/22
       Tags:
         - { Key: Name, Value: !Sub "${AWS::StackName}-public-3" }
@@ -263,9 +266,10 @@ Resources:
   # Large private subnets: the VPC CNI gives every pod a VPC address.
   PrivateSubnet1:
     Type: AWS::EC2::Subnet
+    DependsOn: InputCheck
     Properties:
       VpcId: !Ref Vpc
-      AvailabilityZone: !Select [0, !Ref Zones]
+      AvailabilityZone: !Select [0, !Split [",", !Sub ["${Z},,,", { Z: !Join [",", !Ref Zones] }]]]
       CidrBlock: 10.0.64.0/18
       Tags:
         - { Key: Name, Value: !Sub "${AWS::StackName}-private-1" }
@@ -274,9 +278,10 @@ Resources:
 
   PrivateSubnet2:
     Type: AWS::EC2::Subnet
+    DependsOn: InputCheck
     Properties:
       VpcId: !Ref Vpc
-      AvailabilityZone: !Select [1, !Ref Zones]
+      AvailabilityZone: !Select [1, !Split [",", !Sub ["${Z},,,", { Z: !Join [",", !Ref Zones] }]]]
       CidrBlock: 10.0.128.0/18
       Tags:
         - { Key: Name, Value: !Sub "${AWS::StackName}-private-2" }
@@ -285,9 +290,10 @@ Resources:
 
   PrivateSubnet3:
     Type: AWS::EC2::Subnet
+    DependsOn: InputCheck
     Properties:
       VpcId: !Ref Vpc
-      AvailabilityZone: !Select [2, !Ref Zones]
+      AvailabilityZone: !Select [2, !Split [",", !Sub ["${Z},,,", { Z: !Join [",", !Ref Zones] }]]]
       CidrBlock: 10.0.192.0/18
       Tags:
         - { Key: Name, Value: !Sub "${AWS::StackName}-private-3" }
@@ -325,7 +331,7 @@ Resources:
   # it is back.
   NatAddress:
     Type: AWS::EC2::EIP
-    DependsOn: InternetGatewayAttachment
+    DependsOn: [InternetGatewayAttachment, InputCheck]
     Properties:
       Domain: vpc
       Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
@@ -926,10 +932,866 @@ Resources:
           - { Name: NODE_ROLE, Value: !Ref NodeRole }
           - { Name: CLUSTER_SECURITY_GROUP, Value: !GetAtt Cluster.ClusterSecurityGroupId }
           - { Name: LOG_GROUP, Value: !Ref InstallerLogs }
+          # The installer script. CodeBuild takes a buildspec of at most
+          # 25,600 bytes, in the project and in a build's override, and the
+          # script is bigger (CreateProject refused 43,008 bytes, 2026-12-16:
+          # every stack from v0.7.8 to v0.7.12 failed there). A project's
+          # environment variable carries it whole (live: 127,886 bytes);
+          # Linux caps one at 128 KiB, so the script must stay under that
+          # (TestEKSStackFitsCodeBuild). eks_stack_test.go runs bash -n (and
+          # shellcheck, when it is installed) on it.
+          - Name: INSTALLER_SCRIPT
+            Value: |
+              set -Eeuo pipefail
+
+              # Pinned downloads. Bump a version and its checksum together.
+              HELM_VERSION=v3.22.1
+              HELM_SHA256=896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea
+              KUBECTL_VERSION=v1.36.6
+              KUBECTL_SHA256=29818b6729dc9262b692307470d0558d027725e738be5dd47c760261868a2634
+              CERT_MANAGER_VERSION=v1.21.3
+              CERT_MANAGER_SHA256=c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74
+              KARPENTER_VERSION=1.15.1
+              # From ECR Public, not Docker Hub, which limits pulls per address.
+              PROBE_IMAGE=public.ecr.aws/docker/library/alpine:3.20
+              # The servers' Raft log disk (RaftLogDisk): the cell bench's 40 GiB
+              # volume (integration-tests/k8s/cellbench.sh). gp3, the default, is
+              # the stack's aerolvm-gp3 class at gp3's baseline, 3,000 IOPS and
+              # 125 MB/s, as bench-p99-6 ran it (gp3:3000). io2 is the class
+              # aerolvm-io2 at the IOPS that met the Raft commit target
+              # (bench-p99-5, io2:6000). A StorageClass's parameters cannot
+              # change, so a new IOPS figure needs a new class name.
+              RAFT_LOG_GIB=40
+              RAFT_LOG_IO2_IOPS=6000
+
+              STEP="starting"
+              CONNECTED=false
+              WARNINGS=""
+              PF=""
+
+              # respond STATUS REASON [VERIFY] answers CloudFormation. The Lambda
+              # that started this build has long returned, so the build answers.
+              respond() {
+                STATUS="$1" REASON="$2" VERIFY="${3:-}" python3 -c '
+              import json, os
+              print(json.dumps({
+                  "Status": os.environ["STATUS"],
+                  "Reason": os.environ["REASON"][:3500],
+                  "PhysicalResourceId": os.environ["PHYSICAL_RESOURCE_ID"],
+                  "StackId": os.environ["STACK_ID"],
+                  "RequestId": os.environ["REQUEST_ID"],
+                  "LogicalResourceId": os.environ["LOGICAL_RESOURCE_ID"],
+                  "Data": {"Verify": os.environ.get("VERIFY", "")},
+              }))' > /tmp/response.json
+                curl -fsS --retry 5 --retry-all-errors -X PUT -H 'Content-Type:' \
+                  --data-binary @/tmp/response.json "$RESPONSE_URL" >/dev/null
+              }
+
+              warn() { echo "WARNING: $*"; WARNINGS="${WARNINGS}${WARNINGS:+; }$*"; }
+
+              diagnose() {
+                echo "---- the cluster when the installer stopped ----"
+                kubectl get nodes -o wide || true
+                kubectl get nodeclaims -o wide || true
+                kubectl -n aerolvm-system get aerolcluster,aerolnodes -o wide || true
+                kubectl -n aerolvm-system get pods -o wide || true
+                kubectl -n aerolvm-workers get pods -o wide || true
+                kubectl -n kube-system get pods -o wide || true
+                kubectl get events -A --sort-by=.lastTimestamp 2>/dev/null | tail -n 40 || true
+              }
+
+              on_exit() {
+                local rc=$?
+                trap - EXIT
+                [ -n "$PF" ] && kill "$PF" 2>/dev/null
+                [ "$rc" -eq 0 ] && return 0
+                [ "$CONNECTED" = true ] && diagnose
+                respond FAILED "The AerolVM installer stopped while ${STEP}. Its log: CodeBuild build ${CODEBUILD_BUILD_ID}, log group ${LOG_GROUP}." || true
+              }
+              trap on_exit EXIT
+              # A CodeBuild timeout ends the build with SIGTERM. Exit through
+              # on_exit, so CloudFormation still hears FAILED.
+              trap 'exit 143' TERM INT
+
+              fetch() { curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$1" "$2"; }
+              checksum() { echo "$1  $2" | sha256sum --check --quiet --strict -; }
+
+              k8s_tools() {
+                fetch /tmp/helm.tgz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" &&
+                  checksum "$HELM_SHA256" /tmp/helm.tgz &&
+                  tar -xzf /tmp/helm.tgz -C /tmp linux-amd64/helm &&
+                  install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm &&
+                  fetch /tmp/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" &&
+                  checksum "$KUBECTL_SHA256" /tmp/kubectl &&
+                  install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+              }
+
+              # The aerolvm CLI of the release being installed, checked against
+              # that release's checksums.txt. GitHub first, then the download
+              # mirror (GitHub release downloads failed for hours on 2026-11-08).
+              aerolvm_cli() {
+                local base
+                for base in "https://github.com/aerol-ai/microvm/releases/download/v${AEROLVM_VERSION}" \
+                  "https://aerolvm-downloads.s3.us-east-1.amazonaws.com/aerolvm/v${AEROLVM_VERSION}"; do
+                  if fetch /tmp/checksums.txt "$base/checksums.txt" && fetch /tmp/aerolvm_linux_amd64 "$base/aerolvm_linux_amd64"; then
+                    (cd /tmp && grep ' aerolvm_linux_amd64$' checksums.txt | sha256sum --check --quiet --strict -)
+                    install -m 0755 /tmp/aerolvm_linux_amd64 /usr/local/bin/aerolvm
+                    return 0
+                  fi
+                done
+                return 1
+              }
+
+              # Firecracker VMs with nested virtualization (NestedVirtSandboxes Enabled,
+              # plans/security-gaps-m1-m4.md section 4.4). The worker machines are the m8i of
+              # the chosen size, the type spike SP-A measured, launched with nested
+              # virtualization on, so each has KVM and runs Firecracker as on metal.
+              # Karpenter 1.15.1's EC2NodeClass sets it (cpuOptions), and keeps to
+              # machine types that have it. The rest is the gVisor workers' EC2NodeClass
+              # and NodePool, with kvm_intel loaded at boot as well. The label and taint
+              # keep every pod but the firecracker-kvm worker pool's off these machines.
+              nested_workers() {
+                local itype="m8i.${WORKER_INSTANCE_TYPE#*.}"
+                cat <<EOF
+              apiVersion: karpenter.k8s.aws/v1
+              kind: EC2NodeClass
+              metadata:
+                name: aerolvm-nested-workers
+              spec:
+                amiSelectorTerms: [{ alias: al2023@latest }]
+                role: ${NODE_ROLE}
+                subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: "${CLUSTER_NAME}" } }]
+                securityGroupSelectorTerms: [{ id: ${CLUSTER_SECURITY_GROUP} }]
+                metadataOptions: { httpEndpoint: enabled, httpTokens: required, httpPutResponseHopLimit: 1 }
+                cpuOptions: { nestedVirtualization: enabled }
+                blockDeviceMappings:
+                  - deviceName: /dev/xvda
+                    ebs: { volumeSize: ${WORKER_DISK_GIB}Gi, volumeType: gp3, encrypted: true }
+                tags: { aerolvm.io/stack: "${CLUSTER_NAME}" }
+                userData: |
+                  MIME-Version: 1.0
+                  Content-Type: multipart/mixed; boundary="//"
+
+                  --//
+                  Content-Type: text/x-shellscript; charset="us-ascii"
+
+                  #!/bin/bash
+                  printf 'br_netfilter\nkvm_intel\n' > /etc/modules-load.d/aerolvm.conf
+                  modprobe br_netfilter
+                  modprobe kvm_intel
+
+                  --//--
+              ---
+              apiVersion: karpenter.sh/v1
+              kind: NodePool
+              metadata:
+                name: aerolvm-firecracker-kvm
+              spec:
+                template:
+                  metadata:
+                    labels: { aerolvm.io/pool: firecracker-kvm }
+                  spec:
+                    nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: aerolvm-nested-workers }
+                    taints: [{ key: aerolvm.io/pool, value: firecracker-kvm, effect: NoSchedule }]
+                    expireAfter: Never
+                    requirements:
+                      - { key: node.kubernetes.io/instance-type, operator: In, values: [${itype}] }
+                      - { key: karpenter.sh/capacity-type, operator: In, values: [on-demand] }
+                disruption:
+                  consolidationPolicy: WhenEmpty
+                  consolidateAfter: 5m
+              EOF
+              }
+
+              # nested_values: the chart values NestedVirtSandboxes adds. Firecracker on,
+              # with the warm VM pool (4 per template; SP-A: warm create p50 75 ms on an
+              # m8i.xlarge), and one worker pool on the machines above that runs both
+              # gVisor and Firecracker. Helm takes this workerPools list in place of the
+              # stack's own. privilegeMode single: the chart runs no Firecracker in a
+              # split worker pod, and a stack made with this option off is split (the
+              # chart's default for a new install), so turning it on in a stack update
+              # moves the workers to single instead of failing the upgrade.
+              nested_values() {
+                cat <<EOF
+              privilegeMode: single
+              worker:
+                firecracker:
+                  enabled: true
+                  warmPool: { depth: 4 }
+              cluster:
+                workerPools:
+                  - name: firecracker-kvm
+                    runtimes: [gvisor, firecracker]
+                    nodeSelector: { aerolvm.io/pool: firecracker-kvm }
+                    tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+                    machine: { cpu: ${WORKER_CPU}, memoryGiB: ${WORKER_MEMORY_GIB}, allocatableMemoryMiB: ${NESTED_ALLOC_MIB} }
+                    minWorkers: 3
+                    maxWorkers: ${MAX_WORKERS}
+                    headroomPercent: 15
+                    provisioner: karpenter
+                    maxMachineAge: 720h
+              EOF
+              }
+
+              connect() {
+                # Returns 1 on failure: remove_aerolvm calls it inside an if, where set -e is off.
+                aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION" >/dev/null || return 1
+                CONNECTED=true
+              }
+
+              # The Nitro worker machines' first-boot setup: the kernel, the Nitro
+              # memory pool and one reboot before they join. A copy of
+              # packaging/eks/nitro-node.sh, which integration-tests/safety keeps the
+              # same. Quoted, so nothing in it is expanded here.
+              nitro_node_script() {
+                cat <<'NITRO_NODE'
+              #!/bin/bash
+              # nitro-node.sh: the first-boot setup of an AerolVM worker machine that runs
+              # Firecracker VMs on AWS Nitro (worker.firecracker.backend: nitro,
+              # plans/security-gaps-m1-m4.md section 4.3). It is the user data of the one-click
+              # EKS stack's Nitro machines (aerolvm-eks.yaml holds a copy, and
+              # integration-tests/safety keeps the two the same) and of the live
+              # harness's Nitro node group (integration-tests/k8s/terraform/nitro.tf). It
+              # does what the SP-B spike did on an m7i.xlarge launched with Nitro
+              # Enclaves on (integration-tests/k8s/m2/spb-userdata.sh):
+              #
+              #   1. It loads br_netfilter. Every AerolVM worker needs it, and stock
+              #      Amazon Linux 2023 does not load it.
+              #   2. It makes the machine boot an Amazon Linux 2023 kernel with the Nitro
+              #      Sandboxes driver, 6.18.51-120.162 or later. The EKS AL2023 image for
+              #      Kubernetes 1.36 has one. On an older image it installs kernel6.18
+              #      and makes it the default.
+              #   3. It reserves the Nitro memory pool: nitro_enclaves.mempool=<size>@<NUMA
+              #      node> on the kernel line. Every Nitro VM's memory comes from it, and
+              #      the kernel sets it aside only at boot.
+              #   4. It reboots once. On the EKS AL2023 image the kubelet starts only after
+              #      cloud-init's user scripts end (nodeadm-run.service runs after
+              #      cloud-final.service), and this script waits for the reboot. So the
+              #      machine joins the cluster after the reboot, with the pool in place.
+              #
+              # It does not touch the PCIe slots: sandboxd grows them as VMs need them.
+              # A step that cannot be done is logged, and the machine joins without it.
+              # The worker's preflight (sandboxd preflight --pod --nitro) then stops the
+              # worker and says what is missing and how to fix it. The script reboots at
+              # most once, and does nothing on a machine that is already set up.
+              #
+              # Keep this file ASCII. It goes in a MIME part, and cloud-init 22.2.2 (the
+              # EKS AL2023 image's) cannot write a part's other characters back out as
+              # they came. One from U+0080 to U+00FF drops the whole part, so it never
+              # runs (live run m2e-1207a: a section sign in a comment did that, and the
+              # machine joined with no pool and no reboot). One from U+0100 up is
+              # written, but as escape text in its place. integration-tests/safety
+              # checks it.
+              #
+              # The stack or Terraform writes the pool size in place of the marker below.
+              set -u
+              pool='__AEROLVM_NITRO_MEMPOOL__'
+              min_kernel=6.18.51-120.162
+              # Tests run the script against a fake machine under this folder.
+              root="${AEROLVM_NITRO_ROOT:-}"
+
+              log() {
+                echo "aerolvm-nitro: $*"
+                echo "aerolvm-nitro: $*" >>"$root/dev/console" 2>/dev/null || true
+              }
+
+              # kernel_ok <release>: an Amazon Linux 2023 kernel at or past min_kernel.
+              kernel_ok() {
+                case "$1" in *.amzn2023.*) ;; *) return 1 ;; esac
+                printf '%s\n%s\n' "$min_kernel" "${1%%.amzn2023*}" | sort -V -C
+              }
+
+              # pool_mib <spec>: the pool's whole size in MiB ("6G@0" is 6144).
+              pool_mib() {
+                local total=0 part size parts
+                IFS=, read -ra parts <<<"$1"
+                for part in "${parts[@]}"; do
+                  size="${part%%@*}"
+                  case "$size" in
+                    *G) total=$((total + ${size%G} * 1024)) ;;
+                    *M) total=$((total + ${size%M})) ;;
+                  esac
+                done
+                echo "$total"
+              }
+
+              log "started on kernel $(uname -r), pool $pool"
+
+              # 1. br_netfilter, now and on every boot.
+              mkdir -p "$root/etc/modules-load.d"
+              echo br_netfilter >"$root/etc/modules-load.d/br_netfilter.conf"
+              modprobe br_netfilter || log "modprobe br_netfilter failed"
+
+              if [[ ! "$pool" =~ ^[0-9]+[GM](@[0-9]+)?(,[0-9]+[GM](@[0-9]+)?)*$ ]]; then
+                log "the pool size \"$pool\" is not <size>G@<node>; no Nitro memory pool is set"
+                exit 0
+              fi
+              mem_mib=$(($(awk '/^MemTotal:/ {print $2}' "$root/proc/meminfo" 2>/dev/null || echo 0) / 1024))
+              if (($(pool_mib "$pool") * 4 > mem_mib * 3)); then
+                log "a $pool pool is more than three quarters of this machine's $mem_mib MiB; no Nitro memory pool is set"
+                exit 0
+              fi
+
+              arg="nitro_enclaves.mempool=$pool"
+              running="$(uname -r)"
+              cmdline=" $(cat "$root/proc/cmdline") "
+              if kernel_ok "$running" && [[ "$cmdline" == *" $arg "* ]]; then
+                log "ready: kernel $running, Nitro memory pool $pool"
+                exit 0
+              fi
+              marker="$root/var/lib/aerolvm/nitro-rebooted"
+              if [ -e "$marker" ]; then
+                log "this machine rebooted once and is still not ready (kernel $running); not rebooting again"
+                exit 0
+              fi
+
+              # 2. The kernel.
+              kernel=""
+              if ! kernel_ok "$running"; then
+                log "kernel $running has no Nitro Sandboxes driver (it needs Amazon Linux 2023 $min_kernel or later); installing kernel6.18"
+                if ! dnf -y -q install kernel6.18; then
+                  log "dnf could not install kernel6.18; this machine joins without Nitro"
+                  exit 0
+                fi
+                kernel="$(printf '%s\n' "$root"/boot/vmlinuz-6.18.* | sort -V | tail -n 1)"
+                if ! kernel_ok "${kernel##*/vmlinuz-}"; then
+                  log "no kernel $min_kernel or later in /boot after the install; this machine joins without Nitro"
+                  exit 0
+                fi
+                if ! grubby --set-default "${kernel#"$root"}"; then
+                  log "grubby could not make ${kernel##*/vmlinuz-} the default; this machine joins without Nitro"
+                  exit 0
+                fi
+              fi
+
+              # 3. The pool, on every boot entry, so whichever kernel boots has it, and
+              # read back from the entry that boots next, for the log (the per-boot check
+              # below says on the next boot whether it took).
+              if ! grubby --update-kernel=ALL --args="$arg"; then
+                log "grubby could not add $arg; this machine joins without a Nitro memory pool"
+                exit 0
+              fi
+              next="$(grubby --info=DEFAULT 2>&1)"
+              if [[ " $(sed -n 's/^args=//p' <<<"$next" | tr -d '"') " != *" $arg "* ]]; then
+                log "grubby added $arg, but the next boot's entry does not show it (grubby --info=DEFAULT: $(tr '\n' ' ' <<<"$next")); rebooting anyway"
+              else
+                log "the next boot's entry has $arg"
+              fi
+
+              # On every later boot, whether the pool made it onto the kernel line: a
+              # cloud-init per-boot script, since this one runs only on the first.
+              check="$root/var/lib/cloud/scripts/per-boot/aerolvm-nitro-check.sh"
+              mkdir -p "${check%/*}"
+              cat >"$check" <<CHECK
+              #!/bin/bash
+              # Written by nitro-node.sh: is the Nitro memory pool on this boot's kernel line?
+              if [[ " \$(cat /proc/cmdline) " == *" $arg "* ]]; then
+                m="kernel \$(uname -r) booted with $arg"
+              else
+                m="kernel \$(uname -r) booted WITHOUT $arg: no Nitro memory pool (cmdline: \$(cat /proc/cmdline))"
+              fi
+              echo "aerolvm-nitro: boot check: \$m"
+              echo "aerolvm-nitro: boot check: \$m" >/dev/console 2>/dev/null || true
+              CHECK
+              chmod 755 "$check"
+
+              # 4. One reboot. cloud-init waits here, so the kubelet cannot start first.
+              mkdir -p "${marker%/*}" && : >"$marker"
+              log "rebooting once to reserve the Nitro memory pool ($pool${kernel:+, kernel ${kernel##*/vmlinuz-}})"
+              sync
+              if ! systemctl reboot; then
+                log "systemctl reboot failed; this machine joins without a Nitro memory pool"
+                exit 0
+              fi
+              sleep 600
+              log "the reboot did not come within 10 minutes"
+              NITRO_NODE
+              }
+
+              # The Nitro workers (NitroSandboxes Enabled): machines launched with Nitro
+              # Enclaves on, whose user data is nitro_node_script with the pool size in
+              # it. The label and taint keep every pod but the firecracker-nitro worker
+              # pool's off them. The rest is the gVisor workers' EC2NodeClass and
+              # NodePool.
+              nitro_workers() {
+                local script
+                script="$(nitro_node_script | sed -e "s/__AEROLVM_NITRO_MEMPOOL__/${NITRO_MEMPOOL}/" -e '/./s/^/    /')"
+                cat <<EOF
+              apiVersion: karpenter.k8s.aws/v1
+              kind: EC2NodeClass
+              metadata:
+                name: aerolvm-nitro-workers
+              spec:
+                amiSelectorTerms: [{ alias: al2023@latest }]
+                role: ${NODE_ROLE}
+                subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: "${CLUSTER_NAME}" } }]
+                securityGroupSelectorTerms: [{ id: ${CLUSTER_SECURITY_GROUP} }]
+                metadataOptions: { httpEndpoint: enabled, httpTokens: required, httpPutResponseHopLimit: 1 }
+                enclaveOptions: { enabled: true }
+                blockDeviceMappings:
+                  - deviceName: /dev/xvda
+                    ebs: { volumeSize: ${WORKER_DISK_GIB}Gi, volumeType: gp3, encrypted: true }
+                tags: { aerolvm.io/stack: "${CLUSTER_NAME}" }
+                userData: |
+                  MIME-Version: 1.0
+                  Content-Type: multipart/mixed; boundary="//"
+
+                  --//
+                  Content-Type: text/x-shellscript; charset="us-ascii"
+
+              ${script}
+
+                  --//--
+              ---
+              apiVersion: karpenter.sh/v1
+              kind: NodePool
+              metadata:
+                name: aerolvm-firecracker-nitro
+              spec:
+                template:
+                  metadata:
+                    labels: { aerolvm.io/pool: firecracker-nitro }
+                  spec:
+                    nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: aerolvm-nitro-workers }
+                    taints: [{ key: aerolvm.io/pool, value: firecracker-nitro, effect: NoSchedule }]
+                    expireAfter: Never
+                    requirements:
+                      - { key: node.kubernetes.io/instance-type, operator: In, values: [${WORKER_INSTANCE_TYPE}] }
+                      - { key: karpenter.sh/capacity-type, operator: In, values: [on-demand] }
+                disruption:
+                  consolidationPolicy: WhenEmpty
+                  consolidateAfter: 5m
+              EOF
+              }
+
+              install_aerolvm() {
+                STEP="downloading helm, kubectl and the aerolvm CLI"
+                k8s_tools
+                aerolvm_cli
+
+                STEP="connecting to the EKS cluster"
+                connect
+                kubectl wait --for=condition=Ready nodes --all --timeout=10m
+
+                STEP="adding the gp3 disk class for the servers"
+                kubectl apply -f - <<'EOF'
+              apiVersion: storage.k8s.io/v1
+              kind: StorageClass
+              metadata:
+                name: aerolvm-gp3
+              provisioner: ebs.csi.aws.com
+              volumeBindingMode: WaitForFirstConsumer
+              allowVolumeExpansion: true
+              reclaimPolicy: Delete
+              parameters:
+                type: gp3
+                encrypted: "true"
+              EOF
+
+                STEP="installing cert-manager ${CERT_MANAGER_VERSION}"
+                fetch /tmp/cert-manager.yaml "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
+                checksum "$CERT_MANAGER_SHA256" /tmp/cert-manager.yaml
+                kubectl apply --server-side --force-conflicts -f /tmp/cert-manager.yaml >/dev/null
+                kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
+
+                # vmMemoryOverheadPercent: the worker pod asks for nearly the whole
+                # machine (allocatableMemoryMiB, the map's AllocMiB, less 1 GiB), and
+                # Karpenter buys a machine only if its own guess of the machine's
+                # room fits the pod. Its default guess, 7.5% of memory lost to the
+                # VM, is below AllocMiB on every type ("no instance type has enough
+                # resources", live run aerolvm-lt1, when the pod was 92% of the
+                # machine). Measured on that run: an m7i.xlarge loses 4.1% and an
+                # m7i.4xlarge 3.5%. AllocMiB is worked out with this 4%.
+                STEP="installing Karpenter ${KARPENTER_VERSION}"
+                helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter \
+                  --version "$KARPENTER_VERSION" --namespace kube-system \
+                  --set-string settings.clusterName="$CLUSTER_NAME" \
+                  --set settings.vmMemoryOverheadPercent=0.04 --wait --timeout 10m
+
+                # The worker machines (docs: kubernetes/production, step 1).
+                # expireAfter Never and no terminationGracePeriod: the operator
+                # replaces machines itself (maxMachineAge), moving sandboxes first.
+                # The user data loads br_netfilter, which AL2023 does not load and
+                # without which the worker refuses to start.
+                # NitroSandboxes and NestedVirtSandboxes each make the one worker pool run
+                # Firecracker on a different backend; a stack takes one or neither. The
+                # template's Rules refuse it first; this covers an update that skips them.
+                if [ "$NITRO_SANDBOXES" = Enabled ] && [ "${NESTED_VIRT_SANDBOXES:-Disabled}" = Enabled ]; then
+                  STEP="checking the options (NitroSandboxes and NestedVirtSandboxes cannot both be Enabled; turn one off)"
+                  exit 1
+                fi
+                # The worker pod's size (WorkerMachine AllocMiB) goes to the chart as
+                # allocatableMemoryMiB only if the release's CRD has the field (from
+                # 0.7.8). Helm 3 lets the API server drop a field it does not know, but a
+                # server-side apply (Helm 4, kubectl apply --server-side) refuses it.
+                STEP="reading the CRDs of AerolVM ${AEROLVM_VERSION}"
+                helm show crds oci://ghcr.io/aerol-ai/charts/aerolvm --version "$AEROLVM_VERSION" >/tmp/chart-crds.yaml
+                gv_alloc=""
+                if grep -q 'allocatableMemoryMiB:' /tmp/chart-crds.yaml; then
+                  gv_alloc=", allocatableMemoryMiB: ${WORKER_ALLOC_MIB}"
+                fi
+                # The servers' Raft log on a disk of its own (RaftLogDisk), through
+                # the chart's cluster.servers.logStorage (from 0.7.8). An older
+                # release's CRD has no such field: its servers keep the log on their
+                # data disk, and InstallCheck says so. The operator lays out a
+                # server's disks once, when it makes the server. So on a stack
+                # update the running servers keep theirs: no new disk, no restart,
+                # and the log stays where it is. Only servers made later get this
+                # disk. Unset is Disabled: an Install whose properties predate the
+                # option had no log disk, and set -u would stop the script there.
+                local raft_log_class="" raft_log_note=""
+                case "${RAFT_LOG_DISK:-Disabled}" in
+                  io2) raft_log_class=aerolvm-io2 ;;
+                  gp3) raft_log_class=aerolvm-gp3 ;;
+                  Disabled) ;;
+                  *) STEP="reading RAFT_LOG_DISK ($RAFT_LOG_DISK)" && exit 1 ;;
+                esac
+                if [ -n "$raft_log_class" ] && ! grep -q 'logStorage:' /tmp/chart-crds.yaml; then
+                  raft_log_class=""
+                  raft_log_note="; the Raft log is on each server's data disk: AerolVM ${AEROLVM_VERSION} has no Raft log disk"
+                fi
+                if [ "$raft_log_class" = aerolvm-io2 ]; then
+                  # Like aerolvm-gp3: encrypted, bound in the server's zone, and
+                  # deleted with its claim.
+                  STEP="adding the io2 disk class for the servers' Raft logs"
+                  kubectl apply -f - <<EOF
+              apiVersion: storage.k8s.io/v1
+              kind: StorageClass
+              metadata:
+                name: aerolvm-io2
+              provisioner: ebs.csi.aws.com
+              volumeBindingMode: WaitForFirstConsumer
+              allowVolumeExpansion: true
+              reclaimPolicy: Delete
+              parameters:
+                type: io2
+                iops: "${RAFT_LOG_IO2_IOPS}"
+                encrypted: "true"
+              EOF
+                fi
+                if [ "$NITRO_SANDBOXES" = Enabled ]; then
+                  # Before any Nitro machine is bought: a release whose chart has no
+                  # Nitro worker pools would start KVM workers there, and each would
+                  # stop at its preflight (no /dev/kvm).
+                  STEP="checking that AerolVM ${AEROLVM_VERSION} has Nitro worker pools (NitroSandboxes needs a newer release)"
+                  [[ "$NITRO_MEMPOOL" =~ ^[0-9]+G@0$ ]]
+                  helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version "$AEROLVM_VERSION" >/tmp/chart-values.yaml
+                  grep -Eq '^ +nitroMode:' /tmp/chart-values.yaml
+                  [ -n "${gv_alloc:-}" ]
+                  # The kernel still counts the pool (spike SP-B: with a 6 GiB pool an
+                  # m7i.xlarge still counted 15705 MiB). Unless the pool is hugepages,
+                  # the kubelet offers it to pods too; if it is, the kubelet leaves it
+                  # out. Either way the pods can have the machine's memory less the
+                  # kubelet's reserve and the pool (8568 MiB on an m7i.xlarge, 23 MiB
+                  # under this figure, which the 1 GiB for DaemonSets covers), so the
+                  # pool comes off here.
+                  nitro_alloc=$(( WORKER_ALLOC_MIB - ${NITRO_MEMPOOL%%G@*} * 1024 ))
+                  STEP="adding the Nitro worker NodePool"
+                  nitro_workers | kubectl apply -f -
+                else
+                STEP="adding the worker NodePool"
+                kubectl apply -f - <<EOF
+              apiVersion: karpenter.k8s.aws/v1
+              kind: EC2NodeClass
+              metadata:
+                name: aerolvm-workers
+              spec:
+                amiSelectorTerms: [{ alias: al2023@latest }]
+                role: ${NODE_ROLE}
+                subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: "${CLUSTER_NAME}" } }]
+                securityGroupSelectorTerms: [{ id: ${CLUSTER_SECURITY_GROUP} }]
+                metadataOptions: { httpEndpoint: enabled, httpTokens: required, httpPutResponseHopLimit: 1 }
+                blockDeviceMappings:
+                  - deviceName: /dev/xvda
+                    ebs: { volumeSize: ${WORKER_DISK_GIB}Gi, volumeType: gp3, encrypted: true }
+                tags: { aerolvm.io/stack: "${CLUSTER_NAME}" }
+                userData: |
+                  MIME-Version: 1.0
+                  Content-Type: multipart/mixed; boundary="//"
+
+                  --//
+                  Content-Type: text/x-shellscript; charset="us-ascii"
+
+                  #!/bin/bash
+                  echo br_netfilter > /etc/modules-load.d/br_netfilter.conf
+                  modprobe br_netfilter
+
+                  --//--
+              ---
+              apiVersion: karpenter.sh/v1
+              kind: NodePool
+              metadata:
+                name: aerolvm-gvisor-general
+              spec:
+                template:
+                  metadata:
+                    labels: { aerolvm.io/pool: gvisor-general }
+                  spec:
+                    nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: aerolvm-workers }
+                    taints: [{ key: aerolvm.io/pool, value: gvisor-general, effect: NoSchedule }]
+                    expireAfter: Never
+                    requirements:
+                      - { key: node.kubernetes.io/instance-type, operator: In, values: [${WORKER_INSTANCE_TYPE}] }
+                      - { key: karpenter.sh/capacity-type, operator: In, values: [on-demand] }
+                disruption:
+                  consolidationPolicy: WhenEmpty
+                  consolidateAfter: 5m
+              EOF
+                fi
+
+                STEP="installing AerolVM ${AEROLVM_VERSION}"
+                kubectl create namespace aerolvm-system --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+                kubectl label namespace aerolvm-system pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null
+                local z1 z2 z3
+                IFS=, read -r z1 z2 z3 <<<"$ZONES"
+                cat > /tmp/values.yaml <<EOF
+              mode: cluster
+              worker:
+                defaultRuntime: gvisor
+              cluster:
+                zones: [${z1}, ${z2}, ${z3}]
+                servers:
+                  count: 3
+                  storage: { storageClassName: aerolvm-gp3 }
+                gateways:
+                  minReplicas: 3
+                  # Private: reach the API with kubectl port-forward, or from inside
+                  # the cluster, until you turn on HTTPS (docs: kubernetes/networking).
+                  service: { type: ClusterIP }
+                workerPools:
+                  - name: gvisor-general
+                    runtimes: [gvisor]
+                    nodeSelector: { aerolvm.io/pool: gvisor-general }
+                    tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+                    machine: { cpu: ${WORKER_CPU}, memoryGiB: ${WORKER_MEMORY_GIB}${gv_alloc} }
+                    minWorkers: 3
+                    maxWorkers: ${MAX_WORKERS}
+                    headroomPercent: 15
+                    provisioner: karpenter
+                    maxMachineAge: 720h
+              EOF
+                # RaftLogDisk: a values file of its own, so a stack with it Disabled
+                # gives helm what it gave before the option. Helm merges it into
+                # cluster.servers; it holds no list, so its place among the files
+                # does not matter.
+                local raft_log_values=()
+                if [ -n "$raft_log_class" ]; then
+                  cat > /tmp/values-raft-log.yaml <<EOF
+              cluster:
+                servers:
+                  logStorage: { size: ${RAFT_LOG_GIB}Gi, storageClassName: ${raft_log_class} }
+              EOF
+                  raft_log_values=(-f /tmp/values-raft-log.yaml)
+                fi
+                # The stack's values, then the Nitro pool's, then the nested pool's:
+                # each later file's workerPools list replaces the one before. At most one
+                # of the two options is on (checked before any worker NodePool).
+                # NitroSandboxes: every worker runs Firecracker on Nitro too, in one
+                # pool on the Nitro machines. A second values file: helm takes its
+                # workerPools list in place of the first's. privilegeMode single, as in
+                # nested_values: a stack made with the option off is split, which runs
+                # no Firecracker in a worker pod.
+                local nitro_values=()
+                if [ "$NITRO_SANDBOXES" = Enabled ]; then
+                  cat > /tmp/values-nitro.yaml <<EOF
+              privilegeMode: single
+              worker:
+                firecracker:
+                  enabled: true
+                  backend: nitro
+              cluster:
+                workerPools:
+                  - name: firecracker-nitro
+                    runtimes: [gvisor, firecracker-nitro]
+                    nodeSelector: { aerolvm.io/pool: firecracker-nitro }
+                    tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+                    machine: { cpu: ${WORKER_CPU}, memoryGiB: ${WORKER_MEMORY_GIB}, allocatableMemoryMiB: ${nitro_alloc} }
+                    minWorkers: 3
+                    maxWorkers: ${MAX_WORKERS}
+                    headroomPercent: 15
+                    provisioner: karpenter
+                    maxMachineAge: 720h
+              EOF
+                  nitro_values=(-f /tmp/values-nitro.yaml)
+                fi
+                # NestedVirtSandboxes: every worker runs Firecracker too, in one pool on
+                # the nested-virtualization machines. The gVisor NodePool above stays and
+                # buys nothing: no worker pool asks for its machines.
+                local nested_args=() probe_runtimes=gvisor
+                if [ "${NESTED_VIRT_SANDBOXES:-Disabled}" = Enabled ]; then
+                  # Before any such machine is bought. A release whose chart has no
+                  # worker.firecracker.warmPool is older than the fixes that keep paused
+                  # VMs whole on these machines (vsock redial, toolboxd logging).
+                  STEP="checking that AerolVM ${AEROLVM_VERSION} has Firecracker with nested virtualization (NestedVirtSandboxes needs a newer release)"
+                  helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version "$AEROLVM_VERSION" >/tmp/chart-values-nested.yaml
+                  grep -Eq '^    warmPool:' /tmp/chart-values-nested.yaml
+                  [ -n "${gv_alloc:-}" ]
+                  STEP="adding the nested-virtualization worker NodePool"
+                  nested_workers | kubectl apply -f -
+                  nested_values >/tmp/values-nested.yaml
+                  nested_args=(-f /tmp/values-nested.yaml)
+                  # aerolvm k8s verify then also probes the walls from a Firecracker VM.
+                  probe_runtimes=gvisor,firecracker
+                fi
+                helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm \
+                  --version "$AEROLVM_VERSION" --namespace aerolvm-system -f /tmp/values.yaml ${raft_log_values[@]+"${raft_log_values[@]}"} ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} --wait --timeout 10m
+
+                STEP="waiting for the AerolVM cluster to be Ready"
+                kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=jsonpath='{.status.phase}'=Ready --timeout=25m
+
+                # A stack update keeps each running server's disks (the operator
+                # lays them out once, when it makes the server). So a stack made
+                # before RaftLogDisk keeps the log on its servers' data disks: say
+                # so in InstallCheck, from the data claims that name no log claim.
+                # Best effort: a failed read adds nothing.
+                if [ "$ACTION" = Update ] && [ -n "$raft_log_class" ]; then
+                  STEP="reading the servers' disk claims"
+                  local claims pvc log_claim servers=0 without=0
+                  if claims="$(kubectl -n aerolvm-system get pvc -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.annotations.aerolvm\.io/raft-log-claim}{"\n"}{end}')"; then
+                    while read -r pvc log_claim; do
+                      case "$pvc" in data-aerolvm-server-*) ;; *) continue ;; esac
+                      servers=$((servers + 1))
+                      [ -n "$log_claim" ] || without=$((without + 1))
+                    done <<<"$claims"
+                  fi
+                  if [ "$without" -gt 0 ]; then
+                    raft_log_note="${raft_log_note}; ${without} of ${servers} servers keep the Raft log on their data disk: they were made before the Raft log disk, and only servers made later get one"
+                  fi
+                fi
+
+                STEP="creating a first sandbox"
+                SB_PAT_TOKEN="$(kubectl -n aerolvm-system get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)"
+                export SB_PAT_TOKEN SB_API_URL=http://127.0.0.1:21212
+                kubectl -n aerolvm-system port-forward svc/aerolvm-gateway 21212:21212 >/tmp/port-forward.log 2>&1 &
+                PF=$!
+                local name out i
+                name="launch-check-$(date +%s)"
+                # Workers may still be joining when the cluster turns Ready.
+                for i in $(seq 1 40); do
+                  aerolvm create --name "$name" --image "$PROBE_IMAGE" --runtime gvisor >/dev/null && break
+                  [ "$i" -eq 40 ] && return 1
+                  sleep 15
+                done
+                out="$(aerolvm exec "$name" -- echo hello-from-aerolvm)"
+                aerolvm destroy "$name" >/dev/null
+                [ "$out" = hello-from-aerolvm ]
+                echo "A gVisor sandbox ran and was destroyed."
+
+                # A Firecracker VM on Nitro, when they are on. Its result joins the
+                # InstallCheck output and does not stop the stack, as verify's does.
+                local nitro_check=""
+                if [ "$NITRO_SANDBOXES" = Enabled ]; then
+                  STEP="creating a first Firecracker VM on Nitro"
+                  nitro_check="; a firecracker-nitro sandbox failed: read the installer log (log group ${LOG_GROUP})"
+                  name="launch-check-nitro-$(date +%s)"
+                  for i in 1 2 3; do
+                    if aerolvm create --name "$name" --image "$PROBE_IMAGE" --runtime firecracker-nitro >/dev/null &&
+                      out="$(aerolvm exec "$name" -- echo hello-from-nitro)" && [ "$out" = hello-from-nitro ]; then
+                      nitro_check="; a firecracker-nitro sandbox ran"
+                      echo "A Firecracker VM on Nitro ran and was destroyed."
+                      break
+                    fi
+                    [ "$i" -eq 3 ] || sleep 15
+                  done
+                  aerolvm destroy "$name" >/dev/null 2>&1 || warn "the Nitro check sandbox $name was not destroyed"
+                fi
+
+                # The security checks of docs/kubernetes/security. They do not stop
+                # the stack: their result is the stack's InstallCheck output.
+                # Image signatures are skipped (no cosign here).
+                STEP="checking the install with aerolvm k8s verify"
+                local verify="passed"
+                if ! aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers \
+                  --skip-signatures --probe-runtimes "$probe_runtimes" --probe-image "$PROBE_IMAGE"; then
+                  verify="failed: read the installer log (log group ${LOG_GROUP})"
+                fi
+
+                trap - EXIT
+                kill "$PF" 2>/dev/null || true
+                respond SUCCESS "AerolVM ${AEROLVM_VERSION} is running." "${verify}${nitro_check}${raft_log_note}"
+              }
+
+              # Delete: AerolVM first (its operator would otherwise ask for new
+              # machines), then Karpenter's machines. What Karpenter made is not
+              # CloudFormation's: a machine holds its subnet and an instance
+              # profile holds the node role, and either stops the stack delete.
+              # Steps inside the cluster are best effort; the AWS ones must work.
+              remove_aerolvm() {
+                STEP="removing AerolVM and Karpenter from the cluster"
+                if aws eks describe-cluster --name "$CLUSTER_NAME" --region "$AWS_REGION" >/dev/null 2>&1 && k8s_tools && connect; then
+                  if helm status aerolvm --namespace aerolvm-system >/dev/null 2>&1; then
+                    helm uninstall aerolvm --namespace aerolvm-system --wait --timeout 10m || warn "helm uninstall aerolvm failed"
+                  fi
+                  # Helm keeps these on purpose (docs: kubernetes/production, Uninstall).
+                  kubectl delete namespace aerolvm-workers aerolvm-system --ignore-not-found --timeout=10m ||
+                    warn "the AerolVM namespaces were not deleted in time"
+                  kubectl delete crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io --ignore-not-found --timeout=2m ||
+                    warn "the AerolVM CRDs were not deleted"
+                  local i pvs gone=false
+                  for i in $(seq 1 60); do
+                    # The servers' disks: data and a gp3 Raft log (aerolvm-gp3), and an
+                    # io2 Raft log (aerolvm-io2). Only the cluster's EBS CSI driver
+                    # deletes their EBS volumes, so wait for them here.
+                    # A failed get is not "no disks left" (set -e is off in here).
+                    if pvs="$(kubectl get pv -o jsonpath='{range .items[*]}{.spec.storageClassName}{" "}{.metadata.name}{"\n"}{end}')" &&
+                      ! grep -Eq '^aerolvm-(gp3|io2) ' <<<"$pvs"; then
+                      gone=true
+                      break
+                    fi
+                    sleep 10
+                  done
+                  [ "$gone" = true ] || warn "some server disks may remain: EBS volumes tagged kubernetes.io/created-for/pvc/namespace=aerolvm-system"
+                  kubectl delete nodepools.karpenter.sh --all --timeout=10m || warn "the Karpenter NodePools were not deleted in time"
+                  kubectl delete ec2nodeclasses.karpenter.k8s.aws --all --timeout=5m || warn "the EC2NodeClasses were not deleted in time"
+                  helm uninstall karpenter --namespace kube-system --wait --timeout 5m || warn "helm uninstall karpenter failed"
+                else
+                  warn "the cluster could not be reached, so only the AWS clean-up ran"
+                fi
+
+                STEP="removing machines Karpenter left behind"
+                # Each list is assigned before its loop, so a failed AWS call stops
+                # the script (set -e) and answers FAILED instead of skipping it.
+                local ids lts lt profiles profile
+                ids="$(aws ec2 describe-instances --region "$AWS_REGION" \
+                  --filters "Name=tag:kubernetes.io/cluster/${CLUSTER_NAME},Values=owned" "Name=tag-key,Values=karpenter.sh/nodepool" \
+                    "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+                  --query 'Reservations[].Instances[].InstanceId' --output text)"
+                if [ -n "$ids" ]; then
+                  # shellcheck disable=SC2086 # a list of instance ids
+                  aws ec2 terminate-instances --region "$AWS_REGION" --instance-ids $ids >/dev/null
+                  # shellcheck disable=SC2086
+                  aws ec2 wait instance-terminated --region "$AWS_REGION" --instance-ids $ids
+                fi
+
+                STEP="removing launch templates and instance profiles Karpenter left behind"
+                lts="$(aws ec2 describe-launch-templates --region "$AWS_REGION" \
+                  --filters "Name=tag:karpenter.k8s.aws/cluster,Values=${CLUSTER_NAME}" \
+                  --query 'LaunchTemplates[].LaunchTemplateId' --output text)"
+                for lt in $lts; do
+                  aws ec2 delete-launch-template --region "$AWS_REGION" --launch-template-id "$lt" >/dev/null
+                done
+                profiles="$(aws iam list-instance-profiles-for-role --role-name "$NODE_ROLE" \
+                  --query 'InstanceProfiles[].InstanceProfileName' --output text)"
+                for profile in $profiles; do
+                  case "$profile" in
+                    "${CLUSTER_NAME}_"*)
+                      aws iam remove-role-from-instance-profile --instance-profile-name "$profile" --role-name "$NODE_ROLE"
+                      aws iam delete-instance-profile --instance-profile-name "$profile"
+                      ;;
+                  esac
+                done
+
+                trap - EXIT
+                respond SUCCESS "AerolVM is removed.${WARNINGS:+ Warnings: $WARNINGS}"
+              }
+
+              case "$ACTION" in
+                Create | Update) install_aerolvm ;;
+                Delete) remove_aerolvm ;;
+                *) STEP="reading ACTION ($ACTION)" && exit 1 ;;
+              esac
       Source:
         Type: NO_SOURCE
-        # The installer script. integration-tests/safety/eks_stack_test.go
-        # runs bash -n (and shellcheck, when it is installed) on it.
         BuildSpec: |
           version: 0.2
           env:
@@ -937,855 +1799,8 @@ Resources:
           phases:
             build:
               commands:
-                - |
-                  set -Eeuo pipefail
-
-                  # Pinned downloads. Bump a version and its checksum together.
-                  HELM_VERSION=v3.22.1
-                  HELM_SHA256=896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea
-                  KUBECTL_VERSION=v1.36.6
-                  KUBECTL_SHA256=29818b6729dc9262b692307470d0558d027725e738be5dd47c760261868a2634
-                  CERT_MANAGER_VERSION=v1.21.3
-                  CERT_MANAGER_SHA256=c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74
-                  KARPENTER_VERSION=1.15.1
-                  # From ECR Public, not Docker Hub, which limits pulls per address.
-                  PROBE_IMAGE=public.ecr.aws/docker/library/alpine:3.20
-                  # The servers' Raft log disk (RaftLogDisk): the cell bench's 40 GiB
-                  # volume (integration-tests/k8s/cellbench.sh). gp3, the default, is
-                  # the stack's aerolvm-gp3 class at gp3's baseline, 3,000 IOPS and
-                  # 125 MB/s, as bench-p99-6 ran it (gp3:3000). io2 is the class
-                  # aerolvm-io2 at the IOPS that met the Raft commit target
-                  # (bench-p99-5, io2:6000). A StorageClass's parameters cannot
-                  # change, so a new IOPS figure needs a new class name.
-                  RAFT_LOG_GIB=40
-                  RAFT_LOG_IO2_IOPS=6000
-
-                  STEP="starting"
-                  CONNECTED=false
-                  WARNINGS=""
-                  PF=""
-
-                  # respond STATUS REASON [VERIFY] answers CloudFormation. The Lambda
-                  # that started this build has long returned, so the build answers.
-                  respond() {
-                    STATUS="$1" REASON="$2" VERIFY="${3:-}" python3 -c '
-                  import json, os
-                  print(json.dumps({
-                      "Status": os.environ["STATUS"],
-                      "Reason": os.environ["REASON"][:3500],
-                      "PhysicalResourceId": os.environ["PHYSICAL_RESOURCE_ID"],
-                      "StackId": os.environ["STACK_ID"],
-                      "RequestId": os.environ["REQUEST_ID"],
-                      "LogicalResourceId": os.environ["LOGICAL_RESOURCE_ID"],
-                      "Data": {"Verify": os.environ.get("VERIFY", "")},
-                  }))' > /tmp/response.json
-                    curl -fsS --retry 5 --retry-all-errors -X PUT -H 'Content-Type:' \
-                      --data-binary @/tmp/response.json "$RESPONSE_URL" >/dev/null
-                  }
-
-                  warn() { echo "WARNING: $*"; WARNINGS="${WARNINGS}${WARNINGS:+; }$*"; }
-
-                  diagnose() {
-                    echo "---- the cluster when the installer stopped ----"
-                    kubectl get nodes -o wide || true
-                    kubectl get nodeclaims -o wide || true
-                    kubectl -n aerolvm-system get aerolcluster,aerolnodes -o wide || true
-                    kubectl -n aerolvm-system get pods -o wide || true
-                    kubectl -n aerolvm-workers get pods -o wide || true
-                    kubectl -n kube-system get pods -o wide || true
-                    kubectl get events -A --sort-by=.lastTimestamp 2>/dev/null | tail -n 40 || true
-                  }
-
-                  on_exit() {
-                    local rc=$?
-                    trap - EXIT
-                    [ -n "$PF" ] && kill "$PF" 2>/dev/null
-                    [ "$rc" -eq 0 ] && return 0
-                    [ "$CONNECTED" = true ] && diagnose
-                    respond FAILED "The AerolVM installer stopped while ${STEP}. Its log: CodeBuild build ${CODEBUILD_BUILD_ID}, log group ${LOG_GROUP}." || true
-                  }
-                  trap on_exit EXIT
-                  # A CodeBuild timeout ends the build with SIGTERM. Exit through
-                  # on_exit, so CloudFormation still hears FAILED.
-                  trap 'exit 143' TERM INT
-
-                  fetch() { curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$1" "$2"; }
-                  checksum() { echo "$1  $2" | sha256sum --check --quiet --strict -; }
-
-                  k8s_tools() {
-                    fetch /tmp/helm.tgz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" &&
-                      checksum "$HELM_SHA256" /tmp/helm.tgz &&
-                      tar -xzf /tmp/helm.tgz -C /tmp linux-amd64/helm &&
-                      install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm &&
-                      fetch /tmp/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" &&
-                      checksum "$KUBECTL_SHA256" /tmp/kubectl &&
-                      install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
-                  }
-
-                  # The aerolvm CLI of the release being installed, checked against
-                  # that release's checksums.txt. GitHub first, then the download
-                  # mirror (GitHub release downloads failed for hours on 2026-11-08).
-                  aerolvm_cli() {
-                    local base
-                    for base in "https://github.com/aerol-ai/microvm/releases/download/v${AEROLVM_VERSION}" \
-                      "https://aerolvm-downloads.s3.us-east-1.amazonaws.com/aerolvm/v${AEROLVM_VERSION}"; do
-                      if fetch /tmp/checksums.txt "$base/checksums.txt" && fetch /tmp/aerolvm_linux_amd64 "$base/aerolvm_linux_amd64"; then
-                        (cd /tmp && grep ' aerolvm_linux_amd64$' checksums.txt | sha256sum --check --quiet --strict -)
-                        install -m 0755 /tmp/aerolvm_linux_amd64 /usr/local/bin/aerolvm
-                        return 0
-                      fi
-                    done
-                    return 1
-                  }
-
-                  # Firecracker VMs with nested virtualization (NestedVirtSandboxes Enabled,
-                  # plans/security-gaps-m1-m4.md section 4.4). The worker machines are the m8i of
-                  # the chosen size, the type spike SP-A measured, launched with nested
-                  # virtualization on, so each has KVM and runs Firecracker as on metal.
-                  # Karpenter 1.15.1's EC2NodeClass sets it (cpuOptions), and keeps to
-                  # machine types that have it. The rest is the gVisor workers' EC2NodeClass
-                  # and NodePool, with kvm_intel loaded at boot as well. The label and taint
-                  # keep every pod but the firecracker-kvm worker pool's off these machines.
-                  nested_workers() {
-                    local itype="m8i.${WORKER_INSTANCE_TYPE#*.}"
-                    cat <<EOF
-                  apiVersion: karpenter.k8s.aws/v1
-                  kind: EC2NodeClass
-                  metadata:
-                    name: aerolvm-nested-workers
-                  spec:
-                    amiSelectorTerms: [{ alias: al2023@latest }]
-                    role: ${NODE_ROLE}
-                    subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: ${CLUSTER_NAME} } }]
-                    securityGroupSelectorTerms: [{ id: ${CLUSTER_SECURITY_GROUP} }]
-                    metadataOptions: { httpEndpoint: enabled, httpTokens: required, httpPutResponseHopLimit: 1 }
-                    cpuOptions: { nestedVirtualization: enabled }
-                    blockDeviceMappings:
-                      - deviceName: /dev/xvda
-                        ebs: { volumeSize: ${WORKER_DISK_GIB}Gi, volumeType: gp3, encrypted: true }
-                    tags: { aerolvm.io/stack: ${CLUSTER_NAME} }
-                    userData: |
-                      MIME-Version: 1.0
-                      Content-Type: multipart/mixed; boundary="//"
-
-                      --//
-                      Content-Type: text/x-shellscript; charset="us-ascii"
-
-                      #!/bin/bash
-                      printf 'br_netfilter\nkvm_intel\n' > /etc/modules-load.d/aerolvm.conf
-                      modprobe br_netfilter
-                      modprobe kvm_intel
-
-                      --//--
-                  ---
-                  apiVersion: karpenter.sh/v1
-                  kind: NodePool
-                  metadata:
-                    name: aerolvm-firecracker-kvm
-                  spec:
-                    template:
-                      metadata:
-                        labels: { aerolvm.io/pool: firecracker-kvm }
-                      spec:
-                        nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: aerolvm-nested-workers }
-                        taints: [{ key: aerolvm.io/pool, value: firecracker-kvm, effect: NoSchedule }]
-                        expireAfter: Never
-                        requirements:
-                          - { key: node.kubernetes.io/instance-type, operator: In, values: [${itype}] }
-                          - { key: karpenter.sh/capacity-type, operator: In, values: [on-demand] }
-                    disruption:
-                      consolidationPolicy: WhenEmpty
-                      consolidateAfter: 5m
-                  EOF
-                  }
-
-                  # nested_values: the chart values NestedVirtSandboxes adds. Firecracker on,
-                  # with the warm VM pool (4 per template; SP-A: warm create p50 75 ms on an
-                  # m8i.xlarge), and one worker pool on the machines above that runs both
-                  # gVisor and Firecracker. Helm takes this workerPools list in place of the
-                  # stack's own. privilegeMode single: the chart runs no Firecracker in a
-                  # split worker pod, and a stack made with this option off is split (the
-                  # chart's default for a new install), so turning it on in a stack update
-                  # moves the workers to single instead of failing the upgrade.
-                  nested_values() {
-                    cat <<EOF
-                  privilegeMode: single
-                  worker:
-                    firecracker:
-                      enabled: true
-                      warmPool: { depth: 4 }
-                  cluster:
-                    workerPools:
-                      - name: firecracker-kvm
-                        runtimes: [gvisor, firecracker]
-                        nodeSelector: { aerolvm.io/pool: firecracker-kvm }
-                        tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
-                        machine: { cpu: ${WORKER_CPU}, memoryGiB: ${WORKER_MEMORY_GIB}, allocatableMemoryMiB: ${NESTED_ALLOC_MIB} }
-                        minWorkers: 3
-                        maxWorkers: ${MAX_WORKERS}
-                        headroomPercent: 15
-                        provisioner: karpenter
-                        maxMachineAge: 720h
-                  EOF
-                  }
-
-                  connect() {
-                    # Returns 1 on failure: remove_aerolvm calls it inside an if, where set -e is off.
-                    aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION" >/dev/null || return 1
-                    CONNECTED=true
-                  }
-
-                  # The Nitro worker machines' first-boot setup: the kernel, the Nitro
-                  # memory pool and one reboot before they join. A copy of
-                  # packaging/eks/nitro-node.sh, which integration-tests/safety keeps the
-                  # same. Quoted, so nothing in it is expanded here.
-                  nitro_node_script() {
-                    cat <<'NITRO_NODE'
-                  #!/bin/bash
-                  # nitro-node.sh: the first-boot setup of an AerolVM worker machine that runs
-                  # Firecracker VMs on AWS Nitro (worker.firecracker.backend: nitro,
-                  # plans/security-gaps-m1-m4.md section 4.3). It is the user data of the one-click
-                  # EKS stack's Nitro machines (aerolvm-eks.yaml holds a copy, and
-                  # integration-tests/safety keeps the two the same) and of the live
-                  # harness's Nitro node group (integration-tests/k8s/terraform/nitro.tf). It
-                  # does what the SP-B spike did on an m7i.xlarge launched with Nitro
-                  # Enclaves on (integration-tests/k8s/m2/spb-userdata.sh):
-                  #
-                  #   1. It loads br_netfilter. Every AerolVM worker needs it, and stock
-                  #      Amazon Linux 2023 does not load it.
-                  #   2. It makes the machine boot an Amazon Linux 2023 kernel with the Nitro
-                  #      Sandboxes driver, 6.18.51-120.162 or later. The EKS AL2023 image for
-                  #      Kubernetes 1.36 has one. On an older image it installs kernel6.18
-                  #      and makes it the default.
-                  #   3. It reserves the Nitro memory pool: nitro_enclaves.mempool=<size>@<NUMA
-                  #      node> on the kernel line. Every Nitro VM's memory comes from it, and
-                  #      the kernel sets it aside only at boot.
-                  #   4. It reboots once. On the EKS AL2023 image the kubelet starts only after
-                  #      cloud-init's user scripts end (nodeadm-run.service runs after
-                  #      cloud-final.service), and this script waits for the reboot. So the
-                  #      machine joins the cluster after the reboot, with the pool in place.
-                  #
-                  # It does not touch the PCIe slots: sandboxd grows them as VMs need them.
-                  # A step that cannot be done is logged, and the machine joins without it.
-                  # The worker's preflight (sandboxd preflight --pod --nitro) then stops the
-                  # worker and says what is missing and how to fix it. The script reboots at
-                  # most once, and does nothing on a machine that is already set up.
-                  #
-                  # Keep this file ASCII. It goes in a MIME part, and cloud-init 22.2.2 (the
-                  # EKS AL2023 image's) cannot write a part's other characters back out as
-                  # they came. One from U+0080 to U+00FF drops the whole part, so it never
-                  # runs (live run m2e-1207a: a section sign in a comment did that, and the
-                  # machine joined with no pool and no reboot). One from U+0100 up is
-                  # written, but as escape text in its place. integration-tests/safety
-                  # checks it.
-                  #
-                  # The stack or Terraform writes the pool size in place of the marker below.
-                  set -u
-                  pool='__AEROLVM_NITRO_MEMPOOL__'
-                  min_kernel=6.18.51-120.162
-                  # Tests run the script against a fake machine under this folder.
-                  root="${AEROLVM_NITRO_ROOT:-}"
-
-                  log() {
-                    echo "aerolvm-nitro: $*"
-                    echo "aerolvm-nitro: $*" >>"$root/dev/console" 2>/dev/null || true
-                  }
-
-                  # kernel_ok <release>: an Amazon Linux 2023 kernel at or past min_kernel.
-                  kernel_ok() {
-                    case "$1" in *.amzn2023.*) ;; *) return 1 ;; esac
-                    printf '%s\n%s\n' "$min_kernel" "${1%%.amzn2023*}" | sort -V -C
-                  }
-
-                  # pool_mib <spec>: the pool's whole size in MiB ("6G@0" is 6144).
-                  pool_mib() {
-                    local total=0 part size parts
-                    IFS=, read -ra parts <<<"$1"
-                    for part in "${parts[@]}"; do
-                      size="${part%%@*}"
-                      case "$size" in
-                        *G) total=$((total + ${size%G} * 1024)) ;;
-                        *M) total=$((total + ${size%M})) ;;
-                      esac
-                    done
-                    echo "$total"
-                  }
-
-                  log "started on kernel $(uname -r), pool $pool"
-
-                  # 1. br_netfilter, now and on every boot.
-                  mkdir -p "$root/etc/modules-load.d"
-                  echo br_netfilter >"$root/etc/modules-load.d/br_netfilter.conf"
-                  modprobe br_netfilter || log "modprobe br_netfilter failed"
-
-                  if [[ ! "$pool" =~ ^[0-9]+[GM](@[0-9]+)?(,[0-9]+[GM](@[0-9]+)?)*$ ]]; then
-                    log "the pool size \"$pool\" is not <size>G@<node>; no Nitro memory pool is set"
-                    exit 0
-                  fi
-                  mem_mib=$(($(awk '/^MemTotal:/ {print $2}' "$root/proc/meminfo" 2>/dev/null || echo 0) / 1024))
-                  if (($(pool_mib "$pool") * 4 > mem_mib * 3)); then
-                    log "a $pool pool is more than three quarters of this machine's $mem_mib MiB; no Nitro memory pool is set"
-                    exit 0
-                  fi
-
-                  arg="nitro_enclaves.mempool=$pool"
-                  running="$(uname -r)"
-                  cmdline=" $(cat "$root/proc/cmdline") "
-                  if kernel_ok "$running" && [[ "$cmdline" == *" $arg "* ]]; then
-                    log "ready: kernel $running, Nitro memory pool $pool"
-                    exit 0
-                  fi
-                  marker="$root/var/lib/aerolvm/nitro-rebooted"
-                  if [ -e "$marker" ]; then
-                    log "this machine rebooted once and is still not ready (kernel $running); not rebooting again"
-                    exit 0
-                  fi
-
-                  # 2. The kernel.
-                  kernel=""
-                  if ! kernel_ok "$running"; then
-                    log "kernel $running has no Nitro Sandboxes driver (it needs Amazon Linux 2023 $min_kernel or later); installing kernel6.18"
-                    if ! dnf -y -q install kernel6.18; then
-                      log "dnf could not install kernel6.18; this machine joins without Nitro"
-                      exit 0
-                    fi
-                    kernel="$(printf '%s\n' "$root"/boot/vmlinuz-6.18.* | sort -V | tail -n 1)"
-                    if ! kernel_ok "${kernel##*/vmlinuz-}"; then
-                      log "no kernel $min_kernel or later in /boot after the install; this machine joins without Nitro"
-                      exit 0
-                    fi
-                    if ! grubby --set-default "${kernel#"$root"}"; then
-                      log "grubby could not make ${kernel##*/vmlinuz-} the default; this machine joins without Nitro"
-                      exit 0
-                    fi
-                  fi
-
-                  # 3. The pool, on every boot entry, so whichever kernel boots has it, and
-                  # read back from the entry that boots next, for the log (the per-boot check
-                  # below says on the next boot whether it took).
-                  if ! grubby --update-kernel=ALL --args="$arg"; then
-                    log "grubby could not add $arg; this machine joins without a Nitro memory pool"
-                    exit 0
-                  fi
-                  next="$(grubby --info=DEFAULT 2>&1)"
-                  if [[ " $(sed -n 's/^args=//p' <<<"$next" | tr -d '"') " != *" $arg "* ]]; then
-                    log "grubby added $arg, but the next boot's entry does not show it (grubby --info=DEFAULT: $(tr '\n' ' ' <<<"$next")); rebooting anyway"
-                  else
-                    log "the next boot's entry has $arg"
-                  fi
-
-                  # On every later boot, whether the pool made it onto the kernel line: a
-                  # cloud-init per-boot script, since this one runs only on the first.
-                  check="$root/var/lib/cloud/scripts/per-boot/aerolvm-nitro-check.sh"
-                  mkdir -p "${check%/*}"
-                  cat >"$check" <<CHECK
-                  #!/bin/bash
-                  # Written by nitro-node.sh: is the Nitro memory pool on this boot's kernel line?
-                  if [[ " \$(cat /proc/cmdline) " == *" $arg "* ]]; then
-                    m="kernel \$(uname -r) booted with $arg"
-                  else
-                    m="kernel \$(uname -r) booted WITHOUT $arg: no Nitro memory pool (cmdline: \$(cat /proc/cmdline))"
-                  fi
-                  echo "aerolvm-nitro: boot check: \$m"
-                  echo "aerolvm-nitro: boot check: \$m" >/dev/console 2>/dev/null || true
-                  CHECK
-                  chmod 755 "$check"
-
-                  # 4. One reboot. cloud-init waits here, so the kubelet cannot start first.
-                  mkdir -p "${marker%/*}" && : >"$marker"
-                  log "rebooting once to reserve the Nitro memory pool ($pool${kernel:+, kernel ${kernel##*/vmlinuz-}})"
-                  sync
-                  if ! systemctl reboot; then
-                    log "systemctl reboot failed; this machine joins without a Nitro memory pool"
-                    exit 0
-                  fi
-                  sleep 600
-                  log "the reboot did not come within 10 minutes"
-                  NITRO_NODE
-                  }
-
-                  # The Nitro workers (NitroSandboxes Enabled): machines launched with Nitro
-                  # Enclaves on, whose user data is nitro_node_script with the pool size in
-                  # it. The label and taint keep every pod but the firecracker-nitro worker
-                  # pool's off them. The rest is the gVisor workers' EC2NodeClass and
-                  # NodePool.
-                  nitro_workers() {
-                    local script
-                    script="$(nitro_node_script | sed -e "s/__AEROLVM_NITRO_MEMPOOL__/${NITRO_MEMPOOL}/" -e '/./s/^/    /')"
-                    cat <<EOF
-                  apiVersion: karpenter.k8s.aws/v1
-                  kind: EC2NodeClass
-                  metadata:
-                    name: aerolvm-nitro-workers
-                  spec:
-                    amiSelectorTerms: [{ alias: al2023@latest }]
-                    role: ${NODE_ROLE}
-                    subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: ${CLUSTER_NAME} } }]
-                    securityGroupSelectorTerms: [{ id: ${CLUSTER_SECURITY_GROUP} }]
-                    metadataOptions: { httpEndpoint: enabled, httpTokens: required, httpPutResponseHopLimit: 1 }
-                    enclaveOptions: { enabled: true }
-                    blockDeviceMappings:
-                      - deviceName: /dev/xvda
-                        ebs: { volumeSize: ${WORKER_DISK_GIB}Gi, volumeType: gp3, encrypted: true }
-                    tags: { aerolvm.io/stack: ${CLUSTER_NAME} }
-                    userData: |
-                      MIME-Version: 1.0
-                      Content-Type: multipart/mixed; boundary="//"
-
-                      --//
-                      Content-Type: text/x-shellscript; charset="us-ascii"
-
-                  ${script}
-
-                      --//--
-                  ---
-                  apiVersion: karpenter.sh/v1
-                  kind: NodePool
-                  metadata:
-                    name: aerolvm-firecracker-nitro
-                  spec:
-                    template:
-                      metadata:
-                        labels: { aerolvm.io/pool: firecracker-nitro }
-                      spec:
-                        nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: aerolvm-nitro-workers }
-                        taints: [{ key: aerolvm.io/pool, value: firecracker-nitro, effect: NoSchedule }]
-                        expireAfter: Never
-                        requirements:
-                          - { key: node.kubernetes.io/instance-type, operator: In, values: [${WORKER_INSTANCE_TYPE}] }
-                          - { key: karpenter.sh/capacity-type, operator: In, values: [on-demand] }
-                    disruption:
-                      consolidationPolicy: WhenEmpty
-                      consolidateAfter: 5m
-                  EOF
-                  }
-
-                  install_aerolvm() {
-                    STEP="downloading helm, kubectl and the aerolvm CLI"
-                    k8s_tools
-                    aerolvm_cli
-
-                    STEP="connecting to the EKS cluster"
-                    connect
-                    kubectl wait --for=condition=Ready nodes --all --timeout=10m
-
-                    STEP="adding the gp3 disk class for the servers"
-                    kubectl apply -f - <<'EOF'
-                  apiVersion: storage.k8s.io/v1
-                  kind: StorageClass
-                  metadata:
-                    name: aerolvm-gp3
-                  provisioner: ebs.csi.aws.com
-                  volumeBindingMode: WaitForFirstConsumer
-                  allowVolumeExpansion: true
-                  reclaimPolicy: Delete
-                  parameters:
-                    type: gp3
-                    encrypted: "true"
-                  EOF
-
-                    STEP="installing cert-manager ${CERT_MANAGER_VERSION}"
-                    fetch /tmp/cert-manager.yaml "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
-                    checksum "$CERT_MANAGER_SHA256" /tmp/cert-manager.yaml
-                    kubectl apply --server-side --force-conflicts -f /tmp/cert-manager.yaml >/dev/null
-                    kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
-
-                    # vmMemoryOverheadPercent: the worker pod asks for nearly the whole
-                    # machine (allocatableMemoryMiB, the map's AllocMiB, less 1 GiB), and
-                    # Karpenter buys a machine only if its own guess of the machine's
-                    # room fits the pod. Its default guess, 7.5% of memory lost to the
-                    # VM, is below AllocMiB on every type ("no instance type has enough
-                    # resources", live run aerolvm-lt1, when the pod was 92% of the
-                    # machine). Measured on that run: an m7i.xlarge loses 4.1% and an
-                    # m7i.4xlarge 3.5%. AllocMiB is worked out with this 4%.
-                    STEP="installing Karpenter ${KARPENTER_VERSION}"
-                    helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter \
-                      --version "$KARPENTER_VERSION" --namespace kube-system \
-                      --set settings.clusterName="$CLUSTER_NAME" \
-                      --set settings.vmMemoryOverheadPercent=0.04 --wait --timeout 10m
-
-                    # The worker machines (docs: kubernetes/production, step 1).
-                    # expireAfter Never and no terminationGracePeriod: the operator
-                    # replaces machines itself (maxMachineAge), moving sandboxes first.
-                    # The user data loads br_netfilter, which AL2023 does not load and
-                    # without which the worker refuses to start.
-                    # NitroSandboxes and NestedVirtSandboxes each make the one worker pool run
-                    # Firecracker on a different backend; a stack takes one or neither. The
-                    # template's Rules refuse it first; this covers an update that skips them.
-                    if [ "$NITRO_SANDBOXES" = Enabled ] && [ "${NESTED_VIRT_SANDBOXES:-Disabled}" = Enabled ]; then
-                      STEP="checking the options (NitroSandboxes and NestedVirtSandboxes cannot both be Enabled; turn one off)"
-                      exit 1
-                    fi
-                    # The worker pod's size (WorkerMachine AllocMiB) goes to the chart as
-                    # allocatableMemoryMiB only if the release's CRD has the field (from
-                    # 0.7.8). Helm 3 lets the API server drop a field it does not know, but a
-                    # server-side apply (Helm 4, kubectl apply --server-side) refuses it.
-                    STEP="reading the CRDs of AerolVM ${AEROLVM_VERSION}"
-                    helm show crds oci://ghcr.io/aerol-ai/charts/aerolvm --version "$AEROLVM_VERSION" >/tmp/chart-crds.yaml
-                    gv_alloc=""
-                    if grep -q 'allocatableMemoryMiB:' /tmp/chart-crds.yaml; then
-                      gv_alloc=", allocatableMemoryMiB: ${WORKER_ALLOC_MIB}"
-                    fi
-                    # The servers' Raft log on a disk of its own (RaftLogDisk), through
-                    # the chart's cluster.servers.logStorage (from 0.7.8). An older
-                    # release's CRD has no such field: its servers keep the log on their
-                    # data disk, and InstallCheck says so. The operator lays out a
-                    # server's disks once, when it makes the server. So on a stack
-                    # update the running servers keep theirs: no new disk, no restart,
-                    # and the log stays where it is. Only servers made later get this
-                    # disk. Unset is Disabled: an Install whose properties predate the
-                    # option had no log disk, and set -u would stop the script there.
-                    local raft_log_class="" raft_log_note=""
-                    case "${RAFT_LOG_DISK:-Disabled}" in
-                      io2) raft_log_class=aerolvm-io2 ;;
-                      gp3) raft_log_class=aerolvm-gp3 ;;
-                      Disabled) ;;
-                      *) STEP="reading RAFT_LOG_DISK ($RAFT_LOG_DISK)" && exit 1 ;;
-                    esac
-                    if [ -n "$raft_log_class" ] && ! grep -q 'logStorage:' /tmp/chart-crds.yaml; then
-                      raft_log_class=""
-                      raft_log_note="; the Raft log is on each server's data disk: AerolVM ${AEROLVM_VERSION} has no Raft log disk"
-                    fi
-                    if [ "$raft_log_class" = aerolvm-io2 ]; then
-                      # Like aerolvm-gp3: encrypted, bound in the server's zone, and
-                      # deleted with its claim.
-                      STEP="adding the io2 disk class for the servers' Raft logs"
-                      kubectl apply -f - <<EOF
-                  apiVersion: storage.k8s.io/v1
-                  kind: StorageClass
-                  metadata:
-                    name: aerolvm-io2
-                  provisioner: ebs.csi.aws.com
-                  volumeBindingMode: WaitForFirstConsumer
-                  allowVolumeExpansion: true
-                  reclaimPolicy: Delete
-                  parameters:
-                    type: io2
-                    iops: "${RAFT_LOG_IO2_IOPS}"
-                    encrypted: "true"
-                  EOF
-                    fi
-                    if [ "$NITRO_SANDBOXES" = Enabled ]; then
-                      # Before any Nitro machine is bought: a release whose chart has no
-                      # Nitro worker pools would start KVM workers there, and each would
-                      # stop at its preflight (no /dev/kvm).
-                      STEP="checking that AerolVM ${AEROLVM_VERSION} has Nitro worker pools (NitroSandboxes needs a newer release)"
-                      [[ "$NITRO_MEMPOOL" =~ ^[0-9]+G@0$ ]]
-                      helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version "$AEROLVM_VERSION" >/tmp/chart-values.yaml
-                      grep -Eq '^ +nitroMode:' /tmp/chart-values.yaml
-                      [ -n "${gv_alloc:-}" ]
-                      # The kernel still counts the pool (spike SP-B: with a 6 GiB pool an
-                      # m7i.xlarge still counted 15705 MiB). Unless the pool is hugepages,
-                      # the kubelet offers it to pods too; if it is, the kubelet leaves it
-                      # out. Either way the pods can have the machine's memory less the
-                      # kubelet's reserve and the pool (8568 MiB on an m7i.xlarge, 23 MiB
-                      # under this figure, which the 1 GiB for DaemonSets covers), so the
-                      # pool comes off here.
-                      nitro_alloc=$(( WORKER_ALLOC_MIB - ${NITRO_MEMPOOL%%G@*} * 1024 ))
-                      STEP="adding the Nitro worker NodePool"
-                      nitro_workers | kubectl apply -f -
-                    else
-                    STEP="adding the worker NodePool"
-                    kubectl apply -f - <<EOF
-                  apiVersion: karpenter.k8s.aws/v1
-                  kind: EC2NodeClass
-                  metadata:
-                    name: aerolvm-workers
-                  spec:
-                    amiSelectorTerms: [{ alias: al2023@latest }]
-                    role: ${NODE_ROLE}
-                    subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: ${CLUSTER_NAME} } }]
-                    securityGroupSelectorTerms: [{ id: ${CLUSTER_SECURITY_GROUP} }]
-                    metadataOptions: { httpEndpoint: enabled, httpTokens: required, httpPutResponseHopLimit: 1 }
-                    blockDeviceMappings:
-                      - deviceName: /dev/xvda
-                        ebs: { volumeSize: ${WORKER_DISK_GIB}Gi, volumeType: gp3, encrypted: true }
-                    tags: { aerolvm.io/stack: ${CLUSTER_NAME} }
-                    userData: |
-                      MIME-Version: 1.0
-                      Content-Type: multipart/mixed; boundary="//"
-
-                      --//
-                      Content-Type: text/x-shellscript; charset="us-ascii"
-
-                      #!/bin/bash
-                      echo br_netfilter > /etc/modules-load.d/br_netfilter.conf
-                      modprobe br_netfilter
-
-                      --//--
-                  ---
-                  apiVersion: karpenter.sh/v1
-                  kind: NodePool
-                  metadata:
-                    name: aerolvm-gvisor-general
-                  spec:
-                    template:
-                      metadata:
-                        labels: { aerolvm.io/pool: gvisor-general }
-                      spec:
-                        nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: aerolvm-workers }
-                        taints: [{ key: aerolvm.io/pool, value: gvisor-general, effect: NoSchedule }]
-                        expireAfter: Never
-                        requirements:
-                          - { key: node.kubernetes.io/instance-type, operator: In, values: [${WORKER_INSTANCE_TYPE}] }
-                          - { key: karpenter.sh/capacity-type, operator: In, values: [on-demand] }
-                    disruption:
-                      consolidationPolicy: WhenEmpty
-                      consolidateAfter: 5m
-                  EOF
-                    fi
-
-                    STEP="installing AerolVM ${AEROLVM_VERSION}"
-                    kubectl create namespace aerolvm-system --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-                    kubectl label namespace aerolvm-system pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null
-                    local z1 z2 z3
-                    IFS=, read -r z1 z2 z3 <<<"$ZONES"
-                    cat > /tmp/values.yaml <<EOF
-                  mode: cluster
-                  worker:
-                    defaultRuntime: gvisor
-                  cluster:
-                    zones: [${z1}, ${z2}, ${z3}]
-                    servers:
-                      count: 3
-                      storage: { storageClassName: aerolvm-gp3 }
-                    gateways:
-                      minReplicas: 3
-                      # Private: reach the API with kubectl port-forward, or from inside
-                      # the cluster, until you turn on HTTPS (docs: kubernetes/networking).
-                      service: { type: ClusterIP }
-                    workerPools:
-                      - name: gvisor-general
-                        runtimes: [gvisor]
-                        nodeSelector: { aerolvm.io/pool: gvisor-general }
-                        tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
-                        machine: { cpu: ${WORKER_CPU}, memoryGiB: ${WORKER_MEMORY_GIB}${gv_alloc} }
-                        minWorkers: 3
-                        maxWorkers: ${MAX_WORKERS}
-                        headroomPercent: 15
-                        provisioner: karpenter
-                        maxMachineAge: 720h
-                  EOF
-                    # RaftLogDisk: a values file of its own, so a stack with it Disabled
-                    # gives helm what it gave before the option. Helm merges it into
-                    # cluster.servers; it holds no list, so its place among the files
-                    # does not matter.
-                    local raft_log_values=()
-                    if [ -n "$raft_log_class" ]; then
-                      cat > /tmp/values-raft-log.yaml <<EOF
-                  cluster:
-                    servers:
-                      logStorage: { size: ${RAFT_LOG_GIB}Gi, storageClassName: ${raft_log_class} }
-                  EOF
-                      raft_log_values=(-f /tmp/values-raft-log.yaml)
-                    fi
-                    # The stack's values, then the Nitro pool's, then the nested pool's:
-                    # each later file's workerPools list replaces the one before. At most one
-                    # of the two options is on (checked before any worker NodePool).
-                    # NitroSandboxes: every worker runs Firecracker on Nitro too, in one
-                    # pool on the Nitro machines. A second values file: helm takes its
-                    # workerPools list in place of the first's. privilegeMode single, as in
-                    # nested_values: a stack made with the option off is split, which runs
-                    # no Firecracker in a worker pod.
-                    local nitro_values=()
-                    if [ "$NITRO_SANDBOXES" = Enabled ]; then
-                      cat > /tmp/values-nitro.yaml <<EOF
-                  privilegeMode: single
-                  worker:
-                    firecracker:
-                      enabled: true
-                      backend: nitro
-                  cluster:
-                    workerPools:
-                      - name: firecracker-nitro
-                        runtimes: [gvisor, firecracker-nitro]
-                        nodeSelector: { aerolvm.io/pool: firecracker-nitro }
-                        tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
-                        machine: { cpu: ${WORKER_CPU}, memoryGiB: ${WORKER_MEMORY_GIB}, allocatableMemoryMiB: ${nitro_alloc} }
-                        minWorkers: 3
-                        maxWorkers: ${MAX_WORKERS}
-                        headroomPercent: 15
-                        provisioner: karpenter
-                        maxMachineAge: 720h
-                  EOF
-                      nitro_values=(-f /tmp/values-nitro.yaml)
-                    fi
-                    # NestedVirtSandboxes: every worker runs Firecracker too, in one pool on
-                    # the nested-virtualization machines. The gVisor NodePool above stays and
-                    # buys nothing: no worker pool asks for its machines.
-                    local nested_args=() probe_runtimes=gvisor
-                    if [ "${NESTED_VIRT_SANDBOXES:-Disabled}" = Enabled ]; then
-                      # Before any such machine is bought. A release whose chart has no
-                      # worker.firecracker.warmPool is older than the fixes that keep paused
-                      # VMs whole on these machines (vsock redial, toolboxd logging).
-                      STEP="checking that AerolVM ${AEROLVM_VERSION} has Firecracker with nested virtualization (NestedVirtSandboxes needs a newer release)"
-                      helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version "$AEROLVM_VERSION" >/tmp/chart-values-nested.yaml
-                      grep -Eq '^    warmPool:' /tmp/chart-values-nested.yaml
-                      [ -n "${gv_alloc:-}" ]
-                      STEP="adding the nested-virtualization worker NodePool"
-                      nested_workers | kubectl apply -f -
-                      nested_values >/tmp/values-nested.yaml
-                      nested_args=(-f /tmp/values-nested.yaml)
-                      # aerolvm k8s verify then also probes the walls from a Firecracker VM.
-                      probe_runtimes=gvisor,firecracker
-                    fi
-                    helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm \
-                      --version "$AEROLVM_VERSION" --namespace aerolvm-system -f /tmp/values.yaml ${raft_log_values[@]+"${raft_log_values[@]}"} ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} --wait --timeout 10m
-
-                    STEP="waiting for the AerolVM cluster to be Ready"
-                    kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=jsonpath='{.status.phase}'=Ready --timeout=25m
-
-                    # A stack update keeps each running server's disks (the operator
-                    # lays them out once, when it makes the server). So a stack made
-                    # before RaftLogDisk keeps the log on its servers' data disks: say
-                    # so in InstallCheck, from the data claims that name no log claim.
-                    # Best effort: a failed read adds nothing.
-                    if [ "$ACTION" = Update ] && [ -n "$raft_log_class" ]; then
-                      STEP="reading the servers' disk claims"
-                      local claims pvc log_claim servers=0 without=0
-                      if claims="$(kubectl -n aerolvm-system get pvc -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.annotations.aerolvm\.io/raft-log-claim}{"\n"}{end}')"; then
-                        while read -r pvc log_claim; do
-                          case "$pvc" in data-aerolvm-server-*) ;; *) continue ;; esac
-                          servers=$((servers + 1))
-                          [ -n "$log_claim" ] || without=$((without + 1))
-                        done <<<"$claims"
-                      fi
-                      if [ "$without" -gt 0 ]; then
-                        raft_log_note="${raft_log_note}; ${without} of ${servers} servers keep the Raft log on their data disk: they were made before the Raft log disk, and only servers made later get one"
-                      fi
-                    fi
-
-                    STEP="creating a first sandbox"
-                    SB_PAT_TOKEN="$(kubectl -n aerolvm-system get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)"
-                    export SB_PAT_TOKEN SB_API_URL=http://127.0.0.1:21212
-                    kubectl -n aerolvm-system port-forward svc/aerolvm-gateway 21212:21212 >/tmp/port-forward.log 2>&1 &
-                    PF=$!
-                    local name out i
-                    name="launch-check-$(date +%s)"
-                    # Workers may still be joining when the cluster turns Ready.
-                    for i in $(seq 1 40); do
-                      aerolvm create --name "$name" --image "$PROBE_IMAGE" --runtime gvisor >/dev/null && break
-                      [ "$i" -eq 40 ] && return 1
-                      sleep 15
-                    done
-                    out="$(aerolvm exec "$name" -- echo hello-from-aerolvm)"
-                    aerolvm destroy "$name" >/dev/null
-                    [ "$out" = hello-from-aerolvm ]
-                    echo "A gVisor sandbox ran and was destroyed."
-
-                    # A Firecracker VM on Nitro, when they are on. Its result joins the
-                    # InstallCheck output and does not stop the stack, as verify's does.
-                    local nitro_check=""
-                    if [ "$NITRO_SANDBOXES" = Enabled ]; then
-                      STEP="creating a first Firecracker VM on Nitro"
-                      nitro_check="; a firecracker-nitro sandbox failed: read the installer log (log group ${LOG_GROUP})"
-                      name="launch-check-nitro-$(date +%s)"
-                      for i in 1 2 3; do
-                        if aerolvm create --name "$name" --image "$PROBE_IMAGE" --runtime firecracker-nitro >/dev/null &&
-                          out="$(aerolvm exec "$name" -- echo hello-from-nitro)" && [ "$out" = hello-from-nitro ]; then
-                          nitro_check="; a firecracker-nitro sandbox ran"
-                          echo "A Firecracker VM on Nitro ran and was destroyed."
-                          break
-                        fi
-                        [ "$i" -eq 3 ] || sleep 15
-                      done
-                      aerolvm destroy "$name" >/dev/null 2>&1 || warn "the Nitro check sandbox $name was not destroyed"
-                    fi
-
-                    # The security checks of docs/kubernetes/security. They do not stop
-                    # the stack: their result is the stack's InstallCheck output.
-                    # Image signatures are skipped (no cosign here).
-                    STEP="checking the install with aerolvm k8s verify"
-                    local verify="passed"
-                    if ! aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers \
-                      --skip-signatures --probe-runtimes "$probe_runtimes" --probe-image "$PROBE_IMAGE"; then
-                      verify="failed: read the installer log (log group ${LOG_GROUP})"
-                    fi
-
-                    trap - EXIT
-                    kill "$PF" 2>/dev/null || true
-                    respond SUCCESS "AerolVM ${AEROLVM_VERSION} is running." "${verify}${nitro_check}${raft_log_note}"
-                  }
-
-                  # Delete: AerolVM first (its operator would otherwise ask for new
-                  # machines), then Karpenter's machines. What Karpenter made is not
-                  # CloudFormation's: a machine holds its subnet and an instance
-                  # profile holds the node role, and either stops the stack delete.
-                  # Steps inside the cluster are best effort; the AWS ones must work.
-                  remove_aerolvm() {
-                    STEP="removing AerolVM and Karpenter from the cluster"
-                    if aws eks describe-cluster --name "$CLUSTER_NAME" --region "$AWS_REGION" >/dev/null 2>&1 && k8s_tools && connect; then
-                      if helm status aerolvm --namespace aerolvm-system >/dev/null 2>&1; then
-                        helm uninstall aerolvm --namespace aerolvm-system --wait --timeout 10m || warn "helm uninstall aerolvm failed"
-                      fi
-                      # Helm keeps these on purpose (docs: kubernetes/production, Uninstall).
-                      kubectl delete namespace aerolvm-workers aerolvm-system --ignore-not-found --timeout=10m ||
-                        warn "the AerolVM namespaces were not deleted in time"
-                      kubectl delete crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io --ignore-not-found --timeout=2m ||
-                        warn "the AerolVM CRDs were not deleted"
-                      local i pvs gone=false
-                      for i in $(seq 1 60); do
-                        # The servers' disks: data and a gp3 Raft log (aerolvm-gp3), and an
-                        # io2 Raft log (aerolvm-io2). Only the cluster's EBS CSI driver
-                        # deletes their EBS volumes, so wait for them here.
-                        # A failed get is not "no disks left" (set -e is off in here).
-                        if pvs="$(kubectl get pv -o jsonpath='{range .items[*]}{.spec.storageClassName}{" "}{.metadata.name}{"\n"}{end}')" &&
-                          ! grep -Eq '^aerolvm-(gp3|io2) ' <<<"$pvs"; then
-                          gone=true
-                          break
-                        fi
-                        sleep 10
-                      done
-                      [ "$gone" = true ] || warn "some server disks may remain: EBS volumes tagged kubernetes.io/created-for/pvc/namespace=aerolvm-system"
-                      kubectl delete nodepools.karpenter.sh --all --timeout=10m || warn "the Karpenter NodePools were not deleted in time"
-                      kubectl delete ec2nodeclasses.karpenter.k8s.aws --all --timeout=5m || warn "the EC2NodeClasses were not deleted in time"
-                      helm uninstall karpenter --namespace kube-system --wait --timeout 5m || warn "helm uninstall karpenter failed"
-                    else
-                      warn "the cluster could not be reached, so only the AWS clean-up ran"
-                    fi
-
-                    STEP="removing machines Karpenter left behind"
-                    # Each list is assigned before its loop, so a failed AWS call stops
-                    # the script (set -e) and answers FAILED instead of skipping it.
-                    local ids lts lt profiles profile
-                    ids="$(aws ec2 describe-instances --region "$AWS_REGION" \
-                      --filters "Name=tag:kubernetes.io/cluster/${CLUSTER_NAME},Values=owned" "Name=tag-key,Values=karpenter.sh/nodepool" \
-                        "Name=instance-state-name,Values=pending,running,stopping,stopped" \
-                      --query 'Reservations[].Instances[].InstanceId' --output text)"
-                    if [ -n "$ids" ]; then
-                      # shellcheck disable=SC2086 # a list of instance ids
-                      aws ec2 terminate-instances --region "$AWS_REGION" --instance-ids $ids >/dev/null
-                      # shellcheck disable=SC2086
-                      aws ec2 wait instance-terminated --region "$AWS_REGION" --instance-ids $ids
-                    fi
-
-                    STEP="removing launch templates and instance profiles Karpenter left behind"
-                    lts="$(aws ec2 describe-launch-templates --region "$AWS_REGION" \
-                      --filters "Name=tag:karpenter.k8s.aws/cluster,Values=${CLUSTER_NAME}" \
-                      --query 'LaunchTemplates[].LaunchTemplateId' --output text)"
-                    for lt in $lts; do
-                      aws ec2 delete-launch-template --region "$AWS_REGION" --launch-template-id "$lt" >/dev/null
-                    done
-                    profiles="$(aws iam list-instance-profiles-for-role --role-name "$NODE_ROLE" \
-                      --query 'InstanceProfiles[].InstanceProfileName' --output text)"
-                    for profile in $profiles; do
-                      case "$profile" in
-                        "${CLUSTER_NAME}_"*)
-                          aws iam remove-role-from-instance-profile --instance-profile-name "$profile" --role-name "$NODE_ROLE"
-                          aws iam delete-instance-profile --instance-profile-name "$profile"
-                          ;;
-                      esac
-                    done
-
-                    trap - EXIT
-                    respond SUCCESS "AerolVM is removed.${WARNINGS:+ Warnings: $WARNINGS}"
-                  }
-
-                  case "$ACTION" in
-                    Create | Update) install_aerolvm ;;
-                    Delete) remove_aerolvm ;;
-                    *) STEP="reading ACTION ($ACTION)" && exit 1 ;;
-                  esac
+                - printf '%s' "$INSTALLER_SCRIPT" >/tmp/aerolvm-installer.sh
+                - env -u INSTALLER_SCRIPT bash /tmp/aerolvm-installer.sh
 
   # ----------------------------------------------------------------- Helper
   Helper:
@@ -1920,14 +1935,578 @@ Resources:
               print(json.dumps({k: event.get(k) for k in ("RequestType", "LogicalResourceId")}))
               try:
                   props = event["ResourceProperties"]
-                  if props.get("Kind") == "network-cleanup":
+                  kind = props.get("Kind")
+                  if kind == "network-cleanup":
                       if event["RequestType"] == "Delete":
                           clean_network(props, context)
                       respond(event, "SUCCESS")
-                  else:
+                  elif kind is None and event["LogicalResourceId"] == "Install":
                       start_installer(event, context)
+                  elif event["RequestType"] == "Delete":
+                      # A resource that a newer template made, deleted while a
+                      # failed update rolls this code back: there is nothing to
+                      # undo. Starting the installer for it would run its delete
+                      # path and remove AerolVM from a running cluster.
+                      respond(event, "SUCCESS")
+                  else:
+                      respond(event, "FAILED", "The helper does not handle %s (Kind %s)" % (
+                          event["LogicalResourceId"], kind))
               except Exception as err:
                   respond(event, "FAILED", "%s: %s" % (type(err).__name__, err))
+
+  # The input check has a Lambda and a role of its own, not the Helper's.
+  # When an update from an older template fails, CloudFormation rolls the
+  # Helper back to its older code, then deletes InputCheck; that older code
+  # does not know InputCheck and would start the installer's delete path,
+  # removing AerolVM from a running cluster. A function of its own is
+  # deleted after InputCheck, so this code always answers that delete.
+  InputCheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: aerolvm-input-check
+          PolicyDocument: !Sub |
+            {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "CheckTheInputs",
+                  "Effect": "Allow",
+                  "Action": ["ec2:DescribeAvailabilityZones", "ec2:DescribeInstanceTypeOfferings", "ec2:DescribeSubnets",
+                             "ec2:DescribeVpcBlockPublicAccessOptions", "servicequotas:GetServiceQuota"],
+                  "Resource": "*"
+                },
+                {
+                  "Sid": "CheckTheInputsOfThisStack",
+                  "Effect": "Allow",
+                  "Action": ["cloudformation:DescribeStackResource", "cloudformation:DescribeStacks"],
+                  "Resource": "${AWS::StackId}"
+                },
+                {
+                  "Sid": "CheckTheClusterName",
+                  "Effect": "Allow",
+                  "Action": ["eks:DescribeCluster"],
+                  "Resource": "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:cluster/${AWS::StackName}"
+                },
+                {
+                  "Sid": "CheckTheAdminPrincipal",
+                  "Effect": "Allow",
+                  "Action": ["iam:GetRole", "iam:GetUser"],
+                  "Resource": ["arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*", "arn:${AWS::Partition}:iam::${AWS::AccountId}:user/*"]
+                }
+              ]
+            }
+
+  InputCheckFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Checks the stack's inputs before anything slow or paid is made.
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 120
+      Role: !GetAtt InputCheckRole.Arn
+      LoggingConfig: { LogGroup: !Ref InstallerLogs, LogFormat: Text }
+      Code:
+        ZipFile: |
+          import io
+          import ipaddress
+          import json
+          import re
+          import tarfile
+          import time
+          import urllib.error
+          import urllib.request
+
+          import boto3
+          from botocore.exceptions import ClientError
+
+
+          def physical_id(event):
+              return event.get("PhysicalResourceId") or "%s-%s" % (
+                  event["LogicalResourceId"], event["StackId"].rsplit("/", 1)[-1])
+
+
+          def respond(event, status, reason=""):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": (reason or status)[:3500],
+                  "PhysicalResourceId": physical_id(event),
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": {},
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": ""})
+              urllib.request.urlopen(req, timeout=30)
+
+
+          # Runs before anything slow or paid: the subnets wait for it, and the
+          # NAT gateway, the cluster, its machines and the installer wait for
+          # them. CloudFormation checks little at submit: its Rules cannot
+          # count a list or look anything up, and it checks a zone's name only
+          # once the stack has started (live probes, 2026-12-16). So a wrong
+          # input failed 10 to 20 minutes in, or as a template error naming
+          # Fn::Select. This finds those in about a minute and says what to
+          # change. It refuses only what is certainly wrong: when a lookup
+          # fails, it lets the stack go on, and the step that needs the value
+          # decides, as before.
+
+          CHART = "aerol-ai/charts/aerolvm"
+          # vCPUs by size: the first workers and the system machines must fit
+          # the account's On-Demand quota.
+          SIZE_CPUS = {"xlarge": 4, "2xlarge": 8, "4xlarge": 16, "8xlarge": 32}
+          # Beside a Nitro pool and the 1 GiB the operator leaves for DaemonSets,
+          # a worker pod needs its agent's 1 GiB, the egress container's 128 MiB
+          # and at least 1 GiB for the runtime container that holds the
+          # sandboxes (operator/internal/controller/podspec.go, sizeWorker;
+          # the chart's worker limits).
+          NITRO_POD_FLOOR_MIB = 1024 + 128 + 1024
+          # Zones EKS refuses a cluster subnet in, by zone ID: a zone's name
+          # maps to a different ID in each account, so the name alone does not
+          # tell (https://docs.aws.amazon.com/eks/latest/userguide/network-reqs.html).
+          EKS_NO_ZONES = {"use1-az3", "usw1-az2", "cac1-az3"}
+          # Errors a new role can get for a few seconds, until IAM has its
+          # policy everywhere: try again rather than skip the check.
+          NOT_YET_ALLOWED = {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation"}
+
+
+          def fetch(url, headers=None, timeout=10):
+              req = urllib.request.Request(url, headers=headers or {})
+              with urllib.request.urlopen(req, timeout=timeout) as r:
+                  return r.read()
+
+
+          def chart_files(version):
+              # The release's chart, as the installer reads it (helm show values,
+              # helm show crds): (values.yaml, the CRDs), or None if GHCR has no
+              # such version. Raises when GHCR cannot be asked.
+              tok = json.loads(fetch("https://ghcr.io/token?scope=repository:%s:pull" % CHART))["token"]
+              auth = {"Authorization": "Bearer " + tok}
+              try:
+                  man = json.loads(fetch("https://ghcr.io/v2/%s/manifests/%s" % (CHART, version),
+                                         dict(auth, Accept="application/vnd.oci.image.manifest.v1+json")))
+              except urllib.error.HTTPError as err:
+                  if err.code == 404:
+                      return None
+                  raise
+              layer = [l for l in man["layers"] if l["mediaType"].endswith(".tar+gzip")][0]
+              blob = fetch("https://ghcr.io/v2/%s/blobs/%s" % (CHART, layer["digest"]), auth, 30)
+              values, crds = "", ""
+              with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
+                  for m in tar.getmembers():
+                      if m.isfile() and m.name.endswith("/values.yaml") and m.name.count("/") == 1:
+                          values = tar.extractfile(m).read().decode()
+                      elif m.isfile() and "/crds/" in m.name:
+                          crds += tar.extractfile(m).read().decode()
+              return values, crds
+
+
+          def code_of(err):
+              return getattr(err, "response", {}).get("Error", {}).get("Code", "")
+
+
+          def running_zones(stack_id):
+              # The zones of a stack that already has its subnets (an update,
+              # even one from a template made before this check), else None.
+              cfn, ec2 = boto3.client("cloudformation"), boto3.client("ec2")
+              ids = []
+              for i in (1, 2, 3):
+                  try:
+                      r = cfn.describe_stack_resource(StackName=stack_id, LogicalResourceId="PrivateSubnet%d" % i)
+                  except ClientError as err:
+                      if "does not exist" in str(err):
+                          return None
+                      raise
+                  pid = r["StackResourceDetail"].get("PhysicalResourceId")
+                  if not pid or not pid.startswith("subnet-"):
+                      return None
+                  ids.append(pid)
+              by_id = {s["SubnetId"]: s["AvailabilityZone"] for s in ec2.describe_subnets(SubnetIds=ids)["Subnets"]}
+              return [by_id[i] for i in ids]
+
+
+          def unchanged(p, old, ctx, *keys):
+              # On a running stack, a value that has not changed was taken before:
+              # refusing it now would block every update, even one that does not
+              # touch it. The first update from a template made before this check
+              # has no old values, so its inputs count as unchanged there.
+              if ctx["running"] is None:
+                  return False
+              return all(p.get(k) == old.get(k) for k in keys) if old else True
+
+
+          def zone_list(p):
+              return [z for z in p["Zones"].split(",") if z]
+
+
+          def whole(p, name, bad):
+              # No leading zero either: the installer writes the value into YAML,
+              # which reads 010 as the octal number 8.
+              if not re.fullmatch(r"0|[1-9][0-9]*", p[name]):
+                  bad("%s must be a whole number with no decimal point or leading zero, like 6, not %s." % (
+                      name, p[name]))
+                  return False
+              return True
+
+
+          def check_zones(p, old, ctx, bad):
+              zones = zone_list(p)
+              if ctx["running"] is not None:
+                  # A stack made before this check may list more than three zones:
+                  # it used the first three, and still does.
+                  if zones[:3] != ctx["running"]:
+                      bad("Zones cannot change once the stack is made: its subnets and cluster are in %s. "
+                          "Set Zones back to %s." % (", ".join(ctx["running"]), ",".join(ctx["running"])))
+                  return
+              if len(zones) != 3:
+                  bad("Pick exactly three zones in Three Availability Zones (Zones); %d picked%s." % (
+                      len(zones), (": " + ", ".join(zones)) if zones else ""))
+                  return
+              if len(set(zones)) != 3:
+                  bad("Pick three different zones in Three Availability Zones (Zones), not %s." % ", ".join(zones))
+                  return
+              for z in boto3.client("ec2").describe_availability_zones(ZoneNames=zones)["AvailabilityZones"]:
+                  if z.get("ZoneType", "availability-zone") != "availability-zone":
+                      bad("%s is a %s, not an Availability Zone; EKS needs three Availability Zones." % (
+                          z["ZoneName"], z["ZoneType"]))
+                  elif z.get("State") != "available":
+                      bad("Zone %s is %s; pick another." % (z["ZoneName"], z.get("State")))
+                  elif z.get("ZoneId") in EKS_NO_ZONES:
+                      bad("EKS does not run in %s (zone ID %s in this account); pick another zone." % (
+                          z["ZoneName"], z["ZoneId"]))
+
+
+          def machine_types(p):
+              worker = p["WorkerInstanceType"]
+              if p["NestedVirtSandboxes"] == "Enabled":
+                  worker = "m8i." + worker.split(".", 1)[1]
+              return p["SystemInstanceType"], worker
+
+
+          def check_machine_types(p, old, ctx, bad):
+              zones = zone_list(p)
+              if len(zones) != 3 or len(set(zones)) != 3:
+                  return
+              if unchanged(p, old, ctx, "WorkerInstanceType", "SystemInstanceType", "NestedVirtSandboxes"):
+                  return
+              want = set(machine_types(p))
+              got = boto3.client("ec2").describe_instance_type_offerings(
+                  LocationType="availability-zone",
+                  Filters=[{"Name": "instance-type", "Values": sorted(want)},
+                           {"Name": "location", "Values": zones}])["InstanceTypeOfferings"]
+              sold = {(o["InstanceType"], o["Location"]) for o in got}
+              for t in sorted(want):
+                  missing = [z for z in zones if (t, z) not in sold]
+                  if missing:
+                      bad("AWS does not sell %s in %s; pick other zones or another machine type." % (
+                          t, ", ".join(missing)))
+
+
+          def check_release(p, old, ctx, bad):
+              version = p["AerolvmVersion"]
+              # Checked on the first update from an older template too (no old
+              # values): that update is most often an upgrade, a typo there is
+              # likely, and a release does not leave GHCR.
+              keys = ("AerolvmVersion", "NitroSandboxes", "NestedVirtSandboxes")
+              if old and unchanged(p, old, ctx, *keys):
+                  return
+              try:
+                  chart = chart_files(version)
+              except Exception as err:
+                  print("could not read the chart of", version, err)
+                  return
+              if chart is None:
+                  bad("AerolVM %s does not exist: its chart is not on ghcr.io/%s. Use a release from "
+                      "https://github.com/aerol-ai/microvm/releases, without the v." % (version, CHART))
+                  return
+              values, crds = chart
+              sized = "allocatableMemoryMiB:" in crds
+              if p["NitroSandboxes"] == "Enabled" and not (re.search(r"(?m)^ +nitroMode:", values) and sized):
+                  bad("AerolVM %s has no Nitro worker pools; NitroSandboxes needs a newer release." % version)
+              if p["NestedVirtSandboxes"] == "Enabled" and not (re.search(r"(?m)^    warmPool:", values) and sized):
+                  bad("AerolVM %s has no Firecracker with nested virtualization; NestedVirtSandboxes needs "
+                      "a newer release." % version)
+
+
+          def check_kubernetes(p, old, ctx, bad):
+              if ctx["running"] is None:
+                  return
+              before = old.get("KubernetesVersion")
+              if not before:
+                  try:
+                      before = boto3.client("eks").describe_cluster(name=ctx["stack"])["cluster"]["version"]
+                  except ClientError as err:
+                      if code_of(err) in NOT_YET_ALLOWED:
+                          raise
+                      print("could not read the cluster's version", err)
+                      return
+              num = lambda v: tuple(int(x) for x in v.split("."))
+              if num(p["KubernetesVersion"]) < num(before):
+                  bad("The cluster runs Kubernetes %s, and EKS cannot go back to %s; set KubernetesVersion to "
+                      "%s or later." % (before, p["KubernetesVersion"], before))
+
+
+          def check_counts(p, old, ctx, bad):
+              for name in ("MaxWorkers", "WorkerDiskGiB"):
+                  if not unchanged(p, old, ctx, name):
+                      whole(p, name, bad)
+
+
+          def check_nitro_pool(p, old, ctx, bad):
+              if p["NitroSandboxes"] != "Enabled" or unchanged(
+                      p, old, ctx, "NitroSandboxes", "NitroMemoryPoolGiB", "WorkerInstanceType"):
+                  return
+              if not whole(p, "NitroMemoryPoolGiB", bad) or p["NitroMemoryPoolGiB"] == "0":
+                  return
+              gib, machine = int(p["NitroMemoryPoolGiB"]), p["WorkerInstanceType"]
+              # The worker pod gets the machine's pod memory less the pool and the
+              # DaemonSets' 1 GiB.
+              left = int(p["WorkerAllocMiB"]) - gib * 1024 - 1024
+              by_pod = (int(p["WorkerAllocMiB"]) - 1024 - NITRO_POD_FLOOR_MIB) // 1024
+              # The machine's boot script (nitro-node.sh) sets no pool over three
+              # quarters of the memory the machine reports, always under 98% of its
+              # size.
+              by_boot = int(p["WorkerMemoryGiB"]) * 98 * 3 // 400
+              if gib > by_boot:
+                  bad("A %d GiB Nitro pool is more than three quarters of an %s's memory, so its machines would "
+                      "start with no pool and run no Nitro VMs; set NitroMemoryPoolGiB to %d or less, or 0 to "
+                      "size it for the machine." % (gib, machine, min(by_pod, by_boot)))
+              elif left < NITRO_POD_FLOOR_MIB:
+                  bad("A %d GiB Nitro pool leaves the worker pod %d MiB on an %s, under the %d MiB it needs; set "
+                      "NitroMemoryPoolGiB to %d or less, or 0 to size it for the machine." % (
+                          gib, left, machine, NITRO_POD_FLOOR_MIB, min(by_pod, by_boot)))
+
+
+          def check_api_cidr(p, old, ctx, bad):
+              cidr = p["ApiAccessCidr"]
+              if unchanged(p, old, ctx, "ApiAccessCidr"):
+                  return
+              try:
+                  ipaddress.ip_network(cidr, strict=True)
+              except ValueError:
+                  net = ipaddress.ip_network(cidr, strict=False)
+                  bad("ApiAccessCidr %s has bits set past its /%d; EKS takes only the network address: use %s." % (
+                      cidr, net.prefixlen, net))
+
+
+          def check_admin(p, old, ctx, bad):
+              arn = p["AdminPrincipalArn"]
+              if not arn or unchanged(p, old, ctx, "AdminPrincipalArn"):
+                  return
+              parts = arn.split(":")
+              if parts[1] != ctx["partition"]:
+                  bad("AdminPrincipalArn is in the %s partition, and this stack is in %s." % (
+                      parts[1], ctx["partition"]))
+                  return
+              if parts[4] != ctx["account"]:
+                  return  # another account's principal: this role cannot look it up
+              kind, _, path = parts[5].partition("/")
+              name = path.rsplit("/", 1)[-1]
+              iam = boto3.client("iam")
+              try:
+                  if kind == "role":
+                      iam.get_role(RoleName=name)
+                  else:
+                      iam.get_user(UserName=name)
+              except ClientError as err:
+                  if code_of(err) in NOT_YET_ALLOWED:
+                      raise
+                  if code_of(err) == "NoSuchEntity":
+                      bad("AdminPrincipalArn names %s %s, which does not exist in this account. Leave it empty "
+                          "unless another role or user should also be cluster admin." % (kind, name))
+                  else:
+                      print("could not look up", arn, err)
+
+
+          def check_cluster_name(p, old, ctx, bad):
+              # A new stack only: its EKS cluster takes the stack's name.
+              if ctx["running"] is not None:
+                  return
+              name = ctx["stack"]
+              if len(name) > 100:
+                  bad("The stack name is %d characters; the EKS cluster takes it as its name, which allows 100." % len(name))
+              else:
+                  try:
+                      boto3.client("eks").describe_cluster(name=name)
+                      bad("An EKS cluster named %s already exists in this region; give the stack another name." % name)
+                  except ClientError as err:
+                      if code_of(err) in NOT_YET_ALLOWED:
+                          raise
+                      if code_of(err) != "ResourceNotFoundException":
+                          print("could not look up the cluster name", err)
+
+
+          def check_vcpu_quota(p, old, ctx, bad):
+              # A new stack only: it starts three system machines and three workers.
+              if ctx["running"] is not None:
+                  return
+              system, worker = machine_types(p)
+              need = 3 * SIZE_CPUS[system.split(".", 1)[1]] + 3 * SIZE_CPUS[worker.split(".", 1)[1]]
+              try:
+                  quota = boto3.client("service-quotas").get_service_quota(
+                      ServiceCode="ec2", QuotaCode="L-1216C47A")["Quota"]["Value"]
+              except ClientError as err:
+                  if code_of(err) in NOT_YET_ALLOWED:
+                      raise
+                  print("could not read the vCPU quota", err)
+                  return
+              if quota < need:
+                  bad("The account may run %d vCPUs of On-Demand Standard instances in this region, and the stack "
+                      "starts %d (three %s and three %s). Ask AWS to raise the quota (Service Quotas, EC2, "
+                      "L-1216C47A) or pick smaller machine types." % (quota, need, system, worker))
+
+
+          def check_public_access(p, old, ctx, bad):
+              # A new stack only. With VPC Block Public Access blocking both ways,
+              # the NAT gateway carries nothing, so the machines cannot reach EKS's
+              # images and never join. A new VPC cannot be excluded from it yet.
+              if ctx["running"] is not None:
+                  return
+              ec2 = boto3.client("ec2")
+              if not hasattr(ec2, "describe_vpc_block_public_access_options"):
+                  return
+              opts = ec2.describe_vpc_block_public_access_options()["VpcBlockPublicAccessOptions"]
+              if opts.get("InternetGatewayBlockMode") == "block-bidirectional":
+                  bad("VPC Block Public Access blocks internet traffic both ways in this region, so the stack's "
+                      "machines cannot reach the internet. Turn it off or set it to ingress-only (VPC console, "
+                      "Settings) before making the stack.")
+
+
+          # Every template parameter and what checks it here. A parameter
+          # mapped to None is checked whole at submit (AllowedValues), so it
+          # needs nothing more. TestEKSStackInputCheckCoversEveryParameter
+          # fails when a parameter is missing here, so a new one cannot ship
+          # unchecked.
+          INPUT_CHECKS = {
+              "Zones": check_zones,
+              "AerolvmVersion": check_release,
+              "KubernetesVersion": check_kubernetes,
+              "WorkerInstanceType": check_machine_types,
+              "MaxWorkers": check_counts,
+              "WorkerDiskGiB": check_counts,
+              "SystemInstanceType": check_machine_types,
+              "RaftLogDisk": None,
+              "NitroSandboxes": check_release,
+              "NitroMemoryPoolGiB": check_nitro_pool,
+              "ApiAccessCidr": check_api_cidr,
+              "AdminPrincipalArn": check_admin,
+              "NestedVirtSandboxes": check_release,
+          }
+          # Not parameters: the stack name, existing clusters and quotas.
+          STACK_CHECKS = [check_cluster_name, check_vcpu_quota, check_public_access]
+
+
+          def when_allowed(fn, deadline):
+              while True:
+                  try:
+                      return fn()
+                  except ClientError as err:
+                      if code_of(err) not in NOT_YET_ALLOWED or time.time() + 5 > deadline:
+                          raise
+                      print("not allowed yet; trying again:", err)
+                      time.sleep(5)
+
+
+          def run_check(check, p, old, ctx):
+              found = []
+              check(p, old, ctx, found.append)
+              return found
+
+
+          def check_inputs(event):
+              # Every problem, so one more try fixes them all.
+              p = event["ResourceProperties"]
+              old = event.get("OldResourceProperties") or {}
+              stack_id = event["StackId"]
+              deadline = time.time() + 30
+              ctx = {"stack": stack_id.split("/")[1], "account": stack_id.split(":")[4],
+                     "partition": stack_id.split(":")[1],
+                     "running": when_allowed(lambda: running_zones(stack_id), deadline)}
+              problems = []
+              done = set()
+              for check in list(INPUT_CHECKS.values()) + STACK_CHECKS:
+                  if check is None or check in done:
+                      continue
+                  done.add(check)
+                  try:
+                      problems += when_allowed(lambda: run_check(check, p, old, ctx), deadline)
+                  except Exception as err:
+                      print(check.__name__, "could not look:", type(err).__name__, err)
+              return problems
+
+
+          def rolling_back(event):
+              # An update's rollback sends this resource the old properties again.
+              # They passed before, and refusing them now would leave the stack
+              # stuck in UPDATE_ROLLBACK_FAILED: never check them. When the
+              # stack's state cannot be read, take it as a rollback too.
+              try:
+                  status = boto3.client("cloudformation").describe_stacks(
+                      StackName=event["StackId"])["Stacks"][0]["StackStatus"]
+              except Exception as err:
+                  print("could not read the stack's state:", err)
+                  return True
+              if "ROLLBACK" in status:
+                  print("the stack is %s: the old inputs are not checked again" % status)
+                  return True
+              return False
+
+
+          def answer_input_check(event):
+              problems = []
+              if event["RequestType"] == "Create" or (event["RequestType"] == "Update" and not rolling_back(event)):
+                  try:
+                      problems = check_inputs(event)
+                  except Exception as err:
+                      # Never stop a stack on the check's own trouble.
+                      print("the input check could not run:", type(err).__name__, err)
+              if problems:
+                  print("refused:", problems)
+                  respond(event, "FAILED", "Input check: " + " ".join(problems))
+              else:
+                  respond(event, "SUCCESS")
+
+
+
+
+          def handler(event, context):
+              print(json.dumps({k: event.get(k) for k in ("RequestType", "LogicalResourceId")}))
+              answer_input_check(event)
+
+  # Checks every parameter before anything slow or paid starts (the
+  # subnets and the NAT address wait for it), and again on each update
+  # that changes one. InputCheckFunction's INPUT_CHECKS says what each
+  # parameter gets; every parameter is passed here by its own name
+  # (TestEKSStackInputCheckCoversEveryParameter).
+  InputCheck:
+    Type: Custom::AerolvmInputCheck
+    Properties:
+      ServiceToken: !GetAtt InputCheckFunction.Arn
+      ServiceTimeout: 300
+      Zones: !Join [",", !Ref Zones]
+      AerolvmVersion: !Ref AerolvmVersion
+      KubernetesVersion: !Ref KubernetesVersion
+      WorkerInstanceType: !Ref WorkerInstanceType
+      MaxWorkers: !Ref MaxWorkers
+      WorkerDiskGiB: !Ref WorkerDiskGiB
+      SystemInstanceType: !Ref SystemInstanceType
+      RaftLogDisk: !Ref RaftLogDisk
+      NitroSandboxes: !Ref NitroSandboxes
+      NitroMemoryPoolGiB: !Ref NitroMemoryPoolGiB
+      ApiAccessCidr: !Ref ApiAccessCidr
+      AdminPrincipalArn: !Ref AdminPrincipalArn
+      NestedVirtSandboxes: !Ref NestedVirtSandboxes
+      WorkerAllocMiB: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, AllocMiB]
+      WorkerMemoryGiB: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, MemoryGiB]
 
   # Runs the installer on create and on every change of these properties
   # (an upgrade is a new AerolvmVersion), and its delete path on delete.
@@ -1948,7 +2527,10 @@ Resources:
       INSTALLER_REVISION: "1"
       AEROLVM_VERSION: !Ref AerolvmVersion
       NESTED_VIRT_SANDBOXES: !Ref NestedVirtSandboxes
-      ZONES: !Join [",", [!Select [0, !Ref Zones], !Select [1, !Ref Zones], !Select [2, !Ref Zones]]]
+      # The input check makes sure there are exactly three.
+      ZONES: !Join [",", [!Select [0, !Split [",", !Sub ["${Z},,,", { Z: !Join [",", !Ref Zones] }]]],
+                          !Select [1, !Split [",", !Sub ["${Z},,,", { Z: !Join [",", !Ref Zones] }]]],
+                          !Select [2, !Split [",", !Sub ["${Z},,,", { Z: !Join [",", !Ref Zones] }]]]]]
       WORKER_INSTANCE_TYPE: !Ref WorkerInstanceType
       WORKER_CPU: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, Cpu]
       WORKER_MEMORY_GIB: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, MemoryGiB]

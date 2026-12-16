@@ -175,6 +175,14 @@ call to `integration-tests/safety/testdata/eks_stack/default_install.golden`.
 
 ## How the installer runs
 
+The installer script is the `Installer` project's `INSTALLER_SCRIPT`
+environment variable, and the buildspec only writes it to a file and runs
+it. CodeBuild takes a buildspec of at most 25,600 bytes, and the script is
+bigger: in v0.7.8 to v0.7.12 it was the buildspec, CodeBuild refused it, and
+no stack from those releases could be made. `TestEKSStackFitsCodeBuild`
+keeps the buildspec small and the script under 120,000 bytes (Linux caps
+one environment string at 128 KiB).
+
 CloudFormation cannot run helm or kubectl. The `Install` custom resource calls
 the `Helper` Lambda, which starts the `<stack>-installer` CodeBuild build and
 returns. The build answers CloudFormation itself (`respond` in the script),
@@ -255,6 +263,56 @@ the same values, and `aerolvm k8s verify` probes from gVisor only.
      a counter that kept counting, as in fckind's move proof.
   4. Delete the stack, and check that nothing tagged with it is left.
 
+## The input check
+
+CloudFormation checks little when you submit the stack. Its Rules cannot
+count a list or look anything up, and it checks a zone's name only once the
+stack has started. So a wrong input used to fail 10 to 50 minutes in, or as
+a template error that named `Fn::Select` (an empty zone list, 2026-12-16).
+
+The `InputCheck` resource runs first. It has a Lambda of its own,
+`InputCheckFunction`. The subnets and the NAT address wait for it, so
+before it answers, the stack has made only free things: a VPC, roles, log
+groups, the Lambdas. It looks at every input and fails the stack within
+about a minute, with every problem it found and what to change, as
+`Input check: ...`. It refuses only what is certainly wrong. When a lookup
+fails, it lets the stack go on, and the step that needs the value decides.
+
+- **On an update**, it checks an input only when it changed: a value that
+  did not change was taken before, and refusing it would block every
+  update. Zones are compared with the stack's subnets, and Kubernetes with
+  the cluster: zones cannot change, and Kubernetes cannot go back. The
+  first update from a template made before this check has no old values,
+  so it checks those two and the release. During a rollback it checks
+  nothing: the old inputs passed before, and refusing them would leave the
+  stack in `UPDATE_ROLLBACK_FAILED`.
+- **A new parameter** must go to `InputCheck` by its own name and get an
+  entry in `INPUT_CHECKS`: a check, or `None` when `AllowedValues` covers
+  it whole. `TestEKSStackInputCheckCoversEveryParameter` fails otherwise.
+- **Never `!Select` from a List parameter.** A short list fails the template
+  at submit, before any check can run. Select from the padded copy, as the
+  subnets do (`TestEKSStackNeverSelectsFromAListParameter`).
+- **Only `Install` and `NetworkCleanup` use the `Helper`.** When an update
+  fails, CloudFormation puts the Helper's older code back, then deletes
+  what the update added. A resource the older code does not know would
+  reach its installer and remove AerolVM from a running cluster. A new
+  custom resource gets a Lambda of its own
+  (`TestEKSStackOnlyInstallAndNetworkCleanupUseTheHelper`).
+- **Anything that costs money waits for the check.**
+  `TestEKSStackPaidResourcesWaitForTheInputCheck` lists the free types.
+- **Tests.** `TestEKSStackInputCheck` runs the Lambda's own code against a
+  fake AWS and GHCR, one case for each refusal and each "go on".
+  `integration-tests/k8s/eks-stack-inputs/run.sh` makes one stack for each
+  wrong input in real CloudFormation, checks the message, and deletes it.
+  It makes nothing that costs money and takes about 15 minutes. Do not edit
+  it while it runs: bash reads a script as it goes.
+
+What it cannot catch: the creator also named as `AdminPrincipalArn` (the
+Lambda cannot see who made the stack; the parameter's description warns),
+CodeBuild limits on a new account, a default EBS key the machines may not
+use, and an update from the CLI that leaves out `UsePreviousValue` (every
+input it leaves out goes back to its default).
+
 ## Changing it
 
 - `integration-tests/safety/eks_stack_test.go` checks it offline. It runs
@@ -270,6 +328,7 @@ the same values, and `aerolvm k8s verify` probes from gVisor only.
   `eks_nitro_node_test.go` runs `nitro-node.sh` on a fake machine.
   `TestChartNitroEKSStackValues` (`pkg/daemon`) renders the chart with the
   stack's values.
+- `eks_stack_inputs_test.go` runs the input check (above).
 - Also run `cfn-lint packaging/eks/aerolvm-eks.yaml`.
 - The template is over CloudFormation's 51,200-byte limit for an inline
   body, so test it from S3 (below).
