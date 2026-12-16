@@ -20,6 +20,7 @@ import (
 
 	"google.golang.org/grpc"
 
+	"github.com/aerol-ai/microvm/internal/fileflag"
 	"github.com/aerol-ai/microvm/internal/network/tap/taphost"
 	"github.com/aerol-ai/microvm/internal/rootd/rootdpb"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
@@ -226,10 +227,10 @@ func TestCoverage98RootFirecracker(t *testing.T) {
 	}
 	f.cfg.Kernel = kernel
 	frozen := t.TempDir()
-	if err := unix.Chflags(frozen, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(frozen, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(frozen, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(frozen, false) })
 	ffd, err := unix.Open(frozen, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -274,10 +275,10 @@ func TestCoverage98RootFirecracker(t *testing.T) {
 	if err := os.WriteFile(stuck, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(stuck, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(stuck, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(stuck, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	if _, _, err := live.openJail("sb", true); err == nil {
 		t.Fatal("fresh chroot")
 	}
@@ -496,10 +497,10 @@ func TestCoverage98RootMoves(t *testing.T) {
 	}); err == nil {
 		t.Fatal("import inside")
 	}
-	if err := unix.Chflags(in, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(in, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(in, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(in, false) })
 	m.inDir = in
 	if _, err := m.importBundle(ctx, func() (*rootdpb.ImportMoveRequest, error) {
 		return &rootdpb.ImportMoveRequest{SandboxId: "sb-2"}, nil
@@ -548,10 +549,10 @@ func TestCoverage98RootToolbox(t *testing.T) {
 		t.Fatal("toolbox uid")
 	}
 	f.agentUID = uint32(os.Getuid())
-	if err := unix.Chflags(filepath.Dir(cfg.Files.Toolbox), unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(filepath.Dir(cfg.Files.Toolbox), true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(filepath.Dir(cfg.Files.Toolbox), 0) })
+	t.Cleanup(func() { _ = fileflag.Set(filepath.Dir(cfg.Files.Toolbox), false) })
 	if _, err := f.toolboxPath(); err == nil {
 		t.Fatal("toolbox copy")
 	}
@@ -684,10 +685,10 @@ func TestCoverage98RootSweep(t *testing.T) {
 	if err := os.WriteFile(stuck, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(stuck, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(stuck, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(stuck, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	s := &Server{files: f, locks: &keyedLocks{}, log: slog.Default()}
 	if _, err := s.SweepContainerFiles(context.Background(), cov98Lister{}, -time.Hour); err != nil {
 		t.Fatal(err)
@@ -843,19 +844,19 @@ func TestCoverage98RootEdges(t *testing.T) {
 	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(keep, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(keep, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(keep, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(keep, false) })
 	if _, err := m.drop(ctx, &rootdpb.DropMoveRequest{SandboxId: "sb-2", Sides: []rootdpb.MoveSide{rootdpb.MoveSide_MOVE_SIDE_OUT}}); err == nil {
 		t.Fatal("drop busy")
 	}
 
 	root := t.TempDir()
-	if err := unix.Chflags(root, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(root, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(root, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(root, false) })
 	if err := (cgroupHostKernel{root: root}).EnsureGroup("g"); err == nil {
 		t.Fatal("cgroup mkdir")
 	}
@@ -1008,10 +1009,10 @@ func TestCoverage98RootLocks(t *testing.T) {
 	if err := os.WriteFile(stuck, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(stuck, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(stuck, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(stuck, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	if _, err := box.releaseContainer(ctx, &rootdpb.ReleaseSandboxRequest{Parts: []string{rootdpb.PartFiles}, ContainerId: "sb-1"}); err == nil {
 		t.Fatal("files busy")
 	}
@@ -1060,10 +1061,10 @@ func TestCoverage98RootMore(t *testing.T) {
 		t.Fatal("fifo")
 	}
 	frozen := t.TempDir()
-	if err := unix.Chflags(frozen, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(frozen, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(frozen, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(frozen, false) })
 	fd, err := unix.Open(frozen, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -1076,10 +1077,10 @@ func TestCoverage98RootMore(t *testing.T) {
 	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(keep, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(keep, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(keep, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(keep, false) })
 	if err := removeFolder(files.hosts, "keep"); err == nil {
 		t.Fatal("unlink")
 	}
@@ -1109,10 +1110,10 @@ func TestCoverage98RootMore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(got.GetEgressCaPath(), unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(got.GetEgressCaPath(), true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(got.GetEgressCaPath(), 0) })
+	t.Cleanup(func() { _ = fileflag.Set(got.GetEgressCaPath(), false) })
 	if _, err := files.ensureHostFiles(&rootdpb.EnsureHostFilesRequest{ContainerId: "sb-ca", Hostname: "box", EgressCaDer: testCert(t, true).Raw}); err == nil {
 		t.Fatal("ca write")
 	}
@@ -1315,23 +1316,23 @@ func TestCoverage98RootReach(t *testing.T) {
 	if err := os.MkdirAll(tbDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(tbDir, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(tbDir, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(tbDir, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(tbDir, false) })
 	if _, err := files.setup("sb-1", setupPlan{toolbox: true}); err == nil {
 		t.Fatal("toolbox copy")
 	}
-	_ = unix.Chflags(tbDir, 0)
+	_ = fileflag.Set(tbDir, false)
 	hostsDir := files.dirs.Hosts
-	if err := unix.Chflags(hostsDir, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(hostsDir, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(hostsDir, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(hostsDir, false) })
 	if _, err := files.setup("sb-1", setupPlan{naming: &rootdpb.EnsureHostFilesRequest{Hostname: "box"}}); err == nil {
 		t.Fatal("naming")
 	}
-	_ = unix.Chflags(hostsDir, 0)
+	_ = fileflag.Set(hostsDir, false)
 	fifo := filepath.Join(t.TempDir(), "fifo")
 	if err := os.WriteFile(fifo, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
@@ -1340,14 +1341,14 @@ func TestCoverage98RootReach(t *testing.T) {
 	if _, err := files.setup("sb-1", setupPlan{fifos: true}); err == nil {
 		t.Fatal("fifos")
 	}
-	if err := unix.Chflags(files.dirs.Runsc, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(files.dirs.Runsc, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(files.dirs.Runsc, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(files.dirs.Runsc, false) })
 	if _, err := files.setup("sb-1", setupPlan{runsc: rootdpb.RunscConfig_RUNSC_CONFIG_DEFAULT}); err == nil {
 		t.Fatal("runsc")
 	}
-	_ = unix.Chflags(files.dirs.Runsc, 0)
+	_ = fileflag.Set(files.dirs.Runsc, false)
 	locks := &keyedLocks{}
 	box := helper{files: files, locks: locks}
 	held, err = locks.lock(ctx, containerKey("sb-1"))
@@ -1445,10 +1446,10 @@ func TestCoverage98RootReach(t *testing.T) {
 	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(keep, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(keep, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(keep, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(keep, false) })
 	if _, _, err := fh.command(ctx, "sb", nil); err == nil || strings.Contains(err.Error(), "has no jail") {
 		t.Fatal(err)
 	}
@@ -1593,10 +1594,10 @@ func TestCoverage98RootReach(t *testing.T) {
 	if err := os.WriteFile(stuck, []byte("old"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(stuck, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(stuck, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(stuck, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	sf.cfg.AgentUID = uint32(os.Getuid())
 	if err := sf.share("sb-1", []string{rootpolicy.FirecrackerRootfs}); err == nil {
 		t.Fatal("share unlink")
@@ -1686,10 +1687,10 @@ func TestCoverage98RootReach(t *testing.T) {
 	if err := os.WriteFile(frozen, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(frozen, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(frozen, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(frozen, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(frozen, false) })
 	sent := false
 	if _, err := moves.importBundle(ctx, func() (*rootdpb.ImportMoveRequest, error) {
 		if sent {
@@ -1759,10 +1760,10 @@ func TestCoverage98RootReach(t *testing.T) {
 	if err := os.WriteFile(parked, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(parked, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(parked, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(parked, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(parked, false) })
 	files.agentUID = uint32(os.Getuid())
 	if _, err := files.ensureReadySocket(&rootdpb.EnsureReadySocketRequest{ContainerId: "sb-1"}); err == nil {
 		t.Fatal("ready rename")
@@ -1821,7 +1822,7 @@ func TestCoverage98RootReach(t *testing.T) {
 // cov98LimitQuota accepts the project and refuses the byte limit.
 type cov98LimitQuota struct{ fakeQuota }
 
-func (cov98LimitQuota) Limit(string, uint32, uint64) error { return errors.New("limit") }
+func (*cov98LimitQuota) Limit(string, uint32, uint64) error { return errors.New("limit") }
 
 func TestCoverage98RootAgent(t *testing.T) {
 	dir := t.TempDir()
@@ -1880,10 +1881,10 @@ func TestCoverage98RootAgent(t *testing.T) {
 	if err := os.Mkdir(gone, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Chflags(gone, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(gone, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(gone, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(gone, false) })
 	if err := removeEntry(fd, "gone", dir+"/gone", uint64(st.Dev), 0); err == nil {
 		t.Fatal("rmdir")
 	}
@@ -2057,10 +2058,10 @@ func TestCoverage98RootLast(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unix.Close(rfd)
-	if err := unix.Chflags(root, unix.UF_IMMUTABLE); err != nil {
-		t.Fatal(err)
+	if err := fileflag.Set(root, true); err != nil {
+		t.Skip(err.Error())
 	}
-	t.Cleanup(func() { _ = unix.Chflags(root, 0) })
+	t.Cleanup(func() { _ = fileflag.Set(root, false) })
 	fc.cfg.Kernel = filepath.Join(vol, "kernel")
 	if err := fc.stageKernel(rfd); err == nil {
 		t.Fatal("cross-device kernel")
