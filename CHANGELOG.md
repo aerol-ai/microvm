@@ -15,12 +15,12 @@ timeline
     September 2026 : 3 releases : v0.5.6 to v0.6.0
     October 2026 : 8 releases : v0.6.1 to v0.6.8
     November 2026 : 13 releases : v0.6.9 to v0.7.7
-    December 2026 : 4 releases : v0.7.8 to v0.7.11
+    December 2026 : 5 releases : v0.7.8 to v0.7.12
 ```
 
 | Release line | Releases | Dates | Latest |
 |---|---|---|---|
-| [0.7](#07-release-line) | 12 | Nov 10, 2026 to Dec 14, 2026 | [v0.7.11](#v0711-firecracker-on-slow-servers-cluster-wide-snapshot-lists-and-auto-import-of-images-named-by-digest) |
+| [0.7](#07-release-line) | 13 | Nov 10, 2026 to Dec 16, 2026 | [v0.7.12](#v0712-no-more-hung-docker-creates-and-ready-socket-fixes-for-containerd) |
 | [0.6](#06-release-line) | 14 | Sep 28, 2026 to Nov 9, 2026 | [v0.6.13](#v0613-cluster-writes-that-never-hang-creates-right-after-a-leader-change-and-a-mirror-fallback-for-terraform-nodes) |
 | [0.5](#05-release-line) | 7 | Jun 1, 2026 to Sep 28, 2026 | [v0.5.7](#v057-dependency-updates) |
 | [0.4](#04-release-line) | 1 | May 28, 2026 | [v0.4.1](#v041-firecracker-runtime-wiring) |
@@ -29,6 +29,33 @@ timeline
 | [0.1](#01-release-line) | 8 | May 8, 2026 to May 16, 2026 | [v0.1.7](#v017-daytona-and-e2b-compatibility-snapshots-image-builds) |
 
 ## 0.7 release line
+
+### v0.7.12: no more hung Docker creates, and ready-socket fixes for containerd
+
+*December 16, 2026* · [Full notes](https://github.com/aerol-ai/microvm/releases/tag/v0.7.12)
+
+This release fixes how a new sandbox tells the server it is ready, on clusters and on nodes with a warm pool. A Docker create can no longer hang, and a healthy sandbox no longer fails to create when its ready socket turns messages away.
+
+- **A Docker create can no longer hang.** This is for Docker nodes that use the ready socket: in a cluster, or with `SB_DOCKER_POOL_ENABLED` on. The server waits for the sandbox's agent in two ways at once, under one time limit, `SB_TOOLBOX_WAIT_TIMEOUT` (30 s by default). When that time ran out, each way could drop its result, so about 1 create in 4 never answered. A create whose caller hung up could hang the same way. A hung create kept its container and its share of the node until `sandboxd` restarted. Now the create always ends when the time is up. (#1864, #1866)
+  - On `/v1` on a single node, and on the Daytona facade, the answer is HTTP 504. Before, it was 504 or 400.
+  - On `/v1` on a cluster, and on the E2B facade, the answer is HTTP 400, as before.
+- **A healthy sandbox no longer fails to create when its ready socket turns messages away.** When a sandbox starts, its agent (toolboxd) sends the server one "ready" message over a small socket. The socket turns a message away when it cannot read it, or when its sandbox ID, nonce or token is wrong. It gives up after 16 such messages. It can also fail on an error, such as running out of file descriptors. (#1864)
+  - On Docker, the server also checks the agent's health over HTTP at the same time. Before, a socket failure ended the create, even when the agent was healthy. Now the health check can still win.
+  - On containerd, the server now runs the health check after the socket fails, and the create goes on if the agent answers. Before, the create failed.
+  - The server logs a warning when the health check stepped in.
+- **A create whose caller hangs up now stops waiting at once.** On containerd, if the agent never sent its ready message, the wait used to go on until the create timed out: `SB_CREATE_TIMEOUT_SEC`, 600 s by default, counted from the start of the create. Now it stops when the caller is gone, and the server frees what the create held. (#1866)
+
+**Before you upgrade:**
+
+- **A ready-socket failure now takes longer to fail.** When the socket fails, the server now waits for the health check before it fails the create. So a broken sandbox can take up to `SB_TOOLBOX_WAIT_TIMEOUT` longer to fail than before.
+- **One error message changed.** On `/v1` on a cluster, and on the E2B facade, a Docker create whose agent never became ready answers HTTP 400, as before. The message now starts `toolbox not ready within 30s:` (with your `SB_TOOLBOX_WAIT_TIMEOUT`) and names both checks. Before, it was `ready socket wait: context deadline exceeded`, `context deadline exceeded`, or `toolbox did not become healthy on …`. If a script matches the old text, update it. Where the answer is HTTP 504 (`/v1` on a single node, and the Daytona facade), the message is the fixed `sandbox create exceeded timeout`.
+- **No settings changed.** Nodes in a cluster can be upgraded in any order.
+- **On the EKS stack,** update the stack and set **AerolVM version** to `0.7.12`. The stack runs `helm upgrade` for you.
+- **On Kubernetes with the Helm chart,** run `helm upgrade` with `--version 0.7.12`.
+  - In cluster mode, the operator swaps `sandboxd` in place on each worker, and sandboxes keep running.
+  - In single mode, also swap the agent image in place, as the single-node page's upgrade steps show.
+  - Do not delete a worker pod: that ends every sandbox on it.
+  - If your values pin `image.tag` and `cluster.version`, set both to `v0.7.12`. Changing only the chart version changes nothing for a pinned install.
 
 ### v0.7.11: Firecracker on slow servers, cluster-wide snapshot lists, and auto-import of images named by digest
 
