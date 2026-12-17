@@ -487,28 +487,116 @@ func TestNodeDecommission(t *testing.T) {
 
 // A worker whose pod never got a machine, decommissioned by the scaler (it
 // is not needed once its zone serves again): it never joined, so it owns
-// nothing and does not sit out the drain window.
+// nothing and does not sit out the drain window. The leader answers its
+// evacuate 409 "not alive", as gossip never heard of it; that used to be
+// retried every 15 s for good while the pod stayed. Karpenter then gave
+// the pod a machine, the pod could not join (joined counts Decommissioning),
+// and the stuck workers held the pool's maximum: no scale-out ever again
+// (live, EKS, 2026-12-16).
 func TestDecommissionOfAWorkerThatNeverJoined(t *testing.T) {
-	c := bootstrapped(testCluster())
-	long := metav1.Duration{Duration: time.Hour}
-	c.Spec.WorkerPools[0].Decommission = v1.DecommissionSpec{DrainWindow: &long}
-	n := node("prod-general-ggggg", v1.RoleWorker, "general", "z-a")
-	g := newNodeRig(t, c, n)
-	g.reconcile(n.Name) // its pod, which no machine takes
-	if g.pod(testWorkerNS, n.Name) == nil {
-		t.Fatal("no pod")
+	for _, tc := range []struct {
+		name string
+		// gotMachine: Karpenter gave the pod a machine after the
+		// decommission began; its join is refused, so it is never ready.
+		gotMachine bool
+	}{
+		{name: "its pod never got a machine"},
+		{name: "its pod got a machine but could not join", gotMachine: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := bootstrapped(testCluster())
+			long := metav1.Duration{Duration: time.Hour}
+			c.Spec.WorkerPools[0].Decommission = v1.DecommissionSpec{DrainWindow: &long}
+			n := node("prod-general-ggggg", v1.RoleWorker, "general", "z-a")
+			g := newNodeRig(t, c, n, machine("m1"))
+			g.api.evacuateLikeTheServer()
+			g.reconcile(n.Name) // its pod, which no machine takes
+			if g.pod(testWorkerNS, n.Name) == nil {
+				t.Fatal("no pod")
+			}
+			got := g.node(n.Name)
+			got.Annotations = map[string]string{v1.AnnotationDecommission: "true"}
+			if err := g.cl.Update(context.Background(), got); err != nil {
+				t.Fatal(err)
+			}
+			if tc.gotMachine {
+				g.running(g.pod(testWorkerNS, n.Name), "m1", false)
+			}
+			g.reconcile(n.Name)
+			if g.pod(testWorkerNS, n.Name) != nil {
+				t.Fatal("pod kept: the decommission is still waiting on a worker that owns nothing")
+			}
+			if got := g.node(n.Name); got.Status.State != v1.StateRemoved {
+				t.Fatalf("state = %s (%s), want Removed in one pass", got.Status.State, got.Status.Reason)
+			}
+		})
 	}
-	got := g.node(n.Name)
-	got.Annotations = map[string]string{v1.AnnotationDecommission: "true"}
-	if err := g.cl.Update(context.Background(), got); err != nil {
-		t.Fatal(err)
-	}
-	g.reconcile(n.Name)
-	if g.pod(testWorkerNS, n.Name) != nil {
-		t.Fatal("pod kept: the decommission waited out the drain window for a worker that owns nothing")
-	}
-	if got := g.node(n.Name); got.Status.State != v1.StateRemoved {
-		t.Fatalf("state = %s (%s), want Removed in one pass", got.Status.State, got.Status.Reason)
+}
+
+// A decommissioning worker that joined, and that the leader will not
+// evacuate while its pod is still there (409). Dead in gossip, it may be
+// restarting, so the decommission waits, but only until its deadline: past
+// it, the force delete reassigns or orphans what it still owns, as at any
+// deadline. The same holds once gossip has dropped it and the cluster
+// answers 404: on a real server that comes within one member refresh
+// (about 5 s) of its death, while the FSM still has its sandboxes (review
+// of #1877). Alive, the 409 is "not drained": a live worker's sandboxes
+// are never left behind for that, deadline or not.
+func TestDecommissionOfAWorkerTheLeaderWillNotEvacuate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		node aerolapi.Node
+		// forgotten: the cluster answers 404 for the node.
+		forgotten      bool
+		reason         string
+		goneAtDeadline bool
+		wantRemaining  int32
+	}{
+		{name: "dead in gossip", node: aerolapi.Node{SandboxesOwned: 2}, reason: "cluster: the node is not alive", goneAtDeadline: true, wantRemaining: 2},
+		{name: "dropped from gossip: 404", forgotten: true, reason: "cluster: the node is not alive", goneAtDeadline: true, wantRemaining: 4},
+		{name: "alive, not drained", node: aerolapi.Node{Alive: true, SandboxesOwned: 2}, reason: "cluster: node is not drained"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := bootstrapped(testCluster())
+			n := node("prod-general-hhhhh", v1.RoleWorker, "general", "z-a")
+			g := newNodeRig(t, c, n, machine("m1"))
+			decommissioning(t, g, n.Name)
+			g.api.mu.Lock()
+			g.api.nodes[n.Name] = tc.node
+			if tc.forgotten {
+				delete(g.api.nodes, n.Name)
+			}
+			g.api.mu.Unlock()
+			g.api.evacuate = func(string, aerolapi.EvacuateRequest) (aerolapi.EvacuateResult, error) {
+				return aerolapi.EvacuateResult{}, &aerolapi.Error{Status: http.StatusConflict, Reason: tc.reason}
+			}
+			deleted := func() int {
+				g.api.mu.Lock()
+				defer g.api.mu.Unlock()
+				return len(g.api.deleted)
+			}
+			for range 2 {
+				g.reconcile(n.Name)
+			}
+			if deleted() != 0 || g.pod(testWorkerNS, n.Name) == nil {
+				t.Fatalf("before the deadline: node deleted %d times, pod kept %v", deleted(), g.pod(testWorkerNS, n.Name) != nil)
+			}
+			g.now = g.now.Add(defaultDecomDeadline)
+			g.reconcile(n.Name)
+			got := g.node(n.Name)
+			if !tc.goneAtDeadline {
+				if deleted() != 0 || g.pod(testWorkerNS, n.Name) == nil || got.Status.State == v1.StateRemoved {
+					t.Fatalf("a live worker was removed: deleted %d, state %s (%s)", deleted(), got.Status.State, got.Status.Reason)
+				}
+				return
+			}
+			if deleted() != 1 || g.pod(testWorkerNS, n.Name) != nil || got.Status.State != v1.StateRemoved {
+				t.Fatalf("past the deadline: deleted %d, pod kept %v, state %s (%s)", deleted(), g.pod(testWorkerNS, n.Name) != nil, got.Status.State, got.Status.Reason)
+			}
+			if d := got.Status.Decommission; d == nil || !d.NodeDeleted || d.Remaining != tc.wantRemaining {
+				t.Fatalf("decommission %+v, want the node deleted with %d sandboxes left", got.Status.Decommission, tc.wantRemaining)
+			}
+		})
 	}
 }
 
@@ -1036,9 +1124,13 @@ func decommissioning(t *testing.T, g *nodeRig, name string) {
 	g.reconcile(name)
 	g.running(g.pod(testWorkerNS, name), "m1", true)
 	g.api.mu.Lock()
-	g.api.nodes[name] = aerolapi.Node{Alive: true, SandboxesOwned: 4}
+	g.api.nodes[name] = aerolapi.Node{Alive: true, SandboxesOwned: 4, SandboxesRunning: 4}
 	g.api.mu.Unlock()
+	g.reconcile(name) // it serves: the operator has seen it in the cluster
 	n := g.node(name)
+	if n.Status.State != v1.StateServing || n.Status.LastUpdated.IsZero() {
+		t.Fatalf("worker not serving before its decommission: %s (%s)", n.Status.State, n.Status.Reason)
+	}
 	n.Annotations = map[string]string{v1.AnnotationDecommission: "true"}
 	if err := g.cl.Update(context.Background(), n); err != nil {
 		t.Fatal(err)
