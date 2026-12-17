@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -93,10 +94,18 @@ func TestServeFollowWithoutAHijacker(t *testing.T) {
 
 func TestExecStreamStderrWriteFailure(t *testing.T) {
 	// Stdout is empty, so the write that fails is the stderr frame. The
-	// client never reads, and its receive buffer cannot hold the frame, so
-	// the server's write blocks until the short deadline fails it.
+	// client never reads, and neither its receive buffer nor the server's
+	// send buffer can hold the frame, so the server's write blocks until
+	// the short deadline fails it. Both buffers are set small: on Linux
+	// the send buffer autotunes up to tcp_wmem's 4 MiB, the frame of 1 MiB
+	// of stderr fit, the write never blocked and the run was never closed.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	setSockBuf(t, ln.(*net.TCPListener), unix.SO_SNDBUF) // accepted conns inherit it
 	procs := &fakeProcs{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := New(Config{
 			SandboxID:       "sb",
 			WorkDir:         t.TempDir(),
@@ -107,18 +116,13 @@ func TestExecStreamStderrWriteFailure(t *testing.T) {
 		})
 		h.Handler().ServeHTTP(w, r)
 	}))
+	_ = srv.Listener.Close()
+	srv.Listener = ln
+	srv.Start()
 	t.Cleanup(srv.Close)
 	conn := dialStream(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/process/exec/stream")
 	if tc, ok := conn.UnderlyingConn().(*net.TCPConn); ok {
-		raw, err := tc.SyscallConn()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := raw.Control(func(fd uintptr) {
-			_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, 1024)
-		}); err != nil {
-			t.Fatal(err)
-		}
+		setSockBuf(t, tc, unix.SO_RCVBUF)
 	}
 	if err := conn.WriteJSON(toolboxwire.ExecStreamStart{Command: "x"}); err != nil {
 		t.Fatal(err)
@@ -130,4 +134,19 @@ func TestExecStreamStderrWriteFailure(t *testing.T) {
 		t.Fatal("stderr frame was not accepted")
 	}
 	run.waitClosed(t)
+}
+
+// setSockBuf sets a socket buffer (SO_SNDBUF or SO_RCVBUF) to 1 KiB; the
+// kernel rounds it up to its minimum.
+func setSockBuf(t *testing.T, c syscall.Conn, opt int) {
+	t.Helper()
+	raw, err := c.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Control(func(fd uintptr) {
+		_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, opt, 1024)
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

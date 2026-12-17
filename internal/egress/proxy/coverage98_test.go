@@ -70,9 +70,7 @@ func TestDirectPieces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := OriginalDst(got); err != nil {
-		t.Fatalf("tcp original dst = %v", err)
-	}
+	checkOriginalDstOfPlainTCP(t, got)
 	got.Close()
 
 	p := New(fixedSrc{ok: true, src: egress.Source{Spec: egress.Spec{ID: "sb"}}}, nil, Config{

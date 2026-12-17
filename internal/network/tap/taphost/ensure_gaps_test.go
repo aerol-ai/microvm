@@ -44,18 +44,19 @@ func TestEnsureBadCIDR(t *testing.T) {
 	}
 }
 
-// A nil rpFilter uses the platform default. Off Linux that default
-// succeeds, so Ensure still finishes the neighbor step.
+// noSuchTap names no device, so on Linux the default rp_filter write finds
+// no /proc/sys/net/ipv4/conf entry and never changes a real device's
+// setting, even when the test runs as root on a Firecracker host.
+const noSuchTap = "fctapnone0"
+
+// A nil rpFilter uses the platform default: on Linux the write to the
+// TAP's rp_filter, off Linux a no-op (checkDefaultRPFilter says what each
+// must return).
 func TestEnsureDefaultRPFilter(t *testing.T) {
 	h := &Host{
 		run:     func(context.Context, string, ...string) ([]byte, error) { return nil, nil },
 		ipv6Off: noopIPv6,
 	}
-	slot := Slot{TapName: "fctap1", HostIP: "172.16.0.1", GuestIP: "172.16.0.2", CIDR: "172.16.0.0/30", VsockCID: 3}
-	if err := h.Ensure(context.Background(), slot); err != nil {
-		t.Fatal(err)
-	}
-	if err := setStrictRPFilter("fctap1"); err != nil {
-		t.Fatal(err)
-	}
+	slot := Slot{TapName: noSuchTap, HostIP: "172.16.0.1", GuestIP: "172.16.0.2", CIDR: "172.16.0.0/30", VsockCID: 3}
+	checkDefaultRPFilter(t, h.Ensure(context.Background(), slot), setStrictRPFilter(noSuchTap))
 }

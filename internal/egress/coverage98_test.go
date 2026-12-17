@@ -13,15 +13,6 @@ import (
 	"time"
 )
 
-func TestDarwinStubs(t *testing.T) {
-	if err := UnixPeerCheck(nil, "")(nil); err != nil {
-		t.Fatal(err)
-	}
-	if NewProbeNet() != nil {
-		t.Fatal("NewProbeNet is nil off Linux")
-	}
-}
-
 func TestSaveAndLoadSnapshotRefusals(t *testing.T) {
 	dir := t.TempDir()
 	notDir := filepath.Join(dir, "file")
