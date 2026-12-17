@@ -3,11 +3,13 @@ package controller
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 
@@ -359,5 +361,53 @@ func TestALatePassStillGetsTheWholeWait(t *testing.T) {
 	}
 	if len(g.api.deleted) != 0 || g.pod(testWorkerNS, n.Name) == nil {
 		t.Fatal("did not wait")
+	}
+}
+
+// A refused evacuate whose node read fails (a server that cannot be reached,
+// a leader change) never ends a decommission, deadline or not: a failed read
+// is no answer. It changes nothing a person reads either; the next pass
+// tries again.
+func TestDecommissionWaitsWhenARefusedWorkerCannotBeRead(t *testing.T) {
+	c := bootstrapped(testCluster())
+	n := node("prod-general-nnnnn", v1.RoleWorker, "general", "z-a")
+	g := newNodeRig(t, c, n, machine("m1"))
+	decommissioning(t, g, n.Name)
+	g.api.evacuate = func(string, aerolapi.EvacuateRequest) (aerolapi.EvacuateResult, error) {
+		return aerolapi.EvacuateResult{}, &aerolapi.Error{Status: http.StatusConflict, Reason: "cluster: the node is not alive; the dead-owner failover handles its sandboxes"}
+	}
+	g.api.mu.Lock()
+	g.api.nodeErr = &aerolapi.Error{Status: http.StatusServiceUnavailable, Reason: "cluster: not leader"}
+	g.api.mu.Unlock()
+	g.now = g.now.Add(defaultDecomDeadline)
+	for range 2 {
+		g.reconcile(n.Name)
+	}
+	got := g.node(n.Name)
+	if len(g.api.deleted) != 0 || g.pod(testWorkerNS, n.Name) == nil || got == nil || got.Status.State == v1.StateRemoved {
+		t.Fatalf("a failed read ended the decommission: deleted %v, pod kept %v", g.api.deleted, g.pod(testWorkerNS, n.Name) != nil)
+	}
+	if meta.FindStatusCondition(got.Status.Conditions, CondEvacuateRefused) != nil {
+		t.Fatal("a failed read set a reason it does not know")
+	}
+}
+
+// What a decommission reports as left on a worker the cluster answers 404
+// for, which carries no count (#1880): the last owned count it read in this
+// decommission, else the running count the worker last reported.
+func TestLastOwned(t *testing.T) {
+	n := &v1.AerolNode{Status: v1.AerolNodeStatus{Sandboxes: 5}}
+	for _, tc := range []struct {
+		name string
+		d    v1.DecommissionStatus
+		want int
+	}{
+		{name: "no read in this decommission: the running count", want: 5},
+		{name: "the drain window's or a pass's owned count", d: v1.DecommissionStatus{Remaining: 3}, want: 3},
+		{name: "a pass moved what it owned", d: v1.DecommissionStatus{Moved: 2}, want: 0},
+	} {
+		if got := lastOwned(n, &tc.d); got != tc.want {
+			t.Errorf("%s: %d, want %d", tc.name, got, tc.want)
+		}
 	}
 }

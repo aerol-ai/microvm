@@ -2,13 +2,16 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -165,6 +168,26 @@ func decomDeadline(p *v1.WorkerPoolSpec) time.Duration {
 	return d
 }
 
+// CondEvacuateRefused is on a decommissioning worker while the leader
+// refuses its evacuate (409) and the decommission waits; its reason says
+// what for (#1880). It goes once an evacuate pass answers or the moves end.
+const CondEvacuateRefused = "EvacuateRefused"
+
+// EvacuateRefused reasons.
+const (
+	// refusedNotDrained: alive, and the leader has no cordon for it yet.
+	refusedNotDrained = "NotDrained"
+	// refusedNotAlive: dead, or gone from gossip after it joined; the wait
+	// ends at the deadline.
+	refusedNotAlive = "NotAlive"
+	// refusedViewsDisagree: the leader sees it dead, the server that
+	// answered sees it alive.
+	refusedViewsDisagree = "GossipViewsDisagree"
+	// refusedPastDeadline: a wait on a live worker that outlived its
+	// deadline. Only a dead worker's wait ends at the deadline.
+	refusedPastDeadline = "PastDeadline"
+)
+
 // movesEnded says whether a worker whose evacuate was refused (409: not
 // drained, or not alive in gossip) while it still has a pod has nothing
 // more an evacuate could move, and how many sandboxes it leaves. Without
@@ -175,34 +198,139 @@ func decomDeadline(p *v1.WorkerPoolSpec) time.Duration {
 // forever. The stuck workers held slots of the pool's maximum, so the
 // pool never scaled out again (live, EKS, 2026-12-16).
 //
-//   - Alive: wait. A refusal of a live node is "not drained", and the
-//     next pass cordons it again.
-//   - Not alive, or not known (404) to a worker the operator once saw
-//     in the cluster: wait, but only until the deadline. A 404 does not
-//     mean "owns nothing" there: gossip drops a dead node from its
-//     members within one refresh (about 5 s), and NodeDetail answers 404
-//     while the FSM still has its sandboxes. The worker may be restarting
-//     and come back. Past the deadline, the rest is what the force delete
-//     reassigns or orphans, as at any decommission's deadline; what it
-//     leaves is the count the cluster gave, or for a 404 the count the
-//     worker last reported.
-//   - Not known (404) to a worker the operator never saw in the cluster:
-//     it never joined, so it owns nothing, and the moves end now.
-//     observe sets LastUpdated only after the cluster answered for the
-//     node, and nothing else sets it.
-func movesEnded(ctx context.Context, api AerolAPI, n *v1.AerolNode, pastDeadline bool) (int, bool) {
-	node, err := api.GetNode(ctx, n.Name)
-	switch {
-	case aerolapi.IsStatus(err, http.StatusNotFound) && n.Status.LastUpdated.IsZero():
-		return 0, true
-	case aerolapi.IsStatus(err, http.StatusNotFound):
-		return int(n.Status.Sandboxes), pastDeadline
-	case err != nil || node.Alive:
+//   - Never seen in the cluster (LastUpdated zero), and the cluster has
+//     nothing of it: a 404, or (a server since #1880) not alive and owning
+//     nothing, answered from the drain mark the cordon above wrote. It
+//     never joined, so it owns nothing, and the moves end now. Only
+//     recordCounters and sawInCluster set LastUpdated, each on an answer
+//     that shows the node joined.
+//   - Not alive, or a 404 to a worker the operator saw in the cluster:
+//     wait, but only until the deadline. The worker may be restarting and
+//     come back, and claim back what the failover orphaned. A 404 does not
+//     mean "owns nothing" on a server from before #1880: gossip drops a
+//     dead node from its members within one refresh (about 5 s), and
+//     NodeDetail answered 404 while the FSM still had its sandboxes. A
+//     newer server answers that node not alive, with its count. Past the
+//     deadline, the rest is what the force delete reassigns or orphans, as
+//     at any decommission's deadline; what it leaves is the count the
+//     cluster gave, or for a 404 the last count the operator had
+//     (lastOwned).
+//   - Alive, refused as not drained: wait; the next pass cordons it again.
+//   - Alive to the server that answered, dead to the leader (their gossip
+//     views disagree), and owning sandboxes: wait, with no deadline. Which
+//     view is wrong cannot be told from here, and the cost is not the
+//     same: if the leader is the one cut off from a live worker, a delete
+//     strands sandboxes still running there; if the answering server is
+//     behind, waiting holds one slot of the pool. It is bounded all the
+//     same: the leader fails over the sandboxes of a node it sees dead
+//     (SB_DEAD_OWNER_GRACE, 30 s by default, plus the restart window of a
+//     node that announced a restart). Then the FSM lists nothing for it,
+//     and the moves end at the deadline as a dead worker's do, with
+//     nothing stranded. Until then the EvacuateRefused condition and a
+//     Warning Event say why it waits, and another once it outlives its
+//     deadline.
+func (r *NodeReconciler) movesEnded(ctx context.Context, api AerolAPI, n *v1.AerolNode, d *v1.DecommissionStatus, refusal error, now time.Time) (int, bool) {
+	pastDeadline := !now.Before(d.Deadline.Time)
+	deadline := d.Deadline.UTC().Format(time.RFC3339)
+	// wait holds the moves with no deadline; untilDeadline holds them until
+	// it, then they end with left sandboxes still on the node. Either says
+	// why only while it holds: an ending clears the condition.
+	wait := func(reason, msg string) (int, bool) {
+		if pastDeadline {
+			reason, msg = refusedPastDeadline, "past its deadline "+deadline+": "+msg
+		}
+		r.evacuateRefused(n, reason, msg)
 		return 0, false
+	}
+	untilDeadline := func(reason, msg string, left int) (int, bool) {
+		if !pastDeadline {
+			r.evacuateRefused(n, reason, msg+"; waiting until its deadline "+deadline)
+		}
+		return left, pastDeadline
+	}
+	node, err := api.GetNode(ctx, n.Name)
+	unknown := aerolapi.IsStatus(err, http.StatusNotFound)
+	switch {
+	case n.Status.LastUpdated.IsZero() && (unknown || (err == nil && !node.Alive && node.SandboxesOwned == 0)):
+		return 0, true
+	case unknown:
+		return untilDeadline(refusedNotAlive, "the cluster no longer lists it, though it joined: it may come back", lastOwned(n, d))
+	case err != nil:
+		log.FromContext(ctx).Info("evacuate refused and the node could not be read; retrying", "node", n.Name, "refusal", errText(refusal), "err", err)
+		return 0, false
+	case node.Alive && !refusedAsNotAlive(refusal):
+		return wait(refusedNotDrained, "the leader will not move its sandboxes before it is cordoned; cordoning it again")
+	case node.Alive && node.SandboxesOwned > 0:
+		return wait(refusedViewsDisagree, fmt.Sprintf("the leader sees it dead and will not move its %d sandboxes, while the server that answered sees it alive. "+
+			"It is not deleted while a server sees it alive: the leader may be the one cut off from it. The wait ends when the views agree, "+
+			"or once the leader's dead-owner failover has moved what it owns and the deadline %s has passed", node.SandboxesOwned, deadline))
+	case node.Alive:
+		return untilDeadline(refusedViewsDisagree, "the leader sees it dead, while the server that answered sees it alive; it owns nothing now", 0)
 	default:
-		return node.SandboxesOwned, pastDeadline
+		return untilDeadline(refusedNotAlive, fmt.Sprintf("gossip sees it dead with %d sandboxes: it may come back", node.SandboxesOwned), node.SandboxesOwned)
 	}
 }
+
+// refusedAsNotAlive reports an evacuate the leader refused because its own
+// gossip view has the node dead: cluster.ErrNodeNotAlive's text, as the
+// operator imports nothing from internal/. The other 409 is
+// ErrNodeNotDrained ("cordon the node before evacuating it").
+func refusedAsNotAlive(err error) bool {
+	var e *aerolapi.Error
+	return errors.As(err, &e) && e.Status == http.StatusConflict && strings.Contains(e.Reason, "not alive")
+}
+
+// evacuateRefused shows why the decommission waits on a refused evacuate,
+// as the EvacuateRefused condition. Its Event goes out when the reason
+// changes, not at each 15 s retry: a Warning for the waits no deadline
+// ends.
+func (r *NodeReconciler) evacuateRefused(n *v1.AerolNode, reason, msg string) {
+	prev := meta.FindStatusCondition(n.Status.Conditions, CondEvacuateRefused)
+	changed := prev == nil || prev.Reason != reason
+	meta.SetStatusCondition(&n.Status.Conditions, metav1.Condition{Type: CondEvacuateRefused, Status: metav1.ConditionTrue,
+		Reason: reason, Message: msg, ObservedGeneration: n.Generation})
+	if !changed || r.Recorder == nil {
+		return
+	}
+	typ := corev1.EventTypeNormal
+	if reason == refusedViewsDisagree || reason == refusedPastDeadline {
+		typ = corev1.EventTypeWarning
+	}
+	r.Recorder.Event(n, typ, CondEvacuateRefused, msg)
+}
+
+// lastOwned is the best count of what a worker the cluster no longer lists
+// still owns, for status and events only: a 404 carries no count. It is the
+// last owned count the operator read in this decommission, the leader's
+// from an evacuate pass or the drain window's own read, both kept in
+// d.Remaining; before either, the running count the worker last reported
+// (Status.Sandboxes, up to statusEvery old, and running, not owned).
+func lastOwned(n *v1.AerolNode, d *v1.DecommissionStatus) int {
+	if d.Remaining > 0 || d.Moved > 0 {
+		return int(d.Remaining)
+	}
+	return int(n.Status.Sandboxes)
+}
+
+// sawInCluster records that the cluster answered for the node as a
+// member, where no node read did: the leader answered an evacuate pass,
+// which it refuses (409) for a node its gossip does not see alive. Without
+// it, a worker marked before its first observe pass, whose drain window
+// read missed it (the answering server's member list lagged its join by up
+// to one refresh) and that died after a pass reported its sandboxes, read
+// as never joined, and the 404 ended its moves before the deadline
+// (#1880). The counters stay as they were: a pass has none of them.
+func (r *NodeReconciler) sawInCluster(n *v1.AerolNode) {
+	if n.Status.LastUpdated.IsZero() {
+		n.Status.LastUpdated = metav1.NewTime(r.now())
+	}
+}
+
+// showsJoined reports an answer only a node that joined the cluster gets:
+// alive in gossip, or owning sandboxes. A server since #1880 also answers,
+// not alive and owning nothing, for a node it knows only by a cordon's
+// drain mark, which the operator writes before it ever saw the node.
+func showsJoined(node aerolapi.Node) bool { return node.Alive || node.SandboxesOwned > 0 }
 
 // decommission carries one worker's decommission one step further.
 func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod, api AerolAPI) (ctrl.Result, error) {
@@ -240,10 +368,21 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 		}
 	}
 	if run == nil && now.Before(d.DrainUntil.Time) && !d.NodeDeleted && !moved {
-		if node, err := api.GetNode(ctx, n.Name); (err == nil && node.SandboxesOwned == 0) || aerolapi.IsStatus(err, http.StatusNotFound) {
+		node, err := api.GetNode(ctx, n.Name)
+		if err == nil && showsJoined(node) {
+			// The operator's record that it saw the node in the cluster,
+			// which a worker marked before its first observe pass would
+			// otherwise never get (#1880), and what it owns now: lastOwned's
+			// count, should the cluster stop listing it.
+			r.recordCounters(n, pod, node)
+			d.Remaining = int32(node.SandboxesOwned)
+		}
+		if (err == nil && node.SandboxesOwned == 0) || aerolapi.IsStatus(err, http.StatusNotFound) {
 			// Nothing to wait for: it owns nothing, or it never joined
 			// (a worker whose pod never got a machine) and so owns
-			// nothing either.
+			// nothing either. A 404 from a server older than #1880 may
+			// also be a dead worker that still owns sandboxes; the
+			// evacuate's 409 then waits for its deadline (movesEnded).
 			d.DrainUntil = metav1.NewTime(now)
 		} else {
 			r.setState(n, v1.StateDraining, "drain window until "+d.DrainUntil.UTC().Format(time.RFC3339))
@@ -275,14 +414,17 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 		case aerolapi.IsStatus(err, http.StatusNotFound):
 			res.Done = true
 		case aerolapi.IsStatus(err, http.StatusConflict):
-			left, done := movesEnded(ctx, api, n, !now.Before(d.Deadline.Time))
+			left, done := r.movesEnded(ctx, api, n, d, err, now)
 			if !done {
 				return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 			}
 			res.Done, res.Remaining = true, left
 		case err != nil:
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		default:
+			r.sawInCluster(n)
 		}
+		meta.RemoveStatusCondition(&n.Status.Conditions, CondEvacuateRefused)
 		d.Moved += int32(len(res.Moved))
 		d.Remaining = int32(res.RemainingMovable + res.Remaining)
 		r.progressEvent(n, before, d)

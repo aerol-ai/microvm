@@ -82,6 +82,10 @@ type fakeAPI struct {
 	// one (the servers send it; names alone carry the operator's).
 	liveCreated map[string]time.Time
 	listErr     error
+
+	// nodeErr, when set, answers every GetNode: a server that cannot be
+	// reached, or a leader change.
+	nodeErr error
 }
 
 // tokenCall is one token-route call, or one client made (op "client").
@@ -203,6 +207,9 @@ func (f *fakeAPI) MintJoinToken(_ context.Context, role, _, by string) (aerolapi
 func (f *fakeAPI) GetNode(_ context.Context, id string) (aerolapi.Node, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.nodeErr != nil {
+		return aerolapi.Node{}, f.nodeErr
+	}
 	n, ok := f.nodes[id]
 	if !ok {
 		return aerolapi.Node{}, &aerolapi.Error{Status: http.StatusNotFound, Reason: "unknown node"}

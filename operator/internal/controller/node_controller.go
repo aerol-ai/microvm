@@ -542,15 +542,41 @@ func (r *NodeReconciler) observe(ctx context.Context, c *v1.AerolCluster, n *v1.
 			_ = client.IgnoreNotFound(r.Delete(ctx, &s))
 		}
 	}
-	if r.now().Sub(n.Status.LastUpdated.Time) >= statusEvery {
-		n.Status.Version = node.Version
-		n.Status.Sandboxes = int32(node.SandboxesRunning)
-		n.Status.FreeCPU = fmt.Sprintf("%.1f", node.Capacity.FreeCPU())
-		n.Status.FreeMemory = fmt.Sprintf("%dMi", node.Capacity.FreeMemoryMB())
-		n.Status.AgentImage, n.Status.AgentImageID = containerImage(pod, AgentContainer)
-		n.Status.LastUpdated = metav1.NewTime(r.now())
-	}
+	r.recordCounters(n, pod, node)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+}
+
+// recordCounters writes what the cluster answered for the node into its
+// status, at most once per statusEvery (G4). LastUpdated set is the
+// operator's record that it saw the node in the cluster, and a decommission
+// reads a zero as "never joined, owns nothing" (movesEnded). So only an
+// answer that shows the node was a member comes here: observe's, and a
+// decommission's own read of a node it shows joined, since a worker marked
+// before its first observe pass never reaches observe (#1880).
+// sawInCluster is the one other writer.
+//
+// observe takes every answer, as it always did. Since #1880 a server also
+// answers for a node gossip does not list when the FSM has a drain mark of
+// it, which alone does not show it joined; but the operator cordons a
+// worker only in its decommission, which never returns to observe, so only
+// a hand-made `aerolvm cordon` of a worker that never joined gets here.
+//
+// A node gossip dropped is answered from the FSM alone, with no version: the
+// last one stays, as it did while such a node was a 404.
+func (r *NodeReconciler) recordCounters(n *v1.AerolNode, pod *corev1.Pod, node aerolapi.Node) {
+	if r.now().Sub(n.Status.LastUpdated.Time) < statusEvery {
+		return
+	}
+	if node.Version != "" {
+		n.Status.Version = node.Version
+	}
+	n.Status.Sandboxes = int32(node.SandboxesRunning)
+	n.Status.FreeCPU = fmt.Sprintf("%.1f", node.Capacity.FreeCPU())
+	n.Status.FreeMemory = fmt.Sprintf("%dMi", node.Capacity.FreeMemoryMB())
+	if pod != nil {
+		n.Status.AgentImage, n.Status.AgentImageID = containerImage(pod, AgentContainer)
+	}
+	n.Status.LastUpdated = metav1.NewTime(r.now())
 }
 
 func agentReady(pod *corev1.Pod) bool {
@@ -786,6 +812,12 @@ func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI
 	node, err := api.GetNode(ctx, n.Name)
 	switch {
 	case aerolapi.IsStatus(err, http.StatusNotFound):
+		// No trace of it left in the cluster. A server from before #1880
+		// also answers 404 for a dead node that still owns sandboxes (gossip
+		// drops it within about 5 s; the FSM keeps them), and the delete
+		// below then hands them over as the failover would, a little
+		// sooner. Its pod is gone, so it is not coming back. A newer server
+		// answers that node not alive with its count: the case below.
 	case err != nil:
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	case node.Alive:
