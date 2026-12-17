@@ -93,18 +93,14 @@ func (s *Service) checkpointWasmSandbox(ctx context.Context, host wasmruntime.Ch
 		)
 		_ = s.store.UpdateWasmCheckpoint(ctx, sandbox.ID, sandbox.AuditIncarnationID,
 			string(models.SandboxStatusPassivateFailed), "", sandbox.CloneGeneration, err.Error())
-		if s.admitter != nil {
-			s.admitter.Release(sandbox.ID)
-		}
+		s.releaseSlot(sandbox)
 		return nil
 	}
 	if err := s.store.UpdateWasmCheckpoint(ctx, sandbox.ID, sandbox.AuditIncarnationID,
 		string(models.SandboxStatusPassivated), path, gen, ""); err != nil {
 		return err
 	}
-	if s.admitter != nil {
-		s.admitter.Release(sandbox.ID)
-	}
+	s.releaseSlot(sandbox)
 	s.logger.Info("wasm sandbox passivated",
 		"sandbox_id", sandbox.ID,
 		"checkpoint", path,

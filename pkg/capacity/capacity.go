@@ -173,6 +173,18 @@ type Request struct {
 	// It crosses the agent's select-placement RPC as part of this struct, so
 	// it keeps a JSON name a control plane can read.
 	Labels map[string]string `json:"Labels,omitempty"`
+	// Owner names the lifetime a reservation belongs to: one create-to-
+	// destroy run of a sandbox ID (its audit incarnation). An ID is reused
+	// (an Idempotency-Key retry after a delete, a failover recreate), and a
+	// path still holding an older lifetime's view (a destroy that has just
+	// deleted the row, a reconcile pass's listing, a resize) must not
+	// release, replace or resize the newer lifetime's slot (#1881). Reserve,
+	// Readmit and ReleaseFor act only on a reservation the same owner holds,
+	// or one that names none (a row from before incarnations, a warm slot).
+	// Empty names no lifetime. Set only by the node's own admission calls
+	// (internal/service); placement requests leave it empty, and JSON
+	// drops it.
+	Owner string `json:"-"`
 }
 
 // Snapshot is a read-only view of admitter state, suitable for an HTTP
@@ -795,8 +807,10 @@ func DetectHost() (HostInfo, error) {
 // with reasons attached; no reservation is made.
 //
 // Callers that fail downstream (e.g. docker create errors) must call Release
-// to free the reservation. Reserve is idempotent per sandboxID — re-admitting
-// the same ID overwrites the prior reservation.
+// to free the reservation. Re-admitting an ID overwrites its reservation,
+// whatever lifetime held it: Admit is for a caller that knows its lifetime
+// is the ID's current one (a start under the lifecycle lock, a create that
+// proved the ID free). A resize, which knows only what it read, uses Readmit.
 //
 // A real create (any ID but park:*) that fails only on the CPU, memory or disk
 // budget, by no more than parked warm slots hold, reclaims enough slots and is
@@ -806,12 +820,34 @@ func DetectHost() (HostInfo, error) {
 // against a pool that keeps re-parking. It fires only when the host is
 // otherwise full, so a create that fits pays nothing for it.
 func (a *Admitter) Admit(sandboxID string, req Request) error {
-	return a.admit(sandboxID, req, false)
+	return a.admit(sandboxID, req, admitReplace)
 }
 
 // errReservationHeld is admitOnce's refusal, for AdmitOwned, of an ID that
 // already holds a reservation.
 var errReservationHeld = errors.New("capacity: sandbox id already holds a reservation")
+
+// ErrHeldByAnotherLifetime is Readmit's refusal: the ID's reservation belongs
+// to another lifetime of the sandbox ID than the caller's (Request.Owner).
+var ErrHeldByAnotherLifetime = errors.New("capacity: sandbox id is held by another lifetime")
+
+// admitMode is what admitOnce does with an ID that already holds a
+// reservation.
+type admitMode int
+
+const (
+	admitReplace  admitMode = iota // Admit: overwrite it
+	admitOnlyNew                   // AdmitOwned: keep it, errReservationHeld
+	admitSameLife                  // Readmit: overwrite only the caller's own lifetime's
+)
+
+// heldBy reports whether a reservation is owner's to change: it names that
+// lifetime, or none. A reservation that names none predates lifetimes (a row
+// written before incarnations, a warm slot), and anyone may change it, as
+// before #1881.
+func heldBy(r Request, owner string) bool {
+	return r.Owner == "" || r.Owner == owner
+}
 
 // AdmitOwned is Admit for a create, which must know whether the reservation
 // is its own to release. An ID that already holds a reservation (its live
@@ -820,15 +856,25 @@ var errReservationHeld = errors.New("capacity: sandbox id already holds a reserv
 // owned is false: the caller did not make it, and its rollback must not
 // Release it. Otherwise it is Admit, and owned is true once admitted.
 func (a *Admitter) AdmitOwned(sandboxID string, req Request) (owned bool, err error) {
-	err = a.admit(sandboxID, req, true)
+	err = a.admit(sandboxID, req, admitOnlyNew)
 	if errors.Is(err, errReservationHeld) {
 		return false, nil
 	}
 	return err == nil, err
 }
 
-func (a *Admitter) admit(sandboxID string, req Request, onlyNew bool) error {
-	slots, err := a.admitOnce(sandboxID, req, onlyNew)
+// Readmit is Admit for a resize: it re-admits req.Owner's reservation at a
+// new size, or admits one for an ID that holds none. A resize holds no
+// lifecycle lock, so the sandbox it read may have been destroyed and its ID
+// created again since: an ID held by another lifetime keeps its reservation
+// untouched, and Readmit answers ErrHeldByAnotherLifetime, under the same
+// lock as the overwrite.
+func (a *Admitter) Readmit(sandboxID string, req Request) error {
+	return a.admit(sandboxID, req, admitSameLife)
+}
+
+func (a *Admitter) admit(sandboxID string, req Request, mode admitMode) error {
+	slots, err := a.admitOnce(sandboxID, req, mode)
 	for round := 0; err != nil && slots > 0 && round < 2; round++ {
 		a.mu.Lock()
 		reclaimers := append([]ParkReclaimer(nil), a.reclaimers...)
@@ -843,24 +889,28 @@ func (a *Admitter) admit(sandboxID string, req Request, onlyNew bool) error {
 		if freed == 0 {
 			return err
 		}
-		slots, err = a.admitOnce(sandboxID, req, onlyNew)
+		slots, err = a.admitOnce(sandboxID, req, mode)
 	}
 	return err
 }
 
 // admitOnce is one locked admission pass. On a budget-only failure it also
 // returns how many parked slots would cover the shortfall (0 when parked
-// capacity cannot, or the failure is not a budget one). onlyNew refuses an ID
-// that already holds a reservation with errReservationHeld, under the same
-// lock as the check, so two AdmitOwned calls for one ID cannot both own it.
-func (a *Admitter) admitOnce(sandboxID string, req Request, onlyNew bool) (int, error) {
+// capacity cannot, or the failure is not a budget one). mode says what an ID
+// that already holds a reservation gets; it is decided under the same lock as
+// the check, so two AdmitOwned calls for one ID cannot both own it, and a
+// Readmit cannot overwrite a lifetime that took the ID after its check.
+func (a *Admitter) admitOnce(sandboxID string, req Request, mode admitMode) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	// Reservation check — what the future state would be if we accept.
 	prior, exists := a.reservations[sandboxID]
-	if exists && onlyNew {
+	switch {
+	case exists && mode == admitOnlyNew:
 		return 0, errReservationHeld
+	case exists && mode == admitSameLife && !heldBy(prior, req.Owner):
+		return 0, ErrHeldByAnotherLifetime
 	}
 	projectedCPU := a.totalCPU + req.CPU
 	projectedMem := a.totalMemMB + req.MemoryMB
@@ -972,8 +1022,9 @@ func (a *Admitter) admitOnce(sandboxID string, req Request, onlyNew bool) (int, 
 	// Only a new reservation (a create, a warm slot, a stopped sandbox
 	// starting) meets the disk floor. Re-admitting an ID that holds one is a
 	// resize or an idempotent retry of a sandbox already on the disk;
-	// refusing it would not stop one byte being written.
-	if !exists {
+	// refusing it would not stop one byte being written. A create that takes
+	// over a slot an older lifetime of its ID left is new to the disk.
+	if !exists || !heldBy(prior, req.Owner) {
 		if reason := a.diskFloorReason(a.disk); reason != "" {
 			reasons = append(reasons, reason)
 		}
@@ -1041,30 +1092,64 @@ func (a *Admitter) parkedSlotsCoveringLocked(over Request, slotsOver int) int {
 	return 0
 }
 
-// Release frees the reservation for sandboxID. Safe to call for unknown IDs.
+// Release frees the reservation for sandboxID, whoever holds it. Safe to call
+// for unknown IDs. For the warm pool's park:* slots and tests; a sandbox's
+// own paths release with ReleaseFor.
 func (a *Admitter) Release(sandboxID string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	prior, ok := a.reservations[sandboxID]
-	if !ok {
-		return
+	if prior, ok := a.reservations[sandboxID]; ok {
+		a.releaseLocked(sandboxID, prior)
 	}
+}
+
+// ReleaseFor frees sandboxID's reservation only if owner's lifetime holds it
+// (or it names none). A path that acts for an older lifetime of the ID — a
+// destroy whose row delete a new create of the ID followed — leaves the newer
+// lifetime's reservation alone.
+func (a *Admitter) ReleaseFor(sandboxID, owner string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if prior, ok := a.reservations[sandboxID]; ok && heldBy(prior, owner) {
+		a.releaseLocked(sandboxID, prior)
+	}
+}
+
+func (a *Admitter) releaseLocked(sandboxID string, prior Request) {
 	delete(a.reservations, sandboxID)
 	a.subtractLocked(sandboxID, prior)
 	delete(a.reclaimable, sandboxID)
 }
 
-// Reserve records a reservation without running admission checks. Use this on
-// startup to replay existing sandboxes from persistent state. Subsequent
-// Admit calls see the replayed reservations as already-counted.
+// Reserve records a reservation without running admission checks: the
+// sandbox already runs. Use this on startup to replay existing sandboxes
+// from persistent state. Subsequent Admit calls see the replayed reservations
+// as already-counted. An ID another lifetime holds (req.Owner differs) keeps
+// its reservation: the caller read an older lifetime's row.
 func (a *Admitter) Reserve(sandboxID string, req Request) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if prior, ok := a.reservations[sandboxID]; ok {
+		if !heldBy(prior, req.Owner) {
+			return
+		}
 		a.subtractLocked(sandboxID, prior)
 	}
 	a.reservations[sandboxID] = req
 	a.addLocked(sandboxID, req)
+}
+
+// Rebind hands sandboxID's reservation from owner from to owner to, if from
+// holds it. A create admits before it knows the lifetime its row will carry,
+// under a name no row carries, and renames it just before the row is written,
+// so every later path finds the reservation under the row's lifetime.
+func (a *Admitter) Rebind(sandboxID, from, to string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if prior, ok := a.reservations[sandboxID]; ok && prior.Owner == from {
+		prior.Owner = to
+		a.reservations[sandboxID] = prior
+	}
 }
 
 // Snapshot returns a point-in-time view. Includes a CanAdmit answer for a

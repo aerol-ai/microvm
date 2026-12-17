@@ -283,9 +283,7 @@ func (s *Service) markSandboxStopped(ctx context.Context, sandbox *models.Sandbo
 	// sandbox is destroyed. handleStartEvent re-Reserves on the way back up
 	// (out-of-band `docker start`), and the API StartSandbox path calls
 	// Admit. Idempotent if a concurrent Stop API call also released.
-	if s.admitter != nil {
-		s.admitter.Release(sandbox.ID)
-	}
+	s.releaseSlot(sandbox)
 
 	// Tear down routes and per-IP netrules best-effort. Caddy upsert/delete
 	// helpers and netrules.ClearBlockAllEgress are all idempotent. The
@@ -472,9 +470,7 @@ func (s *Service) handleDestroyEvent(ctx context.Context, sandbox *models.Sandbo
 	s.runStarts.forget(sandbox.ID)
 	s.conversions.forget(sandbox.ID)
 	s.finishSandboxVolumeDeletes(ctx, sandbox.ID, dwsVolumes)
-	if s.admitter != nil {
-		s.admitter.Release(sandbox.ID)
-	}
+	s.releaseSlot(sandbox)
 	if !s.isWasmSandbox(sandbox) {
 		s.schedulePendingImageGC(ctx, models.SandboxEngine(sandbox), sandbox.Image)
 	}
