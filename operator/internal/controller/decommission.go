@@ -180,12 +180,15 @@ const (
 	// refusedNotAlive: dead, or gone from gossip after it joined; the wait
 	// ends at the deadline.
 	refusedNotAlive = "NotAlive"
-	// refusedViewsDisagree: the leader sees it dead, the server that
-	// answered sees it alive.
+	// refusedViewsDisagree: the leader sees it dead, a server sees or saw
+	// it alive.
 	refusedViewsDisagree = "GossipViewsDisagree"
-	// refusedPastDeadline: a wait on a live worker that outlived its
-	// deadline. Only a dead worker's wait ends at the deadline.
-	refusedPastDeadline = "PastDeadline"
+	// The two waits a deadline does not end, once they outlive it. Each
+	// keeps its own name past the deadline: a disagreement holds (see
+	// viewsDisagreed), a not-drained wait does not.
+	refusedNotDrainedPastDeadline    = refusedNotDrained + pastDeadlineSuffix
+	refusedViewsDisagreePastDeadline = refusedViewsDisagree + pastDeadlineSuffix
+	pastDeadlineSuffix               = "PastDeadline"
 )
 
 // movesEnded says whether a worker whose evacuate was refused (409: not
@@ -229,6 +232,15 @@ const (
 //     nothing stranded. Until then the EvacuateRefused condition and a
 //     Warning Event say why it waits, and another once it outlives its
 //     deadline.
+//   - The disagreement holds: once seen, a later answer that has the
+//     worker dead is still a disagreement (viewsDisagreed). The operator
+//     reads through the API Service, so the next answer may come from a
+//     server whose gossip agrees with the leader's; judged per answer, the
+//     reason flipped (one Event per flip), and past the deadline the first
+//     dead answer ended the moves while another server saw the worker
+//     alive (#1887 review). A 404 is the one answer it does not hold: a
+//     server from before #1880 answers 404 for a dead worker, so holding
+//     it could wait for good once every server sees the worker dead.
 func (r *NodeReconciler) movesEnded(ctx context.Context, api AerolAPI, n *v1.AerolNode, d *v1.DecommissionStatus, refusal error, now time.Time) (int, bool) {
 	pastDeadline := !now.Before(d.Deadline.Time)
 	deadline := d.Deadline.UTC().Format(time.RFC3339)
@@ -237,7 +249,7 @@ func (r *NodeReconciler) movesEnded(ctx context.Context, api AerolAPI, n *v1.Aer
 	// why only while it holds: an ending clears the condition.
 	wait := func(reason, msg string) (int, bool) {
 		if pastDeadline {
-			reason, msg = refusedPastDeadline, "past its deadline "+deadline+": "+msg
+			reason, msg = reason+pastDeadlineSuffix, "past its deadline "+deadline+": "+msg
 		}
 		r.evacuateRefused(n, reason, msg)
 		return 0, false
@@ -250,9 +262,13 @@ func (r *NodeReconciler) movesEnded(ctx context.Context, api AerolAPI, n *v1.Aer
 	}
 	node, err := api.GetNode(ctx, n.Name)
 	unknown := aerolapi.IsStatus(err, http.StatusNotFound)
+	disagree := r.viewsDisagreed(n, d, now)
 	switch {
 	case n.Status.LastUpdated.IsZero() && (unknown || (err == nil && !node.Alive && node.SandboxesOwned == 0)):
 		return 0, true
+	case unknown && disagree:
+		// Not held (see above), but the reason stays: no flip, no Event.
+		return untilDeadline(refusedViewsDisagree, "the server that answered no longer lists it, though a server saw it alive", lastOwned(n, d))
 	case unknown:
 		return untilDeadline(refusedNotAlive, "the cluster no longer lists it, though it joined: it may come back", lastOwned(n, d))
 	case err != nil:
@@ -260,12 +276,12 @@ func (r *NodeReconciler) movesEnded(ctx context.Context, api AerolAPI, n *v1.Aer
 		return 0, false
 	case node.Alive && !refusedAsNotAlive(refusal):
 		return wait(refusedNotDrained, "the leader will not move its sandboxes before it is cordoned; cordoning it again")
-	case node.Alive && node.SandboxesOwned > 0:
-		return wait(refusedViewsDisagree, fmt.Sprintf("the leader sees it dead and will not move its %d sandboxes, while the server that answered sees it alive. "+
+	case (node.Alive || disagree) && node.SandboxesOwned > 0:
+		return wait(refusedViewsDisagree, fmt.Sprintf("the leader sees it dead and will not move its %d sandboxes, while a server sees or saw it alive. "+
 			"It is not deleted while a server sees it alive: the leader may be the one cut off from it. The wait ends when the views agree, "+
 			"or once the leader's dead-owner failover has moved what it owns and the deadline %s has passed", node.SandboxesOwned, deadline))
-	case node.Alive:
-		return untilDeadline(refusedViewsDisagree, "the leader sees it dead, while the server that answered sees it alive; it owns nothing now", 0)
+	case node.Alive || disagree:
+		return untilDeadline(refusedViewsDisagree, "the leader sees it dead, while a server sees or saw it alive; it owns nothing now", 0)
 	default:
 		return untilDeadline(refusedNotAlive, fmt.Sprintf("gossip sees it dead with %d sandboxes: it may come back", node.SandboxesOwned), node.SandboxesOwned)
 	}
@@ -283,20 +299,43 @@ func refusedAsNotAlive(err error) bool {
 // evacuateRefused shows why the decommission waits on a refused evacuate,
 // as the EvacuateRefused condition. Its Event goes out when the reason
 // changes, not at each 15 s retry: a Warning for the waits no deadline
-// ends.
+// ends. Its LastTransitionTime is when the refusals began (the operator's
+// clock, so tests can move it): a reason change keeps it, as the status
+// stays True.
 func (r *NodeReconciler) evacuateRefused(n *v1.AerolNode, reason, msg string) {
 	prev := meta.FindStatusCondition(n.Status.Conditions, CondEvacuateRefused)
 	changed := prev == nil || prev.Reason != reason
 	meta.SetStatusCondition(&n.Status.Conditions, metav1.Condition{Type: CondEvacuateRefused, Status: metav1.ConditionTrue,
-		Reason: reason, Message: msg, ObservedGeneration: n.Generation})
+		Reason: reason, Message: msg, ObservedGeneration: n.Generation, LastTransitionTime: metav1.NewTime(r.now())})
 	if !changed || r.Recorder == nil {
 		return
 	}
 	typ := corev1.EventTypeNormal
-	if reason == refusedViewsDisagree || reason == refusedPastDeadline {
+	if reason == refusedViewsDisagree || strings.HasSuffix(reason, pastDeadlineSuffix) {
 		typ = corev1.EventTypeWarning
 	}
 	r.Recorder.Event(n, typ, CondEvacuateRefused, msg)
+}
+
+// viewsDisagreed reports a disagreement an earlier answer showed, which
+// movesEnded holds to while the worker still owns sandboxes: the
+// EvacuateRefused reason says it. The hold ends lostFailoverBound past the
+// deadline, or past the start of refusals that began after it. By then
+// the leader, which refused the worker as dead, has had its failover, and
+// what the worker still owns the failover will not move (a deleting
+// placement with no lifetime ID); holding for that would wait for good,
+// as lost() did (#1887 review). An answer that has the worker alive still
+// holds it after that: that is the alive answer's own wait, not this hold.
+func (r *NodeReconciler) viewsDisagreed(n *v1.AerolNode, d *v1.DecommissionStatus, now time.Time) bool {
+	c := meta.FindStatusCondition(n.Status.Conditions, CondEvacuateRefused)
+	if c == nil || (c.Reason != refusedViewsDisagree && c.Reason != refusedViewsDisagreePastDeadline) {
+		return false
+	}
+	from := d.Deadline.Time
+	if c.LastTransitionTime.After(from) {
+		from = c.LastTransitionTime.Time
+	}
+	return now.Before(from.Add(lostFailoverBound))
 }
 
 // lastOwned is the best count of what a worker the cluster no longer lists
@@ -409,7 +448,9 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 		res, err := run.res, run.err
 		switch {
 		case aerolapi.IsStatus(err, http.StatusConflict) && pod == nil:
-			// Not alive and no pod: the dead-owner failover has it.
+			// Not alive and no pod: the dead-owner failover has it. The
+			// refusal is no longer what it waits for; lost() says what is.
+			meta.RemoveStatusCondition(&n.Status.Conditions, CondEvacuateRefused)
 			return r.lost(ctx, n, api)
 		case aerolapi.IsStatus(err, http.StatusNotFound):
 			res.Done = true

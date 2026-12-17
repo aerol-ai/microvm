@@ -392,6 +392,35 @@ func TestDecommissionWaitsWhenARefusedWorkerCannotBeRead(t *testing.T) {
 	}
 }
 
+// A decommissioning worker whose pod goes while the leader refuses its
+// evacuate is lost(): the dead-owner failover has it. The refusal's
+// condition goes with it; lost() says what it waits for now (#1887 review).
+func TestDecommissionOfARefusedWorkerWhosePodWent(t *testing.T) {
+	c := bootstrapped(testCluster())
+	n := node("prod-general-ppppp", v1.RoleWorker, "general", "z-a")
+	g := newNodeRig(t, c, n, machine("m1"))
+	decommissioning(t, g, n.Name)
+	g.api.mu.Lock()
+	g.api.nodes[n.Name] = aerolapi.Node{SandboxesOwned: 2}
+	g.api.mu.Unlock()
+	g.api.evacuateLikeTheServer()
+	g.reconcile(n.Name)
+	if cond := meta.FindStatusCondition(g.node(n.Name).Status.Conditions, CondEvacuateRefused); cond == nil || cond.Reason != refusedNotAlive {
+		t.Fatalf("condition %+v, want reason %s", cond, refusedNotAlive)
+	}
+	if err := g.cl.Delete(context.Background(), g.pod(testWorkerNS, n.Name)); err != nil {
+		t.Fatal(err)
+	}
+	g.reconcile(n.Name)
+	got := g.node(n.Name)
+	if got == nil || got.Status.State != v1.StateDead || len(g.api.deleted) != 0 {
+		t.Fatalf("after the pod went: deleted %v, AerolNode %+v", g.api.deleted, got)
+	}
+	if meta.FindStatusCondition(got.Status.Conditions, CondEvacuateRefused) != nil || meta.FindStatusCondition(got.Status.Conditions, CondAwaitingFailover) == nil {
+		t.Fatalf("conditions %+v, want only %s", got.Status.Conditions, CondAwaitingFailover)
+	}
+}
+
 // What a decommission reports as left on a worker the cluster answers 404
 // for, which carries no count (#1880): the last owned count it read in this
 // decommission, else the running count the worker last reported.

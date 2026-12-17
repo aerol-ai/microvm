@@ -437,6 +437,82 @@ func TestNodeMachineGoneThenRemoved(t *testing.T) {
 	}
 }
 
+// A lost worker that gossip sees dead, but whose sandboxes the failover
+// never all moves (a deleting placement with no lifetime ID cannot take the
+// exact delete), is not Dead for good: lostFailoverBound after lost() first
+// saw it so, it leaves the cluster anyway, unforced. Alive again in between
+// starts the bound over (#1887 review).
+func TestLostWorkerTheFailoverDoesNotEmpty(t *testing.T) {
+	c := bootstrapped(testCluster())
+	n := node("prod-general-ooooo", v1.RoleWorker, "general", "z-a")
+	g := newNodeRig(t, c, n, machine("m1"))
+	g.reconcile(n.Name)
+	p := g.pod(testWorkerNS, n.Name)
+	g.running(p, "m1", true)
+	answer := func(node aerolapi.Node) {
+		g.api.mu.Lock()
+		defer g.api.mu.Unlock()
+		g.api.nodes[n.Name] = node
+	}
+	deleted := func() []bool {
+		g.api.mu.Lock()
+		defer g.api.mu.Unlock()
+		return append([]bool(nil), g.api.deleteForced...)
+	}
+	answer(aerolapi.Node{Alive: true, SandboxesOwned: 2})
+	g.reconcile(n.Name)
+	if err := g.cl.Delete(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	dead := aerolapi.Node{SandboxesOwned: 2}
+	// waits checks one pass that must keep waiting, with the bound counted
+	// from since.
+	waits := func(at string, since time.Time) {
+		t.Helper()
+		g.reconcile(n.Name)
+		got := g.node(n.Name)
+		if got == nil || len(deleted()) != 0 || got.Status.State != v1.StateDead {
+			t.Fatalf("%s: deleted %v, AerolNode %v", at, deleted(), got != nil)
+		}
+		cond := meta.FindStatusCondition(got.Status.Conditions, CondAwaitingFailover)
+		if cond == nil || !cond.LastTransitionTime.Time.Equal(since) {
+			t.Fatalf("%s: condition %+v, want one since %s", at, cond, since)
+		}
+	}
+	answer(dead)
+	first := g.now
+	waits("first seen dead", first)
+	g.now = first.Add(lostFailoverBound - time.Second)
+	waits("just inside the bound", first)
+
+	answer(aerolapi.Node{Alive: true, SandboxesOwned: 2}) // a partition: it was alive all along
+	g.reconcile(n.Name)
+	if got := g.node(n.Name); meta.FindStatusCondition(got.Status.Conditions, CondAwaitingFailover) != nil || len(deleted()) != 0 {
+		t.Fatalf("alive again: deleted %v, conditions %+v", deleted(), got.Status.Conditions)
+	}
+	answer(dead)
+	g.now = g.now.Add(time.Second)
+	again := g.now
+	waits("dead again", again)
+	g.now = again.Add(lostFailoverBound - time.Second)
+	waits("past the first bound, inside the second", again)
+
+	g.events()
+	g.now = again.Add(lostFailoverBound)
+	g.reconcile(n.Name)
+	got := g.node(n.Name)
+	if d := deleted(); len(d) != 1 || d[0] || got == nil || got.Status.State != v1.StateRemoved {
+		t.Fatalf("at the bound: deleted (forced) %v, AerolNode %v", d, got != nil)
+	}
+	if ev := g.events(); !strings.Contains(ev, "Warning FailoverIncomplete") || !strings.Contains(ev, "still owns 2 sandboxes") {
+		t.Fatalf("events = %q, want the FailoverIncomplete Warning", ev)
+	}
+	g.reconcile(n.Name)
+	if g.node(n.Name) != nil {
+		t.Fatal("removed AerolNode kept")
+	}
+}
+
 // The machine is cordoned: the worker decommissions, waits its drain
 // window, moves what it can, and leaves.
 func TestNodeDecommission(t *testing.T) {
@@ -569,7 +645,7 @@ func TestDecommissionOfAWorkerTheLeaderWillNotEvacuate(t *testing.T) {
 	}{
 		{name: "dead in gossip", node: aerolapi.Node{SandboxesOwned: 2}, reason: "cluster: the node is not alive", goneAtDeadline: true, wantRemaining: 2, waiting: refusedNotAlive},
 		{name: "dropped from gossip: 404", forgotten: true, reason: "cluster: the node is not alive", goneAtDeadline: true, wantRemaining: 4, waiting: refusedNotAlive},
-		{name: "alive, not drained", node: aerolapi.Node{Alive: true, SandboxesOwned: 2}, reason: "cluster: node is not drained", waiting: refusedNotDrained, past: refusedPastDeadline},
+		{name: "alive, not drained", node: aerolapi.Node{Alive: true, SandboxesOwned: 2}, reason: "cluster: node is not drained", waiting: refusedNotDrained, past: refusedNotDrainedPastDeadline},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := bootstrapped(testCluster())
@@ -750,7 +826,7 @@ func TestDecommissionWhileGossipViewsDisagree(t *testing.T) {
 	if got := reason(); got != refusedViewsDisagree {
 		t.Fatalf("condition reason %q, want %s", got, refusedViewsDisagree)
 	}
-	if ev := g.events(); strings.Count(ev, "Warning "+CondEvacuateRefused) != 1 || !strings.Contains(ev, "server that answered sees it alive") {
+	if ev := g.events(); strings.Count(ev, "Warning "+CondEvacuateRefused) != 1 || !strings.Contains(ev, "a server sees or saw it alive") {
 		t.Fatalf("events over 3 passes = %q, want one Warning", ev)
 	}
 
@@ -761,8 +837,8 @@ func TestDecommissionWhileGossipViewsDisagree(t *testing.T) {
 	if deleted() != 0 || g.pod(testWorkerNS, n.Name) == nil {
 		t.Fatal("deleted past the deadline while a server sees it alive with sandboxes")
 	}
-	if got := reason(); got != refusedPastDeadline {
-		t.Fatalf("condition reason %q, want %s", got, refusedPastDeadline)
+	if got := reason(); got != refusedViewsDisagreePastDeadline {
+		t.Fatalf("condition reason %q, want %s", got, refusedViewsDisagreePastDeadline)
 	}
 	if ev := g.events(); strings.Count(ev, "Warning "+CondEvacuateRefused+" past its deadline") != 1 {
 		t.Fatalf("events past the deadline = %q, want one Warning", ev)
@@ -813,6 +889,137 @@ func TestDecommissionWhileGossipViewsDisagreeOnAnEmptyWorker(t *testing.T) {
 	got := g.node(n.Name)
 	if got.Status.State != v1.StateRemoved || meta.FindStatusCondition(got.Status.Conditions, CondEvacuateRefused) != nil {
 		t.Fatalf("state %s, conditions %+v", got.Status.State, got.Status.Conditions)
+	}
+}
+
+// The operator reads through the API Service, so while the leader refuses
+// a worker as dead, one server may answer it alive and the next dead, or
+// not list it. Once a disagreement is seen it holds: the reason does not
+// flip (one Warning before the deadline, one past it), and a dead answer
+// past the deadline does not end the moves while the worker owns
+// sandboxes. They end once an answer shows it owns nothing, or
+// lostFailoverBound past the deadline, when the leader's failover has had
+// its time (#1887 review).
+func TestDecommissionWhileServersAnswerAliveAndDead(t *testing.T) {
+	alive := &aerolapi.Node{Alive: true, SandboxesOwned: 2}
+	dead := &aerolapi.Node{SandboxesOwned: 2}
+	for _, tc := range []struct {
+		name string
+		// after is how long past the deadline the last answer comes.
+		after time.Duration
+		last  *aerolapi.Node
+		left  int32
+	}{
+		{name: "an answer shows it owns nothing", after: time.Minute, last: &aerolapi.Node{}, left: 0},
+		{name: "the failover bound passes", after: lostFailoverBound, last: dead, left: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := bootstrapped(testCluster())
+			n := node("prod-general-qqqqq", v1.RoleWorker, "general", "z-a")
+			g := newNodeRig(t, c, n, machine("m1"))
+			decommissioning(t, g, n.Name)
+			g.api.evacuate = func(string, aerolapi.EvacuateRequest) (aerolapi.EvacuateResult, error) {
+				return aerolapi.EvacuateResult{}, &aerolapi.Error{Status: http.StatusConflict, Reason: "cluster: the node is not alive; the dead-owner failover handles its sandboxes"}
+			}
+			deleted := func() int {
+				g.api.mu.Lock()
+				defer g.api.mu.Unlock()
+				return len(g.api.deleted)
+			}
+			// pass answers GetNode with node (nil: a 404), runs one
+			// reconcile, and checks it kept waiting with reason.
+			pass := func(node *aerolapi.Node, reason string) {
+				t.Helper()
+				g.api.mu.Lock()
+				if node == nil {
+					delete(g.api.nodes, n.Name)
+				} else {
+					g.api.nodes[n.Name] = *node
+				}
+				g.api.mu.Unlock()
+				g.reconcile(n.Name)
+				got := g.node(n.Name)
+				if got == nil || deleted() != 0 || g.pod(testWorkerNS, n.Name) == nil {
+					t.Fatalf("answer %+v: deleted %d while a server saw it alive", node, deleted())
+				}
+				if cond := meta.FindStatusCondition(got.Status.Conditions, CondEvacuateRefused); cond == nil || cond.Reason != reason {
+					t.Fatalf("answer %+v: condition %+v, want reason %s", node, cond, reason)
+				}
+			}
+			g.events()
+			for _, a := range []*aerolapi.Node{alive, dead, nil, dead, alive, dead} {
+				pass(a, refusedViewsDisagree)
+			}
+			if ev := g.events(); strings.Count(ev, CondEvacuateRefused) != 1 || strings.Count(ev, "Warning "+CondEvacuateRefused) != 1 {
+				t.Fatalf("events before the deadline = %q, want one Warning", ev)
+			}
+			deadline := g.node(n.Name).Status.Decommission.Deadline.Time
+			g.now = deadline.Add(time.Second)
+			for _, a := range []*aerolapi.Node{dead, alive, dead, dead} {
+				pass(a, refusedViewsDisagreePastDeadline)
+			}
+			if ev := g.events(); strings.Count(ev, CondEvacuateRefused) != 1 || strings.Count(ev, "Warning "+CondEvacuateRefused+" past its deadline") != 1 {
+				t.Fatalf("events past the deadline = %q, want one Warning", ev)
+			}
+			g.now = deadline.Add(tc.after - time.Second)
+			pass(dead, refusedViewsDisagreePastDeadline)
+			g.now = deadline.Add(tc.after)
+			g.api.mu.Lock()
+			g.api.nodes[n.Name] = *tc.last
+			g.api.mu.Unlock()
+			g.reconcile(n.Name)
+			got := g.node(n.Name)
+			if got == nil || deleted() != 1 || got.Status.State != v1.StateRemoved || got.Status.Decommission.Remaining != tc.left {
+				t.Fatalf("at the end: deleted %d, AerolNode %+v", deleted(), got)
+			}
+			if meta.FindStatusCondition(got.Status.Conditions, CondEvacuateRefused) != nil {
+				t.Fatal("the condition outlived the wait")
+			}
+		})
+	}
+}
+
+// Refusals that begin past the deadline (passes still moving sandboxes
+// until then) get the whole failover bound from their start, not from the
+// deadline: the leader has seen the worker dead only since then.
+func TestDecommissionHoldsADisagreementThatBeganPastTheDeadline(t *testing.T) {
+	c := bootstrapped(testCluster())
+	n := node("prod-general-rrrrr", v1.RoleWorker, "general", "z-a")
+	g := newNodeRig(t, c, n, machine("m1"))
+	decommissioning(t, g, n.Name)
+	var refuse atomic.Bool
+	g.api.evacuate = func(string, aerolapi.EvacuateRequest) (aerolapi.EvacuateResult, error) {
+		if refuse.Load() {
+			return aerolapi.EvacuateResult{}, &aerolapi.Error{Status: http.StatusConflict, Reason: "cluster: the node is not alive; the dead-owner failover handles its sandboxes"}
+		}
+		return aerolapi.EvacuateResult{RemainingMovable: 1, Remaining: 1}, nil
+	}
+	g.reconcile(n.Name)
+	deadline := g.node(n.Name).Status.Decommission.Deadline.Time
+	answer := func(node aerolapi.Node) {
+		g.api.mu.Lock()
+		defer g.api.mu.Unlock()
+		g.api.nodes[n.Name] = node
+	}
+	began := deadline.Add(time.Hour)
+	g.now = began
+	refuse.Store(true)
+	answer(aerolapi.Node{Alive: true, SandboxesOwned: 2})
+	g.reconcile(n.Name)
+	answer(aerolapi.Node{SandboxesOwned: 2})
+	g.now = began.Add(lostFailoverBound - time.Second)
+	g.reconcile(n.Name)
+	got := g.node(n.Name)
+	if len(g.api.deleted) != 0 || got.Status.State == v1.StateRemoved {
+		t.Fatalf("a dead answer inside the bound from the refusals' start ended the moves: deleted %v", g.api.deleted)
+	}
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondEvacuateRefused); cond == nil || cond.Reason != refusedViewsDisagreePastDeadline {
+		t.Fatalf("condition %+v, want reason %s", cond, refusedViewsDisagreePastDeadline)
+	}
+	g.now = began.Add(lostFailoverBound)
+	g.reconcile(n.Name)
+	if got := g.node(n.Name); len(g.api.deleted) != 1 || got.Status.State != v1.StateRemoved {
+		t.Fatalf("at the bound: deleted %v, state %s", g.api.deleted, got.Status.State)
 	}
 }
 

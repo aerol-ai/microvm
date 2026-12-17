@@ -86,6 +86,8 @@ type fakeAPI struct {
 	// nodeErr, when set, answers every GetNode: a server that cannot be
 	// reached, or a leader change.
 	nodeErr error
+	// deleteForced is each DeleteNode's force, in the order of deleted.
+	deleteForced []bool
 }
 
 // tokenCall is one token-route call, or one client made (op "client").
@@ -253,10 +255,11 @@ func (f *fakeAPI) Gone(_ context.Context, id string) error {
 	f.gone = append(f.gone, id)
 	return nil
 }
-func (f *fakeAPI) DeleteNode(_ context.Context, id string, _ bool) error {
+func (f *fakeAPI) DeleteNode(_ context.Context, id string, force bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleted = append(f.deleted, id)
+	f.deleteForced = append(f.deleteForced, force)
 	return f.deleteErr
 }
 
