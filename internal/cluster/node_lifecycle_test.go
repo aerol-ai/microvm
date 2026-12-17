@@ -13,6 +13,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/hashicorp/memberlist"
 	"github.com/hashicorp/raft"
 )
 
@@ -344,6 +345,95 @@ func TestNodeDetailCounts(t *testing.T) {
 	}
 	if n := c.fsm.ownedCount("nobody"); n != 0 {
 		t.Fatalf("ownedCount(nobody) = %d", n)
+	}
+}
+
+// A node the member list dropped is still read while anything holds a trace
+// of it (#1880). A dead worker leaves the list within one member refresh
+// (about 5 s) while the FSM keeps its placements until the failover moves
+// them, and the 404 it got told the operator it owned nothing. Only a node
+// with no trace, by deleteNodeLocal's own test, is ErrUnknownNode.
+func TestNodeDetailOfANodeTheMemberListDropped(t *testing.T) {
+	c := nodeDetailCluster(t, recreateCandidate("wkr-live", config.NodeRoleWorker, 8))
+	c.gossip.nodes = newGossipNodeTable()
+	ctx := context.Background()
+	for i, id := range []string{"sb-2", "sb-1"} {
+		applyOp(t, c.fsm, command{Op: opPlace, SandboxID: id, OwnerNodeID: "wkr-dead", IncarnationID: fmt.Sprintf("inc-%d", i)})
+	}
+
+	// Dead and dropped, still owning two: not alive, with the FSM's counts.
+	// No heartbeat, so running is unknown and at most what it owns.
+	d, err := c.NodeDetail(ctx, "wkr-dead", 5)
+	if err != nil {
+		t.Fatalf("a dropped node that owns sandboxes = %v, want its detail", err)
+	}
+	if d.NodeID != "wkr-dead" || d.Alive || d.SandboxesOwned != 2 || d.RunningKnown || d.SandboxesRunning != 2 ||
+		strings.Join(d.SandboxIDs, ",") != "sb-1,sb-2" || d.Role != "" {
+		t.Fatalf("dropped detail = %+v", d)
+	}
+
+	// A cordon's drain mark alone (the operator cordons a worker that never
+	// joined): answered, not alive, owning nothing.
+	applyOp(t, c.fsm, command{Op: opSetNodeDrainState, NodeID: "wkr-cordoned", Drained: true, StampUnixNano: 1})
+	if d, err := c.NodeDetail(ctx, "wkr-cordoned", 0); err != nil || d.Alive || !d.Drained || d.SandboxesOwned != 0 {
+		t.Fatalf("drained-only detail = %+v %v", d, err)
+	}
+
+	// memberlist has it and the list has not caught up yet: its entry.
+	c.gossip.nodes.put(&memberlist.Node{Name: "wkr-new", State: memberlist.StateAlive})
+	if d, err := c.NodeDetail(ctx, "wkr-new", 0); err != nil || !d.Alive || d.NodeID != "wkr-new" {
+		t.Fatalf("memberlist-only detail = %+v %v", d, err)
+	}
+
+	// The failover moved everything a dead node owned: no trace is left, so
+	// the 404 is exact.
+	applyOp(t, c.fsm, command{Op: opPlace, SandboxID: "sb-9", OwnerNodeID: "wkr-gone", IncarnationID: "inc-9"})
+	applyOp(t, c.fsm, command{Op: opOrphanOwner, NodeID: "wkr-gone"})
+	for _, id := range []string{"wkr-gone", "nobody"} {
+		if _, err := c.NodeDetail(ctx, id, 0); !errors.Is(err, ErrUnknownNode) {
+			t.Fatalf("NodeDetail(%s) = %v, want ErrUnknownNode", id, err)
+		}
+	}
+	// The list's own answer is unchanged, and a deleted node stays deleted
+	// whatever the FSM still holds for it.
+	if d, err := c.NodeDetail(ctx, "wkr-live", 0); err != nil || !d.Alive {
+		t.Fatalf("listed detail = %+v %v", d, err)
+	}
+	applyOp(t, c.fsm, denyCmd("wkr-dead", 2))
+	if _, err := c.NodeDetail(ctx, "wkr-dead", 0); !errors.Is(err, ErrNodeDeleted) {
+		t.Fatalf("deleted = %v, want ErrNodeDeleted", err)
+	}
+	// Without gossip (a server mid-boot) the FSM's trace still answers.
+	c.gossip = nil
+	if d, err := c.NodeDetail(ctx, "wkr-cordoned", 0); err != nil || d.Alive {
+		t.Fatalf("detail without gossip = %+v %v", d, err)
+	}
+}
+
+// A Raft server gossip dropped is still a known node, as deleteNodeLocal
+// counts it: read as not alive, never a 404.
+func TestNodeDetailOfARaftServerTheMemberListDropped(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a raft node")
+	}
+	leader, cleanup := newTestCluster(t, "detail-ldr", true, nil)
+	defer cleanup()
+	waitForLeader(t, leader, 10*time.Second)
+	stopGossipRefresh(t, leader)
+	if err := leader.raft.raft.AddNonvoter("srv-gone", raft.ServerAddress("127.0.0.1:1"), 0, time.Second).Error(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	deadline := time.Now().Add(10 * time.Second)
+	for !leader.PlacementViewCaughtUp() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	d, err := leader.NodeDetail(ctx, "srv-gone", 0)
+	if err != nil || d.Alive || d.NodeID != "srv-gone" || d.Role != "" {
+		t.Fatalf("dropped server = %+v %v, want its detail, not alive", d, err)
+	}
+	if _, err := leader.NodeDetail(ctx, "nobody", 0); !errors.Is(err, ErrUnknownNode) {
+		t.Fatalf("unknown = %v", err)
 	}
 }
 

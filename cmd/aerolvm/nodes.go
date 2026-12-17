@@ -74,10 +74,17 @@ type nodeRecord struct {
 }
 
 func (n nodeRecord) role() string {
-	if n.Role == "" {
+	switch {
+	case n.Role != "":
+		return n.Role
+	case !n.Alive:
+		// Gossip carried the role. A node gossip has dropped (dead, its
+		// sandboxes still listed) is answered without one, so its role is
+		// not known; "mixed" would be a guess (#1880).
+		return "unknown"
+	default:
 		return "mixed" // an older build gossips no role; sandboxd reads it as mixed
 	}
-	return n.Role
 }
 
 // status is kubectl's STATUS column.
