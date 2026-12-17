@@ -165,6 +165,35 @@ func decomDeadline(p *v1.WorkerPoolSpec) time.Duration {
 	return d
 }
 
+// movesEnded says whether a worker whose evacuate was refused (409: not
+// drained, or not alive in gossip) while it still has a pod has nothing
+// more an evacuate could move, and how many sandboxes it leaves. Without
+// it the refusal was retried every 15 s for good, past the deadline: a
+// worker the scaler removed before it joined (whyUnplaced) kept its
+// pending pod, Karpenter gave the pod a machine, the pod could not join
+// (joined counts Decommissioning), and evacuate answered "not alive"
+// forever. The stuck workers held slots of the pool's maximum, so the
+// pool never scaled out again (live, EKS, 2026-12-16).
+//
+//   - The cluster does not know it (404): it never joined, or it was
+//     deleted. It owns nothing, as the drain window already reads a 404.
+//   - Alive: wait. A refusal of a live node is "not drained", and the
+//     next pass cordons it again.
+//   - Not alive: it may be restarting and come back, so wait, but only
+//     until the deadline. Past it, the rest is what the force delete
+//     reassigns or orphans, as at any decommission's deadline.
+func movesEnded(ctx context.Context, api AerolAPI, name string, pastDeadline bool) (int, bool) {
+	node, err := api.GetNode(ctx, name)
+	switch {
+	case aerolapi.IsStatus(err, http.StatusNotFound):
+		return 0, true
+	case err != nil || node.Alive:
+		return 0, false
+	default:
+		return node.SandboxesOwned, pastDeadline
+	}
+}
+
 // decommission carries one worker's decommission one step further.
 func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod, api AerolAPI) (ctrl.Result, error) {
 	now := r.now()
@@ -235,6 +264,12 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 			return r.lost(ctx, n, api)
 		case aerolapi.IsStatus(err, http.StatusNotFound):
 			res.Done = true
+		case aerolapi.IsStatus(err, http.StatusConflict):
+			left, done := movesEnded(ctx, api, n.Name, !now.Before(d.Deadline.Time))
+			if !done {
+				return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+			}
+			res.Done, res.Remaining = true, left
 		case err != nil:
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}
