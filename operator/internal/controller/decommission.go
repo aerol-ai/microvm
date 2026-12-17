@@ -165,6 +165,45 @@ func decomDeadline(p *v1.WorkerPoolSpec) time.Duration {
 	return d
 }
 
+// movesEnded says whether a worker whose evacuate was refused (409: not
+// drained, or not alive in gossip) while it still has a pod has nothing
+// more an evacuate could move, and how many sandboxes it leaves. Without
+// it the refusal was retried every 15 s for good, past the deadline: a
+// worker the scaler removed before it joined (whyUnplaced) kept its
+// pending pod, Karpenter gave the pod a machine, the pod could not join
+// (joined counts Decommissioning), and evacuate answered "not alive"
+// forever. The stuck workers held slots of the pool's maximum, so the
+// pool never scaled out again (live, EKS, 2026-12-16).
+//
+//   - Alive: wait. A refusal of a live node is "not drained", and the
+//     next pass cordons it again.
+//   - Not alive, or not known (404) to a worker the operator once saw
+//     in the cluster: wait, but only until the deadline. A 404 does not
+//     mean "owns nothing" there: gossip drops a dead node from its
+//     members within one refresh (about 5 s), and NodeDetail answers 404
+//     while the FSM still has its sandboxes. The worker may be restarting
+//     and come back. Past the deadline, the rest is what the force delete
+//     reassigns or orphans, as at any decommission's deadline; what it
+//     leaves is the count the cluster gave, or for a 404 the count the
+//     worker last reported.
+//   - Not known (404) to a worker the operator never saw in the cluster:
+//     it never joined, so it owns nothing, and the moves end now.
+//     observe sets LastUpdated only after the cluster answered for the
+//     node, and nothing else sets it.
+func movesEnded(ctx context.Context, api AerolAPI, n *v1.AerolNode, pastDeadline bool) (int, bool) {
+	node, err := api.GetNode(ctx, n.Name)
+	switch {
+	case aerolapi.IsStatus(err, http.StatusNotFound) && n.Status.LastUpdated.IsZero():
+		return 0, true
+	case aerolapi.IsStatus(err, http.StatusNotFound):
+		return int(n.Status.Sandboxes), pastDeadline
+	case err != nil || node.Alive:
+		return 0, false
+	default:
+		return node.SandboxesOwned, pastDeadline
+	}
+}
+
 // decommission carries one worker's decommission one step further.
 func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod, api AerolAPI) (ctrl.Result, error) {
 	now := r.now()
@@ -235,6 +274,12 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 			return r.lost(ctx, n, api)
 		case aerolapi.IsStatus(err, http.StatusNotFound):
 			res.Done = true
+		case aerolapi.IsStatus(err, http.StatusConflict):
+			left, done := movesEnded(ctx, api, n, !now.Before(d.Deadline.Time))
+			if !done {
+				return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+			}
+			res.Done, res.Remaining = true, left
 		case err != nil:
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}

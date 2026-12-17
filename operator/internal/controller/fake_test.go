@@ -223,6 +223,23 @@ func (f *fakeAPI) Evacuate(_ context.Context, id string, req aerolapi.EvacuateRe
 	}
 	return f.evacuate(id, req)
 }
+
+// evacuateLikeTheServer makes Evacuate answer as the leader's EvacuateNode
+// does: 409 "not alive" for a node gossip does not know or sees dead. The
+// default above answers Done for any node, which hid a decommission that
+// retried that 409 forever (live, EKS, 2026-12-16).
+func (f *fakeAPI) evacuateLikeTheServer() {
+	f.evacuate = func(id string, _ aerolapi.EvacuateRequest) (aerolapi.EvacuateResult, error) {
+		f.mu.Lock()
+		n, ok := f.nodes[id]
+		f.mu.Unlock()
+		if !ok || !n.Alive {
+			return aerolapi.EvacuateResult{}, &aerolapi.Error{Status: http.StatusConflict, Reason: "cluster: the node is not alive; the dead-owner failover handles its sandboxes"}
+		}
+		return aerolapi.EvacuateResult{Done: true}, nil
+	}
+}
+
 func (f *fakeAPI) Gone(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
