@@ -9,7 +9,7 @@ import (
 	"io"
 	"os"
 
-	"golang.org/x/sys/unix"
+	"github.com/aerol-ai/microvm/internal/sparsefile"
 )
 
 // A sandbox's rootfs and overlay are sparse: a 10 GiB ext4 image whose
@@ -37,26 +37,15 @@ type byteRange struct{ start, end int64 }
 // data. The filesystem lists them (lseek SEEK_DATA / SEEK_HOLE, on ext4, xfs,
 // btrfs, tmpfs and APFS), so the holes between them are never read. Where it
 // cannot, the rest of the file is one range: still correct, since copySparse
-// skips zero blocks it reads, only slower.
+// skips zero blocks it reads, only slower. The walk is sparsefile's, so
+// there is one copy of it and of its guard against seeks that do not move
+// forward (#1884): this package had its own, which would have looped
+// without end on such a file.
 func dataRanges(f *os.File, size int64) []byteRange {
-	var ranges []byteRange
-	for off := int64(0); off < size; {
-		data, err := f.Seek(off, unix.SEEK_DATA)
-		if errors.Is(err, unix.ENXIO) {
-			break // nothing but a hole from off to the end
-		}
-		if err != nil {
-			return append(ranges, byteRange{off, size})
-		}
-		if data >= size {
-			break
-		}
-		hole, err := f.Seek(data, unix.SEEK_HOLE)
-		if err != nil || hole > size {
-			hole = size
-		}
-		ranges = append(ranges, byteRange{data, hole})
-		off = hole
+	rs := sparsefile.DataRanges(f, size)
+	ranges := make([]byteRange, len(rs))
+	for i, r := range rs {
+		ranges[i] = byteRange{r.Start, r.End}
 	}
 	return ranges
 }
