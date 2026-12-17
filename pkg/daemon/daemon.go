@@ -304,12 +304,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	if err != nil {
 		return err
 	}
-	if cfg.HostCPUCoresOverride > 0 {
-		host.CPUCores = cfg.HostCPUCoresOverride
-	}
-	if cfg.HostMemoryMBOverride > 0 {
-		host.MemoryTotalMB = cfg.HostMemoryMBOverride
-	}
+	host = withHostOverrides(cfg, host)
 	host.DiskTotalGB = max(cfg.HostDiskGB, 0)
 	host.GPUCount = cfg.HostGPUCount
 	host.GPUVendor = cfg.HostGPUVendor

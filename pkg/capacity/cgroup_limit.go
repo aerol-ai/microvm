@@ -111,13 +111,16 @@ func readMemoryMax(file string) (int64, error) {
 }
 
 // ClampedTo returns h with CPUCores and MemoryTotalMB no larger than l. A
-// fractional CPU limit rounds down, but never below one core: admission
-// would otherwise refuse every create on a pod given half a CPU.
+// fractional CPU limit rounds CPUCores down and keeps the fraction in CPUs
+// for the budget. Neither goes below one core: admission would otherwise
+// refuse every create on a pod given half a CPU, and a pod given half
+// keeps the one core it was counted before.
 func (h HostInfo) ClampedTo(l CgroupLimit) HostInfo {
 	if l.CPUs > 0 {
 		cores := max(int(math.Floor(l.CPUs)), 1)
 		if h.CPUCores == 0 || cores < h.CPUCores {
 			h.CPUCores = cores
+			h.CPUs = max(l.CPUs, 1)
 		}
 	}
 	if l.MemoryBytes > 0 {

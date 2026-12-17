@@ -36,7 +36,7 @@ func podModeCapacity(cfg config.Config, logger *slog.Logger, host capacity.HostI
 	limits.RSSWatermarkRatio = 0
 	k := cfg.Kubepod
 	if k.HasQuota() {
-		host.CPUCores = k.QuotaCPU
+		host.CPUCores, host.CPUs = k.QuotaCPU, 0 // the quota, not a cgroup's fraction
 		host.MemoryTotalMB = k.QuotaMemoryMB
 		limits.CPUReservationRatio = 1
 		limits.MemoryReservationRatio = 1
