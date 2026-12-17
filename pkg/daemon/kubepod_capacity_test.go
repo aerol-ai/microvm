@@ -14,7 +14,9 @@ import (
 // The capacity a pod-mode worker reports (M4 PR 10): never its own
 // machine's free memory or disk, and with a quota, exactly the quota.
 func TestPodModeCapacity(t *testing.T) {
-	machine := capacity.HostInfo{CPUCores: 8, MemoryTotalMB: 16384, SupportedRuntimes: []string{"gvisor"}}
+	// CPUs: the cgroup left a fraction; a quota replaces it (it is not
+	// the quota's), so the budget counts the quota's whole cores.
+	machine := capacity.HostInfo{CPUCores: 8, CPUs: 8.5, MemoryTotalMB: 16384, SupportedRuntimes: []string{"gvisor"}}
 	limits := capacity.Limits{
 		CPUReservationRatio: 0.9, MemoryReservationRatio: 0.85, DiskReservationRatio: 0.8,
 		DiskFloorRatio: 0.1, MemoryFloorRatio: 0.05, RSSWatermarkRatio: 0.1,
@@ -47,7 +49,7 @@ func TestPodModeCapacity(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			host, got, p := podModeCapacity(tc.cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), machine, limits, probe)
-			if host.CPUCores != tc.wantHost.CPUCores || host.MemoryTotalMB != tc.wantHost.MemoryTotalMB || len(host.SupportedRuntimes) != 1 {
+			if host.CPUCores != tc.wantHost.CPUCores || host.CPUs != tc.wantHost.CPUs || host.MemoryTotalMB != tc.wantHost.MemoryTotalMB || len(host.SupportedRuntimes) != 1 {
 				t.Fatalf("host = %+v, want %+v", host, tc.wantHost)
 			}
 			if got != tc.wantLimits {
