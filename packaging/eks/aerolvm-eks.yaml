@@ -2020,12 +2020,14 @@ Resources:
           import ipaddress
           import json
           import re
+          import signal
           import tarfile
           import time
           import urllib.error
           import urllib.request
 
           import boto3
+          from botocore.config import Config
           from botocore.exceptions import ClientError
 
 
@@ -2046,7 +2048,8 @@ Resources:
               }).encode()
               req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
                                            headers={"Content-Type": ""})
-              urllib.request.urlopen(req, timeout=30)
+              # Inside the ANSWER_MS the checks leave.
+              urllib.request.urlopen(req, timeout=20)
 
 
           # Runs before anything slow or paid: the subnets wait for it, and the
@@ -2077,6 +2080,31 @@ Resources:
           # Errors a new role can get for a few seconds, until IAM has its
           # policy everywhere: try again rather than skip the check.
           NOT_YET_ALLOWED = {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation"}
+
+
+          # Short waits for each try, and two tries at most. They are per try,
+          # and the GHCR fetches wait up to 50 s, so they do not bound the
+          # checks: answer_input_check's limit does.
+          AWS = Config(connect_timeout=5, read_timeout=10, retries={"total_max_attempts": 2, "mode": "standard"})
+          # The time the checks leave for answering CloudFormation. Without an
+          # answer, CloudFormation fails InputCheck after its 300 s
+          # ServiceTimeout, and a rollback that ends that way is stuck in
+          # UPDATE_ROLLBACK_FAILED.
+          ANSWER_MS = 25000
+
+
+          class OutOfTime(BaseException):
+              # Not an Exception: a check's own "except Exception" must not
+              # take it and go on to its next call.
+              pass
+
+
+          def out_of_time(signum, frame):
+              raise OutOfTime()
+
+
+          def client(name):
+              return boto3.client(name, config=AWS)
 
 
           def fetch(url, headers=None, timeout=10):
@@ -2117,7 +2145,7 @@ Resources:
           def running_zones(stack_id):
               # The zones of a stack that already has its subnets (an update,
               # even one from a template made before this check), else None.
-              cfn, ec2 = boto3.client("cloudformation"), boto3.client("ec2")
+              cfn, ec2 = client("cloudformation"), client("ec2")
               ids = []
               for i in (1, 2, 3):
                   try:
@@ -2174,11 +2202,12 @@ Resources:
               if len(set(zones)) != 3:
                   bad("Pick three different zones in Three Availability Zones (Zones), not %s." % ", ".join(zones))
                   return
-              for z in boto3.client("ec2").describe_availability_zones(ZoneNames=zones)["AvailabilityZones"]:
+              for z in client("ec2").describe_availability_zones(ZoneNames=zones)["AvailabilityZones"]:
                   if z.get("ZoneType", "availability-zone") != "availability-zone":
                       bad("%s is a %s, not an Availability Zone; EKS needs three Availability Zones." % (
                           z["ZoneName"], z["ZoneType"]))
-                  elif z.get("State") != "available":
+                  elif z.get("State") in ("impaired", "unavailable"):
+                      # "information" and "constrained" zones still run machines.
                       bad("Zone %s is %s; pick another." % (z["ZoneName"], z.get("State")))
                   elif z.get("ZoneId") in EKS_NO_ZONES:
                       bad("EKS does not run in %s (zone ID %s in this account); pick another zone." % (
@@ -2199,7 +2228,7 @@ Resources:
               if unchanged(p, old, ctx, "WorkerInstanceType", "SystemInstanceType", "NestedVirtSandboxes"):
                   return
               want = set(machine_types(p))
-              got = boto3.client("ec2").describe_instance_type_offerings(
+              got = client("ec2").describe_instance_type_offerings(
                   LocationType="availability-zone",
                   Filters=[{"Name": "instance-type", "Values": sorted(want)},
                            {"Name": "location", "Values": zones}])["InstanceTypeOfferings"]
@@ -2238,17 +2267,14 @@ Resources:
 
 
           def check_kubernetes(p, old, ctx, bad):
-              if ctx["running"] is None:
-                  return
               before = old.get("KubernetesVersion")
-              if not before:
-                  try:
-                      before = boto3.client("eks").describe_cluster(name=ctx["stack"])["cluster"]["version"]
-                  except ClientError as err:
-                      if code_of(err) in NOT_YET_ALLOWED:
-                          raise
-                      print("could not read the cluster's version", err)
-                      return
+              if ctx["running"] is None or not before:
+                  # The first update from a template made before this check has
+                  # no old values, and the cluster may run a newer version than
+                  # that template names: EKS upgrades a cluster whose version's
+                  # support has ended. CloudFormation leaves the version alone
+                  # then, so this check does too; a real step back fails at EKS.
+                  return
               num = lambda v: tuple(int(x) for x in v.split("."))
               if num(p["KubernetesVersion"]) < num(before):
                   bad("The cluster runs Kubernetes %s, and EKS cannot go back to %s; set KubernetesVersion to "
@@ -2311,7 +2337,7 @@ Resources:
                   return  # another account's principal: this role cannot look it up
               kind, _, path = parts[5].partition("/")
               name = path.rsplit("/", 1)[-1]
-              iam = boto3.client("iam")
+              iam = client("iam")
               try:
                   if kind == "role":
                       iam.get_role(RoleName=name)
@@ -2336,7 +2362,7 @@ Resources:
                   bad("The stack name is %d characters; the EKS cluster takes it as its name, which allows 100." % len(name))
               else:
                   try:
-                      boto3.client("eks").describe_cluster(name=name)
+                      client("eks").describe_cluster(name=name)
                       bad("An EKS cluster named %s already exists in this region; give the stack another name." % name)
                   except ClientError as err:
                       if code_of(err) in NOT_YET_ALLOWED:
@@ -2352,7 +2378,7 @@ Resources:
               system, worker = machine_types(p)
               need = 3 * SIZE_CPUS[system.split(".", 1)[1]] + 3 * SIZE_CPUS[worker.split(".", 1)[1]]
               try:
-                  quota = boto3.client("service-quotas").get_service_quota(
+                  quota = client("service-quotas").get_service_quota(
                       ServiceCode="ec2", QuotaCode="L-1216C47A")["Quota"]["Value"]
               except ClientError as err:
                   if code_of(err) in NOT_YET_ALLOWED:
@@ -2371,7 +2397,7 @@ Resources:
               # images and never join. A new VPC cannot be excluded from it yet.
               if ctx["running"] is not None:
                   return
-              ec2 = boto3.client("ec2")
+              ec2 = client("ec2")
               if not hasattr(ec2, "describe_vpc_block_public_access_options"):
                   return
               opts = ec2.describe_vpc_block_public_access_options()["VpcBlockPublicAccessOptions"]
@@ -2422,8 +2448,9 @@ Resources:
               return found
 
 
-          def check_inputs(event):
-              # Every problem, so one more try fixes them all.
+          def check_inputs(event, problems):
+              # Every problem, so one more try fixes them all. They go straight
+              # into problems: when time runs out, those found are kept.
               p = event["ResourceProperties"]
               old = event.get("OldResourceProperties") or {}
               stack_id = event["StackId"]
@@ -2431,17 +2458,15 @@ Resources:
               ctx = {"stack": stack_id.split("/")[1], "account": stack_id.split(":")[4],
                      "partition": stack_id.split(":")[1],
                      "running": when_allowed(lambda: running_zones(stack_id), deadline)}
-              problems = []
               done = set()
               for check in list(INPUT_CHECKS.values()) + STACK_CHECKS:
                   if check is None or check in done:
                       continue
                   done.add(check)
                   try:
-                      problems += when_allowed(lambda: run_check(check, p, old, ctx), deadline)
+                      problems.extend(when_allowed(lambda: run_check(check, p, old, ctx), deadline))
                   except Exception as err:
                       print(check.__name__, "could not look:", type(err).__name__, err)
-              return problems
 
 
           def rolling_back(event):
@@ -2450,7 +2475,7 @@ Resources:
               # stuck in UPDATE_ROLLBACK_FAILED: never check them. When the
               # stack's state cannot be read, take it as a rollback too.
               try:
-                  status = boto3.client("cloudformation").describe_stacks(
+                  status = client("cloudformation").describe_stacks(
                       StackName=event["StackId"])["Stacks"][0]["StackStatus"]
               except Exception as err:
                   print("could not read the stack's state:", err)
@@ -2461,14 +2486,29 @@ Resources:
               return False
 
 
-          def answer_input_check(event):
+          def answer_input_check(event, context):
               problems = []
-              if event["RequestType"] == "Create" or (event["RequestType"] == "Update" and not rolling_back(event)):
+              # One limit on everything before the answer, however many calls
+              # hang or are tried again: it leaves ANSWER_MS to answer. The
+              # timer stops in the inner finally, so the outer except takes an
+              # OutOfTime from anywhere before that, and none can come after.
+              limit_ms = context.get_remaining_time_in_millis() - ANSWER_MS
+              try:
                   try:
-                      problems = check_inputs(event)
-                  except Exception as err:
-                      # Never stop a stack on the check's own trouble.
-                      print("the input check could not run:", type(err).__name__, err)
+                      if limit_ms <= 0:
+                          raise OutOfTime()
+                      signal.signal(signal.SIGALRM, out_of_time)
+                      signal.setitimer(signal.ITIMER_REAL, limit_ms / 1000)
+                      if event["RequestType"] == "Create" or (event["RequestType"] == "Update" and not rolling_back(event)):
+                          check_inputs(event, problems)
+                  finally:
+                      signal.setitimer(signal.ITIMER_REAL, 0)
+              except OutOfTime:
+                  # Never stop a stack on the check's own trouble: what was
+                  # found is certain, the rest goes on unchecked.
+                  print("out of time: the checks not done did not run")
+              except Exception as err:
+                  print("the input check could not run:", type(err).__name__, err)
               if problems:
                   print("refused:", problems)
                   respond(event, "FAILED", "Input check: " + " ".join(problems))
@@ -2480,7 +2520,7 @@ Resources:
 
           def handler(event, context):
               print(json.dumps({k: event.get(k) for k in ("RequestType", "LogicalResourceId")}))
-              answer_input_check(event)
+              answer_input_check(event, context)
 
   # Checks every parameter before anything slow or paid starts (the
   # subnets and the NAT address wait for it), and again on each update
