@@ -32,9 +32,7 @@ func (s *Service) reconcileWasmOfflineRow(ctx context.Context, sandbox *models.S
 		return true
 	case models.SandboxStatusStarted, models.SandboxStatusCreating:
 		if sandbox.Durability == models.DurabilityEphemeral {
-			if s.admitter != nil {
-				s.admitter.Release(sandbox.ID)
-			}
+			s.releaseSlot(sandbox)
 			done := s.beginSystemActionReason(ctx, sandbox.ID, systemActionFoundStopped, models.StatusReasonReconcile)
 			recordSandboxStop(models.StatusReasonReconcile)
 			done(s.store.UpdateStatusWithReason(ctx, sandbox.ID, models.SandboxStatusStopped, "ephemeral wasm lost on daemon restart", models.StatusReasonReconcile, nil))

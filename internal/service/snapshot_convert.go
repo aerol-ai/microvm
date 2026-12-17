@@ -421,9 +421,7 @@ func (s *Service) convertSteps(ctx context.Context, sb *models.Sandbox, step con
 		// Saved before the start: from here on, a crash leaves a row that
 		// says what to put back.
 		if err := s.store.SetConversionRestore(ctx, id, &saved); err != nil {
-			if s.admitter != nil {
-				s.admitter.Release(id)
-			}
+			s.releaseSlot(sb)
 			return fmt.Errorf("save its stop state: %w", err)
 		}
 		if err := start(); err != nil {
