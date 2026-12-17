@@ -410,6 +410,23 @@ func TestGetNodesOutputs(t *testing.T) {
 	}
 }
 
+func TestNodeRecordRole(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rec  nodeRecord
+		want string
+	}{
+		{"gossiped role", nodeRecord{Role: "worker", Alive: true}, "worker"},
+		{"gossiped role, now dead", nodeRecord{Role: "worker"}, "worker"},
+		{"older build, alive", nodeRecord{Alive: true}, "mixed"},
+		{"dropped from gossip", nodeRecord{SandboxesOwned: 3}, "unknown"},
+	} {
+		if got := tc.rec.role(); got != tc.want {
+			t.Errorf("%s: role() = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestDescribeNode(t *testing.T) {
 	h, f := standardFleet(t)
 	f.owned["wkr-1"] = []string{"sb-1", "sb-2"}

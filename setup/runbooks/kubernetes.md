@@ -245,6 +245,17 @@ anyway.
 
 - `kubectl get aerolnodes` shows which node is Decommissioning.
   `kubectl describe aerolnode <name>` shows its progress events.
+- The condition `EvacuateRefused` on the node says why the leader will
+  not move its sandboxes, and what the operator waits for. `NotAlive`: the
+  worker is dead; it goes at its deadline. `GossipViewsDisagree` (or
+  `GossipViewsDisagreePastDeadline`): the leader sees the worker dead while
+  another server sees it alive. The operator never deletes a worker a server
+  sees alive while it still owns sandboxes. Once a server has seen it alive,
+  a server that sees it dead does not end the wait either, until 10 minutes
+  past the deadline. Check the network between the leader and the worker.
+  The wait ends when the leader's failover has moved its sandboxes.
+  `NotDrainedPastDeadline`: the leader has no cordon for a live worker; the
+  operator cordons it again on each try.
 - Are moves failing? See
   [AerolVMDecommissionMovesFailing](#aerolvmdecommissionmovesfailing).
 - `aerolvm describe node <name>` lists the sandboxes still on it.
@@ -323,6 +334,10 @@ Suspect first, then Dead after the grace period.
 - `kubectl get aerolnodes` and `kubectl get nodes`: is the machine gone, or
   only the pod?
 - `aerolvm get nodes` shows what AerolVM sees.
+- A node that stays Dead has the condition `AwaitingFailover`: gossip sees
+  it dead and it still owns sandboxes, which the failover moves. After 10
+  minutes the operator removes it anyway, with a `FailoverIncomplete`
+  Warning event; removing it hands over what is left.
 
 **Fix.**
 

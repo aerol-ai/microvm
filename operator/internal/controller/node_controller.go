@@ -47,6 +47,22 @@ const (
 	defaultDrainWindow   = 15 * time.Minute
 	eksManagedDrain      = 5 * time.Minute
 	defaultDecomDeadline = 45 * time.Minute
+	// lostFailoverBound is how long a lost gateway or worker that gossip
+	// sees dead may go on owning sandboxes before lost() deletes it anyway.
+	// The leader's dead-owner failover starts SB_DEAD_OWNER_GRACE (30 s by
+	// default) after it sees the node dead, or SB_CLUSTER_RESTART_WINDOW
+	// (2 min by default) after a node that announced a restart left, and
+	// then moves or orphans each sandbox. 10 minutes is five times the
+	// longer default, with room for a slow hand-off of a full worker. What
+	// the node still owns then, the failover will not move: a placement in
+	// the deleting state with no lifetime ID cannot take the exact delete,
+	// and only a deleted node's delete finishes it (finishDeletedNodeDelete).
+	// Waiting for it kept the AerolNode Dead for good, holding a slot of
+	// its pool (#1887 review). The delete is not forced: the server allows
+	// it for a node that is not alive, and it hands over the rest as the
+	// failover would, as lost() did on the 404 of a server from before
+	// #1880. The pod is gone, so the node is not coming back.
+	lostFailoverBound = 10 * time.Minute
 )
 
 // NodeReconciler reconciles AerolNodes.
@@ -542,15 +558,41 @@ func (r *NodeReconciler) observe(ctx context.Context, c *v1.AerolCluster, n *v1.
 			_ = client.IgnoreNotFound(r.Delete(ctx, &s))
 		}
 	}
-	if r.now().Sub(n.Status.LastUpdated.Time) >= statusEvery {
-		n.Status.Version = node.Version
-		n.Status.Sandboxes = int32(node.SandboxesRunning)
-		n.Status.FreeCPU = fmt.Sprintf("%.1f", node.Capacity.FreeCPU())
-		n.Status.FreeMemory = fmt.Sprintf("%dMi", node.Capacity.FreeMemoryMB())
-		n.Status.AgentImage, n.Status.AgentImageID = containerImage(pod, AgentContainer)
-		n.Status.LastUpdated = metav1.NewTime(r.now())
-	}
+	r.recordCounters(n, pod, node)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+}
+
+// recordCounters writes what the cluster answered for the node into its
+// status, at most once per statusEvery (G4). LastUpdated set is the
+// operator's record that it saw the node in the cluster, and a decommission
+// reads a zero as "never joined, owns nothing" (movesEnded). So only an
+// answer that shows the node was a member comes here: observe's, and a
+// decommission's own read of a node it shows joined, since a worker marked
+// before its first observe pass never reaches observe (#1880).
+// sawInCluster is the one other writer.
+//
+// observe takes every answer, as it always did. Since #1880 a server also
+// answers for a node gossip does not list when the FSM has a drain mark of
+// it, which alone does not show it joined; but the operator cordons a
+// worker only in its decommission, which never returns to observe, so only
+// a hand-made `aerolvm cordon` of a worker that never joined gets here.
+//
+// A node gossip dropped is answered from the FSM alone, with no version: the
+// last one stays, as it did while such a node was a 404.
+func (r *NodeReconciler) recordCounters(n *v1.AerolNode, pod *corev1.Pod, node aerolapi.Node) {
+	if r.now().Sub(n.Status.LastUpdated.Time) < statusEvery {
+		return
+	}
+	if node.Version != "" {
+		n.Status.Version = node.Version
+	}
+	n.Status.Sandboxes = int32(node.SandboxesRunning)
+	n.Status.FreeCPU = fmt.Sprintf("%.1f", node.Capacity.FreeCPU())
+	n.Status.FreeMemory = fmt.Sprintf("%dMi", node.Capacity.FreeMemoryMB())
+	if pod != nil {
+		n.Status.AgentImage, n.Status.AgentImageID = containerImage(pod, AgentContainer)
+	}
+	n.Status.LastUpdated = metav1.NewTime(r.now())
 }
 
 func agentReady(pod *corev1.Pod) bool {
@@ -773,8 +815,9 @@ func (r *NodeReconciler) machineGone(ctx context.Context, n *v1.AerolNode, pod *
 
 // lost handles a gateway or worker whose pod ended without a decommission:
 // its sandboxes are the dead-owner failover's. Once gossip sees the node
-// dead and it owns nothing, it leaves the cluster and the AerolNode is
-// removed; the cluster controller makes a replacement.
+// dead and it owns nothing, or the failover has had lostFailoverBound, it
+// leaves the cluster and the AerolNode is removed; the cluster controller
+// makes a replacement.
 func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI) (ctrl.Result, error) {
 	if n.Status.State != v1.StateDead && n.Status.State != v1.StateSuspect {
 		if n.Spec.Role == v1.RoleWorker {
@@ -786,14 +829,27 @@ func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI
 	node, err := api.GetNode(ctx, n.Name)
 	switch {
 	case aerolapi.IsStatus(err, http.StatusNotFound):
+		// No trace of it left in the cluster. A server from before #1880
+		// also answers 404 for a dead node that still owns sandboxes (gossip
+		// drops it within about 5 s; the FSM keeps them), and the delete
+		// below then hands them over as the failover would, a little
+		// sooner. Its pod is gone, so it is not coming back. A newer server
+		// answers that node not alive with its count: the case below.
 	case err != nil:
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	case node.Alive:
-		// Its machine still runs it (a partition): nothing to remove.
+		// Its machine still runs it (a partition): nothing to remove. Should
+		// it die again, the failover gets its whole bound again.
+		meta.RemoveStatusCondition(&n.Status.Conditions, CondAwaitingFailover)
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	case node.SandboxesOwned > 0:
-		r.setState(n, v1.StateDead, fmt.Sprintf("failover moving its %d sandboxes", node.SandboxesOwned))
-		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		if left := r.awaitFailover(n, node.SandboxesOwned); left > 0 {
+			return ctrl.Result{RequeueAfter: min(15*time.Second, left)}, nil
+		}
+		if r.Recorder != nil {
+			r.Recorder.Eventf(n, corev1.EventTypeWarning, "FailoverIncomplete",
+				"dead for %s and still owns %d sandboxes the failover did not move; leaving the cluster hands them over", lostFailoverBound, node.SandboxesOwned)
+		}
 	}
 	if err := api.DeleteNode(ctx, n.Name, false); err != nil {
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
@@ -801,6 +857,30 @@ func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI
 	_ = client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: JoinSecret(n.Name), Namespace: r.podNamespace(n.Spec.Role)}}))
 	r.setState(n, v1.StateRemoved, "its pod ended; replaced")
 	return ctrl.Result{Requeue: true}, nil
+}
+
+// CondAwaitingFailover is on a lost gateway or worker while gossip sees it
+// dead and it still owns sandboxes: lost() waits for the leader's
+// dead-owner failover to move them. Its LastTransitionTime is when lost()
+// first saw that, which starts lostFailoverBound; in status, it outlives an
+// operator restart.
+const CondAwaitingFailover = "AwaitingFailover"
+
+// awaitFailover records lost()'s wait for the dead-owner failover of a node
+// that owns sandboxes, and says how much of lostFailoverBound is left.
+func (r *NodeReconciler) awaitFailover(n *v1.AerolNode, owned int) time.Duration {
+	now := r.now()
+	since := now
+	if c := meta.FindStatusCondition(n.Status.Conditions, CondAwaitingFailover); c != nil && !c.LastTransitionTime.IsZero() {
+		since = c.LastTransitionTime.Time
+	}
+	until := since.Add(lostFailoverBound)
+	meta.SetStatusCondition(&n.Status.Conditions, metav1.Condition{Type: CondAwaitingFailover, Status: metav1.ConditionTrue,
+		Reason: "OwnsSandboxes", ObservedGeneration: n.Generation, LastTransitionTime: metav1.NewTime(since),
+		Message: fmt.Sprintf("gossip sees it dead with %d sandboxes, which the dead-owner failover moves; it leaves the cluster at %s with any it has not moved",
+			owned, until.UTC().Format(time.RFC3339))})
+	r.setState(n, v1.StateDead, fmt.Sprintf("failover moving its %d sandboxes", owned))
+	return until.Sub(now)
 }
 
 // podEnded reports a pod that will never run again: Failed or Succeeded.

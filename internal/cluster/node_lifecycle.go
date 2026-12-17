@@ -312,6 +312,9 @@ func (c *Cluster) NodeDetail(_ context.Context, nodeID string, sandboxIDLimit in
 		// cluster holds, and drain would read it as "empty".
 		return NodeDetail{}, ErrNotCaughtUp
 	}
+	if nodeID == "" {
+		return NodeDetail{}, ErrUnknownNode
+	}
 	var member Member
 	found := false
 	for _, m := range c.Members() {
@@ -320,11 +323,51 @@ func (c *Cluster) NodeDetail(_ context.Context, nodeID string, sandboxIDLimit in
 			break
 		}
 	}
-	if !found || nodeID == "" {
-		return NodeDetail{}, ErrUnknownNode
+	if !found {
+		if member, found = c.departedMember(nodeID); !found {
+			return NodeDetail{}, ErrUnknownNode
+		}
 	}
 	member = AnnotateRaftRoles(c, []Member{member})[0]
 	return c.fsm.nodeDetail(member, sandboxIDLimit), nil
+}
+
+// departedMember is NodeDetail's record of a node the member list does not
+// hold, and false only on the test deleteNodeLocal answers ErrUnknownNode on
+// (the deny record is NodeDetail's own first check).
+//
+// Why: memberlist drops a dead node, and the next member refresh (about 5 s)
+// drops it from the list, while the FSM keeps its placements until the
+// dead-owner failover moves them. The operator read that 404 as "owns
+// nothing" and could delete the node, or its pod, on it (#1880). Such a node
+// now answers not alive, with the FSM's counts; a 404 means no trace at all.
+//
+//   - memberlist still has it (the list has not caught up yet): its entry;
+//   - a Raft server: a bare record, its Voter from AnnotateRaftRoles;
+//   - the FSM lists placements it owns, or a drain mark (a cordon): a bare
+//     record. A cordon alone does not show the node ever joined; the
+//     operator reads "not alive and owns nothing" that way.
+//
+// A bare record is not alive and has no role: gossip carried both, and a
+// Raft server may be a server or a mixed node.
+//
+// Only a read that misses the list pays for these: one memberlist scan, as
+// deleteNodeLocal's, and one Raft configuration read.
+func (c *Cluster) departedMember(nodeID string) (Member, bool) {
+	if c.gossip != nil {
+		if m, ok := c.gossip.memberlistMember(nodeID); ok {
+			return m, true
+		}
+	}
+	if c.raft != nil && c.raft.raft != nil {
+		if _, ok := c.configuredServer(nodeID); ok {
+			return Member{NodeID: nodeID}, true
+		}
+	}
+	if c.fsm.ownedCount(nodeID) > 0 || c.fsm.isNodeDrained(nodeID) {
+		return Member{NodeID: nodeID}, true
+	}
+	return Member{}, false
 }
 
 func (f *placementFSM) nodeDetail(member Member, sandboxIDLimit int) NodeDetail {
