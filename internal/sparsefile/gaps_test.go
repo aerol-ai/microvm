@@ -128,48 +128,35 @@ func openSeekDataRefused(t *testing.T) *os.File {
 	return f
 }
 
-// A file that shrinks after its size is taken makes the read short. Plan
-// and BlockDigest both wrap that; nothing else they call returns an error
-// for a regular file that stays put.
+// A file that shrinks after its data ranges are listed makes the read short.
+// Plan and BlockDigest both wrap that; nothing else they call returns an
+// error for a regular file that stays put. The file is cut to half its size
+// at that point (testAfterRanges). A writer racing the reads left it to
+// chance, and on a busy CI runner Plan could miss the window for the whole
+// test (go-tests (rest) on #1888).
 func TestPlanAndDigestOfAShrinkingFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "img")
 	chunk := bytes.Repeat([]byte{3}, 1<<20)
-	if err := os.WriteFile(path, bytes.Repeat(chunk, 8), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	stop, stopped := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(stopped)
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-				_ = os.Truncate(path, 0)
-				_ = os.WriteFile(path, chunk, 0o600)
+	for _, tc := range []struct {
+		name string
+		call func(string) error
+	}{
+		{"BlockDigest", func(p string) error { _, err := BlockDigest(p); return err }},
+		{"Plan", func(p string) error { _, err := Plan(p); return err }},
+	} {
+		if err := os.WriteFile(path, bytes.Repeat(chunk, 8), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		testAfterRanges = func() {
+			if err := os.Truncate(path, 4<<20); err != nil {
+				t.Error(err)
 			}
 		}
-	}()
-	// Wait for the writer to finish before TempDir's cleanup runs. A
-	// writer still running can make the file again while RemoveAll
-	// empties the folder, and on Linux the cleanup then fails with
-	// "directory not empty".
-	defer func() {
-		close(stop)
-		<-stopped
-	}()
-	deadline := time.Now().Add(3 * time.Second)
-	digestHit, planHit := false, false
-	for time.Now().Before(deadline) && (!digestHit || !planHit) {
-		if _, err := BlockDigest(path); err != nil {
-			digestHit = true
+		err := tc.call(path)
+		testAfterRanges = nil
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("%s of a file cut after its size was taken: err = %v, want io.ErrUnexpectedEOF", tc.name, err)
 		}
-		if _, err := Plan(path); err != nil {
-			planHit = true
-		}
-	}
-	if !digestHit || !planHit {
-		t.Fatalf("shrinking file: digest error %v, plan error %v", digestHit, planHit)
 	}
 }
 
