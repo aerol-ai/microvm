@@ -35,11 +35,24 @@ func (s *Service) reserveWhileRowExists(ctx context.Context, sb *models.Sandbox)
 	s.releaseIfRowGone(ctx, sb.ID)
 }
 
-// releaseIfRowGone gives back id's slot if its row is gone. A sandbox created
-// again with the same id has a row, and keeps it. The read ignores the
-// caller's cancel: it is local, and a request that ended (a resize whose
+// releaseIfRowGone gives back id's slot if its row is gone. The read ignores
+// the caller's cancel: it is local, and a request that ended (a resize whose
 // client left) must still not leave a slot behind.
+//
+// A create of the same id (an Idempotency-Key retry, a failover recreate)
+// holds id's create lease from before its Admit until its row is written
+// or rolled back (create_lease.go), and in that time its slot has no row.
+// So the check runs under the lease, taken without waiting: while a create
+// holds it, the slot is the create's and stays, and a create that comes
+// during the check waits the few microseconds it takes. Without the lease,
+// a reconcile pass that read the old row could release a new create's slot
+// (review of #1878).
 func (s *Service) releaseIfRowGone(ctx context.Context, id string) {
+	release, ok := s.createLeases.tryAcquire(id)
+	if !ok {
+		return
+	}
+	defer release()
 	if _, err := s.store.Get(context.WithoutCancel(ctx), id); errors.Is(err, store.ErrNotFound) {
 		s.admitter.Release(id)
 	}

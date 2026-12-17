@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -149,5 +150,62 @@ func TestReserveWhileRowExists(t *testing.T) {
 				t.Fatalf("slot held = %v, want %v", held, tc.wantHeld)
 			}
 		})
+	}
+}
+
+// A create of the same id (an Idempotency-Key retry, a failover recreate)
+// holds its slot before its row exists. A reconcile pass that read the old
+// row and reached it then must leave that slot alone: releasing it ran the
+// new sandbox uncounted until the next pass (review of #1878).
+func TestReserveWhileRowExistsKeepsASameIDCreatesSlot(t *testing.T) {
+	ctx := context.Background()
+	const id = "sb-same-id"
+	svc, admitter, st := newCapacityHarness(t, nil, nil)
+	old := seedSandbox(t, st, id, models.SandboxStatusStarted, 1, 512)
+	if err := svc.DestroySandbox(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	// The new create: its lease, then its own slot, and no row yet.
+	release, ok := svc.createLeases.tryAcquire(id)
+	if !ok {
+		t.Fatal("lease taken")
+	}
+	if owned, err := admitter.AdmitOwned(id, capacity.Request{CPU: 1, MemoryMB: 512}); err != nil || !owned {
+		t.Fatalf("create admit: owned=%v err=%v", owned, err)
+	}
+	svc.reserveWhileRowExists(ctx, old) // the pass's old read
+	if snap := admitter.Snapshot(); snap.SandboxesActive != 1 {
+		t.Fatalf("the create's slot was released: active=%d", snap.SandboxesActive)
+	}
+	release()
+	// With no create left, the same pass releases a slot whose row is gone.
+	svc.reserveWhileRowExists(ctx, old)
+	if snap := admitter.Snapshot(); snap.SandboxesActive != 0 {
+		t.Fatalf("slot kept with no row and no create: active=%d", snap.SandboxesActive)
+	}
+}
+
+// finalizeStaleLocalSandbox deletes the row before it destroys the
+// runtime. When the destroy failed it returned before its Release, and with
+// the row gone nothing read the id again: the slot stayed until a restart
+// (review of #1878).
+func TestFinalizeStaleLocalSandboxReleasesTheSlotWhenTheDestroyFails(t *testing.T) {
+	ctx := context.Background()
+	rt := &recordingRuntime{destroyErr: errors.New("the VM will not stop")}
+	svc, st, admitter := newServiceRuntimeHarness(t, rt)
+	svc.cfg.EnableCluster = true
+	sb := wave30SeedSandbox(t, st, "sb-fin-slot", "inc-old")
+	admitter.Reserve(sb.ID, capacityRequestFromSandbox(sb))
+	err := svc.finalizeStaleLocalSandbox(ctx, sb, cluster.Placement{
+		SandboxID: sb.ID, OwnerNodeID: "other", IncarnationID: "inc-new",
+	}, false)
+	if err == nil {
+		t.Fatal("destroy failure was swallowed")
+	}
+	if _, err := st.Get(ctx, sb.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("row should be gone, got %v", err)
+	}
+	if snap := admitter.Snapshot(); snap.SandboxesActive != 0 {
+		t.Fatalf("slot kept for a sandbox with no row: active=%d", snap.SandboxesActive)
 	}
 }

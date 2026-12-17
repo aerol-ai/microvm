@@ -1844,7 +1844,13 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 		// runtime frees the address (gatewayReleaser).
 		if err := rt.Destroy(s.gatewayReleaserCtx(ctx, sandbox, false), sandbox); err != nil {
 			// With the row gone, the ordinary orphan-runtime sweep owns retries and
-			// cannot mistake this for a lifecycle-wide delete.
+			// cannot mistake this for a lifecycle-wide delete. The slot goes now:
+			// nothing reads this id's row again, so a slot kept here stayed held
+			// until sandboxd restarted (review of #1878). The sweep removes the
+			// runtime within a reconcile pass.
+			if s.admitter != nil {
+				s.admitter.Release(sandbox.ID)
+			}
 			return err
 		}
 	}
