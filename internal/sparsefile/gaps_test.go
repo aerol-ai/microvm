@@ -3,6 +3,7 @@ package sparsefile
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/signal"
@@ -30,7 +31,7 @@ func TestDataRangesEdgeOffsets(t *testing.T) {
 	if _, err := f.WriteAt([]byte("x"), int64(BlockSize)); err != nil {
 		t.Fatal(err)
 	}
-	if got := dataRanges(f, 100); len(got) != 0 {
+	if got := DataRanges(f, 100); len(got) != 0 {
 		t.Fatalf("data past the caller's size: %+v", got)
 	}
 	full := filepath.Join(dir, "full")
@@ -44,14 +45,39 @@ func TestDataRangesEdgeOffsets(t *testing.T) {
 	defer ff.Close()
 	// The hole (the end of the file) is past the caller's size, so the
 	// range is cut there rather than read off the end of what was asked.
-	got := dataRanges(ff, 100)
+	got := DataRanges(ff, 100)
 	if len(got) != 1 || got[0].Start != 0 || got[0].End != 100 {
 		t.Fatalf("hole past the caller's size: %+v", got)
 	}
 	ff.Close()
 	// A seek that is not "no more data" is the whole remainder: still right.
-	if got := dataRanges(ff, 50); len(got) != 1 || got[0] != (Range{0, 50}) {
+	if got := DataRanges(ff, 50); len(got) != 1 || got[0] != (Range{0, 50}) {
 		t.Fatalf("seek on a closed file: %+v", got)
+	}
+}
+
+// A file whose seeks never move forward ends the walk with the rest as one
+// range. On Linux, /dev/null answers SEEK_DATA and SEEK_HOLE with 0, which
+// used to loop forever and eat memory (#1884); macOS refuses SEEK_DATA on
+// it, which takes the same answer through the refusal.
+func TestDataRangesStopsWhenSeeksDoNotMoveForward(t *testing.T) {
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	done := make(chan []Range, 1)
+	go func() { done <- DataRanges(f, 100) }()
+	select {
+	case got := <-done:
+		if len(got) != 1 || got[0] != (Range{0, 100}) {
+			t.Fatalf("ranges of %s = %+v, want the whole file as one range", os.DevNull, got)
+		}
+	case <-time.After(10 * time.Second):
+		// Exit at once: the walk is still appending, and would take the
+		// machine's memory before the package's other tests finish.
+		fmt.Fprintf(os.Stderr, "DataRanges(%s) did not return: it loops instead of stopping\n", os.DevNull)
+		os.Exit(1)
 	}
 }
 
