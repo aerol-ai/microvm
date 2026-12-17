@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // diskUseChecked says whether a test may assert how much disk a copy uses.
@@ -287,6 +289,30 @@ func TestWriteDataBlocksWritesOnlyDataBlocks(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 	})
+}
+
+// This package's walk is sparsefile's, guard included: a file whose seeks
+// never move forward (Linux /dev/null answers every lseek with 0) gives the
+// whole file as one range instead of looping (#1884).
+func TestDataRangesStopsWhenSeeksDoNotMoveForward(t *testing.T) {
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	done := make(chan []byteRange, 1)
+	go func() { done <- dataRanges(f, 100) }()
+	select {
+	case got := <-done:
+		if len(got) != 1 || got[0] != (byteRange{0, 100}) {
+			t.Fatalf("dataRanges(%s) = %v, want the whole file as one range", os.DevNull, got)
+		}
+	case <-time.After(10 * time.Second):
+		// Exit at once: the walk is still appending, and would take the
+		// machine's memory before the package's other tests finish.
+		fmt.Fprintf(os.Stderr, "dataRanges(%s) did not return: it loops instead of stopping\n", os.DevNull)
+		os.Exit(1)
+	}
 }
 
 func TestCopySparseFailsOnAShortRead(t *testing.T) {

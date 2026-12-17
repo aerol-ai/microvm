@@ -253,8 +253,10 @@ func TestFirecrackerKernelIsRoots(t *testing.T) {
 func TestFirecrackerKernelIsRootsRefusesALink(t *testing.T) {
 	f, _ := newTestFirecracker(t)
 	link, target := rootLinkToARootFile(t, f, "/usr/bin")
-	if err := f.kernelIsRoots(link); err == nil {
-		t.Fatalf("kernelIsRoots(%s) accepted a link (to %s)", link, target)
+	// The refusal must be the file check's, not the folder walk's: the
+	// helper only proves the target's folders are root's, not the link's.
+	if err := f.kernelIsRoots(link); err == nil || !strings.Contains(err.Error(), "want a regular file") {
+		t.Fatalf("kernelIsRoots(%s), a link to %s = %v; want the regular-file refusal", link, target, err)
 	}
 }
 
@@ -280,6 +282,11 @@ func rootLinkToARootFile(t *testing.T, f *firecrackerHosts, dir string) (link, t
 			continue
 		}
 		return link, target
+	}
+	// On CI a skip would hide that the test stopped testing anything: the
+	// runner's /usr/bin has many such links.
+	if os.Getenv("CI") != "" {
+		t.Fatalf("no root link in %s to a file kernelIsRoots takes", dir)
 	}
 	t.Skipf("no root link in %s to a file kernelIsRoots takes", dir)
 	return "", ""

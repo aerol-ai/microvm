@@ -32,11 +32,11 @@ var zeroBlock = make([]byte, BlockSize)
 // Range is the half-open byte range [Start, End) of a file.
 type Range struct{ Start, End int64 }
 
-// dataRanges lists the ranges of f, of size bytes, the filesystem says may
+// DataRanges lists the ranges of f, of size bytes, the filesystem says may
 // hold data (lseek SEEK_DATA / SEEK_HOLE). Where it cannot, the rest of the
 // file is one range: still right, as zero blocks are skipped when read,
 // only slower.
-func dataRanges(f *os.File, size int64) []Range {
+func DataRanges(f *os.File, size int64) []Range {
 	var out []Range
 	for off := int64(0); off < size; {
 		data, err := f.Seek(off, unix.SEEK_DATA)
@@ -73,7 +73,7 @@ func dataRanges(f *os.File, size int64) []Range {
 func eachDataBlock(f *os.File, size int64, fn func(off int64, block []byte) error) error {
 	buf := make([]byte, bufSize)
 	next := int64(0) // the first offset not yet visited
-	for _, r := range dataRanges(f, size) {
+	for _, r := range DataRanges(f, size) {
 		start := max(r.Start-r.Start%BlockSize, next)
 		for off := start; off < r.End; {
 			n := min(int64(len(buf)), r.End-off)
