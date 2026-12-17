@@ -1,0 +1,442 @@
+---
+title: Sizing sandboxes from real use
+description: The big platforms pack machines two ways. They overcommit, and they size each workload from what it really uses. What Google's Autopilot measured, what Kubernetes VPA took from it, and the options this opens for AerolVM.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+*By [Suman Saurabh](https://www.linkedin.com/in/ssumansaurabh/), maintainer of AerolVM.*
+
+Every sandbox takes a share of its machine: some CPU and some memory. AerolVM decides how many sandboxes fit by adding up those shares. Our default share is 1 CPU and 1 GiB. On our test cluster on EKS, one worker machine took 18 sandboxes. Then it said "full". EKS is Amazon's hosted Kubernetes, the open-source system that runs containers across many machines.
+
+There are two ways to fit more. One is to promise more than the machine has, which is called overcommit. The other is to make each share closer to what the sandbox really uses. We read what Google and AWS have published on this. They do both. Google also built a system, Autopilot, that sets each job's share from its own past use, and its paper measured the result.
+
+This post explains those papers in plain words, then lays out the options for AerolVM. It ends with decisions to make, not a decision. We have not yet measured how much CPU and memory a real sandbox uses, and most choices depend on that number.
+
+**In short:**
+
+- A workload's **size** is the share booked for it. **Usage** is what it really uses. **Slack** is the gap. People book big because going over can get a program slowed or killed.
+- The big platforms do both: they overcommit, and they size each workload from its real use. On Google's Borg, the limits add up to well over 100% of the machines. AWS Lambda runs up to 10 times overcommit in production.
+- Autopilot sets each size from a fading history of the job's own use. In 500 jobs that moved to it, average memory slack fell from 75% to 20%. Days with an out-of-memory kill fell from 348 to 48.
+- Autopilot is weakest when a job has only hours of history. Sandboxes are often short-lived, though we have not measured how long. So their history would have to come from their template, image or customer.
+- Kubernetes VPA was inspired by Autopilot's simpler method, and has no automatic tuning per workload.
+- In AerolVM, CPU is what runs out: 18 sandboxes per worker, 24 after a counting fix. Memory would have allowed about 93. The options include raising only the CPU overcommit, or a smaller default size. Both need a measurement of busy-time CPU first.
+
+## Words this post uses
+
+| Word | What it means here |
+|---|---|
+| **Size**, or **limit** | The most CPU and memory a workload may use. You set it at create time. In AerolVM it is the `cpu` and `memoryMB` you pass. |
+| **Reservation** | The amount the scheduler counts when it decides whether a machine is full. In AerolVM it equals the size. Google's Borg keeps it as a separate number. |
+| **Usage** | What the workload really uses at a moment. |
+| **Slack** | Size minus usage: booked but unused. The Autopilot paper gives it as a share of the size. A 1 GiB size with 300 MiB used has about 70% slack. |
+| **Overcommit** | Booking more than the machine has, betting that not everyone uses their full size at once. A factor of 10 lets the sizes add up to 10 times the machine. |
+| **Throttling** | When CPU is short, programs are slowed down. Nothing dies. |
+| **OOM kill** | OOM means "out of memory". When memory is short, the operating system ends a program to free some. The work in it is lost. |
+| **Percentile** | The 95th percentile of a list of numbers is the value that 95% of them are at or below. |
+| **Template** | A saved starting point that many sandboxes are made from. |
+
+## Booking high is the safe choice for each user, and it fills the machine
+
+Here is a made-up example. You create a sandbox to run a test suite. You do not know how much memory the tests need, so you ask for 1 GiB. Most of the time the sandbox uses 300 MiB. For a short moment it reaches 600 MiB.
+
+In AerolVM, that 1 GiB is a cap, not memory set aside. The sandbox can never use more than 1 GiB, and it only takes what it touches. But the admission count, the sum a worker checks before it accepts a new sandbox, counts the full 1 GiB. So the 724 MiB of slack is booked but unused. When the count is full, the worker refuses new sandboxes, even if its real memory is mostly free.
+
+```mermaid
+flowchart LR
+    S["Size: 1 GiB"] -->|"really used"| U["Usage: 300 MiB"]
+    S -->|"booked, unused"| K["Slack: 724 MiB"]
+    U -->|"both counted"| C["Admission count"]
+    K -->|"both counted"| C
+    C -->|"when full"| R["New sandboxes refused"]
+```
+
+**What this shows:** admission counts the whole size, so slack fills the count and blocks new sandboxes, though most of that memory is not really used.
+
+A restaurant works the same way. It stops taking bookings when the booked tables are full, even if half the chairs at them are empty.
+
+Booking high is the sensible choice for each user. The Autopilot paper says a job that goes over its limits "might be throttled or killed", so people "request a larger limit than the job needs." Google even charges teams for what they book, not what they use. The paper says this has only a limited effect: the harm from booking too little far outweighs the savings from booking less.
+
+How big is the gap? The Autopilot paper cites a study of a month-long trace from one Google cluster. A trace is a record of what ran and what it used. That study found 50% average memory use.
+
+## The big platforms overcommit, and they size from use
+
+### Two ways to fit more
+
+**Way A: overcommit.** Keep every size as it is. Count the machine as bigger than it is, by a fixed factor.
+
+**Way B: size from use.** Measure what each workload really uses. Set its size to that, plus a margin.
+
+Here is a made-up example. A machine has 16 GiB. Every sandbox asks for 2 GiB, but its measured peak is 500 MiB. A 15% margin makes a size of about 600 MiB.
+
+```mermaid
+flowchart TB
+    subgraph A["Way A: overcommit factor of 2"]
+        A1["Machine: 16 GiB"] -->|"counted as"| A2["32 GiB of sizes"]
+        A2 -->|"2 GiB each"| A3["16 sandboxes"]
+    end
+    subgraph B["Way B: sized from use"]
+        B1["Machine: 16 GiB"] -->|"counted as"| B2["16 GiB of sizes"]
+        B2 -->|"600 MiB each"| B3["27 sandboxes"]
+    end
+```
+
+**What this shows:** with these made-up numbers, overcommit fits 16 sandboxes by betting on the whole machine. Sizing from use fits 27 without any overcommit.
+
+Way A bets that sandboxes will not all get busy at once. It is blind: the same factor applies to a sandbox that uses 5% of its size and one that uses 95%. Way B needs data about each workload, and a way to react when one grows.
+
+The two fail in different ways for CPU and memory. The 2015 Borg paper calls CPU "compressible": when it runs short, programs are slowed. Memory "generally cannot be reclaimed without killing the task." Think of CPU as lanes on a road: more cars, and everyone drives slower. Memory is seats on a bus: when they run out, someone has to get off.
+
+### What the papers say about overcommit
+
+**Google.** Google runs its clusters with Borg, its cluster manager. The paper "Borg: the Next Generation" studies a 2019 trace from eight Borg clusters. The sum of limits there is "well above 100%" of the machines, for CPU and for memory. The paper calls this statistical multiplexing: "betting that jobs will under-use the resources they request." In plain words: jobs rarely all peak at the same moment, so a machine can promise more than it has. It credits this for letting Google's users place more work on the same machines. Three cautions from the same paper. Its numbers are 1-hour averages. At that level, the share of the machines really used had not risen much since 2011. And it lists how far overcommit can be pushed as an open question.
+
+**AWS Lambda.** Lambda runs each function in a Firecracker microVM, a very small virtual machine. The Firecracker paper reports memory and CPU overcommit tested at "over 20x", and run in production "as high as 10x". It calls overcommit "a statistical bet". It explains the bet with two numbers: average use, which earns money, and a high percentile of use, which sets how much room must be kept free. In its words, "the mean represents revenue, and the Xth percentile represents cost." The closer the two, the tighter you can pack.
+
+Mixing many unrelated customers on one machine brings the two numbers closer, because their busy moments rarely line up. But the paper warns that workloads from one application, "and to an extent from the same customer or industry", behave as one workload. A hundred copies of one customer's job may get busy together.
+
+The papers also show that small sizes are normal at this scale. Lambda functions can be as small as 128 MB. In the Borg paper, 20% of lower-priority tasks ask for less than 0.1 CPU.
+
+### Borg keeps a limit and a separate reservation
+
+The 2015 Borg paper shows how Google overcommits from measured use. Each task (one running copy of a job) has a limit, set by its owner. Borg also keeps a reservation: its own estimate of what the task will really use. It starts equal to the limit. After 300 seconds it "decays slowly towards the actual usage plus a safety margin", and it is "rapidly increased if the usage exceeds it."
+
+```mermaid
+stateDiagram-v2
+    state "Reservation equals the limit" as Start
+    state "Reservation decays toward usage plus a margin" as Decay
+    state "Reservation raised fast" as Up
+    [*] --> Start : task starts
+    Start --> Decay : after 300 seconds
+    Decay --> Up : usage passes the reservation
+    Up --> Decay : over time
+```
+
+**What this shows:** Borg's estimate starts at the owner's limit, drifts down toward real use, and jumps back up when use catches it.
+
+High-priority production tasks are placed by their limits, so they never depend on the gap. Lower-priority work, such as batch jobs, is placed into the gap between limits and reservations. When the estimates turn out wrong, Borg kills or slows the lower-priority work, "never prod ones" (prod means the high-priority production tasks). About 20% of the work in the median Borg cluster runs in that gap.
+
+Google also tested pushing harder, on one live production cluster. For one week it used a smaller safety margin. The next week it used a margin halfway between that and the usual one. Out-of-memory kills "increased slightly" in both weeks. Google judged the gains worth it, and moved its other clusters to the halfway setting.
+
+### Our reading: the two work together
+
+Each paper credits something different. "Borg: the Next Generation" credits overcommit for more work per machine. The 2015 Borg paper bases the room it lends out on measured use. The Autopilot paper credits Autopilot with less slack and fewer OOM kills, as the next section shows.
+
+None of them says one method replaced the other. Our reading is that they work together. Overcommit bets on the gap between sizes and real use. Sizing from use makes that gap smaller and better known. So the bet that remains is smaller, and made with better data.
+
+## How Autopilot sizes a job from its own use
+
+Autopilot is Google's autoscaler for Borg. Its main job is to set each task's CPU and memory limits from that job's own past use. The paper states its goal as reducing slack while keeping OOM kills and CPU throttling rare.
+
+Some Google terms first. A **job** is a service, such as an authentication service. A **task** is one copy of it on one machine. In most jobs the tasks are identical copies, so they all get the same limit. A **serving** job answers users who are waiting. A **batch** job does work with no strict deadline.
+
+### It picks a high percentile from a fading history
+
+**Step 1: watch.** A monitoring system samples each task about once a second. It rolls the samples into 5-minute summaries. For memory, each summary keeps only the peak, because a task must have room for its peak.
+
+**Step 2: let old data fade.** Each 5-minute summary is weighted by its age. The weight halves every half-life: 12 hours for CPU, 48 hours for memory. So a memory sample from 2 days ago counts half, and one from 8 days ago counts about 6%. Limits can rise quickly when use rises, but they fall slowly when use drops.
+
+**Step 3: pick a percentile.** Here is an everyday example. You time your commute for 20 days and sort the times. The 95th percentile is the 19th: on 19 of 20 days the trip took that long or less. Autopilot picks a different statistic for each kind of job:
+
+| Resource and job | Statistic Autopilot uses |
+|---|---|
+| CPU, batch job | The average |
+| CPU, serving job | The 95th or 90th percentile |
+| Memory, low tolerance for OOM kills (the default for most large jobs) | The 98th percentile |
+| Memory, minimal tolerance (the default for small jobs) | The peak |
+
+**Step 4: add a margin and smooth.** That statistic is the raw recommendation. Autopilot adds a safety margin of 10 to 15%, a bit less for large limits. Then it keeps the highest value of the last hour, so the limit does not bounce.
+
+Here is a made-up example for memory. The 98th percentile of a job's weighted peaks is 800 MiB. That is the raw recommendation. A 12% margin makes it about 900 MiB. An hour ago the same steps gave 950 MiB, so the limit stays at 950 MiB until that value is more than an hour old.
+
+```mermaid
+flowchart TB
+    A["Usage, 1 sample per second"] -->|"every 5 minutes"| B["Summary per window"]
+    B -->|"older windows fade"| C["Weighted history"]
+    C -->|"pick a percentile"| D["Raw recommendation"]
+    D -->|"add 10 to 15%"| E["With margin"]
+    E -->|"highest of the last hour"| F["New limit"]
+```
+
+**What this shows:** how Autopilot's moving window method turns raw usage into one limit.
+
+Autopilot has a second method, the ML recommender. It runs many copies of the steps above with different half-lives and margins. For each job it keeps the copy that would have done best on that job's recent history. It scores them by weighing unused room against times the limit was too low.
+
+### The new limit goes back to the task
+
+```mermaid
+flowchart TB
+    T["Tasks on machines"] -->|"usage every second"| M["Monitoring system"]
+    M -->|"5-minute summaries"| R["Recommenders"]
+    R -->|"recommended limits"| S["Autopilot service"]
+    S -->|"chosen limits"| B["Borgmaster, the scheduler"]
+    B -->|"new limits"| L["Borglet, the agent on each machine"]
+    L -->|"applies the limits"| T
+```
+
+**What this shows:** the Autopilot loop, from a task's usage to a new limit on that same task.
+
+Autopilot switches all its jobs to soft memory limits. A task may go over a soft limit, and Borg kills it only when the whole machine runs short. A typical serving job also has many tasks behind a load balancer, which spreads requests across them. So a killed task's work moves to the others. The paper says "an occasional OOM while we learn what a task needs is OK." A sandbox has no such siblings. Autopilot also adds or removes tasks as load changes, but this post leaves that part out.
+
+### What Autopilot achieved
+
+The clearest test in the Autopilot paper is a before-and-after. It followed 500 jobs that moved to Autopilot in the same month:
+
+| The same 500 jobs | Month before, set by hand | Month after, Autopilot |
+|---|---|---|
+| Average memory slack | 75% | 20% |
+| Median memory slack | 84% | 17% |
+| Memory wasted, in machines' worth | 1,870 | 162 |
+| Days with at least one OOM kill | 348 | 48 |
+
+The paper also compares four groups of long-running jobs from across Google. They are different jobs, so this compares groups; it is not a before-and-after. Average memory slack was 60% for hand-set hard limits and 46% for hand-set soft limits. Autopilot's moving window method reached 31%, and its ML method 23%. The moving window is the method Kubernetes VPA later followed.
+
+OOM kills also went down. Over 99.5% of days for Autopilot jobs had none. Hand-set groups were at 98.7% (hard limits) and 97.5% (soft). The abstract says Autopilot cut the jobs "severely impacted by OOMs by a factor of 10". That figure most likely compares the ML method with hand-set soft limits. In the paper's Table 2, at its first threshold, the soft-limit group had 994 badly hit job-days and the ML group had 98. These are separate groups, not one group before and after. That ratio matches the factor of 10, though the paper does not say which pair it used. Against hard limits (807) the gap is about 8 times. The moving window method had 131, about 6 times fewer than hard limits.
+
+These results are observational, not a randomized test, and they cover jobs that ran for a whole month. At the time of writing, Autopilot jobs used over 48% of Google's resources.
+
+### Autopilot is weakest in a job's first hours
+
+Autopilot needs history. The paper reports that jobs running for less than a day have "significantly higher slack". Its finding on OOM kills for young jobs matters most for us. In full:
+
+> For jobs with less than 24h duration, there are almost no OOMs: however, if we filter out short jobs (ones with total task duration of less than 1.5 hours), there are more OOMs than in the steady state.
+
+Only jobs that started 7 or more days ago had OOM rates like the steady state.
+
+In plain words: the paper says Autopilot "is cautious with short jobs", and the youngest jobs rarely died. But jobs that had run for a few hours were sized from only hours of history. They died more often than older jobs. Sandboxes often live for minutes or hours, though we have not measured this. That is the range where Autopilot's own data shows sizing from a job's own history is weakest. So a sandbox's size has to come from somewhere other than its own short past.
+
+The companion paper, "Borg: the Next Generation", names one source. It says Autopilot uses "previous runs of the same or similar jobs" to set a new job's first request.
+
+### How Google got teams to trust it
+
+- **Show first.** Google's standard dashboard shows the limits Autopilot would set, even for jobs that do not use it.
+- **Test slowly.** A new method runs offline first. Next come dry runs, where its output is logged but not used. Then small tests, then one cluster at a time.
+- **Default on, with a way out.** Google turned it on for all small jobs and all new jobs, with notice and an opt-out. The paper reports "practically no user backlash."
+
+The paper also warns that tighter limits expose old bugs. One team blamed Autopilot for a memory problem. A few weeks later it found the real cause: a rare memory bug in its own code.
+
+## Kubernetes VPA was inspired by Autopilot's simple method
+
+Kubernetes runs containers in **pods**, on machines it calls **nodes**. Each container has a **request** and a **limit**. The scheduler uses the request "to decide which node to place the Pod on". The limit is the most the container may use. So the request plays the part of Borg's reservation.
+
+The Vertical Pod Autoscaler, or VPA, sets requests from real use. The Autopilot paper says VPA was "directly inspired by our moving window recommenders". Its defaults, from the VPA flags docs:
+
+| Setting | Default |
+|---|---|
+| Half-life of CPU and memory history | 24 hours |
+| Memory history | one peak per 24 hours, over 8 such periods |
+| Target percentile, CPU and memory | 90th |
+| Safety margin | 15% |
+| Smallest size it recommends | 25 millicores (0.025 CPU) and 250 MB |
+| After an OOM kill | memory raised 1.2 times, by at least 100 MiB |
+
+After an OOM kill, the real need is unknown, because the program died before it peaked. VPA's original design says it then records a made-up usage sample: the last usage times a safety factor.
+
+```mermaid
+sequenceDiagram
+    participant C as Container
+    participant N as Linux on the node
+    participant K as Kubernetes
+    participant R as VPA recommender
+    C->>N: memory goes past the limit
+    N->>C: OOM kill
+    K-->>R: reports the OOM
+    R->>R: adds a sample at 1.2 times last usage, at least 100 MiB more
+    R->>K: higher memory size for the next run
+```
+
+**What this shows:** how VPA turns one out-of-memory kill into a bigger memory size for the next run.
+
+VPA's original design also borrows history from similar containers. It sizes from "previous runs of the container and other containers with similar properties (name, image, command, args)."
+
+What VPA does not do, compared with Autopilot:
+
+- **No automatic tuning.** An operator sets the percentiles and half-lives, and some can be changed for one VPA. Nothing picks them per workload, as Autopilot's ML method does.
+- **Resizing can mean restarting.** Unless an in-place mode is used, a new size recreates the pod.
+- **Not every OOM is caught.** The docs say it "reacts to most out-of-memory events, but not in all situations."
+- **Not tested at large scale.** In the docs' words, "VPA performance has not been tested in large clusters."
+
+## What this means for AerolVM
+
+Here is the answer first. On our EKS workers, CPU is what runs out. Running short of CPU slows sandboxes down; running short of memory kills them. Memory has room to spare today, at least in the admission count. So the cheapest gains are on the CPU side, and the risky side is memory.
+
+### How a worker decides it is full
+
+A sandbox created with no size gets 1 CPU and 1024 MiB (`DefaultCPU` and `DefaultMemoryMB` in `pkg/models/types.go`). A worker admits a sandbox only if the sum of all sizes stays under its budget:
+
+```go
+// internal/config/config.go
+CPUReservationRatio:       getEnvFloat("SB_CPU_RESERVATION_RATIO", 0.9),
+MemoryReservationRatio:    getEnvFloat("SB_MEMORY_RESERVATION_RATIO", 0.85),
+MemoryFloorRatio:          getEnvFloat("SB_MEMORY_FLOOR_RATIO", 0.05),
+CPUOverProvisionFactor:    getEnvFloat("SB_CPU_OVERPROVISION_FACTOR", 10.0),
+MemoryOverProvisionFactor: getEnvFloat("SB_MEMORY_OVERPROVISION_FACTOR", 10.0),
+```
+
+- **CPU budget** = CPUs × 0.9 × 10, the overcommit factor. That is 9 times the CPUs.
+- **Memory budget** = memory × 0.85 × 10. That is 8.5 times the memory.
+- **One live check:** after counting the new sandbox, the worker must still have 5% of its memory free.
+
+The CPU and memory factors are two separate settings. The code's own comment says the count holds "regardless of whether the sandboxes are actually using it." That is Way A.
+
+On Kubernetes, the CPUs counted are not the machine's. They are the limit on the worker pod's **cgroup**, the Linux feature that caps CPU and memory for a group of processes. In v0.7.12 a fractional limit was rounded down to whole CPUs:
+
+```go
+// pkg/capacity/cgroup_limit.go (v0.7.12)
+cores := max(int(math.Floor(l.CPUs)), 1)
+```
+
+### What we measured on EKS
+
+On 2026-12-16 we ran AerolVM v0.7.12 on EKS. The workers were m7i.xlarge machines, an AWS type with 4 virtual CPUs. Sandboxes ran under gVisor, which runs each container on its own small kernel (the core of an operating system) written in Go. The cgroup that holds a worker's sandboxes was limited to 2.7 CPUs.
+
+```mermaid
+flowchart LR
+    A["Worker limit: 2.7 CPUs"] -->|"rounded down in v0.7.12"| B["2 CPUs"]
+    B -->|"times 0.9, times 10"| C["Budget: 18 CPUs"]
+    C -->|"1 CPU per sandbox"| D["18 sandboxes"]
+    A -->|"PR 1879: times 0.9, times 10"| E["Budget: 24.3 CPUs"]
+    E -->|"1 CPU per sandbox"| F["24 sandboxes"]
+```
+
+**What this shows:** how the admission formula turned a 2.7-CPU worker into 18 sandboxes, and how PR #1879 turns it into 24.
+
+The worker filled at 18 sandboxes, and CPU ran out first. By the memory formula it would have taken about 93.
+
+PR #1879 is merged. It stops the rounding, so the budget is 2.7 × 0.9 × 10 = 24.3, and the worker takes 24. That number comes from the formula; the live run was before the fix. The fix also raises the real bet. Against the 2.7 CPUs the sandboxes can really use, CPU overcommit goes from 18 ÷ 2.7, about 6.7 times, to 24.3 ÷ 2.7, 9 times.
+
+Our [k8s substrate post](/engineering-k8s-substrate/) reports 256 sandboxes on the same machine type, and 1,000 on a larger one. Those tests used much smaller sandboxes: 0.1 CPU and 64 MB. That post says the worker had 3 of the machine's 4 CPUs. By the formula, 3 CPUs allow 270 sandboxes of 0.1 CPU. So that fill stopped at the 256-slot network pool, not at CPU. At our 1-CPU default, the same worker would take 27.
+
+### One number does two jobs
+
+On the containerd engine (the container engine Docker is built on), a sandbox's `cpu` becomes a CPU **quota**: the CPU time it may use in each 100 ms. It is a hard cap. Its `memoryMB` becomes a hard memory limit:
+
+```go
+// internal/runtime/containerd/lifecycle.go
+out = append(out, oci.WithMemoryLimit(uint64(req.MemoryMB)*1024*1024))
+...
+// quota = cpus * period, period = 100ms.
+out = append(out, oci.WithCPUCFS(quota, cpuPeriod))
+```
+
+The same numbers are what admission counts. Google splits these two jobs: Borg keeps a limit and a separate reservation, and Kubernetes has a request and a limit. In AerolVM, shrinking a size to pack more also shrinks what the sandbox can ever use, even on an idle worker.
+
+### What we have not measured
+
+We have not measured how much CPU and memory a real sandbox uses, idle or busy. We have not measured how long sandboxes live, or how many are busy at the same moment. Every option below gets safer with those numbers.
+
+### Where sandboxes are harder than Google's jobs
+
+1. **No long history.** Sandboxes are often short-lived, though we have not measured how long. Autopilot's memory history has a 48-hour half-life, and its own data shows the first hours are the riskiest.
+2. **No siblings.** A sandbox is one user's machine, with their files and running programs. An OOM kill there is a failure the user sees.
+3. **Correlated batches.** An agent may start many sandboxes from one template at once. Lambda's paper warns that workloads from one application, "and to an extent from the same customer", behave as one.
+4. **Hard caps.** On containerd, AerolVM's CPU and memory limits are hard. Borg lets tasks borrow idle CPU, and Autopilot uses soft memory limits.
+
+### The options
+
+These are options with trade-offs, not a plan. Counts are per m7i.xlarge worker with 2.7 CPUs, after PR #1879, with 1 GiB per sandbox. They come from the formula, not from a measurement.
+
+| Option | Sandboxes per worker | What can go wrong | What we must measure first |
+|---|---|---|---|
+| Today | 24 | | |
+| 1. Measure and show, change nothing | 24 | Nothing changes yet | This option is the measurement |
+| 2. Raise only the CPU factor, from 10 to 20 | 48 | Busy sandboxes slow each other down | Busy-time CPU per sandbox, and how many are busy at once |
+| 3. Smaller default size, 0.5 CPU | 48 | Every default sandbox is capped at half a CPU, even on an idle worker | How many users keep the default, and how much CPU they use |
+| 4. Count an estimate, keep the size as the cap | Depends on real use | A wrong estimate leaves the worker short, and someone is slowed or killed | Use per template, and how fast it changes |
+| 5. Start new sandboxes from history | Depends on real use | One template can serve very different jobs | How much use varies within one template |
+| 6. Grow a sandbox while it runs, learn from kills | Lets sizes start smaller | The worker may have no room to grow into | How fast memory grows inside a sandbox |
+| 7. Raise the memory factor | 24, no change | OOM kills, with no gain while CPU runs out first | Memory peaks |
+
+**Option 1** records each sandbox's CPU use and memory peak, by template, image and customer. It shows what a size from real use would have been. Google's dashboard and VPA's "Off" mode do the same. It changes nothing, and every other option needs its data.
+
+**Option 2** is the one our own numbers point to. CPU is what runs out, and the CPU factor is its own setting (`SB_CPU_OVERPROVISION_FACTOR`), apart from memory's. A factor of 20 gives 2.7 × 0.9 × 20 = 48.6, so 48 sandboxes, with no change to the default size. The risk is real, though. One busy sandbox slows its neighbors. If all 48 got busy at once, each would get about 0.06 of a CPU, against about 0.11 with 24. And we have not measured busy-time CPU use, so we do not know how often that happens.
+
+**Option 3** gives the same count by halving the default size instead. The catch is the hard cap: a 0.5-CPU sandbox can never use more than half a CPU, even when the worker is idle. Users can already ask for a smaller sandbox at create time. Rust takes whole CPUs only:
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    const sandbox = await client.create({
+      image: "ubuntu:22.04",
+      cpu: 0.5,
+      memoryMB: 512,
+    });
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    sandbox = client.create(image="ubuntu:22.04", cpu=0.5, memory_mb=512)
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    sandbox, err := client.Create(ctx, sdktypes.CreateSandboxOptions{
+        Image:    "ubuntu:22.04",
+        CPU:      0.5,
+        MemoryMB: 512,
+    })
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    // Rust takes whole CPUs, so 1 is its smallest CPU size.
+    let sandbox = client.create(CreateOptions {
+        image: "ubuntu:22.04".into(),
+        cpu: Some(1),
+        memory_mb: Some(512),
+        ..Default::default()
+    })?;
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    Sandbox sandbox = client.create(new CreateOptions()
+        .setImage("ubuntu:22.04")
+        .setCpu(0.5)
+        .setMemoryMb(512));
+    ```
+  </TabItem>
+</Tabs>
+
+**Option 4** is Borg's split. Admission would count an estimate that starts at the sandbox's size and fades toward its measured use. The sandbox's own caps stay as the user set them. Borg has lower-priority work to slow or kill first when the estimate is wrong. AerolVM would need its own rule for who gives way, and the fade would have to work in minutes, not days.
+
+**Option 5** fills the gap that short lives leave. A new sandbox has no history, but its template, its image or its customer may. This is the "previous runs of the same or similar jobs" idea from "Borg: the Next Generation". VPA's design has the same idea. Any history per customer has to stay within that customer's own data.
+
+```mermaid
+flowchart TB
+    N["New sandbox, no history"] -->|"check"| Q1{"Enough runs of this template?"}
+    Q1 -->|"yes"| S1["Size from template history"]
+    Q1 -->|"no"| Q2{"Enough runs of this image?"}
+    Q2 -->|"yes"| S2["Size from image history"]
+    Q2 -->|"no"| Q3{"Enough runs for this customer?"}
+    Q3 -->|"yes"| S3["Size from customer history"]
+    Q3 -->|"no"| S4["Default size"]
+    S1 -->|"starts at this size"| W["Watch usage while it runs"]
+    S2 -->|"starts at this size"| W
+    S3 -->|"starts at this size"| W
+    S4 -->|"starts at this size"| W
+    W -->|"feeds back"| H["History per template, image, customer"]
+```
+
+**What this shows:** one way a brand-new sandbox could get a size from the closest history that exists, falling back to the default.
+
+**Option 6** uses what AerolVM already has. A running container sandbox can be resized without a restart (see [Change CPU or memory](/sandboxes/#change-cpu-or-memory)). So can a WebAssembly sandbox, which runs a portable code format inside the server. A watcher could grow a sandbox before it reaches its memory limit, if the worker has room. After an OOM kill, it could raise that template's size, as VPA does. Firecracker microVMs and V8 isolates (JavaScript sandboxes) cannot be resized yet.
+
+**On memory**, the only check based on real use today is the 5% free-memory floor, read when a sandbox is admitted. There is one more, opt-in check: `SB_FIRECRACKER_RSS_WATERMARK_RATIO`. It adds up the memory that each Firecracker VM really holds. Take the host's memory, minus that sum, minus the new sandbox's memory. If what is left is below a set share of the host's memory, the check refuses the sandbox. It is off by default. It runs only on servers with Firecracker turned on, and it counts only Firecracker VMs. So it does nothing for gVisor workers like ours on EKS.
+
+## What to decide
+
+1. **What to measure, and where to keep it.** CPU when idle and busy, memory peaks, lifetimes, and how many sandboxes are busy at once. Keep them by template, image and customer. Every other decision depends on these numbers.
+2. **How to get more CPU room.** Raise the CPU factor, shrink the default size, or both, once busy-time CPU is known. The first keeps each sandbox's cap; the second keeps the bet smaller.
+3. **Whether memory needs a guard based on real use** on gVisor and containerd workers, like the Firecracker one, before any memory change.
+4. **What an OOM kill should change.** Nothing, a bigger size for that template next time, or growing a sandbox before the kill.
+5. **Whether admission should count an estimate instead of the size,** and which sandboxes give way when the estimate is wrong.
+
+## Read more
+
+- Rzadca et al., [Autopilot: workload autoscaling at Google](https://research.google/pubs/autopilot-workload-autoscaling-at-google-scale/), EuroSys 2020 ([DOI](https://doi.org/10.1145/3342195.3387524)).
+- Verma et al., [Large-scale cluster management at Google with Borg](https://research.google/pubs/large-scale-cluster-management-at-google-with-borg/), EuroSys 2015. Section 5.5 covers resource reclamation.
+- Tirmazi et al., [Borg: the Next Generation](https://research.google/pubs/borg-the-next-generation/), EuroSys 2020 ([DOI](https://doi.org/10.1145/3342195.3387517)).
+- Agache et al., [Firecracker: Lightweight Virtualization for Serverless Applications](https://www.usenix.org/conference/nsdi20/presentation/agache), NSDI 2020. Sections 4.2 and 5.4 cover overcommit.
+- Kubernetes [Vertical Pod Autoscaler](https://github.com/kubernetes/autoscaler/tree/master/vertical-pod-autoscaler): the [flags](https://github.com/kubernetes/autoscaler/blob/master/vertical-pod-autoscaler/docs/flags.md), [known limitations](https://github.com/kubernetes/autoscaler/blob/master/vertical-pod-autoscaler/docs/known-limitations.md) and the original [design proposal](https://github.com/kubernetes/design-proposals-archive/blob/main/autoscaling/vertical-pod-autoscaler.md).
+- On this site: [Placement and failover](/engineering-placement-failover/) for how a cluster picks a worker, [How and why we built our k8s substrate](/engineering-k8s-substrate/), and [Sandboxes](/sandboxes/) for sizes and resize.
