@@ -1691,6 +1691,11 @@ func (s *Service) CreateSandboxWithID(ctx context.Context, req models.CreateSand
 		if err := s.FinishRollbackPending(ctx, id); err != nil {
 			return nil, err
 		}
+		// The rollback deleted the row, and the lease is still held: as
+		// with no row above, a slot the ID still holds is an older
+		// lifetime's. Without this the create left it to that lifetime,
+		// whose paths were over, and it stayed held until a restart.
+		ctx = withCreateIDFree(ctx, id)
 	}
 	resp, err := s.createSandbox(ctx, req, id)
 	// A failed earlier create of this ID can leave its runtime instance

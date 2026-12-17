@@ -135,6 +135,35 @@ func TestSlotLateDestroyReleaseLeavesTheNewLifetimesSlot(t *testing.T) {
 	}
 }
 
+// A create that retries after a failed create of its id finishes that
+// create's rollback (rollback-pending row) and creates afresh under the
+// lease. A slot an older lifetime still holds (here: a stale reserve that
+// outlived its row) is then that lifetime's leftover, and the create takes
+// it over, as one that found no row does. Left to the older lifetime, it
+// stayed held after the new sandbox's own destroy (#1888 review).
+func TestSlotCreateAfterARollbackTakesOverAnOlderLifetimesSlot(t *testing.T) {
+	ctx := context.Background()
+	const id = "sb-slot-rollback-retry"
+	svc, _, admitter := newSlotLifeHarness(t)
+	if err := slotLifeCreate(ctx, svc, id, 1, 512); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.MarkRollbackPending(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := admitter.Admit(id, capacity.Request{CPU: 1, MemoryMB: 512, Owner: "an-older-lifetime"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := slotLifeCreate(ctx, svc, id, 2, 1024); err != nil {
+		t.Fatalf("create after the rollback: %v", err)
+	}
+	assertSlot(t, admitter, 1, 2, 1024, "after the create that finished the rollback")
+	if err := svc.DestroySandbox(ctx, id); err != nil {
+		t.Fatalf("DestroySandbox: %v", err)
+	}
+	assertSlot(t, admitter, 0, 0, 0, "after the new lifetime's destroy")
+}
+
 // Path 9 x path 1: finalizeStaleLocalSandbox deletes the row before the
 // runtime destroy, then releases (on success and on failure alike).
 func TestSlotStaleFinalizeReleaseLeavesTheNewLifetimesSlot(t *testing.T) {
