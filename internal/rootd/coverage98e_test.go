@@ -2036,7 +2036,15 @@ func TestCoverage98RootLast(t *testing.T) {
 	}
 
 	fc, _ := newTestFirecracker(t)
-	if err := fc.kernelIsRoots("/usr/bin/true"); err != nil {
+	// Resolve the name first: where coreutils is the uutils multicall
+	// binary (Ubuntu runners), /usr/bin/true is a link to it, and
+	// kernelIsRoots rightly refuses a link. The file it names is still
+	// root's own regular file.
+	trueBin, err := filepath.EvalSymlinks("/usr/bin/true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fc.kernelIsRoots(trueBin); err != nil {
 		t.Fatal(err)
 	}
 	if err := fc.kernelIsRoots("/usr/bin/no-such-kernel-cov98"); err == nil {
