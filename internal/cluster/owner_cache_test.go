@@ -251,25 +251,41 @@ func TestOwnerCacheMemoryPerEntry(t *testing.T) {
 	for i := range ids {
 		ids[i] = "sb-" + uuid.NewString()
 	}
-	var before, after runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&before)
-	oc := NewOwnerCache("edge", ownerCacheMaxEntries, time.Minute, nil)
-	for i, id := range ids {
-		// A copy: in the daemon the id comes from the request path, so the
-		// cache is what keeps its bytes alive.
-		oc.Put(strings.Clone(id), OwnerInfo{NodeID: nodes[i%len(nodes)]}, tenants[i%len(tenants)], true)
+	// The heap is the whole process's: goroutines an earlier test left
+	// (memberlist, Raft) can free memory between the two readings. Then the
+	// heap shrinks, and the unsigned difference wrapped to about 2^64 bytes
+	// (1125899906842618 bytes per entry on CI, #1891). A shrink says nothing
+	// about the cache, so that reading is taken again.
+	var perEntry float64
+	var entries int
+	for try := 1; ; try++ {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		oc := NewOwnerCache("edge", ownerCacheMaxEntries, time.Minute, nil)
+		for i, id := range ids {
+			// A copy: in the daemon the id comes from the request path, so
+			// the cache is what keeps its bytes alive.
+			oc.Put(strings.Clone(id), OwnerInfo{NodeID: nodes[i%len(nodes)]}, tenants[i%len(tenants)], true)
+		}
+		runtime.GC()
+		runtime.ReadMemStats(&after)
+		entries = oc.Len()
+		runtime.KeepAlive(oc)
+		if grown := int64(after.HeapAlloc) - int64(before.HeapAlloc); grown > 0 {
+			perEntry = float64(grown) / float64(entries)
+			break
+		}
+		if try == 5 {
+			t.Fatalf("the heap shrank during all %d readings; no measurement", try)
+		}
 	}
-	runtime.GC()
-	runtime.ReadMemStats(&after)
-	perEntry := float64(after.HeapAlloc-before.HeapAlloc) / float64(oc.Len())
 	t.Logf("owner cache: %d entries, %.0f bytes/entry, %.2f MiB total",
-		oc.Len(), perEntry, perEntry*float64(oc.Len())/(1<<20))
+		entries, perEntry, perEntry*float64(entries)/(1<<20))
 	if perEntry > 400 {
 		t.Fatalf("%.0f bytes per entry; the documented bound is 400", perEntry)
 	}
 	runtime.KeepAlive(ids)
-	runtime.KeepAlive(oc)
 }
 
 // The routing counters the router (pkg/api/clusterroute) bumps.

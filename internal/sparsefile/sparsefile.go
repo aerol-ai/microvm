@@ -67,13 +67,23 @@ func DataRanges(f *os.File, size int64) []Range {
 	return out
 }
 
+// testAfterRanges, set only by tests, runs in eachDataBlock between the
+// listing of the data ranges and their reads. A file that shrinks there is
+// what the short-read error is for. Before the listing, a shrink is no error:
+// the new end reads as a hole, and less is listed.
+var testAfterRanges func()
+
 // eachDataBlock calls fn with the offset and bytes of every BlockSize block
 // of f that is not all zeros, in order. Blocks sit at multiples of BlockSize
 // whatever the filesystem's ranges look like (the last one may be short).
 func eachDataBlock(f *os.File, size int64, fn func(off int64, block []byte) error) error {
 	buf := make([]byte, bufSize)
 	next := int64(0) // the first offset not yet visited
-	for _, r := range DataRanges(f, size) {
+	ranges := DataRanges(f, size)
+	if testAfterRanges != nil {
+		testAfterRanges()
+	}
+	for _, r := range ranges {
 		start := max(r.Start-r.Start%BlockSize, next)
 		for off := start; off < r.End; {
 			n := min(int64(len(buf)), r.End-off)
