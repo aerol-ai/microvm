@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -159,6 +160,35 @@ func TestAdmitCPUOverProvisionFactor(t *testing.T) {
 	}
 	if snap.CPUOverProvisionFactor != 10.0 {
 		t.Fatalf("CPUOverProvisionFactor = %v, want 10", snap.CPUOverProvisionFactor)
+	}
+}
+
+// The CPU budget counts a cgroup's fractional CPUs. An EKS m7i.xlarge
+// worker's runtime container gets 2.7 CPUs; flooring that to 2 cores
+// admitted 18 default (1 CPU) sandboxes at 0.9 × 10x. 2.7 admits 24, as
+// placement must see in the snapshot's budget (live, EKS, 2026-12-16).
+func TestAdmitCountsFractionalCgroupCPUs(t *testing.T) {
+	host := HostInfo{CPUCores: 4, MemoryTotalMB: 1_000_000}.ClampedTo(CgroupLimit{CPUs: 2.7})
+	a := New(host, Limits{
+		CPUReservationRatio:    0.9,
+		MemoryReservationRatio: 1.0,
+		CPUOverProvisionFactor: 10.0,
+	}, nil)
+	for i := range 24 {
+		id := fmt.Sprintf("s-%d", i)
+		if err := a.Admit(id, Request{CPU: 1, MemoryMB: 1}); err != nil {
+			t.Fatalf("admit %s: %v", id, err)
+		}
+	}
+	if err := a.Admit("overflow", Request{CPU: 1, MemoryMB: 1}); !errors.Is(err, ErrCapacityExceeded) {
+		t.Fatalf("the 25th 1-CPU sandbox: got %v, want the 24.3 CPU budget exceeded", err)
+	}
+	snap := a.Snapshot()
+	if math.Abs(snap.CPUBudget-24.3) > 1e-9 {
+		t.Fatalf("CPUBudget = %v, want 24.3 (2.7 × 0.9 × 10)", snap.CPUBudget)
+	}
+	if snap.HostCPUCores != 2 {
+		t.Fatalf("HostCPUCores = %d, want the 2 whole cores older peers read", snap.HostCPUCores)
 	}
 }
 

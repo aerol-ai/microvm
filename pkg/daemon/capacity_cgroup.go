@@ -45,6 +45,7 @@ func capacityFromCgroupParent(cfg config.Config, logger *slog.Logger, host capac
 		"machine_cpu_cores", host.CPUCores,
 		"machine_memory_mb", host.MemoryTotalMB,
 		"cpu_cores", clamped.CPUCores,
+		"cpus", clamped.CPUs,
 		"memory_mb", clamped.MemoryTotalMB,
 	)
 	if cfg.FirecrackerSnapshotIOCgroup && l.MemoryBytes > 0 {
@@ -53,4 +54,18 @@ func capacityFromCgroupParent(cfg config.Config, logger *slog.Logger, host capac
 		return clamped, capacity.NewCgroupWorkingSetProbe(cntr.CgroupRoot, l, probe), nil
 	}
 	return clamped, capacity.NewCgroupMemProbe(cntr.CgroupRoot, l, probe), nil
+}
+
+// withHostOverrides applies the operator's SB_HOST_CPU_CORES and
+// SB_HOST_MEMORY_MB after the cgroup's numbers, and they win. A CPU
+// override also clears the cgroup's fraction (HostInfo.CPUs), which the
+// budget would otherwise count instead of the operator's cores.
+func withHostOverrides(cfg config.Config, host capacity.HostInfo) capacity.HostInfo {
+	if cfg.HostCPUCoresOverride > 0 {
+		host.CPUCores, host.CPUs = cfg.HostCPUCoresOverride, 0
+	}
+	if cfg.HostMemoryMBOverride > 0 {
+		host.MemoryTotalMB = cfg.HostMemoryMBOverride
+	}
+	return host
 }

@@ -136,17 +136,19 @@ func TestHostInfoClampedTo(t *testing.T) {
 		want HostInfo
 	}{
 		{"pod smaller than the machine", host, CgroupLimit{CPUs: 15, MemoryBytes: 53687091200},
-			HostInfo{CPUCores: 15, MemoryTotalMB: 51200, DiskTotalGB: 100}},
+			HostInfo{CPUCores: 15, CPUs: 15, MemoryTotalMB: 51200, DiskTotalGB: 100}},
 		{"no limit keeps the machine", host, CgroupLimit{}, host},
 		{"a limit above the machine keeps the machine", host, CgroupLimit{CPUs: 64, MemoryBytes: 1 << 40}, host},
-		{"half a CPU is one core", host, CgroupLimit{CPUs: 0.5}, HostInfo{CPUCores: 1, MemoryTotalMB: 63000, DiskTotalGB: 100}},
-		{"3.9 CPUs round down", host, CgroupLimit{CPUs: 3.9}, HostInfo{CPUCores: 3, MemoryTotalMB: 63000, DiskTotalGB: 100}},
+		{"half a CPU is one core", host, CgroupLimit{CPUs: 0.5}, HostInfo{CPUCores: 1, CPUs: 1, MemoryTotalMB: 63000, DiskTotalGB: 100}},
+		{"3.9 CPUs: 3 whole cores, the budget keeps 3.9", host, CgroupLimit{CPUs: 3.9}, HostInfo{CPUCores: 3, CPUs: 3.9, MemoryTotalMB: 63000, DiskTotalGB: 100}},
+		{"an EKS m7i.xlarge worker's 2.7 CPUs", HostInfo{CPUCores: 4}, CgroupLimit{CPUs: 2.7}, HostInfo{CPUCores: 2, CPUs: 2.7}},
 		{"nothing detected takes the limit", HostInfo{}, CgroupLimit{CPUs: 3, MemoryBytes: 12884901888},
-			HostInfo{CPUCores: 3, MemoryTotalMB: 12288}},
+			HostInfo{CPUCores: 3, CPUs: 3, MemoryTotalMB: 12288}},
+		{"a limit above the machine keeps the machine's whole cores", HostInfo{CPUCores: 2}, CgroupLimit{CPUs: 2.5}, HostInfo{CPUCores: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := tc.host.ClampedTo(tc.l)
-			if got.CPUCores != tc.want.CPUCores || got.MemoryTotalMB != tc.want.MemoryTotalMB || got.DiskTotalGB != tc.want.DiskTotalGB {
+			if got.CPUCores != tc.want.CPUCores || got.CPUs != tc.want.CPUs || got.MemoryTotalMB != tc.want.MemoryTotalMB || got.DiskTotalGB != tc.want.DiskTotalGB {
 				t.Fatalf("got %+v, want %+v", got, tc.want)
 			}
 		})

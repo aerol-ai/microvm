@@ -445,7 +445,16 @@ type RSSSource interface {
 
 // HostInfo describes the static host capacity.
 type HostInfo struct {
-	CPUCores      int
+	CPUCores int
+	// CPUs is the exact CPU a cgroup limit leaves when it is not whole
+	// (2.7 for an EKS m7i.xlarge worker's runtime container); 0 means
+	// CPUCores. The CPU budget counts it: flooring 2.7 to 2 cost a quarter
+	// of that worker's room, 18 default sandboxes instead of 24 (live,
+	// 2026-12-16). CPUCores stays whole, since heartbeats, the operator
+	// and the CLI carry it as an int and an older peer cannot read 2.7.
+	// Whatever sets CPUCores after ClampedTo (SB_HOST_CPU_CORES, a pod
+	// quota) clears it.
+	CPUs          float64
 	MemoryTotalMB int
 	// DiskTotalGB is the disk budget for sandbox storage. It is auto-detected
 	// from the host filesystem by default and can be overridden by
@@ -1293,11 +1302,19 @@ func (a *Admitter) memOverProvisionFactor() float64 {
 	return a.limits.MemoryOverProvisionFactor
 }
 
-// cpuBudget is the post-overcommit reservation ceiling: cores × ratio × factor.
+// cpus is the CPU the budget counts: the exact limit, else the cores.
+func (h HostInfo) cpus() float64 {
+	if h.CPUs > 0 {
+		return h.CPUs
+	}
+	return float64(h.CPUCores)
+}
+
+// cpuBudget is the post-overcommit reservation ceiling: CPUs × ratio × factor.
 // Floored at 0.01 so a host with extreme ratios still admits the smallest
 // fractional ask we model.
 func (a *Admitter) cpuBudget() float64 {
-	budget := float64(a.host.CPUCores) * a.limits.CPUReservationRatio * a.cpuOverProvisionFactor()
+	budget := a.host.cpus() * a.limits.CPUReservationRatio * a.cpuOverProvisionFactor()
 	if budget < 0.01 {
 		budget = 0.01
 	}

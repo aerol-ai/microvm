@@ -144,3 +144,28 @@ func TestCapacityProbeSnapshotIOCgroup(t *testing.T) {
 		})
 	}
 }
+
+// The operator's SB_HOST_* numbers win over the cgroup's, and a CPU
+// override also drops the cgroup's fraction: the budget counts CPUs before
+// CPUCores, so a kept 2.7 would quietly overrule SB_HOST_CPU_CORES=16.
+func TestWithHostOverrides(t *testing.T) {
+	cgroup := capacity.HostInfo{CPUCores: 2, CPUs: 2.7, MemoryTotalMB: 11303}
+	for _, tc := range []struct {
+		name string
+		cfg  config.Config
+		want capacity.HostInfo
+	}{
+		{"none: the cgroup's numbers", config.Config{}, cgroup},
+		{"CPU: the operator's cores, no fraction", config.Config{HostCPUCoresOverride: 16},
+			capacity.HostInfo{CPUCores: 16, MemoryTotalMB: 11303}},
+		{"memory only: the fraction stays", config.Config{HostMemoryMBOverride: 4096},
+			capacity.HostInfo{CPUCores: 2, CPUs: 2.7, MemoryTotalMB: 4096}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := withHostOverrides(tc.cfg, cgroup)
+			if got.CPUCores != tc.want.CPUCores || got.CPUs != tc.want.CPUs || got.MemoryTotalMB != tc.want.MemoryTotalMB {
+				t.Fatalf("got %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
