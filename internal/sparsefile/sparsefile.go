@@ -53,6 +53,14 @@ func dataRanges(f *os.File, size int64) []Range {
 		if err != nil || hole > size {
 			hole = size
 		}
+		// Each pass must move forward. A file that answers data before off,
+		// or a hole at or before its data, would loop here forever, growing
+		// out without end: Linux /dev/null answers every lseek with 0, and
+		// that ran the CI runner out of memory (#1884). Treat the rest of the
+		// file as one range, as when the seek is refused.
+		if data < off || hole <= data {
+			return append(out, Range{off, size})
+		}
 		out = append(out, Range{data, hole})
 		off = hole
 	}

@@ -3,6 +3,7 @@ package sparsefile
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/signal"
@@ -52,6 +53,31 @@ func TestDataRangesEdgeOffsets(t *testing.T) {
 	// A seek that is not "no more data" is the whole remainder: still right.
 	if got := dataRanges(ff, 50); len(got) != 1 || got[0] != (Range{0, 50}) {
 		t.Fatalf("seek on a closed file: %+v", got)
+	}
+}
+
+// A file whose seeks never move forward ends the walk with the rest as one
+// range. On Linux, /dev/null answers SEEK_DATA and SEEK_HOLE with 0, which
+// used to loop forever and eat memory (#1884); macOS refuses SEEK_DATA on
+// it, which takes the same answer through the refusal.
+func TestDataRangesStopsWhenSeeksDoNotMoveForward(t *testing.T) {
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	done := make(chan []Range, 1)
+	go func() { done <- dataRanges(f, 100) }()
+	select {
+	case got := <-done:
+		if len(got) != 1 || got[0] != (Range{0, 100}) {
+			t.Fatalf("ranges of %s = %+v, want the whole file as one range", os.DevNull, got)
+		}
+	case <-time.After(10 * time.Second):
+		// Exit at once: the walk is still appending, and would take the
+		// machine's memory before the package's other tests finish.
+		fmt.Fprintf(os.Stderr, "dataRanges(%s) did not return: it loops instead of stopping\n", os.DevNull)
+		os.Exit(1)
 	}
 }
 

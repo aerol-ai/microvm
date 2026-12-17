@@ -244,6 +244,47 @@ func TestFirecrackerKernelIsRoots(t *testing.T) {
 	}
 }
 
+// A kernel path whose last part is a link is refused, even when the link
+// and the file it names are both root's: the agent could not swap a root
+// link, but the rule is "root's own regular file", so it holds without
+// asking who owns the link. A test is not root, so it cannot make a root
+// link; it borrows one the system already has in /usr/bin (the GitHub
+// runner's /usr/bin/true is one, a uutils link, and first showed this).
+func TestFirecrackerKernelIsRootsRefusesALink(t *testing.T) {
+	f, _ := newTestFirecracker(t)
+	link, target := rootLinkToARootFile(t, f, "/usr/bin")
+	if err := f.kernelIsRoots(link); err == nil {
+		t.Fatalf("kernelIsRoots(%s) accepted a link (to %s)", link, target)
+	}
+}
+
+// rootLinkToARootFile finds a link in dir whose target kernelIsRoots takes,
+// so a refusal of the link is about the link and nothing else.
+func rootLinkToARootFile(t *testing.T, f *firecrackerHosts, dir string) (link, target string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Skipf("no %s: %v", dir, err)
+	}
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		link = filepath.Join(dir, e.Name())
+		var st unix.Stat_t
+		if unix.Lstat(link, &st) != nil || st.Uid != 0 {
+			continue
+		}
+		target, err = filepath.EvalSymlinks(link)
+		if err != nil || f.kernelIsRoots(target) != nil {
+			continue
+		}
+		return link, target
+	}
+	t.Skipf("no root link in %s to a file kernelIsRoots takes", dir)
+	return "", ""
+}
+
 func TestFirecrackerCommand(t *testing.T) {
 	f, _ := newTestFirecracker(t)
 	if _, _, err := f.command(context.Background(), "sb-3", &rootdpb.SpawnHostRequest{}); status.Code(errOf(err)) != codes.FailedPrecondition {
