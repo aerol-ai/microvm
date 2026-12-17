@@ -17,7 +17,6 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/aerol-ai/microvm/internal/fileflag"
 	"github.com/aerol-ai/microvm/internal/rootd/rootdpb"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
 	"github.com/aerol-ai/microvm/pkg/mounts"
@@ -56,30 +55,25 @@ func TestCoverage98FirecrackerFolders(t *testing.T) {
 	if _, err := f.subFolder(dfd, "mode", os.Getuid(), os.Getgid(), 0o700); err == nil {
 		t.Fatal("subFolder chmod after a closed fd")
 	}
-	f.fchown = func(fd, uid, gid int) error { return unix.Fchown(fd, uid, gid) }
+	// fchownAny, not unix.Fchown: on Linux the folder is an O_PATH handle,
+	// which fchown refuses with EBADF.
+	f.fchown = fchownAny
 	got, err := f.subFolder(dfd, "ok", os.Getuid(), os.Getgid(), 0o700)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got.Close()
 
-	jail := t.TempDir()
-	root := filepath.Join(jail, "root")
-	if err := os.Mkdir(root, 0o700); err != nil {
+	// A jail whose chroot cannot be removed. The jail is a file, so the
+	// remove fails with ENOTDIR on every OS and for root too; an immutable
+	// file would need chflags (macOS only) or chattr +i (Linux, root only).
+	jail := filepath.Join(t.TempDir(), "jail")
+	if err := os.WriteFile(jail, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stuck := filepath.Join(root, "stuck")
-	if err := os.WriteFile(stuck, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := fileflag.Set(stuck, true); err != nil {
-		t.Skip(err.Error())
-	}
-	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	if err := freshChroot(jail); err == nil {
-		t.Fatal("freshChroot of an immutable tree")
+		t.Fatal("freshChroot of a chroot it cannot remove")
 	}
-	_ = fileflag.Set(stuck, false)
 
 	if err := f.kernelIsRoots("/dev/null"); err == nil {
 		t.Fatal("kernelIsRoots accepted /dev/null")

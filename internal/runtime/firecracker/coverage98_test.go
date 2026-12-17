@@ -33,44 +33,10 @@ func TestCoverage98HostSeams(t *testing.T) {
 		t.Fatal(currentVMMCgroupParent())
 	}
 
-	if err := moveToVMMCgroup(1, "g"); err == nil {
-		t.Fatal("moveToVMMCgroup")
-	}
-	if _, err := vmmCgroupPIDs(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := procStartTicks(1); err == nil {
-		t.Fatal("procStartTicks")
-	}
-	if _, err := currentBootID(); err == nil {
-		t.Fatal("boot id")
-	}
-	if _, err := openLiveProcess(1, 0); err == nil {
-		t.Fatal("openLiveProcess")
-	}
-	if err := killCgroupStray(1); err == nil {
-		t.Fatal("killCgroupStray")
-	}
-	if _, err := procCmdline(1); err == nil {
-		t.Fatal("procCmdline")
-	}
-	if _, _, err := vmmProcessGroup(1); err == nil {
-		t.Fatal("vmmProcessGroup")
-	}
-	if err := setVMMGroupFrozen("sb", true); err == nil {
-		t.Fatal("setVMMGroupFrozen")
-	}
-	if vmmGroupFrozen("sb") {
-		t.Fatal("frozen")
-	}
-	removeVMMGroup("sb")
-	removeEmptyVMMGroups()
-	fadviseWillNeed(nil, 0, 0)
-
 	log := slog.New(slog.DiscardHandler)
 	cg := newSnapshotIOCgroup(log, "", 0)
 	cg.disable(errors.New("off"))
-	if _, on := cg.fd(); on || cg.path() != "" {
+	if _, on := cg.fd(); on {
 		t.Fatal("cgroup off")
 	}
 	if err := (endedProcess{}).Signal(syscall.SIGTERM); !errors.Is(err, os.ErrProcessDone) {

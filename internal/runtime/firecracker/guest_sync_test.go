@@ -165,7 +165,9 @@ func guestSyncFixture(t *testing.T, id, freezeAnswer string) (*driverFixture, st
 
 // assertTokenNowhere fails if the token is in any file the driver wrote
 // (the stop folder and its manifest, the run folder, the VM's record) or
-// in its log.
+// in its log. Those folders hold the VM's 1 GiB overlay, all hole, and the
+// stop's copy of it: os.ReadFile read both whole, and the test peaked at
+// 3 GiB on Linux. fileHolds reads only their data ranges.
 func assertTokenNowhere(t *testing.T, f *driverFixture, logs *lockedBuffer) {
 	t.Helper()
 	root := filepath.Dir(f.runDir)
@@ -173,11 +175,11 @@ func assertTokenNowhere(t *testing.T, f *driverFixture, logs *lockedBuffer) {
 		if err != nil || d.IsDir() {
 			return err
 		}
-		raw, err := os.ReadFile(path)
+		holds, err := fileHolds(path, []byte(syncTokenCanary))
 		if err != nil {
 			return err
 		}
-		if strings.Contains(string(raw), syncTokenCanary) {
+		if holds {
 			t.Errorf("the token is in %s", path)
 		}
 		return nil

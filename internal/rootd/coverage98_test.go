@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,42 +43,9 @@ func unknownReq(t *testing.T, m proto.Message) {
 	}
 }
 
+// The stubs off Linux are in coverage98_other_test.go
+// (TestCoverage98Stubs); this test is the part that runs on every OS.
 func TestCoverage98StubsAndMountPoints(t *testing.T) {
-	if err := startInGroup(exec.Command("true"), "group"); err == nil {
-		t.Fatal("startInGroup")
-	}
-	setOwnPIDNamespace(exec.Command("true"))
-	if _, err := readImageFiles("", "", nil); err == nil {
-		t.Fatal("readImageFiles")
-	}
-	if _, err := openFirewall(Config{}, nil); err == nil {
-		t.Fatal("openFirewall")
-	}
-	if _, err := openGuestFirewall(Config{}, nil); err == nil {
-		t.Fatal("openGuestFirewall")
-	}
-	if _, err := openHostPorts(); err == nil {
-		t.Fatal("openHostPorts")
-	}
-	if _, err := openNetwork(Config{}); err == nil {
-		t.Fatal("openNetwork")
-	}
-	eg := newEgressHost()
-	if _, _, err := eg.ProbeSetup(context.Background(), 0, "", netip.Addr{}, netip.Prefix{}); err == nil {
-		t.Fatal("ProbeSetup")
-	}
-	if err := eg.ProbeSend(context.Background(), 0); err == nil {
-		t.Fatal("ProbeSend")
-	}
-	if err := eg.ProbeClose(0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eg.ProcCgroup(0); err == nil {
-		t.Fatal("ProcCgroup")
-	}
-	if _, _, err := eg.Match(rootpolicy.ProcessMatch{}); err == nil {
-		t.Fatal("Match")
-	}
 	if _, err := newIPTables(); err == nil {
 		t.Log("iptables opened on darwin")
 	}
@@ -152,11 +118,7 @@ func TestCoverage98StubsAndMountPoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A different device means the name was swapped for a mount: the walk
-	// must not enter it.
-	if sub, err := ed.openDir(uint64(ed.st.Dev) ^ 1); err != nil || sub >= 0 {
-		t.Fatalf("openDir swapped sub=%d err=%v", sub, err)
-	}
+	checkOpenDirOfAnotherDevice(t, ed)
 
 	fd, err := unix.Open(filepath.Join(dir, "f"), unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {

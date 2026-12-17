@@ -361,24 +361,31 @@ func TestCoverage98RootFiles(t *testing.T) {
 		t.Fatal("toolbox size")
 	}
 
-	asFile := filepath.Join(t.TempDir(), "notafile")
-	if _, err := GiveToAgent(AgentFolders{Dirs: []string{asFile}, UID: uint32(os.Getuid()), GID: uint32(os.Getgid())}); err == nil {
-		t.Fatal("give missing")
+	// realTemp, not t.TempDir: on macOS that is under the /var link, which
+	// the walk refuses before it reaches the folder named, so all three
+	// would fail there for the same reason.
+	give := AgentFolders{UID: uint32(os.Getuid()), GID: uint32(os.Getgid())}
+	asFile := filepath.Join(realTemp(t), "notafile")
+	give.Dirs = []string{asFile}
+	if res, err := GiveToAgent(give); err != nil || len(res.Missing) != 1 || res.Missing[0] != asFile {
+		t.Fatalf("give missing = %+v, %v; want it listed as missing", res, err)
 	}
 	if err := os.WriteFile(asFile, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := GiveToAgent(AgentFolders{Dirs: []string{asFile}, UID: uint32(os.Getuid()), GID: uint32(os.Getgid())}); err == nil {
+	if _, err := GiveToAgent(give); err == nil {
 		t.Fatal("give file")
 	}
-	tree := t.TempDir()
+	// A file no one may read, and not root's: looked at and left as it is.
+	tree := realTemp(t)
 	hidden := filepath.Join(tree, "hidden")
 	if err := os.WriteFile(hidden, []byte("x"), 0o000); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(hidden, 0o644) })
-	if _, err := GiveToAgent(AgentFolders{Dirs: []string{tree}, UID: uint32(os.Getuid()), GID: uint32(os.Getgid())}); err == nil {
-		t.Fatal("give unreadable")
+	give.Dirs = []string{tree}
+	if res, err := GiveToAgent(give); err != nil || res.Walked != 2 || res.Changed != 0 {
+		t.Fatalf("give unreadable = %+v, %v; want it walked and left", res, err)
 	}
 }
 
@@ -1052,36 +1059,34 @@ func TestCoverage98RootMore(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(files.close)
-	fifo := filepath.Join(t.TempDir(), "not-fifo")
-	if err := os.WriteFile(fifo, []byte("x"), 0o644); err != nil {
+	// A folder where the FIFO goes: the rename onto it fails (EISDIR). Not
+	// a fifoDir that is a file: Linux makes the FIFO through the folder's
+	// handle, and never looks at fifoDir.
+	if err := os.MkdirAll(filepath.Join(files.fifoDir, "sb-1", stdoutFIFO), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	files.fifoDir = fifo
-	if _, err := files.ensureTaskFIFOs(&rootdpb.EnsureTaskFIFOsRequest{ContainerId: "sb-1"}); err == nil {
-		t.Fatal("fifo")
+	if _, err := files.ensureTaskFIFOs(&rootdpb.EnsureTaskFIFOsRequest{ContainerId: "sb-1"}); err == nil || !strings.Contains(err.Error(), "FIFO") {
+		t.Fatalf("FIFO over a folder = %v", err)
 	}
-	frozen := t.TempDir()
-	if err := fileflag.Set(frozen, true); err != nil {
-		t.Skip(err.Error())
-	}
-	t.Cleanup(func() { _ = fileflag.Set(frozen, false) })
-	fd, err := unix.Open(frozen, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	// The failures below are made with a file where a folder must be, or
+	// a folder where a file must be: they fail on every OS and for root
+	// too. An immutable flag would need chflags (macOS only) or chattr +i
+	// (Linux, root only).
+	notDir, err := os.Open(asFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unix.Close(fd)
-	if err := files.writeFile(fd, "ca.pem", []byte("x"), 0o644); err == nil {
-		t.Fatal("write")
+	defer notDir.Close()
+	if err := files.writeFile(int(notDir.Fd()), "ca.pem", []byte("x"), 0o644); err == nil {
+		t.Fatal("write in a file")
 	}
 	keep := filepath.Join(cfg.Files.Hosts, "keep")
 	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := fileflag.Set(keep, true); err != nil {
-		t.Skip(err.Error())
-	}
-	t.Cleanup(func() { _ = fileflag.Set(keep, false) })
-	if err := removeFolder(files.hosts, "keep"); err == nil {
+	// keep/x is not a folder (ENOTDIR), so its name alone goes, and that
+	// unlink fails with ENOTDIR too.
+	if err := removeFolder(files.hosts, "keep/x"); err == nil {
 		t.Fatal("unlink")
 	}
 
@@ -1110,10 +1115,14 @@ func TestCoverage98RootMore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fileflag.Set(got.GetEgressCaPath(), true); err != nil {
-		t.Skip(err.Error())
+	// A folder where the CA was: a new CA cannot be renamed onto it, and it
+	// cannot be unlinked as a file.
+	if err := os.Remove(got.GetEgressCaPath()); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = fileflag.Set(got.GetEgressCaPath(), false) })
+	if err := os.Mkdir(got.GetEgressCaPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := files.ensureHostFiles(&rootdpb.EnsureHostFilesRequest{ContainerId: "sb-ca", Hostname: "box", EgressCaDer: testCert(t, true).Raw}); err == nil {
 		t.Fatal("ca write")
 	}
@@ -2027,42 +2036,27 @@ func TestCoverage98RootLast(t *testing.T) {
 	}
 
 	fc, _ := newTestFirecracker(t)
-	if err := fc.kernelIsRoots("/usr/bin/true"); err != nil {
+	// Resolve the name first: where coreutils is the uutils multicall
+	// binary (Ubuntu runners), /usr/bin/true is a link to it, and
+	// kernelIsRoots rightly refuses a link. The file it names is still
+	// root's own regular file.
+	trueBin, err := filepath.EvalSymlinks("/usr/bin/true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fc.kernelIsRoots(trueBin); err != nil {
 		t.Fatal(err)
 	}
 	if err := fc.kernelIsRoots("/usr/bin/no-such-kernel-cov98"); err == nil {
 		t.Fatal("missing kernel")
 	}
 
-	out, err := exec.Command("hdiutil", "attach", "-nomount", "ram://4096").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev := strings.TrimSpace(string(out))
-	vol := "/Volumes/cov98rd"
-	if err := exec.Command("diskutil", "erasevolume", "HFS+", "cov98rd", dev).Run(); err != nil {
-		_ = exec.Command("hdiutil", "detach", dev).Run()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = exec.Command("diskutil", "eject", vol).Run() })
-	if err := os.WriteFile(filepath.Join(vol, "kernel"), []byte("k"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	root, err := os.MkdirTemp("", "kr")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(root) })
-	rfd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unix.Close(rfd)
-	if err := fileflag.Set(root, true); err != nil {
-		t.Skip(err.Error())
-	}
-	t.Cleanup(func() { _ = fileflag.Set(root, false) })
-	fc.cfg.Kernel = filepath.Join(vol, "kernel")
+	// The kernel cannot be linked into the chroot (EXDEV), and the copy
+	// made instead fails. How each OS makes that is in
+	// coverage98_linux_test.go and coverage98_other_test.go.
+	vol := otherFilesystem(t)
+	kernel, rfd := kernelThatCannotBeCopied(t, vol)
+	fc.cfg.Kernel = kernel
 	if err := fc.stageKernel(rfd); err == nil {
 		t.Fatal("cross-device kernel")
 	}

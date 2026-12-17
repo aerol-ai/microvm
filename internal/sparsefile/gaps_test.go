@@ -56,14 +56,12 @@ func TestDataRangesEdgeOffsets(t *testing.T) {
 }
 
 func TestEachDataBlockReadAndCallbackErrors(t *testing.T) {
-	null, err := os.Open("/dev/null")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer null.Close()
-	// SEEK_DATA is refused, so the caller's size is read, and /dev/null
-	// ends immediately: a short read, not a hole.
-	err = eachDataBlock(null, 32, func(int64, []byte) error {
+	// SEEK_DATA is refused, so the caller's size is read, and the file
+	// ends well before it: a short read, not a hole. The size is past
+	// either OS's file and not whole blocks, so the read's round-up to a
+	// block is cut back to it.
+	refused := openSeekDataRefused(t)
+	err := eachDataBlock(refused, 64<<10+32, func(int64, []byte) error {
 		t.Fatal("a hole was hashed")
 		return nil
 	})
@@ -87,6 +85,23 @@ func TestEachDataBlockReadAndCallbackErrors(t *testing.T) {
 	}
 }
 
+// openSeekDataRefused opens seekDataRefusedPath and checks the refusal
+// first. A file that answered SEEK_DATA and SEEK_HOLE without moving on
+// would keep dataRanges appending empty ranges until the machine ran out
+// of memory, instead of failing here.
+func openSeekDataRefused(t *testing.T) *os.File {
+	t.Helper()
+	f, err := os.Open(seekDataRefusedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	if _, err := f.Seek(0, unix.SEEK_DATA); err == nil || errors.Is(err, unix.ENXIO) {
+		t.Fatalf("%s: SEEK_DATA = %v, want it refused", seekDataRefusedPath, err)
+	}
+	return f
+}
+
 // A file that shrinks after its size is taken makes the read short. Plan
 // and BlockDigest both wrap that; nothing else they call returns an error
 // for a regular file that stays put.
@@ -96,8 +111,9 @@ func TestPlanAndDigestOfAShrinkingFile(t *testing.T) {
 	if err := os.WriteFile(path, bytes.Repeat(chunk, 8), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	stop := make(chan struct{})
+	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
+		defer close(stopped)
 		for {
 			select {
 			case <-stop:
@@ -108,7 +124,14 @@ func TestPlanAndDigestOfAShrinkingFile(t *testing.T) {
 			}
 		}
 	}()
-	defer close(stop)
+	// Wait for the writer to finish before TempDir's cleanup runs. A
+	// writer still running can make the file again while RemoveAll
+	// empties the folder, and on Linux the cleanup then fails with
+	// "directory not empty".
+	defer func() {
+		close(stop)
+		<-stopped
+	}()
 	deadline := time.Now().Add(3 * time.Second)
 	digestHit, planHit := false, false
 	for time.Now().Before(deadline) && (!digestHit || !planHit) {

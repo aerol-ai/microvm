@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/codeinterp"
 	"github.com/aerol-ai/microvm/internal/codeinterp/drivers"
+	"golang.org/x/sys/unix"
 )
 
 func TestExecuteOnExitedKernelAndClosedRequestPipe(t *testing.T) {
@@ -194,35 +194,38 @@ func TestScriptWriteFailures(t *testing.T) {
 		t.Fatalf("rename onto a directory = %v", err)
 	}
 
-	path, err = l.script(drivers.Driver{FileName: "y.py", Script: []byte("print(2)\n")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	delete(l.written, path)
-	if out, err := exec.Command("chflags", "uchg", root).CombinedOutput(); err != nil {
-		t.Fatalf("chflags: %v %s", err, out)
-	}
-	t.Cleanup(func() { _ = exec.Command("chflags", "nouchg", root).Run() })
-	// The folder is still mode 0700, so it is reused, and CreateTemp cannot write it.
-	if _, err := l.script(d); err == nil || !strings.Contains(err.Error(), "write driver") {
-		t.Fatalf("immutable folder = %v", err)
+	// The folder is private (ours, mode 0700), so it is used, and
+	// CreateTemp cannot write in it: its path leaves no room for a name.
+	full := New(Config{DriverDir: pathNearMax(t, t.TempDir())})
+	if _, err := full.script(d); err == nil || !strings.Contains(err.Error(), "write driver") {
+		t.Fatalf("a folder with no room for a name = %v", err)
 	}
 }
 
-func TestClaimDirChmodRefused(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "loose")
-	if err := os.Mkdir(dir, 0o755); err != nil {
+// pathNearMax makes a private folder (0700) under base whose path is
+// PathMax-9 or PathMax-8 bytes long. The folder itself opens, but a file
+// in it ("/.driver-" and at least one digit) passes PATH_MAX, so creating
+// one fails with ENAMETOOLONG. This needs no privilege on Linux or macOS,
+// unlike an immutable flag: chflags is macOS-only, and Linux's chattr +i
+// needs root.
+func pathNearMax(t *testing.T, base string) string {
+	t.Helper()
+	want := unix.PathMax - 8
+	dir := base
+	for len(dir)+2 <= want {
+		dir = filepath.Join(dir, strings.Repeat("d", min(200, want-len(dir)-1)))
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command("chflags", "uchg", dir).CombinedOutput(); err != nil {
-		t.Fatalf("chflags: %v %s", err, out)
-	}
-	t.Cleanup(func() { _ = exec.Command("chflags", "nouchg", dir).Run() })
-	// 0755 is tightened to 0700, and the immutable flag makes that chmod fail.
-	if err := claimDir(dir); err == nil {
-		t.Fatal("claimDir chmod on an immutable directory succeeded")
+	return dir
+}
+
+func TestClaimDirChmodRefused(t *testing.T) {
+	dir := chmodRefusedDir(t)
+	// The folder is ours and not 0700, so claimDir tightens it to 0700,
+	// and that chmod is refused.
+	if err := claimDir(dir); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("claimDir(%s) = %v, want the chmod refused", dir, err)
 	}
 }
