@@ -5980,10 +5980,13 @@ func (s *Service) ResizeSandbox(ctx context.Context, id string, req models.Resiz
 		}
 	}
 
+	// A resize holds no lifecycle lock, so a destroy may end at any point
+	// below, even before the Admit above: each put-back holds the slot only
+	// while the row exists (admission_rows.go).
 	rt, err := s.runtimeForSandbox(sandbox)
 	if err != nil {
 		if s.admitter != nil {
-			s.admitter.Reserve(id, capacityRequestFromSandbox(sandbox))
+			s.reserveWhileRowExists(ctx, sandbox)
 		}
 		return nil, err
 	}
@@ -5992,7 +5995,7 @@ func (s *Service) ResizeSandbox(ctx context.Context, id string, req models.Resiz
 		// effect on the container, so accounting must reflect the unchanged
 		// footprint.
 		if s.admitter != nil {
-			s.admitter.Reserve(id, capacityRequestFromSandbox(sandbox))
+			s.reserveWhileRowExists(ctx, sandbox)
 		}
 		return nil, err
 	}
@@ -6017,7 +6020,13 @@ func (s *Service) ResizeSandbox(ctx context.Context, id string, req models.Resiz
 			// the same ref (the ID, for Firecracker, WASM and isolate). The
 			// deferred undo gives the quota hold back; it leaves an entry a
 			// destroy released or a new sandbox wrote alone. Host admission
-			// is the destroy's to release, after its row delete.
+			// is the destroy's to release, after its row delete, unless the
+			// destroy ended before this resize's Admit: then the Admit holds
+			// a slot no destroy will release, so it goes back here (a new
+			// sandbox with this ID keeps it).
+			if s.admitter != nil {
+				s.releaseIfRowGone(ctx, id)
+			}
 			return nil, err
 		}
 		settled = !s.revertResizeAfterStoreFailure(ctx, rt, &before, req, err)
@@ -6082,7 +6091,7 @@ func (s *Service) revertResizeAfterStoreFailure(ctx context.Context, rt runtime.
 		cancel()
 		if revertErr == nil {
 			if s.admitter != nil {
-				s.admitter.Reserve(before.ID, capacityRequestFromSandbox(before))
+				s.reserveWhileRowExists(ctx, before)
 			}
 			return true
 		}
@@ -8095,11 +8104,13 @@ func (s *Service) Reconcile(ctx context.Context) error {
 		// event window, or a racy bootstrap. Reserve forces the slot for
 		// running containers (we cannot refuse host-side reality), Release
 		// frees it for stopped containers. Both helpers are idempotent, so
-		// running this every reconcile tick is safe and cheap.
+		// running this every reconcile tick is safe and cheap. The row this
+		// pass read may be gone by now (admission_rows.go), so the reserve
+		// holds only while it exists.
 		if s.admitter != nil {
 			switch state.Status {
 			case models.SandboxStatusStarted:
-				s.admitter.Reserve(sandbox.ID, capacityRequestFromSandbox(sandbox))
+				s.reserveWhileRowExists(ctx, sandbox)
 			case models.SandboxStatusStopped:
 				s.admitter.Release(sandbox.ID)
 			}

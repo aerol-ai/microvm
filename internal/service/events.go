@@ -561,8 +561,11 @@ func (s *Service) handleStartEvent(ctx context.Context, sandbox *models.Sandbox)
 	// over silently dropping the reservation; the API Start path uses Admit
 	// to keep human-driven starts honest. Reserve is idempotent if the slot
 	// is already held (e.g. from API start that just upserted before us).
+	// This event holds no lifecycle lock, so a destroy may have ended since
+	// the write above: the reserve holds only while the row exists
+	// (admission_rows.go).
 	if s.admitter != nil {
-		s.admitter.Reserve(sandbox.ID, capacityRequestFromSandbox(sandbox))
+		s.reserveWhileRowExists(ctx, sandbox)
 	}
 
 	if err := s.syncSandboxPublicRoute(ctx, sandbox); err != nil {
