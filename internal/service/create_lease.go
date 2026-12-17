@@ -3,8 +3,10 @@ package service
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -249,29 +251,91 @@ func (s *Service) BeginSandboxCreate(ctx context.Context, id string, digests []s
 	return ctx, release, nil
 }
 
-// admitCreate reserves capacity for a create of sandboxID and returns the
-// release its rollback calls. The reservation is the create's only if it made
-// it: an ID that already holds one (its live sandbox, or a create of the ID
-// that did not go through the lease) keeps it, and the returned release is a
-// no-op, so a create that then fails on the taken ID frees nothing it does
-// not own. Under the create lease that case is a leaked reservation or a bug
-// elsewhere, so it is logged.
-func (s *Service) admitCreate(sandboxID string, req models.CreateSandboxRequest) (func(), error) {
-	if s.admitter == nil {
-		return func() {}, nil
+// createIDFreeKey marks a context whose create proved its ID free:
+// CreateSandboxWithID read no row for it under the ID's create lease.
+type createIDFreeKey struct{}
+
+func withCreateIDFree(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, createIDFreeKey{}, id)
+}
+
+func createIDFree(ctx context.Context, id string) bool {
+	free, _ := ctx.Value(createIDFreeKey{}).(string)
+	return free != "" && free == id
+}
+
+// createSlot is a create's claim on its ID's host admission slot. A create
+// does not know its lifetime (the row's AuditIncarnationID) when it admits,
+// so it admits under owner, a name no row carries, and persistSandboxCreate
+// renames the slot to the row's lifetime just before the row is written
+// (admission_rows.go). Used by the create's own goroutine only.
+type createSlot struct {
+	id    string
+	owner string
+}
+
+type createSlotKey struct{}
+
+// createSlotSeq names each create's slot: unique within this process, which
+// is as long as any slot lives.
+var createSlotSeq atomic.Uint64
+
+// rebindCreateSlot hands the slot ctx's create admitted to lifetime, the
+// AuditIncarnationID its row is about to be written with. Before the row
+// exists no other path can name the new lifetime, and from its write on
+// every path that reads the row finds the slot under that name. A create
+// that owns no slot (it found the ID held) has none to hand.
+func (s *Service) rebindCreateSlot(ctx context.Context, id, lifetime string) {
+	claim, _ := ctx.Value(createSlotKey{}).(*createSlot)
+	if claim == nil || claim.id != id || s.admitter == nil {
+		return
 	}
-	owned, err := s.admitter.AdmitOwned(sandboxID, capacityRequestFromCreate(req))
+	s.admitter.Rebind(id, claim.owner, lifetime)
+	claim.owner = lifetime
+}
+
+// admitCreate reserves capacity for a create of sandboxID. It returns the
+// context to create with, which carries the slot's claim to the row write,
+// and the release its rollback calls, which frees only that claim.
+//
+// An ID that already holds a reservation is two cases. When the create
+// proved the ID free (createIDFree), no row and no other create of the ID
+// exist, so the reservation is a stale one of an older lifetime: a reserve
+// from a reconcile pass's old read, or a destroy's release still to come.
+// The create takes it over (Admit). Each of those paths frees only its own
+// lifetime's slot, so none of them frees the create's, and a create that
+// then fails frees it itself: the slot an older read reserved no longer
+// outlives a failed create (#1881). Otherwise the holder may be the ID's
+// live sandbox, or a create of the ID that did not go through the lease: it
+// keeps its reservation, and the returned release is a no-op, so a create
+// that then fails on the taken ID frees nothing it does not own. Under the
+// create lease that case is a leaked reservation or a bug elsewhere, so it
+// is logged.
+func (s *Service) admitCreate(ctx context.Context, sandboxID string, req models.CreateSandboxRequest) (context.Context, func(), error) {
+	if s.admitter == nil {
+		return ctx, func() {}, nil
+	}
+	claim := &createSlot{id: sandboxID, owner: "create:" + strconv.FormatUint(createSlotSeq.Add(1), 10)}
+	creq := capacityRequestFromCreate(req)
+	creq.Owner = claim.owner
+	owned := true
+	var err error
+	if createIDFree(ctx, sandboxID) {
+		err = s.admitter.Admit(sandboxID, creq)
+	} else {
+		owned, err = s.admitter.AdmitOwned(sandboxID, creq)
+	}
 	if err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
 	if !owned {
 		if s.logger != nil {
 			s.logger.Warn("create: sandbox id already holds a capacity reservation; leaving it to its holder",
 				"sandbox_id", sandboxID)
 		}
-		return func() {}, nil
+		return ctx, func() {}, nil
 	}
-	return func() { s.admitter.Release(sandboxID) }, nil
+	return context.WithValue(ctx, createSlotKey{}, claim), func() { s.admitter.ReleaseFor(sandboxID, claim.owner) }, nil
 }
 
 // rollbackCreatePublicRoutes undoes the public routes a failed create

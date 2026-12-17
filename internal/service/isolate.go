@@ -193,7 +193,7 @@ func (s *Service) createIsolateSandbox(ctx context.Context, req models.CreateSan
 	// per-group RAM is not modeled here (surfaced via expvar, per the capacity
 	// decision); each sandbox is admitted at its declared footprint —
 	// conservative, never over-books.
-	releaseAdmission, err := s.admitCreate(sandboxID, req)
+	ctx, releaseAdmission, err := s.admitCreate(ctx, sandboxID, req)
 	if err != nil {
 		return nil, err
 	}

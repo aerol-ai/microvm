@@ -962,6 +962,9 @@ type Service struct {
 	// testAfterRuntimeDestroy runs after rt.Destroy succeeds in DestroySandbox
 	// so store.Delete / UnmountAll failure arms can be forced. Nil in production.
 	testAfterRuntimeDestroy func()
+	// testBeforeResizeAdmit runs in ResizeSandbox after its row read, just
+	// before its host re-admission. Nil in production.
+	testBeforeResizeAdmit func()
 	// testAfterStoreDeleteOnDestroy runs after a successful store.Delete in
 	// DestroySandbox so attachment / wasm-cleanup / cluster-secret failure
 	// arms can be forced (e.g. by closing the store). Nil in production.
@@ -1652,7 +1655,14 @@ func (s *Service) CreateSandboxWithID(ctx context.Context, req models.CreateSand
 		return nil, err
 	}
 	defer release()
-	if existing, getErr := s.store.Get(ctx, id); getErr == nil && existing != nil {
+	existing, getErr := s.store.Get(ctx, id)
+	if errors.Is(getErr, store.ErrNotFound) {
+		// No row and, under the lease, no other create: a slot the ID
+		// still holds is an older lifetime's, which this create may take
+		// over (admitCreate).
+		ctx = withCreateIDFree(ctx, id)
+	}
+	if getErr == nil && existing != nil {
 		// The fast path returns a fully-hydrated row — toolbox token included
 		// — so it must never answer a caller that does not own it. A facade
 		// deriving the ID from request content (E2B) would otherwise let any
@@ -1846,11 +1856,13 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 			// With the row gone, the ordinary orphan-runtime sweep owns retries and
 			// cannot mistake this for a lifecycle-wide delete. The slot goes now:
 			// nothing reads this id's row again, so a slot kept here stayed held
-			// until sandboxd restarted (review of #1878). The sweep removes the
-			// runtime within a reconcile pass.
-			if s.admitter != nil {
-				s.admitter.Release(sandbox.ID)
-			}
+			// until sandboxd restarted (review of #1878). Each reconcile pass's
+			// sweep retries the destroy, so the runtime goes at the first pass
+			// whose destroy succeeds. Until then it runs uncounted: a VM that
+			// never stops keeps the host undercounted by one sandbox. That is
+			// the lesser error: the sweep releases no slot, so one kept here
+			// would stay held after the runtime is gone too.
+			s.releaseSlot(sandbox)
 			return err
 		}
 	}
@@ -1862,9 +1874,7 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 	s.forgetNetstatsActivity(sandbox.ID)
 	s.runStarts.forget(sandbox.ID)
 	s.conversions.forget(sandbox.ID)
-	if s.admitter != nil {
-		s.admitter.Release(sandbox.ID)
-	}
+	s.releaseSlot(sandbox)
 	if !s.isWasmSandbox(sandbox) {
 		s.schedulePendingImageGC(ctx, models.SandboxEngine(sandbox), sandbox.Image)
 	}
@@ -2234,6 +2244,8 @@ func capacityRequestFromSandbox(sandbox *models.Sandbox) capacity.Request {
 		GPUVendor:  gpuVendorForCapacity(sandbox.GPUs),
 		TemplateID: sandbox.TemplateID,
 		ModuleRef:  sandbox.ModuleRef,
+		// The slot is this lifetime's (admission_rows.go).
+		Owner: slotOwner(sandbox),
 	}
 	if sandbox.Runtime == models.RuntimeWasm {
 		out.MemoryMB += wasmWorkerOverheadMB
@@ -2940,7 +2952,7 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	// > 0 by normalizeCreateRequest above), so a default-sized request still
 	// counts against the host budget. Reservation happens here; every failure
 	// path below must release it.
-	releaseAdmission, err := s.admitCreate(sandboxID, req)
+	ctx, releaseAdmission, err := s.admitCreate(ctx, sandboxID, req)
 	if err != nil {
 		return nil, err
 	}
@@ -3521,7 +3533,7 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 	// Admission check mirrors the docker path. The capacity model is
 	// runtime-agnostic — a firecracker VMM's vCPU/memory footprint
 	// is counted the same way as a docker container's.
-	releaseAdmission, err := s.admitCreate(sandboxID, req)
+	ctx, releaseAdmission, err := s.admitCreate(ctx, sandboxID, req)
 	if err != nil {
 		return nil, err
 	}
@@ -3928,6 +3940,10 @@ func (s *Service) persistSandboxCreate(ctx context.Context, sandbox *models.Sand
 	if err != nil {
 		return err
 	}
+	// The create's slot takes the row's lifetime before the row exists
+	// (admission_rows.go). Boot path: one map write under the admitter's
+	// lock; no I/O.
+	s.rebindCreateSlot(ctx, sandbox.ID, sandbox.AuditIncarnationID)
 	// The store write alone, svc_persist_insert: it says whether the row's
 	// time is SQLite's (the one writer) or the work around it. Every create
 	// path writes its row here, so each timed create has the stage, inside
@@ -4399,7 +4415,10 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// a failure before the start's own admission below lets it go here,
 	// and from that admission on it is the start's own, which each failure
 	// lets go of, or keeps while the VM may still run. Every other start
-	// skips this.
+	// skips this. It goes by id alone: the conversion has held the
+	// lifecycle lock since its Admit, so no other lifetime of the id can
+	// hold the slot (no destroy, so no new create), and a failure may come
+	// before this start has read the row.
 	var admitted bool
 	if cause == startForFormatConversion && s.admitter != nil {
 		defer func() {
@@ -4496,11 +4515,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		}
 		admitted = true
 	}
-	releaseAdmission := func() {
-		if s.admitter != nil {
-			s.admitter.Release(id)
-		}
-	}
+	releaseAdmission := func() { s.releaseSlot(sandbox) }
 
 	specs, err := s.loadMounts(ctx, id)
 	if err != nil {
@@ -5085,9 +5100,9 @@ func (s *Service) destroySandboxLocked(ctx context.Context, id string) error {
 	s.forgetNetstatsActivity(id)
 	s.runStarts.forget(id)
 	s.conversions.forget(id)
-	if s.admitter != nil {
-		s.admitter.Release(id)
-	}
+	// After the row delete: a create of the id that admitted since holds
+	// the slot for its own lifetime, and keeps it (admission_rows.go).
+	s.releaseSlot(sandbox)
 	s.releaseTeamQuota(sandbox)
 	if s.logger != nil {
 		s.logger.Info("audit sandbox destroyed", "sandbox_id", id, "image", sandbox.Image)
@@ -5980,14 +5995,23 @@ func (s *Service) ResizeSandbox(ctx context.Context, id string, req models.Resiz
 			next.DiskGB = req.DiskGB
 		}
 		if next.CPU != sandbox.CPU || next.MemoryMB != sandbox.MemoryMB || next.DiskGB != sandbox.DiskGB {
-			if err := s.admitter.Admit(id, next); err != nil {
+			if s.testBeforeResizeAdmit != nil {
+				s.testBeforeResizeAdmit()
+			}
+			// Readmit, not Admit: the read above may be of a sandbox
+			// destroyed since, whose ID a new sandbox holds now. Its slot
+			// is not this resize's to change (admission_rows.go).
+			if err := s.admitter.Readmit(id, next); err != nil {
+				if errors.Is(err, capacity.ErrHeldByAnotherLifetime) {
+					return nil, fmt.Errorf("%w: sandbox %s was destroyed during the resize", store.ErrNotFound, id)
+				}
 				return nil, err
 			}
 		}
 	}
 
 	// A resize holds no lifecycle lock, so a destroy may end at any point
-	// below, even before the Admit above: each put-back holds the slot only
+	// below, even before the Readmit above: each put-back holds the slot only
 	// while the row exists (admission_rows.go).
 	rt, err := s.runtimeForSandbox(sandbox)
 	if err != nil {
@@ -6027,12 +6051,11 @@ func (s *Service) ResizeSandbox(ctx context.Context, id string, req models.Resiz
 			// deferred undo gives the quota hold back; it leaves an entry a
 			// destroy released or a new sandbox wrote alone. Host admission
 			// is the destroy's to release, after its row delete, unless the
-			// destroy ended before this resize's Admit: then the Admit holds
-			// a slot no destroy will release, so it goes back here (a new
-			// sandbox with this ID keeps it).
-			if s.admitter != nil {
-				s.releaseIfRowGone(ctx, id)
-			}
+			// destroy ended before this resize's Readmit: then the Readmit
+			// holds a slot no destroy will release, so it goes back here.
+			// The write is fenced by this lifetime, so its lifetime's row is
+			// gone, and a new sandbox with this ID keeps its own slot.
+			s.releaseSlot(sandbox)
 			return nil, err
 		}
 		settled = !s.revertResizeAfterStoreFailure(ctx, rt, &before, req, err)
@@ -7713,6 +7736,8 @@ func (s *Service) ReplayReservations(ctx context.Context) {
 		if sandbox.Status == models.SandboxStatusDestroyed || sandbox.Status == models.SandboxStatusStopped {
 			continue
 		}
+		// Under the row's lifetime, as the slot was before the restart
+		// (admission_rows.go).
 		s.admitter.Reserve(sandbox.ID, capacityRequestFromSandbox(sandbox))
 		replayed++
 	}
@@ -7867,9 +7892,7 @@ func (s *Service) Reconcile(ctx context.Context) error {
 				case models.SandboxStatusPassivated, models.SandboxStatusAwaitingRuntime:
 					continue
 				case models.SandboxStatusStopped:
-					if s.admitter != nil {
-						s.admitter.Release(sandbox.ID)
-					}
+					s.releaseSlot(sandbox)
 					_ = s.publicRoutes().DeleteSandboxRoute(ctx, sandbox.ID)
 					if sandbox.WakeArmed {
 						s.ReconstructWakeArmedIfNeeded(ctx, sandbox)
@@ -7884,9 +7907,7 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			// A Firecracker sandbox with no VM is not gone while its kept
 			// disk is its state (start_failure.go).
 			if s.isFirecrackerSandbox(sandbox) && reconcileKeepsUnlistedFirecracker(sandbox) {
-				if s.admitter != nil {
-					s.admitter.Release(sandbox.ID)
-				}
+				s.releaseSlot(sandbox)
 				_ = s.publicRoutes().DeleteSandboxRoute(ctx, sandbox.ID)
 				if sandbox.WakeArmed {
 					s.ReconstructWakeArmedIfNeeded(ctx, sandbox)
@@ -7908,6 +7929,16 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			// (UC-20). Only a definitive not-found reaps; an Inspect that
 			// cannot answer keeps the row (reconcile_unknown.go, UC-320).
 			if !s.reconcileGoneContainerConfirmed(ctx, sandbox) {
+				continue
+			}
+			// The row was read before the runtimes were listed. A destroy
+			// since then has done this teardown itself, and a create of the
+			// same id since then made a sandbox whose container the listing
+			// could not show: the steps below go by id, so they tore down
+			// its routes and mounts, and its slot (its lifetime's) was left
+			// with no destroy to come. Only this row's lifetime is reaped.
+			// One primary-key read, for a row about to be reaped.
+			if current, err := s.store.Get(ctx, sandbox.ID); errors.Is(err, store.ErrNotFound) || (err == nil && otherLifetime(current, sandbox)) {
 				continue
 			}
 			// Definitively gone: its toolbox requests will never be
@@ -8027,9 +8058,7 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			s.conversions.forget(sandbox.ID)
 			// Again for a request that read the row before it went.
 			s.endToolboxCalls(sandbox.ID, toolboxEndGone, "runtime gone")
-			if s.admitter != nil {
-				s.admitter.Release(sandbox.ID)
-			}
+			s.releaseSlot(sandbox)
 			if !s.isWasmSandbox(sandbox) {
 				s.schedulePendingImageGC(ctx, models.SandboxEngine(sandbox), sandbox.Image)
 			}
@@ -8111,14 +8140,15 @@ func (s *Service) Reconcile(ctx context.Context) error {
 		// running containers (we cannot refuse host-side reality), Release
 		// frees it for stopped containers. Both helpers are idempotent, so
 		// running this every reconcile tick is safe and cheap. The row this
-		// pass read may be gone by now (admission_rows.go), so the reserve
-		// holds only while it exists.
+		// pass read may be gone by now, and its id taken by a new create:
+		// both act only on this row's lifetime's slot (admission_rows.go),
+		// and the reserve holds only while that row exists.
 		if s.admitter != nil {
 			switch state.Status {
 			case models.SandboxStatusStarted:
 				s.reserveWhileRowExists(ctx, sandbox)
 			case models.SandboxStatusStopped:
-				s.admitter.Release(sandbox.ID)
+				s.releaseSlot(sandbox)
 			}
 		}
 		// D1 reconstruction: a serverless sandbox observed as stopped

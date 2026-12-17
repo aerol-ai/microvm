@@ -185,9 +185,7 @@ func (s *Service) markWasmRunning(ctx context.Context, sb *models.Sandbox) {
 // else is stopped, with the reason. Never reaped: before, reconcile deleted
 // a passivatable row it found this way.
 func (s *Service) markWasmLost(ctx context.Context, sb *models.Sandbox) {
-	if s.admitter != nil {
-		s.admitter.Release(sb.ID)
-	}
+	s.releaseSlot(sb)
 	if wasmShouldCheckpoint(sb.Durability) {
 		if path := strings.TrimSpace(sb.CheckpointPath); path != "" {
 			if st, err := os.Stat(path); err == nil && st.IsDir() {

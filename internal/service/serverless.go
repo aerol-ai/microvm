@@ -271,9 +271,7 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 	// and admins routinely use Stop+Start to free capacity for new work.
 	// StartSandbox re-Admits on the way back up. Release is idempotent so a
 	// concurrent die event running the same path is safe.
-	if s.admitter != nil {
-		s.admitter.Release(id)
-	}
+	s.releaseSlot(sandbox)
 	if s.mounts != nil {
 		err := s.mounts.UnmountAll(id)
 		if s.testForceUnmountErr != nil {

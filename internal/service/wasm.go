@@ -145,7 +145,7 @@ func (s *Service) createWasmSandbox(ctx context.Context, req models.CreateSandbo
 		return nil, err
 	}
 	defer ownershipDone()
-	releaseAdmission, err := s.admitCreate(sandboxID, req)
+	ctx, releaseAdmission, err := s.admitCreate(ctx, sandboxID, req)
 	if err != nil {
 		return nil, err
 	}
