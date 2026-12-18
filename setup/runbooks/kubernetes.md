@@ -209,13 +209,17 @@ all its images. This alert reads pod status from kube-state-metrics.
 *Cluster mode.*
 
 **What it means.** A worker pod went away without a decommission. Someone
-forced the delete with `aerolvm.io/force-delete=true`, or the operator's
-delete webhook was down. Every sandbox on that pod ended. Failover rebuilds
-only the ones with `failover.policy=recreate`.
+forced the delete with `aerolvm.io/force-delete=true`, the operator's
+delete webhook was down, or someone removed the worker from the cluster
+with `aerolvm delete node` (the operator then deletes its pod and makes a
+new worker). Every sandbox on that pod ended. Failover rebuilds only the
+ones with `failover.policy=recreate`.
 
 **Check.**
 
-- The audit log names who forced the delete.
+- The audit log names who forced the delete. For `aerolvm delete node`,
+  the AerolNode's `PodEnded` event says "the cluster deleted it", and the
+  servers log `cluster: deleted node`.
 - `kubectl get events -A --field-selector reason=Killing` around the alert's
   time shows which pod went.
 - Was the operator's webhook running? A webhook that is down lets deletes

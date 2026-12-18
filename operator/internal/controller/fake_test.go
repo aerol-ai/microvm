@@ -93,6 +93,8 @@ type fakeAPI struct {
 	denied map[string]bool
 	// deleteForced is each DeleteNode's force, in the order of deleted.
 	deleteForced []bool
+	// nodeReads counts GetNode calls.
+	nodeReads int
 }
 
 // tokenCall is one token-route call, or one client made (op "client").
@@ -214,6 +216,7 @@ func (f *fakeAPI) MintJoinToken(_ context.Context, role, _, by string) (aerolapi
 func (f *fakeAPI) GetNode(_ context.Context, id string) (aerolapi.Node, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.nodeReads++
 	if f.nodeErr != nil {
 		return aerolapi.Node{}, f.nodeErr
 	}

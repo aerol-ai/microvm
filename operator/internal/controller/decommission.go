@@ -427,12 +427,22 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 	// (up to 24 entries over a reservation's 120 s TTL, for nothing). One
 	// not cordoned yet is cordoned and read again, so what it owns is
 	// still read after the cordon.
+	//
+	// After the window, a pass the leader refused as not alive is not
+	// followed by a cordon either (drainSeen): the leader checks the drain
+	// mark before gossip, so that refusal shows the mark stood. Such a
+	// worker is passed every 15 s until its deadline, and each pass wrote a
+	// cordon for nothing (live, EKS, run fu2: 40 for one worker in 7
+	// minutes). The mark is Raft state, so a worker that comes back is
+	// still cordoned; only an uncordon takes it away, and then the leader
+	// refuses the next pass as not drained, and the pass after it cordons
+	// again, as after any other answer.
 	var node aerolapi.Node
 	var err error
 	if inWindow {
 		node, err = api.GetNode(ctx, n.Name)
 	}
-	if !d.NodeDeleted && run == nil && !moved && !(inWindow && err == nil && node.Drained) {
+	if !d.NodeDeleted && run == nil && !moved && !r.evacuations().drainSeen(evacKey(n)) && !(inWindow && err == nil && node.Drained) {
 		if err := api.Cordon(ctx, n.Name); err != nil && !aerolapi.IsStatus(err, http.StatusNotFound) {
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}
@@ -493,6 +503,7 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 		r.evacuations().forget(evacKey(n))
 		before := d.Moved
 		res, err := run.res, run.err
+		r.evacuations().noteDrain(evacKey(n), refusedAsNotAlive(err))
 		switch {
 		case aerolapi.IsStatus(err, http.StatusConflict) && pod == nil:
 			// Not alive and no pod: the dead-owner failover has it. The
@@ -549,6 +560,7 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 		}
 		d.NodeDeleted = true
 		r.auditWaits().forget(evacKey(n))
+		r.evacuations().noteDrain(evacKey(n), false)
 	}
 	if pod != nil {
 		if err := r.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
@@ -780,6 +792,10 @@ const (
 type evacuations struct {
 	mu   sync.Mutex
 	runs map[string]*evacRun
+	// drained notes, by key, when the leader last refused a pass as not
+	// alive, which shows the node's drain mark stood (drainSeen). Only in
+	// memory: an operator that restarts cordons once more at most.
+	drained map[string]time.Time
 }
 
 // evacRun is one pass. res and err are set before done is closed.
@@ -853,6 +869,39 @@ func (e *evacuations) forget(key string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.runs, key)
+}
+
+// noteDrain records whether the leader's answer to key's last pass was a
+// refusal as not alive, which shows the drain mark stood: EvacuateNode
+// checks the mark first. An answered pass shows it too, but it moved
+// sandboxes, and the passes after it keep their cordon as before. Notes
+// past evacuateKeep go: their AerolNode went away.
+func (e *evacuations) noteDrain(key string, seen bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !seen {
+		delete(e.drained, key)
+		return
+	}
+	now := time.Now()
+	for k, at := range e.drained {
+		if now.Sub(at) > evacuateKeep {
+			delete(e.drained, k)
+		}
+	}
+	if e.drained == nil {
+		e.drained = map[string]time.Time{}
+	}
+	e.drained[key] = now
+}
+
+// drainSeen reports whether the leader's answer to key's last pass showed
+// the drain mark, so the next pass need not cordon again.
+func (e *evacuations) drainSeen(key string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, ok := e.drained[key]
+	return ok
 }
 
 // wait reports whether the pass answered within d.

@@ -506,6 +506,62 @@ func TestDecommissionOfAWorkerTheClusterDeleted(t *testing.T) {
 	}
 }
 
+// Each cordon is a Raft entry. After the drain window a decommission
+// cordoned the node again before every evacuate pass, so a worker the
+// leader refuses as not alive, passed every 15 s until its deadline, wrote
+// one each time for nothing (live, EKS, run fu2: 40 in 7 minutes for one
+// worker). The leader checks the drain mark before gossip, so a refusal as
+// not alive shows the mark stood, and the next pass does not cordon again.
+// A refusal as not drained (someone uncordoned it) has the next pass
+// cordon again, as every other answer does.
+func TestDecommissionWaitDoesNotCordonAgain(t *testing.T) {
+	notAlive := &aerolapi.Error{Status: http.StatusConflict, Reason: "cluster: the node is not alive; the dead-owner failover handles its sandboxes"}
+	notDrained := &aerolapi.Error{Status: http.StatusConflict, Reason: "cluster: cordon the node before evacuating it"}
+	for _, tc := range []struct {
+		name string
+		// read is the node read while it waits; refusals are the leader's
+		// answers to the passes in turn, and cordons the cordons each pass
+		// wrote before its evacuate.
+		read     aerolapi.Node
+		refusals []error
+		cordons  []int
+	}{
+		{name: "dead: refused as not alive", read: aerolapi.Node{SandboxesOwned: 2}, refusals: []error{notAlive, notAlive, notAlive, notAlive}, cordons: []int{1, 0, 0, 0}},
+		{name: "gossip views disagree", read: aerolapi.Node{Alive: true, SandboxesOwned: 2}, refusals: []error{notAlive, notAlive, notAlive}, cordons: []int{1, 0, 0}},
+		{name: "uncordoned by hand while it waits", read: aerolapi.Node{Alive: true, SandboxesOwned: 2}, refusals: []error{notAlive, notDrained, notDrained}, cordons: []int{1, 0, 1}},
+		{name: "refused as not drained", read: aerolapi.Node{Alive: true, SandboxesOwned: 2}, refusals: []error{notDrained, notDrained, notDrained}, cordons: []int{1, 1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := bootstrapped(testCluster())
+			n := node("prod-general-cccce", v1.RoleWorker, "general", "z-a")
+			g := newNodeRig(t, c, n, machine("m1"))
+			decommissioning(t, g, n.Name)
+			g.api.mu.Lock()
+			g.api.nodes[n.Name] = tc.read
+			g.api.mu.Unlock()
+			for i, refusal := range tc.refusals {
+				g.api.evacuate = func(string, aerolapi.EvacuateRequest) (aerolapi.EvacuateResult, error) {
+					return aerolapi.EvacuateResult{}, refusal
+				}
+				g.api.mu.Lock()
+				before := len(g.api.cordoned)
+				g.api.mu.Unlock()
+				g.reconcile(n.Name)
+				g.api.mu.Lock()
+				got := len(g.api.cordoned) - before
+				g.api.mu.Unlock()
+				if got != tc.cordons[i] {
+					t.Fatalf("pass %d (refused: %v): %d cordons, want %d", i+1, refusal, got, tc.cordons[i])
+				}
+				if s := g.node(n.Name).Status.State; s != v1.StateDecommissioning {
+					t.Fatalf("pass %d: state %s, want the decommission waiting", i+1, s)
+				}
+				g.now = g.now.Add(15 * time.Second)
+			}
+		})
+	}
+}
+
 // What a decommission reports as left on a worker the cluster answers 404
 // for, which carries no count (#1880): the last owned count it read in this
 // decommission, else the running count the worker last reported.
