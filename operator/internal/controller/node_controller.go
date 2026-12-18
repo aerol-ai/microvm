@@ -855,7 +855,17 @@ func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 	_ = client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: JoinSecret(n.Name), Namespace: r.podNamespace(n.Spec.Role)}}))
-	r.setState(n, v1.StateRemoved, "its pod ended; replaced")
+	why := "its pod ended; replaced"
+	if n.Annotations[v1.AnnotationDecommission] == "true" {
+		// Reached from its decommission (an evacuate refused "not alive"
+		// once its pod is gone). Nothing is made for it now: a leaving
+		// worker holds no place in its zone's floor, so the scaler made any
+		// replacement its zone needed when the decommission started.
+		// "replaced" here sent a reader looking for a second one (live,
+		// EKS, run fu2, 2026-12-18).
+		why = "its pod ended while it was being decommissioned"
+	}
+	r.setState(n, v1.StateRemoved, why)
 	return ctrl.Result{Requeue: true}, nil
 }
 

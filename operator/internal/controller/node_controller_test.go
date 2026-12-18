@@ -697,6 +697,37 @@ func TestDecommissionOfAWorkerTheLeaderWillNotEvacuate(t *testing.T) {
 	}
 }
 
+// Live run fu2 (EKS, 2026-12-18), finding F6: a decommissioning worker's
+// pod ended (force-deleted), the leader answered its evacuate 409 "not
+// alive", and lost() removed it with "its pod ended; replaced". Nothing was
+// made for it then: a leaving worker holds no place in its zone's floor, so
+// its replacement, if the zone needed one, came when its decommission
+// started. The word sent the reader looking for a second replacement.
+func TestDecommissioningWorkerWhosePodEndsIsNotCalledReplaced(t *testing.T) {
+	c := bootstrapped(testCluster())
+	n := node("prod-general-fu2aa", v1.RoleWorker, "general", "z-a")
+	g := newNodeRig(t, c, n, machine("m1"))
+	decommissioning(t, g, n.Name)
+	g.api.evacuateLikeTheServer()
+	g.endPodPhase(g.pod(testWorkerNS, n.Name), corev1.PodFailed, "")
+	g.reconcile(n.Name) // the ended pod goes; the decommission goes on without it
+	if g.pod(testWorkerNS, n.Name) != nil {
+		t.Fatal("the ended pod was kept")
+	}
+	g.api.mu.Lock()
+	g.api.nodes[n.Name] = aerolapi.Node{NodeID: n.Name} // gossip sees it dead with 0 sandboxes
+	g.api.mu.Unlock()
+	g.events()
+	g.reconcile(n.Name)
+	got := g.node(n.Name)
+	if got == nil || got.Status.State != v1.StateRemoved || got.Status.Reason != "its pod ended while it was being decommissioned" {
+		t.Fatalf("AerolNode = %+v, want Removed: its pod ended while it was being decommissioned", got)
+	}
+	if ev := g.events(); strings.Contains(ev, "replaced") {
+		t.Fatalf("events = %q, want none that says it was replaced", ev)
+	}
+}
+
 // A worker the scaler marks within seconds of its join, before any observe
 // pass, so LastUpdated is still zero; a sandbox lands on it; it dies, and a
 // server from before #1880 answers 404 for it while evacuate answers 409.
