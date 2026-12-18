@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"sync/atomic"
 
 	"github.com/aerol-ai/microvm/internal/rootswap"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
@@ -859,23 +860,23 @@ func TestCoverage98CopyStopsWhenCanceled(t *testing.T) {
 }
 
 // cancelAfter is canceled after after Err checks. Done stays open so a
-// query is not abandoned before the caller's own check.
+// query is not abandoned before the caller's own check. calls is atomic:
+// the child and database/sql call Err from goroutines of their own.
 type cancelAfter struct {
 	context.Context
-	after int
-	calls int
+	after int64
+	calls atomic.Int64
 	done  chan struct{}
 }
 
 func newCancelAfter(after int) *cancelAfter {
-	return &cancelAfter{Context: context.Background(), after: after, done: make(chan struct{})}
+	return &cancelAfter{Context: context.Background(), after: int64(after), done: make(chan struct{})}
 }
 
 func (c *cancelAfter) Done() <-chan struct{} { return c.done }
 
 func (c *cancelAfter) Err() error {
-	c.calls++
-	if c.calls > c.after {
+	if c.calls.Add(1) > c.after {
 		return context.Canceled
 	}
 	return nil
