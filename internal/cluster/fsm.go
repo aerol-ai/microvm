@@ -3717,20 +3717,16 @@ type heldReservation struct {
 // an expired one, another owner or size) is counted again, which can only
 // over-count. Holds for the same sandbox, owner and incarnation are one
 // create sent twice and count once.
-func (f *placementFSM) admissionPendingLoad(now int64, owners []string, held []heldReservation) (map[string]capacity.Request, map[string]map[string]int, map[string]int) {
-	load, runtimes, counts, _ := f.admissionPendingLoadCovering(now, owners, held, nil)
-	return load, runtimes, counts
-}
-
-// admissionPendingLoadCovering is admissionPendingLoad less the claims each
-// owner's heartbeat lists as admitting (capacity_admitting.go), and what is
-// left of the lists for the unreported ledger. Holds are added in full: a
-// hold is a reservation not applied yet, so no worker has admitted it.
-func (f *placementFSM) admissionPendingLoadCovering(now int64, owners []string, held []heldReservation, admitting map[string][]capacity.AdmittingReservation) (map[string]capacity.Request, map[string]map[string]int, map[string]int, map[string][]capacity.AdmittingReservation) {
+//
+// Less the claims each owner's heartbeat lists as admitting
+// (capacity_admitting.go), whose IDs it returns for the unreported ledger
+// to skip. Holds are added in full: a hold is a reservation not applied
+// yet, so no worker has admitted it.
+func (f *placementFSM) admissionPendingLoad(now int64, owners []string, held []heldReservation, admitting map[string][]capacity.AdmittingReservation) (map[string]capacity.Request, map[string]map[string]int, map[string]int, map[string][]string) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	load, runtimes := f.pendingReservationLoadByNodeLocked(now)
-	rest := f.subtractAdmittedClaimsLocked(load, admitting, now)
+	claimed := f.subtractAdmittedClaimsLocked(load, admitting, now)
 	counts := make(map[string]int, len(owners))
 	for _, owner := range owners {
 		if _, ok := counts[owner]; !ok {
@@ -3757,7 +3753,7 @@ func (f *placementFSM) admissionPendingLoadCovering(now int64, owners []string, 
 			counts[h.OwnerNodeID]++
 		}
 	}
-	return load, runtimes, counts, rest
+	return load, runtimes, counts, claimed
 }
 
 // samePendingLoad compares the fields the pending index sums.

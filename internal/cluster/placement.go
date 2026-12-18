@@ -1177,8 +1177,9 @@ func (c *Cluster) admitReservationCommand(cmd command) error {
 	// load promoted or failed over since the owner's last heartbeat (C7).
 	// What each owner's heartbeat lists as admitting is counted there only
 	// (capacity_admitting.go).
-	reserved, reservedRuntimes, pendingCounts, admitting := c.fsm.admissionPendingLoadCovering(now, owners, c.admission.heldReservations(), admittingByNode(members))
-	load := pendingLoad{reserved: reserved, runtimes: reservedRuntimes, admitting: admitting}
+	admitting := admittingByNode(members)
+	reserved, reservedRuntimes, pendingCounts, claimed := c.fsm.admissionPendingLoad(now, owners, c.admission.heldReservations(), admitting)
+	load := pendingLoad{reserved: reserved, runtimes: reservedRuntimes, admitting: admitting, claimed: claimed}
 	if c.capacityLeases != nil {
 		load.unreported = c.capacityLeases.unreported
 	}

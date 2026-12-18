@@ -27,9 +27,12 @@ import "github.com/aerol-ai/microvm/pkg/capacity"
 
 // admittingByNode is each member's heartbeat list, nil when no member has
 // one (every member of an older build, or no create in the last minute).
+// It indexes rather than ranges by value: a Member is 920 bytes, and the
+// copies cost a full placement over 2,000 members ~34 µs, against ~3 µs.
 func admittingByNode(members []Member) map[string][]capacity.AdmittingReservation {
 	var out map[string][]capacity.AdmittingReservation
-	for _, m := range members {
+	for i := range members {
+		m := &members[i]
 		if m.NodeID == "" || len(m.Capacity.Admitting) == 0 {
 			continue
 		}
@@ -63,46 +66,52 @@ func withoutLoad(load, part capacity.Request) capacity.Request {
 
 // subtractAdmittedClaimsLocked takes out of load, a copy of the pending
 // claims' totals read under the same lock, each live claim a node's
-// heartbeat lists. It returns what is left of each node's list, for the
-// unreported ledger: a sandbox is a claim or an unreported entry, and its
-// listed entry covers one of them. Network-slot counts are left as they
+// heartbeat lists, and returns the IDs it used, by node. A sandbox is a
+// claim or an unreported entry, and its listed entry covers one of them:
+// the unreported ledger skips the IDs used here (pendingLoad.of). The
+// heartbeats' lists are only read. Network-slot counts are left as they
 // are: a slot pool's free count comes from another reader than the totals.
+//
+// It runs under the FSM read lock on every placement, so a node with no
+// claim pending (most listed nodes: a create stays listed a minute, its
+// claim about a second) costs one map read, and a node with one costs a
+// lookup per listed entry and a slice of the few IDs a claim matched.
+//
+// A list holds each ID once: the worker builds it from a map keyed by ID
+// (TestSnapshotListsRecentCreates). A worker that sent an ID twice could
+// take out a claim twice; it could as well report lower totals, so the
+// list trusts the worker no further than its totals do.
 // Caller holds f.mu.
-func (f *placementFSM) subtractAdmittedClaimsLocked(load map[string]capacity.Request, admitting map[string][]capacity.AdmittingReservation, now int64) map[string][]capacity.AdmittingReservation {
-	if len(admitting) == 0 {
-		return nil
-	}
-	rest := make(map[string][]capacity.AdmittingReservation, len(admitting))
+func (f *placementFSM) subtractAdmittedClaimsLocked(load map[string]capacity.Request, admitting map[string][]capacity.AdmittingReservation, now int64) map[string][]string {
+	var claimed map[string][]string
 	for node, list := range admitting {
-		seen := make(map[string]struct{}, len(list))
-		var left []capacity.AdmittingReservation
+		cur, pending := load[node]
+		if !pending {
+			continue
+		}
+		var used []string
 		for _, r := range list {
-			if r.ID == "" {
-				continue
-			}
-			if _, dup := seen[r.ID]; dup {
-				continue
-			}
-			seen[r.ID] = struct{}{}
 			claim, ok := f.pendingReservationClaims[r.ID]
 			if ok && claim.OwnerNodeID == node && (claim.ExpiresUnix <= 0 || now <= claim.ExpiresUnix) {
-				if cur, counted := load[node]; counted {
-					load[node] = withoutLoad(cur, listedPart(claim.Request, r))
-				}
-				continue
+				cur = withoutLoad(cur, listedPart(claim.Request, r))
+				used = append(used, r.ID)
 			}
-			left = append(left, r)
 		}
-		if len(left) > 0 {
-			rest[node] = left
+		if used == nil {
+			continue
 		}
+		load[node] = cur
+		if claimed == nil {
+			claimed = make(map[string][]string)
+		}
+		claimed[node] = used
 	}
-	return rest
+	return claimed
 }
 
 // pendingReservationLoadCovering is pendingReservationLoadByNode less the
-// claims each node's heartbeat lists, and what is left of the lists.
-func (f *placementFSM) pendingReservationLoadCovering(now int64, admitting map[string][]capacity.AdmittingReservation) (map[string]capacity.Request, map[string]map[string]int, map[string][]capacity.AdmittingReservation) {
+// claims each node's heartbeat lists, and the IDs those claims used.
+func (f *placementFSM) pendingReservationLoadCovering(now int64, admitting map[string][]capacity.AdmittingReservation) (map[string]capacity.Request, map[string]map[string]int, map[string][]string) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	load, runtimes := f.pendingReservationLoadByNodeLocked(now)
@@ -113,8 +122,9 @@ func (f *placementFSM) pendingReservationLoadCovering(now int64, admitting map[s
 // placement then reads: what each one's heartbeat lists is counted there
 // only. Same order rule: read members first.
 func (c *Cluster) pendingLoadCovering(now int64, members []Member) pendingLoad {
-	reserved, runtimes, rest := c.fsm.pendingReservationLoadCovering(now, admittingByNode(members))
-	load := pendingLoad{reserved: reserved, runtimes: runtimes, admitting: rest}
+	admitting := admittingByNode(members)
+	reserved, runtimes, claimed := c.fsm.pendingReservationLoadCovering(now, admitting)
+	load := pendingLoad{reserved: reserved, runtimes: runtimes, admitting: admitting, claimed: claimed}
 	if c.capacityLeases != nil {
 		load.unreported = c.capacityLeases.unreported
 	}

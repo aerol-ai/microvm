@@ -66,11 +66,6 @@ func newUnreportedLoad() *unreportedLoad {
 	return &unreportedLoad{nodes: make(map[string]*unreportedNodeLoad)}
 }
 
-// record adds req to nodeID's unreported load, for no sandbox in particular.
-func (u *unreportedLoad) record(nodeID string, req capacity.Request) {
-	u.recordFor(nodeID, "", req)
-}
-
 // recordFor adds sandboxID's req to nodeID's unreported load.
 func (u *unreportedLoad) recordFor(nodeID, sandboxID string, req capacity.Request) {
 	if u == nil || nodeID == "" {
@@ -199,11 +194,12 @@ func (u *unreportedLoad) load(nodeID string) (capacity.Request, map[string]int, 
 
 // loadCovering is load less what admitting, the node's heartbeat list,
 // covers: of each listed sandbox at most one entry, on each axis at most the
-// listed load (capacity_admitting.go). It re-totals the entries rather than
-// subtract from the sum, as reported does: a sum a hair below the truth
-// would be an under-count. The runtime map is load's, left as it is: slot
-// counts are not what the list covers.
-func (u *unreportedLoad) loadCovering(nodeID string, admitting []capacity.AdmittingReservation) (capacity.Request, map[string]int, bool) {
+// listed load (capacity_admitting.go). claimed are the listed IDs whose
+// claim already came out of the pending load; they cover no entry. It
+// re-totals the entries rather than subtract from the sum, as reported
+// does: a sum a hair below the truth would be an under-count. The runtime
+// map is load's, left as it is: slot counts are not what the list covers.
+func (u *unreportedLoad) loadCovering(nodeID string, admitting []capacity.AdmittingReservation, claimed []string) (capacity.Request, map[string]int, bool) {
 	if len(admitting) == 0 {
 		return u.load(nodeID)
 	}
@@ -222,9 +218,12 @@ func (u *unreportedLoad) loadCovering(nodeID string, admitting []capacity.Admitt
 	}
 	listed := make(map[string]capacity.AdmittingReservation, len(admitting))
 	for _, r := range admitting {
-		if _, dup := listed[r.ID]; r.ID != "" && !dup {
+		if r.ID != "" {
 			listed[r.ID] = r
 		}
+	}
+	for _, id := range claimed {
+		delete(listed, id)
 	}
 	var sum capacity.Request
 	for _, e := range n.entries {
@@ -278,10 +277,13 @@ type pendingLoad struct {
 	reserved   map[string]capacity.Request
 	runtimes   map[string]map[string]int
 	unreported *unreportedLoad
-	// admitting is what is left of each node's heartbeat list once the
-	// claims it covers are out of reserved (pendingLoadCovering); of takes
-	// the unreported entries it covers out too. nil: nothing covered.
+	// admitting is each node's heartbeat list (pendingLoadCovering): of
+	// takes out the unreported entries it covers. nil: nothing covered.
 	admitting map[string][]capacity.AdmittingReservation
+	// claimed is, by node, the listed IDs whose claim already came out of
+	// reserved (subtractAdmittedClaimsLocked): of skips them for the
+	// unreported ledger, so a listed create covers one of the two.
+	claimed map[string][]string
 }
 
 // of returns nodeID's pending load and its per-runtime create counts. The
@@ -289,7 +291,7 @@ type pendingLoad struct {
 func (p pendingLoad) of(nodeID string) (capacity.Request, map[string]int) {
 	req := p.reserved[nodeID]
 	byRuntime := p.runtimes[nodeID]
-	sum, unreported, ok := p.unreported.loadCovering(nodeID, p.admitting[nodeID])
+	sum, unreported, ok := p.unreported.loadCovering(nodeID, p.admitting[nodeID], p.claimed[nodeID])
 	if !ok {
 		return req, byRuntime
 	}

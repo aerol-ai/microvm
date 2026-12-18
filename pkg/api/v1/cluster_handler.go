@@ -804,6 +804,11 @@ func (h *handlers) clusterMembers(w http.ResponseWriter, r *http.Request) {
 		if denied != nil && denied.IsNodeDenied(m.NodeID) {
 			continue
 		}
+		// A member's recent creates are for the placing server's own
+		// count (Snapshot.Admitting), read from its own member index, not
+		// from this answer: up to 64 entries a node, which every agent's
+		// Members() call would fetch, the create path's included.
+		m.Capacity.Admitting = nil
 		view = append(view, memberView{Member: m, Drained: c.IsNodeDrained(m.NodeID),
 			Zone: m.Capacity.Labels[models.PlacementZoneLabel], Labels: m.Capacity.Labels})
 	}

@@ -56,6 +56,15 @@ func TestSnapshotListsRecentCreates(t *testing.T) {
 			}
 			return a.Readmit("sb-1", Request{CPU: 2, Owner: "inc-1"})
 		}, want: []AdmittingReservation{{ID: "sb-1", CPU: 2}}},
+		// The leader takes out at most one claim per listed entry and does
+		// not look for repeats (internal/cluster capacity_admitting.go): an
+		// ID is listed once however often it is admitted.
+		{name: "an ID admitted again by another lifetime is listed once, at its new size", run: func(a *Admitter) error {
+			if err := a.Admit("sb-1", Request{CPU: 1, Owner: "inc-1"}); err != nil {
+				return err
+			}
+			return a.Admit("sb-1", Request{CPU: 2, Owner: "inc-2"})
+		}, want: []AdmittingReservation{{ID: "sb-1", CPU: 2}}},
 		{name: "a rebind keeps it listed", run: func(a *Admitter) error {
 			if err := a.Admit("sb-1", one); err != nil {
 				return err
@@ -105,8 +114,23 @@ func TestSnapshotAdmittingIsBoundedNewestFirst(t *testing.T) {
 	if len(got) != MaxAdmittingReported {
 		t.Fatalf("listed %d, want the cap %d", len(got), MaxAdmittingReported)
 	}
-	if got[0].ID != fmt.Sprintf("sb-%03d", n-1) || got[len(got)-1].ID != fmt.Sprintf("sb-%03d", n-MaxAdmittingReported) {
-		t.Fatalf("listed %s .. %s, want the newest first", got[0].ID, got[len(got)-1].ID)
+	for i, r := range got {
+		if want := fmt.Sprintf("sb-%03d", n-1-i); r.ID != want {
+			t.Fatalf("entry %d = %s, want %s: the newest %d, newest first", i, r.ID, want, MaxAdmittingReported)
+		}
+	}
+	// More than the cap admitted at one instant: the lowest IDs, in order.
+	same := New(HostInfo{CPUCores: 200, MemoryTotalMB: 1 << 20}, Limits{CPUReservationRatio: 1, MemoryReservationRatio: 1}, nil)
+	same.now = func() time.Time { return now }
+	for i := range n {
+		if err := same.Admit(fmt.Sprintf("sb-%03d", n-1-i), Request{CPU: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, r := range same.Snapshot().Admitting {
+		if want := fmt.Sprintf("sb-%03d", i); r.ID != want {
+			t.Fatalf("same-instant entry %d = %s, want %s", i, r.ID, want)
+		}
 	}
 	// Two admitted at the same instant: the ID orders them.
 	b := New(HostInfo{CPUCores: 8, MemoryTotalMB: 16384}, Limits{CPUReservationRatio: 1, MemoryReservationRatio: 1}, nil)

@@ -368,7 +368,8 @@ type Snapshot struct {
 	// a shorter list only leaves some counted twice, as before the field. A
 	// peer that predates it sends none, and is read exactly as before.
 	// Sandbox IDs of every tenant on the node: /v1/capacity keeps it for
-	// node principals and fleet admins only.
+	// fleet admins only (a server's node principal is one), and the
+	// cluster's member and node answers leave it out.
 	Admitting []AdmittingReservation `json:"admitting,omitempty"`
 	// SlotPools reports this host's bounded per-sandbox slot pools (slots.go)
 	// and how many slots each has free. Placement skips a peer whose pool for

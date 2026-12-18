@@ -62,17 +62,18 @@ func (a *Admitter) clock() time.Time {
 // placement takes back out of the totals, so a server that took it out once
 // more would count it less than once. Only warm slots are reclaimable today,
 // and they are never marked; the check keeps that true if it changes.
+//
+// It runs under the admitter lock on every snapshot, a placement's read of
+// its own node included, and a busy worker may hold a few hundred marks: it
+// keeps the newest MaxAdmittingReported in a heap as it walks them (siftDown), so each
+// other mark costs one comparison, and sorts only those it keeps.
 // Caller holds a.mu.
 func (a *Admitter) admittingLocked() []AdmittingReservation {
 	if len(a.admittedAt) == 0 {
 		return nil
 	}
 	now := a.clock()
-	type mark struct {
-		id string
-		at time.Time
-	}
-	recent := make([]mark, 0, len(a.admittedAt))
+	kept := make([]admittedMark, 0, min(len(a.admittedAt), MaxAdmittingReported))
 	for id, at := range a.admittedAt {
 		if _, held := a.reservations[id]; !held || now.Sub(at) > AdmittingWindow {
 			delete(a.admittedAt, id)
@@ -81,25 +82,63 @@ func (a *Admitter) admittingLocked() []AdmittingReservation {
 		if _, parked := a.reclaimable[id]; parked {
 			continue
 		}
-		recent = append(recent, mark{id, at})
+		m := admittedMark{id, at}
+		switch {
+		case len(kept) < MaxAdmittingReported:
+			kept = append(kept, m)
+			if len(kept) == MaxAdmittingReported {
+				for i := len(kept)/2 - 1; i >= 0; i-- {
+					siftDown(kept, i)
+				}
+			}
+		case listedBefore(m, kept[0]):
+			kept[0] = m
+			siftDown(kept, 0)
+		}
 	}
-	if len(recent) == 0 {
+	if len(kept) == 0 {
 		return nil
 	}
-	// Newest first; the ID breaks a tie so the list is stable.
-	slices.SortFunc(recent, func(x, y mark) int {
-		if c := y.at.Compare(x.at); c != 0 {
-			return c
-		}
-		return cmp.Compare(x.id, y.id)
-	})
-	if len(recent) > MaxAdmittingReported {
-		recent = recent[:MaxAdmittingReported]
-	}
-	out := make([]AdmittingReservation, len(recent))
-	for i, m := range recent {
+	slices.SortFunc(kept, listOrder)
+	out := make([]AdmittingReservation, len(kept))
+	for i, m := range kept {
 		r := a.reservations[m.id]
 		out[i] = AdmittingReservation{ID: m.id, CPU: r.CPU, MemoryMB: r.MemoryMB, DiskGB: r.DiskGB, GPUs: r.GPUs}
 	}
 	return out
+}
+
+type admittedMark struct {
+	id string
+	at time.Time
+}
+
+// listOrder is the list's order: newest first, the ID breaking a tie so the
+// list is stable.
+func listOrder(x, y admittedMark) int {
+	if c := y.at.Compare(x.at); c != 0 {
+		return c
+	}
+	return cmp.Compare(x.id, y.id)
+}
+
+func listedBefore(x, y admittedMark) bool { return listOrder(x, y) < 0 }
+
+// siftDown restores, from i down, the heap admittingLocked keeps: each
+// mark is listed after its children, so the root is the kept mark the list
+// would put last, the first to give way to a newer one.
+func siftDown(h []admittedMark, i int) {
+	for {
+		last := i
+		for _, c := range [2]int{2*i + 1, 2*i + 2} {
+			if c < len(h) && listedBefore(h[last], h[c]) {
+				last = c
+			}
+		}
+		if last == i {
+			return
+		}
+		h[i], h[last] = h[last], h[i]
+		i = last
+	}
 }

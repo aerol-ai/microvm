@@ -57,6 +57,12 @@ func (h *handlers) capacity(w http.ResponseWriter, r *http.Request) {
 		// Warm-pool entries name the images an operator runs; like the
 		// warm-pool API itself they are for fleet admins only.
 		snapshot.WarmPools = nil
+		// The creates this node admitted lately, by sandbox ID, of every
+		// tenant on it. Only servers count a node's load (cluster.New runs
+		// the capacity pull; an agent asks a server to place), and a
+		// server's node principal is a fleet admin, as is the operator's
+		// PAT: no one who gets this far needs it.
+		snapshot.Admitting = nil
 		// The privilege mode says whether this node's agent runs as root:
 		// how the operator hardened the node, not something a tenant needs.
 		// Every node keeps it, workers and gateways too, which hold no
@@ -64,10 +70,6 @@ func (h *handlers) capacity(w http.ResponseWriter, r *http.Request) {
 		// leases, and `aerolvm get nodes` reads it from a server's.
 		if access.Principal.Kind != controlplane.PrincipalNode {
 			snapshot.PrivilegeMode = ""
-			// The creates this node admitted lately, by sandbox ID, of
-			// every tenant on it: for the servers that count its load
-			// (a peer's pull runs as a node or with the operator's PAT).
-			snapshot.Admitting = nil
 		}
 	}
 	apihttp.WriteJSON(w, http.StatusOK, snapshot)
