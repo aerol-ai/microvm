@@ -131,7 +131,15 @@ type EvacuateResult struct {
 	Remaining int `json:"remaining"`
 	Noticed   int `json:"noticed,omitempty"`
 	Stopped   int `json:"stopped,omitempty"`
-	// Done is true when no sandbox is placed on the node: delete it.
+	// CreatesInFlight is how many creates were on their way to the node
+	// when the pass began: reserved there, not yet placed or released
+	// (createsInFlight). Each becomes a sandbox the node owns or is gone
+	// within a create's time, and the reservation's TTL bounds the rest.
+	CreatesInFlight int `json:"creates_in_flight,omitempty"`
+	// Done is true when no sandbox is placed on the node and no create is
+	// on its way to it: delete it. Deleting it with a create on its way
+	// cut that create off: its caller got a 502 after its forward timed
+	// out (live, EKS, 2026-12-18: five creates, three workers).
 	Done bool `json:"done"`
 }
 
@@ -572,6 +580,16 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 	if !ok || !source.Alive {
 		return res, ErrNodeNotAlive
 	}
+	// Read before the owned count at the end of the pass: a create that
+	// finishes between the two reads is then counted as placed, so no
+	// create is missed by both. None can start after this read: the node
+	// is cordoned (checked above), and the leader refuses a reservation on
+	// a cordoned node under the same lock this read takes.
+	inFlight, err := c.createsInFlight(nodeID)
+	if err != nil {
+		return res, err
+	}
+	res.CreatesInFlight = inFlight
 	// Its capacity, labels included, comes in its heartbeats, not with
 	// gossip: whether it moves gVisor sandboxes is a label (checkpointMover).
 	source.Capacity = c.heartbeatCapacity(source)
@@ -787,9 +805,9 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 		// into a later decommission (forgetUncordoned).
 		c.keepDecommission(nodeID, nil)
 	}
-	res.Done = res.RemainingMovable == 0 && res.Remaining == 0
+	res.Done = res.RemainingMovable == 0 && res.Remaining == 0 && res.CreatesInFlight == 0
 	c.logger.Info("cluster: decommission pass", "node_id", nodeID, "moved", len(res.Moved), "failed", len(res.Failed),
-		"remaining_movable", res.RemainingMovable, "remaining", res.Remaining, "stopped", res.Stopped)
+		"remaining_movable", res.RemainingMovable, "remaining", res.Remaining, "stopped", res.Stopped, "creates_in_flight", res.CreatesInFlight)
 	return res, nil
 }
 

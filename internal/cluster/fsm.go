@@ -3733,6 +3733,21 @@ func (f *placementFSM) admissionPendingLoad(now int64, owners []string, held []h
 			counts[owner] = f.livePendingReservationCountLocked(owner, now)
 		}
 	}
+	f.forEachUncountedHoldLocked(now, held, func(h heldReservation) {
+		addPendingLoad(load, runtimes, h.OwnerNodeID, h.Request)
+		if _, ok := counts[h.OwnerNodeID]; ok {
+			counts[h.OwnerNodeID]++
+		}
+	})
+	return load, runtimes, counts, claimed
+}
+
+// forEachUncountedHoldLocked calls fn once per create in held that the
+// index does not count yet, by admissionPendingLoad's rule: a hold whose
+// own claim (same sandbox, owner and load, live) is in the index is
+// skipped, and holds of one create sent twice count once. Caller holds
+// f.mu for reading and the admission lock.
+func (f *placementFSM) forEachUncountedHoldLocked(now int64, held []heldReservation, fn func(heldReservation)) {
 	type heldKey struct{ sandbox, owner, incarnation string }
 	seen := make(map[heldKey]struct{}, len(held))
 	for _, h := range held {
@@ -3748,12 +3763,25 @@ func (f *placementFSM) admissionPendingLoad(now int64, owners []string, held []h
 			(claim.ExpiresUnix <= 0 || now <= claim.ExpiresUnix) && samePendingLoad(claim.Request, h.Request) {
 			continue
 		}
-		addPendingLoad(load, runtimes, h.OwnerNodeID, h.Request)
-		if _, ok := counts[h.OwnerNodeID]; ok {
-			counts[h.OwnerNodeID]++
-		}
+		fn(h)
 	}
-	return load, runtimes, counts, claimed
+}
+
+// pendingCreatesOn is admissionPendingLoad's count for one node alone: its
+// live claims plus the holds for it the index does not count yet, each
+// create once. It builds none of the per-node load maps, which a read for
+// one node under the admission lock does not need. Only nodeID's holds
+// are worth passing.
+func (f *placementFSM) pendingCreatesOn(now int64, nodeID string, held []heldReservation) int {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	n := f.livePendingReservationCountLocked(nodeID, now)
+	f.forEachUncountedHoldLocked(now, held, func(h heldReservation) {
+		if h.OwnerNodeID == nodeID {
+			n++
+		}
+	})
+	return n
 }
 
 // samePendingLoad compares the fields the pending index sums.

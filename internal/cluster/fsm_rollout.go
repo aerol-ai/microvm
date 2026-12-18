@@ -654,6 +654,24 @@ func (f *placementFSM) upgradingDeadline(nodeID string) (time.Time, bool) {
 	return time.Unix(0, n.DeadlineUnixNano), true
 }
 
+// rolloutListed reports whether the rollout record lists nodeID, and the
+// role it lists it with. The record outlives its finalize, and only a
+// delete's deny takes a node out of it (dropDeletedFromRolloutLocked), so
+// a node it lists is one no delete has taken out yet. One map lookup under
+// the read lock: rolloutView would copy every node of a 2,000-node record.
+func (f *placementFSM) rolloutListed(nodeID string) (string, bool) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.rollout == nil {
+		return "", false
+	}
+	n, ok := f.rollout.Nodes[nodeID]
+	if !ok || n == nil {
+		return "", false
+	}
+	return n.Role, true
+}
+
 // rolloutSnapshotLocked and restoreRolloutLocked carry both records through
 // a snapshot.
 func (f *placementFSM) rolloutSnapshotLocked() (*ActiveVersion, *RolloutRecord) {

@@ -49,6 +49,16 @@ func TestLeaderRefusalsNameNoWorker(t *testing.T) {
 			want: ErrNoPlacementTarget.Error() + ": the chosen worker was deleted from the cluster",
 		},
 		{
+			name: "cordoned node", reason: reservationRefusedNodeCordoned, sentinel: ErrNoPlacementTarget, status: http.StatusServiceUnavailable,
+			cluster: func(t *testing.T) *Cluster {
+				c := slotCluster(slotWorker("wkr-secret-cordoned", 8, containerAndFC))
+				applyOp(t, c.fsm, command{Op: opSetNodeDrainState, NodeID: "wkr-secret-cordoned", Drained: true})
+				return c
+			},
+			cmd:  reserve("sb-1c", "wkr-secret-cordoned", small),
+			want: ErrNoPlacementTarget.Error() + ": the chosen worker is cordoned",
+		},
+		{
 			name: "not alive", reason: reservationRefusedNotAlive, sentinel: ErrNoPlacementTarget, status: http.StatusServiceUnavailable,
 			cluster: func(*testing.T) *Cluster { return slotCluster() },
 			cmd:     reserve("sb-2", "wkr-secret-ghost", small),

@@ -25,6 +25,7 @@ import (
 // aerolvm_cluster_reservation_refused_total, so the set is fixed.
 const (
 	reservationRefusedNodeDeleted   = "node_deleted"
+	reservationRefusedNodeCordoned  = "node_cordoned"
 	reservationRefusedNotAlive      = "not_alive"
 	reservationRefusedNoHeartbeat   = "no_heartbeat"
 	reservationRefusedPendingCap    = "pending_cap"

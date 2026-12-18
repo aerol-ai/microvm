@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/hashicorp/raft"
@@ -40,7 +41,8 @@ const maxNodeDetailSandboxIDs = 1000
 
 var (
 	// ErrUnknownNode is a delete or read of a node this cluster has no trace
-	// of: not in gossip, not denied, owning nothing, never drained.
+	// of: not in gossip, not denied, owning nothing, never drained; for a
+	// delete also never admitted and not in the rollout (recordedNode).
 	ErrUnknownNode = errors.New("cluster: unknown node")
 	// ErrNodeStillServing refuses to delete a live node that still owns
 	// sandboxes unless the caller forces it: drain it first.
@@ -84,6 +86,12 @@ type NodeDetail struct {
 	RunningKnown     bool `json:"running_known"`
 	// SandboxIDs lists owned sandboxes, in ID order, up to the read's limit.
 	SandboxIDs []string `json:"sandbox_ids,omitempty"`
+	// CreatesInFlight is how many creates are on their way to the node in
+	// this server's copy of the FSM: live reservations there, not yet
+	// placed or released. The operator keeps a worker's drain window while
+	// one is left, as for a sandbox it owns: the create becomes one. The
+	// leader's evacuate pass makes the final count (createsInFlight).
+	CreatesInFlight int `json:"creates_in_flight"`
 }
 
 // NodeDeleter and NodeDetailer are implemented by Cluster and Agent. Like
@@ -136,13 +144,44 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 	member, known := c.gossip.memberlistMember(nodeID)
 	denied := c.fsm.isNodeDenied(nodeID)
 	owned := c.fsm.ownedCount(nodeID)
-	if !known && !denied && owned == 0 && !c.fsm.isNodeDrained(nodeID) {
+	recordRole, recorded := c.recordedNode(nodeID)
+	if !known && !denied && owned == 0 && !c.fsm.isNodeDrained(nodeID) && !recorded {
+		if !c.PlacementViewCaughtUp() {
+			// A server that just started and has not applied the log yet
+			// may not hold the records, and the operator takes a 404 as
+			// done: a 503 it retries. (The gate is armed once per process,
+			// not on each election.)
+			return NodeDeleteResult{}, ErrNotCaughtUp
+		}
 		return NodeDeleteResult{}, ErrUnknownNode
 	}
-	if !denied && !force && member.Alive && owned > 0 {
-		return NodeDeleteResult{}, fmt.Errorf("%w: %s owns %d", ErrNodeStillServing, nodeID, owned)
+	if !denied && !force && member.Alive {
+		// An empty live node may still have creates on their way to it:
+		// deleted under them, each gets a 502 once its forward times out.
+		// aerolvm drain reads them from any server, whose FSM copy can miss
+		// one the leader admitted just before the cordon and never shows
+		// the leader's holds; on a cordoned node the leader's own count
+		// here misses none (createsInFlight).
+		// Only for a live node: a dead one's creates fail anyway, and the
+		// operator deletes dead workers without force, which must not wait
+		// out a reservation's TTL before their deny record is written.
+		inFlight := 0
+		if owned == 0 {
+			var err error
+			if inFlight, err = c.createsInFlight(nodeID); err != nil {
+				return NodeDeleteResult{}, err
+			}
+		}
+		if owned > 0 || inFlight > 0 {
+			return NodeDeleteResult{}, fmt.Errorf("%w: %s", ErrNodeStillServing, stillServing(nodeID, owned, inFlight))
+		}
 	}
-	deny, err := c.writeNodeDeny(ctx, nodeID, member.Role)
+	role := member.Role
+	if role == "" {
+		// Gossip dropped it: the role it joined with.
+		role = recordRole
+	}
+	deny, err := c.writeNodeDeny(ctx, nodeID, role)
 	if err != nil {
 		return NodeDeleteResult{}, err
 	}
@@ -168,6 +207,53 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 		NodeID: nodeID, Role: deny.Record.Role, Denied: true, AlreadyDeleted: !deny.Changed,
 		Reassigned: reassigned, Orphaned: orphaned,
 	}, nil
+}
+
+// stillServing says what keeps a live node from a delete without force:
+// the sandboxes it owns (the words callers already match), else the
+// creates on their way to it.
+func stillServing(nodeID string, owned, inFlight int) string {
+	if owned > 0 {
+		return fmt.Sprintf("%s owns %d", nodeID, owned)
+	}
+	return fmt.Sprintf("%s has %s", nodeID, createsOnTheirWay(inFlight))
+}
+
+// createsOnTheirWay is n creates on their way to a node, in words.
+func createsOnTheirWay(n int) string {
+	if n == 1 {
+		return "1 create on its way to it"
+	}
+	return fmt.Sprintf("%d creates on their way to it", n)
+}
+
+// recordedNode reports a node the FSM keeps a record of beyond gossip,
+// placements and drain marks: its admitted join record, or its place in
+// the rollout record. The role is the admitted one, else the rollout's.
+//
+// deleteNodeLocal answers "unknown node" only when the cluster keeps no
+// record of the node at all. Gossip drops a dead node within about 5 s and
+// the failover moves what it owned, so a node that joined can look unknown
+// by gossip, placements and drain marks alone. Live, EKS, run fu1
+// (2026-12-18): the operator deleted a lost worker 30 s after its machine
+// died; the delete answered 404, which the operator takes as done, and no
+// deny record was written. The deny record is what takes a deleted node
+// out of the rollout (dropDeletedFromRolloutLocked) and tombstones its key,
+// so the rollout waited for that worker for good ("does not report its FSM
+// op version") and its key stayed admitted.
+//
+// NodeDetail does not count these records (departedMember): the operator's
+// observe pass reads its 404 as "not joined yet" (StateJoining). A node is
+// admitted before it gossips, so counting the admitted record there would
+// show a node that is still starting as not alive (StateSuspect) and stamp
+// its counters as if it had served.
+func (c *Cluster) recordedNode(nodeID string) (string, bool) {
+	admitted, joined := c.fsm.admittedNode(nodeID)
+	role, listed := c.fsm.rolloutListed(nodeID)
+	if admitted.Role != "" {
+		role = admitted.Role
+	}
+	return role, joined || listed
 }
 
 // deleteServerLocal deletes a Raft server: a deny record, then today's
@@ -329,12 +415,13 @@ func (c *Cluster) NodeDetail(_ context.Context, nodeID string, sandboxIDLimit in
 		}
 	}
 	member = AnnotateRaftRoles(c, []Member{member})[0]
-	return c.fsm.nodeDetail(member, sandboxIDLimit), nil
+	return c.fsm.nodeDetail(member, sandboxIDLimit, time.Now().Unix()), nil
 }
 
 // departedMember is NodeDetail's record of a node the member list does not
-// hold, and false only on the test deleteNodeLocal answers ErrUnknownNode on
-// (the deny record is NodeDetail's own first check).
+// hold, and false on deleteNodeLocal's ErrUnknownNode test without its
+// admitted and rollout records (recordedNode says why the read leaves them
+// out; the deny record is NodeDetail's own first check).
 //
 // Why: memberlist drops a dead node, and the next member refresh (about 5 s)
 // drops it from the list, while the FSM keeps its placements until the
@@ -370,7 +457,7 @@ func (c *Cluster) departedMember(nodeID string) (Member, bool) {
 	return Member{}, false
 }
 
-func (f *placementFSM) nodeDetail(member Member, sandboxIDLimit int) NodeDetail {
+func (f *placementFSM) nodeDetail(member Member, sandboxIDLimit int, now int64) NodeDetail {
 	sandboxIDLimit = min(sandboxIDLimit, maxNodeDetailSandboxIDs)
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -389,6 +476,7 @@ func (f *placementFSM) nodeDetail(member Member, sandboxIDLimit int) NodeDetail 
 			})
 		}
 	}
+	out.CreatesInFlight = f.livePendingReservationCountLocked(member.NodeID, now)
 	out.SandboxesRunning, out.RunningKnown = out.SandboxesOwned, false
 	if !member.CapacityStale && hasCapacitySnapshot(member.Capacity) {
 		out.SandboxesRunning = max(member.Capacity.SandboxesActive-member.Capacity.ParkedSlots, 0)

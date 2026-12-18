@@ -440,3 +440,95 @@ func TestLastOwned(t *testing.T) {
 		}
 	}
 }
+
+// A worker that owns nothing yet, with creates on their way to it, is not
+// taken for an empty one. Live run fu1 (EKS, 2026-12-18): the scaler
+// removed three new workers seconds after they served, with "0 moved",
+// while creates were reserved on them, and five creates got a 502. The
+// drain window holds while a create is on its way, as for a sandbox the
+// worker owns, and a pass the leader does not call Done because of a
+// create keeps the pod too.
+func TestDecommissionWaitsForCreatesOnTheirWay(t *testing.T) {
+	n := node("prod-general-iiiii", v1.RoleWorker, "general", "z-a")
+	g := newNodeRig(t, bootstrapped(testCluster()), n, machine("m1"))
+	g.reconcile(n.Name)
+	g.running(g.pod(testWorkerNS, n.Name), "m1", true)
+	set := func(node aerolapi.Node) {
+		g.api.mu.Lock()
+		g.api.nodes[n.Name] = node
+		g.api.mu.Unlock()
+	}
+	set(aerolapi.Node{Alive: true})
+	g.reconcile(n.Name)
+	if got := g.node(n.Name); got.Status.State != v1.StateServing {
+		t.Fatalf("not serving: %s (%s)", got.Status.State, got.Status.Reason)
+	}
+	passes := 0
+	g.api.evacuate = func(string, aerolapi.EvacuateRequest) (aerolapi.EvacuateResult, error) {
+		passes++
+		if passes == 1 {
+			// Admitted before the cordon, applied after the drain
+			// window's read: the leader's pass still counts it.
+			return aerolapi.EvacuateResult{CreatesInFlight: 1}, nil
+		}
+		return aerolapi.EvacuateResult{Done: true}, nil
+	}
+	kept := func(step string) {
+		t.Helper()
+		if g.pod(testWorkerNS, n.Name) == nil || len(g.api.deleted) != 0 {
+			t.Fatalf("%s: removed under creates on their way (deleted %v)", step, g.api.deleted)
+		}
+	}
+
+	// The scaler picks it: it owns nothing, but two creates are on their way.
+	set(aerolapi.Node{Alive: true, CreatesInFlight: 2})
+	cur := g.node(n.Name)
+	cur.Annotations = map[string]string{v1.AnnotationDecommission: "true"}
+	if err := g.cl.Update(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	res := g.reconcile(n.Name)
+	kept("creates on their way")
+	if got := g.node(n.Name); got.Status.State != v1.StateDraining || !strings.Contains(got.Status.Reason, "2 creates on their way") || passes != 0 {
+		t.Fatalf("state %s (%s), %d passes: want draining, no pass yet", got.Status.State, got.Status.Reason, passes)
+	}
+	if res.RequeueAfter != createsInFlightPoll {
+		t.Fatalf("requeue %s, want %s", res.RequeueAfter, createsInFlightPoll)
+	}
+	g.api.mu.Lock()
+	cordons := len(g.api.cordoned)
+	g.api.mu.Unlock()
+	if cordons != 1 {
+		t.Fatalf("%d cordons, want the one that started the window", cordons)
+	}
+
+	// Looked at again 5 s later: it reads as cordoned now, so it is not
+	// cordoned again (each cordon is a Raft entry), and it still waits.
+	set(aerolapi.Node{Alive: true, Drained: true, CreatesInFlight: 1})
+	g.now = g.now.Add(createsInFlightPoll)
+	g.reconcile(n.Name)
+	kept("a create still on its way")
+	g.api.mu.Lock()
+	cordons = len(g.api.cordoned)
+	g.api.mu.Unlock()
+	if got := g.node(n.Name); cordons != 1 || passes != 0 || got.Status.State != v1.StateDraining || !strings.Contains(got.Status.Reason, "1 create on its way to it") {
+		t.Fatalf("second look: %d cordons, %d passes, %s (%s); want no new cordon, still draining", cordons, passes, got.Status.State, got.Status.Reason)
+	}
+
+	// Both failed: it is empty again, and the moves start at once. The
+	// leader still counts one create in its pass.
+	set(aerolapi.Node{Alive: true, Drained: true})
+	g.now = g.now.Add(createsInFlightPoll)
+	g.reconcile(n.Name)
+	kept("a pass with a create on its way")
+	if got := g.node(n.Name); passes != 1 || got.Status.State != v1.StateDecommissioning || !strings.Contains(got.Status.Reason, "1 create on its way to it; it leaves once none is left") {
+		t.Fatalf("after pass %d: %s (%s)", passes, got.Status.State, got.Status.Reason)
+	}
+
+	// The next pass is Done: it leaves.
+	g.now = g.now.Add(10 * time.Second)
+	g.reconcile(n.Name)
+	if got := g.node(n.Name); passes != 2 || g.pod(testWorkerNS, n.Name) != nil || len(g.api.deleted) != 1 || got.Status.State != v1.StateRemoved {
+		t.Fatalf("after the creates finished: %d passes, deleted %v, state %s", passes, g.api.deleted, got.Status.State)
+	}
+}

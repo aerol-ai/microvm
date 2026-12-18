@@ -53,6 +53,9 @@ type fakeCluster struct {
 	evacuations int
 	badMember   bool
 	badNode     bool
+	// inFlight is, per node, creates on their way to it; each node GET
+	// lowers it by one, as a create finishes.
+	inFlight map[string]int
 }
 
 func newFakeCluster(t *testing.T) *fakeCluster {
@@ -290,6 +293,10 @@ func (f *fakeCluster) serveNode(w http.ResponseWriter, r *http.Request, rest str
 		detail["sandboxes_owned"] = len(owned)
 		detail["sandboxes_running"] = running
 		detail["running_known"] = !f.unknown[id]
+		if n := f.inFlight[id]; n > 0 {
+			detail["creates_in_flight"] = n
+			f.inFlight[id] = n - 1
+		}
 		if limit, _ := strconv.Atoi(r.URL.Query().Get("sandboxes")); limit > 0 {
 			ids := append([]string(nil), owned...)
 			sort.Strings(ids)
@@ -522,6 +529,24 @@ func TestDrainWaitsUntilNothingRuns(t *testing.T) {
 	}
 }
 
+// A node with nothing running yet, but creates on their way to it, is not
+// drained: each becomes a sandbox there within seconds, and a node deleted
+// next cut them off (live, EKS, 2026-12-18: five creates got a 502).
+func TestDrainWaitsForCreatesOnTheirWay(t *testing.T) {
+	h, f := standardFleet(t)
+	f.running["wkr-2"] = 0
+	f.inFlight = map[string]int{"wkr-2": 2}
+	if code := h.run("drain", "wkr-2", "--timeout", "1m"); code != exitOK {
+		t.Fatalf("drain = %d %q", code, h.stderr.String())
+	}
+	if h.stdout.String() != "node/wkr-2 cordoned\nnode/wkr-2 drained\n" || !strings.Contains(h.stderr.String(), "0 sandbox(es) left, 1 create(s) on their way") {
+		t.Fatalf("drain output = %q / %q", h.stdout.String(), h.stderr.String())
+	}
+	if f.inFlight["wkr-2"] != 0 {
+		t.Fatalf("drained with %d create(s) on their way", f.inFlight["wkr-2"])
+	}
+}
+
 func TestDrainDeleteSandboxesAndMigrate(t *testing.T) {
 	h, f := standardFleet(t)
 	f.owned["wkr-1"] = []string{"sb-wasm", "sb-box", "sb-gone"}
@@ -620,7 +645,7 @@ func TestDrainFailures(t *testing.T) {
 	f.fail = map[string]int{}
 	f.mu.Unlock()
 	// The deadline passes during a node read.
-	if err := drainTimeout("n", time.Second, -1); !strings.Contains(err.Error(), "still has sandboxes after 1s") {
+	if err := drainTimeout("n", time.Second, -1, 0); !strings.Contains(err.Error(), "still has sandboxes after 1s") {
 		t.Fatalf("drainTimeout = %v", err)
 	}
 	// --migrate needs the node's sandbox list and the member list.
@@ -934,11 +959,15 @@ func TestNodeMarkPost(t *testing.T) {
 // A drain that times out says how many sandboxes are left when it knows,
 // and only that some are when its last read failed.
 func TestDrainTimeoutMessage(t *testing.T) {
-	if got := drainTimeout("wkr-1", time.Minute, 3).Error(); !strings.Contains(got, "node wkr-1 still has 3 sandbox(es) after 1m0s") {
+	if got := drainTimeout("wkr-1", time.Minute, 3, 0).Error(); !strings.Contains(got, "node wkr-1 still has 3 sandbox(es) after 1m0s") {
 		t.Fatalf("known count = %q", got)
 	}
-	if got := drainTimeout("wkr-1", time.Minute, -1).Error(); !strings.Contains(got, "node wkr-1 still has sandboxes after 1m0s") {
+	if got := drainTimeout("wkr-1", time.Minute, -1, 0).Error(); !strings.Contains(got, "node wkr-1 still has sandboxes after 1m0s") {
 		t.Fatalf("unknown count = %q", got)
+	}
+	// Creates on their way are told apart from sandboxes.
+	if got := drainTimeout("wkr-1", time.Minute, 0, 2).Error(); !strings.Contains(got, "node wkr-1 still has 0 sandbox(es) and 2 create(s) on their way to it after 1m0s") {
+		t.Fatalf("with creates on their way = %q", got)
 	}
 }
 
