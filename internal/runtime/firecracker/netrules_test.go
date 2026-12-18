@@ -99,8 +99,8 @@ func TestCreateAppliesEgressBeforeBoot(t *testing.T) {
 	g := newDriverFixture(t)
 	bad := &fakeNetRules{err: errors.New("iptables gone")}
 	g.driver.SetNetRules(bad)
-	if _, err := g.driver.Create(context.Background(), models.CreateSandboxRequest{Image: "alpine:3.20", CPU: 1, MemoryMB: 128, NetworkBlockAll: true}, "sb-bad", "tok", nil); err == nil {
-		t.Fatal("a refused rule must fail the create")
+	if _, err := g.driver.Create(context.Background(), models.CreateSandboxRequest{Image: "alpine:3.20", CPU: 1, MemoryMB: 128, NetworkBlockAll: true}, "sb-bad", "tok", nil); !errors.Is(err, models.ErrHostFirewallUnavailable) {
+		t.Fatalf("a refused rule must fail the create as the node's (a retryable 503): %v", err)
 	}
 	if !bad.has("block-egress ") {
 		t.Fatalf("calls = %v", bad.calls)

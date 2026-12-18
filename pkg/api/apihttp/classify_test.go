@@ -77,6 +77,14 @@ func TestClassify(t *testing.T) {
 		// never the catch-all 400 every create of a pull storm used to get
 		// (issue #1343).
 		{"image pull unavailable", fmt.Errorf("%w: image pull for %q backing off after recent failure", models.ErrImagePullUnavailable, "r.example/a:1"), http.StatusServiceUnavailable, imagePullRetryAfterSeconds, models.ErrorCodeImagePullUnavailable, ErrKindOther},
+		// A create the host firewall failed, as the containerd driver wraps
+		// it (F8, live EKS run fu2): retryable, never the catch-all 400.
+		{"host firewall", hostFirewallCreateErr, http.StatusServiceUnavailable, hostFirewallRetryAfterSeconds, "", ErrKindOther},
+		// Marked over a sentinel above, that sentinel keeps its answer: a
+		// root helper's (split mode) or a runtime's with no firewall.
+		{"host firewall through a busy root helper", fmt.Errorf("apply network rules: %w", models.HostFirewallFailure(fmt.Errorf("%w: rpc error: code = ResourceExhausted", rootclient.ErrBusy))), http.StatusServiceUnavailable, 1, "", ErrKindOther},
+		{"host firewall the root helper refused", fmt.Errorf("apply network rules: %w", models.HostFirewallFailure(&rootclient.RefusedError{Err: rootdpb.Refused(codes.InvalidArgument, "bad_request", "y")})), http.StatusInternalServerError, 0, "", ErrKindOther},
+		{"host firewall a runtime does not have", fmt.Errorf("firecracker runtime: egress policy: %w", models.HostFirewallFailure(models.ErrRuntimeNotImplemented)), http.StatusNotImplemented, 0, "", ErrKindOther},
 		{"cluster finalization", service.ErrClusterFinalizationUnavailable, http.StatusServiceUnavailable, 5, "", ErrKindOther},
 		{"port record unavailable", fmt.Errorf("%w: cluster: remove exposed port: no leader", service.ErrPortRecordUnavailable), http.StatusServiceUnavailable, 5, "", ErrKindOther},
 		{"wake circuit open", service.ErrWakeCircuitOpen, http.StatusServiceUnavailable, 60, "", ErrKindOther},
@@ -234,6 +242,29 @@ func TestWriteStoreAwareErrorKeyStoreClasses(t *testing.T) {
 		if got := rec.Header().Get("Retry-After") != ""; got != wantRetry {
 			t.Fatalf("%v: Retry-After %q", class, rec.Header().Get("Retry-After"))
 		}
+	}
+}
+
+// hostFirewallCreateErr is the F8 create error (worker aerolvm-gvisor-
+// general-6jrde, 07:27:47.203Z) as the containerd driver now marks it.
+var hostFirewallCreateErr = fmt.Errorf("apply egress policy: %w", models.HostFirewallFailure(
+	errors.New("insert egress policy rule: nft insert: conn.Receive: netlink receive: no such file or directory")))
+
+// A host firewall 503 is logged whole, as the catch-all 400 it replaced
+// was, and its message carries none of the netlink error: that is for the
+// node's log.
+func TestClassifyHostFirewall(t *testing.T) {
+	c := Classify(hostFirewallCreateErr)
+	if !c.Log || c.LogLevel != slog.LevelWarn {
+		t.Fatalf("logs=%v at %v, want a warning", c.Log, c.LogLevel)
+	}
+	if strings.Contains(c.Message, "nft") || strings.Contains(c.Message, "netlink") || !strings.Contains(c.Message, "retry") {
+		t.Fatalf("message = %q, want fixed words that say to retry", c.Message)
+	}
+	rec := httptest.NewRecorder()
+	WriteStoreAwareError(discardLogger(), rec, hostFirewallCreateErr)
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("status %d Retry-After %q, want 503 and 1", rec.Code, rec.Header().Get("Retry-After"))
 	}
 }
 

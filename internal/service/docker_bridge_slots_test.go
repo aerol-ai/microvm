@@ -121,6 +121,11 @@ func TestCreateSandboxNetworkExhaustionIsACapacityRefusal(t *testing.T) {
 		{"docker ipam full", "", errors.New("start container: docker API POST /containers/c1/start failed with status 500: no available IPv4 addresses on this network's address pools: bridge (8c1f)"), capacity.DockerBridgePool},
 		{"containerd bridge full", models.ContainerEngineContainerd, errors.New(`provision netns: cni add: failed to connect "veth9" to bridge aerolvm0: exchange full`), "container netns pool"},
 		{"other failure", models.ContainerEngineDocker, errors.New("start container: OCI runtime create failed"), ""},
+		// F8: rules the host firewall did not take. Not capacity: it
+		// reaches the API with its own mark (a 503 of its own), and the
+		// create leaves no row and no admission behind, so a retry is clean.
+		{"host firewall", models.ContainerEngineContainerd, fmt.Errorf("apply egress policy: %w", models.HostFirewallFailure(
+			errors.New("insert egress policy rule: nft insert: conn.Receive: netlink receive: no such file or directory"))), ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

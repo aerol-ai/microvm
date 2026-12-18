@@ -154,7 +154,7 @@ func TestCreatePauseSlotRuleFailureReportsNothing(t *testing.T) {
 	rs.failIns = errors.New("insert boom")
 	obs := &dockerAddrObserver{}
 	_, err := c.Create(sbruntime.WithAddressObserver(context.Background(), obs), models.CreateSandboxRequest{Image: "img", NetworkBlockAll: true}, "sb-rule", "tok", nil)
-	if err == nil || !strings.Contains(err.Error(), "apply network block") {
+	if !errors.Is(err, models.ErrHostFirewallUnavailable) || !strings.Contains(err.Error(), "apply network block") {
 		t.Fatalf("err = %v", err)
 	}
 	if len(obs.known) != 0 || len(obs.released) != 0 {
@@ -228,7 +228,7 @@ func TestCreatePauseSlotCIDRPolicy(t *testing.T) {
 	}
 	c2, d2, rs2 := pauseCreateClient(t)
 	rs2.failIns = errors.New("policy boom")
-	if _, err := c2.Create(context.Background(), req, "sb-cidr2", "tok", nil); err == nil || !strings.Contains(err.Error(), "apply egress policy") {
+	if _, err := c2.Create(context.Background(), req, "sb-cidr2", "tok", nil); !errors.Is(err, models.ErrHostFirewallUnavailable) || !strings.Contains(err.Error(), "apply egress policy") {
 		t.Fatalf("err = %v", err)
 	}
 	if exists, _ := running(d2, netnsAdoptedName("sb-cidr2")); exists {

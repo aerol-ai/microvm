@@ -664,9 +664,12 @@ func (s *Service) enforceEgressOnStart(ctx context.Context, cr runtime.Container
 // leaves the sandbox shut and held rather than stopping it: the hold is the
 // gateway-mode fail-closed state (CEO D16).
 func (s *Service) applyEgressOnStart(ctx context.Context, cr runtime.ContainerRuntime, sb *models.Sandbox) error {
+	// A rule the host firewall did not take is the node's failure, not the
+	// request's (models.ErrHostFirewallUnavailable, a retryable 503): the
+	// start stops the run again (undoStart), so a retry starts clean.
 	if isGatewayMode(sb) {
 		if err := cr.ApplyNetworkBlockAll(sb.ContainerIP); err != nil {
-			return fmt.Errorf("apply network block on start: %w", err)
+			return fmt.Errorf("apply network block on start: %w", models.HostFirewallFailure(err))
 		}
 		if err := s.attachSandboxEgress(ctx, sb, cr); err != nil {
 			s.holdSandboxEgress(ctx, sb, cr, egressHoldUnavailable)
@@ -675,12 +678,12 @@ func (s *Service) applyEgressOnStart(ctx context.Context, cr runtime.ContainerRu
 	}
 	if sb.NetworkBlockAll {
 		if err := cr.ApplyNetworkBlockAll(sb.ContainerIP); err != nil {
-			return fmt.Errorf("apply network block on start: %w", err)
+			return fmt.Errorf("apply network block on start: %w", models.HostFirewallFailure(err))
 		}
 	}
 	if len(sb.NetworkAllowOut) > 0 || len(sb.NetworkDenyOut) > 0 {
 		if err := cr.ApplyEgressPolicy(sb.ContainerIP, sb.NetworkAllowOut, sb.NetworkDenyOut); err != nil {
-			return fmt.Errorf("apply egress policy on start: %w", err)
+			return fmt.Errorf("apply egress policy on start: %w", models.HostFirewallFailure(err))
 		}
 	}
 	// A VM's stop-time block lifts once its policy is back in place (the
