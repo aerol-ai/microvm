@@ -126,7 +126,7 @@ func (r *ClusterReconciler) ensureWorkers(ctx context.Context, c *v1.AerolCluste
 		now := r.now()
 		zones, total := poolWorkers(c.Spec.Zones, pool.Name, nodes, byID, now)
 		want := wantedWorkers(c.Spec.Zones, pool, zones, total, haveMembers)
-		if want.adds() && !fresh {
+		if (want.adds() || want.remove != "") && !fresh {
 			// A pass that adds counts again from the API server first: the
 			// cache can miss the workers this controller made a moment ago.
 			// A pass that made some and then lost its status write to a
@@ -138,8 +138,11 @@ func (r *ClusterReconciler) ensureWorkers(ctx context.Context, c *v1.AerolCluste
 			// and the retry makes each worker again: one more machine bought
 			// per zone, kept at least scaleDownDelay. Worker names are
 			// random, so a second create does not fail AlreadyExists as a
-			// server's does. One read per pass that adds; a pass with
-			// nothing to add reads only the cache.
+			// server's does. A pass that removes does the same: a retry that
+			// cannot see the decommission it just marked takes the zone as
+			// having none leaving and, if the emptiest worker changed
+			// meanwhile, marks a second one. One read per pass that adds or
+			// removes; any other pass reads only the cache.
 			live, err := listNodes(ctx, r.apiReader(), c)
 			if err != nil {
 				return err

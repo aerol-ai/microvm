@@ -856,6 +856,80 @@ func TestClusterAddsOnceWhileTheCacheLags(t *testing.T) {
 	}
 }
 
+// The same retry after a pass that decommissioned a worker for scale-down:
+// a cache that has not shown the mark yet, and shows a newer sandbox count
+// for it, makes another worker in the zone the emptiest. Planned from the
+// cache, the retry marks that one too, two leaving where scale-down takes
+// one at a time. It plans again from the API server before it marks.
+func TestClusterRemovesOnceWhileTheCacheLags(t *testing.T) {
+	c := bootstrapped(testCluster())
+	l := newLaggingCache(t, c)
+	api := newFakeAPI()
+	r := &ClusterReconciler{Client: l.cache, Reader: l, Scheme: l.api.Scheme(), Recorder: record.NewFakeRecorder(100), API: api.factory, Now: time.Now}
+	reconcileCluster(t, r) // the floor's three workers, one per zone
+	ctx := context.Background()
+	for _, n := range nodesByRole(t, l.api)[v1.RoleWorker] {
+		if n.Spec.Zone != "z-a" {
+			continue
+		}
+		for _, name := range []string{"prod-general-zaone", "prod-general-zatwo"} {
+			extra := *n.DeepCopy()
+			extra.Name, extra.ResourceVersion, extra.Status = name, "", v1.AerolNodeStatus{}
+			if err := l.api.Create(ctx, &extra); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	sandboxes := map[string]int32{"prod-general-zaone": 0, "prod-general-zatwo": 1}
+	room := aerolapi.Capacity{CPUBudget: 24.3, MemoryBudgetMB: 60000}
+	for _, n := range nodesByRole(t, l.api)[v1.RoleWorker] {
+		n.Status.State, n.Status.NodeName = v1.StateServing, "m-"+n.Name
+		n.Status.Sandboxes = 2
+		if s, ok := sandboxes[n.Name]; ok {
+			n.Status.Sandboxes = s
+		}
+		if err := l.api.Status().Update(ctx, &n); err != nil {
+			t.Fatal(err)
+		}
+		api.members = append(api.members, aerolapi.Node{NodeID: n.Name, Alive: true, Capacity: room})
+	}
+	leaving := func() []string {
+		var out []string
+		for _, n := range nodesByRole(t, l.api)[v1.RoleWorker] {
+			if n.Annotations[v1.AnnotationDecommission] == "true" {
+				out = append(out, n.Name)
+			}
+		}
+		return out
+	}
+	stale, err := listNodes(ctx, l.api, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "prod"}}
+	l.conflicts = 1
+	if _, err := r.Reconcile(ctx, req); !apierrors.IsConflict(err) {
+		t.Fatalf("reconcile = %v, want the status write's conflict", err)
+	}
+	if got := leaving(); len(got) != 1 || got[0] != "prod-general-zaone" {
+		t.Fatalf("leaving = %v after the scale-down pass, want the emptiest, prod-general-zaone", got)
+	}
+	for i := range stale {
+		if stale[i].Name == "prod-general-zaone" {
+			stale[i].Status.Sandboxes = 5 // a newer count, but not the mark
+		}
+	}
+	l.stale = stale
+	reads := l.liveLists
+	reconcileCluster(t, r) // the retry
+	if got := leaving(); len(got) != 1 {
+		t.Fatalf("leaving = %v after the retry, want only prod-general-zaone: z-a decommissions one at a time", got)
+	}
+	if l.liveLists != reads+1 {
+		t.Fatalf("lists past the cache in the retry = %d, want 1: it was about to remove", l.liveLists-reads)
+	}
+}
+
 // A zone that added a worker less than scaleDownDelay ago gives none back
 // by scale-down, even with room to spare without it. After the wait it
 // does. The wait is timed from the AerolNode's creation.

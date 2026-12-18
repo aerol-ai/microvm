@@ -420,7 +420,11 @@ func TestClusterFinalizedRolloutIsNotAppliedAgain(t *testing.T) {
 	if len(api.applied) != 0 {
 		t.Fatalf("applied %v to a rollout finalized at that version", api.applied)
 	}
-	if ev := drain(); strings.Contains(ev, "Upgrade") {
+	// The lag is not silent: one Warning names the node behind, not one a
+	// pass.
+	ev := drain()
+	if strings.Contains(ev, "Upgrade") || strings.Count(ev, "Warning VersionBehind") != 1 ||
+		!strings.Contains(ev, "status.version stays v0.7.1 while these nodes report another version: "+lagging+" (v0.7.1)") {
 		t.Fatalf("events after the finalize:\n%s", ev)
 	}
 
@@ -448,6 +452,58 @@ func TestClusterFinalizedRolloutIsNotAppliedAgain(t *testing.T) {
 	}
 	if ev := drain(); !strings.Contains(ev, "Normal Upgrade upgrading from v0.7.2 to v0.7.3") {
 		t.Fatalf("events for the next upgrade:\n%s", ev)
+	}
+}
+
+// VersionBehind: once per rollout and set of nodes behind it, naming at
+// most versionBehindShown of them; ended nodes and nodes that report no
+// version are not behind.
+func TestWarnVersionBehindOnceAndShort(t *testing.T) {
+	c := bootstrapped(testCluster())
+	c.Status.Version = "v0.7.1"
+	r, _, _ := clusterRig(t, c)
+	events := r.Recorder.(*record.FakeRecorder).Events
+	drain := func() []string {
+		var out []string
+		for {
+			select {
+			case e := <-events:
+				out = append(out, e)
+			default:
+				return out
+			}
+		}
+	}
+	ro := &upgradewire.Rollout{ID: "r1", State: upgradewire.StateFinalized, TargetVersion: "v0.7.2"}
+	var nodes []v1.AerolNode
+	for i := range 12 {
+		var n v1.AerolNode
+		n.Name, n.Status.Version = fmt.Sprintf("prod-general-n%02d", i), "v0.7.1"
+		nodes = append(nodes, n)
+	}
+	var upgraded, removed, silent v1.AerolNode
+	upgraded.Name, upgraded.Status.Version = "prod-server-0", "v0.7.2"
+	removed.Name, removed.Status.Version, removed.Status.State = "prod-general-gone", "v0.7.0", v1.StateRemoved
+	silent.Name = "prod-general-new"
+	nodes = append(nodes, upgraded, removed, silent)
+	r.warnVersionBehind(c, ro, nodes)
+	r.warnVersionBehind(c, ro, nodes)
+	got := drain()
+	if len(got) != 1 || !strings.Contains(got[0], "Warning VersionBehind the rollout to v0.7.2 is finalized; status.version stays v0.7.1") ||
+		!strings.Contains(got[0], "prod-general-n09 (v0.7.1) and 2 more") || strings.Contains(got[0], "prod-general-n10") ||
+		strings.Contains(got[0], "prod-general-gone") || strings.Contains(got[0], "prod-general-new") || strings.Contains(got[0], "prod-server-0") {
+		t.Fatalf("events = %q, want one VersionBehind naming n00-n09 and 2 more", got)
+	}
+	// One of them catches up: the set changed, so it is said again.
+	nodes[0].Status.Version = "v0.7.2"
+	r.warnVersionBehind(c, ro, nodes)
+	if got := drain(); len(got) != 1 || strings.Contains(got[0], "prod-general-n00") || !strings.Contains(got[0], "and 1 more") {
+		t.Fatalf("events = %q, want one more without n00", got)
+	}
+	// None behind: nothing to say.
+	r.warnVersionBehind(c, ro, []v1.AerolNode{upgraded})
+	if got := drain(); len(got) != 0 {
+		t.Fatalf("events = %q, want none", got)
 	}
 }
 

@@ -3,8 +3,11 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
@@ -79,6 +82,7 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 		// every pass. Live run fu2: two decommissioning workers on v0.7.12
 		// took 7 minutes to end after the finalize; the operator made 72
 		// no-op applies in them, each with an "Upgrade" event.
+		r.warnVersionBehind(c, ro, nodes)
 		return nil
 	}
 	if _, err = api.ApplyImages(ctx, want, upgradewire.ApplyRequest{Batch: "1", NodeTimeout: "15m"}); err != nil {
@@ -90,6 +94,47 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 	}
 	r.event(c, corev1.EventTypeNormal, "Upgrade", fmt.Sprintf("upgrading from %s to %s", running, want))
 	return nil
+}
+
+// versionBehindShown caps the nodes a VersionBehind event names: a big
+// cluster's event stays short.
+const versionBehindShown = 10
+
+// warnVersionBehind names, in one Warning, the nodes that hold
+// status.version behind a finalized rollout: nothing more is applied for
+// them, so the lag is otherwise silent. Once per rollout and set of nodes,
+// not per pass; kept in memory, so an operator restart says it once more.
+func (r *ClusterReconciler) warnVersionBehind(c *v1.AerolCluster, ro *upgradewire.Rollout, nodes []v1.AerolNode) {
+	var behind []string
+	for _, n := range nodes {
+		if !ended(n) && n.Status.Version != "" && n.Status.Version != ro.TargetVersion {
+			behind = append(behind, n.Name+" ("+n.Status.Version+")")
+		}
+	}
+	if len(behind) == 0 {
+		return
+	}
+	sort.Strings(behind)
+	key := ro.ID + "\x00" + strings.Join(behind, ",")
+	r.lagMu.Lock()
+	seen := r.lagWarned[c.UID] == key
+	if !seen {
+		if r.lagWarned == nil {
+			r.lagWarned = map[types.UID]string{}
+		}
+		r.lagWarned[c.UID] = key
+	}
+	r.lagMu.Unlock()
+	if seen {
+		return
+	}
+	more := ""
+	if len(behind) > versionBehindShown {
+		more = fmt.Sprintf(" and %d more", len(behind)-versionBehindShown)
+		behind = behind[:versionBehindShown]
+	}
+	r.event(c, corev1.EventTypeWarning, "VersionBehind", fmt.Sprintf("the rollout to %s is finalized; status.version stays %s while these nodes report another version: %s%s",
+		ro.TargetVersion, c.Status.Version, strings.Join(behind, ", "), more))
 }
 
 // carryOut marks each node whose turn the leader marked: the node
