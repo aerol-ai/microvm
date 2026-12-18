@@ -366,6 +366,91 @@ func TestClusterUpgradeFlow(t *testing.T) {
 	reconcileCluster(t, r) // a failed read is retried, not fatal
 }
 
+// Live run fu2: the rollout to spec.version finalized while two
+// decommissioning workers still reported the old version, so status.version
+// kept it until their pods ended 7 minutes later. Each pass applied again,
+// a no-op on the leader, and said "upgrading from" (72 applies). A
+// finalized rollout to spec.version is not applied again; once spec.version
+// moves on, the next upgrade starts as before.
+func TestClusterFinalizedRolloutIsNotAppliedAgain(t *testing.T) {
+	c := bootstrapped(testCluster())
+	r, api, cl := clusterRig(t, c)
+	reconcileCluster(t, r) // makes the nodes
+	events := r.Recorder.(*record.FakeRecorder).Events
+	drain := func() string {
+		var out []string
+		for {
+			select {
+			case e := <-events:
+				out = append(out, e)
+			default:
+				return strings.Join(out, "\n")
+			}
+		}
+	}
+	setNodes := func(set func(n *v1.AerolNode)) {
+		t.Helper()
+		var list v1.AerolNodeList
+		if err := cl.List(context.Background(), &list); err != nil {
+			t.Fatal(err)
+		}
+		for i := range list.Items {
+			set(&list.Items[i])
+			if err := cl.Status().Update(context.Background(), &list.Items[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	setNodes(func(n *v1.AerolNode) { n.Status.State, n.Status.Version = v1.StateServing, "v0.7.1" })
+	api.rollout = &upgradewire.Rollout{ID: "r1", State: upgradewire.StateFinalized, Direction: upgradewire.DirectionUpgrade,
+		TargetVersion: "v0.7.2", PreviousVersion: "v0.7.1"}
+	if got := reconcileCluster(t, r); got.Status.Version != "v0.7.1" {
+		t.Fatalf("status.version = %q, want v0.7.1", got.Status.Version)
+	}
+	lagging := nodesByRole(t, cl)[v1.RoleWorker][0].Name
+	setNodes(func(n *v1.AerolNode) {
+		if n.Name != lagging {
+			n.Status.Version = "v0.7.2"
+		}
+	})
+	drain()
+	for range 3 {
+		reconcileCluster(t, r)
+	}
+	if len(api.applied) != 0 {
+		t.Fatalf("applied %v to a rollout finalized at that version", api.applied)
+	}
+	if ev := drain(); strings.Contains(ev, "Upgrade") {
+		t.Fatalf("events after the finalize:\n%s", ev)
+	}
+
+	// The lagging worker ends: status.version catches up, still no apply.
+	setNodes(func(n *v1.AerolNode) {
+		if n.Name == lagging {
+			n.Status.State = v1.StateRemoved
+		}
+	})
+	reconcileCluster(t, r)
+	if got := reconcileCluster(t, r); got.Status.Version != "v0.7.2" || len(api.applied) != 0 {
+		t.Fatalf("status.version = %q, applied %v", got.Status.Version, api.applied)
+	}
+
+	// A newer spec.version after the finalize starts its own rollout.
+	got := reconcileCluster(t, r)
+	got.Spec.Version = "v0.7.3"
+	if err := cl.Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	drain()
+	reconcileCluster(t, r)
+	if strings.Join(api.applied, ",") != "v0.7.3" {
+		t.Fatalf("applied = %v, want v0.7.3", api.applied)
+	}
+	if ev := drain(); !strings.Contains(ev, "Normal Upgrade upgrading from v0.7.2 to v0.7.3") {
+		t.Fatalf("events for the next upgrade:\n%s", ev)
+	}
+}
+
 // Workers follow AerolVM's numbers: a short zone gets one more.
 func TestClusterAddsWorkerWhereRoomIsShort(t *testing.T) {
 	c := bootstrapped(testCluster())

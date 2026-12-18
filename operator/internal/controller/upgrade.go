@@ -70,6 +70,17 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 		// was replaced meanwhile): its own pod gets the new image, below.
 		return r.carryOut(ctx, ro, nodes)
 	}
+	if ro != nil && ro.State == upgradewire.StateFinalized && ro.TargetVersion == want {
+		// Finalized at want, yet status.version (one version on every node
+		// not ended) still says the old one: a node not ended runs it. The
+		// leader answers an apply to its finalized rollout's own target
+		// with a no-op (rolloutCommandTable in internal/cluster), so the
+		// apply here changed nothing and only sent "upgrading from" at
+		// every pass. Live run fu2: two decommissioning workers on v0.7.12
+		// took 7 minutes to end after the finalize; the operator made 72
+		// no-op applies in them, each with an "Upgrade" event.
+		return nil
+	}
 	if _, err = api.ApplyImages(ctx, want, upgradewire.ApplyRequest{Batch: "1", NodeTimeout: "15m"}); err != nil {
 		// Say so where kubectl describe shows it. A leader that refuses (a
 		// v0.7.2 one refused every images rollout) otherwise left only an

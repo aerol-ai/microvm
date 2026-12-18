@@ -461,6 +461,7 @@ func TestLostWorkerTheFailoverDoesNotEmpty(t *testing.T) {
 	}
 	answer(aerolapi.Node{Alive: true, SandboxesOwned: 2})
 	g.reconcile(n.Name)
+	lostBefore := testutilCounter(workerPodsLost)
 	if err := g.cl.Delete(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
@@ -510,6 +511,11 @@ func TestLostWorkerTheFailoverDoesNotEmpty(t *testing.T) {
 	g.reconcile(n.Name)
 	if g.node(n.Name) != nil {
 		t.Fatal("removed AerolNode kept")
+	}
+	// Its pod was deleted without a decommission: lost() counts it, once,
+	// across every pass above.
+	if d := testutilCounter(workerPodsLost) - lostBefore; d != 1 {
+		t.Fatalf("lost workers counted %v times, want 1", d)
 	}
 }
 
@@ -702,13 +708,15 @@ func TestDecommissionOfAWorkerTheLeaderWillNotEvacuate(t *testing.T) {
 // alive", and lost() removed it with "its pod ended; replaced". Nothing was
 // made for it then: a leaving worker holds no place in its zone's floor, so
 // its replacement, if the zone needed one, came when its decommission
-// started. The word sent the reader looking for a second replacement.
+// started. The word sent the reader looking for a second replacement. lost()
+// also counted it in workerPodsLost, which pages AerolVMWorkerPodLost.
 func TestDecommissioningWorkerWhosePodEndsIsNotCalledReplaced(t *testing.T) {
 	c := bootstrapped(testCluster())
 	n := node("prod-general-fu2aa", v1.RoleWorker, "general", "z-a")
 	g := newNodeRig(t, c, n, machine("m1"))
 	decommissioning(t, g, n.Name)
 	g.api.evacuateLikeTheServer()
+	lostBefore := testutilCounter(workerPodsLost)
 	g.endPodPhase(g.pod(testWorkerNS, n.Name), corev1.PodFailed, "")
 	g.reconcile(n.Name) // the ended pod goes; the decommission goes on without it
 	if g.pod(testWorkerNS, n.Name) != nil {
@@ -719,6 +727,9 @@ func TestDecommissioningWorkerWhosePodEndsIsNotCalledReplaced(t *testing.T) {
 	g.api.mu.Unlock()
 	g.events()
 	g.reconcile(n.Name)
+	if d := testutilCounter(workerPodsLost) - lostBefore; d != 0 {
+		t.Fatalf("workerPodsLost went up by %v for a planned removal, want 0", d)
+	}
 	got := g.node(n.Name)
 	if got == nil || got.Status.State != v1.StateRemoved || got.Status.Reason != "its pod ended while it was being decommissioned" {
 		t.Fatalf("AerolNode = %+v, want Removed: its pod ended while it was being decommissioned", got)

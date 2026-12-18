@@ -820,7 +820,13 @@ func (r *NodeReconciler) machineGone(ctx context.Context, n *v1.AerolNode, pod *
 // makes a replacement.
 func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI) (ctrl.Result, error) {
 	if n.Status.State != v1.StateDead && n.Status.State != v1.StateSuspect {
-		if n.Spec.Role == v1.RoleWorker {
+		// Not for a worker that was decommissioning: decommission() hands
+		// it here when its pod ended and the leader answers 409 "not
+		// alive", a planned removal that retireEndedPod and machineGone
+		// already left uncounted. Counting it here paged the critical
+		// AerolVMWorkerPodLost alert for both decommissioned workers in
+		// live run fu2.
+		if n.Spec.Role == v1.RoleWorker && n.Annotations[v1.AnnotationDecommission] != "true" {
 			workerPodsLost.Inc()
 		}
 		r.setState(n, v1.StateSuspect, "its pod is gone")
