@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -104,7 +105,7 @@ func exerciseStoreCtx(st *Store, auth *sqlAuth, ctx context.Context) {
 			auth.count = 0
 		}
 		if c, ok := ctx.(*errAfter); ok {
-			c.calls = 0
+			c.calls.Store(0)
 		}
 		func() {
 			defer func() { _ = recover() }()
@@ -118,22 +119,25 @@ func exerciseStoreCtx(st *Store, auth *sqlAuth, ctx context.Context) {
 // Err when Done is non-nil, so a later check fails a subsequent row and
 // the caller's rows.Err branch runs. Done stays open: closing it would
 // interrupt the query itself instead of the row loop.
+//
+// calls is atomic: database/sql (Rows.awaitDone) and go-sqlite3 each watch
+// a context whose Done is not nil from a goroutine of their own, and call
+// Err there while the test's goroutine calls it too.
 type errAfter struct {
 	context.Context
-	after int
-	calls int
+	after int64
+	calls atomic.Int64
 	done  chan struct{}
 }
 
 func newErrAfter(after int) *errAfter {
-	return &errAfter{Context: context.Background(), after: after, done: make(chan struct{})}
+	return &errAfter{Context: context.Background(), after: int64(after), done: make(chan struct{})}
 }
 
 func (e *errAfter) Done() <-chan struct{} { return e.done }
 
 func (e *errAfter) Err() error {
-	e.calls++
-	if e.calls > e.after {
+	if e.calls.Add(1) > e.after {
 		return context.Canceled
 	}
 	return nil
