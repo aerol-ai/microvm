@@ -620,8 +620,12 @@ func (m *Manager) deletePolicyRule(spec ...string) error {
 // never holds this many copies of one rule.
 const maxDupSweep = 64
 
+// missedDeleteRetries bounds deleteUntilGone's deletes again after one that
+// missed a rule Exists then found (as batchAttempts bounds a stale batch).
+const missedDeleteRetries = 3
+
 func (m *Manager) deleteUntilGone(table, chain string, spec ...string) error {
-	for swept := 0; ; swept++ {
+	for swept, missed := 0, 0; ; swept++ {
 		err := m.ipt.Delete(table, chain, spec...)
 		if err == nil {
 			if swept < maxDupSweep {
@@ -645,6 +649,19 @@ func (m *Manager) deleteUntilGone(table, chain string, spec ...string) error {
 		ex, e := m.ipt.Exists(table, chain, spec...)
 		if e == nil && !ex {
 			return nil // netlink: confirm gone
+		}
+		// A netlink "no such rule" while Exists still finds it: the listing
+		// the delete matched against missed it. nf_tables resumes a rule
+		// dump that spans several reads by count, so a commit for another
+		// address between two reads (a create's insert, a destroy's
+		// delete) shifts a rule out of view; the kernel flags such a dump
+		// NLM_F_DUMP_INTR, which google/nftables does not read. A fresh
+		// listing sees it. Failing here would leave the rule on an address
+		// the next sandbox may get: delete again, a bounded number of
+		// times. No cost on the common path, where Exists answers gone.
+		if e == nil && isNetlinkNotExist(err) && missed < missedDeleteRetries {
+			missed++
+			continue
 		}
 		return err
 	}
