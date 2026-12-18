@@ -41,14 +41,32 @@ func withFailed(z *zoneWorkers) *zoneWorkers {
 	return z
 }
 
-// zw builds one zone's workers: serving ones with the given free share.
+// zw builds one zone's workers: serving ones with the given free share,
+// the zone's budget of 100 split evenly between them.
 func zw(free float64, live ...v1.AerolNode) *zoneWorkers {
 	z := &zoneWorkers{live: live}
 	if len(live) > 0 {
 		z.known = true
 		z.budgetCPU, z.budgetMem = 100, 100
 		z.freeCPU, z.freeMem = free*100, int(free*100)
+		z.room = map[string]workerRoom{}
+		for _, n := range live {
+			z.room[n.Name] = workerRoom{cpu: 100 / float64(len(live)), mem: 100 / len(live)}
+		}
 	}
+	return z
+}
+
+// addedNow marks a zone as having added a worker less than scaleDownDelay
+// ago.
+func addedNow(z *zoneWorkers) *zoneWorkers {
+	z.addedRecently = true
+	return z
+}
+
+// roomUnknown drops one worker's budget, as for a stale heartbeat.
+func roomUnknown(z *zoneWorkers, name string) *zoneWorkers {
+	delete(z.room, name)
 	return z
 }
 
@@ -135,6 +153,48 @@ func TestWantedWorkers(t *testing.T) {
 				"c": zw(0.2, serving("c1", 3))},
 			total: 4, haveMembers: true, wantAdd: map[string]int{"a": 1},
 		},
+		// Live, EKS, run fu1: a zone's one worker was full, so it got a
+		// second; once that one served, empty, the zone had half its room
+		// free. Without it the zone is back to nothing free: it stays.
+		{
+			name: "a new empty worker next to a full one stays",
+			zones: map[string]*zoneWorkers{"a": zw(0.5, serving("a1", 24), serving("a2", 0)), "b": zw(0.2, serving("b1", 19)),
+				"c": zw(0.2, serving("c1", 19))},
+			total: 4, haveMembers: true, wantAdd: map[string]int{},
+		},
+		// The other way: the full worker is emptying (21 of 24 left), the
+		// empty one would leave the zone 12.5% free, below the 15% kept.
+		{
+			name: "an empty worker stays while the rest of its zone is short without it",
+			zones: map[string]*zoneWorkers{"a": zw(0.5625, serving("a1", 21), serving("a2", 0)), "b": zw(0.2, serving("b1", 19)),
+				"c": zw(0.2, serving("c1", 19))},
+			total: 4, haveMembers: true, wantAdd: map[string]int{},
+		},
+		{
+			name: "once the rest of the zone has room, the empty worker goes",
+			zones: map[string]*zoneWorkers{"a": zw(0.6, serving("a1", 19), serving("a2", 0)), "b": zw(0.2, serving("b1", 19)),
+				"c": zw(0.2, serving("c1", 19))},
+			total: 4, haveMembers: true, wantAdd: map[string]int{}, wantRemove: "a2", wantWhy: whyScaleDown,
+		},
+		{
+			name: "a zone that added a worker in the last ten minutes gives none back",
+			zones: map[string]*zoneWorkers{"a": zw(0.2, serving("a1", 3)), "b": addedNow(zw(0.9, serving("b1", 5), serving("b2", 1))),
+				"c": zw(0.2, serving("c1", 3))},
+			total: 4, haveMembers: true, wantAdd: map[string]int{},
+		},
+		{
+			name: "the emptiest worker's size is not known: it is not taken away on a guess",
+			zones: map[string]*zoneWorkers{"a": zw(0.2, serving("a1", 3)), "b": roomUnknown(zw(0.9, serving("b1", 5), serving("b2", 1)), "b2"),
+				"c": zw(0.2, serving("c1", 3))},
+			total: 4, haveMembers: true, wantAdd: map[string]int{},
+		},
+		{
+			name: "the zone with the most room fails the check: the next one may go",
+			// b: 56% free, 12% without b2. a: 50% free, 25% without a3.
+			zones: map[string]*zoneWorkers{"a": zw(0.5, serving("a1", 10), serving("a2", 10), serving("a3", 0)),
+				"b": zw(0.56, serving("b1", 21), serving("b2", 0)), "c": zw(0.2, serving("c1", 3))},
+			total: 6, haveMembers: true, wantAdd: map[string]int{}, wantRemove: "a3", wantWhy: whyScaleDown,
+		},
 		{
 			name: "no scale-down below the floor",
 			zones: map[string]*zoneWorkers{"a": zw(0.9, serving("a1", 0)), "b": zw(0.9, serving("b1", 0)),
@@ -167,6 +227,12 @@ func TestWantedWorkers(t *testing.T) {
 	}
 	if (zoneWorkers{}).freeShare() != 0 {
 		t.Fatal("empty zone has room")
+	}
+	if got := zw(0.9, serving("a1", 0)).shareWithout("a1"); got != 0 {
+		t.Fatalf("a zone without its only worker has share %v, want 0", got)
+	}
+	if got := emptiestServing([]v1.AerolNode{waiting("w1")}); got != "" {
+		t.Fatalf("emptiest serving of no serving worker = %q, want none", got)
 	}
 }
 
@@ -433,5 +499,128 @@ func TestRemovedWorkerPoolDecommissions(t *testing.T) {
 	pass()
 	if !decommissioned()["prod-oldpool-a2"] {
 		t.Fatal("the zone's next worker of a removed pool never went")
+	}
+}
+
+// The scale-out of live run fu1 (EKS, 2026-12-18), through the reconciler:
+// each zone's one worker is full, so each zone gets a second. Once those
+// serve, still empty, none is decommissioned, ten minutes on or not:
+// without it its zone has no room left. Once the sandboxes are gone, the
+// scale-in goes ahead, one worker per pass.
+func TestClusterKeepsTheWorkersAScaleOutAdded(t *testing.T) {
+	c := bootstrapped(testCluster())
+	r, api, cl := clusterRig(t, c)
+	reconcileCluster(t, r)
+	ctx := context.Background()
+	full := aerolapi.Capacity{CPUBudget: 24.3, ReservedCPU: 24, MemoryBudgetMB: 60000, ReservedMemoryMB: 24 * 1024}
+	empty := aerolapi.Capacity{CPUBudget: 24.3, MemoryBudgetMB: 60000}
+	serve := func(n v1.AerolNode, sandboxes int32) {
+		t.Helper()
+		n.Status.State, n.Status.NodeName, n.Status.Sandboxes = v1.StateServing, "m-"+n.Name, sandboxes
+		if err := cl.Status().Update(ctx, &n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := nodesByRole(t, cl)[v1.RoleWorker]
+	if len(first) != 3 {
+		t.Fatalf("floor workers = %d, want 3", len(first))
+	}
+	isFirst := map[string]bool{}
+	for _, n := range first {
+		isFirst[n.Name] = true
+		serve(n, 24)
+		api.members = append(api.members, aerolapi.Node{NodeID: n.Name, Alive: true, Capacity: full})
+	}
+	reconcileCluster(t, r)
+	all := nodesByRole(t, cl)[v1.RoleWorker]
+	if len(all) != 6 {
+		t.Fatalf("workers = %d, want 3 full + 3 added", len(all))
+	}
+	// Past any wait after the add: the room alone must keep them.
+	r.Now = func() time.Time { return time.Now().Add(time.Hour) }
+	for _, n := range all {
+		if !isFirst[n.Name] {
+			serve(n, 0)
+			api.members = append(api.members, aerolapi.Node{NodeID: n.Name, Alive: true, Capacity: empty})
+		}
+	}
+	for pass := 0; pass < 3; pass++ {
+		reconcileCluster(t, r)
+	}
+	for _, n := range nodesByRole(t, cl)[v1.RoleWorker] {
+		if n.Annotations[v1.AnnotationDecommission] == "true" {
+			t.Fatalf("%s decommissioned while its zone has no room without it", n.Name)
+		}
+	}
+
+	for i := range api.members {
+		api.members[i].Capacity = empty
+	}
+	for _, n := range nodesByRole(t, cl)[v1.RoleWorker] {
+		serve(n, 0)
+	}
+	reconcileCluster(t, r)
+	leaving := 0
+	for _, n := range nodesByRole(t, cl)[v1.RoleWorker] {
+		if n.Annotations[v1.AnnotationDecommission] == "true" {
+			leaving++
+		}
+	}
+	if leaving != 1 {
+		t.Fatalf("decommissioning = %d once every worker is empty, want 1 (one per pass)", leaving)
+	}
+}
+
+// A zone that added a worker less than scaleDownDelay ago gives none back
+// by scale-down, even with room to spare without it. After the wait it
+// does. The wait is timed from the AerolNode's creation.
+func TestClusterScaleDownWaitsAfterAnAdd(t *testing.T) {
+	c := bootstrapped(testCluster())
+	r, api, cl := clusterRig(t, c)
+	reconcileCluster(t, r)
+	ctx := context.Background()
+	made := time.Now()
+	var extra v1.AerolNode
+	for _, n := range nodesByRole(t, cl)[v1.RoleWorker] {
+		if n.Spec.Zone == "z-a" {
+			extra = *n.DeepCopy()
+		}
+	}
+	extra.Name, extra.ResourceVersion, extra.CreationTimestamp = "prod-general-extra", "", metav1.NewTime(made)
+	extra.Status = v1.AerolNodeStatus{}
+	if err := cl.Create(ctx, &extra); err != nil {
+		t.Fatal(err)
+	}
+	room := aerolapi.Capacity{CPUBudget: 24.3, MemoryBudgetMB: 60000}
+	for _, n := range nodesByRole(t, cl)[v1.RoleWorker] {
+		// Stored timestamps keep whole seconds.
+		if n.Name == extra.Name && n.CreationTimestamp.Unix() != made.Unix() {
+			t.Fatalf("creation time not kept: %v", n.CreationTimestamp)
+		}
+		n.Status.State, n.Status.NodeName = v1.StateServing, "m-"+n.Name
+		if err := cl.Status().Update(ctx, &n); err != nil {
+			t.Fatal(err)
+		}
+		api.members = append(api.members, aerolapi.Node{NodeID: n.Name, Alive: true, Capacity: room})
+	}
+	// The zones of the workers being decommissioned.
+	decommissioned := func() []string {
+		var out []string
+		for _, n := range nodesByRole(t, cl)[v1.RoleWorker] {
+			if n.Annotations[v1.AnnotationDecommission] == "true" {
+				out = append(out, n.Spec.Zone)
+			}
+		}
+		return out
+	}
+	r.Now = func() time.Time { return made.Add(scaleDownDelay - time.Minute) }
+	reconcileCluster(t, r)
+	if got := decommissioned(); len(got) != 0 {
+		t.Fatalf("decommissioned %v %s after an add, want none before %s", got, scaleDownDelay-time.Minute, scaleDownDelay)
+	}
+	r.Now = func() time.Time { return made.Add(scaleDownDelay + time.Minute) }
+	reconcileCluster(t, r)
+	if got := decommissioned(); len(got) != 1 || got[0] != "z-a" {
+		t.Fatalf("decommissioning in zones %v after the wait, want one worker of z-a", got)
 	}
 }

@@ -18,7 +18,17 @@ import (
 // and keeps each pool's headroom in every zone. It adds a worker pod when a
 // zone runs short; the pod fits on no machine, so Karpenter or Node Auto
 // Provisioning buys one. It removes the emptiest worker, by decommission,
-// when a zone has twice the room it needs.
+// when a zone has twice the room it needs and keeps the room it needs once
+// that worker is gone.
+
+// scaleDownDelay is how long a zone that added a worker gives none back by
+// scale-down. Without it the room a new worker brings could be judged
+// before the creates that called for it landed: clients told "full" retry
+// after a wait (the SDKs honour a Retry-After of up to 30 s), so the new
+// worker serves empty for a while. Cluster Autoscaler's
+// scale-down-delay-after-add defaults to the same 10 minutes. It is timed
+// from the AerolNode's creation, so an operator restart does not reset it.
+const scaleDownDelay = 10 * time.Minute
 
 // zoneWorkers is one pool's workers in one zone.
 type zoneWorkers struct {
@@ -34,6 +44,17 @@ type zoneWorkers struct {
 	freeCPU, budgetCPU float64
 	freeMem, budgetMem int
 	known              bool // some serving worker had a heartbeat
+	// room is each such worker's own budget, to judge the zone without it.
+	room map[string]workerRoom
+	// addedRecently: a live worker here was made less than scaleDownDelay
+	// ago.
+	addedRecently bool
+}
+
+// workerRoom is one serving worker's budget, from its heartbeat.
+type workerRoom struct {
+	cpu float64
+	mem int
 }
 
 func (z zoneWorkers) freeShare() float64 {
@@ -41,6 +62,22 @@ func (z zoneWorkers) freeShare() float64 {
 		return 0
 	}
 	return min(z.freeCPU/z.budgetCPU, float64(z.freeMem)/float64(z.budgetMem))
+}
+
+// shareWithout is the zone's free share once worker name is gone and what
+// it ran has moved to the zone's other workers: its whole budget leaves the
+// zone, its load stays. A worker whose budget is not known gives 0, so it is
+// never taken away on a guess.
+func (z zoneWorkers) shareWithout(name string) float64 {
+	w, ok := z.room[name]
+	if !ok {
+		return 0
+	}
+	cpu, mem := z.budgetCPU-w.cpu, z.budgetMem-w.mem
+	if cpu <= 0 || mem <= 0 {
+		return 0
+	}
+	return min((z.freeCPU-w.cpu)/cpu, float64(z.freeMem-w.mem)/float64(mem))
 }
 
 // ensureWorkers adds and removes worker pods for every pool. With no member
@@ -57,6 +94,7 @@ func (r *ClusterReconciler) ensureWorkers(ctx context.Context, c *v1.AerolCluste
 			zones[z] = &zoneWorkers{}
 		}
 		total := 0
+		now := r.now()
 		for _, n := range nodes {
 			if n.Spec.Role != v1.RoleWorker || n.Spec.Pool != pool.Name {
 				continue
@@ -83,6 +121,9 @@ func (r *ClusterReconciler) ensureWorkers(ctx context.Context, c *v1.AerolCluste
 				continue
 			}
 			zw.live = append(zw.live, n)
+			if now.Sub(n.CreationTimestamp.Time) < scaleDownDelay {
+				zw.addedRecently = true
+			}
 			if n.Status.State != v1.StateServing {
 				zw.pending++
 				if n.Status.NodeName == "" {
@@ -96,6 +137,10 @@ func (r *ClusterReconciler) ensureWorkers(ctx context.Context, c *v1.AerolCluste
 				zw.budgetCPU += m.Capacity.CPUBudget
 				zw.freeMem += m.Capacity.FreeMemoryMB()
 				zw.budgetMem += m.Capacity.MemoryBudgetMB
+				if zw.room == nil {
+					zw.room = map[string]workerRoom{}
+				}
+				zw.room[n.Name] = workerRoom{cpu: m.Capacity.CPUBudget, mem: m.Capacity.MemoryBudgetMB}
 			}
 		}
 		want := wantedWorkers(c.Spec.Zones, pool, zones, total, haveMembers)
@@ -310,31 +355,54 @@ func wantedWorkers(zoneOrder []string, pool *v1.WorkerPoolSpec, zones map[string
 		return plan
 	}
 	// Scale down: the zone with the most spare room, if it holds twice
-	// what the pool keeps free and stays above its floor.
-	var best string
+	// what the pool keeps free, stays above its floor, added no worker in
+	// the last scaleDownDelay, and still keeps what the pool keeps free
+	// once its emptiest worker is gone.
+	//
+	// "Twice the room" alone flapped on small zones (live, EKS, run fu1,
+	// 2026-12-18): one full worker per zone, so a zone short of room got a
+	// second; the moment that one served, empty, the zone had half its
+	// room free, twice the 15% kept, and the new worker was decommissioned
+	// 1 to 5 s later, before the creates waiting for it landed. Six new
+	// workers went that way in two scale-outs, each costing about a minute
+	// of 503s; the other way, taking an empty worker from a zone whose
+	// other worker was still full left it short, and one was added back.
+	// Judging the zone without the worker stops both: its room then holds
+	// the room the pool keeps, so the next pass does not add one back.
+	var best, pick string
 	bestShare := 0.0
 	for _, z := range zoneOrder {
 		zw := zones[z]
-		if !zw.known || zw.pending > 0 || zw.leaving > 0 || len(zw.live) <= floor {
+		if !zw.known || zw.pending > 0 || zw.leaving > 0 || zw.addedRecently || len(zw.live) <= floor {
 			continue
 		}
-		if s := zw.freeShare(); s >= 2*need && s > bestShare {
-			best, bestShare = z, s
+		s := zw.freeShare()
+		if s < 2*need || s <= bestShare {
+			continue
 		}
+		name := emptiestServing(zw.live)
+		if name == "" || zw.shareWithout(name) < need {
+			continue
+		}
+		best, bestShare, pick = z, s, name
 	}
-	if best == "" {
-		return plan
+	if best != "" {
+		plan.remove, plan.why = pick, whyScaleDown
 	}
-	// The emptiest serving worker there: the fewest sandboxes to move.
-	cands := append([]v1.AerolNode(nil), zones[best].live...)
+	return plan
+}
+
+// emptiestServing is the serving worker with the fewest sandboxes: the
+// fewest to move.
+func emptiestServing(live []v1.AerolNode) string {
+	cands := append([]v1.AerolNode(nil), live...)
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].Status.Sandboxes < cands[j].Status.Sandboxes })
 	for _, n := range cands {
 		if n.Status.State == v1.StateServing {
-			plan.remove, plan.why = n.Name, whyScaleDown
-			break
+			return n.Name
 		}
 	}
-	return plan
+	return ""
 }
 
 func ceilDiv(a, b int) int {
