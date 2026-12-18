@@ -26,6 +26,7 @@ import (
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
+	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
@@ -86,6 +87,10 @@ type fakeAPI struct {
 	// nodeErr, when set, answers every GetNode: a server that cannot be
 	// reached, or a leader change.
 	nodeErr error
+	// denied are nodes `aerolvm delete node` removed from the cluster:
+	// GetNode answers each as a server does, a 404 with the node_deleted
+	// code.
+	denied map[string]bool
 	// deleteForced is each DeleteNode's force, in the order of deleted.
 	deleteForced []bool
 }
@@ -211,6 +216,9 @@ func (f *fakeAPI) GetNode(_ context.Context, id string) (aerolapi.Node, error) {
 	defer f.mu.Unlock()
 	if f.nodeErr != nil {
 		return aerolapi.Node{}, f.nodeErr
+	}
+	if f.denied[id] {
+		return aerolapi.Node{}, &aerolapi.Error{Status: http.StatusNotFound, Code: models.ErrorCodeNodeDeleted, Reason: "cluster: unknown node: it was deleted"}
 	}
 	n, ok := f.nodes[id]
 	if !ok {

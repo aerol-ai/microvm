@@ -201,6 +201,22 @@ const (
 // forever. The stuck workers held slots of the pool's maximum, so the
 // pool never scaled out again (live, EKS, 2026-12-16).
 //
+//   - Deleted (`aerolvm delete node`): the read is a 404 with the
+//     node_deleted code (aerolapi.IsNodeDeleted). The moves end now with
+//     nothing left, ahead of every other answer, the disagreement hold
+//     included. The delete wrote the deny record first, then handed what
+//     the node owned to the rest of the cluster. Every member refuses the
+//     node from then on, and only a fresh join with a new token and key
+//     takes the record back, which a decommissioning pod never gets
+//     (joined). It cannot come back, and no wait changes what is left.
+//     Waiting held two such workers Decommissioning toward their 45-minute
+//     deadline as "it may come back", until their pods were deleted by
+//     hand (live, EKS, run fu2, 2026-12-18). The answer is never early: a
+//     server gives it only once it has applied the deny record, a
+//     committed Raft entry. The node delete that ends every decommission
+//     below runs the hand-off again, so whatever an earlier delete left
+//     half done is handed over before the pod goes. A server from before
+//     the code answers a plain 404, read as below.
 //   - Never seen in the cluster (LastUpdated zero), and the cluster has
 //     nothing of it: a 404, or (a server since #1880) not alive and owning
 //     nothing, answered from the drain mark the cordon above wrote. It
@@ -264,6 +280,9 @@ func (r *NodeReconciler) movesEnded(ctx context.Context, api AerolAPI, n *v1.Aer
 	unknown := aerolapi.IsStatus(err, http.StatusNotFound)
 	disagree := r.viewsDisagreed(n, d, now)
 	switch {
+	case aerolapi.IsNodeDeleted(err):
+		log.FromContext(ctx).Info("evacuate refused for a node the cluster deleted; its moves end now", "node", n.Name, "refusal", errText(refusal))
+		return 0, true
 	case n.Status.LastUpdated.IsZero() && (unknown || (err == nil && !node.Alive && node.SandboxesOwned == 0)):
 		return 0, true
 	case unknown && disagree:

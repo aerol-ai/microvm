@@ -421,6 +421,91 @@ func TestDecommissionOfARefusedWorkerWhosePodWent(t *testing.T) {
 	}
 }
 
+// A worker deleted from the cluster (`aerolvm delete node`) while its
+// decommission waits on a refused evacuate. The delete wrote its deny
+// record and handed what it owned to the rest of the cluster, and its key
+// is a tombstone: it can never come back, and nothing is left for the
+// decommission to move. Live, EKS, run fu2 (2026-12-18): two such workers
+// waited for their 45-minute deadline as "it may come back", until their
+// pods were deleted by hand. Now a server's 404 with the node_deleted code
+// ends the moves at once, whatever the wait was; a server from before the
+// code answers a plain 404, which still waits for the deadline.
+func TestDecommissionOfAWorkerTheClusterDeleted(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// before is the node read while the wait runs, before the delete;
+		// waiting is the EvacuateRefused reason that wait shows.
+		before  aerolapi.Node
+		waiting string
+		// oldServer: the server that answers after the delete is from
+		// before the code, so the delete reads as a plain 404.
+		oldServer bool
+	}{
+		{name: "dead, owning nothing (live run fu2)", waiting: refusedNotAlive},
+		{name: "dead, owning sandboxes", before: aerolapi.Node{SandboxesOwned: 2}, waiting: refusedNotAlive},
+		{name: "a server saw it alive with sandboxes", before: aerolapi.Node{Alive: true, SandboxesOwned: 2}, waiting: refusedViewsDisagree},
+		{name: "a server from before the code still waits", waiting: refusedNotAlive, oldServer: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := bootstrapped(testCluster())
+			n := node("prod-general-qqqqq", v1.RoleWorker, "general", "z-a")
+			g := newNodeRig(t, c, n, machine("m1"))
+			decommissioning(t, g, n.Name)
+			g.api.mu.Lock()
+			g.api.nodes[n.Name] = tc.before
+			g.api.mu.Unlock()
+			// The leader refuses a node its gossip does not see alive, and a
+			// deleted node is never alive to it.
+			g.api.evacuate = func(string, aerolapi.EvacuateRequest) (aerolapi.EvacuateResult, error) {
+				return aerolapi.EvacuateResult{}, &aerolapi.Error{Status: http.StatusConflict, Reason: "cluster: the node is not alive; the dead-owner failover handles its sandboxes"}
+			}
+			deleted := func() int {
+				g.api.mu.Lock()
+				defer g.api.mu.Unlock()
+				return len(g.api.deleted)
+			}
+			g.reconcile(n.Name)
+			if cond := meta.FindStatusCondition(g.node(n.Name).Status.Conditions, CondEvacuateRefused); cond == nil || cond.Reason != tc.waiting {
+				t.Fatalf("before the delete: condition %+v, want reason %s", cond, tc.waiting)
+			}
+			// `aerolvm delete node`: gossip and the FSM drop it.
+			g.api.mu.Lock()
+			delete(g.api.nodes, n.Name)
+			if !tc.oldServer {
+				g.api.denied = map[string]bool{n.Name: true}
+			}
+			g.api.mu.Unlock()
+			g.now = g.now.Add(15 * time.Second)
+			g.reconcile(n.Name)
+			got := g.node(n.Name)
+			if !g.now.Before(got.Status.Decommission.Deadline.Time) {
+				t.Fatal("the test ran past the deadline")
+			}
+			if tc.oldServer {
+				if deleted() != 0 || g.pod(testWorkerNS, n.Name) == nil || got.Status.State == v1.StateRemoved {
+					t.Fatalf("a plain 404 ended the moves before the deadline: deleted %d, state %s", deleted(), got.Status.State)
+				}
+				if cond := meta.FindStatusCondition(got.Status.Conditions, CondEvacuateRefused); cond == nil || !strings.Contains(cond.Message, "it may come back") {
+					t.Fatalf("condition %+v, want today's wait", cond)
+				}
+				return
+			}
+			if g.pod(testWorkerNS, n.Name) != nil || got.Status.State != v1.StateRemoved {
+				t.Fatalf("pod kept %v, state %s (%s): the decommission still waits on a deleted worker", g.pod(testWorkerNS, n.Name) != nil, got.Status.State, got.Status.Reason)
+			}
+			if deleted() != 1 || !g.api.deleteForced[0] {
+				t.Fatalf("node deletes %v (forced %v), want one", g.api.deleted, g.api.deleteForced)
+			}
+			if d := got.Status.Decommission; !d.NodeDeleted || d.Remaining != 0 {
+				t.Fatalf("decommission %+v, want the node deleted with nothing left on it", d)
+			}
+			if meta.FindStatusCondition(got.Status.Conditions, CondEvacuateRefused) != nil {
+				t.Fatal("the condition outlived the wait")
+			}
+		})
+	}
+}
+
 // What a decommission reports as left on a worker the cluster answers 404
 // for, which carries no count (#1880): the last owned count it read in this
 // decommission, else the running count the worker last reported.

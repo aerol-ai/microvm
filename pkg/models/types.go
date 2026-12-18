@@ -1819,6 +1819,14 @@ type WhoAmIPrincipal struct {
 // image), which yields a new node-bound ref.
 const ErrorCodeArtifactNodeUnavailable = "artifact_node_unavailable"
 
+// ErrorCodeNodeDeleted is on the 404 for a read of a node that `aerolvm
+// delete node` removed (GET /v1/cluster/nodes/{id}): its deny record stands,
+// so the node cannot come back under its old key, and the delete already
+// handed what it owned to the rest of the cluster. The Kubernetes operator
+// ends such a worker's decommission at once instead of waiting for its
+// deadline. The status stays 404: older readers take it as "not a member".
+const ErrorCodeNodeDeleted = "node_deleted"
+
 // ErrorCodeEgressGatewayUnavailable is returned (503, with Retry-After) when
 // a sandbox with hostname egress rules can't be filtered right now: the
 // node's egress gateway is down, or in a cluster no node has a ready one
