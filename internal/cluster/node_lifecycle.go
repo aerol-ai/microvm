@@ -140,8 +140,10 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 	recordRole, recorded := c.recordedNode(nodeID)
 	if !known && !denied && owned == 0 && !c.fsm.isNodeDrained(nodeID) && !recorded {
 		if !c.PlacementViewCaughtUp() {
-			// A leader still applying the log may not hold the records
-			// yet, and the operator takes a 404 as done: a 503 it retries.
+			// A server that just started and has not applied the log yet
+			// may not hold the records, and the operator takes a 404 as
+			// done: a 503 it retries. (The gate is armed once per process,
+			// not on each election.)
 			return NodeDeleteResult{}, ErrNotCaughtUp
 		}
 		return NodeDeleteResult{}, ErrUnknownNode
@@ -197,10 +199,11 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 // so the rollout waited for that worker for good ("does not report its FSM
 // op version") and its key stayed admitted.
 //
-// NodeDetail does not count these records (departedMember): the operator
-// reads its 404 as "not joined yet" (StateJoining) or "may come back"
-// (movesEnded's wait for the deadline), which a long-dead node's admitted
-// record would turn into "not alive" at once.
+// NodeDetail does not count these records (departedMember): the operator's
+// observe pass reads its 404 as "not joined yet" (StateJoining). A node is
+// admitted before it gossips, so counting the admitted record there would
+// show a node that is still starting as not alive (StateSuspect) and stamp
+// its counters as if it had served.
 func (c *Cluster) recordedNode(nodeID string) (string, bool) {
 	admitted, joined := c.fsm.admittedNode(nodeID)
 	role, listed := c.fsm.rolloutListed(nodeID)
