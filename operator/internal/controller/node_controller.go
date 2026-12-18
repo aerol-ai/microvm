@@ -63,6 +63,19 @@ const (
 	// failover would, as lost() did on the 404 of a server from before
 	// #1880. The pod is gone, so the node is not coming back.
 	lostFailoverBound = 10 * time.Minute
+	// deletedReadAfter is how long the pod of a gateway or worker may be
+	// not ready before observe asks the cluster whether it deleted the
+	// node, and deletedReadEvery spaces the asks (retireDeleted). An agent
+	// restart, an upgrade's swap included, is mostly ready again inside
+	// it; one that is not is only read, and retired only if the cluster
+	// deleted it.
+	deletedReadAfter = 2 * time.Minute
+	deletedReadEvery = time.Minute
+	// deletedReadTimeout bounds that read, below the API client's own
+	// bound: with servers that hang, a cell of not-ready pods would
+	// otherwise hold the node controller's workers on reads that only
+	// look for a delete.
+	deletedReadTimeout = 5 * time.Second
 )
 
 // NodeReconciler reconciles AerolNodes.
@@ -118,6 +131,10 @@ type NodeReconciler struct {
 	// rejects counts the pull pods each node's kubelet refused
 	// (prepull.go).
 	rejects pullRejects
+
+	// deletedReads spaces observe's reads of nodes not ready for a while
+	// (deletedReadDue).
+	deletedReads deletedReads
 }
 
 // DefaultNodeConcurrency is the node controller's workers. Each pass makes
@@ -524,6 +541,16 @@ func (r *NodeReconciler) observe(ctx context.Context, c *v1.AerolCluster, n *v1.
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 	if !agentReady(pod) {
+		if r.deletedReadDue(n, pod) {
+			rctx, cancel := context.WithTimeout(ctx, deletedReadTimeout)
+			_, err := api.GetNode(rctx, n.Name)
+			cancel()
+			if aerolapi.IsNodeDeleted(err) {
+				if res, done, err := r.retireDeleted(ctx, n, api); done || err != nil {
+					return res, err
+				}
+			}
+		}
 		state := v1.StateJoining
 		if n.Status.State == v1.StateServing || n.Status.State == v1.StateRestarting {
 			state = v1.StateRestarting
@@ -532,6 +559,11 @@ func (r *NodeReconciler) observe(ctx context.Context, c *v1.AerolCluster, n *v1.
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 	node, err := api.GetNode(ctx, n.Name)
+	if aerolapi.IsNodeDeleted(err) {
+		if res, done, rerr := r.retireDeleted(ctx, n, api); done || rerr != nil {
+			return res, rerr
+		}
+	}
 	switch {
 	case aerolapi.IsStatus(err, http.StatusNotFound):
 		r.setState(n, v1.StateJoining, "not a cluster member yet")
@@ -602,6 +634,107 @@ func agentReady(pod *corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+// deletedReadDue says whether observe reads a gateway or worker whose agent
+// is not ready, to find out whether the cluster deleted it (retireDeleted).
+// Without the read such a node was never retired: its agent fails /ready,
+// which needs the servers, and observe read only nodes whose agent is
+// ready. Only a pod not ready for deletedReadAfter is read, and once per
+// deletedReadEvery at most: half of what a serving node already costs (a
+// read every 30 s), so even a cell whose every worker is not ready at once
+// (the servers out of reach) reads less than it does serving. A pod the
+// kubelet has not reported on yet is not read. A server keeps its name and
+// its disk, so it is never retired this way.
+func (r *NodeReconciler) deletedReadDue(n *v1.AerolNode, pod *corev1.Pod) bool {
+	if n.Spec.Role == v1.RoleServer {
+		return false
+	}
+	since, now := notReadySince(pod), r.now()
+	if since.IsZero() || now.Sub(since) < deletedReadAfter {
+		return false
+	}
+	return r.deletedReads.due(evacKey(n), now)
+}
+
+// notReadySince is when the pod's Ready condition turned false: zero while
+// it is true, or before the kubelet reports it.
+func notReadySince(pod *corev1.Pod) time.Time {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady && c.Status != corev1.ConditionTrue {
+			return c.LastTransitionTime.Time
+		}
+	}
+	return time.Time{}
+}
+
+// deletedReads is when observe last read each not-ready node (by evacKey).
+// Only in memory: an operator that restarts reads each such node once more
+// at most. Notes older than ten reads' spacing go at each read: their
+// AerolNode is ready again or gone.
+type deletedReads struct {
+	mu sync.Mutex
+	m  map[string]time.Time
+}
+
+// due reports whether key's read is due at now, and if so notes it.
+func (d *deletedReads) due(key string, now time.Time) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if last, ok := d.m[key]; ok && now.Sub(last) < deletedReadEvery {
+		return false
+	}
+	if d.m == nil {
+		d.m = map[string]time.Time{}
+	}
+	pruneNotes(d.m, now, 10*deletedReadEvery, noteTime)
+	d.m[key] = now
+	return true
+}
+
+func (d *deletedReads) forget(key string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.m, key)
+}
+
+// retireDeleted retires a gateway or worker the cluster deleted (`aerolvm
+// delete node`) outside a decommission, as lost() retires one whose pod
+// ended: the node can never serve again. The delete wrote its deny record
+// (every member refuses it, and only a fresh join with a new token takes
+// it back, which a joined pod never gets) and handed what it owned to the
+// rest of the cluster. Its pod went on holding a slot of the pool,
+// Restarting or Joining for good. The answer comes only from a server that
+// applied the deny record, a committed Raft entry, so it is never early.
+//
+// The delete is sent again first: on a deleted node it answers at once and
+// runs the hand-off again, so whatever an earlier delete left half done is
+// handed over; should it fail, nothing has changed and a later read tries
+// again. Then the AerolNode is marked Removed. Its pod is not deleted here:
+// the Removed pass deletes the AerolNode, and its pod goes with it (the
+// worker namespace's sweep, sweepGone, or the owner reference of a
+// gateway's pod), as every removed node's pod does. So the AerolNode is
+// Removed before its pod is gone: should the status write fail, the next
+// pass finds the pod and reads again, and lost() never takes it for a pod
+// that ended without a decommission.
+//
+// It is not counted as a lost worker (AerolVMWorkerPodLost pages): a node
+// delete is a person's act, in the audit log, that reassigned or orphaned
+// what the node owned, and the runbook itself asks for it (a node an
+// upgrade skipped). A server is never retired here: it keeps its name and
+// its disk, so making it again is a person's call; done is false, and the
+// caller goes on as before.
+func (r *NodeReconciler) retireDeleted(ctx context.Context, n *v1.AerolNode, api AerolAPI) (res ctrl.Result, done bool, err error) {
+	if n.Spec.Role == v1.RoleServer {
+		return ctrl.Result{}, false, nil
+	}
+	if err := api.DeleteNode(ctx, n.Name, false); err != nil {
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, true, nil
+	}
+	_ = client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: JoinSecret(n.Name), Namespace: r.podNamespace(n.Spec.Role)}}))
+	r.deletedReads.forget(evacKey(n))
+	r.setState(n, v1.StateRemoved, "the cluster deleted it (aerolvm delete node); replaced")
+	return ctrl.Result{Requeue: true}, true, nil
 }
 
 func containerImage(pod *corev1.Pod, name string) (string, string) {

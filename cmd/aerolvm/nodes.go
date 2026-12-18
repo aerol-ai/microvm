@@ -293,13 +293,20 @@ func (a *app) getNode(ctx context.Context, c *commonFlags, id string, sandboxIDs
 	return nodeRaw{raw: raw, rec: rec}, nil
 }
 
-// nodeNotFound words a 404 the way kubectl does.
+// nodeNotFound words a 404 the way kubectl does. A deleted node's 404
+// carries the node_deleted code, which the Kubernetes operator acts on; the
+// error's code stays not_found here, so `--json` and MCP callers that match
+// it see what they always did, and only the words say why.
 func nodeNotFound(err error, id string) error {
-	if agenttools.IsCode(err, agenttools.CodeNotFound) {
-		return &agenttools.Error{Code: agenttools.CodeNotFound, HTTPStatus: http.StatusNotFound,
-			Message: fmt.Sprintf("node %q not found", id), Hint: "run `aerolvm get nodes` to list them"}
+	msg := fmt.Sprintf("node %q not found", id)
+	switch {
+	case agenttools.IsCode(err, models.ErrorCodeNodeDeleted):
+		msg += ": it was deleted"
+	case !agenttools.IsCode(err, agenttools.CodeNotFound):
+		return err
 	}
-	return err
+	return &agenttools.Error{Code: agenttools.CodeNotFound, HTTPStatus: http.StatusNotFound,
+		Message: msg, Hint: "run `aerolvm get nodes` to list them"}
 }
 
 // outputFormat validates -o.
