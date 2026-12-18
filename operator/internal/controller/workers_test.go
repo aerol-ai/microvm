@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -42,7 +43,8 @@ func withFailed(z *zoneWorkers) *zoneWorkers {
 }
 
 // zw builds one zone's workers: serving ones with the given free share,
-// the zone's budget of 100 split evenly between them.
+// the zone's budget of 100 split evenly between them and its load split by
+// their sandboxes (evenly when none has any).
 func zw(free float64, live ...v1.AerolNode) *zoneWorkers {
 	z := &zoneWorkers{live: live}
 	if len(live) > 0 {
@@ -50,11 +52,29 @@ func zw(free float64, live ...v1.AerolNode) *zoneWorkers {
 		z.budgetCPU, z.budgetMem = 100, 100
 		z.freeCPU, z.freeMem = free*100, int(free*100)
 		z.room = map[string]workerRoom{}
+		var sandboxes int32
 		for _, n := range live {
-			z.room[n.Name] = workerRoom{cpu: 100 / float64(len(live)), mem: 100 / len(live)}
+			sandboxes += n.Status.Sandboxes
+		}
+		size, used := 100/float64(len(live)), (1-free)*100
+		for _, n := range live {
+			share := 1 / float64(len(live))
+			if sandboxes > 0 {
+				share = float64(n.Status.Sandboxes) / float64(sandboxes)
+			}
+			z.room[n.Name] = workerRoom{cpu: size, freeCPU: size - used*share, mem: int(size), freeMem: int(size - used*share)}
 		}
 	}
 	return z
+}
+
+// servingN is n serving workers named prefix1..prefixN, each running k.
+func servingN(prefix string, n int, k int32) []v1.AerolNode {
+	out := make([]v1.AerolNode, n)
+	for i := range out {
+		out[i] = serving(fmt.Sprintf("%s%d", prefix, i+1), k)
+	}
+	return out
 }
 
 // addedNow marks a zone as having added a worker less than scaleDownDelay
@@ -195,6 +215,29 @@ func TestWantedWorkers(t *testing.T) {
 				"b": zw(0.56, serving("b1", 21), serving("b2", 0)), "c": zw(0.2, serving("c1", 3))},
 			total: 6, haveMembers: true, wantAdd: map[string]int{}, wantRemove: "a3", wantWhy: whyScaleDown,
 		},
+		// Review of #1896: a decommission moves sandboxes out of the zone
+		// when another has room. a2 runs 3 of a's 17 sandboxes (6.2 of 35
+		// used); b and c at 17% free would hold 13.9% after taking them.
+		{
+			name: "the other zones cannot take its load: it stays",
+			zones: map[string]*zoneWorkers{"a": zw(0.65, serving("a1", 14), serving("a2", 3)), "b": zw(0.17, serving("b1", 19)),
+				"c": zw(0.17, serving("c1", 19))},
+			total: 4, haveMembers: true, wantAdd: map[string]int{},
+		},
+		{
+			name: "the other zones can take its load: it goes",
+			zones: map[string]*zoneWorkers{"a": zw(0.65, serving("a1", 14), serving("a2", 3)), "b": zw(0.25, serving("b1", 17)),
+				"c": zw(0.25, serving("c1", 17))},
+			total: 4, haveMembers: true, wantAdd: map[string]int{}, wantRemove: "a2", wantWhy: whyScaleDown,
+		},
+		// A big zone: one worker of ten leaves 25% free at 16.7%, over the
+		// 15% kept, but under twice it: it keeps all ten, so a small rise
+		// does not add one straight back.
+		{
+			name:  "a big zone under twice the room keeps its workers",
+			zones: map[string]*zoneWorkers{"a": zw(0.25, servingN("a", 10, 3)...), "b": zw(0.2, serving("b1", 19)), "c": zw(0.2, serving("c1", 19))},
+			total: 12, haveMembers: true, wantAdd: map[string]int{},
+		},
 		{
 			name: "no scale-down below the floor",
 			zones: map[string]*zoneWorkers{"a": zw(0.9, serving("a1", 0)), "b": zw(0.9, serving("b1", 0)),
@@ -233,6 +276,12 @@ func TestWantedWorkers(t *testing.T) {
 	}
 	if got := emptiestServing([]v1.AerolNode{waiting("w1")}); got != "" {
 		t.Fatalf("emptiest serving of no serving worker = %q, want none", got)
+	}
+	// With no other zone that has room, the load stays in the zone, which
+	// shareWithout judges: othersKeep does not refuse.
+	only := map[string]*zoneWorkers{"a": zw(0.6, serving("a1", 19), serving("a2", 0)), "b": {}}
+	if !othersKeep([]string{"a", "b"}, only, "a", "a2", 0.15) {
+		t.Fatal("othersKeep refused with no other zone to take the load")
 	}
 }
 
@@ -536,7 +585,9 @@ func TestClusterKeepsTheWorkersAScaleOutAdded(t *testing.T) {
 	if len(all) != 6 {
 		t.Fatalf("workers = %d, want 3 full + 3 added", len(all))
 	}
-	// Past any wait after the add: the room alone must keep them.
+	// The fake client stores no creation time, so these workers already
+	// count as made long ago and the wait after an add holds nothing here;
+	// the clock is moved on anyway, so the room alone must keep them.
 	r.Now = func() time.Time { return time.Now().Add(time.Hour) }
 	for _, n := range all {
 		if !isFirst[n.Name] {

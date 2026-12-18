@@ -27,7 +27,10 @@ import (
 // after a wait (the SDKs honour a Retry-After of up to 30 s), so the new
 // worker serves empty for a while. Cluster Autoscaler's
 // scale-down-delay-after-add defaults to the same 10 minutes. It is timed
-// from the AerolNode's creation, so an operator restart does not reset it.
+// from the AerolNode's creation, so an operator restart does not reset it;
+// the time the machine takes to come up counts toward it, which a pool
+// with slow machines should know (scale-down waits for nothing else while
+// the worker is still starting, as a starting worker already holds it).
 const scaleDownDelay = 10 * time.Minute
 
 // zoneWorkers is one pool's workers in one zone.
@@ -51,10 +54,11 @@ type zoneWorkers struct {
 	addedRecently bool
 }
 
-// workerRoom is one serving worker's budget, from its heartbeat.
+// workerRoom is one serving worker's budget and free room, from its
+// heartbeat.
 type workerRoom struct {
-	cpu float64
-	mem int
+	cpu, freeCPU float64
+	mem, freeMem int
 }
 
 func (z zoneWorkers) freeShare() float64 {
@@ -64,10 +68,12 @@ func (z zoneWorkers) freeShare() float64 {
 	return min(z.freeCPU/z.budgetCPU, float64(z.freeMem)/float64(z.budgetMem))
 }
 
-// shareWithout is the zone's free share once worker name is gone and what
-// it ran has moved to the zone's other workers: its whole budget leaves the
-// zone, its load stays. A worker whose budget is not known gives 0, so it is
-// never taken away on a guess.
+// shareWithout is the zone's free share once worker name is gone, were
+// what it ran to stay in the zone: its whole budget leaves the zone, its
+// load stays. A move goes to another zone when one has room
+// (selectRecreationTargetIn's avoidZone), so this is the zone's worst case;
+// othersKeep judges the other one. A worker whose budget is not known gives
+// 0, so it is never taken away on a guess.
 func (z zoneWorkers) shareWithout(name string) float64 {
 	w, ok := z.room[name]
 	if !ok {
@@ -78,6 +84,33 @@ func (z zoneWorkers) shareWithout(name string) float64 {
 		return 0
 	}
 	return min((z.freeCPU-w.cpu)/cpu, float64(z.freeMem-w.mem)/float64(mem))
+}
+
+// othersKeep reports whether the pool's other zones, together, still keep
+// need once they take worker name's load from zone z. A decommission moves
+// each sandbox out of its zone whenever another zone has room, to the
+// candidate with the most room there (selectRecreationTargetIn), so a
+// scale-down that only judged z could leave another zone short, and that
+// zone would add a worker back: one machine out in z, one in elsewhere.
+// Zones with no fresh heartbeat take nothing and are left out; with none
+// left the load stays in z, which shareWithout judged.
+func othersKeep(zoneOrder []string, zones map[string]*zoneWorkers, z, name string, need float64) bool {
+	w := zones[z].room[name]
+	var freeCPU, budgetCPU float64
+	var freeMem, budgetMem int
+	for _, o := range zoneOrder {
+		ow := zones[o]
+		if o == z || ow == nil || !ow.known {
+			continue
+		}
+		freeCPU, budgetCPU = freeCPU+ow.freeCPU, budgetCPU+ow.budgetCPU
+		freeMem, budgetMem = freeMem+ow.freeMem, budgetMem+ow.budgetMem
+	}
+	if budgetCPU <= 0 || budgetMem <= 0 {
+		return true
+	}
+	usedCPU, usedMem := w.cpu-w.freeCPU, w.mem-w.freeMem
+	return min((freeCPU-usedCPU)/budgetCPU, float64(freeMem-usedMem)/float64(budgetMem)) >= need
 }
 
 // ensureWorkers adds and removes worker pods for every pool. With no member
@@ -140,7 +173,8 @@ func (r *ClusterReconciler) ensureWorkers(ctx context.Context, c *v1.AerolCluste
 				if zw.room == nil {
 					zw.room = map[string]workerRoom{}
 				}
-				zw.room[n.Name] = workerRoom{cpu: m.Capacity.CPUBudget, mem: m.Capacity.MemoryBudgetMB}
+				zw.room[n.Name] = workerRoom{cpu: m.Capacity.CPUBudget, freeCPU: m.Capacity.FreeCPU(),
+					mem: m.Capacity.MemoryBudgetMB, freeMem: m.Capacity.FreeMemoryMB()}
 			}
 		}
 		want := wantedWorkers(c.Spec.Zones, pool, zones, total, haveMembers)
@@ -280,7 +314,7 @@ type workerPlan struct {
 
 // Reasons a worker is decommissioned by the scaler.
 const (
-	whyScaleDown = "scale-down: its zone has twice the room the pool keeps free"
+	whyScaleDown = "scale-down: its zone has twice the room the pool keeps free, and the pool keeps that room without it"
 	whyUnplaced  = "never got a machine, and its zone has its workers and room again"
 )
 
@@ -356,8 +390,12 @@ func wantedWorkers(zoneOrder []string, pool *v1.WorkerPoolSpec, zones map[string
 	}
 	// Scale down: the zone with the most spare room, if it holds twice
 	// what the pool keeps free, stays above its floor, added no worker in
-	// the last scaleDownDelay, and still keeps what the pool keeps free
-	// once its emptiest worker is gone.
+	// the last scaleDownDelay, and the pool still keeps what it keeps free
+	// once the zone's emptiest worker is gone, wherever its sandboxes go:
+	// staying in the zone (shareWithout) or moving to the others
+	// (othersKeep). "Twice the room" stays too: on a big zone it is the
+	// gap between a removal and the add it would set off (one worker of
+	// ten leaves a zone at 25% free with 16.7%, just over 15%).
 	//
 	// "Twice the room" alone flapped on small zones (live, EKS, run fu1,
 	// 2026-12-18): one full worker per zone, so a zone short of room got a
@@ -367,8 +405,8 @@ func wantedWorkers(zoneOrder []string, pool *v1.WorkerPoolSpec, zones map[string
 	// workers went that way in two scale-outs, each costing about a minute
 	// of 503s; the other way, taking an empty worker from a zone whose
 	// other worker was still full left it short, and one was added back.
-	// Judging the zone without the worker stops both: its room then holds
-	// the room the pool keeps, so the next pass does not add one back.
+	// Judged without the worker, every zone keeps the room the pool keeps
+	// with the same sandboxes, so no pass adds one back.
 	var best, pick string
 	bestShare := 0.0
 	for _, z := range zoneOrder {
@@ -381,7 +419,7 @@ func wantedWorkers(zoneOrder []string, pool *v1.WorkerPoolSpec, zones map[string
 			continue
 		}
 		name := emptiestServing(zw.live)
-		if name == "" || zw.shareWithout(name) < need {
+		if name == "" || zw.shareWithout(name) < need || !othersKeep(zoneOrder, zones, z, name, need) {
 			continue
 		}
 		best, bestShare, pick = z, s, name
