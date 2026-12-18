@@ -40,7 +40,8 @@ const maxNodeDetailSandboxIDs = 1000
 
 var (
 	// ErrUnknownNode is a delete or read of a node this cluster has no trace
-	// of: not in gossip, not denied, owning nothing, never drained.
+	// of: not in gossip, not denied, owning nothing, never drained; for a
+	// delete also never admitted and not in the rollout (recordedNode).
 	ErrUnknownNode = errors.New("cluster: unknown node")
 	// ErrNodeStillServing refuses to delete a live node that still owns
 	// sandboxes unless the caller forces it: drain it first.
@@ -136,13 +137,26 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 	member, known := c.gossip.memberlistMember(nodeID)
 	denied := c.fsm.isNodeDenied(nodeID)
 	owned := c.fsm.ownedCount(nodeID)
-	if !known && !denied && owned == 0 && !c.fsm.isNodeDrained(nodeID) {
+	recordRole, recorded := c.recordedNode(nodeID)
+	if !known && !denied && owned == 0 && !c.fsm.isNodeDrained(nodeID) && !recorded {
+		if !c.PlacementViewCaughtUp() {
+			// A server that just started and has not applied the log yet
+			// may not hold the records, and the operator takes a 404 as
+			// done: a 503 it retries. (The gate is armed once per process,
+			// not on each election.)
+			return NodeDeleteResult{}, ErrNotCaughtUp
+		}
 		return NodeDeleteResult{}, ErrUnknownNode
 	}
 	if !denied && !force && member.Alive && owned > 0 {
 		return NodeDeleteResult{}, fmt.Errorf("%w: %s owns %d", ErrNodeStillServing, nodeID, owned)
 	}
-	deny, err := c.writeNodeDeny(ctx, nodeID, member.Role)
+	role := member.Role
+	if role == "" {
+		// Gossip dropped it: the role it joined with.
+		role = recordRole
+	}
+	deny, err := c.writeNodeDeny(ctx, nodeID, role)
 	if err != nil {
 		return NodeDeleteResult{}, err
 	}
@@ -168,6 +182,35 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 		NodeID: nodeID, Role: deny.Record.Role, Denied: true, AlreadyDeleted: !deny.Changed,
 		Reassigned: reassigned, Orphaned: orphaned,
 	}, nil
+}
+
+// recordedNode reports a node the FSM keeps a record of beyond gossip,
+// placements and drain marks: its admitted join record, or its place in
+// the rollout record. The role is the admitted one, else the rollout's.
+//
+// deleteNodeLocal answers "unknown node" only when the cluster keeps no
+// record of the node at all. Gossip drops a dead node within about 5 s and
+// the failover moves what it owned, so a node that joined can look unknown
+// by gossip, placements and drain marks alone. Live, EKS, run fu1
+// (2026-12-18): the operator deleted a lost worker 30 s after its machine
+// died; the delete answered 404, which the operator takes as done, and no
+// deny record was written. The deny record is what takes a deleted node
+// out of the rollout (dropDeletedFromRolloutLocked) and tombstones its key,
+// so the rollout waited for that worker for good ("does not report its FSM
+// op version") and its key stayed admitted.
+//
+// NodeDetail does not count these records (departedMember): the operator's
+// observe pass reads its 404 as "not joined yet" (StateJoining). A node is
+// admitted before it gossips, so counting the admitted record there would
+// show a node that is still starting as not alive (StateSuspect) and stamp
+// its counters as if it had served.
+func (c *Cluster) recordedNode(nodeID string) (string, bool) {
+	admitted, joined := c.fsm.admittedNode(nodeID)
+	role, listed := c.fsm.rolloutListed(nodeID)
+	if admitted.Role != "" {
+		role = admitted.Role
+	}
+	return role, joined || listed
 }
 
 // deleteServerLocal deletes a Raft server: a deny record, then today's
@@ -333,8 +376,9 @@ func (c *Cluster) NodeDetail(_ context.Context, nodeID string, sandboxIDLimit in
 }
 
 // departedMember is NodeDetail's record of a node the member list does not
-// hold, and false only on the test deleteNodeLocal answers ErrUnknownNode on
-// (the deny record is NodeDetail's own first check).
+// hold, and false on deleteNodeLocal's ErrUnknownNode test without its
+// admitted and rollout records (recordedNode says why the read leaves them
+// out; the deny record is NodeDetail's own first check).
 //
 // Why: memberlist drops a dead node, and the next member refresh (about 5 s)
 // drops it from the list, while the FSM keeps its placements until the
