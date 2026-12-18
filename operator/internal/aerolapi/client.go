@@ -226,6 +226,9 @@ type Node struct {
 	Capacity         Capacity          `json:"capacity"`
 	SandboxesOwned   int               `json:"sandboxes_owned"`
 	SandboxesRunning int               `json:"sandboxes_running"`
+	// CreatesInFlight: creates reserved on the node and not yet placed
+	// or released. A server from before it sends none: 0.
+	CreatesInFlight int `json:"creates_in_flight"`
 }
 
 // Capacity is a node's room.
@@ -283,7 +286,9 @@ type EvacuateResult struct {
 	RemainingMovable int               `json:"remaining_movable"`
 	Remaining        int               `json:"remaining"`
 	Stopped          int               `json:"stopped"`
-	Done             bool              `json:"done"`
+	// CreatesInFlight: why a pass with nothing left to move is not Done.
+	CreatesInFlight int  `json:"creates_in_flight"`
+	Done            bool `json:"done"`
 }
 
 // Evacuate runs one decommission pass over a cordoned node (C9).

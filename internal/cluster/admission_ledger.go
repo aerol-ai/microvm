@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/hashicorp/raft"
 )
@@ -242,21 +243,8 @@ func (c *Cluster) admissionBarrier() error {
 func (c *Cluster) admitHold(cmd command, admit func() error) (uint64, func(), error) {
 	c.reservationAdmissionMu.Lock()
 	defer c.reservationAdmissionMu.Unlock()
-	leader, term := c.leaderTerm()
-	if !leader {
-		return 0, nil, ErrNotLeader
-	}
-	if c.admission.term != term {
-		// Readers are callers whose check passed and who have not yet handed
-		// their entry to raft; the write lock waits for them. None can start
-		// meanwhile: that takes the admission lock, which this holds.
-		c.admissionEnqueue.Lock()
-		err := c.admissionBarrier()
-		c.admissionEnqueue.Unlock()
-		if err != nil {
-			return 0, nil, err
-		}
-		c.admission.startTerm(term)
+	if err := c.startAdmissionTermLocked(); err != nil {
+		return 0, nil, err
 	}
 	if err := admit(); err != nil {
 		return 0, nil, err
@@ -266,6 +254,64 @@ func (c *Cluster) admitHold(cmd command, admit func() error) (uint64, func(), er
 	// between this check and the entry reaching raft.
 	c.admissionEnqueue.RLock()
 	return id, sync.OnceFunc(c.admissionEnqueue.RUnlock), nil
+}
+
+// startAdmissionTermLocked readies the ledger for this server's leader
+// term: on the term's first use it waits until raft has taken every entry
+// admitted before it, then runs the barrier, so the FSM shows everything an
+// earlier leader committed and the ledger drops holds the barrier made
+// redundant. The term is recorded only once the barrier returned, so a
+// failed barrier is retried by the next caller. The caller holds
+// reservationAdmissionMu.
+func (c *Cluster) startAdmissionTermLocked() error {
+	leader, term := c.leaderTerm()
+	if !leader {
+		return ErrNotLeader
+	}
+	if c.admission.term == term {
+		return nil
+	}
+	// Readers are callers whose check passed and who have not yet handed
+	// their entry to raft; the write lock waits for them. None can start
+	// meanwhile: that takes the admission lock, which the caller holds.
+	c.admissionEnqueue.Lock()
+	err := c.admissionBarrier()
+	c.admissionEnqueue.Unlock()
+	if err != nil {
+		return err
+	}
+	c.admission.startTerm(term)
+	return nil
+}
+
+// createsInFlight counts the creates on their way to nodeID: reserved
+// there and not yet placed or released. That is the FSM's live
+// reservations on it plus the holds this leader admitted and has not seen
+// applied, each counted once by admission's own rule (pendingCreatesOn).
+// An expired reservation is not counted: no create waits on it, and the GC
+// takes its row.
+//
+// A decommission pass reads it to know whether the node can go yet, and a
+// delete without force of a live, empty node to know whether it may. Under
+// the admission lock, and once this term's barrier has run, it misses no
+// create: an earlier leader's are applied by then, this leader's are held
+// or applied, and one admitted after it is refused if the node is cordoned
+// (admitReservationCommand). It holds the admission lock, which every
+// create takes, for one FSM read of one node's claims and this leader's
+// holds for it: once per pass or delete, not once per create.
+func (c *Cluster) createsInFlight(nodeID string) (int, error) {
+	c.reservationAdmissionMu.Lock()
+	defer c.reservationAdmissionMu.Unlock()
+	if err := c.startAdmissionTermLocked(); err != nil {
+		return 0, err
+	}
+	var held []heldReservation
+	for _, h := range c.admission.heldReservations() {
+		if h.OwnerNodeID == nodeID {
+			held = append(held, h)
+		}
+	}
+	return c.fsm.pendingCreatesOn(time.Now().Unix(), nodeID, held), nil
 }
 
 // settleHold ends a hold once raft has answered for its entry.

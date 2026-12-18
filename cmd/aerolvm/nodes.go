@@ -71,6 +71,9 @@ type nodeRecord struct {
 	SandboxesRunning int      `json:"sandboxes_running"`
 	RunningKnown     bool     `json:"running_known"`
 	SandboxIDs       []string `json:"sandbox_ids,omitempty"`
+	// CreatesInFlight: creates reserved on the node, not yet placed or
+	// released. A server from before it sends none.
+	CreatesInFlight int `json:"creates_in_flight"`
 }
 
 func (n nodeRecord) role() string {
@@ -596,7 +599,7 @@ func runDrain(ctx context.Context, a *app, args []string) int {
 			var res evacuateResult
 			if err := a.clusterCall(waitCtx, c, http.MethodPost, "/v1/cluster/nodes/"+url.PathEscape(name)+"/evacuate", nil, &res); err != nil {
 				if waitCtx.Err() != nil {
-					return a.fail(c, drainTimeout(name, timeout, -1), exitError)
+					return a.fail(c, drainTimeout(name, timeout, -1, 0), exitError)
 				}
 				return a.fail(c, err, exitError)
 			}
@@ -631,7 +634,7 @@ func runDrain(ctx context.Context, a *app, args []string) int {
 		n, err := a.getNode(waitCtx, c, name, idsIf(deleteSandboxes))
 		if err != nil {
 			if waitCtx.Err() != nil {
-				return a.fail(c, drainTimeout(name, timeout, -1), exitError)
+				return a.fail(c, drainTimeout(name, timeout, -1, 0), exitError)
 			}
 			return a.fail(c, err, exitError)
 		}
@@ -649,13 +652,21 @@ func runDrain(ctx context.Context, a *app, args []string) int {
 				}
 			}
 		}
-		if left == 0 {
+		// A create reserved on the node before the cordon becomes a
+		// sandbox there within seconds. Called drained with one on its
+		// way, a node deleted next cut it off, and its caller got a 502.
+		creates := n.rec.CreatesInFlight
+		if left == 0 && creates == 0 {
 			break
 		}
-		a.progress(c, "aerolvm: waiting for node %s: %d sandbox(es) left", name, left)
+		if creates > 0 {
+			a.progress(c, "aerolvm: waiting for node %s: %d sandbox(es) left, %d create(s) on their way", name, left, creates)
+		} else {
+			a.progress(c, "aerolvm: waiting for node %s: %d sandbox(es) left", name, left)
+		}
 		select {
 		case <-waitCtx.Done():
-			return a.fail(c, drainTimeout(name, timeout, left), exitError)
+			return a.fail(c, drainTimeout(name, timeout, left, creates), exitError)
 		case <-time.After(every):
 		}
 	}
@@ -696,9 +707,15 @@ func idsIf(want bool) int {
 	return 0
 }
 
-func drainTimeout(name string, timeout time.Duration, left int) error {
+// drainTimeout says what is left when a drain gives up: the sandboxes on the
+// node (left; -1 when the last read failed) and, apart from them, the
+// creates still on their way to it.
+func drainTimeout(name string, timeout time.Duration, left, creates int) error {
 	msg := fmt.Sprintf("node %s still has sandboxes after %s", name, timeout)
-	if left >= 0 {
+	switch {
+	case left >= 0 && creates > 0:
+		msg = fmt.Sprintf("node %s still has %d sandbox(es) and %d create(s) on their way to it after %s", name, left, creates, timeout)
+	case left >= 0:
 		msg = fmt.Sprintf("node %s still has %d sandbox(es) after %s", name, left, timeout)
 	}
 	return &agenttools.Error{Code: agenttools.CodeTimeout, Message: msg,

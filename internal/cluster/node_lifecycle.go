@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/hashicorp/raft"
@@ -85,6 +86,12 @@ type NodeDetail struct {
 	RunningKnown     bool `json:"running_known"`
 	// SandboxIDs lists owned sandboxes, in ID order, up to the read's limit.
 	SandboxIDs []string `json:"sandbox_ids,omitempty"`
+	// CreatesInFlight is how many creates are on their way to the node in
+	// this server's copy of the FSM: live reservations there, not yet
+	// placed or released. The operator keeps a worker's drain window while
+	// one is left, as for a sandbox it owns: the create becomes one. The
+	// leader's evacuate pass makes the final count (createsInFlight).
+	CreatesInFlight int `json:"creates_in_flight"`
 }
 
 // NodeDeleter and NodeDetailer are implemented by Cluster and Agent. Like
@@ -148,8 +155,26 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 		}
 		return NodeDeleteResult{}, ErrUnknownNode
 	}
-	if !denied && !force && member.Alive && owned > 0 {
-		return NodeDeleteResult{}, fmt.Errorf("%w: %s owns %d", ErrNodeStillServing, nodeID, owned)
+	if !denied && !force && member.Alive {
+		// An empty live node may still have creates on their way to it:
+		// deleted under them, each gets a 502 once its forward times out.
+		// aerolvm drain reads them from any server, whose FSM copy can miss
+		// one the leader admitted just before the cordon and never shows
+		// the leader's holds; on a cordoned node the leader's own count
+		// here misses none (createsInFlight).
+		// Only for a live node: a dead one's creates fail anyway, and the
+		// operator deletes dead workers without force, which must not wait
+		// out a reservation's TTL before their deny record is written.
+		inFlight := 0
+		if owned == 0 {
+			var err error
+			if inFlight, err = c.createsInFlight(nodeID); err != nil {
+				return NodeDeleteResult{}, err
+			}
+		}
+		if owned > 0 || inFlight > 0 {
+			return NodeDeleteResult{}, fmt.Errorf("%w: %s", ErrNodeStillServing, stillServing(nodeID, owned, inFlight))
+		}
 	}
 	role := member.Role
 	if role == "" {
@@ -182,6 +207,24 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 		NodeID: nodeID, Role: deny.Record.Role, Denied: true, AlreadyDeleted: !deny.Changed,
 		Reassigned: reassigned, Orphaned: orphaned,
 	}, nil
+}
+
+// stillServing says what keeps a live node from a delete without force:
+// the sandboxes it owns (the words callers already match), else the
+// creates on their way to it.
+func stillServing(nodeID string, owned, inFlight int) string {
+	if owned > 0 {
+		return fmt.Sprintf("%s owns %d", nodeID, owned)
+	}
+	return fmt.Sprintf("%s has %s", nodeID, createsOnTheirWay(inFlight))
+}
+
+// createsOnTheirWay is n creates on their way to a node, in words.
+func createsOnTheirWay(n int) string {
+	if n == 1 {
+		return "1 create on its way to it"
+	}
+	return fmt.Sprintf("%d creates on their way to it", n)
 }
 
 // recordedNode reports a node the FSM keeps a record of beyond gossip,
@@ -372,7 +415,7 @@ func (c *Cluster) NodeDetail(_ context.Context, nodeID string, sandboxIDLimit in
 		}
 	}
 	member = AnnotateRaftRoles(c, []Member{member})[0]
-	return c.fsm.nodeDetail(member, sandboxIDLimit), nil
+	return c.fsm.nodeDetail(member, sandboxIDLimit, time.Now().Unix()), nil
 }
 
 // departedMember is NodeDetail's record of a node the member list does not
@@ -414,7 +457,7 @@ func (c *Cluster) departedMember(nodeID string) (Member, bool) {
 	return Member{}, false
 }
 
-func (f *placementFSM) nodeDetail(member Member, sandboxIDLimit int) NodeDetail {
+func (f *placementFSM) nodeDetail(member Member, sandboxIDLimit int, now int64) NodeDetail {
 	sandboxIDLimit = min(sandboxIDLimit, maxNodeDetailSandboxIDs)
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -433,6 +476,7 @@ func (f *placementFSM) nodeDetail(member Member, sandboxIDLimit int) NodeDetail 
 			})
 		}
 	}
+	out.CreatesInFlight = f.livePendingReservationCountLocked(member.NodeID, now)
 	out.SandboxesRunning, out.RunningKnown = out.SandboxesOwned, false
 	if !member.CapacityStale && hasCapacitySnapshot(member.Capacity) {
 		out.SandboxesRunning = max(member.Capacity.SandboxesActive-member.Capacity.ParkedSlots, 0)
