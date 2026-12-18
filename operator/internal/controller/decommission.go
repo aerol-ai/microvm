@@ -508,8 +508,14 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 		case aerolapi.IsStatus(err, http.StatusConflict) && pod == nil:
 			// Not alive and no pod: the dead-owner failover has it. The
 			// refusal is no longer what it waits for; lost() says what is.
+			// The note stays while lost() waits (each pass is refused the
+			// same way) and goes once lost() removes the node.
 			meta.RemoveStatusCondition(&n.Status.Conditions, CondEvacuateRefused)
-			return r.lost(ctx, n, api)
+			res, err := r.lost(ctx, n, api)
+			if n.Status.State == v1.StateRemoved {
+				r.evacuations().noteDrain(evacKey(n), false)
+			}
+			return res, err
 		case aerolapi.IsStatus(err, http.StatusNotFound):
 			res.Done = true
 		case aerolapi.IsStatus(err, http.StatusConflict):
@@ -710,13 +716,23 @@ func (a *auditWaitNotes) get(key string) (auditWaitNote, bool) {
 func (a *auditWaitNotes) set(key string, until, now time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for k, w := range a.notes {
-		if now.Sub(w.until) > evacuateKeep {
-			delete(a.notes, k)
-		}
-	}
+	pruneNotes(a.notes, now, evacuateKeep, func(w auditWaitNote) time.Time { return w.until })
 	a.notes[key] = auditWaitNote{until: until}
 }
+
+// pruneNotes drops from one of the node controller's in-memory note maps
+// (auditWaitNotes, the drain notes, deletedReads) each note whose time is
+// more than keep before now: its AerolNode went away without the note
+// being taken. Each map prunes so when it adds a note.
+func pruneNotes[V any](m map[string]V, now time.Time, keep time.Duration, at func(V) time.Time) {
+	for k, v := range m {
+		if now.Sub(at(v)) > keep {
+			delete(m, k)
+		}
+	}
+}
+
+func noteTime(t time.Time) time.Time { return t }
 
 func (a *auditWaitNotes) warned(key string) bool {
 	w, ok := a.get(key)
@@ -884,11 +900,7 @@ func (e *evacuations) noteDrain(key string, seen bool) {
 		return
 	}
 	now := time.Now()
-	for k, at := range e.drained {
-		if now.Sub(at) > evacuateKeep {
-			delete(e.drained, k)
-		}
-	}
+	pruneNotes(e.drained, now, evacuateKeep, noteTime)
 	if e.drained == nil {
 		e.drained = map[string]time.Time{}
 	}

@@ -71,6 +71,11 @@ const (
 	// deleted it.
 	deletedReadAfter = 2 * time.Minute
 	deletedReadEvery = time.Minute
+	// deletedReadTimeout bounds that read, below the API client's own
+	// bound: with servers that hang, a cell of not-ready pods would
+	// otherwise hold the node controller's workers on reads that only
+	// look for a delete.
+	deletedReadTimeout = 5 * time.Second
 )
 
 // NodeReconciler reconciles AerolNodes.
@@ -537,8 +542,13 @@ func (r *NodeReconciler) observe(ctx context.Context, c *v1.AerolCluster, n *v1.
 	}
 	if !agentReady(pod) {
 		if r.deletedReadDue(n, pod) {
-			if _, err := api.GetNode(ctx, n.Name); aerolapi.IsNodeDeleted(err) {
-				return r.retireDeleted(ctx, n, pod, api)
+			rctx, cancel := context.WithTimeout(ctx, deletedReadTimeout)
+			_, err := api.GetNode(rctx, n.Name)
+			cancel()
+			if aerolapi.IsNodeDeleted(err) {
+				if res, done, err := r.retireDeleted(ctx, n, api); done || err != nil {
+					return res, err
+				}
 			}
 		}
 		state := v1.StateJoining
@@ -549,9 +559,12 @@ func (r *NodeReconciler) observe(ctx context.Context, c *v1.AerolCluster, n *v1.
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 	node, err := api.GetNode(ctx, n.Name)
+	if aerolapi.IsNodeDeleted(err) {
+		if res, done, rerr := r.retireDeleted(ctx, n, api); done || rerr != nil {
+			return res, rerr
+		}
+	}
 	switch {
-	case aerolapi.IsNodeDeleted(err) && n.Spec.Role != v1.RoleServer:
-		return r.retireDeleted(ctx, n, pod, api)
 	case aerolapi.IsStatus(err, http.StatusNotFound):
 		r.setState(n, v1.StateJoining, "not a cluster member yet")
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
@@ -674,11 +687,7 @@ func (d *deletedReads) due(key string, now time.Time) bool {
 	if d.m == nil {
 		d.m = map[string]time.Time{}
 	}
-	for k, last := range d.m {
-		if now.Sub(last) > 10*deletedReadEvery {
-			delete(d.m, k)
-		}
-	}
+	pruneNotes(d.m, now, 10*deletedReadEvery, noteTime)
 	d.m[key] = now
 	return true
 }
@@ -700,26 +709,32 @@ func (d *deletedReads) forget(key string) {
 //
 // The delete is sent again first: on a deleted node it answers at once and
 // runs the hand-off again, so whatever an earlier delete left half done is
-// handed over before the pod goes; should it fail, nothing has changed and
-// a later pass tries again. Then the pod goes, and the AerolNode is
-// removed, so the cluster controller can make a replacement. A worker is
-// counted as lost (AerolVMWorkerPodLost): its pod ended without a
-// decommission, and the delete orphaned what it could not reassign.
-func (r *NodeReconciler) retireDeleted(ctx context.Context, n *v1.AerolNode, pod *corev1.Pod, api AerolAPI) (ctrl.Result, error) {
-	why := "the cluster deleted it (aerolvm delete node)"
+// handed over; should it fail, nothing has changed and a later read tries
+// again. Then the AerolNode is marked Removed. Its pod is not deleted here:
+// the Removed pass deletes the AerolNode, and its pod goes with it (the
+// worker namespace's sweep, sweepGone, or the owner reference of a
+// gateway's pod), as every removed node's pod does. So the AerolNode is
+// Removed before its pod is gone: should the status write fail, the next
+// pass finds the pod and reads again, and lost() never takes it for a pod
+// that ended without a decommission.
+//
+// It is not counted as a lost worker (AerolVMWorkerPodLost pages): a node
+// delete is a person's act, in the audit log, that reassigned or orphaned
+// what the node owned, and the runbook itself asks for it (a node an
+// upgrade skipped). A server is never retired here: it keeps its name and
+// its disk, so making it again is a person's call; done is false, and the
+// caller goes on as before.
+func (r *NodeReconciler) retireDeleted(ctx context.Context, n *v1.AerolNode, api AerolAPI) (res ctrl.Result, done bool, err error) {
+	if n.Spec.Role == v1.RoleServer {
+		return ctrl.Result{}, false, nil
+	}
 	if err := api.DeleteNode(ctx, n.Name, false); err != nil {
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
-	}
-	if err := r.endPod(ctx, n, pod, why); err != nil {
-		return ctrl.Result{}, err
-	}
-	if n.Spec.Role == v1.RoleWorker {
-		workerPodsLost.Inc()
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, true, nil
 	}
 	_ = client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: JoinSecret(n.Name), Namespace: r.podNamespace(n.Spec.Role)}}))
 	r.deletedReads.forget(evacKey(n))
-	r.setState(n, v1.StateRemoved, why+"; replaced")
-	return ctrl.Result{Requeue: true}, nil
+	r.setState(n, v1.StateRemoved, "the cluster deleted it (aerolvm delete node); replaced")
+	return ctrl.Result{Requeue: true}, true, nil
 }
 
 func containerImage(pod *corev1.Pod, name string) (string, string) {

@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -1542,17 +1543,42 @@ func (g *nodeRig) notReadySince(p *corev1.Pod, at time.Time) {
 	}
 }
 
+// servingThenDeleted makes a node of role serve, then has the cluster
+// delete it (`aerolvm delete node`: gossip and the FSM drop it, and a
+// server answers its read with node_deleted unless oldServer).
+func servingThenDeleted(t *testing.T, name, role, pool string, oldServer bool) *nodeRig {
+	t.Helper()
+	n := node(name, role, pool, "z-a")
+	g := newNodeRig(t, bootstrapped(testCluster()), n, machine("m1"))
+	ns := g.r.podNamespace(role)
+	g.reconcile(name)
+	g.running(g.pod(ns, name), "m1", true)
+	g.api.nodes[name] = aerolapi.Node{Alive: true}
+	g.reconcile(name)
+	if got := g.node(name); got.Status.State != v1.StateServing {
+		t.Fatalf("not serving before the delete: %s (%s)", got.Status.State, got.Status.Reason)
+	}
+	g.api.mu.Lock()
+	delete(g.api.nodes, name)
+	if !oldServer {
+		g.api.denied = map[string]bool{name: true}
+	}
+	g.api.mu.Unlock()
+	return g
+}
+
 // A gateway or worker the cluster deleted (`aerolvm delete node`) while it
 // was not decommissioning never serves again: every member refuses it.
 // Its agent then fails /ready, which needs the servers, so observe never
 // read the node, and the AerolNode stayed Restarting or Joining for good,
 // holding its slot of the pool. Now a node whose pod has not been ready for
-// a while is read (at most once a minute), and one the cluster answers
-// deleted is retired as a lost pod is: it leaves the cluster (a repeat
-// delete, which reruns the hand-off), its pod goes, and the AerolNode is
-// removed, so the pool can replace it. A server from before the code
-// answers a plain 404: today's Restarting. A server is not retired: it
-// keeps its name and its disk.
+// a while is read (at most once a minute, each read bounded by
+// deletedReadTimeout), and one the cluster answers deleted is retired: it
+// leaves the cluster again (a repeat delete, which reruns the hand-off),
+// and the AerolNode is removed, its pod with it, so the pool can replace
+// it. It is not counted as a lost worker: a node delete is planned. A
+// server from before the code answers a plain 404: today's Restarting. A
+// server is never retired: it keeps its name and its disk.
 func TestObserveRetiresANodeTheClusterDeleted(t *testing.T) {
 	for _, tc := range []struct {
 		name, node, role, pool string
@@ -1569,26 +1595,12 @@ func TestObserveRetiresANodeTheClusterDeleted(t *testing.T) {
 		{name: "a gateway whose agent stays ready", node: "prod-gateway-del02", role: v1.RoleGateway, ready: true, wantRetired: true, wantReads: 1},
 		{name: "a worker not ready for a short while is not read", node: "prod-general-del03", role: v1.RoleWorker, pool: "general", notReadyFor: 30 * time.Second},
 		{name: "a server from before the code: a plain 404", node: "prod-general-del04", role: v1.RoleWorker, pool: "general", notReadyFor: 3 * time.Minute, oldServer: true, wantReads: 1},
-		{name: "a server is not retired", node: "prod-server-1", role: v1.RoleServer, ready: true, wantReads: 1},
+		{name: "a ready server is not retired", node: "prod-server-1", role: v1.RoleServer, ready: true, wantReads: 1},
+		{name: "a server stuck not ready is not read or retired", node: "prod-server-2", role: v1.RoleServer, notReadyFor: 3 * time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			n := node(tc.node, tc.role, tc.pool, "z-a")
-			g := newNodeRig(t, bootstrapped(testCluster()), n, machine("m1"))
+			g := servingThenDeleted(t, tc.node, tc.role, tc.pool, tc.oldServer)
 			ns := g.r.podNamespace(tc.role)
-			g.reconcile(tc.node)
-			g.running(g.pod(ns, tc.node), "m1", true)
-			g.api.nodes[tc.node] = aerolapi.Node{Alive: true}
-			g.reconcile(tc.node)
-			if got := g.node(tc.node); got.Status.State != v1.StateServing {
-				t.Fatalf("not serving before the delete: %s (%s)", got.Status.State, got.Status.Reason)
-			}
-			// `aerolvm delete node`: gossip and the FSM drop it.
-			g.api.mu.Lock()
-			delete(g.api.nodes, tc.node)
-			if !tc.oldServer {
-				g.api.denied = map[string]bool{tc.node: true}
-			}
-			g.api.mu.Unlock()
 			if !tc.ready {
 				g.notReadySince(g.pod(ns, tc.node), g.now.Add(-tc.notReadyFor))
 			}
@@ -1601,6 +1613,15 @@ func TestObserveRetiresANodeTheClusterDeleted(t *testing.T) {
 			g.reconcile(tc.node)
 			if got := reads() - before; got != tc.wantReads {
 				t.Fatalf("%d node reads, want %d", got, tc.wantReads)
+			}
+			if !tc.ready && tc.wantReads > 0 {
+				// The not-ready read has its own short bound.
+				if dl := g.api.nodeDeadline; dl.IsZero() || time.Until(dl) > deletedReadTimeout {
+					t.Fatalf("the not-ready read's deadline is %v away, want at most %v", time.Until(dl), deletedReadTimeout)
+				}
+			}
+			if d := testutilCounter(workerPodsLost) - lostBefore; d != 0 {
+				t.Fatalf("lost workers counted %v times for a node delete", d)
 			}
 			got := g.node(tc.node)
 			if !tc.wantRetired {
@@ -1624,22 +1645,28 @@ func TestObserveRetiresANodeTheClusterDeleted(t *testing.T) {
 				}
 				return
 			}
-			if g.pod(ns, tc.node) != nil || got.Status.State != v1.StateRemoved {
-				t.Fatalf("pod kept %v, state %s (%s): a node the cluster deleted still holds its slot", g.pod(ns, tc.node) != nil, got.Status.State, got.Status.Reason)
+			if got.Status.State != v1.StateRemoved {
+				t.Fatalf("state %s (%s): a node the cluster deleted still holds its slot", got.Status.State, got.Status.Reason)
 			}
 			if len(g.api.deleted) != 1 || g.api.deleteForced[0] {
 				t.Fatalf("node deletes %v (forced %v), want one, not forced", g.api.deleted, g.api.deleteForced)
 			}
-			want := 0.0
-			if tc.role == v1.RoleWorker {
-				want = 1
-			}
-			if d := testutilCounter(workerPodsLost) - lostBefore; d != want {
-				t.Fatalf("lost workers counted %v times, want %v", d, want)
-			}
-			g.reconcile(tc.node)
+			pod := g.pod(ns, tc.node)
+			g.reconcile(tc.node) // Removed: the AerolNode goes
 			if g.node(tc.node) != nil {
 				t.Fatal("the AerolNode was not removed for a replacement")
+			}
+			if ns == testNS {
+				// A gateway's pod shares the AerolNode's namespace: its
+				// owner reference has the garbage collector take it.
+				if pod == nil || !metav1.IsControlledBy(pod, got) {
+					t.Fatal("the gateway's pod is not owned by its AerolNode")
+				}
+				return
+			}
+			g.reconcile(tc.node) // gone: the worker namespace's sweep
+			if g.pod(ns, tc.node) != nil {
+				t.Fatal("the worker's pod outlived its AerolNode")
 			}
 		})
 	}
@@ -1649,29 +1676,57 @@ func TestObserveRetiresANodeTheClusterDeleted(t *testing.T) {
 // changes nothing: the pod and the AerolNode stay, and the next read, a
 // minute later, retires the node.
 func TestRetireDeletedRetriesAFailedDelete(t *testing.T) {
-	n := node("prod-general-del05", v1.RoleWorker, "general", "z-a")
-	g := newNodeRig(t, bootstrapped(testCluster()), n, machine("m1"))
-	g.reconcile(n.Name)
-	g.running(g.pod(testWorkerNS, n.Name), "m1", true)
-	g.api.nodes[n.Name] = aerolapi.Node{Alive: true}
-	g.reconcile(n.Name)
+	g := servingThenDeleted(t, "prod-general-del05", v1.RoleWorker, "general", false)
+	name := "prod-general-del05"
 	g.api.mu.Lock()
-	delete(g.api.nodes, n.Name)
-	g.api.denied = map[string]bool{n.Name: true}
 	g.api.deleteErr = &aerolapi.Error{Status: http.StatusServiceUnavailable, Reason: "no leader"}
 	g.api.mu.Unlock()
-	g.notReadySince(g.pod(testWorkerNS, n.Name), g.now.Add(-3*time.Minute))
-	g.reconcile(n.Name)
-	if g.pod(testWorkerNS, n.Name) == nil || g.node(n.Name).Status.State == v1.StateRemoved {
+	g.notReadySince(g.pod(testWorkerNS, name), g.now.Add(-3*time.Minute))
+	g.reconcile(name)
+	if g.pod(testWorkerNS, name) == nil || g.node(name).Status.State == v1.StateRemoved {
 		t.Fatal("a failed delete still retired the node")
 	}
 	g.api.mu.Lock()
 	g.api.deleteErr = nil
 	g.api.mu.Unlock()
 	g.now = g.now.Add(time.Minute + time.Second)
-	g.reconcile(n.Name)
-	if g.pod(testWorkerNS, n.Name) != nil || g.node(n.Name).Status.State != v1.StateRemoved || len(g.api.deleted) != 2 {
+	g.reconcile(name)
+	if g.node(name).Status.State != v1.StateRemoved || len(g.api.deleted) != 2 {
 		t.Fatalf("not retired on the next read: deletes %v", g.api.deleted)
+	}
+}
+
+// The AerolNode is marked Removed before its pod goes. Should that status
+// write fail (a conflict), the pod is still there: the next pass reads the
+// node again and retires it, and lost() never takes it for a pod that
+// ended without a decommission, which would count a lost worker and page.
+func TestRetireDeletedSurvivesAFailedStatusWrite(t *testing.T) {
+	name := "prod-general-del06"
+	g := servingThenDeleted(t, name, v1.RoleWorker, "general", false)
+	g.notReadySince(g.pod(testWorkerNS, name), g.now.Add(-3*time.Minute))
+	conflicts := 1
+	g.r.Client = interceptor.NewClient(g.cl.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*v1.AerolNode); ok && conflicts > 0 {
+				conflicts--
+				return apierrors.NewConflict(schema.GroupResource{Resource: "aerolnodes"}, obj.GetName(), errors.New("changed"))
+			}
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	lostBefore := testutilCounter(workerPodsLost)
+	if _, err := g.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: name}}); err == nil {
+		t.Fatal("the status write did not fail")
+	}
+	if g.pod(testWorkerNS, name) == nil {
+		t.Fatal("the pod went before the AerolNode was marked Removed")
+	}
+	g.reconcile(name)
+	if got := g.node(name); got.Status.State != v1.StateRemoved {
+		t.Fatalf("state %s (%s) after the retry", got.Status.State, got.Status.Reason)
+	}
+	if d := testutilCounter(workerPodsLost) - lostBefore; d != 0 {
+		t.Fatalf("lost workers counted %v times", d)
 	}
 }
 

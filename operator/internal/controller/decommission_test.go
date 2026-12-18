@@ -562,6 +562,41 @@ func TestDecommissionWaitDoesNotCordonAgain(t *testing.T) {
 	}
 }
 
+// A decommission that ends through lost() (its pod went while the leader
+// refused it as not alive) takes its drain note with it: no pass follows.
+func TestDecommissionEndingInLostDropsItsDrainNote(t *testing.T) {
+	c := bootstrapped(testCluster())
+	n := node("prod-general-cccc7", v1.RoleWorker, "general", "z-a")
+	g := newNodeRig(t, c, n, machine("m1"))
+	decommissioning(t, g, n.Name)
+	g.api.mu.Lock()
+	g.api.nodes[n.Name] = aerolapi.Node{SandboxesOwned: 2}
+	g.api.mu.Unlock()
+	g.api.evacuate = func(string, aerolapi.EvacuateRequest) (aerolapi.EvacuateResult, error) {
+		return aerolapi.EvacuateResult{}, &aerolapi.Error{Status: http.StatusConflict, Reason: "cluster: the node is not alive; the dead-owner failover handles its sandboxes"}
+	}
+	g.reconcile(n.Name)
+	key := evacKey(g.node(n.Name))
+	if !g.r.evacuations().drainSeen(key) {
+		t.Fatal("no drain note after a refusal as not alive")
+	}
+	// Its pod goes, and the failover has moved what it owned.
+	if err := g.cl.Delete(context.Background(), g.pod(testWorkerNS, n.Name)); err != nil {
+		t.Fatal(err)
+	}
+	g.api.mu.Lock()
+	g.api.nodes[n.Name] = aerolapi.Node{}
+	g.api.mu.Unlock()
+	g.now = g.now.Add(15 * time.Second)
+	g.reconcile(n.Name)
+	if got := g.node(n.Name); got != nil && got.Status.State != v1.StateRemoved {
+		t.Fatalf("state %s (%s), want removed through lost()", got.Status.State, got.Status.Reason)
+	}
+	if g.r.evacuations().drainSeen(key) {
+		t.Fatal("the drain note outlived the decommission")
+	}
+}
+
 // What a decommission reports as left on a worker the cluster answers 404
 // for, which carries no count (#1880): the last owned count it read in this
 // decommission, else the running count the worker last reported.
