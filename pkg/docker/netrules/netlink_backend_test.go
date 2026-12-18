@@ -296,10 +296,11 @@ func TestNetlinkBackendInsertAtPosition(t *testing.T) {
 	if err := b.Insert("filter", "DOCKER-USER", 2, spec...); err != nil {
 		t.Fatalf("Insert pos=2: %v", err)
 	}
-	// iptables -I chain 2 → insert before the current 2nd rule (0-based
-	// index pos-1), so Position is rules[1].Handle.
-	if len(fake.inserted) != 1 || fake.inserted[0].Position != 20 {
-		t.Fatalf("Position = %v, want handle 20 (rules[pos-1])", fake.inserted[0].Position)
+	// iptables -I chain 2 → the place of the current 2nd rule, reached as
+	// "after the 1st rule" (an add with Position rules[pos-2].Handle), so a
+	// neighbour deleting the 2nd rule meanwhile cannot fail it (F8).
+	if len(fake.appended) != 1 || len(fake.inserted) != 0 || fake.appended[0].Position != 10 {
+		t.Fatalf("appended %d inserted %d; want one add after handle 10 (rules[pos-2])", len(fake.appended), len(fake.inserted))
 	}
 }
 

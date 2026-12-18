@@ -184,7 +184,10 @@ func (b *netlinkBackend) ensureAllOnce(ins []RuleInsert) ([]bool, error) {
 			continue
 		}
 		// The Insert contract: position 1 is the top; a later position
-		// goes before the rule now at that index; past the end appends.
+		// goes right after the rule above it, anchored on that rule as
+		// netlinkBackend.Insert is (a neighbour's teardown deletes the
+		// rule at the position, not the one above it); past the end
+		// appends.
 		rule := &nftables.Rule{Table: ch.Table, Chain: ch, Exprs: exprs}
 		switch idx := in.Pos - 1; {
 		case in.Pos <= 1:
@@ -192,8 +195,8 @@ func (b *netlinkBackend) ensureAllOnce(ins []RuleInsert) ([]bool, error) {
 		case idx >= len(rules):
 			conn.AddRule(rule)
 		default:
-			rule.Position = rules[idx].Handle
-			conn.InsertRule(rule)
+			rule.Position = rules[idx-1].Handle
+			conn.AddRule(rule)
 		}
 		inserted[i] = true
 		n++

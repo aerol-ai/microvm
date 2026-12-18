@@ -3,6 +3,7 @@
 package netrules
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"syscall"
@@ -96,6 +97,10 @@ func (b *netlinkBackend) Exists(table, chain string, rulespec ...string) (bool, 
 	return false, nil
 }
 
+// Insert puts a rule at an iptables-style position (the RuleBackend
+// contract). A commit that meets ENOENT applied nothing (an nft batch is
+// all or nothing), so it lists the chain again and retries, batchAttempts
+// times at most, as the batch paths do.
 func (b *netlinkBackend) Insert(table, chain string, pos int, rulespec ...string) error {
 	exprs, err := exprsFromRulespec(rulespec...)
 	if err != nil {
@@ -105,6 +110,15 @@ func (b *netlinkBackend) Insert(table, chain string, pos int, rulespec ...string
 	if err != nil {
 		return err
 	}
+	for range batchAttempts {
+		if err = b.insertOnce(tbl, ch, pos, exprs); !errors.Is(err, errBatchStale) {
+			return err
+		}
+	}
+	return err
+}
+
+func (b *netlinkBackend) insertOnce(tbl *nftables.Table, ch *nftables.Chain, pos int, exprs []expr.Any) error {
 	conn, err := b.newConn()
 	if err != nil {
 		return err
@@ -116,24 +130,39 @@ func (b *netlinkBackend) Insert(table, chain string, pos int, rulespec ...string
 	// position-2 insert into a one-rule chain would land ABOVE that rule —
 	// for AEROLVM-INPUT that puts a per-IP DROP above the established-return
 	// rule and cuts sandboxd's toolbox replies.
-	if pos > 1 {
+	what := "nft insert"
+	if pos <= 1 {
+		conn.InsertRule(rule)
+	} else {
 		rules, gerr := conn.GetRules(tbl, ch)
 		if gerr != nil {
 			return fmt.Errorf("nft get rules for insert pos: %w", gerr)
 		}
-		idx := pos - 1
-		if idx >= len(rules) {
+		if idx := pos - 1; idx >= len(rules) {
+			what = "nft append"
 			conn.AddRule(rule)
-			if err := conn.Flush(); err != nil {
-				return fmt.Errorf("nft append: %w", err)
-			}
-			return nil
+		} else {
+			// Added right after the rule above pos, not inserted before the
+			// rule at pos: the same place in this listing, anchored on a
+			// rule that stays. Every caller asks for position 2, so the
+			// anchor is the chain's first rule: the floor's jump in the
+			// user chain, the established-return in AEROLVM-INPUT and
+			// AEROLVM-NODE. The rule at position 2 is usually another
+			// sandbox's newest, which its teardown deletes under its own
+			// address lock, not this one; a delete that committed between
+			// this listing and this commit made the kernel answer ENOENT,
+			// and the create failed (F8).
+			rule.Position = rules[idx-1].Handle
+			conn.AddRule(rule)
 		}
-		rule.Position = rules[idx].Handle
 	}
-	conn.InsertRule(rule)
 	if err := conn.Flush(); err != nil {
-		return fmt.Errorf("nft insert: %w", err)
+		if isNetlinkNotExist(err) {
+			// The anchor went too (a floor swap moves the jump), or the
+			// chain did: list again.
+			return fmt.Errorf("%w: %s: %v", errBatchStale, what, err)
+		}
+		return fmt.Errorf("%s: %w", what, err)
 	}
 	return nil
 }
