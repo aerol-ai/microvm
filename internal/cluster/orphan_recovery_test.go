@@ -79,7 +79,10 @@ func applyOrphanAt(t *testing.T, fsm *placementFSM, unix int64, cmd command) {
 
 // The backlog index holds exactly the orphaned placements that want a
 // failover recreate (R14), through every way a row is orphaned, given an
-// owner again or deleted, and a snapshot restore rebuilds it.
+// owner again or deleted, and a snapshot restore rebuilds it. Every entry
+// is applied at one time, so the index orders by ID alone: with the local
+// clock, a second boundary between the owner's death and the hand-back
+// put sb-a last. Order by time is TestOrphanedRecoveryOldestFirst's.
 func TestOrphanedRecoveryIndex(t *testing.T) {
 	fsm := newPlacementFSM()
 	recreate := &models.CreateSandboxRequest{Image: "alpine", Failover: &models.Failover{Policy: models.FailoverPolicyRecreate}}
@@ -88,14 +91,14 @@ func TestOrphanedRecoveryIndex(t *testing.T) {
 		id   string
 		spec *models.CreateSandboxRequest
 	}{{"sb-a", recreate}, {"sb-b", recreate}, {"sb-c", recreate}, {"sb-plain", plain}} {
-		applyOrFail(t, fsm, command{Op: opPlace, SandboxID: p.id, OwnerNodeID: "dead", IncarnationID: "inc-" + p.id, Spec: p.spec})
+		applyOrphanAt(t, fsm, 1000, command{Op: opPlace, SandboxID: p.id, OwnerNodeID: "dead", IncarnationID: "inc-" + p.id, Spec: p.spec})
 	}
 	if got := orphanedRecoveryIDs(fsm); len(got) != 0 {
 		t.Fatalf("placed rows in the backlog: %v", got)
 	}
 	// The owner dies with no room anywhere: every row is orphaned, and the
 	// recreate-policy ones join the backlog.
-	applyOrFail(t, fsm, command{Op: opOrphanOwner, NodeID: "dead"})
+	applyOrphanAt(t, fsm, 1000, command{Op: opOrphanOwner, NodeID: "dead"})
 	if got := orphanedRecoveryIDs(fsm); !slices.Equal(got, []string{"sb-a", "sb-b", "sb-c"}) {
 		t.Fatalf("after the owner died: %v", got)
 	}
@@ -108,14 +111,14 @@ func TestOrphanedRecoveryIndex(t *testing.T) {
 		t.Fatalf("second page %v end %v", page, end)
 	}
 	// One finds a node; one is deleted.
-	applyOrFail(t, fsm, command{Op: opReassign, SandboxID: "sb-a", OwnerNodeID: "fresh", ExpectedIncarnationID: "inc-sb-a",
+	applyOrphanAt(t, fsm, 1000, command{Op: opReassign, SandboxID: "sb-a", OwnerNodeID: "fresh", ExpectedIncarnationID: "inc-sb-a",
 		ExpectedOwnerNodeIDSet: true, ReassignCause: reassignCauseFailover})
-	applyOrFail(t, fsm, command{Op: opDelete, SandboxID: "sb-b", ExpectedIncarnationID: "inc-sb-b"})
+	applyOrphanAt(t, fsm, 1000, command{Op: opDelete, SandboxID: "sb-b", ExpectedIncarnationID: "inc-sb-b"})
 	if got := orphanedRecoveryIDs(fsm); !slices.Equal(got, []string{"sb-c"}) {
 		t.Fatalf("after a recovery and a delete: %v", got)
 	}
 	// A target refusing it for capacity hands it back as an orphan.
-	applyOrFail(t, fsm, command{Op: opReassign, SandboxID: "sb-a", ExpectedIncarnationID: "inc-sb-a",
+	applyOrphanAt(t, fsm, 1000, command{Op: opReassign, SandboxID: "sb-a", ExpectedIncarnationID: "inc-sb-a",
 		ExpectedOwnerNodeID: "fresh", ExpectedOwnerNodeIDSet: true})
 	if got := orphanedRecoveryIDs(fsm); !slices.Equal(got, []string{"sb-a", "sb-c"}) {
 		t.Fatalf("after a hand-back: %v", got)
