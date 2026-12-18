@@ -14,6 +14,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
 	"github.com/aerol-ai/microvm/internal/agenttools/agenttoolstest"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // fakeCluster plays the /v1/cluster routes the node verbs call.
@@ -203,7 +204,13 @@ func (f *fakeCluster) serveNode(w http.ResponseWriter, r *http.Request, rest str
 	id, action, _ := strings.Cut(rest, "/")
 	m := f.member(id)
 	if m == nil || f.deleted[id] {
-		writeFakeJSON(w, http.StatusNotFound, map[string]string{"error": "cluster: unknown node"})
+		body := map[string]string{"error": "cluster: unknown node"}
+		if f.deleted[id] && r.Method == http.MethodGet && action == "" {
+			// A server reads a deleted node as a 404 with the node_deleted
+			// code (its delete still answers 200).
+			body = map[string]string{"error": "cluster: unknown node: it was deleted", "code": models.ErrorCodeNodeDeleted}
+		}
+		writeFakeJSON(w, http.StatusNotFound, body)
 		return
 	}
 	switch {
@@ -668,6 +675,15 @@ func TestDeleteNodeVerb(t *testing.T) {
 	h.jsonOut(&res)
 	if res["already_gone"] != true {
 		t.Fatalf("repeat result = %+v", res)
+	}
+	// A deleted node's 404 carries the node_deleted code, for the operator.
+	// To a person and a script it is still not found: the code a script
+	// matches stays not_found, and only the words say why.
+	if code := h.run("describe", "node", "wkr-2"); code != exitError || !strings.Contains(h.stderr.String(), `node "wkr-2" not found: it was deleted`) {
+		t.Fatalf("describe a deleted node = %d %q", code, h.stderr.String())
+	}
+	if code := h.run("describe", "node", "wkr-2", "--json"); code != exitError || h.errorEnvelope().Code != agenttools.CodeNotFound {
+		t.Fatalf("describe a deleted node --json = %d %q", code, h.stdout.String()+h.stderr.String())
 	}
 	if code := h.run("delete", "no", "old-1", "--force", "--json"); code != exitOK || !f.sawQuery("DELETE /v1/cluster/nodes/old-1?force=true") {
 		t.Fatalf("force = %d %q", code, h.stderr.String())

@@ -254,6 +254,9 @@ anyway.
   a server that sees it dead does not end the wait either, until 10 minutes
   past the deadline. Check the network between the leader and the worker.
   The wait ends when the leader's failover has moved its sandboxes.
+  A worker removed with `aerolvm delete node` does not wait for either:
+  the delete already handed its sandboxes to other workers, so it goes in
+  the next pass.
   `NotDrainedPastDeadline`: the leader has no cordon for a live worker; the
   operator cordons it again on each try.
 - Are moves failing? See
