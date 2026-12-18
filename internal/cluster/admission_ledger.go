@@ -287,16 +287,18 @@ func (c *Cluster) startAdmissionTermLocked() error {
 // createsInFlight counts the creates on their way to nodeID: reserved
 // there and not yet placed or released. That is the FSM's live
 // reservations on it plus the holds this leader admitted and has not seen
-// applied, each counted once (admissionPendingLoad, read the way admission
-// reads it). An expired reservation is not counted: no create waits on it,
-// and the GC takes its row.
+// applied, each counted once by admission's own rule (pendingCreatesOn).
+// An expired reservation is not counted: no create waits on it, and the GC
+// takes its row.
 //
-// A decommission pass reads it to know whether the node can go yet. Under
+// A decommission pass reads it to know whether the node can go yet, and a
+// delete without force of a live, empty node to know whether it may. Under
 // the admission lock, and once this term's barrier has run, it misses no
 // create: an earlier leader's are applied by then, this leader's are held
 // or applied, and one admitted after it is refused if the node is cordoned
-// (admitReservationCommand). One FSM read under a read lock, once per pass:
-// not on any create's path.
+// (admitReservationCommand). It holds the admission lock, which every
+// create takes, for one FSM read of one node's claims and this leader's
+// holds for it: once per pass or delete, not once per create.
 func (c *Cluster) createsInFlight(nodeID string) (int, error) {
 	c.reservationAdmissionMu.Lock()
 	defer c.reservationAdmissionMu.Unlock()
@@ -309,8 +311,7 @@ func (c *Cluster) createsInFlight(nodeID string) (int, error) {
 			held = append(held, h)
 		}
 	}
-	_, _, counts := c.fsm.admissionPendingLoad(time.Now().Unix(), []string{nodeID}, held)
-	return counts[nodeID], nil
+	return c.fsm.pendingCreatesOn(time.Now().Unix(), nodeID, held), nil
 }
 
 // settleHold ends a hold once raft has answered for its entry.

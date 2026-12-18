@@ -401,13 +401,27 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 	// A pass started earlier is still running or has an answer: the
 	// cordon and the drain window are behind it.
 	run := r.evacuations().get(evacKey(n))
-	if !d.NodeDeleted && run == nil && !moved {
+	inWindow := run == nil && now.Before(d.DrainUntil.Time) && !d.NodeDeleted && !moved
+	// In the drain window the node is read first, and one that reads as
+	// cordoned is not cordoned again: each cordon is a Raft entry, and a
+	// worker with creates on their way is read every createsInFlightPoll
+	// (up to 24 entries over a reservation's 120 s TTL, for nothing). One
+	// not cordoned yet is cordoned and read again, so what it owns is
+	// still read after the cordon.
+	var node aerolapi.Node
+	var err error
+	if inWindow {
+		node, err = api.GetNode(ctx, n.Name)
+	}
+	if !d.NodeDeleted && run == nil && !moved && !(inWindow && err == nil && node.Drained) {
 		if err := api.Cordon(ctx, n.Name); err != nil && !aerolapi.IsStatus(err, http.StatusNotFound) {
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}
+		if inWindow {
+			node, err = api.GetNode(ctx, n.Name)
+		}
 	}
-	if run == nil && now.Before(d.DrainUntil.Time) && !d.NodeDeleted && !moved {
-		node, err := api.GetNode(ctx, n.Name)
+	if inWindow {
 		if err == nil && showsJoined(node) {
 			// The operator's record that it saw the node in the cluster,
 			// which a worker marked before its first observe pass would
@@ -426,8 +440,7 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 			// the scaler removed seconds after they served, five creates).
 			// A create takes seconds, so it is looked at again soon: one
 			// that failed leaves it empty, and it goes at once.
-			r.setState(n, v1.StateDraining, fmt.Sprintf("drain window until %s; %d creates on their way to it",
-				d.DrainUntil.UTC().Format(time.RFC3339), node.CreatesInFlight))
+			r.setState(n, v1.StateDraining, "drain window until "+d.DrainUntil.UTC().Format(time.RFC3339)+"; "+createsOnTheirWay(node.CreatesInFlight))
 			return ctrl.Result{RequeueAfter: createsInFlightPoll}, nil
 		case (err == nil && node.SandboxesOwned == 0) || aerolapi.IsStatus(err, http.StatusNotFound):
 			// Nothing to wait for: it owns nothing, or it never joined
@@ -494,7 +507,7 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 				// Done until they have (a create admitted after the drain
 				// window's read). The deadline still bounds the wait, as
 				// does each reservation's TTL.
-				r.setState(n, v1.StateDecommissioning, fmt.Sprintf("%d creates on their way to it; it leaves once they finish", res.CreatesInFlight))
+				r.setState(n, v1.StateDecommissioning, createsOnTheirWay(res.CreatesInFlight)+"; it leaves once none is left")
 			}
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
@@ -578,6 +591,14 @@ func auditExportWaitEnd(pool *v1.WorkerPoolSpec, d *v1.DecommissionStatus, now t
 // lasts seconds, a cold image pull a minute or two; the window's own poll
 // (up to a minute) would hold an empty worker long after a create failed.
 const createsInFlightPoll = 5 * time.Second
+
+// createsOnTheirWay is n creates on their way to a node, in words.
+func createsOnTheirWay(n int) string {
+	if n == 1 {
+		return "1 create on its way to it"
+	}
+	return fmt.Sprintf("%d creates on their way to it", n)
+}
 
 // awaitAuditExport reports whether the worker's audit export still has to
 // catch up, and when to look again. It does not wait when no export is set

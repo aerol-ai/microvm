@@ -146,8 +146,26 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 	if !known && !denied && owned == 0 && !c.fsm.isNodeDrained(nodeID) {
 		return NodeDeleteResult{}, ErrUnknownNode
 	}
-	if !denied && !force && member.Alive && owned > 0 {
-		return NodeDeleteResult{}, fmt.Errorf("%w: %s owns %d", ErrNodeStillServing, nodeID, owned)
+	if !denied && !force && member.Alive {
+		// An empty live node may still have creates on their way to it:
+		// deleted under them, each gets a 502 once its forward times out.
+		// aerolvm drain reads them from any server, whose FSM copy can miss
+		// one the leader admitted just before the cordon and never shows
+		// the leader's holds; on a cordoned node the leader's own count
+		// here misses none (createsInFlight).
+		// Only for a live node: a dead one's creates fail anyway, and the
+		// operator deletes dead workers without force, which must not wait
+		// out a reservation's TTL before their deny record is written.
+		inFlight := 0
+		if owned == 0 {
+			var err error
+			if inFlight, err = c.createsInFlight(nodeID); err != nil {
+				return NodeDeleteResult{}, err
+			}
+		}
+		if owned > 0 || inFlight > 0 {
+			return NodeDeleteResult{}, fmt.Errorf("%w: %s", ErrNodeStillServing, stillServing(nodeID, owned, inFlight))
+		}
 	}
 	deny, err := c.writeNodeDeny(ctx, nodeID, member.Role)
 	if err != nil {
@@ -175,6 +193,24 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 		NodeID: nodeID, Role: deny.Record.Role, Denied: true, AlreadyDeleted: !deny.Changed,
 		Reassigned: reassigned, Orphaned: orphaned,
 	}, nil
+}
+
+// stillServing says what keeps a live node from a delete without force:
+// the sandboxes it owns (the words callers already match), else the
+// creates on their way to it.
+func stillServing(nodeID string, owned, inFlight int) string {
+	if owned > 0 {
+		return fmt.Sprintf("%s owns %d", nodeID, owned)
+	}
+	return fmt.Sprintf("%s has %s", nodeID, createsOnTheirWay(inFlight))
+}
+
+// createsOnTheirWay is n creates on their way to a node, in words.
+func createsOnTheirWay(n int) string {
+	if n == 1 {
+		return "1 create on its way to it"
+	}
+	return fmt.Sprintf("%d creates on their way to it", n)
 }
 
 // deleteServerLocal deletes a Raft server: a deny record, then today's

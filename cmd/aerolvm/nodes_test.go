@@ -645,7 +645,7 @@ func TestDrainFailures(t *testing.T) {
 	f.fail = map[string]int{}
 	f.mu.Unlock()
 	// The deadline passes during a node read.
-	if err := drainTimeout("n", time.Second, -1); !strings.Contains(err.Error(), "still has sandboxes after 1s") {
+	if err := drainTimeout("n", time.Second, -1, 0); !strings.Contains(err.Error(), "still has sandboxes after 1s") {
 		t.Fatalf("drainTimeout = %v", err)
 	}
 	// --migrate needs the node's sandbox list and the member list.
@@ -959,11 +959,15 @@ func TestNodeMarkPost(t *testing.T) {
 // A drain that times out says how many sandboxes are left when it knows,
 // and only that some are when its last read failed.
 func TestDrainTimeoutMessage(t *testing.T) {
-	if got := drainTimeout("wkr-1", time.Minute, 3).Error(); !strings.Contains(got, "node wkr-1 still has 3 sandbox(es) after 1m0s") {
+	if got := drainTimeout("wkr-1", time.Minute, 3, 0).Error(); !strings.Contains(got, "node wkr-1 still has 3 sandbox(es) after 1m0s") {
 		t.Fatalf("known count = %q", got)
 	}
-	if got := drainTimeout("wkr-1", time.Minute, -1).Error(); !strings.Contains(got, "node wkr-1 still has sandboxes after 1m0s") {
+	if got := drainTimeout("wkr-1", time.Minute, -1, 0).Error(); !strings.Contains(got, "node wkr-1 still has sandboxes after 1m0s") {
 		t.Fatalf("unknown count = %q", got)
+	}
+	// Creates on their way are told apart from sandboxes.
+	if got := drainTimeout("wkr-1", time.Minute, 0, 2).Error(); !strings.Contains(got, "node wkr-1 still has 0 sandbox(es) and 2 create(s) on their way to it after 1m0s") {
+		t.Fatalf("with creates on their way = %q", got)
 	}
 }
 

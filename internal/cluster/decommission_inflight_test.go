@@ -27,7 +27,8 @@ func TestEvacuateNodeWaitsForCreatesInFlight(t *testing.T) {
 	defer cleanup()
 	waitForLeader(t, c, 10*time.Second)
 	ctx := context.Background()
-	c.AttachMoveHandler(&fakeMoves{})
+	moves := &fakeMoves{}
+	c.AttachMoveHandler(moves)
 	apply := func(cmd command) {
 		t.Helper()
 		payload, err := encodeCommand(cmd)
@@ -85,6 +86,42 @@ func TestEvacuateNodeWaitsForCreatesInFlight(t *testing.T) {
 	apply(command{Op: opPlace, SandboxID: "sb-new", OwnerNodeID: c.nodeID, IncarnationID: "inc-sb-new", ExpectedIncarnationID: "inc-sb-new"})
 	if res := pass("settled"); res.Done || res.CreatesInFlight != 0 || res.Remaining != 1 {
 		t.Fatalf("after the creates settled = %+v, want 0 in flight and the new sandbox remaining", res)
+	}
+
+	// The count fails (this term's barrier did not run): the pass returns
+	// that error before it moves, tells or stops anything, even past the
+	// deadline. The hook and the term are set under the admission lock,
+	// the only place either is read.
+	barrierErr := errors.New("barrier failed")
+	c.reservationAdmissionMu.Lock()
+	term := c.admission.term
+	c.admission.term = 0
+	c.admissionBarrierHook = func() error { return barrierErr }
+	c.reservationAdmissionMu.Unlock()
+	acted := func() int {
+		moves.mu.Lock()
+		defer moves.mu.Unlock()
+		return len(moves.released) + len(moves.stopped) + len(moves.noticed) + len(moves.prepared)
+	}
+	before := acted()
+	pastDeadline := EvacuateRequest{StopRemaining: true, DeadlineUnix: time.Now().Add(-time.Minute).Unix()}
+	if res, err := c.EvacuateNode(ctx, c.nodeID, pastDeadline); !errors.Is(err, barrierErr) || res.Done || res.Stopped != 0 {
+		t.Fatalf("pass with a failed count = %+v, %v; want the barrier's error", res, err)
+	}
+	if got := acted(); got != before {
+		t.Fatalf("a pass whose count failed made %d moves, notices or stops", got-before)
+	}
+	if p, ok := c.PlacementOf("sb-new"); !ok || p.OwnerNodeID != c.nodeID {
+		t.Fatalf("sb-new = %+v %v, want still placed here", p, ok)
+	}
+	// The same pass with a barrier that works stops it: the check above
+	// is not passing for want of anything to do.
+	c.reservationAdmissionMu.Lock()
+	c.admissionBarrierHook = nil
+	c.admission.term = term
+	c.reservationAdmissionMu.Unlock()
+	if res, err := c.EvacuateNode(ctx, c.nodeID, pastDeadline); err != nil || res.Stopped != 1 {
+		t.Fatalf("pass past the deadline = %+v, %v; want sb-new stopped", res, err)
 	}
 }
 
@@ -144,5 +181,115 @@ func TestNodeDetailCountsCreatesInFlight(t *testing.T) {
 	}
 	if d.CreatesInFlight != 1 || d.SandboxesOwned != 1 {
 		t.Fatalf("detail = %+v, want 1 create in flight and 1 owned", d)
+	}
+}
+
+// A delete without force of a live worker that owns nothing is refused
+// while creates are on their way to it. aerolvm drain reads the count from
+// any server, whose FSM copy may miss one the leader admitted just before
+// the cordon and never shows the leader's holds; the delete asks the
+// leader, which misses none. Force still deletes, and a dead worker's
+// delete does not wait: its creates fail anyway, and the operator deletes
+// dead workers without force.
+func TestDeleteNodeWaitsForCreatesInFlight(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a raft node")
+	}
+	leader, cleanup := newTestCluster(t, "del-inflight", true, nil)
+	defer cleanup()
+	waitForLeader(t, leader, 10*time.Second)
+	stopGossipRefresh(t, leader)
+	ctx := context.Background()
+	index := leader.gossip.currentMemberIndex()
+	worker := func(id string, alive bool) {
+		index.upsert(Member{NodeID: id, Alive: alive, Role: config.NodeRoleWorker, APIURL: "http://" + id})
+	}
+	spec := &models.CreateSandboxRequest{Image: "alpine", CPU: 1, MemoryMB: 256}
+	reserve := func(id, owner string) {
+		t.Helper()
+		payload, err := encodeCommand(command{Op: opReserve, SandboxID: id, OwnerNodeID: owner, IncarnationID: "inc-" + id, Spec: spec,
+			ExpiresUnix: time.Now().Add(2 * time.Minute).Unix()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := leader.raft.raft.Apply(payload, 2*time.Second)
+		if err := f.Error(); err != nil {
+			t.Fatal(err)
+		}
+		if err, _ := f.Response().(error); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused := func(id, want string) {
+		t.Helper()
+		_, err := leader.DeleteNode(ctx, id, false)
+		if !errors.Is(err, ErrNodeStillServing) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("delete %s without force = %v, want ErrNodeStillServing naming %q", id, err, want)
+		}
+		if leader.IsNodeDenied(id) {
+			t.Fatalf("a refused delete denied %s", id)
+		}
+	}
+
+	// A live worker with a create reserved on it.
+	worker("wkr-res", true)
+	reserve("sb-res", "wkr-res")
+	refused("wkr-res", "wkr-res has 1 create on its way to it")
+	if res, err := leader.DeleteNode(ctx, "wkr-res", true); err != nil || !res.Denied {
+		t.Fatalf("forced delete = %+v %v", res, err)
+	}
+
+	// A live worker with a create this leader admitted and has not seen
+	// applied: only the leader's ledger knows it.
+	worker("wkr-held", true)
+	leader.reservationAdmissionMu.Lock()
+	hold := leader.admission.add(command{Op: opReserve, SandboxID: "sb-held", OwnerNodeID: "wkr-held", IncarnationID: "inc-sb-held", Spec: spec})
+	leader.reservationAdmissionMu.Unlock()
+	refused("wkr-held", "wkr-held has 1 create on its way to it")
+	leader.settleHold(hold, outcomeSettled) // raft never took it: the create failed
+	worker("wkr-held", true)
+	if res, err := leader.DeleteNode(ctx, "wkr-held", false); err != nil || !res.Denied {
+		t.Fatalf("delete once its create failed = %+v %v", res, err)
+	}
+
+	// The count fails (this term's barrier did not run): the delete gets
+	// that error and writes nothing. The hook and the term are set under
+	// the admission lock, the only place either is read.
+	barrierErr := errors.New("barrier failed")
+	leader.reservationAdmissionMu.Lock()
+	term := leader.admission.term
+	leader.admission.term = 0
+	leader.admissionBarrierHook = func() error { return barrierErr }
+	leader.reservationAdmissionMu.Unlock()
+	worker("wkr-err", true)
+	if _, err := leader.DeleteNode(ctx, "wkr-err", false); !errors.Is(err, barrierErr) || leader.IsNodeDenied("wkr-err") {
+		t.Fatalf("delete with a failed count = %v (denied %v), want the barrier's error and no deny", err, leader.IsNodeDenied("wkr-err"))
+	}
+	leader.reservationAdmissionMu.Lock()
+	leader.admissionBarrierHook = nil
+	leader.admission.term = term
+	leader.reservationAdmissionMu.Unlock()
+
+	// A dead worker with a create reserved on it goes without force.
+	worker("wkr-dead", false)
+	reserve("sb-dead", "wkr-dead")
+	if res, err := leader.DeleteNode(ctx, "wkr-dead", false); err != nil || !res.Denied {
+		t.Fatalf("delete a dead worker with a create on its way = %+v %v", res, err)
+	}
+}
+
+func TestStillServingWords(t *testing.T) {
+	for _, tc := range []struct {
+		owned, inFlight int
+		want            string
+	}{
+		{3, 0, "wkr owns 3"},
+		{3, 2, "wkr owns 3"},
+		{0, 1, "wkr has 1 create on its way to it"},
+		{0, 2, "wkr has 2 creates on their way to it"},
+	} {
+		if got := stillServing("wkr", tc.owned, tc.inFlight); got != tc.want {
+			t.Errorf("stillServing(%d, %d) = %q, want %q", tc.owned, tc.inFlight, got, tc.want)
+		}
 	}
 }

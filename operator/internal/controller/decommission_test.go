@@ -495,14 +495,33 @@ func TestDecommissionWaitsForCreatesOnTheirWay(t *testing.T) {
 	if res.RequeueAfter != createsInFlightPoll {
 		t.Fatalf("requeue %s, want %s", res.RequeueAfter, createsInFlightPoll)
 	}
+	g.api.mu.Lock()
+	cordons := len(g.api.cordoned)
+	g.api.mu.Unlock()
+	if cordons != 1 {
+		t.Fatalf("%d cordons, want the one that started the window", cordons)
+	}
+
+	// Looked at again 5 s later: it reads as cordoned now, so it is not
+	// cordoned again (each cordon is a Raft entry), and it still waits.
+	set(aerolapi.Node{Alive: true, Drained: true, CreatesInFlight: 1})
+	g.now = g.now.Add(createsInFlightPoll)
+	g.reconcile(n.Name)
+	kept("a create still on its way")
+	g.api.mu.Lock()
+	cordons = len(g.api.cordoned)
+	g.api.mu.Unlock()
+	if got := g.node(n.Name); cordons != 1 || passes != 0 || got.Status.State != v1.StateDraining || !strings.Contains(got.Status.Reason, "1 create on its way to it") {
+		t.Fatalf("second look: %d cordons, %d passes, %s (%s); want no new cordon, still draining", cordons, passes, got.Status.State, got.Status.Reason)
+	}
 
 	// Both failed: it is empty again, and the moves start at once. The
 	// leader still counts one create in its pass.
-	set(aerolapi.Node{Alive: true})
+	set(aerolapi.Node{Alive: true, Drained: true})
 	g.now = g.now.Add(createsInFlightPoll)
 	g.reconcile(n.Name)
 	kept("a pass with a create on its way")
-	if got := g.node(n.Name); passes != 1 || got.Status.State != v1.StateDecommissioning || !strings.Contains(got.Status.Reason, "1 creates on their way") {
+	if got := g.node(n.Name); passes != 1 || got.Status.State != v1.StateDecommissioning || !strings.Contains(got.Status.Reason, "1 create on its way to it; it leaves once none is left") {
 		t.Fatalf("after pass %d: %s (%s)", passes, got.Status.State, got.Status.Reason)
 	}
 
