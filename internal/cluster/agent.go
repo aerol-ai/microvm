@@ -3,7 +3,6 @@ package cluster
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -504,44 +503,55 @@ func (a *Agent) OwnerOf(sandboxID string) (OwnerInfo, error) {
 	if !ok {
 		return OwnerInfo{}, ErrUnknownSandbox
 	}
+	return ownerFromLookup(lookup, a.nodeID)
+}
+
+// ownerFromLookup is the owner a placement lookup names, as seen from node
+// self. The epoch rides the placement, which every server version returns.
+func ownerFromLookup(lookup PlacementLookupResponse, self string) (OwnerInfo, error) {
 	if lookup.Orphaned {
 		return OwnerInfo{}, ErrOrphaned
 	}
 	owner := lookup.Owner
-	owner.IsSelf = owner.NodeID == a.nodeID
-	// The epoch rides the placement, which every server version returns.
+	owner.IsSelf = owner.NodeID == self
 	owner.Epoch = lookup.Placement.OwnerEpoch
 	return owner, nil
 }
 
 // OwnerOfName runs the per-owner name lookup (name_key.go) over the control
-// plane's raw placement-by-name endpoint: the owner-qualified key first, then
-// the plain key, accepted only when the placement belongs to ownerRef. The
-// endpoint's raw-key contract is unchanged, so a worker on this binary gets
-// the same answer from a control-plane voter that hasn't upgraded yet.
+// plane's raw placement-by-name endpoint (ownerOfNameByKey). The endpoint's
+// raw-key contract is unchanged, so a worker on this binary gets the same
+// answer from a control-plane voter that hasn't upgraded yet.
 func (a *Agent) OwnerOfName(ownerRef, name string) (string, OwnerInfo, error) {
+	return ownerOfNameByKey(ownerRef, name, a.nodeID, a.lookupPlacementByNameKey)
+}
+
+// ownerOfNameByKey resolves name in ownerRef's namespace through byKey, which
+// reads one raw nameIndex key: the owner-qualified key first, then the plain
+// key, accepted only when the placement belongs to ownerRef.
+func ownerOfNameByKey(ownerRef, name, self string, byKey func(key string) (PlacementLookupResponse, error)) (string, OwnerInfo, error) {
 	ownerRef = strings.TrimSpace(ownerRef)
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", OwnerInfo{}, ErrUnknownSandbox
 	}
 	if key := QualifiedSandboxName(ownerRef, name); key != name {
-		lookup, err := a.lookupPlacementByNameKey(key)
+		lookup, err := byKey(key)
 		if err == nil {
-			return a.ownerFromNameLookup(lookup)
+			return ownerFromNameLookup(lookup, self)
 		}
 		if !errors.Is(err, ErrUnknownSandbox) {
 			return "", OwnerInfo{}, err
 		}
 	}
-	lookup, err := a.lookupPlacementByNameKey(name)
+	lookup, err := byKey(name)
 	if err != nil {
 		return "", OwnerInfo{}, err
 	}
 	if strings.TrimSpace(lookup.Placement.OwnerRef) != ownerRef {
 		return "", OwnerInfo{}, ErrUnknownSandbox
 	}
-	return a.ownerFromNameLookup(lookup)
+	return ownerFromNameLookup(lookup, self)
 }
 
 // OwnerOfNameKey resolves one raw nameIndex key through the control plane.
@@ -550,14 +560,19 @@ func (a *Agent) OwnerOfNameKey(key string) (string, OwnerInfo, error) {
 	if err != nil {
 		return "", OwnerInfo{}, err
 	}
-	return a.ownerFromNameLookup(lookup)
+	return ownerFromNameLookup(lookup, a.nodeID)
 }
 
 func (a *Agent) lookupPlacementByNameKey(key string) (PlacementLookupResponse, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), controlPlaneRequestTimeout)
+	return a.readPlacementByNameKey(context.Background(), placementByNamePath(key, false))
+}
+
+// readPlacementByNameKey is one placement-by-name read on path
+// (placementByNamePath); a 404 is ErrUnknownSandbox.
+func (a *Agent) readPlacementByNameKey(ctx context.Context, path string) (PlacementLookupResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, controlPlaneRequestTimeout)
 	defer cancel()
 	var lookup PlacementLookupResponse
-	path := PublicInternalPlacementByNamePath + base64.RawURLEncoding.EncodeToString([]byte(strings.TrimSpace(key)))
 	if err := a.doControlPlaneJSON(ctx, http.MethodGet, path, path, nil, &lookup); err != nil {
 		if isStatus(err, http.StatusNotFound) {
 			return PlacementLookupResponse{}, ErrUnknownSandbox
@@ -567,13 +582,11 @@ func (a *Agent) lookupPlacementByNameKey(key string) (PlacementLookupResponse, e
 	return lookup, nil
 }
 
-func (a *Agent) ownerFromNameLookup(lookup PlacementLookupResponse) (string, OwnerInfo, error) {
-	if lookup.Orphaned {
-		return lookup.SandboxID, OwnerInfo{}, ErrOrphaned
+func ownerFromNameLookup(lookup PlacementLookupResponse, self string) (string, OwnerInfo, error) {
+	owner, err := ownerFromLookup(lookup, self)
+	if err != nil {
+		return lookup.SandboxID, OwnerInfo{}, err
 	}
-	owner := lookup.Owner
-	owner.IsSelf = owner.NodeID == a.nodeID
-	owner.Epoch = lookup.Placement.OwnerEpoch
 	return lookup.SandboxID, owner, nil
 }
 
@@ -1692,10 +1705,16 @@ func (a *Agent) Close() error {
 }
 
 func (a *Agent) lookupPlacement(ctx context.Context, sandboxID string) (PlacementLookupResponse, bool, error) {
+	return a.readPlacement(ctx, placementPath(sandboxID, false))
+}
+
+// readPlacement is one placement read on path (placementPath); found is false
+// on a 404.
+func (a *Agent) readPlacement(ctx context.Context, path string) (PlacementLookupResponse, bool, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, controlPlaneRequestTimeout)
 	defer cancel()
 	var lookup PlacementLookupResponse
-	err := a.doControlPlaneJSON(reqCtx, http.MethodGet, PublicInternalPlacementPath+sandboxID, PublicInternalPlacementPath+sandboxID, nil, &lookup)
+	err := a.doControlPlaneJSON(reqCtx, http.MethodGet, path, path, nil, &lookup)
 	if err != nil {
 		if isStatus(err, http.StatusNotFound) {
 			return PlacementLookupResponse{}, false, nil

@@ -101,6 +101,12 @@ var (
 	// ownerLeaseServes counts forwards the owner served from its ownership
 	// lease reading without looking the sandbox up (E3b).
 	ownerLeaseServes = expvar.NewInt("aerolvm_cluster_owner_lease_serves_total")
+	// routeLeaderReroutes counts calls the edge routed once more from the
+	// raft leader's copy (leader_lookup.go): the node its forward reached
+	// said "not here", or the edge was named as the owner but holds no row.
+	// Each one costs a leader read and, after a "not here", a second
+	// forward. A rate that keeps rising means routes are often stale.
+	routeLeaderReroutes = expvar.NewInt("aerolvm_cluster_route_leader_reroutes_total")
 
 	// Restart catch-up (catch_up.go). catching_up is 1 from New until the
 	// FSM applies the leader's read index; a node stuck at 1 cannot reach a
@@ -250,6 +256,10 @@ func RecordOwnerCacheHit() { ownerCacheHits.Add(1) }
 // RecordOwnerLeaseServe counts one forward the owner served from its lease
 // reading, with no lookup (E3b).
 func RecordOwnerLeaseServe() { ownerLeaseServes.Add(1) }
+
+// RecordRouteLeaderReroute counts one call routed again from the leader's
+// copy.
+func RecordRouteLeaderReroute() { routeLeaderReroutes.Add(1) }
 
 // RecordOwnerCacheMiss counts one routed call that found no usable entry.
 func RecordOwnerCacheMiss() { ownerCacheMisses.Add(1) }

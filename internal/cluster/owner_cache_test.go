@@ -291,6 +291,7 @@ func TestOwnerCacheMemoryPerEntry(t *testing.T) {
 // The routing counters the router (pkg/api/clusterroute) bumps.
 func TestRouteAndOwnerCacheCounters(t *testing.T) {
 	reqs, hits, misses, retries, notOwner := clusterRouteRequests.Value(), ownerCacheHits.Value(), ownerCacheMisses.Value(), ownerCacheRetries.Value(), ownerCacheNotOwner.Value()
+	reroutes := routeLeaderReroutes.Value()
 	lookup := func(hop string) int64 {
 		v, _ := clusterRouteLookups.Get(hop).(interface{ Value() int64 })
 		if v == nil {
@@ -307,8 +308,12 @@ func TestRouteAndOwnerCacheCounters(t *testing.T) {
 	RecordOwnerCacheMiss()
 	RecordOwnerCacheRetry()
 	RecordOwnerCacheNotOwner()
+	RecordRouteLeaderReroute()
 	if clusterRouteRequests.Value()-reqs != 1 || lookup(RouteHopEdge)-edge != 1 || lookup(RouteHopOwner)-owner != 2 {
 		t.Fatal("route counters did not move")
+	}
+	if routeLeaderReroutes.Value()-reroutes != 1 {
+		t.Fatal("the leader reroute counter did not move")
 	}
 	if ownerCacheHits.Value()-hits != 1 || ownerCacheMisses.Value()-misses != 1 || ownerCacheRetries.Value()-retries != 1 || ownerCacheNotOwner.Value()-notOwner != 1 {
 		t.Fatal("owner cache counters did not move")

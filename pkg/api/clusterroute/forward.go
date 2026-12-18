@@ -55,13 +55,23 @@ type Options struct {
 // package). A forward routed that way carries cluster.HeaderRouteHint, and the
 // node it reaches serves it only when its own lookup says it owns the
 // sandbox. Every other outcome is a 421 "not here", and the edge routes the
-// call once more down the path below.
+// call once more.
+//
+// A forward routed from a lookup carries a token as well, when its body can
+// be sent twice (F7). The lookup may have been answered by a follower that
+// has not applied the latest owner change yet, so the node it names may not
+// hold the sandbox at all, and that node's own lease and lookup can be as
+// stale. So a node never answers a forward that carries a token for a
+// sandbox it holds no row for: it says "not here". A call turned down that
+// way is routed once more from the raft leader's copy
+// (cluster.LeaderReader), and that last forward carries no token: a call is
+// forwarded twice at most, and only a "not here" (nothing ran) sends it
+// again.
 func Wrap(svc *service.Service, opts Options, local http.Handler) http.Handler {
 	key := opts.PathKey
 	if key == "" {
 		key = "id"
 	}
-	write := opts.WriteError
 	idFrom := opts.ID
 	if idFrom == nil {
 		idFrom = func(r *http.Request) string { return r.PathValue(key) }
@@ -80,202 +90,375 @@ func Wrap(svc *service.Service, opts Options, local http.Handler) http.Handler {
 		// A single node routes nothing: its lookups are the Noop's constant
 		// answers, so they are not counted as control-plane reads.
 		_, single := c.(*cluster.Noop)
-		if single && redirectToCell(svc, id, w, r, write) {
+		if single && redirectToCell(svc, id, w, r, opts.WriteError) {
 			return
 		}
-		hop := cluster.RouteHopEdge
-		hint := ""
-		var forwardEpoch uint64
+		rt := &router{svc: svc, c: c, opts: opts, local: local, w: w, r: r, id: id, single: single, hop: cluster.RouteHopEdge}
 		if r.Header.Get(cluster.HeaderForwarded) == "1" {
-			hop = cluster.RouteHopOwner
-			// Take the owner-cache token and drop the header before any
-			// handler runs, so nothing behind this node (a toolbox proxy into
-			// the sandbox) can see the token and forge a "not here".
-			hint = r.Header.Get(cluster.HeaderRouteHint)
+			rt.hop = cluster.RouteHopOwner
+			// Take the route-hint token and drop the header before any
+			// handler runs, so nothing behind this node (a toolbox proxy
+			// into the sandbox) can see the token and forge a "not here".
+			rt.hint = r.Header.Get(cluster.HeaderRouteHint)
 			r.Header.Del(cluster.HeaderRouteHint)
-			forwardEpoch = cluster.ForwardedOwnerEpoch(r.Header)
+			rt.forwardEpoch = cluster.ForwardedOwnerEpoch(r.Header)
 			r.Header.Del(cluster.HeaderOwnerEpoch)
 		} else if !single {
 			cluster.RecordRouteRequest()
 		}
-		lookup := func() {
-			if !single {
-				cluster.RecordRouteLookup(hop)
-			}
-		}
-		cache := cluster.OwnerCacheOf(c) // nil unless worker/ingress with the flag on
-		if hop == cluster.RouteHopEdge && cache != nil && serveFromOwnerCache(c, cache, id, w, r, write) {
-			return
-		}
-
-		// serveLocal hands the request to the local handler, whose answer
-		// for an id with no local row is 404. While this node's placement
-		// view is catching up after a restart that 404 is a guess: the
-		// placement (or the move away from this node) may simply not have
-		// been applied here yet. Serve a row this node holds; for one it
-		// does not, answer 503 + Retry-After instead of a false "gone".
-		serveLocal := func(localID string) {
-			// A sandbox held by the ownership fence may be running on
-			// another node by now: this node could not confirm it still
-			// owns it, so it must not answer for it (I1).
-			if svc.OwnershipFenced(localID) {
-				WriteOwnershipFenced(w, write)
-				return
-			}
-			if !cluster.CaughtUp(c) && !svc.HasLocalSandbox(r.Context(), localID) {
-				WriteNotCaughtUp(w, write)
-				return
-			}
-			local.ServeHTTP(w, r)
-		}
-		// E3b: a forward carrying the edge's owner epoch, which this node's
-		// last authoritative read (the ownership lease) proves it owns at
-		// that same epoch, is served without looking the sandbox up again:
-		// the leader's recent answer and the edge's lookup agree. The edge
-		// already checked the caller's tenant against the placement, and the
-		// local handler scopes by owner again. A read holding a newer epoch
-		// turns a cache-routed forward down, as the lookup below would; every
-		// other case takes the lookup path.
-		if hop == cluster.RouteHopOwner && forwardEpoch != 0 {
-			switch svc.OwnerLeaseCheck(id, forwardEpoch, hint != "", time.Now()) {
-			case service.OwnerLeaseOwned:
-				cluster.RecordOwnerLeaseServe()
-				serveLocal(id)
-				return
-			case service.OwnerLeaseNewer:
-				if hint != "" {
-					writeNotOwner(w, r, hint, write)
-					return
-				}
-			}
-		}
-
-		// An owner-scoped (validated user-token) caller must not learn that
-		// another tenant's sandbox exists through the routing states below — a
-		// 410 (owner died) or a 503 naming the owner node, versus a plain 404
-		// for an unknown id, is an existence oracle (#15). When the global
-		// placement says this id belongs to a different tenant, hand it to the
-		// local handler, which answers 404 via owner scoping, exactly as it
-		// would for an id that does not exist. Operator/unscoped callers
-		// (empty owner) route fleet-wide as before; name-based routes are
-		// already resolved in the caller's own namespace (OwnerOfName).
-		ownerRef, ownerRefKnown := "", false
-		if callerOwner := strings.TrimSpace(service.OwnerRefForCreate(r.Context())); callerOwner != "" {
-			lookup()
-			p, ok := c.PlacementOf(id)
-			if ok && strings.TrimSpace(p.OwnerRef) != callerOwner {
-				if hint != "" {
-					// The edge's entry named the wrong tenant: let the edge's
-					// own lookup give the 404.
-					writeNotOwner(w, r, hint, write)
-					return
-				}
-				local.ServeHTTP(w, r)
-				return
-			}
-			ownerRef, ownerRefKnown = callerOwner, ok
-		}
-		localID := id
-		lookup()
-		owner, err := c.OwnerOf(id)
-		byName := false
-		if errors.Is(err, cluster.ErrUnknownSandbox) && opts.ResolveName {
-			// Per-owner name, resolved in the caller's namespace — the same
-			// one the owner node's resolver uses.
-			lookup()
-			byName = true
-			var resolved string
-			resolved, owner, err = c.OwnerOfName(service.OwnerRefForCreate(r.Context()), id)
-			// The id comes back with an orphan's ErrOrphaned too, and the
-			// delete of one left on a deleted node needs it: the placement
-			// is read by id (destroyAbandoned). Every other error answers
-			// below without looking at the id.
-			if strings.TrimSpace(resolved) != "" {
-				localID = resolved
-			}
-		}
-		if hint != "" && (err != nil || !owner.IsSelf) {
-			// A forward the edge routed from its owner cache, and this node's
-			// lookup does not say it owns the sandbox (or cannot say).
-			// Serving it, or answering 404, 410 or 503, would be the stale
-			// entry answering; the edge looks the sandbox up itself.
-			writeNotOwner(w, r, hint, write)
-			return
-		}
-		if hint != "" && forwardEpoch != 0 && owner.Epoch > forwardEpoch {
-			// The edge's entry predates an owner change: the sandbox moved
-			// away and came back to this node since the edge read it. This
-			// node does own it, but an older epoch is turned down (I2): the
-			// edge drops the entry and routes once more from a fresh lookup,
-			// so its next entry carries the current epoch.
-			writeNotOwner(w, r, hint, write)
-			return
-		}
-		switch {
-		case errors.Is(err, cluster.ErrUnknownSandbox):
-			// Not a cluster-known sandbox: let the local handler answer
-			// (it decides 404, or serves a local-only row).
-			cache.Forget(id)
-			// One minted in another cell is that cell's to answer. Only
-			// the edge says so, and only once its placement view has
-			// caught up: before that, "unknown" is a guess.
-			if hop == cluster.RouteHopEdge && cluster.CaughtUp(c) && redirectToCell(svc, id, w, r, write) {
-				return
-			}
-			serveLocal(localID)
-			return
-		case errors.Is(err, cluster.ErrOrphaned):
-			// The owner died and was evicted; the placement points nowhere.
-			cache.Forget(id)
-			if opts.Destroy && destroyAbandoned(c, localID, w, r, serveLocal) {
-				return
-			}
-			write(w, http.StatusGone, "sandbox owner died; placement orphaned (manual recovery required)")
-			return
-		case err != nil:
-			// A transient lookup failure: retryable, so 503 (v1 used to
-			// return 500 here). Fixed words: the error can name a server's
-			// internal URL.
-			WriteLookupFailed(w, write, opts.Logger, OwnerLookup, id, err)
-			return
-		}
-		if owner.IsSelf {
-			cache.Forget(id)
-			serveLocal(localID)
-			return
-		}
-		if cluster.NodeDeleted(c, owner.NodeID) {
-			// The placement still names a node an operator deleted: the
-			// leader is handing its sandboxes off. Nothing there can serve
-			// the call, so it is never forwarded (abandoned.go).
-			cache.Forget(id)
-			if opts.Destroy && destroyAbandoned(c, localID, w, r, serveLocal) {
-				return
-			}
-			writeOwnerDeleted(w, write)
-			return
-		}
-		if owner.APIURL == "" && owner.InternalURL == "" {
-			// Placement says a peer owns it, but no forwarding URL has
-			// surfaced yet (gossip lag, peer mid-boot).
-			WriteOwnerAddressUnknown(w, write, opts.Logger, id, owner.NodeID)
-			return
-		}
-		if r.Header.Get("X-Cluster-Forwarded") == "1" {
-			// Already forwarded once and landed here again: a loop, not a
-			// second hop.
-			cluster.RecordOwnerForwardStale()
-			write(w, http.StatusMisdirectedRequest, "cluster: forwarding loop detected")
-			return
-		}
-		if !byName {
-			// Only id lookups are cached: a name is per tenant and can be
-			// reused, and the owner re-checks every entry anyway.
-			cache.Put(id, owner, ownerRef, ownerRefKnown)
-		}
-		r = r.WithContext(cluster.ContextWithOwnerEpoch(r.Context(), owner.Epoch))
-		c.ForwardHTTP(cluster.Endpoint{NodeID: owner.NodeID, InternalURL: owner.InternalURL, APIURL: owner.APIURL}, w, r)
+		rt.cache = cluster.OwnerCacheOf(c) // nil unless worker/ingress with the flag on
+		rt.serve()
 	})
+}
+
+// router carries one call through Wrap.
+type router struct {
+	svc    *service.Service
+	c      cluster.Client
+	opts   Options
+	local  http.Handler
+	w      http.ResponseWriter
+	r      *http.Request
+	id     string
+	single bool
+	hop    string
+	// hint is the route-hint token of a forward this node received: "" on
+	// the edge, and on a forward the edge cannot send again. A "not here"
+	// echoes it.
+	hint         string
+	forwardEpoch uint64
+	cache        *cluster.OwnerCache
+}
+
+// serve routes the call: from the owner cache when it has an entry, else from
+// a lookup, and then once more from the leader's copy when the forward came
+// back "not here", this node, named as the owner, holds no row, or a delete's
+// lookup did not know the id.
+func (rt *router) serve() {
+	again := false
+	if rt.hop == cluster.RouteHopEdge && rt.cache != nil {
+		switch serveFromOwnerCache(rt.c, rt.cache, rt.id, rt.w, rt.r, rt.opts.WriteError) {
+		case cacheServed:
+			return
+		case cacheTurnedDown:
+			again = true
+		}
+	}
+	if !again && rt.hop == cluster.RouteHopOwner && rt.serveFromLease() {
+		return
+	}
+	if !again {
+		again = rt.route(false)
+	}
+	if again {
+		cluster.RecordRouteLeaderReroute()
+		rt.route(true)
+	}
+}
+
+// cacheRouted reports whether the edge routed this forward from its owner
+// cache, rather than from a lookup it had just made.
+func (rt *router) cacheRouted() bool {
+	return rt.hint != "" && !routeHintFromLookup(rt.hint)
+}
+
+// serveFromLease is E3b: a forward carrying the edge's owner epoch, which
+// this node's last authoritative read (the ownership lease) proves it owns
+// at that same epoch, is served without looking the sandbox up again: the
+// leader's recent answer and the edge's route agree. The edge already
+// checked the caller's tenant against the placement, and the local handler
+// scopes by owner again. A read holding a newer epoch turns a cache-routed
+// forward down, as the lookup would. It reports whether it answered; every
+// other case takes the lookup path.
+//
+// The reading says what the leader answered when it was taken, every
+// lease/3 (5 s). A sandbox destroyed here since keeps its entry until the
+// next reading, and the same id can meanwhile be placed on another node: in
+// the fu2 run (2026-12-18) the old owner answered three DELETEs 404 from such
+// an entry while the sandbox ran on the new one. So the reading vouches only
+// for a sandbox this node still holds a row for.
+func (rt *router) serveFromLease() bool {
+	if rt.forwardEpoch == 0 {
+		return false
+	}
+	switch rt.svc.OwnerLeaseCheck(rt.id, rt.forwardEpoch, rt.cacheRouted(), time.Now()) {
+	case service.OwnerLeaseOwned:
+		if !rt.svc.HasLocalSandbox(rt.r.Context(), rt.id) {
+			return false
+		}
+		cluster.RecordOwnerLeaseServe()
+		rt.serveLocal(rt.id)
+		return true
+	case service.OwnerLeaseNewer:
+		if rt.cacheRouted() {
+			writeNotOwner(rt.w, rt.r, rt.hint, rt.opts.WriteError)
+			return true
+		}
+	}
+	return false
+}
+
+// serveLocal hands the request to the local handler, whose answer for an id
+// with no local row is 404. While this node's placement view is catching up
+// after a restart that 404 is a guess: the placement (or the move away from
+// this node) may simply not have been applied here yet. Serve a row this
+// node holds; for one it does not, answer 503 + Retry-After instead of a
+// false "gone".
+func (rt *router) serveLocal(localID string) {
+	// A sandbox held by the ownership fence may be running on another node
+	// by now: this node could not confirm it still owns it, so it must not
+	// answer for it (I1).
+	if rt.svc.OwnershipFenced(localID) {
+		WriteOwnershipFenced(rt.w, rt.opts.WriteError)
+		return
+	}
+	if !cluster.CaughtUp(rt.c) && !rt.svc.HasLocalSandbox(rt.r.Context(), localID) {
+		WriteNotCaughtUp(rt.w, rt.opts.WriteError)
+		return
+	}
+	rt.local.ServeHTTP(rt.w, rt.r)
+}
+
+// countLookup counts one control-plane read made for this call.
+func (rt *router) countLookup() {
+	if !rt.single {
+		cluster.RecordRouteLookup(rt.hop)
+	}
+}
+
+// reads is where one routing pass reads the placement.
+type reads struct {
+	placementOf func() (cluster.Placement, bool)
+	ownerOf     func() (cluster.OwnerInfo, error)
+	ownerOfName func(ownerRef, name string) (string, cluster.OwnerInfo, error)
+}
+
+// readsFor is the first pass's reads, from whichever server answers, or with
+// fromLeader the leader's, where one read answers both the tenant check and
+// the owner. A client with no leader reads (Noop, a test stub) uses its usual
+// ones on both passes.
+func (rt *router) readsFor(fromLeader bool) reads {
+	lr, ok := rt.c.(cluster.LeaderReader)
+	if !fromLeader || !ok {
+		return reads{
+			placementOf: func() (cluster.Placement, bool) {
+				rt.countLookup()
+				return rt.c.PlacementOf(rt.id)
+			},
+			ownerOf: func() (cluster.OwnerInfo, error) {
+				rt.countLookup()
+				return rt.c.OwnerOf(rt.id)
+			},
+			ownerOfName: func(ownerRef, name string) (string, cluster.OwnerInfo, error) {
+				rt.countLookup()
+				return rt.c.OwnerOfName(ownerRef, name)
+			},
+		}
+	}
+	ctx := rt.r.Context()
+	rt.countLookup()
+	p, owner, err := lr.LeaderOwnerOf(ctx, rt.id)
+	return reads{
+		placementOf: func() (cluster.Placement, bool) {
+			return p, err == nil || errors.Is(err, cluster.ErrOrphaned)
+		},
+		ownerOf: func() (cluster.OwnerInfo, error) { return owner, err },
+		ownerOfName: func(ownerRef, name string) (string, cluster.OwnerInfo, error) {
+			rt.countLookup()
+			return lr.LeaderOwnerOfName(ctx, ownerRef, name)
+		},
+	}
+}
+
+// route routes the call from one reading of the placement: any server's copy
+// on the first pass, the leader's with fromLeader. It reports again when the
+// call must be routed once more from the leader's copy: its forward came
+// back "not here" (the target ran nothing and nothing was written), this
+// edge, named as the owner, holds no row, or the reading does not know the
+// id a delete names. A pass fromLeader never does.
+func (rt *router) route(fromLeader bool) (again bool) {
+	w, r, c, opts := rt.w, rt.r, rt.c, rt.opts
+	write := opts.WriteError
+	rd := rt.readsFor(fromLeader)
+	// An owner-scoped (validated user-token) caller must not learn that
+	// another tenant's sandbox exists through the routing states below — a
+	// 410 (owner died) or a 503 naming the owner node, versus a plain 404
+	// for an unknown id, is an existence oracle (#15). When the global
+	// placement says this id belongs to a different tenant, hand it to the
+	// local handler, which answers 404 via owner scoping, exactly as it
+	// would for an id that does not exist. Operator/unscoped callers
+	// (empty owner) route fleet-wide as before; name-based routes are
+	// already resolved in the caller's own namespace (OwnerOfName).
+	ownerRef, ownerRefKnown := "", false
+	if callerOwner := strings.TrimSpace(service.OwnerRefForCreate(r.Context())); callerOwner != "" {
+		p, ok := rd.placementOf()
+		if ok && strings.TrimSpace(p.OwnerRef) != callerOwner {
+			if rt.hint != "" {
+				// The edge's route named the wrong tenant: let the edge's
+				// own lookup give the 404.
+				writeNotOwner(w, r, rt.hint, write)
+				return false
+			}
+			rt.local.ServeHTTP(w, r)
+			return false
+		}
+		ownerRef, ownerRefKnown = callerOwner, ok
+	}
+	localID := rt.id
+	owner, err := rd.ownerOf()
+	byName := false
+	if errors.Is(err, cluster.ErrUnknownSandbox) && opts.ResolveName {
+		// Per-owner name, resolved in the caller's namespace — the same
+		// one the owner node's resolver uses.
+		byName = true
+		var resolved string
+		resolved, owner, err = rd.ownerOfName(service.OwnerRefForCreate(r.Context()), rt.id)
+		// The id comes back with an orphan's ErrOrphaned too, and the
+		// delete of one left on a deleted node needs it: the placement
+		// is read by id (destroyAbandoned). Every other error answers
+		// below without looking at the id.
+		if strings.TrimSpace(resolved) != "" {
+			localID = resolved
+		}
+	}
+	if rt.hint != "" && (err != nil || !owner.IsSelf) {
+		// A forward the edge can send again, and this node's lookup does
+		// not say it owns the sandbox (or cannot say). Serving it, or
+		// answering 404, 410 or 503, would be the edge's stale route
+		// answering; the edge routes the call again.
+		writeNotOwner(w, r, rt.hint, write)
+		return false
+	}
+	if rt.cacheRouted() && rt.forwardEpoch != 0 && owner.Epoch > rt.forwardEpoch {
+		// The edge's entry predates an owner change: the sandbox moved
+		// away and came back to this node since the edge read it. This
+		// node does own it, but an older epoch is turned down (I2): the
+		// edge drops the entry and routes once more, so its next entry
+		// carries the current epoch.
+		writeNotOwner(w, r, rt.hint, write)
+		return false
+	}
+	switch {
+	case errors.Is(err, cluster.ErrUnknownSandbox):
+		// Not a cluster-known sandbox: let the local handler answer
+		// (it decides 404, or serves a local-only row).
+		rt.cache.Forget(rt.id)
+		if !fromLeader && opts.Destroy && rt.hop == cluster.RouteHopEdge && !rt.single {
+			// A delete's 404 means "already gone" to a client, which
+			// then stops tracking the sandbox. The server that answered
+			// may have applied the id's delete but not its creation
+			// again on another node (F7), so the leader confirms first.
+			// Only a delete pays this read: a 404 anywhere else is not
+			// read as "gone", and random ids must not each cost the
+			// leader a read.
+			return true
+		}
+		// One minted in another cell is that cell's to answer. Only
+		// the edge says so, and only once its placement view has
+		// caught up: before that, "unknown" is a guess.
+		if rt.hop == cluster.RouteHopEdge && cluster.CaughtUp(c) && redirectToCell(rt.svc, rt.id, w, r, write) {
+			return false
+		}
+		rt.serveLocal(localID)
+		return false
+	case errors.Is(err, cluster.ErrOrphaned):
+		// The owner died and was evicted; the placement points nowhere.
+		rt.cache.Forget(rt.id)
+		if opts.Destroy && destroyAbandoned(c, localID, w, r, rt.serveLocal) {
+			return false
+		}
+		write(w, http.StatusGone, "sandbox owner died; placement orphaned (manual recovery required)")
+		return false
+	case err != nil:
+		// A transient lookup failure: retryable, so 503 (v1 used to
+		// return 500 here). Fixed words: the error can name a server's
+		// internal URL.
+		WriteLookupFailed(w, write, opts.Logger, OwnerLookup, rt.id, err)
+		return false
+	}
+	if owner.IsSelf {
+		rt.cache.Forget(rt.id)
+		// Named as the owner, but no row here? The reading that named
+		// this node may predate a delete and the id's creation again on
+		// another node, and the local handler would answer 404 for a
+		// sandbox running there (F7). A forward the edge can send again
+		// is turned down, and the edge asks the leader itself. A forward
+		// it cannot send again (no token: an older edge, a body too big
+		// to hold, the edge's last try) is served as before, so it costs
+		// no row read here. So is a sandbox whose row is still to come
+		// (a create in flight, a recreate after failover): the leader
+		// names this node too.
+		recheck := rt.hint != "" || rt.hop == cluster.RouteHopEdge
+		if !fromLeader && !rt.single && recheck && !rt.svc.HasLocalSandbox(r.Context(), localID) {
+			if rt.hint != "" {
+				writeNotOwner(w, r, rt.hint, write)
+				return false
+			}
+			return true
+		}
+		rt.serveLocal(localID)
+		return false
+	}
+	if cluster.NodeDeleted(c, owner.NodeID) {
+		// The placement still names a node an operator deleted: the
+		// leader is handing its sandboxes off. Nothing there can serve
+		// the call, so it is never forwarded (abandoned.go).
+		rt.cache.Forget(rt.id)
+		if opts.Destroy && destroyAbandoned(c, localID, w, r, rt.serveLocal) {
+			return false
+		}
+		writeOwnerDeleted(w, write)
+		return false
+	}
+	if owner.APIURL == "" && owner.InternalURL == "" {
+		// Placement says a peer owns it, but no forwarding URL has
+		// surfaced yet (gossip lag, peer mid-boot).
+		WriteOwnerAddressUnknown(w, write, opts.Logger, rt.id, owner.NodeID)
+		return false
+	}
+	if r.Header.Get("X-Cluster-Forwarded") == "1" {
+		// Already forwarded once and landed here again: a loop, not a
+		// second hop.
+		cluster.RecordOwnerForwardStale()
+		write(w, http.StatusMisdirectedRequest, "cluster: forwarding loop detected")
+		return false
+	}
+	if !byName {
+		// Only id lookups are cached: a name is per tenant and can be
+		// reused, and the owner re-checks every entry anyway.
+		rt.cache.Put(rt.id, owner, ownerRef, ownerRefKnown)
+	}
+	return rt.forward(owner, fromLeader)
+}
+
+// forward sends the call to owner. A forward that may be sent once more (not
+// final, and a body this node can hold) carries a token, and reports again
+// when it comes back "not here" with it: the target ran nothing, nothing was
+// written, and r's body is rewound. The last forward carries none, so
+// whatever it answers is the answer.
+func (rt *router) forward(owner cluster.OwnerInfo, final bool) (again bool) {
+	target := cluster.Endpoint{NodeID: owner.NodeID, InternalURL: owner.InternalURL, APIURL: owner.APIURL}
+	ctx := cluster.ContextWithOwnerEpoch(rt.r.Context(), owner.Epoch)
+	if !final {
+		body, ok, err := replayBody(rt.r)
+		if err != nil {
+			rt.opts.WriteError(rt.w, http.StatusBadRequest, "read request body: "+err.Error())
+			return false
+		}
+		if ok {
+			if caught, _ := sendRerouteable(ctx, rt.c, target, rt.w, rt.r, newLookupRouteHint(), body); !caught {
+				return false
+			}
+			rt.cache.Forget(rt.id)
+			rt.r.Body = body()
+			return true
+		}
+		// A body this node cannot hold for a second send (unsized, or over
+		// maxReplayBody: an upload) goes out once, untokened, as it always
+		// has: the target answers it from its own checks.
+	}
+	rt.c.ForwardHTTP(target, rt.w, rt.r.WithContext(ctx))
+	return false
 }
 
 // redirectToCell answers 421 with the address of the cell a sandbox id was

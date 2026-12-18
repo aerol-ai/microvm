@@ -2,6 +2,7 @@ package clusterroute
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"io"
 	"maps"
@@ -13,24 +14,52 @@ import (
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 )
 
-// The two halves of the owner cache (internal/cluster/owner_cache.go):
-// serveFromOwnerCache is the edge, which forwards from an entry and routes the
-// call again when the target turns it down; writeNotOwner is the target's
-// "not here". Wrap calls both.
+// The two halves of the "not here" answer: sendRerouteable is the edge,
+// which forwards a call it can send again and catches the target's "not
+// here"; writeNotOwner is the target's answer. serveFromOwnerCache routes
+// from an owner-cache entry (internal/cluster/owner_cache.go), and Wrap's
+// lookup path uses the same pair (forward.go).
 
 // maxReplayBody is the largest request body the edge holds so it can send a
-// cache-routed call a second time after a "not here". Calls with a bigger or
-// unsized body (file uploads) skip the cache and take the lookup path, which
-// streams the body as before. Most routed calls (reads, exec, sessions) send
-// no body or a small JSON one.
+// call a second time after a "not here". A call with a bigger or unsized body
+// (a file upload) skips the cache and goes out once from a lookup, streamed
+// as before. Most routed calls (reads, exec, sessions) send no body or a
+// small JSON one.
 const maxReplayBody = 64 << 10
 
-// serveFromOwnerCache forwards r to the owner its cache entry names. It
-// returns true once a response has been written, and false when the caller
-// must route r down the lookup path: no usable entry, a body too big to
-// hold, or the target answered "not here". In the last case r's body has been
-// rewound, so the second send carries the same bytes as the first.
-func serveFromOwnerCache(c cluster.Client, cache *cluster.OwnerCache, id string, w http.ResponseWriter, r *http.Request, write ErrorWriter) bool {
+// lookupRouteHintPrefix starts the token of a forward the edge routed from a
+// lookup it had just made, not from its cache (rand.Text is upper-case
+// base32, so the two cannot be confused). The target needs to tell them
+// apart: its lease may vouch for a fresh lookup with a reading as old as the
+// lease, but for a cache entry, up to 30 s old, only with one under 2 s
+// (service.OwnerLeaseCheck), and it turns down an older epoch (I2) only for
+// a cache entry. A target on an older build reads any token as a cache
+// entry: during a rollout it looks up a little more often, and a call it
+// turns down is routed again from the leader.
+const lookupRouteHintPrefix = "lookup-"
+
+func newLookupRouteHint() string { return lookupRouteHintPrefix + rand.Text() }
+
+func routeHintFromLookup(token string) bool {
+	return strings.HasPrefix(token, lookupRouteHintPrefix)
+}
+
+// cacheResult is what serveFromOwnerCache did with a call.
+type cacheResult int
+
+const (
+	// cacheMiss: no usable entry, or a body too big to hold. r is untouched;
+	// route it from a lookup.
+	cacheMiss cacheResult = iota
+	// cacheServed: a response has been written.
+	cacheServed
+	// cacheTurnedDown: the entry's node said "not here". Nothing was
+	// written and r's body is rewound; route it again from the leader.
+	cacheTurnedDown
+)
+
+// serveFromOwnerCache forwards r to the owner its cache entry names.
+func serveFromOwnerCache(c cluster.Client, cache *cluster.OwnerCache, id string, w http.ResponseWriter, r *http.Request, write ErrorWriter) cacheResult {
 	route, ok := cache.Get(id)
 	if ok {
 		// The entry may skip the tenant check only when it carries the
@@ -48,50 +77,62 @@ func serveFromOwnerCache(c cluster.Client, cache *cluster.OwnerCache, id string,
 	}
 	if !ok {
 		cluster.RecordOwnerCacheMiss()
-		return false
+		return cacheMiss
 	}
 	body, ok, err := replayBody(r)
 	if err != nil {
 		write(w, http.StatusBadRequest, "read request body: "+err.Error())
-		return true
+		return cacheServed
 	}
 	if !ok {
 		cluster.RecordOwnerCacheMiss()
-		return false
+		return cacheMiss
 	}
 	cluster.RecordOwnerCacheHit()
-	token := rand.Text()
-	catcher := &notOwnerCatcher{w: w, token: token, before: w.Header().Clone()}
-	// The attempt gets its own headers (ForwardHTTP marks them), so a retry
-	// starts from exactly the request the client sent.
-	attempt := r.WithContext(cluster.ContextWithOwnerEpoch(cluster.ContextWithRouteHint(r.Context(), token), route.Epoch))
-	attempt.Header = r.Header.Clone()
-	attempt.Body = body()
-	c.ForwardHTTP(route.Endpoint, catcher, attempt)
-	if !catcher.caught {
-		switch catcher.status {
+	ctx := cluster.ContextWithOwnerEpoch(r.Context(), route.Epoch)
+	caught, status := sendRerouteable(ctx, c, route.Endpoint, w, r, rand.Text(), body)
+	if !caught {
+		switch status {
 		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 			// The target could not be reached or could not answer. Pass the
 			// answer on (a retry could run the call twice) and look the
 			// sandbox up next time.
 			cache.Forget(id)
 		}
-		return true
+		return cacheServed
 	}
-	// The target ran nothing. Undo what the attempt left: its response
-	// headers, and the audit mark that a peer will record the call.
+	cache.Forget(id)
+	cluster.RecordOwnerCacheRetry()
+	r.Body = body()
+	return cacheTurnedDown
+}
+
+// sendRerouteable forwards r to target with token as its route hint, under
+// ctx (r's context plus what the forward carries), on its own copy of the
+// client's headers and of the body body returns, so a second send starts
+// from exactly the request the client sent. It reports caught when the
+// target answered "not here" with this token: the target ran nothing, the
+// headers the attempt left are undone, the audit mark that a peer records
+// the call is cleared, and nothing reached w. Otherwise the target's answer
+// went to w as it came, and status is its final status.
+func sendRerouteable(ctx context.Context, c cluster.Client, target cluster.Endpoint, w http.ResponseWriter, r *http.Request, token string, body func() io.ReadCloser) (caught bool, status int) {
+	catcher := &notOwnerCatcher{w: w, token: token, before: w.Header().Clone()}
+	attempt := r.WithContext(cluster.ContextWithRouteHint(ctx, token))
+	attempt.Header = r.Header.Clone()
+	attempt.Body = body()
+	c.ForwardHTTP(target, catcher, attempt)
+	if !catcher.caught {
+		return false, catcher.status
+	}
 	h := w.Header()
 	clear(h)
 	maps.Copy(h, catcher.before)
 	auditlog.ClearForwarded(r.Context())
-	cache.Forget(id)
-	cluster.RecordOwnerCacheRetry()
-	r.Body = body()
-	return false
+	return true, 0
 }
 
-// writeNotOwner answers a cache-routed forward this node will not serve:
-// 421 with the request's token in cluster.HeaderNotOwner.
+// writeNotOwner answers a forward that carries a route-hint token and that
+// this node will not serve: 421 with the token in cluster.HeaderNotOwner.
 func writeNotOwner(w http.ResponseWriter, r *http.Request, token string, write ErrorWriter) {
 	cluster.RecordOwnerCacheNotOwner()
 	// This node runs nothing; the edge routes the call again and the node
