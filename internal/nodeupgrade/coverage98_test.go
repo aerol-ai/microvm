@@ -861,7 +861,8 @@ func TestCoverage98CopyStopsWhenCanceled(t *testing.T) {
 
 // cancelAfter is canceled after after Err checks. Done stays open so a
 // query is not abandoned before the caller's own check. calls is atomic:
-// the child and database/sql call Err from goroutines of their own.
+// Err is not only called on the test's goroutine (the child context's
+// watcher calls it once done closes).
 type cancelAfter struct {
 	context.Context
 	after int64
