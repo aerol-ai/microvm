@@ -35,6 +35,9 @@ func (h *handlers) clusterGetNode(w http.ResponseWriter, r *http.Request) {
 		writeNodeError(w, err)
 		return
 	}
+	// As in clusterMembers: the recent creates are the placing server's,
+	// and no reader of this answer counts load.
+	detail.Capacity.Admitting = nil
 	apihttp.WriteJSON(w, http.StatusOK, detail)
 }
 

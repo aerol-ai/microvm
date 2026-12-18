@@ -18,6 +18,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/service"
+	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
@@ -540,4 +541,28 @@ func peerRequest(nodeID, role string) *http.Request {
 	}
 	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{DNSNames: names}}}
 	return r.WithContext(context.WithValue(r.Context(), clusterPeerNodeIDContextKey{}, nodeID))
+}
+
+// A member's recent creates (Snapshot.Admitting) are for the placing
+// server's own count: neither the members list, which every agent fetches,
+// nor a node's detail carries them, and the rest of the heartbeat stays.
+func TestMemberAnswersLeaveOutRecentCreates(t *testing.T) {
+	heartbeat := capacity.Snapshot{CPUBudget: 24, ReservedCPU: 4,
+		Admitting: []capacity.AdmittingReservation{{ID: "sb-recent-create", CPU: 4}}}
+	stub := newNodeStub()
+	stub.members = []cluster.Member{{NodeID: "wkr-1", Alive: true, Capacity: heartbeat}}
+	stub.detail = cluster.NodeDetail{Member: cluster.Member{NodeID: "wkr-1", Capacity: heartbeat}}
+	mux := nodeRoutesMux(t, stub)
+	for _, path := range []string{"/v1/cluster/members", "/v1/cluster/nodes/wkr-1"} {
+		rr := serve(mux, http.MethodGet, path)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d %s", path, rr.Code, rr.Body.String())
+		}
+		if body := rr.Body.String(); strings.Contains(body, "admitting") || strings.Contains(body, "sb-recent-create") || !strings.Contains(body, `"reserved_cpu":4`) {
+			t.Fatalf("GET %s = %s, want the heartbeat without its recent creates", path, body)
+		}
+	}
+	if got := stub.members[0].Capacity.Admitting; len(got) != 1 {
+		t.Fatalf("the cluster's own member record lost its list: %+v", got)
+	}
 }

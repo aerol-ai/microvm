@@ -1393,7 +1393,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		if exists && existing.IsReserved() {
 			// The reservation's pending load was released above, and the
 			// owner's next heartbeat has not been taken yet.
-			f.recordUnreportedLocked(cmd.OwnerNodeID, spec)
+			f.recordUnreportedLocked(cmd.OwnerNodeID, cmd.SandboxID, spec)
 		}
 		return nil
 	case opReserve:
@@ -1635,7 +1635,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 			// count: a WASM migrate reassigns to the node that already
 			// holds the sandbox.
 			if !wasReserved && ownerChanged {
-				f.recordUnreportedLocked(cmd.OwnerNodeID, existing.Spec)
+				f.recordUnreportedLocked(cmd.OwnerNodeID, cmd.SandboxID, existing.Spec)
 			}
 			return reassignApplyResult{Changed: ownerChanged}
 		}
@@ -3012,12 +3012,12 @@ func (f *placementFSM) validateHostPortAvailableLocked(sandboxID string, port in
 // ledger. It runs on every server and on log replay; a replayed entry is
 // counted until the owner's next heartbeat, which is over-counting, the safe
 // direction.
-func (f *placementFSM) recordUnreportedLocked(owner string, spec *models.CreateSandboxRequest) {
+func (f *placementFSM) recordUnreportedLocked(owner, sandboxID string, spec *models.CreateSandboxRequest) {
 	u := f.unreported.Load()
 	if u == nil || owner == "" {
 		return
 	}
-	u.record(owner, capacityRequestFromSpec(spec))
+	u.recordFor(owner, sandboxID, capacityRequestFromSpec(spec))
 }
 
 func (f *placementFSM) claimPendingReservationLocked(sandboxID string, p Placement) {
@@ -3717,10 +3717,16 @@ type heldReservation struct {
 // an expired one, another owner or size) is counted again, which can only
 // over-count. Holds for the same sandbox, owner and incarnation are one
 // create sent twice and count once.
-func (f *placementFSM) admissionPendingLoad(now int64, owners []string, held []heldReservation) (map[string]capacity.Request, map[string]map[string]int, map[string]int) {
+//
+// Less the claims each owner's heartbeat lists as admitting
+// (capacity_admitting.go), whose IDs it returns for the unreported ledger
+// to skip. Holds are added in full: a hold is a reservation not applied
+// yet, so no worker has admitted it.
+func (f *placementFSM) admissionPendingLoad(now int64, owners []string, held []heldReservation, admitting map[string][]capacity.AdmittingReservation) (map[string]capacity.Request, map[string]map[string]int, map[string]int, map[string][]string) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	load, runtimes := f.pendingReservationLoadByNodeLocked(now)
+	claimed := f.subtractAdmittedClaimsLocked(load, admitting, now)
 	counts := make(map[string]int, len(owners))
 	for _, owner := range owners {
 		if _, ok := counts[owner]; !ok {
@@ -3733,7 +3739,7 @@ func (f *placementFSM) admissionPendingLoad(now int64, owners []string, held []h
 			counts[h.OwnerNodeID]++
 		}
 	})
-	return load, runtimes, counts
+	return load, runtimes, counts, claimed
 }
 
 // forEachUncountedHoldLocked calls fn once per create in held that the

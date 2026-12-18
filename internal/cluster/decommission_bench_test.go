@@ -107,7 +107,7 @@ func BenchmarkEvacuatePass(b *testing.B) {
 func withUnreportedLoad(c *Cluster) *Cluster {
 	for _, m := range c.gossip.members() {
 		if m.Role == config.NodeRoleWorker {
-			c.capacityLeases.unreported.record(m.NodeID, capacity.Request{CPU: 1, MemoryMB: 128, Runtime: models.RuntimeDocker})
+			c.capacityLeases.unreported.recordFor(m.NodeID, "", capacity.Request{CPU: 1, MemoryMB: 128, Runtime: models.RuntimeDocker})
 		}
 	}
 	return c
