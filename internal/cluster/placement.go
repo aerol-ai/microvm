@@ -1159,6 +1159,23 @@ func (c *Cluster) admitReservationCommand(cmd command) error {
 			}
 		}
 	}
+	// A cordoned node takes no new create. Placement skips it, but a
+	// router may have picked it just before the cordon applied; the leader
+	// refuses that one here, so the create retries on another worker (503,
+	// Retry-After). This runs under the admission lock, which a
+	// decommission pass's count of the creates on their way to the node
+	// takes too (createsInFlight): every create is held or applied when it
+	// counts, or refused, and the node is not deleted under one. A resend
+	// of a create reserved before the cordon was dropped above: it is the
+	// same create, already counted. One FSM read lock per reservation.
+	for _, r := range reservations {
+		if c.fsm.isNodeDrained(r.OwnerNodeID) {
+			err := refuseOnWorker(reservationRefusedNodeCordoned, r, capacityRequestFromSpec(r.Spec).Labels,
+				fmt.Errorf("%w: the chosen worker is cordoned", ErrNoPlacementTarget))
+			c.reportReservationRefusal(err)
+			return err
+		}
+	}
 	templateIDs := make([]string, 0, len(reservations))
 	for _, r := range reservations {
 		if r.Spec != nil {

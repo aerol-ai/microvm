@@ -53,6 +53,9 @@ type fakeCluster struct {
 	evacuations int
 	badMember   bool
 	badNode     bool
+	// inFlight is, per node, creates on their way to it; each node GET
+	// lowers it by one, as a create finishes.
+	inFlight map[string]int
 }
 
 func newFakeCluster(t *testing.T) *fakeCluster {
@@ -290,6 +293,10 @@ func (f *fakeCluster) serveNode(w http.ResponseWriter, r *http.Request, rest str
 		detail["sandboxes_owned"] = len(owned)
 		detail["sandboxes_running"] = running
 		detail["running_known"] = !f.unknown[id]
+		if n := f.inFlight[id]; n > 0 {
+			detail["creates_in_flight"] = n
+			f.inFlight[id] = n - 1
+		}
 		if limit, _ := strconv.Atoi(r.URL.Query().Get("sandboxes")); limit > 0 {
 			ids := append([]string(nil), owned...)
 			sort.Strings(ids)
@@ -519,6 +526,24 @@ func TestDrainWaitsUntilNothingRuns(t *testing.T) {
 	}
 	if !f.cordoned["wkr-2"] {
 		t.Fatal("drain did not cordon")
+	}
+}
+
+// A node with nothing running yet, but creates on their way to it, is not
+// drained: each becomes a sandbox there within seconds, and a node deleted
+// next cut them off (live, EKS, 2026-12-18: five creates got a 502).
+func TestDrainWaitsForCreatesOnTheirWay(t *testing.T) {
+	h, f := standardFleet(t)
+	f.running["wkr-2"] = 0
+	f.inFlight = map[string]int{"wkr-2": 2}
+	if code := h.run("drain", "wkr-2", "--timeout", "1m"); code != exitOK {
+		t.Fatalf("drain = %d %q", code, h.stderr.String())
+	}
+	if h.stdout.String() != "node/wkr-2 cordoned\nnode/wkr-2 drained\n" || !strings.Contains(h.stderr.String(), "0 sandbox(es) left, 1 create(s) on their way") {
+		t.Fatalf("drain output = %q / %q", h.stdout.String(), h.stderr.String())
+	}
+	if f.inFlight["wkr-2"] != 0 {
+		t.Fatalf("drained with %d create(s) on their way", f.inFlight["wkr-2"])
 	}
 }
 

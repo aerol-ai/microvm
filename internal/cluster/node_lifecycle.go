@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/hashicorp/raft"
@@ -84,6 +85,12 @@ type NodeDetail struct {
 	RunningKnown     bool `json:"running_known"`
 	// SandboxIDs lists owned sandboxes, in ID order, up to the read's limit.
 	SandboxIDs []string `json:"sandbox_ids,omitempty"`
+	// CreatesInFlight is how many creates are on their way to the node in
+	// this server's copy of the FSM: live reservations there, not yet
+	// placed or released. The operator keeps a worker's drain window while
+	// one is left, as for a sandbox it owns: the create becomes one. The
+	// leader's evacuate pass makes the final count (createsInFlight).
+	CreatesInFlight int `json:"creates_in_flight"`
 }
 
 // NodeDeleter and NodeDetailer are implemented by Cluster and Agent. Like
@@ -329,7 +336,7 @@ func (c *Cluster) NodeDetail(_ context.Context, nodeID string, sandboxIDLimit in
 		}
 	}
 	member = AnnotateRaftRoles(c, []Member{member})[0]
-	return c.fsm.nodeDetail(member, sandboxIDLimit), nil
+	return c.fsm.nodeDetail(member, sandboxIDLimit, time.Now().Unix()), nil
 }
 
 // departedMember is NodeDetail's record of a node the member list does not
@@ -370,7 +377,7 @@ func (c *Cluster) departedMember(nodeID string) (Member, bool) {
 	return Member{}, false
 }
 
-func (f *placementFSM) nodeDetail(member Member, sandboxIDLimit int) NodeDetail {
+func (f *placementFSM) nodeDetail(member Member, sandboxIDLimit int, now int64) NodeDetail {
 	sandboxIDLimit = min(sandboxIDLimit, maxNodeDetailSandboxIDs)
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -389,6 +396,7 @@ func (f *placementFSM) nodeDetail(member Member, sandboxIDLimit int) NodeDetail 
 			})
 		}
 	}
+	out.CreatesInFlight = f.livePendingReservationCountLocked(member.NodeID, now)
 	out.SandboxesRunning, out.RunningKnown = out.SandboxesOwned, false
 	if !member.CapacityStale && hasCapacitySnapshot(member.Capacity) {
 		out.SandboxesRunning = max(member.Capacity.SandboxesActive-member.Capacity.ParkedSlots, 0)

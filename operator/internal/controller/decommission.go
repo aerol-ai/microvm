@@ -416,14 +416,29 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 			r.recordCounters(n, pod, node)
 			d.Remaining = int32(node.SandboxesOwned)
 		}
-		if (err == nil && node.SandboxesOwned == 0) || aerolapi.IsStatus(err, http.StatusNotFound) {
+		switch {
+		case err == nil && node.SandboxesOwned == 0 && node.CreatesInFlight > 0:
+			// It owns nothing yet, but creates reserved on it before the
+			// cordon are on their way, and each becomes a sandbox it owns:
+			// the window is kept, as for one it owns. Taken for empty, it
+			// was removed under them, and each create got a 502 after its
+			// forward timed out (live, EKS, 2026-12-18: three new workers
+			// the scaler removed seconds after they served, five creates).
+			// A create takes seconds, so it is looked at again soon: one
+			// that failed leaves it empty, and it goes at once.
+			r.setState(n, v1.StateDraining, fmt.Sprintf("drain window until %s; %d creates on their way to it",
+				d.DrainUntil.UTC().Format(time.RFC3339), node.CreatesInFlight))
+			return ctrl.Result{RequeueAfter: createsInFlightPoll}, nil
+		case (err == nil && node.SandboxesOwned == 0) || aerolapi.IsStatus(err, http.StatusNotFound):
 			// Nothing to wait for: it owns nothing, or it never joined
 			// (a worker whose pod never got a machine) and so owns
 			// nothing either. A 404 from a server older than #1880 may
 			// also be a dead worker that still owns sandboxes; the
 			// evacuate's 409 then waits for its deadline (movesEnded).
+			// A server from before creates_in_flight counts none here;
+			// its pass still ends the moves as before.
 			d.DrainUntil = metav1.NewTime(now)
-		} else {
+		default:
 			r.setState(n, v1.StateDraining, "drain window until "+d.DrainUntil.UTC().Format(time.RFC3339))
 			return ctrl.Result{RequeueAfter: min(time.Until(d.DrainUntil.Time)+time.Second, time.Minute)}, nil
 		}
@@ -473,6 +488,14 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 		// The pass's own request says whether it stopped the rest: the
 		// deadline may have passed while it ran.
 		if !res.Done && !(movedAll && run.req.StopRemaining) {
+			if res.CreatesInFlight > 0 && res.RemainingMovable+res.Remaining == 0 {
+				// Nothing left to move, but creates reserved on it before
+				// the cordon have not finished: the leader does not say
+				// Done until they have (a create admitted after the drain
+				// window's read). The deadline still bounds the wait, as
+				// does each reservation's TTL.
+				r.setState(n, v1.StateDecommissioning, fmt.Sprintf("%d creates on their way to it; it leaves once they finish", res.CreatesInFlight))
+			}
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
 		// Done, or the deadline passed with every movable sandbox moved
@@ -549,6 +572,12 @@ func auditExportWaitEnd(pool *v1.WorkerPoolSpec, d *v1.DecommissionStatus, now t
 	}
 	return end
 }
+
+// createsInFlightPoll is how soon a draining worker that owns nothing but
+// has creates on their way to it is looked at again. A create's reservation
+// lasts seconds, a cold image pull a minute or two; the window's own poll
+// (up to a minute) would hold an empty worker long after a create failed.
+const createsInFlightPoll = 5 * time.Second
 
 // awaitAuditExport reports whether the worker's audit export still has to
 // catch up, and when to look again. It does not wait when no export is set

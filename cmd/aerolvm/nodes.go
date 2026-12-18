@@ -71,6 +71,9 @@ type nodeRecord struct {
 	SandboxesRunning int      `json:"sandboxes_running"`
 	RunningKnown     bool     `json:"running_known"`
 	SandboxIDs       []string `json:"sandbox_ids,omitempty"`
+	// CreatesInFlight: creates reserved on the node, not yet placed or
+	// released. A server from before it sends none.
+	CreatesInFlight int `json:"creates_in_flight"`
 }
 
 func (n nodeRecord) role() string {
@@ -649,13 +652,21 @@ func runDrain(ctx context.Context, a *app, args []string) int {
 				}
 			}
 		}
-		if left == 0 {
+		// A create reserved on the node before the cordon becomes a
+		// sandbox there within seconds. Called drained with one on its
+		// way, a node deleted next cut it off, and its caller got a 502.
+		creates := n.rec.CreatesInFlight
+		if left == 0 && creates == 0 {
 			break
 		}
-		a.progress(c, "aerolvm: waiting for node %s: %d sandbox(es) left", name, left)
+		if creates > 0 {
+			a.progress(c, "aerolvm: waiting for node %s: %d sandbox(es) left, %d create(s) on their way", name, left, creates)
+		} else {
+			a.progress(c, "aerolvm: waiting for node %s: %d sandbox(es) left", name, left)
+		}
 		select {
 		case <-waitCtx.Done():
-			return a.fail(c, drainTimeout(name, timeout, left), exitError)
+			return a.fail(c, drainTimeout(name, timeout, left+creates), exitError)
 		case <-time.After(every):
 		}
 	}
