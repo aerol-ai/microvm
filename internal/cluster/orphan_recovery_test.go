@@ -18,20 +18,6 @@ import (
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
-// applyOrFail applies cmd to fsm and fails on an error answer.
-func applyOrFail(t *testing.T, fsm *placementFSM, cmd command) {
-	t.Helper()
-	raw, err := encodeCommand(cmd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := fsm.Apply(&raft.Log{Data: raw}); got != nil {
-		if err, ok := got.(error); ok {
-			t.Fatalf("apply %v: %v", cmd.Op, err)
-		}
-	}
-}
-
 func orphanedRecoveryIDs(fsm *placementFSM) []string {
 	keys, _ := fsm.orphanedRecoveryPage(orphanKey{}, 1000)
 	return keyIDs(keys)
@@ -82,20 +68,25 @@ func applyOrphanAt(t *testing.T, fsm *placementFSM, unix int64, cmd command) {
 // owner again or deleted, and a snapshot restore rebuilds it.
 func TestOrphanedRecoveryIndex(t *testing.T) {
 	fsm := newPlacementFSM()
+	// The backlog sorts by the log's orphan time, then by id. Pin that time.
+	// applyOrFail stamps time.Now, and a hand-back in a later second sorts
+	// after the rows orphaned earlier: the race job crossed that second and
+	// saw sb-c before sb-a.
+	const at int64 = 1_700_000_000
 	recreate := &models.CreateSandboxRequest{Image: "alpine", Failover: &models.Failover{Policy: models.FailoverPolicyRecreate}}
 	plain := &models.CreateSandboxRequest{Image: "alpine"}
 	for _, p := range []struct {
 		id   string
 		spec *models.CreateSandboxRequest
 	}{{"sb-a", recreate}, {"sb-b", recreate}, {"sb-c", recreate}, {"sb-plain", plain}} {
-		applyOrFail(t, fsm, command{Op: opPlace, SandboxID: p.id, OwnerNodeID: "dead", IncarnationID: "inc-" + p.id, Spec: p.spec})
+		applyOrphanAt(t, fsm, at, command{Op: opPlace, SandboxID: p.id, OwnerNodeID: "dead", IncarnationID: "inc-" + p.id, Spec: p.spec})
 	}
 	if got := orphanedRecoveryIDs(fsm); len(got) != 0 {
 		t.Fatalf("placed rows in the backlog: %v", got)
 	}
 	// The owner dies with no room anywhere: every row is orphaned, and the
 	// recreate-policy ones join the backlog.
-	applyOrFail(t, fsm, command{Op: opOrphanOwner, NodeID: "dead"})
+	applyOrphanAt(t, fsm, at, command{Op: opOrphanOwner, NodeID: "dead"})
 	if got := orphanedRecoveryIDs(fsm); !slices.Equal(got, []string{"sb-a", "sb-b", "sb-c"}) {
 		t.Fatalf("after the owner died: %v", got)
 	}
@@ -108,14 +99,15 @@ func TestOrphanedRecoveryIndex(t *testing.T) {
 		t.Fatalf("second page %v end %v", page, end)
 	}
 	// One finds a node; one is deleted.
-	applyOrFail(t, fsm, command{Op: opReassign, SandboxID: "sb-a", OwnerNodeID: "fresh", ExpectedIncarnationID: "inc-sb-a",
+	applyOrphanAt(t, fsm, at, command{Op: opReassign, SandboxID: "sb-a", OwnerNodeID: "fresh", ExpectedIncarnationID: "inc-sb-a",
 		ExpectedOwnerNodeIDSet: true, ReassignCause: reassignCauseFailover})
-	applyOrFail(t, fsm, command{Op: opDelete, SandboxID: "sb-b", ExpectedIncarnationID: "inc-sb-b"})
+	applyOrphanAt(t, fsm, at, command{Op: opDelete, SandboxID: "sb-b", ExpectedIncarnationID: "inc-sb-b"})
 	if got := orphanedRecoveryIDs(fsm); !slices.Equal(got, []string{"sb-c"}) {
 		t.Fatalf("after a recovery and a delete: %v", got)
 	}
-	// A target refusing it for capacity hands it back as an orphan.
-	applyOrFail(t, fsm, command{Op: opReassign, SandboxID: "sb-a", ExpectedIncarnationID: "inc-sb-a",
+	// A target refusing it for capacity hands it back as an orphan. Same
+	// log second as the original orphan, so id order still puts sb-a first.
+	applyOrphanAt(t, fsm, at, command{Op: opReassign, SandboxID: "sb-a", ExpectedIncarnationID: "inc-sb-a",
 		ExpectedOwnerNodeID: "fresh", ExpectedOwnerNodeIDSet: true})
 	if got := orphanedRecoveryIDs(fsm); !slices.Equal(got, []string{"sb-a", "sb-c"}) {
 		t.Fatalf("after a hand-back: %v", got)
