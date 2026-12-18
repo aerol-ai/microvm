@@ -136,13 +136,19 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 	member, known := c.gossip.memberlistMember(nodeID)
 	denied := c.fsm.isNodeDenied(nodeID)
 	owned := c.fsm.ownedCount(nodeID)
-	if !known && !denied && owned == 0 && !c.fsm.isNodeDrained(nodeID) {
+	admitted, joined := c.fsm.admittedNode(nodeID)
+	if !known && !denied && owned == 0 && !c.fsm.isNodeDrained(nodeID) && !joined && !c.inActiveRollout(nodeID) {
 		return NodeDeleteResult{}, ErrUnknownNode
 	}
 	if !denied && !force && member.Alive && owned > 0 {
 		return NodeDeleteResult{}, fmt.Errorf("%w: %s owns %d", ErrNodeStillServing, nodeID, owned)
 	}
-	deny, err := c.writeNodeDeny(ctx, nodeID, member.Role)
+	role := member.Role
+	if role == "" {
+		// Gossip dropped it: the role it joined with.
+		role = admitted.Role
+	}
+	deny, err := c.writeNodeDeny(ctx, nodeID, role)
 	if err != nil {
 		return NodeDeleteResult{}, err
 	}
@@ -168,6 +174,24 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 		NodeID: nodeID, Role: deny.Record.Role, Denied: true, AlreadyDeleted: !deny.Changed,
 		Reassigned: reassigned, Orphaned: orphaned,
 	}, nil
+}
+
+// inActiveRollout reports a node the current rollout still lists.
+//
+// deleteNodeLocal answers "unknown node" only when the cluster keeps no
+// record of the node at all. Gossip drops a dead node within about 5 s and
+// the failover moves what it owned, so a node that joined can look unknown
+// by gossip, placements and drain marks alone. Live, EKS, run fu1
+// (2026-12-18): the operator deleted a lost worker 30 s after its machine
+// died; the delete answered 404, which the operator takes as done, and no
+// deny record was written. The deny record is what takes a deleted node
+// out of the rollout (dropDeletedFromRolloutLocked) and tombstones its key,
+// so the rollout waited for that worker for good ("does not report its FSM
+// op version") and its key stayed admitted. Its admitted join record, or
+// its place in the rollout, now counts as a record.
+func (c *Cluster) inActiveRollout(nodeID string) bool {
+	r, _ := c.fsm.rolloutView()
+	return r != nil && r.Nodes[nodeID] != nil
 }
 
 // deleteServerLocal deletes a Raft server: a deny record, then today's

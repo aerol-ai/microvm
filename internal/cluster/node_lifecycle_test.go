@@ -13,6 +13,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/aerol-ai/microvm/pkg/upgradewire"
 	"github.com/hashicorp/memberlist"
 	"github.com/hashicorp/raft"
 )
@@ -131,6 +132,71 @@ func TestDeleteNodeLeaderPaths(t *testing.T) {
 // key is a tombstone and gossip refuses its ID, so voter auto-join can't
 // add it back. A refused delete writes nothing, a retry reports the record
 // it finds, and the old members route still writes none.
+// Live, EKS, run fu1 (2026-12-18): a worker whose machine died was deleted
+// 30 s later, once gossip had dropped it and the failover had moved its
+// sandboxes. The delete answered "unknown node" and wrote no deny record,
+// so the rollout, which still listed the worker, could never finalize, and
+// the worker's key stayed admitted. A node that joined, or that the
+// rollout lists, is known: the delete denies it, which takes it out of the
+// rollout and tombstones its key. A node with no record at all is still
+// unknown.
+func TestDeleteNodeOfAJoinedNodeGossipDropped(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a raft node")
+	}
+	leader, cleanup := newTestCluster(t, "del-lost", true, nil)
+	defer cleanup()
+	waitForLeader(t, leader, 10*time.Second)
+	stopGossipRefresh(t, leader)
+	ctx := context.Background()
+	stamp := time.Now().UnixNano()
+	_, rec := testJoinToken(t, JoinRoleWorker, stamp, time.Hour, true)
+	worker := func(id string, order int) *RolloutNodeRecord {
+		return &RolloutNodeRecord{NodeID: id, Tier: rolloutTierWorker, Arch: "amd64", State: upgradewire.NodeDone, Version: "v2", Order: order, Batch: 1}
+	}
+	for _, cmd := range []command{
+		putTokenCmd(rec, stamp),
+		admitCmd(rec.ID, "wkr-lost", JoinRoleWorker, testKey("wkr-lost"), stamp),
+		applyCmd("r1", "v2", worker("wkr-lost", 1), worker("wkr-listed", 2), worker("wkr-stays", 3)),
+	} {
+		if err := leader.applyCommand(ctx, cmd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listed := func(id string) bool {
+		r, _ := leader.fsm.rolloutView()
+		return r != nil && r.Nodes[id] != nil
+	}
+	if !listed("wkr-lost") || !listed("wkr-listed") {
+		t.Fatal("the rollout does not list the test nodes")
+	}
+	if _, ok := leader.gossip.memberlistMember("wkr-lost"); ok {
+		t.Fatal("gossip knows the lost worker; the test needs it dropped")
+	}
+
+	res, err := leader.DeleteNode(ctx, "wkr-lost", false)
+	if err != nil || !res.Denied || res.AlreadyDeleted || res.Role != config.NodeRoleWorker {
+		t.Fatalf("delete a joined worker gossip dropped = %+v %v, want denied as a worker", res, err)
+	}
+	if !leader.IsNodeDenied("wkr-lost") || listed("wkr-lost") {
+		t.Fatalf("denied %t, still in the rollout %t; want denied and out", leader.IsNodeDenied("wkr-lost"), listed("wkr-lost"))
+	}
+	if _, ok := leader.fsm.admittedNode("wkr-lost"); ok {
+		t.Fatal("the deleted worker's key is still admitted")
+	}
+
+	// Listed by the rollout only: known too.
+	if res, err := leader.DeleteNode(ctx, "wkr-listed", false); err != nil || !res.Denied {
+		t.Fatalf("delete a node only the rollout lists = %+v %v", res, err)
+	}
+	if listed("wkr-listed") || !listed("wkr-stays") {
+		t.Fatal("the delete took the wrong nodes out of the rollout")
+	}
+	if _, err := leader.DeleteNode(ctx, "nobody", false); !errors.Is(err, ErrUnknownNode) {
+		t.Fatalf("a node with no record = %v, want ErrUnknownNode", err)
+	}
+}
+
 func TestDeleteServerWritesADenyRecord(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts a raft node")
