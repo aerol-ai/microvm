@@ -64,6 +64,10 @@ func (h *handlers) capacity(w http.ResponseWriter, r *http.Request) {
 		// leases, and `aerolvm get nodes` reads it from a server's.
 		if access.Principal.Kind != controlplane.PrincipalNode {
 			snapshot.PrivilegeMode = ""
+			// The creates this node admitted lately, by sandbox ID, of
+			// every tenant on it: for the servers that count its load
+			// (a peer's pull runs as a node or with the operator's PAT).
+			snapshot.Admitting = nil
 		}
 	}
 	apihttp.WriteJSON(w, http.StatusOK, snapshot)

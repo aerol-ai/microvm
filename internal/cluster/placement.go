@@ -181,7 +181,7 @@ func (c *Cluster) selectPlacement(req capacity.Request, opts placementOpts) (Pla
 		recordSchedulerDecision("invalid_topology", 0, map[string]int64{"topology": 1})
 		return PlacementTarget{}, nil, err
 	}
-	f.pending = c.pendingLoadByNode(time.Now().Unix())
+	f.pending = c.pendingLoadCovering(time.Now().Unix(), all)
 	r := f.scan(all)
 	if len(r.candidates) == 0 && f.runcDefaultOnly && !r.runcDefaultSeen {
 		// No worker that could run it gives runc by default: one with a
@@ -1175,8 +1175,10 @@ func (c *Cluster) admitReservationCommand(cmd command) error {
 	now := time.Now().Unix()
 	// Committed pending load plus the ledger's in-flight holds (E2), then the
 	// load promoted or failed over since the owner's last heartbeat (C7).
-	reserved, reservedRuntimes, pendingCounts := c.fsm.admissionPendingLoad(now, owners, c.admission.heldReservations())
-	load := pendingLoad{reserved: reserved, runtimes: reservedRuntimes}
+	// What each owner's heartbeat lists as admitting is counted there only
+	// (capacity_admitting.go).
+	reserved, reservedRuntimes, pendingCounts, admitting := c.fsm.admissionPendingLoadCovering(now, owners, c.admission.heldReservations(), admittingByNode(members))
+	load := pendingLoad{reserved: reserved, runtimes: reservedRuntimes, admitting: admitting}
 	if c.capacityLeases != nil {
 		load.unreported = c.capacityLeases.unreported
 	}

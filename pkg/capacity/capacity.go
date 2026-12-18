@@ -29,6 +29,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 )
 
 // ErrCapacityExceeded is returned by Admit when the host cannot accept a new
@@ -358,6 +359,17 @@ type Snapshot struct {
 	// serve side by side while a pool switches. A peer on an older build
 	// omits it, which the CLI shows as "-". At most 26 bytes a heartbeat.
 	PrivilegeMode string `json:"privilege_mode,omitempty"`
+	// Admitting names creates the Reserved* totals above already hold that
+	// this node admitted within AdmittingWindow, newest first, at most
+	// MaxAdmittingReported (admitting.go). A server that placed one still
+	// counts it as an in-flight reservation, or as load promoted since this
+	// heartbeat was requested; with the list it counts it once, not twice
+	// (internal/cluster capacity_admitting.go). Every entry is in the totals:
+	// a shorter list only leaves some counted twice, as before the field. A
+	// peer that predates it sends none, and is read exactly as before.
+	// Sandbox IDs of every tenant on the node: /v1/capacity keeps it for
+	// node principals and fleet admins only.
+	Admitting []AdmittingReservation `json:"admitting,omitempty"`
 	// SlotPools reports this host's bounded per-sandbox slot pools (slots.go)
 	// and how many slots each has free. Placement skips a peer whose pool for
 	// the request's runtime has no free slot once its in-flight reservations
@@ -582,6 +594,12 @@ type Admitter struct {
 	slotLimit  SlotLimit
 	slotUsed   int
 	slotParked int
+
+	// admittedAt is when a create last admitted each held reservation, for
+	// Snapshot.Admitting (admitting.go). Guarded by mu. now is the clock,
+	// nil for time.Now; tests set it.
+	admittedAt map[string]time.Time
+	now        func() time.Time
 
 	// ownsNoSandboxes marks a cluster server or gateway (SetOwnsSandboxes):
 	// it keeps an admitter, whose snapshot gossip and /v1/capacity read,
@@ -1063,6 +1081,11 @@ func (a *Admitter) admitOnce(sandboxID string, req Request, mode admitMode) (int
 	}
 	a.reservations[sandboxID] = req
 	a.addLocked(sandboxID, req)
+	// A resize re-admits a sandbox that runs already; only a new admission
+	// is a create a server may still hold a reservation for.
+	if mode != admitSameLife {
+		a.noteAdmittedLocked(sandboxID)
+	}
 	return 0, nil
 }
 
@@ -1119,6 +1142,7 @@ func (a *Admitter) releaseLocked(sandboxID string, prior Request) {
 	delete(a.reservations, sandboxID)
 	a.subtractLocked(sandboxID, prior)
 	delete(a.reclaimable, sandboxID)
+	delete(a.admittedAt, sandboxID)
 }
 
 // Reserve records a reservation without running admission checks: the
@@ -1175,6 +1199,8 @@ func (a *Admitter) Snapshot() Snapshot {
 	totalGPUs := a.totalGPUs
 	parkedCPU, parkedMem, parkedDisk, parkedSlots := a.parkedCPU, a.parkedMemMB, a.parkedDiskGB, a.parkedSlots
 	disk := a.disk
+	// Under the same lock as the totals: every entry is in them.
+	admitting := a.admittingLocked()
 	a.mu.Unlock()
 
 	free := 0
@@ -1252,6 +1278,7 @@ func (a *Admitter) Snapshot() Snapshot {
 		ConfidentialKMS:           a.confidentialKMS(),
 		ConfidentialEnvKey:        a.confidentialEnvKey(),
 		PrivilegeMode:             a.host.PrivilegeMode,
+		Admitting:                 admitting,
 		ActualRSSMB:               actualRSS,
 		EffectiveMemoryFreeMB:     effectiveFree,
 		RSSWatermarkMB:            a.rssWatermarkMB(),

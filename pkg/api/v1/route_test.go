@@ -167,7 +167,10 @@ func TestClusterInternalNeedsTheNodePrincipal(t *testing.T) {
 // is not enough. The privilege mode (plan §11) is hidden the same way, but
 // every node keeps it: a worker or gateway, with no fleet-admin role, pulls
 // its peers' capacity for its own leases, and `aerolvm get nodes` would show
-// "-" for every node whose lease came through one.
+// "-" for every node whose lease came through one. The creates the node
+// admitted lately (sandbox IDs of every tenant there) follow the same rule:
+// the servers that count its load pull it as a node or with the operator's
+// PAT.
 func TestCapacityRedactsInventoriesWithoutFleetAdmin(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	st, err := storepkg.Open(filepath.Join(t.TempDir(), "state.db"))
@@ -184,11 +187,14 @@ func TestCapacityRedactsInventoriesWithoutFleetAdmin(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := admitter.Admit("sb-other-tenant", capacity.Request{CPU: 0.5, MemoryMB: 128}); err != nil {
+		t.Fatal(err)
+	}
 	h := &handlers{deps: Deps{Service: svc, Logger: logger}}
 	for name, tc := range map[string]struct {
 		access  controlplane.Access
 		redacts bool
-		mode    bool // privilege_mode shown
+		mode    bool // privilege_mode and admitting shown
 	}{
 		"tenant":       {controlplane.Access{Identity: controlplane.Identity{OwnerRef: "acme"}}, true, false},
 		"fleet viewer": {fleetToken(controlplane.RoleViewer), true, false},
@@ -213,12 +219,15 @@ func TestCapacityRedactsInventoriesWithoutFleetAdmin(t *testing.T) {
 		if got := string(body["privilege_mode"]); (got == `"split"`) != tc.mode {
 			t.Errorf("%s: privilege_mode = %s, want shown=%v", name, got, tc.mode)
 		}
+		if got := string(body["admitting"]); strings.Contains(got, "sb-other-tenant") != tc.mode {
+			t.Errorf("%s: admitting = %s, want shown=%v", name, got, tc.mode)
+		}
 	}
 	// A request with no access at all (an internal call that set none)
 	// gets the tenant's view.
 	rec := httptest.NewRecorder()
 	h.capacity(rec, httptest.NewRequest(http.MethodGet, "/v1/capacity", nil))
-	if strings.Contains(rec.Body.String(), "privilege_mode") {
+	if strings.Contains(rec.Body.String(), "privilege_mode") || strings.Contains(rec.Body.String(), "sb-other-tenant") {
 		t.Errorf("no access: %s", rec.Body.String())
 	}
 }

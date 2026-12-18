@@ -51,20 +51,28 @@ type unreportedNodeLoad struct {
 // unreportedEntry keeps only what placement counts. A full capacity.Request
 // also carries labels and artifact ids that no budget check reads.
 type unreportedEntry struct {
-	seq      uint64
-	cpu      float64
-	memoryMB int
-	diskGB   int
-	gpus     int
-	runtime  string
+	seq uint64
+	// sandboxID names the sandbox, so a heartbeat that lists it as
+	// admitting covers it (capacity_admitting.go). Empty: covered by none.
+	sandboxID string
+	cpu       float64
+	memoryMB  int
+	diskGB    int
+	gpus      int
+	runtime   string
 }
 
 func newUnreportedLoad() *unreportedLoad {
 	return &unreportedLoad{nodes: make(map[string]*unreportedNodeLoad)}
 }
 
-// record adds req to nodeID's unreported load.
+// record adds req to nodeID's unreported load, for no sandbox in particular.
 func (u *unreportedLoad) record(nodeID string, req capacity.Request) {
+	u.recordFor(nodeID, "", req)
+}
+
+// recordFor adds sandboxID's req to nodeID's unreported load.
+func (u *unreportedLoad) recordFor(nodeID, sandboxID string, req capacity.Request) {
 	if u == nil || nodeID == "" {
 		return
 	}
@@ -79,7 +87,7 @@ func (u *unreportedLoad) record(nodeID string, req capacity.Request) {
 		n = &unreportedNodeLoad{}
 		u.nodes[nodeID] = n
 	}
-	e := unreportedEntry{seq: u.seq, cpu: req.CPU, memoryMB: req.MemoryMB, diskGB: req.DiskGB, gpus: req.GPUs, runtime: req.Runtime}
+	e := unreportedEntry{seq: u.seq, sandboxID: sandboxID, cpu: req.CPU, memoryMB: req.MemoryMB, diskGB: req.DiskGB, gpus: req.GPUs, runtime: req.Runtime}
 	n.entries = append(n.entries, e)
 	n.sum.CPU += e.cpu
 	n.sum.MemoryMB += e.memoryMB
@@ -189,6 +197,50 @@ func (u *unreportedLoad) load(nodeID string) (capacity.Request, map[string]int, 
 	return n.sum, n.runtimes, true
 }
 
+// loadCovering is load less what admitting, the node's heartbeat list,
+// covers: of each listed sandbox at most one entry, on each axis at most the
+// listed load (capacity_admitting.go). It re-totals the entries rather than
+// subtract from the sum, as reported does: a sum a hair below the truth
+// would be an under-count. The runtime map is load's, left as it is: slot
+// counts are not what the list covers.
+func (u *unreportedLoad) loadCovering(nodeID string, admitting []capacity.AdmittingReservation) (capacity.Request, map[string]int, bool) {
+	if len(admitting) == 0 {
+		return u.load(nodeID)
+	}
+	if u == nil {
+		return capacity.Request{}, nil, false
+	}
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	n := u.nodes[nodeID]
+	if n == nil {
+		return capacity.Request{}, nil, false
+	}
+	if len(n.entries) == 0 {
+		// A frozen copy keeps sums only (frozen): nothing to match.
+		return n.sum, n.runtimes, true
+	}
+	listed := make(map[string]capacity.AdmittingReservation, len(admitting))
+	for _, r := range admitting {
+		if _, dup := listed[r.ID]; r.ID != "" && !dup {
+			listed[r.ID] = r
+		}
+	}
+	var sum capacity.Request
+	for _, e := range n.entries {
+		load := capacity.Request{CPU: e.cpu, MemoryMB: e.memoryMB, DiskGB: e.diskGB, GPUs: e.gpus}
+		if r, ok := listed[e.sandboxID]; ok && e.sandboxID != "" {
+			load = withoutLoad(load, listedPart(load, r))
+			delete(listed, e.sandboxID)
+		}
+		sum.CPU += load.CPU
+		sum.MemoryMB += load.MemoryMB
+		sum.DiskGB += load.DiskGB
+		sum.GPUs += load.GPUs
+	}
+	return sum, n.runtimes, true
+}
+
 // frozen is each node's load as of now, copied under one read lock, for a
 // reader that looks nodes up many times against members it read once: a
 // decommission pass's view (evacuate_view.go). Looked up live, a heartbeat
@@ -226,6 +278,10 @@ type pendingLoad struct {
 	reserved   map[string]capacity.Request
 	runtimes   map[string]map[string]int
 	unreported *unreportedLoad
+	// admitting is what is left of each node's heartbeat list once the
+	// claims it covers are out of reserved (pendingLoadCovering); of takes
+	// the unreported entries it covers out too. nil: nothing covered.
+	admitting map[string][]capacity.AdmittingReservation
 }
 
 // of returns nodeID's pending load and its per-runtime create counts. The
@@ -233,7 +289,7 @@ type pendingLoad struct {
 func (p pendingLoad) of(nodeID string) (capacity.Request, map[string]int) {
 	req := p.reserved[nodeID]
 	byRuntime := p.runtimes[nodeID]
-	sum, unreported, ok := p.unreported.load(nodeID)
+	sum, unreported, ok := p.unreported.loadCovering(nodeID, p.admitting[nodeID])
 	if !ok {
 		return req, byRuntime
 	}
