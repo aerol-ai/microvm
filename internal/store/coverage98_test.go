@@ -120,9 +120,10 @@ func exerciseStoreCtx(st *Store, auth *sqlAuth, ctx context.Context) {
 // the caller's rows.Err branch runs. Done stays open: closing it would
 // interrupt the query itself instead of the row loop.
 //
-// calls is atomic: database/sql (Rows.awaitDone) and go-sqlite3 each watch
-// a context whose Done is not nil from a goroutine of their own, and call
-// Err there while the test's goroutine calls it too.
+// calls is atomic: database/sql watches a context whose Done is not nil
+// from a goroutine of its own (Rows.awaitDone) and calls Err there when
+// the rows close, while the test's goroutine calls Err too, directly and
+// through go-sqlite3.
 type errAfter struct {
 	context.Context
 	after int64
