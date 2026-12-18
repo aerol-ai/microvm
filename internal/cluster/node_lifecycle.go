@@ -40,7 +40,8 @@ const maxNodeDetailSandboxIDs = 1000
 
 var (
 	// ErrUnknownNode is a delete or read of a node this cluster has no trace
-	// of: not in gossip, not denied, owning nothing, never drained.
+	// of: not in gossip, not denied, owning nothing, never drained; for a
+	// delete also never admitted and not in the rollout (recordedNode).
 	ErrUnknownNode = errors.New("cluster: unknown node")
 	// ErrNodeStillServing refuses to delete a live node that still owns
 	// sandboxes unless the caller forces it: drain it first.
@@ -136,8 +137,13 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 	member, known := c.gossip.memberlistMember(nodeID)
 	denied := c.fsm.isNodeDenied(nodeID)
 	owned := c.fsm.ownedCount(nodeID)
-	admitted, joined := c.fsm.admittedNode(nodeID)
-	if !known && !denied && owned == 0 && !c.fsm.isNodeDrained(nodeID) && !joined && !c.inActiveRollout(nodeID) {
+	recordRole, recorded := c.recordedNode(nodeID)
+	if !known && !denied && owned == 0 && !c.fsm.isNodeDrained(nodeID) && !recorded {
+		if !c.PlacementViewCaughtUp() {
+			// A leader still applying the log may not hold the records
+			// yet, and the operator takes a 404 as done: a 503 it retries.
+			return NodeDeleteResult{}, ErrNotCaughtUp
+		}
 		return NodeDeleteResult{}, ErrUnknownNode
 	}
 	if !denied && !force && member.Alive && owned > 0 {
@@ -146,7 +152,7 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 	role := member.Role
 	if role == "" {
 		// Gossip dropped it: the role it joined with.
-		role = admitted.Role
+		role = recordRole
 	}
 	deny, err := c.writeNodeDeny(ctx, nodeID, role)
 	if err != nil {
@@ -176,7 +182,9 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 	}, nil
 }
 
-// inActiveRollout reports a node the current rollout still lists.
+// recordedNode reports a node the FSM keeps a record of beyond gossip,
+// placements and drain marks: its admitted join record, or its place in
+// the rollout record. The role is the admitted one, else the rollout's.
 //
 // deleteNodeLocal answers "unknown node" only when the cluster keeps no
 // record of the node at all. Gossip drops a dead node within about 5 s and
@@ -187,11 +195,19 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 // deny record was written. The deny record is what takes a deleted node
 // out of the rollout (dropDeletedFromRolloutLocked) and tombstones its key,
 // so the rollout waited for that worker for good ("does not report its FSM
-// op version") and its key stayed admitted. Its admitted join record, or
-// its place in the rollout, now counts as a record.
-func (c *Cluster) inActiveRollout(nodeID string) bool {
-	r, _ := c.fsm.rolloutView()
-	return r != nil && r.Nodes[nodeID] != nil
+// op version") and its key stayed admitted.
+//
+// NodeDetail does not count these records (departedMember): the operator
+// reads its 404 as "not joined yet" (StateJoining) or "may come back"
+// (movesEnded's wait for the deadline), which a long-dead node's admitted
+// record would turn into "not alive" at once.
+func (c *Cluster) recordedNode(nodeID string) (string, bool) {
+	admitted, joined := c.fsm.admittedNode(nodeID)
+	role, listed := c.fsm.rolloutListed(nodeID)
+	if admitted.Role != "" {
+		role = admitted.Role
+	}
+	return role, joined || listed
 }
 
 // deleteServerLocal deletes a Raft server: a deny record, then today's
@@ -357,8 +373,9 @@ func (c *Cluster) NodeDetail(_ context.Context, nodeID string, sandboxIDLimit in
 }
 
 // departedMember is NodeDetail's record of a node the member list does not
-// hold, and false only on the test deleteNodeLocal answers ErrUnknownNode on
-// (the deny record is NodeDetail's own first check).
+// hold, and false on deleteNodeLocal's ErrUnknownNode test without its
+// admitted and rollout records (recordedNode says why the read leaves them
+// out; the deny record is NodeDetail's own first check).
 //
 // Why: memberlist drops a dead node, and the next member refresh (about 5 s)
 // drops it from the list, while the FSM keeps its placements until the
