@@ -1,0 +1,676 @@
+# Managed sandbox plane (BYOC): Aerol runs the control plane, the customer's cloud runs the sandboxes
+
+Status: draft plan for review (2026-12-18). Nothing here is built.
+Every fact about today's code was read on `origin/main` at `c7551530c` and
+cites a file and line. The citations in files changed since were rechecked
+at `55196f15e`. Line numbers can drift by a few lines on newer `main`.
+
+## 1. What we want
+
+Aerol hosts the orchestrator. The customer's sandboxes run on machines in
+the customer's own cloud account. This is the model of managed Kafka "bring
+your own cloud" products and of Daytona BYOC.
+
+What the customer gets:
+
+- No servers to run for the orchestration layer. Aerol runs placement,
+  membership, failover decisions, upgrades, login settings, quotas and
+  billing.
+- Their data stays in their account. Sandbox files, exec and terminal
+  output, env secrets, registry passwords, preview and TCP traffic, images,
+  snapshots, logs and audit events never leave it.
+- Their keys stay in their account. The key that seals their secrets is
+  wrapped by a KMS key they own. Aerol cannot open it.
+- Running sandboxes keep running, and keep answering, when the link to Aerol
+  is down.
+
+What Aerol sees: orchestration metadata (sandbox ids, owners, sizes,
+runtimes, node capacity, versions, placement rows) and usage numbers.
+Section 5.3 lists it field by field.
+
+## 2. Decisions
+
+The first column marks who decides. "Rec." is this plan's recommendation; the
+owner confirms or changes it (Section 11 repeats the open ones as questions).
+
+| # | Decision | Rec. | Why |
+|---|---|---|---|
+| D1 | **Where the server tier runs.** (a) Aerol hosts the Raft servers ("control cell"); the customer runs gateways and workers. (b) The customer runs the whole cell; Aerol only manages it from outside. | (a) | It is what was asked: the orchestrator lives with Aerol. The code already splits servers (Raft, placement) from agents (workers, gateways) that reach the servers over RPC (`internal/cluster/cluster.go:13-19`). (b) is today's EKS stack plus a management agent; it stays available as the self-hosted BYOC it already is. |
+| D2 | **One control cell per customer data plane** (per customer, per region), not one shared Raft for all customers. | yes | Nothing exists above `OwnerRef` (Section 3.4). One cluster is one trust domain: one CA, one PAT, server peers act as admin (`pkg/controlplane/principal.go:135-149`), node principals are `Fleet=true`, and placement has no fence by customer (`internal/cluster/placement.go:104-105`). A shared Raft would need all of that rebuilt in the most fragile code we have. Separate cells need none of it. |
+| D3 | **The control cell runs in the same cloud region as the data plane.** | yes | A create entered at a worker makes at least five sequential calls to the servers (Section 4, G7). At 1 ms (same region, PrivateLink) that is ~5-10 ms. At 40 ms (cross-region) it is 200 ms+, which erases the 22-34 ms WASM and Firecracker create times. |
+| D4 | **Every connection starts in the customer's network** ("outbound only", one TCP port, 443). Aerol never dials in. | yes | This is the rule BYOC buyers ask for. Today servers dial workers in four ways (Section 4, G1), so this needs a link with a reverse channel (Phase 1). |
+| D5 | **The API edge lives in the customer's account.** SDKs, CLI, MCP and the `/daytona`, `/e2b`, `/runloop` facades talk to the customer's gateways. The control cell serves no sandbox routes. | yes | The create body carries plaintext env at the edge (`pkg/api/clustercreate/clustercreate.go:242-262`). Exec, files, sessions and SSH bytes pass through whichever node is the edge (`internal/cluster/forward.go:119-148`). If a server were the edge, those bytes would pass through Aerol. |
+| D6 | **Two key rings.** A *data ring* (customer only, wrapped by the customer's KMS key) on gateways and workers. A *control ring* (Aerol only) on the servers. | yes | Today one shared key ring is required on every node, servers included (`internal/config/config.go:3731-3740`, `:4465-4490`). It seals env, registry auth, mounts, toolbox tokens, egress CA keys and move bundles. With D1 that key would sit in Aerol's cloud. |
+| D7 | **Sandbox tokens and cloud-identity tokens are signed in the data plane**, not by the servers. | yes | Today only servers hold the signing seed (`internal/cluster/fsm_server_signing.go:12-19`). It signs `avmst_` sandbox tokens and seals the cloud-identity keys. A signer in Aerol's cloud could mint a token that opens a customer sandbox, or one the customer's AWS account trusts. |
+| D8 | **A lost link is not a dead fleet.** The control cell must not orphan or move sandboxes because it cannot hear the data plane. | yes | Today the leader moves or orphans a node's sandboxes 30 s after its gossip calls the node dead (`internal/cluster/dead_owner.go:14-27`). A cut link would look like every worker dying at once. Phase 3 adds a brake and a data-plane witness. |
+| D9 | **v1 scope: EKS data planes**, built by the existing one-click stack in a "managed" mode. Runtimes: containerd, gVisor (the EKS default), WASM. Firecracker and VM (non-Kubernetes) data planes come later. | yes | The operator, chart and stack exist and were run live (`packaging/eks/aerolvm-eks.yaml`). Pod mode already fences pods when the ownership lease runs out; the VM path does not yet (TODOS "Enforce the ownership lease when sandboxd is down on a VM", P1). |
+| D10 | **No standing Aerol IAM role in the customer account in v1.** The in-cluster operator pulls desired state over the link. A scoped cross-account role (with ExternalId) for infrastructure changes is a later, opt-in mode. | yes | Banks refuse standing vendor access. Today the stack's only vendor hook is `AdminPrincipalArn`, which grants EKS cluster admin and needs inbound API access (`packaging/eks/aerolvm-eks.yaml:144-153`, `:874-884`). |
+| D11 | **Everything new is opt-in and off by default.** Self-hosted single node and self-hosted clusters behave byte for byte as today. | yes | ROADMAP: the open-source daemon never needs an Aerol account. Cluster code must stay a no-op when cluster mode is off (CLAUDE.md). |
+| D12 | **Open-source vs private split.** The link, the remote mode, the key split, the data-plane signer, the partition brake and the operator/chart/stack changes are open source. The fleet manager, billing, console and control-cell provisioning are private (they grow out of `aerol-ai/microvm-billing`). | yes | Same split the `pkg/controlplane` seam already uses (`pkg/controlplane/controlplane.go:1-11`). A self-hoster can run a "split" cell with their own servers in another VPC, which is useful on its own. |
+
+## 3. What the code has today
+
+### 3.1 Roles and the server/agent split
+
+- Servers run Raft and hold the placement FSM. Workers and ingress nodes run
+  `Agent`: they gossip, take forwards, and send every placement read and
+  write to the servers over authenticated RPC. They hold no FSM
+  (`internal/cluster/cluster.go:13-19`).
+- Once a sandbox is placed on a worker, its state and lifecycle stay there
+  in local SQLite. Calls for it are reverse-proxied to the owner over mTLS
+  (`internal/cluster/cluster.go:21-25`, `internal/cluster/forward.go:167`).
+- Ports: Raft 7000, gossip 7001 (UDP and TCP), internal mTLS 7002, join
+  7003 (`internal/cluster/join.go:71-74`).
+
+This is the split we need. The work is to make it run across two networks
+that trust each other only partly.
+
+### 3.2 The managed seam
+
+- `pkg/controlplane` declares `Validator` (caller tokens), `Reporter`
+  (usage samples), `Admitter` (create gate), `EnforcementFor` /
+  `FleetController` (stop, restore, delete by owner), `Witness` and
+  `AuditExporter` (`pkg/controlplane/controlplane.go:143-291`).
+- `daemon.Run(ctx, logger, makeProvider)` takes a `ProviderFactory`
+  (`pkg/daemon/daemon.go:73`, `:88`). Config comes from `SB_FLEET_ENABLED`,
+  `SB_FLEET_ENDPOINT`, `SB_FLEET_TOKEN`, `SB_FLEET_CONTRACT_REFRESH`
+  (`internal/config/config.go:2429-2452`). `cmd/sandboxd` passes `nil`, so
+  the open-source build is the no-op.
+- The private build is `aerol-ai/microvm-billing` (`cmd/sandboxd-managed`,
+  `internal/avmctl`). It implements validate, report, standing and
+  enforcement against `/api/microvm/contract`, `/api/auth/info` and
+  `/api/microvm/standing`. **It pins `github.com/aerol-ai/microvm v0.5.2`**;
+  `main` is at v0.7.12. The seam has grown since (Admitter, Witness,
+  AuditExporter, roles), so the private build is stale.
+- That build was designed for the vendor-hosted SaaS, where Aerol runs every
+  node. It ships usage through a local fluent-bit sink. Nothing in it opens
+  a link or manages remote machines.
+
+### 3.3 Install and upgrade
+
+- **Operator** (`operator/`): CRDs `AerolCluster` and `AerolNode`. It
+  makes one plain Pod per node; roles are server, gateway (sandboxd role
+  `ingress`) or worker (`operator/internal/controller/podspec.go:183`,
+  `:367-399`). Order: admin secret, Services, server pods, bootstrap on
+  server-0, gateways, workers, upgrade
+  (`operator/internal/controller/cluster_controller.go:111-221`).
+- **No remote control plane.** `servers.count` must be 3 or 5
+  (`cluster_controller.go:234-236`). The API URL is the in-cluster Service
+  (`cluster_controller.go:286-288`). Workers advertise their pod IP. A
+  joining pod proves itself to the operator with its ServiceAccount token;
+  the operator checks it with a TokenReview, then mints a 10-minute join
+  token through the server API with the admin secret it made at bootstrap
+  (`operator/internal/controller/identity.go:30-43`). The TokenReview still
+  works in the customer's cluster; only the mint call has to reach a remote
+  cell.
+- **Upgrades.** Raising `spec.version` makes the operator call the leader's
+  rollout API. The leader marks each node's turn and the operator swaps the
+  pod's images in place, by tag (`operator/internal/controller/upgrade.go:43-111`,
+  `internal/cluster/rollout_operator.go:1-16`). On VMs the leader pushes
+  stage, apply and finalize to each node on 7002
+  (`internal/cluster/rollout_driver.go:1371-1395`).
+- **Version skew.** Servers may be newer than workers until finalize. After
+  it, a worker below the active version gets no placements
+  (`internal/cluster/active_version.go:16-45`). A newer worker may join.
+- **Artifact checks.** `pkg/release` carries metadata, not signatures. Node
+  downloads are checked against `checksums.txt` from the same source. The
+  EKS stack ends with `aerolvm k8s verify --skip-signatures`
+  (`packaging/eks/aerolvm-eks.yaml:1705`). Images are pinned by tag, not
+  digest.
+- **EKS stack.** Builds VPC, EKS, IAM (Pod Identity for Karpenter), and a
+  CodeBuild installer that runs helm. Clean create in ~22-25 min, clean
+  delete in ~17 min (live runs, 2026-11-17).
+
+### 3.4 Tenancy
+
+- `OwnerRef` is the only tenant key: `""` for the operator, `team:<name>`,
+  or an opaque managed account key. It is enforced through `ownerScope()`
+  and `enforceOwner`, which answers 404 to foreign callers
+  (`internal/service/owner_scope.go:22-95`).
+- **Nothing sits above it.** There is no org, account or fleet id. One
+  cluster is one operator. Cluster ID is the CA cert hash
+  (`internal/cluster/join.go:822`).
+- Roles: viewer and runner can be bound to one team; auditor and admin need
+  fleet scope (`pkg/controlplane/permission.go:54-88`). A managed
+  `Validator` can grant only viewer or runner
+  (`pkg/controlplane/principal.go:197-232`). Customer SSO
+  (`SB_IDENTITY_ENABLED`) and a vendor `Validator` cannot run on the same
+  daemon (`pkg/daemon/identity_guard.go:28-40`).
+- Per-team quotas exist (`max_sandboxes`, `max_cpu`, `max_memory_mb`), are
+  decided by the Raft leader in a cluster, and count `team:` owners only
+  (`internal/cluster/fsm_team_quotas.go:72-80`).
+
+### 3.5 Cells
+
+- C16 cells mask a cell number into each sandbox id with a shared key
+  (`internal/service/sandbox_id_cell.go:33-72`). A wrong cell answers 421
+  with `X-Aerolvm-Cell-Endpoint` (`pkg/api/clusterroute/forward.go:282-294`).
+  All five SDKs follow it once and cache it
+  (`sdk/go/internal/apiclient/cells.go`).
+- Good fit for "one customer, several regions": each region is a data
+  plane with its own control cell, and the cells form one federation with a
+  key only that customer's cells share. Not a fit for "route a create to
+  the right customer": creates are not redirected, and the key would be
+  shared across customers.
+
+## 4. What blocks the split today
+
+Each gap names the code that causes it. The phase that closes it is in
+brackets.
+
+**G1. Servers open connections to workers. [Phase 1]**
+
+| Call | Who dials whom | Where |
+|---|---|---|
+| Gossip, both ways | every node to every node, UDP + TCP 7001 | `internal/cluster/gossip.go:609` |
+| Capacity pull, every 5 s, 300 ms quick try then 2 s | every server to every worker | `internal/cluster/capacity_lease.go:15-40`, `client.go:419` |
+| On-demand capacity fetch during a create | leader to target worker | `internal/cluster/capacity_lease_ondemand.go:1-30` |
+| Rollout steps; upgrade prepare | leader to every node | `rollout_driver.go:1371-1395`, `upgrade_prepare.go:52-66` |
+| Evacuate / decommission moves | leader to source and target workers | `decommission.go:540-561` |
+| Audit export status | server to node | `audit_export_status.go:52-66` |
+| Join dial-back on Raft, gossip, internal ports | server to joiner | `join.go:854-900` |
+
+Good news: nearly every HTTP call from a server to a node goes through one
+seam, `PeerDialMember` / `ClientForPeer` (`internal/cluster/client.go:550-554`,
+`peer_dial.go:29-44`). One transport that sends those requests back over a
+connection the node opened fixes most of the list in one place.
+
+**G2. Gossip is also authorization. [Phase 1]**
+The internal listener refuses any peer its own gossip does not see alive
+(`internal/cluster/client.go:410-414`, `internal_server.go:196-208`). Agents
+also find servers through gossip (`internal/cluster/agent.go:2033-2042`).
+Removing gossip between the two networks breaks every worker-to-server call,
+not only the server-to-worker ones. Membership needs a second source: "this
+node has a live link".
+
+**G3. A lost link looks like a dead fleet. [Phase 3]**
+- About 16 s after its last good read, a worker freezes its recreate-policy
+  sandboxes (ownership lease = grace / 2;
+  `internal/cluster/dead_owner.go:22-27`,
+  `internal/service/ownership_lease.go:25-60`).
+- 30 s after gossip calls a node dead, the leader moves its recreate-policy
+  sandboxes and orphans the rest; other nodes then answer 410 for them
+  (`dead_owner.go:14-20`, `:178-330`).
+- On reconnect, the worker claims its orphans back and destroys copies that
+  moved. It heals, but a 1-minute blip on Aerol's side would give customers
+  a minute of 410s and frozen HA sandboxes.
+
+**G4. One key ring on every node. [Phase 4]**
+`SB_CREDENTIAL_ENCRYPTION_KEY` (or its wrapped file) is required on every
+cluster node (`internal/config/config.go:3731-3740`, `:4465-4490`). It seals
+`sandbox_env`, registry auth, mounts, toolbox tokens, the egress inspection
+CA key, snapshot-move bundles, the server signing seed and the
+cloud-identity keys. KMS, Vault and PKCS#11 wrap the per-row keys of
+`cluster_secrets` only; they do not replace this ring for the other rows.
+
+**G5. Servers sign for sandboxes. [Phase 4]**
+Only servers hold the signing seed (`internal/cluster/fsm_server_signing.go:12-19`).
+Owners ask a server to sign sandbox tokens and cloud-identity tokens
+(`internal/cluster/server_signing.go:16-28`).
+
+**G6. The placement FSM holds the redacted create request. [Phase 4]**
+`RedactClusterSecrets` removes env, the registry password and mount
+credentials (`internal/service/cluster_secrets.go:2619-2651`). It keeps the
+image, **command**, name, tags, mount sources and options, egress
+hostnames, custom domains, the registry username, and (for confidential
+sandboxes) the sealed-env ciphertext. The spec rides in the Raft log, capped
+at 4 KiB (`internal/cluster/recovery_replication.go:25`). A command or a tag
+can hold a secret.
+
+**G7. A create makes at least five sequential calls to the servers. [Phase 1 spike, Phase 3]**
+Entered at a worker: select-placement (`internal/cluster/agent.go:605`),
+reserve (`pkg/api/clustercreate/clustercreate.go:480`, then a Raft commit),
+the target's `ReservedSecretBinding` read on the leader
+(`pkg/api/clustercreate/overlap.go:187`), `PlacementOf` for the size check
+(`internal/service/service.go:2926`), and promote (same `overlap.go`, then a
+Raft commit). A recreate-policy create adds an ownership read
+(`requireOwnershipToStart`, `internal/service/service.go:2950`).
+
+**G8. The operator cannot point at remote servers. [Phase 2]**
+See 3.3: fixed server count, in-cluster URLs, a TokenReview-based join.
+
+**G9. Nothing checks signatures on what an upgrade installs. [Phase 0]**
+See 3.3. Today the operator of a cluster upgrades it. In the managed model
+Aerol pushes the version, so the customer must be able to check what runs
+in their account.
+
+**G10. Servers are admin, and nothing keeps them off data routes. [Phase 4]**
+A server peer gets `RoleAdmin` and fleet scope
+(`pkg/controlplane/principal.go:135-149`). Servers take operator tokens
+(`pkg/api/server.go:199`) and no rule refuses sandbox routes on them. Once
+the link lets a server reach a worker, a server could call exec on a
+customer sandbox unless a rule refuses it.
+
+**G11. Usage is not billing-grade. [Phase 7]**
+Samples carry no fleet or node id. The per-sandbox cursor lives in memory, so
+a restart can overlap or skip a window under a different `EventID`
+(`internal/service/usage.go:96-108`, `:170-180`). A failed `Report` drops
+the batch (`usage.go:85-93`).
+
+**G12. The API edge needs the servers to route. [Phase 3]**
+A call for an existing sandbox that lands on a node other than its owner
+costs up to two control-plane lookups unless the owner cache hits
+(`pkg/api/clusterroute/forward.go:139-170`, `internal/cluster/owner_cache.go`).
+Ingress already has a placement feed and keeps routing during a server
+outage, but marks recreate rows "in flux" (`agent_placement_feed.go:19-40`).
+
+## 5. Target design
+
+### 5.1 Picture
+
+```mermaid
+flowchart LR
+  subgraph AEROL["Aerol cloud, region R"]
+    FM["Fleet manager<br/>orgs, billing, versions, console"]
+    LE["Link endpoint<br/>TLS 443"]
+    CC["Control cell for customer A<br/>3 sandboxd servers, Raft"]
+  end
+  subgraph CUST["Customer A account, region R"]
+    OP["aerolvm operator"]
+    GW["Gateways<br/>API, ingress, SSH, signer"]
+    WK["Workers<br/>sandboxes"]
+    KMS["Customer KMS key"]
+  end
+  APP["Customer app, SDK, CLI"] --> GW
+  GW --> WK
+  CUST -- "outbound link only" --> LE
+  LE --> CC
+  FM --> CC
+  GW --> KMS
+  WK --> KMS
+```
+
+### 5.2 Parts
+
+| Part | Where | What it is |
+|---|---|---|
+| Control cell | Aerol, one namespace per customer data plane | 3 `sandboxd` servers in a new `control-only` operator shape: Raft, placement, membership, rollout leader, quotas, token records. No gateways, no workers, no sandbox routes. |
+| Link endpoint | Aerol, per region | A TLS listener on 443 (NLB, and optionally a PrivateLink endpoint service). Routes each link to its control cell by SNI. Can be the servers' own listener. |
+| Fleet manager | Aerol, private | Orgs, data planes, control-cell lifecycle (creates the `AerolCluster`), enrollment tokens, desired versions, billing ingest, standing. Grows out of `microvm-billing`. |
+| Data plane | Customer account | EKS from the stack in managed mode. Operator in remote mode. Gateways (API edge, ingress, SSH gateway, token and identity signer). Workers. Data ring wrapped by the customer's KMS key. |
+| Link | Customer to Aerol | Each gateway and worker keeps one outbound mTLS session to each server of its cell. Requests flow both ways over it. The operator uses plain outbound HTTPS. |
+
+Inside the data plane, gateways and workers gossip with each other as today
+(a gossip pool of their own, with its own key). Worker-to-worker traffic
+(forwards, moves, secret fan-out, audit reads) stays inside the customer's
+VPC. Servers gossip only with servers.
+
+### 5.3 What may cross the link
+
+The link carries the messages below and nothing else. Phase 4 adds a test
+that fails if a sandbox data route can be reached through it.
+
+| Direction | Message | Contents |
+|---|---|---|
+| node to cell | hello, heartbeat | node id, role, version, internal URL, data-plane host |
+| node to cell | capacity push | labels, zone, slots, CPU / memory / disk budget |
+| node to cell | placement calls | reserve, place, promote, delete, ports, custom hostnames, lease reads, owner watcher, placement feed, deny mirror, token mirror, quotas |
+| node to cell | usage | managed-capacity hours; optional per-sandbox samples (no names) |
+| node to cell | audit heads (optional) | hashes only |
+| cell to node | commands | rollout steps, evacuate, drain, upgrade prepare, export status |
+
+Never on the link: env values, registry and mount credentials, exec, file,
+session, PTY, SSH and code-interpreter bytes, preview / TCP / TLS traffic,
+images, templates, snapshots, WASM checkpoints, audit events, sandbox logs,
+signing seeds.
+
+Metadata that does reach Aerol in v1: sandbox ids, owner refs, names (owner
+qualified), sizes, runtimes, image refs, placement rules, failover policy,
+exposed ports, custom hostnames, egress hostnames, and (until Phase 4c) the
+command and tags. This must be stated plainly in the customer docs.
+
+### 5.4 Trust model
+
+Aerol can: decide placement, refuse creates (quota, non-payment), stop the
+link, choose which version runs next, see the metadata above.
+
+Aerol cannot: open the data ring, sign a sandbox or cloud-identity token,
+call a sandbox data route, read anything listed under "never" above.
+
+Aerol still ships the binaries. That risk is reduced, not removed: signed
+releases, digest-pinned images, an approval gate before a data-plane
+upgrade, and a version pin the customer controls (Phase 0 and 7).
+
+### 5.5 Failure behaviour (target)
+
+| Event | Running sandboxes | API calls on them | Creates | Recovery |
+|---|---|---|---|---|
+| Link down < grace | keep running | served from the gateway's placement feed and owner cache | 503 `control_plane_unreachable` + Retry-After | none needed |
+| Link down for the whole data plane, any length | keep running; recreate-policy ones freeze at lease expiry | as above, except frozen ones (503) | 503 | brake holds: nothing orphaned or moved; thaw on reconnect |
+| One worker's link down, data-plane peers see it alive | keep running | served | placed elsewhere | witness says "alive": no move |
+| One worker really dead | gone | 503 then 410 for non-HA; HA ones recreated | placed elsewhere | as today |
+| Control cell quorum lost | as "link down" | as "link down" | 503 | `recover-quorum` runbook |
+
+## 6. Phases
+
+Effort uses the TODOS scale: human / Claude Code, S < 1 week, M 1-3 weeks,
+L > 3 weeks. Every cluster change follows CLAUDE.md: regression test next to
+the file it changes, a PR call-out on split brain, replay safety, leader
+change and single-node behaviour, and a no-op when cluster mode is off.
+
+### Phase 0. Fix first (in parallel with Phase 1)
+
+See Section 7 for the full list. The ones that gate later phases:
+
+1. **Verify what an upgrade installs** (G9). Cosign-verify images in the
+   operator before a swap; pin by digest in `ReleaseImage`
+   (`operator/internal/controller/podspec.go:194`); verify the release
+   signature, not only `checksums.txt`, in `internal/nodeupgrade`. Drop
+   `--skip-signatures` from the EKS stack. File as one issue. human M / CC S.
+2. **Re-pin `microvm-billing` to the current release** and adopt
+   `Admitter`, `Witness` and roles. human S / CC S.
+3. **Live EKS rerun** of the density and slot fixes #1877-#1879 and
+   #1886-#1888, which are untested live. The managed stack builds on them.
+4. **#1793** test images from ECR Public, so the live runs in Phase 8 do
+   not fail on Docker Hub limits. human S / CC S.
+
+### Phase 1. The link
+
+Goal: a node in network B serves a cell whose servers sit in network A,
+with only outbound TCP 443 from B to A.
+
+0. **Spike (one week, first).** Two Docker networks on one machine,
+   iptables allowing only B to A on one port, `tc netem` at 1, 10 and 40 ms.
+   Measure create p50/p99 per runtime with today's code over a plain TCP
+   proxy. The numbers decide whether D3 is a hard rule and whether item 6
+   below is needed before GA.
+1. **Link session** (new `internal/cluster/link*.go`). The node dials each
+   control endpoint over TLS with its node certificate, then opens a
+   multiplexed session (HTTP/2 from `golang.org/x/net`, already a
+   dependency; or a stream multiplexer, chosen in the spike). The server
+   checks the `node:<id>` and role SANs (`internal/cluster/tls.go:98`),
+   registers the session by node id, and pings it every second.
+2. **Reverse dial.** `PeerDialMember` gets a transport whose `DialContext`
+   opens a stream on that node's session when the node is "linked". The
+   existing node-pinned mTLS runs inside the stream, so no handler changes.
+   This fixes the capacity pull, on-demand fetch, rollout, prepare,
+   evacuate and export-status calls together.
+3. **Node-to-server calls ride the same session.** One egress rule, one
+   port.
+4. **Membership from links.** A `MembershipSource` that merges gossip
+   members (servers) and linked members (remote nodes, metadata from the
+   hello). `SetPeerAuthorizer` accepts "gossip alive OR link alive"
+   (`client.go:410-414`). `Agent.controlPlaneMembers` reads linked servers
+   instead of the gossip index (`agent.go:2033-2042`).
+5. **Join without dial-back.** For remote roles, admission waits for the
+   joiner's first link instead of dialing it (`join.go:854-900`). The join
+   answer lists the control endpoints. The gossip key in the answer is the
+   data plane's own, not the servers'.
+6. **Capacity push.** Nodes push their snapshot to every server over the
+   link every 5 s. This removes the 300 ms quick-probe race over a WAN
+   (`capacity_lease.go:15-40`). Keep the pull for flat clusters.
+7. **Fewer create round trips (if the spike says so).** Return the secret
+   binding and the placement row with the reserve answer, so the target
+   skips two reads (G7). This is a boot-path change: use
+   `/touch-create-sandbox` and call out the latency in the PR.
+
+Tests: session auth (wrong node id, wrong role, expired cert, revoked node
+in the deny list), re-dial and backoff, a server restart, a stream limit,
+membership merge, the authorizer table, join with no dial-back. Lab test:
+the spike harness becomes `integration-tests/byoc-lab/` (Docker, no AWS).
+
+Effort: human L / CC M. Exit: lab cell with servers in A and gateways and
+workers in B creates, execs, previews, drains, upgrades and fails over with
+only outbound 443 from B.
+
+### Phase 2. Remote control-plane mode
+
+1. **sandboxd settings.** `SB_CLUSTER_CONTROL_PLANE=remote` and
+   `SB_CLUSTER_CONTROL_ENDPOINTS=...` on gateways and workers. Refuse the
+   server role in remote mode. On servers, `SB_CLUSTER_LINK_LISTEN` and
+   `SB_CLUSTER_SERVE_SANDBOX_ROUTES=false` (D5). Config tests for every
+   refusal.
+2. **Operator, customer side.** `AerolCluster.spec.controlPlane.remote
+   {endpoints, caBundleSecret, enrollmentSecret}`. Skip the server pods and
+   the bootstrap. Allow `servers.count: 0` only in remote mode. Keep the
+   operator's TokenReview check on joining pods
+   (`operator/internal/controller/identity.go:30-43`), but send
+   `MintJoinToken` to the remote cell with the enrollment credential
+   instead of the local admin secret. Point `apiURL` and the rollout calls
+   at the remote endpoint (`cluster_controller.go:286-288`).
+3. **Operator, Aerol side.** A `control-only` shape: servers, the link
+   listener Service, no gateways or worker pools. Validation allows
+   `gateways: 0` and empty `workerPools` only in this shape.
+4. **Chart.** `cluster.controlPlane.remote.*` values; CI renders both modes.
+
+Tests: operator unit tests for both shapes; a two-kind-cluster lab
+(Aerol cluster, customer cluster) joined through a port-forwarded link.
+
+Effort: human M / CC M.
+
+### Phase 3. Partition safety and static stability
+
+1. **Mass-death brake** in `dead_owner.go`. If more than a set share of a
+   cell's workers (default 50 %) go dead inside one window, hold every
+   eviction and orphaning until the share drops. Count it, audit it, alert
+   on it. Same idea as Kubernetes' node-lifecycle controller, which stops
+   evicting in an unhealthy zone.
+2. **Data-plane witness.** Gateways report, over the link, which workers
+   their own gossip sees alive. The leader treats a worker as dead only when
+   its link is gone and the gateways also lose it. If no gateway reports,
+   the brake rule applies. This is the operator's existing
+   "views disagree" idea (`operator/internal/controller/decommission.go`,
+   see #1889) moved into the server.
+3. **A slower clock for remote cells.** A remote-mode default for
+   `SB_DEAD_OWNER_GRACE` (proposal: 120 s, lease 60 s). It trades slower
+   failover for fewer false freezes over a WAN. Document the failover time.
+4. **Serve what can be served.** With the cell unreachable, gateways route
+   calls for existing non-recreate sandboxes from the placement feed and the
+   owner cache (G12). Calls that need a Raft write answer 503
+   `control_plane_unreachable` with Retry-After. `/health` reports the link
+   state without failing liveness.
+5. **#1890** (a late event can act on a new sandbox with the same id):
+   failover recreates with the same id happen more when links flap.
+
+Tests: brake table tests (share, window, recovery), witness tests (link
+dead + witness alive means no move), lab chaos: cut the link for 1 min,
+10 min and 1 h; assert nothing is orphaned, nothing runs twice, exec and
+preview keep working, creates get 503, and everything heals.
+
+Effort: human M / CC M. Fragile area: PR call-outs required.
+
+### Phase 4. Trust split
+
+a. **Two key rings** (D6). Split `s.cipher` users into data-ring rows
+   (env, registry, mounts, toolbox tokens, egress CA, move bundles,
+   `cluster_secrets`, sandbox-token keys, the audit exec-digest HMAC) and
+   control-ring rows (whatever servers must open). In remote mode,
+   `checkClusterCredentialKey` asks each role only for its own ring. The
+   data ring uses `custody=wrapped` with the customer's KMS key; the stack
+   makes the key and a key policy that lets only gateway and worker roles
+   decrypt. Fragile: `/add-store-column` if any row changes shape;
+   migration test from a single-ring cell.
+
+b. **Data-plane signer** (D7). Gateways hold the signing seed, sealed by
+   the data ring, and serve the sign calls that servers serve today
+   (`server_signing.go:16-28`). Servers keep publishing public keys only.
+   Close the TODOS JWKS-staleness item here (P3: a cut-off node serves an
+   old JWKS for up to 30 min), because gateways become the issuer.
+
+c. **Sealed spec** (G6). Store a clear "placement view" (resources,
+   runtime, GPU, placement rule, failover policy, image digest) plus the
+   full redacted spec sealed by the data ring. Only a recreating worker
+   opens it. Check the 4 KiB inline cap. Needs an FSM version gate and a
+   replay test.
+
+d. **Data-route wall** (G10). In remote mode, a request from a server
+   principal is refused on every sandbox data route (toolbox, sessions,
+   files, exec, SSH, preview, logs, snapshot export, WASM migrate). Pin the
+   route list with a test that enumerates routes, in the style of
+   `internal/service/owner_scope_callsites_test.go:92`, so a new route has
+   to choose a side.
+
+e. **Telemetry to Aerol.** An allowlist of `aerolvm_*` metrics with no
+   owner or name labels (`internal/usagemetrics/meter.go:332` and
+   `/debug/vars` `api_list_gate` stay local). Traces to Aerol, if any,
+   drop `url.path` and hash principal ids.
+
+f. **AOCR off** in remote mode unless the registry runs in the customer
+   account (mirror, auto-import, snapshot and template push all send bytes
+   or credentials to `aocr.aerol.ai` today; `internal/config/config.go:2327-2398`).
+
+Effort: human L / CC M. Exit: an automated test proves each "Aerol
+cannot" line in 5.4.
+
+### Phase 5. Fleet manager and control-cell hosting (private)
+
+1. Entities: org, data plane (cloud, region, account id, state), control
+   cell (namespace, version, endpoints), enrollment token, desired version.
+2. Create a control cell: an `AerolCluster` in the `control-only` shape on
+   Aerol's EKS in that region, Raft WAL on io2 (`SB_RAFT_WAL_DIR`, which met
+   the p99 target), a link hostname, a backup schedule.
+3. Issue a one-time enrollment token. The stack trades it for the
+   operator's enrollment credential.
+4. Regional link endpoint: one NLB with TLS passthrough and SNI per cell,
+   plus an optional PrivateLink endpoint service.
+5. Standing and enforcement for BYOC (Section 11, Q5): non-payment blocks
+   creates through `Admitter`; it does not stop or delete sandboxes on the
+   customer's machines unless the contract says so.
+
+Effort: human L / CC L.
+
+### Phase 6. Customer onboarding
+
+1. **EKS stack, managed mode.** New parameters: `EnrollmentToken`
+   (NoEcho), `ControlEndpoint`, optional `PrivateLinkServiceName`,
+   `Domain`. It creates the data-ring KMS key, the optional VPC endpoint,
+   and installs the chart in remote mode. `AdminPrincipalArn` stays empty
+   by default. No vendor role.
+2. **DNS and certificates.** Default: a subzone
+   `<org>.<region>.<aerol domain>` delegated to a Route 53 zone the stack
+   creates in the customer account; cert-manager does DNS-01 there with
+   Pod Identity. The wildcard key never leaves the account. A customer can
+   bring their own domain instead.
+3. **Cloud identity.** The issuer URL is the gateway's hostname. The stack
+   can create the IAM OIDC provider (today neither the stack nor Terraform
+   does).
+4. **SDKs.** No change: the customer sets the API URL to their gateway.
+   Multi-region customers get a cell federation across their own data
+   planes.
+
+Effort: human M / CC S.
+
+### Phase 7. Upgrades, metering, operations
+
+1. **Upgrade waves.** Control cells first, then data planes by ring
+   (internal, canary, rest). The customer-side operator reads the desired
+   version from its cell and runs the existing rollout. Customers can set a
+   maintenance window, pin a version, or require approval. The skew rules
+   in 3.3 already allow servers to lead.
+2. **Metering** (G11). Bill on managed capacity: worker vCPU-hours seen in
+   capacity heartbeats, which the cell already has. Optional per-sandbox
+   samples gain a data-plane id and node id, a durable cursor, and delivery
+   over the link instead of a local fluent-bit.
+3. **Health.** A per-data-plane summary over the link (node counts by
+   version, capacity, error and refusal rates, link state) feeds Aerol's
+   dashboards and pages.
+4. **Support.** v1: Aerol sees control-cell state and the allowlisted
+   metrics only. A customer-approved, time-boxed, audited break-glass
+   channel is a later design.
+5. **Runbooks:** link down, cell quorum lost (`recover-quorum`), data-plane
+   re-enrollment, enrollment token leak, KMS key disabled by the customer
+   (the existing key-custody full-stop path).
+
+Effort: human M / CC M.
+
+### Phase 8. Prove it
+
+1. **Lab chaos matrix** in `integration-tests/byoc-lab/` (offline): link
+   cuts, flaps, 40 ms latency, 2 % loss, server failover, leader change
+   mid-create, worker death during a cut. This also covers issue #84's
+   soak need for this topology.
+2. **Live two-account run** (new scenario, costs money, operator-run): a
+   control cell in an Aerol account, a data plane from the managed stack in
+   a second account, linked over PrivateLink and over the internet.
+3. **Scale:** 100 control cells on one Aerol EKS cluster; one data plane
+   with 50 workers.
+4. **Docs:** a new `byoc.mdx` page (five-language tabs per CLAUDE.md),
+   THREAT-MODEL.md update, the data list from 5.3 in plain words.
+
+Exit (GA): all of the above green, and every row of 5.5 shown in the lab
+and live.
+
+### Milestones
+
+| Milestone | Phases | What it proves |
+|---|---|---|
+| M1 lab split | 0 (items 1-2), 1, 2 | The split works with only outbound 443, on one laptop |
+| M2 design partner | 3, 4 (a, b, d), 5 (manual cell creation by script), 6 | Safe to run one customer: no false failovers, Aerol holds no customer keys |
+| M3 GA | 4 (c, e, f), 5, 7, 8 | Self-serve onboarding, billing, upgrades in waves, proven live |
+
+## 7. Existing issues: what to do first
+
+The request also asked whether other work should come first. No open issue blocks
+starting Phase 1. These should be done first or alongside, in this order:
+
+| # | Item | Why it matters here | When |
+|---|---|---|---|
+| 1 | No signature check on upgrades; images by tag; `--skip-signatures` in the stack (no issue yet) | Aerol will push versions into customer accounts | Phase 0 |
+| 2 | `microvm-billing` pinned to v0.5.2 | The private side starts from it | Phase 0 |
+| 3 | EKS fixes #1877-#1879, #1886-#1888 untested live | The managed stack is built on them | Phase 0 |
+| 4 | #1793 Docker Hub limits in live runs | Phase 8 live runs | Phase 0 |
+| 5 | #1890 late runtime event acts on a new sandbox with the same id | Same-id recreates rise when links flap | Phase 3 |
+| 6 | #1889 operator: a gossip disagreement hold can start early | Same logic family as the data-plane witness; the operator runs unattended in customer clusters | Phase 3 |
+| 7 | TODOS: a cut-off node serves an old JWKS for up to 30 min (P3) | Cut-offs are normal in BYOC; gateways become the issuer | Phase 4b |
+| 8 | TODOS: enforce the ownership lease when sandboxd is down on a VM (P1) | Needed before VM data planes; v1 is EKS (pod mode is covered) | Before VM data planes; keep P1 for self-hosted |
+| 9 | #84 multi-node soak harness | Folded into the Phase 8 lab | Phase 8 |
+| 10 | #1792 Firecracker templates built on v0.7.7 have no DNS | Only if Firecracker joins the managed scope | With Firecracker |
+
+Not affected: #1857 (raft race, upstream, CI only), #1856 (snapshot list
+follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
+
+## 8. Risks
+
+| Risk | Effect | Mitigation |
+|---|---|---|
+| The link touches membership and authorization, the most fragile code | Regressions in self-hosted clusters | Off by default; flat clusters keep gossip-only paths; regression tests next to each file; the lab runs both modes in CI |
+| Availability now depends on Aerol | An Aerol outage stops creates | Static stability (5.5); multi-AZ control cells; a published SLO |
+| Latency | Creates slower than self-hosted | D3 same region; Phase 1 item 7 |
+| Cost: 3 server pods per customer | Thin margin on small customers | Small pods; a 1-server "dev" cell later (the operator allows only 3 or 5 today) |
+| Metadata in Aerol's FSM | Some buyers will object to command and names leaving | Phase 4c sealed spec; document 5.3 |
+| Aerol ships the binary | Trust is reduced, not removed | Signatures, digests, approval gate, version pin |
+| Harder support | Slower debugging without data access | Health summary; later break-glass design |
+
+## 9. Not in v1
+
+- A shared multi-customer Raft (D2).
+- Aerol-hosted API edge for BYOC customers (D5). The vendor-hosted SaaS
+  stays a separate product on the existing managed build.
+- VM data planes, Firecracker, AKS and GKE data planes.
+- Standing vendor IAM roles in customer accounts (D10).
+- A global front door that routes a create to the right customer.
+
+## 10. Where the code goes
+
+| Area | Files |
+|---|---|
+| Link, membership, reverse dial | `internal/cluster/link*.go` (new), `peer_dial.go`, `client.go`, `agent.go`, `internal_server.go`, `join.go`, `capacity_lease.go` |
+| Brake, witness, remote clocks | `internal/cluster/dead_owner.go`, `internal/service/ownership_lease.go`, `internal/config/config.go` |
+| Static stability | `pkg/api/clusterroute/forward.go`, `internal/cluster/owner_cache.go`, `agent_placement_feed.go` |
+| Key rings, signer, sealed spec, route wall | `internal/config/config.go`, `pkg/secrets`, `internal/service/server_signing.go`, `identity.go`, `cluster_secrets.go`, `internal/cluster/fsm*.go`, `pkg/api/server.go` |
+| Operator and chart | `operator/api/v1alpha1/aerolcluster_types.go`, `operator/internal/controller/cluster_controller.go`, `podspec.go`, `upgrade.go`, `charts/aerolvm` |
+| Stack | `packaging/eks/aerolvm-eks.yaml`, `integration-tests/safety/eks_stack_test.go` |
+| Lab and live tests | `integration-tests/byoc-lab/` (new), `integration-tests/suite/` |
+| Private | `aerol-ai/microvm-billing` (fleet manager, billing, provisioning) |
+
+## 11. Questions for the owner
+
+1. **D1:** Aerol hosts the Raft servers (this plan), or the customer runs
+   the whole cell and Aerol manages it from outside? The first is what was
+   asked; the second ships sooner but keeps the orchestrator in the
+   customer's account.
+2. **Link path for v1:** public TLS 443 only, PrivateLink only, or both
+   (recommended: both, public by default)?
+3. **Metadata:** is command and tag text in Aerol's FSM acceptable for the
+   design partner, with the sealed spec (4c) before GA?
+4. **Billing unit:** managed worker vCPU-hours from heartbeats
+   (recommended), or per-sandbox usage?
+5. **Non-payment:** block creates only (recommended), or also stop
+   sandboxes on the customer's machines?
+6. **Login:** customer SSO verified at their gateways, with the identity
+   file managed from Aerol's console (recommended), or Aerol's own login
+   through `Validator`? One data plane cannot run both today.
+7. **v1 scope:** EKS with containerd, gVisor and WASM (recommended), or is
+   Firecracker needed for the first customer?
+8. **Vendor IAM role:** none in v1 (recommended), or a scoped cross-account
+   role so Aerol can resize node pools?
