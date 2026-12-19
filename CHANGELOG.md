@@ -15,12 +15,12 @@ timeline
     September 2026 : 3 releases : v0.5.6 to v0.6.0
     October 2026 : 8 releases : v0.6.1 to v0.6.8
     November 2026 : 13 releases : v0.6.9 to v0.7.7
-    December 2026 : 5 releases : v0.7.8 to v0.7.12
+    December 2026 : 6 releases : v0.7.8 to v0.7.13
 ```
 
 | Release line | Releases | Dates | Latest |
 |---|---|---|---|
-| [0.7](#07-release-line) | 13 | Nov 10, 2026 to Dec 16, 2026 | [v0.7.12](#v0712-no-more-hung-docker-creates-and-ready-socket-fixes-for-containerd) |
+| [0.7](#07-release-line) | 14 | Nov 10, 2026 to Dec 19, 2026 | [v0.7.13](#v0713-the-eks-stack-works-again-and-fixes-for-growing-shrinking-and-upgrading-clusters) |
 | [0.6](#06-release-line) | 14 | Sep 28, 2026 to Nov 9, 2026 | [v0.6.13](#v0613-cluster-writes-that-never-hang-creates-right-after-a-leader-change-and-a-mirror-fallback-for-terraform-nodes) |
 | [0.5](#05-release-line) | 7 | Jun 1, 2026 to Sep 28, 2026 | [v0.5.7](#v057-dependency-updates) |
 | [0.4](#04-release-line) | 1 | May 28, 2026 | [v0.4.1](#v041-firecracker-runtime-wiring) |
@@ -29,6 +29,43 @@ timeline
 | [0.1](#01-release-line) | 8 | May 8, 2026 to May 16, 2026 | [v0.1.7](#v017-daytona-and-e2b-compatibility-snapshots-image-builds) |
 
 ## 0.7 release line
+
+### v0.7.13: the EKS stack works again, and fixes for growing, shrinking and upgrading clusters
+
+*December 19, 2026* · [Full notes](https://github.com/aerol-ai/microvm/releases/tag/v0.7.13)
+
+This release makes the one-click EKS stack work again. It fixes how a cluster grows, shrinks and upgrades its workers, mostly on Kubernetes. It also fixes a delete that could answer 404 and leave its sandbox running, and a create that could fail when another sandbox on the same worker was being destroyed.
+
+- **The "Launch Stack" button for EKS works again.** No stack from v0.7.8 to v0.7.12 could be made, even with good inputs: AWS CodeBuild refused the installer because it was too big. The installer now fits. The stack also checks its settings in about a minute, before it makes anything that costs money, and says what is wrong and how to fix it. Before, a bad setting failed 10 to 20 minutes in. A few account problems are still found later. (#1874, #1875)
+- **Each EKS worker holds more sandboxes.** On Kubernetes, a worker counted its CPU in whole cores, so it rounded 2.7 CPUs down to 2. An m7i.xlarge worker now takes 24 default sandboxes, up from 18. (#1879)
+- **The worker pool grows and shrinks without refusing creates.** (#1877, #1887, #1896, #1898, #1899)
+  - The operator no longer stops adding workers for good after it removed a worker that never joined.
+  - It no longer removes a worker it has just added because the worker is still empty. A zone that just added a worker keeps it for 10 minutes. After that, a worker is removed only if every zone keeps enough free room without it.
+  - A worker is no longer removed while creates are on their way to it. Before, each such create failed with a 502.
+  - Near full, the cluster no longer counts a new create twice, which refused some creates with a 503 although workers had room.
+- **In a cluster, a delete no longer answers 404 for a sandbox that still runs on another worker.** Right after a sandbox was deleted and made again with the same ID on another worker, a call could reach the old worker, which answered 404. A client that reads a delete's 404 as "already gone" then leaked the running sandbox. Now the old worker answers "not here", and the call is sent on to the right worker. Each node checks with the leader at most 50 times a second about IDs it does not know. Past that, the old 404 can still come back. (#1903)
+- **A create no longer fails when another sandbox on the same worker is being destroyed.** The host firewall could fail to add a new sandbox's network rules while a neighbour's rules were being removed, and the create failed with a 400. That race is gone. If the host firewall still fails, the create now answers 503 with `Retry-After`, so SDKs retry it. (#1905)
+
+**Before you upgrade:**
+
+- **Two answers changed for network rules, on every API: `/v1` and the Daytona, E2B and Runloop facades.**
+  - On create and start, if the host firewall can't add a sandbox's network rules, the answer is now **503** with `Retry-After: 1`. Before, it was 400. This includes block-all and gateway mode. A policy update already answered 503 with `Retry-After: 5`.
+  - An IPv6 network in `network_allow_out` or `network_deny_out` is refused up front with **400**, on create, on a policy update and on start. The message names the field and the network, with AerolVM's field names, on the facades too. The host firewall never took IPv6; before, the request failed later with a firewall error. WASM, isolate and gateway-mode sandboxes still take IPv6.
+- **Other answers that changed in a cluster:**
+  - `GET /v1/cluster/nodes/{id}` for a node that dropped out of gossip but still owns sandboxes, is a Raft server, or is cordoned now shows it as not alive instead of 404. `aerolvm` shows its role as `unknown`. A 404 with no code now means no member list, Raft server, sandbox or cordon still names the node. (#1887)
+  - `DELETE /v1/cluster/nodes/{id}`: a leader that has just started answers 503, not 404, for a node it does not know yet (#1897). Without `?force=true`, deleting a live worker answers 409 while creates are on their way to it, even if it owns no sandboxes (#1898).
+  - If the worker a call was forwarded to cannot look up the sandbox's owner, it now answers 503 at once. Before, the call was often tried once more first. SDKs retry a 503. (#1903)
+- **New things to watch:** the `node_cordoned` label on `aerolvm_cluster_reservation_refused_total`, the `creates_in_flight` field on `GET /v1/cluster/nodes/{id}`, and an `admitting` list in `GET /v1/capacity`, which only fleet admins see (#1899).
+- **A new setting, `SB_CLUSTER_ROUTE_RECHECK`,** is on by default. `false` turns off the leader re-checks that #1903 added.
+  - `aerolvm_cluster_route_leader_reroutes_total` counts calls sent again after asking the leader.
+  - `aerolvm_cluster_route_leader_reads_limited_total` counts deletes that did not ask, because the limit was used up. Each node asks the leader at most 50 times a second about deletes of IDs it does not know. Past that, the old 404 can come back.
+- **Nodes in a cluster can be upgraded in any order.** Several fixes work fully only once every node runs v0.7.13: the delete 404 fix, the double count near full, the drain wait (which also needs the v0.7.13 `aerolvm`), and the quick retire of a deleted worker.
+- **On the EKS stack,** update the stack and set **AerolVM version** to `0.7.13`. The stack runs `helm upgrade` for you. To get the new settings check, update with the v0.7.13 template too, not the current one. That check adds a Lambda function and an IAM role. The role can read EC2, Service Quotas, this stack, this EKS cluster, and IAM roles and users, and it can write its own logs. It can change nothing else.
+- **On Kubernetes with the Helm chart,** run `helm upgrade` with `--version 0.7.13`.
+  - In cluster mode, the operator swaps `sandboxd` in place on each worker, and sandboxes keep running.
+  - In single mode, also swap the agent image in place, as the single-node page's upgrade steps show.
+  - Do not delete a worker pod: that ends every sandbox on it.
+  - If your values pin `image.tag` and `cluster.version`, set both to `v0.7.13`. Changing only the chart version changes nothing for a pinned install.
 
 ### v0.7.12: no more hung Docker creates, and ready-socket fixes for containerd
 
