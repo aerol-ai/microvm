@@ -162,25 +162,27 @@ func hasCreateNetRules(req models.CreateSandboxRequest) bool {
 // applyCreateNetRules installs a create's rules on ip: block-all (which a
 // hostname-filtered create arrives as, the gateway attach lifting it), or
 // the CIDR lists. A create without either installs nothing. In split mode
-// it is one call to the helper, for the slot at netnsPath.
+// it is one call to the helper, for the slot at netnsPath. A failure is
+// the node's, marked models.ErrHostFirewallUnavailable (a retryable 503);
+// the create's teardown clears what part went in.
 func (d *Driver) applyCreateNetRules(ctx context.Context, netnsPath, ip string, req models.CreateSandboxRequest) error {
 	if cr := d.createRules(); cr != nil {
 		if !hasCreateNetRules(req) || !d.networkRules.Enabled() {
 			return nil
 		}
 		if err := cr.ApplyCreateRules(ctx, path.Base(netnsPath), ip, req.NetworkBlockAll, req.NetworkAllowOut, req.NetworkDenyOut); err != nil {
-			return fmt.Errorf("apply network rules: %w", err)
+			return fmt.Errorf("apply network rules: %w", models.HostFirewallFailure(err))
 		}
 		return nil
 	}
 	if req.NetworkBlockAll {
 		if err := d.ApplyNetworkBlockAll(ip); err != nil {
-			return fmt.Errorf("apply network block: %w", err)
+			return fmt.Errorf("apply network block: %w", models.HostFirewallFailure(err))
 		}
 	}
 	if len(req.NetworkAllowOut) > 0 || len(req.NetworkDenyOut) > 0 {
 		if err := d.ApplyEgressPolicy(ip, req.NetworkAllowOut, req.NetworkDenyOut); err != nil {
-			return fmt.Errorf("apply egress policy: %w", err)
+			return fmt.Errorf("apply egress policy: %w", models.HostFirewallFailure(err))
 		}
 	}
 	return nil

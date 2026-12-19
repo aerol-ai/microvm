@@ -23,6 +23,45 @@ const batchAttempts = 3
 // (a delete target, an insert position) left the chain after the listing.
 var errBatchStale = errors.New("netrules: chain changed under the batch")
 
+// retryStale runs once (one listing and its commit) again while it ends in
+// errBatchStale, batchAttempts times at most, and returns its last error.
+func retryStale(once func() error) error {
+	var err error
+	for range batchAttempts {
+		if err = once(); !errors.Is(err, errBatchStale) {
+			return err
+		}
+	}
+	return err
+}
+
+// ruleQueue is the part of a connection that queues a rule.
+type ruleQueue interface {
+	InsertRule(r *nftables.Rule) *nftables.Rule
+	AddRule(r *nftables.Rule) *nftables.Rule
+}
+
+// queueAt queues rule for an iptables-style position in a chain listed as
+// rules (the Insert contract). Position 1, or any in an empty chain, is
+// the top. A later one goes right after the rule above it, the last rule
+// for a position past the end (`iptables -I chain N` with N = len+1
+// appends): anchored on the rule above, not inserted before the rule at
+// pos. That rule is usually another sandbox's newest, which its teardown
+// deletes under its own address lock, and a delete that committed between
+// the listing and this commit made the kernel answer ENOENT and failed the
+// create (F8). Every caller asks for position 2, so the anchor is the
+// chain's first rule, which stays: the floor's jump in the user chain, the
+// established-return in AEROLVM-INPUT and AEROLVM-NODE. Rules queued
+// bottom first at one position land in order (ReplaceBlock).
+func queueAt(conn ruleQueue, rules []*nftables.Rule, pos int, rule *nftables.Rule) {
+	if pos <= 1 || len(rules) == 0 {
+		conn.InsertRule(rule)
+		return
+	}
+	rule.Position = rules[min(pos-2, len(rules)-1)].Handle
+	conn.AddRule(rule)
+}
+
 // chainListing holds one listing per chain for a batch. The chains are
 // read concurrently, each on its own connection: a listing is the whole
 // cost of a batch on a busy node (every other sandbox's rules are in it),
@@ -85,13 +124,7 @@ func (b *netlinkBackend) listChains(refs []RuleRef) (*chainListing, error) {
 
 // DeleteAll implements batchBackend.
 func (b *netlinkBackend) DeleteAll(refs ...RuleRef) error {
-	var err error
-	for range batchAttempts {
-		if err = b.deleteAllOnce(refs); !errors.Is(err, errBatchStale) {
-			return err
-		}
-	}
-	return err
+	return retryStale(func() error { return b.deleteAllOnce(refs) })
 }
 
 func (b *netlinkBackend) deleteAllOnce(refs []RuleRef) error {
@@ -140,16 +173,12 @@ func (b *netlinkBackend) deleteAllOnce(refs []RuleRef) error {
 
 // EnsureAll implements batchBackend.
 func (b *netlinkBackend) EnsureAll(ins ...RuleInsert) ([]bool, error) {
-	var (
-		inserted []bool
-		err      error
-	)
-	for range batchAttempts {
-		if inserted, err = b.ensureAllOnce(ins); !errors.Is(err, errBatchStale) {
-			return inserted, err
-		}
-	}
-	return nil, err
+	var inserted []bool
+	err := retryStale(func() (err error) {
+		inserted, err = b.ensureAllOnce(ins)
+		return err
+	})
+	return inserted, err
 }
 
 func (b *netlinkBackend) ensureAllOnce(ins []RuleInsert) ([]bool, error) {
@@ -183,18 +212,7 @@ func (b *netlinkBackend) ensureAllOnce(ins []RuleInsert) ([]bool, error) {
 		if slices.ContainsFunc(rules, func(r *nftables.Rule) bool { return exprsEqualIgnoringCounters(exprs, r.Exprs) }) {
 			continue
 		}
-		// The Insert contract: position 1 is the top; a later position
-		// goes before the rule now at that index; past the end appends.
-		rule := &nftables.Rule{Table: ch.Table, Chain: ch, Exprs: exprs}
-		switch idx := in.Pos - 1; {
-		case in.Pos <= 1:
-			conn.InsertRule(rule)
-		case idx >= len(rules):
-			conn.AddRule(rule)
-		default:
-			rule.Position = rules[idx].Handle
-			conn.InsertRule(rule)
-		}
+		queueAt(conn, rules, in.Pos, &nftables.Rule{Table: ch.Table, Chain: ch, Exprs: exprs})
 		inserted[i] = true
 		n++
 	}

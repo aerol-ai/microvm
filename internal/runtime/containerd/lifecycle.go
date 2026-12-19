@@ -138,6 +138,9 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 		// was told prepaidIP (runtime.AddressObserver). Both drive the
 		// failure cleanup below.
 		earlyRules, addressReported bool
+		// lateRulesIP: with no prepaid address, the address the started
+		// task reported, which the request's rules went on (or began to).
+		lateRulesIP string
 	)
 	// builtRules: the namespace build put the request's rules on
 	// prepaidIP already (privilege mode split, a cold create: one helper
@@ -211,15 +214,23 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 					"sandbox_id", sandboxID, "error", err)
 			}
 		}
+		var clear func(string)
+		if earlyRules || lateRulesIP != "" {
+			clear = func(addr string) { d.clearCreateNetRules(addr, req) }
+		}
 		if !netnsProvisioned || d.netns == nil {
+			// No netns pool: the address was the task's and went with it.
+			// What the late install put on it, all or part (F8: a rule
+			// the firewall did not take), is cleared as Destroy clears a
+			// sandbox with no slot, or the next sandbox given the address
+			// would start with it.
+			if lateRulesIP != "" {
+				_, _ = d.giveBack(ctx, giveBackReq{owner: sandboxID, known: lateRulesIP, notInPool: true, clear: clear})
+			}
 			return
 		}
 		if addressReported {
 			sbruntime.NotifyReleasingAddress(ctx, prepaidIP)
-		}
-		var clear func(string)
-		if earlyRules {
-			clear = func(addr string) { d.clearCreateNetRules(addr, req) }
 		}
 		_, _ = d.giveBack(ctx, giveBackReq{owner: sandboxID, known: prepaidIP, clear: clear})
 	}()
@@ -600,17 +611,22 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 	case earlyRules:
 	default:
 		// No address before the workload (no netns pool): the rules go on
-		// the one the started task reports.
+		// the one the started task reports, and a failed create's cleanup
+		// clears them there (lateRulesIP). A failure is the node's, marked
+		// models.ErrHostFirewallUnavailable (a retryable 503).
+		if hasCreateNetRules(req) {
+			lateRulesIP = state.ContainerIP
+		}
 		if req.NetworkBlockAll && state.ContainerIP != "" {
 			netrulesStart := time.Now()
 			if err := d.ApplyNetworkBlockAll(state.ContainerIP); err != nil {
-				return nil, fmt.Errorf("apply network block: %w", err)
+				return nil, fmt.Errorf("apply network block: %w", models.HostFirewallFailure(err))
 			}
 			createtiming.From(ctx).RecordStage("containerd_netrules", time.Since(netrulesStart))
 		}
 		if len(req.NetworkAllowOut) > 0 || len(req.NetworkDenyOut) > 0 {
 			if err := d.ApplyEgressPolicy(state.ContainerIP, req.NetworkAllowOut, req.NetworkDenyOut); err != nil {
-				return nil, fmt.Errorf("apply egress policy: %w", err)
+				return nil, fmt.Errorf("apply egress policy: %w", models.HostFirewallFailure(err))
 			}
 		}
 	}

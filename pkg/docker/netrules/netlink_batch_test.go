@@ -32,6 +32,10 @@ type chainNFT struct {
 	delErr       error
 	// afterFlush runs after each commit that landed, with f.mu held.
 	afterFlush func()
+	// beforeCommit runs at each Flush, with f.mu held, before the batch
+	// applies: another writer's commit (a neighbour's teardown) landing
+	// between this batch's listing and its commit.
+	beforeCommit func()
 }
 
 func newChainNFT() *chainNFT {
@@ -161,6 +165,9 @@ func (f *chainNFT) Flush() error {
 	if f.staleFlushes > 0 {
 		f.staleFlushes--
 		return fmt.Errorf("conn.Receive: %w", syscall.ENOENT)
+	}
+	if f.beforeCommit != nil {
+		f.beforeCommit()
 	}
 	// All or nothing: apply to a copy, keep it only if every op landed.
 	saved := map[string][]*nftables.Rule{}

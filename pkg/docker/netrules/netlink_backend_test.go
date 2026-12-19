@@ -296,10 +296,82 @@ func TestNetlinkBackendInsertAtPosition(t *testing.T) {
 	if err := b.Insert("filter", "DOCKER-USER", 2, spec...); err != nil {
 		t.Fatalf("Insert pos=2: %v", err)
 	}
-	// iptables -I chain 2 → insert before the current 2nd rule (0-based
-	// index pos-1), so Position is rules[1].Handle.
-	if len(fake.inserted) != 1 || fake.inserted[0].Position != 20 {
-		t.Fatalf("Position = %v, want handle 20 (rules[pos-1])", fake.inserted[0].Position)
+	// iptables -I chain 2 → the place of the current 2nd rule, reached as
+	// "after the 1st rule" (an add with Position rules[pos-2].Handle), so a
+	// neighbour deleting the 2nd rule meanwhile cannot fail it (F8).
+	if len(fake.appended) != 1 || len(fake.inserted) != 0 || fake.appended[0].Position != 10 {
+		t.Fatalf("appended %d inserted %d; want one add after handle 10 (rules[pos-2])", len(fake.appended), len(fake.inserted))
+	}
+}
+
+// TestNetlinkKeepLast: one listing and, when the chain is out of order,
+// one commit that adds the bottom copies and deletes the others by handle
+// together; a chain in order gets no commit. A commit that met a handle
+// gone since the listing is listed and tried again.
+func TestNetlinkKeepLast(t *testing.T) {
+	s := []string{"-s", "10.88.0.0/16", "-j", "ACCEPT"}
+	d := []string{"-d", "10.88.0.0/16", "-j", "ACCEPT"}
+	drop := []string{"-s", "10.88.0.5", "-j", "DROP"}
+	specs := [][]string{s, d}
+	for _, tc := range []struct {
+		name          string
+		chain, want   [][]string
+		stale         int
+		gets, flushes int
+	}{
+		{"an older daemon's top copies", [][]string{d, s, drop}, [][]string{drop, s, d}, 0, 1, 1},
+		{"duplicates at the bottom", [][]string{drop, s, d, s, d}, [][]string{drop, s, d}, 0, 1, 1},
+		{"in order", [][]string{drop, d, s}, [][]string{drop, d, s}, 0, 1, 0},
+		{"a stale commit", [][]string{s, drop, d}, [][]string{drop, d, s}, 1, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newChainNFT()
+			for _, r := range tc.chain {
+				f.add(ChainAerolvmUser, r...)
+			}
+			f.staleFlushes = tc.stale
+			if err := netlinkChainBackend(f).KeepLast(ChainAerolvmUser, specs); err != nil {
+				t.Fatal(err)
+			}
+			if f.gets[ChainAerolvmUser] != tc.gets || f.flushes != tc.flushes {
+				t.Fatalf("%d listings, %d commits; want %d, %d", f.gets[ChainAerolvmUser], f.flushes, tc.gets, tc.flushes)
+			}
+			got := f.chains[ChainAerolvmUser]
+			if len(got) != len(tc.want) {
+				t.Fatalf("%d rules, want %d", len(got), len(tc.want))
+			}
+			for i, w := range tc.want {
+				if want, _ := exprsFromRulespec(w...); !exprsEqualIgnoringCounters(want, got[i].Exprs) {
+					t.Fatalf("rule %d is not %v", i, w)
+				}
+			}
+		})
+	}
+	misplaced := func() *chainNFT {
+		f := newChainNFT()
+		f.add(ChainAerolvmUser, s...)
+		f.add(ChainAerolvmUser, drop...)
+		return f
+	}
+	for name, tc := range map[string]struct {
+		f     *chainNFT
+		specs [][]string
+		conn  bool
+	}{
+		"parse":   {newChainNFT(), [][]string{{"-p", "tcp"}}, true},
+		"conn":    {newChainNFT(), specs, false},
+		"listing": {&chainNFT{chains: map[string][]*nftables.Rule{}, gets: map[string]int{}, getErr: errors.New("get boom")}, specs, true},
+		"delete":  {func() *chainNFT { f := misplaced(); f.delErr = errors.New("del boom"); return f }(), specs, true},
+		"commit":  {func() *chainNFT { f := misplaced(); f.flushErr = errors.New("flush boom"); return f }(), specs, true},
+		"stale":   {func() *chainNFT { f := misplaced(); f.staleFlushes = batchAttempts; return f }(), specs, true},
+	} {
+		b := netlinkChainBackend(tc.f)
+		if !tc.conn {
+			b.newConn = func() (nftAPI, error) { return nil, errors.New("no conn") }
+		}
+		if err := b.KeepLast(ChainAerolvmUser, tc.specs); err == nil {
+			t.Errorf("%s: want an error", name)
+		}
 	}
 }
 
@@ -314,6 +386,9 @@ func TestNetlinkBackendErrorPaths(t *testing.T) {
 	}
 	if err := b.Insert("filter", "DOCKER-USER", 1, "-p", "tcp"); err == nil {
 		t.Fatal("want insert parse error")
+	}
+	if err := b.Insert("nat", "PREROUTING", 1, "-s", "10.0.0.1", "-j", "DROP"); err == nil {
+		t.Fatal("want insert lookup error")
 	}
 	if err := b.Delete("nat", "PREROUTING", "-s", "10.0.0.1", "-j", "DROP"); err == nil {
 		t.Fatal("want delete lookup error")

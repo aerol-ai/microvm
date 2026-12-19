@@ -3,7 +3,9 @@ package service
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
+	"strings"
 
 	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
@@ -139,6 +141,33 @@ func hasInspectRule(rules []models.EgressRule) bool {
 // leaves Phase 3 on WASM unspecified).
 func unsupportedWasmEgressRules() error {
 	return fmt.Errorf("runtime %q does not support network_egress_rules: %w", models.RuntimeWasm, models.ErrRuntimeNotImplemented)
+}
+
+// refuseFirewallIPv6 refuses an IPv6 network in lists the node's host
+// firewall enforces. netrules writes only the IPv4 filter table, and
+// container, gVisor and Firecracker sandboxes have no IPv6 to filter (the
+// IPv6 fence), so the entry can never go in. The grammar takes it (WASM,
+// the isolate host and the gateway check addresses themselves), so only
+// the caller can tell: here it is a 400 that names the entry, where at the
+// firewall it would be HostFirewallFailure's 503, and SDKs would retry a
+// request that can't succeed. Dropping the entry instead is not safe: an allow
+// list of IPv6 networks alone would become no policy. An IPv4-mapped
+// network is refused too, as netrules gets the entry as written.
+func refuseFirewallIPv6(allow, deny []string) error {
+	for _, list := range []struct {
+		field   string
+		entries []string
+	}{{egresspolicy.FieldAllowOut, allow}, {egresspolicy.FieldDenyOut, deny}} {
+		for _, raw := range list.entries {
+			p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+			if err != nil || p.Addr().Is4() {
+				continue // a hostname, or not ours to judge: Compile checked it
+			}
+			return &egresspolicy.EntryError{Field: list.field, Entry: raw,
+				Reason: "an IPv6 network: this sandbox's egress rules run in the node's IPv4 firewall, and the sandbox has no IPv6; use IPv4 networks only"}
+		}
+	}
+	return nil
 }
 
 func compileEgress(req *models.CreateSandboxRequest, maxHostnames int) (*egresspolicy.Policy, error) {

@@ -74,7 +74,9 @@ func (d *Driver) rules(op string) (NetRules, error) {
 // applyCreateEgress installs a create's egress policy on the guest IP
 // before the VM runs, so it never runs unfiltered. Gateway-mode creates
 // arrive as block-all (the driver-facing copy); the gateway attach lifts
-// it.
+// it. A rule the firewall did not take is the node's failure, marked
+// models.ErrHostFirewallUnavailable (a retryable 503); a driver with no
+// firewall keeps its 501.
 func (d *Driver) applyCreateEgress(guestIP string, req models.CreateSandboxRequest) error {
 	if !req.NetworkBlockAll && len(req.NetworkAllowOut) == 0 && len(req.NetworkDenyOut) == 0 {
 		return nil
@@ -84,9 +86,9 @@ func (d *Driver) applyCreateEgress(guestIP string, req models.CreateSandboxReque
 		return err
 	}
 	if req.NetworkBlockAll {
-		return r.BlockAllEgress(guestIP)
+		return models.HostFirewallFailure(r.BlockAllEgress(guestIP))
 	}
-	return r.ApplyEgressPolicy(guestIP, req.NetworkAllowOut, req.NetworkDenyOut)
+	return models.HostFirewallFailure(r.ApplyEgressPolicy(guestIP, req.NetworkAllowOut, req.NetworkDenyOut))
 }
 
 // clearGuestRules removes every rule keyed by a guest IP, on destroy and on

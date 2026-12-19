@@ -2,6 +2,7 @@ package netrules
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -43,24 +44,21 @@ func TestEnsureBridgeForwardAcceptSkipsExistingRules(t *testing.T) {
 	}
 }
 
-type bridgeInsertFailBackend struct {
-	memBackend
-	fail bool
+type keepLastFailBackend struct{ memBackend }
+
+func (*keepLastFailBackend) KeepLast(string, [][]string) error {
+	return errors.New("bridge keep boom")
 }
 
-func (b *bridgeInsertFailBackend) Insert(table, chain string, pos int, spec ...string) error {
-	if b.fail {
-		return errors.New("bridge insert boom")
-	}
-	return b.memBackend.Insert(table, chain, pos, spec...)
-}
-
-func TestEnsureBridgeForwardAcceptInsertError(t *testing.T) {
-	be := &bridgeInsertFailBackend{fail: true}
-	mgr := &Manager{enabled: true, ipt: be, userChain: ChainAerolvmUser}
+func TestEnsureBridgeForwardAcceptKeepLastError(t *testing.T) {
+	mgr := &Manager{enabled: true, ipt: &keepLastFailBackend{}, userChain: ChainAerolvmUser}
 	mgr.SetBridgeSubnet("10.88.0.0/16")
-	if err := mgr.ensureBridgeForwardAccept(); err == nil {
-		t.Fatal("expected insert error")
+	if err := mgr.EnsureChain(); err == nil || !strings.Contains(err.Error(), "bridge keep boom") || mgr.chainReady.Load() {
+		t.Fatalf("err = %v, want the error and no latch", err)
+	}
+	// The ticker's re-assert reports it too.
+	if err := mgr.ReassertChain(); err == nil || !strings.Contains(err.Error(), "bridge keep boom") {
+		t.Fatalf("ReassertChain err = %v, want the error", err)
 	}
 }
 

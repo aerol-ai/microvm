@@ -22,6 +22,9 @@ type ruleSet struct {
 	rules   []string
 	inserts int
 	failIns error
+	// failAt, when set, fails only that insert (1 is the first), so a
+	// policy goes in part way.
+	failAt int
 }
 
 func (r *ruleSet) key(chain string, spec []string) string {
@@ -37,7 +40,7 @@ func (r *ruleSet) Exists(_, chain string, spec ...string) (bool, error) {
 func (r *ruleSet) Insert(_, chain string, _ int, spec ...string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.failIns != nil {
+	if r.failIns != nil && (r.failAt == 0 || r.inserts+1 == r.failAt) {
 		return r.failIns
 	}
 	r.inserts++
@@ -229,6 +232,50 @@ func TestCreateWithoutPoolKeepsLateRules(t *testing.T) {
 	}
 	if len(obs.known) != 0 || !rs.on(st.ContainerIP) {
 		t.Fatalf("known %v rules %v", obs.known, rs.rules)
+	}
+}
+
+// TestCreateRulesFailurePartWay (F8): a create whose rules the host
+// firewall takes only part of fails as the node's fault, marked
+// models.ErrHostFirewallUnavailable (a retryable 503, not the catch-all
+// 400), and leaves no rule on the address, with or without the netns
+// pool. Without the pool the rules go on after the task started; the part
+// that went in used to stay on the address for the next sandbox given it.
+func TestCreateRulesFailurePartWay(t *testing.T) {
+	privateDefault := models.CreateSandboxRequest{Image: "alpine:3.20", ContainerCommand: []string{"sleep"},
+		NetworkDenyOut: []string{"10.0.0.0/8", "172.16.0.0/12"}, NetworkAllowOut: []string{"10.96.0.10/32"}}
+	blockAll := models.CreateSandboxRequest{Image: "alpine:3.20", ContainerCommand: []string{"sleep"}, NetworkBlockAll: true}
+	for _, tc := range []struct {
+		name string
+		pool bool
+		req  models.CreateSandboxRequest
+		want string
+	}{
+		{"policy, no pool", false, privateDefault, "apply egress policy"},
+		{"block-all, no pool", false, blockAll, "apply network block"},
+		{"policy, pool", true, privateDefault, "apply egress policy"},
+		{"block-all, pool", true, blockAll, "apply network block"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _, h, rs := earlyDriver(t)
+			d.cfg.NativeNetnsPool = tc.pool
+			if !tc.pool {
+				// No pool, no handoff: giveBack's d.netns == nil branch,
+				// as production runs it, clears the address itself.
+				d.SetNetnsHandoff(nil)
+			}
+			rs.failIns, rs.failAt = errors.New("nft insert: conn.Receive: netlink receive: no such file or directory"), 2
+			_, err := d.Create(context.Background(), tc.req, "sb", "tok", nil)
+			if !errors.Is(err, models.ErrHostFirewallUnavailable) || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want %q marked as the host firewall's", err, tc.want)
+			}
+			if rs.inserts != 1 || len(rs.rules) != 0 {
+				t.Fatalf("%d rules went in, %v left; want the one that went in cleared", rs.inserts, rs.rules)
+			}
+			if h.released != tc.pool {
+				t.Fatalf("slot released = %v; want it only with the pool", h.released)
+			}
+		})
 	}
 }
 

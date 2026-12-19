@@ -50,22 +50,6 @@ func TestNewWithOptionsBranches(t *testing.T) {
 	}
 }
 
-type existsFailBackend struct {
-	memBackend
-}
-
-func (*existsFailBackend) Exists(string, string, ...string) (bool, error) {
-	return false, errors.New("exists boom")
-}
-
-func TestEnsureBridgeForwardAcceptExistsError(t *testing.T) {
-	mgr := &Manager{enabled: true, ipt: &existsFailBackend{}, userChain: ChainAerolvmUser}
-	mgr.SetBridgeSubnet("10.88.0.0/16")
-	if err := mgr.EnsureChain(); err == nil {
-		t.Fatal("expected exists error from bridge forward accept")
-	}
-}
-
 type stickyDeleteFailBackend struct {
 	memBackend
 }

@@ -78,7 +78,7 @@ func TestCoverage97CreateReadyAndNetruleFailures(t *testing.T) {
 		_, err := c.Create(context.Background(), models.CreateSandboxRequest{
 			Image: "img", NetworkBlockAll: true,
 		}, "sb", "tok", nil)
-		if err == nil || !strings.Contains(err.Error(), "apply network block") {
+		if !errors.Is(err, models.ErrHostFirewallUnavailable) || !strings.Contains(err.Error(), "apply network block") {
 			t.Fatalf("Create() = %v", err)
 		}
 		if d.removeCalls == 0 {
@@ -98,7 +98,7 @@ func TestCoverage97CreateReadyAndNetruleFailures(t *testing.T) {
 		_, err := c.Create(context.Background(), models.CreateSandboxRequest{
 			Image: "img", NetworkDenyOut: []string{"10.0.0.0/8"},
 		}, "sb", "tok", nil)
-		if err == nil || !strings.Contains(err.Error(), "apply egress policy") {
+		if !errors.Is(err, models.ErrHostFirewallUnavailable) || !strings.Contains(err.Error(), "apply egress policy") {
 			t.Fatalf("Create() = %v", err)
 		}
 		if d.removeCalls == 0 {

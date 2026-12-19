@@ -193,7 +193,7 @@ func TestStartSandboxNetworkBlockFailureStopsContainerAndReleasesAdmission(t *te
 	}
 
 	_, err := svc.StartSandbox(ctx, "sb-start-netblock-fail")
-	if err == nil || !strings.Contains(err.Error(), "apply network block on start") {
+	if !errors.Is(err, models.ErrHostFirewallUnavailable) || !strings.Contains(err.Error(), "apply network block on start") {
 		t.Fatalf("StartSandbox() error = %v, want network-block failure", err)
 	}
 	if len(baseRuntime.applyNetworkBlockAllCalls) != 1 || baseRuntime.applyNetworkBlockAllCalls[0] != "10.0.0.44" {

@@ -3,7 +3,6 @@
 package netrules
 
 import (
-	"errors"
 	"fmt"
 	"github.com/google/nftables"
 	"net"
@@ -15,13 +14,7 @@ import (
 // every rule keyed by ip deleted in one transaction, redone from a fresh
 // listing if a rule left a chain in between.
 func (b *netlinkBackend) ClearAddressRules(chains []string, ip string) error {
-	var err error
-	for range batchAttempts {
-		if err = b.clearAddressOnce(chains, ip); !errors.Is(err, errBatchStale) {
-			return err
-		}
-	}
-	return err
+	return retryStale(func() error { return b.clearAddressOnce(chains, ip) })
 }
 
 func (b *netlinkBackend) clearAddressOnce(chains []string, ip string) error {

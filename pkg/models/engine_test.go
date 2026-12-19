@@ -85,3 +85,20 @@ func TestDiskGBEnforced(t *testing.T) {
 		t.Fatal("unknown engine should fall back to docker")
 	}
 }
+
+// TestHostFirewallFailure: the mark adds the sentinel and keeps the
+// failure itself (its text and its chain), so the API answers 503 and the
+// node's log reads as before.
+func TestHostFirewallFailure(t *testing.T) {
+	if HostFirewallFailure(nil) != nil {
+		t.Fatal("nil must stay nil")
+	}
+	cause := errors.New("insert egress policy rule: nft insert: conn.Receive: netlink receive: no such file or directory")
+	err := HostFirewallFailure(cause)
+	if !errors.Is(err, ErrHostFirewallUnavailable) || !errors.Is(err, cause) {
+		t.Fatalf("errors.Is: sentinel %v, cause %v", errors.Is(err, ErrHostFirewallUnavailable), errors.Is(err, cause))
+	}
+	if err.Error() != cause.Error() {
+		t.Fatalf("text = %q, want the failure's own", err.Error())
+	}
+}
