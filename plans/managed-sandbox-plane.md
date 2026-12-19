@@ -3,8 +3,9 @@
 Status: draft plan for review (2026-12-18). D1 decided by the owner on
 2026-12-19: Aerol runs the orchestrator. D9 decided the same day: v1 takes
 any Kubernetes cluster through the Helm chart. Q9 decided too: for now every
-orchestrator runs on AWS, in the region nearest its data plane. Nothing
-here is built.
+orchestrator runs on AWS, in the region nearest its data plane. Q2, Q3
+and Q4 decided the same day: both link paths, metadata accepted until
+Phase 4c, billing per sandbox. Nothing here is built.
 Every fact about today's code was read on `origin/main` at `c7551530c` and
 cites a file and line. The citations in files changed since were rechecked
 at `55196f15e`. Line numbers can drift by a few lines on newer `main`.
@@ -315,7 +316,7 @@ that fails if a sandbox data route can be reached through it.
 | node to cell | hello, heartbeat | node id, role, version, internal URL, data-plane host |
 | node to cell | capacity push | labels, zone, slots, CPU / memory / disk budget |
 | node to cell | placement calls | reserve, place, promote, delete, ports, custom hostnames, lease reads, owner watcher, placement feed, deny mirror, token mirror, quotas |
-| node to cell | usage | managed-capacity hours; optional per-sandbox samples (no names) |
+| node to cell | usage | per-sandbox samples: CPU, memory, running time (no names) |
 | node to cell | audit heads (optional) | hashes only |
 | cell to node | commands | rollout steps, evacuate, drain, upgrade prepare, export status |
 
@@ -617,10 +618,25 @@ Effort: items 1-4 human M / CC S. Items 5-7 add human M / CC M.
    version from its cell and runs the existing rollout. Customers can set a
    maintenance window, pin a version, or require approval. The skew rules
    in 3.3 already allow the orchestrator to lead.
-2. **Metering** (G11). Bill on managed capacity: worker vCPU-hours seen in
-   capacity heartbeats, which the cell already has. Optional per-sandbox
-   samples gain a data-plane id and node id, a durable cursor, and delivery
-   over the link instead of a local fluent-bit.
+2. **Metering** (G11, Q4). Bill each sandbox for its CPU, memory and
+   running time. The worker already emits these as usage samples:
+   `uptime`, `cpu_reserved` (vCPU-seconds), `mem_reserved`
+   (memory-seconds), and live use (`internal/service/usage.go`). Rec.:
+   bill on the reserved size (what the sandbox asked for) times running
+   time. It is predictable for the customer, and the orchestrator knows
+   every sandbox's size from placement. To make the samples billing-grade:
+   - An open-source reporter that sends samples over the link to the
+     orchestrator, which hands them to the fleet manager. Today only the
+     managed build installs a reporter, and D12 keeps the customer side
+     open source.
+   - A data-plane id and a node id on every sample.
+   - A durable per-sandbox cursor, so a restart neither counts a window
+     twice nor skips one, and an `EventID` that stays the same on retry.
+   - A durable outbox, so a failed send is retried, not dropped.
+   - A check at the orchestrator. The customer runs the machines that
+     measure, so the orchestrator flags a sample for a sandbox it never
+     placed, or for more seconds than the sandbox existed. Worker
+     vCPU-hours from capacity heartbeats stay as a second check.
 3. **Health.** A per-data-plane summary over the link (node counts by
    version, capacity, error and refusal rates, link state) feeds Aerol's
    dashboards and pages.
@@ -661,6 +677,9 @@ and live.
 | M2 design partner | 3, 4 (a, b, d), 5 (manual cell creation by script), 6 (items 1-5) | Safe to run one customer: no false failovers, Aerol holds no customer keys |
 | M3 GA | 4 (c, e, f), 5, 6 (items 6-7), 7, 8 | Self-serve onboarding, billing, upgrades in waves, proven live |
 
+If the design partner pays during M2, metering (Phase 7 item 2) moves into
+M2.
+
 ## 7. Existing issues: what to do first
 
 The request also asked whether other work should come first. No open issue blocks
@@ -694,6 +713,7 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 | Metadata in Aerol's FSM | Some buyers will object to command and names leaving | Phase 4c sealed spec; document 5.3 |
 | Aerol ships the binary | Trust is reduced, not removed | Signatures, digests, approval gate, version pin |
 | Harder support | Slower debugging without data access | Health summary; later break-glass design |
+| Usage is measured on the customer's machines | A data plane could under-report | The orchestrator checks samples against its own placement records (Phase 7 item 2) |
 
 ## 9. Not in v1
 
@@ -730,13 +750,14 @@ Every row but the last is in this repo (D12).
 1. **D1, decided 2026-12-19:** Aerol hosts the orchestrator (the control
    cell). The customer runs gateways and workers. Running the whole cell in
    the customer's account stays what it is today: self-hosted.
-2. **Link path for v1 on AWS:** public TLS 443 only, PrivateLink only, or
-   both (recommended: both, public by default)? Outside AWS, v1 uses
+2. **Link path for v1 on AWS, decided 2026-12-19:** both. Public TLS 443
+   by default, PrivateLink for customers who ask. Outside AWS, v1 uses
    public TLS 443 (D9).
-3. **Metadata:** is command and tag text in Aerol's FSM acceptable for the
-   design partner, with the sealed spec (4c) before GA?
-4. **Billing unit:** managed worker vCPU-hours from heartbeats
-   (recommended), or per-sandbox usage?
+3. **Metadata, decided 2026-12-19:** yes. Command and tag text may sit in
+   Aerol's FSM for the design partner, said plainly in the customer docs
+   (5.3). The sealed spec (4c) ships before GA.
+4. **Billing unit, decided 2026-12-19:** per sandbox: its CPU, memory
+   and running time (Phase 7 item 2).
 5. **Non-payment:** block creates only (recommended), or also stop
    sandboxes on the customer's machines?
 6. **Login:** customer SSO verified at their gateways, with the identity
