@@ -1,7 +1,8 @@
 # Managed sandbox plane (BYOC): Aerol runs the orchestrator, the customer's cloud runs the sandboxes
 
 Status: draft plan for review (2026-12-18). D1 decided by the owner on
-2026-12-19: Aerol runs the orchestrator. Nothing here is built.
+2026-12-19: Aerol runs the orchestrator. D9 decided the same day: v1 takes
+any Kubernetes cluster through the Helm chart. Nothing here is built.
 Every fact about today's code was read on `origin/main` at `c7551530c` and
 cites a file and line. The citations in files changed since were rechecked
 at `55196f15e`. Line numbers can drift by a few lines on newer `main`.
@@ -44,13 +45,13 @@ decided row says so. Section 11 repeats the open ones as questions.
 |---|---|---|---|
 | D1 | **Where the orchestrator runs.** (a) Aerol hosts the orchestrator (the "control cell"); the customer runs gateways and workers. (b) The customer runs the whole cell; Aerol only manages it from outside. | **(a), decided 2026-12-19** | It is what was asked: the orchestrator lives with Aerol. The owner's goal is wide adoption: customers run sandboxes in their own cloud with as little as possible to run themselves. Customers who want to run everything already can, with the free self-hosted version. The code already splits orchestrator nodes (Raft, placement) from agents (workers, gateways) that reach the orchestrator over RPC (`internal/cluster/cluster.go:13-19`). (b) is today's EKS stack plus a management agent; it stays available as the self-hosted BYOC it already is. |
 | D2 | **One control cell per customer data plane** (per customer, per region), not one shared Raft for all customers. | yes | Nothing exists above `OwnerRef` (Section 3.4). One cluster is one trust domain: one CA, one PAT, orchestrator peers act as admin (`pkg/controlplane/principal.go:135-149`), node principals are `Fleet=true`, and placement has no fence by customer (`internal/cluster/placement.go:104-105`). A shared Raft would need all of that rebuilt in the most fragile code we have. Separate cells need none of it. |
-| D3 | **The control cell runs in the same cloud region as the data plane.** | yes | A create entered at a worker makes at least five sequential calls to the orchestrator (Section 4, G7). At 1 ms (same region, PrivateLink) that is ~5-10 ms. At 40 ms (cross-region) it is 200 ms+, which erases the 22-34 ms WASM and Firecracker create times. |
+| D3 | **The control cell runs in the same cloud region as the data plane**, or the closest one when the data plane is on another cloud (Section 11, Q9). | yes | A create entered at a worker makes at least five sequential calls to the orchestrator (Section 4, G7). At 1 ms (same region, PrivateLink) that is ~5-10 ms. At 40 ms (cross-region) it is 200 ms+, which erases the 22-34 ms WASM and Firecracker create times. |
 | D4 | **Every connection starts in the customer's network** ("outbound only", one TCP port, 443). Aerol never dials in. | yes | This is the rule BYOC buyers ask for. Today the orchestrator dials workers in four ways (Section 4, G1), so this needs a link with a reverse channel (Phase 1). |
 | D5 | **The API edge lives in the customer's account.** SDKs, CLI, MCP and the `/daytona`, `/e2b`, `/runloop` facades talk to the customer's gateways. The control cell serves no sandbox routes. | yes | The create body carries plaintext env at the edge (`pkg/api/clustercreate/clustercreate.go:242-262`). Exec, files, sessions and SSH bytes pass through whichever node is the edge (`internal/cluster/forward.go:119-148`). If an orchestrator node were the edge, those bytes would pass through Aerol. |
-| D6 | **Two key rings.** A *data ring* (customer only, wrapped by the customer's KMS key) on gateways and workers. A *control ring* (Aerol only) on the orchestrator. | yes | Today one shared key ring is required on every node, orchestrator nodes included (`internal/config/config.go:3731-3740`, `:4465-4490`). It seals env, registry auth, mounts, toolbox tokens, egress CA keys and move bundles. With D1 that key would sit in Aerol's cloud. |
+| D6 | **Two key rings.** A *data ring* (customer only, wrapped by a key the customer holds: AWS KMS, or HashiCorp Vault or an HSM outside AWS) on gateways and workers. A *control ring* (Aerol only) on the orchestrator. | yes | Today one shared key ring is required on every node, orchestrator nodes included (`internal/config/config.go:3731-3740`, `:4465-4490`). It seals env, registry auth, mounts, toolbox tokens, egress CA keys and move bundles. With D1 that key would sit in Aerol's cloud. |
 | D7 | **Sandbox tokens and cloud-identity tokens are signed in the data plane**, not by the orchestrator. | yes | Today only orchestrator nodes hold the signing seed (`internal/cluster/fsm_server_signing.go:12-19`). It signs `avmst_` sandbox tokens and seals the cloud-identity keys. A signer in Aerol's cloud could mint a token that opens a customer sandbox, or one the customer's AWS account trusts. |
 | D8 | **A lost link is not a dead fleet.** The control cell must not orphan or move sandboxes because it cannot hear the data plane. | yes | Today the leader moves or orphans a node's sandboxes 30 s after its gossip calls the node dead (`internal/cluster/dead_owner.go:14-27`). A cut link would look like every worker dying at once. Phase 3 adds a brake and a data-plane witness. |
-| D9 | **v1 scope: EKS data planes**, built by the existing one-click stack in a "managed" mode. Runtimes: containerd, gVisor (the EKS default), WASM. Firecracker and VM (non-Kubernetes) data planes come later. | yes | The operator, chart and stack exist and were run live (`packaging/eks/aerolvm-eks.yaml`). Pod mode already fences pods when the ownership lease runs out; the VM path does not yet (TODOS "Enforce the ownership lease when sandboxd is down on a VM", P1). |
+| D9 | **v1 scope: any Kubernetes 1.30+ cluster, installed with the Helm chart.** EKS is the tested path, with the one-click stack in a "managed" mode. AKS and GKE each get a live run next (Phase 8). Outside AWS, the customer's key sits in HashiCorp Vault or an HSM (PKCS#11), and the link is TLS on 443 over the internet. Runtimes: containerd, gVisor (the stack's default), WASM. Firecracker and VM (non-Kubernetes) data planes come later. | **yes, decided 2026-12-19** | The chart already installs into a cluster the customer runs: EKS, AKS, GKE or kind (`docs/src/content/docs/kubernetes/index.mdx`), and CI runs it on kind. What it needs is generic: Kubernetes 1.30+, cert-manager, Linux nodes with cgroup v2 and `br_netfilter`, and privileged worker pods or pod mode. Only the setup stack, AWS KMS and PrivateLink are AWS-only. The wrapped key already works with `awskms`, `vault` or `pkcs11` (`internal/config/config.go:3755-3768`), and sandbox cloud identity already works with AWS, Google Cloud and Azure (`docs/src/content/docs/sandbox-cloud-identity.mdx`). The operator, chart and stack were run live on EKS (`packaging/eks/aerolvm-eks.yaml`). Pod mode already fences pods when the ownership lease runs out; the VM path does not yet (TODOS "Enforce the ownership lease when sandboxd is down on a VM", P1). |
 | D10 | **No standing Aerol IAM role in the customer account in v1.** The in-cluster operator pulls desired state over the link. A scoped cross-account role (with ExternalId) for infrastructure changes is a later, opt-in mode. | yes | Banks refuse standing vendor access. Today the stack's only vendor hook is `AdminPrincipalArn`, which grants EKS cluster admin and needs inbound API access (`packaging/eks/aerolvm-eks.yaml:144-153`, `:874-884`). |
 | D11 | **Everything new is opt-in and off by default.** Self-hosted single node and self-hosted clusters behave byte for byte as today. | yes | ROADMAP: the open-source daemon never needs an Aerol account. Cluster code must stay a no-op when cluster mode is off (CLAUDE.md). |
 | D12 | **What goes in this repo.** Everything that runs in the customer's account, and every change to `sandboxd`, the operator, the chart and the stack, is open source in this repo: the link, the remote mode, the key split, the data-plane signer, the partition brake, the trial size, cell limits and the pause-creates switch. Services that run only in Aerol's cloud to run the business are private, in `aerol-ai/microvm-billing`: the fleet manager, console, sign-up, billing, orchestrator hosting and the link endpoint. Aerol's orchestrator runs the same open-source `sandboxd`; the private side drives it through its admin API. | yes | Go does not let another module import `internal/` packages, and this work sits in `internal/cluster`, `internal/service` and `internal/config`: a private copy would be a fork of the most fragile code. Customers can read every line that runs in their account, which speeds up their security review. Same split the `pkg/controlplane` seam already uses (`pkg/controlplane/controlplane.go:1-11`). A self-hoster can run a "split" cell with their own orchestrator in another VPC, which is useful on its own. |
@@ -294,7 +295,7 @@ flowchart LR
 | Control cell (the orchestrator) | Aerol, one namespace per customer data plane | 3 orchestrator nodes (`sandboxd`, `server` role) in a new `control-only` operator shape: Raft, placement, membership, rollout leader, quotas, token records. No gateways, no workers, no sandbox routes. |
 | Link endpoint | Aerol, per region | A TLS listener on 443 (NLB, and optionally a PrivateLink endpoint service). Routes each link to its control cell by SNI. Can be the orchestrator nodes' own listener. |
 | Fleet manager | Aerol, private | Orgs, self-serve sign-up and trials, data planes, control-cell lifecycle (creates the `AerolCluster`), enrollment tokens, desired versions, billing ingest, standing. Grows out of `microvm-billing`. |
-| Data plane | Customer account | EKS from the stack in managed mode. Operator in remote mode. Gateways (API edge, ingress, SSH gateway, token and identity signer). Workers. Data ring wrapped by the customer's KMS key. |
+| Data plane | Customer account | A Kubernetes cluster: EKS from the stack in managed mode, or any cluster through Helm (D9). Operator in remote mode. Gateways (API edge, ingress, SSH gateway, token and identity signer). Workers. Data ring wrapped by the customer's KMS key. |
 | Link | Customer to Aerol | Each gateway and worker keeps one outbound mTLS session to each orchestrator node of its cell. Requests flow both ways over it. The operator uses plain outbound HTTPS. |
 
 Inside the data plane, gateways and workers gossip with each other as today
@@ -485,9 +486,11 @@ a. **Two key rings** (D6). Split `s.cipher` users into data-ring rows
    `cluster_secrets`, sandbox-token keys, the audit exec-digest HMAC) and
    control-ring rows (whatever the orchestrator must open). In remote mode,
    `checkClusterCredentialKey` asks each role only for its own ring. The
-   data ring uses `custody=wrapped` with the customer's KMS key; the stack
-   makes the key and a key policy that lets only gateway and worker roles
-   decrypt. Fragile: `/add-store-column` if any row changes shape;
+   data ring uses `custody=wrapped` with a key the customer holds. On AWS
+   the stack makes a KMS key and a key policy that lets only gateway and
+   worker roles decrypt. Outside AWS the chart points at the customer's
+   Vault or HSM (PKCS#11), which `pkg/secrets` already supports. Native
+   Google Cloud KMS and Azure Key Vault are later work. Fragile: `/add-store-column` if any row changes shape;
    migration test from a single-ring cell.
 
 b. **Data-plane signer** (D7). Gateways hold the signing seed, sealed by
@@ -572,8 +575,10 @@ Effort: human L / CC L.
    check that says before install whether the cluster can run workers
    (privileged pods allowed, or a RuntimeClass for pod mode; the
    runtimes asked for; outbound 443 to the link endpoint); and the
-   install steps in the docs. v1 is still EKS (D9). Other Kubernetes
-   clusters follow once the preflight passes there. This repo.
+   install steps in the docs. This is the v1 path for every cluster the
+   stack does not build (D9). The preflight also checks the Kubernetes
+   version, cert-manager, cgroup v2, `br_netfilter` and the key store
+   (Vault or an HSM outside AWS). This repo.
 6. **Trial orchestrator (one node).** Three orchestrator pods for every
    free trial is the biggest cost of D2. Allow `servers.count: 1` in
    the `control-only` shape, marked as a trial: one Raft voter, its WAL
@@ -632,7 +637,9 @@ Effort: human M / CC M.
    soak need for this topology.
 2. **Live two-account run** (new scenario, costs money, operator-run): a
    control cell in an Aerol account, a data plane from the managed stack in
-   a second account, linked over PrivateLink and over the internet.
+   a second account, linked over PrivateLink and over the internet. Then
+   one run each on AKS and GKE: a data plane from the Helm install
+   (Phase 6 item 5), its key in Vault, linked over the internet.
 3. **Scale:** 100 control cells on one Aerol EKS cluster; one data plane
    with 50 workers.
 4. **Docs:** a new `byoc.mdx` page (five-language tabs per CLAUDE.md),
@@ -687,7 +694,10 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 - A shared multi-customer Raft (D2).
 - Aerol-hosted API edge for BYOC customers (D5). The vendor-hosted SaaS
   stays a separate product on the existing managed build.
-- VM data planes, Firecracker, AKS and GKE data planes.
+- VM data planes and Firecracker.
+- Native Google Cloud KMS and Azure Key Vault, and Google's and Azure's
+  private links. In v1, Vault or an HSM and the internet link cover
+  those clouds (D9).
 - Standing vendor IAM roles in customer accounts (D10).
 - A global front door that routes a create to the right customer.
 
@@ -713,8 +723,9 @@ Every row but the last is in this repo (D12).
 1. **D1, decided 2026-12-19:** Aerol hosts the orchestrator (the control
    cell). The customer runs gateways and workers. Running the whole cell in
    the customer's account stays what it is today: self-hosted.
-2. **Link path for v1:** public TLS 443 only, PrivateLink only, or both
-   (recommended: both, public by default)?
+2. **Link path for v1 on AWS:** public TLS 443 only, PrivateLink only, or
+   both (recommended: both, public by default)? Outside AWS, v1 uses
+   public TLS 443 (D9).
 3. **Metadata:** is command and tag text in Aerol's FSM acceptable for the
    design partner, with the sealed spec (4c) before GA?
 4. **Billing unit:** managed worker vCPU-hours from heartbeats
@@ -725,7 +736,12 @@ Every row but the last is in this repo (D12).
    file managed from Aerol's console (recommended), or Aerol's own login
    through `Validator`? One data plane cannot run both today. Aerol's
    own login would put private code on the customer's gateways (D12).
-7. **v1 scope:** EKS with containerd, gVisor and WASM (recommended), or is
-   Firecracker needed for the first customer?
+7. **v1 runtimes:** containerd, gVisor and WASM (recommended), or is
+   Firecracker needed for the first customer? (Which clusters: decided,
+   D9.)
 8. **Vendor IAM role:** none in v1 (recommended), or a scoped cross-account
    role so Aerol can resize node pools?
+9. **Orchestrators for other clouds:** for AKS and GKE data planes, does
+   Aerol host orchestrators in Azure and Google Cloud too, or in the
+   closest AWS region? The Phase 1 spike's 1, 10 and 40 ms numbers show
+   what the gap costs a create.
