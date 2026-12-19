@@ -7,6 +7,7 @@ Checked against: `main` at 27d68e900dc04e49c08e68698b9058567eb0f353. Line
 numbers are from that commit. Function names are the stable anchor.
 Depends on: `plans/firecracker-v1.19-kvm.md` (PR #1906). Firecracker
 nodes on 26.04 need Firecracker v1.19 (§2, H2).
+Roadmap: one "will do" item in `ROADMAP.md` points here.
 
 ---
 

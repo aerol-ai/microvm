@@ -7,6 +7,7 @@ This roadmap says what AerolVM intends to do, and not do, from October 2026 thro
 - Keep the open-source daemon (`sandboxd`), the in-sandbox agent (`toolboxd`), the docs, and the five SDKs: TypeScript, Python, Go, Rust, and Java. A user-facing API change updates each SDK that exposes that API.
 - Keep both ways of running it: self-host on your own Linux host (install script, Ansible, or Terraform), and the managed multi-tenant service.
 - Keep the current runtimes. OCI sandboxes stay on containerd by default. gVisor, Firecracker, WASM, and the V8 isolate runtime stay available. The isolate runtime stays off unless the operator turns it on.
+- Move the Linux servers that AerolVM builds and tests from Ubuntu 22.04 to Ubuntu 26.04 LTS, because free security fixes for 22.04 end on May 31, 2027. New servers get 26.04 by default, and existing servers move one at a time. Firecracker servers move after the upgrade to Firecracker v1.19, which keeps sandbox creates fast on the newer 26.04 kernel. The plan is in [plans/ubuntu-26.04-hosts.md](plans/ubuntu-26.04-hosts.md).
 - Keep single-node installs on SQLite, with no external database required. Cluster mode stays optional: Raft for placement and SWIM gossip for membership.
 - Keep the `/e2b` and `/daytona` HTTP facades working for callers that already use those SDKs against AerolVM.
 - Ship `aerolvm`, a CLI and MCP server, as the interface AI agents use to drive sandboxes: locally over stdio, and from sandboxd's opt-in `/mcp` endpoint with the same bearer tokens. It is a client of the existing API, not a second API.
