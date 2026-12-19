@@ -559,6 +559,12 @@ func runInputCheck(t *testing.T, stack *yaml.Node, mode string, cases []inputCas
 			"0.7.11": map[string]string{"values": "worker:\n  firecracker:\n    warmPool:\n      size: 0\n  nitroMode: false\n", "crds": "allocatableMemoryMiB:\n"},
 			"0.7.7":  map[string]string{"values": "worker: {}\n", "crds": ""},
 		}
+		// The template's default is the release being cut, and that
+		// release publishes its own chart. So GHCR has it, as the newest:
+		// without this, every release bump fails "good inputs pass".
+		if _, ok := charts[defaults["AerolvmVersion"]]; !ok {
+			charts[defaults["AerolvmVersion"]] = charts["0.7.12"]
+		}
 		for k, v := range c.charts {
 			charts[k] = v
 		}
