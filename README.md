@@ -30,6 +30,12 @@
   <a href="https://www.bestpractices.dev/projects/15170"><img src="https://www.bestpractices.dev/projects/15170/badge" alt="OpenSSF Best Practices"></a>
 </p>
 
+<p align="center">
+  <a href="https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=https%3A%2F%2Faerolvm-downloads.s3.us-east-1.amazonaws.com%2Faerolvm%2Flatest%2Faerolvm-eks.yaml&amp;stackName=aerolvm"><img src="https://img.shields.io/badge/Deploy%20to%20EKS-FF9900?style=for-the-badge" alt="Deploy to EKS"></a>
+  <br/>
+  <sub>One CloudFormation stack makes a new EKS cluster with AerolVM in your AWS account, in about 25 minutes. <a href="https://microvm.aerol.ai/kubernetes/eks">What it makes and costs</a></sub>
+</p>
+
 &nbsp;
 
 AerolVM is open-source sandbox infrastructure that you run yourself, on any cloud or on your own servers. Each sandbox is an isolated machine with its own files, its own network, and its own CPU and memory limits. You choose how strong the wall is for each sandbox: OCI containers on **containerd** (the default), gVisor, Firecracker microVMs, WASM, or V8 isolates. The fastest path creates a sandbox in about **4ms** on the server.
@@ -311,13 +317,14 @@ If your code already uses the e2b, Daytona, or Runloop SDK, AerolVM has API faca
 
 ## Installation
 
-Pick where you want to run it. The SDK code is the same in all three.
+Pick where you want to run it. The SDK code is the same everywhere.
 
 | Where | You need | Guide |
 | :--- | :--- | :--- |
 | Your computer | macOS or Linux with Docker | [Install on your computer](https://microvm.aerol.ai/getting-started/local-setup) |
 | One server on any cloud, or your own | One Ubuntu or Debian server and a domain on Cloudflare | [Install on a server](https://microvm.aerol.ai/getting-started/single-node-setup) |
 | A cluster | Three or more Linux machines, on any cloud. One command on each machine, or Terraform on AWS. | [Clusters](https://microvm.aerol.ai/cluster) |
+| A new EKS cluster | An AWS account. One stack makes the cluster and installs AerolVM in about 25 minutes. With the defaults it costs about $1.40 an hour. | [Deploy to EKS](https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=https%3A%2F%2Faerolvm-downloads.s3.us-east-1.amazonaws.com%2Faerolvm%2Flatest%2Faerolvm-eks.yaml&stackName=aerolvm) · [One-click EKS](https://microvm.aerol.ai/kubernetes/eks) |
 
 The installer gets HTTPS certificates through Cloudflare DNS, which is the only DNS provider it supports today. All installer flags are in [Installer options](https://microvm.aerol.ai/getting-started/installer-options).
 
