@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -42,5 +43,20 @@ func TestHasLocalSandbox(t *testing.T) {
 	_ = st.Close()
 	if !svc.HasLocalSandbox(ctx, "sb-elsewhere") {
 		t.Fatal("a store error must not read as absent")
+	}
+}
+
+// RouteRecheck is the router's F7 switch (SB_CLUSTER_ROUTE_RECHECK): on
+// unless turned off, and a nil service routes nothing again.
+func TestRouteRecheck(t *testing.T) {
+	if !(&Service{}).RouteRecheck() {
+		t.Fatal("RouteRecheck = false by default")
+	}
+	if (&Service{cfg: config.Config{ClusterRouteRecheckOff: true}}).RouteRecheck() {
+		t.Fatal("RouteRecheck = true with SB_CLUSTER_ROUTE_RECHECK=false")
+	}
+	var nilSvc *Service
+	if nilSvc.RouteRecheck() {
+		t.Fatal("a nil service must not route again")
 	}
 }

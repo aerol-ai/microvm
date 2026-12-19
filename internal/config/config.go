@@ -1693,6 +1693,17 @@ type Config struct {
 	// cluster. Ignored on server-role nodes, which read their own placement
 	// copy. Rationale in setup/config-defaults.md. SB_CLUSTER_OWNER_CACHE.
 	ClusterOwnerCache bool
+	// ClusterRouteRecheckOff turns off the F7 re-route on the node a client
+	// called (pkg/api/clusterroute): a forward routed from a lookup carries no
+	// route-hint token, and a call is never routed again from the raft
+	// leader's copy, so a cache entry turned down is routed again from a
+	// lookup, as before; and an owner whose lookup is older than the edge's
+	// epoch does not ask the leader. The owner still answers "not here" to a
+	// tokened forward for a sandbox it holds no row for. A rollback switch,
+	// not a tuning knob: off, a call routed from a lagging reading can again
+	// get the old owner's 404 for a sandbox running elsewhere.
+	// SB_CLUSTER_ROUTE_RECHECK=false (default true).
+	ClusterRouteRecheckOff bool
 	// RouteDNSAddr is the loopback address of the sandboxd route responder
 	// that the static Caddy routes query (plans/ingress-proxy-routing.md
 	// §3.2). On ingress nodes the resolver routes *.rt.internal here.
@@ -2874,6 +2885,7 @@ func load(keyTool bool) (Config, error) {
 		ClusterShardAwareIngress:         getEnvBool("SB_CLUSTER_SHARD_AWARE_INGRESS", false),
 		IngressProxyRouting:              getEnvBool("SB_INGRESS_PROXY_ROUTING", true),
 		ClusterOwnerCache:                getEnvBool("SB_CLUSTER_OWNER_CACHE", true),
+		ClusterRouteRecheckOff:           !getEnvBool("SB_CLUSTER_ROUTE_RECHECK", true),
 		RouteDNSAddr:                     getEnv("SB_ROUTE_DNS_ADDR", "127.0.0.1:53053"),
 		RouteDNSLinkAddr:                 getEnv("SB_ROUTE_DNS_LINK_ADDR", ""),
 		HostPortRedirectPort:             getEnvInt("SB_HOSTPORT_REDIRECT_PORT", 21215),
