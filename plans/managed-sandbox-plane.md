@@ -1,11 +1,8 @@
 # Managed sandbox plane (BYOC): Aerol runs the orchestrator, the customer's cloud runs the sandboxes
 
-Status: draft plan for review (2026-12-18). D1 decided by the owner on
-2026-12-19: Aerol runs the orchestrator. D9 decided the same day: v1 takes
-any Kubernetes cluster through the Helm chart. Q9 decided too: for now every
-orchestrator runs on AWS, in the region nearest its data plane. Q2, Q3
-and Q4 decided the same day: both link paths, metadata accepted until
-Phase 4c, billing per sandbox. Nothing here is built.
+Status: draft plan for review (2026-12-18). The owner answered every
+open decision on 2026-12-19; each is marked "decided" in Section 2 and
+Section 11. Nothing here is built.
 Every fact about today's code was read on `origin/main` at `c7551530c` and
 cites a file and line. The citations in files changed since were rechecked
 at `55196f15e`. Line numbers can drift by a few lines on newer `main`.
@@ -54,8 +51,8 @@ decided row says so. Section 11 repeats the open ones as questions.
 | D6 | **Two key rings.** A *data ring* (customer only, wrapped by a key the customer holds: AWS KMS, or HashiCorp Vault or an HSM outside AWS) on gateways and workers. A *control ring* (Aerol only) on the orchestrator. | yes | Today one shared key ring is required on every node, orchestrator nodes included (`internal/config/config.go:3731-3740`, `:4465-4490`). It seals env, registry auth, mounts, toolbox tokens, egress CA keys and move bundles. With D1 that key would sit in Aerol's cloud. |
 | D7 | **Sandbox tokens and cloud-identity tokens are signed in the data plane**, not by the orchestrator. | yes | Today only orchestrator nodes hold the signing seed (`internal/cluster/fsm_server_signing.go:12-19`). It signs `avmst_` sandbox tokens and seals the cloud-identity keys. A signer in Aerol's cloud could mint a token that opens a customer sandbox, or one the customer's AWS account trusts. |
 | D8 | **A lost link is not a dead fleet.** The control cell must not orphan or move sandboxes because it cannot hear the data plane. | yes | Today the leader moves or orphans a node's sandboxes 30 s after its gossip calls the node dead (`internal/cluster/dead_owner.go:14-27`). A cut link would look like every worker dying at once. Phase 3 adds a brake and a data-plane witness. |
-| D9 | **v1 scope: any Kubernetes 1.30+ cluster, installed with the Helm chart.** EKS is the tested path, with the one-click stack in a "managed" mode. AKS and GKE each get a live run next (Phase 8). Outside AWS, the customer's key sits in HashiCorp Vault or an HSM (PKCS#11), and the link is TLS on 443 over the internet. Runtimes: containerd, gVisor (the stack's default), WASM. Firecracker and VM (non-Kubernetes) data planes come later. | **yes, decided 2026-12-19** | The chart already installs into a cluster the customer runs: EKS, AKS, GKE or kind (`docs/src/content/docs/kubernetes/index.mdx`), and CI runs it on kind. What it needs is generic: Kubernetes 1.30+, cert-manager, Linux nodes with cgroup v2 and `br_netfilter`, and privileged worker pods or pod mode. Only the setup stack, AWS KMS and PrivateLink are AWS-only. The wrapped key already works with `awskms`, `vault` or `pkcs11` (`internal/config/config.go:3755-3768`), and sandbox cloud identity already works with AWS, Google Cloud and Azure (`docs/src/content/docs/sandbox-cloud-identity.mdx`). The operator, chart and stack were run live on EKS (`packaging/eks/aerolvm-eks.yaml`). Pod mode already fences pods when the ownership lease runs out; the VM path does not yet (TODOS "Enforce the ownership lease when sandboxd is down on a VM", P1). |
-| D10 | **No standing Aerol IAM role in the customer account in v1.** The in-cluster operator pulls desired state over the link. A scoped cross-account role (with ExternalId) for infrastructure changes is a later, opt-in mode. | yes | Banks refuse standing vendor access. Today the stack's only vendor hook is `AdminPrincipalArn`, which grants EKS cluster admin and needs inbound API access (`packaging/eks/aerolvm-eks.yaml:144-153`, `:874-884`). |
+| D9 | **v1 scope: any Kubernetes 1.30+ cluster, installed with the Helm chart.** EKS is the tested path, with the one-click stack in a "managed" mode. AKS and GKE each get a live run next (Phase 8). Outside AWS, the customer's key sits in HashiCorp Vault or an HSM (PKCS#11), and the link is TLS on 443 over the internet. Runtimes: all of them, now (Q7): containerd, gVisor (the stack's default), WASM and Firecracker. Firecracker runs as `firecracker` (KVM, on metal or nested-virtualization nodes) or `firecracker-nitro` (ordinary EC2 machines); on AKS and GKE only where the machines offer KVM, untested until a live run. V8 isolates keep today's default (off). VM (non-Kubernetes) data planes come later. | **yes, decided 2026-12-19** | The chart already installs into a cluster the customer runs: EKS, AKS, GKE or kind (`docs/src/content/docs/kubernetes/index.mdx`), and CI runs it on kind. What it needs is generic: Kubernetes 1.30+, cert-manager, Linux nodes with cgroup v2 and `br_netfilter`, and privileged worker pods or pod mode. Only the setup stack, AWS KMS and PrivateLink are AWS-only. The wrapped key already works with `awskms`, `vault` or `pkcs11` (`internal/config/config.go:3755-3768`), and sandbox cloud identity already works with AWS, Google Cloud and Azure (`docs/src/content/docs/sandbox-cloud-identity.mdx`). The operator, chart and stack were run live on EKS (`packaging/eks/aerolvm-eks.yaml`), and Firecracker already runs on EKS both ways (`docs/src/content/docs/hardware-isolation-on-eks.mdx`). Pod mode already fences pods when the ownership lease runs out; the VM path does not yet (TODOS "Enforce the ownership lease when sandboxd is down on a VM", P1). |
+| D10 | **An Aerol IAM role in the customer account is optional.** v1 works without it: the in-cluster operator pulls desired state over the link. When a role makes things easier for the customer (adding machines, setting up PrivateLink, updating the stack), Aerol asks for one: scoped to what the stack made, assumed only with an ExternalId, logged in CloudTrail, and removable by the customer at any time. AWS only in v1. | **yes, decided 2026-12-19** | Many customers want help with their infrastructure, and some (banks among them) refuse standing vendor access, so it has to be their choice. Today the stack's only vendor hook is `AdminPrincipalArn`, which grants EKS cluster admin and needs inbound API access (`packaging/eks/aerolvm-eks.yaml:144-153`, `:874-884`). The scoped role replaces it in managed mode. |
 | D11 | **Everything new is opt-in and off by default.** Self-hosted single node and self-hosted clusters behave byte for byte as today. | yes | ROADMAP: the open-source daemon never needs an Aerol account. Cluster code must stay a no-op when cluster mode is off (CLAUDE.md). |
 | D12 | **What goes in this repo.** Everything that runs in the customer's account, and every change to `sandboxd`, the operator, the chart and the stack, is open source in this repo: the link, the remote mode, the key split, the data-plane signer, the partition brake, the trial size, cell limits and the pause-creates switch. Services that run only in Aerol's cloud to run the business are private, in `aerol-ai/microvm-billing`: the fleet manager, console, sign-up, billing, orchestrator hosting and the link endpoint. Aerol's orchestrator runs the same open-source `sandboxd`; the private side drives it through its admin API. | yes | Go does not let another module import `internal/` packages, and this work sits in `internal/cluster`, `internal/service` and `internal/config`: a private copy would be a fork of the most fragile code. Customers can read every line that runs in their account, which speeds up their security review. Same split the `pkg/controlplane` seam already uses (`pkg/controlplane/controlplane.go:1-11`). A self-hoster can run a "split" cell with their own orchestrator in another VPC, which is useful on its own. |
 
@@ -370,12 +367,14 @@ See Section 7 for the full list. The ones that gate later phases:
    `--skip-signatures` from the EKS stack. File as one issue. human M / CC S.
 2. **Re-pin `microvm-billing` to the current release** and adopt
    `Admitter`, `Witness` and roles. human S / CC S. This is for the
-   vendor-hosted SaaS. BYOC needs the managed `sandboxd` build only if Q6
-   picks Aerol's own login (D12).
+   vendor-hosted SaaS. BYOC does not need the managed `sandboxd` build:
+   login is the customer's own (Q6, D12).
 3. **Live EKS rerun** of the density and slot fixes #1877-#1879 and
    #1886-#1888, which are untested live. The managed stack builds on them.
 4. **#1793** test images from ECR Public, so the live runs in Phase 8 do
    not fail on Docker Hub limits. human S / CC S.
+5. **#1792** Firecracker sandboxes from templates built on v0.7.7 have no
+   DNS. Firecracker is in v1 (Q7).
 
 ### Phase 1. The link
 
@@ -558,7 +557,8 @@ Effort: human L / CC L.
    (NoEcho), `ControlEndpoint`, optional `PrivateLinkServiceName`,
    `Domain`. It creates the data-ring KMS key, the optional VPC endpoint,
    and installs the chart in remote mode. `AdminPrincipalArn` stays empty
-   by default. No vendor role.
+   by default. A new optional parameter makes the scoped Aerol role (D10);
+   it is off unless the customer turns it on.
 2. **DNS and certificates.** Default: a subzone
    `<org>.<region>.<aerol domain>` delegated to a Route 53 zone the stack
    creates in the customer account; cert-manager does DNS-01 there with
@@ -583,7 +583,8 @@ Effort: human L / CC L.
    install steps in the docs. This is the v1 path for every cluster the
    stack does not build (D9). The preflight also checks the Kubernetes
    version, cert-manager, cgroup v2, `br_netfilter` and the key store
-   (Vault or an HSM outside AWS). This repo.
+   (Vault or an HSM outside AWS), and on Firecracker pools KVM or Nitro
+   Enclaves on the nodes. Pod mode cannot run Firecracker. This repo.
 6. **Trial orchestrator (one node).** Three orchestrator pods for every
    free trial is the biggest cost of D2. Allow `servers.count: 1` in
    the `control-only` shape, marked as a trial: one Raft voter, its WAL
@@ -660,7 +661,10 @@ Effort: human M / CC M.
    a second account, linked over PrivateLink and over the internet. Then
    one run each on AKS and GKE: a data plane from the Helm install
    (Phase 6 item 5), its key in Vault, linked over the internet to a
-   control cell in the nearest AWS region (D3).
+   control cell in the nearest AWS region (D3). The EKS runs cover
+   Firecracker both ways: one data plane on nested-virtualization nodes
+   (`firecracker`) and one with `firecracker-nitro` (a cluster runs one
+   Firecracker kind).
 3. **Scale:** 100 control cells on one Aerol EKS cluster; one data plane
    with 50 workers.
 4. **Docs:** a new `byoc.mdx` page (five-language tabs per CLAUDE.md),
@@ -696,7 +700,7 @@ starting Phase 1. These should be done first or alongside, in this order:
 | 7 | TODOS: a cut-off node serves an old JWKS for up to 30 min (P3) | Cut-offs are normal in BYOC; gateways become the issuer | Phase 4b |
 | 8 | TODOS: enforce the ownership lease when sandboxd is down on a VM (P1) | Needed before VM data planes; v1 is EKS (pod mode is covered) | Before VM data planes; keep P1 for self-hosted |
 | 9 | #84 multi-node soak harness | Folded into the Phase 8 lab | Phase 8 |
-| 10 | #1792 Firecracker templates built on v0.7.7 have no DNS | Only if Firecracker joins the managed scope | With Firecracker |
+| 10 | #1792 Firecracker templates built on v0.7.7 have no DNS | Firecracker is in v1 (Q7) | Phase 0 |
 
 Not affected: #1857 (raft race, upstream, CI only), #1856 (snapshot list
 follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
@@ -713,6 +717,7 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 | Metadata in Aerol's FSM | Some buyers will object to command and names leaving | Phase 4c sealed spec; document 5.3 |
 | Aerol ships the binary | Trust is reduced, not removed | Signatures, digests, approval gate, version pin |
 | Harder support | Slower debugging without data access | Health summary; later break-glass design |
+| Firecracker needs KVM or Nitro machines | Metal costs more; not every machine type can nest; AKS and GKE untested | `firecracker-nitro` on ordinary EC2; the preflight says which pools can run it; containers and gVisor stay the default |
 | Usage is measured on the customer's machines | A data plane could under-report | The orchestrator checks samples against its own placement records (Phase 7 item 2) |
 
 ## 9. Not in v1
@@ -720,12 +725,13 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 - A shared multi-customer Raft (D2).
 - Aerol-hosted API edge for BYOC customers (D5). The vendor-hosted SaaS
   stays a separate product on the existing managed build.
-- VM data planes and Firecracker.
+- VM (non-Kubernetes) data planes. Firecracker is in v1 (D9).
 - Orchestrators hosted in Azure or Google Cloud (D3).
 - Native Google Cloud KMS and Azure Key Vault, and Google's and Azure's
   private links. In v1, Vault or an HSM and the internet link cover
   those clouds (D9).
-- Standing vendor IAM roles in customer accounts (D10).
+- A required vendor role. The Aerol role stays optional, and AWS only
+  (D10).
 - A global front door that routes a create to the right customer.
 
 ## 10. Where the code goes
@@ -745,7 +751,7 @@ Every row but the last is in this repo (D12).
 | Trial size, cell limits, pause creates | `operator/internal/controller/cluster_controller.go`, `internal/cluster/fsm*.go`, `internal/config/config.go` |
 | Private | `aerol-ai/microvm-billing` (fleet manager, console, sign-up, billing, orchestrator hosting, link endpoint) |
 
-## 11. Questions for the owner
+## 11. Questions for the owner (all answered 2026-12-19)
 
 1. **D1, decided 2026-12-19:** Aerol hosts the orchestrator (the control
    cell). The customer runs gateways and workers. Running the whole cell in
@@ -758,17 +764,15 @@ Every row but the last is in this repo (D12).
    (5.3). The sealed spec (4c) ships before GA.
 4. **Billing unit, decided 2026-12-19:** per sandbox: its CPU, memory
    and running time (Phase 7 item 2).
-5. **Non-payment:** block creates only (recommended), or also stop
-   sandboxes on the customer's machines?
-6. **Login:** customer SSO verified at their gateways, with the identity
-   file managed from Aerol's console (recommended), or Aerol's own login
-   through `Validator`? One data plane cannot run both today. Aerol's
-   own login would put private code on the customer's gateways (D12).
-7. **v1 runtimes:** containerd, gVisor and WASM (recommended), or is
-   Firecracker needed for the first customer? (Which clusters: decided,
-   D9.)
-8. **Vendor IAM role:** none in v1 (recommended), or a scoped cross-account
-   role so Aerol can resize node pools?
+5. **Non-payment, decided 2026-12-19:** block new creates only; running
+   sandboxes keep running (Phase 5 item 5).
+6. **Login, decided 2026-12-19:** the customer's own SSO, checked at their
+   gateways, with the identity file managed from Aerol's console. No
+   private code runs on the customer's side (D12).
+7. **v1 runtimes, decided 2026-12-19:** all of them, now, Firecracker
+   included (D9).
+8. **Vendor IAM role, decided 2026-12-19:** optional. Aerol asks for a
+   scoped role when it makes things easier for the customer (D10).
 9. **Orchestrators for other clouds, decided 2026-12-19:** for now Aerol
    hosts every orchestrator on AWS, in the region nearest the data plane
    (D3). Azure and Google Cloud hosting comes later.
