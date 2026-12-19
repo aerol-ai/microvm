@@ -312,16 +312,17 @@ func hasCreateNetRules(req models.CreateSandboxRequest) bool {
 
 // applyCreateNetRules installs a create's rules on ip before its workload
 // starts: block-all (a hostname-filtered create arrives as one), or the
-// CIDR lists.
+// CIDR lists. A failure is the node's, marked
+// models.ErrHostFirewallUnavailable (a retryable 503).
 func (c *Client) applyCreateNetRules(ip string, req models.CreateSandboxRequest) error {
 	if req.NetworkBlockAll {
 		if err := c.networkRules.BlockAllEgress(ip); err != nil {
-			return fmt.Errorf("apply network block: %w", err)
+			return fmt.Errorf("apply network block: %w", models.HostFirewallFailure(err))
 		}
 	}
 	if len(req.NetworkAllowOut) > 0 || len(req.NetworkDenyOut) > 0 {
 		if err := c.networkRules.ApplyEgressPolicy(ip, req.NetworkAllowOut, req.NetworkDenyOut); err != nil {
-			return fmt.Errorf("apply egress policy: %w", err)
+			return fmt.Errorf("apply egress policy: %w", models.HostFirewallFailure(err))
 		}
 	}
 	return nil
@@ -881,7 +882,7 @@ func (c *Client) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 			// returning the error.
 			_ = c.networkRules.ClearBlockAllEgress(runtime.ContainerIP)
 			removeWorkload(created.ID)
-			return nil, fmt.Errorf("apply network block: %w", err)
+			return nil, fmt.Errorf("apply network block: %w", models.HostFirewallFailure(err))
 		}
 	}
 
@@ -893,7 +894,7 @@ func (c *Client) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 			// partial policy back and tear the container down.
 			_ = c.networkRules.ClearEgressPolicy(runtime.ContainerIP, req.NetworkAllowOut, req.NetworkDenyOut)
 			removeWorkload(created.ID)
-			return nil, fmt.Errorf("apply egress policy: %w", err)
+			return nil, fmt.Errorf("apply egress policy: %w", models.HostFirewallFailure(err))
 		}
 	}
 	if hasCreateNetRules(req) && !earlyRules {

@@ -11,6 +11,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/api/clusterroute"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // Per-node operator routes for `aerolvm get/describe/cordon/drain/delete
@@ -35,6 +36,9 @@ func (h *handlers) clusterGetNode(w http.ResponseWriter, r *http.Request) {
 		writeNodeError(w, err)
 		return
 	}
+	// As in clusterMembers: the recent creates are the placing server's,
+	// and no reader of this answer counts load.
+	detail.Capacity.Admitting = nil
 	apihttp.WriteJSON(w, http.StatusOK, detail)
 }
 
@@ -147,6 +151,15 @@ func writeNodeError(w http.ResponseWriter, err error) {
 		clusterroute.WriteNotCaughtUp(w, apihttp.WriteError)
 	case errors.Is(err, cluster.ErrNotLeader):
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not leader")
+	case errors.Is(err, cluster.ErrNodeDeleted):
+		// Before ErrUnknownNode, which it wraps. Still a 404: the operator's
+		// observe pass and every older reader take that as "not a member".
+		// The code tells what a 404 cannot: the deny record stands, so the
+		// node will not come back under its old key, and the delete already
+		// handed over what it owned. The operator ends that worker's
+		// decommission on it, instead of waiting for its deadline as for a
+		// dead node that may return (live, EKS, run fu2).
+		apihttp.WriteErrorCode(w, http.StatusNotFound, models.ErrorCodeNodeDeleted, err.Error())
 	case errors.Is(err, cluster.ErrUnknownNode), errors.Is(err, cluster.ErrUnknownMember):
 		apihttp.WriteError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, cluster.ErrNodeStillServing), errors.Is(err, cluster.ErrMemberStillAlive),

@@ -118,6 +118,32 @@ func (e *ImagePullUnavailableError) Unwrap() []error { return []error{e.Err, Err
 // API's default.
 func (e *ImagePullUnavailableError) PullRetryAfter() time.Duration { return e.RetryAfter }
 
+// ErrHostFirewallUnavailable marks a create or a start whose network rules
+// this node's host firewall did not take: an iptables or nftables write
+// failed, such as an insert that met another sandbox's teardown in the
+// chain (F8). The node's fault, not the request's, and the driver or the
+// start rolled the sandbox back first, so the API answers 503 with
+// Retry-After and SDKs retry, where the catch-all 400 told them to give
+// up. Drivers mark with HostFirewallFailure.
+var ErrHostFirewallUnavailable = errors.New("host firewall unavailable")
+
+// hostFirewallError keeps the failure's own text, so the node's log reads
+// as before; only errors.Is learns the mark.
+type hostFirewallError struct{ err error }
+
+func (e *hostFirewallError) Error() string { return e.err.Error() }
+
+// Unwrap lists the failure first, as ImagePullUnavailableError does.
+func (e *hostFirewallError) Unwrap() []error { return []error{e.err, ErrHostFirewallUnavailable} }
+
+// HostFirewallFailure marks err as ErrHostFirewallUnavailable. nil stays nil.
+func HostFirewallFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &hostFirewallError{err: err}
+}
+
 // ErrBuildKitUnavailable is returned by image-build endpoints when the host
 // engine is containerd but buildkitd is not wired yet (Phase 3). Clear error,
 // never a hang — see plans/containerd-engine.md §7.4.

@@ -608,6 +608,11 @@ func (c *Cluster) OwnerOf(sandboxID string) (OwnerInfo, error) {
 	if !ok {
 		return OwnerInfo{}, ErrUnknownSandbox
 	}
+	return c.ownerOfPlacement(p)
+}
+
+// ownerOfPlacement is OwnerOf for a row already read.
+func (c *Cluster) ownerOfPlacement(p Placement) (OwnerInfo, error) {
 	if p.IsOrphaned() {
 		return OwnerInfo{}, ErrOrphaned
 	}

@@ -63,6 +63,19 @@ const (
 	// failover would, as lost() did on the 404 of a server from before
 	// #1880. The pod is gone, so the node is not coming back.
 	lostFailoverBound = 10 * time.Minute
+	// deletedReadAfter is how long the pod of a gateway or worker may be
+	// not ready before observe asks the cluster whether it deleted the
+	// node, and deletedReadEvery spaces the asks (retireDeleted). An agent
+	// restart, an upgrade's swap included, is mostly ready again inside
+	// it; one that is not is only read, and retired only if the cluster
+	// deleted it.
+	deletedReadAfter = 2 * time.Minute
+	deletedReadEvery = time.Minute
+	// deletedReadTimeout bounds that read, below the API client's own
+	// bound: with servers that hang, a cell of not-ready pods would
+	// otherwise hold the node controller's workers on reads that only
+	// look for a delete.
+	deletedReadTimeout = 5 * time.Second
 )
 
 // NodeReconciler reconciles AerolNodes.
@@ -118,6 +131,10 @@ type NodeReconciler struct {
 	// rejects counts the pull pods each node's kubelet refused
 	// (prepull.go).
 	rejects pullRejects
+
+	// deletedReads spaces observe's reads of nodes not ready for a while
+	// (deletedReadDue).
+	deletedReads deletedReads
 }
 
 // DefaultNodeConcurrency is the node controller's workers. Each pass makes
@@ -524,6 +541,16 @@ func (r *NodeReconciler) observe(ctx context.Context, c *v1.AerolCluster, n *v1.
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 	if !agentReady(pod) {
+		if r.deletedReadDue(n, pod) {
+			rctx, cancel := context.WithTimeout(ctx, deletedReadTimeout)
+			_, err := api.GetNode(rctx, n.Name)
+			cancel()
+			if aerolapi.IsNodeDeleted(err) {
+				if res, done, err := r.retireDeleted(ctx, n, api); done || err != nil {
+					return res, err
+				}
+			}
+		}
 		state := v1.StateJoining
 		if n.Status.State == v1.StateServing || n.Status.State == v1.StateRestarting {
 			state = v1.StateRestarting
@@ -532,6 +559,11 @@ func (r *NodeReconciler) observe(ctx context.Context, c *v1.AerolCluster, n *v1.
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 	node, err := api.GetNode(ctx, n.Name)
+	if aerolapi.IsNodeDeleted(err) {
+		if res, done, rerr := r.retireDeleted(ctx, n, api); done || rerr != nil {
+			return res, rerr
+		}
+	}
 	switch {
 	case aerolapi.IsStatus(err, http.StatusNotFound):
 		r.setState(n, v1.StateJoining, "not a cluster member yet")
@@ -602,6 +634,107 @@ func agentReady(pod *corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+// deletedReadDue says whether observe reads a gateway or worker whose agent
+// is not ready, to find out whether the cluster deleted it (retireDeleted).
+// Without the read such a node was never retired: its agent fails /ready,
+// which needs the servers, and observe read only nodes whose agent is
+// ready. Only a pod not ready for deletedReadAfter is read, and once per
+// deletedReadEvery at most: half of what a serving node already costs (a
+// read every 30 s), so even a cell whose every worker is not ready at once
+// (the servers out of reach) reads less than it does serving. A pod the
+// kubelet has not reported on yet is not read. A server keeps its name and
+// its disk, so it is never retired this way.
+func (r *NodeReconciler) deletedReadDue(n *v1.AerolNode, pod *corev1.Pod) bool {
+	if n.Spec.Role == v1.RoleServer {
+		return false
+	}
+	since, now := notReadySince(pod), r.now()
+	if since.IsZero() || now.Sub(since) < deletedReadAfter {
+		return false
+	}
+	return r.deletedReads.due(evacKey(n), now)
+}
+
+// notReadySince is when the pod's Ready condition turned false: zero while
+// it is true, or before the kubelet reports it.
+func notReadySince(pod *corev1.Pod) time.Time {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady && c.Status != corev1.ConditionTrue {
+			return c.LastTransitionTime.Time
+		}
+	}
+	return time.Time{}
+}
+
+// deletedReads is when observe last read each not-ready node (by evacKey).
+// Only in memory: an operator that restarts reads each such node once more
+// at most. Notes older than ten reads' spacing go at each read: their
+// AerolNode is ready again or gone.
+type deletedReads struct {
+	mu sync.Mutex
+	m  map[string]time.Time
+}
+
+// due reports whether key's read is due at now, and if so notes it.
+func (d *deletedReads) due(key string, now time.Time) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if last, ok := d.m[key]; ok && now.Sub(last) < deletedReadEvery {
+		return false
+	}
+	if d.m == nil {
+		d.m = map[string]time.Time{}
+	}
+	pruneNotes(d.m, now, 10*deletedReadEvery, noteTime)
+	d.m[key] = now
+	return true
+}
+
+func (d *deletedReads) forget(key string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.m, key)
+}
+
+// retireDeleted retires a gateway or worker the cluster deleted (`aerolvm
+// delete node`) outside a decommission, as lost() retires one whose pod
+// ended: the node can never serve again. The delete wrote its deny record
+// (every member refuses it, and only a fresh join with a new token takes
+// it back, which a joined pod never gets) and handed what it owned to the
+// rest of the cluster. Its pod went on holding a slot of the pool,
+// Restarting or Joining for good. The answer comes only from a server that
+// applied the deny record, a committed Raft entry, so it is never early.
+//
+// The delete is sent again first: on a deleted node it answers at once and
+// runs the hand-off again, so whatever an earlier delete left half done is
+// handed over; should it fail, nothing has changed and a later read tries
+// again. Then the AerolNode is marked Removed. Its pod is not deleted here:
+// the Removed pass deletes the AerolNode, and its pod goes with it (the
+// worker namespace's sweep, sweepGone, or the owner reference of a
+// gateway's pod), as every removed node's pod does. So the AerolNode is
+// Removed before its pod is gone: should the status write fail, the next
+// pass finds the pod and reads again, and lost() never takes it for a pod
+// that ended without a decommission.
+//
+// It is not counted as a lost worker (AerolVMWorkerPodLost pages): a node
+// delete is a person's act, in the audit log, that reassigned or orphaned
+// what the node owned, and the runbook itself asks for it (a node an
+// upgrade skipped). A server is never retired here: it keeps its name and
+// its disk, so making it again is a person's call; done is false, and the
+// caller goes on as before.
+func (r *NodeReconciler) retireDeleted(ctx context.Context, n *v1.AerolNode, api AerolAPI) (res ctrl.Result, done bool, err error) {
+	if n.Spec.Role == v1.RoleServer {
+		return ctrl.Result{}, false, nil
+	}
+	if err := api.DeleteNode(ctx, n.Name, false); err != nil {
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, true, nil
+	}
+	_ = client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: JoinSecret(n.Name), Namespace: r.podNamespace(n.Spec.Role)}}))
+	r.deletedReads.forget(evacKey(n))
+	r.setState(n, v1.StateRemoved, "the cluster deleted it (aerolvm delete node); replaced")
+	return ctrl.Result{Requeue: true}, true, nil
 }
 
 func containerImage(pod *corev1.Pod, name string) (string, string) {
@@ -805,8 +938,8 @@ func (r *NodeReconciler) machineGone(ctx context.Context, n *v1.AerolNode, pod *
 		meta.SetStatusCondition(&n.Status.Conditions, metav1.Condition{Type: "MachineGone", Status: metav1.ConditionTrue,
 			Reason: "NodeDeleted", Message: "the Kubernetes Node " + pod.Spec.NodeName + " was deleted"})
 		r.setState(n, v1.StateSuspect, "its machine is gone")
-		if n.Spec.Role == v1.RoleWorker && n.Annotations[v1.AnnotationDecommission] != "true" {
-			workerPodsLost.Inc()
+		if n.Annotations[v1.AnnotationDecommission] != "true" {
+			r.countLost(n, "its machine is gone")
 		}
 	}
 	// The pod object goes with its Node; lost() takes it from there.
@@ -819,14 +952,36 @@ func (r *NodeReconciler) machineGone(ctx context.Context, n *v1.AerolNode, pod *
 // leaves the cluster and the AerolNode is removed; the cluster controller
 // makes a replacement.
 func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI) (ctrl.Result, error) {
+	leaving := n.Annotations[v1.AnnotationDecommission] == "true"
 	if n.Status.State != v1.StateDead && n.Status.State != v1.StateSuspect {
-		if n.Spec.Role == v1.RoleWorker {
-			workerPodsLost.Inc()
+		// A leaving worker is counted below, from what it owned: this
+		// first-visit test does not hold for it, as decommission() sets it
+		// Decommissioning at every pass before it hands it here.
+		if !leaving {
+			r.countLost(n, "its pod is gone without a decommission")
 		}
 		r.setState(n, v1.StateSuspect, "its pod is gone")
 	}
 	_ = api.Gone(ctx, n.Name)
 	node, err := api.GetNode(ctx, n.Name)
+	if leaving && ((err == nil && !node.Alive) || aerolapi.IsStatus(err, http.StatusNotFound)) {
+		// decommission() hands a leaving worker here once its pod is gone
+		// and the leader refuses its evacuate as not alive. One that owned
+		// nothing is a planned removal (live run fu2: two such workers
+		// would have paged AerolVMWorkerPodLost). One that still owned
+		// sandboxes lost them as any lost worker does: the failover
+		// rebuilds only failover.policy=recreate ones. Owned is also the
+		// decommission's own last read (Remaining): read after gossip saw
+		// it dead, the leader's count may already be shrinking under the
+		// failover, and a server from before #1880 answers 404 with none.
+		owned := node.SandboxesOwned
+		if d := n.Status.Decommission; d != nil {
+			owned = max(owned, int(d.Remaining))
+		}
+		if owned > 0 {
+			r.countLost(n, fmt.Sprintf("its pod ended during its decommission while it still owned %d sandboxes", owned))
+		}
+	}
 	switch {
 	case aerolapi.IsStatus(err, http.StatusNotFound):
 		// No trace of it left in the cluster. A server from before #1880
@@ -855,7 +1010,17 @@ func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 	_ = client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: JoinSecret(n.Name), Namespace: r.podNamespace(n.Spec.Role)}}))
-	r.setState(n, v1.StateRemoved, "its pod ended; replaced")
+	why := "its pod ended; replaced"
+	if n.Annotations[v1.AnnotationDecommission] == "true" {
+		// Reached from its decommission (an evacuate refused "not alive"
+		// once its pod is gone). Nothing is made for it now: a leaving
+		// worker holds no place in its zone's floor, so the scaler made any
+		// replacement its zone needed when the decommission started.
+		// "replaced" here sent a reader looking for a second one (live,
+		// EKS, run fu2, 2026-12-18).
+		why = "its pod ended while it was being decommissioned"
+	}
+	r.setState(n, v1.StateRemoved, why)
 	return ctrl.Result{Requeue: true}, nil
 }
 
@@ -865,6 +1030,24 @@ func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI
 // first saw that, which starts lostFailoverBound; in status, it outlives an
 // operator restart.
 const CondAwaitingFailover = "AwaitingFailover"
+
+// CondPodLost is on a worker counted in workerPodsLost, which pages
+// AerolVMWorkerPodLost: it makes the count once per worker. The state
+// cannot be that mark on every path: decommission() sets a leaving worker
+// Decommissioning at every pass before it hands it to lost(), so a
+// first-visit test there counted it once a pass. In status, it outlives an
+// operator restart; a status write lost to a conflict can count it again.
+const CondPodLost = "PodLost"
+
+// countLost counts a worker whose pod ended with its sandboxes, once.
+func (r *NodeReconciler) countLost(n *v1.AerolNode, why string) {
+	if n.Spec.Role != v1.RoleWorker || meta.FindStatusCondition(n.Status.Conditions, CondPodLost) != nil {
+		return
+	}
+	workerPodsLost.Inc()
+	meta.SetStatusCondition(&n.Status.Conditions, metav1.Condition{Type: CondPodLost, Status: metav1.ConditionTrue,
+		Reason: "Counted", ObservedGeneration: n.Generation, LastTransitionTime: metav1.NewTime(r.now()), Message: why})
+}
 
 // awaitFailover records lost()'s wait for the dead-owner failover of a node
 // that owns sandboxes, and says how much of lostFailoverBound is left.
@@ -914,10 +1097,8 @@ func (r *NodeReconciler) retireEndedPod(ctx context.Context, n *v1.AerolNode, po
 	case n.Annotations[v1.AnnotationDecommission] == "true":
 	case n.Status.State != v1.StateDead && n.Status.State != v1.StateSuspect:
 		// Counted here, not in lost: Suspect keeps lost from counting it
-		// again.
-		if n.Spec.Role == v1.RoleWorker {
-			workerPodsLost.Inc()
-		}
+		// again, and so does CondPodLost.
+		r.countLost(n, why)
 		r.setState(n, v1.StateSuspect, why)
 	}
 	if err := r.endPod(ctx, n, pod, why); err != nil {
@@ -1057,11 +1238,15 @@ func (r *NodeReconciler) sweepGone(ctx context.Context, name string) error {
 }
 
 // apiReader reads straight from the API server (see Reader).
-func (r *NodeReconciler) apiReader() client.Reader {
-	if r.Reader != nil {
-		return r.Reader
+func (r *NodeReconciler) apiReader() client.Reader { return pastCache(r.Reader, r.Client) }
+
+// pastCache is a reconciler's read past the manager's cache: reader
+// (mgr.GetAPIReader() in main.go), else the client itself, as in tests.
+func pastCache(reader client.Reader, cl client.Client) client.Reader {
+	if reader != nil {
+		return reader
 	}
-	return r.Client
+	return cl
 }
 
 // SetupWithManager registers the controller and maps pods and Nodes back

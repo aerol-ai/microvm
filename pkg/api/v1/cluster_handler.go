@@ -804,6 +804,11 @@ func (h *handlers) clusterMembers(w http.ResponseWriter, r *http.Request) {
 		if denied != nil && denied.IsNodeDenied(m.NodeID) {
 			continue
 		}
+		// A member's recent creates are for the placing server's own
+		// count (Snapshot.Admitting), read from its own member index, not
+		// from this answer: up to 64 entries a node, which every agent's
+		// Members() call would fetch, the create path's included.
+		m.Capacity.Admitting = nil
 		view = append(view, memberView{Member: m, Drained: c.IsNodeDrained(m.NodeID),
 			Zone: m.Capacity.Labels[models.PlacementZoneLabel], Labels: m.Capacity.Labels})
 	}
@@ -1428,7 +1433,28 @@ func (h *handlers) clusterInternalApply(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *handlers) clusterInternalPlacement(w http.ResponseWriter, r *http.Request) {
+	if c := h.deps.Service.Cluster(); c != nil && refuseLeaderReadOnFollower(w, r, c) {
+		return
+	}
 	h.writeInternalPlacement(w, strings.TrimSpace(r.PathValue("id")))
+}
+
+// refuseLeaderReadOnFollower answers 503, and reports true, when the read asks
+// for the raft leader's copy (cluster.LeaderReadQuery) and this server is not
+// the leader. A router asks for it after the node its forward reached said
+// "not here": a follower's copy may still name that node, or no sandbox, for
+// an id created again elsewhere a moment ago (cluster.LeaderReader). The
+// lifecycle reconciler asks for it to prove a sandbox is gone. The agent
+// asks the next server after a 503.
+func refuseLeaderReadOnFollower(w http.ResponseWriter, r *http.Request, c cluster.Client) bool {
+	if r.URL.Query().Get("authoritative") != "true" {
+		return false
+	}
+	if leader := c.Leader(); leader != "" && leader == c.SelfNodeID() {
+		return false
+	}
+	apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not leader")
+	return true
 }
 
 func (h *handlers) clusterInternalPlacementByName(w http.ResponseWriter, r *http.Request) {
@@ -1443,7 +1469,7 @@ func (h *handlers) clusterInternalPlacementByName(w http.ResponseWriter, r *http
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not enabled on this node")
 		return
 	}
-	if refuseStalePlacementRead(w, c) {
+	if refuseLeaderReadOnFollower(w, r, c) || refuseStalePlacementRead(w, c) {
 		return
 	}
 	// Raw-key contract: the path carries one nameIndex key, and the worker
@@ -1875,14 +1901,11 @@ func (h *handlers) clusterInternalPlacementsByIDs(w http.ResponseWriter, r *http
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not enabled on this node")
 		return
 	}
-	if r.URL.Query().Get("authoritative") == "true" {
-		// Destructive lifecycle reconciliation asks the leader explicitly. A
-		// follower's locally valid but lagging FSM cannot prove absence. Normal
-		// failover-readiness batches remain distributable across server nodes.
-		if leader := c.Leader(); leader == "" || leader != c.SelfNodeID() {
-			apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not leader")
-			return
-		}
+	// Destructive lifecycle reconciliation asks the leader explicitly. A
+	// follower's locally valid but lagging FSM cannot prove absence. Normal
+	// failover-readiness batches remain distributable across server nodes.
+	if refuseLeaderReadOnFollower(w, r, c) {
+		return
 	}
 	var req struct {
 		IDs []string `json:"ids"`

@@ -74,6 +74,18 @@ func (p *posRules) Delete(table, chain string, spec ...string) error {
 	return nil
 }
 
+// KeepLast is both kernel backends' end state: one copy of each spec,
+// below every other rule of the chain.
+func (p *posRules) KeepLast(chain string, specs [][]string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, s := range specs {
+		r := strings.Join(s, " ")
+		p.rules[chain] = append(slices.DeleteFunc(p.rules[chain], func(x string) bool { return x == r }), r)
+	}
+	return nil
+}
+
 func (p *posRules) EnsureUserChain(chain string) error { p.touch(chain); return nil }
 func (p *posRules) EnsureForwardJump(chain string) error {
 	return p.EnsureJumpChain("FORWARD", chain)

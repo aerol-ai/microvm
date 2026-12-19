@@ -131,7 +131,7 @@ func TestUnreportedLoadLedger(t *testing.T) {
 		{
 			name: "a heartbeat requested after the record shows it",
 			run: func(u *unreportedLoad) {
-				u.record("w1", cpu(2))
+				u.recordFor("w1", "", cpu(2))
 				u.reported("w1", u.mark())
 			},
 			want: map[string]float64{},
@@ -140,7 +140,7 @@ func TestUnreportedLoadLedger(t *testing.T) {
 			name: "a heartbeat requested before the record may not show it",
 			run: func(u *unreportedLoad) {
 				mark := u.mark()
-				u.record("w1", cpu(2))
+				u.recordFor("w1", "", cpu(2))
 				u.reported("w1", mark)
 			},
 			want: map[string]float64{"w1": 2},
@@ -150,9 +150,9 @@ func TestUnreportedLoadLedger(t *testing.T) {
 			// which refuses a create that fits exactly.
 			name: "only the covered prefix goes, and the rest is re-totalled exactly",
 			run: func(u *unreportedLoad) {
-				u.record("w1", cpu(0.1))
+				u.recordFor("w1", "", cpu(0.1))
 				mark := u.mark()
-				u.record("w1", cpu(0.2))
+				u.recordFor("w1", "", cpu(0.2))
 				u.reported("w1", mark)
 			},
 			want: map[string]float64{"w1": 0.2},
@@ -160,8 +160,8 @@ func TestUnreportedLoadLedger(t *testing.T) {
 		{
 			name: "a heartbeat clears only its own node",
 			run: func(u *unreportedLoad) {
-				u.record("w1", cpu(1))
-				u.record("w2", cpu(3))
+				u.recordFor("w1", "", cpu(1))
+				u.recordFor("w2", "", cpu(3))
 				u.reported("w1", u.mark())
 				u.reported("unknown", u.mark())
 			},
@@ -170,9 +170,9 @@ func TestUnreportedLoadLedger(t *testing.T) {
 		{
 			name: "loads on one node add up",
 			run: func(u *unreportedLoad) {
-				u.record("w1", cpu(1))
-				u.record("w1", cpu(1.5))
-				u.record("", cpu(9))
+				u.recordFor("w1", "", cpu(1))
+				u.recordFor("w1", "", cpu(1.5))
+				u.recordFor("", "", cpu(9))
 				u.reported("", u.mark())
 			},
 			want: map[string]float64{"w1": 2.5},
@@ -180,9 +180,9 @@ func TestUnreportedLoadLedger(t *testing.T) {
 		{
 			name: "a node that left the membership is dropped, this server is kept",
 			run: func(u *unreportedLoad) {
-				u.record("gone", cpu(4))
-				u.record("self", cpu(1))
-				u.record("w1", cpu(2))
+				u.recordFor("gone", "", cpu(4))
+				u.recordFor("self", "", cpu(1))
+				u.recordFor("w1", "", cpu(2))
 				u.retain(map[string]struct{}{"w1": {}}, "self")
 				u.retain(nil, "self") // an empty view is not "everyone left"
 			},
@@ -216,8 +216,8 @@ func TestUnreportedLoadLedger(t *testing.T) {
 // everywhere.
 func TestPendingLoadOfAddsUnreportedToReservations(t *testing.T) {
 	u := &unreportedLoad{} // the zero value, as a struct literal makes it
-	u.record("both", capacity.Request{CPU: 1, MemoryMB: 100, DiskGB: 2, GPUs: 1, Runtime: models.RuntimeGvisor})
-	u.record("promoted", capacity.Request{CPU: 4, Runtime: models.RuntimeDocker})
+	u.recordFor("both", "", capacity.Request{CPU: 1, MemoryMB: 100, DiskGB: 2, GPUs: 1, Runtime: models.RuntimeGvisor})
+	u.recordFor("promoted", "", capacity.Request{CPU: 4, Runtime: models.RuntimeDocker})
 	fsmRuntimes := map[string]int{models.RuntimeGvisor: 3}
 	load := pendingLoad{
 		reserved:   map[string]capacity.Request{"both": {CPU: 2, MemoryMB: 50, DiskGB: 1, GPUs: 1}, "reserved": {CPU: 1}},
@@ -245,13 +245,13 @@ func TestPendingLoadOfAddsUnreportedToReservations(t *testing.T) {
 		t.Fatalf("both: memory/disk/GPU = %+v, want the reservation and the promote together", got)
 	}
 	_, held := load.of("promoted")
-	u.record("promoted", capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
+	u.recordFor("promoted", "", capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
 	if fsmRuntimes[models.RuntimeGvisor] != 3 || held[models.RuntimeDocker] != 1 {
 		t.Fatalf("a lookup or a later record wrote through a shared map: fsm %v, held %v", fsmRuntimes, held)
 	}
 
 	var none *unreportedLoad
-	none.record("w1", capacity.Request{CPU: 1})
+	none.recordFor("w1", "", capacity.Request{CPU: 1})
 	none.reported("w1", 1)
 	none.retain(map[string]struct{}{"w1": {}}, "")
 	if _, _, ok := none.load("w1"); ok || none.mark() != 0 {
@@ -279,13 +279,13 @@ func TestUnreportedLoadFrozen(t *testing.T) {
 		t.Fatal("a nil tracker froze into one")
 	}
 	u := newUnreportedLoad()
-	u.record("w1", capacity.Request{CPU: 2, MemoryMB: 256, DiskGB: 1, GPUs: 1, Runtime: models.RuntimeGvisor})
-	u.record("w1", capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
-	u.record("w2", capacity.Request{CPU: 4, Runtime: models.RuntimeDocker})
+	u.recordFor("w1", "", capacity.Request{CPU: 2, MemoryMB: 256, DiskGB: 1, GPUs: 1, Runtime: models.RuntimeGvisor})
+	u.recordFor("w1", "", capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
+	u.recordFor("w2", "", capacity.Request{CPU: 4, Runtime: models.RuntimeDocker})
 	f := u.frozen()
 	u.reported("w1", u.mark()) // w1's heartbeat now shows both
-	u.record("w2", capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
-	u.record("w3", capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
+	u.recordFor("w2", "", capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
+	u.recordFor("w3", "", capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
 	for _, tc := range []struct {
 		node string
 		cpu  float64
@@ -325,7 +325,7 @@ func TestUnreportedLoadFrozen(t *testing.T) {
 			default:
 			}
 			id := fmt.Sprintf("w%d", i%8)
-			u.record(id, capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
+			u.recordFor(id, "", capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
 			if i%3 == 0 {
 				u.reported(id, u.mark())
 			}
@@ -535,9 +535,9 @@ func TestCapacityHeartbeatClearsOnlyWhatItsRequestCovers(t *testing.T) {
 	}
 	leases := newCapacityLeaseCache("server", nil, 5*time.Second, nil)
 	u := leases.unreported
-	u.record("worker-a", capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
+	u.recordFor("worker-a", "", capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
 	rt := &inFlightPromoteTransport{body: body, during: func() {
-		u.record("worker-a", capacity.Request{CPU: 2, Runtime: models.RuntimeDocker})
+		u.recordFor("worker-a", "", capacity.Request{CPU: 2, Runtime: models.RuntimeDocker})
 	}}
 	c := &Cluster{nodeID: "server", capacityLeases: leases, internalClient: &http.Client{Transport: rt}}
 	members := []Member{{NodeID: "worker-a", InternalURL: "https://worker-a", Role: config.NodeRoleWorker, Alive: true}}
@@ -563,11 +563,11 @@ func TestCapacityLeaseOwnRefreshAndOutOfOrderReads(t *testing.T) {
 		nil,
 	)
 	leases := newCapacityLeaseCache("server", admitter, 5*time.Second, nil)
-	leases.unreported.record("server", capacity.Request{CPU: 2})
+	leases.unreported.recordFor("server", "", capacity.Request{CPU: 2})
 	// The overlay runs after the admitter was read: a promote applied then
 	// is not in this snapshot and must survive it.
 	leases.SetLocalTemplateIDsProvider(func() ([]string, bool) {
-		leases.unreported.record("server", capacity.Request{CPU: 3})
+		leases.unreported.recordFor("server", "", capacity.Request{CPU: 3})
 		return nil, false
 	})
 	leases.refreshLocal(time.Now())
@@ -590,9 +590,9 @@ func TestCapacityLeaseOwnRefreshAndOutOfOrderReads(t *testing.T) {
 // loop's retain is what frees its entries.
 func TestCapacityLeaseRetainDropsDepartedNodesUnreportedLoad(t *testing.T) {
 	leases := newCapacityLeaseCache("server", nil, 5*time.Second, nil)
-	leases.unreported.record("gone", capacity.Request{CPU: 4})
-	leases.unreported.record("worker-a", capacity.Request{CPU: 1})
-	leases.unreported.record("server", capacity.Request{CPU: 1})
+	leases.unreported.recordFor("gone", "", capacity.Request{CPU: 4})
+	leases.unreported.recordFor("worker-a", "", capacity.Request{CPU: 1})
+	leases.unreported.recordFor("server", "", capacity.Request{CPU: 1})
 	leases.retain(map[string]struct{}{"worker-a": {}})
 	got, _ := unreportedTotals(leases.unreported)
 	if _, ok := got["gone"]; ok || got["worker-a"].CPU != 1 || got["server"].CPU != 1 {

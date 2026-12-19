@@ -4435,8 +4435,8 @@ func TestStartSandboxEgressPolicyFailureWave3(t *testing.T) {
 	}
 
 	_, err := svc.StartSandbox(ctx, "sb-egress-fail")
-	if err == nil || !strings.Contains(err.Error(), "apply egress policy on start") {
-		t.Fatalf("StartSandbox() error = %v, want egress failure", err)
+	if !errors.Is(err, models.ErrHostFirewallUnavailable) || !strings.Contains(err.Error(), "apply egress policy on start") {
+		t.Fatalf("StartSandbox() error = %v, want the host firewall's egress failure (a retryable 503)", err)
 	}
 	if base.stopRefs == nil || len(base.stopRefs) != 1 {
 		t.Fatalf("runtime Stop refs = %v, want container stopped on egress failure", base.stopRefs)

@@ -238,6 +238,13 @@ func (s *Service) updateNetworkPolicy(ctx context.Context, id string, req models
 			return nil, err
 		}
 	}
+	// Before anything is stored: the apply would fail at the host firewall
+	// and leave the sandbox held on a policy it can never take.
+	if containerRT && !s.gatewayRouted(&next) {
+		if err := refuseFirewallIPv6(next.NetworkAllowOut, next.NetworkDenyOut); err != nil {
+			return nil, err
+		}
+	}
 	st, err := s.store.GetEgressState(ctx, id)
 	if err != nil {
 		return nil, err

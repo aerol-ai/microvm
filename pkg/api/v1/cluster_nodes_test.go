@@ -18,7 +18,9 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/service"
+	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // nodeStubCluster is a cluster that can delete and read nodes, with the old
@@ -399,13 +401,33 @@ func TestMembersListLeavesOutDeletedNodes(t *testing.T) {
 	}
 }
 
-// A read of a deleted node is a 404 that says why.
+// A read of a deleted node is a 404 that says why, with a code the operator
+// acts on: it ends that worker's decommission at once instead of waiting for
+// its deadline (live, EKS, run fu2). The status stays 404, which the
+// operator's observe pass and older operators read as "not a member". A node
+// the cluster has no trace of is a plain 404, with no code: it may be one
+// that has not joined yet.
 func TestGetNodeRouteDeletedNode(t *testing.T) {
-	stub := newNodeStub()
-	stub.detailErr = cluster.ErrNodeDeleted
-	rr := serve(nodeRoutesMux(t, stub), http.MethodGet, "/v1/cluster/nodes/wkr-gone")
-	if rr.Code != http.StatusNotFound || !strings.Contains(rr.Body.String(), "deleted") {
-		t.Fatalf("GET deleted node = %d %s, want 404 naming the delete", rr.Code, rr.Body.String())
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode string
+	}{
+		{name: "deleted", err: cluster.ErrNodeDeleted, wantCode: models.ErrorCodeNodeDeleted},
+		{name: "no trace of it", err: cluster.ErrUnknownNode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := newNodeStub()
+			stub.detailErr = tc.err
+			rr := serve(nodeRoutesMux(t, stub), http.MethodGet, "/v1/cluster/nodes/wkr-gone")
+			var body models.ErrorResponse
+			if rr.Code != http.StatusNotFound || json.Unmarshal(rr.Body.Bytes(), &body) != nil || body.Error != tc.err.Error() {
+				t.Fatalf("GET = %d %s, want 404 saying %q", rr.Code, rr.Body.String(), tc.err)
+			}
+			if body.Code != tc.wantCode {
+				t.Fatalf("code = %q, want %q", body.Code, tc.wantCode)
+			}
+		})
 	}
 }
 
@@ -540,4 +562,28 @@ func peerRequest(nodeID, role string) *http.Request {
 	}
 	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{DNSNames: names}}}
 	return r.WithContext(context.WithValue(r.Context(), clusterPeerNodeIDContextKey{}, nodeID))
+}
+
+// A member's recent creates (Snapshot.Admitting) are for the placing
+// server's own count: neither the members list, which every agent fetches,
+// nor a node's detail carries them, and the rest of the heartbeat stays.
+func TestMemberAnswersLeaveOutRecentCreates(t *testing.T) {
+	heartbeat := capacity.Snapshot{CPUBudget: 24, ReservedCPU: 4,
+		Admitting: []capacity.AdmittingReservation{{ID: "sb-recent-create", CPU: 4}}}
+	stub := newNodeStub()
+	stub.members = []cluster.Member{{NodeID: "wkr-1", Alive: true, Capacity: heartbeat}}
+	stub.detail = cluster.NodeDetail{Member: cluster.Member{NodeID: "wkr-1", Capacity: heartbeat}}
+	mux := nodeRoutesMux(t, stub)
+	for _, path := range []string{"/v1/cluster/members", "/v1/cluster/nodes/wkr-1"} {
+		rr := serve(mux, http.MethodGet, path)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d %s", path, rr.Code, rr.Body.String())
+		}
+		if body := rr.Body.String(); strings.Contains(body, "admitting") || strings.Contains(body, "sb-recent-create") || !strings.Contains(body, `"reserved_cpu":4`) {
+			t.Fatalf("GET %s = %s, want the heartbeat without its recent creates", path, body)
+		}
+	}
+	if got := stub.members[0].Capacity.Admitting; len(got) != 1 {
+		t.Fatalf("the cluster's own member record lost its list: %+v", got)
+	}
 }

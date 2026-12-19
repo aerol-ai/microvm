@@ -2998,6 +2998,10 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 			driverReq.NetworkAllowOut, driverReq.NetworkDenyOut = nil, nil
 		}
 		createtiming.From(ctx).RecordStage("svc_egress_prepare", time.Since(prepareStart))
+	} else if err := refuseFirewallIPv6(req.NetworkAllowOut, req.NetworkDenyOut); err != nil {
+		// The lists go to the host firewall as they are.
+		releaseAdmission()
+		return nil, err
 	}
 	// Inspect rules (P3-1): the gateway gets the node CA before any traffic,
 	// and the sandbox the CA file, the bundle's tmpfs and the environment.
@@ -3496,6 +3500,8 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		// The same stage as the container path, so a Firecracker create's
 		// Server-Timing splits its egress work the same way (UC-185).
 		createtiming.From(ctx).RecordStage("svc_egress_prepare", time.Since(prepareStart))
+	} else if err := refuseFirewallIPv6(req.NetworkAllowOut, req.NetworkDenyOut); err != nil {
+		return nil, err
 	}
 	if req.NetworkBytesInLimit > 0 || req.NetworkBytesOutLimit > 0 {
 		return nil, unsupportedFirecrackerOption("network byte limits")
@@ -4231,13 +4237,24 @@ func (s *Service) GetSandbox(ctx context.Context, id string) (*models.Sandbox, e
 // unscoped (the handler that serves the row applies owner scoping). Only a
 // definite miss is false: any other store error is true, so the caller serves
 // locally and the handler surfaces that error instead of a guessed absence.
-// The cluster router asks it only while the placement view is catching up.
+//
+// The cluster router asks it on routed calls (an owner checking a forward,
+// an edge named as the owner, a node catching up), so it is one indexed
+// SELECT 1 on the read pool: no column scan, no sealed-token decrypt and no
+// follow-up queries, which a full store.Get would cost on every call.
 func (s *Service) HasLocalSandbox(ctx context.Context, id string) bool {
 	if s == nil || s.store == nil || strings.TrimSpace(id) == "" {
 		return false
 	}
-	_, err := s.store.Get(ctx, id)
-	return !errors.Is(err, store.ErrNotFound)
+	held, err := s.store.HasSandbox(ctx, id)
+	return held || err != nil
+}
+
+// RouteRecheck reports whether the cluster router may route a call once more
+// from the raft leader's copy of the placement (F7), and so tokens the
+// forwards it routes from a lookup. SB_CLUSTER_ROUTE_RECHECK, default on.
+func (s *Service) RouteRecheck() bool {
+	return s != nil && !s.cfg.ClusterRouteRecheckOff
 }
 
 // GetSandboxWithOptions returns a sandbox. Env is omitted unless IncludeEnv

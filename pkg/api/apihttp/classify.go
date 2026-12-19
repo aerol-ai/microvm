@@ -41,6 +41,12 @@ const (
 	imagePullRetryAfterSeconds = 30
 )
 
+// hostFirewallRetryAfterSeconds is the Retry-After for a create or start
+// the host firewall failed: the race behind it (F8) passes in well under a
+// second, and a firewall that stays broken is told apart by the SDK's
+// bounded retries ending, not by a longer wait.
+const hostFirewallRetryAfterSeconds = 1
+
 // customDomainProofRetryAfterSeconds is the Retry-After for a custom
 // domain's TXT lookup that got no answer: a resolver timeout or a
 // temporary failure usually clears within seconds.
@@ -611,6 +617,20 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusGatewayTimeout, Message: "a call between cluster nodes timed out; it may have run", LogLevel: slog.LevelWarn, Log: true}
 	case errors.Is(err, cluster.ErrPeerReplyLost):
 		return Classification{Status: http.StatusBadGateway, Message: "a call between cluster nodes failed; it may have run", LogLevel: slog.LevelWarn, Log: true}
+
+	// This node's host firewall did not take a create's or a start's
+	// network rules (F8: an insert that met another sandbox's teardown).
+	// The request was fine and the sandbox was rolled back (a create
+	// leaves no row and no reservation; a start stops the run again), so a
+	// 503 with Retry-After, which every SDK retries, not the catch-all 400,
+	// which they take as final. Not a 500: a retry passes, on this node or
+	// another. Not a 502 or 504 (it may have run): the node knows it
+	// failed. Fixed words, as the netlink error is for the node's log.
+	// Last, like the peer cases: an error that also carries a sentinel
+	// above (a root helper's refusal, a runtime with no firewall) keeps
+	// its answer.
+	case errors.Is(err, models.ErrHostFirewallUnavailable):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: hostFirewallRetryAfterSeconds, Message: "this node's host firewall could not install the sandbox's network rules; retry shortly", LogLevel: slog.LevelWarn, Log: true}
 
 	// Everything else: 400, cut to 200 bytes (truncate), the whole error in
 	// the log.

@@ -167,7 +167,9 @@ func TestClusterInternalNeedsTheNodePrincipal(t *testing.T) {
 // is not enough. The privilege mode (plan §11) is hidden the same way, but
 // every node keeps it: a worker or gateway, with no fleet-admin role, pulls
 // its peers' capacity for its own leases, and `aerolvm get nodes` would show
-// "-" for every node whose lease came through one.
+// "-" for every node whose lease came through one. The creates the node
+// admitted lately (sandbox IDs of every tenant there) go only to fleet
+// admins, a server node included: only servers count a node's load.
 func TestCapacityRedactsInventoriesWithoutFleetAdmin(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	st, err := storepkg.Open(filepath.Join(t.TempDir(), "state.db"))
@@ -184,20 +186,24 @@ func TestCapacityRedactsInventoriesWithoutFleetAdmin(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := admitter.Admit("sb-other-tenant", capacity.Request{CPU: 0.5, MemoryMB: 128}); err != nil {
+		t.Fatal(err)
+	}
 	h := &handlers{deps: Deps{Service: svc, Logger: logger}}
 	for name, tc := range map[string]struct {
-		access  controlplane.Access
-		redacts bool
-		mode    bool // privilege_mode shown
+		access    controlplane.Access
+		redacts   bool
+		mode      bool // privilege_mode shown
+		admitting bool // admitting shown
 	}{
-		"tenant":       {controlplane.Access{Identity: controlplane.Identity{OwnerRef: "acme"}}, true, false},
-		"fleet viewer": {fleetToken(controlplane.RoleViewer), true, false},
-		"auditor":      {fleetToken(controlplane.RoleAuditor), true, false},
-		"admin":        {fleetToken(controlplane.RoleAdmin), false, true},
-		"operator":     {controlplane.OperatorAccess(), false, true},
-		"server node":  {controlplane.NodeAccess("n2", controlplane.NodeRoleServer), false, true},
-		"worker node":  {controlplane.NodeAccess("w1", controlplane.NodeRoleWorker), true, true},
-		"gateway node": {controlplane.NodeAccess("g1", controlplane.NodeRoleIngress), true, true},
+		"tenant":       {controlplane.Access{Identity: controlplane.Identity{OwnerRef: "acme"}}, true, false, false},
+		"fleet viewer": {fleetToken(controlplane.RoleViewer), true, false, false},
+		"auditor":      {fleetToken(controlplane.RoleAuditor), true, false, false},
+		"admin":        {fleetToken(controlplane.RoleAdmin), false, true, true},
+		"operator":     {controlplane.OperatorAccess(), false, true, true},
+		"server node":  {controlplane.NodeAccess("n2", controlplane.NodeRoleServer), false, true, true},
+		"worker node":  {controlplane.NodeAccess("w1", controlplane.NodeRoleWorker), true, true, false},
+		"gateway node": {controlplane.NodeAccess("g1", controlplane.NodeRoleIngress), true, true, false},
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/v1/capacity", nil)
 		req = req.WithContext(controlplane.ContextWithAccess(req.Context(), tc.access))
@@ -213,12 +219,15 @@ func TestCapacityRedactsInventoriesWithoutFleetAdmin(t *testing.T) {
 		if got := string(body["privilege_mode"]); (got == `"split"`) != tc.mode {
 			t.Errorf("%s: privilege_mode = %s, want shown=%v", name, got, tc.mode)
 		}
+		if got := string(body["admitting"]); strings.Contains(got, "sb-other-tenant") != tc.admitting {
+			t.Errorf("%s: admitting = %s, want shown=%v", name, got, tc.admitting)
+		}
 	}
 	// A request with no access at all (an internal call that set none)
 	// gets the tenant's view.
 	rec := httptest.NewRecorder()
 	h.capacity(rec, httptest.NewRequest(http.MethodGet, "/v1/capacity", nil))
-	if strings.Contains(rec.Body.String(), "privilege_mode") {
+	if strings.Contains(rec.Body.String(), "privilege_mode") || strings.Contains(rec.Body.String(), "sb-other-tenant") {
 		t.Errorf("no access: %s", rec.Body.String())
 	}
 }

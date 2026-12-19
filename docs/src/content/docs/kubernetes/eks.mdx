@@ -258,7 +258,7 @@ With an AerolVM version of 0.7.7 or older, the servers have no second disk, what
 
 First, the stack checks its settings. Before it makes anything that costs money, it checks that you picked three zones where EKS and the machine types run, that the AerolVM version exists, that the numbers and addresses make sense, and that the account has room. If a setting is wrong, the stack stops within a few minutes. **InputCheck** fails with a message that starts with `Input check:`. It names every wrong setting and what to change. Fix them and create the stack again. On an update, the stack rolls back and the cluster keeps running as it was.
 
-The stack's **Events** tab shows which part failed. For the install itself, the reason names the step, such as `installing AerolVM 0.7.12`. The **InstallerLog** output links to the installer's full log in CloudWatch. When a step fails, the log ends with the state of the cluster's nodes and pods.
+The stack's **Events** tab shows which part failed. For the install itself, the reason names the step, such as `installing AerolVM 0.7.13`. The **InstallerLog** output links to the installer's full log in CloudWatch. When a step fails, the log ends with the state of the cluster's nodes and pods.
 
 | What you see | Why, and what to do |
 |---|---|

@@ -3,6 +3,7 @@ package aerolapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
@@ -189,6 +191,56 @@ func TestCallTimeout(t *testing.T) {
 	defer cancel()
 	if c.Ready(ctx) {
 		t.Fatal("ready from a server that never answers")
+	}
+}
+
+// A server since node_deleted reads a node `aerolvm delete node` removed as
+// a 404 with that code in the v1 error envelope (models.ErrorResponse). A
+// node it has no trace of, and a server from before the code, answer a plain
+// 404, which IsNodeDeleted must not take for a delete. The upgrade routes
+// keep their own envelope, the code in "error" and the words in "reason".
+func TestIsNodeDeleted(t *testing.T) {
+	// The body apihttp.WriteErrorCode writes for it.
+	deletedBody, err := json.Marshal(models.ErrorResponse{Error: "cluster: unknown node: it was deleted", Code: models.ErrorCodeNodeDeleted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name         string
+		status       int
+		body         string
+		deleted      bool
+		code, reason string
+	}{
+		{name: "a deleted node", status: http.StatusNotFound, body: string(deletedBody),
+			deleted: true, code: models.ErrorCodeNodeDeleted, reason: "cluster: unknown node: it was deleted"},
+		{name: "a server from before the code", status: http.StatusNotFound, body: `{"error":"cluster: unknown node: it was deleted"}`,
+			code: "cluster: unknown node: it was deleted", reason: "cluster: unknown node: it was deleted"},
+		{name: "no trace of the node", status: http.StatusNotFound, body: `{"error":"cluster: unknown node"}`,
+			code: "cluster: unknown node", reason: "cluster: unknown node"},
+		{name: "the code on another status", status: http.StatusConflict, body: `{"error":"x","code":"node_deleted"}`,
+			code: models.ErrorCodeNodeDeleted, reason: "x"},
+		{name: "an upgrade route's refusal", status: http.StatusConflict, body: `{"error":"kubernetes_managed","reason":"the operator upgrades it"}`,
+			code: upgradewire.ErrCodeKubernetesManaged, reason: "the operator upgrades it"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			_, err := New(srv.URL, "tok").GetNode(context.Background(), "w1")
+			var e *Error
+			if !errors.As(err, &e) || e.Status != tc.status || e.Code != tc.code || e.Reason != tc.reason {
+				t.Fatalf("error = %#v, want status %d, code %q, reason %q", err, tc.status, tc.code, tc.reason)
+			}
+			if got := IsNodeDeleted(err); got != tc.deleted {
+				t.Fatalf("IsNodeDeleted = %v, want %v (%v)", got, tc.deleted, err)
+			}
+		})
+	}
+	if IsNodeDeleted(nil) || IsNodeDeleted(errors.New("dial: refused")) {
+		t.Fatal("no answer is not a delete")
 	}
 }
 

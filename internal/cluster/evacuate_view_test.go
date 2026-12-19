@@ -88,7 +88,7 @@ func evacuateEquivFleet(t *testing.T) (*Cluster, Member) {
 	applyOp(t, c.fsm, command{Op: opSetNodeDrainState, NodeID: source.NodeID, Drained: true})
 	seedCommittedCatalog(c.fsm, ArtifactKindTemplate, "worker-0008", 1, 1, catalogRows("", "tpl-a")...)
 	// An earlier pass's move to worker-0006, not in its heartbeat yet.
-	c.capacityLeases.unreported.record("worker-0006", capacity.Request{CPU: 2, Runtime: models.RuntimeDocker})
+	c.capacityLeases.unreported.recordFor("worker-0006", "", capacity.Request{CPU: 2, Runtime: models.RuntimeDocker})
 	source.Capacity = c.heartbeatCapacity(source)
 	return c, source
 }
@@ -179,7 +179,7 @@ func TestEvacuateViewPicksAsBefore(t *testing.T) {
 			pk, err := c.pickMove(e, source, nil)
 			out = append(out, pickAnswer(e.p.SandboxID, pk, err))
 			if err == nil && withLoad {
-				c.capacityLeases.unreported.record(pk.target.NodeID, capacityRequestFromSpec(e.p.Spec))
+				c.capacityLeases.unreported.recordFor(pk.target.NodeID, "", capacityRequestFromSpec(e.p.Spec))
 			}
 		}
 		return out

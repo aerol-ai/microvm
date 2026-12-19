@@ -467,14 +467,14 @@ func TestAdmissionPendingLoadCountsEachReservationOnce(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			load, runtimes, counts := f.admissionPendingLoad(tc.now, []string{"w1", "w1"}, tc.held)
+			load, runtimes, counts, _ := f.admissionPendingLoad(tc.now, []string{"w1", "w1"}, tc.held, nil)
 			if load["w1"].CPU != tc.wantCPU || counts["w1"] != tc.wantCount || runtimes["w1"][req.Runtime] != tc.wantCount {
 				t.Fatalf("w1: load %+v, count %d, runtimes %v; want %v CPU and %d reservations", load["w1"], counts["w1"], runtimes["w1"], tc.wantCPU, tc.wantCount)
 			}
 		})
 	}
 	// Owners not asked for get no count, but their held load is still added.
-	load, _, counts := f.admissionPendingLoad(now.Unix(), nil, []heldReservation{{"sb-w2", "w2", "inc", req}})
+	load, _, counts, _ := f.admissionPendingLoad(now.Unix(), nil, []heldReservation{{"sb-w2", "w2", "inc", req}}, nil)
 	if load["w2"].CPU != 1 || len(counts) != 0 {
 		t.Fatalf("w2 held load %+v counts %v", load["w2"], counts)
 	}

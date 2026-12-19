@@ -56,7 +56,7 @@ func (c *Cluster) selectPlacementSampled(f placementFilter, opts placementOpts) 
 		c.capacityLeases.applyInPlace(sample, now)
 	}
 	// After the capacity read, as on the full path (pendingLoadByNode).
-	f.pending = c.pendingLoadByNode(now.Unix())
+	f.pending = c.pendingLoadCovering(now.Unix(), sample)
 	r := f.scan(sample)
 	if len(r.candidates) < 2 {
 		return PlacementTarget{}, nil, false
