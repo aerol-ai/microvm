@@ -22,8 +22,9 @@ import (
 // every request, and when the edge's entry is stale (the sandbox moved, was
 // deleted, was orphaned or belongs to another tenant) it answers 421 with
 // HeaderNotOwner instead of serving. The edge then drops the entry and routes
-// the call once more from a fresh lookup, exactly as with the cache off. A
-// stale entry costs one extra hop, never a different answer. Both halves live
+// the call once more from the raft leader's copy of the placement (from a
+// fresh lookup with SB_CLUSTER_ROUTE_RECHECK off). A stale entry costs one
+// extra hop, never a different answer. Both halves live
 // in pkg/api/clusterroute.
 //
 // Server-role nodes keep no cache: their lookups read the local FSM already.

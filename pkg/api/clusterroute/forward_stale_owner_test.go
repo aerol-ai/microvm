@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
+	"golang.org/x/time/rate"
 )
 
 // F7: a sandbox id is destroyed on worker-a and made again on worker-b. A
@@ -140,6 +142,58 @@ func TestLaggingLookupAfterRecreateReachesTheNewOwner(t *testing.T) {
 				// lookup's token; the last one carries none.
 				if d.lookupHinted["ingress-1"] != 1 || d.hinted["ingress-1"] != 0 {
 					t.Fatalf("lookup-hinted=%d cache-hinted=%d; want 1, 0", d.lookupHinted["ingress-1"], d.hinted["ingress-1"])
+				}
+			})
+		}
+	}
+}
+
+// The new owner's own reading lags too: worker-b's lease has no reading for
+// the new epoch yet, and its lookup still names worker-a at the old one. The
+// forward that reaches worker-b names it at the new epoch: the edge's last
+// try from the leader's copy, or a forward from a fresh lookup. worker-b used
+// to send it on to worker-a, and the loop guard answered 421 "forwarding loop
+// detected". The edge's reading is the newer one, and worker-b holds the
+// row, so worker-b serves it.
+func TestNewOwnerWithALaggingLookupServesTheNewerRoute(t *testing.T) {
+	cases := []struct {
+		name                       string
+		edgeLags                   bool
+		wantForwards, wantLeader   int64
+		wantNotHereA, wantLookupHt int64
+	}{
+		// The edge's lookup names worker-a, which says "not here"; the last
+		// try from the leader's copy names worker-b.
+		{name: "edge lags: last try from the leader", edgeLags: true, wantForwards: 2, wantLeader: 1, wantNotHereA: 1, wantLookupHt: 1},
+		// The edge's lookup names worker-b already: one forward, no leader read.
+		{name: "edge is current", wantForwards: 1, wantLookupHt: 1},
+	}
+	for _, tc := range cases {
+		for _, v := range append(staleOwnerVerbs, struct{ method, body string }{"destroy", ""}) {
+			t.Run(tc.name+"/"+v.method, func(t *testing.T) {
+				f := leaseFleet(t, false, "ingress-1", "worker-a", "worker-b")
+				f.placeOn("sb-1", "worker-a", "")
+				if tc.edgeLags {
+					f.lag("ingress-1")
+				}
+				f.lag("worker-b")
+				f.recreate("sb-1", "worker-b", "")
+
+				before := f.snapshot()
+				var rr *httptest.ResponseRecorder
+				if v.method == "destroy" {
+					rr = f.deleteCall("ingress-1", "sb-1", "")
+				} else {
+					rr = f.call("ingress-1", v.method, "sb-1", v.body, "")
+				}
+				d := f.snapshot().since(before)
+				wantServedByB(t, rr, v.body, d)
+				if d.forwards["ingress-1"] != tc.wantForwards || d.leaderReads != tc.wantLeader || d.notHere["worker-a"] != tc.wantNotHereA || d.lookupHinted["ingress-1"] != tc.wantLookupHt {
+					t.Fatalf("forwards=%d leader reads=%d worker-a not-here=%d lookup-hinted=%d; want %d, %d, %d, %d",
+						d.forwards["ingress-1"], d.leaderReads, d.notHere["worker-a"], d.lookupHinted["ingress-1"], tc.wantForwards, tc.wantLeader, tc.wantNotHereA, tc.wantLookupHt)
+				}
+				if d.forwards["worker-b"] != 0 || d.notHere["worker-b"] != 0 {
+					t.Fatalf("worker-b forwarded %d times and said not-here %d times; want 0, 0", d.forwards["worker-b"], d.notHere["worker-b"])
 				}
 			})
 		}
@@ -406,4 +460,79 @@ func TestDeleteByNameResolvesOnTheLeader(t *testing.T) {
 	if rr.Code != http.StatusNoContent || servedID != "my-box" || stub.leaderReads != 2 || stub.forwarded {
 		t.Fatalf("got %d, served %q, leader reads %d, forwarded %v; want 204 served here after 2 leader reads", rr.Code, servedID, stub.leaderReads, stub.forwarded)
 	}
+}
+
+// A node's leader reads for deletes of ids its lookup does not know are
+// budgeted: past the budget the delete answers its lookup's 404, as before
+// F7, and the limit is counted. A tenant deleting made-up ids cannot load the
+// leader.
+func TestDeleteOfUnknownIDsIsBudgeted(t *testing.T) {
+	saved := unknownDeleteLeaderReads
+	unknownDeleteLeaderReads = rate.NewLimiter(0, 1) // one read, never refilled
+	t.Cleanup(func() { unknownDeleteLeaderReads = saved })
+
+	f := leaseFleet(t, false, "ingress-1", "worker-a")
+	limited0 := expvarInt(t, "aerolvm_cluster_route_leader_reads_limited_total")
+	before := f.snapshot()
+	for range 3 {
+		if rr := f.deleteCall("ingress-1", "sb-none", ""); rr.Code != http.StatusNotFound {
+			t.Fatalf("got %d, want 404", rr.Code)
+		}
+	}
+	d := f.snapshot().since(before)
+	if d.leaderReads != 1 || d.missed["ingress-1"] != 3 {
+		t.Fatalf("leader reads=%d edge missed=%d; want 1 (the budget), 3", d.leaderReads, d.missed["ingress-1"])
+	}
+	if got := expvarInt(t, "aerolvm_cluster_route_leader_reads_limited_total") - limited0; got != 2 {
+		t.Fatalf("limited delta = %d, want 2", got)
+	}
+}
+
+// SB_CLUSTER_ROUTE_RECHECK=false routes the way the edge did before F7: a
+// forward from a lookup carries no token, no call is routed from the
+// leader's copy, and a cache entry turned down is routed again from a
+// lookup. The owner still turns down a cache-routed forward it holds no row
+// for, and with a current lookup that still reaches the new owner.
+func TestRouteRecheckOffRoutesAsBefore(t *testing.T) {
+	cfg := config.Config{EnableCluster: true, ClusterOwnerCache: true, ClusterDeadOwnerGrace: 30 * time.Second, NodeRole: config.NodeRoleWorker, ClusterRouteRecheckOff: true}
+
+	t.Run("lookup path", func(t *testing.T) {
+		f := newFleetWithConfig(t, false, cfg, "ingress-1", "worker-a")
+		f.placeOn("sb-1", "worker-a", "")
+		before := f.snapshot()
+		if rr := f.call("ingress-1", http.MethodPost, "sb-1", `{"cmd":"ls"}`, ""); rr.Code != http.StatusOK {
+			t.Fatalf("known id: got %d, want 200", rr.Code)
+		}
+		if rr := f.deleteCall("ingress-1", "sb-none", ""); rr.Code != http.StatusNotFound {
+			t.Fatalf("unknown id: got %d, want 404", rr.Code)
+		}
+		f.dropRow("worker-a", "sb-1")
+		if rr := f.call("worker-a", http.MethodGet, "sb-1", "", ""); rr.Code != http.StatusNotFound {
+			t.Fatalf("edge named as owner, no row: got %d, want its own 404", rr.Code)
+		}
+		d := f.snapshot().since(before)
+		if d.leaderReads != 0 || d.lookupHinted["ingress-1"] != 0 || d.forwards["ingress-1"] != 1 {
+			t.Fatalf("leader reads=%d lookup-hinted=%d forwards=%d; want 0, 0, 1", d.leaderReads, d.lookupHinted["ingress-1"], d.forwards["ingress-1"])
+		}
+	})
+
+	t.Run("cache path", func(t *testing.T) {
+		f := newFleetWithConfig(t, true, cfg, "ingress-1", "worker-a", "worker-b")
+		f.placeOn("sb-1", "worker-a", "")
+		f.call("ingress-1", http.MethodGet, "sb-1", "", "") // the edge caches worker-a
+		f.prove("worker-a", "sb-1", 0)
+		f.recreate("sb-1", "worker-b", "")
+
+		reroutes0 := expvarInt(t, "aerolvm_cluster_route_leader_reroutes_total")
+		before := f.snapshot()
+		rr := f.call("ingress-1", http.MethodDelete, "sb-1", "", "")
+		d := f.snapshot().since(before)
+		wantServedByB(t, rr, "", d)
+		if d.leaderReads != 0 || d.notHere["worker-a"] != 1 || d.hinted["ingress-1"] != 1 || d.lookupHinted["ingress-1"] != 0 {
+			t.Fatalf("leader reads=%d not-here=%d cache-hinted=%d lookup-hinted=%d; want 0, 1, 1, 0", d.leaderReads, d.notHere["worker-a"], d.hinted["ingress-1"], d.lookupHinted["ingress-1"])
+		}
+		if got := expvarInt(t, "aerolvm_cluster_route_leader_reroutes_total") - reroutes0; got != 0 {
+			t.Fatalf("leader reroutes delta = %d, want 0", got)
+		}
+	})
 }

@@ -51,13 +51,17 @@ const (
 	// it only with the operator token, on the sandbox's sessions routes,
 	// for the sandbox the path names.
 	HeaderSSHGateway = "X-Cluster-Ssh-Gateway"
-	// HeaderRouteHint marks a forward whose target came from the edge's
-	// owner cache (owner_cache.go), not from a lookup the edge just made. Its
-	// value is a random token the edge made for this one request. The
-	// receiver serves the request only when its own lookup says it owns the
-	// sandbox; otherwise it answers 421 with HeaderNotOwner set to the same
-	// token. Like every X-Cluster-* header it is honoured only from a live
-	// mTLS peer, and StampForward sets it only from the request context
+	// HeaderRouteHint marks a forward the edge can send once more: one routed
+	// from its owner cache (owner_cache.go), or from a lookup it just made
+	// when it holds the body (the value then starts with "lookup-",
+	// pkg/api/clusterroute). Its value is a random token the edge made for
+	// this one request. The receiver serves the request only when its own
+	// reading says it owns the sandbox and it holds the sandbox's row; to
+	// any other definite answer it says 421 with HeaderNotOwner set to the
+	// same token; a lookup that failed is a 503, not a "not here". The
+	// edge's last try, from the leader's copy, carries none. Like every
+	// X-Cluster-* header it is honoured only from a live mTLS peer, and
+	// StampForward sets it only from the request context
 	// (ContextWithRouteHint), never from a header that came in.
 	HeaderRouteHint = "X-Cluster-Route-Hint"
 	// HeaderNotOwner is the response header of that 421 ("not here"). It
@@ -72,9 +76,12 @@ const (
 	// it chose the target (invariant I2, plan C4 part 4): from a lookup it
 	// just made, or from its owner-cache entry. The owner compares it with
 	// its own reading and turns down a cache-routed forward that is older
-	// (HeaderNotOwner). Like every X-Cluster-* header it is honoured only
-	// from a live mTLS peer, and StampForward sets it only from the request
-	// context (ContextWithOwnerEpoch).
+	// (HeaderNotOwner). When the owner's lookup names another node at an
+	// older epoch, the edge's reading is the newer one, and the owner serves
+	// a sandbox it holds the row for instead of sending the call on. Like
+	// every X-Cluster-* header it is honoured only from a live mTLS peer,
+	// and StampForward sets it only from the request context
+	// (ContextWithOwnerEpoch).
 	HeaderOwnerEpoch = "X-Cluster-Owner-Epoch"
 	// HeaderCustomDomainsBound names the custom hostnames the server that
 	// forwards a domain attach, or a create with custom_domains, bound to
@@ -115,8 +122,9 @@ func ForwardedOwnerEpoch(h http.Header) uint64 {
 
 type routeHintCtxKey struct{}
 
-// ContextWithRouteHint marks the forwards made under ctx as routed from the
-// owner cache, with token as the request's HeaderRouteHint.
+// ContextWithRouteHint marks the forwards made under ctx as ones the edge can
+// send again (routed from the owner cache, or from a lookup with a body the
+// edge holds), with token as the request's HeaderRouteHint.
 func ContextWithRouteHint(ctx context.Context, token string) context.Context {
 	return context.WithValue(ctx, routeHintCtxKey{}, token)
 }
@@ -185,9 +193,9 @@ func PATOriginFromContext(ctx context.Context) string {
 //     the SSH gateway bridged for a sandbox key holder (the context carries
 //     auditlog.SSHGatewayCall). Removed from every other request, the same
 //     way as HeaderSurface.
-//   - HeaderRouteHint, when the edge routed the request from its owner
-//     cache (ContextWithRouteHint). Removed from every other request, the
-//     same way as HeaderSurface.
+//   - HeaderRouteHint, when the edge can send the request again: routed
+//     from its owner cache or from a lookup (ContextWithRouteHint).
+//     Removed from every other request, the same way as HeaderSurface.
 //   - HeaderOwnerEpoch, the owner epoch the edge read for its target
 //     (ContextWithOwnerEpoch). Removed from every other request.
 //   - HeaderCustomDomainsBound, the custom hostnames this server bound for

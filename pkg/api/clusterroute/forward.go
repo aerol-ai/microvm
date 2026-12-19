@@ -18,6 +18,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"golang.org/x/time/rate"
 )
 
 // ErrorWriter renders one error in the calling facade's envelope.
@@ -66,7 +67,11 @@ type Options struct {
 // way is routed once more from the raft leader's copy
 // (cluster.LeaderReader), and that last forward carries no token: a call is
 // forwarded twice at most, and only a "not here" (nothing ran) sends it
-// again.
+// again. A node whose lookup fails answers the 503 of a failed lookup, token
+// or not: that says nothing about the route. A node whose lookup names
+// another node at an older epoch than the edge's reading serves a sandbox it
+// holds: its own lookup is the stale one. SB_CLUSTER_ROUTE_RECHECK=false
+// turns the lookup token and the leader re-route off.
 func Wrap(svc *service.Service, opts Options, local http.Handler) http.Handler {
 	key := opts.PathKey
 	if key == "" {
@@ -93,7 +98,7 @@ func Wrap(svc *service.Service, opts Options, local http.Handler) http.Handler {
 		if single && redirectToCell(svc, id, w, r, opts.WriteError) {
 			return
 		}
-		rt := &router{svc: svc, c: c, opts: opts, local: local, w: w, r: r, id: id, single: single, hop: cluster.RouteHopEdge}
+		rt := &router{svc: svc, c: c, opts: opts, local: local, w: w, r: r, id: id, single: single, hop: cluster.RouteHopEdge, recheck: svc.RouteRecheck()}
 		if r.Header.Get(cluster.HeaderForwarded) == "1" {
 			rt.hop = cluster.RouteHopOwner
 			// Take the route-hint token and drop the header before any
@@ -110,6 +115,16 @@ func Wrap(svc *service.Service, opts Options, local http.Handler) http.Handler {
 		rt.serve()
 	})
 }
+
+// unknownDeleteLeaderReads is this node's budget for the leader reads that a
+// delete of an id its lookup does not know costs (F7): 50 a second, in
+// bursts of up to 100. A client deleting ids that do not exist (random ids,
+// or retries of deletes that already ran) cannot turn this node's traffic
+// into leader load: past the budget such a delete gets its lookup's 404, as
+// before F7 (aerolvm_cluster_route_leader_reads_limited_total). The leader
+// read after a "not here" is not budgeted: it needs a placement that names a
+// node, so made-up ids never reach it, and it costs at most one per call.
+var unknownDeleteLeaderReads = rate.NewLimiter(50, 100)
 
 // router carries one call through Wrap.
 type router struct {
@@ -128,6 +143,10 @@ type router struct {
 	hint         string
 	forwardEpoch uint64
 	cache        *cluster.OwnerCache
+	// recheck: this node, as the edge, tokens the forwards it routes from a
+	// lookup and routes a call once more from the leader's copy
+	// (SB_CLUSTER_ROUTE_RECHECK, default on).
+	recheck bool
 }
 
 // serve routes the call: from the owner cache when it has an entry, else from
@@ -135,22 +154,26 @@ type router struct {
 // back "not here", this node, named as the owner, holds no row, or a delete's
 // lookup did not know the id.
 func (rt *router) serve() {
-	again := false
+	turnedDown := false
 	if rt.hop == cluster.RouteHopEdge && rt.cache != nil {
 		switch serveFromOwnerCache(rt.c, rt.cache, rt.id, rt.w, rt.r, rt.opts.WriteError) {
 		case cacheServed:
 			return
 		case cacheTurnedDown:
-			again = true
+			turnedDown = true
 		}
 	}
-	if !again && rt.hop == cluster.RouteHopOwner && rt.serveFromLease() {
+	if !turnedDown && rt.hop == cluster.RouteHopOwner && rt.serveFromLease() {
 		return
 	}
-	if !again {
-		again = rt.route(false)
+	if turnedDown && !rt.recheck {
+		// SB_CLUSTER_ROUTE_RECHECK off: a cache entry turned down is
+		// routed again from a lookup, as before F7. With recheck off that
+		// pass never asks for another.
+		rt.route(false)
+		return
 	}
-	if again {
+	if turnedDown || rt.route(false) {
 		cluster.RecordRouteLeaderReroute()
 		rt.route(true)
 	}
@@ -321,11 +344,27 @@ func (rt *router) route(fromLeader bool) (again bool) {
 			localID = resolved
 		}
 	}
-	if rt.hint != "" && (err != nil || !owner.IsSelf) {
-		// A forward the edge can send again, and this node's lookup does
-		// not say it owns the sandbox (or cannot say). Serving it, or
-		// answering 404, 410 or 503, would be the edge's stale route
-		// answering; the edge routes the call again.
+	if rt.hop == cluster.RouteHopOwner && err == nil && !owner.IsSelf && owner.Epoch != 0 && rt.forwardEpoch > owner.Epoch {
+		// This node's lookup names another node, but at an older epoch
+		// than the reading the edge routed by, which named this node. The
+		// lookup is the stale one: a follower that has not applied the
+		// latest owner change, right after the id was made again here.
+		// Sending the call on would loop back (the loop guard's 421), and
+		// the edge's last try from the leader's copy would fail the same
+		// way. So this node is the owner, and the row check below still
+		// applies. A lookup with no epoch (a server on an older build)
+		// cannot be compared and keeps its answer.
+		owner.IsSelf = true
+	}
+	lookupFailed := err != nil && !errors.Is(err, cluster.ErrUnknownSandbox) && !errors.Is(err, cluster.ErrOrphaned)
+	if rt.hint != "" && !lookupFailed && (err != nil || !owner.IsSelf) {
+		// A forward the edge can send again, and this node's lookup says
+		// another node owns the sandbox, or none does. Serving it, or
+		// answering 404 or 410, would be the edge's stale route answering;
+		// the edge routes the call again. A lookup that failed says
+		// nothing about the route: it answers the 503 below, as for a
+		// forward with no token, so a passing control-plane error never
+		// sends the edge to the leader and the call out a second time.
 		writeNotOwner(w, r, rt.hint, write)
 		return false
 	}
@@ -343,15 +382,20 @@ func (rt *router) route(fromLeader bool) (again bool) {
 		// Not a cluster-known sandbox: let the local handler answer
 		// (it decides 404, or serves a local-only row).
 		rt.cache.Forget(rt.id)
-		if !fromLeader && opts.Destroy && rt.hop == cluster.RouteHopEdge && !rt.single {
+		if !fromLeader && opts.Destroy && rt.hop == cluster.RouteHopEdge && !rt.single && rt.recheck {
 			// A delete's 404 means "already gone" to a client, which
 			// then stops tracking the sandbox. The server that answered
 			// may have applied the id's delete but not its creation
 			// again on another node (F7), so the leader confirms first.
 			// Only a delete pays this read: a 404 anywhere else is not
-			// read as "gone", and random ids must not each cost the
-			// leader a read.
-			return true
+			// read as "gone". And only within the node's budget
+			// (unknownDeleteLeaderReads): past it, a client deleting
+			// ids that do not exist gets this reading's 404, as before
+			// F7, instead of loading the leader.
+			if unknownDeleteLeaderReads.Allow() {
+				return true
+			}
+			cluster.RecordRouteLeaderReadLimited()
 		}
 		// One minted in another cell is that cell's to answer. Only
 		// the edge says so, and only once its placement view has
@@ -384,12 +428,13 @@ func (rt *router) route(fromLeader bool) (again bool) {
 		// sandbox running there (F7). A forward the edge can send again
 		// is turned down, and the edge asks the leader itself. A forward
 		// it cannot send again (no token: an older edge, a body too big
-		// to hold, the edge's last try) is served as before, so it costs
-		// no row read here. So is a sandbox whose row is still to come
+		// to hold, the edge's last try) is served as before, with no row
+		// read on this path. So is a sandbox whose row is still to come
 		// (a create in flight, a recreate after failover): the leader
-		// names this node too.
-		recheck := rt.hint != "" || rt.hop == cluster.RouteHopEdge
-		if !fromLeader && !rt.single && recheck && !rt.svc.HasLocalSandbox(r.Context(), localID) {
+		// names this node too. The row read is HasLocalSandbox's one
+		// indexed SELECT 1.
+		checkRow := rt.hint != "" || (rt.hop == cluster.RouteHopEdge && rt.recheck)
+		if !fromLeader && !rt.single && checkRow && !rt.svc.HasLocalSandbox(r.Context(), localID) {
 			if rt.hint != "" {
 				writeNotOwner(w, r, rt.hint, write)
 				return false
@@ -432,14 +477,14 @@ func (rt *router) route(fromLeader bool) (again bool) {
 }
 
 // forward sends the call to owner. A forward that may be sent once more (not
-// final, and a body this node can hold) carries a token, and reports again
-// when it comes back "not here" with it: the target ran nothing, nothing was
-// written, and r's body is rewound. The last forward carries none, so
-// whatever it answers is the answer.
+// final, a body this node can hold, SB_CLUSTER_ROUTE_RECHECK on) carries a
+// token, and reports again when it comes back "not here" with it: the target
+// ran nothing, nothing was written, and r's body is rewound. The last
+// forward carries none, so whatever it answers is the answer.
 func (rt *router) forward(owner cluster.OwnerInfo, final bool) (again bool) {
 	target := cluster.Endpoint{NodeID: owner.NodeID, InternalURL: owner.InternalURL, APIURL: owner.APIURL}
 	ctx := cluster.ContextWithOwnerEpoch(rt.r.Context(), owner.Epoch)
-	if !final {
+	if !final && rt.recheck {
 		body, ok, err := replayBody(rt.r)
 		if err != nil {
 			rt.opts.WriteError(rt.w, http.StatusBadRequest, "read request body: "+err.Error())

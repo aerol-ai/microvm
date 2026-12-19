@@ -158,12 +158,13 @@ func replayBody(r *http.Request) (next func() io.ReadCloser, ok bool, err error)
 	return func() io.ReadCloser { return io.NopCloser(bytes.NewReader(buf)) }, true, nil
 }
 
-// notOwnerCatcher is the ResponseWriter of a cache-routed forward. It passes
+// notOwnerCatcher is the ResponseWriter of a forward the edge can send again
+// (sendRerouteable: routed from the owner cache, or from a lookup). It passes
 // the target's answer through unchanged, except a 421 whose
 // cluster.HeaderNotOwner is this request's token: that one it swallows so
 // the edge can route the call again. Nothing reaches the caller before the
-// status line, so a swallowed answer leaves only headers, which the caller of
-// serveFromOwnerCache restores from before.
+// status line, so a swallowed answer leaves only headers, which
+// sendRerouteable restores from before.
 type notOwnerCatcher struct {
 	w      http.ResponseWriter
 	token  string

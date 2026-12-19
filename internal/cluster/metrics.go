@@ -92,7 +92,8 @@ var (
 	// Owner cache (owner_cache.go). hits: forwards routed from an entry;
 	// misses: routed calls that found no usable entry; retries: hits the
 	// target turned down ("not here") that the edge routed again; not_owner:
-	// cache-routed forwards this node turned down; entries: entries held.
+	// forwards with a route-hint token this node turned down (cache- or
+	// lookup-routed); entries: entries held.
 	ownerCacheHits     = expvar.NewInt("aerolvm_cluster_owner_cache_hits_total")
 	ownerCacheMisses   = expvar.NewInt("aerolvm_cluster_owner_cache_misses_total")
 	ownerCacheRetries  = expvar.NewInt("aerolvm_cluster_owner_cache_retries_total")
@@ -103,10 +104,16 @@ var (
 	ownerLeaseServes = expvar.NewInt("aerolvm_cluster_owner_lease_serves_total")
 	// routeLeaderReroutes counts calls the edge routed once more from the
 	// raft leader's copy (leader_lookup.go): the node its forward reached
-	// said "not here", or the edge was named as the owner but holds no row.
+	// said "not here", the edge was named as the owner but holds no row, or
+	// the edge's lookup did not know the id a delete names.
 	// Each one costs a leader read and, after a "not here", a second
 	// forward. A rate that keeps rising means routes are often stale.
 	routeLeaderReroutes = expvar.NewInt("aerolvm_cluster_route_leader_reroutes_total")
+	// routeLeaderReadsLimited counts deletes of an id the edge's lookup did
+	// not know that answered from that lookup, with no leader read, because
+	// the node's budget for such reads was spent (pkg/api/clusterroute). A
+	// steady rate means a client deletes many ids that do not exist.
+	routeLeaderReadsLimited = expvar.NewInt("aerolvm_cluster_route_leader_reads_limited_total")
 
 	// Restart catch-up (catch_up.go). catching_up is 1 from New until the
 	// FSM applies the leader's read index; a node stuck at 1 cannot reach a
@@ -261,11 +268,16 @@ func RecordOwnerLeaseServe() { ownerLeaseServes.Add(1) }
 // copy.
 func RecordRouteLeaderReroute() { routeLeaderReroutes.Add(1) }
 
+// RecordRouteLeaderReadLimited counts one delete answered without the leader
+// read its unknown id would have cost.
+func RecordRouteLeaderReadLimited() { routeLeaderReadsLimited.Add(1) }
+
 // RecordOwnerCacheMiss counts one routed call that found no usable entry.
 func RecordOwnerCacheMiss() { ownerCacheMisses.Add(1) }
 
 // RecordOwnerCacheRetry counts one cache-routed call the target turned down
-// and the edge routed again from a fresh lookup.
+// and the edge routed again: from the leader's copy, or from a fresh lookup
+// with SB_CLUSTER_ROUTE_RECHECK off.
 func RecordOwnerCacheRetry() { ownerCacheRetries.Add(1) }
 
 // RecordOwnerCacheNotOwner counts one cache-routed forward this node turned
