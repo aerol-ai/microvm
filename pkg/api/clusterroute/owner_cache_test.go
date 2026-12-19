@@ -372,17 +372,21 @@ func (failingBody) Read([]byte) (int, error) { return 0, errors.New("client went
 func (failingBody) Close() error             { return nil }
 
 // A body that cannot be read is answered 400 at the edge; nothing is sent.
+// The edge reads it to hold it for a second send on both paths: from its
+// cache, and from a lookup.
 func TestOwnerCacheBodyReadError(t *testing.T) {
-	f := newFleet(t, true, "ingress-1", "worker-a")
-	f.placeOn("sb-1", "worker-a", "")
-	f.call("ingress-1", http.MethodGet, "sb-1", "", "")
-	r := httptest.NewRequest(http.MethodPost, "/x/sb-1", nil)
-	r.Body, r.ContentLength = failingBody{}, 10
-	before := f.snapshot()
-	rr := httptest.NewRecorder()
-	f.nodes["ingress-1"].h.ServeHTTP(rr, r)
-	if d := f.snapshot().since(before); rr.Code != http.StatusBadRequest || d.forwards["ingress-1"] != 0 {
-		t.Fatalf("status %d forwards %d, want 400 and 0", rr.Code, d.forwards["ingress-1"])
+	for _, withCache := range []bool{true, false} {
+		f := newFleet(t, withCache, "ingress-1", "worker-a")
+		f.placeOn("sb-1", "worker-a", "")
+		f.call("ingress-1", http.MethodGet, "sb-1", "", "")
+		r := httptest.NewRequest(http.MethodPost, "/x/sb-1", nil)
+		r.Body, r.ContentLength = failingBody{}, 10
+		before := f.snapshot()
+		rr := httptest.NewRecorder()
+		f.nodes["ingress-1"].h.ServeHTTP(rr, r)
+		if d := f.snapshot().since(before); rr.Code != http.StatusBadRequest || d.forwards["ingress-1"] != 0 {
+			t.Fatalf("cache=%v: status %d forwards %d, want 400 and 0", withCache, rr.Code, d.forwards["ingress-1"])
+		}
 	}
 }
 

@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
@@ -155,12 +156,20 @@ func (c *Client) send(ctx context.Context, method, path string, body []byte, has
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		e := &Error{Status: resp.StatusCode, Reason: strings.TrimSpace(string(raw))}
+		// Two envelopes: the upgrade routes put their code in "error" and
+		// the words in "reason" (upgradewire.ErrorResponse); the other v1
+		// routes put the words in "error" and a code, when there is one, in
+		// "code" (models.ErrorResponse).
 		var parsed struct {
 			Error  string `json:"error"`
 			Reason string `json:"reason"`
+			Code   string `json:"code"`
 		}
 		if json.Unmarshal(raw, &parsed) == nil && parsed.Error != "" {
 			e.Code, e.Reason = parsed.Error, parsed.Error
+			if parsed.Code != "" {
+				e.Code = parsed.Code
+			}
 			if parsed.Reason != "" {
 				e.Reason = parsed.Reason
 			}
@@ -246,7 +255,17 @@ func (c Capacity) FreeCPU() float64 { return max(c.CPUBudget-c.ReservedCPU, 0) }
 // FreeMemoryMB is the memory still free for new sandboxes.
 func (c Capacity) FreeMemoryMB() int { return max(c.MemoryBudgetMB-c.ReservedMemoryMB, 0) }
 
-// GetNode reads one node; a node the cluster does not know is a 404.
+// IsNodeDeleted reports a node read refused because `aerolvm delete node`
+// removed the node: a 404 with models.ErrorCodeNodeDeleted. Its deny record
+// stands, so it cannot come back under its old key, and the delete handed
+// over what it owned. A server from before the code answers a plain 404,
+// which this does not match.
+func IsNodeDeleted(err error) bool {
+	return IsStatus(err, http.StatusNotFound) && IsCode(err, models.ErrorCodeNodeDeleted)
+}
+
+// GetNode reads one node; a node the cluster does not know is a 404, and a
+// deleted one a 404 that IsNodeDeleted tells apart.
 func (c *Client) GetNode(ctx context.Context, id string) (Node, error) {
 	var out Node
 	err := c.do(ctx, http.MethodGet, "/v1/cluster/nodes/"+url.PathEscape(id), nil, &out)

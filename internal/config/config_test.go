@@ -1469,6 +1469,19 @@ func TestNodeRoleCases(t *testing.T) {
 		}
 	})
 
+	// SB_CLUSTER_ROUTE_RECHECK (F7) is on unless turned off.
+	t.Run("cluster_route_recheck_defaults_on_and_opts_out", func(t *testing.T) {
+		setClusterDefaults(t)
+		cfg, err := Load()
+		if err != nil || cfg.ClusterRouteRecheckOff {
+			t.Fatalf("default: ClusterRouteRecheckOff=%v err=%v, want false", cfg.ClusterRouteRecheckOff, err)
+		}
+		t.Setenv("SB_CLUSTER_ROUTE_RECHECK", "false")
+		if cfg, err = Load(); err != nil || !cfg.ClusterRouteRecheckOff {
+			t.Fatalf("SB_CLUSTER_ROUTE_RECHECK=false: ClusterRouteRecheckOff=%v err=%v", cfg.ClusterRouteRecheckOff, err)
+		}
+	})
+
 	t.Run("helpers_match_role", func(t *testing.T) {
 		cases := []struct {
 			role                            string
