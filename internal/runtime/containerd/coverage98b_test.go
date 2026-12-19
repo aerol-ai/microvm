@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -381,10 +382,18 @@ func TestCoverage98SplitReadyAndEvents(t *testing.T) {
 	dtr := newFakeTransport()
 	dtr.containers[dc.id] = dc
 	drain.SetClient(NewTestClient("aerolvm", dtr))
+	// These read the package-level attach seam. A sleep does not
+	// happen-before the next test, which replaces that seam; the race
+	// job reported the write in TestCoverage98ParkAndAttach.
+	var drains sync.WaitGroup
 	for range 8 {
-		go drain.ensureTaskDrain(context.Background(), dc)
+		drains.Add(1)
+		go func() {
+			defer drains.Done()
+			drain.ensureTaskDrain(context.Background(), dc)
+		}()
 	}
-	time.Sleep(50 * time.Millisecond)
+	drains.Wait()
 
 	decodeTaskEvent(&events.Envelope{Event: mustAny(t)})
 
