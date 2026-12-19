@@ -2,8 +2,8 @@
 
 Status: draft plan for review (2026-12-18). D1 decided by the owner on
 2026-12-19: Aerol runs the orchestrator. D9 decided the same day: v1 takes
-any Kubernetes cluster through the Helm chart. Q9 decided too: each
-orchestrator runs in the cloud and region nearest its data plane. Nothing
+any Kubernetes cluster through the Helm chart. Q9 decided too: for now every
+orchestrator runs on AWS, in the region nearest its data plane. Nothing
 here is built.
 Every fact about today's code was read on `origin/main` at `c7551530c` and
 cites a file and line. The citations in files changed since were rechecked
@@ -47,7 +47,7 @@ decided row says so. Section 11 repeats the open ones as questions.
 |---|---|---|---|
 | D1 | **Where the orchestrator runs.** (a) Aerol hosts the orchestrator (the "control cell"); the customer runs gateways and workers. (b) The customer runs the whole cell; Aerol only manages it from outside. | **(a), decided 2026-12-19** | It is what was asked: the orchestrator lives with Aerol. The owner's goal is wide adoption: customers run sandboxes in their own cloud with as little as possible to run themselves. Customers who want to run everything already can, with the free self-hosted version. The code already splits orchestrator nodes (Raft, placement) from agents (workers, gateways) that reach the orchestrator over RPC (`internal/cluster/cluster.go:13-19`). (b) is today's EKS stack plus a management agent; it stays available as the self-hosted BYOC it already is. |
 | D2 | **One control cell per customer data plane** (per customer, per region), not one shared Raft for all customers. | yes | Nothing exists above `OwnerRef` (Section 3.4). One cluster is one trust domain: one CA, one PAT, orchestrator peers act as admin (`pkg/controlplane/principal.go:135-149`), node principals are `Fleet=true`, and placement has no fence by customer (`internal/cluster/placement.go:104-105`). A shared Raft would need all of that rebuilt in the most fragile code we have. Separate cells need none of it. |
-| D3 | **The control cell runs in the cloud and region nearest the data plane**: AWS for EKS, Azure for AKS, Google Cloud for GKE, unless another is closer. | **yes, decided 2026-12-19** | A create entered at a worker makes at least five sequential calls to the orchestrator (Section 4, G7). At 1 ms (same region, PrivateLink) that is ~5-10 ms. At 40 ms (cross-region) it is 200 ms+, which erases the 22-34 ms WASM and Firecracker create times. |
+| D3 | **For now the control cell runs on AWS, in the region nearest the data plane.** For EKS that is the same region. For AKS and GKE it is the closest AWS region, over the internet. Hosting in Azure and Google Cloud comes later. | **yes, decided 2026-12-19** | A create entered at a worker makes at least five sequential calls to the orchestrator (Section 4, G7). At 1 ms (same region, PrivateLink) that is ~5-10 ms. At 40 ms (cross-region) it is 200 ms+, which erases the 22-34 ms WASM and Firecracker create times. |
 | D4 | **Every connection starts in the customer's network** ("outbound only", one TCP port, 443). Aerol never dials in. | yes | This is the rule BYOC buyers ask for. Today the orchestrator dials workers in four ways (Section 4, G1), so this needs a link with a reverse channel (Phase 1). |
 | D5 | **The API edge lives in the customer's account.** SDKs, CLI, MCP and the `/daytona`, `/e2b`, `/runloop` facades talk to the customer's gateways. The control cell serves no sandbox routes. | yes | The create body carries plaintext env at the edge (`pkg/api/clustercreate/clustercreate.go:242-262`). Exec, files, sessions and SSH bytes pass through whichever node is the edge (`internal/cluster/forward.go:119-148`). If an orchestrator node were the edge, those bytes would pass through Aerol. |
 | D6 | **Two key rings.** A *data ring* (customer only, wrapped by a key the customer holds: AWS KMS, or HashiCorp Vault or an HSM outside AWS) on gateways and workers. A *control ring* (Aerol only) on the orchestrator. | yes | Today one shared key ring is required on every node, orchestrator nodes included (`internal/config/config.go:3731-3740`, `:4465-4490`). It seals env, registry auth, mounts, toolbox tokens, egress CA keys and move bundles. With D1 that key would sit in Aerol's cloud. |
@@ -295,7 +295,7 @@ flowchart LR
 | Part | Where | What it is |
 |---|---|---|
 | Control cell (the orchestrator) | Aerol, one namespace per customer data plane | 3 orchestrator nodes (`sandboxd`, `server` role) in a new `control-only` operator shape: Raft, placement, membership, rollout leader, quotas, token records. No gateways, no workers, no sandbox routes. |
-| Link endpoint | Aerol, per cloud region | A TLS listener on 443 (an NLB on AWS, the matching TCP load balancer on Azure and Google Cloud; optionally a PrivateLink endpoint service on AWS). Routes each link to its control cell by SNI. Can be the orchestrator nodes' own listener. |
+| Link endpoint | Aerol, per AWS region | A TLS listener on 443 (an NLB, and optionally a PrivateLink endpoint service). Routes each link to its control cell by SNI. Can be the orchestrator nodes' own listener. |
 | Fleet manager | Aerol, private | Orgs, self-serve sign-up and trials, data planes, control-cell lifecycle (creates the `AerolCluster`), enrollment tokens, desired versions, billing ingest, standing. Grows out of `microvm-billing`. |
 | Data plane | Customer account | A Kubernetes cluster: EKS from the stack in managed mode, or any cluster through Helm (D9). Operator in remote mode. Gateways (API edge, ingress, SSH gateway, token and identity signer). Workers. Data ring wrapped by the customer's KMS key. |
 | Link | Customer to Aerol | Each gateway and worker keeps one outbound mTLS session to each orchestrator node of its cell. Requests flow both ways over it. The operator uses plain outbound HTTPS. |
@@ -531,17 +531,14 @@ cannot" line in 5.4.
 1. Entities: org, data plane (cloud, region, account id, state), control
    cell (namespace, version, endpoints), enrollment token, desired version.
 2. Create a control cell: an `AerolCluster` in the `control-only` shape on
-   Aerol's Kubernetes cluster in the cloud region nearest the data plane
-   (D3): EKS, AKS or GKE. The same operator and chart run all three. Raft
-   WAL on a fast disk (`SB_RAFT_WAL_DIR`): io2 met the p99 target on AWS;
-   Azure and Google Cloud need their own measured choice. Plus a link
-   hostname and a backup schedule. Aerol adds a cloud region when its
-   first customer there signs up, starting with AWS.
+   Aerol's EKS in the AWS region nearest the data plane (D3), Raft WAL on
+   io2 (`SB_RAFT_WAL_DIR`, which met the p99 target), a link hostname, a
+   backup schedule. Aerol adds an AWS region when its first customer near
+   it signs up.
 3. Issue a one-time enrollment token. The stack trades it for the
    operator's enrollment credential.
-4. Regional link endpoint: one TCP load balancer per cloud region with TLS
-   passthrough and SNI per cell (an NLB on AWS), plus an optional
-   PrivateLink endpoint service on AWS.
+4. Regional link endpoint: one NLB per AWS region with TLS passthrough and
+   SNI per cell, plus an optional PrivateLink endpoint service.
 5. Standing and enforcement for BYOC (Section 11, Q5): non-payment stops
    new creates; it does not stop or delete sandboxes on the customer's
    machines unless the contract says so. Today's create gate, `Admitter`,
@@ -647,7 +644,7 @@ Effort: human M / CC M.
    a second account, linked over PrivateLink and over the internet. Then
    one run each on AKS and GKE: a data plane from the Helm install
    (Phase 6 item 5), its key in Vault, linked over the internet to a
-   control cell in the same cloud (D3).
+   control cell in the nearest AWS region (D3).
 3. **Scale:** 100 control cells on one Aerol EKS cluster; one data plane
    with 50 workers.
 4. **Docs:** a new `byoc.mdx` page (five-language tabs per CLAUDE.md),
@@ -692,7 +689,7 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 | The link touches membership and authorization, the most fragile code | Regressions in self-hosted clusters | Off by default; flat clusters keep gossip-only paths; regression tests next to each file; the lab runs both modes in CI |
 | Availability now depends on Aerol | An Aerol outage stops creates | Static stability (5.5); multi-AZ control cells; a published SLO |
 | Latency | Creates slower than self-hosted | D3 same region; Phase 1 item 7 |
-| Aerol runs orchestrators in three clouds | Three sets of hosting, on-call and cloud bills | One operator and chart on EKS, AKS and GKE; add a region only when a customer needs it; start with AWS |
+| AKS and GKE customers are farther from their orchestrator | Slower creates than on EKS in the same region | The nearest AWS region; the Phase 1 spike's 1, 10 and 40 ms runs show the cost; host in Azure and Google Cloud later if it is too slow |
 | Cost: 3 orchestrator pods per customer | Thin margin on small and trial customers | A one-node trial orchestrator, packed densely (Phase 6 item 6); small pods |
 | Metadata in Aerol's FSM | Some buyers will object to command and names leaving | Phase 4c sealed spec; document 5.3 |
 | Aerol ships the binary | Trust is reduced, not removed | Signatures, digests, approval gate, version pin |
@@ -704,6 +701,7 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 - Aerol-hosted API edge for BYOC customers (D5). The vendor-hosted SaaS
   stays a separate product on the existing managed build.
 - VM data planes and Firecracker.
+- Orchestrators hosted in Azure or Google Cloud (D3).
 - Native Google Cloud KMS and Azure Key Vault, and Google's and Azure's
   private links. In v1, Vault or an HSM and the internet link cover
   those clouds (D9).
@@ -750,5 +748,6 @@ Every row but the last is in this repo (D12).
    D9.)
 8. **Vendor IAM role:** none in v1 (recommended), or a scoped cross-account
    role so Aerol can resize node pools?
-9. **Orchestrators for other clouds, decided 2026-12-19:** Aerol hosts
-   each orchestrator in the cloud and region nearest the data plane (D3).
+9. **Orchestrators for other clouds, decided 2026-12-19:** for now Aerol
+   hosts every orchestrator on AWS, in the region nearest the data plane
+   (D3). Azure and Google Cloud hosting comes later.
