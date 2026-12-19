@@ -20,6 +20,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // nodeStubCluster is a cluster that can delete and read nodes, with the old
@@ -400,13 +401,33 @@ func TestMembersListLeavesOutDeletedNodes(t *testing.T) {
 	}
 }
 
-// A read of a deleted node is a 404 that says why.
+// A read of a deleted node is a 404 that says why, with a code the operator
+// acts on: it ends that worker's decommission at once instead of waiting for
+// its deadline (live, EKS, run fu2). The status stays 404, which the
+// operator's observe pass and older operators read as "not a member". A node
+// the cluster has no trace of is a plain 404, with no code: it may be one
+// that has not joined yet.
 func TestGetNodeRouteDeletedNode(t *testing.T) {
-	stub := newNodeStub()
-	stub.detailErr = cluster.ErrNodeDeleted
-	rr := serve(nodeRoutesMux(t, stub), http.MethodGet, "/v1/cluster/nodes/wkr-gone")
-	if rr.Code != http.StatusNotFound || !strings.Contains(rr.Body.String(), "deleted") {
-		t.Fatalf("GET deleted node = %d %s, want 404 naming the delete", rr.Code, rr.Body.String())
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode string
+	}{
+		{name: "deleted", err: cluster.ErrNodeDeleted, wantCode: models.ErrorCodeNodeDeleted},
+		{name: "no trace of it", err: cluster.ErrUnknownNode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := newNodeStub()
+			stub.detailErr = tc.err
+			rr := serve(nodeRoutesMux(t, stub), http.MethodGet, "/v1/cluster/nodes/wkr-gone")
+			var body models.ErrorResponse
+			if rr.Code != http.StatusNotFound || json.Unmarshal(rr.Body.Bytes(), &body) != nil || body.Error != tc.err.Error() {
+				t.Fatalf("GET = %d %s, want 404 saying %q", rr.Code, rr.Body.String(), tc.err)
+			}
+			if body.Code != tc.wantCode {
+				t.Fatalf("code = %q, want %q", body.Code, tc.wantCode)
+			}
+		})
 	}
 }
 

@@ -2,14 +2,21 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
@@ -619,6 +626,307 @@ func TestClusterKeepsTheWorkersAScaleOutAdded(t *testing.T) {
 	}
 	if leaving != 1 {
 		t.Fatalf("decommissioning = %d once every worker is empty, want 1 (one per pass)", leaving)
+	}
+}
+
+// Live run fu2 (EKS, 2026-12-18), finding F6, through the reconciler. Two
+// of three workers are decommissioned. A leaving worker does not count
+// toward its zone's floor, so the same pass makes a replacement for each.
+// Their pods then end, and their AerolNodes go: nothing new is made, as the
+// replacements already hold their zones. The three workers fu2 saw 65 s
+// later came from its own fill test: 72 sandboxes left every worker full,
+// and a zone short of room gets one more, so one per zone.
+func TestClusterDoesNotReplaceADecommissionedWorkerTwice(t *testing.T) {
+	c := bootstrapped(testCluster())
+	c.Spec.WorkerPools[0].MaxWorkers = 6
+	r, api, cl := clusterRig(t, c)
+	reconcileCluster(t, r)
+	ctx := context.Background()
+	room := aerolapi.Capacity{CPUBudget: 24.3, MemoryBudgetMB: 60000}
+	serve := func(n v1.AerolNode) {
+		t.Helper()
+		n.Status.State, n.Status.NodeName = v1.StateServing, "m-"+n.Name
+		if err := cl.Status().Update(ctx, &n); err != nil {
+			t.Fatal(err)
+		}
+		api.members = append(api.members, aerolapi.Node{NodeID: n.Name, Alive: true, Capacity: room})
+	}
+	perZone := func() map[string]int {
+		out := map[string]int{}
+		for _, n := range nodesByRole(t, cl)[v1.RoleWorker] {
+			if !ended(n) && n.Annotations[v1.AnnotationDecommission] != "true" {
+				out[n.Spec.Zone]++
+			}
+		}
+		return out
+	}
+	first := nodesByRole(t, cl)[v1.RoleWorker]
+	for _, n := range first {
+		serve(n)
+	}
+	leaving := map[string]bool{}
+	for _, n := range nodesByRole(t, cl)[v1.RoleWorker] {
+		if n.Spec.Zone == "z-b" {
+			continue
+		}
+		n.Annotations = map[string]string{v1.AnnotationDecommission: "true"}
+		if err := cl.Update(ctx, &n); err != nil {
+			t.Fatal(err)
+		}
+		leaving[n.Name] = true
+	}
+	reconcileCluster(t, r)
+	workers := nodesByRole(t, cl)[v1.RoleWorker]
+	if len(workers) != 5 {
+		t.Fatalf("workers = %d, want the 3 first and one replacement for each of the 2 leaving", len(workers))
+	}
+	for _, n := range workers {
+		if !leaving[n.Name] && n.Status.State == "" {
+			serve(n)
+		}
+	}
+	// Their pods end: the node controller marks them Removed, then deletes
+	// their AerolNodes. Neither step frees a slot the floor fills again.
+	for _, n := range workers {
+		if leaving[n.Name] {
+			n.Status.State, n.Status.Reason = v1.StateRemoved, "its pod ended while it was being decommissioned"
+			if err := cl.Status().Update(ctx, &n); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for range 3 {
+		reconcileCluster(t, r)
+	}
+	if got := len(nodesByRole(t, cl)[v1.RoleWorker]); got != 5 {
+		t.Fatalf("workers = %d once the leaving ones ended, want 5: no second replacement", got)
+	}
+	for _, n := range workers {
+		if leaving[n.Name] {
+			if err := cl.Delete(ctx, &n); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	reconcileCluster(t, r)
+	if got := perZone(); len(nodesByRole(t, cl)[v1.RoleWorker]) != 3 || got["z-a"] != 1 || got["z-b"] != 1 || got["z-c"] != 1 {
+		t.Fatalf("serving workers by zone = %v once the leaving ones are gone, want one each and nothing new", got)
+	}
+	// fu2's fill: every worker full. Each zone gets one more.
+	for i := range api.members {
+		api.members[i].Capacity = aerolapi.Capacity{CPUBudget: 24.3, ReservedCPU: 24, MemoryBudgetMB: 60000, ReservedMemoryMB: 24 * 1024}
+	}
+	reconcileCluster(t, r)
+	if got := perZone(); got["z-a"] != 2 || got["z-b"] != 2 || got["z-c"] != 2 {
+		t.Fatalf("workers by zone = %v once full, want one more in each", got)
+	}
+}
+
+// laggingCache is the manager's cache, as a reconcile reads it, and the API
+// server behind it. While stale is set, a list of AerolNodes answers it
+// instead of the API server's current list: the watch has not brought the
+// later changes in yet. conflicts AerolCluster status writes fail as a
+// newer version of the object would make them fail.
+type laggingCache struct {
+	api       client.WithWatch
+	cache     client.WithWatch
+	stale     []v1.AerolNode
+	conflicts int
+	// liveLists counts the AerolNode lists read past the cache; liveErr
+	// fails them.
+	liveLists int
+	liveErr   error
+}
+
+func newLaggingCache(t *testing.T, objs ...client.Object) *laggingCache {
+	t.Helper()
+	l := &laggingCache{api: newFakeClient(t, objs...).(client.WithWatch)}
+	l.cache = interceptor.NewClient(l.api, interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if nodes, ok := list.(*v1.AerolNodeList); ok && l.stale != nil {
+				nodes.Items = nil
+				for _, n := range l.stale {
+					nodes.Items = append(nodes.Items, *n.DeepCopy())
+				}
+				return nil
+			}
+			return cl.List(ctx, list, opts...)
+		},
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*v1.AerolCluster); ok && l.conflicts > 0 {
+				l.conflicts--
+				return apierrors.NewConflict(schema.GroupResource{Group: "aerolvm.io", Resource: "aerolclusters"}, obj.GetName(),
+					errors.New("the object has been modified; please apply your changes to the latest version and try again"))
+			}
+			return cl.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	return l
+}
+
+// List is the API reader's list: past the cache, always current.
+func (l *laggingCache) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*v1.AerolNodeList); ok {
+		l.liveLists++
+		if l.liveErr != nil {
+			return l.liveErr
+		}
+	}
+	return l.api.List(ctx, list, opts...)
+}
+
+func (l *laggingCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	return l.api.Get(ctx, key, obj, opts...)
+}
+
+// Live run fu2 (EKS, 2026-12-18): the pass that added a worker per zone
+// for a full pool lost its status write to a conflict ("the object has been
+// modified", 07:12:29), and a failed reconcile is retried within
+// milliseconds. If the cache has not shown that pass's new AerolNodes by
+// then, the retry still sees every zone full with nothing on its way. It
+// must count from the API server before it adds, or it makes each zone's
+// worker again under a new name, one more machine bought per zone.
+func TestClusterAddsOnceWhileTheCacheLags(t *testing.T) {
+	c := bootstrapped(testCluster())
+	l := newLaggingCache(t, c)
+	api := newFakeAPI()
+	r := &ClusterReconciler{Client: l.cache, Reader: l, Scheme: l.api.Scheme(), Recorder: record.NewFakeRecorder(100), API: api.factory, Now: time.Now}
+	reconcileCluster(t, r) // the servers, the gateways and the floor's three workers
+	ctx := context.Background()
+	full := aerolapi.Capacity{CPUBudget: 24.3, ReservedCPU: 24, MemoryBudgetMB: 60000, ReservedMemoryMB: 24 * 1024}
+	for _, n := range nodesByRole(t, l.api)[v1.RoleWorker] {
+		n.Status.State, n.Status.NodeName, n.Status.Sandboxes = v1.StateServing, "m-"+n.Name, 24
+		if err := l.api.Status().Update(ctx, &n); err != nil {
+			t.Fatal(err)
+		}
+		api.members = append(api.members, aerolapi.Node{NodeID: n.Name, Alive: true, Capacity: full})
+	}
+	byZone := func() map[string]int {
+		out := map[string]int{}
+		for _, n := range nodesByRole(t, l.api)[v1.RoleWorker] {
+			out[n.Spec.Zone]++
+		}
+		return out
+	}
+	stale, err := listNodes(ctx, l.api, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "prod"}}
+	l.stale, l.conflicts = stale, 1
+	if _, err := r.Reconcile(ctx, req); !apierrors.IsConflict(err) {
+		t.Fatalf("reconcile = %v, want the status write's conflict", err)
+	}
+	if got := byZone(); got["z-a"] != 2 || got["z-b"] != 2 || got["z-c"] != 2 {
+		t.Fatalf("workers by zone = %v after the full pass, want one more in each", got)
+	}
+	reads := l.liveLists
+	reconcileCluster(t, r) // the retry, on a cache that still shows none of them
+	if got := byZone(); got["z-a"] != 2 || got["z-b"] != 2 || got["z-c"] != 2 {
+		t.Fatalf("workers by zone = %v after the retry, want still 2 each: the retry made the new workers again", got)
+	}
+	if l.liveLists != reads+1 {
+		t.Fatalf("lists past the cache in the retry = %d, want 1: it was about to add", l.liveLists-reads)
+	}
+	// The cache caught up. A pass with nothing to add reads only the cache.
+	l.stale = nil
+	reads = l.liveLists
+	reconcileCluster(t, r)
+	if l.liveLists != reads {
+		t.Fatalf("a pass with nothing to add listed past the cache %d times, want 0", l.liveLists-reads)
+	}
+	// The new workers fill up too, so the pool wants more, but the API
+	// server cannot be read: the pass fails and adds nothing, as it cannot
+	// know what is already on its way.
+	for _, n := range nodesByRole(t, l.api)[v1.RoleWorker] {
+		if n.Status.State == "" {
+			n.Status.State, n.Status.NodeName, n.Status.Sandboxes = v1.StateServing, "m-"+n.Name, 24
+			if err := l.api.Status().Update(ctx, &n); err != nil {
+				t.Fatal(err)
+			}
+			api.members = append(api.members, aerolapi.Node{NodeID: n.Name, Alive: true, Capacity: full})
+		}
+	}
+	l.liveErr = errors.New("the API server is not answering")
+	if _, err := r.Reconcile(ctx, req); err == nil || !strings.Contains(err.Error(), "not answering") {
+		t.Fatalf("reconcile = %v, want the failed read", err)
+	}
+	if got := byZone(); got["z-a"] != 2 || got["z-b"] != 2 || got["z-c"] != 2 {
+		t.Fatalf("workers by zone = %v after a failed read, want nothing added", got)
+	}
+}
+
+// The same retry after a pass that decommissioned a worker for scale-down:
+// a cache that has not shown the mark yet, and shows a newer sandbox count
+// for it, makes another worker in the zone the emptiest. Planned from the
+// cache, the retry marks that one too, two leaving where scale-down takes
+// one at a time. It plans again from the API server before it marks.
+func TestClusterRemovesOnceWhileTheCacheLags(t *testing.T) {
+	c := bootstrapped(testCluster())
+	l := newLaggingCache(t, c)
+	api := newFakeAPI()
+	r := &ClusterReconciler{Client: l.cache, Reader: l, Scheme: l.api.Scheme(), Recorder: record.NewFakeRecorder(100), API: api.factory, Now: time.Now}
+	reconcileCluster(t, r) // the floor's three workers, one per zone
+	ctx := context.Background()
+	for _, n := range nodesByRole(t, l.api)[v1.RoleWorker] {
+		if n.Spec.Zone != "z-a" {
+			continue
+		}
+		for _, name := range []string{"prod-general-zaone", "prod-general-zatwo"} {
+			extra := *n.DeepCopy()
+			extra.Name, extra.ResourceVersion, extra.Status = name, "", v1.AerolNodeStatus{}
+			if err := l.api.Create(ctx, &extra); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	sandboxes := map[string]int32{"prod-general-zaone": 0, "prod-general-zatwo": 1}
+	room := aerolapi.Capacity{CPUBudget: 24.3, MemoryBudgetMB: 60000}
+	for _, n := range nodesByRole(t, l.api)[v1.RoleWorker] {
+		n.Status.State, n.Status.NodeName = v1.StateServing, "m-"+n.Name
+		n.Status.Sandboxes = 2
+		if s, ok := sandboxes[n.Name]; ok {
+			n.Status.Sandboxes = s
+		}
+		if err := l.api.Status().Update(ctx, &n); err != nil {
+			t.Fatal(err)
+		}
+		api.members = append(api.members, aerolapi.Node{NodeID: n.Name, Alive: true, Capacity: room})
+	}
+	leaving := func() []string {
+		var out []string
+		for _, n := range nodesByRole(t, l.api)[v1.RoleWorker] {
+			if n.Annotations[v1.AnnotationDecommission] == "true" {
+				out = append(out, n.Name)
+			}
+		}
+		return out
+	}
+	stale, err := listNodes(ctx, l.api, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "prod"}}
+	l.conflicts = 1
+	if _, err := r.Reconcile(ctx, req); !apierrors.IsConflict(err) {
+		t.Fatalf("reconcile = %v, want the status write's conflict", err)
+	}
+	if got := leaving(); len(got) != 1 || got[0] != "prod-general-zaone" {
+		t.Fatalf("leaving = %v after the scale-down pass, want the emptiest, prod-general-zaone", got)
+	}
+	for i := range stale {
+		if stale[i].Name == "prod-general-zaone" {
+			stale[i].Status.Sandboxes = 5 // a newer count, but not the mark
+		}
+	}
+	l.stale = stale
+	reads := l.liveLists
+	reconcileCluster(t, r) // the retry
+	if got := leaving(); len(got) != 1 {
+		t.Fatalf("leaving = %v after the retry, want only prod-general-zaone: z-a decommissions one at a time", got)
+	}
+	if l.liveLists != reads+1 {
+		t.Fatalf("lists past the cache in the retry = %d, want 1: it was about to remove", l.liveLists-reads)
 	}
 }
 

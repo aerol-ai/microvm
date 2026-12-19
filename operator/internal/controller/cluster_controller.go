@@ -77,7 +77,9 @@ type ClusterReconciler struct {
 	SandboxNamespace string
 	GatewayPolicies  bool
 	// Reader reads past the manager's cache: the API server's Service and
-	// addresses live in default (syncEgressFloor). Nil uses the client.
+	// addresses live in default (syncEgressFloor), and a pass that adds or
+	// removes workers counts them from it (ensureWorkers). Nil uses the
+	// client.
 	Reader client.Reader
 	// Forward opens a port-forward to a pod (portforward.go), for the
 	// operator's first API token in enterprise mode (operator_token.go).
@@ -89,6 +91,11 @@ type ClusterReconciler struct {
 	// (sweepOperatorTokens).
 	sweepMu sync.Mutex
 	sweptAt map[types.UID]time.Time
+
+	// The VersionBehind warning each cluster last got: its rollout and
+	// nodes (warnVersionBehind).
+	lagMu     sync.Mutex
+	lagWarned map[types.UID]string
 }
 
 func (r *ClusterReconciler) now() time.Time {
@@ -97,6 +104,9 @@ func (r *ClusterReconciler) now() time.Time {
 	}
 	return r.Now()
 }
+
+// apiReader reads straight from the API server (see Reader).
+func (r *ClusterReconciler) apiReader() client.Reader { return pastCache(r.Reader, r.Client) }
 
 // +kubebuilder:rbac:groups=aerolvm.io,resources=aerolclusters;aerolnodes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=aerolvm.io,resources=aerolclusters/status;aerolnodes/status,verbs=get;update;patch
@@ -440,7 +450,7 @@ func (r *ClusterReconciler) apply(ctx context.Context, c *v1.AerolCluster, obj c
 }
 
 // listNodes lists the cluster's AerolNodes, by name.
-func listNodes(ctx context.Context, cl client.Client, c *v1.AerolCluster) ([]v1.AerolNode, error) {
+func listNodes(ctx context.Context, cl client.Reader, c *v1.AerolCluster) ([]v1.AerolNode, error) {
 	var list v1.AerolNodeList
 	if err := cl.List(ctx, &list, client.InNamespace(c.Namespace), client.MatchingLabels{LabelCluster: c.Name}); err != nil {
 		return nil, err
@@ -925,11 +935,7 @@ func (r *ClusterReconciler) syncEgressFloor(ctx context.Context, c *v1.AerolClus
 		// firewall: no worker mounts the file (useEgressFloorFile).
 		return nil
 	}
-	reader := r.Reader
-	if reader == nil {
-		reader = r.Client
-	}
-	found, err := readDenyFloor(ctx, reader)
+	found, err := readDenyFloor(ctx, r.apiReader())
 	if err != nil {
 		egressFloorReadErrors.Inc()
 		log.FromContext(ctx).Info("cannot read the API server's addresses; the workers keep the last ones", "error", err.Error())
