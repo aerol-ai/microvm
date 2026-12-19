@@ -1697,10 +1697,11 @@ type Config struct {
 	// called (pkg/api/clusterroute): a forward routed from a lookup carries no
 	// route-hint token, and a call is never routed again from the raft
 	// leader's copy, so a cache entry turned down is routed again from a
-	// lookup, as before. The owner still answers "not here" to a tokened
-	// forward for a sandbox it holds no row for. A rollback switch, not a
-	// tuning knob: off, a call routed from a lagging reading can again get
-	// the old owner's 404 for a sandbox running elsewhere.
+	// lookup, as before; and an owner whose lookup is older than the edge's
+	// epoch does not ask the leader. The owner still answers "not here" to a
+	// tokened forward for a sandbox it holds no row for. A rollback switch,
+	// not a tuning knob: off, a call routed from a lagging reading can again
+	// get the old owner's 404 for a sandbox running elsewhere.
 	// SB_CLUSTER_ROUTE_RECHECK=false (default true).
 	ClusterRouteRecheckOff bool
 	// RouteDNSAddr is the loopback address of the sandboxd route responder

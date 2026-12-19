@@ -77,8 +77,9 @@ const (
 	// just made, or from its owner-cache entry. The owner compares it with
 	// its own reading and turns down a cache-routed forward that is older
 	// (HeaderNotOwner). When the owner's lookup names another node at an
-	// older epoch, the edge's reading is the newer one, and the owner serves
-	// a sandbox it holds the row for instead of sending the call on. Like
+	// older epoch, the two readings disagree and either can be stale (the
+	// edge's cache entry is up to 30 s old), so the owner reads the leader's
+	// copy once and serves only if that names it (pkg/api/clusterroute). Like
 	// every X-Cluster-* header it is honoured only from a live mTLS peer,
 	// and StampForward sets it only from the request context
 	// (ContextWithOwnerEpoch).

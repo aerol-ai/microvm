@@ -69,9 +69,10 @@ type Options struct {
 // forwarded twice at most, and only a "not here" (nothing ran) sends it
 // again. A node whose lookup fails answers the 503 of a failed lookup, token
 // or not: that says nothing about the route. A node whose lookup names
-// another node at an older epoch than the edge's reading serves a sandbox it
-// holds: its own lookup is the stale one. SB_CLUSTER_ROUTE_RECHECK=false
-// turns the lookup token and the leader re-route off.
+// another node at an older epoch than the edge's reading asks the leader once
+// and serves only if the leader names it: either reading can be the stale
+// one. SB_CLUSTER_ROUTE_RECHECK=false turns the lookup token, the leader
+// re-route and that owner-side leader read off.
 func Wrap(svc *service.Service, opts Options, local http.Handler) http.Handler {
 	key := opts.PathKey
 	if key == "" {
@@ -293,6 +294,30 @@ func (rt *router) readsFor(fromLeader bool) reads {
 	}
 }
 
+// leaderNamesSelf reads the leader's copy for the call's sandbox, by name
+// when the call's key resolved as one, and reports ok only when it names
+// this node: then id is the sandbox id and owner the leader's answer. A
+// client with no leader reads (Noop, a test stub) never says ok.
+func (rt *router) leaderNamesSelf(byName bool) (id string, owner cluster.OwnerInfo, ok bool) {
+	lr, isLR := rt.c.(cluster.LeaderReader)
+	if !isLR {
+		return "", cluster.OwnerInfo{}, false
+	}
+	ctx := rt.r.Context()
+	rt.countLookup()
+	id = rt.id
+	var err error
+	if byName {
+		id, owner, err = lr.LeaderOwnerOfName(ctx, service.OwnerRefForCreate(ctx), rt.id)
+	} else {
+		_, owner, err = lr.LeaderOwnerOf(ctx, rt.id)
+	}
+	if err != nil || !owner.IsSelf || strings.TrimSpace(id) == "" {
+		return "", cluster.OwnerInfo{}, false
+	}
+	return id, owner, true
+}
+
 // route routes the call from one reading of the placement: any server's copy
 // on the first pass, the leader's with fromLeader. It reports again when the
 // call must be routed once more from the leader's copy: its forward came
@@ -344,17 +369,25 @@ func (rt *router) route(fromLeader bool) (again bool) {
 			localID = resolved
 		}
 	}
-	if rt.hop == cluster.RouteHopOwner && err == nil && !owner.IsSelf && owner.Epoch != 0 && rt.forwardEpoch > owner.Epoch {
-		// This node's lookup names another node, but at an older epoch
-		// than the reading the edge routed by, which named this node. The
-		// lookup is the stale one: a follower that has not applied the
-		// latest owner change, right after the id was made again here.
-		// Sending the call on would loop back (the loop guard's 421), and
-		// the edge's last try from the leader's copy would fail the same
-		// way. So this node is the owner, and the row check below still
-		// applies. A lookup with no epoch (a server on an older build)
-		// cannot be compared and keeps its answer.
-		owner.IsSelf = true
+	if rt.recheck && rt.hop == cluster.RouteHopOwner && err == nil && !owner.IsSelf && owner.Epoch != 0 && rt.forwardEpoch > owner.Epoch {
+		// This node's lookup names another node at an older epoch than
+		// the reading the edge routed by, which named this node. One of
+		// the two is stale, and neither says which is current: the lookup
+		// may trail the id's creation again here, and the edge's cache
+		// entry (up to 30 s old) may trail a move on to a third node,
+		// with this node still holding the row of a move it has not
+		// finished. Serving then would answer for a sandbox running
+		// elsewhere: a delete here drops only the stale copy and says
+		// 204. So the leader's copy decides, with one read paid only when
+		// the two disagree. This node is the owner only if the leader
+		// names it, and the row check below still applies. Any other
+		// leader answer, or none, keeps the lookup's: a forward with a
+		// token gets "not here" (the edge asks the leader itself), one
+		// without keeps its old answer. A lookup with no epoch (a server
+		// on an older build) cannot be compared and keeps its answer.
+		if id, leaderOwner, ok := rt.leaderNamesSelf(byName); ok {
+			localID, owner = id, leaderOwner
+		}
 	}
 	lookupFailed := err != nil && !errors.Is(err, cluster.ErrUnknownSandbox) && !errors.Is(err, cluster.ErrOrphaned)
 	if rt.hint != "" && !lookupFailed && (err != nil || !owner.IsSelf) {

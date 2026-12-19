@@ -3,6 +3,8 @@ package clusterroute
 import (
 	"context"
 	"expvar"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/service"
 	"golang.org/x/time/rate"
 )
 
@@ -153,8 +156,8 @@ func TestLaggingLookupAfterRecreateReachesTheNewOwner(t *testing.T) {
 // forward that reaches worker-b names it at the new epoch: the edge's last
 // try from the leader's copy, or a forward from a fresh lookup. worker-b used
 // to send it on to worker-a, and the loop guard answered 421 "forwarding loop
-// detected". The edge's reading is the newer one, and worker-b holds the
-// row, so worker-b serves it.
+// detected". The two readings disagree, so worker-b asks the leader once;
+// the leader names worker-b, which holds the row, so it serves.
 func TestNewOwnerWithALaggingLookupServesTheNewerRoute(t *testing.T) {
 	cases := []struct {
 		name                       string
@@ -163,10 +166,12 @@ func TestNewOwnerWithALaggingLookupServesTheNewerRoute(t *testing.T) {
 		wantNotHereA, wantLookupHt int64
 	}{
 		// The edge's lookup names worker-a, which says "not here"; the last
-		// try from the leader's copy names worker-b.
-		{name: "edge lags: last try from the leader", edgeLags: true, wantForwards: 2, wantLeader: 1, wantNotHereA: 1, wantLookupHt: 1},
-		// The edge's lookup names worker-b already: one forward, no leader read.
-		{name: "edge is current", wantForwards: 1, wantLookupHt: 1},
+		// try from the leader's copy names worker-b, which confirms with a
+		// leader read of its own.
+		{name: "edge lags: last try from the leader", edgeLags: true, wantForwards: 2, wantLeader: 2, wantNotHereA: 1, wantLookupHt: 1},
+		// The edge's lookup names worker-b already: one forward, and
+		// worker-b's one leader read.
+		{name: "edge is current", wantForwards: 1, wantLeader: 1, wantLookupHt: 1},
 	}
 	for _, tc := range cases {
 		for _, v := range append(staleOwnerVerbs, struct{ method, body string }{"destroy", ""}) {
@@ -197,6 +202,65 @@ func TestNewOwnerWithALaggingLookupServesTheNewerRoute(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The edge's reading can be stale too. The sandbox moved A (E1) → B (E2) →
+// C (E3). worker-b still has its row (a move it has not finished) and its
+// lookup still names worker-a at E1; the edge names worker-b at E2, from its
+// cache or a lagging lookup. B's lookup is older than the edge's reading, but
+// that does not make B the owner: only the leader can say. B must never
+// serve: its DestroySandbox would drop only its stale copy and answer 204
+// while C keeps running.
+func TestMovedOnAgainIsNeverServedByTheMiddleOwner(t *testing.T) {
+	big := strings.Repeat("x", maxReplayBody+1)
+	cases := []struct {
+		name      string
+		withCache bool
+		lagEdge   bool
+		body      string
+		wantC     bool // the call reaches worker-c; else it is answered without any serve
+	}{
+		// A forward with a token: B says "not here", the edge asks the
+		// leader, and the last try reaches C.
+		{name: "cache entry names B", withCache: true, wantC: true},
+		{name: "lagging lookup names B", lagEdge: true, wantC: true},
+		// No token (a body too big to hold): B cannot be turned down. Its
+		// leader read names C, so it answers as before (the loop guard).
+		{name: "lagging lookup names B, body too big", lagEdge: true, body: big},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := leaseFleet(t, tc.withCache, "ingress-1", "worker-a", "worker-b", "worker-c")
+			f.placeOn("sb-1", "worker-a", "")
+			f.lag("worker-b") // B's view: A at E1
+			f.move("sb-1", "worker-b")
+			if tc.withCache {
+				f.call("ingress-1", http.MethodGet, "sb-1", "", "") // the edge caches B at E2
+			}
+			if tc.lagEdge {
+				f.lag("ingress-1") // the edge's view: B at E2
+			}
+			f.move("sb-1", "worker-c") // B keeps its row
+
+			before := f.snapshot()
+			r := httptest.NewRequest(http.MethodDelete, "/x/sb-1", strings.NewReader(tc.body))
+			rr := httptest.NewRecorder()
+			f.nodes["ingress-1"].h.ServeHTTP(rr, r)
+			d := f.snapshot().since(before)
+			if d.served["worker-b"] != 0 || d.missed["worker-b"] != 0 {
+				t.Fatalf("worker-b's handler ran (served=%d missed=%d, status %d): the middle owner answered for a sandbox on worker-c", d.served["worker-b"], d.missed["worker-b"], rr.Code)
+			}
+			if tc.wantC {
+				if rr.Code != http.StatusOK || rr.Header().Get("X-Served-By") != "worker-c" || d.served["worker-c"] != 1 {
+					t.Fatalf("got %d from %q; want 200 from worker-c", rr.Code, rr.Header().Get("X-Served-By"))
+				}
+				return
+			}
+			if rr.Code == http.StatusOK || rr.Code == http.StatusNoContent || rr.Code == http.StatusNotFound {
+				t.Fatalf("got %d (body %q); want an answer that is neither a serve nor a 404", rr.Code, rr.Body.String())
+			}
+		})
 	}
 }
 
@@ -533,6 +597,27 @@ func TestRouteRecheckOffRoutesAsBefore(t *testing.T) {
 		}
 		if got := expvarInt(t, "aerolvm_cluster_route_leader_reroutes_total") - reroutes0; got != 0 {
 			t.Fatalf("leader reroutes delta = %d, want 0", got)
+		}
+	})
+
+	// The owner-side half: a forward whose epoch is newer than this node's
+	// lookup costs no leader read here and keeps its old answer (the loop
+	// guard's 421), as before F7.
+	t.Run("owner with an older lookup than the edge", func(t *testing.T) {
+		stub := &leaderStub{
+			stubCluster: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: cluster.OwnerInfo{NodeID: "worker-b", APIURL: "http://worker-b", Epoch: 5}},
+			leaderOwner: cluster.OwnerInfo{NodeID: "self", IsSelf: true, Epoch: 7},
+		}
+		svc := service.New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, nil, nil, nil, nil, nil)
+		svc.AttachCluster(stub)
+		lh, ran := local()
+		r := req("sb-1")
+		r.Header.Set(cluster.HeaderForwarded, "1")
+		r.Header.Set(cluster.HeaderOwnerEpoch, "7")
+		rr := httptest.NewRecorder()
+		Wrap(svc, Options{WriteError: writeErr}, lh).ServeHTTP(rr, r)
+		if *ran || rr.Code != http.StatusMisdirectedRequest || stub.leaderReads != 0 {
+			t.Fatalf("ran=%v status=%d leader reads=%d; want the loop guard's 421 and no leader read", *ran, rr.Code, stub.leaderReads)
 		}
 	})
 }

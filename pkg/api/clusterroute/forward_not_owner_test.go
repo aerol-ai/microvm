@@ -1,6 +1,7 @@
 package clusterroute
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -57,11 +58,15 @@ func TestWrapCacheRoutedForwardIsServedOnlyByTheOwner(t *testing.T) {
 			stub:   &placementStub{stubCluster: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: self}, hasPlace: true, placement: cluster.Placement{OwnerRef: "acct-b"}},
 			tenant: "acct-a",
 		},
-		// P2-2: this node's lookup lags the edge's reading, which named this
-		// node at a newer epoch. It holds the row, so it serves; without
-		// the row the edge's route is no better than the lookup.
-		{name: "lookup names another node at an older epoch than the edge's", stub: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: peer}, epoch: "7", wantLocal: true},
-		{name: "lookup names another node at an older epoch, no row", stub: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: peer}, epoch: "7", noRow: true},
+		// This node's lookup names another node at an older epoch than the
+		// edge's reading, which named this node. One of them is stale, so the
+		// leader decides: this node serves only when the leader names it and
+		// it holds the row. A sandbox that moved on to a third node (the
+		// edge's reading is the stale one) is never served here.
+		{name: "older epoch than the edge's, leader names this node", stub: &leaderStub{stubCluster: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: peer}, leaderOwner: cluster.OwnerInfo{NodeID: "self", IsSelf: true, Epoch: 7}}, epoch: "7", wantLocal: true},
+		{name: "older epoch, leader names this node, no row", stub: &leaderStub{stubCluster: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: peer}, leaderOwner: cluster.OwnerInfo{NodeID: "self", IsSelf: true, Epoch: 7}}, epoch: "7", noRow: true},
+		{name: "older epoch, leader names a third node", stub: &leaderStub{stubCluster: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: peer}, leaderOwner: cluster.OwnerInfo{NodeID: "worker-c", APIURL: "http://worker-c", Epoch: 9}}, epoch: "7"},
+		{name: "older epoch, no leader reads", stub: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: peer}, epoch: "7"},
 		{name: "owned here", stub: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: self}, wantLocal: true},
 		{
 			name:      "owned here, caller's own tenant",
@@ -136,34 +141,69 @@ func testWrapForwardWithToken(t *testing.T, svc *service.Service, r *http.Reques
 	}
 }
 
+// leaderStub answers leader reads (cluster.LeaderReader) with leaderOwner
+// and leaderErr, by id or by name, and counts them.
+type leaderStub struct {
+	*stubCluster
+	leaderOwner cluster.OwnerInfo
+	leaderErr   error
+	leaderReads int
+}
+
+func (c *leaderStub) LeaderOwnerOf(context.Context, string) (cluster.Placement, cluster.OwnerInfo, error) {
+	c.leaderReads++
+	return cluster.Placement{}, c.leaderOwner, c.leaderErr
+}
+
+func (c *leaderStub) LeaderOwnerOfName(context.Context, string, string) (string, cluster.OwnerInfo, error) {
+	c.leaderReads++
+	return "sb-1", c.leaderOwner, c.leaderErr
+}
+
 // Without the route hint a forwarded request keeps every answer it has
 // always had: the "not here" exists only for forwards the edge can send
 // again. An older edge, a body too big to hold, and the edge's last try
-// from the leader's copy all come this way.
+// from the leader's copy all come this way. The one change: when this
+// node's lookup names another node at an older epoch than the edge's
+// reading, one leader read decides, and only the leader naming this node
+// makes it serve.
 func TestWrapPlainForwardKeepsItsAnswers(t *testing.T) {
+	selfOwner := cluster.OwnerInfo{NodeID: "self", IsSelf: true, Epoch: 7}
+	olderPeer := cluster.OwnerInfo{NodeID: "worker-b", APIURL: "http://worker-b", Epoch: 5}
+	lagging := func() *stubCluster { return &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: olderPeer} }
+	byName := func() *stubCluster {
+		return &stubCluster{Noop: cluster.NewNoop("self", "", ""), ownerErr: cluster.ErrUnknownSandbox, nameOwner: olderPeer}
+	}
 	tests := []struct {
-		name       string
-		stub       *stubCluster
-		epoch      string // the edge's owner epoch (HeaderOwnerEpoch); "" = none
-		wantStatus int    // 0 = served locally
+		name        string
+		stub        cluster.Client
+		epoch       string // the edge's owner epoch (HeaderOwnerEpoch); "" = none
+		resolveName bool
+		wantStatus  int // 0 = served locally
+		wantLeader  int // leader reads, for a *leaderStub
 	}{
 		{name: "unknown: local handler answers", stub: &stubCluster{Noop: cluster.NewNoop("self", "", ""), ownerErr: cluster.ErrUnknownSandbox}},
 		{name: "owned here, no row: local handler answers", stub: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: cluster.OwnerInfo{NodeID: "self", IsSelf: true}}},
 		{name: "orphaned: 410", stub: &stubCluster{Noop: cluster.NewNoop("self", "", ""), ownerErr: cluster.ErrOrphaned}, wantStatus: http.StatusGone},
 		{name: "other owner: loop 421", stub: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: cluster.OwnerInfo{NodeID: "worker-b", APIURL: "http://worker-b"}}, wantStatus: http.StatusMisdirectedRequest},
-		// The edge read a newer placement than this node's lookup, and it
-		// named this node: the last try from the leader's copy reaching a
-		// new owner whose own reading lags. Served here, not looped.
-		{name: "other owner at an older epoch than the edge's: local handler answers", stub: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: cluster.OwnerInfo{NodeID: "worker-b", APIURL: "http://worker-b", Epoch: 5}}, epoch: "7"},
-		{name: "other owner at a newer epoch: loop 421", stub: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: cluster.OwnerInfo{NodeID: "worker-b", APIURL: "http://worker-b", Epoch: 9}}, epoch: "7", wantStatus: http.StatusMisdirectedRequest},
-		// A server on an older build sends no epoch: nothing says which
-		// reading is newer.
-		{name: "other owner, lookup without an epoch: loop 421", stub: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: cluster.OwnerInfo{NodeID: "worker-b", APIURL: "http://worker-b"}}, epoch: "7", wantStatus: http.StatusMisdirectedRequest},
+		// The last try from the leader's copy reaching a new owner whose
+		// own reading lags: the leader confirms, so it is served, not looped.
+		{name: "older epoch than the edge's, leader names this node: local handler answers", stub: &leaderStub{stubCluster: lagging(), leaderOwner: selfOwner}, epoch: "7", wantLeader: 1},
+		{name: "by name, older epoch, leader names this node: local handler answers", stub: &leaderStub{stubCluster: byName(), leaderOwner: selfOwner}, epoch: "7", resolveName: true, wantLeader: 1},
+		// The edge's reading is the stale one (the sandbox moved on to a
+		// third node): never served here, the old answer stands.
+		{name: "older epoch, leader names a third node: loop 421", stub: &leaderStub{stubCluster: lagging(), leaderOwner: cluster.OwnerInfo{NodeID: "worker-c", APIURL: "http://worker-c", Epoch: 9}}, epoch: "7", wantStatus: http.StatusMisdirectedRequest, wantLeader: 1},
+		{name: "older epoch, leader read fails: loop 421", stub: &leaderStub{stubCluster: lagging(), leaderErr: errors.New("no leader")}, epoch: "7", wantStatus: http.StatusMisdirectedRequest, wantLeader: 1},
+		{name: "older epoch, no leader reads: loop 421", stub: lagging(), epoch: "7", wantStatus: http.StatusMisdirectedRequest},
+		{name: "other owner at a newer epoch: loop 421, no leader read", stub: &leaderStub{stubCluster: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: cluster.OwnerInfo{NodeID: "worker-b", APIURL: "http://worker-b", Epoch: 9}}, leaderOwner: selfOwner}, epoch: "7", wantStatus: http.StatusMisdirectedRequest},
+		// A server on an older build sends no epoch: nothing says the two
+		// readings disagree.
+		{name: "other owner, lookup without an epoch: loop 421, no leader read", stub: &leaderStub{stubCluster: &stubCluster{Noop: cluster.NewNoop("self", "", ""), owner: cluster.OwnerInfo{NodeID: "worker-b", APIURL: "http://worker-b"}}, leaderOwner: selfOwner}, epoch: "7", wantStatus: http.StatusMisdirectedRequest},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			lh, ran := local()
-			h := Wrap(svcWith(t, tc.stub), Options{WriteError: writeErr}, lh)
+			h := Wrap(svcWith(t, tc.stub), Options{WriteError: writeErr, ResolveName: tc.resolveName}, lh)
 			r := req("sb-1")
 			r.Header.Set("X-Cluster-Forwarded", "1")
 			if tc.epoch != "" {
@@ -171,6 +211,9 @@ func TestWrapPlainForwardKeepsItsAnswers(t *testing.T) {
 			}
 			rr := httptest.NewRecorder()
 			h.ServeHTTP(rr, r)
+			if ls, ok := tc.stub.(*leaderStub); ok && ls.leaderReads != tc.wantLeader {
+				t.Fatalf("leader reads = %d, want %d", ls.leaderReads, tc.wantLeader)
+			}
 			if tc.wantStatus == 0 {
 				if !*ran {
 					t.Fatalf("local handler did not run; status %d", rr.Code)
