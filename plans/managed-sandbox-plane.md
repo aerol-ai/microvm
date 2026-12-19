@@ -53,7 +53,7 @@ decided row says so. Section 11 repeats the open ones as questions.
 | D9 | **v1 scope: EKS data planes**, built by the existing one-click stack in a "managed" mode. Runtimes: containerd, gVisor (the EKS default), WASM. Firecracker and VM (non-Kubernetes) data planes come later. | yes | The operator, chart and stack exist and were run live (`packaging/eks/aerolvm-eks.yaml`). Pod mode already fences pods when the ownership lease runs out; the VM path does not yet (TODOS "Enforce the ownership lease when sandboxd is down on a VM", P1). |
 | D10 | **No standing Aerol IAM role in the customer account in v1.** The in-cluster operator pulls desired state over the link. A scoped cross-account role (with ExternalId) for infrastructure changes is a later, opt-in mode. | yes | Banks refuse standing vendor access. Today the stack's only vendor hook is `AdminPrincipalArn`, which grants EKS cluster admin and needs inbound API access (`packaging/eks/aerolvm-eks.yaml:144-153`, `:874-884`). |
 | D11 | **Everything new is opt-in and off by default.** Self-hosted single node and self-hosted clusters behave byte for byte as today. | yes | ROADMAP: the open-source daemon never needs an Aerol account. Cluster code must stay a no-op when cluster mode is off (CLAUDE.md). |
-| D12 | **Open-source vs private split.** The link, the remote mode, the key split, the data-plane signer, the partition brake and the operator/chart/stack changes are open source. The fleet manager, billing, console and control-cell provisioning are private (they grow out of `aerol-ai/microvm-billing`). | yes | Same split the `pkg/controlplane` seam already uses (`pkg/controlplane/controlplane.go:1-11`). A self-hoster can run a "split" cell with their own orchestrator in another VPC, which is useful on its own. |
+| D12 | **What goes in this repo.** Everything that runs in the customer's account, and every change to `sandboxd`, the operator, the chart and the stack, is open source in this repo: the link, the remote mode, the key split, the data-plane signer, the partition brake, the trial size, cell limits and the pause-creates switch. Services that run only in Aerol's cloud to run the business are private, in `aerol-ai/microvm-billing`: the fleet manager, console, sign-up, billing, orchestrator hosting and the link endpoint. Aerol's orchestrator runs the same open-source `sandboxd`; the private side drives it through its admin API. | yes | Go does not let another module import `internal/` packages, and this work sits in `internal/cluster`, `internal/service` and `internal/config`: a private copy would be a fork of the most fragile code. Customers can read every line that runs in their account, which speeds up their security review. Same split the `pkg/controlplane` seam already uses (`pkg/controlplane/controlplane.go:1-11`). A self-hoster can run a "split" cell with their own orchestrator in another VPC, which is useful on its own. |
 
 ## 3. What the code has today
 
@@ -293,7 +293,7 @@ flowchart LR
 |---|---|---|
 | Control cell (the orchestrator) | Aerol, one namespace per customer data plane | 3 orchestrator nodes (`sandboxd`, `server` role) in a new `control-only` operator shape: Raft, placement, membership, rollout leader, quotas, token records. No gateways, no workers, no sandbox routes. |
 | Link endpoint | Aerol, per region | A TLS listener on 443 (NLB, and optionally a PrivateLink endpoint service). Routes each link to its control cell by SNI. Can be the orchestrator nodes' own listener. |
-| Fleet manager | Aerol, private | Orgs, data planes, control-cell lifecycle (creates the `AerolCluster`), enrollment tokens, desired versions, billing ingest, standing. Grows out of `microvm-billing`. |
+| Fleet manager | Aerol, private | Orgs, self-serve sign-up and trials, data planes, control-cell lifecycle (creates the `AerolCluster`), enrollment tokens, desired versions, billing ingest, standing. Grows out of `microvm-billing`. |
 | Data plane | Customer account | EKS from the stack in managed mode. Operator in remote mode. Gateways (API edge, ingress, SSH gateway, token and identity signer). Workers. Data ring wrapped by the customer's KMS key. |
 | Link | Customer to Aerol | Each gateway and worker keeps one outbound mTLS session to each orchestrator node of its cell. Requests flow both ways over it. The operator uses plain outbound HTTPS. |
 
@@ -365,7 +365,9 @@ See Section 7 for the full list. The ones that gate later phases:
    signature, not only `checksums.txt`, in `internal/nodeupgrade`. Drop
    `--skip-signatures` from the EKS stack. File as one issue. human M / CC S.
 2. **Re-pin `microvm-billing` to the current release** and adopt
-   `Admitter`, `Witness` and roles. human S / CC S.
+   `Admitter`, `Witness` and roles. human S / CC S. This is for the
+   vendor-hosted SaaS. BYOC needs the managed `sandboxd` build only if Q6
+   picks Aerol's own login (D12).
 3. **Live EKS rerun** of the density and slot fixes #1877-#1879 and
    #1886-#1888, which are untested live. The managed stack builds on them.
 4. **#1793** test images from ECR Public, so the live runs in Phase 8 do
@@ -530,13 +532,19 @@ cannot" line in 5.4.
    operator's enrollment credential.
 4. Regional link endpoint: one NLB with TLS passthrough and SNI per cell,
    plus an optional PrivateLink endpoint service.
-5. Standing and enforcement for BYOC (Section 11, Q5): non-payment blocks
-   creates through `Admitter`; it does not stop or delete sandboxes on the
-   customer's machines unless the contract says so.
+5. Standing and enforcement for BYOC (Section 11, Q5): non-payment stops
+   new creates; it does not stop or delete sandboxes on the customer's
+   machines unless the contract says so. Today's create gate, `Admitter`,
+   runs on the node that makes the sandbox (`fleetAdmitter` in
+   `internal/service/service.go`). In BYOC that node runs the customer's
+   open-source build (D12), so the orchestrator refuses instead: a
+   cell-wide "creates paused" switch in the FSM, with a reason (billing,
+   maintenance), set by the fleet manager through the admin API.
+   Self-hosters can use the same switch for a maintenance freeze.
 
 Effort: human L / CC L.
 
-### Phase 6. Customer onboarding
+### Phase 6. Customer onboarding and adoption
 
 1. **EKS stack, managed mode.** New parameters: `EnrollmentToken`
    (NoEcho), `ControlEndpoint`, optional `PrivateLinkServiceName`,
@@ -554,8 +562,44 @@ Effort: human L / CC L.
 4. **SDKs.** No change: the customer sets the API URL to their gateway.
    Multi-region customers get a cell federation across their own data
    planes.
+5. **Helm install into an existing cluster.** Not every customer wants
+   a new EKS cluster from the stack, which takes about 22-25 minutes to
+   build. The chart already installs into an existing cluster: the
+   default install (privileged worker pods) or pod mode for clusters
+   that allow no privileged pod, with fewer features
+   (`charts/aerolvm/values.yaml`, `install`). Add the remote-orchestrator
+   values (Phase 2 item 4) and an `enrollmentToken` value; a preflight
+   check that says before install whether the cluster can run workers
+   (privileged pods allowed, or a RuntimeClass for pod mode; the
+   runtimes asked for; outbound 443 to the link endpoint); and the
+   install steps in the docs. v1 is still EKS (D9). Other Kubernetes
+   clusters follow once the preflight passes there. This repo.
+6. **Trial orchestrator (one node).** Three orchestrator pods for every
+   free trial is the biggest cost of D2. Allow `servers.count: 1` in
+   the `control-only` shape, marked as a trial: one Raft voter, its WAL
+   on a persistent volume, no orchestrator failover. If its pod
+   restarts, creates get 503 for that time and running sandboxes keep
+   running (5.5). The operator already starts every cell with one
+   orchestrator pod and adds the rest after bootstrap (`ensureServers` in
+   `operator/internal/controller/cluster_controller.go`), so a trial
+   becomes paid by raising the count to 3; test that path. Pack trial
+   cells densely on Aerol's EKS. The size rule
+   (`cluster_controller.go:234-236`) is in this repo; choosing trial or
+   paid is the fleet manager's (private).
+7. **Self-serve sign-up.** A customer signs up in Aerol's console, picks
+   a cloud region, and gets a trial orchestrator and a one-time
+   enrollment token in minutes, with no one at Aerol involved. The
+   console offers two ways to connect: a CloudFormation quick-create
+   link for the stack (item 1) with the endpoint filled in, where the
+   customer pastes the token, or a `helm install` command (item 5). The
+   fleet manager creates the cell (Phase 5 item 2, automated instead of
+   by script) and turns a trial into a paid plan. Trial caps (most
+   workers, most running sandboxes) are cell limits the orchestrator
+   enforces: a new open-source setting, also useful to self-hosters.
+   Console and fleet manager: private. Stack, chart and cell limits:
+   this repo.
 
-Effort: human M / CC S.
+Effort: items 1-4 human M / CC S. Items 5-7 add human M / CC M.
 
 ### Phase 7. Upgrades, metering, operations
 
@@ -602,8 +646,8 @@ and live.
 | Milestone | Phases | What it proves |
 |---|---|---|
 | M1 lab split | 0 (items 1-2), 1, 2 | The split works with only outbound 443, on one laptop |
-| M2 design partner | 3, 4 (a, b, d), 5 (manual cell creation by script), 6 | Safe to run one customer: no false failovers, Aerol holds no customer keys |
-| M3 GA | 4 (c, e, f), 5, 7, 8 | Self-serve onboarding, billing, upgrades in waves, proven live |
+| M2 design partner | 3, 4 (a, b, d), 5 (manual cell creation by script), 6 (items 1-5) | Safe to run one customer: no false failovers, Aerol holds no customer keys |
+| M3 GA | 4 (c, e, f), 5, 6 (items 6-7), 7, 8 | Self-serve onboarding, billing, upgrades in waves, proven live |
 
 ## 7. Existing issues: what to do first
 
@@ -633,7 +677,7 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 | The link touches membership and authorization, the most fragile code | Regressions in self-hosted clusters | Off by default; flat clusters keep gossip-only paths; regression tests next to each file; the lab runs both modes in CI |
 | Availability now depends on Aerol | An Aerol outage stops creates | Static stability (5.5); multi-AZ control cells; a published SLO |
 | Latency | Creates slower than self-hosted | D3 same region; Phase 1 item 7 |
-| Cost: 3 orchestrator pods per customer | Thin margin on small customers | Small pods; a 1-node "dev" cell later (the operator allows only 3 or 5 today) |
+| Cost: 3 orchestrator pods per customer | Thin margin on small and trial customers | A one-node trial orchestrator, packed densely (Phase 6 item 6); small pods |
 | Metadata in Aerol's FSM | Some buyers will object to command and names leaving | Phase 4c sealed spec; document 5.3 |
 | Aerol ships the binary | Trust is reduced, not removed | Signatures, digests, approval gate, version pin |
 | Harder support | Slower debugging without data access | Health summary; later break-glass design |
@@ -649,6 +693,8 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 
 ## 10. Where the code goes
 
+Every row but the last is in this repo (D12).
+
 | Area | Files |
 |---|---|
 | Link, membership, reverse dial | `internal/cluster/link*.go` (new), `peer_dial.go`, `client.go`, `agent.go`, `internal_server.go`, `join.go`, `capacity_lease.go` |
@@ -658,7 +704,9 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 | Operator and chart | `operator/api/v1alpha1/aerolcluster_types.go`, `operator/internal/controller/cluster_controller.go`, `podspec.go`, `upgrade.go`, `charts/aerolvm` |
 | Stack | `packaging/eks/aerolvm-eks.yaml`, `integration-tests/safety/eks_stack_test.go` |
 | Lab and live tests | `integration-tests/byoc-lab/` (new), `integration-tests/suite/` |
-| Private | `aerol-ai/microvm-billing` (fleet manager, billing, provisioning) |
+| Helm install, preflight | `charts/aerolvm`, `cmd/aerolvm/k8s.go` |
+| Trial size, cell limits, pause creates | `operator/internal/controller/cluster_controller.go`, `internal/cluster/fsm*.go`, `internal/config/config.go` |
+| Private | `aerol-ai/microvm-billing` (fleet manager, console, sign-up, billing, orchestrator hosting, link endpoint) |
 
 ## 11. Questions for the owner
 
@@ -675,7 +723,8 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
    sandboxes on the customer's machines?
 6. **Login:** customer SSO verified at their gateways, with the identity
    file managed from Aerol's console (recommended), or Aerol's own login
-   through `Validator`? One data plane cannot run both today.
+   through `Validator`? One data plane cannot run both today. Aerol's
+   own login would put private code on the customer's gateways (D12).
 7. **v1 scope:** EKS with containerd, gVisor and WASM (recommended), or is
    Firecracker needed for the first customer?
 8. **Vendor IAM role:** none in v1 (recommended), or a scoped cross-account
