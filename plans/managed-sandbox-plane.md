@@ -288,7 +288,7 @@ flowchart LR
   end
   APP["Customer app, SDK, CLI"] --> GW
   GW --> WK
-  CUST -- "outbound link only" --> LE
+  CUST -- "outbound link only, from gateways" --> LE
   LE --> CC
   FM --> CC
   GW --> KMS
@@ -303,7 +303,7 @@ flowchart LR
 | Link endpoint | Aerol, per AWS region | Port 443 on an NLB with a TCP listener (and optionally a PrivateLink endpoint service), then an SNI router that sends each link to its control cell without ending TLS. An NLB cannot pick a target by SNI, so the router is its own tier; Caddy with caddy-l4, which every release already builds (`.github/workflows/release.yml:417`; SNI routing in `pkg/caddy/client.go:85-90`), can be it. |
 | Fleet manager | Aerol, private | Orgs, self-serve sign-up and trials, data planes, control-cell lifecycle (creates the `AerolCluster`), enrollment tokens, desired versions, billing ingest, standing. Grows out of `microvm-billing`. |
 | Data plane | Customer account | A Kubernetes cluster: EKS from the stack in managed mode, or any cluster through Helm (D9). Operator in remote mode. Gateways (API edge, ingress, SSH gateway, token and identity signer). Workers. Data ring wrapped by the customer's KMS key. |
-| Link | Customer to Aerol | Each gateway and worker keeps one outbound mTLS session to each orchestrator node of its cell. Requests flow both ways over it. The operator uses plain outbound HTTPS. |
+| Link | Customer to Aerol | Each gateway keeps one outbound mTLS session to each orchestrator node of its cell; workers reach the cell through a gateway, with mTLS end to end (ER7, D27). Requests flow both ways over it. The operator uses plain outbound HTTPS. |
 
 Inside the data plane, gateways and workers gossip with each other as today
 (a gossip pool of their own, with its own key). Worker-to-worker traffic
@@ -347,7 +347,9 @@ events (node to cell), sandbox logs, signing seeds.
 Metadata that does reach Aerol in v1: sandbox ids, owner refs, names (owner
 qualified), sizes, runtimes, image refs, placement rules, failover policy,
 exposed ports, custom hostnames, egress hostnames, and (until Phase 4c) the
-command and tags. This must be stated plainly in the customer docs.
+command and tags. With an ECR artifact registry (Phase 4f), a
+snapshot's image ref names the customer's AWS account id and region.
+This must be stated plainly in the customer docs.
 
 ### 5.4 Trust model
 
@@ -387,8 +389,8 @@ upgrade, and a version pin the customer controls (Phase 0 and 7).
 |---|---|---|---|---|
 | Link down < grace | keep running | served from the gateway's placement feed and owner cache; cut-off sandboxes by gossip (Phase 3 item 6) | after 10 s with no leader reachable, non-HA creates come from the gateway's share of the cut-off budget (Phase 3 item 6); others 503 `orchestrator_unreachable` + Retry-After | registered with the leader on reconnect |
 | Link down for the whole data plane, any length | keep running; recreate-policy ones freeze at lease expiry | as above, except frozen ones (503) | non-HA creates from the cut-off budget until it or its grant runs out, then 503 | brake holds: nothing orphaned or moved; thaw on reconnect; cut-off sandboxes registered once |
-| One worker's link down, data-plane peers see it alive | keep running | served | placed elsewhere | witness says "alive": no move |
-| One worker really dead | gone | 503 then 410 for non-HA; HA ones recreated | placed elsewhere | as today |
+| One worker cannot reach the cell through any gateway, data-plane peers see it alive | keep running | served | placed elsewhere | witness says "alive": no move |
+| One worker really dead | gone | 503 then 410 for non-HA; HA ones recreated (one started from a snapshot only when the artifact registry is set, Phase 4f) | placed elsewhere | as today |
 | Control cell quorum lost, or the 1-pod trial cell restarting | as "link down" | as "link down" | as "link down": cut-off budget for non-HA creates if one is granted, else 503 | `recover-quorum` runbook; a trial pod comes back on its own |
 
 ## 6. Phases
@@ -427,35 +429,88 @@ with only outbound TCP 443 from B to A.
 0. **Spike (one week, first).** Two Docker networks on one machine,
    iptables allowing only B to A on one port, `tc netem` at 1, 10 and 40 ms.
    Measure create p50/p99 per runtime with today's code over a plain TCP
-   proxy. The numbers decide whether D3 is a hard rule and whether item 6
-   below is needed before GA.
-1. **Link session** (new `internal/cluster/link*.go`). The node dials each
+   proxy. The numbers decide whether D3 is a hard rule and whether item 7
+   below is needed before GA. It also measures (ER13, D33): the inner TLS
+   handshakes when an orchestrator node restarts with workers behind 3
+   gateways, and capacity-push delay under 1 % loss at 40 ms. Pass: pushes
+   stay inside the capacity lease TTL (at least 15 s,
+   `capacity_lease.go:15-40`) and no brake trips. Inner sessions redial
+   with the ER6 item 2 jitter; if the loss stall fails, use more than one
+   TCP connection per gateway and orchestrator node.
+1. **Link session** (new `internal/cluster/link*.go`). Only gateways hold
+   the link (ER7, D27): each gateway dials each
    control endpoint over TLS with its node certificate, then opens a
    multiplexed session (HTTP/2 from `golang.org/x/net`, already a
-   dependency; or a stream multiplexer, chosen in the spike). The orchestrator node
+   dependency; or a stream multiplexer, chosen in the spike; pass rule:
+   either end must open streams, yamux by default, ER6 item 10). The orchestrator node
    checks the `node:<id>` and role SANs (`internal/cluster/tls.go:98`),
-   registers the session by node id, and pings it every second.
+   registers the session by node id, and pings it every second. Workers
+   never dial Aerol and need no route to it.
 2. **Reverse dial.** `PeerDialMember` gets a transport whose `DialContext`
-   opens a stream on that node's session when the node is "linked". The
-   existing node-pinned mTLS runs inside the stream, so no handler changes.
+   opens a stream on that node's session when the node is a linked
+   gateway, and for a worker opens a stream on any linked gateway's
+   session; that gateway dials the worker inside the data plane, as
+   forwarding does today (`pkg/api/clusterroute/forward.go:49`). The
+   existing node-pinned mTLS runs end to end inside the stream, so no
+   handler changes and a gateway cannot pose as a worker.
+   *Relay limit* (ER11, D31): the cell sends only a node id. The gateway
+   looks it up in its own data-plane gossip and dials only a worker it
+   sees alive, at that worker's internal address, on port 7002. It
+   refuses an unknown id, a non-worker role, a dead worker, any other
+   port and any raw address, and counts and alerts on each refusal (R2).
+   *Control before API* (ER13): relay streams use their own listener and
+   a reserved stream budget on the gateway; an overloaded gateway sheds
+   API calls (503) first and never relay streams. Lab test: an API and
+   preview flood on the gateways leaves capacity pushes and witness
+   reports on time.
+   The link transport plugs into the per-node client cache
+   (`internal/cluster/client.go:545-555`), so each worker keeps one
+   keep-alive TLS connection through its gateway, not a handshake per
+   call (about 1,200 pushes a second at 2,000 workers [estimated]); a
+   re-home drops that cached client, as `invalidatePeerClient` does on
+   gossip leave today. The relay adds a data-plane hop to the create path
+   (the on-demand capacity fetch and the worker's leader calls): call it
+   out as a boot-path change (CLAUDE.md) and measure it in the spike.
    This fixes the capacity pull, on-demand fetch, rollout, prepare,
    evacuate and export-status calls together.
-3. **Node-to-orchestrator calls ride the same session.** One egress rule, one
-   port.
+3. **Node-to-orchestrator calls ride the same session.** A worker dials the
+   gateways' Service inside the data plane, and its gateway carries the
+   stream over its own session. One egress rule, for gateway nodes only,
+   one port. Each worker stream starts with one routing line before TLS,
+   naming the orchestrator node id or "leader"; the gateway sends it on
+   that node's session (ER12, D32). Workers learn the orchestrator list
+   and the current leader from a gateway endpoint that serves them from
+   the link hello; on remote workers it replaces the gossip index in
+   `Agent.controlPlaneMembers` (`agent.go:2052-2061`). This sits on the
+   create path: call it out in the PR (CLAUDE.md).
 4. **Membership from links.** A `MembershipSource` that merges gossip
    members (orchestrator nodes) and linked members (remote nodes, metadata from the
-   hello). `SetPeerAuthorizer` accepts "gossip alive OR link alive"
-   (`client.go:410-414`). `Agent.controlPlaneMembers` reads linked orchestrator nodes
-   instead of the gossip index (`agent.go:2052-2061`).
+   hello for gateways; for a worker, from the gateways' witness reports,
+   Phase 3 item 2, which carry each live worker's node id, role and
+   internal address). A worker counts as linked while any linked
+   gateway reports it alive (ER12, D32), so a new worker, or one whose
+   lease ran out in a long cut, can make its first call. If a gateway
+   restarts, its workers re-home to another gateway in seconds.
+   `SetPeerAuthorizer` accepts "gossip alive OR link alive OR reported
+   alive by a linked gateway" (`client.go:410-414`); the worker's
+   certificate (role SAN, deny list) is still checked on every stream.
+   Gateways read linked orchestrator nodes, and workers the gateway
+   endpoint in item 3, instead of the gossip index (`agent.go:2052-2061`).
 5. **Join without dial-back.** For remote roles, admission waits for the
-   joiner's first link instead of dialing it (`join.go:854-900`). The join
+   joiner's first link instead of dialing it (`join.go:854-900`); for a
+   worker, which holds no link, it waits for the first gateway report of
+   the worker and then its first stream with a valid certificate (ER12). The join
    answer lists the control endpoints. The gossip key in the answer is the
    data plane's own, not the orchestrator's. (Phase 4h moves data-plane
    joins to certificates from the customer's CA and keeps the gossip key
    on the customer's side, before the design partner.)
 6. **Capacity push.** Nodes push their snapshot to every orchestrator node over the
    link every 5 s. This removes the 300 ms quick-probe race over a WAN
-   (`capacity_lease.go:15-40`). Keep the pull for flat clusters.
+   (`capacity_lease.go:15-40`). Keep the pull for flat clusters. Both
+   feeds write through `capacityLeaseCache.setReported`
+   (`capacity_lease.go:348`), so the lease rules stay in that one file;
+   the mode picks the feed at boot in one place, and one table test runs
+   the lease rules over both feeds (ER8, D28).
 7. **Fewer create round trips (if the spike says so).** Return the secret
    binding and the placement row with the reserve answer, so the target
    skips two reads (G7). This is a boot-path change: use
@@ -463,6 +518,14 @@ with only outbound TCP 443 from B to A.
 
 Tests: session auth (wrong node id, wrong role, expired cert, revoked node
 in the deny list), re-dial and backoff, an orchestrator node restart, a stream limit,
+a new worker joins and gets its first placement, a worker whose lease ran
+out in a long cut comes back, a worker's write reaches the leader through
+any gateway, a leader change while a worker stream is open (ER12),
+a relay request for a raw address, another port, a gateway id, an unknown
+id or a dead worker is refused while one for a live worker works (ER11),
+a worker with no route to Aerol links through a gateway, a gateway restart
+re-homes its workers with no failed rollout step, a gateway cannot pose
+as a worker (mTLS end to end) (ER7),
 membership merge, the authorizer table, join with no dial-back, capacity
 push (a worker whose pushes stop gets no new placements once its capacity
 lease runs out, as with today's pull). Lab test:
@@ -512,8 +575,15 @@ Effort: human M / CC M.
    on it. Same idea as Kubernetes' node-lifecycle controller, which stops
    evicting in an unhealthy zone. On in remote mode; flat clusters keep
    today's behaviour unless an operator turns it on (D11).
+   *Manual release* (ER3, D23): the customer's admin or the fleet
+   manager may release a held brake by hand. The call needs a reason,
+   writes one action-log event (4g), and the brake re-arms after its
+   window. Nodes are refused. This lets Aerol override D8 by hand: a
+   person at Aerol can decide that workers it cannot hear are dead. Each
+   release shows in the customer's action log with that person's name.
 2. **Data-plane witness.** Gateways report, over the link, which workers
-   their own gossip sees alive. The leader treats a worker as dead only when
+   their own gossip sees alive, with each one's node id, role and internal
+   address (ER12). The leader treats a worker as dead only when
    its link is gone and the gateways also lose it. A death the gateways
    confirm goes ahead even above the brake's share (D8 forbids acting on
    "cannot hear", not on a confirmed death). If no gateway reports, the
@@ -535,7 +605,7 @@ Effort: human M / CC M.
    without a sync, 60 s by default (`internal/config/config.go:2078-2080`,
    `:2979`). In remote mode it gets its own fixed default, long enough
    that API tokens keep working through the 5.5 cuts with no cut-off
-   grant in place (value pending engineering review); when a grant exists, the
+   grant in place (6 h, ER6 item 10); when a grant exists, the
    limit is at least the grant life (Phase 3 item 6). A token revoked
    during a cut stops working on reconnect; the docs say so, and a
    customer can set a shorter limit.
@@ -562,14 +632,22 @@ Effort: human M / CC M.
      (`internal/cluster/gossip.go:1000-1002`), so the gateway orders the
      workers gossip sees alive by rendezvous hashing of the sandbox id,
      which moves few ids when two gateways see slightly different
-     workers. Before it creates, the gateway checks the gossip id map and
-     asks every live worker, in parallel, whether it already holds the id;
-     if one does, it returns that sandbox. A worker refuses with a named reason: no
+     workers. Before it creates, the gateway checks the gossip id map.
+     Then it walks the sandbox id's worker order, one worker at a time,
+     asking whether it already holds the id, up to the first worker that
+     would accept the create; past that point it asks the next 8 workers
+     in the order, in parallel (ER5, D25). If one holds the id, it returns
+     that sandbox. So a create costs the refusals + 1 + 8 calls, not one
+     call per live worker (about 2,000 at 2,000 workers [estimated]). A
+     worker refuses with a named reason: no
      room, runtime not served, placement rule not met, or cordoned or
      draining. Only a named refusal moves the gateway to the next worker;
      a timeout or a lost answer retries the same worker. A retry through
-     any gateway therefore finds the first copy, and `CreateSandboxWithID`
-     catches a retry on the same worker.
+     any gateway therefore finds the first copy when the two gateways'
+     views differ by up to 8 workers, and `CreateSandboxWithID`
+     catches a retry on the same worker. With a larger difference a
+     second copy can appear; registration stops it (the first registered
+     copy wins) and writes one audit event.
    - *Worker create path.* Today it asks the leader three times
      (`PlacementOf`, `internal/service/service.go:2927`;
      `requireOwnershipToStart`, `:2950`; `ReservedSecretBinding`,
@@ -579,9 +657,25 @@ Effort: human M / CC M.
      sandbox in a local journal table (`/add-store-column`). Boot-path
      change: use `/touch-create-sandbox`; with cut-off mode off the
      normal path adds one flag read, stated in the PR.
-   - *Calls to a cut-off sandbox.* The worker sends a gossip broadcast
-     (id and worker), not node metadata, which is size-capped. A gateway
-     that missed it asks workers in the same id-hash order.
+   - *Calls to a cut-off sandbox* (T4; ER1, D20). The gateway that
+     makes a cut-off sandbox signs a small placement record (sandbox id,
+     worker id, incarnation id, gateway id, time) with its 4b signer. The
+     record rides the create to the worker. The worker sends a gossip
+     broadcast that carries the record, not node metadata, which is
+     size-capped. A gateway that missed it asks workers in the same
+     id-hash order; a worker's "I hold it" answer carries the record too.
+     Gateways check the record against the customer-signed key set (4b)
+     and drop any claim without a valid one: gossip has one shared key
+     and no sender (`internal/cluster/gossip.go:578`, `:149`), so any
+     node could forge a bare claim. A placement-feed or owner-cache row
+     always beats a record (a placed row wins, CEO-D7). One package owns
+     the record type, `Sign` and `Verify`; the create, the gossip
+     broadcast and the worker's answer carry its bytes unchanged, and
+     the register op calls `Verify` too (ER8, D28), through the one
+     signing helper (4b, ER9). A record signed just before a gateway key
+     rotation still verifies when its worker registers it: the key set
+     keeps the previous key until every record it signed is registered
+     or its grant ends (one row in the `Verify` test).
    - *Registration.* `ClaimOrphan` cannot do this: it needs an existing
      orphaned row (`internal/cluster/fsm.go:1697-1725`). The worker
      chooses the incarnation id at create, because it seals env and
@@ -602,7 +696,10 @@ Effort: human M / CC M.
    - Fragile area: PR call-out on split brain, replay safety and leader
      change.
 
-Tests: brake table tests (share, window, recovery), witness tests (link
+Tests: brake table tests (share, window, recovery); a manual release by
+the customer's admin or by a fleet ticket moves HA sandboxes, writes
+one action-log event and re-arms the brake; a gateway or worker is
+refused (ER3); witness tests (link
 dead + witness alive means no move), a flat cluster has no brake unless
 set, a death the gateways confirm goes ahead above the brake's share, lab chaos: cut the link for 1 min,
 10 min and 1 h; assert nothing is orphaned, nothing runs twice, exec and
@@ -624,7 +721,31 @@ one gateway cut while the rest stay linked; two gateways with different
 gossip views; a retry after a worker refused; secrets still open after
 registration; a gateway restart and a clock set back do not extend the
 grant; API tokens keep working through the 10 min and 1 h cuts; each
-registration outcome writes one audit event.
+registration outcome writes one audit event. T4 (ER1): a forged claim
+for an id the feed knows is ignored; an unsigned claim for a cut-off id
+is ignored; a worker's bare "I hold it" is ignored; a valid record
+still routes exec through a second gateway; a feed row beats a valid
+record. Look-up size (ER5): two gateways whose views differ by up to 8
+workers make no second copy; a larger difference makes at most one,
+removed at registration with one audit event; calls per create stay at
+or under the refusals + 9.
+
+*Model test* (ER10, D30). The six rules of the cut-off flow, written
+once next to the register op: (1) one copy per id after registration,
+and a placed row wins; (2) no gateway spends past its share, and the
+shares never pass the grant; (3) while the brake holds, nothing is
+orphaned or moved, except by a manual release; (4) a sandbox deleted in
+a cut never registers as running and is never recreated; (5) one audit
+event per registration outcome; (6) no call is routed on an unsigned
+claim. A small test-only model of ids, shares, the journal and placed
+rows runs beside the real code on the injected clock (ER6 item 8), with
+random orders of events, and the two are compared after every step.
+The orders cover: two gateways creating one id while the grant
+expires; a client cancelling and retrying through another gateway while
+the link returns mid-registration; steady cut-off creates while the
+journal drains 100 rows per op (the journal still empties); a worker
+restart mid-journal and a leader change mid-registration. A failing run
+is shrunk to its shortest form and kept as a permanent table row.
 
 Effort: items 1-5 human M / CC M. Item 6 adds human XL / CC L. Fragile
 area: PR call-outs required.
@@ -657,6 +778,19 @@ b. **Data-plane signer** (D7). Gateways hold the signing seed, sealed by
    key cannot call exec.
    Close the TODOS JWKS-staleness item here (P3: a cut-off node serves an
    old JWKS for up to 30 min), because gateways become the issuer.
+   *One signing helper* (ER9, D29). Every new signed kind goes through
+   one `Sign(crypto.Signer, kind, payload)` and one
+   `Verify(keySet, kind, signed)` in the package ER8 makes for the
+   placement record. The signed bytes start with a fixed version and the
+   kind name, and `Verify` refuses any other kind. Users: key-set entries
+   (here), token records and sign-in approvals (4i), the take-home abort
+   (Phase 7 item 6), placement records (Phase 3 item 6) and the cell's
+   fleet-ticket check (Phase 5 item 6). `crypto.Signer` covers a sealed
+   in-memory key, KMS and Vault. The existing `rootswap` and sandbox
+   token formats stay as they are (`internal/rootswap/rootswap.go:165`,
+   `pkg/sandboxtoken/sandboxtoken.go:368`). One contract test: wrong
+   kind, wrong key, a changed byte, empty and truncated input are
+   refused; then one row per kind.
 
 c. **Sealed spec** (G6). Store a clear "placement view" (resources,
    runtime, GPU, placement rule, failover policy, image digest) plus the
@@ -681,6 +815,14 @@ d. **Data-route wall** (G10). In remote mode, a node accepts an
    `internal/service/owner_scope_callsites_test.go:92`, so a new route has
    to choose a side, and a test that an operator token sent through the
    cell cannot reach exec.
+   *One route table* (ER8, D28). The wall, the action-log check (4g) and
+   the fleet-ticket check (Phase 5 item 6) read one table in code, with
+   one row per admin or peer route: who may call it (customer admin,
+   fleet ticket, orchestrator peer on a node), whether it writes an
+   action-log event, and whether it is a sandbox data route. The route
+   test above walks every mux and fails on a route with no row; it is
+   the only route test. The lists in 4g and Phase 5 item 6 describe the
+   table; they are not separate lists to keep in step.
 
 e. **Telemetry to Aerol.** An allowlist of `aerolvm_*` metrics with no
    owner or name labels (`internal/usagemetrics/meter.go:332` and
@@ -688,17 +830,106 @@ e. **Telemetry to Aerol.** An allowlist of `aerolvm_*` metrics with no
    drop `url.path` and hash principal ids. Test: no metric with an owner
    or name label, and no trace with `url.path`, leaves the node.
 
-f. **AOCR off** in remote mode unless the registry runs in the customer
-   account (mirror, auto-import, snapshot and template push all send bytes
-   or credentials to `aocr.aerol.ai` today; `internal/config/config.go:2338-2409`).
-   Config test for each of those settings in remote mode.
+f. **Images, snapshots and templates stay in the customer's registry**
+   (ER14, added 2026-12-19 after the engineering review, on the owner's
+   instruction). AOCR is off in remote mode: its mirror, auto-import and
+   pushers send bytes or credentials to `aocr.aerol.ai` today
+   (`internal/config/config.go:2324-2420`). Turning it off alone breaks
+   things, because those pushers are the only way an artifact made on
+   one worker reaches another (line numbers at origin/main `da0429462`):
+
+   - A sandbox snapshot, or an image built inside a sandbox, is
+     `local_only`. A sandbox started from one runs only on that worker:
+     failover and moves refuse it (`internal/cluster/owner_watcher.go:458`,
+     `internal/cluster/decommission.go:898`). A create from it on another
+     worker works only after a push
+     (`internal/service/image_distribution.go:439`, `:590`).
+   - Firecracker templates (`internal/service/template_push.go:89`) and
+     durable WASM checkpoints (`internal/service/wasm_checkpoint_push.go:26`)
+     move between nodes the same way.
+
+   The fix points the same pushers at a registry in the customer's
+   account. They already take any host and write under
+   `<host>/cluster/<id>/...`. They also read the credential file fresh on
+   every push and pull (`internal/service/snapshot_push.go:346`,
+   `pkg/daemon/daemon.go:1755`), so a password that changes every few
+   hours needs no new read path. What changes:
+
+   1. **One artifact-registry setting group:** host, username,
+      credential file, and credential source (`file` or `ecr`). Names are
+      fixed in code review. Today the username is always the cluster id
+      (`internal/service/snapshot_push.go:182`); ECR needs `AWS` and
+      Google Artifact Registry needs `oauth2accesstoken`. The AOCR
+      settings keep their meaning for self-hosters; remote mode refuses
+      them at start.
+   2. **ECR password refresher** (source `ecr`, the EKS path). A
+      background loop in `sandboxd` calls ECR `GetAuthorizationToken`
+      with the pod's AWS identity (EKS Pod Identity, Phase 6 item 1) and
+      rewrites the credential file at half of the token's 12 h life. It
+      uses the AWS SDK that `awskms` already brings in (`go.mod:31-32`);
+      the ECR client is the one new module. A failed refresh keeps the
+      old password until it expires, retries with backoff, and counts
+      `aerolvm_artifact_registry_auth_failures_total` for an alert. It
+      adds no call to the create path. Other clouds use source `file` in
+      v1: a robot token (Harbor, GitLab, an ACR token), or a file the
+      customer's own refresher keeps fresh (Artifact Registry, ACR with
+      workload identity). Built-in refreshers for those wait (Section 9).
+   3. **No AOCR-only tag rules.** The retention suffix (`--idle-90d`,
+      `internal/service/snapshot_push.go:46`) is a rule of AOCR's reaper.
+      Remote mode leaves it empty, and the registry's own lifecycle rule
+      expires old copies. Deletes stay as today, by digest; ECR accepts a
+      delete by digest (ORAS `manifest delete` works on ECR). Lab test.
+   4. **Pull-through cache for public images (optional).** Many workers
+      behind one NAT address hit Docker Hub's pull limit. The mirror
+      rewrite exists (`pkg/docker/mirror_rewrite.go:92`), but it writes
+      AOCR's path (`<mirror>/aocr/<short>/...`) and leaves Docker Hub out
+      (`:24`). Make the path prefix a setting, allow a `docker.io` rule in
+      remote mode, and send the artifact-registry password to the cache
+      instead of AOCR's wrapped upstream password. ECR pull-through cache
+      rules then serve `<account>.dkr.ecr.<region>.amazonaws.com/<prefix>/...`.
+      An image pulled with the caller's own registry password skips the
+      cache and pulls direct, as today, because a cache rule holds only
+      one upstream login.
+   5. **Auto-import stays off.** A failover of a private-registry image
+      pulls with its sealed registry password, as a self-hosted cluster
+      without AOCR does today.
+   6. **No registry set.** Remote mode still starts, and snapshots stay
+      on their worker as today. The preflight (Phase 6 item 5) prints
+      WARN, and `byoc.mdx` says an HA sandbox needs a plain registry image
+      or the artifact registry.
+
+   What Aerol sees: the snapshot's registry ref, inside the placement
+   spec (5.3 already lists image refs). With ECR it names the customer's
+   AWS account id and region. Aerol never sees the password or the bytes.
+   The password is one push-and-pull login per cell, like the AOCR PAT
+   today. It stays on the node, never inside a sandbox. The owner
+   namespace in the path and the `authorizeTenantImageRef` checks stay as
+   they are.
+
+   Boot path: no new work on a create. A create from a snapshot on
+   another worker pulls from the customer's registry instead of AOCR
+   (one pull, as today), and the password read is the same file read.
+
+   Tests:
+   - Config table test: remote mode refuses each AOCR setting; the
+     artifact-registry settings parse; the username reaches push and pull.
+   - Refresher table test on a fake clock: refresh at half life; a
+     failure keeps the old password; expiry raises the alert; file mode
+     never calls AWS.
+   - Mirror rewrite table rows for a custom prefix and for `docker.io`.
+   - Lab on EKS with ECR: a snapshot made on worker A starts on worker B;
+     an HA sandbox started from a snapshot is recreated after its worker
+     dies; a Firecracker template built on one node boots on another; a
+     WASM checkpoint resumes on another node; deleting a snapshot removes
+     the ECR copy; a Docker Hub image comes through the cache.
 
 g. **A log of Aerol's actions the customer can read** (CEO review E3,
    added 2026-12-19). Every admin call on a remote-mode cell writes one
    audit event: who, what, the target, when and why. Calls covered:
    rollout steps, drain, cordon, evacuate, decommission, pause and resume
    creates, quota and cell-limit changes, the deny list, placement
-   deletes, the cut-off budget (Phase 3 item 6), take-home (Phase 7
+   deletes, a manual brake release (Phase 3 item 1), the cut-off budget
+   (Phase 3 item 6), take-home (Phase 7
    item 6), join tokens and node admissions, token deletes, and sign-in
    proposals. "Who" is the credential the cell sees (the fleet manager or
    the customer's own admin). When the fleet manager acts for an Aerol
@@ -727,8 +958,8 @@ g. **A log of Aerol's actions the customer can read** (CEO review E3,
      up to its cap, and gateways serve them from there. If it fills
      while the link is cut, the oldest events give way to one gap marker,
      and an alert fires.
-   - Tests: a test lists every admin route on a remote-mode cell and
-     fails if one writes no event (same style as 4d); one event per call;
+   - Tests: the one route-table test (4d, ER8) fails if an admin route
+     on a remote-mode cell has no row or writes no event; one event per call;
      no gap after a link cut; with an exporter, no loss or duplicate
      across a leader change or a gateway scale-down; the fork alert; the
      gap marker on overflow.
@@ -815,7 +1046,7 @@ i. **The customer signs tokens and sign-in changes** (spec review round
      approving an older proposal after a newer one was applied is refused.
 
 Effort: human L / CC M; item g adds human M / CC M; item h adds human L /
-CC M; item i adds human M / CC M; the signed key sets in item b (O1) add
+CC M; item i adds human M / CC M; item f adds human M / CC M; the signed key sets in item b (O1) add
 human M / CC S; the second record in item g (O2) adds human M / CC S. Exit: an automated test proves each "Aerol cannot" line in 5.4, including that a key the cell adds is refused, and
 every admin call Aerol makes on the cell shows up in the customer's audit
 log.
@@ -850,6 +1081,28 @@ log.
    pause (Q5). Test: a gateway, a worker and a customer admin are each
    refused on all four.
    Self-hosters can use the same switch for a maintenance freeze.
+6. **Fleet credential** (T5; ER2, D21). The fleet manager keeps no
+   token for any cell. For each call it signs a ticket that lives 5
+   minutes and names one cell and one action, with an asymmetric Ed25519 KMS key
+   (`ECC_NIST_EDWARDS25519`, `ED25519_SHA_512` with `MessageType: RAW`,
+   which is what Go's `ed25519.Verify` checks; ER9)
+   for its AWS region; the key never leaves KMS. A cell gets that
+   region's public key when it is made, and checks the signature, its own
+   cell id, the action and the expiry. A cell takes a fleet ticket only
+   on a fixed list of routes: pause and resume creates, the cut-off
+   budget, cell limits, trial caps, the version pin and rollout steps,
+   drain, cordon, evacuate, a manual brake release (ER3, D23), the
+   take-home fence and backups. Placement
+   deletes, node deletes, token admin and the deny list need the
+   customer's admin. A break-in at Aerol can then pause creates, but not
+   delete sandboxes, and only while it can still call KMS. The fleet
+   manager paces Sign calls under the region's KMS ECC quota (1,000 a
+   second, shared and adjustable), retries throttled calls with backoff
+   and alerts on throttling, so a region-wide action spreads over seconds
+   (ER13). Tests: an
+   expired ticket, a ticket for another cell and a ticket for another
+   action are refused; the one route-table test (4d, ER8) fails if an
+   admin route has no row, so no route is on neither side.
 
 Effort: human L / CC L.
 
@@ -861,6 +1114,14 @@ Effort: human L / CC L.
    and installs the chart in remote mode. `AdminPrincipalArn` stays empty
    by default. A new optional parameter makes the scoped Aerol role (D10);
    it is off unless the customer turns it on.
+   The stack also makes the artifact registry (Phase 4f): an ECR
+   repository creation template for the `cluster/<id>/` prefix, applied
+   on push (AWS added create-on-push in December 2025), with the
+   data-ring KMS key and a lifecycle rule; an EKS Pod Identity role for
+   `sandboxd` that can push, pull and delete only there; and
+   pull-through cache rules for ECR Public, Quay and `registry.k8s.io`,
+   plus Docker Hub and ghcr when the customer gives a token (ECR keeps
+   it in Secrets Manager).
 2. **DNS and certificates.** Default: a subzone
    `<org>.<region>.<aerol domain>` delegated to a Route 53 zone the stack
    creates in the customer account; cert-manager does DNS-01 there with
@@ -881,12 +1142,16 @@ Effort: human L / CC L.
    values (Phase 2 item 4) and an `enrollmentToken` value; a preflight
    check that says before install whether the cluster can run workers
    (privileged pods allowed, or a RuntimeClass for pod mode; the
-   runtimes asked for; outbound 443 to the link endpoint); and the
+   runtimes asked for; outbound 443 to the link endpoint from gateway
+   nodes); and the
    install steps in the docs. This is the v1 path for every cluster the
    stack does not build (D9). The preflight also checks the Kubernetes
    version, cert-manager, cgroup v2, `br_netfilter` and the key store
    (Vault or an HSM outside AWS), and on Firecracker pools KVM or Nitro
-   Enclaves on the nodes. Pod mode cannot run Firecracker. This repo.
+   Enclaves on the nodes, and the artifact registry (Phase 4f): it
+   pushes, pulls and deletes one test artifact, or prints WARN when
+   no registry is set, because snapshots then stay on one worker.
+   Pod mode cannot run Firecracker. This repo.
    Test: a preflight table test, one row per check, each red result
    naming its fix.
 6. **Trial orchestrator (one node).** Three orchestrator pods for every
@@ -1018,6 +1283,15 @@ Effort: items 1-4 human M / CC S. Items 5-7 add human M / CC M.
      token and the enrollment credential, so nothing Aerol held still
      works. No CA rotation is needed: the root and the data-plane
      certificates were the customer's all along.
+   - *Way back* (ER4, D24). If the restore fails, there are two exits.
+     Retry: the fenced cell takes no writes, so a fresh backup of it
+     holds the same state, and the customer restores again. Abort, only
+     before the switch: the customer's operator deletes its local
+     orchestrator pods, then sends an abort signed with the customer's
+     4i key; Aerol's cell checks the signature, clears "exported" and
+     resumes. The operator refuses to send an abort once it has rewritten
+     any endpoints file, so two orchestrators never run. Aerol alone
+     still cannot clear the fence.
    - *Offboarding without take-home:* creates pause, take-home stays on
      offer until a stated date, then Aerol deletes the cell, its backups
      and its link entry.
@@ -1029,8 +1303,12 @@ Effort: items 1-4 human M / CC S. Items 5-7 add human M / CC M.
      hand-over, sandbox tokens still verify, Aerol's exported cell refuses
      writes and cannot clear the fence, the old admin token and Aerol's
      sub-CA no longer work, and the next upgrade runs on the local
-     orchestrator. The receipt lists every deleted backup. Fragile area:
-     PR call-out on the Raft hand-off.
+     orchestrator. The receipt lists every deleted backup. Way back
+     (ER4): a failed restore, then a retry from a fresh backup, works with
+     nothing lost; an abort before the switch resumes Aerol's cell and
+     writes one action-log event; an unsigned abort is refused; the
+     operator refuses an abort after the switch. Fragile area: PR
+     call-out on the Raft hand-off.
 7. **Support bundle** (CEO review E4, added 2026-12-19).
    `aerolvm support bundle` runs on the customer's side with their own
    kube context and admin token. It reads the cluster status API (nodes,
@@ -1088,6 +1366,30 @@ Item 8 adds human M / CC S.
 Exit (GA): all of the above green, and every row of 5.5 shown in the lab
 and live.
 
+### Engineering defaults (ER6, D26)
+
+Approved as one list in the engineering review (D26, 2026-12-19). Each
+row lands in the phase named and ships with its test.
+
+| # | Item | Value | Test | Lands in |
+|---|---|---|---|---|
+| 1 | Link flood (T3) | caddy-l4 `matching_timeout` 5 s; nftables on the router hosts: new link connections per source IP 200/s, burst 2,000 [estimated: 2,000 nodes x 3 endpoints redialing over 30 s]; open connections per source at most 3 x the cell's node limit, so a customer's nodes behind one NAT address fit; optional per-cell source allow-list (caddy-l4 `remote_ip`) | lab: a flood from one source leaves other cells linked | Phase 5 item 4 |
+| 2 | Reconnect storm | redial with full jitter, 1 s base, 60 s cap; after a cell-wide drop the first redial is spread over 0-30 s; cut-off journal rows register 100 per register op | lab: 50 workers and 2 gateways reconnect at once with no error and no duplicate | Phase 1 item 1, Phase 3 item 6 |
+| 3 | Bad endpoints or trust file | checked before use (parses, endpoints not empty, the bundle chains to the customer root); on failure keep the last good file, count it, alert (R2) | a bad file is refused and links stay up | Phase 2 item 1 |
+| 4 | Peer authorizer on link loss | an admitted peer stays authorized 30 s after its link drops; the deny list still refuses at once (`internal/cluster/internal_server.go:186`) | one flap fails no forwarded call; a deleted peer is refused inside the 30 s | Phase 1 item 4 |
+| 5 | Deleted during a cut | the worker's journal keeps a tombstone; the register op records the id as deleted, never running, never recreated; one audit event | delete during a cut, reconnect: no row, no recreate, one event | Phase 3 item 6 |
+| 6 | Sign-in proposals | expire after 72 h [estimated]; an expired one cannot be approved | approving an expired proposal is refused | Phase 4i |
+| 7 | Enrollment token | the console issues a new one-time token; one live token per data plane; a new one revokes the old; one action-log event | the old token is refused after a re-issue | Phase 5 item 3 |
+| 8 | Time-based tests | one injected clock for grant life, leases, the brake window and ticket expiry; fake-clock tests on every PR; lab cuts of 1 and 10 min nightly; the 1 h cut and a 24 h grant before each release | the suites themselves | Phase 8 |
+| 9 | Where approvals happen | a new `aerolvm` command next to `cmd/aerolvm/jointokens.go` shows each sign-in proposal field by field and approves it; the preflight prints PASS and FAIL as words, not only colors | a command test per field; the preflight table test checks the words | Phase 4i, Phase 6 |
+| 10 | Open values | the link spike's pass rule: either end must open streams, hashicorp/yamux by default (a new dependency), HTTP/2 only if the cell can act as the HTTP/2 client on the node's connection; Ed25519 signatures (`pkg/secrets/server_keys.go:19`; KMS tickets use `ED25519_SHA_512` with `MessageType: RAW`, ER9); cut-off budget off until granted (D11); grant life 24 h; action-log outbox cap 10,000 events [estimated about 3 MiB]; remote-mode `SB_IDENTITY_MAX_STALE` 6 h [estimated], and at least the grant life when a grant exists | config tests for each default; the spike records its pass rule | Phase 1 items 0-1, Phase 3 items 4 and 6, Phase 4b, 4g |
+| 11 | Grants before a take-home | the fleet manager shortens grants to 15 min one grant life ahead, so the fence waits at most 15 min unless a gateway is cut off then | lab take-home measures the fence wait | Phase 7 item 6 |
+| 12 | Sealed binding (O6) | no change: v4 envelopes bind the sandbox id and incarnation id (`pkg/secrets/envelope.go:21-23`) | a v4 envelope sealed for sandbox A does not open with sandbox B's binding, before and after the 4a ring split | Phase 4a |
+
+Also required, with no question (proof of the approved register op,
+CEO-D7): the register op is one decision function with a table test per
+branch, next to its replay test.
+
 ### Milestones
 
 | Milestone | Phases | What it proves |
@@ -1095,6 +1397,10 @@ and live.
 | M1 lab split | 0 (items 1-2), 1, 2 | The split works with only outbound 443, on one laptop |
 | M2 design partner | 3 (items 1-5), 4 (a, b, d, g, h, i), 5 (manual cell creation by script), 6 (items 1-5), 7 (items 7-8) | Safe to run one customer: no false failovers, Aerol holds no customer keys |
 | M3 GA | 3 (item 6), 4 (c, e, f), 5, 6 (items 6-7), 7 (items 1-6), 8 | Self-serve onboarding, billing, upgrades in waves, creates that survive an Aerol outage, a tested way to leave, proven live |
+
+M1 exit also re-checks ER1, ER5, ER7, ER10 and ER12 against the spike
+numbers before the Phase 3 item 6 and Phase 4 builds start; a failed
+pass rule reopens them (ER13, D33).
 
 If the design partner pays during M2, metering (Phase 7 item 2) moves into
 M2.
@@ -1153,7 +1459,9 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 - Orchestrators hosted in Azure or Google Cloud (D3).
 - Native Google Cloud KMS and Azure Key Vault, and Google's and Azure's
   private links. In v1, Vault or an HSM and the internet link cover
-  those clouds (D9).
+  those clouds (D9). Built-in registry password refreshers for
+  Artifact Registry and ACR wait too; v1 reads a credential file
+  there (Phase 4f).
 - A required vendor role. The Aerol role stays optional, and AWS only
   (D10).
 - A global front door that routes a create to the right customer.
@@ -1173,6 +1481,7 @@ Every row but the last is in this repo (D12).
 | Lab and live tests | `integration-tests/byoc-lab/` (new), `integration-tests/suite/` |
 | Helm install, preflight | `charts/aerolvm`, `cmd/aerolvm/k8s.go` |
 | Trial size, cell limits, pause creates | `operator/internal/controller/cluster_controller.go`, `internal/cluster/fsm*.go`, `internal/config/config.go` |
+| Fleet tickets and route list (ER2) | `pkg/api` (ticket check next to `operator_token.go`, route test), `internal/config/config.go` (the region's public key); KMS signing in `aerol-ai/microvm-billing` (private) |
 | Support bundle (E4) | `cmd/aerolvm` (new `support` command), its redaction allowlist and test |
 | Aerol action log (E3) | `internal/cluster` admin routes, `upgrade_node.go` and `fsm*.go` (outbox op), the link (`internal/cluster/link*.go`), gateway audit routes and export in `internal/service`, a cell stream in `pkg/controlplane` |
 | Take-home and offboarding (E2) | `operator/api/v1alpha1/aerolcluster_types.go`, `operator/internal/controller/cluster_controller.go` (bootstrap from backup, endpoint and trust-bundle rewrite), `cmd/sandboxd/ops.go` (`restore`, `recover-quorum`), `internal/cluster/fsm*.go` (exported state), `internal/cluster/link*.go` and `tls.go` (reload endpoints and trust bundle), `cmd/aerolvm` |
@@ -1613,6 +1922,10 @@ B) Keep them in Aerol's orchestrator and say so
 
 ### 12.4 Review sections (2026-12-19)
 
+Engineering review note: items marked pending in 12.4 and 12.5 were
+settled by the engineering review on 2026-12-19; see the ledger in
+Section 13 (ER1 to ER6) and the engineering defaults table in Section 6.
+
 Depth: implementation-ready where the plan names code; capability level for
 the private services. Each finding is marked CRITICAL GAP, WARNING or OK,
 with what happened to it.
@@ -1625,7 +1938,7 @@ with what happened to it.
                  |  signer 4b, token sign 4i                          Raft FSM: placement, tokens,
                  |  budget share 3.6, audit export 4g                  outbox 4g, pause, budget, exported
                  v                                                     ^ admin API
-               Workers --link--> (same path)                     Fleet manager (private)
+               Workers --via a gateway--> (same path, ER7)       Fleet manager (private)
                  | cut-off journal 3.6, gossip broadcast
                KMS/Vault (data ring)   Root CA (4h)
  Operator (remote) --HTTPS--> cell: desired version, rollout
@@ -1650,7 +1963,7 @@ with what happened to it.
 2. WARNING, corrected as a fact. An NLB cannot route by SNI when TLS passes
    through it. 5.2 and Phase 5 item 4 now name an SNI router tier (Caddy
    with caddy-l4, already in every release build).
-3. WARNING, pending (fleet manager owner, private). The fleet manager holds
+3. WARNING, settled by ER2 (D21, engineering review: 5-minute KMS tickets and a route list, Phase 5 item 6). The fleet manager holds
    admin on every cell; a break-in there could stop sandboxes for every
    customer (placement deletes). 4g makes it visible and 4h/4i keep it to
    availability. The fleet manager design must say how cell credentials
@@ -1722,7 +2035,7 @@ Same fix; customers set a window and approve each upgrade, but it runs within 14
  token sign / mirror (4i)        | KMS down; unsigned record              | kms unavailable; signature refused
  sign-in approval (4i)           | approve a stale proposal               | not defined  <- GAP
  TLS file reload (Phase 2.1)     | bad file                               | not defined  <- GAP
- take-home restore (7.6)         | restore fails after the fence          | no way back  <- GAP
+ take-home restore (7.6)         | restore fails after the fence          | retry or customer-signed abort (ER4, D24)
 
  ERROR               | RESCUED? | ACTION                                    | USER SEES
  tls/x509, reset     | Y        | redial with backoff                       | nothing until lease ends
@@ -1747,9 +2060,11 @@ Same fix; customers set a window and approve each upgrade, but it runs within 14
    reload file keeps the last good one and alerts; the peer authorizer
    has a grace period on link loss, so one flap fails no forwarded call;
    a failed take-home has a tested way back (a retry from a fresh backup
-   of the fenced cell, or a customer-signed abort before the switch);
+   of the fenced cell, or a customer-signed abort before the switch;
+   settled by ER4, D24: both);
    whether an admin may release a held brake by hand (an action-log
-   event, 4g).
+   event, 4g): settled by ER3 (D23): the customer's admin or the fleet
+   manager, with a reason and one action-log event (Phase 3 item 1).
 
 #### Section 3. Security and threat model
 
@@ -1763,11 +2078,13 @@ worker and gateway certificates hold no role, only `cluster.internal`
 | T1 | Aerol calls exec with the cell's operator token; the cell forwards it as a server peer, and a worker accepts that today (`operator_token.go:46-49`) | Med | High | Partly: 4d said "orchestrator principal", and this principal is the token. Corrected under 4d and CEO-D8: the wall keys on the sending peer's role; test added |
 | T2 | A customer admin on the cell lifts a non-payment pause or raises its cut-off budget | Med | Med | No. Corrected under Q5 and CEO-D7: the pause, budget, cell limits and trial caps accept only the fleet manager's credential; test added |
 | T3 | A handshake flood on the internet-facing link endpoint starves every cell behind the shared SNI router | Med | Med | Partly (static stability). Pending (engineering review): per-source connection and handshake limits at the router, a handshake timeout, an optional source allow-list per cell; must prove one source's flood leaves other cells linked |
-| T4 | A broken-into worker broadcasts "I hold X" for another worker's sandbox and draws its exec traffic during a cut | Low | High | No. Pending (engineering review): a broadcast never overrides a placement-feed or owner-cache row; must prove it with a test |
-| T5 | The fleet manager is broken into: admin on every cell | Low | High | Partly (4g, 4h, 4i). Pending, Section 1 item 3 |
+| T4 | A broken-into worker broadcasts "I hold X" for another worker's sandbox and draws its exec traffic during a cut | Low | High | Yes (ER1, D20): the creating gateway signs a placement record; gateways drop unsigned claims; a placement-feed or owner-cache row always wins; five tests (Phase 3) |
+| T5 | The fleet manager is broken into: admin on every cell | Low | High | Yes (ER2, D21): no stored token; 5-minute KMS tickets for one cell and action; destructive routes need the customer's admin (Phase 5 item 6); plus 4g, 4h, 4i |
 | T6 | A console sign-in proposal hides a new issuer | Low | High | Partly (4i approval). The approval must show the exact change (Section 11) |
 | T7 | The trial CA's key sits in a Kubernetes Secret | Low | Med | The customer's own cluster; the docs say so (Phase 4h) |
 | T8 | A node lies in its hello (for example its role) | Low | High | Yes: the role comes from the certificate (Phase 1 item 1) |
+| T9 | Aerol uses the gateway relay to reach other hosts in the customer network (cloud metadata, databases, the Kubernetes API) | Low | High | Yes (ER11, D31): the cell sends only a node id; the gateway dials only a live worker from its own gossip, on port 7002 |
+| T10 | A gateway is broken into: it holds the signer (4b), the placement-record key (ER1), the relay (ER7) and the API edge | Low | High | Partly (ER13, D33): this is a full data-plane compromise. The customer's admin puts its certificate on the deny list and rotates the signer; the BYOC docs page says so plainly |
 
 #### Section 4. Data flow and interaction edge cases
 
@@ -1778,7 +2095,7 @@ worker and gateway certificates hold no role, only `cluster.internal`
    nil/empty ........... same validation as today
    duplicate ........... id look-up returns the first copy
    worker timeout ...... was undefined; now retries the same worker
-   stale gossip view ... ask every live worker (approved)
+   stale gossip view ... walk the id's order, then 8 more (ER5, D25)
 
  REGISTRATION
  journal row -> register op [placed? reserved? name? quota?] -> FSM -> row marked -> audit event
@@ -2204,6 +2521,9 @@ Leave O2 unresolved in the ledger and report; nothing else changes. Effort S (ze
 
 ### 12.5 Review outputs (2026-12-19)
 
+Rows that said pending were settled by the engineering review (Section
+13, ER1 to ER6); the rows below that it changed say so.
+
 #### Reality rows
 
 | premise | claim | file:line receipt | verdict |
@@ -2291,16 +2611,18 @@ not trust or uptime.
 | Codepath | Failure | Error | Rescue | User sees | Test |
 |---|---|---|---|---|---|
 | link dial (new `link*.go`) | expired cert, wrong CA, role pin | tls/x509, pin refused | redial with backoff; link-down alert (R2) | nothing until the lease ends | P1.1 |
-| SNI router | unknown SNI; handshake flood (T3) | conn reset | static stability; per-source limits pending | other cells may drop links | pending |
+| SNI router | unknown SNI; handshake flood (T3) | conn reset | static stability; per-source limits (ER6 item 1) | nothing | lab (ER6 item 1) |
 | link stream open | too many streams | stream limit | 503 + Retry-After | retryable 503 | P1.1 |
 | `PeerDialMember` over the link | node not linked | not linked | retry; capacity is pushed | nothing | P1.2 |
+| gateway relay (ER7) | no linked gateway can reach the worker | not linked | the worker re-homes to another gateway; brake if none (D8) | nothing | P1 (ER7) |
+| signing helper (4b, ER9) | signature made for another kind | wrong kind | refuse, count, alert (R2) | that object is refused | 4b contract test (ER9) |
 | peer authorizer (`client.go:410`) | link flap | 403 peer not alive | grace pending | one failed call | pending |
 | endpoints/trust file reload (P2.1) | bad file | parse error | keep the last good file, alert (pending) | every link drops if not | reload test; bad file pending |
 | certificate join (4h) | customer CA down; CSR refused | join refused: issuer | retry; cert-expiry alert (R2) | new nodes wait | 4h |
 | brake (`dead_owner.go`) | mass death, unconfirmed | brake held | hold and alert; a confirmed death goes ahead | HA sandboxes frozen | P3 |
 | cut-off create, gateway | share used, paused, grant expired | 503 named codes | none needed | retryable 503 | P3.6 |
 | cut-off create, worker | no room, runtime, rule, cordon; timeout | named refusal; timeout | next worker on a refusal; same worker on a timeout | 503 only if all refuse | P3.6 |
-| gossip broadcast (cut-off) | forged "I hold X" (T4) | none | none yet (pending) | silent misrouting | pending |
+| gossip broadcast (cut-off) | forged "I hold X" (T4) | signature refused | claim dropped, counted, alerted (R2) | nothing: calls reach the real owner | P3.6 (ER1, D20) |
 | register op (FSM) | placed row, name clash, quota; deleted in the cut (pending) | superseded, name dropped, over quota | audit event and counter | an audit event | table tests (pending) |
 | action-log outbox (4g) | cap hit; fork; skipped event (O2) | gap marker, fork, mismatch | alert | an alert | 4g, lab |
 | token sign (4i) | KMS down | kms unavailable | existing full-stop path | 503 on token create | existing |
@@ -2310,7 +2632,7 @@ not trust or uptime.
 | version pin (R1) | pin expires | none | upgrade in the window, 14 days' notice | a notice | lab |
 | upgrade wave (R3) | bad release in a ring | halt | page; a person resumes or rolls back | only that ring affected | lab |
 | take-home fence (P7.6) | a gateway is cut off | none | waits up to one grant life (documented) | creates paused that long | lab measures |
-| take-home restore (P7.6) | restore fails after the fence | none | way back pending | creates stay paused | pending |
+| take-home restore (P7.6) | restore fails after the fence | restore error | retry from a fresh backup, or a customer-signed abort before the switch (ER4, D24) | creates paused until one works | P7.6 |
 | sealed binding (O6) | a leader moves a binding | unknown | unknown (pending) | unknown | pending |
 | modified data plane (O4) | ignores pause, budget or registration | none | contract; metering check | nothing | metering (partial) |
 
@@ -2320,18 +2642,18 @@ not trust or uptime.
   CODEPATH                 | FAILURE MODE                  | RESCUED? | TEST?   | USER SEES?             | LOGGED?
   -------------------------|-------------------------------|----------|---------|------------------------|--------
   link dial                | cert/CA/pin                   | Y        | Y       | nothing, then alert    | Y
-  SNI router               | handshake flood (T3)          | partial  | pending | other cells drop       | Y
+  SNI router               | handshake flood (T3)          | Y        | Y (ER6) | nothing                | Y
   link stream open         | stream limit                  | Y        | Y       | retryable 503          | Y
   PeerDialMember           | not linked                    | Y        | Y       | nothing                | Y
-  peer authorizer          | link flap                     | N        | pending | one failed call        | Y
-  file reload              | bad file                      | N        | pending | every link drops       | pending
+  peer authorizer          | link flap                     | Y        | Y (ER6) | nothing                | Y
+  file reload              | bad file                      | Y        | Y (ER6) | nothing, then alert    | Y
   certificate join         | customer CA down              | Y        | Y       | new nodes wait         | Y
   brake                    | mass death                    | Y        | Y       | HA frozen, alert       | Y
   cut-off gateway          | share/paused/expired          | Y        | Y       | 503 named              | Y
   cut-off worker           | refusal / timeout             | Y        | Y       | 503 if all refuse      | Y
-  gossip broadcast         | forged ownership (T4)         | N        | N       | Silent                 | N      <- CRITICAL GAP
-  register op              | placed/name/quota             | Y        | pending | audit event            | Y
-  register op              | deleted in the cut            | N        | pending | sandbox comes back     | Y
+  gossip broadcast         | forged ownership (T4)         | Y        | Y       | nothing (ER1, D20)     | Y
+  register op              | placed/name/quota             | Y        | Y (ER6) | audit event            | Y
+  register op              | deleted in the cut            | Y        | Y (ER6) | stays deleted          | Y
   action-log outbox        | cap / fork / skipped event    | Y        | Y       | alert                  | Y
   token sign               | KMS down                      | Y        | Y       | 503                    | Y
   token record / key set   | unsigned / added key          | Y        | Y       | 401                    | Y
@@ -2340,13 +2662,16 @@ not trust or uptime.
   version pin              | pin expires                   | Y        | Y       | notice                 | Y
   upgrade wave             | bad release                   | Y        | Y       | one ring affected      | Y
   take-home fence          | gateway cut off               | Y        | Y       | creates paused         | Y
-  take-home restore        | restore fails                 | N        | pending | creates stay paused    | Y
-  sealed binding           | leader moves binding (O6)     | unknown  | N       | unknown                | unknown
+  take-home restore        | restore fails                 | Y        | Y       | creates paused, then back | Y
+  sealed binding           | leader moves binding (O6)     | Y (AAD)  | ER6     | open fails             | Y
   modified data plane      | ignores pause/budget (O4)     | N        | N       | nothing (Aerol risk)   | partial
 ```
 
-24 rows, 1 CRITICAL GAP (T4, pending engineering review). O6 is unknown,
-not yet shown to be possible; the engineering review owns the check. O4 is
+24 rows, 0 critical gaps: T4 was closed by ER1 (D20, engineering
+review). O6 is answered by the code: v4 envelopes put the sandbox id and
+incarnation id in the AEAD data (`pkg/secrets/envelope.go:21-23`,
+`:417-426`), so a sealed blob does not open for another sandbox; the
+missing test is in ER6. O4 is
 a billing risk to Aerol, accepted by contract (Section 8).
 
 #### Scope expansion decisions
@@ -2527,35 +2852,1217 @@ No question went unanswered: the ledger has no open row. The 18 items in
 the report below were left for the engineering review on purpose; each
 says what it must prove (12.4).
 
+## 13. Engineering review (2026-12-19)
+
+Target: this plan, `plans/managed-sandbox-plane.md` at `b2b329c67`
+(branch `plans/managed-sandbox-plane`, PR #1900). Code checked on
+origin/main `27d68e900`, fetched 2026-12-19: the same commit the CEO
+review read. Plan line numbers in Section 13 and the ledger below are
+the ones each record was written against; later edits move them. The review starts with the 18 open items in the report
+below, T4 first (the user's request).
+
+### 13.1 Scope challenge
+
+**What already solves each part.**
+
+| Part | Reuse | Source |
+|---|---|---|
+| Handshake timeout at the SNI router | caddy-l4's `matching_timeout` (3 s by default); the release Caddy already builds caddy-l4 | `.github/workflows/release.yml:417`; caddy-l4 docs (search below) |
+| Per-cell source allow-list at the router | caddy-l4's `remote_ip` matcher | caddy-l4 docs |
+| Per-source connection limit at the router | none in caddy-l4; a host firewall rule (nftables) on the router machines | search below |
+| Signature scheme | Ed25519, already used for sandbox-token keys | `pkg/secrets/server_keys.go:5`, `:19` |
+| Link multiplexer | `golang.org/x/net` and gRPC are in go.mod; no yamux | `go.mod:137`, `:143` |
+| Gossip messages for cut-off placements | user messages are unused today; one shared AES key for every member | `internal/cluster/gossip.go:147-152`, `:578-583`, `:644-657` |
+| Sealed secrets locked to one sandbox | v4 envelopes put the sandbox id and incarnation id in the AEAD data | `pkg/secrets/envelope.go:21-23`, `:417-426` |
+| Restore for take-home | `sandboxd restore`, `sandboxd recover-quorum` | `cmd/sandboxd/ops.go:21-24` |
+| Admin commands | `aerolvm` join tokens and k8s preflight | `cmd/aerolvm/jointokens.go`, `cmd/aerolvm/k8s.go` |
+
+**Minimum change.** M1 (Phases 0 to 2) is the smallest piece that gives a
+working split. M2 and M3 add the trust split and GA. Every other phase
+comes from an approved answer (D1 to D12, CEO-D3 to CEO-D15), so this
+review proposes no feature cut.
+
+**Complexity.** About 60 existing files named in Section 10, plus new
+ones (`internal/cluster/link*.go`, `integration-tests/byoc-lab/`, the
+cut-off journal table, the `support` command) [estimated from Section
+10]. New parts: the link session, link membership, the data-plane
+signer on gateways, cut-off create mode with its journal and register
+op, the action-log outbox, the brake and witness, the take-home
+bootstrap; private: the fleet manager and the SNI router tier. That is
+past 8 files and 2 new services, so the structure question (D19) is
+required.
+
+**Search check** (WebSearch; Aside is not available on this machine).
+- [Layer 1] A reverse tunnel needs the far end to open streams. yamux
+  lets either side open one; in HTTP/2 only the client opens streams, so
+  the cell would have to act as the HTTP/2 client on a connection the node
+  opened. ([hashicorp/yamux](https://docs.ionos.com/cloud/tools-terraform/vendor/github.com/hashicorp/yamux),
+  [go-http-tunnel style, h2tun](https://github.com/mmatczuk/h2tun))
+- [Layer 1] caddy-l4 has `matching_timeout` (default 3 s) and a
+  bandwidth throttle, but no cap on connections per source; that needs a
+  firewall rule. ([caddy-l4](https://beta.pkg.go.dev/github.com/mholt/caddy-l4/layer4),
+  [l4throttle](https://pkg.go.dev/github.com/jamison-phillips/caddy-l4/modules/l4throttle))
+- [Layer 1] With one shared gossip key, any member that holds the key
+  can speak as any other member. ([Serf encryption note](https://gist.github.com/armon/7159161),
+  [memberlist](https://pkg.go.dev/github.com/hashicorp/memberlist))
+
+**TODOS cross-reference.** The JWKS staleness item closes in Phase 4b
+(row 7 of Section 7). The rejoin outbox sweep (`TODOS.md:484`) is a
+different outbox (cluster secrets). No TODO blocks this plan.
+
+**Distribution.** The SNI router is the release Caddy with caddy-l4
+(`release.yml:417`); the chart, operator and stack keep their release
+paths; the fleet manager ships from the private repo; the lab harness is
+not released. No new download channel.
+
+**Findings.**
+1. [CRITICAL] (confidence: 9/10) `internal/cluster/gossip.go:578` and
+   `:149` — T4 is real in code. Line 578: "SecretKey enables AES gossip
+   encryption + authentication when non-nil"; every member holds that
+   one key. Line 149: `func (d *gossipDelegate) NotifyMsg([]byte) {}`:
+   a message arrives as bytes, with no sender. So a broken-into worker
+   can send "worker W holds X" for any X. A "placement feed wins" rule
+   guards sandboxes the feed knows; it does not guard cut-off sandboxes,
+   which only the broadcast knows. Remedy: ER1.
+2. [INFORMATIONAL] (confidence: 8/10) plan line 566 — "asks every live
+   worker, in parallel, whether it already holds the id". At 2,000
+   workers in a data plane [estimated: the owner's review bar], every
+   cut-off create sends 2,000 calls. This reopens an approved step
+   (CEO-D7). Remedy: ER5.
+3. [INFORMATIONAL] (confidence: 9/10) `pkg/secrets/envelope.go:21` —
+   "EnvelopeVersion 4 binds sandbox identity into AEAD AAD ... so
+   ciphertext cannot be relabeled across sandboxes". O6 is answered by
+   the code; that part is a fact, not a choice. No test that opens a
+   sandbox-A envelope with sandbox B's binding was found, and Phase 4a
+   changes the ring under this code. Remedy: ER6 (the test).
+4. [INFORMATIONAL] (confidence: 8/10) T3 (plan line 1765) — caddy-l4
+   has no per-source connection cap (search above). A customer's nodes
+   often share one NAT address, so the limit must fit that customer's
+   node count. Remedy: ER6.
+5. [INFORMATIONAL] (confidence: 7/10) plan lines 434-435 — "HTTP/2 from
+   `golang.org/x/net` ... or a stream multiplexer, chosen in the spike".
+   Reverse dial (Phase 1 item 2) needs the cell to open streams on a
+   connection the node opened; the spike needs that as its pass rule.
+   Remedy: ER6.
+6. The other CEO items (fleet manager credentials, the brake, take-home
+   way back, and 9 engineering defaults): ER2, ER3, ER4 and ER6.
+
+### 13.2 Reality rows (engineering phase)
+
+Premise table:
+
+| Premise | Claim | file:line receipt | Verdict |
+|---|---|---|---|
+| Gossip key | one shared AES key for all members | `internal/cluster/gossip.go:578-583` | TRUE |
+| Gossip sender | a user message arrives with no sender | `internal/cluster/gossip.go:149` | TRUE |
+| Gossip messages | user messages are unused today | `internal/cluster/gossip.go:147-152` | TRUE |
+| Owner look-up | an agent asks a server for the owner | `internal/cluster/agent.go:498-507` | TRUE |
+| Sealed binding | v4 AAD holds sandbox id and incarnation id | `pkg/secrets/envelope.go:21-23`, `:417-426` | TRUE |
+| Reserved binding | the worker checks the sandbox id and that it is the owner | `internal/service/seal_distribute.go:378-384` | TRUE |
+| Token mirror | `SB_IDENTITY_MAX_STALE` defaults to 60 s | `internal/config/config.go:2078-2080` | TRUE |
+| Dead-owner grace | `SB_DEAD_OWNER_GRACE` defaults to 30 s | `internal/config/config.go:2898` | TRUE |
+| Signatures | Ed25519 for sandbox-token keys | `pkg/secrets/server_keys.go:19` | TRUE |
+| Dependencies | x/net and gRPC present, no yamux | `go.mod:137`, `:143` | TRUE |
+| Router | caddy-l4 has `matching_timeout`, no per-source cap | caddy-l4 docs (13.1) | TRUE (external) |
+| Restore | `restore` and `recover-quorum` exist | `cmd/sandboxd/ops.go:21-24` | TRUE |
+| Join tokens | `POST /v1/cluster/join-tokens` | `internal/cluster/join.go:54` | TRUE |
+| Issue #1890 | still open | `gh issue view 1890`: OPEN | TRUE |
+| Relabel test | a test opens an A envelope with B's binding | not found in `pkg/secrets/*_test.go` | UNVERIFIED |
+
+unverified=1
+
+REALITY: premise-table finding 15 premises, 14 true, unverified=1 (relabel test not found) `pkg/secrets/envelope.go:21`
+REALITY: already-done pass origin/main is 27d68e900 (same as the CEO review); 20 commits since 2026-12-17 in internal/cluster, pkg/api, pkg/controlplane, internal/service; none builds a plan item; #1890 still open `internal/cluster/gossip.go:149`
+REALITY: surface-check pass join-tokens route, restore, recover-quorum, SB_IDENTITY_MAX_STALE and SB_DEAD_OWNER_GRACE exist; the sign-in approval command is proposed, not existing `internal/cluster/join.go:54`
+REALITY: binding-decisions finding the decision log has the CEO review entry; ER5 reopens the approved "ask every live worker" step, so it is asked, not overruled `plans/managed-sandbox-plane.md:566`
+REALITY: numbers pass new numbers are tagged [estimated]; existing defaults cite config lines (60 s, 30 s) `internal/config/config.go:2898`
+REALITY: deferred-asks pass no linked issue for this plan; #1890 is Phase 3 item 5 `plans/managed-sandbox-plane.md:542`
+REALITY: pr-count pass no `.gstack/ship-policy.json`, so one PR per wave; this review adds no PR; #1900 stays plan-only `plans/managed-sandbox-plane.md:2475`
+
+### 13.3 Scope record
+
+feature answers: none proposed (13.1: every phase comes from an approved
+answer); structure: A, "Original arrangement" (D19 answer, 2026-12-19);
+accepted scope: the plan as approved by the CEO review, Section 10
+layout unchanged; pending remedies: ER1, ER2, ER3, ER4, ER5, ER6.
+
+Scope Challenge result: scope accepted as-is (MODE: FULL_REVIEW).
+
+### 13.4 Section 1: Architecture
+
+Findings, most severe first:
+
+- [INFORMATIONAL] (confidence: 8/10) plans/managed-sandbox-plane.md:714, :743, :901 — the route wall (4d) "accepts an orchestrator principal only on an allow-list of routes"; the action log (4g) has "Calls covered: rollout steps, drain, cordon, ..."; the fleet ticket (Phase 5 item 6) is taken "only on a fixed list of routes". Three lists of the same routes, three route tests (red flag 8, hand-synced list). Disposition: accepted, ER8 (D28): one route table, one test.
+- [INFORMATIONAL] (confidence: 8/10) plans/managed-sandbox-plane.md:469, internal/cluster/capacity_lease.go:348 — "Keep the pull for flat clusters" next to the new push; `func (c *capacityLeaseCache) setReported(nodeID string, snap capacity.Snapshot, updated time.Time, mark uint64)` is the one write point today (red flag 6, two ways). Disposition: accepted, ER8 (D28): both feeds through `setReported`.
+- [INFORMATIONAL] (confidence: 7/10) plans/managed-sandbox-plane.md:432 — "The node dials each control endpoint": every worker holds its own WAN session, about 6,000 per data plane at 2,000 workers [estimated], and needs a route to Aerol. Disposition: accepted, ER7 (D27): gateways relay.
+- [INFORMATIONAL] (confidence: 7/10) plans/managed-sandbox-plane.md:611 — "signs a small placement record ... The record rides the create ... a gossip broadcast ... 'I hold it' answer carries the record too": one format handled in five places (red flag 2, information leakage). Disposition: accepted, ER8 (D28): one package with `Sign` and `Verify`.
+- [INFORMATIONAL] (confidence: 5/10, medium confidence, verify) plans/managed-sandbox-plane.md:708 — "A key rotation is a gateway action": a placement record signed just before a rotation during a cut must still verify when its worker registers it. Disposition: carried as required proof of approved ER1 (D20), no question: the key set keeps the previous key until every record it signed is registered or its grant ends; one row in the ER8 `Verify` test.
+
+**Two shapes (design-twice).** The new boundary is the link (Phase 1).
+Shape 1, the plan as written: every node dials each control endpoint
+and holds its own session. Shape 2: only gateways hold sessions;
+`PeerDialMember` reaches a worker through any linked gateway, and the
+worker's mTLS runs end to end inside the stream (sketch in ER7). Pick:
+shape 2 (ER7, D27). Depth: shape 2 hides redial, backoff, SNI and flood
+limits behind one module on a few gateways, and workers keep the
+data-plane dial they already use for forwarding
+(`pkg/api/clusterroute/forward.go:49`); shape 1 spreads that behavior
+across every node.
+
+**Eight red flags, screened on the chosen shape:**
+
+| # | Flag | Where | Fix |
+|---|---|---|---|
+| 1 | Shallow module | none: the link exposes a dial transport to `PeerDialMember` and one serve loop | none |
+| 2 | Information leakage | placement record format (Phase 3 item 6) | one owning package (ER8) |
+| 3 | Temporal decomposition | none: modules split by what they own (link, register op, route table, signer) | none |
+| 4 | Pass-through method | the gateway relay could become a pass-through of `PeerDialMember` | the relay splices bytes and holds no API of its own; the cell keeps one dial seam (ER7) |
+| 5 | Split ownership | cut-off budget: the cell owns the grant, each gateway owns only its share (CEO-D7); placement: a placed FSM row always wins over a record (CEO-D7, ER1) | none beyond the approved precedence |
+| 6 | Two ways to do one task | capacity push and pull | both through `setReported` (ER8) |
+| 7 | Importable internals | new code sits under `internal/cluster/`; the route table is read through one accessor | none |
+| 8 | Hand-synced list | three route lists | one route table (ER8) |
+
+**One realistic production failure per new path:**
+
+| New path | Failure | Plan handles it? |
+|---|---|---|
+| Link (gateways) | the regional NLB or SNI router restarts and every session drops at once | yes: jittered redial (ER6 item 2); cut-off mode after 10 s without a leader (CEO-D7) |
+| Gateway relay | a gateway is killed while carrying a rollout step to a worker | yes: the worker re-homes; the test "a gateway restart re-homes its workers with no failed rollout step" (ER7) |
+| Capacity push | a worker's pushes stop | yes: its lease runs out and it gets no new placements (Phase 1 tests) |
+| Cut-off create | two gateways see different workers | yes: walk + 8, registration stops a second copy (ER5) |
+| Placement record | a forged or stale claim during a cut | yes: signed record, feed row wins (ER1); key rotation row above |
+| Fleet ticket | the region's KMS is down | yes: no tickets, so fleet actions wait; cells and data planes keep serving, since nothing on their path needs a ticket (Phase 5 item 6) |
+| Action log | the outbox fills during a long cut | yes: gap marker and alert (4g) |
+| Take-home | restore fails halfway | yes: retry, or customer-signed abort before the switch (ER4) |
+| Customer CA | the customer's CA stops issuing | yes: certificate-expiry metric and alert (R2, Phase 7 item 8) |
+
+**Distribution.** No new pipeline: the SNI router is the release Caddy
+with caddy-l4 (`.github/workflows/release.yml:417`); the chart, operator,
+stack and `aerolvm` CLI keep their release paths; the fleet manager is
+Aerol's private service (D12). The BYOC lab runs in CI nightly (ER6 item 8).
+
+### 13.5 Section 2: Code quality
+
+Findings, most severe first:
+
+- [INFORMATIONAL] (confidence: 7/10) plans/managed-sandbox-plane.md:705, :864, :870, :1105 — one data-ring key signs key-set entries ("carries a signature by the customer-held data-ring key that 4i uses"), token records, sign-in approvals and the abort ("an abort signed with the customer's 4i key"), and no signature names its kind. Shared-code check: two existing signers (`internal/rootswap/rootswap.go:165-215`, `pkg/sandboxtoken/sandboxtoken.go:368`, `:411`) keep their fixed formats; six proposed kinds share one helper. Disposition: accepted, ER9 (D29).
+- [INFORMATIONAL] (confidence: 8/10) plans/managed-sandbox-plane.md:918 — "with an asymmetric KMS key" did not name the algorithm. AWS KMS signs Ed25519 with `ED25519_SHA_512` and `MessageType: RAW`; the `ED25519_PH_SHA_512` variant would not pass Go's `ed25519.Verify`. Disposition: correction under the approved Ed25519 value (ER6 item 10, D26) and KMS tickets (ER2, D21), applied in ER9's scope.
+- [INFORMATIONAL] (confidence: 9/10) plans/managed-sandbox-plane.md:1750, :390 — the data-flow map said "Workers --link--> (same path)" and the G3 table said "One worker's link down", both stale after ER7. Disposition: corrected under ER7 (D27): "Workers --via a gateway-->" and "cannot reach the cell through any gateway".
+
+Organization: new code lands next to what it extends (`internal/cluster/link*.go`, the FSM register op beside `fsm.go`, the route table beside the route wall, the signing helper in one package). Error paths: every new refusal has a named reason in the error registry in 12.5, with rows for ER1-ER9. No other shared-code opportunity passed the rubric: the cut-off journal and the action-log outbox both hold ordered events, but one is a local file and the other a Raft op with different durability, so a shared type would join unrelated parts.
+
+### 13.6 Section 3: Tests
+
+Framework: Go `testing`, run by `make test` (CLAUDE.md "Build, test,
+format"); the five SDKs keep their own suites; live AWS runs stay behind
+the `integration` tag. Regression rule: carried, not asked again. D11
+says flat clusters and single node behave byte for byte as today, and
+Section 6 requires a regression test next to each changed cluster file
+plus a no-op when cluster mode is off; the lab runs both modes in CI.
+
+Findings, most severe first:
+
+- [INFORMATIONAL] (confidence: 7/10) plans/managed-sandbox-plane.md:685 — the cut-off flow (brake, shares, journal, register op) had per-branch tests and timed lab cuts, but nothing that checks its rules when events interleave. Disposition: accepted, ER10 (D30): model test on the injected clock.
+- OK: the SDK side of a cut is already covered. All five SDKs honor Retry-After on 503 (`sdk/go/internal/apiclient/retry_after.go`, with `retry_after_test.go`; TypeScript `src/internal/client.ts`; Python `microvm/client.py`; Rust `src/lib.rs`; Java `RetryAfter.java`).
+
+```
+CODE PATHS (planned)                                   USER FLOWS (planned)
+[+] link, gateways only (P1, ER7)                      [+] Onboarding
+  ├── [★★★ PLANNED] session auth, deny list              ├── [★★ PLANNED] [→E2E] (headless) install, link, "linked"
+  ├── [★★★ PLANNED] [→E2E] (headless) jittered redial     ├── [★★ PLANNED] second helm run refused
+  ├── [★★★ PLANNED] relay, re-home, no pose (ER7)         └── [★★ PLANNED] lost token re-issued (ER6.7)
+  ├── [★★★ PLANNED] membership, 30 s grace (ER6.4)      [+] Create during a cut
+  └── [★★★ PLANNED] push and pull via setReported (ER8)   ├── [★★★ PLANNED] [→E2E] (headless) budget -> 200
+[+] [★★ PLANNED] [→E2E] (headless) SNI limits (ER6.1)     ├── [★★★ TESTED] 503 + Retry-After -> SDK retries (sdk/*)
+[+] [★★★ PLANNED] settings, file reload (P2.1, ER6.3)     └── [★★★ PLANNED] retry via another gateway (ER5)
+[+] [★★★ PLANNED] brake, liveness, release (P3.1, ER3)  [+] [★★★ PLANNED] approve sign-in: stale, expired, double click
+[+] cut-off create (P3.6)                              [+] [★★ PLANNED] customer reads the action log (4g)
+  ├── [★★★ PLANNED] walk + 8 look-up (ER5)              [+] [★★★ PLANNED] [→E2E] (headless) take-home, abort (ER4)
+  ├── [★★★ PLANNED] share, pause, expiry                [+] [★★ PLANNED] support bundle, no cluster access
+  ├── [★★★ PLANNED] record Sign/Verify, rotation (ER1, ER8)
+  ├── [★★★ PLANNED] register op, 7 branches + replay
+  └── [★★★ PLANNED] model test, 4 orders (ER10)
+[+] [★★★ PLANNED] route table, every mux (4d, ER8)
+[+] [★★★ PLANNED] signing helper contract (4b, ER9)
+[+] [★★★ PLANNED] action-log outbox (4g)
+[+] [★★★ PLANNED] customer CA join (4h)
+[+] [★★★ PLANNED] signed tokens, 72 h proposals (4i, ER6.6)
+[+] [★★★ PLANNED] fleet tickets (P5.6, ER2)
+[+] [★★ PLANNED] enrollment re-issue (P5.3, ER6.7)
+[+] [★★ PLANNED] preflight words (P6.5, ER6.9)
+[+] [★★★ PLANNED] metering (P7.2)
+[+] [★★★ PLANNED] take-home + way back (P7.6, ER4)
+[+] [★★★ PLANNED] support bundle (P7.7)
+[+] [★★★ PLANNED] artifact registry settings, ECR refresher, mirror prefix (4f, ER14)
+[+] [★★ PLANNED] [→E2E] (headless) user flow: snapshot made on one worker starts on another (4f, ER14)
+
+COVERAGE (planned): 36/36 paths have a named test  |  Code paths: 25/25  |  User flows: 11/11
+QUALITY: ★★★:27 ★★:9  |  GAPS: 0 (6 [→E2E] (headless) in the lab; 1 path already tested in the SDKs)
+```
+Legend: ★★★ behavior + edge + error  |  ★★ happy path  |  ★ smoke check  |  PLANNED = named in the plan, not built  |  [→E2E] = lab test
+
+What green does not prove: real NLB, PrivateLink, KMS and cert-manager
+timing (Docker and local keys stand in); those stay in the live EKS run
+before GA (Phase 6, Phase 8). Tests to retire: none. Test plan artifact:
+`~/.gstack/projects/aerol-ai-microvm/sumansaurabh-plans-managed-sandbox-plane-eng-review-test-plan-20261219-130013.md`.
+
+### 13.7 Section 4: Performance
+
+Findings, most severe first:
+
+- [INFORMATIONAL] (confidence: 7/10) internal/cluster/client.go:550-555 — `return PeerDialCached(m, c.currentInternalClient(), c.ClientForPeer(m.NodeID))`: peer clients are cached per node, and `invalidatePeerClient` drops one on gossip leave. The relay must plug into that cache, or each relayed call pays a new stream and TLS handshake: about 1,200 capacity pushes a second at 2,000 workers [estimated]. Disposition: carried under ER7 (D27), no question: Phase 1 item 2 now says the transport uses the cache and a re-home drops the cached client.
+- [INFORMATIONAL] (confidence: 7/10) plans/managed-sandbox-plane.md:448 — the relay adds a data-plane hop to the create path (the on-demand capacity fetch, `capacity_lease_ondemand.go`, and the worker's leader calls). Disposition: carried under CLAUDE.md rule 2 (boot-path call-out), no question: Phase 1 item 2 says to call it out and measure it in the spike.
+- [INFORMATIONAL] (confidence: 6/10, medium confidence, verify) plans/managed-sandbox-plane.md:918 — fleet tickets are signed in KMS, one Sign per cell per action. The ECC request quota is 1,000 a second per region, shared by Sign and Verify and adjustable (https://docs.aws.amazon.com/general/latest/gr/kms.html). A region-wide pause or rollout wave over 1,000 cells [estimated] would hit it. Disposition: accepted, ER13 (D33): the fleet manager paces Sign calls under the quota.
+- OK (confidence: 9/10) internal/cluster/fsm.go:2723-2731 — `if owner, ok := f.nameIndex[name]; ok && owner != sandboxID`: the register op's name check is a map lookup, so 100-row register ops (ER6 item 2) add no scan of the 100k placements.
+- OK: memory stays bounded. The cut-off id map and journal hold at most the grant; the action-log outbox is capped at 10,000 events (about 3 MiB, ER6 item 10); placement records are about 210 bytes each (ER1).
+
+### 13.8 Outside voice
+
+Codex ran first and failed: `model_not_found` (the requested model is
+not in this account's catalog). The native fallback ran: a Claude Plan
+subagent with a five-minute limit, which returned a complete report in
+82 s. It is the same model family as this review, so it counts as a
+second read, not as cross-model coverage.
+
+| # | Outside finding | Severity | Check | Disposition |
+|---|---|---|---|---|
+| 1 | The relay has no limit on where a gateway dials | High | confirmed: Phase 1 item 2 named no target rule | accepted, ER11 (D31) |
+| 2 | A new or long-cut worker can never make its first call | High | confirmed: `client.go:411-413`, `internal_server.go:204-207` | accepted, ER12 (D32) |
+| 3 | Phase 1 item 5 still waits for a worker's own link | Medium | confirmed | accepted, ER12 (D32) |
+| 4 | Inner TLS sessions and loss stalls not in the spike | Medium | confirmed; the stall risk is smaller than stated, since the lease TTL is at least 15 s | accepted, ER13 (D33) |
+| 5 | API load can starve control streams on gateways | Medium | confirmed | accepted, ER13 (D33) |
+| 6 | Worker streams have no routing rule; workers cannot find the leader | Medium | confirmed: `agent.go:2056-2061` | accepted, ER12 (D32) |
+| 7 | M3 design is fixed before the M1 spike measures it | Medium | partly: designs are not built before M1, but no gate said so | accepted, ER13 (D33): re-check gate |
+| 8 | Trial cost of 3 orchestrator nodes | Low | already covered: Phase 6 item 6 (lines 1017-1036), cost row (line 1292) | no change |
+| 9 | A broken-into gateway is a full data-plane compromise | Low | confirmed: no threat row | accepted, ER13 (D33): T10 |
+
+Cross-model tension: none left open. Each finding the parent review had
+missed became its own question; agreement was not taken as approval.
+
+### 13.9 NOT in scope (engineering review)
+
+Nothing was deferred by an answer in this review. Considered and not taken:
+
+- Moving `rootswap` and the sandbox token onto the ER9 signing helper: their wire formats are fixed contracts, and moving them makes nothing safer.
+- A separate "link agent" deployment instead of gateways relaying (an alternative to outside finding 5): the reserved listener and stream budget on gateways (ER13) cover the risk with one less thing to run.
+- Asking every live worker before a cut-off create (ER5 option B): declined for cost, about 2,000 calls per create at 2,000 workers [estimated].
+- Section 9 "Not in v1" stands unchanged.
+
+### 13.10 What already exists (engineering review)
+
+| Need | Existing code | Reuse or rebuild |
+|---|---|---|
+| Dial a peer over the link | `PeerDialMember` and the per-node client cache (`internal/cluster/client.go:545-555`) | reuse: the link transport plugs into the cache (ER7, Section 4) |
+| Gateway reaches a worker | owner forwarding (`pkg/api/clusterroute/forward.go:49`) | reuse: the relay dials the same way, limited by ER11 |
+| Store remote capacity | `capacityLeaseCache.setReported` (`internal/cluster/capacity_lease.go:348`) | reuse: both feeds (ER8) |
+| Name check in the register op | `nameIndex` map (`internal/cluster/fsm.go:2723-2731`) | reuse: no scan |
+| Route test that forces a side | `internal/service/owner_scope_callsites_test.go:92` style | reuse: the one route-table test (ER8) |
+| Signing | `rootswap` (`internal/rootswap/rootswap.go:165-215`), `sandboxtoken` (`pkg/sandboxtoken/sandboxtoken.go:368`, `:411`) | kept as they are; six new kinds share the ER9 helper (rubric evidence and about 250 lines saved [estimated] in ER9) |
+| Live-worker list on gateways | the witness report (Phase 3 item 2) | reuse: worker membership and admission (ER12) |
+| SDK back-off on 503 | Retry-After in all five SDKs (`sdk/go/internal/apiclient/retry_after.go` and peers) | reuse: the cut-off 503 path |
+| SNI router | caddy-l4 in the release Caddy (`.github/workflows/release.yml:417`) | reuse (13.1) |
+
+### 13.11 Diagrams (engineering review)
+
+The relay after ER7, ER11 and ER12:
+
+```
+ CELL (Aerol)                         GATEWAY (customer)                         WORKER W (customer)
+ PeerDialMember(W) --stream{id W}-->  relay: W in my gossip, alive, role worker?
+                                        no  -> refuse, count, alert (ER11)
+                                        yes -> dial W internal address :7002 --TCP--> W
+   <=================== mTLS end to end: cell cert <-> W cert ===================>
+
+ W calls the cell:  W --TCP--> gateway Service --"route: leader\n"--> gateway
+                    gateway --stream on the leader's session--> leader
+   <=================== mTLS end to end: W cert <-> leader cert =================>
+ W finds the orchestrators: GET gateway member list (from the link hello) (ER12)
+```
+
+Worker membership on the cell (ER12):
+
+```
+ unknown --a linked gateway reports W alive, and W's cert is valid--> linked
+ linked  --no gateway reports W for the lease TTL--> unlinked (brake rules, D8)
+ unlinked --any linked gateway reports W alive--> linked
+ any state --W on the deny list--> refused at once
+```
+
+Inline diagrams belong in `internal/cluster/link*.go` (session and relay),
+the register op's file (its seven branches) and the route table's file
+(who may call what).
+
+### 13.12 Failure modes (engineering review)
+
+| New path | Realistic failure | Test | Error handling | User sees |
+|---|---|---|---|---|
+| Relay target (ER11) | the cell asks for a raw address | refusal test (Phase 1) | refuse, count, alert | nothing; the call fails on Aerol's side |
+| Worker first call (ER12) | a new worker joins | join test (Phase 1) | gateway report admits it | nothing |
+| Worker routing (ER12) | leader changes while a worker stream is open | leader-change test | stream fails, worker re-asks the gateway | nothing |
+| Signing helper (ER9) | a signature for another kind | contract test | refuse, count, alert | that object is refused |
+| Gateway overload (ER13) | API and preview flood | lab flood test | API sheds first | 503 on API calls, control stays up |
+| KMS throttling (ER13) | a region-wide action | pacing and retry | back-off, alert | fleet action spreads over seconds |
+| Inner sessions (ER13) | orchestrator restart, 1 % loss | spike pass rule | jittered redial | nothing if the pass rule holds |
+| Gateway compromise (T10) | a broken-into gateway | threat row and docs | deny list, signer rotation | the customer's admin acts |
+
+Critical gaps: 0. No path lacks both a test and error handling while failing silently.
+
+### 13.13 Worktree parallelization (engineering review)
+
+| Step | Modules touched | Depends on |
+|---|---|---|
+| Link, relay, membership (ER7, ER11, ER12) | `internal/cluster/` (link, client, agent) | — |
+| Signing helper and key sets (ER9, 4b) | the ER8 signing package, `internal/service/` | — |
+| Route table (ER8, 4d) | `pkg/api/`, route registration | — |
+| SNI router limits (ER6 item 1) | `Terraform/`, Caddy config | — |
+| Cut-off create, register op, model test (ER1, ER5, ER10) | `internal/cluster/` (FSM), `internal/service/` | link; signing helper |
+| Fleet tickets and pacing (ER2, ER13) | `internal/cluster/` admin routes | route table; signing helper |
+| Artifact registry (ER14, 4f) | `internal/config/`, `internal/service/` (pushers), `pkg/docker/`, `pkg/daemon/`, `packaging/eks/`, `charts/aerolvm/` | — |
+| Docs and threat rows | `docs/`, `THREAT-MODEL.md` | all above |
+
+Parallel lanes: Lane A: link, relay, membership. Lane B: signing helper,
+then key sets. Lane C: route table. Lane D: SNI router limits. Lane E: artifact
+registry.
+Execution order: launch A + B + C + D + E. Merge B and C. Then fleet tickets.
+Merge A. Then the cut-off create. Docs last.
+Conflict flags: lanes A and the cut-off create both touch
+`internal/cluster/`; run the cut-off create only after A merges.
+Lane E shares `internal/service/` with lane B, in different files;
+merge them in either order.
+
+## Implementation Tasks (engineering review)
+Synthesized from this review's findings. Each task derives from a specific
+finding above. Run with Claude Code or Codex; checkbox as you ship.
+Estimates assume features ~30x, tests ~50x, architecture ~5x (human / CC).
+CEO task T16 ("settle the 18 open items") is done by this review.
+
+- [ ] **E1 (P1, human: ~2w / CC: ~1d)** — link — Gateway-only sessions and the relay, limited to live workers on 7002, through the per-node client cache
+  - Surfaced by: Section 1 — ER7 (D27); outside voice finding 1 — ER11 (D31); Section 4 client-cache finding
+  - Files: internal/cluster/ (new link*.go), internal/cluster/client.go, pkg/api/clusterroute/
+  - Verify: Phase 1 tests: no-route worker links, gateway restart re-homes, no pose, relay refusals; boot-path numbers in the PR
+- [ ] **E2 (P1, human: ~1w / CC: ~4h)** — membership — Gateways vouch for workers; routing line; member-list endpoint; worker admission
+  - Surfaced by: Outside voice findings 2, 3, 6 — ER12 (D32)
+  - Files: internal/cluster/client.go, internal/cluster/internal_server.go, internal/cluster/agent.go, internal/cluster/join.go
+  - Verify: new worker joins; long-cut worker returns; write reaches the leader via any gateway; leader change mid-stream
+- [ ] **E3 (P1, human: ~3d / CC: ~2h)** — signing — One Sign/Verify helper with a kind tag for six kinds; KMS Ed25519 RAW
+  - Surfaced by: Section 2 — ER9 (D29); Section 1 — ER8 item 3
+  - Files: the ER8 signing package (new), internal/service/server_signing.go
+  - Verify: contract test (wrong kind, wrong key, changed byte, empty, truncated) plus one row per kind
+- [ ] **E4 (P1, human: ~3d / CC: ~2h)** — api — One route table read by the wall, the action log and the ticket check
+  - Surfaced by: Section 1 — ER8 item 1 (D28)
+  - Files: pkg/api/, internal/cluster/ admin routes
+  - Verify: the mux-walk test fails on a route with no row
+- [ ] **E5 (P1, human: ~1w / CC: ~3h)** — cut-off creates — Signed placement record, feed precedence, rotation row
+  - Surfaced by: Scope challenge — ER1 (D20)
+  - Files: internal/cluster/ (gossip broadcast, register op), internal/service/
+  - Verify: forged and unsigned claims ignored; feed row beats record; record signed before a rotation still verifies
+- [ ] **E6 (P1, human: ~2d / CC: ~1h)** — cut-off creates — Walk the id's order plus 8 workers
+  - Surfaced by: Scope challenge — ER5 (D25)
+  - Files: internal/service/ (cut-off create path)
+  - Verify: views differing by up to 8 make no second copy; calls stay at or under refusals + 9
+- [ ] **E7 (P1, human: ~1w / CC: ~3h)** — fleet — KMS Ed25519 tickets on table routes, paced under the KMS quota
+  - Surfaced by: Scope challenge — ER2 (D21/D22); Section 4 — ER13 item 5
+  - Files: internal/cluster/ admin routes; fleet manager (private)
+  - Verify: expired, wrong-cell and wrong-action tickets refused; throttled signs retried and alerted
+- [ ] **E8 (P1, human: ~2w / CC: ~1d)** — defaults — The twelve ER6 values and their tests
+  - Surfaced by: Scope challenge — ER6 (D26), Section 6 defaults table
+  - Files: per row of the table (Terraform/, internal/cluster/, internal/config/, cmd/aerolvm/, pkg/secrets/)
+  - Verify: each row's test in the table
+- [ ] **E9 (P1, human: ~2d / CC: ~1h)** — spike — Measure inner handshakes and loss stalls; re-check gate at M1 exit
+  - Surfaced by: Outside voice findings 4 and 7 — ER13 items 1 and 3
+  - Files: integration-tests/byoc-lab/
+  - Verify: the spike report states the pass rule result; ER1, ER5, ER7, ER10, ER12 re-checked
+- [ ] **E10 (P2, human: ~1w / CC: ~2h)** — tests — Model test for the cut-off flow
+  - Surfaced by: Section 3 — ER10 (D30)
+  - Files: internal/cluster/ (register op tests)
+  - Verify: random orders on the injected clock; shrunk failures kept as table rows
+- [ ] **E11 (P2, human: ~3d / CC: ~2h)** — gateway — Control before API: own listener and reserved stream budget
+  - Surfaced by: Outside voice finding 5 — ER13 item 2
+  - Files: pkg/api/server.go, internal/cluster/ (link)
+  - Verify: lab API and preview flood leaves pushes and witness reports on time
+- [ ] **E12 (P2, human: ~1d / CC: ~30min)** — capacity — Both feeds through setReported
+  - Surfaced by: Section 1 — ER8 item 2
+  - Files: internal/cluster/capacity_lease.go
+  - Verify: one table test over both feeds
+- [ ] **E13 (P2, human: ~2d / CC: ~1h)** — brake — Manual release by the customer's admin or the fleet manager
+  - Surfaced by: Scope challenge — ER3 (D23)
+  - Files: internal/cluster/dead_owner.go
+  - Verify: release with reason writes one event, re-arms, nodes refused
+- [ ] **E14 (P2, human: ~3d / CC: ~2h)** — take-home — Retry, or customer-signed abort before the switch
+  - Surfaced by: Scope challenge — ER4 (D24)
+  - Files: operator/internal/controller/, internal/cluster/
+  - Verify: the four Phase 7 item 6 tests
+- [ ] **E15 (P2, human: ~1d / CC: ~30min)** — docs — Threat rows T9 and T10 in THREAT-MODEL.md and byoc.mdx
+  - Surfaced by: Outside voice findings 1 and 9 — ER11, ER13 item 4
+  - Files: THREAT-MODEL.md, docs/src/content/docs/byoc.mdx
+  - Verify: `make docs-build`
+- [ ] **E16 (P1, human: ~1w / CC: ~4h)** — images — Artifact registry in the customer's account: settings with a username, ECR password refresher, mirror prefix and Docker Hub rule, stack and preflight
+  - Surfaced by: after the review — ER14 (owner instruction)
+  - Files: internal/config/config.go, internal/service/snapshot_push.go, internal/service/template_push.go, internal/service/wasm_checkpoint_push.go, pkg/daemon/daemon.go, pkg/docker/mirror_rewrite.go, packaging/eks/aerolvm-eks.yaml, charts/aerolvm/
+  - Verify: config, refresher and mirror table tests; lab on EKS with ECR: a snapshot made on worker A starts on worker B, and an HA sandbox started from a snapshot is recreated after its worker dies
+
+### Unresolved decisions (engineering review)
+
+None. Every choice in this review has an answer (D19-D33), and ER14
+follows the owner's direct instruction.
+
+## Engineering review summary
+
+- Step 0: Scope Challenge — scope accepted as-is (D19)
+- Reality rows: 7/7 applicable rows emitted (`PLAN_REALITY: phase=eng rows=7/7 missing=none unverified=2 verdict=complete`); 13.2 lists 1 unverified premise, the relabel test, now required by ER6 item 12
+- Architecture Review: 5 issues found (ER7, ER8 x3, one carried proof)
+- Code Quality Review: 3 issues found (ER9, the KMS algorithm, stale text after ER7)
+- Test Review: diagram produced, 1 gap identified (order of events, ER10)
+- Performance Review: 3 issues found (client cache, boot-path hop, KMS quota), 2 OK
+- After the review: 1 issue added on the owner's instruction (ER14, no registry for snapshots and templates in BYOC)
+- NOT in scope: written
+- What already exists: written
+- TODOS.md updates: 0 items proposed to user (nothing deferred)
+- Failure modes: 0 critical gaps flagged
+- Unresolved decisions: 0 in this review
+- Outside voice: Codex unavailable (model_not_found); native Claude subagent completed, 9 findings (8 acted on through ER11-ER13, 1 already covered)
+- Parallelization: 5 lanes, 5 parallel / 1 sequential (cut-off create after lanes A and B)
+- Lake Score: 4/5 (ER1, ER4, ER9 and ER10 picked the 10/10 option; ER5 picked 8/10)
+
+## Decision ledger
+
+### ER1: How a gateway trusts a cut-off placement claim (T4)
+Finding: 13.1 finding 1, CRITICAL, confidence 9/10, `internal/cluster/gossip.go:578` and `:149`, reviewer: Claude (engineering review).
+Plan baseline: Phase 3 item 6, "Calls to a cut-off sandbox": "The worker sends a gossip broadcast (id and worker)" and "A gateway that missed it asks workers in the same id-hash order" (plan lines 582-584), approved under CEO-D7. T4 left pending by the CEO review (plan line 1766). Carried without a question: a placement-feed or owner-cache row always beats a broadcast, because CEO-D7's register rule says a placed row wins (plan lines 593-595), so routing must follow the same row; its test is required proof.
+Runtime evidence: one shared AES gossip key for every member (`gossip.go:578-583`, `:644-657`); a message arrives as bytes with no sender (`gossip.go:149`); user messages are unused today (`gossip.go:147-152`). Any member holding the key can claim any id for any worker.
+Comparison grid:
+
+| Commitment | Source or approval | Current | A | B |
+|---|---|---|---|---|
+| Feed or owner-cache row beats a broadcast | follows CEO-D7 (plan 593-595) | not stated | yes, with a test | yes, with a test |
+| Claim for a cut-off id | pending (ER1) | bare "id and worker" broadcast (plan 582-583) | record signed by the creating gateway's 4b signer, checked against the customer-signed key set | bare broadcast accepted |
+| A worker's "I hold it" answer | pending (ER1) | trusted (plan 583-584) | counts only with the signed record | trusted |
+| Tests | follows the pick | none | 4: forged claim on a fed id ignored; unsigned claim on a cut-off id ignored; bare worker answer ignored; a valid record still routes exec through a second gateway | 1: forged claim on a fed id ignored |
+| Order | CEO-D14: 4b before Phase 3 item 6 (plan 1296-1297) | 4b first | uses the 4b signer; no new order | no change |
+| Effort and risk | none | none | human M / CC S, risk low | human S / CC S, risk low |
+| ER2 to ER6 | pending | pending | pending | pending |
+
+Question D20:
+D20 — ER1: How should a gateway trust "worker W holds sandbox X" during a cut (T4)?
+
+Project: managed sandbox plane plan (PR #1900), engineering review.
+
+ELI10: When the link to Aerol is cut, gateways can still make sandboxes (cut-off creates, CEO-D7). Other gateways learn where such a sandbox lives from a gossip message: "worker W holds X". Gossip has one shared key that every node holds (`internal/cluster/gossip.go:578`), and a message arrives with no sender (`gossip.go:149`). So a broken-into worker can say "I hold X" for a sandbox on another worker. Gateways would then send that sandbox's exec calls, with their commands and output, to the attacker. A rule that "the placement feed wins" protects sandboxes the feed knows. It does not protect sandboxes made during the cut: only the gossip message knows them.
+
+Stakes: during a cut, a broken-into worker could read and answer another team's exec calls.
+
+Already settled, no question: a placement-feed or owner-cache row always beats a gossip message (it follows CEO-D7: a placed row wins), with a test.
+
+Recommendation: A, because it closes the gap for every sandbox, and the gateway signer it uses already comes first (CEO-D14).
+
+Completeness: A=10/10, B=6/10.
+
+Pros / cons:
+A) ✅ A worker cannot forge a claim: only a gateway can sign. ✅ Reuses the 4b signer and the customer-signed key set; no new key. ❌ Adds a signed record (about 210 bytes) to each gossip message and to the worker's answer.
+B) ✅ Smallest change. ✅ Protects every sandbox the feed knows. ❌ Sandboxes made during a cut stay open to a broken-into worker.
+
+Net: A.
+Header: T4 claims
+Options:
+A) Signed record (recommended)
+The gateway that makes a cut-off sandbox signs a small record (sandbox id, worker id, incarnation id, gateway id, time) with its 4b signer. The record rides the create, the gossip message and the worker's "I hold it" answer; other gateways drop any claim without a valid record. Four tests. Effort human M / CC S, risk low. ✅ Closes T4 for all sandboxes. ✅ No new key. ❌ About 210 more bytes per gossip message.
+B) Precedence only
+Feed and owner-cache rows win; a bare gossip claim still fills ids the feed lacks. One test. Effort human S / CC S, risk low. ✅ Smallest change. ✅ Protects every sandbox the feed knows. ❌ Sandboxes made during a cut stay open to a broken-into worker.
+
+State: approved
+Actual answer: A, "Signed record (recommended)" (D20 answer, 2026-12-19)
+Accepted scope: Phase 3 item 6, "Calls to a cut-off sandbox": the creating gateway signs a placement record (sandbox id, worker id, incarnation id, gateway id, time) with its 4b signer; the record rides the create, the gossip broadcast and the worker's "I hold it" answer; gateways drop claims without a valid record; a placement-feed or owner-cache row always beats a record (carried from CEO-D7). Tests: the four in the grid plus the feed-beats-record test, in the Phase 3 test list. Rows updated: T4 threat row, error registry and failure-mode rows (12.5). No change to order: 4b stays before Phase 3 item 6.
+History: none
+
+### ER2: How the fleet manager holds and scopes its power over cells (T5)
+Finding: CEO review Section 1 item 3, WARNING (plan lines 1666-1670), threat T5 (plan line 1780), confidence 8/10, reviewer: Claude (CEO review), carried to the engineering review.
+Plan baseline: "The fleet manager holds admin on every cell; a break-in there could stop sandboxes for every customer (placement deletes) ... The fleet manager design must say how cell credentials are stored and scoped" (plan lines 1666-1670). Approved and unchanged: Phase 5 item 5 (pause, cut-off budget, cell limits and trial caps accept only the fleet manager's credential; Q5 and the T2 fix), and 4g (every admin call writes an event the customer can read; CEO-D5, E3).
+Runtime evidence: today the operator's admin credential is a bearer token taken only on servers (`pkg/api/operator_token.go:12-21`). No fleet credential exists yet; the fleet manager is private (D12).
+Comparison grid:
+
+| Commitment | Source or approval | Current | A | B | C | D |
+|---|---|---|---|---|---|---|
+| Where the power is kept | pending (ER2) | not stated (plan 1669-1670) | an asymmetric KMS key per AWS region; it never leaves KMS | as A | one bearer token per cell in AWS Secrets Manager, rotated every 30 days | as C |
+| Credential life | pending (ER2) | not stated | 5 min; names one cell and the action | as A | until rotated | until rotated |
+| What the fleet credential may call on a cell | pending (ER2) | full admin (plan 1666-1668) | a list: pause and resume creates, cut-off budget, cell limits, trial caps, version pin and rollout steps, drain, cordon, evacuate, take-home fence, backups. Placement deletes, node deletes, token admin and the deny list need the customer's admin | full admin | the list in A | full admin |
+| Fleet-only routes (T2 fix) | approved (Phase 5 item 5) | gateways, workers and customer admins refused | unchanged | unchanged | unchanged | unchanged |
+| Each call in the customer's action log | approved (4g, CEO-D5) | yes | unchanged | unchanged | unchanged | unchanged |
+| New tests | follows the pick | Phase 5 item 5 refusal test | expired token, token for another cell, and wrong action refused; a route test lists every admin route and fails if one is on neither side (4d style) | expired token and token for another cell refused | wrong token refused; the route test as A | wrong token refused |
+| Effort and risk | none | none | human M / CC M, risk low | human M / CC S, risk medium | human S / CC S, risk medium | human S / CC S, risk high |
+| ER3 to ER6 | pending | pending | pending | pending | pending | pending |
+
+Question D22:
+D22 — ER2: How should Aerol's fleet manager hold and limit its power over customer cells (T5)?
+
+Project: managed sandbox plane plan (PR #1900), engineering review.
+
+ELI10: The fleet manager is Aerol's private service that drives every customer's control cell: pause creates, upgrades, drains, cut-off budgets. Today the plan only says it "holds admin on every cell" (plan line 1666). If someone breaks into it, they could do anything an admin can do on every cell, including deleting placement rows, which stops sandboxes for every customer. Two separate choices are in one menu here, with all four mixes shown. First: does it keep a password-like token for each cell, or sign a short-lived ticket with a cloud key (AWS KMS) that never leaves AWS? Second: may it call every admin route, or only a fixed list of the routes it needs to run the service?
+
+Stakes: a break-in at Aerol could stop sandboxes for every customer at once.
+
+Recommendation: A, because a 5-minute signed ticket leaves no token to steal, and the route list keeps a break-in to things like a paused create, not deleted sandboxes.
+
+Note: options differ in kind, not coverage — no completeness score.
+
+Pros / cons:
+A) ✅ No stored token: a thief must keep calling KMS, which AWS logs and Aerol can cut off. ✅ Destructive calls need the customer's admin. ❌ Aerol support must ask the customer for a placement delete.
+B) ✅ No stored token. ✅ Aerol support can fix stuck rows alone. ❌ A break-in can still delete sandboxes on every cell.
+C) ✅ Simplest to build. ✅ Destructive calls need the customer's admin. ❌ A stolen token store opens every cell until rotation.
+D) ✅ Simplest overall. ✅ No customer step for support. ❌ A stolen store gives full admin on every cell.
+
+Net: A.
+Header: Fleet access
+Options:
+A) KMS tickets + route list (recommended)
+The fleet manager signs a 5-minute ticket for one cell and one action with a KMS key that never leaves AWS; the cell checks it and accepts it only on a fixed list of fleet routes. Placement deletes, node deletes, token admin and the deny list need the customer's admin. Effort human M / CC M, risk low. ✅ Nothing to steal. ✅ No mass delete. ❌ Support asks the customer for deletes.
+B) KMS tickets, full admin
+Same 5-minute KMS tickets, but the fleet manager may call every admin route. Effort human M / CC S, risk medium. ✅ Nothing to steal. ✅ Support works alone. ❌ A break-in can still delete sandboxes on every cell.
+C) Stored tokens + route list
+One token per cell in AWS Secrets Manager, rotated every 30 days, accepted only on the same route list as A. Effort human S / CC S, risk medium. ✅ Simplest to build. ✅ No mass delete. ❌ A stolen store opens every cell until rotation.
+D) Stored tokens, full admin
+One token per cell, rotated every 30 days, full admin. Effort human S / CC S, risk high. ✅ Simplest. ✅ Support works alone. ❌ A stolen store gives full admin on every cell.
+
+State: approved
+Actual answer: A, "KMS tickets + route list (recommended)" (D22 answer, 2026-12-19; same as D21)
+Accepted scope: new Phase 5 item 6: 5-minute tickets for one cell and one action, signed by an asymmetric KMS key per AWS region that never leaves KMS; the cell checks signature, cell id, action and expiry; fleet tickets work only on the route list in the grid; placement deletes, node deletes, token admin and the deny list need the customer's admin. Tests: expired, other-cell and other-action tickets refused; a route test fails if an admin route is on neither side. Rows updated: Section 10 row, T5 threat row, CEO Section 1 item 3. Phase 5 item 5 (fleet-only routes) and 4g unchanged.
+History: D21 asked the same question; answer A, "KMS tickets + route list (recommended)" (2026-12-19), applied as above. Reopened when the user wrote "Last का last question again"; same question and options, renumbered D22. D22 gave the same answer, so the plan text did not change.
+
+### ER3: Who may release a held brake by hand
+Finding: CEO review Section 2 item 3 (plan line 1780), INFORMATIONAL, confidence 8/10, reviewer: Claude (CEO review), carried to the engineering review.
+Plan baseline: Phase 3 item 1: "hold every eviction and orphaning until the share drops. Count it, audit it, alert on it" (plan lines 509-514). Pending: "whether an admin may release a held brake by hand (an action-log event, 4g)" (plan line 1780). Approved and unchanged: D8 ("The control cell must not orphan or move sandboxes because it cannot hear the data plane", plan line 53); a death the gateways confirm goes ahead above the brake's share (Phase 3 item 2); ER2's fleet route list (D21), which has no brake release.
+Runtime evidence: the brake does not exist yet; today the leader moves or orphans a node's sandboxes 30 s after gossip calls it dead (`internal/cluster/dead_owner.go:14-27`, cited at plan line 53).
+Comparison grid:
+
+| Commitment | Source or approval | Current | A | B | C |
+|---|---|---|---|---|---|
+| Manual release | pending (ER3) | not stated (plan 1780) | the customer's admin only | the customer's admin or the fleet manager | none |
+| Fleet route list | approved (ER2, D21) | no brake release | unchanged | gains "release brake" | unchanged |
+| What a release needs | pending (ER3) | none | a reason; one action-log event (4g); the brake re-arms after its window | as A | not used |
+| Confirmed deaths go ahead | approved (Phase 3 item 2) | yes | unchanged | unchanged | unchanged |
+| D8: no move on "cannot hear" | approved (D8) | yes | kept: only the side that can see its machines may override | weakened: Aerol, which cannot see the data plane, may override | kept |
+| New tests | follows the pick | brake table tests (Phase 3) | a release by the customer's admin moves HA sandboxes and writes one event; a fleet ticket and a gateway are refused; the brake re-arms | a release by either moves HA sandboxes and writes one event; a gateway is refused | a release call does not exist (route test) |
+| Effort and risk | none | none | human S / CC S, risk low | human S / CC S, risk medium | zero work (effort S), risk low |
+| ER4 to ER6 | pending | pending | pending | pending | pending |
+
+Question D23:
+D23 — ER3: Who may release a held mass-death brake by hand?
+
+Project: managed sandbox plane plan (PR #1900), engineering review.
+
+ELI10: When more than half of a data plane's workers look dead at once, the brake stops the orchestrator from moving or dropping their sandboxes (Phase 3 item 1). Usually this means the link to Aerol broke, not the machines. But sometimes a zone really is gone, and the gateways that would confirm it are gone too. Then HA sandboxes stay frozen until the zone comes back. A manual release lets someone say "they really are dead, recreate them elsewhere". The risk: if the machines are in fact alive, a release runs those sandboxes twice. Only the customer can look at its own machines. Aerol only sees that the link is quiet, and D8 says that alone must never move sandboxes.
+
+Stakes: a wrong release runs HA sandboxes twice; no release can leave them frozen through a real zone loss.
+
+Recommendation: A, because the customer is the only side that can see its machines, so D8 stays true and real outages still have a way out.
+
+Note: options differ in kind, not coverage — no completeness score.
+
+Pros / cons:
+A) ✅ Keeps D8: Aerol can never force a move it cannot see. ✅ A real zone loss has a way out, logged with a reason. ❌ Aerol support cannot unfreeze a customer alone.
+B) ✅ Either side can act fast in an outage. ✅ Logged with a reason. ❌ Aerol could run sandboxes twice on a quiet link, against D8.
+C) ✅ Nothing to build or misuse. ✅ D8 fully kept. ❌ HA sandboxes stay frozen through a real zone loss until the zone returns.
+
+Net: A.
+Header: Brake release
+Options:
+A) Customer admin only (recommended)
+The customer's admin may release a held brake, with a reason; it writes one action-log event and the brake re-arms after its window. Fleet tickets and nodes are refused. Effort human S / CC S, risk low. ✅ Keeps D8. ✅ Real outages have a way out. ❌ Aerol support cannot unfreeze alone.
+B) Customer or Aerol
+The customer's admin or the fleet manager may release it, with a reason and one action-log event; "release brake" joins the fleet route list. Effort human S / CC S, risk medium. ✅ Fastest in an outage. ✅ Logged. ❌ Aerol could act on a quiet link, against D8.
+C) No manual release
+The brake lifts only when the dead share drops or the gateways confirm deaths. Zero implementation work (effort S), risk low. ✅ Nothing to misuse. ✅ D8 fully kept. ❌ HA sandboxes stay frozen through a real zone loss.
+
+State: approved
+Actual answer: B, "Customer or Aerol" (D23 answer, 2026-12-19)
+Accepted scope: Phase 3 item 1 gains a manual release: the customer's admin or the fleet manager may release a held brake, with a reason and one action-log event (4g); the brake re-arms after its window; nodes are refused. "Release brake" joins the fleet route list (Phase 5 item 6, ER2) and the 4g list of logged calls. The plan states that this lets Aerol override D8 by hand. Tests: a release by the customer's admin or by a fleet ticket moves HA sandboxes, writes one event and re-arms the brake; a gateway or worker is refused. CEO Section 2 item 3 marked settled for the brake.
+History: none
+
+### ER4: The way back from a failed take-home
+Finding: CEO review Section 2 item 3 and the error map (plan lines 1765, 1789-1790), INFORMATIONAL, confidence 8/10, reviewer: Claude (CEO review), carried to the engineering review.
+Plan baseline: Phase 7 item 6 (CEO-D4, E2): after the fence, Aerol's cell commits "exported", "refuses every write and link session" (plan lines 1031-1033); the customer's restored orchestrator "clears the 'exported' state as its first write" (plan lines 1043-1044); a test says "Aerol's exported cell refuses writes and cannot clear the fence" (plan line 1069). Pending: "a failed take-home has a tested way back (a retry from a fresh backup of the fenced cell, or a customer-signed abort before the switch)" (plan lines 1789-1790). Error map: "restore fails after the fence ... no way back <- GAP" (plan line 1765).
+Runtime evidence: `sandboxd backup`, `restore` and `recover-quorum` exist (`cmd/sandboxd/ops.go:21-24`); the "exported" state and the customer-signed key (4i) do not exist yet.
+Comparison grid:
+
+| Commitment | Source or approval | Current | A | B | C |
+|---|---|---|---|---|---|
+| Retry from a fresh backup | pending (ER4) | not stated | yes: the fenced cell takes no writes, so a new backup holds the same state; the customer retries the restore | yes | no |
+| Customer-signed abort | pending (ER4) | not stated | yes, before the switch only: the customer's operator deletes its local orchestrator pods, then sends an abort signed with the customer's 4i key; Aerol's cell checks it, clears "exported" and resumes; the operator refuses to send it once it rewrote any endpoints file | no | as A |
+| Aerol alone cannot clear the fence | approved (CEO-D4, plan 1069) | yes | unchanged: only a customer-signed abort clears it | unchanged | unchanged |
+| While it is stuck | approved (Phase 7 item 6) | creates paused, HA sandboxes frozen | until a retry works or the customer aborts | until a retry works | until the customer aborts |
+| New tests | follows the pick | none | restore fails, then a retry from a fresh backup works with nothing lost; an abort before the switch resumes Aerol's cell and writes one action-log event; an unsigned abort is refused; the operator refuses an abort after the switch | the retry test | the three abort tests |
+| Effort and risk | none | none | human M / CC S, risk low | human S / CC S, risk medium | human M / CC S, risk medium |
+| ER5, ER6 | pending | pending | pending | pending | pending |
+
+Question D24:
+D24 — ER4: If a take-home fails halfway, how does the customer get back to a working cell?
+
+Project: managed sandbox plane plan (PR #1900), engineering review.
+
+ELI10: A take-home moves the orchestrator from Aerol into the customer's own cluster (Phase 7 item 6). First Aerol fences its copy: it stops taking writes, so nothing changes after the final backup. Then the customer restores that backup into its own pods. If that restore fails, today the plan has no way back (plan line 1765): Aerol's copy is fenced, the customer's copy is broken, creates stay paused and HA sandboxes stay frozen. Two ways back: (1) retry: Aerol takes a new backup of the fenced copy (it has not changed) and the customer tries again; (2) abort: the customer signs an "abort" with its own key, and Aerol's copy un-fences and runs as before. The abort is safe only before the customer switched its nodes to the new orchestrator, or two orchestrators would run.
+
+Stakes: a failed take-home could leave a customer with paused creates and frozen HA sandboxes until someone fixes the restore.
+
+Recommendation: A, because a retry fixes a bad restore and an abort fixes a bad day, and the customer's signature keeps Aerol from un-fencing on its own.
+
+Completeness: A=10/10, B=7/10, C=7/10.
+
+Pros / cons:
+A) ✅ Two exits: try again, or go back to Aerol at once. ✅ Only the customer can un-fence. ❌ One more signed call and its guard to build and test.
+B) ✅ Smallest: reuses backup and restore as they are. ✅ No new un-fence path. ❌ If the restore keeps failing, the cell stays stuck.
+C) ✅ Fast way back to a working cell. ✅ Only the customer can un-fence. ❌ A second try needs a whole new take-home.
+
+Net: A.
+Header: Take-home
+Options:
+A) Retry and abort (recommended)
+Both ways back: retry the restore from a fresh backup of the fenced cell, or, before the switch, send a customer-signed abort that un-fences Aerol's cell. The operator deletes its local pods first and refuses an abort after the switch. Four tests. Effort human M / CC S, risk low. ✅ Two exits. ✅ Only the customer un-fences. ❌ One more signed call to build.
+B) Retry only
+Retry the restore from a fresh backup of the fenced cell until it works; no abort. One test. Effort human S / CC S, risk medium. ✅ Smallest. ✅ No un-fence path. ❌ A restore that keeps failing leaves the cell stuck.
+C) Abort only
+Before the switch, a customer-signed abort un-fences Aerol's cell; no retry path. Three tests. Effort human M / CC S, risk medium. ✅ Fast way back. ✅ Only the customer un-fences. ❌ A second try needs a new take-home.
+
+State: approved
+Actual answer: A, "Retry and abort (recommended)" (D24 answer, 2026-12-19)
+Accepted scope: Phase 7 item 6 gains a "Way back" bullet: retry the restore from a fresh backup of the fenced cell; before the switch, a customer-signed abort (4i key) clears "exported" on Aerol's cell after the operator deleted its local pods; the operator refuses an abort once it rewrote any endpoints file; Aerol alone still cannot clear the fence. Four tests added to Phase 7 item 6. Rows updated: the error map line, the error registry row and the failure-mode row (12.4, 12.5), CEO Section 2 item 3.
+History: none
+
+### ER5: How many workers a cut-off create asks before it creates
+Finding: 13.1 finding 2, INFORMATIONAL, confidence 8/10, plan line 572, reviewer: Claude (engineering review). Reopens a CEO-D7 step for a new risk: cost at scale.
+Plan baseline: Phase 3 item 6, "Which worker": "Before it creates, the gateway checks the gossip id map and asks every live worker, in parallel, whether it already holds the id" (plan lines 571-573), approved under CEO-D7; the data-flow map marks "stale gossip view ... ask every live worker (approved)". Also approved: a retry through any gateway finds the first copy; a placed row wins at registration, so a second cut-off copy of an id is stopped and reported (plan lines 608-610); ER1 (D20) signed records ride the gossip id map.
+Runtime evidence: no cut-off code exists yet. Scale: 2,000 workers in one data plane [estimated: the owner's review bar]; asking every live worker sends 2,000 calls for each cut-off create; at 50 creates per second [estimated] that is 100,000 calls per second inside the data plane during a cut.
+Comparison grid:
+
+| Commitment | Source or approval | Current | A | B |
+|---|---|---|---|---|
+| Id look-up before a cut-off create | approved CEO-D7, reopened here | gossip id map, then every live worker in parallel (plan 571-573) | gossip id map, then walk the same rendezvous order the creating gateway walked, one worker at a time, up to the first worker that would accept; then ask the next 8 workers in that order in parallel | unchanged: every live worker |
+| Calls per cut-off create | follows the pick | about 2,000 at 2,000 workers [estimated] | refusals + 1 + 8 | about 2,000 |
+| Views that differ | follows the pick | every live worker in the asking gateway's view | covered when they differ by up to 8 workers before the stop point; past that, a rare second copy is stopped and reported at registration (placed row wins) | covered for every worker the asking gateway sees |
+| Signed records (ER1) | approved (D20) | records ride the id map | unchanged | unchanged |
+| New tests | follows the pick | the approved CEO-D7 tests | two gateways whose views differ by up to 8 workers make no second copy; a larger difference makes at most one, removed at registration with one audit event; calls per create stay at or under refusals + 9 | the approved tests only |
+| Effort and risk | none | none | human S / CC S, risk low | zero new work (effort S), risk medium at scale |
+| ER6 | pending | pending | pending | pending |
+
+Question D25:
+D25 — ER5: During a cut, how many workers should a gateway ask before it makes a sandbox?
+
+Project: managed sandbox plane plan (PR #1900), engineering review.
+
+ELI10: When the link is cut and a client retries a create through another gateway, that gateway must not make a second copy. The approved design (CEO-D7, plan line 572) asks every live worker "do you already have this id?" before each create. That is safe but costly: with 2,000 workers, each create sends 2,000 calls, and during a busy cut that can reach about 100,000 calls a second. The smaller way: walk the same worker order the first gateway walked (the order comes from the sandbox id), asking one at a time, then ask 8 more past the stop point in case the two gateways see slightly different workers. If they differ by more than that, a second copy can appear; it is removed when the link comes back, because the first registered copy wins.
+
+Stakes: the approved way can flood the data plane during a cut; the smaller way can leave a rare second copy for the length of the cut.
+
+Recommendation: A, because it keeps the same answer in the normal case at about 10 calls per create instead of 2,000, and the rare leftover copy already has a cleanup path.
+
+Completeness: A=8/10, B=10/10 (counting only second-copy protection; B costs about 2,000 calls per create).
+
+Pros / cons:
+A) ✅ About 10 calls per create instead of 2,000. ✅ Same result when gateways see the same workers. ❌ A big view difference can leave a second copy until registration.
+B) ✅ No second copy for any worker the gateway can see. ✅ Already approved; nothing new to build. ❌ About 2,000 calls per create at 2,000 workers.
+
+Net: A.
+Header: Look-up size
+Options:
+A) Walk the order + 8 (recommended)
+Check the gossip id map, walk the sandbox id's worker order one at a time up to the first worker that would accept, then ask the next 8 in parallel. Three tests. Effort human S / CC S, risk low. ✅ About 10 calls per create. ✅ Same result in the normal case. ❌ A large view difference can leave a second copy until registration.
+B) Ask every live worker
+Keep the approved CEO-D7 step: ask every live worker in parallel before each create. Zero new work (effort S), risk medium at scale. ✅ No second copy for any worker it sees. ✅ Nothing new to build. ❌ About 2,000 calls per create at 2,000 workers.
+
+State: approved
+Actual answer: A, "Walk the order + 8 (recommended)" (D25 answer, 2026-12-19)
+Accepted scope: Phase 3 item 6, "Which worker": gossip id map first; then walk the sandbox id's rendezvous order one worker at a time up to the first worker that would accept; then ask the next 8 in parallel. A second copy from a larger view difference is stopped at registration with one audit event. Three tests added to the Phase 3 list. The data-flow map line updated. Replaces CEO-D7's "ask every live worker" step only; the rest of CEO-D7 stands.
+History: CEO-D7 approved "asks every live worker, in parallel" (plan lines 571-573). Reopened by the engineering review for cost at scale (13.1 finding 2).
+
+### ER6: Twelve engineering defaults, asked as one list
+Finding: the remaining CEO items (report bullets 2, 4-6, 9-11, 13 and 15-18; bullet 12 is carried below) plus 13.1 findings 3-5, INFORMATIONAL, confidence 7-9/10, reviewer: Claude (CEO and engineering reviews).
+Why one question: the user asked for few review questions, with safe defaults picked and only approvals asked. Each item keeps its own row and value below; the answer can approve all, go one by one, or name exceptions.
+Plan baseline: each item is pending in 12.4 or 12.5 with what it must prove; none has an approved value. Carried without a question (required proof of the approved register op, CEO-D7): the register op is one decision function with a table test per branch, next to its replay test.
+Runtime evidence: caddy-l4 has `matching_timeout` and `remote_ip`, no per-source cap (13.1 search); `SB_DEAD_OWNER_GRACE` 30 s (`internal/config/config.go:2898`); the deny list refuses at once (`internal/cluster/internal_server.go:186`); Ed25519 in use (`pkg/secrets/server_keys.go:19`); no yamux in go.mod (`go.mod:137`, `:143`); v4 envelope binding (`pkg/secrets/envelope.go:21-23`).
+Comparison grid:
+
+| # | Item | Current | A (approve all) | B (one by one) | C (leave pending) |
+|---|---|---|---|---|---|
+| 1 | T3 router flood | pending | caddy-l4 `matching_timeout` 5 s; nftables on router hosts: new link connections per source IP 200/s, burst 2,000 [estimated: 2,000 nodes x 3 endpoints redialing over 30 s]; open connections per source at most 3 x the cell's node limit; optional per-cell source allow-list (`remote_ip`). Lab: one source's flood leaves other cells linked | asked alone | pending |
+| 2 | Reconnect storm | pending | redial with full jitter, 1 s base, 60 s cap; after a cell-wide drop the first redial is spread over 0-30 s; journal rows register 100 per op. Lab: 50 workers + 2 gateways reconnect at once, no error, no duplicate | asked alone | pending |
+| 3 | Bad endpoints or trust file | pending | check before use (parses, endpoints not empty, bundle chains to the customer root); on failure keep the last good file, count, alert (R2) | asked alone | pending |
+| 4 | Peer authorizer on link loss | pending | an admitted peer stays authorized 30 s after its link drops; the deny list still refuses at once. Tests: one flap fails no forwarded call; a deleted peer is refused inside the 30 s | asked alone | pending |
+| 5 | Deleted during a cut | pending | the worker's journal keeps a tombstone; the register op records the id as deleted, never running, never recreated; one audit event | asked alone | pending |
+| 6 | Sign-in proposals | pending | expire after 72 h [estimated]; an expired one cannot be approved | asked alone | pending |
+| 7 | Enrollment token | pending | the console issues a new one-time token; one live token per data plane; a new one revokes the old; one action-log event | asked alone | pending |
+| 8 | Time-based tests | pending | one injected clock for grant life, leases, brake window and ticket expiry; fake-clock tests on every PR; lab cuts of 1 and 10 min nightly; the 1 h cut and a 24 h grant before each release | asked alone | pending |
+| 9 | Where approvals happen | pending | a new `aerolvm` command next to `cmd/aerolvm/jointokens.go` shows each sign-in proposal field by field and approves it; the preflight prints PASS and FAIL as words, not only colors | asked alone | pending |
+| 10 | Open values | pending | spike pass rule: either end must open streams; default hashicorp/yamux (new dependency), HTTP/2 only if the cell can act as the HTTP/2 client on the node's connection; Ed25519 signatures; cut-off budget off until granted (D11); grant life 24 h; action-log outbox cap 10,000 events [estimated about 3 MiB]; remote `SB_IDENTITY_MAX_STALE` 6 h [estimated], and at least the grant life when a grant exists | asked alone | pending |
+| 11 | Grants before a take-home | pending | the fleet manager shortens grants to 15 min one grant life ahead, so the fence waits at most 15 min unless a gateway is cut off then | asked alone | pending |
+| 12 | Sealed binding test (O6) | missing | a v4 envelope sealed for sandbox A does not open with sandbox B's binding; runs before and after the 4a ring split | asked alone | pending |
+| - | Effort and risk | none | human L / CC M across the 12, risk low | same work, 12 more questions | zero work now (effort S); 12 open items stay |
+| - | ER1 to ER5 | approved | unchanged | unchanged | unchanged |
+
+Question D26:
+D26 — ER6: Approve these 12 engineering defaults as one list?
+
+Project: managed sandbox plane plan (PR #1900), engineering review.
+
+ELI10: These are the open items left after the five real choices. Each has one safe value I would pick, and you asked for few questions. Approving the list writes each value and its test into the plan.
+1. T3 flood at the link router: 5 s handshake limit; per source address, 200 new connections a second (burst 2,000) and at most 3 x the cell's node limit open at once, sized so a customer's nodes behind one NAT address still fit; optional allow-list per cell; a lab test that one flood leaves other cells linked.
+2. Reconnect storm: random spread on redial (1 s to 60 s, first try within 30 s); register cut-off sandboxes 100 at a time; lab test with 50 workers and 2 gateways.
+3. A bad endpoints or trust file: keep the last good one, count it, alert.
+4. Link loss: a known peer stays allowed 30 s after its link drops; a deleted peer is still refused at once.
+5. A sandbox deleted during a cut stays deleted: never registered as running, never recreated.
+6. Unapproved sign-in proposals expire after 72 hours.
+7. A lost enrollment token: the console issues a new one and revokes the old.
+8. Time tests: one fake clock; fast tests on every PR; 1 and 10 minute cuts nightly; the 1 hour cut and 24 hour grant before each release.
+9. Approvals happen in a new `aerolvm` command that shows the change field by field; the preflight prints PASS and FAIL as words.
+10. Open values: the spike keeps the multiplexer only if either end can open streams (yamux by default, a new dependency); Ed25519 signatures; no cut-off budget until granted; 24 hour grants; action log keeps 10,000 events; in remote mode tokens keep working 6 hours into a cut (at least the grant life).
+11. Before a planned take-home, grants drop to 15 minutes, so the fence waits 15 minutes at most.
+12. A test that a sealed secret for sandbox A cannot open as sandbox B.
+
+Stakes: without values, these stay open and each build PR would have to decide them alone.
+
+Recommendation: A, because each value is the safe default with its own test, and you can still name any item under Other to change it.
+
+Note: options differ in kind, not coverage — no completeness score.
+
+Pros / cons:
+A) ✅ Closes 12 open items in one step, each with a test. ✅ You can still name exceptions. ❌ Twelve values approved together, without a separate look at each.
+B) ✅ A separate look at each value. ✅ Same work in the end. ❌ Twelve more questions.
+C) ✅ No new commitment now. ✅ Values can wait for the build PRs. ❌ Each PR decides alone, and the report keeps 12 open items.
+
+Net: A.
+Header: Defaults
+Options:
+A) Approve all 12 (recommended)
+Write each value and its test into the plan as listed. Effort human L / CC M across the 12, risk low. ✅ Closes 12 items, each with a test. ✅ Name exceptions under Other. ❌ Approved together, not one by one.
+B) One by one
+Ask a separate question for each of the 12, in the order listed. Same work in the end. ✅ A separate look at each. ✅ Same result if you agree. ❌ Twelve more questions.
+C) Leave pending
+Change nothing; the 12 stay open items in the report for the build PRs. Zero work now (effort S), risk medium. ✅ No new commitment. ✅ Can wait. ❌ Each PR decides alone.
+
+State: approved
+Actual answer: A, "Approve all 12 (recommended)" (D26 answer, 2026-12-19)
+Accepted scope: the 12 values and tests in the grid, written as the "Engineering defaults (ER6, D26)" table in Section 6 with the phase each lands in; Phase 1 item 1 names the spike's pass rule; Phase 3 item 4 names the 6 h remote default; notes at the top of 12.4 and 12.5 point here; five failure-mode rows in 12.5 updated. Carried: the register op as one decision function with table tests.
+History: none
+
+### ER7: Which nodes hold the link to the cell (design-twice)
+Finding: Section 1 (Architecture) design-twice, INFORMATIONAL, confidence 7/10, plan Phase 1 items 1-4 (lines 431-460), reviewer: Claude (engineering review).
+Plan baseline: Phase 1 item 1: "The node dials each control endpoint over TLS with its node certificate, then opens a multiplexed session"; item 2: `PeerDialMember` opens "a stream on that node's session"; item 3: "Node-to-orchestrator calls ride the same session"; item 4: membership from links. Approved as part of the plan (CEO-D10 document approval). D4 (every connection starts in the customer's network, one port, 443) stays in every option. ER6 items 1-2 (D26) stay as approved.
+Runtime evidence: gateways already reach workers inside the data plane for every forwarded call (`pkg/api/clusterroute/forward.go:49-51`, the one owner-forward path); `PeerDialMember` is the one dial seam for peers (`internal/cluster/agent.go:480`, `client.go:550`); the existing node-pinned mTLS runs inside whatever connection carries it (plan Phase 1 item 2).
+Second shape (sketch):
+
+```go
+// Gateway side: the only WAN link.
+type LinkRelay interface {
+    // Serve carries a worker's stream to the cell over this gateway's session.
+    Serve(ctx context.Context, worker NodeID, stream net.Conn) error // not implemented
+}
+// Cell side: PeerDialMember for a worker opens a stream on any linked
+// gateway's session; the gateway dials the worker on the LAN.
+func dialViaGateway(ctx context.Context, worker Member) (net.Conn, error) // not implemented
+```
+
+Comparison grid:
+
+| Commitment | Source or approval | Current | A | B |
+|---|---|---|---|---|
+| Who opens WAN link sessions | plan Phase 1 item 1 (CEO-D10) | every node, to each control endpoint | gateways only | every node (unchanged) |
+| How the cell reaches a worker | Phase 1 item 2 | a stream on the worker's own session | a stream on a linked gateway's session; the gateway dials the worker in the data plane, as forwarding does today; node-pinned mTLS runs end to end inside | unchanged |
+| How a worker reaches the cell | Phase 1 item 3 | its own session | through a gateway (workers dial the gateway Service in the data plane) | unchanged |
+| WAN sessions per data plane | none | about 6,000 at 2,000 workers x 3 endpoints [estimated] | gateways x 3, about 9 with 3 gateways [estimated] | about 6,000 |
+| Workers need a route to Aerol | D4 | yes | no: only gateways leave the network | yes |
+| D4, ER6 items 1-2 | approved (D4, D26) | as approved | unchanged values; far fewer sessions to limit | unchanged |
+| Gateway load | none | API traffic | plus control traffic for its workers (capacity pushes: 2,000 workers x 3 orchestrator nodes every 5 s = 1,200 a second, about 400 per gateway with 3 gateways [estimated]) | unchanged |
+| A gateway restart | none | its API calls move to other gateways | also: its workers re-home to another gateway in seconds, inside the proposed 120 s remote grace (Phase 3 item 3) | unchanged |
+| Membership from links (Phase 1 item 4) | approved | a worker is linked when its own session is alive | a worker is linked while its capacity pushes arrive through any linked gateway | unchanged |
+| New tests | follows the pick | Phase 1 list | a worker with no route to Aerol links through a gateway; a gateway restart re-homes its workers with no failed rollout step; a gateway cannot pose as a worker (mTLS end to end) | Phase 1 list |
+| Effort and risk | none | none | human L / CC M (link code on gateways only, plus the relay), risk medium | human L / CC M, risk medium |
+| Other rows | ER1-ER6 approved | approved | unchanged | unchanged |
+
+Depth: A hides the WAN (redial, backoff, SNI, flood limits) behind one module on gateways and leaves workers with a data-plane dial they already have; B puts that behavior on every node.
+
+Question D27:
+D27 — ER7: Should only gateways hold the link to Aerol, with workers reaching the cell through them?
+
+Project: managed sandbox plane plan (PR #1900), engineering review.
+
+ELI10: Today the plan has every node, workers included, dial Aerol's cell on port 443 (Phase 1 item 1). With 2,000 workers and 3 orchestrator nodes, that is about 6,000 internet connections per customer, and every worker needs a route out to Aerol. The other way: only gateways dial Aerol. When the cell needs a worker, it sends the call through a gateway, which reaches the worker inside the customer's network, as gateways already do for every forwarded call today. The worker's own certificate check still runs end to end, so a gateway cannot pretend to be a worker. Then a customer opens the internet route only for its few gateways.
+
+Stakes: this decides how many connections cross the internet and which machines need a route to Aerol; it is easy to change before Phase 1 is built, hard after.
+
+Recommendation: A, because it cuts internet links from thousands to about nine per customer, lets workers stay off the internet, and puts all link code in one place.
+
+Note: options differ in kind, not coverage — no completeness score.
+
+Pros / cons:
+A) ✅ About 9 internet links instead of about 6,000; reconnect storms and floods shrink with it. ✅ Workers need no route to Aerol, which helps the customer's security review. ❌ Gateways carry control traffic, and a gateway restart briefly re-homes its workers.
+B) ✅ Already in the approved plan; no redesign. ✅ No extra hop for control calls. ❌ Every worker needs a route to Aerol, and the link endpoint must handle thousands of connections per customer.
+
+Net: A.
+Header: Link shape
+Options:
+A) Gateways relay (recommended)
+Only gateways dial Aerol; the cell reaches a worker through any linked gateway, and workers reach the cell the same way. mTLS stays end to end. Three new tests. Effort human L / CC M, risk medium. ✅ About 9 internet links per customer. ✅ Workers stay off the internet. ❌ Gateways carry control traffic.
+B) Every node dials
+Keep Phase 1 as written: each node dials each control endpoint. Effort human L / CC M, risk medium. ✅ Already approved. ✅ No extra hop. ❌ Every worker needs a route to Aerol; thousands of links per customer.
+
+State: approved
+Actual answer: A, "Gateways relay (recommended)" (D27 answer, 2026-12-19)
+Accepted scope: Phase 1 items 1-4: only gateways dial the cell; the cell reaches a worker through any linked gateway's session; workers reach the cell through a gateway; mTLS end to end; a worker is linked while its pushes arrive through any gateway; three new tests. 5.3 link row, the 5.1 picture's link label and the preflight's egress check say gateways only. ER6 values unchanged.
+History: none
+
+### ER8: Three red-flag fixes from the architecture screen
+Finding: Section 1 (Architecture) red-flag screen, INFORMATIONAL, confidence 8/10, reviewer: Claude (engineering review).
+Why one question: the same batching the user approved for ER6 (D26). The three fixes are independent; the answer can approve all, go one by one, or name exceptions.
+Plan baseline:
+1. Hand-synced list (flag 8). Three lists of the same admin and peer routes, each with its own route test: the node's route wall, 4d (plan line 714, "a node accepts an orchestrator principal only on an allow-list of routes"); the action-log call list, 4g (line 743, "Calls covered: rollout steps, drain, cordon, evacuate, ..."; test at line 779); the fleet-ticket route list, Phase 5 item 6 (line 901, "A cell takes a fleet ticket only on a fixed list of routes"; test at line 916). A new route added to one list and not the others passes its own test.
+2. Two ways to do one task (flag 6). Phase 1 item 6 (line 467-469): remote nodes push capacity; "Keep the pull for flat clusters". Two feeds into the capacity lease.
+3. Information leakage (flag 2). ER1's placement record (Phase 3 item 6, line 611) is made by the gateway, carried in the create, a gossip broadcast and a worker's answer, checked by every gateway and read by the register op: five places that could each encode or check it their own way.
+Runtime evidence: remote capacity already has one write point, `capacityLeaseCache.setReported` (`internal/cluster/capacity_lease.go:348`); the lease rules live in that file (`:15-40`).
+Comparison grid:
+
+| # | Item | Current | A (approve all) | B (one by one) | C (leave as is) |
+|---|---|---|---|---|---|
+| 1 | Route lists | three lists, three tests | one route table in code: one row per admin or peer route, with who may call it (customer admin, fleet ticket, orchestrator peer on a node), whether it writes an action-log event, and whether it is a sandbox data route. The 4d wall, the 4g event check and the ticket check all read it. One test walks every mux and fails on a route with no row. The plan keeps one list and the three places point to it | asked alone | unchanged |
+| 2 | Capacity feeds | push for remote, pull for flat | both feeds write through `setReported`; lease rules stay only in `capacity_lease.go`; the mode picks the feed at boot in one place; one table test runs the lease rules over both feeds | asked alone | unchanged |
+| 3 | Placement record | carried and checked in five places | one package owns the record type, `Sign` and `Verify`; the create, gossip and worker answer carry its bytes unchanged; the register op calls `Verify` too. One test: a record that `Verify` accepts in one place is accepted in all, and a changed byte is refused in all | asked alone | unchanged |
+| - | Effort and risk | none | human M / CC S, risk low (fewer moving parts) | same work, three more questions | zero work now (effort S), risk medium |
+| - | ER1-ER7 | approved | unchanged | unchanged | unchanged |
+
+Question D28:
+D28 — ER8: Approve three fixes that keep one copy of each rule?
+
+Project: managed sandbox plane plan (PR #1900), engineering review.
+
+ELI10: The plan writes the same thing in more than one place three times. A future change that edits one copy and not the others would pass its own test and break the rule.
+1. The list of admin routes appears three times: which routes the cell may call on a node, which routes write to the customer's action log, and which routes accept Aerol's fleet ticket. Fix: one table in code with all three facts per route, and one test that fails if any route has no row.
+2. Capacity arrives two ways: pushed from remote nodes, pulled in normal clusters. Fix: both write through the one function that already stores it, so the lease rules exist once.
+3. The signed placement record from ER1 is handled in five places. Fix: one package makes and checks it; everyone else passes its bytes along.
+
+Stakes: without these, a route added in one list but not another could let Aerol's ticket reach a route it should not, or skip the customer's action log.
+
+Recommendation: A, because each fix removes a copy rather than adding code, and each comes with one test that fails when the copies drift.
+
+Note: options differ in kind, not coverage — no completeness score.
+
+Pros / cons:
+A) ✅ One copy of each rule, so a new route cannot miss the log or the ticket check. ✅ Smaller code and fewer tests than three separate lists. ❌ Three fixes approved together, without a separate look at each.
+B) ✅ A separate look at each fix. ✅ Same result if you agree with all three. ❌ Three more questions.
+C) ✅ No change to the plan. ✅ Each list stays next to its own feature. ❌ Copies can drift, and a drift in the route lists is a security gap.
+
+Net: A.
+Header: One copy
+Options:
+A) Approve all 3 (recommended)
+One route table with one test; both capacity feeds through setReported; one package for the placement record. Effort human M / CC S, risk low. ✅ One copy of each rule. ✅ Name exceptions under Other. ❌ Approved together.
+B) One by one
+Ask a separate question for each of the three, in the order listed. Same work in the end. ✅ A separate look at each. ✅ Same result if you agree. ❌ Three more questions.
+C) Leave as is
+Keep the three route lists, two capacity paths and five record handlers as written. Zero work now (effort S), risk medium. ✅ No plan change. ✅ Lists stay next to features. ❌ Copies can drift.
+
+State: approved
+Actual answer: A, "Approve all 3 (recommended)" (D28 answer, 2026-12-19)
+Accepted scope: 4d gains the one route table and its single test; 4g and Phase 5 item 6 point their route tests to it; Phase 1 item 6 routes both capacity feeds through `setReported` with one table test; Phase 3 item 6 gives the placement record one owning package with `Sign` and `Verify`.
+History: none
+
+### ER9: One signing helper, with a kind tag in every signature
+Finding: Section 2 (Code quality), shared code and an error gap, INFORMATIONAL, confidence 7/10, reviewer: Claude (engineering review).
+Plan baseline: one customer data-ring key signs four kinds of object: key-set entries (4b, plan line 705, "carries a signature by the customer-held data-ring key that 4i uses"), token records (4i, line 864), sign-in approvals (4i, line 870) and the take-home abort (ER4, line 1105, "an abort signed with the customer's 4i key"). The gateway's 4b signer signs sandbox tokens and now placement records (ER1). Fleet tickets are signed in KMS and checked on the cell (ER2). The plan never says a signature names what kind of object it covers, so a valid signature on one kind could be offered as another if a parser is lenient. ER8 (D28) already gives the placement record one owning package with `Sign` and `Verify`.
+Runtime evidence: two first-party signers exist with their own wire formats: `rootswap.Sign` / `VerifyFor` (`internal/rootswap/rootswap.go:165-215`, a manifest plus a base64 signature file, checked against a key list) and the sandbox token (`pkg/sandboxtoken/sandboxtoken.go:368`, `:411`, `kid.payload.sig`). AWS KMS signs Ed25519 (`ECC_NIST_EDWARDS25519`, `ED25519_SHA_512` with `MessageType: RAW`; https://docs.aws.amazon.com/kms/latest/developerguide/symm-asymm-choose-key-spec.html).
+Shared-code accounting (A): helper `Sign(s crypto.Signer, kind string, payload []byte)` and `Verify(keys KeySet, kind string, signed []byte)` in the package ER8 already makes; the signed bytes start with a fixed version and the kind. Proposed callers (assumptions, not code yet): 4b key-set entries, 4i token records, 4i sign-in approvals, ER4 abort, ER1 placement records, ER2 ticket checks on the cell. Existing callers `rootswap` and `sandboxtoken` stay as they are: their wire formats are fixed contracts and moving them gains nothing. `crypto.Signer` covers a sealed in-memory key, KMS and Vault. Estimated: implementation lines removed 0, added about 120 instead of about 210 for six copies, saved about 90; with tests, one shared contract test (about 80) instead of six near-copies (about 240), total saved about 250 [estimated]. Blast radius: a bug in `Verify` reaches every kind, so its contract test covers wrong kind, wrong key, a changed byte, empty and truncated input.
+Comparison grid:
+
+| Commitment | Source or approval | Current | A | B | C |
+|---|---|---|---|---|---|
+| Kind named in every signature | pending (ER9) | not stated | yes, in the shared helper | yes, each kind adds its own | no |
+| Code for six signed kinds | pending (ER9) | not stated | one helper in the ER8 package | six separate sign and verify paths | six separate paths |
+| ER8 placement-record package | approved (D28) | one package for the record | the same package, now for all six kinds | unchanged | unchanged |
+| `rootswap`, `sandboxtoken` | existing code | unchanged | unchanged | unchanged | unchanged |
+| KMS ticket algorithm | approved Ed25519 (ER6 item 10, D26), KMS key (ER2, D21) | Ed25519 | `ED25519_SHA_512`, `MessageType: RAW` (pure Ed25519, what Go's `ed25519.Verify` checks) | same | same |
+| Tests | follows the pick | per-kind tests | one shared contract test (wrong kind, wrong key, changed byte, empty, truncated) plus one row per kind | a cross-kind refusal test per kind | per-kind tests only |
+| Effort and risk | none | none | human M / CC S, risk low | human M / CC M, risk low | zero new work (effort S), risk medium |
+
+Question D29:
+D29 — ER9: Should every signature name what it signs, through one shared helper?
+
+Project: managed sandbox plane plan (PR #1900), engineering review.
+
+ELI10: The customer's key signs four different things: key lists, API tokens, sign-in changes and the take-home abort. The gateway key signs sandbox tokens and the new placement records. The plan never says a signature says which kind of thing it covers. If one does not, a signature made for one thing could, with a careless check, be accepted for another. The fix is to put the kind name inside what gets signed and check it on the way in. Doing that in one small shared helper, in the package ER8 already creates, means it cannot be forgotten in one place. The two signers the code has today keep their own formats.
+
+Stakes: a signature accepted for the wrong kind would let one approved object stand in for another, for example a token record taken as a key-list entry.
+
+Recommendation: A, because the kind check then lives in one place with one test, and it is also less code than six separate copies.
+
+Completeness: A=10/10, B=8/10, C=5/10.
+
+Pros / cons:
+A) ✅ The kind check cannot be left out of one signed kind. ✅ About 250 fewer lines than six copies, counting tests [estimated]. ❌ A bug in the helper reaches every signed kind, so its own test must be thorough.
+B) ✅ Each kind's code stays next to its feature. ✅ Each kind still checks its name. ❌ Six copies, and a new kind can forget the check.
+C) ✅ No change to the plan. ✅ No shared code to own. ❌ Nothing stops a signature for one kind from being accepted as another.
+
+Net: A.
+Header: Signing
+Options:
+A) One helper + kind (recommended)
+One `Sign` and `Verify` in the ER8 package; every signature covers a version and the kind name; six kinds use it; rootswap and sandbox tokens unchanged. One contract test. Effort human M / CC S, risk low. ✅ Check in one place. ✅ Less code. ❌ Helper bug reaches all kinds.
+B) Kind in each copy
+Each signed kind adds the kind name itself and has its own cross-kind test; no shared helper. Effort human M / CC M, risk low. ✅ Code stays by its feature. ✅ Names checked. ❌ Six copies can drift.
+C) As written
+No kind name, no helper. Zero new work (effort S), risk medium. ✅ No plan change. ✅ Nothing shared. ❌ A signature can be taken for another kind.
+
+State: approved
+Actual answer: A, "One helper + kind (recommended)" (D29 answer, 2026-12-19)
+Accepted scope: 4b gains "One signing helper": `Sign` and `Verify` with a version and kind name in the signed bytes, in the ER8 package, used by six kinds; `rootswap` and sandbox tokens unchanged; one contract test plus a row per kind. Phase 3 item 6 points to it. Correction applied in every option: KMS tickets use `ED25519_SHA_512` with `MessageType: RAW` (Phase 5 item 6, ER6 item 10).
+History: none
+
+### ER10: A reference model test for the cut-off flow
+Finding: Section 3 (Tests), stateful-system check, INFORMATIONAL, confidence 7/10, reviewer: Claude (engineering review).
+Plan baseline: the cut-off flow (Phase 3 items 1 and 6: brake, budget shares, cut-off creates, the journal, the register op) is tested by per-branch table tests, the register op's table test per branch (ER6, carried), "both apply orders", and lab cuts of 1 min, 10 min and 1 h (ER6 item 8, D26). Approved behavior it must keep: one copy per id and a placed row wins (CEO-D7, ER5); shares never exceed the grant (CEO-D7); nothing orphaned or moved while the brake holds except a manual release (D8, ER3); deleted in a cut stays deleted (ER6 item 5); one audit event per registration outcome; no call routed on an unsigned claim (ER1). The plan does not say how these hold when events interleave.
+Runtime evidence: none yet; the injected clock is approved (ER6 item 8), so virtual-time runs need no new seam.
+Comparison grid:
+
+| Commitment | Source or approval | Current | A | B |
+|---|---|---|---|---|
+| Invariants written down | follows approved rows above | spread across Phase 3 | the six invariants listed once next to the register op | unchanged |
+| Reference model | pending (ER10) | none | a small model of ids, shares, journal and placed rows (a few hundred lines, test-only), checked against the real code after every step | none |
+| Interleavings on the injected clock | pending (ER10) | lab cuts, both apply orders | (a) two gateways create one id while the grant expires; (b) a client cancels and retries through another gateway while the link returns mid-registration; (c) steady cut-off creates while the journal drains 100 rows per op, and the journal still empties; (d) a worker restart mid-journal and a leader change mid-registration | unchanged |
+| Failing traces | pending (ER10) | none | shrunk to the shortest run and kept as permanent table rows | none |
+| Approved tests | approved (CEO-D7, ER1, ER5, ER6) | as approved | unchanged | unchanged |
+| Effort and risk | none | none | human M / CC S, risk low | zero new work (effort S), risk medium |
+
+Question D30:
+D30 — ER10: Add a model-based test for the cut-off flow?
+
+Project: managed sandbox plane plan (PR #1900), engineering review.
+
+ELI10: During a cut, many things can happen in any order: two gateways try the same create, the grant runs out, a client gives up and retries, the link comes back halfway through registration, a worker restarts. The plan tests each piece and runs timed lab cuts, but nothing checks the rules when these happen in odd orders. The extra test keeps a tiny, simple copy of the rules (a "model") and runs thousands of random orders on the fake clock, checking after every step that the real code agrees with the model: one copy per sandbox, no budget overspend, nothing moved while the brake holds, deleted stays deleted. Any failure is shrunk to its shortest form and kept as a permanent test.
+
+Stakes: order bugs in this flow lose or duplicate customer sandboxes and are very hard to find in a lab.
+
+Recommendation: A, because the cut-off flow is the most order-sensitive part of the plan, and the fake clock it needs is already approved.
+
+Completeness: A=10/10, B=7/10.
+
+Pros / cons:
+A) ✅ Finds order bugs that per-branch tests and lab cuts miss. ✅ Each bug found stays as a short permanent test. ❌ A test-only model to keep in step with the real rules.
+B) ✅ No new test code to own. ✅ The approved tests still cover each branch. ❌ Bugs that need an odd order of events can reach customers.
+
+Net: A.
+Header: Model test
+Options:
+A) Add model test (recommended)
+Write the six rules once; a small test-only model; random orders on the injected clock covering the four cases; failures kept as table rows. Effort human M / CC S, risk low. ✅ Finds order bugs. ✅ Keeps them as tests. ❌ A model to maintain.
+B) Approved tests only
+Keep per-branch table tests and the lab cuts as approved. Zero new work (effort S), risk medium. ✅ Nothing new to own. ✅ Each branch still tested. ❌ Order bugs can slip through.
+
+State: approved
+Actual answer: A, "Add model test (recommended)" (D30 answer, 2026-12-19)
+Accepted scope: Phase 3 gains a "Model test" paragraph after its test list: the six rules written once next to the register op, a test-only model on the injected clock, random orders covering the four cases, failing runs shrunk and kept as table rows. No production seam beyond the approved injected clock.
+History: none
+
+### ER11: Limit where the gateway relay can dial
+Finding: Outside voice (Claude subagent, native fallback) finding 1, High; checked by the parent reviewer: confirmed. INFORMATIONAL in this review's scale, confidence 8/10, plan Phase 1 item 2 (line 441-447).
+Plan baseline: ER7 (D27) approved "the cell reaches a worker through any linked gateway's session; that gateway dials the worker inside the data plane". The plan does not say who picks the address and port. If the cell sends an address, a customer gateway would open raw TCP to any host in the customer's network (cloud metadata, databases, the Kubernetes API); the worker's mTLS protects only workers. 5.4 says Aerol cannot reach the customer's data; the threat table has no row for this.
+Runtime evidence: the internal mTLS port is 7002 (plan Section 3 ports, line 70); gateways already see workers in data-plane gossip (Phase 3 item 2, the witness, line 547).
+Comparison grid:
+
+| Commitment | Source or approval | Current | A | B | C | D |
+|---|---|---|---|---|---|---|
+| What the cell sends to open a relay stream | pending (ER11) | not stated | a node id only | unchanged | unchanged until checked | unchanged; row stays open |
+| How the gateway finds the target | pending (ER11) | not stated | from its own data-plane gossip: a worker it sees alive, its internal address, port 7002 only | not stated | not stated | not stated |
+| What the gateway refuses | pending (ER11) | nothing stated | an unknown id, a non-worker role, a dead worker, any other port or any raw address; counted, alerted (R2) | nothing | nothing | nothing |
+| Threat table | pending (ER11) | no row | new row T9: "Aerol uses the relay to reach other hosts in the customer network": Yes (ER11) | no row | no row | no row |
+| ER7 (D27) | approved | gateways relay | unchanged | unchanged | unchanged | unchanged |
+| Tests | follows the pick | none | a relay request for a raw address, another port, a gateway id, an unknown id and a dead worker is refused; a request for a live worker works | none | none | none |
+| Effort and risk | none | none | human S / CC S, risk low | zero new work (effort S), risk high | zero now (effort S), risk medium; a check first | zero now (effort S), risk high |
+
+Question D31:
+D31 — ER11: Should the gateway relay only dial live workers it finds itself, on the internal port?
+
+Project: managed sandbox plane plan (PR #1900), engineering review.
+
+ELI10: With the relay you approved (D27), Aerol's cell asks a customer gateway to open a connection to a worker. The plan never says who chooses the address. If the cell could name any address, a break-in at Aerol could make the customer's gateway connect to anything in the customer's network: databases, the cloud metadata service, the Kubernetes API. The fix: the cell may send only a worker's id. The gateway looks that id up in its own list of live workers and connects only to that worker's internal port. Anything else is refused and counted.
+
+Stakes: without it, the relay is a door from Aerol into the customer's network, which breaks the main BYOC promise.
+
+Recommendation: A, because it closes that door with a small check on the gateway and keeps the relay you approved.
+
+Note: options differ in kind, not coverage — no completeness score.
+
+Pros / cons:
+A) ✅ Aerol can reach only live workers on their internal port, nothing else. ✅ Small check, one test, no change to the relay design. ❌ A worker the gateway has not seen yet in gossip cannot be reached until it has.
+B) ✅ No change to the plan text. ✅ Nothing extra in the relay. ❌ The relay may reach any host in the customer's network.
+C) ✅ Lets someone check the gateway code path first. ✅ No commitment yet. ❌ The gap stays open while it is checked.
+D) ✅ Keeps this review short. ✅ The build PR can decide. ❌ A security gap is left to whoever builds the relay.
+
+Net: A.
+Header: Relay limit
+Options:
+A) Apply this change (recommended)
+The cell sends only a node id; the gateway dials only a live worker from its own gossip, on port 7002; anything else is refused, counted and alerted; threat row T9; one test. Effort human S / CC S, risk low. ✅ No door into the network. ✅ Small. ❌ Unseen workers wait for gossip.
+B) Keep current value
+Leave Phase 1 item 2 as written, with no stated limit. Zero new work (effort S), risk high. ✅ No plan change. ✅ Simpler relay. ❌ Relay may reach any host.
+C) Investigate before choosing
+Check how the relay would be built before deciding. Zero work now (effort S), risk medium. ✅ Facts first. ✅ No commitment. ❌ Gap stays open meanwhile.
+D) Defer this proposed change only
+Leave this row open for the build PR. Zero work now (effort S), risk high. ✅ Shorter review. ✅ Build PR decides. ❌ Security gap handed on.
+
+State: approved
+Actual answer: A, "Apply this change (recommended)" (D31 answer, 2026-12-19)
+Accepted scope: Phase 1 item 2 gains "Relay limit": node id only from the cell; the gateway dials only a live worker from its own gossip on port 7002; refusals counted and alerted. Phase 1 tests gain the refusal test. Threat row T9 added.
+History: none
+
+### ER12: How workers join and reach the cell through the relay
+Finding: Outside voice (Claude subagent, native fallback) findings 2, 3 and 6, High and Medium; checked by the parent reviewer: confirmed. INFORMATIONAL in this review's scale, confidence 8/10, plan Phase 1 items 3-5 (lines 449-475).
+Plan baseline: ER7 (D27) made workers reach the cell through gateways and counted a worker "linked while its capacity pushes arrive through any linked gateway". Three gaps follow. (1) The cell's internal listener refuses a peer it does not already see alive, so a new worker, or one whose lease ran out in a long cut, can never send the first push that would make it alive. (2) Phase 1 item 5 still says admission "waits for the joiner's first link", and workers hold no link. (3) Phase 1 item 3 does not say how a gateway knows which orchestrator node a worker's stream is for (with mTLS end to end it cannot read the request), or how a worker learns the orchestrator list and the leader.
+Runtime evidence: the authorizer is `m, ok := gn.lookupMember(nodeID); return ok && m.Alive` (`internal/cluster/client.go:411-413`), and a refused peer gets `http.Error(w, PeerNotInMembershipMessage, http.StatusForbidden)` (`internal/cluster/internal_server.go:204-207`); `controlPlaneMembers` reads the gossip member index (`internal/cluster/agent.go:2056-2061`); gateways already report the workers their gossip sees alive (the witness, Phase 3 item 2, line 547).
+Comparison grid:
+
+| Commitment | Source or approval | Current | A | B | C | D |
+|---|---|---|---|---|---|---|
+| When the cell counts a worker as linked | ER7 (D27) | while its pushes arrive | while any linked gateway reports it alive in data-plane gossip, using the witness report (Phase 3 item 2), which then carries node id, role and internal address | unchanged | unchanged until checked | unchanged; row stays open |
+| Authorizer on the cell | Phase 1 item 4 | gossip alive or link alive | gossip alive, link alive, or reported alive by a linked gateway; the worker's certificate (role SAN, deny list) is still checked on every stream | unchanged | unchanged | unchanged |
+| Worker admission (Phase 1 item 5) | approved text, stale after ER7 | the first link | for workers: the first gateway report of the worker, then its first stream with a valid certificate; gateways: the first link, as written | unchanged | unchanged | unchanged |
+| Routing a worker's stream | Phase 1 item 3 | not stated | the stream starts with one routing line before TLS, naming the orchestrator node id or "leader"; the gateway sends it on that node's session | not stated | not stated | not stated |
+| How a worker finds the orchestrators | Phase 1 item 4 | linked orchestrator nodes (workers hold no link) | a gateway endpoint serves the cell's member list and the current leader from the link hello; it replaces the gossip index in `controlPlaneMembers` on remote workers; create-path call-out (CLAUDE.md) | not stated | not stated | not stated |
+| ER7, ER11 | approved (D27, D31) | as approved | unchanged | unchanged | unchanged | unchanged |
+| Tests | follows the pick | none | a new worker joins and gets its first placement; a worker whose lease ran out in a long cut comes back; a worker's write reaches the leader through any gateway; a leader change while a stream is open | none | none | none |
+| Effort and risk | none | none | human M / CC M, risk medium | zero new work (effort S), risk high | zero now (effort S), risk high | zero now (effort S), risk high |
+
+Question D32:
+D32 — ER12: Should gateways vouch for workers, and route their calls, so workers can join and reach the cell?
+
+Project: managed sandbox plane plan (PR #1900), engineering review.
+
+ELI10: After D27, workers talk to Aerol's cell only through gateways. The cell today accepts a call only from a node it already sees alive, so a new worker could never make its first call: it would be refused before anyone knew it was alive. The fix uses something the plan already has: gateways report which workers they see alive. The cell treats a worker that a gateway reports as alive as allowed, and still checks the worker's own certificate on every call. Two smaller holes close with it: the join step names the gateway report as the trigger for workers, and each worker call starts with one short line saying which orchestrator node it is for, so the gateway knows where to send it. Workers ask a gateway for the list of orchestrator nodes and the current leader.
+
+Stakes: without it, no new worker can join a BYOC data plane, and a worker cut off for a long time can never come back.
+
+Recommendation: A, because it reuses the gateway report the plan already has and keeps every certificate check.
+
+Note: options differ in kind, not coverage — no completeness score.
+
+Pros / cons:
+A) ✅ New and returning workers can join; nothing new to trust, since the worker's certificate is still checked. ✅ Reuses the gateway report from Phase 3 item 2. ❌ Adds a routing line and a member-list endpoint on gateways.
+B) ✅ No change to the plan. ✅ No new gateway endpoint. ❌ Workers cannot join or come back.
+C) ✅ Lets the Phase 1 spike try it first. ✅ No commitment yet. ❌ Phase 1 cannot finish until this is decided.
+D) ✅ Keeps this review short. ✅ The Phase 1 PR can decide. ❌ The core join path is left open.
+
+Net: A.
+Header: Worker join
+Options:
+A) Apply this change (recommended)
+Gateways' witness reports carry each live worker; the cell allows a reported worker and still checks its certificate; worker admission waits for that report; one routing line per worker stream; a gateway endpoint serves the orchestrator list and leader. Four tests. Effort human M / CC M, risk medium. ✅ Workers can join. ✅ Reuses the witness. ❌ More on gateways.
+B) Keep current value
+Leave Phase 1 items 3-5 as written. Zero new work (effort S), risk high. ✅ No plan change. ✅ No new endpoint. ❌ Workers cannot join.
+C) Investigate before choosing
+Try it in the Phase 1 spike first, then decide. Zero work now (effort S), risk high. ✅ Facts first. ✅ No commitment. ❌ Phase 1 blocked meanwhile.
+D) Defer this proposed change only
+Leave this row open for the Phase 1 PR. Zero work now (effort S), risk high. ✅ Shorter review. ✅ PR decides. ❌ Join path left open.
+
+State: approved
+Actual answer: A, "Apply this change (recommended)" (D32 answer, 2026-12-19)
+Accepted scope: Phase 1 item 3 gains the routing line and the gateway endpoint for the orchestrator list and leader (create-path call-out); item 4 counts a worker linked while a linked gateway reports it alive, the authorizer accepts that and still checks the certificate; item 5 names the gateway report as the worker admission trigger; four tests added to the Phase 1 list. The witness report (Phase 3 item 2) carries node id, role and internal address.
+History: none
+
+### ER13: Five smaller fixes from the outside voice and Section 4
+Finding: Outside voice (Claude subagent, native fallback) findings 4, 5, 7 and 9, plus Section 4's KMS quota finding; checked by the parent reviewer: confirmed, smaller than ER11-ER12. INFORMATIONAL, confidence 6-7/10. Outside finding 8 (trial cost) is already covered: Phase 6 item 6 makes a trial paid by raising the server count from 1 to 3 (plan lines 1017-1036), and the cost row is at line 1292.
+Why one question: the same batching the user approved for ER6 (D26) and ER8 (D28); the answer can apply all, go one by one, or name exceptions under Other.
+Plan baseline and evidence, per item:
+1. Inner sessions (finding 4). With mTLS end to end (ER7), each orchestrator node still holds one inner TLS session per worker, about 6,000 at 2,000 workers [estimated]; an orchestrator restart re-handshakes all of its workers, and one TCP connection per gateway and orchestrator node can stall many workers' pushes on one loss burst at 40 ms. The spike (Phase 1 item 0) measures create latency only. The capacity lease TTL is at least 15 s (`internal/cluster/capacity_lease.go:15-40`).
+2. Control before API (finding 5). Gateways carry the API edge, preview, SSH, the signer and now the control relay (ER7); nothing reserves room for control streams, so an API flood could delay pushes and witness reports and make workers look dead together.
+3. Re-check after the spike (finding 7). ER1, ER5, ER7, ER10 and ER12 rest on a relay hop and a transport the spike has not measured yet.
+4. Gateway compromise (finding 9). A broken-into gateway holds the signer (4b), the placement-record key (ER1), the relay (ER7) and the API edge; the threat table has no row for it.
+5. KMS quota (Section 4). One KMS Sign per cell per fleet action; the ECC quota is 1,000 a second per region, shared and adjustable (https://docs.aws.amazon.com/general/latest/gr/kms.html).
+Comparison grid:
+
+| # | Item | Current | A (apply all) | B (keep) | C (one by one) | D (defer) |
+|---|---|---|---|---|---|---|
+| 1 | Inner sessions | not measured | the spike also measures inner TLS handshakes when an orchestrator node restarts behind 3 gateways, and push delay under 1 % loss at 40 ms; pass if pushes stay inside the lease TTL and no brake trips; inner sessions redial with the ER6 item 2 jitter; if the stall fails, use more than one TCP connection per gateway and orchestrator node | unchanged | asked alone | open |
+| 2 | Control before API | not stated | relay streams use their own listener and a reserved stream budget; gateway overload sheds API calls (503) first, never relay streams; lab test: an API and preview flood on gateways leaves pushes and witness reports on time | unchanged | asked alone | open |
+| 3 | Re-check gate | not stated | M1 exit adds: re-check ER1, ER5, ER7, ER10 and ER12 against the spike numbers before Phase 3 item 6 and Phase 4 builds start; a failed pass rule reopens them | unchanged | asked alone | open |
+| 4 | Gateway compromise | no threat row | threat row T10: a broken-into gateway is a full data-plane compromise; the customer's admin puts its certificate on the deny list and rotates the signer; the BYOC docs page says so | unchanged | asked alone | open |
+| 5 | KMS quota | not stated | the fleet manager paces KMS Sign calls under the region's ECC quota, retries throttled calls with backoff, and alerts on throttling; a region-wide action spreads over seconds | unchanged | asked alone | open |
+| - | Effort and risk | none | human M / CC S, risk low | zero new work (effort S), risk medium | same work, five more questions | zero now (effort S), risk medium |
+| - | ER1-ER12 | approved | unchanged | unchanged | unchanged | unchanged |
+
+Question D33:
+D33 — ER13: Apply five smaller fixes as one list?
+
+Project: managed sandbox plane plan (PR #1900), engineering review.
+
+ELI10: The outside reviewer and the performance check found five smaller gaps. Each has one safe fix.
+1. The first week's test (the spike) also measures what happens when an Aerol node restarts and thousands of workers reconnect through the gateways, and whether a lossy network stalls worker reports for too long.
+2. Gateways keep room for the relay: if a gateway is overloaded, it drops API calls first, never the control calls that keep workers counted alive.
+3. After the spike, recheck the relay and cut-off designs against its numbers before building them; a failed check reopens them.
+4. A new threat row says plainly that a broken-into gateway means the whole data plane is compromised, and how the customer cuts it off.
+5. Aerol's fleet manager paces its KMS signing so a big action across many customers stays under AWS's limit of 1,000 signs a second per region.
+
+Stakes: each is small alone; together they decide whether the relay holds up under load and whether the plan is honest about gateway risk.
+
+Recommendation: A, because each fix is small, has its own test or check, and none changes an approved decision.
+
+Note: options differ in kind, not coverage — no completeness score.
+
+Pros / cons:
+A) ✅ Closes five gaps in one step, each with a test or check. ✅ You can still name exceptions under Other. ❌ Five fixes approved together, not one by one.
+B) ✅ No plan change. ✅ Less to build. ❌ The relay's load limits and the gateway risk stay unstated.
+C) ✅ A separate look at each fix. ✅ Same result if you agree. ❌ Five more questions.
+D) ✅ Keeps the review short. ✅ The build PRs can decide. ❌ Five open items handed on.
+
+Net: A.
+Header: Small fixes
+Options:
+A) Apply all 5 (recommended)
+Spike measures inner sessions and loss stalls; relay gets reserved room on gateways; re-check gate after the spike; threat row T10 for gateway compromise; fleet manager paces KMS signs. Effort human M / CC S, risk low. ✅ Five gaps closed. ✅ Name exceptions under Other. ❌ Approved together.
+B) Keep current values
+Change nothing for these five. Zero new work (effort S), risk medium. ✅ No plan change. ✅ Less to build. ❌ Load limits and gateway risk unstated.
+C) One by one
+Ask a separate question for each of the five, in order. Same work in the end (human M / CC S), risk low. ✅ A separate look at each. ✅ Same result if you agree. ❌ Five more questions.
+D) Defer all 5
+Leave the five open for the build PRs. Zero work now (effort S), risk medium. ✅ Shorter review. ✅ PRs decide. ❌ Five open items.
+
+State: approved
+Actual answer: A, "Apply all 5 (recommended)" (D33 answer, 2026-12-19)
+Accepted scope: Phase 1 item 0 measures inner handshakes and loss stalls with a pass rule (and its stale "item 6" pointer now says item 7); Phase 1 item 2 gains "Control before API" with a lab test; an M1 re-check gate after the Milestones table; threat row T10; Phase 5 item 6 paces KMS signs. Outside finding 8 recorded as already covered.
+History: none
+
+### ER14: Snapshots, templates and checkpoints need a registry in the customer's account
+
+Finding: Phase 4f turned AOCR off in remote mode and named no replacement.
+Three pushers (snapshots, Firecracker templates, WASM checkpoints) are the
+only way an artifact made on one worker reaches another. So in BYOC a
+sandbox started from a snapshot could never fail over or move, and a
+create from a snapshot on another worker would fail. Found after the
+review, while answering the owner's question on image registries.
+Plan baseline: 4f said "AOCR off in remote mode unless the registry runs
+in the customer account", with no design.
+Runtime evidence (origin/main `da0429462`): `internal/cluster/owner_watcher.go:458`,
+`internal/cluster/decommission.go:898`, `internal/service/image_distribution.go:439`, `:590`,
+`internal/service/snapshot_push.go:182` (the username is always the cluster id),
+`:346` (the credential file is read on every call), `pkg/daemon/daemon.go:1755`,
+`pkg/docker/mirror_rewrite.go:24`, `:92`. ECR (AWS docs): create-on-push through
+repository creation templates (December 2025); pull-through cache rules for
+Docker Hub and ghcr need a Secrets Manager login; ORAS delete by digest
+works on ECR; ECR passwords last 12 h.
+Comparison grid: none; a direct instruction.
+Question: none asked; the owner's instruction settles it.
+State: approved
+Actual answer: direct instruction, "fix the registry gap in the plan itsef" (2026-12-19)
+Accepted scope: Phase 4f rewritten as "Images, snapshots and templates stay in the customer's registry" (artifact-registry settings with a username; ECR password refresher; file mode for other clouds; no AOCR retention suffix; optional pull-through cache with a settable prefix and a Docker Hub rule; auto-import off; WARN with no registry; tests). Phase 6 item 1: the stack makes the ECR creation template, the Pod Identity role and optional cache rules. Phase 6 item 5: the preflight checks the registry. Also the 5.5 row, a 5.3 metadata note, the Section 9 line, the Phase 4 effort line, 13.6 coverage, 13.13 lane E, task E16 and test plan rows. Defaults chosen without a question: ECR first (D9's tested path); a credential file on other clouds (D9, Section 9); setting names left to code review.
+History: none
+
+Approval readiness: PASS (2026-12-19, engineering review). Rows checked, each applied only to its answer's scope: scope D19 (original arrangement); ER1 (D20), ER2 (D21, re-asked as D22, same answer), ER3 (D23), ER4 (D24), ER5 (D25), ER6 (D26), ER7 (D27), ER8 (D28), ER9 (D29), ER10 (D30), ER11 (D31), ER12 (D32), ER13 (D33), ER14 (owner instruction after the review: "fix the registry gap in the plan itsef"). Carried without a new question, each citing what it follows from: the register op as one decision function with table tests (CEO-D7 proof); the flat-cluster regression contract (D11, Section 6 header); the key-rotation row in the `Verify` test (ER1 proof); the client-cache and boot-path notes (ER7, CLAUDE.md rule 2); the KMS algorithm (ER2, ER6 item 10); stale-text corrections after ER7 (diagram line, G3 row, 5.1 label). No declined, deferred or unanswered change is in accepted work. TODO choices: none proposed (nothing was deferred).
+
 ## GSTACK REVIEW REPORT
 
 | Review | Trigger | Why | Runs | Status | Findings |
 |--------|---------|-----|------|--------|----------|
-| CEO Review | `/plan-ceo-review` | Scope & strategy | 1 (this run) | ISSUES OPEN | 7 proposals, 7 accepted, 0 deferred; 1 critical gap (T4) |
-| Outside Review | Codex via `/plan-ceo-review` outside voice | Independent 2nd opinion | 1 | unavailable (model `gpt-6.3-astra` not available to this Codex account); native fallback completed | 6 native findings; 5 resolved (O1, O2 approved; 3 corrected as facts); 1 unresolved (sealed binding, engineering review) |
-| Eng Review | `/plan-eng-review` | Architecture & tests (required) | 0 | — | — |
+| CEO Review | `/plan-ceo-review` | Scope & strategy | 1 | ISSUES OPEN (as logged 2026-12-19 04:52Z; its 18 open items were settled by the Eng Review below) | 7 proposals, 7 accepted, 0 deferred |
+| Outside Review | Codex via the outside-voice step of `/plan-ceo-review` and `/plan-eng-review` | Independent 2nd opinion | 2 | unavailable both runs (`model_not_found`, `gpt-6.3-astra`); native Claude subagent fallback completed both runs | CEO run: 6 native findings, all resolved (the sealed-binding item by ER6 item 12); Eng run: 9 native findings, 8 acted on (ER11-ER13), 1 already covered |
+| Eng Review | `/plan-eng-review` | Architecture & tests (required) | 1 (this run) | CLEAR | 19 issues, 0 critical gaps (ER14 added after the review on the owner's instruction) |
 | Design Review | `/plan-design-review` | UI/UX gaps | 0 | — (not installed: `./setup --add-include plan-design-review`) | — |
 | DX Review | `/plan-devex-review` | Developer experience gaps | 0 | — | — |
 
-- **OUTSIDE COVERAGE:** codex, plan-review: unavailable (`model_not_found` for `gpt-6.3-astra`); no completed external review. A native Plan subagent fallback completed within its five-minute limit with 6 findings; they count as native findings, not outside coverage.
-- **VERDICT:** No review is CLEAR yet. CEO review: ISSUES OPEN (1 critical gap, 18 items left for engineering review). eng review required.
+- **OUTSIDE COVERAGE:** codex, plan-review phase: unavailable in both runs (`model_not_found` for `gpt-6.3-astra`); no completed external review. A native Plan subagent fallback completed in both runs (eng run: 82 s, 9 findings); these count as native findings, not outside coverage.
+- **CROSS-MODEL:** none: no completed external review to compare with.
+- **VERDICT:** ENG CLEARED — ready to implement, starting with the Phase 1 spike; ER1, ER5, ER7, ER10 and ER12 are re-checked against the spike numbers at M1 exit (ER13). The CEO review's logged status stays ISSUES OPEN; every one of its 18 open items now has an approved answer (ER1-ER6, D20-D26; the register-op proof is carried from CEO-D7).
 
 **UNRESOLVED DECISIONS:**
-- T4 (CRITICAL GAP): a cut-off gossip broadcast must never override a placement-feed or owner-cache row; prove it with a test.
-- T3: per-source connection and handshake limits at the SNI router; one source's flood leaves other cells linked.
-- Fleet manager (private owner): how cell credentials are stored and scoped.
-- Reconnect storm: jittered redial and batched registration; a lab run reconnects 50 workers and 2 gateways together.
-- A bad endpoints/trust file keeps the last good one and alerts.
-- The peer authorizer has a grace period on link loss, so one flap fails no forwarded call.
-- A failed take-home has a tested way back (retry from a fresh backup, or a customer-signed abort before the switch).
-- Whether an admin may release a held brake by hand (an action-log event).
-- A cut-off sandbox deleted during the cut is never registered as running or recreated.
-- Unapproved sign-in proposals expire.
-- An install that spent its one-time enrollment token and failed can get a new one from the console.
-- The register op is one decision function with a table test per branch, next to its replay test.
-- Which time-based suites run on each PR and which nightly, with fake clocks for grant life and leases.
-- The cut-off id look-up fan-out is bounded (gossip id map, then the top few workers) with no duplicates when views differ.
-- Where the sign-in approval happens (likely an `aerolvm` command), and the preflight prints PASS and FAIL as words.
-- Open values: the link multiplexer, the token signature scheme, default sizes (budget, grant life, outbox cap) and the remote-mode `SB_IDENTITY_MAX_STALE`.
-- Grants are shortened ahead of a planned take-home, so the fence's wait is short.
-- Prove a leader cannot move a sealed binding to another sandbox, or have the worker check the binding's sandbox id and owner.
+- + 18 unresolved from prior reviews (the CEO review's log entry; this review answered all 18 in ER1-ER6, D20-D26, and none remain open in this plan)
