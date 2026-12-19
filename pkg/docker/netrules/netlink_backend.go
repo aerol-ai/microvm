@@ -3,8 +3,8 @@
 package netrules
 
 import (
-	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"syscall"
 
@@ -110,12 +110,7 @@ func (b *netlinkBackend) Insert(table, chain string, pos int, rulespec ...string
 	if err != nil {
 		return err
 	}
-	for range batchAttempts {
-		if err = b.insertOnce(tbl, ch, pos, exprs); !errors.Is(err, errBatchStale) {
-			return err
-		}
-	}
-	return err
+	return retryStale(func() error { return b.insertOnce(tbl, ch, pos, exprs) })
 }
 
 func (b *netlinkBackend) insertOnce(tbl *nftables.Table, ch *nftables.Chain, pos int, exprs []expr.Any) error {
@@ -123,46 +118,76 @@ func (b *netlinkBackend) insertOnce(tbl *nftables.Table, ch *nftables.Chain, pos
 	if err != nil {
 		return err
 	}
-	rule := &nftables.Rule{Table: tbl, Chain: ch, Exprs: exprs}
-	// Position 1 is the top: nftables InsertRule without Position inserts at
-	// the beginning of the chain. A position past the last rule appends, the
-	// same as `iptables -I chain N` with N = len+1. Without the append, a
-	// position-2 insert into a one-rule chain would land ABOVE that rule —
-	// for AEROLVM-INPUT that puts a per-IP DROP above the established-return
-	// rule and cuts sandboxd's toolbox replies.
-	what := "nft insert"
-	if pos <= 1 {
-		conn.InsertRule(rule)
-	} else {
-		rules, gerr := conn.GetRules(tbl, ch)
-		if gerr != nil {
-			return fmt.Errorf("nft get rules for insert pos: %w", gerr)
-		}
-		if idx := pos - 1; idx >= len(rules) {
-			what = "nft append"
-			conn.AddRule(rule)
-		} else {
-			// Added right after the rule above pos, not inserted before the
-			// rule at pos: the same place in this listing, anchored on a
-			// rule that stays. Every caller asks for position 2, so the
-			// anchor is the chain's first rule: the floor's jump in the
-			// user chain, the established-return in AEROLVM-INPUT and
-			// AEROLVM-NODE. The rule at position 2 is usually another
-			// sandbox's newest, which its teardown deletes under its own
-			// address lock, not this one; a delete that committed between
-			// this listing and this commit made the kernel answer ENOENT,
-			// and the create failed (F8).
-			rule.Position = rules[idx-1].Handle
-			conn.AddRule(rule)
+	// The top needs no listing. Any other position does (queueAt): a
+	// position-2 insert into a one-rule chain placed without it would land
+	// ABOVE that rule, and for AEROLVM-INPUT that puts a per-IP DROP above
+	// the established-return rule and cuts sandboxd's toolbox replies.
+	var rules []*nftables.Rule
+	if pos > 1 {
+		if rules, err = conn.GetRules(tbl, ch); err != nil {
+			return fmt.Errorf("nft get rules for insert pos: %w", err)
 		}
 	}
+	queueAt(conn, rules, pos, &nftables.Rule{Table: tbl, Chain: ch, Exprs: exprs})
 	if err := conn.Flush(); err != nil {
 		if isNetlinkNotExist(err) {
 			// The anchor went too (a floor swap moves the jump), or the
 			// chain did: list again.
-			return fmt.Errorf("%w: %s: %v", errBatchStale, what, err)
+			return fmt.Errorf("%w: nft insert: %v", errBatchStale, err)
 		}
-		return fmt.Errorf("%s: %w", what, err)
+		return fmt.Errorf("nft insert: %w", err)
+	}
+	return nil
+}
+
+// KeepLast implements bottomBackend in one commit: the copies the plan adds
+// (an add with no position goes at the end) and the deletes, by handle, go
+// together, so the chain is never without a copy and a rule the deletes
+// name can only be the one listed. A handle gone since the listing
+// (ENOENT) applied nothing: list again, as the batch paths do.
+func (b *netlinkBackend) KeepLast(chain string, specs [][]string) error {
+	want := make([][]expr.Any, len(specs))
+	for i, s := range specs {
+		exprs, err := exprsFromRulespec(s...)
+		if err != nil {
+			return err
+		}
+		want[i] = exprs
+	}
+	tbl, ch, _ := lookupTableChain("filter", chain) // fails only for another table
+	return retryStale(func() error { return b.keepLastOnce(tbl, ch, want) })
+}
+
+func (b *netlinkBackend) keepLastOnce(tbl *nftables.Table, ch *nftables.Chain, want [][]expr.Any) error {
+	conn, err := b.newConn()
+	if err != nil {
+		return err
+	}
+	rules, err := conn.GetRules(tbl, ch)
+	if err != nil {
+		return fmt.Errorf("nft get rules: %w", err)
+	}
+	match := make([]int, len(rules))
+	for i, r := range rules {
+		match[i] = slices.IndexFunc(want, func(w []expr.Any) bool { return exprsEqualIgnoringCounters(w, r.Exprs) })
+	}
+	add, del := planKeepLast(match, len(want))
+	if len(add)+len(del) == 0 {
+		return nil
+	}
+	for _, s := range add {
+		conn.AddRule(&nftables.Rule{Table: tbl, Chain: ch, Exprs: want[s]})
+	}
+	for _, i := range del {
+		if err := conn.DelRule(rules[i]); err != nil {
+			return fmt.Errorf("nft del rule: %w", err)
+		}
+	}
+	if err := conn.Flush(); err != nil {
+		if isNetlinkNotExist(err) {
+			return fmt.Errorf("%w: nft keep last: %v", errBatchStale, err)
+		}
+		return fmt.Errorf("nft keep last: %w", err)
 	}
 	return nil
 }

@@ -257,8 +257,13 @@ func TestCreateRulesFailurePartWay(t *testing.T) {
 		{"block-all, pool", true, blockAll, "apply network block"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, _, _, rs := earlyDriver(t)
+			d, _, h, rs := earlyDriver(t)
 			d.cfg.NativeNetnsPool = tc.pool
+			if !tc.pool {
+				// No pool, no handoff: giveBack's d.netns == nil branch,
+				// as production runs it, clears the address itself.
+				d.SetNetnsHandoff(nil)
+			}
 			rs.failIns, rs.failAt = errors.New("nft insert: conn.Receive: netlink receive: no such file or directory"), 2
 			_, err := d.Create(context.Background(), tc.req, "sb", "tok", nil)
 			if !errors.Is(err, models.ErrHostFirewallUnavailable) || !strings.Contains(err.Error(), tc.want) {
@@ -266,6 +271,9 @@ func TestCreateRulesFailurePartWay(t *testing.T) {
 			}
 			if rs.inserts != 1 || len(rs.rules) != 0 {
 				t.Fatalf("%d rules went in, %v left; want the one that went in cleared", rs.inserts, rs.rules)
+			}
+			if h.released != tc.pool {
+				t.Fatalf("slot released = %v; want it only with the pool", h.released)
 			}
 		})
 	}

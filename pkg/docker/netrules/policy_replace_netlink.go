@@ -4,7 +4,6 @@ package netrules
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -18,13 +17,7 @@ import (
 // ClearCommented implements commentClearer: one listing per chain, every
 // rule keyed by ip that carries the comment deleted (deleteRules).
 func (b *netlinkBackend) ClearCommented(chains []string, ip, comment string) error {
-	var err error
-	for range batchAttempts {
-		if err = b.clearCommentedOnce(chains, ip, comment); !errors.Is(err, errBatchStale) {
-			return err
-		}
-	}
-	return err
+	return retryStale(func() error { return b.clearCommentedOnce(chains, ip, comment) })
 }
 
 func (b *netlinkBackend) clearCommentedOnce(chains []string, ip, comment string) error {
@@ -80,13 +73,7 @@ func ruleHasComment(exprs []expr.Any, comment string) bool {
 // errBatchStale; the retry lists again, and counts what this call already
 // wrote as old.
 func (b *netlinkBackend) ReplaceBlock(ctx context.Context, chain string, pos int, ip, comment string, specs [][]string) error {
-	var err error
-	for range batchAttempts {
-		if err = b.replaceBlockOnce(ctx, chain, pos, ip, comment, specs); !errors.Is(err, errBatchStale) {
-			return err
-		}
-	}
-	return err
+	return retryStale(func() error { return b.replaceBlockOnce(ctx, chain, pos, ip, comment, specs) })
 }
 
 func (b *netlinkBackend) replaceBlockOnce(ctx context.Context, chain string, pos int, ip, comment string, specs [][]string) error {
@@ -121,10 +108,6 @@ func (b *netlinkBackend) replaceBlockOnce(ctx context.Context, chain string, pos
 	}) {
 		return nil
 	}
-	var above *nftables.Rule
-	if pos > 1 && len(rules) > 0 {
-		above = rules[min(pos-2, len(rules)-1)]
-	}
 	n := 0
 	for i := len(exprs) - 1; i >= 0; i-- {
 		if n == 0 {
@@ -132,13 +115,7 @@ func (b *netlinkBackend) replaceBlockOnce(ctx context.Context, chain string, pos
 				return err
 			}
 		}
-		r := &nftables.Rule{Table: tbl, Chain: ch, Exprs: exprs[i]}
-		if above != nil {
-			r.Position = above.Handle
-			conn.AddRule(r)
-		} else {
-			conn.InsertRule(r)
-		}
+		queueAt(conn, rules, pos, &nftables.Rule{Table: tbl, Chain: ch, Exprs: exprs[i]})
 		if n++; n == netlinkChunk || i == 0 {
 			if err := conn.Flush(); err != nil {
 				if isNetlinkNotExist(err) {

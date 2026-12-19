@@ -2998,6 +2998,10 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 			driverReq.NetworkAllowOut, driverReq.NetworkDenyOut = nil, nil
 		}
 		createtiming.From(ctx).RecordStage("svc_egress_prepare", time.Since(prepareStart))
+	} else if err := refuseFirewallIPv6(req.NetworkAllowOut, req.NetworkDenyOut); err != nil {
+		// The lists go to the host firewall as they are.
+		releaseAdmission()
+		return nil, err
 	}
 	// Inspect rules (P3-1): the gateway gets the node CA before any traffic,
 	// and the sandbox the CA file, the bundle's tmpfs and the environment.
@@ -3496,6 +3500,8 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		// The same stage as the container path, so a Firecracker create's
 		// Server-Timing splits its egress work the same way (UC-185).
 		createtiming.From(ctx).RecordStage("svc_egress_prepare", time.Since(prepareStart))
+	} else if err := refuseFirewallIPv6(req.NetworkAllowOut, req.NetworkDenyOut); err != nil {
+		return nil, err
 	}
 	if req.NetworkBytesInLimit > 0 || req.NetworkBytesOutLimit > 0 {
 		return nil, unsupportedFirecrackerOption("network byte limits")

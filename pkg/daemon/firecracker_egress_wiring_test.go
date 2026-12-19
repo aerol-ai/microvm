@@ -37,6 +37,14 @@ func (b *fcRuleBackend) Insert(table, chain string, _ int, spec ...string) error
 	b.rules[b.key(table, chain, spec)] = true
 	return nil
 }
+
+// KeepLast: an unordered set has no bottom, only the one copy of each.
+func (b *fcRuleBackend) KeepLast(chain string, specs [][]string) error {
+	for _, s := range specs {
+		_ = b.Insert("filter", chain, 0, s...)
+	}
+	return nil
+}
 func (b *fcRuleBackend) Delete(table, chain string, spec ...string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -186,6 +186,8 @@ func TestReassertFloor(t *testing.T) {
 type orderedBackend struct {
 	mu     sync.Mutex
 	chains map[string][]string
+	// writes counts the rules added and deleted.
+	writes int
 }
 
 func (o *orderedBackend) key(spec []string) string { return strings.Join(spec, " ") }
@@ -205,6 +207,30 @@ func (o *orderedBackend) Insert(_, chain string, pos int, spec ...string) error 
 		i = len(c)
 	}
 	o.chains[chain] = slices.Insert(c, i, o.key(spec))
+	o.writes++
+	return nil
+}
+
+func (o *orderedBackend) KeepLast(chain string, specs [][]string) error {
+	return o.keepLast(chain, specs, nil)
+}
+
+// keepLast is KeepLast as the exec backend does it, on a listing that
+// hide (when set) leaves rules out of, as a netlink dump can.
+func (o *orderedBackend) keepLast(chain string, specs [][]string, hide func(rule string) bool) error {
+	o.mu.Lock()
+	listed := slices.DeleteFunc(slices.Clone(o.chains[chain]), func(r string) bool { return hide != nil && hide(r) })
+	o.mu.Unlock()
+	keys := make([]string, len(specs))
+	for i, s := range specs {
+		keys[i] = o.key(s)
+	}
+	keepLastOn(listed, keys, func(k string) {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		o.chains[chain] = append(o.chains[chain], k)
+		o.writes++
+	}, func(k string) { _ = o.Delete("filter", chain, strings.Fields(k)...) })
 	return nil
 }
 
@@ -214,6 +240,7 @@ func (o *orderedBackend) Delete(_, chain string, spec ...string) error {
 	c := o.chains[chain]
 	if i := slices.Index(c, o.key(spec)); i >= 0 {
 		o.chains[chain] = slices.Delete(c, i, i+1)
+		o.writes++
 		return nil
 	}
 	return errNoMatch{}

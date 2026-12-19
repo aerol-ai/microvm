@@ -30,6 +30,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/mounts"
 	"github.com/aerol-ai/microvm/pkg/secrets"
@@ -85,6 +86,9 @@ func TestClassify(t *testing.T) {
 		{"host firewall through a busy root helper", fmt.Errorf("apply network rules: %w", models.HostFirewallFailure(fmt.Errorf("%w: rpc error: code = ResourceExhausted", rootclient.ErrBusy))), http.StatusServiceUnavailable, 1, "", ErrKindOther},
 		{"host firewall the root helper refused", fmt.Errorf("apply network rules: %w", models.HostFirewallFailure(&rootclient.RefusedError{Err: rootdpb.Refused(codes.InvalidArgument, "bad_request", "y")})), http.StatusInternalServerError, 0, "", ErrKindOther},
 		{"host firewall a runtime does not have", fmt.Errorf("firecracker runtime: egress policy: %w", models.HostFirewallFailure(models.ErrRuntimeNotImplemented)), http.StatusNotImplemented, 0, "", ErrKindOther},
+		// An IPv6 network the host firewall would get is refused by the
+		// service before it, unmarked: the caller's 400, not a retry.
+		{"IPv6 network for the host firewall", fmt.Errorf("apply egress policy on start: %w", &egresspolicy.EntryError{Field: egresspolicy.FieldDenyOut, Entry: "2001:db8::/32", Reason: "an IPv6 network"}), http.StatusBadRequest, 0, "", ErrKindUnclassified},
 		{"cluster finalization", service.ErrClusterFinalizationUnavailable, http.StatusServiceUnavailable, 5, "", ErrKindOther},
 		{"port record unavailable", fmt.Errorf("%w: cluster: remove exposed port: no leader", service.ErrPortRecordUnavailable), http.StatusServiceUnavailable, 5, "", ErrKindOther},
 		{"wake circuit open", service.ErrWakeCircuitOpen, http.StatusServiceUnavailable, 60, "", ErrKindOther},

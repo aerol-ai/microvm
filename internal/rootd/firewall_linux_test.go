@@ -57,6 +57,19 @@ func (m *memRules) Delete(table, chain string, spec ...string) error {
 	return nil
 }
 
+// KeepLast is both kernel backends' end state: one copy of each spec,
+// below every other rule of the chain.
+func (m *memRules) KeepLast(chain string, specs [][]string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := m.key("filter", chain)
+	for _, s := range specs {
+		r := strings.Join(s, " ")
+		m.rules[k] = append(slices.DeleteFunc(m.rules[k], func(x string) bool { return x == r }), r)
+	}
+	return nil
+}
+
 // The chain calls a real backend makes: here each is a chain that exists.
 func (m *memRules) EnsureUserChain(chain string) error   { return m.chain("filter", chain) }
 func (m *memRules) EnsureForwardJump(chain string) error { return m.chain("filter", "FORWARD->"+chain) }

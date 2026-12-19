@@ -211,6 +211,34 @@ func (m *memBackend) Insert(table, chain string, _ int, spec ...string) error {
 	return nil
 }
 
+func (m *memBackend) KeepLast(chain string, specs [][]string) error {
+	prefix := memKey("filter", chain)
+	m.mu.Lock()
+	var listed []string
+	for _, r := range m.rules {
+		if strings.HasPrefix(r, prefix) {
+			listed = append(listed, r)
+		}
+	}
+	m.mu.Unlock()
+	keys := make([]string, len(specs))
+	for i, s := range specs {
+		keys[i] = memKey("filter", chain, s...)
+	}
+	keepLastOn(listed, keys, func(k string) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.rules = append(m.rules, k)
+	}, func(k string) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if i := slices.Index(m.rules, k); i >= 0 {
+			m.rules = slices.Delete(m.rules, i, i+1)
+		}
+	})
+	return nil
+}
+
 func (m *memBackend) Delete(table, chain string, spec ...string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

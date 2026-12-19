@@ -3,6 +3,7 @@ package netrules
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -74,7 +75,7 @@ while [ $# -gt 0 ]; do
       echo "iptables: No chain/target/match by that name." >&2
       exit 1
       ;;
-    -C|-I|-D)
+    -C|-I|-D|-A)
       op="$1"
       chain="$2"
       shift 2
@@ -94,7 +95,7 @@ while [ $# -gt 0 ]; do
 done
 key="$table|$chain|$spec"
 case "$fail:$op" in
-  check:-C|insert:-I|delete:-D|chain:-S|new:-N)
+  check:-C|insert:-I|append:-A|delete:-D|chain:-S|new:-N)
     echo "$fail failed" >&2
     exit 2
     ;;
@@ -112,11 +113,16 @@ case "$op" in
       printf '%s\n' "$key" >> "$state"
     fi
     ;;
+  -A)
+    printf '%s\n' "$key" >> "$state"
+    printf '%s\n' "-A $spec" >> "$state.ops"
+    ;;
   -D)
     if ! grep -Fxq "$key" "$state"; then
       echo "No chain/target/match by that name." >&2
       exit 1
     fi
+    printf '%s\n' "-D $spec" >> "$state.ops"
     awk -v key="$key" 'BEGIN{removed=0} { if (!removed && $0 == key) { removed=1; next } print }' "$state" > "$state.tmp"
     mv "$state.tmp" "$state"
     ;;
@@ -176,6 +182,86 @@ func TestExecBackendBootstrapAndRules(t *testing.T) {
 	}
 	if got := readStateFile(t, state); len(got) != 1 || !stringsContains(got[0], "FORWARD") || !stringsContains(got[0], ChainAerolvmUser) {
 		t.Fatalf("rules after delete = %v", got)
+	}
+}
+
+// TestExecKeepLast: the exec backend lists the chain once, puts the copies
+// it adds in at the bottom (-A) before any -D, keeps the lowest copy of
+// each spec, and writes nothing to a chain in order. Failures are
+// reported.
+func TestExecKeepLast(t *testing.T) {
+	script, state := writeBootstrapIPTables(t)
+	t.Setenv("FAKE_IPTABLES_FAIL", "")
+	ipt, err := iptables.New(iptables.Path(script))
+	if err != nil {
+		t.Fatal(err)
+	}
+	be := newExecBackend(ipt)
+	if err := be.EnsureUserChain(ChainAerolvmUser); err != nil {
+		t.Fatal(err)
+	}
+	const s, d, drop = "-s 10.88.0.0/16 -j ACCEPT", "-d 10.88.0.0/16 -j ACCEPT", "-s 10.88.0.5/32 -j DROP"
+	specs := [][]string{strings.Fields(s), strings.Fields(d)}
+	// set writes the chain (the fake lists it in file order) and clears
+	// the write log.
+	set := func(rules ...string) {
+		var b strings.Builder
+		for _, r := range rules {
+			b.WriteString("filter|" + ChainAerolvmUser + "|" + r + "\n")
+		}
+		if err := os.WriteFile(state, []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(state + ".ops")
+	}
+	chain := func() []string {
+		var out []string
+		for _, l := range readStateFile(t, state) {
+			out = append(out, strings.TrimPrefix(l, "filter|"+ChainAerolvmUser+"|"))
+		}
+		return out
+	}
+	ops := func() []string {
+		if _, err := os.Stat(state + ".ops"); err != nil {
+			return nil
+		}
+		return readStateFile(t, state+".ops")
+	}
+	for _, tc := range []struct {
+		name        string
+		chain, want []string
+		ops         []string
+	}{
+		{"an older daemon's top copies", []string{d, s, drop}, []string{drop, s, d}, []string{"-A " + s, "-A " + d, "-D " + d, "-D " + s}},
+		{"duplicates at the bottom", []string{drop, s, d, s, d}, []string{drop, s, d}, []string{"-D " + s, "-D " + d}},
+		{"in order", []string{drop, s, d}, []string{drop, s, d}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set(tc.chain...)
+			if err := be.KeepLast(ChainAerolvmUser, specs); err != nil {
+				t.Fatal(err)
+			}
+			if got := chain(); !slices.Equal(got, tc.want) {
+				t.Fatalf("chain %q, want %q", got, tc.want)
+			}
+			if got := ops(); !slices.Equal(got, tc.ops) {
+				t.Fatalf("writes %q, want %q", got, tc.ops)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		fail  string
+		chain []string
+	}{
+		{"chain", []string{drop, s, d}},
+		{"append", []string{s, drop}},
+		{"delete", []string{s, drop, s, d}},
+	} {
+		set(tc.chain...)
+		t.Setenv("FAKE_IPTABLES_FAIL", tc.fail)
+		if err := be.KeepLast(ChainAerolvmUser, specs); err == nil {
+			t.Fatalf("%s failure hidden", tc.fail)
+		}
 	}
 }
 

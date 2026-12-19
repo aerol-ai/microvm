@@ -2,6 +2,7 @@ package netrules
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/coreos/go-iptables/iptables"
@@ -41,6 +42,33 @@ func (e *execBackend) Exists(table, chain string, spec ...string) (bool, error) 
 
 func (e *execBackend) Insert(table, chain string, pos int, spec ...string) error {
 	return e.ipt.Insert(table, chain, pos, spec...)
+}
+
+// KeepLast implements bottomBackend from one `iptables -S`: the copies it
+// adds go in first (-A, the bottom), then -D takes the misplaced and spare
+// copies, each the first match from the top. The plan keeps the lowest copy
+// of each spec, so the deletes never reach it.
+func (e *execBackend) KeepLast(chain string, specs [][]string) error {
+	rules, err := e.chainRules(chain)
+	if err != nil {
+		return err
+	}
+	match := make([]int, len(rules))
+	for i, r := range rules {
+		match[i] = slices.IndexFunc(specs, func(s []string) bool { return slices.Equal(listedForm(s), r) })
+	}
+	add, del := planKeepLast(match, len(specs))
+	for _, s := range add {
+		if err := e.ipt.Append("filter", chain, specs[s]...); err != nil {
+			return fmt.Errorf("append %s rule: %w", chain, err)
+		}
+	}
+	for _, i := range del {
+		if err := e.ipt.Delete("filter", chain, rules[i]...); err != nil && !ruleNotExist(err) {
+			return fmt.Errorf("delete %s rule: %w", chain, err)
+		}
+	}
+	return nil
 }
 
 func (e *execBackend) Delete(table, chain string, spec ...string) error {

@@ -682,6 +682,12 @@ func (s *Service) applyEgressOnStart(ctx context.Context, cr runtime.ContainerRu
 		}
 	}
 	if len(sb.NetworkAllowOut) > 0 || len(sb.NetworkDenyOut) > 0 {
+		// A stored IPv6 network (an edited profile's, or one an older
+		// daemon took) is the policy's fault, not the node's: a 400, never
+		// a 503 the caller retries forever.
+		if err := refuseFirewallIPv6(sb.NetworkAllowOut, sb.NetworkDenyOut); err != nil {
+			return fmt.Errorf("apply egress policy on start: %w", err)
+		}
 		if err := cr.ApplyEgressPolicy(sb.ContainerIP, sb.NetworkAllowOut, sb.NetworkDenyOut); err != nil {
 			return fmt.Errorf("apply egress policy on start: %w", models.HostFirewallFailure(err))
 		}

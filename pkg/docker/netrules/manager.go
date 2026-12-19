@@ -81,6 +81,9 @@ type Manager struct {
 	// bridge + NAT but not FORWARD ACCEPTs (libnetwork did that for docker0),
 	// so it is ours (plan §4 item #5).
 	bridgeSubnet string
+	// bridgeMu runs one bridge ACCEPT pass at a time
+	// (ensureBridgeForwardAccept).
+	bridgeMu sync.Mutex
 	// floorFirst is set once SetFloor runs: the user chain's first rule is
 	// then the jump to the deny floor, and every other rule goes below it
 	// (topPos). A per-sandbox ACCEPT above the jump would let that sandbox
