@@ -462,6 +462,7 @@ func TestLostWorkerTheFailoverDoesNotEmpty(t *testing.T) {
 	}
 	answer(aerolapi.Node{Alive: true, SandboxesOwned: 2})
 	g.reconcile(n.Name)
+	lostBefore := testutilCounter(workerPodsLost)
 	if err := g.cl.Delete(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
@@ -511,6 +512,11 @@ func TestLostWorkerTheFailoverDoesNotEmpty(t *testing.T) {
 	g.reconcile(n.Name)
 	if g.node(n.Name) != nil {
 		t.Fatal("removed AerolNode kept")
+	}
+	// Its pod was deleted without a decommission: lost() counts it, once,
+	// across every pass above.
+	if d := testutilCounter(workerPodsLost) - lostBefore; d != 1 {
+		t.Fatalf("lost workers counted %v times, want 1", d)
 	}
 }
 
@@ -693,6 +699,93 @@ func TestDecommissionOfAWorkerTheLeaderWillNotEvacuate(t *testing.T) {
 			}
 			if d := got.Status.Decommission; d == nil || !d.NodeDeleted || d.Remaining != tc.wantRemaining {
 				t.Fatalf("decommission %+v, want the node deleted with %d sandboxes left", got.Status.Decommission, tc.wantRemaining)
+			}
+		})
+	}
+}
+
+// Live run fu2 (EKS, 2026-12-18), finding F6: a worker that never came
+// back healthy after its upgrade turn was decommissioned, gossip seeing it
+// dead with 0 sandboxes; its pod was then force-deleted, the leader
+// answered its evacuate 409 "not alive", and lost() removed it with "its
+// pod ended; replaced". Nothing was made for it then: a leaving worker
+// holds no place in its zone's floor, so its replacement, if the zone
+// needed one, came when its decommission started. The word sent the reader
+// looking for a second replacement.
+//
+// lost() also counted it in workerPodsLost, which pages
+// AerolVMWorkerPodLost, at every pass: decommission() sets it
+// Decommissioning again before each hand-over, so lost()'s first-visit
+// test never held. One that owned nothing is a planned removal and is not
+// counted; one that still owned sandboxes lost them and is counted once,
+// however many passes the failover takes.
+func TestDecommissioningWorkerWhosePodEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		owned    int
+		wantLost float64
+	}{
+		{name: "owned nothing: a planned removal", owned: 0, wantLost: 0},
+		{name: "still owned sandboxes: a loss, counted once", owned: 4, wantLost: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := bootstrapped(testCluster())
+			n := node("prod-general-fu2aa", v1.RoleWorker, "general", "z-a")
+			g := newNodeRig(t, c, n, machine("m1"))
+			g.reconcile(n.Name)
+			g.running(g.pod(testWorkerNS, n.Name), "m1", true)
+			answer := func(node aerolapi.Node) {
+				g.api.mu.Lock()
+				defer g.api.mu.Unlock()
+				g.api.nodes[n.Name] = node
+			}
+			answer(aerolapi.Node{Alive: true, SandboxesOwned: tc.owned, SandboxesRunning: tc.owned})
+			g.reconcile(n.Name) // it serves: the operator has seen it in the cluster
+			g.api.evacuateLikeTheServer()
+			answer(aerolapi.Node{NodeID: n.Name, SandboxesOwned: tc.owned}) // gossip sees it dead
+			got := g.node(n.Name)
+			got.Annotations = map[string]string{v1.AnnotationDecommission: "true"}
+			if err := g.cl.Update(context.Background(), got); err != nil {
+				t.Fatal(err)
+			}
+			lostBefore := testutilCounter(workerPodsLost)
+			g.reconcile(n.Name) // the decommission starts; its pod is still there
+			g.now = g.now.Add(defaultDrainWindow + time.Second)
+			g.reconcile(n.Name)
+			g.endPodPhase(g.pod(testWorkerNS, n.Name), corev1.PodFailed, "")
+			g.reconcile(n.Name) // the ended pod goes; the decommission goes on without it
+			if g.pod(testWorkerNS, n.Name) != nil {
+				t.Fatal("the ended pod was kept")
+			}
+			g.events()
+			// One that owns sandboxes waits for the failover, a pass at a
+			// time, each pass handed to lost() again by decommission();
+			// once the failover has moved them (pass 4), it leaves.
+			removedAt := -1
+			for i := range 8 {
+				if tc.owned > 0 && i == 4 {
+					answer(aerolapi.Node{NodeID: n.Name})
+				}
+				g.reconcile(n.Name)
+				if got = g.node(n.Name); got != nil && got.Status.State == v1.StateRemoved {
+					removedAt = i
+					break
+				}
+			}
+			if removedAt < 0 || (tc.owned > 0 && removedAt < 4) {
+				t.Fatalf("removed at pass %d, want it removed, and not before the failover moved its %d sandboxes", removedAt, tc.owned)
+			}
+			if d := testutilCounter(workerPodsLost) - lostBefore; d != tc.wantLost {
+				t.Fatalf("workerPodsLost went up by %v, want %v", d, tc.wantLost)
+			}
+			if got.Status.Reason != "its pod ended while it was being decommissioned" {
+				t.Fatalf("AerolNode = %+v, want Removed: its pod ended while it was being decommissioned", got)
+			}
+			if lost := meta.FindStatusCondition(got.Status.Conditions, CondPodLost) != nil; lost != (tc.wantLost > 0) {
+				t.Fatalf("PodLost condition %v, want %v", lost, tc.wantLost > 0)
+			}
+			if ev := g.events(); strings.Contains(ev, "replaced") {
+				t.Fatalf("events = %q, want none that says it was replaced", ev)
 			}
 		})
 	}

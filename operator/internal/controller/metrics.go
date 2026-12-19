@@ -18,7 +18,7 @@ var (
 	}, []string{"state", "role"})
 	workerPodsLost = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "aerolvm_operator_worker_pods_lost_total",
-		Help: "Worker pods that ended without a decommission: their sandboxes failed over or were lost.",
+		Help: "Worker pods that ended with sandboxes on them, without a decommission or before one moved them: their sandboxes failed over or were lost.",
 	})
 	decommissionSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "aerolvm_operator_decommission_seconds",

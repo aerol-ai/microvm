@@ -938,8 +938,8 @@ func (r *NodeReconciler) machineGone(ctx context.Context, n *v1.AerolNode, pod *
 		meta.SetStatusCondition(&n.Status.Conditions, metav1.Condition{Type: "MachineGone", Status: metav1.ConditionTrue,
 			Reason: "NodeDeleted", Message: "the Kubernetes Node " + pod.Spec.NodeName + " was deleted"})
 		r.setState(n, v1.StateSuspect, "its machine is gone")
-		if n.Spec.Role == v1.RoleWorker && n.Annotations[v1.AnnotationDecommission] != "true" {
-			workerPodsLost.Inc()
+		if n.Annotations[v1.AnnotationDecommission] != "true" {
+			r.countLost(n, "its machine is gone")
 		}
 	}
 	// The pod object goes with its Node; lost() takes it from there.
@@ -952,14 +952,36 @@ func (r *NodeReconciler) machineGone(ctx context.Context, n *v1.AerolNode, pod *
 // leaves the cluster and the AerolNode is removed; the cluster controller
 // makes a replacement.
 func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI) (ctrl.Result, error) {
+	leaving := n.Annotations[v1.AnnotationDecommission] == "true"
 	if n.Status.State != v1.StateDead && n.Status.State != v1.StateSuspect {
-		if n.Spec.Role == v1.RoleWorker {
-			workerPodsLost.Inc()
+		// A leaving worker is counted below, from what it owned: this
+		// first-visit test does not hold for it, as decommission() sets it
+		// Decommissioning at every pass before it hands it here.
+		if !leaving {
+			r.countLost(n, "its pod is gone without a decommission")
 		}
 		r.setState(n, v1.StateSuspect, "its pod is gone")
 	}
 	_ = api.Gone(ctx, n.Name)
 	node, err := api.GetNode(ctx, n.Name)
+	if leaving && ((err == nil && !node.Alive) || aerolapi.IsStatus(err, http.StatusNotFound)) {
+		// decommission() hands a leaving worker here once its pod is gone
+		// and the leader refuses its evacuate as not alive. One that owned
+		// nothing is a planned removal (live run fu2: two such workers
+		// would have paged AerolVMWorkerPodLost). One that still owned
+		// sandboxes lost them as any lost worker does: the failover
+		// rebuilds only failover.policy=recreate ones. Owned is also the
+		// decommission's own last read (Remaining): read after gossip saw
+		// it dead, the leader's count may already be shrinking under the
+		// failover, and a server from before #1880 answers 404 with none.
+		owned := node.SandboxesOwned
+		if d := n.Status.Decommission; d != nil {
+			owned = max(owned, int(d.Remaining))
+		}
+		if owned > 0 {
+			r.countLost(n, fmt.Sprintf("its pod ended during its decommission while it still owned %d sandboxes", owned))
+		}
+	}
 	switch {
 	case aerolapi.IsStatus(err, http.StatusNotFound):
 		// No trace of it left in the cluster. A server from before #1880
@@ -988,7 +1010,17 @@ func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 	_ = client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: JoinSecret(n.Name), Namespace: r.podNamespace(n.Spec.Role)}}))
-	r.setState(n, v1.StateRemoved, "its pod ended; replaced")
+	why := "its pod ended; replaced"
+	if n.Annotations[v1.AnnotationDecommission] == "true" {
+		// Reached from its decommission (an evacuate refused "not alive"
+		// once its pod is gone). Nothing is made for it now: a leaving
+		// worker holds no place in its zone's floor, so the scaler made any
+		// replacement its zone needed when the decommission started.
+		// "replaced" here sent a reader looking for a second one (live,
+		// EKS, run fu2, 2026-12-18).
+		why = "its pod ended while it was being decommissioned"
+	}
+	r.setState(n, v1.StateRemoved, why)
 	return ctrl.Result{Requeue: true}, nil
 }
 
@@ -998,6 +1030,24 @@ func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI
 // first saw that, which starts lostFailoverBound; in status, it outlives an
 // operator restart.
 const CondAwaitingFailover = "AwaitingFailover"
+
+// CondPodLost is on a worker counted in workerPodsLost, which pages
+// AerolVMWorkerPodLost: it makes the count once per worker. The state
+// cannot be that mark on every path: decommission() sets a leaving worker
+// Decommissioning at every pass before it hands it to lost(), so a
+// first-visit test there counted it once a pass. In status, it outlives an
+// operator restart; a status write lost to a conflict can count it again.
+const CondPodLost = "PodLost"
+
+// countLost counts a worker whose pod ended with its sandboxes, once.
+func (r *NodeReconciler) countLost(n *v1.AerolNode, why string) {
+	if n.Spec.Role != v1.RoleWorker || meta.FindStatusCondition(n.Status.Conditions, CondPodLost) != nil {
+		return
+	}
+	workerPodsLost.Inc()
+	meta.SetStatusCondition(&n.Status.Conditions, metav1.Condition{Type: CondPodLost, Status: metav1.ConditionTrue,
+		Reason: "Counted", ObservedGeneration: n.Generation, LastTransitionTime: metav1.NewTime(r.now()), Message: why})
+}
 
 // awaitFailover records lost()'s wait for the dead-owner failover of a node
 // that owns sandboxes, and says how much of lostFailoverBound is left.
@@ -1047,10 +1097,8 @@ func (r *NodeReconciler) retireEndedPod(ctx context.Context, n *v1.AerolNode, po
 	case n.Annotations[v1.AnnotationDecommission] == "true":
 	case n.Status.State != v1.StateDead && n.Status.State != v1.StateSuspect:
 		// Counted here, not in lost: Suspect keeps lost from counting it
-		// again.
-		if n.Spec.Role == v1.RoleWorker {
-			workerPodsLost.Inc()
-		}
+		// again, and so does CondPodLost.
+		r.countLost(n, why)
 		r.setState(n, v1.StateSuspect, why)
 	}
 	if err := r.endPod(ctx, n, pod, why); err != nil {
@@ -1190,11 +1238,15 @@ func (r *NodeReconciler) sweepGone(ctx context.Context, name string) error {
 }
 
 // apiReader reads straight from the API server (see Reader).
-func (r *NodeReconciler) apiReader() client.Reader {
-	if r.Reader != nil {
-		return r.Reader
+func (r *NodeReconciler) apiReader() client.Reader { return pastCache(r.Reader, r.Client) }
+
+// pastCache is a reconciler's read past the manager's cache: reader
+// (mgr.GetAPIReader() in main.go), else the client itself, as in tests.
+func pastCache(reader client.Reader, cl client.Client) client.Reader {
+	if reader != nil {
+		return reader
 	}
-	return r.Client
+	return cl
 }
 
 // SetupWithManager registers the controller and maps pods and Nodes back

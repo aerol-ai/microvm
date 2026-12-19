@@ -120,64 +120,37 @@ func (r *ClusterReconciler) ensureWorkers(ctx context.Context, c *v1.AerolCluste
 	for _, m := range members {
 		byID[m.NodeID] = m
 	}
+	fresh := false
 	for i := range c.Spec.WorkerPools {
 		pool := &c.Spec.WorkerPools[i]
-		zones := map[string]*zoneWorkers{}
-		for _, z := range c.Spec.Zones {
-			zones[z] = &zoneWorkers{}
-		}
-		total := 0
 		now := r.now()
-		for _, n := range nodes {
-			if n.Spec.Role != v1.RoleWorker || n.Spec.Pool != pool.Name {
-				continue
-			}
-			zw := zones[n.Spec.Zone]
-			if zw == nil {
-				zw = &zoneWorkers{}
-				zones[n.Spec.Zone] = zw
-			}
-			if n.Status.State == v1.StateFailed && n.DeletionTimestamp == nil {
-				// A worker held by a failed preflight is no capacity, but
-				// its machine is still there: it counts toward the
-				// maximum, so a bad node image cannot buy machines
-				// without end.
-				total++
-				zw.failed++
-			}
-			if ended(n) {
-				continue
-			}
-			total++
-			if n.Annotations[v1.AnnotationDecommission] == "true" {
-				zw.leaving++
-				continue
-			}
-			zw.live = append(zw.live, n)
-			if now.Sub(n.CreationTimestamp.Time) < scaleDownDelay {
-				zw.addedRecently = true
-			}
-			if n.Status.State != v1.StateServing {
-				zw.pending++
-				if n.Status.NodeName == "" {
-					zw.unplaced = append(zw.unplaced, n.Name)
-				}
-				continue
-			}
-			if m, ok := byID[n.Name]; ok && !m.CapacityStale && m.Capacity.CPUBudget > 0 {
-				zw.known = true
-				zw.freeCPU += m.Capacity.FreeCPU()
-				zw.budgetCPU += m.Capacity.CPUBudget
-				zw.freeMem += m.Capacity.FreeMemoryMB()
-				zw.budgetMem += m.Capacity.MemoryBudgetMB
-				if zw.room == nil {
-					zw.room = map[string]workerRoom{}
-				}
-				zw.room[n.Name] = workerRoom{cpu: m.Capacity.CPUBudget, freeCPU: m.Capacity.FreeCPU(),
-					mem: m.Capacity.MemoryBudgetMB, freeMem: m.Capacity.FreeMemoryMB()}
-			}
-		}
+		zones, total := poolWorkers(c.Spec.Zones, pool.Name, nodes, byID, now)
 		want := wantedWorkers(c.Spec.Zones, pool, zones, total, haveMembers)
+		if (want.adds() || want.remove != "") && !fresh {
+			// A pass that adds counts again from the API server first: the
+			// cache can miss the workers this controller made a moment ago.
+			// A pass that made some and then lost its status write to a
+			// conflict is retried within milliseconds (live, EKS, run fu2,
+			// 2026-12-18: one came in the same second as a pass that added
+			// a worker per zone), and the AerolNode watch may not have
+			// brought them in by then. Counted from the cache, the zones
+			// still read short or under their floor with nothing on its way,
+			// and the retry makes each worker again: one more machine bought
+			// per zone, kept at least scaleDownDelay. Worker names are
+			// random, so a second create does not fail AlreadyExists as a
+			// server's does. A pass that removes does the same: a retry that
+			// cannot see the decommission it just marked takes the zone as
+			// having none leaving and, if the emptiest worker changed
+			// meanwhile, marks a second one. One read per pass that adds or
+			// removes; any other pass reads only the cache.
+			live, err := listNodes(ctx, r.apiReader(), c)
+			if err != nil {
+				return err
+			}
+			nodes, fresh = live, true
+			zones, total = poolWorkers(c.Spec.Zones, pool.Name, nodes, byID, now)
+			want = wantedWorkers(c.Spec.Zones, pool, zones, total, haveMembers)
+		}
 		for _, zone := range c.Spec.Zones {
 			for k := 0; k < want.add[zone]; k++ {
 				suffix, err := randomToken(nameSuffix)
@@ -206,6 +179,66 @@ func (r *ClusterReconciler) ensureWorkers(ctx context.Context, c *v1.AerolCluste
 		}
 	}
 	return r.retireRemovedPools(ctx, c, nodes)
+}
+
+// poolWorkers counts one pool's workers by zone, with the room their
+// heartbeats report, and how many count toward the pool's maximum.
+func poolWorkers(zoneOrder []string, pool string, nodes []v1.AerolNode, byID map[string]aerolapi.Node, now time.Time) (map[string]*zoneWorkers, int) {
+	zones := map[string]*zoneWorkers{}
+	for _, z := range zoneOrder {
+		zones[z] = &zoneWorkers{}
+	}
+	total := 0
+	for _, n := range nodes {
+		if n.Spec.Role != v1.RoleWorker || n.Spec.Pool != pool {
+			continue
+		}
+		zw := zones[n.Spec.Zone]
+		if zw == nil {
+			zw = &zoneWorkers{}
+			zones[n.Spec.Zone] = zw
+		}
+		if n.Status.State == v1.StateFailed && n.DeletionTimestamp == nil {
+			// A worker held by a failed preflight is no capacity, but
+			// its machine is still there: it counts toward the
+			// maximum, so a bad node image cannot buy machines
+			// without end.
+			total++
+			zw.failed++
+		}
+		if ended(n) {
+			continue
+		}
+		total++
+		if n.Annotations[v1.AnnotationDecommission] == "true" {
+			zw.leaving++
+			continue
+		}
+		zw.live = append(zw.live, n)
+		if now.Sub(n.CreationTimestamp.Time) < scaleDownDelay {
+			zw.addedRecently = true
+		}
+		if n.Status.State != v1.StateServing {
+			zw.pending++
+			if n.Status.NodeName == "" {
+				zw.unplaced = append(zw.unplaced, n.Name)
+			}
+			continue
+		}
+		if m, ok := byID[n.Name]; ok && !m.CapacityStale && m.Capacity.CPUBudget > 0 {
+			zw.known = true
+			zw.freeCPU += m.Capacity.FreeCPU()
+			zw.budgetCPU += m.Capacity.CPUBudget
+			zw.freeMem += m.Capacity.FreeMemoryMB()
+			zw.budgetMem += m.Capacity.MemoryBudgetMB
+			if zw.room == nil {
+				zw.room = map[string]workerRoom{}
+			}
+			zw.room[n.Name] = workerRoom{cpu: m.Capacity.CPUBudget, freeCPU: m.Capacity.FreeCPU(),
+				mem: m.Capacity.MemoryBudgetMB, freeMem: m.Capacity.FreeMemoryMB()}
+		}
+	}
+	return zones, total
 }
 
 // whyPoolRemoved is the decommission reason of a worker whose pool left
@@ -310,6 +343,16 @@ type workerPlan struct {
 	remove string // a worker to decommission
 	why    string // why remove goes, for its decommission
 	calm   bool   // members known and no zone short: old machines may retire
+}
+
+// adds reports whether the plan makes any worker.
+func (p workerPlan) adds() bool {
+	for _, k := range p.add {
+		if k > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Reasons a worker is decommissioned by the scaler.
