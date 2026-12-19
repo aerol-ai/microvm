@@ -8,6 +8,10 @@ numbers are from that commit. Function names are the stable anchor.
 Builds on: `plans/firecracker-v1.18-kvm.md` (called "the v1.18 plan"
 below). That plan built everything a snapshot-format change needs. This
 plan reuses it and changes pins, plus one small fix.
+Goes with: `plans/ubuntu-26.04-hosts.md` ("the Ubuntu plan"), in the
+same PR. Ubuntu 26.04 runs Linux 7.0, where v1.18 is slower (§1), so
+this plan's work comes first.
+Roadmap: one "will do" item in `ROADMAP.md` points here.
 
 ---
 
@@ -43,8 +47,10 @@ for these fixes, which hit code paths we use every day:
   snapshots of restored VMs (#6477), AMX state (#6302), CET state and an
   AMD MSR (#6501), lost dirty pages on a failed sync (#6321).
 - **Speed on new host kernels.** Create and restore were 20-50 ms slower
-  on Linux 6.18+ hosts (#6388). Terraform's default host (Ubuntu 22.04) runs
-  an older kernel, so expect no change there.
+  on Linux 6.18+ hosts (#6388). Terraform's default host today (Ubuntu
+  22.04) runs an older kernel, so expect no change there. Ubuntu 26.04
+  runs Linux 7.0, so this fix is what lets Firecracker servers move to
+  26.04 without slower creates (the Ubuntu plan, H2).
 
 **The cost to users.** v1.19 writes a new snapshot format. So, once per
 upgrade:
@@ -292,7 +298,8 @@ timer on the node; files staged through S3 with `stage_to_node`, never
    v1.18 plan's rule: warm-pool create p50 and snapshot-clone create p50,
    each **under 100 ms AND at most max(1.10 × baseline, baseline + 5 ms)**.
    A miss blocks the merge; its profile goes to `temp-benchmark/`. Cold
-   boot and start are reported, not gated.
+   boot and start are reported, not gated. Keep these numbers: they are
+   the 22.04 baseline for the Ubuntu plan's run A.
 8. **Rollback.** `aerolvm upgrade rollback`. The node is back on the
    v1.18.0 pair (check hashes). Sandboxes stopped under v1.19 boot fresh.
    Templates take the template boot until saved again.
@@ -306,6 +313,7 @@ timer on the node; files staged through S3 with `stage_to_node`, never
 4. The owner OKs the mirror upload and the live run budget.
 5. Mirror upload. Live run. Add v13.state to PR 2.
 6. Merge PR 2 and PR 3 once the run passes. Release when the owner says.
+7. The Ubuntu plan's work follows, in the order of its §9.
 
 ## 10. Open questions
 
@@ -323,7 +331,8 @@ timer on the node; files staged through S3 with `stage_to_node`, never
   release to batch it with a later Firecracker (v1.20)? Shipping now
   means users who just took v0.7.9 lose stopped sandboxes' running
   programs once more. Holding keeps v1.18, which is supported until at
-  least 2027-05-09. PR 1 should merge either way.
+  least 2027-05-09, but it also holds Firecracker servers back from
+  Ubuntu 26.04 (the Ubuntu plan, D2). PR 1 should merge either way.
 
 ## 11. Not in scope
 

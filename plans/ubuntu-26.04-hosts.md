@@ -5,8 +5,9 @@ Owner: install + Terraform + firecracker runtime + cluster
 Date: 2026-12-19
 Checked against: `main` at 27d68e900dc04e49c08e68698b9058567eb0f353. Line
 numbers are from that commit. Function names are the stable anchor.
-Depends on: `plans/firecracker-v1.19-kvm.md` (PR #1906). Firecracker
-nodes on 26.04 need Firecracker v1.19 (§2, H2).
+Depends on: `plans/firecracker-v1.19-kvm.md` ("the Firecracker plan"),
+in the same PR. Firecracker nodes on 26.04 need Firecracker v1.19 (§2,
+H2), so that plan's work comes first.
 Roadmap: one "will do" item in `ROADMAP.md` points here.
 
 ---
@@ -125,8 +126,8 @@ that booted fresh because of the kernel), and the template counter gets a
 | # | Decision |
 |---|---|
 | D1 | New servers get **Ubuntu 26.04**. Terraform's default moves to 26.04, and the docs' tested path becomes 26.04. 22.04 and 24.04 stay supported for `install.sh` and Ansible. 22.04 is dropped after 2027-05-31 (Q4). |
-| D2 | **Firecracker v1.19 ships first** (PR #1906), or in the same release. No x86_64 Firecracker node runs 26.04 on v1.18 (H2). |
-| D3 | **arm64 Firecracker nodes stay on 22.04** until arm64 Firecracker moves past v1.15.1 (#1906 Q2). arm64 nodes without Firecracker can move. Terraform refuses `ubuntu_release = "26.04"` for an arm64 node with Firecracker on. |
+| D2 | **Firecracker v1.19 ships first** (the Firecracker plan), or in the same release. No x86_64 Firecracker node runs 26.04 on v1.18 (H2). |
+| D3 | **arm64 Firecracker nodes stay on 22.04** until arm64 Firecracker moves past v1.15.1 (the Firecracker plan's Q2). arm64 nodes without Firecracker can move. Terraform refuses `ubuntu_release = "26.04"` for an arm64 node with Firecracker on. |
 | D4 | **Record the host kernel** with each memory snapshot (§4) (Q2). |
 | D5 | **Terraform gets `ubuntu_release`** (`"22.04"`, `"24.04"`, `"26.04"`; default `"26.04"`). It picks the right AMI pattern (H14). Existing nodes are not replaced (§3). `ami_id` still overrides it. |
 | D6 | **Clusters move one node at a time:** drain, replace, join. The seed is upgraded in place (Q1). |
@@ -171,16 +172,19 @@ timer, staging through S3 only, `--destroy-only` and the leak check.
 
 | Run | What | Proves | Rough cost |
 |---|---|---|---|
-| A | `single-node-fc` on `c5.metal` with 26.04 and the Firecracker v1.19 build. First a 22.04 baseline on the same type, same build. | Install, KVM, jailer, seccomp, VMX hidden, the firewall (H9, including a backend switch), rootless BuildKit and split mode (H10), Docker quotas (H8), `mount-s3`, chrony (H12). **The latency gate:** warm-pool and snapshot-clone create p50, each under 100 ms and at most max(1.10 × the 22.04 baseline, baseline + 5 ms). Cold boot is reported, not gated. | ~$12 |
+| A | `single-node-fc` on `c5.metal` with 26.04 and the Firecracker v1.19 build. Its baseline is the Firecracker plan's live run (§8 step 7 there): v1.19 on 22.04, same instance type, so this run doesn't pay for its own. | Install, KVM, jailer, seccomp, VMX hidden, the firewall (H9, including a backend switch), rootless BuildKit and split mode (H10), Docker quotas (H8), `mount-s3`, chrony (H12). **The latency gate:** warm-pool and snapshot-clone create p50, each under 100 ms and at most max(1.10 × the 22.04 baseline, baseline + 5 ms). Cold boot is reported, not gated. | ~$6 |
 | B | One `c5.metal` on 22.04 with stopped Firecracker sandboxes and a template. Then `do-release-upgrade` to 24.04, then to 26.04. | The seed and single-node path (§6). Stopped sandboxes boot fresh by §4, templates are saved again, sandboxd comes back on its own. | ~$10 |
 | C | A cluster: one server plus two Firecracker nodes, both on 22.04. Replace one node with 26.04, then drain the other. | P2: same-kernel targets win while there are any; the last drain makes disk-only moves that boot fresh on 26.04; a template pulled from the other kernel takes the template boot. | ~$25 |
 | D | `single-node` (not metal) on 26.04. | containerd, Docker, gVisor, WASM and isolate on 26.04. | ~$2 |
 
-**Total about $50; ask for a cap of $60.** arm64 isn't run (D3).
+**Total about $45; ask for a cap of $55.** With the Firecracker plan's
+run (at most $15), that is at most $70 for both plans. arm64 isn't run
+(D3).
 
 ## 9. Order
 
-1. Firecracker v1.19 (PR #1906) is accepted and built.
+1. The Firecracker plan's PR 1 merges, and its PR 2 passes its live run
+   (the Firecracker plan's §9).
 2. The owner answers §11.
 3. P1–P5 are built and reviewed. The free checks pass.
 4. The owner OKs the live budget. Runs D, A, B, C, in that order (cheapest
@@ -213,7 +217,8 @@ timer, staging through S3 only, `--destroy-only` and the leak check.
   classic image store on new `docker.io` installs (proposed)?
 - **Q4. Support window.** Tested on 26.04; supported on 22.04 (until
   2027-05-31), 24.04 and 26.04 (proposed)?
-- **Q5. Live budget.** Up to $60 for runs A–D?
+- **Q5. Live budget.** Up to $55 for runs A–D (at most $70 with the
+  Firecracker plan's run)?
 - **Q6. ROCm on 26.04.** Skip the ROCm apt source when AMD's repo has no
   dist for the host (proposed)? Or point 26.04 hosts at `noble`?
 
