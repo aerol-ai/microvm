@@ -1059,7 +1059,10 @@ log.
    Aerol's EKS in the AWS region nearest the data plane (D3), Raft WAL on
    io2 (`SB_RAFT_WAL_DIR`, which met the p99 target), a link hostname, a
    backup schedule. Aerol adds an AWS region when its first customer near
-   it signs up.
+   it signs up. For a data plane on the Aerol name (Phase 6 item 2), it
+   also writes that name's records in Aerol's DNS, keeps them on the
+   edge address the operator reports, and makes the data plane's
+   acme-dns login. Aerol runs the acme-dns server.
 3. Issue a one-time enrollment token. The stack trades it for the
    operator's enrollment credential. The enrollment also carries the CSR
    for the cell's orchestrator sub-CA, which the customer's root signs
@@ -1110,7 +1113,8 @@ Effort: human L / CC L.
 
 1. **EKS stack, managed mode.** New parameters: `EnrollmentToken`
    (NoEcho), `ControlEndpoint`, optional `PrivateLinkServiceName`,
-   `Domain`. It creates the data-ring KMS key, the root CA (Phase 4h), the optional VPC endpoint,
+   `Domain` (empty: the Aerol name, item 2) and an optional Route 53
+   zone for a customer name (item 2). It creates the data-ring KMS key, the root CA (Phase 4h), the optional VPC endpoint,
    and installs the chart in remote mode. `AdminPrincipalArn` stays empty
    by default. A new optional parameter makes the scoped Aerol role (D10);
    it is off unless the customer turns it on.
@@ -1122,11 +1126,74 @@ Effort: human L / CC L.
    pull-through cache rules for ECR Public, Quay and `registry.k8s.io`,
    plus Docker Hub and ghcr when the customer gives a token (ECR keeps
    it in Secrets Manager).
-2. **DNS and certificates.** Default: a subzone
-   `<org>.<region>.<aerol domain>` delegated to a Route 53 zone the stack
-   creates in the customer account; cert-manager does DNS-01 there with
-   Pod Identity. The wildcard key never leaves the account. A customer can
-   bring their own domain instead.
+2. **DNS and certificates: any provider (ER15).** AerolVM never calls a
+   DNS provider. It needs two things and checks only those: the names `D`
+   and `*.D` point at the data plane's edge load balancer, and a
+   certificate for `D` and `*.D` sits in the edge Secret. The API is
+   `https://D` and a sandbox port is `https://<id>-<port>.D`
+   (`charts/aerolvm/values.yaml:619-621`), so one wildcard covers every
+   sandbox link. One certificate per sandbox is not an option: Let's
+   Encrypt caps new certificates per domain each week, and each one
+   would publish a sandbox name in the public certificate logs. Each
+   part plugs in:
+   - *The name.* Default, on every cloud: the Aerol name
+     `<org>.<region>.<aerol domain>`. Its records live in Aerol's own DNS
+     (Cloudflare today, `Terraform/dns.tf`): the fleet manager (Phase 5
+     item 2) points `D` and `*.D` at the edge address the operator
+     reports, and updates them when it changes. The customer does no DNS
+     work. Or the customer's own name, at any DNS provider.
+   - *The records, for a customer name.* Manual (default): the install
+     prints the two records, and the customer adds them once at any
+     provider. Or ExternalDNS: the chart puts the hostname annotation on
+     the edge Service, and the customer's own ExternalDNS writes the
+     records (its built-in providers, or its webhook for any other). Or,
+     on AWS, the stack makes a Route 53 zone for `D` and prints the NS
+     records the customer adds at their provider; after that, records
+     and renewals need no one.
+   - *The certificate.* Aerol name: cert-manager's built-in `acmeDNS`
+     solver. Aerol runs an acme-dns server, points `_acme-challenge.D` at
+     it, and gives the data plane, at enrollment, a login that can change
+     only that one TXT record (acme-dns keeps two TXT values, which is
+     what `D` plus `*.D` needs). Customer name: any cert-manager issuer
+     the customer names (`edge.certManager.issuerRef`, which exists):
+     ACME DNS-01 through a built-in solver (Route 53, Cloudflare, Azure
+     DNS, Google Cloud DNS, Akamai, DigitalOcean, RFC2136, acme-dns) or
+     a webhook solver for any other, or a private CA (Vault, Venafi, AWS
+     Private CA). The docs recommend a one-time CNAME from
+     `_acme-challenge.D` to a small zone cert-manager can write
+     (`cnameStrategy: Follow`), so the cluster never holds a token for
+     the company's main domain: at most providers, Cloudflare included,
+     a token covers a whole zone, not one name. Or the customer brings
+     the certificate, made by any tool (`edge.existingTLSSecret`, which
+     exists).
+   - *The checks, the same for every choice.* The operator resolves `D`
+     and a random name under `D` and compares the answers with the edge
+     load balancer's addresses. A proxy in front (Cloudflare's orange
+     cloud, for example) fails this check on purpose: it breaks the SSH
+     gateway and raw TCP ports, and sandbox traffic would leave the
+     customer's cloud. The operator sets a condition, publishes
+     `aerolvm_edge_dns_ok`, and reports the name and its state to Aerol,
+     so the console shows which record to fix. `watchTLSCertificate`
+     (`pkg/daemon/tls_cert_watch.go:24`), which already reloads the
+     certificate, also publishes `aerolvm_edge_cert_not_after_unix`, in
+     the shape of `aerolvm_cluster_mtls_cert_not_after_unix`
+     (`internal/cluster/metrics.go:155`). Nothing in AerolVM renews a
+     brought certificate, so the expiry alert (Phase 7 item 8) is its
+     guard.
+   In every mode the wildcard key is made and kept in the customer's
+   cluster. Aerol owns the parent of an Aerol name, so Aerol could get a
+   certificate for it. That is the same trust as owning the parent; the
+   public certificate logs show every certificate issued, and a customer
+   who does not accept it uses their own name (Section 8). The Aerol
+   parent name is picked when the fleet manager is built; nothing in
+   this repo depends on it.
+   Tests: chart tests for each choice (the ExternalDNS annotation, the
+   acme-dns Issuer, a brought Secret, and the existing fail message when
+   none is set, `charts/aerolvm/templates/edge-config.yaml:5-6`); a DNS
+   check table test (matches, old address, proxy in front, no answer);
+   the expiry metric and alert rule tests; a lab run with Pebble (Let's
+   Encrypt's test server), acme-dns and a test DNS server in Docker, once
+   on the Aerol name and once on a customer name with manual records.
 3. **Cloud identity.** The issuer URL is the gateway's hostname. The stack
    can create the IAM OIDC provider (today neither the stack nor Terraform
    does).
@@ -1151,6 +1218,9 @@ Effort: human L / CC L.
    Enclaves on the nodes, and the artifact registry (Phase 4f): it
    pushes, pulls and deletes one test artifact, or prints WARN when
    no registry is set, because snapshots then stay on one worker.
+   It also checks that a certificate source is set (item 2); after
+   install, the operator's DNS check shows the two records to add
+   until they point at the edge.
    Pod mode cannot run Firecracker. This repo.
    Test: a preflight table test, one row per check, each red result
    naming its fix.
@@ -1180,7 +1250,8 @@ Effort: human L / CC L.
    Console and fleet manager: private. Stack, chart and cell limits:
    this repo.
 
-Effort: items 1-4 human M / CC S. Items 5-7 add human M / CC M.
+Effort: items 1-4 human M / CC S; the DNS and certificate choices in
+item 2 (ER15) add human M / CC S. Items 5-7 add human M / CC M.
 
 ### Phase 7. Upgrades, metering, operations
 
@@ -1329,10 +1400,13 @@ Effort: items 1-4 human M / CC S. Items 5-7 add human M / CC M.
    metrics: `aerolvm_link_*` (state, round trip, redials),
    `aerolvm_cutoff_*` (mode, budget left, outcomes), brake held, action-log
    outbox depth, token and sign-in signature refusals, customer-CA
-   certificate expiry, version-pin expiry (R1). Customer side, this repo:
+   certificate expiry, edge certificate expiry and edge DNS state
+   (`aerolvm_edge_cert_not_after_unix`, `aerolvm_edge_dns_ok`, ER15),
+   version-pin expiry (R1). Customer side, this repo:
    Prometheus rules in `setup/prometheus/` (link down, cut-off on, budget
    under 20 %, brake held, outbox near its cap, any signature refusal,
-   certificate or pin expiry under 14 days) with their tests
+   certificate or pin expiry under 14 days, edge DNS not on the edge
+   for 15 minutes) with their tests
    (`setup/prometheus/alerts_test.go`), one "data plane" Grafana
    dashboard in `setup/grafana/` checked by
    `setup/grafana/dashboard_metrics_test.go`, and one runbook line per
@@ -1357,7 +1431,9 @@ Item 8 adds human M / CC S.
    control cell in the nearest AWS region (D3). The EKS runs cover
    Firecracker both ways: one data plane on nested-virtualization nodes
    (`firecracker`) and one with `firecracker-nitro` (a cluster runs one
-   Firecracker kind).
+   Firecracker kind). The EKS run uses the Aerol name; the AKS run uses
+   a customer name at a provider other than Route 53, with manual
+   records (ER15).
 3. **Scale:** 100 control cells on one Aerol EKS cluster; one data plane
    with 50 workers.
 4. **Docs:** a new `byoc.mdx` page (five-language tabs per CLAUDE.md),
@@ -1449,6 +1525,7 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 | The role-bound certificate check refuses good nodes (Phase 4h) | Joins fail, or a renewal locks a node out | Built on external-CA mode, which ships; flat clusters keep the single-CA path; the lab runs both; a regression test per role |
 | The action log misses an Aerol action (E3) | The customer cannot see what Aerol did | A route test fails any admin route without an event; a Raft-ordered outbox; a gap marker and alert on overflow; 5.4 lists what the log does not cover |
 | A support bundle carries a secret into a ticket (E4) | A customer secret leaks to Aerol's support system | Settings by allowlist; free text left out by default; tests plant secrets in failure paths |
+| A data plane on the Aerol name (ER15) | Aerol owns the parent name and the acme-dns server, so Aerol could get a certificate for that name | Same trust as owning the parent; the key stays in the customer's cluster; public certificate logs show every certificate issued; a customer who does not accept this uses their own name |
 
 ## 9. Not in v1
 
@@ -1465,6 +1542,9 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 - A required vendor role. The Aerol role stays optional, and AWS only
   (D10).
 - A global front door that routes a create to the right customer.
+- DNS provider code inside AerolVM. cert-manager, ExternalDNS or the
+  customer write records; AerolVM only checks the result (Phase 6
+  item 2, ER15).
 
 ## 10. Where the code goes
 
@@ -1490,7 +1570,8 @@ Every row but the last is in this repo (D12).
 | Cut-off creates (E1) | `pkg/api/clustercreate`, `internal/service` (cut-off create mode), `internal/store` (cut-off journal table), `internal/cluster/fsm*.go` (budget grant, register op), `internal/cluster/gossip.go` (broadcast), `internal/config/config.go` |
 | BYOC metrics, alerts, dashboard (R2) | `internal/cluster/link*.go`, `internal/service` (cut-off counters), `setup/prometheus/`, `setup/grafana/` |
 | Version floor and pin limit (R1) | `internal/cluster/fsm_rollout.go`, `active_version.go`, `operator/internal/controller/upgrade.go` |
-| Private | `aerol-ai/microvm-billing` (fleet manager, console, sign-up, billing, orchestrator hosting, link endpoint) |
+| DNS and certificates (ER15) | `charts/aerolvm` (records choice, ExternalDNS annotation, acme-dns Issuer), `operator/internal/controller/` (DNS check, acme-dns login Secret from enrollment), `pkg/daemon/tls_cert_watch.go` (expiry metric), `cmd/aerolvm/k8s.go` (preflight), `setup/prometheus/` (alerts), `packaging/eks/aerolvm-eks.yaml` (`Domain`, optional Route 53 zone) |
+| Private | `aerol-ai/microvm-billing` (fleet manager, console, sign-up, billing, orchestrator hosting, link endpoint, Aerol-name DNS records and the acme-dns server) |
 
 ## 11. Questions for the owner (all answered 2026-12-19)
 
@@ -3095,14 +3176,17 @@ CODE PATHS (planned)                                   USER FLOWS (planned)
 [+] [★★★ PLANNED] support bundle (P7.7)
 [+] [★★★ PLANNED] artifact registry settings, ECR refresher, mirror prefix (4f, ER14)
 [+] [★★ PLANNED] [→E2E] (headless) user flow: snapshot made on one worker starts on another (4f, ER14)
+[+] [★★★ PLANNED] edge checks: DNS on the edge, certificate expiry metric, chart choices (P6.2, ER15)
+[+] [★★ PLANNED] [→E2E] (headless) user flow: onboard on the Aerol name, and on a customer name with manual records (P6.2, ER15)
 
-COVERAGE (planned): 36/36 paths have a named test  |  Code paths: 25/25  |  User flows: 11/11
-QUALITY: ★★★:27 ★★:9  |  GAPS: 0 (6 [→E2E] (headless) in the lab; 1 path already tested in the SDKs)
+COVERAGE (planned): 38/38 paths have a named test  |  Code paths: 26/26  |  User flows: 12/12
+QUALITY: ★★★:28 ★★:10  |  GAPS: 0 (7 [→E2E] (headless) in the lab; 1 path already tested in the SDKs)
 ```
 Legend: ★★★ behavior + edge + error  |  ★★ happy path  |  ★ smoke check  |  PLANNED = named in the plan, not built  |  [→E2E] = lab test
 
 What green does not prove: real NLB, PrivateLink, KMS and cert-manager
-timing (Docker and local keys stand in); those stay in the live EKS run
+timing, real DNS providers and Let's Encrypt (Docker, local keys,
+Pebble and acme-dns stand in); those stay in the live EKS run
 before GA (Phase 6, Phase 8). Tests to retire: none. Test plan artifact:
 `~/.gstack/projects/aerol-ai-microvm/sumansaurabh-plans-managed-sandbox-plane-eng-review-test-plan-20261219-130013.md`.
 
@@ -3161,6 +3245,8 @@ Nothing was deferred by an answer in this review. Considered and not taken:
 | Live-worker list on gateways | the witness report (Phase 3 item 2) | reuse: worker membership and admission (ER12) |
 | SDK back-off on 503 | Retry-After in all five SDKs (`sdk/go/internal/apiclient/retry_after.go` and peers) | reuse: the cut-off 503 path |
 | SNI router | caddy-l4 in the release Caddy (`.github/workflows/release.yml:417`) | reuse (13.1) |
+| Edge certificate from any issuer or a brought Secret | `charts/aerolvm/templates/certificate.yaml:1-22`, `edge.existingTLSSecret`, the fail message (`edge-config.yaml:5-6`), `watchTLSCertificate` (`pkg/daemon/tls_cert_watch.go:24`) | reuse: ER15 adds choices around them and no DNS provider code |
+| Certificate expiry alert | `SandboxdClusterCertExpiring` (`setup/prometheus/sandboxd-alerts.yml:720`) | reuse: the edge alert copies its shape (ER15) |
 
 ### 13.11 Diagrams (engineering review)
 
@@ -3204,6 +3290,8 @@ the register op's file (its seven branches) and the route table's file
 | KMS throttling (ER13) | a region-wide action | pacing and retry | back-off, alert | fleet action spreads over seconds |
 | Inner sessions (ER13) | orchestrator restart, 1 % loss | spike pass rule | jittered redial | nothing if the pass rule holds |
 | Gateway compromise (T10) | a broken-into gateway | threat row and docs | deny list, signer rotation | the customer's admin acts |
+| Edge DNS (ER15) | the records point at an old load balancer, or a proxy sits in front | DNS check table test | operator condition, alert, console names the record | sandbox links fail until fixed; the cause is named |
+| Edge certificate (ER15) | a brought certificate is not renewed, or ACME renewal fails | metric and alert rule tests | alert at 14 days | nothing if fixed in time |
 
 Critical gaps: 0. No path lacks both a test and error handling while failing silently.
 
@@ -3218,17 +3306,20 @@ Critical gaps: 0. No path lacks both a test and error handling while failing sil
 | Cut-off create, register op, model test (ER1, ER5, ER10) | `internal/cluster/` (FSM), `internal/service/` | link; signing helper |
 | Fleet tickets and pacing (ER2, ER13) | `internal/cluster/` admin routes | route table; signing helper |
 | Artifact registry (ER14, 4f) | `internal/config/`, `internal/service/` (pushers), `pkg/docker/`, `pkg/daemon/`, `packaging/eks/`, `charts/aerolvm/` | — |
+| DNS and certificate choices (ER15) | `charts/aerolvm/`, `operator/internal/controller/`, `pkg/daemon/tls_cert_watch.go`, `cmd/aerolvm/`, `setup/prometheus/`, `packaging/eks/` | — |
 | Docs and threat rows | `docs/`, `THREAT-MODEL.md` | all above |
 
 Parallel lanes: Lane A: link, relay, membership. Lane B: signing helper,
 then key sets. Lane C: route table. Lane D: SNI router limits. Lane E: artifact
-registry.
-Execution order: launch A + B + C + D + E. Merge B and C. Then fleet tickets.
+registry. Lane F: DNS and certificate choices.
+Execution order: launch A + B + C + D + E + F. Merge B and C. Then fleet tickets.
 Merge A. Then the cut-off create. Docs last.
 Conflict flags: lanes A and the cut-off create both touch
 `internal/cluster/`; run the cut-off create only after A merges.
 Lane E shares `internal/service/` with lane B, in different files;
-merge them in either order.
+merge them in either order. Lanes E and F both edit
+`charts/aerolvm/values.yaml` and `packaging/eks/aerolvm-eks.yaml`;
+merge E first, then rebase F.
 
 ## Implementation Tasks (engineering review)
 Synthesized from this review's findings. Each task derives from a specific
@@ -3300,11 +3391,15 @@ CEO task T16 ("settle the 18 open items") is done by this review.
   - Surfaced by: after the review — ER14 (owner instruction)
   - Files: internal/config/config.go, internal/service/snapshot_push.go, internal/service/template_push.go, internal/service/wasm_checkpoint_push.go, pkg/daemon/daemon.go, pkg/docker/mirror_rewrite.go, packaging/eks/aerolvm-eks.yaml, charts/aerolvm/
   - Verify: config, refresher and mirror table tests; lab on EKS with ECR: a snapshot made on worker A starts on worker B, and an HA sandbox started from a snapshot is recreated after its worker dies
+- [ ] **E17 (P1, human: ~1w / CC: ~4h)** — DNS — DNS and certificates with any provider: the Aerol name with acme-dns, manual or ExternalDNS records, any cert-manager issuer or a brought certificate, one DNS check and one expiry metric
+  - Surfaced by: after the review — ER15 (owner instruction)
+  - Files: charts/aerolvm/, operator/internal/controller/, pkg/daemon/tls_cert_watch.go, cmd/aerolvm/k8s.go, setup/prometheus/, packaging/eks/aerolvm-eks.yaml, docs/src/content/docs/byoc.mdx
+  - Verify: chart, DNS check, metric and alert rule tests; lab onboarding with Pebble and acme-dns on the Aerol name and on a customer name with manual records
 
 ### Unresolved decisions (engineering review)
 
 None. Every choice in this review has an answer (D19-D33), and ER14
-follows the owner's direct instruction.
+and ER15 follow the owner's direct instructions.
 
 ## Engineering review summary
 
@@ -3314,14 +3409,14 @@ follows the owner's direct instruction.
 - Code Quality Review: 3 issues found (ER9, the KMS algorithm, stale text after ER7)
 - Test Review: diagram produced, 1 gap identified (order of events, ER10)
 - Performance Review: 3 issues found (client cache, boot-path hop, KMS quota), 2 OK
-- After the review: 1 issue added on the owner's instruction (ER14, no registry for snapshots and templates in BYOC)
+- After the review: 2 issues added on the owner's instructions (ER14, no registry for snapshots and templates in BYOC; ER15, DNS and certificates tied to Route 53)
 - NOT in scope: written
 - What already exists: written
 - TODOS.md updates: 0 items proposed to user (nothing deferred)
 - Failure modes: 0 critical gaps flagged
 - Unresolved decisions: 0 in this review
 - Outside voice: Codex unavailable (model_not_found); native Claude subagent completed, 9 findings (8 acted on through ER11-ER13, 1 already covered)
-- Parallelization: 5 lanes, 5 parallel / 1 sequential (cut-off create after lanes A and B)
+- Parallelization: 6 lanes, 6 parallel / 1 sequential (cut-off create after lanes A and B)
 - Lake Score: 4/5 (ER1, ER4, ER9 and ER10 picked the 10/10 option; ER5 picked 8/10)
 
 ## Decision ledger
@@ -4048,7 +4143,37 @@ Actual answer: direct instruction, "fix the registry gap in the plan itsef" (202
 Accepted scope: Phase 4f rewritten as "Images, snapshots and templates stay in the customer's registry" (artifact-registry settings with a username; ECR password refresher; file mode for other clouds; no AOCR retention suffix; optional pull-through cache with a settable prefix and a Docker Hub rule; auto-import off; WARN with no registry; tests). Phase 6 item 1: the stack makes the ECR creation template, the Pod Identity role and optional cache rules. Phase 6 item 5: the preflight checks the registry. Also the 5.5 row, a 5.3 metadata note, the Section 9 line, the Phase 4 effort line, 13.6 coverage, 13.13 lane E, task E16 and test plan rows. Defaults chosen without a question: ECR first (D9's tested path); a credential file on other clouds (D9, Section 9); setting names left to code review.
 History: none
 
-Approval readiness: PASS (2026-12-19, engineering review). Rows checked, each applied only to its answer's scope: scope D19 (original arrangement); ER1 (D20), ER2 (D21, re-asked as D22, same answer), ER3 (D23), ER4 (D24), ER5 (D25), ER6 (D26), ER7 (D27), ER8 (D28), ER9 (D29), ER10 (D30), ER11 (D31), ER12 (D32), ER13 (D33), ER14 (owner instruction after the review: "fix the registry gap in the plan itsef"). Carried without a new question, each citing what it follows from: the register op as one decision function with table tests (CEO-D7 proof); the flat-cluster regression contract (D11, Section 6 header); the key-rotation row in the `Verify` test (ER1 proof); the client-cache and boot-path notes (ER7, CLAUDE.md rule 2); the KMS algorithm (ER2, ER6 item 10); stale-text corrections after ER7 (diagram line, G3 row, 5.1 label). No declined, deferred or unanswered change is in accepted work. TODO choices: none proposed (nothing was deferred).
+### ER15: DNS and certificates must work with any provider
+
+Finding: Phase 6 item 2 made a Route 53 zone the default and said only
+"bring their own domain" otherwise. Route 53 exists only on AWS, so AKS,
+GKE and plain Helm installs had no default, and a customer whose DNS is
+at Cloudflare or any other provider had no written path. Found after the
+review, while answering the owner's questions on subdomains.
+Plan baseline: 6.2 "a subzone `<org>.<region>.<aerol domain>` delegated
+to a Route 53 zone the stack creates in the customer account".
+Runtime evidence (branch head `f9f284160`): the chart already takes any
+cert-manager issuer or a brought Secret
+(`charts/aerolvm/templates/certificate.yaml:1-22`,
+`charts/aerolvm/templates/edge-config.yaml:5-6`,
+`charts/aerolvm/values.yaml:619-639`); the certificate is reloaded when it
+changes (`pkg/daemon/daemon.go:274-275`, `pkg/daemon/tls_cert_watch.go:24`);
+no edge certificate expiry metric exists, only
+`aerolvm_cluster_mtls_cert_not_after_unix` (`internal/cluster/metrics.go:155`)
+and its alert (`setup/prometheus/sandboxd-alerts.yml:720`); Aerol's DNS is
+Cloudflare (`Terraform/dns.tf`). Outside (provider docs): Cloudflare lets
+NS records hand a subdomain to another provider on every plan; Cloudflare
+API tokens cover whole zones, not single names; cert-manager has built-in
+solvers, webhook solvers, `acmeDNS` and `cnameStrategy: Follow`;
+ExternalDNS adds providers through webhooks.
+Comparison grid: none; a direct instruction.
+Question: none asked; the owner's instruction settles it.
+State: approved
+Actual answer: direct instruction, "customer could be in any of the domain, we can;t have restrictions. it should be built in such that way this part could be plugged with any tech" (2026-12-20)
+Accepted scope: Phase 6 item 2 rewritten as "DNS and certificates: any provider" (AerolVM checks a two-part contract and calls no DNS provider; the Aerol name works on every cloud through records in Aerol's DNS and an acme-dns login for one TXT record; a customer name takes manual records, ExternalDNS, or a Route 53 zone on AWS; any cert-manager issuer or a brought certificate; one DNS check and one expiry metric for every choice; tests). Also Phase 6 items 1 and 5 and the effort line, Phase 5 item 2, Phase 7 item 8 metrics and alerts, Phase 8 item 2, a Section 8 risk row, a Section 9 line, Section 10 rows, 13.6, 13.10, 13.12, 13.13 lane F, task E17 and test plan rows. Defaults chosen without a question: the Aerol name as the default on every cloud (no customer DNS work); manual records as the default for a customer name (any provider, no token); acme-dns for the Aerol name's certificate (built into cert-manager, and its login covers one record); setting names left to code review.
+History: replaces the Route 53 default in Phase 6 item 2 (written before the CEO review and carried into this one); the Route 53 zone stays as an AWS option for a customer name.
+
+Approval readiness: PASS (2026-12-19, engineering review; re-checked 2026-12-20 for ER15). Rows checked, each applied only to its answer's scope: scope D19 (original arrangement); ER1 (D20), ER2 (D21, re-asked as D22, same answer), ER3 (D23), ER4 (D24), ER5 (D25), ER6 (D26), ER7 (D27), ER8 (D28), ER9 (D29), ER10 (D30), ER11 (D31), ER12 (D32), ER13 (D33), ER14 (owner instruction after the review: "fix the registry gap in the plan itsef"), ER15 (owner instruction after the review: "it should be built in such that way this part could be plugged with any tech"). Carried without a new question, each citing what it follows from: the register op as one decision function with table tests (CEO-D7 proof); the flat-cluster regression contract (D11, Section 6 header); the key-rotation row in the `Verify` test (ER1 proof); the client-cache and boot-path notes (ER7, CLAUDE.md rule 2); the KMS algorithm (ER2, ER6 item 10); stale-text corrections after ER7 (diagram line, G3 row, 5.1 label). No declined, deferred or unanswered change is in accepted work. TODO choices: none proposed (nothing was deferred).
 
 ## GSTACK REVIEW REPORT
 
@@ -4056,7 +4181,7 @@ Approval readiness: PASS (2026-12-19, engineering review). Rows checked, each ap
 |--------|---------|-----|------|--------|----------|
 | CEO Review | `/plan-ceo-review` | Scope & strategy | 1 | ISSUES OPEN (as logged 2026-12-19 04:52Z; its 18 open items were settled by the Eng Review below) | 7 proposals, 7 accepted, 0 deferred |
 | Outside Review | Codex via the outside-voice step of `/plan-ceo-review` and `/plan-eng-review` | Independent 2nd opinion | 2 | unavailable both runs (`model_not_found`, `gpt-6.3-astra`); native Claude subagent fallback completed both runs | CEO run: 6 native findings, all resolved (the sealed-binding item by ER6 item 12); Eng run: 9 native findings, 8 acted on (ER11-ER13), 1 already covered |
-| Eng Review | `/plan-eng-review` | Architecture & tests (required) | 1 (this run) | CLEAR | 19 issues, 0 critical gaps (ER14 added after the review on the owner's instruction) |
+| Eng Review | `/plan-eng-review` | Architecture & tests (required) | 1 (this run) | CLEAR | 20 issues, 0 critical gaps (ER14 and ER15 added after the review on the owner's instructions) |
 | Design Review | `/plan-design-review` | UI/UX gaps | 0 | — (not installed: `./setup --add-include plan-design-review`) | — |
 | DX Review | `/plan-devex-review` | Developer experience gaps | 0 | — | — |
 
