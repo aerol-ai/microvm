@@ -12,7 +12,7 @@
     "releases:sync": "node scripts/sync-releases.mjs"
   },
   "dependencies": {
-    "@amplitude/analytics-browser": "2.52.0",
+    "@amplitude/analytics-browser": "2.55.1",
     "@astrojs/markdown-satteri": "0.4.10",
     "@astrojs/react": "^7.1.10",
     "@astrojs/starlight": "^0.43.2",
