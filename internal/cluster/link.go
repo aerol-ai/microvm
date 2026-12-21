@@ -1,0 +1,816 @@
+package cluster
+
+// The link (BYOC, plans/managed-sandbox-plane.md Phase 1 item 1).
+//
+// In a BYOC data plane Aerol hosts the orchestrator, and the customer's
+// network lets the data plane out on TCP 443 only. So the orchestrator can
+// no longer dial its nodes. Each gateway dials each orchestrator node once
+// and keeps one multiplexed session open over mTLS (yamux, ER6 item 10).
+// Either end opens streams on it:
+//
+//	gateway ──TLS (node cert, role ingress)──► orchestrator node
+//	        ◄── stream "relay <worker id>"   orchestrator reaches a worker
+//	        ──► stream "call"                 a node reaches the orchestrator
+//
+// Workers never dial Aerol and need no route to it (ER7). The orchestrator
+// checks the gateway's node:<id> and role SANs when the session opens. The
+// calls inside each stream still run node-pinned mTLS end to end, so a
+// gateway carries bytes it cannot read and cannot pose as another node.
+//
+// Each stream starts with one header line from its opener and one status
+// line from the acceptor:
+//
+//	opener   → "AEROLVM-LINK/1 <kind> <arg>\n"  then its own bytes at once
+//	acceptor → "OK\n" or "NO <reason>\n"        then its own bytes
+//
+// The opener does not wait for the status line before it writes: a TLS
+// ClientHello goes out with the header, and the status line is read in
+// front of the ServerHello (linkStreamConn). So a stream costs no extra
+// round trip over the WAN, and a refusal still reaches the opener as a
+// reason instead of a bare EOF.
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"expvar"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hashicorp/yamux"
+)
+
+const (
+	// linkProtocol is the first word of every stream header. A new
+	// version gets a new word, so an old peer refuses it by name.
+	linkProtocol = "AEROLVM-LINK/1"
+	// linkMaxHeaderLine bounds the header and status lines. A node id is
+	// at most a few dozen bytes; anything longer is a peer speaking
+	// something else.
+	linkMaxHeaderLine = 512
+	// linkHeaderTimeout bounds how long an accepted stream may take to
+	// send its header. A slow header holds a stream slot, nothing else.
+	linkHeaderTimeout = 10 * time.Second
+
+	// linkKeepAliveInterval: the orchestrator pings each session every
+	// second (Phase 1 item 1), so a dead gateway is seen within about
+	// linkKeepAliveInterval + linkWriteTimeout, well inside the 15 s
+	// capacity lease (capacity_lease.go).
+	linkKeepAliveInterval = time.Second
+	linkWriteTimeout      = 5 * time.Second
+	// linkStreamOpenTimeout: yamux closes the whole session when an
+	// opened stream is not acknowledged in time. A live peer acknowledges
+	// in one round trip; 30 s only ends a session that has stopped.
+	linkStreamOpenTimeout  = 30 * time.Second
+	linkStreamCloseTimeout = time.Minute
+
+	// DefaultLinkMaxStreams bounds the streams one session may hold open
+	// at once on the accepting side. A gateway at its share of a 500
+	// worker cell holds 40 to 170 requests at once to each server
+	// (internal_transport.go); 4,096 leaves room for exec and log streams.
+	DefaultLinkMaxStreams = 4096
+
+	// Redial (ER6 item 2): full jitter, 1 s base, 60 s cap. After a drop
+	// the first redial is spread over 0-3 s, so a cell-wide drop does not
+	// bring every gateway back in the same instant (ER19).
+	linkRedialBase        = time.Second
+	linkRedialCap         = 60 * time.Second
+	linkFirstRedialSpread = 3 * time.Second
+	// linkStableSession: a session that lived this long resets the
+	// backoff. One that drops sooner keeps growing it, so a flapping
+	// endpoint is not redialed in a tight loop.
+	linkStableSession = 10 * time.Second
+)
+
+// Link stream kinds.
+const (
+	// LinkStreamRelay is opened by an orchestrator node on a gateway's
+	// session; its argument is the worker node id to reach (Phase 1 item 2).
+	LinkStreamRelay = "relay"
+	// LinkStreamCall is opened by a gateway on an orchestrator node's
+	// session to reach that node's internal API (Phase 1 item 3).
+	LinkStreamCall = "call"
+)
+
+var (
+	linkSessionsOpen    = expvar.NewInt("aerolvm_cluster_link_sessions_open")
+	linkSessionsTotal   = expvar.NewInt("aerolvm_cluster_link_sessions_total")
+	linkSessionRefusals = expvar.NewMap("aerolvm_cluster_link_session_refusals_total")
+	linkStreamRefusals  = expvar.NewMap("aerolvm_cluster_link_stream_refusals_total")
+	linkStreamsOpened   = expvar.NewInt("aerolvm_cluster_link_streams_opened_total")
+	linkRedials         = expvar.NewInt("aerolvm_cluster_link_redials_total")
+)
+
+// ErrLinkNotLinked is returned when no session to the node is open.
+var ErrLinkNotLinked = errors.New("cluster link: node is not linked")
+
+// LinkRefusedError is what the opener of a stream sees when the other end
+// refused it. Reason is the acceptor's one-line reason.
+type LinkRefusedError struct{ Reason string }
+
+func (e *LinkRefusedError) Error() string {
+	return "cluster link: stream refused: " + e.Reason
+}
+
+// LinkStreamHandler takes one inbound stream of its kind from peerID. It
+// returns an error to refuse the stream (the opener gets the error's text
+// as the reason), or a function that owns the stream until it returns. The
+// stream is closed after serve returns.
+type LinkStreamHandler func(ctx context.Context, peerID, arg string) (serve func(net.Conn), err error)
+
+// linkHeader is one parsed stream header.
+type linkHeader struct {
+	kind string
+	arg  string
+}
+
+func validLinkToken(s string) bool {
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for _, r := range s {
+		if r <= ' ' || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func formatLinkHeader(kind, arg string) (string, error) {
+	if !validLinkToken(kind) {
+		return "", fmt.Errorf("cluster link: bad stream kind %q", kind)
+	}
+	if arg == "" {
+		return linkProtocol + " " + kind + "\n", nil
+	}
+	if !validLinkToken(arg) {
+		return "", fmt.Errorf("cluster link: bad stream argument %q", arg)
+	}
+	return linkProtocol + " " + kind + " " + arg + "\n", nil
+}
+
+// readLinkLine reads one '\n'-terminated line of at most linkMaxHeaderLine
+// bytes, byte by byte, so nothing after the line is consumed: the bytes
+// that follow belong to the stream's payload.
+func readLinkLine(r io.Reader) (string, error) {
+	var buf [linkMaxHeaderLine]byte
+	var one [1]byte
+	n := 0
+	for {
+		if _, err := io.ReadFull(r, one[:]); err != nil {
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				err = io.EOF
+			}
+			return "", err
+		}
+		if one[0] == '\n' {
+			return string(buf[:n]), nil
+		}
+		if n == len(buf) {
+			return "", errors.New("cluster link: header line too long")
+		}
+		buf[n] = one[0]
+		n++
+	}
+}
+
+func parseLinkHeader(line string) (linkHeader, error) {
+	fields := strings.Split(line, " ")
+	if len(fields) < 2 || len(fields) > 3 || fields[0] != linkProtocol {
+		return linkHeader{}, errors.New("cluster link: bad stream header")
+	}
+	h := linkHeader{kind: fields[1]}
+	if len(fields) == 3 {
+		h.arg = fields[2]
+		if !validLinkToken(h.arg) {
+			return linkHeader{}, errors.New("cluster link: bad stream argument")
+		}
+	}
+	if !validLinkToken(h.kind) {
+		return linkHeader{}, errors.New("cluster link: bad stream kind")
+	}
+	return h, nil
+}
+
+// linkReason makes an error's text safe for one status line.
+func linkReason(err error) string {
+	if err == nil {
+		return "refused"
+	}
+	s := strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r < ' ' || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, err.Error())
+	if len(s) > linkMaxHeaderLine-4 {
+		s = s[:linkMaxHeaderLine-4]
+	}
+	if s == "" {
+		s = "refused"
+	}
+	return s
+}
+
+// linkStreamConn is the opener's side of a stream. Its first Read takes the
+// acceptor's status line off the stream before any payload, so a refusal
+// comes back as a LinkRefusedError.
+type linkStreamConn struct {
+	net.Conn
+	statusOnce sync.Once
+	statusErr  error
+}
+
+func (c *linkStreamConn) Read(p []byte) (int, error) {
+	c.statusOnce.Do(func() {
+		line, err := readLinkLine(c.Conn)
+		switch {
+		case err != nil:
+			c.statusErr = fmt.Errorf("cluster link: read stream status: %w", err)
+		case line == "OK":
+		case strings.HasPrefix(line, "NO "):
+			c.statusErr = &LinkRefusedError{Reason: strings.TrimPrefix(line, "NO ")}
+		default:
+			c.statusErr = errors.New("cluster link: bad stream status")
+		}
+	})
+	if c.statusErr != nil {
+		return 0, c.statusErr
+	}
+	return c.Conn.Read(p)
+}
+
+// linkSession is one open session to a peer, on either end.
+type linkSession struct {
+	peerID  string
+	mux     *yamux.Session
+	started time.Time
+}
+
+// open starts a stream of kind with arg. It does not wait for the
+// acceptor: the returned conn reports a refusal on its first Read.
+func (s *linkSession) open(ctx context.Context, kind, arg string) (net.Conn, error) {
+	header, err := formatLinkHeader(kind, arg)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	stream, err := s.mux.OpenStream()
+	if err != nil {
+		return nil, fmt.Errorf("cluster link: open stream to %s: %w", s.peerID, err)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = stream.SetWriteDeadline(deadline)
+	}
+	if _, err := io.WriteString(stream, header); err != nil {
+		_ = stream.Close()
+		return nil, fmt.Errorf("cluster link: write stream header to %s: %w", s.peerID, err)
+	}
+	_ = stream.SetWriteDeadline(time.Time{})
+	linkStreamsOpened.Add(1)
+	return &linkStreamConn{Conn: stream}, nil
+}
+
+// linkRegistry holds the open sessions by peer node id. A peer holds at
+// most one: a newer session replaces the older one, which is closed, so a
+// gateway that redials after a half-open drop is never routed to the
+// dead session.
+type linkRegistry struct {
+	mu       sync.RWMutex
+	sessions map[string]*linkSession
+}
+
+func newLinkRegistry() *linkRegistry {
+	return &linkRegistry{sessions: map[string]*linkSession{}}
+}
+
+func (r *linkRegistry) put(s *linkSession) {
+	r.mu.Lock()
+	old := r.sessions[s.peerID]
+	r.sessions[s.peerID] = s
+	r.mu.Unlock()
+	linkSessionsTotal.Add(1)
+	if old == nil {
+		linkSessionsOpen.Add(1)
+		return
+	}
+	_ = old.mux.Close()
+}
+
+// drop removes s if it is still the peer's session.
+func (r *linkRegistry) drop(s *linkSession) {
+	r.mu.Lock()
+	cur, ok := r.sessions[s.peerID]
+	if ok && cur == s {
+		delete(r.sessions, s.peerID)
+	}
+	r.mu.Unlock()
+	if ok && cur == s {
+		linkSessionsOpen.Add(-1)
+	}
+}
+
+func (r *linkRegistry) get(peerID string) (*linkSession, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	s, ok := r.sessions[peerID]
+	if !ok || s.mux.IsClosed() {
+		return nil, false
+	}
+	return s, true
+}
+
+func (r *linkRegistry) peers() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]string, 0, len(r.sessions))
+	for id, s := range r.sessions {
+		if !s.mux.IsClosed() {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (r *linkRegistry) closeAll() {
+	r.mu.Lock()
+	all := r.sessions
+	r.sessions = map[string]*linkSession{}
+	r.mu.Unlock()
+	for _, s := range all {
+		_ = s.mux.Close()
+		linkSessionsOpen.Add(-1)
+	}
+}
+
+// linkMuxConfig is the yamux configuration for both ends.
+func linkMuxConfig(logger *slog.Logger) *yamux.Config {
+	cfg := yamux.DefaultConfig()
+	cfg.EnableKeepAlive = true
+	cfg.KeepAliveInterval = linkKeepAliveInterval
+	cfg.ConnectionWriteTimeout = linkWriteTimeout
+	cfg.StreamOpenTimeout = linkStreamOpenTimeout
+	cfg.StreamCloseTimeout = linkStreamCloseTimeout
+	if logger != nil {
+		cfg.LogOutput = nil
+		cfg.Logger = slog.NewLogLogger(logger.Handler(), slog.LevelDebug)
+	} else {
+		cfg.LogOutput = io.Discard
+	}
+	return cfg
+}
+
+// linkStreamServer dispatches the streams a peer opens to the handler for
+// each kind, holding at most maxStreams at once.
+type linkStreamServer struct {
+	handlers   map[string]LinkStreamHandler
+	maxStreams int
+	logger     *slog.Logger
+}
+
+func (d *linkStreamServer) serve(ctx context.Context, s *linkSession) {
+	// Ending the context ends the session, so a session registered in
+	// the moment a Close ran cannot outlive it.
+	stop := context.AfterFunc(ctx, func() { _ = s.mux.Close() })
+	defer stop()
+	slots := make(chan struct{}, d.maxStreams)
+	for {
+		stream, err := s.mux.AcceptStream()
+		if err != nil {
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			linkStreamRefusals.Add("busy", 1)
+			go refuseLinkStream(stream, "busy: too many streams")
+			continue
+		}
+		go func() {
+			defer func() { <-slots }()
+			d.handle(ctx, s.peerID, stream)
+		}()
+	}
+}
+
+func refuseLinkStream(stream net.Conn, reason string) {
+	_ = stream.SetDeadline(time.Now().Add(linkHeaderTimeout))
+	_, _ = readLinkLine(stream)
+	_, _ = io.WriteString(stream, "NO "+reason+"\n")
+	_ = stream.Close()
+}
+
+func (d *linkStreamServer) handle(ctx context.Context, peerID string, stream net.Conn) {
+	defer stream.Close()
+	_ = stream.SetReadDeadline(time.Now().Add(linkHeaderTimeout))
+	line, err := readLinkLine(stream)
+	if err != nil {
+		linkStreamRefusals.Add("header", 1)
+		return
+	}
+	_ = stream.SetReadDeadline(time.Time{})
+	h, err := parseLinkHeader(line)
+	if err != nil {
+		linkStreamRefusals.Add("header", 1)
+		_, _ = io.WriteString(stream, "NO "+linkReason(err)+"\n")
+		return
+	}
+	handler := d.handlers[h.kind]
+	if handler == nil {
+		linkStreamRefusals.Add("kind", 1)
+		_, _ = io.WriteString(stream, "NO unknown stream kind "+h.kind+"\n")
+		return
+	}
+	serve, err := handler(ctx, peerID, h.arg)
+	if err != nil {
+		linkStreamRefusals.Add(h.kind, 1)
+		if d.logger != nil {
+			d.logger.Warn("cluster link: stream refused", "peer", peerID, "kind", h.kind, "arg", h.arg, "error", err)
+		}
+		_, _ = io.WriteString(stream, "NO "+linkReason(err)+"\n")
+		return
+	}
+	if _, err := io.WriteString(stream, "OK\n"); err != nil {
+		return
+	}
+	serve(stream)
+}
+
+// LinkServerConfig configures the orchestrator end of the link.
+type LinkServerConfig struct {
+	// TLS is this orchestrator node's cluster TLS material. Required.
+	TLS *ClusterTLS
+	// Authorize refuses a gateway after its certificate checked out: the
+	// deny list and the admitted-key check (internal_server.go). nil
+	// accepts every gateway with a valid certificate.
+	Authorize func(nodeID string, leaf *x509.Certificate) error
+	// Handlers serve the streams gateways open, by kind.
+	Handlers map[string]LinkStreamHandler
+	// MaxStreams bounds the streams one session holds at once;
+	// 0 means DefaultLinkMaxStreams.
+	MaxStreams int
+	Logger     *slog.Logger
+}
+
+// LinkServer is the orchestrator end: it accepts gateway sessions and
+// opens streams on them.
+type LinkServer struct {
+	cfg      LinkServerConfig
+	reg      *linkRegistry
+	streams  *linkStreamServer
+	ctx      context.Context
+	cancel   context.CancelFunc
+	mu       sync.Mutex
+	listener net.Listener
+	wg       sync.WaitGroup
+}
+
+// NewLinkServer builds the orchestrator end. Serve starts it.
+func NewLinkServer(cfg LinkServerConfig) (*LinkServer, error) {
+	if cfg.TLS == nil {
+		return nil, errors.New("cluster link: TLS material required")
+	}
+	if cfg.MaxStreams <= 0 {
+		cfg.MaxStreams = DefaultLinkMaxStreams
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &LinkServer{
+		cfg:     cfg,
+		reg:     newLinkRegistry(),
+		streams: &linkStreamServer{handlers: cfg.Handlers, maxStreams: cfg.MaxStreams, logger: cfg.Logger},
+		ctx:     ctx,
+		cancel:  cancel,
+	}, nil
+}
+
+// Listen binds addr and serves gateway sessions on it until Close.
+func (s *LinkServer) Listen(addr string) (net.Addr, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("cluster link: listen on %q: %w", addr, err)
+	}
+	s.Serve(ln)
+	return ln.Addr(), nil
+}
+
+// Serve accepts gateway sessions on ln (plain TCP; the link runs its own
+// TLS) until Close.
+func (s *LinkServer) Serve(ln net.Listener) {
+	s.mu.Lock()
+	s.listener = ln
+	s.mu.Unlock()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				s.accept(conn)
+			}()
+		}
+	}()
+}
+
+// accept runs the TLS handshake and the session checks for one gateway
+// connection, then serves the session until it ends.
+func (s *LinkServer) accept(raw net.Conn) {
+	_ = raw.SetDeadline(time.Now().Add(internalTLSHandshakeTimeout))
+	conn := tls.Server(raw, s.cfg.TLS.serverConfig())
+	if err := conn.HandshakeContext(s.ctx); err != nil {
+		linkSessionRefusals.Add("handshake", 1)
+		_ = raw.Close()
+		return
+	}
+	_ = raw.SetDeadline(time.Time{})
+	state := conn.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		linkSessionRefusals.Add("handshake", 1)
+		_ = conn.Close()
+		return
+	}
+	leaf := state.PeerCertificates[0]
+	peerID := ExtractPeerNodeID(leaf)
+	if reason, err := s.checkGateway(peerID, leaf); err != nil {
+		linkSessionRefusals.Add(reason, 1)
+		if s.cfg.Logger != nil {
+			s.cfg.Logger.Warn("cluster link: session refused", "peer", peerID, "reason", reason, "error", err)
+		}
+		_ = conn.Close()
+		return
+	}
+	mux, err := yamux.Server(conn, linkMuxConfig(s.cfg.Logger))
+	if err != nil {
+		_ = conn.Close()
+		return
+	}
+	sess := &linkSession{peerID: peerID, mux: mux, started: time.Now()}
+	s.reg.put(sess)
+	if s.cfg.Logger != nil {
+		s.cfg.Logger.Info("cluster link: gateway linked", "peer", peerID, "remote", raw.RemoteAddr().String())
+	}
+	s.streams.serve(s.ctx, sess)
+	s.reg.drop(sess)
+	_ = mux.Close()
+	if s.cfg.Logger != nil {
+		s.cfg.Logger.Info("cluster link: gateway unlinked", "peer", peerID)
+	}
+}
+
+// checkGateway refuses anything but a gateway (role ingress) with a node
+// id: workers never hold a link (ER7), and a server has no business
+// dialing another server's link.
+func (s *LinkServer) checkGateway(peerID string, leaf *x509.Certificate) (string, error) {
+	if peerID == "" {
+		return "identity", errors.New("certificate names no node id")
+	}
+	if role := ExtractPeerRole(leaf); role != JoinRoleIngress {
+		return "role", fmt.Errorf("certificate role %q may not hold a link", role)
+	}
+	if s.cfg.Authorize != nil {
+		if err := s.cfg.Authorize(peerID, leaf); err != nil {
+			return "authorize", err
+		}
+	}
+	return "", nil
+}
+
+// Open starts a stream of kind to the linked gateway gatewayID.
+func (s *LinkServer) Open(ctx context.Context, gatewayID, kind, arg string) (net.Conn, error) {
+	sess, ok := s.reg.get(gatewayID)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrLinkNotLinked, gatewayID)
+	}
+	return sess.open(ctx, kind, arg)
+}
+
+// Linked lists the gateways that hold a session to this node.
+func (s *LinkServer) Linked() []string { return s.reg.peers() }
+
+// IsLinked reports whether gatewayID holds a session to this node.
+func (s *LinkServer) IsLinked(gatewayID string) bool {
+	_, ok := s.reg.get(gatewayID)
+	return ok
+}
+
+// Close stops accepting, ends every session and waits for them.
+func (s *LinkServer) Close() error {
+	s.cancel()
+	s.mu.Lock()
+	ln := s.listener
+	s.mu.Unlock()
+	var err error
+	if ln != nil {
+		err = ln.Close()
+	}
+	s.reg.closeAll()
+	s.wg.Wait()
+	return err
+}
+
+// LinkClientConfig configures the gateway end of the link.
+type LinkClientConfig struct {
+	// TLS is this gateway's cluster TLS material. Required.
+	TLS *ClusterTLS
+	// Endpoints are the orchestrator nodes' link addresses (host:port).
+	Endpoints []string
+	// Handlers serve the streams orchestrator nodes open, by kind.
+	Handlers map[string]LinkStreamHandler
+	// MaxStreams bounds the streams one session holds at once;
+	// 0 means DefaultLinkMaxStreams.
+	MaxStreams int
+	Logger     *slog.Logger
+
+	// Dial opens the TCP connection; nil uses the internal-channel dialer.
+	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// sleep and jitter are swapped by tests.
+	sleep  func(ctx context.Context, d time.Duration) error
+	jitter func(n int64) int64
+}
+
+// LinkClient is the gateway end: it keeps one session to each endpoint and
+// redials it when it drops.
+type LinkClient struct {
+	cfg     LinkClientConfig
+	reg     *linkRegistry
+	streams *linkStreamServer
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+}
+
+// NewLinkClient builds the gateway end. Start begins dialing.
+func NewLinkClient(cfg LinkClientConfig) (*LinkClient, error) {
+	if cfg.TLS == nil {
+		return nil, errors.New("cluster link: TLS material required")
+	}
+	if len(cfg.Endpoints) == 0 {
+		return nil, errors.New("cluster link: no orchestrator endpoints")
+	}
+	for _, ep := range cfg.Endpoints {
+		if _, _, err := net.SplitHostPort(ep); err != nil {
+			return nil, fmt.Errorf("cluster link: endpoint %q: %w", ep, err)
+		}
+	}
+	if cfg.MaxStreams <= 0 {
+		cfg.MaxStreams = DefaultLinkMaxStreams
+	}
+	if cfg.Dial == nil {
+		cfg.Dial = newInternalDialer().DialContext
+	}
+	if cfg.sleep == nil {
+		cfg.sleep = sleepCtx
+	}
+	if cfg.jitter == nil {
+		cfg.jitter = rand.Int64N
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &LinkClient{
+		cfg:     cfg,
+		reg:     newLinkRegistry(),
+		streams: &linkStreamServer{handlers: cfg.Handlers, maxStreams: cfg.MaxStreams, logger: cfg.Logger},
+		ctx:     ctx,
+		cancel:  cancel,
+	}, nil
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// linkRedialDelay is the wait before redial number attempt (0-based) after
+// a drop: the first is spread over 0-3 s, later ones are full jitter on
+// 1 s doubling up to 60 s.
+func linkRedialDelay(attempt int, jitter func(int64) int64) time.Duration {
+	if attempt <= 0 {
+		return time.Duration(jitter(int64(linkFirstRedialSpread)))
+	}
+	ceiling := linkRedialCap
+	if attempt < 7 { // 1 s << 6 = 64 s, past the cap
+		ceiling = min(linkRedialBase<<attempt, linkRedialCap)
+	}
+	return time.Duration(jitter(int64(ceiling)))
+}
+
+// Start begins one dial loop per endpoint.
+func (c *LinkClient) Start() {
+	for _, ep := range c.cfg.Endpoints {
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			c.run(ep)
+		}()
+	}
+}
+
+func (c *LinkClient) run(endpoint string) {
+	attempt := 0
+	for {
+		sess, err := c.dial(endpoint)
+		if err == nil {
+			c.streams.serve(c.ctx, sess)
+			c.reg.drop(sess)
+			_ = sess.mux.Close()
+			if c.cfg.Logger != nil {
+				c.cfg.Logger.Warn("cluster link: session to orchestrator ended", "endpoint", endpoint, "orchestrator", sess.peerID)
+			}
+			if time.Since(sess.started) >= linkStableSession {
+				attempt = 0
+			}
+		} else if c.ctx.Err() == nil && c.cfg.Logger != nil {
+			c.cfg.Logger.Warn("cluster link: dial orchestrator failed", "endpoint", endpoint, "error", err)
+		}
+		if c.ctx.Err() != nil {
+			return
+		}
+		delay := linkRedialDelay(attempt, c.cfg.jitter)
+		attempt++
+		if err := c.cfg.sleep(c.ctx, delay); err != nil {
+			return
+		}
+		linkRedials.Add(1)
+	}
+}
+
+// dial opens one session to endpoint and registers it.
+func (c *LinkClient) dial(endpoint string) (*linkSession, error) {
+	dialCtx, cancel := context.WithTimeout(c.ctx, internalDialTimeout+internalTLSHandshakeTimeout)
+	defer cancel()
+	raw, err := c.cfg.Dial(dialCtx, "tcp", endpoint)
+	if err != nil {
+		return nil, err
+	}
+	conn := tls.Client(raw, c.cfg.TLS.clientConfig())
+	if err := conn.HandshakeContext(dialCtx); err != nil {
+		_ = raw.Close()
+		return nil, fmt.Errorf("tls handshake: %w", err)
+	}
+	leaf := conn.ConnectionState().PeerCertificates[0]
+	peerID := ExtractPeerNodeID(leaf)
+	if peerID == "" {
+		_ = conn.Close()
+		return nil, errors.New("orchestrator certificate names no node id")
+	}
+	// Only an orchestrator node may hold the other end. Any node
+	// certificate chains to the cluster CA, so without this a worker or
+	// another gateway that took over the address could receive this
+	// gateway's relay traffic.
+	if role := ExtractPeerRole(leaf); role != JoinRoleServer {
+		_ = conn.Close()
+		return nil, fmt.Errorf("endpoint %s presents role %q, want %q", endpoint, role, JoinRoleServer)
+	}
+	mux, err := yamux.Client(conn, linkMuxConfig(c.cfg.Logger))
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	sess := &linkSession{peerID: peerID, mux: mux, started: time.Now()}
+	c.reg.put(sess)
+	if c.cfg.Logger != nil {
+		c.cfg.Logger.Info("cluster link: linked to orchestrator", "endpoint", endpoint, "orchestrator", peerID)
+	}
+	return sess, nil
+}
+
+// Open starts a stream of kind to the orchestrator node serverID.
+func (c *LinkClient) Open(ctx context.Context, serverID, kind, arg string) (net.Conn, error) {
+	sess, ok := c.reg.get(serverID)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrLinkNotLinked, serverID)
+	}
+	return sess.open(ctx, kind, arg)
+}
+
+// Linked lists the orchestrator nodes this gateway holds a session to.
+func (c *LinkClient) Linked() []string { return c.reg.peers() }
+
+// Close stops redialing, ends every session and waits for the loops.
+func (c *LinkClient) Close() error {
+	c.cancel()
+	c.reg.closeAll()
+	c.wg.Wait()
+	return nil
+}
