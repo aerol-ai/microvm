@@ -2249,6 +2249,10 @@ type Config struct {
 	ClusterOrchestratorFile    string
 	ClusterLinkEntryListenAddr string
 	ClusterLinkEndpoints       []string
+	// ClusterNoSandboxRoutes is SB_CLUSTER_SERVE_SANDBOX_ROUTES=false: an
+	// orchestrator node that serves no sandbox route (D5). Stored the
+	// other way round so a Config built in code serves them, as before.
+	ClusterNoSandboxRoutes bool
 	// ClusterJoinListenAddr is the join listener (plans/kubectl-style-
 	// cluster-ops.md eng D3): TLS with this server's node cert, no client
 	// cert, and only the three join paths. Server roles in cluster mode

@@ -24,7 +24,7 @@ func TestLinkConfigLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.OrchestratorRemote() || cfg.ClusterLinkListenAddr != "" || cfg.ClusterOrchestratorFile != "" {
+	if cfg.OrchestratorRemote() || cfg.ClusterLinkListenAddr != "" || cfg.ClusterOrchestratorFile != "" || !cfg.ServesSandboxRoutes() {
 		t.Fatalf("link settings on by default: %+v", cfg)
 	}
 	if cfg.ClusterLinkEntryListenAddr != DefaultLinkEntryListenAddr || cfg.LinkEntryPort() != "7004" {
@@ -48,6 +48,21 @@ func TestLinkConfigLoad(t *testing.T) {
 	t.Setenv("SB_CLUSTER_LINK_ENDPOINTS", "link.example:443, 10.1.0.5:7443")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "needs SB_CLUSTER_LINK_LISTEN") {
 		t.Fatalf("endpoints with no link listener = %v", err)
+	}
+	t.Setenv("SB_CLUSTER_LINK_ENDPOINTS", "")
+
+	// D5: a typo must not leave sandbox routes on, and true is the default.
+	t.Setenv("SB_CLUSTER_SERVE_SANDBOX_ROUTES", "nah")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "must be true or false") {
+		t.Fatalf("a typo = %v", err)
+	}
+	t.Setenv("SB_CLUSTER_SERVE_SANDBOX_ROUTES", "true")
+	if cfg, err := Load(); err != nil || !cfg.ServesSandboxRoutes() {
+		t.Fatalf("true = %v, serves %v", err, cfg.ServesSandboxRoutes())
+	}
+	t.Setenv("SB_CLUSTER_SERVE_SANDBOX_ROUTES", "false")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "only the server role") {
+		t.Fatalf("false on a single node = %v", err)
 	}
 }
 
@@ -119,6 +134,20 @@ func TestValidateLinkConfig(t *testing.T) {
 			wantErr: "uses the port of SB_GOSSIP_BIND_ADDR"},
 		{name: "worker entry setting may share a port: a worker serves no entry",
 			cfg: Config{EnableCluster: true, NodeRole: NodeRoleWorker, ClusterOrchestratorRemote: true, ClusterLinkEntryListenAddr: "0.0.0.0:7001", GossipBindAddr: "0.0.0.0:7001"}},
+		{name: "orchestrator node serving no sandbox routes",
+			cfg: Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterLinkListenAddr: "0.0.0.0:7443", ClusterNoSandboxRoutes: true}},
+		{name: "no sandbox routes on a mixed node",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleMixed, ClusterNoSandboxRoutes: true},
+			wantErr: "only the server role"},
+		{name: "no sandbox routes on a server that also runs sandboxes",
+			cfg:     Config{EnableCluster: true, NodeRole: "server,worker", ClusterNoSandboxRoutes: true},
+			wantErr: "only the server role"},
+		{name: "no sandbox routes on a gateway",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterNoSandboxRoutes: true},
+			wantErr: "only the server role"},
+		{name: "no sandbox routes on a single node",
+			cfg:     Config{NodeRole: NodeRoleServer, ClusterNoSandboxRoutes: true},
+			wantErr: "only the server role"},
 		{name: "remote gateway with a missing file",
 			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: filepath.Join(t.TempDir(), "nope.json"), ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr},
 			wantErr: "no such file"},

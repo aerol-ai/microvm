@@ -24,6 +24,10 @@ import (
 //	                    SB_CLUSTER_LINK_ENTRY_LISTEN=0.0.0.0:7004 (default)
 //	worker              SB_CLUSTER_ORCHESTRATOR=remote
 //
+// An orchestrator node also sets SB_CLUSTER_SERVE_SANDBOX_ROUTES=false
+// (D5): the customer's gateways are the API edge, so create bodies, exec,
+// files and sessions never pass through Aerol.
+//
 // Every setting is off by default, and a cluster without them runs as
 // before.
 
@@ -115,6 +119,10 @@ func (c Config) linkEntryListen() string {
 // it reaches only over the link (SB_CLUSTER_ORCHESTRATOR=remote).
 func (c Config) OrchestratorRemote() bool { return c.ClusterOrchestratorRemote }
 
+// ServesSandboxRoutes reports whether this node's API serves sandbox
+// routes; false only with SB_CLUSTER_SERVE_SANDBOX_ROUTES=false (D5).
+func (c Config) ServesSandboxRoutes() bool { return !c.ClusterNoSandboxRoutes }
+
 // loadLinkConfig reads the link settings after the node roles are known.
 func (cfg *Config) loadLinkConfig() error {
 	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("SB_CLUSTER_ORCHESTRATOR"))); v {
@@ -132,6 +140,11 @@ func (cfg *Config) loadLinkConfig() error {
 	}
 	cfg.ClusterOrchestratorFile = strings.TrimSpace(os.Getenv("SB_CLUSTER_ORCHESTRATOR_FILE"))
 	cfg.ClusterLinkEntryListenAddr = getEnv("SB_CLUSTER_LINK_ENTRY_LISTEN", DefaultLinkEntryListenAddr)
+	serve, set, err := envBoolStrict("SB_CLUSTER_SERVE_SANDBOX_ROUTES")
+	if err != nil {
+		return err
+	}
+	cfg.ClusterNoSandboxRoutes = set && !serve
 	return cfg.validateLinkConfig()
 }
 
@@ -160,6 +173,14 @@ func (cfg *Config) validateLinkConfig() error {
 			return fmt.Errorf("SB_CLUSTER_LINK_ENDPOINTS: %w", err)
 		}
 		cfg.ClusterLinkEndpoints = eps
+	}
+	if cfg.ClusterNoSandboxRoutes {
+		// A worker owns sandboxes and takes the calls forwarded to them; a
+		// gateway is the API edge. Only a node that does neither may refuse
+		// sandbox routes.
+		if !cfg.EnableCluster || !cfg.IsServer() || cfg.IsWorker() || cfg.IsIngress() {
+			return fmt.Errorf("SB_CLUSTER_SERVE_SANDBOX_ROUTES=false is for cluster nodes with only the server role, got SB_NODE_ROLE=%q", cfg.NodeRole)
+		}
 	}
 	if !cfg.ClusterOrchestratorRemote {
 		if cfg.ClusterOrchestratorFile != "" {
