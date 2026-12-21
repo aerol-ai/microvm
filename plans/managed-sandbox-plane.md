@@ -52,8 +52,9 @@ This plan builds two of them (ER18).
   `Admitter`). Enterprise runs a `control-only` cell at Aerol and a
   remote-mode data plane in the customer's cloud. A trial is the
   enterprise shape with one small orchestrator pod, trial caps and
-  cleanup, so a trial that buys becomes an enterprise customer without
-  a move.
+  cleanup, so a trial that buys becomes an enterprise customer with no
+  change on its side: Aerol moves the orchestrator out of the trial
+  cluster to one with its own operator (Phase 6 item 6, ER20).
 - How customers are kept apart. In SaaS, by the account key (`OwnerRef`)
   inside a shared orchestrator (`internal/service/owner_scope.go:22-95`).
   In BYOC, by a separate orchestrator, CA and keys. BYOC customers do not
@@ -369,7 +370,7 @@ that serve this table's cell-to-node rows (Phase 4d).
 | node to cell | usage | per-sandbox samples: CPU, memory, running time (no names) |
 | node to cell | audit heads (optional) | hashes only |
 | node to cell | certificate join (Phase 4h) | the node's certificate and role; no join token |
-| node to cell | operator calls (Phase 2 item 2) | desired-version reads, rollout API calls, enrollment |
+| node to cell | operator calls (Phase 2 item 2) | desired-version and rollout reads, its own version, enrollment; never Start or Rollback (Phase 7 item 1, ER20) |
 | node to cell | gateway public keys (Phase 4b) | the public half of the gateway signer's keys, each signed by the customer's data-ring key (O1), published as the JWKS |
 | node to cell | signed token records (Phase 4i) | a token record (hash, never the secret) with the customer's signature |
 | node to cell | witness reports (Phase 3 item 2) | which workers each gateway's gossip sees alive |
@@ -431,10 +432,10 @@ upgrade, and a version pin the customer controls (Phase 0 and 7).
 | Event | Running sandboxes | API calls on them | Creates | Recovery |
 |---|---|---|---|---|
 | Link down < grace | keep running | served from the gateway's placement feed and owner cache; cut-off sandboxes by gossip (Phase 3 item 6) | after 10 s with no leader reachable, non-HA creates come from the gateway's share of the cut-off budget (Phase 3 item 6); others 503 `orchestrator_unreachable` + Retry-After | registered with the leader on reconnect |
-| Link down for the whole data plane, any length | keep running; recreate-policy ones freeze at lease expiry | as above, except frozen ones (503) | non-HA creates from the cut-off budget until it or its grant runs out, then 503 | brake holds: nothing orphaned or moved; thaw on reconnect; cut-off sandboxes registered once |
+| Link down for the whole data plane, any length | keep running; recreate-policy ones freeze at lease expiry. In pod mode a recreate-policy sandbox cannot freeze: its toolboxd ends it when the lease runs out (`internal/service/ownership_lease_pod.go:60-62`), and it starts again fresh, with its state lost, on reconnect (ER20) | as above, except frozen ones (503) | non-HA creates from the cut-off budget until it or its grant runs out, then 503 | brake holds: nothing orphaned or moved; thaw on reconnect; cut-off sandboxes registered once |
 | One worker cannot reach the cell through any gateway, data-plane peers see it alive | keep running | served | placed elsewhere | witness says "alive": no move |
 | One worker really dead | gone | 503 then 410 for non-HA; HA ones recreated (one started from a snapshot only when the artifact registry is set, Phase 4f) | placed elsewhere | as today |
-| Control cell quorum lost, or the 1-pod trial cell restarting | as "link down" | as "link down" | as "link down": cut-off budget for non-HA creates if one is granted, else 503 | `recover-quorum` runbook; a trial pod comes back on its own |
+| Control cell quorum lost, or the 1-pod trial cell restarting | as "link down" | as "link down" | as "link down": cut-off budget for non-HA creates if one is granted, else 503. A 1-pod trial cell takes no recreate-policy creates from a pod-mode data plane, because a routine pod restart would end them (Phase 6 item 6, ER20) | `recover-quorum` runbook (it writes a new cell generation, Phase 3 item 7); a trial pod comes back on its own |
 
 ## 6. Phases
 
@@ -464,6 +465,9 @@ See Section 7 for the full list. The ones that gate later phases:
 5. **#1792** Firecracker sandboxes from templates built on v0.7.7 have no
    DNS. Firecracker is in v1 (Q7).
 
+Items 1-2 belong to M1. Items 3-5 come by M2, before the design
+partner's first live run (Phase 8 item 2, ER20).
+
 ### Phase 1. The link
 
 Goal: a node in network B serves a cell whose orchestrator sits in network A,
@@ -477,9 +481,30 @@ with only outbound TCP 443 from B to A.
    handshakes when an orchestrator node restarts with workers behind 3
    gateways, and capacity-push delay under 1 % loss at 40 ms. Pass: pushes
    stay inside the capacity lease TTL (at least 15 s,
-   `capacity_lease.go:15-40`) and no brake trips. Inner sessions redial
-   with the ER6 item 2 jitter; if the loss stall fails, use more than one
-   TCP connection per gateway and orchestrator node.
+   `capacity_lease.go:15-40`) and no brake trips. Worker inner sessions
+   spread their first redial over 0-10 s, inside the capacity lease
+   (ER6 item 2, ER20): at 2,000 workers and 3 orchestrator nodes that is
+   about 6,000 mTLS handshakes, and servers ask for 1 CPU each
+   (`charts/aerolvm/values.yaml:764-766`). The spike measures handshakes
+   a second per orchestrator node and missed leases. If the loss stall
+   fails, use more than one TCP connection per gateway and orchestrator
+   node.
+   *Router reload* (ER20). Each cell added or removed changes the SNI
+   router's routes. On Caddy, every admin-API change is a full reload,
+   and a reload closes every upgraded HTTP connection
+   (`pkg/caddy/client.go:175-177`); whether caddy-l4 keeps its proxied
+   TCP connections across a reload is not known. Trial churn makes about
+   110 route changes a day per region [estimated]. Test: add and remove a
+   cell's route while other cells' links are open. Pass: no other link
+   drops. If it fails, the router reads its routes from a map it reloads
+   without a config reload, or route changes are batched to one a minute
+   and the 0-3 s redial covers the drop.
+   *Witness size* (ER20). Gateways report the workers they see alive
+   every second (Phase 3 item 2). Full lists from 3 gateways for 2,000
+   workers to 3 orchestrator nodes are about 1.8 MB/s [estimated], more
+   than one flow carries at 40 ms and 1 % loss (below). So reports carry
+   only changes, plus a full list every 60 s [estimated]; the spike
+   measures their size.
    *Create load* (ER19). The scale bar is about 1,000 creates a second
    per cell (`plans/kubernetes-v2-architecture.md` F31), and in BYOC all
    of it rides a few link sessions (about 9 per cell after ER7). Today's
@@ -530,9 +555,15 @@ with only outbound TCP 443 from B to A.
    reports on time.
    *Bulk reload* (ER19). The placement feed keeps the last 65,536
    changes (`internal/cluster/placement_changelog.go:38`). A gateway
-   further behind than that, or one that sees a restore
+   further behind than that, or whose server installed a Raft snapshot
    (`internal/cluster/fsm.go:4581-4585`), walks every row again
-   (`internal/cluster/agent_placement_feed.go:19-21`). A cell at 1,000
+   (`internal/cluster/agent_placement_feed.go:19-21`). A restore from a
+   backup is different: the cell's index is now below the gateway's
+   cursor, and a server parks such a poll as if it were a lagging
+   follower (`placement_changelog.go:252-255`), so the gateway would
+   route on old rows. So every feed answer carries the cell generation,
+   and a gateway that sees a new one drops its cursor and reloads
+   (Phase 3 item 7, ER20). A cell at 1,000
    creates a second fills the ring in about 30 s [estimated: about 2,000
    applies a second], so after a cut each gateway may reload up to 100k
    rows, about 75 MB [estimated, 751 bytes a row,
@@ -541,7 +572,8 @@ with only outbound TCP 443 from B to A.
    session at low priority, so capacity pushes never wait behind it, and
    gateways start their reloads at random times over a few seconds.
    Lab test: a cut longer than the ring at 1,000 creates a second; no
-   worker loses its lease while the gateways reload.
+   worker loses its lease while the gateways reload. A restore from a
+   backup: every gateway reloads at its next poll (ER20).
    The link transport plugs into the per-node client cache
    (`internal/cluster/client.go:545-555`), so each worker keeps one
    keep-alive TLS connection through its gateway, not a handshake per
@@ -609,7 +641,8 @@ with only outbound TCP 443 from B to A.
    (chain, `server` role SAN, deny list; `internal/cluster/tls.go:98`),
    so no new key is handed out. The gateway sends the hold with the
    forward. The worker checks it locally: right signature and kind, this
-   worker, not expired. Then it skips the binding read
+   worker, not expired (with 30 s allowed for clock skew [estimated],
+   ER20). Then it skips the binding read
    (`pkg/api/clustercreate/overlap.go:187`) and takes the lifetime id
    from the hold for the size check instead of reading the row
    (`internal/service/service.go:2927`).
@@ -617,8 +650,11 @@ with only outbound TCP 443 from B to A.
    listener today (`pkg/api/clustercreate/clustercreate.go:167-197`), and
    the binding read is what stops a forged forward (T11). So a worker
    never skips that read on the word of a header. A forward with no hold
-   still makes the read, as today. A hold that fails any check is
-   refused, counted and alerted (R2).
+   still makes the read, as today. A hold with a bad signature, kind,
+   worker or signer is refused, counted and alerted (R2). An expired
+   hold is not refused: the worker counts it and makes the binding read,
+   as with no hold. The customer runs the worker's clock, and a clock a
+   few minutes fast must not fail every create on that worker (ER20).
    *Promote refuses a missing hold.* Today a promote for a row that does
    not exist writes a fresh row (`internal/cluster/fsm.go:1226-1242`). A
    promote from a signed-hold create carries a new field, and the FSM
@@ -631,8 +667,10 @@ with only outbound TCP 443 from B to A.
    rare case.
    *Mixed versions.* An older leader sends no hold, and an older worker
    ignores one: both take today's path.
-   Tests: a hold with a bad signature, another kind, another worker, an
-   expired time or a denied signer is refused; a client-set forward
+   Tests: a hold with a bad signature, another kind, another worker or
+   a denied signer is refused; an expired hold, and one checked on a
+   worker whose clock runs 2 minutes fast, falls back to the binding
+   read (ER20); a client-set forward
    header with no hold still makes the binding read; a hold cancelled
    after signing fails at promote and leaves no row and no sandbox; an
    old leader or an old worker takes today's path; old promote entries
@@ -698,8 +736,10 @@ only outbound 443 from B.
    (`operator/internal/controller/identity.go:30-43`), but send
    `MintJoinToken` to the remote cell with the enrollment credential
    instead of the local admin secret (lab only: Phase 4h replaces token
-   joins for gateways and workers with join by certificate). Point `apiURL` and the rollout calls
-   at the remote endpoint (`cluster_controller.go:296-298`).
+   joins for gateways and workers with join by certificate). Point `apiURL` and the rollout reads
+   at the remote endpoint (`cluster_controller.go:296-298`). In remote
+   mode this operator never calls Start or Rollback, and the cell refuses
+   both from the enrollment credential (Phase 7 item 1, ER20).
 3. **Operator, Aerol side.** A `control-only` shape: orchestrator pods, the link
    listener Service, no gateways or worker pools. Validation allows
    `gateways: 0` and empty `workerPools` only in this shape. Trial cells
@@ -729,7 +769,8 @@ Effort: human M / CC M.
    release shows in the customer's action log with that person's name.
 2. **Data-plane witness.** Gateways report, over the link, which workers
    their own gossip sees alive, with each one's node id, role and internal
-   address (ER12). The leader treats a worker as dead only when
+   address (ER12). A report carries only changes, plus a full list every
+   60 s (Phase 1 item 0, ER20). The leader treats a worker as dead only when
    its link is gone and the gateways also lose it. A death the gateways
    confirm goes ahead even above the brake's share (D8 forbids acting on
    "cannot hear", not on a confirmed death). If no gateway reports, the
@@ -857,26 +898,92 @@ Effort: human M / CC M.
    reconnect before its journal row registers. In remote mode:
    - Destroy only with proof of a delete (a delete record for its
      incarnation), as today.
+   - A delete keeps its proof until the owner has acted on it (ER20).
+     Today a delete record lives `SB_AUDIT_DELETED_GRACE` (1 h), and at
+     most `SB_AUDIT_DELETED_INDEX_MAX` (100,000) are kept, oldest evicted
+     first (`internal/config/config.go:2966-2967`,
+     `internal/cluster/fsm.go:972`); a busy cell passes the cap in
+     minutes [estimated]. So a worker cut off for 2 hours, whose
+     sandboxes users deleted meanwhile, would find no proof and keep them
+     running for good. In remote mode, a delete whose owner has not
+     confirmed the local destroy keeps its record until the owner
+     confirms (a new, version-gated op the worker sends after the
+     destroy) or leaves the cell. These records sit outside the grace and
+     the cap; there are at most as many as the sandboxes on unreachable
+     workers. A safety cap of 1,000,000 [estimated] alerts when reached.
    - Without that proof, keep the sandbox running and unplaced, count
      it, alert (R2), and report it to the cell through the gateway. The
-     customer's admin sees the list and keeps or deletes each one.
-   - A cell that lost state is seen, not guessed. A restore writes a new
-     cell generation into the cell's state. The cell also sends the last
-     Raft index it applied with each feed answer, and gateways and
-     workers remember the highest index they saw. A new generation, or a
-     lower index, means the cell went back in time: workers put their
-     sandboxes back (`AssertOwnership`), one audit event each, and
-     nothing is orphaned or moved until that finishes (the brake holds,
-     item 1).
+     customer's admin lists them and keeps or deletes each one with a new
+     `aerolvm unplaced list|keep|delete` command (next to
+     `cmd/aerolvm/nodes.go`), on a cluster admin route that needs the
+     customer's admin, never a fleet ticket. Keep registers the sandbox
+     through the register op (item 6), which adopts its incarnation id;
+     delete destroys it on its worker. It is admin only, like the node
+     commands, so it has no SDK method. One still unplaced after 7 days
+     alerts again [estimated] (ER20).
+   - A cell that went back in time is seen, not guessed (ER20 replaces
+     ER19's Raft-index rule). Each cell has a generation id. A new one is
+     written at bootstrap, at every restore from a backup, at
+     `recover-quorum` ("Entries only this server had become committed",
+     `cmd/sandboxd/ops.go:71-73`), and when a trial pod that lost its
+     volume bootstraps again. It goes on the link hello, every feed
+     answer and every lease and ownership read; gateways and workers keep
+     the last one they saw on disk. A Raft index is not used: a follower
+     one entry behind answers with a lower index and is not a rollback
+     (`internal/cluster/placement_changelog.go:252-255`), and workers get
+     no feed answers (only gateways run the feed,
+     `internal/cluster/agent_placement_feed.go:97-99`).
+   - On a new generation (ER20), a put-back runs:
+     - Every gateway drops its feed, token-mirror and deny-mirror cursors
+       and reloads (Phase 1 item 1).
+     - Each worker stops two things until the put-back ends: destroying a
+       local sandbox whose row names another owner
+       (`internal/service/service.go:1763-1781`), and the owner watcher
+       starting a sandbox it owns but does not hold
+       (`internal/cluster/owner_watcher.go:37-42`). Without this, an HA
+       sandbox that failed over from worker A to worker B after the backup
+       is destroyed on B ("ownership reassigned"), and A starts it fresh:
+       its running state is lost.
+     - Each worker reports what it holds (sandbox id, incarnation id,
+       running). A copy a worker holds wins over the restored row: if
+       exactly one worker holds a copy, the row is pointed at that worker
+       and incarnation, with one audit event. If two workers hold
+       different copies, both keep running and both are listed for the
+       customer's admin (rare).
+     - Nothing is orphaned or moved while the put-back runs (the brake
+       holds, item 1). It ends when every linked worker has reported, or
+       after 10 min [estimated]; a worker that reports later goes through
+       the same rules.
+     - When it ends, a row no worker holds is not started again: an HA
+       row is listed for the admin (start again or delete), and a non-HA
+       row becomes orphaned (410), as when its worker dies. Otherwise a
+       sandbox deleted after the backup comes back.
+   - A restore also brings back what was revoked after the backup:
+     deleted API tokens (`internal/cluster/fsm_tokens.go:15-26`) and
+     denied nodes (`internal/cluster/fsm_join.go:14-29`). A mirror ahead
+     of the cell hears "unchanged" (`fsm_tokens.go:225-227`), but a
+     gateway that restarts walks the restored list. So each gateway keeps
+     a durable local list of the token deletes and node denials it has
+     seen, keeps refusing them after a new generation, and alerts until
+     the cell has them again. The restore runbook has the customer's admin
+     re-apply that list with one `aerolvm` command (ER20).
    - Journal rows from a cut (item 6) are left alone until their register
      op answers.
    - Flat clusters keep today's rule (D11).
-   - Fragile area: regression tests next to `cluster_ownership.go` and the
-     feed; PR call-out on replay safety and split brain. Tests: a cell
+   - Fragile area: regression tests next to `cluster_ownership.go`,
+     `service.go`, `owner_watcher.go` and the feed; replay tests for the
+     new ops; PR call-out on replay safety and split brain. Tests: a cell
      restored from a backup an hour old (every sandbox kept and put back,
-     one event each); a row with a delete record is still destroyed; a
-     journal row older than an hour in a long cut is kept; the flat-cluster
-     table is unchanged.
+     one event each); an HA sandbox that moved from A to B after the
+     backup stays on B and its row points at B; an HA sandbox deleted
+     after the backup is not started again; a token deleted and a node
+     denied after the backup stay refused, also on a gateway that
+     restarts; a follower one entry behind raises no alarm; the
+     generation changes at bootstrap, restore and `recover-quorum`; a row
+     with a delete record is still destroyed; a worker cut off for 2 hours
+     destroys the sandboxes deleted meanwhile, on a cell past its record
+     cap; keep and delete from the unplaced list; a journal row older than
+     an hour in a long cut is kept; the flat-cluster table is unchanged.
 
 Tests: brake table tests (share, window, recovery); a manual release by
 the customer's admin or by a fleet ticket moves HA sandboxes, writes
@@ -930,7 +1037,8 @@ restart mid-journal and a leader change mid-registration. A failing run
 is shrunk to its shortest form and kept as a permanent table row.
 
 Effort: items 1-5 human M / CC M. Item 6 adds human XL / CC L. Item 7
-adds human M / CC M (ER19). Fragile
+adds human M / CC M (ER19); its restore rules, kept delete records and
+the unplaced command add human M / CC M (ER20). Fragile
 area: PR call-outs required.
 
 ### Phase 4. Trust split
@@ -1163,11 +1271,11 @@ h. **The customer owns data-plane identity** (spec review round 2,
    `fleet.admin` can mint join tokens (`internal/cluster/join.go:25-32`,
    `:54`), so Aerol could admit a worker of its own and be sent env.
    - *Root.* The customer's account holds the root CA: an AWS Private CA
-     the EKS stack makes by default, or a cert-manager issuer (Vault, an
-     HSM) the chart points at elsewhere. AWS Private CA charges a monthly
-     fee per CA, so a trial can pick a cert-manager CA issuer instead (its
-     root key sits in a Kubernetes Secret in the customer's cluster),
-     which has no fee.
+     the EKS stack makes by default for a paid customer, or a cert-manager
+     issuer (Vault, an HSM) the chart points at elsewhere. AWS Private CA
+     charges a monthly fee per CA, so for a trial the stack's default is a
+     cert-manager CA issuer (its root key sits in a Kubernetes Secret in
+     the customer's cluster), which has no fee (ER20).
    - *Hand-off at enrollment.* The fleet manager sends a CSR for the
      cell's orchestrator sub-CA with the enrollment (Phase 5 item 3). The
      customer's side (the stack, or the chart's enrollment job) signs it
@@ -1266,6 +1374,9 @@ log.
    has no backup job). Build an online backup: the server takes a Raft
    snapshot (the kind Raft already takes to trim its log) and the backup
    copies that snapshot with the VACUUM INTO database, so no pod stops.
+   It also copies the recovery payload files under `<raft>/recovery`
+   (`internal/cluster/recovery_store.go:54-63`), which the snapshot holds
+   only by reference (ER20).
    Each cell gets a schedule (made by the operator for its cells) that
    uploads the backup, encrypted with a per-region key Aerol holds, to a
    bucket in the cell's region: every 15 min for a paid cell and every
@@ -1273,19 +1384,38 @@ log.
    restore drill per region restores one random cell into a scratch
    namespace and checks it; a failed drill pages. A restore writes a new
    cell generation (Phase 3 item 7). Built by M2.
+   *Restore* (ER20). The way to restore is written down and scripted,
+   not left to a person: the operator's bootstrap-from-backup path
+   (Phase 7 item 6) puts the database, the recovery files and the Raft
+   snapshot into one orchestrator pod, runs `recover-quorum`
+   (`raft.RecoverCluster`, `internal/cluster/raft_recovery.go:54`) so it
+   is the only voter with a new generation, then grows the cell to its
+   size. On Kubernetes today a restore means a held pod and
+   `kubectl exec` (`operator/internal/controller/podspec.go:593-600`). That
+   path moves from M3 to M2, so the drill, a trial move to paid
+   (Phase 6 item 6) and a zone loss run by script: a lost zone can hold
+   about 250 trial cells [estimated], restored a few at a time.
    *Shared CRDs* (ER19). Cells share one Kubernetes cluster, and
    AerolVM's two CRDs are cluster-wide. The chart's pre-upgrade hook sets
    them to that chart's copy with no version check
    (`operator/cmd/aerolvm-operator/crds.go:58-71`,
    `charts/aerolvm/templates/crd-upgrade.yaml`, on by default:
    `charts/aerolvm/values.yaml:850`). So during a wave, a `helm upgrade`
-   of a cell still on the older chart (a trial going from 1 to 3 pods,
-   say) puts the older CRDs back, and the API server drops the newer
+   of a cell still on the older chart (a moved trial growing from 1 to 3
+   pods, say) puts the older CRDs back, and the API server drops the newer
    fields on the next write. Hosted cells set
    `cluster.operator.upgradeCRDs: false`; the wave script applies the
-   newest CRDs once per Kubernetes cluster before each wave; and
-   `--apply-crds` refuses to replace a CRD with an older one (it compares
-   the version annotation). The last part is open source and also guards
+   newest CRDs once per Kubernetes cluster before each wave, and before
+   it creates any cell on a newer chart (the hook runs on upgrades only,
+   `charts/aerolvm/templates/crd-upgrade.yaml:21`); and `--apply-crds`
+   refuses to replace a CRD with an older one. Today the CRDs carry no
+   release version, only the code generator's
+   (`charts/aerolvm/crds/aerolvm.io_aerolnodes.yaml:5-6`), so each CRD
+   gets a new `aerolvm.io/release` annotation, and a CRD without it
+   counts as the oldest (ER20). An older chart's hook runs the older
+   operator, which has no guard, so on Aerol's side `upgradeCRDs: false`
+   and the wave script are what protect; the guard protects from its
+   first release on. The guard is open source and also protects
    self-hosters running two releases in one cluster.
 3. Issue a one-time enrollment token. The stack trades it for the
    operator's enrollment credential. The enrollment also carries the CSR
@@ -1303,9 +1433,41 @@ log.
    enrollment service (private, with the fleet manager) takes the token,
    hands out the CSR, takes back the signed certificate and starts the
    cell.
+   *The enrollment service, written out* (ER20):
+   - *States.* reserved → CSR handed out → signed sub-CA back → cell
+     starting → linked. A failure names its state. A reservation unused
+     for 7 days is deleted [estimated].
+   - *Token.* The one-time token stays valid until the cell's first link,
+     not its first use, so a stack that fails at minute 20, rolls back
+     and runs again needs no one at Aerol. A re-issue still revokes the
+     old one (ER6 item 7). The stack waits up to 30 min for the first
+     link [estimated], then fails with the state named.
+   - *Where the sub-CA key lives.* cert-manager makes it in the cell's
+     namespace, as a CA issuer Secret, sealed at rest with Aerol's
+     regional KMS key (EKS secret encryption). Only the CSR leaves. It
+     signs only the cell's orchestrator certificates.
+   - *Limits on the sub-CA.* The CSR asks for path length 0 and a name
+     limit to the cell's names. The preflight checks that the customer's
+     root, or its Vault intermediate, can sign a CA with those limits; a
+     Vault issuer with its own path length can refuse, and the preflight
+     names the fix before install.
+   - *Lifetime and renewal.* The sub-CA lives 1 year [estimated]. At 60
+     days before expiry the cell sends a new CSR over the link, and the
+     customer's operator signs it with the same root issuer, with no
+     person. The root is the same, so the cluster id does not change. The
+     customer-CA expiry alert (Phase 7 item 8) fires at 30 days if the
+     renewal has not happened.
+   - *What the enrollment credential may call.* Certificate join (or the
+     lab's token join), desired-version and rollout reads, its own nodes'
+     rollout steps, the sub-CA renewal, and nothing else: never Start,
+     Rollback, placement or admin routes. The route-table test (4d, ER8)
+     has a row for each.
 4. Regional link endpoint: one NLB per AWS region (TCP 443, TLS passed
    through), an SNI router behind it that picks the cell (an NLB cannot
    route by SNI; see 5.2), plus an optional PrivateLink endpoint service.
+   Built by M2: the design partner's gateways need it, and trial cells
+   link through it (ER20). Its router must not drop other cells' links
+   when a route changes (Phase 1 item 0, *Router reload*).
 5. Standing and enforcement for BYOC (Section 11, Q5): non-payment stops
    new creates; it does not stop or delete sandboxes on the customer's
    machines unless the contract says so. Today's create gate, `Admitter`,
@@ -1319,7 +1481,9 @@ log.
    a customer principal; otherwise a customer could lift a non-payment
    pause (Q5). Test: a gateway, a worker and a customer admin are each
    refused on all four.
-   Self-hosters can use the same switch for a maintenance freeze.
+   Self-hosters can use the same switch for a maintenance freeze. The
+   switch is built by M2, because a trial's end uses it (Phase 6 item 6,
+   ER20); the billing rules on top come at M3.
 6. **Fleet credential** (T5; ER2, D21). The fleet manager keeps no
    token for any cell. For each call it signs a ticket that lives 5
    minutes and names one cell and one action, with an asymmetric Ed25519 KMS key
@@ -1342,8 +1506,12 @@ log.
    expired ticket, a ticket for another cell and a ticket for another
    action are refused; the one route-table test (4d, ER8) fails if an
    admin route has no row, so no route is on neither side.
+   Built by M2 (ER20): without it, Aerol's M2 scripts would call each
+   cell with its admin secret (`cluster_controller.go:305-321`), the
+   standing token ER2 removed, which can delete placements.
 
-Effort: human L / CC L.
+Effort: human L / CC L; the restore path and the enrollment service
+written out (ER20) add human M / CC M.
 
 ### Phase 6. Customer onboarding and adoption
 
@@ -1361,7 +1529,8 @@ Effort: human L / CC L.
    `sandboxd` that can push, pull and delete only there; and
    pull-through cache rules for ECR Public, Quay and `registry.k8s.io`,
    plus Docker Hub and ghcr when the customer gives a token (ECR keeps
-   it in Secrets Manager).
+   it in Secrets Manager). The registry part lands with Phase 4f at M3;
+   the M2 stack leaves it out (ER20).
 2. **DNS and certificates: any provider (ER15).** AerolVM never calls a
    DNS provider. It needs two things and checks only those: the names `D`
    and `*.D` point at the data plane's edge load balancer, and a
@@ -1407,13 +1576,17 @@ Effort: human L / CC L.
      (its published limits; check again at M1). Every Aerol name sits
      under one registered domain, and 20,000 trial sign-ups a year is
      about 385 new certificates a week. So: data-plane names move to a
-     domain used only for them, and its region names
-     (`<region>.<that domain>`) go on the Public Suffix List at M1, so
-     each customer's name counts as its own registered domain (this also
-     keeps one customer's cookies away from another's; a listing takes
-     weeks). Until it is listed, ask Let's Encrypt for a higher limit
-     through its form. A second ACME CA is set up as a fallback issuer
-     (cert-manager takes any issuer). The fleet manager counts new
+     domain used only for them. The plan rests on two steps that need no
+     one else's yes: ask Let's Encrypt for a higher limit through its
+     form at M1, and set up a second ACME CA as a fallback issuer
+     (cert-manager takes any issuer). On top, the region names
+     (`<region>.<that domain>`) are put up for the Public Suffix List at
+     M1, so each customer's name would count as its own registered
+     domain. The request leads with the real reason, keeping one
+     customer's cookies away from another's: the list's maintainers may
+     turn down a request made only to get past a CA's limits (not checked
+     here), and a listing takes weeks. If it is listed, the weekly limit
+     stops mattering (ER20). The fleet manager counts new
      certificates per week and holds new sign-ups in a queue at 80 % of
      the limit, with an alert. At M2, 100 trials spread over a few weeks
      fit the default limit.
@@ -1473,6 +1646,14 @@ Effort: human L / CC L.
    install, the operator's DNS check shows the two records to add
    until they point at the edge.
    Pod mode cannot run Firecracker. This repo.
+   *Pod mode and HA* (ER20). In pod mode a recreate-policy sandbox does
+   not freeze in a long cut: its toolboxd ends it when the last lease
+   runs out (`internal/service/ownership_lease_pod.go:60-62`), and it
+   starts again fresh on reconnect (5.5). The docs and the preflight say
+   so, and a lab test cuts a pod-mode data plane for longer than the
+   lease and checks that outcome. A 1-pod trial cell refuses
+   recreate-policy creates from a pod-mode data plane with a named error
+   (item 6).
    Test: a preflight table test, one row per check, each red result
    naming its fix.
 6. **Trial orchestrator (one node).** Three orchestrator pods for every
@@ -1483,8 +1664,9 @@ Effort: human L / CC L.
    Phase 3 item 6, if one is granted) and running sandboxes keep
    running (5.5). The operator already starts every cell with one
    orchestrator pod and adds the rest after bootstrap (`ensureServers` in
-   `operator/internal/controller/cluster_controller.go`), so a trial
-   becomes paid by raising the count to 3; test that path. Pack trial
+   `operator/internal/controller/cluster_controller.go`), so a trial that
+   becomes paid is moved out of the trial cluster and then raised to 3
+   (*Trial to paid*, below; ER20); test that path. Pack trial
    cells densely on Aerol's EKS. The size rule
    (`cluster_controller.go:244-246`) is in this repo; choosing trial or
    paid is the fleet manager's (private).
@@ -1516,7 +1698,7 @@ Effort: human L / CC L.
        Secrets, AerolClusters, AerolNodes). This is why that Kubernetes
        cluster holds only trial cells and the shared operator. Cells
        created as paid keep their own operator; a trial that becomes paid
-       stays where it is, with its pods raised to 3.
+       moves out first (*Trial to paid*, below; ER20).
      - The pod webhooks match trial namespaces by a label the creation
        script sets.
      - One slow cell must not hold up the rest. Today the cluster
@@ -1557,24 +1739,51 @@ Effort: human L / CC L.
      density is set by disks, not CPU: pick a machine whose CPU and
      memory fit about that many trial pods (a 4-CPU, 16 GiB machine fits
      about 25 to 30 [estimated]); 770 trials then need about 26 to 30
-     machines. Server 0 always takes the first zone in the cell's list
+     machines, plus one machine's room in each zone (below). Server 0
+     always takes the first zone in the cell's list
      (`cluster_controller.go:486`), so the creation script rotates the
      zone list per cell to spread trials over zones.
+     *Room for a lost machine* (ER20). A disk volume attaches only in its
+     own zone. If a machine dies, its 27 to 31 trial pods can restart only
+     on machines in the same zone, and those are full. So each zone keeps
+     free attach slots for one machine's trials: the creation script stops
+     placing trials in a zone at that line and adds a machine there first.
+     Test: stop one machine in the lab; its trial pods restart in the same
+     zone within minutes.
    - *Trial caps by M2.* Most workers and most running sandboxes (item
      7) come from the cell's settings, which the creation script writes
      and the customer cannot reach. The leader checks the sandbox cap
      before it proposes a reserve, not inside the FSM, so there is no FSM
      change; a cap can be passed by the creates already in flight, which
      is fine for a trial. A node past the worker cap is refused at join.
-     The refusal names the cap. The fleet-ticket route to change caps
-     live (Phase 5 item 6) comes at M3.
-   - *Cleanup.* When the trial ends, or after a number of idle days the
-     fleet manager sets, the script deletes the cell's namespace (pods,
-     volumes, secrets), its backups, its DNS records and acme-dns login
-     (Phase 6 item 2), its link-router entry and its enrollment token.
-     The customer's gateways are then refused at the router, and the
-     console tells the customer to delete the stack. A test lists every
-     piece after a delete and fails if one is left.
+     The refusal names the cap. Caps change live through a fleet ticket
+     (Phase 5 item 6), which comes at M2 with the tickets (ER20).
+   - *No HA in pod mode on one pod* (ER20). A 1-pod trial cell refuses
+     recreate-policy creates from a pod-mode data plane, with a named
+     error: a routine restart of its one pod (a wave, a lost machine)
+     could outlast the lease and end them for good (item 5, 5.5).
+   - *Trial end, with a wait* (ER20). When the trial ends, or after a
+     number of idle days the fleet manager sets, creates are paused (the
+     Phase 5 item 5 switch) with a named "trial ended" error. Running
+     sandboxes keep running, and the customer can still reach and delete
+     them. The console says when the cell will be deleted. A customer who
+     pays during the wait keeps everything (and moves out, below). After
+     7 days [estimated] comes the cleanup.
+   - *Cleanup.* The script deletes the cell's namespace (pods, volumes,
+     secrets), its backups, its DNS records and acme-dns login (Phase 6
+     item 2), its link-router entry and its enrollment token. The last
+     backup and the names stay until then. The customer's gateways are
+     then refused at the router, and the console tells the customer to
+     delete the stack. A test lists every piece after a delete and fails
+     if one is left.
+   - *Trial to paid* (ER20). The shared operator holds rights over every
+     cell in the trial cluster (T12), so a paid cell does not stay there.
+     The script pauses creates, takes a final backup with the cell
+     stopped, restores it into a paid Kubernetes cluster under its own
+     operator (the M2 restore path, Phase 5 item 2), raises it to 3 pods
+     and switches the link route. Nothing was lost, so the generation
+     stays the same. Creates get 503 for those minutes; running sandboxes
+     keep running (5.5), and the customer changes nothing.
    - *Cost* [estimated, rough AWS list prices]: about $6-10 per active
      trial a month, against about $38 for one pod at the chart's size
      and about $430 with an io2 log disk. With 20,000 sign-ups a year and
@@ -1583,7 +1792,11 @@ Effort: human L / CC L.
    - *Tests.* The size-rule table test accepts 1 only for a trial and 3
      or 5 as today; the trial profile has no log disk; a create past the
      cap and a worker past the cap are refused with the cap named; trial
-     to paid (1 to 3); the cleanup test above.
+     to paid (moved out, then 1 to 3, same generation, no sandbox lost);
+     a pod-mode recreate create on a 1-pod cell is refused; a trial that
+     ends is paused, its sandboxes stay reachable and deletable, and it is
+     deleted after the wait; a lost machine's pods restart in its zone;
+     the cleanup test above (ER20).
 7. **Self-serve sign-up.** A customer signs up in Aerol's console, picks
    a cloud region, and gets a one-time enrollment token at once, with no
    one at Aerol involved. The trial orchestrator starts minutes after
@@ -1649,6 +1862,25 @@ item 2 (ER15) add human M / CC S. Items 5-7 add human M / CC M.
    upgrades cells in waves. Test: a lab cell upgrade with the customer's
    operator on the old version does not roll back, and the data plane
    follows; a rollback Aerol starts is followed too.
+   The rule is enforced at the cell, not trusted to the customer's
+   operator: the cell refuses Start and Rollback from the enrollment
+   credential (Phase 5 item 3, ER20). Test: a Start and a Rollback sent
+   with that credential are refused.
+   *The customer's operator, CRDs and chart* (ER20). Aerol's rollout
+   moves only `sandboxd`: it sets the agent version on each node
+   (`operator/internal/controller/upgrade.go:142-165`). The customer's
+   operator, CRDs and pod templates move only with the customer's own
+   `helm upgrade` or stack update (`docs/src/content/docs/kubernetes/eks.mdx:252`).
+   So after a few releases an old operator would build pods a new
+   `sandboxd` no longer fits (a new setting or mount). Rule: the
+   customer's operator sends its version with its rollout reads, and may
+   be at most one minor release behind the `sandboxd` the cell rolls out
+   [estimated]. The cell will not start a rollout past that line; it
+   tells the customer, with the command to run. The customer runs the
+   chart upgrade, or Aerol does through the optional D10 role if the
+   customer turned it on. M2: the rule and the refusal. M3: console
+   prompts and the D10 path. Test: a rollout past the line is refused
+   with the command named; after the chart upgrade it starts.
 2. **Metering** (G11, Q4). Bill each sandbox for its CPU, memory and
    running time. The worker already emits these as usage samples:
    `uptime`, `cpu_reserved` (vCPU-seconds), `mem_reserved`
@@ -1681,7 +1913,11 @@ item 2 (ER15) add human M / CC S. Items 5-7 add human M / CC M.
 5. **Runbooks:** link down, cell quorum lost (`recover-quorum`), data-plane
    re-enrollment, enrollment token leak, KMS key disabled by the customer
    (the existing key-custody full-stop path), take-home and offboarding
-   (item 6), and one line per alert (item 8).
+   (item 6), and one line per alert (item 8). Those M2 needs come at M2,
+   because M2 runs about 100 trials (ER20): link down, `recover-quorum`,
+   restore from a backup (with the customer's admin re-applying
+   revocations, Phase 3 item 7), trial to paid, trial end, the
+   certificate limit, and a lost zone. The rest come at M3.
 6. **Take the orchestrator home; offboarding** (CEO review E2, added
    2026-12-19). A tested procedure, done by Aerol and the customer
    together, moves a customer's control cell from Aerol into the
@@ -1706,7 +1942,9 @@ item 2 (ER15) add human M / CC S. Items 5-7 add human M / CC M.
      to make it the only voter (`cmd/sandboxd/ops.go:21-22`), clears the
      "exported" state as its first write, then grows to 3
      (`ensureServers`,
-     `operator/internal/controller/cluster_controller.go:465`).
+     `operator/internal/controller/cluster_controller.go:465`). This path
+     is built at M2 for restores and the trial-to-paid move (Phase 5
+     item 2, ER20); take-home reuses it.
    - *Switch.* Gateways and workers stay in remote mode: the customer's
      orchestrator is just a remote orchestrator at a new endpoint. The
      in-place rollout swap only changes the image (`carryOut`,
@@ -1782,7 +2020,8 @@ item 2 (ER15) add human M / CC S. Items 5-7 add human M / CC M.
 
 Effort: items 1-5 human M / CC M; the version floor in item 1 (R1) adds
 human M / CC S; the wave halt (R3) adds human M / CC S. Item 6 adds human L / CC M. Item 7 adds human S / CC S.
-Item 8 adds human M / CC S.
+Item 8 adds human M / CC S. The operator skew rule in item 1 (ER20)
+adds human S / CC S.
 
 ### Phase 8. Prove it
 
@@ -1801,10 +2040,17 @@ Item 8 adds human M / CC S.
    Firecracker kind). The EKS run uses the Aerol name; the AKS run uses
    a customer name at a provider other than Route 53, with manual
    records (ER15).
+   *One run before the design partner* (ER20). The lab cannot prove the
+   NLB, PrivateLink, KMS or cert-manager timing (13.6). So the first
+   case above, one EKS data plane in a second account linked to a cell in
+   Aerol's account, is an M2 exit; the AKS, GKE and second Firecracker
+   runs stay at M3. It costs money and runs only with the owner's
+   go-ahead.
 3. **Scale:** 100 control cells on one Aerol EKS cluster; one data plane
-   with 50 workers. And one cell with 500 or more stand-in workers behind
-   the link at 40 ms and 1 % loss, the shape `integration-tests/k8s/cellbench.sh`
-   runs in one zone today: pass on creates a second, no lost leases and
+   with 50 workers. And one cell with 2,000 stand-in workers behind the
+   link at 40 ms and 1 % loss, the size the plan's link numbers use
+   (ER20); `integration-tests/k8s/cellbench.sh` runs the same shape with
+   500 in one zone today: pass on creates a second, no lost leases and
    the bulk reload after a cut (ER19).
 4. **Docs:** a new `byoc.mdx` page (five-language tabs per CLAUDE.md),
    THREAT-MODEL.md update, the data list from 5.3 in plain words.
@@ -1819,8 +2065,8 @@ row lands in the phase named and ships with its test.
 
 | # | Item | Value | Test | Lands in |
 |---|---|---|---|---|
-| 1 | Link flood (T3) | caddy-l4 `matching_timeout` 5 s; nftables on the router hosts: new link connections per source IP 200/s, burst 2,000 [estimated: 2,000 nodes x 3 endpoints redialing over 30 s]; open connections per source at most 3 x the cell's node limit, so a customer's nodes behind one NAT address fit; optional per-cell source allow-list (caddy-l4 `remote_ip`) | lab: a flood from one source leaves other cells linked | Phase 5 item 4 |
-| 2 | Reconnect storm | redial with full jitter, 1 s base, 60 s cap; after a cell-wide drop the first redial is spread over 0-3 s (ER19: 0-30 s was sized for about 6,000 sessions a cell, before ER7 cut them to about 9, and cut-off mode starts after 10 s); cut-off journal rows register 100 per register op | lab: 50 workers and 2 gateways reconnect at once with no error and no duplicate; a 1 s router restart puts no gateway into cut-off mode (ER19) | Phase 1 item 1, Phase 3 item 6 |
+| 1 | Link flood (T3) | caddy-l4 `matching_timeout` 5 s; nftables on the router hosts: new link connections per source IP 200/s, burst 2,000 [estimated: sized for 2,000 nodes x 3 endpoints over 30 s; since ER7 only gateways link, about 9 sessions a cell, and since ER19 they redial over 0-3 s, so these limits leave room for many cells behind one NAT address (ER20)]; open connections per source at most 3 x the cell's node limit, so a customer's nodes behind one NAT address fit; optional per-cell source allow-list (caddy-l4 `remote_ip`) | lab: a flood from one source leaves other cells linked | Phase 5 item 4 |
+| 2 | Reconnect storm | redial with full jitter, 1 s base, 60 s cap; after a cell-wide drop the gateways' first link redial is spread over 0-3 s (ER19: 0-30 s was sized for about 6,000 sessions a cell, before ER7 cut them to about 9, and cut-off mode starts after 10 s); worker inner sessions through a gateway spread theirs over 0-10 s, inside the 15 s capacity lease (ER20: about 6,000 of them at 2,000 workers would put about 670 TLS handshakes a second on each of 3 orchestrator nodes in 3 s [estimated]); cut-off journal rows register 100 per register op | lab: 50 workers and 2 gateways reconnect at once with no error and no duplicate; a 1 s router restart puts no gateway into cut-off mode (ER19); the spike measures inner-session handshakes per orchestrator node and missed leases (ER20) | Phase 1 items 0-1, Phase 3 item 6 |
 | 3 | Bad endpoints or trust file | checked before use (parses, endpoints not empty, the bundle chains to the customer root); on failure keep the last good file, count it, alert (R2) | a bad file is refused and links stay up | Phase 2 item 1 |
 | 4 | Peer authorizer on link loss | an admitted peer stays authorized 30 s after its link drops; the deny list still refuses at once (`internal/cluster/internal_server.go:186`) | one flap fails no forwarded call; a deleted peer is refused inside the 30 s | Phase 1 item 4 |
 | 5 | Deleted during a cut | the worker's journal keeps a tombstone; the register op records the id as deleted, never running, never recreated; one audit event | delete during a cut, reconnect: no row, no recreate, one event | Phase 3 item 6 |
@@ -1840,9 +2086,9 @@ branch, next to its replay test.
 
 | Milestone | Phases | What it proves |
 |---|---|---|
-| M1 lab split | 0 (items 1-2), 1, 2 | The split works with only outbound 443, on one laptop |
-| M2 design partner | 3 (items 1-5, 7), 4 (a, b, d, g, h, i), 5 (cells created, backed up, upgraded in waves and deleted by script; the enrollment service; ER19), 6 (items 1-6, with trial caps from item 7; ER18), 7 (item 1's one rollout driver and version floor, ER19; items 7-8) | Safe to run one customer: no false failovers, Aerol holds no customer keys. About 100 trial customers on 1-pod orchestrators at a few dollars each (ER18) |
-| M3 GA | 3 (item 6), 4 (c, e, f), 5, 6 (item 7), 7 (the rest of item 1, items 2-6), 8 | Self-serve onboarding, billing, upgrades in waves, creates that survive an Aerol outage, a tested way to leave, proven live |
+| M1 lab split | 0 (items 1-2), 1, 2 | The split works with only outbound 443, on one laptop; the spike also checks router reloads, inner-session redials and witness size (ER20) |
+| M2 design partner | 0 (items 3-5, ER20), 3 (items 1-5, 7), 4 (a, b, d, g, h, i), 5 (items 2-4 and 6, and item 5's pause switch: cells created, backed up, restored, upgraded in waves and deleted by script; the enrollment service; the regional link endpoint; fleet tickets; ER19, ER20), 6 (items 1-6 without the registry, with trial caps from item 7; ER18, ER20), 7 (item 1's one rollout driver, version floor and operator skew rule, ER19, ER20; item 5's M2 runbooks; item 6's bootstrap-from-backup path; items 7-8), 8 (item 2's first EKS run, ER20) | Safe to run one customer: no false failovers, Aerol holds no customer keys, a restore loses no sandbox, proven once live. About 100 trial customers on 1-pod orchestrators at a few dollars each (ER18) |
+| M3 GA | 3 (item 6), 4 (c, e, f), 5 (the fleet manager automates the M2 scripts; item 5's billing rules), 6 (item 1's registry with 4f; item 7), 7 (the rest of items 1, 5 and 6; items 2-4), 8 (the rest) | Self-serve onboarding, billing, upgrades in waves, creates that survive an Aerol outage, a tested way to leave, proven live |
 
 M1 exit also re-checks ER1, ER5, ER7, ER10 and ER12 against the spike
 numbers before the Phase 3 item 6 and Phase 4 builds start; a failed
@@ -1896,8 +2142,11 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 | The action log misses an Aerol action (E3) | The customer cannot see what Aerol did | A route test fails any admin route without an event; a Raft-ordered outbox; a gap marker and alert on overflow; 5.4 lists what the log does not cover |
 | A support bundle carries a secret into a ticket (E4) | A customer secret leaks to Aerol's support system | Settings by allowlist; free text left out by default; tests plant secrets in failure paths |
 | A data plane on the Aerol name (ER15) | Aerol owns the parent name and the acme-dns server, so Aerol could get a certificate for that name | Same trust as owning the parent; the key stays in the customer's cluster; public certificate logs show every certificate issued; a customer who does not accept this uses their own name |
-| A cell loses state or is restored from an older backup (ER19) | The customer's workers would delete every sandbox the cell forgot | Remote mode never destroys without proof of a delete; a new cell generation or a lower Raft index makes workers put their sandboxes back (Phase 3 item 7) |
-| The weekly certificate limit (ER19) | Trial sign-ups on the Aerol name stall at about 50 a week | A domain only for data-plane names, on the Public Suffix List; a higher limit meanwhile; a fallback ACME CA; sign-ups queued at 80 % (Phase 6 item 2) |
+| A cell loses state or is restored from an older backup (ER19, ER20) | The customer's workers would delete every sandbox the cell forgot, destroy HA sandboxes that moved after the backup, and start deleted ones again; revoked tokens and nodes would work again | Remote mode never destroys without proof of a delete; a new cell generation starts a put-back in which the copy a worker holds wins and nothing is started or destroyed on an old row; gateways keep refusing what they saw revoked (Phase 3 item 7) |
+| The weekly certificate limit (ER19) | Trial sign-ups on the Aerol name stall at about 50 a week | A domain only for data-plane names; a higher limit and a fallback ACME CA, which need no one else's yes; the Public Suffix List on top; sign-ups queued at 80 % (Phase 6 item 2, ER20) |
+| The customer's operator falls behind (ER20) | Aerol's rollout moves `sandboxd`, but the operator, CRDs and pod templates stay at install version, and new pods stop fitting | A supported skew; the cell refuses a rollout past it and names the command; the cell refuses Start and Rollback from the customer's side (Phase 7 item 1) |
+| The link router drops links on a route change (ER20) | Every cell's links in a region redial with each trial sign-up or delete | Spike test at M1; a router that reloads routes without a config reload, or batched changes (Phase 1 item 0) |
+| Pod mode in a long cut (ER20) | HA sandboxes in pod mode end when their lease runs out and start again fresh | Stated in 5.5, the docs and the preflight; a lab test; a 1-pod trial cell refuses them (Phase 6 items 5-6) |
 
 ## 9. Not in v1
 
@@ -1939,6 +2188,7 @@ Every row but the last is in this repo (D12).
 | Trial size, cell limits, pause creates | `operator/internal/controller/cluster_controller.go`, `internal/cluster/fsm*.go`, `internal/config/config.go` |
 | Trial profile, caps, cleanup and the shared operator (ER18) | `operator/internal/controller/cluster_controller.go` (size rule; reconcile workers), `operator/cmd/aerolvm-operator/main.go` (watch the whole cluster), `operator/internal/controller/identity.go` (join issuer per namespace), `charts/aerolvm/templates/operator.yaml` (cluster-wide rights, webhook label), `charts/aerolvm/values.yaml` (trial profile), `internal/config/config.go` (caps), `internal/cluster/` (cap check before reserve; worker cap at join), `integration-tests/byoc-lab/` (idle measurement); create, wave-upgrade and delete scripts with the fleet manager in `aerol-ai/microvm-billing` (private) |
 | Outside-review fixes (ER19) | `internal/service/cluster_ownership.go` and `internal/cluster/` (forgotten rows, cell generation, feed ring and reload), `cmd/sandboxd/ops.go` (online backup, restore generation), `operator/internal/controller/upgrade.go` (one rollout driver), `operator/cmd/aerolvm-operator/crds.go` (no CRD downgrade), `charts/aerolvm/` (backup schedule, `upgradeCRDs`, `operator.enabled`), `integration-tests/k8s/cellbench.sh` and `integration-tests/byoc-lab/` (link load); enrollment service and certificate counting in `aerol-ai/microvm-billing` (private) |
+| Second outside-review fixes (ER20) | `internal/cluster/` (cell generation, put-back, kept delete records and the confirm op, feed and mirror cursor reset, witness changes, link redial spread), `internal/service/service.go` and `internal/cluster/owner_watcher.go` (hold stale-destroy and recreate during a put-back), `internal/identity/` (gateway's local revocation list), `cmd/aerolvm` (new `unplaced` command), `pkg/api/clustercreate/` (expired hold falls back), `cmd/sandboxd/ops.go` (recovery files in the backup), `operator/internal/controller/` (bootstrap from backup at M2, sub-CA renewal, operator version in rollout reads), `operator/cmd/aerolvm-operator/crds.go` and `charts/aerolvm/crds/` (release annotation), `internal/cluster/fsm_rollout.go` (skew refusal, Start and Rollback refused from the enrollment credential), `packaging/eks/aerolvm-eks.yaml` (trial CA default); trial end, trial move, spare zone room and the enrollment service in `aerol-ai/microvm-billing` (private) |
 | Fleet tickets and route list (ER2) | `pkg/api` (ticket check next to `operator_token.go`, route test), `internal/config/config.go` (the region's public key); KMS signing in `aerol-ai/microvm-billing` (private) |
 | Support bundle (E4) | `cmd/aerolvm` (new `support` command), its redaction allowlist and test |
 | Aerol action log (E3) | `internal/cluster` admin routes, `upgrade_node.go` and `fsm*.go` (outbox op), the link (`internal/cluster/link*.go`), gateway audit routes and export in `internal/service`, a cell stream in `pkg/controlplane` |
@@ -2547,7 +2797,7 @@ worker and gateway certificates hold no role, only `cluster.internal`
 | T9 | Aerol uses the gateway relay to reach other hosts in the customer network (cloud metadata, databases, the Kubernetes API) | Low | High | Yes (ER11, D31): the cell sends only a node id; the gateway dials only a live worker from its own gossip, on port 7002 |
 | T10 | A gateway is broken into: it holds the signer (4b), the placement-record key (ER1), the relay (ER7) and the API edge | Low | High | Partly (ER13, D33): this is a full data-plane compromise. The customer's admin puts its certificate on the deny list and rotates the signer; the BYOC docs page says so plainly |
 | T11 | A client sets the forward headers on the public listener (`clustercreate.go:167-197`) to land a create on a worker it picks, skipping placement and quota | Low | High | Yes today: the binding read stops it (`overlap.go:187`). Phase 1 item 7 keeps it stopped (ER17): the read is skipped only for a hold the leader signed, and promote refuses a missing hold |
-| T12 | The shared trial operator (ER18) has rights over every trial cell in its Kubernetes cluster: a bug or a break-in reaches all trials, and a pod in one trial's namespace asks for another trial's join token | Low | Medium | Yes (ER18): the join issuer reads the node from the pod's own namespace; only trial cells and the shared operator run in that Kubernetes cluster; cells created as paid keep their own operator |
+| T12 | The shared trial operator (ER18) has rights over every trial cell in its Kubernetes cluster: a bug or a break-in reaches all trials, and a pod in one trial's namespace asks for another trial's join token | Low | Medium | Yes (ER18): the join issuer reads the node from the pod's own namespace; only trial cells and the shared operator run in that Kubernetes cluster; cells created as paid keep their own operator, and a trial that becomes paid moves out first (ER20) |
 
 #### Section 4. Data flow and interaction edge cases
 
@@ -3079,16 +3329,27 @@ not trust or uptime.
 | `PeerDialMember` over the link | node not linked | not linked | retry; capacity is pushed | nothing | P1.2 |
 | gateway relay (ER7) | no linked gateway can reach the worker | not linked | the worker re-homes to another gateway; brake if none (D8) | nothing | P1 (ER7) |
 | signing helper (4b, ER9) | signature made for another kind | wrong kind | refuse, count, alert (R2) | that object is refused | 4b contract test (ER9) |
-| signed hold check, worker (P1.7, ER17) | bad signature, kind, worker, expiry or signer (T11) | hold refused | refuse, count, alert (R2) | the create fails | P1.7 |
+| signed hold check, worker (P1.7, ER17) | bad signature, kind, worker or signer (T11) | hold refused | refuse, count, alert (R2) | the create fails | P1.7 |
+| signed hold check, worker (P1.7, ER20) | expired, or the worker's clock runs fast | hold expired | count; make the binding read, as with no hold | nothing | P1.7 |
 | promote from a signed hold (FSM, ER17) | the hold went stale after signing | no hold | the worker tears the sandbox down (`retractFailedPromote`) | the create fails, as a failed promote does today | P1.7 |
 | trial cap (P6.6, ER18) | most running sandboxes or most workers reached | cap reached, named | refuse the create or the join | a named "trial limit" error | P6.6 |
 | trial cleanup script (P5.2, ER18) | a backup, DNS record or link entry left behind | leftover listed | retry; alert on leftovers | nothing; Aerol pays for the leftover until found | P6.6 cleanup test |
 | join issuer, shared operator (P6.6, ER18) | a pod in one trial's namespace names another trial's node | 403, no node in that namespace | refuse and count | that pod does not join | P6.6 |
-| ownership replay, remote mode (P3.7, ER19) | the cell has no placement for an old sandbox (state lost or restored) | today: destroyed | keep it, alert; put it back after a new generation or a lower index | nothing; the sandbox keeps running | P3.7 |
+| ownership replay, remote mode (P3.7, ER19) | the cell has no placement for an old sandbox (state lost or restored) | today: destroyed | keep it, alert; put it back after a new generation | nothing; the sandbox keeps running | P3.7 |
+| stale-destroy and owner watcher, restore (P3.7, ER20) | a restored row names another owner, or names a sandbox deleted after the backup | today: destroyed on the holder; started again on the named owner | hold both during the put-back; the copy a worker holds wins; a row no one holds is listed (HA) or orphaned (non-HA) | nothing; the moved sandbox keeps running | P3.7 |
+| token and deny mirrors, restore (P3.7, ER20) | a token or node revoked after the backup is back in the cell | none today | the gateway's local list keeps refusing; alert until the admin re-applies it | nothing; it stays refused | P3.7 |
+| delete record (P3.7, ER20) | the owner was unreachable longer than the grace, on a cell past the record cap | today: record evicted; sandbox kept for good | record kept until the owner confirms | nothing; the sandbox is destroyed on return | P3.7 |
+| unplaced list (P3.7, ER20) | a sandbox stays unplaced | none | `aerolvm unplaced` keep or delete; alert after 7 days | the admin decides | P3.7 |
+| rollout start (P7.1, ER20) | the customer's operator is past the supported skew, or the enrollment credential sends Start or Rollback | refused, named | the cell names the chart upgrade to run | the upgrade waits for it | P7.1 |
+| SNI router (P1.0, ER20) | a route change reloads the router | links drop (unknown until the spike) | a reload-free route map, or batched changes and the 0-3 s redial | nothing if the spike passes | spike |
+| pod-mode lease (5.5, ER20) | a cut longer than the lease | the sandbox ends | 1-pod trial cells refuse recreate in pod mode; documented elsewhere | an HA sandbox starts again fresh | lab |
+| enrollment (P5.3, ER20) | the stack fails, rolls back and runs again | none | the token stays valid until the first link | nothing | P5.3 |
+| trial end (P6.6, ER20) | the trial ends | creates paused, named | wait 7 days, then delete | a named "trial ended" error on create; running sandboxes stay | P6.6 |
+| trial machine lost (P6.6, ER20) | a machine with about 27 trial pods dies | volumes are zonal | free room for one machine in each zone | creates 503 for minutes | P6.6 |
 | rollout, customer operator (P7.1, ER19) | its `spec.version` is behind Aerol's rollout | today: Rollback | follow the cell; never start or roll back | nothing; the data plane follows | P7.1 |
 | certificate issue (P6.2, ER19) | the weekly new-certificate limit | rate limited by the CA | fallback issuer; sign-ups queued at 80 %; alert | a new trial waits for its certificate | P6.2 |
 | backup job (P5.2, ER19) | an upload or a restore drill fails | job error | retry and alert; a failed drill pages | nothing | P5.2 |
-| CRD apply (P5.2, ER19) | an older chart tries to replace newer CRDs | refused: older | keep the newer CRDs, alert | nothing | crds test |
+| CRD apply (P5.2, ER19) | an older chart tries to replace newer CRDs | refused: older (by the `aerolvm.io/release` annotation; none counts as oldest, ER20) | keep the newer CRDs, alert | nothing | crds test |
 | placement feed reload (P1, ER19) | a gateway falls behind the ring after a cut | resnapshot | reload on its own low-priority session, at random start times | nothing; pushes stay on time | lab |
 | enrollment (P5.3, ER19) | the stack never sends back the signed sub-CA | none | the reserved cell waits; deleted after N days | the trial is not ready until the stack runs | P5.3 |
 | peer authorizer (`client.go:410`) | link flap | 403 peer not alive | grace pending | one failed call | pending |
@@ -3149,10 +3410,20 @@ not trust or uptime.
   backup (ER19)            | upload or drill fails         | Y        | Y       | nothing (page)         | Y
   CRD apply (ER19)         | older chart                   | Y        | Y       | nothing (alert)        | Y
   feed reload (ER19)       | behind the ring               | Y        | Y       | nothing                | Y
+  restore put-back (ER20)  | moved or deleted after backup | Y        | Y       | nothing                | Y
+  revocations (ER20)       | back after a restore          | Y        | Y       | still refused          | Y
+  delete record (ER20)     | owner cut off past the grace  | Y        | Y       | nothing                | Y
+  signed hold (ER20)       | expired / clock skew          | Y        | Y       | nothing                | Y
+  rollout start (ER20)     | operator past the skew        | Y        | Y       | upgrade waits          | Y
+  SNI router (ER20)        | reload on a route change      | Y        | spike   | nothing if it passes   | Y
+  pod-mode lease (ER20)    | cut longer than the lease     | partly   | Y (lab) | HA restarts fresh      | Y
+  trial end (ER20)         | trial ends                    | Y        | Y       | creates paused, named  | Y
+  trial machine (ER20)     | machine lost                  | Y        | Y       | creates 503 minutes    | Y
   modified data plane      | ignores pause/budget (O4)     | N        | N       | nothing (Aerol risk)   | partial
 ```
 
-24 rows, 0 critical gaps: T4 was closed by ER1 (D20, engineering
+43 rows (24 at the CEO review; ER17-ER20 added the rest), 0 critical
+gaps: T4 was closed by ER1 (D20, engineering
 review). O6 is answered by the code: v4 envelopes put the sandbox id and
 incarnation id in the AEAD data (`pkg/secrets/envelope.go:21-23`,
 `:417-426`), so a sealed blob does not open for another sandbox; the
@@ -3585,7 +3856,7 @@ CODE PATHS (planned)                                   USER FLOWS (planned)
 [+] [★★★ PLANNED] leader calls go to the leader first; "not leader" counter (P1.3, ER16)
 [+] [★★★ PLANNED] pass to the leader inside the cell, if built (P1.7, ER16)
 [+] [★★★ PLANNED] signed hold: bad hold refused, promote refuses a missing hold, mixed versions, replay (P1.7, ER17)
-[+] [★★★ PLANNED] trial profile: 1 pod only for a trial, no log disk, trial to paid 1 to 3 (P6.6, ER18)
+[+] [★★★ PLANNED] trial profile: 1 pod only for a trial, no log disk, trial to paid moved out then 1 to 3 (P6.6, ER18, ER20)
 [+] [★★★ PLANNED] trial caps refuse a create and a join with the cap named; cleanup leaves nothing behind (P6.6, ER18)
 [+] [★★★ PLANNED] shared operator: a new namespace is picked up without a restart; a cross-namespace join is refused; 1,000 cells reconcile; current and previous release (P6.6, ER18)
 [+] [★★★ PLANNED] forgotten sandboxes: a cell restored from an hour-old backup; every sandbox kept and put back; a deleted one still destroyed; cut journal rows kept (P3.7, ER19)
@@ -3596,17 +3867,31 @@ CODE PATHS (planned)                                   USER FLOWS (planned)
 [+] [★★★ PLANNED] feed reload: a cut longer than the ring; pushes stay inside the lease (P1, ER19)
 [+] [★★★ PLANNED] first redial spread 0-3 s: a 1 s router restart puts no gateway into cut-off mode (ER6 item 2, ER19)
 [+] [★★★ PLANNED] trial zones rotate per cell; the 1,000-cell operator test runs on kind (P6.6, ER19)
-[+] [★★ PLANNED] [→E2E] (headless) link load: 500 or more stand-in workers behind the link at 40 ms and 1 % loss (P1.0, P8.3, ER19)
+[+] [★★ PLANNED] [→E2E] (headless) link load: 2,000 stand-in workers behind the link at 40 ms and 1 % loss (P1.0, P8.3, ER19, ER20)
 [+] [★★ PLANNED] [→E2E] (headless) user flow: sign up, run the stack, the cell starts after the signed sub-CA comes back; an unused reservation is deleted (P5.3, ER19)
+[+] [★★★ PLANNED] restore put-back: an HA sandbox moved after the backup stays where it runs; one deleted after it is not started again; generation at bootstrap, restore and recover-quorum; no alarm from a lagging follower (P3.7, ER20)
+[+] [★★★ PLANNED] revocations survive a restore: a deleted token and a denied node stay refused, also on a restarted gateway (P3.7, ER20)
+[+] [★★★ PLANNED] delete records kept until the owner confirms: a worker cut off 2 h destroys what was deleted, past the cap; unplaced keep and delete (P3.7, ER20)
+[+] [★★★ PLANNED] signed hold: an expired hold and a fast clock fall back to the binding read (P1.7, ER20)
+[+] [★★★ PLANNED] rollout skew: a rollout past the line is refused with the command named; Start and Rollback refused from the enrollment credential (P7.1, ER20)
+[+] [★★★ PLANNED] backup holds the recovery files; scripted restore with a new generation; trial move keeps the generation (P5.2, P6.6, ER20)
+[+] [★★★ PLANNED] CRD release annotation: an older or unmarked CRD never replaces a newer one (P5.2, ER20)
+[+] [★★★ PLANNED] enrollment: the token survives a stack retry; sub-CA renewal with no person; refused routes for the enrollment credential (P5.3, ER20)
+[+] [★★★ PLANNED] trial end: creates paused and named, sandboxes reachable and deletable, deleted after the wait (P6.6, ER20)
+[+] [★★★ PLANNED] trial machine lost: its pods restart in the same zone; pod-mode recreate refused on a 1-pod cell (P6.6, ER20)
+[+] [★★ PLANNED] [→E2E] (headless) router: adding and removing a cell's route leaves other cells' links up (P1.0, ER20)
+[+] [★★ PLANNED] [→E2E] (headless) pod-mode cut longer than the lease ends as 5.5 says (P6.5, ER20)
+[+] [★★ PLANNED] [→E2E] (headless) worker inner sessions redial over 0-10 s with no lost lease; witness reports send changes only (P1.0, ER20)
 
-COVERAGE (planned): 54/54 paths have a named test  |  Code paths: 41/41  |  User flows: 13/13
-QUALITY: ★★★:42 ★★:12  |  GAPS: 0 (9 [→E2E] (headless) in the lab; 1 path already tested in the SDKs)
+COVERAGE (planned): 67/67 paths have a named test  |  Code paths: 54/54  |  User flows: 13/13
+QUALITY: ★★★:52 ★★:15  |  GAPS: 0 (12 [→E2E] (headless) in the lab; 1 path already tested in the SDKs)
 ```
 Legend: ★★★ behavior + edge + error  |  ★★ happy path  |  ★ smoke check  |  PLANNED = named in the plan, not built  |  [→E2E] = lab test
 
 What green does not prove: real NLB, PrivateLink, KMS and cert-manager
 timing, real DNS providers and Let's Encrypt (Docker, local keys,
-Pebble and acme-dns stand in); those stay in the live EKS run
+Pebble and acme-dns stand in); the first live EKS run checks them
+before the design partner (M2, Phase 8 item 2, ER20), and the rest
 before GA (Phase 6, Phase 8). Tests to retire: none. Test plan artifact:
 `~/.gstack/projects/aerol-ai-microvm/sumansaurabh-plans-managed-sandbox-plane-eng-review-test-plan-20261219-130013.md`.
 
@@ -3718,13 +4003,20 @@ the register op's file (its seven branches) and the route table's file
 | Trial orchestrator (ER18) | its one pod restarts | trial restart test (Phase 6 item 6) | creates 503 for that time; running VMs keep running (5.5) | creates fail for that time |
 | Trial cleanup (ER18) | a piece is left behind | cleanup test lists every piece | retry, alert on leftovers | nothing; a cost leak until found |
 | Shared operator (ER18) | it is down, or one cell's reconcile is slow | leader-change and 1,000-cell tests | two copies, one leader; several reconcile workers | nothing for running cells; a lost orchestrator pod waits until the operator is back |
-| Forgotten sandboxes (ER19) | the cell loses state, or is restored from an older backup | restore test (Phase 3 item 7) | keep and alert; put back after a new generation or a lower index | nothing; sandboxes keep running |
+| Forgotten sandboxes (ER19) | the cell loses state, or is restored from an older backup | restore test (Phase 3 item 7) | keep and alert; put back after a new generation | nothing; sandboxes keep running |
 | Rollout driver (ER19) | the customer's operator is on an older version during a wave | lab upgrade test (Phase 7 item 1) | follow the cell; never roll back | nothing |
 | Certificates (ER19) | the weekly limit is reached | count and queue test | queue at 80 %, fallback issuer, alert | a new trial waits |
 | Backups (ER19) | an upload or a drill fails | backup and drill tests | retry, alert, page on a failed drill | nothing |
 | Shared CRDs (ER19) | an older cell's upgrade tries to put older CRDs back | crds test | refuse, alert | nothing |
 | Feed reload (ER19) | a long cut on a busy cell | lab cut test | reload on its own session, at random start times | nothing |
 | Router restart (ER19) | every session drops for 1 s | lab restart test | first redial within 3 s | nothing |
+| Restore put-back (ER20) | an HA sandbox moved, or one was deleted, after the backup | restore tests (Phase 3 item 7) | hold stale-destroy and recreate; the copy a worker holds wins | nothing; the moved sandbox keeps running, the deleted one stays deleted |
+| Revocations (ER20) | a revoked token or node is back after a restore | restore test with a restarted gateway | the gateway's local list keeps refusing; alert | nothing; it stays refused |
+| Delete proof (ER20) | a worker is cut off for hours on a busy cell | 2 h cut test past the record cap | record kept until the owner confirms | nothing |
+| Operator skew (ER20) | the customer has not upgraded the chart | skew test (Phase 7 item 1) | the rollout waits; the command is named | the upgrade waits for the customer |
+| Router reload (ER20) | a cell is added or removed | spike test (Phase 1 item 0) | reload-free routes or batched changes | nothing if the spike passes |
+| Pod mode, long cut (ER20) | a cut longer than the lease | lab test (Phase 6 item 5) | stated; refused on a 1-pod cell | an HA sandbox starts again fresh |
+| Trial end and move (ER20) | the trial ends, or the customer pays | trial tests (Phase 6 item 6) | pause, wait, delete; or move with the same generation | a named error on create; 503 for minutes during a move |
 
 Critical gaps: 0. No path lacks both a test and error handling while failing silently.
 
@@ -3742,21 +4034,29 @@ Critical gaps: 0. No path lacks both a test and error handling while failing sil
 | Artifact registry (ER14, 4f) | `internal/config/`, `internal/service/` (pushers), `pkg/docker/`, `pkg/daemon/`, `packaging/eks/`, `charts/aerolvm/` | — |
 | DNS and certificate choices (ER15) | `charts/aerolvm/`, `operator/internal/controller/`, `pkg/daemon/tls_cert_watch.go`, `cmd/aerolvm/`, `setup/prometheus/`, `packaging/eks/` | — |
 | Trial profile, caps and the shared operator (ER18) | `operator/cmd/aerolvm-operator/`, `operator/internal/controller/`, `charts/aerolvm/`, `internal/config/`, `internal/cluster/` (cap check) | idle measurement from the lab (M1) |
-| Forgotten sandboxes, cell generation, online backup (ER19) | `internal/service/cluster_ownership.go`, `internal/cluster/` (feed index, generation, snapshot), `cmd/sandboxd/ops.go`, `charts/aerolvm/` (backup schedule) | — |
-| One rollout driver, CRD guard (ER19) | `operator/internal/controller/upgrade.go`, `operator/cmd/aerolvm-operator/crds.go`, `charts/aerolvm/` | — |
-| Feed reload, redial spread, link load (ER19) | `internal/cluster/` (placement changelog, feed, link), `integration-tests/k8s/`, `integration-tests/byoc-lab/` | link (lane A) |
+| Forgotten sandboxes, cell generation, online backup (ER19); restore put-back, kept delete records, revocation list, unplaced command, recovery files (ER20) | `internal/service/cluster_ownership.go`, `internal/service/service.go`, `internal/cluster/` (generation, put-back, owner watcher, delete records, snapshot), `internal/identity/`, `cmd/sandboxd/ops.go`, `cmd/aerolvm/`, `charts/aerolvm/` (backup schedule) | link (lane A); the brake (Phase 3 item 1) |
+| One rollout driver, CRD guard (ER19); skew rule, Start and Rollback refused, release annotation, bootstrap from backup, sub-CA renewal (ER20) | `operator/internal/controller/` (upgrade, bootstrap from backup, renewal), `operator/cmd/aerolvm-operator/crds.go`, `charts/aerolvm/`, `internal/cluster/fsm_rollout.go` | — |
+| Feed reload, redial spread, link load (ER19); router reload test, inner-session spread, witness changes (ER20) | `internal/cluster/` (placement changelog, feed, link), `integration-tests/k8s/`, `integration-tests/byoc-lab/` | link (lane A) |
+| Trial end, trial move, spare zone room, pod-mode refusal, trial CA default (ER20) | `operator/internal/controller/`, `internal/cluster/` (refusal), `packaging/eks/`; scripts (private) | lane G's trial profile; for the move, lane H's restore path and lane I's bootstrap from backup |
 | Docs and threat rows | `docs/`, `THREAT-MODEL.md` | all above |
 
 Parallel lanes: Lane A: link, relay, membership. Lane B: signing helper,
 then key sets. Lane C: route table. Lane D: SNI router limits. Lane E: artifact
 registry. Lane F: DNS and certificate choices. Lane G: trial profile,
-caps and the shared operator (ER18). Lane H: forgotten sandboxes, cell
-generation and online backup (ER19). Lane I: one rollout driver and the
-CRD guard (ER19). The feed reload, redial spread and link load go in lane
-A.
-Execution order: launch A + B + C + D + E + F; launch G once the lab
-has measured an idle orchestrator. Merge B and C. Then fleet tickets.
-Merge A. Then the cut-off create. Docs last.
+caps and the shared operator (ER18), then trial end, the trial move,
+spare zone room and the pod-mode refusal (ER20). Lane H: forgotten
+sandboxes, cell generation and online backup (ER19), then the restore
+put-back, kept delete records, the revocation list and the unplaced
+command (ER20). Lane I: one rollout driver and the CRD guard (ER19),
+then the skew rule, the release annotation, bootstrap from backup and
+sub-CA renewal (ER20). The feed reload, redial spread, link load, router
+reload test, inner-session spread and witness changes go in lane A.
+That is nine lanes, A to I.
+Execution order: launch A + B + C + D + E + F + I; launch G once the
+lab has measured an idle orchestrator. Merge B and C. Then fleet
+tickets. Merge A. Then launch H, with the brake (Phase 3 item 1), and
+the cut-off create. G's trial move waits for H's restore path and I's
+bootstrap from backup. Docs last.
 Conflict flags: lanes A and the cut-off create both touch
 `internal/cluster/`; run the cut-off create only after A merges.
 The signed hold (ER17) also changes the FSM; build it after the
@@ -3770,6 +4070,10 @@ after F. Its cap check sits in `internal/cluster/` next to lane A's work;
 merge it after A. Lane H changes `internal/cluster/` and
 `internal/service/` next to lanes A and B; merge it after A. Lanes G and I
 both edit `operator/` and `charts/aerolvm/`; merge G first, then rebase I.
+Lane H and the cut-off create both change the FSM and
+`internal/service/`; merge H first, then rebase the cut-off create.
+Lane I's `fsm_rollout.go` change sits next to the version floor; keep
+them in one PR.
 
 ## Implementation Tasks (engineering review)
 Synthesized from this review's findings. Each task derives from a specific
@@ -3852,7 +4156,8 @@ CEO task T16 ("settle the 18 open items") is done by this review.
 - [ ] **E19 (P2, human: ~1w / CC: ~4h)** — create path — Phase 1 item 7 as a signed hold: the leader signs the hold in the reserve answer, the worker checks it locally instead of two reads, and promote refuses a missing hold (version-gated); only if the spike calls for item 7
   - Surfaced by: after the review — ER17 (owner instruction)
   - Files: the ER8 signing package, pkg/api/clustercreate/clustercreate.go, pkg/api/clustercreate/overlap.go, internal/service/service.go, internal/cluster/fsm.go
-  - Verify: refusal tests (bad signature, kind, worker, expiry, denied signer); a client-set forward header still makes the binding read; a stale hold fails at promote and leaves no row or sandbox; mixed-version and FSM replay tests
+  - Verify: refusal tests (bad signature, kind, worker, denied signer); a client-set forward header still makes the binding read; a stale hold fails at promote and leaves no row or sandbox; mixed-version and FSM replay tests
+  - ER20 adds: an expired hold, or one checked on a worker whose clock runs fast, falls back to the binding read instead of failing the create (30 s skew allowed)
 - [ ] **E20 (P1, human: ~1w / CC: ~3h)** — trials — Trial profile by M2: one small orchestrator pod sized from an idle measurement, no io2 log disk, one operator shared by all trial cells, trial caps checked before reserve and at join, and scripts that create, upgrade in waves and delete trial cells without leftovers
   - Surfaced by: after the review — ER18 (owner instruction)
   - Files: operator/internal/controller/cluster_controller.go, operator/internal/controller/identity.go, operator/cmd/aerolvm-operator/main.go, charts/aerolvm/values.yaml, charts/aerolvm/templates/operator.yaml, internal/config/config.go, internal/cluster/, integration-tests/byoc-lab/; scripts in aerol-ai/microvm-billing (private)
@@ -3860,8 +4165,9 @@ CEO task T16 ("settle the 18 open items") is done by this review.
   - ER19 adds: every fixed-namespace read (operator/internal/controller/node_controller.go:160, 469, 1196, 1219, 1263, 1291; identity.go:261, 296; operator/internal/webhook/podguard.go:148) takes the object's namespace; Secrets cached by label only; `cluster.operator.enabled: false`; cluster-controller workers and a jittered resync instead of the 30 s requeue; zone list rotated per cell; machine size chosen from the disk-attach limit
 - [ ] **E21 (P1, human: ~1w / CC: ~4h)** — ownership — Never destroy a sandbox only because the cell forgot it (ER19, finding 1)
   - Surfaced by: outside review after ER18 (owner instruction)
-  - Files: internal/service/cluster_ownership.go, internal/cluster/ (feed index, cell generation), cmd/sandboxd/ops.go (restore writes a generation)
+  - Files: internal/service/cluster_ownership.go, internal/cluster/ (cell generation), cmd/sandboxd/ops.go (restore writes a generation)
   - Verify: hour-old-backup restore test (kept, put back, one event each); a row with a delete record is destroyed; a long-cut journal row is kept; the flat-cluster table is unchanged; replay test
+  - ER20 changes: the generation alone marks a rollback (no Raft index); the rest of the restore work is E32, E33 and E39
 - [ ] **E22 (P1, human: ~1w / CC: ~4h)** — upgrades — One rollout driver and the version floor by M2 (ER19, finding 2)
   - Surfaced by: outside review after ER18 (owner instruction)
   - Files: operator/internal/controller/upgrade.go, internal/cluster/fsm_rollout.go, internal/cluster/active_version.go
@@ -3870,6 +4176,7 @@ CEO task T16 ("settle the 18 open items") is done by this review.
   - Surfaced by: outside review after ER18 (owner instruction)
   - Files: aerol-ai/microvm-billing (private): issuance counter and queue; docs for the fallback issuer
   - Verify: the counter queues sign-ups at 80 %; the fallback issuer issues in the lab; the PSL request and the limit request are filed at M1
+  - ER20 changes: the limit request and the fallback CA are the plan; the PSL request leads with keeping customers' cookies apart, and a refusal changes nothing else
 - [ ] **E24 (P1, human: ~1w / CC: ~4h)** — backups — Online backup from a Raft snapshot, a schedule per cell, upload, a monthly restore drill (ER19, finding 4)
   - Surfaced by: outside review after ER18 (owner instruction)
   - Files: cmd/sandboxd/ops.go, internal/cluster/ (snapshot), operator/ (schedule), charts/aerolvm/
@@ -3878,10 +4185,12 @@ CEO task T16 ("settle the 18 open items") is done by this review.
   - Surfaced by: outside review after ER18 (owner instruction)
   - Files: integration-tests/byoc-lab/, integration-tests/k8s/cellbench.sh; link session pool in internal/cluster/ if the spike calls for it
   - Verify: the spike report has creates a second per session at 40 ms and 1 % loss; the run meets 1,000 creates a second with no lost lease, or the pool size is set from it
+  - ER20 changes: the run uses 2,000 stand-in workers, the size the plan's link numbers use
 - [ ] **E26 (P1, human: ~2d / CC: ~2h)** — CRDs — `--apply-crds` refuses an older CRD; hosted cells set `upgradeCRDs: false`; the wave script applies CRDs once per cluster (ER19, finding 6)
   - Surfaced by: outside review after ER18 (owner instruction)
   - Files: operator/cmd/aerolvm-operator/crds.go, charts/aerolvm/values.yaml; wave script (private)
   - Verify: crds test refuses an older CRD and accepts a newer one; a chart render with `upgradeCRDs: false` has no hook
+  - ER20 adds: an `aerolvm.io/release` annotation on each CRD (none counts as oldest); the script applies CRDs before it creates a cell on a newer chart; files charts/aerolvm/crds/
 - [ ] **E27 (P2, human: ~3d / CC: ~3h)** — link — Feed ring size setting, bulk reload on its own low-priority session, random start times (ER19, finding 8)
   - Surfaced by: outside review after ER18 (owner instruction)
   - Files: internal/cluster/placement_changelog.go, internal/cluster/agent_placement_feed.go, the link session code
@@ -3890,6 +4199,7 @@ CEO task T16 ("settle the 18 open items") is done by this review.
   - Surfaced by: outside review after ER18 (owner instruction)
   - Files: aerol-ai/microvm-billing (private); operator/internal/controller/externalca.go (no change expected; test only)
   - Verify: user flow from sign-up to a started cell; an unused reservation is deleted after N days
+  - ER20 adds: the service written out is E40
 - [ ] **E29 (P2, human: ~1d / CC: ~1h)** — link — First redial after a cell-wide drop spread over 0-3 s (ER19, finding 11)
   - Surfaced by: outside review after ER18 (owner instruction)
   - Files: the link redial code (Phase 1 item 1)
@@ -3902,11 +4212,55 @@ CEO task T16 ("settle the 18 open items") is done by this review.
   - Surfaced by: outside review after ER18 (owner instruction)
   - Files: aerol-ai/microvm-billing or its infra repo (private); `Terraform/` builds EC2 node clusters today, not EKS
   - Verify: a written task list with owners before M2; acme-dns has a restart and failover runbook
+- [ ] **E32 (P0, human: ~2w / CC: ~1d)** — ownership — Restore put-back: the cell generation alone marks a rollback (bootstrap, restore, recover-quorum, a trial pod's lost volume); on a new one, workers hold stale-destroy and owner-watcher recreate, report what they hold, the held copy wins, and a row no one holds is listed (HA) or orphaned (non-HA) (ER20, findings N1, N2)
+  - Surfaced by: second outside review after ER19 (owner instruction)
+  - Files: internal/cluster/ (generation in the FSM, the hello, feed answers and lease reads; put-back), internal/service/service.go (stale-destroy), internal/cluster/owner_watcher.go, internal/cluster/agent_placement_feed.go (cursor reset), cmd/sandboxd/ops.go (recover-quorum writes a generation)
+  - Verify: an HA sandbox moved from A to B after the backup stays on B; one deleted after the backup is not started again; a follower one entry behind raises no alarm; the generation changes at bootstrap, restore and recover-quorum; replay tests; the flat-cluster table is unchanged
+- [ ] **E33 (P1, human: ~3d / CC: ~3h)** — identity — Revocations survive a restore: gateways keep a durable list of token deletes and node denials, keep refusing them after a new generation, alert until the cell has them, and the admin re-applies them with one command (ER20, finding N3)
+  - Surfaced by: second outside review after ER19 (owner instruction)
+  - Files: internal/identity/ (mirror), internal/cluster/fsm_tokens.go, internal/cluster/fsm_join.go, cmd/aerolvm/
+  - Verify: a token deleted and a node denied after the backup stay refused, also on a gateway that restarts after the restore; the alert clears once re-applied
+- [ ] **E34 (P1, human: ~2d / CC: ~2h)** — pod mode — Pod-mode outages stated and tested: 5.5, the docs and the preflight say a recreate-policy sandbox ends at lease expiry and starts fresh; a 1-pod trial cell refuses pod-mode recreate creates (ER20, finding N4)
+  - Surfaced by: second outside review after ER19 (owner instruction)
+  - Files: internal/cluster/ (refusal), cmd/aerolvm/k8s.go (preflight), docs/, integration-tests/byoc-lab/
+  - Verify: lab cut longer than the lease in pod mode ends as 5.5 says; the refusal names its reason
+- [ ] **E35 (P1, human: ~3d / CC: ~3h)** — upgrades — Operator skew rule: the customer's operator sends its version, the cell refuses a rollout more than one minor release ahead of it and names the command, and refuses Start and Rollback from the enrollment credential (ER20, finding N5)
+  - Surfaced by: second outside review after ER19 (owner instruction)
+  - Files: operator/internal/controller/upgrade.go, internal/cluster/fsm_rollout.go, the 4d route table
+  - Verify: a rollout past the line is refused with the command named and starts after the chart upgrade; Start and Rollback with the enrollment credential are refused
+- [ ] **E36 (P1, human: ~2d / CC: ~2h)** — link — Router reload test in the spike, and the fix if it fails: routes in a map that reloads without a config reload, or batched changes (ER20, finding N6)
+  - Surfaced by: second outside review after ER19 (owner instruction)
+  - Files: integration-tests/byoc-lab/; the SNI router config (private)
+  - Verify: adding and removing a cell's route leaves other cells' links up
+- [ ] **E37 (P1, human: ~2d / CC: ~2h)** — link — Worker inner sessions redial over 0-10 s; witness reports send changes plus a full list every 60 s (ER20, findings N7, N17)
+  - Surfaced by: second outside review after ER19 (owner instruction)
+  - Files: the link redial code, internal/cluster/ (liveness reports)
+  - Verify: the spike measures handshakes a second per orchestrator node and report size; no lease is lost after a router blip at 2,000 stand-in workers
+- [ ] **E38 (P2, human: ~1w / CC: ~4h)** — backups — Restore by script at M2: the backup copies `<raft>/recovery`; the operator's bootstrap-from-backup path moves from M3; restore runs recover-quorum with a new generation; a lost zone restores a few cells at a time (ER20, finding N8)
+  - Surfaced by: second outside review after ER19 (owner instruction)
+  - Files: cmd/sandboxd/ops.go, internal/cluster/recovery_store.go, operator/internal/controller/cluster_controller.go
+  - Verify: the monthly drill runs by script; a restored cell has every recovery payload; a trial move keeps its generation
+- [ ] **E39 (P2, human: ~1w / CC: ~4h)** — ownership — Delete records kept until the owner confirms (a version-gated confirm op, outside the grace and the cap, safety cap with alert); `aerolvm unplaced list|keep|delete` on a customer-admin route (ER20, finding N9)
+  - Surfaced by: second outside review after ER19 (owner instruction)
+  - Files: internal/cluster/fsm.go (records, confirm op), internal/service/cluster_ownership.go, cmd/aerolvm/ (new command next to nodes.go), pkg/api/ (admin route and its route-table row)
+  - Verify: a worker cut off 2 hours on a cell past the record cap destroys the sandboxes deleted meanwhile; keep registers and delete destroys; a fleet ticket is refused on the route; replay test
+- [ ] **E40 (P2, human: ~1w / CC: ~4h)** — enrollment — The enrollment service written out: states, a token valid until the first link, a 30 min stack wait, the sub-CA key in the cell's namespace, path length 0 and name limits, a 1-year sub-CA renewed at 60 days with no person, and the enrollment credential's allowed routes (ER20, finding N11)
+  - Surfaced by: second outside review after ER19 (owner instruction)
+  - Files: aerol-ai/microvm-billing (private); operator/internal/controller/ (renewal job), cmd/aerolvm/k8s.go (preflight for CA limits), packaging/eks/aerolvm-eks.yaml (wait)
+  - Verify: a stack that rolls back and runs again enrolls with the same token; a renewal happens with no person and the cluster id stays; a Vault issuer that cannot sign the limits fails the preflight with the fix named
+- [ ] **E41 (P2, human: ~1w / CC: ~4h)** — trials — Trial end with a 7-day wait on the pause switch; the trial-to-paid move out of the trial cluster; free room for one machine in each zone; a cert-manager CA by default for trials (ER20, findings N12, N15, N16, N20)
+  - Surfaced by: second outside review after ER19 (owner instruction)
+  - Files: scripts in aerol-ai/microvm-billing (private), packaging/eks/aerolvm-eks.yaml (trial CA default), integration-tests/byoc-lab/
+  - Verify: an ended trial is paused, its sandboxes stay reachable and deletable, and it is deleted after the wait; a moved trial keeps its sandboxes and generation; a lost machine's pods restart in its zone
+- [ ] **E42 (P2, human: ~3d / CC: ~2h)** — live — One two-account EKS run as an M2 exit, before the design partner; it costs money and runs only with the owner's go-ahead (ER20, finding N18)
+  - Surfaced by: second outside review after ER19 (owner instruction)
+  - Files: integration-tests/suite/ (new scenario)
+  - Verify: a cell in one account and an EKS data plane in another link over PrivateLink and over the internet; creates, exec and an upgrade wave work
 
 ### Unresolved decisions (engineering review)
 
 None. Every choice in this review has an answer (D19-D33), and ER14,
-ER15, ER16, ER17, ER18 and ER19 follow the owner's direct instructions.
+ER15, ER16, ER17, ER18, ER19 and ER20 follow the owner's direct instructions.
 
 ## Engineering review summary
 
@@ -3916,14 +4270,14 @@ ER15, ER16, ER17, ER18 and ER19 follow the owner's direct instructions.
 - Code Quality Review: 3 issues found (ER9, the KMS algorithm, stale text after ER7)
 - Test Review: diagram produced, 1 gap identified (order of events, ER10)
 - Performance Review: 3 issues found (client cache, boot-path hop, KMS quota), 2 OK
-- After the review: 6 issues added on the owner's instructions (ER14, no registry for snapshots and templates in BYOC; ER15, DNS and certificates tied to Route 53; ER16, create round trips: real trip times and leader calls to the leader; ER17, item 7 trusted what the gateway forwarded; ER18, trials came only at GA with costly defaults, and the plan did not name its customer types; ER19, an outside review found 11 problems at scale and against today's code)
+- After the review: 7 issues added on the owner's instructions (ER14, no registry for snapshots and templates in BYOC; ER15, DNS and certificates tied to Route 53; ER16, create round trips: real trip times and leader calls to the leader; ER17, item 7 trusted what the gateway forwarded; ER18, trials came only at GA with costly defaults, and the plan did not name its customer types; ER19, an outside review found 13 problems at scale and against today's code, 11 fixed and 2 follow-ups; ER20, a second outside review found 8 of those fixes only partly closed and 20 new problems, 1 of them P0)
 - NOT in scope: written
 - What already exists: written
 - TODOS.md updates: 0 items proposed to user (nothing deferred)
 - Failure modes: 0 critical gaps flagged
 - Unresolved decisions: 0 in this review
 - Outside voice: Codex unavailable (model_not_found); native Claude subagent completed, 9 findings (8 acted on through ER11-ER13, 1 already covered)
-- Parallelization: 6 lanes, 6 parallel / 1 sequential (cut-off create after lanes A and B)
+- Parallelization: 9 lanes (A-I), 7 launched at once, G after the idle measurement, H after A; the cut-off create after lanes A, B and H
 - Lake Score: 4/5 (ER1, ER4, ER9 and ER10 picked the 10/10 option; ER5 picked 8/10)
 
 ## Decision ledger
@@ -4813,7 +5167,128 @@ Actual answer: direct instruction, "yes add ER19 fixes and push to #1900" (2026-
 Accepted scope: findings 1-11 fixed in the plan: Phase 3 item 7 (new, M2); Phase 5 item 2 (online backup and schedule, shared CRDs); Phase 5 item 3 (order, enrollment service at M2); Phase 6 item 2 (certificate volume); Phase 6 item 6 (more shared-operator changes, density, zones); Phase 6 item 7 (trial timing); Phase 7 item 1 (one rollout driver and the version floor, by M2); Phase 1 (create load, bulk reload); Phase 8 item 3 (link load run); ER6 item 2 (first redial 0-3 s, replacing 0-30 s); milestones; two risk rows; a Section 10 row; seven error-registry rows; six failure-mode lines; ten 13.6 test lines; seven 13.12 rows; lanes H and I in 13.13; tasks E21-E29 and more on E20. Findings 12 and 13 are follow-up tasks E30 and E31 (P3). Defaults chosen without a question: a restore writes a new cell generation, and a lower Raft index counts the same; backups every 15 min for paid cells and hourly for trials, kept 14 days [estimated]; a domain only for data-plane names on the Public Suffix List; sign-ups queued at 80 % of the weekly limit; the first redial spread over 0-3 s.
 History: replaces ER6 item 2's "first redial spread over 0-30 s" (D26); moves part of Phase 7 item 1 from M3 to M2; everything else adds to earlier records.
 
-Approval readiness: PASS (2026-12-19, engineering review; re-checked 2026-12-20 for ER15, 2026-12-21 for ER16 and ER17, and 2026-12-22 for ER18 and ER19). Rows checked, each applied only to its answer's scope: scope D19 (original arrangement); ER1 (D20), ER2 (D21, re-asked as D22, same answer), ER3 (D23), ER4 (D24), ER5 (D25), ER6 (D26), ER7 (D27), ER8 (D28), ER9 (D29), ER10 (D30), ER11 (D31), ER12 (D32), ER13 (D33), ER14 (owner instruction after the review: "fix the registry gap in the plan itsef"), ER15 (owner instruction after the review: "it should be built in such that way this part could be plugged with any tech"), ER16 (owner instruction after the review: "yes add both to the plan and the artifact"), ER17 (owner instruction after the review: "yes do it"), ER18 (owner instruction after the review: "yes add both and push to #1900"), ER19 (owner instruction after an outside review: "yes add ER19 fixes and push to #1900"). Carried without a new question, each citing what it follows from: the register op as one decision function with table tests (CEO-D7 proof); the flat-cluster regression contract (D11, Section 6 header); the key-rotation row in the `Verify` test (ER1 proof); the client-cache and boot-path notes (ER7, CLAUDE.md rule 2); the KMS algorithm (ER2, ER6 item 10); stale-text corrections after ER7 (diagram line, G3 row, 5.1 label). No declined, deferred or unanswered change is in accepted work. TODO choices: none proposed (nothing was deferred).
+### ER20: Second outside review, after ER19
+
+Finding: On the owner's request ("ask the subagent to review the plan
+again after ER19"), a separate reviewer on the newest model read the
+plan at `15a3bb003` against the code. It said M1 could start and M2 was
+not ready as written. Of ER19's 11 fixes, 2 were closed, 1 mostly closed
+and 8 only partly closed, and it found 20 new problems (N1-N20). The most
+serious were checked again in the code before this record:
+- (N1, P0) after a restore, a worker destroys an HA sandbox that moved
+  after the backup, and deleted ones start again
+  (`internal/service/service.go:1763-1781`,
+  `internal/cluster/owner_watcher.go:37-42`);
+- (N2) the Raft-index rule fires on a lagging follower and misses a real
+  restore, and workers get no feed answers
+  (`internal/cluster/placement_changelog.go:252-255`,
+  `internal/cluster/agent_placement_feed.go:97-99`);
+- (N3) a restore brings back deleted tokens and denied nodes
+  (`internal/cluster/fsm_tokens.go:225-227`);
+- (N4) pod-mode HA sandboxes end at lease expiry
+  (`internal/service/ownership_lease_pod.go:60-62`);
+- (N5) nothing upgrades the customer's operator, CRDs or chart
+  (`operator/internal/controller/upgrade.go:142-165`);
+- (N6) a Caddy reload closes upgraded connections
+  (`pkg/caddy/client.go:175-177`);
+- (N7) 0-3 s now covers about 6,000 inner sessions on 1-CPU servers;
+- (N9) delete records last 1 h and at most 100,000
+  (`internal/config/config.go:2966-2967`);
+- (N10) the link endpoint and fleet tickets were not in M2;
+- (N14) the CRDs carry no release version.
+
+The others:
+- (N8) the restore path was not designed, and the backup missed the
+  recovery files;
+- (N11) the enrollment service was one sentence;
+- (N12) a trial had no grace period at its end;
+- (N13) the hold's expiry was checked on the customer's clock;
+- (N15) no zone had room for a lost machine's trials;
+- (N16) a trial that became paid stayed under the shared operator;
+- (N17) the witness report size;
+- (N18) no live run before the design partner;
+- (N19) the Public Suffix List may refuse;
+- (N20) the cost of AWS Private CA for a trial.
+
+Plus consistency issues:
+- rollout calls in Phase 2 item 2 and 5.3;
+- the sizing in ER6 item 1;
+- Phase 6 item 1's registry against 4f;
+- Phase 0 items 3-5 were in no milestone;
+- the M2 runbooks;
+- the lane count and launch order;
+- the outside-review finding count.
+
+Plan baseline: Phase 0; Phase 1 items 0, 1 and 7; Phase 2 item 2;
+Phase 3 items 2 and 7; Phase 4h; Phase 5 items 2-6; Phase 6 items 1, 2,
+5 and 6; Phase 7 items 1, 5 and 6; Phase 8 items 2-3; ER6 items 1-2;
+5.3; 5.5; milestones.
+Runtime evidence (branch head `15a3bb003`): the files above, plus
+`internal/cluster/recovery_store.go:54-63`, `internal/cluster/raft_recovery.go:54`,
+`internal/cluster/fsm.go:972`, `internal/cluster/fsm_join.go:14-29`,
+`cmd/sandboxd/ops.go:71-73`, `charts/aerolvm/crds/aerolvm.io_aerolnodes.yaml:5-6`,
+`charts/aerolvm/templates/crd-upgrade.yaml:21`, `charts/aerolvm/values.yaml:764-766`,
+`operator/internal/controller/cluster_controller.go:305-321`,
+`docs/src/content/docs/kubernetes/eks.mdx:252`.
+Comparison grid: none; a direct instruction after an outside review.
+Question: "Should I add them to the plan as ER20 with these defaults and push to #1900?" (the defaults: refuse HA sandboxes in pod mode on a 1-pod trial orchestrator; a trial's end pauses creates and deletes after 7 days; a trial that becomes paid moves to its own operator; the link endpoint and Aerol's credential move into M2)
+State: approved
+Actual answer: direct instruction, "fix all of these" (2026-12-22).
+Accepted scope: every finding and every consistency issue, fixed in the plan:
+- Phase 3 item 7: the generation alone; the put-back; kept delete
+  records; the unplaced command; the revocation list.
+- Phase 1 item 0: router reload, inner-session spread, witness size.
+- Phase 1 item 1: the feed generation and the restore reload.
+- Phase 1 item 7: an expired hold falls back to the binding read.
+- Phase 2 item 2 and 5.3: no Start or Rollback from the customer side.
+- Phase 3 item 2: witness changes only.
+- Phase 4h: the trial CA default.
+- Phase 5 item 2: the recovery files, a scripted restore, the release
+  annotation.
+- Phase 5 item 3: the enrollment service written out.
+- Phase 5 items 4-6: built by M2.
+- Phase 6 item 1: the registry at M3.
+- Phase 6 item 2: the certificate plan, reordered.
+- Phase 6 item 5: pod mode and HA.
+- Phase 6 item 6: room for a lost machine, no pod-mode HA on one pod,
+  trial end with a wait, trial to paid.
+- Phase 7 item 1: refusal at the cell, the operator skew rule.
+- Phase 7 items 5-6: the M2 runbooks and the bootstrap-from-backup path.
+- Phase 8 item 2: one M2 run. Phase 8 item 3: 2,000 stand-in workers.
+- ER6 items 1-2.
+- 5.5 and Section 1.
+- Milestones, including Phase 0 items 3-5 at M2.
+- Records: three risk rows plus two changed; a Section 10 row; T12; 12
+  error-registry rows plus two changed; 9 failure-mode lines and the row
+  count; 13 13.6 lines and the counts; 7 13.12 rows; lanes in 13.13;
+  tasks E32-E42; notes on E19, E21, E23, E25, E26 and E28; the summary.
+
+Defaults chosen without a question [estimated where marked in the text]:
+- the put-back ends at 10 min;
+- a safety cap of 1,000,000 kept delete records;
+- an unplaced sandbox alerts again at 7 days;
+- worker inner sessions redial over 0-10 s;
+- witness reports carry a full list every 60 s;
+- 30 s of clock skew for a hold;
+- the customer's operator at most one minor release behind;
+- the token stays valid until the first link;
+- a 30 min stack wait;
+- a 1-year sub-CA, renewed at 60 days;
+- a reservation deleted after 7 days unused;
+- a 7-day wait at trial end;
+- room for one machine in each zone.
+
+History:
+- Replaces ER19's Raft-index rule with the generation alone.
+- Replaces ER18's "a trial that becomes paid stays where it is".
+- Narrows ER6 item 2's 0-3 s to the gateways' link sessions.
+- Changes ER17's "a hold that fails any check is refused" for expiry.
+- Moves into M2: Phase 5 items 4 and 6, item 5's switch, Phase 7 item
+  6's bootstrap path, Phase 7 item 5's M2 runbooks, Phase 0 items 3-5,
+  and one Phase 8 item 2 run.
+- Moves Phase 6 item 1's registry to M3.
+
+Approval readiness: PASS (2026-12-19, engineering review; re-checked 2026-12-20 for ER15, 2026-12-21 for ER16 and ER17, and 2026-12-22 for ER18, ER19 and ER20). Rows checked, each applied only to its answer's scope: scope D19 (original arrangement); ER1 (D20), ER2 (D21, re-asked as D22, same answer), ER3 (D23), ER4 (D24), ER5 (D25), ER6 (D26), ER7 (D27), ER8 (D28), ER9 (D29), ER10 (D30), ER11 (D31), ER12 (D32), ER13 (D33), ER14 (owner instruction after the review: "fix the registry gap in the plan itsef"), ER15 (owner instruction after the review: "it should be built in such that way this part could be plugged with any tech"), ER16 (owner instruction after the review: "yes add both to the plan and the artifact"), ER17 (owner instruction after the review: "yes do it"), ER18 (owner instruction after the review: "yes add both and push to #1900"), ER19 (owner instruction after an outside review: "yes add ER19 fixes and push to #1900"), ER20 (owner instruction after a second outside review: "fix all of these"). Carried without a new question, each citing what it follows from: the register op as one decision function with table tests (CEO-D7 proof); the flat-cluster regression contract (D11, Section 6 header); the key-rotation row in the `Verify` test (ER1 proof); the client-cache and boot-path notes (ER7, CLAUDE.md rule 2); the KMS algorithm (ER2, ER6 item 10); stale-text corrections after ER7 (diagram line, G3 row, 5.1 label). No declined, deferred or unanswered change is in accepted work. TODO choices: none proposed (nothing was deferred).
 
 ## GSTACK REVIEW REPORT
 
@@ -4821,7 +5296,7 @@ Approval readiness: PASS (2026-12-19, engineering review; re-checked 2026-12-20 
 |--------|---------|-----|------|--------|----------|
 | CEO Review | `/plan-ceo-review` | Scope & strategy | 1 | ISSUES OPEN (as logged 2026-12-19 04:52Z; its 18 open items were settled by the Eng Review below) | 7 proposals, 7 accepted, 0 deferred |
 | Outside Review | Codex via the outside-voice step of `/plan-ceo-review` and `/plan-eng-review` | Independent 2nd opinion | 2 | unavailable both runs (`model_not_found`, `gpt-6.3-astra`); native Claude subagent fallback completed both runs | CEO run: 6 native findings, all resolved (the sealed-binding item by ER6 item 12); Eng run: 9 native findings, 8 acted on (ER11-ER13), 1 already covered |
-| Eng Review | `/plan-eng-review` | Architecture & tests (required) | 1 (this run) | CLEAR | 20 issues, 0 critical gaps (ER14-ER19 added after the review on the owner's instructions) |
+| Eng Review | `/plan-eng-review` | Architecture & tests (required) | 1 (this run) | CLEAR | 20 issues, 0 critical gaps (ER14-ER20 added after the review on the owner's instructions) |
 | Design Review | `/plan-design-review` | UI/UX gaps | 0 | — (not installed: `./setup --add-include plan-design-review`) | — |
 | DX Review | `/plan-devex-review` | Developer experience gaps | 0 | — | — |
 
