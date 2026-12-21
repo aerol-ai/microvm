@@ -350,13 +350,13 @@ func JoinErrorStatus(err error) int {
 		return http.StatusBadRequest
 	case errors.Is(err, ErrJoinTokenInvalid), errors.Is(err, ErrJoinTokenExpired), errors.Is(err, ErrJoinTokenUsed),
 		errors.Is(err, ErrJoinRoleMismatch), errors.Is(err, ErrJoinKeyRevoked), errors.Is(err, ErrJoinTTLNeedsWrappedCustody),
-		errors.Is(err, ErrPeerNotServer):
+		errors.Is(err, ErrPeerNotServer), errors.Is(err, ErrJoinRemoteRole):
 		return http.StatusForbidden
 	case errors.Is(err, ErrNodeIDInUse), errors.Is(err, ErrJoinKeyInUse), errors.Is(err, ErrClusterVersion),
 		errors.Is(err, ErrRekeyConflict), errors.Is(err, ErrJoinTokenIDTaken):
 		return http.StatusConflict
 	case errors.Is(err, ErrJoinVersion), errors.Is(err, ErrJoinDialBack), errors.Is(err, ErrNotAdmitted),
-		errors.Is(err, ErrExternalCAMode), errors.Is(err, ErrJoinByCertOff):
+		errors.Is(err, ErrExternalCAMode), errors.Is(err, ErrJoinByCertOff), errors.Is(err, ErrJoinNoLink):
 		return http.StatusPreconditionFailed
 	case errors.Is(err, ErrJoinCertRequired):
 		return http.StatusUnauthorized

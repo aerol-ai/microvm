@@ -2241,10 +2241,14 @@ type Config struct {
 	// gateway reads the orchestrator's link endpoints,
 	// SB_CLUSTER_ORCHESTRATOR_FILE. ClusterLinkEntryListenAddr is a remote
 	// gateway's entry for its workers, SB_CLUSTER_LINK_ENTRY_LISTEN.
+	// ClusterLinkEndpoints, SB_CLUSTER_LINK_ENDPOINTS on an orchestrator
+	// node, are the link addresses remote gateways dial, sent in a remote
+	// join's answer.
 	ClusterLinkListenAddr      string
 	ClusterOrchestratorRemote  bool
 	ClusterOrchestratorFile    string
 	ClusterLinkEntryListenAddr string
+	ClusterLinkEndpoints       []string
 	// ClusterJoinListenAddr is the join listener (plans/kubectl-style-
 	// cluster-ops.md eng D3): TLS with this server's node cert, no client
 	// cert, and only the three join paths. Server roles in cluster mode

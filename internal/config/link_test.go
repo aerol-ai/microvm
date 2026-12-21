@@ -44,6 +44,11 @@ func TestLinkConfigLoad(t *testing.T) {
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "is for orchestrator nodes") {
 		t.Fatalf("link listen on a single node = %v", err)
 	}
+	t.Setenv("SB_CLUSTER_LINK_LISTEN", "")
+	t.Setenv("SB_CLUSTER_LINK_ENDPOINTS", "link.example:443, 10.1.0.5:7443")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "needs SB_CLUSTER_LINK_LISTEN") {
+		t.Fatalf("endpoints with no link listener = %v", err)
+	}
 }
 
 func TestValidateLinkConfig(t *testing.T) {
@@ -65,6 +70,14 @@ func TestValidateLinkConfig(t *testing.T) {
 		{name: "link listener without a port",
 			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterLinkListenAddr: "0.0.0.0"},
 			wantErr: "must be host:port"},
+		{name: "link endpoints on an orchestrator node",
+			cfg: Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterLinkListenAddr: "0.0.0.0:7443", ClusterLinkEndpoints: []string{" link.example:443", "10.1.0.5:7443"}}},
+		{name: "link endpoints without a link listener",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterLinkEndpoints: []string{"link.example:443"}},
+			wantErr: "SB_CLUSTER_LINK_ENDPOINTS needs SB_CLUSTER_LINK_LISTEN"},
+		{name: "a bad link endpoint",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterLinkListenAddr: "0.0.0.0:7443", ClusterLinkEndpoints: []string{"link.example"}},
+			wantErr: "SB_CLUSTER_LINK_ENDPOINTS: endpoint"},
 		{name: "file without remote mode",
 			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorFile: good},
 			wantErr: "is not remote"},

@@ -42,6 +42,8 @@ type JoinByCertRequest struct {
 	Version       string     `json:"version"`
 	Ports         *JoinPorts `json:"ports,omitempty"`
 	FSMOpsVersion int        `json:"fv,omitempty"`
+	// Remote is JoinRequest.Remote.
+	Remote bool `json:"remote,omitempty"`
 }
 
 // certJoinIdentity reads the node ID and its one role from a certificate.
@@ -80,11 +82,10 @@ func (c *Cluster) JoinByCert(ctx context.Context, leaf *x509.Certificate, req Jo
 	if err != nil {
 		return JoinResponse{}, fmt.Errorf("%w: %v", ErrJoinBadRequest, err)
 	}
-	ports, err := dialBackPorts(role, req.Ports)
+	results, ok, err := c.joinReach(ctx, role, req.Remote, req.Ports, source)
 	if err != nil {
 		return JoinResponse{}, err
 	}
-	results, ok := dialBack(ctx, c.joinDial, source, ports)
 	if !ok {
 		return JoinResponse{}, &JoinDialBackError{Results: results}
 	}
@@ -103,6 +104,9 @@ func (c *Cluster) JoinByCert(ctx context.Context, leaf *x509.Certificate, req Jo
 		GossipKey: c.cfg.ClusterGossipSecretKey, BootstrapPeers: c.bootstrapPeers(), JoinURLs: c.joinURLs(),
 		Credentials: c.credentialBundle(), NotAfter: leaf.NotAfter.UTC(), Version: c.joinVersion(),
 		Replay: admitted.Replay, DialBack: results,
+	}
+	if req.Remote {
+		c.remoteJoinAnswer(&out)
 	}
 	c.addJoinPAT(&out, admitted.Node.IsServer())
 	if c.logger != nil {

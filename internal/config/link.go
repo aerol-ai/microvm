@@ -18,6 +18,7 @@ import (
 // workers' calls (internal/cluster/link.go).
 //
 //	orchestrator node   SB_CLUSTER_LINK_LISTEN=0.0.0.0:7443
+//	                    SB_CLUSTER_LINK_ENDPOINTS=link.example:443 (optional)
 //	gateway             SB_CLUSTER_ORCHESTRATOR=remote
 //	                    SB_CLUSTER_ORCHESTRATOR_FILE=/etc/aerolvm/orchestrator.json
 //	                    SB_CLUSTER_LINK_ENTRY_LISTEN=0.0.0.0:7004 (default)
@@ -48,26 +49,38 @@ func ParseOrchestratorFile(data []byte) (OrchestratorFile, error) {
 	if err := dec.Decode(&f); err != nil {
 		return OrchestratorFile{}, fmt.Errorf("orchestrator file: %w", err)
 	}
-	if len(f.Endpoints) == 0 {
-		return OrchestratorFile{}, errors.New("orchestrator file: no endpoints")
+	eps, err := checkLinkEndpoints(f.Endpoints)
+	if err != nil {
+		return OrchestratorFile{}, fmt.Errorf("orchestrator file: %w", err)
 	}
+	f.Endpoints = eps
+	return f, nil
+}
+
+// checkLinkEndpoints trims eps and checks each is host:port with a real
+// port, listed once.
+func checkLinkEndpoints(eps []string) ([]string, error) {
+	if len(eps) == 0 {
+		return nil, errors.New("no endpoints")
+	}
+	out := make([]string, 0, len(eps))
 	seen := map[string]bool{}
-	for i, ep := range f.Endpoints {
+	for _, ep := range eps {
 		ep = strings.TrimSpace(ep)
 		host, port, err := net.SplitHostPort(ep)
 		if err != nil || host == "" {
-			return OrchestratorFile{}, fmt.Errorf("orchestrator file: endpoint %q is not host:port", ep)
+			return nil, fmt.Errorf("endpoint %q is not host:port", ep)
 		}
 		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
-			return OrchestratorFile{}, fmt.Errorf("orchestrator file: endpoint %q has a bad port", ep)
+			return nil, fmt.Errorf("endpoint %q has a bad port", ep)
 		}
 		if seen[ep] {
-			return OrchestratorFile{}, fmt.Errorf("orchestrator file: endpoint %q is listed twice", ep)
+			return nil, fmt.Errorf("endpoint %q is listed twice", ep)
 		}
 		seen[ep] = true
-		f.Endpoints[i] = ep
+		out = append(out, ep)
 	}
-	return f, nil
+	return out, nil
 }
 
 // ReadOrchestratorFile reads and parses path.
@@ -113,6 +126,10 @@ func (cfg *Config) loadLinkConfig() error {
 		return fmt.Errorf("SB_CLUSTER_ORCHESTRATOR must be local or remote, got %q", v)
 	}
 	cfg.ClusterLinkListenAddr = strings.TrimSpace(os.Getenv("SB_CLUSTER_LINK_LISTEN"))
+	cfg.ClusterLinkEndpoints = nil
+	if raw := strings.TrimSpace(os.Getenv("SB_CLUSTER_LINK_ENDPOINTS")); raw != "" {
+		cfg.ClusterLinkEndpoints = strings.Split(raw, ",")
+	}
 	cfg.ClusterOrchestratorFile = strings.TrimSpace(os.Getenv("SB_CLUSTER_ORCHESTRATOR_FILE"))
 	cfg.ClusterLinkEntryListenAddr = getEnv("SB_CLUSTER_LINK_ENTRY_LISTEN", DefaultLinkEntryListenAddr)
 	return cfg.validateLinkConfig()
@@ -130,6 +147,19 @@ func (cfg *Config) validateLinkConfig() error {
 		if other := cfg.listenerOnPort(port, "SB_CLUSTER_LINK_LISTEN"); other != "" {
 			return fmt.Errorf("SB_CLUSTER_LINK_LISTEN %q uses the port of %s; give it a port of its own", cfg.ClusterLinkListenAddr, other)
 		}
+	}
+	if len(cfg.ClusterLinkEndpoints) > 0 {
+		// What remote gateways dial: the link listener as reached from the
+		// customer's network (a load balancer, a port-forward), sent back in
+		// a remote join's answer.
+		if cfg.ClusterLinkListenAddr == "" {
+			return errors.New("SB_CLUSTER_LINK_ENDPOINTS needs SB_CLUSTER_LINK_LISTEN")
+		}
+		eps, err := checkLinkEndpoints(cfg.ClusterLinkEndpoints)
+		if err != nil {
+			return fmt.Errorf("SB_CLUSTER_LINK_ENDPOINTS: %w", err)
+		}
+		cfg.ClusterLinkEndpoints = eps
 	}
 	if !cfg.ClusterOrchestratorRemote {
 		if cfg.ClusterOrchestratorFile != "" {
