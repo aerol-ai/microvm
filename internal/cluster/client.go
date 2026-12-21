@@ -2538,10 +2538,16 @@ func deriveInternalAdvertiseURL(operator string, listenAddr string, boundAddr st
 	if host == "" {
 		host = "127.0.0.1"
 	}
+	// An IPv6 host needs its brackets back: "https://::1:7002" is no URL,
+	// and every peer would refuse it (validatePeerInternalURL).
+	host = strings.Trim(host, "[]")
 	if port == "" {
+		if strings.Contains(host, ":") {
+			return "https://[" + host + "]"
+		}
 		return "https://" + host
 	}
-	return "https://" + host + ":" + port
+	return "https://" + net.JoinHostPort(host, port)
 }
 
 // splitHostForAdvertise splits "host:port" tolerantly. Returns ("", "") on
