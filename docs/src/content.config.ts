@@ -89,6 +89,7 @@ const getDocsSidebarConfig = (): NavigationGroup[] => [
     category: NavigationCategory.OVERVIEW,
     entries: [
       link('/introduction', '- Introduction'),
+      link('/videos', '- Founders video and demo'),
       // link('/quick-start', 'Quickstart'),
       link('/getting-started/local-setup', '- Local Setup'),
       link('/getting-started/single-node-setup', '- Single Node Cloud Setup'),

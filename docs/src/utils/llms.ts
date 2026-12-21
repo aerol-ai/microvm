@@ -272,6 +272,12 @@ function mdxToMarkdown(body: string, site: Site): string {
     }
     // An interactive diagram; the page's own text says the same thing.
     if (/^<[A-Z]\w*Flow\b.*\/>$/.test(trimmed)) continue
+    // A video can't be read as text, so AI tools get its YouTube link.
+    if (/^<YouTube\b.*\/>$/.test(trimmed)) {
+      const id = attr(trimmed, 'id') ?? ''
+      out.push(`[${attr(trimmed, 'title') ?? 'Video'}](https://www.youtube.com/watch?v=${id})`)
+      continue
+    }
     if (/^import\s.+\sfrom\s+['"][^'"]+['"];?$/.test(trimmed)) continue
     if (/^export\s+(const|let|function)\s/.test(trimmed)) continue
     if (/^\{\/\*.*\*\/\}$/.test(trimmed)) continue
