@@ -7,7 +7,7 @@ package cluster
 // routing line before its own TLS; the gateway carries the stream over its
 // session to that node (ER12, D32):
 //
-//	worker ──TCP──► gateway entry (7003)
+//	worker ──TCP──► gateway entry (SB_CLUSTER_LINK_ENTRY_LISTEN, 7004)
 //	       "AEROLVM-LINK/1 call orch-2\n"
 //	       TLS ClientHello ...          ─ call stream on orch-2's session ─►
 //	       ◄── "OK\n" from orch-2, then its TLS ServerHello ...
@@ -20,8 +20,8 @@ package cluster
 //
 // "info" asks the gateway for its merged view of the orchestrator nodes and
 // the leader, so a worker can pick where to send a call without gossip with
-// the cell. It is plain JSON inside the data plane: node ids and internal
-// URLs, nothing secret, and every call it leads to is pinned by TLS.
+// the cell. It is plain JSON inside the data plane: node ids and roles,
+// nothing secret, and every call it leads to is pinned by TLS.
 
 import (
 	"context"
@@ -32,18 +32,15 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
-const (
-	// LinkEntryInfo asks a gateway's entry for its view of the cell.
-	LinkEntryInfo = "info"
-	// DefaultLinkEntryPort is the gateway entry's default port.
-	DefaultLinkEntryPort = "7003"
-)
+// LinkEntryInfo asks a gateway's entry for its view of the cell.
+const LinkEntryInfo = "info"
 
 var linkEntryRefusals = expvar.NewMap("aerolvm_cluster_link_entry_refusals_total")
 
@@ -260,15 +257,9 @@ func linkEntryAddr(internalURL, port string) (string, bool) {
 	if validatePeerInternalURL(internalURL) != nil {
 		return "", false
 	}
-	host := strings.TrimPrefix(strings.TrimSpace(internalURL), "https://")
-	host = strings.TrimSuffix(host, "/")
-	h, _, err := net.SplitHostPort(host)
-	if err != nil {
-		h = host
-	}
-	h = strings.Trim(h, "[]")
-	if h == "" {
+	u, err := url.Parse(strings.TrimSpace(internalURL))
+	if err != nil || u.Hostname() == "" {
 		return "", false
 	}
-	return net.JoinHostPort(h, port), true
+	return net.JoinHostPort(u.Hostname(), port), true
 }

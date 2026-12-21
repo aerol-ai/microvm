@@ -2234,6 +2234,17 @@ type Config struct {
 	// RPCs. Falls back to https://<derived-host>:<internal-port> when empty.
 	// Must be HTTPS — plaintext defeats the purpose. SB_CLUSTER_INTERNAL_ADVERTISE.
 	ClusterInternalAdvertiseURL string
+	// BYOC link (link.go). ClusterLinkListenAddr is an orchestrator node's
+	// link listener, SB_CLUSTER_LINK_LISTEN, empty for off.
+	// ClusterOrchestratorRemote is SB_CLUSTER_ORCHESTRATOR=remote on
+	// gateways and workers. ClusterOrchestratorFile is where a remote
+	// gateway reads the orchestrator's link endpoints,
+	// SB_CLUSTER_ORCHESTRATOR_FILE. ClusterLinkEntryListenAddr is a remote
+	// gateway's entry for its workers, SB_CLUSTER_LINK_ENTRY_LISTEN.
+	ClusterLinkListenAddr      string
+	ClusterOrchestratorRemote  bool
+	ClusterOrchestratorFile    string
+	ClusterLinkEntryListenAddr string
 	// ClusterJoinListenAddr is the join listener (plans/kubectl-style-
 	// cluster-ops.md eng D3): TLS with this server's node cert, no client
 	// cert, and only the three join paths. Server roles in cluster mode
@@ -3886,6 +3897,11 @@ func load(keyTool bool) (Config, error) {
 		cfg.SandboxTokenMaxTTL = ttl
 	}
 	if err := cfg.loadAuditAPIConfig(); err != nil {
+		return Config{}, err
+	}
+	// The link's listeners first: the admin token listener's port check
+	// (loadPATScopeConfig) must see them.
+	if err := cfg.loadLinkConfig(); err != nil {
 		return Config{}, err
 	}
 	if err := cfg.loadPATScopeConfig(); err != nil {

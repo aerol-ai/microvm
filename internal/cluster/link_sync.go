@@ -12,11 +12,10 @@ package cluster
 //
 // The report is a first, full-list form of the witness report (Phase 3
 // item 2; ER20 cuts it to changes plus a full list every 60 s once the
-// spike measures its size). The orchestrator keeps the last report from
-// each linked gateway. A data-plane node counts as reported alive while a
-// linked gateway reported it recently, which is how a worker, which holds
-// no link of its own, gets past the peer authorizer (ER12) and into the
-// member list.
+// spike measures its size). The orchestrator keeps, for each data-plane
+// node, when a linked gateway last named it. A node counts as alive while a
+// gateway named it recently, which is how a worker, which holds no link of
+// its own, gets past the peer authorizer (ER12) and into the member list.
 
 import (
 	"bufio"
@@ -30,6 +29,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aerol-ai/microvm/internal/config"
 )
 
 const (
@@ -51,11 +52,12 @@ const (
 	LinkAuthorizeGrace = 30 * time.Second
 )
 
-// LinkMember is one node as the link carries it.
+// LinkMember is one node as the link carries it. No address travels: the
+// side that reaches a node over the link gives it a link address
+// (linkInternalURL), and neither side learns the other's private ranges.
 type LinkMember struct {
-	NodeID      string `json:"node_id"`
-	Role        string `json:"role,omitempty"`
-	InternalURL string `json:"internal_url,omitempty"`
+	NodeID string `json:"node_id"`
+	Role   string `json:"role,omitempty"`
 }
 
 // LinkReport is what a gateway sends: the data-plane members it sees alive,
@@ -94,105 +96,136 @@ func readLinkJSON(r io.Reader, v any) error {
 	return json.Unmarshal(line, v)
 }
 
-// linkWitness is the orchestrator's record of the gateways' reports.
+// linkWitness is the orchestrator's record of the gateways' reports: when
+// each data-plane node was last named by any linked gateway.
+//
+// A lost link is not a dead fleet (D8). Every worker of a cell is reported
+// by every gateway, so when no gateway has reported for linkReportAlive the
+// cell is unheard, not dead: the witness answers as of the last report it
+// had, and the dead-owner loop leaves owners it cannot see alone
+// (dead_owner.go). Phase 3 replaces this with the full brake.
 type linkWitness struct {
 	now func() time.Time
 
-	mu      sync.RWMutex
-	reports map[string]linkWitnessReport // gateway id → its last report
+	mu    sync.RWMutex
+	nodes map[string]linkWitnessed
+	last  time.Time // when any gateway last reported
 }
 
-type linkWitnessReport struct {
-	at      time.Time
-	members map[string]LinkMember
+type linkWitnessed struct {
+	m    LinkMember
+	seen time.Time
+	by   string // the gateway whose report named it last
 }
+
+// linkForgetAfter drops a node no gateway has named for this long while
+// the cell is heard. Until then it stays in the member list as not alive,
+// as a node that left gossip does.
+const linkForgetAfter = time.Hour
 
 func newLinkWitness() *linkWitness {
-	return &linkWitness{now: time.Now, reports: map[string]linkWitnessReport{}}
+	return &linkWitness{now: time.Now, nodes: map[string]linkWitnessed{}}
 }
 
-// record keeps gw's report. A gateway reports for its own data plane only,
-// so a member naming a server role is dropped: no gateway can vouch for an
-// orchestrator node.
-func (w *linkWitness) record(gw string, r LinkReport) {
-	members := make(map[string]LinkMember, len(r.Members))
+// asOfLocked is the time liveness is judged at: now while the cell is
+// heard, the last report while it is not.
+func (w *linkWitness) asOfLocked(now time.Time) time.Time {
+	if now.Sub(w.last) > linkReportAlive {
+		return w.last
+	}
+	return now
+}
+
+// record takes gw's report. A gateway reports for its own data plane only,
+// so a member naming a server or mixed role is dropped: no gateway can
+// vouch for an orchestrator node. It returns the members that are new,
+// changed, or were not counted alive before, for the caller to put in the
+// member list at once; the periodic refresh does the rest.
+func (w *linkWitness) record(gw string, r LinkReport) []LinkMember {
+	now := w.now()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	asOf := w.asOfLocked(now)
+	var changed []LinkMember
 	for _, m := range r.Members {
 		m.NodeID = strings.TrimSpace(m.NodeID)
 		if m.NodeID == "" || !CanServeDataPlaneOnly(m.Role) {
 			continue
 		}
-		members[m.NodeID] = m
+		prev, ok := w.nodes[m.NodeID]
+		if !ok || prev.m != m || asOf.Sub(prev.seen) > linkReportAlive {
+			changed = append(changed, m)
+		}
+		w.nodes[m.NodeID] = linkWitnessed{m: m, seen: now, by: gw}
 	}
-	w.mu.Lock()
-	w.reports[gw] = linkWitnessReport{at: w.now(), members: members}
-	w.mu.Unlock()
+	w.last = now
+	for id, n := range w.nodes {
+		if now.Sub(n.seen) > linkForgetAfter {
+			delete(w.nodes, id)
+		}
+	}
+	return changed
 }
 
-// forget drops gw's report when its session ends.
-func (w *linkWitness) forget(gw string) {
-	w.mu.Lock()
-	delete(w.reports, gw)
-	w.mu.Unlock()
+// heard reports whether a gateway reported in the last linkReportAlive.
+func (w *linkWitness) heard() bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return !w.last.IsZero() && w.now().Sub(w.last) <= linkReportAlive
 }
 
-// reportedWithin reports whether a gateway named nodeID in a report no
-// older than d.
+// reportedWithin reports whether a gateway named nodeID in the last d.
 func (w *linkWitness) reportedWithin(nodeID string, d time.Duration) bool {
-	cutoff := w.now().Add(-d)
 	w.mu.RLock()
-	defer w.mu.RUnlock()
-	for _, r := range w.reports {
-		if r.at.Before(cutoff) {
-			continue
-		}
-		if _, ok := r.members[nodeID]; ok {
-			return true
-		}
-	}
-	return false
+	n, ok := w.nodes[nodeID]
+	w.mu.RUnlock()
+	return ok && w.now().Sub(n.seen) <= d
 }
 
-// members is every node a recent report names, freshest report first.
-func (w *linkWitness) members() []Member {
-	cutoff := w.now().Add(-linkReportAlive)
+// reportedBy is the gateway that last named nodeID, "" for none.
+func (w *linkWitness) reportedBy(nodeID string) string {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	type seen struct {
-		m  LinkMember
-		at time.Time
+	return w.nodes[nodeID].by
+}
+
+// members is every node the witness holds, alive when a gateway named it
+// within linkReportAlive of asOf, sorted by id. url gives each its
+// InternalURL as the orchestrator dials it (linkInternalURL).
+func (w *linkWitness) members(url func(nodeID string) string) []Member {
+	w.mu.RLock()
+	asOf := w.asOfLocked(w.now())
+	out := make([]Member, 0, len(w.nodes))
+	for id, n := range w.nodes {
+		out = append(out, Member{NodeID: id, Role: n.m.Role, InternalURL: url(id), Alive: asOf.Sub(n.seen) <= linkReportAlive})
 	}
-	byID := map[string]seen{}
-	for _, r := range w.reports {
-		if r.at.Before(cutoff) {
-			continue
-		}
-		for id, m := range r.members {
-			if cur, ok := byID[id]; !ok || r.at.After(cur.at) {
-				byID[id] = seen{m, r.at}
-			}
-		}
-	}
-	out := make([]Member, 0, len(byID))
-	for _, s := range byID {
-		out = append(out, Member{NodeID: s.m.NodeID, Role: s.m.Role, InternalURL: s.m.InternalURL, Alive: true})
-	}
+	w.mu.RUnlock()
 	slices.SortFunc(out, func(a, b Member) int { return strings.Compare(a.NodeID, b.NodeID) })
 	return out
 }
 
 // CanServeDataPlaneOnly reports whether role is a data-plane role a
-// gateway may report: worker or ingress. Servers and mixed nodes hold
-// Raft and are never vouched for over the link.
+// gateway may report: worker, ingress or both. Servers and mixed nodes
+// hold Raft, and an empty role counts as mixed (CanOwnSandboxRole), so
+// none of them is ever vouched for over the link.
 func CanServeDataPlaneOnly(role string) bool {
-	switch strings.TrimSpace(role) {
-	case JoinRoleWorker, JoinRoleIngress:
-		return true
+	trimmed := strings.TrimSpace(role)
+	if trimmed == "" {
+		return false
 	}
-	return false
+	for raw := range strings.SplitSeq(trimmed, ",") {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case config.NodeRoleWorker, config.NodeRoleIngress:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
-// linkSyncHandler is the orchestrator's handler for sync streams.
-func linkSyncHandler(w *linkWitness, info func() LinkInfo) LinkStreamHandler {
+// linkSyncHandler is the orchestrator's handler for sync streams: it hands
+// each report to onReport and answers with info.
+func linkSyncHandler(onReport func(gw string, r LinkReport), info func() LinkInfo) LinkStreamHandler {
 	return func(_ context.Context, gw, _ string) (func(net.Conn), error) {
 		return func(c net.Conn) {
 			_ = c.SetDeadline(time.Now().Add(linkSyncTimeout))
@@ -200,7 +233,7 @@ func linkSyncHandler(w *linkWitness, info func() LinkInfo) LinkStreamHandler {
 			if err := readLinkJSON(c, &r); err != nil {
 				return
 			}
-			w.record(gw, r)
+			onReport(gw, r)
 			_ = writeLinkJSON(c, info())
 		}, nil
 	}

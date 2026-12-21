@@ -30,6 +30,21 @@ import (
 // the role is not empty, DNS:role:<role>, and loads each as ClusterTLS.
 func linkTestTLS(t *testing.T, roles map[string]string) map[string]*ClusterTLS {
 	t.Helper()
+	out := map[string]*ClusterTLS{}
+	for id, dir := range linkTestTLSDirs(t, roles) {
+		ct, err := loadClusterTLS(dir)
+		if err != nil {
+			t.Fatalf("load %s: %v", id, err)
+		}
+		out[id] = ct
+	}
+	return out
+}
+
+// linkTestTLSDirs is linkTestTLS as SB_CLUSTER_TLS_DIR directories, for
+// tests that start a real Cluster or Agent.
+func linkTestTLSDirs(t *testing.T, roles map[string]string) map[string]string {
+	t.Helper()
 	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +63,7 @@ func linkTestTLS(t *testing.T, roles map[string]string) map[string]*ClusterTLS {
 		t.Fatal(err)
 	}
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
-	out := map[string]*ClusterTLS{}
+	out := map[string]string{}
 	serial := int64(100)
 	for id, role := range roles {
 		serial++
@@ -81,11 +96,7 @@ func linkTestTLS(t *testing.T, roles map[string]string) map[string]*ClusterTLS {
 				t.Fatal(err)
 			}
 		}
-		ct, err := loadClusterTLS(dir)
-		if err != nil {
-			t.Fatalf("load %s: %v", id, err)
-		}
-		out[id] = ct
+		out[id] = dir
 	}
 	return out
 }

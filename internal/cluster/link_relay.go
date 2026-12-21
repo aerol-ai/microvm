@@ -30,7 +30,6 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
-	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -178,6 +177,10 @@ type linkRelayDialer struct {
 	// shuffle orders the gateways tried for a worker; swapped by tests.
 	shuffle func([]string)
 
+	// hint names the gateway that last reported a node (the witness), tried
+	// first when no relay to it has worked yet; nil for none.
+	hint func(nodeID string) string
+
 	mu sync.Mutex
 	// via is the gateway that last relayed each node, tried first next
 	// time, and how a gateway's drop finds the clients to drop with it.
@@ -196,8 +199,9 @@ func newLinkRelayDialer(link linkOpener) *linkRelayDialer {
 
 // dialNode opens a confirmed relay stream to nodeID. A linked gateway is
 // reached on its own session. A worker is tried through the gateway that
-// relayed it last, then the other linked gateways in random order; a
-// gateway that does not see it alive refuses and the next is tried.
+// relayed it last (or, before any relay, the one that last reported it),
+// then the other linked gateways in random order; a gateway that does not
+// see it alive refuses and the next is tried.
 func (d *linkRelayDialer) dialNode(ctx context.Context, nodeID string) (net.Conn, error) {
 	var order []string
 	if d.link.IsLinked(nodeID) {
@@ -208,6 +212,9 @@ func (d *linkRelayDialer) dialNode(ctx context.Context, nodeID string) (net.Conn
 		d.mu.Lock()
 		last := d.via[nodeID]
 		d.mu.Unlock()
+		if last == "" && d.hint != nil {
+			last = d.hint(nodeID)
+		}
 		if i := slices.Index(others, last); i > 0 {
 			others[0], others[i] = others[i], others[0]
 		}
@@ -258,24 +265,4 @@ func (d *linkRelayDialer) gatewayGone(gw string) []string {
 		}
 	}
 	return nodes
-}
-
-// linkClientForPeer is ClientForPeer for a node reached over the link: the
-// same node-pinned mTLS client, but each new connection is a relay stream
-// to nodeID instead of a TCP dial to its address.
-func linkClientForPeer(base *http.Client, nodeID string, d *linkRelayDialer) *http.Client {
-	pinned := ClientForPeer(base, nodeID)
-	if pinned == nil || pinned == base {
-		return pinned
-	}
-	tr, ok := pinned.Transport.(*http.Transport)
-	if !ok {
-		return pinned
-	}
-	tr.Proxy = nil
-	tr.DialTLSContext = nil
-	tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return d.dialNode(ctx, nodeID)
-	}
-	return pinned
 }

@@ -132,20 +132,22 @@ func newLinkRelayRig(t *testing.T, gateways []string, seeWorker map[string]bool,
 		})
 	}
 	linkWait(t, "gateways linked", func() bool { return len(srv.Linked()) == len(gateways) })
-	return &linkRelayRig{
+	rig := &linkRelayRig{
 		srv:      srv,
 		dialer:   newLinkRelayDialer(srv),
 		base:     &http.Client{Timeout: 10 * time.Second, Transport: newInternalTransport(tlsByID["orch-1"].clientConfig())},
 		workerID: "w-1",
 		hits:     hits,
 	}
+	hookLinkDial(rig.base, rig.dialer.dialNode)
+	return rig
 }
 
 func (r *linkRelayRig) get(t *testing.T, nodeID string) (string, error) {
 	t.Helper()
-	client := linkClientForPeer(r.base, nodeID, r.dialer)
-	// The URL's host is never dialed: the relay picks the route.
-	resp, err := client.Get("https://unused.invalid:7002/ping")
+	// The node's link address: the hook sends the dial to the relay, and
+	// the client still pins nodeID in its TLS.
+	resp, err := ClientForPeer(r.base, nodeID).Get(linkInternalURL(nodeID) + "/ping")
 	if err != nil {
 		return "", err
 	}
@@ -296,16 +298,5 @@ func TestLinkSpliceClosesBoth(t *testing.T) {
 	}
 	if _, err := b2.Read(buf); err == nil {
 		t.Fatal("the other side stayed open")
-	}
-}
-
-func TestLinkClientForPeerPassThrough(t *testing.T) {
-	d := newLinkRelayDialer(&fakeLinkOpener{})
-	if got := linkClientForPeer(nil, "w-1", d); got != nil {
-		t.Fatal("nil base built a client")
-	}
-	plain := &http.Client{}
-	if got := linkClientForPeer(plain, "w-1", d); got != plain {
-		t.Fatal("a client with no TLS transport was changed")
 	}
 }

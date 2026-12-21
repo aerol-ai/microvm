@@ -57,20 +57,19 @@ func newLinkCellRig(t *testing.T) *linkCellRig {
 	srv, addr := startLinkServer(t, rig.tls["orch-1"], LinkServerConfig{
 		Handlers: map[string]LinkStreamHandler{
 			LinkStreamCall: is.linkCallHandler(),
-			LinkStreamSync: linkSyncHandler(rig.witness, func() LinkInfo {
-				return LinkInfo{NodeID: "orch-1", LeaderID: "orch-1", Servers: []LinkMember{{NodeID: "orch-1", Role: JoinRoleServer, InternalURL: "https://" + is.Addr()}}}
+			LinkStreamSync: linkSyncHandler(func(gw string, r LinkReport) { rig.witness.record(gw, r) }, func() LinkInfo {
+				return LinkInfo{NodeID: "orch-1", LeaderID: "orch-1", Servers: []LinkMember{{NodeID: "orch-1", Role: JoinRoleServer}}}
 			}),
 		},
-		OnUnlink: rig.witness.forget,
 	})
 	rig.srv = srv
 	rig.gw = startLinkClient(t, rig.tls["gw-1"], LinkClientConfig{
 		Endpoints: []string{addr},
 		Report: func() LinkReport {
 			return LinkReport{Members: []LinkMember{
-				{NodeID: "gw-1", Role: JoinRoleIngress, InternalURL: "https://10.0.0.1:7002"},
-				{NodeID: "w-1", Role: JoinRoleWorker, InternalURL: "https://10.0.0.2:7002"},
-				{NodeID: "srv-x", Role: JoinRoleServer, InternalURL: "https://10.0.0.3:7002"},
+				{NodeID: "gw-1", Role: JoinRoleIngress},
+				{NodeID: "w-1", Role: JoinRoleWorker},
+				{NodeID: "srv-x", Role: JoinRoleServer},
 			}}
 		},
 	})
@@ -240,15 +239,16 @@ func TestLinkEntryAddr(t *testing.T) {
 		in, want string
 		ok       bool
 	}{
-		{"https://10.0.0.1:7002", "10.0.0.1:7003", true},
-		{"https://gw-1.aerolvm-system.svc:7002/", "gw-1.aerolvm-system.svc:7003", true},
-		{"https://[fd00::1]:7002", "[fd00::1]:7003", true},
-		{"https://10.0.0.1", "10.0.0.1:7003", true},
+		{"https://10.0.0.1:7002", "10.0.0.1:7004", true},
+		{"https://gw-1.aerolvm-system.svc:7002/", "gw-1.aerolvm-system.svc:7004", true},
+		{"https://[fd00::1]:7002", "[fd00::1]:7004", true},
+		{"https://10.0.0.1", "10.0.0.1:7004", true},
+		{"HTTPS://10.0.0.1:7002", "10.0.0.1:7004", true},
 		{"http://10.0.0.1:7002", "", false},
 		{"", "", false},
 		{"https://10.0.0.1:7002/x", "", false},
 	} {
-		got, ok := linkEntryAddr(tc.in, DefaultLinkEntryPort)
+		got, ok := linkEntryAddr(tc.in, "7004")
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("linkEntryAddr(%q) = %q, %v; want %q, %v", tc.in, got, ok, tc.want, tc.ok)
 		}
@@ -259,81 +259,108 @@ func TestLinkWitness(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	w := newLinkWitness()
 	w.now = func() time.Time { return now }
-	w.record("gw-1", LinkReport{Members: []LinkMember{
-		{NodeID: "w-1", Role: config.NodeRoleWorker, InternalURL: "https://10.0.0.2:7002"},
+	if w.heard() {
+		t.Fatal("heard before any report")
+	}
+	changed := w.record("gw-1", LinkReport{Members: []LinkMember{
+		{NodeID: "w-1", Role: config.NodeRoleWorker},
 		{NodeID: "gw-1", Role: config.NodeRoleIngress},
+		{NodeID: "gw-w", Role: "ingress,worker"},
 		{NodeID: "s-1", Role: config.NodeRoleServer},
 		{NodeID: "m-1", Role: config.NodeRoleMixed},
+		{NodeID: "legacy", Role: ""},
 		{NodeID: " ", Role: config.NodeRoleWorker},
 	}})
-	if !w.reportedWithin("w-1", time.Second) || !w.reportedWithin("gw-1", time.Second) {
+	if len(changed) != 3 {
+		t.Fatalf("changed = %+v, want the three new data-plane nodes", changed)
+	}
+	if !w.heard() || !w.reportedWithin("w-1", time.Second) || !w.reportedWithin("gw-w", time.Second) {
 		t.Fatal("reported members not seen")
 	}
-	// No gateway vouches for an orchestrator node.
-	if w.reportedWithin("s-1", time.Hour) || w.reportedWithin("m-1", time.Hour) {
-		t.Fatal("a server or mixed node was taken from a gateway report")
+	if w.reportedBy("w-1") != "gw-1" || w.reportedBy("nope") != "" {
+		t.Fatalf("reportedBy = %q", w.reportedBy("w-1"))
 	}
-	ids := func() []string {
-		var out []string
-		for _, m := range w.members() {
-			if !m.Alive {
-				t.Fatalf("member %s not alive", m.NodeID)
-			}
-			out = append(out, m.NodeID)
+	// No gateway vouches for an orchestrator node, or a node with no role.
+	for _, id := range []string{"s-1", "m-1", "legacy"} {
+		if w.reportedWithin(id, time.Hour) {
+			t.Fatalf("%s was taken from a gateway report", id)
+		}
+	}
+	view := func() map[string]Member {
+		out := map[string]Member{}
+		for _, m := range w.members(linkInternalURL) {
+			out[m.NodeID] = m
 		}
 		return out
 	}
-	if got := ids(); !slices.Equal(got, []string{"gw-1", "w-1"}) {
-		t.Fatalf("members = %v", got)
+	got := view()
+	if len(got) != 3 || !got["w-1"].Alive || !got["gw-1"].Alive || got["w-1"].InternalURL != linkInternalURL("w-1") {
+		t.Fatalf("members = %+v", got)
 	}
 
-	// A second gateway's fresher report wins for a node both name.
+	// A repeat changes nothing; a later report wins for a node, whichever
+	// gateway sent it.
 	now = now.Add(time.Second)
-	w.record("gw-2", LinkReport{Members: []LinkMember{{NodeID: "w-1", Role: config.NodeRoleWorker, InternalURL: "https://10.0.0.9:7002"}}})
-	for _, m := range w.members() {
-		if m.NodeID == "w-1" && m.InternalURL != "https://10.0.0.9:7002" {
-			t.Fatalf("w-1 from the older report: %+v", m)
-		}
+	if c := w.record("gw-1", LinkReport{Members: []LinkMember{{NodeID: "w-1", Role: config.NodeRoleWorker}}}); len(c) != 0 {
+		t.Fatalf("a repeat changed %+v", c)
+	}
+	if c := w.record("gw-2", LinkReport{Members: []LinkMember{{NodeID: "w-1", Role: "ingress,worker"}}}); len(c) != 1 {
+		t.Fatalf("a role change = %+v", c)
+	}
+	if got := view()["w-1"].Role; got != "ingress,worker" || w.reportedBy("w-1") != "gw-2" {
+		t.Fatalf("w-1 from the older report: %q via %q", got, w.reportedBy("w-1"))
 	}
 
-	// Old reports stop counting: first for the member list, then, after
-	// the grace, for the authorizer.
+	// While gateways report, a node they stop naming dies, then loses
+	// authorization, and comes back as a change.
 	now = now.Add(linkReportAlive + time.Second)
-	if got := ids(); len(got) != 0 {
-		t.Fatalf("members from stale reports = %v", got)
+	w.record("gw-1", LinkReport{Members: []LinkMember{{NodeID: "gw-1", Role: config.NodeRoleIngress}}})
+	if got := view(); got["w-1"].Alive || got["gw-w"].Alive || !got["gw-1"].Alive {
+		t.Fatalf("liveness while heard: %+v", got)
 	}
 	if !w.reportedWithin("w-1", LinkAuthorizeGrace) {
 		t.Fatal("authorizer grace ended early")
 	}
-	now = now.Add(LinkAuthorizeGrace)
+	if c := w.record("gw-1", LinkReport{Members: []LinkMember{{NodeID: "w-1", Role: "ingress,worker"}, {NodeID: "gw-1", Role: config.NodeRoleIngress}}}); len(c) != 1 || c[0].NodeID != "w-1" {
+		t.Fatalf("a node back from dead = %+v", c)
+	}
+
+	// No report at all: the cell is unheard, not dead (D8). The view
+	// holds as of the last report, however long the cut.
+	now = now.Add(linkForgetAfter + LinkAuthorizeGrace)
+	if w.heard() {
+		t.Fatal("still heard after the cut")
+	}
+	if got := view(); !got["w-1"].Alive || !got["gw-1"].Alive || got["gw-w"].Alive || len(got) != 3 {
+		t.Fatalf("view during a cut = %+v", got)
+	}
 	if w.reportedWithin("w-1", LinkAuthorizeGrace) {
 		t.Fatal("authorizer grace never ended")
 	}
-
-	// A gateway that unlinks takes its report with it.
-	w.record("gw-3", LinkReport{Members: []LinkMember{{NodeID: "w-3", Role: config.NodeRoleWorker}}})
-	w.forget("gw-3")
-	if w.reportedWithin("w-3", time.Hour) {
-		t.Fatal("report kept after the gateway left")
+	// The first report after the cut judges against now again: a node it
+	// does not name is dead, and one unnamed past the forget time is gone.
+	w.record("gw-1", LinkReport{Members: []LinkMember{{NodeID: "gw-1", Role: config.NodeRoleIngress}}})
+	if got := view(); len(got) != 1 || !got["gw-1"].Alive {
+		t.Fatalf("view after the cut = %+v", got)
 	}
 }
 
 func TestLinkInfoBookView(t *testing.T) {
 	b := newLinkInfoBook()
 	t0 := time.Unix(1_000_000, 0)
-	b.put(LinkInfo{NodeID: "o-1", LeaderID: "o-1", Servers: []LinkMember{{NodeID: "o-1", InternalURL: "https://a:7002"}, {NodeID: "o-2", InternalURL: "https://old:7002"}}}, t0)
-	b.put(LinkInfo{NodeID: "o-2", LeaderID: "o-2", Servers: []LinkMember{{NodeID: "o-2", InternalURL: "https://b:7002"}, {NodeID: "o-3", InternalURL: "https://c:7002"}}}, t0.Add(time.Second))
-	b.put(LinkInfo{NodeID: "o-3", Servers: []LinkMember{{NodeID: "o-3", InternalURL: "https://c:7002"}}}, t0.Add(2*time.Second))
+	b.put(LinkInfo{NodeID: "o-1", LeaderID: "o-1", Servers: []LinkMember{{NodeID: "o-1", Role: "server"}, {NodeID: "o-2", Role: "old"}}}, t0)
+	b.put(LinkInfo{NodeID: "o-2", LeaderID: "o-2", Servers: []LinkMember{{NodeID: "o-2", Role: "server"}, {NodeID: "o-3", Role: "server"}}}, t0.Add(time.Second))
+	b.put(LinkInfo{NodeID: "o-3", Servers: []LinkMember{{NodeID: "o-3", Role: "server"}}}, t0.Add(2*time.Second))
 	v := b.view()
 	if v.LeaderID != "o-2" {
 		t.Fatalf("leader = %q, want the freshest answer that names one", v.LeaderID)
 	}
-	var urls []string
+	var got []string
 	for _, s := range v.Servers {
-		urls = append(urls, s.NodeID+"="+s.InternalURL)
+		got = append(got, s.NodeID+"="+s.Role)
 	}
-	if !slices.Equal(urls, []string{"o-1=https://a:7002", "o-2=https://b:7002", "o-3=https://c:7002"}) {
-		t.Fatalf("servers = %v", urls)
+	if !slices.Equal(got, []string{"o-1=server", "o-2=server", "o-3=server"}) {
+		t.Fatalf("servers = %v", got)
 	}
 	b.drop("o-2")
 	if v := b.view(); v.LeaderID != "o-1" {
@@ -370,7 +397,7 @@ func TestLinkSyncRefusesWrongNode(t *testing.T) {
 	srv, addr := startLinkServer(t, tlsByID["orch-1"], LinkServerConfig{
 		Handlers: map[string]LinkStreamHandler{
 			// An answer that names another node is not taken.
-			LinkStreamSync: linkSyncHandler(newLinkWitness(), func() LinkInfo { return LinkInfo{NodeID: "orch-2", LeaderID: "orch-2"} }),
+			LinkStreamSync: linkSyncHandler(func(string, LinkReport) {}, func() LinkInfo { return LinkInfo{NodeID: "orch-2", LeaderID: "orch-2"} }),
 		},
 	})
 	cli := startLinkClient(t, tlsByID["gw-1"], LinkClientConfig{Endpoints: []string{addr}})
