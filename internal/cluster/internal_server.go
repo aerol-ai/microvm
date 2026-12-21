@@ -3,6 +3,8 @@ package cluster
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -65,6 +67,10 @@ type internalServer struct {
 	// readIndex answers InternalReadIndexPath (catch_up.go): the leader half
 	// of a restarted follower's read index. Installed by New.
 	readIndex atomic.Pointer[readIndexFunc]
+	// capacityPush answers InternalCapacityPushPath (capacity_push.go).
+	// Installed by New on an orchestrator node with the link; nil
+	// elsewhere, which answers 404.
+	capacityPush atomic.Pointer[capacityPushFunc]
 	// tlsCfg is the listener's mTLS config, reused for calls that arrive
 	// over the link (link_entry.go): the same checks on the same server.
 	tlsCfg   *tls.Config
@@ -73,6 +79,8 @@ type internalServer struct {
 }
 
 type readIndexFunc func(context.Context) (uint64, error)
+
+type capacityPushFunc func(peerID string, leaf *x509.Certificate, p CapacityPush) (CapacityPushMark, error)
 
 type internalPeerAuthorizer func(nodeID string) bool
 
@@ -123,6 +131,13 @@ func startInternalServer(bindAddr string, ct *ClusterTLS, applyHandler func(cont
 			fn = *p
 		}
 		serveReadIndex(w, r, fn)
+	})
+	mux.HandleFunc("POST "+InternalCapacityPushPath, func(w http.ResponseWriter, r *http.Request) {
+		peerID, ok := is.authorizePeerRequest(w, r)
+		if !ok {
+			return
+		}
+		is.serveCapacityPush(w, r, peerID)
 	})
 	// Catch-all delegate: anything that isn't the raft-apply endpoint runs
 	// through the registered extra handler. We register on "/" so the ServeMux
@@ -266,6 +281,42 @@ func (s *internalServer) SetReadIndexHandler(fn readIndexFunc) {
 		return
 	}
 	s.readIndex.Store(&fn)
+}
+
+// SetCapacityPushHandler installs the InternalCapacityPushPath hook; nil
+// removes it.
+func (s *internalServer) SetCapacityPushHandler(fn capacityPushFunc) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.capacityPush.Store(nil)
+		return
+	}
+	s.capacityPush.Store(&fn)
+}
+
+// serveCapacityPush answers a push from peerID, whose request the peer
+// checks already passed.
+func (s *internalServer) serveCapacityPush(w http.ResponseWriter, r *http.Request, peerID string) {
+	fn := s.capacityPush.Load()
+	if fn == nil {
+		http.Error(w, "cluster: this node takes no capacity push", http.StatusNotFound)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, capacityPushMaxBytes)
+	var push CapacityPush
+	if err := json.NewDecoder(r.Body).Decode(&push); err != nil {
+		http.Error(w, "decode capacity push: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	mark, err := (*fn)(peerID, r.TLS.PeerCertificates[0], push)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(mark)
 }
 
 func (s *internalServer) Addr() string { return s.listener.Addr().String() }

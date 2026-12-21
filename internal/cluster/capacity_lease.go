@@ -143,6 +143,9 @@ type capacityLeaseCache struct {
 	// covers. Never nil after newCapacityLeaseCache; New shares it with the
 	// FSM, which records into it.
 	unreported *unreportedLoad
+	// pushEpoch names this cache's unreported-load counter in the marks a
+	// pushing node gets back (capacity_push.go). Set once, never changed.
+	pushEpoch string
 
 	// onDemand / onDemandFailed are the leader's on-demand fetches in
 	// progress and when each worker's last one failed
@@ -170,6 +173,7 @@ func newCapacityLeaseCache(selfID string, admitter *capacity.Admitter, interval 
 		lastAttempt: make(map[string]time.Time),
 		slowPeers:   make(map[string]bool),
 		unreported:  newUnreportedLoad(),
+		pushEpoch:   newPushEpoch(),
 	}
 }
 
@@ -654,7 +658,8 @@ func (c *Cluster) refreshCapacityLeases(ctx context.Context) {
 			continue
 		}
 		live[m.NodeID] = struct{}{}
-		if m.NodeID == c.nodeID || !m.Alive || !CanOwnSandboxRole(m.Role) || m.InternalURL == "" {
+		// A node behind the link pushes its own (capacity_push.go).
+		if m.NodeID == c.nodeID || !m.Alive || !CanOwnSandboxRole(m.Role) || m.InternalURL == "" || !pullsCapacity(m) {
 			continue
 		}
 		// Peers in backoff are skipped entirely this tick. A dead endpoint

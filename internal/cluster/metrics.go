@@ -114,6 +114,15 @@ var (
 	// with "not leader". A few after a leader change are expected; a steady
 	// climb means the agent's idea of the leader is wrong (ER16).
 	agentNotLeaderTotal = expvar.NewInt("aerolvm_cluster_agent_not_leader_total")
+	// capacityPushes / capacityPushRefused count the capacity pushes an
+	// orchestrator node stored and refused (capacity_push.go). A refusal
+	// is a node that may not own sandboxes, or one this node pulls.
+	capacityPushes      = expvar.NewInt("aerolvm_cluster_capacity_pushes_total")
+	capacityPushRefused = expvar.NewInt("aerolvm_cluster_capacity_push_refused_total")
+	// agentCapacityPushFailures counts a node's pushes to one orchestrator
+	// node that got no answer it could use. Rising with no refusals on the
+	// orchestrator side: the link or the gateways are the problem.
+	agentCapacityPushFailures = expvar.NewInt("aerolvm_cluster_agent_capacity_push_failures_total")
 	// routeLeaderReadsLimited counts deletes of an id the edge's lookup did
 	// not know that answered from that lookup, with no leader read, because
 	// the node's budget for such reads was spent (pkg/api/clusterroute). A

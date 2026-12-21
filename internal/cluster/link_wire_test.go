@@ -13,10 +13,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/capacity"
 )
 
 func TestLinkAddresses(t *testing.T) {
@@ -415,8 +417,12 @@ func TestLinkRemoteCell(t *testing.T) {
 	wcfg.ClusterOrchestratorFile = "" // a worker never dials the orchestrator
 	w, _ := newAgent(wcfg)
 	workerSeen := make(chan string, 16)
+	var workerPulled atomic.Int32
 	w.internalServer.SetExtraHandler(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		peer, _ := InternalPeerFromContext(r.Context())
+		if r.URL.Path == "/v1/capacity" {
+			workerPulled.Add(1)
+		}
 		select {
 		case workerSeen <- peer:
 		default:
@@ -449,6 +455,26 @@ func TestLinkRemoteCell(t *testing.T) {
 		if got := <-orchSeen; got != a.nodeID {
 			t.Fatalf("orchestrator saw %q, want %q", got, a.nodeID)
 		}
+	}
+
+	// The worker pushes its capacity through the gateway (Phase 1 item 6);
+	// the orchestrator's sweep never pulls it. The gateway owns no
+	// sandboxes and pushes nothing.
+	if gw.link.push != nil || w.link.push == nil {
+		t.Fatalf("pushers: gateway %v, worker %v", gw.link.push != nil, w.link.push != nil)
+	}
+	pushedBefore := capacityPushes.Value()
+	w.SetCapacityPushSource(func() capacity.Snapshot {
+		return capacity.Snapshot{HostCPUCores: 16, HostMemoryTotalMB: 4096, CanAdmit: true}
+	})
+	linkWaitLong(t, "worker capacity pushed", func() bool {
+		ms := orch.capacityLeases.apply([]Member{{NodeID: "w-1", Role: JoinRoleWorker, Alive: true}}, time.Now())
+		return !ms[0].CapacityStale && ms[0].Capacity.HostCPUCores == 16
+	})
+	// Two more rounds: the second carries the first's mark.
+	linkWaitLong(t, "worker pushes again", func() bool { return capacityPushes.Value()-pushedBefore >= 3 })
+	if n := workerPulled.Load(); n != 0 {
+		t.Fatalf("the orchestrator pulled the worker's capacity %d times", n)
 	}
 
 	// The orchestrator reaches the worker through the gateway's relay, with

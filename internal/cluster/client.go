@@ -431,6 +431,11 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 	leases.unreported = unreported
 	c.capacityLeases = leases
 	c.startCapacityLeaseLoop(cfg.ClusterCapacityGossipInterval)
+	// Nodes behind the link push their capacity (capacity_push.go). Set
+	// before listenLink, which is the only way such a node reaches here.
+	if c.link != nil && c.internalServer != nil {
+		c.internalServer.SetCapacityPushHandler(c.takeCapacityPush)
+	}
 
 	// Slow reconcile loop: catches the "joined too fast" race where the
 	// memberlist event fires before the joiner's nodeMeta has propagated. The

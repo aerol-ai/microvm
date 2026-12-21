@@ -1,0 +1,136 @@
+package cluster
+
+// Capacity push: Phase 1 item 6 of plans/managed-sandbox-plane.md (ER8,
+// D28).
+//
+// A node behind the link sends its capacity snapshot to every
+// orchestrator node every SB_CAPACITY_GOSSIP_INTERVAL. Without it, each
+// orchestrator node's sweep (capacity_lease.go) pulls the snapshot through
+// a gateway, and over a WAN the sweep's 300 ms quick probe misses every
+// time. Both feeds end in capacityLeaseCache.setReported, so the lease
+// rules stay in capacity_lease.go:
+//
+//	flat cluster  server --GET /v1/capacity------------------> node
+//	link          node --POST /internal/capacity--> gateway --> server
+//
+// pullsCapacity is the one choice of feed. A node at a link address is
+// pushed: the sweep skips it, and only such nodes push (startAgentLink
+// starts the push with SB_CLUSTER_ORCHESTRATOR=remote). Every other node
+// is pulled, as before. The leader's on-demand fetch
+// (capacity_lease_ondemand.go) still reads either kind, to fill the gap
+// right after a leader change.
+//
+// The mark. A pulled snapshot clears the unreported load this server
+// recorded before it sent the request (capacity_unreported.go). A pushed
+// snapshot is read on the node at a time this server cannot see, so the
+// server hands the mark out instead:
+//
+//	node                                   server
+//	 push 1 {snapshot A, no mark} ------->  stores A, clears nothing
+//	        <------------------- {mark M1}  M1 taken before the answer
+//	 reads snapshot B after M1 arrived
+//	 push 2 {snapshot B, M1} ------------>  stores B, clears up to M1
+//
+// Everything at or before M1 was recorded before the answer left, so
+// before B was read, and B shows it: the pull's rule with the request and
+// the answer swapped. A node never clears load its snapshot may not show,
+// whatever the network delays. The epoch names this server's process: the
+// counter starts again at a restart, so a mark from before one clears
+// nothing.
+
+import (
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/aerol-ai/microvm/pkg/capacity"
+)
+
+// InternalCapacityPushPath is where a node behind the link pushes its
+// capacity to an orchestrator node, on the internal mTLS server.
+const InternalCapacityPushPath = "/internal/capacity"
+
+// capacityPushMaxBytes caps a push's body. A snapshot lists the node's
+// templates, WASM modules, warm pools and the creates it is admitting;
+// thousands of each fit well inside it.
+const capacityPushMaxBytes = 4 << 20
+
+// ErrCapacityPushRefused is a push this server does not store: the node
+// cannot own sandboxes, or this server pulls it instead.
+var ErrCapacityPushRefused = errors.New("cluster: capacity push refused")
+
+// CapacityPush is one push.
+type CapacityPush struct {
+	Snapshot capacity.Snapshot `json:"snapshot"`
+	// Mark is this server's answer to the node's last push to it, or zero.
+	// It says how much unreported load Snapshot covers.
+	Mark CapacityPushMark `json:"mark"`
+}
+
+// CapacityPushMark is a position in one server's unreported load: the
+// answer to a push, sent back with the next one.
+type CapacityPushMark struct {
+	Epoch string `json:"epoch,omitempty"`
+	Seq   uint64 `json:"seq,omitempty"`
+}
+
+// pullsCapacity reports whether this server's sweep pulls m's capacity.
+// A node at a link address pushes its own.
+func pullsCapacity(m Member) bool {
+	return !isLinkInternalURL(m.InternalURL)
+}
+
+// newPushEpoch names one capacityLeaseCache's unreported-load counter.
+func newPushEpoch() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// takePush stores nodeID's pushed snapshot and returns the mark for its
+// next push.
+func (c *capacityLeaseCache) takePush(nodeID string, p CapacityPush, now time.Time) CapacityPushMark {
+	next := CapacityPushMark{Epoch: c.pushEpoch, Seq: c.unreportedMark()}
+	// A mark this server never handed out (another epoch, or past the
+	// counter) clears nothing: zero is always safe.
+	var mark uint64
+	if p.Mark.Epoch == c.pushEpoch && p.Mark.Seq <= next.Seq {
+		mark = p.Mark.Seq
+	}
+	c.setReported(nodeID, p.Snapshot, now, mark)
+	return next
+}
+
+// takeCapacityPush is the internal server's push hook on an orchestrator
+// node with the link. leaf is the pushing node's verified certificate.
+func (c *Cluster) takeCapacityPush(peerID string, leaf *x509.Certificate, p CapacityPush) (CapacityPushMark, error) {
+	if err := c.checkCapacityPush(peerID, leaf); err != nil {
+		capacityPushRefused.Add(1)
+		// A node keeps pushing every interval, so the line is spaced out.
+		if c.link != nil {
+			c.link.pushLog.Warn(c.logger, peerID, "cluster: refused a capacity push", "node_id", peerID, "error", err)
+		}
+		return CapacityPushMark{}, err
+	}
+	capacityPushes.Add(1)
+	return c.capacityLeases.takePush(peerID, p, time.Now()), nil
+}
+
+// checkCapacityPush allows a push only from a node that may own sandboxes
+// and that this server knows at a link address: a gateway's report put it
+// there, and nothing pulls it.
+func (c *Cluster) checkCapacityPush(peerID string, leaf *x509.Certificate) error {
+	role := PeerRole(c, peerID, leaf)
+	if strings.TrimSpace(role) == "" || !CanOwnSandboxRole(role) {
+		return fmt.Errorf("%w: node %q (role %q) owns no sandboxes", ErrCapacityPushRefused, peerID, role)
+	}
+	m, ok := c.gossip.lookupMember(peerID)
+	if !ok || pullsCapacity(m) {
+		return fmt.Errorf("%w: node %q is not a node behind the link", ErrCapacityPushRefused, peerID)
+	}
+	return nil
+}

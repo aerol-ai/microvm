@@ -43,6 +43,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/loglimit"
 )
 
 const (
@@ -112,6 +113,8 @@ type orchestratorLink struct {
 	witness *linkWitness
 	relay   *linkRelayDialer
 	addr    net.Addr // bound by listenLink
+	// pushLog spaces out refused capacity pushes (capacity_push.go).
+	pushLog loglimit.Limiter
 }
 
 // newOrchestratorLink builds the orchestrator end before gossip starts, so
@@ -248,6 +251,9 @@ type agentLink struct {
 	// info is the last good answer to an entry "info".
 	dialer *linkEntryDialer
 	info   atomic.Pointer[LinkInfo]
+	// push sends this node's capacity to the orchestrator
+	// (agent_capacity_push.go); nil on a node without the worker role.
+	push *capacityPusher
 
 	stop context.CancelFunc
 	wg   sync.WaitGroup
@@ -297,12 +303,23 @@ func (a *Agent) startAgentLink(cfg config.Config, ct *ClusterTLS) error {
 		port := cfg.LinkEntryPort()
 		l.dialer = newLinkEntryDialer(func() []string { return a.gatewayEntries(port) })
 		hookLinkDial(a.internalClient, l.dialer.dialServer)
-		ctx, cancel := context.WithCancel(context.Background())
-		l.stop = cancel
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	l.stop = cancel
+	if l.dialer != nil {
 		l.wg.Add(1)
 		go func() {
 			defer l.wg.Done()
 			l.refreshInfo(ctx)
+		}()
+	}
+	// The orchestrator pulls no node behind the link (capacity_push.go).
+	if cfg.IsWorker() {
+		l.push = &capacityPusher{servers: l.servers, send: a.sendCapacityPush, logger: a.logger}
+		l.wg.Add(1)
+		go func() {
+			defer l.wg.Done()
+			l.push.run(ctx, cfg.ClusterCapacityGossipInterval)
 		}()
 	}
 	a.link = l
