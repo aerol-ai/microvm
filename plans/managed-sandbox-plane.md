@@ -36,6 +36,36 @@ What Aerol sees: orchestration metadata (sandbox ids, owners, sizes,
 runtimes, node capacity, versions, placement rows) and usage numbers.
 Section 5.3 lists it field by field.
 
+### Three customer types
+
+The same `sandboxd`, operator and chart serve three kinds of customer.
+This plan builds two of them (ER18).
+
+| Type | Where the VMs run | Orchestrator | In this plan | Where |
+|---|---|---|---|---|
+| SaaS, where Aerol hosts the sandbox | Aerol's cloud | shared by many customers; one holds about 100k sandboxes | No. A separate product on the existing managed build (Section 9) | Phase 0 item 2 re-pins that build. Going past one orchestrator needs each create sent to an orchestrator with room (or to a home orchestrator per account) and account limits counted across orchestrators: `plans/kubernetes-v2-architecture.md` §12.4 and §21 Q3. Neither is built; today only calls for an existing sandbox are redirected (`pkg/api/clusterroute/forward.go:546`) |
+| Enterprise: managed VMs in an isolated ecosystem | the customer's cloud | its own, 3 pods (D2) | Yes | M1 lab, M2 first customer, M3 GA |
+| Managed SaaS for trial customers | the customer's cloud | its own, 1 small pod | Yes | Phase 6 item 6, by M2 (ER18) |
+
+- One codebase, three setups. SaaS runs normal cluster mode with the
+  private managed build (the `pkg/controlplane` seam: account keys,
+  `Admitter`). Enterprise runs a `control-only` cell at Aerol and a
+  remote-mode data plane in the customer's cloud. A trial is the
+  enterprise shape with one small orchestrator pod, trial caps and
+  cleanup, so a trial that buys becomes an enterprise customer without
+  a move.
+- How customers are kept apart. In SaaS, by the account key (`OwnerRef`)
+  inside a shared orchestrator (`internal/service/owner_scope.go:22-95`).
+  In BYOC, by a separate orchestrator, CA and keys. BYOC customers do not
+  share an orchestrator: they control their worker machines, and a
+  worker's certificate is trusted inside its orchestrator (D2).
+- This plan leaves SaaS as it is: the link and remote mode are off by
+  default, and flat clusters keep today's paths (D11).
+- Orchestrator cost to Aerol [estimated, rough AWS list prices]: SaaS
+  about $0.80 per customer a month at 20,000 customers and 1M sandboxes;
+  enterprise about $115 a month on normal disks and about $1,300 with io2
+  log disks; a trial about $6-10 per active trial a month (ER18).
+
 ## 2. Decisions
 
 "Rec." is this plan's recommendation; the owner confirms or changes it. A
@@ -312,7 +342,7 @@ flowchart LR
 
 | Part | Where | What it is |
 |---|---|---|
-| Control cell (the orchestrator) | Aerol, one namespace per customer data plane | 3 orchestrator nodes (`sandboxd`, `server` role) in a new `control-only` operator shape: Raft, placement, membership, rollout leader, quotas, token records. No gateways, no workers, no sandbox routes. |
+| Control cell (the orchestrator) | Aerol, one namespace per customer data plane | 3 orchestrator nodes (`sandboxd`, `server` role) in a new `control-only` operator shape: Raft, placement, membership, rollout leader, quotas, token records. No gateways, no workers, no sandbox routes. A trial's cell has one small pod (Phase 6 item 6, ER18). |
 | Link endpoint | Aerol, per AWS region | Port 443 on an NLB with a TCP listener (and optionally a PrivateLink endpoint service), then an SNI router that sends each link to its control cell without ending TLS. An NLB cannot pick a target by SNI, so the router is its own tier; Caddy with caddy-l4, which every release already builds (`.github/workflows/release.yml:417`; SNI routing in `pkg/caddy/client.go:85-90`), can be it. |
 | Fleet manager | Aerol, private | Orgs, self-serve sign-up and trials, data planes, control-cell lifecycle (creates the `AerolCluster`), enrollment tokens, desired versions, billing ingest, standing. Grows out of `microvm-billing`. |
 | Data plane | Customer account | A Kubernetes cluster: EKS from the stack in managed mode, or any cluster through Helm (D9). Operator in remote mode. Gateways (API edge, ingress, SSH gateway, token and identity signer). Workers. Data ring wrapped by the customer's KMS key. |
@@ -1145,10 +1175,19 @@ log.
 1. Entities: org, data plane (cloud, region, account id, state), control
    cell (namespace, version, endpoints), enrollment token, desired version.
 2. Create a control cell: an `AerolCluster` in the `control-only` shape on
-   Aerol's EKS in the AWS region nearest the data plane (D3), Raft WAL on
-   io2 (`SB_RAFT_WAL_DIR`, which met the p99 target), a link hostname, a
-   backup schedule. Aerol adds an AWS region when its first customer near
-   it signs up. For a data plane on the Aerol name (Phase 6 item 2), it
+   Aerol's EKS in the AWS region nearest the data plane (D3), a link
+   hostname, a backup schedule. The Raft WAL goes on its own io2 disk
+   (`SB_RAFT_WAL_DIR`, which met the p99 target) only for a paid cell that
+   needs it, around 1,000 creates a second
+   (`plans/kubernetes-v2-architecture.md` F29, F31). Trial cells and quiet
+   paid cells keep the WAL on their normal disk: an io2 log disk at 6,000
+   IOPS costs about $390 a month per pod [estimated] (ER18). A server keeps
+   the disk layout it was made with (`servers.logStorage` in
+   `charts/aerolvm/values.yaml`), so a cell that gets busy gains io2 through
+   new servers that replace the old ones one at a time. At M2 a script
+   creates cells, upgrades them in waves (5 cells first, stop on a failure)
+   and deletes them (ER18); the fleet manager automates it at M3. Aerol
+   adds an AWS region when its first customer near it signs up. For a data plane on the Aerol name (Phase 6 item 2), it
    also writes that name's records in Aerol's DNS, keeps them on the
    edge address the operator reports, and makes the data plane's
    acme-dns login. Aerol runs the acme-dns server.
@@ -1326,6 +1365,38 @@ Effort: human L / CC L.
    cells densely on Aerol's EKS. The size rule
    (`cluster_controller.go:244-246`) is in this repo; choosing trial or
    paid is the fleet manager's (private).
+   **Built by M2, for about 100 trial customers (ER18).**
+   - *Size.* Measure an idle `control-only` orchestrator (CPU, memory,
+     disk) in the BYOC lab at M1 and set the trial's requests from it.
+     Until then, plan on 0.1 to 0.25 CPU and 256 to 512 MiB [estimated],
+     against the chart's 1 CPU and 2 GiB per server
+     (`charts/aerolvm/values.yaml:764-766`).
+   - *Disk.* One normal disk of about 5 GiB [estimated]; no io2 log disk
+     (Phase 5 item 2).
+   - *Trial caps by M2.* Most workers and most running sandboxes (item
+     7) come from the cell's settings, which the creation script writes
+     and the customer cannot reach. The leader checks the sandbox cap
+     before it proposes a reserve, not inside the FSM, so there is no FSM
+     change; a cap can be passed by the creates already in flight, which
+     is fine for a trial. A node past the worker cap is refused at join.
+     The refusal names the cap. The fleet-ticket route to change caps
+     live (Phase 5 item 6) comes at M3.
+   - *Cleanup.* When the trial ends, or after a number of idle days the
+     fleet manager sets, the script deletes the cell's namespace (pods,
+     volumes, secrets), its backups, its DNS records and acme-dns login
+     (Phase 6 item 2), its link-router entry and its enrollment token.
+     The customer's gateways are then refused at the router, and the
+     console tells the customer to delete the stack. A test lists every
+     piece after a delete and fails if one is left.
+   - *Cost* [estimated, rough AWS list prices]: about $6-10 per active
+     trial a month, against about $38 for one pod at the chart's size
+     and about $430 with an io2 log disk. With 20,000 sign-ups a year and
+     14-day trials, about 770 trials run at once: about $5k-7.5k a
+     month, plus about $300-500 a month per region for the shared parts.
+   - *Tests.* The size-rule table test accepts 1 only for a trial and 3
+     or 5 as today; the trial profile has no log disk; a create past the
+     cap and a worker past the cap are refused with the cap named; trial
+     to paid (1 to 3); the cleanup test above.
 7. **Self-serve sign-up.** A customer signs up in Aerol's console, picks
    a cloud region, and gets a trial orchestrator and a one-time
    enrollment token in minutes, with no one at Aerol involved. The
@@ -1336,6 +1407,7 @@ Effort: human L / CC L.
    by script) and turns a trial into a paid plan. Trial caps (most
    workers, most running sandboxes) are cell limits the orchestrator
    enforces: a new open-source setting, also useful to self-hosters.
+   They are built by M2 with item 6 (ER18).
    Console and fleet manager: private. Stack, chart and cell limits:
    this repo.
 
@@ -1561,8 +1633,8 @@ branch, next to its replay test.
 | Milestone | Phases | What it proves |
 |---|---|---|
 | M1 lab split | 0 (items 1-2), 1, 2 | The split works with only outbound 443, on one laptop |
-| M2 design partner | 3 (items 1-5), 4 (a, b, d, g, h, i), 5 (manual cell creation by script), 6 (items 1-5), 7 (items 7-8) | Safe to run one customer: no false failovers, Aerol holds no customer keys |
-| M3 GA | 3 (item 6), 4 (c, e, f), 5, 6 (items 6-7), 7 (items 1-6), 8 | Self-serve onboarding, billing, upgrades in waves, creates that survive an Aerol outage, a tested way to leave, proven live |
+| M2 design partner | 3 (items 1-5), 4 (a, b, d, g, h, i), 5 (cells created, upgraded in waves and deleted by script), 6 (items 1-6, with trial caps from item 7; ER18), 7 (items 7-8) | Safe to run one customer: no false failovers, Aerol holds no customer keys. About 100 trial customers on 1-pod orchestrators at a few dollars each (ER18) |
+| M3 GA | 3 (item 6), 4 (c, e, f), 5, 6 (item 7), 7 (items 1-6), 8 | Self-serve onboarding, billing, upgrades in waves, creates that survive an Aerol outage, a tested way to leave, proven live |
 
 M1 exit also re-checks ER1, ER5, ER7, ER10 and ER12 against the spike
 numbers before the Phase 3 item 6 and Phase 4 builds start; a failed
@@ -1600,7 +1672,7 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 | Availability now depends on Aerol | An Aerol outage stops creates | Static stability (5.5); cut-off creates for non-HA sandboxes (Phase 3 item 6); multi-AZ control cells; a published SLO |
 | Latency | Creates slower than self-hosted | D3 same region; real trip times measured first; Phase 1 items 3 and 7 (ER16) |
 | AKS and GKE customers are farther from their orchestrator | Slower creates than on EKS in the same region | The nearest AWS region; the Phase 1 spike measures the real trip time from each AKS and GKE region (ER16) and runs the lab at it; host in Azure and Google Cloud later if it is too slow |
-| Cost: 3 orchestrator pods per customer | Thin margin on small and trial customers | A one-node trial orchestrator, packed densely (Phase 6 item 6); small pods |
+| Cost: 3 orchestrator pods per customer | Thin margin on small and trial customers | A one-node trial orchestrator, packed densely, by M2: small pod, no io2, deleted at trial end, about $6-10 per active trial a month [estimated] (Phase 6 item 6, ER18); io2 only for busy paid cells (Phase 5 item 2) |
 | Metadata in Aerol's FSM | Some buyers will object to command and names leaving | Phase 4c sealed spec; document 5.3 |
 | Aerol ships the binary | Trust is reduced, not removed; a bad release can reach every customer | Signatures, digests, approval gate, version pin; waves halt when a ring gets worse (R3) |
 | Harder support | Slower debugging without data access | Health summary; support bundle (Phase 7 item 7); later break-glass design |
@@ -1632,6 +1704,10 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 - A required vendor role. The Aerol role stays optional, and AWS only
   (D10).
 - A global front door that routes a create to the right customer.
+- Switching an idle trial's orchestrator off and starting it again when
+  its gateway connects. It would cut a trial's cost to about $2 a month
+  [estimated], and running VMs would see it as a link cut (5.5); weigh it
+  once the trial numbers are measured (ER18).
 - DNS provider code inside AerolVM. cert-manager, ExternalDNS or the
   customer write records; AerolVM only checks the result (Phase 6
   item 2, ER15).
@@ -1651,6 +1727,7 @@ Every row but the last is in this repo (D12).
 | Lab and live tests | `integration-tests/byoc-lab/` (new), `integration-tests/suite/` |
 | Helm install, preflight | `charts/aerolvm`, `cmd/aerolvm/k8s.go` |
 | Trial size, cell limits, pause creates | `operator/internal/controller/cluster_controller.go`, `internal/cluster/fsm*.go`, `internal/config/config.go` |
+| Trial profile, caps and cleanup (ER18) | `operator/internal/controller/cluster_controller.go` (size rule), `charts/aerolvm/values.yaml` (trial profile), `internal/config/config.go` (caps), `internal/cluster/` (cap check before reserve; worker cap at join), `integration-tests/byoc-lab/` (idle measurement); create, wave-upgrade and delete scripts with the fleet manager in `aerol-ai/microvm-billing` (private) |
 | Fleet tickets and route list (ER2) | `pkg/api` (ticket check next to `operator_token.go`, route test), `internal/config/config.go` (the region's public key); KMS signing in `aerol-ai/microvm-billing` (private) |
 | Support bundle (E4) | `cmd/aerolvm` (new `support` command), its redaction allowlist and test |
 | Aerol action log (E3) | `internal/cluster` admin routes, `upgrade_node.go` and `fsm*.go` (outbox op), the link (`internal/cluster/link*.go`), gateway audit routes and export in `internal/service`, a cell stream in `pkg/controlplane` |
@@ -2792,6 +2869,8 @@ not trust or uptime.
 | signing helper (4b, ER9) | signature made for another kind | wrong kind | refuse, count, alert (R2) | that object is refused | 4b contract test (ER9) |
 | signed hold check, worker (P1.7, ER17) | bad signature, kind, worker, expiry or signer (T11) | hold refused | refuse, count, alert (R2) | the create fails | P1.7 |
 | promote from a signed hold (FSM, ER17) | the hold went stale after signing | no hold | the worker tears the sandbox down (`retractFailedPromote`) | the create fails, as a failed promote does today | P1.7 |
+| trial cap (P6.6, ER18) | most running sandboxes or most workers reached | cap reached, named | refuse the create or the join | a named "trial limit" error | P6.6 |
+| trial cleanup script (P5.2, ER18) | a backup, DNS record or link entry left behind | leftover listed | retry; alert on leftovers | nothing; Aerol pays for the leftover until found | P6.6 cleanup test |
 | peer authorizer (`client.go:410`) | link flap | 403 peer not alive | grace pending | one failed call | pending |
 | endpoints/trust file reload (P2.1) | bad file | parse error | keep the last good file, alert (pending) | every link drops if not | reload test; bad file pending |
 | certificate join (4h) | customer CA down; CSR refused | join refused: issuer | retry; cert-expiry alert (R2) | new nodes wait | 4h |
@@ -2841,6 +2920,8 @@ not trust or uptime.
   take-home restore        | restore fails                 | Y        | Y       | creates paused, then back | Y
   sealed binding           | leader moves binding (O6)     | Y (AAD)  | ER6     | open fails             | Y
   signed hold (ER17)       | forged or stale hold (T11)    | Y        | Y       | create fails           | Y
+  trial cap (ER18)         | cap reached                   | Y        | Y       | named trial limit      | Y
+  trial cleanup (ER18)     | piece left behind             | Y        | Y       | nothing (alert)        | Y
   modified data plane      | ignores pause/budget (O4)     | N        | N       | nothing (Aerol risk)   | partial
 ```
 
@@ -3277,9 +3358,11 @@ CODE PATHS (planned)                                   USER FLOWS (planned)
 [+] [★★★ PLANNED] leader calls go to the leader first; "not leader" counter (P1.3, ER16)
 [+] [★★★ PLANNED] pass to the leader inside the cell, if built (P1.7, ER16)
 [+] [★★★ PLANNED] signed hold: bad hold refused, promote refuses a missing hold, mixed versions, replay (P1.7, ER17)
+[+] [★★★ PLANNED] trial profile: 1 pod only for a trial, no log disk, trial to paid 1 to 3 (P6.6, ER18)
+[+] [★★★ PLANNED] trial caps refuse a create and a join with the cap named; cleanup leaves nothing behind (P6.6, ER18)
 
-COVERAGE (planned): 41/41 paths have a named test  |  Code paths: 29/29  |  User flows: 12/12
-QUALITY: ★★★:31 ★★:10  |  GAPS: 0 (7 [→E2E] (headless) in the lab; 1 path already tested in the SDKs)
+COVERAGE (planned): 43/43 paths have a named test  |  Code paths: 31/31  |  User flows: 12/12
+QUALITY: ★★★:33 ★★:10  |  GAPS: 0 (7 [→E2E] (headless) in the lab; 1 path already tested in the SDKs)
 ```
 Legend: ★★★ behavior + edge + error  |  ★★ happy path  |  ★ smoke check  |  PLANNED = named in the plan, not built  |  [→E2E] = lab test
 
@@ -3394,6 +3477,8 @@ the register op's file (its seven branches) and the route table's file
 | Leader first (ER16) | the leader changes and the gateway still names the old one | leader-change test | "not leader" counted, falls back to today's walk | one extra trip on that create |
 | Pass to the leader (ER16, if built) | the leader changes while a follower passes a write on | leader-change test | passed on at most once; 503 if the target is no longer leader | nothing; the agent retries as today |
 | Signed hold (ER17) | a forged hold, or a hold that went stale after signing | refusal and promote tests (Phase 1 item 7) | refuse and alert; promote refuses, the worker tears the sandbox down | the create fails; rare |
+| Trial orchestrator (ER18) | its one pod restarts | trial restart test (Phase 6 item 6) | creates 503 for that time; running VMs keep running (5.5) | creates fail for that time |
+| Trial cleanup (ER18) | a piece is left behind | cleanup test lists every piece | retry, alert on leftovers | nothing; a cost leak until found |
 
 Critical gaps: 0. No path lacks both a test and error handling while failing silently.
 
@@ -3410,12 +3495,15 @@ Critical gaps: 0. No path lacks both a test and error handling while failing sil
 | Signed hold, promote check (ER17) | `pkg/api/clustercreate/`, `internal/service/`, `internal/cluster/` (FSM) | signing helper; the spike says item 7 is needed |
 | Artifact registry (ER14, 4f) | `internal/config/`, `internal/service/` (pushers), `pkg/docker/`, `pkg/daemon/`, `packaging/eks/`, `charts/aerolvm/` | — |
 | DNS and certificate choices (ER15) | `charts/aerolvm/`, `operator/internal/controller/`, `pkg/daemon/tls_cert_watch.go`, `cmd/aerolvm/`, `setup/prometheus/`, `packaging/eks/` | — |
+| Trial profile and caps (ER18) | `operator/internal/controller/`, `charts/aerolvm/`, `internal/config/`, `internal/cluster/` (cap check) | idle measurement from the lab (M1) |
 | Docs and threat rows | `docs/`, `THREAT-MODEL.md` | all above |
 
 Parallel lanes: Lane A: link, relay, membership. Lane B: signing helper,
 then key sets. Lane C: route table. Lane D: SNI router limits. Lane E: artifact
-registry. Lane F: DNS and certificate choices.
-Execution order: launch A + B + C + D + E + F. Merge B and C. Then fleet tickets.
+registry. Lane F: DNS and certificate choices. Lane G: trial profile
+and caps (ER18).
+Execution order: launch A + B + C + D + E + F; launch G once the lab
+has measured an idle orchestrator. Merge B and C. Then fleet tickets.
 Merge A. Then the cut-off create. Docs last.
 Conflict flags: lanes A and the cut-off create both touch
 `internal/cluster/`; run the cut-off create only after A merges.
@@ -3424,7 +3512,10 @@ cut-off create merges, and only if the spike calls for item 7.
 Lane E shares `internal/service/` with lane B, in different files;
 merge them in either order. Lanes E and F both edit
 `charts/aerolvm/values.yaml` and `packaging/eks/aerolvm-eks.yaml`;
-merge E first, then rebase F.
+merge E first, then rebase F. Lane G also edits
+`charts/aerolvm/values.yaml` and `operator/internal/controller/`; merge it
+after F. Its cap check sits in `internal/cluster/` next to lane A's work;
+merge it after A.
 
 ## Implementation Tasks (engineering review)
 Synthesized from this review's findings. Each task derives from a specific
@@ -3508,11 +3599,15 @@ CEO task T16 ("settle the 18 open items") is done by this review.
   - Surfaced by: after the review — ER17 (owner instruction)
   - Files: the ER8 signing package, pkg/api/clustercreate/clustercreate.go, pkg/api/clustercreate/overlap.go, internal/service/service.go, internal/cluster/fsm.go
   - Verify: refusal tests (bad signature, kind, worker, expiry, denied signer); a client-set forward header still makes the binding read; a stale hold fails at promote and leaves no row or sandbox; mixed-version and FSM replay tests
+- [ ] **E20 (P1, human: ~1w / CC: ~3h)** — trials — Trial profile by M2: one small orchestrator pod sized from an idle measurement, no io2 log disk, trial caps checked before reserve and at join, and scripts that create, upgrade in waves and delete trial cells without leftovers
+  - Surfaced by: after the review — ER18 (owner instruction)
+  - Files: operator/internal/controller/cluster_controller.go, charts/aerolvm/values.yaml, internal/config/config.go, internal/cluster/, integration-tests/byoc-lab/; scripts in aerol-ai/microvm-billing (private)
+  - Verify: size-rule table test (1 only for a trial; 3 or 5 as today); the trial profile has no log disk; a create and a join past the caps are refused with the cap named; trial to paid 1 to 3; the cleanup test lists every piece after a delete; the idle measurement is in the spike report
 
 ### Unresolved decisions (engineering review)
 
 None. Every choice in this review has an answer (D19-D33), and ER14,
-ER15, ER16 and ER17 follow the owner's direct instructions.
+ER15, ER16, ER17 and ER18 follow the owner's direct instructions.
 
 ## Engineering review summary
 
@@ -3522,7 +3617,7 @@ ER15, ER16 and ER17 follow the owner's direct instructions.
 - Code Quality Review: 3 issues found (ER9, the KMS algorithm, stale text after ER7)
 - Test Review: diagram produced, 1 gap identified (order of events, ER10)
 - Performance Review: 3 issues found (client cache, boot-path hop, KMS quota), 2 OK
-- After the review: 4 issues added on the owner's instructions (ER14, no registry for snapshots and templates in BYOC; ER15, DNS and certificates tied to Route 53; ER16, create round trips: real trip times and leader calls to the leader; ER17, item 7 trusted what the gateway forwarded)
+- After the review: 5 issues added on the owner's instructions (ER14, no registry for snapshots and templates in BYOC; ER15, DNS and certificates tied to Route 53; ER16, create round trips: real trip times and leader calls to the leader; ER17, item 7 trusted what the gateway forwarded; ER18, trials came only at GA with costly defaults, and the plan did not name its customer types)
 - NOT in scope: written
 - What already exists: written
 - TODOS.md updates: 0 items proposed to user (nothing deferred)
@@ -4345,7 +4440,36 @@ Actual answer: direct instruction, "yes do it" (2026-12-21), answering "Should I
 Accepted scope: Phase 1 item 7 rewritten: the leader signs the hold (new `hold` kind in the ER9 helper, the leader's node key, its certificate checked like mTLS); the worker checks it locally and skips the binding and size reads; a forward with no hold makes the read as today; a bad hold is refused and alerted; a version-gated promote field makes the FSM refuse a missing hold; mixed versions take today's path; tests. Also the 4b users list, threat row T11, two error-registry rows, a failure-mode line, a Section 10 row, 13.6, 13.12, 13.13 (a row and a conflict note), task E19 and the E3 note. Defaults chosen without a question: the leader's node key, so no new key is handed out (the cell can already reserve, so signing holds gives it no new power); refuse a bad hold rather than fall back (a bad hold is an attack or a bug); field and kind names left to code review.
 History: replaces item 7's first text (written before the CEO review). The size-read part of it stays: the lifetime id now comes from the signed hold.
 
-Approval readiness: PASS (2026-12-19, engineering review; re-checked 2026-12-20 for ER15 and 2026-12-21 for ER16 and ER17). Rows checked, each applied only to its answer's scope: scope D19 (original arrangement); ER1 (D20), ER2 (D21, re-asked as D22, same answer), ER3 (D23), ER4 (D24), ER5 (D25), ER6 (D26), ER7 (D27), ER8 (D28), ER9 (D29), ER10 (D30), ER11 (D31), ER12 (D32), ER13 (D33), ER14 (owner instruction after the review: "fix the registry gap in the plan itsef"), ER15 (owner instruction after the review: "it should be built in such that way this part could be plugged with any tech"), ER16 (owner instruction after the review: "yes add both to the plan and the artifact"), ER17 (owner instruction after the review: "yes do it"). Carried without a new question, each citing what it follows from: the register op as one decision function with table tests (CEO-D7 proof); the flat-cluster regression contract (D11, Section 6 header); the key-rotation row in the `Verify` test (ER1 proof); the client-cache and boot-path notes (ER7, CLAUDE.md rule 2); the KMS algorithm (ER2, ER6 item 10); stale-text corrections after ER7 (diagram line, G3 row, 5.1 label). No declined, deferred or unanswered change is in accepted work. TODO choices: none proposed (nothing was deferred).
+### ER18: Trials by M2, and the three customer types
+
+Finding: The owner expects about 100 trial customers at M2 ("in the
+start, there will be 100 if tiny customers for POC, we can't avoid that.
+basically stage-2") and, later, about 20,000 trial sign-ups who try the
+product and leave. The plan put the 1-pod trial orchestrator, sign-up
+and trial caps at M3, and Phase 5 item 2 gave every cell an io2 log disk.
+At those defaults a trial costs Aerol about $430 a month on one pod, and
+about $1,300 on three [estimated]. The plan also never said which
+customer types it serves; the owner asked whether it supports SaaS,
+enterprise and trial customers.
+Plan baseline: Phase 5 item 2 ("Raft WAL on io2"); Phase 6 item 6 ("Trial
+orchestrator (one node)") and item 7 (trial caps), both at M3; Section 9
+("The vendor-hosted SaaS stays a separate product on the existing managed
+build"); the milestones table.
+Runtime evidence (branch head `da29dbd34`): the operator accepts only 3 or
+5 servers (`operator/internal/controller/cluster_controller.go:244`); the
+chart asks 1 CPU and 2 GiB per server (`charts/aerolvm/values.yaml:764-766`)
+and keeps a server's log-disk layout from birth (`servers.logStorage`);
+team quotas skip managed accounts (`internal/cluster/fsm_team_quotas.go:72-80`);
+C16 redirects calls for an existing sandbox only
+(`pkg/api/clusterroute/forward.go:546`).
+Comparison grid: none; a direct instruction.
+Question: none asked; the owner's instruction settles it.
+State: approved
+Actual answer: direct instruction, "yes add both and push to #1900" (2026-12-22), answering "Should I add both and push them to #1900?" for (1) "ER18: move the trial setup into M2 (small pod, no io2, trial caps, cleanup at trial end)" and (2) "A short 'Three customer types' section in the plan".
+Accepted scope: Section 1 gains "Three customer types" (SaaS stays a separate product, pointed at Phase 0 item 2 and `plans/kubernetes-v2-architecture.md` §12.4 and §21 Q3; enterprise and trial are this plan). Phase 5 item 2: io2 only for a busy paid cell; M2 scripts that create, upgrade in waves and delete cells. Phase 6 item 6 built by M2: size from an idle measurement, one normal disk, trial caps, cleanup, cost and tests; item 7's caps move with it. Also the 5.2 parts row, the milestones, the cost risk row, Section 9 (switching idle trials off, for later), a Section 10 row, two error-registry rows, two failure-mode lines, two 13.6 test lines, two 13.12 rows, lane G in 13.13 and task E20. Defaults chosen without a question: caps checked on the leader before a reserve is proposed, not inside the FSM, so no FSM change (a cap can be passed by the creates in flight); caps come from the cell's settings at M2, with the fleet-ticket route at M3; the number of idle days is a fleet manager setting.
+History: Phase 6 item 6's 1-pod design is unchanged; ER18 adds its size, its disk, its timing, caps by M2 and cleanup.
+
+Approval readiness: PASS (2026-12-19, engineering review; re-checked 2026-12-20 for ER15, 2026-12-21 for ER16 and ER17, and 2026-12-22 for ER18). Rows checked, each applied only to its answer's scope: scope D19 (original arrangement); ER1 (D20), ER2 (D21, re-asked as D22, same answer), ER3 (D23), ER4 (D24), ER5 (D25), ER6 (D26), ER7 (D27), ER8 (D28), ER9 (D29), ER10 (D30), ER11 (D31), ER12 (D32), ER13 (D33), ER14 (owner instruction after the review: "fix the registry gap in the plan itsef"), ER15 (owner instruction after the review: "it should be built in such that way this part could be plugged with any tech"), ER16 (owner instruction after the review: "yes add both to the plan and the artifact"), ER17 (owner instruction after the review: "yes do it"), ER18 (owner instruction after the review: "yes add both and push to #1900"). Carried without a new question, each citing what it follows from: the register op as one decision function with table tests (CEO-D7 proof); the flat-cluster regression contract (D11, Section 6 header); the key-rotation row in the `Verify` test (ER1 proof); the client-cache and boot-path notes (ER7, CLAUDE.md rule 2); the KMS algorithm (ER2, ER6 item 10); stale-text corrections after ER7 (diagram line, G3 row, 5.1 label). No declined, deferred or unanswered change is in accepted work. TODO choices: none proposed (nothing was deferred).
 
 ## GSTACK REVIEW REPORT
 
@@ -4353,7 +4477,7 @@ Approval readiness: PASS (2026-12-19, engineering review; re-checked 2026-12-20 
 |--------|---------|-----|------|--------|----------|
 | CEO Review | `/plan-ceo-review` | Scope & strategy | 1 | ISSUES OPEN (as logged 2026-12-19 04:52Z; its 18 open items were settled by the Eng Review below) | 7 proposals, 7 accepted, 0 deferred |
 | Outside Review | Codex via the outside-voice step of `/plan-ceo-review` and `/plan-eng-review` | Independent 2nd opinion | 2 | unavailable both runs (`model_not_found`, `gpt-6.3-astra`); native Claude subagent fallback completed both runs | CEO run: 6 native findings, all resolved (the sealed-binding item by ER6 item 12); Eng run: 9 native findings, 8 acted on (ER11-ER13), 1 already covered |
-| Eng Review | `/plan-eng-review` | Architecture & tests (required) | 1 (this run) | CLEAR | 20 issues, 0 critical gaps (ER14-ER17 added after the review on the owner's instructions) |
+| Eng Review | `/plan-eng-review` | Architecture & tests (required) | 1 (this run) | CLEAR | 20 issues, 0 critical gaps (ER14-ER18 added after the review on the owner's instructions) |
 | Design Review | `/plan-design-review` | UI/UX gaps | 0 | — (not installed: `./setup --add-include plan-design-review`) | — |
 | DX Review | `/plan-devex-review` | Developer experience gaps | 0 | — | — |
 
