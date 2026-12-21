@@ -297,7 +297,7 @@ func TestLinkClientRefusesNonOrchestrator(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			if _, err := c.dial(ln.Addr().String()); err == nil || !strings.Contains(err.Error(), "presents role") {
+			if _, err := c.dial(context.Background(), ln.Addr().String()); err == nil || !strings.Contains(err.Error(), "presents role") {
 				t.Fatalf("dial to a %s = %v, want a role refusal", imposter, err)
 			}
 			if len(c.Linked()) != 0 {
@@ -693,7 +693,7 @@ func TestLinkBadPeers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if _, err := c.dial(dead); err == nil {
+	if _, err := c.dial(context.Background(), dead); err == nil {
 		t.Fatal("dial to a closed port succeeded")
 	}
 }

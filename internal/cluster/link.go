@@ -40,6 +40,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -106,6 +107,12 @@ var (
 	linkStreamRefusals  = expvar.NewMap("aerolvm_cluster_link_stream_refusals_total")
 	linkStreamsOpened   = expvar.NewInt("aerolvm_cluster_link_streams_opened_total")
 	linkRedials         = expvar.NewInt("aerolvm_cluster_link_redials_total")
+	// The orchestrator file reload (link_reload.go): files taken, files
+	// refused (each bad file once), and 1 while the file on disk is
+	// refused and an older one is in use. Alert on the gauge.
+	linkOrchestratorFileReloads  = expvar.NewInt("aerolvm_cluster_link_orchestrator_file_reloads_total")
+	linkOrchestratorFileRejected = expvar.NewInt("aerolvm_cluster_link_orchestrator_file_rejected_total")
+	linkOrchestratorFileBad      = expvar.NewInt("aerolvm_cluster_link_orchestrator_file_bad")
 )
 
 // ErrLinkNotLinked is returned when no session to the node is open.
@@ -682,6 +689,12 @@ type LinkClient struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
+
+	// mu guards loops, and orders SetEndpoints against Close: a loop is
+	// never added once Close has cancelled ctx.
+	mu sync.Mutex
+	// loops stops each endpoint's dial loop, and with it the session.
+	loops map[string]context.CancelFunc
 }
 
 // NewLinkClient builds the gateway end. Start begins dialing.
@@ -717,6 +730,7 @@ func NewLinkClient(cfg LinkClientConfig) (*LinkClient, error) {
 		infos:   newLinkInfoBook(),
 		ctx:     ctx,
 		cancel:  cancel,
+		loops:   map[string]context.CancelFunc{},
 	}, nil
 }
 
@@ -749,27 +763,71 @@ func linkRedialDelay(attempt int, jitter func(int64) int64) time.Duration {
 }
 
 // Start begins one dial loop per endpoint.
-func (c *LinkClient) Start() {
-	for _, ep := range c.cfg.Endpoints {
+func (c *LinkClient) Start() { c.SetEndpoints(c.cfg.Endpoints) }
+
+// SetEndpoints moves the links to eps without a restart (Phase 2 item 1):
+// a dial loop starts for each new endpoint, and a gone endpoint's loop
+// stops and ends its session. A kept endpoint's session is untouched. The
+// caller checks eps (config.ParseOrchestratorFile). After Close it does
+// nothing.
+func (c *LinkClient) SetEndpoints(eps []string) (added, removed int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ctx.Err() != nil {
+		return 0, 0
+	}
+	want := make(map[string]bool, len(eps))
+	for _, ep := range eps {
+		want[ep] = true
+	}
+	for ep, stop := range c.loops {
+		if !want[ep] {
+			stop()
+			delete(c.loops, ep)
+			removed++
+		}
+	}
+	for _, ep := range eps {
+		if _, ok := c.loops[ep]; ok {
+			continue
+		}
+		ctx, stop := context.WithCancel(c.ctx)
+		c.loops[ep] = stop
 		c.wg.Add(1)
 		go func() {
 			defer c.wg.Done()
-			c.run(ep)
+			c.run(ctx, ep)
 		}()
+		added++
 	}
+	return added, removed
 }
 
-func (c *LinkClient) run(endpoint string) {
+// Endpoints lists the endpoints this client dials.
+func (c *LinkClient) Endpoints() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, 0, len(c.loops))
+	for ep := range c.loops {
+		out = append(out, ep)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// run keeps one endpoint linked until ctx ends: Close, or SetEndpoints
+// dropping the endpoint.
+func (c *LinkClient) run(ctx context.Context, endpoint string) {
 	attempt := 0
 	for {
-		sess, err := c.dial(endpoint)
+		sess, err := c.dial(ctx, endpoint)
 		if err == nil {
 			syncDone := make(chan struct{})
 			go func() {
 				defer close(syncDone)
-				c.syncLoop(sess)
+				c.syncLoop(ctx, sess)
 			}()
-			c.streams.serve(c.ctx, sess)
+			c.streams.serve(ctx, sess)
 			<-syncDone
 			if c.reg.drop(sess) {
 				c.infos.drop(sess.peerID)
@@ -781,15 +839,15 @@ func (c *LinkClient) run(endpoint string) {
 			if time.Since(sess.started) >= linkStableSession {
 				attempt = 0
 			}
-		} else if c.ctx.Err() == nil && c.cfg.Logger != nil {
+		} else if ctx.Err() == nil && c.cfg.Logger != nil {
 			c.cfg.Logger.Warn("cluster link: dial orchestrator failed", "endpoint", endpoint, "error", err)
 		}
-		if c.ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
 		delay := linkRedialDelay(attempt, c.cfg.jitter)
 		attempt++
-		if err := c.cfg.sleep(c.ctx, delay); err != nil {
+		if err := c.cfg.sleep(ctx, delay); err != nil {
 			return
 		}
 		linkRedials.Add(1)
@@ -797,8 +855,8 @@ func (c *LinkClient) run(endpoint string) {
 }
 
 // dial opens one session to endpoint and registers it.
-func (c *LinkClient) dial(endpoint string) (*linkSession, error) {
-	dialCtx, cancel := context.WithTimeout(c.ctx, internalDialTimeout+internalTLSHandshakeTimeout)
+func (c *LinkClient) dial(ctx context.Context, endpoint string) (*linkSession, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, internalDialTimeout+internalTLSHandshakeTimeout)
 	defer cancel()
 	raw, err := c.cfg.Dial(dialCtx, "tcp", endpoint)
 	if err != nil {
@@ -853,8 +911,8 @@ func (c *LinkClient) Linked() []string { return c.reg.peers() }
 func (c *LinkClient) Info() LinkInfo { return c.infos.view() }
 
 // syncLoop sends this gateway's report on sess right away and then every
-// linkSyncEvery, until the session ends.
-func (c *LinkClient) syncLoop(sess *linkSession) {
+// linkSyncEvery, until the session or ctx ends.
+func (c *LinkClient) syncLoop(ctx context.Context, sess *linkSession) {
 	t := time.NewTicker(linkSyncEvery)
 	defer t.Stop()
 	for {
@@ -862,7 +920,7 @@ func (c *LinkClient) syncLoop(sess *linkSession) {
 		if c.cfg.Report != nil {
 			report = c.cfg.Report()
 		}
-		info, err := linkSyncOnce(c.ctx, sess, report)
+		info, err := linkSyncOnce(ctx, sess, report)
 		if err == nil {
 			c.infos.put(info, time.Now())
 		} else if !sess.mux.IsClosed() && c.cfg.Logger != nil {
@@ -872,7 +930,7 @@ func (c *LinkClient) syncLoop(sess *linkSession) {
 		case <-t.C:
 		case <-sess.mux.CloseChan():
 			return
-		case <-c.ctx.Done():
+		case <-ctx.Done():
 			return
 		}
 	}
@@ -880,7 +938,9 @@ func (c *LinkClient) syncLoop(sess *linkSession) {
 
 // Close stops redialing, ends every session and waits for the loops.
 func (c *LinkClient) Close() error {
+	c.mu.Lock()
 	c.cancel()
+	c.mu.Unlock()
 	c.reg.closeAll()
 	c.wg.Wait()
 	return nil

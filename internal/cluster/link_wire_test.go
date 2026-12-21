@@ -377,6 +377,9 @@ func TestLinkRemoteCell(t *testing.T) {
 
 	internalPort := pickFreeTCPPort(t)
 	entryPort := pickFreeTCPPort(t)
+	// The gateway re-reads its orchestrator file often in this test.
+	defer func(d time.Duration) { orchestratorFileEvery = d }(orchestratorFileEvery)
+	orchestratorFileEvery = 20 * time.Millisecond
 	orchFile := filepath.Join(t.TempDir(), "orchestrator.json")
 	if err := os.WriteFile(orchFile, []byte(`{"endpoints":["`+orch.link.addr.String()+`"]}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -492,6 +495,58 @@ func TestLinkRemoteCell(t *testing.T) {
 	if got := <-workerSeen; got != "orch-1" {
 		t.Fatalf("worker saw %q", got)
 	}
+
+	// The gateway re-reads its orchestrator file (Phase 2 item 1). A bad
+	// file is refused and the link stays; a new endpoint (a forwarder to
+	// the same orchestrator node) is dialed and the old one dropped, and
+	// calls go on through the new session.
+	fwd, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fwd.Close() })
+	var fwdConns atomic.Int32
+	go func() {
+		for {
+			c, err := fwd.Accept()
+			if err != nil {
+				return
+			}
+			fwdConns.Add(1)
+			go func() {
+				defer c.Close()
+				up, err := net.Dial("tcp", orch.link.addr.String())
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				go func() { _, _ = io.Copy(up, c); _ = up.Close() }()
+				_, _ = io.Copy(c, up)
+			}()
+		}
+	}()
+	writeOrch := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(orchFile, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeOrch(`{"endpoints":[]}`)
+	linkWaitLong(t, "bad orchestrator file refused", func() bool { return linkOrchestratorFileBad.Value() == 1 })
+	if !orch.link.server.IsLinked("gw-1") {
+		t.Fatal("a bad orchestrator file dropped the link")
+	}
+	writeOrch(`{"endpoints":["` + fwd.Addr().String() + `"]}`)
+	linkWaitLong(t, "linked through the new endpoint", func() bool {
+		return linkOrchestratorFileBad.Value() == 0 && fwdConns.Load() > 0 && orch.link.server.IsLinked("gw-1") &&
+			slices.Equal(gw.link.client.Endpoints(), []string{fwd.Addr().String()})
+	})
+	linkWaitLong(t, "worker call after the move", func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var out struct{ ServedBy, Peer string }
+		return w.doControlPlaneJSON(ctx, http.MethodGet, "/v1/cluster/probe", "/v1/cluster/probe", nil, &out) == nil
+	})
 
 	// The gateway goes: its session ends, and the orchestrator holds the
 	// cell as it last heard it rather than calling the worker dead (D8).

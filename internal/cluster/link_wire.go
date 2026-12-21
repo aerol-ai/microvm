@@ -37,6 +37,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -254,6 +255,8 @@ type agentLink struct {
 	// push sends this node's capacity to the orchestrator
 	// (agent_capacity_push.go); nil on a node without the worker role.
 	push *capacityPusher
+	// watch re-reads a gateway's orchestrator file (link_reload.go).
+	watch *orchestratorFileWatch
 
 	stop context.CancelFunc
 	wg   sync.WaitGroup
@@ -270,7 +273,11 @@ func (a *Agent) startAgentLink(cfg config.Config, ct *ClusterTLS) error {
 	}
 	l := &agentLink{}
 	if cfg.IsIngress() {
-		f, err := config.ReadOrchestratorFile(cfg.ClusterOrchestratorFile)
+		data, err := os.ReadFile(cfg.ClusterOrchestratorFile)
+		if err != nil {
+			return fmt.Errorf("orchestrator file: %w", err)
+		}
+		f, err := config.ParseOrchestratorFile(data)
 		if err != nil {
 			return err
 		}
@@ -296,6 +303,10 @@ func (a *Agent) startAgentLink(cfg config.Config, ct *ClusterTLS) error {
 		client.Start()
 		l.client = client
 		l.entry = NewLinkEntry(ln, client, a.logger)
+		l.watch = &orchestratorFileWatch{
+			path: cfg.ClusterOrchestratorFile, every: orchestratorFileEvery, good: data,
+			apply: client.SetEndpoints, logger: a.logger,
+		}
 		hookLinkDial(a.internalClient, func(ctx context.Context, serverID string) (net.Conn, error) {
 			return client.Open(ctx, serverID, LinkStreamCall, "")
 		})
@@ -311,6 +322,13 @@ func (a *Agent) startAgentLink(cfg config.Config, ct *ClusterTLS) error {
 		go func() {
 			defer l.wg.Done()
 			l.refreshInfo(ctx)
+		}()
+	}
+	if l.watch != nil {
+		l.wg.Add(1)
+		go func() {
+			defer l.wg.Done()
+			l.watch.run(ctx)
 		}()
 	}
 	// The orchestrator pulls no node behind the link (capacity_push.go).
