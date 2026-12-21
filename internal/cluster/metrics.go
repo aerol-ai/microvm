@@ -109,6 +109,11 @@ var (
 	// Each one costs a leader read and, after a "not here", a second
 	// forward. A rate that keeps rising means routes are often stale.
 	routeLeaderReroutes = expvar.NewInt("aerolvm_cluster_route_leader_reroutes_total")
+	// agentNotLeaderTotal counts an agent's leader calls (applies and
+	// leader reads, agent_leader.go) that an orchestrator node turned away
+	// with "not leader". A few after a leader change are expected; a steady
+	// climb means the agent's idea of the leader is wrong (ER16).
+	agentNotLeaderTotal = expvar.NewInt("aerolvm_cluster_agent_not_leader_total")
 	// routeLeaderReadsLimited counts deletes of an id the edge's lookup did
 	// not know that answered from that lookup, with no leader read, because
 	// the node's budget for such reads was spent (pkg/api/clusterroute). A

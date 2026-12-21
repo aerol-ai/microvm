@@ -259,7 +259,10 @@ type Agent struct {
 	mtlsProxies    *proxyCache
 	// link is the agent's way to a remote orchestrator (link_wire.go); nil
 	// unless SB_CLUSTER_ORCHESTRATOR=remote.
-	link        *agentLink
+	link *agentLink
+	// leaderHint is the node id that last answered a leader call, tried
+	// first by the next one (agent_leader.go).
+	leaderHint  atomic.Value
 	peerClients peerClientCache
 	// serverClients are peerClients that also require the server role in
 	// the peer's certificate (ServerClientForPeer): for the calls only a
@@ -1803,15 +1806,25 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 		a.logNoControlPlaneMembers(method, publicPath, internalPath)
 		return errors.New("cluster agent: no live server-role control-plane members")
 	}
+	leaderCall := isLeaderCall(internalPath)
+	if leaderCall {
+		members = a.leaderFirst(members)
+	}
 	var firstErr error
 	for _, m := range members {
 		err := a.tryControlPlaneMember(ctx, m, method, publicPath, internalPath, body, out)
 		if err == nil {
 			a.contact.record(time.Now())
+			if leaderCall {
+				a.leaderHint.Store(m.NodeID)
+			}
 			return nil
 		}
 		if firstErr == nil {
 			firstErr = err
+		}
+		if leaderCall && errors.Is(err, ErrNotLeader) {
+			agentNotLeaderTotal.Add(1)
 		}
 		if isStatus(err, http.StatusServiceUnavailable) || errors.Is(err, ErrNotLeader) || neverReachedPeer(err) {
 			continue
