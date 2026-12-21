@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -64,6 +65,11 @@ type internalServer struct {
 	// readIndex answers InternalReadIndexPath (catch_up.go): the leader half
 	// of a restarted follower's read index. Installed by New.
 	readIndex atomic.Pointer[readIndexFunc]
+	// tlsCfg is the listener's mTLS config, reused for calls that arrive
+	// over the link (link_entry.go): the same checks on the same server.
+	tlsCfg   *tls.Config
+	linkOnce sync.Once
+	linkLn   *linkListener
 }
 
 type readIndexFunc func(context.Context) (uint64, error)
@@ -143,7 +149,8 @@ func startInternalServer(bindAddr string, ct *ClusterTLS, applyHandler func(cont
 		(*hp).ServeHTTP(w, r.WithContext(ContextWithInternalPeer(r.Context(), peerID)))
 	})
 
-	tlsListener, err := tls.Listen("tcp", bindAddr, ct.serverConfig())
+	is.tlsCfg = ct.serverConfig()
+	tlsListener, err := tls.Listen("tcp", bindAddr, is.tlsCfg)
 	if err != nil {
 		return nil, fmt.Errorf("cluster internal server: listen on %q: %w", bindAddr, err)
 	}
@@ -262,6 +269,82 @@ func (s *internalServer) SetReadIndexHandler(fn readIndexFunc) {
 }
 
 func (s *internalServer) Addr() string { return s.listener.Addr().String() }
+
+// linkCallHandler serves "call" streams from the link (BYOC Phase 1 item
+// 3) on this same server. Each stream is a TLS connection from a gateway
+// or a worker behind one, so the handshake, the peer checks and every
+// route are exactly those of the TCP listener.
+func (s *internalServer) linkCallHandler() LinkStreamHandler {
+	return func(ctx context.Context, _, _ string) (func(net.Conn), error) {
+		s.linkOnce.Do(func() {
+			s.linkLn = newLinkListener(s.listener.Addr())
+			go func() { _ = s.srv.Serve(s.linkLn) }()
+		})
+		return func(c net.Conn) {
+			nc := &notifyCloseConn{Conn: c, closed: make(chan struct{})}
+			if !s.linkLn.push(ctx, tls.Server(nc, s.tlsCfg)) {
+				return
+			}
+			select {
+			case <-nc.closed:
+			case <-ctx.Done():
+			}
+		}, nil
+	}
+}
+
+// linkListener hands link streams to http.Server.Serve.
+type linkListener struct {
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+	addr  net.Addr
+}
+
+func newLinkListener(addr net.Addr) *linkListener {
+	return &linkListener{conns: make(chan net.Conn), done: make(chan struct{}), addr: addr}
+}
+
+func (l *linkListener) push(ctx context.Context, c net.Conn) bool {
+	select {
+	case l.conns <- c:
+		return true
+	case <-l.done:
+	case <-ctx.Done():
+	}
+	_ = c.Close()
+	return false
+}
+
+func (l *linkListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *linkListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+
+func (l *linkListener) Addr() net.Addr { return l.addr }
+
+// notifyCloseConn tells the stream's handler when http.Server is done
+// with the connection, so the link does not close it early.
+type notifyCloseConn struct {
+	net.Conn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (c *notifyCloseConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { close(c.closed) })
+	return err
+}
 
 // Close stops the listener and waits up to 5s for in-flight applies to drain.
 func (s *internalServer) Close() error {

@@ -322,17 +322,20 @@ func (r *linkRegistry) put(s *linkSession) {
 	_ = old.mux.Close()
 }
 
-// drop removes s if it is still the peer's session.
-func (r *linkRegistry) drop(s *linkSession) {
+// drop removes s if it is still the peer's session, and reports whether
+// it was: a session replaced by a newer one is not the peer leaving.
+func (r *linkRegistry) drop(s *linkSession) bool {
 	r.mu.Lock()
 	cur, ok := r.sessions[s.peerID]
-	if ok && cur == s {
+	current := ok && cur == s
+	if current {
 		delete(r.sessions, s.peerID)
 	}
 	r.mu.Unlock()
-	if ok && cur == s {
+	if current {
 		linkSessionsOpen.Add(-1)
 	}
+	return current
 }
 
 func (r *linkRegistry) get(peerID string) (*linkSession, bool) {
@@ -474,7 +477,10 @@ type LinkServerConfig struct {
 	// MaxStreams bounds the streams one session holds at once;
 	// 0 means DefaultLinkMaxStreams.
 	MaxStreams int
-	Logger     *slog.Logger
+	// OnUnlink runs when a gateway's session ends and no newer session
+	// replaced it: its cached clients and reports go with it.
+	OnUnlink func(gatewayID string)
+	Logger   *slog.Logger
 }
 
 // LinkServer is the orchestrator end: it accepts gateway sessions and
@@ -579,8 +585,14 @@ func (s *LinkServer) accept(raw net.Conn) {
 		s.cfg.Logger.Info("cluster link: gateway linked", "peer", peerID, "remote", raw.RemoteAddr().String())
 	}
 	s.streams.serve(s.ctx, sess)
-	s.reg.drop(sess)
+	gone := s.reg.drop(sess)
 	_ = mux.Close()
+	if !gone {
+		return
+	}
+	if s.cfg.OnUnlink != nil {
+		s.cfg.OnUnlink(peerID)
+	}
 	if s.cfg.Logger != nil {
 		s.cfg.Logger.Info("cluster link: gateway unlinked", "peer", peerID)
 	}
@@ -648,7 +660,10 @@ type LinkClientConfig struct {
 	// MaxStreams bounds the streams one session holds at once;
 	// 0 means DefaultLinkMaxStreams.
 	MaxStreams int
-	Logger     *slog.Logger
+	// Report is what this gateway sends on each sync (link_sync.go): the
+	// data-plane members it sees alive. nil sends an empty report.
+	Report func() LinkReport
+	Logger *slog.Logger
 
 	// Dial opens the TCP connection; nil uses the internal-channel dialer.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -663,6 +678,7 @@ type LinkClient struct {
 	cfg     LinkClientConfig
 	reg     *linkRegistry
 	streams *linkStreamServer
+	infos   *linkInfoBook
 	ctx     context.Context
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
@@ -698,6 +714,7 @@ func NewLinkClient(cfg LinkClientConfig) (*LinkClient, error) {
 		cfg:     cfg,
 		reg:     newLinkRegistry(),
 		streams: &linkStreamServer{handlers: cfg.Handlers, maxStreams: cfg.MaxStreams, logger: cfg.Logger},
+		infos:   newLinkInfoBook(),
 		ctx:     ctx,
 		cancel:  cancel,
 	}, nil
@@ -747,8 +764,16 @@ func (c *LinkClient) run(endpoint string) {
 	for {
 		sess, err := c.dial(endpoint)
 		if err == nil {
+			syncDone := make(chan struct{})
+			go func() {
+				defer close(syncDone)
+				c.syncLoop(sess)
+			}()
 			c.streams.serve(c.ctx, sess)
-			c.reg.drop(sess)
+			<-syncDone
+			if c.reg.drop(sess) {
+				c.infos.drop(sess.peerID)
+			}
 			_ = sess.mux.Close()
 			if c.cfg.Logger != nil {
 				c.cfg.Logger.Warn("cluster link: session to orchestrator ended", "endpoint", endpoint, "orchestrator", sess.peerID)
@@ -822,6 +847,36 @@ func (c *LinkClient) Open(ctx context.Context, serverID, kind, arg string) (net.
 
 // Linked lists the orchestrator nodes this gateway holds a session to.
 func (c *LinkClient) Linked() []string { return c.reg.peers() }
+
+// Info is the merged view of the orchestrator nodes' sync answers: the
+// orchestrator nodes and the current leader.
+func (c *LinkClient) Info() LinkInfo { return c.infos.view() }
+
+// syncLoop sends this gateway's report on sess right away and then every
+// linkSyncEvery, until the session ends.
+func (c *LinkClient) syncLoop(sess *linkSession) {
+	t := time.NewTicker(linkSyncEvery)
+	defer t.Stop()
+	for {
+		var report LinkReport
+		if c.cfg.Report != nil {
+			report = c.cfg.Report()
+		}
+		info, err := linkSyncOnce(c.ctx, sess, report)
+		if err == nil {
+			c.infos.put(info, time.Now())
+		} else if !sess.mux.IsClosed() && c.cfg.Logger != nil {
+			c.cfg.Logger.Warn("cluster link: sync failed", "orchestrator", sess.peerID, "error", err)
+		}
+		select {
+		case <-t.C:
+		case <-sess.mux.CloseChan():
+			return
+		case <-c.ctx.Done():
+			return
+		}
+	}
+}
 
 // Close stops redialing, ends every session and waits for the loops.
 func (c *LinkClient) Close() error {
