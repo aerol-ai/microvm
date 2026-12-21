@@ -1,0 +1,245 @@
+package nodejoin
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
+)
+
+// dataPlaneKey is the data plane's own gossip key (base64 of 16 bytes),
+// not the fake orchestrator's.
+const dataPlaneKey = "ZGF0YS1wbGFuZS1rZXktMQ=="
+
+// remoteRig is a joinRig whose orchestrator answers remote joins and, once
+// sandboxd restarts, lists the node through a gateway: the node itself and
+// an orchestrator node.
+func remoteRig(t *testing.T) *joinRig {
+	t.Helper()
+	r := newJoinRig(t)
+	r.srv.linkEndpoints = []string{"link.cell-1.example:443"}
+	// The orchestrator never dials a remote node; a dial-back would fail.
+	r.srv.dialFail = true
+	r.host.onRestart = func() {
+		r.api.setMembers(localMember{NodeID: "node-a", Alive: true}, localMember{NodeID: "orch-1", Role: cluster.JoinRoleServer, Alive: true})
+	}
+	return r
+}
+
+func TestJoinRemoteGateway(t *testing.T) {
+	r := remoteRig(t)
+	tok := r.srv.token(cluster.JoinRoleIngress)
+	o := JoinOptions{Token: tok, Remote: true, GossipKey: dataPlaneKey, Peers: []string{" 10.0.0.6:7001 ", ""}}
+	res, err := r.run(t, o)
+	if err != nil {
+		t.Fatalf("remote join: %v\n%s", err, r.out.String())
+	}
+	if res.Role != cluster.JoinRoleIngress || r.srv.remoteCalls != 2 {
+		t.Fatalf("result %+v, remote calls %d (want the preflight and the join)", res, r.srv.remoteCalls)
+	}
+	env, _ := readEnvFile(r.paths.ClusterEnv)
+	file := r.paths.orchestratorFilePath()
+	for k, want := range map[string]string{
+		"SB_CLUSTER_ORCHESTRATOR": "remote", "SB_GOSSIP_SECRET_KEY": dataPlaneKey, "SB_BOOTSTRAP_PEERS": "10.0.0.6:7001",
+		"SB_CLUSTER_ORCHESTRATOR_FILE": file, "SB_NODE_ROLE": cluster.JoinRoleIngress,
+	} {
+		if env[k] != want {
+			t.Fatalf("cluster.env %s = %q, want %q", k, env[k], want)
+		}
+	}
+	got, err := config.ReadOrchestratorFile(file)
+	if err != nil || !slices.Equal(got.Endpoints, r.srv.linkEndpoints) {
+		t.Fatalf("orchestrator file = %+v, %v", got, err)
+	}
+	if !strings.Contains(r.out.String(), "waiting until the orchestrator sees node-a through a gateway") {
+		t.Fatalf("output:\n%s", r.out.String())
+	}
+
+	// A re-run is a replay and changes nothing.
+	before := readFile(t, r.paths.ClusterEnv)
+	if res, err := r.run(t, o); err != nil || !res.Replay || readFile(t, r.paths.ClusterEnv) != before || r.host.restarts != 1 {
+		t.Fatalf("re-run = %+v %v, restarts %d", res, err, r.host.restarts)
+	}
+}
+
+// A worker whose settings already say remote: no flag needed, its own key
+// from sandboxd.env, no orchestrator file, and no peers when none is given.
+func TestJoinRemoteWorkerFromSettings(t *testing.T) {
+	r := remoteRig(t)
+	f, _ := os.OpenFile(r.paths.EnvFile, os.O_APPEND|os.O_WRONLY, 0)
+	_, _ = f.WriteString("SB_CLUSTER_ORCHESTRATOR=remote\nSB_GOSSIP_SECRET_KEY=" + dataPlaneKey + "\n")
+	_ = f.Close()
+	if _, err := r.run(t, JoinOptions{Token: r.srv.token(cluster.JoinRoleWorker)}); err != nil {
+		t.Fatalf("remote worker join: %v\n%s", err, r.out.String())
+	}
+	env, _ := readEnvFile(r.paths.ClusterEnv)
+	if env["SB_CLUSTER_ORCHESTRATOR"] != "remote" || env["SB_GOSSIP_SECRET_KEY"] != "" || env["SB_BOOTSTRAP_PEERS"] != "" || env["SB_CLUSTER_ORCHESTRATOR_FILE"] != "" {
+		t.Fatalf("cluster.env = %v", env)
+	}
+	if exists(r.paths.orchestratorFilePath()) || r.srv.remoteCalls != 2 {
+		t.Fatalf("a worker got an orchestrator file, or the join was not remote (%d)", r.srv.remoteCalls)
+	}
+}
+
+// The wait ends only when the orchestrator lists the node: a sandboxd that
+// cannot reach it lists its own gossip, which always shows itself alive.
+func TestJoinRemoteWaitsForTheOrchestrator(t *testing.T) {
+	r := remoteRig(t)
+	r.host.onRestart = func() { r.api.setMembers(localMember{NodeID: "node-a", Alive: true}) }
+	_, err := r.run(t, JoinOptions{Token: r.srv.token(cluster.JoinRoleWorker), Remote: true, GossipKey: dataPlaneKey, WaitTimeout: 100 * time.Millisecond})
+	if err == nil || !strings.Contains(err.Error(), "the orchestrator does not list node-a yet") || !strings.Contains(err.Error(), "own gossip") {
+		t.Fatalf("join with no orchestrator in view = %v", err)
+	}
+	// A flat join takes its own record as before.
+	api := &localAPI{base: r.api.srv.URL}
+	if m, err := api.waitForMember(context.Background(), "node-a", 100*time.Millisecond, false); err != nil || m.NodeID != "node-a" {
+		t.Fatalf("flat wait = %+v, %v", m, err)
+	}
+	r.api.setMembers(localMember{NodeID: "orch-1", Role: "server", Alive: true})
+	if _, err := api.waitForMember(context.Background(), "node-a", 50*time.Millisecond, true); err == nil || !strings.Contains(err.Error(), "not an alive member") {
+		t.Fatalf("remote wait without self = %v", err)
+	}
+	for _, other := range []localMember{
+		{NodeID: "orch-1", Role: "server", Alive: false}, // dead
+		{NodeID: "w-2", Role: "worker", Alive: true},     // not an orchestrator node
+		{NodeID: "old-1", Alive: true},                   // no role named
+	} {
+		r.api.setMembers(localMember{NodeID: "node-a", Alive: true}, other)
+		if _, err := api.waitForMember(context.Background(), "node-a", 50*time.Millisecond, true); err == nil {
+			t.Fatalf("%+v counted as an orchestrator node", other)
+		}
+	}
+}
+
+func TestJoinRemoteRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		o       JoinOptions
+		role    string
+		setup   func(*joinRig)
+		wantErr string
+		wantOut string
+	}{
+		{name: "remote flags on a flat join", o: JoinOptions{GossipKey: dataPlaneKey}, role: cluster.JoinRoleWorker,
+			wantErr: "are for --remote joins"},
+		{name: "peers on a flat join", o: JoinOptions{Peers: []string{"10.0.0.6:7001"}}, role: cluster.JoinRoleWorker,
+			wantErr: "are for --remote joins"},
+		{name: "a bad gossip key", o: JoinOptions{Remote: true, GossipKey: "not-base64"}, role: cluster.JoinRoleWorker,
+			wantErr: "gossip"},
+		{name: "a bad peer", o: JoinOptions{Remote: true, GossipKey: dataPlaneKey, Peers: []string{"10.0.0.6"}}, role: cluster.JoinRoleWorker,
+			wantErr: "--peers wants host:port"},
+		{name: "no gossip key anywhere", o: JoinOptions{Remote: true}, role: cluster.JoinRoleWorker,
+			wantErr: ErrPreflight.Error(), wantOut: "openssl rand -base64 32"},
+		{name: "a gateway with no endpoints and no file", o: JoinOptions{Remote: true, GossipKey: dataPlaneKey}, role: cluster.JoinRoleIngress,
+			setup: func(r *joinRig) { r.srv.linkEndpoints = nil }, wantErr: "no SB_CLUSTER_ORCHESTRATOR_FILE"},
+		{name: "bad endpoints in the answer", o: JoinOptions{Remote: true, GossipKey: dataPlaneKey}, role: cluster.JoinRoleIngress,
+			setup: func(r *joinRig) { r.srv.linkEndpoints = []string{"no-port"} }, wantErr: "the link endpoints in the join answer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := remoteRig(t)
+			if tc.setup != nil {
+				tc.setup(r)
+			}
+			tc.o.Token = r.srv.token(tc.role)
+			_, err := r.run(t, tc.o)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want %q\n%s", err, tc.wantErr, r.out.String())
+			}
+			if tc.wantOut != "" && !strings.Contains(r.out.String(), tc.wantOut) {
+				t.Fatalf("output:\n%s", r.out.String())
+			}
+			if exists(r.paths.orchestratorFilePath()) {
+				t.Fatal("a refused join left an orchestrator file")
+			}
+		})
+	}
+}
+
+// A gateway that already has an orchestrator file keeps it.
+func TestJoinRemoteGatewayKeepsItsFile(t *testing.T) {
+	r := remoteRig(t)
+	own := filepath.Join(filepath.Dir(r.paths.EnvFile), "mine.json")
+	mustWrite(t, own, `{"endpoints":["mine.example:443"]}`)
+	f, _ := os.OpenFile(r.paths.EnvFile, os.O_APPEND|os.O_WRONLY, 0)
+	_, _ = f.WriteString("SB_CLUSTER_ORCHESTRATOR_FILE=" + own + "\n")
+	_ = f.Close()
+	if _, err := r.run(t, JoinOptions{Token: r.srv.token(cluster.JoinRoleIngress), Remote: true, GossipKey: dataPlaneKey}); err != nil {
+		t.Fatalf("join: %v\n%s", err, r.out.String())
+	}
+	env, _ := readEnvFile(r.paths.ClusterEnv)
+	if env["SB_CLUSTER_ORCHESTRATOR_FILE"] != "" || exists(r.paths.orchestratorFilePath()) || !strings.Contains(readFile(t, own), "mine.example") {
+		t.Fatalf("the join replaced the gateway's own file: %v", env)
+	}
+}
+
+func TestJoinRemoteByCertificate(t *testing.T) {
+	r := remoteRig(t)
+	r.host.notRoot = true
+	writeExternalCATLS(t, r, "pod-g1", cluster.JoinRoleIngress)
+	if _, err := r.run(t, JoinOptions{ByCertificate: true, FilesOnly: true, Remote: true}); err == nil || !strings.Contains(err.Error(), "openssl rand") {
+		t.Fatalf("remote cert join with no gossip key = %v", err)
+	}
+	if _, err := r.run(t, JoinOptions{ByCertificate: true, FilesOnly: true, Remote: true, GossipKey: dataPlaneKey}); err != nil {
+		t.Fatalf("remote cert join: %v\n%s", err, r.out.String())
+	}
+	env, _ := readEnvFile(r.paths.ClusterEnv)
+	if env["SB_CLUSTER_ORCHESTRATOR"] != "remote" || env["SB_GOSSIP_SECRET_KEY"] != dataPlaneKey || env["SB_CLUSTER_ORCHESTRATOR_FILE"] != r.paths.orchestratorFilePath() || r.srv.remoteCalls != 1 {
+		t.Fatalf("cluster.env = %v, remote calls %d", env, r.srv.remoteCalls)
+	}
+}
+
+func TestPreflightRemote(t *testing.T) {
+	r := remoteRig(t)
+	pf := &Preflighter{Paths: r.paths, Host: r.host, Version: "v9.9.9"}
+	rep, err := pf.Run(context.Background(), PreflightOptions{JoinURL: r.srv.url, Token: r.srv.token(cluster.JoinRoleIngress), Remote: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := map[string]Check{}
+	for _, c := range rep.Checks {
+		checks[c.Name] = c
+	}
+	if c := checks["dial-back"]; c.Status != StatusOK || !strings.Contains(c.Detail, "not needed") {
+		t.Fatalf("dial-back check = %+v", c)
+	}
+	if c := checks["gossip key"]; c.Status != StatusFail {
+		t.Fatalf("gossip key check with no key = %+v", c)
+	}
+	if c := checks["local ports"]; !strings.Contains(c.Detail, "7004") {
+		t.Fatalf("a gateway's local ports leave out the entry: %+v", c)
+	}
+	if r.srv.remoteCalls != 1 {
+		t.Fatalf("remote calls = %d", r.srv.remoteCalls)
+	}
+}
+
+func TestRemotePorts(t *testing.T) {
+	names := func(ps []portSpec) []int {
+		var out []int
+		for _, p := range ps {
+			out = append(out, p.port)
+		}
+		return out
+	}
+	env := nodeEnv{merged: map[string]string{}}
+	if got := names(remotePorts(cluster.JoinRoleWorker, env)); !slices.Equal(got, []int{7001, 7002}) {
+		t.Fatalf("worker ports = %v", got)
+	}
+	if got := names(remotePorts(cluster.JoinRoleIngress, env)); !slices.Equal(got, []int{7001, 7002, 7004}) {
+		t.Fatalf("gateway ports = %v", got)
+	}
+	env.merged["SB_CLUSTER_LINK_ENTRY_LISTEN"] = "0.0.0.0:7104"
+	if got := names(remotePorts("ingress,worker", env)); !slices.Equal(got, []int{7001, 7002, 7104}) {
+		t.Fatalf("gateway ports with its own entry = %v", got)
+	}
+	env.merged["SB_CLUSTER_LINK_ENTRY_LISTEN"] = "bad"
+	if got := names(remotePorts(cluster.JoinRoleIngress, env)); !slices.Equal(got, []int{7001, 7002}) {
+		t.Fatalf("gateway ports with a bad entry = %v", got)
+	}
+}

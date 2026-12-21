@@ -318,6 +318,33 @@ func TestNodeJoinFromOperatorFlags(t *testing.T) {
 	}
 }
 
+// --remote, --gossip-key and --peers reach the join: the remote-only flags
+// are refused without --remote, and a remote join checks its key and peers
+// before it calls anything.
+func TestNodeJoinRemoteFlags(t *testing.T) {
+	withNodeSeams(t, true)
+	tok, _ := cluster.GenerateJoinToken()
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--gossip-key", "ZGF0YS1wbGFuZS1rZXktMQ=="}, "are for --remote joins"},
+		{[]string{"--peers", "10.0.0.6:7001"}, "are for --remote joins"},
+		{[]string{"--remote", "--gossip-key", "ZGF0YS1wbGFuZS1rZXktMQ==", "--peers", "10.0.0.6:7001,10.0.0.7"}, "--peers wants host:port"},
+		{[]string{"--remote", "--gossip-key", "nope"}, "--gossip-key must be"},
+	} {
+		args := append([]string{"https://10.0.0.5:7003", "--token", tok, "--files-only"}, tc.args...)
+		if code, _, errOut := runNode("join", args...); code != 1 || !strings.Contains(errOut, tc.want) {
+			t.Fatalf("join %v = %d %q, want %q", tc.args, code, errOut, tc.want)
+		}
+	}
+	// preflight takes --remote: with no join server it stops at the
+	// server check, past the flag parse.
+	if code, _, errOut := runNode("preflight", "--join", "https://127.0.0.1:1", "--token", tok, "--remote"); code == 2 {
+		t.Fatalf("preflight --remote = %d %q", code, errOut)
+	}
+}
+
 // --external-ca reaches init, which wants --files-only with it.
 func TestNodeInitExternalCAFlag(t *testing.T) {
 	withNodeSeams(t, true)

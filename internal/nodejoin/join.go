@@ -40,6 +40,13 @@ type JoinOptions struct {
 	// FromOperator gets the URL, token and CA hash from the Kubernetes
 	// operator, for this pod (§15.2), then joins with them. FilesOnly.
 	FromOperator *OperatorJoin
+	// Remote joins a BYOC gateway or worker to an orchestrator it reaches
+	// only over outbound 443 (remote.go); SB_CLUSTER_ORCHESTRATOR=remote in
+	// the node's settings means the same. GossipKey and Peers are its data
+	// plane's own gossip key and peers, for a remote join only.
+	Remote    bool
+	GossipKey string
+	Peers     []string
 }
 
 // Joiner runs a join on this machine.
@@ -91,6 +98,10 @@ func (j *Joiner) Run(ctx context.Context, o JoinOptions) (JoinResult, error) {
 	if err != nil {
 		return JoinResult{}, err
 	}
+	rj, err := remoteJoinFor(o, env)
+	if err != nil {
+		return JoinResult{}, err
+	}
 	joinURL, err := normalizeJoinURL(o.URL)
 	if err != nil {
 		return JoinResult{}, err
@@ -119,7 +130,7 @@ func (j *Joiner) Run(ctx context.Context, o JoinOptions) (JoinResult, error) {
 	j.printf("[join] checking %s and this machine\n", joinURL)
 	remote := remoteChecks(ctx, j.Host, remoteInput{
 		joinURL: joinURL, token: o.Token, pin: o.CACertHash, nodeID: nodeID, keyHash: keyH,
-		version: j.Version, client: j.Client,
+		version: j.Version, client: j.Client, remote: rj.on,
 	})
 	role := remote.role
 	var report Report
@@ -128,9 +139,16 @@ func (j *Joiner) Run(ctx context.Context, o JoinOptions) (JoinResult, error) {
 		minFree = DefaultMinFreeBytes
 	}
 	if role != "" {
-		report.add(localChecks(j.Host, j.Paths, env, rolePorts(role, false), minFree)...)
+		ports := rolePorts(role, false)
+		if rj.on {
+			ports = remotePorts(role, env)
+		}
+		report.add(localChecks(j.Host, j.Paths, env, ports, minFree)...)
 	}
 	report.add(remote.checks...)
+	if rj.on {
+		report.add(rj.gossipKeyCheck(env))
+	}
 	if remote.disc != nil {
 		report.add(j.stateCheck(env, nodeID, remote.disc))
 	}
@@ -164,7 +182,7 @@ func (j *Joiner) Run(ctx context.Context, o JoinOptions) (JoinResult, error) {
 	if askRole == "" {
 		askRole = role
 	}
-	resp, err := j.join(ctx, d, o.Token, nodeID, role, askRole, key)
+	resp, err := j.join(ctx, d, o.Token, nodeID, role, askRole, key, rj.on)
 	if err != nil {
 		return JoinResult{}, err
 	}
@@ -188,9 +206,13 @@ func (j *Joiner) finish(ctx context.Context, o JoinOptions, env nodeEnv, resp cl
 	}
 	addr := o.Address
 	addr.NodeRole = nodeRole
+	rj, err := remoteJoinFor(o, env)
+	if err != nil {
+		return JoinResult{}, err
+	}
 
 	journal := &fileJournal{}
-	if err := j.writeJoinFiles(journal, env, resp, nodeID, advertise, joinURL, addr, o.FilesOnly, byCert); err != nil {
+	if err := j.writeJoinFiles(journal, env, resp, nodeID, advertise, joinURL, addr, o.FilesOnly, byCert, rj); err != nil {
 		j.undo(journal, joinUndoNote)
 		return JoinResult{}, err
 	}
@@ -221,9 +243,16 @@ func (j *Joiner) finish(ctx context.Context, o JoinOptions, env nodeEnv, resp cl
 	if timeout <= 0 {
 		timeout = DefaultWaitTimeout
 	}
-	j.printf("[join] waiting until %s is a member (up to %s)\n", nodeID, timeout)
-	m, err := api.waitForMember(ctx, nodeID, timeout)
+	if rj.on {
+		j.printf("[join] waiting until the orchestrator sees %s through a gateway (up to %s)\n", nodeID, timeout)
+	} else {
+		j.printf("[join] waiting until %s is a member (up to %s)\n", nodeID, timeout)
+	}
+	m, err := api.waitForMember(ctx, nodeID, timeout, rj.on)
 	if err != nil {
+		if rj.on {
+			return JoinResult{}, fmt.Errorf("sandboxd restarted in cluster mode but the orchestrator does not list %s yet: %w (check that a gateway of this data plane is up and linked, and see: journalctl -u sandboxd)", nodeID, err)
+		}
 		return JoinResult{}, fmt.Errorf("sandboxd restarted in cluster mode but %s did not show up as a member: %w (see: journalctl -u sandboxd)", nodeID, err)
 	}
 	res := JoinResult{NodeID: nodeID, Role: resp.Role, Replay: resp.Replay, Voter: m.Voter}
@@ -248,21 +277,23 @@ func (j *Joiner) finish(ctx context.Context, o JoinOptions, env nodeEnv, resp cl
 }
 
 // join makes the CSR and calls POST /v1/join with the dial-back listeners
-// open.
-func (j *Joiner) join(ctx context.Context, d *discovery, token, nodeID, role, askRole string, key crypto.Signer) (cluster.JoinResponse, error) {
+// open; a remote join opens none, since nothing dials it.
+func (j *Joiner) join(ctx context.Context, d *discovery, token, nodeID, role, askRole string, key crypto.Signer, remote bool) (cluster.JoinResponse, error) {
 	csr, err := cluster.NewNodeCSR(key, nodeID)
 	if err != nil {
 		return cluster.JoinResponse{}, err
 	}
-	closeListeners, err := dialBackListeners(j.Host, rolePorts(role, false))
-	if err != nil {
-		return cluster.JoinResponse{}, err
+	if !remote {
+		closeListeners, err := dialBackListeners(j.Host, rolePorts(role, false))
+		if err != nil {
+			return cluster.JoinResponse{}, err
+		}
+		defer closeListeners()
 	}
-	defer closeListeners()
 	j.printf("[join] joining as %s (%s)\n", nodeID, role)
 	var resp cluster.JoinResponse
 	err = postJoin(ctx, pinnedClient(d.pool), d.joinURL, cluster.JoinPath, cluster.JoinRequest{
-		Token: token, NodeID: nodeID, Role: role, CSR: string(csr), Version: j.Version,
+		Token: token, NodeID: nodeID, Role: role, CSR: string(csr), Version: j.Version, Remote: remote,
 	}, &resp)
 	var refusal *JoinRefusal
 	if errors.As(err, &refusal) {
@@ -342,7 +373,7 @@ func custodyCheck(env nodeEnv) Check {
 }
 
 // writeJoinFiles writes everything the answer carries, through the journal.
-func (j *Joiner) writeJoinFiles(jr *fileJournal, env nodeEnv, resp cluster.JoinResponse, nodeID, advertise, joinURL string, addr AddressOptions, filesOnly, byCert bool) error {
+func (j *Joiner) writeJoinFiles(jr *fileJournal, env nodeEnv, resp cluster.JoinResponse, nodeID, advertise, joinURL string, addr AddressOptions, filesOnly, byCert bool, rj remoteJoin) error {
 	tlsDir := env.tlsDir(j.Paths)
 	// A join by certificate keeps the TLS dir as the pod's Secret made it
 	// (the bank's CA, the pod's certificate), and no CA key exists.
@@ -379,16 +410,22 @@ func (j *Joiner) writeJoinFiles(jr *fileJournal, env nodeEnv, resp cluster.JoinR
 	if byCert {
 		set.set("SB_CLUSTER_EXTERNAL_CA", "true")
 	}
-	if resp.GossipKey != "" {
-		set.set("SB_GOSSIP_SECRET_KEY", resp.GossipKey)
+	if rj.on {
+		if err := j.remoteSettings(jr, &set, env, resp, addr.NodeRole, rj); err != nil {
+			return err
+		}
+	} else {
+		if resp.GossipKey != "" {
+			set.set("SB_GOSSIP_SECRET_KEY", resp.GossipKey)
+		}
+		peers := strings.Join(resp.BootstrapPeers, ",")
+		if peers == "" {
+			// A server whose gossip view is empty still runs gossip itself.
+			host, _, _ := net.SplitHostPort(strings.TrimPrefix(joinURL, "https://"))
+			peers = net.JoinHostPort(host, "7001")
+		}
+		set.set("SB_BOOTSTRAP_PEERS", peers)
 	}
-	peers := strings.Join(resp.BootstrapPeers, ",")
-	if peers == "" {
-		// A server whose gossip view is empty still runs gossip itself.
-		host, _, _ := net.SplitHostPort(strings.TrimPrefix(joinURL, "https://"))
-		peers = net.JoinHostPort(host, "7001")
-	}
-	set.set("SB_BOOTSTRAP_PEERS", peers)
 	if err := j.writeCredentials(jr, env, resp.Credentials, &set); err != nil {
 		return err
 	}

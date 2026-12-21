@@ -190,7 +190,7 @@ func TestLocalAPIEdges(t *testing.T) {
 	if err := (&localAPI{base: "http://127.0.0.1:1"}).waitForLeader(ctx, "me", 20*time.Millisecond); err == nil {
 		t.Fatal("leader wait against nothing passed")
 	}
-	if _, err := (&localAPI{base: "http://127.0.0.1:1"}).waitForMember(ctx, "me", 20*time.Millisecond); err == nil {
+	if _, err := (&localAPI{base: "http://127.0.0.1:1"}).waitForMember(ctx, "me", 20*time.Millisecond, false); err == nil {
 		t.Fatal("member wait against nothing passed")
 	}
 }
