@@ -229,22 +229,38 @@ type linkStreamConn struct {
 }
 
 func (c *linkStreamConn) Read(p []byte) (int, error) {
-	c.statusOnce.Do(func() {
-		line, err := readLinkLine(c.Conn)
-		switch {
-		case err != nil:
-			c.statusErr = fmt.Errorf("cluster link: read stream status: %w", err)
-		case line == "OK":
-		case strings.HasPrefix(line, "NO "):
-			c.statusErr = &LinkRefusedError{Reason: strings.TrimPrefix(line, "NO ")}
-		default:
-			c.statusErr = errors.New("cluster link: bad stream status")
-		}
-	})
+	c.statusOnce.Do(c.readStatus)
 	if c.statusErr != nil {
 		return 0, c.statusErr
 	}
 	return c.Conn.Read(p)
+}
+
+func (c *linkStreamConn) readStatus() {
+	line, err := readLinkLine(c.Conn)
+	switch {
+	case err != nil:
+		c.statusErr = fmt.Errorf("cluster link: read stream status: %w", err)
+	case line == "OK":
+	case strings.HasPrefix(line, "NO "):
+		c.statusErr = &LinkRefusedError{Reason: strings.TrimPrefix(line, "NO ")}
+	default:
+		c.statusErr = errors.New("cluster link: bad stream status")
+	}
+}
+
+// confirm waits for the status line now, before any payload is written. A
+// caller that can try elsewhere on a refusal uses it; it costs the round
+// trip a TCP connect would have cost.
+func (c *linkStreamConn) confirm(ctx context.Context) error {
+	deadline := time.Now().Add(linkHeaderTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = c.Conn.SetReadDeadline(deadline)
+	c.statusOnce.Do(c.readStatus)
+	_ = c.Conn.SetReadDeadline(time.Time{})
+	return c.statusErr
 }
 
 // linkSession is one open session to a peer, on either end.
