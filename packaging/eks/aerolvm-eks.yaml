@@ -949,6 +949,10 @@ Resources:
               HELM_SHA256=896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea
               KUBECTL_VERSION=v1.36.6
               KUBECTL_SHA256=29818b6729dc9262b692307470d0558d027725e738be5dd47c760261868a2634
+              # verify's image-signature check. cosign v3: the release signs in
+              # its bundle format, which cosign v2 cannot find.
+              COSIGN_VERSION=v3.1.7
+              COSIGN_SHA256=51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
               CERT_MANAGER_VERSION=v1.21.3
               CERT_MANAGER_SHA256=c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74
               KARPENTER_VERSION=1.15.1
@@ -1024,6 +1028,13 @@ Resources:
                   fetch /tmp/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" &&
                   checksum "$KUBECTL_SHA256" /tmp/kubectl &&
                   install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+              }
+
+              # Only verify needs it, so only the install path fetches it.
+              cosign_tool() {
+                fetch /tmp/cosign "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64" &&
+                  checksum "$COSIGN_SHA256" /tmp/cosign &&
+                  install -m 0755 /tmp/cosign /usr/local/bin/cosign
               }
 
               # The aerolvm CLI of the release being installed, checked against
@@ -1697,12 +1708,15 @@ Resources:
                 fi
 
                 # The security checks of docs/kubernetes/security. They do not stop
-                # the stack: their result is the stack's InstallCheck output.
-                # Image signatures are skipped (no cosign here).
+                # the stack: their result is the stack's InstallCheck output. One
+                # of them is that every AerolVM pod runs an image AerolVM's release
+                # workflow signed, which cosign checks. Without cosign that check
+                # fails, and so does verify: it is never skipped.
                 STEP="checking the install with aerolvm k8s verify"
                 local verify="passed"
+                cosign_tool || warn "cosign ${COSIGN_VERSION} could not be installed, so verify cannot check the images' signatures"
                 if ! aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers \
-                  --skip-signatures --probe-runtimes "$probe_runtimes" --probe-image "$PROBE_IMAGE"; then
+                  --probe-runtimes "$probe_runtimes" --probe-image "$PROBE_IMAGE"; then
                   verify="failed: read the installer log (log group ${LOG_GROUP})"
                 fi
 
