@@ -298,6 +298,21 @@ func TestLinkWitness(t *testing.T) {
 		t.Fatalf("members = %+v", got)
 	}
 
+	// A node's own addresses ride the report into the member list; a new
+	// address is a change, and a bad one is dropped while the node stays.
+	if c := w.record("gw-1", LinkReport{Members: []LinkMember{{NodeID: "gw-1", Role: config.NodeRoleIngress,
+		APIURL: "http://10.1.0.4:21212", DataPlaneHost: "10.1.0.4"}}}); len(c) != 1 {
+		t.Fatalf("an address change = %+v", c)
+	}
+	if m := view()["gw-1"]; m.APIURL != "http://10.1.0.4:21212" || m.DataPlaneHost != "10.1.0.4" || m.InternalURL != linkInternalURL("gw-1") {
+		t.Fatalf("gw-1's addresses = %+v", m)
+	}
+	w.record("gw-1", LinkReport{Members: []LinkMember{{NodeID: "gw-1", Role: config.NodeRoleIngress,
+		APIURL: "ftp://10.1.0.4", DataPlaneHost: "a/b"}}})
+	if m, ok := view()["gw-1"]; !ok || m.APIURL != "" || m.DataPlaneHost != "" {
+		t.Fatalf("bad addresses kept, or the node dropped: %+v", m)
+	}
+
 	// A repeat changes nothing; a later report wins for a node, whichever
 	// gateway sent it.
 	now = now.Add(time.Second)
@@ -411,5 +426,33 @@ func TestLinkSyncRefusesWrongNode(t *testing.T) {
 	}
 	if v := cli.Info(); v.LeaderID != "" {
 		t.Fatalf("a wrong answer was kept: %+v", v)
+	}
+}
+
+// cleanLinkAddrs keeps only well-formed addresses: the orchestrator writes
+// them in placement records the data plane's gateways route by.
+func TestCleanLinkAddrs(t *testing.T) {
+	long := "http://h" + strings.Repeat("a", linkAddrMax) + ":1"
+	for _, tc := range []struct {
+		api, dp, wantAPI, wantDP string
+	}{
+		{api: "http://10.1.0.4:21212", dp: "10.1.0.4", wantAPI: "http://10.1.0.4:21212", wantDP: "10.1.0.4"},
+		{api: " https://w-1.cell.example/ ", dp: " dp.example:8443 ", wantAPI: "https://w-1.cell.example/", wantDP: "dp.example:8443"},
+		{api: "http://[fd00::4]:21212", dp: "fd00::4", wantAPI: "http://[fd00::4]:21212", wantDP: "fd00::4"},
+		{api: "ftp://10.1.0.4", dp: "a/b"},
+		{api: "http://user:pw@10.1.0.4", dp: "u@h"},
+		{api: "http://10.1.0.4/v1", dp: "h?x"},
+		{api: "http://10.1.0.4?x=1", dp: "h#x"},
+		{api: "http://10.1.0.4#f", dp: "h x"},
+		{api: "http://", dp: strings.Repeat("h", linkAddrMax+1)},
+		{api: "10.1.0.4:21212"},
+		{api: long},
+		{api: "http://%zz"},
+		{},
+	} {
+		got := cleanLinkAddrs(LinkMember{NodeID: "w-1", Role: config.NodeRoleWorker, APIURL: tc.api, DataPlaneHost: tc.dp})
+		if got.APIURL != tc.wantAPI || got.DataPlaneHost != tc.wantDP || got.NodeID != "w-1" || got.Role != config.NodeRoleWorker {
+			t.Errorf("cleanLinkAddrs(%q, %q) = %+v, want %q, %q", tc.api, tc.dp, got, tc.wantAPI, tc.wantDP)
+		}
 	}
 }

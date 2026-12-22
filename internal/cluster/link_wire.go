@@ -179,7 +179,8 @@ func (c *Cluster) recordLinkReport(gw string, r LinkReport) {
 		kept = append(kept, m)
 	}
 	for _, m := range c.link.witness.record(gw, LinkReport{Members: kept}) {
-		c.gossip.upsertLinkMember(Member{NodeID: m.NodeID, Role: m.Role, InternalURL: linkInternalURL(m.NodeID), Alive: true})
+		c.gossip.upsertLinkMember(Member{NodeID: m.NodeID, Role: m.Role, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost,
+			InternalURL: linkInternalURL(m.NodeID), Alive: true})
 	}
 }
 
@@ -345,12 +346,13 @@ func (a *Agent) startAgentLink(cfg config.Config, ct *ClusterTLS) error {
 }
 
 // linkReport is what a gateway reports on each sync: the data-plane
-// members its gossip sees alive, itself included.
+// members its gossip sees alive, itself included, each with the API URL
+// and data-plane host it gossips (placement records them; LinkMember).
 func (a *Agent) linkReport() LinkReport {
 	var r LinkReport
 	for _, m := range a.gossip.members() {
 		if m.Alive && CanServeDataPlaneOnly(m.Role) {
-			r.Members = append(r.Members, LinkMember{NodeID: m.NodeID, Role: m.Role})
+			r.Members = append(r.Members, LinkMember{NodeID: m.NodeID, Role: m.Role, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost})
 		}
 	}
 	return r

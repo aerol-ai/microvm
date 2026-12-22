@@ -155,7 +155,7 @@ func TestRecordLinkReport(t *testing.T) {
 		{NodeID: "orch-1", Role: config.NodeRoleWorker}, // this node
 		{NodeID: "orch-2", Role: config.NodeRoleWorker}, // a gossip member
 		{NodeID: "gw-1", Role: config.NodeRoleIngress},
-		{NodeID: "w-1", Role: config.NodeRoleWorker},
+		{NodeID: "w-1", Role: config.NodeRoleWorker, APIURL: "http://10.1.0.7:21212", DataPlaneHost: "10.1.0.7"},
 	}})
 	for _, id := range []string{"orch-1", "orch-2"} {
 		if l.witness.reportedWithin(id, time.Hour) {
@@ -170,6 +170,11 @@ func TestRecordLinkReport(t *testing.T) {
 		if !ok || !m.Alive || m.InternalURL != linkInternalURL(id) {
 			t.Fatalf("%s not in the member list at its link address: %+v", id, m)
 		}
+	}
+	// The worker's own addresses come with it: placement needs the API URL
+	// (missing_api_url) and writes both in the record.
+	if m, _ := c.gossip.lookupMember("w-1"); m.APIURL != "http://10.1.0.7:21212" || m.DataPlaneHost != "10.1.0.7" {
+		t.Fatalf("w-1's addresses = %+v", m)
 	}
 	// A reported link member may be reported again (not a gossip member).
 	c.recordLinkReport("gw-1", LinkReport{Members: []LinkMember{{NodeID: "w-1", Role: config.NodeRoleWorker}}})
@@ -468,7 +473,8 @@ func TestLinkRemoteCell(t *testing.T) {
 	}
 	pushedBefore := capacityPushes.Value()
 	w.SetCapacityPushSource(func() capacity.Snapshot {
-		return capacity.Snapshot{HostCPUCores: 16, HostMemoryTotalMB: 4096, CanAdmit: true}
+		return capacity.Snapshot{HostCPUCores: 16, HostMemoryTotalMB: 4096, CanAdmit: true,
+			AvailableCPU: 16, AvailableMemoryMB: 4096, SupportedRuntimes: []string{"docker"}, DefaultRuntime: "docker"}
 	})
 	linkWaitLong(t, "worker capacity pushed", func() bool {
 		ms := orch.capacityLeases.apply([]Member{{NodeID: "w-1", Role: JoinRoleWorker, Alive: true}}, time.Now())
@@ -478,6 +484,20 @@ func TestLinkRemoteCell(t *testing.T) {
 	linkWaitLong(t, "worker pushes again", func() bool { return capacityPushes.Value()-pushedBefore >= 3 })
 	if n := workerPulled.Load(); n != 0 {
 		t.Fatalf("the orchestrator pulled the worker's capacity %d times", n)
+	}
+
+	// A create places on the worker behind the gateway, and the target
+	// carries the API URL the worker gossips: the placement record holds
+	// it, and the cell's gateways route by it. The orchestrator itself
+	// still reaches the worker only at its link address. (The BYOC lab
+	// found every create refused as missing_api_url before reports carried
+	// it.)
+	if m, _ := orch.LookupMember("w-1"); m.APIURL != wcfg.SelfAPIAdvertiseURL || m.InternalURL != linkInternalURL("w-1") {
+		t.Fatalf("w-1 on the orchestrator = %+v, want API URL %q", m, wcfg.SelfAPIAdvertiseURL)
+	}
+	target, err := orch.SelectPlacement(capacity.Request{CPU: 1, MemoryMB: 256, Runtime: "docker"})
+	if err != nil || target.NodeID != "w-1" || target.APIURL != wcfg.SelfAPIAdvertiseURL {
+		t.Fatalf("placement through the link = %+v, %v", target, err)
 	}
 
 	// The orchestrator reaches the worker through the gateway's relay, with

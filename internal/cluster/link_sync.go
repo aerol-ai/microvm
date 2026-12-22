@@ -7,7 +7,7 @@ package cluster
 // orchestrator node answers with what the data plane needs to reach the
 // cell: its own id, the orchestrator nodes and the current leader.
 //
-//	gateway ── sync ──► {"members": [{node_id, role, internal_url}, ...]}
+//	gateway ── sync ──► {"members": [{node_id, role, api_url, data_plane_host}, ...]}
 //	        ◄── OK ──── {"node_id", "leader_id", "servers": [...]}
 //
 // The report is a first, full-list form of the witness report (Phase 3
@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -52,12 +53,46 @@ const (
 	LinkAuthorizeGrace = 30 * time.Second
 )
 
-// LinkMember is one node as the link carries it. No address travels: the
-// side that reaches a node over the link gives it a link address
-// (linkInternalURL), and neither side learns the other's private ranges.
+// LinkMember is one node as the link carries it. The side that reaches a
+// node over the link gives it a link address (linkInternalURL) and dials
+// nothing else: the two private networks may use the same ranges.
+//
+// A gateway's report also carries each data-plane node's own API URL and
+// data-plane host, as the node gossips them. Placement writes them in the
+// placement record, and the cell's gateways route each sandbox's calls by
+// them, inside the data plane. The orchestrator never dials them (peer
+// calls take the InternalURL only, peer_dial.go). The orchestrator's
+// answer (LinkInfo) carries no address: the data plane never learns the
+// orchestrator's ranges.
 type LinkMember struct {
-	NodeID string `json:"node_id"`
-	Role   string `json:"role,omitempty"`
+	NodeID        string `json:"node_id"`
+	Role          string `json:"role,omitempty"`
+	APIURL        string `json:"api_url,omitempty"`
+	DataPlaneHost string `json:"data_plane_host,omitempty"`
+}
+
+// linkAddrMax bounds each address a report carries.
+const linkAddrMax = 512
+
+// cleanLinkAddrs keeps a reported node's own addresses only when they are
+// well formed: an absolute http or https URL with a host and nothing more
+// for the API URL, a bare host[:port] for the data-plane host. A bad one
+// is dropped, not the node: placement skips a node with no API URL
+// (missing_api_url) until a report carries a good one, which fails closed.
+func cleanLinkAddrs(m LinkMember) LinkMember {
+	m.APIURL = strings.TrimSpace(m.APIURL)
+	if m.APIURL != "" {
+		u, err := url.Parse(m.APIURL)
+		if err != nil || len(m.APIURL) > linkAddrMax || (u.Scheme != "http" && u.Scheme != "https") ||
+			u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			m.APIURL = ""
+		}
+	}
+	m.DataPlaneHost = strings.TrimSpace(m.DataPlaneHost)
+	if len(m.DataPlaneHost) > linkAddrMax || strings.ContainsAny(m.DataPlaneHost, "/@?# \t\r\n") {
+		m.DataPlaneHost = ""
+	}
+	return m
 }
 
 // LinkReport is what a gateway sends: the data-plane members it sees alive,
@@ -152,6 +187,7 @@ func (w *linkWitness) record(gw string, r LinkReport) []LinkMember {
 		if m.NodeID == "" || !CanServeDataPlaneOnly(m.Role) {
 			continue
 		}
+		m = cleanLinkAddrs(m)
 		prev, ok := w.nodes[m.NodeID]
 		if !ok || prev.m != m || asOf.Sub(prev.seen) > linkReportAlive {
 			changed = append(changed, m)
@@ -197,7 +233,8 @@ func (w *linkWitness) members(url func(nodeID string) string) []Member {
 	asOf := w.asOfLocked(w.now())
 	out := make([]Member, 0, len(w.nodes))
 	for id, n := range w.nodes {
-		out = append(out, Member{NodeID: id, Role: n.m.Role, InternalURL: url(id), Alive: asOf.Sub(n.seen) <= linkReportAlive})
+		out = append(out, Member{NodeID: id, Role: n.m.Role, APIURL: n.m.APIURL, DataPlaneHost: n.m.DataPlaneHost,
+			InternalURL: url(id), Alive: asOf.Sub(n.seen) <= linkReportAlive})
 	}
 	w.mu.RUnlock()
 	slices.SortFunc(out, func(a, b Member) int { return strings.Compare(a.NodeID, b.NodeID) })
