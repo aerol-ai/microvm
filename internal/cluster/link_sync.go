@@ -30,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/aerol-ai/microvm/internal/config"
 )
@@ -42,7 +43,7 @@ const (
 	// linkSyncTimeout bounds one exchange.
 	linkSyncTimeout = 5 * time.Second
 	// linkMaxSyncBytes bounds one report or answer. 2,000 workers at
-	// about 150 bytes each is 300 KB; the cap leaves room.
+	// about 350 bytes each is 700 KB; the cap leaves room.
 	linkMaxSyncBytes = 4 << 20
 	// linkReportAlive is how long a report keeps a node in the member
 	// list as alive: three missed syncs.
@@ -64,22 +65,59 @@ const (
 // calls take the InternalURL only, peer_dial.go). The orchestrator's
 // answer (LinkInfo) carries no address: the data plane never learns the
 // orchestrator's ranges.
+//
+// The rest is what the node gossips about itself and the orchestrator
+// reads off a member as it would off gossip: the rollout's health check
+// and finalize (Version, FSMOpsVersion), the dead-owner wait (Restarting),
+// the per-arch files (Arch), the ingress targets (PublicHost). Left out:
+// the addresses the orchestrator never dials (Raft, gossip, internal),
+// the Raft-only Voter and Leader, and capacity, which workers push
+// themselves (agent_capacity_push.go).
 type LinkMember struct {
 	NodeID        string `json:"node_id"`
 	Role          string `json:"role,omitempty"`
 	APIURL        string `json:"api_url,omitempty"`
 	DataPlaneHost string `json:"data_plane_host,omitempty"`
+	NodeName      string `json:"node_name,omitempty"`
+	PublicHost    string `json:"public_host,omitempty"`
+	FSMOpsVersion int    `json:"fsm_ops_version,omitempty"`
+	PATScope      string `json:"pat_scope,omitempty"`
+	Version       string `json:"version,omitempty"`
+	Arch          string `json:"arch,omitempty"`
+	Restarting    bool   `json:"restarting,omitempty"`
 }
 
-// linkAddrMax bounds each address a report carries.
-const linkAddrMax = 512
+// linkMemberOf is m as a gateway reports it.
+func linkMemberOf(m Member) LinkMember {
+	return LinkMember{NodeID: m.NodeID, Role: m.Role, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost,
+		NodeName: m.NodeName, PublicHost: m.PublicHost, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope,
+		Version: m.Version, Arch: m.Arch, Restarting: m.Restarting}
+}
 
-// cleanLinkAddrs keeps a reported node's own addresses only when they are
+// member is m as the orchestrator lists it: at internalURL, its link
+// address.
+func (m LinkMember) member(internalURL string, alive bool) Member {
+	return Member{NodeID: m.NodeID, Role: m.Role, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost,
+		NodeName: m.NodeName, PublicHost: m.PublicHost, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope,
+		Version: m.Version, Arch: m.Arch, Restarting: m.Restarting, InternalURL: internalURL, Alive: alive}
+}
+
+// linkAddrMax bounds each address a report carries, linkTextMax each
+// other text field.
+const (
+	linkAddrMax = 512
+	linkTextMax = 256
+)
+
+// cleanLinkMember keeps a reported node's own fields only when they are
 // well formed: an absolute http or https URL with a host and nothing more
-// for the API URL, a bare host[:port] for the data-plane host. A bad one
-// is dropped, not the node: placement skips a node with no API URL
-// (missing_api_url) until a report carries a good one, which fails closed.
-func cleanLinkAddrs(m LinkMember) LinkMember {
+// for the API URL, a bare host[:port] for the data-plane and public
+// hosts, short text with no control characters for the rest, and no
+// negative op version. A bad field is dropped, not the node, and each
+// drop fails closed: placement skips a node with no API URL
+// (missing_api_url), and the rollout counts a node with no version as not
+// yet on the target.
+func cleanLinkMember(m LinkMember) LinkMember {
 	m.APIURL = strings.TrimSpace(m.APIURL)
 	if m.APIURL != "" {
 		u, err := url.Parse(m.APIURL)
@@ -88,11 +126,32 @@ func cleanLinkAddrs(m LinkMember) LinkMember {
 			m.APIURL = ""
 		}
 	}
-	m.DataPlaneHost = strings.TrimSpace(m.DataPlaneHost)
-	if len(m.DataPlaneHost) > linkAddrMax || strings.ContainsAny(m.DataPlaneHost, "/@?# \t\r\n") {
-		m.DataPlaneHost = ""
+	m.DataPlaneHost = cleanLinkHost(m.DataPlaneHost)
+	m.PublicHost = cleanLinkHost(m.PublicHost)
+	m.NodeName = cleanLinkText(m.NodeName)
+	m.PATScope = cleanLinkText(m.PATScope)
+	m.Version = cleanLinkText(m.Version)
+	m.Arch = cleanLinkText(m.Arch)
+	if m.FSMOpsVersion < 0 {
+		m.FSMOpsVersion = 0
 	}
 	return m
+}
+
+func cleanLinkHost(h string) string {
+	h = strings.TrimSpace(h)
+	if len(h) > linkAddrMax || strings.ContainsAny(h, "/@?# \t\r\n") {
+		return ""
+	}
+	return h
+}
+
+func cleanLinkText(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > linkTextMax || strings.ContainsFunc(s, unicode.IsControl) {
+		return ""
+	}
+	return s
 }
 
 // LinkReport is what a gateway sends: the data-plane members it sees alive,
@@ -187,7 +246,7 @@ func (w *linkWitness) record(gw string, r LinkReport) []LinkMember {
 		if m.NodeID == "" || !CanServeDataPlaneOnly(m.Role) {
 			continue
 		}
-		m = cleanLinkAddrs(m)
+		m = cleanLinkMember(m)
 		prev, ok := w.nodes[m.NodeID]
 		if !ok || prev.m != m || asOf.Sub(prev.seen) > linkReportAlive {
 			changed = append(changed, m)
@@ -233,8 +292,7 @@ func (w *linkWitness) members(url func(nodeID string) string) []Member {
 	asOf := w.asOfLocked(w.now())
 	out := make([]Member, 0, len(w.nodes))
 	for id, n := range w.nodes {
-		out = append(out, Member{NodeID: id, Role: n.m.Role, APIURL: n.m.APIURL, DataPlaneHost: n.m.DataPlaneHost,
-			InternalURL: url(id), Alive: asOf.Sub(n.seen) <= linkReportAlive})
+		out = append(out, n.m.member(url(id), asOf.Sub(n.seen) <= linkReportAlive))
 	}
 	w.mu.RUnlock()
 	slices.SortFunc(out, func(a, b Member) int { return strings.Compare(a.NodeID, b.NodeID) })

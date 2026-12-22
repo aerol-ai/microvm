@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/version"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 )
 
@@ -507,6 +509,12 @@ func TestLinkRemoteCell(t *testing.T) {
 	// it.)
 	if m, _ := orch.LookupMember("w-1"); m.APIURL != wcfg.SelfAPIAdvertiseURL || m.InternalURL != linkInternalURL("w-1") {
 		t.Fatalf("w-1 on the orchestrator = %+v, want API URL %q", m, wcfg.SelfAPIAdvertiseURL)
+	}
+	// And the build facts it gossips, which the rollout reads: the lab's
+	// upgrade hung on a gateway that ran the target, because its link
+	// member had no version.
+	if m, _ := orch.LookupMember("w-1"); m.Version != version.Version || m.Arch != goruntime.GOARCH || m.FSMOpsVersion != fsmOpsVersion {
+		t.Fatalf("w-1 on the orchestrator = %+v, want version %q, arch %q, ops %d", m, version.Version, goruntime.GOARCH, fsmOpsVersion)
 	}
 	target, err := orch.SelectPlacement(capacity.Request{CPU: 1, MemoryMB: 256, Runtime: "docker"})
 	if err != nil || target.NodeID != "w-1" || target.APIURL != wcfg.SelfAPIAdvertiseURL {

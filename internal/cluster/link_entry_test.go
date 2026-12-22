@@ -2,11 +2,13 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/capacity"
 )
 
 // linkCellRig is one orchestrator node serving its internal API, a
@@ -431,7 +434,7 @@ func TestLinkSyncRefusesWrongNode(t *testing.T) {
 
 // cleanLinkAddrs keeps only well-formed addresses: the orchestrator writes
 // them in placement records the data plane's gateways route by.
-func TestCleanLinkAddrs(t *testing.T) {
+func TestCleanLinkMember(t *testing.T) {
 	long := "http://h" + strings.Repeat("a", linkAddrMax) + ":1"
 	for _, tc := range []struct {
 		api, dp, wantAPI, wantDP string
@@ -450,9 +453,58 @@ func TestCleanLinkAddrs(t *testing.T) {
 		{api: "http://%zz"},
 		{},
 	} {
-		got := cleanLinkAddrs(LinkMember{NodeID: "w-1", Role: config.NodeRoleWorker, APIURL: tc.api, DataPlaneHost: tc.dp})
-		if got.APIURL != tc.wantAPI || got.DataPlaneHost != tc.wantDP || got.NodeID != "w-1" || got.Role != config.NodeRoleWorker {
-			t.Errorf("cleanLinkAddrs(%q, %q) = %+v, want %q, %q", tc.api, tc.dp, got, tc.wantAPI, tc.wantDP)
+		// The public host follows the data-plane host's rule.
+		got := cleanLinkMember(LinkMember{NodeID: "w-1", Role: config.NodeRoleWorker, APIURL: tc.api, DataPlaneHost: tc.dp, PublicHost: tc.dp})
+		if got.APIURL != tc.wantAPI || got.DataPlaneHost != tc.wantDP || got.PublicHost != tc.wantDP || got.NodeID != "w-1" || got.Role != config.NodeRoleWorker {
+			t.Errorf("cleanLinkMember(%q, %q) = %+v, want %q, %q", tc.api, tc.dp, got, tc.wantAPI, tc.wantDP)
+		}
+	}
+
+	// The gossip facts: kept when well formed, each bad one dropped alone.
+	good := LinkMember{NodeID: "w-1", Role: config.NodeRoleWorker, NodeName: " worker one ", FSMOpsVersion: 31,
+		PATScope: "host", Version: " v0.7.13 ", Arch: "arm64", Restarting: true}
+	got := cleanLinkMember(good)
+	want := LinkMember{NodeID: "w-1", Role: config.NodeRoleWorker, NodeName: "worker one", FSMOpsVersion: 31,
+		PATScope: "host", Version: "v0.7.13", Arch: "arm64", Restarting: true}
+	if got != want {
+		t.Fatalf("good facts = %+v, want %+v", got, want)
+	}
+	bad := LinkMember{NodeID: "w-1", Role: config.NodeRoleWorker, NodeName: "w\x00", FSMOpsVersion: -4,
+		PATScope: "a\nb", Version: strings.Repeat("v", linkTextMax+1), Arch: "arm\x7f", Restarting: true}
+	got = cleanLinkMember(bad)
+	if got != (LinkMember{NodeID: "w-1", Role: config.NodeRoleWorker, Restarting: true}) {
+		t.Fatalf("bad facts = %+v, want each dropped", got)
+	}
+	if v := strings.Repeat("v", linkTextMax); cleanLinkMember(LinkMember{Version: v}).Version != v {
+		t.Fatal("a version of exactly linkTextMax bytes dropped")
+	}
+}
+
+// A member goes through the link and back with every gossip fact the
+// orchestrator reads, at the link address; the addresses it never dials
+// and capacity stay behind. The BYOC lab's rollout hung on a B gateway
+// that ran the target: its link member had no Version.
+func TestLinkMemberRoundTrip(t *testing.T) {
+	m := Member{NodeID: "w-1", NodeName: "worker one", Role: config.NodeRoleWorker, APIURL: "http://10.1.0.4:21212",
+		DataPlaneHost: "10.1.0.4", PublicHost: "w-1.cell.example", FSMOpsVersion: 31, PATScope: "host",
+		Version: "v0.7.13", Arch: "arm64", Restarting: true,
+		RaftAddr: "10.1.0.4:7000", GossipAddr: "10.1.0.4:7946", InternalURL: "https://10.1.0.4:7002",
+		Alive: true, Voter: true, Leader: true, CapacityStale: true, CapacityUpdatedUnix: 9,
+		Capacity: capacity.Snapshot{AvailableCPU: 8}}
+	got := linkMemberOf(m).member(linkInternalURL("w-1"), false)
+	want := Member{NodeID: "w-1", NodeName: "worker one", Role: config.NodeRoleWorker, APIURL: "http://10.1.0.4:21212",
+		DataPlaneHost: "10.1.0.4", PublicHost: "w-1.cell.example", FSMOpsVersion: 31, PATScope: "host",
+		Version: "v0.7.13", Arch: "arm64", Restarting: true, InternalURL: linkInternalURL("w-1")}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("round trip = %+v\nwant %+v", got, want)
+	}
+	b, err := json.Marshal(linkMemberOf(m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"7000", "7946", "7002", "capacity", "voter", "leader"} {
+		if strings.Contains(string(b), leak) {
+			t.Fatalf("report carries %q: %s", leak, b)
 		}
 	}
 }
