@@ -1,0 +1,67 @@
+# BYOC lab: the split on one machine
+
+This lab proves milestone M1 of `plans/managed-sandbox-plane.md`: "the
+split works with only outbound 443, on one laptop". It runs two kind
+clusters on Docker. It costs nothing and touches no cloud.
+
+- **Cell A** is Aerol's side. It runs only the orchestrator: three
+  servers, installed with `cluster.orchestrator.controlOnly.enabled`.
+- **Cell B** is the customer's side. It runs the gateways and workers,
+  installed with `cluster.orchestrator.remote`.
+- **Three forwarders** (`edge.py`) stand in for Aerol's edge. Each listens
+  on port 443 and passes bytes, untouched, to one of A's ports: the link,
+  the join and the API.
+- **A firewall on B's nodes** (iptables chain `BYOC-LAB`) stands in for
+  the customer's firewall. Out of B go only replies, DNS and TCP 443.
+  Nothing goes to A's nodes at all. So the only way from B to A is 443
+  through the forwarders.
+
+```
+kind cluster A                     kind Docker network          kind cluster B
+servers x3, :7443 link  <- NodePort <- byoc-edge-link :443 <- gateways (link)
+            :7003 join  <- NodePort <- byoc-edge-join :443 <- setup (remote join)
+            :21212 API  <- NodePort <- byoc-edge-api  :443 <- B's operator
+                                                              workers -> a gateway
+```
+
+## Run it
+
+You need Docker, kind, kubectl, curl, python3 and Helm 3.8 or later.
+Give Docker about 4 CPUs and 8 GiB of memory.
+
+```
+HELM=/path/to/helm integration-tests/byoc-lab/lab.sh /tmp/byoc-lab up check
+integration-tests/byoc-lab/lab.sh /tmp/byoc-lab upgrade
+integration-tests/byoc-lab/lab.sh /tmp/byoc-lab down
+```
+
+The first argument is a state folder. It holds each cluster's own
+kubeconfig (never `~/.kube/config`), the Go build cache and `lab.txt`,
+which lists each step as PASS, FAIL or NOT RUN. The script exits non-zero
+when any step fails.
+
+## What each step checks
+
+| Step | Passes when |
+|---|---|
+| `up` | Both cells say Ready. B's operator reached A only through the API forwarder, with a token made on A. |
+| `only443` | A pod in B reaches A's link, join and API through the forwarders on 443, and reaches none of A's own ports. The link forwarder logged the gateways' connections. |
+| `members` | A lists every B gateway and worker as alive. |
+| `create-exec` | A sandbox made through a B gateway runs a command. |
+| `failover` | A create works after A's Raft leader pod is deleted, and again after a B gateway pod is deleted. |
+| `drain` | A worker holding a sandbox is decommissioned through the link. It leaves, B is Ready again, and a create works. |
+| `previews` | NOT RUN. A preview URL needs the edge on B's gateways (Phase 6). |
+| `upgrade` | A second build. Only A's `spec.version` is raised. A's servers and B's nodes both move to it. B, still asking for the old version, rolls nothing back. |
+
+`check` runs every step but `upgrade`, which builds a second set of
+images and takes longer.
+
+## What it does not prove
+
+- **Real network paths.** The forwarders and the firewall are local
+  stand-ins. The paid spike (plan Phase 1 item 0) measures a real
+  cross-cloud link.
+- **The enrollment service.** B's operator uses an admin token made on A.
+  Phase 5 replaces it with a scoped enrollment credential.
+- **TLS on the API.** The lab's API forwarder passes plain HTTP, so B's
+  install sets `insecureAPI: true`. Aerol's real API entry serves HTTPS.
