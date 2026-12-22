@@ -880,6 +880,40 @@ spec:
                   - name
                   type: object
                 type: array
+              releaseImages:
+                description: |-
+                  ReleaseImages are the release images by digest, for each version
+                  the cluster runs or rolls out to. The operator resolves a version's
+                  tags once and every pod it makes or swaps to that version runs these
+                  digests, so a tag moved mid-rollout changes nothing.
+                items:
+                  description: |-
+                    ReleaseImages is one version's release images in one registry, by
+                    digest.
+                  properties:
+                    digests:
+                      additionalProperties:
+                        type: string
+                      description: |-
+                        Digests maps each release image (aerolvm, aerolvm-edge,
+                        aerolvm-runtime) to the digest (sha256:...) its tag named when the
+                        operator resolved it.
+                      type: object
+                    registry:
+                      type: string
+                    signatureChecked:
+                      description: |-
+                        SignatureChecked says the operator checked each digest's release
+                        signature before it recorded them.
+                      type: boolean
+                    version:
+                      type: string
+                  required:
+                  - digests
+                  - registry
+                  - version
+                  type: object
+                type: array
               rollout:
                 description: Rollout is AerolVM's own upgrade record, when one exists.
                 properties:

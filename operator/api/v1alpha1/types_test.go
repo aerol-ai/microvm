@@ -25,7 +25,8 @@ func TestDeepCopies(t *testing.T) {
 			Edge:        EdgeSpec{IssuerRef: &IssuerRef{Kind: "ClusterIssuer", Name: "i"}},
 			Security:    SecuritySpec{ExternalCA: &ExternalCASpec{}},
 		},
-		Status: AerolClusterStatus{Rollout: &RolloutStatus{ID: "r"}, Conditions: []metav1.Condition{{Type: "Ready"}}},
+		Status: AerolClusterStatus{Rollout: &RolloutStatus{ID: "r"}, Conditions: []metav1.Condition{{Type: "Ready"}},
+			ReleaseImages: []ReleaseImages{{Version: "v1.0.0", Registry: "r", Digests: map[string]string{"aerolvm": "sha256:a"}}}},
 	}
 	cp := c.DeepCopy()
 	if !reflect.DeepEqual(c, cp) {
@@ -35,7 +36,9 @@ func TestDeepCopies(t *testing.T) {
 	cp.Spec.WorkerPools[0].Runtimes[0] = "changed"
 	*cp.Spec.Servers.Storage.StorageClassName = "changed"
 	cp.Spec.WorkerPools[0].AgentCPU.Add(resource.MustParse("1"))
-	if c.Spec.Zones[0] != "a" || c.Spec.WorkerPools[0].Runtimes[0] != "gvisor" || class != "gp3" || cpu.String() != "1" {
+	cp.Status.ReleaseImages[0].Digests["aerolvm"] = "changed"
+	if c.Spec.Zones[0] != "a" || c.Spec.WorkerPools[0].Runtimes[0] != "gvisor" || class != "gp3" || cpu.String() != "1" ||
+		c.Status.ReleaseImages[0].Digests["aerolvm"] != "sha256:a" {
 		t.Fatal("the copy shares memory with the original")
 	}
 	n := &AerolNode{Status: AerolNodeStatus{Decommission: &DecommissionStatus{Moved: 1}, Conditions: []metav1.Condition{{Type: "X"}}}}

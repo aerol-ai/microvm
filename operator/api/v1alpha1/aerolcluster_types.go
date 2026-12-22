@@ -358,6 +358,12 @@ type AerolClusterStatus struct {
 	// Rollout is AerolVM's own upgrade record, when one exists.
 	// +optional
 	Rollout *RolloutStatus `json:"rollout,omitempty"`
+	// ReleaseImages are the release images by digest, for each version
+	// the cluster runs or rolls out to. The operator resolves a version's
+	// tags once and every pod it makes or swaps to that version runs these
+	// digests, so a tag moved mid-rollout changes nothing.
+	// +optional
+	ReleaseImages []ReleaseImages `json:"releaseImages,omitempty"`
 	// PoolDecommission is each worker pool's decommission settings as the
 	// operator last saw them in the spec. A pool removed from the spec still
 	// has workers to decommission, and they keep its settings, the
@@ -382,6 +388,21 @@ type PoolDecommission struct {
 type TierStatus struct {
 	Ready   int32 `json:"ready"`
 	Desired int32 `json:"desired"`
+}
+
+// ReleaseImages is one version's release images in one registry, by
+// digest.
+type ReleaseImages struct {
+	Version  string `json:"version"`
+	Registry string `json:"registry"`
+	// Digests maps each release image (aerolvm, aerolvm-edge,
+	// aerolvm-runtime) to the digest (sha256:...) its tag named when the
+	// operator resolved it.
+	Digests map[string]string `json:"digests"`
+	// SignatureChecked says the operator checked each digest's release
+	// signature before it recorded them.
+	// +optional
+	SignatureChecked bool `json:"signatureChecked,omitempty"`
 }
 
 // RolloutStatus mirrors the leader's rollout record.
