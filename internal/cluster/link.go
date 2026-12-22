@@ -51,6 +51,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -283,6 +284,35 @@ func linkReason(err error) string {
 	return s
 }
 
+// linkDeadlineConn is a yamux stream that reports a passed deadline the
+// way a TCP conn does: os.ErrDeadlineExceeded, a timeout that is also
+// temporary. yamux's own ErrTimeout is not temporary, and crypto/tls keeps
+// any read error that is not as the connection's error for good. So with
+// yamux's error, http.Server's habit of ending its background read with a
+// deadline in the past (connReader.abortPendingRead) killed every TLS
+// connection over the link after its first request: every call paid a new
+// stream and a new mTLS handshake, and a POST sent on a connection the
+// server was closing lost its answer (the BYOC lab: about one create in
+// five failed with "may have run, and its answer was lost: EOF").
+type linkDeadlineConn struct{ net.Conn }
+
+func (c linkDeadlineConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	return n, linkDeadlineError(err)
+}
+
+func (c linkDeadlineConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	return n, linkDeadlineError(err)
+}
+
+func linkDeadlineError(err error) error {
+	if err == yamux.ErrTimeout {
+		return os.ErrDeadlineExceeded
+	}
+	return err
+}
+
 // linkStreamConn is the opener's side of a stream. Its first Read takes the
 // acceptor's status line off the stream before any payload, so a refusal
 // comes back as a LinkRefusedError.
@@ -360,7 +390,7 @@ func (s *linkSession) open(ctx context.Context, kind, arg string) (net.Conn, err
 	}
 	_ = stream.SetWriteDeadline(time.Time{})
 	linkStreamsOpened.Add(1)
-	return &linkStreamConn{Conn: stream}, nil
+	return &linkStreamConn{Conn: linkDeadlineConn{stream}}, nil
 }
 
 // linkRegistry holds the open sessions by peer node id. A peer holds at
@@ -494,7 +524,7 @@ func (d *linkStreamServer) serve(ctx context.Context, s *linkSession) {
 		}
 		go func() {
 			defer func() { <-slots }()
-			d.handle(ctx, s.peerID, stream)
+			d.handle(ctx, s.peerID, linkDeadlineConn{stream})
 		}()
 	}
 }
