@@ -366,6 +366,8 @@ up() {
   need docker; need kind; need kubectl; need curl; need python3; need "$helm"
   "$helm" version --template '{{.Version}}' | grep -Eq '^v3\.([89]|[1-9][0-9])\.' || die "needs Helm 3.8 or later (HELM=...)"
   : >"$report"
+  # A new cell A has a new admin token: never use the last run's.
+  rm -f "$sd/auth"
   build_images "$tag"
   make_cluster "$A" 0
   make_cluster "$B" 2 "$b_pods" "$b_services"
@@ -559,6 +561,7 @@ check_upgrade() {
 down() {
   local c n
   for n in link join api; do docker rm -f "byoc-edge-$n" >/dev/null 2>&1 || true; done
+  rm -f "$sd/auth"
   for c in "$A" "$B"; do
     kind get clusters 2>/dev/null | grep -qx "$c" && kind delete cluster --name "$c"
   done
