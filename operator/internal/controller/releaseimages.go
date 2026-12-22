@@ -32,9 +32,10 @@ import (
 // The record is kept in status, which only the operator writes (its own
 // subresource), and read again after a restart: a record is never resolved
 // twice, so one rollout never mixes two digests for one tag. A Verifier,
-// when one is set, checks each digest's release signature before it is
-// recorded. None is built in yet (no cosign keyless verifier is linked
-// into the operator); until one is, the digests are pinned, not proved.
+// when one is set, checks each digest against the release before it is
+// recorded: the operator's is internal/imagelist, which reads the
+// release's image list signed with the release key, so a digest that tag
+// names but the release never pushed is refused.
 //
 // A cluster whose images are pulled with pullPolicy Never is left on tags:
 // its machines run what was loaded onto them (kind, dev builds), and the
@@ -58,8 +59,8 @@ type ImageResolver interface {
 
 // ImageVerifier checks a release image's signature.
 type ImageVerifier interface {
-	// Verify checks that image (registry/name@digest) carries a signature
-	// AerolVM's release workflow made at version (release.CheckSigner).
+	// Verify checks that image (registry/name@digest) is the one AerolVM's
+	// release workflow pushed for version.
 	Verify(ctx context.Context, image, version string, logins registry.Logins) error
 }
 

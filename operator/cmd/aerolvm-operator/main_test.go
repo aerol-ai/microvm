@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"github.com/aerol-ai/microvm/operator/internal/controller"
+	"github.com/aerol-ai/microvm/operator/internal/imagelist"
 )
 
 func TestParse(t *testing.T) {
@@ -27,12 +28,59 @@ func TestParse(t *testing.T) {
 	if o.nodeConcurrency != controller.DefaultNodeConcurrency {
 		t.Fatalf("node concurrency %d", o.nodeConcurrency)
 	}
-	// Release images run by digest unless the operator is told otherwise.
-	if p := imagePins(o); !o.pinDigests || p == nil || p.Resolver == nil || p.Verifier != nil {
+	// Release images run by digest, each checked against GitHub's signed
+	// image list, unless the operator is told otherwise.
+	if p := imagePins(o); !o.pinDigests || p == nil || p.Resolver == nil {
 		t.Fatalf("pins = %+v (pin-image-digests %v)", p, o.pinDigests)
+	} else if v, ok := p.Verifier.(*imagelist.Verifier); !ok || v.BaseURL != imagelist.DefaultBaseURL {
+		t.Fatalf("verifier = %#v", p.Verifier)
 	}
-	if o, err = parse([]string{"--namespace", "a", "--pin-image-digests=false"}); err != nil || o.pinDigests || imagePins(o) != nil {
-		t.Fatalf("--pin-image-digests=false: %+v %v", o, err)
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		pins     bool   // imagePins is not nil
+		verifier string // the verifier's BaseURL; "" is no verifier
+		bad      bool   // parse refuses it
+	}{
+		{name: "pinning off turns the check off", args: []string{"--pin-image-digests=false"}},
+		{name: "pinning off, check left on", args: []string{"--pin-image-digests=false", "--verify-image-signatures=true"}},
+		{name: "check off, still pinned", args: []string{"--verify-image-signatures=false"}, pins: true},
+		{name: "mirror", args: []string{"--release-url", "https://mirror.example/aerolvm/releases/"}, pins: true, verifier: "https://mirror.example/aerolvm/releases"},
+		{name: "plain http mirror", args: []string{"--release-url", "http://10.0.0.5:8080"}, pins: true, verifier: "http://10.0.0.5:8080"},
+		{name: "upper-case scheme", args: []string{"--release-url", "HTTPS://mirror.example//"}, pins: true, verifier: "HTTPS://mirror.example"},
+		{name: "empty", args: []string{"--release-url", ""}, bad: true},
+		{name: "relative", args: []string{"--release-url", "mirror.example/releases"}, bad: true},
+		{name: "no host", args: []string{"--release-url", "https:///releases"}, bad: true},
+		{name: "other scheme", args: []string{"--release-url", "ftp://mirror.example/releases"}, bad: true},
+		{name: "credentials", args: []string{"--release-url", "https://user:pass@mirror.example/releases"}, bad: true},
+		{name: "query", args: []string{"--release-url", "https://mirror.example/releases?token=x"}, bad: true},
+		{name: "fragment", args: []string{"--release-url", "https://mirror.example/releases#x"}, bad: true},
+		{name: "not a URL", args: []string{"--release-url", "https://mirror example/%zz"}, bad: true},
+		{name: "checked with verification off", args: []string{"--verify-image-signatures=false", "--release-url", "mirror"}, bad: true},
+	} {
+		o, err := parse(append([]string{"--namespace", "a"}, tc.args...))
+		if tc.bad {
+			if err == nil || !strings.Contains(err.Error(), "--release-url") {
+				t.Errorf("%s: parse = %v, want a --release-url error", tc.name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: parse: %v", tc.name, err)
+			continue
+		}
+		p := imagePins(o)
+		if (p != nil) != tc.pins {
+			t.Errorf("%s: pins = %+v, want pins %v", tc.name, p, tc.pins)
+			continue
+		}
+		got := ""
+		if p != nil && p.Verifier != nil {
+			got = p.Verifier.(*imagelist.Verifier).BaseURL
+		}
+		if got != tc.verifier {
+			t.Errorf("%s: verifier base %q, want %q", tc.name, got, tc.verifier)
+		}
 	}
 	o, err = parse([]string{"--namespace", "a", "--worker-namespace", "b", "--leader-elect=false", "--node-concurrency", "4"})
 	if err != nil || o.workerNamespace != "b" || o.leaderElect || o.nodeConcurrency != 4 {

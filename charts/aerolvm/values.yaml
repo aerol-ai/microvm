@@ -858,6 +858,19 @@ cluster:
     # the operator can use, or false here. false: pods run tags. With
     # image.pullPolicy Never the pods run tags anyway.
     pinImageDigests: true
+    # Before it pins a version, the operator checks each digest against
+    # the release's image list, signed with the release key
+    # (release-images.json and .sig): a version whose list is missing,
+    # badly signed or names another digest gets no pods and no upgrade.
+    # false is the off switch: digests are still pinned, not checked.
+    # Releases made before the list have none, so running or rolling back
+    # to one needs false. Nothing is checked with pinImageDigests false.
+    verifyImageSignatures: true
+    # Where the operator fetches the list, as
+    # <releaseURL>/<version>/release-images.json and .sig. Behind a mirror
+    # with only outbound 443 to it, host the two files there and point this
+    # at it. An http or https URL, no credentials.
+    releaseURL: https://github.com/aerol-ai/microvm/releases/download
     resources:
       requests: { cpu: 100m, memory: 128Mi }
       limits: { cpu: 500m, memory: 512Mi }

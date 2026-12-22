@@ -3,7 +3,8 @@
 // Kubernetes client libraries, and a flaw in them is reported against the
 // aerolvm-operator image only (eng review D1). It talks to AerolVM only
 // through its admin API; from the main module it imports the wire types in
-// pkg/ and nothing in internal/.
+// pkg/, and from internal/ only releasesig, the release key's check, so it
+// trusts the one key file the nodes trust (G9).
 module github.com/aerol-ai/microvm/operator
 
 go 1.26.12
