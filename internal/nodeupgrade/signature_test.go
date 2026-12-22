@@ -159,6 +159,42 @@ func TestUpgradeRefusesFilesTheReleaseDidNotSign(t *testing.T) {
 	}
 }
 
+// SB_UPGRADE_ALLOW_UNSIGNED=true in the node's env files lets a dev or
+// test fleet upgrade its own builds over the API, where no request can
+// carry --allow-unsigned; only the exact value "true" turns the check off.
+func TestNodeSettingAllowsUnsignedUpgrades(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{{"true", true}, {"TRUE", true}, {"1", false}, {"yes", false}, {"", false}} {
+		dir := t.TempDir()
+		env := filepath.Join(dir, "sandboxd.env")
+		writeFile(t, env, []byte("SB_UPGRADE_ALLOW_UNSIGNED="+tc.value+"\n"))
+		p, err := ResolvePaths(env, func(string) string { return "" }, nil)
+		if err != nil || p.AllowUnsigned != tc.want {
+			t.Errorf("%q: AllowUnsigned = %v, %v", tc.value, p.AllowUnsigned, err)
+		}
+	}
+
+	testKey(t)
+	r := newRig(t, newRelease("v0.6.11"))
+	next := newRelease("v0.6.12")
+	req := r.from(next)
+	req.AllowUnsigned = false
+	if _, err := r.u.Run(context.Background(), req); !errors.Is(err, ErrUnsigned) || !strings.Contains(err.Error(), "SB_UPGRADE_ALLOW_UNSIGNED=true") {
+		t.Fatalf("unsigned without the setting = %v", err)
+	}
+	r.u.Paths.AllowUnsigned = true
+	req.Op = "again"
+	if _, err := r.u.Run(context.Background(), req); err != nil {
+		t.Fatalf("Run: %v\n%s", err, r.out)
+	}
+	r.assertInstalled(next, next.caddy)
+	if !strings.Contains(r.out.String(), "SB_UPGRADE_ALLOW_UNSIGNED=true on this node") {
+		t.Fatalf("output:\n%s", r.out)
+	}
+}
+
 // A rollback that puts back this node's own previous files needs no
 // release signature: the node ran them before. Any other file does.
 func TestRollbackToOwnFilesNeedsNoSignature(t *testing.T) {

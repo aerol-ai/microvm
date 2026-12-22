@@ -119,7 +119,7 @@ func TestUpgradeGateUpgradeNodeScript(t *testing.T) {
 	}
 	args, _ := os.ReadFile(filepath.Join(dir, "args.log"))
 	lines := strings.Split(strings.TrimSpace(string(args)), "\n")
-	wantUp := "upgrade node itest-abc --from " + stage + " --sha256 sandboxd_linux_amd64=aaa --sha256 toolboxd_linux_amd64=bbb --allow-unversioned -o json"
+	wantUp := "upgrade node itest-abc --from " + stage + " --sha256 sandboxd_linux_amd64=aaa --sha256 toolboxd_linux_amd64=bbb --allow-unversioned --allow-unsigned -o json"
 	if len(lines) != 3 || lines[0] != wantUp || lines[1] != wantUp || lines[2] != "upgrade node v0.6.11 --rollback -o json" {
 		t.Fatalf("upgrader calls:\n%s", args)
 	}

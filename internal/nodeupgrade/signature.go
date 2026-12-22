@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/releasesig"
+	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
 // The release signature (plans/managed-sandbox-plane.md Phase 0 G9). Every
@@ -32,19 +33,21 @@ import (
 //
 // The check runs before anything is staged, so no file of an unsigned
 // release is ever written to the node, let alone run (checkStagedVersion
-// runs the staged sandboxd). Two cases need no release signature:
+// runs the staged sandboxd). Three cases need no release signature:
 //   - a rollback that puts back only this node's own *.prev files: the
 //     files the last upgrade replaced, which this node ran before;
 //   - --allow-unsigned, which only a person at the node's shell can give
-//     (Request.AllowUnsigned): dev and test builds have no signature.
+//     (Request.AllowUnsigned): dev and test builds have no signature;
+//   - SB_UPGRADE_ALLOW_UNSIGNED=true in the node's env files
+//     (Paths.AllowUnsigned), for a dev or test fleet that upgrades its own
+//     builds over the API. Only who can write /etc/sandboxd sets it; no
+//     API request can.
 
 // signedChecksumsNames are checksums.txt and its signature: the two files a
 // request may name besides the ones it installs.
 var signedChecksumsNames = []string{releasesig.ChecksumsName, releasesig.ChecksumsSigName}
 
-func isSignedChecksumsFile(name string) bool {
-	return name == releasesig.ChecksumsName || name == releasesig.ChecksumsSigName
-}
+func isSignedChecksumsFile(name string) bool { return upgradewire.IsSignedChecksumsFile(name) }
 
 // ErrUnsigned is a request whose files the release signature does not
 // cover: no signature, a bad one, or a hash it does not give.
@@ -60,6 +63,10 @@ func (u *Upgrader) checkReleaseSignature(ctx context.Context, st *State, req Req
 	}
 	if req.AllowUnsigned {
 		u.logf("WARNING: --allow-unsigned: the files are not checked against a release signature")
+		return nil
+	}
+	if u.Paths.AllowUnsigned {
+		u.logf("WARNING: SB_UPGRADE_ALLOW_UNSIGNED=true on this node: the files are not checked against a release signature")
 		return nil
 	}
 	if req.Rollback && ownPrevFiles(st) {
@@ -162,7 +169,8 @@ func (u *Upgrader) readReleaseFile(ctx context.Context, req Request, name string
 		from = filepath.Join(req.From, name)
 		r, err = os.Open(from)
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, from, fmt.Errorf("%s is not in %s: a release from before signed checksums, or a build that is not a release (sudo sandboxd upgrade node --allow-unsigned installs one by hand)", name, req.From)
+			return nil, from, fmt.Errorf("%s is not in %s: a release from before signed checksums, or a build that is not a release "+
+				"(for a dev or test build: sudo sandboxd upgrade node --allow-unsigned on the node, or SB_UPGRADE_ALLOW_UNSIGNED=true in its env file)", name, req.From)
 		}
 	} else {
 		from = u.Paths.ReleaseURL + "/" + url.PathEscape(req.Version) + "/" + url.PathEscape(name)
