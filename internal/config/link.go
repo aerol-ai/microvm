@@ -123,6 +123,11 @@ func (c Config) OrchestratorRemote() bool { return c.ClusterOrchestratorRemote }
 // routes; false only with SB_CLUSTER_SERVE_SANDBOX_ROUTES=false (D5).
 func (c Config) ServesSandboxRoutes() bool { return !c.ClusterNoSandboxRoutes }
 
+// MaxLinkLanes bounds SB_CLUSTER_LINK_LANES. It matches
+// cluster.MaxLinkLanes (the config package cannot import cluster);
+// TestLinkLanesBoundMatches keeps the two equal.
+const MaxLinkLanes = 16
+
 // loadLinkConfig reads the link settings after the node roles are known.
 func (cfg *Config) loadLinkConfig() error {
 	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("SB_CLUSTER_ORCHESTRATOR"))); v {
@@ -137,6 +142,14 @@ func (cfg *Config) loadLinkConfig() error {
 	cfg.ClusterLinkEndpoints = nil
 	if raw := strings.TrimSpace(os.Getenv("SB_CLUSTER_LINK_ENDPOINTS")); raw != "" {
 		cfg.ClusterLinkEndpoints = strings.Split(raw, ",")
+	}
+	cfg.ClusterLinkLanes = 0
+	if raw := strings.TrimSpace(os.Getenv("SB_CLUSTER_LINK_LANES")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			return fmt.Errorf("SB_CLUSTER_LINK_LANES must be a whole number from 1 to %d, got %q", MaxLinkLanes, raw)
+		}
+		cfg.ClusterLinkLanes = n
 	}
 	cfg.ClusterOrchestratorFile = strings.TrimSpace(os.Getenv("SB_CLUSTER_ORCHESTRATOR_FILE"))
 	cfg.ClusterLinkEntryListenAddr = getEnv("SB_CLUSTER_LINK_ENTRY_LISTEN", DefaultLinkEntryListenAddr)
@@ -173,6 +186,14 @@ func (cfg *Config) validateLinkConfig() error {
 			return fmt.Errorf("SB_CLUSTER_LINK_ENDPOINTS: %w", err)
 		}
 		cfg.ClusterLinkEndpoints = eps
+	}
+	if cfg.ClusterLinkLanes != 0 {
+		if cfg.ClusterLinkListenAddr == "" {
+			return errors.New("SB_CLUSTER_LINK_LANES needs SB_CLUSTER_LINK_LISTEN: it is how many link sessions this orchestrator node takes from each gateway")
+		}
+		if cfg.ClusterLinkLanes < 1 || cfg.ClusterLinkLanes > MaxLinkLanes {
+			return fmt.Errorf("SB_CLUSTER_LINK_LANES must be from 1 to %d, got %d", MaxLinkLanes, cfg.ClusterLinkLanes)
+		}
 	}
 	if cfg.ClusterNoSandboxRoutes {
 		// A worker owns sandboxes and takes the calls forwarded to them; a

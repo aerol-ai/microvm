@@ -2249,6 +2249,10 @@ type Config struct {
 	ClusterOrchestratorFile    string
 	ClusterLinkEntryListenAddr string
 	ClusterLinkEndpoints       []string
+	// ClusterLinkLanes, SB_CLUSTER_LINK_LANES on an orchestrator node, is
+	// how many link sessions one gateway may hold to it (1 to
+	// MaxLinkLanes); 0 means the cluster package's default, 4.
+	ClusterLinkLanes int
 	// ClusterNoSandboxRoutes is SB_CLUSTER_SERVE_SANDBOX_ROUTES=false: an
 	// orchestrator node that serves no sandbox route (D5). Stored the
 	// other way round so a Config built in code serves them, as before.

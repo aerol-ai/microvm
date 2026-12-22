@@ -297,7 +297,7 @@ func TestLinkClientRefusesNonOrchestrator(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			if _, err := c.dial(context.Background(), ln.Addr().String(), ""); err == nil || !strings.Contains(err.Error(), "presents role") {
+			if _, err := c.dial(context.Background(), ln.Addr().String(), linkTarget{}); err == nil || !strings.Contains(err.Error(), "presents role") {
 				t.Fatalf("dial to a %s = %v, want a role refusal", imposter, err)
 			}
 			if len(c.Linked()) != 0 {
@@ -693,7 +693,7 @@ func TestLinkBadPeers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if _, err := c.dial(context.Background(), dead, ""); err == nil {
+	if _, err := c.dial(context.Background(), dead, linkTarget{}); err == nil {
 		t.Fatal("dial to a closed port succeeded")
 	}
 }
@@ -831,7 +831,7 @@ func TestLinkAimedDials(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = probe.Close() })
 	before, missesBefore := linkRefusals("aimed_elsewhere"), linkAimMisses.Value()
-	if _, err := probe.dial(context.Background(), addr, "orch-2"); !errors.Is(err, errLinkAimMissed) {
+	if _, err := probe.dial(context.Background(), addr, linkTarget{id: "orch-2"}); !errors.Is(err, errLinkAimMissed) {
 		t.Fatalf("dial aimed at orch-2 through orch-1 = %v, want a miss", err)
 	}
 	linkWait(t, "the refusal counted", func() bool { return linkRefusals("aimed_elsewhere") == before+1 })
@@ -841,7 +841,7 @@ func TestLinkAimedDials(t *testing.T) {
 	if linkAimMisses.Value() != missesBefore {
 		t.Fatal("dial counted a miss; the loop counts them")
 	}
-	sess, err := probe.dial(context.Background(), addr, "orch-1")
+	sess, err := probe.dial(context.Background(), addr, linkTarget{id: "orch-1"})
 	if err != nil || sess.peerID != "orch-1" || sess.endpoint != addr {
 		t.Fatalf("dial aimed at orch-1 = %+v, %v", sess, err)
 	}
@@ -861,7 +861,7 @@ func TestLinkAimedDials(t *testing.T) {
 			go func() { _ = c.(*tls.Conn).Handshake(); _, _ = io.Copy(io.Discard, c) }()
 		}
 	}()
-	if _, err := probe.dial(context.Background(), ln.Addr().String(), "orch-2"); !errors.Is(err, errLinkAimMissed) || !strings.Contains(err.Error(), `reached "orch-1"`) {
+	if _, err := probe.dial(context.Background(), ln.Addr().String(), linkTarget{id: "orch-2"}); !errors.Is(err, errLinkAimMissed) || !strings.Contains(err.Error(), `reached "orch-1"`) {
 		t.Fatalf("aimed dial to a server that ignores aims = %v", err)
 	}
 }
@@ -897,26 +897,26 @@ func TestLinkClientCoverBookkeeping(t *testing.T) {
 		t.Fatal("an endpoint before Start")
 	}
 	// No answer yet: a loop dials unaimed, then back to its last node.
-	if target, ok := c.aim(""); !ok || target != "" {
-		t.Fatalf("first aim = %q, %v", target, ok)
+	if target, ok := c.aim(linkTarget{}); !ok || target != (linkTarget{}) {
+		t.Fatalf("first aim = %+v, %v", target, ok)
 	}
-	if target, ok := c.aim("orch-2"); !ok || target != "orch-2" {
-		t.Fatalf("aim before an answer = %q, %v", target, ok)
+	if target, ok := c.aim(linkTarget{id: "orch-2"}); !ok || target != (linkTarget{id: "orch-2"}) {
+		t.Fatalf("aim before an answer = %+v, %v", target, ok)
 	}
 	c.infos.put(LinkInfo{NodeID: "orch-1", Servers: []LinkMember{{NodeID: "orch-1"}, {NodeID: "orch-2"}}}, time.Now())
-	if target, ok := c.aim("orch-2"); !ok || target != "orch-2" {
-		t.Fatalf("aim back at the last node = %q, %v", target, ok)
+	if target, ok := c.aim(linkTarget{id: "orch-2"}); !ok || target != (linkTarget{id: "orch-2"}) {
+		t.Fatalf("aim back at the last node = %+v, %v", target, ok)
 	}
-	if target, ok := c.aim(""); !ok || target != "orch-1" {
-		t.Fatalf("second loop = %q, %v; want the other node", target, ok)
+	if target, ok := c.aim(linkTarget{}); !ok || target != (linkTarget{id: "orch-1"}) {
+		t.Fatalf("second loop = %+v, %v; want the other node", target, ok)
 	}
-	if target, ok := c.aim(""); ok {
-		t.Fatalf("a third loop aimed at %q while both nodes are aimed at", target)
+	if target, ok := c.aim(linkTarget{}); ok {
+		t.Fatalf("a third loop aimed at %+v while both nodes are aimed at", target)
 	}
-	c.release("orch-1")
-	c.release("")
-	if target, ok := c.aim("gone"); !ok || target != "orch-1" {
-		t.Fatalf("after a release = %q, %v", target, ok)
+	c.release(linkTarget{id: "orch-1"})
+	c.release(linkTarget{})
+	if target, ok := c.aim(linkTarget{id: "gone"}); !ok || target != (linkTarget{id: "orch-1"}) {
+		t.Fatalf("after a release = %+v, %v", target, ok)
 	}
 
 	c.mu.Lock()

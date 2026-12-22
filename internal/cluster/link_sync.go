@@ -165,6 +165,10 @@ type LinkInfo struct {
 	NodeID   string       `json:"node_id"`
 	LeaderID string       `json:"leader_id,omitempty"`
 	Servers  []LinkMember `json:"servers"`
+	// Lanes is how many sessions the answering node takes from each
+	// gateway (link.go, lanes). A node without lanes sends none, and a
+	// gateway then keeps one session to it.
+	Lanes int `json:"lanes,omitempty"`
 }
 
 func writeLinkJSON(w io.Writer, v any) error {
@@ -381,6 +385,24 @@ func (b *linkInfoBook) drop(serverID string) {
 	b.mu.Lock()
 	delete(b.byID, serverID)
 	b.mu.Unlock()
+}
+
+// lanes is how many sessions node serverID takes, from its own latest
+// answer: 1 without one, and never more than MaxLinkLanes.
+func (b *linkInfoBook) lanes(serverID string) int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return min(max(b.byID[serverID].info.Lanes, 1), MaxLinkLanes)
+}
+
+// endLanes keeps node serverID to one session until its next answer.
+func (b *linkInfoBook) endLanes(serverID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if e, ok := b.byID[serverID]; ok {
+		e.info.Lanes = 0
+		b.byID[serverID] = e
+	}
 }
 
 // view merges the answers: every orchestrator node any answer names (the

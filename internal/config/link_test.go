@@ -50,6 +50,17 @@ func TestLinkConfigLoad(t *testing.T) {
 		t.Fatalf("endpoints with no link listener = %v", err)
 	}
 	t.Setenv("SB_CLUSTER_LINK_ENDPOINTS", "")
+	for _, bad := range []string{"0", "-2", "four", "2.5"} {
+		t.Setenv("SB_CLUSTER_LINK_LANES", bad)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_LINK_LANES must be a whole number") {
+			t.Fatalf("lanes %q = %v", bad, err)
+		}
+	}
+	t.Setenv("SB_CLUSTER_LINK_LANES", "8")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_LINK_LANES needs SB_CLUSTER_LINK_LISTEN") {
+		t.Fatalf("lanes with no link listener = %v", err)
+	}
+	t.Setenv("SB_CLUSTER_LINK_LANES", "")
 
 	// D5: a typo must not leave sandbox routes on, and true is the default.
 	t.Setenv("SB_CLUSTER_SERVE_SANDBOX_ROUTES", "nah")
@@ -90,6 +101,14 @@ func TestValidateLinkConfig(t *testing.T) {
 		{name: "link endpoints without a link listener",
 			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterLinkEndpoints: []string{"link.example:443"}},
 			wantErr: "SB_CLUSTER_LINK_ENDPOINTS needs SB_CLUSTER_LINK_LISTEN"},
+		{name: "link lanes on an orchestrator node",
+			cfg: Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterLinkListenAddr: "0.0.0.0:7443", ClusterLinkLanes: MaxLinkLanes}},
+		{name: "too many link lanes",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterLinkListenAddr: "0.0.0.0:7443", ClusterLinkLanes: MaxLinkLanes + 1},
+			wantErr: "SB_CLUSTER_LINK_LANES must be from 1 to 16"},
+		{name: "link lanes without a link listener",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterLinkLanes: 2},
+			wantErr: "SB_CLUSTER_LINK_LANES needs SB_CLUSTER_LINK_LISTEN"},
 		{name: "a bad link endpoint",
 			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterLinkListenAddr: "0.0.0.0:7443", ClusterLinkEndpoints: []string{"link.example"}},
 			wantErr: "SB_CLUSTER_LINK_ENDPOINTS: endpoint"},

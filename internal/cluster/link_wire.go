@@ -157,6 +157,7 @@ func (c *Cluster) newOrchestratorLink(cfg config.Config, ct *ClusterTLS, logger 
 			LinkStreamCall: c.internalServer.linkCallHandler(),
 			LinkStreamSync: linkSyncHandler(c.recordLinkReport, c.linkInfo),
 		},
+		Lanes:    cfg.ClusterLinkLanes,
 		OnUnlink: c.linkGatewayGone,
 		Logger:   logger,
 	})
@@ -207,7 +208,7 @@ func (c *Cluster) recordLinkReport(gw string, r LinkReport) {
 // linkInfo is the sync answer: this node, the leader and the orchestrator
 // nodes.
 func (c *Cluster) linkInfo() LinkInfo {
-	info := LinkInfo{NodeID: c.nodeID, LeaderID: c.Leader()}
+	info := LinkInfo{NodeID: c.nodeID, LeaderID: c.Leader(), Lanes: c.link.server.Lanes()}
 	for _, m := range c.gossip.currentMemberIndex().controlPlaneSnapshot() {
 		info.Servers = append(info.Servers, LinkMember{NodeID: m.NodeID, Role: m.Role})
 	}
