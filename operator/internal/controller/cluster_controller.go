@@ -84,6 +84,9 @@ type ClusterReconciler struct {
 	// Forward opens a port-forward to a pod (portforward.go), for the
 	// operator's first API token in enterprise mode (operator_token.go).
 	Forward PortForwarder
+	// Pins pins the release images by digest (releaseimages.go); nil
+	// leaves every pod on tags. The node controller must get the same.
+	Pins *ImagePins
 	// Now is the clock; tests replace it.
 	Now func() time.Time
 
@@ -173,6 +176,12 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	nodes, err := listNodes(ctx, r.Client, &c)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	// Before any node is made: its pod waits for its version's digests.
+	// A failure holds only the versions it names (CondImagesPinned); the
+	// rest of the pass goes on.
+	if err := r.pinReleaseImages(ctx, &c, nodes); err != nil {
+		logger.Info("pinning release images by digest failed; retrying", "err", err.Error())
 	}
 	if err := r.ensureServers(ctx, &c, nodes); err != nil {
 		return ctrl.Result{}, err
