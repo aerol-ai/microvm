@@ -513,7 +513,7 @@ check_failover() {
 check_drain() {
   local id owner end state rc
   id="$(create)" || { step 1 "drain: a sandbox to drain" "$id"; return; }
-  owner="$(api b GET "/cluster/placements/$id" | j "d['owner_node_id']" 2>/dev/null || true)"
+  owner="$(api b GET "/cluster/placements/$id" | j "d['owner']['node_id']" 2>/dev/null || true)"
   [[ -n "$owner" ]] || { step 1 "drain: the sandbox's worker is known" "$id"; return; }
   kb -n "$NS" annotate aerolnode "$owner" aerolvm.io/decommission=true --overwrite >/dev/null
   end=$((SECONDS + 600))
