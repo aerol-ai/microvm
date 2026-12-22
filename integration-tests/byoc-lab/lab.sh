@@ -664,22 +664,26 @@ timed() {
 # in: one per worker per push interval (5 s) keeps every lease well inside
 # its 15 s TTL.
 a_counts() {
-  local leader gw nl=0 v workers
+  local leader gw nl=0 v workers t
   leader="$(api a GET /cluster/leader | j "d['leader']" 2>/dev/null || true)"
   v="$(vars a "$leader")"
+  # The time of the leader's counters, before the gateways are read: a new
+  # gateway's API is not up for about a minute, and waiting on it must not
+  # count as push time.
+  t="$(python3 -c 'import time; print(time.time())')"
   for gw in $(kb -n "$NS" get pods -o name | sed -n 's|^pod/\(aerolvm-gateway-.*\)|\1|p'); do
     nl=$((nl + $(vars b "$gw" | j "d.get('aerolvm_cluster_agent_not_leader_total', 0)" 2>/dev/null || echo 0)))
   done
   workers="$(kb -n "$NS" get aerolnodes -o name 2>/dev/null | grep -c "/aerolvm-general-" || true)"
   [[ -n "$v" ]] || v='{}'
-  python3 -c 'import json, sys, time
+  python3 -c 'import json, sys
 d = json.loads(sys.argv[1])
-print(json.dumps({"t": time.time(), "workers": int(sys.argv[3]),
+print(json.dumps({"t": float(sys.argv[4]), "workers": int(sys.argv[3]),
     "pushes": d.get("aerolvm_cluster_capacity_pushes_total", 0),
     "refused": d.get("aerolvm_cluster_capacity_push_refused_total", 0),
     "on_demand": d.get("aerolvm_capacity_lease_on_demand_fetches_total", 0),
     "failovers": d.get("aerolvm_cluster_failover_recreate_total", 0) + d.get("aerolvm_cluster_failover_reassign_total", 0),
-    "not_leader": int(sys.argv[2])}))' "$v" "$nl" "${workers:-0}"
+    "not_leader": int(sys.argv[2])}))' "$v" "$nl" "${workers:-0}" "$t"
 }
 
 check_latency() {
