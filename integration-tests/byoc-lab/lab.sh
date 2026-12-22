@@ -206,9 +206,13 @@ helm_install() {
 }
 
 install_a() {
+  # identity: B's operator signs in with an API token made on A, and only
+  # a node with identity on takes one (the chart refuses controlOnly
+  # without it).
   cat >"$sd/values-a.yaml" <<'VALUES'
 mode: cluster
 privilegeMode: single
+identity: { enabled: true }
 cluster:
   zones: [z-a]
   servers:
@@ -322,9 +326,13 @@ enroll() {
 install_b() {
   local api join link
   api="$(node_ip byoc-edge-api)" join="$(node_ip byoc-edge-join)" link="$(node_ip byoc-edge-link)"
+  # identity: B's gateways take the API tokens made on A (their token
+  # mirror reads A's through the link). machine: the size scripts/k8s-dev.sh
+  # uses; a smaller one leaves a worker's runtime container under 1 GiB.
   cat >"$sd/values-b.yaml" <<VALUES
 mode: cluster
 privilegeMode: single
+identity: { enabled: true }
 cluster:
   zones: [z-a]
   gateways:
@@ -334,7 +342,7 @@ cluster:
   workerPools:
     - name: general
       runtimes: [runc]
-      machine: { cpu: 2, memoryGiB: 4 }
+      machine: { cpu: 4, memoryGiB: 8 }
       minWorkers: 2
       maxWorkers: 3
       headroomPercent: 0
