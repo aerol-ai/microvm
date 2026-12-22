@@ -57,22 +57,25 @@ func TestLinkAddresses(t *testing.T) {
 }
 
 func TestHookLinkDial(t *testing.T) {
-	var routed []string
+	var routed, directTo []string
 	direct := 0
 	routeErr := error(nil)
-	tr := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+	tr := &http.Transport{DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
 		direct++
+		directTo = append(directTo, addr)
 		return nil, errors.New("direct")
 	}}
 	client := &http.Client{Transport: tr}
-	hookLinkDial(client, func(_ context.Context, id string) (net.Conn, error) {
+	// w-1 is a neighbour this node reaches in its own network.
+	local := func(id string) (string, bool) { return "10.1.0.7:7002", id == "w-1" }
+	hookLinkDial(client, local, func(_ context.Context, id string) (net.Conn, error) {
 		routed = append(routed, id)
 		a, b := net.Pipe()
 		_ = b.Close()
 		return a, routeErr
 	})
-	hookLinkDial(nil, nil)                                                 // no client: no-op
-	hookLinkDial(&http.Client{Transport: http.NewFileTransport(nil)}, nil) // not an *http.Transport: no-op
+	hookLinkDial(nil, nil, nil)                                                 // no client: no-op
+	hookLinkDial(&http.Client{Transport: http.NewFileTransport(nil)}, nil, nil) // not an *http.Transport: no-op
 
 	host := strings.TrimPrefix(linkInternalURL("orch-1"), "https://")
 	if _, err := tr.DialContext(context.Background(), "tcp", host); err != nil {
@@ -83,6 +86,16 @@ func TestHookLinkDial(t *testing.T) {
 	}
 	if !slices.Equal(routed, []string{"orch-1"}) {
 		t.Fatalf("routed = %v", routed)
+	}
+	// A neighbour's link address is dialed where this node reaches it,
+	// never up the link.
+	localBefore := linkLocalDials.Value()
+	wHost := strings.TrimPrefix(linkInternalURL("w-1"), "https://")
+	if _, err := tr.DialContext(context.Background(), "tcp", wHost); err == nil || !slices.Equal(directTo, []string{"10.0.0.1:7002", "10.1.0.7:7002"}) {
+		t.Fatalf("neighbour dial = %v, direct dials %v", err, directTo)
+	}
+	if !slices.Equal(routed, []string{"orch-1"}) || linkLocalDials.Value() != localBefore+1 {
+		t.Fatalf("neighbour went up the link: routed %v", routed)
 	}
 	// A route error is a dial error: the call can go to the next server.
 	routeErr = ErrLinkNotLinked
@@ -499,6 +512,25 @@ func TestLinkRemoteCell(t *testing.T) {
 	if err != nil || target.NodeID != "w-1" || target.APIURL != wcfg.SelfAPIAdvertiseURL {
 		t.Fatalf("placement through the link = %+v, %v", target, err)
 	}
+	// The gateway forwards that create to the target's InternalURL, which
+	// is the worker's link address. It reaches the worker directly, in its
+	// own network: no orchestrator session leads to a worker. (The BYOC
+	// lab saw "node is not linked: <worker>" on every create before.)
+	for len(workerSeen) > 0 {
+		<-workerSeen
+	}
+	gwResp, err := gw.ClientForPeer("w-1").Get(target.InternalURL + "/probe")
+	if err != nil {
+		t.Fatalf("gateway call to the placed worker at %s: %v", target.InternalURL, err)
+	}
+	gwBody, _ := io.ReadAll(gwResp.Body)
+	gwResp.Body.Close()
+	if gwResp.StatusCode != http.StatusOK || string(gwBody) != "w-1 here" {
+		t.Fatalf("worker answered the gateway %d %q", gwResp.StatusCode, gwBody)
+	}
+	if got := <-workerSeen; got != "gw-1" {
+		t.Fatalf("worker saw %q, want the gateway itself", got)
+	}
 
 	// The orchestrator reaches the worker through the gateway's relay, with
 	// its TLS pinned to w-1 end to end.
@@ -579,5 +611,42 @@ func TestLinkRemoteCell(t *testing.T) {
 	orch.gossip.refreshMemberIndex()
 	if m, _ := orch.LookupMember("w-1"); !m.Alive {
 		t.Fatal("worker counted dead after a cut link")
+	}
+}
+
+// A gateway or worker dials a link-address node directly only when it is
+// a data-plane neighbour its own gossip holds at a real internal address.
+func TestAgentLocalPeerAddr(t *testing.T) {
+	g := &gossipNode{memberIndex: newGossipMemberIndex()}
+	for _, m := range []Member{
+		{NodeID: "w-1", Role: config.NodeRoleWorker, InternalURL: "https://10.1.0.7:7002", Alive: true},
+		{NodeID: "w-6", Role: config.NodeRoleWorker, InternalURL: "https://[fd00::6]:7002", Alive: true},
+		{NodeID: "gw-2", Role: config.NodeRoleIngress, InternalURL: "https://gw-2.cell.svc", Alive: true},
+		{NodeID: "orch-1", Role: config.NodeRoleServer, InternalURL: linkInternalURL("orch-1"), Alive: true},
+		{NodeID: "orch-9", Role: config.NodeRoleServer, InternalURL: "https://10.9.0.9:7002", Alive: true},
+		{NodeID: "w-2", Role: config.NodeRoleWorker, InternalURL: linkInternalURL("w-2"), Alive: true},
+		{NodeID: "w-3", Role: config.NodeRoleWorker, InternalURL: "http://10.1.0.8:7002", Alive: true},
+		{NodeID: "legacy", Role: "", InternalURL: "https://10.1.0.9:7002", Alive: true},
+	} {
+		g.memberIndex.upsert(m)
+	}
+	a := &Agent{nodeID: "gw-1", gossip: g}
+	for _, tc := range []struct {
+		id, want string
+	}{
+		{"w-1", "10.1.0.7:7002"},
+		{"w-6", "[fd00::6]:7002"},
+		{"gw-2", "gw-2.cell.svc:443"},
+		{"orch-1", ""}, // an orchestrator node: up the link
+		{"orch-9", ""}, // even one gossip holds at a real address
+		{"w-2", ""},    // known only by its link address
+		{"w-3", ""},    // not an https internal URL
+		{"legacy", ""}, // no role: no data-plane node
+		{"nobody", ""},
+	} {
+		got, ok := a.localPeerAddr(tc.id)
+		if got != tc.want || ok != (tc.want != "") {
+			t.Errorf("localPeerAddr(%q) = %q, %v; want %q", tc.id, got, ok, tc.want)
+		}
 	}
 }

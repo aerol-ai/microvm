@@ -32,11 +32,13 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"errors"
+	"expvar"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -64,6 +66,10 @@ func isLinkInternalURL(raw string) bool {
 	return strings.HasPrefix(raw, "https://") && strings.HasSuffix(raw, linkURLSuffix)
 }
 
+// linkLocalDials counts dials to a link address that a gateway or worker
+// made directly, to a neighbour in its own network (hookLinkDial).
+var linkLocalDials = expvar.NewInt("aerolvm_cluster_link_local_dials_total")
+
 // linkNodeFromAddr is the node id a dial address names, if it is a link
 // address.
 func linkNodeFromAddr(addr string) (string, bool) {
@@ -85,7 +91,16 @@ func linkNodeFromAddr(addr string) (string, bool) {
 // hookLinkDial sends client's dials to link addresses to route and every
 // other dial where it went before. A route error is a dial error
 // (neverReachedPeer): no byte of the call left this node.
-func hookLinkDial(client *http.Client, route func(ctx context.Context, nodeID string) (net.Conn, error)) {
+//
+// local, when set, is where this node reaches a link-address node in its
+// own network. The orchestrator names every node behind the link by its
+// link address, in placement targets and owner records alike, so a
+// gateway forwarding a create to the worker the orchestrator picked gets
+// that worker's link address. No orchestrator session leads back to a
+// worker, so the gateway dials it directly, as its own gossip has it.
+// Only the data plane sets local: the orchestrator never dials an address
+// from the other network.
+func hookLinkDial(client *http.Client, local func(nodeID string) (string, bool), route func(ctx context.Context, nodeID string) (net.Conn, error)) {
 	if client == nil {
 		return
 	}
@@ -98,6 +113,12 @@ func hookLinkDial(client *http.Client, route func(ctx context.Context, nodeID st
 		id, ok := linkNodeFromAddr(addr)
 		if !ok {
 			return next(ctx, network, addr)
+		}
+		if local != nil {
+			if direct, ok := local(id); ok {
+				linkLocalDials.Add(1)
+				return next(ctx, network, direct)
+			}
 		}
 		conn, err := route(ctx, id)
 		if err != nil {
@@ -145,7 +166,7 @@ func (c *Cluster) newOrchestratorLink(cfg config.Config, ct *ClusterTLS, logger 
 	l.server = srv
 	l.relay = newLinkRelayDialer(srv)
 	l.relay.hint = l.witness.reportedBy
-	hookLinkDial(c.internalClient, l.relay.dialNode)
+	hookLinkDial(c.internalClient, nil, l.relay.dialNode)
 	return l, nil
 }
 
@@ -308,13 +329,13 @@ func (a *Agent) startAgentLink(cfg config.Config, ct *ClusterTLS) error {
 			path: cfg.ClusterOrchestratorFile, every: orchestratorFileEvery, good: data,
 			apply: client.SetEndpoints, logger: a.logger,
 		}
-		hookLinkDial(a.internalClient, func(ctx context.Context, serverID string) (net.Conn, error) {
+		hookLinkDial(a.internalClient, a.localPeerAddr, func(ctx context.Context, serverID string) (net.Conn, error) {
 			return client.Open(ctx, serverID, LinkStreamCall, "")
 		})
 	} else {
 		port := cfg.LinkEntryPort()
 		l.dialer = newLinkEntryDialer(func() []string { return a.gatewayEntries(port) })
-		hookLinkDial(a.internalClient, l.dialer.dialServer)
+		hookLinkDial(a.internalClient, a.localPeerAddr, l.dialer.dialServer)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	l.stop = cancel
@@ -343,6 +364,26 @@ func (a *Agent) startAgentLink(cfg config.Config, ct *ClusterTLS) error {
 	}
 	a.link = l
 	return nil
+}
+
+// localPeerAddr is where this node reaches nodeID inside its own network
+// (hookLinkDial): a data-plane member its gossip holds at a real internal
+// address, as host:port. An orchestrator node, or a node only the link
+// names, is not local; their calls take the link.
+func (a *Agent) localPeerAddr(nodeID string) (string, bool) {
+	m, ok := a.gossip.lookupMember(nodeID)
+	if !ok || !CanServeDataPlaneOnly(m.Role) || isLinkInternalURL(m.InternalURL) || validatePeerInternalURL(m.InternalURL) != nil {
+		return "", false
+	}
+	u, err := url.Parse(strings.TrimSpace(m.InternalURL))
+	if err != nil {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	return net.JoinHostPort(u.Hostname(), port), true
 }
 
 // linkReport is what a gateway reports on each sync: the data-plane

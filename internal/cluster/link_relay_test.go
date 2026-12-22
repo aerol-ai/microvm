@@ -139,7 +139,7 @@ func newLinkRelayRig(t *testing.T, gateways []string, seeWorker map[string]bool,
 		workerID: "w-1",
 		hits:     hits,
 	}
-	hookLinkDial(rig.base, rig.dialer.dialNode)
+	hookLinkDial(rig.base, nil, rig.dialer.dialNode)
 	return rig
 }
 
