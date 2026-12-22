@@ -868,7 +868,9 @@ func (r *ClusterReconciler) updateStatus(_ context.Context, c *v1.AerolCluster, 
 		c.Status.Phase = "Bootstrapping"
 	case c.Status.Rollout != nil && c.Status.Rollout.State != "" && c.Status.Rollout.State != upgradewire.StateDone && c.Status.Rollout.State != upgradewire.StateFinalized:
 		c.Status.Phase = "Upgrading"
-	case servers.Ready < servers.Desired || gateways.Ready == 0:
+	case servers.Ready < servers.Desired || (gateways.Ready == 0 && !controlOnly(c)):
+		// An orchestrator-only cell has no gateways of its own: its
+		// gateways are in the data plane's cluster.
 		c.Status.Phase = "Degraded"
 	default:
 		c.Status.Phase = "Ready"

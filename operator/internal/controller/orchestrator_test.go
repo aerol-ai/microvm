@@ -612,3 +612,28 @@ func TestChartRendersBothShapes(t *testing.T) {
 		}
 	}
 }
+
+// An orchestrator-only cell is Ready with its servers serving and no
+// gateway; any other cell with no gateway serving is Degraded.
+func TestControlOnlyCellIsReadyWithoutGateways(t *testing.T) {
+	servers := func() []v1.AerolNode {
+		var out []v1.AerolNode
+		for i := range 3 {
+			n := node(ServerName("prod", i), v1.RoleServer, "", "z-a")
+			n.Status.State = v1.StateServing
+			out = append(out, *n)
+		}
+		return out
+	}
+	r, _, _ := clusterRig(t, controlOnlyCluster())
+	c := bootstrapped(controlOnlyCluster())
+	r.updateStatus(context.Background(), c, servers())
+	if c.Status.Phase != "Ready" {
+		t.Fatalf("control-only phase = %s", c.Status.Phase)
+	}
+	local := bootstrapped(testCluster())
+	r.updateStatus(context.Background(), local, servers())
+	if local.Status.Phase != "Degraded" {
+		t.Fatalf("a local cell with no gateway: phase = %s", local.Status.Phase)
+	}
+}
