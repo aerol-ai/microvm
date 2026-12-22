@@ -27,6 +27,13 @@ func TestParse(t *testing.T) {
 	if o.nodeConcurrency != controller.DefaultNodeConcurrency {
 		t.Fatalf("node concurrency %d", o.nodeConcurrency)
 	}
+	// Release images run by digest unless the operator is told otherwise.
+	if p := imagePins(o); !o.pinDigests || p == nil || p.Resolver == nil || p.Verifier != nil {
+		t.Fatalf("pins = %+v (pin-image-digests %v)", p, o.pinDigests)
+	}
+	if o, err = parse([]string{"--namespace", "a", "--pin-image-digests=false"}); err != nil || o.pinDigests || imagePins(o) != nil {
+		t.Fatalf("--pin-image-digests=false: %+v %v", o, err)
+	}
 	o, err = parse([]string{"--namespace", "a", "--worker-namespace", "b", "--leader-elect=false", "--node-concurrency", "4"})
 	if err != nil || o.workerNamespace != "b" || o.leaderElect || o.nodeConcurrency != 4 {
 		t.Fatalf("flags = %+v %v", o, err)

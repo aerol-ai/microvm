@@ -222,6 +222,8 @@ spec:
             - --service-account={{ $op }}
             # Where a new pod's setup asks for its join token (§15.2).
             - --join-url=https://{{ $op }}.{{ .Release.Namespace }}.svc/v1/join-token
+            # Release images by digest (cluster.operator.pinImageDigests).
+            - --pin-image-digests={{ .Values.cluster.operator.pinImageDigests }}
             {{- if eq (include "aerolvm.installMode" .) "pod" }}
             # Pod mode: the sandbox pods' namespace (M4 PR 10).
             - --sandbox-namespace={{ .Values.podMode.sandboxNamespace }}

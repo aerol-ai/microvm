@@ -848,6 +848,16 @@ cluster:
     # CRDs (Argo CD applies crds/ itself); then apply charts/aerolvm/crds/
     # before each upgrade.
     upgradeCRDs: true
+    # Run every release image by the digest its tag named when the
+    # operator first met the version, so a tag moved in the registry or a
+    # mirror changes nothing, mid-rollout or later. The operator reads the
+    # tags itself, with the AerolCluster's images.pullSecrets: a version
+    # whose tags it cannot read gets no pods and no upgrade (AerolCluster
+    # condition ImagesPinned says why). A mirror the machines read with
+    # their own credentials (ECR with the node role) needs a pull secret
+    # the operator can use, or false here. false: pods run tags. With
+    # image.pullPolicy Never the pods run tags anyway.
+    pinImageDigests: true
     resources:
       requests: { cpu: 100m, memory: 128Mi }
       limits: { cpu: 500m, memory: 512Mi }
