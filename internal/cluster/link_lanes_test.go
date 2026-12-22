@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -377,6 +378,15 @@ func TestLinkLaneAimOrder(t *testing.T) {
 		t.Fatalf("aimed at %+v with every lane aimed at", got)
 	}
 
+	// An id too long to aim at gets one lane whatever its answer says: a
+	// lane dial is always aimed.
+	long := strings.Repeat("n", 200)
+	c.infos.put(LinkInfo{NodeID: long, Lanes: 4}, time.Now())
+	if linkAimALPN(long) != "" || c.lanesOf(long) != 1 {
+		t.Fatalf("an id that cannot be aimed at has %d lanes", c.lanesOf(long))
+	}
+	c.infos.drop(long)
+
 	c.infos.endLanes("orch-2")
 	if c.lanesOf("orch-2") != 1 || c.lanesOf("orch-1") != 2 {
 		t.Fatal("endLanes reached another node")
@@ -417,6 +427,15 @@ func TestLinkClientKeepsTheAnswerWhileALaneIsHeld(t *testing.T) {
 	c.sessionEnded(s1)
 	if c.lanesOf("orch-1") != 1 || len(c.Info().Servers) != 0 {
 		t.Fatalf("last lane ended: lanes %d, servers %v; want the answer gone", c.lanesOf("orch-1"), c.Info().Servers)
+	}
+}
+
+// A stream cannot open on a session that has ended.
+func TestLinkSessionOpenAfterClose(t *testing.T) {
+	s := linkPipeSession(t, "orch-1", 2)
+	_ = s.mux.Close()
+	if _, err := s.open(context.Background(), LinkStreamCall, ""); err == nil || !strings.Contains(err.Error(), "open stream to orch-1") {
+		t.Fatalf("open on a closed session = %v", err)
 	}
 }
 
