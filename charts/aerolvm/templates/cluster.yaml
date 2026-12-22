@@ -10,6 +10,12 @@ settings; refusing them here says so at install. */}}
 {{- if and $isRemote $controlOnly }}
 {{- fail "cluster.orchestrator: remote.apiURL and controlOnly.enabled are both set; a cell either runs its orchestrator elsewhere or is only one" }}
 {{- end }}
+{{- /* A remote cell's operator signs in with an API token (avm_) made on
+this cell. With identity off no node takes one, and the only credential
+that works is this cell's admin token, which must never leave it. */}}
+{{- if and $controlOnly (not .Values.identity.enabled) }}
+{{- fail "cluster.orchestrator.controlOnly needs identity.enabled=true: each remote cell's operator signs in with an API token made on this cell, and with identity off no node takes one" }}
+{{- end }}
 {{- if $isRemote }}
 {{- if not $remote.joinURL }}
 {{- fail "cluster.orchestrator.remote needs joinURL, the orchestrator's join listener as this cluster reaches it" }}

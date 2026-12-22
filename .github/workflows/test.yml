@@ -1290,7 +1290,7 @@ jobs:
             --show-only templates/cluster.yaml > "$RUNNER_TEMP/chart-cluster-remote.yaml"
           helm template t charts/aerolvm --namespace aerolvm-system \
             --set mode=cluster --set 'cluster.zones={z-a,z-b,z-c}' \
-            --set cluster.orchestrator.controlOnly.enabled=true \
+            --set cluster.orchestrator.controlOnly.enabled=true --set identity.enabled=true \
             --set 'cluster.orchestrator.controlOnly.linkEndpoints={link.cell-1.example:443}' \
             --show-only templates/cluster.yaml > "$RUNNER_TEMP/chart-cluster-controlonly.yaml"
 
@@ -1440,13 +1440,14 @@ jobs:
           fi
           # BYOC (cluster.orchestrator): a remote cell renders no servers;
           # an orchestrator-only cell no gateways or pools, and opens its
-          # servers' link port. Both at once, or a remote cell missing its
-          # join address, is refused.
+          # servers' link port. Both at once, a remote cell missing its
+          # join address, or an orchestrator-only cell with identity off
+          # (no node would take a remote operator's token) is refused.
           remote="--set cluster.orchestrator.remote.apiURL=https://api.cell-1.example --set cluster.orchestrator.remote.joinURL=https://join.cell-1.example:443 --set cluster.orchestrator.remote.endpoints={link.cell-1.example:443} --set cluster.orchestrator.remote.enrollmentSecret=enroll"
           helm lint charts/aerolvm $cluster $remote
           out="$(helm template t charts/aerolvm $cluster $remote)"
           grep -q 'remote:' <<<"$out" && grep -q 'count: 0' <<<"$out" || { echo "::error::the remote shape rendered servers or no orchestrator.remote"; exit 1; }
-          control="--set mode=cluster --set cluster.zones={a,b,c} --set cluster.orchestrator.controlOnly.enabled=true"
+          control="--set mode=cluster --set cluster.zones={a,b,c} --set cluster.orchestrator.controlOnly.enabled=true --set identity.enabled=true"
           helm lint charts/aerolvm $control
           out="$(helm template t charts/aerolvm $control)"
           grep -q 'controlOnly:' <<<"$out" && grep -q 'port: 7443' <<<"$out" || { echo "::error::the control-only shape rendered no orchestrator.controlOnly or no link port"; exit 1; }
@@ -1456,6 +1457,10 @@ jobs:
           fi
           if helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.joinURL= >/dev/null 2>&1; then
             echo "::error::a remote cell with no joinURL rendered"
+            exit 1
+          fi
+          if helm template t charts/aerolvm $control --set identity.enabled=false >/dev/null 2>&1; then
+            echo "::error::an orchestrator-only cell with identity off rendered"
             exit 1
           fi
           edge="--set edge.enabled=true --set edge.domain=aerolvm.test --set edge.certManager.issuerRef.name=ci"
