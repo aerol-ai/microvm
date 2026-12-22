@@ -1,6 +1,6 @@
 # Verifying a release
 
-Official builds are GitHub Releases. Each asset is attached to the release whose tag is the version, so the download URL contains that tag (`/releases/download/vX.Y.Z/<asset>`). The release workflow also publishes a second copy of each binary and script whose file name starts with that tag (`vX.Y.Z_sandboxd_linux_amd64`). The unversioned name remains so existing download URLs keep working. `checksums.txt` lists a SHA-256 for every file in the release. `sbom.cdx.json` is the CycloneDX bill of materials for the Go module at that tag. `<version>.intoto.jsonl` is the SLSA build provenance.
+Official builds are GitHub Releases. Each asset is attached to the release whose tag is the version, so the download URL contains that tag (`/releases/download/vX.Y.Z/<asset>`). The release workflow also publishes a second copy of each binary and script whose file name starts with that tag (`vX.Y.Z_sandboxd_linux_amd64`). The unversioned name remains so existing download URLs keep working. `checksums.txt` lists a SHA-256 for every file in the release, except itself, the provenance and the release key signatures (see "Release key signatures"). `sbom.cdx.json` is the CycloneDX bill of materials for the Go module at that tag. `<version>.intoto.jsonl` is the SLSA build provenance.
 
 ## Integrity of the assets
 
@@ -29,7 +29,43 @@ The provenance certificate names the builder. Expect all of the following:
 - Signer workflow `aerol-ai/microvm/.github/workflows/release.yml`
 - Source ref equal to the release tag, for example `refs/tags/v0.6.3`
 
-A bundle that names a different repository, a different workflow, or a branch ref instead of the tag is not an official release. The person or process that published it is the GitHub Actions workflow above, running with this repository's OIDC token. There is no separate maintainer signing key.
+A bundle that names a different repository, a different workflow, or a branch ref instead of the tag is not an official release. The person or process that published it is the GitHub Actions workflow above, running with this repository's OIDC token. The provenance uses no maintainer key. The release key in the next section is a separate check.
+
+## Release key signatures
+
+From the release that adds them, each release also has three files signed with the AerolVM release key. This is the key that signs `aerolvm-rootd`.
+
+- `checksums.txt.sig` is the signature of `checksums.txt`.
+- `release-images.json` lists the digest of each Kubernetes image in the release.
+- `release-images.json.sig` is the signature of `release-images.json`.
+
+Nodes check `checksums.txt.sig` before an upgrade. The Kubernetes operator checks `release-images.json.sig` before it runs an image. Both use the public keys in `internal/rootswap/release-keys.pub`. A signature file holds one ed25519 signature of the file's exact bytes, in base64.
+
+To check them by hand, you need OpenSSL 3.0 or later. The `openssl` that comes with macOS is LibreSSL, which cannot do this, so use Homebrew's `openssl@3`. Take the public keys from the release tag in a clone of the repository, not from the download mirror:
+
+```bash
+git show vX.Y.Z:internal/rootswap/release-keys.pub > release-keys.pub
+```
+
+Put `release-keys.pub` in the folder with the downloaded files. Then run this in bash or zsh:
+
+```bash
+openssl pkeyutl -verify -pubin -inkey release-keys.pub -rawin \
+  -in checksums.txt -sigfile <(base64 -d < checksums.txt.sig)
+openssl pkeyutl -verify -pubin -inkey release-keys.pub -rawin \
+  -in release-images.json -sigfile <(base64 -d < release-images.json.sig)
+```
+
+Each command must print `Signature Verified Successfully`. If it prints anything else, do not trust the file. `openssl` reads only the first key in `release-keys.pub`. If the file lists more than one key, put each key in a file of its own and try each one.
+
+Then check that `release-images.json` names the release you expect, and that each image you run has the digest it lists.
+
+You can also check all three files the way nodes do. Run this from a checkout of the tag. It tries every key in the file and checks the version too:
+
+```bash
+go run ./cmd/aerolvm-release-sign -verify internal/rootswap/release-keys.pub \
+  -version vX.Y.Z -checksums /path/to/checksums.txt -dir /path/to/folder
+```
 
 ## Kubernetes images
 

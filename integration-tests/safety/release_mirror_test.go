@@ -61,8 +61,11 @@ func TestReleaseMirrorJob(t *testing.T) {
 		t.Fatal("release.yml has no mirror job")
 	}
 
-	if needs, _ := job.Needs.(string); needs != "release" {
-		t.Errorf("mirror needs %v, want release: it must run after the GitHub release is published, never hold it back", job.Needs)
+	// After the GitHub release is published, never holding it back, and
+	// after the release key's signatures are attached, so the mirror
+	// carries them too (TestReleaseMirrorWaitsForTheSignatures).
+	if needs, _ := job.Needs.([]any); len(needs) != 2 || needs[0] != "release" || needs[1] != "attach-release-signatures" {
+		t.Errorf("mirror needs %v, want [release, attach-release-signatures]: it must run after the GitHub release is published and signed, never hold it back", job.Needs)
 	}
 	if !strings.Contains(job.If, "vars.AEROLVM_MIRROR_ROLE_ARN") {
 		t.Errorf("mirror if = %q; it must be skipped when AEROLVM_MIRROR_ROLE_ARN is unset (forks, before setup)", job.If)

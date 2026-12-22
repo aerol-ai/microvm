@@ -215,6 +215,10 @@ func TestMirrorSyncReleaseUploadsOnlyAVerifiedRelease(t *testing.T) {
 			}},
 		{name: "the provenance bundle needs no checksum line", latest: tag, wantLatest: true,
 			mutate: func(f map[string]string) { f[tag+".intoto.jsonl"] = "{}" }},
+		{name: "the release key's signatures need no checksum line", latest: tag, wantLatest: true,
+			mutate: func(f map[string]string) {
+				f["checksums.txt.sig"], f["release-images.json"], f["release-images.json.sig"] = "sig\n", "{}", "sig\n"
+			}},
 		{name: "a file that does not match checksums.txt: nothing uploaded", latest: tag, wantCode: 1,
 			mutate:  func(f map[string]string) { f["sandboxd_linux_amd64"] = "tampered" },
 			wantErr: "sandboxd_linux_amd64 does not match checksums.txt"},

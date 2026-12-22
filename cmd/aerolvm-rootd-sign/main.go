@@ -45,6 +45,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/aerol-ai/microvm/internal/releasesig"
 	"github.com/aerol-ai/microvm/internal/rootd/rootdpb"
 	"github.com/aerol-ai/microvm/internal/rootswap"
 )
@@ -131,22 +132,16 @@ func genKey(path string, stdout io.Writer) error {
 	return err
 }
 
+// readPrivateKey uses releasesig's parser, the one aerolvm-release-sign
+// uses too: one key signs both, so one parser reads it.
 func readPrivateKey(path string) (ed25519.PrivateKey, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	b, _ := pem.Decode(raw)
-	if b == nil || b.Type != "PRIVATE KEY" {
-		return nil, fmt.Errorf("%s: no PRIVATE KEY block", path)
-	}
-	k, err := x509.ParsePKCS8PrivateKey(b.Bytes)
+	priv, err := releasesig.ParsePrivateKey(raw)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	priv, ok := k.(ed25519.PrivateKey)
-	if !ok {
-		return nil, fmt.Errorf("%s: a %T, want an ed25519 key", path, k)
 	}
 	return priv, nil
 }
