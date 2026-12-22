@@ -1,0 +1,417 @@
+package controller
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+)
+
+// BYOC shapes of a cell (plans/managed-sandbox-plane.md Phase 2 items 2
+// and 3). Aerol runs the orchestrator; the customer's cluster runs the
+// gateways and workers, which open connections out on 443 only.
+//
+//	Aerol's cluster: orchestrator.controlOnly
+//	  servers (SB_CLUSTER_LINK_LISTEN, SB_CLUSTER_SERVE_SANDBOX_ROUTES=false)
+//	  link Service :443 -> :7443
+//	  no gateways, no workers
+//
+//	customer's cluster: orchestrator.remote
+//	  no servers, no bootstrap, no admin token of its own
+//	  operator -> remote apiURL with the enrollment credential:
+//	              join tokens, members, rollout reads (never Start or
+//	              Rollback: the remote cell starts and rolls back)
+//	  gateways  SB_CLUSTER_ORCHESTRATOR=remote, orchestrator file from
+//	            the <cell>-orchestrator ConfigMap (reloaded, no restart)
+//	  workers   SB_CLUSTER_ORCHESTRATOR=remote, reach it through a gateway
+//	  both      the data plane's own gossip key (<cell>-gossip) and peers
+//	            (the gateways' names), never the orchestrator's
+//
+// A cell keeps the shape it started in (refuseModeChange).
+
+const (
+	// LinkPort is a control-only server's link listener
+	// (SB_CLUSTER_LINK_LISTEN); the link Service takes 443 to it.
+	LinkPort = 7443
+	// AnnotationInsecureOrchestratorAPI lets orchestrator.remote.apiURL
+	// be http://, for a lab on one machine only.
+	AnnotationInsecureOrchestratorAPI = "aerolvm.io/insecure-orchestrator-api"
+	// CondOrchestrator records the shape the cell started in.
+	CondOrchestrator = "Orchestrator"
+	// CondOrchestratorReachable says whether a remote cell's operator
+	// reaches its orchestrator with its enrollment credential.
+	CondOrchestratorReachable = "OrchestratorReachable"
+	// OrchestratorVolume holds a remote gateway's orchestrator file.
+	OrchestratorVolume = "orchestrator"
+	// orchestratorDir is where it is mounted. A whole-directory mount,
+	// never subPath: the kubelet swaps a ConfigMap's files in place only
+	// in a directory mount, and the gateway re-reads the file
+	// (internal/cluster/link_reload.go).
+	orchestratorDir = "/etc/aerolvm/orchestrator"
+	// OrchestratorFileKey is the ConfigMap key and the file's name.
+	OrchestratorFileKey = "orchestrator.json"
+	// GossipKeyKey is the key of the data plane's gossip key Secret.
+	GossipKeyKey = "key"
+	// EnrollmentTokenKey and CABundleKey are the keys of the Secrets
+	// orchestrator.remote names.
+	EnrollmentTokenKey = "token"
+	CABundleKey        = "ca.crt"
+)
+
+// Orchestrator shapes, as CondOrchestrator's reason records them.
+const (
+	shapeLocal       = "Local"
+	shapeRemote      = "Remote"
+	shapeControlOnly = "ControlOnly"
+)
+
+// OrchestratorConfigMap holds a remote cell's orchestrator file.
+func OrchestratorConfigMap(cluster string) string { return cluster + "-orchestrator" }
+
+// GossipSecret holds a remote cell's data-plane gossip key.
+func GossipSecret(cluster string) string { return cluster + "-gossip" }
+
+// LinkService is a control-only cell's link listener Service.
+func LinkService(cluster string) string { return cluster + "-link" }
+
+func remoteOrchestrator(c *v1.AerolCluster) *v1.RemoteOrchestratorSpec {
+	if c.Spec.Orchestrator == nil {
+		return nil
+	}
+	return c.Spec.Orchestrator.Remote
+}
+
+func controlOnly(c *v1.AerolCluster) bool {
+	return c.Spec.Orchestrator != nil && c.Spec.Orchestrator.ControlOnly != nil
+}
+
+func orchestratorShape(c *v1.AerolCluster) string {
+	switch {
+	case remoteOrchestrator(c) != nil:
+		return shapeRemote
+	case controlOnly(c):
+		return shapeControlOnly
+	}
+	return shapeLocal
+}
+
+// refuseOrchestrator names what is wrong with the orchestrator settings
+// and the tiers they decide, or "".
+func refuseOrchestrator(c *v1.AerolCluster) string {
+	o, s := c.Spec.Orchestrator, c.Spec
+	if o != nil && o.Remote != nil && o.ControlOnly != nil {
+		return "orchestrator.remote and orchestrator.controlOnly are both set: a cell either runs its orchestrator elsewhere or is only one"
+	}
+	switch orchestratorShape(c) {
+	case shapeRemote:
+		r := o.Remote
+		if s.Servers.Count != 0 {
+			return "servers.count must be 0 with orchestrator.remote: the orchestrator runs elsewhere"
+		}
+		if why := checkRemoteAPIURL(c, r.APIURL); why != "" {
+			return why
+		}
+		if u, err := url.Parse(r.JoinURL); err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Sprintf("orchestrator.remote.joinURL %q is not an https:// address", r.JoinURL)
+		}
+		if why := checkLinkEndpoints("orchestrator.remote.endpoints", r.Endpoints, true); why != "" {
+			return why
+		}
+		if r.EnrollmentSecret.Name == "" {
+			return "orchestrator.remote.enrollmentSecret.name is empty"
+		}
+		if r.CABundleSecret != nil && r.CABundleSecret.Name == "" {
+			return "orchestrator.remote.caBundleSecret.name is empty"
+		}
+		if externalCA(c) {
+			// Phase 4h joins remote nodes by the customer's CA; until
+			// then a remote cell's nodes join with tokens.
+			return "security.externalCA is not supported with orchestrator.remote yet"
+		}
+	case shapeControlOnly:
+		if s.Gateways.MinReplicas != 0 || len(s.WorkerPools) != 0 {
+			return "orchestrator.controlOnly runs no gateways or workers: set gateways.minReplicas to 0 and leave workerPools empty"
+		}
+		if why := checkLinkEndpoints("orchestrator.controlOnly.linkEndpoints", o.ControlOnly.LinkEndpoints, false); why != "" {
+			return why
+		}
+	}
+	if orchestratorShape(c) != shapeRemote && s.Servers.Count != 3 && s.Servers.Count != 5 {
+		return "servers.count must be 3 or 5"
+	}
+	if s.Servers.Count > 0 && s.Servers.Storage.Size.IsZero() {
+		return "servers.storage.size is empty"
+	}
+	if !controlOnly(c) {
+		if s.Gateways.MinReplicas < 1 {
+			return "gateways.minReplicas must be at least 1"
+		}
+		if len(s.WorkerPools) == 0 {
+			return "workerPools is empty"
+		}
+	}
+	return ""
+}
+
+func checkRemoteAPIURL(c *v1.AerolCluster, raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return fmt.Sprintf("orchestrator.remote.apiURL %q is not an http(s) address", raw)
+	}
+	if u.Scheme == "http" && c.Annotations[AnnotationInsecureOrchestratorAPI] != "true" {
+		return "orchestrator.remote.apiURL is http://: the enrollment credential would cross the network in the clear; use https://, or for a lab on one machine set the annotation " + AnnotationInsecureOrchestratorAPI + `: "true"`
+	}
+	return ""
+}
+
+// checkLinkEndpoints mirrors sandboxd's check (internal/config/link.go),
+// so a bad address is named on the AerolCluster, not in a crash-looping
+// pod.
+func checkLinkEndpoints(field string, eps []string, required bool) string {
+	if len(eps) == 0 {
+		if required {
+			return field + " is empty"
+		}
+		return ""
+	}
+	for _, ep := range eps {
+		host, port, err := net.SplitHostPort(strings.TrimSpace(ep))
+		n, perr := strconv.Atoi(port)
+		if err != nil || host == "" || perr != nil || n < 1 || n > 65535 {
+			return fmt.Sprintf("%s: %q is not host:port", field, ep)
+		}
+	}
+	return ""
+}
+
+// refuseShapeChange keeps a started cell in the shape it started in: a
+// remote cell's nodes trust the remote orchestrator's CA, and a local
+// cell's state is on its own servers. A cell started before the shape
+// existed has no record and was local.
+func refuseShapeChange(c *v1.AerolCluster) string {
+	if !meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped) {
+		return ""
+	}
+	was := shapeLocal
+	if cond := meta.FindStatusCondition(c.Status.Conditions, CondOrchestrator); cond != nil {
+		was = cond.Reason
+	}
+	if now := orchestratorShape(c); now != was {
+		return fmt.Sprintf("the cell started with its orchestrator %s and cannot change to %s", shapeWords(was), shapeWords(now))
+	}
+	return ""
+}
+
+func shapeWords(shape string) string {
+	switch shape {
+	case shapeRemote:
+		return "elsewhere (orchestrator.remote)"
+	case shapeControlOnly:
+		return "only (orchestrator.controlOnly)"
+	}
+	return "here (no orchestrator settings)"
+}
+
+// recordShape notes the shape the cell started in.
+func (r *ClusterReconciler) recordShape(c *v1.AerolCluster) {
+	r.setCondition(c, CondOrchestrator, metav1.ConditionTrue, orchestratorShape(c), "the orchestrator runs "+shapeWords(orchestratorShape(c)))
+}
+
+// remoteCredentials is the operator's enrollment credential on the remote
+// cell, and the CA bundle it trusts the cell's API by.
+func remoteCredentials(ctx context.Context, rd client.Reader, c *v1.AerolCluster) (Credentials, error) {
+	ro := remoteOrchestrator(c)
+	var s corev1.Secret
+	if err := rd.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: ro.EnrollmentSecret.Name}, &s); err != nil {
+		return Credentials{}, fmt.Errorf("the enrollment credential: %w", err)
+	}
+	tok := strings.TrimSpace(string(s.Data[EnrollmentTokenKey]))
+	if tok == "" {
+		return Credentials{}, fmt.Errorf("secret %s has no %q", ro.EnrollmentSecret.Name, EnrollmentTokenKey)
+	}
+	cred := Credentials{Token: tok}
+	if ref := ro.CABundleSecret; ref != nil {
+		var ca corev1.Secret
+		if err := rd.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: ref.Name}, &ca); err != nil {
+			return Credentials{}, fmt.Errorf("the orchestrator's CA bundle: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(ca.Data[CABundleKey]) {
+			return Credentials{}, fmt.Errorf("secret %s holds no PEM certificate under %q", ref.Name, CABundleKey)
+		}
+		cred.CABundle = string(ca.Data[CABundleKey])
+	}
+	return cred, nil
+}
+
+// orchestratorFile is a remote gateway's orchestrator file, as sandboxd
+// reads it (config.ParseOrchestratorFile).
+func orchestratorFile(ro *v1.RemoteOrchestratorSpec) (string, error) {
+	eps := make([]string, 0, len(ro.Endpoints))
+	for _, ep := range ro.Endpoints {
+		eps = append(eps, strings.TrimSpace(ep))
+	}
+	raw, err := json.MarshalIndent(struct {
+		Endpoints []string `json:"endpoints"`
+	}{eps}, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(raw) + "\n", nil
+}
+
+// ensureRemoteObjects makes what a remote cell's pods mount: the gateways'
+// orchestrator file, rewritten when the endpoints change, and the data
+// plane's gossip key, made once and copied to the worker namespace. The
+// key never leaves this cluster: a remote join's answer carries none.
+func (r *ClusterReconciler) ensureRemoteObjects(ctx context.Context, c *v1.AerolCluster) error {
+	ro := remoteOrchestrator(c)
+	if ro == nil {
+		return nil
+	}
+	body, err := orchestratorFile(ro)
+	if err != nil {
+		return err
+	}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: OrchestratorConfigMap(c.Name), Namespace: c.Namespace}}
+	if err := r.apply(ctx, c, cm, func() {
+		cm.Labels = clusterLabels(c)
+		cm.Data = map[string]string{OrchestratorFileKey: body}
+	}); err != nil {
+		return err
+	}
+	key, err := r.ensureGossipKey(ctx, c)
+	if err != nil {
+		return err
+	}
+	if r.WorkerNamespace == "" || r.WorkerNamespace == c.Namespace {
+		return nil
+	}
+	dst := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: GossipSecret(c.Name), Namespace: r.WorkerNamespace}}
+	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, dst, func() error {
+		dst.Labels = clusterLabels(c)
+		dst.Data = map[string][]byte{GossipKeyKey: key}
+		return nil
+	})
+	return err
+}
+
+// ensureGossipKey reads the data plane's gossip key, or makes it: 32
+// random bytes, base64, as SB_GOSSIP_SECRET_KEY takes it. Never changed
+// once made: every gateway and worker gossips under it.
+func (r *ClusterReconciler) ensureGossipKey(ctx context.Context, c *v1.AerolCluster) ([]byte, error) {
+	var s corev1.Secret
+	key := types.NamespacedName{Namespace: c.Namespace, Name: GossipSecret(c.Name)}
+	err := r.Get(ctx, key, &s)
+	if err == nil {
+		if k := s.Data[GossipKeyKey]; len(k) > 0 {
+			return k, nil
+		}
+		return nil, fmt.Errorf("secret %s has no %q", key.Name, GossipKeyKey)
+	}
+	if !apierrors.IsNotFound(err) {
+		return nil, err
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, err
+	}
+	k := []byte(base64.StdEncoding.EncodeToString(raw))
+	s = corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: c.Namespace, Labels: clusterLabels(c)},
+		Data:       map[string][]byte{GossipKeyKey: k},
+	}
+	if err := controllerutil.SetControllerReference(c, &s, r.Scheme); err != nil {
+		return nil, err
+	}
+	return k, r.Create(ctx, &s)
+}
+
+// ensureLinkService fronts a control-only cell's servers' link listeners:
+// remote gateways dial it on 443. The link runs its own mTLS end to end,
+// so whatever is in front passes TCP through.
+func (r *ClusterReconciler) ensureLinkService(ctx context.Context, c *v1.AerolCluster) error {
+	if !controlOnly(c) {
+		return nil
+	}
+	spec := c.Spec.Orchestrator.ControlOnly.LinkService
+	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: LinkService(c.Name), Namespace: c.Namespace}}
+	return r.apply(ctx, c, svc, func() {
+		svc.Labels = clusterLabels(c)
+		svc.Annotations = spec.Annotations
+		typ := spec.Type
+		if typ == "" {
+			typ = corev1.ServiceTypeLoadBalancer
+		}
+		svc.Spec.Type = typ
+		svc.Spec.Selector = map[string]string{LabelCluster: c.Name, LabelComponent: v1.RoleServer}
+		p := port("link", LinkPort)
+		p.Port = 443
+		svc.Spec.Ports = []corev1.ServicePort{p}
+	})
+}
+
+// addOrchestrator gives a pod the settings of its cell's shape: a
+// control-only server listens for links and serves no sandbox route; a
+// remote cell's gateway or worker reaches the orchestrator only that way.
+func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
+	c, role := in.Cluster, in.Node.Spec.Role
+	switch {
+	case controlOnly(c) && role == v1.RoleServer:
+		env := []corev1.EnvVar{
+			{Name: "SB_CLUSTER_LINK_LISTEN", Value: fmt.Sprintf("0.0.0.0:%d", LinkPort)},
+			{Name: "SB_CLUSTER_SERVE_SANDBOX_ROUTES", Value: "false"},
+		}
+		if eps := c.Spec.Orchestrator.ControlOnly.LinkEndpoints; len(eps) > 0 {
+			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_LINK_ENDPOINTS", Value: strings.Join(eps, ",")})
+		}
+		setEnv(spec, AgentContainer, env)
+	case remoteOrchestrator(c) != nil && role != v1.RoleServer:
+		env := []corev1.EnvVar{
+			{Name: "SB_CLUSTER_ORCHESTRATOR", Value: "remote"},
+			{Name: "SB_GOSSIP_SECRET_KEY", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: GossipSecret(c.Name)}, Key: GossipKeyKey,
+			}}},
+			// The gateways are the data plane's fixed points; a worker
+			// that comes up first retries until one does.
+			{Name: "SB_BOOTSTRAP_PEERS", Value: fmt.Sprintf("%s.%s.svc:%d", GatewaysService(c.Name), c.Namespace, GossipPort)},
+		}
+		if role == v1.RoleGateway {
+			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_ORCHESTRATOR_FILE", Value: orchestratorDir + "/" + OrchestratorFileKey})
+			spec.Volumes = append(spec.Volumes, corev1.Volume{Name: OrchestratorVolume, VolumeSource: corev1.VolumeSource{
+				ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: OrchestratorConfigMap(c.Name)}},
+			}})
+			i := containerIndex(spec.Containers, AgentContainer)
+			spec.Containers[i].VolumeMounts = append(spec.Containers[i].VolumeMounts,
+				corev1.VolumeMount{Name: OrchestratorVolume, MountPath: orchestratorDir, ReadOnly: true})
+		}
+		setEnv(spec, AgentContainer, env)
+	}
+}
+
+// warnRemoteVersion says once, where kubectl describe shows it, that a
+// remote cell's spec.version starts no upgrade: the cell's side starts
+// it, and this operator swaps its nodes when their turn comes.
+func (r *ClusterReconciler) warnRemoteVersion(c *v1.AerolCluster, want string) {
+	if !r.firstTime(c, "remote\x00"+want+"\x00"+c.Status.Version) {
+		return
+	}
+	r.event(c, corev1.EventTypeWarning, "UpgradeIsRemote", fmt.Sprintf(
+		"spec.version is %s and the nodes run %s: with orchestrator.remote, upgrades start on the orchestrator's side, and this cell follows them", want, c.Status.Version))
+}
