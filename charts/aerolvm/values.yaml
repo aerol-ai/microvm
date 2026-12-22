@@ -739,6 +739,9 @@ cluster:
       insecureAPI: false
       # Its join listener as this cluster reaches it, such as
       # https://join.cell-1.example:443. TLS must pass through to it.
+      # Workers join through it too, and with networkPolicy.enabled a
+      # worker reaches a private address (a PrivateLink endpoint) only
+      # once networkPolicy.extraEgressCIDRs lists it.
       joinURL: ""
       # Its link addresses, host:port, which the gateways dial out to. A
       # change reaches running gateways without a restart.

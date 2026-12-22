@@ -329,10 +329,15 @@ install_b() {
   # identity: B's gateways take the API tokens made on A (their token
   # mirror reads A's through the link). machine: the size scripts/k8s-dev.sh
   # uses; a smaller one leaves a worker's runtime container under 1 GiB.
+  # extraEgressCIDRs: workers join through the join forwarder, which here
+  # has a private address; the chart's worker policy shuts those (as for a
+  # customer who reaches Aerol through PrivateLink).
   cat >"$sd/values-b.yaml" <<VALUES
 mode: cluster
 privilegeMode: single
 identity: { enabled: true }
+networkPolicy:
+  extraEgressCIDRs: ["$join/32"]
 cluster:
   zones: [z-a]
   gateways:
