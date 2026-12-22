@@ -177,6 +177,10 @@ All four images and the chart itself are signed keyless by AerolVM's release wor
 
 To make Kubernetes refuse any AerolVM pod whose image the release workflow did not sign, apply the chart's `examples/kyverno-signed-images.yaml` (Kyverno 1.15 or later). It also pins each image to the digest it checked.
 
+The operator runs every `aerolvm`, `aerolvm-edge` and `aerolvm-runtime` container by digest. The first time it sees a version, it reads which digest each tag points to and saves it in the `AerolCluster` status, under `releaseImages`. Every pod it makes or upgrades to that version then uses those digests. If someone moves a tag later, even during an upgrade, no pod picks up the new image. The operator reads the tags with the cluster's `images.pullSecrets`. Until it has the digests for a version, it starts no pod and no upgrade on that version. The `ImagesPinned` condition on the `AerolCluster` says why. The operator does not check the signatures itself yet: use Kyverno for that.
+
+If your mirror lets the machines in with their own cloud role (ECR with the node role, say) and there is no pull secret, the operator cannot read the tags. Add a pull secret it can use, or set `cluster.operator.pinImageDigests: false` to run the images by tag.
+
 ## The metadata service
 
 Each cloud machine has a metadata service that hands out the machine's own cloud credentials. No pod and no sandbox should reach it. AerolVM's firewall already blocks sandboxes from it. The machine's settings are the second wall:
