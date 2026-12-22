@@ -283,6 +283,10 @@ firewall() {
   for node in $(kind get nodes --name "$B"); do
     {
       echo 'set -e'
+      # kube-proxy rewrites the node's rules all the time: wait for the
+      # xtables lock instead of failing on it.
+      echo 'iptables() { command iptables -w 30 "$@"; }'
+      echo 'ip6tables() { command ip6tables -w 30 "$@"; }'
       echo 'iptables -N BYOC-LAB 2>/dev/null || iptables -F BYOC-LAB'
       echo 'iptables -A BYOC-LAB -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN'
       for ip in $aips; do echo "iptables -A BYOC-LAB -d $ip -j REJECT"; done
