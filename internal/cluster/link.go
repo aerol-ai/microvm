@@ -12,6 +12,16 @@ package cluster
 //	        ◄── stream "relay <worker id>"   orchestrator reaches a worker
 //	        ──► stream "call"                 a node reaches the orchestrator
 //
+// One endpoint may front every orchestrator node of a cell (a load
+// balancer, or the regional router that picks the cell by SNI). A dial
+// through it lands on any node, so after the first answer names the
+// cell's nodes, each dial aims at a node this gateway holds no session
+// to: it names the node in ALPN, and a node refuses a dial aimed at
+// another at the ClientHello, before it would replace that gateway's
+// session. A missed dial is retried at once (linkAimSpread). The gateway
+// runs a dial loop per endpoint, plus a cover loop for each node beyond
+// the number of endpoints, so it holds one session to each node.
+//
 // Workers never dial Aerol and need no route to it (ER7). The orchestrator
 // checks the gateway's node:<id> and role SANs when the session opens. The
 // calls inside each stream still run node-pinned mTLS end to end, so a
@@ -33,6 +43,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"expvar"
 	"fmt"
@@ -40,6 +51,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -88,6 +100,18 @@ const (
 	// backoff. One that drops sooner keeps growing it, so a flapping
 	// endpoint is not redialed in a tight loop.
 	linkStableSession = 10 * time.Second
+
+	// Aimed dials. A dial through a shared endpoint that reached another
+	// node than the one it aimed at is tried again after up to
+	// linkAimSpread, linkAimQuickTries times in a row, before the backoff
+	// above takes over: a load balancer spreads new connections, so a miss
+	// is the expected case, while a sticky one must not be hammered.
+	linkAimALPNPrefix = "aerolvm-link/aim="
+	linkAimSpread     = 250 * time.Millisecond
+	linkAimQuickTries = 8
+	// linkIdleRecheck is how often a loop with no node to aim at looks
+	// again.
+	linkIdleRecheck = time.Second
 )
 
 // Link stream kinds.
@@ -107,6 +131,10 @@ var (
 	linkStreamRefusals  = expvar.NewMap("aerolvm_cluster_link_stream_refusals_total")
 	linkStreamsOpened   = expvar.NewInt("aerolvm_cluster_link_streams_opened_total")
 	linkRedials         = expvar.NewInt("aerolvm_cluster_link_redials_total")
+	// linkAimMisses counts aimed dials that reached another node and were
+	// refused. A rate that stays high means the endpoint sticks to one
+	// node, and the gateway holds fewer sessions than the cell has nodes.
+	linkAimMisses = expvar.NewInt("aerolvm_cluster_link_aim_misses_total")
 	// The orchestrator file reload (link_reload.go): files taken, files
 	// refused (each bad file once), and 1 while the file on disk is
 	// refused and an older one is in use. Alert on the gauge.
@@ -117,6 +145,35 @@ var (
 
 // ErrLinkNotLinked is returned when no session to the node is open.
 var ErrLinkNotLinked = errors.New("cluster link: node is not linked")
+
+// errLinkAimMissed is an aimed dial that did not reach its node.
+var errLinkAimMissed = errors.New("cluster link: the dial reached another orchestrator node")
+
+// linkAimALPN is the ALPN value that aims a dial at nodeID, "" when the id
+// is too long for one (255 bytes): that dial goes unaimed.
+func linkAimALPN(nodeID string) string {
+	v := linkAimALPNPrefix + hex.EncodeToString([]byte(nodeID))
+	if nodeID == "" || len(v) > 255 {
+		return ""
+	}
+	return v
+}
+
+// linkAimOf is the node a ClientHello's ALPN values aim at. ok is false
+// for an unaimed dial; a malformed aim comes back as "", which names no
+// node and is refused.
+func linkAimOf(protos []string) (nodeID string, ok bool) {
+	for _, p := range protos {
+		if h, found := strings.CutPrefix(p, linkAimALPNPrefix); found {
+			b, err := hex.DecodeString(h)
+			if err != nil {
+				return "", true
+			}
+			return string(b), true
+		}
+	}
+	return "", false
+}
 
 // LinkRefusedError is what the opener of a stream sees when the other end
 // refused it. Reason is the acceptor's one-line reason.
@@ -275,6 +332,9 @@ type linkSession struct {
 	peerID  string
 	mux     *yamux.Session
 	started time.Time
+	// endpoint is the address the gateway dialed ("" on the
+	// orchestrator's end).
+	endpoint string
 }
 
 // open starts a stream of kind with arg. It does not wait for the
@@ -353,6 +413,17 @@ func (r *linkRegistry) get(peerID string) (*linkSession, bool) {
 		return nil, false
 	}
 	return s, true
+}
+
+// closeWhere closes every session match picks; each one's loop sees it end.
+func (r *linkRegistry) closeWhere(match func(*linkSession) bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, s := range r.sessions {
+		if match(s) {
+			_ = s.mux.Close()
+		}
+	}
 }
 
 func (r *linkRegistry) peers() []string {
@@ -558,9 +629,13 @@ func (s *LinkServer) Serve(ln net.Listener) {
 // connection, then serves the session until it ends.
 func (s *LinkServer) accept(raw net.Conn) {
 	_ = raw.SetDeadline(time.Now().Add(internalTLSHandshakeTimeout))
-	conn := tls.Server(raw, s.cfg.TLS.serverConfig())
+	conn := tls.Server(raw, s.tlsConfig())
 	if err := conn.HandshakeContext(s.ctx); err != nil {
-		linkSessionRefusals.Add("handshake", 1)
+		if errors.Is(err, errLinkAimMissed) {
+			linkSessionRefusals.Add("aimed_elsewhere", 1)
+		} else {
+			linkSessionRefusals.Add("handshake", 1)
+		}
 		_ = raw.Close()
 		return
 	}
@@ -603,6 +678,23 @@ func (s *LinkServer) accept(raw net.Conn) {
 	if s.cfg.Logger != nil {
 		s.cfg.Logger.Info("cluster link: gateway unlinked", "peer", peerID)
 	}
+}
+
+// tlsConfig is the cluster server config, plus the aim check: a dial
+// aimed at another node is refused at the ClientHello. It must not get as
+// far as a session: a newer session from a gateway replaces its older one
+// (linkRegistry), so a missed aim would cut the session that gateway
+// already holds here.
+func (s *LinkServer) tlsConfig() *tls.Config {
+	cfg := s.cfg.TLS.serverConfig()
+	self := s.cfg.TLS.nodeID
+	cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		if aim, ok := linkAimOf(hello.SupportedProtos); ok && aim != self {
+			return nil, fmt.Errorf("%w: aimed at %q, this is %q", errLinkAimMissed, aim, self)
+		}
+		return nil, nil
+	}
+	return cfg
 }
 
 // checkGateway refuses anything but a gateway (role ingress) with a node
@@ -679,8 +771,18 @@ type LinkClientConfig struct {
 	jitter func(n int64) int64
 }
 
-// LinkClient is the gateway end: it keeps one session to each endpoint and
-// redials it when it drops.
+// LinkClient is the gateway end: it keeps one session to each
+// orchestrator node, through the endpoints it is given, and redials a
+// session when it drops.
+//
+//	endpoint loops: one per endpoint (SetEndpoints)
+//	cover loops:    one per node beyond the number of endpoints
+//	                (nodes named by the sync answers), taking turns on
+//	                the endpoints
+//
+// Once an answer has named the nodes, every dial aims at a node no loop
+// holds or is dialing (aim). A loop with nothing to aim at waits, so it
+// never takes a node from another loop.
 type LinkClient struct {
 	cfg     LinkClientConfig
 	reg     *linkRegistry
@@ -690,11 +792,21 @@ type LinkClient struct {
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 
-	// mu guards loops, and orders SetEndpoints against Close: a loop is
-	// never added once Close has cancelled ctx.
+	// mu guards everything below, and orders SetEndpoints and the cover
+	// loops against Close: a loop is never added once Close has cancelled
+	// ctx.
 	mu sync.Mutex
 	// loops stops each endpoint's dial loop, and with it the session.
 	loops map[string]context.CancelFunc
+	// eps is the endpoint list in the order given; cover loops take turns
+	// on it.
+	eps []string
+	// coverWant is how many cover loops the cell needs; coverRunning
+	// holds the ones running, by index.
+	coverWant    int
+	coverRunning map[int]bool
+	// aiming holds the nodes a dial in flight aims at.
+	aiming map[string]bool
 }
 
 // NewLinkClient builds the gateway end. Start begins dialing.
@@ -724,13 +836,15 @@ func NewLinkClient(cfg LinkClientConfig) (*LinkClient, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &LinkClient{
-		cfg:     cfg,
-		reg:     newLinkRegistry(),
-		streams: &linkStreamServer{handlers: cfg.Handlers, maxStreams: cfg.MaxStreams, logger: cfg.Logger},
-		infos:   newLinkInfoBook(),
-		ctx:     ctx,
-		cancel:  cancel,
-		loops:   map[string]context.CancelFunc{},
+		cfg:          cfg,
+		reg:          newLinkRegistry(),
+		streams:      &linkStreamServer{handlers: cfg.Handlers, maxStreams: cfg.MaxStreams, logger: cfg.Logger},
+		infos:        newLinkInfoBook(),
+		ctx:          ctx,
+		cancel:       cancel,
+		loops:        map[string]context.CancelFunc{},
+		coverRunning: map[int]bool{},
+		aiming:       map[string]bool{},
 	}, nil
 }
 
@@ -767,9 +881,9 @@ func (c *LinkClient) Start() { c.SetEndpoints(c.cfg.Endpoints) }
 
 // SetEndpoints moves the links to eps without a restart (Phase 2 item 1):
 // a dial loop starts for each new endpoint, and a gone endpoint's loop
-// stops and ends its session. A kept endpoint's session is untouched. The
-// caller checks eps (config.ParseOrchestratorFile). After Close it does
-// nothing.
+// stops and ends its session, as does any cover loop's session dialed
+// through it. A kept endpoint's session is untouched. The caller checks
+// eps (config.ParseOrchestratorFile). After Close it does nothing.
 func (c *LinkClient) SetEndpoints(eps []string) (added, removed int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -777,7 +891,11 @@ func (c *LinkClient) SetEndpoints(eps []string) (added, removed int) {
 		return 0, 0
 	}
 	want := make(map[string]bool, len(eps))
+	c.eps = c.eps[:0]
 	for _, ep := range eps {
+		if !want[ep] {
+			c.eps = append(c.eps, ep)
+		}
 		want[ep] = true
 	}
 	for ep, stop := range c.loops {
@@ -787,7 +905,10 @@ func (c *LinkClient) SetEndpoints(eps []string) (added, removed int) {
 			removed++
 		}
 	}
-	for _, ep := range eps {
+	if removed > 0 {
+		c.reg.closeWhere(func(s *linkSession) bool { return !want[s.endpoint] })
+	}
+	for _, ep := range c.eps {
 		if _, ok := c.loops[ep]; ok {
 			continue
 		}
@@ -796,11 +917,111 @@ func (c *LinkClient) SetEndpoints(eps []string) (added, removed int) {
 		c.wg.Add(1)
 		go func() {
 			defer c.wg.Done()
-			c.run(ctx, ep)
+			c.run(ctx, ep, -1)
 		}()
 		added++
 	}
+	c.reconcileCoversLocked()
 	return added, removed
+}
+
+// reconcileCoversLocked starts the cover loops the cell needs: one per
+// node the answers name beyond the number of endpoints. A cover loop past
+// the count stops once it holds no session (retireCover). Caller holds mu.
+func (c *LinkClient) reconcileCoversLocked() {
+	if c.ctx.Err() != nil {
+		return
+	}
+	c.coverWant = max(0, len(c.infos.view().Servers)-len(c.eps))
+	for i := range c.coverWant {
+		if c.coverRunning[i] {
+			continue
+		}
+		c.coverRunning[i] = true
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			c.run(c.ctx, "", i)
+		}()
+	}
+}
+
+// retireCover reports whether cover loop i is past the count, and if so
+// lets it go.
+func (c *LinkClient) retireCover(i int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if i < c.coverWant && c.ctx.Err() == nil {
+		return false
+	}
+	delete(c.coverRunning, i)
+	return true
+}
+
+// aim picks the node a loop dials next and marks it as aimed at. Before
+// any answer has named the nodes, a loop dials unaimed ("") the first time
+// and goes back to the node it last held after that. Once they are named,
+// it aims at a named node that no loop holds or is dialing, its own last
+// node first; ok is false when there is none, and the loop waits.
+func (c *LinkClient) aim(last string) (target string, ok bool) {
+	servers := c.infos.view().Servers
+	if len(servers) == 0 {
+		return last, true
+	}
+	linked := map[string]bool{}
+	for _, id := range c.reg.peers() {
+		linked[id] = true
+	}
+	ids := make([]string, 0, len(servers))
+	for _, s := range servers {
+		ids = append(ids, s.NodeID)
+	}
+	sort.Strings(ids)
+	if last != "" && slices.Contains(ids, last) {
+		ids = append([]string{last}, ids...)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, id := range ids {
+		if id != "" && !linked[id] && !c.aiming[id] {
+			c.aiming[id] = true
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// release ends an aim taken by aim.
+func (c *LinkClient) release(target string) {
+	if target == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.aiming, target)
+	c.mu.Unlock()
+}
+
+// endpointAt is the endpoint a cover loop dials on turn n, "" for none.
+func (c *LinkClient) endpointAt(n int) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.eps) == 0 {
+		return ""
+	}
+	return c.eps[n%len(c.eps)]
+}
+
+// idle waits linkIdleRecheck; false when ctx ended. It is not the redial
+// backoff, so it does not go through cfg.sleep.
+func (c *LinkClient) idle(ctx context.Context) bool {
+	t := time.NewTimer(linkIdleRecheck)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // Endpoints lists the endpoints this client dials.
@@ -815,13 +1036,36 @@ func (c *LinkClient) Endpoints() []string {
 	return out
 }
 
-// run keeps one endpoint linked until ctx ends: Close, or SetEndpoints
-// dropping the endpoint.
-func (c *LinkClient) run(ctx context.Context, endpoint string) {
-	attempt := 0
+// run is one dial loop, until ctx ends (Close, or SetEndpoints dropping
+// the endpoint). An endpoint's loop passes its endpoint and cover -1; a
+// cover loop passes "" and its index, takes turns on the endpoints, and
+// stops once the cell no longer needs it.
+func (c *LinkClient) run(ctx context.Context, endpoint string, cover int) {
+	attempt, misses, turn := 0, 0, max(cover, 0)
+	last := ""
 	for {
-		sess, err := c.dial(ctx, endpoint)
+		if cover >= 0 && c.retireCover(cover) {
+			return
+		}
+		target, ok := c.aim(last)
+		ep := endpoint
+		if ok && ep == "" {
+			if ep = c.endpointAt(turn); ep == "" {
+				c.release(target)
+				ok = false
+			}
+		}
+		if !ok {
+			if !c.idle(ctx) {
+				return
+			}
+			continue
+		}
+		sess, err := c.dial(ctx, ep, target)
+		c.release(target)
+		missed := false
 		if err == nil {
+			last, misses = sess.peerID, 0
 			syncDone := make(chan struct{})
 			go func() {
 				defer close(syncDone)
@@ -834,19 +1078,32 @@ func (c *LinkClient) run(ctx context.Context, endpoint string) {
 			}
 			_ = sess.mux.Close()
 			if c.cfg.Logger != nil {
-				c.cfg.Logger.Warn("cluster link: session to orchestrator ended", "endpoint", endpoint, "orchestrator", sess.peerID)
+				c.cfg.Logger.Warn("cluster link: session to orchestrator ended", "endpoint", ep, "orchestrator", sess.peerID)
 			}
 			if time.Since(sess.started) >= linkStableSession {
 				attempt = 0
 			}
-		} else if ctx.Err() == nil && c.cfg.Logger != nil {
-			c.cfg.Logger.Warn("cluster link: dial orchestrator failed", "endpoint", endpoint, "error", err)
+		} else if ctx.Err() == nil {
+			if errors.Is(err, errLinkAimMissed) {
+				linkAimMisses.Add(1)
+				misses++
+				turn++
+				missed = misses <= linkAimQuickTries
+			}
+			if !missed && c.cfg.Logger != nil {
+				c.cfg.Logger.Warn("cluster link: dial orchestrator failed", "endpoint", ep, "aim", target, "error", err)
+			}
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		delay := linkRedialDelay(attempt, c.cfg.jitter)
-		attempt++
+		var delay time.Duration
+		if missed {
+			delay = time.Duration(c.cfg.jitter(int64(linkAimSpread)))
+		} else {
+			delay = linkRedialDelay(attempt, c.cfg.jitter)
+			attempt++
+		}
 		if err := c.cfg.sleep(ctx, delay); err != nil {
 			return
 		}
@@ -854,17 +1111,30 @@ func (c *LinkClient) run(ctx context.Context, endpoint string) {
 	}
 }
 
-// dial opens one session to endpoint and registers it.
-func (c *LinkClient) dial(ctx context.Context, endpoint string) (*linkSession, error) {
+// dial opens one session to endpoint and registers it. A non-empty target
+// aims the dial at that node (linkAimALPN); a node that is not the target
+// refuses it at the ClientHello, and dial reports errLinkAimMissed. A
+// refusal looks like any failed handshake from this side, so every failed
+// aimed handshake counts as a miss: the loop retries it quickly a few
+// times, then backs off as for any failure.
+func (c *LinkClient) dial(ctx context.Context, endpoint, target string) (*linkSession, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, internalDialTimeout+internalTLSHandshakeTimeout)
 	defer cancel()
 	raw, err := c.cfg.Dial(dialCtx, "tcp", endpoint)
 	if err != nil {
 		return nil, err
 	}
-	conn := tls.Client(raw, c.cfg.TLS.clientConfig())
+	tlsCfg := c.cfg.TLS.clientConfig()
+	alpn := linkAimALPN(target)
+	if alpn != "" {
+		tlsCfg.NextProtos = []string{alpn}
+	}
+	conn := tls.Client(raw, tlsCfg)
 	if err := conn.HandshakeContext(dialCtx); err != nil {
 		_ = raw.Close()
+		if alpn != "" {
+			return nil, fmt.Errorf("%w: aimed at %q: tls handshake: %v", errLinkAimMissed, target, err)
+		}
 		return nil, fmt.Errorf("tls handshake: %w", err)
 	}
 	leaf := conn.ConnectionState().PeerCertificates[0]
@@ -872,6 +1142,12 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string) (*linkSession, e
 	if peerID == "" {
 		_ = conn.Close()
 		return nil, errors.New("orchestrator certificate names no node id")
+	}
+	if alpn != "" && peerID != target {
+		// A node that does not check aims took it. Never use it: the
+		// loop that holds peerID's session is the one meant to.
+		_ = conn.Close()
+		return nil, fmt.Errorf("%w: aimed at %q, reached %q", errLinkAimMissed, target, peerID)
 	}
 	// Only an orchestrator node may hold the other end. Any node
 	// certificate chains to the cluster CA, so without this a worker or
@@ -886,7 +1162,7 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string) (*linkSession, e
 		_ = conn.Close()
 		return nil, err
 	}
-	sess := &linkSession{peerID: peerID, mux: mux, started: time.Now()}
+	sess := &linkSession{peerID: peerID, mux: mux, started: time.Now(), endpoint: endpoint}
 	c.reg.put(sess)
 	if c.cfg.Logger != nil {
 		c.cfg.Logger.Info("cluster link: linked to orchestrator", "endpoint", endpoint, "orchestrator", peerID)
@@ -923,6 +1199,10 @@ func (c *LinkClient) syncLoop(ctx context.Context, sess *linkSession) {
 		info, err := linkSyncOnce(ctx, sess, report)
 		if err == nil {
 			c.infos.put(info, time.Now())
+			// The answer may name a node no loop can cover yet.
+			c.mu.Lock()
+			c.reconcileCoversLocked()
+			c.mu.Unlock()
 		} else if !sess.mux.IsClosed() && c.cfg.Logger != nil {
 			c.cfg.Logger.Warn("cluster link: sync failed", "orchestrator", sess.peerID, "error", err)
 		}

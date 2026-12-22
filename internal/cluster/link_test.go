@@ -297,7 +297,7 @@ func TestLinkClientRefusesNonOrchestrator(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			if _, err := c.dial(context.Background(), ln.Addr().String()); err == nil || !strings.Contains(err.Error(), "presents role") {
+			if _, err := c.dial(context.Background(), ln.Addr().String(), ""); err == nil || !strings.Contains(err.Error(), "presents role") {
 				t.Fatalf("dial to a %s = %v, want a role refusal", imposter, err)
 			}
 			if len(c.Linked()) != 0 {
@@ -693,7 +693,7 @@ func TestLinkBadPeers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if _, err := c.dial(context.Background(), dead); err == nil {
+	if _, err := c.dial(context.Background(), dead, ""); err == nil {
 		t.Fatal("dial to a closed port succeeded")
 	}
 }
@@ -712,5 +712,242 @@ func TestLinkSleepCtx(t *testing.T) {
 	}
 	if err := sleepCtx(ctx, 0); !errors.Is(err, context.Canceled) {
 		t.Fatalf("zero sleep on a done context = %v", err)
+	}
+}
+
+// linkSpreader is a TCP forwarder that sends each new connection to the
+// next backend in turn: one load-balanced endpoint in front of every
+// orchestrator node of a cell.
+func linkSpreader(t *testing.T, backends []string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var n atomic.Int64
+	go func() {
+		for {
+			down, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", backends[int(n.Add(1)-1)%len(backends)])
+			if err != nil {
+				_ = down.Close()
+				continue
+			}
+			go func() { _, _ = io.Copy(up, down); _ = up.Close() }()
+			go func() { _, _ = io.Copy(down, up); _ = down.Close() }()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func linkRefusals(reason string) int64 {
+	if v, ok := linkSessionRefusals.Get(reason).(*expvar.Int); ok {
+		return v.Value()
+	}
+	return 0
+}
+
+// A gateway given one endpoint that fronts three orchestrator nodes holds
+// a session to each of them, not just the one the first dial reached
+// (the BYOC lab found the cell split: two servers never heard a gateway).
+// No aimed dial cuts a session a node already holds, and a node whose
+// session ends is reached again through the same endpoint.
+func TestLinkClientReachesEveryNodeBehindOneEndpoint(t *testing.T) {
+	ids := []string{"orch-1", "orch-2", "orch-3"}
+	tlsByID := linkTestTLS(t, map[string]string{"orch-1": JoinRoleServer, "orch-2": JoinRoleServer, "orch-3": JoinRoleServer, "gw-1": JoinRoleIngress})
+	cell := LinkInfo{}
+	for _, id := range ids {
+		cell.Servers = append(cell.Servers, LinkMember{NodeID: id, Role: JoinRoleServer})
+	}
+	srvs := map[string]*LinkServer{}
+	var addrs []string
+	for _, id := range ids {
+		answer := cell
+		answer.NodeID = id
+		srv, addr := startLinkServer(t, tlsByID[id], LinkServerConfig{Handlers: map[string]LinkStreamHandler{
+			LinkStreamSync: linkSyncHandler(func(string, LinkReport) {}, func() LinkInfo { return answer }),
+		}})
+		srvs[id], addrs = srv, append(addrs, addr)
+	}
+	front := linkSpreader(t, addrs)
+	cli := startLinkClient(t, tlsByID["gw-1"], LinkClientConfig{Endpoints: []string{front}})
+	everyNode := func() bool {
+		if len(cli.Linked()) != len(ids) {
+			return false
+		}
+		for _, srv := range srvs {
+			if !srv.IsLinked("gw-1") {
+				return false
+			}
+		}
+		return true
+	}
+	linkWait(t, "a session to every node", everyNode)
+	held := map[string]*linkSession{}
+	for id, srv := range srvs {
+		held[id], _ = srv.reg.get("gw-1")
+	}
+	// The loops have nothing left to aim at: they wait, and no dial
+	// replaces a held session.
+	time.Sleep(3 * linkAimSpread)
+	for id, srv := range srvs {
+		if cur, _ := srv.reg.get("gw-1"); cur != held[id] || cur.mux.IsClosed() {
+			t.Fatalf("%s's session was replaced while every node was held", id)
+		}
+	}
+
+	// orch-2's session ends: a loop aims there again and gets it back
+	// through the shared endpoint; the other two are untouched.
+	_ = held["orch-2"].mux.Close()
+	linkWait(t, "orch-2 back", func() bool {
+		cur, ok := srvs["orch-2"].reg.get("gw-1")
+		return ok && cur != held["orch-2"] && everyNode()
+	})
+	for _, id := range []string{"orch-1", "orch-3"} {
+		if cur, _ := srvs[id].reg.get("gw-1"); cur != held[id] || cur.mux.IsClosed() {
+			t.Fatalf("%s's session was cut while orch-2 was redialed", id)
+		}
+	}
+}
+
+// A dial aimed at another node is refused at the ClientHello, so the
+// session the gateway already holds there stands; a dial aimed at the
+// node itself is taken. A node that does not check aims is caught by the
+// gateway, which never uses the session.
+func TestLinkAimedDials(t *testing.T) {
+	tlsByID := linkTestTLS(t, map[string]string{"orch-1": JoinRoleServer, "gw-1": JoinRoleIngress})
+	srv, addr := startLinkServer(t, tlsByID["orch-1"], LinkServerConfig{})
+	startLinkClient(t, tlsByID["gw-1"], LinkClientConfig{Endpoints: []string{addr}})
+	linkWait(t, "linked", func() bool { return srv.IsLinked("gw-1") })
+	held, _ := srv.reg.get("gw-1")
+
+	probe, err := NewLinkClient(LinkClientConfig{TLS: tlsByID["gw-1"], Endpoints: []string{addr}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = probe.Close() })
+	before, missesBefore := linkRefusals("aimed_elsewhere"), linkAimMisses.Value()
+	if _, err := probe.dial(context.Background(), addr, "orch-2"); !errors.Is(err, errLinkAimMissed) {
+		t.Fatalf("dial aimed at orch-2 through orch-1 = %v, want a miss", err)
+	}
+	linkWait(t, "the refusal counted", func() bool { return linkRefusals("aimed_elsewhere") == before+1 })
+	if cur, _ := srv.reg.get("gw-1"); cur != held || held.mux.IsClosed() {
+		t.Fatal("a missed aim cut the gateway's session")
+	}
+	if linkAimMisses.Value() != missesBefore {
+		t.Fatal("dial counted a miss; the loop counts them")
+	}
+	sess, err := probe.dial(context.Background(), addr, "orch-1")
+	if err != nil || sess.peerID != "orch-1" || sess.endpoint != addr {
+		t.Fatalf("dial aimed at orch-1 = %+v, %v", sess, err)
+	}
+
+	// A plain cluster TLS server (no aim check) answers as orch-1.
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", tlsByID["orch-1"].serverConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _ = c.(*tls.Conn).Handshake(); _, _ = io.Copy(io.Discard, c) }()
+		}
+	}()
+	if _, err := probe.dial(context.Background(), ln.Addr().String(), "orch-2"); !errors.Is(err, errLinkAimMissed) || !strings.Contains(err.Error(), `reached "orch-1"`) {
+		t.Fatalf("aimed dial to a server that ignores aims = %v", err)
+	}
+}
+
+func TestLinkAimALPN(t *testing.T) {
+	for _, id := range []string{"orch-1", "aerolvm-server-0", "n\x00odd"} {
+		got, ok := linkAimOf([]string{"h2", linkAimALPN(id)})
+		if !ok || got != id {
+			t.Errorf("round trip %q = %q, %v", id, got, ok)
+		}
+	}
+	if linkAimALPN("") != "" || linkAimALPN(strings.Repeat("x", 120)) != "" {
+		t.Error("an empty or too long id got an aim")
+	}
+	if got, ok := linkAimOf([]string{linkAimALPNPrefix + "zz"}); !ok || got != "" {
+		t.Errorf("malformed aim = %q, %v; want a refusal", got, ok)
+	}
+	if _, ok := linkAimOf([]string{"h2", "http/1.1"}); ok {
+		t.Error("an unaimed hello read as aimed")
+	}
+}
+
+// The bookkeeping behind the cover loops: a loop past the count retires,
+// a loop with nothing to aim at waits, and two loops never aim at the
+// same node.
+func TestLinkClientCoverBookkeeping(t *testing.T) {
+	tlsByID := linkTestTLS(t, map[string]string{"gw-1": JoinRoleIngress})
+	c, err := NewLinkClient(LinkClientConfig{TLS: tlsByID["gw-1"], Endpoints: []string{"127.0.0.1:1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.endpointAt(0) != "" {
+		t.Fatal("an endpoint before Start")
+	}
+	// No answer yet: a loop dials unaimed, then back to its last node.
+	if target, ok := c.aim(""); !ok || target != "" {
+		t.Fatalf("first aim = %q, %v", target, ok)
+	}
+	if target, ok := c.aim("orch-2"); !ok || target != "orch-2" {
+		t.Fatalf("aim before an answer = %q, %v", target, ok)
+	}
+	c.infos.put(LinkInfo{NodeID: "orch-1", Servers: []LinkMember{{NodeID: "orch-1"}, {NodeID: "orch-2"}}}, time.Now())
+	if target, ok := c.aim("orch-2"); !ok || target != "orch-2" {
+		t.Fatalf("aim back at the last node = %q, %v", target, ok)
+	}
+	if target, ok := c.aim(""); !ok || target != "orch-1" {
+		t.Fatalf("second loop = %q, %v; want the other node", target, ok)
+	}
+	if target, ok := c.aim(""); ok {
+		t.Fatalf("a third loop aimed at %q while both nodes are aimed at", target)
+	}
+	c.release("orch-1")
+	c.release("")
+	if target, ok := c.aim("gone"); !ok || target != "orch-1" {
+		t.Fatalf("after a release = %q, %v", target, ok)
+	}
+
+	c.mu.Lock()
+	c.coverWant, c.coverRunning = 2, map[int]bool{0: true, 1: true}
+	c.mu.Unlock()
+	if c.retireCover(1) {
+		t.Fatal("a needed cover loop retired")
+	}
+	c.mu.Lock()
+	c.coverWant = 1
+	c.mu.Unlock()
+	if !c.retireCover(1) || c.coverRunning[1] || !c.coverRunning[0] {
+		t.Fatalf("cover 1 past the count: running %v", c.coverRunning)
+	}
+
+	start := time.Now()
+	if !c.idle(context.Background()) || time.Since(start) < linkIdleRecheck {
+		t.Fatal("idle returned early")
+	}
+	_ = c.Close()
+	if c.idle(c.ctx) {
+		t.Fatal("idle after Close")
+	}
+	if !c.retireCover(0) {
+		t.Fatal("a cover loop outlived Close")
+	}
+	c.mu.Lock()
+	c.reconcileCoversLocked()
+	running := len(c.coverRunning)
+	c.mu.Unlock()
+	if running != 0 {
+		t.Fatalf("covers started after Close: %d", running)
 	}
 }
