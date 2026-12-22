@@ -633,8 +633,16 @@ jobs:
       - name: Build and push
         run: scripts/build-images.sh --dist dist --version "$VERSION" --registry "$REGISTRY" --push --metadata-dir image-meta
 
+      # The newest installer (v4.1.4) installs cosign v3.1.5 unless told
+      # otherwise, and v3.1.6 fixes GHSA-2x42-5f92-cm4x, GHSA-vv3j-mww7-7h5p,
+      # GHSA-m887-h3mp-ww97 and GHSA-8984-84r5-8mvx. The installer checks
+      # the version asked for against sigstore's signatures, with its own
+      # hash-pinned v3.1.5, before it installs it. Drop cosign-release once
+      # an installer release defaults to v3.1.6 or later.
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
 
       - name: Sign
         run: |
@@ -750,8 +758,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The same cosign as the images job (see there).
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
 
       - name: Sign
         run: cosign sign --yes "$CHART_REPO/aerolvm@$CHART_DIGEST"
