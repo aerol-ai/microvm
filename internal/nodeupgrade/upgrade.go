@@ -214,6 +214,11 @@ func (u *Upgrader) Run(ctx context.Context, req Request) (*State, error) {
 		u.logf("%s is already installed; nothing to do", req.Version)
 		return st, u.save(st)
 	}
+	// Before anything is staged or run: no hash of the request is
+	// trusted until the release key's signature covers it (signature.go).
+	if err := u.checkReleaseSignature(ctx, st, req, specs); err != nil {
+		return u.failEarly(st, err)
+	}
 
 	st.FromVersion = u.installedVersion(ctx)
 	if err := checkOrder(st.FromVersion, req); err != nil {

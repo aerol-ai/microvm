@@ -62,6 +62,13 @@ type Request struct {
 	// rollout leader sets it on the calls it makes: it checked quorum and
 	// moved leadership itself before calling the node.
 	AllowDowntime bool
+	// AllowUnsigned installs files with no release signature over the
+	// checksums they are checked against (signature.go): dev and test
+	// builds, which have none. Only `sandboxd upgrade node
+	// --allow-unsigned`, run by hand as root on the node, sets it; no API
+	// request carries it, so the caller of a remote upgrade (a control
+	// plane, an admin token) can never turn the check off.
+	AllowUnsigned bool
 	// PrepareBudget is the upgrade pre-step's budget, which the
 	// BeforeStop hook passes to the node's own route
 	// (upgradewire.UpgradePrepareRequest); zero is the route's default. A
@@ -136,6 +143,11 @@ func (r *Request) validate(goos, goarch string) ([]fileSpec, error) {
 		sum := strings.ToLower(strings.TrimSpace(r.SHA256[name]))
 		if !hashRe.MatchString(sum) {
 			return nil, usageErr("--sha256 %s: %q is not a hex SHA-256", name, r.SHA256[name])
+		}
+		if isSignedChecksumsFile(name) {
+			// Installs nothing: it is what the other files are checked
+			// against (signature.go), and its hash only checks its copy.
+			continue
 		}
 		role, err := roleOf(name, goos, goarch)
 		if err != nil {
@@ -216,6 +228,9 @@ func (r Request) Args() []string {
 	}
 	if r.AllowUnversioned {
 		args = append(args, "--allow-unversioned")
+	}
+	if r.AllowUnsigned {
+		args = append(args, "--allow-unsigned")
 	}
 	if r.SkipHostApply {
 		args = append(args, "--skip-host-apply")
