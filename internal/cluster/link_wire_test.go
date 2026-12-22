@@ -650,3 +650,40 @@ func TestAgentLocalPeerAddr(t *testing.T) {
 		}
 	}
 }
+
+// A worker's API peer check (IsLivePeer, via LookupMember) takes the
+// orchestrator nodes of its link view, as its internal listener does: the
+// BYOC lab's decommission stalled because every move the leader asked
+// for got 403 "cluster peer not in membership" from the worker.
+func TestAgentLookupMemberSeesOrchestratorNodes(t *testing.T) {
+	g := &gossipNode{memberIndex: newGossipMemberIndex()}
+	g.memberIndex.upsert(Member{NodeID: "gw-1", Role: config.NodeRoleIngress, InternalURL: "https://10.1.0.4:7002", Alive: true})
+	// A gossip member with an orchestrator node's id wins over the view.
+	g.memberIndex.upsert(Member{NodeID: "orch-3", Role: config.NodeRoleServer, InternalURL: "https://10.1.0.9:7002", Alive: false})
+	l := &agentLink{}
+	l.info.Store(&LinkInfo{NodeID: "orch-1", LeaderID: "orch-2", Servers: []LinkMember{
+		{NodeID: "orch-1", Role: JoinRoleServer}, {NodeID: "orch-2", Role: JoinRoleServer}, {NodeID: "orch-3", Role: JoinRoleServer},
+	}})
+	a := &Agent{nodeID: "w-1", gossip: g, link: l}
+
+	m, ok := a.LookupMember("orch-2")
+	if !ok || !m.Alive || m.InternalURL != linkInternalURL("orch-2") || m.Role != JoinRoleServer {
+		t.Fatalf("orch-2 = %+v, %v", m, ok)
+	}
+	if !IsLivePeer(a, "orch-2") || !IsLivePeer(a, "gw-1") {
+		t.Fatal("the leader or a gossip member refused by the peer check")
+	}
+	if m, _ := a.LookupMember("orch-3"); m.InternalURL != "https://10.1.0.9:7002" || IsLivePeer(a, "orch-3") {
+		t.Fatalf("the view overrode gossip: %+v", m)
+	}
+	for _, id := range []string{"nobody", ""} {
+		if _, ok := a.LookupMember(id); ok || IsLivePeer(a, id) {
+			t.Fatalf("%q found", id)
+		}
+	}
+	// Not in remote mode: no link, no orchestrator node from anywhere.
+	flat := &Agent{nodeID: "w-1", gossip: g}
+	if _, ok := flat.LookupMember("orch-2"); ok {
+		t.Fatal("a flat agent found an orchestrator node outside gossip")
+	}
+}

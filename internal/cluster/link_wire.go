@@ -460,12 +460,19 @@ func (l *agentLink) servers() []Member {
 // view: the agent's internal server lets those call it (the orchestrator
 // reaches a worker through a relay stream).
 func (l *agentLink) isServer(nodeID string) bool {
+	_, ok := l.server(nodeID)
+	return ok
+}
+
+// server is the orchestrator node nodeID as the current view has it, at
+// its link address and alive, as servers lists it.
+func (l *agentLink) server(nodeID string) (Member, bool) {
 	for _, s := range l.view().Servers {
-		if s.NodeID == nodeID {
-			return true
+		if s.NodeID == nodeID && nodeID != "" {
+			return Member{NodeID: s.NodeID, Role: s.Role, InternalURL: linkInternalURL(s.NodeID), Alive: true}, true
 		}
 	}
-	return false
+	return Member{}, false
 }
 
 func (l *agentLink) close() {

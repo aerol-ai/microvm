@@ -1341,7 +1341,12 @@ func (a *Agent) LocalMembers() []Member {
 }
 
 // LookupMember resolves one peer by ID via the local gossip index (O(1)),
-// falling back to a membership scan only when the index misses.
+// falling back to a membership scan only when the index misses. In remote
+// mode an orchestrator node is in no gossip this node shares: it is found
+// in the link's view of the cell, at its link address. Gossip wins on an
+// id. Every peer check reads this (IsLivePeer), so the leader's calls to
+// this node's peer routes, a decommission's moves among them, are taken
+// as they are on the internal listener (peerAuthorizer).
 func (a *Agent) LookupMember(id string) (Member, bool) {
 	if a == nil || id == "" {
 		return Member{}, false
@@ -1355,6 +1360,11 @@ func (a *Agent) LookupMember(id string) (Member, bool) {
 	// control-plane round trip that would carry the whole fleet.
 	for _, m := range a.LocalMembers() {
 		if m.NodeID == id {
+			return m, true
+		}
+	}
+	if a.link != nil {
+		if m, ok := a.link.server(id); ok {
 			return m, true
 		}
 	}
