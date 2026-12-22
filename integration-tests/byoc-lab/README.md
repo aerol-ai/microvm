@@ -37,8 +37,8 @@ integration-tests/byoc-lab/lab.sh /tmp/byoc-lab down
 
 The first argument is a state folder. It holds each cluster's own
 kubeconfig (never `~/.kube/config`), the Go build cache and `lab.txt`,
-which lists each step as PASS, FAIL or NOT RUN. The script exits non-zero
-when any step fails.
+which lists each step as PASS or FAIL. The script exits non-zero when any
+step fails.
 
 ## What each step checks
 
@@ -50,11 +50,26 @@ when any step fails.
 | `create-exec` | A sandbox made through a B gateway runs a command. |
 | `failover` | A create works after A's Raft leader pod is deleted, and again after a B gateway pod is deleted. |
 | `drain` | A worker holding a sandbox is decommissioned through the link. It leaves, B is Ready again, and a create works. |
-| `previews` | NOT RUN. A preview URL needs the edge on B's gateways (Phase 6). |
+| `previews` | B's gateways run the chart's edge (`edge.enabled`, domain `byoc.test`, a self-signed issuer). A server in a sandbox on port 8080 gets a URL, and the URL answers through the edge. |
 | `upgrade` | A second build. Only A's `spec.version` is raised. A's servers and B's nodes both move to it. B, still asking for the old version, rolls nothing back. |
 
 `check` runs every step but `upgrade`, which builds a second set of
 images and takes longer.
+
+## Delay and loss between the cells
+
+Two more steps measure the link under a slow or lossy network (plan
+Phase 1 item 0). Run them on cells that are up:
+
+```
+BYOC_LAB_NETEM="delay 20ms loss 1%" integration-tests/byoc-lab/lab.sh /tmp/byoc-lab netem latency
+BYOC_LAB_NETEM= integration-tests/byoc-lab/lab.sh /tmp/byoc-lab netem
+```
+
+| Step | What it does |
+|---|---|
+| `netem` | Puts `BYOC_LAB_NETEM` (`tc netem` arguments) on each forwarder. A packet crosses a forwarder once each way, so `delay 20ms` adds 40 ms to a round trip. Empty takes it off. |
+| `latency` | `BYOC_LAB_SAMPLES` (20) creates through a B gateway, each with one command. It prints create and command p50 and p99, the capacity pushes A's leader took, refused pushes, failovers and B's "not leader" answers. It passes when every call worked, A took at least 80 % of one push per worker per 5 s, refused none, and nothing failed over. |
 
 ## What it does not prove
 

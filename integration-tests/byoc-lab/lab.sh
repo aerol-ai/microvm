@@ -39,6 +39,18 @@
 #              old one and rolls nothing back
 #   down       both kind clusters and the forwarders
 #
+# The spike's steps (Phase 1 item 0), run on cells that are up:
+#   netem      puts BYOC_LAB_NETEM (tc netem arguments, for example
+#              "delay 20ms loss 1%") between the cells, on each forwarder;
+#              empty takes it off. Each packet crosses a forwarder once each
+#              way, so "delay 20ms" adds 40 ms to a round trip
+#   latency    BYOC_LAB_SAMPLES (20) creates through a B gateway, each with
+#              one exec: p50 and p99 of both, and what A saw meanwhile
+#              (capacity pushes, refusals, failovers) and B's "not leader"
+#              answers. It passes when no call failed, A took at least 80 %
+#              of one push per worker per 5 s, refused none and nothing
+#              failed over
+#
 # Needs Docker, kind, kubectl, curl, python3 and Helm 3.8 or later (HELM).
 # It touches only what it makes: the kind clusters aerolvm-byoc-a and
 # aerolvm-byoc-b, the byoc-edge-* containers and <state-dir>, which holds
@@ -67,6 +79,7 @@ sandbox_image="${BYOC_LAB_IMAGE:-docker.io/library/alpine:3.20}"
 port_a="${BYOC_LAB_PORT_A:-31521}"
 port_b="${BYOC_LAB_PORT_B:-31522}"
 port_edge="${BYOC_LAB_PORT_EDGE:-31523}"
+port_vars="${BYOC_LAB_PORT_VARS:-31524}"
 # B's edge domain: a name nothing resolves, reached through a port-forward.
 domain=byoc.test
 b_pods=10.245.0.0/16
@@ -601,6 +614,111 @@ check_previews() {
   api b DELETE "/sandboxes/$id" >/dev/null || true
 }
 
+netem() {
+  local name img
+  img="$(docker inspect -f '{{.Config.Image}}' "$A-control-plane")"
+  for name in link join api; do
+    if [[ -n "${BYOC_LAB_NETEM:-}" ]]; then
+      # shellcheck disable=SC2086 # netem's arguments are separate words
+      docker run --rm --net "container:byoc-edge-$name" --cap-add NET_ADMIN --entrypoint tc "$img" \
+        qdisc replace dev eth0 root netem $BYOC_LAB_NETEM limit 100000 || die "netem on byoc-edge-$name"
+    else
+      docker run --rm --net "container:byoc-edge-$name" --cap-add NET_ADMIN --entrypoint tc "$img" \
+        qdisc del dev eth0 root >/dev/null 2>&1 || true
+    fi
+  done
+  echo "lab.sh: between the cells: ${BYOC_LAB_NETEM:-no netem}" >&2
+}
+
+# vars <a|b> <pod>: the pod's expvar JSON, through a port-forward of its own.
+vars() {
+  local k="k$1" pid out i
+  "$k" -n "$NS" port-forward "pod/$2" "$port_vars:21212" >/dev/null 2>&1 &
+  pid=$!
+  for i in $(seq 1 20); do
+    curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$port_vars/ready" && break
+    sleep 0.5
+  done
+  auth
+  out="$(curl -s --max-time 10 -H "@$sd/auth" "http://127.0.0.1:$port_vars/debug/vars" || true)"
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  printf '%s' "$out"
+}
+
+# timed <method> <path> [<json>]: a call to B's API; the body on stdout and
+# curl's own total time, in ms, in $sd/last-ms.
+timed() {
+  local out
+  curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port_b/ready" || forward b aerolvm-gateways 21212 "$port_b" || return 1
+  auth
+  out="$(curl -s --max-time 120 -H "@$sd/auth" -H 'Content-Type: application/json' -X "$1" -w '\n%{time_total}' \
+    "http://127.0.0.1:$port_b/v1$2" ${3:+-d "$3"})"
+  printf '%s\n' "${out%$'\n'*}"
+  python3 -c 'import sys; print(round(float(sys.argv[1]) * 1000))' "${out##*$'\n'}" >"$sd/last-ms"
+}
+
+# a_counts: A's leader's capacity-push and failover counters, B's gateways'
+# "not leader" answers and B's worker count, as one line of JSON. A has no
+# lease-age metric for nodes behind the link, so the pushes it takes stand
+# in: one per worker per push interval (5 s) keeps every lease well inside
+# its 15 s TTL.
+a_counts() {
+  local leader gw nl=0 v workers
+  leader="$(api a GET /cluster/leader | j "d['leader']" 2>/dev/null || true)"
+  v="$(vars a "$leader")"
+  for gw in $(kb -n "$NS" get pods -o name | sed -n 's|^pod/\(aerolvm-gateway-.*\)|\1|p'); do
+    nl=$((nl + $(vars b "$gw" | j "d.get('aerolvm_cluster_agent_not_leader_total', 0)" 2>/dev/null || echo 0)))
+  done
+  workers="$(kb -n "$NS" get aerolnodes -o name 2>/dev/null | grep -c "/aerolvm-general-" || true)"
+  [[ -n "$v" ]] || v='{}'
+  python3 -c 'import json, sys, time
+d = json.loads(sys.argv[1])
+print(json.dumps({"t": time.time(), "workers": int(sys.argv[3]),
+    "pushes": d.get("aerolvm_cluster_capacity_pushes_total", 0),
+    "refused": d.get("aerolvm_cluster_capacity_push_refused_total", 0),
+    "on_demand": d.get("aerolvm_capacity_lease_on_demand_fetches_total", 0),
+    "failovers": d.get("aerolvm_cluster_failover_recreate_total", 0) + d.get("aerolvm_cluster_failover_reassign_total", 0),
+    "not_leader": int(sys.argv[2])}))' "$v" "$nl" "${workers:-0}"
+}
+
+check_latency() {
+  local n="${BYOC_LAB_SAMPLES:-20}" i id out creates=() execs=() fails=0 before after rc=0 sum
+  before="$(a_counts)"
+  for ((i = 1; i <= n; i++)); do
+    out="$(timed POST /sandboxes '{"image":"'"$sandbox_image"'","runtime":"docker","container_command":["sleep","36000"]}')"
+    if ! id="$(j "d['id']" <<<"$out" 2>/dev/null)"; then
+      fails=$((fails + 1))
+      continue
+    fi
+    creates+=("$(cat "$sd/last-ms")")
+    out="$(timed POST "/sandboxes/$id/toolbox/process/execute" '{"command":"true"}')"
+    if j "'error' not in d or not d['error']" <<<"$out" 2>/dev/null | grep -qx True; then
+      execs+=("$(cat "$sd/last-ms")")
+    else
+      fails=$((fails + 1))
+    fi
+    api b DELETE "/sandboxes/$id" >/dev/null || true
+  done
+  after="$(a_counts)"
+  sum="$(python3 -c 'import json, sys
+b, a = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+def p(xs, q):
+    xs = sorted(int(x) for x in xs.split())
+    return xs[round((len(xs) - 1) * q)] if xs else -1
+c, e = sys.argv[3], sys.argv[4]
+secs = a["t"] - b["t"]
+want = max(a["workers"], 1) * secs / 5
+pushes, refused, od, fo, nl = (a[k] - b[k] for k in ("pushes", "refused", "on_demand", "failovers", "not_leader"))
+share = pushes / want if want else 0
+print("create p50 %d ms p99 %d ms, exec p50 %d ms p99 %d ms; over %.0f s the leader took %d pushes from %d workers (%.0f%% of one per 5 s), refused +%d, on-demand lease fetches +%d, failovers +%d, not leader +%d"
+      % (p(c, .5), p(c, .99), p(e, .5), p(e, .99), secs, pushes, a["workers"], 100 * share, refused, od, fo, nl))
+sys.exit(0 if share >= 0.8 and refused == 0 and fo == 0 else 3)' "$before" "$after" "${creates[*]:-}" "${execs[*]:-}")" || rc=$?
+  echo "MEASURE latency (${BYOC_LAB_NETEM:-no netem}, n=$n): $sum" | tee -a "$report"
+  ((fails == 0 && rc == 0)) || rc=1
+  step "$rc" "latency: ${BYOC_LAB_NETEM:-no netem}: every call worked, pushes kept coming, none refused, no failover" "$fails calls failed; $sum"
+}
+
 check_upgrade() {
   local end v_a v_b ro spec_b rc
   build_images "$tag2"
@@ -649,6 +767,8 @@ for s in "$@"; do
     drain) check_drain ;;
     previews) check_previews ;;
     upgrade) check_upgrade ;;
+    netem) netem ;;
+    latency) check_latency ;;
     down) down ;;
     *) usage ;;
   esac
