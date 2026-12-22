@@ -104,11 +104,17 @@ type UpgradeStepRequest struct {
 	// the step it did, where the names in Files would fail its upgrader.
 	FirecrackerFiles      map[string]string `json:"firecracker_files,omitempty"`
 	FirecrackerCacheFiles map[string]string `json:"firecracker_cache_files,omitempty"`
-	Source                string            `json:"source,omitempty"`
-	Op                    string            `json:"op,omitempty"`
-	Term                  uint64            `json:"term"`
-	AllowUnversioned      bool              `json:"allow_unversioned,omitempty"`
-	HealthTimeout         string            `json:"health_timeout,omitempty"`
+	// SignedChecksums are the release's checksums.txt and its signature
+	// (upgradewire.ApplyRequest.SignedChecksums), the same for every CPU
+	// type: the node stages them with its files, and its upgrader checks
+	// the signature before it trusts any hash in Files. A node from before
+	// them ignores the field; a server also keeps them in CacheFiles.
+	SignedChecksums  map[string]string `json:"signed_checksums,omitempty"`
+	Source           string            `json:"source,omitempty"`
+	Op               string            `json:"op,omitempty"`
+	Term             uint64            `json:"term"`
+	AllowUnversioned bool              `json:"allow_unversioned,omitempty"`
+	HealthTimeout    string            `json:"health_timeout,omitempty"`
 }
 
 // UpgradeStepResponse is a node's answer.
@@ -336,7 +342,7 @@ func checkUpgradeFence(caller, selfID string, req UpgradeStepRequest, f UpgradeF
 	if req.Version != want {
 		return stepErr(http.StatusForbidden, upgradeCodeNotInRecord, "rollout %s moves to %s, not %s", r.ID, want, req.Version)
 	}
-	for _, set := range []map[string]string{req.Files, req.CacheFiles, req.FirecrackerFiles, req.FirecrackerCacheFiles} {
+	for _, set := range []map[string]string{req.Files, req.CacheFiles, req.FirecrackerFiles, req.FirecrackerCacheFiles, req.SignedChecksums} {
 		for name, sum := range set {
 			if files[name] != sum {
 				return stepErr(http.StatusForbidden, upgradeCodeNotInRecord, "%s=%s is not in rollout %s", name, sum, r.ID)
@@ -442,16 +448,23 @@ func (u *upgradeNode) checkFence(ctx context.Context, caller string, req Upgrade
 	return fence, checkUpgradeFence(caller, u.nodeID, req, fence)
 }
 
-// installFiles is what this node installs of a step: Files, and the
-// Firecracker files when it runs Firecracker on KVM. Stage and apply take
-// the same set, so an apply never needs a file staging skipped.
+// installFiles is what this node installs of a step: Files, the
+// Firecracker files when it runs Firecracker on KVM, and the signed
+// checksums its upgrader checks them against. Stage and apply take the
+// same set, so an apply never needs a file staging skipped.
 func installFiles(p nodeupgrade.Paths, req UpgradeStepRequest) map[string]string {
 	out := cloneStringMap(req.Files)
-	for k, v := range nodeupgrade.FirecrackerInstallSet(p, runtime.GOARCH, req.FirecrackerFiles) {
-		if out == nil {
-			out = map[string]string{}
+	add := func(set map[string]string) {
+		for k, v := range set {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[k] = v
 		}
-		out[k] = v
+	}
+	add(nodeupgrade.FirecrackerInstallSet(p, runtime.GOARCH, req.FirecrackerFiles))
+	if len(req.Files) > 0 {
+		add(req.SignedChecksums)
 	}
 	return out
 }

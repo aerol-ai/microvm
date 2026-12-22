@@ -341,7 +341,7 @@ func (c *Cluster) validateApply(req upgradewire.ApplyRequest) (*RolloutRecord, e
 		if !c.cfg.UpgradesByOperator() {
 			return nil, bad(fmt.Sprintf("source %q is for a cluster the Kubernetes operator upgrades (SB_UPGRADE_DRIVER=operator)", upgradewire.SourceImages))
 		}
-		if len(req.Files) > 0 || len(req.FirecrackerFiles) > 0 {
+		if len(req.Files) > 0 || len(req.FirecrackerFiles) > 0 || len(req.SignedChecksums) > 0 {
 			return nil, bad(fmt.Sprintf("source %q takes no files", upgradewire.SourceImages))
 		}
 	default:
@@ -358,12 +358,21 @@ func (c *Cluster) validateApply(req upgradewire.ApplyRequest) (*RolloutRecord, e
 	if err := upgradewire.CheckFirecrackerFiles(req.FirecrackerFiles); err != nil {
 		return nil, bad(err.Error())
 	}
+	if err := upgradewire.CheckSignedChecksums(req.SignedChecksums); err != nil {
+		return nil, bad(err.Error())
+	}
 	// The record keeps every file in one map, the Firecracker ones too, so
 	// the FSM is what it was: a server on an older release applies the
 	// entry and keeps the names, and as leader its rolloutAssetRe passes
 	// them over (nodeFiles), so it sends them to no node.
 	files := cloneStringMap(req.Files)
 	for name, sum := range req.FirecrackerFiles {
+		files[name] = sum
+	}
+	// The signed checksums join them for the same reason: an older server
+	// keeps the names, and its nodeFiles sends them to no node. A newer
+	// leader sends them in their own step field (signedChecksumsOf).
+	for name, sum := range req.SignedChecksums {
 		files[name] = sum
 	}
 	if _, err := ParseRolloutBatch(req.Batch, 1); err != nil {
@@ -423,10 +432,42 @@ func ParseRolloutBatch(batch string, workers int) (int, error) {
 // release with them starts on an older leader), so the same apply again
 // from a newer CLI ("apply", then "apply --wait") is that rollout, not a
 // conflict. The same goes for an older CLI repeating a newer one's.
+//
+// The signed checksums count the same way: only when both name them, so a
+// CLI from before them repeating a newer one's apply, or the other way
+// round, is the same rollout.
 func sameRolloutFiles(cur, spec map[string]string) bool {
-	curRest, curFC := splitFirecracker(cur)
-	specRest, specFC := splitFirecracker(spec)
-	return sameFiles(curRest, specRest) && (len(curFC) == 0 || len(specFC) == 0 || sameFiles(curFC, specFC))
+	curFiles, curSigned := splitSignedChecksums(cur)
+	specFiles, specSigned := splitSignedChecksums(spec)
+	curRest, curFC := splitFirecracker(curFiles)
+	specRest, specFC := splitFirecracker(specFiles)
+	return sameFiles(curRest, specRest) && (len(curFC) == 0 || len(specFC) == 0 || sameFiles(curFC, specFC)) &&
+		(len(curSigned) == 0 || len(specSigned) == 0 || sameFiles(curSigned, specSigned))
+}
+
+// splitSignedChecksums parts files into checksums.txt with its signature
+// and the rest. Either is nil when empty.
+func splitSignedChecksums(files map[string]string) (rest, signed map[string]string) {
+	for name, sum := range files {
+		dst := &rest
+		if upgradewire.IsSignedChecksumsFile(name) {
+			dst = &signed
+		}
+		if *dst == nil {
+			*dst = map[string]string{}
+		}
+		(*dst)[name] = sum
+	}
+	return rest, signed
+}
+
+// signedChecksumsOf is the signed checksums of a rollout's files: what a
+// step sends every node, of any CPU type, in SignedChecksums. nil when the
+// rollout has none (a rollback's previous files, or an apply from a CLI
+// from before them).
+func signedChecksumsOf(files map[string]string) map[string]string {
+	_, signed := splitSignedChecksums(files)
+	return signed
 }
 
 func sameFiles(a, b map[string]string) bool {

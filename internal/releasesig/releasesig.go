@@ -36,12 +36,13 @@ import (
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/rootswap"
+	"github.com/aerol-ai/microvm/pkg/release"
 )
 
 // Release asset names.
 const (
-	ChecksumsName    = "checksums.txt"
-	ChecksumsSigName = ChecksumsName + SigSuffix
+	ChecksumsName    = release.ChecksumsName
+	ChecksumsSigName = release.ChecksumsSigName
 	ImagesName       = "release-images.json"
 	ImagesSigName    = ImagesName + SigSuffix
 	SigSuffix        = ".sig"

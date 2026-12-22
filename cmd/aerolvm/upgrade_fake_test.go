@@ -122,8 +122,9 @@ func checksumsFor(files map[string][]byte) []byte {
 	return []byte(b.String())
 }
 
-// publish adds a release: its files, checksums.txt over them, and the
-// provenance file (which checksums.txt can't name).
+// publish adds a release: its files, checksums.txt over them with its
+// signature, and the provenance file (which checksums.txt can't name). The
+// signature is stand-in bytes: aerolvm carries it, only a node checks it.
 func (f *fakeReleases) publish(version string, files map[string][]byte, provenance bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -132,6 +133,7 @@ func (f *fakeReleases) publish(version string, files map[string][]byte, provenan
 		out[n] = b
 	}
 	out[checksumsName] = checksumsFor(files)
+	out[checksumsSigName] = []byte("signature of " + version + "'s checksums.txt\n")
 	if provenance {
 		out[version+".intoto.jsonl"] = []byte(`{"payloadType":"application/vnd.in-toto+json"}` + "\n")
 	}
