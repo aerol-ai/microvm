@@ -15,7 +15,7 @@
 #               :21212 API  <- NodePort <- byoc-edge-api  :443 <- B's operator (enrollment token)
 #                                                                 workers -> a gateway's link entry
 #
-# Steps (each prints PASS, FAIL or NOT RUN into <state-dir>/lab.txt):
+# Steps (each prints PASS or FAIL into <state-dir>/lab.txt):
 #   up         builds the images (scripts/k8s-dev.sh with AEROL_K8S_BUILD_ONLY),
 #              makes both kind clusters and cert-manager in each, installs A,
 #              the forwarders, an admin API token on A as B's enrollment
@@ -31,7 +31,9 @@
 #              works after each
 #   drain      the worker holding a sandbox is decommissioned through the
 #              link; it leaves, a new one serves, and a create works
-#   previews   NOT RUN: needs the edge on B's gateways (Phase 6)
+#   previews   a sandbox's port, exposed through a B gateway, answers at
+#              its preview URL on B's edge (the gateways' Caddy, on the
+#              lab's domain with a self-signed certificate)
 #   upgrade    a second build; A's spec.version raised alone: the cell rolls
 #              B's nodes too, B follows with its spec.version still on the
 #              old one and rolls nothing back
@@ -64,6 +66,9 @@ python_image=python:3.12-slim
 sandbox_image="${BYOC_LAB_IMAGE:-docker.io/library/alpine:3.20}"
 port_a="${BYOC_LAB_PORT_A:-31521}"
 port_b="${BYOC_LAB_PORT_B:-31522}"
+port_edge="${BYOC_LAB_PORT_EDGE:-31523}"
+# B's edge domain: a name nothing resolves, reached through a port-forward.
+domain=byoc.test
 b_pods=10.245.0.0/16
 b_services=10.97.0.0/16
 
@@ -84,7 +89,6 @@ step() {
     failed=1
   fi
 }
-not_run() { echo "NOT RUN $1: $2" | tee -a "$report"; }
 
 # j <python expression over d>: reads JSON on stdin.
 j() { python3 -c 'import json,sys
@@ -127,7 +131,9 @@ auth() {
 # was deleted).
 api() {
   local port="$port_a" svc=aerolvm-api
-  [[ "$1" == b ]] && port="$port_b" svc=aerolvm-gateway
+  # With the edge on, B's gateway Service carries only 443 and 2220; the
+  # gateways' names Service still has the API port.
+  [[ "$1" == b ]] && port="$port_b" svc=aerolvm-gateways
   if ! curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port/ready"; then
     forward "$1" "$svc" 21212 "$port" || return 1
   fi
@@ -137,13 +143,13 @@ api() {
 
 build_images() {
   echo "lab.sh: building $1" >&2
-  (cd "$ROOT" && AEROL_K8S_MODE=cluster AEROL_K8S_VERSION="$1" AEROL_K8S_BUILD_ONLY=1 \
+  (cd "$ROOT" && AEROL_K8S_MODE=cluster AEROL_K8S_EDGE=1 AEROL_K8S_VERSION="$1" AEROL_K8S_BUILD_ONLY=1 \
     AEROL_K8S_GOCACHE="$sd/gocache" scripts/k8s-dev.sh)
 }
 
 load_images() {
   kind load docker-image --name "$1" "ghcr.io/aerol-ai/aerolvm:$2" "ghcr.io/aerol-ai/aerolvm-runtime:$2" \
-    "ghcr.io/aerol-ai/aerolvm-operator:$2" >/dev/null
+    "ghcr.io/aerol-ai/aerolvm-operator:$2" "ghcr.io/aerol-ai/aerolvm-edge:$2" >/dev/null
 }
 
 # make_cluster <name> <worker nodes> [<pod subnet> <service subnet>]:
@@ -336,12 +342,25 @@ install_b() {
   # extraEgressCIDRs: workers join through the join forwarder, which here
   # has a private address; the chart's worker policy shuts those (as for a
   # customer who reaches Aerol through PrivateLink).
+  # edge: the previews step's. Its certificate comes from a self-signed
+  # issuer, as scripts/k8s-dev.sh makes; cert-manager's webhook answers a
+  # little after it reports Available.
+  for _ in $(seq 1 30); do
+    printf 'apiVersion: cert-manager.io/v1\nkind: ClusterIssuer\nmetadata: {name: byoc-lab}\nspec: {selfSigned: {}}\n' |
+      kb apply -f - >/dev/null 2>&1 && break
+    sleep 2
+  done
   cat >"$sd/values-b.yaml" <<VALUES
 mode: cluster
 privilegeMode: single
 identity: { enabled: true }
 networkPolicy:
   extraEgressCIDRs: ["$join/32"]
+edge:
+  enabled: true
+  domain: $domain
+  certManager: { issuerRef: { name: byoc-lab, kind: ClusterIssuer } }
+  service: { type: ClusterIP }
 cluster:
   zones: [z-a]
   gateways:
@@ -536,8 +555,50 @@ check_drain() {
   api b DELETE "/sandboxes/$id" >/dev/null || true
 }
 
+# A port-forward to B's edge (the gateway Service's 443), up when it
+# answers HTTPS for the domain at all (Caddy picks its certificate by the
+# name, so a bare address would get no handshake).
+b_edge_answers() { curl -sk -o /dev/null --max-time 2 --resolve "$domain:$port_edge:127.0.0.1" "https://$domain:$port_edge/"; }
+edge_forward() {
+  local i
+  b_edge_answers && return 0
+  kb -n "$NS" port-forward svc/aerolvm-gateway "$port_edge:443" >"$sd/pf-b-edge.log" 2>&1 &
+  echo $! >>"$sd/pf.pids"
+  for i in $(seq 1 30); do
+    b_edge_answers && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# previews: a busybox nc loop in the sandbox answers HTTP on 8080; the
+# port is exposed through a B gateway, and its preview URL is fetched from
+# B's edge with the name pinned to the port-forward.
 check_previews() {
-  not_run previews "a sandbox's preview URL needs the edge on B's gateways (edge.enabled, Phase 6 item 5)"
+  local id url host out="" rc=0 end srv
+  id="$(create)" || { step 1 "previews: a create for the preview" "$id"; return 0; }
+  # base64, so no quote of the server reaches the sandbox's shell twice.
+  srv="$(printf '%s\n' 'while :; do printf "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nbyoc-preview" | nc -l -p 8080; done' | base64 | tr -d '\n')"
+  run "$id" "echo $srv | base64 -d >/tmp/srv.sh && (setsid sh /tmp/srv.sh >/dev/null 2>&1 </dev/null &) && echo started" >/dev/null
+  url="$(api b POST "/sandboxes/$id/ports/8080" '{}' | j "d['public_url']" 2>/dev/null || true)"
+  host="${url#*://}" host="${host%%/*}" host="${host%%:*}"
+  if [[ "$host" != *".$domain" ]]; then
+    step 1 "previews: port 8080 exposed with a URL on $domain" "${url:-no URL}"
+    api b DELETE "/sandboxes/$id" >/dev/null || true
+    return 0
+  fi
+  step 0 "previews: port 8080 exposed with a URL on $domain" "$url"
+  end=$((SECONDS + 120))
+  while ((SECONDS < end)); do
+    if edge_forward; then
+      out="$(curl -sk --max-time 10 --resolve "$host:$port_edge:127.0.0.1" "https://$host:$port_edge/" || true)"
+      [[ "$out" == byoc-preview ]] && break
+    fi
+    sleep 3
+  done
+  [[ "$out" == byoc-preview ]] || rc=1
+  step "$rc" "previews: the preview URL answers through B's edge" "$(cut -c1-200 <<<"$out")"
+  api b DELETE "/sandboxes/$id" >/dev/null || true
 }
 
 check_upgrade() {
