@@ -10,9 +10,10 @@ package cluster
 //	gateway ── sync ──► {"members": [{node_id, role, api_url, data_plane_host}, ...]}
 //	        ◄── OK ──── {"node_id", "leader_id", "servers": [...]}
 //
-// The report is a first, full-list form of the witness report (Phase 3
-// item 2; ER20 cuts it to changes plus a full list every 60 s once the
-// spike measures its size). The orchestrator keeps, for each data-plane
+// The report is a full-list form of the witness report (Phase 3 item 2).
+// While the list is unchanged a gateway sends only its hash, and the full
+// list at least every 60 s (LinkReport); reports of changes only are task
+// E37 (M2). The orchestrator keeps, for each data-plane
 // node, when a linked gateway last named it. A node counts as alive while a
 // gateway named it recently, which is how a worker, which holds no link of
 // its own, gets past the peer authorizer (ER12) and into the member list.
@@ -20,8 +21,11 @@ package cluster
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"net"
@@ -156,8 +160,18 @@ func cleanLinkText(s string) string {
 
 // LinkReport is what a gateway sends: the data-plane members it sees alive,
 // itself included.
+//
+// Hash names the members' content (linkReportHash). A report with Same
+// carries no members: it stands for the full report the node already
+// holds under Hash. A gateway sends Same only while the node's last
+// answer named that hash (LinkInfo.ReportHash), and sends the full list
+// at least every linkFullReportEvery. At 2,000 workers a full report is
+// about 410 KB, every 2 s on every session's sync; the hash is 32 bytes
+// (BYOC M1 review P2-2). Reports of changes only are task E37 (M2).
 type LinkReport struct {
 	Members []LinkMember `json:"members"`
+	Hash    string       `json:"hash,omitempty"`
+	Same    bool         `json:"same,omitempty"`
 }
 
 // LinkInfo is what an orchestrator node answers.
@@ -169,6 +183,92 @@ type LinkInfo struct {
 	// gateway (link.go, lanes). A node without lanes sends none, and a
 	// gateway then keeps one session to it.
 	Lanes int `json:"lanes,omitempty"`
+	// ReportHash is the hash of this gateway's report the node holds
+	// after this sync, or none. A node that does not know hash-only
+	// reports never sends one, so it always gets full reports.
+	ReportHash string `json:"report_hash,omitempty"`
+}
+
+// linkFullReportEvery is the longest a gateway sends a node only its
+// report's hash: a full report at least this often, changed or not.
+const linkFullReportEvery = 60 * time.Second
+
+// linkReportsSent counts a gateway's reports by form: "full" or "same"
+// (the hash only).
+var linkReportsSent = expvar.NewMap("aerolvm_cluster_link_reports_sent_total")
+
+// linkReportHash names members' content, whatever their order.
+func linkReportHash(members []LinkMember) string {
+	sorted := slices.Clone(members)
+	slices.SortFunc(sorted, func(a, b LinkMember) int { return strings.Compare(a.NodeID, b.NodeID) })
+	b, err := json.Marshal(sorted)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
+}
+
+// linkReportToSend is what a gateway sends a node: only report's hash
+// while the node holds that report (held, from its last answer) and the
+// last full report went under linkFullReportEvery ago; the full report
+// otherwise.
+func linkReportToSend(report LinkReport, held string, sinceFull time.Duration) LinkReport {
+	report.Hash = linkReportHash(report.Members)
+	report.Same = false
+	if held != "" && held == report.Hash && sinceFull < linkFullReportEvery {
+		return LinkReport{Hash: report.Hash, Same: true}
+	}
+	return report
+}
+
+// linkReportBook is a node's copy of each gateway's last full report, so
+// a hash-only report can stand for it.
+type linkReportBook struct {
+	mu   sync.Mutex
+	byGW map[string]linkHeldReport
+	now  func() time.Time
+}
+
+type linkHeldReport struct {
+	hash    string
+	members []LinkMember
+	at      time.Time
+}
+
+func newLinkReportBook() *linkReportBook {
+	return &linkReportBook{byGW: map[string]linkHeldReport{}, now: time.Now}
+}
+
+// take turns r from gateway gw into the full report it stands for, and
+// held is the hash to answer with. ok is false for a hash-only report of
+// a report this node does not hold (it restarted, say): it takes nothing,
+// and its answer makes the gateway send the full report next. A copy
+// unused for a few full-report rounds goes: its gateway is gone.
+func (b *linkReportBook) take(gw string, r LinkReport) (full LinkReport, held string, ok bool) {
+	now := b.now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for id, h := range b.byGW {
+		if now.Sub(h.at) > 3*linkFullReportEvery {
+			delete(b.byGW, id)
+		}
+	}
+	if !r.Same {
+		if r.Hash == "" {
+			delete(b.byGW, gw) // an older gateway: it never sends the hash only
+		} else {
+			b.byGW[gw] = linkHeldReport{hash: r.Hash, members: r.Members, at: now}
+		}
+		return LinkReport{Members: r.Members}, r.Hash, true
+	}
+	h, found := b.byGW[gw]
+	if !found || h.hash != r.Hash {
+		return LinkReport{}, h.hash, false
+	}
+	h.at = now
+	b.byGW[gw] = h
+	return LinkReport{Members: slices.Clone(h.members)}, h.hash, true
 }
 
 func writeLinkJSON(w io.Writer, v any) error {
@@ -323,8 +423,10 @@ func CanServeDataPlaneOnly(role string) bool {
 }
 
 // linkSyncHandler is the orchestrator's handler for sync streams: it hands
-// each report to onReport and answers with info.
+// each report to onReport, a hash-only one as the full report it stands
+// for, and answers with info and the report hash it holds.
 func linkSyncHandler(onReport func(gw string, r LinkReport), info func() LinkInfo) LinkStreamHandler {
+	book := newLinkReportBook()
 	return func(_ context.Context, gw, _ string) (func(net.Conn), error) {
 		return func(c net.Conn) {
 			_ = c.SetDeadline(time.Now().Add(linkSyncTimeout))
@@ -332,8 +434,13 @@ func linkSyncHandler(onReport func(gw string, r LinkReport), info func() LinkInf
 			if err := readLinkJSON(c, &r); err != nil {
 				return
 			}
-			onReport(gw, r)
-			_ = writeLinkJSON(c, info())
+			full, held, ok := book.take(gw, r)
+			if ok {
+				onReport(gw, full)
+			}
+			answer := info()
+			answer.ReportHash = held
+			_ = writeLinkJSON(c, answer)
 		}, nil
 	}
 }

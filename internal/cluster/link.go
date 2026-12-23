@@ -1539,13 +1539,27 @@ func (c *LinkClient) Info() LinkInfo { return c.infos.view() }
 func (c *LinkClient) syncLoop(ctx context.Context, sess *linkSession) {
 	t := time.NewTicker(linkSyncEvery)
 	defer t.Stop()
+	// held is the report hash the node's last answer says it holds;
+	// fullAt is when the last full report went (linkReportToSend).
+	var held string
+	var fullAt time.Time
 	for {
 		var report LinkReport
 		if c.cfg.Report != nil {
 			report = c.cfg.Report()
 		}
-		info, err := linkSyncOnce(ctx, sess, report)
+		now := time.Now()
+		send := linkReportToSend(report, held, now.Sub(fullAt))
+		info, err := linkSyncOnce(ctx, sess, send)
+		held = ""
 		if err == nil {
+			held = info.ReportHash
+			if send.Same {
+				linkReportsSent.Add("same", 1)
+			} else {
+				fullAt = now
+				linkReportsSent.Add("full", 1)
+			}
 			c.infos.put(info, time.Now())
 			c.noteUnlinked()
 			// The answer may name a node no loop can cover yet.
