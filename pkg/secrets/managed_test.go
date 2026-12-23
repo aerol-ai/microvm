@@ -153,6 +153,20 @@ func TestAdoptManagedRing(t *testing.T) {
 	}
 	foreign := foreignWrapping(t, f, node)
 	made, _, _ := managedRing(t)
+	// A key rotation step: the same ring (fingerprint), another key staged.
+	// The re-check that reads the key file next applies it.
+	rotated := f
+	e, err := NewRingEntry(ctx, NextRingID(f.Entries()), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring, err := StageRingKey(f.Entries(), e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rotated.SetEntries(ring); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name    string
 		src     *WrappedKeyFile
@@ -160,6 +174,7 @@ func TestAdoptManagedRing(t *testing.T) {
 		err     string
 	}{
 		{name: "a rewrap of the same ring", src: &rewrapped, changed: true},
+		{name: "a key rotation step of the same ring", src: &rotated, changed: true},
 		{name: "the same file", src: &f},
 		{name: "no Secret mounted"},
 		{name: "another ring", src: &made, err: "holds another ring"},
@@ -188,7 +203,7 @@ func TestAdoptManagedRing(t *testing.T) {
 			}
 			want := f
 			if tc.changed {
-				want = rewrapped
+				want = *tc.src
 			}
 			if !bytes.Equal(readJSON(t, dst), mustJSON(want)) {
 				t.Fatal("the key file is not what it should be")
@@ -270,8 +285,8 @@ func TestRewrapKeepsTheFormat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if back.Format != f.Format || !SameRing(f, back) || back.Fingerprint() != f.Fingerprint() {
-		t.Fatalf("format %d -> %d, same ring %v", f.Format, back.Format, SameRing(f, back))
+	if back.Format != f.Format || !sameRing(f, back) || back.Fingerprint() != f.Fingerprint() {
+		t.Fatalf("format %d -> %d, same ring %v", f.Format, back.Format, sameRing(f, back))
 	}
 	old, err := UnwrapRing(ctx, node, f, nil)
 	if err != nil {
@@ -291,21 +306,36 @@ func TestRewrapKeepsTheFormat(t *testing.T) {
 	}
 }
 
+// sameRing: a and b hold the same keys (id and check) in the same states,
+// wrapped the same way or not.
+func sameRing(a, b WrappedKeyFile) bool {
+	ea, eb := sortedEntries(a.Entries()), sortedEntries(b.Entries())
+	if len(ea) != len(eb) {
+		return false
+	}
+	for i := range ea {
+		if ea[i].ID != eb[i].ID || ea[i].State != eb[i].State || !bytes.Equal(ea[i].Check, eb[i].Check) {
+			return false
+		}
+	}
+	return true
+}
+
 func TestSameRing(t *testing.T) {
 	f, _, _ := managedRing(t)
 	g, _, _ := managedRing(t)
-	if !SameRing(f, f) || SameRing(f, g) {
-		t.Fatal("SameRing")
+	if !sameRing(f, f) || sameRing(f, g) {
+		t.Fatal("sameRing")
 	}
 	h := f
 	h.Format = WrappedKeyRingFormat
 	h.Ring = append([]RingEntry(nil), f.Entries()...)
 	h.Ring[0].State = RingStateRetired
-	if SameRing(f, h) {
+	if sameRing(f, h) {
 		t.Fatal("a ring with a key in another state is the same ring")
 	}
 	h.Ring = append(h.Ring, RingEntry{ID: 7, State: RingStateDecrypt, Check: make([]byte, 16)})
-	if SameRing(f, h) {
+	if sameRing(f, h) {
 		t.Fatal("a ring with another key is the same ring")
 	}
 	if WrappingWords(WrappedKeyFile{}) != "an unnamed key" || WrappingWords(f) != "vault transit/data-ring vault:v1" {

@@ -81,6 +81,12 @@ const (
 	probeTimeout     = 3 * time.Second
 )
 
+// countDeadline bounds one count, so a cell of thousands of pods that do
+// not answer holds the reconcile 20 s, not pods/16 × 3 s. A pod not reached
+// in time counts as not on the new file: the count can only be low, and the
+// next pass counts again. A var for the tests.
+var countDeadline = 20 * time.Second
+
 // RewrapJobName is the rewrap Job for rewrapGeneration gen.
 func RewrapJobName(cluster string, gen int64) string {
 	return fmt.Sprintf("%s-data-ring-rewrap-%d", cluster, gen)
@@ -430,6 +436,8 @@ func (r *ClusterReconciler) countRewrapped(ctx context.Context, c *v1.AerolClust
 	if probe == nil {
 		probe = podWrapping
 	}
+	pctx, cancel := context.WithTimeout(ctx, countDeadline)
+	defer cancel()
 	var (
 		wg      sync.WaitGroup
 		mu      sync.Mutex
@@ -446,7 +454,7 @@ func (r *ClusterReconciler) countRewrapped(ctx context.Context, c *v1.AerolClust
 		go func() {
 			defer wg.Done()
 			defer func() { <-slots }()
-			if got, err := probe(ctx, p); err == nil && got == rw.Wrapping {
+			if got, err := probe(pctx, p); err == nil && got == rw.Wrapping {
 				mu.Lock()
 				updated++
 				mu.Unlock()

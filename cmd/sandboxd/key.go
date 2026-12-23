@@ -518,11 +518,10 @@ func keyRewrapTo(ctx context.Context, cfg config.Config, outPath string, out io.
 			return err
 		}
 		nf.Provider, nf.KeyRef = secrets.NormalizeProviderName(cfg.SecretProvider), service.KeyStoreRef(cfg)
-		// The same ids, states and checks, and every live key opens and
-		// matches its check: the very same keys, under the new wrapping.
-		if !secrets.SameRing(f, nf) {
-			return errors.New("verify the new wrapping: it is not the ring it was given")
-		}
+		// RewrapRing changes only the wrapped bytes; each live key must
+		// open again and match its check: the very same keys, under the
+		// new wrapping. The operator checks the ids, states and checks
+		// again (Identity.Shape) before it takes the file.
 		if _, err := secrets.UnwrapRing(ctx, w, nf, nil); err != nil {
 			return fmt.Errorf("verify the new wrapping: %w", err)
 		}

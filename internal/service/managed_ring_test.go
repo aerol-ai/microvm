@@ -109,6 +109,33 @@ func TestManagedRingIsNotRewrappedHere(t *testing.T) {
 	}
 }
 
+// A key rotation step written to the operator's Secret (the same ring, a
+// key staged) reaches the running node at the next re-check, as a step in
+// the key file does on a node outside Kubernetes: no page, no restart.
+func TestManagedRingTakesARotationStep(t *testing.T) {
+	ctx := context.Background()
+	svc, tl, src := managedHarness(t)
+	f := keyFile(t, svc)
+	staged, err := secrets.NewRingEntry(ctx, secrets.NextRingID(f.Entries()), tl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring, err := secrets.StageRingKey(f.Entries(), staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetEntries(ring); err != nil {
+		t.Fatal(err)
+	}
+	putSource(t, src, f)
+	if got := svc.RecheckServerKey(ctx); got != recheckOK {
+		t.Fatalf("re-check = %s", got)
+	}
+	if len(svc.cipher.KeyIDs()) != 2 || dataRingCopyRefused.Value() != 0 {
+		t.Fatalf("after the step: ids %v, refused %d", svc.cipher.KeyIDs(), dataRingCopyRefused.Value())
+	}
+}
+
 // A node the operator does not manage rewraps its own file, as before,
 // and shows no wrapping on /health.
 func TestUnmanagedRingKeepsItsRewrap(t *testing.T) {

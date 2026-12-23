@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -268,5 +269,38 @@ func TestRewrapEdges(t *testing.T) {
 	srv.Close()
 	if _, err := fetchWrapping(ctx, srv.Client(), url+"/health"); err == nil {
 		t.Fatal("a closed server answered")
+	}
+}
+
+// A count that runs past countDeadline ends on time, and a pod not reached
+// counts as not on the new file.
+func TestRewrapCountDeadline(t *testing.T) {
+	ctx := context.Background()
+	defer func(d time.Duration) { countDeadline = d }(countDeadline)
+	countDeadline = 50 * time.Millisecond
+	r, cl, _ := rewrapRig(t)
+	var c v1.AerolCluster
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod"}, &c); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"prod-w-a", "prod-w-b", "prod-w-c"} {
+		if err := cl.Create(ctx, dataPod(name, testWorkerNS, v1.RoleWorker, "10.0.0.1")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A pod that never answers: the probe waits for its context.
+	r.PodWrapping = func(ctx context.Context, p *corev1.Pod) (string, error) {
+		<-ctx.Done()
+		return "w", ctx.Err()
+	}
+	start := time.Now()
+	if err := r.countRewrapped(ctx, &c, v1.DataRingRewrapStatus{Generation: 1, Phase: rewrapSucceeded, Wrapping: "w"}); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("the count took %s", took)
+	}
+	if rw := c.Status.DataRing.Rewrap; rw == nil || rw.PodsUpdated != 0 || rw.PodsTotal != 3 {
+		t.Fatalf("count past the deadline = %+v", rw)
 	}
 }

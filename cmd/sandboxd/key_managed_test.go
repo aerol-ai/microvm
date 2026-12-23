@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/ringwire"
 	"github.com/aerol-ai/microvm/pkg/secrets"
 	"github.com/aerol-ai/microvm/pkg/secrets/pkcs11"
 )
@@ -23,6 +24,16 @@ func (g garbleWraps) Wrap(ctx context.Context, dek []byte, encCtx map[string]str
 		w[len(w)-1] ^= 0xff
 	}
 	return w, err
+}
+
+// shape is the ring's keys, ids and states, as the operator checks them.
+func shape(t *testing.T, raw []byte) string {
+	t.Helper()
+	id, err := ringwire.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id.Shape
 }
 
 // TestKeyRewrapOut is the operator's rewrap Job (Phase 4a.1, review P2-2):
@@ -54,7 +65,7 @@ func TestKeyRewrapOut(t *testing.T) {
 	}
 	orig, _ := secrets.ParseWrappedKeyFile(before, wrapped)
 	nf, err := secrets.ParseWrappedKeyFile(raw, outPath)
-	if err != nil || !secrets.SameRing(orig, nf) || bytes.Equal(nf.Wrapped, orig.Wrapped) || nf.KeyRef != "alias/aerolvm" {
+	if err != nil || shape(t, before) != shape(t, raw) || bytes.Equal(nf.Wrapped, orig.Wrapped) || nf.KeyRef != "alias/aerolvm" {
 		t.Fatalf("new file = %+v %v", nf, err)
 	}
 	k1, err1 := secrets.UnwrapServerKey(ctx, fake, orig)

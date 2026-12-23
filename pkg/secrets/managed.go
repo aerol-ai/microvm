@@ -19,9 +19,10 @@ import (
 // store: a rewrap is the operator's Job, which runs with the workers' key
 // store identity and no Kubernetes write rights. sandboxd takes the
 // Secret's file instead, into its own key file (mode 0600), once the file
-// opens with this node's key store to the very ring the node holds.
+// opens with this node's key store and holds the ring the node holds (the
+// same fingerprint).
 //
-//	Secret (kubelet keeps it current) ──(same ring? opens here?)──▶ key file ──▶ the next start
+//	Secret (kubelet keeps it current) ──(same ring? opens here?)──▶ key file ──▶ the re-check, the next start
 
 // TerminationMessageLimit is the most a rewrapped ring may weigh to come
 // back in a Kubernetes Job's termination message. The kubelet keeps 4096
@@ -32,22 +33,6 @@ const TerminationMessageLimit = 3584
 
 // ManagedRingPrev is the source's previous wrapping, next to it.
 func ManagedRingPrev(src string) string { return src + ".prev" }
-
-// SameRing reports whether a and b hold the same ring, wrapped the same
-// way or not: the same keys (id and check) in the same states. Only the
-// wrapped bytes, the provider and the key reference may differ.
-func SameRing(a, b WrappedKeyFile) bool {
-	ea, eb := sortedEntries(a.Entries()), sortedEntries(b.Entries())
-	if len(ea) != len(eb) {
-		return false
-	}
-	for i := range ea {
-		if ea[i].ID != eb[i].ID || ea[i].State != eb[i].State || !bytes.Equal(ea[i].Check, eb[i].Check) {
-			return false
-		}
-	}
-	return true
-}
 
 // WrappingWords names what wraps f, for a person: "awskms alias/x" with
 // the key version when the backend says one.
@@ -102,10 +87,14 @@ func OpenManagedRing(ctx context.Context, w DataKeyWrapper, src, dst string) (Wr
 }
 
 // AdoptManagedRing is the watch: when the source no longer matches dst it
-// takes the source, once the source holds the same ring as dst and opens
-// with w. It reports whether dst changed. A source that holds another ring
-// or does not open is an error, and dst is left as it was: the node keeps
-// starting from the wrapping it has.
+// takes the source, once the source holds the same ring as dst (the same
+// fingerprint) and opens with w. It reports whether dst changed. A rewrap
+// keeps every key; a key rotation step (a key staged, promoted or retired)
+// keeps the fingerprint too, and the re-check that reads dst next applies
+// it, as on a node outside Kubernetes. Taking it live matters: a promote
+// that reached only the pods made since would seal with a key the others
+// lack. A source that holds another ring or does not open is an error, and
+// dst is left as it was: the node keeps starting from the wrapping it has.
 func AdoptManagedRing(ctx context.Context, w DataKeyWrapper, src, dst string) (bool, error) {
 	raw, err := os.ReadFile(src)
 	if errors.Is(err, os.ErrNotExist) {
@@ -125,7 +114,7 @@ func AdoptManagedRing(ctx context.Context, w DataKeyWrapper, src, dst string) (b
 	if bytes.Equal(mustJSON(f), mustJSON(have)) {
 		return false, nil
 	}
-	if !SameRing(have, f) {
+	if f.Fingerprint() != have.Fingerprint() {
 		return false, fmt.Errorf("%s holds another ring (fingerprint %s) than this node's (%s): not taken", src, f.Fingerprint(), have.Fingerprint())
 	}
 	ctx, cancel := context.WithTimeout(ctx, unwrapTimeout)
