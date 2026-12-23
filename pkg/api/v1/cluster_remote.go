@@ -1,0 +1,107 @@
+package v1
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"sort"
+
+	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/pkg/api/apihttp"
+	"github.com/aerol-ai/microvm/pkg/models"
+)
+
+// Catalogue reads on a node in remote mode (SB_CLUSTER_ORCHESTRATOR=remote:
+// a BYOC gateway, whose leader is a node of the vendor's cell).
+//
+// The template list and item reads and the JS bundle list are coalesced on
+// the Raft leader. In remote mode that hop went to the cell, which a node
+// there never sends a user's call to (internal/cluster/remote_forward.go):
+// the reads got 503 + Retry-After, then 501 remote_mode_unsupported, so a
+// template could be created through the gateway but never polled. They run
+// on the gateway instead, from what it reads as itself (the replicated
+// catalogue, through the agent's own control-plane read) and its own
+// workers as its gossip has them, dialed through PeerDialMember, which
+// refuses anything else. The cell's member list, whose roles and addresses
+// the cell writes, is never the sweep's source.
+//
+// With remote mode off none of this runs.
+
+// remoteDataPlane is a remote-mode agent's own view (cluster.Agent).
+type remoteDataPlane interface {
+	OrchestratorRemote() bool
+	DataPlaneWorkers() []cluster.Member
+}
+
+// clusterRemoteMode reports whether c is a node in remote mode.
+func clusterRemoteMode(c cluster.Client) bool {
+	dp, ok := c.(remoteDataPlane)
+	return ok && dp.OrchestratorRemote()
+}
+
+// clusterSweepMembers is who a catalogue sweep or an item lookup may ask:
+// the cluster's members, or in remote mode the node's own live workers.
+func clusterSweepMembers(c cluster.Client) []cluster.Member {
+	if dp, ok := c.(remoteDataPlane); ok && dp.OrchestratorRemote() {
+		return dp.DataPlaneWorkers()
+	}
+	return c.Members()
+}
+
+// templateInCatalog reports whether the replicated catalogue lists id. It
+// gates templateFromOwnWorkers, so an id nobody published costs one
+// catalogue read, never a fan-out.
+func (h *handlers) templateInCatalog(r *http.Request, id string) bool {
+	rows, _, ok := readClusterArtifactCatalog[*models.Template](r, h.deps.Service, cluster.ArtifactKindTemplate, "")
+	if !ok {
+		return false
+	}
+	for _, row := range rows {
+		if row != nil && row.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// templateFromOwnWorkers serves an item call for a template the catalogue
+// lists but no worker's gossiped inventory shows yet: a create publishes to
+// the catalogue before it answers, and heartbeats trail it, so a poll right
+// after create would 404. The server tier answers this from the FSM
+// (templateOwnerFromCatalog); a remote-mode node has no FSM, so it asks its
+// own template workers in turn, lowest node id first. A worker that does
+// not hold the template answers 404 and changes nothing, so asking in turn
+// is safe for DELETE and rebuild too; the first other answer is the reply.
+func (h *handlers) templateFromOwnWorkers(w http.ResponseWriter, r *http.Request, c cluster.Client, raw []byte, notFound *httptest.ResponseRecorder) {
+	var workers []cluster.Member
+	for _, m := range clusterSweepMembers(c) {
+		if clusterTemplateMemberEligible(c, m) {
+			workers = append(workers, m)
+		}
+	}
+	sort.Slice(workers, func(i, j int) bool { return workers[i].NodeID < workers[j].NodeID })
+	failed := false
+	for _, m := range workers {
+		status, header, body, err := templatePeerRequest(c, r, raw, m)
+		if err != nil {
+			if h.deps.Logger != nil {
+				h.deps.Logger.Warn("cluster templates: worker request failed", "peer", m.NodeID, "err", err)
+			}
+			failed = true
+			continue
+		}
+		if status == http.StatusNotFound {
+			continue
+		}
+		copyHeaderValues(w.Header(), header)
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+		return
+	}
+	if failed {
+		apihttp.WriteError(w, http.StatusBadGateway, "template owner unavailable")
+		return
+	}
+	copyHeaderValues(w.Header(), notFound.Header())
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = w.Write(notFound.Body.Bytes())
+}

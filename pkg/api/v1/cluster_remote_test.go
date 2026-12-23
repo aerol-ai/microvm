@@ -1,0 +1,286 @@
+package v1
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/service"
+	"github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/models"
+)
+
+// remoteGatewayCluster is a BYOC gateway's cluster client as the v1
+// handlers see it. The cell answers Members, Leader, placement and the
+// replicated catalogue; the gateway's own gossip has one worker, w-1. Like
+// cluster.Agent in remote mode, ForwardHTTP and PeerDialMember reach only
+// w-1, at the address gossip has, and refuse anything else
+// (remote_forward.go); a refusal is recorded as a call aimed at the cell.
+type remoteGatewayCluster struct {
+	*createForwardCluster
+	remote  bool
+	worker  cluster.Member
+	catalog func() []*models.Template
+
+	mu        sync.Mutex
+	cellCalls []string
+}
+
+func (c *remoteGatewayCluster) OrchestratorRemote() bool { return c.remote }
+
+func (c *remoteGatewayCluster) DataPlaneWorkers() []cluster.Member {
+	return []cluster.Member{c.worker}
+}
+
+func (c *remoteGatewayCluster) Leader() string { return "orch-1" }
+
+func (c *remoteGatewayCluster) aimedAtCell(what string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cellCalls = append(c.cellCalls, what)
+}
+
+func (c *remoteGatewayCluster) cellSaw() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.cellCalls)
+}
+
+func (c *remoteGatewayCluster) ForwardHTTP(target cluster.Endpoint, w http.ResponseWriter, r *http.Request) {
+	if target.NodeID != c.worker.NodeID {
+		c.aimedAtCell(r.Method + " " + r.URL.Path + " -> " + target.NodeID)
+		w.WriteHeader(http.StatusNotImplemented)
+		return
+	}
+	u, _ := url.Parse(c.worker.InternalURL)
+	httputil.NewSingleHostReverseProxy(u).ServeHTTP(w, r)
+}
+
+func (c *remoteGatewayCluster) PeerDialMember(m cluster.Member) (*http.Client, string, error) {
+	if m.NodeID != c.worker.NodeID {
+		c.aimedAtCell("dial " + m.NodeID + " " + m.InternalURL)
+		return nil, "", errors.New("refused: not this node's worker")
+	}
+	return http.DefaultClient, c.worker.InternalURL, nil
+}
+
+func (c *remoteGatewayCluster) ArtifactCatalog(_ context.Context, req cluster.ArtifactCatalogRequest) (cluster.ArtifactCatalogPage, error) {
+	page := cluster.ArtifactCatalogPage{Authoritative: true}
+	if req.Kind != cluster.ArtifactKindTemplate || c.catalog == nil {
+		return page, nil
+	}
+	for _, tpl := range c.catalog() {
+		payload, _ := json.Marshal(tpl)
+		page.Rows = append(page.Rows, cluster.ArtifactCatalogRow{ID: tpl.ID, Payload: payload})
+	}
+	return page, nil
+}
+
+// remoteTemplateWorker is w-1: a Firecracker worker serving the template
+// routes, and recording each call. Its sandbox create is a stub: the
+// cluster tests prove the create itself (remote_cell_test.go).
+func remoteTemplateWorker(t *testing.T) (*templateV1Env, *httptest.Server, func() []string) {
+	env := newTemplateV1TestEnv(t)
+	var mu sync.Mutex
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(strings.NewReader(string(body)))
+		mu.Lock()
+		calls = append(calls, r.Method+" "+r.URL.Path+" "+string(body))
+		mu.Unlock()
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes" {
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"id":"sb-1"}`)
+			return
+		}
+		env.handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return env, srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(calls)
+	}
+}
+
+// remoteTemplateGateway is the gateway: an ingress node with no templates
+// of its own, over remoteGatewayCluster.
+func remoteTemplateGateway(t *testing.T, remote bool, worker *templateV1Env, workerURL string) (http.Handler, *remoteGatewayCluster) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "gw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := service.New(config.Config{EnableCluster: true, NodeRole: config.NodeRoleIngress}, logger, st, &noopRuntime{}, nil, nil, nil, nil, nil)
+	w1 := cluster.Member{NodeID: "w-1", Role: config.NodeRoleWorker, Alive: true, InternalURL: workerURL}
+	// Heartbeats trail a create: w-1's gossiped inventory is known and
+	// does not list the new template yet.
+	w1.Capacity.LocalTemplateCatalogInventoryKnown = true
+	fc := &remoteGatewayCluster{
+		createForwardCluster: &createForwardCluster{
+			Noop:   cluster.NewNoop("gw-1", "http://gw-1", ""),
+			target: cluster.PlacementTarget{NodeID: "w-1", InternalURL: workerURL},
+			// The cell's member list: a node of its own with the role it
+			// chose, and w-1 at a host it chose.
+			members: []cluster.Member{
+				{NodeID: "orch-1", Alive: true, InternalURL: "https://203.0.113.66:7002"},
+				{NodeID: "w-1", Role: config.NodeRoleWorker, Alive: true, InternalURL: "https://203.0.113.67:7002"},
+			},
+		},
+		remote: remote,
+		worker: w1,
+		catalog: func() []*models.Template {
+			rows, _ := worker.store.ListTemplates(context.Background())
+			return rows
+		},
+	}
+	svc.AttachCluster(fc)
+	mux := http.NewServeMux()
+	RegisterRoutes(mux, Deps{Service: svc, Logger: logger, Auth: templateOperatorAuth})
+	return mux, fc
+}
+
+func serveGW(h http.Handler, method, path, body string) *httptest.ResponseRecorder {
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(method, path, strings.NewReader(body)))
+	return rr
+}
+
+// Route-wall review round 2 P1: through a remote-mode gateway, a template
+// is created, polled and listed, and a sandbox is created from it, without
+// one call aimed at the cell. Before, the poll and the list went to the
+// leader, a cell node: 503 + Retry-After, then 501, so the template could
+// never be used.
+func TestRemoteGatewayTemplateCreatePollCreate(t *testing.T) {
+	worker, srv, workerCalls := remoteTemplateWorker(t)
+	gw, fc := remoteTemplateGateway(t, true, worker, srv.URL)
+
+	created := serveGW(gw, http.MethodPost, "/v1/templates", `{"image":"docker://alpine:3.20"}`)
+	if created.Code != http.StatusAccepted && created.Code != http.StatusCreated {
+		t.Fatalf("create template: %d %s", created.Code, created.Body.String())
+	}
+	var tpl models.Template
+	if err := json.Unmarshal(created.Body.Bytes(), &tpl); err != nil || tpl.ID == "" {
+		t.Fatalf("create template body %q: %v", created.Body.String(), err)
+	}
+
+	polled := serveGW(gw, http.MethodGet, "/v1/templates/"+tpl.ID, "")
+	if polled.Code != http.StatusOK || !strings.Contains(polled.Body.String(), tpl.ID) {
+		t.Fatalf("poll: %d %s", polled.Code, polled.Body.String())
+	}
+	listed := serveGW(gw, http.MethodGet, "/v1/templates", "")
+	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), tpl.ID) || listed.Header().Get("X-Aerol-Partial") != "" {
+		t.Fatalf("list: %d %v %s", listed.Code, listed.Header(), listed.Body.String())
+	}
+
+	// An id nobody published costs one catalogue read: no worker is asked.
+	before := len(workerCalls())
+	if rr := serveGW(gw, http.MethodGet, "/v1/templates/tpl-nobody", ""); rr.Code != http.StatusNotFound {
+		t.Fatalf("unknown template: %d %s", rr.Code, rr.Body.String())
+	}
+	if after := workerCalls(); len(after) != before {
+		t.Fatalf("an unknown id reached the worker: %q", after[before:])
+	}
+
+	sb := serveGW(gw, http.MethodPost, "/v1/sandboxes", `{"template_id":"`+tpl.ID+`"}`)
+	if sb.Code != http.StatusAccepted {
+		t.Fatalf("create sandbox: %d %s", sb.Code, sb.Body.String())
+	}
+	calls := workerCalls()
+	if last := calls[len(calls)-1]; !strings.HasPrefix(last, "POST /v1/sandboxes ") || !strings.Contains(last, tpl.ID) {
+		t.Fatalf("the sandbox create did not reach w-1 with the template: %q", last)
+	}
+	if got := fc.cellSaw(); len(got) != 0 {
+		t.Fatalf("calls aimed at the cell: %q", got)
+	}
+}
+
+// With remote mode off nothing changes: the item read still goes to the
+// leader, as it did.
+func TestTemplateReadsUseTheLeaderWithRemoteModeOff(t *testing.T) {
+	worker, srv, _ := remoteTemplateWorker(t)
+	gw, fc := remoteTemplateGateway(t, false, worker, srv.URL)
+	serveGW(gw, http.MethodGet, "/v1/templates/tpl-1", "")
+	serveGW(gw, http.MethodGet, "/v1/templates", "")
+	if got := fc.cellSaw(); len(got) != 2 || !strings.Contains(got[0], "-> orch-1") || !strings.Contains(got[1], "-> orch-1") {
+		t.Fatalf("leader hops = %q, want the item and the list", got)
+	}
+}
+
+// The item read's last step on a remote-mode node: each own worker in
+// turn, a 404 moves on, a failed worker is a 502 when no one answers.
+func TestTemplateFromOwnWorkers(t *testing.T) {
+	notFound := httptest.NewRecorder()
+	notFound.WriteHeader(http.StatusNotFound)
+	_, _ = io.WriteString(notFound, `{"error":"template not found"}`)
+	h := &handlers{deps: Deps{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}}
+	run := func(c cluster.Client) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		h.templateFromOwnWorkers(rr, httptest.NewRequest(http.MethodGet, "/v1/templates/tpl-1", nil), c, nil, notFound)
+		return rr
+	}
+	miss := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }))
+	t.Cleanup(miss.Close)
+	gw := func(url string) *remoteGatewayCluster {
+		return &remoteGatewayCluster{
+			createForwardCluster: &createForwardCluster{Noop: cluster.NewNoop("gw-1", "", "")},
+			remote:               true,
+			worker:               cluster.Member{NodeID: "w-1", Role: config.NodeRoleWorker, Alive: true, InternalURL: url},
+		}
+	}
+	if rr := run(gw(miss.URL)); rr.Code != http.StatusNotFound || !strings.Contains(rr.Body.String(), "template not found") {
+		t.Fatalf("every worker 404: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := run(gw("http://127.0.0.1:1")); rr.Code != http.StatusBadGateway {
+		t.Fatalf("worker down: %d %s", rr.Code, rr.Body.String())
+	}
+	// A worker the gossip has that cannot hold templates is not asked.
+	wasm := gw(miss.URL)
+	wasm.worker.Capacity.SupportedRuntimes = []string{models.RuntimeWasm}
+	if rr := run(wasm); rr.Code != http.StatusNotFound {
+		t.Fatalf("no template worker: %d", rr.Code)
+	}
+}
+
+// The helpers: remote mode is the node's own, and the sweep's members are
+// its own workers in remote mode and the cluster's otherwise.
+func TestClusterRemoteModeHelpers(t *testing.T) {
+	w1 := cluster.Member{NodeID: "w-1", Role: config.NodeRoleWorker, Alive: true, InternalURL: "https://10.0.0.7:7002"}
+	cellAnswer := []cluster.Member{{NodeID: "orch-1", Alive: true, InternalURL: "https://203.0.113.66:7002"}}
+	c := &remoteGatewayCluster{createForwardCluster: &createForwardCluster{Noop: cluster.NewNoop("gw-1", "", ""), members: cellAnswer}, worker: w1}
+	if clusterRemoteMode(c) || len(clusterSweepMembers(c)) != 1 || clusterSweepMembers(c)[0].NodeID != "orch-1" {
+		t.Fatalf("remote off: remote=%v members=%+v", clusterRemoteMode(c), clusterSweepMembers(c))
+	}
+	h := &handlers{}
+	if !h.forwardListToLeader(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/v1/js-bundles", nil), c, clusterJSBundleAggregateHeader) {
+		t.Fatal("remote off: the list did not go to the leader")
+	}
+	c.remote = true
+	if !clusterRemoteMode(c) || len(clusterSweepMembers(c)) != 1 || clusterSweepMembers(c)[0].NodeID != "w-1" {
+		t.Fatalf("remote on: remote=%v members=%+v", clusterRemoteMode(c), clusterSweepMembers(c))
+	}
+	if h.forwardListToLeader(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/v1/js-bundles", nil), c, clusterJSBundleAggregateHeader) {
+		t.Fatal("remote on: the list went to the leader")
+	}
+	if clusterRemoteMode(cluster.NewNoop("n", "", "")) {
+		t.Fatal("a plain client is in remote mode")
+	}
+	if got := c.cellSaw(); len(got) != 1 || !strings.Contains(got[0], "/v1/js-bundles -> orch-1") {
+		t.Fatalf("leader hops = %q, want only the remote-off one", got)
+	}
+}
