@@ -347,6 +347,10 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// The operator's "this node's machine is gone" (C19): the leader may
 	// fail it over at its ownership lease limit instead of after the grace.
 	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/gone", op(http.HandlerFunc(h.clusterNodeGone)))
+	// The mass-death brake (cluster_brake.go): its state, and the manual
+	// release, which needs a reason. Never a node's to call.
+	mux.Handle("GET "+PathPrefix+"/cluster/brake", op(http.HandlerFunc(h.clusterBrake)))
+	mux.Handle("POST "+PathPrefix+"/cluster/brake/release", op(http.HandlerFunc(h.clusterBrakeRelease)))
 	// One decommission pass over a cordoned node (C9): moves its
 	// recreate-policy sandboxes, tells the owners of the rest, and at the
 	// deadline stops them. The operator calls it until done.

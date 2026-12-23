@@ -540,6 +540,27 @@ Usage: aerolvm uncordon <name>...
 Prints node/<name> uncordoned. Safe to repeat. Needs an admin.
 `
 
+const brakeHelp = `Show or release the mass-death brake.
+
+Usage: aerolvm brake [status]
+       aerolvm brake release --reason "<why>"
+
+When more than a share of a cell's workers die at once, or the cell cannot
+hear whether they died (its gateways stopped reporting), the leader holds
+their sandboxes where they are instead of moving them: a cut link looks
+like a dead fleet. A death the gateways confirm still moves.
+
+status (the default) prints whether the brake holds, why, and which nodes
+it holds.
+
+release lets the held moves go ahead for one window
+(SB_CLUSTER_BRAKE_WINDOW, 5m by default). After it the brake holds again
+if the deaths are still there. --reason is required; it goes in the audit
+log. Safe to repeat inside the window: a second release changes nothing.
+
+Needs an admin. Exit 1 when the brake holds nothing to release.
+`
+
 const drainHelp = `Cordon a node, then wait until it runs no sandboxes.
 
 Usage: aerolvm drain <name> [--timeout 10m] [--delete-sandboxes] [--migrate] [--evacuate]

@@ -1,0 +1,87 @@
+package v1
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/pkg/api/apihttp"
+)
+
+// The mass-death brake's admin routes (internal/cluster/brake.go):
+//
+//	GET  /v1/cluster/brake          the leader's view: held, why, which nodes
+//	POST /v1/cluster/brake/release  {"reason": "..."}: let the held moves go
+//	                                for one window (ER3, D23)
+//
+// Both are fleet.admin and refuse node certificates (op in routes.go): a
+// release moves sandboxes off nodes the cluster cannot confirm dead, so
+// only the customer's admin or the fleet manager may ask, never a node. The
+// leader acts; any other server forwards the call to it once.
+
+const clusterBrakeLeaderHeader = "X-Cluster-Brake-Leader"
+
+// clusterBrakeReleaseRequest is the release's body. The reason is required:
+// it goes in the action log and the audit record.
+type clusterBrakeReleaseRequest struct {
+	Reason string `json:"reason"`
+}
+
+func (h *handlers) clusterBrake(w http.ResponseWriter, r *http.Request) {
+	h.onBrakeLeader(w, r, func(ctrl cluster.BrakeController) {
+		apihttp.WriteJSON(w, http.StatusOK, ctrl.BrakeStatus())
+	})
+}
+
+func (h *handlers) clusterBrakeRelease(w http.ResponseWriter, r *http.Request) {
+	h.onBrakeLeader(w, r, func(ctrl cluster.BrakeController) {
+		var req clusterBrakeReleaseRequest
+		if err := apihttp.DecodeJSON(w, r, &req); err != nil {
+			apihttp.WriteError(w, http.StatusBadRequest, "invalid JSON body: want {\"reason\": \"...\"}")
+			return
+		}
+		st, err := ctrl.ReleaseBrake(r.Context(), clusterOperatorActor(r), req.Reason)
+		switch {
+		case errors.Is(err, cluster.ErrBrakeReasonRequired):
+			apihttp.WriteError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, cluster.ErrBrakeNotHeld), errors.Is(err, cluster.ErrClusterVersion):
+			apihttp.WriteError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, cluster.ErrNotLeader):
+			w.Header().Set("Retry-After", "1")
+			apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not leader")
+		case err != nil:
+			apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
+		default:
+			apihttp.WriteJSON(w, http.StatusOK, st)
+		}
+	})
+}
+
+// onBrakeLeader runs serve on the leader, and forwards the call to it from
+// any other server. The body is read only on the leader, so a forwarded
+// call carries it whole.
+func (h *handlers) onBrakeLeader(w http.ResponseWriter, r *http.Request, serve func(cluster.BrakeController)) {
+	if h.deps.Service == nil {
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not enabled on this node")
+		return
+	}
+	c := h.deps.Service.Cluster()
+	if c == nil {
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not enabled on this node")
+		return
+	}
+	if ctrl, isServer := c.(cluster.BrakeController); isServer && c.Leader() == c.SelfNodeID() {
+		serve(ctrl)
+		return
+	}
+	if r.Header.Get(clusterBrakeLeaderHeader) == "1" {
+		w.Header().Set("Retry-After", "1")
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "the leader changed while this call was forwarded; retry")
+		return
+	}
+	if !h.forwardTemplateToLeader(w, r, c, clusterBrakeLeaderHeader) {
+		// This node names itself the leader but keeps no Raft state: a
+		// single node, which has no brake.
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: this node is not a cluster server")
+	}
+}
