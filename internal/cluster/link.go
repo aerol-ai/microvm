@@ -404,7 +404,7 @@ func (c *linkStreamConn) readStatus() {
 	line, err := readLinkLine(c.Conn)
 	switch {
 	case err != nil:
-		c.statusErr = fmt.Errorf("cluster link: read stream status: %w", err)
+		c.statusErr = &linkStatusError{err: err}
 	case line == "OK":
 	case strings.HasPrefix(line, "NO "):
 		refused := &LinkRefusedError{Reason: strings.TrimPrefix(line, "NO ")}
@@ -416,6 +416,19 @@ func (c *linkStreamConn) readStatus() {
 		c.statusErr = errors.New("cluster link: bad stream status")
 	}
 }
+
+// linkStatusError is a stream whose status line never came: the far end
+// (or a gateway between) closed it, or the read timed out. Every call on a
+// link stream runs TLS inside it (link URLs are https, and the internal
+// listener is mTLS only), and the handshake reads the status line before
+// it ends, so no request byte has gone: neverReachedPeer counts it. An
+// acceptor past its refusal bound closes a busy stream with no reason
+// (linkMaxRefusing), so this is how a busy node answers then (BYOC M1
+// review r2, core P3 2).
+type linkStatusError struct{ err error }
+
+func (e *linkStatusError) Error() string { return "cluster link: read stream status: " + e.err.Error() }
+func (e *linkStatusError) Unwrap() error { return e.err }
 
 // confirm waits for the status line now, before any payload is written. A
 // caller that can try elsewhere on a refusal uses it; it costs the round
