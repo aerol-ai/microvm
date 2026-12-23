@@ -183,7 +183,7 @@ Before it saves the digests, the operator checks them against the release's sign
 
 If your cluster can reach only your own mirror, copy the two files of each version to `<releaseURL>/<version>/` on a server of yours, and set `cluster.operator.releaseURL` to it. Copy the images with a tool that keeps the multi-arch index digest: `crane copy`, `skopeo copy --all`, `oras cp -r` or `docker buildx imagetools create`. A plain `docker pull` and `docker push` copies one platform only. That changes the digest, and the check fails.
 
-To turn the check off, set `cluster.operator.verifyImageSignatures: false`. The operator still runs the images by digest, but does not check them. `cluster.operator.pinImageDigests: false` turns off both. Releases made before this check have no list. To run one, or to roll back to one, set `verifyImageSignatures: false`.
+To turn the check off, set `cluster.operator.verifyImageSignatures: false`. The operator still runs the images by digest, but does not check them. `cluster.operator.pinImageDigests: false` turns off both. Releases made before this check have no list. To run one, or to roll back to one, set `verifyImageSignatures: false`. When you upgrade from one with the check on, the upgrade still runs, because it needs only the new version's list. Until it ends, the `ImagesPinned` condition is `False` and names the old version, and the operator makes no new pod at the old version.
 
 If your mirror lets the machines in with their own cloud role (ECR with the node role, say) and there is no pull secret, the operator cannot read the tags. Add a pull secret it can use, or set `cluster.operator.pinImageDigests: false` to run the images by tag.
 

@@ -190,6 +190,47 @@ func TestUpgradeWaitsForPinnedImages(t *testing.T) {
 	}
 }
 
+// The first upgrade from a release made before the signed image list: the
+// running version fails the check, the target passes. The rollout needs
+// only the target's record, so it starts, and the condition names the old
+// version, which gets no record (docs: kubernetes/security.mdx).
+func TestUpgradeStartsWhenOnlyTheRunningVersionFailsTheCheck(t *testing.T) {
+	c := bootstrapped(testCluster())
+	r, api, cl := clusterRig(t, c)
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.1", "")
+	res.tag(testRegistry, "v0.7.2", "")
+	ver := &fakeVerifier{bad: map[string]bool{testRegistry + "/aerolvm@" + pinnedRecord("v0.7.1", "").Digests["aerolvm"]: true}}
+	r.Pins = &ImagePins{Resolver: res, Verifier: ver}
+	reconcileCluster(t, r) // makes the nodes
+	var list v1.AerolNodeList
+	if err := cl.List(context.Background(), &list); err != nil {
+		t.Fatal(err)
+	}
+	for i := range list.Items {
+		list.Items[i].Status.State, list.Items[i].Status.Version = v1.StateServing, "v0.7.1"
+		if err := cl.Status().Update(context.Background(), &list.Items[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := reconcileCluster(t, r)
+	if strings.Join(api.applied, ",") != "v0.7.2" {
+		t.Fatalf("applied = %v, want the rollout to v0.7.2 started", api.applied)
+	}
+	if releaseRecord(got, "v0.7.2") == nil || releaseRecord(got, "v0.7.1") != nil {
+		t.Fatalf("records = %+v, want v0.7.2's only", got.Status.ReleaseImages)
+	}
+	// The pass after: the running version is in status, and fails.
+	got = reconcileCluster(t, r)
+	cond := meta.FindStatusCondition(got.Status.Conditions, CondImagesPinned)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "v0.7.1: ") || strings.Contains(cond.Message, "v0.7.2: ") {
+		t.Fatalf("condition = %+v, want False naming v0.7.1 only", cond)
+	}
+	if releaseRecord(got, "v0.7.2") == nil || releaseRecord(got, "v0.7.1") != nil {
+		t.Fatalf("records = %+v, want v0.7.2's only", got.Status.ReleaseImages)
+	}
+}
+
 // The versions held: the spec's first, then the running one, the
 // rollout's and each node's last turn, once each.
 func TestPinnedVersions(t *testing.T) {
