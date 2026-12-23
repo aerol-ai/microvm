@@ -337,6 +337,7 @@ wrk-2        worker   Ready,SchedulingDisabled   v0.7.0    9
 | CPU and memory each node has handed out | `aerolvm top nodes` |
 | The leader, the members and the cluster version | `aerolvm cluster-info` |
 | Check a [Kubernetes](/kubernetes/security/#check-a-live-install) install against its security rules | `aerolvm k8s verify` |
+| Make one file with no secrets in it for a support ticket: see [Support bundle](/support-bundle/) | `aerolvm support bundle` |
 
 `aerolvm k8s verify` tests the network walls by running a command inside test sandboxes. A pool that runs only [confidential sandboxes](/confidential-sandboxes/), sealed or open, takes only confidential creates, and a test sandbox is a plain one. So on such a pool verify prints `SKIP` for that runtime, with the reason, and still tests the other runtimes, such as gVisor. If it could test no runtime at all, it exits 1. Add `--sealed-probe` to test a sealed pool from inside a sealed sandbox instead (see [Test a sealed pool from inside](/kubernetes/security/#test-a-sealed-pool-from-inside)). An open pool has no such test yet.
 
@@ -595,7 +596,7 @@ Check the `code` field. It does not change between versions. Common codes are `n
 |---|---|
 | `0` | It worked. |
 | `1` | The command failed. |
-| `2` | Bad usage, such as an unknown flag. |
+| `2` | Bad usage, such as an unknown flag. `support bundle` also exits with `2` when it finds more than one install and you named none (see [Support bundle](/support-bundle/)). |
 
 `exec` and `shell` exit with the remote command's own code instead. It is `128+n` when signal `n` killed the command, and `125` when `aerolvm` itself failed. `exec` exits with `124` when `--timeout` fires, and `shell` with `0` when you detach.
 

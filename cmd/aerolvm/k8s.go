@@ -1809,6 +1809,24 @@ func k8sHoldFor(a *app, c *commonFlags, probes *k8sProbeSet) func(ctx context.Co
 	}
 }
 
+// kubectlRunner runs the kubectl on this machine with the caller's own
+// kubeconfig, against kubeContext when it is not empty. A failed run's
+// error carries kubectl's stderr; `support bundle` keeps that out of a
+// bundle unless asked (support.go).
+func kubectlRunner(kubeContext string) func(ctx context.Context, args ...string) ([]byte, error) {
+	return func(ctx context.Context, args ...string) ([]byte, error) {
+		if kubeContext != "" {
+			args = append([]string{"--context", kubeContext}, args...)
+		}
+		out, err := exec.CommandContext(ctx, "kubectl", args...).Output()
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return nil, fmt.Errorf("kubectl %s: %s", strings.Join(args, " "), strings.TrimSpace(string(ee.Stderr)))
+		}
+		return out, err
+	}
+}
+
 // k8sEnvFor builds the real environment; tests replace it.
 var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 	probes := &k8sProbeSet{}
@@ -1817,17 +1835,7 @@ var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 		hold:       hold,
 		probes:     probes,
 		servedCert: edgedns.ServedCert,
-		kubectl: func(ctx context.Context, args ...string) ([]byte, error) {
-			if kubeContext != "" {
-				args = append([]string{"--context", kubeContext}, args...)
-			}
-			out, err := exec.CommandContext(ctx, "kubectl", args...).Output()
-			var ee *exec.ExitError
-			if errors.As(err, &ee) {
-				return nil, fmt.Errorf("kubectl %s: %s", strings.Join(args, " "), strings.TrimSpace(string(ee.Stderr)))
-			}
-			return out, err
-		},
+		kubectl:    kubectlRunner(kubeContext),
 		cosign: func(ctx context.Context, image string) error {
 			cmd := exec.CommandContext(ctx, "cosign", "verify", image,
 				"--certificate-identity-regexp", k8sSignerIdentity,

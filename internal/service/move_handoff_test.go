@@ -1249,6 +1249,28 @@ func TestDropMoveTouchesOnlyItsImport(t *testing.T) {
 		}
 		kept(t, dst, rt)
 	})
+	t.Run("the id holds a later lifetime by the row delete", func(t *testing.T) {
+		// The drop read the import's row, then another path removed it and
+		// a create wrote the id's next lifetime: the drop's delete is of
+		// the import's lifetime only (#1954).
+		dst, _, _ := importedFirecracker(t, moveTimings{})
+		dst.testBeforeSandboxRowDelete = func(id string) {
+			dst.testBeforeSandboxRowDelete = nil
+			if err := dst.store.Delete(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+			if err := dst.store.Create(ctx, &models.Sandbox{ID: id, Name: id, Image: "new-image", Runtime: models.RuntimeFirecracker,
+				Status: models.SandboxStatusStarted, ContainerID: "new-vm", AuditIncarnationID: "inc-new"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := dst.DropMove(ctx, "sb-vm", "inc-1"); err != nil {
+			t.Fatal(err)
+		}
+		if row, err := dst.store.Get(ctx, "sb-vm"); err != nil || row.AuditIncarnationID != "inc-new" {
+			t.Fatalf("the later lifetime's row: %v %v", row, err)
+		}
+	})
 	t.Run("nothing here", func(t *testing.T) {
 		dst, rt, _ := importedFirecracker(t, moveTimings{})
 		if err := dst.DropMove(ctx, "sb-none", ""); err != nil || rt.dropped != 0 {
