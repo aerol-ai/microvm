@@ -137,8 +137,9 @@ spec:
                 - idKeySecret
                 type: object
               gateways:
-                description: Gateways serve the API, sandbox links, SSH and TLS ports
-                  (C11).
+                description: |-
+                  Gateways serve the API, sandbox links, SSH and TLS ports (C11).
+                  None with orchestrator.controlOnly.
                 properties:
                   gatewayRef:
                     description: |-
@@ -161,9 +162,10 @@ spec:
                   minReplicas:
                     description: |-
                       MinReplicas is how many gateways the cluster keeps, at least one per
-                      zone. Lowering it retires the surplus.
+                      zone. Lowering it retires the surplus. 0 only with
+                      orchestrator.controlOnly.
                     format: int32
-                    minimum: 1
+                    minimum: 0
                     type: integer
                   nodeSelector:
                     additionalProperties:
@@ -282,8 +284,6 @@ spec:
                           type: string
                       type: object
                     type: array
-                required:
-                - minReplicas
                 type: object
               images:
                 description: Images says where the images come from.
@@ -317,6 +317,118 @@ spec:
                       version. A bank's own registry mirrors them (`aerolvm release pull
                       --images`).
                     type: string
+                type: object
+              orchestrator:
+                description: |-
+                  Orchestrator says where the orchestrator runs, for BYOC: here only
+                  (controlOnly), or elsewhere (remote). Unset: here, with gateways
+                  and workers, as before.
+                properties:
+                  controlOnly:
+                    description: |-
+                      ControlOnly: this cell is only an orchestrator, for gateways and
+                      workers in another cluster. Its servers listen for links and serve
+                      no sandbox route; gateways.minReplicas must be 0 and workerPools
+                      empty.
+                    properties:
+                      linkEndpoints:
+                        description: |-
+                          LinkEndpoints are the addresses, host:port, that remote gateways
+                          dial to reach the link Service (a load balancer's name, a
+                          port-forward). The servers send them in a remote join's answer.
+                          Empty: remote gateways get them from their own orchestrator file.
+                        items:
+                          type: string
+                        type: array
+                      linkService:
+                        description: |-
+                          LinkService shapes the Service in front of the servers' link
+                          listener (port 443). Default LoadBalancer.
+                        properties:
+                          annotations:
+                            additionalProperties:
+                              type: string
+                            type: object
+                          type:
+                            default: LoadBalancer
+                            description: Service Type string describes ingress methods
+                              for a service
+                            type: string
+                        type: object
+                    type: object
+                  remote:
+                    description: |-
+                      Remote: this cell's orchestrator runs elsewhere. The operator runs
+                      no servers here; it mints join tokens on the remote cell with the
+                      enrollment credential and never starts or rolls back an upgrade
+                      (the remote cell does). servers.count must be 0.
+                    properties:
+                      apiURL:
+                        description: |-
+                          APIURL is the remote cell's API, which the operator calls for join
+                          tokens, members and rollout reads. https://, or http:// with the
+                          AerolCluster annotation aerolvm.io/insecure-orchestrator-api set to
+                          "true" (a lab on one machine only: the enrollment credential would
+                          cross the network in the clear).
+                        pattern: ^https?://[^\s/]+(/.*)?$
+                        type: string
+                      caBundleSecret:
+                        description: |-
+                          CABundleSecret names a Secret in this namespace whose key "ca.crt"
+                          is the PEM bundle the operator trusts APIURL by. Empty: the
+                          operator's system roots.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      endpoints:
+                        description: |-
+                          Endpoints are the remote cell's link addresses, host:port, which
+                          the gateways dial (their orchestrator file). A change reaches
+                          running gateways without a restart.
+                        items:
+                          type: string
+                        minItems: 1
+                        type: array
+                      enrollmentSecret:
+                        description: |-
+                          EnrollmentSecret names a Secret in this namespace whose key "token"
+                          is the operator's credential on the remote cell.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      joinURL:
+                        description: |-
+                          JoinURL is the remote cell's join listener as reached from this
+                          cluster, such as https://join.cell-1.example:443. The servers name
+                          only their own in-cluster addresses, which nothing here can reach.
+                          A join checks the server by the cell's CA, not by this name, so
+                          whatever is in front must pass TLS through.
+                        pattern: ^https://[^\s/]+/?$
+                        type: string
+                    required:
+                    - apiURL
+                    - endpoints
+                    - enrollmentSecret
+                    - joinURL
+                    type: object
                 type: object
               security:
                 description: Security holds node identity and secret settings.
@@ -366,15 +478,17 @@ spec:
                     type: object
                 type: object
               servers:
-                description: 'Servers are the Raft servers: three or five, one zone
-                  each.'
+                description: |-
+                  Servers are the Raft servers: three or five, one zone each. None
+                  with orchestrator.remote.
                 properties:
                   count:
                     default: 3
                     description: |-
                       Count is 3 or 5. Three survive any one zone; five survive any one
-                      zone or any two servers (§11).
+                      zone or any two servers (§11). 0 only with orchestrator.remote.
                     enum:
+                    - 0
                     - 3
                     - 5
                     format: int32
@@ -524,7 +638,6 @@ spec:
                     type: array
                 required:
                 - count
-                - storage
                 type: object
               version:
                 description: |-
@@ -534,7 +647,9 @@ spec:
                 pattern: ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$
                 type: string
               workerPools:
-                description: WorkerPools run the sandboxes, one worker pod per machine.
+                description: |-
+                  WorkerPools run the sandboxes, one worker pod per machine. At least
+                  one, except with orchestrator.controlOnly, which has none.
                 items:
                   description: WorkerPoolSpec is one kind of worker machine.
                   properties:
@@ -748,7 +863,6 @@ spec:
                   - minWorkers
                   - name
                   type: object
-                minItems: 1
                 type: array
               zones:
                 description: |-
@@ -760,10 +874,7 @@ spec:
                 minItems: 1
                 type: array
             required:
-            - gateways
-            - servers
             - version
-            - workerPools
             - zones
             type: object
           status:

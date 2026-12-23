@@ -80,6 +80,9 @@ type Server struct {
 	// nil with no limit.
 	listGate       *apihttp.Gate
 	clusterEnabled bool
+	// noSandboxRoutes: SB_CLUSTER_SERVE_SANDBOX_ROUTES=false
+	// (sandbox_routes_off.go).
+	noSandboxRoutes bool
 	// takesOperatorTokens is a single node or a cluster server: the only
 	// nodes the Kubernetes operator's own API token works on
 	// (operator_token.go).
@@ -195,6 +198,7 @@ func NewServer(logger *slog.Logger, service *service.Service, dockerClient *dock
 		mcpResource:     options.mcpResource,
 		domain:          cfg.Domain,
 		clusterEnabled:  cfg.EnableCluster,
+		noSandboxRoutes: !cfg.ServesSandboxRoutes(),
 		// A single node is its own server.
 		takesOperatorTokens: !cfg.EnableCluster || cfg.IsServer(),
 		pprofEnabled:        cfg.EnablePprof,
@@ -230,7 +234,9 @@ func NewServer(logger *slog.Logger, service *service.Service, dockerClient *dock
 		// mounts its routes.
 		s.audit = s.recordRoute
 	}
-	if cfg.MCPEnabled {
+	// /mcp is a sandbox surface: a node that serves no sandbox route
+	// does not build it (sandbox_routes_off.go).
+	if cfg.MCPEnabled && cfg.ServesSandboxRoutes() {
 		s.mcp = remotemcp.New(remotemcp.Config{
 			AllowedOrigins: cfg.MCPAllowedOrigins,
 			AllowedHosts:   cfg.MCPAllowedHosts,
@@ -258,6 +264,9 @@ func (s *Server) Handler() http.Handler {
 // document, the RFC 9728 metadata and the E2B runtime proxy. NewServer
 // passes the real mux; the registry test a recording one.
 func (s *Server) registerRoutes(mux apihttp.Mux) {
+	if s.noSandboxRoutes {
+		mux = controlOnlyMux{next: mux}
+	}
 	// /health is unversioned: it is meant for liveness probes (k8s, load
 	// balancers) which should keep working across API version rollouts.
 	// Public by design.

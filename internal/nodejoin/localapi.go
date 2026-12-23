@@ -175,20 +175,36 @@ func (l *localAPI) waitForLeader(ctx context.Context, self string, timeout time.
 }
 
 // waitForMember waits until self is an alive member and returns its record.
-func (l *localAPI) waitForMember(ctx context.Context, self string, timeout time.Duration) (localMember, error) {
+// With remote (a BYOC node), the list must also come from the orchestrator:
+// a remote node's sandboxd asks the orchestrator for its members through a
+// gateway, and lists only its own gossip when it cannot reach it. That view
+// holds no orchestrator (server) node, and it always shows self alive, so
+// self alone would not show the node was ever linked or reported.
+func (l *localAPI) waitForMember(ctx context.Context, self string, timeout time.Duration, remote bool) (localMember, error) {
 	var found localMember
 	err := waitFor(ctx, timeout, func(ctx context.Context) (bool, error) {
 		members, err := l.members(ctx)
 		if err != nil {
 			return false, err
 		}
-		for _, m := range members {
+		var me *localMember
+		orchestrator := false
+		for i, m := range members {
 			if m.NodeID == self && m.Alive {
-				found = m
-				return true, nil
+				me = &members[i]
 			}
+			// Another node with a named orchestrator role: an empty role
+			// reads as a control-plane role in an older flat cluster.
+			orchestrator = orchestrator || (m.Alive && m.NodeID != self && strings.TrimSpace(m.Role) != "" && cluster.CanServeControlPlaneRole(m.Role))
 		}
-		return false, fmt.Errorf("%s is not an alive member yet (%d members)", self, len(members))
+		switch {
+		case me == nil:
+			return false, fmt.Errorf("%s is not an alive member yet (%d members)", self, len(members))
+		case remote && !orchestrator:
+			return false, fmt.Errorf("no orchestrator node lists %s yet: the members come from this data plane's own gossip", self)
+		}
+		found = *me
+		return true, nil
 	})
 	return found, err
 }

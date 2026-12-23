@@ -1,0 +1,162 @@
+package nodejoin
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
+)
+
+// Remote joins (plans/managed-sandbox-plane.md Phase 1 item 5). A BYOC
+// gateway or worker (SB_CLUSTER_ORCHESTRATOR=remote) joins an orchestrator
+// it reaches only over outbound 443, so the join differs in four ways:
+//
+//   - no dial-back: the orchestrator never dials this node, so no listener
+//     is opened for it, and the join says "remote" (cluster.joinReach);
+//   - the data plane's own gossip: its key (--gossip-key) and peers
+//     (--peers), never the orchestrator's, which the answer leaves out;
+//   - a gateway's orchestrator file, from the link endpoints the answer
+//     names, unless the node already has one;
+//   - the wait ends when the orchestrator, through a gateway, lists this
+//     node alive: the first link or gateway report is the remote node's
+//     real admission.
+
+// remoteJoin is one join's remote settings.
+type remoteJoin struct {
+	on        bool
+	gossipKey string
+	peers     []string
+}
+
+// orchestratorRemote reports whether the node's settings already say
+// SB_CLUSTER_ORCHESTRATOR=remote (the installer or the chart wrote it).
+func (e nodeEnv) orchestratorRemote() bool {
+	return strings.EqualFold(e.get("SB_CLUSTER_ORCHESTRATOR"), "remote")
+}
+
+// remoteJoinFor reads o's remote settings against env. The remote-only
+// flags are refused on a join to an orchestrator on this side: that join's
+// answer carries the cluster's own gossip key and peers.
+func remoteJoinFor(o JoinOptions, env nodeEnv) (remoteJoin, error) {
+	rj := remoteJoin{on: o.Remote || env.orchestratorRemote(), gossipKey: strings.TrimSpace(o.GossipKey)}
+	for _, p := range o.Peers {
+		if p = strings.TrimSpace(p); p != "" {
+			rj.peers = append(rj.peers, p)
+		}
+	}
+	if !rj.on {
+		if rj.gossipKey != "" || len(rj.peers) > 0 {
+			return remoteJoin{}, errors.New("--gossip-key and --peers are for --remote joins: any other join takes the cluster's own gossip key and peers")
+		}
+		return rj, nil
+	}
+	if rj.gossipKey != "" {
+		if err := checkGossipKey(rj.gossipKey); err != nil {
+			return remoteJoin{}, err
+		}
+	}
+	for _, p := range rj.peers {
+		if host, port, err := net.SplitHostPort(p); err != nil || host == "" || port == "" {
+			return remoteJoin{}, fmt.Errorf("--peers wants host:port, got %q", p)
+		}
+	}
+	return rj, nil
+}
+
+// gossipKeyCheck: a remote data plane gossips under a key of its own,
+// which the join answer never carries (Phase 4h keeps it on the
+// customer's side), so the node must have it before it joins.
+func (rj remoteJoin) gossipKeyCheck(env nodeEnv) Check {
+	c := Check{Name: "gossip key", Status: StatusOK, Detail: "the data plane's own key, from --gossip-key"}
+	if rj.gossipKey != "" {
+		return c
+	}
+	if env.get("SB_GOSSIP_SECRET_KEY") != "" {
+		c.Detail = "the data plane's own key, from SB_GOSSIP_SECRET_KEY"
+		return c
+	}
+	c.Status, c.Detail = StatusFail, "a remote node's join answer carries no gossip key, and this node has none"
+	c.Fix = "give --gossip-key: the same key on every node of this data plane (make one with: openssl rand -base64 32)"
+	return c
+}
+
+// peersCheck: a remote worker reaches the cell only through a gateway
+// of its data plane, and it finds the gateways through gossip, so it
+// needs a peer to gossip with. A gateway may be the data plane's first
+// node and start with none.
+func (rj remoteJoin) peersCheck(nodeRole string, env nodeEnv) Check {
+	c := Check{Name: "gossip peers", Status: StatusOK, Detail: "the data plane's own peers, from --peers"}
+	switch {
+	case len(rj.peers) > 0:
+		return c
+	case env.get("SB_BOOTSTRAP_PEERS") != "":
+		c.Detail = "the data plane's own peers, from SB_BOOTSTRAP_PEERS"
+		return c
+	case cluster.CanServeIngressRole(nodeRole):
+		c.Detail = "none: a gateway may be its data plane's first node"
+		return c
+	}
+	c.Status, c.Detail = StatusFail, "a remote worker finds its data plane's gateways through gossip, and this node has no peer"
+	c.Fix = "give --peers: the gossip host:port of a gateway or node of this data plane"
+	return c
+}
+
+// remotePorts are the TCP ports a remote node listens on: its role's, and
+// on a gateway the entry its workers dial (SB_CLUSTER_LINK_ENTRY_LISTEN).
+func remotePorts(role string, env nodeEnv) []portSpec {
+	out := rolePorts(role, false)
+	if !cluster.CanServeIngressRole(role) {
+		return out
+	}
+	_, port, err := net.SplitHostPort(env.getOr("SB_CLUSTER_LINK_ENTRY_LISTEN", config.DefaultLinkEntryListenAddr))
+	if n, perr := strconv.Atoi(port); err == nil && perr == nil && n > 0 {
+		out = append(out, portSpec{"link entry", n})
+	}
+	return out
+}
+
+// orchestratorFilePath is where a join writes a gateway's orchestrator
+// file: next to cluster.env.
+func (p Paths) orchestratorFilePath() string {
+	return filepath.Join(filepath.Dir(p.ClusterEnv), "orchestrator.json")
+}
+
+// remoteSettings puts a remote node's settings in set. Its gossip key and
+// peers are the data plane's: the answer's are empty, and no address of
+// the join server is a gossip peer. A gateway that has no orchestrator
+// file gets one from the answer's link endpoints.
+func (j *Joiner) remoteSettings(jr *fileJournal, set *envSet, env nodeEnv, resp cluster.JoinResponse, nodeRole string, rj remoteJoin) error {
+	set.set("SB_CLUSTER_ORCHESTRATOR", "remote")
+	if rj.gossipKey != "" {
+		set.set("SB_GOSSIP_SECRET_KEY", rj.gossipKey)
+	}
+	if len(rj.peers) > 0 {
+		set.set("SB_BOOTSTRAP_PEERS", strings.Join(rj.peers, ","))
+	}
+	if !cluster.CanServeIngressRole(nodeRole) || env.get("SB_CLUSTER_ORCHESTRATOR_FILE") != "" {
+		return nil
+	}
+	if len(resp.LinkEndpoints) == 0 {
+		return errors.New("the orchestrator named no link endpoints (its SB_CLUSTER_LINK_ENDPOINTS), and this gateway has no SB_CLUSTER_ORCHESTRATOR_FILE: write that file and set it in sandboxd.env, then run join again")
+	}
+	f := config.OrchestratorFile{Endpoints: resp.LinkEndpoints}
+	raw, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return err
+	}
+	if _, err := config.ParseOrchestratorFile(raw); err != nil {
+		return fmt.Errorf("the link endpoints in the join answer: %w", err)
+	}
+	path := j.Paths.orchestratorFilePath()
+	if err := jr.write(path, append(raw, '\n'), 0o644); err != nil {
+		return err
+	}
+	set.set("SB_CLUSTER_ORCHESTRATOR_FILE", path)
+	return nil
+}

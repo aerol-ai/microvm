@@ -7,6 +7,9 @@ package aerolapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -61,6 +65,28 @@ const (
 func New(baseURL, token string) *Client {
 	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Token: token,
 		HTTP: &http.Client{Timeout: EvacuateTimeout}, CallTimeout: DefaultCallTimeout}
+}
+
+// trustedTransports holds one transport per CA bundle: a client is made
+// per reconcile, and a transport of its own each time would open a new
+// connection, and a TLS handshake, for every pass.
+var trustedTransports sync.Map // [sha256.Size]byte -> *http.Transport
+
+// TrustOnly makes the client trust only the certificates in caPEM (a
+// remote cell's API, orchestrator.remote.caBundleSecret). A bundle with no
+// certificate trusts nothing, so every HTTPS call fails rather than
+// falling back to the system roots.
+func (c *Client) TrustOnly(caPEM []byte) {
+	sum := sha256.Sum256(caPEM)
+	tr, ok := trustedTransports.Load(sum)
+	if !ok {
+		pool := x509.NewCertPool()
+		pool.AppendCertsFromPEM(caPEM)
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		tr, _ = trustedTransports.LoadOrStore(sum, t)
+	}
+	c.HTTP = &http.Client{Timeout: c.HTTP.Timeout, Transport: tr.(*http.Transport)}
 }
 
 // Error is a refused call: the status and the server's error text.
