@@ -214,9 +214,9 @@ func (s *Service) handleDockerEvent(ctx context.Context, event docker.DockerEven
 		s.sandboxOOMs.forget(sandbox.ID)
 		// The row outlived any API destroy, so nobody asked for this one.
 		done := s.beginSystemAction(ctx, sandbox.ID, systemActionRuntimeRemoved)
-		err = s.handleDestroyEvent(ctx, sandbox)
+		removed, err := s.destroyEventTeardown(ctx, sandbox)
 		done(err)
-		if err != nil {
+		if err != nil || !removed {
 			return err
 		}
 		// Terminal: meter the final tail and forget the sandbox's cursor.
@@ -393,6 +393,15 @@ func (s *Service) markSandboxStopped(ctx context.Context, sandbox *models.Sandbo
 // SB_AUTO_RECONCILE=false or a stalled reconcile loop, that slot would be
 // stuck indefinitely.
 func (s *Service) handleDestroyEvent(ctx context.Context, sandbox *models.Sandbox) error {
+	_, err := s.destroyEventTeardown(ctx, sandbox)
+	return err
+}
+
+// destroyEventTeardown is handleDestroyEvent, and says whether it removed
+// the lifetime's row: false when another path removed it first, or the id
+// holds a later lifetime now. The lifetime's teardown, its final usage
+// included, is then not this event's (#1954).
+func (s *Service) destroyEventTeardown(ctx context.Context, sandbox *models.Sandbox) (removed bool, err error) {
 	previousIP := sandbox.ContainerIP
 	s.cancelRestartTimer(sandbox.ID)
 
@@ -432,25 +441,25 @@ func (s *Service) handleDestroyEvent(ctx context.Context, sandbox *models.Sandbo
 		// As on stop. The row is the retry anchor until the address's rules
 		// are recorded: reconcile finds the runtime gone and tears down again.
 		if err := s.teardownSandboxEgress(ctx, sandbox, previousIP); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if placement, obsolete, err := s.obsoleteLocalPlacement(ctx, sandbox); err != nil {
-		return err
+		return false, err
 	} else if obsolete {
 		// The runtime is already gone, but failover/reassignment preserved the
 		// sandbox lifecycle elsewhere. Remove only this node's stale row and
 		// local tracking; never fan out secret or external-checkpoint deletion.
-		return s.finalizeStaleLocalSandbox(ctx, sandbox, placement, true)
+		return true, s.finalizeStaleLocalSandbox(ctx, sandbox, placement, true)
 	}
 	// Retain authorization before committing delete intent. If the node fails
 	// after the Raft fence, leader-side expiry may remove the placement; the
 	// retained ACL must already be durable so audit history remains attributable.
 	if err := s.retainSandboxAuditACL(ctx, sandbox); err != nil {
-		return fmt.Errorf("retain sandbox audit ACL: %w", err)
+		return false, fmt.Errorf("retain sandbox audit ACL: %w", err)
 	}
 	if err := s.beginSelfOwnedClusterPlacementDeleteStrict(ctx, sandbox); err != nil {
-		return err
+		return false, err
 	}
 	dwsVolumes := s.recordSandboxVolumeDeletes(ctx, sandbox)
 
@@ -458,27 +467,31 @@ func (s *Service) handleDestroyEvent(ctx context.Context, sandbox *models.Sandbo
 	// can still be resolved from the sealed row or placement. Shared with
 	// DestroySandbox and reconcile-destroyed — cluster_secrets has no FK.
 	if err := s.DeleteClusterSecrets(ctx, sandbox.ID, sandbox.AuditIncarnationID); err != nil {
-		return fmt.Errorf("delete cluster secrets: %w", err)
+		return false, fmt.Errorf("delete cluster secrets: %w", err)
 	}
 
 	// WASM state is child data without an FK, so it must be finalized before the
 	// parent row disappears. Failed registry deletes remain as durable push rows
 	// and become eligible for the orphan-ref sweep after parent deletion.
 	if err := s.cleanupWasmSandboxArtifacts(ctx, sandbox); err != nil {
-		return err
+		return false, err
 	}
 	if err := s.deleteSelfOwnedClusterPlacementStrict(ctx, sandbox); err != nil {
-		return err
+		return false, err
 	}
 
 	// store.Delete must happen BEFORE schedulePendingImageGC. The
 	// pending-image janitor uses HasActiveImageRef at sweep time; a stale
 	// non-destroyed row here would make every future sweep skip this
-	// image. ErrNotFound is benign — the API-driven destroy path may have
-	// raced us.
-	runStart := s.runStartOfRow(sandbox.ID)
-	if err := s.store.Delete(ctx, sandbox.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
-		return fmt.Errorf("delete sandbox: %w", err)
+	// image. Only this lifetime's row goes, and only the path that removed
+	// it tears the lifetime down (#1954).
+	var runStart time.Time
+	removed, runStart, err = s.deleteRowOfLifetime(ctx, sandbox)
+	if err != nil {
+		return false, fmt.Errorf("delete sandbox: %w", err)
+	}
+	if !removed {
+		return false, nil
 	}
 	s.closeUsageMetrics(sandbox.ID)
 	s.afterSandboxRowDelete(sandbox.ID)
@@ -497,7 +510,7 @@ func (s *Service) handleDestroyEvent(ctx context.Context, sandbox *models.Sandbo
 		)
 	}
 	s.NoteLocalOwnersChanged()
-	return nil
+	return true, nil
 }
 
 func (s *Service) handleStartEvent(ctx context.Context, sandbox *models.Sandbox) error {

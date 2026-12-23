@@ -96,6 +96,7 @@ type supportOptions struct {
 	kubeContext     string
 	namespace       string
 	workerNamespace string
+	allInstalls     bool
 	includeText     bool
 	yes             bool
 }
@@ -205,6 +206,7 @@ func runSupport(ctx context.Context, a *app, args []string) int {
 	flags.StringVar(&o.namespace, "namespace", "", "")
 	flags.StringVar(&o.workerNamespace, "worker-namespace", "", "")
 	flags.BoolVar(&o.includeText, "include-text", false, "")
+	flags.BoolVar(&o.allInstalls, "all-installs", false, "")
 	flags.BoolVar(&o.yes, "yes", false, "")
 	flags.BoolVar(&o.yes, "y", false, "")
 	pos, _, err := parseArgs(flags, args[1:])
@@ -231,7 +233,12 @@ func runSupport(ctx context.Context, a *app, args []string) int {
 	g := &supportGather{a: a, c: c, o: o}
 	g.readSandboxd(ctx)
 	g.readEnvFile()
-	g.readKubernetes(ctx)
+	if installs := g.readKubernetes(ctx); len(installs) > 0 {
+		// Only the namespace names, on screen: nothing of any install is
+		// read until the person picks one.
+		return a.usageError(c, "support", "found %d AerolVM installs, in namespaces %s. A bundle reads one: name yours with --namespace, or read them all with --all-installs. Nothing was written",
+			len(installs), strings.Join(installs, ", "))
+	}
 	if !g.anyRead() {
 		if g.resolveErr != nil && o.kubeContext == "" {
 			return a.fail(c, g.resolveErr, exitError)
@@ -882,10 +889,16 @@ func kubectlCode(err error) string {
 // --worker-namespace it also reads the chart's worker namespace. A read
 // that finds nothing is "empty" in the manifest, with a warning on screen
 // when that leaves the bundle with no AerolCluster or no pod.
-func (g *supportGather) readKubernetes(ctx context.Context) {
+//
+// A kube cluster can hold more than one install (a second cell, another
+// team's, one per customer). A bundle is for one ticket, so when the
+// AerolClusters are in more than one namespace and --all-installs is not
+// given, it reads nothing more and returns those namespaces for the caller
+// to name.
+func (g *supportGather) readKubernetes(ctx context.Context) (installs []string) {
 	if g.o.kubeContext == "" {
 		g.skip("kubernetes", "no --kube-context given")
-		return
+		return nil
 	}
 	kubectl := supportKubectl(g.o.kubeContext)
 	// run is one kubectl read decoded into v. kubectl's own words are free
@@ -929,7 +942,13 @@ func (g *supportGather) readKubernetes(ctx context.Context) {
 			g.ok(all)
 			clustersRead, install = true, nil
 			for _, it := range clusters.Items {
-				install = appendNew(install, it.Metadata.Namespace)
+				if ns := shaped(kubeNameShape, it.Metadata.Namespace); ns != "" {
+					install = appendNew(install, ns)
+				}
+			}
+			if len(install) > 1 && !g.o.allInstalls {
+				slices.Sort(install)
+				return install
 			}
 		case err == nil:
 			g.empty(all, "no AerolCluster in any namespace")
@@ -1041,6 +1060,7 @@ func (g *supportGather) readKubernetes(ctx context.Context) {
 	if eventsRead {
 		g.add("kubernetes/events.json", supportEventSummary(events))
 	}
+	return nil
 }
 
 // appendNew appends v unless list already holds it.
@@ -1286,9 +1306,11 @@ func (g *supportGather) kubeEvents(ns string, list supportEventList, keep func(n
 				break
 			}
 		}
-		kind := shaped(reasonShape, e.InvolvedObject.Kind)
+		// Type, kind and reason come from fixed lists: whoever writes an
+		// event chooses them, and an identifier-shaped token fits.
+		kind, typ, reason := supportWord(supportEventKinds, e.InvolvedObject.Kind), supportWord(supportEventTypes, e.Type), supportWord(supportEventReasons, e.Reason)
 		ev := map[string]any{
-			"time": when, "namespace": shaped(kubeNameShape, ns), "type": shaped(reasonShape, e.Type), "reason": shaped(reasonShape, e.Reason),
+			"time": when, "namespace": shaped(kubeNameShape, ns), "type": typ, "reason": reason,
 			"object": kind, "count": max(count, 1),
 		}
 		if !keep(ns, e.InvolvedObject.Kind, e.InvolvedObject.Name) {
@@ -1299,7 +1321,7 @@ func (g *supportGather) kubeEvents(ns string, list supportEventList, keep func(n
 		object := kind + "/" + shaped(kubeNameShape, e.InvolvedObject.Name)
 		ev["object"] = object
 		out = append(out, ev)
-		g.addText("kubernetes event "+object, shaped(reasonShape, e.Type)+" "+shaped(reasonShape, e.Reason), e.Message)
+		g.addText("kubernetes event "+object, typ+" "+reason, e.Message)
 	}
 	return out
 }
@@ -1340,7 +1362,8 @@ const supportHelp = `Make a support bundle: one file you read, then attach to a 
 
 Usage: aerolvm support bundle [-o <file>] [--yes] [--include-text]
                               [--kube-context <name>] [--namespace <ns>]
-                              [--worker-namespace <ns>] [--env-file <path>]
+                              [--worker-namespace <ns>] [--all-installs]
+                              [--env-file <path>]
 
 It runs on your side, with your own login (the admin token or an SSO
 admin) and, when you name one, your own kube context. Nothing is sent
@@ -1356,12 +1379,17 @@ What it reads:
   - with --kube-context: the operator's AerolCluster status, AerolVM's
     own pods and their settings, and the events of those objects, through
     your kubectl. It needs get and list on aerolclusters.aerolvm.io, pods
-    and events; it never reads Secrets, ConfigMaps or logs.
+    and events; it never reads Secrets, ConfigMaps or logs. It reads one
+    install: if AerolClusters are in more than one namespace, it lists
+    the namespaces, writes nothing, and exits 2: add --namespace, or
+    --all-installs to read them all.
 
 What it leaves out:
-  - every setting not on the allowlist. A listed setting whose value is
-    not one of its known values (a password pasted on the wrong line) is
-    shown as set, without its value.
+  - every setting not on the allowlist. A listed setting whose value
+    sandboxd could not read (a word, a key or a long number pasted on the
+    wrong line) is shown as set, without its value.
+  - event reasons and object kinds that are not on a fixed list of
+    Kubernetes and AerolVM ones: they count as "other".
   - addresses: the API's host name and port (only http or https, and
     whether the host is this machine, in the cluster, or other), the
     settings file's path, and a single node's host name.
@@ -1384,10 +1412,12 @@ Flags:
                             else aerolvm and aerolvm-system)
   --worker-namespace <ns>   the workers' namespace (default: aerolvm-workers,
                             the chart's default, as well)
+  --all-installs            read every install found, not just one
   --env-file <path>         a sandboxd settings file to read
   --json                    print the content as JSON
   --context <name>          the saved aerolvm context to use
 
 Exit codes: 0 written; 1 not written (you said no, or nothing could be
-read); 2 usage, or no terminal and no --yes.
+read); 2 usage, no terminal and no --yes, or more than one install
+found and neither --namespace nor --all-installs.
 `

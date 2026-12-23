@@ -21,6 +21,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -69,6 +70,20 @@ var supportPlanted = map[string]string{
 	"acme-payroll-agent-sb":    "a sandbox pod's name (its sandbox id), in the pod list and in an event",
 	"q4-merger-rc1":            "a sandbox pod's image tag (the customer's image)",
 	"SandboxEventToken-1212":   "a token in a sandbox pod's event message",
+	// Review round 2: digit-only values on number and time lines, free
+	// text in an event's reason and kind, and host names in link labels.
+	"4111111111111111":               "a card number in SB_API_PORT in the env file",
+	"987654321098765432109876543210": "30 digits in SB_RAFT_COMMIT_TIMEOUT in the env file",
+	"98765432101.98765432101":        "a long decimal in SB_CPU_OVERPROVISION_FACTOR in the env file",
+	"5550123456":                     "10 digits (a phone number) on SB_HOST_CPU_CORES, a count of 6 digits at most",
+	"7770123456ns":                   "10 digits on SB_SHUTDOWN_TIMEOUT, a time of 6 digits at most",
+	"36501d":                         "a token lifetime past the 36500 days sandboxd takes",
+	"ghp_R2probeAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA": "a GitHub token as the reason of a ConfigMap's event",
+	"AcmePayrollMergerQ4":                       "a project name as the reason of a kept pod's event",
+	"AcmePayrollJob":                            "another app's custom resource kind, in an event",
+	"gw2.acme.internal":                         "a host as a link metric's key2 label",
+	"gw3.acme.internal":                         "a host as a link metric's key3 label",
+	"acme-tenant-gw":                            "a label on a link family that has none",
 }
 
 // supportOpScope is SB_OPERATOR_VOLUME_SCOPE as the rotation runbook pins
@@ -165,6 +180,14 @@ aerolvm_api_list_shed_total 7
 aerolvm_usage_cpu_seconds_total{owner="acme-OwnerSecret-cccc"} 5
 aerolvm_some_gauge{key="TokenInMetric-dddd"} 1
 aerolvm_cluster_link_sessions_open 2
+aerolvm_cluster_link_sessions_open{key="acme-tenant-gw"} 1
+aerolvm_cluster_link_stream_refusals_total{key="sync"} 3
+aerolvm_cluster_link_relay_refusals_total{key="dial"} 5
+aerolvm_cluster_link_relay_dials_total{key="refused"} 4
+aerolvm_cluster_link_entry_refusals_total{key="header"} 2
+aerolvm_cluster_link_reports_sent_total{key="full"} 7
+aerolvm_cluster_link_local_dials_total 9
+aerolvm_cluster_link_session_refusals_total{key="revoked",key2="gw2.acme.internal",key3="gw3.acme.internal"} 1
 aerolvm_cluster_link_session_refusals_total{key="role"} 1
 aerolvm_cluster_link_session_refusals_total{key="payroll-gw.acme.internal"} 2
 aerolvm_link_peer_up{key="payroll-gw.acme.internal"} 1
@@ -212,7 +235,10 @@ var supportKube = map[string]string{
 		{"type":"Normal","reason":"ScalingReplicaSet","count":1,"lastTimestamp":"2026-12-23T10:05:00Z","involvedObject":{"kind":"StatefulSet","name":"aerolvm-worker"},
 			"message":"scaled up"},
 		{"type":"Normal","reason":"ScalingReplicaSet","count":1,"lastTimestamp":"2026-12-23T10:06:00Z","involvedObject":{"kind":"Deployment","name":"billing-api"},
-			"message":"scaled up"}]}`,
+			"message":"scaled up"},
+		{"type":"Warning","reason":"ghp_R2probeAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","count":1,"lastTimestamp":"2026-12-23T10:07:00Z","involvedObject":{"kind":"ConfigMap","name":"payroll-db"},"message":"m"},
+		{"type":"Normal","reason":"AcmePayrollMergerQ4","count":1,"lastTimestamp":"2026-12-23T10:08:00Z","involvedObject":{"kind":"Pod","name":"aerolvm-worker-0"},"message":"m"},
+		{"type":"Normal","reason":"Synced","count":1,"lastTimestamp":"2026-12-23T10:09:00Z","involvedObject":{"kind":"AcmePayrollJob","name":"q4"},"message":"m"}]}`,
 	// The sandbox namespace named as the workers' by mistake: a sandbox pod
 	// the selector should have kept out, and an events read that fails.
 	"get pods -n workers -l app.kubernetes.io/name=aerolvm,app.kubernetes.io/component!=sandbox -o json": `{"items":[{"metadata":{"name":"acme-payroll-agent-sb",
@@ -272,6 +298,12 @@ SB_LOG_LEVEL="Sup3r-Secret-LogLevel!"
 SB_SECRET_PROVIDER=correct-horse-battery-staple
 SB_TLS_ISSUER=3f9a1c7e5b2d4f6a8c0e1b3d5f7a9c2e
 SB_OPERATOR_VOLUME_SCOPE=`+supportOpScope+`
+SB_API_PORT=4111111111111111
+SB_RAFT_COMMIT_TIMEOUT=987654321098765432109876543210
+SB_CPU_OVERPROVISION_FACTOR=98765432101.98765432101
+SB_HOST_CPU_CORES=+5550123456
+SB_SHUTDOWN_TIMEOUT=7770123456ns
+SB_TOKEN_MAX_TTL=36501d
 export SB_PAT_TOKEN=pat-EnvSecret-1111
 SB_CREDENTIAL_ENCRYPTION_KEY=base64KeyMaterial+/Secret==
 SB_GOSSIP_SECRET_KEY='GossipKey-2222'
@@ -383,14 +415,16 @@ func TestSupportBundlePlantedSecrets(t *testing.T) {
 		"sandboxd/nodes.json":  {`"node_id": "srv-a"`, `"node_id": "wkr-1"`, `"v0.7.12": 1`, `"v0.7.13": 1`, `"status": "Ready,Leader"`},
 		"sandboxd/errors.json": {`"metric": "aerolvm_image_pull_errors_total"`, `"code": "auth"`, `"code": "other"`, `"code2": "rejected"`, `"metric": "aerolvm_api_list_shed_total"`},
 		"sandboxd/link.json": {`"present": true`, `"metric": "aerolvm_cluster_link_sessions_open"`, `"metric": "aerolvm_cluster_link_session_refusals_total"`,
-			`"code": "role"`, `"code": "other"`},
+			`"code": "role"`, `"code": "other"`, `"code": "sync"`, `"code": "dial"`, `"code": "refused"`, `"code": "header"`, `"code": "full"`,
+			`"metric": "aerolvm_cluster_link_relay_refusals_total"`, `"metric": "aerolvm_cluster_link_relay_dials_total"`, `"metric": "aerolvm_cluster_link_entry_refusals_total"`,
+			`"metric": "aerolvm_cluster_link_reports_sent_total"`, `"metric": "aerolvm_cluster_link_local_dials_total"`},
 		"settings/env-file.json": {`"source": "env file named by --env-file"`, `"SB_ENABLE_CLUSTER": "true"`, `"SB_HOST_RUNTIMES": "docker,gvisor,firecracker"`,
-			`"SB_RECONCILE_INTERVAL": "30s"`, `"SB_WASM_ENGINE": ""`, `"set_not_shown"`, `"SB_LOG_LEVEL"`, `"SB_SECRET_PROVIDER"`, `"SB_TLS_ISSUER"`, `"SB_OPERATOR_VOLUME_SCOPE"`, `"not_on_allowlist": 7`},
+			`"SB_RECONCILE_INTERVAL": "30s"`, `"SB_WASM_ENGINE": ""`, `"set_not_shown"`, `"SB_LOG_LEVEL"`, `"SB_SECRET_PROVIDER"`, `"SB_TLS_ISSUER"`, `"SB_OPERATOR_VOLUME_SCOPE"`, `"SB_API_PORT"`, `"SB_RAFT_COMMIT_TIMEOUT"`, `"SB_CPU_OVERPROVISION_FACTOR"`, `"SB_HOST_CPU_CORES"`, `"SB_SHUTDOWN_TIMEOUT"`, `"SB_TOKEN_MAX_TTL"`, `"not_on_allowlist": 7`},
 		"kubernetes/aerolclusters.json": {`"name": "prod"`, `"phase": "Degraded"`, `"reason": "WorkersNotReady"`, `"target": "v0.7.13"`},
 		"kubernetes/pods.json":          {`"reason": "ErrImagePull"`, `"tag": "v0.7.13"`, `"tag": "sha256:0123456789ab"`, `"exit_code": 137`, `"sandbox_pods_left_out": 1`},
 		"kubernetes/settings.json":      {`"SB_ENABLE_WASM": "true"`, `"from_reference"`, `"SB_LOG_LEVEL"`, `"set_not_shown"`, `"SB_NODE_ROLE"`, `"SB_HOST_RUNTIMES"`},
 		"kubernetes/events.json": {`"reason": "Failed"`, `"reason": "FailedCreate"`, `"object": "AerolCluster/prod"`, `"object": "StatefulSet/aerolvm-worker"`,
-			`"time": "2026-12-23T10:03:00Z"`, `"other_objects": 3`},
+			`"time": "2026-12-23T10:03:00Z"`, `"other_objects": 5`, `"reason": "other"`, `"kind": "other"`},
 		"manifest.json": {`"included": false`, supportBundleFormat, `"code": "kubectl_failed"`, `"status": "failed"`, `"status": "empty"`,
 			`"name": "kubernetes pods workers"`},
 	} {
@@ -845,14 +879,54 @@ func TestSupportShapes(t *testing.T) {
 		{isBool, "TRUE", "TRUE", true},
 		{isBool, " yes ", "yes", true},
 		{isBool, "hunter2", "", false},
-		{isInt, "-12", "-12", true},
-		{isInt, "12a", "", false},
+		// Numbers and times: what sandboxd's own parser takes, and only the
+		// digits the setting needs. A card or account number is neither.
+		{isCount, "-12", "-12", true},
+		{isCount, "999999", "999999", true},
+		{isCount, "1234567", "", false},
+		{isCount, "+98765432101", "", false},
+		{isCount, "4111111111111111", "", false},
+		{isCount, "12a", "", false},
+		{isCount, "1e5", "", false},
+		{isCount, "0x10", "", false},
+		{isSize, "25165824", "25165824", true},
+		{isSize, "4194304", "4194304", true},
+		{isSize, "123456789", "", false},
+		{isBytes, "10737418240", "10737418240", true},
+		{isBytes, "1234567890123", "", false},
+		{isPort, "21212", "21212", true},
+		{isPort, "65535", "65535", true},
+		{isPort, "0", "", false},
+		{isPort, "65536", "", false},
+		{isPort, "0000065535", "", false},
+		{isPort, "4111111111111111", "", false},
+		{isDuration, "8760h", "8760h", true},
+		{isDuration, "999999s", "999999s", true},
+		{isDuration, "1234567s", "", false},
+		{isDuration, "98765432101ns", "", false},
 		{isFloat, "1.5", "1.5", true},
+		{isFloat, "0.85", "0.85", true},
 		{isFloat, "1e9", "", false},
+		{isFloat, "0x1p4", "", false},
+		{isFloat, "NaN", "", false},
+		{isFloat, "98765432101.98765432101", "", false},
 		{isDuration, "1h30m", "1h30m", true},
-		{isDuration, "7d", "7d", true},
-		{isDuration, "45", "45", true},
+		{isDuration, "0", "0", true},
+		{isDuration, "7d", "", false},
+		{isDuration, "45", "", false},
+		{isDuration, "1E5s", "", false},
+		{isDuration, "987654321098765432109876543210", "", false},
+		{isDuration, "4111111111111111ns", "", false},
 		{isDuration, "soon", "", false},
+		{isTTL, "90d", "90d", true},
+		{isTTL, "720h", "720h", true},
+		{isTTL, "0d", "", false},
+		{isTTL, "-1h", "", false},
+		{isTTL, "4111111111111111d", "", false},
+		{isTTL, "36500d", "36500d", true},
+		{isTTL, "36501d", "", false},
+		{isTTL, "876000h", "876000h", true},
+		{isTTL, "8760000h", "", false},
 		{engine, " Containerd ", "Containerd", true},
 		{engine, "https://user:pw@host", "", false},
 		{engine, "Pa55-Word", "", false},
@@ -872,9 +946,15 @@ func TestSupportShapes(t *testing.T) {
 	}
 	// No allowlisted setting may take any value: each is a bool, a number,
 	// a duration, one of a fixed set, or recorded as set only.
+	// A number or a time holds only the digits its setting needs: 12 (an
+	// account id fits) only on a byte limit.
 	for name, rule := range supportSettings {
 		if (rule.kind == settingEnum || rule.kind == settingList) && len(rule.values) == 0 {
 			t.Errorf("%s is an enum with no values", name)
+		}
+		numeric := rule.kind == settingInt || rule.kind == settingPort || rule.kind == settingDuration || rule.kind == settingTTL
+		if numeric && (rule.digits < 1 || rule.digits > 8 && !strings.HasSuffix(name, "_BYTES")) {
+			t.Errorf("%s takes %d digits; only a byte limit may take more than 8", name, rule.digits)
 		}
 	}
 	for image, want := range map[string]string{
@@ -964,10 +1044,9 @@ func TestSupportAllowlistNamesExist(t *testing.T) {
 			t.Errorf("metric %s is on the allowlist but sandboxd does not export it", name)
 		}
 	}
+	// TestSupportGuardsReadTheCode checks the link counter names both ways;
+	// here, each label value is one sandboxd writes.
 	for name, values := range supportLinkFamilies {
-		if !strings.Contains(server, `"`+name+`"`) {
-			t.Errorf("link metric %s is on the allowlist but sandboxd does not export it", name)
-		}
 		for _, v := range values {
 			if !strings.Contains(server, `"`+v+`"`) {
 				t.Errorf("link metric %s lists label value %q, which sandboxd never writes", name, v)
@@ -982,21 +1061,40 @@ func TestSupportAllowlistNamesExist(t *testing.T) {
 			}
 		}
 	}
-	// The docs page lists exactly what goes in: every setting on the
-	// allowlist, and no setting that is not.
+	// The docs page lists exactly what goes in. Its settings list holds
+	// every setting whose value can go in and no other (not the presence-
+	// only ones), its summary gives the count, and its counter counts are
+	// the lists' sizes.
 	page, err := os.ReadFile(filepath.Join(repoRoot, "docs/src/content/docs/support-bundle.mdx"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name := range supportSettings {
-		if !bytes.Contains(page, []byte("`"+name+"`")) {
-			t.Errorf("the support bundle docs do not list %s", name)
+	block := regexp.MustCompile(`(?s)<summary>The (\d+) settings whose values can go in</summary>(.*?)</details>`).FindSubmatch(page)
+	if block == nil {
+		t.Fatal("the support bundle docs have no settings list")
+	}
+	var listed, want []string
+	for _, m := range regexp.MustCompile("`(SB_[A-Z0-9_]+)`").FindAllSubmatch(block[2], -1) {
+		listed = append(listed, string(m[1]))
+	}
+	for name, rule := range supportSettings {
+		if rule.kind != settingPresence {
+			want = append(want, name)
 		}
 	}
-	for _, m := range regexp.MustCompile("`(SB_[A-Z0-9_]+)`").FindAllSubmatch(page, -1) {
-		name := string(m[1])
-		if _, ok := supportSettings[name]; !ok && name != "SB_API_URL" && name != "SB_PAT_TOKEN" {
-			t.Errorf("the support bundle docs list %s, which is not on the allowlist", name)
+	sort.Strings(listed)
+	sort.Strings(want)
+	if !slices.Equal(listed, want) {
+		t.Errorf("the docs' settings list differs from the allowlist:\n docs %v\n code %v", listed, want)
+	}
+	if string(block[1]) != strconv.Itoa(len(listed)) {
+		t.Errorf("the docs' summary says %s settings; its list has %d", block[1], len(listed))
+	}
+	for _, c := range []string{fmt.Sprintf("%d fixed counters, on the node", len(supportErrorFamilies)), fmt.Sprintf("%d fixed counters", len(supportLinkFamilies)),
+		fmt.Sprintf("at most %d for a count, %d for a size in MiB or GiB or a PID limit, and %d for a byte limit", isCount.digits, isSize.digits, isBytes.digits),
+		fmt.Sprintf("a time of at most %d digits", isDuration.digits)} {
+		if !bytes.Contains(page, []byte(c)) {
+			t.Errorf("the support bundle docs do not say %q", c)
 		}
 	}
 }
@@ -1189,6 +1287,7 @@ func TestSupportBundleEKSNamespaces(t *testing.T) {
 		}
 		_, stream, files := readSupportBundle(t, out)
 		assertNoPlanted(t, "the tar stream", stream)
+		assertNoPlanted(t, "stdout", []byte(h.stdout.String()))
 		assertNoPlanted(t, "stderr", []byte(h.stderr.String()))
 		return h.stderr.String(), files
 	}
@@ -1397,4 +1496,92 @@ func TestSupportBundleOutputSafety(t *testing.T) {
 	if st, err := os.Stat(out); err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0o600) {
 		t.Fatalf("mode = %v, %v; want 0600", st, err)
 	}
+}
+
+// TestSupportBundleOneInstall: a kube cluster can hold more than one
+// AerolVM install (a second cell, another team's, one per customer). A
+// bundle is for one ticket, so with no --namespace and AerolClusters in two
+// namespaces it reads nothing of either, names the namespaces on screen
+// only, and writes nothing. --namespace picks one; --all-installs reads all.
+func TestSupportBundleOneInstall(t *testing.T) {
+	cluster := func(name, ns string) string {
+		return fmt.Sprintf(`{"metadata":{"name":%q,"namespace":%q,"generation":1},"spec":{"version":"v0.7.13"},"status":{"phase":"Ready"}}`, name, ns)
+	}
+	pods := func(ns string) string { return "get pods -n " + ns + " -l " + supportPodSelector + " -o json" }
+	two := map[string]string{
+		// Two AerolClusters in one namespace are one install.
+		"get aerolclusters.aerolvm.io -A -o json": `{"items":[` + cluster("prod", "aerolvm-system") + `,` + cluster("prod-b", "aerolvm-system") + `,` +
+			cluster("acme-payroll", "tenant-acme-payroll") + `]}`,
+		"get aerolclusters.aerolvm.io -n aerolvm-system -o json":      `{"items":[` + cluster("prod", "aerolvm-system") + `]}`,
+		"get aerolclusters.aerolvm.io -n tenant-acme-payroll -o json": `{"items":[` + cluster("acme-payroll", "tenant-acme-payroll") + `]}`,
+		pods("aerolvm-system"):      `{"items":[{"metadata":{"name":"aerolvm-server-0","labels":{"app.kubernetes.io/component":"server"}},"status":{"phase":"Running"}}]}`,
+		pods("tenant-acme-payroll"): `{"items":[{"metadata":{"name":"acme-payroll-server-0","labels":{"app.kubernetes.io/component":"server"}},"status":{"phase":"Running"}}]}`,
+	}
+	run := func(t *testing.T, args ...string) (h *harness, code int, out string, calls []string) {
+		t.Helper()
+		h, env := supportSetup(t, newSupportFake(t))
+		var contexts []string
+		inner := fakeSupportKubectl(t, two, &contexts)
+		supportKubectl = func(kubeContext string) func(context.Context, ...string) ([]byte, error) {
+			run := inner(kubeContext)
+			return func(ctx context.Context, args ...string) ([]byte, error) {
+				calls = append(calls, strings.Join(args, " "))
+				return run(ctx, args...)
+			}
+		}
+		out = filepath.Join(t.TempDir(), "b.tar.gz")
+		code = h.run(append([]string{"support", "bundle", "--yes", "-o", out, "--env-file", env, "--kube-context", "shared"}, args...)...)
+		return h, code, out, calls
+	}
+
+	t.Run("two installs and no --namespace: nothing read, nothing written", func(t *testing.T) {
+		h, code, out, calls := run(t)
+		if code != exitUsage {
+			t.Fatalf("code = %d\n%s", code, h.transcript(code))
+		}
+		want := "found 2 AerolVM installs, in namespaces aerolvm-system, tenant-acme-payroll. A bundle reads one: name yours with --namespace, or read them all with --all-installs. Nothing was written"
+		if !strings.Contains(h.stderr.String(), want) {
+			t.Fatalf("stderr = %q", h.stderr.String())
+		}
+		if len(calls) != 1 || calls[0] != "get aerolclusters.aerolvm.io -A -o json" {
+			t.Fatalf("kubectl ran %v; want only the list of AerolClusters", calls)
+		}
+		if h.stdout.String() != "" || strings.Contains(h.stderr.String(), "acme-payroll-server") {
+			t.Fatalf("an install's contents were shown:\n%s", h.transcript(code))
+		}
+		if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("a bundle was written")
+		}
+		// A script that worked before now stops here, so the help and the
+		// page both say so (review round 3).
+		page, err := os.ReadFile(filepath.Join(repoRoot, "docs/src/content/docs/support-bundle.mdx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(supportHelp, "writes nothing, and exits 2") || !bytes.Contains(page, []byte("writes nothing, and exits with code 2")) {
+			t.Error("the help or the support bundle page does not say a second install exits 2")
+		}
+	})
+	t.Run("--namespace reads that install only", func(t *testing.T) {
+		h, code, out, _ := run(t, "--namespace", "aerolvm-system")
+		if code != exitOK {
+			t.Fatalf("code = %d\n%s", code, h.transcript(code))
+		}
+		_, stream, files := readSupportBundle(t, out)
+		if !strings.Contains(string(files["kubernetes/pods.json"]), "aerolvm-server-0") || bytes.Contains(stream, []byte("acme-payroll")) {
+			t.Fatalf("pods = %s", files["kubernetes/pods.json"])
+		}
+	})
+	t.Run("--all-installs reads every one", func(t *testing.T) {
+		h, code, out, _ := run(t, "--all-installs")
+		if code != exitOK {
+			t.Fatalf("code = %d\n%s", code, h.transcript(code))
+		}
+		_, _, files := readSupportBundle(t, out)
+		for _, w := range []string{"aerolvm-server-0", "acme-payroll-server-0"} {
+			if !strings.Contains(string(files["kubernetes/pods.json"]), w) {
+				t.Errorf("pods lack %s:\n%s", w, files["kubernetes/pods.json"])
+			}
+		}
+	})
 }
