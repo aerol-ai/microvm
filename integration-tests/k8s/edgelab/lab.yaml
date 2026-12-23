@@ -1,0 +1,69 @@
+# edgelab.sh's stand-ins, part 1: the namespace, the Services (so their
+# addresses are known before the apps that name them), and the TLS of the
+# ACME test CA from a CA of the lab's own. The CA's root is the
+# edge.acmeDNS.caBundle the chart's Issuer trusts. aerolvm-dev is the
+# self-signed ClusterIssuer scripts/k8s-dev.sh makes.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: edgelab
+  labels: { aerolvm.io/lab: edgelab }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: { name: edgelab-ca, namespace: edgelab }
+spec:
+  isCA: true
+  commonName: edgelab-ca
+  secretName: edgelab-ca
+  privateKey: { algorithm: ECDSA, size: 256 }
+  issuerRef: { kind: ClusterIssuer, name: aerolvm-dev }
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata: { name: edgelab-ca, namespace: edgelab }
+spec: { ca: { secretName: edgelab-ca } }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: { name: pebble-tls, namespace: edgelab }
+spec:
+  secretName: pebble-tls
+  dnsNames: [pebble.edgelab.svc, pebble.edgelab.svc.cluster.local]
+  privateKey: { algorithm: ECDSA, size: 256 }
+  issuerRef: { kind: Issuer, name: edgelab-ca }
+---
+# acme-dns: the challenge zone auth.acme.lab (DNS) and its API (HTTP; the
+# lab's one plain-HTTP server, edge.acmeDNS.allowInsecureHTTP).
+apiVersion: v1
+kind: Service
+metadata: { name: acme-dns, namespace: edgelab }
+spec:
+  selector: { app: acme-dns }
+  ports:
+    - { name: dns-udp, port: 53, protocol: UDP }
+    - { name: dns-tcp, port: 53, protocol: TCP }
+    - { name: api, port: 80, protocol: TCP }
+---
+# The domain's authoritative DNS: aerolvm.test from a zone file the kit
+# writes, auth.acme.lab from acme-dns, so a lookup of the _acme-challenge
+# CNAME ends at the TXT records. CoreDNS listens on 1053: its image runs as
+# a user that may not bind 53.
+apiVersion: v1
+kind: Service
+metadata: { name: edge-dns, namespace: edgelab }
+spec:
+  selector: { app: edge-dns }
+  ports:
+    - { name: dns-udp, port: 53, targetPort: 1053, protocol: UDP }
+    - { name: dns-tcp, port: 53, targetPort: 1053, protocol: TCP }
+---
+# Pebble, the ACME test CA: it validates DNS-01 by asking edge-dns.
+apiVersion: v1
+kind: Service
+metadata: { name: pebble, namespace: edgelab }
+spec:
+  selector: { app: pebble }
+  ports:
+    - { name: acme, port: 14000, protocol: TCP }
+    - { name: mgmt, port: 15000, protocol: TCP }
