@@ -4,19 +4,28 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
 )
 
-// TestEdgeCertAlertRule lints the edge certificate alert (plans/managed-
-// sandbox-plane.md ER15, Phase 7 item 8): it is the only rule of its group,
-// it is complete, it reads only aerolvm_edge_cert_not_after_unix (which the
-// Go tree registers), it ignores a sandboxd that has read no certificate
-// yet, it keeps firing once the certificate has expired, and its runbook_url
-// lands on a heading of setup/runbooks/kubernetes.md. promtool proves the
-// expression in TestEdgeCertAlertFires.
+// edgeSetupAlerts are the sandboxd.edge group's alerts and the one metric
+// each reads (plans/managed-sandbox-plane.md ER15, Phase 7 item 8; review
+// of #1940, P2-1 and P3-4).
+var edgeSetupAlerts = map[string]string{
+	"SandboxdEdgeCertExpiring":      "aerolvm_edge_cert_not_after_unix",
+	"SandboxdEdgeCertReloadFailing": "aerolvm_edge_cert_reload_failures_total",
+	"SandboxdEdgeCertWrongNames":    "aerolvm_edge_cert_names_missing",
+}
+
+// TestEdgeCertAlertRule lints the edge certificate alerts: they are the
+// only rules of their group, each is complete, reads only its metric
+// (which the Go tree registers) and has its runbook_url on a heading of
+// setup/runbooks/kubernetes.md. The expiry alert ignores a sandboxd that
+// has read no certificate yet and keeps firing once the certificate has
+// expired. promtool proves the expressions in TestEdgeCertAlertFires.
 func TestEdgeCertAlertRule(t *testing.T) {
 	root := repoRoot(t)
 	raw, err := os.ReadFile(filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"))
@@ -41,29 +50,33 @@ func TestEdgeCertAlertRule(t *testing.T) {
 	metricRE := regexp.MustCompile(`aerolvm_[a-z0-9_]+`)
 	const runbookURL = "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#"
 
-	var found int
+	var found []string
 	for _, g := range rules.Groups {
 		if g.Name != "sandboxd.edge" {
 			continue
 		}
 		for _, r := range g.Rules {
-			if r.Alert != "SandboxdEdgeCertExpiring" {
+			metric, ok := edgeSetupAlerts[r.Alert]
+			if !ok {
 				t.Errorf("unexpected alert %q in the edge group", r.Alert)
 				continue
 			}
-			found++
+			found = append(found, r.Alert)
 			if r.For == "" || r.Labels["severity"] != "warning" || r.Labels["component"] != "edge" ||
 				r.Annotations["summary"] == "" || r.Annotations["description"] == "" {
 				t.Errorf("incomplete rule %+v", r)
 			}
 			anchor, ok := strings.CutPrefix(r.Annotations["runbook_url"], runbookURL)
-			if !ok || !anchors[anchor] {
-				t.Errorf("runbook_url %q is not a heading of kubernetes.md", r.Annotations["runbook_url"])
+			if !ok || anchor != strings.ToLower(r.Alert) || !anchors[anchor] {
+				t.Errorf("%s: runbook_url %q is not its own heading of kubernetes.md", r.Alert, r.Annotations["runbook_url"])
 			}
 			for _, name := range metricRE.FindAllString(r.Expr, -1) {
-				if name != "aerolvm_edge_cert_not_after_unix" || !registered[name] {
-					t.Errorf("queries %s; want aerolvm_edge_cert_not_after_unix, registered in the Go tree", name)
+				if name != metric || !registered[name] {
+					t.Errorf("%s queries %s; want %s, registered in the Go tree", r.Alert, name, metric)
 				}
+			}
+			if r.Alert != "SandboxdEdgeCertExpiring" {
+				continue
 			}
 			// 0 is "no certificate read yet", not an expiry in 1970.
 			if !strings.Contains(r.Expr, "aerolvm_edge_cert_not_after_unix > 0") {
@@ -76,40 +89,22 @@ func TestEdgeCertAlertRule(t *testing.T) {
 			}
 		}
 	}
-	if found != 1 {
-		t.Fatalf("SandboxdEdgeCertExpiring found %d times in group sandboxd.edge, want 1", found)
+	sort.Strings(found)
+	if got := strings.Join(found, ","); got != "SandboxdEdgeCertExpiring,SandboxdEdgeCertReloadFailing,SandboxdEdgeCertWrongNames" {
+		t.Fatalf("group sandboxd.edge has %s", got)
 	}
 }
 
-// TestEdgeCertAlertFires runs promtool's unit tests for the alert
-// (testdata/sandboxd-edge-cert.test.yaml) on the setup file and again on
-// the chart's copy. It needs promtool on PATH (or PROMTOOL), and skips
-// without it unless AEROLVM_CHART_TOOLS=require.
+// TestEdgeCertAlertFires runs promtool's unit tests for the alerts
+// (testdata/sandboxd-edge-cert.test.yaml). The chart's per-cluster
+// versions are in testdata/k8s-chart-rules.test.yaml. It needs promtool
+// on PATH (or PROMTOOL), and skips without it unless
+// AEROLVM_CHART_TOOLS=require.
 func TestEdgeCertAlertFires(t *testing.T) {
 	root := repoRoot(t)
 	promtool := chartTool(t, "PROMTOOL", "promtool")
 	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-edge-cert.test.yaml")
-	t.Run("setup", func(t *testing.T) {
-		if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
-			t.Fatal(err)
-		}
-	})
-	t.Run("chart", func(t *testing.T) {
-		raw, err := os.ReadFile(tests)
-		if err != nil {
-			t.Fatal(err)
-		}
-		const setupRules = "  - ../sandboxd-alerts.yml\n"
-		if n := strings.Count(string(raw), setupRules); n != 1 {
-			t.Fatalf("%s names ../sandboxd-alerts.yml %d times in rule_files, want 1", tests, n)
-		}
-		chartTests := filepath.Join(t.TempDir(), "chart-edge-cert.test.yaml")
-		swapped := strings.Replace(string(raw), setupRules, "  - "+chartRulesPath(root)+"\n", 1)
-		if err := os.WriteFile(chartTests, []byte(swapped), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := runTool(t, root, promtool, "test", "rules", chartTests); err != nil {
-			t.Fatal(err)
-		}
-	})
+	if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
+		t.Fatal(err)
+	}
 }

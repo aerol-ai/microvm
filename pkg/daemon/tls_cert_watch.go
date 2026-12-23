@@ -11,6 +11,9 @@ import (
 	"log/slog"
 	"os"
 	"time"
+
+	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 )
 
 // tlsCertWatchInterval paces the certificate check: cert-manager renews
@@ -18,30 +21,70 @@ import (
 // a minute, so a check a minute is ample.
 var tlsCertWatchInterval = time.Minute
 
-// edgeCertNotAfterUnix is when the edge certificate's leaf expires (plans/
-// managed-sandbox-plane.md Phase 6 item 2, ER15), in the shape of
-// aerolvm_cluster_mtls_cert_not_after_unix. Nothing in AerolVM renews a
-// certificate brought in edge.existingTLSSecret, and an ACME renewal can
-// fail quietly, so SandboxdEdgeCertExpiring on this is the guard. 0 until
-// a certificate has been read.
-var edgeCertNotAfterUnix = expvar.NewInt("aerolvm_edge_cert_not_after_unix")
+var (
+	// edgeCertNotAfterUnix is when the leaf certificate the edge serves
+	// expires (plans/managed-sandbox-plane.md Phase 6 item 2, ER15), in
+	// the shape of aerolvm_cluster_mtls_cert_not_after_unix. It is read
+	// from a TLS handshake with the edge, not from the file: a reload
+	// Caddy refused (a tls.key that does not match) leaves the old
+	// certificate served, and the file's expiry would then hide it (review
+	// of #1940, P2-1). Nothing in AerolVM renews a certificate brought in
+	// edge.existingTLSSecret, and an ACME renewal can fail quietly, so
+	// SandboxdEdgeCertExpiring on this is the guard. 0 until known.
+	edgeCertNotAfterUnix = expvar.NewInt("aerolvm_edge_cert_not_after_unix")
+	// edgeCertReloadFailures counts reloads of a changed certificate that
+	// Caddy refused: until one succeeds, the edge serves the old one.
+	edgeCertReloadFailures = expvar.NewInt("aerolvm_edge_cert_reload_failures_total")
+	// edgeCertNamesMissing is how many of the domain and its wildcard the
+	// served certificate does not name (review of #1940, P3-4): a
+	// certificate brought for the wrong names is served, and fails every
+	// client, with no expiry near. 0 until known.
+	edgeCertNamesMissing = expvar.NewInt("aerolvm_edge_cert_names_missing")
+)
+
+// servedCert reads the leaf certificate the edge serves now.
+type servedCert func(context.Context) (*x509.Certificate, error)
 
 // watchTLSCertificate makes Caddy reload its file-loaded certificates each
 // time the certificate at path changes (C25): cert-manager renews the
 // sandbox-link wildcard into a Secret mounted into the edge container and
-// this one, and Caddy reads such files only when its TLS app starts. A
-// failed reload is tried again at the next check. The certificate is
-// compared by content, since the kubelet replaces a Secret's files by
-// swapping a link, not by writing them. Each certificate it reads, the
-// first and every change, sets aerolvm_edge_cert_not_after_unix, whether
-// or not Caddy took it yet: the file is what the next reload serves.
-func watchTLSCertificate(ctx context.Context, path string, reload func(context.Context) (bool, error), logger *slog.Logger) {
-	last, err := fileDigest(path)
-	if err != nil {
-		logger.Warn("tls certificate watch: cannot read the certificate yet", "path", path, "error", err)
-	} else {
-		recordEdgeCertExpiry(path, logger)
+// this one, and Caddy reads such files only when its TLS app starts. It
+// reloads once at start too: the edge container outlives a sandboxd
+// restart, and a renewal that landed while sandboxd was down would
+// otherwise never be served. A failed reload is counted and tried again at
+// the next check. The certificate is compared by content, since the
+// kubelet replaces a Secret's files by swapping a link, not by writing
+// them.
+//
+// Each check also reads what the edge serves (served, a TLS handshake) and
+// sets aerolvm_edge_cert_not_after_unix and aerolvm_edge_cert_names_missing
+// from it. With no served (no domain to ask for), the metric follows the
+// file Caddy last loaded without an error: closer to the truth than the
+// file alone, but blind to a restart of the edge container itself.
+func watchTLSCertificate(ctx context.Context, path, domain string, reload func(context.Context) (bool, error), served servedCert, logger *slog.Logger) {
+	var loaded [32]byte // the file Caddy last took; zero = none yet
+	check := func() {
+		cur, err := fileDigest(path)
+		if err != nil {
+			logger.Warn("tls certificate watch: cannot read the certificate", "path", path, "error", err)
+		} else if cur != loaded {
+			reloaded, err := reload(ctx)
+			if err != nil {
+				edgeCertReloadFailures.Add(1)
+				logger.Warn("tls certificate changed but caddy did not reload it; the edge serves the one before; trying again", "path", path, "error", err)
+			} else {
+				loaded = cur
+				logger.Info("tls certificate changed; caddy reloaded its certificates", "path", path, "reloaded", reloaded)
+				if served == nil {
+					recordEdgeCertExpiry(path, logger)
+				}
+			}
+		}
+		if served != nil {
+			recordServedCert(ctx, served, domain, logger)
+		}
 	}
+	check()
 	t := time.NewTicker(tlsCertWatchInterval)
 	defer t.Stop()
 	for {
@@ -49,24 +92,48 @@ func watchTLSCertificate(ctx context.Context, path string, reload func(context.C
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			check()
 		}
-		cur, err := fileDigest(path)
-		if err != nil {
-			logger.Warn("tls certificate watch: cannot read the certificate", "path", path, "error", err)
-			continue
-		}
-		if cur == last {
-			continue
-		}
-		recordEdgeCertExpiry(path, logger)
-		reloaded, err := reload(ctx)
-		if err != nil {
-			logger.Warn("tls certificate changed but caddy did not reload it; trying again", "path", path, "error", err)
-			continue
-		}
-		last = cur
-		logger.Info("tls certificate changed; caddy reloaded its certificates", "path", path, "reloaded", reloaded)
 	}
+}
+
+// recordServedCert sets the edge certificate metrics from what the edge
+// serves. A handshake that fails is logged and leaves the last values: the
+// alert then still sees the expiry it last knew.
+func recordServedCert(ctx context.Context, served servedCert, domain string, logger *slog.Logger) {
+	cert, err := served(ctx)
+	if err != nil {
+		logger.Warn("tls certificate watch: cannot read the certificate the edge serves", "domain", domain, "error", err)
+		return
+	}
+	edgeCertNotAfterUnix.Set(cert.NotAfter.Unix())
+	var missing int64
+	for _, host := range []string{domain, edgedns.ProbeLabel() + "." + domain} {
+		if cert.VerifyHostname(host) != nil {
+			missing++
+		}
+	}
+	edgeCertNamesMissing.Set(missing)
+}
+
+// edgeCertSource is how this sandboxd reads the certificate its edge
+// serves: from the edge's local TLS site for SB_DOMAIN (caddy-l4's
+// fallback when caddy-l4 owns :443, as the chart sets it up, else :443).
+// nil without a domain to ask for.
+func edgeCertSource(cfg config.Config) servedCert {
+	if cfg.Domain == "" {
+		return nil
+	}
+	addr := edgeCertAddr(cfg)
+	return func(ctx context.Context) (*x509.Certificate, error) { return edgedns.ServedCert(ctx, addr, cfg.Domain) }
+}
+
+// edgeCertAddr is the edge's local TLS site.
+func edgeCertAddr(cfg config.Config) string {
+	if cfg.L4TLSListen != "" && cfg.L4TLSFallback != "" {
+		return cfg.L4TLSFallback
+	}
+	return "127.0.0.1:443"
 }
 
 // recordEdgeCertExpiry sets aerolvm_edge_cert_not_after_unix from the

@@ -99,12 +99,11 @@ type ClusterReconciler struct {
 	lagWarned map[types.UID]string
 
 	// Resolver answers the edge DNS check (edge_dns.go); nil is the pod's
-	// own DNS. dnsAt is when each cluster was last checked, and
-	// challengeAt its last _acme-challenge check.
-	Resolver    edgedns.Resolver
-	dnsMu       sync.Mutex
-	dnsAt       map[types.UID]time.Time
-	challengeAt map[types.UID]challengeSeen
+	// own DNS. DNS runs the edge's lookups off this worker; nil makes
+	// one, which SetupWithManager starts.
+	Resolver edgedns.Resolver
+	DNS      *EdgeDNSChecker
+	dnsOnce  sync.Once
 }
 
 func (r *ClusterReconciler) now() time.Time {
@@ -132,12 +131,12 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	var c v1.AerolCluster
 	if err := r.Get(ctx, req.NamespacedName, &c); err != nil {
 		if apierrors.IsNotFound(err) {
-			forgetEdgeDNS(req.Name)
+			r.forgetEdge(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if c.DeletionTimestamp != nil {
-		forgetEdgeDNS(c.Name)
+		r.forgetEdge(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 	why, reason := refuseSpec(&c), "Unsupported"
@@ -174,9 +173,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.syncEdgeSecret(ctx, &c); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.syncEdgeACMEDNS(ctx, &c); err != nil {
-		return ctrl.Result{}, err
-	}
+	r.syncEdgeACMEDNS(ctx, &c)
 	r.checkEdgeDNS(ctx, &c)
 	if err := r.syncCreatePolicy(ctx, &c); err != nil {
 		return ctrl.Result{}, err
@@ -848,6 +845,9 @@ func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.API == nil {
 		r.API = DefaultAPIFactory
+	}
+	if err := mgr.Add(r.dns()); err != nil {
+		return err
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1.AerolCluster{}).

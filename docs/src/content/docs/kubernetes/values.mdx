@@ -138,13 +138,18 @@ Know this about warm sandboxes:
 |---|---|---|
 | `edge.enabled` | [The API and sandbox links over HTTPS](/kubernetes/networking/#https-for-the-api-and-sandbox-links). Needs `edge.domain` and a certificate. | `false` |
 | `edge.domain` | The API's host name. Sandbox links are under it. | none |
-| `edge.records` | Who writes the domain's two DNS records: `manual` (you), `externalDNS` (the chart adds ExternalDNS's annotation to the edge's Service) or `aerol` (Aerol, for an Aerol name). See [DNS and certificates](/kubernetes/dns-and-certificates/). | `manual` |
+| `edge.records` | Who writes the domain's two DNS records: `manual` (you), `externalDNS` (the chart adds ExternalDNS's annotation to the edge's Service) or `aerol` (Aerol's fleet manager, for an Aerol name, once it ships; until then, add them by hand). See [DNS and certificates](/kubernetes/dns-and-certificates/). | `manual` |
 | `edge.certManager.issuerRef` | The cert-manager issuer, as `name` and `kind`. It must sign a wildcard. | none |
-| `edge.acmeDNS.host` | Cluster mode: get the certificate through this acme-dns server instead of an issuer. The chart makes the Issuer. | none |
+| `edge.acmeDNS.host` | Cluster mode: get the certificate through this acme-dns server instead of an issuer. The chart makes the Issuer. `https://` only. | none |
+| `edge.acmeDNS.allowInsecureHTTP` | Let `edge.acmeDNS.host` be `http://`. For a lab only: the login then crosses the network unencrypted. | `false` |
 | `edge.acmeDNS.loginSecret` | The Secret with the acme-dns login: `username`, `password`, `subdomain`, `fulldomain`. | none |
 | `edge.acmeDNS.server` | The ACME server. | Let's Encrypt |
 | `edge.acmeDNS.email` | The ACME account's email. | none |
 | `edge.acmeDNS.externalAccountBinding` | For an ACME server that needs it: `keyID`, and `keySecret`, a Secret with the key `secret`. | none |
+| `edge.dnsCheck.enabled` | Cluster mode: the operator checks the domain's records and the `_acme-challenge` CNAME once a minute. `false` turns both checks off. | `true` |
+| `edge.dnsCheck.nameservers` | DNS servers the operator asks for those checks (`host`, `host:port` or `tcp://host:port`), instead of its pod's own. | none |
+| `edge.dnsCheck.alsoAccept` | More addresses, CIDRs or host names that count as the edge, for a private zone or a PrivateLink endpoint. `aerolvm k8s verify` takes them too. | none |
+| `edge.dnsCheck.nat64Prefixes` | DNS64 prefixes to read IPv4 addresses from, besides `64:ff9b::/96`. `aerolvm k8s verify` takes them too. | none |
 | `edge.existingTLSSecret` | Your own `kubernetes.io/tls` Secret for the domain and its wildcard, instead of an issuer. | none |
 | `edge.resources` | The `edge` container. | 0.25 CPU, 256 MiB |
 | `edge.service.type` | Single mode: the `aerolvm-edge` Service's type. (Cluster mode uses `cluster.gateways.service`.) | `LoadBalancer` |

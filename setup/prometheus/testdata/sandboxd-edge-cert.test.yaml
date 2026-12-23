@@ -1,8 +1,11 @@
-# promtool unit tests for SandboxdEdgeCertExpiring (sandboxd-alerts.yml,
-# plans/managed-sandbox-plane.md ER15): under 14 days left fires, and keeps
-# firing once the certificate has expired; 30 days left, and a sandboxd
-# that has not read a certificate yet (0), do not. edge_alerts_test.go runs
-# them on this file and on the chart's copy when promtool is on PATH.
+# promtool unit tests for the sandboxd.edge alerts (sandboxd-alerts.yml,
+# plans/managed-sandbox-plane.md ER15). SandboxdEdgeCertExpiring: under 14
+# days left fires, and keeps firing once the certificate has expired; 30
+# days left, and a sandboxd that has not read a certificate yet (0), do
+# not. SandboxdEdgeCertReloadFailing: a reload refused every minute fires,
+# one busy moment does not. SandboxdEdgeCertWrongNames: a missing name for
+# 10 minutes fires. edge_alerts_test.go runs them when promtool is on PATH;
+# the chart's per-cluster versions are in k8s-chart-rules.test.yaml.
 # promtool's clock starts at 0, so a value is seconds from the start.
 rule_files:
   - ../sandboxd-alerts.yml
@@ -80,3 +83,53 @@ tests:
               summary: "the edge certificate expires within 14 days"
               description: "w1:21212 serves an edge certificate that expires at 1970-01-15 00:20:00 +0000 UTC. Once it expires, the API host and every sandbox link fail TLS. A cert-manager certificate should have renewed by now: read its events and the issuer's. A certificate you brought (edge.existingTLSSecret) is yours to renew."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertexpiring"
+
+  # A reload refused at every check (once a minute) fires at 10 refusals;
+  # a single refused reload, and a sandboxd with none, do not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_reload_failures_total{instance="w1:21212",job="sandboxd"}'
+        values: '0+1x20'
+      - series: 'aerolvm_edge_cert_reload_failures_total{instance="w2:21212",job="sandboxd"}'
+        values: '0x5 1x15'
+      - series: 'aerolvm_edge_cert_reload_failures_total{instance="w3:21212",job="sandboxd"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdEdgeCertReloadFailing
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdEdgeCertReloadFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              instance: "w1:21212"
+            exp_annotations:
+              summary: "the edge does not take the new certificate"
+              description: "w1:21212: Caddy refused the changed edge certificate 12 times in 15 minutes, so the edge still serves the one before. Most often tls.key does not match tls.crt. sandboxd's log has Caddy's reason."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertreloadfailing"
+
+  # The served certificate lacks a name for 10 minutes: fires. One that
+  # names both (0) does not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_names_missing{instance="w1:21212",job="sandboxd"}'
+        values: '0x5 1x20'
+      - series: 'aerolvm_edge_cert_names_missing{instance="w2:21212",job="sandboxd"}'
+        values: '0x25'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: SandboxdEdgeCertWrongNames
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: SandboxdEdgeCertWrongNames
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              instance: "w1:21212"
+            exp_annotations:
+              summary: "the edge certificate does not name the domain"
+              description: "w1:21212 serves an edge certificate that lacks 1 of the two names it needs: the domain and *.<domain>. Clients fail TLS on the names it lacks."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertwrongnames"

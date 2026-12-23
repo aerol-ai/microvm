@@ -61,6 +61,9 @@ var k8sAlerts = map[string]string{
 	"AerolVMUsageExporterStale":           "warning",
 	"AerolVMSandboxEgressToClusterRanges": "warning",
 	"AerolVMEdgeDNSNotOnEdge":             "warning",
+	"AerolVMEdgeCertExpiring":             "warning",
+	"AerolVMEdgeCertReloadFailing":        "warning",
+	"AerolVMEdgeCertWrongNames":           "warning",
 }
 
 // chartSetupAlerts are the alerts the chart carries as copies of
@@ -69,7 +72,6 @@ var k8sAlerts = map[string]string{
 // TestChartCarriesSetupAlertsAsIs checks each copy against its source.
 var chartSetupAlerts = map[string]bool{
 	"SandboxdRootHelperRefusal": true,
-	"SandboxdEdgeCertExpiring":  true,
 }
 
 // operatorMetrics are the operator's (P2) series, registered in its own Go

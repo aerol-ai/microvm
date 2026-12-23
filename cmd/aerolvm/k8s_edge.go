@@ -30,13 +30,18 @@ const (
 )
 
 // k8sEdgeCertMinLeft is the least time left verify passes, the same as
-// SandboxdEdgeCertExpiring's: cert-manager renews with 30 days left, so
+// the edge certificate alerts': cert-manager renews with 30 days left, so
 // less than 14 means renewals have failed for two weeks.
 const k8sEdgeCertMinLeft = 14 * 24 * time.Hour
 
 // k8sEdgeDNSTimeout bounds the DNS lookups, so a resolver that does not
 // answer holds verify up this long at most.
 const k8sEdgeDNSTimeout = 10 * time.Second
+
+// k8sAnnotationACMEDNSLogin is the AerolCluster annotation that names the
+// acme-dns login Secret (the chart's edge.acmeDNS.loginSecret; the
+// operator's AnnotationEdgeACMEDNSLogin).
+const k8sAnnotationACMEDNSLogin = "aerolvm.io/edge-acme-dns-login"
 
 // k8sEdgeChecks checks the edge's records and certificate, or returns nil
 // when the install has no edge.
@@ -45,12 +50,29 @@ func k8sEdgeChecks(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOp
 	if domain == "" {
 		return nil
 	}
-	checks := []k8sCheck{k8sEdgeDNS(ctx, env, pods, o, domain), k8sEdgeCert(ctx, env, pod, domain)}
-	if k8sIsCluster(pods) {
-		// acme-dns is cluster mode only: the AerolCluster names its login.
-		checks = append(checks, k8sEdgeChallenge(ctx, env, o, domain)...)
+	if !k8sIsCluster(pods) {
+		return []k8sCheck{k8sEdgeDNS(ctx, env, pods, o, domain, nil, nil), k8sEdgeCert(ctx, env, o, pod, domain)}
 	}
-	return checks
+	// Cluster mode: the AerolCluster carries the DNS check's settings
+	// (edge.dnsCheck) and names the acme-dns login (edge.acmeDNS).
+	ann, annErr := k8sAerolClusterAnnotations(ctx, env, o)
+	checks := []k8sCheck{k8sEdgeDNS(ctx, env, pods, o, domain, ann, annErr), k8sEdgeCert(ctx, env, o, pod, domain)}
+	return append(checks, k8sEdgeChallenge(ctx, env, o, domain, ann, annErr)...)
+}
+
+// k8sAerolClusterAnnotations reads the AerolCluster's annotations.
+func k8sAerolClusterAnnotations(ctx context.Context, env k8sEnv, o k8sVerifyOptions) (map[string]string, error) {
+	raw, err := env.kubectl(ctx, "get", "aerolcluster", o.cluster, "-n", o.namespace, "-o", "jsonpath={.metadata.annotations}")
+	if err != nil {
+		return nil, fmt.Errorf("cannot read AerolCluster %s/%s: %w", o.namespace, o.cluster, err)
+	}
+	ann := map[string]string{}
+	if s := strings.TrimSpace(string(raw)); s != "" {
+		if err := json.Unmarshal([]byte(s), &ann); err != nil {
+			return nil, fmt.Errorf("AerolCluster %s/%s: annotations: %w", o.namespace, o.cluster, err)
+		}
+	}
+	return ann, nil
 }
 
 // k8sEdgePod is the first pod whose agent serves the edge, and its domain.
@@ -104,10 +126,25 @@ type k8sService struct {
 }
 
 // k8sEdgeDNS checks that domain and a random name under it resolve to the
-// edge Service's load balancer, with this machine's resolver: what a
-// client sees. A proxy in front fails on purpose (edgedns.Check).
-func k8sEdgeDNS(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions, domain string) k8sCheck {
+// edge Service's load balancer, with this machine's resolver (or
+// --dns-server's): what a client sees. A proxy in front fails on purpose
+// (edgedns.Check). In cluster mode, ann (the AerolCluster's annotations)
+// adds the addresses edge.dnsCheck.alsoAccept accepts and its NAT64
+// prefixes; edge.dnsCheck.nameservers is the operator's, often reachable
+// only from inside the cluster, so verify keeps to --dns-server.
+func k8sEdgeDNS(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions, domain string, ann map[string]string, annErr error) k8sCheck {
 	const name = k8sRuleEdgeDNS
+	// An AerolCluster verify may not read still leaves the records to
+	// check, without the settings: say so with the result.
+	var settings edgedns.Settings
+	note := ""
+	if annErr != nil {
+		note = "; " + annErr.Error() + ", so its edge.dnsCheck.alsoAccept and nat64Prefixes were not used"
+	} else if s, err := edgedns.SettingsFrom(ann); err != nil {
+		return k8sCheck{Name: name, Result: k8sSkip, Detail: fmt.Sprintf("AerolCluster %s/%s: %v", o.namespace, o.cluster, err)}
+	} else {
+		settings = s
+	}
 	svcName := k8sEdgeService(pods, o)
 	raw, err := env.kubectl(ctx, "get", "svc", svcName, "-n", o.namespace, "-o", "json")
 	if err != nil {
@@ -127,42 +164,64 @@ func k8sEdgeDNS(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptio
 	}
 	lctx, cancel := context.WithTimeout(ctx, k8sEdgeDNSTimeout)
 	defer cancel()
-	res := edgedns.Check(lctx, k8sResolver(env), domain, edge, edgedns.ProbeLabel())
+	res := edgedns.Check(lctx, k8sResolver(env, o), domain, edge, edgedns.ProbeLabel(), settings.Options)
 	switch {
 	case res.OK:
-		return k8sCheck{Name: name, Result: k8sPass, Detail: res.Message}
+		return k8sCheck{Name: name, Result: k8sPass, Detail: res.Message + note}
 	case res.Known:
-		return k8sCheck{Name: name, Result: k8sFail, Detail: res.Message}
+		return k8sCheck{Name: name, Result: k8sFail, Detail: res.Message + note}
 	}
-	return k8sCheck{Name: name, Result: k8sSkip, Detail: res.Message}
+	return k8sCheck{Name: name, Result: k8sSkip, Detail: res.Message + note}
 }
 
-// k8sResolver is the DNS the edge checks ask: env's, else this machine's.
-func k8sResolver(env k8sEnv) edgedns.Resolver {
+// k8sDNSServers is --dns-server's comma-separated list, each entry one
+// edgedns.NewResolver takes.
+func k8sDNSServers(list string) ([]string, error) {
+	var out []string
+	for _, s := range strings.Split(list, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	if _, err := edgedns.NewResolver(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// k8sResolver is the DNS the edge checks ask: env's (tests), else
+// --dns-server's, else this machine's. runK8s has already refused a
+// --dns-server NewResolver cannot use.
+func k8sResolver(env k8sEnv, o k8sVerifyOptions) edgedns.Resolver {
 	if env.resolver != nil {
 		return env.resolver
 	}
-	return net.DefaultResolver
+	r, err := edgedns.NewResolver(o.dnsServers)
+	if err != nil {
+		return net.DefaultResolver
+	}
+	return r
 }
 
 // k8sEdgeChallenge checks, when the AerolCluster gets its certificate
 // through acme-dns (the chart's edge.acmeDNS), that _acme-challenge.domain
 // is a CNAME to the account's fulldomain. Without it the first issue or
-// the next renewal fails. It reads the login Secret's fulldomain key alone,
-// through kubectl's jsonpath: the password never reaches this process. It
-// returns nil when the cluster does not use acme-dns.
-func k8sEdgeChallenge(ctx context.Context, env k8sEnv, o k8sVerifyOptions, domain string) []k8sCheck {
+// the next renewal fails. It asks kubectl for the login Secret's
+// fulldomain key alone (jsonpath): kubectl receives the whole Secret, the
+// password included, but prints only that key, so the password never
+// reaches this process. It returns nil when the cluster does not use
+// acme-dns.
+func k8sEdgeChallenge(ctx context.Context, env k8sEnv, o k8sVerifyOptions, domain string, ann map[string]string, annErr error) []k8sCheck {
 	const name = k8sRuleEdgeChallenge
-	raw, err := env.kubectl(ctx, "get", "aerolcluster", o.cluster, "-n", o.namespace, "-o", `jsonpath={.metadata.annotations.aerolvm\.io/edge-acme-dns-login}`)
-	if err != nil {
-		return []k8sCheck{{Name: name, Result: k8sSkip, Detail: fmt.Sprintf("cannot read AerolCluster %s/%s: %v", o.namespace, o.cluster, err)}}
+	if annErr != nil {
+		return []k8sCheck{{Name: name, Result: k8sSkip, Detail: annErr.Error()}}
 	}
-	login := strings.TrimSpace(string(raw))
+	login := strings.TrimSpace(ann[k8sAnnotationACMEDNSLogin])
 	if login == "" {
 		return nil
 	}
 	where := fmt.Sprintf("Secret %s/%s", o.namespace, login)
-	raw, err = env.kubectl(ctx, "get", "secret", login, "-n", o.namespace, "-o", "jsonpath={.data.fulldomain}")
+	raw, err := env.kubectl(ctx, "get", "secret", login, "-n", o.namespace, "-o", "jsonpath={.data.fulldomain}")
 	switch {
 	case err != nil && strings.Contains(err.Error(), "NotFound"):
 		return []k8sCheck{{Name: name, Result: k8sFail, Detail: where + ", the acme-dns login, does not exist: cert-manager cannot answer a challenge"}}
@@ -175,7 +234,7 @@ func k8sEdgeChallenge(ctx context.Context, env k8sEnv, o k8sVerifyOptions, domai
 	}
 	lctx, cancel := context.WithTimeout(ctx, k8sEdgeDNSTimeout)
 	defer cancel()
-	res := edgedns.CheckChallenge(lctx, k8sResolver(env), domain, string(full))
+	res := edgedns.CheckChallenge(lctx, k8sResolver(env, o), domain, string(full))
 	switch {
 	case res.OK:
 		return []k8sCheck{{Name: name, Result: k8sPass, Detail: res.Message}}
@@ -187,9 +246,12 @@ func k8sEdgeChallenge(ctx context.Context, env k8sEnv, o k8sVerifyOptions, domai
 
 // k8sEdgeCert checks the certificate in the Secret the edge pod mounts as
 // edge-tls: it names domain and *.domain, and has 14 days or more left. It
-// reads tls.crt alone, through kubectl's jsonpath: the key never reaches
-// this process.
-func k8sEdgeCert(ctx context.Context, env k8sEnv, pod k8sPod, domain string) k8sCheck {
+// asks kubectl for tls.crt alone (jsonpath): kubectl receives the whole
+// Secret, tls.key included, but prints only tls.crt, so the key never
+// reaches this process. Then, when domain:443 answers from this machine,
+// the certificate the edge serves must be the Secret's: Caddy keeps
+// serving the one before when it refuses a reload (review of #1940, P2-1).
+func k8sEdgeCert(ctx context.Context, env k8sEnv, o k8sVerifyOptions, pod k8sPod, domain string) k8sCheck {
 	const name = k8sRuleEdgeCert
 	secret := ""
 	for _, v := range pod.Spec.Volumes {
@@ -232,7 +294,35 @@ func k8sEdgeCert(ctx context.Context, env k8sEnv, pod k8sPod, domain string) k8s
 	case left < k8sEdgeCertMinLeft:
 		return k8sCheck{Name: name, Result: k8sFail, Detail: fmt.Sprintf("%s expires on %s, in %d days: renewals are failing, or nothing renews a certificate you brought", where, expires, int(left.Hours()/24))}
 	}
-	return k8sCheck{Name: name, Result: k8sPass, Detail: fmt.Sprintf("%s, issued by %s, expires on %s (%d days)", where, cmp.Or(cert.Issuer.CommonName, cert.Issuer.String()), expires, int(left.Hours()/24))}
+	detail := fmt.Sprintf("%s, issued by %s, expires on %s (%d days)", where, cmp.Or(cert.Issuer.CommonName, cert.Issuer.String()), expires, int(left.Hours()/24))
+	served, err := k8sServedCert(ctx, env, o, domain)
+	switch {
+	case err != nil:
+		return k8sCheck{Name: name, Result: k8sPass, Detail: fmt.Sprintf("%s; what the edge serves was not compared: %v", detail, err)}
+	case !served.Equal(cert):
+		return k8sCheck{Name: name, Result: k8sFail, Detail: fmt.Sprintf("%s:443 serves another certificate than %s: it expires on %s, the Secret's on %s. The edge has not taken the Secret's: its pods' logs say why (\"did not reload\"). Right after a renewal, wait two minutes and run verify again",
+			domain, where, served.NotAfter.UTC().Format(time.DateOnly), expires)}
+	}
+	return k8sCheck{Name: name, Result: k8sPass, Detail: detail + "; " + domain + ":443 serves it"}
+}
+
+// k8sServedCert reads the leaf certificate domain:443 serves, reached at
+// the first address the edge checks' resolver gives.
+func k8sServedCert(ctx context.Context, env k8sEnv, o k8sVerifyOptions, domain string) (*x509.Certificate, error) {
+	if env.servedCert == nil {
+		return nil, errors.New("no TLS client")
+	}
+	lctx, cancel := context.WithTimeout(ctx, k8sEdgeDNSTimeout)
+	defer cancel()
+	addrs, err := k8sResolver(env, o).LookupHost(lctx, domain)
+	if err != nil || len(addrs) == 0 {
+		return nil, fmt.Errorf("%s does not resolve from here (%v)", domain, err)
+	}
+	cert, err := env.servedCert(lctx, net.JoinHostPort(addrs[0], "443"), domain)
+	if err != nil {
+		return nil, fmt.Errorf("%s:443 did not answer from here: %w", domain, err)
+	}
+	return cert, nil
 }
 
 // k8sLeafCert is the first certificate of a base64 PEM file, as kubectl

@@ -23,6 +23,11 @@
 {{- if not (or (hasPrefix "https://" $acmeDNSHost) (hasPrefix "http://" $acmeDNSHost)) }}
 {{- fail (printf "edge.acmeDNS.host is %q: give the acme-dns server's URL, such as https://auth.acme-dns.example" $acmeDNSHost) }}
 {{- end }}
+{{- /* The login sets _acme-challenge.<domain>: sent in clear text, anyone on
+the path could get a certificate for the wildcard with it. */}}
+{{- if and (hasPrefix "http://" $acmeDNSHost) (not (dig "acmeDNS" "allowInsecureHTTP" false .Values.edge)) }}
+{{- fail (printf "edge.acmeDNS.host is %q, plain HTTP: the acme-dns login would cross the network unencrypted, and anyone on the path could get a certificate for *.%s with it. Use https://, or set edge.acmeDNS.allowInsecureHTTP for a lab" $acmeDNSHost .Values.edge.domain) }}
+{{- end }}
 {{- if not (eq (empty (dig "acmeDNS" "externalAccountBinding" "keyID" "" .Values.edge)) (empty (dig "acmeDNS" "externalAccountBinding" "keySecret" "" .Values.edge))) }}
 {{- fail "edge.acmeDNS.externalAccountBinding needs both keyID and keySecret" }}
 {{- end }}

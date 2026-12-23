@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -76,6 +77,7 @@ func TestCheck(t *testing.T) {
 		msg        []string
 		notInMsg   []string
 		probeLabel string
+		opts       Options
 	}{
 		{name: "A records on the load balancer's addresses",
 			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: lbIPs, wild: {"198.51.100.11"}}},
@@ -101,16 +103,16 @@ func TestCheck(t *testing.T) {
 			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: {"203.0.113.9"}, wild: {"203.0.113.9"}}},
 			edge:  []string{lb},
 			known: true, reason: WrongAddress,
-			msg: []string{domain + " points at 203.0.113.9; *." + domain + " points at 203.0.113.9, not at the edge",
-				"a proxy in front, which breaks SSH and TCP ports", "point " + domain + " and *." + domain + " at the edge's load balancer (CNAME " + lb + ")"}},
+			msg: []string{domain + " resolves to 203.0.113.9; *." + domain + " resolves to 203.0.113.9; expected the edge's load balancer, CNAME " + lb + " (198.51.100.10, 198.51.100.11). If those addresses are not the edge",
+				"a proxy in front, which breaks SSH and TCP ports), point " + domain + " and *." + domain + " at the load balancer; if they reach the edge for some clients", "edge.dnsCheck.alsoAccept"}},
 		{name: "a proxy in front (Cloudflare's orange cloud)",
 			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: {"104.16.2.1", "104.16.1.1"}, wild: {"104.16.1.1"}}},
 			edge:  []string{lb},
-			known: true, reason: WrongAddress, msg: []string{domain + " points at 104.16.1.1, 104.16.2.1;", "a proxy in front"}},
+			known: true, reason: WrongAddress, msg: []string{domain + " resolves to 104.16.1.1, 104.16.2.1;", "a proxy in front"}},
 		{name: "one address of two is not the edge's",
 			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: {"198.51.100.10", "203.0.113.9"}, wild: lbIPs}},
 			edge:  []string{lb},
-			known: true, reason: WrongAddress, msg: []string{domain + " points at 203.0.113.9,"}, notInMsg: []string{"*." + domain + " points"}},
+			known: true, reason: WrongAddress, msg: []string{domain + " resolves to 203.0.113.9;"}, notInMsg: []string{"*." + domain + " resolves"}},
 		{name: "no answer for either name",
 			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs}},
 			edge:  []string{lb},
@@ -126,7 +128,7 @@ func TestCheck(t *testing.T) {
 		{name: "one name missing and one on the wrong address",
 			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: {"203.0.113.9"}}},
 			edge:  []string{lb},
-			known: true, reason: WrongAddress, msg: []string{"no record for *." + domain + "; " + domain + " points at 203.0.113.9"}},
+			known: true, reason: WrongAddress, msg: []string{"no record for *." + domain + "; " + domain + " resolves to 203.0.113.9"}},
 		{name: "a lookup that times out cannot tell",
 			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, wild: lbIPs}, errs: map[string]error{domain: timeout}},
 			edge:  []string{lb},
@@ -148,22 +150,88 @@ func TestCheck(t *testing.T) {
 		{name: "the load balancer's name does not resolve and the records are addresses",
 			r:     fakeResolver{hosts: map[string][]string{domain: lbIPs, wild: lbIPs}, errs: map[string]error{lb: errors.New("server misbehaving")}},
 			edge:  []string{lb},
-			known: false, reason: LookupFailed, msg: []string{"(the edge's load balancer " + lb + " (server misbehaving))"}},
+			known: false, reason: LookupFailed, msg: []string{"cannot look up the edge's load balancer " + lb + " (server misbehaving), so " + domain + " and *." + domain + " cannot be compared"}},
 		{name: "an answer that is not an address is not the edge's",
 			r:     fakeResolver{hosts: map[string][]string{domain: {"not-an-ip"}, wild: {"203.0.113.5"}}},
 			edge:  []string{"203.0.113.5"},
-			known: true, reason: WrongAddress, msg: []string{domain + " points at not-an-ip"}},
+			known: true, reason: WrongAddress, msg: []string{domain + " resolves to not-an-ip"}},
 		{name: "a hostname and an address both published",
 			r:     fakeResolver{hosts: map[string][]string{lb: {"198.51.100.10"}, domain: {"203.0.113.5"}, wild: {"198.51.100.10"}}},
 			edge:  []string{lb, "203.0.113.5"},
 			known: true, ok: true, reason: OnEdge, msg: []string{"(CNAME " + lb + "; A/AAAA 203.0.113.5)"}},
+		// A DNS that cannot see public names (review of #1940, P2-2).
+		{name: "a DNS firewall: the load balancer's own name does not resolve either",
+			edge:  []string{lb},
+			known: false, reason: EdgeNameNotFound,
+			msg: []string{"the edge's load balancer name " + lb + " does not resolve from this DNS", "cannot tell whether " + domain + " and *." + domain,
+				"edge.dnsCheck.nameservers"}},
+		{name: "the load balancer has an address too: a missing record is known",
+			edge:  []string{lb, "198.51.100.10"},
+			known: true, reason: NoRecord},
+		{name: "the load balancer's name resolves to nothing",
+			r:     fakeResolver{hosts: map[string][]string{lb: {}, domain: lbIPs, wild: lbIPs}},
+			edge:  []string{lb},
+			known: false, reason: LookupFailed, msg: []string{"cannot look up the edge's load balancer " + lb + " (no addresses)"}},
+		{name: "split horizon: private answers and a public load balancer cannot tell",
+			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: {"10.0.12.34"}, wild: {"10.0.12.34", "fd00::7"}}},
+			edge:  []string{lb},
+			known: false, reason: PrivateAnswer,
+			msg: []string{domain + " resolves to 10.0.12.34; *." + domain + " resolves to 10.0.12.34, fd00::7: private addresses, while the edge's load balancer, CNAME " + lb + " (198.51.100.10, 198.51.100.11), is public",
+				"edge.dnsCheck.nameservers", "edge.dnsCheck.alsoAccept"},
+			notInMsg: []string{"point " + domain}},
+		{name: "a shared (CGNAT) answer counts as private",
+			r:     fakeResolver{hosts: map[string][]string{domain: {"100.64.1.2"}, wild: {"203.0.113.5"}}},
+			edge:  []string{"203.0.113.5"},
+			known: false, reason: PrivateAnswer},
+		{name: "split horizon with its CIDR accepted",
+			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: {"10.0.12.34"}, wild: {"10.0.12.35"}}},
+			edge:  []string{lb},
+			opts:  Options{AlsoAccept: []string{" 10.0.12.0/24 ", ""}},
+			known: true, ok: true, reason: OnEdge},
+		{name: "split horizon with its address accepted",
+			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: {"10.0.12.34"}, wild: {"198.51.100.10"}}},
+			edge:  []string{lb},
+			opts:  Options{AlsoAccept: []string{"10.0.12.34"}},
+			known: true, ok: true, reason: OnEdge},
+		{name: "an internal load balancer accepted by name: its addresses and CNAMEs to it",
+			r: fakeResolver{hosts: map[string][]string{lb: lbIPs, "internal-gw.elb.example": {"10.0.3.4"}, domain: {"10.0.3.4"}},
+				cnames: map[string]string{wild: "Internal-GW.elb.example."}},
+			edge:  []string{lb},
+			opts:  Options{AlsoAccept: []string{"internal-gw.elb.example."}},
+			known: true, ok: true, reason: OnEdge},
+		{name: "with something accepted, a private answer outside it is known wrong",
+			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: {"10.9.9.9"}, wild: {"10.0.12.34"}}},
+			edge:  []string{lb},
+			opts:  Options{AlsoAccept: []string{"10.0.12.0/24", "gone.elb.example"}},
+			known: true, reason: WrongAddress, msg: []string{domain + " resolves to 10.9.9.9;"}, notInMsg: []string{"*." + domain + " resolves"}},
+		{name: "an internal load balancer: another private answer is known wrong",
+			r:     fakeResolver{hosts: map[string][]string{domain: {"10.0.9.9"}, wild: {"10.0.1.5"}}},
+			edge:  []string{"10.0.1.5"},
+			known: true, reason: WrongAddress},
+		{name: "DNS64: a synthesized AAAA with the well-known prefix is the IPv4 it carries",
+			r:     fakeResolver{hosts: map[string][]string{domain: {"203.0.113.5", "64:ff9b::cb00:7105"}, wild: {"64:ff9b::203.0.113.5"}}},
+			edge:  []string{"203.0.113.5"},
+			known: true, ok: true, reason: OnEdge},
+		{name: "DNS64 on the load balancer's own name too",
+			r:     fakeResolver{hosts: map[string][]string{lb: {"198.51.100.10", "64:ff9b::c633:640a"}, domain: {"64:ff9b::c633:640a"}, wild: {"198.51.100.10"}}},
+			edge:  []string{lb},
+			known: true, ok: true, reason: OnEdge},
+		{name: "DNS64 with the network's own prefix",
+			r:     fakeResolver{hosts: map[string][]string{domain: {"2001:db8:122:344::cb00:7105"}, wild: {"2001:db8:122:344:cb:71:500:0"}}},
+			edge:  []string{"203.0.113.5"},
+			opts:  Options{NAT64: []netip.Prefix{netip.MustParsePrefix("2001:db8:122:344::/96"), netip.MustParsePrefix("2001:db8:122:344::/64")}},
+			known: true, ok: true, reason: OnEdge},
+		{name: "a DNS64 address under a prefix not named is not the edge",
+			r:     fakeResolver{hosts: map[string][]string{domain: {"2001:db8:122:344::cb00:7105"}, wild: {"203.0.113.5"}}},
+			edge:  []string{"203.0.113.5"},
+			known: true, reason: WrongAddress},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := tc.domain
 			if d == "" {
 				d = domain
 			}
-			got := Check(context.Background(), tc.r, d, tc.edge, probe)
+			got := Check(context.Background(), tc.r, d, tc.edge, probe, tc.opts)
 			if got.Known != tc.known || got.OK != tc.ok || got.Reason != tc.reason {
 				t.Fatalf("Check = %+v, want known=%v ok=%v reason=%s", got, tc.known, tc.ok, tc.reason)
 			}
@@ -178,6 +246,35 @@ func TestCheck(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// RFC 6052 section 2.4's own examples: 192.0.2.33 under each prefix length.
+func TestNAT64Embedded(t *testing.T) {
+	v4 := netip.MustParseAddr("192.0.2.33")
+	for _, tc := range []struct{ prefix, addr string }{
+		{"2001:db8::/32", "2001:db8:c000:221::"},
+		{"2001:db8:100::/40", "2001:db8:1c0:2:21::"},
+		{"2001:db8:122::/48", "2001:db8:122:c000:2:2100::"},
+		{"2001:db8:122:300::/56", "2001:db8:122:3c0:0:221::"},
+		{"2001:db8:122:344::/64", "2001:db8:122:344:c0:2:2100:0"},
+		{"2001:db8:122:344::/96", "2001:db8:122:344::192.0.2.33"},
+		{"64:ff9b::/96", "64:ff9b::192.0.2.33"},
+	} {
+		got, ok := nat64Embedded(netip.MustParseAddr(tc.addr), netip.MustParsePrefix(tc.prefix))
+		if !ok || got != v4 {
+			t.Errorf("%s under %s = %v, %v; want %v", tc.addr, tc.prefix, got, ok, v4)
+		}
+	}
+	for _, tc := range []struct{ prefix, addr string }{
+		{"2001:db8::/80", "2001:db8::c000:221"}, // not a length RFC 6052 allows
+		{"64:ff9b::/96", "2001:db8::1"},         // outside the prefix
+		{"64:ff9b::/96", "192.0.2.33"},          // already IPv4
+		{"192.0.2.0/24", "192.0.2.33"},          // an IPv4 prefix
+	} {
+		if got, ok := nat64Embedded(netip.MustParseAddr(tc.addr), netip.MustParsePrefix(tc.prefix)); ok {
+			t.Errorf("%s under %s = %v; want no IPv4", tc.addr, tc.prefix, got)
+		}
 	}
 }
 

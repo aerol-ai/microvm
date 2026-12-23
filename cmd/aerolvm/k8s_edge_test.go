@@ -11,11 +11,14 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 )
 
 const (
@@ -111,7 +114,7 @@ func edgeClusterK8s(t *testing.T) *fakeK8s {
 		cnames: map[string]string{edgeTestDomain: edgeTestLB, "*." + edgeTestDomain: edgeTestLB, "_acme-challenge." + edgeTestDomain: edgeTestFull}}
 	// The cluster gets its certificate through acme-dns: the AerolCluster
 	// names the login, whose fulldomain the _acme-challenge CNAME names.
-	f.aerolClusters = map[string]string{"aerolvm-system/prod": "edge-acme-dns-login"}
+	f.aerolClusters = map[string]string{"aerolvm-system/prod": `{"aerolvm.io/edge-acme-dns-login":"edge-acme-dns-login"}`}
 	f.secrets["aerolvm-system/edge-acme-dns-login"] = base64.StdEncoding.EncodeToString([]byte(edgeTestFull))
 	return f
 }
@@ -154,7 +157,7 @@ func TestK8sVerifyEdge(t *testing.T) {
 			chall: "-"},
 		{name: "an AerolCluster verify may not read",
 			edit: func(t *testing.T, f *fakeK8s) { f.aerolClusters = nil },
-			dns:  "pass: ", crt: "pass: ",
+			dns:  "pass: " + edgeTestDomain + " and *." + edgeTestDomain + " point at the edge's load balancer (CNAME " + edgeTestLB + "); cannot read AerolCluster aerolvm-system/prod: ", crt: "pass: ",
 			chall: `skip: cannot read AerolCluster aerolvm-system/prod: Error from server (NotFound)`},
 		{name: "the login is gone",
 			edit: func(t *testing.T, f *fakeK8s) {
@@ -191,7 +194,7 @@ func TestK8sVerifyEdge(t *testing.T) {
 				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}, edgeTestDomain: {"203.0.113.9"}},
 					cnames: map[string]string{"*." + edgeTestDomain: edgeTestLB, "_acme-challenge." + edgeTestDomain: edgeTestFull}}
 			},
-			dns: "fail: " + edgeTestDomain + " points at 203.0.113.9, not at the edge", crt: "pass: "},
+			dns: "fail: " + edgeTestDomain + " resolves to 203.0.113.9; expected the edge's load balancer, CNAME " + edgeTestLB + " (198.51.100.10). If those addresses are not the edge", crt: "pass: "},
 		{name: "no records yet",
 			edit: func(t *testing.T, f *fakeK8s) {
 				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}}, cnames: map[string]string{"_acme-challenge." + edgeTestDomain: edgeTestFull}}
@@ -262,6 +265,70 @@ func TestK8sVerifyEdge(t *testing.T) {
 				f.workerPods = strings.Replace(edgeWorkers, `"name":"edge-tls"`, `"name":"other"`, 1)
 			},
 			dns: "pass: ", crt: "fail: pod prod-worker-a serves " + edgeTestDomain + " but mounts no edge-tls Secret"},
+		// Review of #1940, P2-1: what the edge serves is compared with the
+		// Secret when the edge answers from here.
+		{name: "the edge serves the Secret's certificate",
+			edit: func(t *testing.T, f *fakeK8s) {
+				leaf := secretLeaf(t, f)
+				f.served = func(addr, sni string) (*x509.Certificate, error) {
+					if addr != "198.51.100.10:443" || sni != edgeTestDomain {
+						return nil, fmt.Errorf("dialled %s for %s", addr, sni)
+					}
+					return leaf, nil
+				}
+			},
+			dns: "pass: ", crt: "pass: Secret aerolvm-workers/prod-edge-tls, issued by R11, expires on "},
+		{name: "the edge serves the certificate before (a refused reload)",
+			edit: func(t *testing.T, f *fakeK8s) {
+				old, err := k8sLeafCert([]byte(edgeCertB64(t, soon, edgeTestDomain, "*."+edgeTestDomain)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.served = func(string, string) (*x509.Certificate, error) { return old, nil }
+			},
+			dns: "pass: ",
+			crt: "fail: " + edgeTestDomain + ":443 serves another certificate than Secret aerolvm-workers/prod-edge-tls: it expires on " + soon.UTC().Format(time.DateOnly) + ", the Secret's on "},
+		{name: "the edge does not answer from here",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.served = func(string, string) (*x509.Certificate, error) { return nil, errors.New("connection refused") }
+			},
+			dns: "pass: ", crt: "pass: Secret aerolvm-workers/prod-edge-tls, issued by R11"},
+		{name: "the domain does not resolve for the TLS check",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.served = func(string, string) (*x509.Certificate, error) { t.Error("dialled with no address"); return nil, nil }
+				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}}, cnames: map[string]string{"_acme-challenge." + edgeTestDomain: edgeTestFull}}
+			},
+			dns: "fail: no record for ", crt: "pass: Secret aerolvm-workers/prod-edge-tls, issued by R11"},
+		// Review of #1940, P2-2: the AerolCluster's edge.dnsCheck settings.
+		{name: "a private zone the AerolCluster accepts",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.aerolClusters["aerolvm-system/prod"] = `{"aerolvm.io/edge-acme-dns-login":"edge-acme-dns-login","aerolvm.io/edge-dns-also-accept":"10.0.0.0/8"}`
+				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}, edgeTestDomain: {"10.1.2.3"}, "*." + edgeTestDomain: {"10.1.2.3"}},
+					cnames: map[string]string{"_acme-challenge." + edgeTestDomain: edgeTestFull}}
+			},
+			dns: "pass: " + edgeTestDomain + " and *." + edgeTestDomain + " point at the edge's load balancer", crt: "pass: "},
+		{name: "a private zone the AerolCluster does not accept",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}, edgeTestDomain: {"10.1.2.3"}, "*." + edgeTestDomain: {"10.1.2.3"}},
+					cnames: map[string]string{"_acme-challenge." + edgeTestDomain: edgeTestFull}}
+			},
+			dns: "skip: " + edgeTestDomain + " resolves to 10.1.2.3", crt: "pass: "},
+		{name: "DNS64 under a prefix the AerolCluster names",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.aerolClusters["aerolvm-system/prod"] = `{"aerolvm.io/edge-acme-dns-login":"edge-acme-dns-login","aerolvm.io/edge-dns-nat64-prefixes":"2001:db8:64::/96"}`
+				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}, edgeTestDomain: {"2001:db8:64::c633:640a"}, "*." + edgeTestDomain: {"2001:db8:64::c633:640a"}},
+					cnames: map[string]string{"_acme-challenge." + edgeTestDomain: edgeTestFull}}
+			},
+			dns: "pass: ", crt: "pass: "},
+		{name: "a dnsCheck setting that does not parse",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.aerolClusters["aerolvm-system/prod"] = `{"aerolvm.io/edge-acme-dns-login":"edge-acme-dns-login","aerolvm.io/edge-dns-nat64-prefixes":"64:ff9b::"}`
+			},
+			dns: `skip: AerolCluster aerolvm-system/prod: aerolvm.io/edge-dns-nat64-prefixes: "64:ff9b::" is not an IPv6 prefix`, crt: "pass: "},
+		{name: "AerolCluster annotations that are not JSON",
+			edit: func(t *testing.T, f *fakeK8s) { f.aerolClusters["aerolvm-system/prod"] = "map[a:b]" },
+			dns:  "pass: " + edgeTestDomain + " and *." + edgeTestDomain + " point at the edge's load balancer (CNAME " + edgeTestLB + "); AerolCluster aerolvm-system/prod: annotations: ",
+			crt:  "pass: ", chall: "skip: AerolCluster aerolvm-system/prod: annotations: "},
 		{name: "no edge: neither rule runs",
 			edit: func(t *testing.T, f *fakeK8s) { f.workerPods = k8sClusterWorkers }},
 	} {
@@ -341,6 +408,46 @@ func TestK8sLeafCert(t *testing.T) {
 			t.Errorf("%s: %v", tc.name, err)
 		case tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)):
 			t.Errorf("%s: err %v, want %q", tc.name, err, tc.err)
+		}
+	}
+}
+
+// secretLeaf is the leaf of the fixture's edge Secret.
+func secretLeaf(t *testing.T, f *fakeK8s) *x509.Certificate {
+	t.Helper()
+	leaf, err := k8sLeafCert([]byte(f.secrets[k8sWorkerNS+"/prod-edge-tls"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return leaf
+}
+
+// The edge checks ask --dns-server's servers when given, else this
+// machine's resolver; a test's own resolver wins over both. A
+// --dns-server verify cannot use is a usage error.
+func TestK8sResolver(t *testing.T) {
+	if r := k8sResolver(k8sEnv{}, k8sVerifyOptions{}); r != net.DefaultResolver {
+		t.Fatalf("no --dns-server: %v", r)
+	}
+	r := k8sResolver(k8sEnv{}, k8sVerifyOptions{dnsServers: []string{"192.0.2.53"}})
+	if nr, ok := r.(*net.Resolver); !ok || nr == net.DefaultResolver || !nr.PreferGo {
+		t.Fatalf("--dns-server: %#v", r)
+	}
+	if r := k8sResolver(k8sEnv{}, k8sVerifyOptions{dnsServers: []string{"a b"}}); r != net.DefaultResolver {
+		t.Fatalf("a server runK8s refuses: %v", r)
+	}
+	own := &edgeDNS{}
+	if r := k8sResolver(k8sEnv{resolver: own}, k8sVerifyOptions{dnsServers: []string{"192.0.2.53"}}); r != edgedns.Resolver(own) {
+		t.Fatalf("the env's resolver lost: %v", r)
+	}
+
+	h := newHarness(t)
+	if code := h.run("k8s", "verify", "--dns-server", "1.1.1.1,a b"); code != exitUsage || !strings.Contains(h.stderr.String(), `--dns-server: DNS server "a b": not an address`) {
+		t.Fatalf("exit %d, stderr %s", code, h.stderr.String())
+	}
+	for in, want := range map[string]string{"": "", " 192.0.2.53 , tcp://127.0.0.1:5353,": "192.0.2.53|tcp://127.0.0.1:5353"} {
+		if got, err := k8sDNSServers(in); err != nil || strings.Join(got, "|") != want {
+			t.Errorf("k8sDNSServers(%q) = %q, %v", in, got, err)
 		}
 	}
 }

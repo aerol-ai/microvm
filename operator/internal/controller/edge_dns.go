@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
@@ -51,6 +52,15 @@ const (
 // as they were.
 const AnnotationEdgeACMEDNSLogin = "aerolvm.io/edge-acme-dns-login"
 
+// AnnotationEdgeACMEDNSHost is the acme-dns server the chart's Issuer
+// sends the login to (edge.acmeDNS.host), and AnnotationEdgeACMEDNSInsecure
+// "true" allows it to be plain HTTP (edge.acmeDNS.allowInsecureHTTP, for a
+// lab). Without it the operator writes no account for an http:// server.
+const (
+	AnnotationEdgeACMEDNSHost     = "aerolvm.io/edge-acme-dns-host"
+	AnnotationEdgeACMEDNSInsecure = "aerolvm.io/edge-acme-dns-insecure"
+)
+
 // EdgeACMEDNSAccountKey is the key of the account Secret the chart's acme-dns
 // Issuer names (accountSecretRef).
 const EdgeACMEDNSAccountKey = "acmedns.json"
@@ -76,24 +86,42 @@ type acmeDNSAccount struct {
 // looks the account up by the challenge's domain, and both challenges use
 // _acme-challenge.<domain>, which acme-dns answers with its last two TXT
 // values. The keys come from spec.edge.domain, so the account always
-// matches the certificate's names. A missing or incomplete login is a
-// condition, not an error: the rest of the pass goes on, and cert-manager
-// retries the challenge until the account exists.
-func (r *ClusterReconciler) syncEdgeACMEDNS(ctx context.Context, c *v1.AerolCluster) error {
+// matches the certificate's names. Nothing here fails the pass (review of
+// #1940, P3-3): a missing or unreadable login, or an account that cannot
+// be written (a bank's admission policy, say), is a condition, and the
+// servers, workers and upgrades go on. cert-manager retries the challenge
+// until the account exists.
+func (r *ClusterReconciler) syncEdgeACMEDNS(ctx context.Context, c *v1.AerolCluster) {
 	login := c.Annotations[AnnotationEdgeACMEDNSLogin]
 	domain := strings.ToLower(strings.TrimSuffix(c.Spec.Edge.Domain, "."))
+	key := dnsJobKey{types.NamespacedName{Namespace: c.Namespace, Name: c.Name}, dnsJobChallenge}
 	if login == "" || domain == "" {
 		meta.RemoveStatusCondition(&c.Status.Conditions, CondEdgeACMEDNS)
-		return nil
+		r.dns().drop(key)
+		r.deleteACMEDNSAccount(ctx, c)
+		return
+	}
+	if host := strings.TrimSpace(c.Annotations[AnnotationEdgeACMEDNSHost]); strings.HasPrefix(strings.ToLower(host), "http://") && c.Annotations[AnnotationEdgeACMEDNSInsecure] != "true" {
+		// cert-manager would send the login in clear text, and anyone on
+		// the path could use it to answer a challenge for the domain: a
+		// certificate for *.<domain>. The chart refuses this too; this
+		// holds for an AerolCluster written by hand.
+		r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionFalse, "InsecureHost",
+			fmt.Sprintf("the acme-dns server %s is plain HTTP: the login would cross the network unencrypted, and anyone on the path could get a certificate for *.%s with it; use https://, or set edge.acmeDNS.allowInsecureHTTP for a lab", host, domain))
+		r.dns().drop(key)
+		r.deleteACMEDNSAccount(ctx, c)
+		return
 	}
 	var src corev1.Secret
 	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: login}, &src); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return err
+		if apierrors.IsNotFound(err) {
+			r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionFalse, "LoginMissing",
+				fmt.Sprintf("Secret %s, the acme-dns login from enrollment, is missing; the certificate waits for it", login))
+		} else {
+			r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionUnknown, "LoginUnreadable",
+				fmt.Sprintf("cannot read Secret %s, the acme-dns login: %v; the next pass tries again", login, err))
 		}
-		r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionFalse, "LoginMissing",
-			fmt.Sprintf("Secret %s, the acme-dns login from enrollment, is missing; the certificate waits for it", login))
-		return nil
+		return
 	}
 	var missing []string
 	for _, k := range edgeACMEDNSLoginKeys {
@@ -104,7 +132,7 @@ func (r *ClusterReconciler) syncEdgeACMEDNS(ctx context.Context, c *v1.AerolClus
 	if len(missing) > 0 {
 		r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionFalse, "LoginIncomplete",
 			fmt.Sprintf("Secret %s lacks %s; it needs %s, as acme-dns's /register answers them", login, strings.Join(missing, ", "), strings.Join(edgeACMEDNSLoginKeys, ", ")))
-		return nil
+		return
 	}
 	acct := acmeDNSAccount{
 		FullDomain: strings.TrimSpace(string(src.Data["fulldomain"])),
@@ -113,11 +141,9 @@ func (r *ClusterReconciler) syncEdgeACMEDNS(ctx context.Context, c *v1.AerolClus
 		Password:   strings.TrimSpace(string(src.Data["password"])),
 	}
 	// A map marshals with sorted keys, so an unchanged login writes the
-	// same bytes and the update below is skipped.
-	body, err := json.Marshal(map[string]acmeDNSAccount{domain: acct, "*." + domain: acct})
-	if err != nil {
-		return err
-	}
+	// same bytes and the update below is skipped. Strings and a fixed
+	// struct: it cannot fail.
+	body, _ := json.Marshal(map[string]acmeDNSAccount{domain: acct, "*." + domain: acct})
 	name := EdgeACMEDNSAccountSecret(c.Name)
 	dst := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: c.Namespace}}
 	if err := r.apply(ctx, c, dst, func() {
@@ -125,15 +151,34 @@ func (r *ClusterReconciler) syncEdgeACMEDNS(ctx context.Context, c *v1.AerolClus
 		dst.Type = corev1.SecretTypeOpaque
 		dst.Data = map[string][]byte{EdgeACMEDNSAccountKey: body}
 	}); err != nil {
-		return err
+		r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionFalse, "AccountWriteFailed",
+			fmt.Sprintf("cannot write Secret %s, the acme-dns account cert-manager reads: %v; the next pass tries again", name, err))
+		return
 	}
 	// The account answers a challenge only through the _acme-challenge
 	// CNAME, which whoever runs the domain's zone adds once. A wrong or
 	// missing one is said here, by name, rather than only in
 	// cert-manager's events.
 	written := fmt.Sprintf("Secret %s holds the acme-dns login for %s and *.%s, for cert-manager's acmeDNS solver", name, domain, domain)
-	res := r.checkACMEChallenge(ctx, c, domain, acct.FullDomain)
+	settings, err := edgedns.SettingsFrom(c.Annotations)
 	switch {
+	case err != nil:
+		r.dns().drop(key)
+		r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionUnknown, "InvalidDNSCheck", written+"; the _acme-challenge CNAME is not checked: "+err.Error())
+		return
+	case settings.Off:
+		r.dns().drop(key)
+		r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionTrue, "AccountWritten", written+"; the _acme-challenge CNAME is not checked (edge.dnsCheck.enabled is false)")
+		return
+	}
+	full := acct.FullDomain
+	res, ok := r.dns().want(key, domain+"|"+full+"|"+settings.Key(), settings.Nameservers,
+		func(ctx context.Context, rv edgedns.Resolver) edgedns.Result {
+			return edgedns.CheckChallenge(ctx, rv, domain, full)
+		})
+	switch {
+	case !ok:
+		r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionUnknown, "Checking", written+"; checking the _acme-challenge CNAME")
 	case res.OK:
 		r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionTrue, "AccountWritten", written+"; "+res.Message)
 	case res.Known:
@@ -141,88 +186,76 @@ func (r *ClusterReconciler) syncEdgeACMEDNS(ctx context.Context, c *v1.AerolClus
 	default:
 		r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionUnknown, res.Reason, written+"; "+res.Message)
 	}
-	return nil
 }
 
-// edgeDNSInterval paces the DNS check per cluster: records change by hand
-// or through ExternalDNS, minutes apart, and the alert waits 15 minutes, so
-// one look a minute is ample and keeps the lookups off most passes.
+// deleteACMEDNSAccount deletes the account Secret, a copy of the acme-dns
+// password, once the cluster no longer uses acme-dns (review of #1940,
+// P3-2). Only one the operator wrote for this cluster. A failure is logged
+// and tried again next pass.
+func (r *ClusterReconciler) deleteACMEDNSAccount(ctx context.Context, c *v1.AerolCluster) {
+	var s corev1.Secret
+	err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: EdgeACMEDNSAccountSecret(c.Name)}, &s)
+	if err != nil || s.Labels[LabelCluster] != c.Name || !metav1.IsControlledBy(&s, c) {
+		return
+	}
+	if err := r.Delete(ctx, &s); client.IgnoreNotFound(err) != nil {
+		log.FromContext(ctx).Info("cannot delete the acme-dns account Secret; the next pass tries again", "secret", s.Name, "err", err.Error())
+	}
+}
+
+// edgeDNSInterval paces each check while it passes. A record is changed
+// by hand and rarely; a minute is soon enough to see it and cheap at any
+// number of clusters.
 var edgeDNSInterval = time.Minute
 
-// edgeDNSTimeout bounds one check's lookups: a resolver that does not
-// answer holds up the cluster's pass by this much at most.
+// edgeDNSTimeout bounds one check's lookups.
 const edgeDNSTimeout = 5 * time.Second
 
-// systemResolver is the DNS the checks ask when the reconciler names none:
-// the pod's own, the cluster DNS. The package's tests swap it for one that
-// never reaches the network.
+// systemResolver is the DNS the checks ask when the cluster names no
+// nameservers: the pod's own, the cluster DNS. The package's tests swap it
+// for one that never reaches the network.
 var systemResolver edgedns.Resolver = net.DefaultResolver
 
-// resolver is the DNS the check asks: systemResolver unless a test set one.
-func (r *ClusterReconciler) resolver() edgedns.Resolver {
-	if r.Resolver != nil {
-		return r.Resolver
-	}
-	return systemResolver
+// dns is the reconciler's checker; one made here is not started (tests run
+// it with runDue), SetupWithManager starts its own.
+func (r *ClusterReconciler) dns() *EdgeDNSChecker {
+	r.dnsOnce.Do(func() {
+		if r.DNS == nil {
+			r.DNS = &EdgeDNSChecker{Resolver: r.Resolver, Now: r.Now}
+		}
+	})
+	return r.DNS
 }
 
-// challengeSeen is a cluster's last _acme-challenge check: the names it
-// checked, when, and what it found.
-type challengeSeen struct {
-	domain, fulldomain string
-	at                 time.Time
-	res                edgedns.Result
-}
-
-// checkACMEChallenge checks that _acme-challenge.domain is a CNAME to the
-// acme-dns account's fulldomain (edgedns.CheckChallenge), at most once a
-// minute per cluster as the record check is paced: a pass in between gets
-// the last answer. A new login (another fulldomain) or domain is checked
-// at once.
-func (r *ClusterReconciler) checkACMEChallenge(ctx context.Context, c *v1.AerolCluster, domain, fulldomain string) edgedns.Result {
-	now := r.now()
-	r.dnsMu.Lock()
-	last, seen := r.challengeAt[c.UID]
-	r.dnsMu.Unlock()
-	if seen && last.domain == domain && last.fulldomain == fulldomain && now.Sub(last.at) < edgeDNSInterval {
-		return last.res
-	}
-	lctx, cancel := context.WithTimeout(ctx, edgeDNSTimeout)
-	defer cancel()
-	res := edgedns.CheckChallenge(lctx, r.resolver(), domain, fulldomain)
-	r.dnsMu.Lock()
-	if r.challengeAt == nil {
-		r.challengeAt = map[types.UID]challengeSeen{}
-	}
-	r.challengeAt[c.UID] = challengeSeen{domain: domain, fulldomain: fulldomain, at: now, res: res}
-	r.dnsMu.Unlock()
-	return res
-}
-
-// checkEdgeDNS sets CondEdgeDNS and aerolvm_edge_dns_ok from the gateways'
-// load balancer and what the domain and a random name under it resolve to.
-// It never fails the pass: a record is the customer's (or Aerol's) to fix,
-// and the condition's message names it.
+// checkEdgeDNS sets CondEdgeDNS and aerolvm_edge_dns_ok from the last
+// answer of the cluster's record check, and says what the next one checks:
+// the gateways' load balancer against what the domain and a random name
+// under it resolve to. It looks nothing up itself (EdgeDNSChecker does),
+// and never fails the pass: a record is the customer's (or Aerol's) to
+// fix, and nothing in AerolVM acts on the result.
 func (r *ClusterReconciler) checkEdgeDNS(ctx context.Context, c *v1.AerolCluster) {
 	domain := c.Spec.Edge.Domain
+	name := types.NamespacedName{Namespace: c.Namespace, Name: c.Name}
+	key := dnsJobKey{name, dnsJobRecords}
+	unknown := func(reason, msg string) {
+		r.setCondition(c, CondEdgeDNS, metav1.ConditionUnknown, reason, msg)
+		forgetEdgeDNS(name)
+		r.dns().drop(key)
+	}
+	settings, err := edgedns.SettingsFrom(c.Annotations)
 	switch {
-	case domain == "":
+	case domain == "" || (err == nil && settings.Off):
 		meta.RemoveStatusCondition(&c.Status.Conditions, CondEdgeDNS)
-		forgetEdgeDNS(c.Name)
+		forgetEdgeDNS(name)
+		r.dns().drop(key)
+		return
+	case err != nil:
+		unknown("InvalidDNSCheck", "the edge DNS check's settings (edge.dnsCheck) are not usable: "+err.Error())
 		return
 	case c.Spec.Gateways.GatewayRef != nil:
 		// The bank's Gateway holds the address; aerolvm k8s verify checks
 		// its routes.
-		r.setCondition(c, CondEdgeDNS, metav1.ConditionUnknown, "BehindGateway",
-			fmt.Sprintf("the gateways are behind Gateway %s: point %s and *.%s at its address", c.Spec.Gateways.GatewayRef.Name, domain, domain))
-		forgetEdgeDNS(c.Name)
-		return
-	}
-	now := r.now()
-	r.dnsMu.Lock()
-	last, seen := r.dnsAt[c.UID]
-	r.dnsMu.Unlock()
-	if seen && now.Sub(last) < edgeDNSInterval && meta.FindStatusCondition(c.Status.Conditions, CondEdgeDNS) != nil {
+		unknown("BehindGateway", fmt.Sprintf("the gateways are behind Gateway %s: point %s and *.%s at its address", c.Spec.Gateways.GatewayRef.Name, domain, domain))
 		return
 	}
 	var svc corev1.Service
@@ -232,16 +265,8 @@ func (r *ClusterReconciler) checkEdgeDNS(ctx context.Context, c *v1.AerolCluster
 		log.FromContext(ctx).V(1).Info("edge DNS check: cannot read the gateways' Service yet", "err", err.Error())
 		return
 	}
-	r.dnsMu.Lock()
-	if r.dnsAt == nil {
-		r.dnsAt = map[types.UID]time.Time{}
-	}
-	r.dnsAt[c.UID] = now
-	r.dnsMu.Unlock()
 	if svc.Spec.Type != corev1.ServiceTypeLoadBalancer {
-		r.setCondition(c, CondEdgeDNS, metav1.ConditionUnknown, "NotALoadBalancer",
-			fmt.Sprintf("Service %s is %s, not a load balancer: point %s and *.%s at what fronts it", svc.Name, svc.Spec.Type, domain, domain))
-		forgetEdgeDNS(c.Name)
+		unknown("NotALoadBalancer", fmt.Sprintf("Service %s is %s, not a load balancer: point %s and *.%s at what fronts it", svc.Name, svc.Spec.Type, domain, domain))
 		return
 	}
 	var edge []string
@@ -249,24 +274,37 @@ func (r *ClusterReconciler) checkEdgeDNS(ctx context.Context, c *v1.AerolCluster
 		edge = append(edge, in.Hostname, in.IP)
 	}
 	sort.Strings(edge)
-	lctx, cancel := context.WithTimeout(ctx, edgeDNSTimeout)
-	defer cancel()
-	res := edgedns.Check(lctx, r.resolver(), domain, edge, edgedns.ProbeLabel())
+	opts := settings.Options
+	res, ok := r.dns().want(key, domain+"|"+strings.Join(edge, ",")+"|"+settings.Key(), settings.Nameservers,
+		func(ctx context.Context, rv edgedns.Resolver) edgedns.Result {
+			return edgedns.Check(ctx, rv, domain, edge, edgedns.ProbeLabel(), opts)
+		})
 	switch {
+	case !ok:
+		r.setCondition(c, CondEdgeDNS, metav1.ConditionUnknown, "Checking", fmt.Sprintf("checking that %s and *.%s point at the edge's load balancer", domain, domain))
+		forgetEdgeDNS(name)
 	case res.OK:
 		r.setCondition(c, CondEdgeDNS, metav1.ConditionTrue, res.Reason, res.Message)
-		edgeDNSOK.WithLabelValues(c.Name).Set(1)
+		edgeDNSOK.WithLabelValues(c.Namespace, c.Name).Set(1)
 	case res.Known:
 		r.setCondition(c, CondEdgeDNS, metav1.ConditionFalse, res.Reason, res.Message)
-		edgeDNSOK.WithLabelValues(c.Name).Set(0)
+		edgeDNSOK.WithLabelValues(c.Namespace, c.Name).Set(0)
 	default:
 		r.setCondition(c, CondEdgeDNS, metav1.ConditionUnknown, res.Reason, res.Message)
-		forgetEdgeDNS(c.Name)
+		forgetEdgeDNS(name)
 	}
+}
+
+// forgetEdge drops what the operator keeps for a cluster's edge checks:
+// its checks and its aerolvm_edge_dns_ok, for a cluster deleted or being
+// deleted (review of #1940, P3-7).
+func (r *ClusterReconciler) forgetEdge(name types.NamespacedName) {
+	r.dns().forget(name)
+	forgetEdgeDNS(name)
 }
 
 // forgetEdgeDNS drops a cluster's aerolvm_edge_dns_ok: a series left behind
 // at 0 for a cluster that is gone, or no longer checked, would page forever.
-func forgetEdgeDNS(name string) {
-	edgeDNSOK.DeleteLabelValues(name)
+func forgetEdgeDNS(name types.NamespacedName) {
+	edgeDNSOK.DeleteLabelValues(name.Namespace, name.Name)
 }

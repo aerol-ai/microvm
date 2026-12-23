@@ -255,13 +255,17 @@ tests:
 
   # The edge's records (ER15): 0 for 15 minutes fires; a record fixed in
   # time (back to 1) and a check that cannot tell (the series gone) do not.
+  # Two cells of one name in two namespaces are two alerts (review of
+  # #1940, P2-3): the operator labels the series with both.
   - interval: 1m
     input_series:
-      - series: 'aerolvm_edge_dns_ok{namespace="aerolvm",aerolcluster="prod",aerolvm_cluster="prod",aerolvm_component="operator",pod="op-0"}'
+      - series: 'aerolvm_edge_dns_ok{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="prod",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
         values: '0x20'
-      - series: 'aerolvm_edge_dns_ok{namespace="aerolvm",aerolcluster="fixed",aerolvm_cluster="fixed",aerolvm_component="operator",pod="op-0"}'
+      - series: 'aerolvm_edge_dns_ok{namespace="aerolvm",aerolcluster_namespace="cells-2",aerolcluster="prod",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '0x20'
+      - series: 'aerolvm_edge_dns_ok{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="fixed",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
         values: '0x10 1x10'
-      - series: 'aerolvm_edge_dns_ok{namespace="aerolvm",aerolcluster="unknown",aerolvm_cluster="unknown",aerolvm_component="operator",pod="op-0"}'
+      - series: 'aerolvm_edge_dns_ok{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="unknown",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
         values: '0x10 _x10'
     alert_rule_test:
       - eval_time: 10m
@@ -274,11 +278,130 @@ tests:
               severity: warning
               component: edge
               namespace: aerolvm
+              aerolcluster_namespace: cells
               aerolcluster: prod
-              aerolvm_cluster: prod
+              aerolvm_cluster: aerolvm
               aerolvm_component: operator
               pod: op-0
             exp_annotations:
               summary: "prod's domain does not point at its edge"
-              description: "The domain of AerolCluster aerolvm/prod, or its wildcard, has no record or points somewhere other than the gateways' load balancer. The API and sandbox links fail, or go through a proxy that breaks SSH and TCP ports. The cluster's EdgeDNS condition names the record to fix."
+              description: "The domain of AerolCluster cells/prod, or its wildcard, has no record or points somewhere other than the gateways' load balancer, as the operator's DNS resolver sees it. The API and sandbox links fail, or go through a proxy that breaks SSH and TCP ports. The cluster's EdgeDNS condition says what it saw and what it expected."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgednsnotonedge"
+          - exp_labels:
+              severity: warning
+              component: edge
+              namespace: aerolvm
+              aerolcluster_namespace: cells-2
+              aerolcluster: prod
+              aerolvm_cluster: aerolvm
+              aerolvm_component: operator
+              pod: op-0
+            exp_annotations:
+              summary: "prod's domain does not point at its edge"
+              description: "The domain of AerolCluster cells-2/prod, or its wildcard, has no record or points somewhere other than the gateways' load balancer, as the operator's DNS resolver sees it. The API and sandbox links fail, or go through a proxy that breaks SSH and TCP ports. The cluster's EdgeDNS condition says what it saw and what it expected."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgednsnotonedge"
+
+  # The edge certificate, per cluster (review of #1940, P3-5): three pods
+  # of cluster prod serve it, one with 13 days left; one alert, with the
+  # soonest expiry. Cluster ok (30 days) and a pod that has read nothing
+  # yet (0) do not fire. promtool's clock starts at 0, so the value is the
+  # time left.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_not_after_unix{namespace="cells",aerolvm_cluster="prod",aerolvm_component="server",pod="prod-server-0",instance="10.0.0.1:21212"}'
+        values: '1123200x20'
+      - series: 'aerolvm_edge_cert_not_after_unix{namespace="cells",aerolvm_cluster="prod",aerolvm_component="server",pod="prod-server-1",instance="10.0.0.2:21212"}'
+        values: '7776000x20'
+      - series: 'aerolvm_edge_cert_not_after_unix{namespace="cells",aerolvm_cluster="prod",aerolvm_component="worker",pod="prod-worker-0",instance="10.0.0.3:21212"}'
+        values: '7776000x20'
+      - series: 'aerolvm_edge_cert_not_after_unix{namespace="cells",aerolvm_cluster="ok",aerolvm_component="worker",pod="ok-worker-0",instance="10.0.1.1:21212"}'
+        values: '2592000x20'
+      - series: 'aerolvm_edge_cert_not_after_unix{namespace="cells",aerolvm_cluster="ok",aerolvm_component="worker",pod="ok-worker-1",instance="10.0.1.2:21212"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AerolVMEdgeCertExpiring
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: AerolVMEdgeCertExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              namespace: cells
+              aerolvm_cluster: prod
+            exp_annotations:
+              summary: "prod's edge certificate expires within 14 days"
+              description: "A pod of cells/prod serves an edge certificate that expires in 12d 23h 48m 0s (a negative time has expired). Once it expires, the API host and every sandbox link fail TLS. A cert-manager certificate should have renewed by now: read its events and the issuer's. A certificate you brought (edge.existingTLSSecret) is yours to renew."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertexpiring"
+
+  # Expired: still fires.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_not_after_unix{namespace="cells",aerolvm_cluster="prod",aerolvm_component="worker",pod="prod-worker-0",instance="10.0.0.3:21212"}'
+        values: '60x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: AerolVMEdgeCertExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              namespace: cells
+              aerolvm_cluster: prod
+            exp_annotations:
+              summary: "prod's edge certificate expires within 14 days"
+              description: "A pod of cells/prod serves an edge certificate that expires in -24m 0s (a negative time has expired). Once it expires, the API host and every sandbox link fail TLS. A cert-manager certificate should have renewed by now: read its events and the issuer's. A certificate you brought (edge.existingTLSSecret) is yours to renew."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertexpiring"
+
+  # Every pod of prod refuses a mismatched key once a minute: one alert.
+  # One refused reload in cluster ok does not fire.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_reload_failures_total{namespace="cells",aerolvm_cluster="prod",aerolvm_component="server",pod="prod-server-0",instance="10.0.0.1:21212"}'
+        values: '0+1x20'
+      - series: 'aerolvm_edge_cert_reload_failures_total{namespace="cells",aerolvm_cluster="prod",aerolvm_component="worker",pod="prod-worker-0",instance="10.0.0.3:21212"}'
+        values: '0+1x20'
+      - series: 'aerolvm_edge_cert_reload_failures_total{namespace="cells",aerolvm_cluster="ok",aerolvm_component="worker",pod="ok-worker-0",instance="10.0.1.1:21212"}'
+        values: '0x5 1x15'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: AerolVMEdgeCertReloadFailing
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: AerolVMEdgeCertReloadFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              namespace: cells
+              aerolvm_cluster: prod
+            exp_annotations:
+              summary: "prod's edge does not take the new certificate"
+              description: "In cells/prod, Caddy refused the changed edge certificate 12 times in 15 minutes on at least one pod, so the edge still serves the one before. Most often the Secret's tls.key does not match its tls.crt. The pod's sandboxd log has Caddy's reason."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreloadfailing"
+
+  # A pod serves a certificate without the wildcard for 10 minutes: one
+  # alert for the cluster.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_names_missing{namespace="cells",aerolvm_cluster="prod",aerolvm_component="server",pod="prod-server-0",instance="10.0.0.1:21212"}'
+        values: '0x5 1x20'
+      - series: 'aerolvm_edge_cert_names_missing{namespace="cells",aerolvm_cluster="prod",aerolvm_component="worker",pod="prod-worker-0",instance="10.0.0.3:21212"}'
+        values: '0x25'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: AerolVMEdgeCertWrongNames
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: AerolVMEdgeCertWrongNames
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              namespace: cells
+              aerolvm_cluster: prod
+            exp_annotations:
+              summary: "prod's edge certificate does not name its domain"
+              description: "A pod of cells/prod serves an edge certificate that lacks 1 of the two names it needs: the domain and *.<domain>. Clients fail TLS on the names it lacks."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertwrongnames"

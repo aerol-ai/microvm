@@ -163,11 +163,34 @@ metadata:
   name: {{ .Values.cluster.name }}
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
-  {{- if include "aerolvm.edgeACMEDNS" . }}
+  {{- $dnsCheck := .Values.edge.dnsCheck | default dict }}
+  {{- $dnsCheckOff := eq (toString (dig "enabled" true $dnsCheck)) "false" }}
+  {{- if or (include "aerolvm.edgeACMEDNS" .) $dnsCheckOff $dnsCheck.nameservers $dnsCheck.alsoAccept $dnsCheck.nat64Prefixes }}
   annotations:
+    {{- if include "aerolvm.edgeACMEDNS" . }}
     # The acme-dns login (edge.acmeDNS): the operator writes cert-manager's
-    # account Secret from it.
+    # account Secret from it, and only for an https:// server unless
+    # allowInsecureHTTP says so.
     aerolvm.io/edge-acme-dns-login: {{ .Values.edge.acmeDNS.loginSecret | quote }}
+    aerolvm.io/edge-acme-dns-host: {{ .Values.edge.acmeDNS.host | quote }}
+    {{- if .Values.edge.acmeDNS.allowInsecureHTTP }}
+    aerolvm.io/edge-acme-dns-insecure: "true"
+    {{- end }}
+    {{- end }}
+    {{- /* edge.dnsCheck: the operator's DNS check and aerolvm k8s verify
+    read these (pkg/edgedns SettingsFrom). */}}
+    {{- if $dnsCheckOff }}
+    aerolvm.io/edge-dns-check: "off"
+    {{- end }}
+    {{- with $dnsCheck.nameservers }}
+    aerolvm.io/edge-dns-nameservers: {{ join "," . | quote }}
+    {{- end }}
+    {{- with $dnsCheck.alsoAccept }}
+    aerolvm.io/edge-dns-also-accept: {{ join "," . | quote }}
+    {{- end }}
+    {{- with $dnsCheck.nat64Prefixes }}
+    aerolvm.io/edge-dns-nat64-prefixes: {{ join "," . | quote }}
+    {{- end }}
   {{- end }}
 spec:
   version: {{ .Values.cluster.version | default .Chart.AppVersion | quote }}

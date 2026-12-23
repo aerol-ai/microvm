@@ -191,7 +191,9 @@ func TestKubernetesChartEdgeRecordsAndCertificates(t *testing.T) {
 			t.Errorf("Certificate %v", dig(cert, "spec"))
 		}
 		ac := docsOfKind(docs, "AerolCluster")[0]
-		if dig(ac, "metadata", "annotations", "aerolvm.io/edge-acme-dns-login") != "acme-login" || dig(ac, "spec", "edge", "tlsSecret") != "t-edge-tls" {
+		if dig(ac, "metadata", "annotations", "aerolvm.io/edge-acme-dns-login") != "acme-login" || dig(ac, "spec", "edge", "tlsSecret") != "t-edge-tls" ||
+			dig(ac, "metadata", "annotations", "aerolvm.io/edge-acme-dns-host") != "https://auth.acme-dns.example" ||
+			dig(ac, "metadata", "annotations", "aerolvm.io/edge-acme-dns-insecure") != nil {
 			t.Errorf("AerolCluster %v / %v", dig(ac, "metadata", "annotations"), dig(ac, "spec", "edge"))
 		}
 		// No DNS provider credential, and no login, is in the render: the
@@ -215,6 +217,52 @@ func TestKubernetesChartEdgeRecordsAndCertificates(t *testing.T) {
 			dig(acme, "externalAccountBinding", "keySecretRef", "name") != "zerossl-eab" ||
 			dig(acme, "externalAccountBinding", "keySecretRef", "key") != "secret" {
 			t.Errorf("Issuer with EAB %v", acme)
+		}
+	})
+
+	// review of #1940, P3-1: plain HTTP only when a lab says so.
+	t.Run("a lab's plain-HTTP acme-dns server", func(t *testing.T) {
+		docs, err := renderChart(t, root, helm, sets(edgeClusterSets, edgeOnSets, []string{
+			"edge.acmeDNS.host=http://acme-dns.edgelab", "edge.acmeDNS.loginSecret=acme-login", "edge.acmeDNS.allowInsecureHTTP=true"})...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ann := dig(docsOfKind(docs, "AerolCluster")[0], "metadata", "annotations")
+		if dig(ann, "aerolvm.io/edge-acme-dns-host") != "http://acme-dns.edgelab" || dig(ann, "aerolvm.io/edge-acme-dns-insecure") != "true" {
+			t.Errorf("AerolCluster annotations %v", ann)
+		}
+	})
+
+	// review of #1940, P2-2: the DNS check's settings reach the
+	// AerolCluster, and the defaults add nothing.
+	t.Run("the DNS check's settings", func(t *testing.T) {
+		docs, err := renderChart(t, root, helm, sets(edgeClusterSets, edgeOnSets, issuer, []string{
+			"edge.dnsCheck.enabled=false", "edge.dnsCheck.nameservers={1.1.1.1,tcp://10.0.0.2:53}",
+			"edge.dnsCheck.alsoAccept={10.0.0.0/8,internal-gw.elb.example}", "edge.dnsCheck.nat64Prefixes={2001:db8:64::/96}"})...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ann, _ := dig(docsOfKind(docs, "AerolCluster")[0], "metadata", "annotations").(map[string]any)
+		want := map[string]any{
+			"aerolvm.io/edge-dns-check":          "off",
+			"aerolvm.io/edge-dns-nameservers":    "1.1.1.1,tcp://10.0.0.2:53",
+			"aerolvm.io/edge-dns-also-accept":    "10.0.0.0/8,internal-gw.elb.example",
+			"aerolvm.io/edge-dns-nat64-prefixes": "2001:db8:64::/96",
+		}
+		if len(ann) != len(want) {
+			t.Errorf("AerolCluster annotations %v, want %v", ann, want)
+		}
+		for k, v := range want {
+			if ann[k] != v {
+				t.Errorf("annotation %s = %v, want %v", k, ann[k], v)
+			}
+		}
+		docs, err = renderChart(t, root, helm, sets(edgeClusterSets, edgeOnSets, issuer, []string{"edge.dnsCheck.enabled=true"})...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ann := dig(docsOfKind(docs, "AerolCluster")[0], "metadata", "annotations"); ann != nil {
+			t.Errorf("the default settings rendered annotations %v", ann)
 		}
 	})
 
@@ -248,6 +296,8 @@ func TestKubernetesChartEdgeRecordsAndCertificates(t *testing.T) {
 			{"acme-dns without its login", sets(edgeClusterSets, edgeOnSets, []string{"edge.acmeDNS.host=https://auth.acme-dns.example"}), "edge.acmeDNS needs loginSecret"},
 			{"acme-dns host without a scheme", sets(edgeClusterSets, edgeOnSets, []string{"edge.acmeDNS.host=auth.acme-dns.example", "edge.acmeDNS.loginSecret=l"}),
 				`edge.acmeDNS.host is "auth.acme-dns.example": give the acme-dns server's URL`},
+			{"a plain-HTTP acme-dns server", sets(edgeClusterSets, edgeOnSets, []string{"edge.acmeDNS.host=http://auth.acme-dns.example", "edge.acmeDNS.loginSecret=l"}),
+				`edge.acmeDNS.host is "http://auth.acme-dns.example", plain HTTP: the acme-dns login would cross the network unencrypted, and anyone on the path could get a certificate for *.` + edgeTestDomain + ` with it. Use https://, or set edge.acmeDNS.allowInsecureHTTP for a lab`},
 			{"half an external account binding", sets(edgeClusterSets, edgeOnSets, acmeDNSSets, []string{"edge.acmeDNS.externalAccountBinding.keyID=kid"}),
 				"edge.acmeDNS.externalAccountBinding needs both keyID and keySecret"},
 		} {
@@ -295,10 +345,10 @@ func TestKubernetesChartRendersEdgeAlerts(t *testing.T) {
 		want string
 	}{
 		{"edge off", monitoring, ""},
-		{"edge off, an edge alert disabled", sets(monitoring, []string{"monitoring.prometheusRule.disabledAlerts={SandboxdEdgeCertExpiring}"}), ""},
-		{"edge on", sets(monitoring, edge), "AerolVMEdgeDNSNotOnEdge,SandboxdEdgeCertExpiring"},
-		{"edge on, cluster mode", sets(edgeClusterSets, monitoring, []string{"monitoring.scrapeToken.existingSecret=s"}, edge), "AerolVMEdgeDNSNotOnEdge,SandboxdEdgeCertExpiring"},
-		{"edge on, the DNS alert disabled", sets(monitoring, edge, []string{"monitoring.prometheusRule.disabledAlerts={AerolVMEdgeDNSNotOnEdge}"}), "SandboxdEdgeCertExpiring"},
+		{"edge off, an edge alert disabled", sets(monitoring, []string{"monitoring.prometheusRule.disabledAlerts={AerolVMEdgeCertExpiring}"}), ""},
+		{"edge on", sets(monitoring, edge), "AerolVMEdgeDNSNotOnEdge,AerolVMEdgeCertExpiring,AerolVMEdgeCertReloadFailing,AerolVMEdgeCertWrongNames"},
+		{"edge on, cluster mode", sets(edgeClusterSets, monitoring, []string{"monitoring.scrapeToken.existingSecret=s"}, edge), "AerolVMEdgeDNSNotOnEdge,AerolVMEdgeCertExpiring,AerolVMEdgeCertReloadFailing,AerolVMEdgeCertWrongNames"},
+		{"edge on, the DNS alert disabled", sets(monitoring, edge, []string{"monitoring.prometheusRule.disabledAlerts={AerolVMEdgeDNSNotOnEdge}"}), "AerolVMEdgeCertExpiring,AerolVMEdgeCertReloadFailing,AerolVMEdgeCertWrongNames"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			docs, err := renderChart(t, root, helm, tc.sets...)

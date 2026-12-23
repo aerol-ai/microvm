@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -151,20 +152,30 @@ type fakeK8s struct {
 	released  []string
 	// The edge (k8s_edge_test.go): its Services by name, each Secret's
 	// tls.crt as kubectl's jsonpath prints it ("namespace/name"), what a
-	// Secret read fails with, and the DNS the edge check asks. Each
-	// AerolCluster ("namespace/name") is its acme-dns login annotation, as
-	// kubectl's jsonpath prints it; one not listed does not exist.
+	// Secret read fails with, the DNS the edge check asks, and what the
+	// edge serves at an address (nil: verify compares nothing). Each
+	// AerolCluster ("namespace/name") is its annotations, as
+	// kubectl's jsonpath prints them; one not listed does not exist.
 	edgeSvcs      map[string]string
 	secrets       map[string]string
 	secretErrs    map[string]error
 	resolver      edgedns.Resolver
 	aerolClusters map[string]string
+	served        func(addr, sni string) (*x509.Certificate, error)
 }
 
 // goodK8s is a clean single-mode install: every check passes.
 func goodK8s() *fakeK8s {
 	return &fakeK8s{pods: k8sGoodPods, apiIP: "10.96.0.1", policies: k8sGoodPolicies, dnsPods: k8sDNSPods, apiEndpoints: k8sAPIEndpoints,
 		namespaces: map[string]string{"aerolvm": k8sNamespaceLabelled("privileged")}, nodes: k8sGoodNodes, awsOut: k8sGoodIMDS}
+}
+
+// servedCert is f.served as k8sEnv.servedCert takes it; nil without one.
+func (f *fakeK8s) servedCert() func(context.Context, string, string) (*x509.Certificate, error) {
+	if f.served == nil {
+		return nil
+	}
+	return func(_ context.Context, addr, sni string) (*x509.Certificate, error) { return f.served(addr, sni) }
 }
 
 func (f *fakeK8s) env() k8sEnv {
@@ -176,7 +187,8 @@ func (f *fakeK8s) env() k8sEnv {
 		return []byte(fixture), nil
 	}
 	return k8sEnv{
-		resolver: f.resolver,
+		resolver:   f.resolver,
+		servedCert: f.servedCert(),
 		kubectl: func(_ context.Context, args ...string) ([]byte, error) {
 			f.kubectlCalls = append(f.kubectlCalls, strings.Join(args, " "))
 			switch {

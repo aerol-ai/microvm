@@ -40,6 +40,14 @@ const (
 	// WrongAddress: D or *.D points somewhere else, such as an old load
 	// balancer or a proxy in front of the edge.
 	WrongAddress = "WrongAddress"
+	// PrivateAnswer: D or *.D answers with private addresses while the
+	// load balancer is public, and nothing more is accepted: most likely a
+	// private zone for internal clients, so the check cannot tell.
+	PrivateAnswer = "PrivateAnswer"
+	// EdgeNameNotFound: the load balancer's own name does not resolve
+	// from this DNS (a DNS firewall, or a DNS cut off from the internet),
+	// so the check cannot tell.
+	EdgeNameNotFound = "EdgeNameNotFound"
 	// NoEdgeAddress: the load balancer has no address yet.
 	NoEdgeAddress = "NoEdgeAddress"
 	// LookupFailed: a lookup failed for a reason other than "no such
@@ -50,8 +58,8 @@ const (
 // Result is what the check found.
 type Result struct {
 	// Known is false when the check could not tell (NoEdgeAddress,
-	// LookupFailed). OK is true only when Known and both names point at
-	// the edge.
+	// LookupFailed, PrivateAnswer, EdgeNameNotFound). OK is true only when
+	// Known and both names point at the edge.
 	Known, OK bool
 	Reason    string
 	// Message names what to fix, in words a person acts on.
@@ -66,55 +74,98 @@ func ProbeLabel() string {
 	return "aerolvm-dns-check-" + hex.EncodeToString(b)
 }
 
+// Options fit the check to a DNS view that is not the plain public one.
+// The zero value checks against the load balancer alone.
+type Options struct {
+	// AlsoAccept are more answers that count as the edge: IP addresses,
+	// CIDRs, or host names whose addresses and CNAMEs count. They are for
+	// split horizon, where a private zone gives in-VPC clients an internal
+	// load balancer or a PrivateLink endpoint in front of the same edge.
+	// Once set, a private answer outside them is a known WrongAddress.
+	AlsoAccept []string
+	// NAT64 are DNS64 prefixes besides the well-known 64:ff9b::/96 (RFC
+	// 6052), which always counts. An address in one is compared by the
+	// IPv4 address it carries: a DNS64 resolver adds such an AAAA to
+	// every name that has only A records.
+	NAT64 []netip.Prefix
+}
+
+// wellKnownNAT64 is RFC 6052's well-known DNS64 prefix.
+var wellKnownNAT64 = netip.MustParsePrefix("64:ff9b::/96")
+
+// cgnat is RFC 6598's shared address space, private in practice.
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
 // Check resolves domain and probe.domain (probe from ProbeLabel; it stands
 // for *.domain) and compares both with edge, the load balancer's published
 // addresses: IP addresses, host names, or both, as a Service's
-// status.loadBalancer.ingress lists them.
+// status.loadBalancer.ingress lists them. At most one opts is read.
 //
 // A name passes when its CNAME chain ends at one of edge's host names, or
-// when every address it resolves to is one of the edge's. A proxy in front
-// (Cloudflare's orange cloud, for example) fails on purpose: it breaks SSH
-// and raw TCP ports, and sandbox traffic would leave the customer's cloud.
-func Check(ctx context.Context, r Resolver, domain string, edge []string, probe string) Result {
-	domain = canonName(domain)
-	if len(edge) == 0 {
-		return Result{Reason: NoEdgeAddress, Message: "the edge's load balancer has no address yet, so " + names(domain) + " cannot be checked"}
+// when every address it resolves to is one of the edge's (or accepted by
+// opts). A proxy in front (Cloudflare's orange cloud, for example) fails on
+// purpose: it breaks SSH and raw TCP ports, and sandbox traffic would leave
+// the customer's cloud.
+//
+// The check says it cannot tell, rather than blaming a record, when this
+// DNS cannot see the load balancer's own public name (a DNS firewall, or a
+// DNS cut off from the internet), and when a name answers with private
+// addresses while the load balancer is public and opts accepts nothing more
+// (most likely a private zone for internal clients).
+func Check(ctx context.Context, r Resolver, domain string, edge []string, probe string, opts ...Options) Result {
+	var o Options
+	if len(opts) > 0 {
+		o = opts[0]
 	}
-	want := map[string]bool{}
-	hosts := map[string]bool{}
-	var hostList, ipList, unresolved []string
+	domain = canonName(domain)
+	noEdge := Result{Reason: NoEdgeAddress, Message: "the edge's load balancer has no address yet, so " + names(domain) + " cannot be checked"}
+	nat64 := append([]netip.Prefix{wellKnownNAT64}, o.NAT64...)
+	lb := newAccepted(nat64)
+	var hostList, ipList, lbNotFound, lbFailed []string
 	for _, e := range edge {
 		e = strings.TrimSpace(e)
 		if e == "" {
 			continue
 		}
 		if a, err := netip.ParseAddr(e); err == nil {
-			want[a.Unmap().String()] = true
+			lb.add(a)
 			ipList = append(ipList, a.Unmap().String())
 			continue
 		}
 		h := canonName(e)
-		hosts[h] = true
 		hostList = append(hostList, h)
-		ips, err := r.LookupHost(ctx, rooted(h))
-		if err != nil {
-			unresolved = append(unresolved, fmt.Sprintf("%s (%v)", h, err))
-			continue
-		}
-		for _, ip := range ips {
-			if a, err := netip.ParseAddr(ip); err == nil {
-				want[a.Unmap().String()] = true
-			}
+		switch err := lb.addHost(ctx, r, h); {
+		case notFound(err):
+			lbNotFound = append(lbNotFound, h)
+		case err != nil:
+			lbFailed = append(lbFailed, fmt.Sprintf("%s (%v)", h, err))
 		}
 	}
-	if len(want) == 0 && len(hosts) == 0 {
-		return Result{Reason: NoEdgeAddress, Message: "the edge's load balancer has no address yet, so " + names(domain) + " cannot be checked"}
+	if len(hostList) == 0 && len(ipList) == 0 {
+		return noEdge
+	}
+	also := newAccepted(nat64)
+	for _, e := range o.AlsoAccept {
+		e = strings.TrimSpace(e)
+		if p, err := netip.ParsePrefix(e); err == nil {
+			also.prefixes = append(also.prefixes, p.Masked())
+		} else if a, err := netip.ParseAddr(e); err == nil {
+			also.add(a)
+		} else if e != "" {
+			// A name that does not resolve accepts nothing; its CNAME
+			// still counts.
+			_ = also.addHost(ctx, r, canonName(e))
+		}
 	}
 	target := describeEdge(hostList, ipList)
+	lbPublic := len(lb.addrs) > 0
+	for a := range lb.addrs {
+		lbPublic = lbPublic && !private(a)
+	}
 
-	var missing, wrong, failed []string
+	var missing, wrong, privateOnly, failed []string
 	for _, n := range []struct{ shown, lookup string }{{domain, domain}, {"*." + domain, probe + "." + domain}} {
-		if cname, err := r.LookupCNAME(ctx, rooted(n.lookup)); err == nil && hosts[canonName(cname)] {
+		if cname, err := r.LookupCNAME(ctx, rooted(n.lookup)); err == nil && (lb.hosts[canonName(cname)] || also.hosts[canonName(cname)]) {
 			continue
 		}
 		ips, err := r.LookupHost(ctx, rooted(n.lookup))
@@ -125,41 +176,163 @@ func Check(ctx context.Context, r Resolver, domain string, edge []string, probe 
 		case err != nil:
 			failed = append(failed, fmt.Sprintf("%s (%v)", n.shown, err))
 			continue
-		case len(want) == 0:
-			// The load balancer's own name did not resolve: there is
-			// nothing to compare the addresses with.
-			failed = append(failed, fmt.Sprintf("%s (the edge's load balancer %s)", n.shown, strings.Join(unresolved, ", ")))
-			continue
 		}
 		var off []string
+		allPrivate := true
 		for _, ip := range ips {
 			a, err := netip.ParseAddr(ip)
-			if err != nil || !want[a.Unmap().String()] {
-				off = append(off, ip)
+			if err == nil && (lb.has(a) || also.has(a)) {
+				continue
 			}
+			off = append(off, ip)
+			allPrivate = allPrivate && err == nil && private(lb.norm(a))
 		}
-		if len(off) > 0 {
+		switch {
+		case len(off) == 0:
+		case len(lb.addrs) == 0:
+			// Nothing to compare the addresses with: the load
+			// balancer's own name did not resolve.
+			failed = append(failed, n.shown)
+		case allPrivate && lbPublic && len(o.AlsoAccept) == 0:
 			sort.Strings(off)
-			wrong = append(wrong, fmt.Sprintf("%s points at %s", n.shown, strings.Join(off, ", ")))
+			privateOnly = append(privateOnly, fmt.Sprintf("%s resolves to %s", n.shown, strings.Join(off, ", ")))
+		default:
+			sort.Strings(off)
+			wrong = append(wrong, fmt.Sprintf("%s resolves to %s", n.shown, strings.Join(off, ", ")))
 		}
 	}
+	blind := len(lb.addrs) == 0 && len(lbNotFound) > 0 && len(lbFailed) == 0
 	switch {
-	case len(missing) > 0 || len(wrong) > 0:
-		res := Result{Known: true, Reason: NoRecord}
-		var parts []string
+	case len(missing) == 0 && len(wrong) == 0 && len(privateOnly) == 0 && len(failed) == 0:
+		return Result{Known: true, OK: true, Reason: OnEdge, Message: names(domain) + " point at the edge's load balancer (" + target + ")"}
+	case blind:
+		// A DNS firewall or a DNS cut off from the internet answers "no
+		// such name" for everything outside its list, the load
+		// balancer's own public name too: a missing record here says
+		// nothing.
+		return Result{Reason: EdgeNameNotFound, Message: fmt.Sprintf("the edge's load balancer name %s does not resolve from this DNS, so it cannot see public names (a DNS firewall, or a DNS cut off from the internet) and cannot tell whether %s point at the edge; set edge.dnsCheck.nameservers to a resolver that sees the public zone", strings.Join(lbNotFound, ", "), names(domain))}
+	case len(lb.addrs) == 0 && len(missing) == 0 && len(wrong) == 0:
+		why := strings.Join(lbFailed, ", ")
+		if why == "" {
+			why = strings.Join(hostList, ", ") + " (no addresses)"
+		}
+		return Result{Reason: LookupFailed, Message: fmt.Sprintf("cannot look up the edge's load balancer %s, so %s cannot be compared with it", why, strings.Join(failed, " and "))}
+	case len(wrong) > 0:
+		seen := strings.Join(wrong, "; ")
 		if len(missing) > 0 {
-			parts = append(parts, "no record for "+strings.Join(missing, " and "))
+			seen = "no record for " + strings.Join(missing, " and ") + "; " + seen
 		}
-		if len(wrong) > 0 {
-			res.Reason = WrongAddress
-			parts = append(parts, strings.Join(wrong, "; ")+", not at the edge: an old load balancer, or a proxy in front, which breaks SSH and TCP ports")
-		}
-		res.Message = fmt.Sprintf("%s; point %s at the edge's load balancer (%s)", strings.Join(parts, "; "), names(domain), target)
-		return res
-	case len(failed) > 0:
-		return Result{Reason: LookupFailed, Message: "cannot look up " + strings.Join(failed, ", ")}
+		// Say what was seen and what was expected, never "fix it": a
+		// record that differs from the load balancer may be right for
+		// internal clients.
+		return Result{Known: true, Reason: WrongAddress, Message: fmt.Sprintf("%s; expected the edge's load balancer, %s%s. If those addresses are not the edge (an old load balancer, or a proxy in front, which breaks SSH and TCP ports), point %s at the load balancer; if they reach the edge for some clients (a private zone, a PrivateLink endpoint), list them in edge.dnsCheck.alsoAccept", seen, target, lb.resolvedTo(), names(domain))}
+	case len(missing) > 0:
+		return Result{Known: true, Reason: NoRecord, Message: fmt.Sprintf("no record for %s; point %s at the edge's load balancer (%s)", strings.Join(missing, " and "), names(domain), target)}
+	case len(privateOnly) > 0:
+		return Result{Reason: PrivateAnswer, Message: fmt.Sprintf("%s: private addresses, while the edge's load balancer, %s, is public. This DNS most likely holds a private zone for internal clients, so the check cannot see the public records; set edge.dnsCheck.nameservers to a resolver that sees the public zone, or list the private addresses in edge.dnsCheck.alsoAccept to check them as the edge", strings.Join(privateOnly, "; "), target+lb.resolvedTo())}
 	}
-	return Result{Known: true, OK: true, Reason: OnEdge, Message: names(domain) + " point at the edge's load balancer (" + target + ")"}
+	return Result{Reason: LookupFailed, Message: "cannot look up " + strings.Join(failed, ", ")}
+}
+
+// accepted is a set of answers that count as the edge: addresses, CIDRs,
+// and host names (for CNAMEs). Each address is compared as norm leaves it.
+type accepted struct {
+	addrs    map[netip.Addr]bool
+	prefixes []netip.Prefix
+	hosts    map[string]bool
+	nat64    []netip.Prefix
+}
+
+func newAccepted(nat64 []netip.Prefix) *accepted {
+	return &accepted{addrs: map[netip.Addr]bool{}, hosts: map[string]bool{}, nat64: nat64}
+}
+
+func (s *accepted) add(a netip.Addr) { s.addrs[s.norm(a)] = true }
+
+// addHost accepts host h as a CNAME target, and the addresses it resolves
+// to now.
+func (s *accepted) addHost(ctx context.Context, r Resolver, h string) error {
+	s.hosts[h] = true
+	ips, err := r.LookupHost(ctx, rooted(h))
+	for _, ip := range ips {
+		if a, err := netip.ParseAddr(ip); err == nil {
+			s.add(a)
+		}
+	}
+	return err
+}
+
+func (s *accepted) has(a netip.Addr) bool {
+	a = s.norm(a)
+	if s.addrs[a] {
+		return true
+	}
+	for _, p := range s.prefixes {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// norm is a without IPv4 mapping, and the IPv4 address it carries when it
+// is in a DNS64 prefix.
+func (s *accepted) norm(a netip.Addr) netip.Addr {
+	a = a.Unmap()
+	for _, p := range s.nat64 {
+		if v4, ok := nat64Embedded(a, p); ok {
+			return v4
+		}
+	}
+	return a
+}
+
+// resolvedTo lists, for a message, the addresses the load balancer's names
+// resolved to.
+func (s *accepted) resolvedTo() string {
+	if len(s.hosts) == 0 || len(s.addrs) == 0 {
+		return ""
+	}
+	var out []string
+	for a := range s.addrs {
+		out = append(out, a.String())
+	}
+	sort.Strings(out)
+	return " (" + strings.Join(out, ", ") + ")"
+}
+
+// nat64Embedded is the IPv4 address that a carries under DNS64 prefix p,
+// laid out as RFC 6052 section 2.2 says for each prefix length: bits 64 to
+// 71 are skipped.
+func nat64Embedded(a netip.Addr, p netip.Prefix) (netip.Addr, bool) {
+	if !a.Is6() || !p.Addr().Is6() || !p.Contains(a) {
+		return netip.Addr{}, false
+	}
+	b := a.As16()
+	var at []int
+	switch p.Bits() {
+	case 32:
+		at = []int{4, 5, 6, 7}
+	case 40:
+		at = []int{5, 6, 7, 9}
+	case 48:
+		at = []int{6, 7, 9, 10}
+	case 56:
+		at = []int{7, 9, 10, 11}
+	case 64:
+		at = []int{9, 10, 11, 12}
+	case 96:
+		at = []int{12, 13, 14, 15}
+	default:
+		return netip.Addr{}, false
+	}
+	return netip.AddrFrom4([4]byte{b[at[0]], b[at[1]], b[at[2]], b[at[3]]}), true
+}
+
+// private reports an address no client on the internet reaches: RFC 1918,
+// unique local, shared (CGNAT), loopback and link-local.
+func private(a netip.Addr) bool {
+	return a.IsPrivate() || cgnat.Contains(a) || a.IsLoopback() || a.IsLinkLocalUnicast()
 }
 
 // The reasons CheckChallenge gives (and LookupFailed).
