@@ -281,24 +281,66 @@ func ranBeforePinning(c *v1.AerolCluster, reg, version string) bool {
 // it. Counted as running, a pre-list version with no saved digests had its
 // tag read and run, unchecked (review round 4, N1). A node that runs the
 // target says so in its own status. The one target that counts is that of
-// the rollout open when the operator first pinned (preListRolloutTarget).
+// the rollout open when the operator first pinned, while it stays open
+// (preListRolloutTarget).
 func versionsRunning(c *v1.AerolCluster, nodes []v1.AerolNode) []string {
 	return versionSet(nodes, c.Status.Version, preListRolloutTarget(c))
 }
 
-// preListRolloutTarget is the target of the rollout ranBeforePinning
-// names, while status.rollout still names that rollout and target; else
-// "". That rollout was ordered before the operator checked lists, and a
-// node whose turn came waits for its target's digests: not counted, a
-// target with no list stayed refused, and the upgrade never ended (review
-// round 5, R5-1). A rollback, or a rollout started after pinning, has
-// another ID or target, so it does not count (N1).
+// The pre-list rollout exception. A rollout open on the operator's first
+// pass with pinning on was ordered before the operator checked lists, and
+// the node whose turn came waits for its target's digests: not counted, a
+// target with no list stayed refused and the upgrade never ended (review
+// round 5, R5-1). So its target counts as running, but only for that one
+// stretch: from the first pass while the rollout stays open, with the
+// same ID and target. The first pass that sees anything else ends it for
+// good (endPreListRollout), so nothing the leader does later brings it
+// back. Three rounds of review each found one more path that kept it
+// alive (N1: a rollback's target; R6-1: a failed, stopped or restaged
+// rollout), so it is a lifetime now, not a list of cases.
+//
+// What status.rollout can show, from the leader's state and command tables
+// (internal/cluster/rollout_state.go), and what each does here:
+//
+//	staging, running, paused (open; same ID, target): counts
+//	staging -> running (all staged), running <-> paused (pause, resume): counts
+//	finalizing, finalizing -> finalizing (a migration failed): counts
+//	running -> done (all done): ends; done is not open, every node runs it
+//	done -> finalizing -> finalized (finalize, migrated): ended at done
+//	staging/running -> failed (stage or node failed): ends
+//	staging/running/paused -> stopped (stop): ends
+//	done/failed/stopped/paused -> rolling-back (rollback): ends; the
+//	  target is the previous version now
+//	rolling-back -> rolled-back, rolling-back -> failed: ended
+//	failed/stopped -> staging (apply the same target: a restage, same ID,
+//	  and forward again after a failed rollback): ended, stays ended
+//	rolled-back -> staging (apply the same target: a new ID): ends
+//	finalized/rolled-back/none -> staging (apply another target: a new
+//	  ID): ends
+//	no rollout in status: ends
+//
+// One gap stays: the operator sees status.rollout once a pass (30 s at
+// most). If it is down the whole time a rollout fails and is restaged, it
+// sees the same ID, target and an open state again; the leader's restage
+// count is not in the rollout API.
 func preListRolloutTarget(c *v1.AerolCluster) string {
 	seen, ro := c.Status.RanBeforePinning, c.Status.Rollout
-	if seen == nil || seen.RolloutID == "" || ro == nil || ro.ID != seen.RolloutID || ro.Target != seen.RolloutTarget {
+	if seen == nil || seen.RolloutID == "" || ro == nil || !rolloutActive(ro.State) ||
+		ro.ID != seen.RolloutID || ro.Target != seen.RolloutTarget {
 		return ""
 	}
 	return ro.Target
+}
+
+// endPreListRollout ends the pre-list rollout exception, for good, on the
+// first pass where it does not hold: ranBeforePinning loses the rollout's
+// ID and target, and nothing writes them again (recordRanBeforePinning
+// writes once). Its target stays in the versions, so digests saved while
+// it counted still serve a rollback to it.
+func endPreListRollout(c *v1.AerolCluster) {
+	if seen := c.Status.RanBeforePinning; seen != nil && seen.RolloutID != "" && preListRolloutTarget(c) == "" {
+		seen.RolloutID, seen.RolloutTarget = "", ""
+	}
 }
 
 // versionSet is the sorted set of versions, and of each node's
@@ -464,6 +506,9 @@ func (r *ClusterReconciler) pinReleaseImages(ctx context.Context, c *v1.AerolClu
 		// ran before, and a later spec change must not add to it.
 		recordRanBeforePinning(c, nodes, r.Pins.now())
 	}
+	// Every pass, pinning off too: a rollout that fails or stops while
+	// the operator runs tags only must not count once it pins again.
+	endPreListRollout(c)
 	if r.Pins == nil || !pinsDigests(c) {
 		// Records left would still pin pods (clusterImage), to digests
 		// nothing keeps current any more. The digests saved in

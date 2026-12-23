@@ -204,11 +204,53 @@ func (e *apiRefusal) Unwrap() error { return e.APIError }
 // return, so a.fail words it like every other verb's (including the "sign
 // in again" hint on a 401).
 func (a *app) callAPI(ctx context.Context, c *commonFlags, conn connection, method, path string, in, out any) error {
+	resp, raw, err := a.apiRequest(ctx, c, conn, method, path, in)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return refusalFrom(resp, raw)
+	}
+	if out == nil || resp.StatusCode == http.StatusNoContent {
+		return nil
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return fmt.Errorf("sandboxd sent an unreadable response: %w", err)
+	}
+	return nil
+}
+
+// refusalFrom is a non-2xx answer as the error the SDK would return.
+func refusalFrom(resp *http.Response, raw []byte) error {
+	var e models.ErrorResponse
+	_ = json.Unmarshal(raw, &e)
+	msg := strings.TrimSpace(e.Error)
+	if msg == "" {
+		msg = http.StatusText(resp.StatusCode)
+	}
+	apiErr := &microvm.APIError{StatusCode: resp.StatusCode, Code: e.Code, Message: msg}
+	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
+		apiErr.RetryAfter = time.Duration(s) * time.Second
+	}
+	if membershipPending(resp.StatusCode, raw) {
+		// As main's PR #1074 answers it for forwarded writes: unavailable
+		// for a moment, not a refusal of the caller.
+		apiErr.StatusCode, apiErr.Code, apiErr.Message, apiErr.RetryAfter = http.StatusServiceUnavailable, "unavailable", membershipPendingMessage, time.Second
+	}
+	return &apiRefusal{APIError: apiErr, body: e}
+}
+
+// apiRequest sends one request with the connection's token and returns the
+// answer whatever its status, with its body read (up to
+// maxTokenResponseBytes) and closed. callAPI turns it into callAPI's
+// errors; `support bundle` reads bodies that are not JSON (/v1/metrics)
+// and the body of a 503 from /ready.
+func (a *app) apiRequest(ctx context.Context, c *commonFlags, conn connection, method, path string, in any) (*http.Response, []byte, error) {
 	var body io.Reader
 	if in != nil {
 		raw, err := json.Marshal(in)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		body = bytes.NewReader(raw)
 	}
@@ -216,7 +258,7 @@ func (a *app) callAPI(ctx context.Context, c *commonFlags, conn connection, meth
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(conn.apiURL, "/")+path, body)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+conn.token)
 	req.Header.Set("Accept", "application/json")
@@ -229,36 +271,12 @@ func (a *app) callAPI(ctx context.Context, c *commonFlags, conn connection, meth
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes))
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		var e models.ErrorResponse
-		_ = json.Unmarshal(raw, &e)
-		msg := strings.TrimSpace(e.Error)
-		if msg == "" {
-			msg = http.StatusText(resp.StatusCode)
-		}
-		apiErr := &microvm.APIError{StatusCode: resp.StatusCode, Code: e.Code, Message: msg}
-		if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
-			apiErr.RetryAfter = time.Duration(s) * time.Second
-		}
-		if membershipPending(resp.StatusCode, raw) {
-			// As main's PR #1074 answers it for forwarded writes: unavailable
-			// for a moment, not a refusal of the caller.
-			apiErr.StatusCode, apiErr.Code, apiErr.Message, apiErr.RetryAfter = http.StatusServiceUnavailable, "unavailable", membershipPendingMessage, time.Second
-		}
-		return &apiRefusal{APIError: apiErr, body: e}
-	}
-	if out == nil || resp.StatusCode == http.StatusNoContent {
-		return nil
-	}
-	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("sandboxd sent an unreadable response: %w", err)
-	}
-	return nil
+	return resp, raw, nil
 }
