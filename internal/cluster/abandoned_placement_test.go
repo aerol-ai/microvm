@@ -555,6 +555,7 @@ func (c *refusingCellClient) AuthoritativePlacementsByIDs(context.Context, []str
 func TestDeleteAbandonedPlacementReadsARefusal(t *testing.T) {
 	refused := fmt.Errorf("%w: refused", ErrPeerProposalRefused)
 	linkDown := errors.New("link down")
+	noLeader := errors.New("no leader")
 	onDeleted := Placement{SandboxID: "sb", IncarnationID: "inc", OwnerNodeID: "wkr-deleted"}
 	orphaned := Placement{SandboxID: "sb", IncarnationID: "inc", OwnerState: PlacementOwnerStateOrphaned, OrphanedOwnerNodeID: "wkr-deleted"}
 	for _, tc := range []struct {
@@ -571,6 +572,9 @@ func TestDeleteAbandonedPlacementReadsARefusal(t *testing.T) {
 		{"refused, and the read fails", refused, nil, errors.New("no leader"), ErrPeerProposalRefused, 1},
 		{"refused, the owner moved, then refused again", refused, []map[string]Placement{{"sb": orphaned}, {"sb": orphaned}}, nil, ErrPeerProposalRefused, 2},
 		{"another error is not read back", linkDown, nil, errors.New("not read"), linkDown, 1},
+		// Not refused: the read decides, as on a server.
+		{"sent, and the read fails", nil, nil, noLeader, noLeader, 1},
+		{"sent, and the owner value keeps moving", nil, []map[string]Placement{{"sb": orphaned}}, nil, ErrPlacementNotAbandoned, abandonedDeleteAttempts},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &refusingCellClient{Noop: NewNoop("gw-1", "", ""), deleteErr: tc.deleteErr, reads: tc.reads, readErr: tc.readErr}
