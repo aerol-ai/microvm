@@ -136,6 +136,24 @@ func TestManagedRingTakesARotationStep(t *testing.T) {
 	}
 }
 
+// A key file that cannot be read or parsed leaves /health without a
+// wrapping, never a stale or made-up one.
+func TestNoteDataRingWrappingSkipsABadFile(t *testing.T) {
+	svc, _, _ := managedHarness(t)
+	dir := t.TempDir()
+	svc.cfg.CredentialKeyWrappedPath = filepath.Join(dir, "missing")
+	svc.noteDataRingWrapping()
+	bad := filepath.Join(dir, "bad")
+	if err := os.WriteFile(bad, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc.cfg.CredentialKeyWrappedPath = bad
+	svc.noteDataRingWrapping()
+	if got := svc.DataRingWrapping(); got != "" {
+		t.Fatalf("wrapping from a bad key file = %q", got)
+	}
+}
+
 // A node the operator does not manage rewraps its own file, as before,
 // and shows no wrapping on /health.
 func TestUnmanagedRingKeepsItsRewrap(t *testing.T) {
