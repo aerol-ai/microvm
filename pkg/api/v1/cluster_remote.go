@@ -63,8 +63,28 @@ func clusterSweepMembers(c cluster.Client) []cluster.Member {
 
 // templateInCatalog reports whether the replicated catalogue lists id. It
 // gates templateFromOwnWorkers, so an id nobody published costs one
-// catalogue read, never a fan-out.
+// catalogue read, never a fan-out. That read is a point lookup of id
+// (round 3 N4), not the whole catalogue: every miss of every caller pays
+// it. Templates have no tenant (models.Template has no owner), so their
+// catalogue's rows all sit under tenant "", and so does the lookup.
 func (h *handlers) templateInCatalog(r *http.Request, id string) bool {
+	page, ok := h.deps.Service.ClusterArtifactCatalog(r.Context(), cluster.ArtifactCatalogRequest{
+		Kind: cluster.ArtifactKindTemplate,
+		ID:   id,
+	})
+	if !ok {
+		return false
+	}
+	for _, row := range page.Rows {
+		if row.ID == id {
+			return true
+		}
+	}
+	if page.NextPageToken == "" {
+		return false
+	}
+	// Only a cell older than the point read answers with a cursor: it read
+	// no id and sent the walk's first page. Walk the rest, as before.
 	rows, _, ok := readClusterArtifactCatalog[*models.Template](r, h.deps.Service, cluster.ArtifactKindTemplate, "")
 	if !ok {
 		return false

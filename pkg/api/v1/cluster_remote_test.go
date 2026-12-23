@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -35,9 +36,12 @@ type remoteGatewayCluster struct {
 	worker  cluster.Member
 	catalog func() []*models.Template
 
-	mu        sync.Mutex
-	cellCalls []string
-	refused   []string
+	oldCell bool
+
+	mu           sync.Mutex
+	cellCalls    []string
+	refused      []string
+	catalogReads []cluster.ArtifactCatalogRequest
 }
 
 func (c *remoteGatewayCluster) OrchestratorRemote() bool { return c.remote }
@@ -93,16 +97,47 @@ func (c *remoteGatewayCluster) PeerDialMember(m cluster.Member) (*http.Client, s
 	return http.DefaultClient, c.worker.InternalURL, nil
 }
 
+// ArtifactCatalog is the cell's catalogue read: a point read when the
+// request names an id, else every row on one page. With oldCell it is a
+// cell from before the point read: it ignores the id and answers one row
+// per page, with a cursor.
 func (c *remoteGatewayCluster) ArtifactCatalog(_ context.Context, req cluster.ArtifactCatalogRequest) (cluster.ArtifactCatalogPage, error) {
+	c.mu.Lock()
+	c.catalogReads = append(c.catalogReads, req)
+	c.mu.Unlock()
 	page := cluster.ArtifactCatalogPage{Authoritative: true}
 	if req.Kind != cluster.ArtifactKindTemplate || c.catalog == nil {
 		return page, nil
 	}
-	for _, tpl := range c.catalog() {
+	tpls := c.catalog()
+	if c.oldCell {
+		at, _ := strconv.Atoi(req.PageToken)
+		if at < len(tpls) {
+			payload, _ := json.Marshal(tpls[at])
+			page.Rows = []cluster.ArtifactCatalogRow{{ID: tpls[at].ID, Payload: payload}}
+		}
+		if at+1 < len(tpls) {
+			page.NextPageToken = strconv.Itoa(at + 1)
+		}
+		return page, nil
+	}
+	for _, tpl := range tpls {
+		if req.ID != "" && tpl.ID != req.ID {
+			continue
+		}
 		payload, _ := json.Marshal(tpl)
 		page.Rows = append(page.Rows, cluster.ArtifactCatalogRow{ID: tpl.ID, Payload: payload})
 	}
 	return page, nil
+}
+
+// takeCatalogReads returns the catalogue reads so far and forgets them.
+func (c *remoteGatewayCluster) takeCatalogReads() []cluster.ArtifactCatalogRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	reads := c.catalogReads
+	c.catalogReads = nil
+	return reads
 }
 
 // remoteTemplateWorker is w-1: a Firecracker worker serving the template
@@ -299,6 +334,48 @@ func TestRemoteGatewayCataloguedTemplateNoWorkerHolds(t *testing.T) {
 	}
 	if calls := workerCalls(); len(calls) != 1 {
 		t.Fatalf("an unknown id reached the worker: %q", calls)
+	}
+}
+
+// Route-wall review round 3 N4: on a miss the gateway asks the cell's
+// catalogue about the one id, in one read, never walking the whole
+// catalogue. A cell from before the point read ignores the id and answers
+// a page with a cursor; the gateway then walks, as it used to, and gets
+// the same answers.
+func TestRemoteGatewayTemplateMissIsAPointRead(t *testing.T) {
+	worker, srv, _ := remoteTemplateWorker(t)
+	gw, fc := remoteTemplateGateway(t, true, worker, srv.URL)
+	fc.worker.Capacity.LocalTemplateCatalogInventoryKnown = false
+	fc.catalog = func() []*models.Template {
+		return []*models.Template{{ID: "tpl-a"}, {ID: "tpl-b"}, {ID: "tpl-ghost"}}
+	}
+	for _, tc := range []struct {
+		name    string
+		oldCell bool
+		id      string
+		code    int
+		reads   int
+	}{
+		{"catalogued", false, "tpl-ghost", http.StatusNotFound, 1},
+		{"not catalogued", false, "tpl-nobody", http.StatusServiceUnavailable, 1},
+		// One ignored point read, then the walk's three one-row pages.
+		{"catalogued, an old cell", true, "tpl-ghost", http.StatusNotFound, 4},
+		{"not catalogued, an old cell", true, "tpl-nobody", http.StatusServiceUnavailable, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc.oldCell = tc.oldCell
+			fc.takeCatalogReads()
+			if rr := serveGW(gw, http.MethodGet, "/v1/templates/"+tc.id, ""); rr.Code != tc.code {
+				t.Fatalf("= %d %s, want %d", rr.Code, rr.Body.String(), tc.code)
+			}
+			reads := fc.takeCatalogReads()
+			if len(reads) != tc.reads || reads[0].ID != tc.id || reads[0].Tenant != "" || reads[0].Kind != cluster.ArtifactKindTemplate {
+				t.Fatalf("catalogue reads = %+v, want %d, the first a point read of %s", reads, tc.reads, tc.id)
+			}
+		})
+	}
+	if got := fc.cellSaw(); len(got) != 0 {
+		t.Fatalf("calls aimed at the cell: %q", got)
 	}
 }
 
