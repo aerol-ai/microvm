@@ -280,9 +280,25 @@ func ranBeforePinning(c *v1.AerolCluster, reg, version string) bool {
 // holder of the admin token sets to another version before a node runs
 // it. Counted as running, a pre-list version with no saved digests had its
 // tag read and run, unchecked (review round 4, N1). A node that runs the
-// target says so in its own status.
+// target says so in its own status. The one target that counts is that of
+// the rollout open when the operator first pinned (preListRolloutTarget).
 func versionsRunning(c *v1.AerolCluster, nodes []v1.AerolNode) []string {
-	return versionSet(nodes, c.Status.Version)
+	return versionSet(nodes, c.Status.Version, preListRolloutTarget(c))
+}
+
+// preListRolloutTarget is the target of the rollout ranBeforePinning
+// names, while status.rollout still names that rollout and target; else
+// "". That rollout was ordered before the operator checked lists, and a
+// node whose turn came waits for its target's digests: not counted, a
+// target with no list stayed refused, and the upgrade never ended (review
+// round 5, R5-1). A rollback, or a rollout started after pinning, has
+// another ID or target, so it does not count (N1).
+func preListRolloutTarget(c *v1.AerolCluster) string {
+	seen, ro := c.Status.RanBeforePinning, c.Status.Rollout
+	if seen == nil || seen.RolloutID == "" || ro == nil || ro.ID != seen.RolloutID || ro.Target != seen.RolloutTarget {
+		return ""
+	}
+	return ro.Target
 }
 
 // versionSet is the sorted set of versions, and of each node's
@@ -308,21 +324,25 @@ func versionSet(nodes []v1.AerolNode, versions ...string) []string {
 // ran. A cluster that has not run yet (not bootstrapped, no status.version)
 // gets an empty record: whatever it runs later, it ran after the operator
 // pinned, so it is checked. A rollout's target counts here, only on this
-// first pass: the operator was not checking when it was ordered. Its
-// digests are saved only once a node runs it (versionsRunning).
+// first pass: the operator was not checking when it was ordered. An open
+// rollout is noted too, by ID and target: while it lasts, its target
+// counts as running (preListRolloutTarget), so its digests are saved.
 func recordRanBeforePinning(c *v1.AerolCluster, nodes []v1.AerolNode, now time.Time) {
 	if c.Status.RanBeforePinning != nil {
 		return
 	}
-	var versions []string
+	seen := &v1.VersionsSeen{Registry: releaseRegistry(c), Time: metav1.NewTime(now)}
 	if c.Status.Version != "" || meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped) {
 		var target string
-		if c.Status.Rollout != nil {
-			target = c.Status.Rollout.Target
+		if ro := c.Status.Rollout; ro != nil {
+			target = ro.Target
+			if ro.ID != "" && ro.Target != "" && rolloutActive(ro.State) {
+				seen.RolloutID, seen.RolloutTarget = ro.ID, ro.Target
+			}
 		}
-		versions = versionSet(nodes, c.Status.Version, target)
+		seen.Versions = versionSet(nodes, c.Status.Version, target)
 	}
-	c.Status.RanBeforePinning = &v1.VersionsSeen{Versions: versions, Registry: releaseRegistry(c), Time: metav1.NewTime(now)}
+	c.Status.RanBeforePinning = seen
 }
 
 // pin finds version's digests in c's registry and checks each one. They

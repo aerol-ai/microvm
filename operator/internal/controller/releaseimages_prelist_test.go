@@ -467,6 +467,103 @@ func TestRollbackTargetIsNotARunningVersion(t *testing.T) {
 	}
 }
 
+// Review round 5 (R5-1): the operator is upgraded while a rollout the old
+// operator started, to a release with no image list (every release before
+// signed lists), is open and no node runs its target yet: the old operator
+// marked the first node's turn but had not swapped its pod. With the target
+// not counted as running and no digests saved, the version was refused,
+// the node's pod waited for digests that never came, and the upgrade never
+// ended. The open rollout, saved in ranBeforePinning on the first pass,
+// counts while it lasts.
+func TestInFlightPreListUpgradeOrderedBeforeTheOperatorUpgrade(t *testing.T) {
+	ctx := context.Background()
+	c := bootstrapped(testCluster())
+	c.Spec.Version = "v0.7.2"
+	r, api, cl := clusterRig(t, c) // the old operator: no pins
+	reconcileCluster(t, r)
+	serveVersion(t, cl, "v0.7.2")
+	reconcileCluster(t, r)
+	updateCluster(t, cl, func(c *v1.AerolCluster) { c.Spec.Version = "v0.7.3" })
+	reconcileCluster(t, r)
+	if strings.Join(api.applied, ",") != "v0.7.3" {
+		t.Fatalf("applied = %v, want v0.7.3", api.applied)
+	}
+	api.rollout = &upgradewire.Rollout{ID: "r1", State: upgradewire.StateRunning, Direction: upgradewire.DirectionUpgrade,
+		TargetVersion: "v0.7.3", PreviousVersion: "v0.7.2", Nodes: []upgradewire.RolloutNode{
+			{NodeID: "prod-server-1", State: upgradewire.NodeUpgrading, Operator: true},
+			{NodeID: "prod-server-2", State: upgradewire.NodeStaged, Operator: true},
+		}}
+	reconcileCluster(t, r) // status.rollout = r1 to v0.7.3; prod-server-1's turn marked
+
+	// The operator upgrade: pinning and the list check on, by default.
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.2", "")
+	res.tag(testRegistry, "v0.7.3", "")
+	clk := newTestClock()
+	pins := &ImagePins{Resolver: res, Verifier: &fakeVerifier{noList: map[string]bool{"v0.7.2": true, "v0.7.3": true}}, Now: clk.now}
+	r.Pins = pins
+	got := reconcileCluster(t, r)
+	seen := got.Status.RanBeforePinning
+	if seen == nil || !slices.Contains(seen.Versions, "v0.7.3") || seen.RolloutID != "r1" || seen.RolloutTarget != "v0.7.3" {
+		t.Fatalf("ranBeforePinning = %+v, want v0.7.3 and the open rollout r1 to it", seen)
+	}
+	rec := releaseRecord(got, "v0.7.3")
+	if rec == nil || !rec.NoImageList || !pins.recordUsable(got, rec) {
+		t.Fatalf("the open upgrade to v0.7.3 is stuck: record %+v; conditions %+v", rec, got.Status.Conditions)
+	}
+	if (&NodeReconciler{Pins: pins}).awaitsDigests(got, "v0.7.3") {
+		t.Fatal("prod-server-1's pod waits for v0.7.3's digests")
+	}
+	if !maps.Equal(ranDigests(got, testRegistry, "v0.7.3"), rec.Digests) {
+		t.Fatalf("v0.7.3's digests not saved while its rollout ran: %+v", got.Status.RanBeforePinning)
+	}
+
+	// A node reports v0.7.3: it runs, and still heals once the rollout
+	// record is gone.
+	var s1 v1.AerolNode
+	if err := cl.Get(ctx, client.ObjectKey{Namespace: testNS, Name: "prod-server-1"}, &s1); err != nil {
+		t.Fatal(err)
+	}
+	s1.Status.Version = "v0.7.3"
+	if err := cl.Status().Update(ctx, &s1); err != nil {
+		t.Fatal(err)
+	}
+	clk.add(time.Hour)
+	got = reconcileCluster(t, r)
+	if rec := releaseRecord(got, "v0.7.3"); rec == nil || !pins.recordUsable(got, rec) {
+		t.Fatalf("with a node on v0.7.3 it does not heal: %+v", rec)
+	}
+}
+
+// The open rollout's target counts only while status.rollout names that
+// same rollout and target: a rollback of it (target back to the version
+// before) or a rollout started after pinning does not (N1).
+func TestPreListRolloutTarget(t *testing.T) {
+	seen := &v1.VersionsSeen{Versions: []string{"v0.7.2", "v0.7.3"}, RolloutID: "r1", RolloutTarget: "v0.7.3"}
+	for _, tc := range []struct {
+		name string
+		seen *v1.VersionsSeen
+		ro   *v1.RolloutStatus
+		want string
+	}{
+		{"the open rollout", seen, &v1.RolloutStatus{ID: "r1", State: upgradewire.StateRunning, Target: "v0.7.3"}, "v0.7.3"},
+		{"the same rollout, ended", seen, &v1.RolloutStatus{ID: "r1", State: upgradewire.StateFinalized, Target: "v0.7.3"}, "v0.7.3"},
+		{"rolled back", seen, &v1.RolloutStatus{ID: "r1", State: upgradewire.StateRollingBack, Target: "v0.7.2"}, ""},
+		{"a later rollout", seen, &v1.RolloutStatus{ID: "r2", State: upgradewire.StateRunning, Target: "v0.7.3"}, ""},
+		{"no rollout now", seen, nil, ""},
+		{"none open on the first pass", &v1.VersionsSeen{Versions: []string{"v0.7.2"}}, &v1.RolloutStatus{ID: "r1", Target: "v0.7.3"}, ""},
+		{"not recorded yet", nil, &v1.RolloutStatus{ID: "r1", Target: "v0.7.3"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testCluster()
+			c.Status.RanBeforePinning, c.Status.Rollout = tc.seen, tc.ro
+			if got := preListRolloutTarget(c); got != tc.want {
+				t.Fatalf("preListRolloutTarget = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // Review round 3 (P2): a brand-new cluster ran nothing. An AerolNode made
 // for it ahead of time (anyone who may write AerolNodes can, with any
 // annotation), plus spec.images.registry, must not give an old version the
@@ -540,6 +637,34 @@ func TestRecordRanBeforePinning(t *testing.T) {
 	recordRanBeforePinning(mid, []v1.AerolNode{mn}, now)
 	if got := mid.Status.RanBeforePinning; got == nil || !slices.Equal(got.Versions, []string{"v0.7.1"}) {
 		t.Fatalf("bootstrapped, nodes on v0.7.1: %+v", got)
+	}
+	// The rollout open on the first pass is noted by ID and target (review
+	// round 5); one that ended, or one in a cluster that never ran, is not.
+	for _, tc := range []struct {
+		name    string
+		ran     bool
+		state   string
+		wantID  string
+		wantVer []string
+	}{
+		{"open", true, upgradewire.StateRunning, "r1", []string{"v0.7.1", "v0.7.2"}},
+		{"ended", true, upgradewire.StateFinalized, "", []string{"v0.7.1", "v0.7.2"}},
+		{"never ran", false, upgradewire.StateRunning, "", nil},
+	} {
+		oc := testCluster()
+		if tc.ran {
+			oc.Status.Version = "v0.7.1"
+		}
+		oc.Status.Rollout = &v1.RolloutStatus{ID: "r1", State: tc.state, Target: "v0.7.2"}
+		recordRanBeforePinning(oc, nil, now)
+		got := oc.Status.RanBeforePinning
+		wantTarget := ""
+		if tc.wantID != "" {
+			wantTarget = "v0.7.2"
+		}
+		if got == nil || got.RolloutID != tc.wantID || got.RolloutTarget != wantTarget || !slices.Equal(got.Versions, tc.wantVer) {
+			t.Fatalf("%s rollout: %+v, want rollout %q to %q and versions %v", tc.name, got, tc.wantID, wantTarget, tc.wantVer)
+		}
 	}
 
 	never := bootstrapped(testCluster())
