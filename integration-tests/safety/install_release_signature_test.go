@@ -40,6 +40,54 @@ func TestInstallShReleaseKeysMatchTheNodes(t *testing.T) {
 	}
 }
 
+// installShVar is install.sh's top-level NAME='...' (it may span lines),
+// as a line to put in a test script.
+func installShVar(t *testing.T, name string) string {
+	t.Helper()
+	m := regexp.MustCompile(`(?s)\n` + name + `='([^']*)'\n`).FindStringSubmatch(installShSource(t))
+	if m == nil {
+		t.Fatalf("install.sh has no top-level %s='...'", name)
+	}
+	return name + "='" + m[1] + "'\n"
+}
+
+// The probe that tells a host whose OpenSSL cannot check Ed25519 (FIPS
+// mode) from a bad release signature (review P2-R1) must itself be a good
+// signature, checked here without OpenSSL, and never a release key's.
+func TestInstallShEd25519ProbeIsAGoodSignature(t *testing.T) {
+	val := func(name string) string {
+		s := strings.TrimSuffix(installShVar(t, name), "'\n")
+		return s[len(name)+2:]
+	}
+	b, _ := pem.Decode([]byte(val("ED25519_PROBE_KEY")))
+	if b == nil {
+		t.Fatal("ED25519_PROBE_KEY is not a PEM block")
+	}
+	key, err := x509.ParsePKIXPublicKey(b.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, ok := key.(ed25519.PublicKey)
+	if !ok {
+		t.Fatalf("ED25519_PROBE_KEY is a %T", key)
+	}
+	sig, err := base64.StdEncoding.DecodeString(val("ED25519_PROBE_SIGNATURE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// install.sh writes the message with printf '%s\n'.
+	if !ed25519.Verify(pub, []byte(val("ED25519_PROBE_MESSAGE")+"\n"), sig) {
+		t.Fatal("ED25519_PROBE_SIGNATURE does not verify: every host would skip the release signature check")
+	}
+	raw, err := os.ReadFile(filepath.Join("..", "..", "internal", "rootswap", "release-keys.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(publicKeyBlocks(t, raw), base64.StdEncoding.EncodeToString(b.Bytes)) {
+		t.Fatal("the probe key is a release key")
+	}
+}
+
 func publicKeyBlocks(t *testing.T, raw []byte) []string {
 	t.Helper()
 	var out []string
@@ -82,7 +130,8 @@ func TestInstallChecksTheChecksumsSignature(t *testing.T) {
 		t.Skip("curl not available")
 	}
 	funcs := installShFunction(t, installShSource(t), "download_mirror_on", "mirror_url_for", "release_mirror_path",
-		"fetch_checksums_signature", "openssl_checks_ed25519", "checksums_signature_note", "check_checksums_signature")
+		"fetch_checksums_signature", "openssl_checks_ed25519", "openssl_verifies_ed25519", "checksums_signature_note", "check_checksums_signature") +
+		installShVar(t, "ED25519_PROBE_KEY") + installShVar(t, "ED25519_PROBE_MESSAGE") + installShVar(t, "ED25519_PROBE_SIGNATURE")
 	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
 	pubB, privB, _ := ed25519.GenerateKey(rand.Reader)
 	checksums := []byte(strings.Repeat("a", 64) + "  sandboxd_linux_amd64\n" + strings.Repeat("a", 64) + "  v0.7.14_sandboxd_linux_amd64\n")
@@ -90,6 +139,17 @@ func TestInstallChecksTheChecksumsSignature(t *testing.T) {
 		return base64.StdEncoding.EncodeToString(ed25519.Sign(priv, data)) + "\n"
 	}
 	const oldOpenSSL = `openssl() { [[ "${1:-}" == version ]] && echo "LibreSSL 3.3.6"; }` + "\n"
+	// OpenSSL 3 in FIPS mode (RHEL with fips=1): Ed25519 is off, so every
+	// Ed25519 verify fails, a good signature too (review P2-R1). The rest
+	// is the host's openssl.
+	const fipsOpenSSL = `openssl() {
+	case "${1:-}" in
+	version) echo "OpenSSL 3.0.7 1 Nov 2022 (Library: OpenSSL 3.0.7 1 Nov 2022)" ;;
+	pkeyutl) echo "pkeyutl: Error initializing context: unsupported" >&2; return 1 ;;
+	*) command openssl "$@" ;;
+	esac
+}
+`
 	cases := []struct {
 		name     string
 		keys     string // RELEASE_PUBLIC_KEYS
@@ -122,6 +182,10 @@ func TestInstallChecksTheChecksumsSignature(t *testing.T) {
 			wantWarn: "the release publishes no checksums.txt.sig", curls: 0},
 		{name: "no OpenSSL 3", keys: pemPublicKey(t, pubA), sig: sig(privB, checksums), stubs: oldOpenSSL, wantPass: true,
 			wantWarn: "OpenSSL 3 or newer is not installed", wantSig: true, curls: 2},
+		// The release is fine; the host cannot check it. Before the probe,
+		// this refused every install and blamed the release.
+		{name: "OpenSSL 3 in FIPS mode", keys: pemPublicKey(t, pubA), sig: sig(privA, checksums), stubs: fipsOpenSSL, wantPass: true,
+			wantWarn: "this host's OpenSSL cannot check an Ed25519 signature", wantSig: true, curls: 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

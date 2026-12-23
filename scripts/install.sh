@@ -25,6 +25,16 @@ CHECKSUMS_SIG_NOTED="false"
 RELEASE_PUBLIC_KEYS='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAMgf89eeSq2QP6k8liLcrPQNQRaAXrQtHZ6zsOIayM2k=
 -----END PUBLIC KEY-----'
+# A known-good Ed25519 signature, of a throwaway key made once and dropped,
+# over ED25519_PROBE_MESSAGE (a line). If this host's openssl cannot verify
+# it, it cannot check any Ed25519 signature: a FIPS-mode OpenSSL 3 turns
+# Ed25519 off. Then a failed check of checksums.txt.sig says nothing about
+# the release, so it warns as with no OpenSSL 3 instead of refusing.
+ED25519_PROBE_KEY='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAeqZYlZC0BYY2fkbQzD5veK4yvGonSPRmQZPICe6HUDU=
+-----END PUBLIC KEY-----'
+ED25519_PROBE_MESSAGE='aerolvm ed25519 probe'
+ED25519_PROBE_SIGNATURE='uKI2gdeM2GZMzYhSf3iFsrBURUIWsA5PYgw8tPwq7OLWhJLQLqDLwYi9ggcjZAKgcWHIlmwXOpcmMneWrFN6DA=='
 # The root helper of --privilege-mode split, looked for beside sandboxd
 # (resolve_release_urls), with its .manifest and .sig.
 ROOTD_URL=""
@@ -1142,6 +1152,18 @@ openssl_checks_ed25519() {
 	[[ "$(openssl version 2>/dev/null)" =~ ^OpenSSL\ ([3-9]|[1-9][0-9]+)\. ]]
 }
 
+# openssl_verifies_ed25519 says this host's openssl verifies the known-good
+# signature ED25519_PROBE_SIGNATURE, with its files in <dir>: the same
+# command the release signature is checked with.
+openssl_verifies_ed25519() {
+	local dir="$1"
+	printf '%s\n' "$ED25519_PROBE_KEY" >"$dir/probe.pem" &&
+		printf '%s\n' "$ED25519_PROBE_MESSAGE" >"$dir/probe.msg" &&
+		printf '%s' "$ED25519_PROBE_SIGNATURE" | openssl base64 -d -A -out "$dir/probe.sig" 2>/dev/null &&
+		openssl pkeyutl -verify -pubin -inkey "$dir/probe.pem" -rawin \
+			-in "$dir/probe.msg" -sigfile "$dir/probe.sig" >/dev/null 2>&1
+}
+
 # checksums_signature_note prints, once a run, why checksums.txt's release
 # signature went unchecked.
 checksums_signature_note() {
@@ -1156,8 +1178,9 @@ checksums_signature_note() {
 # (internal/nodeupgrade signature.go), here for a fresh install too. A
 # signature that no release key made refuses the install. When there is
 # nothing to check with (a release from before signed checksums, a build
-# that is not a release, or no OpenSSL 3), it warns and goes on as installs
-# did before it: each file is still checked against checksums.txt.
+# that is not a release, no OpenSSL 3, or an OpenSSL that cannot check
+# Ed25519, as in FIPS mode), it warns and goes on as installs did before
+# it: each file is still checked against checksums.txt.
 check_checksums_signature() {
 	local dir="$1" work key ok="false"
 	if ! fetch_checksums_signature "$dir/checksums.txt.sig"; then
@@ -1169,6 +1192,11 @@ check_checksums_signature() {
 		return 0
 	fi
 	work="$(mktemp -d)"
+	if ! openssl_verifies_ed25519 "$work"; then
+		rm -rf "$work"
+		checksums_signature_note "this host's OpenSSL cannot check an Ed25519 signature (FIPS mode turns Ed25519 off), so the release signature on checksums.txt is not checked: the files are checked against checksums.txt, but who made it is not"
+		return 0
+	fi
 	if tr -d '\r\n' <"$dir/checksums.txt.sig" | openssl base64 -d -A -out "$work/signature" 2>/dev/null; then
 		printf '%s\n' "$RELEASE_PUBLIC_KEYS" | awk -v dir="$work" '
 			/-----BEGIN PUBLIC KEY-----/ { n++; f = dir "/key" n ".pem" }
