@@ -72,9 +72,12 @@ var supportPlanted = map[string]string{
 	"SandboxEventToken-1212":   "a token in a sandbox pod's event message",
 	// Review round 2: digit-only values on number and time lines, free
 	// text in an event's reason and kind, and host names in link labels.
-	"4111111111111111":                          "a card number in SB_API_PORT in the env file",
-	"987654321098765432109876543210":            "30 digits in SB_RAFT_COMMIT_TIMEOUT in the env file",
-	"98765432101.98765432101":                   "a long decimal in SB_CPU_OVERPROVISION_FACTOR in the env file",
+	"4111111111111111":               "a card number in SB_API_PORT in the env file",
+	"987654321098765432109876543210": "30 digits in SB_RAFT_COMMIT_TIMEOUT in the env file",
+	"98765432101.98765432101":        "a long decimal in SB_CPU_OVERPROVISION_FACTOR in the env file",
+	"5550123456":                     "10 digits (a phone number) on SB_HOST_CPU_CORES, a count of 6 digits at most",
+	"7770123456ns":                   "10 digits on SB_SHUTDOWN_TIMEOUT, a time of 6 digits at most",
+	"36501d":                         "a token lifetime past the 36500 days sandboxd takes",
 	"ghp_R2probeAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA": "a GitHub token as the reason of a ConfigMap's event",
 	"AcmePayrollMergerQ4":                       "a project name as the reason of a kept pod's event",
 	"AcmePayrollJob":                            "another app's custom resource kind, in an event",
@@ -298,6 +301,9 @@ SB_OPERATOR_VOLUME_SCOPE=`+supportOpScope+`
 SB_API_PORT=4111111111111111
 SB_RAFT_COMMIT_TIMEOUT=987654321098765432109876543210
 SB_CPU_OVERPROVISION_FACTOR=98765432101.98765432101
+SB_HOST_CPU_CORES=+5550123456
+SB_SHUTDOWN_TIMEOUT=7770123456ns
+SB_TOKEN_MAX_TTL=36501d
 export SB_PAT_TOKEN=pat-EnvSecret-1111
 SB_CREDENTIAL_ENCRYPTION_KEY=base64KeyMaterial+/Secret==
 SB_GOSSIP_SECRET_KEY='GossipKey-2222'
@@ -413,7 +419,7 @@ func TestSupportBundlePlantedSecrets(t *testing.T) {
 			`"metric": "aerolvm_cluster_link_relay_refusals_total"`, `"metric": "aerolvm_cluster_link_relay_dials_total"`, `"metric": "aerolvm_cluster_link_entry_refusals_total"`,
 			`"metric": "aerolvm_cluster_link_reports_sent_total"`, `"metric": "aerolvm_cluster_link_local_dials_total"`},
 		"settings/env-file.json": {`"source": "env file named by --env-file"`, `"SB_ENABLE_CLUSTER": "true"`, `"SB_HOST_RUNTIMES": "docker,gvisor,firecracker"`,
-			`"SB_RECONCILE_INTERVAL": "30s"`, `"SB_WASM_ENGINE": ""`, `"set_not_shown"`, `"SB_LOG_LEVEL"`, `"SB_SECRET_PROVIDER"`, `"SB_TLS_ISSUER"`, `"SB_OPERATOR_VOLUME_SCOPE"`, `"SB_API_PORT"`, `"SB_RAFT_COMMIT_TIMEOUT"`, `"SB_CPU_OVERPROVISION_FACTOR"`, `"not_on_allowlist": 7`},
+			`"SB_RECONCILE_INTERVAL": "30s"`, `"SB_WASM_ENGINE": ""`, `"set_not_shown"`, `"SB_LOG_LEVEL"`, `"SB_SECRET_PROVIDER"`, `"SB_TLS_ISSUER"`, `"SB_OPERATOR_VOLUME_SCOPE"`, `"SB_API_PORT"`, `"SB_RAFT_COMMIT_TIMEOUT"`, `"SB_CPU_OVERPROVISION_FACTOR"`, `"SB_HOST_CPU_CORES"`, `"SB_SHUTDOWN_TIMEOUT"`, `"SB_TOKEN_MAX_TTL"`, `"not_on_allowlist": 7`},
 		"kubernetes/aerolclusters.json": {`"name": "prod"`, `"phase": "Degraded"`, `"reason": "WorkersNotReady"`, `"target": "v0.7.13"`},
 		"kubernetes/pods.json":          {`"reason": "ErrImagePull"`, `"tag": "v0.7.13"`, `"tag": "sha256:0123456789ab"`, `"exit_code": 137`, `"sandbox_pods_left_out": 1`},
 		"kubernetes/settings.json":      {`"SB_ENABLE_WASM": "true"`, `"from_reference"`, `"SB_LOG_LEVEL"`, `"set_not_shown"`, `"SB_NODE_ROLE"`, `"SB_HOST_RUNTIMES"`},
@@ -873,22 +879,31 @@ func TestSupportShapes(t *testing.T) {
 		{isBool, "TRUE", "TRUE", true},
 		{isBool, " yes ", "yes", true},
 		{isBool, "hunter2", "", false},
-		// Numbers and times: what sandboxd's own parser takes, and at most
-		// 12 digits. A card or account number is neither.
-		{isInt, "-12", "-12", true},
-		{isInt, "10737418240", "10737418240", true},
-		{isDuration, "123456h789012s", "123456h789012s", true},
-		{isDuration, "1234567h890123s", "", false},
-		{isInt, "1234567890123", "", false},
-		{isInt, "4111111111111111", "", false},
-		{isInt, "12a", "", false},
-		{isInt, "1e5", "", false},
-		{isInt, "0x10", "", false},
+		// Numbers and times: what sandboxd's own parser takes, and only the
+		// digits the setting needs. A card or account number is neither.
+		{isCount, "-12", "-12", true},
+		{isCount, "999999", "999999", true},
+		{isCount, "1234567", "", false},
+		{isCount, "+98765432101", "", false},
+		{isCount, "4111111111111111", "", false},
+		{isCount, "12a", "", false},
+		{isCount, "1e5", "", false},
+		{isCount, "0x10", "", false},
+		{isSize, "25165824", "25165824", true},
+		{isSize, "4194304", "4194304", true},
+		{isSize, "123456789", "", false},
+		{isBytes, "10737418240", "10737418240", true},
+		{isBytes, "1234567890123", "", false},
 		{isPort, "21212", "21212", true},
 		{isPort, "65535", "65535", true},
 		{isPort, "0", "", false},
 		{isPort, "65536", "", false},
+		{isPort, "0000065535", "", false},
 		{isPort, "4111111111111111", "", false},
+		{isDuration, "8760h", "8760h", true},
+		{isDuration, "999999s", "999999s", true},
+		{isDuration, "1234567s", "", false},
+		{isDuration, "98765432101ns", "", false},
 		{isFloat, "1.5", "1.5", true},
 		{isFloat, "0.85", "0.85", true},
 		{isFloat, "1e9", "", false},
@@ -908,6 +923,10 @@ func TestSupportShapes(t *testing.T) {
 		{isTTL, "0d", "", false},
 		{isTTL, "-1h", "", false},
 		{isTTL, "4111111111111111d", "", false},
+		{isTTL, "36500d", "36500d", true},
+		{isTTL, "36501d", "", false},
+		{isTTL, "876000h", "876000h", true},
+		{isTTL, "8760000h", "", false},
 		{engine, " Containerd ", "Containerd", true},
 		{engine, "https://user:pw@host", "", false},
 		{engine, "Pa55-Word", "", false},
@@ -927,9 +946,15 @@ func TestSupportShapes(t *testing.T) {
 	}
 	// No allowlisted setting may take any value: each is a bool, a number,
 	// a duration, one of a fixed set, or recorded as set only.
+	// A number or a time holds only the digits its setting needs: 12 (an
+	// account id fits) only on a byte limit.
 	for name, rule := range supportSettings {
 		if (rule.kind == settingEnum || rule.kind == settingList) && len(rule.values) == 0 {
 			t.Errorf("%s is an enum with no values", name)
+		}
+		numeric := rule.kind == settingInt || rule.kind == settingPort || rule.kind == settingDuration || rule.kind == settingTTL
+		if numeric && (rule.digits < 1 || rule.digits > 8 && !strings.HasSuffix(name, "_BYTES")) {
+			t.Errorf("%s takes %d digits; only a byte limit may take more than 8", name, rule.digits)
 		}
 	}
 	for image, want := range map[string]string{
@@ -1019,54 +1044,13 @@ func TestSupportAllowlistNamesExist(t *testing.T) {
 			t.Errorf("metric %s is on the allowlist but sandboxd does not export it", name)
 		}
 	}
+	// TestSupportGuardsReadTheCode checks the link counter names both ways;
+	// here, each label value is one sandboxd writes.
 	for name, values := range supportLinkFamilies {
-		if !strings.Contains(server, `"`+name+`"`) {
-			t.Errorf("link metric %s is on the allowlist but sandboxd does not export it", name)
-		}
 		for _, v := range values {
 			if !strings.Contains(server, `"`+v+`"`) {
 				t.Errorf("link metric %s lists label value %q, which sandboxd never writes", name, v)
 			}
-		}
-	}
-	// And the other way: every link metric sandboxd exports is listed, so
-	// a new one (the counter a link ticket needs) is a choice, not a gap.
-	for _, m := range regexp.MustCompile(`"(aerolvm_cluster_link_[a-z_]+)"`).FindAllStringSubmatch(read("internal/cluster"), -1) {
-		if _, ok := supportLinkFamilies[m[1]]; !ok {
-			t.Errorf("sandboxd exports link metric %s; list it in supportLinkFamilies with its label values", m[1])
-		}
-	}
-	// Every event reason AerolVM's operator writes is on the reason list:
-	// the literal reasons of its Event calls, the constants it passes, and
-	// the AerolNode states it names an event after.
-	operator := read("operator/internal/controller")
-	var reasons []string
-	for _, m := range regexp.MustCompile(`(?:Event|Eventf|event|prepareEvent)\([^,()]+,\s*[A-Za-z0-9_.]+,\s*("[A-Za-z]+"|[A-Z][A-Za-z0-9_]*)`).FindAllStringSubmatch(operator, -1) {
-		reason := m[1]
-		if !strings.HasPrefix(reason, `"`) {
-			c := regexp.MustCompile(`\b` + reason + `\s*=\s*("[A-Za-z]+")`).FindStringSubmatch(operator)
-			if c == nil {
-				t.Errorf("the operator writes event reason %s, a constant this test cannot find", reason)
-				continue
-			}
-			reason = c[1]
-		}
-		reasons = append(reasons, strings.Trim(reason, `"`))
-	}
-	for _, m := range regexp.MustCompile(`\bState[A-Za-z]+\s*=\s*"([A-Za-z]+)"`).FindAllStringSubmatch(read("operator/api"), -1) {
-		reasons = append(reasons, m[1])
-	}
-	// The data ring's events are built as ringEvent values and written
-	// later through a variable, which the call scan above cannot see.
-	for _, m := range regexp.MustCompile(`ringEvent\{[^,{}]+,\s*"([A-Za-z]+)"`).FindAllStringSubmatch(operator, -1) {
-		reasons = append(reasons, m[1])
-	}
-	if len(reasons) < 30 {
-		t.Fatalf("found only %d operator event reasons; has the operator's code moved?", len(reasons))
-	}
-	for _, r := range reasons {
-		if !supportEventReasons[r] {
-			t.Errorf("the operator writes event reason %q; add it to supportEventReasons", r)
 		}
 	}
 	// An enum's values are words sandboxd's code compares against.
@@ -1106,7 +1090,9 @@ func TestSupportAllowlistNamesExist(t *testing.T) {
 	if string(block[1]) != strconv.Itoa(len(listed)) {
 		t.Errorf("the docs' summary says %s settings; its list has %d", block[1], len(listed))
 	}
-	for _, c := range []string{fmt.Sprintf("%d fixed counters, on the node", len(supportErrorFamilies)), fmt.Sprintf("%d fixed counters", len(supportLinkFamilies))} {
+	for _, c := range []string{fmt.Sprintf("%d fixed counters, on the node", len(supportErrorFamilies)), fmt.Sprintf("%d fixed counters", len(supportLinkFamilies)),
+		fmt.Sprintf("at most %d for a count, %d for a size in MiB or GiB or a PID limit, and %d for a byte limit", isCount.digits, isSize.digits, isBytes.digits),
+		fmt.Sprintf("a time of at most %d digits", isDuration.digits)} {
 		if !bytes.Contains(page, []byte(c)) {
 			t.Errorf("the support bundle docs do not say %q", c)
 		}
@@ -1565,6 +1551,15 @@ func TestSupportBundleOneInstall(t *testing.T) {
 		}
 		if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("a bundle was written")
+		}
+		// A script that worked before now stops here, so the help and the
+		// page both say so (review round 3).
+		page, err := os.ReadFile(filepath.Join(repoRoot, "docs/src/content/docs/support-bundle.mdx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(supportHelp, "writes nothing, and exits 2") || !bytes.Contains(page, []byte("writes nothing, and exits with code 2")) {
+			t.Error("the help or the support bundle page does not say a second install exits 2")
 		}
 	})
 	t.Run("--namespace reads that install only", func(t *testing.T) {

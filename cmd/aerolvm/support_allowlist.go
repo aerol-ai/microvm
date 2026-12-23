@@ -24,7 +24,7 @@ import (
 // a hex key pasted on the wrong line of an env file is not one of a
 // setting's known values, so it stays home. A number or a time is checked
 // with the parser sandboxd reads it with, never only by its shape, and has
-// at most supportMaxDigits digits: a card or account number is not a value
+// at most its rule's digits: a card or account number is not a value
 // sandboxd could use, so it stays home too.
 type settingKind int
 
@@ -53,27 +53,35 @@ const (
 	settingPresence
 )
 
-// settingRule is a setting's kind, and for an enum or a list its values.
+// settingRule is a setting's kind, for an enum or a list its values, and
+// for a number or a time the most digits it may hold.
 type settingRule struct {
 	kind   settingKind
 	values []string
+	digits int
 }
 
+// Each number or time holds only the digits its setting needs, so a long
+// number pasted on the wrong line (a card, an account id of 12 digits)
+// stays home on every line but a byte limit.
 var (
-	isBool     = settingRule{kind: settingBool}
-	isInt      = settingRule{kind: settingInt}
-	isPort     = settingRule{kind: settingPort}
-	isFloat    = settingRule{kind: settingFloat}
-	isDuration = settingRule{kind: settingDuration}
-	isTTL      = settingRule{kind: settingTTL}
+	isBool = settingRule{kind: settingBool}
+	// isCount is a count, a concurrency or a whole number of seconds or
+	// minutes: 999999 is far past any real one.
+	isCount = settingRule{kind: settingInt, digits: 6}
+	// isSize is a size in MiB or GiB, or a PID limit: a host of 24 TiB is
+	// 8 digits in MiB, and Linux allows at most 4194304 PIDs.
+	isSize = settingRule{kind: settingInt, digits: 8}
+	// isBytes is a byte limit: 10 GiB is 11 digits.
+	isBytes = settingRule{kind: settingInt, digits: 12}
+	isPort  = settingRule{kind: settingPort, digits: 5}
+	isFloat = settingRule{kind: settingFloat}
+	// isDuration and isTTL are times: 8760h is a year, and 36500d is the
+	// longest token lifetime sandboxd takes.
+	isDuration = settingRule{kind: settingDuration, digits: 6}
+	isTTL      = settingRule{kind: settingTTL, digits: 6}
 	isSet      = settingRule{kind: settingPresence}
 )
-
-// supportMaxDigits is the most digits a copied number or time may hold.
-// The biggest real value is a byte limit (10 GiB is 11 digits); a card
-// or account number pasted on the wrong line is longer, or is not a
-// value sandboxd takes.
-const supportMaxDigits = 12
 
 // oneOf is an enum setting with these lower-case values.
 func oneOf(values ...string) settingRule { return settingRule{kind: settingEnum, values: values} }
@@ -119,10 +127,10 @@ var supportSettings = map[string]settingRule{
 	"SB_KUBEPOD_EGRESS_ENFORCED": isBool,
 
 	// Sizes and overcommit.
-	"SB_HOST_CPU_CORES":                        isInt,
-	"SB_HOST_MEMORY_MB":                        isInt,
-	"SB_HOST_DISK_GB":                          isInt,
-	"SB_HOST_GPU_COUNT":                        isInt,
+	"SB_HOST_CPU_CORES":                        isCount,
+	"SB_HOST_MEMORY_MB":                        isSize,
+	"SB_HOST_DISK_GB":                          isSize,
+	"SB_HOST_GPU_COUNT":                        isCount,
 	"SB_CPU_OVERPROVISION_FACTOR":              isFloat,
 	"SB_MEMORY_OVERPROVISION_FACTOR":           isFloat,
 	"SB_CPU_RESERVATION_RATIO":                 isFloat,
@@ -130,39 +138,39 @@ var supportSettings = map[string]settingRule{
 	"SB_DISK_RESERVATION_RATIO":                isFloat,
 	"SB_DISK_FLOOR_RATIO":                      isFloat,
 	"SB_MEMORY_FLOOR_RATIO":                    isFloat,
-	"SB_SANDBOX_PIDS_LIMIT":                    isInt,
+	"SB_SANDBOX_PIDS_LIMIT":                    isSize,
 	"SB_RESOURCE_LIMITS_DISABLED":              isBool,
 	"SB_API_PORT":                              isPort,
 	"SB_TOOLBOX_PORT":                          isPort,
 	"SB_L4_PORT_RANGE_START":                   isPort,
 	"SB_L4_PORT_RANGE_END":                     isPort,
-	"SB_EXEC_OUTPUT_DEFAULT_BYTES":             isInt,
-	"SB_EXEC_OUTPUT_MAX_BYTES":                 isInt,
-	"SB_UPLOAD_MAX_BYTES":                      isInt,
-	"SB_API_LIST_MAX_INFLIGHT":                 isInt,
-	"SB_API_LIST_MAX_INFLIGHT_PER_TENANT":      isInt,
-	"SB_IMAGE_PULL_MAX_CONCURRENT":             isInt,
-	"SB_WAKE_START_CONCURRENCY":                isInt,
-	"SB_CLUSTER_CREATE_MAX_PENDING_PER_WORKER": isInt,
-	"SB_CLUSTER_MAX_AUTO_VOTERS":               isInt,
+	"SB_EXEC_OUTPUT_DEFAULT_BYTES":             isBytes,
+	"SB_EXEC_OUTPUT_MAX_BYTES":                 isBytes,
+	"SB_UPLOAD_MAX_BYTES":                      isBytes,
+	"SB_API_LIST_MAX_INFLIGHT":                 isCount,
+	"SB_API_LIST_MAX_INFLIGHT_PER_TENANT":      isCount,
+	"SB_IMAGE_PULL_MAX_CONCURRENT":             isCount,
+	"SB_WAKE_START_CONCURRENCY":                isCount,
+	"SB_CLUSTER_CREATE_MAX_PENDING_PER_WORKER": isCount,
+	"SB_CLUSTER_MAX_AUTO_VOTERS":               isCount,
 
 	// Warm pools.
 	"SB_DOCKER_POOL_ENABLED":                  isBool,
-	"SB_DOCKER_POOL_DEPTH":                    isInt,
+	"SB_DOCKER_POOL_DEPTH":                    isCount,
 	"SB_DOCKER_NETNS_POOL_ENABLED":            isBool,
 	"SB_DOCKER_READY_SOCKET_ENABLED":          isBool,
 	"SB_CONTAINERD_POOL_ENABLED":              isBool,
-	"SB_CONTAINERD_POOL_DEPTH":                isInt,
+	"SB_CONTAINERD_POOL_DEPTH":                isCount,
 	"SB_CONTAINERD_NATIVE_NETNS_POOL_ENABLED": isBool,
 	"SB_KUBEPOD_POOL_ENABLED":                 isBool,
-	"SB_KUBEPOD_POOL_DEPTH":                   isInt,
+	"SB_KUBEPOD_POOL_DEPTH":                   isCount,
 	"SB_WASM_POOL_ENABLED":                    isBool,
-	"SB_WASM_POOL_DEPTH_DEFAULT":              isInt,
+	"SB_WASM_POOL_DEPTH_DEFAULT":              isCount,
 	"SB_WASM_RESIDENT_HOST_ENABLED":           isBool,
 	"SB_WASM_ENGINE":                          oneOf("wazero", "wasmtime"),
-	"SB_WASM_MAX_INSTANCES":                   isInt,
+	"SB_WASM_MAX_INSTANCES":                   isCount,
 	"SB_ISOLATE_POOL_ENABLED":                 isBool,
-	"SB_ISOLATE_POOL_DEPTH_DEFAULT":           isInt,
+	"SB_ISOLATE_POOL_DEPTH_DEFAULT":           isCount,
 	"SB_ISOLATE_SECCOMP_MODE":                 oneOf("enforce", "audit", "off"),
 	"SB_ISOLATE_GROUP_GRANULARITY":            oneOf("per-tenant", "per-sandbox"),
 
@@ -175,10 +183,10 @@ var supportSettings = map[string]settingRule{
 	"SB_FIRECRACKER_SNAPSHOT_ENABLED":       isBool,
 	"SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE":   oneOf("once", "always"),
 	"SB_FIRECRACKER_VMM_POOL_ENABLED":       isBool,
-	"SB_FIRECRACKER_VMM_POOL_DEPTH_DEFAULT": isInt,
-	"SB_FIRECRACKER_TAP_POOL_SIZE":          isInt,
-	"SB_FIRECRACKER_TEMPLATE_VCPU":          isInt,
-	"SB_FIRECRACKER_TEMPLATE_MEMORY_MB":     isInt,
+	"SB_FIRECRACKER_VMM_POOL_DEPTH_DEFAULT": isCount,
+	"SB_FIRECRACKER_TAP_POOL_SIZE":          isCount,
+	"SB_FIRECRACKER_TEMPLATE_VCPU":          isCount,
+	"SB_FIRECRACKER_TEMPLATE_MEMORY_MB":     isSize,
 	"SB_FIRECRACKER_RSS_WATERMARK_RATIO":    isFloat,
 	"SB_FIRECRACKER_HANDSHAKE_TIMEOUT":      isDuration,
 
@@ -231,8 +239,8 @@ var supportSettings = map[string]settingRule{
 	"SB_SANDBOX_TOKEN_MAX_TTL":       isTTL,
 	"SB_DEFAULT_DESTROY_IF_IDLE_FOR": isDuration,
 	"SB_MAX_AGE":                     isDuration,
-	"SB_CREATE_TIMEOUT_SEC":          isInt,
-	"SB_IDLE_TIMEOUT_MIN":            isInt,
+	"SB_CREATE_TIMEOUT_SEC":          isCount,
+	"SB_IDLE_TIMEOUT_MIN":            isCount,
 }
 
 // settingFloatShape is a plain decimal. It only narrows what
@@ -269,7 +277,7 @@ func settingValue(rule settingRule, value string) (string, bool) {
 		return "", false
 	}
 	known := func(values []string, v string) bool { return slices.Contains(values, strings.ToLower(v)) }
-	short := settingDigits(value) <= supportMaxDigits
+	short := settingDigits(value) <= rule.digits
 	switch rule.kind {
 	case settingBool:
 		return keep(known(settingBoolWords, value))
