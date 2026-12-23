@@ -104,7 +104,7 @@ func TestUpgradeRefusesFilesTheReleaseDidNotSign(t *testing.T) {
 		}, "checksums.txt.sig is not in"},
 		{"no checksums.txt", func(t *testing.T, r *rig, req *Request) {
 			_ = os.Remove(filepath.Join(req.From, releasesig.ChecksumsName))
-		}, "checksums.txt is not in"},
+		}, "an aerolvm from before them that sent the files (use a newer aerolvm)"},
 		{"another key", func(t *testing.T, r *rig, req *Request) {
 			raw := []byte(readFile(t, filepath.Join(req.From, releasesig.ChecksumsName)))
 			writeFile(t, filepath.Join(req.From, releasesig.ChecksumsSigName), signWith(t, otherPriv, raw))

@@ -169,7 +169,11 @@ func (u *Upgrader) readReleaseFile(ctx context.Context, req Request, name string
 		from = filepath.Join(req.From, name)
 		r, err = os.Open(from)
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, from, fmt.Errorf("%s is not in %s: a release from before signed checksums, or a build that is not a release "+
+			// An aerolvm from before signed checksums sends the files with
+			// no signature, so the folder lacks them too: the fix there is a
+			// newer aerolvm, not a switch that turns the check off.
+			return nil, from, fmt.Errorf("%s is not in %s: a release from before signed checksums, an aerolvm from before them that sent the files "+
+				"(use a newer aerolvm), or a build that is not a release "+
 				"(for a dev or test build: sudo sandboxd upgrade node --allow-unsigned on the node, or SB_UPGRADE_ALLOW_UNSIGNED=true in its env file)", name, req.From)
 		}
 	} else {
