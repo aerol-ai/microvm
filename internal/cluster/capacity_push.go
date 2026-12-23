@@ -16,9 +16,11 @@ package cluster
 // pullsCapacity is the one choice of feed. A node at a link address is
 // pushed: the sweep skips it, and only such nodes push (startAgentLink
 // starts the push with SB_CLUSTER_ORCHESTRATOR=remote). Every other node
-// is pulled, as before. The leader's on-demand fetch
-// (capacity_lease_ondemand.go) still reads either kind, to fill the gap
-// right after a leader change.
+// is pulled, as before, by the sweep and by the leader's on-demand fetch
+// (capacity_lease_ondemand.go). A pushed node is never pulled: its
+// /v1/capacity refuses an orchestrator node (the data-route wall, Phase
+// 4 d), and it needs no pull after a leader change, since it pushes to
+// every orchestrator node, followers too.
 //
 // The mark. A pulled snapshot clears the unreported load this server
 // recorded before it sent the request (capacity_unreported.go). A pushed
