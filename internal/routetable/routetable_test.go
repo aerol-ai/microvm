@@ -2,6 +2,7 @@ package routetable
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -76,5 +77,13 @@ func TestCommandRows(t *testing.T) {
 	row := command("rollout steps")
 	if !row.Allows(Orchestrator) || !row.Allows(Peer) || row.Allows(Customer) || row.Why != "rollout steps" || row.SandboxData || row.ActionLog {
 		t.Fatalf("command() = %+v", row)
+	}
+	// The upgrade writes run what the leader names until signed checksums
+	// land (route-wall review P1-3), so their rows keep that dependency in
+	// sight of anyone who reads the allow-list.
+	for _, p := range []string{"POST /v1/cluster/nodes/{id}/upgrade", "POST /v1/cluster/internal/upgrade-prepare"} {
+		if row, ok := Lookup(API, p); !ok || !row.Allows(Orchestrator) || !strings.Contains(row.Why, "PR #1934") {
+			t.Fatalf("%s = %+v, %v; want a command row naming PR #1934", p, row, ok)
+		}
 	}
 }

@@ -379,10 +379,16 @@ var apiRows = map[string]Row{
 	// Cell-to-node commands (5.3): the only routes an orchestrator node
 	// may call on a remote-mode node. Each handler also checks that the
 	// caller is a server (and, for move, the leader).
-	"POST /v1/cluster/nodes/{id}/upgrade":       command("rollout steps: the leader tells this node to upgrade"),
+	//
+	// The two upgrade writes run what the leader names: today only the
+	// root helper's signature is checked, and sandboxd and release.json
+	// by the hashes the leader sends, so the cell could install a sandboxd
+	// of its own. Phase 0 item 1 (PR #1934, signed checksums) closes that;
+	// the wall's exit (4d) depends on it.
+	"POST /v1/cluster/nodes/{id}/upgrade":       command("rollout steps: the leader tells this node to upgrade; safe from the cell only with signed checksums (PR #1934)"),
 	"GET /v1/cluster/nodes/{id}/upgrade":        command("rollout steps: the leader reads this node's upgrade state"),
 	"POST /v1/cluster/nodes/{id}/move":          command("evacuate: the leader's move actions on this node; the sandbox bytes go worker to worker"),
-	"POST /v1/cluster/internal/upgrade-prepare": command("upgrade prepare: the leader asks this node to fetch the new version"),
+	"POST /v1/cluster/internal/upgrade-prepare": command("upgrade prepare: the leader asks this node to fetch the new version; checked by signed checksums only with PR #1934"),
 	"GET /v1/cluster/internal/upgrade-prepare":  command("upgrade prepare: the leader reads this node's prepare state"),
 	"GET /v1/cluster/internal/audit-export":     command("export status: how far this node's audit export has got, counts only"),
 
