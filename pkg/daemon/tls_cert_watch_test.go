@@ -184,10 +184,13 @@ func TestWatchTLSCertificateRecordsExpiry(t *testing.T) {
 	if got := edgeCertNotAfterUnix.Value(); got != renewed.Unix() {
 		t.Fatalf("a refused file moved the metric to %d", got)
 	}
-	refuse.Store(false)
 
-	// Not a certificate: logged, and the last expiry stays.
+	// Not a certificate: logged, and the last expiry stays. The file is
+	// replaced before reloads are accepted again: the other way round, a
+	// check in between takes the refused renewal and moves the metric
+	// (review of #1940, P3-R2-8).
 	replaceFile(t, cert, "not a certificate")
+	refuse.Store(false)
 	waitUntil(t, func() bool { return strings.Contains(logs.String(), "cannot parse the certificate's expiry") })
 	// A CERTIFICATE block that is not DER: the same.
 	replaceFile(t, cert, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
@@ -288,6 +291,52 @@ func TestWatchTLSCertificateReportsWhatIsServed(t *testing.T) {
 	if edgeCertNamesMissing.Value() != 1 {
 		t.Fatalf("aerolvm_edge_cert_names_missing = %d after the edge answered again", edgeCertNamesMissing.Value())
 	}
+}
+
+// Review of #1940, P3-R2-1: on a wedged Caddy a reload hangs until the
+// Caddy client gives up (SB_HTTP_CLIENT_TIMEOUT, 180 s, or never at 0).
+// The reads of what the edge serves go on meanwhile, so
+// aerolvm_edge_tls_ok drops at the next check, not minutes later.
+func TestWatchTLSCertificateReadsWhileReloadHangs(t *testing.T) {
+	fastWatch(t)
+	cert := filepath.Join(t.TempDir(), "tls.crt")
+	if err := os.WriteFile(cert, []byte(testCertPEM(t, time.Now().Add(80*24*time.Hour))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	leaf, _, _ := testCert(t, time.Now().Add(20*24*time.Hour))
+	var wedged atomic.Bool
+	served := func(context.Context) (*x509.Certificate, error) {
+		if wedged.Load() {
+			return nil, context.DeadlineExceeded // takes the connection, never answers
+		}
+		return leaf, nil
+	}
+	var reloads atomic.Int32
+	reload := func(ctx context.Context) (bool, error) {
+		if reloads.Add(1) == 1 {
+			return false, errors.New("caddy: private key does not match public key")
+		}
+		<-ctx.Done() // the wedge: the admin API never answers
+		return false, ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
+		close(done)
+	}()
+	waitUntil(t, func() bool { return reloads.Load() == 2 && edgeTLSOKString() == "1" })
+	readsBefore := edgeCertReadFailures.Value()
+	wedged.Store(true)
+	waitUntil(t, func() bool { return edgeTLSOKString() == "0" && edgeCertReadFailures.Value() >= readsBefore+2 })
+	if n := reloads.Load(); n != 2 {
+		t.Fatalf("%d reloads, want the second still hanging", n)
+	}
+	if edgeCertNotAfterUnix.Value() != 0 {
+		t.Fatalf("the expiry stayed at %d while the edge serves nothing", edgeCertNotAfterUnix.Value())
+	}
+	cancel()
+	<-done
 }
 
 // edgeTLSOKString is aerolvm_edge_tls_ok as the metrics exporter reads it.

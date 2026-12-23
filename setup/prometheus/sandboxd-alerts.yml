@@ -1281,7 +1281,7 @@ groups:
           component: edge
         annotations:
           summary: "the edge serves no TLS"
-          description: "{{ $labels.instance }}: sandboxd's TLS handshake with its own edge has failed for 10 minutes, so the API host and every sandbox link fail there. If the edge refused a certificate about an hour before (SandboxdEdgeCertReloadFailing), Caddy is wedged: correct the certificate, then restart the edge."
+          description: "{{ $labels.instance }}: sandboxd's TLS handshake with its own edge has failed for 10 minutes, so the API host and every sandbox link fail there. If the edge refused a certificate about an hour before (SandboxdEdgeCertReloadFailing), Caddy is wedged: correct the certificate, then restart Caddy, then sandboxd, as the runbook shows. Sandboxes keep running."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgetlsdown"
       # The edge is on the same machine and answers every handshake when
       # it is well, so 3 failures out of 15 in 15 minutes is not noise. It

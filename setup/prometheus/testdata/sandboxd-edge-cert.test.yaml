@@ -163,7 +163,7 @@ tests:
               job: sandboxd
             exp_annotations:
               summary: "the edge serves no TLS"
-              description: "w1:21212: sandboxd's TLS handshake with its own edge has failed for 10 minutes, so the API host and every sandbox link fail there. If the edge refused a certificate about an hour before (SandboxdEdgeCertReloadFailing), Caddy is wedged: correct the certificate, then restart the edge."
+              description: "w1:21212: sandboxd's TLS handshake with its own edge has failed for 10 minutes, so the API host and every sandbox link fail there. If the edge refused a certificate about an hour before (SandboxdEdgeCertReloadFailing), Caddy is wedged: correct the certificate, then restart Caddy, then sandboxd, as the runbook shows. Sandboxes keep running."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgetlsdown"
 
   # A handshake failing every minute fires at 3 failures, before

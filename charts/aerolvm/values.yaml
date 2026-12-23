@@ -650,13 +650,17 @@ edge:
   # Cluster mode: the operator's check that <domain> and *.<domain> point
   # at the gateways' load balancer (the EdgeDNS condition and
   # aerolvm_edge_dns_ok), and the _acme-challenge check with acmeDNS.
-  # `aerolvm k8s verify` reads the same settings.
+  # `aerolvm k8s verify` takes alsoAccept and nat64Prefixes from here; it
+  # asks your machine's DNS, or the servers in its --dns-server.
   dnsCheck:
     enabled: true
     # DNS servers to ask instead of the cluster's DNS, when it cannot see
     # the public records (a DNS firewall, a private zone): "1.1.1.1",
     # "10.0.0.2:53", or "tcp://host:port" for TCP only. With more than
     # one, they are asked in order: the next only when one does not answer.
+    # "No such name" is an answer, so list only servers that see the public
+    # zone. A server that let a query time out is asked last for the rest
+    # of that check.
     nameservers: []
     # More answers that count as the edge, for split horizon: addresses,
     # CIDRs, or host names (an internal load balancer, a PrivateLink

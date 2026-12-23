@@ -495,7 +495,7 @@ groups:
           component: edge
         annotations:
           summary: "{{ $labels.pod }}'s edge serves no TLS"
-          description: "In {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }}, the TLS handshake pod {{ $labels.pod }} makes with its own edge has failed for 10 minutes, so the API host and sandbox links fail through that pod. If the edge refused a certificate about an hour before (AerolVMEdgeCertReloadFailing), Caddy is wedged: correct the Secret, then restart the pod."
+          description: "In {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }}, the TLS handshake pod {{ $labels.pod }} makes with its own edge has failed for 10 minutes, so the API host and sandbox links fail through that pod. If the edge refused a certificate about an hour before (AerolVMEdgeCertReloadFailing), Caddy is wedged: correct the Secret, then restart the edge. A gateway pod can be deleted. A worker, or the pod without gateways, holds sandboxes that deleting it would end: restart only its edge, then its sandboxd, as the runbook shows."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgetlsdown"
       # A pod's edge answers every handshake when it is well (it is in the
       # same pod), so 3 failures out of 15 in 15 minutes is not noise. It

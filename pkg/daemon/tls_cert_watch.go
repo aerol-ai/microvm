@@ -91,15 +91,29 @@ type servedCert func(context.Context) (*x509.Certificate, error)
 // kubelet replaces a Secret's files by swapping a link, not by writing
 // them.
 //
-// Each check also reads what the edge serves (served, a TLS handshake) and
-// sets aerolvm_edge_tls_ok, aerolvm_edge_cert_not_after_unix and
-// aerolvm_edge_cert_names_missing from it. With no served (no domain to
-// ask for), the expiry follows the
-// file Caddy last loaded without an error: closer to the truth than the
-// file alone, but blind to a restart of the edge container itself.
+// At the same pace, and on its own, it reads what the edge serves (served,
+// a TLS handshake) and sets aerolvm_edge_tls_ok,
+// aerolvm_edge_cert_not_after_unix and aerolvm_edge_cert_names_missing
+// from it. On its own because a reload can hang: on a Caddy whose config
+// lock is wedged it returns only at the Caddy client's timeout
+// (SB_HTTP_CLIENT_TIMEOUT, 180 s, or never at 0), and a read queued
+// behind it kept aerolvm_edge_tls_ok at its last 1 all that time (review
+// of #1940, P3-R2-1). Each read has its own limit (edgedns.ServedCert).
+// With no served (no domain to ask for), the expiry follows the file
+// Caddy last loaded without an error: closer to the truth than the file
+// alone, but blind to a restart of the edge container itself.
 func watchTLSCertificate(ctx context.Context, path, domain string, reload func(context.Context) (bool, error), served servedCert, logger *slog.Logger) {
+	if served != nil {
+		readerDone := make(chan struct{})
+		go func() {
+			defer close(readerDone)
+			everyWatchInterval(ctx, func() { recordServedCert(ctx, served, domain, logger) })
+		}()
+		// The reader writes the metrics; it is done before this returns.
+		defer func() { <-readerDone }()
+	}
 	var loaded [32]byte // the file Caddy last took; zero = none yet
-	check := func() {
+	everyWatchInterval(ctx, func() {
 		cur, err := fileDigest(path)
 		if err != nil {
 			logger.Warn("tls certificate watch: cannot read the certificate", "path", path, "error", err)
@@ -116,11 +130,14 @@ func watchTLSCertificate(ctx context.Context, path, domain string, reload func(c
 				}
 			}
 		}
-		if served != nil {
-			recordServedCert(ctx, served, domain, logger)
-		}
-	}
-	check()
+	})
+}
+
+// everyWatchInterval runs f now and then each tlsCertWatchInterval until
+// ctx ends. A run that takes longer than the interval delays the next; it
+// never overlaps it.
+func everyWatchInterval(ctx context.Context, f func()) {
+	f()
 	t := time.NewTicker(tlsCertWatchInterval)
 	defer t.Stop()
 	for {
@@ -128,7 +145,7 @@ func watchTLSCertificate(ctx context.Context, path, domain string, reload func(c
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			check()
+			f()
 		}
 	}
 }

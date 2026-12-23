@@ -3,6 +3,7 @@ package edgedns
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -51,12 +52,53 @@ func udpDNS(t *testing.T) string {
 // countedUDPDNS is udpDNS that counts the queries it gets; with reply
 // false it never replies, like a server behind a firewall that drops.
 func countedUDPDNS(t *testing.T, reply bool) (string, *atomic.Int32) {
+	addr, asked, on := switchedUDPDNS(t)
+	on.Store(reply)
+	return addr, asked
+}
+
+// switchedUDPDNS is countedUDPDNS whose replies can be turned on and off;
+// they start off.
+func switchedUDPDNS(t *testing.T) (string, *atomic.Int32, *atomic.Bool) {
+	return udpDNSWith(t, func(q []byte) []byte { return answer(t, q) })
+}
+
+// refusingUDPDNS replies "refused" to every query, as a zone's own name
+// server does for a name in another zone, and counts the queries.
+func refusingUDPDNS(t *testing.T) (string, *atomic.Int32) {
+	addr, asked, on := udpDNSWith(t, func(query []byte) []byte {
+		var p dnsmessage.Parser
+		h, err := p.Start(query)
+		if err != nil {
+			t.Errorf("query: %v", err)
+			return nil
+		}
+		q, err := p.Question()
+		if err != nil {
+			t.Errorf("question: %v", err)
+			return nil
+		}
+		out, err := (&dnsmessage.Message{Header: dnsmessage.Header{ID: h.ID, Response: true, RCode: dnsmessage.RCodeRefused},
+			Questions: []dnsmessage.Question{q}}).Pack()
+		if err != nil {
+			t.Errorf("pack: %v", err)
+		}
+		return out
+	})
+	on.Store(true)
+	return addr, asked
+}
+
+// udpDNSWith serves reply's answers on a loopback UDP port while the
+// returned switch is on, and counts the queries it gets.
+func udpDNSWith(t *testing.T, reply func([]byte) []byte) (string, *atomic.Int32, *atomic.Bool) {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { pc.Close() })
 	var asked atomic.Int32
+	var on atomic.Bool
 	go func() {
 		buf := make([]byte, 1500)
 		for {
@@ -65,12 +107,25 @@ func countedUDPDNS(t *testing.T, reply bool) (string, *atomic.Int32) {
 				return
 			}
 			asked.Add(1)
-			if reply {
-				_, _ = pc.WriteTo(answer(t, buf[:n]), from)
+			if on.Load() {
+				_, _ = pc.WriteTo(reply(buf[:n]), from)
 			}
 		}
 	}()
-	return pc.LocalAddr().String(), &asked
+	return pc.LocalAddr().String(), &asked, &on
+}
+
+// settled is how many queries a server got, read once none have arrived
+// for a moment: a query sent just before a lookup moved on to the next
+// server may be read a little after the lookup returned.
+func settled(asked *atomic.Int32) int32 {
+	for {
+		n := asked.Load()
+		time.Sleep(50 * time.Millisecond)
+		if asked.Load() == n {
+			return n
+		}
+	}
 }
 
 // tcpDNS serves answer on a loopback TCP port, as DNS over TCP frames it.
@@ -162,9 +217,7 @@ func TestNewResolver(t *testing.T) {
 }
 
 // A first server that drops every query gets half the caller's time, not
-// all of it: the second server still answers before the deadline. Every
-// lookup asks the dead one first, again and again, so a resolver that
-// shares one round-robin over both fails here too.
+// all of it: the second server still answers before the deadline.
 func TestNewResolverSharesTheDeadline(t *testing.T) {
 	silent, asked := countedUDPDNS(t, false)
 	r, err := NewResolver([]string{silent, udpDNS(t)})
@@ -218,4 +271,143 @@ func TestNewResolverStopsAtNoSuchName(t *testing.T) {
 	if firstAsked.Load() == 0 || secondAsked.Load() != 0 {
 		t.Fatalf("asked first %d, second %d times; want only the first", firstAsked.Load(), secondAsked.Load())
 	}
+}
+
+// Review of #1940, P3-R2-2: a server whose query timed out is asked after
+// the others from then on. A check makes 4 to 6 lookups under one
+// deadline, and asking the silent server first each time took half the
+// time left on every lookup. When the server that replied goes silent
+// too, the first one is asked first again.
+func TestNewResolverAsksASilentServerLast(t *testing.T) {
+	a, aAsked, aOn := switchedUDPDNS(t)
+	b, bAsked, bOn := switchedUDPDNS(t)
+	bOn.Store(true)
+	r, err := NewResolver([]string{a, b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookup := func(name string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		ips, err := r.LookupHost(ctx, name)
+		if err == nil && (len(ips) != 1 || ips[0] != "192.0.2.7") {
+			t.Fatalf("LookupHost(%s) = %v", name, ips)
+		}
+		return err
+	}
+	if err := lookup("edge.test."); err != nil {
+		t.Fatalf("a silent, b answers: %v", err)
+	}
+	aBefore := settled(aAsked)
+	if aBefore == 0 {
+		t.Fatal("a, the first server, was never asked")
+	}
+	for i := range 5 {
+		if err := lookup("edge.test."); err != nil {
+			t.Fatalf("lookup %d: %v", i, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err := r.LookupCNAME(ctx, "edge.test.")
+		cancel()
+		if err != nil {
+			t.Fatalf("LookupCNAME %d: %v", i, err)
+		}
+	}
+	// b's "no such name" is an answer too: a is still not asked.
+	if err := lookup("missing.test."); !notFound(err) {
+		t.Fatalf("a missing name: %v", err)
+	}
+	if got := settled(aAsked); got != aBefore {
+		t.Fatalf("a was asked %d more times after it did not answer", got-aBefore)
+	}
+
+	// b goes silent, a answers again: b, which replied last time, is asked
+	// first; then a, and from then on a first.
+	aOn.Store(true)
+	bOn.Store(false)
+	bBefore := settled(bAsked)
+	if err := lookup("edge.test."); err != nil {
+		t.Fatalf("b silent, a answers: %v", err)
+	}
+	if settled(bAsked) == bBefore {
+		t.Fatal("b, the server that replied, was not asked before a")
+	}
+	bBefore = settled(bAsked)
+	if err := lookup("edge.test."); err != nil {
+		t.Fatal(err)
+	}
+	if got := settled(bAsked); got != bBefore {
+		t.Fatalf("b was asked %d more times after it went silent", got-bBefore)
+	}
+}
+
+// A server that replies, even "refused", keeps its place. The runbook
+// puts the zone's own name servers before a recursive resolver: they
+// refuse the load balancer's name (another zone), which a check looks up
+// first, and must still be asked first for the zone's own names, where
+// the recursive resolver may hold a cached "no such name".
+func TestNewResolverKeepsAServerThatReplies(t *testing.T) {
+	refuser, refused := refusingUDPDNS(t)
+	r, err := NewResolver([]string{refuser, udpDNS(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		before := refused.Load()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ips, err := r.LookupHost(ctx, "edge.test.")
+		cancel()
+		if err != nil || len(ips) != 1 {
+			t.Fatalf("lookup %d = %v, %v; want the second server's answer", i, ips, err)
+		}
+		// The refusal was read before it was sent, so before the lookup
+		// moved on: no wait needed.
+		if refused.Load() == before {
+			t.Fatalf("lookup %d did not ask the server that refused first", i)
+		}
+	}
+}
+
+// Review of #1940, P3-R2-5: an error names the server that was asked, not
+// the first server in the host's resolv.conf, which is never dialed.
+func TestNewResolverErrorsNameTheServerAsked(t *testing.T) {
+	silent, _ := countedUDPDNS(t, false)
+	other, _ := countedUDPDNS(t, false)
+	live := udpDNS(t)
+	for _, tc := range []struct {
+		name     string
+		servers  []string
+		host     string
+		want     string
+		notFound bool
+	}{
+		{"no answer", []string{silent}, "edge.test.", silent, false},
+		{"no answer from either: the last asked", []string{silent, other}, "edge.test.", other, false},
+		{"no such name", []string{live}, "missing.test.", live, true},
+		{"no such name from the second", []string{silent, live}, "missing.test.", live, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := NewResolver(tc.servers)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+			defer cancel()
+			_, err = r.LookupHost(ctx, tc.host)
+			var dnsErr *net.DNSError
+			if !errors.As(err, &dnsErr) || dnsErr.Server != tc.want || !strings.Contains(err.Error(), " on "+tc.want+": ") {
+				t.Fatalf("error %v (server %q), want it to name %s", err, serverOf(dnsErr), tc.want)
+			}
+			if notFound(err) != tc.notFound {
+				t.Fatalf("notFound = %v, want %v: %v", notFound(err), tc.notFound, err)
+			}
+		})
+	}
+}
+
+func serverOf(e *net.DNSError) string {
+	if e == nil {
+		return ""
+	}
+	return e.Server
 }

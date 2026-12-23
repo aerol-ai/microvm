@@ -432,7 +432,7 @@ tests:
               pod: prod-gateway-a
             exp_annotations:
               summary: "prod-gateway-a's edge serves no TLS"
-              description: "In cells/prod, the TLS handshake pod prod-gateway-a makes with its own edge has failed for 10 minutes, so the API host and sandbox links fail through that pod. If the edge refused a certificate about an hour before (AerolVMEdgeCertReloadFailing), Caddy is wedged: correct the Secret, then restart the pod."
+              description: "In cells/prod, the TLS handshake pod prod-gateway-a makes with its own edge has failed for 10 minutes, so the API host and sandbox links fail through that pod. If the edge refused a certificate about an hour before (AerolVMEdgeCertReloadFailing), Caddy is wedged: correct the Secret, then restart the edge. A gateway pod can be deleted. A worker, or the pod without gateways, holds sandboxes that deleting it would end: restart only its edge, then its sandboxd, as the runbook shows."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgetlsdown"
           - exp_labels:
               severity: critical
@@ -442,7 +442,7 @@ tests:
               pod: prod-gateway-b
             exp_annotations:
               summary: "prod-gateway-b's edge serves no TLS"
-              description: "In cells/prod, the TLS handshake pod prod-gateway-b makes with its own edge has failed for 10 minutes, so the API host and sandbox links fail through that pod. If the edge refused a certificate about an hour before (AerolVMEdgeCertReloadFailing), Caddy is wedged: correct the Secret, then restart the pod."
+              description: "In cells/prod, the TLS handshake pod prod-gateway-b makes with its own edge has failed for 10 minutes, so the API host and sandbox links fail through that pod. If the edge refused a certificate about an hour before (AerolVMEdgeCertReloadFailing), Caddy is wedged: correct the Secret, then restart the edge. A gateway pod can be deleted. A worker, or the pod without gateways, holds sandboxes that deleting it would end: restart only its edge, then its sandboxd, as the runbook shows."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgetlsdown"
 
   # Handshakes failing every minute on two pods of prod: one alert for the

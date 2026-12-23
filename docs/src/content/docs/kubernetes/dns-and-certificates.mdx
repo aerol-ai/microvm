@@ -213,10 +213,11 @@ edge:
 ```
 
 - A private zone or a PrivateLink endpoint: list its addresses in `alsoAccept`, or ask a DNS that sees the public zone in `nameservers`.
-- A DNS firewall: ask a DNS that can see the public zone, or turn the check off.
+- More than one server in `nameservers`: they are asked in order, the next only when one does not answer. "No such name" is an answer, so list only servers that see the public zone.
+- A DNS firewall: ask a DNS that can see the public zone, or turn the check off. The operator can tell a DNS firewall apart (`EdgeNameNotFound`) only when the load balancer has a host name, as on AWS.
 - IPv6-only with DNS64: the check reads the IPv4 address inside a `64:ff9b::/96` address. Add your network's own prefix in `nat64Prefixes`.
 
-A fixed record turns the condition `True` as soon as the DNS the operator asks gets it. A DNS that answered "no such name" keeps that answer for the zone's negative-cache time, often 5 to 60 minutes. Your zone's own name servers in `nameservers` skip that wait.
+A fixed record turns the condition `True` as soon as the DNS the operator asks gets it. A DNS that answered "no such name" keeps that answer for the zone's negative-cache time, often 5 to 60 minutes. To skip that wait, list your zone's own name servers first in `nameservers`, then a resolver that answers for any zone: the zone's servers cache nothing, but they refuse the load balancer's name, which is in another zone, and the check then asks the next server.
 
 **The certificate.** Once a minute, sandboxd asks its own edge for the certificate it serves, with a TLS handshake, and reads it. So the numbers are what clients get, even when a new Secret did not load. It publishes:
 
@@ -228,11 +229,11 @@ A fixed record turns the condition `True` as soon as the DNS the operator asks g
 | `aerolvm_edge_cert_reload_failures_total` | How often the edge refused a changed certificate, most often a key that does not match. |
 | `aerolvm_edge_cert_read_failures_total` | How many handshakes failed. |
 
-A refused certificate needs fixing within the hour. In the Caddy that AerolVM ships, it can stop the edge from serving TLS at all about an hour later, until the pod restarts. `aerolvm_edge_tls_ok` shows that, and the runbook entry for `AerolVMEdgeTLSDown` has the fix.
+A refused certificate needs fixing within the hour. In the Caddy that AerolVM ships, it can stop the edge from serving TLS at all about an hour later, until the edge restarts. `aerolvm_edge_tls_ok` shows that, and the runbook entry for `AerolVMEdgeTLSDown` has the fix. In cluster mode the workers run an edge too. Deleting a worker's pod ends its sandboxes, so the runbook restarts only its edge and its sandboxd.
 
 sandboxd also makes the edge load the Secret's files once when it starts, so a renewal that came while it was down is not missed.
 
-**Alerts.** With `monitoring.enabled`, the chart adds six alerts. `AerolVMEdgeTLSDown` is one per pod, so it names the pod to restart; the others are one per cluster:
+**Alerts.** With `monitoring.enabled`, the chart adds six alerts. `AerolVMEdgeTLSDown` is one per pod, so it names the pod whose edge failed; the others are one per cluster:
 
 | Alert | Fires when |
 |---|---|

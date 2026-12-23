@@ -110,6 +110,83 @@ func TestEdgeCertAlertRule(t *testing.T) {
 	}
 }
 
+// Review of #1940, P2-R2-1: in cluster mode each worker runs an edge
+// too, and deleting a worker's pod ends its sandboxes. So the TLSDown
+// alerts and the runbook's fix for the Caddy wedge send a pod with
+// sandboxes to an in-place restart of its edge, then its sandboxd (a new
+// Caddy has no sandbox routes until sandboxd starts). The commands pick
+// the process by name: when the pod's containers share one process list,
+// process 1 is the pause process, and a signal to it ends every sandbox.
+func TestEdgeTLSDownKeepsSandboxes(t *testing.T) {
+	root := repoRoot(t)
+	descriptions := map[string]string{}
+	for _, g := range loadChartRules(t, root).Groups {
+		for _, r := range g.Rules {
+			if r.Alert == "AerolVMEdgeTLSDown" {
+				descriptions[r.Alert] = r.Annotations["description"]
+			}
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vm ruleFile
+	if err := yaml.Unmarshal(raw, &vm); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range vm.Groups {
+		for _, r := range g.Rules {
+			if r.Alert == "SandboxdEdgeTLSDown" {
+				descriptions[r.Alert] = r.Annotations["description"]
+			}
+		}
+	}
+	for _, alert := range []string{"AerolVMEdgeTLSDown", "SandboxdEdgeTLSDown"} {
+		d := descriptions[alert]
+		if d == "" {
+			t.Errorf("%s: no description", alert)
+			continue
+		}
+		if strings.Contains(d, "restart the pod") || strings.Contains(d, "delete the pod") {
+			t.Errorf("%s tells people to end the pod, and with it its sandboxes: %s", alert, d)
+		}
+		if !strings.Contains(d, "then sandboxd") && !strings.Contains(d, "then its sandboxd") {
+			t.Errorf("%s does not say to restart sandboxd after the edge, so sandbox links stay down: %s", alert, d)
+		}
+	}
+	if d := descriptions["AerolVMEdgeTLSDown"]; !strings.Contains(d, "worker") || !strings.Contains(d, "gateway") {
+		t.Errorf("AerolVMEdgeTLSDown does not tell a gateway from a worker: %s", d)
+	}
+
+	runbook, err := os.ReadFile(filepath.Join(root, "setup", "runbooks", "kubernetes.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, ok := strings.Cut(string(runbook), "\n### The edge stops serving TLS about an hour after a refused certificate\n")
+	if !ok {
+		t.Fatal("the runbook lost the wedge section")
+	}
+	section, _, _ = strings.Cut(section, "\n## ")
+	for _, want := range []string{
+		"--target=edge",
+		"-- pkill -QUIT -x caddy",
+		"-c agent -- pkill -TERM -x -f sandboxd",
+	} {
+		if !strings.Contains(section, want) {
+			t.Errorf("the wedge fix lacks %q", want)
+		}
+	}
+	if m := regexp.MustCompile(`kill\s+(-[A-Z]+\s+)?1\b`).FindString(section); m != "" {
+		t.Errorf("the wedge fix signals process 1 (%q): in a pod with one process list that is the pause process", m)
+	}
+	for _, line := range strings.Split(section, "\n") {
+		if strings.Contains(line, "delete pod") && !strings.Contains(line, "app.kubernetes.io/component=gateway") {
+			t.Errorf("the wedge fix deletes a pod that is not a gateway: %s", line)
+		}
+	}
+}
+
 // TestEdgeCertAlertFires runs promtool's unit tests for the alerts
 // (testdata/sandboxd-edge-cert.test.yaml). The chart's per-cluster
 // versions are in testdata/k8s-chart-rules.test.yaml. It needs promtool
