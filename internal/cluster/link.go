@@ -13,7 +13,9 @@ package cluster
 //	        ──► stream "call"                 a node reaches the orchestrator
 //
 // One endpoint may front every orchestrator node of a cell (a load
-// balancer, or the regional router that picks the cell by SNI). A dial
+// balancer). It cannot be a router that picks the cell by SNI yet: every
+// dial asks for the one cluster name (clusterServerName), so a router
+// that fronts many cells needs a name per cell first (Phase 5). A dial
 // through it lands on any node, so after the first answer names the
 // cell's nodes, each dial aims at a node this gateway holds no session
 // to: it names the node in ALPN, and a node refuses a dial aimed at
@@ -153,8 +155,12 @@ var (
 	linkStreamsOpened   = expvar.NewInt("aerolvm_cluster_link_streams_opened_total")
 	linkRedials         = expvar.NewInt("aerolvm_cluster_link_redials_total")
 	// linkAimMisses counts aimed dials that reached another node and were
-	// refused. A rate that stays high means the endpoint sticks to one
-	// node, and the gateway holds fewer sessions than the cell has nodes.
+	// refused. It stays above zero when each endpoint names one node (an
+	// endpoint loop aims at whichever node still needs a session, which is
+	// often another endpoint's), so alert on misses together with fewer
+	// open sessions than the cell has nodes
+	// (aerolvm_cluster_link_sessions_open), not on the rate alone. Both at
+	// once mean the endpoint sticks to one node.
 	linkAimMisses = expvar.NewInt("aerolvm_cluster_link_aim_misses_total")
 	// linkLanesUnconfirmed counts lane sessions a gateway dropped because
 	// the node did not echo the lane: a node that does not know lanes, met
@@ -531,7 +537,10 @@ func (r *linkRegistry) drop(s *linkSession) (current, gone bool) {
 
 // get picks one of the peer's open sessions for a new stream: the one
 // with the fewest streams open, so a lane that stalls on losses gets
-// fewer new ones. Ties go to the lanes in turn.
+// fewer new ones. Ties go to the lanes in turn. A lane whose peer went
+// away holds no streams, so it is the one picked until yamux sees it is
+// dead, up to linkKeepAliveInterval + linkWriteTimeout (about 6 s); a
+// stream opened there fails and its caller retries.
 func (r *linkRegistry) get(peerID string) (*linkSession, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -710,7 +719,10 @@ func (d *linkStreamServer) handle(ctx context.Context, peerID string, stream net
 		return
 	}
 	if _, err := io.WriteString(stream, "OK\n"); err != nil {
-		return
+		// serve owns what the handler opened (a relay's dialed conn): on a
+		// closed stream it ends at once and lets go of it, where a bare
+		// return leaked it.
+		_ = stream.Close()
 	}
 	serve(stream)
 }
@@ -1402,10 +1414,13 @@ func (c *LinkClient) run(ctx context.Context, endpoint string, cover int) {
 				attempt = 0
 			}
 		} else if ctx.Err() == nil {
+			// A cover loop tries the next endpoint after any failed dial:
+			// moving only on aim misses kept it on an endpoint that was
+			// down while the others were up.
+			turn++
 			if errors.Is(err, errLinkAimMissed) {
 				linkAimMisses.Add(1)
 				misses++
-				turn++
 				missed = misses <= linkAimQuickTries
 			}
 			if !missed && c.cfg.Logger != nil {

@@ -367,6 +367,12 @@ func (w *linkWitness) record(gw string, r LinkReport) []LinkMember {
 }
 
 // heard reports whether a gateway reported in the last linkReportAlive.
+// Any report makes the cell heard, even one that names no worker: the
+// witness has one clock for the whole cell, not one per worker. So a
+// gateway that reports while it cannot see some workers (its own gossip
+// split from them) lifts the D8 pause for them too, and the dead-owner
+// loop may mark them. Phase 3's per-node brake closes this known gap;
+// TestLinkAnyReportMakesTheCellHeard pins it until then.
 func (w *linkWitness) heard() bool {
 	w.mu.RLock()
 	defer w.mu.RUnlock()

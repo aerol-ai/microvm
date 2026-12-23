@@ -265,6 +265,12 @@ func (c *Cluster) peerAuthorizer(gn *gossipNode) func(string) bool {
 // linkUnheard reports whether the dead-owner loop must leave nodeID
 // alone: the link is on, no gateway has reported lately, and gossip does
 // not hold the node. A cut link is not a dead fleet (D8).
+//
+// "Gossip does not hold the node" also takes a flat owner that gossip
+// has already forgotten. So on a cell that mixes flat workers with the
+// link, while no gateway reports, such an owner is spared too, until a
+// gateway reports again. Only a self-hosted mix can hit this; a BYOC cell
+// has no flat workers.
 func (c *Cluster) linkUnheard(nodeID string) bool {
 	if c.link == nil || c.link.witness.heard() {
 		return false
