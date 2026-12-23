@@ -81,10 +81,10 @@ func coldBootInjectFiles(toolboxBinaryPath, toolboxToken string, slot *TapSlot) 
 	}
 	return append(agent,
 		InjectFile{Content: []byte(toolboxEnvFile(toolboxToken, slot)), GuestPath: guestEnvPath, Mode: 0o600},
-		// Some images ship /etc/resolv.conf as a symlink (to systemd's stub,
-		// which no guest runs). The guest's init used to remove it and write
-		// a file; the build does the same now.
-		InjectFile{Content: guestResolvConf(), GuestPath: guestResolvConfPath, Mode: 0o644, ReplaceSymlink: true},
+		// Images ship /etc/resolv.conf as a symlink (to systemd's stub,
+		// which no guest runs), as a file of their own, or not at all. The
+		// build replaces whatever is there with the host's resolvers.
+		InjectFile{Content: guestResolvConf(), GuestPath: guestResolvConfPath, Mode: 0o644, ReplaceExisting: true},
 	)
 }
 

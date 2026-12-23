@@ -155,12 +155,16 @@ type InjectFile struct {
 	Content   []byte
 	GuestPath string
 	Mode      os.FileMode
-	// ReplaceSymlink: when the image has a symlink at GuestPath, remove the
-	// link and write a regular file in its place. The link is never
-	// followed, so it cannot point the write at a host file. Without it a
-	// symlink there fails the build. For /etc/resolv.conf, which some
-	// images ship as a link to a stub resolver the guest never runs.
-	ReplaceSymlink bool
+	// ReplaceExisting: whatever the image has at GuestPath is removed and a
+	// new regular file is created there. That covers a symlink (removed,
+	// never followed, so it cannot point the write at a host file), a
+	// read-only file (a rootless build could not open it for writing), a
+	// FIFO or device (opening one could block the build) and an empty
+	// directory. A directory that is not empty fails the build. Without
+	// it, a symlink there fails the build and a file is written in place.
+	// For /etc/resolv.conf, which images ship as a link to a stub resolver
+	// the guest never runs, as a file of their own, or not at all.
+	ReplaceExisting bool
 }
 
 // Result reports a finished build. RootfsPath is OutPath echoed back for
@@ -327,7 +331,7 @@ func injectFiles(rootfsSrc string, files []InjectFile) error {
 		if f.GuestPath == "" {
 			return errors.New("oci: inject file with empty GuestPath")
 		}
-		dst, err := prepareInjectDestination(rootfsSrc, f.GuestPath, f.ReplaceSymlink)
+		dst, err := prepareInjectDestination(rootfsSrc, f.GuestPath, f.ReplaceExisting)
 		if err != nil {
 			return err
 		}
@@ -345,14 +349,14 @@ func injectFiles(rootfsSrc string, files []InjectFile) error {
 		} else {
 			data = f.Content
 		}
-		if err := writeInjectFile(dst, data, mode); err != nil {
+		if err := writeInjectFile(dst, data, mode, f.ReplaceExisting); err != nil {
 			return fmt.Errorf("oci: inject write %s: %w", dst, err)
 		}
 	}
 	return nil
 }
 
-func prepareInjectDestination(rootfsSrc, guestPath string, replaceSymlink bool) (string, error) {
+func prepareInjectDestination(rootfsSrc, guestPath string, replaceExisting bool) (string, error) {
 	root, err := filepath.Abs(rootfsSrc)
 	if err != nil {
 		return "", fmt.Errorf("oci: inject rootfs path %s: %w", rootfsSrc, err)
@@ -383,22 +387,36 @@ func prepareInjectDestination(rootfsSrc, guestPath string, replaceSymlink bool) 
 		}
 	}
 	dst := filepath.Join(root, rel)
-	if info, err := os.Lstat(dst); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		if !replaceSymlink {
-			return "", fmt.Errorf("oci: inject destination %s is a symlink", dst)
-		}
-		// Remove removes the link itself, never its target.
-		if err := os.Remove(dst); err != nil {
-			return "", fmt.Errorf("oci: inject replace symlink %s: %w", dst, err)
-		}
-	} else if err != nil && !os.IsNotExist(err) {
+	info, err := os.Lstat(dst)
+	switch {
+	case os.IsNotExist(err):
+	case err != nil:
 		return "", fmt.Errorf("oci: inject stat %s: %w", dst, err)
+	case replaceExisting:
+		// Remove removes the entry itself, never a link's target, and
+		// removes a directory only when it is empty.
+		if err := os.Remove(dst); err != nil {
+			if info.IsDir() {
+				return "", fmt.Errorf("oci: inject %s: the image has a directory there that is not empty", dst)
+			}
+			return "", fmt.Errorf("oci: inject replace %s: %w", dst, err)
+		}
+	case info.Mode()&os.ModeSymlink != 0:
+		return "", fmt.Errorf("oci: inject destination %s is a symlink", dst)
 	}
 	return dst, nil
 }
 
-func writeInjectFile(dst string, data []byte, mode os.FileMode) error {
-	file, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+// writeInjectFile writes data to dst. fresh: prepareInjectDestination
+// removed whatever was there, so the file is created new; O_EXCL with
+// O_CREATE fails on anything at dst, a symlink included, and never follows
+// one.
+func writeInjectFile(dst string, data []byte, mode os.FileMode, fresh bool) error {
+	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	if fresh {
+		flags = os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	}
+	file, err := os.OpenFile(dst, flags, mode)
 	if err != nil {
 		return err
 	}

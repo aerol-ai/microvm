@@ -341,15 +341,15 @@ func TestColdBootDiskHasResolvConfBeforeBoot(t *testing.T) {
 		if string(resolv.Content) != body || resolv.Mode != 0o644 || resolv.HostPath != "" {
 			t.Fatalf("slot %v: /etc/resolv.conf inject = %+v", slot, resolv)
 		}
-		if !resolv.ReplaceSymlink {
+		if !resolv.ReplaceExisting {
 			t.Fatalf("slot %v: an image whose /etc/resolv.conf is a symlink would fail the build", slot)
 		}
 	}
-	// The agent's own files never replace a symlink: the image could not
-	// have put one there on purpose, so the build refuses it.
+	// The agent's own files never replace what the image has: an image has
+	// no reason to put a symlink at their paths, so the build refuses one.
 	for _, f := range coldBootInjectFiles("/opt/aerolvm/toolboxd", "tok", nil) {
-		if f.ReplaceSymlink && f.GuestPath != "/etc/resolv.conf" {
-			t.Fatalf("%s replaces a symlink", f.GuestPath)
+		if f.ReplaceExisting && f.GuestPath != "/etc/resolv.conf" {
+			t.Fatalf("%s replaces what the image has at its path", f.GuestPath)
 		}
 	}
 }
@@ -374,7 +374,9 @@ func TestInjectsResolvConf(t *testing.T) {
 
 // TestToolboxdInitLeavesResolvConfToTheDisk: the guest's init no longer
 // writes /etc/resolv.conf. The disk already has it; on a read-only root the
-// write only failed, and on a writable one it wrote the same bytes again.
+// write only failed. On a writable one it put the host's file back at
+// every boot, so a change the tenant made was lost at each stop and start;
+// now the change stays, as any other file on the disk does.
 func TestToolboxdInitLeavesResolvConfToTheDisk(t *testing.T) {
 	for i, line := range strings.Split(string(toolboxdInitScript), "\n") {
 		code := strings.TrimSpace(line)

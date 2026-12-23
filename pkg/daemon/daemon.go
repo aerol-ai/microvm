@@ -2381,7 +2381,7 @@ type firecrackerRootfsAdapter struct {
 
 // ociInjectFiles converts the driver's inject files for the OCI builder.
 // One copy for both adapters: a field one of them forgot would be dropped
-// on that path alone (ReplaceSymlink, and with it a template's DNS, #1792).
+// on that path alone (ReplaceExisting, and with it a template's DNS, #1792).
 func ociInjectFiles(files []fcruntime.InjectFile) []oci.InjectFile {
 	if len(files) == 0 {
 		return nil
@@ -2389,11 +2389,11 @@ func ociInjectFiles(files []fcruntime.InjectFile) []oci.InjectFile {
 	out := make([]oci.InjectFile, len(files))
 	for i, f := range files {
 		out[i] = oci.InjectFile{
-			HostPath:       f.HostPath,
-			Content:        f.Content,
-			GuestPath:      f.GuestPath,
-			Mode:           f.Mode,
-			ReplaceSymlink: f.ReplaceSymlink,
+			HostPath:        f.HostPath,
+			Content:         f.Content,
+			GuestPath:       f.GuestPath,
+			Mode:            f.Mode,
+			ReplaceExisting: f.ReplaceExisting,
 		}
 	}
 	return out

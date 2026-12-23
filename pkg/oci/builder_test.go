@@ -364,13 +364,14 @@ func TestInjectFiles_RejectsSymlinkDestination(t *testing.T) {
 	}
 }
 
-// TestInjectFiles_ReplaceSymlink: a file marked ReplaceSymlink takes the
+// TestInjectFiles_ReplaceExisting: a file marked ReplaceExisting takes the
 // place of a symlink the image has at its path (/etc/resolv.conf to a stub
 // resolver, #1792), and the link's target is never written, whether it
 // dangles, points at a host file by an absolute path, or climbs out with
 // "..". A symlinked parent is still refused: only the last part may be a
-// link.
-func TestInjectFiles_ReplaceSymlink(t *testing.T) {
+// link. Other shapes at the path are in TestInjectFiles_ReplaceExistingShapes
+// (and, for a FIFO, builder_unix_test.go).
+func TestInjectFiles_ReplaceExisting(t *testing.T) {
 	const body = "nameserver 10.0.0.2\n"
 	for _, tc := range []struct {
 		name   string
@@ -395,7 +396,7 @@ func TestInjectFiles_ReplaceSymlink(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := injectFiles(root, []InjectFile{
-				{Content: []byte(body), GuestPath: "/etc/resolv.conf", Mode: 0o644, ReplaceSymlink: true},
+				{Content: []byte(body), GuestPath: "/etc/resolv.conf", Mode: 0o644, ReplaceExisting: true},
 			}); err != nil {
 				t.Fatalf("injectFiles: %v", err)
 			}
@@ -421,7 +422,7 @@ func TestInjectFiles_ReplaceSymlink(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := injectFiles(root, []InjectFile{
-			{Content: []byte(body), GuestPath: "/etc/resolv.conf", ReplaceSymlink: true},
+			{Content: []byte(body), GuestPath: "/etc/resolv.conf", ReplaceExisting: true},
 		}); err != nil {
 			t.Fatalf("injectFiles: %v", err)
 		}
@@ -444,7 +445,7 @@ func TestInjectFiles_ReplaceSymlink(t *testing.T) {
 			t.Fatal(err)
 		}
 		err := injectFiles(root, []InjectFile{
-			{Content: []byte(body), GuestPath: "/etc/resolv.conf", ReplaceSymlink: true},
+			{Content: []byte(body), GuestPath: "/etc/resolv.conf", ReplaceExisting: true},
 		})
 		if err == nil {
 			t.Fatal("expected symlink-parent rejection")
@@ -468,12 +469,77 @@ func TestInjectFiles_ReplaceSymlink(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.Chmod(etc, 0o755) })
 		err := injectFiles(root, []InjectFile{
-			{Content: []byte(body), GuestPath: "/etc/resolv.conf", ReplaceSymlink: true},
+			{Content: []byte(body), GuestPath: "/etc/resolv.conf", ReplaceExisting: true},
 		})
-		if err == nil || !strings.Contains(err.Error(), "replace symlink") {
-			t.Fatalf("injectFiles = %v, want a replace symlink error", err)
+		if err == nil || !strings.Contains(err.Error(), "oci: inject replace") {
+			t.Fatalf("injectFiles = %v, want an inject replace error", err)
 		}
 	})
+}
+
+// TestInjectFiles_ReplaceExistingShapes: what else an image can have at
+// /etc/resolv.conf. A read-only file and an empty directory are replaced by
+// the new file, as a symlink is; a directory that is not empty fails the
+// build with an error that says so. Before ReplaceExisting removed every
+// entry, a directory failed the open and a 0444 file failed a rootless
+// build.
+func TestInjectFiles_ReplaceExistingShapes(t *testing.T) {
+	const body = "nameserver 10.0.0.2\n"
+	for _, tc := range []struct {
+		name    string
+		plant   func(t *testing.T, path string)
+		wantErr string
+	}{
+		{name: "a read-only file", plant: func(t *testing.T, path string) {
+			if err := os.WriteFile(path, []byte("nameserver 127.0.0.11\n"), 0o444); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "an empty directory", plant: func(t *testing.T, path string) {
+			if err := os.Mkdir(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "a directory that is not empty", plant: func(t *testing.T, path string) {
+			if err := os.MkdirAll(filepath.Join(path, "keep"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, wantErr: "the image has a directory there that is not empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(root, "etc"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(root, "etc/resolv.conf")
+			tc.plant(t, path)
+			err := injectFiles(root, []InjectFile{
+				{Content: []byte(body), GuestPath: "/etc/resolv.conf", Mode: 0o644, ReplaceExisting: true},
+			})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("injectFiles = %v, want an error saying %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("injectFiles: %v", err)
+			}
+			assertInjectedResolvConf(t, path, body)
+		})
+	}
+}
+
+// assertInjectedResolvConf: path is a regular 0644 file holding body.
+func assertInjectedResolvConf(t *testing.T, path, body string) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o644 {
+		t.Fatalf("resolv.conf = %v, %v; want a regular 0644 file", info, err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != body {
+		t.Fatalf("resolv.conf = %q, want %q", got, body)
+	}
 }
 
 // TestBuild_StageFailure_SurfacesTail confirms a non-zero exit from any

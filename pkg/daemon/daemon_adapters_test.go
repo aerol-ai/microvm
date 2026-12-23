@@ -391,19 +391,19 @@ func TestOCIInjectFilesKeepsEveryField(t *testing.T) {
 	}
 	in := []fcruntime.InjectFile{
 		{HostPath: "/opt/toolboxd", GuestPath: "/usr/local/bin/toolboxd", Mode: 0o755},
-		{Content: []byte("nameserver 10.0.0.2\n"), GuestPath: "/etc/resolv.conf", Mode: 0o644, ReplaceSymlink: true},
+		{Content: []byte("nameserver 10.0.0.2\n"), GuestPath: "/etc/resolv.conf", Mode: 0o644, ReplaceExisting: true},
 	}
 	got := ociInjectFiles(in)
 	want := []oci.InjectFile{
 		{HostPath: "/opt/toolboxd", GuestPath: "/usr/local/bin/toolboxd", Mode: 0o755},
-		{Content: []byte("nameserver 10.0.0.2\n"), GuestPath: "/etc/resolv.conf", Mode: 0o644, ReplaceSymlink: true},
+		{Content: []byte("nameserver 10.0.0.2\n"), GuestPath: "/etc/resolv.conf", Mode: 0o644, ReplaceExisting: true},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("ociInjectFiles = %+v", got)
 	}
 	for i := range want {
 		if got[i].HostPath != want[i].HostPath || string(got[i].Content) != string(want[i].Content) ||
-			got[i].GuestPath != want[i].GuestPath || got[i].Mode != want[i].Mode || got[i].ReplaceSymlink != want[i].ReplaceSymlink {
+			got[i].GuestPath != want[i].GuestPath || got[i].Mode != want[i].Mode || got[i].ReplaceExisting != want[i].ReplaceExisting {
 			t.Fatalf("file %d = %+v, want %+v", i, got[i], want[i])
 		}
 	}
@@ -415,7 +415,7 @@ func TestOCIInjectFilesKeepsEveryField(t *testing.T) {
 			resolv = &f
 		}
 	}
-	if resolv == nil || !resolv.ReplaceSymlink || !strings.Contains(string(resolv.Content), "nameserver ") {
+	if resolv == nil || !resolv.ReplaceExisting || !strings.Contains(string(resolv.Content), "nameserver ") {
 		t.Fatalf("template disk resolv.conf = %+v, want the host's resolvers replacing any symlink", resolv)
 	}
 }

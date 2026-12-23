@@ -92,7 +92,7 @@ func (s *Service) FlagTemplatesNeedingRecreate(templates []*models.Template) {
 		}
 		s.logger.Warn("template must be created again: its sandboxes may have no DNS",
 			"template_id", tpl.ID, "image", tpl.Image, "status", tpl.Status,
-			"why", "an older release built its disk without /etc/resolv.conf, so name lookups can fail with \"bad address\"",
+			"why", "an older release built its disk without /etc/resolv.conf, so name lookups can fail with \"bad address\" (musl) or \"Temporary failure in name resolution\" (glibc)",
 			"fix", "create a new template from the same image under a new name, move new sandboxes to it, then delete this one; sandboxd never rebuilds a template by itself")
 	}
 	templatesNeedingRecreateGauge.Set(count)
