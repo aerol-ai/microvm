@@ -23,15 +23,35 @@ func TestToolboxImageFor(t *testing.T) {
 		// A local build's version names no image.
 		{"ghcr.io/aerol-ai/aerolvm:v0.7.6", "dev", "ghcr.io/aerol-ai/aerolvm:v0.7.6"},
 		{"ghcr.io/aerol-ai/aerolvm:v0.7.6", "v0.7.7-12-gabc123", "ghcr.io/aerol-ai/aerolvm:v0.7.6"},
-		// A digest, another tag, or no tag: as configured.
-		{"ghcr.io/aerol-ai/aerolvm:v0.7.6@sha256:abc", "v0.7.7", "ghcr.io/aerol-ai/aerolvm:v0.7.6@sha256:abc"},
+		// A chart from a release names the image by tag and digest
+		// (image.digests): kept while the worker runs that release, and
+		// after an in-place upgrade the old digest goes with the old tag
+		// (review P2-R3).
+		{"ghcr.io/aerol-ai/aerolvm:v0.7.7@sha256:abc", "v0.7.7", "ghcr.io/aerol-ai/aerolvm:v0.7.7@sha256:abc"},
+		{"ghcr.io/aerol-ai/aerolvm:v0.7.6@sha256:abc", "v0.7.7", "ghcr.io/aerol-ai/aerolvm:v0.7.7"},
+		{"registry.example:5000/aerolvm:v0.7.6@sha256:abc", "v0.7.7", "registry.example:5000/aerolvm:v0.7.7"},
+		// A bare digest, another tag, or no tag: as configured.
 		{"ghcr.io/aerol-ai/aerolvm@sha256:abc", "v0.7.7", "ghcr.io/aerol-ai/aerolvm@sha256:abc"},
+		{"registry.example:5000/aerolvm@sha256:abc", "v0.7.7", "registry.example:5000/aerolvm@sha256:abc"},
+		{"mirror.example/aerolvm:stable@sha256:abc", "v0.7.7", "mirror.example/aerolvm:stable@sha256:abc"},
 		{"mirror.example/aerolvm:stable", "v0.7.7", "mirror.example/aerolvm:stable"},
 		{"registry.example:5000/aerolvm", "v0.7.7", "registry.example:5000/aerolvm"},
 	} {
 		if got := toolboxImageFor(tc.image, tc.ver); got != tc.want {
 			t.Errorf("toolboxImageFor(%q, %q) = %q, want %q", tc.image, tc.ver, got, tc.want)
 		}
+	}
+}
+
+// Review P2-R3: a pod-mode worker's SB_KUBEPOD_TOOLBOX_IMAGE comes from the
+// chart's image helper, which names a release chart's image by tag and
+// digest. An in-place upgrade never changes the worker's env, so unless the
+// follow drops the old digest, new sandbox pods keep the old toolboxd.
+func TestToolboxFollowsAnInPlaceUpgradeWithAStampedChart(t *testing.T) {
+	stamped := "ghcr.io/aerol-ai/aerolvm:v0.7.14@sha256:" + strings.Repeat("a", 64)
+	got := toolboxImageFor(stamped, "v0.7.15")
+	if !strings.Contains(got, ":v0.7.15") {
+		t.Fatalf("worker v0.7.15 uses toolbox image %s: its new sandbox pods get v0.7.14's toolboxd", got)
 	}
 }
 

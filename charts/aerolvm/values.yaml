@@ -71,7 +71,9 @@ image:
   # and digest: a tag moved later changes nothing. A chart from a clone has
   # none. Used only while registry is ghcr.io/aerol-ai and tag is empty: a
   # mirror's copy can have another digest, and a tag you set names other
-  # images.
+  # images. A pod-mode worker's toolbox image (podMode.toolbox) keeps the
+  # digest only while the worker runs this release: after an in-place
+  # upgrade it names the new release's image by tag.
   digests: {}
 
 # The API token every client sends (Authorization: Bearer). Empty makes one
