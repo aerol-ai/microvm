@@ -19,6 +19,14 @@ import (
 // FileName is the release asset name.
 const FileName = "release.json"
 
+// ChecksumsName and ChecksumsSigName are the release's checksums.txt and
+// the release key's signature over it (internal/releasesig), which a node
+// upgrade checks before it trusts any hash in it.
+const (
+	ChecksumsName    = "checksums.txt"
+	ChecksumsSigName = ChecksumsName + ".sig"
+)
+
 // Metadata is release.json.
 type Metadata struct {
 	// Version is the release tag, such as v0.6.12.

@@ -154,6 +154,16 @@ func (a *app) pullRelease(ctx context.Context, f *releaseFetcher, version string
 	if err := add(checksumsName); err != nil {
 		return nil, 0, err
 	}
+	// The signature travels with checksums.txt, for the nodes to check; a
+	// release from before signed checksums has none.
+	if _, err := f.download(ctx, version, checksumsSigName, filepath.Join(tmp, checksumsSigName), "", maxMetaBytes); err != nil {
+		if !errors.Is(err, errNotPublished) {
+			return nil, 0, err
+		}
+		a.note("aerolvm: warning: %s publishes no %s; a node whose sandboxd checks release signatures refuses this bundle", version, checksumsSigName)
+	} else if err := add(checksumsSigName); err != nil {
+		return nil, 0, err
+	}
 	fetch := func(name string) error {
 		a.note("aerolvm: downloading %s", name)
 		if _, err := f.download(ctx, version, name, filepath.Join(tmp, name), files[name], upgradewire.MaxUploadBytes); err != nil {

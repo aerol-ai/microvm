@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -706,5 +707,142 @@ func TestDecommissionWaitsForCreatesOnTheirWay(t *testing.T) {
 	g.reconcile(n.Name)
 	if got := g.node(n.Name); passes != 2 || g.pod(testWorkerNS, n.Name) != nil || len(g.api.deleted) != 1 || got.Status.State != v1.StateRemoved {
 		t.Fatalf("after the creates finished: %d passes, deleted %v, state %s", passes, g.api.deleted, got.Status.State)
+	}
+}
+
+// A gossip disagreement's hold (viewsDisagreed) runs lostFailoverBound from
+// the refusal that began this disagreement, when that came after the
+// deadline. The EvacuateRefused condition stays True across reason
+// changes, so its LastTransitionTime was the first refusal of any kind. A
+// disagreement that began more than lostFailoverBound past the deadline,
+// after an earlier refusal, got no hold at all: the next answer that had
+// the worker dead ended the moves, while a server had seen it alive moments
+// before (#1889). Each case runs its earlier passes, then a new
+// disagreement 30 minutes past the deadline, then dead answers. The moves
+// must end only lostFailoverBound after the new disagreement began, as read
+// on the clock of the pass that ends them.
+func TestDisagreementHoldStartsAtItsOwnRefusal(t *testing.T) {
+	notAlive := &aerolapi.Error{Status: http.StatusConflict, Reason: "cluster: the node is not alive; the dead-owner failover handles its sandboxes"}
+	notDrained := &aerolapi.Error{Status: http.StatusConflict, Reason: "cluster: cordon the node before evacuating it"}
+	alive := aerolapi.Node{Alive: true, SandboxesOwned: 2}
+	dead := aerolapi.Node{SandboxesOwned: 2}
+	// answer is one evacuate pass, at its time from the deadline: the
+	// leader's refusal (nil: the pass answers), the node read, and the
+	// EvacuateRefused reason it leaves ("": none).
+	type answer struct {
+		at      time.Duration
+		refusal *aerolapi.Error
+		node    aerolapi.Node
+		reason  string
+	}
+	notDrainedPastDeadline := []answer{
+		{at: -time.Minute, refusal: notDrained, node: alive, reason: refusedNotDrained},
+		{at: time.Minute, refusal: notDrained, node: alive, reason: refusedNotDrainedPastDeadline},
+	}
+	for _, tc := range []struct {
+		name   string
+		before []answer
+		// restart starts each pass after the new disagreement began with a
+		// fresh operator process (as on another machine): only status is
+		// left.
+		restart bool
+		// after are the dead answers once the disagreement began, each at
+		// its time from the start as that pass's clock reads it: all but
+		// the last are held, the last ends the moves. Nil: on a correct
+		// clock, ending lostFailoverBound after the start.
+		after []time.Duration
+	}{
+		{name: "a not-drained wait past the deadline (#1889)", before: notDrainedPastDeadline},
+		// The leader checks the drain mark before gossip, so a not-drained
+		// refusal (someone uncordoned it) says nothing about the views.
+		{name: "an earlier disagreement, then a not-drained refusal", before: []answer{
+			{at: -time.Minute, refusal: notAlive, node: alive, reason: refusedViewsDisagree},
+			{at: time.Minute, refusal: notAlive, node: dead, reason: refusedViewsDisagreePastDeadline},
+			{at: 2 * time.Minute, refusal: notDrained, node: alive, reason: refusedNotDrainedPastDeadline},
+		}},
+		{name: "an earlier disagreement, then a pass answers", before: []answer{
+			{at: -time.Minute, refusal: notAlive, node: alive, reason: refusedViewsDisagree},
+			{at: 2 * time.Minute, node: alive},
+		}},
+		// A slow clock keeps the start a correct one wrote. Rewritten to
+		// its own now, the start was 4 minutes early, and back on a
+		// correct clock the moves ended 6 minutes in (#1939 review).
+		{name: "a restart onto a clock 4 minutes behind, then back: the start stays", before: notDrainedPastDeadline, restart: true,
+			after: []time.Duration{-4 * time.Minute, 2 * time.Minute, 6 * time.Minute, lostFailoverBound - time.Second, lostFailoverBound}},
+		// A start more than lostFailoverBound ahead becomes the first
+		// pass's now: the hold is not stretched by the whole skew.
+		{name: "a clock 15 minutes behind: held lostFailoverBound from its first pass", before: notDrainedPastDeadline,
+			after: []time.Duration{-15 * time.Minute, -14 * time.Minute, -5*time.Minute - time.Second, -5 * time.Minute}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := bootstrapped(testCluster())
+			n := node("prod-general-hold1", v1.RoleWorker, "general", "z-a")
+			g := newNodeRig(t, c, n, machine("m1"))
+			decommissioning(t, g, n.Name)
+			var refusal atomic.Pointer[aerolapi.Error]
+			g.api.evacuate = func(string, aerolapi.EvacuateRequest) (aerolapi.EvacuateResult, error) {
+				if e := refusal.Load(); e != nil {
+					return aerolapi.EvacuateResult{}, e
+				}
+				return aerolapi.EvacuateResult{RemainingMovable: 2}, nil
+			}
+			deleted := func() int {
+				g.api.mu.Lock()
+				defer g.api.mu.Unlock()
+				return len(g.api.deleted)
+			}
+			deadline := g.node(n.Name).Status.Decommission.Deadline.Time
+			pass := func(at time.Time, a answer) *metav1.Condition {
+				t.Helper()
+				g.now = at
+				refusal.Store(a.refusal)
+				g.api.mu.Lock()
+				g.api.nodes[n.Name] = a.node
+				g.api.mu.Unlock()
+				g.reconcile(n.Name)
+				got := g.node(n.Name)
+				if got == nil || deleted() != 0 || got.Status.State == v1.StateRemoved {
+					t.Fatalf("pass %s past the deadline (%+v): the moves ended, deleted %d", at.Sub(deadline), a.node, deleted())
+				}
+				cond := meta.FindStatusCondition(got.Status.Conditions, CondEvacuateRefused)
+				if (a.reason == "" && cond != nil) || (a.reason != "" && (cond == nil || cond.Reason != a.reason)) {
+					t.Fatalf("pass %s past the deadline: condition %+v, want reason %q", at.Sub(deadline), cond, a.reason)
+				}
+				return cond
+			}
+			for _, a := range tc.before {
+				pass(deadline.Add(a.at), a)
+			}
+			began := deadline.Add(30 * time.Minute)
+			cond := pass(began, answer{refusal: notAlive, node: alive, reason: refusedViewsDisagreePastDeadline})
+			if !cond.LastTransitionTime.Time.Equal(began) {
+				t.Fatalf("the disagreement's start is %s past the deadline, want its own refusal's, %s", cond.LastTransitionTime.Sub(deadline), began.Sub(deadline))
+			}
+			after := tc.after
+			if after == nil {
+				after = []time.Duration{0, time.Minute, lostFailoverBound - time.Second, lostFailoverBound}
+			}
+			for i, at := range after {
+				if tc.restart {
+					g.r.evacOnce, g.r.evacs = sync.Once{}, nil
+					g.r.auditWaitOnce, g.r.waits = sync.Once{}, nil
+				}
+				if i < len(after)-1 {
+					pass(began.Add(at), answer{refusal: notAlive, node: dead, reason: refusedViewsDisagreePastDeadline})
+					continue
+				}
+				// The hold is over: a dead answer ends the moves, with what
+				// the worker still owns left on it.
+				g.now = began.Add(at)
+				g.reconcile(n.Name)
+			}
+			got := g.node(n.Name)
+			if got == nil || deleted() != 1 || got.Status.State != v1.StateRemoved || got.Status.Decommission.Remaining != 2 {
+				t.Fatalf("at %s from the disagreement's start, its hold should be over: deleted %d, AerolNode %+v", after[len(after)-1], deleted(), got)
+			}
+			if meta.FindStatusCondition(got.Status.Conditions, CondEvacuateRefused) != nil {
+				t.Fatal("the condition outlived the wait")
+			}
+		})
 	}
 }

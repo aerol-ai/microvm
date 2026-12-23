@@ -20,7 +20,9 @@ keeps its old files and rolls back if the new ones do not come up. See
 [`../setup/runbooks/cluster-upgrades.md`](../setup/runbooks/cluster-upgrades.md).
 For a dev build, `aerolvm upgrade apply <version> --from ./dist
 --allow-unversioned --wait` pushes the files in `./dist` (with their
-`checksums.txt`) to every node.
+`checksums.txt`) to every node. A dev build has no release signature, so
+each node needs `SB_UPGRADE_ALLOW_UNSIGNED=true` in
+`/etc/sandboxd/sandboxd.env` first.
 
 ## Prereqs
 

@@ -83,6 +83,12 @@ type Paths struct {
 	GatewaySocket string
 	// ReleaseURL is the download base when a request has no --from.
 	ReleaseURL string
+	// AllowUnsigned is SB_UPGRADE_ALLOW_UNSIGNED=true in the node's env
+	// files: this node installs files no release signature covers (a dev
+	// or test fleet that upgrades its own builds over the API). A node
+	// setting, never a request field, so only who can write the node's
+	// /etc/sandboxd can turn the check off (signature.go).
+	AllowUnsigned bool
 	// Split is a node in privilege mode split (SB_PRIVILEGE_MODE): sandboxd
 	// runs as a user with no rights, so its data folder is no place for
 	// root's upgrade files (errSplitStateDir).
@@ -196,6 +202,7 @@ func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (
 		GatewaySocket: get("SB_EGRESS_GATEWAY_SOCKET", defaultGateway),
 		ReleaseURL:    strings.TrimRight(get("SB_RELEASE_URL", DefaultReleaseURL), "/"),
 	}
+	p.AllowUnsigned = strings.EqualFold(get("SB_UPGRADE_ALLOW_UNSIGNED", ""), "true")
 	if strings.EqualFold(get("SB_PRIVILEGE_MODE", ""), "split") {
 		p.Split = true
 		p.RootdDir = filepath.Clean(get("SB_ROOTD_BIN_DIR", DefaultRootdDir))
