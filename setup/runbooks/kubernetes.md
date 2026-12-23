@@ -952,9 +952,10 @@ Why each step:
    in the pod until the pod is replaced.
 2. The new Caddy starts with only its base config: no `:443` listener and
    no sandbox routes. sandboxd puts them back when it starts, and not
-   before: sandbox links through this pod stay down until step 2. A
-   sandboxd restart keeps every sandbox running. You need permission to
-   create `pods/exec`.
+   before ([#1967](https://github.com/aerol-ai/microvm/issues/1967)):
+   sandbox links through this pod stay down until step 2. A sandboxd
+   restart keeps every sandbox running. You need permission to create
+   `pods/exec`.
 
 Both commands pick the process by name, never by number. With WASM, V8 or
 Firecracker sandboxes, or external storage, the pod's containers share one
