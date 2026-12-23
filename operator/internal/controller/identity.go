@@ -430,9 +430,15 @@ func joined(n *v1.AerolNode, pod string) bool {
 	return false
 }
 
-// joinURL is the join listener the pod uses: the answering server's, else
-// server 0's stable DNS name (servers advertise their DNS names, C4).
+// joinURL is the join listener the pod uses: a remote cell's as this
+// cluster reaches it, else the answering server's, else server 0's stable
+// DNS name (servers advertise their DNS names, C4).
 func joinURL(c *v1.AerolCluster, tok aerolapi.JoinToken) string {
+	if ro := remoteOrchestrator(c); ro != nil {
+		// The servers name their in-cluster addresses, which a pod in
+		// this cluster cannot reach.
+		return strings.TrimRight(ro.JoinURL, "/")
+	}
 	if len(tok.JoinURLs) > 0 {
 		return tok.JoinURLs[0]
 	}

@@ -905,6 +905,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		}
 		registerSlotPoolsProvider(cfg, clusterClient, svc.LocalSlotPools)
 		registerSnapshotFormatProvider(cfg, clusterClient, svc.FirecrackerSnapshotFormat)
+		registerCapacityPushSource(cfg, clusterClient, svc.Capacity)
 		if cfg.EnableWasm && cfg.IsWorker() {
 			if withModules, ok := clusterClient.(interface {
 				SetLocalWasmModuleIDsProvider(func() ([]string, bool))
@@ -2269,6 +2270,24 @@ func registerSnapshotFormatProvider(cfg config.Config, client any, format func()
 		return
 	}
 	withFormat.SetLocalSnapshotFormatProvider(format)
+}
+
+// registerCapacityPushSource gives a worker behind the link
+// (SB_CLUSTER_ORCHESTRATOR=remote) what it pushes to the orchestrator: the
+// snapshot its /v1/capacity gives a server, which the orchestrator pulls
+// from every other node (internal/cluster/capacity_push.go). A client
+// without the hook (Cluster, Noop) is left alone.
+func registerCapacityPushSource(cfg config.Config, client any, snapshot func() capacity.Snapshot) {
+	if !cfg.OrchestratorRemote() || !cfg.IsWorker() || snapshot == nil {
+		return
+	}
+	withPush, ok := client.(interface {
+		SetCapacityPushSource(func() capacity.Snapshot)
+	})
+	if !ok {
+		return
+	}
+	withPush.SetCapacityPushSource(snapshot)
 }
 
 // warnSwitchedOffRuntimes logs, once at start, the SB_HOST_RUNTIMES names

@@ -31,6 +31,7 @@ import (
 //	new node ─► server:7003 GET  /v1/join/cluster-info  ─► ca.crt + HMAC(discovery key)
 //	         ─► server:7003 POST /v1/join               ─► check token, version, CSR
 //	                                                    ─► dial back the caller's source IP
+//	                                                       (never a remote node: joinReach)
 //	                                                    ─► leader: opAdmitNode (one winner per ID)
 //	                                                    ─► sign; answer cert, gossip key, peers,
 //	                                                       credentials, CA key (servers only)
@@ -92,6 +93,17 @@ var (
 	// ErrPeerNotServer is a server-only internal call from a peer whose
 	// admitted role, or Raft membership, is not a server's.
 	ErrPeerNotServer = errors.New("cluster: only server nodes may call this")
+	// ErrJoinRemoteRole is a remote join (SB_CLUSTER_ORCHESTRATOR=remote)
+	// for the server role: the orchestrator runs on this side only.
+	ErrJoinRemoteRole = errors.New("cluster: a remote node joins as a worker or gateway (ingress), never as an orchestrator (server) node")
+	// ErrJoinNoLink is a remote join on an orchestrator node that does not
+	// listen for links: nothing could ever reach the node it would admit.
+	ErrJoinNoLink = errors.New("cluster: this orchestrator node has no link listener (SB_CLUSTER_LINK_LISTEN), so it cannot admit a remote node")
+	// ErrJoinFlatOnControlOnly is a worker or gateway join without --remote
+	// on an orchestrator-only cell (it serves no sandbox routes, D5): the
+	// cell's workers and gateways are all remote, and a flat answer would
+	// carry this side's gossip key (BYOC M1 review N1).
+	ErrJoinFlatOnControlOnly = errors.New("cluster: this cell runs only the orchestrator (SB_CLUSTER_SERVE_SANDBOX_ROUTES=false): a worker or gateway joins it only with --remote")
 )
 
 // JoinTokenCreateRequest makes a join token. TTL is a Go duration ("2h");
@@ -205,6 +217,10 @@ type JoinRequest struct {
 	// version. Optional: an older joiner sends none and is judged by its
 	// build version.
 	FSMOpsVersion int `json:"fv,omitempty"`
+	// Remote is a node that runs with SB_CLUSTER_ORCHESTRATOR=remote
+	// (joinReach): it is not dialled back, and its answer carries none of
+	// this side's gossip settings.
+	Remote bool `json:"remote,omitempty"`
 }
 
 // JoinCredentials is the credential bundle: what cluster-init.sh's
@@ -234,6 +250,10 @@ type JoinResponse struct {
 	Version        string           `json:"version"`
 	Replay         bool             `json:"replay,omitempty"`
 	DialBack       []DialBackResult `json:"dial_back,omitempty"`
+	// LinkEndpoints, in a remote join's answer, are the link addresses a
+	// remote gateway dials (SB_CLUSTER_LINK_ENDPOINTS): the joiner's
+	// orchestrator file. Empty when the cell names none.
+	LinkEndpoints []string `json:"link_endpoints,omitempty"`
 	// PATToken is the operator PAT (SB_PAT_TOKEN). A server gets it: it
 	// already gets the CA key, and the operator's tools on it use the PAT.
 	// A worker or ingress node gets it only from a cluster where some
@@ -270,6 +290,8 @@ type PreflightRequest struct {
 	// that very key is a re-run, not a clash.
 	NodeID  string `json:"node_id,omitempty"`
 	KeyHash string `json:"key_hash,omitempty"`
+	// Remote is JoinRequest.Remote: no dial-back.
+	Remote bool `json:"remote,omitempty"`
 }
 
 // PreflightResponse reports the dial-back and the server's clock.
@@ -402,6 +424,12 @@ func JoinReason(err error) string {
 		return "ca_mode"
 	case errors.Is(err, ErrJoinCertRequired):
 		return "no_client_cert"
+	case errors.Is(err, ErrJoinRemoteRole):
+		return "remote_role"
+	case errors.Is(err, ErrJoinNoLink):
+		return "no_link"
+	case errors.Is(err, ErrJoinFlatOnControlOnly):
+		return "remote_only"
 	}
 	return "error"
 }
@@ -912,8 +940,51 @@ func dialBack(ctx context.Context, dial dialFunc, source netip.Addr, ports []Dia
 	return out, ok
 }
 
+// joinReach is a join's check that the node can be reached, before
+// anything is written. A node on this side is dialled back on its ports.
+// A remote node (SB_CLUSTER_ORCHESTRATOR=remote, plans/managed-sandbox-
+// plane.md Phase 1 item 5) is not: only outbound 443 leaves its network,
+// so no dial could reach it, and nothing here ever dials it. The
+// orchestrator reaches it only through a gateway's link, and knows it only
+// from there (link_wire.go): a gateway once it links, a worker once a
+// gateway reports it. Until then the peer authorizer refuses its calls and
+// no placement can name it, so that first link or report is the check a
+// dial-back makes for a node on this side.
+func (c *Cluster) joinReach(ctx context.Context, role string, remote bool, p *JoinPorts, source netip.Addr) ([]DialBackResult, bool, error) {
+	if remote {
+		if role == JoinRoleServer {
+			return nil, false, ErrJoinRemoteRole
+		}
+		if c.link == nil {
+			return nil, false, ErrJoinNoLink
+		}
+		return []DialBackResult{}, true, nil
+	}
+	if role != JoinRoleServer && c.cfg.ClusterNoSandboxRoutes {
+		return nil, false, ErrJoinFlatOnControlOnly
+	}
+	ports, err := dialBackPorts(role, p)
+	if err != nil {
+		return nil, false, err
+	}
+	results, ok := dialBack(ctx, c.joinDial, source, ports)
+	return results, ok, nil
+}
+
+// remoteJoinAnswer is a remote node's answer. Its data plane gossips only
+// within itself, under a key and with peers of its own (Phase 4h keeps
+// both on the customer's side), so the answer carries neither this side's
+// gossip key nor this side's gossip addresses: the key would let the node
+// into the orchestrator's gossip, and the addresses are ones it cannot
+// reach. It names the link endpoints instead.
+func (c *Cluster) remoteJoinAnswer(out *JoinResponse) {
+	out.GossipKey = ""
+	out.BootstrapPeers = []string{}
+	out.LinkEndpoints = append([]string(nil), c.cfg.ClusterLinkEndpoints...)
+}
+
 // JoinPreflight checks a token (without using it) and dials the caller
-// back. It signs nothing.
+// back (a remote caller is not dialled: joinReach). It signs nothing.
 func (c *Cluster) JoinPreflight(ctx context.Context, req PreflightRequest, source netip.Addr) (PreflightResponse, error) {
 	tok, err := c.checkJoinToken(req.Token)
 	if err != nil {
@@ -926,11 +997,10 @@ func (c *Cluster) JoinPreflight(ctx context.Context, req PreflightRequest, sourc
 	if err != nil {
 		return PreflightResponse{}, err
 	}
-	ports, err := dialBackPorts(role, req.Ports)
+	results, ok, err := c.joinReach(ctx, role, req.Remote, req.Ports, source)
 	if err != nil {
 		return PreflightResponse{}, err
 	}
-	results, ok := dialBack(ctx, c.joinDial, source, ports)
 	inUse := c.nodeIDTaken(strings.TrimSpace(req.NodeID), strings.TrimSpace(req.KeyHash))
 	return PreflightResponse{
 		OK: ok && !inUse, Role: role, DialBack: results, ServerTime: time.Now().UTC(), Version: c.joinVersion(), NodeIDInUse: inUse,
@@ -985,11 +1055,10 @@ func (c *Cluster) Join(ctx context.Context, req JoinRequest, source netip.Addr) 
 	if signer == nil {
 		return JoinResponse{}, ErrNoCASigner
 	}
-	ports, err := dialBackPorts(role, req.Ports)
+	results, ok, err := c.joinReach(ctx, role, req.Remote, req.Ports, source)
 	if err != nil {
 		return JoinResponse{}, err
 	}
-	results, ok := dialBack(ctx, c.joinDial, source, ports)
 	if !ok {
 		return JoinResponse{}, &JoinDialBackError{Results: results}
 	}
@@ -1020,7 +1089,10 @@ func (c *Cluster) Join(ctx context.Context, req JoinRequest, source netip.Addr) 
 	if admitted.Node.IsServer() {
 		out.CAKey = string(signer.KeyPEM())
 	}
-	c.addJoinPAT(&out, admitted.Node.IsServer())
+	if req.Remote {
+		c.remoteJoinAnswer(&out)
+	}
+	c.addJoinPAT(&out, admitted.Node.IsServer(), req.Remote)
 	if c.logger != nil {
 		c.logger.Info("cluster: node joined", "node_id", nodeID, "role", out.Role, "token_id", tok.ID,
 			"source", source.String(), "replay", admitted.Replay, "replaced_deny", admitted.ReplacedDeny)

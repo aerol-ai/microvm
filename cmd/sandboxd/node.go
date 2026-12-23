@@ -88,6 +88,7 @@ a join command and a login line. Run install.sh first. Safe to run again.
 
 const joinUsage = `usage: sudo sandboxd join <url> --token <id.secret> [--ca-cert-hash sha256:<hex>]
                           [--node-id <id>] [--advertise <ip>] [--role <role>]
+                          [--remote --gossip-key <key> [--peers <host:port>,...]]
        sandboxd join --from-operator <url> --operator-ca <base64> --files-only
                           [--identity-token <file>] [--node-id <id>] [--advertise <ip>] [--role <role>]
 
@@ -123,10 +124,20 @@ answer.
   --operator-ca <base64>      the CA the operator's certificate chains to
   --identity-token <file>     the pod's projected ServiceAccount token
                               (default /var/run/aerolvm-identity/token)
+  --remote                    a gateway or worker of a data plane whose
+                              orchestrator runs elsewhere (BYOC), reached
+                              only over outbound 443: nothing dials this
+                              node back. SB_CLUSTER_ORCHESTRATOR=remote in
+                              sandboxd.env means the same
+  --gossip-key <key>          with --remote: the data plane's own gossip
+                              key, the same on each of its nodes; the
+                              orchestrator never sends one
+  --peers <host:port>,...     with --remote: other nodes of this data plane
+                              to gossip with (none on its first node)
 `
 
 const preflightUsage = `usage: sandboxd preflight [--join <url> --token <id.secret>] [--ca-cert-hash sha256:<hex>]
-                          [--role server|worker|ingress] [--node-id <id>] [-o text|json]
+                          [--role server|worker|ingress] [--node-id <id>] [--remote] [-o text|json]
        sandboxd preflight --pod [--kvm | --nitro] [-o text|json]
 
 Checks this machine, and with --join the network to the cluster, before init
@@ -209,6 +220,8 @@ type nodeFlags struct {
 	pod, kvm, nitro                   bool
 	byCert                            bool
 	externalCA                        bool
+	remote                            bool
+	peers                             string
 	fromOperator, operatorCA          string
 	identityToken                     string
 }
@@ -244,6 +257,7 @@ func parseNodeArgs(cmd string, args []string) (*nodeFlags, []string, error) {
 		fs.BoolVar(&f.pod, "pod", false, "")
 		fs.BoolVar(&f.kvm, "kvm", false, "")
 		fs.BoolVar(&f.nitro, "nitro", false, "")
+		fs.BoolVar(&f.remote, "remote", false, "")
 	case adoptSubcommand:
 		fs.StringVar(&f.caKey, "ca-key", "", "")
 	case resetSubcommand:
@@ -270,6 +284,9 @@ func parseNodeArgs(cmd string, args []string) (*nodeFlags, []string, error) {
 		fs.StringVar(&f.fromOperator, "from-operator", "", "")
 		fs.StringVar(&f.operatorCA, "operator-ca", "", "")
 		fs.StringVar(&f.identityToken, "identity-token", "/var/run/aerolvm-identity/token", "")
+		fs.BoolVar(&f.remote, "remote", false, "")
+		fs.StringVar(&f.gossipKey, "gossip-key", "", "")
+		fs.StringVar(&f.peers, "peers", "", "")
 	}
 	var positional []string
 	rest := args
@@ -348,6 +365,10 @@ func runNodeCLI(cmd string, args []string, stdout, stderr io.Writer) int {
 		o := nodejoin.JoinOptions{
 			Token: f.token, CACertHash: f.caHash, NodeID: f.nodeID, Advertise: f.advertise,
 			Address: f.address(), WaitTimeout: f.waitTimeout, FilesOnly: f.filesOnly, ByCertificate: f.byCert,
+			Remote: f.remote, GossipKey: f.gossipKey,
+		}
+		if f.peers != "" {
+			o.Peers = strings.Split(f.peers, ",")
 		}
 		if len(positional) == 1 {
 			o.URL = positional[0]
@@ -434,7 +455,7 @@ func runPreflight(ctx context.Context, f *nodeFlags, host nodejoin.Host, paths n
 	}
 	pf := &nodejoin.Preflighter{Paths: paths, Host: host, Version: version.Version}
 	report, err := pf.Run(ctx, nodejoin.PreflightOptions{
-		JoinURL: f.joinURL, Token: f.token, CACertHash: f.caHash, Role: f.role, NodeID: f.nodeID,
+		JoinURL: f.joinURL, Token: f.token, CACertHash: f.caHash, Role: f.role, NodeID: f.nodeID, Remote: f.remote,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "sandboxd preflight: %v\n", err)

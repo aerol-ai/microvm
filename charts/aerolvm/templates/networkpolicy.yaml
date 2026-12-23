@@ -169,6 +169,13 @@ spec:
       ports:
         - { protocol: TCP, port: 21212 }
     {{- end }}
+    {{- if .Values.cluster.orchestrator.controlOnly.enabled }}
+    # An orchestrator-only cell (BYOC): gateways in other clusters dial
+    # the link listener through the link Service. The link checks each
+    # one's certificate itself, as the gateways' client ports do.
+    - ports:
+        - { protocol: TCP, port: 7443 }
+    {{- end }}
 ---
 # The gateways take every client's request: anyone may reach their client
 # ports (the API, SSH, and HTTPS with the edge). The cluster ports

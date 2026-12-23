@@ -2,12 +2,43 @@
 {{- if not .Values.cluster.zones }}
 {{- fail "mode: cluster needs cluster.zones, such as [eu-west-1a, eu-west-1b, eu-west-1c]" }}
 {{- end }}
-{{- if not .Values.cluster.workerPools }}
+{{- /* BYOC shapes (cluster.orchestrator): the operator refuses the same
+settings; refusing them here says so at install. */}}
+{{- $remote := .Values.cluster.orchestrator.remote }}
+{{- $isRemote := ne ($remote.apiURL | default "") "" }}
+{{- $controlOnly := .Values.cluster.orchestrator.controlOnly.enabled }}
+{{- if and $isRemote $controlOnly }}
+{{- fail "cluster.orchestrator: remote.apiURL and controlOnly.enabled are both set; a cell either runs its orchestrator elsewhere or is only one" }}
+{{- end }}
+{{- /* A remote cell's operator signs in with an API token (avm_) made on
+this cell. With identity off no node takes one, and the only credential
+that works is this cell's admin token, which must never leave it. */}}
+{{- if and $controlOnly (not .Values.identity.enabled) }}
+{{- fail "cluster.orchestrator.controlOnly needs identity.enabled=true: each remote cell's operator signs in with an API token made on this cell, and with identity off no node takes one" }}
+{{- end }}
+{{- if $isRemote }}
+{{- if not $remote.joinURL }}
+{{- fail "cluster.orchestrator.remote needs joinURL, the orchestrator's join listener as this cluster reaches it" }}
+{{- end }}
+{{- if not $remote.endpoints }}
+{{- fail "cluster.orchestrator.remote needs endpoints, the orchestrator's link addresses (host:port)" }}
+{{- end }}
+{{- if not $remote.enrollmentSecret }}
+{{- fail "cluster.orchestrator.remote needs enrollmentSecret, the Secret holding this install's enrollment credential" }}
+{{- end }}
+{{- if and (hasPrefix "http://" $remote.apiURL) (not $remote.insecureAPI) }}
+{{- fail "cluster.orchestrator.remote.apiURL is http://: the enrollment credential would cross the network in the clear; use https://, or insecureAPI: true for a lab on one machine" }}
+{{- end }}
+{{- if .Values.cluster.externalCA.issuerRef.name }}
+{{- fail "cluster.externalCA is not supported with cluster.orchestrator.remote yet" }}
+{{- end }}
+{{- end }}
+{{- if and (not $controlOnly) (not .Values.cluster.workerPools) }}
 {{- fail "mode: cluster needs at least one entry in cluster.workerPools" }}
 {{- end }}
 {{- /* Each pool's runtimes need a default sandboxd starts with: the rule
 refuses a pool with none, here at install, as the operator does. */}}
-{{- range .Values.cluster.workerPools }}
+{{- range (ternary list .Values.cluster.workerPools $controlOnly) }}
 {{- $offers := include "aerolvm.poolOffers" (dict "root" $ "pool" .) | fromJson }}
 {{- /* A machine cannot offer more than it has: a figure above memoryGiB
 is most likely the Ki kubectl shows. The operator refuses it too. */}}
@@ -163,6 +194,10 @@ metadata:
   name: {{ .Values.cluster.name }}
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
+  {{- if and $isRemote $remote.insecureAPI }}
+  annotations:
+    aerolvm.io/insecure-orchestrator-api: "true"
+  {{- end }}
 spec:
   version: {{ .Values.cluster.version | default .Chart.AppVersion | quote }}
   cell: {{ .Values.cluster.cell }}
@@ -171,6 +206,11 @@ spec:
   images:
     registry: {{ .Values.image.registry | quote }}
     pullPolicy: {{ .Values.image.pullPolicy }}
+  {{- if $isRemote }}
+  # The orchestrator runs elsewhere: no servers here.
+  servers:
+    count: 0
+  {{- else }}
   servers:
     count: {{ .Values.cluster.servers.count }}
     storage:
@@ -195,8 +235,14 @@ spec:
     tolerations:
       {{- toYaml . | nindent 6 }}
     {{- end }}
+  {{- end }}
   gateways:
+    {{- if $controlOnly }}
+    # Only the orchestrator here: the gateways are in another cluster.
+    minReplicas: 0
+    {{- else }}
     minReplicas: {{ .Values.cluster.gateways.minReplicas }}
+    {{- end }}
     maxReplicas: {{ .Values.cluster.gateways.maxReplicas }}
     resources:
       {{- toYaml .Values.cluster.gateways.resources | nindent 6 }}
@@ -218,8 +264,43 @@ spec:
     tolerations:
       {{- toYaml . | nindent 6 }}
     {{- end }}
+  {{- if $controlOnly }}
+  workerPools: []
+  {{- else }}
   workerPools:
     {{- toYaml .Values.cluster.workerPools | nindent 4 }}
+  {{- end }}
+  {{- if $isRemote }}
+  orchestrator:
+    remote:
+      apiURL: {{ $remote.apiURL | quote }}
+      joinURL: {{ $remote.joinURL | quote }}
+      endpoints:
+        {{- range $remote.endpoints }}
+        - {{ . | quote }}
+        {{- end }}
+      enrollmentSecret:
+        name: {{ $remote.enrollmentSecret | quote }}
+      {{- with $remote.caBundleSecret }}
+      caBundleSecret:
+        name: {{ . | quote }}
+      {{- end }}
+  {{- else if $controlOnly }}
+  orchestrator:
+    controlOnly:
+      {{- with .Values.cluster.orchestrator.controlOnly.linkEndpoints }}
+      linkEndpoints:
+        {{- range . }}
+        - {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      linkService:
+        type: {{ .Values.cluster.orchestrator.controlOnly.linkService.type | default "LoadBalancer" }}
+        {{- with .Values.cluster.orchestrator.controlOnly.linkService.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+  {{- end }}
   {{- if .Values.edge.enabled }}
   edge:
     domain: {{ .Values.edge.domain | quote }}
