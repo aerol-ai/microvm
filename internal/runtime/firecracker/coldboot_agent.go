@@ -53,6 +53,19 @@ func ColdBootInjectFiles(toolboxBinaryPath, toolboxToken string, slot *TapSlot) 
 	return coldBootInjectFiles(toolboxBinaryPath, toolboxToken, slot)
 }
 
+// InjectsResolvConf reports whether files put /etc/resolv.conf on the disk.
+// The template build records the answer next to the disk, so sandboxd can
+// tell a template disk built with a resolv.conf from one built before #1792,
+// whose sandboxes may have no DNS (service.templateNeedsRecreate).
+func InjectsResolvConf(files []InjectFile) bool {
+	for _, f := range files {
+		if f.GuestPath == guestResolvConfPath {
+			return true
+		}
+	}
+	return false
+}
+
 // coldBootInjectFiles returns the files to bake into a cold-boot rootfs so
 // the guest comes up running the agent. Returns nil when no toolbox binary
 // is configured — the caller then cold-boots an agent-less guest (Create's

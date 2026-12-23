@@ -1572,12 +1572,15 @@ var backfillFreshBootFactsAtBoot = func(svc *service.Service, ctx context.Contex
 
 // templateSweepsAtBoot are the start's template sweeps on a Firecracker
 // worker: the unhealthy rekick, then the re-saves (nested virtualization,
-// pre-overlay, snapshot format). After the rekick, so no template is kicked
-// twice: the re-save moves only ready rows. A variable so a test can see
-// that the fresh-boot back-fill ran before it.
+// pre-overlay, snapshot format), then the warning for each template whose
+// sandboxes may have no DNS until an operator creates it again (it only
+// reads). After the rekick, so no template is kicked twice: the re-save
+// moves only ready rows. A variable so a test can see that the fresh-boot
+// back-fill ran before it.
 var templateSweepsAtBoot = func(svc *service.Service, ctx context.Context) {
 	svc.RekickUnhealthyTemplatesAtStart(ctx)
 	svc.ResaveTemplateSnapshotsForNestedVirtAtStart(ctx)
+	svc.FlagTemplatesNeedingRecreateAtStart(ctx)
 }
 
 func startClusterOwnershipReplayRetry(ctx context.Context, svc *service.Service, logger *slog.Logger) {
@@ -2512,12 +2515,13 @@ func (a *templateBuilderAdapter) build(ctx context.Context, req service.Template
 	// No token, on purpose: the template's disk and snapshot are shared by
 	// every sandbox booted from it, so its agent boots token-less, serves
 	// nothing, and is adopted per sandbox over vsock (the driver's adopt op).
+	files := fcruntime.ColdBootInjectFiles(a.toolboxBinaryPath, "", nil)
 	res, err := a.inner.Build(ctx, oci.BuildRequest{
 		ImageRef:    req.ImageRef,
 		OutPath:     req.OutPath,
 		MinSizeMiB:  req.MinSizeMiB,
 		Tag:         req.Tag,
-		InjectFiles: ociInjectFiles(fcruntime.ColdBootInjectFiles(a.toolboxBinaryPath, "", nil)),
+		InjectFiles: ociInjectFiles(files),
 	})
 	if err != nil {
 		return nil, err
@@ -2526,6 +2530,7 @@ func (a *templateBuilderAdapter) build(ctx context.Context, req service.Template
 		RootfsPath: res.RootfsPath,
 		StagingDir: res.StagingDir,
 		SizeBytes:  res.SizeBytes,
+		ResolvConf: fcruntime.InjectsResolvConf(files),
 	}, nil
 }
 

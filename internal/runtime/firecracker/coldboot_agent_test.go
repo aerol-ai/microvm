@@ -354,6 +354,24 @@ func TestColdBootDiskHasResolvConfBeforeBoot(t *testing.T) {
 	}
 }
 
+// TestInjectsResolvConf: the template build records whether its disk got
+// /etc/resolv.conf from this answer, so it must see the real inject list's
+// entry and nothing else.
+func TestInjectsResolvConf(t *testing.T) {
+	if !InjectsResolvConf(ColdBootInjectFiles("/opt/aerolvm/toolboxd", "", nil)) {
+		t.Fatal("a template disk's files put /etc/resolv.conf on it, but InjectsResolvConf says no")
+	}
+	if InjectsResolvConf(coldBootAgentFiles("/opt/aerolvm/toolboxd")) {
+		t.Fatal("the agent's files alone have no /etc/resolv.conf")
+	}
+	if InjectsResolvConf([]InjectFile{{GuestPath: guestResolvPath}}) {
+		t.Fatal("the old /etc/toolboxd.resolv.conf is not /etc/resolv.conf")
+	}
+	if InjectsResolvConf(nil) {
+		t.Fatal("no files put nothing on the disk")
+	}
+}
+
 // TestToolboxdInitLeavesResolvConfToTheDisk: the guest's init no longer
 // writes /etc/resolv.conf. The disk already has it; on a read-only root the
 // write only failed, and on a writable one it wrote the same bytes again.

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"expvar"
 	"io"
 	"log/slog"
 	"os"
@@ -709,6 +710,60 @@ func TestTemplateBuilderAdapter_BuildSuccess(t *testing.T) {
 	}
 	if res == nil || res.RootfsPath != out {
 		t.Fatalf("unexpected result: %+v", res)
+	}
+	// No agent, no injected files: the disk has no /etc/resolv.conf from
+	// the build, and the result must not say it has (#1792).
+	if res.ResolvConf {
+		t.Fatal("a disk built with no injected files reports /etc/resolv.conf")
+	}
+}
+
+// TestTemplateBuilderAdapter_ReportsResolvConf: a template disk built with
+// the agent gets /etc/resolv.conf, and the result says so, which is what the
+// service records next to the disk. Without it every new template would be
+// warned about as one an operator must create again.
+func TestTemplateBuilderAdapter_ReportsResolvConf(t *testing.T) {
+	toolbox := filepath.Join(t.TempDir(), "toolboxd")
+	if err := os.WriteFile(toolbox, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg, work := ociHappyConfig(t)
+	builder, err := oci.New(cfg)
+	if err != nil {
+		t.Fatalf("oci.New: %v", err)
+	}
+	a := &templateBuilderAdapter{inner: builder, toolboxBinaryPath: toolbox}
+	res, err := a.Build(context.Background(), service.TemplateBuildRequest{
+		ImageRef: "docker://alpine:3.20",
+		OutPath:  filepath.Join(work, "tpl-resolv.ext4"),
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if !res.ResolvConf {
+		t.Fatal("a template disk built with the agent's files does not report its /etc/resolv.conf")
+	}
+}
+
+// TestTemplateSweepsAtBootFlagTemplatesNeedingRecreate: the start's template
+// sweeps count the templates an operator must create again (#1792), so the
+// gauge is right from the start, not only after the first list.
+func TestTemplateSweepsAtBootFlagTemplatesNeedingRecreate(t *testing.T) {
+	const gauge = "aerolvm_firecracker_templates_needing_recreate"
+	ctx := context.Background()
+	st := openTestStore(t)
+	svc := service.New(config.Config{}, testLogger(), st, nil, nil, nil, nil, nil, nil)
+	now := time.Now().UTC()
+	// A disk with no record next to it: built by an older release.
+	if err := st.CreateTemplate(ctx, &models.Template{
+		ID: "tpl-old", Image: "docker://alpine:3.19", Status: models.TemplateStatusReadyNoSnapshot,
+		RootfsPath: filepath.Join(t.TempDir(), "rootfs.ext4"), CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	templateSweepsAtBoot(svc, ctx)
+	if got := expvar.Get(gauge).String(); got != "1" {
+		t.Fatalf("%s = %s after the start's sweeps, want 1", gauge, got)
 	}
 }
 

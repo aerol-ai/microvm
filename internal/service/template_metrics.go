@@ -25,6 +25,10 @@ var (
 	templatePushPendingGauge = expvar.NewInt("aerolvm_template_push_pending")
 	templatePushErrorGauge   = expvar.NewInt("aerolvm_template_push_error")
 	templateUnhealthyGauge   = expvar.NewInt("aerolvm_template_unhealthy")
+	// templatesNeedingRecreateGauge: the templates on this node whose
+	// sandboxes may have no DNS until an operator creates them again
+	// (template_recreate.go). Set by the start scan and by each list.
+	templatesNeedingRecreateGauge = expvar.NewInt("aerolvm_firecracker_templates_needing_recreate")
 
 	// Counters — incremented at terminal transitions in the reconciler,
 	// rebuild path, and puller. Rates over these power alert rules:
