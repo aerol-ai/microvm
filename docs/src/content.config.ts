@@ -105,6 +105,7 @@ const getDocsSidebarConfig = (): NavigationGroup[] => [
       link('/sdk-setup', '- SDK setup'),
       link('/cli', '- aerolvm CLI'),
       link('/mcp', '- MCP server'),
+      link('/support-bundle', '- Support bundle'),
       link('/using-daytona-sdk', '- Use the Daytona SDK'),
       link('/using-e2b-sdk', '- Use the E2B SDK'),
       link('/using-runloop-sdk', '- Use the Runloop SDK'),
