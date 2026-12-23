@@ -32,10 +32,12 @@ func TestReleaseWorkflowPublishesHelmChart(t *testing.T) {
 	if !ok {
 		t.Fatal("release.yml has no chart job")
 	}
-	// The images, and sign-rootd's word on whether the helper is signed
-	// (TestReleaseChartKeepsSingleForAnUnsignedHelper).
-	if needs, ok := job.Needs.([]any); !ok || len(needs) != 2 || needs[0] != "images" || needs[1] != "sign-rootd" {
-		t.Errorf("the chart job needs %v; it must wait for the images and sign-rootd jobs", job.Needs)
+	// The images, sign-rootd's word on whether the helper is signed
+	// (TestReleaseChartKeepsSingleForAnUnsignedHelper), and the release
+	// key's signatures, which the operator it installs checks first
+	// (TestReleaseMarksLatestAfterTheSignatures).
+	if needs, ok := job.Needs.([]any); !ok || len(needs) != 3 || needs[0] != "images" || needs[1] != "sign-rootd" || needs[2] != "attach-release-signatures" {
+		t.Errorf("the chart job needs %v; it must wait for the images, sign-rootd and attach-release-signatures jobs", job.Needs)
 	}
 	for _, perm := range []string{"packages", "id-token", "attestations"} {
 		if job.Permissions[perm] != "write" {

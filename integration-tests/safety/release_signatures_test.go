@@ -2,6 +2,9 @@ package safety
 
 import (
 	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -172,7 +175,7 @@ func TestReleaseWorkflowSignsChecksumsAndImages(t *testing.T) {
 	for _, want := range []string{
 		`trap 'rm -f "$key"' EXIT`,
 		`(umask 077 && printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key")`,
-		`"$RUNNER_TEMP/aerolvm-release-sign" -key "$key" -version "$VERSION" -checksums published/checksums.txt -out signed`,
+		`"$RUNNER_TEMP/aerolvm-release-sign" -key "$key" -version "$VERSION" -checksums built/checksums.txt -out signed`,
 	} {
 		if !strings.Contains(key.Run, want) {
 			t.Errorf("the signing step lacks %q:\n%s", want, key.Run)
@@ -208,14 +211,26 @@ func TestReleaseWorkflowSignsChecksumsAndImages(t *testing.T) {
 	download := at(func(s sigStep) bool {
 		return s.Run == `gh release download "$VERSION" --pattern checksums.txt --dir published`
 	})
-	for name, i := range map[string]int{"tag check": tag, "upstream refusal": refuse, "checkout": checkout, "setup-go": setupGo, "signer build": build, "checksums.txt download": download} {
+	// The release job's own checksums.txt, which it signs once the release
+	// serves the same bytes (review P1-2).
+	built := at(func(s sigStep) bool {
+		return strings.HasPrefix(s.Uses, "actions/download-artifact@") && s.With["name"] == "release-checksums" && s.With["path"] == "built"
+	})
+	same := at(func(s sigStep) bool {
+		return strings.Contains(s.Run, "cmp -s built/checksums.txt published/checksums.txt")
+	})
+	for name, i := range map[string]int{"tag check": tag, "upstream refusal": refuse, "checkout": checkout, "setup-go": setupGo, "signer build": build,
+		"checksums.txt download": download, "release job's checksums.txt download": built, "same-bytes check": same} {
 		if i < 0 {
 			t.Fatalf("sign-release has no %s step", name)
 		}
 	}
-	if !(tag == 0 && refuse == 1 && refuse < checkout && checkout < setupGo && setupGo < build && build < keyStep && download < keyStep) {
-		t.Errorf("sign-release steps out of order: tag %d, refusal %d, checkout %d, setup-go %d, build %d, download %d, key %d",
-			tag, refuse, checkout, setupGo, build, download, keyStep)
+	if !(tag == 0 && refuse == 1 && refuse < checkout && checkout < setupGo && setupGo < build && build < keyStep && download < same && built < same && same < keyStep) {
+		t.Errorf("sign-release steps out of order: tag %d, refusal %d, checkout %d, setup-go %d, build %d, downloads %d and %d, same-bytes check %d, key %d",
+			tag, refuse, checkout, setupGo, build, built, download, same, keyStep)
+	}
+	if s := sign.Steps[same]; s.If != "" || !strings.Contains(s.Run, "::error::") || !strings.Contains(s.Run, "exit 1") {
+		t.Errorf("the same-bytes check must run always and fail the job:\nif %q\n%s", s.If, s.Run)
 	}
 	if r := sign.Steps[refuse]; r.If != "env.HAVE_RELEASE_SIGNING_KEY != 'true' && github.repository == 'aerol-ai/microvm'" ||
 		!strings.Contains(r.Run, "::error::") || !strings.Contains(r.Run, "exit 1") {
@@ -269,6 +284,111 @@ func TestReleaseWorkflowSignsChecksumsAndImages(t *testing.T) {
 	}
 	if !strings.Contains(wf, "  sign-release:\n") {
 		t.Error("release.yml has no sign-release job line")
+	}
+}
+
+// The release job hands sign-release the checksums.txt it made, and
+// sign-release refuses a release that serves other bytes: a checksums.txt
+// swapped on the release while the release environment waits for its
+// reviewer is never signed (review P1-2). The check runs here as written.
+func TestReleaseSignsTheChecksumsTheReleaseJobMade(t *testing.T) {
+	jobs, _ := readSigJobs(t)
+	rel := jobs["release"]
+	gen := stepAt(rel.Steps, func(s sigStep) bool { return s.Name == "Generate checksums" })
+	up := stepAt(rel.Steps, func(s sigStep) bool {
+		return strings.HasPrefix(s.Uses, "actions/upload-artifact@") && s.With["name"] == "release-checksums"
+	})
+	pub := stepAt(rel.Steps, func(s sigStep) bool { return strings.HasPrefix(s.Uses, "softprops/action-gh-release@") })
+	if gen < 0 || up < 0 || pub < 0 || !(gen < up && up < pub) {
+		t.Fatalf("the release job must upload release-checksums (step %d) after it generates checksums.txt (%d) and before it publishes (%d)", up, gen, pub)
+	}
+	if s := rel.Steps[up]; s.With["path"] != "dist/checksums.txt" || s.With["if-no-files-found"] != "error" {
+		t.Errorf("release-checksums: with %v, want dist/checksums.txt, failing when it is missing", s.With)
+	}
+	if strings.HasPrefix(rel.Steps[up].With["name"], "dist-") {
+		t.Error("release-checksums must not be dist-*: the release job takes those into checksums.txt")
+	}
+
+	sign := jobs["sign-release"]
+	i := stepAt(sign.Steps, func(s sigStep) bool {
+		return strings.Contains(s.Run, "cmp -s built/checksums.txt published/checksums.txt")
+	})
+	if i < 0 {
+		t.Fatal("sign-release has no same-bytes check")
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	for _, tc := range []struct {
+		name      string
+		published string
+		wantOK    bool
+	}{
+		{"the same bytes", "aaa  sandboxd_linux_amd64\n", true},
+		{"swapped on the release", "bbb  sandboxd_linux_amd64\n", false},
+		{"a byte more", "aaa  sandboxd_linux_amd64\n\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for d, body := range map[string]string{"built": "aaa  sandboxd_linux_amd64\n", "published": tc.published} {
+				if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				mustWrite(t, filepath.Join(dir, d, "checksums.txt"), body)
+			}
+			cmd := exec.Command(bash, "-e", "-c", sign.Steps[i].Run)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("err = %v, want ok %v\n%s", err, tc.wantOK, out)
+			}
+			if !tc.wantOK && !strings.Contains(string(out), "::error::the release's checksums.txt is not the one the release job made") {
+				t.Fatalf("output:\n%s", out)
+			}
+		})
+	}
+}
+
+// /releases/latest moves only once the release key's signatures are
+// attached (review P2-4): before them install.sh from latest finds no
+// checksums.txt.sig, and nodes and the operator that check refuse what
+// latest names. The mirror's latest.txt follows it, and the chart, whose
+// operator checks the signed image list, waits for the signatures too.
+func TestReleaseMarksLatestAfterTheSignatures(t *testing.T) {
+	jobs, wf := readSigJobs(t)
+	if strings.Count(wf, `gh release edit "$VERSION" --latest`) != 1 {
+		t.Error(`release.yml must move latest to this release in exactly one place: mark-latest's gh release edit "$VERSION" --latest`)
+	}
+	for name, j := range jobs {
+		if name != "mark-latest" && slices.ContainsFunc(j.Steps, func(s sigStep) bool { return strings.Contains(s.Run, `"$VERSION" --latest`) }) {
+			t.Errorf("job %s makes this release latest; only mark-latest may", name)
+		}
+	}
+	if s := jobs["release"].Steps[stepAt(jobs["release"].Steps, func(s sigStep) bool { return strings.HasPrefix(s.Uses, "softprops/action-gh-release@") })]; s.With["make_latest"] != "false" {
+		t.Errorf("the publish step's make_latest = %q, want \"false\"", s.With["make_latest"])
+	}
+	mark, ok := jobs["mark-latest"]
+	if !ok {
+		t.Fatal("release.yml has no mark-latest job")
+	}
+	if needs := sigNeeds(mark); !slices.Equal(needs, []string{"attach-release-signatures"}) {
+		t.Errorf("mark-latest needs %v, want attach-release-signatures", needs)
+	}
+	if len(mark.Permissions) != 1 || mark.Permissions["contents"] != "write" || mark.Environment != nil || namesSecret(mark, "secrets.") {
+		t.Errorf("mark-latest: permissions %v, environment %v; want contents: write alone, no environment, no secret", mark.Permissions, mark.Environment)
+	}
+	// The step skips a prerelease, not the job: the mirror needs the job.
+	i := stepAt(mark.Steps, func(s sigStep) bool { return strings.Contains(s.Run, `gh release edit "$VERSION" --latest`) })
+	if mark.If != "" || i < 0 || mark.Steps[i].If != "${{ !github.event.release.prerelease }}" ||
+		!strings.Contains(mark.Steps[i].Run, `if [[ "$newest" != "$VERSION" ]]; then`) {
+		t.Errorf("mark-latest must run always and skip only its step for a prerelease, and never move latest backwards")
+	}
+	if !slices.Contains(sigNeeds(jobs["mirror"]), "mark-latest") {
+		t.Errorf("mirror needs %v; it must wait for mark-latest, whose latest its latest.txt reads", sigNeeds(jobs["mirror"]))
+	}
+	if !slices.Contains(sigNeeds(jobs["chart"]), "attach-release-signatures") {
+		t.Errorf("chart needs %v; it must wait for attach-release-signatures", sigNeeds(jobs["chart"]))
 	}
 }
 

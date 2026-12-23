@@ -15,8 +15,9 @@ jobs:
   # window every new install gets a 404, and a failed build leaves it that way.
   # RELEASING.md publishes with --latest=false. This job covers a release
   # published with --latest anyway: it points latest back at the previous
-  # stable release, and the release job moves it forward once the files are
-  # attached. A prerelease is never latest, so for one this is a no-op.
+  # stable release, and mark-latest moves it forward once the files and the
+  # release key's signatures are attached. A prerelease is never latest, so
+  # for one this is a no-op.
   hold-latest:
     name: Keep the previous release as latest
     runs-on: ubuntu-latest
@@ -718,9 +719,12 @@ jobs:
   # appVersion is set to the tag at packaging, so the published chart always
   # runs its own release's images, even when Chart.yaml lags (v0.7.2 and
   # v0.7.3 shipped Chart.yaml on v0.7.1). Signed and attested like the images.
+  # It waits for the release key's signatures: the operator it installs
+  # checks the release's signed image list before it runs anything, and
+  # before attach-release-signatures there is none.
   chart:
     name: Helm chart
-    needs: [images, sign-rootd]
+    needs: [images, sign-rootd, attach-release-signatures]
     runs-on: ubuntu-latest
     permissions:
       attestations: write
@@ -1111,6 +1115,19 @@ jobs:
           cd dist
           sha256sum * > checksums.txt
 
+      # sign-release signs this copy, the one this job made, after it checks
+      # the release serves the same bytes: anyone who can write the release
+      # could swap its checksums.txt while the release environment waits for
+      # its reviewer, and that is refused, not signed. Not named dist-*: the
+      # release job takes those into checksums.txt.
+      - name: Hand checksums.txt to sign-release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-checksums
+          path: dist/checksums.txt
+          if-no-files-found: error
+          overwrite: true
+
       - name: Attest release artifacts
         id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -1128,9 +1145,9 @@ jobs:
 
       # The publish step below appends GitHub's list of merged pull requests
       # (## What's Changed) to the body, and does so before it uploads. A
-      # re-run after a failed upload or a failed "Mark the release as latest"
-      # would append it a second time. So this cuts the body at its first line
-      # starting "## What's Changed", as the docs changelog does
+      # re-run after a failed upload would append it a second time. So this
+      # cuts the body at its first line starting "## What's Changed", as the
+      # docs changelog does
       # (docs/src/utils/release-notes.mjs splitNotes), and drops the blank
       # lines left at its end. A release with no merged pull requests gets no
       # heading, only a closing "**Full Changelog**: .../compare/..." line, so
@@ -1227,24 +1244,9 @@ jobs:
           # without it, v3.0.5 replaces the release body.
           append_body: true
           files: dist/*
-          # Latest moves only in the next step, once every file is attached.
+          # Latest moves only in mark-latest, once every file and the
+          # release key's signatures are attached.
           make_latest: "false"
-
-      # Only the newest stable release becomes latest, so re-running this
-      # workflow for an older tag never moves /releases/latest backwards.
-      - name: Mark the release as latest
-        if: ${{ !github.event.release.prerelease }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          newest="$(gh release list --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName' \
-            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' | sort -V | tail -n 1)"
-          if [[ "$newest" != "$VERSION" ]]; then
-            echo "$newest is newer than $VERSION, so latest stays on $newest."
-            exit 0
-          fi
-          gh release edit "$VERSION" --latest
 
   # The release key's signature on checksums.txt and on the list of this
   # release's image digests (internal/releasesig; cmd/aerolvm-release-sign;
@@ -1256,10 +1258,11 @@ jobs:
   # secret and environment as sign-rootd, under the same rules: only the
   # signing step reads the key, the signer is built from the tag with no
   # restored cache before the key exists, it runs nothing else, and the key
-  # file goes in an always() step. It signs checksums.txt as the release
-  # job published it, so it runs after that job, and the `release`
-  # environment asks its reviewer a second time here. It never gets a token
-  # that can write the release: attach-release-signatures uploads the files.
+  # file goes in an always() step. It signs the checksums.txt the release
+  # job made, once the release serves those same bytes, so it runs after
+  # that job, and the `release` environment asks its reviewer a second time
+  # here. It never gets a token that can write the release:
+  # attach-release-signatures uploads the files.
   sign-release:
     name: Sign checksums.txt and the image list
     needs: [release, images]
@@ -1317,14 +1320,30 @@ jobs:
       - name: Build the signer
         run: go build -trimpath -o "$RUNNER_TEMP/aerolvm-release-sign" ./cmd/aerolvm-release-sign
 
-      # The checksums.txt the release serves, which nodes and the mirror
-      # download, not the release job's copy: the signature must cover the
-      # bytes people get.
+      # The checksums.txt the release job made (built/) and the one the
+      # release serves (published/), which nodes and the mirror download.
+      # The signature covers the release job's bytes, and only once the
+      # release serves them: anyone who can write the release could swap
+      # its checksums.txt while this job waits for its reviewer, and the
+      # swap must fail the release, not be signed.
+      - name: Download the checksums.txt the release job made
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-checksums
+          path: built
+
       - name: Download the published checksums.txt
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: gh release download "$VERSION" --pattern checksums.txt --dir published
+
+      - name: Check the release serves the checksums.txt the release job made
+        run: |
+          if ! cmp -s built/checksums.txt published/checksums.txt; then
+            echo "::error::the release's checksums.txt is not the one the release job made, so it is not signed. Find out who changed it. To publish the release job's files again, rerun the release job, then this one."
+            exit 1
+          fi
 
       # The only step with the key. It runs the signer alone, which writes
       # checksums.txt.sig, release-images.json and its .sig to signed/.
@@ -1336,7 +1355,7 @@ jobs:
           key="$RUNNER_TEMP/release-signing.key"
           trap 'rm -f "$key"' EXIT
           (umask 077 && printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key")
-          "$RUNNER_TEMP/aerolvm-release-sign" -key "$key" -version "$VERSION" -checksums published/checksums.txt -out signed \
+          "$RUNNER_TEMP/aerolvm-release-sign" -key "$key" -version "$VERSION" -checksums built/checksums.txt -out signed \
             -image "aerolvm=$AEROLVM_DIGEST" -image "aerolvm-runtime=$RUNTIME_DIGEST" -image "aerolvm-edge=$EDGE_DIGEST" \
             -image "aerolvm-operator=$OPERATOR_DIGEST" -image "aerolvm-netprobe=$NETPROBE_DIGEST"
 
@@ -1411,6 +1430,45 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: gh release upload "$VERSION" signed/checksums.txt.sig signed/release-images.json signed/release-images.json.sig --clobber
 
+  # /releases/latest moves to this release only once its files and the
+  # release key's signatures are attached. Before them, install.sh from
+  # latest finds no checksums.txt.sig to check, and a node or an operator
+  # that checks signatures refuses what latest names. The mirror waits for
+  # this job, so its latest.txt follows GitHub's latest. Only the newest
+  # stable release becomes latest, so re-running this workflow for an
+  # older tag never moves /releases/latest backwards. The step, not the
+  # job, skips a prerelease, so the mirror still runs for one.
+  mark-latest:
+    name: Mark the release as latest
+    needs: attach-release-signatures
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Reject a release tag that is not a version
+        run: |
+          # Same check as the test job. The tag reaches gh.
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::release tag must look like v1.2.3"
+            exit 1
+          fi
+
+      - name: Mark the release as latest
+        if: ${{ !github.event.release.prerelease }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          newest="$(gh release list --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' | sort -V | tail -n 1)"
+          if [[ "$newest" != "$VERSION" ]]; then
+            echo "$newest is newer than $VERSION, so latest stays on $newest."
+            exit 0
+          fi
+          gh release edit "$VERSION" --latest
+
   # A second home for the release files, for when github.com release
   # downloads fail (they returned 504 for hours on 2026-11-08, from a laptop
   # and from AWS alike, so new nodes could not install Caddy). The same files
@@ -1425,10 +1483,11 @@ jobs:
   # repository variable AEROLVM_MIRROR_ROLE_ARN to the role it assumes.
   # It waits for attach-release-signatures too, so the mirror carries the
   # release key's signatures, which nodes that download from it check. So
-  # a failed images or sign-release job holds it back until rerun.
+  # a failed images or sign-release job holds it back until rerun. And for
+  # mark-latest, so latest.txt below reads the latest it set.
   mirror:
     name: Copy the release files to the download mirror
-    needs: [release, attach-release-signatures]
+    needs: [release, attach-release-signatures, mark-latest]
     if: vars.AEROLVM_MIRROR_ROLE_ARN != ''
     runs-on: ubuntu-latest
     permissions:
