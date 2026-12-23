@@ -317,12 +317,19 @@ func versionsRunning(c *v1.AerolCluster, nodes []v1.AerolNode) []string {
 //	rolled-back -> staging (apply the same target: a new ID): ends
 //	finalized/rolled-back/none -> staging (apply another target: a new
 //	  ID): ends
-//	no rollout in status: ends
+//	no rollout in status: ends. Only a status edit or a restore gets
+//	  here: reconcileUpgrade never empties status.rollout, so a leader
+//	  that answers with none (down, or new and not caught up) leaves it
+//	  as it was, and the exception of a rollout still open stays.
 //
-// One gap stays: the operator sees status.rollout once a pass (30 s at
-// most). If it is down the whole time a rollout fails and is restaged, it
-// sees the same ID, target and an open state again; the leader's restage
-// count is not in the rollout API.
+// One gap stays, accepted: the operator sees status.rollout once a pass
+// (30 s at most), so a fail and a restage between two of its passes are
+// never seen, even with the operator up the whole time; nor are they if
+// it is down while both happen. It then sees the same ID, target and an
+// open state again, and the target still counts. Closing it needs the
+// leader's restage count (Attempt), which the rollout API does not show;
+// a cluster with this exception runs a leader from before image lists,
+// so no change to that API would reach it.
 func preListRolloutTarget(c *v1.AerolCluster) string {
 	seen, ro := c.Status.RanBeforePinning, c.Status.Rollout
 	if seen == nil || seen.RolloutID == "" || ro == nil || !rolloutActive(ro.State) ||
