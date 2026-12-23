@@ -245,7 +245,7 @@ func TestClusterLinkAuthorizerAndBrake(t *testing.T) {
 
 	// Nothing reported yet: the cell is unheard, so owners gossip does not
 	// hold are left alone; a gossip member is judged by gossip as before.
-	if !c.linkUnheard("w-1") || c.linkUnheard("w-gossip-dead") {
+	if c.ownerVerdict("w-1") != deathUnheard || c.ownerVerdict("w-gossip-dead") == deathUnheard {
 		t.Fatal("brake before any report")
 	}
 	if allow("w-1") || !allow("w-gossip") || allow("w-gossip-dead") {
@@ -253,7 +253,7 @@ func TestClusterLinkAuthorizerAndBrake(t *testing.T) {
 	}
 
 	c.recordLinkReport("gw-1", LinkReport{Members: []LinkMember{{NodeID: "w-1", Role: config.NodeRoleWorker}}})
-	if !allow("w-1") || c.linkUnheard("w-1") || c.linkUnheard("w-2") {
+	if !allow("w-1") || c.ownerVerdict("w-1") == deathUnheard || c.ownerVerdict("w-2") == deathUnheard {
 		t.Fatal("a reported worker is refused, or the brake holds while heard")
 	}
 	// A link member that went dead in the index is still let in for the
@@ -269,13 +269,13 @@ func TestClusterLinkAuthorizerAndBrake(t *testing.T) {
 	}
 	// No report for a while: the brake holds for link members and unknown
 	// owners alike.
-	if !c.linkUnheard("w-1") || !c.linkUnheard("w-unknown") || c.linkUnheard("w-gossip") {
+	if c.ownerVerdict("w-1") != deathUnheard || c.ownerVerdict("w-unknown") != deathUnheard || c.ownerVerdict("w-gossip") == deathUnheard {
 		t.Fatal("brake after the cut")
 	}
 
 	// Without the link nothing changes.
 	c.link = nil
-	if c.linkUnheard("w-unknown") || allow("w-1") || !allow("w-gossip") {
+	if c.ownerVerdict("w-unknown") == deathUnheard || allow("w-1") || !allow("w-gossip") {
 		t.Fatal("link-off behaviour changed")
 	}
 }
@@ -645,13 +645,23 @@ func TestLinkRemoteCell(t *testing.T) {
 		return w.doControlPlaneJSON(ctx, http.MethodGet, "/v1/cluster/probe", "/v1/cluster/probe", nil, &out) == nil
 	})
 
+	// A linked gateway's own session is its own link (liveness.go).
+	if !orch.ownLinkAlive("gw-1", time.Now()) {
+		t.Fatal("a linked gateway's session does not count as its own link")
+	}
+
 	// The gateway goes: its session ends, and the orchestrator holds the
 	// cell as it last heard it rather than calling the worker dead (D8).
 	closeGateway()
 	linkWaitLong(t, "gateway unlinked", func() bool { return !orch.link.server.IsLinked("gw-1") })
 	linkWaitLong(t, "cell unheard", func() bool { return !orch.link.witness.heard() })
-	if !orch.linkUnheard("w-1") {
-		t.Fatal("dead-owner brake off after the cut")
+	// The worker's capacity pushes rode the gateway's entry, so its own
+	// link runs out within its lease; then its death cannot be heard
+	// either way, and the brake holds it.
+	disagree := livenessViewsDisagree.Value()
+	linkWaitLong(t, "worker unheard", func() bool { return orch.ownerVerdict("w-1") == deathUnheard })
+	if livenessViewsDisagree.Value() != disagree {
+		t.Fatal("a cut with no gateway reporting counted as the views disagreeing")
 	}
 	orch.gossip.refreshMemberIndex()
 	if m, _ := orch.LookupMember("w-1"); !m.Alive {

@@ -316,6 +316,9 @@ type command struct {
 	ActiveVersion *ActiveVersionCommand `json:"active_version,omitempty"`
 	RolloutCmd    *RolloutCommand       `json:"rollout_cmd,omitempty"`
 	RolloutNode   *RolloutNodeUpdate    `json:"rollout_node,omitempty"`
+	// Brake carries opSetBrake and BrakeRelease opReleaseBrake (brake.go).
+	Brake        *BrakeChange  `json:"brake,omitempty"`
+	BrakeRelease *BrakeRelease `json:"brake_release,omitempty"`
 }
 
 type reservationCommand struct {
@@ -750,6 +753,11 @@ type placementFSM struct {
 	activeFV       atomic.Int64
 	rollout        *RolloutRecord
 	rolloutVersion uint64
+	// brake is the mass-death brake's record (brake.go, snapshotted).
+	// actionLog is the seam the brake release writes its event to; it is
+	// this server's, not replicated state, and nil writes nothing.
+	brake     BrakeRecord
+	actionLog ActionLog
 
 	// subMu guards subscribers. Separate from mu so a slow subscriber accept
 	// can't block FSM reads — Apply takes mu briefly to write, releases it,
@@ -2206,6 +2214,10 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		return f.applyMoveHandoffLocked(cmd)
 	case opRecordMoveAudit:
 		return f.applyRecordMoveAuditLocked(cmd, log.Index)
+	case opSetBrake:
+		return f.applySetBrakeLocked(cmd)
+	case opReleaseBrake:
+		return f.applyReleaseBrakeLocked(cmd, log.Index)
 	case opPutServerSigning:
 		result, err := f.applyPutServerSigningLocked(cmd)
 		if err != nil {
@@ -4399,6 +4411,10 @@ type fsmSnapshotPayload struct {
 	// server runs a build with them (rolloutFSMOpsVersion).
 	ActiveVersion *ActiveVersion
 	Rollout       *RolloutRecord
+	// Brake is the mass-death brake (brake.go). Optional: an older
+	// snapshot decodes it as nil, a brake that never held. Nothing writes
+	// it until every server applies the brake ops (brakeFSMOpsVersion).
+	Brake *BrakeRecord
 }
 
 type placementSnapshotRow struct {
@@ -4466,6 +4482,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 	}
 	identityKeys, identityRoles := f.identitySnapshotLocked()
 	activeVersion, rollout := f.rolloutSnapshotLocked()
+	brake := f.brakeSnapshotLocked()
 	return &fsmSnapshot{
 		version:            version,
 		rows:               rows,
@@ -4494,6 +4511,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		revokedKeys:        f.revokedSnapshotLocked(),
 		activeVersion:      activeVersion,
 		rollout:            rollout,
+		brake:              brake,
 		recoveryStore:      f.recoveryStore,
 		recoveryRefs:       recoveryRefs,
 		guard:              beginRecoverySnapshot(f.recoveryStore),
@@ -4615,6 +4633,7 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.restoreJoinStateLocked(payload.JoinTokens, payload.AdmittedNodes, payload.RevokedKeys)
 	f.restoreDeniedNodesLocked(payload.DeniedNodes, payload.Version, len(payload.RevokedKeys) > 0)
 	f.restoreRolloutLocked(payload.ActiveVersion, payload.Rollout)
+	f.restoreBrakeLocked(payload.Brake)
 	f.auditACLs = make(map[string]AuditACL, len(payload.AuditACLs))
 	f.auditACLLatest = make(map[string]string)
 	f.auditACLBySandbox = make(map[string]map[string]struct{})
@@ -4786,6 +4805,7 @@ type fsmSnapshot struct {
 	revokedKeys        []RevokedKey
 	activeVersion      *ActiveVersion
 	rollout            *RolloutRecord
+	brake              BrakeRecord
 	recoveryStore      placementRecoveryStore
 	recoveryRefs       []string
 	// guard is the store's Put tracking this snapshot began; Release ends
@@ -4838,6 +4858,7 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		RevokedKeys:        s.revokedKeys,
 		ActiveVersion:      s.activeVersion,
 		Rollout:            s.rollout,
+		Brake:              s.brakePayload(),
 	}); err != nil {
 		_ = sink.Cancel()
 		return fmt.Errorf("fsmSnapshot: encode: %w", err)

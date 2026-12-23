@@ -544,6 +544,19 @@ func (c *capacityLeaseCache) hasLease(nodeID string) bool {
 	return ok
 }
 
+// heardWithin reports whether nodeID's capacity reached this server inside
+// its lease TTL: for a node behind the link, its own link to the cell
+// (liveness.go).
+func (c *capacityLeaseCache) heardWithin(nodeID string, now time.Time) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	lease, ok := c.leases[nodeID]
+	return ok && now.Sub(lease.updated) <= c.ttl
+}
+
 // staleness orders the fetch queue: the peer closest to losing its lease goes
 // first, so a long tail of failures cannot push a healthy peer past its TTL.
 func (c *capacityLeaseCache) staleness(nodeID string, now time.Time) time.Duration {

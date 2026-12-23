@@ -58,10 +58,32 @@ type deadOwnerTracker struct {
 	// leader has it too, unless it joined after the leave; then the node
 	// gets only the grace, which fails over sooner and never later.
 	restartUntil map[string]time.Time
+	// unheard marks the nodes whose mark is only "the cell cannot hear
+	// it" (liveness.go): the brake holds their moves (D8). Once the node's
+	// death is known its grace starts again.
+	unheard map[string]bool
 }
 
 func newDeadOwnerTracker() *deadOwnerTracker {
-	return &deadOwnerTracker{firstSeen: make(map[string]time.Time), restartUntil: make(map[string]time.Time)}
+	return &deadOwnerTracker{firstSeen: make(map[string]time.Time), restartUntil: make(map[string]time.Time), unheard: make(map[string]bool)}
+}
+
+// markUnheard records nodeID as unheard since now, unless it is marked.
+func (t *deadOwnerTracker) markUnheard(nodeID string, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, ok := t.firstSeen[nodeID]; ok {
+		return
+	}
+	t.firstSeen[nodeID] = now
+	t.unheard[nodeID] = true
+}
+
+// isUnheard reports whether nodeID's mark is an unheard one.
+func (t *deadOwnerTracker) isUnheard(nodeID string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.unheard[nodeID]
 }
 
 // markRestarting records that nodeID left to restart and is not to be
@@ -86,13 +108,17 @@ func (t *deadOwnerTracker) restarting(nodeID string) (time.Time, bool) {
 
 // markDead records nodeID as dead-since-now if it isn't already tracked. Returns
 // the timestamp the node was first observed dead (which may be earlier than
-// the call if a previous mark stuck).
+// the call if a previous mark stuck). An unheard mark becomes a dead one
+// that starts now: the time the cell could not hear the node is not time
+// it was known dead, so a death confirmed at the end of a long cut still
+// gets its whole grace.
 func (t *deadOwnerTracker) markDead(nodeID string, now time.Time) time.Time {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if existing, ok := t.firstSeen[nodeID]; ok {
+	if existing, ok := t.firstSeen[nodeID]; ok && !t.unheard[nodeID] {
 		return existing
 	}
+	delete(t.unheard, nodeID)
 	t.firstSeen[nodeID] = now
 	return now
 }
@@ -102,6 +128,7 @@ func (t *deadOwnerTracker) clear(nodeID string) {
 	defer t.mu.Unlock()
 	delete(t.firstSeen, nodeID)
 	delete(t.restartUntil, nodeID)
+	delete(t.unheard, nodeID)
 }
 
 func (t *deadOwnerTracker) snapshot() map[string]time.Time {
@@ -182,6 +209,7 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 	leading := c.raft.raft.State() == raft.Leader
 	c.gone.observeLeadership(leading, c.raft.raft.CurrentTerm(), time.Now())
 	if !leading {
+		c.brake.lostLead()
 		return
 	}
 	grace := DeadOwnerGrace(c.cfg)
@@ -189,13 +217,20 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 	// Refresh the dead set from gossip: any tracked node that's actually
 	// alive is cleared (covers events we missed during a leadership flap).
 	// Nodes that are not alive are marked below, from the raft voters and
-	// from the placements' owners.
+	// from the placements' owners. With the link, a node behind it is
+	// judged by its own link and the liveness reports (liveness.go), not
+	// by the member list's alive flag, which stands still while the cell
+	// is unheard.
 	live := make(map[string]bool)
 	for _, m := range c.gossip.members() {
 		if m.NodeID == "" {
 			continue
 		}
-		if m.Alive {
+		alive := m.Alive
+		if c.link != nil {
+			alive = c.ownerAlive(m.NodeID)
+		}
+		if alive {
 			live[m.NodeID] = true
 			c.deadOwners.clear(m.NodeID)
 			c.gone.clearGone(m.NodeID)
@@ -222,13 +257,18 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 	// A mark only starts the grace; a node gossip shows alive by then is
 	// cleared above on the next tick.
 	//
-	// With the BYOC link, a remote worker is in the member list only from
-	// gateway reports. While no gateway reports, the cell is unheard, not
-	// dead (D8): owners gossip does not hold are left alone.
+	// With the BYOC link, an owner the cell cannot hear (no gateway that
+	// saw it reports) is unheard, not dead (D8): its mark is an unheard one,
+	// and the brake holds its move until it is heard or released by hand.
 	for _, id := range c.fsm.ownerNodeIDs() {
-		if id != c.nodeID && !live[id] && !c.linkUnheard(id) {
-			c.deadOwners.markDead(id, time.Now())
+		if id == c.nodeID || live[id] {
+			continue
 		}
+		if c.link != nil && c.ownerVerdict(id) == deathUnheard {
+			c.deadOwners.markUnheard(id, time.Now())
+			continue
+		}
+		c.deadOwners.markDead(id, time.Now())
 	}
 
 	// A deleted node is out of the gossip view, so nothing above marks it.
@@ -241,6 +281,9 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 	}
 
 	now := time.Now()
+	// The mass-death brake (brake.go): count the dead, hold or free the
+	// brake, and hold each move below that it cannot confirm.
+	brake := c.evaluateBrake(ctx, live, now)
 	for nodeID, since := range c.deadOwners.snapshot() {
 		// The operator said its machine is gone (C19): once the node's own
 		// lease has run out, nothing it runs is live, so the grace is not
@@ -266,6 +309,10 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 			c.deadOwners.clear(nodeID)
 			continue
 		}
+		if c.brakeHolds(nodeID, brake, now) {
+			continue
+		}
+		c.brake.noteMoved(nodeID, since)
 		c.evictDeadOwner(ctx, nodeID)
 	}
 	// The recreate-policy sandboxes no node had room for are retried by
@@ -432,9 +479,9 @@ func (c *Cluster) evictOwnerPlacements(ctx context.Context, nodeID string) (reas
 	return reassigned, orphaned, nil
 }
 
-// deadOwnerRejoined reports whether gossip sees nodeID alive again, and logs
-// that the eviction stops. It reads the same gossip view reconcileDeadOwners
-// used to decide the node was dead. The dead-owner mark is left for that
+// deadOwnerRejoined reports whether nodeID is alive again, and logs that
+// the eviction stops. It uses the same test of "alive" reconcileDeadOwners
+// used to decide the node was dead (ownerAlive). The dead-owner mark is left for that
 // reconciler (or the join callback) to clear.
 //
 // A deleted node (one with a deny record) never counts as back, even while
@@ -448,8 +495,10 @@ func (c *Cluster) deadOwnerRejoined(nodeID string, reassigned int) bool {
 	if c.fsm.isNodeDenied(nodeID) {
 		return false
 	}
-	m, ok := c.gossip.lookupMember(nodeID)
-	if !ok || !m.Alive {
+	// For a node behind the link the member list's flag stands still while
+	// the cell is unheard, so with it a manual release would stop at the
+	// first step (liveness.go).
+	if !c.ownerAlive(nodeID) {
 		return false
 	}
 	c.logger.Warn("cluster: dead owner rejoined during eviction; leaving the sandboxes it still owns in place",
