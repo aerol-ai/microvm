@@ -1,8 +1,13 @@
 package service
 
 import (
+	"expvar"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/docker"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // An exit event is handled only for the run it came from.
@@ -43,6 +48,27 @@ import (
 // the queues do not outlive the daemon, so no event can be older than a
 // start the daemon forgot. An event or a start without a time is handled as
 // before.
+//
+// The same holds across lifetimes of an ID (#1890). A sandbox is destroyed
+// and its container's die or destroy event is still queued; a create takes
+// the ID again (an Idempotency-Key retry, a failover recreate); the old
+// event then read the new row by ID and stopped it, gave back its admission
+// slot, or deleted it. So a create records its run's start too
+// (createSandbox), and an event is checked two ways before it acts:
+//
+//   - by the runtime object it names. Docker's container IDs are new for
+//     each container, and a warm-pool container or pod has a name of its
+//     own, so an event whose container differs from the row's is of another
+//     container, and so of another lifetime or an older run.
+//   - by time, as above. A cold containerd container is named after the
+//     sandbox ID, and a pod after it too, so the name repeats across
+//     lifetimes. A create's container can only be made once the old one of
+//     its name is gone, so the old one's exit and removal are stamped before
+//     the new run's start: Docker's State.StartedAt, the containerd driver's
+//     clock read after its new container exists, the kubelet's start.
+//
+// Each skipped event is logged and counted in
+// aerolvm_sandbox_stale_events_total{key=other_container|earlier_run}.
 type sandboxRunStarts struct {
 	mu      sync.Mutex
 	started map[string]time.Time
@@ -81,6 +107,68 @@ func (r *sandboxRunStarts) forget(id string) {
 	r.mu.Lock()
 	delete(r.started, id)
 	r.mu.Unlock()
+}
+
+// forgetIf drops id's start time only while it is still at: a create's
+// rollback takes back its own record and leaves one a later start wrote.
+func (r *sandboxRunStarts) forgetIf(id string, at time.Time) {
+	if at.IsZero() {
+		return
+	}
+	r.mu.Lock()
+	if cur, ok := r.started[id]; ok && cur.Equal(at) {
+		delete(r.started, id)
+	}
+	r.mu.Unlock()
+}
+
+// Why an event is not the current run's, as the key of
+// aerolvm_sandbox_stale_events_total.
+const (
+	eventOfAnotherContainer = "other_container"
+	eventOfAnEarlierRun     = "earlier_run"
+)
+
+// sandboxStaleEventsTotal counts the runtime events skipped as another
+// run's (a small fixed key set, no per-sandbox label).
+var sandboxStaleEventsTotal = expvar.NewMap("aerolvm_sandbox_stale_events_total")
+
+// eventOfAnotherRun says why event is not about sandbox's current run, or ""
+// when it is. Two refs that are both set and differ name two containers. A
+// side with no ref, or no time, tells nothing, and the event is handled as
+// before.
+func (s *Service) eventOfAnotherRun(sandbox *models.Sandbox, event docker.DockerEvent) (string, time.Time) {
+	ref, row := strings.TrimSpace(event.ContainerID), strings.TrimSpace(sandbox.ContainerID)
+	if ref != "" && row != "" && ref != row {
+		return eventOfAnotherContainer, time.Time{}
+	}
+	if runStart, old := s.runStarts.predates(sandbox.ID, event.Time); old {
+		return eventOfAnEarlierRun, runStart
+	}
+	return "", time.Time{}
+}
+
+// skipEventOfAnotherRun logs and counts an event of another run, and says
+// why it is one; "" means the event is this run's, to handle.
+func (s *Service) skipEventOfAnotherRun(sandbox *models.Sandbox, event docker.DockerEvent) string {
+	why, runStart := s.eventOfAnotherRun(sandbox, event)
+	if why == "" {
+		return ""
+	}
+	sandboxStaleEventsTotal.Add(why, 1)
+	if s.logger != nil {
+		s.logger.Info("ignore runtime event of another run",
+			"sandbox_id", sandbox.ID,
+			"action", event.Action,
+			"why", why,
+			"event_container_id", event.ContainerID,
+			"container_id", sandbox.ContainerID,
+			"exit_code", event.ExitCode,
+			"event_time", event.Time,
+			"run_started_at", runStart,
+		)
+	}
+	return why
 }
 
 // noteRunStart records the start of id's new run, from the runtime's report.

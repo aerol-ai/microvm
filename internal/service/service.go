@@ -3092,10 +3092,16 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 			createCtx = runtime.WithAddressObserver(ctx, early)
 		}
 	}
+	// runStart is when the runtime says this create's run began, noted once
+	// the create returns.
+	var runStart time.Time
 	rollbackDestroy := func(partial *models.Sandbox) {
 		if partial == nil {
 			return
 		}
+		// The run is gone with its container: take back its start, unless a
+		// later start replaced it.
+		s.runStarts.forgetIf(sandboxID, runStart)
 		_ = waitEgress()
 		partial.Runtime = chosenRuntime
 		partial.Engine = chosenEngine
@@ -3166,6 +3172,13 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	if state.AdoptedParkID != "" {
 		scaleobs.MarkWarmStart(ctx)
 	}
+	// This lifetime's first run starts here. A die, stop or destroy event of
+	// an earlier lifetime of the ID, still queued, would read this create's
+	// row once it is written: it is told apart from now on (run_starts.go,
+	// #1890). Before the row, so no event can see the row without it.
+	// Boot path: one map write under a mutex; no I/O.
+	runStart = state.StartedAt
+	s.noteRunStart(sandboxID, runStart)
 	if gatewayMode {
 		cr, ok := runtime.AsContainerRuntime(ociRt)
 		attachSB := &models.Sandbox{ID: sandboxID, ContainerID: state.ContainerID, ContainerIP: state.ContainerIP, Runtime: chosenRuntime, Engine: chosenEngine,
