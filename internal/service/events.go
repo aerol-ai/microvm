@@ -165,23 +165,23 @@ func (s *Service) handleDockerEvent(ctx context.Context, event docker.DockerEven
 	switch event.Action {
 	case "oom":
 		// A process in the sandbox was OOM-killed. Not an exit: if it was
-		// the init, the die event that follows stops the sandbox.
+		// the init, the die event that follows stops the sandbox. An oom of
+		// another run would label this run's next exit.
+		if s.skipEventOfAnotherRun(sandbox, event) != "" {
+			return nil
+		}
 		s.noteSandboxOOM(sandbox)
 		return nil
 	case "die", "stop":
-		// An exit of a run before the current one (its event waited out a
-		// start) says nothing about this run: no status, exit, restart or
-		// teardown (run_starts.go). An oom noted before it is that run's
-		// too, so it cannot label this run's exit.
-		if runStart, old := s.runStarts.predates(sandbox.ID, event.Time); old {
-			s.sandboxOOMs.forget(sandbox.ID)
-			s.logger.Info("ignore exit event of an earlier run",
-				"sandbox_id", sandbox.ID,
-				"action", event.Action,
-				"exit_code", event.ExitCode,
-				"event_time", event.Time,
-				"run_started_at", runStart,
-			)
+		// An exit of another run (its event waited out a start, or a destroy
+		// and a create of the same ID) says nothing about this run: no
+		// status, exit, slot release, restart or teardown (run_starts.go).
+		if why := s.skipEventOfAnotherRun(sandbox, event); why != "" {
+			// An oom noted before an earlier run's exit is that run's too,
+			// so it cannot label this run's exit.
+			if why == eventOfAnEarlierRun {
+				s.sandboxOOMs.forget(sandbox.ID)
+			}
 			return nil
 		}
 		if err := s.markSandboxStopped(ctx, sandbox, event); err != nil {
@@ -205,6 +205,12 @@ func (s *Service) handleDockerEvent(ctx context.Context, event docker.DockerEven
 			return fmt.Errorf("reload sandbox after the destroy wait: %w", err)
 		}
 		sandbox = current
+		// The removal of another run's container leaves this run's row,
+		// slot and routes alone: it is checked against the row this event
+		// would delete, read after the wait.
+		if s.skipEventOfAnotherRun(sandbox, event) != "" {
+			return nil
+		}
 		s.sandboxOOMs.forget(sandbox.ID)
 		// The row outlived any API destroy, so nobody asked for this one.
 		done := s.beginSystemAction(ctx, sandbox.ID, systemActionRuntimeRemoved)
@@ -217,6 +223,13 @@ func (s *Service) handleDockerEvent(ctx context.Context, event docker.DockerEven
 		s.emitLifecycleStopUsage(ctx, sandbox, time.Now(), true)
 		return nil
 	case "start":
+		// A start of another container is not this sandbox's new run: it
+		// would forget this run's OOM record, so this run's OOM kill read as
+		// a crash, and move the usage cursor past time not yet metered. It
+		// is checked by container only (skipStartOfAnotherContainer).
+		if s.skipStartOfAnotherContainer(sandbox, event) {
+			return nil
+		}
 		// A new run: an OOM recorded before it explains none of its exits.
 		s.sandboxOOMs.forget(sandbox.ID)
 		if err := s.handleStartEvent(ctx, sandbox); err != nil {
@@ -463,11 +476,13 @@ func (s *Service) handleDestroyEvent(ctx context.Context, sandbox *models.Sandbo
 	// non-destroyed row here would make every future sweep skip this
 	// image. ErrNotFound is benign — the API-driven destroy path may have
 	// raced us.
+	runStart := s.runStartOfRow(sandbox.ID)
 	if err := s.store.Delete(ctx, sandbox.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("delete sandbox: %w", err)
 	}
 	s.closeUsageMetrics(sandbox.ID)
-	s.runStarts.forget(sandbox.ID)
+	s.afterSandboxRowDelete(sandbox.ID)
+	s.forgetRunStartOf(sandbox.ID, runStart)
 	s.conversions.forget(sandbox.ID)
 	s.finishSandboxVolumeDeletes(ctx, sandbox.ID, dwsVolumes)
 	s.releaseSlot(sandbox)

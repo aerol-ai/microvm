@@ -56,6 +56,9 @@ type TemplateBuildResult struct {
 	RootfsPath string
 	StagingDir string
 	SizeBytes  int64
+	// ResolvConf: the build put /etc/resolv.conf on the disk (#1792).
+	// kickTemplateBuild records it next to the disk (templateDiskRecord).
+	ResolvConf bool
 }
 
 // TemplateBuilder is the seam the template service uses to invoke the
@@ -333,6 +336,13 @@ func (s *Service) kickTemplateBuild(template *models.Template) {
 				if rmErr := os.RemoveAll(result.StagingDir); rmErr != nil {
 					s.logger.Warn("template build: staging cleanup failed", "template_id", id, "error", rmErr)
 				}
+			}
+			// Before the row says the disk is usable, so no list sees this
+			// disk without its record. A failed write only makes the
+			// template look like an old one (templateNeedsRecreate): a
+			// false warning, never a missed one.
+			if wErr := writeTemplateDiskRecord(dir, templateDiskRecord{ResolvConf: result.ResolvConf}); wErr != nil {
+				s.logger.Warn("template build: disk record write failed", "template_id", id, "error", wErr)
 			}
 		}
 

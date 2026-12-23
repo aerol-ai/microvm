@@ -28,7 +28,7 @@ lib_init "$name" g5-report.txt
 # shellcheck disable=SC2016
 LOOP='set -eu
 api() { curl -fsS --max-time 120 -H "Authorization: Bearer $T" -H "Content-Type: application/json" "http://127.0.0.1:$P$1" "${@:2}"; }
-body="{\"image\":\"alpine:3.20\",\"runtime\":\"gvisor\"}"
+body="{\"image\":\"public.ecr.aws/docker/library/alpine:3.20\",\"runtime\":\"gvisor\"}"
 first_id() { grep -o "\"id\":\"[^\"]*\"" | head -1 | cut -d\" -f4; }
 id="$(api /v1/sandboxes -X POST -d "$body" | first_id)"
 [ -n "$id" ] || { echo "G5 warm-up create failed"; exit 1; }

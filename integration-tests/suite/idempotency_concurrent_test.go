@@ -47,7 +47,7 @@ func TestV1ConcurrentKeyedCreatesMakeOneSandbox(t *testing.T) {
 	// An odd size, so the reservation it holds is unmistakable.
 	const cpu, memoryMB = 0.75, 640
 	body, err := json.Marshal(map[string]any{
-		"image":     envOr("AEROL_UC367_IMAGE", "alpine:3.20"),
+		"image":     envOr("AEROL_UC367_IMAGE", harness.DefaultImage),
 		"cpu":       cpu,
 		"memory_mb": memoryMB,
 		"tags":      map[string]string{"uc367": key},

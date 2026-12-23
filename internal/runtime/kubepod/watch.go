@@ -252,19 +252,29 @@ func (c *podCache) observeLocked(p *Pod, emit bool) {
 //
 // With newer, the view already holds a newer pod of p's name, so its
 // sandbox has started again since: the service made that pod, so it
-// already knows p's run is over, and p's exit is not published. It would
-// have no time (a pod that went between two lists was never seen being
-// deleted), and the service handles an exit with no time against the
-// sandbox's current run (internal/service/run_starts.go): it would stop
-// the newer one.
+// already knows p's run is over, and p's exit is not published.
+//
+// A pod not seen being deleted (it went between two lists) exits at the
+// time this view found it gone: no earlier than its exit, and before the
+// start of any newer pod of its name, since the view held none. It used to
+// have no time, and the service handles an exit with no time against the
+// sandbox's current run (internal/service/run_starts.go). A sandbox
+// destroyed and created again with the same ID (#1890) gets a pod of the
+// same name, so an exit of the old pod handled after the new row was
+// written stopped the new sandbox.
 func (c *podCache) removedLocked(p *Pod, newer bool) {
 	c.endedLocked(p)
 	uid := p.Metadata.UID
+	now := c.now()
 	if run := c.runs[uid]; run != nil && run.started && !run.ended && !newer {
-		c.publishFor(p, "die", ExitLost, deleteAskedAt(p))
+		at := deleteAskedAt(p)
+		if at == nil {
+			seen := now.UTC()
+			at = &seen
+		}
+		c.publishFor(p, "die", ExitLost, at)
 	}
 	delete(c.runs, uid)
-	now := c.now()
 	for old, at := range c.gone {
 		if now.Sub(at) > goneKeep {
 			delete(c.gone, old)

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -13,10 +14,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/registry"
+	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
 // serveVersion puts every node of the cluster on version, as their agents
@@ -420,6 +424,405 @@ func TestNoSavedDigestsRefusesTheRollback(t *testing.T) {
 	}
 }
 
+// Review round 4 (N1): status.rollout.target is not "running". The
+// operator copies it from the leader's rollout record, which a rollback
+// (spec.version put back while the upgrade's rollout is open) sets to the
+// previous version, and which any holder of the admin token can set too.
+// Here every node runs v0.7.2, and v0.7.1 ran before pinning with no
+// digests saved (its pins failed while it ran). A rollback record that
+// names v0.7.1 must not get its tag read and run, unchecked.
+func TestRollbackTargetIsNotARunningVersion(t *testing.T) {
+	c := bootstrapped(testCluster())
+	c.Spec.Version = "v0.7.2"
+	c.Status.Version = "v0.7.2"
+	c.Status.RanBeforePinning = &v1.VersionsSeen{Versions: []string{"v0.7.1"}, Registry: testRegistry} // no digests saved
+	r, api, cl := clusterRig(t, c)
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.2", "")
+	clk := newTestClock()
+	r.Pins = &ImagePins{Resolver: res, Verifier: &fakeVerifier{noList: map[string]bool{"v0.7.1": true}}, Now: clk.now}
+	reconcileCluster(t, r)
+	serveVersion(t, cl, "v0.7.2")
+	reconcileCluster(t, r)
+
+	res.tag(testRegistry, "v0.7.1", "moved")
+	updateCluster(t, cl, func(c *v1.AerolCluster) { c.Spec.Version = "v0.7.1" })
+	api.rollout = &upgradewire.Rollout{ID: "ro-1", TargetVersion: "v0.7.2", PreviousVersion: "v0.7.1",
+		Direction: upgradewire.DirectionRollback, State: upgradewire.StateRollingBack}
+	reconcileCluster(t, r) // writes status.rollout.target = v0.7.1
+	clk.add(time.Hour)     // past any backoff
+	got := reconcileCluster(t, r)
+	if got.Status.Rollout == nil || got.Status.Rollout.Target != "v0.7.1" {
+		t.Fatalf("status.rollout = %+v, want the rollback's target v0.7.1", got.Status.Rollout)
+	}
+	if running := versionsRunning(got, nil); slices.Contains(running, "v0.7.1") {
+		t.Fatalf("versionsRunning = %v counts the rollout target", running)
+	}
+	if rec := releaseRecord(got, "v0.7.1"); rec != nil && r.Pins.recordUsable(got, rec) {
+		t.Fatalf("no node runs v0.7.1 and none of its digests were saved, yet the rollback record makes it run unchecked by its tag: %s", clusterImage(got, "aerolvm", "v0.7.1"))
+	}
+	if ranDigests(got, testRegistry, "v0.7.1") != nil {
+		t.Fatal("digests saved for v0.7.1 from its moved tag")
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, CondImagesPinned)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "v0.7.1: its release has no image list, and its digests were not saved while the cluster ran it") {
+		t.Fatalf("condition = %+v", cond)
+	}
+}
+
+// Review round 5 (R5-1): the operator is upgraded while a rollout the old
+// operator started, to a release with no image list (every release before
+// signed lists), is open and no node runs its target yet: the old operator
+// marked the first node's turn but had not swapped its pod. With the target
+// not counted as running and no digests saved, the version was refused,
+// the node's pod waited for digests that never came, and the upgrade never
+// ended. The open rollout, saved in ranBeforePinning on the first pass,
+// counts while it lasts.
+func TestInFlightPreListUpgradeOrderedBeforeTheOperatorUpgrade(t *testing.T) {
+	ctx := context.Background()
+	c := bootstrapped(testCluster())
+	c.Spec.Version = "v0.7.2"
+	r, api, cl := clusterRig(t, c) // the old operator: no pins
+	reconcileCluster(t, r)
+	serveVersion(t, cl, "v0.7.2")
+	reconcileCluster(t, r)
+	updateCluster(t, cl, func(c *v1.AerolCluster) { c.Spec.Version = "v0.7.3" })
+	reconcileCluster(t, r)
+	if strings.Join(api.applied, ",") != "v0.7.3" {
+		t.Fatalf("applied = %v, want v0.7.3", api.applied)
+	}
+	api.rollout = &upgradewire.Rollout{ID: "r1", State: upgradewire.StateRunning, Direction: upgradewire.DirectionUpgrade,
+		TargetVersion: "v0.7.3", PreviousVersion: "v0.7.2", Nodes: []upgradewire.RolloutNode{
+			{NodeID: "prod-server-1", State: upgradewire.NodeUpgrading, Operator: true},
+			{NodeID: "prod-server-2", State: upgradewire.NodeStaged, Operator: true},
+		}}
+	reconcileCluster(t, r) // status.rollout = r1 to v0.7.3; prod-server-1's turn marked
+
+	// The operator upgrade: pinning and the list check on, by default.
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.2", "")
+	res.tag(testRegistry, "v0.7.3", "")
+	clk := newTestClock()
+	pins := &ImagePins{Resolver: res, Verifier: &fakeVerifier{noList: map[string]bool{"v0.7.2": true, "v0.7.3": true}}, Now: clk.now}
+	r.Pins = pins
+	got := reconcileCluster(t, r)
+	seen := got.Status.RanBeforePinning
+	if seen == nil || !slices.Contains(seen.Versions, "v0.7.3") || seen.RolloutID != "r1" || seen.RolloutTarget != "v0.7.3" {
+		t.Fatalf("ranBeforePinning = %+v, want v0.7.3 and the open rollout r1 to it", seen)
+	}
+	rec := releaseRecord(got, "v0.7.3")
+	if rec == nil || !rec.NoImageList || !pins.recordUsable(got, rec) {
+		t.Fatalf("the open upgrade to v0.7.3 is stuck: record %+v; conditions %+v", rec, got.Status.Conditions)
+	}
+	if (&NodeReconciler{Pins: pins}).awaitsDigests(got, "v0.7.3") {
+		t.Fatal("prod-server-1's pod waits for v0.7.3's digests")
+	}
+	if !maps.Equal(ranDigests(got, testRegistry, "v0.7.3"), rec.Digests) {
+		t.Fatalf("v0.7.3's digests not saved while its rollout ran: %+v", got.Status.RanBeforePinning)
+	}
+
+	// A node reports v0.7.3: it runs, and still heals once the rollout
+	// record is gone.
+	var s1 v1.AerolNode
+	if err := cl.Get(ctx, client.ObjectKey{Namespace: testNS, Name: "prod-server-1"}, &s1); err != nil {
+		t.Fatal(err)
+	}
+	s1.Status.Version = "v0.7.3"
+	if err := cl.Status().Update(ctx, &s1); err != nil {
+		t.Fatal(err)
+	}
+	clk.add(time.Hour)
+	got = reconcileCluster(t, r)
+	if rec := releaseRecord(got, "v0.7.3"); rec == nil || !pins.recordUsable(got, rec) {
+		t.Fatalf("with a node on v0.7.3 it does not heal: %+v", rec)
+	}
+}
+
+// The pre-list rollout exception's whole lifetime, over every state and
+// move of the leader's rollout tables (internal/cluster/rollout_state.go;
+// the list is next to preListRolloutTarget). Each case is the rollout the
+// operator's first pass sees, then what later passes see, in order, each
+// with whether the target counts. Once it stops counting it is ended for
+// good: ranBeforePinning loses the rollout, and no later state, restage or
+// reused ID brings it back.
+func TestPreListRolloutLifetime(t *testing.T) {
+	const up, back = "v0.7.3", "v0.7.2" // a rollback's target is the version before
+	ro := func(id, state, target string) *v1.RolloutStatus {
+		return &v1.RolloutStatus{ID: id, State: state, Target: target}
+	}
+	type step struct {
+		ro     *v1.RolloutStatus
+		counts bool
+	}
+	const (
+		staging, running, paused, done = upgradewire.StateStaging, upgradewire.StateRunning, upgradewire.StatePaused, upgradewire.StateDone
+		failed, stopped                = upgradewire.StateFailed, upgradewire.StateStopped
+		finalizing, finalized          = upgradewire.StateFinalizing, upgradewire.StateFinalized
+		rollingBack, rolledBack        = upgradewire.StateRollingBack, upgradewire.StateRolledBack
+	)
+	for _, tc := range []struct {
+		name  string
+		never bool // the cluster never ran: not bootstrapped, no status.version
+		first *v1.RolloutStatus
+		then  []step
+	}{
+		{"staging, then running (all staged)", false, ro("r1", staging, up),
+			[]step{{ro("r1", running, up), true}}},
+		{"pause and resume", false, ro("r1", running, up),
+			[]step{{ro("r1", paused, up), true}, {ro("r1", running, up), true}}},
+		{"an operator restart: the same status again", false, ro("r1", running, up),
+			[]step{{ro("r1", running, up), true}, {ro("r1", running, up), true}}},
+		{"all done, then finalize and migrated", false, ro("r1", running, up),
+			[]step{{ro("r1", done, up), false}, {ro("r1", finalizing, up), false}, {ro("r1", finalized, up), false}}},
+		{"finalizing on the first pass, a migration fails, then migrated", false, ro("r1", finalizing, up),
+			[]step{{ro("r1", finalizing, up), true}, {ro("r1", finalized, up), false}}},
+		{"stage failed, then restaged (apply the same target)", false, ro("r1", staging, up),
+			[]step{{ro("r1", failed, up), false}, {ro("r1", staging, up), false}, {ro("r1", running, up), false}}},
+		{"node failed, then restaged", false, ro("r1", running, up),
+			[]step{{ro("r1", failed, up), false}, {ro("r1", staging, up), false}, {ro("r1", running, up), false}}},
+		{"stopped while staging", false, ro("r1", staging, up),
+			[]step{{ro("r1", stopped, up), false}, {ro("r1", staging, up), false}}},
+		{"stopped while running, then restaged", false, ro("r1", running, up),
+			[]step{{ro("r1", stopped, up), false}, {ro("r1", staging, up), false}}},
+		{"rollback from paused, then rolled back", false, ro("r1", paused, up),
+			[]step{{ro("r1", rollingBack, back), false}, {ro("r1", rolledBack, back), false}}},
+		{"rollback from done", false, ro("r1", running, up),
+			[]step{{ro("r1", done, up), false}, {ro("r1", rollingBack, back), false}}},
+		{"failed, rollback fails too, restaged forward to the target", false, ro("r1", running, up),
+			[]step{{ro("r1", failed, up), false}, {ro("r1", rollingBack, back), false}, {ro("r1", failed, back), false},
+				{ro("r1", staging, up), false}, {ro("r1", running, up), false}}},
+		{"rolled back, the same target applied again (a new ID)", false, ro("r1", running, up),
+			[]step{{ro("r1", rollingBack, back), false}, {ro("r1", rolledBack, back), false}, {ro("r2", staging, up), false}}},
+		{"finalized, then a new rollout to another target", false, ro("r1", running, up),
+			[]step{{ro("r1", done, up), false}, {ro("r1", finalized, up), false}, {ro("r2", staging, "v0.7.4"), false}}},
+		{"no rollout in status, then the same one again", false, ro("r1", running, up),
+			[]step{{nil, false}, {ro("r1", running, up), false}}},
+		{"a rollback open on the first pass", false, ro("r1", rollingBack, back),
+			[]step{{ro("r1", rollingBack, back), true}, {ro("r1", rolledBack, back), false}}},
+		{"failed on the first pass: never noted", false, ro("r1", failed, up),
+			[]step{{ro("r1", staging, up), false}}},
+		{"done on the first pass: never noted", false, ro("r1", done, up),
+			[]step{{ro("r1", finalizing, up), false}}},
+		{"a cluster that never ran: never noted", true, ro("r1", running, up),
+			[]step{{ro("r1", running, up), false}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testCluster()
+			if !tc.never {
+				c.Status.Version = back
+			}
+			// One pass as pinReleaseImages runs it: record (first pass
+			// only), end if it does not hold, then count.
+			pass := func(r *v1.RolloutStatus) bool {
+				c.Status.Rollout = r
+				recordRanBeforePinning(c, nil, time.Now())
+				endPreListRollout(c)
+				return preListRolloutTarget(c) != ""
+			}
+			firstOpen := !tc.never && rolloutActive(tc.first.State)
+			if got := pass(tc.first); got != firstOpen {
+				t.Fatalf("first pass at %+v: counts = %v, want %v", *tc.first, got, firstOpen)
+			}
+			ended := !firstOpen
+			for i, s := range tc.then {
+				got := pass(s.ro)
+				if got != s.counts {
+					t.Fatalf("pass %d at %+v: counts = %v, want %v", i+2, s.ro, got, s.counts)
+				}
+				if ended && got {
+					t.Fatalf("pass %d at %+v: counts again after it ended", i+2, s.ro)
+				}
+				if !got {
+					ended = true
+				}
+				if seen := c.Status.RanBeforePinning; ended && (seen.RolloutID != "" || seen.RolloutTarget != "") {
+					t.Fatalf("pass %d: ended, but ranBeforePinning still names the rollout: %+v", i+2, seen)
+				}
+			}
+			if seen := c.Status.RanBeforePinning; !tc.never && !slices.Contains(seen.Versions, tc.first.Target) {
+				t.Fatalf("the first rollout's target left ranBeforePinning's versions: %+v", seen)
+			}
+		})
+	}
+}
+
+// Review round 6 (R6-1): a rollout open when the operator first pinned, to
+// a release with no list, whose pins failed the whole time it was open (no
+// pull secret yet, the mirror down), then failed at the leader's node
+// timeout. It counted as running while it stayed the leader's last rollout,
+// so weeks later the tag, read then, gave the digests saved for good,
+// though no node ever ran that version. Now its first non-open pass ends
+// the exception, and a restage of the same rollout does not bring it back.
+func TestFailedInFlightRolloutNeverCountsAgain(t *testing.T) {
+	c := bootstrapped(testCluster())
+	c.Spec.Version = "v0.7.2"
+	r, api, cl := clusterRig(t, c) // the old operator: no pins
+	reconcileCluster(t, r)
+	serveVersion(t, cl, "v0.7.2")
+	reconcileCluster(t, r)
+	updateCluster(t, cl, func(c *v1.AerolCluster) { c.Spec.Version = "v0.7.3" })
+	reconcileCluster(t, r)
+	api.rollout = &upgradewire.Rollout{ID: "r1", State: upgradewire.StateRunning, Direction: upgradewire.DirectionUpgrade,
+		TargetVersion: "v0.7.3", PreviousVersion: "v0.7.2", Nodes: []upgradewire.RolloutNode{
+			{NodeID: "prod-server-1", State: upgradewire.NodeUpgrading, Operator: true},
+		}}
+	reconcileCluster(t, r)
+
+	// The operator upgrade. v0.7.3's tag cannot be read yet.
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.2", "")
+	clk := newTestClock()
+	pins := &ImagePins{Resolver: res, Verifier: &fakeVerifier{noList: map[string]bool{"v0.7.2": true, "v0.7.3": true}}, Now: clk.now}
+	r.Pins = pins
+	got := reconcileCluster(t, r)
+	if seen := got.Status.RanBeforePinning; seen == nil || seen.RolloutID != "r1" || seen.RolloutTarget != "v0.7.3" {
+		t.Fatalf("ranBeforePinning = %+v, want rollout r1 to v0.7.3", seen)
+	}
+
+	// The node's turn times out: the leader fails the rollout. No node ever
+	// ran v0.7.3. The next pass sees it failed, the one after ends it.
+	api.rollout.State = upgradewire.StateFailed
+	api.rollout.Nodes[0].State = upgradewire.NodeFailed
+	clk.add(time.Hour)
+	reconcileCluster(t, r)
+	got = reconcileCluster(t, r)
+	if seen := got.Status.RanBeforePinning; seen.RolloutID != "" || seen.RolloutTarget != "" || !slices.Contains(seen.Versions, "v0.7.3") {
+		t.Fatalf("after the failure, ranBeforePinning = %+v, want the rollout gone, v0.7.3 kept", seen)
+	}
+
+	// Weeks later the tag can be read; someone moved it meanwhile. Then
+	// the same rollout is restaged (apply the same target again).
+	clk.add(30 * 24 * time.Hour)
+	res.tag(testRegistry, "v0.7.3", "moved")
+	for _, state := range []string{upgradewire.StateFailed, upgradewire.StateStaging, upgradewire.StateRunning} {
+		api.rollout.State = state
+		clk.add(time.Hour)
+		reconcileCluster(t, r)
+		got = reconcileCluster(t, r)
+		if got.Status.Rollout == nil || got.Status.Rollout.ID != "r1" || got.Status.Rollout.State != state {
+			t.Fatalf("status.rollout = %+v, want r1 %s", got.Status.Rollout, state)
+		}
+		if running := versionsRunning(got, nil); slices.Contains(running, "v0.7.3") {
+			t.Fatalf("r1 %s: a target no node ran counts as running: %v", state, running)
+		}
+		if rec := releaseRecord(got, "v0.7.3"); rec != nil && pins.recordUsable(got, rec) {
+			t.Fatalf("r1 %s: v0.7.3 runs unchecked by the digests its moved tag names: %s", state, digestList(*rec))
+		}
+		if ranDigests(got, testRegistry, "v0.7.3") != nil {
+			t.Fatalf("r1 %s: digests saved for v0.7.3 from its moved tag", state)
+		}
+	}
+}
+
+// The exception ends on passes that do not pin too. The operator restarts
+// with --pin-image-digests=false while the pre-list rollout is open; the
+// rollout fails and is restaged before pinning is on again. The failure,
+// seen while pinning was off, ended the exception, so the restaged rollout
+// does not count.
+func TestPreListRolloutEndsWhilePinningIsOff(t *testing.T) {
+	c := bootstrapped(testCluster())
+	c.Spec.Version = "v0.7.2"
+	r, api, cl := clusterRig(t, c)
+	reconcileCluster(t, r)
+	serveVersion(t, cl, "v0.7.2")
+	reconcileCluster(t, r)
+	updateCluster(t, cl, func(c *v1.AerolCluster) { c.Spec.Version = "v0.7.3" })
+	reconcileCluster(t, r)
+	api.rollout = &upgradewire.Rollout{ID: "r1", State: upgradewire.StateRunning, Direction: upgradewire.DirectionUpgrade,
+		TargetVersion: "v0.7.3", PreviousVersion: "v0.7.2", Nodes: []upgradewire.RolloutNode{
+			{NodeID: "prod-server-1", State: upgradewire.NodeUpgrading, Operator: true},
+		}}
+	reconcileCluster(t, r)
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.2", "")
+	pins := &ImagePins{Resolver: res, Verifier: &fakeVerifier{noList: map[string]bool{"v0.7.2": true, "v0.7.3": true}}, Now: newTestClock().now}
+	r.Pins = pins
+	if got := reconcileCluster(t, r); got.Status.RanBeforePinning.RolloutID != "r1" {
+		t.Fatalf("ranBeforePinning = %+v, want rollout r1", got.Status.RanBeforePinning)
+	}
+
+	r.Pins = nil // --pin-image-digests=false
+	api.rollout.State = upgradewire.StateFailed
+	reconcileCluster(t, r)
+	got := reconcileCluster(t, r)
+	if seen := got.Status.RanBeforePinning; seen.RolloutID != "" || seen.RolloutTarget != "" {
+		t.Fatalf("pinning off, rollout failed: ranBeforePinning = %+v, want the rollout gone", seen)
+	}
+
+	api.rollout.State = upgradewire.StateRunning // restaged
+	reconcileCluster(t, r)
+	r.Pins = pins
+	res.tag(testRegistry, "v0.7.3", "moved")
+	got = reconcileCluster(t, r)
+	if running := versionsRunning(got, nil); slices.Contains(running, "v0.7.3") {
+		t.Fatalf("the restaged rollout counts again once pinning is back: %v", running)
+	}
+	if ranDigests(got, testRegistry, "v0.7.3") != nil {
+		t.Fatalf("digests saved for v0.7.3 from its moved tag")
+	}
+}
+
+// Review round 7: the "no rollout in status" row of preListRolloutTarget's
+// list is reached only by a status edit or restore. A leader that cannot
+// be reached, then one that answers with no rollout (a new leader not
+// caught up), leaves status.rollout as it was, so the exception of an
+// upgrade still under way stays. When the leader shows that rollout open
+// again, its target pins once its tag can be read, and the node whose
+// turn it is gets its pod.
+func TestLeaderBlipKeepsThePreListRollout(t *testing.T) {
+	c := bootstrapped(testCluster())
+	c.Spec.Version = "v0.7.2"
+	r, api, cl := clusterRig(t, c)
+	reconcileCluster(t, r)
+	serveVersion(t, cl, "v0.7.2")
+	reconcileCluster(t, r)
+	updateCluster(t, cl, func(c *v1.AerolCluster) { c.Spec.Version = "v0.7.3" })
+	reconcileCluster(t, r)
+	api.rollout = &upgradewire.Rollout{ID: "r1", State: upgradewire.StateRunning, Direction: upgradewire.DirectionUpgrade,
+		TargetVersion: "v0.7.3", PreviousVersion: "v0.7.2", Nodes: []upgradewire.RolloutNode{
+			{NodeID: "prod-server-1", State: upgradewire.NodeUpgrading, Operator: true},
+		}}
+	reconcileCluster(t, r)
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.2", "")
+	clk := newTestClock()
+	pins := &ImagePins{Resolver: res, Verifier: &fakeVerifier{noList: map[string]bool{"v0.7.2": true, "v0.7.3": true}}, Now: clk.now}
+	r.Pins = pins
+	if got := reconcileCluster(t, r); got.Status.RanBeforePinning.RolloutID != "r1" {
+		t.Fatalf("ranBeforePinning = %+v, want rollout r1", got.Status.RanBeforePinning)
+	}
+
+	// The leader is down for two passes (the pass fails, nothing is
+	// saved), then answers with no rollout for two more.
+	api.rolloutErr = errors.New("leader down")
+	for range 2 {
+		_, _ = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "prod"}})
+	}
+	api.rolloutErr = nil
+	open := api.rollout
+	api.rollout = nil
+	reconcileCluster(t, r)
+	got := reconcileCluster(t, r)
+	if got.Status.Rollout == nil || got.Status.Rollout.ID != "r1" || got.Status.Rollout.State != upgradewire.StateRunning {
+		t.Fatalf("a leader with no rollout changed status.rollout: %+v", got.Status.Rollout)
+	}
+	if seen := got.Status.RanBeforePinning; seen.RolloutID != "r1" || seen.RolloutTarget != "v0.7.3" {
+		t.Fatalf("a leader blip ended the exception: %+v", seen)
+	}
+
+	api.rollout = open
+	res.tag(testRegistry, "v0.7.3", "")
+	clk.add(time.Hour) // past the failed pin's retry wait
+	reconcileCluster(t, r)
+	got = reconcileCluster(t, r)
+	if rec := releaseRecord(got, "v0.7.3"); rec == nil || !pins.recordUsable(got, rec) {
+		t.Fatalf("after the blip, the open upgrade's target is not pinned: %+v; conditions %+v", rec, got.Status.Conditions)
+	}
+	if (&NodeReconciler{Pins: pins}).awaitsDigests(got, "v0.7.3") {
+		t.Fatal("the node whose turn it is still waits for digests")
+	}
+}
+
 // Review round 3 (P2): a brand-new cluster ran nothing. An AerolNode made
 // for it ahead of time (anyone who may write AerolNodes can, with any
 // annotation), plus spec.images.registry, must not give an old version the
@@ -493,6 +896,34 @@ func TestRecordRanBeforePinning(t *testing.T) {
 	recordRanBeforePinning(mid, []v1.AerolNode{mn}, now)
 	if got := mid.Status.RanBeforePinning; got == nil || !slices.Equal(got.Versions, []string{"v0.7.1"}) {
 		t.Fatalf("bootstrapped, nodes on v0.7.1: %+v", got)
+	}
+	// The rollout open on the first pass is noted by ID and target (review
+	// round 5); one that ended, or one in a cluster that never ran, is not.
+	for _, tc := range []struct {
+		name    string
+		ran     bool
+		state   string
+		wantID  string
+		wantVer []string
+	}{
+		{"open", true, upgradewire.StateRunning, "r1", []string{"v0.7.1", "v0.7.2"}},
+		{"ended", true, upgradewire.StateFinalized, "", []string{"v0.7.1", "v0.7.2"}},
+		{"never ran", false, upgradewire.StateRunning, "", nil},
+	} {
+		oc := testCluster()
+		if tc.ran {
+			oc.Status.Version = "v0.7.1"
+		}
+		oc.Status.Rollout = &v1.RolloutStatus{ID: "r1", State: tc.state, Target: "v0.7.2"}
+		recordRanBeforePinning(oc, nil, now)
+		got := oc.Status.RanBeforePinning
+		wantTarget := ""
+		if tc.wantID != "" {
+			wantTarget = "v0.7.2"
+		}
+		if got == nil || got.RolloutID != tc.wantID || got.RolloutTarget != wantTarget || !slices.Equal(got.Versions, tc.wantVer) {
+			t.Fatalf("%s rollout: %+v, want rollout %q to %q and versions %v", tc.name, got, tc.wantID, wantTarget, tc.wantVer)
+		}
 	}
 
 	never := bootstrapped(testCluster())

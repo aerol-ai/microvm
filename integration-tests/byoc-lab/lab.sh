@@ -55,7 +55,7 @@
 # It touches only what it makes: the kind clusters aerolvm-byoc-a and
 # aerolvm-byoc-b, the byoc-edge-* containers and <state-dir>, which holds
 # each cluster's own kubeconfig (never ~/.kube/config). About 4 CPUs and
-# 8 GiB of Docker's memory. The sandbox image comes from Docker Hub.
+# 8 GiB of Docker's memory. The images come from ECR Public, not Docker Hub.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,8 +74,8 @@ NS=aerolvm-system
 tag="${BYOC_LAB_VERSION:-v0.0.0-byoc.1}"
 tag2="${BYOC_LAB_VERSION2:-v0.0.0-byoc.2}"
 helm="${HELM:-helm}"
-python_image=python:3.12-slim
-sandbox_image="${BYOC_LAB_IMAGE:-docker.io/library/alpine:3.20}"
+python_image=public.ecr.aws/docker/library/python:3.12-slim
+sandbox_image="${BYOC_LAB_IMAGE:-public.ecr.aws/docker/library/alpine:3.20}"
 port_a="${BYOC_LAB_PORT_A:-31521}"
 port_b="${BYOC_LAB_PORT_B:-31522}"
 port_edge="${BYOC_LAB_PORT_EDGE:-31523}"

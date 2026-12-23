@@ -33,7 +33,7 @@ import (
 //	ANTHROPIC_API_KEY          required
 //	SB_API_URL, SB_PAT_TOKEN   the sandboxd to drive; a local single-node install
 //	AEROLVM_EVAL_MODEL         model to evaluate (default DefaultModel)
-//	AEROLVM_EVAL_IMAGE         image for tasks 1-4 (default python:3.12-alpine)
+//	AEROLVM_EVAL_IMAGE         image for tasks 1-4 (default public.ecr.aws/docker/library/python:3.12-alpine)
 //	AEROLVM_EVAL_WASM_IMAGE    module ref for task 5; the task skips without it
 //	AEROLVM_EVAL_WASM_COMMAND  command for task 5 (default "echo hello-wasm")
 //	AEROLVM_EVAL_WASM_EXPECT   text task 5's answer must contain (default "hello-wasm")
@@ -65,7 +65,7 @@ func setup(t *testing.T) evalEnv {
 	}
 	image := os.Getenv("AEROLVM_EVAL_IMAGE")
 	if image == "" {
-		image = "python:3.12-alpine"
+		image = "public.ecr.aws/docker/library/python:3.12-alpine"
 	}
 	t.Logf("model %s, image %s", model, image)
 	return evalEnv{model: &Anthropic{APIKey: key, Model: model}, sdk: sdk, image: image}

@@ -264,7 +264,7 @@ func TestCreateWithoutCommandKeepsItsBootPath(t *testing.T) {
 		for _, file := range rootfs.inject {
 			paths = append(paths, file.GuestPath)
 		}
-		if want := []string{guestToolboxPath, guestInitPath, guestEnvPath, guestResolvPath}; !slices.Equal(paths, want) {
+		if want := []string{guestToolboxPath, guestInitPath, guestEnvPath, guestResolvConfPath}; !slices.Equal(paths, want) {
 			t.Fatalf("injected %v, want %v", paths, want)
 		}
 	})

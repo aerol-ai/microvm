@@ -2,7 +2,7 @@
 """A registry that is slow, rate-limits or hangs on demand, for the
 image-pull storm drill (drills-local.sh, issue #1343).
 
-It sits in front of a plain registry:2 and forwards every request to it,
+It sits in front of a plain Docker registry and forwards every request to it,
 except as the current mode says. Workers reach it as localhost:5000 (a
 forwarder in each worker pod, see drills-local.sh), so containerd talks
 plain HTTP to it as it would HTTPS to a bank's registry.

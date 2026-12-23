@@ -65,7 +65,7 @@ type routingTarget struct {
 func newRoutingTarget(t *testing.T, c *harness.Client) routingTarget {
 	t.Helper()
 	sb := c.NewSandbox(t, sdktypes.CreateSandboxOptions{
-		Image:            "python:3.12-alpine",
+		Image:            "public.ecr.aws/docker/library/python:3.12-alpine",
 		Name:             harness.UniqueName(sc, t),
 		ContainerCommand: []string{"sh", "-c", routingEchoScript},
 	})
@@ -286,7 +286,7 @@ func TestIngressRoutingChurnGate(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		public := true
 		sb, err := c.SDK().Create(ctx, sdktypes.CreateSandboxOptions{
-			Image: "alpine:3.20", Name: harness.UniqueName(sc, t), AllowPublicTraffic: &public,
+			Image: harness.DefaultImage, Name: harness.UniqueName(sc, t), AllowPublicTraffic: &public,
 			ContainerCommand: []string{"sleep", "600"},
 		})
 		if err == nil {
@@ -667,7 +667,7 @@ func TestIngressChurnNewConnectionsAndExecStreams(t *testing.T) {
 				opCtx, opCancel := context.WithTimeout(ctx, 2*time.Minute)
 				public := true
 				sb, err := c.SDK().Create(opCtx, sdktypes.CreateSandboxOptions{
-					Image: "alpine:3.20", Name: harness.UniqueName(sc, t), AllowPublicTraffic: &public,
+					Image: harness.DefaultImage, Name: harness.UniqueName(sc, t), AllowPublicTraffic: &public,
 					ContainerCommand: []string{"sleep", "600"},
 				})
 				if err != nil {

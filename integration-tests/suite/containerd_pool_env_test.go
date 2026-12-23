@@ -32,7 +32,8 @@ func TestContainerdPoolCreateWithEnvIsWarmHit(t *testing.T) {
 	c := client(t)
 	secret := secretValue(t, "483")
 
-	// The pool pins harness.DefaultImage when no images are configured. A few
+	// run.sh pins the pool to harness.DefaultImage (with no images set,
+	// sandboxd would pin Docker Hub's alpine:3.20 instead). A few
 	// tries ride out the first park after boot and a slot being refilled.
 	var sb *microvm.Sandbox
 	for attempt := 1; attempt <= 8; attempt++ {

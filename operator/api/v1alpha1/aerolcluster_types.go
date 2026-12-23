@@ -454,7 +454,18 @@ type VersionsSeen struct {
 	// not run unchecked once the cluster no longer runs it.
 	// +optional
 	Digests []VersionDigests `json:"digests,omitempty"`
-	Time    metav1.Time      `json:"time"`
+	// RolloutID and RolloutTarget name the rollout open then, if any: one
+	// ordered before the operator checked lists. Its target counts as a
+	// version the cluster runs while status.rollout shows this same
+	// rollout and target, still open, so the node whose turn came can
+	// move to it. The first pass that shows anything else (done, failed,
+	// stopped, a rollback, another rollout, none) clears both for good: a
+	// restage of the same rollout does not count again.
+	// +optional
+	RolloutID string `json:"rolloutID,omitempty"`
+	// +optional
+	RolloutTarget string      `json:"rolloutTarget,omitempty"`
+	Time          metav1.Time `json:"time"`
 }
 
 // VersionDigests are one version's release image digests, by image name.

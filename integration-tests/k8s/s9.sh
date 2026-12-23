@@ -43,7 +43,7 @@ kubectl -n "$NS" logs "$POD" -c worker 2>/dev/null |
 
 if [[ "$state" == ready ]]; then
   wait_api
-  created="$(api /v1/sandboxes -X POST -d '{"image":"alpine:3.20","runtime":"gvisor"}' 2>&1 || true)"
+  created="$(api /v1/sandboxes -X POST -d '{"image":"public.ecr.aws/docker/library/alpine:3.20","runtime":"gvisor"}' 2>&1 || true)"
   id="$(jq -r '.id // empty' <<<"$created" 2>/dev/null || true)"
   if [[ -n "$id" ]]; then
     out="$(api "/v1/sandboxes/$id/toolbox/process/execute" -X POST -d '{"command":"echo hello-from-gvisor"}' | jq -r '.stdout' || true)"

@@ -21,7 +21,7 @@ func TestRichImageBuilder(t *testing.T) {
 	harness.Require(t, sc, "UC-76")
 	c := client(t)
 
-	img := microvm.BaseImage("alpine:3.20").
+	img := microvm.BaseImage(harness.DefaultImage).
 		Env(map[string]string{"UC76": "value-76"}).
 		Workdir("/opt/app").
 		RunCommands("echo rich-builder-76 > /opt/app/uc76.txt").
@@ -36,7 +36,7 @@ func TestRichImageBuilder(t *testing.T) {
 	// Each builder method must have emitted its directive.
 	df := img.Dockerfile()
 	for _, want := range []string{
-		"FROM alpine:3.20",
+		"FROM " + harness.DefaultImage,
 		"ENV UC76=value-76",
 		"WORKDIR /opt/app",
 		"RUN echo rich-builder-76",

@@ -86,7 +86,7 @@ spec:
             - { name: gocache, mountPath: /gocache }
       containers:
         - name: images
-          image: docker.io/moby/buildkit:v0.22.0
+          image: mirror.gcr.io/moby/buildkit:v0.22.0
           command: ["/bin/sh", "-c"]
           args:
             - |

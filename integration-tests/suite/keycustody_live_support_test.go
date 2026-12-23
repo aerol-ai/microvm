@@ -137,7 +137,7 @@ type kcRegistry struct {
 
 const (
 	kcRegistryDir   = kcStateDir + "/registry"
-	kcRegistryImage = "registry:2.8.3"
+	kcRegistryImage = "public.ecr.aws/docker/library/registry:2.8.3"
 	kcRegistryCA    = "/usr/local/share/ca-certificates/itest-registry.crt"
 )
 

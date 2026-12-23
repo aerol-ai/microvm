@@ -134,7 +134,7 @@ ramp_to() {
   forward
   seq 1 "$need" | xargs -P "$PARALLEL" -I{} sh -c \
     "curl -fsS --max-time 120 -o /dev/null -H 'Authorization: Bearer $token' -H 'Content-Type: application/json' \
-       -d '{\"image\":\"alpine:3.20\",\"runtime\":\"gvisor\",\"cpu\":0.1,\"memory_mb\":64,\"disk_gb\":1}' \
+       -d '{\"image\":\"public.ecr.aws/docker/library/alpine:3.20\",\"runtime\":\"gvisor\",\"cpu\":0.1,\"memory_mb\":64,\"disk_gb\":1}' \
        http://127.0.0.1:21212/v1/sandboxes && echo ok || echo fail" > "$sd/ramp-$target.txt" 2>/dev/null || true
   ok="$(grep -c '^ok' "$sd/ramp-$target.txt" || true)"
   say "ramp to $target: $ok of $need creates ok in $(( ($(ms) - t0) / 1000 )) s (parallel $PARALLEL); sandboxes now: $(count_sandboxes)"
@@ -185,7 +185,7 @@ if alive="$(count_sandboxes 2>/dev/null)"; then
   # answer; record it rather than stop the run (curl -f fails on it).
   t0=$(ms)
   created="$(curl -sS --max-time 120 -w ' HTTP %{http_code}' -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
-    -d '{"image":"alpine:3.20","runtime":"gvisor","cpu":0.1,"memory_mb":64}' http://127.0.0.1:21212/v1/sandboxes 2>&1 || true)"
+    -d '{"image":"public.ecr.aws/docker/library/alpine:3.20","runtime":"gvisor","cpu":0.1,"memory_mb":64}' http://127.0.0.1:21212/v1/sandboxes 2>&1 || true)"
   say "a new create after the pressure, in $(( $(ms) - t0 )) ms: $(grep -oE '"id":"[^"]*"|"error":"[^"]*"| HTTP [0-9]+' <<<"$created" | head -3 | tr '\n' ' ')"
 else
   say "sandboxd does not answer"
