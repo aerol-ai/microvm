@@ -1032,6 +1032,16 @@ spec:
                     description: Registry is spec.images.registry then, or the default
                       registry.
                     type: string
+                  rolloutID:
+                    description: |-
+                      RolloutID and RolloutTarget name the rollout open then, if any: one
+                      ordered before the operator checked lists. Its target counts as a
+                      version the cluster runs while status.rollout names this same
+                      rollout and target, so the node whose turn came can move to it. A
+                      rollback, or a rollout started later, has another ID or target.
+                    type: string
+                  rolloutTarget:
+                    type: string
                   time:
                     format: date-time
                     type: string
