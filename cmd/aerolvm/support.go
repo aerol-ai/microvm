@@ -222,16 +222,17 @@ func runSupport(ctx context.Context, a *app, args []string) int {
 	return exitOK
 }
 
-// failures names every read that failed, by its code.
+// failures names every read that failed, by its code. runSupport calls it
+// only when nothing was read, and every read path records a failure
+// (sandboxd's /health always runs once the login resolves, and a login
+// that does not resolve fails earlier unless kubectl ran), so the list is
+// never empty there.
 func (g *supportGather) failures() string {
 	var parts []string
 	for _, s := range g.sources {
 		if s.Status == "failed" {
 			parts = append(parts, fmt.Sprintf("%s (%s)", s.Name, s.Code))
 		}
-	}
-	if len(parts) == 0 {
-		return "no source could be read"
 	}
 	return strings.Join(parts, ", ")
 }
@@ -325,40 +326,40 @@ func (a *app) confirmSupport(c *commonFlags, o supportOptions, n int) (int, bool
 // writeSupportBundle writes files into a new gzip tar at path, under dir,
 // and returns its size and SHA-256. It never replaces a file, and removes
 // what it wrote when it fails.
-func writeSupportBundle(path, dir string, created time.Time, files []supportFile) (n int64, sum string, err error) {
+func writeSupportBundle(path, dir string, created time.Time, files []supportFile) (int64, string, error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return 0, "", err
 	}
-	defer func() {
-		if err != nil {
-			_ = f.Close()
-			_ = os.Remove(path)
-		}
-	}()
 	h := sha256.New()
 	cw := &countingWriter{w: io.MultiWriter(f, h)}
-	gz := gzip.NewWriter(cw)
-	tw := tar.NewWriter(gz)
-	for _, file := range files {
-		hdr := &tar.Header{Name: dir + "/" + file.name, Mode: 0o600, Size: int64(len(file.data)), ModTime: created, Typeflag: tar.TypeReg}
-		if err = tw.WriteHeader(hdr); err != nil {
-			return 0, "", err
-		}
-		if _, err = tw.Write(file.data); err != nil {
-			return 0, "", err
-		}
+	err = writeSupportArchive(cw, dir, created, files)
+	if cerr := f.Close(); err == nil {
+		err = cerr
 	}
-	if err = tw.Close(); err != nil {
-		return 0, "", err
-	}
-	if err = gz.Close(); err != nil {
-		return 0, "", err
-	}
-	if err = f.Close(); err != nil {
+	if err != nil {
+		_ = os.Remove(path)
 		return 0, "", err
 	}
 	return cw.n, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// writeSupportArchive writes files as a gzip tar, each under dir/ with mode
+// 0600 and no owner names.
+func writeSupportArchive(w io.Writer, dir string, created time.Time, files []supportFile) error {
+	gz := gzip.NewWriter(w)
+	tw := tar.NewWriter(gz)
+	for _, file := range files {
+		hdr := &tar.Header{Name: dir + "/" + file.name, Mode: 0o600, Size: int64(len(file.data)), ModTime: created, Typeflag: tar.TypeReg}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		if _, err := tw.Write(file.data); err != nil {
+			return err
+		}
+	}
+	// tar's end blocks, then gzip's footer: both must reach w.
+	return errors.Join(tw.Close(), gz.Close())
 }
 
 type countingWriter struct {

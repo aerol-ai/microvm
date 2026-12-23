@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,11 +63,13 @@ type supportFake struct {
 	single bool
 	// failing paths answer 500 with a secret in the message.
 	failing map[string]bool
+	// dropped paths close the connection without an answer.
+	dropped map[string]bool
 	calls   []string
 }
 
 func newSupportFake(t *testing.T) *supportFake {
-	f := &supportFake{failing: map[string]bool{}}
+	f := &supportFake{failing: map[string]bool{}, dropped: map[string]bool{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -74,6 +77,13 @@ func newSupportFake(t *testing.T) *supportFake {
 
 func (f *supportFake) serve(w http.ResponseWriter, r *http.Request) {
 	f.calls = append(f.calls, r.Method+" "+r.URL.Path)
+	if f.dropped[r.URL.Path] {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+		return
+	}
 	if f.failing[r.URL.Path] {
 		writeFakeJSON(w, http.StatusInternalServerError, map[string]string{"error": "boom ApiErrSecret-ffff", "code": "Bad Code With Spaces"})
 		return
@@ -538,14 +548,22 @@ func TestSupportBundleFailurePaths(t *testing.T) {
 		t.Fatalf("stderr = %q", h.stderr.String())
 	}
 
-	// The member and leader reads fail: no nodes.json (a guessed node list
-	// would disagree with `get nodes`), the other reads still land.
+	// The member and leader reads fail, /ready drops the connection and the
+	// named env file is missing: each is named by its code, there is no
+	// nodes.json (a guessed node list would disagree with `get nodes`), and
+	// the other reads still land.
 	f4 := newSupportFake(t)
 	f4.failing["/v1/cluster/members"], f4.failing["/v1/cluster/leader"] = true, true
-	h4, env4 := supportSetup(t, f4)
+	f4.dropped["/ready"] = true
+	h4, _ := supportSetup(t, f4)
 	out4 := filepath.Join(t.TempDir(), "members.tar.gz")
-	if code := h4.run("support", "bundle", "--yes", "-o", out4, "--env-file", env4); code != exitOK {
+	if code := h4.run("support", "bundle", "--yes", "-o", out4, "--env-file", filepath.Join(t.TempDir(), "gone.env")); code != exitOK {
 		t.Fatalf("members failing = %d %s", code, h4.stderr.String())
+	}
+	for _, want := range []string{"could not read sandboxd /ready (unreachable)", "could not read env file (not_found)"} {
+		if !strings.Contains(h4.stderr.String(), want) {
+			t.Fatalf("stderr lacks %q: %q", want, h4.stderr.String())
+		}
 	}
 	raw, stream, files = readSupportBundle(t, out4)
 	assertNoPlanted(t, "the archive file", raw)
@@ -596,6 +614,21 @@ func TestSupportBundleFailurePaths(t *testing.T) {
 	}
 	if e := h3.stderr.String(); strings.Contains(e, "nothing to put") || !strings.Contains(e, "SB_PAT_TOKEN") {
 		t.Fatalf("no login should name the login problem: %q", e)
+	}
+
+	// An env file only root can read is named as such (root reads it, so
+	// the check runs as a normal user only).
+	if os.Geteuid() > 0 {
+		locked := filepath.Join(t.TempDir(), "locked.env")
+		writeTestFile(t, locked, "SB_LOG_LEVEL=info\n")
+		if err := os.Chmod(locked, 0); err != nil {
+			t.Fatal(err)
+		}
+		g := &supportGather{a: h3.app, o: supportOptions{envFile: locked, envFileSet: true}}
+		g.readEnvFile()
+		if len(g.sources) != 1 || g.sources[0].Code != "permission_denied" {
+			t.Fatalf("sources = %+v", g.sources)
+		}
 	}
 }
 
@@ -822,5 +855,135 @@ func TestSupportAllowlistNamesExist(t *testing.T) {
 		if !strings.Contains(server, `"`+name+`"`) {
 			t.Errorf("metric %s is on the allowlist but sandboxd does not export it", name)
 		}
+	}
+}
+
+// TestSupportLimitsAndOrder: a big cluster's bundle keeps at most 300 pods
+// and 200 events, and its lists come out in a fixed order, so two bundles
+// of the same cluster compare line by line.
+func TestSupportLimitsAndOrder(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"items":[`)
+	for i := range supportMaxPods + 5 {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		// Newest name first, so the sort has work to do; one container has
+		// no env, the other one allowlisted setting.
+		fmt.Fprintf(&b, `{"metadata":{"name":"p-%03d"},"spec":{"containers":[{"name":"plain"},`+
+			`{"name":"sandboxd","env":[{"name":"SB_LOG_LEVEL","value":"info"}]}]}}`, supportMaxPods+5-i)
+	}
+	b.WriteString(`]}`)
+	var list supportPodList
+	if err := json.Unmarshal([]byte(b.String()), &list); err != nil {
+		t.Fatal(err)
+	}
+	g := &supportGather{}
+	pods, sets := g.kubePods("aerolvm", list)
+	if len(pods) != supportMaxPods || len(sets) != supportMaxPods {
+		t.Fatalf("pods, settings = %d, %d; want %d each", len(pods), len(sets), supportMaxPods)
+	}
+	if pods[0]["name"] != "p-001" || sets[0].Settings["SB_LOG_LEVEL"] != "info" {
+		t.Fatalf("first pod = %v, settings = %v", pods[0], sets[0].Settings)
+	}
+
+	var events []map[string]any
+	for i := range supportMaxEvents + 10 {
+		events = append(events, map[string]any{"time": fmt.Sprintf("2026-12-23T10:%02d:%02dZ", i/60, i%60), "type": "Warning",
+			"reason": []string{"Failed", "BackOff"}[i%2], "object": "Pod/p", "count": int32(1)})
+	}
+	sum := supportEventSummary(events)
+	recent, byReason := sum["recent"].([]map[string]any), sum["by_reason"].([]map[string]any)
+	if len(recent) != supportMaxEvents || recent[0]["time"] != "2026-12-23T10:03:29Z" {
+		t.Fatalf("recent = %d, newest %v", len(recent), recent[0]["time"])
+	}
+	// Equal counts sort by reason.
+	if len(byReason) != 2 || byReason[0]["reason"] != "BackOff" || byReason[0]["count"] != int32(105) {
+		t.Fatalf("by_reason = %v", byReason)
+	}
+
+	// The same metric and code split by a second label sorts by it.
+	counts, _ := supportParseMetrics([]byte("aerolvm_create_errors_total{key=\"timeout\",key2=\"wasm\"} 1\n" +
+		"aerolvm_create_errors_total{key=\"timeout\",key2=\"docker\"} 2\n"))
+	if len(counts) != 2 || counts[0].Code2 != "docker" || counts[1].Code2 != "wasm" {
+		t.Fatalf("counts = %+v", counts)
+	}
+
+	// Blank text is not a piece of free text.
+	g.addText("sandboxd /health", "docker", "  ")
+	if g.textSeen != 0 {
+		t.Fatalf("blank text counted: %d", g.textSeen)
+	}
+}
+
+// failAfter takes n bytes, then fails every write.
+type failAfter struct{ n int }
+
+func (f *failAfter) Write(p []byte) (int, error) {
+	if len(p) > f.n {
+		k := f.n
+		f.n = 0
+		return k, errors.New("no space left on device")
+	}
+	f.n -= len(p)
+	return len(p), nil
+}
+
+// TestSupportArchiveWriteFails: a write that fails at any point fails the
+// bundle, and writeSupportBundle leaves no half-written file behind.
+func TestSupportArchiveWriteFails(t *testing.T) {
+	created := time.Date(2026, 12, 23, 10, 15, 0, 0, time.UTC)
+	small := []supportFile{{name: "manifest.json", data: []byte(`{}`)}}
+	// Bytes that do not compress, so gzip writes while the file goes in.
+	big := make([]byte, 1<<20)
+	if _, err := rand.Read(big); err != nil {
+		t.Fatal(err)
+	}
+	// gzip's own header is 10 bytes; the first compressed byte after it
+	// fails.
+	for name, files := range map[string][]supportFile{
+		"a header":   small,
+		"a file":     {{name: "big.json", data: big}},
+		"the footer": small,
+	} {
+		after := 10
+		if name == "a header" {
+			after = 0
+		}
+		if err := writeSupportArchive(&failAfter{n: after}, "b", created, files); err == nil {
+			t.Errorf("%s: a failed write did not fail the archive", name)
+		}
+	}
+
+	// A header tar cannot write fails once the file is open: the file goes.
+	path := filepath.Join(t.TempDir(), "b.tar.gz")
+	if _, _, err := writeSupportBundle(path, "b", created, []supportFile{{name: "bad\x00name", data: []byte("x")}}); err == nil {
+		t.Fatal("a header tar cannot write did not fail")
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a failed bundle left %s behind: %v", path, err)
+	}
+}
+
+// TestAPIRequestFails: apiRequest's own failures, before the request is
+// sent and while its answer is read, come back as errors.
+func TestAPIRequestFails(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	c := &commonFlags{}
+	if _, _, err := h.app.apiRequest(ctx, c, connection{apiURL: h.fake.URL}, http.MethodPost, "/x", make(chan int)); err == nil {
+		t.Error("a body JSON cannot hold did not fail")
+	}
+	if _, _, err := h.app.apiRequest(ctx, c, connection{apiURL: "http://bad host"}, http.MethodGet, "/x", nil); err == nil {
+		t.Error("a URL that does not parse did not fail")
+	}
+	// The answer promises 100 bytes and sends 5.
+	short := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		_, _ = w.Write([]byte("short"))
+	}))
+	t.Cleanup(short.Close)
+	if _, _, err := h.app.apiRequest(ctx, c, connection{apiURL: short.URL}, http.MethodGet, "/x", nil); err == nil {
+		t.Error("an answer cut short did not fail")
 	}
 }
