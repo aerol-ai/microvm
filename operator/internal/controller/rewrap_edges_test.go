@@ -56,7 +56,7 @@ func doneJob(gen int64, ok bool) *batchv1.Job {
 // reconcile, to be tried again, and no step after it runs.
 func TestRewrapAPIErrors(t *testing.T) {
 	ctx := context.Background()
-	newFile := string(ringFile(1, "alias/new-data-ring", "v2:"))
+	newFile := string(rewrapRingFile(1, "alias/new-data-ring", "v2:"))
 	running := func() *v1.DataRingRewrapStatus {
 		return &v1.DataRingRewrapStatus{Generation: 1, Phase: rewrapRunning, Job: RewrapJobName("prod", 1)}
 	}

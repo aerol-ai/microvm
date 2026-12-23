@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -83,6 +84,51 @@ func wrappedRing(first byte, provider, tag string) []byte {
 // ringFingerprint is the fingerprint of wrappedRing(first, ...).
 func ringFingerprint(first byte) string {
 	return ringwire.Fingerprint(bytes.Repeat([]byte{first}, 16))
+}
+
+// oneKey is status.dataRing.keys of a ring of one key, key 0.
+func oneKey(check []byte) []v1.DataRingKey {
+	return []v1.DataRingKey{{ID: 0, State: ringwire.StateCurrent, Check: hex.EncodeToString(check)}}
+}
+
+// testKey is one key of ringFile: its id, state, and the byte its check
+// repeats.
+type testKey struct {
+	id    uint32
+	state string
+	check byte
+}
+
+// ringFile is a format 2 wrapped ring of keys, wrapped under tag (a key
+// store's version tag, or none): what `sandboxd key rotate` leaves.
+func ringFile(tag string, keys ...testKey) []byte {
+	b64 := func(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
+	var entries []string
+	top := ""
+	for _, k := range keys {
+		check := b64(bytes.Repeat([]byte{k.check}, 16))
+		if k.state == ringwire.StateRetired {
+			entries = append(entries, fmt.Sprintf(`{"id":%d,"state":"retired","check":%q}`, k.id, check))
+			continue
+		}
+		w := b64([]byte(fmt.Sprintf("%sciphertext-%d", tag, k.id)))
+		entries = append(entries, fmt.Sprintf(`{"id":%d,"state":%q,"wrapped":%q,"check":%q}`, k.id, k.state, w, check))
+		if k.state == ringwire.StateCurrent {
+			top = fmt.Sprintf(`"wrapped":%q,"check":%q`, w, check)
+		}
+	}
+	return []byte(fmt.Sprintf(`{"format":2,"provider":"awskms","key_ref":"alias/customer-data-ring",%s,"ring":[%s]}`, top, strings.Join(entries, ",")))
+}
+
+// acceptFor is the aerolvm.io/accept-data-ring value that lets the ring
+// file raw in.
+func acceptFor(t *testing.T, raw []byte) string {
+	t.Helper()
+	id, err := ringwire.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return acceptName(ringStatus(ringWrapped, id))
 }
 
 // controlOnlyCluster is Aerol's side of the same cell: servers only.
@@ -212,6 +258,78 @@ func annotate(key string) func(c *v1.AerolCluster) {
 			c.Annotations = map[string]string{}
 		}
 		c.Annotations[key] = "true"
+	}
+}
+
+// withEnterprise is the templates ConfigMap with SB_ENTERPRISE_MODE=v on
+// role's agent.
+func withEnterprise(t *testing.T, cm *corev1.ConfigMap, role, v string) *corev1.ConfigMap {
+	t.Helper()
+	tpl, err := ParsePodTemplate(cm.Data[role])
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := containerIndex(tpl.Spec.Containers, AgentContainer)
+	tpl.Spec.Containers[i].Env = append(tpl.Spec.Containers[i].Env, corev1.EnvVar{Name: "SB_ENTERPRISE_MODE", Value: v})
+	raw, err := yaml.Marshal(tpl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data[role] = string(raw)
+	return cm
+}
+
+// TestLabRingRefusedInEnterprise (#1955 review R2-P3-1): sandboxd in
+// enterprise mode refuses the lab ring switches at start, so the operator
+// refuses a cell with one whose templates run enterprise mode, before any
+// pod crash-loops: the shared ring by the servers' template, the lab data
+// ring by the gateways' and the workers'.
+func TestLabRingRefusedInEnterprise(t *testing.T) {
+	ctx := context.Background()
+	shared := func() *v1.AerolCluster {
+		c := controlOnlyCluster()
+		c.Annotations = map[string]string{AnnotationInsecureSharedRing: "true"}
+		return c
+	}
+	for _, tc := range []struct {
+		name string
+		c    *v1.AerolCluster
+		cm   func(*corev1.ConfigMap) *corev1.ConfigMap
+		tpl  string
+		want string
+	}{
+		{"shared ring, enterprise servers", shared(), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateServer, "true") }, "aerolvm-pod-templates", "the chart's server template runs sandboxd in enterprise mode"},
+		{"lab data ring, enterprise gateways", labDataRing(remoteCluster()), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateGateway, "1") }, "aerolvm-pod-templates", "every gateway pod would crash-loop"},
+		{"lab data ring, enterprise workers", labDataRing(remoteCluster()), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateWorker, "TRUE") }, "aerolvm-pod-templates", AnnotationInsecureDataRing + " is a lab switch"},
+		{"lab data ring, enterprise off", labDataRing(remoteCluster()), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateWorker, "false") }, "aerolvm-pod-templates", ""},
+		{"lab data ring, a value sandboxd does not read", labDataRing(remoteCluster()), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateWorker, "yes") }, "aerolvm-pod-templates", ""},
+		{"shared ring, enterprise workers only", shared(), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateWorker, "true") }, "aerolvm-pod-templates", ""},
+		{"no lab switch, enterprise everywhere", remoteCluster(), func(cm *corev1.ConfigMap) *corev1.ConfigMap {
+			return withEnterprise(t, withEnterprise(t, cm, TemplateServer, "true"), TemplateWorker, "true")
+		}, "aerolvm-pod-templates", ""},
+		{"no templates to read", shared(), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateServer, "true") }, "", ""},
+		{"the templates are not there", shared(), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateServer, "true") }, "no-such-templates", ""},
+		{"a template that does not parse", shared(), func(cm *corev1.ConfigMap) *corev1.ConfigMap {
+			cm.Data[TemplateServer] = "{"
+			return cm
+		}, "aerolvm-pod-templates", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, _ := clusterRig(t, tc.c, tc.cm(templates(t)))
+			r.Templates = tc.tpl
+			got, err := r.refuseLabRingInEnterprise(ctx, tc.c)
+			if err != nil || (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+				t.Fatalf("refusal = %q, %v; want %q", got, err, tc.want)
+			}
+			if tc.want == "" {
+				return
+			}
+			// The cell says so, and nothing is made.
+			c := reconcileCluster(t, r)
+			if cond := meta.FindStatusCondition(c.Status.Conditions, CondRefused); cond == nil || !strings.Contains(cond.Message, tc.want) || c.Status.Phase != "Refused" {
+				t.Fatalf("condition %+v, phase %s", cond, c.Status.Phase)
+			}
+		})
 	}
 }
 
@@ -347,7 +465,7 @@ func TestRemoteCellReconcile(t *testing.T) {
 			}
 		}
 	}
-	if got.Status.DataRing == nil || *got.Status.DataRing != (v1.DataRingStatus{Kind: "Wrapped", Fingerprint: ringFingerprint(1), WrappingKey: "awskms alias/customer-data-ring"}) {
+	if want := (v1.DataRingStatus{Kind: "Wrapped", Fingerprint: ringFingerprint(1), WrappingKey: "awskms alias/customer-data-ring", Keys: oneKey(bytes.Repeat([]byte{1}, 16))}); got.Status.DataRing == nil || !reflect.DeepEqual(*got.Status.DataRing, want) {
 		t.Fatalf("status.dataRing = %+v", got.Status.DataRing)
 	}
 	if cond := meta.FindStatusCondition(got.Status.Conditions, CondOrchestratorReachable); cond == nil || cond.Reason != "Unreachable" {
@@ -785,7 +903,7 @@ func TestRemoteCellLabDataRing(t *testing.T) {
 			t.Fatalf("the nodes in %s get another data ring", ns)
 		}
 	}
-	if got.Status.DataRing == nil || *got.Status.DataRing != (v1.DataRingStatus{Kind: "Insecure", Fingerprint: ringwire.PlainFingerprint(raw)}) {
+	if want := (v1.DataRingStatus{Kind: "Insecure", Fingerprint: ringwire.PlainFingerprint(raw), Keys: oneKey(ringwire.KeyCheck(raw))}); got.Status.DataRing == nil || !reflect.DeepEqual(*got.Status.DataRing, want) {
 		t.Fatalf("status.dataRing = %+v", got.Status.DataRing)
 	}
 	reconcileCluster(t, r)

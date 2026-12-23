@@ -1,7 +1,6 @@
 package secrets
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"encoding/base64"
@@ -151,21 +150,11 @@ func ParseWrappedKeyFile(raw []byte, path string) (WrappedKeyFile, error) {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return WrappedKeyFile{}, fmt.Errorf("wrapped server key %s is not valid JSON: %w", path, err)
 	}
-	if f.Format != WrappedKeyFormat && f.Format != WrappedKeyRingFormat {
-		return WrappedKeyFile{}, fmt.Errorf("wrapped server key %s has format %d; this sandboxd reads formats %d and %d", path, f.Format, WrappedKeyFormat, WrappedKeyRingFormat)
-	}
-	if len(f.Wrapped) == 0 || len(f.Check) != 16 {
-		return WrappedKeyFile{}, fmt.Errorf("wrapped server key %s is missing its wrapped key or check", path)
-	}
-	if f.Format == WrappedKeyRingFormat {
-		if err := validateRing(f.Ring, true); err != nil {
-			return WrappedKeyFile{}, fmt.Errorf("%s: %w", path, err)
-		}
-		if cur := currentEntry(f.Ring); !bytes.Equal(cur.Wrapped, f.Wrapped) || !bytes.Equal(cur.Check, f.Check) {
-			return WrappedKeyFile{}, fmt.Errorf("wrapped server key %s: the top-level key is not the ring's current key (edited by hand?)", path)
-		}
-	} else if len(f.Ring) != 0 {
-		return WrappedKeyFile{}, fmt.Errorf("wrapped server key %s: format %d has no ring", path, WrappedKeyFormat)
+	// The rest is one parser for sandboxd and the operator
+	// (pkg/ringwire), so the operator never records or hands the nodes a
+	// ring sandboxd refuses (#1955 review R2-P3-2).
+	if _, err := ringwire.Parse(raw); err != nil {
+		return WrappedKeyFile{}, fmt.Errorf("wrapped server key %s: %w", path, err)
 	}
 	return f, nil
 }

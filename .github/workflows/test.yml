@@ -1497,6 +1497,21 @@ jobs:
             echo "::error::a shared key ring on a cell that is not orchestrator-only rendered"
             exit 1
           fi
+          # Enterprise mode refuses both lab ring switches at start, so the
+          # chart refuses them too, before any pod crash-loops; without a
+          # switch, enterprise mode renders.
+          ent="--set identity.enabled=true --set enterprise.enabled=true --set audit.witness.bucket=witness --set audit.export.backend=s3 --set audit.export.s3.bucket=audit"
+          labring="--set cluster.orchestrator.remote.dataRing.wrappedKeySecret= --set cluster.orchestrator.remote.dataRing.keyStoreSecret= --set cluster.orchestrator.remote.insecureDataRing=true"
+          helm template t charts/aerolvm $control $ent >/dev/null || { echo "::error::an orchestrator-only cell in enterprise mode did not render"; exit 1; }
+          helm template t charts/aerolvm $cluster $remote $ent >/dev/null || { echo "::error::a remote cell in enterprise mode did not render"; exit 1; }
+          if helm template t charts/aerolvm $control $ent --set cluster.orchestrator.controlOnly.insecureSharedRing=true >/dev/null 2>&1; then
+            echo "::error::the lab shared-ring switch rendered in enterprise mode"
+            exit 1
+          fi
+          if helm template t charts/aerolvm $cluster $remote $labring $ent >/dev/null 2>&1; then
+            echo "::error::the lab data ring rendered in enterprise mode"
+            exit 1
+          fi
           edge="--set edge.enabled=true --set edge.domain=aerolvm.test --set edge.certManager.issuerRef.name=ci"
           helm lint charts/aerolvm $edge
           helm template t charts/aerolvm $edge | grep -q 'kind: Certificate'

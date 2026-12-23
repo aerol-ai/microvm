@@ -30,7 +30,7 @@ import (
 
 // ringFile is wrappedRing with its key named: a rewrap onto another AWS
 // KMS key changes the wrapping key, as onto a new Vault version.
-func ringFile(first byte, keyRef, tag string) []byte {
+func rewrapRingFile(first byte, keyRef, tag string) []byte {
 	check := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{first}, 16))
 	wrapped := base64.StdEncoding.EncodeToString([]byte(tag + "ciphertext"))
 	return []byte(fmt.Sprintf(`{"format":1,"provider":"awskms","key_ref":%q,"wrapped":%q,"check":%q}`, keyRef, wrapped, check))
@@ -186,7 +186,7 @@ func TestRewrapHappyPath(t *testing.T) {
 		t.Fatalf("a running rewrap moved: %+v", got.Status.DataRing.Rewrap)
 	}
 
-	newFile := ringFile(1, "alias/new-data-ring", "v2:")
+	newFile := rewrapRingFile(1, "alias/new-data-ring", "v2:")
 	endJob(t, cl, 1, true, string(newFile))
 	got = reconcileCluster(t, r)
 	rw = got.Status.DataRing.Rewrap
@@ -284,7 +284,7 @@ func TestRewrapRefusesAnotherFile(t *testing.T) {
 	for _, tc := range []struct {
 		name, raw, want string
 	}{
-		{"same ring", string(ringFile(1, "alias/new", "v2:")), ""},
+		{"same ring", string(rewrapRingFile(1, "alias/new", "v2:")), ""},
 		{"nothing", "  ", "wrote no file"},
 		{"not a ring", "panic: key store down", "not a wrapped server-key ring"},
 		{"another ring", string(wrappedRing(2, "awskms", "")), "another ring"},
@@ -323,7 +323,7 @@ func TestRewrapSourceMoved(t *testing.T) {
 	if err := cl.Update(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
-	endJob(t, cl, 1, true, string(ringFile(1, "alias/new-data-ring", "v2:")))
+	endJob(t, cl, 1, true, string(rewrapRingFile(1, "alias/new-data-ring", "v2:")))
 	rw := reconcileCluster(t, r).Status.DataRing.Rewrap
 	if rw.Phase != rewrapFailed || !strings.Contains(rw.Message, "changed while the rewrap ran") {
 		t.Fatalf("moved source = %+v", rw)
@@ -365,7 +365,7 @@ func TestRewrapWriteConflict(t *testing.T) {
 	if err := cl.Create(ctx, job); err != nil {
 		t.Fatal(err)
 	}
-	endJob(t, cl, 1, true, string(ringFile(1, "alias/new-data-ring", "v2:")))
+	endJob(t, cl, 1, true, string(rewrapRingFile(1, "alias/new-data-ring", "v2:")))
 	src := dataRingSource{wire: wire(t, raw), resourceVersion: s.ResourceVersion}
 	if err := r.finishRewrap(ctx, &cur, cur.Spec.Orchestrator.Remote.DataRing, src, *cur.Status.DataRing.Rewrap); err != nil {
 		t.Fatal(err)
@@ -383,7 +383,7 @@ func TestRewrapWriteConflict(t *testing.T) {
 // operator's write) raises the condition and never reaches the nodes.
 func TestRewrapReverted(t *testing.T) {
 	r, cl, _ := rewrapRig(t)
-	newFile := ringFile(1, "alias/new-data-ring", "v2:")
+	newFile := rewrapRingFile(1, "alias/new-data-ring", "v2:")
 	raiseRewrap(t, cl, 1)
 	reconcileCluster(t, r)
 	endJob(t, cl, 1, true, string(newFile))
@@ -425,7 +425,7 @@ func TestRewrapReverted(t *testing.T) {
 func TestRewrapWritingRecovers(t *testing.T) {
 	ctx := context.Background()
 	r, cl, _ := rewrapRig(t)
-	newFile := ringFile(1, "alias/new-data-ring", "v2:")
+	newFile := rewrapRingFile(1, "alias/new-data-ring", "v2:")
 	var c v1.AerolCluster
 	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod"}, &c); err != nil {
 		t.Fatal(err)
@@ -464,7 +464,7 @@ func TestRewrapPrevOnlySameRing(t *testing.T) {
 		name, prev string
 		kept       bool
 	}{
-		{"the same ring", string(ringFile(1, "alias/old-key", "v1:")), true},
+		{"the same ring", string(rewrapRingFile(1, "alias/old-key", "v1:")), true},
 		{"another ring", string(wrappedRing(2, "awskms", "")), false},
 		{"not a ring", "nope", false},
 	} {

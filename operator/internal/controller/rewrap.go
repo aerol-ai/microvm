@@ -94,7 +94,7 @@ func RewrapJobName(cluster string, gen int64) string {
 
 // rewrapWrote: the rewrap in status is writing a file wrapped under wk. A
 // pass that stopped between the write and the status update then still
-// takes the file as the rewrap's own (checkRingChange).
+// takes the file as the rewrap's own (decideRing).
 func rewrapWrote(rec *v1.DataRingStatus, wk string) bool {
 	rw := rec.Rewrap
 	return rw != nil && rw.Phase == rewrapWriting && rw.WrappingKey == wk
@@ -379,7 +379,7 @@ func (r *ClusterReconciler) writeRewrapped(ctx context.Context, c *v1.AerolClust
 }
 
 // rewrapDone records the new wrapping as the cell's: from here on the
-// Secret may hold only it (checkRingChange).
+// Secret may hold only it (decideRing).
 func (r *ClusterReconciler) rewrapDone(ctx context.Context, c *v1.AerolCluster, rw v1.DataRingRewrapStatus, job *batchv1.Job) error {
 	was := c.Status.DataRing.WrappingKey
 	c.Status.DataRing.WrappingKey = rw.WrappingKey

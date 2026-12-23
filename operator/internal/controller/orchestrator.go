@@ -129,6 +129,39 @@ func insecureSharedRing(c *v1.AerolCluster) bool {
 	return c.Annotations[AnnotationInsecureSharedRing] == "true"
 }
 
+// refuseLabRingInEnterprise (#1955 review R2-P3-1): sandboxd in enterprise
+// mode refuses both lab ring switches at start, so a cell with one, whose
+// chart templates run enterprise mode, would make pods that crash-loop.
+// Refused before any pod instead. The switch's own nodes say: the
+// servers' template for the shared ring, the gateways' and workers' for
+// the data ring.
+func (r *ClusterReconciler) refuseLabRingInEnterprise(ctx context.Context, c *v1.AerolCluster) (string, error) {
+	what, roles := "", []string(nil)
+	switch {
+	case insecureSharedRing(c):
+		what, roles = AnnotationInsecureSharedRing, []string{TemplateServer}
+	case insecureDataRing(c):
+		what, roles = AnnotationInsecureDataRing, []string{TemplateGateway, TemplateWorker}
+	}
+	if roles == nil || r.Templates == "" {
+		return "", nil
+	}
+	var cm corev1.ConfigMap
+	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: r.Templates}, &cm); err != nil {
+		return "", client.IgnoreNotFound(err)
+	}
+	for _, role := range roles {
+		tpl, err := ParsePodTemplate(cm.Data[role])
+		if err != nil {
+			continue
+		}
+		if on, err := strconv.ParseBool(strings.TrimSpace(agentEnvValue(&tpl.Spec, "SB_ENTERPRISE_MODE"))); err == nil && on {
+			return fmt.Sprintf("the annotation %s is a lab switch, and the chart's %s template runs sandboxd in enterprise mode (SB_ENTERPRISE_MODE), which refuses it at start: every %s pod would crash-loop. Take the annotation off, or turn enterprise mode off for the lab", what, role, role), nil
+		}
+	}
+	return "", nil
+}
+
 // LinkService is a control-only cell's link listener Service.
 func LinkService(cluster string) string { return cluster + "-link" }
 

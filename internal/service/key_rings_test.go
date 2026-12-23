@@ -157,31 +157,41 @@ var reviewedRingUses = map[string]ringUse{
 	"Service.resealIdentityKeys":       {"shared", 1, "ring-sealed cloud-identity keys are opened by whichever node signs"},
 }
 
+// ringUpkeep is one reviewed function that acts on s.cipher itself: how
+// many times it names it, and why.
+type ringUpkeep struct {
+	uses int
+	why  string
+}
+
 // reviewedRingUpkeep are the functions that act on s.cipher itself:
 // whichever ring this node holds, never a choice between rings. Listed one
 // by one, not by file, so a new seal added to an upkeep file is not
-// exempt with it (Phase 4a review P3-2). Several reseal data rows with
-// s.cipher: safe because a control node holds no data rows
-// (TestControlNodeSealsNoData) and a data node holds no control rows.
-var reviewedRingUpkeep = map[string]string{
+// exempt with it (Phase 4a review P3-2), and with how many times each
+// names s.cipher, so a new seal, or a copy of s.cipher handed out, inside
+// a listed function is not exempt with it either (#1955 review R2-P3-3).
+// Several reseal data rows with s.cipher: safe because a control node
+// holds no data rows (TestControlNodeSealsNoData) and a data node holds
+// no control rows.
+var reviewedRingUpkeep = map[string]ringUpkeep{
 	// key_rings.go: the accessors.
-	"Service.dataRing":    "the data ring accessor",
-	"Service.controlRing": "the control ring accessor",
-	"Service.sharedRing":  "the shared ring accessor",
+	"Service.dataRing":    {1, "the data ring accessor"},
+	"Service.controlRing": {1, "the control ring accessor"},
+	"Service.sharedRing":  {1, "the shared ring accessor"},
 	// key_rotation.go: the ring file and the reseal sweep.
-	"Service.applyWrappedRing":          "loads a re-read wrapped ring into this node's cipher",
-	"Service.reloadKeyRingFile":         "loads a re-read ring file into this node's cipher",
-	"Service.noteServerKeyRing":         "records this node's ring for the rotation steps",
-	"Service.invalidateResealRows":      "drops the reseal counts when this node's ring changes",
-	"Service.ResealServerKeyRows":       "reseals this node's rows onto its current key",
-	"Service.resealColumn":              "reseals one column's rows onto this node's current key",
-	"Service.resealEgressCA":            "reseals the egress CA key onto this node's current key",
-	"Service.resealLocalClusterSecrets": "reseals local cluster_secrets onto this node's current key",
+	"Service.applyWrappedRing":          {2, "loads a re-read wrapped ring into this node's cipher"},
+	"Service.reloadKeyRingFile":         {1, "loads a re-read ring file into this node's cipher"},
+	"Service.noteServerKeyRing":         {3, "records this node's ring for the rotation steps"},
+	"Service.invalidateResealRows":      {2, "drops the reseal counts when this node's ring changes"},
+	"Service.ResealServerKeyRows":       {5, "reseals this node's rows onto its current key"},
+	"Service.resealColumn":              {1, "reseals one column's rows onto this node's current key"},
+	"Service.resealEgressCA":            {1, "reseals the egress CA key onto this node's current key"},
+	"Service.resealLocalClusterSecrets": {1, "reseals local cluster_secrets onto this node's current key"},
 	// key_custody.go: wrapped custody's lease, revoke and recovery.
-	"Service.StartKeyCustody": "starts this node's key-store lease",
-	"Service.revokeKey":       "drops this node's key when the key store revokes it",
-	"Service.recoverKey":      "puts this node's key back after the key store recovers",
-	"Service.SweepKeys":       "rewraps this node's rows' data keys onto the key store's current version",
+	"Service.StartKeyCustody": {1, "starts this node's key-store lease"},
+	"Service.revokeKey":       {1, "drops this node's key when the key store revokes it"},
+	"Service.recoverKey":      {1, "puts this node's key back after the key store recovers"},
+	"Service.SweepKeys":       {2, "rewraps this node's rows' data keys onto the key store's current version"},
 }
 
 // TestKeyRingCallSites: every s.cipher use is either ring upkeep or goes
@@ -189,7 +199,7 @@ var reviewedRingUpkeep = map[string]string{
 func TestKeyRingCallSites(t *testing.T) {
 	got := map[string]ringUse{}
 	direct := map[string]int{}
-	upkeep := map[string]bool{}
+	upkeep := map[string]int{}
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
@@ -214,21 +224,19 @@ func TestKeyRingCallSites(t *testing.T) {
 				key = receiverName(fn.Recv.List[0].Type) + "." + key
 			}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "cipher" {
-					if _, ok := reviewedRingUpkeep[key]; ok {
-						upkeep[key] = true
-					} else {
-						direct[name+": "+key]++
-					}
-				}
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
 				ring := ""
-				switch f := call.Fun.(type) {
+				switch x := n.(type) {
 				case *ast.SelectorExpr:
-					switch f.Sel.Name {
+					switch x.Sel.Name {
+					case "cipher":
+						if _, ok := reviewedRingUpkeep[key]; ok {
+							upkeep[key]++
+						} else {
+							direct[name+": "+key]++
+						}
+					// Named, called or not: a method value
+					// (ring := s.controlRing) asks for that ring too
+					// (#1955 review R2-P3-3).
 					case "dataRing":
 						ring = "data"
 					case "controlRing":
@@ -237,7 +245,7 @@ func TestKeyRingCallSites(t *testing.T) {
 						ring = "shared"
 					}
 				case *ast.Ident:
-					if f.Name == "DataRingFor" {
+					if x.Name == "DataRingFor" {
 						ring = "data"
 					}
 				}
@@ -258,16 +266,19 @@ func TestKeyRingCallSites(t *testing.T) {
 	for fn, n := range direct {
 		t.Errorf("unclassified s.cipher use in %s (%d): ask for dataRing, controlRing or sharedRing (key_rings.go) and add it to reviewedRingUses", fn, n)
 	}
-	for fn := range reviewedRingUpkeep {
-		if !upkeep[fn] {
+	for fn, u := range reviewedRingUpkeep {
+		switch n := upkeep[fn]; {
+		case n == 0:
 			t.Errorf("%s no longer uses s.cipher; drop it from reviewedRingUpkeep", fn)
+		case n != u.uses:
+			t.Errorf("%s names s.cipher %d time(s), reviewed as %d (%s): a new seal there, or s.cipher handed out from there, needs its own review", fn, n, u.uses, u.why)
 		}
 	}
 	for fn, u := range got {
 		r, ok := reviewedRingUses[fn]
 		switch {
 		case !ok:
-			t.Errorf("unreviewed %s ring use in %s (%d call(s)): add it to reviewedRingUses with why it seals with that ring", u.ring, fn, u.calls)
+			t.Errorf("unreviewed %s ring use in %s (%d use(s)): add it to reviewedRingUses with why it seals with that ring", u.ring, fn, u.calls)
 		case r.ring != u.ring || r.calls != u.calls:
 			t.Errorf("%s asks for the %s ring %d time(s), reviewed as %s × %d (%s)", fn, u.ring, u.calls, r.ring, r.calls, r.why)
 		}
