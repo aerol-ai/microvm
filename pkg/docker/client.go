@@ -865,6 +865,10 @@ func (c *Client) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		ContainerID: inspect.ID,
 		ContainerIP: containerIP,
 		Status:      models.SandboxStatusStarted,
+		// The first run's start, from the inspect already in hand: the
+		// service tells a late event of an earlier container of this name
+		// by it (internal/service/run_starts.go).
+		StartedAt: runStartedAt(inspect),
 	}
 
 	if earlyRules && runtime.ContainerIP != strings.TrimSpace(adoptedNetns.ip) {

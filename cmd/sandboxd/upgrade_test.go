@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -113,8 +114,10 @@ func newCLINode(t *testing.T) *cliNode {
 	return n
 }
 
+// args is a hand-run upgrade of the node's dev files, which no release
+// signed: --allow-unsigned, as a dev build's upgrade takes it.
 func (n *cliNode) args(version string, extra ...string) []string {
-	args := []string{"node", version, "--from", n.from, "--health-timeout", "200ms"}
+	args := []string{"node", version, "--from", n.from, "--health-timeout", "200ms", "--allow-unsigned"}
 	for name, sum := range n.sums {
 		args = append(args, "--sha256", name+"="+sum)
 	}
@@ -135,8 +138,8 @@ func TestParseUpgradeArgs(t *testing.T) {
 			want: nodeupgrade.Request{Version: "v0.6.12", SHA256: map[string]string{"sandboxd": h}}, output: "json", envFile: nodeupgrade.DefaultEnvFile},
 		{name: "flags first", args: []string{"node", "--rollback", "--op", "x", "--env-file", "/e", "v0.6.11", "--health-timeout", "5s"},
 			want: nodeupgrade.Request{Version: "v0.6.11", Rollback: true, Op: "x", HealthTimeout: 5 * time.Second}, output: "text", envFile: "/e"},
-		{name: "every switch", args: []string{"node", "v1.0.0", "--allow-unversioned", "--skip-host-apply", "--from", "/d", "--output", "text"},
-			want: nodeupgrade.Request{Version: "v1.0.0", AllowUnversioned: true, SkipHostApply: true, From: "/d"}, output: "text", envFile: nodeupgrade.DefaultEnvFile},
+		{name: "every switch", args: []string{"node", "v1.0.0", "--allow-unversioned", "--allow-unsigned", "--skip-host-apply", "--from", "/d", "--output", "text"},
+			want: nodeupgrade.Request{Version: "v1.0.0", AllowUnversioned: true, AllowUnsigned: true, SkipHostApply: true, From: "/d"}, output: "text", envFile: nodeupgrade.DefaultEnvFile},
 		{name: "not node", args: []string{"cluster"}, wantErr: "the upgrade commands are"},
 		{name: "nothing", args: nil, wantErr: "the upgrade commands are"},
 		{name: "no version", args: []string{"node", "--rollback"}, wantErr: "missing <version>"},
@@ -173,7 +176,7 @@ func TestParseUpgradeArgs(t *testing.T) {
 // nodeupgrade.Request.Args is what Launch passes to systemd-run and what an
 // operator is told to type; it must parse back to the same request.
 func TestUpgradeArgsRoundTrip(t *testing.T) {
-	req := nodeupgrade.Request{Version: "v0.6.12", From: "/srv/a b", Rollback: true, AllowUnversioned: true, SkipHostApply: true,
+	req := nodeupgrade.Request{Version: "v0.6.12", From: "/srv/a b", Rollback: true, AllowUnversioned: true, AllowUnsigned: true, SkipHostApply: true,
 		Op: "op-1", HealthTimeout: 90 * time.Second, PrepareBudget: 150 * time.Second, SHA256: map[string]string{"sandboxd": "x", "release.json": "y"}}
 	args := req.Args()
 	if args[0] != upgradeSubcommand {
@@ -217,6 +220,20 @@ func TestUsageCarriesTheCommandMarkers(t *testing.T) {
 }
 
 func TestRunUpgradeCLI(t *testing.T) {
+	t.Run("files no release signed", func(t *testing.T) {
+		n := newCLINode(t)
+		args := slices.DeleteFunc(n.args("v0.6.12"), func(a string) bool { return a == "--allow-unsigned" })
+		var stdout, stderr bytes.Buffer
+		if code := runUpgradeCLI(args, &stdout, &stderr); code != 1 {
+			t.Fatalf("exit %d, want 1\n%s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "checksums.txt is not in") || !strings.Contains(stderr.String(), "--allow-unsigned") {
+			t.Fatalf("stderr does not say why:\n%s", stderr.String())
+		}
+		if b, _ := os.ReadFile(n.paths.Sandboxd); string(b) == "new sandboxd\n" {
+			t.Fatal("an unsigned sandboxd was installed")
+		}
+	})
 	t.Run("json", func(t *testing.T) {
 		n := newCLINode(t)
 		var stdout, stderr bytes.Buffer

@@ -291,6 +291,53 @@ func TestLocalUploadSource(t *testing.T) {
 	}
 }
 
+// The signed checksums ride with the uploaded files: they must be
+// uploaded too, reach the upgrader's --from folder and its --sha256 list,
+// and a rollback with no files drops them.
+func TestLocalUploadSourceCarriesTheSignedChecksums(t *testing.T) {
+	r := newLocalRig(t)
+	ctx := context.Background()
+	files := map[string][]byte{asset("sandboxd"): []byte("new sandboxd"), asset("toolboxd"): []byte("new toolboxd"),
+		"checksums.txt": []byte("sums\n"), "checksums.txt.sig": []byte("sig\n")}
+	req := upgradewire.NodeUpgradeRequest{Version: "v0.6.13", Source: upgradewire.SourceUpload, Files: map[string]string{},
+		SignedChecksums: map[string]string{}}
+	for name, b := range files {
+		if strings.HasPrefix(name, "checksums") {
+			req.SignedChecksums[name] = sum(b)
+			continue
+		}
+		req.Files[name] = sum(b)
+		if _, _, err := r.l.PutFile(sum(b), strings.NewReader(string(b))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var missing *ErrFilesMissing
+	if _, _, err := r.l.Start(ctx, req); !errors.As(err, &missing) || strings.Join(missing.Names, ",") != "checksums.txt,checksums.txt.sig" {
+		t.Fatalf("signature not uploaded = %v", err)
+	}
+	for _, name := range []string{"checksums.txt", "checksums.txt.sig"} {
+		if _, _, err := r.l.PutFile(sum(files[name]), strings.NewReader(string(files[name]))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp, started, err := r.l.Start(ctx, req)
+	if err != nil || !started {
+		t.Fatalf("start = %v %v", started, err)
+	}
+	from := filepath.Join(r.l.StateDir, fromDirName, resp.Op)
+	if got := readFile(t, filepath.Join(from, "checksums.txt.sig")); got != "sig\n" {
+		t.Fatalf("materialized signature = %q", got)
+	}
+	if l := r.launches(); len(l) != 1 || !strings.Contains(l[0], "--sha256 checksums.txt.sig="+sum(files["checksums.txt.sig"])) {
+		t.Fatalf("launch = %q", l)
+	}
+
+	back, err := r.l.request(upgradewire.NodeUpgradeRequest{Version: "v0.6.11", Rollback: true, SignedChecksums: req.SignedChecksums})
+	if err != nil || len(back.SHA256) != 0 {
+		t.Fatalf("rollback request = %+v, %v", back, err)
+	}
+}
+
 func TestLocalStartCleansUpWhenLaunchFails(t *testing.T) {
 	ctx := context.Background()
 	body := []byte("sandboxd")
@@ -358,9 +405,20 @@ func TestLocalRejectsBadRequests(t *testing.T) {
 		{"not a release file", with(func(q *upgradewire.NodeUpgradeRequest) { q.Files["evil.sh"] = sumA }), "not a release file"},
 		{"other platform only", upgradewire.NodeUpgradeRequest{Version: "v0.6.13",
 			Files: map[string]string{"sandboxd_" + runtime.GOOS + "_" + otherArch(): sumA}}, "no file for this node's platform"},
+		// The signed checksums ride with every request and fit every
+		// platform, so they do not hide that nothing else does.
+		{"other platform only, signed", upgradewire.NodeUpgradeRequest{Version: "v0.6.13",
+			Files:           map[string]string{"sandboxd_" + runtime.GOOS + "_" + otherArch(): sumA, "toolboxd_" + runtime.GOOS + "_" + otherArch(): sumA},
+			SignedChecksums: map[string]string{"checksums.txt": sumA, "checksums.txt.sig": sumA}}, "no file for this node's platform"},
 		{"upload without files", upgradewire.NodeUpgradeRequest{Version: "v0.6.13", Source: upgradewire.SourceUpload, Rollback: true}, "needs the uploaded files"},
 		{"no toolboxd", with(func(q *upgradewire.NodeUpgradeRequest) { delete(q.Files, asset("toolboxd")) }), "no toolboxd"},
 		{"no files, no rollback", upgradewire.NodeUpgradeRequest{Version: "v0.6.13"}, "--sha256"},
+		{"checksums without signature", with(func(q *upgradewire.NodeUpgradeRequest) {
+			q.SignedChecksums = map[string]string{"checksums.txt": sumA}
+		}), "the two go together"},
+		{"bad signed hash", with(func(q *upgradewire.NodeUpgradeRequest) {
+			q.SignedChecksums = map[string]string{"checksums.txt": sumA, "checksums.txt.sig": "ABC"}
+		}), "signed_checksums[checksums.txt.sig]"},
 	} {
 		if _, _, err := r.l.Start(context.Background(), tc.req); !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want usage error with %q", tc.name, err, tc.want)

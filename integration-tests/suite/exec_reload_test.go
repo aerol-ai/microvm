@@ -30,7 +30,7 @@ func changeSandboxRoute(t *testing.T) {
 	c := client(t)
 	// NewSandbox opts in to public traffic, so the create writes a route too.
 	sb := c.NewSandbox(t, sdktypes.CreateSandboxOptions{
-		Image:            "python:3.12-alpine",
+		Image:            "public.ecr.aws/docker/library/python:3.12-alpine",
 		Name:             harness.UniqueName(sc, t) + "-route",
 		ContainerCommand: []string{"python3", "-m", "http.server", "8080"},
 	})

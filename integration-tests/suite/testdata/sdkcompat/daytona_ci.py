@@ -10,7 +10,7 @@ def must(cond, msg):
     print("ok:", msg)
 
 d = Daytona(DaytonaConfig(api_key=os.environ["SB_PAT_TOKEN"], api_url=os.environ["SB_API_URL"] + "/daytona", target="us"))
-sb = d.create(CreateSandboxFromImageParams(image=os.environ.get("CI_IMAGE", "python:3.12-slim")), timeout=180)
+sb = d.create(CreateSandboxFromImageParams(image=os.environ.get("CI_IMAGE", "public.ecr.aws/docker/library/python:3.12-slim")), timeout=180)
 try:
     ci = sb.code_interpreter
     chunks = []

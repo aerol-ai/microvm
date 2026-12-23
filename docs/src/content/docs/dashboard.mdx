@@ -222,6 +222,8 @@ Do `crashed` or `out_of_memory` stops rise together with `restarted` starts? The
 
 `aerolvm_sandbox_events_dropped_total` has no labels. It counts runtime events that `sandboxd` dropped. A sandbox can hold at most 64 waiting events. That limit is reached only while a long step, such as a restart, holds the sandbox. `sandboxd` then drops that sandbox's oldest waiting event. Other sandboxes' events keep moving. The next reconcile pass reads the runtime and fixes the sandbox's status. A value above `0` means one sandbox sent a flood of events. The log names that sandbox.
 
+`aerolvm_sandbox_stale_events_total` counts runtime events that `sandboxd` skipped because they belong to another run of the sandbox. Such an event arrives late: the sandbox started again, or it was deleted and then created again with the same ID. The event says nothing about the sandbox as it is now, so `sandboxd` only logs it. The `key` label says how `sandboxd` told: `other_container` means the event names another container than the sandbox's own, and `earlier_run` means the event is older than the start of the sandbox's current run. A rise is not an error.
+
 ## Profile the server with pprof
 
 **pprof** is Go's built-in profiler. It shows where `sandboxd` spends its CPU time and what holds its memory. It also shows what each **goroutine** does. A goroutine is one task that a Go program runs side by side with others.

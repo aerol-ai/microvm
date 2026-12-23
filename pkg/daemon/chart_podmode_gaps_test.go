@@ -9,6 +9,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/egress/gatewayd"
 	"github.com/aerol-ai/microvm/internal/egress/operator"
+	"github.com/aerol-ai/microvm/internal/version"
 )
 
 // mountsOf is a container's volume mounts, by name, as name:path:readOnly.
@@ -181,6 +182,39 @@ func TestChartPodModeSandboxPods(t *testing.T) {
 		}
 		if strings.Contains(out, "SB_KUBEPOD_SANDBOX_NODE_SELECTOR") || strings.Contains(out, "SB_KUBEPOD_SANDBOX_TOLERATIONS") {
 			t.Fatal("placement rendered with none set")
+		}
+	})
+	// Review P2-R3: a release's chart names the image by tag and digest
+	// (image.digests), and the worker's toolbox env comes from the same
+	// helper. Kept as it is while the worker runs the chart's release; after
+	// an in-place upgrade (a new image, the same env), new sandbox pods get
+	// the new release's toolboxd, not the old digest.
+	t.Run("a release chart's toolbox follows an in-place upgrade", func(t *testing.T) {
+		digest := "sha256:" + strings.Repeat("a", 64)
+		out, err := renderChart(helm, append(slices.Clone(podFlags), "--set", "image.digests.aerolvm="+digest)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := workerEnv(t, out, "agent")
+		img := env["SB_KUBEPOD_TOOLBOX_IMAGE"]
+		tag := strings.TrimSuffix(strings.TrimPrefix(img, "ghcr.io/aerol-ai/aerolvm:"), "@"+digest)
+		if !strings.HasSuffix(img, "@"+digest) || tag == img || env["SB_KUBEPOD_TOOLBOX_FOLLOW_VERSION"] != "true" {
+			t.Fatalf("toolbox image %q, follow %q: want the stamped image, following", img, env["SB_KUBEPOD_TOOLBOX_FOLLOW_VERSION"])
+		}
+		old := version.Version
+		t.Cleanup(func() { version.Version = old })
+		for _, tc := range []struct{ worker, want string }{
+			{tag, img},
+			{"v99.0.0", "ghcr.io/aerol-ai/aerolvm:v99.0.0"},
+		} {
+			version.Version = tc.worker
+			cfg, err := podEnvLoad(t, out, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Kubepod.ToolboxImage != tc.want {
+				t.Fatalf("worker %s: toolbox image %q, want %q", tc.worker, cfg.Kubepod.ToolboxImage, tc.want)
+			}
 		}
 	})
 	t.Run("an image of your own is used as it is", func(t *testing.T) {

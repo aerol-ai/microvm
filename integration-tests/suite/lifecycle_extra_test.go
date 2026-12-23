@@ -84,7 +84,7 @@ func containsSandbox(list []*microvm.Sandbox, id string) bool {
 func TestCreateWithImage(t *testing.T) {
 	harness.Require(t, sc, "UC-74")
 	c := client(t)
-	img := microvm.BaseImage("alpine:3.20").
+	img := microvm.BaseImage(harness.DefaultImage).
 		RunCommands("echo created-with-image-74 > /uc74.txt")
 	if err := img.Err(); err != nil {
 		t.Fatalf("build image spec: %v", err)
@@ -124,7 +124,7 @@ func TestRegisterSnapshotAndCreate(t *testing.T) {
 	defer cancel()
 	snap, err := c.SDK().RegisterSnapshot(ctx, sdktypes.RegisterSnapshotOptions{
 		Name:  harness.UniqueName(sc, t) + "-reg",
-		Image: "alpine:3.20",
+		Image: harness.DefaultImage,
 	})
 	if err != nil {
 		t.Fatalf("register snapshot: %v", err)

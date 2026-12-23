@@ -55,14 +55,14 @@ type pullTarget struct {
 // (the egress gateway runs the same one) and the edge's. Images the pod
 // already runs are left out.
 func prePullTargets(c *v1.AerolCluster, pod *corev1.Pod, version string) []pullTarget {
-	want := ReleaseImage(c.Spec.Images.Registry, "aerolvm", version)
+	want := clusterImage(c, "aerolvm", version)
 	i := containerIndex(pod.Spec.Containers, AgentContainer)
-	if i < 0 || pod.Spec.Containers[i].Image == want {
+	if i < 0 || sameRelease(pod.Spec.Containers[i].Image, want) {
 		return nil
 	}
 	out := []pullTarget{{name: "aerolvm", image: want, command: []string{"/usr/local/bin/sandboxd", "--version"}}}
 	if j := containerIndex(pod.Spec.Containers, "edge"); j >= 0 {
-		if edge := ReleaseImage(c.Spec.Images.Registry, "aerolvm-edge", version); pod.Spec.Containers[j].Image != edge {
+		if edge := clusterImage(c, "aerolvm-edge", version); !sameRelease(pod.Spec.Containers[j].Image, edge) {
 			out = append(out, pullTarget{name: "edge", image: edge, command: []string{"/usr/bin/caddy", "version"}})
 		}
 	}

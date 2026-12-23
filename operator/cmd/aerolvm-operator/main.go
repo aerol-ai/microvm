@@ -9,8 +9,10 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -28,6 +30,8 @@ import (
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/controller"
+	"github.com/aerol-ai/microvm/operator/internal/imagelist"
+	"github.com/aerol-ai/microvm/operator/internal/registry"
 	guard "github.com/aerol-ai/microvm/operator/internal/webhook"
 )
 
@@ -54,6 +58,9 @@ type options struct {
 	joinCAFile       string
 	nodeConcurrency  int
 	applyCRDs        string
+	pinDigests       bool
+	verifyImages     bool
+	releaseURL       string
 }
 
 func parse(args []string) (options, error) {
@@ -74,6 +81,9 @@ func parse(args []string) (options, error) {
 	fs.StringVar(&o.joinCAFile, "join-ca-file", "", "the CA a joining pod trusts the operator by (default: ca.crt in --webhook-cert-dir)")
 	fs.IntVar(&o.nodeConcurrency, "node-concurrency", controller.DefaultNodeConcurrency, "AerolNodes reconciled at once")
 	fs.StringVar(&o.applyCRDs, "apply-crds", "", "update AerolVM's CustomResourceDefinitions from the YAML files in this folder, then exit (the chart's pre-upgrade hook)")
+	fs.BoolVar(&o.pinDigests, "pin-image-digests", true, "run each release image by the digest its tag names when the operator first meets the version, read with the cluster's pull secrets; no pod is made or swapped to a version whose digests cannot be read. false runs tags")
+	fs.BoolVar(&o.verifyImages, "verify-image-signatures", true, "before a version's digests are recorded, check each against the release's image list signed with the release key (release-images.json and .sig, from --release-url); a version whose list is missing, badly signed or names another digest runs nowhere. false pins digests unchecked (a release made before the list). Nothing to check with --pin-image-digests=false")
+	fs.StringVar(&o.releaseURL, "release-url", imagelist.DefaultBaseURL, "where each release's files are, as <release-url>/<version>/release-images.json: GitHub's release downloads, or a mirror of them")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
@@ -101,6 +111,15 @@ func parse(args []string) (options, error) {
 	if o.joinCAFile == "" {
 		o.joinCAFile = filepath.Join(o.certDir, "ca.crt")
 	}
+	// Checked even with verification off: a typo should fail at install,
+	// not on the day someone turns the check back on. No credentials: the
+	// URL is in the Deployment, and the check's errors (AerolCluster
+	// conditions and events) name it.
+	u, err := url.Parse(o.releaseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return o, fmt.Errorf("--release-url %q must be an absolute http or https URL with no credentials, query or fragment", o.releaseURL)
+	}
+	o.releaseURL = strings.TrimRight(o.releaseURL, "/")
 	return o, nil
 }
 
@@ -163,6 +182,23 @@ func run(args []string) error {
 	return mgr.Start(ctrl.SetupSignalHandler())
 }
 
+// imagePins is the release-image pinning both controllers share, or nil
+// with --pin-image-digests=false. Each digest is checked against the
+// release's signed image list unless --verify-image-signatures=false, the
+// off switch for a release made before the list or a mirror without it.
+// Pinning off turns the check off too: with no digest there is nothing to
+// check.
+func imagePins(o options) *controller.ImagePins {
+	if !o.pinDigests {
+		return nil
+	}
+	p := &controller.ImagePins{Resolver: registry.Resolver{}}
+	if o.verifyImages {
+		p.Verifier = &imagelist.Verifier{BaseURL: o.releaseURL}
+	}
+	return p
+}
+
 // wire adds the controllers, the delete guard and the health checks to mgr.
 // Apart from run so a test can wire a manager that never starts.
 func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
@@ -173,13 +209,14 @@ func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
 		return err
 	}
 	rec := mgr.GetEventRecorderFor("aerolvm-operator")
+	pins := imagePins(o)
 	forward, err := controller.NewPortForwarder(mgr.GetConfig())
 	if err != nil {
 		return err
 	}
 	if err := (&controller.ClusterReconciler{Client: mgr.GetClient(), Scheme: scheme, Recorder: rec, WorkerNamespace: o.workerNamespace,
 		SandboxNamespace: o.sandboxNamespace, GatewayPolicies: o.gatewayPolicies,
-		Templates: o.templates, Reader: mgr.GetAPIReader(), Forward: forward}).SetupWithManager(mgr); err != nil {
+		Templates: o.templates, Reader: mgr.GetAPIReader(), Forward: forward, Pins: pins}).SetupWithManager(mgr); err != nil {
 		return err
 	}
 	if err := (&controller.NodeReconciler{
@@ -187,6 +224,7 @@ func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
 		Namespace: o.namespace, WorkerNamespace: o.workerNamespace, SandboxNamespace: o.sandboxNamespace, Templates: o.templates,
 		Reader: mgr.GetAPIReader(), MaxConcurrentReconciles: o.nodeConcurrency, GatewayPolicies: o.gatewayPolicies,
 		JoinURL: o.joinURL, JoinCA: func() ([]byte, error) { return os.ReadFile(o.joinCAFile) },
+		Pins: pins,
 	}).SetupWithManager(mgr); err != nil {
 		return err
 	}

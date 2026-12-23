@@ -23,6 +23,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/agenttools"
 	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/release"
 	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 	"github.com/aerol-ai/microvm/sdk/go/pkg/microvm"
 )
@@ -50,9 +51,10 @@ const (
 	k8sFail = "fail"
 	k8sSkip = "skip"
 
-	// The release workflow's keyless signing identity (RELEASE-VERIFICATION.md).
-	k8sSignerIdentity = `^https://github.com/aerol-ai/microvm/.github/workflows/release.yml@refs/tags/v`
-	k8sSignerIssuer   = "https://token.actions.githubusercontent.com"
+	// The release workflow's keyless signing identity (RELEASE-VERIFICATION.md),
+	// the rule anything that checks a release shares (pkg/release).
+	k8sSignerIdentity = release.SignerIdentityRegexp
+	k8sSignerIssuer   = release.SignerIssuer
 
 	// sandboxd's SSH gateway port: open on the worker, never to sandboxes.
 	k8sSSHGatewayPort = 2220
@@ -1795,24 +1797,32 @@ func k8sHoldFor(a *app, c *commonFlags, probes *k8sProbeSet) func(ctx context.Co
 	}
 }
 
+// kubectlRunner runs the kubectl on this machine with the caller's own
+// kubeconfig, against kubeContext when it is not empty. A failed run's
+// error carries kubectl's stderr; `support bundle` keeps that out of a
+// bundle unless asked (support.go).
+func kubectlRunner(kubeContext string) func(ctx context.Context, args ...string) ([]byte, error) {
+	return func(ctx context.Context, args ...string) ([]byte, error) {
+		if kubeContext != "" {
+			args = append([]string{"--context", kubeContext}, args...)
+		}
+		out, err := exec.CommandContext(ctx, "kubectl", args...).Output()
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return nil, fmt.Errorf("kubectl %s: %s", strings.Join(args, " "), strings.TrimSpace(string(ee.Stderr)))
+		}
+		return out, err
+	}
+}
+
 // k8sEnvFor builds the real environment; tests replace it.
 var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 	probes := &k8sProbeSet{}
 	hold := k8sHoldFor(a, c, probes)
 	return k8sEnv{
-		hold:   hold,
-		probes: probes,
-		kubectl: func(ctx context.Context, args ...string) ([]byte, error) {
-			if kubeContext != "" {
-				args = append([]string{"--context", kubeContext}, args...)
-			}
-			out, err := exec.CommandContext(ctx, "kubectl", args...).Output()
-			var ee *exec.ExitError
-			if errors.As(err, &ee) {
-				return nil, fmt.Errorf("kubectl %s: %s", strings.Join(args, " "), strings.TrimSpace(string(ee.Stderr)))
-			}
-			return out, err
-		},
+		hold:    hold,
+		probes:  probes,
+		kubectl: kubectlRunner(kubeContext),
 		cosign: func(ctx context.Context, image string) error {
 			cmd := exec.CommandContext(ctx, "cosign", "verify", image,
 				"--certificate-identity-regexp", k8sSignerIdentity,

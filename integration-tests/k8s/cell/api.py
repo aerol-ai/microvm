@@ -37,7 +37,7 @@ def main():
     c = sub.add_parser("create")
     c.add_argument("--run", required=True)
     c.add_argument("--n", type=int, default=1)
-    c.add_argument("--image", default="alpine:3.20")
+    c.add_argument("--image", default="public.ecr.aws/docker/library/alpine:3.20")
     c.add_argument("--recreate", action="store_true")
     c.add_argument("--allow-out", nargs="*", default=[])
     c.add_argument("--profile", nargs="*", default=[])

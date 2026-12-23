@@ -143,6 +143,7 @@ func (a *app) verbGroups() []verbGroup {
 			{"logout", "Forget the saved login", logoutHelp, runLogout},
 			{"health", "Check that sandboxd is reachable and the token works", healthHelp, runHealth},
 			{"version", "Print the aerolvm version (--server: sandboxd's too)", versionHelp, runVersion},
+			{"support", "Make a support bundle: one file you read, then attach to a ticket", supportHelp, runSupport},
 			{"config", "List and switch saved contexts (clusters)", configHelp, runConfig},
 			{"mcp", "Run the MCP server over stdio, or print client setup", mcpHelp, runMCP},
 		}},

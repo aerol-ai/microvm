@@ -96,7 +96,7 @@ proof_review() {
     say "create refused: $(head -c 300 <<<"$o")" >&2
     return 1
   }
-  local RC='{"image":"alpine:3.20","cpu":1,"memory_mb":256,"failover":{"policy":"recreate"}}'
+  local RC='{"image":"public.ecr.aws/docker/library/alpine:3.20","cpu":1,"memory_mb":256,"failover":{"policy":"recreate"}}'
   # run <id> <command>: the toolbox exec's whole answer.
   run() { api -X POST "$U/v1/sandboxes/$1/toolbox/process/execute" -d "$(jq -cn --arg c "$2" '{command: $c}')" | head -c 400; }
   alive() { run "$1" 'echo up$((40+2))' | grep -q 'up42'; }
@@ -136,7 +136,7 @@ proof_review() {
   # A pod with no AerolNode shows its own API token: Kubernetes does not
   # vouch for it for the join audience.
   $kw delete pod review-join --ignore-not-found >/dev/null 2>&1
-  $kw run review-join --image=curlimages/curl:8.11.1 --restart=Never --command -- sh -c \
+  $kw run review-join --image=mirror.gcr.io/curlimages/curl:8.11.1 --restart=Never --command -- sh -c \
     "curl -sk -m 10 -o /dev/null -w 'code=%{http_code}' -X POST -H \"Authorization: Bearer \$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)\" -H 'Content-Type: application/json' -d '{}' '$joinurl'" >/dev/null 2>&1
   for i in $(seq 1 45); do
     case "$($kw get pod review-join -o jsonpath='{.status.phase}' 2>/dev/null)" in Succeeded|Failed) break ;; esac
@@ -357,7 +357,7 @@ proof_review() {
     # landed elsewhere is deleted and the create tried again.
     for i in $(seq 1 8); do
       sleep 5
-      Es=$(mk '{"image":"alpine:3.20","cpu":1,"memory_mb":256}')
+      Es=$(mk '{"image":"public.ecr.aws/docker/library/alpine:3.20","cpu":1,"memory_mb":256}')
       [ "$(owner "$Es")" = "$E" ] && break
       say "sandbox $Es landed on $(owner "$Es"), not $E; again"
       api -X DELETE "$U/v1/sandboxes/$Es" >/dev/null 2>&1

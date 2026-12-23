@@ -30,7 +30,7 @@ func runTemporalWorkflowSim(ctx *RunContext) Result {
 		for _, step := range steps {
 			sb, err := ctx.Client.SDK().Create(context.Background(), sdktypes.CreateSandboxOptions{
 				Name:             harness.UniqueName(ctx.Scenario, ctx.T) + "-" + step,
-				Image:            "alpine:3.20",
+				Image:            harness.DefaultImage,
 				ContainerCommand: []string{"sh", "-c", fmt.Sprintf("echo step=%s ok", step)},
 			})
 			if err != nil {
@@ -88,7 +88,7 @@ func runHyperparamFarm(ctx *RunContext) Result {
 			for attempt := 0; attempt < 4; attempt++ {
 				sb, err = ctx.Client.SDK().Create(context.Background(), sdktypes.CreateSandboxOptions{
 					Name:             harness.UniqueName(ctx.Scenario, ctx.T) + fmt.Sprintf("-train-%d", i),
-					Image:            "alpine:3.20",
+					Image:            harness.DefaultImage,
 					ContainerCommand: []string{"sh", "-c", "sleep 1; echo accuracy=" + acc},
 				})
 				if err == nil || !isTransientCapacity(err) {
@@ -137,7 +137,7 @@ func runServerlessWakeSim(ctx *RunContext) Result {
 	trueVal := true
 	sb, err := ctx.Client.SDK().Create(context.Background(), sdktypes.CreateSandboxOptions{
 		Name:  harness.UniqueName(ctx.Scenario, ctx.T),
-		Image: "hashicorp/http-echo:1.0",
+		Image: "mirror.gcr.io/hashicorp/http-echo:1.0",
 		// ContainerCommand is the FULL argv the toolbox execs — it replaces the
 		// image ENTRYPOINT (both docker and containerd drivers set the container
 		// entrypoint to the toolbox shim and pass this as the argv it runs). So
@@ -215,7 +215,7 @@ func runCodeInterpreterCharts(ctx *RunContext) Result {
 	}
 	image := os.Getenv("AEROL_SIM_PYTHON_IMAGE")
 	if image == "" {
-		image = "python:3.12-slim"
+		image = "public.ecr.aws/docker/library/python:3.12-slim"
 	}
 	sb, err := ctx.Client.SDK().Create(context.Background(), sdktypes.CreateSandboxOptions{
 		Name:             harness.UniqueName(ctx.Scenario, ctx.T),

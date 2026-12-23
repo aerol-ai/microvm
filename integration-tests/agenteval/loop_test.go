@@ -107,7 +107,7 @@ func TestConversationRunsToolsUntilAnswer(t *testing.T) {
 			}
 			return 200, response{StopReason: "tool_use", Content: []block{
 				{Type: "text", Text: "Creating it."},
-				toolUse("tu1", "sandbox_create", map[string]any{"name": "evalbox", "image": "alpine"}),
+				toolUse("tu1", "sandbox_create", map[string]any{"name": "evalbox", "image": "public.ecr.aws/docker/library/alpine:3.20"}),
 			}}
 		},
 		func(req request) (int, any) {
