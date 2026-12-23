@@ -1,0 +1,150 @@
+---
+title: Support bundle
+description: Make one file that shows support how your AerolVM install looks, with no secrets in it. You read it first, then you attach it to a ticket.
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+When something breaks, support needs to see your install: which nodes you have, which versions they run, and what has failed. Support cannot log in to your machines. So you make a **support bundle**: one file that holds that picture. You read it, then you attach it to your support ticket.
+
+`aerolvm support bundle` makes it on your own computer, with your own login. It sends nothing anywhere. It works for one server, a cluster, and a Kubernetes install.
+
+## Make a bundle
+
+```bash
+aerolvm support bundle
+```
+
+The command reads your install, then prints everything the file will hold. Nothing is written yet. Read it. Then it asks:
+
+```
+Write these 5 files to aerolvm-support-20261223-101500.tar.gz? [y/N]
+```
+
+Type `y` to write the file. Any other answer writes nothing.
+
+In a script, there is no one to answer. Add `--yes` to write the file without the question. Without `--yes`, a script gets the printout and no file.
+
+The command never replaces a file. Pick another name with `-o` if the file is already there.
+
+### On Kubernetes
+
+Name your kube context. The command then also reads the cluster with your own `kubectl`:
+
+```bash
+aerolvm support bundle --kube-context my-eks
+```
+
+If your install is not in the `aerolvm` namespace, add `--namespace`. If your workers run in their own namespace, add `--worker-namespace` too.
+
+### On a server you set up with the install script
+
+Run the command on the server, and it also reads the settings file, `/etc/sandboxd/sandboxd.env`. Only the root user can read that file. As a normal user, the bundle notes that it could not read the file and leaves the settings out. To add them, run the command in a root shell (`sudo -i`) where `SB_API_URL` and `SB_PAT_TOKEN` are set. To read a settings file somewhere else, add `--env-file <path>`.
+
+## What goes in
+
+| Part | What it holds |
+|---|---|
+| Your server | Its version, the state of each part (Docker, Caddy, Firecracker, WASM, isolates, SSH gateway), and whether it is ready. |
+| Your nodes | Each node's name, role, status and version, its CPU and memory use, and its runtimes. These are the same nodes and versions `aerolvm get nodes` shows. |
+| Errors and refusals | How many times each kind of error or refusal happened, by its code (for example `timeout` or `auth`). These come from the node your login reaches. |
+| The link | The state of the link to Aerol's control plane, when your install has one. |
+| Settings | Settings from a fixed list, such as which runtimes are on, pool sizes and timeouts. |
+| Kubernetes | Your `AerolCluster`'s version, sizes and status, each pod's state and restarts, and a count of events by reason. |
+
+A `manifest.json` file lists every file in the bundle. It also lists each place the command read, and whether that read worked.
+
+## What stays out
+
+The command copies only what is on a fixed list. Everything else stays out, even things it has never seen before:
+
+- **Every setting that is not on the list.** Keys, tokens, passwords and addresses are never on it. A setting on the list stays out too if its value does not look like a normal value for it. For example, a password pasted on the wrong line stays out.
+- **Every field that is not on the list.** Node addresses, labels, image registry names and annotations stay out.
+- **Free text.** Log lines, Kubernetes event messages and error messages stay out. They can hold passwords, tokens or commands, for example a registry address with a password in it. The bundle counts them, so support knows they exist.
+
+<Aside type="caution" title="Free text can hold secrets">
+Add `--include-text` only when support asks for the messages. The command then prints every message in full before it asks to write the file. Read each one. If you see a password, token or key, answer `n`.
+</Aside>
+
+## Options
+
+| Option | What it does |
+|---|---|
+| `-o <file>` | Where to write the file. The default name has the date and time in it. |
+| `--yes` | Write the file without asking. |
+| `--include-text` | Add the free text. It is printed in full before the question. |
+| `--kube-context <name>` | Also read the Kubernetes side with this kube context. |
+| `--namespace <ns>` | The namespace of your install. The default is `aerolvm`. |
+| `--worker-namespace <ns>` | The namespace of your workers, if it is a different one. |
+| `--env-file <path>` | A settings file to read. |
+| `--json` | Print what is inside as JSON. |
+
+If the command cannot read anything at all, for example because the server is down and you gave no kube context, it says so and writes nothing. If only some reads fail, it writes the rest and names each failed read with a short code.
+
+## Same thing from the SDK
+
+There is no SDK call that makes a bundle. You can read the first thing the bundle reads, your server's version and health, from code:
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { MicroVM } from "@aerol-ai/aerolvm-sdk";
+
+    const client = new MicroVM(); // reads SB_API_URL and SB_PAT_TOKEN or SB_API_TOKEN
+
+    const health = await client.health();
+    console.log(health.version, health.status);
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    from microvm import MicroVM
+
+    client = MicroVM()  # reads SB_API_URL and SB_PAT_TOKEN or SB_API_TOKEN
+
+    health = client.health()
+    print(health["version"], health["status"])
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    client, err := microvm.NewClient() // reads SB_API_URL and SB_PAT_TOKEN or SB_API_TOKEN
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    health, err := client.Health(ctx)
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(health.Version, health.Status)
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use aerolvm_sdk::Client;
+
+    let client = Client::new(None, None)?; // reads SB_API_URL and SB_PAT_TOKEN or SB_API_TOKEN
+
+    let health = client.health()?;
+    println!("{} {}", health.version, health.status);
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    import ai.aerol.microvm.MicroVMClient;
+    import ai.aerol.microvm.model.HealthStatus;
+
+    MicroVMClient client = new MicroVMClient(); // reads SB_API_URL and SB_PAT_TOKEN or SB_API_TOKEN
+
+    HealthStatus health = client.health();
+    System.out.println(health.version + " " + health.status);
+    ```
+  </TabItem>
+</Tabs>
+
+## Next steps
+
+- [aerolvm CLI](/cli/): every other command.
+- [Fix problems](/cluster/troubleshooting/): what to check before you open a ticket.
+- [Runbooks](/operational-runbooks/): steps for common failures.
