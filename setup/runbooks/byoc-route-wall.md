@@ -75,6 +75,31 @@ join or loss are normal.
    it and the gateway (`SB_GOSSIP_BIND_ADDR`, port 7001 by default), or a
    worker in another network segment.
 
+## Served only by the orchestrator (no alert)
+
+A caller got `501` with the code `remote_mode_unsupported`, and
+`aerolvm_cluster_remote_forward_refusals_total{key="cell"}` rose. The call
+is one that only the orchestrator serves, and a node in remote mode never
+sends a user's call or credential to the orchestrator. The node read and
+sent nothing. The answer is final: SDKs do not retry a `501`.
+
+These calls include changes to tokens, identity roles, team quotas, egress
+profiles and warm pools; custom domains, and creates that use custom
+domains, cloud identity or platform volumes; node drain, cordon and
+upgrade; join tokens; evacuate; and removing a cluster member. Make them
+on the orchestrator's own API instead.
+
+This is not an alert, because a user can cause it with an ordinary call.
+
+1. Find the call in the node's log. A call to a server-only route logs
+   `refused a call that only the orchestrator serves` with the method and
+   path. A call aimed at an orchestrator node logs `refused to send a call
+   where the orchestrator pointed` with `reason=cell` and the node id.
+2. If that second line names a sandbox's owner or a create target (a
+   sandbox, exec or file path), the orchestrator named one of its own nodes
+   as the place for sandbox data. Treat that as a security incident, as for
+   `SandboxdRemoteForwardRefused`.
+
 ## Link relay refused (`SandboxdLinkRelayRefused`)
 
 `aerolvm_cluster_link_relay_refusals_total{key="role"|"address"|"port"}` keeps
