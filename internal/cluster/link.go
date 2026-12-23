@@ -77,6 +77,9 @@ const (
 	// linkHeaderTimeout bounds how long an accepted stream may take to
 	// send its header. A slow header holds a stream slot, nothing else.
 	linkHeaderTimeout = 10 * time.Second
+	// linkMaxRefusing bounds the busy refusals one session waits on at
+	// once (linkStreamServer.serve).
+	linkMaxRefusing = 64
 
 	// linkKeepAliveInterval: the orchestrator pings each session every
 	// second (Phase 1 item 1), so a dead gateway is seen within about
@@ -662,6 +665,7 @@ func (d *linkStreamServer) serve(ctx context.Context, s *linkSession) {
 	stop := context.AfterFunc(ctx, func() { _ = s.mux.Close() })
 	defer stop()
 	slots := make(chan struct{}, d.maxStreams)
+	refusing := make(chan struct{}, linkMaxRefusing)
 	for {
 		stream, err := s.mux.AcceptStream()
 		if err != nil {
@@ -671,7 +675,20 @@ func (d *linkStreamServer) serve(ctx context.Context, s *linkSession) {
 		case slots <- struct{}{}:
 		default:
 			linkStreamRefusals.Add("busy", 1)
-			go refuseLinkStream(stream, "busy: too many streams")
+			// Saying why waits up to linkHeaderTimeout for the header, so
+			// only linkMaxRefusing streams wait at once; past that a stream
+			// is closed with no reason. A peer that kept opening streams
+			// grew one goroutine per stream before (BYOC M1 review, core
+			// P3 8).
+			select {
+			case refusing <- struct{}{}:
+				go func() {
+					defer func() { <-refusing }()
+					refuseLinkStream(stream, "busy: too many streams")
+				}()
+			default:
+				_ = stream.Close()
+			}
 			continue
 		}
 		go func() {

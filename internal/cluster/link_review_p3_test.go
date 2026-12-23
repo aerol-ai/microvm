@@ -8,6 +8,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/yamux"
 )
 
 // TestLinkRelayToSelfDialsTheListenAddress: a relay to the gateway's own
@@ -70,6 +72,56 @@ func TestLinkRelayRouteGoesWithTheNode(t *testing.T) {
 		t.Fatalf("after the delete: routes %v", d.via)
 	}
 	(*linkRelayDialer)(nil).forget("w-1") // no relay dialer: a no-op
+}
+
+// TestLinkBusyRefusalsAreBounded: with every stream slot taken, the first
+// linkMaxRefusing extra streams wait for their header to be told why; one
+// more is closed at once with no reason, not given a goroutine of its own
+// (BYOC M1 review, core P3 8).
+func TestLinkBusyRefusalsAreBounded(t *testing.T) {
+	a, b := net.Pipe()
+	near, err := yamux.Server(a, linkMuxConfig(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	far, err := yamux.Client(b, linkMuxConfig(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = far.Close(); _ = near.Close() })
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	d := &linkStreamServer{maxStreams: 1, handlers: map[string]LinkStreamHandler{
+		LinkStreamCall: func(context.Context, string, string) (func(net.Conn), error) {
+			return func(net.Conn) { <-hold }, nil
+		},
+	}}
+	go d.serve(context.Background(), &linkSession{peerID: "gw-1", mux: near, started: time.Now()})
+
+	busy, err := far.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(busy, linkProtocol+" "+LinkStreamCall+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := readLinkLine(busy); err != nil || line != "OK" {
+		t.Fatalf("the slot's stream = %q, %v", line, err)
+	}
+	// These never send a header: each holds a refusal for linkHeaderTimeout.
+	for range linkMaxRefusing {
+		if _, err := far.OpenStream(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	extra, err := far.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = extra.SetReadDeadline(time.Now().Add(linkHeaderTimeout / 2))
+	if _, err := extra.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("a refusal past the bound = %v, want EOF at once (closed, no reason)", err)
+	}
 }
 
 // TestLinkAnyReportMakesTheCellHeard pins a known gap (BYOC M1 review,
