@@ -318,9 +318,10 @@ A place that fails is retried twice, a few seconds apart, and then the installer
 The mirror changes where a file comes from, not how it is checked. Every file is checked the same way, wherever it came from:
 
 - AerolVM release files must match the release's `checksums.txt`.
+- `checksums.txt` must match its signature, `checksums.txt.sig`, made with the AerolVM release key. The installer checks this when the host has OpenSSL 3 or later. With no OpenSSL 3, or for a release from before signed checksums, it prints a warning and goes on.
 - Every other file must match a SHA-256 hash written into the installer.
 
-If a file does not match, the installer stops. It does not try the next place.
+If a file or the signature does not match, the installer stops. It does not try the next place. Your own mirror must hold `checksums.txt.sig` too.
 
 To use your own mirror, pass `--download-mirror <url>` or set `AEROL_DOWNLOAD_MIRROR`. The flag wins if you set both. Your mirror must use `https` and the same folder layout. To turn the mirror off, pass `--download-mirror off`, or set `AEROL_DOWNLOAD_MIRROR` to an empty value.
 

@@ -13,8 +13,13 @@ import (
 )
 
 // DefaultImage is the small, always-available image used by lifecycle/network
-// use cases that don't care what runs inside.
-const DefaultImage = "alpine:3.20"
+// use cases that don't care what runs inside. It is the ECR Public copy of
+// Docker's official alpine:3.20 (the same digest): Docker Hub limits
+// anonymous pulls per IP, and a paid live run failed half way on
+// toomanyrequests (#1793). run.sh pins the warm pools to the same image
+// (lib/common.sh AEROL_TEST_IMAGE), since a create from any other name
+// misses them; safety/test_images_test.go keeps the two equal.
+const DefaultImage = "public.ecr.aws/docker/library/alpine:3.20"
 
 // Client wraps the Go SDK so every test shares one configured client and the
 // resource-hygiene helpers (unique naming + guaranteed cleanup). Using the

@@ -390,7 +390,7 @@ func TestCreateWithImageThroughIngress(t *testing.T) {
 	harness.Require(t, sc, "UC-92")
 	c := client(t)
 
-	img := microvm.BaseImage("alpine:3.20").
+	img := microvm.BaseImage(harness.DefaultImage).
 		RunCommands("echo created-with-image-92 > /uc92.txt")
 	if err := img.Err(); err != nil {
 		t.Fatalf("build image spec: %v", err)
@@ -441,7 +441,7 @@ func TestFirecrackerTemplateLifecycleThroughIngress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 	tmpl, err := c.SDK().CreateTemplate(ctx, sdktypes.CreateTemplateOptions{
-		Image: "docker://alpine:3.20",
+		Image: "docker://" + harness.DefaultImage,
 	})
 	if err != nil {
 		t.Fatalf("create template through ingress: %v (regression: template create evaluated on a non-firecracker node)", err)

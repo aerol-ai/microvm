@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"expvar"
 	"io"
 	"log/slog"
 	"os"
@@ -379,6 +380,46 @@ func TestFirecrackerRootfsAdapter_BuildSuccess(t *testing.T) {
 	}
 }
 
+// TestOCIInjectFilesKeepsEveryField: both rootfs adapters hand the builder
+// the driver's files through one conversion. A template's disk carries the
+// host's resolvers at /etc/resolv.conf, replacing an image's symlink, so a
+// template whose root stays read-only still resolves names (#1792); the
+// flag that allows the replace must survive the conversion.
+func TestOCIInjectFilesKeepsEveryField(t *testing.T) {
+	if got := ociInjectFiles(nil); got != nil {
+		t.Fatalf("ociInjectFiles(nil) = %+v, want nil", got)
+	}
+	in := []fcruntime.InjectFile{
+		{HostPath: "/opt/toolboxd", GuestPath: "/usr/local/bin/toolboxd", Mode: 0o755},
+		{Content: []byte("nameserver 10.0.0.2\n"), GuestPath: "/etc/resolv.conf", Mode: 0o644, ReplaceExisting: true},
+	}
+	got := ociInjectFiles(in)
+	want := []oci.InjectFile{
+		{HostPath: "/opt/toolboxd", GuestPath: "/usr/local/bin/toolboxd", Mode: 0o755},
+		{Content: []byte("nameserver 10.0.0.2\n"), GuestPath: "/etc/resolv.conf", Mode: 0o644, ReplaceExisting: true},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ociInjectFiles = %+v", got)
+	}
+	for i := range want {
+		if got[i].HostPath != want[i].HostPath || string(got[i].Content) != string(want[i].Content) ||
+			got[i].GuestPath != want[i].GuestPath || got[i].Mode != want[i].Mode || got[i].ReplaceExisting != want[i].ReplaceExisting {
+			t.Fatalf("file %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	// The template builder's own list, as it reaches the OCI builder.
+	var resolv *oci.InjectFile
+	for _, f := range ociInjectFiles(fcruntime.ColdBootInjectFiles("/opt/toolboxd", "", nil)) {
+		if f.GuestPath == "/etc/resolv.conf" {
+			resolv = &f
+		}
+	}
+	if resolv == nil || !resolv.ReplaceExisting || !strings.Contains(string(resolv.Content), "nameserver ") {
+		t.Fatalf("template disk resolv.conf = %+v, want the host's resolvers replacing any symlink", resolv)
+	}
+}
+
 func TestFirecrackerRootfsAdapter_BuildWithInjectFiles(t *testing.T) {
 
 	in := &tap.Slot{TapName: "fctap1", CIDR: "172.16.0.0/30", HostIP: "172.16.0.1", GuestIP: "172.16.0.2", VsockCID: 33, GuestMAC: "02:00:00:00:00:03"}
@@ -669,6 +710,60 @@ func TestTemplateBuilderAdapter_BuildSuccess(t *testing.T) {
 	}
 	if res == nil || res.RootfsPath != out {
 		t.Fatalf("unexpected result: %+v", res)
+	}
+	// No agent, no injected files: the disk has no /etc/resolv.conf from
+	// the build, and the result must not say it has (#1792).
+	if res.ResolvConf {
+		t.Fatal("a disk built with no injected files reports /etc/resolv.conf")
+	}
+}
+
+// TestTemplateBuilderAdapter_ReportsResolvConf: a template disk built with
+// the agent gets /etc/resolv.conf, and the result says so, which is what the
+// service records next to the disk. Without it every new template would be
+// warned about as one an operator must create again.
+func TestTemplateBuilderAdapter_ReportsResolvConf(t *testing.T) {
+	toolbox := filepath.Join(t.TempDir(), "toolboxd")
+	if err := os.WriteFile(toolbox, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg, work := ociHappyConfig(t)
+	builder, err := oci.New(cfg)
+	if err != nil {
+		t.Fatalf("oci.New: %v", err)
+	}
+	a := &templateBuilderAdapter{inner: builder, toolboxBinaryPath: toolbox}
+	res, err := a.Build(context.Background(), service.TemplateBuildRequest{
+		ImageRef: "docker://alpine:3.20",
+		OutPath:  filepath.Join(work, "tpl-resolv.ext4"),
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if !res.ResolvConf {
+		t.Fatal("a template disk built with the agent's files does not report its /etc/resolv.conf")
+	}
+}
+
+// TestTemplateSweepsAtBootFlagTemplatesNeedingRecreate: the start's template
+// sweeps count the templates an operator must create again (#1792), so the
+// gauge is right from the start, not only after the first list.
+func TestTemplateSweepsAtBootFlagTemplatesNeedingRecreate(t *testing.T) {
+	const gauge = "aerolvm_firecracker_templates_needing_recreate"
+	ctx := context.Background()
+	st := openTestStore(t)
+	svc := service.New(config.Config{}, testLogger(), st, nil, nil, nil, nil, nil, nil)
+	now := time.Now().UTC()
+	// A disk with no record next to it: built by an older release.
+	if err := st.CreateTemplate(ctx, &models.Template{
+		ID: "tpl-old", Image: "docker://alpine:3.19", Status: models.TemplateStatusReadyNoSnapshot,
+		RootfsPath: filepath.Join(t.TempDir(), "rootfs.ext4"), CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	templateSweepsAtBoot(svc, ctx)
+	if got := expvar.Get(gauge).String(); got != "1" {
+		t.Fatalf("%s = %s after the start's sweeps, want 1", gauge, got)
 	}
 }
 

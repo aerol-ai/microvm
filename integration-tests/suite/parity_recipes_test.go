@@ -167,7 +167,7 @@ func TestParityMCPServerAsSession(t *testing.T) {
 	key := "uc466-" + harness.UniqueName(sc, t)
 	sb := c.NewSandbox(t, sdktypes.CreateSandboxOptions{
 		Name:  harness.UniqueName(sc, t),
-		Image: "node:22-bookworm",
+		Image: "public.ecr.aws/docker/library/node:22-bookworm",
 		Env:   map[string]string{"MCP_API_KEY": key},
 	})
 	waitRunning(t, sb)
@@ -361,13 +361,13 @@ type agentRecipe struct {
 }
 
 var agentRecipes = []agentRecipe{
-	{"opencode", "node:22-bookworm", "ANTHROPIC_API_KEY", "npm install -g opencode-ai@1.19.5",
+	{"opencode", "public.ecr.aws/docker/library/node:22-bookworm", "ANTHROPIC_API_KEY", "npm install -g opencode-ai@1.19.5",
 		`opencode run --auto -m anthropic/claude-sonnet-4-6 "$TASK" < /dev/null`, "invalid x-api-key"},
-	{"aider", "python:3.12-bookworm", "ANTHROPIC_API_KEY", "pip install --no-cache-dir aider-chat==0.86.2",
+	{"aider", "public.ecr.aws/docker/library/python:3.12-bookworm", "ANTHROPIC_API_KEY", "pip install --no-cache-dir aider-chat==0.86.2",
 		`aider --model anthropic/claude-sonnet-4-6 --message "$TASK" --yes-always --no-auto-commits --no-check-update --no-show-model-warnings --no-gitignore --no-pretty --no-analytics`, "authentication_error"},
-	{"gemini", "node:22-bookworm", "GEMINI_API_KEY", "npm install -g @google/gemini-cli@0.67.0",
+	{"gemini", "public.ecr.aws/docker/library/node:22-bookworm", "GEMINI_API_KEY", "npm install -g @google/gemini-cli@0.67.0",
 		`gemini -p "$TASK" --yolo --skip-trust`, "API key not valid"},
-	{"codex", "node:22-bookworm", "CODEX_API_KEY", "npm install -g @openai/codex@0.167.0",
+	{"codex", "public.ecr.aws/docker/library/node:22-bookworm", "CODEX_API_KEY", "npm install -g @openai/codex@0.167.0",
 		`codex exec --dangerously-bypass-approvals-and-sandbox "$TASK" < /dev/null`, "Incorrect API key"},
 }
 

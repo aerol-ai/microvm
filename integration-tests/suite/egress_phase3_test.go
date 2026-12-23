@@ -52,7 +52,7 @@ func TestEgressInspectRules(t *testing.T) {
 	rule := sdktypes.EgressRule{Host: "api.github.com", Inspect: true, Methods: []string{"GET"}, Paths: []string{"/repos/**"}}
 	sb := c.NewSandbox(t, sdktypes.CreateSandboxOptions{
 		Name:               harness.UniqueName(sc, t),
-		Image:              "python:3.12-alpine",
+		Image:              "public.ecr.aws/docker/library/python:3.12-alpine",
 		NetworkAllowOut:    []string{"api.github.com"},
 		NetworkEgressRules: []sdktypes.EgressRule{rule},
 	})
@@ -122,7 +122,7 @@ func TestEgressInjectCredential(t *testing.T) {
 	token := "Bearer aerolvm-itest-" + hex.EncodeToString(nonce)
 	sb := c.NewSandbox(t, sdktypes.CreateSandboxOptions{
 		Name:            harness.UniqueName(sc, t),
-		Image:           "python:3.12-alpine",
+		Image:           "public.ecr.aws/docker/library/python:3.12-alpine",
 		Env:             map[string]string{"TEST_TOKEN": token},
 		NetworkAllowOut: []string{"postman-echo.com"},
 		NetworkEgressRules: []sdktypes.EgressRule{{
@@ -158,7 +158,7 @@ func TestEgressBinariesRule(t *testing.T) {
 	pip := []string{"/usr/local/bin/pip"}
 	sb := c.NewSandbox(t, sdktypes.CreateSandboxOptions{
 		Name:            harness.UniqueName(sc, t),
-		Image:           "python:3.12-alpine",
+		Image:           "public.ecr.aws/docker/library/python:3.12-alpine",
 		Runtime:         "docker",
 		NetworkAllowOut: []string{"pypi.org", "files.pythonhosted.org"},
 		NetworkEgressRules: []sdktypes.EgressRule{

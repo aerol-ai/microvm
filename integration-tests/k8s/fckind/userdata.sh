@@ -71,7 +71,7 @@ for line in sys.stdin:
   # A worker that just joined has not reported its capacity yet: the
   # create waits for one that has.
   for i in $(seq 1 18); do
-    out=$(api -X POST http://127.0.0.1:$port/v1/sandboxes -d '{"runtime":"'"$runtime"'","image":"alpine:3.20","cpu":1,"memory_mb":512}')
+    out=$(api -X POST http://127.0.0.1:$port/v1/sandboxes -d '{"runtime":"'"$runtime"'","image":"public.ecr.aws/docker/library/alpine:3.20","cpu":1,"memory_mb":512}')
     id=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("id",""))' "$out" 2>/dev/null)
     [ -n "$id" ] && break
     grep -q "no worker placement target" <<<"$out" || break
@@ -185,7 +185,7 @@ spec:
       runtimeClassName: gvisor
       containers:
         - name: main
-          image: alpine:3.20
+          image: public.ecr.aws/docker/library/alpine:3.20
           command: ["sleep", "infinity"]
           resources: { limits: { cpu: "1", memory: 512Mi } }
 YAML
@@ -238,7 +238,7 @@ spec:
     spec:
       runtimeClassName: gvisor
       containers:
-        - { name: main, image: "busybox:1.36", command: ["sleep", "infinity"] }
+        - { name: main, image: "public.ecr.aws/docker/library/busybox:1.36", command: ["sleep", "infinity"] }
 YAML
 )"
   $kk -n dev wait --for=condition=Ready sandbox/web --timeout=180s 2>&1 | sed 's/^/FCK wait re-created: /'
@@ -248,7 +248,7 @@ YAML
   # public image for its ${IMAGE}.
   local up=890de53a4dd18e35313173e6dc34d9559b1a9733
   if curl -fsSL "https://raw.githubusercontent.com/kubernetes-sigs/agent-sandbox/$up/examples/hello-world-sandbox/hello-world.yaml" -o /root/hello-world.yaml; then
-    sed -i 's|\${IMAGE}|busybox:1.36|' /root/hello-world.yaml
+    sed -i 's|\${IMAGE}|public.ecr.aws/docker/library/busybox:1.36|' /root/hello-world.yaml
     say "upstream hello-world: $($kk -n dev apply -f /root/hello-world.yaml 2>&1 | tr '\n' ' ' | head -c 200)"
     $kk -n dev wait --for=condition=Ready sandbox/hello-world --timeout=180s 2>&1 | sed 's/^/FCK wait hello-world: /'
     say "hello-world delete: $($kk -n dev delete sandbox hello-world --timeout=120s 2>&1 | head -c 200)"
@@ -269,7 +269,7 @@ spec:
       runtimeClassName: gvisor
       containers:
         - name: main
-          image: python:3.12-alpine
+          image: public.ecr.aws/docker/library/python:3.12-alpine
           command: ["sleep", "infinity"]
 ---
 apiVersion: extensions.agents.x-k8s.io/v1beta1
@@ -328,7 +328,7 @@ spec:
     spec:
       runtimeClassName: runc
       containers:
-        - { name: main, image: "alpine:3.20" }
+        - { name: main, image: "public.ecr.aws/docker/library/alpine:3.20" }
 ---
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxWarmPool
@@ -342,7 +342,7 @@ spec:
   podTemplate:
     spec:
       containers:
-        - { name: main, image: "alpine:3.19" }
+        - { name: main, image: "public.ecr.aws/docker/library/alpine:3.19" }
 ---
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxWarmPool
@@ -415,7 +415,7 @@ YAML
   $kc port-forward svc/aerolvm-gateway $gp:21212 >/dev/null 2>&1 & gpf=$!
   sleep 3
   gapi() { curl -sS -m 30 -H "Authorization: Bearer $tok" "$@"; }
-  sid=$(gapi -X POST -H 'Content-Type: application/json' http://127.0.0.1:$gp/v1/sandboxes -d '{"image":"alpine:3.20"}' | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null)
+  sid=$(gapi -X POST -H 'Content-Type: application/json' http://127.0.0.1:$gp/v1/sandboxes -d '{"image":"public.ecr.aws/docker/library/alpine:3.20"}' | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null)
   fo=$(gapi -X POST -H 'Content-Type: application/json' http://127.0.0.1:$gp/v1/sandboxes/$sid/toolbox/process/execute -d '{"command":"mkfifo /tmp/pipe && ls -l /tmp/pipe"}' | head -c 200)
   local dl ul t1
   t1=$(date +%s)
@@ -507,7 +507,7 @@ proof_externalca() {
   create() { # prints the new sandbox's ID, or nothing
     local out id
     for i in $(seq 1 18); do
-      out=$(api -X POST http://127.0.0.1:$port/v1/sandboxes -d '{"runtime":"gvisor","image":"alpine:3.20","cpu":1,"memory_mb":256}')
+      out=$(api -X POST http://127.0.0.1:$port/v1/sandboxes -d '{"runtime":"gvisor","image":"public.ecr.aws/docker/library/alpine:3.20","cpu":1,"memory_mb":256}')
       id=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("id",""))' "$out" 2>/dev/null)
       [ -n "$id" ] && break
       sleep 10
@@ -863,7 +863,7 @@ fwd || { say "the API never answered"; finish; }
 api() { curl -sS -m 600 -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' "$@"; }
 say "health: $(api http://127.0.0.1:$port/health | head -c 300)"
 t0=$(date +%s%N)
-out=$(api -X POST http://127.0.0.1:$port/v1/sandboxes -d '{"runtime":"firecracker","image":"alpine:3.20","cpu":1,"memory_mb":512}')
+out=$(api -X POST http://127.0.0.1:$port/v1/sandboxes -d '{"runtime":"firecracker","image":"public.ecr.aws/docker/library/alpine:3.20","cpu":1,"memory_mb":512}')
 id=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("id",""))' "$out" 2>/dev/null)
 say "create (cold, image to disk): $(( ($(date +%s%N) - t0) / 1000000 )) ms: $(head -c 300 <<<"$out")"
 if [ -z "$id" ]; then

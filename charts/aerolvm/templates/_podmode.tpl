@@ -448,7 +448,9 @@ containers:
       {{- if not $toolbox.image }}
       # An upgrade changes this container's image in place, never this
       # env: sandboxd puts its own release version in the image's tag, so
-      # new sandbox pods get the toolboxd of the release that runs.
+      # new sandbox pods get the toolboxd of the release that runs. The
+      # chart's digest (image.digests) names this release's image, so it
+      # is dropped with the tag once the worker runs another release.
       - { name: SB_KUBEPOD_TOOLBOX_FOLLOW_VERSION, value: "true" }
       {{- end }}
       {{- $sp := $p.sandboxPods | default dict }}

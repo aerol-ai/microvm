@@ -369,7 +369,8 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 		if !has {
 			rootOverlay = false
 			d.logger.Warn("firecracker snapshot: the template's guest kept a read-only root, so its sandboxes cannot write outside /tmp; "+
-				"its disk holds an agent from before the writable root, or its kernel has no overlayfs. Delete and create the template again to give it the current agent",
+				"its disk holds an agent from before the writable root, or its kernel has no overlayfs. A disk built by an older release may also have no /etc/resolv.conf, "+
+				"so its sandboxes cannot resolve names. Delete and create the template again to give it the current agent",
 				"template_id", req.TemplateID)
 		}
 	}

@@ -56,7 +56,7 @@ nodes = {
     instance_type = "m6i.xlarge", volume_size_gb = 80
     extra_user_data = <<-EOT
       echo 'SB_CONTAINERD_POOL_ENABLED=true' | sudo tee -a /etc/sandboxd/sandboxd.env >/dev/null || true
-      echo 'SB_CONTAINERD_POOL_IMAGES=alpine:3.20' | sudo tee -a /etc/sandboxd/sandboxd.env >/dev/null || true
+      echo 'SB_CONTAINERD_POOL_IMAGES=public.ecr.aws/docker/library/alpine:3.20' | sudo tee -a /etc/sandboxd/sandboxd.env >/dev/null || true
       echo 'SB_CONTAINERD_POOL_DEPTH=8' | sudo tee -a /etc/sandboxd/sandboxd.env >/dev/null || true
       sudo systemctl restart sandboxd || true
     EOT

@@ -33,7 +33,7 @@ wait_ready
 wait_api
 say "$(kubectl -n "$NS" logs "$POD" -c worker | grep 'is XFS with project quotas' | head -1)"
 
-mk() { api /v1/sandboxes -X POST -d '{"image":"alpine:3.20","runtime":"gvisor","disk_gb":1}' | jq -r '.id // empty'; }
+mk() { api /v1/sandboxes -X POST -d '{"image":"public.ecr.aws/docker/library/alpine:3.20","runtime":"gvisor","disk_gb":1}' | jq -r '.id // empty'; }
 limited="$(mk)"; free="$(mk)"
 [[ -n "$limited" && -n "$free" ]] || { echo "s8: creates failed" >&2; exit 1; }
 say "sandboxes: limited $limited, unlimited $free"

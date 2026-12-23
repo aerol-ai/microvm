@@ -384,7 +384,8 @@ func (d *rolloutDriver) stage(ctx context.Context, r *RolloutRecord, n *RolloutN
 	req := UpgradeStepRequest{
 		RolloutID: r.ID, Step: UpgradeStepStage, Direction: upgradewire.DirectionUpgrade, Version: r.TargetVersion,
 		Files: nodeFiles(r.Files, n.Arch), FirecrackerFiles: nodeFirecrackerFiles(r.Files, n.Arch),
-		Source: r.Source, Term: d.host.term(), AllowUnversioned: r.AllowUnversioned,
+		SignedChecksums: signedChecksumsOf(r.Files),
+		Source:          r.Source, Term: d.host.term(), AllowUnversioned: r.AllowUnversioned,
 	}
 	if n.Tier == rolloutTierServer {
 		req.CacheFiles, req.FirecrackerCacheFiles = splitFirecracker(r.Files)
@@ -849,13 +850,14 @@ func (d *rolloutDriver) applyCall(ctx context.Context, r *RolloutRecord, n Rollo
 	req := UpgradeStepRequest{
 		RolloutID: r.ID, Step: UpgradeStepApply, Direction: r.Direction, Version: targetOf(r),
 		Files: nodeFiles(filesOf(r), n.Arch), FirecrackerFiles: nodeFirecrackerFiles(filesOf(r), n.Arch),
-		Source: r.Source, Op: op, Term: d.host.term(),
+		SignedChecksums: signedChecksumsOf(filesOf(r)),
+		Source:          r.Source, Op: op, Term: d.host.term(),
 		AllowUnversioned: r.AllowUnversioned, HealthTimeout: health.String(),
 	}
 	if len(req.Files) == 0 {
 		// No binaries (a rollback with no previous files): the node puts
 		// back its own *.prev files, the Firecracker ones among them.
-		req.Files, req.FirecrackerFiles = nil, nil
+		req.Files, req.FirecrackerFiles, req.SignedChecksums = nil, nil, nil
 	}
 	rolloutID := r.ID
 	return func() {
@@ -1278,8 +1280,17 @@ func stepFiles(req UpgradeStepRequest) map[string]string {
 
 // manualCommand is the one command an operator runs on a node with remote
 // upgrade off (§6.3, D15).
+//
+// It names the signed checksums with the files, so the files the command
+// downloads are the ones the rollout's signature covers.
 func manualCommand(req UpgradeStepRequest) string {
-	nr := nodeupgrade.Request{Version: req.Version, SHA256: req.Files, AllowUnversioned: req.AllowUnversioned}
+	files := cloneStringMap(req.Files)
+	if len(files) > 0 {
+		for name, sum := range req.SignedChecksums {
+			files[name] = sum
+		}
+	}
+	nr := nodeupgrade.Request{Version: req.Version, SHA256: files, AllowUnversioned: req.AllowUnversioned}
 	return "sudo sandboxd " + strings.Join(nr.Args(), " ")
 }
 

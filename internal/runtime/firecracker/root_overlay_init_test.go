@@ -132,8 +132,9 @@ func TestToolboxdInitRootOverlay(t *testing.T) {
 }
 
 // TestToolboxdInitRootOverlayBlockOrder: the move runs before anything
-// writes to the root (the resolv.conf install, the network setup) and
-// before the agent, and its argument is the one SnapshotTemplate passes.
+// writes to the root (the network setup) and before the agent, and its
+// argument is the one SnapshotTemplate passes. The resolvers are on the
+// disk as built (#1792), so the init writes none.
 func TestToolboxdInitRootOverlayBlockOrder(t *testing.T) {
 	script := string(toolboxdInitScript)
 	at := func(needle string) int {
@@ -152,7 +153,7 @@ func TestToolboxdInitRootOverlayBlockOrder(t *testing.T) {
 	move := at("/usr/local/bin/toolboxd --root-overlay \"/dev/$root_overlay\"")
 	firstMounts := at("\nmount_system\n")
 	if !(firstMounts < parse && parse < move && move < at("\nconfigure_network\n") &&
-		move < at("if [ -f /etc/toolboxd.resolv.conf ]") && move < at("exec /usr/local/bin/toolboxd\n")) {
-		t.Fatal("toolboxd-init.sh: the root move must follow the first mounts and precede the network, resolv.conf and the agent")
+		move < at("exec /usr/local/bin/toolboxd\n")) {
+		t.Fatal("toolboxd-init.sh: the root move must follow the first mounts and precede the network and the agent")
 	}
 }

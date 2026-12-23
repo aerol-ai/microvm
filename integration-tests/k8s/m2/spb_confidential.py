@@ -139,20 +139,24 @@ def expected_texts(sandbox_id, owner, digest, agent):
 
 
 def pinned_image(say):
-    """(image, digest) for an image pinned by digest: alpine:3.20's, read
-    with the skopeo sandboxd uses. (None, None) when it cannot be read."""
+    """(image, digest) for an image pinned by digest: IMAGE's, read with
+    the skopeo sandboxd uses, from the registry IMAGE names (ECR Public:
+    Docker Hub limits anonymous pulls, #1793). (None, None) when it cannot
+    be read."""
     if os.environ.get("SPB_PINNED_IMAGE"):
         image = os.environ["SPB_PINNED_IMAGE"]
         return image, image.split("@", 1)[1]
     skopeo = sandboxd_setting("SB_FIRECRACKER_SKOPEO_BIN") or "skopeo"
     try:
-        raw = subprocess.run([skopeo, "inspect", "--raw", "docker://docker.io/library/" + IMAGE],
+        raw = subprocess.run([skopeo, "inspect", "--raw", "docker://" + IMAGE],
                              capture_output=True, check=True, timeout=120).stdout
     except (OSError, subprocess.SubprocessError) as e:
         say("sandboxd-confidential: cannot read %s's digest: %s" % (IMAGE, e))
         return None, None
     digest = "sha256:" + hashlib.sha256(raw).hexdigest()
-    return "alpine@" + digest, digest
+    # The repository without the tag, so the pinned pull goes to the same
+    # registry.
+    return IMAGE.rsplit(":", 1)[0] + "@" + digest, digest
 
 
 def audit_record(sandbox_id, nonce):

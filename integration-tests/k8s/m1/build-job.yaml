@@ -136,7 +136,7 @@ spec:
             - { name: keys, mountPath: /keys }
       containers:
         - name: images
-          image: docker.io/moby/buildkit:v0.22.0
+          image: mirror.gcr.io/moby/buildkit:v0.22.0
           command: ["/bin/sh", "-c"]
           args:
             - |

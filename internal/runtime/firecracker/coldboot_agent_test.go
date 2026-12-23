@@ -1,9 +1,7 @@
 package firecracker
 
 import (
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -288,7 +286,7 @@ func TestColdBootInjectsTheHostResolvers(t *testing.T) {
 	for _, slot := range []*TapSlot{{GuestIP: "172.16.0.2", HostIP: "172.16.0.1", CIDR: "172.16.0.0/30"}, nil} {
 		var resolv *InjectFile
 		for _, f := range coldBootInjectFiles("/opt/aerolvm/toolboxd", "tok", slot) {
-			if f.GuestPath == guestResolvPath {
+			if f.GuestPath == guestResolvConfPath {
 				resolv = &f
 			}
 		}
@@ -312,78 +310,81 @@ func TestColdBootInjectsTheHostResolvers(t *testing.T) {
 	}
 }
 
-// TestToolboxdInitInstallsResolvConf runs the shim's name-resolution block
-// against a scratch /etc: it replaces the image's resolv.conf, including one
-// that is a symlink to nowhere, and leaves an image alone when nothing was
-// injected.
-func TestToolboxdInitInstallsResolvConf(t *testing.T) {
-	sh, err := exec.LookPath("sh")
-	if err != nil {
-		t.Skip("no sh")
-	}
-	script := string(toolboxdInitScript)
-	start := strings.Index(script, "if [ -f /etc/toolboxd.resolv.conf ]; then")
-	end := strings.Index(script[start:], "\nfi\n")
-	if start < 0 || end < 0 {
-		t.Fatal("toolboxd-init.sh has no resolv.conf block")
-	}
-	if strings.Index(script, "configure_network\n\n") > start || strings.Index(script, "exec /usr/local/bin/toolboxd") < start {
-		t.Fatal("the resolv.conf block must run after configure_network and before the agent")
-	}
-	block := script[start : start+end+len("\nfi\n")]
+// TestColdBootDiskHasResolvConfBeforeBoot is the #1792 regression guard. A
+// template's root stays read-only when its guest cannot move it onto the
+// overlay disk (SB_FIRECRACKER_TEMPLATE_OVERLAY_GB=0, a guest kernel without
+// overlayfs; and every template built on v0.7.7 or older). Nothing in such
+// a guest can write /etc/resolv.conf at boot, and alpine ships none, so musl
+// asked 127.0.0.1 and every name lookup failed with "bad address". So the
+// host's resolvers go on the disk as it is built, at the real path, and
+// replace an image's symlink there: the guest then has them whether or not
+// its root is writable, and a template's snapshot keeps them. A disk built
+// before this keeps what it has; such a template must be created again.
+func TestColdBootDiskHasResolvConfBeforeBoot(t *testing.T) {
+	old := guestResolvConf
+	t.Cleanup(func() { guestResolvConf = old })
+	const body = "search ec2.internal\nnameserver 10.0.0.2\n"
+	guestResolvConf = func() []byte { return []byte(body) }
 
-	run := func(t *testing.T, etc string) {
-		t.Helper()
-		cmd := exec.Command(sh, "-c", strings.ReplaceAll(block, "/etc/", etc+"/"))
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("resolv.conf block: %v\n%s", err, out)
+	// A template's disk is built with no slot and no token; a cold boot's
+	// with both. Both must carry the file.
+	for _, slot := range []*TapSlot{nil, {GuestIP: "172.16.0.2", HostIP: "172.16.0.1", CIDR: "172.16.0.0/30"}} {
+		var resolv *InjectFile
+		for _, f := range coldBootInjectFiles("/opt/aerolvm/toolboxd", "", slot) {
+			if f.GuestPath == "/etc/resolv.conf" {
+				resolv = &f
+			}
+		}
+		if resolv == nil {
+			t.Fatalf("slot %v: the disk has no /etc/resolv.conf before boot, so a read-only root has no DNS", slot)
+		}
+		if string(resolv.Content) != body || resolv.Mode != 0o644 || resolv.HostPath != "" {
+			t.Fatalf("slot %v: /etc/resolv.conf inject = %+v", slot, resolv)
+		}
+		if !resolv.ReplaceExisting {
+			t.Fatalf("slot %v: an image whose /etc/resolv.conf is a symlink would fail the build", slot)
 		}
 	}
-	read := func(t *testing.T, path string) string {
-		t.Helper()
-		b, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
+	// The agent's own files never replace what the image has: an image has
+	// no reason to put a symlink at their paths, so the build refuses one.
+	for _, f := range coldBootInjectFiles("/opt/aerolvm/toolboxd", "tok", nil) {
+		if f.ReplaceExisting && f.GuestPath != "/etc/resolv.conf" {
+			t.Fatalf("%s replaces what the image has at its path", f.GuestPath)
 		}
-		return string(b)
 	}
-	const injected = "search ec2.internal\nnameserver 10.0.0.2"
-
-	t.Run("image ships none", func(t *testing.T) {
-		etc := t.TempDir()
-		mustWrite(t, filepath.Join(etc, "toolboxd.resolv.conf"), injected) // no trailing newline
-		run(t, etc)
-		if got := read(t, filepath.Join(etc, "resolv.conf")); got != injected+"\n" {
-			t.Fatalf("resolv.conf = %q", got)
-		}
-	})
-	t.Run("image ships a dangling symlink", func(t *testing.T) {
-		etc := t.TempDir()
-		mustWrite(t, filepath.Join(etc, "toolboxd.resolv.conf"), injected+"\n")
-		if err := os.Symlink("../run/systemd/resolve/stub-resolv.conf", filepath.Join(etc, "resolv.conf")); err != nil {
-			t.Fatal(err)
-		}
-		run(t, etc)
-		if fi, err := os.Lstat(filepath.Join(etc, "resolv.conf")); err != nil || fi.Mode()&os.ModeSymlink != 0 {
-			t.Fatalf("resolv.conf is still a symlink: %v %v", fi, err)
-		}
-		if got := read(t, filepath.Join(etc, "resolv.conf")); got != injected+"\n" {
-			t.Fatalf("resolv.conf = %q", got)
-		}
-	})
-	t.Run("nothing injected", func(t *testing.T) {
-		etc := t.TempDir()
-		mustWrite(t, filepath.Join(etc, "resolv.conf"), "nameserver 1.1.1.1\n")
-		run(t, etc)
-		if got := read(t, filepath.Join(etc, "resolv.conf")); got != "nameserver 1.1.1.1\n" {
-			t.Fatalf("an image's resolv.conf was touched with nothing injected: %q", got)
-		}
-	})
 }
 
-func mustWrite(t *testing.T, path, body string) {
-	t.Helper()
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
+// TestInjectsResolvConf: the template build records whether its disk got
+// /etc/resolv.conf from this answer, so it must see the real inject list's
+// entry and nothing else.
+func TestInjectsResolvConf(t *testing.T) {
+	if !InjectsResolvConf(ColdBootInjectFiles("/opt/aerolvm/toolboxd", "", nil)) {
+		t.Fatal("a template disk's files put /etc/resolv.conf on it, but InjectsResolvConf says no")
+	}
+	if InjectsResolvConf(coldBootAgentFiles("/opt/aerolvm/toolboxd")) {
+		t.Fatal("the agent's files alone have no /etc/resolv.conf")
+	}
+	if InjectsResolvConf([]InjectFile{{GuestPath: guestResolvPath}}) {
+		t.Fatal("the old /etc/toolboxd.resolv.conf is not /etc/resolv.conf")
+	}
+	if InjectsResolvConf(nil) {
+		t.Fatal("no files put nothing on the disk")
+	}
+}
+
+// TestToolboxdInitLeavesResolvConfToTheDisk: the guest's init no longer
+// writes /etc/resolv.conf. The disk already has it; on a read-only root the
+// write only failed. On a writable one it put the host's file back at
+// every boot, so a change the tenant made was lost at each stop and start;
+// now the change stays, as any other file on the disk does.
+func TestToolboxdInitLeavesResolvConfToTheDisk(t *testing.T) {
+	for i, line := range strings.Split(string(toolboxdInitScript), "\n") {
+		code := strings.TrimSpace(line)
+		if strings.HasPrefix(code, "#") {
+			continue
+		}
+		if strings.Contains(code, "resolv.conf") {
+			t.Fatalf("toolboxd-init.sh line %d touches resolv.conf: %s", i+1, code)
+		}
 	}
 }

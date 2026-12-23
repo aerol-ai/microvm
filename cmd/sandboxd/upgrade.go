@@ -30,8 +30,11 @@ const upgradeSubcommand = "upgrade"
 const upgradeUsage = `usage: sandboxd upgrade node <version> --sha256 <file>=<hash> [--sha256 <file>=<hash>]...
                              [--from <dir>] [--rollback] [--op <id>] [-o text|json]
 
-Replaces this node's sandboxd, toolboxd and caddy with <version>'s. Each file
-is checked against its SHA-256 before anything stops. sandboxd is stopped
+Replaces this node's sandboxd, toolboxd and caddy with <version>'s. First the
+release's checksums.txt and checksums.txt.sig are read from --from or the
+release URL, and the signature is checked with the release key built into
+this sandboxd: each --sha256 must be the hash that signed file gives. Then
+each file is checked against its SHA-256 before anything stops. sandboxd is stopped
 (Firecracker VMs and mount helpers keep running), the database is backed up,
 the files are swapped with the old ones kept as *.prev, and sandboxd is
 started and waited on until it reports <version>. If it does not come up, the
@@ -57,6 +60,9 @@ node's own build: it is kept, with the other file of its pair, and named.
                            the *.prev files the last upgrade kept
   --allow-unversioned      allow a dev or test build whose version is not a
                            release tag (the downgrade check cannot order it)
+  --allow-unsigned         install files no release signature covers (dev and
+                           test builds); only this command takes it, never an
+                           upgrade sent over the API
   --skip-host-apply        the host setup of <version> is already applied
                            (install.sh passes this)
   --op <id>                the operation ID; a repeated ID answers with what
@@ -127,6 +133,7 @@ func parseUpgradeArgs(args []string) (req nodeupgrade.Request, envFile, output s
 	fs.StringVar(&req.From, "from", "", "")
 	fs.BoolVar(&req.Rollback, "rollback", false, "")
 	fs.BoolVar(&req.AllowUnversioned, "allow-unversioned", false, "")
+	fs.BoolVar(&req.AllowUnsigned, "allow-unsigned", false, "")
 	fs.BoolVar(&req.SkipHostApply, "skip-host-apply", false, "")
 	fs.StringVar(&req.Op, "op", "", "")
 	fs.DurationVar(&req.HealthTimeout, "health-timeout", 0, "")
