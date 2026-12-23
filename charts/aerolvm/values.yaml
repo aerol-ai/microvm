@@ -65,6 +65,14 @@ image:
   # Empty: the chart's appVersion. Use a digest-pinned tag in production.
   tag: ""
   pullPolicy: IfNotPresent
+  # Each release image's digest in ghcr.io/aerol-ai, by image name. The
+  # release workflow writes them here when it packages the chart, so a
+  # chart from a release runs its images, the operator's included, by tag
+  # and digest: a tag moved later changes nothing. A chart from a clone has
+  # none. Used only while registry is ghcr.io/aerol-ai and tag is empty: a
+  # mirror's copy can have another digest, and a tag you set names other
+  # images.
+  digests: {}
 
 # The API token every client sends (Authorization: Bearer). Empty makes one
 # on first install and keeps it across upgrades; or name a Secret you made,

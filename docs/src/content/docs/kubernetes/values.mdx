@@ -15,6 +15,7 @@ Set these with `--set` or a values file (`-f values.yaml`). The chart's own [`va
 | `image.registry` | Where the [five images](/kubernetes/#images) come from. Point it at your mirror. | `ghcr.io/aerol-ai` |
 | `image.tag` | The image version. In cluster mode, the operator's image; set `cluster.version` to the same value. Use a digest-pinned tag in production. | The chart's `appVersion` |
 | `image.pullPolicy` | The pull policy for every AerolVM container. | `IfNotPresent` |
+| `image.digests` | Each image's digest, by image name. A chart from a release has them, so it runs its images by tag and digest, and a tag moved later changes nothing. Used only while `image.registry` is `ghcr.io/aerol-ai` and `image.tag` is empty: a mirror's copy can have another digest. Leave it as the release wrote it. | Set by the release; empty in a clone |
 | `apiToken.existingSecret` | Single mode: your own token Secret (key `SB_PAT_TOKEN`), instead of the one the chart makes. | none |
 | `identity.enabled` | Turn on AerolVM's own [API tokens](/cli/#manage-api-tokens) on every node: the worker in single mode; servers, gateways and workers in cluster mode. A [read-only scrape token](/kubernetes/operations/#use-a-read-only-scrape-token) needs it. A pod reads it when it is made, so set it at install. | `false` |
 | `identity.tokenMaxTTL` | The longest an API token may last, on every node, such as `2160h` (90 days). The leader's value binds every token write. | sandboxd's: 365 days, 90 in enterprise mode |

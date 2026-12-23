@@ -719,9 +719,10 @@ jobs:
   # appVersion is set to the tag at packaging, so the published chart always
   # runs its own release's images, even when Chart.yaml lags (v0.7.2 and
   # v0.7.3 shipped Chart.yaml on v0.7.1). Signed and attested like the images.
-  # It waits for the release key's signatures: the operator it installs
-  # checks the release's signed image list before it runs anything, and
-  # before attach-release-signatures there is none.
+  # It names the images by digest too (values.yaml image.digests), and it
+  # waits for the release key's signatures: the operator it installs checks
+  # the release's signed image list before it runs anything, and before
+  # attach-release-signatures there is none.
   chart:
     name: Helm chart
     needs: [images, sign-rootd, attach-release-signatures]
@@ -758,6 +759,43 @@ jobs:
           sed -i 's/^privilegeMode: auto$/privilegeMode: single/' charts/aerolvm/values.yaml
           grep -qx 'privilegeMode: single' charts/aerolvm/values.yaml
           echo "::warning::this release's aerolvm-rootd is unsigned, so its chart's default privilegeMode is single, not auto"
+
+      # The digests the images job pushed and signed, which the signed image
+      # list names too, so the published chart runs its images by digest:
+      # the operator's above all, which nothing else pins. The chart uses
+      # them only for ghcr.io/aerol-ai and its own tag (_helpers.tpl).
+      - name: Write the image digests into the chart
+        env:
+          AEROLVM_DIGEST: ${{ needs.images.outputs.aerolvm }}
+          RUNTIME_DIGEST: ${{ needs.images.outputs.aerolvm-runtime }}
+          EDGE_DIGEST: ${{ needs.images.outputs.aerolvm-edge }}
+          OPERATOR_DIGEST: ${{ needs.images.outputs.aerolvm-operator }}
+          NETPROBE_DIGEST: ${{ needs.images.outputs.aerolvm-netprobe }}
+        run: |
+          for d in "$AEROLVM_DIGEST" "$RUNTIME_DIGEST" "$EDGE_DIGEST" "$OPERATOR_DIGEST" "$NETPROBE_DIGEST"; do
+            if [[ ! "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::the images job handed an image digest that is not sha256:<64 hex>: '$d'"
+              exit 1
+            fi
+          done
+          if [[ "$(grep -cx '  digests: {}' charts/aerolvm/values.yaml)" != 1 ]]; then
+            echo "::error::charts/aerolvm/values.yaml must have exactly one line '  digests: {}' (image.digests) for this step to fill"
+            exit 1
+          fi
+          awk '
+            $0 == "  digests: {}" {
+              print "  digests:"
+              print "    aerolvm: " ENVIRON["AEROLVM_DIGEST"]
+              print "    aerolvm-runtime: " ENVIRON["RUNTIME_DIGEST"]
+              print "    aerolvm-edge: " ENVIRON["EDGE_DIGEST"]
+              print "    aerolvm-operator: " ENVIRON["OPERATOR_DIGEST"]
+              print "    aerolvm-netprobe: " ENVIRON["NETPROBE_DIGEST"]
+              next
+            }
+            { print }
+          ' charts/aerolvm/values.yaml > values.stamped
+          mv values.stamped charts/aerolvm/values.yaml
+          grep -qx "    aerolvm-operator: $OPERATOR_DIGEST" charts/aerolvm/values.yaml
 
       - name: Package and push
         env:
