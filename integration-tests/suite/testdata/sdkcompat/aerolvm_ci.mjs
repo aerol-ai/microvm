@@ -4,7 +4,7 @@
 const { MicroVM } = await import(process.env.SDK_PATH);
 const must = (c, m) => { if (!c) { console.error("FAIL:", m); process.exit(1); } console.log("ok:", m); };
 const client = new MicroVM();
-const opts = process.env.CI_MODULE ? { runtime: "wasm", moduleRef: process.env.CI_MODULE } : { image: process.env.CI_IMAGE || "python:3.12-slim" };
+const opts = process.env.CI_MODULE ? { runtime: "wasm", moduleRef: process.env.CI_MODULE } : { image: process.env.CI_IMAGE || "public.ecr.aws/docker/library/python:3.12-slim" };
 const sb = await client.create(opts);
 try {
   await sb.runCode("x = 5");

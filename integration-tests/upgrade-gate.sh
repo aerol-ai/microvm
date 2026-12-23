@@ -122,9 +122,9 @@ DB=/var/lib/sandboxd/state.db
 for ip in "${IPS[@]}"; do on_node "$ip" "command -v sqlite3 >/dev/null || sudo apt-get install -y -q sqlite3 >/dev/null 2>&1" || true; done
 
 step "3/6 seed snapshots (2 registered + 1 committed) + a legacy alias"
-api -X POST "$BASE/v1/snapshots" -d '{"name":"upg-img-a","image":"alpine:3.20"}' >/dev/null; echo "  registered upg-img-a"
-api -X POST "$BASE/v1/snapshots" -d '{"name":"upg-img-b","image":"alpine:3.20"}' >/dev/null; echo "  registered upg-img-b"
-SB="$(api -X POST "$BASE/v1/sandboxes" -d '{"name":"upg-seed","image":"alpine:3.20"}')"
+api -X POST "$BASE/v1/snapshots" -d '{"name":"upg-img-a","image":"'"$AEROL_TEST_IMAGE"'"}' >/dev/null; echo "  registered upg-img-a"
+api -X POST "$BASE/v1/snapshots" -d '{"name":"upg-img-b","image":"'"$AEROL_TEST_IMAGE"'"}' >/dev/null; echo "  registered upg-img-b"
+SB="$(api -X POST "$BASE/v1/sandboxes" -d '{"name":"upg-seed","image":"'"$AEROL_TEST_IMAGE"'"}')"
 ID="$(jq -r '.id // empty' <<<"$SB")"
 [[ -n "$ID" ]] || die "seed sandbox create returned no id"
 for _ in $(seq 1 40); do
@@ -176,7 +176,7 @@ elif [[ "$UPGRADE_NODE" == 1 ]]; then
   done
   # A container sandbox from before the upgrade: it must keep running, with
   # the same ID, through every node's sandboxd restart (§6.4).
-  KEEP_SB="$(api -X POST "$BASE/v1/sandboxes" -d '{"name":"upg-node-keep","image":"alpine:3.20"}')"
+  KEEP_SB="$(api -X POST "$BASE/v1/sandboxes" -d '{"name":"upg-node-keep","image":"'"$AEROL_TEST_IMAGE"'"}')"
   KEEP_ID="$(jq -r '.id // empty' <<<"$KEEP_SB")"
   [[ -n "$KEEP_ID" ]] || die "keep sandbox create returned no id: $KEEP_SB"
   for _ in $(seq 1 40); do

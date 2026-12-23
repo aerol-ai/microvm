@@ -142,7 +142,7 @@ func TestEgressLearnThenLock(t *testing.T) {
 	c := client(t)
 	sb := c.NewSandbox(t, sdktypes.CreateSandboxOptions{
 		Name:              harness.UniqueName(sc, t),
-		Image:             "python:3.12-alpine",
+		Image:             "public.ecr.aws/docker/library/python:3.12-alpine",
 		NetworkEgressMode: sdktypes.NetworkEgressModeLearn,
 	})
 	waitRunning(t, sb)
@@ -209,12 +209,12 @@ func runBuiltinProfile(t *testing.T, profile, image, cmd string) {
 
 func TestEgressBuiltinPypi(t *testing.T) {
 	harness.Require(t, sc, "UC-193")
-	runBuiltinProfile(t, "builtin:pypi", "python:3.12-alpine", "pip install --no-cache-dir -q requests")
+	runBuiltinProfile(t, "builtin:pypi", "public.ecr.aws/docker/library/python:3.12-alpine", "pip install --no-cache-dir -q requests")
 }
 
 func TestEgressBuiltinNpm(t *testing.T) {
 	harness.Require(t, sc, "UC-194")
-	runBuiltinProfile(t, "builtin:npm", "node:22-slim", "cd /tmp && npm install --no-audit --no-fund left-pad")
+	runBuiltinProfile(t, "builtin:npm", "public.ecr.aws/docker/library/node:22-slim", "cd /tmp && npm install --no-audit --no-fund left-pad")
 }
 
 func TestEgressBuiltinGithub(t *testing.T) {
@@ -224,25 +224,25 @@ func TestEgressBuiltinGithub(t *testing.T) {
 
 func TestEgressBuiltinHuggingface(t *testing.T) {
 	harness.Require(t, sc, "UC-196")
-	runBuiltinProfile(t, "builtin:huggingface", "alpine:3.20",
+	runBuiltinProfile(t, "builtin:huggingface", harness.DefaultImage,
 		"wget -q -O /tmp/config.json https://huggingface.co/openai-community/gpt2/resolve/main/config.json")
 }
 
 func TestEgressBuiltinGolangProxy(t *testing.T) {
 	harness.Require(t, sc, "UC-197")
-	runBuiltinProfile(t, "builtin:golang-proxy", "golang:1.23-alpine",
+	runBuiltinProfile(t, "builtin:golang-proxy", "public.ecr.aws/docker/library/golang:1.23-alpine",
 		"cd /tmp && go mod init x >/dev/null 2>&1; go mod download golang.org/x/text@v0.14.0")
 }
 
 func TestEgressBuiltinCrates(t *testing.T) {
 	harness.Require(t, sc, "UC-198")
-	runBuiltinProfile(t, "builtin:crates", "rust:1-alpine",
+	runBuiltinProfile(t, "builtin:crates", "public.ecr.aws/docker/library/rust:1-alpine",
 		`cd /tmp && cargo new -q c && cd c && echo 'itoa = "1"' >> Cargo.toml && cargo fetch -q`)
 }
 
 func TestEgressBuiltinAptUbuntu(t *testing.T) {
 	harness.Require(t, sc, "UC-199")
-	runBuiltinProfile(t, "builtin:apt-ubuntu", "ubuntu:24.04", "apt-get update -qq && cd /tmp && apt-get download -qq hello")
+	runBuiltinProfile(t, "builtin:apt-ubuntu", "public.ecr.aws/docker/library/ubuntu:24.04", "apt-get update -qq && cd /tmp && apt-get download -qq hello")
 }
 
 // crane stands in for docker pull, which would need Docker in Docker.

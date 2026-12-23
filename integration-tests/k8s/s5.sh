@@ -35,7 +35,7 @@ ttl="$(jq -r .ttl "$sd/run.tfvars.json")"
 mk_sandboxes() {
   local i
   for i in $(seq 1 "$1"); do
-    api /v1/sandboxes -X POST -d '{"image":"alpine:3.20","runtime":"gvisor","cpu":0.1,"memory_mb":64}' | jq -r '.id' >/dev/null
+    api /v1/sandboxes -X POST -d '{"image":"public.ecr.aws/docker/library/alpine:3.20","runtime":"gvisor","cpu":0.1,"memory_mb":64}' | jq -r '.id' >/dev/null
   done
   say "sandboxes on the worker: $(api /v1/sandboxes | jq length)"
 }

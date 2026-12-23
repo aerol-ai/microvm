@@ -48,7 +48,7 @@
 #                                  # runs). Unset, the cache dies with the
 #                                  # build container, as it always did.
 #   AEROL_K8S_GO_IMAGE=<ref> ...   # the golang image that builds sandboxd
-#                                  # (default golang:1.26; CI pins it to a
+#                                  # (default public.ecr.aws/docker/library/golang:1.26; CI pins it to a
 #                                  # digest)
 #
 # Needs Docker, kind, kubectl and Helm 3.8 or later (HELM names another).
@@ -96,7 +96,7 @@ tag="dev"
 [[ "$mode" == cluster || "$privilege" == split ]] && tag="${AEROL_K8S_VERSION:-v0.0.0-dev.1}"
 ldflags="-X github.com/aerol-ai/microvm/internal/version.Version=$tag"
 # test.yml reads this default to pull and pin the image: keep the form.
-go_image="${AEROL_K8S_GO_IMAGE:-golang:1.26}"
+go_image="${AEROL_K8S_GO_IMAGE:-public.ecr.aws/docker/library/golang:1.26}"
 # Docker takes a bare name in -v as a named volume, not a folder, and this
 # script runs from the repository root, not the caller's folder.
 gocache="${AEROL_K8S_GOCACHE:-}"

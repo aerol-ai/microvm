@@ -1661,7 +1661,12 @@ run_one() {
   # the fleet control plane are prod-only side effects we always neutralize.
   # privilege_mode single, whatever config/cluster.yml says: these builds
   # carry an aerolvm-rootd no release key signed, which split refuses at
-  # bootstrap (safety/run_privilege_mode_test.go).
+  # bootstrap (safety/run_privilege_mode_test.go). A warm pool that is on
+  # waits with the suite's own image (AEROL_TEST_IMAGE, from ECR Public):
+  # with no images named, sandboxd waits with alpine:3.20 from Docker Hub,
+  # which limits anonymous pulls, and the suite's creates would miss the
+  # pool (#1793). A pool that is off is left as it is, so the nodes' user
+  # data does not change.
   yq '.auto_import.enabled = false
       | .fleet_control_plane.enabled = false
       | .privilege_mode = "single"
@@ -1670,10 +1675,12 @@ run_one() {
       | .wasm.pool.depth_default = '"$wasm_pool_depth"'
       | .docker.pool.enabled = '"$caps_docker_pool"'
       | .docker.pool.depth = '"$docker_pool_depth"'
+      | with(select('"$caps_docker_pool"'); .docker.pool.images = ["'"$AEROL_TEST_IMAGE"'"])
       | .docker.netns_pool.enabled = '"$caps_docker_netns_pool"'
       | .docker.netns_pool.depth = '"$docker_netns_pool_depth"'
       | .containerd.pool.enabled = '"$caps_containerd_pool"'
       | .containerd.pool.depth = '"$containerd_pool_depth"'
+      | with(select('"$caps_containerd_pool"'); .containerd.pool.images = ["'"$AEROL_TEST_IMAGE"'"])
       | .container_engine = "'"$container_engine"'"
       | .platform_volumes.enabled = '"$caps_platform_volumes"'
       | .platform_volumes.backend = "s3"

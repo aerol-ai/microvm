@@ -7,7 +7,7 @@
 #   n1.sh <name> [first|rest]   # writes .state/<name>/n1-<part>-report.txt
 #   cluster.sh down <name>
 #
-# The same sandbox on both sides: alpine:3.20 asleep under gVisor, 0.1 CPU,
+# The same sandbox on both sides: public.ecr.aws/docker/library/alpine:3.20 asleep under gVisor, 0.1 CPU,
 # 64 MB. Phases: cold creates (no warm pool), warm creates (a pool of 5), and
 # a burst of 20 against a pool of 5; plus how many Kubernetes API writes each
 # side makes, counted with watches. "rest" runs what the first run left:
@@ -23,7 +23,7 @@ BURST=20
 
 name="${1:?usage: n1.sh <name> [first|rest]}"
 part="${2:-first}"
-IMAGES=(python:3.12-slim node:22-alpine)
+IMAGES=(public.ecr.aws/docker/library/python:3.12-slim public.ecr.aws/docker/library/node:22-alpine)
 lib_init "$name" "n1-$part-report.txt"
 read -r -a nodes <<<"$(kubectl get nodes -l aerolvm.io/pool=phase0 -o jsonpath='{.items[*].metadata.name}')"
 [[ ${#nodes[@]} -ge 2 ]] || { echo "n1: needs two worker machines (cluster.sh up --workers 2)" >&2; exit 1; }

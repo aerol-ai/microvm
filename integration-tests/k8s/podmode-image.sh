@@ -7,7 +7,7 @@
 # with what pod mode runs and nothing else: sandboxd (in a golang
 # container, as scripts/k8s-dev.sh builds it, for its glibc) and toolboxd,
 # at the release image's paths. AEROL_PODMODE_GO_IMAGE names the golang
-# image (default golang:1.26), run for the kind node's platform.
+# image (default public.ecr.aws/docker/library/golang:1.26), run for the kind node's platform.
 # Needs ROOT and cluster set.
 # shellcheck shell=bash
 : "${ROOT:?}" "${cluster:?}"
@@ -30,10 +30,10 @@ else
   docker run --rm --platform "linux/$arch" --user "$(id -u):$(id -g)" -e HOME=/tmp -e GOPATH=/tmp/go -e GOMODCACHE=/go/pkg/mod \
     -e GOCACHE=/tmp/go-build -e GOTOOLCHAIN=auto -e CGO_ENABLED=1 \
     -v "$ROOT":/src -v "$(go env GOMODCACHE)":/go/pkg/mod -v "$dist/go-build":/tmp/go-build -v "$dist/image":/out -w /src \
-    "${AEROL_PODMODE_GO_IMAGE:-golang:1.26}" go build -buildvcs=false -trimpath -o /out/sandboxd ./cmd/sandboxd
+    "${AEROL_PODMODE_GO_IMAGE:-public.ecr.aws/docker/library/golang:1.26}" go build -buildvcs=false -trimpath -o /out/sandboxd ./cmd/sandboxd
   # The release image's base and paths (packaging/images/aerolvm.Dockerfile).
   cat >"$dist/image/Dockerfile" <<'EOF'
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM public.ecr.aws/docker/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 COPY sandboxd toolboxd /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/sandboxd"]
 EOF

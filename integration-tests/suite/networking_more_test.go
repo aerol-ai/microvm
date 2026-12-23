@@ -22,7 +22,7 @@ import (
 func httpServerSandbox(t *testing.T, c *harness.Client) *microvm.Sandbox {
 	t.Helper()
 	sb := c.NewSandbox(t, sdktypes.CreateSandboxOptions{
-		Image:            "python:3.12-alpine",
+		Image:            "public.ecr.aws/docker/library/python:3.12-alpine",
 		Name:             harness.UniqueName(sc, t),
 		ContainerCommand: []string{"python3", "-m", "http.server", "8080"},
 	})
@@ -38,7 +38,7 @@ func privateHTTPServerSandbox(t *testing.T, c *harness.Client) *microvm.Sandbox 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	sb, err := c.SDK().Create(ctx, sdktypes.CreateSandboxOptions{
-		Image:            "python:3.12-alpine",
+		Image:            "public.ecr.aws/docker/library/python:3.12-alpine",
 		Name:             harness.UniqueName(sc, t),
 		ContainerCommand: []string{"python3", "-m", "http.server", "8080"},
 	})
@@ -234,7 +234,7 @@ func TestL4RawTCPReachable(t *testing.T) {
 	c := client(t)
 	// nc listening on 9000 so the raw TCP route has something to accept.
 	sb := c.NewSandbox(t, sdktypes.CreateSandboxOptions{
-		Image:            "alpine:3.20",
+		Image:            harness.DefaultImage,
 		Name:             harness.UniqueName(sc, t),
 		ContainerCommand: []string{"sh", "-c", "while true; do echo hi | nc -l -p 9000; done"},
 	})

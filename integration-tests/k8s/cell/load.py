@@ -103,7 +103,7 @@ def main():
     p.add_argument("--url", required=True)
     p.add_argument("--token-file", required=True)
     p.add_argument("--count", type=int, default=50)
-    p.add_argument("--image", default="alpine:3.20")
+    p.add_argument("--image", default="public.ecr.aws/docker/library/alpine:3.20")
     p.add_argument("--deadline", type=float, default=180)
     p.add_argument("--spread", type=float, default=0, help="seconds over which the creates start")
     p.add_argument("--run", default=uuid.uuid4().hex[:8])

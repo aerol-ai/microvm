@@ -56,7 +56,7 @@ ssh -i ~/.ssh/suman-saurabh-aws.pem ubuntu@$IP \
 ### 3. Seed snapshots + aliases (operator namespace, owner_ref = "")
 
 Use the Go SDK or the API. Create a mix so the rebuild has rows to carry:
-- 2–3 image-registered snapshots (`RegisterSnapshot{Name, Image: "alpine:3.20"}`)
+- 2–3 image-registered snapshots (`RegisterSnapshot{Name, Image: AEROL_TEST_IMAGE}`, the ECR Public alpine:3.20)
 - 1–2 committed snapshots (`CreateSnapshot(sandboxID, name)` on a running sandbox)
 - at least one alias (register a snapshot under a second name, if the API path
   you use creates an alias row)

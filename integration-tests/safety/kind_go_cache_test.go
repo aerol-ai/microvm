@@ -104,7 +104,7 @@ func dockerRunImage(args []string) string {
 }
 
 func TestK8sDevKeepsTheGoCacheOnlyWhenAsked(t *testing.T) {
-	pinned := "golang:1.26@sha256:" + strings.Repeat("ab", 32)
+	pinned := "public.ecr.aws/docker/library/golang:1.26@sha256:" + strings.Repeat("ab", 32)
 	cacheDir := filepath.Join(t.TempDir(), "not-yet", "go-build")
 	for _, tc := range []struct {
 		name      string
@@ -115,7 +115,7 @@ func TestK8sDevKeepsTheGoCacheOnlyWhenAsked(t *testing.T) {
 		wantErr   string
 	}{
 		// As it always was: the cache is the container's own.
-		{name: "unset", wantCode: 97, wantImage: "golang:1.26"},
+		{name: "unset", wantCode: 97, wantImage: "public.ecr.aws/docker/library/golang:1.26"},
 		{
 			name:      "a folder",
 			env:       []string{"AEROL_K8S_GOCACHE=" + cacheDir, "AEROL_K8S_GO_IMAGE=" + pinned},

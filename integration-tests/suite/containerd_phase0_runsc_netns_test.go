@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/integration-tests/suite/harness"
 	"github.com/aerol-ai/microvm/internal/config"
 	cntr "github.com/aerol-ai/microvm/internal/runtime/containerd"
 	"github.com/aerol-ai/microvm/pkg/docker/netrules"
@@ -67,7 +68,7 @@ func TestContainerdPhase0RunscNetnsProof(t *testing.T) {
 
 	sandboxID := "phase0-runsc-" + time.Now().UTC().Format("150405")
 	state, err := d.Create(ctx, models.CreateSandboxRequest{
-		Image:            "alpine:3.20",
+		Image:            harness.DefaultImage,
 		Runtime:          models.RuntimeGvisor,
 		ContainerCommand: []string{"sleep", "300"},
 	}, sandboxID, "runsc-token", nil)
