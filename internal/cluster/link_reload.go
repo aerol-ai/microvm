@@ -91,6 +91,17 @@ func (w *orchestratorFileWatch) check() {
 	if w.logger != nil {
 		w.logger.Info("cluster link: orchestrator file reloaded",
 			"path", w.path, "endpoints", f.Endpoints, "added", added, "removed", removed)
+		logUnknownOrchestratorFields(w.logger, w.path, f)
+	}
+}
+
+// logUnknownOrchestratorFields says once per file read which of its fields
+// this build skipped (config.ParseOrchestratorFile): a newer operator
+// wrote it, and this gateway runs without what the field asks for.
+func logUnknownOrchestratorFields(logger *slog.Logger, path string, f config.OrchestratorFile) {
+	if logger != nil && len(f.Unknown) > 0 {
+		logger.Warn("cluster link: the orchestrator file has fields this build does not know; skipped them",
+			"path", path, "fields", f.Unknown)
 	}
 }
 

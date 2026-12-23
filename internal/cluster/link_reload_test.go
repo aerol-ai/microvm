@@ -1,14 +1,18 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/internal/config"
 )
 
 // SetEndpoints moves the links with no restart: a new endpoint is dialed,
@@ -53,6 +57,30 @@ func TestLinkClientSetEndpoints(t *testing.T) {
 
 // The watcher takes a changed good file, refuses a bad or missing one and
 // keeps the last good one, and counts each bad file once.
+// A newer operator's file, with a field this build does not know, is
+// applied, and the skipped field is logged (BYOC M1 review, wiring P3).
+func TestOrchestratorFileWatchSkipsUnknownFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "orchestrator.json")
+	if err := os.WriteFile(path, []byte(`{"endpoints":["a.example:443"],"cell_name":"c-1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	var applied []string
+	w := &orchestratorFileWatch{
+		path:   path,
+		apply:  func(eps []string) (int, int) { applied = eps; return len(eps), 0 },
+		logger: slog.New(slog.NewTextHandler(&out, nil)),
+	}
+	w.check()
+	if !slices.Equal(applied, []string{"a.example:443"}) {
+		t.Fatalf("applied %v", applied)
+	}
+	if !strings.Contains(out.String(), "fields this build does not know") || !strings.Contains(out.String(), "cell_name") {
+		t.Fatalf("log:\n%s", out.String())
+	}
+	logUnknownOrchestratorFields(nil, path, config.OrchestratorFile{Unknown: []string{"x"}}) // no logger: no panic
+}
+
 func TestOrchestratorFileWatch(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "orchestrator.json")
 	write := func(s string) {

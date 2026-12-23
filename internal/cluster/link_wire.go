@@ -318,6 +318,7 @@ func (a *Agent) startAgentLink(cfg config.Config, ct *ClusterTLS) error {
 		if err != nil {
 			return err
 		}
+		logUnknownOrchestratorFields(a.logger, cfg.ClusterOrchestratorFile, f)
 		policy, err := newLinkRelayPolicy(a.nodeID, cfg.ClusterInternalListenAddr, a.gossip.lookupMember)
 		if err != nil {
 			return err

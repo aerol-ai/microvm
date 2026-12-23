@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -179,6 +180,16 @@ func TestValidateLinkConfig(t *testing.T) {
 		{name: "entry on the gossip port",
 			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: "0.0.0.0:7001", GossipBindAddr: "0.0.0.0:7001"},
 			wantErr: "uses the port of SB_GOSSIP_BIND_ADDR"},
+		// BYOC M1 review, wiring P3: the API port and the join port too.
+		{name: "link listener on the join port",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterLinkListenAddr: "0.0.0.0:7003", ClusterJoinListenAddr: "0.0.0.0:7003"},
+			wantErr: "uses the port of SB_CLUSTER_JOIN_LISTEN_ADDR"},
+		{name: "link listener on the API port",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterLinkListenAddr: "0.0.0.0:21212", APIPort: 21212},
+			wantErr: "uses the port of SB_API_PORT"},
+		{name: "entry on the API port",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: "0.0.0.0:21212", APIPort: 21212},
+			wantErr: "uses the port of SB_API_PORT"},
 		{name: "worker entry setting may share a port: a worker serves no entry",
 			cfg: Config{EnableCluster: true, NodeRole: NodeRoleWorker, ClusterOrchestratorRemote: true, ClusterLinkEntryListenAddr: "0.0.0.0:7001", GossipBindAddr: "0.0.0.0:7001"}},
 		{name: "orchestrator node serving no sandbox routes",
@@ -225,7 +236,6 @@ func TestParseOrchestratorFile(t *testing.T) {
 	}
 	for _, bad := range []struct{ body, want string }{
 		{`not json`, "orchestrator file"},
-		{`{"endpoints":["a:443"],"extra":1}`, "unknown field"},
 		{`{}`, "no endpoints"},
 		{`{"endpoints":["a"]}`, "not host:port"},
 		{`{"endpoints":[":443"]}`, "not host:port"},
@@ -237,6 +247,18 @@ func TestParseOrchestratorFile(t *testing.T) {
 		if _, err := ParseOrchestratorFile([]byte(bad.body)); err == nil || !strings.Contains(err.Error(), bad.want) {
 			t.Errorf("parse %s = %v, want %q", bad.body, err, bad.want)
 		}
+	}
+	// A newer operator's field is skipped and named; a misspelt
+	// "endpoints" still leaves the file with none (BYOC M1 review, wiring P3).
+	f, err = ParseOrchestratorFile([]byte(`{"zone":"a","endpoints":["a:443"],"cell":{"id":1}}`))
+	if err != nil || !slices.Equal(f.Unknown, []string{"cell", "zone"}) || !slices.Equal(f.Endpoints, []string{"a:443"}) {
+		t.Fatalf("newer file = %+v, %v", f, err)
+	}
+	if f, err := ParseOrchestratorFile([]byte(`{"Endpoints":["a:443"]}`)); err != nil || len(f.Unknown) != 0 {
+		t.Fatalf("endpoints in another case = %+v, %v", f, err)
+	}
+	if _, err := ParseOrchestratorFile([]byte(`{"endpoint":["a:443"]}`)); err == nil || !strings.Contains(err.Error(), "no endpoints") {
+		t.Fatalf("a misspelt field = %v", err)
 	}
 	if _, err := ReadOrchestratorFile(filepath.Join(t.TempDir(), "missing.json")); err == nil {
 		t.Fatal("a missing file was read")
