@@ -11,3 +11,7 @@ Approved licenses are MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, and MPL-
 ## Static analysis
 
 Static analysis findings at high or critical severity must be remediated before merging. A static analysis finding that is not exploitable may be suppressed when the exception is declared with a justification. gosec is the Go gate. CodeQL analyzes Go, JavaScript, TypeScript, Python, Java, Rust, and Actions on the default setup and uploads results to code scanning.
+
+## Patched dependencies
+
+The release Caddy carries small patches on Caddy and certmagic until upstream releases the fixes ([`caddymod/patches`](caddymod/patches/README.md)). No fork of either project is used. The patched sources come only from Go module downloads, checked against the checksum database and against the module hashes in `caddymod/patches/manifest.txt`. The same manifest holds each patch file's SHA-256, and `scripts/build-caddy.sh` refuses any mismatch. Every place that builds Caddy goes through that script; `integration-tests/safety/caddy_version_test.go` checks it.
