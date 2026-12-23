@@ -97,7 +97,7 @@ var k8sVerifyRules = []string{
 	k8sRuleFound, k8sRuleSigned, k8sRuleNoHostMounts, k8sRuleNoAPI, k8sRuleNoDNSToken, k8sRulePrivileged, k8sRulePrivilegeMode, k8sRuleRuntimes,
 	k8sRuleWorkerNS, k8sRulePodWorkerNS, k8sRuleReleaseNS, k8sRuleEgress, k8sRuleSandboxNS, k8sRulePodRights, k8sRuleSandboxPolicy,
 	k8sRuleGatewayPolicy, k8sRuleCrossGateway, k8sRuleRuntimeClasses, k8sRuleIngress, k8sRuleServerIngress, k8sRuleIMDS, k8sRoutesAccepted,
-	k8sLinksPassthrough, k8sRuleEdgeDNS, k8sRuleEdgeCert, k8sRuleProbe,
+	k8sLinksPassthrough, k8sRuleEdgeDNS, k8sRuleEdgeCert, k8sRuleEdgeChallenge, k8sRuleProbe,
 }
 
 // k8sPrivilegedContainers are the worker pod's containers that run
@@ -2024,6 +2024,9 @@ Checks, and exits 1 if any fails:
     this machine, to the edge Service's load balancer (a proxy in front
     fails), and the certificate in the edge's Secret names <domain> and
     *.<domain> with 14 days or more left (it reads tls.crt only);
+  - with the edge's certificate from acme-dns (edge.acmeDNS),
+    _acme-challenge.<domain> is a CNAME to the acme-dns account's
+    fulldomain (it reads the login Secret's fulldomain only);
   - a sandbox of each probe runtime cannot reach the AerolVM pods' own
     ports, a cluster DNS pod's address, or the Kubernetes API at its
     Service address and its own addresses.

@@ -846,6 +846,14 @@ kubectl's jsonpath, so the key never reaches the CLI. AerolVM writes no
 DNS record and calls no DNS provider. Behind your own Gateway, or when
 verify may not read the Service or the Secret, these rules skip.
 
+When the certificate comes through acme-dns (`edge.acmeDNS`, cluster
+mode), a third rule checks that `_acme-challenge.<domain>` is a CNAME to
+the acme-dns account's `fulldomain`. Without it the first certificate and
+every renewal fail. Verify reads only the login Secret's `fulldomain`, so
+the password never reaches the CLI. The operator checks the same record
+once a minute and reports it in the AerolCluster's `EdgeACMEDNS`
+condition.
+
 Two rules only report and never fail: each worker pool's privilege mode,
 and each pool's runtimes with its Firecracker backend. The runtimes are the
 ones the workers will offer, worked out from their own settings by the same
@@ -910,5 +918,6 @@ pods.
 - the sandbox-link listener passes TLS through
 - the edge domain and its wildcard point at the edge's load balancer
 - the edge certificate covers the domain and its wildcard, with 14 days or more left
+- the _acme-challenge record points at the edge's acme-dns account
 - a &lt;runtime&gt; sandbox cannot reach the worker, another pod or the Kubernetes API
 <!-- verify-rules:end -->

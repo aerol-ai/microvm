@@ -36,8 +36,10 @@ const (
 	// the check cannot tell (Unknown).
 	CondEdgeDNS = "EdgeDNS"
 	// CondEdgeACMEDNS: cert-manager's acme-dns account holds the login
-	// from enrollment (True), or the login is missing or incomplete
-	// (False). Set only while the cluster names a login.
+	// from enrollment and _acme-challenge.<domain> is a CNAME to its
+	// fulldomain (True); the login is missing or incomplete, or that CNAME
+	// is missing or names another account (False); or the CNAME lookup
+	// failed (Unknown). Set only while the cluster names a login.
 	CondEdgeACMEDNS = "EdgeACMEDNS"
 )
 
@@ -125,8 +127,20 @@ func (r *ClusterReconciler) syncEdgeACMEDNS(ctx context.Context, c *v1.AerolClus
 	}); err != nil {
 		return err
 	}
-	r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionTrue, "AccountWritten",
-		fmt.Sprintf("Secret %s holds the acme-dns login for %s and *.%s, for cert-manager's acmeDNS solver", name, domain, domain))
+	// The account answers a challenge only through the _acme-challenge
+	// CNAME, which whoever runs the domain's zone adds once. A wrong or
+	// missing one is said here, by name, rather than only in
+	// cert-manager's events.
+	written := fmt.Sprintf("Secret %s holds the acme-dns login for %s and *.%s, for cert-manager's acmeDNS solver", name, domain, domain)
+	res := r.checkACMEChallenge(ctx, c, domain, acct.FullDomain)
+	switch {
+	case res.OK:
+		r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionTrue, "AccountWritten", written+"; "+res.Message)
+	case res.Known:
+		r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionFalse, res.Reason, res.Message)
+	default:
+		r.setCondition(c, CondEdgeACMEDNS, metav1.ConditionUnknown, res.Reason, written+"; "+res.Message)
+	}
 	return nil
 }
 
@@ -139,13 +153,50 @@ var edgeDNSInterval = time.Minute
 // answer holds up the cluster's pass by this much at most.
 const edgeDNSTimeout = 5 * time.Second
 
-// resolver is the DNS the check asks: the pod's own (the cluster DNS) unless
-// a test set one.
+// systemResolver is the DNS the checks ask when the reconciler names none:
+// the pod's own, the cluster DNS. The package's tests swap it for one that
+// never reaches the network.
+var systemResolver edgedns.Resolver = net.DefaultResolver
+
+// resolver is the DNS the check asks: systemResolver unless a test set one.
 func (r *ClusterReconciler) resolver() edgedns.Resolver {
 	if r.Resolver != nil {
 		return r.Resolver
 	}
-	return net.DefaultResolver
+	return systemResolver
+}
+
+// challengeSeen is a cluster's last _acme-challenge check: the names it
+// checked, when, and what it found.
+type challengeSeen struct {
+	domain, fulldomain string
+	at                 time.Time
+	res                edgedns.Result
+}
+
+// checkACMEChallenge checks that _acme-challenge.domain is a CNAME to the
+// acme-dns account's fulldomain (edgedns.CheckChallenge), at most once a
+// minute per cluster as the record check is paced: a pass in between gets
+// the last answer. A new login (another fulldomain) or domain is checked
+// at once.
+func (r *ClusterReconciler) checkACMEChallenge(ctx context.Context, c *v1.AerolCluster, domain, fulldomain string) edgedns.Result {
+	now := r.now()
+	r.dnsMu.Lock()
+	last, seen := r.challengeAt[c.UID]
+	r.dnsMu.Unlock()
+	if seen && last.domain == domain && last.fulldomain == fulldomain && now.Sub(last.at) < edgeDNSInterval {
+		return last.res
+	}
+	lctx, cancel := context.WithTimeout(ctx, edgeDNSTimeout)
+	defer cancel()
+	res := edgedns.CheckChallenge(lctx, r.resolver(), domain, fulldomain)
+	r.dnsMu.Lock()
+	if r.challengeAt == nil {
+		r.challengeAt = map[types.UID]challengeSeen{}
+	}
+	r.challengeAt[c.UID] = challengeSeen{domain: domain, fulldomain: fulldomain, at: now, res: res}
+	r.dnsMu.Unlock()
+	return res
 }
 
 // checkEdgeDNS sets CondEdgeDNS and aerolvm_edge_dns_ok from the gateways'

@@ -30,6 +30,34 @@ const (
 	edgeLB     = "k8s-prod-gw-1.elb.eu-west-1.amazonaws.com"
 )
 
+// realSystemResolver is systemResolver as the operator ships it, read
+// before init below swaps it: package variables are set before any init.
+var realSystemResolver = systemResolver
+
+// No test in this package reaches the network: a reconciler a test made
+// without a Resolver asks offlineDNS, which fails every lookup.
+func init() { systemResolver = offlineDNS{} }
+
+type offlineDNS struct{}
+
+func (offlineDNS) LookupHost(_ context.Context, h string) ([]string, error) {
+	return nil, &net.DNSError{Err: "a test asked the real DNS", Name: h, IsTimeout: true}
+}
+
+func (offlineDNS) LookupCNAME(_ context.Context, h string) (string, error) {
+	return "", &net.DNSError{Err: "a test asked the real DNS", Name: h, IsTimeout: true}
+}
+
+// The operator asks the pod's own DNS unless a Resolver is set.
+func TestSystemResolverIsThePodsOwn(t *testing.T) {
+	if realSystemResolver != net.DefaultResolver {
+		t.Fatalf("systemResolver = %T, want net.DefaultResolver", realSystemResolver)
+	}
+	if (&ClusterReconciler{}).resolver() != systemResolver {
+		t.Fatal("a reconciler with no Resolver does not ask systemResolver")
+	}
+}
+
 // dnsAnswers is a DNS server in a map: a name in cnames has that canonical
 // name, a name in hosts those addresses; any other name does not exist. A
 // name that starts with "aerolvm-dns-check-" under the domain is the
@@ -71,6 +99,7 @@ func (d *dnsAnswers) LookupHost(_ context.Context, h string) ([]string, error) {
 func (d *dnsAnswers) LookupCNAME(_ context.Context, h string) (string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.asked++
 	if d.err != nil {
 		return "", d.err
 	}
@@ -332,7 +361,8 @@ func TestSyncEdgeACMEDNS(t *testing.T) {
 		status     metav1.ConditionStatus // "" = no condition
 		reason     string
 		msg        string
-		keys       []string // the account's domains; nil = no account
+		keys       []string    // the account's domains; nil = no account
+		dns        *dnsAnswers // nil = _acme-challenge points at the account
 	}{
 		{name: "a login for the domain and its wildcard", annotation: "edge-acme-dns-login", domain: edgeDomain, login: acmeDNSLogin(goodLogin),
 			status: metav1.ConditionTrue, reason: "AccountWritten", msg: "Secret prod-edge-acme-dns holds the acme-dns login for " + edgeDomain,
@@ -347,6 +377,23 @@ func TestSyncEdgeACMEDNS(t *testing.T) {
 			status: metav1.ConditionFalse, reason: "LoginIncomplete", msg: "lacks fulldomain"},
 		{name: "no login named", domain: edgeDomain, login: acmeDNSLogin(goodLogin)},
 		{name: "no edge", annotation: "edge-acme-dns-login", login: acmeDNSLogin(goodLogin)},
+		// The account is written either way: the CNAME is someone else's
+		// to add, and cert-manager retries once it is there.
+		{name: "no _acme-challenge CNAME yet", annotation: "edge-acme-dns-login", domain: edgeDomain, login: acmeDNSLogin(goodLogin),
+			dns:    &dnsAnswers{},
+			status: metav1.ConditionFalse, reason: "ChallengeNoRecord",
+			msg:  "_acme-challenge." + edgeDomain + " has no CNAME; point _acme-challenge." + edgeDomain + " (CNAME) at sub-1.auth.acme-dns.example",
+			keys: []string{"*." + edgeDomain, edgeDomain}},
+		{name: "_acme-challenge names an old account", annotation: "edge-acme-dns-login", domain: edgeDomain, login: acmeDNSLogin(goodLogin),
+			dns:    &dnsAnswers{cnames: map[string]string{"_acme-challenge." + edgeDomain: "sub-0.auth.acme-dns.example"}},
+			status: metav1.ConditionFalse, reason: "ChallengeWrongTarget",
+			msg:  "_acme-challenge." + edgeDomain + " points at sub-0.auth.acme-dns.example, not at the acme-dns account",
+			keys: []string{"*." + edgeDomain, edgeDomain}},
+		{name: "the CNAME lookup fails", annotation: "edge-acme-dns-login", domain: edgeDomain, login: acmeDNSLogin(goodLogin),
+			dns:    &dnsAnswers{err: &net.DNSError{Err: "i/o timeout", IsTimeout: true}},
+			status: metav1.ConditionUnknown, reason: "LookupFailed",
+			msg:  "Secret prod-edge-acme-dns holds the acme-dns login for " + edgeDomain + " and *." + edgeDomain + ", for cert-manager's acmeDNS solver; cannot look up _acme-challenge." + edgeDomain,
+			keys: []string{"*." + edgeDomain, edgeDomain}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := testCluster()
@@ -362,7 +409,11 @@ func TestSyncEdgeACMEDNS(t *testing.T) {
 				objs = append(objs, tc.login)
 			}
 			cl := newFakeClient(t, objs...)
-			r := &ClusterReconciler{Client: cl, Scheme: cl.Scheme(), Now: time.Now}
+			dns := tc.dns
+			if dns == nil {
+				dns = &dnsAnswers{cnames: map[string]string{"_acme-challenge." + edgeDomain: goodLogin["fulldomain"]}}
+			}
+			r := &ClusterReconciler{Client: cl, Scheme: cl.Scheme(), Now: time.Now, Resolver: dns}
 			if err := r.syncEdgeACMEDNS(context.Background(), c); err != nil {
 				t.Fatal(err)
 			}
@@ -405,6 +456,53 @@ func TestSyncEdgeACMEDNS(t *testing.T) {
 	}
 }
 
+// The _acme-challenge lookup is paced like the record check: a pass within
+// the minute keeps its answer, even after the CNAME was fixed; a pass after
+// the minute sees the fix; a re-issued login (another fulldomain) is
+// checked at once.
+func TestCheckACMEChallengePaced(t *testing.T) {
+	c := testCluster()
+	c.Spec.Edge.Domain = edgeDomain
+	c.Annotations = map[string]string{AnnotationEdgeACMEDNSLogin: "edge-acme-dns-login"}
+	login := acmeDNSLogin(goodLogin)
+	cl := newFakeClient(t, c, login)
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	dns := &dnsAnswers{cnames: map[string]string{"_acme-challenge." + edgeDomain: "sub-0.auth.acme-dns.example"}}
+	r := &ClusterReconciler{Client: cl, Scheme: cl.Scheme(), Now: func() time.Time { return now }, Resolver: dns}
+	ctx := context.Background()
+	reason := func() string {
+		t.Helper()
+		if err := r.syncEdgeACMEDNS(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		return meta.FindStatusCondition(c.Status.Conditions, CondEdgeACMEDNS).Reason
+	}
+	if got := reason(); got != "ChallengeWrongTarget" {
+		t.Fatalf("first pass: %s", got)
+	}
+	first := dns.count()
+	dns.mu.Lock()
+	dns.cnames["_acme-challenge."+edgeDomain] = goodLogin["fulldomain"]
+	dns.mu.Unlock()
+	now = now.Add(30 * time.Second)
+	if got := reason(); got != "ChallengeWrongTarget" || dns.count() != first {
+		t.Fatalf("within the minute: %s after %d lookups", got, dns.count()-first)
+	}
+	now = now.Add(31 * time.Second)
+	if got := reason(); got != "AccountWritten" || dns.count() == first {
+		t.Fatalf("after the minute: %s after %d lookups", got, dns.count()-first)
+	}
+	// A re-issued login names another account: checked at once.
+	login.Data["fulldomain"] = []byte("sub-2.auth.acme-dns.example")
+	if err := cl.Update(ctx, login); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second)
+	if got := reason(); got != "ChallengeWrongTarget" {
+		t.Fatalf("a new login within the minute: %s", got)
+	}
+}
+
 // A new login from enrollment (a re-issue) reaches the account on the next
 // pass, through the whole reconcile, and an unreadable login fails the pass
 // so it is retried.
@@ -415,6 +513,7 @@ func TestReconcileWritesACMEDNSAccount(t *testing.T) {
 	login := acmeDNSLogin(goodLogin)
 	r, api, cl := clusterRig(t, c, login)
 	api.membersErr = errors.New("down")
+	r.Resolver = &dnsAnswers{cnames: map[string]string{"_acme-challenge." + edgeDomain: goodLogin["fulldomain"]}}
 	ctx := context.Background()
 
 	got := reconcileCluster(t, r)

@@ -25,6 +25,8 @@ import (
 const (
 	k8sRuleEdgeDNS  = "the edge domain and its wildcard point at the edge's load balancer"
 	k8sRuleEdgeCert = "the edge certificate covers the domain and its wildcard, with 14 days or more left"
+	// Only with acme-dns (cluster mode, edge.acmeDNS).
+	k8sRuleEdgeChallenge = "the _acme-challenge record points at the edge's acme-dns account"
 )
 
 // k8sEdgeCertMinLeft is the least time left verify passes, the same as
@@ -43,7 +45,12 @@ func k8sEdgeChecks(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOp
 	if domain == "" {
 		return nil
 	}
-	return []k8sCheck{k8sEdgeDNS(ctx, env, pods, o, domain), k8sEdgeCert(ctx, env, pod, domain)}
+	checks := []k8sCheck{k8sEdgeDNS(ctx, env, pods, o, domain), k8sEdgeCert(ctx, env, pod, domain)}
+	if k8sIsCluster(pods) {
+		// acme-dns is cluster mode only: the AerolCluster names its login.
+		checks = append(checks, k8sEdgeChallenge(ctx, env, o, domain)...)
+	}
+	return checks
 }
 
 // k8sEdgePod is the first pod whose agent serves the edge, and its domain.
@@ -60,16 +67,25 @@ func k8sEdgePod(pods []k8sPod) (k8sPod, string) {
 // cluster mode (its pods carry the AerolCluster's label), else single
 // mode's <release>-edge, named as the chart's aerolvm.name names it.
 func k8sEdgeService(pods []k8sPod, o k8sVerifyOptions) string {
-	for _, p := range pods {
-		if p.Metadata.Labels["aerolvm.io/cluster"] != "" {
-			return o.cluster + "-gateway"
-		}
+	if k8sIsCluster(pods) {
+		return o.cluster + "-gateway"
 	}
 	name := o.release
 	if len(name) > 50 {
 		name = name[:50]
 	}
 	return strings.TrimSuffix(name, "-") + "-edge"
+}
+
+// k8sIsCluster reports a cluster-mode install: its pods carry the
+// AerolCluster's label.
+func k8sIsCluster(pods []k8sPod) bool {
+	for _, p := range pods {
+		if p.Metadata.Labels["aerolvm.io/cluster"] != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // k8sService is the part of a Service verify reads.
@@ -109,13 +125,9 @@ func k8sEdgeDNS(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptio
 	for _, in := range svc.Status.LoadBalancer.Ingress {
 		edge = append(edge, in.Hostname, in.IP)
 	}
-	r := env.resolver
-	if r == nil {
-		r = net.DefaultResolver
-	}
 	lctx, cancel := context.WithTimeout(ctx, k8sEdgeDNSTimeout)
 	defer cancel()
-	res := edgedns.Check(lctx, r, domain, edge, edgedns.ProbeLabel())
+	res := edgedns.Check(lctx, k8sResolver(env), domain, edge, edgedns.ProbeLabel())
 	switch {
 	case res.OK:
 		return k8sCheck{Name: name, Result: k8sPass, Detail: res.Message}
@@ -123,6 +135,54 @@ func k8sEdgeDNS(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptio
 		return k8sCheck{Name: name, Result: k8sFail, Detail: res.Message}
 	}
 	return k8sCheck{Name: name, Result: k8sSkip, Detail: res.Message}
+}
+
+// k8sResolver is the DNS the edge checks ask: env's, else this machine's.
+func k8sResolver(env k8sEnv) edgedns.Resolver {
+	if env.resolver != nil {
+		return env.resolver
+	}
+	return net.DefaultResolver
+}
+
+// k8sEdgeChallenge checks, when the AerolCluster gets its certificate
+// through acme-dns (the chart's edge.acmeDNS), that _acme-challenge.domain
+// is a CNAME to the account's fulldomain. Without it the first issue or
+// the next renewal fails. It reads the login Secret's fulldomain key alone,
+// through kubectl's jsonpath: the password never reaches this process. It
+// returns nil when the cluster does not use acme-dns.
+func k8sEdgeChallenge(ctx context.Context, env k8sEnv, o k8sVerifyOptions, domain string) []k8sCheck {
+	const name = k8sRuleEdgeChallenge
+	raw, err := env.kubectl(ctx, "get", "aerolcluster", o.cluster, "-n", o.namespace, "-o", `jsonpath={.metadata.annotations.aerolvm\.io/edge-acme-dns-login}`)
+	if err != nil {
+		return []k8sCheck{{Name: name, Result: k8sSkip, Detail: fmt.Sprintf("cannot read AerolCluster %s/%s: %v", o.namespace, o.cluster, err)}}
+	}
+	login := strings.TrimSpace(string(raw))
+	if login == "" {
+		return nil
+	}
+	where := fmt.Sprintf("Secret %s/%s", o.namespace, login)
+	raw, err = env.kubectl(ctx, "get", "secret", login, "-n", o.namespace, "-o", "jsonpath={.data.fulldomain}")
+	switch {
+	case err != nil && strings.Contains(err.Error(), "NotFound"):
+		return []k8sCheck{{Name: name, Result: k8sFail, Detail: where + ", the acme-dns login, does not exist: cert-manager cannot answer a challenge"}}
+	case err != nil:
+		return []k8sCheck{{Name: name, Result: k8sSkip, Detail: fmt.Sprintf("cannot read %s: %v", where, err)}}
+	}
+	full, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil || strings.TrimSpace(string(full)) == "" {
+		return []k8sCheck{{Name: name, Result: k8sFail, Detail: where + " has no fulldomain: it needs acme-dns's /register answer"}}
+	}
+	lctx, cancel := context.WithTimeout(ctx, k8sEdgeDNSTimeout)
+	defer cancel()
+	res := edgedns.CheckChallenge(lctx, k8sResolver(env), domain, string(full))
+	switch {
+	case res.OK:
+		return []k8sCheck{{Name: name, Result: k8sPass, Detail: res.Message}}
+	case res.Known:
+		return []k8sCheck{{Name: name, Result: k8sFail, Detail: res.Message}}
+	}
+	return []k8sCheck{{Name: name, Result: k8sSkip, Detail: res.Message}}
 }
 
 // k8sEdgeCert checks the certificate in the Secret the edge pod mounts as

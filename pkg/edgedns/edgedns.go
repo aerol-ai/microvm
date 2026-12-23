@@ -162,6 +162,47 @@ func Check(ctx context.Context, r Resolver, domain string, edge []string, probe 
 	return Result{Known: true, OK: true, Reason: OnEdge, Message: names(domain) + " point at the edge's load balancer (" + target + ")"}
 }
 
+// The reasons CheckChallenge gives (and LookupFailed).
+const (
+	// ChallengeOnAccount: _acme-challenge.D is a CNAME to the acme-dns
+	// account's fulldomain.
+	ChallengeOnAccount = "ChallengeOnAccount"
+	// ChallengeNoRecord: _acme-challenge.D has no CNAME.
+	ChallengeNoRecord = "ChallengeNoRecord"
+	// ChallengeWrongTarget: _acme-challenge.D is a CNAME to another name,
+	// such as an old account's after a new registration.
+	ChallengeWrongTarget = "ChallengeWrongTarget"
+)
+
+// ChallengeName is the name an ACME DNS-01 challenge for domain (and for
+// *.domain) is answered at.
+func ChallengeName(domain string) string { return "_acme-challenge." + canonName(domain) }
+
+// CheckChallenge checks that _acme-challenge.domain is a CNAME to
+// fulldomain, the name acme-dns gave the account at registration. That one
+// CNAME is what lets the acme-dns login answer the ACME server's DNS-01
+// challenges without any token for the domain's own zone; without it, or
+// with an old account's name, the first issue or the next renewal fails,
+// and only cert-manager's events would say why.
+//
+// The whole CNAME chain is followed: an acme-dns server behind another
+// CNAME still passes when the chain ends at fulldomain.
+func CheckChallenge(ctx context.Context, r Resolver, domain, fulldomain string) Result {
+	name, want := ChallengeName(domain), canonName(fulldomain)
+	fix := fmt.Sprintf("point %s (CNAME) at %s, the acme-dns account's fulldomain, or cert-manager cannot issue or renew the certificate", name, want)
+	cname, err := r.LookupCNAME(ctx, rooted(name))
+	got := canonName(cname)
+	switch {
+	case notFound(err) || (err == nil && (got == "" || got == name)):
+		return Result{Known: true, Reason: ChallengeNoRecord, Message: name + " has no CNAME; " + fix}
+	case err != nil:
+		return Result{Reason: LookupFailed, Message: fmt.Sprintf("cannot look up %s (%v)", name, err)}
+	case got != want:
+		return Result{Known: true, Reason: ChallengeWrongTarget, Message: name + " points at " + got + ", not at the acme-dns account; " + fix}
+	}
+	return Result{Known: true, OK: true, Reason: ChallengeOnAccount, Message: name + " points at " + want + ", the acme-dns account"}
+}
+
 // names is how a message names the two records.
 func names(domain string) string { return domain + " and *." + domain }
 

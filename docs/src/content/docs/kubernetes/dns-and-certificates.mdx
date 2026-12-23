@@ -132,7 +132,16 @@ At most DNS providers, Cloudflare included, a token can change a whole zone, not
        email: ops@example.com
    ```
 
-The chart makes an `Issuer` named `<release>-edge` with cert-manager's built-in `acmeDNS` solver. The operator turns your login into the account Secret that solver reads (`<cluster>-edge-acme-dns`). If the login is missing or has an empty key, the AerolCluster's `EdgeACMEDNS` condition says so, and the certificate waits.
+The chart makes an `Issuer` named `<release>-edge` with cert-manager's built-in `acmeDNS` solver. The operator turns your login into the account Secret that solver reads (`<cluster>-edge-acme-dns`). Once a minute, it also looks up the `_acme-challenge` CNAME. The AerolCluster's `EdgeACMEDNS` condition says what it found:
+
+| `EdgeACMEDNS` reason | What it means |
+|---|---|
+| `AccountWritten` | The account Secret is written, and `_acme-challenge.<domain>` points at the login's `fulldomain`. |
+| `LoginMissing` | The login Secret is not there. The certificate waits. |
+| `LoginIncomplete` | The login Secret has an empty key. The message names it. |
+| `ChallengeNoRecord` | `_acme-challenge.<domain>` has no CNAME. The certificate cannot be issued or renewed. |
+| `ChallengeWrongTarget` | `_acme-challenge.<domain>` points at another name, such as an old account's. |
+| `LookupFailed` | The cluster's DNS did not answer. The check tries again in a minute. |
 
 The ACME server is Let's Encrypt by default. To use another one, set `server`. A server that needs external account binding (such as ZeroSSL or Google) also needs `externalAccountBinding.keyID`, and `keySecret`: a Secret with the key `secret` that holds the MAC key the server gives you.
 
@@ -176,7 +185,7 @@ kubectl -n aerolvm-system describe aerolcluster aerolvm
 | [`AerolVMEdgeDNSNotOnEdge`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgednsnotonedge) | `aerolvm_edge_dns_ok` is 0 for 15 minutes. |
 | [`SandboxdEdgeCertExpiring`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertexpiring) | The certificate has less than 14 days left, or has expired. |
 
-**Before you go live.** [`aerolvm k8s verify`](/kubernetes/security/#check-a-live-install) checks both records from your own machine, and checks that the certificate covers both names with 14 days or more left. It reads only the certificate from the Secret, never the key.
+**Before you go live.** [`aerolvm k8s verify`](/kubernetes/security/#check-a-live-install) checks both records from your own machine, and checks that the certificate covers both names with 14 days or more left. It reads only the certificate from the Secret, never the key. With acme-dns, it also checks the `_acme-challenge` CNAME, and reads only the login's `fulldomain`.
 
 ## Check it from your app
 

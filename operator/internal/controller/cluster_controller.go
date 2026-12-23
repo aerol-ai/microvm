@@ -99,10 +99,12 @@ type ClusterReconciler struct {
 	lagWarned map[types.UID]string
 
 	// Resolver answers the edge DNS check (edge_dns.go); nil is the pod's
-	// own DNS. dnsAt is when each cluster was last checked.
-	Resolver edgedns.Resolver
-	dnsMu    sync.Mutex
-	dnsAt    map[types.UID]time.Time
+	// own DNS. dnsAt is when each cluster was last checked, and
+	// challengeAt its last _acme-challenge check.
+	Resolver    edgedns.Resolver
+	dnsMu       sync.Mutex
+	dnsAt       map[types.UID]time.Time
+	challengeAt map[types.UID]challengeSeen
 }
 
 func (r *ClusterReconciler) now() time.Time {

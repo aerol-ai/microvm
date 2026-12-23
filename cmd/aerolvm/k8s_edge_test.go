@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -107,9 +108,15 @@ func edgeClusterK8s(t *testing.T) *fakeK8s {
 	f.edgeSvcs = map[string]string{"prod-gateway": lbService("LoadBalancer", `{"hostname":"`+edgeTestLB+`"}`)}
 	f.secrets = map[string]string{k8sWorkerNS + "/prod-edge-tls": edgeCertB64(t, time.Now().Add(60*24*time.Hour), edgeTestDomain, "*."+edgeTestDomain)}
 	f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}},
-		cnames: map[string]string{edgeTestDomain: edgeTestLB, "*." + edgeTestDomain: edgeTestLB}}
+		cnames: map[string]string{edgeTestDomain: edgeTestLB, "*." + edgeTestDomain: edgeTestLB, "_acme-challenge." + edgeTestDomain: edgeTestFull}}
+	// The cluster gets its certificate through acme-dns: the AerolCluster
+	// names the login, whose fulldomain the _acme-challenge CNAME names.
+	f.aerolClusters = map[string]string{"aerolvm-system/prod": "edge-acme-dns-login"}
+	f.secrets["aerolvm-system/edge-acme-dns-login"] = base64.StdEncoding.EncodeToString([]byte(edgeTestFull))
 	return f
 }
+
+const edgeTestFull = "d420c923-bbd7-4056-ab64-c3ca54c9b3cf.auth.acme-dns.example"
 
 // The edge rules (ER15), each way the records, the load balancer and the
 // certificate can stand.
@@ -121,10 +128,52 @@ func TestK8sVerifyEdge(t *testing.T) {
 		opts     *k8sVerifyOptions
 		wrap     func(k8sEnv) k8sEnv // changes the env f makes
 		dns, crt string              // "result: detail" prefixes; "" = not reported
+		chall    string              // the same for the _acme-challenge rule; "" = "pass: "
 	}{
 		{name: "records and certificate in order",
-			dns: "pass: " + edgeTestDomain + " and *." + edgeTestDomain + " point at the edge's load balancer (CNAME " + edgeTestLB + ")",
-			crt: "pass: Secret aerolvm-workers/prod-edge-tls, issued by R11, expires on "},
+			dns:   "pass: " + edgeTestDomain + " and *." + edgeTestDomain + " point at the edge's load balancer (CNAME " + edgeTestLB + ")",
+			crt:   "pass: Secret aerolvm-workers/prod-edge-tls, issued by R11, expires on ",
+			chall: "pass: _acme-challenge." + edgeTestDomain + " points at " + edgeTestFull + ", the acme-dns account"},
+		{name: "no _acme-challenge CNAME",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}},
+					cnames: map[string]string{edgeTestDomain: edgeTestLB, "*." + edgeTestDomain: edgeTestLB}}
+			},
+			dns: "pass: ", crt: "pass: ",
+			chall: "fail: _acme-challenge." + edgeTestDomain + " has no CNAME; point _acme-challenge." + edgeTestDomain + " (CNAME) at " + edgeTestFull},
+		{name: "_acme-challenge names an old account",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}},
+					cnames: map[string]string{edgeTestDomain: edgeTestLB, "*." + edgeTestDomain: edgeTestLB, "_acme-challenge." + edgeTestDomain: "0ld.auth.acme-dns.example"}}
+			},
+			dns: "pass: ", crt: "pass: ",
+			chall: "fail: _acme-challenge." + edgeTestDomain + " points at 0ld.auth.acme-dns.example, not at the acme-dns account"},
+		{name: "no acme-dns: the rule does not run",
+			edit: func(t *testing.T, f *fakeK8s) { f.aerolClusters["aerolvm-system/prod"] = "" },
+			dns:  "pass: ", crt: "pass: ",
+			chall: "-"},
+		{name: "an AerolCluster verify may not read",
+			edit: func(t *testing.T, f *fakeK8s) { f.aerolClusters = nil },
+			dns:  "pass: ", crt: "pass: ",
+			chall: `skip: cannot read AerolCluster aerolvm-system/prod: Error from server (NotFound)`},
+		{name: "the login is gone",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.secretErrs = map[string]error{"aerolvm-system/edge-acme-dns-login": errors.New(`Error from server (NotFound): secrets "edge-acme-dns-login" not found`)}
+			},
+			dns: "pass: ", crt: "pass: ",
+			chall: "fail: Secret aerolvm-system/edge-acme-dns-login, the acme-dns login, does not exist"},
+		{name: "a login verify may not read",
+			edit: func(t *testing.T, f *fakeK8s) { delete(f.secrets, "aerolvm-system/edge-acme-dns-login") },
+			dns:  "pass: ", crt: "pass: ",
+			chall: "skip: cannot read Secret aerolvm-system/edge-acme-dns-login: forbidden"},
+		{name: "a login without its fulldomain",
+			edit: func(t *testing.T, f *fakeK8s) { f.secrets["aerolvm-system/edge-acme-dns-login"] = " " }, // kubectl prints nothing for a missing key
+			dns:  "pass: ", crt: "pass: ",
+			chall: "fail: Secret aerolvm-system/edge-acme-dns-login has no fulldomain"},
+		{name: "a fulldomain that is not base64",
+			edit: func(t *testing.T, f *fakeK8s) { f.secrets["aerolvm-system/edge-acme-dns-login"] = "%%%" },
+			dns:  "pass: ", crt: "pass: ",
+			chall: "fail: Secret aerolvm-system/edge-acme-dns-login has no fulldomain"},
 		{name: "single mode, a load balancer with an address",
 			edit: func(t *testing.T, f *fakeK8s) {
 				*f = *goodK8s()
@@ -140,12 +189,12 @@ func TestK8sVerifyEdge(t *testing.T) {
 		{name: "an old load balancer's address",
 			edit: func(t *testing.T, f *fakeK8s) {
 				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}, edgeTestDomain: {"203.0.113.9"}},
-					cnames: map[string]string{"*." + edgeTestDomain: edgeTestLB}}
+					cnames: map[string]string{"*." + edgeTestDomain: edgeTestLB, "_acme-challenge." + edgeTestDomain: edgeTestFull}}
 			},
 			dns: "fail: " + edgeTestDomain + " points at 203.0.113.9, not at the edge", crt: "pass: "},
 		{name: "no records yet",
 			edit: func(t *testing.T, f *fakeK8s) {
-				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}}}
+				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}}, cnames: map[string]string{"_acme-challenge." + edgeTestDomain: edgeTestFull}}
 			},
 			dns: "fail: no record for " + edgeTestDomain + " and *." + edgeTestDomain, crt: "pass: "},
 		{name: "a DNS that does not answer",
@@ -201,7 +250,8 @@ func TestK8sVerifyEdge(t *testing.T) {
 			dns: "pass: ", crt: "fail: Secret aerolvm-workers/prod-edge-tls does not exist: the certificate was never issued"},
 		{name: "a Secret verify may not read",
 			edit: func(t *testing.T, f *fakeK8s) { f.secrets = nil },
-			dns:  "pass: ", crt: "skip: cannot read Secret aerolvm-workers/prod-edge-tls: forbidden"},
+			dns:  "pass: ", crt: "skip: cannot read Secret aerolvm-workers/prod-edge-tls: forbidden",
+			chall: "skip: cannot read Secret aerolvm-system/edge-acme-dns-login: forbidden"},
 		{name: "a tls.crt that is not a certificate",
 			edit: func(t *testing.T, f *fakeK8s) {
 				f.secrets[k8sWorkerNS+"/prod-edge-tls"] = base64.StdEncoding.EncodeToString([]byte("not a certificate"))
@@ -229,7 +279,16 @@ func TestK8sVerifyEdge(t *testing.T) {
 				env = tc.wrap(env)
 			}
 			got := k8sResults(k8sVerify(context.Background(), env, opts))
-			for rule, want := range map[string]string{k8sRuleEdgeDNS: tc.dns, k8sRuleEdgeCert: tc.crt} {
+			// Single mode and no edge have no acme-dns; a DNS that does not
+			// answer skips this rule as it skips the records'.
+			chall := cmp.Or(tc.chall, "pass: ")
+			switch {
+			case tc.chall == "-" || tc.opts != nil || tc.dns == "":
+				chall = ""
+			case tc.dns == "skip: " && tc.chall == "":
+				chall = "skip: cannot look up _acme-challenge." + edgeTestDomain
+			}
+			for rule, want := range map[string]string{k8sRuleEdgeDNS: tc.dns, k8sRuleEdgeCert: tc.crt, k8sRuleEdgeChallenge: chall} {
 				switch g, ok := got[rule]; {
 				case want == "" && ok:
 					t.Errorf("%s reported: %s", rule, g)

@@ -181,6 +181,69 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+// The _acme-challenge CNAME (ER15): it must end at the acme-dns account's
+// fulldomain, as written, through any chain; a missing record, an old
+// account's name or a TXT record put there by hand are told apart from a
+// lookup that failed.
+func TestCheckChallenge(t *testing.T) {
+	const (
+		full  = "d420c923-bbd7-4056-ab64-c3ca54c9b3cf.auth.acme-dns.example"
+		chall = "_acme-challenge." + domain
+	)
+	for _, tc := range []struct {
+		name      string
+		r         fakeResolver
+		domain    string
+		full      string
+		known, ok bool
+		reason    string
+		msg       string
+	}{
+		{name: "a CNAME to the account",
+			r:     fakeResolver{cnames: map[string]string{chall: full + "."}},
+			known: true, ok: true, reason: ChallengeOnAccount, msg: chall + " points at " + full + ", the acme-dns account"},
+		{name: "the domain and the fulldomain as written in values and Secrets: upper case, rooted",
+			r:      fakeResolver{cnames: map[string]string{chall: strings.ToUpper(full) + "."}},
+			domain: "SBX.Example.com.", full: " " + strings.ToUpper(full) + ". ",
+			known: true, ok: true, reason: ChallengeOnAccount},
+		{name: "a canonical name without its trailing dot (the end of a chain)",
+			r:     fakeResolver{cnames: map[string]string{chall: full}},
+			known: true, ok: true, reason: ChallengeOnAccount},
+		{name: "no record",
+			known: true, reason: ChallengeNoRecord, msg: chall + " has no CNAME; point " + chall + " (CNAME) at " + full},
+		{name: "a TXT or A record in place of the CNAME",
+			r:     fakeResolver{hosts: map[string][]string{chall: {"192.0.2.7"}}},
+			known: true, reason: ChallengeNoRecord},
+		{name: "an empty answer",
+			r:     fakeResolver{cnames: map[string]string{chall: ""}},
+			known: true, reason: ChallengeNoRecord},
+		{name: "an old account's name",
+			r:     fakeResolver{cnames: map[string]string{chall: "0ld.auth.acme-dns.example."}},
+			known: true, reason: ChallengeWrongTarget, msg: chall + " points at 0ld.auth.acme-dns.example, not at the acme-dns account; point"},
+		{name: "a lookup that timed out",
+			r:      fakeResolver{errs: map[string]error{chall: &net.DNSError{Err: "i/o timeout", Name: chall, IsTimeout: true}}},
+			reason: LookupFailed, msg: "cannot look up " + chall + " (lookup " + chall + ": i/o timeout)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, f := cmpOr(tc.domain, domain), cmpOr(tc.full, full)
+			got := CheckChallenge(context.Background(), tc.r, d, f)
+			if got.Known != tc.known || got.OK != tc.ok || got.Reason != tc.reason || !strings.HasPrefix(got.Message, tc.msg) {
+				t.Errorf("CheckChallenge = %+v, want known %v ok %v reason %s message %q…", got, tc.known, tc.ok, tc.reason, tc.msg)
+			}
+		})
+	}
+	if n := ChallengeName("SBX.Example.com."); n != chall {
+		t.Errorf("ChallengeName = %q, want %q", n, chall)
+	}
+}
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
 // The wildcard's test name is new each time, so a record made for one
 // fixed name cannot stand in for the wildcard.
 func TestProbeLabel(t *testing.T) {
