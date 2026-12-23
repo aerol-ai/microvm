@@ -414,6 +414,38 @@ groups:
           description: "Sandbox connections to {{ $labels.key }} addresses were refused at more than three times the usual rate. Each was blocked. A sandbox scanning the cluster's network looks like this, so find which sandboxes they were."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmsandboxegresstoclusterranges"
 
+  # The edge's DNS names and certificate (ER15). The chart renders this
+  # group only with edge.enabled. SandboxdEdgeCertExpiring is a copy of
+  # setup/prometheus/sandboxd-alerts.yml, as the root helper's alert below.
+  - name: aerolvm.kubernetes.edge
+    rules:
+      # The operator checks once a minute that <domain> and *.<domain>
+      # point at the gateways' load balancer: 0 is a missing record, an old
+      # address or a proxy in front. The series is absent while it cannot
+      # tell (no load balancer address yet, a DNS timeout, or behind the
+      # bank's own Gateway). 15 minutes leaves time for a new record to
+      # reach the cluster's DNS.
+      - alert: AerolVMEdgeDNSNotOnEdge
+        expr: aerolvm_edge_dns_ok == 0
+        for: 15m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "{{ $labels.aerolcluster }}'s domain does not point at its edge"
+          description: "The domain of AerolCluster {{ $labels.namespace }}/{{ $labels.aerolcluster }}, or its wildcard, has no record or points somewhere other than the gateways' load balancer. The API and sandbox links fail, or go through a proxy that breaks SSH and TCP ports. The cluster's EdgeDNS condition names the record to fix."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgednsnotonedge"
+      - alert: SandboxdEdgeCertExpiring
+        expr: aerolvm_edge_cert_not_after_unix > 0 and (aerolvm_edge_cert_not_after_unix - time()) < 1209600
+        for: 10m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "the edge certificate expires within 14 days"
+          description: "{{ $labels.instance }} serves an edge certificate that expires at {{ $value | humanizeTimestamp }}. Once it expires, the API host and every sandbox link fail TLS. A cert-manager certificate should have renewed by now: read its events and the issuer's. A certificate you brought (edge.existingTLSSecret) is yours to renew."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertexpiring"
+
   # The root helper (privilege mode split, plans/security-gaps-m1-m4.md M1).
   # These alerts are copies of setup/prometheus/sandboxd-alerts.yml, name
   # and runbook link included, not Kubernetes versions: the docs and the

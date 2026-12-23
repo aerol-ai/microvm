@@ -2,8 +2,30 @@
 {{- if not .Values.edge.domain }}
 {{- fail "edge.enabled needs edge.domain: sandbox links are https://<id>-<port>.<domain>" }}
 {{- end }}
-{{- if not (or .Values.edge.certManager.issuerRef.name .Values.edge.existingTLSSecret) }}
-{{- fail "edge.enabled needs a certificate: set edge.certManager.issuerRef.name (cert-manager issues it) or edge.existingTLSSecret" }}
+{{- $acmeDNSHost := dig "acmeDNS" "host" "" .Values.edge }}
+{{- if not (or .Values.edge.certManager.issuerRef.name $acmeDNSHost .Values.edge.existingTLSSecret) }}
+{{- fail "edge.enabled needs a certificate: set edge.certManager.issuerRef.name (cert-manager issues it), edge.acmeDNS.host (cluster mode: ACME through acme-dns) or edge.existingTLSSecret" }}
+{{- end }}
+{{- $records := include "aerolvm.edgeRecords" . }}
+{{- if not (has $records (list "manual" "externalDNS" "aerol")) }}
+{{- fail (printf "edge.records is %q: use manual (you add the two records), externalDNS (ExternalDNS writes them) or aerol (Aerol writes them, for an Aerol name)" $records) }}
+{{- end }}
+{{- if $acmeDNSHost }}
+{{- if ne .Values.mode "cluster" }}
+{{- fail "edge.acmeDNS needs mode: cluster: the operator writes cert-manager's acme-dns account from edge.acmeDNS.loginSecret" }}
+{{- end }}
+{{- if or .Values.edge.certManager.issuerRef.name .Values.edge.existingTLSSecret }}
+{{- fail "edge.acmeDNS is one way to get the certificate; edge.certManager.issuerRef and edge.existingTLSSecret are the others: keep one" }}
+{{- end }}
+{{- if not (dig "acmeDNS" "loginSecret" "" .Values.edge) }}
+{{- fail "edge.acmeDNS needs loginSecret: a Secret with the acme-dns login (username, password, subdomain, fulldomain)" }}
+{{- end }}
+{{- if not (or (hasPrefix "https://" $acmeDNSHost) (hasPrefix "http://" $acmeDNSHost)) }}
+{{- fail (printf "edge.acmeDNS.host is %q: give the acme-dns server's URL, such as https://auth.acme-dns.example" $acmeDNSHost) }}
+{{- end }}
+{{- if not (eq (empty (dig "acmeDNS" "externalAccountBinding" "keyID" "" .Values.edge)) (empty (dig "acmeDNS" "externalAccountBinding" "keySecret" "" .Values.edge))) }}
+{{- fail "edge.acmeDNS.externalAccountBinding needs both keyID and keySecret" }}
+{{- end }}
 {{- end }}
 # The edge container's Caddyfile (C25): the same sites install.sh writes for
 # a domain install (scripts/install.sh write_caddyfile), with the wildcard

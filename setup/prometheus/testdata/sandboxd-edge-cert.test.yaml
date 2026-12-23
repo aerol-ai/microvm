@@ -1,0 +1,82 @@
+# promtool unit tests for SandboxdEdgeCertExpiring (sandboxd-alerts.yml,
+# plans/managed-sandbox-plane.md ER15): under 14 days left fires, and keeps
+# firing once the certificate has expired; 30 days left, and a sandboxd
+# that has not read a certificate yet (0), do not. edge_alerts_test.go runs
+# them on this file and on the chart's copy when promtool is on PATH.
+# promtool's clock starts at 0, so a value is seconds from the start.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # 13 days left fires after 10 minutes; 30 days left and 0 never do.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_not_after_unix{instance="w1:21212",job="sandboxd"}'
+        values: '1123200x20'
+      - series: 'aerolvm_edge_cert_not_after_unix{instance="w2:21212",job="sandboxd"}'
+        values: '2592000x20'
+      - series: 'aerolvm_edge_cert_not_after_unix{instance="w3:21212",job="sandboxd"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SandboxdEdgeCertExpiring
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdEdgeCertExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              instance: "w1:21212"
+              job: sandboxd
+            exp_annotations:
+              summary: "the edge certificate expires within 14 days"
+              description: "w1:21212 serves an edge certificate that expires at 1970-01-14 00:00:00 +0000 UTC. Once it expires, the API host and every sandbox link fail TLS. A cert-manager certificate should have renewed by now: read its events and the issuer's. A certificate you brought (edge.existingTLSSecret) is yours to renew."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertexpiring"
+
+  # A certificate that expired at 1 minute still fires: that is when it
+  # matters most.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_not_after_unix{instance="w1:21212",job="sandboxd"}'
+        values: '60x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdEdgeCertExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              instance: "w1:21212"
+              job: sandboxd
+            exp_annotations:
+              summary: "the edge certificate expires within 14 days"
+              description: "w1:21212 serves an edge certificate that expires at 1970-01-01 00:01:00 +0000 UTC. Once it expires, the API host and every sandbox link fail TLS. A cert-manager certificate should have renewed by now: read its events and the issuer's. A certificate you brought (edge.existingTLSSecret) is yours to renew."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertexpiring"
+
+  # 14 days and 20 minutes left at the start: it crosses the line at 20
+  # minutes and fires 10 minutes later. A renewal before that clears it.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_not_after_unix{instance="w1:21212",job="sandboxd"}'
+        values: '1210800x40'
+      - series: 'aerolvm_edge_cert_not_after_unix{instance="w2:21212",job="sandboxd"}'
+        values: '1210800x25 8985600x15'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdEdgeCertExpiring
+        exp_alerts: []
+      - eval_time: 32m
+        alertname: SandboxdEdgeCertExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              instance: "w1:21212"
+              job: sandboxd
+            exp_annotations:
+              summary: "the edge certificate expires within 14 days"
+              description: "w1:21212 serves an edge certificate that expires at 1970-01-15 00:20:00 +0000 UTC. Once it expires, the API host and every sandbox link fail TLS. A cert-manager certificate should have renewed by now: read its events and the issuer's. A certificate you brought (edge.existingTLSSecret) is yours to renew."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertexpiring"

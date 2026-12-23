@@ -65,10 +65,19 @@ var (
 		Name: "aerolvm_operator_gateway_policies_restored_total",
 		Help: "Pod-mode workers' gateway NetworkPolicies made again by the cluster pass after one went missing (M4).",
 	})
+	// Named as the managed-plane plan names it (Phase 7 item 8), without
+	// the operator_ prefix: Aerol's health summary reads the same name.
+	// The label is the AerolCluster's name and not "namespace" or
+	// "cluster": the scrape adds namespace (the operator's, which is the
+	// cluster's) and would rename a clashing one to exported_namespace.
+	edgeDNSOK = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_edge_dns_ok",
+		Help: "1 when the edge domain and its wildcard point at the gateways' load balancer, 0 when they do not; absent while the check cannot tell (ER15).",
+	}, []string{"aerolcluster"})
 )
 
 func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
 		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
-		workerCARestored, gatewayPoliciesRestored)
+		workerCARestored, gatewayPoliciesRestored, edgeDNSOK)
 }

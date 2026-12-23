@@ -62,6 +62,7 @@ single mode), `aerolvm_component` is the kind of pod, and `namespace` and
 | A person deletes or drains a worker pod | Its webhook refuses the delete, also while the pod's sandboxes are still moving, unless every sandbox has moved or the pod has `aerolvm.io/force-delete=true`. The worker PodDisruptionBudget holds evictions (`kubectl drain`, node group updates, Karpenter) until the operator deletes the pod itself. | If the delete goes through, every sandbox on that pod ends. | Decommission a worker instead of deleting it. | [AerolVMWorkerPodLost](#aerolvmworkerpodlost) |
 | The bank's certificate issuer (external-CA mode only) | Retries. | Running nodes keep their certificates and keep working. New machines wait to join. | Fix the issuer. | [AerolVMNodeCertificateFailing](#aerolvmnodecertificatefailing) |
 | The cloud has no machines of that type | Keeps the new pods Pending and waits. | Headroom covers new sandboxes for a while. Then creates get "no room" (503 with Retry-After). | Pick another machine type, or raise the cloud quota. | [AerolVMNodePending](#aerolvmnodepending), [AerolVMHeadroomLow](#aerolvmheadroomlow), [AerolVMCreatesRefusedNoRoom](#aerolvmcreatesrefusednoroom) |
+| The edge's DNS records or certificate (`edge.enabled`) | Checks once a minute that `<domain>` and `*.<domain>` point at the gateways' load balancer, and sets the cluster's EdgeDNS condition (cluster mode). It writes no record. | Running sandboxes keep running. The API host and sandbox links fail until the record or the certificate is fixed. | Fix the record at your DNS provider, or the certificate's issuer. | [AerolVMEdgeDNSNotOnEdge](#aerolvmedgednsnotonedge), [SandboxdEdgeCertExpiring](#sandboxdedgecertexpiring) |
 | Object storage | Nothing. | Snapshots and audit export wait and retry. | Fix the storage or its permissions. | Not in the chart yet: see `SandboxdAuditExportLagging` in `setup/prometheus/sandboxd-alerts.yml`. |
 
 ### Recover from lost servers
@@ -712,6 +713,63 @@ by the worker's firewall, which does not count.
   purpose, with an egress profile in AerolVM and the same range in
   `networkPolicy.extraEgressCIDRs`.
 - A sandbox that should not: stop it, and tell its owner.
+
+## AerolVMEdgeDNSNotOnEdge
+
+*Cluster mode.*
+
+**What it means.** The cluster has an edge domain (`edge.domain`), and the
+operator found that the domain, or a name under it, does not point at the
+gateways' load balancer. It checks once a minute, for both records:
+`<domain>` and `*.<domain>`. The API is `https://<domain>` and each sandbox
+link is a name under it, so a wrong record breaks them. AerolVM never writes
+these records: you do, your ExternalDNS does, or Aerol does for an Aerol
+name.
+
+**Check.** The condition names the record to fix and where it should point:
+`kubectl -n <namespace> get aerolcluster <cluster> -o jsonpath='{.status.conditions[?(@.type=="EdgeDNS")].message}'`.
+The load balancer's address is on the Service:
+`kubectl -n <namespace> get svc <cluster>-gateway`.
+
+**Fix.**
+
+- `NoRecord`: add the two records at your DNS provider. Use a CNAME to the
+  load balancer's name when it has one; at the zone's apex, use your
+  provider's alias or flattened record.
+- `WrongAddress` with an old address: the load balancer was made again
+  (the Service was deleted, or its type changed). Point the records at the
+  new address.
+- `WrongAddress` with a proxy's address (such as Cloudflare's orange
+  cloud): turn the proxy off for these two names. A proxy breaks SSH and
+  raw TCP ports, and sends sandbox traffic through a third party.
+- ExternalDNS (`edge.records: externalDNS`): read its log. It needs the
+  hostname annotation on the gateways' Service, and a zone it may write.
+
+## SandboxdEdgeCertExpiring
+
+**What it means.** The certificate for `<domain>` and `*.<domain>` expires
+within 14 days, or has expired. When it expires, the API host and every
+sandbox link fail TLS. The same rule is in
+`setup/prometheus/sandboxd-alerts.yml`. The alert's `instance` is the pod
+that serves it: in cluster mode, a gateway or a worker.
+
+**Check.** Which certificate? `kubectl -n <namespace> get certificate`. A
+cert-manager certificate renews with 30 days left, so 14 days left means
+renewals have failed for two weeks. Read why:
+`kubectl -n <namespace> describe certificate <release>-edge`, then its
+CertificateRequest, Order and Challenge.
+
+**Fix.**
+
+- An ACME DNS-01 challenge that fails: the issuer cannot write the
+  `_acme-challenge.<domain>` TXT record. Check its DNS credentials, or, with
+  `edge.acmeDNS`, the AerolCluster's `EdgeACMEDNS` condition and the CNAME
+  from `_acme-challenge.<domain>` to the login's `fulldomain`.
+- A CA rate limit: wait for it to clear, or add a second ACME CA as the
+  issuer (`edge.acmeDNS.server` and `externalAccountBinding`).
+- A certificate you brought (`edge.existingTLSSecret`): nothing in AerolVM
+  renews it. Put the new one in the Secret; sandboxd reloads it within a
+  minute.
 
 ## SandboxdRootHelperRefusal
 

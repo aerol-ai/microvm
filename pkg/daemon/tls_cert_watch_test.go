@@ -3,8 +3,15 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"log/slog"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,6 +75,75 @@ func TestWatchTLSCertificate(t *testing.T) {
 		if !strings.Contains(logs.String(), want) {
 			t.Fatalf("logs lack %q: %s", want, logs.String())
 		}
+	}
+}
+
+// testCertPEM is a self-signed certificate that expires at notAfter, in PEM.
+func testCertPEM(t *testing.T, notAfter time.Time) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "*.sbx.example.com"},
+		DNSNames: []string{"sbx.example.com", "*.sbx.example.com"}, NotBefore: notAfter.Add(-90 * 24 * time.Hour), NotAfter: notAfter}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+// aerolvm_edge_cert_not_after_unix (ER15) follows the leaf the edge serves:
+// set at start, moved by a renewal, kept when a file cannot be parsed.
+func TestWatchTLSCertificateRecordsExpiry(t *testing.T) {
+	orig := tlsCertWatchInterval
+	tlsCertWatchInterval = 10 * time.Millisecond
+	t.Cleanup(func() { tlsCertWatchInterval = orig; edgeCertNotAfterUnix.Set(0) })
+
+	first := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
+	renewed := first.Add(60 * 24 * time.Hour)
+	dir := t.TempDir()
+	cert := filepath.Join(dir, "tls.crt")
+	// The leaf first, then a chain certificate that expires sooner: the
+	// metric is the leaf's.
+	if err := os.WriteFile(cert, []byte(testCertPEM(t, first)+testCertPEM(t, first.Add(-24*time.Hour))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var logs syncBuf
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		watchTLSCertificate(ctx, cert, func(context.Context) (bool, error) { return true, nil }, slog.New(slog.NewTextHandler(&logs, nil)))
+		close(done)
+	}()
+	waitUntil(t, func() bool { return edgeCertNotAfterUnix.Value() == first.Unix() })
+
+	// A key block before the certificate is skipped.
+	replaceFile(t, cert, "-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n"+testCertPEM(t, renewed))
+	waitUntil(t, func() bool { return edgeCertNotAfterUnix.Value() == renewed.Unix() })
+
+	// Not a certificate: logged, and the last expiry stays.
+	replaceFile(t, cert, "not a certificate")
+	waitUntil(t, func() bool { return strings.Contains(logs.String(), "cannot parse the certificate's expiry") })
+	if got := edgeCertNotAfterUnix.Value(); got != renewed.Unix() {
+		t.Fatalf("after an unparsable file the metric moved to %d", got)
+	}
+	// A CERTIFICATE block that is not DER: the same.
+	replaceFile(t, cert, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+	waitUntil(t, func() bool { return strings.Count(logs.String(), "cannot parse the certificate's expiry") >= 2 })
+	cancel()
+	<-done
+	if got := edgeCertNotAfterUnix.Value(); got != renewed.Unix() {
+		t.Fatalf("after a bad certificate block the metric moved to %d", got)
+	}
+}
+
+// The file removed between the digest and the parse (the kubelet swapping
+// the link): the read fails and nothing changes.
+func TestLeafNotAfterMissingFile(t *testing.T) {
+	if _, err := leafNotAfter(filepath.Join(t.TempDir(), "gone.crt")); err == nil {
+		t.Fatal("no error for a missing file")
 	}
 }
 

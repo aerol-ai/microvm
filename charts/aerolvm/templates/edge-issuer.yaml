@@ -1,0 +1,43 @@
+{{- if include "aerolvm.edgeACMEDNS" . }}
+{{- $acme := .Values.edge.acmeDNS }}
+{{- $eab := dig "externalAccountBinding" dict $acme }}
+# The edge certificate's issuer for edge.acmeDNS (ER15): ACME DNS-01 through
+# an acme-dns server, with cert-manager's built-in acmeDNS solver. The
+# login can change one TXT record, _acme-challenge.<domain> (a CNAME to the
+# login's fulldomain), and nothing else, so no DNS provider token is in the
+# cluster. The operator writes the account Secret from the login in
+# edge.acmeDNS.loginSecret. A namespaced Issuer: it reads its Secrets from
+# this namespace, next to the Certificate.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ include "aerolvm.name" . }}-edge
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+spec:
+  acme:
+    server: {{ $acme.server | default "https://acme-v02.api.letsencrypt.org/directory" | quote }}
+    {{- with $acme.email }}
+    email: {{ . | quote }}
+    {{- end }}
+    privateKeySecretRef:
+      name: {{ include "aerolvm.name" . }}-edge-acme-account
+    {{- if dig "keyID" "" $eab }}
+    externalAccountBinding:
+      keyID: {{ $eab.keyID | quote }}
+      keySecretRef:
+        name: {{ $eab.keySecret | quote }}
+        key: secret
+    {{- end }}
+    solvers:
+      - dns01:
+          acmeDNS:
+            host: {{ $acme.host | quote }}
+            accountSecretRef:
+              name: {{ .Values.cluster.name }}-edge-acme-dns
+              key: acmedns.json
+        selector:
+          dnsNames:
+            - {{ .Values.edge.domain | quote }}
+            - {{ printf "*.%s" .Values.edge.domain | quote }}
+{{- end }}

@@ -163,6 +163,12 @@ metadata:
   name: {{ .Values.cluster.name }}
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
+  {{- if include "aerolvm.edgeACMEDNS" . }}
+  annotations:
+    # The acme-dns login (edge.acmeDNS): the operator writes cert-manager's
+    # account Secret from it.
+    aerolvm.io/edge-acme-dns-login: {{ .Values.edge.acmeDNS.loginSecret | quote }}
+  {{- end }}
 spec:
   version: {{ .Values.cluster.version | default .Chart.AppVersion | quote }}
   cell: {{ .Values.cluster.cell }}
@@ -202,7 +208,14 @@ spec:
       {{- toYaml .Values.cluster.gateways.resources | nindent 6 }}
     service:
       type: {{ .Values.cluster.gateways.service.type }}
-      {{- with .Values.cluster.gateways.service.annotations }}
+      {{- /* edge.records: externalDNS adds ExternalDNS's hostname annotation;
+      one set in cluster.gateways.service.annotations wins. Behind the
+      bank's Gateway, ExternalDNS reads the routes' hostnames instead. */}}
+      {{- $annotations := deepCopy (.Values.cluster.gateways.service.annotations | default dict) }}
+      {{- if not .Values.cluster.gateways.gatewayRef }}
+      {{- $annotations = merge $annotations (include "aerolvm.edgeExternalDNS" . | fromJson) }}
+      {{- end }}
+      {{- with $annotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
       {{- end }}

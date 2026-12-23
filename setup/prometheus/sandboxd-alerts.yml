@@ -1213,3 +1213,26 @@ groups:
           summary: "the root helper refused a call from sandboxd"
           description: "{{ $labels.instance }}: the root helper refused {{ $labels.key }} ({{ $labels.key2 }}) in the last 5 minutes. sandboxd only sends what its own code built, so this is drift between sandboxd and the helper, or a compromised sandboxd. The create failed with a 500. Treat it as a security incident until drift is ruled out."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#root-helper-refusal-sandboxdroothelperrefusal"
+
+  # The edge certificate, for <domain> and *.<domain>: the API host and
+  # every sandbox link (plans/managed-sandbox-plane.md ER15). sandboxd reads
+  # it once a minute where its certificate watch is on
+  # (SB_TLS_CERT_WATCH_FILE; the Helm chart sets it with edge.enabled).
+  # Nothing in AerolVM renews a certificate someone brought, and an ACME
+  # renewal can fail with no other sign, so this is the guard.
+  - name: sandboxd.edge
+    rules:
+      # cert-manager renews a 90-day certificate with 30 days left, so 14
+      # days left means renewals have failed for two weeks. Unlike
+      # SandboxdClusterCertExpiring it keeps firing once the certificate
+      # has expired: that is when it matters most. 0 is "not read yet".
+      - alert: SandboxdEdgeCertExpiring
+        expr: aerolvm_edge_cert_not_after_unix > 0 and (aerolvm_edge_cert_not_after_unix - time()) < 1209600
+        for: 10m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "the edge certificate expires within 14 days"
+          description: "{{ $labels.instance }} serves an edge certificate that expires at {{ $value | humanizeTimestamp }}. Once it expires, the API host and every sandbox link fail TLS. A cert-manager certificate should have renewed by now: read its events and the issuer's. A certificate you brought (edge.existingTLSSecret) is yours to renew."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertexpiring"

@@ -622,13 +622,41 @@ networkPolicy:
 # from cert-manager (a chart prerequisite when this is on): point
 # certManager.issuerRef at your issuer, or name a kubernetes.io/tls Secret
 # you keep yourself. No pod holds a DNS provider token. Point the domain and
-# its wildcard at edge.service.
+# its wildcard at edge.service. AerolVM never calls a DNS provider: it only
+# checks the two records (cluster mode: the AerolCluster's EdgeDNS
+# condition; `aerolvm k8s verify`). Docs: kubernetes/dns-and-certificates.
 edge:
   enabled: false
   domain: ""
+  # Who writes the records <domain> and *.<domain>:
+  #   manual       you add them once at your DNS provider (the default).
+  #   externalDNS  your cluster's ExternalDNS: the chart puts its hostname
+  #                annotation on the edge's Service (cluster mode: the
+  #                gateways' Service).
+  #   aerol        Aerol writes them, for a name under an Aerol zone.
+  records: manual
   certManager:
     # For example { name: letsencrypt-dns, kind: ClusterIssuer }.
     issuerRef: {}
+  # Cluster mode: an ACME certificate through an acme-dns server, with no
+  # DNS provider token anywhere. Set host and the chart makes a namespaced
+  # Issuer with cert-manager's built-in acmeDNS solver; leave issuerRef
+  # empty. _acme-challenge.<domain> must be a CNAME to the login's
+  # fulldomain. loginSecret is a Secret in the release namespace with
+  # username, password, subdomain and fulldomain (acme-dns's /register
+  # answer); the operator turns it into the account Secret cert-manager
+  # reads.
+  acmeDNS:
+    host: ""
+    loginSecret: ""
+    # The ACME directory. Another CA (one with its own weekly limit) needs
+    # externalAccountBinding: keyID, and keySecret, a Secret with key
+    # "secret" holding the base64url MAC key the CA gives.
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: ""
+    externalAccountBinding:
+      keyID: ""
+      keySecret: ""
   # A Secret with tls.crt and tls.key for <domain> and *.<domain>, instead
   # of a cert-manager Certificate.
   existingTLSSecret: ""

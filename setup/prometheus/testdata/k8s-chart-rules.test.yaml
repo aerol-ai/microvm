@@ -252,3 +252,33 @@ tests:
             value: 3
           - labels: 'owner:aerolvm_usage_reserved_cpu_seconds:rate5m{aerolvm_cluster="c1",owner="team-b"}'
             value: 0.5
+
+  # The edge's records (ER15): 0 for 15 minutes fires; a record fixed in
+  # time (back to 1) and a check that cannot tell (the series gone) do not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_dns_ok{namespace="aerolvm",aerolcluster="prod",aerolvm_cluster="prod",aerolvm_component="operator",pod="op-0"}'
+        values: '0x20'
+      - series: 'aerolvm_edge_dns_ok{namespace="aerolvm",aerolcluster="fixed",aerolvm_cluster="fixed",aerolvm_component="operator",pod="op-0"}'
+        values: '0x10 1x10'
+      - series: 'aerolvm_edge_dns_ok{namespace="aerolvm",aerolcluster="unknown",aerolvm_cluster="unknown",aerolvm_component="operator",pod="op-0"}'
+        values: '0x10 _x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AerolVMEdgeDNSNotOnEdge
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: AerolVMEdgeDNSNotOnEdge
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              namespace: aerolvm
+              aerolcluster: prod
+              aerolvm_cluster: prod
+              aerolvm_component: operator
+              pod: op-0
+            exp_annotations:
+              summary: "prod's domain does not point at its edge"
+              description: "The domain of AerolCluster aerolvm/prod, or its wildcard, has no record or points somewhere other than the gateways' load balancer. The API and sandbox links fail, or go through a proxy that breaks SSH and TCP ports. The cluster's EdgeDNS condition names the record to fix."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgednsnotonedge"

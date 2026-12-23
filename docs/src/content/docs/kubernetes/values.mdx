@@ -138,7 +138,13 @@ Know this about warm sandboxes:
 |---|---|---|
 | `edge.enabled` | [The API and sandbox links over HTTPS](/kubernetes/networking/#https-for-the-api-and-sandbox-links). Needs `edge.domain` and a certificate. | `false` |
 | `edge.domain` | The API's host name. Sandbox links are under it. | none |
+| `edge.records` | Who writes the domain's two DNS records: `manual` (you), `externalDNS` (the chart adds ExternalDNS's annotation to the edge's Service) or `aerol` (Aerol, for an Aerol name). See [DNS and certificates](/kubernetes/dns-and-certificates/). | `manual` |
 | `edge.certManager.issuerRef` | The cert-manager issuer, as `name` and `kind`. It must sign a wildcard. | none |
+| `edge.acmeDNS.host` | Cluster mode: get the certificate through this acme-dns server instead of an issuer. The chart makes the Issuer. | none |
+| `edge.acmeDNS.loginSecret` | The Secret with the acme-dns login: `username`, `password`, `subdomain`, `fulldomain`. | none |
+| `edge.acmeDNS.server` | The ACME server. | Let's Encrypt |
+| `edge.acmeDNS.email` | The ACME account's email. | none |
+| `edge.acmeDNS.externalAccountBinding` | For an ACME server that needs it: `keyID`, and `keySecret`, a Secret with the key `secret`. | none |
 | `edge.existingTLSSecret` | Your own `kubernetes.io/tls` Secret for the domain and its wildcard, instead of an issuer. | none |
 | `edge.resources` | The `edge` container. | 0.25 CPU, 256 MiB |
 | `edge.service.type` | Single mode: the `aerolvm-edge` Service's type. (Cluster mode uses `cluster.gateways.service`.) | `LoadBalancer` |

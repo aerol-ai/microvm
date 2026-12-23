@@ -1,0 +1,191 @@
+package edgedns
+
+import (
+	"context"
+	"errors"
+	"net"
+	"strings"
+	"testing"
+)
+
+// fakeResolver answers from maps, as a DNS server would: a name in cnames
+// has that canonical name, a name in hosts has those addresses, and any
+// other name does not exist. Every name it is asked must be rooted (end in
+// a dot), as Check sends them.
+type fakeResolver struct {
+	hosts  map[string][]string
+	cnames map[string]string
+	errs   map[string]error
+}
+
+func unroot(h string) string {
+	if !strings.HasSuffix(h, ".") {
+		panic("asked for " + h + ", which is not rooted")
+	}
+	return strings.TrimSuffix(h, ".")
+}
+
+func (f fakeResolver) LookupHost(_ context.Context, h string) ([]string, error) {
+	h = unroot(h)
+	if err := f.errs[h]; err != nil {
+		return nil, err
+	}
+	if c, ok := f.cnames[h]; ok {
+		h = strings.TrimSuffix(c, ".")
+	}
+	if ips, ok := f.hosts[h]; ok {
+		return ips, nil
+	}
+	return nil, &net.DNSError{Err: "no such host", Name: h, IsNotFound: true}
+}
+
+func (f fakeResolver) LookupCNAME(_ context.Context, h string) (string, error) {
+	h = unroot(h)
+	if err := f.errs[h]; err != nil {
+		return "", err
+	}
+	if c, ok := f.cnames[h]; ok {
+		return c, nil
+	}
+	if _, ok := f.hosts[h]; ok {
+		return h + ".", nil
+	}
+	return "", &net.DNSError{Err: "no such host", Name: h, IsNotFound: true}
+}
+
+const (
+	domain = "sbx.example.com"
+	probe  = "aerolvm-dns-check-abc"
+	lb     = "k8s-aerolvm-gw-1234.elb.eu-west-1.amazonaws.com"
+)
+
+var wild = probe + "." + domain
+
+// The DNS check table (plan Phase 6 item 2, ER15): matches, an old address,
+// a proxy in front and no answer, with the edges around them.
+func TestCheck(t *testing.T) {
+	lbIPs := []string{"198.51.100.10", "198.51.100.11"}
+	timeout := &net.DNSError{Err: "i/o timeout", Name: domain, IsTimeout: true}
+	for _, tc := range []struct {
+		name       string
+		r          fakeResolver
+		domain     string
+		edge       []string
+		known, ok  bool
+		reason     string
+		msg        []string
+		notInMsg   []string
+		probeLabel string
+	}{
+		{name: "A records on the load balancer's addresses",
+			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: lbIPs, wild: {"198.51.100.11"}}},
+			edge:  []string{lb},
+			known: true, ok: true, reason: OnEdge, msg: []string{domain + " and *." + domain + " point at the edge's load balancer (CNAME " + lb + ")"}},
+		{name: "CNAMEs to the load balancer's name, whatever its addresses read now",
+			// A load balancer's name answers with its healthy zones only: the
+			// name's own addresses may differ from a lookup a moment later.
+			r: fakeResolver{hosts: map[string][]string{lb: {"198.51.100.10"}, "elsewhere": {"198.51.100.99"}},
+				cnames: map[string]string{domain: lb + ".", wild: strings.ToUpper(lb) + "."}},
+			edge:  []string{lb},
+			known: true, ok: true, reason: OnEdge},
+		{name: "a load balancer with an IP address only (GKE, AKS)",
+			r:     fakeResolver{hosts: map[string][]string{domain: {"203.0.113.5"}, wild: {"203.0.113.5"}}},
+			edge:  []string{"203.0.113.5"},
+			known: true, ok: true, reason: OnEdge, msg: []string{"(A/AAAA 203.0.113.5)"}},
+		{name: "names written in another case, with trailing dots, and an IPv4-mapped answer",
+			r:      fakeResolver{hosts: map[string][]string{domain: {"::ffff:203.0.113.5"}, wild: {"203.0.113.5"}}},
+			domain: "SBX.Example.com.",
+			edge:   []string{" 203.0.113.5 ", ""},
+			known:  true, ok: true, reason: OnEdge},
+		{name: "an old load balancer's address",
+			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: {"203.0.113.9"}, wild: {"203.0.113.9"}}},
+			edge:  []string{lb},
+			known: true, reason: WrongAddress,
+			msg: []string{domain + " points at 203.0.113.9; *." + domain + " points at 203.0.113.9, not at the edge",
+				"a proxy in front, which breaks SSH and TCP ports", "point " + domain + " and *." + domain + " at the edge's load balancer (CNAME " + lb + ")"}},
+		{name: "a proxy in front (Cloudflare's orange cloud)",
+			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: {"104.16.2.1", "104.16.1.1"}, wild: {"104.16.1.1"}}},
+			edge:  []string{lb},
+			known: true, reason: WrongAddress, msg: []string{domain + " points at 104.16.1.1, 104.16.2.1;", "a proxy in front"}},
+		{name: "one address of two is not the edge's",
+			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: {"198.51.100.10", "203.0.113.9"}, wild: lbIPs}},
+			edge:  []string{lb},
+			known: true, reason: WrongAddress, msg: []string{domain + " points at 203.0.113.9,"}, notInMsg: []string{"*." + domain + " points"}},
+		{name: "no answer for either name",
+			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs}},
+			edge:  []string{lb},
+			known: true, reason: NoRecord, msg: []string{"no record for " + domain + " and *." + domain + "; point"}},
+		{name: "the wildcard is missing",
+			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: lbIPs}},
+			edge:  []string{lb},
+			known: true, reason: NoRecord, msg: []string{"no record for *." + domain + ";"}},
+		{name: "a name with no addresses counts as no record",
+			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: lbIPs, wild: {}}},
+			edge:  []string{lb},
+			known: true, reason: NoRecord, msg: []string{"no record for *." + domain}},
+		{name: "one name missing and one on the wrong address",
+			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, domain: {"203.0.113.9"}}},
+			edge:  []string{lb},
+			known: true, reason: WrongAddress, msg: []string{"no record for *." + domain + "; " + domain + " points at 203.0.113.9"}},
+		{name: "a lookup that times out cannot tell",
+			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs, wild: lbIPs}, errs: map[string]error{domain: timeout}},
+			edge:  []string{lb},
+			known: false, reason: LookupFailed, msg: []string{"cannot look up " + domain + " ("}},
+		{name: "a missing record wins over a lookup that could not ask",
+			r:     fakeResolver{hosts: map[string][]string{lb: lbIPs}, errs: map[string]error{domain: timeout}},
+			edge:  []string{lb},
+			known: true, reason: NoRecord, msg: []string{"no record for *." + domain}},
+		{name: "no load balancer address yet",
+			edge:  nil,
+			known: false, reason: NoEdgeAddress, msg: []string{"has no address yet"}},
+		{name: "only empty load balancer entries",
+			edge:  []string{" ", ""},
+			known: false, reason: NoEdgeAddress},
+		{name: "the load balancer's name does not resolve, but the records name it",
+			r:     fakeResolver{cnames: map[string]string{domain: lb, wild: lb}},
+			edge:  []string{lb},
+			known: true, ok: true, reason: OnEdge},
+		{name: "the load balancer's name does not resolve and the records are addresses",
+			r:     fakeResolver{hosts: map[string][]string{domain: lbIPs, wild: lbIPs}, errs: map[string]error{lb: errors.New("server misbehaving")}},
+			edge:  []string{lb},
+			known: false, reason: LookupFailed, msg: []string{"(the edge's load balancer " + lb + " (server misbehaving))"}},
+		{name: "an answer that is not an address is not the edge's",
+			r:     fakeResolver{hosts: map[string][]string{domain: {"not-an-ip"}, wild: {"203.0.113.5"}}},
+			edge:  []string{"203.0.113.5"},
+			known: true, reason: WrongAddress, msg: []string{domain + " points at not-an-ip"}},
+		{name: "a hostname and an address both published",
+			r:     fakeResolver{hosts: map[string][]string{lb: {"198.51.100.10"}, domain: {"203.0.113.5"}, wild: {"198.51.100.10"}}},
+			edge:  []string{lb, "203.0.113.5"},
+			known: true, ok: true, reason: OnEdge, msg: []string{"(CNAME " + lb + "; A/AAAA 203.0.113.5)"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := tc.domain
+			if d == "" {
+				d = domain
+			}
+			got := Check(context.Background(), tc.r, d, tc.edge, probe)
+			if got.Known != tc.known || got.OK != tc.ok || got.Reason != tc.reason {
+				t.Fatalf("Check = %+v, want known=%v ok=%v reason=%s", got, tc.known, tc.ok, tc.reason)
+			}
+			for _, want := range tc.msg {
+				if !strings.Contains(got.Message, want) {
+					t.Errorf("message %q lacks %q", got.Message, want)
+				}
+			}
+			for _, not := range tc.notInMsg {
+				if strings.Contains(got.Message, not) {
+					t.Errorf("message %q has %q", got.Message, not)
+				}
+			}
+		})
+	}
+}
+
+// The wildcard's test name is new each time, so a record made for one
+// fixed name cannot stand in for the wildcard.
+func TestProbeLabel(t *testing.T) {
+	a, b := ProbeLabel(), ProbeLabel()
+	if a == b || !strings.HasPrefix(a, "aerolvm-dns-check-") || len(a) != len("aerolvm-dns-check-")+12 {
+		t.Fatalf("ProbeLabel() = %q, %q", a, b)
+	}
+}
