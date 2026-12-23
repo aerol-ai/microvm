@@ -538,6 +538,31 @@ func TestSupportBundleFailurePaths(t *testing.T) {
 		t.Fatalf("stderr = %q", h.stderr.String())
 	}
 
+	// The member and leader reads fail: no nodes.json (a guessed node list
+	// would disagree with `get nodes`), the other reads still land.
+	f4 := newSupportFake(t)
+	f4.failing["/v1/cluster/members"], f4.failing["/v1/cluster/leader"] = true, true
+	h4, env4 := supportSetup(t, f4)
+	out4 := filepath.Join(t.TempDir(), "members.tar.gz")
+	if code := h4.run("support", "bundle", "--yes", "-o", out4, "--env-file", env4); code != exitOK {
+		t.Fatalf("members failing = %d %s", code, h4.stderr.String())
+	}
+	raw, stream, files = readSupportBundle(t, out4)
+	assertNoPlanted(t, "the archive file", raw)
+	assertNoPlanted(t, "the tar stream", stream)
+	assertNoPlanted(t, "stderr", []byte(h4.stderr.String()))
+	if _, ok := files["sandboxd/nodes.json"]; ok {
+		t.Fatal("nodes.json written without a member list")
+	}
+	if _, ok := files["sandboxd/errors.json"]; !ok {
+		t.Fatalf("a failed member read stopped the metrics read: %v", files)
+	}
+	for _, path := range []string{"/v1/cluster/members", "/v1/cluster/leader"} {
+		if !strings.Contains(h4.stderr.String(), "could not read sandboxd "+path+" (other)") {
+			t.Fatalf("stderr = %q", h4.stderr.String())
+		}
+	}
+
 	// sandboxd unreachable and nothing else to read: a clear error.
 	f2 := newSupportFake(t)
 	h2, _ := supportSetup(t, f2)
