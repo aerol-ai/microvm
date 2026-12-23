@@ -1381,7 +1381,8 @@ What it reads:
     your kubectl. It needs get and list on aerolclusters.aerolvm.io, pods
     and events; it never reads Secrets, ConfigMaps or logs. It reads one
     install: if AerolClusters are in more than one namespace, it lists
-    the namespaces, writes nothing, and asks for --namespace.
+    the namespaces, writes nothing, and exits 2: add --namespace, or
+    --all-installs to read them all.
 
 What it leaves out:
   - every setting not on the allowlist. A listed setting whose value
@@ -1417,5 +1418,6 @@ Flags:
   --context <name>          the saved aerolvm context to use
 
 Exit codes: 0 written; 1 not written (you said no, or nothing could be
-read); 2 usage, or no terminal and no --yes.
+read); 2 usage, no terminal and no --yes, or more than one install
+found and neither --namespace nor --all-installs.
 `

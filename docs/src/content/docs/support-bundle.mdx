@@ -37,7 +37,7 @@ aerolvm support bundle --kube-context my-eks
 
 The command finds your install by its `AerolCluster`. On the EKS install from these docs, that is the `aerolvm-system` namespace. It also reads the workers' namespace, `aerolvm-workers`, which is the chart's default. If your login may not list `AerolCluster`s in every namespace, or the command finds none, it reads the chart's namespaces instead: `aerolvm`, `aerolvm-system` and `aerolvm-workers`.
 
-A bundle reads one install. If your kube cluster has `AerolCluster`s in more than one namespace, the command reads none of them. It lists their namespace names on screen, writes nothing, and asks you to pick one with `--namespace`. To put every install in one bundle, add `--all-installs`.
+A bundle reads one install. If your kube cluster has `AerolCluster`s in more than one namespace, the command reads none of them. It lists their namespace names on screen, writes nothing, and exits with code 2. A script that runs it there stops too, even with `--yes`. Pick one install with `--namespace`, or add `--all-installs` to put every install in one bundle.
 
 If you put your install somewhere else, name it:
 
@@ -73,12 +73,12 @@ This is the full list. The command copies nothing else.
 A setting on the list goes in with its value only when sandboxd could read that value:
 
 - a true or false;
-- a whole number of at most 12 digits, and for a port, a number from 1 to 65535;
+- a whole number with only the digits its setting needs: at most 6 for a count, 8 for a size in MiB or GiB or a PID limit, and 12 for a byte limit; for a port, a number from 1 to 65535;
 - a decimal of at most 6 digits on each side of the point, such as `0.85`;
-- a time like `30s` or `1h30m`, or `90d` for the two token lifetimes;
+- a time of at most 6 digits, like `30s` or `1h30m`, or `90d` for the two token lifetimes;
 - one of the setting's fixed words (for `SB_CONTAINER_ENGINE`, only `docker`, `containerd` or `kubepod`).
 
-Any other value goes in as "set, value not shown". So a word, a key or a long number pasted on the wrong line stays out. A short number pasted on a number line goes in, because the command cannot tell it from a real setting. Three settings always go in as "set, value not shown": `SB_LOG_LEVEL`, `SB_KUBEPOD_DEFAULT_RUNTIME` and `SB_OPERATOR_VOLUME_SCOPE`. The last one is made from your admin token, so even its value is kept home.
+Any other value goes in as "set, value not shown". So a word, a key or a long number pasted on the wrong line stays out. A short number pasted on a number line goes in, because the command cannot tell it from a real setting. A 12-digit number, such as a cloud account ID, can go in only on a byte-limit line. Three settings always go in as "set, value not shown": `SB_LOG_LEVEL`, `SB_KUBEPOD_DEFAULT_RUNTIME` and `SB_OPERATOR_VOLUME_SCOPE`. The last one is made from your admin token, so even its value is kept home.
 
 <details>
 <summary>The 131 settings whose values can go in</summary>
@@ -112,11 +112,17 @@ Add `--include-text` only when support asks for the messages. It adds the messag
 | `--kube-context <name>` | Also read the Kubernetes side with this kube context. |
 | `--namespace <ns>` | The namespace of your install. The default is the namespace of your `AerolCluster`, or `aerolvm` and `aerolvm-system` if your login may not list them. |
 | `--worker-namespace <ns>` | The namespace of your workers. The default is `aerolvm-workers`. |
-| `--all-installs` | Read every install the command finds, when your kube cluster has more than one. Without it, the command asks you to pick one with `--namespace`. |
+| `--all-installs` | Read every install the command finds, when your kube cluster has more than one. Without it, the command exits with code 2 and asks you to pick one with `--namespace`. |
 | `--env-file <path>` | A settings file to read. |
 | `--json` | Print what is inside as JSON. |
 
 If the command cannot read anything at all, for example because the server is down and you gave no kube context, it says so and writes nothing. If only some reads fail, it writes the rest and names each failed read with a short code.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | The file was written. |
+| `1` | No file: you said no, or the command could read nothing. |
+| `2` | No file: a wrong option; no terminal and no `--yes`; or more than one install and neither `--namespace` nor `--all-installs`. |
 
 ## Same thing from the SDK
 
