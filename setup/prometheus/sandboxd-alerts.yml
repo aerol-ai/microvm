@@ -855,40 +855,75 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-ingress-topology.md"
 
   # The mass-death brake and the gateways' liveness reports
-  # (internal/cluster/brake.go, liveness.go). Only the leader sets the held
-  # gauge; every other server reports 0, so the rules take the max.
+  # (internal/cluster/brake.go, liveness.go).
   - name: sandboxd.cluster-brake
     interval: 30s
     rules:
-      # The leader holds the moves of nodes it calls dead: more than the
-      # share of workers died inside the window, or the cell cannot hear
-      # them (its gateways stopped reporting). Their sandboxes stay where
-      # they are, down, until the nodes come back or an admin releases the
-      # brake. A short hold is a cut that healed; five minutes needs a
-      # person to decide.
+      # Every rule here groups by aerolvm_cluster, so one Prometheus that
+      # scrapes many cells keeps them apart: the chart's ServiceMonitors add
+      # that label, and a plain Prometheus gets it from a target label in
+      # its scrape config (labels: {aerolvm_cluster: <cell>}). Without the
+      # label each rule still works for one cell. Only the leader sets these
+      # gauges; every other server reports 0, hence max.
+      #
+      # The leader holds the moves of nodes it may not call dead: their own
+      # link is down and the cell has no proof they died (a gateway that
+      # named them went silent, this leader is new, or the witness forgot
+      # them), or more than the share of workers died inside the window.
+      # Their sandboxes stay where they are, down, until the nodes come
+      # back, an operator deletes them or calls them gone, or an admin
+      # releases them. A short hold is a cut that healed; five minutes
+      # needs a person to decide.
       - alert: SandboxdClusterBrakeHeld
-        expr: max(aerolvm_cluster_brake_held) == 1
+        expr: max by (aerolvm_cluster) (aerolvm_cluster_brake_held_nodes) > 0
         for: 5m
         labels:
           severity: critical
           component: cluster-brake
         annotations:
-          summary: "The mass-death brake holds: sandboxes on dead nodes are not being moved"
-          description: "aerolvm_cluster_brake_held has been 1 for 5 minutes. The leader is holding failover for nodes it calls dead, because more than the share of workers died at once or the cell's gateways stopped reporting. Run `aerolvm brake` to see why and which nodes. If the nodes are really gone, release it with `aerolvm brake release --reason`."
+          summary: "The mass-death brake holds: sandboxes on nodes the cell lost are not being moved"
+          description: "{{ $labels.aerolvm_cluster }}: the leader has held the failover of {{ $value }} node(s) for 5 minutes, because the cell has no proof they died or more than the share of workers died at once. Run `aerolvm brake` to see why and which nodes. If a node is really gone, delete it (`aerolvm delete node`) or release the held nodes with `aerolvm brake release --reason`."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterbrakeheld"
+      # A node has been unheard for a quarter of an hour: its own link is
+      # down and the cell cannot prove it died. It is never moved on its
+      # own; a person must find out whether it still runs its sandboxes.
+      - alert: SandboxdClusterNodeUnheardTooLong
+        expr: max by (aerolvm_cluster) (aerolvm_cluster_brake_oldest_unheard_seconds) > 900
+        for: 1m
+        labels:
+          severity: critical
+          component: cluster-brake
+        annotations:
+          summary: "A node has been unheard for more than 15 minutes; its sandboxes are held"
+          description: "{{ $labels.aerolvm_cluster }}: a node has been unheard for {{ $value }} seconds. Its link is down and no gateway proves it died, so its sandboxes stay held and are down. Find out whether the node still runs. If it is gone for good, delete it (`aerolvm delete node`); if its site is only cut off, fix the link."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusternodeunheardtoolong"
+      # A gateway names a worker alive while the worker's own link has
+      # been down for ten minutes. The gateway's word keeps the worker (it
+      # is never moved), so if the gateway is wrong the worker's sandboxes
+      # stay down with nothing else to say so.
+      - alert: SandboxdClusterGatewayVeto
+        expr: max by (aerolvm_cluster) (aerolvm_cluster_liveness_veto_oldest_seconds) > 600
+        for: 1m
+        labels:
+          severity: warning
+          component: cluster-brake
+        annotations:
+          summary: "A gateway names a worker alive whose own link has been down for 10 minutes"
+          description: "{{ $labels.aerolvm_cluster }}: for {{ $value }} seconds a gateway's liveness reports have named a worker whose own link is down. The worker is kept, not moved. Check the worker and its link (`aerolvm get nodes`); if it is gone, delete it (`aerolvm delete node`)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclustergatewayveto"
       # A worker's own link (its capacity pushes) still reaches the cell
       # while the gateways' gossip has lost it, for a quarter of an hour:
       # a partition inside the data plane. The worker is not moved; its
       # sandboxes may not be reachable through the gateways.
       - alert: SandboxdClusterLivenessViewsDisagree
-        expr: sum(rate(aerolvm_cluster_liveness_views_disagree_total[10m])) > 0
+        expr: sum by (aerolvm_cluster) (rate(aerolvm_cluster_liveness_views_disagree_total[10m])) > 0
         for: 15m
         labels:
           severity: warning
           component: cluster-brake
         annotations:
           summary: "Gateways lost a worker that still reaches the cell"
-          description: "For 15 minutes the leader has found a worker that the gateways' liveness reports no longer name while its own capacity pushes still arrive. The worker is kept, not moved. Check the gateways' gossip against the worker (`aerolvm get nodes`)."
+          description: "{{ $labels.aerolvm_cluster }}: for 15 minutes the leader has found a worker that the gateways' liveness reports no longer name while its own capacity pushes still arrive. The worker is kept, not moved. Check the gateways' gossip against the worker (`aerolvm get nodes`)."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlivenessviewsdisagree"
       # Orchestrator nodes keep refusing liveness reports: a change-only or
       # hash-only report that does not match the list they hold. Each
@@ -896,15 +931,42 @@ groups:
       # means the two sides never agree, and the reports cost a full list
       # every sync.
       - alert: SandboxdClusterLivenessReportsRefused
-        expr: sum(rate(aerolvm_cluster_liveness_reports_total{key="refused"}[10m])) > 0.1
+        expr: sum by (aerolvm_cluster) (rate(aerolvm_cluster_liveness_reports_total{key="refused"}[10m])) > 0.1
         for: 15m
         labels:
           severity: warning
           component: cluster-brake
         annotations:
           summary: "Orchestrator nodes keep refusing the gateways' liveness reports"
-          description: "More than one liveness report every 10 seconds has been refused for 15 minutes. A gateway and an orchestrator node disagree on the list the reports build on. The cell still works (each refusal brings a full list), but check that gateways and orchestrator nodes run builds of one release."
+          description: "{{ $labels.aerolvm_cluster }}: more than one liveness report every 10 seconds has been refused for 15 minutes. A gateway and an orchestrator node disagree on the list the reports build on. The cell still works (each refusal brings a full list), but check that gateways and orchestrator nodes run builds of one release."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlivenessreportsrefused"
+      # The servers' SB_DEAD_OWNER_GRACE is shorter than twice the
+      # ownership lease a worker reports. The leader already waits the
+      # longer time (a worker may run its sandboxes until its lease ends),
+      # so nothing runs twice; this says the setting is wrong.
+      - alert: SandboxdClusterGraceBelowWorkerLease
+        expr: max by (aerolvm_cluster) (aerolvm_cluster_dead_owner_grace_raised) == 1
+        for: 10m
+        labels:
+          severity: warning
+          component: cluster-brake
+        annotations:
+          summary: "The dead-owner grace is shorter than the workers' lease"
+          description: "{{ $labels.aerolvm_cluster }}: SB_DEAD_OWNER_GRACE on the servers is shorter than twice the ownership lease a worker reports. The leader waits the longer time, so failover is slower than the setting says. Set the same SB_DEAD_OWNER_GRACE on servers and workers."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclustergracebelowworkerlease"
+      # In a cell with remote workers, a server without SB_CLUSTER_LINK_LISTEN
+      # cannot hear the gateways' reports. As leader it holds every node
+      # behind the link as unheard, so no remote worker ever fails over.
+      - alert: SandboxdClusterLinkServersMissing
+        expr: max by (aerolvm_cluster) (aerolvm_cluster_link_servers_missing) > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: cluster-brake
+        annotations:
+          summary: "Servers in a remote cell do not serve the link"
+          description: "{{ $labels.aerolvm_cluster }}: {{ $value }} server(s) in a cell with remote workers do not set SB_CLUSTER_LINK_LISTEN. While one of them leads, no worker behind the link fails over. Set SB_CLUSTER_LINK_LISTEN on every server."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlinkserversmissing"
 
   - name: sandboxd.remote-mcp
     interval: 30s

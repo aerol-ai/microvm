@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,11 +12,25 @@ import (
 )
 
 // TestClusterBrakeAlertRules lints the mass-death brake alert group
-// (plans/managed-sandbox-plane.md Phase 3): the three alerts exist with
-// their severities, every rule is complete, every metric it queries is
+// (plans/managed-sandbox-plane.md Phase 3): the alerts exist with their
+// severities, every rule is complete, every metric it queries is
 // registered in the Go tree, labels are the positional key an expvar map
-// exports, the held rule takes the max (only the leader sets the gauge),
-// and every runbook_url lands on a heading of setup/runbooks/cluster-brake.md.
+// exports, every rule groups by the cell (aerolvm_cluster) so one
+// Prometheus keeps many cells apart, a gauge only the leader sets is read
+// with max, and every runbook_url lands on a heading of
+// setup/runbooks/cluster-brake.md. TestChartCarriesSetupAlertsAsIs keeps
+// the chart's copies equal to these.
+// leaderGauges are the brake gauges only the Raft leader sets; every other
+// server reports 0.
+var leaderGauges = []string{
+	"aerolvm_cluster_brake_held",
+	"aerolvm_cluster_brake_held_nodes",
+	"aerolvm_cluster_brake_oldest_unheard_seconds",
+	"aerolvm_cluster_liveness_veto_oldest_seconds",
+	"aerolvm_cluster_dead_owner_grace_raised",
+	"aerolvm_cluster_link_servers_missing",
+}
+
 func TestClusterBrakeAlertRules(t *testing.T) {
 	root := repoRoot(t)
 	raw, err := os.ReadFile(filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"))
@@ -38,8 +53,12 @@ func TestClusterBrakeAlertRules(t *testing.T) {
 	}
 	want := map[string]string{
 		"SandboxdClusterBrakeHeld":              "critical",
+		"SandboxdClusterNodeUnheardTooLong":     "critical",
+		"SandboxdClusterGatewayVeto":            "warning",
 		"SandboxdClusterLivenessViewsDisagree":  "warning",
 		"SandboxdClusterLivenessReportsRefused": "warning",
+		"SandboxdClusterGraceBelowWorkerLease":  "warning",
+		"SandboxdClusterLinkServersMissing":     "warning",
 	}
 	registered := goMetricLiterals(t, root)
 	metricRE := regexp.MustCompile(`aerolvm_[a-z0-9_]+`)
@@ -63,6 +82,9 @@ func TestClusterBrakeAlertRules(t *testing.T) {
 				t.Errorf("%s: runbook_url %q is not a heading of cluster-brake.md", r.Alert, r.Annotations["runbook_url"])
 			}
 			for _, name := range metricRE.FindAllString(r.Expr, -1) {
+				if slices.Contains(chartTargetLabels, name) {
+					continue
+				}
 				if !registered[name] {
 					t.Errorf("%s queries %s, which no Go file registers", r.Alert, name)
 				}
@@ -72,8 +94,13 @@ func TestClusterBrakeAlertRules(t *testing.T) {
 					t.Errorf("%s uses label %s; expvar maps export only key", r.Alert, m[1])
 				}
 			}
-			if strings.Contains(r.Expr, "aerolvm_cluster_brake_held") && !strings.Contains(r.Expr, "max(") {
-				t.Errorf("%s reads the held gauge without max: every server but the leader reports 0", r.Alert)
+			if !strings.Contains(r.Expr, " by (aerolvm_cluster) (") {
+				t.Errorf("%s does not group by aerolvm_cluster: one Prometheus scraping many cells would mix them", r.Alert)
+			}
+			for _, g := range leaderGauges {
+				if strings.Contains(r.Expr, g+")") && !strings.Contains(r.Expr, "max by (aerolvm_cluster) ("+g+")") {
+					t.Errorf("%s reads %s without max: every server but the leader reports 0", r.Alert, g)
+				}
 			}
 		}
 	}

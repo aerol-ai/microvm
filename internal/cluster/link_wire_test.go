@@ -253,8 +253,13 @@ func TestClusterLinkAuthorizerAndBrake(t *testing.T) {
 	}
 
 	c.recordLinkReport("gw-1", LinkReport{Members: []LinkMember{{NodeID: "w-1", Role: config.NodeRoleWorker}}})
-	if !allow("w-1") || c.ownerVerdict("w-1") == deathUnheard || c.ownerVerdict("w-2") == deathUnheard {
+	if !allow("w-1") || c.ownerVerdict("w-1") != deathNone {
 		t.Fatal("a reported worker is refused, or the brake holds while heard")
+	}
+	// A node no gateway ever named stays unheard however much the cell
+	// reports: no one saw it die (#1960 P1).
+	if c.ownerVerdict("w-2") != deathUnheard {
+		t.Fatal("a node no gateway named is not unheard")
 	}
 	// A link member that went dead in the index is still let in for the
 	// grace, then refused.

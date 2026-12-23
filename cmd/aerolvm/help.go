@@ -546,19 +546,24 @@ Usage: aerolvm brake [status]
        aerolvm brake release --reason "<why>"
 
 When more than a share of a cell's workers die at once, or the cell cannot
-hear whether they died (its gateways stopped reporting), the leader holds
-their sandboxes where they are instead of moving them: a cut link looks
-like a dead fleet. A death the gateways confirm still moves.
+prove that a node died (a gateway that saw it went quiet), the leader
+holds their sandboxes where they are instead of moving them: a cut link
+looks like a dead fleet, and a sandbox must never run twice. A death every
+gateway confirms still moves, and so does a node you deleted
+(aerolvm delete node), which is the best fix for a node that is gone.
 
-status (the default) prints whether the brake holds, why, and which nodes
-it holds.
+status (the default) prints whether the brake holds, why, which nodes it
+holds and since when, and the dead-owner grace the leader uses.
 
-release lets the held moves go ahead for one window
-(SB_CLUSTER_BRAKE_WINDOW, 5m by default). After it the brake holds again
-if the deaths are still there. --reason is required; it goes in the audit
-log. Safe to repeat inside the window: a second release changes nothing.
+release lets the moves of the nodes held now go ahead for one window
+(SB_CLUSTER_BRAKE_WINDOW, 5m by default). It names those nodes; a node cut
+off after it is held again. --reason is required; it goes in the audit
+log with your name. Safe to repeat: releasing the same nodes again inside
+the window changes nothing.
 
-Needs an admin. Exit 1 when the brake holds nothing to release.
+Needs an admin who is a named person: an API token (avm_) or single
+sign-on. The operator token is refused. Exit 1 when the brake holds
+nothing to release.
 `
 
 const drainHelp = `Cordon a node, then wait until it runs no sandboxes.

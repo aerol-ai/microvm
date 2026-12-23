@@ -3,9 +3,11 @@ package v1
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
+	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
 // The mass-death brake's admin routes (internal/cluster/brake.go):
@@ -14,10 +16,14 @@ import (
 //	POST /v1/cluster/brake/release  {"reason": "..."}: let the held moves go
 //	                                for one window (ER3, D23)
 //
-// Both are fleet.admin and refuse node certificates (op in routes.go): a
-// release moves sandboxes off nodes the cluster cannot confirm dead, so
-// only the customer's admin or the fleet manager may ask, never a node. The
-// leader acts; any other server forwards the call to it once.
+// Both are fleet.admin and refuse node certificates (op in routes.go). A
+// release moves sandboxes off nodes the cluster cannot confirm dead, so it
+// takes a named person: the customer's admin or the fleet manager, with an
+// API token (avm_), single sign-on, Kubernetes or the managed control
+// plane. Never a node, a server, a background loop, a sandbox credential,
+// or the shared operator token, which names no one (brakeReleaseActor).
+// The leader acts; any other server forwards the call to it once, and the
+// forwarded call keeps its caller.
 
 const clusterBrakeLeaderHeader = "X-Cluster-Brake-Leader"
 
@@ -40,9 +46,14 @@ func (h *handlers) clusterBrakeRelease(w http.ResponseWriter, r *http.Request) {
 			apihttp.WriteError(w, http.StatusBadRequest, "invalid JSON body: want {\"reason\": \"...\"}")
 			return
 		}
-		st, err := ctrl.ReleaseBrake(r.Context(), clusterOperatorActor(r), req.Reason)
+		by, ok := brakeReleaseActor(r)
+		if !ok {
+			apihttp.WriteError(w, http.StatusForbidden, "a brake release needs a named person: use an API token (avm_) or single sign-on, not the operator token or a node's certificate")
+			return
+		}
+		st, err := ctrl.ReleaseBrake(r.Context(), by, req.Reason)
 		switch {
-		case errors.Is(err, cluster.ErrBrakeReasonRequired):
+		case errors.Is(err, cluster.ErrBrakeReasonRequired), errors.Is(err, cluster.ErrBrakeActorRequired):
 			apihttp.WriteError(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, cluster.ErrBrakeNotHeld), errors.Is(err, cluster.ErrClusterVersion):
 			apihttp.WriteError(w, http.StatusConflict, err.Error())
@@ -55,6 +66,29 @@ func (h *handlers) clusterBrakeRelease(w http.ResponseWriter, r *http.Request) {
 			apihttp.WriteJSON(w, http.StatusOK, st)
 		}
 	})
+}
+
+// brakeReleaseActor names the person behind a release, as "name (id)", or
+// refuses the call: only a credential that names one person may release.
+func brakeReleaseActor(r *http.Request) (string, bool) {
+	access, ok := controlplane.AccessFromContext(r.Context())
+	if !ok {
+		return "", false
+	}
+	p := access.Principal
+	switch p.Kind {
+	case controlplane.PrincipalToken, controlplane.PrincipalOIDC, controlplane.PrincipalKubernetes, controlplane.PrincipalControlPlane:
+	default:
+		return "", false
+	}
+	id, name := strings.TrimSpace(p.ID), strings.TrimSpace(p.Name)
+	switch {
+	case id == "":
+		return "", false
+	case name == "" || name == id:
+		return id, true
+	}
+	return name + " (" + id + ")", true
 }
 
 // onBrakeLeader runs serve on the leader, and forwards the call to it from

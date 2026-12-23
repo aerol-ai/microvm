@@ -7585,6 +7585,9 @@ func (s *Service) Capacity() capacity.Snapshot {
 	}
 	snap.EgressGatewayReady = s.EgressGatewayReady()
 	snap.OwnershipLeaseFile = s.cfg.EnableCluster && s.cfg.OwnershipLeaseFile != ""
+	if s.cfg.EnableCluster {
+		snap.OwnershipLeaseMS = cluster.OwnershipLease(s.cfg).Milliseconds()
+	}
 	// Warm-pool entry status: how GET /v1/warm-pools on any node reports
 	// this one, with no fan-out (W1).
 	snap.WarmPools = s.localWarmPoolStatus()

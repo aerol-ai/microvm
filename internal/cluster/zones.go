@@ -151,7 +151,9 @@ type zoneMemory struct {
 type nodeFact struct {
 	zone      string
 	leaseFile bool
-	seen      time.Time // when it was recorded
+	// lease is the node's own ownership lease, as it last reported it.
+	lease time.Duration
+	seen  time.Time // when it was recorded
 }
 
 func (z *zoneMemory) record(nodeID, zone string) {
@@ -201,6 +203,30 @@ func (z *zoneMemory) leaseFileOf(nodeID string) bool {
 	z.mu.RLock()
 	defer z.mu.RUnlock()
 	return z.zones[nodeID].leaseFile
+}
+
+// leaseOf is nodeID's own ownership lease as it last reported it, or 0.
+func (z *zoneMemory) leaseOf(nodeID string) time.Duration {
+	if z == nil {
+		return 0
+	}
+	z.mu.RLock()
+	defer z.mu.RUnlock()
+	return z.zones[nodeID].lease
+}
+
+// longestLease is the longest ownership lease any node reported.
+func (z *zoneMemory) longestLease() time.Duration {
+	if z == nil {
+		return 0
+	}
+	z.mu.RLock()
+	defer z.mu.RUnlock()
+	var out time.Duration
+	for _, f := range z.zones {
+		out = max(out, f.lease)
+	}
+	return out
 }
 
 // lastHeard is when nodeID's last heartbeat reached this server (C19), or

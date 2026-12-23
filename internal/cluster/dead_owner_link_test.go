@@ -9,14 +9,15 @@ import (
 )
 
 // TestReconcileDeadOwnersSparesAnUnheardLinkCell pins the dead-owner rule
-// with the BYOC link on (D8, liveness.go): while no gateway reports, an
-// owner that gossip does not hold, or holds only at a link address, is
-// unheard, not dead: its mark is an unheard one, which the brake holds. An
-// owner gossip holds at a real address and shows dead is marked dead as
-// before. Once a gateway reports, an owner gossip does not hold is marked
-// dead; one at a link address stays unheard until a gateway has reported
-// for linkConfirmAfter, then its death is confirmed. Deleting the
-// markUnheard branch from reconcileDeadOwners fails the first check.
+// with the BYOC link on (D8, liveness.go): the default is hold. While no
+// gateway reports, an owner gossip does not hold, or holds only at a link
+// address, is unheard, not dead: its mark is an unheard one, which the
+// brake holds. An owner gossip holds at a real address and shows dead is
+// marked dead as before. A gateway reporting changes nothing for an owner
+// no gateway ever named: no one saw it die (#1960 P1). A link member every
+// gateway that named it has lost, once the witness has heard the cell for
+// a whole evidence window, is dead. Deleting the markUnheard branch from
+// markByVerdict fails the first check.
 func TestReconcileDeadOwnersSparesAnUnheardLinkCell(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test: requires real raft socket")
@@ -70,16 +71,37 @@ func TestReconcileDeadOwnersSparesAnUnheardLinkCell(t *testing.T) {
 		t.Fatal("the brake does not hold an unheard cell")
 	}
 
-	// A gateway reports, naming neither remote worker: the one gossip does
-	// not hold is dead; the link member waits for a settled gateway.
-	w.record("gw-1", LinkReport{Members: []LinkMember{{NodeID: "gw-1", Role: JoinRoleIngress}}})
+	// A gateway names linked-w, then reports without it for a window:
+	// linked-w is lost. remote-w, which no gateway ever named, stays
+	// unheard however long the gateway reports.
+	gw := func(ids ...string) {
+		members := []LinkMember{{NodeID: "gw-1", Role: JoinRoleIngress}}
+		for _, id := range ids {
+			members = append(members, LinkMember{NodeID: id, Role: config.NodeRoleWorker})
+		}
+		w.record("gw-1", LinkReport{Members: members})
+	}
+	gw("linked-w")
 	c.reconcileDeadOwners(context.Background())
-	want("one report", map[string]bool{"remote-w": false, "linked-w": true, "flat-w": false})
-
-	for range int(linkConfirmAfter / linkSyncEvery) {
+	if _, marked := c.deadOwners.snapshot()["linked-w"]; marked {
+		t.Fatal("a worker a gateway names is still marked")
+	}
+	for range int((linkEvidenceWindow + linkConfirmAfter) / linkSyncEvery) {
 		now = now.Add(linkSyncEvery)
-		w.record("gw-1", LinkReport{Members: []LinkMember{{NodeID: "gw-1", Role: JoinRoleIngress}}})
+		gw()
 	}
 	c.reconcileDeadOwners(context.Background())
-	want("a settled gateway", map[string]bool{"remote-w": false, "linked-w": false, "flat-w": false})
+	want("a settled gateway lost it", map[string]bool{"remote-w": true, "linked-w": false, "flat-w": false})
+
+	// The witness forgets linked-w after linkForgetAfter: forgetting is no
+	// evidence, so its mark turns unheard again (#1960 P1).
+	for range int(linkForgetAfter/linkSyncEvery) + 1 {
+		now = now.Add(linkSyncEvery)
+		gw()
+	}
+	if w.holds("linked-w") {
+		t.Fatal("precondition: the witness still holds linked-w")
+	}
+	c.reconcileDeadOwners(context.Background())
+	want("forgotten", map[string]bool{"remote-w": true, "linked-w": true, "flat-w": false})
 }

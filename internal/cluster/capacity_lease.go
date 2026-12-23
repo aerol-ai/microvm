@@ -380,7 +380,8 @@ func (c *capacityLeaseCache) putReported(nodeID string, snap capacity.Snapshot, 
 		c.leases[nodeID] = capacityLease{snapshot: snap, updated: updated, mark: mark}
 	}
 	c.mu.Unlock()
-	c.zones.recordFact(nodeID, nodeFact{zone: memberZone(Member{Capacity: snap}), leaseFile: snap.OwnershipLeaseFile})
+	c.zones.recordFact(nodeID, nodeFact{zone: memberZone(Member{Capacity: snap}), leaseFile: snap.OwnershipLeaseFile,
+		lease: reportedOwnershipLease(snap.OwnershipLeaseMS)})
 	if marked {
 		c.unreported.reported(nodeID, mark)
 	}
@@ -412,6 +413,41 @@ func (c *capacityLeaseCache) lastKnownLeaseFile(nodeID string) bool {
 		return false
 	}
 	return c.zones.leaseFileOf(nodeID)
+}
+
+// maxReportedOwnershipLease bounds the ownership lease a node may report:
+// the leader waits twice the longest one, so a broken or hostile node must
+// not stop every failover in the cell for longer than this.
+const maxReportedOwnershipLease = time.Hour
+
+// reportedOwnershipLease is a reported lease in milliseconds as a duration,
+// within 0 and maxReportedOwnershipLease.
+func reportedOwnershipLease(ms int64) time.Duration {
+	if ms <= 0 {
+		return 0
+	}
+	if ms >= maxReportedOwnershipLease.Milliseconds() {
+		return maxReportedOwnershipLease
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// ownershipLeaseOf is nodeID's own ownership lease, as its last heartbeat
+// to this server said, or 0 when it never said.
+func (c *capacityLeaseCache) ownershipLeaseOf(nodeID string) time.Duration {
+	if c == nil {
+		return 0
+	}
+	return c.zones.leaseOf(nodeID)
+}
+
+// longestOwnershipLease is the longest ownership lease any node told this
+// server, or 0.
+func (c *capacityLeaseCache) longestOwnershipLease() time.Duration {
+	if c == nil {
+		return 0
+	}
+	return c.zones.longestLease()
 }
 
 // lastHeard is when nodeID's last heartbeat reached this server (C19).

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,7 +39,13 @@ func (s *Service) RecordBrake(ev cluster.BrakeEvent) {
 		fields = append(fields, fmt.Sprintf("dead=%d/%d", ev.Dead, ev.Workers))
 	}
 	if by := strings.TrimSpace(ev.By); by != "" {
-		fields = append(fields, "by="+by)
+		// Quoted: the name has spaces ("name (id)"), and fields split on them.
+		fields = append(fields, "by="+strconv.Quote(by))
+	}
+	if len(ev.Nodes) > 0 {
+		// The count only: the IDs are in the FSM's release record and the
+		// action log, and a long list would not fit one audit line.
+		fields = append(fields, fmt.Sprintf("nodes=%d", len(ev.Nodes)))
 	}
 	if !ev.Until.IsZero() {
 		fields = append(fields, "until="+ev.Until.UTC().Format(time.RFC3339))

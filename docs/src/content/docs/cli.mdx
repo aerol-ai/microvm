@@ -356,14 +356,15 @@ wrk-2        worker   Ready,SchedulingDisabled   v0.7.0    9
 
 ### When many nodes die at once
 
-If more than a share of the workers die at once, or the cluster cannot hear whether they died, the leader holds their sandboxes where they are. It does not move them. A cut network link looks like a dead fleet, and moving every sandbox would be worse than waiting. See [Durability](/durability/#when-many-nodes-die-at-once).
+If more than a share of the workers die at once, or the cluster cannot prove that a node died, the leader holds its sandboxes where they are. It does not move them. A cut network link looks like a dead fleet, and a sandbox must never run on two nodes at once. See [Durability](/durability/#when-many-nodes-die-at-once).
 
 | To do this | Run |
 |---|---|
 | See whether the brake holds, and which nodes it holds | `aerolvm brake` |
-| Let the held moves go ahead for one window | `aerolvm brake release --reason "zone eu-1a is gone"` |
+| Move a node that is gone for good | `aerolvm delete node <id> --force` |
+| Let the moves of the nodes held now go ahead, for one window | `aerolvm brake release --reason "zone eu-1a is gone"` |
 
-`release` needs an admin and a reason, which goes in the audit log. After the window (5 minutes by default) the brake holds again if the nodes are still dead. A second release inside the window changes nothing.
+Deleting a node is the best proof that it is gone: its sandboxes move at the next check. `release` frees the nodes held at that moment, by ID; a node cut off after it is held again. It needs an admin who is a named person (an API token or single sign-on, not the shared operator token) and a reason. Both go in the audit log. After the window (5 minutes by default) the released nodes are held again if they are still dead and not yet moved. A second release of the same nodes inside the window changes nothing.
 
 ### Add a node
 

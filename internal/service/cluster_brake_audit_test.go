@@ -21,7 +21,7 @@ func TestRecordBrakeWritesAuditRecord(t *testing.T) {
 	var _ cluster.BrakeRecorder = svc
 	at := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	svc.RecordBrake(cluster.BrakeEvent{Kind: "held", Reason: cluster.BrakeReasonShare, Dead: 3, Workers: 4, At: at})
-	svc.RecordBrake(cluster.BrakeEvent{Kind: "released", Reason: "AZ lost", By: "admin@bank", At: at, Until: at.Add(5 * time.Minute)})
+	svc.RecordBrake(cluster.BrakeEvent{Kind: "released", Reason: "AZ lost", By: "Ana Admin (tok_1)", Nodes: []string{"w-1", "w-2"}, At: at, Until: at.Add(5 * time.Minute)})
 	svc.RecordBrake(cluster.BrakeEvent{Kind: "cleared"})
 	var got []SecretAuditEvent
 	for _, ev := range audit.Events() {
@@ -37,7 +37,7 @@ func TestRecordBrakeWritesAuditRecord(t *testing.T) {
 		held.Result != secretAuditResultSuccess || held.EventID == "" || held.NodeID != "srv-1" {
 		t.Fatalf("held record = %+v", held)
 	}
-	if released.Destination != "brake=released by=admin@bank until=2026-12-24T10:05:00Z" || released.Reason != "AZ lost" {
+	if released.Destination != `brake=released by="Ana Admin (tok_1)" nodes=2 until=2026-12-24T10:05:00Z` || released.Reason != "AZ lost" {
 		t.Fatalf("released record = %+v", released)
 	}
 	if cleared.Destination != "brake=cleared" || cleared.Time.IsZero() {

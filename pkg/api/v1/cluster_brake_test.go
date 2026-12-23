@@ -51,7 +51,8 @@ func brakeRequest(method, body string, forwarded bool) *http.Request {
 	if forwarded {
 		r.Header.Set(clusterBrakeLeaderHeader, "1")
 	}
-	return r.WithContext(controlplane.ContextWithAccess(r.Context(), controlplane.Access{Identity: controlplane.Identity{ExternalID: "admin@bank"}}))
+	return r.WithContext(controlplane.ContextWithAccess(r.Context(), controlplane.Access{Identity: controlplane.Identity{ExternalID: "admin@bank"},
+		Principal: controlplane.Principal{Kind: controlplane.PrincipalToken, ID: "tok_1", Name: "Ana Admin"}}))
 }
 
 // TestClusterBrakeRoutes: the leader answers the status and takes a
@@ -73,6 +74,7 @@ func TestClusterBrakeRoutes(t *testing.T) {
 		{name: "status", c: stub(nil, ""), method: http.MethodGet, want: http.StatusOK},
 		{name: "release", c: stub(nil, ""), method: http.MethodPost, body: `{"reason":"AZ lost"}`, want: http.StatusOK},
 		{name: "release, no reason", c: stub(cluster.ErrBrakeReasonRequired, ""), method: http.MethodPost, body: `{}`, want: http.StatusBadRequest},
+		{name: "release, no name", c: stub(cluster.ErrBrakeActorRequired, ""), method: http.MethodPost, body: `{"reason":"x"}`, want: http.StatusBadRequest},
 		{name: "release, bad body", c: stub(nil, ""), method: http.MethodPost, body: `{"reason":`, want: http.StatusBadRequest},
 		{name: "release, not held", c: stub(cluster.ErrBrakeNotHeld, ""), method: http.MethodPost, body: `{"reason":"x"}`, want: http.StatusConflict},
 		{name: "release, older cluster", c: stub(fmt.Errorf("%w: the mass-death brake", cluster.ErrClusterVersion), ""), method: http.MethodPost, body: `{"reason":"x"}`, want: http.StatusConflict},
@@ -104,7 +106,7 @@ func TestClusterBrakeRoutes(t *testing.T) {
 			}
 			if tc.method == http.MethodPost {
 				s := tc.c.(*brakeStubCluster)
-				if len(s.released) != 1 || s.released[0] != "admin@bank: AZ lost" || st.LastRelease == nil {
+				if len(s.released) != 1 || s.released[0] != "Ana Admin (tok_1): AZ lost" || st.LastRelease == nil {
 					t.Fatalf("released %v, status %+v", s.released, st)
 				}
 			}
@@ -120,5 +122,51 @@ func TestClusterBrakeRoutes(t *testing.T) {
 		if rr.Code != http.StatusServiceUnavailable {
 			t.Fatalf("no cluster: %d", rr.Code)
 		}
+	}
+}
+
+// TestClusterBrakeReleaseNeedsAPerson (review P3-2): a release takes a
+// credential that names one person. The shared operator token, a node or
+// server certificate, a background loop and a sandbox credential are
+// refused (403) before the cluster is asked; a token, single sign-on,
+// Kubernetes or the managed control plane is named as "name (id)", or by
+// its id alone when it has no other name.
+func TestClusterBrakeReleaseNeedsAPerson(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		p    *controlplane.Principal
+		want string // "" = refused
+	}{
+		{"no access", nil, ""},
+		{"operator token", &controlplane.Principal{Kind: controlplane.PrincipalOperator, ID: "operator", Name: "operator"}, ""},
+		{"server certificate", &controlplane.Principal{Kind: controlplane.PrincipalNode, ID: "node:srv-2", Name: "srv-2"}, ""},
+		{"background loop", &controlplane.Principal{Kind: controlplane.PrincipalSystem, ID: "system:brake"}, ""},
+		{"sandbox key", &controlplane.Principal{Kind: controlplane.PrincipalSandboxKey, ID: "sb-1"}, ""},
+		{"sandbox token", &controlplane.Principal{Kind: controlplane.PrincipalSandboxToken, ID: "stk_1"}, ""},
+		{"token with no id", &controlplane.Principal{Kind: controlplane.PrincipalToken, Name: "Ana"}, ""},
+		{"token", &controlplane.Principal{Kind: controlplane.PrincipalToken, ID: "tok_1", Name: "Ana Admin"}, "Ana Admin (tok_1)"},
+		{"sso", &controlplane.Principal{Kind: controlplane.PrincipalOIDC, ID: "oidc:idp:42", Name: "oidc:idp:42"}, "oidc:idp:42"},
+		{"kubernetes", &controlplane.Principal{Kind: controlplane.PrincipalKubernetes, ID: "kubernetes:ana"}, "kubernetes:ana"},
+		{"control plane", &controlplane.Principal{Kind: controlplane.PrincipalControlPlane, ID: "controlplane:ops", Name: "Fleet ops"}, "Fleet ops (controlplane:ops)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &brakeStubCluster{staleReadStubCluster: &staleReadStubCluster{Noop: cluster.NewNoop("srv", "", "")}}
+			h := placementChangesHandlers(t, s)
+			r := httptest.NewRequest(http.MethodPost, PathPrefix+"/cluster/brake/release", strings.NewReader(`{"reason":"AZ lost"}`))
+			if tc.p != nil {
+				r = r.WithContext(controlplane.ContextWithAccess(r.Context(), controlplane.Access{Principal: *tc.p}))
+			}
+			rr := httptest.NewRecorder()
+			h.clusterBrakeRelease(rr, r)
+			if tc.want == "" {
+				if rr.Code != http.StatusForbidden || len(s.released) != 0 {
+					t.Fatalf("status %d, released %v; want 403 and nothing asked", rr.Code, s.released)
+				}
+				return
+			}
+			if rr.Code != http.StatusOK || len(s.released) != 1 || s.released[0] != tc.want+": AZ lost" {
+				t.Fatalf("status %d, released %v, want %q", rr.Code, s.released, tc.want)
+			}
+		})
 	}
 }

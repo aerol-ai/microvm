@@ -107,7 +107,7 @@ With 2 of 3 voters down, one voter is not a majority. Sandboxes that are already
 
 A rebuilt sandbox starts fresh from its image. It keeps its ID, links and settings. It loses the files on its own disk, and the programs that were running. Keep files that matter on [attached storage](/external-storage/). See [Durability and failover](/durability/).
 
-When many workers die at once, the cluster may hold the rebuilds, because a cut network link looks the same as many dead machines. Run `aerolvm brake` to see it, and see [When many nodes die at once](/durability/#when-many-nodes-die-at-once).
+When many workers die at once, or when a remote cell cannot prove that a worker died, the cluster holds the rebuilds. A cut network link looks the same as dead machines, and a sandbox must never run on two nodes at once. Run `aerolvm brake` to see it, and see [When many nodes die at once](/durability/#when-many-nodes-die-at-once).
 
 ## Small and large clusters
 

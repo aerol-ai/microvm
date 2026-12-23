@@ -726,6 +726,44 @@ It never fires in privilege mode `single`, which has no root helper.
 pod from it: `kubectl get pods -A -o wide | grep <address without the port>`.
 Then follow the runbook above.
 
+## SandboxdClusterBrakeHeld
+
+**What it means.** The leader is holding the failover of nodes it may not
+call dead. This alert and the six below are the same rules as in
+`setup/prometheus/sandboxd-alerts.yml`, so they keep those names and their
+runbook: [Mass-death brake](cluster-brake.md#sandboxdclusterbrakeheld).
+They only fire in a cell with remote workers, or with
+`SB_CLUSTER_BRAKE=true`.
+
+**Check.** The alert's `aerolvm_cluster` is the cell. Run `aerolvm brake`
+against it, then follow the runbook above.
+
+## SandboxdClusterNodeUnheardTooLong
+
+A node has been unheard for more than 15 minutes. See
+[the runbook](cluster-brake.md#sandboxdclusternodeunheardtoolong).
+
+## SandboxdClusterGatewayVeto
+
+A gateway names a worker alive whose own link has been down for 10
+minutes. See [the runbook](cluster-brake.md#sandboxdclustergatewayveto).
+
+## SandboxdClusterLivenessViewsDisagree
+
+See [the runbook](cluster-brake.md#sandboxdclusterlivenessviewsdisagree).
+
+## SandboxdClusterLivenessReportsRefused
+
+See [the runbook](cluster-brake.md#sandboxdclusterlivenessreportsrefused).
+
+## SandboxdClusterGraceBelowWorkerLease
+
+See [the runbook](cluster-brake.md#sandboxdclustergracebelowworkerlease).
+
+## SandboxdClusterLinkServersMissing
+
+See [the runbook](cluster-brake.md#sandboxdclusterlinkserversmissing).
+
 ## Alerts still to come
 
 The plan lists these alerts too. They wait on a metric or on a later phase:

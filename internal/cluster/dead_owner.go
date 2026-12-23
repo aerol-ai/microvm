@@ -68,14 +68,15 @@ func newDeadOwnerTracker() *deadOwnerTracker {
 	return &deadOwnerTracker{firstSeen: make(map[string]time.Time), restartUntil: make(map[string]time.Time), unheard: make(map[string]bool)}
 }
 
-// markUnheard records nodeID as unheard since now, unless it is marked.
+// markUnheard records nodeID as unheard: since now when it is not marked,
+// and a dead mark becomes an unheard one (a death the gateways confirmed
+// whose gateway then went quiet is not confirmed any more).
 func (t *deadOwnerTracker) markUnheard(nodeID string, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if _, ok := t.firstSeen[nodeID]; ok {
-		return
+	if _, ok := t.firstSeen[nodeID]; !ok {
+		t.firstSeen[nodeID] = now
 	}
-	t.firstSeen[nodeID] = now
 	t.unheard[nodeID] = true
 }
 
@@ -206,69 +207,70 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 	if c.raft == nil {
 		return
 	}
+	now := time.Now()
 	leading := c.raft.raft.State() == raft.Leader
-	c.gone.observeLeadership(leading, c.raft.raft.CurrentTerm(), time.Now())
+	c.gone.observeLeadership(leading, c.raft.raft.CurrentTerm(), now)
+	// One verdict per node for the whole tick (liveness.go): the marks, the
+	// brake's count, its holds and its gauges all read it.
+	servers := c.raftServerSet()
+	judge := c.newLivenessJudge(now, servers, leading)
+	members := c.gossip.members()
+	active := c.brakeActive(c.fsm.brakeRecord(), judge.remote)
+	if active {
+		// Every server keeps its record of the workers, so a new leader
+		// does not start blind (brake.go).
+		c.brake.observe(judge, members, now)
+	}
 	if !leading {
 		c.brake.lostLead()
+		linkServersMissing.Set(0)
 		return
 	}
-	grace := DeadOwnerGrace(c.cfg)
+	grace := c.effectiveDeadOwnerGrace(judge.remote)
+	c.noteLinkServers(judge)
 
-	// Refresh the dead set from gossip: any tracked node that's actually
-	// alive is cleared (covers events we missed during a leadership flap).
-	// Nodes that are not alive are marked below, from the raft voters and
-	// from the placements' owners. With the link, a node behind it is
-	// judged by its own link and the liveness reports (liveness.go), not
-	// by the member list's alive flag, which stands still while the cell
-	// is unheard.
+	// Refresh the dead set: any tracked node that is alive is cleared
+	// (covers events we missed during a leadership flap). Nodes that are
+	// not alive are marked below, from the raft voters and from the
+	// placements' owners. A node behind the link is judged by its own link
+	// and the liveness reports, not by the member list's alive flag, which
+	// stands still while the cell is unheard.
 	live := make(map[string]bool)
-	for _, m := range c.gossip.members() {
-		if m.NodeID == "" {
-			continue
-		}
-		alive := m.Alive
-		if c.link != nil {
-			alive = c.ownerAlive(m.NodeID)
-		}
-		if alive {
-			live[m.NodeID] = true
-			c.deadOwners.clear(m.NodeID)
-			c.gone.clearGone(m.NodeID)
+	alive := func(id string) {
+		live[id] = true
+		c.deadOwners.clear(id)
+		c.gone.clearGone(id)
+	}
+	for _, m := range members {
+		if m.NodeID != "" && judge.verdict(m.NodeID) == deathNone {
+			alive(m.NodeID)
 		}
 	}
 
 	// Sweep raft configuration for voters that gossip says aren't alive — this
 	// catches the case where a node is fully gone from gossip (no Leave event
 	// fired because we joined after it died).
-	if cfgFut := c.raft.raft.GetConfiguration(); cfgFut.Error() == nil {
-		for _, srv := range cfgFut.Configuration().Servers {
-			id := string(srv.ID)
-			if id == c.nodeID || live[id] {
-				continue
-			}
-			c.deadOwners.markDead(id, time.Now())
-		}
-	}
-
-	// Every node that owns placements and gossip does not show alive. A
-	// server that was down when a worker died saw no leave event, and the
-	// worker may be gone from gossip too: its placements are then the only
-	// sign of it (the plan's "a restarted server may miss a dead worker").
-	// A mark only starts the grace; a node gossip shows alive by then is
-	// cleared above on the next tick.
-	//
-	// With the BYOC link, an owner the cell cannot hear (no gateway that
-	// saw it reports) is unheard, not dead (D8): its mark is an unheard one,
-	// and the brake holds its move until it is heard or released by hand.
-	for _, id := range c.fsm.ownerNodeIDs() {
+	for id := range servers {
 		if id == c.nodeID || live[id] {
 			continue
 		}
-		if c.link != nil && c.ownerVerdict(id) == deathUnheard {
-			c.deadOwners.markUnheard(id, time.Now())
-			continue
+		c.deadOwners.markDead(id, now)
+	}
+
+	// Every node that owns placements and is not alive. A server that was
+	// down when a worker died saw no leave event, and the worker may be
+	// gone from gossip too: its placements are then the only sign of it
+	// (the plan's "a restarted server may miss a dead worker"). A mark
+	// only starts the grace; a node alive by then is cleared on the next
+	// tick.
+	//
+	// On a remote cell, an owner the cell cannot hear is unheard, not dead
+	// (D8): its mark is an unheard one, and the brake holds its move until
+	// it is heard, its death is confirmed, or an admin releases it.
+	for _, id := range c.fsm.ownerNodeIDs() {
+		if id != c.nodeID && !live[id] {
+			c.markByVerdict(id, judge.verdict(id), now, alive)
 		}
-		c.deadOwners.markDead(id, time.Now())
 	}
 
 	// A deleted node is out of the gossip view, so nothing above marks it.
@@ -276,14 +278,20 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 	// record landed and was never retried) is evicted like a dead owner.
 	for nodeID := range c.fsm.deniedNodeSet() {
 		if c.fsm.ownedCount(nodeID) > 0 {
-			c.deadOwners.markDead(nodeID, time.Now())
+			c.deadOwners.markDead(nodeID, now)
+		}
+	}
+	// Every other mark (a gossip leave, a voter) takes this tick's verdict
+	// too, so an unheard mark and the brake never disagree.
+	for nodeID := range c.deadOwners.snapshot() {
+		if !live[nodeID] && !c.fsm.isNodeDenied(nodeID) {
+			c.markByVerdict(nodeID, judge.verdict(nodeID), now, alive)
 		}
 	}
 
-	now := time.Now()
 	// The mass-death brake (brake.go): count the dead, hold or free the
 	// brake, and hold each move below that it cannot confirm.
-	brake := c.evaluateBrake(ctx, live, now)
+	brake := c.evaluateBrake(ctx, judge, live, active, now)
 	for nodeID, since := range c.deadOwners.snapshot() {
 		// The operator said its machine is gone (C19): once the node's own
 		// lease has run out, nothing it runs is live, so the grace is not
@@ -309,10 +317,15 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 			c.deadOwners.clear(nodeID)
 			continue
 		}
-		if c.brakeHolds(nodeID, brake, now) {
+		if brake.held(nodeID) {
 			continue
 		}
-		c.brake.noteMoved(nodeID, since)
+		if active {
+			if brake.braked && c.fsm.ownedCount(nodeID) > 0 {
+				brakeConfirmed.Add(1) // a confirmed death, or the operator's word
+			}
+			c.brake.noteMoved(nodeID, since, now)
+		}
 		c.evictDeadOwner(ctx, nodeID)
 	}
 	// The recreate-policy sandboxes no node had room for are retried by

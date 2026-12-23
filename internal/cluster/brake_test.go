@@ -113,10 +113,12 @@ func (b *brakeCell) report(gw string, ids ...string) {
 	b.w.record(gw, reportOf(ids...))
 }
 
-// settle has every gateway in reports report for linkConfirmAfter without
-// a gap, so a node missing from its reports counts as lost.
+// settle has every gateway in reports report without a gap for one
+// evidence window and linkConfirmAfter: the witness has heard the cell
+// long enough to confirm a death, and each gateway is settled, so a node
+// every gateway that named it stops naming counts as lost.
 func (b *brakeCell) settle(reports map[string][]string) {
-	for range int(linkConfirmAfter/(5*time.Second)) + 1 {
+	for range int((linkEvidenceWindow+linkConfirmAfter)/(5*time.Second)) + 1 {
 		b.at.Add(int64(5 * time.Second))
 		for gw, ids := range reports {
 			b.w.record(gw, reportOf(ids...))
@@ -138,6 +140,39 @@ func (b *brakeCell) wantOwner(sb, owner string) {
 	if err != nil || got.NodeID != owner {
 		b.t.Fatalf("%s: owner %+v err %v, want %s (the brake must hold it)", sb, got, err, owner)
 	}
+}
+
+// heldNodes is the status's held nodes as "id reason".
+func heldNodes(st BrakeStatus) []string {
+	var out []string
+	for _, n := range st.HeldNodes {
+		out = append(out, n.NodeID+" "+n.Reason)
+	}
+	return out
+}
+
+// round moves the witness clock one sync (2 s) on and takes one report
+// from each gateway named, with the ids reports gives it.
+func (b *brakeCell) round(reports map[string][]string, gws ...string) {
+	b.at.Add(int64(linkSyncEvery))
+	for _, gw := range gws {
+		b.w.record(gw, reportOf(reports[gw]...))
+	}
+}
+
+// aged makes this server's record of the workers one window old, as on a
+// server that has run that long: only then may it free the FSM's hold.
+func aged(c *Cluster) {
+	c.brake.mu.Lock()
+	c.brake.started = time.Now().Add(-c.brake.window)
+	c.brake.mu.Unlock()
+}
+
+// clearedFor30s makes the leader's view clear for brakeClearAfter.
+func clearedFor30s(c *Cluster) {
+	c.brake.mu.Lock()
+	c.brake.clearSince = time.Now().Add(-brakeClearAfter)
+	c.brake.mu.Unlock()
 }
 
 func (b *brakeCell) wantMoved(sb string) {
@@ -175,7 +210,7 @@ func TestBrakeHoldsWhenHalfTheCellGoesSilent(t *testing.T) {
 	}
 	st := b.c.BrakeStatus()
 	if !st.Held || st.Unheard != 2 || st.Gateways != 1 || !st.Link || !st.Enabled ||
-		!slices.Equal(st.HeldNodes, []BrakeHeldNode{{"w-1", BrakeReasonUnheard}, {"w-2", BrakeReasonUnheard}}) {
+		!slices.Equal(heldNodes(st), []string{"w-1 unheard", "w-2 unheard"}) || brakeHeldNodes.Value() != 2 {
 		t.Fatalf("status = %+v", st)
 	}
 	if got := b.rec.kinds(); !slices.Equal(got, []string{"held"}) {
@@ -421,6 +456,36 @@ func TestBrakeHoldsInMemoryOnAnOlderCluster(t *testing.T) {
 	}
 }
 
+// TestBrakeOpsNeedTheirVersion: a cell whose active version is below
+// brakeFSMOpsVersion never commits a brake op, whatever the brake decides:
+// the hold stays in the leader's memory and a release is refused. Each
+// version below the brake's is tried, the one just below it included, so
+// should another feature take a version first and the brake ops move up
+// (the E40 enrollment scope, #1965, gates on 30 too), a cell at that
+// version still never applies one.
+func TestBrakeOpsNeedTheirVersion(t *testing.T) {
+	if brakeFSMOpsVersion > fsmOpsVersion || brakeFSMOpsVersion < 30 {
+		t.Fatalf("brakeFSMOpsVersion %d outside 30..fsmOpsVersion %d", brakeFSMOpsVersion, fsmOpsVersion)
+	}
+	b := newBrakeCell(t, 0, true, nil)
+	b.place("sb-1", "w-1") // no gateway ever named w-1: unheard, so held
+	for fv := int64(29); fv < brakeFSMOpsVersion; fv++ {
+		b.c.fsm.activeFV.Store(fv)
+		b.ticks()
+		if b.c.fsm.brakeRecord().Held || !b.c.brake.isHeld() || b.c.brakeReplicated() {
+			t.Fatalf("active version %d: record %+v, in memory %v", fv, b.c.fsm.brakeRecord(), b.c.brake.isHeld())
+		}
+		if _, err := b.c.ReleaseBrake(context.Background(), "alice", "why"); !errors.Is(err, ErrClusterVersion) {
+			t.Fatalf("active version %d: release = %v", fv, err)
+		}
+	}
+	b.c.fsm.activeFV.Store(brakeFSMOpsVersion)
+	b.ticks()
+	if !b.c.fsm.brakeRecord().Held {
+		t.Fatal("at the brake's version the hold is not written")
+	}
+}
+
 // TestBrakeIsOffOnAFlatClusterByDefault: the flat default never judges the
 // brake: no view, no Raft write, the gauge at 0.
 func TestBrakeIsOffOnAFlatClusterByDefault(t *testing.T) {
@@ -431,7 +496,7 @@ func TestBrakeIsOffOnAFlatClusterByDefault(t *testing.T) {
 	b.ticks()
 	b.wantMoved("sb-1")
 	b.wantMoved("sb-2")
-	if b.c.brakeActive(b.c.fsm.brakeRecord()) || brakeHeldGauge.Value() != 0 || b.c.BrakeStatus().Workers != 0 {
+	if b.c.brakeActive(b.c.fsm.brakeRecord(), false) || brakeHeldGauge.Value() != 0 || b.c.BrakeStatus().Workers != 0 {
 		t.Fatal("the brake judged a flat cluster with it off")
 	}
 	if _, err := b.c.ReleaseBrake(context.Background(), "alice", "why"); !errors.Is(err, ErrBrakeNotHeld) {
@@ -471,11 +536,15 @@ func TestBrakeSurvivesALeaderChange(t *testing.T) {
 		t.Fatal("the new leader did not take up the hold")
 	}
 
-	// Its own view has been clear for brakeClearAfter: it frees the brake,
-	// on every server, and the move goes ahead.
-	next.brake.mu.Lock()
-	next.brake.clearSince = time.Now().Add(-brakeClearAfter)
-	next.brake.mu.Unlock()
+	// Its own view has been clear for brakeClearAfter, and it has kept its
+	// record of the workers for a window: it frees the brake, on every
+	// server, and the move goes ahead.
+	next.reconcileDeadOwners(ctx)
+	if !next.brake.isHeld() {
+		t.Fatal("a server with a young record freed the hold it took over")
+	}
+	aged(next)
+	clearedFor30s(next)
 	setMark(time.Now().Add(-2 * time.Hour))
 	next.reconcileDeadOwners(ctx)
 	fc.settle()

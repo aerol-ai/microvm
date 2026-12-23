@@ -270,7 +270,7 @@ func (c *Cluster) MarkNodeGone(nodeID string) (NodeGoneResult, error) {
 		res.Reason = "the node's runtime does not enforce the ownership lease with sandboxd down; failover waits the dead-owner grace"
 		return res, nil
 	}
-	if at, ok := c.gone.earliestFailover(nodeID, OwnershipLease(c.cfg), c.capacityLeases.lastHeard(nodeID)); ok {
+	if at, ok := c.gone.earliestFailover(nodeID, c.nodeOwnershipLease(nodeID), c.capacityLeases.lastHeard(nodeID)); ok {
 		res.Early, res.NotBefore = true, at
 	} else {
 		res.Reason = "this leader has not seen the node renew its ownership lease by reads until it last heard from it (it runs no recreate-policy sandbox, or the leader is new); failover waits the dead-owner grace"
@@ -282,12 +282,19 @@ func (c *Cluster) MarkNodeGone(nodeID string) (NodeGoneResult, error) {
 	return res, nil
 }
 
+// nodeOwnershipLease is how long nodeID trusts its ownership lease: its
+// own report when that is longer than this server's setting, since a node
+// set with a longer grace keeps running its sandboxes that much longer.
+func (c *Cluster) nodeOwnershipLease(nodeID string) time.Duration {
+	return max(OwnershipLease(c.cfg), c.capacityLeases.ownershipLeaseOf(nodeID))
+}
+
 // goneFailoverDue reports whether nodeID is marked gone, runs a runtime that
 // enforces the lease on its own, and its lease limit has passed.
 func (c *Cluster) goneFailoverDue(nodeID string, now time.Time) bool {
 	if !c.capacityLeases.lastKnownLeaseFile(nodeID) {
 		return false
 	}
-	at, ok := c.gone.earliestFailover(nodeID, OwnershipLease(c.cfg), c.capacityLeases.lastHeard(nodeID))
+	at, ok := c.gone.earliestFailover(nodeID, c.nodeOwnershipLease(nodeID), c.capacityLeases.lastHeard(nodeID))
 	return ok && !now.Before(at)
 }

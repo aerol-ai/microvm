@@ -276,19 +276,24 @@ func TestLinkSyncMixedVersions(t *testing.T) {
 	})
 }
 
-// TestLinkWitnessVerdict is what the gateways' reports say of one node:
-// alive while named; lost once a gateway that named it has reported
-// without it, after reporting for linkConfirmAfter without a gap; unheard
-// while no such gateway reports. A node no gateway holds is lost once any
-// gateway is settled.
+// TestLinkWitnessVerdict is what the gateways' reports say of one node.
+// Alive while a gateway names it. Lost only on positive evidence: every
+// gateway that named it in the evidence window before its last sighting
+// has reported since without it, after reporting for linkConfirmAfter
+// without a gap, and this server has heard the cell for a whole window.
+// Anything else is unheard: a gateway that named it went quiet, no gateway
+// ever named it, or the witness forgot it (#1960 P1, P2-6).
 func TestLinkWitnessVerdict(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	w := newLinkWitness()
 	w.now = func() time.Time { return now }
+	w.evidence = time.Minute
 	report := func(gw string, ids ...string) {
 		now = now.Add(5 * time.Second)
 		w.record(gw, reportOf(ids...))
 	}
+	// also takes a report at the same moment as the last one.
+	also := func(gw string, ids ...string) { w.record(gw, reportOf(ids...)) }
 	want := func(step string, verdicts map[string]witnessVerdict) {
 		t.Helper()
 		for id, v := range verdicts {
@@ -310,21 +315,29 @@ func TestLinkWitnessVerdict(t *testing.T) {
 	for range 5 {
 		report("gw-1", "w-1")
 	}
-	want("a settled gateway", map[string]witnessVerdict{"w-1": witnessAlive, "w-2": witnessLost, "w-9": witnessLost})
+	// gw-1 is settled, but this server has heard the cell for 40 s, under
+	// one window: a fresh server confirms nothing.
+	want("a fresh witness", map[string]witnessVerdict{"w-1": witnessAlive, "w-2": witnessUnheard})
+	for range 5 {
+		report("gw-1", "w-1")
+	}
+	// A whole window heard. A node no gateway ever named is unheard: no
+	// one saw it die.
+	want("a settled gateway", map[string]witnessVerdict{"w-1": witnessAlive, "w-2": witnessLost, "w-9": witnessUnheard})
 	if !w.holds("w-2") || w.holds("w-9") || w.reporting() != 1 {
 		t.Fatal("holds or reporting is wrong")
 	}
 
 	// gw-1 goes quiet: what it saw is unheard, whatever it said before.
 	now = now.Add(linkReportAlive + time.Second)
-	want("gw-1 quiet", map[string]witnessVerdict{"w-1": witnessUnheard, "w-2": witnessUnheard, "w-9": witnessUnheard})
+	want("gw-1 quiet", map[string]witnessVerdict{"w-1": witnessUnheard, "w-2": witnessUnheard})
 
 	// gw-2 starts reporting w-3 and not w-1: gw-2 never named w-1, so its
-	// silence about w-1 confirms nothing.
-	for range 8 {
+	// silence about w-1 confirms nothing, however long it lasts.
+	for range 20 {
 		report("gw-2", "w-3")
 	}
-	want("gw-2 settled", map[string]witnessVerdict{"w-1": witnessUnheard, "w-3": witnessAlive, "w-9": witnessLost})
+	want("gw-2 settled", map[string]witnessVerdict{"w-1": witnessUnheard, "w-3": witnessAlive})
 
 	// gw-1 is back after the gap: its run starts again, so for
 	// linkConfirmAfter what it leaves out is not lost.
@@ -332,13 +345,65 @@ func TestLinkWitnessVerdict(t *testing.T) {
 	want("gw-1 back", map[string]witnessVerdict{"w-1": witnessUnheard, "w-2": witnessAlive})
 	for range 6 {
 		report("gw-1", "w-2")
+		also("gw-2", "w-3")
 	}
 	want("gw-1 settled again", map[string]witnessVerdict{"w-1": witnessLost, "w-2": witnessAlive})
 
-	// An hour on, every record of a quiet gateway goes.
+	// Two gateways name w-4 (whole views). gw-2 settles and drops it while
+	// gw-1 goes quiet: one site cut off, the other site's gateway no
+	// longer sees it. That is no proof of death, so it is unheard (P2-6).
+	for range 3 {
+		report("gw-1", "w-2", "w-4")
+		also("gw-2", "w-3", "w-4")
+	}
+	for range 12 {
+		report("gw-2", "w-3")
+	}
+	want("a partition", map[string]witnessVerdict{"w-4": witnessUnheard})
+	// gw-1 comes back without w-4 and settles: now every gateway that
+	// named it lost it.
+	for range 8 {
+		report("gw-1", "w-2")
+		also("gw-2", "w-3")
+	}
+	want("every gateway lost it", map[string]witnessVerdict{"w-4": witnessLost})
+
+	// A gateway that named a node only before the window that ends at its
+	// last sighting does not count: gw-3 named w-5 once, went quiet, and
+	// gw-2 named it for a window longer after.
+	report("gw-3", "w-5")
+	now = now.Add(linkReportAlive + time.Second)
+	for range 20 {
+		report("gw-2", "w-3", "w-5")
+		also("gw-1", "w-2")
+	}
+	for range 8 {
+		report("gw-2", "w-3")
+		also("gw-1", "w-2")
+	}
+	want("an old sighting", map[string]witnessVerdict{"w-5": witnessLost})
+
+	// A cut of this server from every gateway starts its heard run again:
+	// for one window after it hears the cell again it confirms nothing.
+	now = now.Add(linkReportAlive + time.Second)
+	report("gw-1", "w-2")
+	also("gw-2", "w-3")
+	want("heard again", map[string]witnessVerdict{"w-4": witnessUnheard, "w-5": witnessUnheard})
+
+	// An hour on, a node no gateway named is forgotten, and a forgotten
+	// node is unheard, never lost (P1).
 	now = now.Add(linkForgetAfter + time.Second)
 	report("gw-2", "w-3")
-	if w.holds("w-1") || w.reporting() != 1 {
+	for range 20 {
+		report("gw-2", "w-3")
+	}
+	if w.holds("w-1") || w.holds("w-4") || w.reporting() != 1 {
 		t.Fatal("an hour-old record outlived linkForgetAfter")
+	}
+	want("forgotten", map[string]witnessVerdict{"w-1": witnessUnheard, "w-4": witnessUnheard, "w-3": witnessAlive})
+
+	// The default evidence window is the brake's default window.
+	if (&linkWitness{}).evidenceWindow() != linkEvidenceWindow {
+		t.Fatal("no default evidence window")
 	}
 }

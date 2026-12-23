@@ -25,6 +25,7 @@ type brakeStatus struct {
 	Since         time.Time         `json:"since"`
 	Share         float64           `json:"share"`
 	WindowSeconds int               `json:"window_seconds"`
+	GraceSeconds  int               `json:"grace_seconds"`
 	Workers       int               `json:"workers"`
 	Dead          int               `json:"dead"`
 	RecentDead    int               `json:"recent_dead"`
@@ -37,8 +38,9 @@ type brakeStatus struct {
 }
 
 type brakeHeldNode struct {
-	NodeID string `json:"node_id"`
-	Reason string `json:"reason"`
+	NodeID string    `json:"node_id"`
+	Reason string    `json:"reason"`
+	Since  time.Time `json:"since"`
 }
 
 type brakeLastRelease struct {
@@ -46,6 +48,7 @@ type brakeLastRelease struct {
 	Reason string    `json:"reason"`
 	At     time.Time `json:"at"`
 	Until  time.Time `json:"until"`
+	Nodes  []string  `json:"nodes"`
 }
 
 func runBrake(ctx context.Context, a *app, args []string) int {
@@ -128,15 +131,25 @@ func (a *app) printBrake(c *commonFlags, raw json.RawMessage) int {
 	if st.Link {
 		fmt.Fprintf(w, "gateways reporting: %d\n", st.Gateways)
 	}
+	if st.GraceSeconds > 0 {
+		fmt.Fprintf(w, "dead-owner grace: %s\n", time.Duration(st.GraceSeconds)*time.Second)
+	}
 	if len(st.HeldNodes) > 0 {
 		held := make([]string, 0, len(st.HeldNodes))
 		for _, n := range st.HeldNodes {
-			held = append(held, n.NodeID+" ("+n.Reason+")")
+			why := n.Reason
+			if !n.Since.IsZero() {
+				why += " since " + n.Since.UTC().Format(time.RFC3339)
+			}
+			held = append(held, n.NodeID+" ("+why+")")
 		}
 		fmt.Fprintf(w, "held: %s\n", strings.Join(held, ", "))
 	}
 	if r := st.LastRelease; r != nil {
 		fmt.Fprintf(w, "last release: by %s until %s: %s\n", r.By, r.Until.UTC().Format(time.RFC3339), r.Reason)
+		if len(r.Nodes) > 0 {
+			fmt.Fprintf(w, "released nodes: %s\n", strings.Join(r.Nodes, ", "))
+		}
 	}
 	if st.Leader != "" {
 		fmt.Fprintf(w, "leader: %s\n", st.Leader)

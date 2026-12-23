@@ -48,8 +48,11 @@ func setBrakeCmd(held bool, reason string, at time.Time) command {
 	return command{Op: opSetBrake, Brake: &BrakeChange{Held: held, Reason: reason, At: at, Dead: 3, Workers: 4}}
 }
 
-func releaseBrakeCmd(by, reason string, at time.Time) command {
-	return command{Op: opReleaseBrake, BrakeRelease: &BrakeRelease{By: by, Reason: reason, At: at, Until: at.Add(5 * time.Minute)}}
+func releaseBrakeCmd(by, reason string, at time.Time, nodes ...string) command {
+	if len(nodes) == 0 {
+		nodes = []string{"w-1"}
+	}
+	return command{Op: opReleaseBrake, BrakeRelease: &BrakeRelease{By: by, Reason: reason, At: at, Until: at.Add(5 * time.Minute), Nodes: nodes}}
 }
 
 // brakeLogs is one brake history: hold, a refused release with no reason,
@@ -106,10 +109,10 @@ func TestBrakeFSMOps(t *testing.T) {
 	if !errors.Is(asError(applied[1]), ErrBrakeReasonRequired) {
 		t.Fatalf("release with no reason = %v", applied[1])
 	}
-	for i, r := range applied {
-		if i != 1 && r != nil {
-			t.Fatalf("entry %d = %v", i, r)
-		}
+	changed := brakeReleaseApplyResult{Changed: true}
+	want := []any{nil, applied[1], changed, brakeReleaseApplyResult{}, nil, nil, changed}
+	if !reflect.DeepEqual(applied, want) {
+		t.Fatalf("entries = %v, want %v", applied, want)
 	}
 	rec := f.brakeRecord()
 	if !rec.Held || rec.Reason != BrakeReasonUnheard || !rec.Since.Equal(brakeT0.Add(10*time.Minute)) {
@@ -119,18 +122,108 @@ func TestBrakeFSMOps(t *testing.T) {
 		!rec.ReleasedUntil.Equal(brakeT0.Add(16*time.Minute)) {
 		t.Fatalf("release = %+v until %v", rec.Release, rec.ReleasedUntil)
 	}
+	// The free between the two holds ended alice's release; carol's frees
+	// only the node it names, until its end.
+	if !reflect.DeepEqual(rec.ReleasedNodes, map[string]time.Time{"w-1": brakeT0.Add(16 * time.Minute)}) {
+		t.Fatalf("released nodes = %v", rec.ReleasedNodes)
+	}
 	calls, events := log.snapshot()
 	if calls != 2 || len(events) != 2 {
 		t.Fatalf("action log: %d calls, events %+v", calls, events)
 	}
-	if ev := events[12]; ev.Actor != "alice" || ev.Action != ActionLogBrakeRelease || ev.Reason != "the cell's AZ is gone" || ev.Target != "cluster" || !ev.At.Equal(brakeT0.Add(time.Minute)) {
+	if ev := events[12]; ev.Actor != "alice" || ev.Action != ActionLogBrakeRelease || ev.Reason != "the cell's AZ is gone" ||
+		ev.Target != "cluster" || !ev.At.Equal(brakeT0.Add(time.Minute)) || !reflect.DeepEqual(ev.Nodes, []string{"w-1"}) {
 		t.Fatalf("first event = %+v", ev)
 	}
 
 	// A copy is a copy.
 	rec.Release.By = "mallory"
-	if f.brakeRecord().Release.By != "carol" {
+	rec.Release.Nodes[0] = "w-x"
+	rec.ReleasedNodes["w-x"] = brakeT0
+	if got := f.brakeRecord(); got.Release.By != "carol" || got.Release.Nodes[0] != "w-1" || len(got.ReleasedNodes) != 1 {
 		t.Fatal("brakeRecord hands out the FSM's own release")
+	}
+}
+
+// TestBrakeFSMReleaseByNode pins a release's node rule: it frees only the
+// nodes it names; a node a release in force frees is not freed again, so
+// a second admin a moment later changes nothing; a release naming a new
+// node is a new release; one written with a clock far ahead neither
+// covers a later release nor survives it; and a release naming no node is
+// refused.
+func TestBrakeFSMReleaseByNode(t *testing.T) {
+	f := newPlacementFSM()
+	log := &brakeTestLog{}
+	f.setActionLog(log)
+	apply := func(i uint64, cmd command) any { return applyDenyLogAt(t, f, i, cmd) }
+	apply(1, setBrakeCmd(true, BrakeReasonUnheard, brakeT0))
+
+	if got := apply(2, releaseBrakeCmd("alice", "AZ a lost", brakeT0, "w-1", "w-2")); got != (brakeReleaseApplyResult{Changed: true}) {
+		t.Fatalf("first release = %v", got)
+	}
+	if got := apply(3, releaseBrakeCmd("bob", "AZ a lost", brakeT0.Add(time.Second), "w-2", "w-1")); got != (brakeReleaseApplyResult{}) {
+		t.Fatalf("a second admin a second later = %v, want no change", got)
+	}
+	if got := apply(4, releaseBrakeCmd("carol", "AZ b lost too", brakeT0.Add(time.Minute), "w-1", "w-3")); got != (brakeReleaseApplyResult{Changed: true}) {
+		t.Fatalf("a release naming a new node = %v", got)
+	}
+	rec := f.brakeRecord()
+	want := map[string]time.Time{"w-1": brakeT0.Add(6 * time.Minute), "w-2": brakeT0.Add(5 * time.Minute), "w-3": brakeT0.Add(6 * time.Minute)}
+	if !reflect.DeepEqual(rec.ReleasedNodes, want) {
+		t.Fatalf("released = %v, want %v", rec.ReleasedNodes, want)
+	}
+	span := 5 * time.Minute
+	for _, tc := range []struct {
+		node string
+		at   time.Time
+		want bool
+	}{
+		{"w-1", brakeT0.Add(2 * time.Minute), true},
+		{"w-2", brakeT0.Add(5 * time.Minute), false},   // its release ended
+		{"w-4", brakeT0.Add(2 * time.Minute), false},   // never released: a new cut
+		{"w-3", brakeT0.Add(-10 * time.Minute), false}, // seen from a clock far behind the leader's
+	} {
+		if got := rec.releasedAt(tc.node, tc.at, span); got != tc.want {
+			t.Errorf("releasedAt(%s, %v) = %v, want %v", tc.node, tc.at.Sub(brakeT0), got, tc.want)
+		}
+	}
+
+	// A leader whose clock ran a day ahead: its release frees nothing on a
+	// right clock, does not cover the next release, and is dropped by it.
+	ahead := brakeT0.Add(24 * time.Hour)
+	if got := apply(5, releaseBrakeCmd("dave", "bad clock", ahead, "w-5")); got != (brakeReleaseApplyResult{Changed: true}) {
+		t.Fatalf("release from a clock ahead = %v", got)
+	}
+	if f.brakeRecord().releasedAt("w-5", brakeT0.Add(2*time.Minute), span) {
+		t.Fatal("a release a day ahead frees a node")
+	}
+	if got := apply(6, releaseBrakeCmd("erin", "right clock", brakeT0.Add(3*time.Minute), "w-5")); got != (brakeReleaseApplyResult{Changed: true}) {
+		t.Fatalf("a release after one from a clock ahead = %v", got)
+	}
+	if until := f.brakeRecord().ReleasedNodes["w-5"]; !until.Equal(brakeT0.Add(8 * time.Minute)) {
+		t.Fatalf("w-5 released until %v", until.Sub(brakeT0))
+	}
+	// The release from the clock ahead dropped the others, as ended by its
+	// clock: their nodes are held again, the safe side.
+	if f.brakeRecord().releasedAt("w-1", brakeT0.Add(4*time.Minute), span) {
+		t.Fatal("w-1 is still released after a release from a clock ahead")
+	}
+	if got := apply(7, releaseBrakeCmd("frank", "again", brakeT0.Add(4*time.Minute), "w-5")); got != (brakeReleaseApplyResult{}) {
+		t.Fatalf("a covered release = %v", got)
+	}
+	// Two admins at once: the ops may apply in either order, so the one
+	// applied second can end a moment before the one in force. It is the
+	// same release, not a new one.
+	if got := apply(8, releaseBrakeCmd("zed", "at once with erin", brakeT0.Add(3*time.Minute-time.Millisecond), "w-5")); got != (brakeReleaseApplyResult{}) {
+		t.Fatalf("a concurrent release applied second = %v", got)
+	}
+	empty := releaseBrakeCmd("gina", "no nodes", brakeT0.Add(4*time.Minute))
+	empty.BrakeRelease.Nodes = nil
+	if got := apply(9, empty); !errors.Is(asError(got), ErrBrakeNotHeld) {
+		t.Fatalf("a release naming no node = %v", got)
+	}
+	if calls, _ := log.snapshot(); calls != 4 {
+		t.Fatalf("action log calls = %d, want one per changed release (4)", calls)
 	}
 }
 
@@ -263,10 +356,11 @@ func TestReleaseBrakeRefusedOffTheLeader(t *testing.T) {
 	if _, err := c.ReleaseBrake(ctx, "alice", strings.Repeat("r", maxBrakeReasonLen+1)); !errors.Is(err, ErrBrakeReasonRequired) {
 		t.Fatalf("an overlong reason = %v", err)
 	}
-	for _, by := range []string{"", strings.Repeat("a", maxBrakeByLen+1)} {
-		if _, err := c.ReleaseBrake(ctx, by, "why"); !errors.Is(err, ErrNotLeader) {
-			t.Fatalf("release by %q off the leader = %v", by, err)
-		}
+	if _, err := c.ReleaseBrake(ctx, "  ", "why"); !errors.Is(err, ErrBrakeActorRequired) {
+		t.Fatalf("a release naming no one = %v", err)
+	}
+	if _, err := c.ReleaseBrake(ctx, strings.Repeat("a", maxBrakeByLen+1), "why"); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("release off the leader = %v", err)
 	}
 }
 
@@ -276,7 +370,8 @@ func TestReleaseBrakeRefusedOffTheLeader(t *testing.T) {
 // (the last leader's) holds a leader that has not judged yet.
 func TestMassDeathBrakeDecide(t *testing.T) {
 	newBrake := func(on bool) *massDeathBrake {
-		return &massDeathBrake{shareOn: on, share: 0.5, window: 5 * time.Minute, moved: map[string]time.Time{}, holding: map[string]string{}}
+		return &massDeathBrake{shareOn: on, share: 0.5, window: 5 * time.Minute, started: brakeT0.Add(-time.Hour),
+			seen: map[string]time.Time{}, flat: map[string]time.Time{}, moved: map[string]time.Time{}, holding: map[string]brakeHold{}, vetoes: map[string]time.Time{}}
 	}
 	for _, tc := range []struct {
 		name   string
@@ -337,18 +432,46 @@ func TestMassDeathBrakeDecide(t *testing.T) {
 			t.Fatal("still held after its own view stayed clear")
 		}
 		b.decide(BrakeView{Workers: 4, Dead: 3, RecentDead: 3, Unheard: 1}, BrakeRecord{}, brakeT0)
-		b.noteHolding("w-1", BrakeReasonUnheard)
-		b.noteMoved("w-2", brakeT0)
+		b.setHolding(map[string]string{"w-1": BrakeReasonUnheard}, brakeT0)
+		b.noteVetoes(map[string]bool{"w-3": true}, brakeT0)
+		b.noteMoved("w-2", brakeT0, brakeT0)
+		b.seen["w-9"] = brakeT0
 		b.lostLead()
-		if b.isHeld() || len(b.holding) != 0 || len(b.moved) != 0 || b.last != (BrakeView{}) {
+		if b.isHeld() || len(b.holding) != 0 || len(b.moved) != 0 || len(b.vetoes) != 0 || b.last != (BrakeView{}) {
 			t.Fatalf("lostLead kept state: %+v", b)
+		}
+		if len(b.seen) != 1 {
+			t.Fatal("lostLead dropped the record every server keeps")
+		}
+	})
+
+	// A server that has kept its record of the workers for less than a
+	// window does not free the FSM's hold: it never saw the dead that left
+	// the member list before it started. Its own holds it frees as usual.
+	t.Run("a young server keeps the FSM's hold for a window", func(t *testing.T) {
+		b := newBrake(true)
+		b.started = brakeT0
+		rec := BrakeRecord{Held: true, Reason: BrakeReasonShare, Since: brakeT0}
+		for _, after := range []time.Duration{time.Second, brakeClearAfter, 5*time.Minute - time.Second} {
+			if held, _, _ := b.decide(BrakeView{Workers: 4}, rec, brakeT0.Add(after)); !held {
+				t.Fatalf("freed the FSM's hold %v after it started", after)
+			}
+		}
+		b.decide(BrakeView{Workers: 4}, rec, brakeT0.Add(5*time.Minute))
+		if held, _, _ := b.decide(BrakeView{Workers: 4}, rec, brakeT0.Add(5*time.Minute+brakeClearAfter)); held {
+			t.Fatal("still held a window and brakeClearAfter after it started")
+		}
+		fresh := newBrake(true)
+		fresh.started = time.Time{}
+		if held, _, _ := fresh.decide(BrakeView{Workers: 4}, rec, brakeT0); !held {
+			t.Fatal("a server with no record freed the FSM's hold")
 		}
 	})
 
 	t.Run("moved nodes leave the count after the window", func(t *testing.T) {
 		b := newBrake(true)
-		b.noteMoved("w-1", brakeT0)
-		b.noteMoved("w-2", brakeT0.Add(4*time.Minute))
+		b.noteMoved("w-1", brakeT0, brakeT0)
+		b.noteMoved("w-2", brakeT0.Add(4*time.Minute), brakeT0.Add(4*time.Minute))
 		got := b.movedWithin(brakeT0.Add(5*time.Minute + time.Second))
 		if _, ok := got["w-1"]; ok || len(got) != 1 {
 			t.Fatalf("movedWithin = %v", got)
@@ -357,9 +480,9 @@ func TestMassDeathBrakeDecide(t *testing.T) {
 
 	t.Run("nil brake", func(t *testing.T) {
 		var b *massDeathBrake
-		b.noteMoved("w-1", brakeT0)
+		b.noteMoved("w-1", brakeT0, brakeT0)
 		b.lostLead()
-		if b.isHeld() {
+		if b.isHeld() || b.wasFlat("w-1") || b.heldNodeIDs() != nil || b.releaseSpan() != 5*time.Minute {
 			t.Fatal("a nil brake holds")
 		}
 	})

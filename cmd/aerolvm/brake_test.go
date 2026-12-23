@@ -33,12 +33,12 @@ func (f *fakeBrake) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	status := map[string]any{
 		"enabled": true, "link": true, "held": f.held, "share": 0.5, "window_seconds": 300,
-		"workers": 4, "dead": 2, "recent_dead": 2, "unheard": 2, "gateways_reporting": 1, "leader": "orch-1",
+		"workers": 4, "dead": 2, "recent_dead": 2, "unheard": 2, "gateways_reporting": 1, "leader": "orch-1", "grace_seconds": 120,
 	}
 	if f.held {
 		status["reason"] = "unheard"
 		status["since"] = "2026-12-24T10:00:00Z"
-		status["held_nodes"] = []map[string]string{{"node_id": "w-1", "reason": "unheard"}, {"node_id": "w-2", "reason": "unheard"}}
+		status["held_nodes"] = []map[string]string{{"node_id": "w-1", "reason": "unheard", "since": "2026-12-24T09:58:00Z"}, {"node_id": "w-2", "reason": "unheard"}}
 	}
 	switch r.Method + " " + r.URL.Path {
 	case "GET /v1/cluster/brake":
@@ -54,7 +54,7 @@ func (f *fakeBrake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.releases = append(f.releases, req.Reason)
-		status["last_release"] = map[string]any{"by": "admin@bank", "reason": req.Reason, "until": "2026-12-24T10:05:00Z"}
+		status["last_release"] = map[string]any{"by": "Ana Admin (tok_1)", "reason": req.Reason, "until": "2026-12-24T10:05:00Z", "nodes": []string{"w-1", "w-2"}}
 	default:
 		writeFakeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
@@ -79,7 +79,8 @@ func TestBrakeVerb(t *testing.T) {
 			"share rule: more than 50% of workers dead within 5m0s",
 			"workers: 4, dead: 2 (2 in the window), unheard: 2",
 			"gateways reporting: 1",
-			"held: w-1 (unheard), w-2 (unheard)",
+			"held: w-1 (unheard since 2026-12-24T09:58:00Z), w-2 (unheard)",
+			"dead-owner grace: 2m0s",
 			"leader: orch-1",
 		} {
 			if !strings.Contains(out, want) {
@@ -92,7 +93,7 @@ func TestBrakeVerb(t *testing.T) {
 		t.Fatal(h.transcript(code))
 	}
 	if len(f.releases) != 1 || f.releases[0] != "zone eu-1a is gone" ||
-		!strings.Contains(h.stdout.String(), "last release: by admin@bank until 2026-12-24T10:05:00Z: zone eu-1a is gone") {
+		!strings.Contains(h.stdout.String(), "last release: by Ana Admin (tok_1) until 2026-12-24T10:05:00Z: zone eu-1a is gone\nreleased nodes: w-1, w-2") {
 		t.Fatalf("release: %v\n%s", f.releases, h.stdout.String())
 	}
 	if code := h.run("brake", "--json"); code != exitOK {

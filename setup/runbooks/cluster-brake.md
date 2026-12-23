@@ -2,39 +2,59 @@
 
 This runbook covers the `sandboxd.cluster-brake` alerts. They come from
 the leader's dead-owner loop (`internal/cluster/brake.go`,
-`internal/cluster/liveness.go`).
+`internal/cluster/liveness.go`). The Helm chart carries the same alerts
+(`charts/aerolvm/monitoring/rules.yaml`). Each alert has an
+`aerolvm_cluster` label, so one Prometheus can watch many cells.
 
 When a node dies, the leader waits out the grace (`SB_DEAD_OWNER_GRACE`),
 then moves the node's sandboxes. A `failover.policy="recreate"` sandbox
 starts again on another node. The rest are orphaned, so their owners can
-see them. The brake stops this when many nodes look dead at once, because
-a cut network link looks the same as a dead fleet. Moving every sandbox
-off a fleet that is only cut off costs more than waiting.
+see them. A sandbox must never run on two nodes at once. A cut network
+link looks the same as a dead fleet, so the leader moves a node's
+sandboxes only when it has proof that the node died.
 
-The brake holds a node's move when:
+## The rule
 
-- more than a share of the workers died inside one window
-  (`SB_CLUSTER_BRAKE_SHARE`, 50% by default, and
-  `SB_CLUSTER_BRAKE_WINDOW`, 5 minutes or twice the grace). This is the
-  share rule. It is on by default on a remote cell's orchestrator nodes
-  (`SB_CLUSTER_LINK_LISTEN` set) and off on a flat cluster unless
-  `SB_CLUSTER_BRAKE=true`. Workers with no sandboxes count too, for one
-  window after they die. Nodes you deleted (`aerolvm delete node`) or
-  called gone do not count.
-- on a remote cell, the cluster cannot hear whether the node died: no
-  gateway that saw it still reports. The brake always holds these, share
-  rule or not.
+The default is to hold. On a remote cell (BYOC), a node whose own link
+is down (no gateway session and no capacity pushes) may be moved only on
+proof of death. There are two kinds of proof:
 
-It does not hold:
+- **The gateways.** Every gateway that named the node in the last 5
+  minutes still reports, has reported with no gap for at least 30
+  seconds, and no longer names it. One gateway that named the node and
+  went quiet is enough to hold it. So when a zone is cut off, a gateway
+  on the other side of the cut cannot move the cut-off nodes alone.
+- **An operator.** You deleted the node (`aerolvm delete node`) or called
+  it gone (`POST /v1/cluster/nodes/{id}/gone`). The brake never holds
+  such a node. Its sandboxes move once the grace is over (for a gone
+  node, once its own lease is over).
 
-- a death the gateways confirm. The node's own link (its gateway session,
-  or its capacity pushes) is gone, and a gateway that used to name the
-  node now sends reports without it. That gateway must have reported
-  without a gap for at least 30 seconds, so a gateway that just came back
-  cannot confirm a death. That move goes ahead even while the brake
-  holds.
-- a node an operator deleted (`aerolvm delete node`) or called gone
-  (`POST /v1/cluster/nodes/{id}/gone`).
+Everything else holds. The node is **unheard**:
+
+- no gateway ever named it, or a gateway that named it went quiet;
+- the leader has heard the cell's gateways for less than 5 minutes (it
+  just started, or its link to the gateways just came back). Every
+  server hears the reports, so a follower that becomes leader has them.
+  A leader confirms nothing until it has a whole window of reports;
+- the leader forgot the node: a gateway stops naming a node, and an hour
+  later the leader drops it. Losing that memory is not proof of death.
+
+A gateway that names the node keeps it alive, even if the node's own link
+is down. That is the **gateway veto**. The node is not moved. If the
+gateway is wrong, the `SandboxdClusterGatewayVeto` alert fires after 10
+minutes.
+
+On top of that, the share rule holds deaths that are not confirmed when
+more than a share of the workers died inside one window
+(`SB_CLUSTER_BRAKE_SHARE`, 50% by default, and `SB_CLUSTER_BRAKE_WINDOW`,
+5 minutes or twice the grace). It is on by default on a remote cell and
+off on a flat cluster unless `SB_CLUSTER_BRAKE=true`. Workers with no
+sandboxes count too, for one window after they die. Nodes you deleted or
+called gone do not count. A flat cluster with the brake off fails over as
+before.
+
+The leader, the brake count, the held nodes, `aerolvm brake` and the
+gauges all read one verdict for each node, so they always agree.
 
 Read the brake first, every time:
 
@@ -43,50 +63,105 @@ aerolvm brake            # GET /v1/cluster/brake on the leader
 ```
 
 It shows whether the brake holds and why (`share` or `unheard`), the
-workers the leader counts, the dead and unheard among them, the nodes it
-holds, how many gateways report, and the last manual release.
+workers the leader counts, the dead and unheard among them, each node it
+holds and since when, how many gateways report, the grace the leader
+uses, and the last manual release.
 
 ## SandboxdClusterBrakeHeld
 
-The brake has held for 5 minutes. The sandboxes on the held nodes are not
-running anywhere else, so they are down until the nodes come back or you
-release the brake.
+The leader has held the failover of at least one node for 5 minutes. The
+sandboxes on those nodes are not running anywhere else, so they are down
+until the nodes come back or a person decides.
 
-1. Run `aerolvm brake` and read the reason.
-   - `unheard`: the cell's gateways stopped reporting. Check the gateways
+1. Run `aerolvm brake` and read each held node's reason.
+   - `unheard`: the cell cannot prove the node died. Check the gateways
      and the link to them first (`aerolvm get nodes`, the gateways'
-     `journalctl -u sandboxd`). When a gateway reports again, the leader
-     judges each node afresh: live ones are kept, and deaths the gateways
-     confirm move.
+     `journalctl -u sandboxd`). When the gateways report again, the
+     leader judges each node afresh.
    - `share`: more than the share of workers died at once. Check whether
      they are really gone (the cloud console, the zone's status) or only
      cut off from the servers.
 2. If the nodes will come back (a network cut, a zone that is
    recovering), wait. The brake frees itself once the leader's count has
    stayed under the share, with nothing unheard, for 30 seconds.
-3. If the nodes are really gone, release the brake:
+3. If a node is really gone, the best fix is to delete it:
+
+   ```bash
+   aerolvm delete node <id> --force
+   ```
+
+   That is proof of death. The brake lets the node go, so its sandboxes
+   move at the leader's next check, and the node can never come back
+   with them.
+4. If many nodes are gone and you cannot delete them one by one yet,
+   release the brake:
 
    ```bash
    aerolvm brake release --reason "zone eu-1a is lost; move its sandboxes"
    ```
 
-   This needs an admin (`fleet.admin`); a node certificate is refused. The
-   reason is required. It goes in the audit log (kind `cluster_brake`) and
-   in the cell's action log. For one window the leader moves every held
-   node. After the window the brake holds again if the deaths are still
-   there, so a new cut is caught. A second release inside the window
-   changes nothing.
-4. If many sandboxes are recreated at once, watch capacity: the moves
+   This releases **the nodes held at that moment, by ID**. The release
+   records them. Any node cut off after it is held again at once, so a
+   second, unrelated cut is never moved by your release. Run `aerolvm
+   brake` again and release again if you mean that one too.
+
+   A release needs a named person: an API token (`avm_...`) or single
+   sign-on, with `fleet.admin`. The shared operator token and node or
+   server certificates are refused (`403`). The reason is required. Both
+   go in the audit log (kind `cluster_brake`) and in the cell's action
+   log. For one window the leader moves the released nodes. Releasing the
+   same nodes again inside the window changes nothing and writes no
+   second record. If leadership moves while you release, the call answers
+   `503`; run it again.
+5. If many sandboxes are recreated at once, watch capacity: the moves
    need room on the nodes that are left.
 
 A leader change does not free the brake. The hold is in Raft, so the new
-leader starts held, and frees it only after its own count has stayed
-under the share for 30 seconds. A release is in Raft too, so it lasts its
-whole window across a leader change.
+leader starts held, and frees it only after it has watched the cell for a
+whole window and its own count has stayed under the share for 30 seconds.
+A release is in Raft too, so it lasts its whole window across a leader
+change. A release written by a leader whose clock ran far ahead frees
+nothing on a server with the right clock.
 
 While a server runs an older build (a rollout in progress), the leader
 holds the brake in its memory only, and a release answers `409`: finish
 the rollout first, or wait for the nodes.
+
+**Scaling in.** To remove workers from a remote cell, delete them
+(`aerolvm drain`, then `aerolvm delete node`). Workers that just stop
+count as dead for one window. If more than the share stop at once, the
+brake holds for about 5.5 minutes. Nothing is moved by mistake (idle
+workers own nothing), but a death the cell has not confirmed in that time
+is held too.
+
+## SandboxdClusterNodeUnheardTooLong
+
+A node has been unheard for more than 15 minutes. Its own link is down,
+and no gateway proves it died. Its sandboxes are held, and they are down.
+The leader never moves it on its own.
+
+1. Run `aerolvm brake` to find the node and its `since`.
+2. Find out whether it still runs. Check the machine in the cloud
+   console, and the gateways that used to name it.
+3. If it is gone for good, delete it (`aerolvm delete node <id> --force`).
+   If its site is only cut off, fix the link; the node is kept.
+
+A cell with one gateway is the common case: when that gateway's site is
+cut off (or the gateway itself dies), every node behind it is unheard.
+The cell cannot tell a dead site from a cut one, so it waits for you.
+
+## SandboxdClusterGatewayVeto
+
+For 10 minutes a gateway has named a worker alive while the worker's own
+link to the cell is down. The gateway's word keeps the worker: it is not
+moved. If the gateway is right, the worker runs but cannot reach the
+servers. If the gateway is wrong (its gossip is stale), the worker's
+sandboxes are down with nothing else to say so.
+
+1. `aerolvm get nodes`: find the worker.
+2. Check the worker's link (its gateway session and capacity pushes) and
+   the machine itself.
+3. If the worker is gone, delete it (`aerolvm delete node <id> --force`).
 
 ## SandboxdClusterLivenessViewsDisagree
 
@@ -118,35 +193,79 @@ keep failing to agree, and each sync costs a full list.
    refused once.
 3. If one orchestrator node refuses every report, restart it.
 
+## SandboxdClusterGraceBelowWorkerLease
+
+A worker runs its sandboxes until its ownership lease ends, even when it
+cannot reach the cell. Its lease is half its own `SB_DEAD_OWNER_GRACE`.
+If the servers moved its sandboxes before that lease ended, a sandbox
+could run twice. So each worker sends its lease with its capacity
+pushes, and the leader waits at least twice the longest lease it heard.
+
+This alert says the servers' `SB_DEAD_OWNER_GRACE` is shorter than that.
+Nothing runs twice: the leader already waits the longer time
+(`aerolvm brake` shows it as the grace). But failover is slower than the
+setting says.
+
+Fix: set the same `SB_DEAD_OWNER_GRACE` on servers and workers. Never
+lower it on the servers alone. To go back to a shorter failover, lower it
+on the workers first, then on the servers. The leader keeps the longer
+wait while it remembers a worker that reported the longer lease, so the
+alert can stay until those workers report again or are deleted.
+
+## SandboxdClusterLinkServersMissing
+
+In a cell with remote workers, every server must set
+`SB_CLUSTER_LINK_LISTEN`. A server without it cannot hear the gateways'
+reports. If it becomes leader, it holds every node behind the link as
+unheard (the safe side), so no remote worker fails over. The leader
+counts such servers in `aerolvm_cluster_link_servers_missing`.
+
+Fix: set `SB_CLUSTER_LINK_LISTEN` on every server of the cell and restart
+them one at a time.
+
 ## Failover time on a remote cell
 
 On a remote cell (BYOC), `SB_DEAD_OWNER_GRACE` defaults to 120 seconds,
 not 30, and a worker's ownership lease (half the grace) is 60 seconds.
-Both ends of the link take the longer values. The sandboxes of a worker
-that dies start to move about 135 to 145 seconds later. This is worked
-out from the settings below; it has not been measured on a live cell.
+Both ends of the link take the longer values. These times are worked out
+from the settings; they have not been measured on a live cell.
 
-1. About 15 to 20 seconds until both views lose the worker and the
-   leader marks it dead. Its last capacity push stops counting after 15
-   seconds. The gateways' gossip drops it in a few seconds; it is left
-   out of their next report (every 2 seconds) and stops counting 6
-   seconds after the last report that named it. The leader checks every
-   5 seconds.
-2. The 120-second grace.
+| Cell size | A dead worker's sandboxes start to move |
+|---|---|
+| A small cell (tens of workers) | about 135 to 145 seconds after it dies |
+| 2,000 workers, typical | about 145 to 155 seconds |
+| 2,000 workers, worst case | about 210 seconds |
+
+1. The time until the gateways' gossip drops the worker. memberlist waits
+   about `4 × log10(N)` seconds before it calls a node dead: a few
+   seconds in a small cell, about 13 seconds at 2,000 nodes, and up to
+   about 79 seconds when no other node confirms it. Then the next report
+   (every 2 seconds) leaves the worker out, and its last sighting stops
+   counting 6 seconds later. Its last capacity push stops counting after
+   15 seconds. The leader checks every 5 seconds. In all: about 15 to 20
+   seconds in a small cell, about 21 to 30 seconds at 2,000 workers.
+2. The 120-second grace, or twice the longest lease a worker reports, if
+   that is longer.
 3. Up to one more 5-second tick of the leader's loop.
 
-Set `SB_DEAD_OWNER_GRACE` to change step 2. A death the cell cannot hear
-(no gateway reports) is not moved until it is heard or an admin releases
-the brake.
+A death the cell cannot prove (an unheard node) is not moved until it is
+heard, deleted or released. A leader that has heard the gateways for
+less than 5 minutes confirms no death.
 
 ## Metrics
 
 | Metric | Meaning |
 |---|---|
 | `aerolvm_cluster_brake_held` | 1 on the leader while the brake holds; 0 everywhere else. |
+| `aerolvm_cluster_brake_held_nodes` | On the leader, the nodes whose move is held now (unheard or by the share rule). |
+| `aerolvm_cluster_brake_oldest_unheard_seconds` | On the leader, how long the oldest unheard node has been held. |
 | `aerolvm_cluster_brake_refusals_total{key}` | Nodes whose move the brake held, once per node per hold, by reason (`share`, `unheard`). |
-| `aerolvm_cluster_brake_confirmed_total` | Gateway-confirmed deaths moved while the brake held. |
-| `aerolvm_cluster_brake_releases_total` | Manual releases. |
+| `aerolvm_cluster_brake_confirmed_total` | Confirmed deaths moved while the brake held. |
+| `aerolvm_cluster_brake_releases_total` | Manual releases that freed a node. |
+| `aerolvm_cluster_liveness_veto_oldest_seconds` | On the leader, how long the oldest gateway veto has lasted. |
+| `aerolvm_cluster_dead_owner_grace_seconds` | On the leader, the grace it waits before a move. |
+| `aerolvm_cluster_dead_owner_grace_raised` | 1 on the leader when it waits longer than `SB_DEAD_OWNER_GRACE` to cover a worker's lease. |
+| `aerolvm_cluster_link_servers_missing` | On the leader of a remote cell, the servers without `SB_CLUSTER_LINK_LISTEN`. |
 | `aerolvm_cluster_liveness_reports_total{key}` | Liveness reports an orchestrator node took: `full`, `same`, `changes`, or `refused`. |
 | `aerolvm_cluster_link_reports_sent_total{key}` | Reports a gateway sent: `full`, `same` or `changes`. |
 | `aerolvm_cluster_liveness_views_disagree_total` | Checks that found a worker the gateways lost while its own link still reaches the cell. |

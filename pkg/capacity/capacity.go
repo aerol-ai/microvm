@@ -340,6 +340,12 @@ type Snapshot struct {
 	// operator's "machine is gone" (C19); an older build omits it and
 	// waits the full grace.
 	OwnershipLeaseFile bool `json:"ownership_lease_file,omitempty"`
+	// OwnershipLeaseMS is how long this node trusts its ownership lease (half
+	// its SB_DEAD_OWNER_GRACE), in milliseconds. A remote cell's leader waits
+	// at least the longest one plus a margin before it moves a node's
+	// sandboxes, so a cell grace set too short cannot run a sandbox twice.
+	// An older build omits it.
+	OwnershipLeaseMS int64 `json:"ownership_lease_ms,omitempty"`
 	// MediatedEgress is true on builds whose WASM and isolate mediators
 	// enforce egress policies (block-all, lists, profiles, learn mode). An
 	// older build stored a WASM create's lists and ignored them, so, as for

@@ -443,15 +443,23 @@ func readLinkJSON(r io.Reader, v any) error {
 // A lost link is not a dead fleet (D8). When no gateway has reported for
 // linkReportAlive the cell is unheard, not dead: the member list answers
 // as of the last report it had. The dead-owner loop asks verdict instead,
-// which tells, for one node, a gateway that saw it and lost it (a death
-// the data plane confirms) from gateways that went quiet (liveness.go).
+// which says a node is lost only on positive evidence: every gateway that
+// named it lately has reported without it since (liveness.go).
 type linkWitness struct {
 	now func() time.Time
+	// evidence is the evidence window (the brake's window, SB_CLUSTER_BRAKE_
+	// WINDOW): which gateways' sightings of a node count, and how long this
+	// server must have heard the cell before it confirms any death.
+	evidence time.Duration
 
 	mu       sync.RWMutex
 	nodes    map[string]linkWitnessed
 	last     time.Time // when any gateway last reported
 	gateways map[string]linkGatewayRun
+	// heardSince starts this server's current run of reports with no gap
+	// longer than linkReportAlive: a restart, or a cut of this server from
+	// every gateway, starts it again.
+	heardSince time.Time
 }
 
 type linkWitnessed struct {
@@ -482,45 +490,74 @@ type witnessVerdict int
 const (
 	// witnessAlive: a gateway named it in the last linkReportAlive.
 	witnessAlive witnessVerdict = iota
-	// witnessLost: a gateway that named it has reported since without it,
-	// after reporting for linkConfirmAfter. The data plane lost it.
+	// witnessLost: positive evidence of death. Every gateway that named it
+	// in its last evidence window has reported since without it, after
+	// reporting for linkConfirmAfter, and this server has heard the cell
+	// for a whole evidence window. The data plane lost it.
 	witnessLost
-	// witnessUnheard: no gateway that ever named it has reported lately.
+	// witnessUnheard: anything else. A gateway that named it went quiet,
+	// or no gateway this server heard ever named it, or this server forgot
+	// it, or it has not heard the cell for a whole window yet.
 	witnessUnheard
 )
 
-// verdict is what the gateways' reports say of nodeID. A node no gateway
-// named within linkForgetAfter counts as lost once a gateway has reported
-// for linkConfirmAfter: every gateway sees its whole data plane, so a
-// settled gateway that does not name it does not see it alive. Without
-// that, a worker that died while this server was down would be held for
-// good.
+// linkEvidenceWindow is the evidence window when none is set: the brake's
+// default window.
+const linkEvidenceWindow = 5 * time.Minute
+
+func (w *linkWitness) evidenceWindow() time.Duration {
+	if w.evidence > 0 {
+		return w.evidence
+	}
+	return linkEvidenceWindow
+}
+
+// verdict is what the gateways' reports say of nodeID. The default is
+// unheard (D8: never run a sandbox twice): lost needs positive evidence.
+//
+// The gateways that count are those that named the node in the evidence
+// window before its last sighting. That set is fixed once no gateway
+// names it, so time passing never turns a silent gateway's sighting into
+// "lost": one site cut off while a second site's gateway, settled, stops
+// naming it (an AZ partition) stays unheard for good, until the silent
+// gateway reports again or an operator acts.
+//
+// Memory never confirms either. A node this server never heard named, or
+// forgot (linkForgetAfter), is unheard, and so is every node while this
+// server has heard the cell for less than one evidence window: a server
+// that restarted after a gateway went quiet never saw that gateway's
+// sightings.
 func (w *linkWitness) verdict(nodeID string) witnessVerdict {
 	now := w.now()
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	settled := func(gw string, after time.Time) bool {
-		g, ok := w.gateways[gw]
-		return ok && now.Sub(g.last) <= linkReportAlive && g.last.After(after) && g.last.Sub(g.since) >= linkConfirmAfter
-	}
 	n, ok := w.nodes[nodeID]
-	if ok && now.Sub(n.seen) <= linkReportAlive {
-		return witnessAlive
-	}
-	if ok {
-		for gw, at := range n.seenBy {
-			if settled(gw, at) {
-				return witnessLost
-			}
-		}
+	if !ok {
 		return witnessUnheard
 	}
-	for gw := range w.gateways {
-		if settled(gw, time.Time{}) {
-			return witnessLost
+	if now.Sub(n.seen) <= linkReportAlive {
+		return witnessAlive
+	}
+	window := w.evidenceWindow()
+	if w.heardSince.IsZero() || now.Sub(w.heardSince) < window {
+		return witnessUnheard
+	}
+	from := n.seen.Add(-window)
+	named := 0
+	for gw, at := range n.seenBy {
+		if at.Before(from) {
+			continue
+		}
+		named++
+		g, ok := w.gateways[gw]
+		if !ok || now.Sub(g.last) > linkReportAlive || !g.last.After(at) || g.last.Sub(g.since) < linkConfirmAfter {
+			return witnessUnheard
 		}
 	}
-	return witnessUnheard
+	if named == 0 {
+		return witnessUnheard
+	}
+	return witnessLost
 }
 
 // holds reports whether a gateway named nodeID within linkForgetAfter.
@@ -547,7 +584,7 @@ func (w *linkWitness) reporting() int {
 
 // linkForgetAfter drops a node no gateway has named for this long while
 // the cell is heard. Until then it stays in the member list as not alive,
-// as a node that left gossip does.
+// as a node that left gossip does. Once dropped it is unheard, never lost.
 const linkForgetAfter = time.Hour
 
 func newLinkWitness() *linkWitness {
@@ -591,6 +628,9 @@ func (w *linkWitness) record(gw string, r LinkReport) []LinkMember {
 		seenBy[gw] = now
 		w.nodes[m.NodeID] = linkWitnessed{m: m, seen: now, by: gw, seenBy: seenBy}
 	}
+	if w.last.IsZero() || now.Sub(w.last) > linkReportAlive {
+		w.heardSince = now
+	}
 	w.last = now
 	run := w.gateways[gw]
 	if now.Sub(run.last) > linkReportAlive {
@@ -598,13 +638,16 @@ func (w *linkWitness) record(gw string, r LinkReport) []LinkMember {
 	}
 	run.last = now
 	w.gateways[gw] = run
+	window := w.evidenceWindow()
 	for id, n := range w.nodes {
 		if now.Sub(n.seen) > linkForgetAfter {
 			delete(w.nodes, id)
 			continue
 		}
+		// A sighting before the node's evidence window never counts
+		// again (n.seen only moves forward), so it can go.
 		for g, at := range n.seenBy {
-			if now.Sub(at) > linkForgetAfter {
+			if at.Before(n.seen.Add(-window)) {
 				delete(n.seenBy, g)
 			}
 		}
