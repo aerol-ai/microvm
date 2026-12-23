@@ -285,6 +285,55 @@ func TestKubernetesChartEdgeRecordsAndCertificates(t *testing.T) {
 		}
 	})
 
+	// The AerolCluster has one annotations block for the edge's settings
+	// and the remote orchestrator's insecure-API flag (#1936): each renders
+	// when its values ask for it, alone or together, and nothing else does.
+	t.Run("the edge's annotations next to the remote orchestrator's", func(t *testing.T) {
+		remote := []string{"cluster.orchestrator.remote.joinURL=https://join.example",
+			"cluster.orchestrator.remote.endpoints={10.0.0.1:7946}", "cluster.orchestrator.remote.enrollmentSecret=enroll"}
+		insecure := []string{"cluster.orchestrator.remote.apiURL=http://orch.example:8080", "cluster.orchestrator.remote.insecureAPI=true"}
+		secure := []string{"cluster.orchestrator.remote.apiURL=https://orch.example"}
+		dnsCheck := []string{"edge.dnsCheck.nameservers={10.0.0.2}"}
+		const (
+			insecureKey = "aerolvm.io/insecure-orchestrator-api"
+			dnsKey      = "aerolvm.io/edge-dns-nameservers"
+		)
+		for _, tc := range []struct {
+			name string
+			sets []string
+			want map[string]any
+		}{
+			{"insecure orchestrator, no edge", sets(edgeClusterSets, remote, insecure), map[string]any{insecureKey: "true"}},
+			{"insecure orchestrator and the DNS check", sets(edgeClusterSets, remote, insecure, edgeOnSets, issuer, dnsCheck),
+				map[string]any{insecureKey: "true", dnsKey: "10.0.0.2"}},
+			{"https orchestrator and the DNS check", sets(edgeClusterSets, remote, secure, edgeOnSets, issuer, dnsCheck), map[string]any{dnsKey: "10.0.0.2"}},
+			{"https orchestrator, no edge", sets(edgeClusterSets, remote, secure), nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				docs, err := renderChart(t, root, helm, tc.sets...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw := dig(docsOfKind(docs, "AerolCluster")[0], "metadata", "annotations")
+				if tc.want == nil {
+					if raw != nil {
+						t.Fatalf("annotations %v, want none", raw)
+					}
+					return
+				}
+				ann, _ := raw.(map[string]any)
+				if len(ann) != len(tc.want) {
+					t.Errorf("annotations %v, want %v", ann, tc.want)
+				}
+				for k, v := range tc.want {
+					if ann[k] != v {
+						t.Errorf("annotation %s = %v, want %v", k, ann[k], v)
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("a brought certificate", func(t *testing.T) {
 		docs, err := renderChart(t, root, helm, sets(edgeClusterSets, edgeOnSets, []string{"edge.existingTLSSecret=own-tls"})...)
 		if err != nil {
