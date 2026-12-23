@@ -167,11 +167,34 @@ func TestSetupScriptCopiesTheDataRing(t *testing.T) {
 			t.Fatalf("start %d: copy mode = %v, %v", i, fi.Mode(), err)
 		}
 	}
-	// A node with no wrapped ring (local, control-only, a lab's plain ring).
+	// A node with no data ring volume (local, control-only).
 	bare := t.TempDir()
 	run(t, bare, filepath.Join(t.TempDir(), "none"))
-	if _, err := os.Stat(strings.ReplaceAll(dataRingFile, "/etc/sandboxd", bare)); !os.IsNotExist(err) {
-		t.Fatalf("a node with no wrapped ring got a copy: %v", err)
+	for _, f := range []string{dataRingFile, labRingFile, vaultTokenFile} {
+		if _, err := os.Stat(strings.ReplaceAll(f, "/etc/sandboxd", bare)); !os.IsNotExist(err) {
+			t.Fatalf("a node with no data ring volume got %s: %v", f, err)
+		}
+	}
+	// A Vault token next to the wrapped ring, and a lab's plain ring: each
+	// copied owner-only to the file sandboxd reads (review P2-3, P3-4).
+	for key, file := range map[string]string{nodeVaultTokenKey: vaultTokenFile, DataRingKey: labRingFile} {
+		etc, ring := t.TempDir(), t.TempDir()
+		if err := os.WriteFile(filepath.Join(ring, key), []byte("secret-"+key), 0o440); err != nil {
+			t.Fatal(err)
+		}
+		run(t, etc, ring)
+		got := strings.ReplaceAll(file, "/etc/sandboxd", etc)
+		raw, err := os.ReadFile(got)
+		if err != nil || string(raw) != "secret-"+key {
+			t.Fatalf("%s: copy = %q, %v", key, raw, err)
+		}
+		if fi, err := os.Stat(got); err != nil || fi.Mode().Perm()&0o077 != 0 {
+			t.Fatalf("%s: copy mode = %v, %v", key, fi.Mode(), err)
+		}
+		env, _ := os.ReadFile(filepath.Join(etc, "sandboxd.env"))
+		if strings.Contains(string(env), "secret-") {
+			t.Fatalf("%s landed in sandboxd.env", key)
+		}
 	}
 }
 

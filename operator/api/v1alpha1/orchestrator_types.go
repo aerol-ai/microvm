@@ -71,8 +71,11 @@ type RemoteOrchestratorSpec struct {
 }
 
 // DataRingSpec is where a remote cell's data ring and its key store
-// settings are. Both Secrets are in this namespace; the operator copies
-// them to the worker namespace.
+// settings are. The Secrets are in this namespace. The gateways and
+// workers never read them directly: the operator copies them into Secrets
+// of its own (<cell>-node-data-ring, <cell>-node-key-store) in each
+// namespace the nodes run in, and only while the ring is the one the cell
+// started with (status.dataRing).
 type DataRingSpec struct {
 	// WrappedKeySecret names a Secret whose key "wrapped" is the data ring
 	// wrapped by the customer's key store: made once with
@@ -81,10 +84,43 @@ type DataRingSpec struct {
 	WrappedKeySecret corev1.LocalObjectReference `json:"wrappedKeySecret"`
 	// KeyStoreSecret names a Secret whose keys are the key store's
 	// settings, given to the gateways and workers as environment:
-	// SB_SECRET_PROVIDER (awskms, vault or pkcs11) and its own, such as
-	// SB_SECRET_AWS_KMS_KEY_ID and AWS_REGION. Only the gateways' and
-	// workers' identity may unwrap with the key.
+	// SB_SECRET_PROVIDER and its own SB_SECRET_* settings, such as
+	// SB_SECRET_AWS_KMS_KEY_ID or SB_SECRET_VAULT_ADDR, and AWS_* settings
+	// such as AWS_REGION. Settings only: a credential there (VAULT_TOKEN,
+	// AWS_SECRET_ACCESS_KEY, any other key) is refused, because it would
+	// land in the node's environment. Only the gateways' and workers'
+	// identity may unwrap with the key.
 	KeyStoreSecret corev1.LocalObjectReference `json:"keyStoreSecret"`
+	// Provider is the key store that wraps the ring: awskms (default) or
+	// vault, and keyStoreSecret's SB_SECRET_PROVIDER must be the same.
+	// pkcs11 is refused for now: sandboxd would need the vendor's PKCS#11
+	// module in its image and a PIN file, which the operator cannot give.
+	// +optional
+	Provider string `json:"provider,omitempty"`
+	// VaultTokenSecret names a Secret whose key "token" is the Vault token,
+	// for provider vault. Only the setup container mounts it, and writes it
+	// owner-only to the file sandboxd reads (SB_SECRET_VAULT_TOKEN_FILE);
+	// the sandboxd container never mounts it. Setup copies it at each pod
+	// start, so use a token that outlives the pods, or none: without it,
+	// SB_SECRET_VAULT_ADDR in keyStoreSecret points at a Vault Agent proxy
+	// that adds the token itself.
+	// +optional
+	VaultTokenSecret *corev1.LocalObjectReference `json:"vaultTokenSecret,omitempty"`
+}
+
+// DataRingStatus names the data ring a remote cell started with.
+type DataRingStatus struct {
+	// Kind is Wrapped (the customer's key store) or Insecure (a lab's
+	// plain ring).
+	Kind string `json:"kind"`
+	// Fingerprint names the ring itself: a hash of its first key's check
+	// value. It stays the same through a rewrap and a key rotation, and
+	// differs for a ring made again.
+	Fingerprint string `json:"fingerprint"`
+	// WrappingKey is what a wrapped ring is wrapped under: the provider,
+	// its key and, for Vault, the key versions.
+	// +optional
+	WrappingKey string `json:"wrappingKey,omitempty"`
 }
 
 // ControlOnlySpec shapes an orchestrator-only cell.

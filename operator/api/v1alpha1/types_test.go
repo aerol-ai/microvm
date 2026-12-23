@@ -28,11 +28,11 @@ func TestDeepCopies(t *testing.T) {
 			// Never both on a real cell; here only to copy each.
 			Orchestrator: &OrchestratorSpec{
 				Remote: &RemoteOrchestratorSpec{Endpoints: []string{"link:443"}, CABundleSecret: &corev1.LocalObjectReference{Name: "ca"},
-					DataRing: &DataRingSpec{WrappedKeySecret: corev1.LocalObjectReference{Name: "w"}, KeyStoreSecret: corev1.LocalObjectReference{Name: "k"}}},
+					DataRing: &DataRingSpec{WrappedKeySecret: corev1.LocalObjectReference{Name: "w"}, KeyStoreSecret: corev1.LocalObjectReference{Name: "k"}, Provider: "vault", VaultTokenSecret: &corev1.LocalObjectReference{Name: "t"}}},
 				ControlOnly: &ControlOnlySpec{LinkEndpoints: []string{"link:443"}, LinkService: GatewayServiceSpec{Annotations: map[string]string{"a": "b"}}},
 			},
 		},
-		Status: AerolClusterStatus{Rollout: &RolloutStatus{ID: "r"}, Conditions: []metav1.Condition{{Type: "Ready"}}},
+		Status: AerolClusterStatus{Rollout: &RolloutStatus{ID: "r"}, DataRing: &DataRingStatus{Kind: "Wrapped", Fingerprint: "f"}, Conditions: []metav1.Condition{{Type: "Ready"}}},
 	}
 	cp := c.DeepCopy()
 	if !reflect.DeepEqual(c, cp) {
@@ -47,10 +47,12 @@ func TestDeepCopies(t *testing.T) {
 	}
 	// A copy's data ring, endpoints or CA never reach the original's.
 	cp.Spec.Orchestrator.Remote.DataRing.WrappedKeySecret.Name = "changed"
+	cp.Spec.Orchestrator.Remote.DataRing.VaultTokenSecret.Name = "changed"
+	cp.Status.DataRing.Fingerprint = "changed"
 	cp.Spec.Orchestrator.Remote.Endpoints[0] = "changed"
 	cp.Spec.Orchestrator.Remote.CABundleSecret.Name = "changed"
 	cp.Spec.Orchestrator.ControlOnly.LinkEndpoints[0] = "changed"
-	if o := c.Spec.Orchestrator; o.Remote.DataRing.WrappedKeySecret.Name != "w" || o.Remote.Endpoints[0] != "link:443" ||
+	if o := c.Spec.Orchestrator; o.Remote.DataRing.WrappedKeySecret.Name != "w" || o.Remote.DataRing.VaultTokenSecret.Name != "t" || c.Status.DataRing.Fingerprint != "f" || o.Remote.Endpoints[0] != "link:443" ||
 		o.Remote.CABundleSecret.Name != "ca" || o.ControlOnly.LinkEndpoints[0] != "link:443" {
 		t.Fatal("the orchestrator copy shares memory with the original")
 	}

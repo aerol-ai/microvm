@@ -1470,6 +1470,16 @@ jobs:
             echo "::error::a remote cell with both data rings rendered"
             exit 1
           fi
+          # The operator cannot give the nodes a PKCS#11 module or PIN yet.
+          if helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.dataRing.provider=pkcs11 >/dev/null 2>&1; then
+            echo "::error::a remote cell with a pkcs11 data ring rendered"
+            exit 1
+          fi
+          if helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.dataRing.vaultTokenSecret=tok >/dev/null 2>&1; then
+            echo "::error::a Vault token with an awskms data ring rendered"
+            exit 1
+          fi
+          helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.dataRing.provider=vault --set cluster.orchestrator.remote.dataRing.vaultTokenSecret=tok --show-only templates/cluster.yaml | grep -q 'provider: "vault"' || { echo "::error::the vault data ring did not render"; exit 1; }
           if helm template t charts/aerolvm $control --set identity.enabled=false >/dev/null 2>&1; then
             echo "::error::an orchestrator-only cell with identity off rendered"
             exit 1

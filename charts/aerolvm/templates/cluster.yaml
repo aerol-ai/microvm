@@ -40,6 +40,16 @@ that works is this cell's admin token, which must never leave it. */}}
 {{- if and (not $remote.insecureDataRing) (not (and $ring.wrappedKeySecret $ring.keyStoreSecret)) }}
 {{- fail "cluster.orchestrator.remote needs dataRing.wrappedKeySecret and dataRing.keyStoreSecret: the gateways and workers hold the data plane's own key ring, wrapped by your key store, and a remote join sends none (insecureDataRing: true for a lab on one machine)" }}
 {{- end }}
+{{- $provider := $ring.provider | default "awskms" }}
+{{- if eq $provider "pkcs11" }}
+{{- fail "cluster.orchestrator.remote.dataRing.provider pkcs11 is not supported by the operator yet: sandboxd would need the vendor's PKCS#11 module in its image and a PIN file, which the operator cannot give the nodes; use awskms or vault" }}
+{{- end }}
+{{- if not (has $provider (list "awskms" "vault")) }}
+{{- fail (printf "cluster.orchestrator.remote.dataRing.provider %q is not awskms or vault" $provider) }}
+{{- end }}
+{{- if and $ring.vaultTokenSecret (ne $provider "vault") }}
+{{- fail "cluster.orchestrator.remote.dataRing.vaultTokenSecret is for provider vault only" }}
+{{- end }}
 {{- if .Values.cluster.externalCA.issuerRef.name }}
 {{- fail "cluster.externalCA is not supported with cluster.orchestrator.remote yet" }}
 {{- end }}
@@ -310,6 +320,11 @@ spec:
           name: {{ $remote.dataRing.wrappedKeySecret | quote }}
         keyStoreSecret:
           name: {{ $remote.dataRing.keyStoreSecret | quote }}
+        provider: {{ $remote.dataRing.provider | default "awskms" | quote }}
+        {{- with $remote.dataRing.vaultTokenSecret }}
+        vaultTokenSecret:
+          name: {{ . | quote }}
+        {{- end }}
       {{- end }}
   {{- else if $controlOnly }}
   orchestrator:

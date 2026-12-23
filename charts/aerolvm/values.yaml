@@ -755,7 +755,12 @@ cluster:
       # The data plane's own key ring. It seals what the gateways and
       # workers keep (sandbox env, registry and mount credentials, cluster
       # secrets, sandbox tokens). The orchestrator never holds it, and a
-      # remote join sends none, so it is required. Make both Secrets first.
+      # remote join sends none, so it is required. Make the Secrets first.
+      # The nodes never read them directly: the operator copies them into
+      # Secrets of its own, and only while the ring is the one the cell
+      # started with (status.dataRing on the AerolCluster). To move a
+      # started cell to another ring, see the annotation
+      # aerolvm.io/accept-data-ring in the BYOC docs.
       dataRing:
         # A Secret in this namespace whose key "wrapped" is the ring,
         # wrapped by your key store: run `sandboxd key wrap --generate
@@ -763,13 +768,29 @@ cluster:
         wrappedKeySecret: ""
         # A Secret in this namespace whose keys are the key store's
         # settings, given to the gateways and workers as environment:
-        # SB_SECRET_PROVIDER (awskms, vault or pkcs11) and its own, such as
-        # SB_SECRET_AWS_KMS_KEY_ID and AWS_REGION. Only the gateways' and
-        # workers' identity may decrypt with the key.
+        # SB_SECRET_PROVIDER (the same as provider below) and its own
+        # SB_SECRET_* settings, such as SB_SECRET_AWS_KMS_KEY_ID or
+        # SB_SECRET_VAULT_ADDR and SB_SECRET_VAULT_KEY_NAME, and AWS_*
+        # settings such as AWS_REGION. Settings only: a credential there
+        # (VAULT_TOKEN, AWS_SECRET_ACCESS_KEY, ...) is refused. AWS
+        # credentials come from the nodes' service account (IRSA), and
+        # only the gateways' and workers' identity may decrypt with the key.
         keyStoreSecret: ""
+        # The key store that wraps the ring: awskms or vault. pkcs11 is
+        # not supported here yet (the vendor's PKCS#11 module would have to
+        # be in the sandboxd image).
+        provider: awskms
+        # For provider vault: a Secret in this namespace whose key "token"
+        # is the Vault token. Only the setup container mounts it, and
+        # writes it owner-only to the file sandboxd reads; sandboxd's own
+        # container never mounts it. Setup copies it at each pod start, so
+        # use a token that outlives the pods. Empty: SB_SECRET_VAULT_ADDR
+        # points at a Vault Agent proxy that adds the token itself.
+        vaultTokenSecret: ""
       # A lab on one machine only, in place of dataRing: the operator makes
       # a plain ring with no key store, and the nodes start with
-      # SB_CLUSTER_INSECURE_CREDENTIALS=true.
+      # SB_CLUSTER_INSECURE_CREDENTIALS=true. The ring reaches sandboxd as
+      # a file, never as environment.
       insecureDataRing: false
     # This install runs only the orchestrator, for gateways and workers in
     # another cluster: no gateways or worker pools are made, whatever

@@ -402,9 +402,40 @@ spec:
                             description: |-
                               KeyStoreSecret names a Secret whose keys are the key store's
                               settings, given to the gateways and workers as environment:
-                              SB_SECRET_PROVIDER (awskms, vault or pkcs11) and its own, such as
-                              SB_SECRET_AWS_KMS_KEY_ID and AWS_REGION. Only the gateways' and
-                              workers' identity may unwrap with the key.
+                              SB_SECRET_PROVIDER and its own SB_SECRET_* settings, such as
+                              SB_SECRET_AWS_KMS_KEY_ID or SB_SECRET_VAULT_ADDR, and AWS_* settings
+                              such as AWS_REGION. Settings only: a credential there (VAULT_TOKEN,
+                              AWS_SECRET_ACCESS_KEY, any other key) is refused, because it would
+                              land in the node's environment. Only the gateways' and workers'
+                              identity may unwrap with the key.
+                            properties:
+                              name:
+                                default: ""
+                                description: |-
+                                  Name of the referent.
+                                  This field is effectively required, but due to backwards compatibility is
+                                  allowed to be empty. Instances of this type with an empty value here are
+                                  almost certainly wrong.
+                                  More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                type: string
+                            type: object
+                            x-kubernetes-map-type: atomic
+                          provider:
+                            description: |-
+                              Provider is the key store that wraps the ring: awskms (default) or
+                              vault, and keyStoreSecret's SB_SECRET_PROVIDER must be the same.
+                              pkcs11 is refused for now: sandboxd would need the vendor's PKCS#11
+                              module in its image and a PIN file, which the operator cannot give.
+                            type: string
+                          vaultTokenSecret:
+                            description: |-
+                              VaultTokenSecret names a Secret whose key "token" is the Vault token,
+                              for provider vault. Only the setup container mounts it, and writes it
+                              owner-only to the file sandboxd reads (SB_SECRET_VAULT_TOKEN_FILE);
+                              the sandboxd container never mounts it. Setup copies it at each pod
+                              start, so use a token that outlives the pods, or none: without it,
+                              SB_SECRET_VAULT_ADDR in keyStoreSecret points at a Vault Agent proxy
+                              that adds the token itself.
                             properties:
                               name:
                                 default: ""
@@ -986,6 +1017,32 @@ spec:
                   - type
                   type: object
                 type: array
+              dataRing:
+                description: |-
+                  DataRing is the data ring a remote cell's gateways and workers
+                  hold, recorded before the first of them gets it. Once the cell has
+                  started, the operator gives the nodes no other ring.
+                properties:
+                  fingerprint:
+                    description: |-
+                      Fingerprint names the ring itself: a hash of its first key's check
+                      value. It stays the same through a rewrap and a key rotation, and
+                      differs for a ring made again.
+                    type: string
+                  kind:
+                    description: |-
+                      Kind is Wrapped (the customer's key store) or Insecure (a lab's
+                      plain ring).
+                    type: string
+                  wrappingKey:
+                    description: |-
+                      WrappingKey is what a wrapped ring is wrapped under: the provider,
+                      its key and, for Vault, the key versions.
+                    type: string
+                required:
+                - fingerprint
+                - kind
+                type: object
               gateways:
                 description: TierStatus counts one tier's nodes.
                 properties:
