@@ -76,7 +76,7 @@ decided row says so. Section 11 repeats the open ones as questions.
 |---|---|---|---|
 | D1 | **Where the orchestrator runs.** (a) Aerol hosts the orchestrator (the "control cell"); the customer runs gateways and workers. (b) The customer runs the whole cell; Aerol only manages it from outside. | **(a), decided 2026-12-19** | It is what was asked: the orchestrator lives with Aerol. The owner's goal is wide adoption: customers run sandboxes in their own cloud with as little as possible to run themselves. Customers who want to run everything already can, with the free self-hosted version. The code already splits orchestrator nodes (Raft, placement) from agents (workers, gateways) that reach the orchestrator over RPC (`internal/cluster/cluster.go:13-19`). (b) is today's EKS stack plus a management agent; it stays available as the self-hosted BYOC it already is. |
 | D2 | **One control cell per customer data plane** (per customer, per region), not one shared Raft for all customers. | yes | Nothing exists above `OwnerRef` (Section 3.4). One cluster is one trust domain: one CA, one PAT, orchestrator peers act as admin (`pkg/controlplane/principal.go:135-149`), node principals are `Fleet=true`, and placement has no fence by customer (`internal/cluster/placement.go:104-105`). A shared Raft would need all of that rebuilt in the most fragile code we have. Separate cells need none of it. |
-| D3 | **For now the control cell runs on AWS, in the region nearest the data plane.** For EKS that is the same region. For AKS and GKE it is the closest AWS region, over the internet. Hosting in Azure and Google Cloud comes later. | **yes, decided 2026-12-19** | A create entered at a worker makes at least five sequential calls to the orchestrator (Section 4, G7). At 1 ms (same region, PrivateLink) that is ~5-10 ms. At 40 ms (cross-region) it is 200 ms+, which erases the 19-34 ms WASM and Firecracker create times. The 40 ms is a guess until the Phase 1 spike measures real trip times (ER16). |
+| D3 | **The control cell runs on AWS, in the customer's own region (a hard rule since 2026-12-23, ER21).** For EKS that is the same region. For AKS and GKE it is an AWS region in the same city, over the internet. A customer who needs a far region waits for Phase 1 item 7 or for hosting in Azure and Google Cloud, both after GA. | **yes, decided 2026-12-19; hard rule 2026-12-23 (ER21)** | A create entered at a worker makes about 7-9 trips to the orchestrator (Section 4, G7, ER16). The Phase 1 spike measured AWS round trips (ER21): 0.56 ms between zones, 12 ms one region over, 20 ms in Europe, 61 ms across the US or from Mumbai to Singapore, with 0 % loss. So the link adds about 5 ms to a create in the same region, 100-160 ms one region over and about 500 ms across a continent, which would erase the 19-34 ms WASM and Firecracker create times. AKS and GKE trip times are not measured yet. |
 | D4 | **Every connection starts in the customer's network** ("outbound only", one TCP port, 443). Aerol never dials in. | yes | This is the rule BYOC buyers ask for. Today the orchestrator dials workers in four ways (Section 4, G1), so this needs a link with a reverse channel (Phase 1). |
 | D5 | **The API edge lives in the customer's account.** SDKs, CLI, MCP and the `/daytona`, `/e2b`, `/runloop` facades talk to the customer's gateways. The control cell serves no sandbox routes. | yes | The create body carries plaintext env at the edge (`pkg/api/clustercreate/clustercreate.go:242-262`). Exec, files, sessions and SSH bytes pass through whichever node is the edge (`internal/cluster/forward.go:119-148`). If an orchestrator node were the edge, those bytes would pass through Aerol. |
 | D6 | **Two key rings.** A *data ring* (customer only, wrapped by a key the customer holds: AWS KMS, or HashiCorp Vault or an HSM outside AWS) on gateways and workers. A *control ring* (Aerol only) on the orchestrator. | yes | Today one shared key ring is required on every node, orchestrator nodes included (`internal/config/config.go:3743-3752`, `:4477-4502`). It seals env, registry auth, mounts, toolbox tokens, egress CA keys and move bundles. With D1 that key would sit in Aerol's cloud. |
@@ -527,6 +527,14 @@ with only outbound TCP 443 from B to A.
    and let them decide D3 and item 7. Paid: a few small VMs for a day,
    run only with the owner's go-ahead. The lab also counts the "not
    leader" answers per leader call (item 3).
+   *Result* (2026-12-23, ER21). The owner chose AWS regions only. Two
+   small VMs per pair ran the link code: 0.56 ms between zones in
+   us-east-1, 12 ms us-east-1 to us-east-2, 20 ms eu-west-1 to
+   eu-central-1, 61 ms us-east-1 to us-west-2 and Mumbai to Singapore,
+   with 0 % loss and no TCP resends under load. The lab counted 0 "not
+   leader" answers at every delay, after a leader failover too. AKS and
+   GKE trip times and the 24-hour p99 are not measured. D3 is now a hard
+   rule, and item 7 moves after GA.
 1. **Link session** (new `internal/cluster/link*.go`). Only gateways hold
    the link (ER7, D27): each gateway dials each
    control endpoint over TLS with its node certificate, then opens a
@@ -631,7 +639,11 @@ with only outbound TCP 443 from B to A.
    (`capacity_lease.go:348`), so the lease rules stay in that one file;
    the mode picks the feed at boot in one place, and one table test runs
    the lease rules over both feeds (ER8, D28).
-7. **Fewer create round trips (if the spike says so).** The leader signs
+7. **Fewer create round trips (after GA, only if a customer needs a far
+   region; ER21).** The spike put the link at about 5 ms a create in the
+   same region, where this item saves about 2 ms, so D3 keeps every
+   orchestrator in its customer's region and this item waits until a
+   customer needs a far one. The design below stays for then. The leader signs
    the hold in its reserve answer, and the target checks that instead of
    making two reads (G7, ER17). The signed hold names the sandbox id, the
    target worker, the lifetime id, the copy nodes and an expiry. It goes
@@ -680,7 +692,8 @@ with only outbound TCP 443 from B to A.
    single node unchanged).
    *Pass to the leader inside the cell* (ER16). A follow-up to item 3's
    leader-first order. Build it only if the spike's counter still shows
-   "not leader" retries, for example right after a leader change. An
+   "not leader" retries, for example right after a leader change. The
+   lab counted none (ER21), so it waits with the rest of this item. An
    orchestrator node that is not the leader passes a node's write or
    leader read to the leader inside the cell (about 1 ms), instead of
    answering 503 across the link. Servers already pass their own writes
@@ -1077,7 +1090,7 @@ b. **Data-plane signer** (D7). Gateways hold the signing seed, sealed by
    (here), token records and sign-in approvals (4i), the take-home abort
    (Phase 7 item 6), placement records (Phase 3 item 6), the cell's
    fleet-ticket check (Phase 5 item 6) and create holds (Phase 1 item 7,
-   ER17). `crypto.Signer` covers a sealed
+   after GA; ER17, ER21). `crypto.Signer` covers a sealed
    in-memory key, KMS and Vault. The existing `rootswap` and sandbox
    token formats stay as they are (`internal/rootswap/rootswap.go:165`,
    `pkg/sandboxtoken/sandboxtoken.go:368`). One contract test: wrong
@@ -2086,7 +2099,7 @@ branch, next to its replay test.
 
 | Milestone | Phases | What it proves |
 |---|---|---|
-| M1 lab split | 0 (items 1-2), 1, 2 | The split works with only outbound 443, on one laptop; the spike also checks router reloads, inner-session redials and witness size (ER20) |
+| M1 lab split | 0 (items 1-2), 1 (items 0-6; item 7 after GA, ER21), 2 | The split works with only outbound 443, on one laptop; the spike also checks router reloads, inner-session redials and witness size (ER20) |
 | M2 design partner | 0 (items 3-5, ER20), 3 (items 1-5, 7), 4 (a, b, d, g, h, i), 5 (items 2-4 and 6, and item 5's pause switch: cells created, backed up, restored, upgraded in waves and deleted by script; the enrollment service; the regional link endpoint; fleet tickets; ER19, ER20), 6 (items 1-6 without the registry, with trial caps from item 7; ER18, ER20), 7 (item 1's one rollout driver, version floor and operator skew rule, ER19, ER20; item 5's M2 runbooks; item 6's bootstrap-from-backup path; items 7-8), 8 (item 2's first EKS run, ER20) | Safe to run one customer: no false failovers, Aerol holds no customer keys, a restore loses no sandbox, proven once live. About 100 trial customers on 1-pod orchestrators at a few dollars each (ER18) |
 | M3 GA | 3 (item 6), 4 (c, e, f), 5 (the fleet manager automates the M2 scripts; item 5's billing rules), 6 (item 1's registry with 4f; item 7), 7 (the rest of items 1, 5 and 6; items 2-4), 8 (the rest) | Self-serve onboarding, billing, upgrades in waves, creates that survive an Aerol outage, a tested way to leave, proven live |
 
@@ -2124,8 +2137,8 @@ follow-ups), custom domains #126-#132, #117-#123, #145, #148, #176, #83.
 |---|---|---|
 | The link touches membership and authorization, the most fragile code | Regressions in self-hosted clusters | Off by default; flat clusters keep gossip-only paths; regression tests next to each file; the lab runs both modes in CI |
 | Availability now depends on Aerol | An Aerol outage stops creates | Static stability (5.5); cut-off creates for non-HA sandboxes (Phase 3 item 6); multi-AZ control cells; a published SLO |
-| Latency | Creates slower than self-hosted | D3 same region; real trip times measured first; Phase 1 items 3 and 7 (ER16) |
-| AKS and GKE customers are farther from their orchestrator | Slower creates than on EKS in the same region | The nearest AWS region; the Phase 1 spike measures the real trip time from each AKS and GKE region (ER16) and runs the lab at it; host in Azure and Google Cloud later if it is too slow |
+| Latency | Creates slower than self-hosted | D3 same region, a hard rule (about +5 ms a create, measured; ER21); Phase 1 item 3; item 7 after GA (ER16, ER21) |
+| AKS and GKE customers are farther from their orchestrator | Slower creates than on EKS in the same region | An AWS region in the same city (D3). AKS and GKE trip times are still to measure, with the owner's go-ahead (ER16, ER21); a customer with no AWS region nearby waits for item 7 or hosting in their cloud, both after GA |
 | Cost: 3 orchestrator pods per customer | Thin margin on small and trial customers | A one-node trial orchestrator, packed densely, by M2: small pod, no io2, deleted at trial end, about $6-10 per active trial a month [estimated] (Phase 6 item 6, ER18); one operator shared by all trial cells (ER18); io2 only for busy paid cells (Phase 5 item 2) |
 | Metadata in Aerol's FSM | Some buyers will object to command and names leaving | Phase 4c sealed spec; document 5.3 |
 | Aerol ships the binary | Trust is reduced, not removed; a bad release can reach every customer | Signatures, digests, approval gate, version pin; waves halt when a ring gets worse (R3) |
@@ -2796,7 +2809,7 @@ worker and gateway certificates hold no role, only `cluster.internal`
 | T8 | A node lies in its hello (for example its role) | Low | High | Yes: the role comes from the certificate (Phase 1 item 1) |
 | T9 | Aerol uses the gateway relay to reach other hosts in the customer network (cloud metadata, databases, the Kubernetes API) | Low | High | Yes (ER11, D31): the cell sends only a node id; the gateway dials only a live worker from its own gossip, on port 7002 |
 | T10 | A gateway is broken into: it holds the signer (4b), the placement-record key (ER1), the relay (ER7) and the API edge | Low | High | Partly (ER13, D33): this is a full data-plane compromise. The customer's admin puts its certificate on the deny list and rotates the signer; the BYOC docs page says so plainly |
-| T11 | A client sets the forward headers on the public listener (`clustercreate.go:167-197`) to land a create on a worker it picks, skipping placement and quota | Low | High | Yes today: the binding read stops it (`overlap.go:187`). Phase 1 item 7 keeps it stopped (ER17): the read is skipped only for a hold the leader signed, and promote refuses a missing hold |
+| T11 | A client sets the forward headers on the public listener (`clustercreate.go:167-197`) to land a create on a worker it picks, skipping placement and quota | Low | High | Yes today: the binding read stops it (`overlap.go:187`). Phase 1 item 7 (after GA, ER21) keeps it stopped (ER17): the read is skipped only for a hold the leader signed, and promote refuses a missing hold |
 | T12 | The shared trial operator (ER18) has rights over every trial cell in its Kubernetes cluster: a bug or a break-in reaches all trials, and a pod in one trial's namespace asks for another trial's join token | Low | Medium | Yes (ER18): the join issuer reads the node from the pod's own namespace; only trial cells and the shared operator run in that Kubernetes cluster; cells created as paid keep their own operator, and a trial that becomes paid moves out first (ER20) |
 
 #### Section 4. Data flow and interaction edge cases
@@ -2913,9 +2926,11 @@ Phase 8 live runs cover those. Unit FSM tests do not prove network timing.
 #### Section 7. Performance
 
 1. OK. Create over the link: at least 5 sequential cell calls and 2 Raft
-   commits; about +5-10 ms at p50 in the same region, +200 ms or more at
-   40 ms (AKS, GKE), p99 about twice p50. The Phase 1 spike measures it;
-   Phase 1 item 7 removes 2 calls.
+   commits, about 7-9 round trips (ER16). Measured (ER21): about +5 ms at
+   p50 in the same region, +100-160 ms one region over (12-20 ms), about
+   +500 ms across a continent (61 ms); the lab at a 40 ms round trip took
+   create p50 from 180 to 453 ms. D3 keeps the orchestrator in the
+   customer's region; Phase 1 item 7 (after GA) would remove 2 trips.
 2. WARNING, pending (engineering review). A cut-off create asks every live
    worker for the id: 50 parallel asks at 50 workers, but 50,000 a second
    at 500 workers and 100 creates a second, and p99 follows the slowest
@@ -4030,7 +4045,7 @@ Critical gaps: 0. No path lacks both a test and error handling while failing sil
 | SNI router limits (ER6 item 1) | `Terraform/`, Caddy config | — |
 | Cut-off create, register op, model test (ER1, ER5, ER10) | `internal/cluster/` (FSM), `internal/service/` | link; signing helper |
 | Fleet tickets and pacing (ER2, ER13) | `internal/cluster/` admin routes | route table; signing helper |
-| Signed hold, promote check (ER17) | `pkg/api/clustercreate/`, `internal/service/`, `internal/cluster/` (FSM) | signing helper; the spike says item 7 is needed |
+| Signed hold, promote check (ER17) | `pkg/api/clustercreate/`, `internal/service/`, `internal/cluster/` (FSM) | signing helper; after GA, only if a customer needs a far region (ER21) |
 | Artifact registry (ER14, 4f) | `internal/config/`, `internal/service/` (pushers), `pkg/docker/`, `pkg/daemon/`, `packaging/eks/`, `charts/aerolvm/` | — |
 | DNS and certificate choices (ER15) | `charts/aerolvm/`, `operator/internal/controller/`, `pkg/daemon/tls_cert_watch.go`, `cmd/aerolvm/`, `setup/prometheus/`, `packaging/eks/` | — |
 | Trial profile, caps and the shared operator (ER18) | `operator/cmd/aerolvm-operator/`, `operator/internal/controller/`, `charts/aerolvm/`, `internal/config/`, `internal/cluster/` (cap check) | idle measurement from the lab (M1) |
@@ -4060,7 +4075,7 @@ bootstrap from backup. Docs last.
 Conflict flags: lanes A and the cut-off create both touch
 `internal/cluster/`; run the cut-off create only after A merges.
 The signed hold (ER17) also changes the FSM; build it after the
-cut-off create merges, and only if the spike calls for item 7.
+cut-off create merges, and only when item 7 is built (after GA, ER21).
 Lane E shares `internal/service/` with lane B, in different files;
 merge them in either order. Lanes E and F both edit
 `charts/aerolvm/values.yaml` and `packaging/eks/aerolvm-eks.yaml`;
@@ -4153,7 +4168,7 @@ CEO task T16 ("settle the 18 open items") is done by this review.
   - Surfaced by: after the review — ER16 (owner instruction)
   - Files: internal/cluster/agent.go, internal/cluster/link*.go, pkg/api/v1/cluster_handler.go, internal/cluster/client.go, integration-tests/byoc-lab/
   - Verify: leader-first and counter tests next to agent.go; leader-change test; the spike report lists the measured trip time per region pair and the "not leader" answers per leader call
-- [ ] **E19 (P2, human: ~1w / CC: ~4h)** — create path — Phase 1 item 7 as a signed hold: the leader signs the hold in the reserve answer, the worker checks it locally instead of two reads, and promote refuses a missing hold (version-gated); only if the spike calls for item 7
+- [ ] **E19 (P2, human: ~1w / CC: ~4h)** — create path — Phase 1 item 7 as a signed hold: the leader signs the hold in the reserve answer, the worker checks it locally instead of two reads, and promote refuses a missing hold (version-gated); after GA, only if a customer needs a far region (ER21)
   - Surfaced by: after the review — ER17 (owner instruction)
   - Files: the ER8 signing package, pkg/api/clustercreate/clustercreate.go, pkg/api/clustercreate/overlap.go, internal/service/service.go, internal/cluster/fsm.go
   - Verify: refusal tests (bad signature, kind, worker, denied signer); a client-set forward header still makes the binding read; a stale hold fails at promote and leaves no row or sandbox; mixed-version and FSM replay tests
@@ -5288,7 +5303,43 @@ History:
   and one Phase 8 item 2 run.
 - Moves Phase 6 item 1's registry to M3.
 
-Approval readiness: PASS (2026-12-19, engineering review; re-checked 2026-12-20 for ER15, 2026-12-21 for ER16 and ER17, and 2026-12-22 for ER18, ER19 and ER20). Rows checked, each applied only to its answer's scope: scope D19 (original arrangement); ER1 (D20), ER2 (D21, re-asked as D22, same answer), ER3 (D23), ER4 (D24), ER5 (D25), ER6 (D26), ER7 (D27), ER8 (D28), ER9 (D29), ER10 (D30), ER11 (D31), ER12 (D32), ER13 (D33), ER14 (owner instruction after the review: "fix the registry gap in the plan itsef"), ER15 (owner instruction after the review: "it should be built in such that way this part could be plugged with any tech"), ER16 (owner instruction after the review: "yes add both to the plan and the artifact"), ER17 (owner instruction after the review: "yes do it"), ER18 (owner instruction after the review: "yes add both and push to #1900"), ER19 (owner instruction after an outside review: "yes add ER19 fixes and push to #1900"), ER20 (owner instruction after a second outside review: "fix all of these"). Carried without a new question, each citing what it follows from: the register op as one decision function with table tests (CEO-D7 proof); the flat-cluster regression contract (D11, Section 6 header); the key-rotation row in the `Verify` test (ER1 proof); the client-cache and boot-path notes (ER7, CLAUDE.md rule 2); the KMS algorithm (ER2, ER6 item 10); stale-text corrections after ER7 (diagram line, G3 row, 5.1 label). No declined, deferred or unanswered change is in accepted work. TODO choices: none proposed (nothing was deferred).
+### ER21: The spike's numbers decide D3 and item 7
+
+Finding: The Phase 1 spike measured real round trips between AWS
+regions (the owner chose AWS regions only, 2026-12-23): 0.56 ms between
+zones in us-east-1, 12.3 ms us-east-1 to us-east-2, 20.1 ms eu-west-1 to
+eu-central-1, 60.9 ms us-east-1 to us-west-2 and 61.0 ms ap-south-1 to
+ap-southeast-1. Each pair ran 600 pings and about 4-5 minutes of link
+load, with 0 % loss and no TCP resends. A create makes 7-9 round trips
+(ER16), so the link adds about 5 ms in the same region, 100-160 ms one
+region over and about 500 ms across a continent. The lab at a 40 ms
+round trip took create p50 from 180 to 453 ms and counted 0 "not leader"
+answers, after a leader failover too. Item 7 removes 2 of the trips:
+about 2 ms in the same region, 25-40 ms one region over, 120 ms across a
+continent, for a new signed kind and an FSM change.
+Plan baseline: D3 "the region nearest the data plane"; Phase 1 item 0
+"let them decide D3 and item 7"; item 7 "if the spike says so", inside
+M1.
+Runtime evidence: the M1 link code (local branch `byoc/m1-link`), run on
+two c7g.large VMs per pair and in the two-cluster lab.
+Question: "What should the plan say for D3 and item 7?" Options: the
+same-region rule (recommended); keep item 7 before GA; measure Azure and
+Google Cloud first.
+State: approved
+Actual answer: "Same region rule (Recommended)" (2026-12-23).
+Accepted scope: D3 becomes a hard rule: the orchestrator runs in the
+customer's region (an AWS region in the same city for AKS and GKE); a
+customer who needs a far region waits for item 7 or for hosting in
+their cloud, both after GA. Phase 1 item 7, with its pass-on to the
+leader, moves after GA and out of M1. Also Phase 1 item 0's result,
+Section 7 item 1, two Section 8 risk rows, the 4b users list, threat row
+T11, a 13.13 row and its conflict note, and task E19. Not changed: the
+link keeps 4 lanes by default; with no loss on AWS paths lanes change
+nothing there, and they still help on lossy internet paths.
+History: replaces D3's "region nearest the data plane"; moves item 7 out
+of M1.
+
+Approval readiness: PASS (2026-12-19, engineering review; re-checked 2026-12-20 for ER15, 2026-12-21 for ER16 and ER17, 2026-12-22 for ER18, ER19 and ER20, and 2026-12-23 for ER21). Rows checked, each applied only to its answer's scope: scope D19 (original arrangement); ER1 (D20), ER2 (D21, re-asked as D22, same answer), ER3 (D23), ER4 (D24), ER5 (D25), ER6 (D26), ER7 (D27), ER8 (D28), ER9 (D29), ER10 (D30), ER11 (D31), ER12 (D32), ER13 (D33), ER14 (owner instruction after the review: "fix the registry gap in the plan itsef"), ER15 (owner instruction after the review: "it should be built in such that way this part could be plugged with any tech"), ER16 (owner instruction after the review: "yes add both to the plan and the artifact"), ER17 (owner instruction after the review: "yes do it"), ER18 (owner instruction after the review: "yes add both and push to #1900"), ER19 (owner instruction after an outside review: "yes add ER19 fixes and push to #1900"), ER20 (owner instruction after a second outside review: "fix all of these"), ER21 (owner answer to the spike question: "Same region rule (Recommended)"). Carried without a new question, each citing what it follows from: the register op as one decision function with table tests (CEO-D7 proof); the flat-cluster regression contract (D11, Section 6 header); the key-rotation row in the `Verify` test (ER1 proof); the client-cache and boot-path notes (ER7, CLAUDE.md rule 2); the KMS algorithm (ER2, ER6 item 10); stale-text corrections after ER7 (diagram line, G3 row, 5.1 label). No declined, deferred or unanswered change is in accepted work. TODO choices: none proposed (nothing was deferred).
 
 ## GSTACK REVIEW REPORT
 
@@ -5296,7 +5347,7 @@ Approval readiness: PASS (2026-12-19, engineering review; re-checked 2026-12-20 
 |--------|---------|-----|------|--------|----------|
 | CEO Review | `/plan-ceo-review` | Scope & strategy | 1 | ISSUES OPEN (as logged 2026-12-19 04:52Z; its 18 open items were settled by the Eng Review below) | 7 proposals, 7 accepted, 0 deferred |
 | Outside Review | Codex via the outside-voice step of `/plan-ceo-review` and `/plan-eng-review` | Independent 2nd opinion | 2 | unavailable both runs (`model_not_found`, `gpt-6.3-astra`); native Claude subagent fallback completed both runs | CEO run: 6 native findings, all resolved (the sealed-binding item by ER6 item 12); Eng run: 9 native findings, 8 acted on (ER11-ER13), 1 already covered |
-| Eng Review | `/plan-eng-review` | Architecture & tests (required) | 1 (this run) | CLEAR | 20 issues, 0 critical gaps (ER14-ER20 added after the review on the owner's instructions) |
+| Eng Review | `/plan-eng-review` | Architecture & tests (required) | 1 (this run) | CLEAR | 20 issues, 0 critical gaps (ER14-ER21 added after the review on the owner's instructions) |
 | Design Review | `/plan-design-review` | UI/UX gaps | 0 | — (not installed: `./setup --add-include plan-design-review`) | — |
 | DX Review | `/plan-devex-review` | Developer experience gaps | 0 | — | — |
 
