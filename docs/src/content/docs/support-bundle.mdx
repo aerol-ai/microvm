@@ -37,6 +37,8 @@ aerolvm support bundle --kube-context my-eks
 
 The command finds your install by its `AerolCluster`. On the EKS install from these docs, that is the `aerolvm-system` namespace. It also reads the workers' namespace, `aerolvm-workers`, which is the chart's default. If your login may not list `AerolCluster`s in every namespace, or the command finds none, it reads the chart's namespaces instead: `aerolvm`, `aerolvm-system` and `aerolvm-workers`.
 
+A bundle reads one install. If your kube cluster has `AerolCluster`s in more than one namespace, the command reads none of them. It lists their namespace names on screen, writes nothing, and asks you to pick one with `--namespace`. To put every install in one bundle, add `--all-installs`.
+
 If you put your install somewhere else, name it:
 
 ```bash
@@ -60,15 +62,23 @@ This is the full list. The command copies nothing else.
 | `sandboxd/status.json` | Your server's version. The state of each part (Docker, Caddy, Firecracker, WASM, isolates, SSH gateway). Whether it is ready. Whether it runs alone or as a cluster, and the leader node's name. The API's scheme (`http` or `https`), and whether its host is this machine (`loopback`), inside Kubernetes (`in-cluster`), or somewhere else (`other`). |
 | `sandboxd/nodes.json` | Each node's name, role, status, version, zone, voter flag and state-machine version. Its CPU and memory size and use, its sandbox count, its runtimes, its privilege mode, and whether it runs confidential guests. These are the same nodes and versions `aerolvm get nodes` shows. A server that runs alone is named `single-node`. |
 | `sandboxd/errors.json` | How many times each kind of error or refusal happened, by its code (for example `timeout` or `auth`). They come from 27 fixed counters, on the node your login reaches. |
-| `sandboxd/link.json` | The counters of the link to Aerol's control plane, when your install has one: 12 fixed counters, and the reason codes of refused sessions and streams. A reason that is not on the list is counted as `other`. |
+| `sandboxd/link.json` | The counters of the link to Aerol's control plane, when your install has one: 17 fixed counters, and the reason codes of refused sessions, streams, relays and entries. A reason that is not on the list is counted as `other`. |
 | `settings/env-file.json` | The settings on the list below, with their values. It says whether the file was `/etc/sandboxd/sandboxd.env` or one you named with `--env-file`. |
 | `kubernetes/aerolclusters.json` | Each `AerolCluster`'s name and namespace. Its version, cell number, zone names, server and gateway counts, and worker pool names, runtimes, sizes and machine size. Its status: phase, version, ready counts, rollout state and target, and each condition's type, status, reason and time. |
 | `kubernetes/pods.json` | Each AerolVM pod's namespace, name, part (`server`, `worker` and so on) and phase. Each container's name, image tag, ready flag, restarts, state, reason and exit code. The count of sandbox pods left out. |
 | `kubernetes/settings.json` | Each AerolVM container's settings on the list below, with their values. |
-| `kubernetes/events.json` | A count of events by reason. The recent events of the `AerolCluster`s and pods above, and of the StatefulSets, Deployments, DaemonSets, ReplicaSets and Jobs that run those pods: each event's type, reason, object kind and name, count and time. Events of any other object are only counted. |
+| `kubernetes/events.json` | A count of events by type, reason and object kind. The recent events of the `AerolCluster`s and pods above, and of the StatefulSets, Deployments, DaemonSets, ReplicaSets and Jobs that run those pods: each event's type, reason, object kind and name, count and time. Events of any other object are only counted. A reason goes in only if it is on a fixed list: the reasons of Kubernetes itself (such as `BackOff` or `FailedScheduling`) and of the AerolVM operator. Any other reason, and any object kind that is not a common Kubernetes or AerolVM kind, is counted as `other`. |
 | `manifest.json` | The time the bundle was made and your `aerolvm` version. Every file in the bundle, with its size and SHA-256. Each place the command read, and whether that read was `ok`, `empty`, `skipped` or `failed`, with a short code when it failed. |
 
-A setting on the list goes in with its value only when the value is one the setting can take: a true or false, a number, a time like `30s`, or one of the setting's fixed words (for `SB_CONTAINER_ENGINE`, only `docker`, `containerd` or `kubepod`). Any other value goes in as "set, value not shown". So a password pasted on the wrong line stays out, in any case. Three settings always go in as "set, value not shown": `SB_LOG_LEVEL`, `SB_KUBEPOD_DEFAULT_RUNTIME` and `SB_OPERATOR_VOLUME_SCOPE`. The last one is made from your admin token, so even its value is kept home.
+A setting on the list goes in with its value only when sandboxd could read that value:
+
+- a true or false;
+- a whole number of at most 12 digits, and for a port, a number from 1 to 65535;
+- a decimal of at most 6 digits on each side of the point, such as `0.85`;
+- a time like `30s` or `1h30m`, or `90d` for the two token lifetimes;
+- one of the setting's fixed words (for `SB_CONTAINER_ENGINE`, only `docker`, `containerd` or `kubepod`).
+
+Any other value goes in as "set, value not shown". So a word, a key or a long number pasted on the wrong line stays out. A short number pasted on a number line goes in, because the command cannot tell it from a real setting. Three settings always go in as "set, value not shown": `SB_LOG_LEVEL`, `SB_KUBEPOD_DEFAULT_RUNTIME` and `SB_OPERATOR_VOLUME_SCOPE`. The last one is made from your admin token, so even its value is kept home.
 
 <details>
 <summary>The 131 settings whose values can go in</summary>
@@ -102,6 +112,7 @@ Add `--include-text` only when support asks for the messages. It adds the messag
 | `--kube-context <name>` | Also read the Kubernetes side with this kube context. |
 | `--namespace <ns>` | The namespace of your install. The default is the namespace of your `AerolCluster`, or `aerolvm` and `aerolvm-system` if your login may not list them. |
 | `--worker-namespace <ns>` | The namespace of your workers. The default is `aerolvm-workers`. |
+| `--all-installs` | Read every install the command finds, when your kube cluster has more than one. Without it, the command asks you to pick one with `--namespace`. |
 | `--env-file <path>` | A settings file to read. |
 | `--json` | Print what is inside as JSON. |
 

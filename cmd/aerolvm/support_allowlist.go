@@ -3,7 +3,11 @@ package main
 import (
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
+
+	"github.com/aerol-ai/microvm/pkg/identitywire"
 )
 
 // The support bundle's allowlists (plans/managed-sandbox-plane.md Phase 7
@@ -18,14 +22,26 @@ import (
 // is not one of them is recorded as "set (not shown)": its name goes in,
 // its value never does. No kind is a free word: a lower-case password or
 // a hex key pasted on the wrong line of an env file is not one of a
-// setting's known values, so it stays home.
+// setting's known values, so it stays home. A number or a time is checked
+// with the parser sandboxd reads it with, never only by its shape, and has
+// at most supportMaxDigits digits: a card or account number is not a value
+// sandboxd could use, so it stays home too.
 type settingKind int
 
 const (
 	settingBool settingKind = iota
+	// settingInt is what sandboxd's strconv.Atoi takes.
 	settingInt
+	// settingPort is an int from 1 to 65535.
+	settingPort
+	// settingFloat is a plain decimal that strconv.ParseFloat takes (no
+	// exponent, hex, Inf or NaN: no ratio or factor needs one).
 	settingFloat
+	// settingDuration is what time.ParseDuration takes.
 	settingDuration
+	// settingTTL is what identitywire.ParseTokenTTL takes: a duration, or
+	// a number of days such as 90d.
+	settingTTL
 	// settingEnum is one of a fixed set of values: an engine, a mode, a
 	// level.
 	settingEnum
@@ -46,10 +62,18 @@ type settingRule struct {
 var (
 	isBool     = settingRule{kind: settingBool}
 	isInt      = settingRule{kind: settingInt}
+	isPort     = settingRule{kind: settingPort}
 	isFloat    = settingRule{kind: settingFloat}
 	isDuration = settingRule{kind: settingDuration}
+	isTTL      = settingRule{kind: settingTTL}
 	isSet      = settingRule{kind: settingPresence}
 )
+
+// supportMaxDigits is the most digits a copied number or time may hold.
+// The biggest real value is a byte limit (10 GiB is 11 digits); a card
+// or account number pasted on the wrong line is longer, or is not a
+// value sandboxd takes.
+const supportMaxDigits = 12
 
 // oneOf is an enum setting with these lower-case values.
 func oneOf(values ...string) settingRule { return settingRule{kind: settingEnum, values: values} }
@@ -108,10 +132,10 @@ var supportSettings = map[string]settingRule{
 	"SB_MEMORY_FLOOR_RATIO":                    isFloat,
 	"SB_SANDBOX_PIDS_LIMIT":                    isInt,
 	"SB_RESOURCE_LIMITS_DISABLED":              isBool,
-	"SB_API_PORT":                              isInt,
-	"SB_TOOLBOX_PORT":                          isInt,
-	"SB_L4_PORT_RANGE_START":                   isInt,
-	"SB_L4_PORT_RANGE_END":                     isInt,
+	"SB_API_PORT":                              isPort,
+	"SB_TOOLBOX_PORT":                          isPort,
+	"SB_L4_PORT_RANGE_START":                   isPort,
+	"SB_L4_PORT_RANGE_END":                     isPort,
 	"SB_EXEC_OUTPUT_DEFAULT_BYTES":             isInt,
 	"SB_EXEC_OUTPUT_MAX_BYTES":                 isInt,
 	"SB_UPLOAD_MAX_BYTES":                      isInt,
@@ -203,19 +227,28 @@ var supportSettings = map[string]settingRule{
 	"SB_HTTP_CLIENT_TIMEOUT":         isDuration,
 	"SB_SHUTDOWN_TIMEOUT":            isDuration,
 	"SB_TOOLBOX_WAIT_TIMEOUT":        isDuration,
-	"SB_TOKEN_MAX_TTL":               isDuration,
-	"SB_SANDBOX_TOKEN_MAX_TTL":       isDuration,
+	"SB_TOKEN_MAX_TTL":               isTTL,
+	"SB_SANDBOX_TOKEN_MAX_TTL":       isTTL,
 	"SB_DEFAULT_DESTROY_IF_IDLE_FOR": isDuration,
 	"SB_MAX_AGE":                     isDuration,
 	"SB_CREATE_TIMEOUT_SEC":          isInt,
 	"SB_IDLE_TIMEOUT_MIN":            isInt,
 }
 
-var (
-	settingIntShape      = regexp.MustCompile(`^-?[0-9]{1,19}$`)
-	settingFloatShape    = regexp.MustCompile(`^-?[0-9]{1,12}(\.[0-9]{1,12})?$`)
-	settingDurationShape = regexp.MustCompile(`^([0-9]{1,12}(\.[0-9]{1,9})?(ns|us|µs|ms|s|m|h|d|w)?){1,4}$`)
-)
+// settingFloatShape is a plain decimal. It only narrows what
+// strconv.ParseFloat would take; the value must still parse.
+var settingFloatShape = regexp.MustCompile(`^-?[0-9]{1,6}(\.[0-9]{1,6})?$`)
+
+// settingDigits counts the digits in value.
+func settingDigits(value string) int {
+	n := 0
+	for _, r := range value {
+		if r >= '0' && r <= '9' {
+			n++
+		}
+	}
+	return n
+}
 
 // settingBoolWords are the words a bool setting may hold: Go's ParseBool
 // set, which sandboxd reads, and the yes/no/on/off a person may type. Any
@@ -236,15 +269,22 @@ func settingValue(rule settingRule, value string) (string, bool) {
 		return "", false
 	}
 	known := func(values []string, v string) bool { return slices.Contains(values, strings.ToLower(v)) }
+	short := settingDigits(value) <= supportMaxDigits
 	switch rule.kind {
 	case settingBool:
 		return keep(known(settingBoolWords, value))
-	case settingInt:
-		return keep(settingIntShape.MatchString(value))
+	case settingInt, settingPort:
+		n, err := strconv.Atoi(value)
+		return keep(err == nil && short && (rule.kind == settingInt || n >= 1 && n <= 65535))
 	case settingFloat:
-		return keep(settingFloatShape.MatchString(value))
+		_, err := strconv.ParseFloat(value, 64)
+		return keep(err == nil && settingFloatShape.MatchString(value))
 	case settingDuration:
-		return keep(len(value) <= 32 && settingDurationShape.MatchString(value))
+		_, err := time.ParseDuration(value)
+		return keep(err == nil && short)
+	case settingTTL:
+		_, err := identitywire.ParseTokenTTL(value)
+		return keep(err == nil && short)
 	case settingEnum:
 		return keep(known(rule.values, value))
 	case settingList:
@@ -301,13 +341,14 @@ var supportErrorFamilies = map[string]bool{
 	"aerolvm_upgrade_step_refused_total":             true,
 }
 
-// supportLinkFamilies are the BYOC link's metrics (internal/cluster/link.go),
+// supportLinkFamilies are the BYOC link's metrics (internal/cluster/link*.go),
 // by exact name, each with the only label values sandboxd writes them with.
 // A label value off its list counts as "other". A family is never matched
 // by a prefix: a link metric added later (Phase 7 item 8) stays out until
 // it is listed here with its values. A server without the link has none,
 // and the bundle says the link is not present.
-// TestSupportAllowlistNamesExist keeps every name a real metric.
+// TestSupportAllowlistNamesExist keeps every name a real metric, and every
+// link metric sandboxd exports listed here, so a new one is a choice.
 var supportLinkFamilies = map[string][]string{
 	"aerolvm_cluster_link_sessions_open":  nil,
 	"aerolvm_cluster_link_sessions_total": nil,
@@ -315,8 +356,18 @@ var supportLinkFamilies = map[string][]string{
 	// revocation refusals around it.
 	"aerolvm_cluster_link_session_refusals_total": {"revoked", "aimed_elsewhere", "lane", "handshake", "authorize", "identity", "role"},
 	// The stream header checks, and the refused stream's kind (a handler
-	// kind: LinkStreamRelay or LinkStreamCall).
-	"aerolvm_cluster_link_stream_refusals_total":            {"busy", "header", "kind", "relay", "call"},
+	// kind: LinkStreamRelay, LinkStreamCall or LinkStreamSync).
+	"aerolvm_cluster_link_stream_refusals_total": {"busy", "header", "kind", "relay", "call", "sync"},
+	// A gateway's relay to a sandbox behind it (link_relay.go): why a relay
+	// was refused, and how its dials went. The ones a "cannot reach my
+	// sandbox" ticket needs.
+	"aerolvm_cluster_link_relay_refusals_total": {"unknown", "role", "dead", "address", "port", "dial"},
+	"aerolvm_cluster_link_relay_dials_total":    {"ok", "refused"},
+	// The gateway's entry listener (link_entry.go).
+	"aerolvm_cluster_link_entry_refusals_total": {"header", "no_view", "not_linked", "kind"},
+	// Sync reports a gateway sent: unchanged or whole (link.go).
+	"aerolvm_cluster_link_reports_sent_total":               {"same", "full"},
+	"aerolvm_cluster_link_local_dials_total":                nil,
 	"aerolvm_cluster_link_streams_opened_total":             nil,
 	"aerolvm_cluster_link_redials_total":                    nil,
 	"aerolvm_cluster_link_aim_misses_total":                 nil,
@@ -325,6 +376,82 @@ var supportLinkFamilies = map[string][]string{
 	"aerolvm_cluster_link_orchestrator_file_reloads_total":  nil,
 	"aerolvm_cluster_link_orchestrator_file_rejected_total": nil,
 	"aerolvm_cluster_link_orchestrator_file_bad":            nil,
+}
+
+// supportEventReasons are the event reasons a bundle copies. Kubernetes
+// checks only a reason's length, and anything that may write events in a
+// namespace chooses it, so a reason is free text in an identifier's shape:
+// a token or a project name fits. A reason off this list counts as
+// "other". The list is the reasons of the Kubernetes parts an install
+// runs on (the kubelet, the scheduler, the workload, volume and node
+// controllers) and every reason AerolVM's operator writes, which
+// TestSupportAllowlistNamesExist keeps listed.
+var supportEventReasons = supportWords(
+	// The kubelet: containers, images, pods, probes, hooks, volumes, the
+	// node.
+	"Created", "Started", "Failed", "Killing", "Preempting", "BackOff", "ExceededGracePeriod",
+	"Pulling", "Pulled", "InspectFailed", "ErrImageNeverPull",
+	"FailedKillPod", "FailedCreatePodContainer", "NetworkNotReady", "FailedCreatePodSandBox",
+	"FailedPodSandBoxStatus", "SandboxChanged", "FailedSync", "FailedValidation",
+	"Unhealthy", "ProbeWarning", "FailedPostStartHook", "FailedPreStopHook", "Evicted",
+	"FailedMount", "FailedMapVolume", "FailedAttachVolume", "FailedDetachVolume", "SuccessfulAttachVolume",
+	"SuccessfulMountVolume", "AlreadyMountedVolume", "VolumeResizeFailed", "VolumeResizeSuccessful",
+	"FileSystemResizeFailed", "FileSystemResizeSuccessful", "FailedPrepareDynamicResources",
+	"NodeReady", "NodeNotReady", "NodeSchedulable", "NodeNotSchedulable", "Starting", "Rebooted", "Shutdown",
+	"KubeletSetupFailed", "ContainerGCFailed", "ImageGCFailed", "FreeDiskSpaceFailed", "InvalidDiskCapacity",
+	"EvictionThresholdMet", "NodeHasSufficientMemory", "NodeHasInsufficientMemory", "NodeHasDiskPressure",
+	"NodeHasNoDiskPressure", "NodeHasSufficientPID", "NodeHasInsufficientPID", "NodeAllocatableEnforced",
+	"FailedNodeAllocatableEnforcement", "RegisteredNode", "RemovingNode", "DeletingNode", "TaintManagerEviction",
+	// The scheduler and the cluster autoscaler.
+	"Scheduled", "FailedScheduling", "Preempted", "TriggeredScaleUp", "NotTriggerScaleUp",
+	// Workload controllers: ReplicaSet, Deployment, StatefulSet, DaemonSet,
+	// Job, HorizontalPodAutoscaler.
+	"SuccessfulCreate", "FailedCreate", "SuccessfulDelete", "FailedDelete", "ScalingReplicaSet",
+	"RecreatingFailedPod", "Completed", "BackoffLimitExceeded", "DeadlineExceeded",
+	"SuccessfulRescale", "FailedGetResourceMetric", "FailedComputeMetricsReplicas",
+	// Volumes and claims.
+	"ProvisioningSucceeded", "ProvisioningFailed", "ExternalProvisioning", "WaitForFirstConsumer",
+	"WaitForPodScheduled", "FailedBinding", "Resizing", "FileSystemResizeRequired", "ExternalExpanding",
+	// AerolVM's operator (operator/internal/controller): its event reasons,
+	// and the AerolNode states it names an event after.
+	"AuditExportBehind", "Bootstrapped", "Decommission", "EvacuateRefused", "FailoverIncomplete",
+	"ImagesNotPinned", "ImagesPinned", "ImagesUnchecked", "NodeAdded", "PodEnded",
+	"PrePull", "PrePullFailing", "PrePullRefused", "PrePullSkipped", "Rollback", "Upgrade",
+	"UpgradeIsRemote", "UpgradeNotStarted", "UpgradePrepare", "UpgradePrepared", "UpgradePrepareSkipped",
+	"Upgrading", "VersionBehind", "VersionWaits",
+	"Pending", "Joining", "Serving", "Restarting", "Draining", "Decommissioning", "Removed",
+	"Suspect", "Dead", "Maintenance",
+)
+
+// supportEventTypes are the two event types Kubernetes defines.
+var supportEventTypes = supportWords("Normal", "Warning")
+
+// supportEventKinds are the object kinds an event of an install can be
+// about. A kind off the list (another app's custom resource) counts as
+// "other".
+var supportEventKinds = supportWords(
+	"Pod", "Node", "Namespace", "Service", "Endpoints", "EndpointSlice", "ConfigMap", "Secret",
+	"ServiceAccount", "PersistentVolume", "PersistentVolumeClaim", "StorageClass", "VolumeAttachment",
+	"ReplicaSet", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob",
+	"HorizontalPodAutoscaler", "PodDisruptionBudget", "Ingress", "NetworkPolicy", "Lease",
+	"AerolCluster", "AerolNode",
+)
+
+// supportWords is a set of fixed words.
+func supportWords(words ...string) map[string]bool {
+	set := make(map[string]bool, len(words))
+	for _, w := range words {
+		set[w] = true
+	}
+	return set
+}
+
+// supportWord is word if set holds it, else "other".
+func supportWord(set map[string]bool, word string) string {
+	if set[word] {
+		return word
+	}
+	return "other"
 }
 
 var (
