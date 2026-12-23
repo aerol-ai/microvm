@@ -13,11 +13,22 @@ import (
 
 // edgeSetupAlerts are the sandboxd.edge group's alerts and the one metric
 // each reads (plans/managed-sandbox-plane.md ER15, Phase 7 item 8; review
-// of #1940, P2-1 and P3-4).
+// of #1940, P2-1 and P3-4; the edge lab's Caddy wedge).
 var edgeSetupAlerts = map[string]string{
 	"SandboxdEdgeCertExpiring":      "aerolvm_edge_cert_not_after_unix",
 	"SandboxdEdgeCertReloadFailing": "aerolvm_edge_cert_reload_failures_total",
 	"SandboxdEdgeCertWrongNames":    "aerolvm_edge_cert_names_missing",
+	"SandboxdEdgeTLSDown":           "aerolvm_edge_tls_ok",
+	"SandboxdEdgeCertReadFailing":   "aerolvm_edge_cert_read_failures_total",
+}
+
+// edgeSetupSeverity is critical for an edge that serves no TLS at all
+// (every client fails now) and warning for the rest.
+func edgeSetupSeverity(alert string) string {
+	if alert == "SandboxdEdgeTLSDown" {
+		return "critical"
+	}
+	return "warning"
 }
 
 // TestEdgeCertAlertRule lints the edge certificate alerts: they are the
@@ -62,7 +73,7 @@ func TestEdgeCertAlertRule(t *testing.T) {
 				continue
 			}
 			found = append(found, r.Alert)
-			if r.For == "" || r.Labels["severity"] != "warning" || r.Labels["component"] != "edge" ||
+			if r.For == "" || r.Labels["severity"] != edgeSetupSeverity(r.Alert) || r.Labels["component"] != "edge" ||
 				r.Annotations["summary"] == "" || r.Annotations["description"] == "" {
 				t.Errorf("incomplete rule %+v", r)
 			}
@@ -74,6 +85,10 @@ func TestEdgeCertAlertRule(t *testing.T) {
 				if name != metric || !registered[name] {
 					t.Errorf("%s queries %s; want %s, registered in the Go tree", r.Alert, name, metric)
 				}
+			}
+			if r.Alert == "SandboxdEdgeTLSDown" && r.For != "10m" {
+				// One failed handshake is not an outage; 10 in a row is.
+				t.Errorf("SandboxdEdgeTLSDown waits %q, want 10m of failed handshakes", r.For)
 			}
 			if r.Alert != "SandboxdEdgeCertExpiring" {
 				continue
@@ -90,7 +105,7 @@ func TestEdgeCertAlertRule(t *testing.T) {
 		}
 	}
 	sort.Strings(found)
-	if got := strings.Join(found, ","); got != "SandboxdEdgeCertExpiring,SandboxdEdgeCertReloadFailing,SandboxdEdgeCertWrongNames" {
+	if got := strings.Join(found, ","); got != "SandboxdEdgeCertExpiring,SandboxdEdgeCertReadFailing,SandboxdEdgeCertReloadFailing,SandboxdEdgeCertWrongNames,SandboxdEdgeTLSDown" {
 		t.Fatalf("group sandboxd.edge has %s", got)
 	}
 }

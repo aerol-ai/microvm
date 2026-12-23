@@ -222,13 +222,17 @@ A fixed record turns the condition `True` as soon as the DNS the operator asks g
 
 | Metric | What it is |
 |---|---|
-| `aerolvm_edge_cert_not_after_unix` | When the served certificate expires. |
-| `aerolvm_edge_cert_names_missing` | How many of `<domain>` and `*.<domain>` the served certificate does not name: 0, 1 or 2. |
+| `aerolvm_edge_tls_ok` | 1 if the last handshake got a certificate back, 0 if it failed or timed out. |
+| `aerolvm_edge_cert_not_after_unix` | When the served certificate expires. 0 while the handshake fails. |
+| `aerolvm_edge_cert_names_missing` | How many of `<domain>` and `*.<domain>` the served certificate does not name: 0, 1 or 2. 0 while the handshake fails. |
 | `aerolvm_edge_cert_reload_failures_total` | How often the edge refused a changed certificate, most often a key that does not match. |
+| `aerolvm_edge_cert_read_failures_total` | How many handshakes failed. |
+
+A refused certificate needs fixing within the hour. In the Caddy that AerolVM ships, it can stop the edge from serving TLS at all about an hour later, until the pod restarts. `aerolvm_edge_tls_ok` shows that, and the runbook entry for `AerolVMEdgeTLSDown` has the fix.
 
 sandboxd also makes the edge load the Secret's files once when it starts, so a renewal that came while it was down is not missed.
 
-**Alerts.** With `monitoring.enabled`, the chart adds four alerts, each one per cluster:
+**Alerts.** With `monitoring.enabled`, the chart adds six alerts. `AerolVMEdgeTLSDown` is one per pod, so it names the pod to restart; the others are one per cluster:
 
 | Alert | Fires when |
 |---|---|
@@ -236,6 +240,8 @@ sandboxd also makes the edge load the Secret's files once when it starts, so a r
 | [`AerolVMEdgeCertExpiring`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertexpiring) | A pod serves a certificate with less than 14 days left, or an expired one. |
 | [`AerolVMEdgeCertReloadFailing`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreloadfailing) | A pod's edge refused a changed certificate for 10 minutes, so it still serves the one before. |
 | [`AerolVMEdgeCertWrongNames`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertwrongnames) | A pod serves a certificate that does not name `<domain>` or `*.<domain>`, for 10 minutes. |
+| [`AerolVMEdgeTLSDown`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgetlsdown) | A pod's edge has answered no handshake for 10 minutes. Critical. |
+| [`AerolVMEdgeCertReadFailing`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreadfailing) | 3 or more of a pod's handshakes failed in 15 minutes. |
 
 **Before you go live.** [`aerolvm k8s verify`](/kubernetes/security/#check-a-live-install) checks both records from your own machine, or from the DNS servers you give in `--dns-server`. In cluster mode it also takes `edge.dnsCheck.alsoAccept` and `nat64Prefixes`. It checks that the certificate in the Secret covers both names with 14 days or more left. When `<domain>:443` answers from your machine, it also checks that the edge serves that same certificate. With acme-dns, it also checks the `_acme-challenge` CNAME. verify asks kubectl for the Secret's `tls.crt` and the login's `fulldomain` only. kubectl itself receives each whole Secret from the API server, the key and the password included; verify never reads them.
 

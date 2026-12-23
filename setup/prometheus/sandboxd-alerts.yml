@@ -1266,3 +1266,34 @@ groups:
           summary: "the edge certificate does not name the domain"
           description: "{{ $labels.instance }} serves an edge certificate that lacks {{ $value }} of the two names it needs: the domain and *.<domain>. Clients fail TLS on the names it lacks."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertwrongnames"
+      # The handshake sandboxd makes with its own edge each minute has
+      # failed for 10 minutes: the edge serves no TLS. The other edge
+      # metrics read 0, "not known", meanwhile, so this is the alert that
+      # fires. Seen in a lab: Caddy wedged by a certificate it refused
+      # about an hour before (an upstream lock bug), every handshake
+      # hanging and no recovery without a restart. The series is absent
+      # where sandboxd makes no handshake.
+      - alert: SandboxdEdgeTLSDown
+        expr: aerolvm_edge_tls_ok == 0
+        for: 10m
+        labels:
+          severity: critical
+          component: edge
+        annotations:
+          summary: "the edge serves no TLS"
+          description: "{{ $labels.instance }}: sandboxd's TLS handshake with its own edge has failed for 10 minutes, so the API host and every sandbox link fail there. If the edge refused a certificate about an hour before (SandboxdEdgeCertReloadFailing), Caddy is wedged: correct the certificate, then restart the edge."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgetlsdown"
+      # The edge is on the same machine and answers every handshake when
+      # it is well, so 3 failures out of 15 in 15 minutes is not noise. It
+      # also fires first when the edge stops answering, before
+      # SandboxdEdgeTLSDown.
+      - alert: SandboxdEdgeCertReadFailing
+        expr: sum by (instance) (increase(aerolvm_edge_cert_read_failures_total[15m])) >= 3
+        for: 0m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "TLS handshakes with the edge fail"
+          description: "{{ $labels.instance }}: {{ $value | humanize }} of sandboxd's once-a-minute TLS handshakes with its own edge failed in 15 minutes. Clients get the same failures. sandboxd's log says why (\"cannot read the certificate the edge serves\")."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertreadfailing"

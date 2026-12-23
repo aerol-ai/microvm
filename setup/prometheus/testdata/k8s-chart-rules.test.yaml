@@ -405,3 +405,69 @@ tests:
               summary: "prod's edge certificate does not name its domain"
               description: "A pod of cells/prod serves an edge certificate that lacks 1 of the two names it needs: the domain and *.<domain>. Clients fail TLS on the names it lacks."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertwrongnames"
+
+  # Both gateways of prod stop answering at minute 6 (the lab's wedged
+  # Caddy, every gateway at once): one alert per pod at 16 minutes, the
+  # pods to restart. Cluster ok's gateway answers.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_tls_ok{namespace="cells",aerolvm_cluster="prod",aerolvm_component="gateway",pod="prod-gateway-a",instance="10.0.0.5:21212"}'
+        values: '1x5 0x20'
+      - series: 'aerolvm_edge_tls_ok{namespace="cells",aerolvm_cluster="prod",aerolvm_component="gateway",pod="prod-gateway-b",instance="10.0.0.6:21212"}'
+        values: '1x5 0x20'
+      - series: 'aerolvm_edge_tls_ok{namespace="cells",aerolvm_cluster="ok",aerolvm_component="gateway",pod="ok-gateway-a",instance="10.0.1.5:21212"}'
+        values: '1x25'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: AerolVMEdgeTLSDown
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: AerolVMEdgeTLSDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: edge
+              namespace: cells
+              aerolvm_cluster: prod
+              pod: prod-gateway-a
+            exp_annotations:
+              summary: "prod-gateway-a's edge serves no TLS"
+              description: "In cells/prod, the TLS handshake pod prod-gateway-a makes with its own edge has failed for 10 minutes, so the API host and sandbox links fail through that pod. If the edge refused a certificate about an hour before (AerolVMEdgeCertReloadFailing), Caddy is wedged: correct the Secret, then restart the pod."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgetlsdown"
+          - exp_labels:
+              severity: critical
+              component: edge
+              namespace: cells
+              aerolvm_cluster: prod
+              pod: prod-gateway-b
+            exp_annotations:
+              summary: "prod-gateway-b's edge serves no TLS"
+              description: "In cells/prod, the TLS handshake pod prod-gateway-b makes with its own edge has failed for 10 minutes, so the API host and sandbox links fail through that pod. If the edge refused a certificate about an hour before (AerolVMEdgeCertReloadFailing), Caddy is wedged: correct the Secret, then restart the pod."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgetlsdown"
+
+  # Handshakes failing every minute on two pods of prod: one alert for the
+  # cluster at 3 failures. One failure in cluster ok does not fire.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_read_failures_total{namespace="cells",aerolvm_cluster="prod",aerolvm_component="gateway",pod="prod-gateway-a",instance="10.0.0.5:21212"}'
+        values: '0+1x20'
+      - series: 'aerolvm_edge_cert_read_failures_total{namespace="cells",aerolvm_cluster="prod",aerolvm_component="gateway",pod="prod-gateway-b",instance="10.0.0.6:21212"}'
+        values: '0+1x20'
+      - series: 'aerolvm_edge_cert_read_failures_total{namespace="cells",aerolvm_cluster="ok",aerolvm_component="gateway",pod="ok-gateway-a",instance="10.0.1.5:21212"}'
+        values: '0x5 1x15'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: AerolVMEdgeCertReadFailing
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: AerolVMEdgeCertReadFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              namespace: cells
+              aerolvm_cluster: prod
+            exp_annotations:
+              summary: "TLS handshakes with prod's edge fail"
+              description: "In cells/prod, 6 of a pod's once-a-minute TLS handshakes with its own edge failed in 15 minutes. Clients get the same failures. The pod's sandboxd log says why (\"cannot read the certificate the edge serves\")."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreadfailing"

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
@@ -30,7 +31,8 @@ var (
 	// certificate served, and the file's expiry would then hide it (review
 	// of #1940, P2-1). Nothing in AerolVM renews a certificate brought in
 	// edge.existingTLSSecret, and an ACME renewal can fail quietly, so
-	// SandboxdEdgeCertExpiring on this is the guard. 0 until known.
+	// SandboxdEdgeCertExpiring on this is the guard. 0 until known, and
+	// again after a handshake that failed.
 	edgeCertNotAfterUnix = expvar.NewInt("aerolvm_edge_cert_not_after_unix")
 	// edgeCertReloadFailures counts reloads of a changed certificate that
 	// Caddy refused: until one succeeds, the edge serves the old one.
@@ -38,9 +40,42 @@ var (
 	// edgeCertNamesMissing is how many of the domain and its wildcard the
 	// served certificate does not name (review of #1940, P3-4): a
 	// certificate brought for the wrong names is served, and fails every
-	// client, with no expiry near. 0 until known.
+	// client, with no expiry near. 0 until known, and again after a
+	// handshake that failed.
 	edgeCertNamesMissing = expvar.NewInt("aerolvm_edge_cert_names_missing")
+	// edgeCertReadFailures counts handshakes with the edge that got no
+	// certificate back: the edge serves no TLS, or not in time.
+	edgeCertReadFailures = expvar.NewInt("aerolvm_edge_cert_read_failures_total")
 )
+
+// edgeTLSOK backs aerolvm_edge_tls_ok, whether the last handshake with the
+// edge got a certificate back. It exists because a failed handshake used
+// to leave the last good expiry and names in place: a Caddy whose
+// certificate cache is wedged (an upstream lock bug, set off by a refused
+// reload about an hour before) accepts connections and never answers, and
+// every edge alert then cleared while the edge served nothing. One of the
+// edgeTLS values below; the series is absent until the first handshake, so
+// a sandboxd that makes none (no domain, no watch) never reads as down.
+var edgeTLSOK atomic.Int32
+
+const (
+	edgeTLSUnknown int32 = iota
+	edgeTLSDown
+	edgeTLSUp
+)
+
+func init() {
+	// nil is not a number, so the metrics exporter leaves the series out.
+	expvar.Publish("aerolvm_edge_tls_ok", expvar.Func(func() any {
+		switch edgeTLSOK.Load() {
+		case edgeTLSDown:
+			return 0
+		case edgeTLSUp:
+			return 1
+		}
+		return nil
+	}))
+}
 
 // servedCert reads the leaf certificate the edge serves now.
 type servedCert func(context.Context) (*x509.Certificate, error)
@@ -57,8 +92,9 @@ type servedCert func(context.Context) (*x509.Certificate, error)
 // them.
 //
 // Each check also reads what the edge serves (served, a TLS handshake) and
-// sets aerolvm_edge_cert_not_after_unix and aerolvm_edge_cert_names_missing
-// from it. With no served (no domain to ask for), the metric follows the
+// sets aerolvm_edge_tls_ok, aerolvm_edge_cert_not_after_unix and
+// aerolvm_edge_cert_names_missing from it. With no served (no domain to
+// ask for), the expiry follows the
 // file Caddy last loaded without an error: closer to the truth than the
 // file alone, but blind to a restart of the edge container itself.
 func watchTLSCertificate(ctx context.Context, path, domain string, reload func(context.Context) (bool, error), served servedCert, logger *slog.Logger) {
@@ -98,14 +134,20 @@ func watchTLSCertificate(ctx context.Context, path, domain string, reload func(c
 }
 
 // recordServedCert sets the edge certificate metrics from what the edge
-// serves. A handshake that fails is logged and leaves the last values: the
-// alert then still sees the expiry it last knew.
+// serves. A handshake that fails is counted, sets aerolvm_edge_tls_ok to
+// 0 and puts the expiry and names back to 0, "not known": they describe
+// what clients get, and clients get nothing.
 func recordServedCert(ctx context.Context, served servedCert, domain string, logger *slog.Logger) {
 	cert, err := served(ctx)
 	if err != nil {
+		edgeCertReadFailures.Add(1)
+		edgeTLSOK.Store(edgeTLSDown)
+		edgeCertNotAfterUnix.Set(0)
+		edgeCertNamesMissing.Set(0)
 		logger.Warn("tls certificate watch: cannot read the certificate the edge serves", "domain", domain, "error", err)
 		return
 	}
+	edgeTLSOK.Store(edgeTLSUp)
 	edgeCertNotAfterUnix.Set(cert.NotAfter.Unix())
 	var missing int64
 	for _, host := range []string{domain, edgedns.ProbeLabel() + "." + domain} {

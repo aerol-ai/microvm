@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"expvar"
 	"log/slog"
 	"math/big"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/observability"
 )
 
 const testEdgeDomain = "sbx.example.com"
@@ -31,12 +33,14 @@ const testEdgeDomain = "sbx.example.com"
 func fastWatch(t *testing.T) {
 	orig := tlsCertWatchInterval
 	tlsCertWatchInterval = 10 * time.Millisecond
-	failures := edgeCertReloadFailures.Value()
+	failures, readFailures := edgeCertReloadFailures.Value(), edgeCertReadFailures.Value()
 	t.Cleanup(func() {
 		tlsCertWatchInterval = orig
 		edgeCertNotAfterUnix.Set(0)
 		edgeCertNamesMissing.Set(0)
 		edgeCertReloadFailures.Set(failures)
+		edgeCertReadFailures.Set(readFailures)
+		edgeTLSOK.Store(edgeTLSUnknown)
 	})
 }
 
@@ -254,16 +258,83 @@ func TestWatchTLSCertificateReportsWhatIsServed(t *testing.T) {
 	serving = apex
 	mu.Unlock()
 	waitUntil(t, func() bool { return edgeCertNamesMissing.Value() == 1 })
-	// The edge does not answer: logged, the last values stay.
+	if got := edgeTLSOKString(); got != "1" {
+		t.Fatalf("aerolvm_edge_tls_ok = %s while the edge answers", got)
+	}
+	// The edge does not answer in time (a wedged Caddy accepts the
+	// connection and never finishes the handshake): counted, down, and
+	// the expiry and names it last served are no longer claimed.
+	readsBefore := edgeCertReadFailures.Value()
 	mu.Lock()
-	serving, servedErr = nil, errors.New("connection refused")
+	serving, servedErr = nil, context.DeadlineExceeded
 	mu.Unlock()
-	waitUntil(t, func() bool { return strings.Contains(logs.String(), "cannot read the certificate the edge serves") })
+	waitUntil(t, func() bool { return edgeCertReadFailures.Value() >= readsBefore+2 })
+	if got := edgeTLSOKString(); got != "0" {
+		t.Fatalf("aerolvm_edge_tls_ok = %s while the handshake fails", got)
+	}
+	if edgeCertNamesMissing.Value() != 0 || edgeCertNotAfterUnix.Value() != 0 {
+		t.Fatalf("a failed handshake left the last good values: names missing %d, expiry %d", edgeCertNamesMissing.Value(), edgeCertNotAfterUnix.Value())
+	}
+	if !strings.Contains(logs.String(), "cannot read the certificate the edge serves") {
+		t.Fatalf("logs: %s", logs.String())
+	}
+	// It answers again: up, and the values are back.
+	mu.Lock()
+	serving, servedErr = apex, nil
+	mu.Unlock()
+	waitUntil(t, func() bool { return edgeTLSOKString() == "1" && edgeCertNotAfterUnix.Value() == apex.NotAfter.Unix() })
 	cancel()
 	<-done
-	if edgeCertNamesMissing.Value() != 1 || edgeCertNotAfterUnix.Value() != apex.NotAfter.Unix() {
-		t.Fatalf("an unanswered handshake moved the metrics: %d, %d", edgeCertNamesMissing.Value(), edgeCertNotAfterUnix.Value())
+	if edgeCertNamesMissing.Value() != 1 {
+		t.Fatalf("aerolvm_edge_cert_names_missing = %d after the edge answered again", edgeCertNamesMissing.Value())
 	}
+}
+
+// edgeTLSOKString is aerolvm_edge_tls_ok as the metrics exporter reads it.
+func edgeTLSOKString() string { return expvar.Get("aerolvm_edge_tls_ok").String() }
+
+// aerolvm_edge_tls_ok has no value until a handshake ran, so a sandboxd
+// that makes none (no domain: the expiry follows the file) is not "down".
+// The exporter drops a value that is not a number.
+func TestEdgeTLSOKAbsentUntilAHandshake(t *testing.T) {
+	fastWatch(t)
+	if got := edgeTLSOKString(); got != "null" {
+		t.Fatalf("aerolvm_edge_tls_ok = %s before any handshake, want no value", got)
+	}
+	readsBefore := edgeCertReadFailures.Value()
+	cert := filepath.Join(t.TempDir(), "tls.crt")
+	if err := os.WriteFile(cert, []byte(testCertPEM(t, time.Now().Add(80*24*time.Hour))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	watchTLSCertificate(ctx, cert, "", func(context.Context) (bool, error) { return true, nil }, nil,
+		slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
+	if got := edgeTLSOKString(); got != "null" {
+		t.Fatalf("aerolvm_edge_tls_ok = %s with no handshake to make", got)
+	}
+	if got := edgeCertReadFailures.Value() - readsBefore; got != 0 {
+		t.Fatalf("aerolvm_edge_cert_read_failures_total rose by %d with no handshake to make", got)
+	}
+	if s, ok := exportedSample("aerolvm_edge_tls_ok"); ok {
+		t.Fatalf("the exporter publishes aerolvm_edge_tls_ok %+v with no handshake made", s)
+	}
+	// A handshake that fails: exported as 0, the value the alert reads.
+	recordServedCert(context.Background(), func(context.Context) (*x509.Certificate, error) {
+		return nil, context.DeadlineExceeded
+	}, testEdgeDomain, slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
+	if s, ok := exportedSample("aerolvm_edge_tls_ok"); !ok || s.Int64 == nil || *s.Int64 != 0 {
+		t.Fatalf("after a failed handshake the exporter has %+v (found %v), want 0", s, ok)
+	}
+}
+
+func exportedSample(name string) (observability.ExpvarSample, bool) {
+	for _, s := range observability.CollectAerolVMExpvars() {
+		if s.Name == name {
+			return s, true
+		}
+	}
+	return observability.ExpvarSample{}, false
 }
 
 // Review of #1940, P2-1: a new sandboxd reloads the file on disk at once.

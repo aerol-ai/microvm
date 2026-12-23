@@ -480,6 +480,37 @@ groups:
           summary: "{{ $labels.aerolvm_cluster }}'s edge certificate does not name its domain"
           description: "A pod of {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }} serves an edge certificate that lacks {{ $value }} of the two names it needs: the domain and *.<domain>. Clients fail TLS on the names it lacks."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertwrongnames"
+      # The handshake a pod's sandboxd makes with its own edge each minute
+      # has failed for 10 minutes: that edge serves no TLS. The other edge
+      # metrics read 0, "not known", meanwhile, so this is the alert that
+      # fires. One per pod: the pod is what to restart. Seen in a lab:
+      # Caddy wedged by a certificate it refused about an hour before (an
+      # upstream lock bug), every handshake hanging, on every gateway at
+      # once. The series is absent where sandboxd makes no handshake.
+      - alert: AerolVMEdgeTLSDown
+        expr: min by (namespace, aerolvm_cluster, pod) (aerolvm_edge_tls_ok) == 0
+        for: 10m
+        labels:
+          severity: critical
+          component: edge
+        annotations:
+          summary: "{{ $labels.pod }}'s edge serves no TLS"
+          description: "In {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }}, the TLS handshake pod {{ $labels.pod }} makes with its own edge has failed for 10 minutes, so the API host and sandbox links fail through that pod. If the edge refused a certificate about an hour before (AerolVMEdgeCertReloadFailing), Caddy is wedged: correct the Secret, then restart the pod."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgetlsdown"
+      # A pod's edge answers every handshake when it is well (it is in the
+      # same pod), so 3 failures out of 15 in 15 minutes is not noise. It
+      # also fires first when an edge stops answering, before
+      # AerolVMEdgeTLSDown.
+      - alert: AerolVMEdgeCertReadFailing
+        expr: max by (namespace, aerolvm_cluster) (increase(aerolvm_edge_cert_read_failures_total[15m])) >= 3
+        for: 0m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "TLS handshakes with {{ $labels.aerolvm_cluster }}'s edge fail"
+          description: "In {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }}, {{ $value | humanize }} of a pod's once-a-minute TLS handshakes with its own edge failed in 15 minutes. Clients get the same failures. The pod's sandboxd log says why (\"cannot read the certificate the edge serves\")."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreadfailing"
 
   # The root helper (privilege mode split, plans/security-gaps-m1-m4.md M1).
   # These alerts are copies of setup/prometheus/sandboxd-alerts.yml, name

@@ -367,9 +367,9 @@ func TestKubernetesChartRendersEdgeAlerts(t *testing.T) {
 	}{
 		{"edge off", monitoring, ""},
 		{"edge off, an edge alert disabled", sets(monitoring, []string{"monitoring.prometheusRule.disabledAlerts={AerolVMEdgeCertExpiring}"}), ""},
-		{"edge on", sets(monitoring, edge), "AerolVMEdgeDNSNotOnEdge,AerolVMEdgeCertExpiring,AerolVMEdgeCertReloadFailing,AerolVMEdgeCertWrongNames"},
-		{"edge on, cluster mode", sets(edgeClusterSets, monitoring, []string{"monitoring.scrapeToken.existingSecret=s"}, edge), "AerolVMEdgeDNSNotOnEdge,AerolVMEdgeCertExpiring,AerolVMEdgeCertReloadFailing,AerolVMEdgeCertWrongNames"},
-		{"edge on, the DNS alert disabled", sets(monitoring, edge, []string{"monitoring.prometheusRule.disabledAlerts={AerolVMEdgeDNSNotOnEdge}"}), "AerolVMEdgeCertExpiring,AerolVMEdgeCertReloadFailing,AerolVMEdgeCertWrongNames"},
+		{"edge on", sets(monitoring, edge), "AerolVMEdgeDNSNotOnEdge,AerolVMEdgeCertExpiring,AerolVMEdgeCertReloadFailing,AerolVMEdgeCertWrongNames,AerolVMEdgeTLSDown,AerolVMEdgeCertReadFailing"},
+		{"edge on, cluster mode", sets(edgeClusterSets, monitoring, []string{"monitoring.scrapeToken.existingSecret=s"}, edge), "AerolVMEdgeDNSNotOnEdge,AerolVMEdgeCertExpiring,AerolVMEdgeCertReloadFailing,AerolVMEdgeCertWrongNames,AerolVMEdgeTLSDown,AerolVMEdgeCertReadFailing"},
+		{"edge on, the DNS alert disabled", sets(monitoring, edge, []string{"monitoring.prometheusRule.disabledAlerts={AerolVMEdgeDNSNotOnEdge}"}), "AerolVMEdgeCertExpiring,AerolVMEdgeCertReloadFailing,AerolVMEdgeCertWrongNames,AerolVMEdgeTLSDown,AerolVMEdgeCertReadFailing"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			docs, err := renderChart(t, root, helm, tc.sets...)
