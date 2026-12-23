@@ -28,6 +28,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/agenttools"
 	"github.com/aerol-ai/microvm/internal/agenttools/agenttoolstest"
 	"github.com/aerol-ai/microvm/pkg/confidential"
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -148,6 +149,13 @@ type fakeK8s struct {
 	heldOn    map[string]string
 	secondErr error
 	released  []string
+	// The edge (k8s_edge_test.go): its Services by name, each Secret's
+	// tls.crt as kubectl's jsonpath prints it ("namespace/name"), what a
+	// Secret read fails with, and the DNS the edge check asks.
+	edgeSvcs   map[string]string
+	secrets    map[string]string
+	secretErrs map[string]error
+	resolver   edgedns.Resolver
 }
 
 // goodK8s is a clean single-mode install: every check passes.
@@ -165,6 +173,7 @@ func (f *fakeK8s) env() k8sEnv {
 		return []byte(fixture), nil
 	}
 	return k8sEnv{
+		resolver: f.resolver,
 		kubectl: func(_ context.Context, args ...string) ([]byte, error) {
 			f.kubectlCalls = append(f.kubectlCalls, strings.Join(args, " "))
 			switch {
@@ -193,8 +202,15 @@ func (f *fakeK8s) env() k8sEnv {
 				return answer(f.workerPods)
 			case args[0] == "get" && args[1] == "pods":
 				return []byte(f.pods), f.podsErr
+			case args[0] == "get" && args[1] == "svc" && f.edgeSvcs[args[2]] != "":
+				return []byte(f.edgeSvcs[args[2]]), nil
 			case args[0] == "get" && args[1] == "svc":
 				return []byte(f.apiIP), nil
+			case args[0] == "get" && args[1] == "secret":
+				if err := f.secretErrs[args[4]+"/"+args[2]]; err != nil {
+					return nil, err
+				}
+				return answer(f.secrets[args[4]+"/"+args[2]])
 			case args[0] == "get" && args[1] == "networkpolicies" && args[3] == k8sWorkerNS:
 				return answer(f.workerPolicy)
 			case args[0] == "get" && args[1] == "networkpolicies" && args[3] == k8sSandboxNS:

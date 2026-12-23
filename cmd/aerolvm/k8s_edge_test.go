@@ -1,0 +1,287 @@
+package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"net"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	edgeTestDomain = "sbx.example.com"
+	edgeTestLB     = "k8s-prod-gw-1.elb.eu-west-1.amazonaws.com"
+)
+
+// edgeDNS is a DNS server in a map, as the edge check asks it (rooted
+// names): a name in cnames has that canonical name, a name in hosts those
+// addresses, and any other name does not exist. A name under the domain
+// that starts with "aerolvm-dns-check-" is the wildcard's test name,
+// answered from "*.<domain>".
+type edgeDNS struct {
+	hosts  map[string][]string
+	cnames map[string]string
+	err    error
+}
+
+func (d edgeDNS) name(h string) string {
+	h = strings.TrimSuffix(h, ".")
+	if first, rest, ok := strings.Cut(h, "."); ok && strings.HasPrefix(first, "aerolvm-dns-check-") {
+		return "*." + rest
+	}
+	return h
+}
+
+func (d edgeDNS) LookupHost(_ context.Context, h string) ([]string, error) {
+	if d.err != nil {
+		return nil, d.err
+	}
+	h = d.name(h)
+	if c, ok := d.cnames[h]; ok {
+		h = c
+	}
+	if ips, ok := d.hosts[h]; ok {
+		return ips, nil
+	}
+	return nil, &net.DNSError{Err: "no such host", Name: h, IsNotFound: true}
+}
+
+func (d edgeDNS) LookupCNAME(_ context.Context, h string) (string, error) {
+	if d.err != nil {
+		return "", d.err
+	}
+	h = d.name(h)
+	if c, ok := d.cnames[h]; ok {
+		return c + ".", nil
+	}
+	return h + ".", nil
+}
+
+// edgeCertB64 is a certificate for names that expires at notAfter, then a
+// chain certificate, as PEM in base64: a Secret's tls.crt as kubectl's
+// jsonpath prints it.
+func edgeCertB64(t *testing.T, notAfter time.Time, names ...string) string {
+	t.Helper()
+	var out []byte
+	for i, ns := range [][]string{names, {"chain.example"}} {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(int64(i + 1)), Subject: pkix.Name{CommonName: "R11"}, DNSNames: ns,
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: notAfter.Add(time.Duration(i) * 365 * 24 * time.Hour)}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+	}
+	return base64.StdEncoding.EncodeToString(out)
+}
+
+// edgeWorkers is the cluster fixture's worker with the edge on: its agent
+// serves the domain, and it mounts the certificate the operator copied.
+var edgeWorkers = strings.Replace(strings.Replace(k8sClusterWorkers,
+	`{"name":"SB_NODE_ROLE","value":"worker"}`, `{"name":"SB_NODE_ROLE","value":"worker"},{"name":"SB_DOMAIN","value":"`+edgeTestDomain+`"}`, 1),
+	`"volumes":[`, `"volumes":[{"name":"edge-tls","secret":{"secretName":"prod-edge-tls","items":[{"key":"tls.crt","path":"tls.crt"},{"key":"tls.key","path":"tls.key"}]}},`, 1)
+
+func lbService(typ, ingress string) string {
+	return `{"spec":{"type":"` + typ + `"},"status":{"loadBalancer":{"ingress":[` + ingress + `]}}}`
+}
+
+// edgeClusterK8s is a clean cluster-mode install with the edge on, behind
+// its own load balancer: both edge rules pass.
+func edgeClusterK8s(t *testing.T) *fakeK8s {
+	f := clusterK8s()
+	f.routes = nil
+	f.workerPods = edgeWorkers
+	f.edgeSvcs = map[string]string{"prod-gateway": lbService("LoadBalancer", `{"hostname":"`+edgeTestLB+`"}`)}
+	f.secrets = map[string]string{k8sWorkerNS + "/prod-edge-tls": edgeCertB64(t, time.Now().Add(60*24*time.Hour), edgeTestDomain, "*."+edgeTestDomain)}
+	f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}},
+		cnames: map[string]string{edgeTestDomain: edgeTestLB, "*." + edgeTestDomain: edgeTestLB}}
+	return f
+}
+
+// The edge rules (ER15), each way the records, the load balancer and the
+// certificate can stand.
+func TestK8sVerifyEdge(t *testing.T) {
+	soon := time.Now().Add(5*24*time.Hour + time.Hour)
+	for _, tc := range []struct {
+		name     string
+		edit     func(t *testing.T, f *fakeK8s)
+		opts     *k8sVerifyOptions
+		wrap     func(k8sEnv) k8sEnv // changes the env f makes
+		dns, crt string              // "result: detail" prefixes; "" = not reported
+	}{
+		{name: "records and certificate in order",
+			dns: "pass: " + edgeTestDomain + " and *." + edgeTestDomain + " point at the edge's load balancer (CNAME " + edgeTestLB + ")",
+			crt: "pass: Secret aerolvm-workers/prod-edge-tls, issued by R11, expires on "},
+		{name: "single mode, a load balancer with an address",
+			edit: func(t *testing.T, f *fakeK8s) {
+				*f = *goodK8s()
+				f.pods = strings.Replace(k8sGoodPods, `{"name":"SB_ROUTE_DNS_ADDR","value":"127.0.0.1:53053"}`,
+					`{"name":"SB_ROUTE_DNS_ADDR","value":"127.0.0.1:53053"},{"name":"SB_DOMAIN","value":"`+edgeTestDomain+`."}`, 1)
+				f.edgeSvcs = map[string]string{"aerolvm-edge": lbService("LoadBalancer", `{"ip":"203.0.113.5"}`)}
+				f.secrets = map[string]string{"aerolvm/aerolvm-edge-tls": edgeCertB64(t, time.Now().Add(80*24*time.Hour), edgeTestDomain, "*."+edgeTestDomain)}
+				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestDomain: {"203.0.113.5"}, "*." + edgeTestDomain: {"203.0.113.5"}}}
+			},
+			opts: &k8sOpts,
+			dns:  "pass: " + edgeTestDomain + " and *." + edgeTestDomain + " point at the edge's load balancer (A/AAAA 203.0.113.5)",
+			crt:  "pass: Secret aerolvm/aerolvm-edge-tls, issued by R11"},
+		{name: "an old load balancer's address",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}, edgeTestDomain: {"203.0.113.9"}},
+					cnames: map[string]string{"*." + edgeTestDomain: edgeTestLB}}
+			},
+			dns: "fail: " + edgeTestDomain + " points at 203.0.113.9, not at the edge", crt: "pass: "},
+		{name: "no records yet",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestLB: {"198.51.100.10"}}}
+			},
+			dns: "fail: no record for " + edgeTestDomain + " and *." + edgeTestDomain, crt: "pass: "},
+		{name: "a DNS that does not answer",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.resolver = edgeDNS{err: &net.DNSError{Err: "i/o timeout", IsTimeout: true}}
+			},
+			dns: "skip: ", crt: "pass: "},
+		{name: "a load balancer with no address yet",
+			edit: func(t *testing.T, f *fakeK8s) { f.edgeSvcs["prod-gateway"] = lbService("LoadBalancer", "") },
+			dns:  "skip: the edge's load balancer has no address yet", crt: "pass: "},
+		{name: "behind the bank's Gateway",
+			edit: func(t *testing.T, f *fakeK8s) { f.edgeSvcs["prod-gateway"] = lbService("ClusterIP", "") },
+			dns:  "skip: Service prod-gateway is ClusterIP, not a load balancer", crt: "pass: "},
+		{name: "kubectl output that is not a Service",
+			edit: func(t *testing.T, f *fakeK8s) { f.edgeSvcs = nil },
+			dns:  "skip: Service prod-gateway: kubectl output", crt: "pass: "},
+		{name: "a Service verify may not read",
+			wrap: func(env k8sEnv) k8sEnv {
+				kubectl := env.kubectl
+				env.kubectl = func(ctx context.Context, args ...string) ([]byte, error) {
+					if len(args) > 2 && args[1] == "svc" && args[2] == "prod-gateway" {
+						return nil, errors.New("forbidden")
+					}
+					return kubectl(ctx, args...)
+				}
+				return env
+			},
+			dns: "skip: cannot read Service prod-gateway: forbidden", crt: "pass: "},
+		{name: "a certificate with 5 days left",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.secrets[k8sWorkerNS+"/prod-edge-tls"] = edgeCertB64(t, soon, edgeTestDomain, "*."+edgeTestDomain)
+			},
+			dns: "pass: ", crt: "fail: Secret aerolvm-workers/prod-edge-tls expires on " + soon.UTC().Format(time.DateOnly) + ", in 5 days: renewals are failing"},
+		{name: "an expired certificate",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.secrets[k8sWorkerNS+"/prod-edge-tls"] = edgeCertB64(t, time.Now().Add(-time.Minute), edgeTestDomain, "*."+edgeTestDomain)
+			},
+			dns: "pass: ", crt: "fail: Secret aerolvm-workers/prod-edge-tls expired on "},
+		{name: "a certificate without the wildcard",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.secrets[k8sWorkerNS+"/prod-edge-tls"] = edgeCertB64(t, time.Now().Add(60*24*time.Hour), edgeTestDomain, "api."+edgeTestDomain)
+			},
+			dns: "pass: ", crt: "fail: Secret aerolvm-workers/prod-edge-tls does not cover *." + edgeTestDomain + "; it names " + edgeTestDomain + ", api." + edgeTestDomain},
+		{name: "a certificate for another domain",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.secrets[k8sWorkerNS+"/prod-edge-tls"] = edgeCertB64(t, time.Now().Add(60*24*time.Hour), "other.example", "*.other.example")
+			},
+			dns: "pass: ", crt: "fail: Secret aerolvm-workers/prod-edge-tls does not cover *." + edgeTestDomain + " and " + edgeTestDomain},
+		{name: "a certificate never issued",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.secretErrs = map[string]error{k8sWorkerNS + "/prod-edge-tls": errors.New(`Error from server (NotFound): secrets "prod-edge-tls" not found`)}
+			},
+			dns: "pass: ", crt: "fail: Secret aerolvm-workers/prod-edge-tls does not exist: the certificate was never issued"},
+		{name: "a Secret verify may not read",
+			edit: func(t *testing.T, f *fakeK8s) { f.secrets = nil },
+			dns:  "pass: ", crt: "skip: cannot read Secret aerolvm-workers/prod-edge-tls: forbidden"},
+		{name: "a tls.crt that is not a certificate",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.secrets[k8sWorkerNS+"/prod-edge-tls"] = base64.StdEncoding.EncodeToString([]byte("not a certificate"))
+			},
+			dns: "pass: ", crt: "fail: Secret aerolvm-workers/prod-edge-tls: tls.crt: no CERTIFICATE block"},
+		{name: "an edge with no certificate mounted",
+			edit: func(t *testing.T, f *fakeK8s) {
+				f.workerPods = strings.Replace(edgeWorkers, `"name":"edge-tls"`, `"name":"other"`, 1)
+			},
+			dns: "pass: ", crt: "fail: pod prod-worker-a serves " + edgeTestDomain + " but mounts no edge-tls Secret"},
+		{name: "no edge: neither rule runs",
+			edit: func(t *testing.T, f *fakeK8s) { f.workerPods = k8sClusterWorkers }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := edgeClusterK8s(t)
+			if tc.edit != nil {
+				tc.edit(t, f)
+			}
+			opts := k8sClusterOpts
+			if tc.opts != nil {
+				opts = *tc.opts
+			}
+			env := f.env()
+			if tc.wrap != nil {
+				env = tc.wrap(env)
+			}
+			got := k8sResults(k8sVerify(context.Background(), env, opts))
+			for rule, want := range map[string]string{k8sRuleEdgeDNS: tc.dns, k8sRuleEdgeCert: tc.crt} {
+				switch g, ok := got[rule]; {
+				case want == "" && ok:
+					t.Errorf("%s reported: %s", rule, g)
+				case want != "" && !strings.HasPrefix(g, want):
+					t.Errorf("%s = %q, want %q…", rule, g, want)
+				}
+			}
+		})
+	}
+}
+
+// The edge's Service is named as the chart names it: the gateways' in
+// cluster mode, else the release cut to 50 characters, less a trailing
+// dash, then -edge.
+func TestK8sEdgeService(t *testing.T) {
+	single := []k8sPod{{}}
+	cluster := []k8sPod{{}}
+	cluster[0].Metadata.Labels = map[string]string{"aerolvm.io/cluster": "prod"}
+	long := strings.Repeat("a", 49) + "-b"
+	for _, tc := range []struct {
+		pods          []k8sPod
+		release, want string
+	}{
+		{single, "aerolvm", "aerolvm-edge"},
+		{single, long, strings.Repeat("a", 49) + "-edge"},
+		{cluster, "aerolvm", "prod-gateway"},
+	} {
+		if got := k8sEdgeService(tc.pods, k8sVerifyOptions{release: tc.release, cluster: "prod"}); got != tc.want {
+			t.Errorf("k8sEdgeService(%s) = %q, want %q", tc.release, got, tc.want)
+		}
+	}
+}
+
+func TestK8sLeafCert(t *testing.T) {
+	good := edgeCertB64(t, time.Now().Add(time.Hour), edgeTestDomain)
+	raw, _ := base64.StdEncoding.DecodeString(good)
+	withKeyFirst := base64.StdEncoding.EncodeToString(append([]byte("-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n"), raw...))
+	for _, tc := range []struct {
+		name, in, err string
+	}{
+		{"the leaf of a chain", good + "\n", ""},
+		{"a key block before it", withKeyFirst, ""},
+		{"not base64", "%%%", "not base64"},
+		{"no certificate", base64.StdEncoding.EncodeToString([]byte("hello")), "no CERTIFICATE block"},
+		{"a bad certificate", base64.StdEncoding.EncodeToString([]byte("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")), "x509"},
+	} {
+		cert, err := k8sLeafCert([]byte(tc.in))
+		switch {
+		case tc.err == "" && (err != nil || cert.DNSNames[0] != edgeTestDomain):
+			t.Errorf("%s: %v", tc.name, err)
+		case tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)):
+			t.Errorf("%s: err %v, want %q", tc.name, err, tc.err)
+		}
+	}
+}

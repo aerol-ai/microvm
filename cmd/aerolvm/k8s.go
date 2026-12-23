@@ -22,6 +22,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
 	"github.com/aerol-ai/microvm/pkg/confidential"
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 	"github.com/aerol-ai/microvm/sdk/go/pkg/microvm"
@@ -96,7 +97,7 @@ var k8sVerifyRules = []string{
 	k8sRuleFound, k8sRuleSigned, k8sRuleNoHostMounts, k8sRuleNoAPI, k8sRuleNoDNSToken, k8sRulePrivileged, k8sRulePrivilegeMode, k8sRuleRuntimes,
 	k8sRuleWorkerNS, k8sRulePodWorkerNS, k8sRuleReleaseNS, k8sRuleEgress, k8sRuleSandboxNS, k8sRulePodRights, k8sRuleSandboxPolicy,
 	k8sRuleGatewayPolicy, k8sRuleCrossGateway, k8sRuleRuntimeClasses, k8sRuleIngress, k8sRuleServerIngress, k8sRuleIMDS, k8sRoutesAccepted,
-	k8sLinksPassthrough, k8sRuleProbe,
+	k8sLinksPassthrough, k8sRuleEdgeDNS, k8sRuleEdgeCert, k8sRuleProbe,
 }
 
 // k8sPrivilegedContainers are the worker pod's containers that run
@@ -151,6 +152,9 @@ type k8sEnv struct {
 	// through the toolbox port proxy, and deletes it (k8sRunSealedProbe),
 	// keeping its name in probes as hold does.
 	sealedProbe func(ctx context.Context, spec k8sSealedSpec) (k8sSealedRun, error)
+	// resolver answers the edge DNS check (k8s_edge.go); nil is this
+	// machine's own.
+	resolver edgedns.Resolver
 }
 
 // k8sHeld is a probe sandbox verify holds (k8sEnv.hold).
@@ -634,6 +638,7 @@ func k8sVerify(ctx context.Context, env k8sEnv, o k8sVerifyOptions) []k8sCheck {
 	}
 	checks = append(checks, k8sIMDS(ctx, env, pods))
 	checks = append(checks, k8sGatewayRoutes(ctx, env, o)...)
+	checks = append(checks, k8sEdgeChecks(ctx, env, pods, o)...)
 	checks = append(checks, k8sProbe(ctx, env, pods, o)...)
 	return checks
 }
@@ -2015,6 +2020,10 @@ Checks, and exits 1 if any fails:
   - with gateways.gatewayRef, your Gateway accepted the HTTPRoute
     <cluster>-api, the TLSRoute <cluster>-links and the TCPRoute
     <cluster>-ssh, and the listener for sandbox links passes TLS through;
+  - with the edge on, <domain> and a random name under it resolve, from
+    this machine, to the edge Service's load balancer (a proxy in front
+    fails), and the certificate in the edge's Secret names <domain> and
+    *.<domain> with 14 days or more left (it reads tls.crt only);
   - a sandbox of each probe runtime cannot reach the AerolVM pods' own
     ports, a cluster DNS pod's address, or the Kubernetes API at its
     Service address and its own addresses.
