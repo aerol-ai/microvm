@@ -143,7 +143,20 @@ type Router struct {
 	Deny DenyWriter
 	// Audit is the T5 seam (AuditHook).
 	Audit AuditHook
+	// Enrollment is what every route this Router builds grants the
+	// enrollment credential (EnrollmentGrant). nil, the zero value,
+	// refuses it: a route opens to it only where the route table sets this.
+	Enrollment EnrollmentGrant
 }
+
+// EnrollmentGrant reports whether the enrollment credential
+// (controlplane.RoleEnrollment) may make this request. That credential
+// holds no permission of its own, so a route it may call says so here, by
+// request where it matters (a worker join token but not a server one, a
+// data-plane node but not a server). It is asked only for that credential,
+// never for any other caller. A grant may read the request body if it
+// leaves an equal body in place for the handler.
+type EnrollmentGrant func(r *http.Request, a controlplane.Access) bool
 
 // Route returns next behind authenticate → authorize(perm) → audit seam.
 func (rt Router) Route(perm controlplane.Permission, next http.Handler) http.Handler {
@@ -188,12 +201,12 @@ func (rt Router) build(tag string, classify func(*http.Request) controlplane.Per
 	if deny == nil {
 		deny = WriteForbidden
 	}
-	authorized := authorize(classify, grant, deny, rt.Audit, next)
+	authorized := authorize(classify, grant, rt.Enrollment, deny, rt.Audit, next)
 	serve := authorized
 	if rt.Authenticate != nil {
 		serve = stampRoutePermission(classify, rt.Authenticate(authorized))
 	}
-	return &RouteHandler{tag: tag, classify: classify, grant: grant, authenticates: rt.Authenticate != nil, serve: serve}
+	return &RouteHandler{tag: tag, classify: classify, grant: grant, enroll: rt.Enrollment, authenticates: rt.Authenticate != nil, serve: serve}
 }
 
 // stampRoutePermission puts the route's permission on the request before
@@ -210,7 +223,7 @@ func stampRoutePermission(classify func(*http.Request) controlplane.Permission, 
 // production it always finds the caller's Access. Without an authenticator
 // (unit tests only) it keeps the pre-T2 contract: routes that were behind
 // d.Auth stay open, and the routes the operator gate guarded stay refused.
-func authorize(classify func(*http.Request) controlplane.Permission, grant NodeGrant, deny DenyWriter, audit AuditHook, next http.Handler) http.Handler {
+func authorize(classify func(*http.Request) controlplane.Permission, grant NodeGrant, enroll EnrollmentGrant, deny DenyWriter, audit AuditHook, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		perm := classify(r)
 		if span := oteltrace.SpanFromContext(r.Context()); span.IsRecording() {
@@ -221,7 +234,9 @@ func authorize(classify func(*http.Request) controlplane.Permission, grant NodeG
 		access, ok := controlplane.AccessFromContext(r.Context())
 		call := RouteCall{Permission: perm, Access: access, HasAccess: ok}
 		if ok {
-			call.Allowed = access.Can(perm) || (grant != nil && access.NodeLimited() && grant(r, access))
+			call.Allowed = access.Can(perm) ||
+				(grant != nil && access.NodeLimited() && grant(r, access)) ||
+				(enroll != nil && access.Enrollment() && enroll(r, access))
 		} else {
 			call.Allowed = teamVerb(perm)
 		}
@@ -246,9 +261,14 @@ type RouteHandler struct {
 	tag           string
 	classify      func(*http.Request) controlplane.Permission
 	grant         NodeGrant
+	enroll        EnrollmentGrant
 	authenticates bool
 	serve         http.Handler
 }
+
+// EnrollmentGrant is the route's grant to the enrollment credential, or nil:
+// the route refuses it.
+func (h *RouteHandler) EnrollmentGrant() EnrollmentGrant { return h.enroll }
 
 func (h *RouteHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.serve.ServeHTTP(w, r) }
 

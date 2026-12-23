@@ -134,6 +134,9 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	if err := c.raftServersSupport(apiTokenFSMOpsVersion, "API tokens"); err != nil {
 		return APITokenWriteResponse{}, err
 	}
+	if err := c.enrollmentTokenWriteAllowed(req); err != nil {
+		return APITokenWriteResponse{}, err
+	}
 	now := time.Now()
 	if !req.Delete {
 		if err := c.checkAPITokenTTL(req.Token, now); err != nil {

@@ -18,8 +18,9 @@
 # Steps (each prints PASS or FAIL into <state-dir>/lab.txt):
 #   up         builds the images (scripts/k8s-dev.sh with AEROL_K8S_BUILD_ONLY),
 #              makes both kind clusters and cert-manager in each, installs A,
-#              the forwarders, an admin API token on A as B's enrollment
-#              credential, then B, and waits until both cells are Ready
+#              the forwarders, an enrollment token on A (role enrollment) as
+#              B's enrollment credential, then B, and waits until both cells
+#              are Ready
 #   check      only443, members, create-exec, failover, drain and previews
 #   only443    a pod in B reaches A through the forwarders on 443, and none
 #              of A's own ports: B's nodes carry a firewall (chain BYOC-LAB,
@@ -333,13 +334,15 @@ firewall() {
   done
 }
 
-# enroll: B's operator calls the cell with a credential of its own. Until
-# the enrollment service (Phase 5) exists, an admin API token made on A.
+# enroll: B's operator calls the cell with a credential of its own: an API
+# token made on A with role enrollment. It may only make worker and gateway
+# join tokens, read the members and the rollout, and run node steps on B's
+# own nodes; it can never make a server join token.
 enroll() {
   local out tok
   kb create namespace "$NS" --dry-run=client -o yaml | kb apply -f - >/dev/null
   kb -n "$NS" get secret byoc-enrollment >/dev/null 2>&1 && return 0
-  out="$(api a POST /tokens '{"name":"byoc-lab-enrollment","role":"admin","team":"*","expires_in":"720h"}')"
+  out="$(api a POST /tokens '{"name":"byoc-lab-enrollment","role":"enrollment","team":"*","expires_in":"720h"}')"
   tok="$(j "d['token']" <<<"$out")" || die "no enrollment token from cell A: $(cut -c1-200 <<<"$out")"
   (umask 077; printf '%s' "$tok" >"$sd/enrollment-token")
   kb -n "$NS" create secret generic byoc-enrollment --from-file=token="$sd/enrollment-token" >/dev/null
