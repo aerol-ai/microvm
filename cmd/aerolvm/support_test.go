@@ -1056,6 +1056,11 @@ func TestSupportAllowlistNamesExist(t *testing.T) {
 	for _, m := range regexp.MustCompile(`\bState[A-Za-z]+\s*=\s*"([A-Za-z]+)"`).FindAllStringSubmatch(read("operator/api"), -1) {
 		reasons = append(reasons, m[1])
 	}
+	// The data ring's events are built as ringEvent values and written
+	// later through a variable, which the call scan above cannot see.
+	for _, m := range regexp.MustCompile(`ringEvent\{[^,{}]+,\s*"([A-Za-z]+)"`).FindAllStringSubmatch(operator, -1) {
+		reasons = append(reasons, m[1])
+	}
 	if len(reasons) < 30 {
 		t.Fatalf("found only %d operator event reasons; has the operator's code moved?", len(reasons))
 	}

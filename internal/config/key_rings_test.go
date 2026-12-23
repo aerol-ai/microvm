@@ -91,7 +91,7 @@ func TestCheckDataRing(t *testing.T) {
 		want string
 	}{
 		"not a ring":   {`{"format":1}`, 0o600, "missing its wrapped key"},
-		"empty json":   {"{}", 0o600, "has format 0"},
+		"empty json":   {"{}", 0o600, "format 0 (this build reads formats 1 and 2)"},
 		"garbage":      {"not a wrapped ring", 0o600, "not valid JSON"},
 		"others read":  {testWrappedRing, 0o644, "mode 0644"},
 		"owner only r": {testWrappedRing, 0o400, ""},

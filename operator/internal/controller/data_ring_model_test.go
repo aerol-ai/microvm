@@ -137,19 +137,19 @@ func TestDataRingStateModel(t *testing.T) {
 		}},
 		{"revert to the copy from before the rotation", []step{
 			{set(ringPromoted), ringPromoted, "Wrapped", ""},
-			{set(ringPre), ringPromoted, "RingChanged", "DataRingRingChanged"},
-			{set(ringStaged), ringPromoted, "RingChanged", "DataRingRingChanged"},
+			{set(ringPre), ringPromoted, "RingChanged", "DataRingRefused"},
+			{set(ringStaged), ringPromoted, "RingChanged", "DataRingRefused"},
 			// Put back: the condition clears.
 			{set(ringPromoted), ringPromoted, "Wrapped", ""},
 		}},
 		{"revert to the copy from before the retire", []step{
 			{set(ringPromoted), ringPromoted, "Wrapped", ""},
 			{set(ringRetired), ringRetired, "Wrapped", ""},
-			{set(ringPromoted), ringRetired, "RingChanged", "DataRingRingChanged"},
+			{set(ringPromoted), ringRetired, "RingChanged", "DataRingRefused"},
 		}},
 		{"a fork: key 1 another key", []step{
 			{set(ringPromoted), ringPromoted, "Wrapped", ""},
-			{set(ringFork), ringPromoted, "RingChanged", "DataRingRingChanged"},
+			{set(ringFork), ringPromoted, "RingChanged", "DataRingRefused"},
 		}},
 		{"a lost record is rebuilt from the nodes' Secret", []step{
 			{set(ringPromoted), ringPromoted, "Wrapped", ""},
@@ -158,7 +158,7 @@ func TestDataRingStateModel(t *testing.T) {
 		}},
 		{"a lost record and no nodes' Secret: nothing until an admin names the ring", []step{
 			{set(ringPromoted), ringPromoted, "Wrapped", ""},
-			{both(lose, loseNodeSecret), nil, "RingUnknown", "DataRingRingUnknown"},
+			{both(lose, loseNodeSecret), nil, "RingUnknown", "DataRingRefused"},
 			{accept(ringPromoted), ringPromoted, "Wrapped", "DataRingOverride"},
 		}},
 		{"a legacy record with no key list is rebuilt", []step{
@@ -166,13 +166,13 @@ func TestDataRingStateModel(t *testing.T) {
 			{both(legacy, set(ringPre)), ringPromoted, "RingChanged", "DataRingRecordRebuilt"},
 		}},
 		{"a legacy record the nodes' Secret does not confirm", []step{
-			{both(legacy, loseNodeSecret, set(ringPromoted)), nil, "RingUnknown", "DataRingRingUnknown"},
+			{both(legacy, loseNodeSecret, set(ringPromoted)), nil, "RingUnknown", "DataRingRefused"},
 		}},
 		{"a legacy record the nodes' Secret contradicts", []step{
-			{both(legacy, nodeSecret(wrappedRing(9, "awskms", ""), true), set(ringPromoted)), nil, "RingUnknown", "DataRingRingUnknown"},
+			{both(legacy, nodeSecret(wrappedRing(9, "awskms", ""), true), set(ringPromoted)), nil, "RingUnknown", "DataRingRefused"},
 		}},
 		{"a lost record and a nodes' Secret that is not the operator's", []step{
-			{both(lose, nodeSecret(ringPre, false), set(ringPromoted)), nil, "RingUnknown", "DataRingRingUnknown"},
+			{both(lose, nodeSecret(ringPre, false), set(ringPromoted)), nil, "RingUnknown", "DataRingRefused"},
 		}},
 		{"the override is used once", []step{
 			{set(ringPromoted), ringPromoted, "Wrapped", ""},
@@ -180,7 +180,7 @@ func TestDataRingStateModel(t *testing.T) {
 			{accept(ringPre), ringPre, "Wrapped", "DataRingOverride"},
 			// The cell moves on, and the annotation stays in Git.
 			{set(ringPromoted), ringPromoted, "Wrapped", "DataRingRotated"},
-			{set(ringPre), ringPromoted, "RingChanged", "DataRingRingChanged"},
+			{set(ringPre), ringPromoted, "RingChanged", "DataRingRefused"},
 			// Taken off and put back: used again.
 			{unannotate, ringPromoted, "RingChanged", ""},
 			{accept(ringPre), ringPre, "Wrapped", "DataRingOverride"},
@@ -204,8 +204,12 @@ func TestDataRingStateModel(t *testing.T) {
 						}
 					}
 				}
-				if s.event != "" && !strings.Contains(events, " "+s.event+" ") {
-					t.Fatalf("step %d: events %q, want %s", i, events, s.event)
+				want := " " + s.event + " "
+				if s.event == "DataRingRefused" {
+					want += s.reason + ": " // the refusal's own reason leads the message
+				}
+				if s.event != "" && !strings.Contains(events, want) {
+					t.Fatalf("step %d: events %q, want %q", i, events, want)
 				}
 				if s.reason == "Wrapped" && (got.Status.DataRing == nil || got.Status.DataRing.Fingerprint != ringFingerprint(1) || len(got.Status.DataRing.Keys) == 0) {
 					t.Fatalf("step %d: status.dataRing %+v", i, got.Status.DataRing)

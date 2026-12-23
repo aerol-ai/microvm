@@ -221,7 +221,10 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 			// An event once per refusal, not once per pass.
 			if cond := meta.FindStatusCondition(c.Status.Conditions, CondDataRing); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != f.reason || cond.Message != f.why {
-				r.event(&c, corev1.EventTypeWarning, "DataRing"+f.reason, f.why)
+				// One fixed reason: a support bundle copies only the
+				// reasons it lists (cmd/aerolvm supportEventReasons), and
+				// the condition carries f.reason.
+				r.event(&c, corev1.EventTypeWarning, "DataRingRefused", f.reason+": "+f.why)
 			}
 			r.setCondition(&c, CondDataRing, metav1.ConditionFalse, f.reason, f.why)
 			if !ringStarted(&c, nodes) {
