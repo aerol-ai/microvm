@@ -217,6 +217,91 @@ func TestTakePushFirstPushAfterARestart(t *testing.T) {
 	}
 }
 
+// TestTakePushDropsALatePush is the regression test for BYOC M1 review r2
+// (wiring P3, the late push after cbccc4837): a restarted node's first
+// push is sent, the node gives up on it and pushes again, and the first
+// one reaches the server last. It must not replace the newer lease: the
+// newer push's mark already cleared the load the late snapshot misses.
+func TestTakePushDropsALatePush(t *testing.T) {
+	const node = "w-1"
+	cores := func(c *capacityLeaseCache) int {
+		return c.apply([]Member{{NodeID: node, Alive: true, Role: config.NodeRoleWorker}}, time.Now())[0].Capacity.HostCPUCores
+	}
+	c := newCapacityLeaseCache("orch-1", nil, 5*time.Second, nil)
+	c.unreported.recordFor(node, "sb-1", capacity.Request{CPU: 1})
+	// Push 1 (8 cores) is in flight. Push 2 is the node's retry: unmarked
+	// too, since push 1 never answered.
+	second := c.takePush(node, CapacityPush{Snapshot: pushTestSnap(9), Boot: "b-2", Count: 2}, time.Now())
+	// Push 3 carries push 2's answer: its snapshot shows sb-1, so the
+	// mark clears it.
+	c.takePush(node, CapacityPush{Snapshot: pushTestSnap(10), Mark: second, Boot: "b-2", Count: 3}, time.Now())
+	if cores(c) != 10 || unreportedCPU(c, node) != 0 {
+		t.Fatalf("in order: %d cores, %v unreported", cores(c), unreportedCPU(c, node))
+	}
+	// Push 1 arrives now.
+	c.takePush(node, CapacityPush{Snapshot: pushTestSnap(8), Boot: "b-2", Count: 1}, time.Now())
+	if cores(c) != 10 {
+		t.Fatalf("a late push replaced the lease: %d cores, want 10 (sb-1 is counted nowhere)", cores(c))
+	}
+	// So is a late marked push, and a push sent twice.
+	c.takePush(node, CapacityPush{Snapshot: pushTestSnap(7), Mark: second, Boot: "b-2", Count: 2}, time.Now())
+	c.takePush(node, CapacityPush{Snapshot: pushTestSnap(6), Mark: second, Boot: "b-2", Count: 3}, time.Now())
+	if cores(c) != 10 {
+		t.Fatalf("a late marked push replaced the lease: %d cores", cores(c))
+	}
+	// A new boot is the node's restart: its first push is its newest.
+	c.takePush(node, CapacityPush{Snapshot: pushTestSnap(11), Boot: "b-3", Count: 1}, time.Now())
+	if cores(c) != 11 {
+		t.Fatalf("a restarted node's first push was dropped: %d cores", cores(c))
+	}
+	// A push with no order is taken as before.
+	c.takePush(node, CapacityPush{Snapshot: pushTestSnap(12)}, time.Now())
+	if cores(c) != 12 {
+		t.Fatalf("a push with no order was dropped: %d cores", cores(c))
+	}
+	// The order goes with the node.
+	c.retain(map[string]struct{}{"w-2": {}})
+	c.mu.Lock()
+	_, kept := c.pushSeen[node]
+	c.mu.Unlock()
+	if kept {
+		t.Fatal("retain kept the push order of a node that left")
+	}
+}
+
+// The node names its process in every push and numbers its rounds, the
+// same number to every server in one round.
+func TestCapacityPusherNumbersItsRounds(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		sent = map[string][]CapacityPush{}
+	)
+	p := &capacityPusher{
+		servers: func() []Member { return []Member{{NodeID: "orch-1"}, {NodeID: "orch-2"}} },
+		send: func(_ context.Context, s Member, push CapacityPush) (CapacityPushMark, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			sent[s.NodeID] = append(sent[s.NodeID], push)
+			return CapacityPushMark{}, nil
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		boot:   "b-1",
+	}
+	p.source.Store(new(func() capacity.Snapshot))
+	*p.source.Load() = func() capacity.Snapshot { return pushTestSnap(4) }
+	p.round(context.Background())
+	p.round(context.Background())
+	for _, id := range []string{"orch-1", "orch-2"} {
+		var got []string
+		for _, push := range sent[id] {
+			got = append(got, fmt.Sprintf("%s/%d", push.Boot, push.Count))
+		}
+		if !slices.Equal(got, []string{"b-1/1", "b-1/2"}) {
+			t.Fatalf("%s got boot/count %v, want b-1/1 then b-1/2", id, got)
+		}
+	}
+}
+
 func pushTestLeaf(t *testing.T, cts map[string]*ClusterTLS, id string) *x509.Certificate {
 	t.Helper()
 	leaf, err := x509.ParseCertificate(cts[id].nodeCert.Certificate[0])

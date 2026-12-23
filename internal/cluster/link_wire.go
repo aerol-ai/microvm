@@ -377,7 +377,7 @@ func (a *Agent) startAgentLink(cfg config.Config, ct *ClusterTLS) error {
 	// The orchestrator pulls no node behind the link (capacity_push.go).
 	if cfg.IsWorker() {
 		l.push = &capacityPusher{servers: l.servers, leader: func() string { return l.view().LeaderID },
-			send: a.sendCapacityPush, logger: a.logger}
+			send: a.sendCapacityPush, logger: a.logger, boot: newPushEpoch()}
 		l.wg.Add(1)
 		go func() {
 			defer l.wg.Done()

@@ -73,6 +73,12 @@ type CapacityPush struct {
 	// Mark is this server's answer to the node's last push to it, or zero.
 	// It says how much unreported load Snapshot covers.
 	Mark CapacityPushMark `json:"mark"`
+	// Boot names the node's process and Count is this push's place in
+	// its pushes. A push that ends late (the node gave up on it and sent
+	// the next) can reach the server after a newer one; these let the
+	// server drop it (pushOrder). "" is a node that sends no order.
+	Boot  string `json:"boot,omitempty"`
+	Count uint64 `json:"count,omitempty"`
 }
 
 // CapacityPushMark is a position in one server's unreported load: the
@@ -99,6 +105,12 @@ func newPushEpoch() string {
 // next push.
 func (c *capacityLeaseCache) takePush(nodeID string, p CapacityPush, now time.Time) CapacityPushMark {
 	next := CapacityPushMark{Epoch: c.pushEpoch, Seq: c.unreportedMark()}
+	// A push older than one this server already took from the same node
+	// process holds an older snapshot. Storing it would put back load the
+	// newer push's mark cleared, unmarked or not (BYOC M1 review r2).
+	if !c.pushOrder(nodeID, p.Boot, p.Count) {
+		return next
+	}
 	// A mark this server never handed out (another epoch, or past the
 	// counter) clears nothing: zero is always safe.
 	if p.Mark.Epoch != c.pushEpoch {
@@ -116,6 +128,31 @@ func (c *capacityLeaseCache) takePush(nodeID string, p CapacityPush, now time.Ti
 	}
 	c.setReported(nodeID, p.Snapshot, now, mark)
 	return next
+}
+
+// pushOrder reports whether a push from nodeID's process boot, number
+// count, is newer than every push this server took from that process, and
+// records it if so. A new boot is the node's restart: its push is newer.
+func (c *capacityLeaseCache) pushOrder(nodeID, boot string, count uint64) bool {
+	if boot == "" {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cur, ok := c.pushSeen[nodeID]; ok && cur.boot == boot && count <= cur.count {
+		return false
+	}
+	if c.pushSeen == nil {
+		c.pushSeen = make(map[string]pushPos)
+	}
+	c.pushSeen[nodeID] = pushPos{boot: boot, count: count}
+	return true
+}
+
+// pushPos is the newest push a server took from one node process.
+type pushPos struct {
+	boot  string
+	count uint64
 }
 
 // takeCapacityPush is the internal server's push hook on an orchestrator

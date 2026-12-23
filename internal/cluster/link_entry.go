@@ -205,7 +205,10 @@ type linkEntryDialer struct {
 
 	mu sync.Mutex
 	// last is the entry that worked last, tried first until lastAt is
-	// linkEntryStickFor old.
+	// linkEntryStickFor old. lastAt is when the dialer moved to last, not
+	// its last success: a worker sticks to a gateway for a while, then
+	// spreads again, so workers even out over the gateways (BYOC M1
+	// review r2, core N4).
 	last   string
 	lastAt time.Time
 	// avoid is each entry that refused a target (a node id, or "" for

@@ -3747,9 +3747,11 @@ func load(keyTool bool) (Config, error) {
 		// no one until a second node joins, and reaches the orchestrator
 		// over the link, not gossip. It may not bootstrap either (Raft is
 		// the orchestrator's), so without this it could never start
-		// (BYOC M1 review P2-W2).
-		if !cfg.ClusterBootstrap && len(cfg.BootstrapPeers) == 0 && !orchestratorRemoteEnv() {
-			return Config{}, errors.New("SB_BOOTSTRAP_PEERS is required when SB_ENABLE_CLUSTER=true and SB_CLUSTER_BOOTSTRAP=false (and SB_CLUSTER_ORCHESTRATOR is not remote)")
+		// (BYOC M1 review P2-W2). Only a gateway can be that first node: a
+		// worker finds the gateways it dials through gossip alone, so with
+		// no peer it would start and never reach the cell.
+		if !cfg.ClusterBootstrap && len(cfg.BootstrapPeers) == 0 && !(orchestratorRemoteEnv() && cfg.IsIngress()) {
+			return Config{}, errors.New("SB_BOOTSTRAP_PEERS is required when SB_ENABLE_CLUSTER=true and SB_CLUSTER_BOOTSTRAP=false (only a remote gateway, SB_CLUSTER_ORCHESTRATOR=remote with the ingress role, may start with none)")
 		}
 		// Worker and ingress nodes never seed a fresh Raft cluster — only
 		// roles that include "server" (or the "mixed" shorthand) do. Catching
