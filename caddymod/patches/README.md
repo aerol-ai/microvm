@@ -139,8 +139,10 @@ manifest matches the patch files, `CADDY_BUILD_VERSION`, and caddymod's
 
 ## Tests
 
-`scripts/build-caddy.sh test` runs two tests against the patched sources
-(caddymod's own `go.mod`, pointed at the patched copies):
+`scripts/build-caddy.sh test` runs two regression tests (and `modzip`'s
+own tests) against the patched modules: caddymod's own `go.mod`, with each
+patched module replaced by its patched version from the local proxy, the
+way the build uses them:
 
 - `wedgetest`: a whole Caddy in process. It serves certificate A, refuses a
   reload whose key does not match, lets the OCSP scan run every 50ms,

@@ -1,6 +1,6 @@
 // AerolVM's Caddy plugins. A Go module of its own, so the custom Caddy build
-// (xcaddy --with github.com/aerol-ai/microvm/caddymod=./caddymod) pulls only
-// Caddy's dependencies, and sandboxd's go.mod never takes Caddy's.
+// (scripts/build-caddy.sh, which builds this folder in) pulls only Caddy's
+// dependencies, and sandboxd's go.mod never takes Caddy's.
 //
 // The Caddy version is scripts/install.sh's CADDY_BUILD_VERSION, and the
 // Caddy and certmagic versions are the ones caddymod/patches/manifest.txt

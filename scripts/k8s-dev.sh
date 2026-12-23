@@ -148,7 +148,8 @@ if [[ "$mode" == cluster ]]; then
   (cd operator && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -o "$dist/aerolvm-operator_linux_$arch" ./cmd/aerolvm-operator)
 fi
 # As this user, not root: the module cache is this machine's, and folders
-# root makes in it stop a later `go install` here (CI's xcaddy step).
+# root makes in it stop a later Go build here (CI's Caddy build, which runs
+# scripts/build-caddy.sh).
 # -buildvcs=false: the container's git refuses a checkout another user owns
 # (a CI runner's), and sandboxd's version comes from ldflags anyway.
 #

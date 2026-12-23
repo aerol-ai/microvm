@@ -23,7 +23,7 @@
 # instead of a 50s cross-compile plus an 80MB upload every time.
 #
 # Prereqs: go, zig (cross-compile CC), aws. --with-caddy builds through the
-# source tree's scripts/build-caddy.sh (it installs its own pinned xcaddy).
+# source tree's scripts/build-caddy.sh (it needs only go and git).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
