@@ -219,7 +219,7 @@ func TestEgressBuiltinNpm(t *testing.T) {
 
 func TestEgressBuiltinGithub(t *testing.T) {
 	harness.Require(t, sc, "UC-195")
-	runBuiltinProfile(t, "builtin:github", "alpine/git:latest", "git clone -q --depth 1 https://github.com/octocat/Hello-World /tmp/hw")
+	runBuiltinProfile(t, "builtin:github", "mirror.gcr.io/alpine/git:latest", "git clone -q --depth 1 https://github.com/octocat/Hello-World /tmp/hw")
 }
 
 func TestEgressBuiltinHuggingface(t *testing.T) {
