@@ -57,6 +57,13 @@ var capacityPushLeaderCheck = 250 * time.Millisecond
 // push until a gateway's report lists the node there (checkCapacityPush).
 // Its creates wait on that lease, so it should not wait out the round
 // (route-wall review P3).
+//
+// At most one such early round per interval, though: the view is the
+// cell's, and a cell whose LeaderID flaps would otherwise make every
+// worker push a round each leader check, four times a second, to every
+// cell node (route-wall review round 2 P3). A flapping cell then costs
+// twice the normal rate at most; a second real leader change within one
+// interval waits for the next tick, as every change did before.
 func (p *capacityPusher) run(ctx context.Context, every time.Duration) {
 	if every <= 0 {
 		every = 5 * time.Second
@@ -65,6 +72,7 @@ func (p *capacityPusher) run(ctx context.Context, every time.Duration) {
 	defer t.Stop()
 	check := time.NewTicker(capacityPushLeaderCheck)
 	defer check.Stop()
+	early := false
 	for {
 		pushed := p.currentLeader()
 		p.round(ctx)
@@ -73,10 +81,10 @@ func (p *capacityPusher) run(ctx context.Context, every time.Duration) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				waiting = false
+				waiting, early = false, false
 			case <-check.C:
-				if l := p.currentLeader(); l != "" && l != pushed {
-					waiting = false
+				if l := p.currentLeader(); !early && l != "" && l != pushed {
+					waiting, early = false, true
 				}
 			}
 		}
