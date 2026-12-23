@@ -31,8 +31,11 @@ import (
 // moment between the deny and the hand-off) or was orphaned from it is run
 // by a server, never forwarded to the node: the router sends it to one
 // (pkg/api/clusterroute), and the service deletes the placement there
-// (DeleteAbandonedPlacement). An orphan of a node that only died keeps its
-// 410: that node may still come back and claim it.
+// (DeleteAbandonedPlacement). In remote mode, where the servers are the
+// cell and take no user's call, the node the DELETE reached runs it, and
+// its delete goes to the cell as its own proposal (AbandonedDeleter). An
+// orphan of a node that only died keeps its 410: that node may still come
+// back and claim it.
 //
 // Every write here is the existing opDelete with its exact owner and
 // incarnation compare, the one the leader's fence expiry and the operator's
@@ -76,22 +79,78 @@ func PlacementAbandoned(c Client, p Placement) bool {
 	return NodeDeleted(c, node)
 }
 
-// AbandonedPlacementDeleter is implemented by Cluster. Only a server may
-// delete a placement another node owns (peer_proposals.go binds a worker's
-// delete to the worker itself), so a worker or gateway sends such a DELETE
-// on to a server instead of running it.
+// AbandonedPlacementDeleter is implemented by Cluster: a server deletes a
+// placement another node owns. Find one with AbandonedDeleter, which also
+// knows a node in remote mode.
 type AbandonedPlacementDeleter interface {
 	DeleteAbandonedPlacement(ctx context.Context, p Placement) error
 }
 
+// remoteAbandonedDeleter is a node in remote mode (Agent).
+type remoteAbandonedDeleter interface {
+	OrchestratorRemote() bool
+	DeleteAbandonedPlacementViaCell(ctx context.Context, p Placement) error
+}
+
+// abandonedDeleterFunc is a delete func as an AbandonedPlacementDeleter.
+type abandonedDeleterFunc func(context.Context, Placement) error
+
+func (f abandonedDeleterFunc) DeleteAbandonedPlacement(ctx context.Context, p Placement) error {
+	return f(ctx, p)
+}
+
+// AbandonedDeleter is how c deletes a sandbox left on a deleted node
+// itself, or false when it sends the DELETE on to a server instead.
+//
+//   - A server deletes it (Cluster).
+//   - A node in remote mode cannot send a user's call to a server: the
+//     servers are the cell (remote_forward.go), and such a DELETE answered
+//     501 (route-wall review round 3 N2). So it checks the caller here,
+//     with its own token mirror and the owner check, and then proposes the
+//     exact delete as itself, with no user credential
+//     (Agent.DeleteAbandonedPlacementViaCell). The cell's leader takes it
+//     only when its own deny set says the node was deleted
+//     (abandonedDeleteBound).
+//   - A flat cluster's worker or gateway: false, as before. The leader
+//     binds its delete to itself, so it sends the call to a server.
+func AbandonedDeleter(c Client) (AbandonedPlacementDeleter, bool) {
+	if d, ok := c.(AbandonedPlacementDeleter); ok {
+		return d, true
+	}
+	if r, ok := c.(remoteAbandonedDeleter); ok && r.OrchestratorRemote() {
+		return abandonedDeleterFunc(r.DeleteAbandonedPlacementViaCell), true
+	}
+	return nil, false
+}
+
 // DeleteAbandonedPlacement deletes p's lifetime while p is left on a deleted
-// node. opDelete compares owner and incarnation and ACKs a write that lost
-// a race without deleting anything, so each round reads the placement again:
-// gone, or a new lifetime under the same ID, means this lifetime is deleted;
-// still left on the deleted node under another owner value (the leader
-// orphaned it between the read and the write) means one more round; on a
-// live node it is ErrPlacementNotAbandoned.
+// node (deleteAbandonedPlacement).
 func (c *Cluster) DeleteAbandonedPlacement(ctx context.Context, p Placement) error {
+	return deleteAbandonedPlacement(ctx, c, p)
+}
+
+// DeleteAbandonedPlacementViaCell is DeleteAbandonedPlacement for a node in
+// remote mode (AbandonedDeleter): the same rounds, each delete this node's
+// own proposal, sent to the cell over the link. Its caller has already
+// checked who asked. A node not in remote mode is refused before anything
+// is sent: its leader would refuse the proposal anyway.
+func (a *Agent) DeleteAbandonedPlacementViaCell(ctx context.Context, p Placement) error {
+	if !a.OrchestratorRemote() {
+		return fmt.Errorf("%w: only a server deletes a placement another node owns", ErrPeerProposalRefused)
+	}
+	return deleteAbandonedPlacement(ctx, a, p)
+}
+
+// deleteAbandonedPlacement deletes p's lifetime while p is left on a
+// deleted node, by c's deny view. opDelete compares owner and incarnation
+// and ACKs a write that lost a race without deleting anything, so each
+// round reads the placement again: gone, or a new lifetime under the same
+// ID, means this lifetime is deleted; still left on the deleted node under
+// another owner value (the leader orphaned it between the read and the
+// write) means one more round; on a live node it is
+// ErrPlacementNotAbandoned. A retry after a delete that landed finds it
+// gone and answers nil, as the first did.
+func deleteAbandonedPlacement(ctx context.Context, c Client, p Placement) error {
 	id := strings.TrimSpace(p.SandboxID)
 	inc := strings.TrimSpace(p.IncarnationID)
 	if id == "" || inc == "" {

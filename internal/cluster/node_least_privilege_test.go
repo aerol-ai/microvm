@@ -115,7 +115,15 @@ type fakeProposalState struct {
 	volumes map[string]models.Volume
 	// now is the leader's clock in Unix seconds; 0 is time.Now.
 	now int64
+	// remote is whether the leader serves remote nodes; denied is its deny
+	// set.
+	remote bool
+	denied map[string]bool
 }
+
+func (f fakeProposalState) servesRemoteNodes() bool { return f.remote }
+
+func (f fakeProposalState) nodeDeletedForProposal(id string) bool { return f.denied[id] }
 
 func (f fakeProposalState) reclaimAdoptable(cur VolumeReclaim, _ string) bool {
 	return f.adoptable[cur.key()]
@@ -325,6 +333,77 @@ func TestPeerMayPropose(t *testing.T) {
 		if peerMayPropose(JoinRoleIngress, "wkr-1", cmd, st) {
 			t.Errorf("a gateway may send op %d", cmd.Op)
 		}
+	}
+}
+
+// Route-wall review round 3 N2: a remote node's DELETE of a sandbox left on
+// a deleted node reaches the cell as the node's own exact delete. The
+// leader takes it from a worker or gateway only when it serves remote
+// nodes and its own deny set holds the node the placement is left on;
+// never a placement on a live node or one that only died, a reservation,
+// a looser fence or an unknown role. A delete of a placement that is gone
+// or no longer matches the fence passes: the FSM deletes no placement, and
+// a retry answers as the delete that landed did.
+func TestPeerMayProposeAbandonedDelete(t *testing.T) {
+	st := fakeProposalState{
+		remote: true,
+		denied: map[string]bool{"wkr-deleted": true},
+		placements: map[string]Placement{
+			"sb-on-deleted": {SandboxID: "sb-on-deleted", IncarnationID: "inc-1", OwnerNodeID: "wkr-deleted"},
+			"sb-orphan":     {SandboxID: "sb-orphan", IncarnationID: "inc-2", OwnerState: PlacementOwnerStateOrphaned, OrphanedOwnerNodeID: "wkr-deleted"},
+			"sb-died":       {SandboxID: "sb-died", IncarnationID: "inc-3", OwnerState: PlacementOwnerStateOrphaned, OrphanedOwnerNodeID: "wkr-died"},
+			"sb-live":       {SandboxID: "sb-live", IncarnationID: "inc-4", OwnerNodeID: "wkr-live"},
+			"sb-reserved":   {SandboxID: "sb-reserved", IncarnationID: "inc-5", OwnerNodeID: "wkr-deleted", State: PlacementStateReserved},
+		},
+	}
+	flat := st
+	flat.remote = false
+	exact := func(id, owner, inc string) command {
+		return command{Op: opDelete, SandboxID: id, ExpectedOwnerNodeID: owner, ExpectedOwnerNodeIDSet: true, ExpectedIncarnationID: inc}
+	}
+	onDeleted := exact("sb-on-deleted", "wkr-deleted", "inc-1")
+	for _, tc := range []struct {
+		name string
+		st   fakeProposalState
+		role string
+		cmd  command
+		want bool
+	}{
+		{"still on the deleted node, from a gateway", st, JoinRoleIngress, onDeleted, true},
+		{"still on the deleted node, from a worker", st, JoinRoleWorker, onDeleted, true},
+		{"orphaned from the deleted node", st, JoinRoleIngress, exact("sb-orphan", "", "inc-2"), true},
+		{"a retry after it is gone", st, JoinRoleIngress, exact("sb-gone", "wkr-deleted", "inc-9"), true},
+		{"a fence the placement no longer has", st, JoinRoleIngress, exact("sb-live", "wkr-deleted", "inc-4"), true},
+		{"another lifetime under the id", st, JoinRoleIngress, exact("sb-on-deleted", "wkr-deleted", "inc-old"), true},
+		{"on a node that still exists", st, JoinRoleIngress, exact("sb-live", "wkr-live", "inc-4"), false},
+		{"orphaned from a node that only died", st, JoinRoleIngress, exact("sb-died", "", "inc-3"), false},
+		{"a reservation on the deleted node", st, JoinRoleIngress, exact("sb-reserved", "wkr-deleted", "inc-5"), false},
+		{"no incarnation", st, JoinRoleIngress, exact("sb-on-deleted", "wkr-deleted", ""), false},
+		{"no owner fence", st, JoinRoleIngress, command{Op: opDelete, SandboxID: "sb-on-deleted", ExpectedOwnerNodeID: "wkr-deleted", ExpectedIncarnationID: "inc-1"}, false},
+		{"an unknown role", st, "", onDeleted, false},
+		{"a leader that serves no remote nodes", flat, JoinRoleIngress, onDeleted, false},
+		{"begin delete is not widened", st, JoinRoleIngress, func() command { c := onDeleted; c.Op = opBeginDelete; return c }(), false},
+	} {
+		if got := peerMayPropose(tc.role, "gw-1", tc.cmd, tc.st); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// The leader's own answers: a link listener, and its FSM's deny set.
+	c := &Cluster{fsm: newPlacementFSM()}
+	ls := leaderProposalState{placementFSM: c.fsm, c: c}
+	if ls.servesRemoteNodes() || (leaderProposalState{}).servesRemoteNodes() {
+		t.Fatal("a leader with no link listener serves remote nodes")
+	}
+	c.cfg.ClusterLinkListenAddr = "0.0.0.0:7443"
+	if !ls.servesRemoteNodes() {
+		t.Fatal("a leader with a link listener does not serve remote nodes")
+	}
+	set := map[string]bool{"wkr-deleted": true}
+	c.fsm.deniedSet.Store(&set)
+	if !ls.nodeDeletedForProposal(" wkr-deleted ") || ls.nodeDeletedForProposal("wkr-live") || ls.nodeDeletedForProposal("") ||
+		(leaderProposalState{}).nodeDeletedForProposal("wkr-deleted") {
+		t.Fatal("the leader's deny set is not what the rule reads")
 	}
 }
 

@@ -473,6 +473,39 @@ func TestDeleteAbandonedPlacementConcurrentDuplicates(t *testing.T) {
 	}
 }
 
+// Route-wall review round 3 N2: who deletes a sandbox left on a deleted
+// node itself. A server, and a node in remote mode (through the cell). A
+// flat cluster's agent, and any other client, has no deleter and sends the
+// DELETE to a server, as before; asked anyway, an agent not in remote mode
+// refuses before it sends anything.
+func TestAbandonedDeleter(t *testing.T) {
+	ctx := context.Background()
+	srv := &Cluster{}
+	if d, ok := AbandonedDeleter(srv); !ok || d != AbandonedPlacementDeleter(srv) {
+		t.Fatalf("a server = %v, %v; want itself", d, ok)
+	}
+	if _, ok := AbandonedDeleter(NewNoop("n-1", "", "")); ok {
+		t.Fatal("a client with no cluster has a deleter")
+	}
+	flat := &Agent{nodeID: "gw-1", cfg: config.Config{EnableCluster: true, NodeRole: config.NodeRoleIngress}}
+	if _, ok := AbandonedDeleter(flat); ok {
+		t.Fatal("a flat cluster's gateway has a deleter")
+	}
+	if err := flat.DeleteAbandonedPlacementViaCell(ctx, Placement{SandboxID: "sb", IncarnationID: "inc"}); !errors.Is(err, ErrPeerProposalRefused) {
+		t.Fatalf("a flat gateway's delete = %v, want ErrPeerProposalRefused", err)
+	}
+	remote := &Agent{nodeID: "gw-1", cfg: config.Config{EnableCluster: true, NodeRole: config.NodeRoleIngress, ClusterOrchestratorRemote: true}}
+	d, ok := AbandonedDeleter(remote)
+	if !ok {
+		t.Fatal("a gateway in remote mode has no deleter")
+	}
+	// It runs the server's rounds: a placement that names no lifetime is
+	// refused before anything is sent.
+	if err := d.DeleteAbandonedPlacement(ctx, Placement{SandboxID: "sb"}); !errors.Is(err, ErrIncarnationConflict) {
+		t.Fatalf("no lifetime = %v, want ErrIncarnationConflict", err)
+	}
+}
+
 func TestPlacementAbandonedNeedsADenySet(t *testing.T) {
 	// Noop has no deny set: single-node mode never sees an abandoned
 	// placement, and never asks a server to delete one.

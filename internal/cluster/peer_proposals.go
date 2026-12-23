@@ -30,6 +30,12 @@ import (
 //	spec, ports, custom domains            the sender owns the sandbox now
 //	secret recipients, delete, begin       the write is fenced on the sender as
 //	delete, move abort                     the owner (the FSM checks the fence)
+//	delete                                 also, on a leader that serves
+//	                                       remote nodes, one fenced exactly
+//	                                       on a placement left on a node this
+//	                                       leader's deny set holds (a remote
+//	                                       node's DELETE of a sandbox on a
+//	                                       deleted node: abandonedDeleteBound)
 //	reassign                               to the sender, of a WASM sandbox
 //	                                       (the WASM migration's import)
 //	drain mark, snapshot home, catalogue   the node it names is the sender
@@ -280,6 +286,19 @@ type proposalState interface {
 	// (volume_proposals.go).
 	volumeForProposal(tenant, id string) (models.Volume, bool)
 	volumeByNameForProposal(tenant, name string) (models.Volume, bool)
+	// servesRemoteNodes reports whether this leader takes remote nodes'
+	// calls (a link listener), and nodeDeletedForProposal whether its deny
+	// set holds nodeID (abandonedDeleteBound).
+	servesRemoteNodes() bool
+	nodeDeletedForProposal(nodeID string) bool
+}
+
+func (s leaderProposalState) servesRemoteNodes() bool {
+	return s.c != nil && strings.TrimSpace(s.c.cfg.ClusterLinkListenAddr) != ""
+}
+
+func (s leaderProposalState) nodeDeletedForProposal(nodeID string) bool {
+	return s.isNodeDenied(strings.TrimSpace(nodeID))
 }
 
 func (s leaderProposalState) proposalNowUnix() int64 {
@@ -431,8 +450,10 @@ func peerMayPropose(role, sender string, cmd command, st proposalState) bool {
 		// owner writes only the sandbox, so its word on whose name it is
 		// proves nothing. The owner re-adds what the sandbox holds.
 		return cmd.Op != opAddCustomDomain || existingHasHostname(p, strings.TrimSpace(cmd.Hostname))
-	case opUpdateSecretRecipients, opDelete, opBeginDelete:
+	case opUpdateSecretRecipients, opBeginDelete:
 		return fencedOnSender
+	case opDelete:
+		return fencedOnSender || abandonedDeleteBound(role, cmd, st)
 	case opMoveHandoff:
 		// Only the abort a source sends for itself; opening a handoff is the
 		// leader's (beginMoveHandoff).
@@ -479,6 +500,44 @@ func peerMayPropose(role, sender string, cmd command, st proposalState) bool {
 	// The tenant volume rows and attachments before servers sign: open to
 	// any node (see the table above).
 	return true
+}
+
+// abandonedDeleteBound reports whether a worker's or gateway's delete of a
+// placement it does not own may go to the FSM: a node in remote mode
+// deleting a sandbox left on a deleted node, for a caller it checked
+// itself (abandoned_placement.go AbandonedDeleter, route-wall review round
+// 3 N2). The rule is open only on a leader that serves remote nodes (a
+// link listener), so a flat cluster's leader refuses it as before. The
+// delete must name the lifetime exactly, and when that is the placement
+// the leader holds now, the leader's own deny set must say the node the
+// placement is left on was deleted: a gateway's word, or its mirror, that
+// a node is gone counts for nothing. A reservation never qualifies: its
+// create owns the rollback. The FSM compares the fence again when it
+// applies, so a placement handed to a live node in between is left alone.
+func abandonedDeleteBound(role string, cmd command, st proposalState) bool {
+	if (role != JoinRoleWorker && role != JoinRoleIngress) || !st.servesRemoteNodes() {
+		return false
+	}
+	inc := strings.TrimSpace(cmd.ExpectedIncarnationID)
+	if !cmd.ExpectedOwnerNodeIDSet || inc == "" {
+		return false
+	}
+	p, ok := st.placementForProposal(cmd.SandboxID, false)
+	if !ok || strings.TrimSpace(p.IncarnationID) != inc || strings.TrimSpace(p.OwnerNodeID) != strings.TrimSpace(cmd.ExpectedOwnerNodeID) {
+		// Gone, or not this fence's: the FSM deletes no placement. A gone
+		// one is a retry, which answers as the delete that landed did; the
+		// clean-up a delete of a gone id runs is one a fence on the sender
+		// already gets.
+		return true
+	}
+	if p.IsReserved() {
+		return false
+	}
+	node := p.OwnerNodeID
+	if p.IsOrphaned() {
+		node = p.OrphanedOwnerNodeID
+	}
+	return st.nodeDeletedForProposal(node)
 }
 
 // reserveRetryBound reports whether a worker's or gateway's reserve may

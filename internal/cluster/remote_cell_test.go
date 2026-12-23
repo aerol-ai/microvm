@@ -1,6 +1,9 @@
 package cluster
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -220,5 +223,79 @@ func TestRemoteGatewaySendsUserCallsOnlyToItsWorkers(t *testing.T) {
 	}
 	if n := aimedConns.Load(); n != 0 {
 		t.Fatalf("the host the cell picked saw %d connections", n)
+	}
+}
+
+// Route-wall review round 3 N2 through the real link. A remote-mode
+// gateway deletes a sandbox left on a deleted node with its own exact
+// delete, carrying no user credential, and the cell's leader takes it
+// because its own deny set holds the node: still named on it, or
+// orphaned from it. A retry answers the same. The cell refuses the same
+// delete, sent by the gateway, for a sandbox whose node still exists, and
+// the gateway's own check refuses it before that.
+func TestRemoteGatewayDeletesAbandonedSandboxThroughTheCell(t *testing.T) {
+	rc := startRemoteCell(t, http.NotFoundHandler())
+	ctx := context.Background()
+	// The two v1 reads the gateway makes of the cell here, answered as the
+	// cell's API answers them (pkg/api/v1): its deny set, and placements by
+	// id, which the delete reads back after each round.
+	rc.orch.internalServer.SetExtraHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case PublicInternalDeniedNodesPath:
+			resp, _ := rc.orch.DeniedNodes(0)
+			_ = json.NewEncoder(w).Encode(resp)
+		case PublicInternalPlacementsByIDsPath:
+			var req placementsByIDsRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(rc.orch.PlacementsByIDs(req.IDs))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	denyNodeForTest(t, rc.orch, "w-gone")
+	denyNodeForTest(t, rc.orch, "w-gone-2")
+	abandonedPlace(t, rc.orch, "sb-left", "w-gone")
+	abandonedPlace(t, rc.orch, "sb-orphan", "w-gone-2")
+	applyRaftCommand(t, rc.orch, command{Op: opOrphanOwner, NodeID: "w-gone-2"})
+	abandonedPlace(t, rc.orch, "sb-live", "w-1")
+	if err := rc.gw.syncDenied(ctx); err != nil || !rc.gw.IsNodeDenied("w-gone") {
+		t.Fatalf("the gateway's deny mirror: %v", err)
+	}
+	read := func(id string) Placement {
+		t.Helper()
+		got, err := rc.gw.AuthoritativePlacementsByIDs(ctx, []string{id})
+		if err != nil || got[id].IncarnationID == "" {
+			t.Fatalf("read %s through the link: %+v, %v", id, got, err)
+		}
+		return got[id]
+	}
+	d, ok := AbandonedDeleter(rc.gw)
+	if !ok {
+		t.Fatal("the remote gateway has no deleter")
+	}
+	for _, id := range []string{"sb-left", "sb-orphan"} {
+		p := read(id)
+		if err := d.DeleteAbandonedPlacement(ctx, p); err != nil {
+			t.Fatalf("delete %s through the cell: %v", id, err)
+		}
+		if _, found := rc.orch.fsm.get(id); found {
+			t.Fatalf("%s: the cell still holds the placement", id)
+		}
+		// A retry of the same delete, as after a lost answer.
+		if err := d.DeleteAbandonedPlacement(ctx, p); err != nil {
+			t.Fatalf("%s: the retry = %v, want the same answer", id, err)
+		}
+	}
+
+	live := read("sb-live")
+	if err := d.DeleteAbandonedPlacement(ctx, live); !errors.Is(err, ErrPlacementNotAbandoned) {
+		t.Fatalf("the gateway's own check of a live sandbox = %v, want ErrPlacementNotAbandoned", err)
+	}
+	// A gateway whose deny view is wrong, or that lies, sends it anyway.
+	if err := rc.gw.DeletePlacementExact(ctx, "sb-live", "w-1", live.IncarnationID); !errors.Is(err, ErrPeerProposalRefused) {
+		t.Fatalf("the cell took the delete of a sandbox on a live node: %v", err)
+	}
+	if _, found := rc.orch.fsm.get("sb-live"); !found {
+		t.Fatal("the cell deleted a sandbox on a live node")
 	}
 }

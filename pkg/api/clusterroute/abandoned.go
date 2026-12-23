@@ -17,9 +17,13 @@ import (
 // (503), which is what every DELETE of such a sandbox used to answer.
 //
 // So the router never forwards there. A DELETE is run by a server, which
-// deletes the placement (service.deleteAbandonedPlacement); any other call
-// for a sandbox still named on the deleted node answers 503 with
-// Retry-After until the hand-off lands, and is then routed by what it finds.
+// deletes the placement (service.deleteAbandonedPlacement), or in remote
+// mode by the node it reached, whose servers are the cell and take no
+// user's call: its service checks the caller and sends the delete to the
+// cell as the node's own (cluster.AbandonedDeleter, route-wall review
+// round 3 N2). Any other call for a sandbox still named on the deleted
+// node answers 503 with Retry-After until the hand-off lands, and is then
+// routed by what it finds.
 
 // serverForwarder is cluster.Agent's call to the server tier, with the
 // caller's own credential.
@@ -28,17 +32,18 @@ type serverForwarder interface {
 }
 
 // destroyAbandoned serves a DELETE of a sandbox left on a deleted node: on a
-// server, the local handler, whose service deletes the placement; on a
-// worker or gateway, which may not write another node's placement, a
-// server. It returns false and leaves the answer to the caller when the
-// sandbox is not left on a deleted node after all (an orphan of a node that
-// only died keeps its 410), or when no server can take the call.
+// server, or a node in remote mode, the local handler, whose service checks
+// the caller and deletes the placement; on a flat cluster's worker or
+// gateway, which may not write another node's placement, a server. It
+// returns false and leaves the answer to the caller when the sandbox is not
+// left on a deleted node after all (an orphan of a node that only died
+// keeps its 410), or when no server can take the call.
 func destroyAbandoned(c cluster.Client, id string, w http.ResponseWriter, r *http.Request, serveLocal func(string)) bool {
 	p, ok := c.PlacementOf(id)
 	if !ok || !cluster.PlacementAbandoned(c, p) {
 		return false
 	}
-	if _, server := c.(cluster.AbandonedPlacementDeleter); server {
+	if _, deletes := cluster.AbandonedDeleter(c); deletes {
 		serveLocal(id)
 		return true
 	}
