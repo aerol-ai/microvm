@@ -23,6 +23,8 @@ const action = 'waitlist-aerolvm'
 </form>
 
 <script>
+  import { track } from '../utils/analytics'
+
   type Turnstile = {
     render(container: HTMLElement, options: Record<string, unknown>): string
     reset(widget?: string): void
@@ -121,6 +123,9 @@ const action = 'waitlist-aerolvm'
         if (response.ok) {
           status.textContent = reply.message || 'You are on the waitlist.'
           form.reset()
+          // Autocapture's "Form Submitted" counts tries; this one counts the
+          // signups the service took. Never add the email or name here.
+          track('Waitlist Joined')
         } else {
           status.textContent = reply.error || 'Something went wrong. Please try again.'
         }
