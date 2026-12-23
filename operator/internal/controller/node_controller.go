@@ -283,13 +283,17 @@ func statusEqual(a, b *v1.AerolNodeStatus) bool {
 }
 
 // conditionsEqual compares what a person reads in a condition: a changed
-// reason or message is written, a refreshed time alone is not.
+// reason, message or transition time is written. SetStatusCondition keeps
+// the time while the status stands, so nothing refreshes it at each pass;
+// a time changed alone is one the operator moved on purpose, which must
+// outlive a restart (a disagreement's start, evacuateRefused, #1889).
 func conditionsEqual(a, b []metav1.Condition) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if a[i].Type != b[i].Type || a[i].Status != b[i].Status || a[i].Reason != b[i].Reason || a[i].Message != b[i].Message {
+		if a[i].Type != b[i].Type || a[i].Status != b[i].Status || a[i].Reason != b[i].Reason || a[i].Message != b[i].Message ||
+			!a[i].LastTransitionTime.Equal(&b[i].LastTransitionTime) {
 			return false
 		}
 	}

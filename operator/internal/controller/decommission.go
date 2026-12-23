@@ -321,11 +321,29 @@ func refusedAsNotAlive(err error) bool {
 // ends. Its LastTransitionTime is when the refusals began (the operator's
 // clock, so tests can move it): a reason change keeps it, as the status
 // stays True.
+//
+// A disagreement is the one exception: there it is when this disagreement
+// began, as it times the disagreement's hold (viewsDisagreed). Kept from
+// an earlier refusal, the hold could be over before it began: a not-drained
+// wait past the deadline, or an earlier disagreement the views since agreed
+// on, then a disagreement more than lostFailoverBound past the deadline,
+// and the next answer that had the worker dead ended the moves while a
+// server had seen it alive moments before (#1889). Going past the deadline
+// does not start a new one: the disagreement is the same. The start is in
+// status, so an operator that restarts keeps it. A start ahead of this
+// operator's clock (written by a clock that ran ahead, or this one was set
+// back) becomes now: the hold then runs lostFailoverBound from the first
+// pass that saw it, not that plus the skew, however large.
 func (r *NodeReconciler) evacuateRefused(n *v1.AerolNode, reason, msg string) {
+	now := r.now()
 	prev := meta.FindStatusCondition(n.Status.Conditions, CondEvacuateRefused)
 	changed := prev == nil || prev.Reason != reason
+	wasDisagreement := prev != nil && isDisagreement(prev.Reason)
 	meta.SetStatusCondition(&n.Status.Conditions, metav1.Condition{Type: CondEvacuateRefused, Status: metav1.ConditionTrue,
-		Reason: reason, Message: msg, ObservedGeneration: n.Generation, LastTransitionTime: metav1.NewTime(r.now())})
+		Reason: reason, Message: msg, ObservedGeneration: n.Generation, LastTransitionTime: metav1.NewTime(now)})
+	if c := meta.FindStatusCondition(n.Status.Conditions, CondEvacuateRefused); isDisagreement(reason) && (!wasDisagreement || c.LastTransitionTime.After(now)) {
+		c.LastTransitionTime = metav1.NewTime(now)
+	}
 	if !changed || r.Recorder == nil {
 		return
 	}
@@ -339,15 +357,16 @@ func (r *NodeReconciler) evacuateRefused(n *v1.AerolNode, reason, msg string) {
 // viewsDisagreed reports a disagreement an earlier answer showed, which
 // movesEnded holds to while the worker still owns sandboxes: the
 // EvacuateRefused reason says it. The hold ends lostFailoverBound past the
-// deadline, or past the start of refusals that began after it. By then
-// the leader, which refused the worker as dead, has had its failover, and
-// what the worker still owns the failover will not move (a deleting
-// placement with no lifetime ID); holding for that would wait for good,
-// as lost() did (#1887 review). An answer that has the worker alive still
-// holds it after that: that is the alive answer's own wait, not this hold.
+// deadline, or past the start of this disagreement if it began after the
+// deadline (evacuateRefused keeps that start, #1889). By then the leader,
+// which refused the worker as dead, has had its failover, and what the
+// worker still owns the failover will not move (a deleting placement with
+// no lifetime ID); holding for that would wait for good, as lost() did
+// (#1887 review). An answer that has the worker alive still holds it after
+// that: that is the alive answer's own wait, not this hold.
 func (r *NodeReconciler) viewsDisagreed(n *v1.AerolNode, d *v1.DecommissionStatus, now time.Time) bool {
 	c := meta.FindStatusCondition(n.Status.Conditions, CondEvacuateRefused)
-	if c == nil || (c.Reason != refusedViewsDisagree && c.Reason != refusedViewsDisagreePastDeadline) {
+	if c == nil || !isDisagreement(c.Reason) {
 		return false
 	}
 	from := d.Deadline.Time
@@ -355,6 +374,12 @@ func (r *NodeReconciler) viewsDisagreed(n *v1.AerolNode, d *v1.DecommissionStatu
 		from = c.LastTransitionTime.Time
 	}
 	return now.Before(from.Add(lostFailoverBound))
+}
+
+// isDisagreement reports an EvacuateRefused reason that says the gossip
+// views disagree, before or past the deadline.
+func isDisagreement(reason string) bool {
+	return reason == refusedViewsDisagree || reason == refusedViewsDisagreePastDeadline
 }
 
 // lastOwned is the best count of what a worker the cluster no longer lists
