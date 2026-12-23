@@ -38,7 +38,7 @@
 # First, a privileged pod is refused in the sandbox namespace, so the Pod
 # Security labels are known to be enforced.
 #
-# Env: AEROL_KUBEPOD_IMAGE is the sandbox image (default busybox:1.36.1,
+# Env: AEROL_KUBEPOD_IMAGE is the sandbox image (default public.ecr.aws/docker/library/busybox:1.36.1,
 # pulled once by Docker if it is not there; any local image works, with a
 # tag other than "latest", for which the kubelet would pull again);
 # AEROL_KUBEPOD_KEEP=1 keeps the namespaces for a look afterwards. Exits 0
@@ -48,7 +48,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 cluster="${AEROL_KIND_CLUSTER:-aerolvm-kubepod}"
 kc="${KUBECONFIG:?set KUBECONFIG to the kubeconfig file of the kind cluster}"
-sandbox_image="${AEROL_KUBEPOD_IMAGE:-busybox:1.36.1}"
+sandbox_image="${AEROL_KUBEPOD_IMAGE:-public.ecr.aws/docker/library/busybox:1.36.1}"
 worker_ns=kubepod-worker
 sandbox_ns=kubepod-sandboxes
 

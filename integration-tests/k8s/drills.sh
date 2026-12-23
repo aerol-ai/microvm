@@ -163,7 +163,7 @@ fetch() { api exec "$1" --timeout 20 -- sh -c "wget -q -T 5 -O /dev/null '$2'" |
 drill_probe() {
   local run="probe-$RANDOM" ip other open closed wrong
   kc create namespace drill-target --dry-run=client -o yaml | kc apply -f - >/dev/null
-  kc -n drill-target run target --image=nginx:1.27-alpine --restart=Never --port=80 >/dev/null 2>&1 || true
+  kc -n drill-target run target --image=public.ecr.aws/docker/library/nginx:1.27-alpine --restart=Never --port=80 >/dev/null 2>&1 || true
   kc -n drill-target wait --for=condition=Ready pod/target --timeout=180s >/dev/null
   ip="$(kc -n drill-target get pod target -o jsonpath='{.status.podIP}')"
   other="$(kc -n "$ns" get pods -l app.kubernetes.io/component=gateway -o jsonpath='{.items[0].status.podIP}')"

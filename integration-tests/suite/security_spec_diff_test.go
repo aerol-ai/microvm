@@ -75,7 +75,7 @@ func probeDockerSecurity(t *testing.T) securityProbe {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", "alpine:3.20", "sh", "-c", securityProbeScript)
+	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", harness.DefaultImage, "sh", "-c", securityProbeScript)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("docker run probe: %v\n%s", err, out)
@@ -88,7 +88,7 @@ func probeSandboxSecurity(t *testing.T) securityProbe {
 	c := client(t)
 	sb := c.NewSandbox(t, sdktypes.CreateSandboxOptions{
 		Name:  harness.UniqueName(sc, t),
-		Image: "alpine:3.20",
+		Image: harness.DefaultImage,
 	})
 	waitRunning(t, sb)
 

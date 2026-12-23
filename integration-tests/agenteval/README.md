@@ -37,7 +37,7 @@ go test -tags=agenteval -count=1 -v ./integration-tests/agenteval/
 | Variable | Default | Meaning |
 |---|---|---|
 | `AEROLVM_EVAL_MODEL` | `claude-opus-5-5` | Model to evaluate |
-| `AEROLVM_EVAL_IMAGE` | `python:3.12-alpine` | Image for tasks 1-4 |
+| `AEROLVM_EVAL_IMAGE` | `public.ecr.aws/docker/library/python:3.12-alpine` | Image for tasks 1-4 |
 | `AEROLVM_EVAL_WASM_IMAGE` | unset | Module ref for task 5 |
 | `AEROLVM_EVAL_WASM_COMMAND` | `echo hello-wasm` | Command for task 5 |
 | `AEROLVM_EVAL_WASM_EXPECT` | `hello-wasm` | Text task 5's answer must contain |

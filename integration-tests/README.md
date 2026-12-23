@@ -585,7 +585,7 @@ run as short smoke runs in this scenario:
 | `AEROL_CHAOS_PARTITION_SECONDS` | `120` | UC-470's partition |
 | `AEROL_CHAOS_CREATES` / `AEROL_CHAOS_KILL_AFTER_MS` | `200` / `1500` | UC-473's burst and when the leader dies |
 | `AEROL_CHAOS_SANDBOX_CPU` / `AEROL_CHAOS_SANDBOX_MEMORY_MB` | `0.25` / `128` | size of the bulk cases' sandboxes |
-| `AEROL_CHAOS_PROMOTE_CREATES` / `_WINDOW_SECONDS` / `_STOP_AFTER_MS` / `_IMAGE` | `12` / `30` / `2500` / `python:3.12-slim` | UC-474 |
+| `AEROL_CHAOS_PROMOTE_CREATES` / `_WINDOW_SECONDS` / `_STOP_AFTER_MS` / `_IMAGE` | `12` / `30` / `2500` / `public.ecr.aws/docker/library/python:3.12-slim` | UC-474 |
 | `AEROL_CHAOS_LIFECYCLE_NAMES` / `_ROUNDS` | `6` / `8` | UC-475 |
 | `AEROL_CHAOS_NETEM_DELAY` / `_LOSS` / `_SECONDS` / `_CREATES` | `200ms` / `5%` / `180` / `30` | UC-476 |
 | `AEROL_CHAOS_RESTART_SANDBOXES` | `6` | UC-477 |
@@ -970,7 +970,7 @@ you need a different base image.
 | `AEROL_BENCH_MAX` | `200` | safety cap on the density probe (UC-95) |
 | `AEROL_BENCH_OUT` | *(unset)* | path to write the JSON artifact; logs only if unset |
 | `AEROL_BENCH_TFVARS` | `../scenarios/<scenario>.tfvars` | override the machine-config source |
-| `AEROL_BENCH_FC_TEMPLATE_IMAGE` | `docker://alpine:3.20` | Firecracker template image used for UC-94 clone latency |
+| `AEROL_BENCH_FC_TEMPLATE_IMAGE` | `docker://public.ecr.aws/docker/library/alpine:3.20` | Firecracker template image used for UC-94 clone latency |
 | `AEROL_WASM_MODULE_REF` | *(unset)* | staged `.wasm` ref; wasm latency skips without it |
 | `AEROL_WASM_POOL_DEPTH` | `2` | warm wasm workers per module digest (provision-time; `0` when wasm off) |
 

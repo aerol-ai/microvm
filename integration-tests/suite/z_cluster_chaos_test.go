@@ -70,7 +70,7 @@ func TestClusterChaosPartitionedOwnerAndIngress(t *testing.T) {
 
 	cpu, mem := chaosSmallSize()
 	id := chaosNewSandbox(t, operatorAPI(), chaosRequest(harness.UniqueName(sc, t), tag, true, cpu, mem,
-		"python:3.12-alpine", []string{"python3", "-c", chaosCopyServer}))
+		"public.ecr.aws/docker/library/python:3.12-alpine", []string{"python3", "-c", chaosCopyServer}))
 	ownerID := chaosOwner(t, api, id)
 	owner, ok := chaosNodeByID(tp, ids, ownerID)
 	if !ok || owner.Role != "worker" {
@@ -433,7 +433,7 @@ func TestClusterChaosLeaderKilledDuringCreates(t *testing.T) {
 // case stops the leader AND a second voter: no new leader can be elected for
 // AEROL_CHAOS_PROMOTE_WINDOW_SECONDS (default 30), and every promote in
 // flight, and its rollback, fail. Each worker first drops the create image
-// (AEROL_CHAOS_PROMOTE_IMAGE, default python:3.12-slim), so a create spends
+// (AEROL_CHAOS_PROMOTE_IMAGE, default the ECR Public python:3.12-slim), so a create spends
 // seconds pulling between its reserve and its promote.
 //
 // Guards plan C5 (a failed rollback leaves a billed sandbox: the rollback
@@ -478,7 +478,7 @@ func TestClusterChaosLeaderLostDuringPromote(t *testing.T) {
 	}
 	bound := chaosConvergeBound(t, tp)
 
-	image := chaosString("AEROL_CHAOS_PROMOTE_IMAGE", "python:3.12-slim")
+	image := chaosString("AEROL_CHAOS_PROMOTE_IMAGE", "public.ecr.aws/docker/library/python:3.12-slim")
 	for _, w := range tp.workers {
 		target, _ := harness.SSHTarget(w)
 		if out, err := harness.SSHRun(t, target, chaosPurgeImageScript(image)); err != nil || !strings.Contains(out, "PURGED") {
@@ -1768,7 +1768,7 @@ func TestClusterChaosPausedSandboxAnswersEveryAddress(t *testing.T) {
 
 	cpu, mem := chaosSmallSize()
 	id := chaosNewSandbox(t, operatorAPI(), chaosRequest(harness.UniqueName(sc, t), tag, true, cpu, mem,
-		"python:3.12-alpine", []string{"python3", "-c", chaosBannerServer}))
+		"public.ecr.aws/docker/library/python:3.12-alpine", []string{"python3", "-c", chaosBannerServer}))
 	ownerID := chaosOwner(t, api, id)
 	owner, ok := chaosNodeByID(tp, ids, ownerID)
 	if !ok || owner.Role != "worker" {

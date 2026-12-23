@@ -841,7 +841,7 @@ conf_proof_steps() {
   # issuer.
   conf_wall "$role"
   owner="$(body_of "$(api GET /v1/confidential)" | jq -r '.owner // ""' 2>/dev/null || true)"
-  img="$(pinned_image)" || { result FAIL conf-image "could not read python:3.12-alpine's digest on ECR Public"; return 0; }
+  img="$(pinned_image)" || { result FAIL conf-image "could not read the python image's digest on ECR Public"; return 0; }
   dig="${img##*@}"
   ( umask 077; printf '%s\n' "$pub" > "$sd/kms/env-key.txt"; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$sd/kms/canary" )
   canary="$(cat "$sd/kms/canary")"

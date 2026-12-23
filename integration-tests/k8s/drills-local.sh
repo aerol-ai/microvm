@@ -18,7 +18,7 @@
 #
 # Needs Docker, kind, kubectl, Helm and python3 on this machine. Steps (each
 # prints PASS or FAIL lines into <state-dir>/drills.txt):
-#   setup       a registry:2 behind a fault proxy (drills-local/faultproxy.py)
+#   setup       a plain registry (registry:2) behind a fault proxy (drills-local/faultproxy.py)
 #               on the kind Docker network, the drill images pushed to it;
 #               kube-prometheus-stack (pinned) with Alertmanager routed as
 #               setup/alertmanager/sandboxd-alertmanager-example.yml says, to
@@ -81,13 +81,13 @@ if [[ "$ctx" != kind-* ]] || ! kind get clusters 2>/dev/null | grep -qx "$kind_c
   exit 2
 fi
 # --- the kind cluster's registry ----------------------------------------------
-# A registry:2 and the fault proxy as Docker containers on the kind network;
+# A plain registry (registry:2) and the fault proxy as Docker containers on the kind network;
 # the worker pods reach them as localhost:5000 through a forwarder (fwd.py).
 reg_port="${DRILL_REGISTRY_PORT:-15000}"
 ctl_port="${DRILL_PROXY_CONTROL_PORT:-15001}"
 ctl_url="http://127.0.0.1:$ctl_port"
 drill_reg=localhost:5000
-client_image=python:3.12-slim
+client_image=public.ecr.aws/docker/library/python:3.12-slim
 client_pull=Never
 client_mounts=""
 client_volumes=""
@@ -109,7 +109,7 @@ p = json.load(sys.stdin)
 print(sum(1 for s in p["status"].get("ephemeralContainerStatuses", []) if s["name"].startswith("drills-fwd") and "running" in s["state"]))')"
     [[ "$running" -gt 0 ]] && continue
     n="$(kc -n "$workers" get pod "$pod" -o jsonpath='{.spec.ephemeralContainers[*].name}' | wc -w | tr -d ' ')"
-    kc -n "$workers" debug "pod/$pod" --image=python:3.12-slim --image-pull-policy=Never \
+    kc -n "$workers" debug "pod/$pod" --image=public.ecr.aws/docker/library/python:3.12-slim --image-pull-policy=Never \
       --container="drills-fwd-$n" -- python -u -c "$(cat "$L/fwd.py")" "$pip" 5000 >/dev/null
     say "forwarder drills-fwd-$n added to $pod"
   done
@@ -126,7 +126,7 @@ push_images() {
   if ! curl -fsS -o /dev/null "http://127.0.0.1:$reg_port/v2/drill/app/manifests/v1" \
     -H 'Accept: application/vnd.docker.distribution.manifest.v2+json'; then
     d="$(mktemp -d)"
-    printf 'FROM alpine:latest\nCOPY blob /blob\n' > "$d/Dockerfile"
+    printf 'FROM public.ecr.aws/docker/library/alpine:latest\nCOPY blob /blob\n' > "$d/Dockerfile"
     head -c 4194304 /dev/urandom > "$d/blob"
     docker build -q -t "127.0.0.1:$reg_port/drill/app:v1" "$d" >/dev/null
     timeout 300 docker push -q "127.0.0.1:$reg_port/drill/app:v1" >/dev/null
@@ -148,11 +148,11 @@ setup_registry() {
   local pip
   docker network inspect kind >/dev/null
   if ! docker inspect drills-registry >/dev/null 2>&1; then
-    docker run -d --name drills-registry --network kind -p "127.0.0.1:$reg_port:5000" registry:2 >/dev/null
+    docker run -d --name drills-registry --network kind -p "127.0.0.1:$reg_port:5000" public.ecr.aws/docker/library/registry:2 >/dev/null
   fi
   if ! docker inspect drills-faultproxy >/dev/null 2>&1; then
     docker run -d --name drills-faultproxy --network kind -p "127.0.0.1:$ctl_port:5001" \
-      -v "$L/faultproxy.py:/faultproxy.py:ro" python:3.12-slim \
+      -v "$L/faultproxy.py:/faultproxy.py:ro" public.ecr.aws/docker/library/python:3.12-slim \
       python -u /faultproxy.py --upstream http://drills-registry:5000 --listen 5000 --control 5001 >/dev/null
   else
     # A restart loads faultproxy.py afresh. The worker pods' forwarders and
@@ -165,7 +165,7 @@ setup_registry() {
     fi
   fi
   pip="$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' drills-faultproxy)"
-  kind load docker-image --name "$kind_cluster" python:3.12-slim >/dev/null
+  kind load docker-image --name "$kind_cluster" public.ecr.aws/docker/library/python:3.12-slim >/dev/null
   registry_where="$pip"
 }
 

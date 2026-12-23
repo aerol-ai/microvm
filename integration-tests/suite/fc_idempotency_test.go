@@ -36,7 +36,7 @@ func TestV1CreateIdempotencyKeyReplays(t *testing.T) {
 
 	key := "uc239-" + harness.UniqueName(sc, t)
 	hdr := map[string]string{"Idempotency-Key": key}
-	body := map[string]any{"image": "alpine:3.20"}
+	body := map[string]any{"image": harness.DefaultImage}
 
 	st1, b1 := fcDo(t, ctx, http.MethodPost, "", "/v1/sandboxes", body, hdr)
 	if st1 != http.StatusCreated {
@@ -63,7 +63,7 @@ func TestV1CreateNoKeyIsNotIdempotent(t *testing.T) {
 	harness.Require(t, sc, "UC-240")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	body := map[string]any{"image": "alpine:3.20"}
+	body := map[string]any{"image": harness.DefaultImage}
 
 	st1, b1 := fcDo(t, ctx, http.MethodPost, "", "/v1/sandboxes", body, nil)
 	st2, b2 := fcDo(t, ctx, http.MethodPost, "", "/v1/sandboxes", body, nil)
@@ -88,7 +88,7 @@ func TestDaytonaCreateIdempotencyKeyReplays(t *testing.T) {
 
 	key := "uc241-" + harness.UniqueName(sc, t)
 	hdr := map[string]string{"Idempotency-Key": key}
-	body := map[string]any{"snapshot": "alpine:3.20"}
+	body := map[string]any{"snapshot": harness.DefaultImage}
 
 	st1, b1 := fcDo(t, ctx, http.MethodPost, "", "/daytona/sandbox", body, hdr)
 	if st1 != http.StatusOK {
@@ -120,7 +120,7 @@ func TestV1ClusterCreateIdempotencyPlacesOnce(t *testing.T) {
 
 	key := "uc242-" + harness.UniqueName(sc, t)
 	hdr := map[string]string{"Idempotency-Key": key}
-	body := map[string]any{"image": "alpine:3.20"}
+	body := map[string]any{"image": harness.DefaultImage}
 
 	st1, b1 := fcDo(t, ctx, http.MethodPost, "", "/v1/sandboxes", body, hdr)
 	if st1 != http.StatusCreated {

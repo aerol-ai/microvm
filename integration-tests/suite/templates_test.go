@@ -17,7 +17,7 @@ import (
 func TestBuildImageFromDockerfile(t *testing.T) {
 	harness.Require(t, sc, "UC-46")
 	c := client(t)
-	img := microvm.BaseImage("alpine:3.20").
+	img := microvm.BaseImage(harness.DefaultImage).
 		RunCommands("echo built-by-aerol > /built.txt")
 	if err := img.Err(); err != nil {
 		t.Fatalf("build image spec: %v", err)
@@ -45,7 +45,7 @@ func TestTemplateLifecycle(t *testing.T) {
 	defer cancel()
 
 	tmpl, err := c.SDK().CreateTemplate(ctx, sdktypes.CreateTemplateOptions{
-		Image: "docker://alpine:3.20",
+		Image: "docker://" + harness.DefaultImage,
 	})
 	if err != nil {
 		t.Fatalf("create template: %v", err)

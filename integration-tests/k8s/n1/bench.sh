@@ -30,7 +30,7 @@
 # split the phase's writes into AerolVM's own and Kubernetes' (pm_writes),
 # and print each new pod's times (N1P) and each unusual event (N1E).
 set -uo pipefail
-phase="$1"; n="${2:-10}"; image="${3:-alpine:3.20}"
+phase="$1"; n="${2:-10}"; image="${3:-public.ecr.aws/docker/library/alpine:3.20}"
 now() { date +%s%3N; }
 [[ -x /usr/local/bin/kubectl ]] || {
   dnf -y -q install jq findutils >/dev/null 2>&1
@@ -147,7 +147,7 @@ spec:
       runtimeClassName: gvisor
       containers:
         - name: sandbox
-          image: ${2:-alpine:3.20}
+          image: ${2:-public.ecr.aws/docker/library/alpine:3.20}
           command: ["sleep", "infinity"]
           resources:
             requests: { cpu: 100m, memory: 64Mi }
@@ -176,7 +176,7 @@ av() {
   local route="$1"; shift
   curl -fsS --max-time 120 -H "Authorization: Bearer $AV_TOKEN" -H 'Content-Type: application/json' "$AV_URL$route" "$@"
 }
-av_create() { av /v1/sandboxes -X POST -d "{\"image\":\"${1:-alpine:3.20}\",\"runtime\":\"gvisor\",\"cpu\":0.1,\"memory_mb\":64}" | jq -r '.id // empty'; }
+av_create() { av /v1/sandboxes -X POST -d "{\"image\":\"${1:-public.ecr.aws/docker/library/alpine:3.20}\",\"runtime\":\"gvisor\",\"cpu\":0.1,\"memory_mb\":64}" | jq -r '.id // empty'; }
 # sandbox_pod <sandbox>: the pod agent-sandbox made for it.
 sandbox_pod() {
   k get pods -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.ownerReferences[0].name}{"\n"}{end}' | awk -v s="$1" '$2 == s {print $1; exit}'
@@ -257,7 +257,7 @@ case "$phase" in
   av-burst)
     sleep 20
     t0=$(now)
-    seq 1 "$n" | xargs -P "$n" -I{} bash -c 'a=$(date +%s%3N); curl -fsS --max-time 120 -o /dev/null -H "Authorization: Bearer $AV_TOKEN" -H "Content-Type: application/json" -d "{\"image\":\"alpine:3.20\",\"runtime\":\"gvisor\",\"cpu\":0.1,\"memory_mb\":64}" "$AV_URL/v1/sandboxes" && echo $(( $(date +%s%3N) - a ))' > /tmp/burst.txt
+    seq 1 "$n" | xargs -P "$n" -I{} bash -c 'a=$(date +%s%3N); curl -fsS --max-time 120 -o /dev/null -H "Authorization: Bearer $AV_TOKEN" -H "Content-Type: application/json" -d "{\"image\":\"public.ecr.aws/docker/library/alpine:3.20\",\"runtime\":\"gvisor\",\"cpu\":0.1,\"memory_mb\":64}" "$AV_URL/v1/sandboxes" && echo $(( $(date +%s%3N) - a ))' > /tmp/burst.txt
     t1=$(now)
     sort -n /tmp/burst.txt | awk -v n="$n" -v tot=$(( t1 - t0 )) '{a[NR]=$1} END {print "N1 av-burst " NR " of " n " created in " tot " ms; per create ms: min " a[1] " p50 " a[int(NR/2)+1] " max " a[NR]}' ;;
   as-image)
@@ -318,7 +318,7 @@ case "$phase" in
     count=0
     for i in $(seq 1 "$n"); do
       code="$(curl -sS --max-time 120 -o /tmp/fill.json -w '%{http_code}' -H "Authorization: Bearer $AV_TOKEN" -H 'Content-Type: application/json' \
-        -d '{"image":"alpine:3.20","runtime":"gvisor","cpu":0.1,"memory_mb":64}' "$AV_URL/v1/sandboxes")"
+        -d '{"image":"public.ecr.aws/docker/library/alpine:3.20","runtime":"gvisor","cpu":0.1,"memory_mb":64}' "$AV_URL/v1/sandboxes")"
       if [[ "$code" != 201 && "$code" != 200 ]]; then
         echo "N1 av-fill stopped: create $i got HTTP $code: $(head -c 300 /tmp/fill.json)"
         break
