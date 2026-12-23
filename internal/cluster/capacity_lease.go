@@ -368,6 +368,24 @@ func (c *capacityLeaseCache) setReported(nodeID string, snap capacity.Snapshot, 
 	c.unreported.reported(nodeID, mark)
 }
 
+// setReportedUnmarked stores a pushed snapshot that covers no mark this
+// server handed out (takePush): it clears no unreported load, and it
+// replaces the lease whatever mark that holds. setReported's order check
+// is for reads of one node that can finish out of order (this server's
+// own lease, pulls); a node's first push is simply its newest snapshot.
+func (c *capacityLeaseCache) setReportedUnmarked(nodeID string, snap capacity.Snapshot, updated time.Time) {
+	if c == nil || nodeID == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.leases == nil {
+		c.leases = make(map[string]capacityLease)
+	}
+	c.leases[nodeID] = capacityLease{snapshot: snap, updated: updated}
+	c.mu.Unlock()
+	c.zones.recordFact(nodeID, nodeFact{zone: memberZone(Member{Capacity: snap}), leaseFile: snap.OwnershipLeaseFile})
+}
+
 // forgetNode drops what this server kept about nodeID for its failover
 // (zoneMemory), once that failover is done.
 func (c *capacityLeaseCache) forgetNode(nodeID string) {

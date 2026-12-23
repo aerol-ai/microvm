@@ -142,7 +142,7 @@ func TestLinkEntryInfoAndRefusals(t *testing.T) {
 
 	readRefusal := func(kind, arg string) string {
 		t.Helper()
-		conn, err := d.open(context.Background(), kind, arg)
+		conn, _, err := d.open(context.Background(), kind, arg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -155,7 +155,7 @@ func TestLinkEntryInfoAndRefusals(t *testing.T) {
 		}
 		return refused.Reason
 	}
-	if got := readRefusal(LinkStreamCall, "orch-9"); !strings.Contains(got, "not linked") {
+	if got := readRefusal(LinkStreamCall, "orch-9"); !strings.Contains(got, "not linked") || !strings.HasPrefix(got, linkGatewayRefused) {
 		t.Fatalf("call to an unlinked node: %q", got)
 	}
 	if got := readRefusal(LinkStreamCall, ""); !strings.Contains(got, "names no orchestrator") {
@@ -216,7 +216,7 @@ func TestLinkEntryDialerWalk(t *testing.T) {
 	if line := <-got; line != "AEROLVM-LINK/1 call orch-2" {
 		t.Fatalf("entry got %q", line)
 	}
-	if order := d.order(); order[0] != live.Addr().String() {
+	if order := d.order("orch-2"); order[0] != live.Addr().String() {
 		t.Fatalf("order after a success = %v", order)
 	}
 
@@ -232,7 +232,7 @@ func TestLinkEntryDialerWalk(t *testing.T) {
 	if _, err := d.dialServer(context.Background(), "orch-2"); !errors.Is(err, ErrLinkNotLinked) {
 		t.Fatalf("no entries = %v", err)
 	}
-	if _, err := d.open(context.Background(), "bad kind", ""); err == nil {
+	if _, _, err := d.open(context.Background(), "bad kind", ""); err == nil {
 		t.Fatal("a bad kind was sent")
 	}
 }

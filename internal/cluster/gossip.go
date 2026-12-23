@@ -307,7 +307,14 @@ func (i *gossipMemberIndex) controlPlaneSnapshot() []Member {
 }
 
 func (i *gossipMemberIndex) upsert(m Member) {
-	if i == nil || m.NodeID == "" {
+	i.upsertAll([]Member{m})
+}
+
+// upsertAll puts ms in the index with one rebuild. Each rebuild walks the
+// whole index, so a gateway's first report of 2,000 workers took ~0.6 s
+// one upsert at a time and ~2 ms in one (BYOC M1 review, core P3 1).
+func (i *gossipMemberIndex) upsertAll(ms []Member) {
+	if i == nil || len(ms) == 0 {
 		return
 	}
 	now := time.Now().UnixNano()
@@ -315,14 +322,25 @@ func (i *gossipMemberIndex) upsert(m Member) {
 	if i.seen == nil {
 		i.seen = make(map[string]int64)
 	}
-	if !i.keep(m.NodeID) {
-		delete(i.members, m.NodeID)
-		delete(i.seen, m.NodeID)
-	} else {
+	put := false
+	for _, m := range ms {
+		if m.NodeID == "" {
+			continue
+		}
+		put = true
+		if !i.keep(m.NodeID) {
+			delete(i.members, m.NodeID)
+			delete(i.seen, m.NodeID)
+			continue
+		}
 		if m.Alive {
 			i.seen[m.NodeID] = now
 		}
 		i.members[m.NodeID] = m
+	}
+	if !put {
+		i.mu.Unlock()
+		return
 	}
 	i.rebuildControlPlaneLocked()
 	i.recordFeatureFloorLocked()
@@ -959,14 +977,24 @@ func mergeLinkMembers(gossip, link []Member) []Member {
 // gossip holds that id. The next refresh settles any race with a gossip
 // join.
 func (g *gossipNode) upsertLinkMember(m Member) {
+	g.upsertLinkMembers([]Member{m})
+}
+
+// upsertLinkMembers is upsertLinkMember for a whole report, with one
+// index rebuild.
+func (g *gossipNode) upsertLinkMembers(ms []Member) {
 	index := g.currentMemberIndex()
 	if index == nil {
 		return
 	}
-	if cur, ok := index.get(m.NodeID); ok && !isLinkInternalURL(cur.InternalURL) {
-		return
+	put := make([]Member, 0, len(ms))
+	for _, m := range ms {
+		if cur, ok := index.get(m.NodeID); ok && !isLinkInternalURL(cur.InternalURL) {
+			continue
+		}
+		put = append(put, m)
 	}
-	index.upsert(m)
+	index.upsertAll(put)
 }
 
 func (g *gossipNode) currentMemberIndex() *gossipMemberIndex {

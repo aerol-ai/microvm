@@ -99,8 +99,17 @@ func (c *capacityLeaseCache) takePush(nodeID string, p CapacityPush, now time.Ti
 	next := CapacityPushMark{Epoch: c.pushEpoch, Seq: c.unreportedMark()}
 	// A mark this server never handed out (another epoch, or past the
 	// counter) clears nothing: zero is always safe.
+	if p.Mark.Epoch != c.pushEpoch {
+		// The node's first push to this server process: it restarted (no
+		// mark), or this server did (an old epoch). Its snapshot is the
+		// node's newest, so it replaces the lease whatever mark that
+		// holds; setReported's order check would drop it for a round
+		// (BYOC M1 review, wiring P3).
+		c.setReportedUnmarked(nodeID, p.Snapshot, now)
+		return next
+	}
 	var mark uint64
-	if p.Mark.Epoch == c.pushEpoch && p.Mark.Seq <= next.Seq {
+	if p.Mark.Seq <= next.Seq {
 		mark = p.Mark.Seq
 	}
 	c.setReported(nodeID, p.Snapshot, now, mark)

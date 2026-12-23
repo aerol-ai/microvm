@@ -200,9 +200,12 @@ func (c *Cluster) recordLinkReport(gw string, r LinkReport) {
 		}
 		kept = append(kept, m)
 	}
-	for _, m := range c.link.witness.record(gw, LinkReport{Members: kept}) {
-		c.gossip.upsertLinkMember(m.member(linkInternalURL(m.NodeID), true))
+	changed := c.link.witness.record(gw, LinkReport{Members: kept})
+	put := make([]Member, 0, len(changed))
+	for _, m := range changed {
+		put = append(put, m.member(linkInternalURL(m.NodeID), true))
 	}
+	c.gossip.upsertLinkMembers(put)
 }
 
 // linkInfo is the sync answer: this node, the leader and the orchestrator
@@ -213,6 +216,17 @@ func (c *Cluster) linkInfo() LinkInfo {
 		info.Servers = append(info.Servers, LinkMember{NodeID: m.NodeID, Role: m.Role})
 	}
 	return info
+}
+
+// dropLinkPeer ends a deleted node's link sessions to this node at once,
+// where the deny is applied; the other orchestrator nodes end theirs at
+// the gateway's next sync (LinkServer.recheck). It forgets the node's
+// relay route too; elsewhere it goes at the first relay that fails.
+func (c *Cluster) dropLinkPeer(nodeID string) {
+	if c.link != nil {
+		c.link.server.DropPeer(nodeID)
+		c.link.relay.forget(nodeID)
+	}
 }
 
 // linkGatewayGone drops the cached clients whose connections rode the
@@ -256,6 +270,12 @@ func (c *Cluster) peerAuthorizer(gn *gossipNode) func(string) bool {
 // linkUnheard reports whether the dead-owner loop must leave nodeID
 // alone: the link is on, no gateway has reported lately, and gossip does
 // not hold the node. A cut link is not a dead fleet (D8).
+//
+// "Gossip does not hold the node" also takes a flat owner that gossip
+// has already forgotten. So on a cell that mixes flat workers with the
+// link, while no gateway reports, such an owner is spared too, until a
+// gateway reports again. Only a self-hosted mix can hit this; a BYOC cell
+// has no flat workers.
 func (c *Cluster) linkUnheard(nodeID string) bool {
 	if c.link == nil || c.link.witness.heard() {
 		return false
@@ -303,6 +323,7 @@ func (a *Agent) startAgentLink(cfg config.Config, ct *ClusterTLS) error {
 		if err != nil {
 			return err
 		}
+		logUnknownOrchestratorFields(a.logger, cfg.ClusterOrchestratorFile, f)
 		policy, err := newLinkRelayPolicy(a.nodeID, cfg.ClusterInternalListenAddr, a.gossip.lookupMember)
 		if err != nil {
 			return err
@@ -417,12 +438,14 @@ func (a *Agent) gatewayEntries(port string) []string {
 // refreshInfo asks an entry for the cell's view right away and then every
 // linkSyncEvery. A failed ask keeps the last good answer: a worker whose
 // gateways are all gone has no way to call anyway, and one that comes back
-// should not wait for a fresh list.
+// should not wait for a fresh list. An answer that names no orchestrator
+// node never replaces one that does: with no node in view the worker
+// would stop calling at all (doControlPlaneBytes).
 func (l *agentLink) refreshInfo(ctx context.Context) {
 	t := time.NewTicker(linkSyncEvery)
 	defer t.Stop()
 	for {
-		if info, err := l.dialer.info(ctx); err == nil {
+		if info, err := l.dialer.info(ctx); err == nil && len(info.Servers) > 0 {
 			l.info.Store(&info)
 		}
 		select {

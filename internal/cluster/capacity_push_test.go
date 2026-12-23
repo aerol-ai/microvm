@@ -169,6 +169,53 @@ func TestTakePushMarks(t *testing.T) {
 	}
 }
 
+// A node's first push to this server process (it restarted: no mark; or
+// this server did: an old epoch) is stored at once, though the lease
+// holds a higher mark, and it clears nothing (BYOC M1 review, wiring P3).
+// A same-epoch mark below the lease's is still dropped.
+func TestTakePushFirstPushAfterARestart(t *testing.T) {
+	const node = "w-1"
+	cores := func(c *capacityLeaseCache) int {
+		return c.apply([]Member{{NodeID: node, Alive: true, Role: config.NodeRoleWorker}}, time.Now())[0].Capacity.HostCPUCores
+	}
+	c := newCapacityLeaseCache("orch-1", nil, 5*time.Second, nil)
+	c.unreported.recordFor(node, "sb-1", capacity.Request{CPU: 1})
+	first := c.takePush(node, CapacityPush{Snapshot: pushTestSnap(8)}, time.Now())
+	c.unreported.recordFor(node, "sb-2", capacity.Request{CPU: 1})
+	second := c.takePush(node, CapacityPush{Snapshot: pushTestSnap(9), Mark: first}, time.Now())
+	c.takePush(node, CapacityPush{Snapshot: pushTestSnap(10), Mark: second}, time.Now())
+	if cores(c) != 10 || unreportedCPU(c, node) != 0 {
+		t.Fatalf("before the restart: %d cores, %v unreported", cores(c), unreportedCPU(c, node))
+	}
+	c.unreported.recordFor(node, "sb-3", capacity.Request{CPU: 1})
+	var last CapacityPushMark
+	for i, tc := range []struct {
+		mark  CapacityPushMark
+		cores int
+	}{
+		{CapacityPushMark{}, 12}, // the node restarted
+		{CapacityPushMark{Epoch: "old-process", Seq: second.Seq}, 13}, // this server did
+	} {
+		last = c.takePush(node, CapacityPush{Snapshot: pushTestSnap(12 + i), Mark: tc.mark}, time.Now())
+		if cores(c) != tc.cores {
+			t.Fatalf("push %d (mark %+v): lease %d cores, want %d", i, tc.mark, cores(c), tc.cores)
+		}
+		if unreportedCPU(c, node) != 1 {
+			t.Fatalf("push %d (mark %+v) cleared load", i, tc.mark)
+		}
+	}
+	// The order check still holds within one epoch: the answer's mark
+	// clears, and an older mark of this epoch is dropped.
+	c.takePush(node, CapacityPush{Snapshot: pushTestSnap(20), Mark: last}, time.Now())
+	if cores(c) != 20 || unreportedCPU(c, node) != 0 {
+		t.Fatalf("in order: %d cores, %v unreported", cores(c), unreportedCPU(c, node))
+	}
+	c.takePush(node, CapacityPush{Snapshot: pushTestSnap(21), Mark: first}, time.Now())
+	if cores(c) != 20 {
+		t.Fatalf("an older mark of this epoch replaced the lease: %d cores", cores(c))
+	}
+}
+
 func pushTestLeaf(t *testing.T, cts map[string]*ClusterTLS, id string) *x509.Certificate {
 	t.Helper()
 	leaf, err := x509.ParseCertificate(cts[id].nodeCert.Certificate[0])

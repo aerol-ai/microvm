@@ -97,6 +97,28 @@ func remoteOrchestrator(c *v1.AerolCluster) *v1.RemoteOrchestratorSpec {
 	return c.Spec.Orchestrator.Remote
 }
 
+// newNodeVersion is the version a node with no rollout turn takes when its
+// pod is made: spec.version in a cell of its own. A remote cell's version
+// is set on the orchestrator's side (reconcileUpgrade follows it), so a
+// new or replaced node there takes the version the cell's last rollout
+// took its nodes to, else the one version this cell's nodes run, and
+// spec.version only before either is known. With spec.version, every
+// autoscaled or replaced worker came up on the customer's older version
+// after Aerol's upgrade, and once the FSM op set had moved the join
+// refused it for good (BYOC M1 review P1-W1).
+func newNodeVersion(c *v1.AerolCluster) string {
+	if remoteOrchestrator(c) == nil {
+		return c.Spec.Version
+	}
+	if ro := c.Status.Rollout; ro != nil && ro.Target != "" {
+		return ro.Target
+	}
+	if c.Status.Version != "" {
+		return c.Status.Version
+	}
+	return c.Spec.Version
+}
+
 func controlOnly(c *v1.AerolCluster) bool {
 	return c.Spec.Orchestrator != nil && c.Spec.Orchestrator.ControlOnly != nil
 }
@@ -190,12 +212,18 @@ func checkLinkEndpoints(field string, eps []string, required bool) string {
 		}
 		return ""
 	}
+	seen := map[string]bool{}
 	for _, ep := range eps {
 		host, port, err := net.SplitHostPort(strings.TrimSpace(ep))
 		n, perr := strconv.Atoi(port)
 		if err != nil || host == "" || perr != nil || n < 1 || n > 65535 {
 			return fmt.Sprintf("%s: %q is not host:port", field, ep)
 		}
+		// sandboxd refuses an endpoint listed twice too.
+		if seen[strings.TrimSpace(ep)] {
+			return fmt.Sprintf("%s: %q is listed twice", field, ep)
+		}
+		seen[strings.TrimSpace(ep)] = true
 	}
 	return ""
 }

@@ -13,7 +13,9 @@ package cluster
 //	        ──► stream "call"                 a node reaches the orchestrator
 //
 // One endpoint may front every orchestrator node of a cell (a load
-// balancer, or the regional router that picks the cell by SNI). A dial
+// balancer). It cannot be a router that picks the cell by SNI yet: every
+// dial asks for the one cluster name (clusterServerName), so a router
+// that fronts many cells needs a name per cell first (Phase 5). A dial
 // through it lands on any node, so after the first answer names the
 // cell's nodes, each dial aims at a node this gateway holds no session
 // to: it names the node in ALPN, and a node refuses a dial aimed at
@@ -49,9 +51,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -151,14 +155,24 @@ var (
 	linkStreamsOpened   = expvar.NewInt("aerolvm_cluster_link_streams_opened_total")
 	linkRedials         = expvar.NewInt("aerolvm_cluster_link_redials_total")
 	// linkAimMisses counts aimed dials that reached another node and were
-	// refused. A rate that stays high means the endpoint sticks to one
-	// node, and the gateway holds fewer sessions than the cell has nodes.
+	// refused. It stays above zero when each endpoint names one node (an
+	// endpoint loop aims at whichever node still needs a session, which is
+	// often another endpoint's), so alert on misses together with fewer
+	// open sessions than the cell has nodes
+	// (aerolvm_cluster_link_sessions_open), not on the rate alone. Both at
+	// once mean the endpoint sticks to one node.
 	linkAimMisses = expvar.NewInt("aerolvm_cluster_link_aim_misses_total")
 	// linkLanesUnconfirmed counts lane sessions a gateway dropped because
 	// the node did not echo the lane: a node that does not know lanes, met
 	// once after an answer said it did (a rollback). It ends that node's
 	// lanes until its next answer.
 	linkLanesUnconfirmed = expvar.NewInt("aerolvm_cluster_link_lanes_unconfirmed_total")
+	// linkServersUnlinked is, on a gateway, how many orchestrator nodes
+	// its view names that it holds no session to: workers' calls to those
+	// nodes go to another gateway. Above 0 for long means this gateway
+	// cannot reach part of the cell. A gateway that lost every session
+	// shows 0 here and 0 in aerolvm_cluster_link_sessions_open.
+	linkServersUnlinked = expvar.NewInt("aerolvm_cluster_link_servers_unlinked")
 	// The orchestrator file reload (link_reload.go): files taken, files
 	// refused (each bad file once), and 1 while the file on disk is
 	// refused and an older one is in use. Alert on the gauge.
@@ -370,6 +384,9 @@ type linkStreamConn struct {
 	net.Conn
 	statusOnce sync.Once
 	statusErr  error
+	// onRefused, when set, hears a refusal as it is read: a worker's entry
+	// dialer learns which gateway refused (linkEntryDialer.open).
+	onRefused func(*LinkRefusedError)
 }
 
 func (c *linkStreamConn) Read(p []byte) (int, error) {
@@ -387,7 +404,11 @@ func (c *linkStreamConn) readStatus() {
 		c.statusErr = fmt.Errorf("cluster link: read stream status: %w", err)
 	case line == "OK":
 	case strings.HasPrefix(line, "NO "):
-		c.statusErr = &LinkRefusedError{Reason: strings.TrimPrefix(line, "NO ")}
+		refused := &LinkRefusedError{Reason: strings.TrimPrefix(line, "NO ")}
+		c.statusErr = refused
+		if c.onRefused != nil {
+			c.onRefused(refused)
+		}
 	default:
 		c.statusErr = errors.New("cluster link: bad stream status")
 	}
@@ -418,6 +439,9 @@ type linkSession struct {
 	// endpoint is the address the gateway dialed ("" on the
 	// orchestrator's end).
 	endpoint string
+	// leaf is the certificate the gateway presented (nil on the
+	// gateway's end): Authorize runs on it again (LinkServer.recheck).
+	leaf *x509.Certificate
 }
 
 // open starts a stream of kind with arg. It does not wait for the
@@ -513,7 +537,10 @@ func (r *linkRegistry) drop(s *linkSession) (current, gone bool) {
 
 // get picks one of the peer's open sessions for a new stream: the one
 // with the fewest streams open, so a lane that stalls on losses gets
-// fewer new ones. Ties go to the lanes in turn.
+// fewer new ones. Ties go to the lanes in turn. A lane whose peer went
+// away holds no streams, so it is the one picked until yamux sees it is
+// dead, up to linkKeepAliveInterval + linkWriteTimeout (about 6 s); a
+// stream opened there fails and its caller retries.
 func (r *linkRegistry) get(peerID string) (*linkSession, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -555,6 +582,22 @@ func (r *linkRegistry) closeWhere(match func(*linkSession) bool) {
 			}
 		}
 	}
+}
+
+// leaf is the certificate of peer's newest open session, or nil.
+func (r *linkRegistry) leaf(peer string) *x509.Certificate {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var newest *linkSession
+	for _, s := range r.sessions[peer] {
+		if s != nil && s.leaf != nil && !s.mux.IsClosed() && (newest == nil || s.started.After(newest.started)) {
+			newest = s
+		}
+	}
+	if newest == nil {
+		return nil
+	}
+	return newest.leaf
 }
 
 // peers lists the peers that hold at least one open session.
@@ -676,7 +719,10 @@ func (d *linkStreamServer) handle(ctx context.Context, peerID string, stream net
 		return
 	}
 	if _, err := io.WriteString(stream, "OK\n"); err != nil {
-		return
+		// serve owns what the handler opened (a relay's dialed conn): on a
+		// closed stream it ends at once and lets go of it, where a bare
+		// return leaked it.
+		_ = stream.Close()
 	}
 	serve(stream)
 }
@@ -732,13 +778,62 @@ func NewLinkServer(cfg LinkServerConfig) (*LinkServer, error) {
 		return nil, fmt.Errorf("cluster link: %d lanes, at most %d", cfg.Lanes, MaxLinkLanes)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &LinkServer{
-		cfg:     cfg,
-		reg:     newLinkRegistry(),
-		streams: &linkStreamServer{handlers: cfg.Handlers, maxStreams: cfg.MaxStreams, logger: cfg.Logger},
-		ctx:     ctx,
-		cancel:  cancel,
-	}, nil
+	s := &LinkServer{
+		cfg:    cfg,
+		reg:    newLinkRegistry(),
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	handlers := cfg.Handlers
+	if sync, ok := handlers[LinkStreamSync]; ok && cfg.Authorize != nil {
+		handlers = maps.Clone(handlers)
+		handlers[LinkStreamSync] = s.recheck(sync)
+	}
+	s.streams = &linkStreamServer{handlers: handlers, maxStreams: cfg.MaxStreams, logger: cfg.Logger}
+	return s, nil
+}
+
+// recheck runs Authorize again on each sync, every linkSyncEvery: a
+// gateway deleted after it linked (the deny list) or whose key was
+// replaced loses every session within one sync, on every orchestrator
+// node, and its report is not taken. Authorize ran only when a session
+// opened before, so a deleted gateway kept its link, kept reporting, and
+// kept carrying relays (BYOC M1 review P2-1). The node that applies the
+// delete drops it at once (Cluster.dropLinkPeer).
+func (s *LinkServer) recheck(next LinkStreamHandler) LinkStreamHandler {
+	return func(ctx context.Context, peerID, arg string) (func(net.Conn), error) {
+		if err := s.stillAuthorized(peerID); err != nil {
+			return nil, err
+		}
+		return next(ctx, peerID, arg)
+	}
+}
+
+// stillAuthorized runs Authorize on the certificate gatewayID's sessions
+// presented, and drops every one of them when it fails.
+func (s *LinkServer) stillAuthorized(gatewayID string) error {
+	if s.cfg.Authorize == nil {
+		return nil
+	}
+	leaf := s.reg.leaf(gatewayID)
+	if leaf == nil {
+		return nil
+	}
+	if err := s.cfg.Authorize(gatewayID, leaf); err != nil {
+		linkSessionRefusals.Add("revoked", 1)
+		if s.cfg.Logger != nil {
+			s.cfg.Logger.Warn("cluster link: gateway no longer authorized; ending its sessions", "peer", gatewayID, "error", err)
+		}
+		s.DropPeer(gatewayID)
+		return err
+	}
+	return nil
+}
+
+// DropPeer ends every session gatewayID holds to this node. Its redial is
+// refused while Authorize refuses it.
+func (s *LinkServer) DropPeer(gatewayID string) {
+	s.reg.closeWhere(func(sess *linkSession) bool { return sess.peerID == gatewayID })
 }
 
 // Listen binds addr and serves gateway sessions on it until Close.
@@ -813,7 +908,7 @@ func (s *LinkServer) accept(raw net.Conn) {
 		_ = conn.Close()
 		return
 	}
-	sess := &linkSession{peerID: peerID, lane: lane, mux: mux, started: time.Now()}
+	sess := &linkSession{peerID: peerID, lane: lane, mux: mux, started: time.Now(), leaf: leaf}
 	s.reg.put(sess)
 	if s.cfg.Logger != nil {
 		s.cfg.Logger.Info("cluster link: gateway linked", "peer", peerID, "lane", lane, "remote", raw.RemoteAddr().String())
@@ -887,6 +982,10 @@ func (s *LinkServer) Open(ctx context.Context, gatewayID, kind, arg string) (net
 	sess, ok := s.reg.get(gatewayID)
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrLinkNotLinked, gatewayID)
+	}
+	// A gateway deleted since its last sync carries nothing more.
+	if err := s.stillAuthorized(gatewayID); err != nil {
+		return nil, fmt.Errorf("%w: %s: %v", ErrLinkNotLinked, gatewayID, err)
 	}
 	return sess.open(ctx, kind, arg)
 }
@@ -1147,7 +1246,21 @@ func (c *LinkClient) sessionEnded(sess *linkSession) {
 	if current, gone := c.reg.drop(sess); current && gone {
 		c.infos.drop(sess.peerID)
 	}
+	c.noteUnlinked()
 	_ = sess.mux.Close()
+}
+
+// noteUnlinked sets linkServersUnlinked from the current view and
+// sessions.
+func (c *LinkClient) noteUnlinked() {
+	linked := c.reg.peers()
+	n := 0
+	for _, s := range c.infos.view().Servers {
+		if !slices.Contains(linked, s.NodeID) {
+			n++
+		}
+	}
+	linkServersUnlinked.Set(int64(n))
 }
 
 // lanesOf is how many sessions to keep to node id: the lane count its own
@@ -1301,10 +1414,13 @@ func (c *LinkClient) run(ctx context.Context, endpoint string, cover int) {
 				attempt = 0
 			}
 		} else if ctx.Err() == nil {
+			// A cover loop tries the next endpoint after any failed dial:
+			// moving only on aim misses kept it on an endpoint that was
+			// down while the others were up.
+			turn++
 			if errors.Is(err, errLinkAimMissed) {
 				linkAimMisses.Add(1)
 				misses++
-				turn++
 				missed = misses <= linkAimQuickTries
 			}
 			if !missed && c.cfg.Logger != nil {
@@ -1410,6 +1526,7 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 	}
 	sess := &linkSession{peerID: peerID, lane: target.lane, mux: mux, started: time.Now(), endpoint: endpoint}
 	c.reg.put(sess)
+	c.noteUnlinked()
 	if c.cfg.Logger != nil {
 		c.cfg.Logger.Info("cluster link: linked to orchestrator", "endpoint", endpoint, "orchestrator", peerID, "lane", target.lane)
 	}
@@ -1437,14 +1554,29 @@ func (c *LinkClient) Info() LinkInfo { return c.infos.view() }
 func (c *LinkClient) syncLoop(ctx context.Context, sess *linkSession) {
 	t := time.NewTicker(linkSyncEvery)
 	defer t.Stop()
+	// held is the report hash the node's last answer says it holds;
+	// fullAt is when the last full report went (linkReportToSend).
+	var held string
+	var fullAt time.Time
 	for {
 		var report LinkReport
 		if c.cfg.Report != nil {
 			report = c.cfg.Report()
 		}
-		info, err := linkSyncOnce(ctx, sess, report)
+		now := time.Now()
+		send := linkReportToSend(report, held, now.Sub(fullAt))
+		info, err := linkSyncOnce(ctx, sess, send)
+		held = ""
 		if err == nil {
+			held = info.ReportHash
+			if send.Same {
+				linkReportsSent.Add("same", 1)
+			} else {
+				fullAt = now
+				linkReportsSent.Add("full", 1)
+			}
 			c.infos.put(info, time.Now())
+			c.noteUnlinked()
 			// The answer may name a node no loop can cover yet.
 			c.mu.Lock()
 			c.reconcileCoversLocked()

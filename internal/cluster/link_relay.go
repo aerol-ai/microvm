@@ -30,6 +30,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -79,13 +80,20 @@ type linkRelayPolicy struct {
 // the data plane's internal listener address (SB_CLUSTER_INTERNAL_LISTEN);
 // its port is the one port a relay may reach.
 func newLinkRelayPolicy(selfID, internalListen string, lookup func(string) (Member, bool)) (*linkRelayPolicy, error) {
-	_, port, err := net.SplitHostPort(strings.TrimSpace(internalListen))
+	host, port, err := net.SplitHostPort(strings.TrimSpace(internalListen))
 	if err != nil || port == "" || port == "0" {
 		return nil, fmt.Errorf("cluster link: relay needs the internal listener's port, got %q", internalListen)
 	}
+	// A relay to the gateway's own id dials its own listener: loopback
+	// when it listens on every address, else the address it binds. With
+	// SB_CLUSTER_INTERNAL_LISTEN on one IP, loopback found nothing there.
+	self := "127.0.0.1"
+	if ip, err := netip.ParseAddr(host); host != "" && (err != nil || !ip.IsUnspecified()) {
+		self = host
+	}
 	return &linkRelayPolicy{
 		selfID:   selfID,
-		selfAddr: net.JoinHostPort("127.0.0.1", port),
+		selfAddr: net.JoinHostPort(self, port),
 		port:     port,
 		lookup:   lookup,
 		dial:     newInternalDialer().DialContext,
@@ -246,7 +254,24 @@ func (d *linkRelayDialer) dialNode(ctx context.Context, nodeID string) (net.Conn
 			break
 		}
 	}
+	if ctx.Err() == nil {
+		// No gateway reaches it: the route is stale (the worker left).
+		d.forget(nodeID)
+	}
 	return nil, fmt.Errorf("cluster link: no gateway could reach %s: %w", nodeID, errors.Join(errs...))
+}
+
+// forget drops nodeID's route. via only shrank when a gateway went, so
+// every worker an autoscaler ever replaced kept an entry (BYOC M1 review,
+// core P3 7); now a node's route goes when it is deleted
+// (Cluster.dropLinkPeer) or no gateway reaches it.
+func (d *linkRelayDialer) forget(nodeID string) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	delete(d.via, nodeID)
+	d.mu.Unlock()
 }
 
 // gatewayGone forgets the routes through gw and returns the nodes that

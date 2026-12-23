@@ -42,12 +42,46 @@ import (
 // LinkEntryInfo asks a gateway's entry for its view of the cell.
 const LinkEntryInfo = "info"
 
+// linkGatewayRefused starts every refusal a gateway's entry sends for its
+// own state, never for the orchestrator node behind it: it holds no
+// session to that node, or no view of the cell (its uplink is cut, say).
+// A worker reads it as "try another gateway" (linkEntryDialer.refused);
+// an older worker reads it as any other refusal.
+const linkGatewayRefused = "gateway: "
+
+const (
+	// linkEntryAvoidFor is how long a worker puts a gateway last for calls
+	// to a node after that gateway refused one for its own state.
+	linkEntryAvoidFor = 5 * time.Second
+	// linkEntryStickFor bounds how long a worker goes first to the gateway
+	// that last worked, so workers spread over the gateways again after
+	// one comes back or a new one starts.
+	linkEntryStickFor = 5 * time.Minute
+	// linkEntryTries bounds how many gateways one call to one node tries
+	// after gateway refusals (Agent.doControlPlaneBytes, info).
+	linkEntryTries = 3
+)
+
 var linkEntryRefusals = expvar.NewMap("aerolvm_cluster_link_entry_refusals_total")
+
+// errLinkEntryNoView is an entry's answer to "info" that names no
+// orchestrator node: an older gateway that lost its uplink sends it
+// instead of a refusal.
+var errLinkEntryNoView = errors.New("cluster link: the gateway's view names no orchestrator node")
+
+// gatewayRefusal reports whether err is a gateway's refusal for its own
+// state (linkGatewayRefused): the call never reached an orchestrator node,
+// and another gateway may carry it.
+func gatewayRefusal(err error) bool {
+	var r *LinkRefusedError
+	return errors.As(err, &r) && strings.HasPrefix(r.Reason, linkGatewayRefused)
+}
 
 // linkEntryGateway is what the entry needs from the gateway's link end.
 type linkEntryGateway interface {
 	openRaw(ctx context.Context, serverID, kind, arg string) (net.Conn, error)
 	Info() LinkInfo
+	Linked() []string
 }
 
 // openRaw opens a stream to serverID without reading its status line: the
@@ -122,11 +156,19 @@ func (e *LinkEntry) handle(conn net.Conn) {
 	}
 	switch h.kind {
 	case LinkEntryInfo:
+		// A gateway with no session has no current view: its last answers
+		// went with its sessions. Refusing sends the worker to a gateway
+		// that has one, instead of leaving it with nothing to call.
+		info := e.gw.Info()
+		if len(e.gw.Linked()) == 0 || len(info.Servers) == 0 {
+			e.refuse(conn, "no_view", fmt.Errorf("%sholds no session to the orchestrator", linkGatewayRefused))
+			return
+		}
 		_ = conn.SetWriteDeadline(time.Now().Add(linkSyncTimeout))
 		if _, err := io.WriteString(conn, "OK\n"); err != nil {
 			return
 		}
-		_ = writeLinkJSON(conn, e.gw.Info())
+		_ = writeLinkJSON(conn, info)
 	case LinkStreamCall:
 		if h.arg == "" {
 			e.refuse(conn, "header", errors.New("call names no orchestrator node"))
@@ -136,7 +178,7 @@ func (e *LinkEntry) handle(conn net.Conn) {
 		up, err := e.gw.openRaw(ctx, h.arg, LinkStreamCall, "")
 		cancel()
 		if err != nil {
-			e.refuse(conn, "not_linked", err)
+			e.refuse(conn, "not_linked", fmt.Errorf("%s%w", linkGatewayRefused, err))
 			return
 		}
 		linkSplice(conn, up)
@@ -159,45 +201,99 @@ type linkEntryDialer struct {
 	entries func() []string
 	dial    func(ctx context.Context, network, addr string) (net.Conn, error)
 	shuffle func([]string)
+	now     func() time.Time
 
-	mu   sync.Mutex
-	last string // the entry that worked last, tried first
+	mu sync.Mutex
+	// last is the entry that worked last, tried first until lastAt is
+	// linkEntryStickFor old.
+	last   string
+	lastAt time.Time
+	// avoid is each entry that refused a target (a node id, or "" for
+	// info) for its own state, until when it goes last for that target.
+	avoid map[linkEntryTarget]time.Time
 }
+
+type linkEntryTarget struct{ entry, target string }
 
 func newLinkEntryDialer(entries func() []string) *linkEntryDialer {
 	return &linkEntryDialer{
 		entries: entries,
 		dial:    newInternalDialer().DialContext,
 		shuffle: func(s []string) { rand.Shuffle(len(s), func(i, j int) { s[i], s[j] = s[j], s[i] }) },
+		now:     time.Now,
 	}
 }
 
-// order is the entries to try: the last one that worked, then the rest in
-// random order, so a worker spreads over the gateways until one works and
-// then sticks to it.
-func (d *linkEntryDialer) order() []string {
+// order is the entries to try for target: the last one that worked, then
+// the rest in random order, so a worker spreads over the gateways until
+// one works and then sticks to it for a while. An entry that refused
+// target lately goes last, tried only when every other one failed.
+func (d *linkEntryDialer) order(target string) []string {
 	all := slices.Clone(d.entries())
 	d.shuffle(all)
+	now := d.now()
 	d.mu.Lock()
 	last := d.last
+	if now.Sub(d.lastAt) > linkEntryStickFor {
+		last = ""
+	}
+	avoided := map[string]bool{}
+	for _, addr := range all {
+		if until, ok := d.avoid[linkEntryTarget{addr, target}]; ok && now.Before(until) {
+			avoided[addr] = true
+		}
+	}
 	d.mu.Unlock()
 	if i := slices.Index(all, last); i > 0 {
 		all[0], all[i] = all[i], all[0]
 	}
+	slices.SortStableFunc(all, func(a, b string) int {
+		switch {
+		case avoided[a] == avoided[b]:
+			return 0
+		case avoided[a]:
+			return 1
+		default:
+			return -1
+		}
+	})
 	return all
+}
+
+// refused records that entry refused target for its own state: it is no
+// longer the one to stick to, and goes last for target for a while.
+func (d *linkEntryDialer) refused(entry, target string) {
+	now := d.now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.last == entry {
+		d.last = ""
+	}
+	if d.avoid == nil {
+		d.avoid = map[linkEntryTarget]time.Time{}
+	}
+	for k, until := range d.avoid {
+		if !now.Before(until) {
+			delete(d.avoid, k)
+		}
+	}
+	d.avoid[linkEntryTarget{entry, target}] = now.Add(linkEntryAvoidFor)
 }
 
 // open connects to an entry and sends the header. It moves to the next
 // gateway only when the TCP connect fails: once the header is sent the
 // stream belongs to that gateway, and its status comes on the first Read.
-func (d *linkEntryDialer) open(ctx context.Context, kind, arg string) (net.Conn, error) {
+// A gateway's refusal for its own state is recorded there (refused), so
+// the caller's next try for the same target goes to another gateway.
+// entry is the gateway's entry address the stream went to.
+func (d *linkEntryDialer) open(ctx context.Context, kind, arg string) (conn net.Conn, entry string, err error) {
 	header, err := formatLinkHeader(kind, arg)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	entries := d.order()
+	entries := d.order(arg)
 	if len(entries) == 0 {
-		return nil, fmt.Errorf("%w: no live gateway to carry the call", ErrLinkNotLinked)
+		return nil, "", fmt.Errorf("%w: no live gateway to carry the call", ErrLinkNotLinked)
 	}
 	var errs []error
 	for _, addr := range entries {
@@ -219,25 +315,47 @@ func (d *linkEntryDialer) open(ctx context.Context, kind, arg string) (net.Conn,
 		}
 		_ = conn.SetWriteDeadline(time.Time{})
 		d.mu.Lock()
-		d.last = addr
+		if d.last != addr {
+			d.last, d.lastAt = addr, d.now()
+		}
 		d.mu.Unlock()
-		return &linkStreamConn{Conn: conn}, nil
+		return &linkStreamConn{Conn: conn, onRefused: func(r *LinkRefusedError) {
+			if strings.HasPrefix(r.Reason, linkGatewayRefused) {
+				d.refused(addr, arg)
+			}
+		}}, addr, nil
 	}
 	// Keep the dial error's type: callers treat a failed connect as a
 	// call that never left this node (neverReachedPeer).
-	return nil, errors.Join(errs...)
+	return nil, "", errors.Join(errs...)
 }
 
 // dialServer opens a call to the orchestrator node serverID.
 func (d *linkEntryDialer) dialServer(ctx context.Context, serverID string) (net.Conn, error) {
-	return d.open(ctx, LinkStreamCall, serverID)
+	conn, _, err := d.open(ctx, LinkStreamCall, serverID)
+	return conn, err
 }
 
-// info asks an entry for the gateway's view of the cell.
+// info asks an entry for the gateway's view of the cell. A gateway that
+// refuses for its own state, or answers with no orchestrator node (an
+// older gateway with its uplink cut), is put last and the next one asked:
+// a worker must not take an empty view while another gateway has one.
 func (d *linkEntryDialer) info(ctx context.Context) (LinkInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, linkSyncTimeout)
 	defer cancel()
-	conn, err := d.open(ctx, LinkEntryInfo, "")
+	var err error
+	for range linkEntryTries {
+		var info LinkInfo
+		info, err = d.infoOnce(ctx)
+		if err == nil || (!gatewayRefusal(err) && !errors.Is(err, errLinkEntryNoView)) {
+			return info, err
+		}
+	}
+	return LinkInfo{}, err
+}
+
+func (d *linkEntryDialer) infoOnce(ctx context.Context) (LinkInfo, error) {
+	conn, entry, err := d.open(ctx, LinkEntryInfo, "")
 	if err != nil {
 		return LinkInfo{}, err
 	}
@@ -247,6 +365,10 @@ func (d *linkEntryDialer) info(ctx context.Context) (LinkInfo, error) {
 	var info LinkInfo
 	if err := readLinkJSON(conn, &info); err != nil {
 		return LinkInfo{}, err
+	}
+	if len(info.Servers) == 0 {
+		d.refused(entry, "")
+		return LinkInfo{}, errLinkEntryNoView
 	}
 	return info, nil
 }

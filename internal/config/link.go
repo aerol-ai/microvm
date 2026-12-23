@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -41,16 +42,22 @@ const DefaultLinkEntryListenAddr = "0.0.0.0:7004"
 type OrchestratorFile struct {
 	// Endpoints are the orchestrator nodes' link addresses, host:port.
 	Endpoints []string `json:"endpoints"`
+	// Unknown names the file's fields this build does not know, sorted,
+	// for the reader to log. Not part of the file.
+	Unknown []string `json:"-"`
 }
 
 // ParseOrchestratorFile reads and checks an orchestrator file. A file that
 // does not parse, or lists no endpoint or a bad one, is refused, so a
 // reload keeps the last good file (ER6 item 3).
+//
+// A field this build does not know is skipped and named in Unknown: the
+// operator writes the file, and a newer operator's new field must not stop
+// an older gateway from booting. A misspelt "endpoints" is still refused,
+// as a file with no endpoints.
 func ParseOrchestratorFile(data []byte) (OrchestratorFile, error) {
 	var f OrchestratorFile
-	dec := json.NewDecoder(strings.NewReader(string(data)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&f); err != nil {
+	if err := json.Unmarshal(data, &f); err != nil {
 		return OrchestratorFile{}, fmt.Errorf("orchestrator file: %w", err)
 	}
 	eps, err := checkLinkEndpoints(f.Endpoints)
@@ -58,6 +65,15 @@ func ParseOrchestratorFile(data []byte) (OrchestratorFile, error) {
 		return OrchestratorFile{}, fmt.Errorf("orchestrator file: %w", err)
 	}
 	f.Endpoints = eps
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) == nil {
+		for k := range fields {
+			if !strings.EqualFold(k, "endpoints") {
+				f.Unknown = append(f.Unknown, k)
+			}
+		}
+		slices.Sort(f.Unknown)
+	}
 	return f, nil
 }
 
@@ -128,6 +144,12 @@ func (c Config) ServesSandboxRoutes() bool { return !c.ClusterNoSandboxRoutes }
 // TestLinkLanesBoundMatches keeps the two equal.
 const MaxLinkLanes = 16
 
+// orchestratorRemoteEnv reports SB_CLUSTER_ORCHESTRATOR=remote for the
+// cluster checks that run before loadLinkConfig, which refuses a bad value.
+func orchestratorRemoteEnv() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("SB_CLUSTER_ORCHESTRATOR")), "remote")
+}
+
 // loadLinkConfig reads the link settings after the node roles are known.
 func (cfg *Config) loadLinkConfig() error {
 	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("SB_CLUSTER_ORCHESTRATOR"))); v {
@@ -161,6 +183,20 @@ func (cfg *Config) loadLinkConfig() error {
 	return cfg.validateLinkConfig()
 }
 
+// linkPortTaken names the listener already on port, besides the link's
+// own (env): every listener listenerOnPort knows, plus the API port and the
+// join listener, which a link listener must not take either. Without them
+// SB_CLUSTER_LINK_LISTEN=0.0.0.0:7003 passed here and failed at bind.
+func (cfg *Config) linkPortTaken(port, env string) string {
+	if port == strconv.Itoa(cfg.APIPort) {
+		return "SB_API_PORT"
+	}
+	if _, p, err := net.SplitHostPort(cfg.ClusterJoinListenAddr); err == nil && p == port {
+		return "SB_CLUSTER_JOIN_LISTEN_ADDR"
+	}
+	return cfg.listenerOnPort(port, env)
+}
+
 func (cfg *Config) validateLinkConfig() error {
 	if cfg.ClusterLinkListenAddr != "" {
 		if !cfg.EnableCluster || !cfg.IsServer() {
@@ -170,7 +206,7 @@ func (cfg *Config) validateLinkConfig() error {
 		if err != nil {
 			return fmt.Errorf("SB_CLUSTER_LINK_LISTEN must be host:port, got %q", cfg.ClusterLinkListenAddr)
 		}
-		if other := cfg.listenerOnPort(port, "SB_CLUSTER_LINK_LISTEN"); other != "" {
+		if other := cfg.linkPortTaken(port, "SB_CLUSTER_LINK_LISTEN"); other != "" {
 			return fmt.Errorf("SB_CLUSTER_LINK_LISTEN %q uses the port of %s; give it a port of its own", cfg.ClusterLinkListenAddr, other)
 		}
 	}
@@ -226,7 +262,7 @@ func (cfg *Config) validateLinkConfig() error {
 		return fmt.Errorf("SB_CLUSTER_LINK_ENTRY_LISTEN must be host:port with a fixed port, got %q", cfg.ClusterLinkEntryListenAddr)
 	}
 	if cfg.IsIngress() {
-		if other := cfg.listenerOnPort(cfg.LinkEntryPort(), "SB_CLUSTER_LINK_ENTRY_LISTEN"); other != "" {
+		if other := cfg.linkPortTaken(cfg.LinkEntryPort(), "SB_CLUSTER_LINK_ENTRY_LISTEN"); other != "" {
 			return fmt.Errorf("SB_CLUSTER_LINK_ENTRY_LISTEN %q uses the port of %s; give it a port of its own", cfg.ClusterLinkEntryListenAddr, other)
 		}
 		// A gateway holds the link, so it must know where to dial.
