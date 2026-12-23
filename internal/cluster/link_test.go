@@ -344,20 +344,46 @@ func TestLinkStreamRefusals(t *testing.T) {
 		return refused.Reason
 	}
 
-	if got := refusal("bogus", ""); !strings.Contains(got, "unknown stream kind bogus") {
+	// A refused stream gives its one slot back just after its reason is
+	// sent, so the next stream can still meet the cap and hear "busy".
+	// Where the test wants another reason, it asks again.
+	notBusy := func(kind, arg string) string {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			got := refusal(kind, arg)
+			if !strings.HasPrefix(got, "busy") || time.Now().After(deadline) {
+				return got
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	if got := notBusy("bogus", ""); !strings.Contains(got, "unknown stream kind bogus") {
 		t.Fatalf("unknown kind reason = %q", got)
 	}
-	if got := refusal(LinkStreamRelay, "dead-worker"); got != "worker dead-worker is not alive second line" {
+	if got := notBusy(LinkStreamRelay, "dead-worker"); got != "worker dead-worker is not alive second line" {
 		t.Fatalf("handler reason = %q, want it on one line", got)
 	}
 
 	// The one slot is taken by a held stream; the next is refused as
-	// busy. A refused stream gives its slot back just after its reason
-	// is sent, so wait for that first.
-	time.Sleep(100 * time.Millisecond)
-	held, err := srv.Open(context.Background(), "gw-1", LinkStreamRelay, "w")
-	if err != nil {
-		t.Fatal(err)
+	// busy. The held stream is confirmed (asked again while the last
+	// refusal still holds the slot), so it holds the slot for sure.
+	var held net.Conn
+	for deadline := time.Now().Add(5 * time.Second); held == nil; {
+		c, err := srv.Open(context.Background(), "gw-1", LinkStreamRelay, "w")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.(*linkStreamConn).confirm(context.Background()); err != nil {
+			_ = c.Close()
+			if time.Now().After(deadline) {
+				t.Fatalf("held stream: %v", err)
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		held = c
 	}
 	defer held.Close()
 	select {
