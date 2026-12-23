@@ -1082,7 +1082,7 @@ func (c *Cluster) Join(ctx context.Context, req JoinRequest, source netip.Addr) 
 	if req.Remote {
 		c.remoteJoinAnswer(&out)
 	}
-	c.addJoinPAT(&out, admitted.Node.IsServer())
+	c.addJoinPAT(&out, admitted.Node.IsServer(), req.Remote)
 	if c.logger != nil {
 		c.logger.Info("cluster: node joined", "node_id", nodeID, "role", out.Role, "token_id", tok.ID,
 			"source", source.String(), "replay", admitted.Replay, "replaced_deny", admitted.ReplacedDeny)

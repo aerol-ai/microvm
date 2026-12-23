@@ -108,7 +108,7 @@ func (c *Cluster) JoinByCert(ctx context.Context, leaf *x509.Certificate, req Jo
 	if req.Remote {
 		c.remoteJoinAnswer(&out)
 	}
-	c.addJoinPAT(&out, admitted.Node.IsServer())
+	c.addJoinPAT(&out, admitted.Node.IsServer(), req.Remote)
 	if c.logger != nil {
 		c.logger.Info("cluster: node joined by certificate", "node_id", nodeID, "role", out.Role,
 			"source", source.String(), "replay", admitted.Replay, "replaced_deny", admitted.ReplacedDeny)

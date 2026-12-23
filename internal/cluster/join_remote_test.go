@@ -105,7 +105,7 @@ func TestJoinRemoteNode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("remote join: %v", err)
 	}
-	if out.GossipKey != "" || out.BootstrapPeers == nil || len(out.BootstrapPeers) != 0 || out.CAKey != "" || out.NodeCert == "" {
+	if out.GossipKey != "" || out.BootstrapPeers == nil || len(out.BootstrapPeers) != 0 || out.CAKey != "" || out.NodeCert == "" || out.PATToken != "" {
 		t.Fatalf("remote answer carries this side's gossip settings or lacks a cert: %+v", out)
 	}
 	if !slices.Equal(out.LinkEndpoints, endpoints) || len(out.DialBack) != 0 {
