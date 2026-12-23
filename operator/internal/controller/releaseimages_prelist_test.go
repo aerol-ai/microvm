@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -13,6 +14,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
@@ -756,6 +759,67 @@ func TestPreListRolloutEndsWhilePinningIsOff(t *testing.T) {
 	}
 	if ranDigests(got, testRegistry, "v0.7.3") != nil {
 		t.Fatalf("digests saved for v0.7.3 from its moved tag")
+	}
+}
+
+// Review round 7: the "no rollout in status" row of preListRolloutTarget's
+// list is reached only by a status edit or restore. A leader that cannot
+// be reached, then one that answers with no rollout (a new leader not
+// caught up), leaves status.rollout as it was, so the exception of an
+// upgrade still under way stays. When the leader shows that rollout open
+// again, its target pins once its tag can be read, and the node whose
+// turn it is gets its pod.
+func TestLeaderBlipKeepsThePreListRollout(t *testing.T) {
+	c := bootstrapped(testCluster())
+	c.Spec.Version = "v0.7.2"
+	r, api, cl := clusterRig(t, c)
+	reconcileCluster(t, r)
+	serveVersion(t, cl, "v0.7.2")
+	reconcileCluster(t, r)
+	updateCluster(t, cl, func(c *v1.AerolCluster) { c.Spec.Version = "v0.7.3" })
+	reconcileCluster(t, r)
+	api.rollout = &upgradewire.Rollout{ID: "r1", State: upgradewire.StateRunning, Direction: upgradewire.DirectionUpgrade,
+		TargetVersion: "v0.7.3", PreviousVersion: "v0.7.2", Nodes: []upgradewire.RolloutNode{
+			{NodeID: "prod-server-1", State: upgradewire.NodeUpgrading, Operator: true},
+		}}
+	reconcileCluster(t, r)
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.2", "")
+	clk := newTestClock()
+	pins := &ImagePins{Resolver: res, Verifier: &fakeVerifier{noList: map[string]bool{"v0.7.2": true, "v0.7.3": true}}, Now: clk.now}
+	r.Pins = pins
+	if got := reconcileCluster(t, r); got.Status.RanBeforePinning.RolloutID != "r1" {
+		t.Fatalf("ranBeforePinning = %+v, want rollout r1", got.Status.RanBeforePinning)
+	}
+
+	// The leader is down for two passes (the pass fails, nothing is
+	// saved), then answers with no rollout for two more.
+	api.rolloutErr = errors.New("leader down")
+	for range 2 {
+		_, _ = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "prod"}})
+	}
+	api.rolloutErr = nil
+	open := api.rollout
+	api.rollout = nil
+	reconcileCluster(t, r)
+	got := reconcileCluster(t, r)
+	if got.Status.Rollout == nil || got.Status.Rollout.ID != "r1" || got.Status.Rollout.State != upgradewire.StateRunning {
+		t.Fatalf("a leader with no rollout changed status.rollout: %+v", got.Status.Rollout)
+	}
+	if seen := got.Status.RanBeforePinning; seen.RolloutID != "r1" || seen.RolloutTarget != "v0.7.3" {
+		t.Fatalf("a leader blip ended the exception: %+v", seen)
+	}
+
+	api.rollout = open
+	res.tag(testRegistry, "v0.7.3", "")
+	clk.add(time.Hour) // past the failed pin's retry wait
+	reconcileCluster(t, r)
+	got = reconcileCluster(t, r)
+	if rec := releaseRecord(got, "v0.7.3"); rec == nil || !pins.recordUsable(got, rec) {
+		t.Fatalf("after the blip, the open upgrade's target is not pinned: %+v; conditions %+v", rec, got.Status.Conditions)
+	}
+	if (&NodeReconciler{Pins: pins}).awaitsDigests(got, "v0.7.3") {
+		t.Fatal("the node whose turn it is still waits for digests")
 	}
 }
 
