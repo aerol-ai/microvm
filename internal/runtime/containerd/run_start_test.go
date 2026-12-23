@@ -9,8 +9,11 @@ import (
 	cntr "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/events"
 	"github.com/containerd/containerd/v2/core/runtime"
+	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/containerd/v2/pkg/protobuf"
 	"github.com/containerd/typeurl/v2"
+
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // TestStartReportsTheRunStart: a start that makes a new task reports when,
@@ -50,6 +53,52 @@ func TestStartReportsTheRunStart(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCreateReportsTheRunStart: a create reports its first run's start
+// too. A cold container is named after the sandbox ID, so a destroyed
+// sandbox's container and a new one of the same ID share the name, and the
+// old one's late exit or removal is told apart only by time (#1890,
+// internal/service/run_starts.go). The start is read once the new container
+// exists, so after the old one of that name was removed, and before the
+// task is made.
+func TestCreateReportsTheRunStart(t *testing.T) {
+	stubToolboxProbe(t)
+	tr := newFakeTransport()
+	var made, taskMade time.Time
+	tr.newContainerFn = func(_ context.Context, id string, _ ...cntr.NewContainerOpts) (cntr.Container, error) {
+		c := &fakeContainer{id: id}
+		tr.mu.Lock()
+		tr.containers[id] = c
+		tr.mu.Unlock()
+		made = time.Now()
+		return &taskTimedContainer{fakeContainer: c, made: &taskMade}, nil
+	}
+	d := newTestDriver(t)
+	d.SetClient(NewTestClient("aerolvm", tr))
+	state, err := d.Create(context.Background(), models.CreateSandboxRequest{
+		Image: "alpine:3.20", ContainerCommand: []string{"sleep"},
+	}, "sb-run-create", "tok", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.StartedAt.IsZero() || state.StartedAt.Before(made) || state.StartedAt.After(taskMade) {
+		t.Fatalf("StartedAt = %v, want after the container was made (%v) and before its task (%v)", state.StartedAt, made, taskMade)
+	}
+	if state.StartedAt.Location() != time.UTC {
+		t.Fatalf("StartedAt %v is not UTC", state.StartedAt)
+	}
+}
+
+// taskTimedContainer notes when its task is made.
+type taskTimedContainer struct {
+	*fakeContainer
+	made *time.Time
+}
+
+func (c *taskTimedContainer) NewTask(ctx context.Context, creator cio.Creator, opts ...cntr.NewTaskOpts) (cntr.Task, error) {
+	*c.made = time.Now()
+	return c.fakeContainer.NewTask(ctx, creator, opts...)
 }
 
 // TestExitIsStampedWhenItHappened: a TaskExit is stamped with the shim's

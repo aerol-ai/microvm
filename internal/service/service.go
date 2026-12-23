@@ -977,6 +977,10 @@ type Service struct {
 	// the row removal, which is the window a concurrent audit resolve lands
 	// in. See deleteSandboxRowAndFenceAudit.
 	testDuringSandboxRowDelete func()
+	// testAfterSandboxRowDelete runs once a path has deleted a sandbox's
+	// row, before the rest of its cleanup: the window a create of the same
+	// id lands in (forgetRunStartOf). Nil in production.
+	testAfterSandboxRowDelete func(id string)
 	// testAfterTemplateGCList runs after ListGCEligibleTemplates succeeds in
 	// runTemplateGC so IsTemplateReferenced / VMM-ref failure arms can be
 	// forced. Nil in production.
@@ -1855,6 +1859,7 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 			return err
 		}
 	}
+	runStart := s.runStartOfRow(sandbox.ID)
 	if err := s.deleteSandboxRowAndFenceAudit(ctx, sandbox.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
@@ -1870,7 +1875,9 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 			// whose destroy succeeds. Until then it runs uncounted: a VM that
 			// never stops keeps the host undercounted by one sandbox. That is
 			// the lesser error: the sweep releases no slot, so one kept here
-			// would stay held after the runtime is gone too.
+			// would stay held after the runtime is gone too. The run start
+			// goes with the row for the same reason.
+			s.forgetRunStartOf(sandbox.ID, runStart)
 			s.releaseSlot(sandbox)
 			return err
 		}
@@ -1881,7 +1888,7 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 	s.forgetWakeFlight(sandbox.ID)
 	s.invalidateWarm(sandbox.ID)
 	s.forgetNetstatsActivity(sandbox.ID)
-	s.runStarts.forget(sandbox.ID)
+	s.forgetRunStartOf(sandbox.ID, runStart)
 	s.conversions.forget(sandbox.ID)
 	s.releaseSlot(sandbox)
 	if !s.isWasmSandbox(sandbox) {
@@ -3096,10 +3103,16 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 			createCtx = runtime.WithAddressObserver(ctx, early)
 		}
 	}
+	// runStart is when the runtime says this create's run began, noted once
+	// the create returns.
+	var runStart time.Time
 	rollbackDestroy := func(partial *models.Sandbox) {
 		if partial == nil {
 			return
 		}
+		// The run is gone with its container: take back its start, unless a
+		// later start replaced it.
+		s.runStarts.forgetIf(sandboxID, runStart)
 		_ = waitEgress()
 		partial.Runtime = chosenRuntime
 		partial.Engine = chosenEngine
@@ -3170,6 +3183,13 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	if state.AdoptedParkID != "" {
 		scaleobs.MarkWarmStart(ctx)
 	}
+	// This lifetime's first run starts here. A die, stop or destroy event of
+	// an earlier lifetime of the ID, still queued, would read this create's
+	// row once it is written: it is told apart from now on (run_starts.go,
+	// #1890). Before the row, so no event can see the row without it.
+	// Boot path: one map write under a mutex; no I/O.
+	runStart = state.StartedAt
+	s.noteRunStart(sandboxID, runStart)
 	if gatewayMode {
 		cr, ok := runtime.AsContainerRuntime(ociRt)
 		attachSB := &models.Sandbox{ID: sandboxID, ContainerID: state.ContainerID, ContainerIP: state.ContainerIP, Runtime: chosenRuntime, Engine: chosenEngine,
@@ -5114,6 +5134,7 @@ func (s *Service) destroySandboxLocked(ctx context.Context, id string) error {
 	// The helper keeps returning the error on purpose — audit_ownership_lease_test
 	// asserts that, and the fence must still run — so tolerance belongs at the
 	// call site, matching the other callers of this helper.
+	runStart := s.runStartOfRow(id)
 	if err := s.deleteSandboxRowAndFenceAudit(ctx, id); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
@@ -5124,7 +5145,7 @@ func (s *Service) destroySandboxLocked(ctx context.Context, id string) error {
 	s.forgetWakeFlight(id)
 	s.invalidateWarm(id)
 	s.forgetNetstatsActivity(id)
-	s.runStarts.forget(id)
+	s.forgetRunStartOf(id, runStart)
 	s.conversions.forget(id)
 	// After the row delete: a create of the id that admitted since holds
 	// the slot for its own lifetime, and keeps it (admission_rows.go).
@@ -5167,6 +5188,9 @@ func (s *Service) deleteSandboxRowAndFenceAudit(ctx context.Context, sandboxID s
 	s.invalidateAuditOwnershipLease(sandboxID)
 	if err == nil || errors.Is(err, store.ErrNotFound) {
 		s.closeUsageMetrics(sandboxID)
+	}
+	if err == nil {
+		s.afterSandboxRowDelete(sandboxID)
 	}
 	return err
 }
@@ -8073,6 +8097,7 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			// with status "started" sitting in sandboxes would make every
 			// sweep skip this image, leaking layers across reconcile cycles
 			// until something else changed.
+			runStart := s.runStartOfRow(sandbox.ID)
 			if err := s.deleteSandboxRowAndFenceAudit(ctx, sandbox.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
 			}
@@ -8080,7 +8105,7 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			s.forgetWakeFlight(sandbox.ID)
 			s.invalidateWarm(sandbox.ID)
 			s.forgetNetstatsActivity(sandbox.ID)
-			s.runStarts.forget(sandbox.ID)
+			s.forgetRunStartOf(sandbox.ID, runStart)
 			s.conversions.forget(sandbox.ID)
 			// Again for a request that read the row before it went.
 			s.endToolboxCalls(sandbox.ID, toolboxEndGone, "runtime gone")
