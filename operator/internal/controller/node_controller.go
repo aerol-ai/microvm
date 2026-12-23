@@ -120,6 +120,10 @@ type NodeReconciler struct {
 	// started before it comes back for the result (defaultEvacuateWait
 	// when zero).
 	EvacuateWait time.Duration
+	// Pins is the cluster controller's digest pinning (releaseimages.go):
+	// set, no pod is made or swapped to a version before its release
+	// images are pinned. Nil runs tags.
+	Pins *ImagePins
 
 	evacOnce sync.Once
 	evacs    *evacuations
@@ -248,7 +252,12 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res c
 		return r.createPod(ctx, &c, &n, api)
 	}
 	pulling := false
-	if want := n.Annotations[AnnotationAgentVersion]; want != "" {
+	if want := n.Annotations[AnnotationAgentVersion]; want != "" && r.awaitsDigests(&c, want) {
+		// No swap to an image the operator has not pinned by digest
+		// (releaseimages.go): the cluster controller pins it, and this
+		// node is polled meanwhile, as for a pull.
+		pulling = true
+	} else if want != "" {
 		// The node's upgrade pre-step first (upgrade_prepare.go), polled
 		// as the pull is while it runs.
 		pulling = r.upgradePrepare(ctx, &c, &n, pod, want, api)
@@ -387,6 +396,14 @@ func (r *NodeReconciler) createPod(ctx context.Context, c *v1.AerolCluster, n *v
 	version := newNodeVersion(c)
 	if v := n.Annotations[AnnotationAgentVersion]; v != "" {
 		version = v
+	}
+	if r.awaitsDigests(c, version) {
+		// Fail closed (releaseimages.go): no pod names a release image the
+		// operator has not pinned by digest. This controller does not watch
+		// the AerolCluster, and a new cluster's first nodes are made in the
+		// pass that pins: polled, so they wait seconds, not a resync.
+		r.setState(n, v1.StatePending, "waiting for the operator to pin "+version+"'s release images by digest (AerolCluster condition "+CondImagesPinned+")")
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 	in := StampInput{Cluster: c, Node: n, Namespace: ns, Version: version, Bootstrap: bootstrap, Maintenance: maint,
 		JoinURL: r.JoinURL, JoinCA: joinCA}
@@ -870,16 +887,16 @@ func lastExit(cs corev1.ContainerStatus) string {
 // The swap is done once the kubelet reports a new image ID (eng review
 // SC-1); the leader marks the node done once it reports the new version.
 func (r *NodeReconciler) swapAgent(ctx context.Context, c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod, version string) error {
-	want := ReleaseImage(c.Spec.Images.Registry, "aerolvm", version)
+	want := clusterImage(c, "aerolvm", version)
 	i := containerIndex(pod.Spec.Containers, AgentContainer)
-	if i < 0 || pod.Spec.Containers[i].Image == want {
+	if i < 0 || sameRelease(pod.Spec.Containers[i].Image, want) {
 		return nil
 	}
 	_, oldID := containerImage(pod, AgentContainer)
 	patch := client.MergeFrom(pod.DeepCopy())
 	pod.Spec.Containers[i].Image = want
 	if j := containerIndex(pod.Spec.Containers, "edge"); j >= 0 {
-		pod.Spec.Containers[j].Image = ReleaseImage(c.Spec.Images.Registry, "aerolvm-edge", version)
+		pod.Spec.Containers[j].Image = clusterImage(c, "aerolvm-edge", version)
 	}
 	// The egress gateway is sandboxd's own image too (sandboxd
 	// egress-gateway): left behind, it never got a release's fixes, and

@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"sort"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/release"
 )
 
 // Public routes. All of them need fleet.admin and are audited.
@@ -148,6 +150,38 @@ type ApplyRequest struct {
 	// field it does not know and upgrades exactly as it did, where the
 	// same names in Files would be refused as unknown files.
 	FirecrackerFiles map[string]string `json:"firecracker_files,omitempty"`
+	// SignedChecksums are the release's checksums.txt and its signature
+	// by SHA-256 (CheckSignedChecksums): the files a node upgrade checks
+	// before it trusts any hash in Files (internal/nodeupgrade), carried
+	// as the files are so a node with no route to the release URL gets
+	// them. A field of their own for the reason FirecrackerFiles has one:
+	// a leader or node from before them ignores it.
+	SignedChecksums map[string]string `json:"signed_checksums,omitempty"`
+}
+
+// CheckSignedChecksums checks a SignedChecksums map: empty, or exactly
+// checksums.txt and checksums.txt.sig, each by a lower-case hex SHA-256.
+func CheckSignedChecksums(files map[string]string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	for _, name := range sortedNames(files) {
+		if name != release.ChecksumsName && name != release.ChecksumsSigName {
+			return fmt.Errorf("signed_checksums: %q is not %s or %s", name, release.ChecksumsName, release.ChecksumsSigName)
+		}
+		if !SHA256Re.MatchString(files[name]) {
+			return fmt.Errorf("signed_checksums[%s]: %q is not 64 lower-case hex digits", name, files[name])
+		}
+	}
+	if len(files) != 2 {
+		return fmt.Errorf("signed_checksums names one of %s and %s: the two go together", release.ChecksumsName, release.ChecksumsSigName)
+	}
+	return nil
+}
+
+// IsSignedChecksumsFile says name is checksums.txt or its signature.
+func IsSignedChecksumsFile(name string) bool {
+	return name == release.ChecksumsName || name == release.ChecksumsSigName
 }
 
 // FirecrackerFileRe is a FirecrackerFiles name: firecracker, jailer, the
@@ -369,6 +403,9 @@ type NodeUpgradeRequest struct {
 	// ApplyRequest.FirecrackerFiles: a node too old to know them ignores
 	// the field and upgrades as it did.
 	FirecrackerFiles map[string]string `json:"firecracker_files,omitempty"`
+	// SignedChecksums are as in ApplyRequest.SignedChecksums; with source
+	// upload they are uploaded like the files.
+	SignedChecksums map[string]string `json:"signed_checksums,omitempty"`
 }
 
 // NodeUpgradeResponse is one local upgrade operation.

@@ -64,7 +64,10 @@ aerolvm upgrade apply <version-the-build-reports> --from ./dist --allow-unversio
 
 `--from` uploads the files to the cluster, which hands them to the nodes;
 the nodes need no internet access. `--allow-unversioned` lets a build whose
-version is not a release tag through. To try it on one canary worker
+version is not a release tag through. A dev build has no release signature,
+so each node needs `SB_UPGRADE_ALLOW_UNSIGNED=true` in
+`/etc/sandboxd/sandboxd.env` first (no restart needed); without it the node
+refuses the files and changes nothing. To try it on one canary worker
 first, add `--pause-after 1`; `aerolvm upgrade resume` goes on.
 
 ## Existing sandboxes do not pick up the change

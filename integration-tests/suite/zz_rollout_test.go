@@ -91,7 +91,33 @@ func requireRolloutLive(t *testing.T) (*harness.Client, *harness.IntegrationTarg
 	if targets == nil {
 		t.Skip("AEROL_INTEGRATION_TARGETS not set (run via integration-tests/run.sh)")
 	}
+	allowUnsignedUpgrades(t, targets)
 	return client(t), targets
+}
+
+// unsignedUpgradesAllowed is set once every node takes unsigned builds.
+var unsignedUpgradesAllowed bool
+
+// allowUnsignedUpgrades lets every node install this tree's dev builds:
+// they carry no release signature, and a node refuses an upgrade the
+// release key did not sign (internal/nodeupgrade/signature.go). The
+// switch is SB_UPGRADE_ALLOW_UNSIGNED=true in an env file the upgrader
+// reads when it starts (nodeupgrade.NodeEnvFiles), so nothing restarts. A
+// node setting, as no API request can turn the check off. It goes in
+// local.env, never sandboxd.env or cluster.env (harness.WithNodeEnv says
+// why), and the nodes keep it: they are the run's own.
+func allowUnsignedUpgrades(t *testing.T, targets *harness.IntegrationTargets) {
+	t.Helper()
+	if unsignedUpgradesAllowed || targets == nil {
+		return
+	}
+	const line, file = "SB_UPGRADE_ALLOW_UNSIGNED=true", "/etc/sandboxd/local.env"
+	for _, n := range targets.Nodes {
+		if _, ok := harness.SSHTarget(n); ok {
+			sshRoot(t, n, "grep -qx '"+line+"' "+file+" 2>/dev/null || echo '"+line+"' >> "+file)
+		}
+	}
+	unsignedUpgradesAllowed = true
 }
 
 // requirePrevious skips a case whose setup an earlier case did not finish.

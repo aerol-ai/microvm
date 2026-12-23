@@ -200,7 +200,7 @@ upgrade() {
   "$stage/sandboxd_linux_amd64" upgrade node "$want" --from "$stage" \
     --sha256 "sandboxd_linux_amd64=$(sum sandboxd_linux_amd64)" \
     --sha256 "toolboxd_linux_amd64=$(sum toolboxd_linux_amd64)" \
-    --allow-unversioned -o json 2>>"$stage/upgrade.err"
+    --allow-unversioned --allow-unsigned -o json 2>>"$stage/upgrade.err"
 }
 case "$phase" in
 before)

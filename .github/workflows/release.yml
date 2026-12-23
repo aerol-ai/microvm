@@ -15,8 +15,9 @@ jobs:
   # window every new install gets a 404, and a failed build leaves it that way.
   # RELEASING.md publishes with --latest=false. This job covers a release
   # published with --latest anyway: it points latest back at the previous
-  # stable release, and the release job moves it forward once the files are
-  # attached. A prerelease is never latest, so for one this is a no-op.
+  # stable release, and mark-latest moves it forward once the files and the
+  # release key's signatures are attached. A prerelease is never latest, so
+  # for one this is a no-op.
   hold-latest:
     name: Keep the previous release as latest
     runs-on: ubuntu-latest
@@ -576,6 +577,14 @@ jobs:
       contents: read
       id-token: write
       packages: write
+    # Each image's digest, under the name the operator looks it up by (the
+    # repository's last part), for sign-release's signed image list.
+    outputs:
+      aerolvm: ${{ steps.digests.outputs.aerolvm }}
+      aerolvm-runtime: ${{ steps.digests.outputs.aerolvm-runtime }}
+      aerolvm-edge: ${{ steps.digests.outputs.aerolvm-edge }}
+      aerolvm-operator: ${{ steps.digests.outputs.aerolvm-operator }}
+      aerolvm-netprobe: ${{ steps.digests.outputs.aerolvm-netprobe }}
     env:
       VERSION: ${{ github.event.release.tag_name }}
       REGISTRY: ghcr.io/aerol-ai
@@ -633,8 +642,16 @@ jobs:
       - name: Build and push
         run: scripts/build-images.sh --dist dist --version "$VERSION" --registry "$REGISTRY" --push --metadata-dir image-meta
 
+      # The newest installer (v4.1.4) installs cosign v3.1.5 unless told
+      # otherwise, and v3.1.6 fixes GHSA-2x42-5f92-cm4x, GHSA-vv3j-mww7-7h5p,
+      # GHSA-m887-h3mp-ww97 and GHSA-8984-84r5-8mvx. The installer checks
+      # the version asked for against sigstore's signatures, with its own
+      # hash-pinned v3.1.5, before it installs it. Drop cosign-release once
+      # an installer release defaults to v3.1.6 or later.
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
 
       - name: Sign
         run: |
@@ -681,6 +698,19 @@ jobs:
           subject-digest: ${{ env.NETPROBE_DIGEST }}
           push-to-registry: true
 
+      # Another job reads these digests only through job outputs. Last, so
+      # the signed list names only images signed and attested above.
+      - name: Hand the image digests to sign-release
+        id: digests
+        run: |
+          {
+            echo "aerolvm=$AEROLVM_DIGEST"
+            echo "aerolvm-runtime=$RUNTIME_DIGEST"
+            echo "aerolvm-edge=$EDGE_DIGEST"
+            echo "aerolvm-operator=$OPERATOR_DIGEST"
+            echo "aerolvm-netprobe=$NETPROBE_DIGEST"
+          } >> "$GITHUB_OUTPUT"
+
   # The Helm chart as an OCI artifact, ghcr.io/aerol-ai/charts/aerolvm, so
   # an install is `helm install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm
   # --version 1.2.3` with no clone. It waits for the images: a chart that
@@ -689,9 +719,13 @@ jobs:
   # appVersion is set to the tag at packaging, so the published chart always
   # runs its own release's images, even when Chart.yaml lags (v0.7.2 and
   # v0.7.3 shipped Chart.yaml on v0.7.1). Signed and attested like the images.
+  # It names the images by digest too (values.yaml image.digests), and it
+  # waits for the release key's signatures: the operator it installs checks
+  # the release's signed image list before it runs anything, and before
+  # attach-release-signatures there is none.
   chart:
     name: Helm chart
-    needs: [images, sign-rootd]
+    needs: [images, sign-rootd, attach-release-signatures]
     runs-on: ubuntu-latest
     permissions:
       attestations: write
@@ -726,6 +760,43 @@ jobs:
           grep -qx 'privilegeMode: single' charts/aerolvm/values.yaml
           echo "::warning::this release's aerolvm-rootd is unsigned, so its chart's default privilegeMode is single, not auto"
 
+      # The digests the images job pushed and signed, which the signed image
+      # list names too, so the published chart runs its images by digest:
+      # the operator's above all, which nothing else pins. The chart uses
+      # them only for ghcr.io/aerol-ai and its own tag (_helpers.tpl).
+      - name: Write the image digests into the chart
+        env:
+          AEROLVM_DIGEST: ${{ needs.images.outputs.aerolvm }}
+          RUNTIME_DIGEST: ${{ needs.images.outputs.aerolvm-runtime }}
+          EDGE_DIGEST: ${{ needs.images.outputs.aerolvm-edge }}
+          OPERATOR_DIGEST: ${{ needs.images.outputs.aerolvm-operator }}
+          NETPROBE_DIGEST: ${{ needs.images.outputs.aerolvm-netprobe }}
+        run: |
+          for d in "$AEROLVM_DIGEST" "$RUNTIME_DIGEST" "$EDGE_DIGEST" "$OPERATOR_DIGEST" "$NETPROBE_DIGEST"; do
+            if [[ ! "$d" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::the images job handed an image digest that is not sha256:<64 hex>: '$d'"
+              exit 1
+            fi
+          done
+          if [[ "$(grep -cx '  digests: {}' charts/aerolvm/values.yaml)" != 1 ]]; then
+            echo "::error::charts/aerolvm/values.yaml must have exactly one line '  digests: {}' (image.digests) for this step to fill"
+            exit 1
+          fi
+          awk '
+            $0 == "  digests: {}" {
+              print "  digests:"
+              print "    aerolvm: " ENVIRON["AEROLVM_DIGEST"]
+              print "    aerolvm-runtime: " ENVIRON["RUNTIME_DIGEST"]
+              print "    aerolvm-edge: " ENVIRON["EDGE_DIGEST"]
+              print "    aerolvm-operator: " ENVIRON["OPERATOR_DIGEST"]
+              print "    aerolvm-netprobe: " ENVIRON["NETPROBE_DIGEST"]
+              next
+            }
+            { print }
+          ' charts/aerolvm/values.yaml > values.stamped
+          mv values.stamped charts/aerolvm/values.yaml
+          grep -qx "    aerolvm-operator: $OPERATOR_DIGEST" charts/aerolvm/values.yaml
+
       - name: Package and push
         env:
           GHCR_USER: ${{ github.actor }}
@@ -750,8 +821,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The same cosign as the images job (see there).
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
 
       - name: Sign
         run: cosign sign --yes "$CHART_REPO/aerolvm@$CHART_DIGEST"
@@ -1079,6 +1153,19 @@ jobs:
           cd dist
           sha256sum * > checksums.txt
 
+      # sign-release signs this copy, the one this job made, after it checks
+      # the release serves the same bytes: anyone who can write the release
+      # could swap its checksums.txt while the release environment waits for
+      # its reviewer, and that is refused, not signed. Not named dist-*: the
+      # release job takes those into checksums.txt.
+      - name: Hand checksums.txt to sign-release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-checksums
+          path: dist/checksums.txt
+          if-no-files-found: error
+          overwrite: true
+
       - name: Attest release artifacts
         id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -1096,9 +1183,9 @@ jobs:
 
       # The publish step below appends GitHub's list of merged pull requests
       # (## What's Changed) to the body, and does so before it uploads. A
-      # re-run after a failed upload or a failed "Mark the release as latest"
-      # would append it a second time. So this cuts the body at its first line
-      # starting "## What's Changed", as the docs changelog does
+      # re-run after a failed upload would append it a second time. So this
+      # cuts the body at its first line starting "## What's Changed", as the
+      # docs changelog does
       # (docs/src/utils/release-notes.mjs splitNotes), and drops the blank
       # lines left at its end. A release with no merged pull requests gets no
       # heading, only a closing "**Full Changelog**: .../compare/..." line, so
@@ -1195,11 +1282,217 @@ jobs:
           # without it, v3.0.5 replaces the release body.
           append_body: true
           files: dist/*
-          # Latest moves only in the next step, once every file is attached.
+          # Latest moves only in mark-latest, once every file and the
+          # release key's signatures are attached.
           make_latest: "false"
 
-      # Only the newest stable release becomes latest, so re-running this
-      # workflow for an older tag never moves /releases/latest backwards.
+  # The release key's signature on checksums.txt and on the list of this
+  # release's image digests (internal/releasesig; cmd/aerolvm-release-sign;
+  # plans/managed-sandbox-plane.md Phase 0 G9). A node upgrade takes its
+  # file hashes from checksums.txt and the Kubernetes operator runs only the
+  # digests the list names, and each checks the signature against the keys
+  # built into it (internal/rootswap/release-keys.pub) first, so a mirror or
+  # a GitHub account that swaps a file cannot sign the swap. Same key,
+  # secret and environment as sign-rootd, under the same rules: only the
+  # signing step reads the key, the signer is built from the tag with no
+  # restored cache before the key exists, it runs nothing else, and the key
+  # file goes in an always() step. It signs the checksums.txt the release
+  # job made, once the release serves those same bytes, so it runs after
+  # that job, and the `release` environment asks its reviewer a second time
+  # here. It never gets a token that can write the release:
+  # attach-release-signatures uploads the files.
+  sign-release:
+    name: Sign checksums.txt and the image list
+    needs: [release, images]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    # "true" when the three files are signed, for attach-release-signatures.
+    outputs:
+      signed: ${{ steps.signed.outputs.signed }}
+    env:
+      VERSION: ${{ github.event.release.tag_name }}
+      # Whether the secret is set, never its value.
+      HAVE_RELEASE_SIGNING_KEY: ${{ secrets.AEROLVM_ROOTD_SIGNING_KEY != '' }}
+      AEROLVM_DIGEST: ${{ needs.images.outputs.aerolvm }}
+      RUNTIME_DIGEST: ${{ needs.images.outputs.aerolvm-runtime }}
+      EDGE_DIGEST: ${{ needs.images.outputs.aerolvm-edge }}
+      OPERATOR_DIGEST: ${{ needs.images.outputs.aerolvm-operator }}
+      NETPROBE_DIGEST: ${{ needs.images.outputs.aerolvm-netprobe }}
+    steps:
+      - name: Reject a release tag that is not a version
+        run: |
+          # Same check as the test job. The tag reaches gh and the signed list.
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::release tag must look like v1.2.3"
+            exit 1
+          fi
+
+      # Nodes and the operator check these signatures, so AerolVM's own
+      # releases must carry them: without the key this release stops here
+      # (sign-rootd has already stopped it for the same missing key). A fork
+      # has no key of AerolVM's; it goes on with the files unsigned.
+      - name: Refuse unsigned release files upstream
+        if: env.HAVE_RELEASE_SIGNING_KEY != 'true' && github.repository == 'aerol-ai/microvm'
+        run: |
+          echo "::error::AEROLVM_ROOTD_SIGNING_KEY is not set for the release environment. A release of aerol-ai/microvm must sign checksums.txt and release-images.json: nodes and the operator check them."
+          exit 1
+
+      # No token left in .git/config for the key step to find.
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.VERSION }}
+          persist-credentials: false
+
+      # No Go cache here: the signer that reads the key is built only from
+      # this tag's source and freshly downloaded modules.
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # Builds the signer before the key exists.
+      - name: Build the signer
+        run: go build -trimpath -o "$RUNNER_TEMP/aerolvm-release-sign" ./cmd/aerolvm-release-sign
+
+      # The checksums.txt the release job made (built/) and the one the
+      # release serves (published/), which nodes and the mirror download.
+      # The signature covers the release job's bytes, and only once the
+      # release serves them: anyone who can write the release could swap
+      # its checksums.txt while this job waits for its reviewer, and the
+      # swap must fail the release, not be signed.
+      - name: Download the checksums.txt the release job made
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-checksums
+          path: built
+
+      - name: Download the published checksums.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release download "$VERSION" --pattern checksums.txt --dir published
+
+      - name: Check the release serves the checksums.txt the release job made
+        run: |
+          if ! cmp -s built/checksums.txt published/checksums.txt; then
+            echo "::error::the release's checksums.txt is not the one the release job made, so it is not signed. Find out who changed it. To publish the release job's files again, rerun the release job, then this one."
+            exit 1
+          fi
+
+      # The only step with the key. It runs the signer alone, which writes
+      # checksums.txt.sig, release-images.json and its .sig to signed/.
+      - name: Sign checksums.txt and the image list
+        if: env.HAVE_RELEASE_SIGNING_KEY == 'true'
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.AEROLVM_ROOTD_SIGNING_KEY }}
+        run: |
+          key="$RUNNER_TEMP/release-signing.key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key")
+          "$RUNNER_TEMP/aerolvm-release-sign" -key "$key" -version "$VERSION" -checksums built/checksums.txt -out signed \
+            -image "aerolvm=$AEROLVM_DIGEST" -image "aerolvm-runtime=$RUNTIME_DIGEST" -image "aerolvm-edge=$EDGE_DIGEST" \
+            -image "aerolvm-operator=$OPERATOR_DIGEST" -image "aerolvm-netprobe=$NETPROBE_DIGEST"
+
+      - name: Remove the signing key file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release-signing.key"
+
+      # The check nodes and the operator make, against the public keys in
+      # this tree: a key that does not match fails the release here.
+      - name: Check the signatures
+        if: env.HAVE_RELEASE_SIGNING_KEY == 'true'
+        run: |
+          "$RUNNER_TEMP/aerolvm-release-sign" -verify internal/rootswap/release-keys.pub -version "$VERSION" -checksums published/checksums.txt -dir signed
+
+      # A fork's release alone gets here unsigned (see the refusal above).
+      - name: Say the release files are unsigned
+        if: env.HAVE_RELEASE_SIGNING_KEY != 'true' && github.repository != 'aerol-ai/microvm'
+        run: echo "::warning::AEROLVM_ROOTD_SIGNING_KEY is not set for the release environment, so this release has no checksums.txt.sig or release-images.json, and nodes and the operator that check them refuse it."
+
+      # Not named dist-*: the release job takes every dist-* artifact into
+      # checksums.txt, and on a rerun these would be in it.
+      - name: Upload the signatures
+        if: env.HAVE_RELEASE_SIGNING_KEY == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-signatures
+          path: signed/
+          if-no-files-found: error
+
+      # Last, so it says "true" only once the signatures checked out.
+      - name: Say whether the release files are signed
+        id: signed
+        run: echo "signed=$HAVE_RELEASE_SIGNING_KEY" >> "$GITHUB_OUTPUT"
+
+  # Puts sign-release's three files on the release. A job of its own, so
+  # the job with the key never holds a token that can write the release;
+  # this one has that token and no environment or secret. checksums.txt
+  # cannot list them (they sign it), so the mirror allows them by name, and
+  # it waits for this job so it copies them too. On a fork's unsigned
+  # release it attaches nothing and still succeeds, so the mirror runs.
+  attach-release-signatures:
+    name: Attach the release signatures
+    needs: sign-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ github.event.release.tag_name }}
+      SIGNED: ${{ needs.sign-release.outputs.signed }}
+    steps:
+      - name: Reject a release tag that is not a version
+        run: |
+          # Same check as the test job. The tag reaches gh.
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::release tag must look like v1.2.3"
+            exit 1
+          fi
+
+      - name: Download the signatures
+        if: env.SIGNED == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-signatures
+          path: signed
+
+      # --clobber: a rerun replaces what an earlier run attached, which a
+      # changed checksums.txt (the release job rerun) leaves stale.
+      - name: Attach the signatures to the release
+        if: env.SIGNED == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$VERSION" signed/checksums.txt.sig signed/release-images.json signed/release-images.json.sig --clobber
+
+  # /releases/latest moves to this release only once its files and the
+  # release key's signatures are attached. Before them, install.sh from
+  # latest finds no checksums.txt.sig to check, and a node or an operator
+  # that checks signatures refuses what latest names. The mirror waits for
+  # this job, so its latest.txt follows GitHub's latest. Only the newest
+  # stable release becomes latest, so re-running this workflow for an
+  # older tag never moves /releases/latest backwards. The step, not the
+  # job, skips a prerelease, so the mirror still runs for one.
+  mark-latest:
+    name: Mark the release as latest
+    needs: attach-release-signatures
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Reject a release tag that is not a version
+        run: |
+          # Same check as the test job. The tag reaches gh.
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::release tag must look like v1.2.3"
+            exit 1
+          fi
+
       - name: Mark the release as latest
         if: ${{ !github.event.release.prerelease }}
         env:
@@ -1226,9 +1519,13 @@ jobs:
   # became GitHub's latest also becomes the mirror's (latest.txt). Off until the
   # one-time setup is done (RELEASING.md, "The download mirror"): set the
   # repository variable AEROLVM_MIRROR_ROLE_ARN to the role it assumes.
+  # It waits for attach-release-signatures too, so the mirror carries the
+  # release key's signatures, which nodes that download from it check. So
+  # a failed images or sign-release job holds it back until rerun. And for
+  # mark-latest, so latest.txt below reads the latest it set.
   mirror:
     name: Copy the release files to the download mirror
-    needs: release
+    needs: [release, attach-release-signatures, mark-latest]
     if: vars.AEROLVM_MIRROR_ROLE_ARN != ''
     runs-on: ubuntu-latest
     permissions:
@@ -1256,10 +1553,13 @@ jobs:
         run: |
           cd dist
           sha256sum --check --strict checksums.txt
-          # checksums.txt does not list itself or the provenance bundle;
-          # anything else unlisted would be an extra, unchecked file.
+          # checksums.txt does not list itself, the provenance bundle or the
+          # release key's signatures (sign-release signs checksums.txt, so
+          # they come after it); anything else unlisted would be an extra,
+          # unchecked file.
           unlisted=$(comm -23 <(ls | sort) <(awk '{print $2}' checksums.txt | sort) \
-            | grep -vxF -e checksums.txt -e "${VERSION}.intoto.jsonl" || true)
+            | grep -vxF -e checksums.txt -e "${VERSION}.intoto.jsonl" \
+              -e checksums.txt.sig -e release-images.json -e release-images.json.sig || true)
           if [[ -n "$unlisted" ]]; then
             echo "::error::release files not in checksums.txt: $unlisted"
             exit 1
@@ -1286,8 +1586,8 @@ jobs:
           echo "Mirrored $(ls dist | wc -l) files to $url"
 
       # install.sh finds "latest" on the mirror by reading aerolvm/latest.txt
-      # (#1051, the download side). It names this tag only when the release
-      # job made it GitHub's latest, and moves only after every file is up and
+      # (#1051, the download side). It names this tag only when mark-latest
+      # made it GitHub's latest, and moves only after every file is up and
       # checked above, so an install that reads it never finds a release half
       # uploaded. Same format as scripts/mirror-sync.sh writes.
       - name: Point the mirror's latest.txt at this release, if it is GitHub's latest

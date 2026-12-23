@@ -244,7 +244,8 @@ the binary in instead, to check a schema migration alone.
 upgrades through `sandboxd upgrade node` instead
 (`plans/kubectl-style-cluster-ops.md` §6.3): this build's `sandboxd` runs
 from a temp path with `--from` a directory of this build's files and
-`--allow-unversioned` (the build's version is `itest-<build id>`). Per node it
+`--allow-unversioned` (the build's version is `itest-<build id>`) and
+`--allow-unsigned` (a dev build has no release signature). Per node it
 fails unless the old binaries are kept as `*.prev`, a `state.db` backup
 exists, sandboxd restarted onto the new build, and a second identical
 upgrade is a noop with the same PID; a container sandbox created before the
