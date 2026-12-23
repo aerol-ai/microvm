@@ -240,6 +240,27 @@ func TestSignRefuses(t *testing.T) {
 			write(t, out, []byte("a file"))
 			return f.signArgs(filepath.Join(out, "below"))
 		}, "not a directory"},
+		{"a checksums.txt that is a folder", func(t *testing.T, f fixture) []string {
+			if err := os.Remove(f.checksums); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(f.checksums, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return f.signArgs(filepath.Join(f.dir, "out"))
+		}, "is a directory"},
+		// Read-only, so the first write fails and none is left behind.
+		{"an out folder it cannot write", func(t *testing.T, f fixture) []string {
+			if os.Geteuid() == 0 {
+				t.Skip("root writes to a read-only folder")
+			}
+			out := filepath.Join(f.dir, "out")
+			if err := os.Mkdir(out, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(out, 0o755) })
+			return f.signArgs(out)
+		}, "permission denied"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
