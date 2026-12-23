@@ -161,7 +161,8 @@ func TestUpgradeRefusesFilesTheReleaseDidNotSign(t *testing.T) {
 
 // SB_UPGRADE_ALLOW_UNSIGNED=true in the node's env files lets a dev or
 // test fleet upgrade its own builds over the API, where no request can
-// carry --allow-unsigned; only the exact value "true" turns the check off.
+// carry --allow-unsigned. Only "true", in any case, turns the check off:
+// "1" or "yes" does not.
 func TestNodeSettingAllowsUnsignedUpgrades(t *testing.T) {
 	for _, tc := range []struct {
 		value string

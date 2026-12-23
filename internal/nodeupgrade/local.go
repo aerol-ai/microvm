@@ -253,6 +253,10 @@ func (l *Local) request(req upgradewire.NodeUpgradeRequest) (Request, error) {
 		all[name] = sum
 	}
 	kept := map[string]string{}
+	// The signed checksums fit every platform, so they do not count: a
+	// request for another CPU type alone must say so, not that it lacks
+	// sandboxd.
+	installs := 0
 	for name, sum := range all {
 		if !upgradewire.SHA256Re.MatchString(sum) {
 			return out, usageErr("files: %s: %q is not a lower-case hex SHA-256", name, sum)
@@ -268,9 +272,10 @@ func (l *Local) request(req upgradewire.NodeUpgradeRequest) (Request, error) {
 			continue // another CPU type's file
 		}
 		kept[name] = sum
+		installs++
 	}
 	if len(req.Files) > 0 {
-		if len(kept) == 0 {
+		if installs == 0 {
 			return out, usageErr("the request names no file for this node's platform (%s)", l.Platform())
 		}
 		out.SHA256 = kept

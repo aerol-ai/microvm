@@ -405,6 +405,11 @@ func TestLocalRejectsBadRequests(t *testing.T) {
 		{"not a release file", with(func(q *upgradewire.NodeUpgradeRequest) { q.Files["evil.sh"] = sumA }), "not a release file"},
 		{"other platform only", upgradewire.NodeUpgradeRequest{Version: "v0.6.13",
 			Files: map[string]string{"sandboxd_" + runtime.GOOS + "_" + otherArch(): sumA}}, "no file for this node's platform"},
+		// The signed checksums ride with every request and fit every
+		// platform, so they do not hide that nothing else does.
+		{"other platform only, signed", upgradewire.NodeUpgradeRequest{Version: "v0.6.13",
+			Files:           map[string]string{"sandboxd_" + runtime.GOOS + "_" + otherArch(): sumA, "toolboxd_" + runtime.GOOS + "_" + otherArch(): sumA},
+			SignedChecksums: map[string]string{"checksums.txt": sumA, "checksums.txt.sig": sumA}}, "no file for this node's platform"},
 		{"upload without files", upgradewire.NodeUpgradeRequest{Version: "v0.6.13", Source: upgradewire.SourceUpload, Rollback: true}, "needs the uploaded files"},
 		{"no toolboxd", with(func(q *upgradewire.NodeUpgradeRequest) { delete(q.Files, asset("toolboxd")) }), "no toolboxd"},
 		{"no files, no rollback", upgradewire.NodeUpgradeRequest{Version: "v0.6.13"}, "--sha256"},
