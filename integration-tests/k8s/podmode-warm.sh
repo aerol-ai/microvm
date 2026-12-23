@@ -48,7 +48,7 @@ release=podwarm
 ns=aerolvm-podwarm
 sns=aerolvm-podwarm-sandboxes
 # The pinned image: it has curl, for the egress steps.
-image="${AEROL_PODMODE_CURL_IMAGE:-curlimages/curl:8.11.1}"
+image="${AEROL_PODMODE_CURL_IMAGE:-mirror.gcr.io/curlimages/curl:8.11.1}"
 allowed_host="${AEROL_PODMODE_ALLOWED_HOST:-example.com}"
 blocked_host="${AEROL_PODMODE_BLOCKED_HOST:-example.org}"
 depth="${AEROL_PODMODE_WARM_DEPTH:-2}"

@@ -506,7 +506,7 @@ func TestRewrapJobSpec(t *testing.T) {
 		t.Fatal("termination message")
 	case ctr.SecurityContext == nil || ctr.SecurityContext.Privileged == nil || *ctr.SecurityContext.Privileged || !*ctr.SecurityContext.ReadOnlyRootFilesystem:
 		t.Fatalf("security %+v", ctr.SecurityContext)
-	case ctr.Image != ReleaseImage("registry.example/aerol", "aerolvm", "v0.7.2") || p.NodeSelector["aerolvm.io/pool"] != "general":
+	case ctr.Image != ReleaseImage("registry.example/aerol", "aerolvm", "v0.7.2", "") || p.NodeSelector["aerolvm.io/pool"] != "general":
 		t.Fatalf("image %q, selector %v", ctr.Image, p.NodeSelector)
 	case j.Annotations[AnnotationCopiedFrom] != testNS+"/prod" || j.Labels[LabelComponent] != componentRewrap || j.Spec.Template.Labels[LabelRewrapJob] != j.Name:
 		t.Fatalf("ownership %v %v", j.Annotations, j.Labels)
@@ -531,6 +531,17 @@ func TestRewrapJobSpec(t *testing.T) {
 	}
 	if items := vj.Spec.Template.Spec.Volumes[0].Secret.Items; len(items) != 2 || items[1].Key != nodeVaultTokenKey || !hasEnv(vj.Spec.Template.Spec.Containers[0].Env, "SB_SECRET_VAULT_TOKEN_FILE") {
 		t.Fatalf("vault items %+v", items)
+	}
+
+	// A cell that pins its release images: the Job runs the workers'
+	// image by the same digest, never the tag alone.
+	c.Status.ReleaseImages = []v1.ReleaseImages{{Version: "v0.7.2", Registry: "registry.example/aerol", Digests: map[string]string{"aerolvm": "sha256:abc"}}}
+	pj, why, err := r.rewrapJob(context.Background(), &c, d, 4)
+	if err != nil || why != "" {
+		t.Fatal(why, err)
+	}
+	if got := pj.Spec.Template.Spec.Containers[0].Image; got != ReleaseImage("registry.example/aerol", "aerolvm", "v0.7.2", "sha256:abc") {
+		t.Fatalf("pinned image %q", got)
 	}
 
 	// No templates: refused, said.

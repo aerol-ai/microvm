@@ -42,7 +42,7 @@ sandbox_procs() {
   node_debug "for d in /proc/[0-9]*; do g=\$(cut -d: -f3 \$d/cgroup 2>/dev/null); case \$g in *pod$(pod_uid)*/sandboxes/*) echo \${d#/proc/} \$(cat \$d/comm 2>/dev/null);; esac; done" | sort
 }
 
-id="$(api /v1/sandboxes -X POST -d '{"image":"alpine:3.20","runtime":"gvisor"}' | jq -r '.id // empty')"
+id="$(api /v1/sandboxes -X POST -d '{"image":"public.ecr.aws/docker/library/alpine:3.20","runtime":"gvisor"}' | jq -r '.id // empty')"
 [[ -n "$id" ]] || { echo "s2: create returned no id" >&2; exit 1; }
 api "/v1/sandboxes/$id/toolbox/process/execute" -X POST -d '{"command":"echo s2-marker > /tmp/marker"}' >/dev/null
 sleep 5
@@ -87,7 +87,7 @@ say "--- sandbox processes after the swap (pid name)"
 procs_after="$(sandbox_procs)"
 
 t0=$(ms)
-id2="$(api /v1/sandboxes -X POST -d '{"image":"alpine:3.20","runtime":"gvisor"}' | jq -r '.id // empty')"
+id2="$(api /v1/sandboxes -X POST -d '{"image":"public.ecr.aws/docker/library/alpine:3.20","runtime":"gvisor"}' | jq -r '.id // empty')"
 say "new sandbox through the new agent: ${id2:-FAILED} in $(( $(ms) - t0 )) ms"
 
 # Verdict.

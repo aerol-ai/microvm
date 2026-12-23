@@ -57,7 +57,7 @@ import urllib.request
 # SPA_API, SPA_HOME and SPA_CYCLE_GAP point a run at a stand-in API with its
 # files off the machine (integration-tests/safety/m2_spikes_test.go).
 API = os.environ.get("SPA_API", "http://127.0.0.1:21212")
-IMAGE = "alpine:3.20"
+IMAGE = "public.ecr.aws/docker/library/alpine:3.20"
 HOME = os.environ.get("SPA_HOME", "/root")
 # Seconds between a resume and the next pause, so the guest runs a while.
 CYCLE_GAP = float(os.environ.get("SPA_CYCLE_GAP", "1.2"))

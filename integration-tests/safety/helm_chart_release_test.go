@@ -1,9 +1,12 @@
 package safety
 
 import (
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -32,10 +35,12 @@ func TestReleaseWorkflowPublishesHelmChart(t *testing.T) {
 	if !ok {
 		t.Fatal("release.yml has no chart job")
 	}
-	// The images, and sign-rootd's word on whether the helper is signed
-	// (TestReleaseChartKeepsSingleForAnUnsignedHelper).
-	if needs, ok := job.Needs.([]any); !ok || len(needs) != 2 || needs[0] != "images" || needs[1] != "sign-rootd" {
-		t.Errorf("the chart job needs %v; it must wait for the images and sign-rootd jobs", job.Needs)
+	// The images, sign-rootd's word on whether the helper is signed
+	// (TestReleaseChartKeepsSingleForAnUnsignedHelper), and the release
+	// key's signatures, which the operator it installs checks first
+	// (TestReleaseMarksLatestAfterTheSignatures).
+	if needs, ok := job.Needs.([]any); !ok || len(needs) != 3 || needs[0] != "images" || needs[1] != "sign-rootd" || needs[2] != "attach-release-signatures" {
+		t.Errorf("the chart job needs %v; it must wait for the images, sign-rootd and attach-release-signatures jobs", job.Needs)
 	}
 	for _, perm := range []string{"packages", "id-token", "attestations"} {
 		if job.Permissions[perm] != "write" {
@@ -166,5 +171,106 @@ func TestReleaseChartKeepsSingleForAnUnsignedHelper(t *testing.T) {
 	}
 	if n := len(regexp.MustCompile(`(?m)^privilegeMode: auto$`).FindAll(values, -1)); n != 1 {
 		t.Errorf("charts/aerolvm/values.yaml has %d lines \"privilegeMode: auto\"; the release's edit needs exactly one", n)
+	}
+}
+
+// The published chart runs its release's images by digest, the operator's
+// above all, which nothing else pins (review P2-7): the chart job writes
+// the images job's digests into values.yaml image.digests before it
+// packages. This runs that step on a copy of the chart, then renders it:
+// the operator and its CRD upgrade Job name the digest, and a mirror or a
+// tag of the user's keeps tags.
+func TestReleaseChartNamesTheImagesByDigest(t *testing.T) {
+	jobs, _ := readSigJobs(t)
+	chart := jobs["chart"]
+	stamp := stepAt(chart.Steps, func(s sigStep) bool { return s.Name == "Write the image digests into the chart" })
+	pack := stepAt(chart.Steps, func(s sigStep) bool { return strings.Contains(s.Run, "helm package charts/aerolvm") })
+	if stamp < 0 || pack < 0 || stamp > pack {
+		t.Fatalf("the chart job must write the digests (step %d) before it packages (step %d)", stamp, pack)
+	}
+	for name, env := range releaseImages(t, jobs["images"]) {
+		if got, want := chart.Steps[stamp].Env[env], "${{ needs.images.outputs."+name+" }}"; got != want {
+			t.Errorf("the digest step's %s = %q, want %q", env, got, want)
+		}
+	}
+	values := readRepoFile(t, "charts", "aerolvm", "values.yaml")
+	if n := strings.Count(values, "\n  digests: {}\n"); n != 1 {
+		t.Fatalf("charts/aerolvm/values.yaml has %d lines \"  digests: {}\"; the release's step fills exactly one", n)
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	digest := func(n string) string { return "sha256:" + strings.Repeat(n, 64) }
+	dir := t.TempDir()
+	if err := os.CopyFS(filepath.Join(dir, "charts", "aerolvm"), os.DirFS(filepath.Join(repoRoot(t), "charts", "aerolvm"))); err != nil {
+		t.Fatal(err)
+	}
+	run := func(env ...string) ([]byte, error) {
+		cmd := exec.Command(bash, "-e", "-c", chart.Steps[stamp].Run)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), env...)
+		return cmd.CombinedOutput()
+	}
+	ok := []string{"AEROLVM_DIGEST=" + digest("a"), "RUNTIME_DIGEST=" + digest("b"), "EDGE_DIGEST=" + digest("c"),
+		"OPERATOR_DIGEST=" + digest("d"), "NETPROBE_DIGEST=" + digest("e")}
+	if out, err := run(append(slices.Clone(ok), "EDGE_DIGEST=sha256:short")...); err == nil || !strings.Contains(string(out), "is not sha256:<64 hex>") {
+		t.Fatalf("a bad digest: err %v\n%s", err, out)
+	}
+	if out, err := run(ok...); err != nil {
+		t.Fatalf("the digest step: %v\n%s", err, out)
+	}
+	var got struct {
+		Image struct {
+			Digests map[string]string `yaml:"digests"`
+		} `yaml:"image"`
+	}
+	stamped, err := os.ReadFile(filepath.Join(dir, "charts", "aerolvm", "values.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal(stamped, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"aerolvm": digest("a"), "aerolvm-runtime": digest("b"), "aerolvm-edge": digest("c"), "aerolvm-operator": digest("d"), "aerolvm-netprobe": digest("e")}
+	if !maps.Equal(got.Image.Digests, want) {
+		t.Fatalf("image.digests = %v, want %v", got.Image.Digests, want)
+	}
+	// A second run finds nothing to fill and says so.
+	if out, err := run(ok...); err == nil || !strings.Contains(string(out), "exactly one line") {
+		t.Fatalf("a second run: err %v\n%s", err, out)
+	}
+
+	helm := realHelm(t)
+	cluster := []string{"--set", "mode=cluster", "--set", "cluster.zones={z-a,z-b,z-c}", "--set", "cluster.workerPools[0].name=general",
+		"--set", "cluster.workerPools[0].machine.cpu=8", "--set", "cluster.workerPools[0].machine.memoryGiB=32",
+		"--set", "cluster.workerPools[0].minWorkers=3", "--set", "cluster.workerPools[0].maxWorkers=9"}
+	operatorImages := func(args ...string) []string {
+		t.Helper()
+		out, err := exec.Command(helm, append([]string{"template", "t", filepath.Join(dir, "charts", "aerolvm"), "--namespace", "aerolvm-system"}, append(cluster, args...)...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("helm template: %v\n%s", err, out)
+		}
+		return regexp.MustCompile(`image: (\S*/aerolvm-operator:\S*)`).FindAllString(string(out), -1)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"the release's own", nil, "/aerolvm-operator:v"},
+		{"a mirror", []string{"--set", "image.registry=mirror.example/aerol"}, "mirror.example/aerol/aerolvm-operator:v"},
+		{"a tag of the user's", []string{"--set", "image.tag=v9.9.9"}, "ghcr.io/aerol-ai/aerolvm-operator:v9.9.9"},
+	} {
+		imgs := operatorImages(tc.args...)
+		if len(imgs) != 2 {
+			t.Fatalf("%s: operator images %v, want the Deployment's and the CRD upgrade Job's", tc.name, imgs)
+		}
+		for _, img := range imgs {
+			pinned := strings.HasSuffix(img, "@"+digest("d"))
+			if !strings.Contains(img, tc.want) || pinned != (tc.args == nil) {
+				t.Errorf("%s: %s, want %s with the digest only for the release's own", tc.name, img, tc.want)
+			}
+		}
 	}
 }

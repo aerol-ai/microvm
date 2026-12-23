@@ -38,7 +38,7 @@ say "sandboxd: $(logs | grep -m1 'egress gateway ready' | cut -c1-200)"
 say "gateway process: $(kubectl -n "$NS" exec "$POD" -c worker -- sh -c 'p=$(pgrep -f "sandboxd egress-gateway" | head -1); grep -E "^(Uid|CapEff)" /proc/$p/status | tr "\n\t" "  "')"
 say "capacity: $(api /v1/capacity | jq -c '{egress_gateway_ready}')"
 
-id="$(api /v1/sandboxes -X POST -d '{"image":"alpine:3.20","runtime":"gvisor","network_allow_out":["example.com"]}' | jq -r '.id // empty')"
+id="$(api /v1/sandboxes -X POST -d '{"image":"public.ecr.aws/docker/library/alpine:3.20","runtime":"gvisor","network_allow_out":["example.com"]}' | jq -r '.id // empty')"
 [[ -n "$id" ]] || { echo "c6: create failed" >&2; exit 1; }
 say "sandbox $id allowed only example.com"
 run() { api "/v1/sandboxes/$id/toolbox/process/execute" -X POST -d "{\"command\":\"$1\"}" | jq -r '"exit \(.exit_code): \(.stdout | gsub("\n"; " | ") | .[0:200])"'; }

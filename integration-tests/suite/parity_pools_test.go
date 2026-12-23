@@ -23,8 +23,8 @@ import (
 )
 
 // parityPoolImage is pulled by other cases already, and is not the env pin
-// (alpine:3.20): deleting its entry must drain it, not fall back to a pin.
-const parityPoolImage = "python:3.12-alpine"
+// (harness.DefaultImage): deleting its entry must drain it, not fall back to a pin.
+const parityPoolImage = "public.ecr.aws/docker/library/python:3.12-alpine"
 
 // parityPoolWait bounds a pool reaching its target: a pull on each server,
 // then one park per slot, plus a sync interval and a capacity heartbeat.

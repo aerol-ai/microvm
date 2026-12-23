@@ -6,7 +6,7 @@ import { Daytona } from "@daytona/sdk";
 
 const must = (cond, msg) => { if (!cond) { console.error("FAIL:", msg); process.exitCode = 1; throw new Error(msg); } console.log("ok:", msg); };
 const daytona = new Daytona({ apiKey: process.env.SB_PAT_TOKEN, apiUrl: `${process.env.SB_API_URL}/daytona`, target: "us" });
-const sandbox = await daytona.create({ image: process.env.CI_IMAGE || "python:3.12-slim" }, { timeout: 180 });
+const sandbox = await daytona.create({ image: process.env.CI_IMAGE || "public.ecr.aws/docker/library/python:3.12-slim" }, { timeout: 180 });
 try {
   const ci = sandbox.codeInterpreter;
   let streamed = "";

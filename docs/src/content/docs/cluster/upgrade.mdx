@@ -187,7 +187,25 @@ aerolvm release pull v0.7.1 -o aerolvm-v0.7.1.tgz
 aerolvm upgrade apply v0.7.1 --from aerolvm-v0.7.1.tgz --wait
 ```
 
-`release pull` checks every file against the release's checksums as it downloads. `apply` checks them again before it sends anything. The server nodes pass the files on to the other nodes, so the nodes need no internet.
+`release pull` checks every file against the release's checksums as it downloads. `apply` checks them again before it sends anything. The server nodes pass the files on to the other nodes, so the nodes need no internet. The file also holds the release's signed `checksums.txt`, so each node can check the signature (see [Only signed releases install](#only-signed-releases-install)).
+
+## Only signed releases install
+
+Each release signs its `checksums.txt` with the AerolVM release key. This is the key that also signs the root helper in [privilege mode split](/enterprise/privilege-mode/). Before a node trusts the SHA-256 of any file it is asked to install, it checks three things:
+
+- The release key signed `checksums.txt`. The node has the public key built into its `sandboxd`. No request can add a key.
+- `checksums.txt` gives that SHA-256 for the file.
+- `checksums.txt` names the file under the version you asked for, so the signed list of another release does not pass.
+
+If one check fails, the node refuses the upgrade and changes nothing. `aerolvm upgrade status` shows the node `failed` with `not signed by an AerolVM release` and the reason.
+
+`aerolvm upgrade apply` and `aerolvm release pull` carry `checksums.txt` and its signature with the files. When a release has no signature, they print a warning and send the files anyway, so an older cluster can still take an older release. An `aerolvm` from before signed checksums sends no signature. A node then reads `checksums.txt` and its signature from its release URL (`SB_RELEASE_URL`, GitHub by default). If you set `SB_RELEASE_URL` to your own mirror, the mirror must hold `checksums.txt.sig` too. A node that cannot reach the URL refuses. Then use an `aerolvm` of the same release as the nodes, or newer. A rollout started by an older `aerolvm` keeps its files when you apply it again, so roll it back first, then apply again.
+
+Some things to know:
+
+- **The check starts with the release that adds it.** A node checks signatures once it runs that release. The upgrade to that release is done by the version the node runs before it, which does not check.
+- **Releases made before signed checksums have none.** A node that checks signatures refuses to install them. `aerolvm upgrade rollback` still works: putting back a node's own previous files needs no signature.
+- **Dev and test builds have no signature.** To install one, turn the check off on each node. Add `SB_UPGRADE_ALLOW_UNSIGNED=true` to `/etc/sandboxd/sandboxd.env`. No restart is needed: the upgrade reads the file each time. To install one build on one node by hand, run `sudo sandboxd upgrade node <version> --allow-unsigned` with the `--sha256` values. Only someone who can change the node's files can turn the check off. No API call can.
 
 ## Upgrade one server
 
@@ -229,6 +247,7 @@ From then on, `aerolvm join-command` works, and every node renews its own node c
 | What you see | What it means | What to do |
 |---|---|---|
 | `plan` exits with an error | The upgrade would be refused, for example a version jump that is not allowed. | Read the reason. Upgrade through the releases it lists first. |
+| `status` shows a node `failed` with `not signed by an AerolVM release` | The node could not check the release's signature, or the files are not the ones the signature covers. It changed nothing. | Read the reason in the message. For a release made before signed checksums, or a dev build, see [Only signed releases install](#only-signed-releases-install). Otherwise, get the files again from the release page and apply again. |
 | `status` shows a node `failed` | That node's new version did not come up. It went back to the old version, and the upgrade stopped. | Read its log (`sudo journalctl -u sandboxd -n 50` on that node). Then `aerolvm upgrade rollback --wait`. Or fix the node, then run `aerolvm upgrade apply v0.7.1 --wait` again. |
 | `status` shows a node `skipped` | The node was down when staging started or when its turn came. The upgrade waits at `done`, and does not finalize, until that node is upgraded or deleted. A rollback does not wait for it. | Start the machine again. The leader upgrades it (or, during a rollback, rolls it back) when it is back. Or remove it with `aerolvm delete node`. |
 | A rollback ended, and `status` still shows a node `skipped` | The node was down when staging started or when its turn came. It stays cordoned until it is back on the old version. | Start it again. If it runs the old version, the leader takes off the rollout's cordon and marks it `done`. If it runs the new version, run `sudo sandboxd upgrade node <old version> --rollback` on it first. Or remove it with `aerolvm delete node`. Your own cordons stay on, as [above](#what-happens-in-order). Below cluster version 29, a cordon you added after the upgrade began is taken off too, so cordon the node again if you still need it. Do this before the next upgrade: a new upgrade keeps every cordon that is on when it begins. |

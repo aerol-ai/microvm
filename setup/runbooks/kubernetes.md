@@ -252,7 +252,8 @@ anyway.
   another server sees it alive. The operator never deletes a worker a server
   sees alive while it still owns sandboxes. Once a server has seen it alive,
   a server that sees it dead does not end the wait either, until 10 minutes
-  past the deadline. Check the network between the leader and the worker.
+  past the deadline, or 10 minutes after this disagreement began if that
+  is later. Check the network between the leader and the worker.
   The wait ends when the leader's failover has moved its sandboxes.
   A worker removed with `aerolvm delete node` does not wait for either:
   the delete already handed its sandboxes to other workers, so it goes in

@@ -91,6 +91,7 @@ func TestUpgradeKeepsWasmAndIsolateRunning(t *testing.T) {
 	// and the isolate comes back fresh. That is scale-to-zero working, not
 	// a takeover failure, so the isolate is kept in use with pings that do
 	// not count.
+	allowUnsignedUpgrades(t, harness.LoadIntegrationTargets())
 	began := time.Now()
 	t14Measure(t, target, subjects, t14DownUpgrade, func() {
 		stop := keepIsolateInUse(t, isolate.sb, time.Minute)

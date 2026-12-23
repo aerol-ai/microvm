@@ -30,7 +30,7 @@ func runPostgresSupabase(ctx *RunContext) Result {
 	}
 	const password = "itest-pg-pass"
 	sb, exposed := securedExpose(ctx.T, ctx.Client, ctx.Scenario, sdktypes.CreateSandboxOptions{
-		Image: "postgres:16-alpine",
+		Image: "public.ecr.aws/docker/library/postgres:16-alpine",
 		Env: map[string]string{
 			"POSTGRES_PASSWORD": password,
 			"POSTGRES_DB":       "bench",
@@ -94,7 +94,7 @@ func runRedisUpstash(ctx *RunContext) Result {
 	// unauthenticated PING must be REFUSED, and only an AUTH'd PING may succeed.
 	const password = "itest-redis-pass"
 	_, exposed := securedExpose(ctx.T, ctx.Client, ctx.Scenario, sdktypes.CreateSandboxOptions{
-		Image:            "redis:7-alpine",
+		Image:            "public.ecr.aws/docker/library/redis:7-alpine",
 		ContainerCommand: []string{"redis-server", "--requirepass", password},
 	}, 6379, "tcp")
 	if err := waitTCP(exposed.Host, exposed.HostPort, 90*time.Second); err != nil {
@@ -119,7 +119,7 @@ func runJupyterHeadless(ctx *RunContext) Result {
 	}
 	const token = "itest-jupyter-token"
 	_, exposed := securedExpose(ctx.T, ctx.Client, ctx.Scenario, sdktypes.CreateSandboxOptions{
-		Image:            "jupyter/minimal-notebook:latest",
+		Image:            "mirror.gcr.io/jupyter/minimal-notebook:latest",
 		ContainerCommand: []string{"start-notebook.sh", "--NotebookApp.token=" + token},
 	}, 8888, "http")
 	url := exposed.PublicURL

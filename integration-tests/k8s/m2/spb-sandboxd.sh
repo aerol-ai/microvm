@@ -83,7 +83,7 @@ install -m 0644 "$kernel" /var/lib/sandboxd/firecracker/bzImage
 [ -s "$kernel.config" ] && install -m 0644 "$kernel.config" /var/lib/sandboxd/firecracker/bzImage.config
 # One shape the step's cold creates (512 MiB) and budget fill (2 vCPUs)
 # never ask for, so only its claims take a parked VM.
-parked='[{"image":"alpine:3.20","vcpus":1,"memory_mb":384,"count":2}]'
+parked='[{"image":"public.ecr.aws/docker/library/alpine:3.20","vcpus":1,"memory_mb":384,"count":2}]'
 mode_env="SB_FIRECRACKER_NITRO_PARKED_POOL='$parked'
 SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL=2s"
 kms_note=""

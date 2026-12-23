@@ -87,6 +87,9 @@ type ClusterReconciler struct {
 	// PodWrapping reads the data ring wrapping a gateway or worker shows
 	// on GET /health (rewrap.go); nil uses HTTP. Tests replace it.
 	PodWrapping func(context.Context, *corev1.Pod) (string, error)
+	// Pins pins the release images by digest (releaseimages.go); nil
+	// leaves every pod on tags. The node controller must get the same.
+	Pins *ImagePins
 	// Now is the clock; tests replace it.
 	Now func() time.Time
 
@@ -184,6 +187,13 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	nodes, err := listNodes(ctx, r.Client, &c)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	// Before any node is made: its pod waits for its version's digests.
+	// A failure holds only the versions it names (CondImagesPinned); the
+	// rest of the pass goes on. A remote cell too: its workers' pods are
+	// made here.
+	if err := r.pinReleaseImages(ctx, &c, nodes); err != nil {
+		logger.Info("pinning release images by digest failed; retrying", "err", err.Error())
 	}
 	var cred Credentials
 	if remote {

@@ -383,11 +383,12 @@ func newRigIn(t *testing.T, dir string, installed releaseFiles) *rig {
 }
 
 // from writes a release's files to a --from directory and returns the
-// request for it.
+// request for it. Its files carry no release signature, so it allows
+// unsigned files, as a dev build's upgrade does; signature_test.go signs.
 func (r *rig) from(rel releaseFiles) Request {
 	r.t.Helper()
 	dir := filepath.Join(r.dir, "from-"+rel.version)
-	req := Request{Version: rel.version, From: dir, SHA256: map[string]string{}, HealthTimeout: 50 * time.Millisecond}
+	req := Request{Version: rel.version, From: dir, SHA256: map[string]string{}, HealthTimeout: 50 * time.Millisecond, AllowUnsigned: true}
 	for name, data := range rel.files(r.t) {
 		writeFile(r.t, filepath.Join(dir, name), data)
 		req.SHA256[name] = sum(data)
@@ -396,10 +397,10 @@ func (r *rig) from(rel releaseFiles) Request {
 }
 
 // served puts a release's files on the fake release URL and returns the
-// request for it.
+// request for it, unsigned as from's.
 func (r *rig) served(rel releaseFiles) Request {
 	r.t.Helper()
-	req := Request{Version: rel.version, SHA256: map[string]string{}, HealthTimeout: 50 * time.Millisecond}
+	req := Request{Version: rel.version, SHA256: map[string]string{}, HealthTimeout: 50 * time.Millisecond, AllowUnsigned: true}
 	for name, data := range rel.files(r.t) {
 		r.host.fetch[r.paths.ReleaseURL+"/"+rel.version+"/"+name] = data
 		req.SHA256[name] = sum(data)

@@ -166,3 +166,55 @@ func TestFirecrackerFilesAreIgnoredByAnOlderDecoder(t *testing.T) {
 		t.Fatalf("an empty field is sent: %s", b)
 	}
 }
+
+func TestCheckSignedChecksums(t *testing.T) {
+	h := strings.Repeat("a", 64)
+	cases := []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{"both", map[string]string{"checksums.txt": h, "checksums.txt.sig": h}, ""},
+		{"none", nil, ""},
+		{"no signature", map[string]string{"checksums.txt": h}, "the two go together"},
+		{"signature only", map[string]string{"checksums.txt.sig": h}, "the two go together"},
+		{"another file", map[string]string{"checksums.txt": h, "checksums.txt.sig": h, "sandboxd_linux_amd64": h}, `"sandboxd_linux_amd64" is not checksums.txt`},
+		{"bad hash", map[string]string{"checksums.txt": "nope", "checksums.txt.sig": h}, `signed_checksums[checksums.txt]: "nope"`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := CheckSignedChecksums(c.files)
+			if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+				t.Fatalf("CheckSignedChecksums = %v, want %q", err, c.want)
+			}
+		})
+	}
+	for name, want := range map[string]bool{"checksums.txt": true, "checksums.txt.sig": true, "release.json": false, "v1_checksums.txt": false} {
+		if IsSignedChecksumsFile(name) != want {
+			t.Errorf("IsSignedChecksumsFile(%q) = %v", name, !want)
+		}
+	}
+}
+
+// signed_checksums is a field of its own, as firecracker_files is: an
+// older leader or node decodes the request and sees only the files.
+func TestSignedChecksumsAreIgnoredByAnOlderDecoder(t *testing.T) {
+	h := strings.Repeat("a", 64)
+	b, err := json.Marshal(NodeUpgradeRequest{Version: "v1", Files: map[string]string{"sandboxd_linux_amd64": h},
+		SignedChecksums: map[string]string{"checksums.txt": h, "checksums.txt.sig": h}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"signed_checksums":{"checksums.txt"`) {
+		t.Fatalf("wire name: %s", b)
+	}
+	var old struct {
+		Files map[string]string `json:"files"`
+	}
+	if err := json.Unmarshal(b, &old); err != nil || len(old.Files) != 1 {
+		t.Fatalf("an older node sees %v (%v)", old.Files, err)
+	}
+	if b, _ = json.Marshal(ApplyRequest{Version: "v1"}); strings.Contains(string(b), "signed_checksums") {
+		t.Fatalf("an empty field is sent: %s", b)
+	}
+}

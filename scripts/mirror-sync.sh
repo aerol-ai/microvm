@@ -130,7 +130,10 @@ check_release() {
 	for name in "$dir"/*; do
 		name="${name##*/}"
 		case "$name" in
-			checksums.txt | "${tag}.intoto.jsonl") continue ;;
+			# checksums.txt cannot list itself, the provenance bundle, or
+			# the release key's signatures, made after it (release.yml
+			# sign-release); nodes and the operator check those.
+			checksums.txt | "${tag}.intoto.jsonl" | checksums.txt.sig | release-images.json | release-images.json.sig) continue ;;
 		esac
 		want="$(awk -v n="$name" '$2 == n || $2 == "*" n { print $1 }' "$dir/checksums.txt")"
 		if [[ -z "$want" ]]; then

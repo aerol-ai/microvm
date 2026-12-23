@@ -132,7 +132,10 @@ if [ "$ecdh_ok" = yes ]; then
   install -D -m 0755 "$kit/spb-ecdh-init.sh" rootfs/usr/local/bin/spb-ecdh-init
 fi
 printf "SB_TOOLBOX_PORT='2280'\n" >rootfs/etc/toolboxd.env
-printf 'nameserver 169.254.169.253\n' >rootfs/etc/toolboxd.resolv.conf
+# The disk carries its own resolver, as sandboxd's disks do: toolboxd-init
+# writes none at boot (#1792).
+rm -f rootfs/etc/resolv.conf
+printf 'nameserver 169.254.169.253\n' >rootfs/etc/resolv.conf
 rm -f rootfs.ext4 && mkfs.ext4 -q -d rootfs rootfs.ext4 256M
 
 id sandboxd-jailer >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin sandboxd-jailer

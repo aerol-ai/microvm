@@ -463,6 +463,13 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 		snapshotLeft = true
 		return nil, fmt.Errorf("create container: %w", err)
 	}
+	// The first run's start (SandboxRuntimeState.StartedAt): read once the
+	// container exists, so after any earlier container of this ID was
+	// removed and its exit and removal stamped, and before the task, so
+	// before anything this run can report. On the host clock the shims and
+	// containerd stamp events with; the service tells an earlier lifetime's
+	// late event by it (internal/service/run_starts.go).
+	startedAt := time.Now().UTC()
 	// The container holds the snapshot now.
 	snapshotLeft = false
 	split.release(ctx)
@@ -640,6 +647,7 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 			_ = os.RemoveAll(dir)
 		}
 	}
+	state.StartedAt = startedAt
 	committed = true
 	return state, nil
 }

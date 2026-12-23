@@ -178,7 +178,8 @@ func (r *ClusterReconciler) rewrapJob(ctx context.Context, c *v1.AerolCluster, d
 	}
 	// ParsePodTemplate made sure it has one.
 	agent := tpl.Spec.Containers[containerIndex(tpl.Spec.Containers, AgentContainer)]
-	setReleaseImage(&agent, c.Spec.Images.Registry, newNodeVersion(c))
+	// The same image the workers run: pinned by digest once the cell has one.
+	setReleaseImage(&agent, c, newNodeVersion(c))
 	if c.Spec.Images.PullPolicy != "" {
 		agent.ImagePullPolicy = c.Spec.Images.PullPolicy
 	}
