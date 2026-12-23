@@ -212,12 +212,18 @@ func checkLinkEndpoints(field string, eps []string, required bool) string {
 		}
 		return ""
 	}
+	seen := map[string]bool{}
 	for _, ep := range eps {
 		host, port, err := net.SplitHostPort(strings.TrimSpace(ep))
 		n, perr := strconv.Atoi(port)
 		if err != nil || host == "" || perr != nil || n < 1 || n > 65535 {
 			return fmt.Sprintf("%s: %q is not host:port", field, ep)
 		}
+		// sandboxd refuses an endpoint listed twice too.
+		if seen[strings.TrimSpace(ep)] {
+			return fmt.Sprintf("%s: %q is listed twice", field, ep)
+		}
+		seen[strings.TrimSpace(ep)] = true
 	}
 	return ""
 }

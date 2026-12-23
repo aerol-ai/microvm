@@ -92,6 +92,10 @@ func TestRefuseOrchestrator(t *testing.T) {
 		{"remote no endpoints", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.Endpoints = nil }, "orchestrator.remote.endpoints is empty"},
 		{"remote endpoint no port", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.Endpoints = []string{"link.cell-1.example"} }, "is not host:port"},
 		{"remote endpoint port 0", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.Endpoints = []string{"link:0"} }, "is not host:port"},
+		// BYOC M1 review, wiring P3: sandboxd crash-looped on these.
+		{"remote endpoint twice", remoteCluster, func(c *v1.AerolCluster) {
+			c.Spec.Orchestrator.Remote.Endpoints = []string{"link.cell-1.example:443", " link.cell-1.example:443"}
+		}, "is listed twice"},
 		{"remote no enrollment", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.EnrollmentSecret.Name = "" }, "enrollmentSecret.name is empty"},
 		{"remote empty CA name", remoteCluster, func(c *v1.AerolCluster) {
 			c.Spec.Orchestrator.Remote.CABundleSecret = &corev1.LocalObjectReference{}
