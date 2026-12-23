@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -265,6 +266,45 @@ func TestTakePushDropsALatePush(t *testing.T) {
 	c.mu.Unlock()
 	if kept {
 		t.Fatal("retain kept the push order of a node that left")
+	}
+}
+
+// TestTakePushOrderAndWriteAreOne is the regression test for BYOC M1
+// review r3: two pushes of one process are in flight at once (the node
+// gave up on the first and sent the next). The newer one arrives right
+// after the older one passed the order check. It must not be stored first
+// and then overwritten by the older one.
+func TestTakePushOrderAndWriteAreOne(t *testing.T) {
+	const node = "w-1"
+	c := newCapacityLeaseCache("orch-1", nil, 5*time.Second, nil)
+	newerDone := make(chan struct{})
+	var first atomic.Bool
+	pushOrderedHook = func() {
+		// Only the older push waits here; the newer one passes straight on.
+		if !first.CompareAndSwap(false, true) {
+			return
+		}
+		// The older push passed the check. The newer one runs now; it can
+		// finish only if the older one's write is not yet held to its check.
+		go func() {
+			c.takePush(node, CapacityPush{Snapshot: pushTestSnap(9), Boot: "b-1", Count: 2}, time.Now())
+			close(newerDone)
+		}()
+		select {
+		case <-newerDone:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	t.Cleanup(func() { pushOrderedHook = nil })
+	c.takePush(node, CapacityPush{Snapshot: pushTestSnap(8), Boot: "b-1", Count: 1}, time.Now())
+	select {
+	case <-newerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the newer push never ended")
+	}
+	cores := c.apply([]Member{{NodeID: node, Alive: true, Role: config.NodeRoleWorker}}, time.Now())[0].Capacity.HostCPUCores
+	if cores != 9 {
+		t.Fatalf("lease has %d cores after both pushes, want the newer push's 9", cores)
 	}
 }
 
