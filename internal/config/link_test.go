@@ -86,6 +86,7 @@ func TestRemoteFirstNodeNeedsNoPeers(t *testing.T) {
 	for _, role := range []string{NodeRoleWorker, NodeRoleIngress} {
 		t.Run(role, func(t *testing.T) {
 			setJoinClusterEnv(t, role)
+			setDataRingEnv(t)
 			t.Setenv("SB_CLUSTER_ORCHESTRATOR", "remote")
 			t.Setenv("SB_BOOTSTRAP_PEERS", "")
 			if role == NodeRoleIngress {

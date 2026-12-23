@@ -222,6 +222,7 @@ type JoinRequest struct {
 // aerolvm-cred-bundle.tar.gz carries. With wrapped custody only the wrapped
 // blob travels (the node unwraps it with its own key access); file custody
 // sends the key file and its ring. Values are the files' bytes, base64.
+// A remote node's answer leaves it empty (remoteJoinAnswer).
 type JoinCredentials struct {
 	Custody string `json:"custody"`
 	Key     string `json:"key,omitempty"`
@@ -967,10 +968,18 @@ func (c *Cluster) joinReach(ctx context.Context, role string, remote bool, p *Jo
 // gossip key nor this side's gossip addresses: the key would let the node
 // into the orchestrator's gossip, and the addresses are ones it cannot
 // reach. It names the link endpoints instead.
+//
+// Nor does it carry a key ring (Phase 4a, D6). The data plane's data ring
+// is made and kept on the customer's side, wrapped by a key store the
+// customer holds, and its nodes bring it themselves
+// (config.checkDataRing); this side's ring is the orchestrator's control
+// ring, which no gateway or worker may hold. Both the token join and the
+// join by certificate end here, so neither answer carries one.
 func (c *Cluster) remoteJoinAnswer(out *JoinResponse) {
 	out.GossipKey = ""
 	out.BootstrapPeers = []string{}
 	out.LinkEndpoints = append([]string(nil), c.cfg.ClusterLinkEndpoints...)
+	out.Credentials = JoinCredentials{}
 }
 
 // JoinPreflight checks a token (without using it) and dials the caller

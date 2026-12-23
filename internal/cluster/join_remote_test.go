@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -85,6 +86,7 @@ func TestJoinRemoteNode(t *testing.T) {
 	})
 	defer cleanup()
 	waitForLeader(t, leader, 10*time.Second)
+	writeTestKeyRing(t, leader)
 	var dials atomic.Int64
 	leader.joinDial = countingDial(&dials)
 	ctx := context.Background()
@@ -111,11 +113,14 @@ func TestJoinRemoteNode(t *testing.T) {
 	if !slices.Equal(out.LinkEndpoints, endpoints) || len(out.DialBack) != 0 {
 		t.Fatalf("remote answer: endpoints %v, dial-back %v", out.LinkEndpoints, out.DialBack)
 	}
+	assertNoKeyRing(t, "remote answer", out)
 	if rec, ok := leader.fsm.admittedNode("w-remote"); !ok || rec.Role != JoinRoleWorker {
 		t.Fatalf("admitted = %+v %v", rec, ok)
 	}
 	if again, err := leader.Join(ctx, req, src); err != nil || !again.Replay || again.GossipKey != "" {
 		t.Fatalf("remote retry = %+v, %v", again, err)
+	} else {
+		assertNoKeyRing(t, "remote retry", again)
 	}
 	if n := dials.Load(); n != 0 {
 		t.Fatalf("the remote join dialled the node %d times", n)
@@ -151,6 +156,35 @@ func TestJoinRemoteNode(t *testing.T) {
 	if err != nil || flat.GossipKey != testGossipKey || len(flat.LinkEndpoints) != 0 || len(flat.DialBack) != 2 {
 		t.Fatalf("flat join = %+v, %v", flat, err)
 	}
+	// A flat node still gets the one shared ring, as before.
+	if flat.Credentials.Custody != "file" || flat.Credentials.Key == "" || flat.Credentials.KeyRing == "" {
+		t.Fatalf("flat join lost the key ring: %+v", flat.Credentials)
+	}
+}
+
+// writeTestKeyRing puts a server key and its ring file where the join
+// answer reads them (credentialBundle), so an answer that carried them
+// would show it.
+func writeTestKeyRing(t *testing.T, c *Cluster) {
+	t.Helper()
+	if err := os.WriteFile(c.cfg.CredentialEncryptionKeyPath, []byte("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(c.cfg.KeyRingPath(), []byte(`{"format":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b := c.credentialBundle(); b.Key == "" || b.KeyRing == "" {
+		t.Fatalf("test ring not readable: %+v", b)
+	}
+}
+
+// assertNoKeyRing fails when a remote node's answer carries any key ring
+// (Phase 4a, D6): neither a key, a ring, a wrapped file nor a custody.
+func assertNoKeyRing(t *testing.T, what string, out JoinResponse) {
+	t.Helper()
+	if out.Credentials != (JoinCredentials{}) {
+		t.Fatalf("%s carries a key ring: %+v", what, out.Credentials)
+	}
 }
 
 // TestJoinRemoteByCert: a remote join by certificate (external-CA mode)
@@ -168,6 +202,7 @@ func TestJoinRemoteByCert(t *testing.T) {
 	})
 	defer cleanup()
 	waitForLeader(t, leader, 10*time.Second)
+	writeTestKeyRing(t, leader)
 	var dials atomic.Int64
 	leader.joinDial = countingDial(&dials)
 	src := netip.MustParseAddr("203.0.113.9")
@@ -178,6 +213,16 @@ func TestJoinRemoteByCert(t *testing.T) {
 	}
 	if out.Role != JoinRoleIngress || out.GossipKey != "" || len(out.BootstrapPeers) != 0 || out.LinkEndpoints != nil || dials.Load() != 0 {
 		t.Fatalf("remote cert join = %+v after %d dials", out, dials.Load())
+	}
+	assertNoKeyRing(t, "remote cert join", out)
+	// A flat cert join on the same node still gets the ring.
+	flatLeaf, _ := externalCALeaf(t, "gw-flat", JoinRoleIngress)
+	ports := dialBackListeners(t, 2)
+	leader.joinDial = nil
+	flat, err := leader.JoinByCert(context.Background(), flatLeaf, JoinByCertRequest{Version: version.Version, FSMOpsVersion: fsmOpsVersion,
+		Ports: &JoinPorts{Gossip: ports[0], Internal: ports[1]}}, netip.MustParseAddr("127.0.0.1"))
+	if err != nil || flat.Credentials.Key == "" {
+		t.Fatalf("flat cert join = %+v, %v", flat.Credentials, err)
 	}
 	srv, _ := externalCALeaf(t, "srv-remote", JoinRoleServer)
 	if _, err := leader.JoinByCert(context.Background(), srv, JoinByCertRequest{Version: version.Version, FSMOpsVersion: fsmOpsVersion, Remote: true}, src); !errors.Is(err, ErrJoinRemoteRole) {

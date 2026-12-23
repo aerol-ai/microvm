@@ -2,6 +2,7 @@ package nodejoin
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,10 +20,22 @@ const dataPlaneKey = "ZGF0YS1wbGFuZS1rZXktMQ=="
 
 // remoteRig is a joinRig whose orchestrator answers remote joins and, once
 // sandboxd restarts, lists the node through a gateway: the node itself and
-// an orchestrator node.
+// an orchestrator node. The node has its data plane's wrapped data ring,
+// as install.sh --key-custody wrapped leaves it (no plaintext key).
+//
+// The fake orchestrator still puts its key in a remote answer, as one from
+// before Phase 4a did: the join must install none of it.
 func remoteRig(t *testing.T) *joinRig {
 	t.Helper()
 	r := newJoinRig(t)
+	env, err := readEnvFile(r.paths.EnvFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, env["SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH"], "{}")
+	f, _ := os.OpenFile(r.paths.EnvFile, os.O_APPEND|os.O_WRONLY, 0)
+	_, _ = f.WriteString("SB_SECRET_PROVIDER=awskms\nSB_SECRET_AWS_KMS_KEY_ID=alias/customer-data-ring\nSB_CREDENTIAL_KEY_CUSTODY=wrapped\n")
+	_ = f.Close()
 	r.srv.linkEndpoints = []string{"link.cell-1.example:443"}
 	// The orchestrator never dials a remote node; a dial-back would fail.
 	r.srv.dialFail = true
@@ -63,6 +76,7 @@ func TestJoinRemoteGateway(t *testing.T) {
 	if !strings.Contains(r.out.String(), "waiting until the orchestrator sees node-a through a gateway") {
 		t.Fatalf("output:\n%s", r.out.String())
 	}
+	assertKeptDataRing(t, r)
 
 	// A re-run is a replay and changes nothing.
 	before := readFile(t, r.paths.ClusterEnv)
@@ -96,6 +110,80 @@ func TestJoinRemoteWorkerFromSettings(t *testing.T) {
 	}
 	if !cfg.OrchestratorRemote() || !cfg.IsWorker() || len(cfg.BootstrapPeers) != 0 {
 		t.Fatalf("loaded: remote %v, worker %v, peers %v", cfg.OrchestratorRemote(), cfg.IsWorker(), cfg.BootstrapPeers)
+	}
+	assertKeptDataRing(t, r)
+	if cfg.KeyRing() != config.KeyRingData || cfg.CredentialKeyCustody != "wrapped" || cfg.CredentialEncryptionKey != "" {
+		t.Fatalf("loaded ring %s, custody %s, plaintext key set %v", cfg.KeyRing(), cfg.CredentialKeyCustody, cfg.CredentialEncryptionKey != "")
+	}
+}
+
+// A remote node with no wrapped data ring is stopped before the join, by
+// token and by certificate, and nothing is written. The lab opt-out
+// (SB_CLUSTER_INSECURE_CREDENTIALS=true) lets it through.
+func TestJoinRemoteNeedsItsDataRing(t *testing.T) {
+	noRing := func(r *joinRig) {
+		env, _ := readEnvFile(r.paths.EnvFile)
+		if err := os.Remove(env["SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH"]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notWrapped := func(r *joinRig) {
+		f, _ := os.OpenFile(r.paths.EnvFile, os.O_APPEND|os.O_WRONLY, 0)
+		_, _ = f.WriteString("SB_CREDENTIAL_KEY_CUSTODY=file\n")
+		_ = f.Close()
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(*joinRig)
+		want  string
+	}{
+		{"no wrapped file", noRing, "no wrapped data ring at"},
+		{"custody not wrapped", notWrapped, "this node's key is not wrapped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := remoteRig(t)
+			tc.setup(r)
+			if _, err := r.run(t, JoinOptions{Token: r.srv.token(cluster.JoinRoleWorker), Remote: true, GossipKey: dataPlaneKey}); !errors.Is(err, ErrPreflight) || !strings.Contains(r.out.String(), tc.want) {
+				t.Fatalf("token join = %v\n%s", err, r.out.String())
+			}
+			if exists(r.paths.ClusterEnv) || r.srv.remoteCalls != 1 {
+				t.Fatalf("a refused join wrote cluster.env or called join (%d calls)", r.srv.remoteCalls)
+			}
+			r.host.notRoot = true
+			writeExternalCATLS(t, r, "pod-w1", cluster.JoinRoleWorker)
+			if _, err := r.run(t, JoinOptions{ByCertificate: true, FilesOnly: true, Remote: true, GossipKey: dataPlaneKey}); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("cert join = %v", err)
+			}
+			if exists(r.paths.ClusterEnv) {
+				t.Fatal("a refused cert join wrote cluster.env")
+			}
+			f, _ := os.OpenFile(r.paths.EnvFile, os.O_APPEND|os.O_WRONLY, 0)
+			_, _ = f.WriteString("SB_CLUSTER_INSECURE_CREDENTIALS=true\n")
+			_ = f.Close()
+			if _, err := r.run(t, JoinOptions{ByCertificate: true, FilesOnly: true, Remote: true, GossipKey: dataPlaneKey}); err != nil {
+				t.Fatalf("lab opt-out cert join = %v", err)
+			}
+		})
+	}
+}
+
+// assertKeptDataRing: a remote join wrote no key of the orchestrator's
+// (Phase 4a): no plaintext key file, no key setting in cluster.env, and the
+// node's own wrapped data ring is untouched.
+func assertKeptDataRing(t *testing.T, r *joinRig) {
+	t.Helper()
+	base, _ := readEnvFile(r.paths.EnvFile)
+	env, _ := readEnvFile(r.paths.ClusterEnv)
+	for _, k := range []string{"SB_CREDENTIAL_ENCRYPTION_KEY", "SB_CREDENTIAL_ENCRYPTION_KEY_PATH", "SB_CREDENTIAL_KEY_CUSTODY", "SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH"} {
+		if v, ok := env[k]; ok {
+			t.Fatalf("a remote join set %s=%q in cluster.env", k, v)
+		}
+	}
+	if exists(base["SB_CREDENTIAL_ENCRYPTION_KEY_PATH"]) {
+		t.Fatal("a remote join installed the orchestrator's key")
+	}
+	if readFile(t, base["SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH"]) != "{}" {
+		t.Fatal("a remote join replaced the node's wrapped data ring")
 	}
 }
 
@@ -221,6 +309,7 @@ func TestJoinRemoteByCertificate(t *testing.T) {
 	if env["SB_CLUSTER_ORCHESTRATOR"] != "remote" || env["SB_GOSSIP_SECRET_KEY"] != dataPlaneKey || env["SB_CLUSTER_ORCHESTRATOR_FILE"] != r.paths.orchestratorFilePath() || r.srv.remoteCalls != 1 {
 		t.Fatalf("cluster.env = %v, remote calls %d", env, r.srv.remoteCalls)
 	}
+	assertKeptDataRing(t, r)
 }
 
 func TestPreflightRemote(t *testing.T) {
@@ -239,6 +328,9 @@ func TestPreflightRemote(t *testing.T) {
 	}
 	if c := checks["gossip key"]; c.Status != StatusFail {
 		t.Fatalf("gossip key check with no key = %+v", c)
+	}
+	if c := checks["data ring"]; c.Status != StatusOK || !strings.Contains(c.Detail, "wrapped by awskms") {
+		t.Fatalf("data ring check = %+v", c)
 	}
 	if c := checks["local ports"]; !strings.Contains(c.Detail, "7004") {
 		t.Fatalf("a gateway's local ports leave out the entry: %+v", c)

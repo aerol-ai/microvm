@@ -107,8 +107,10 @@ func (j *Joiner) runByCert(ctx context.Context, o JoinOptions) (JoinResult, erro
 		return JoinResult{}, err
 	}
 	if rj.on {
-		if c := rj.gossipKeyCheck(env); c.Status == StatusFail {
-			return JoinResult{}, fmt.Errorf("%s; %s", c.Detail, c.Fix)
+		for _, c := range []Check{rj.gossipKeyCheck(env), dataRingCheck(env)} {
+			if c.Status == StatusFail {
+				return JoinResult{}, fmt.Errorf("%s; %s", c.Detail, c.Fix)
+			}
 		}
 	} else {
 		closeListeners, err := dialBackListeners(j.Host, rolePorts(role, false))

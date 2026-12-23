@@ -15,7 +15,7 @@ import (
 
 // Remote joins (plans/managed-sandbox-plane.md Phase 1 item 5). A BYOC
 // gateway or worker (SB_CLUSTER_ORCHESTRATOR=remote) joins an orchestrator
-// it reaches only over outbound 443, so the join differs in four ways:
+// it reaches only over outbound 443, so the join differs in five ways:
 //
 //   - no dial-back: the orchestrator never dials this node, so no listener
 //     is opened for it, and the join says "remote" (cluster.joinReach);
@@ -23,6 +23,9 @@ import (
 //     (--peers), never the orchestrator's, which the answer leaves out;
 //   - a gateway's orchestrator file, from the link endpoints the answer
 //     names, unless the node already has one;
+//   - the data plane's own data ring, wrapped, which the node already
+//     has: the answer carries no key ring (Phase 4a), and the join writes
+//     none, so it never replaces the node's;
 //   - the wait ends when the orchestrator, through a gateway, lists this
 //     node alive: the first link or gateway report is the remote node's
 //     real admission.
@@ -83,6 +86,31 @@ func (rj remoteJoin) gossipKeyCheck(env nodeEnv) Check {
 	}
 	c.Status, c.Detail = StatusFail, "a remote node's join answer carries no gossip key, and this node has none"
 	c.Fix = "give --gossip-key: the same key on every node of this data plane (make one with: openssl rand -base64 32)"
+	return c
+}
+
+// dataRingCheck: a remote node's join answer carries no key ring either
+// (Phase 4a, D6). The data plane's data ring is wrapped by a key store the
+// customer holds and made once on the customer's side, so the node must
+// have it before it joins, as sandboxd's own boot check asks
+// (config.checkDataRing). SB_CLUSTER_INSECURE_CREDENTIALS=true is that
+// check's lab opt-out, and passes here too.
+func dataRingCheck(env nodeEnv) Check {
+	c := Check{Name: "data ring", Status: StatusOK}
+	if strings.EqualFold(env.get("SB_CLUSTER_INSECURE_CREDENTIALS"), "true") {
+		c.Detail = "not checked: SB_CLUSTER_INSECURE_CREDENTIALS=true (a lab only)"
+		return c
+	}
+	wrapped := env.wrappedKeyPath()
+	fix := "make the data ring once with the customer's key store settings: sandboxd key wrap --generate --seed; then give the same wrapped file to every gateway and worker, with SB_CREDENTIAL_KEY_CUSTODY=wrapped"
+	switch {
+	case !strings.EqualFold(env.get("SB_CREDENTIAL_KEY_CUSTODY"), "wrapped"):
+		c.Status, c.Detail, c.Fix = StatusFail, "a remote node's join answer carries no key ring, and this node's key is not wrapped (SB_CREDENTIAL_KEY_CUSTODY)", fix
+	case !fileExistsAt(wrapped):
+		c.Status, c.Detail, c.Fix = StatusFail, "a remote node's join answer carries no key ring, and this node has no wrapped data ring at "+wrapped, fix
+	default:
+		c.Detail = "the data plane's own ring, wrapped by " + env.get("SB_SECRET_PROVIDER") + ", at " + wrapped
+	}
 	return c
 }
 

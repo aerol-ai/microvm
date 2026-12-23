@@ -4507,7 +4507,15 @@ func getEnv(key, fallback string) string {
 // distributed key file. With custody=wrapped it is the wrapped file only: a
 // plaintext copy is exactly what wrapped custody removes, so it does not
 // count here.
+//
+// Each role is asked only for its own ring (key_rings.go): a remote
+// gateway or worker for the data ring, wrapped; every other node for the
+// ring it holds, as before. It runs before loadLinkConfig, so remote mode
+// is read from the environment too.
 func checkClusterCredentialKey(cfg Config) error {
+	if cfg.ClusterOrchestratorRemote || orchestratorRemoteEnv() {
+		return checkDataRing(cfg)
+	}
 	if cfg.CredentialKeyCustody == "wrapped" {
 		if _, err := os.Stat(cfg.CredentialKeyWrappedPath); err != nil {
 			if os.IsNotExist(err) {

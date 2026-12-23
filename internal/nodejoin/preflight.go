@@ -566,7 +566,7 @@ func (pf *Preflighter) Run(ctx context.Context, o PreflightOptions) (Report, err
 	r.add(localChecks(pf.Host, pf.Paths, env, ports, minFree)...)
 	r.add(remote.checks...)
 	if isRemote {
-		r.add(remoteJoin{on: true}.gossipKeyCheck(env))
+		r.add(remoteJoin{on: true}.gossipKeyCheck(env), dataRingCheck(env))
 	}
 	joinRole := role
 	if remote.role != "" {
