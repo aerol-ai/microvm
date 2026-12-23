@@ -200,9 +200,12 @@ func (c *Cluster) recordLinkReport(gw string, r LinkReport) {
 		}
 		kept = append(kept, m)
 	}
-	for _, m := range c.link.witness.record(gw, LinkReport{Members: kept}) {
-		c.gossip.upsertLinkMember(m.member(linkInternalURL(m.NodeID), true))
+	changed := c.link.witness.record(gw, LinkReport{Members: kept})
+	put := make([]Member, 0, len(changed))
+	for _, m := range changed {
+		put = append(put, m.member(linkInternalURL(m.NodeID), true))
 	}
+	c.gossip.upsertLinkMembers(put)
 }
 
 // linkInfo is the sync answer: this node, the leader and the orchestrator

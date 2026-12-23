@@ -198,6 +198,43 @@ func TestRecordLinkReport(t *testing.T) {
 	}
 }
 
+// A gateway's report lands in the member index in one rebuild (BYOC M1
+// review, core P3 1): every member is there, a denied one is not, an empty
+// id is skipped, the gossip member stays, and the control plane and
+// feature floor are rebuilt from the whole set.
+func TestRecordLinkReportInOneRebuild(t *testing.T) {
+	c, l := linkTestCluster(t,
+		Member{NodeID: "orch-2", Role: config.NodeRoleServer, InternalURL: "https://10.0.0.2:7002", Alive: true, FSMOpsVersion: fsmOpsVersion})
+	c.gossip.memberIndex.denied = func(id string) bool { return id == "w-denied" }
+	report := LinkReport{Members: []LinkMember{{NodeID: "w-denied", Role: config.NodeRoleWorker}, {NodeID: "orch-2", Role: config.NodeRoleWorker}}}
+	for n := range 2000 {
+		report.Members = append(report.Members, LinkMember{NodeID: fmt.Sprintf("w-%04d", n), Role: config.NodeRoleWorker, FSMOpsVersion: fsmOpsVersion})
+	}
+	c.recordLinkReport("gw-1", report)
+	for _, id := range []string{"w-0000", "w-1999"} {
+		if m, ok := c.gossip.lookupMember(id); !ok || !m.Alive || m.InternalURL != linkInternalURL(id) {
+			t.Fatalf("%s = %+v, %v", id, m, ok)
+		}
+	}
+	if _, ok := c.gossip.lookupMember("w-denied"); ok {
+		t.Fatal("a denied node was put in the index")
+	}
+	if !l.witness.reportedWithin("w-1999", time.Second) {
+		t.Fatal("the witness missed the report")
+	}
+	if m, _ := c.gossip.lookupMember("orch-2"); m.InternalURL != "https://10.0.0.2:7002" {
+		t.Fatalf("gossip member replaced: %+v", m)
+	}
+	if cp := c.gossip.currentMemberIndex().controlPlaneSnapshot(); len(cp) != 1 || cp[0].NodeID != "orch-2" {
+		t.Fatalf("control plane = %+v", cp)
+	}
+	if floor, alive := c.gossip.currentMemberIndex().featureFloor(); alive != 2001 || floor != int64(fsmOpsVersion) {
+		t.Fatalf("floor %d over %d alive, want %d over 2001", floor, alive, fsmOpsVersion)
+	}
+	c.gossip.currentMemberIndex().upsertAll([]Member{{NodeID: ""}}) // nothing to put: no rebuild, no panic
+	(*gossipMemberIndex)(nil).upsertAll([]Member{{NodeID: "x"}})
+}
+
 func TestClusterLinkAuthorizerAndBrake(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	c, l := linkTestCluster(t,
