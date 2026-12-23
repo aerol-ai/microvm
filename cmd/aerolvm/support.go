@@ -13,11 +13,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,10 +36,10 @@ import (
 // sees.
 //
 // The rule is "copy what is known to be safe", never "remove what looks
-// secret": settings come by name from an allowlist and must have their
-// expected shape (support_allowlist.go), API records are decoded into
-// structs that name each field the bundle keeps, and free text (log lines,
-// Kubernetes event messages, error strings) is left out, because it can
+// secret": settings come by name from an allowlist and must hold one of
+// their known values (support_allowlist.go), API records are decoded into
+// structs that name each field the bundle keeps, and free text (Kubernetes
+// event and condition messages, error strings) is left out, because it can
 // hold env values, registry URLs with passwords, or commands. Only
 // --include-text adds free text, and it is printed in full before the file
 // is written. The whole content is printed before the one file is written,
@@ -55,7 +57,34 @@ const (
 	supportMaxEvents = 200
 	// supportKubectlTimeout bounds each kubectl read.
 	supportKubectlTimeout = 60 * time.Second
+	// supportEnvFileMax bounds the env file read. sandboxd's own files are
+	// a few KiB; an inline certificate or key makes one line long, never
+	// megabytes. A bigger file (or /dev/zero) is refused, not read.
+	supportEnvFileMax = 4 << 20
 )
+
+// The chart's namespaces, read when --namespace is not given and the
+// login cannot list AerolClusters across namespaces: a single install's
+// "aerolvm", the EKS and BYOC install's "aerolvm-system"
+// (docs/.../kubernetes/eks.mdx), and the chart's default
+// cluster.workerNamespace for the workers (charts/aerolvm/values.yaml).
+// kubectl lists nothing, with exit 0, for a namespace that does not exist,
+// so a read that finds nothing is recorded as "empty", never as "ok".
+var supportDefaultNamespaces = []string{"aerolvm", "aerolvm-system"}
+
+const supportDefaultWorkerNamespace = "aerolvm-workers"
+
+// supportSingleNode is the name a single node goes by in a bundle.
+const supportSingleNode = "single-node"
+
+// supportPodSelector picks AerolVM's own pods. Sandbox pods carry the same
+// name label (internal/runtime/kubepod/podspec.go) with component=sandbox;
+// their names are sandbox ids and their images are the customer's, so they
+// never go in, even when a flag names the sandbox namespace.
+const supportPodSelector = "app.kubernetes.io/name=aerolvm,app.kubernetes.io/component!=sandbox"
+
+// supportSandboxComponent is the component label of a sandbox pod.
+const supportSandboxComponent = "sandbox"
 
 // supportKubectl runs kubectl for a bundle; tests replace it.
 var supportKubectl = kubectlRunner
@@ -76,7 +105,7 @@ type supportOptions struct {
 // the manifest through it.
 type supportSource struct {
 	Name       string `json:"name"`
-	Status     string `json:"status"` // ok, skipped or failed
+	Status     string `json:"status"` // ok, empty, skipped or failed
 	Code       string `json:"code,omitempty"`
 	HTTPStatus int    `json:"http_status,omitempty"`
 	Note       string `json:"note,omitempty"`
@@ -114,6 +143,12 @@ func (g *supportGather) ok(name string) {
 	g.sources = append(g.sources, supportSource{Name: name, Status: "ok"})
 }
 
+// empty records a read that worked and found nothing: support must see
+// "nothing there", not "ok".
+func (g *supportGather) empty(name, note string) {
+	g.sources = append(g.sources, supportSource{Name: name, Status: "empty", Note: note})
+}
+
 func (g *supportGather) skip(name, note string) {
 	g.sources = append(g.sources, supportSource{Name: name, Status: "skipped", Note: note})
 }
@@ -149,7 +184,7 @@ func (g *supportGather) add(name string, v any) {
 
 func (g *supportGather) anyRead() bool {
 	for _, s := range g.sources {
-		if s.Status == "ok" {
+		if s.Status == "ok" || s.Status == "empty" {
 			return true
 		}
 	}
@@ -167,7 +202,7 @@ func runSupport(ctx context.Context, a *app, args []string) int {
 	flags.StringVar(&o.output, "output", "", "")
 	flags.StringVar(&o.envFile, "env-file", "", "")
 	flags.StringVar(&o.kubeContext, "kube-context", "", "")
-	flags.StringVar(&o.namespace, "namespace", "aerolvm", "")
+	flags.StringVar(&o.namespace, "namespace", "", "")
 	flags.StringVar(&o.workerNamespace, "worker-namespace", "", "")
 	flags.BoolVar(&o.includeText, "include-text", false, "")
 	flags.BoolVar(&o.yes, "yes", false, "")
@@ -182,9 +217,6 @@ func runSupport(ctx context.Context, a *app, args []string) int {
 	o.envFileSet = o.envFile != ""
 	if !o.envFileSet {
 		o.envFile = supportEnvFile
-	}
-	if o.workerNamespace == "" {
-		o.workerNamespace = o.namespace
 	}
 	created := a.clock().UTC()
 	stamp := "aerolvm-support-" + created.Format("20060102-150405")
@@ -256,11 +288,12 @@ func (g *supportGather) finish(created time.Time) []supportFile {
 		files = append(files, manifestFile{Name: f.name, Bytes: len(f.data), SHA256: hex.EncodeToString(sum[:])})
 	}
 	leftOut := []string{
-		"every setting whose name is not on the allowlist, and an allowlisted setting whose value is not a plain value of its kind",
+		"every setting whose name is not on the allowlist, and the value of an allowlisted setting that is not one of its known values (its name is under set_not_shown)",
+		"addresses: the API's host name and port, the settings file's path, and a single node's host name",
 		"every field of an API or Kubernetes record that is not on the allowlist",
 	}
 	if !g.o.includeText {
-		leftOut = append(leftOut, "free text: log lines, Kubernetes event and condition messages, and error strings (--include-text adds it)")
+		leftOut = append(leftOut, "free text: Kubernetes event and condition messages, and error strings (--include-text adds it; no logs are read)")
 	}
 	manifest := map[string]any{
 		"format":          supportBundleFormat,
@@ -288,6 +321,11 @@ func (a *app) previewSupport(c *commonFlags, o supportOptions, files []supportFi
 			out[f.name] = json.RawMessage(f.data)
 		}
 		a.printJSON(map[string]any{"output": o.output, "files": out})
+		if o.includeText {
+			// stdout is JSON for a program; the person running it still
+			// reads stderr.
+			a.note("aerolvm: warning: free text is IN this bundle: %d piece(s) in text.json. Free text can hold passwords, tokens or commands. Read it before you write the file.", len(g.text))
+		}
 		return
 	}
 	w := bufio.NewWriter(a.stdout)
@@ -296,7 +334,7 @@ func (a *app) previewSupport(c *commonFlags, o supportOptions, files []supportFi
 		fmt.Fprintf(w, "Free text is IN this bundle: %d piece(s) in text.json, shown below in full.\n", len(g.text))
 		fmt.Fprintf(w, "Free text can hold passwords, tokens or commands. Read it before you write the file.\n")
 	} else {
-		fmt.Fprintf(w, "Left out: settings not on the allowlist, and %d piece(s) of free text (log lines, event messages, error strings). --include-text adds the free text.\n", g.textSeen)
+		fmt.Fprintf(w, "Left out: settings not on the allowlist, and %d piece(s) of free text (event messages, error strings). --include-text adds the free text.\n", g.textSeen)
 	}
 	for _, f := range files {
 		fmt.Fprintf(w, "\n=== %s\n", f.name)
@@ -373,14 +411,27 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// supportAPIHost is the API URL's scheme and host: a URL's user part,
-// path and query are left out.
-func supportAPIHost(apiURL string) string {
+// supportAPIPlace is what a bundle says about the API address: its scheme,
+// and whether its host is this machine, inside a Kubernetes cluster, or
+// somewhere else. The host name, address, port and path stay out.
+func supportAPIPlace(apiURL string) (scheme, place string) {
 	u, err := url.Parse(apiURL)
 	if err != nil || u.Host == "" {
-		return ""
+		return "", ""
 	}
-	return u.Scheme + "://" + u.Host
+	scheme = "other"
+	if u.Scheme == "http" || u.Scheme == "https" {
+		scheme = u.Scheme
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	ip := net.ParseIP(host)
+	switch {
+	case host == "localhost" || strings.HasSuffix(host, ".localhost") || (ip != nil && ip.IsLoopback()):
+		return scheme, "loopback"
+	case strings.HasSuffix(host, ".svc") || strings.Contains(host, ".svc.") || strings.HasSuffix(host, ".cluster.local"):
+		return scheme, "in-cluster"
+	}
+	return scheme, "other"
 }
 
 // supportNode is the part of a node a bundle keeps. Addresses, labels and
@@ -459,7 +510,8 @@ func (g *supportGather) readSandboxd(ctx context.Context) {
 		g.failed("sandboxd login", err)
 		return
 	}
-	status := map[string]any{"api": supportAPIHost(conn.apiURL)}
+	scheme, place := supportAPIPlace(conn.apiURL)
+	status := map[string]any{"api_scheme": scheme, "api_host": place}
 	defer g.add("sandboxd/status.json", status)
 
 	var health models.HealthStatus
@@ -537,13 +589,12 @@ func (g *supportGather) readNodes(ctx context.Context, conn connection, ml membe
 		local, err := g.a.localCapacity(ctx, g.c)
 		if err != nil {
 			g.failed("sandboxd /v1/capacity", err)
-			local = nodeRecord{NodeID: conn.apiURL}
-			if u, err := url.Parse(conn.apiURL); err == nil && u.Hostname() != "" {
-				local.NodeID = u.Hostname()
-			}
 		} else {
 			g.ok("sandboxd /v1/capacity")
 		}
+		// `top nodes` names a single node by the API's host name, which
+		// is an address: the bundle calls it what it is.
+		local.NodeID = supportSingleNode
 		local.Alive, local.Version, local.Role = alive, version, "single"
 		records = []nodeRecord{local}
 	}
@@ -591,7 +642,8 @@ func (g *supportGather) readMetrics(ctx context.Context, conn connection) {
 }
 
 // supportParseMetrics reads Prometheus text. Only allowlisted families are
-// kept, and a label value that is not a short code becomes "other", its
+// kept, by exact name. An error family's label value that is not a short
+// code, and a link family's that is not on its list, becomes "other", its
 // count added to the others.
 func supportParseMetrics(raw []byte) (counts, link []supportCount) {
 	sums := map[supportCount]float64{}
@@ -608,7 +660,8 @@ func supportParseMetrics(raw []byte) (counts, link []supportCount) {
 			continue
 		}
 		name := line[:end]
-		if !supportErrorFamilies[name] && !strings.HasPrefix(name, supportLinkPrefix) {
+		linkKeys, isLink := supportLinkFamilies[name]
+		if !supportErrorFamilies[name] && !isLink {
 			continue
 		}
 		labels, rest, ok := promLabels(line[end:])
@@ -624,11 +677,20 @@ func supportParseMetrics(raw []byte) (counts, link []supportCount) {
 			continue
 		}
 		key := supportCount{Metric: name}
+		code := supportCode
+		if isLink {
+			code = func(v string) string {
+				if slices.Contains(linkKeys, v) {
+					return v
+				}
+				return "other"
+			}
+		}
 		if l, ok := labels["key"]; ok {
-			key.Code = supportCode(l)
+			key.Code = code(l)
 		}
 		if l, ok := labels["key2"]; ok {
-			key.Code2 = supportCode(l)
+			key.Code2 = code(l)
 		}
 		if _, seen := sums[key]; !seen {
 			order = append(order, key)
@@ -637,7 +699,7 @@ func supportParseMetrics(raw []byte) (counts, link []supportCount) {
 	}
 	for _, k := range order {
 		k.Count = sums[k]
-		if strings.HasPrefix(k.Metric, supportLinkPrefix) {
+		if _, isLink := supportLinkFamilies[k.Metric]; isLink {
 			link = append(link, k)
 		} else {
 			counts = append(counts, k)
@@ -703,13 +765,14 @@ func promLabels(s string) (map[string]string, string, bool) {
 	}
 }
 
-// supportSettingSet is one place's settings: the allowlisted ones with a
-// plain value, the allowlisted names whose value was left out, and how
-// many names were not on the allowlist (their names stay out too).
+// supportSettingSet is one place's settings: the allowlisted ones with an
+// allowed value, the allowlisted names that are set but whose value is not
+// shown, and how many names were not on the allowlist (their names stay
+// out too).
 type supportSettingSet struct {
 	Source         string            `json:"source"`
 	Settings       map[string]string `json:"settings"`
-	ValueLeftOut   []string          `json:"value_left_out,omitempty"`
+	SetNotShown    []string          `json:"set_not_shown,omitempty"`
 	FromReference  []string          `json:"from_reference,omitempty"`
 	NotOnAllowlist int               `json:"not_on_allowlist"`
 }
@@ -719,23 +782,29 @@ func newSettingSet(source string) *supportSettingSet {
 }
 
 func (s *supportSettingSet) add(name, value string) {
-	kind, ok := supportSettings[name]
+	rule, ok := supportSettings[name]
 	if !ok {
 		s.NotOnAllowlist++
 		return
 	}
-	if v, ok := settingValue(kind, value); ok {
+	s.SetNotShown = slices.DeleteFunc(s.SetNotShown, func(n string) bool { return n == name })
+	v, ok := settingValue(rule, value)
+	switch {
+	case ok:
 		s.Settings[name] = v
-		return
+	case strings.TrimSpace(value) == "":
+		// Set to nothing: the default. An empty value holds no secret.
+		s.Settings[name] = ""
+	default:
+		delete(s.Settings, name)
+		s.SetNotShown = append(s.SetNotShown, name)
 	}
-	delete(s.Settings, name)
-	s.ValueLeftOut = append(s.ValueLeftOut, name)
 }
 
 // readEnvFile reads a VM install's settings file, by the allowlist.
 func (g *supportGather) readEnvFile() {
 	const name = "env file"
-	b, err := os.ReadFile(g.o.envFile)
+	f, err := os.Open(g.o.envFile)
 	switch {
 	case err != nil && errors.Is(err, fs.ErrNotExist) && !g.o.envFileSet:
 		g.skip(name, "no "+supportEnvFile+" on this machine")
@@ -751,9 +820,19 @@ func (g *supportGather) readEnvFile() {
 		g.failed(name, &agenttools.Error{Code: code, Message: err.Error()})
 		return
 	}
-	set := newSettingSet(filepath.Clean(g.o.envFile))
-	sc := bufio.NewScanner(bytes.NewReader(b))
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	defer f.Close()
+	// The path stays out: a home folder names its user. The source says
+	// only whether it was the install's own file.
+	source := "env file " + supportEnvFile
+	if g.o.envFileSet && filepath.Clean(g.o.envFile) != supportEnvFile {
+		source = "env file named by --env-file"
+	}
+	set := newSettingSet(source)
+	// One line may be as long as the whole cap, so a long inline value
+	// never stops the scan early; a file past the cap is refused whole.
+	limited := &io.LimitedReader{R: f, N: supportEnvFileMax + 1}
+	sc := bufio.NewScanner(limited)
+	sc.Buffer(make([]byte, 64<<10), supportEnvFileMax+1)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -769,6 +848,16 @@ func (g *supportGather) readEnvFile() {
 			v = v[1 : len(v)-1]
 		}
 		set.add(strings.TrimSpace(k), v)
+	}
+	// A file read in part is not written: its settings would look whole.
+	// The scan ends at the limit, so a limit used up means a bigger file.
+	switch err := sc.Err(); {
+	case limited.N == 0 || errors.Is(err, bufio.ErrTooLong):
+		g.failed(name, &agenttools.Error{Code: "too_large", Message: fmt.Sprintf("larger than %d bytes", supportEnvFileMax)})
+		return
+	case err != nil:
+		g.failed(name, &agenttools.Error{Code: "read_failed", Message: err.Error()})
+		return
 	}
 	g.ok(name)
 	g.add("settings/env-file.json", set)
@@ -787,63 +876,179 @@ func kubectlCode(err error) string {
 }
 
 // readKubernetes reads the operator's AerolClusters, the install's pods
-// (their state and allowlisted settings) and the namespace's events, with
-// the customer's own kubectl and context.
+// (their state and allowlisted settings) and their events, with the
+// customer's own kubectl and context. Without --namespace it finds the
+// install by its AerolClusters, or reads the chart's namespaces; without
+// --worker-namespace it also reads the chart's worker namespace. A read
+// that finds nothing is "empty" in the manifest, with a warning on screen
+// when that leaves the bundle with no AerolCluster or no pod.
 func (g *supportGather) readKubernetes(ctx context.Context) {
 	if g.o.kubeContext == "" {
 		g.skip("kubernetes", "no --kube-context given")
 		return
 	}
 	kubectl := supportKubectl(g.o.kubeContext)
-	// get runs one kubectl read and decodes its JSON into v; the source is
-	// "ok" only when both worked.
-	get := func(name string, v any, args ...string) bool {
+	// run is one kubectl read decoded into v. kubectl's own words are free
+	// text; its failure is a code.
+	run := func(v any, args ...string) error {
 		ctx, cancel := context.WithTimeout(ctx, supportKubectlTimeout)
 		defer cancel()
 		raw, err := kubectl(ctx, args...)
 		if err != nil {
-			g.failed(name, &agenttools.Error{Code: kubectlCode(err), Message: err.Error()})
-			return false
+			return &agenttools.Error{Code: kubectlCode(err), Message: err.Error()}
 		}
 		if err := json.Unmarshal(raw, v); err != nil {
-			g.failed(name, &agenttools.Error{Code: "unreadable", Message: err.Error()})
+			return &agenttools.Error{Code: "unreadable", Message: err.Error()}
+		}
+		return nil
+	}
+	get := func(name string, v any, args ...string) bool {
+		if err := run(v, args...); err != nil {
+			g.failed(name, err)
 			return false
 		}
-		g.ok(name)
 		return true
 	}
+	found := func(name string, n int, note string) {
+		if n > 0 {
+			g.ok(name)
+		} else {
+			g.empty(name, note)
+		}
+	}
+
+	// The install's namespaces, and its AerolClusters.
 	var clusters aerolClusterList
-	if get("kubernetes aerolclusters", &clusters, "get", "aerolclusters.aerolvm.io", "-n", g.o.namespace, "-o", "json") {
+	clustersRead := false
+	install := []string{g.o.namespace}
+	if g.o.namespace == "" {
+		const all = "kubernetes aerolclusters, all namespaces"
+		err := run(&clusters, "get", "aerolclusters.aerolvm.io", "-A", "-o", "json")
+		switch {
+		case err == nil && len(clusters.Items) > 0:
+			g.ok(all)
+			clustersRead, install = true, nil
+			for _, it := range clusters.Items {
+				install = appendNew(install, it.Metadata.Namespace)
+			}
+		case err == nil:
+			g.empty(all, "no AerolCluster in any namespace")
+			clustersRead, install = true, supportDefaultNamespaces
+		default:
+			// Often a login that may not list across namespaces: not a
+			// failure of the bundle, so it reads the chart's namespaces.
+			code := supportCode(agenttools.Classify(err).Code)
+			g.skip(all, "could not list across namespaces ("+code+"); read the chart's namespaces one by one")
+			g.addText(all, "error", err.Error())
+			install = supportDefaultNamespaces
+		}
+	}
+	if !clustersRead {
+		for _, ns := range install {
+			name := "kubernetes aerolclusters " + ns
+			var l aerolClusterList
+			if get(name, &l, "get", "aerolclusters.aerolvm.io", "-n", ns, "-o", "json") {
+				clustersRead = true
+				found(name, len(l.Items), "no AerolCluster in namespace "+ns)
+				clusters.Items = append(clusters.Items, l.Items...)
+			}
+		}
+	}
+	if clustersRead {
 		g.add("kubernetes/aerolclusters.json", g.aerolClusters(clusters))
+		if len(clusters.Items) == 0 {
+			g.a.note("aerolvm: warning: no AerolCluster in namespace(s) %s. An install without the operator has none; else name its namespace with --namespace", strings.Join(install, ", "))
+		}
 	}
-	namespaces := []string{g.o.namespace}
-	if g.o.workerNamespace != g.o.namespace {
-		namespaces = append(namespaces, g.o.workerNamespace)
+	clusterNames := map[string]bool{}
+	for _, it := range clusters.Items {
+		clusterNames[it.Metadata.Namespace+"/"+it.Metadata.Name] = true
 	}
-	var pods []map[string]any
-	var settings []*supportSettingSet
-	var events []map[string]any
-	podsRead, eventsRead := false, false
+
+	// The pods: the install's namespaces, then the workers'.
+	given := map[string]bool{g.o.namespace: g.o.namespace != "", g.o.workerNamespace: g.o.workerNamespace != ""}
+	workers := g.o.workerNamespace
+	if workers == "" {
+		workers = supportDefaultWorkerNamespace
+	}
+	namespaces := appendNew(append([]string(nil), install...), workers)
+	pods, settings := []map[string]any{}, []*supportSettingSet{}
+	podNames := map[string][]string{}
+	sandboxes, podsRead := 0, false
+	var emptyFound []string
 	for _, ns := range namespaces {
+		name := "kubernetes pods " + ns
 		var pl supportPodList
-		if get("kubernetes pods "+ns, &pl, "get", "pods", "-n", ns, "-l", "app.kubernetes.io/name=aerolvm", "-o", "json") {
-			podsRead = true
-			p, s := g.kubePods(ns, pl)
-			pods, settings = append(pods, p...), append(settings, s...)
+		if !get(name, &pl, "get", "pods", "-n", ns, "-l", supportPodSelector, "-o", "json") {
+			continue
 		}
-		var el supportEventList
-		if get("kubernetes events "+ns, &el, "get", "events", "-n", ns, "-o", "json") {
-			eventsRead = true
-			events = append(events, g.kubeEvents(ns, el)...)
+		podsRead = true
+		p, s, sb := g.kubePods(ns, pl)
+		sandboxes += sb
+		pods, settings = append(pods, p...), append(settings, s...)
+		for _, pod := range p {
+			podNames[ns] = append(podNames[ns], pod["name"].(string))
 		}
+		found(name, len(p), "no AerolVM pods in namespace "+ns)
+		switch {
+		case len(p) > 0:
+		case given[ns]:
+			g.a.note("aerolvm: warning: no AerolVM pods in namespace %s", ns)
+		default:
+			emptyFound = append(emptyFound, ns)
+		}
+	}
+	if len(pods) == 0 && len(emptyFound) > 0 {
+		g.a.note("aerolvm: warning: no AerolVM pods in namespace(s) %s. Name yours with --namespace and --worker-namespace", strings.Join(emptyFound, ", "))
 	}
 	if podsRead {
-		g.add("kubernetes/pods.json", map[string]any{"pods": pods})
+		g.add("kubernetes/pods.json", map[string]any{"pods": pods, "sandbox_pods_left_out": sandboxes})
 		g.add("kubernetes/settings.json", map[string]any{"containers": settings})
+	}
+
+	// The events of the objects read above. Another object's event (a
+	// sandbox pod's, another app's) is counted by reason, with no name.
+	keep := func(ns, kind, name string) bool {
+		switch kind {
+		case "Pod":
+			return slices.Contains(podNames[ns], name)
+		case "AerolCluster":
+			return clusterNames[ns+"/"+name]
+		case "StatefulSet", "Deployment", "DaemonSet", "ReplicaSet", "Job":
+			// A controller of a pod read above: the pod's name is its own
+			// name and a suffix.
+			for _, p := range podNames[ns] {
+				if strings.HasPrefix(p, name+"-") {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	events, eventsRead := []map[string]any{}, false
+	for _, ns := range namespaces {
+		if len(podNames[ns]) == 0 && !given[ns] {
+			continue
+		}
+		name := "kubernetes events " + ns
+		var el supportEventList
+		if get(name, &el, "get", "events", "-n", ns, "-o", "json") {
+			eventsRead = true
+			found(name, len(el.Items), "no events in namespace "+ns+" (Kubernetes keeps them for about an hour)")
+			events = append(events, g.kubeEvents(ns, el, keep)...)
+		}
 	}
 	if eventsRead {
 		g.add("kubernetes/events.json", supportEventSummary(events))
 	}
+}
+
+// appendNew appends v unless list already holds it.
+func appendNew(list []string, v string) []string {
+	if slices.Contains(list, v) {
+		return list
+	}
+	return append(list, v)
 }
 
 type kubeMeta struct {
@@ -960,36 +1165,46 @@ func (g *supportGather) conditions(object string, in []kubeCondition) []map[stri
 
 // supportPodList is the part of `kubectl get pods -o json` a bundle reads.
 type supportPodList struct {
-	Items []struct {
-		Metadata kubeMeta `json:"metadata"`
-		Spec     struct {
-			Containers []k8sContainer `json:"containers"`
-		} `json:"spec"`
-		Status struct {
-			Phase             string `json:"phase"`
-			ContainerStatuses []struct {
-				Name         string `json:"name"`
-				Ready        bool   `json:"ready"`
-				RestartCount int32  `json:"restartCount"`
-				Image        string `json:"image"`
-				State        map[string]struct {
-					Reason   string `json:"reason"`
-					Message  string `json:"message"`
-					ExitCode int32  `json:"exitCode"`
-				} `json:"state"`
-			} `json:"containerStatuses"`
-		} `json:"status"`
-	} `json:"items"`
+	Items []supportPod `json:"items"`
+}
+
+type supportPod struct {
+	Metadata kubeMeta `json:"metadata"`
+	Spec     struct {
+		Containers []k8sContainer `json:"containers"`
+	} `json:"spec"`
+	Status struct {
+		Phase             string `json:"phase"`
+		ContainerStatuses []struct {
+			Name         string `json:"name"`
+			Ready        bool   `json:"ready"`
+			RestartCount int32  `json:"restartCount"`
+			Image        string `json:"image"`
+			State        map[string]struct {
+				Reason   string `json:"reason"`
+				Message  string `json:"message"`
+				ExitCode int32  `json:"exitCode"`
+			} `json:"state"`
+		} `json:"containerStatuses"`
+	} `json:"status"`
 }
 
 // kubePods keeps each pod's state and its containers' allowlisted settings.
-func (g *supportGather) kubePods(ns string, list supportPodList) ([]map[string]any, []*supportSettingSet) {
+// A sandbox pod that the selector let through (an old kubectl, a hand-made
+// label) is counted, never read: its name is a sandbox id and its image is
+// the customer's.
+func (g *supportGather) kubePods(ns string, list supportPodList) (pods []map[string]any, sets []*supportSettingSet, sandboxes int) {
+	list.Items = slices.DeleteFunc(list.Items, func(p supportPod) bool {
+		if p.Metadata.Labels[k8sComponent] == supportSandboxComponent {
+			sandboxes++
+			return true
+		}
+		return false
+	})
 	sort.Slice(list.Items, func(i, j int) bool { return list.Items[i].Metadata.Name < list.Items[j].Metadata.Name })
 	if len(list.Items) > supportMaxPods {
 		list.Items = list.Items[:supportMaxPods]
 	}
-	var pods []map[string]any
-	var sets []*supportSettingSet
 	for _, p := range list.Items {
 		name := shaped(kubeNameShape, p.Metadata.Name)
 		var containers []map[string]any
@@ -1029,7 +1244,7 @@ func (g *supportGather) kubePods(ns string, list supportPodList) ([]map[string]a
 			sets = append(sets, set)
 		}
 	}
-	return pods, sets
+	return pods, sets, sandboxes
 }
 
 // supportEventList is the part of `kubectl get events -o json` a bundle
@@ -1056,8 +1271,10 @@ type supportEventList struct {
 	} `json:"items"`
 }
 
-// kubeEvents keeps each event's type, reason, object, count and time.
-func (g *supportGather) kubeEvents(ns string, list supportEventList) []map[string]any {
+// kubeEvents keeps each event's type, reason, object, count and time. An
+// event of an object keep does not name (a sandbox pod's, another app's)
+// keeps its kind only, is marked "other", and its message is not read.
+func (g *supportGather) kubeEvents(ns string, list supportEventList, keep func(ns, kind, name string) bool) []map[string]any {
 	out := make([]map[string]any, 0, len(list.Items))
 	for _, e := range list.Items {
 		when, count := e.LastTimestamp, e.Count
@@ -1069,25 +1286,38 @@ func (g *supportGather) kubeEvents(ns string, list supportEventList) []map[strin
 				break
 			}
 		}
-		object := shaped(reasonShape, e.InvolvedObject.Kind) + "/" + shaped(kubeNameShape, e.InvolvedObject.Name)
-		out = append(out, map[string]any{
+		kind := shaped(reasonShape, e.InvolvedObject.Kind)
+		ev := map[string]any{
 			"time": when, "namespace": shaped(kubeNameShape, ns), "type": shaped(reasonShape, e.Type), "reason": shaped(reasonShape, e.Reason),
-			"object": object, "count": max(count, 1),
-		})
+			"object": kind, "count": max(count, 1),
+		}
+		if !keep(ns, e.InvolvedObject.Kind, e.InvolvedObject.Name) {
+			ev["other"] = true
+			out = append(out, ev)
+			continue
+		}
+		object := kind + "/" + shaped(kubeNameShape, e.InvolvedObject.Name)
+		ev["object"] = object
+		out = append(out, ev)
 		g.addText("kubernetes event "+object, shaped(reasonShape, e.Type)+" "+shaped(reasonShape, e.Reason), e.Message)
 	}
 	return out
 }
 
 // supportEventSummary counts events by type, reason and object kind, and
-// keeps the most recent ones.
+// keeps the most recent ones of the objects the bundle read.
 func supportEventSummary(events []map[string]any) map[string]any {
 	type key struct{ typ, reason, kind string }
 	totals := map[key]int32{}
+	others := 0
 	for _, e := range events {
 		kind, _, _ := strings.Cut(e["object"].(string), "/")
 		totals[key{e["type"].(string), e["reason"].(string), kind}] += e["count"].(int32)
+		if e["other"] == true {
+			others++
+		}
 	}
+	events = slices.DeleteFunc(events, func(e map[string]any) bool { return e["other"] == true })
 	byReason := make([]map[string]any, 0, len(totals))
 	for k, n := range totals {
 		byReason = append(byReason, map[string]any{"type": k.typ, "reason": k.reason, "kind": k.kind, "count": n})
@@ -1103,13 +1333,13 @@ func supportEventSummary(events []map[string]any) map[string]any {
 	if len(events) > supportMaxEvents {
 		events = events[:supportMaxEvents]
 	}
-	return map[string]any{"by_reason": byReason, "recent": events}
+	return map[string]any{"by_reason": byReason, "recent": events, "other_objects": others}
 }
 
 const supportHelp = `Make a support bundle: one file you read, then attach to a support ticket.
 
 Usage: aerolvm support bundle [-o <file>] [--yes] [--include-text]
-                              [--kube-context <name>] [--namespace aerolvm]
+                              [--kube-context <name>] [--namespace <ns>]
                               [--worker-namespace <ns>] [--env-file <path>]
 
 It runs on your side, with your own login (the admin token or an SSO
@@ -1117,22 +1347,28 @@ admin) and, when you name one, your own kube context. Nothing is sent
 anywhere: it writes one .tar.gz file, and you decide whether to send it.
 
 What it reads:
-  - sandboxd's status API: health, readiness, every node with its role,
-    status and version, the leader, and counts of errors and refusals by
-    code (from /v1/metrics of the node your login reaches). The BYOC
-    link's state when the server has it.
+  - sandboxd's status API: health, readiness, every node with its name,
+    role, status and version, the leader, and counts of errors and
+    refusals by code (from /v1/metrics of the node your login reaches).
+    The BYOC link's counters when the server has them.
   - the settings file of a VM install (/etc/sandboxd/sandboxd.env when it
     exists, or --env-file).
-  - with --kube-context: the operator's AerolCluster status, the install's
-    pods and their settings, and the namespace's events, through your
-    kubectl.
+  - with --kube-context: the operator's AerolCluster status, AerolVM's
+    own pods and their settings, and the events of those objects, through
+    your kubectl. It needs get and list on aerolclusters.aerolvm.io, pods
+    and events; it never reads Secrets, ConfigMaps or logs.
 
 What it leaves out:
-  - every setting not on the allowlist, and a listed setting whose value is
-    not a plain value of its kind (a password pasted on the wrong line).
-  - addresses, labels and every field not on the allowlist.
-  - free text: log lines, event and condition messages, error strings.
+  - every setting not on the allowlist. A listed setting whose value is
+    not one of its known values (a password pasted on the wrong line) is
+    shown as set, without its value.
+  - addresses: the API's host name and port (only http or https, and
+    whether the host is this machine, in the cluster, or other), the
+    settings file's path, and a single node's host name.
+  - sandbox pods, labels and every field not on the allowlist.
+  - free text: Kubernetes event and condition messages, error strings.
     They can hold env values, registry URLs with passwords, or commands.
+    No logs are read, with or without --include-text.
 
 It prints everything the file will hold, then asks before it writes. At a
 terminal it waits for a yes; in a script it writes only with --yes. It
@@ -1143,8 +1379,11 @@ Flags:
   -y, --yes                 write without asking
   --include-text            add the free text, shown in full before writing
   --kube-context <name>     read the Kubernetes side with this kube context
-  --namespace <ns>          the install's namespace (default aerolvm)
-  --worker-namespace <ns>   the workers' namespace, when it is another one
+  --namespace <ns>          the install's namespace (default: the namespace of
+                            its AerolCluster when your login may list them,
+                            else aerolvm and aerolvm-system)
+  --worker-namespace <ns>   the workers' namespace (default: aerolvm-workers,
+                            the chart's default, as well)
   --env-file <path>         a sandboxd settings file to read
   --json                    print the content as JSON
   --context <name>          the saved aerolvm context to use

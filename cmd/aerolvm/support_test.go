@@ -6,6 +6,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +17,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -54,6 +58,29 @@ var supportPlanted = map[string]string{
 	"KubeErrToken-eeee":     "kubectl's stderr when a read fails",
 	"ApiErrSecret-ffff":     "the message of a sandboxd error answer",
 	agenttoolstest.Token:    "the admin token the command signs in with",
+	// Lower-case secrets on allowlisted lines: no shape check stops these,
+	// only a setting's fixed set of values does.
+	"correct-horse-battery-staple":     "a lower-case passphrase in SB_SECRET_PROVIDER in the env file",
+	"3f9a1c7e5b2d4f6a8c0e1b3d5f7a9c2e": "an openssl rand -hex 16 value in SB_TLS_ISSUER in the env file",
+	"s3cr3t.passw0rd":                  "a lower-case secret as one item of SB_HOST_RUNTIMES in a pod's env",
+	// Addresses and names that are not the install's.
+	"jdoe-acme-payroll":        "the user's folder in the env file's path",
+	"payroll-gw.acme.internal": "a gateway host as a link metric's label value, and on a family under the old aerolvm_link_ prefix",
+	"acme-payroll-agent-sb":    "a sandbox pod's name (its sandbox id), in the pod list and in an event",
+	"q4-merger-rc1":            "a sandbox pod's image tag (the customer's image)",
+	"SandboxEventToken-1212":   "a token in a sandbox pod's event message",
+}
+
+// supportOpScope is SB_OPERATOR_VOLUME_SCOPE as the rotation runbook pins
+// it: "op-" and 16 hex of an unsalted SHA-256 of SB_PAT_TOKEN, a
+// fingerprint of the admin token.
+var supportOpScope = func() string {
+	sum := sha256.Sum256([]byte("pat-EnvSecret-1111"))
+	return "op-" + hex.EncodeToString(sum[:])[:16]
+}()
+
+func init() {
+	supportPlanted[supportOpScope] = "SB_OPERATOR_VOLUME_SCOPE in the env file: sha256(SB_PAT_TOKEN)[:16]"
 }
 
 // supportFake is a sandboxd for the bundle tests. Its answers carry the
@@ -137,7 +164,10 @@ aerolvm_auth_failures_total{key="token",key2="rejected"} 4
 aerolvm_api_list_shed_total 7
 aerolvm_usage_cpu_seconds_total{owner="acme-OwnerSecret-cccc"} 5
 aerolvm_some_gauge{key="TokenInMetric-dddd"} 1
-aerolvm_link_state{key="up"} 1
+aerolvm_cluster_link_sessions_open 2
+aerolvm_cluster_link_session_refusals_total{key="role"} 1
+aerolvm_cluster_link_session_refusals_total{key="payroll-gw.acme.internal"} 2
+aerolvm_link_peer_up{key="payroll-gw.acme.internal"} 1
 `)
 	default:
 		writeFakeJSON(w, http.StatusNotFound, map[string]string{"error": "no route"})
@@ -157,10 +187,11 @@ var supportKube = map[string]string{
 			"rollout":{"id":"r-1","state":"Running","target":"v0.7.13"},
 			"conditions":[{"type":"Ready","status":"False","reason":"WorkersNotReady","lastTransitionTime":"2026-12-23T10:00:00Z",
 				"message":"worker wkr-2 failed: token=ConditionToken-9999"}]}}]}`,
-	"get pods -n aerolvm -l app.kubernetes.io/name=aerolvm -o json": `{"items":[{"metadata":{"name":"aerolvm-worker-0","labels":{"app.kubernetes.io/component":"worker"}},
+	"get pods -n aerolvm -l app.kubernetes.io/name=aerolvm,app.kubernetes.io/component!=sandbox -o json": `{"items":[{"metadata":{"name":"aerolvm-worker-0","labels":{"app.kubernetes.io/component":"worker"}},
 		"spec":{"containers":[{"name":"runtime","image":"registry.example.com/aerolvm:v0.7.13",
 			"env":[{"name":"SB_ENABLE_WASM","value":"true"},{"name":"SB_PAT_TOKEN","value":"PodEnvToken-6666"},
 				{"name":"SB_NODE_ROLE","value":"PodLevelSecret-77aa"},
+				{"name":"SB_HOST_RUNTIMES","value":"docker,s3cr3t.passw0rd"},
 				{"name":"AWS_SECRET_ACCESS_KEY","value":"PodAwsSecret-7777"},
 				{"name":"SB_FLEET_TOKEN","valueFrom":{"secretKeyRef":{"name":"fleet","key":"token"}}},
 				{"name":"SB_LOG_LEVEL","valueFrom":{"configMapKeyRef":{"name":"cfg","key":"level"}}}]}]},
@@ -175,18 +206,43 @@ var supportKube = map[string]string{
 		{"type":"Warning","reason":"FailedCreate","eventTime":"2026-12-23T10:02:00.000000Z","series":{"count":2,"lastObservedTime":"2026-12-23T10:03:00Z"},
 			"involvedObject":{"kind":"AerolCluster","name":"prod"},"message":"webhook said token=EventToken-eyJhbGciOiJIUzI1NiJ9"},
 		{"type":"Normal","reason":"Pulled","metadata":{"creationTimestamp":"2026-12-23T09:00:00Z"},"involvedObject":{"kind":"Pod","name":"aerolvm-server-0"},
-			"message":"exec sh -c 'curl -u admin:ExecSecret-9vK2'"}]}`,
+			"message":"exec sh -c 'curl -u admin:ExecSecret-9vK2'"},
+		{"type":"Normal","reason":"Started","count":1,"lastTimestamp":"2026-12-23T10:04:00Z","involvedObject":{"kind":"Pod","name":"acme-payroll-agent-sb"},
+			"message":"Started container with token SandboxEventToken-1212"},
+		{"type":"Normal","reason":"ScalingReplicaSet","count":1,"lastTimestamp":"2026-12-23T10:05:00Z","involvedObject":{"kind":"StatefulSet","name":"aerolvm-worker"},
+			"message":"scaled up"},
+		{"type":"Normal","reason":"ScalingReplicaSet","count":1,"lastTimestamp":"2026-12-23T10:06:00Z","involvedObject":{"kind":"Deployment","name":"billing-api"},
+			"message":"scaled up"}]}`,
+	// The sandbox namespace named as the workers' by mistake: a sandbox pod
+	// the selector should have kept out, and an events read that fails.
+	"get pods -n workers -l app.kubernetes.io/name=aerolvm,app.kubernetes.io/component!=sandbox -o json": `{"items":[{"metadata":{"name":"acme-payroll-agent-sb",
+		"labels":{"app.kubernetes.io/name":"aerolvm","app.kubernetes.io/component":"sandbox"}},
+		"spec":{"containers":[{"name":"sandbox","image":"registry.acme.corp/payroll/agent:q4-merger-rc1","env":[{"name":"SB_LOG_LEVEL","value":"debug"}]}]},
+		"status":{"phase":"Running","containerStatuses":[{"name":"sandbox","ready":true,"image":"registry.acme.corp/payroll/agent:q4-merger-rc1","state":{"running":{}}}]}}]}`,
+	"get events -n workers -o json": supportKubeFail,
 }
 
-// fakeSupportKubectl answers from outputs; anything else fails with a
-// token in kubectl's words.
+// supportKubeFail as a fake kubectl output makes that read fail.
+const supportKubeFail = "!fail"
+
+// fakeSupportKubectl answers from outputs. A read in a namespace it has no
+// output for lists nothing, as kubectl does for a namespace that does not
+// exist; anything else fails with a token in kubectl's words.
 func fakeSupportKubectl(t *testing.T, outputs map[string]string, contexts *[]string) func(string) func(context.Context, ...string) ([]byte, error) {
 	t.Helper()
 	return func(kubeContext string) func(context.Context, ...string) ([]byte, error) {
 		*contexts = append(*contexts, kubeContext)
 		return func(_ context.Context, args ...string) ([]byte, error) {
-			if out, ok := outputs[strings.Join(args, " ")]; ok {
+			out, ok := outputs[strings.Join(args, " ")]
+			if ok && out != supportKubeFail {
 				return []byte(out), nil
+			}
+			if ok {
+				return nil, fmt.Errorf("kubectl %s: error: Unauthorized (bearer KubeErrToken-eeee)", strings.Join(args, " "))
+			}
+			if slices.Contains(args, "-n") {
+				// As kubectl answers a namespace that does not exist.
+				return []byte(`{"apiVersion":"v1","items":[],"kind":"List"}`), nil
 			}
 			return nil, fmt.Errorf("kubectl %s: error: Unauthorized (bearer KubeErrToken-eeee)", strings.Join(args, " "))
 		}
@@ -200,14 +256,22 @@ func supportSetup(t *testing.T, f *supportFake) (*harness, string) {
 	h := newHarness(t)
 	h.env["SB_API_URL"] = f.srv.URL
 	h.app.now = func() time.Time { return time.Date(2026, 12, 23, 10, 15, 0, 0, time.UTC) }
-	dir := t.TempDir()
+	// A user's folder: the path must not reach the bundle.
+	dir := filepath.Join(t.TempDir(), "jdoe-acme-payroll")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	env := filepath.Join(dir, "sandboxd.env")
 	writeTestFile(t, env, `# sandboxd settings
 SB_ENABLE_CLUSTER=true
 SB_HOST_RUNTIMES=docker, gvisor ,firecracker
 SB_NODE_ROLE=server
 SB_RECONCILE_INTERVAL="30s"
+SB_WASM_ENGINE=
 SB_LOG_LEVEL="Sup3r-Secret-LogLevel!"
+SB_SECRET_PROVIDER=correct-horse-battery-staple
+SB_TLS_ISSUER=3f9a1c7e5b2d4f6a8c0e1b3d5f7a9c2e
+SB_OPERATOR_VOLUME_SCOPE=`+supportOpScope+`
 export SB_PAT_TOKEN=pat-EnvSecret-1111
 SB_CREDENTIAL_ENCRYPTION_KEY=base64KeyMaterial+/Secret==
 SB_GOSSIP_SECRET_KEY='GossipKey-2222'
@@ -314,16 +378,21 @@ func TestSupportBundlePlantedSecrets(t *testing.T) {
 	}
 	// What the bundle is for is still there.
 	for name, wants := range map[string][]string{
-		"sandboxd/status.json":          {`"server_version": "v0.7.13"`, `"docker": "error"`, `"caddy": "ok"`, `"ready": "not_ready"`, `"leader": "srv-a"`, `"mode": "cluster"`, `"api": "http://127.0.0.1`},
-		"sandboxd/nodes.json":           {`"node_id": "srv-a"`, `"node_id": "wkr-1"`, `"v0.7.12": 1`, `"v0.7.13": 1`, `"status": "Ready,Leader"`},
-		"sandboxd/errors.json":          {`"metric": "aerolvm_image_pull_errors_total"`, `"code": "auth"`, `"code": "other"`, `"code2": "rejected"`, `"metric": "aerolvm_api_list_shed_total"`},
-		"sandboxd/link.json":            {`"present": true`, `"metric": "aerolvm_link_state"`},
-		"settings/env-file.json":        {`"SB_ENABLE_CLUSTER": "true"`, `"SB_HOST_RUNTIMES": "docker,gvisor,firecracker"`, `"SB_RECONCILE_INTERVAL": "30s"`, `"SB_LOG_LEVEL"`, `"not_on_allowlist": 7`},
+		"sandboxd/status.json": {`"server_version": "v0.7.13"`, `"docker": "error"`, `"caddy": "ok"`, `"ready": "not_ready"`, `"leader": "srv-a"`, `"mode": "cluster"`,
+			`"api_scheme": "http"`, `"api_host": "loopback"`},
+		"sandboxd/nodes.json":  {`"node_id": "srv-a"`, `"node_id": "wkr-1"`, `"v0.7.12": 1`, `"v0.7.13": 1`, `"status": "Ready,Leader"`},
+		"sandboxd/errors.json": {`"metric": "aerolvm_image_pull_errors_total"`, `"code": "auth"`, `"code": "other"`, `"code2": "rejected"`, `"metric": "aerolvm_api_list_shed_total"`},
+		"sandboxd/link.json": {`"present": true`, `"metric": "aerolvm_cluster_link_sessions_open"`, `"metric": "aerolvm_cluster_link_session_refusals_total"`,
+			`"code": "role"`, `"code": "other"`},
+		"settings/env-file.json": {`"source": "env file named by --env-file"`, `"SB_ENABLE_CLUSTER": "true"`, `"SB_HOST_RUNTIMES": "docker,gvisor,firecracker"`,
+			`"SB_RECONCILE_INTERVAL": "30s"`, `"SB_WASM_ENGINE": ""`, `"set_not_shown"`, `"SB_LOG_LEVEL"`, `"SB_SECRET_PROVIDER"`, `"SB_TLS_ISSUER"`, `"SB_OPERATOR_VOLUME_SCOPE"`, `"not_on_allowlist": 7`},
 		"kubernetes/aerolclusters.json": {`"name": "prod"`, `"phase": "Degraded"`, `"reason": "WorkersNotReady"`, `"target": "v0.7.13"`},
-		"kubernetes/pods.json":          {`"reason": "ErrImagePull"`, `"tag": "v0.7.13"`, `"tag": "sha256:0123456789ab"`, `"exit_code": 137`},
-		"kubernetes/settings.json":      {`"SB_ENABLE_WASM": "true"`, `"from_reference"`, `"SB_LOG_LEVEL"`, `"value_left_out"`, `"SB_NODE_ROLE"`},
-		"kubernetes/events.json":        {`"reason": "Failed"`, `"reason": "FailedCreate"`, `"object": "AerolCluster/prod"`, `"time": "2026-12-23T10:03:00Z"`},
-		"manifest.json":                 {`"included": false`, supportBundleFormat, `"code": "kubectl_failed"`, `"status": "failed"`},
+		"kubernetes/pods.json":          {`"reason": "ErrImagePull"`, `"tag": "v0.7.13"`, `"tag": "sha256:0123456789ab"`, `"exit_code": 137`, `"sandbox_pods_left_out": 1`},
+		"kubernetes/settings.json":      {`"SB_ENABLE_WASM": "true"`, `"from_reference"`, `"SB_LOG_LEVEL"`, `"set_not_shown"`, `"SB_NODE_ROLE"`, `"SB_HOST_RUNTIMES"`},
+		"kubernetes/events.json": {`"reason": "Failed"`, `"reason": "FailedCreate"`, `"object": "AerolCluster/prod"`, `"object": "StatefulSet/aerolvm-worker"`,
+			`"time": "2026-12-23T10:03:00Z"`, `"other_objects": 3`},
+		"manifest.json": {`"included": false`, supportBundleFormat, `"code": "kubectl_failed"`, `"status": "failed"`, `"status": "empty"`,
+			`"name": "kubernetes pods workers"`},
 	} {
 		for _, w := range wants {
 			if !strings.Contains(string(files[name]), w) {
@@ -346,12 +415,16 @@ func TestSupportBundlePlantedSecrets(t *testing.T) {
 	}
 	// The env file's value-left-out setting and the pod's are named, never
 	// their values; non-allowlisted names are not named at all.
-	for _, name := range []string{"SB_PAT_TOKEN", "SB_GOSSIP_SECRET_KEY", "AWS_SECRET_ACCESS_KEY", "SB_FLEET_TOKEN", "REGISTRY_PASSWORD", "idKeySecret", "aerol-id-key", "sandboxes.example.com", "registry.example.com", "LabelSecret", "internal_url"} {
+	for _, name := range []string{"SB_PAT_TOKEN", "SB_GOSSIP_SECRET_KEY", "AWS_SECRET_ACCESS_KEY", "SB_FLEET_TOKEN", "REGISTRY_PASSWORD", "idKeySecret", "aerol-id-key", "sandboxes.example.com", "registry.example.com", "LabelSecret", "internal_url", "aerolvm_link_peer_up", "registry.acme.corp", "billing-api"} {
 		if bytes.Contains(stream, []byte(name)) {
 			t.Errorf("the bundle names %q, which is not on any allowlist", name)
 		}
 	}
-	if !strings.Contains(h.stderr.String(), "wrote "+out) {
+	// The API's address: only its scheme and kind of place go in.
+	if host := strings.TrimPrefix(f.srv.URL, "http://"); bytes.Contains(stream, []byte(host)) {
+		t.Errorf("the bundle holds the API address %s", host)
+	}
+	if !strings.Contains(h.stderr.String(), "wrote "+out) || !strings.Contains(h.stderr.String(), "warning: no AerolVM pods in namespace workers") {
 		t.Fatalf("stderr = %q", h.stderr.String())
 	}
 }
@@ -487,9 +560,15 @@ func TestSupportBundleSameNodesAsGetNodes(t *testing.T) {
 		t.Fatalf("single bundle = %d %s", code, hs.stderr.String())
 	}
 	_, _, files = readSupportBundle(t, out)
+	// One node, as `top nodes` shows, with the version `version --server`
+	// reports. `top nodes` names it by the API's host, an address, so the
+	// bundle calls it single-node.
 	bundled = supportNodesIn(t, files)
-	if len(top.Nodes) != 1 || fmt.Sprint(bundled) != fmt.Sprint(map[string]string{top.Nodes[0].Node: ver.Server}) {
+	if len(top.Nodes) != 1 || fmt.Sprint(bundled) != fmt.Sprint(map[string]string{supportSingleNode: ver.Server}) {
 		t.Fatalf("single bundle nodes %v, top %v, version %q", bundled, top, ver.Server)
+	}
+	if host := strings.TrimPrefix(f.srv.URL, "http://"); strings.Contains(string(files["sandboxd/nodes.json"]), strings.Split(host, ":")[0]) {
+		t.Fatalf("nodes.json holds the API host: %s", files["sandboxd/nodes.json"])
 	}
 	if !strings.Contains(string(files["sandboxd/status.json"]), `"mode": "single"`) {
 		t.Fatalf("status = %s", files["sandboxd/status.json"])
@@ -541,7 +620,7 @@ func TestSupportBundleFailurePaths(t *testing.T) {
 	if _, ok := files["sandboxd/errors.json"]; ok {
 		t.Fatal("a failed metrics read still wrote errors.json")
 	}
-	if !strings.Contains(string(files["sandboxd/nodes.json"]), `"node_id": "127.0.0.1"`) {
+	if !strings.Contains(string(files["sandboxd/nodes.json"]), `"node_id": "single-node"`) {
 		t.Fatalf("nodes = %s", files["sandboxd/nodes.json"])
 	}
 	if !strings.Contains(h.stderr.String(), "warning: could not read sandboxd /v1/metrics (other)") {
@@ -711,12 +790,12 @@ func TestSupportBundleKubectlCodes(t *testing.T) {
 	h, _ := supportSetup(t, f)
 	var contexts []string
 	supportKubectl = fakeSupportKubectl(t, map[string]string{
-		"get aerolclusters.aerolvm.io -n aerolvm -o json":               "not json",
-		"get pods -n aerolvm -l app.kubernetes.io/name=aerolvm -o json": "not json",
-		"get events -n aerolvm -o json":                                 "not json",
+		"get aerolclusters.aerolvm.io -n aerolvm -o json":                                                    "not json",
+		"get pods -n aerolvm -l app.kubernetes.io/name=aerolvm,app.kubernetes.io/component!=sandbox -o json": "not json",
+		"get events -n aerolvm -o json":                                                                      "not json",
 	}, &contexts)
 	out := filepath.Join(t.TempDir(), "b.tar.gz")
-	if code := h.run("support", "bundle", "--yes", "-o", out, "--kube-context", "c1"); code != exitOK {
+	if code := h.run("support", "bundle", "--yes", "-o", out, "--kube-context", "c1", "--namespace", "aerolvm", "--worker-namespace", "aerolvm"); code != exitOK {
 		t.Fatalf("bundle = %d %s", code, h.stderr.String())
 	}
 	_, _, files := readSupportBundle(t, out)
@@ -755,33 +834,47 @@ func TestKubectlRunner(t *testing.T) {
 }
 
 func TestSupportShapes(t *testing.T) {
+	engine := supportSettings["SB_CONTAINER_ENGINE"]
+	runtimes := supportSettings["SB_HOST_RUNTIMES"]
 	for _, tc := range []struct {
-		kind  settingKind
+		rule  settingRule
 		value string
 		want  string
 		ok    bool
 	}{
-		{settingBool, "TRUE", "true", true},
-		{settingBool, "hunter2", "", false},
-		{settingInt, "-12", "-12", true},
-		{settingInt, "12a", "", false},
-		{settingFloat, "1.5", "1.5", true},
-		{settingFloat, "1e9", "", false},
-		{settingDuration, "1h30m", "1h30m", true},
-		{settingDuration, "7d", "7d", true},
-		{settingDuration, "45", "45", true},
-		{settingDuration, "soon", "", false},
-		{settingWord, "containerd", "containerd", true},
-		{settingWord, "https://user:pw@host", "", false},
-		{settingWord, "Pa55-Word", "", false},
-		{settingWords, "docker, gvisor", "docker,gvisor", true},
-		{settingWords, "docker,K=V", "", false},
-		{settingWords, strings.Repeat("a,", 17) + "a", "", false},
-		{settingKind(99), "x", "", false},
+		{isBool, "TRUE", "TRUE", true},
+		{isBool, " yes ", "yes", true},
+		{isBool, "hunter2", "", false},
+		{isInt, "-12", "-12", true},
+		{isInt, "12a", "", false},
+		{isFloat, "1.5", "1.5", true},
+		{isFloat, "1e9", "", false},
+		{isDuration, "1h30m", "1h30m", true},
+		{isDuration, "7d", "7d", true},
+		{isDuration, "45", "45", true},
+		{isDuration, "soon", "", false},
+		{engine, " Containerd ", "Containerd", true},
+		{engine, "https://user:pw@host", "", false},
+		{engine, "Pa55-Word", "", false},
+		// Lower-case secrets are not values of the setting either.
+		{engine, "3f9a1c7e5b2d4f6a8c0e1b3d5f7a9c2e", "", false},
+		{engine, "correct-horse-battery-staple", "", false},
+		{runtimes, "docker, gVisor", "docker,gVisor", true},
+		{runtimes, "docker,s3cr3t.passw0rd", "", false},
+		{runtimes, strings.Repeat("docker,", 7) + "docker", "", false},
+		{isSet, "op-e6bf2aff09637764", "", false},
+		{settingRule{kind: settingKind(99)}, "x", "", false},
 	} {
-		got, ok := settingValue(tc.kind, tc.value)
+		got, ok := settingValue(tc.rule, tc.value)
 		if got != tc.want || ok != tc.ok {
-			t.Errorf("settingValue(%d, %q) = %q, %v; want %q, %v", tc.kind, tc.value, got, ok, tc.want, tc.ok)
+			t.Errorf("settingValue(%+v, %q) = %q, %v; want %q, %v", tc.rule, tc.value, got, ok, tc.want, tc.ok)
+		}
+	}
+	// No allowlisted setting may take any value: each is a bool, a number,
+	// a duration, one of a fixed set, or recorded as set only.
+	for name, rule := range supportSettings {
+		if (rule.kind == settingEnum || rule.kind == settingList) && len(rule.values) == 0 {
+			t.Errorf("%s is an enum with no values", name)
 		}
 	}
 	for image, want := range map[string]string{
@@ -797,12 +890,19 @@ func TestSupportShapes(t *testing.T) {
 		}
 	}
 	for in, want := range map[string]string{
-		"https://user:pw@api.example.com:21212/v1?x=y": "https://api.example.com:21212",
-		"not a url": "",
-		"%zz":       "",
+		"https://user:pw@api.example.com:21212/v1?x=y":      "https other",
+		"http://127.0.0.1:21212":                            "http loopback",
+		"http://[::1]:21212":                                "http loopback",
+		"http://localhost:21212":                            "http loopback",
+		"https://aerolvm.aerolvm-system.svc:21212":          "https in-cluster",
+		"https://aerolvm.aerolvm-system.svc.cluster.local.": "https in-cluster",
+		"unix://10.1.2.3:21212":                             "other other",
+		"not a url":                                         " ",
+		"%zz":                                               " ",
 	} {
-		if got := supportAPIHost(in); got != want {
-			t.Errorf("supportAPIHost(%q) = %q, want %q", in, got, want)
+		scheme, place := supportAPIPlace(in)
+		if got := scheme + " " + place; got != want {
+			t.Errorf("supportAPIPlace(%q) = %q, want %q", in, got, want)
 		}
 	}
 	if supportCode("bad_role") != "bad_role" || supportCode("Bad Role") != "other" {
@@ -816,10 +916,18 @@ aerolvm_create_errors_total{key="unterminated} 4
 aerolvm_create_errors_total{key="ok"}
 aerolvm_create_errors_total{key="ok"} NaNx
 {key="x"} 1
-aerolvm_link_redials_total 3
+aerolvm_cluster_link_redials_total 3
+aerolvm_cluster_link_session_refusals_total{key="role"} 1
+aerolvm_cluster_link_session_refusals_total{key="payroll-gw.acme.internal"} 2
+aerolvm_link_peer_up{key="up"} 1
 `))
-	if fmt.Sprint(counts) != "[{aerolvm_create_errors_total other  1} {aerolvm_create_errors_total timeout x 2}]" || len(link) != 1 {
-		t.Fatalf("counts = %v, link = %v", counts, link)
+	if fmt.Sprint(counts) != "[{aerolvm_create_errors_total other  1} {aerolvm_create_errors_total timeout x 2}]" {
+		t.Fatalf("counts = %v", counts)
+	}
+	// Link families by exact name, label values from their own lists: a
+	// host name is "other", and a family under the old prefix is not read.
+	if fmt.Sprint(link) != "[{aerolvm_cluster_link_redials_total   3} {aerolvm_cluster_link_session_refusals_total other  2} {aerolvm_cluster_link_session_refusals_total role  1}]" {
+		t.Fatalf("link = %v", link)
 	}
 }
 
@@ -856,6 +964,41 @@ func TestSupportAllowlistNamesExist(t *testing.T) {
 			t.Errorf("metric %s is on the allowlist but sandboxd does not export it", name)
 		}
 	}
+	for name, values := range supportLinkFamilies {
+		if !strings.Contains(server, `"`+name+`"`) {
+			t.Errorf("link metric %s is on the allowlist but sandboxd does not export it", name)
+		}
+		for _, v := range values {
+			if !strings.Contains(server, `"`+v+`"`) {
+				t.Errorf("link metric %s lists label value %q, which sandboxd never writes", name, v)
+			}
+		}
+	}
+	// An enum's values are words sandboxd's code compares against.
+	for name, rule := range supportSettings {
+		for _, v := range rule.values {
+			if !strings.Contains(server, `"`+v+`"`) {
+				t.Errorf("setting %s lists value %q, which sandboxd's code never names", name, v)
+			}
+		}
+	}
+	// The docs page lists exactly what goes in: every setting on the
+	// allowlist, and no setting that is not.
+	page, err := os.ReadFile(filepath.Join(repoRoot, "docs/src/content/docs/support-bundle.mdx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range supportSettings {
+		if !bytes.Contains(page, []byte("`"+name+"`")) {
+			t.Errorf("the support bundle docs do not list %s", name)
+		}
+	}
+	for _, m := range regexp.MustCompile("`(SB_[A-Z0-9_]+)`").FindAllSubmatch(page, -1) {
+		name := string(m[1])
+		if _, ok := supportSettings[name]; !ok && name != "SB_API_URL" && name != "SB_PAT_TOKEN" {
+			t.Errorf("the support bundle docs list %s, which is not on the allowlist", name)
+		}
+	}
 }
 
 // TestSupportLimitsAndOrder: a big cluster's bundle keeps at most 300 pods
@@ -871,7 +1014,7 @@ func TestSupportLimitsAndOrder(t *testing.T) {
 		// Newest name first, so the sort has work to do; one container has
 		// no env, the other one allowlisted setting.
 		fmt.Fprintf(&b, `{"metadata":{"name":"p-%03d"},"spec":{"containers":[{"name":"plain"},`+
-			`{"name":"sandboxd","env":[{"name":"SB_LOG_LEVEL","value":"info"}]}]}}`, supportMaxPods+5-i)
+			`{"name":"sandboxd","env":[{"name":"SB_PRIVILEGE_MODE","value":"split"}]}]}}`, supportMaxPods+5-i)
 	}
 	b.WriteString(`]}`)
 	var list supportPodList
@@ -879,11 +1022,11 @@ func TestSupportLimitsAndOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := &supportGather{}
-	pods, sets := g.kubePods("aerolvm", list)
-	if len(pods) != supportMaxPods || len(sets) != supportMaxPods {
-		t.Fatalf("pods, settings = %d, %d; want %d each", len(pods), len(sets), supportMaxPods)
+	pods, sets, sandboxes := g.kubePods("aerolvm", list)
+	if len(pods) != supportMaxPods || len(sets) != supportMaxPods || sandboxes != 0 {
+		t.Fatalf("pods, settings, sandboxes = %d, %d, %d; want %d, %d, 0", len(pods), len(sets), sandboxes, supportMaxPods, supportMaxPods)
 	}
-	if pods[0]["name"] != "p-001" || sets[0].Settings["SB_LOG_LEVEL"] != "info" {
+	if pods[0]["name"] != "p-001" || sets[0].Settings["SB_PRIVILEGE_MODE"] != "split" {
 		t.Fatalf("first pod = %v, settings = %v", pods[0], sets[0].Settings)
 	}
 
@@ -985,5 +1128,273 @@ func TestAPIRequestFails(t *testing.T) {
 	t.Cleanup(short.Close)
 	if _, _, err := h.app.apiRequest(ctx, c, connection{apiURL: short.URL}, http.MethodGet, "/x", nil); err == nil {
 		t.Error("an answer cut short did not fail")
+	}
+}
+
+// supportSourceNamed is the manifest's record of one read.
+func supportSourceNamed(t *testing.T, files map[string][]byte, name string) supportSource {
+	t.Helper()
+	var m struct {
+		Sources []supportSource `json:"sources"`
+	}
+	if err := json.Unmarshal(files["manifest.json"], &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range m.Sources {
+		if s.Name == name {
+			return s
+		}
+	}
+	t.Fatalf("the manifest has no read named %q:\n%s", name, files["manifest.json"])
+	return supportSource{}
+}
+
+// TestSupportBundleEKSNamespaces: the documented EKS install keeps its
+// servers in aerolvm-system and its workers in aerolvm-workers, the
+// chart's default. kubectl lists nothing, with no error, in a namespace
+// that does not exist, so the bundle finds the install by its AerolCluster,
+// reads the chart's worker namespace, and says so on screen and in the
+// manifest when it finds no AerolCluster or no pod.
+func TestSupportBundleEKSNamespaces(t *testing.T) {
+	cluster := strings.Replace(supportKube["get aerolclusters.aerolvm.io -n aerolvm -o json"], `"namespace":"aerolvm"`, `"namespace":"aerolvm-system"`, 1)
+	pods := func(ns string) string { return "get pods -n " + ns + " -l " + supportPodSelector + " -o json" }
+	eks := map[string]string{
+		"get aerolclusters.aerolvm.io -A -o json":                cluster,
+		"get aerolclusters.aerolvm.io -n aerolvm-system -o json": cluster,
+		pods("aerolvm-system"):                                   `{"items":[{"metadata":{"name":"aerolvm-server-0","labels":{"app.kubernetes.io/component":"server"}},"status":{"phase":"Running"}}]}`,
+		pods("aerolvm-workers"): `{"items":[{"metadata":{"name":"aerolvm-worker-7","labels":{"app.kubernetes.io/component":"worker"}},
+			"status":{"phase":"Running","containerStatuses":[{"name":"sandboxd","restartCount":42,"state":{"waiting":{"reason":"CrashLoopBackOff"}}}]}}]}`,
+		"get events -n aerolvm-workers -o json": `{"items":[{"type":"Warning","reason":"BackOff","count":9,"lastTimestamp":"2026-12-23T10:05:00Z",
+			"involvedObject":{"kind":"Pod","name":"aerolvm-worker-7"},"message":"Back-off restarting failed container"}]}`,
+	}
+	without := func(key string) map[string]string {
+		m := map[string]string{}
+		for k, v := range eks {
+			if k != key {
+				m[k] = v
+			}
+		}
+		return m
+	}
+	bundle := func(t *testing.T, outputs map[string]string, args ...string) (string, map[string][]byte) {
+		t.Helper()
+		f := newSupportFake(t)
+		h, env := supportSetup(t, f)
+		var contexts []string
+		supportKubectl = fakeSupportKubectl(t, outputs, &contexts)
+		out := filepath.Join(t.TempDir(), "b.tar.gz")
+		all := append([]string{"support", "bundle", "--yes", "-o", out, "--env-file", env, "--kube-context", "my-eks"}, args...)
+		if code := h.run(all...); code != exitOK {
+			t.Fatalf("bundle = %d\n%s", code, h.transcript(code))
+		}
+		_, stream, files := readSupportBundle(t, out)
+		assertNoPlanted(t, "the tar stream", stream)
+		assertNoPlanted(t, "stderr", []byte(h.stderr.String()))
+		return h.stderr.String(), files
+	}
+	found := func(t *testing.T, files map[string][]byte) {
+		t.Helper()
+		for name, wants := range map[string][]string{
+			"kubernetes/aerolclusters.json": {`"name": "prod"`, `"namespace": "aerolvm-system"`},
+			"kubernetes/pods.json":          {`"name": "aerolvm-server-0"`, `"name": "aerolvm-worker-7"`, `"reason": "CrashLoopBackOff"`, `"restarts": 42`},
+			"kubernetes/events.json":        {`"reason": "BackOff"`, `"object": "Pod/aerolvm-worker-7"`},
+		} {
+			for _, w := range wants {
+				if !strings.Contains(string(files[name]), w) {
+					t.Errorf("%s lacks %s:\n%s", name, w, files[name])
+				}
+			}
+		}
+	}
+
+	t.Run("the docs' example finds the install by its AerolCluster", func(t *testing.T) {
+		stderr, files := bundle(t, eks)
+		found(t, files)
+		if s := supportSourceNamed(t, files, "kubernetes aerolclusters, all namespaces"); s.Status != "ok" {
+			t.Fatalf("all-namespaces read = %+v", s)
+		}
+		if strings.Contains(stderr, "no AerolCluster") || strings.Contains(stderr, "no AerolVM pods") {
+			t.Fatalf("warned on a full install: %q", stderr)
+		}
+	})
+	t.Run("--namespace aerolvm-system alone still reads the workers", func(t *testing.T) {
+		_, files := bundle(t, eks, "--namespace", "aerolvm-system")
+		found(t, files)
+	})
+	t.Run("a login that may not list across namespaces reads the chart's", func(t *testing.T) {
+		_, files := bundle(t, without("get aerolclusters.aerolvm.io -A -o json"))
+		found(t, files)
+		s := supportSourceNamed(t, files, "kubernetes aerolclusters, all namespaces")
+		if s.Status != "skipped" || !strings.Contains(s.Note, "(kubectl_failed)") || strings.Contains(s.Note, "KubeErrToken") {
+			t.Fatalf("all-namespaces read = %+v", s)
+		}
+		if s := supportSourceNamed(t, files, "kubernetes aerolclusters aerolvm"); s.Status != "empty" {
+			t.Fatalf("aerolvm read = %+v", s)
+		}
+	})
+	t.Run("nothing found is said, not ok", func(t *testing.T) {
+		stderr, files := bundle(t, map[string]string{"get aerolclusters.aerolvm.io -A -o json": `{"items":[]}`})
+		for _, w := range []string{
+			"warning: no AerolCluster in namespace(s) aerolvm, aerolvm-system.",
+			"warning: no AerolVM pods in namespace(s) aerolvm, aerolvm-system, aerolvm-workers. Name yours with --namespace and --worker-namespace",
+		} {
+			if !strings.Contains(stderr, w) {
+				t.Errorf("stderr lacks %q:\n%s", w, stderr)
+			}
+		}
+		for _, name := range []string{"kubernetes aerolclusters, all namespaces", "kubernetes pods aerolvm", "kubernetes pods aerolvm-system", "kubernetes pods aerolvm-workers"} {
+			if s := supportSourceNamed(t, files, name); s.Status != "empty" || s.Note == "" {
+				t.Errorf("%s = %+v, want empty with a note", name, s)
+			}
+		}
+		if string(files["kubernetes/pods.json"]) != "{\n  \"pods\": [],\n  \"sandbox_pods_left_out\": 0\n}\n" {
+			t.Errorf("pods.json = %s", files["kubernetes/pods.json"])
+		}
+		if _, ok := files["kubernetes/events.json"]; ok {
+			t.Error("events were read in namespaces with no AerolVM pod")
+		}
+	})
+	t.Run("a named namespace that holds nothing is warned about", func(t *testing.T) {
+		stderr, files := bundle(t, eks, "--namespace", "aerolvm-sytem")
+		for _, w := range []string{"warning: no AerolCluster in namespace(s) aerolvm-sytem.", "warning: no AerolVM pods in namespace aerolvm-sytem\n"} {
+			if !strings.Contains(stderr, w) {
+				t.Errorf("stderr lacks %q:\n%s", w, stderr)
+			}
+		}
+		if s := supportSourceNamed(t, files, "kubernetes pods aerolvm-sytem"); s.Status != "empty" {
+			t.Errorf("pods read = %+v", s)
+		}
+		if !strings.Contains(string(files["kubernetes/pods.json"]), "aerolvm-worker-7") {
+			t.Error("the workers were not read")
+		}
+	})
+}
+
+// TestSupportBundleSandboxPodsLeftOut: sandbox pods carry the install's
+// name label too. A worker namespace that is really the sandboxes' (a
+// mistake, or a chart that shares one) must not put a customer's sandbox
+// id or image in the bundle: the selector leaves them out, the count says
+// how many, and their events are counted with no name.
+func TestSupportBundleSandboxPodsLeftOut(t *testing.T) {
+	if !strings.Contains(supportPodSelector, "app.kubernetes.io/component!="+supportSandboxComponent) {
+		t.Fatalf("the pod selector %q does not leave sandbox pods out", supportPodSelector)
+	}
+	// A kubectl that ignores the selector still has its sandbox pods
+	// dropped.
+	var list supportPodList
+	if err := json.Unmarshal([]byte(`{"items":[
+		{"metadata":{"name":"acme-payroll-agent-sb","labels":{"app.kubernetes.io/component":"sandbox"}},
+			"spec":{"containers":[{"name":"sandbox","image":"registry.acme.corp/payroll/agent:q4-merger-rc1"}]}},
+		{"metadata":{"name":"aerolvm-worker-0","labels":{"app.kubernetes.io/component":"worker"}}}]}`), &list); err != nil {
+		t.Fatal(err)
+	}
+	g := &supportGather{}
+	pods, _, sandboxes := g.kubePods("aerolvm-sandboxes", list)
+	if len(pods) != 1 || pods[0]["name"] != "aerolvm-worker-0" || sandboxes != 1 {
+		t.Fatalf("pods = %v, sandboxes = %d", pods, sandboxes)
+	}
+	// Their events: counted by reason, with no object name and no text.
+	var el supportEventList
+	if err := json.Unmarshal([]byte(`{"items":[{"type":"Normal","reason":"Pulled","count":1,"lastTimestamp":"2026-12-23T10:01:00Z",
+		"message":"SandboxEventToken-1212","involvedObject":{"kind":"Pod","name":"acme-payroll-agent-sb"}}]}`), &el); err != nil {
+		t.Fatal(err)
+	}
+	sum := supportEventSummary(g.kubeEvents("aerolvm-sandboxes", el, func(_, _, _ string) bool { return false }))
+	b, _ := json.Marshal(sum)
+	if strings.Contains(string(b), "acme-payroll-agent-sb") || strings.Contains(string(b), "SandboxEventToken") || sum["other_objects"] != 1 || len(g.text) != 0 {
+		t.Fatalf("summary = %s, text = %v", b, g.text)
+	}
+}
+
+// TestSupportEnvFileLimits: a settings file is read up to 4 MiB. A long
+// line (a CA bundle) does not stop the read; a bigger file, or a read
+// error, is a failed read with a code, never an "ok" read cut short.
+func TestSupportEnvFileLimits(t *testing.T) {
+	h := newHarness(t)
+	read := func(t *testing.T, content string) (*supportGather, string) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "sandboxd.env")
+		writeTestFile(t, path, content)
+		g := &supportGather{a: h.app, o: supportOptions{envFile: path, envFileSet: true}}
+		g.readEnvFile()
+		return g, path
+	}
+	g, _ := read(t, "SB_ENABLE_WASM=true\nSB_CLUSTER_CA_BUNDLE="+strings.Repeat("A", 1<<20+10)+"\nSB_ENABLE_CLUSTER=true\n")
+	if len(g.sources) != 1 || g.sources[0].Status != "ok" || len(g.files) != 1 ||
+		!strings.Contains(string(g.files[0].data), `"SB_ENABLE_CLUSTER": "true"`) {
+		t.Fatalf("long line: sources = %+v", g.sources)
+	}
+	// A file of exactly the cap is read whole.
+	g, _ = read(t, "SB_ENABLE_WASM=true\n#"+strings.Repeat("x", supportEnvFileMax-22)+"\n")
+	if len(g.sources) != 1 || g.sources[0].Status != "ok" {
+		t.Fatalf("a file of the cap: sources = %+v", g.sources)
+	}
+	for name, content := range map[string]string{
+		"a file over the cap": strings.Repeat("SB_ENABLE_WASM=true\n", supportEnvFileMax/20+1),
+		"one line over it":    "SB_CLUSTER_CA_BUNDLE=" + strings.Repeat("A", supportEnvFileMax),
+	} {
+		g, _ = read(t, content)
+		if len(g.sources) != 1 || g.sources[0].Status != "failed" || g.sources[0].Code != "too_large" || len(g.files) != 0 {
+			t.Fatalf("%s: sources = %+v, files = %d", name, g.sources, len(g.files))
+		}
+	}
+	// A path that opens but cannot be read (a folder).
+	g = &supportGather{a: h.app, o: supportOptions{envFile: t.TempDir(), envFileSet: true}}
+	g.readEnvFile()
+	if len(g.sources) != 1 || g.sources[0].Code != "read_failed" || len(g.files) != 0 {
+		t.Fatalf("folder: sources = %+v", g.sources)
+	}
+	if !strings.Contains(h.stderr.String(), "could not read env file (read_failed)") {
+		t.Fatalf("stderr = %q", h.stderr.String())
+	}
+}
+
+// TestSupportBundleJSONIncludeTextWarns: with --json, stdout is JSON for
+// a program, so the free-text warning goes to stderr for the person.
+func TestSupportBundleJSONIncludeTextWarns(t *testing.T) {
+	f := newSupportFake(t)
+	h, env := supportSetup(t, f)
+	out := filepath.Join(t.TempDir(), "b.tar.gz")
+	if code := h.run("support", "bundle", "--json", "--include-text", "--yes", "-o", out, "--env-file", env, "--kube-context", "prod-eks"); code != exitOK {
+		t.Fatalf("bundle = %d\n%s", code, h.transcript(code))
+	}
+	if !strings.Contains(h.stderr.String(), "warning: free text is IN this bundle") {
+		t.Fatalf("stderr = %q", h.stderr.String())
+	}
+	var preview map[string]any
+	h.jsonOut(&preview)
+	// Without --include-text there is no warning.
+	h2, env2 := supportSetup(t, newSupportFake(t))
+	if code := h2.run("support", "bundle", "--json", "--yes", "-o", filepath.Join(t.TempDir(), "c.tar.gz"), "--env-file", env2); code != exitOK || strings.Contains(h2.stderr.String(), "free text is IN") {
+		t.Fatalf("no --include-text = %d %q", code, h2.stderr.String())
+	}
+}
+
+// TestSupportBundleOutputSafety: -o never follows a link, never writes
+// into a folder, and the file is for its owner only.
+func TestSupportBundleOutputSafety(t *testing.T) {
+	f := newSupportFake(t)
+	h, env := supportSetup(t, f)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target-not-created")
+	link := filepath.Join(dir, "link.tar.gz")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip("no symlinks here:", err)
+	}
+	if code := h.run("support", "bundle", "--yes", "-o", link, "--env-file", env); code != exitUsage {
+		t.Errorf("a dangling link at -o = %d, want a usage error", code)
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the link's target was made: %v", err)
+	}
+	if code := h.run("support", "bundle", "--yes", "-o", dir, "--env-file", env); code != exitUsage {
+		t.Errorf("a folder at -o = %d, want a usage error", code)
+	}
+	out := filepath.Join(dir, "b.tar.gz")
+	if code := h.run("support", "bundle", "--yes", "-o", out, "--env-file", env); code != exitOK {
+		t.Fatalf("bundle = %d %s", code, h.stderr.String())
+	}
+	if st, err := os.Stat(out); err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0o600) {
+		t.Fatalf("mode = %v, %v; want 0600", st, err)
 	}
 }
