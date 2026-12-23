@@ -107,9 +107,16 @@ func (c *capacityLeaseCache) takePush(nodeID string, p CapacityPush, now time.Ti
 	next := CapacityPushMark{Epoch: c.pushEpoch, Seq: c.unreportedMark()}
 	// A push older than one this server already took from the same node
 	// process holds an older snapshot. Storing it would put back load the
-	// newer push's mark cleared, unmarked or not (BYOC M1 review r2).
-	if !c.pushOrder(nodeID, p.Boot, p.Count) {
-		return next
+	// newer push's mark cleared, unmarked or not (BYOC M1 review r2). The
+	// check runs under the lease write's lock: two pushes of one process
+	// in flight at once (the node gave up on the first) cannot both pass
+	// it and then store in the wrong order (review r3).
+	admit := func() bool {
+		ok := c.pushOrderLocked(nodeID, p.Boot, p.Count)
+		if ok && pushOrderedHook != nil {
+			pushOrderedHook()
+		}
+		return ok
 	}
 	// A mark this server never handed out (another epoch, or past the
 	// counter) clears nothing: zero is always safe.
@@ -119,26 +126,29 @@ func (c *capacityLeaseCache) takePush(nodeID string, p CapacityPush, now time.Ti
 		// node's newest, so it replaces the lease whatever mark that
 		// holds; setReported's order check would drop it for a round
 		// (BYOC M1 review, wiring P3).
-		c.setReportedUnmarked(nodeID, p.Snapshot, now)
+		c.putReported(nodeID, p.Snapshot, now, 0, false, admit)
 		return next
 	}
 	var mark uint64
 	if p.Mark.Seq <= next.Seq {
 		mark = p.Mark.Seq
 	}
-	c.setReported(nodeID, p.Snapshot, now, mark)
+	c.putReported(nodeID, p.Snapshot, now, mark, true, admit)
 	return next
 }
 
-// pushOrder reports whether a push from nodeID's process boot, number
-// count, is newer than every push this server took from that process, and
-// records it if so. A new boot is the node's restart: its push is newer.
-func (c *capacityLeaseCache) pushOrder(nodeID, boot string, count uint64) bool {
+// pushOrderedHook, when set (tests only), runs after a push passed the
+// order check, before its lease is written.
+var pushOrderedHook func()
+
+// pushOrderLocked reports whether a push from nodeID's process boot,
+// number count, is newer than every push this server took from that
+// process, and records it if so. A new boot is the node's restart: its
+// push is newer. The caller holds c.mu.
+func (c *capacityLeaseCache) pushOrderLocked(nodeID, boot string, count uint64) bool {
 	if boot == "" {
 		return true
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if cur, ok := c.pushSeen[nodeID]; ok && cur.boot == boot && count <= cur.count {
 		return false
 	}

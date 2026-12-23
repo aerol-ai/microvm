@@ -687,11 +687,14 @@ func TestLinkBadPeers(t *testing.T) {
 	// A gateway session that sends a garbage stream header: the stream
 	// is refused, the session stays.
 	cli := startLinkClient(t, tlsByID["gw-1"], LinkClientConfig{Endpoints: []string{addr}, Logger: logger})
-	linkWait(t, "linked", func() bool { return srv.IsLinked("gw-1") })
-	sess, ok := cli.reg.get("orch-1")
-	if !ok {
-		t.Fatal("no session")
-	}
+	// Each end registers the session after its own handshake, so the
+	// server can list it before the gateway does: wait for both ends.
+	var sess *linkSession
+	linkWait(t, "linked", func() bool {
+		var ok bool
+		sess, ok = cli.reg.get("orch-1")
+		return ok && srv.IsLinked("gw-1")
+	})
 	stream, err := sess.mux.OpenStream()
 	if err != nil {
 		t.Fatal(err)

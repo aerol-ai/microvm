@@ -419,11 +419,14 @@ func TestLinkSyncRefusesWrongNode(t *testing.T) {
 		},
 	})
 	cli := startLinkClient(t, tlsByID["gw-1"], LinkClientConfig{Endpoints: []string{addr}})
-	linkWait(t, "linked", func() bool { return srv.IsLinked("gw-1") })
-	sess, ok := cli.reg.get("orch-1")
-	if !ok {
-		t.Fatal("no session")
-	}
+	// Each end registers the session after its own handshake: wait for
+	// the gateway's end, the one used below.
+	var sess *linkSession
+	linkWait(t, "linked", func() bool {
+		var ok bool
+		sess, ok = cli.reg.get("orch-1")
+		return ok && srv.IsLinked("gw-1")
+	})
 	if _, err := linkSyncOnce(context.Background(), sess, LinkReport{}); err == nil || !strings.Contains(err.Error(), "names node") {
 		t.Fatalf("sync with a wrong answer = %v", err)
 	}
