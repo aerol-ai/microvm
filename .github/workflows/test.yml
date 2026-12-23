@@ -901,6 +901,14 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
 
+      # Every module caddymod's build graph holds, Caddy core and certmagic
+      # included, against the Go vulnerability database, whether the code
+      # is reachable or not. The shipped binary names the patched modules as
+      # pre-releases of these versions (caddymod/patches/README.md), so a
+      # binary scan matches the same advisories; this catches them earlier.
+      - name: Check caddymod's modules for known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -scan module
+
       - name: Test the Caddy patches (refused reload, scan lock)
         working-directory: .
         run: bash scripts/build-caddy.sh test -race -v

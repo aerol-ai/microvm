@@ -5,38 +5,49 @@
 # sources. Every place that builds Caddy runs this script (release.yml, the
 # integration harness, the kind and EKS edge images, the e2e tests), so they
 # all build the same Caddy. integration-tests/safety/caddy_version_test.go
-# checks that none of them runs xcaddy itself.
+# checks that nothing else builds Caddy.
 #
-# Why the patches: caddymod/patches/README.md. In short: without them, about
-# an hour after Caddy refuses a certificate reload, every TLS handshake hangs
-# until Caddy restarts. No Caddy or certmagic release has the fixes yet.
+# Why the patches: caddymod/patches/README.md. In short: without them, some
+# minutes to an hour after Caddy refuses a certificate reload, every TLS
+# handshake hangs until Caddy restarts. No Caddy or certmagic release has
+# the fixes yet.
 #
 #   scripts/build-caddy.sh build --output <file>
 #       Builds Caddy for $GOOS/$GOARCH (default: this machine). GOARM is
 #       passed on; CGO_ENABLED defaults to 0.
 #   scripts/build-caddy.sh test [go test flags]
 #       Runs the patches' regression tests (caddymod/patches/wedgetest and
-#       locktest) against the patched sources.
+#       locktest) against the patched modules.
 #   scripts/build-caddy.sh sources <dir>
 #       Writes the patched module sources to <dir>, to read or diff them.
 #
 # Supply chain. Each module to patch comes from `go mod download` into an
 # empty module cache of this run's own, so its files are the ones in the
-# module zip that Go checked against go.sum's checksum database. The script
-# then checks the zip's h1: hash against caddymod/patches/manifest.txt,
-# whatever GOSUMDB, GONOSUMDB or GOFLAGS say, and each patch file's SHA-256,
-# before it applies anything. git apply takes no fuzz: a patch that does not
-# apply exactly stops the build. After the build, the binary's build info
-# must show each patched module built from its patched copy, at the
-# manifest's version: a plugin that asked for a newer version would
-# otherwise get the patched older copy without a word.
+# module zip that Go checked against the checksum database. The script then
+# checks the zip's h1: hash against caddymod/patches/manifest.txt, whatever
+# GOSUMDB, GONOSUMDB or GOFLAGS say, and each patch file's SHA-256, before
+# it applies anything. git apply takes no fuzz: a patch that does not apply
+# exactly stops the build.
+#
+# The patched module is then served from a module proxy in a local folder
+# (GOPROXY=file://...) under a version of its own, for example
+# github.com/caddyserver/certmagic v0.25.6-aerolvm.1, and the build replaces
+# the upstream module with that version. Its h1: hash is pinned in the
+# manifest and written into the build's go.sum, so the go command refuses
+# any other content. The binary's build info then names the patched module
+# with a version and a hash, the way vulnerability scanners (govulncheck,
+# Trivy, Grype) read it; a replacement by a local folder would have no
+# version, and scanners skip it. After the build, the build info must show
+# each patched module at the manifest's versions and hash, or the binary is
+# not written to --output.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 patches="$root/caddymod/patches"
 manifest="$patches/manifest.txt"
-xcaddy_module="github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.6"
-plugin="github.com/aerol-ai/microvm/caddymod=./caddymod"
+modzip="$patches/modzip/main.go"
+plugin="github.com/aerol-ai/microvm/caddymod"
+caddy_module="github.com/caddyserver/caddy/v2"
 
 die() {
 	echo "build-caddy: $*" >&2
@@ -58,13 +69,24 @@ sha256() {
 # host_go runs go for this machine, whatever GOOS and GOARCH ask of the build.
 host_go() { env -u GOOS -u GOARCH -u GOARM go "$@"; }
 
+# build_go runs go for the build: the patched modules from the local proxy
+# first, everything else from the caller's GOPROXY. A caller's GOFLAGS or
+# GOPRIVATE could otherwise send the patched versions past the local proxy
+# or change how go.sum is used.
+build_go() {
+	env -u GOFLAGS -u GOPRIVATE -u GONOPROXY GOWORK=off GOPROXY="$proxy_env" go "$@"
+}
+host_build_go() { env -u GOOS -u GOARCH -u GOARM -u GOFLAGS -u GOPRIVATE -u GONOPROXY GOWORK=off GOPROXY="$proxy_env" go "$@"; }
+
 # manifest_lines prints the manifest's patch lines.
 manifest_lines() { grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$manifest" || true; }
 
-# manifest_modules prints each patched module and its version, once.
-manifest_modules() { manifest_lines | awk '!seen[$1]++ {print $1, $2}'; }
+# manifest_modules prints each patched module once: its upstream version,
+# its patched version and the patched zip's h1: hash.
+manifest_modules() { manifest_lines | awk '!seen[$1]++ {print $1, $2, $6, $7}'; }
 
 work=""
+proxy_env=""
 cleanup() {
 	# The private module cache is made writable (-modcacherw), so this can
 	# remove it.
@@ -74,23 +96,33 @@ trap cleanup EXIT
 
 new_work() {
 	work="$(mktemp -d "${TMPDIR:-/tmp}/build-caddy.XXXXXX")"
+	# Absolute, so file:// gets three slashes.
+	proxy_env="file://$work/proxy,$(host_go env GOPROXY)"
 }
 
 # check_manifest checks the manifest against the patch files and the pins.
 check_manifest() {
 	[[ -s "$manifest" ]] || die "no $manifest"
-	local mod ver sum patch want extra got f version
+	local mod ver sum patch want pver psum extra got f version n
 	version="$(pin CADDY_BUILD_VERSION)"
 	[[ -n "$version" ]] || die "scripts/install.sh has no CADDY_BUILD_VERSION"
-	while read -r mod ver sum patch want extra; do
-		[[ -n "$want" && -z "$extra" ]] || die "manifest line for ${mod} must have 5 fields"
+	while read -r mod ver sum patch want pver psum extra; do
+		[[ -n "$psum" && -z "$extra" ]] || die "manifest line for ${mod} must have 7 fields"
 		[[ -f "$patches/$patch" ]] || die "the manifest names $patch, which is not in caddymod/patches"
 		got="$(sha256 "$patches/$patch")"
 		[[ "$got" == "$want" ]] || die "$patch has SHA-256 $got; the manifest says $want"
-		if [[ "$mod" == github.com/caddyserver/caddy/v2 && "$ver" != "$version" ]]; then
+		if [[ "$mod" == "$caddy_module" && "$ver" != "$version" ]]; then
 			die "the manifest patches Caddy $ver, but install.sh's CADDY_BUILD_VERSION is $version"
 		fi
+		# A pre-release of the upstream version: an advisory for the
+		# upstream version still matches it.
+		n="${pver#"$ver-aerolvm."}"
+		[[ "$pver" == "$ver-aerolvm.$n" && "$n" =~ ^[1-9][0-9]*$ ]] ||
+			die "$mod's patched version must be $ver-aerolvm.<n>, not $pver"
+		[[ "$sum" == h1:* && "$psum" == h1:* ]] || die "manifest line for $mod: hashes must be h1: hashes"
 	done < <(manifest_lines)
+	manifest_lines | awk '{k = $1; v = $6 " " $7; if ((k in seen) && seen[k] != v) bad = k; seen[k] = v} END {print bad}' |
+		grep -q . && die "a module's manifest lines disagree on its patched version or hash"
 	for f in "$patches"/*.patch; do
 		[[ -e "$f" ]] || continue
 		manifest_lines | awk '{print $4}' | grep -qxF "$(basename "$f")" ||
@@ -98,23 +130,33 @@ check_manifest() {
 	done
 }
 
-# prepare_sources DEST writes each patched module to DEST/<module path>.
+# field NAME prints a string field of go mod download -json output in $json.
+field() { printf '%s\n' "$json" | sed -n "s/^[[:space:]]*\"$1\": \"\(.*\)\",*$/\1/p"; }
+
+# prepare_sources DEST writes each patched module to DEST/<module path>, and
+# lists each upstream zip in $work/upstream.txt for serve_patched.
 prepare_sources() {
-	local dest="$1" cache="$work/modcache" mod ver sum patch want dir json got_sum zip_dir prev=""
+	local dest="$1" cache="$work/modcache" mod ver sum patch want pver psum dir json got_sum zip_dir zip gomod_sum info stamp prev=""
 	check_manifest
 	mkdir -p "$dest" "$cache"
-	while read -r mod ver sum patch want; do
+	: >"$work/upstream.txt"
+	while read -r mod ver sum patch want pver psum; do
 		dir="$dest/$mod"
 		if [[ "$mod" != "$prev" ]]; then
 			[[ ! -e "$dir" ]] || die "$mod appears twice in the manifest; keep its patches on adjacent lines"
 			# Outside any module, into an empty cache: the files come from
 			# the module zip, checked against the checksum database.
 			json="$(cd "$cache" && GOMODCACHE="$cache" GOFLAGS=-modcacherw GOWORK=off \
-				host_go mod download -json "$mod@$ver")" || die "go mod download $mod@$ver failed: $json"
-			got_sum="$(printf '%s\n' "$json" | sed -n 's/^[[:space:]]*"Sum": "\(.*\)",*$/\1/p')"
-			zip_dir="$(printf '%s\n' "$json" | sed -n 's/^[[:space:]]*"Dir": "\(.*\)",*$/\1/p')"
+				host_go mod download -json "$mod@$ver" </dev/null)" || die "go mod download $mod@$ver failed: $json"
+			got_sum="$(field Sum)"
+			zip_dir="$(field Dir)"
+			zip="$(field Zip)"
+			gomod_sum="$(field GoModSum)"
+			info="$(field Info)"
 			[[ "$got_sum" == "$sum" ]] || die "$mod@$ver downloaded with hash ${got_sum:-none}; the manifest says $sum"
-			[[ -d "$zip_dir" ]] || die "go mod download gave no folder for $mod@$ver"
+			[[ -d "$zip_dir" && -f "$zip" && -n "$gomod_sum" ]] || die "go mod download gave no folder, zip or go.mod hash for $mod@$ver"
+			stamp="$(sed -n 's/.*"Time": *"\([^"]*\)".*/\1/p' "$info" 2>/dev/null || true)"
+			printf '%s %s %s %s %s\n' "$mod" "$ver" "$zip" "$gomod_sum" "${stamp:-1970-01-01T00:00:00Z}" >>"$work/upstream.txt"
 			mkdir -p "$dir"
 			cp -R "$zip_dir/." "$dir/"
 			chmod -R u+w "$dir"
@@ -129,25 +171,46 @@ prepare_sources() {
 	done < <(manifest_lines)
 }
 
-# check_build_info BINARY SRC fails unless every patched module in BINARY was
-# built from SRC/<module path>, at the manifest's version.
+# serve_patched writes each patched module from $work/src into the local
+# proxy at $work/proxy, under its patched version, and checks the result
+# against the manifest. It appends each module's two go.sum lines to the
+# file named.
+serve_patched() {
+	local sums="$1" mod ver pver psum zip gomod_sum stamp got got_mod
+	while read -r mod ver pver psum; do
+		read -r zip gomod_sum stamp < <(awk -v m="$mod" '$1 == m {print $3, $4, $5}' "$work/upstream.txt")
+		read -r got got_mod < <(cd "$work" && GOFLAGS="" GOWORK=off host_go run "$modzip" \
+			-zip "$zip" -module "$mod" -from "$ver" -to "$pver" -src "$work/src/$mod" -proxy "$work/proxy" -time "$stamp" </dev/null) ||
+			die "could not serve the patched $mod"
+		[[ "$got" == "$psum" ]] ||
+			die "the patched $mod hashes to $got; the manifest says $psum. After a reviewed change to its patches, give it a new version ($ver-aerolvm.<n+1>) and record this hash."
+		# The patches leave go.mod alone, so its hash is upstream's, which
+		# the checksum database vouched for.
+		[[ "$got_mod" == "$gomod_sum" ]] || die "a patch changed $mod's go.mod; the build does not support that"
+		printf '%s %s %s\n%s %s/go.mod %s\n' "$mod" "$pver" "$psum" "$mod" "$pver" "$gomod_sum" >>"$sums"
+		log "serving the patched $mod as $pver"
+	done < <(manifest_modules)
+}
+
+# check_build_info BINARY fails unless every patched module in BINARY is the
+# manifest's upstream version, replaced by its patched version and hash.
 check_build_info() {
-	local bin="$1" src="$2" info mod ver problem
+	local bin="$1" info mod ver pver psum problem
 	info="$(host_go version -m "$bin")" || die "go version -m $bin failed"
-	while read -r mod ver; do
-		problem="$(printf '%s\n' "$info" | awk -v mod="$mod" -v ver="$ver" -v dir="$src/$mod" '
+	while read -r mod ver pver psum; do
+		problem="$(printf '%s\n' "$info" | awk -v mod="$mod" -v ver="$ver" -v pver="$pver" -v psum="$psum" '
 			$1 == "dep" && $2 == mod {
 				found = 1
-				if ($3 != ver) bad = "the build selected " $3 ", not " ver
-				if ((getline) <= 0 || $1 != "=>" || $2 != dir) bad = bad " it was not built from the patched copy"
+				if ($3 != ver) bad = "the build selected " $3 ", not " ver "."
+				if ((getline) <= 0 || $1 != "=>" || $2 != mod || $3 != pver || $4 != psum) bad = bad (bad == "" ? "" : " ") "It is not " mod " " pver " " psum "."
 			}
 			END { if (!found) print "it is not in the binary"; else print bad }')"
-		[[ -z "$problem" ]] || die "$mod in $bin: $problem. Rebase the patches on the version the build selects (caddymod/patches/README.md)."
+		[[ -z "$problem" ]] || die "$mod in $bin: $problem Rebase the patches on the version the build selects (caddymod/patches/README.md)."
 	done < <(manifest_modules)
 }
 
 cmd_build() {
-	local out="" version l4 cloudflare s3 mod ver
+	local out="" version l4 cloudflare s3 mod ver pver psum build reqs=() reps=()
 	while (($#)); do
 		case "$1" in
 		--output)
@@ -169,38 +232,57 @@ cmd_build() {
 
 	new_work
 	prepare_sources "$work/src"
-	log "installing $xcaddy_module"
-	GOBIN="$work/bin" host_go install "$xcaddy_module"
-	local replaces=()
-	while read -r mod ver; do
-		replaces+=(--replace "$mod=$work/src/$mod")
+	build="$work/build"
+	mkdir -p "$build"
+	serve_patched "$build/go.sum"
+
+	# The main package xcaddy writes: Caddy's command, its standard
+	# modules, and the plugins.
+	{
+		printf 'package main\n\nimport (\n\tcaddycmd "%s/cmd"\n\n' "$caddy_module"
+		printf '\t_ "%s/modules/standard"\n' "$caddy_module"
+		printf '\t_ "%s"\n' "$plugin" "${l4%@*}" "${cloudflare%@*}" "${s3%@*}"
+		printf ')\n\nfunc main() {\n\tcaddycmd.Main()\n}\n'
+	} >"$build/main.go"
+	(cd "$build" && host_build_go mod init caddy) >/dev/null 2>&1 || die "go mod init failed"
+	reqs=(-require="$caddy_module@$version" -require="$l4" -require="$cloudflare" -require="$s3")
+	reps=(-replace="$plugin=$root/caddymod")
+	while read -r mod ver pver psum; do
+		reps+=(-replace="$mod=$mod@$pver")
 	done < <(manifest_modules)
+	(cd "$build" && host_build_go mod edit "${reqs[@]}" "${reps[@]}")
+	# go.sum already holds the patched modules' lines, so the go command
+	# checks them against those and never asks the checksum database about
+	# versions it cannot know. Every other module is checked as usual.
+	log "resolving modules"
+	(cd "$build" && host_build_go mod tidy) || die "go mod tidy failed"
 	log "building Caddy $version for ${GOOS:-$(host_go env GOOS)}/${GOARCH:-$(host_go env GOARCH)}"
-	(cd "$root" && CGO_ENABLED="${CGO_ENABLED:-0}" "$work/bin/xcaddy" build "$version" \
-		--output "$out" \
-		--with "$plugin" \
-		--with "$l4" \
-		--with "$cloudflare" \
-		--with "$s3" \
-		${replaces[@]+"${replaces[@]}"})
-	check_build_info "$out" "$work/src"
+	# xcaddy's flags for a release build.
+	(cd "$build" && CGO_ENABLED="${CGO_ENABLED:-0}" build_go build -mod=readonly -trimpath \
+		-ldflags "-w -s" -tags nobadger,nomysql,nopgx -o "$work/caddy" .) || die "go build failed"
+	check_build_info "$work/caddy"
+	# Only a binary that passed the check reaches --output: callers that
+	# skip the build when the file exists must never reuse a bad one.
+	mkdir -p "$(dirname "$out")"
+	mv -f "$work/caddy" "$out"
 	log "built $out with the patches in caddymod/patches"
 }
 
 cmd_test() {
-	local mod ver selected
+	local mod ver pver psum selected
 	new_work
 	prepare_sources "$work/src"
-	# caddymod's own go.mod and go.sum, pointed at the patched copies. The
+	# caddymod's own go.mod and go.sum, pointed at the patched modules. The
 	# tests then compile against exactly what the build ships.
 	cp "$root/caddymod/go.mod" "$work/test.mod"
 	cp "$root/caddymod/go.sum" "$work/test.sum"
-	while read -r mod ver; do
-		host_go mod edit -replace="$mod=$work/src/$mod" "$work/test.mod"
-		selected="$(cd "$root/caddymod" && host_go list -modfile="$work/test.mod" -m -f '{{.Version}}' "$mod")"
-		[[ "$selected" == "$ver" ]] || die "caddymod selects $mod $selected, but the patches are for $ver"
+	serve_patched "$work/test.sum"
+	while read -r mod ver pver psum; do
+		host_build_go mod edit -replace="$mod=$mod@$pver" "$work/test.mod"
+		selected="$(cd "$root/caddymod" && host_build_go list -modfile="$work/test.mod" -m -f '{{.Version}} {{with .Replace}}{{.Version}}{{end}}' "$mod")"
+		[[ "$selected" == "$ver $pver" ]] || die "caddymod selects $mod $selected, but the patches are for $ver (served as $pver)"
 	done < <(manifest_modules)
-	(cd "$root/caddymod" && go test -modfile="$work/test.mod" -tags caddypatches -count=1 -timeout 5m "$@" ./patches/...)
+	(cd "$root/caddymod" && host_build_go test -modfile="$work/test.mod" -tags caddypatches -count=1 -timeout 5m "$@" ./patches/...)
 }
 
 cmd_sources() {
@@ -229,7 +311,7 @@ sources)
 	cmd_sources "$@"
 	;;
 *)
-	sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' >&2
+	sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//' >&2
 	exit 2
 	;;
 esac

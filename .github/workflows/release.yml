@@ -400,6 +400,18 @@ jobs:
           go build -trimpath -ldflags "$LDFLAGS" -o ../dist/aerolvm-operator_${{ matrix.suffix }} ./cmd/aerolvm-operator
           chmod 0755 ../dist/aerolvm-operator_${{ matrix.suffix }}
 
+      # Once per release, before any Caddy is built: the patches' regression
+      # tests (a refused certificate reload must not wedge TLS) against the
+      # patched modules, and caddymod's modules (Caddy core and certmagic
+      # among them) against the Go vulnerability database. Either failing
+      # stops the release.
+      - name: Test the Caddy patches and check Caddy's modules (Linux amd64)
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        shell: bash
+        run: |
+          bash scripts/build-caddy.sh test
+          (cd caddymod && go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -scan module)
+
       - name: Build custom Caddy (Linux only)
         if: matrix.goos == 'linux'
         shell: bash

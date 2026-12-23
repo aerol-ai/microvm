@@ -17,9 +17,13 @@ The edge lab in PR #1940 found it. Shipped releases have it.
    (`modules/caddytls/tls.go`, `Provision`). It failed before it set up
    `Automation`, so the cache now points at an app whose `Automation` is
    nil.
-3. Up to an hour later, the cache's OCSP scan runs (`ocsp_interval`, one
-   hour by default). It calls the callback for every cached certificate,
-   managed or not. The callback panics on the nil `Automation`.
+3. Minutes to an hour later, one of the cache's maintenance scans calls the
+   callback, and the callback panics on the nil `Automation`. The renewal
+   scan runs every 10 minutes (`renew_interval`) and calls it for each
+   certificate Caddy manages (ACME, on-demand TLS). The OCSP scan runs every
+   hour (`ocsp_interval`) and calls it for every cached certificate,
+   managed or not, so an edge that only loads its certificates from files
+   (as on Kubernetes) wedges within the hour.
 4. certmagic recovers the panic, but the scan took the cache's read lock
    without `defer`, so the lock stays held.
 5. The next reload, good or refused, waits forever for the cache's write
@@ -59,8 +63,9 @@ Caddy has no fix merged at all.
 ## How the build carries them
 
 `manifest.txt` lists each patch: the module, its version, the module's
-`h1:` hash (the one in `caddymod/go.sum`), the patch file and the patch
-file's SHA-256. `scripts/build-caddy.sh`:
+`h1:` hash (the one in `caddymod/go.sum`), the patch file, the patch file's
+SHA-256, and the version and `h1:` hash the patched module is served
+under. `scripts/build-caddy.sh`:
 
 1. checks each patch file's SHA-256 against the manifest, and that every
    `.patch` file here is in it;
@@ -70,19 +75,65 @@ file's SHA-256. `scripts/build-caddy.sh`:
    manifest itself, whatever `GOSUMDB`, `GONOSUMDB` or `GOFLAGS` say;
 3. applies the patches with `git apply`, which takes no fuzz: a patch that
    does not apply exactly stops the build;
-4. builds with `xcaddy build <CADDY_BUILD_VERSION> --replace <module>=<patched copy>`,
-   with the plugins `scripts/install.sh` pins and `caddymod` from the
-   checkout;
-5. reads the binary's build info (`go version -m`) and fails unless each
-   patched module was built from its patched copy, at the manifest's
-   version. A plugin that asked for a newer certmagic would otherwise get
-   the patched older copy without a word.
+4. serves each patched module from a module proxy in a local folder
+   (`GOPROXY=file://...`, written by `modzip/`) under its own version:
+   `<version>-aerolvm.<n>`, for example
+   `github.com/caddyserver/certmagic v0.25.6-aerolvm.1`. The patched zip
+   must hash to the manifest's `h1:` hash;
+5. builds Caddy with the go command, the way xcaddy does (same main
+   package, same flags), with the plugins `scripts/install.sh` pins,
+   `caddymod` from the checkout, and each patched module replaced by its
+   patched version. The manifest's hashes go into the build's `go.sum`
+   before the go command sees it, and the build runs with `-mod=readonly`:
+   content that does not match fails the build;
+6. reads the binary's build info (`go version -m`) and fails unless each
+   patched module is the manifest's version, replaced by its patched version
+   and hash. A plugin that asked for a newer certmagic would otherwise get
+   the patched older copy without a word. Only then does the binary reach
+   `--output`.
 
-`caddy version` on a patched build shows the replacement, for example
-`v2.11.8-0.20261106223313-31f9f0cb9949 => /tmp/build-caddy.Ab12Cd/src/github.com/caddyserver/caddy/v2@(devel)`.
+### What scanners see
+
+A Go binary records each module it was built from, with a version and a
+hash. Vulnerability scanners that read Go binaries (govulncheck, Trivy,
+Grype) match advisories against those versions. A patched module replaced
+by a local folder would have no version, and scanners would skip it. So the
+patched modules are served under a version instead. `go version -m caddy`
+shows:
+
+```
+dep	github.com/caddyserver/certmagic	v0.25.6
+=>	github.com/caddyserver/certmagic	v0.25.6-aerolvm.1	h1:4b6bkY2JIu5HRo5EAQ/1c8Y9Q3ADjsNOa5Jv41sEvNc=
+```
+
+A scanner reads `v0.25.6-aerolvm.1`. That is a pre-release of `v0.25.6`,
+and a pre-release sorts below its release, so every advisory that covers
+`v0.25.6` covers it too. An advisory fixed in exactly `v0.25.6` covers it
+as well: a scanner may report that one although the build has the fix. We
+accept that noise rather than hide a real advisory. In an SBOM (Trivy's
+CycloneDX, for example) the component is
+`pkg:golang/github.com/caddyserver/certmagic@v0.25.6-aerolvm.1`.
+
+The Caddy core's version is a pseudo-version, so its patched version
+(`v2.11.8-0.20261106223313-31f9f0cb9949-aerolvm.1`) sorts just above the
+commit it patches, but still below `v2.11.8`. Advisories name releases, so
+it matches every advisory for the Caddy releases before `v2.11.8`, the same
+as the unpatched commit.
+
+`caddy version` on a patched build shows the replacement:
+`v2.11.8-0.20261106223313-31f9f0cb9949 => github.com/caddyserver/caddy/v2@v2.11.8-0.20261106223313-31f9f0cb9949-aerolvm.1 h1:A3l0rCGlVyqxGjhmOQaxAeMIvHkGE07+jlBoyfqDLMk=`.
+
+### Changing a patch
+
+A patched version names one content. After a reviewed change to a module's
+patches, raise `<n>` in its patched version and record the new `h1:` hash.
+`scripts/build-caddy.sh build` refuses the old hash and prints the new one.
+Reusing a version for new content also fails, on any machine whose module
+cache has the old one: the go command refuses a cached module whose hash is
+not the one in `go.sum`.
 
 `integration-tests/safety/caddy_version_test.go` checks that every place
-that builds Caddy calls the script and none runs xcaddy itself, and that the
+that builds Caddy calls the script and none runs xcaddy, and that the
 manifest matches the patch files, `CADDY_BUILD_VERSION`, and caddymod's
 `go.mod` and `go.sum`.
 
@@ -101,9 +152,11 @@ manifest matches the patch files, `CADDY_BUILD_VERSION`, and caddymod's
 - `locktest`: certmagic alone. A callback that panics in either scan must
   not keep the read lock: caching another certificate must not wait.
 
-The CI job `caddy-plugin-tests` runs them (with `-race`) and builds the
-release Caddy on every pull request that touches `caddymod/`,
-`scripts/build-caddy.sh` or `scripts/install.sh`.
+The CI job `caddy-plugin-tests` runs them (with `-race`), checks caddymod's
+modules with `govulncheck -scan module`, and builds the release Caddy on
+every pull request that touches `caddymod/`, `scripts/build-caddy.sh` or
+`scripts/install.sh`. The release runs the tests and the scan again before
+it builds any Caddy; either failing stops the release.
 
 Without the patches, they fail. To run them against the stock modules:
 
@@ -145,7 +198,9 @@ When you move `CADDY_BUILD_VERSION` (or a Caddy bump moves certmagic):
    `scripts/build-caddy.sh sources <dir>` shows what applies today. Make the
    change on the new version's source, write the patch with `git diff`,
    and put the new version, the module's `h1:` hash from `caddymod/go.sum`
-   and the patch's SHA-256 in the manifest.
+   and the patch's SHA-256 in the manifest. The patched version starts
+   again at `<new version>-aerolvm.1`; `scripts/build-caddy.sh test` prints
+   the patched `h1:` hash to record.
 3. Run `scripts/build-caddy.sh test`.
 
 ## Building Caddy yourself
