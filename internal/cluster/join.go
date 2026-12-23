@@ -99,6 +99,11 @@ var (
 	// ErrJoinNoLink is a remote join on an orchestrator node that does not
 	// listen for links: nothing could ever reach the node it would admit.
 	ErrJoinNoLink = errors.New("cluster: this orchestrator node has no link listener (SB_CLUSTER_LINK_LISTEN), so it cannot admit a remote node")
+	// ErrJoinFlatOnControlOnly is a worker or gateway join without --remote
+	// on an orchestrator-only cell (it serves no sandbox routes, D5): the
+	// cell's workers and gateways are all remote, and a flat answer would
+	// carry this side's gossip key (BYOC M1 review N1).
+	ErrJoinFlatOnControlOnly = errors.New("cluster: this cell runs only the orchestrator (SB_CLUSTER_SERVE_SANDBOX_ROUTES=false): a worker or gateway joins it only with --remote")
 )
 
 // JoinTokenCreateRequest makes a join token. TTL is a Go duration ("2h");
@@ -423,6 +428,8 @@ func JoinReason(err error) string {
 		return "remote_role"
 	case errors.Is(err, ErrJoinNoLink):
 		return "no_link"
+	case errors.Is(err, ErrJoinFlatOnControlOnly):
+		return "remote_only"
 	}
 	return "error"
 }
@@ -952,6 +959,9 @@ func (c *Cluster) joinReach(ctx context.Context, role string, remote bool, p *Jo
 			return nil, false, ErrJoinNoLink
 		}
 		return []DialBackResult{}, true, nil
+	}
+	if role != JoinRoleServer && c.cfg.ClusterNoSandboxRoutes {
+		return nil, false, ErrJoinFlatOnControlOnly
 	}
 	ports, err := dialBackPorts(role, p)
 	if err != nil {
