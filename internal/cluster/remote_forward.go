@@ -21,9 +21,9 @@ package cluster
 // with platform volumes, custom domains or a cloud identity) would go to
 // the cell, with the caller's credential and body. In remote mode they are
 // refused instead, with nothing sent: the customer's operator makes those
-// calls on the cell's own API. So is a call whose target the cell named
-// as one of its own nodes (a list or a template call routed to the Raft
-// leader).
+// calls on the cell's own API. So are the calls a node routes to the Raft
+// leader (RefuseServerCall: evacuate, node-gone, rollouts), whose leader is
+// the cell's.
 //
 // A refusal sends nothing and is counted by reason in
 // aerolvm_cluster_remote_forward_refusals_total:
@@ -32,8 +32,14 @@ package cluster
 //	                the cell heard from another gateway by a round
 //	role, address   502: the cell's answer is wrong
 //	cell            501, code remote_mode_unsupported, no Retry-After: the
-//	                call needs the cell, and never goes there; retrying
-//	                cannot help, so no client should spin on it
+//	                call is one only the cell serves, and never goes there;
+//	                retrying cannot help, so no client should spin on it. A
+//	                user causes it with an ordinary call, so it pages no one
+//	cell_target     the same 501, for an owner, a create target or a
+//	                snapshot holder the cell named as one of its own nodes:
+//	                the cell chose itself as the place for sandbox data,
+//	                which an honest cell never does, so it pages
+//	                (SandboxdRemoteForwardToCell)
 //
 // With remote mode off nothing here runs: a flat cluster's servers are in
 // the same network, and placement answers are trusted as before.
@@ -53,15 +59,20 @@ import (
 
 // remoteForwardRefusals counts the calls a remote-mode node would not
 // send where the cell pointed, by reason (the relay's reasons: unknown,
-// role, dead, address; and cell).
+// role, dead, address; and cell, cell_target).
 var remoteForwardRefusals = expvar.NewMap("aerolvm_cluster_remote_forward_refusals_total")
 
 // remoteForwardLog spaces out the refusal lines: a client can repeat a
 // refused call as fast as it likes.
 var remoteForwardLog loglimit.Limiter
 
-// remoteForwardCell is the reason for a call that would go to the cell.
-const remoteForwardCell = "cell"
+const (
+	// remoteForwardCell is the reason for a call only the cell serves.
+	remoteForwardCell = "cell"
+	// remoteForwardCellTarget is the reason for a call whose owner, create
+	// target or snapshot holder the cell named as one of its own nodes.
+	remoteForwardCellTarget = "cell_target"
+)
 
 // The refusal texts name no node and no address: tenants never see either.
 const (
@@ -91,13 +102,18 @@ func remoteDataPlaneTarget(lookup func(string) (Member, bool), nodeID, internalU
 
 // remoteTarget is remoteDataPlaneTarget over this agent's own gossip,
 // with a refusal counted and logged. A node this gossip does not hold but
-// the link names as one of the cell's is refused as cell, not unknown:
-// waiting for it to appear would never end (round 2 P2).
+// the link names as one of the cell's is refused with the 501, not as
+// unknown: waiting for it to appear would never end (round 2 P2). It is
+// counted as cell_target, apart from cell (round 3 N3): every caller
+// passes a node the cell chose for sandbox data (an owner, a create
+// target, a snapshot holder, a move target), never one a user asked for,
+// since a call routed to the Raft leader is refused before it gets here
+// (RefuseServerCall). So a hostile owner choice pages.
 func (a *Agent) remoteTarget(nodeID, internalURL string) (Member, error) {
 	m, err := remoteDataPlaneTarget(a.gossip.lookupMember, nodeID, internalURL)
 	if err != nil {
 		if remoteRefusalReason(err) == linkRelayUnknown && a.isCellNode(strings.TrimSpace(nodeID)) {
-			err = &linkRelayError{remoteForwardCell, fmt.Errorf("node %s is the orchestrator's", nodeID)}
+			err = &linkRelayError{remoteForwardCellTarget, fmt.Errorf("node %s is the orchestrator's", nodeID)}
 		}
 		reason := remoteRefusalReason(err)
 		remoteForwardRefusals.Add(reason, 1)
@@ -162,7 +178,7 @@ func remoteRefusalReason(err error) string {
 // API's error envelope.
 func writeRemoteForwardRefused(w http.ResponseWriter, err error) {
 	switch remoteRefusalReason(err) {
-	case remoteForwardCell:
+	case remoteForwardCell, remoteForwardCellTarget:
 		writeRemoteModeUnsupported(w)
 	case linkRelayUnknown, linkRelayDead:
 		w.Header().Set("Retry-After", strconv.Itoa(CapacityRetryAfterSeconds))
@@ -187,6 +203,15 @@ func writeJSON(w http.ResponseWriter, status int, body models.ErrorResponse) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)
+}
+
+// RefuseServerCall answers, in remote mode, a call the API would route to
+// the Raft leader (evacuate, node-gone, rollouts), and reports whether it
+// did. The leader is the cell's, so the call never goes there; refusing it
+// here, not in remoteTarget, keeps a user's call to such a route off the
+// cell_target count that pages.
+func (a *Agent) RefuseServerCall(w http.ResponseWriter, r *http.Request) bool {
+	return a != nil && a.refuseServerCall(w, r)
 }
 
 // refuseServerCall answers, in remote mode, a call this node would send

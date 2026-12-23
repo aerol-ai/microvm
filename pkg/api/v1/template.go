@@ -124,6 +124,9 @@ func templateListKey(tpl *models.Template) string {
 }
 
 func (h *handlers) forwardTemplateToLeader(w http.ResponseWriter, r *http.Request, c cluster.Client, routedHeader string) bool {
+	if refuseLeaderCall(w, r, c) {
+		return true
+	}
 	leaderID := strings.TrimSpace(c.Leader())
 	if leaderID == "" {
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster leader unavailable")

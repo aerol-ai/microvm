@@ -37,9 +37,25 @@ type remoteGatewayCluster struct {
 
 	mu        sync.Mutex
 	cellCalls []string
+	refused   []string
 }
 
 func (c *remoteGatewayCluster) OrchestratorRemote() bool { return c.remote }
+
+// RefuseServerCall is cluster.Agent's: in remote mode a call routed to the
+// leader gets the one 501 here, and is recorded as refused.
+func (c *remoteGatewayCluster) RefuseServerCall(w http.ResponseWriter, r *http.Request) bool {
+	if !c.remote {
+		return false
+	}
+	c.mu.Lock()
+	c.refused = append(c.refused, r.Method+" "+r.URL.Path)
+	c.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusNotImplemented)
+	_ = json.NewEncoder(w).Encode(models.ErrorResponse{Error: cluster.RemoteModeUnsupportedMessage, Code: models.ErrorCodeRemoteModeUnsupported})
+	return true
+}
 
 func (c *remoteGatewayCluster) DataPlaneWorkers() []cluster.Member {
 	return []cluster.Member{c.worker}
@@ -311,5 +327,38 @@ func TestClusterRemoteModeHelpers(t *testing.T) {
 	}
 	if got := c.cellSaw(); len(got) != 1 || !strings.Contains(got[0], "/v1/js-bundles -> orch-1") {
 		t.Fatalf("leader hops = %q, want only the remote-off one", got)
+	}
+}
+
+// Round 3 N3: on a remote-mode gateway, evacuate and node-gone, which a
+// node routes to the Raft leader, get the one 501 up front: the leader is
+// the cell's. They never reach ForwardHTTP, whose refusal of a cell node
+// counts as cell_target and pages, so an operator's ordinary call pages
+// no one. With remote mode off the hop goes to the leader as before.
+func TestRemoteGatewayLeaderCallsRefusedUpFront(t *testing.T) {
+	worker, srv, workerCalls := remoteTemplateWorker(t)
+	paths := []string{"/v1/cluster/nodes/w-1/evacuate", "/v1/cluster/nodes/w-1/gone"}
+	for _, remote := range []bool{true, false} {
+		gw, fc := remoteTemplateGateway(t, remote, worker, srv.URL)
+		for _, path := range paths {
+			rr := serveGW(gw, http.MethodPost, path, "")
+			var body models.ErrorResponse
+			_ = json.Unmarshal(rr.Body.Bytes(), &body)
+			if rr.Code != http.StatusNotImplemented || (body.Code == models.ErrorCodeRemoteModeUnsupported) != remote {
+				t.Fatalf("remote=%v %s = %d %s", remote, path, rr.Code, rr.Body.String())
+			}
+		}
+		fc.mu.Lock()
+		refused, hops := slices.Clone(fc.refused), slices.Clone(fc.cellCalls)
+		fc.mu.Unlock()
+		if remote && (len(refused) != len(paths) || len(hops) != 0) {
+			t.Fatalf("remote on: refused %q, sent to the cell %q", refused, hops)
+		}
+		if !remote && (len(refused) != 0 || len(hops) != len(paths) || !strings.HasSuffix(hops[0], "-> orch-1")) {
+			t.Fatalf("remote off: refused %q, leader hops %q", refused, hops)
+		}
+	}
+	if calls := workerCalls(); len(calls) != 0 {
+		t.Fatalf("worker calls = %q", calls)
 	}
 }

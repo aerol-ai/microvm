@@ -12,7 +12,7 @@ import (
 )
 
 // TestBYOCWallAlertRules lints the BYOC wall group (route-wall review P3):
-// the six alerts exist with their severities, every rule is complete,
+// the seven alerts exist with their severities, every rule is complete,
 // every metric it reads is registered in the Go tree, it uses only the
 // positional key/key2 labels an expvar map exports, the page-at-once rules
 // keep the clause that fires on a counter's first refusal, and every
@@ -51,6 +51,7 @@ func TestBYOCWallAlertRules(t *testing.T) {
 		"SandboxdOrchestratorCallRefused":    {"critical", true},
 		"SandboxdPeerCertificateWithoutRole": {"warning", true},
 		"SandboxdRemoteForwardRefused":       {"critical", true},
+		"SandboxdRemoteForwardToCell":        {"critical", true},
 		"SandboxdRemoteForwardWorkerUnseen":  {"warning", false},
 		"SandboxdLinkRelayRefused":           {"warning", false},
 		"SandboxdSandboxRouteRefused":        {"warning", false},

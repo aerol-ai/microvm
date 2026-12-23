@@ -37,6 +37,21 @@ func clusterRemoteMode(c cluster.Client) bool {
 	return ok && dp.OrchestratorRemote()
 }
 
+// serverCallRefuser is cluster.Agent's remote-mode refusal of a call that
+// only the cell serves.
+type serverCallRefuser interface {
+	RefuseServerCall(w http.ResponseWriter, r *http.Request) bool
+}
+
+// refuseLeaderCall answers, in remote mode, a call this node would route
+// to the Raft leader, which is the cell's: one 501 counted as cell. A
+// user's call to evacuate or a rollout is ordinary, so it must not reach
+// ForwardHTTP, whose refusal of a cell node pages (round 3 N3).
+func refuseLeaderCall(w http.ResponseWriter, r *http.Request, c cluster.Client) bool {
+	rf, ok := c.(serverCallRefuser)
+	return ok && rf.RefuseServerCall(w, r)
+}
+
 // clusterSweepMembers is who a catalogue sweep or an item lookup may ask:
 // the cluster's members, or in remote mode the node's own live workers.
 func clusterSweepMembers(c cluster.Client) []cluster.Member {

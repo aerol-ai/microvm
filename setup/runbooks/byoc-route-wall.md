@@ -62,6 +62,19 @@ does not do this.
    a link address (`*.link.invalid`): check its `SB_CLUSTER_INTERNAL_LISTEN`
    and advertise settings.
 
+## Remote forward to the orchestrator (`SandboxdRemoteForwardToCell`)
+
+`aerolvm_cluster_remote_forward_refusals_total{key="cell_target"}` rose: the
+orchestrator named one of its own nodes as a sandbox's owner or as a
+create's target, the place where the sandbox's data would go. The gateway
+sent nothing and answered `501` with the code `remote_mode_unsupported`. An
+honest cell never does this: its nodes run no sandboxes.
+
+1. Read the log line `refused to send a call where the orchestrator pointed`
+   with `reason=cell_target` on the node: it names the orchestrator node.
+2. Treat it as a security incident and raise it with Aerol, with the time,
+   the node id and the sandbox or create it was for.
+
 ## Remote forward worker unseen (`SandboxdRemoteForwardWorkerUnseen`)
 
 `aerolvm_cluster_remote_forward_refusals_total{key="unknown"|"dead"}` keeps
@@ -90,15 +103,12 @@ upgrade; join tokens; evacuate; and removing a cluster member. Make them
 on the orchestrator's own API instead.
 
 This is not an alert, because a user can cause it with an ordinary call.
+Find the call in the node's log: `refused a call that only the orchestrator
+serves`, with the method and path.
 
-1. Find the call in the node's log. A call to a server-only route logs
-   `refused a call that only the orchestrator serves` with the method and
-   path. A call aimed at an orchestrator node logs `refused to send a call
-   where the orchestrator pointed` with `reason=cell` and the node id.
-2. If that second line names a sandbox's owner or a create target (a
-   sandbox, exec or file path), the orchestrator named one of its own nodes
-   as the place for sandbox data. Treat that as a security incident, as for
-   `SandboxdRemoteForwardRefused`.
+A `501` can also come from the orchestrator naming one of its own nodes as a
+sandbox's owner or a create's target. That one is counted under
+`cell_target`, not `cell`, and pages: see `SandboxdRemoteForwardToCell`.
 
 ## Link relay refused (`SandboxdLinkRelayRefused`)
 

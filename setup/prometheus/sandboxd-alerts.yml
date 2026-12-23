@@ -1263,6 +1263,19 @@ groups:
           summary: "the orchestrator pointed a user's call at a node that is not one of this network's workers"
           description: "{{ $labels.instance }} would not send a user's call or create where the orchestrator pointed ({{ $labels.key }}): a node that is not a worker, or an address that is not the worker's own. Nothing was sent; the caller got a 502. An honest cell never does this."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-refused-sandboxdremoteforwardrefused"
+      - alert: SandboxdRemoteForwardToCell
+        expr: |
+          sum by (instance, key) (increase(aerolvm_cluster_remote_forward_refusals_total{key="cell_target"}[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_cluster_remote_forward_refusals_total{key="cell_target"} unless aerolvm_cluster_remote_forward_refusals_total{key="cell_target"} offset 5m)
+        for: 0m
+        labels:
+          severity: critical
+          component: byoc-wall
+        annotations:
+          summary: "the orchestrator named one of its own nodes as the place for a sandbox's data"
+          description: "{{ $labels.instance }} would not send a user's call or create to an orchestrator node that the orchestrator named as a sandbox's owner or a create's target. Nothing was sent; the caller got a 501. An honest cell never does this: its nodes run no sandboxes."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-to-the-orchestrator-sandboxdremoteforwardtocell"
       - alert: SandboxdRemoteForwardWorkerUnseen
         expr: sum by (instance) (increase(aerolvm_cluster_remote_forward_refusals_total{key=~"unknown|dead"}[10m])) > 10
         for: 10m
