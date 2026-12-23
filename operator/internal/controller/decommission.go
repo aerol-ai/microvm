@@ -318,22 +318,28 @@ func refusedAsNotAlive(err error) bool {
 // evacuateRefused shows why the decommission waits on a refused evacuate,
 // as the EvacuateRefused condition. Its Event goes out when the reason
 // changes, not at each 15 s retry: a Warning for the waits no deadline
-// ends. Its LastTransitionTime is when the refusals began (the operator's
-// clock, so tests can move it): a reason change keeps it, as the status
-// stays True.
+// ends. Its LastTransitionTime is on the operator's clock (so tests can
+// move it). A change into a disagreement sets it to now; any other reason
+// change keeps it, as the status stays True. So it is when the refusals
+// began, or when the latest disagreement among them began.
 //
-// A disagreement is the one exception: there it is when this disagreement
-// began, as it times the disagreement's hold (viewsDisagreed). Kept from
-// an earlier refusal, the hold could be over before it began: a not-drained
-// wait past the deadline, or an earlier disagreement the views since agreed
-// on, then a disagreement more than lostFailoverBound past the deadline,
-// and the next answer that had the worker dead ended the moves while a
-// server had seen it alive moments before (#1889). Going past the deadline
-// does not start a new one: the disagreement is the same. The start is in
-// status, so an operator that restarts keeps it. A start ahead of this
-// operator's clock (written by a clock that ran ahead, or this one was set
-// back) becomes now: the hold then runs lostFailoverBound from the first
-// pass that saw it, not that plus the skew, however large.
+// The disagreement's start times its hold (viewsDisagreed). Kept from an
+// earlier refusal, the hold could be over before it began: a not-drained
+// wait past the deadline, or an earlier disagreement, then a disagreement
+// more than lostFailoverBound past the deadline, and the next answer that
+// had the worker dead ended the moves while a server had seen it alive
+// moments before (#1889). Going past the deadline does not start a new
+// one: the disagreement is the same. The start is in status, so an
+// operator that restarts keeps it.
+//
+// A start more than lostFailoverBound ahead of this operator's clock
+// (written by a clock far ahead, or this one was set far back) becomes
+// now: the hold then runs lostFailoverBound from the first pass that saw
+// it, however large the skew. A smaller skew keeps the start, and a slow
+// clock only makes the hold longer. Rewriting it would store a start
+// earlier than the real one, and a later pass on a correct clock (the
+// operator moved back, or the clock fixed) would end the hold early
+// (#1939 review).
 func (r *NodeReconciler) evacuateRefused(n *v1.AerolNode, reason, msg string) {
 	now := r.now()
 	prev := meta.FindStatusCondition(n.Status.Conditions, CondEvacuateRefused)
@@ -341,7 +347,8 @@ func (r *NodeReconciler) evacuateRefused(n *v1.AerolNode, reason, msg string) {
 	wasDisagreement := prev != nil && isDisagreement(prev.Reason)
 	meta.SetStatusCondition(&n.Status.Conditions, metav1.Condition{Type: CondEvacuateRefused, Status: metav1.ConditionTrue,
 		Reason: reason, Message: msg, ObservedGeneration: n.Generation, LastTransitionTime: metav1.NewTime(now)})
-	if c := meta.FindStatusCondition(n.Status.Conditions, CondEvacuateRefused); isDisagreement(reason) && (!wasDisagreement || c.LastTransitionTime.After(now)) {
+	if c := meta.FindStatusCondition(n.Status.Conditions, CondEvacuateRefused); isDisagreement(reason) &&
+		(!wasDisagreement || c.LastTransitionTime.After(now.Add(lostFailoverBound))) {
 		c.LastTransitionTime = metav1.NewTime(now)
 	}
 	if !changed || r.Recorder == nil {
