@@ -603,6 +603,22 @@ func (r *linkRegistry) leaf(peer string) *x509.Certificate {
 	return newest.leaf
 }
 
+// open lists every open session with the certificate it was opened with
+// (the orchestrator's end).
+func (r *linkRegistry) open() []*linkSession {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []*linkSession
+	for _, lanes := range r.sessions {
+		for _, s := range lanes {
+			if s != nil && s.leaf != nil && !s.mux.IsClosed() {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
 // peers lists the peers that hold at least one open session.
 func (r *linkRegistry) peers() []string {
 	r.mu.RLock()
@@ -778,6 +794,8 @@ type LinkServer struct {
 	mu       sync.Mutex
 	listener net.Listener
 	wg       sync.WaitGroup
+	// sweepOnce starts the sweep with the first Serve.
+	sweepOnce sync.Once
 }
 
 // NewLinkServer builds the orchestrator end. Serve starts it.
@@ -847,6 +865,43 @@ func (s *LinkServer) stillAuthorized(gatewayID string) error {
 	return nil
 }
 
+// sweep runs recheckSessions every period until Close.
+func (s *LinkServer) sweep(period time.Duration) {
+	t := time.NewTicker(period)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-t.C:
+			s.recheckSessions()
+		}
+	}
+}
+
+// recheckSessions runs Authorize on every open session's own certificate
+// and ends each one it refuses. The sync recheck runs only on the syncs a
+// gateway sends, on lane 0, and on its newest certificate: a deleted
+// gateway whose lane 0 was down kept lanes 1..n, and a session opened
+// with a key since replaced stayed up (BYOC M1 review r2, core P3).
+// Authorize is a deny-list lookup and a key-hash check, so the cost is
+// one of each per session per period.
+func (s *LinkServer) recheckSessions() {
+	refused := map[string]error{}
+	for _, sess := range s.reg.open() {
+		if err := s.cfg.Authorize(sess.peerID, sess.leaf); err != nil {
+			_ = sess.mux.Close()
+			refused[sess.peerID] = err
+		}
+	}
+	for peer, err := range refused {
+		linkSessionRefusals.Add("revoked", 1)
+		if s.cfg.Logger != nil {
+			s.cfg.Logger.Warn("cluster link: gateway no longer authorized; ended its sessions", "peer", peer, "error", err)
+		}
+	}
+}
+
 // DropPeer ends every session gatewayID holds to this node. Its redial is
 // refused while Authorize refuses it.
 func (s *LinkServer) DropPeer(gatewayID string) {
@@ -869,6 +924,15 @@ func (s *LinkServer) Serve(ln net.Listener) {
 	s.mu.Lock()
 	s.listener = ln
 	s.mu.Unlock()
+	if s.cfg.Authorize != nil {
+		s.sweepOnce.Do(func() {
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				s.sweep(linkSyncEvery)
+			}()
+		})
+	}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
