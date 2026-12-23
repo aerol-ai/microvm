@@ -223,7 +223,13 @@ func TestSandboxRunStarts(t *testing.T) {
 	if _, old := r.predates("sb", start.Add(-time.Second)); old {
 		t.Fatal("an earlier start time was not taken as the current run")
 	}
-	r.forget("sb")
+	if got := r.at("sb"); !got.Equal(start.Add(-time.Minute)) {
+		t.Fatalf("at = %v, want the latest start %v", got, start.Add(-time.Minute))
+	}
+	r.forgetIf("sb", r.at("sb"))
+	if got := r.at("sb"); !got.IsZero() {
+		t.Fatalf("at = %v after the forget, want none", got)
+	}
 	if _, old := r.predates("sb", start.Add(-time.Hour)); old {
 		t.Fatal("a forgotten start still fenced events")
 	}

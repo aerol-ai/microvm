@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/integration-tests/suite/harness"
 	"github.com/aerol-ai/microvm/internal/config"
 	cntr "github.com/aerol-ai/microvm/internal/runtime/containerd"
 	"github.com/aerol-ai/microvm/pkg/docker/netrules"
@@ -65,7 +66,7 @@ func TestContainerdPhase0CreateSpike(t *testing.T) {
 	sandboxID := "phase0-spike-" + time.Now().UTC().Format("150405")
 	start := time.Now()
 	state, err := d.Create(ctx, models.CreateSandboxRequest{
-		Image:            "alpine:3.20",
+		Image:            harness.DefaultImage,
 		ContainerCommand: []string{"sleep", "300"},
 	}, sandboxID, "phase0-token", nil)
 	elapsed := time.Since(start)

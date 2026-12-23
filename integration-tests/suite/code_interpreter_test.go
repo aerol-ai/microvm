@@ -36,7 +36,7 @@ import (
 // interpImage has python3 and nothing else the interpreter needs. It is
 // also what E2B's code-interpreter-v1 template maps to by default (D10), so
 // the E2B and SDK cases see the same guest.
-const interpImage = "python:3.12-slim"
+const interpImage = "public.ecr.aws/docker/library/python:3.12-slim"
 
 // interpCreateTimeout covers a cold pull of a large image (r-base is close
 // to 1 GB) or a Firecracker rootfs built from an image on a fresh node.
@@ -1027,7 +1027,7 @@ func interpLanguageCmd(t *testing.T, lang, image string, cmd []string, steps []l
 // UC-713 — javascript on node:22-slim.
 func TestCodeInterpLangJavaScript(t *testing.T) {
 	harness.Require(t, sc, "UC-713")
-	interpLanguage(t, "javascript", "node:22-slim", []langStep{
+	interpLanguage(t, "javascript", "public.ecr.aws/docker/library/node:22-slim", []langStep{
 		{code: "let j = 20", want: ""},
 		{code: "j + 1", want: "21"},
 		{code: "console.log('js-' + (j * 2))", want: "js-40"},
@@ -1037,7 +1037,7 @@ func TestCodeInterpLangJavaScript(t *testing.T) {
 // UC-714 — typescript on node:22-slim (type stripping needs Node >= 22.13).
 func TestCodeInterpLangTypeScript(t *testing.T) {
 	harness.Require(t, sc, "UC-714")
-	interpLanguage(t, "typescript", "node:22-slim", []langStep{
+	interpLanguage(t, "typescript", "public.ecr.aws/docker/library/node:22-slim", []langStep{
 		{code: "let tsv: number = 7", want: ""},
 		{code: "const doubled: number = tsv * 6\ndoubled", want: "42"},
 	})
@@ -1068,7 +1068,7 @@ func TestCodeInterpLangR(t *testing.T) {
 // UC-717 — Java (jshell) on eclipse-temurin:21-jdk.
 func TestCodeInterpLangJava(t *testing.T) {
 	harness.Require(t, sc, "UC-717")
-	interpLanguage(t, "java", "eclipse-temurin:21-jdk", []langStep{
+	interpLanguage(t, "java", "public.ecr.aws/docker/library/eclipse-temurin:21-jdk", []langStep{
 		{code: "int k = 6;", want: ""},
 		{code: "k * 7", want: "42"},
 	})

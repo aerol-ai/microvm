@@ -41,7 +41,7 @@ wait_api
 say "$(kubectl -n "$NS" logs "$POD" -c worker | grep 'is XFS with project quotas' | head -1)"
 say "sandboxd: $(kubectl -n "$NS" logs "$POD" -c worker | grep 'msg="sandbox volume"' | head -1 | cut -c1-240)"
 
-mk() { api /v1/sandboxes -X POST -d "{\"image\":\"alpine:3.20\",\"runtime\":\"$1\",\"disk_gb\":$2}" | jq -r '.id // empty'; }
+mk() { api /v1/sandboxes -X POST -d "{\"image\":\"public.ecr.aws/docker/library/alpine:3.20\",\"runtime\":\"$1\",\"disk_gb\":$2}" | jq -r '.id // empty'; }
 # fill <id> <file> <MB>: dd's last line and the file's size afterwards.
 fill() {
   api "/v1/sandboxes/$1/toolbox/process/execute" -X POST \
@@ -71,7 +71,7 @@ kubectl -n "$NS" exec "$POD" -c worker -- fallocate -l "${filler}M" /var/lib/con
 say "filled ${filler} MB, leaving about 5% free; capacity: $(cap)"
 code="$(curl -sS -o "$sd/floor-create.json" -w '%{http_code}' --max-time 120 -H "Authorization: Bearer $token" \
   -H 'Content-Type: application/json' http://127.0.0.1:21212/v1/sandboxes -X POST \
-  -d '{"image":"alpine:3.20","runtime":"gvisor","disk_gb":1}')"
+  -d '{"image":"public.ecr.aws/docker/library/alpine:3.20","runtime":"gvisor","disk_gb":1}')"
 say "create under the floor: HTTP $code: $(head -c 300 "$sd/floor-create.json")"
 kubectl -n "$NS" exec "$POD" -c worker -- rm -f /var/lib/containerd/c27-filler
 say "filler removed; capacity: $(cap)"

@@ -190,12 +190,21 @@ func sandboxdRole(role string) string {
 // imageNames are the release images the operator tags with the version.
 var imageNames = map[string]bool{"aerolvm": true, "aerolvm-runtime": true, "aerolvm-edge": true}
 
-// ReleaseImage is name's image at version in registry.
-func ReleaseImage(registry, name, version string) string {
+// defaultRegistry holds the release images when the cluster names none.
+const defaultRegistry = "ghcr.io/aerol-ai"
+
+// ReleaseImage is name's image at version in registry, pinned to digest
+// when one is given (releaseimages.go): the tag stays for people to read,
+// and the kubelet pulls the digest.
+func ReleaseImage(registry, name, version, digest string) string {
 	if registry == "" {
-		registry = "ghcr.io/aerol-ai"
+		registry = defaultRegistry
 	}
-	return strings.TrimRight(registry, "/") + "/" + name + ":" + version
+	image := strings.TrimRight(registry, "/") + "/" + name + ":" + version
+	if digest != "" {
+		image += "@" + digest
+	}
+	return image
 }
 
 // imageName is the repository's last path part, without tag or digest.
@@ -274,10 +283,10 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 	}
 
 	for i := range pod.Spec.Containers {
-		setReleaseImage(&pod.Spec.Containers[i], c.Spec.Images.Registry, in.Version)
+		setReleaseImage(&pod.Spec.Containers[i], c, in.Version)
 	}
 	for i := range pod.Spec.InitContainers {
-		setReleaseImage(&pod.Spec.InitContainers[i], c.Spec.Images.Registry, in.Version)
+		setReleaseImage(&pod.Spec.InitContainers[i], c, in.Version)
 	}
 	if c.Spec.Images.PullPolicy != "" {
 		for i := range pod.Spec.Containers {
@@ -801,12 +810,12 @@ func eksMaxPods(cpu int32) int64 {
 	return 1514
 }
 
-func setReleaseImage(c *corev1.Container, registry, version string) {
+func setReleaseImage(ctr *corev1.Container, c *v1.AerolCluster, version string) {
 	if version == "" {
 		return
 	}
-	if name := imageName(c.Image); imageNames[name] {
-		c.Image = ReleaseImage(registry, name, version)
+	if name := imageName(ctr.Image); imageNames[name] {
+		ctr.Image = clusterImage(c, name, version)
 	}
 }
 

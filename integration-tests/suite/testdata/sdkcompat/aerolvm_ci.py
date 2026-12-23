@@ -10,7 +10,7 @@ def must(cond, msg):
         print("FAIL:", msg); sys.exit(1)
     print("ok:", msg)
 
-kw = {"image": os.environ.get("CI_IMAGE", "python:3.12-slim")}
+kw = {"image": os.environ.get("CI_IMAGE", "public.ecr.aws/docker/library/python:3.12-slim")}
 if os.environ.get("CI_RUNTIME"):
     kw["runtime"] = os.environ["CI_RUNTIME"]
 if os.environ.get("CI_MODULE"):

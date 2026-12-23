@@ -13,7 +13,7 @@
 # a small image with what pod mode runs and nothing else: sandboxd (in a
 # golang container, as scripts/k8s-dev.sh builds it, for its glibc) and
 # toolboxd, at the release image's paths. AEROL_PODMODE_GO_IMAGE names the
-# golang image (default golang:1.26), run for the kind node's platform.
+# golang image (default public.ecr.aws/docker/library/golang:1.26), run for the kind node's platform.
 #
 # What it does:
 #   - a namespace with Pod Security "restricted" for the release, and the
@@ -52,10 +52,10 @@ helm="${HELM:-helm}"
 release=podmode
 ns=aerolvm-podmode
 sns=aerolvm-podmode-sandboxes
-sandbox_image="${AEROL_PODMODE_SANDBOX_IMAGE:-busybox:1.36.1}"
+sandbox_image="${AEROL_PODMODE_SANDBOX_IMAGE:-public.ecr.aws/docker/library/busybox:1.36.1}"
 # The egress steps: an image with curl, and two public hosts, one the
 # sandbox's rules allow and one they do not.
-curl_image="${AEROL_PODMODE_CURL_IMAGE:-curlimages/curl:8.11.1}"
+curl_image="${AEROL_PODMODE_CURL_IMAGE:-mirror.gcr.io/curlimages/curl:8.11.1}"
 allowed_host="${AEROL_PODMODE_ALLOWED_HOST:-example.com}"
 blocked_host="${AEROL_PODMODE_BLOCKED_HOST:-example.org}"
 

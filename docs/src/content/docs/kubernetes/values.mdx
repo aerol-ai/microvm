@@ -12,9 +12,10 @@ Set these with `--set` or a values file (`-f values.yaml`). The chart's own [`va
 | `mode` | `single` (one pod, no operator) or `cluster` (the operator, servers, gateways and worker pools). See [Pick a mode](/kubernetes/#pick-a-mode). | `single` |
 | `privilegeMode` | How much a worker's `agent` container may do. `single`: it is privileged, as before. `split`: it has no rights, and a signed root helper in the `runtime` container does the root work. `auto`: `split` for a new install (`single` when Firecracker is on, or over a `worker.stateVolume` that may hold an earlier install's database), and an upgrade keeps what the workers have. A render that cannot read the cluster (`helm template`, so Argo CD) gets `single`: set `split` there for a new install. A worker gets its mode when it is made. See [Privilege mode](/kubernetes/security/#privilege-mode). | `auto` |
 | `install.mode` | `default`: the worker pod holds containerd and every sandbox. `pod`: pod mode, for clusters that allow no privileged pod. Each sandbox is a Kubernetes pod of its own, with a RuntimeClass, and the worker has no rights on its machine. Works in single and cluster mode. See [Pod mode](/kubernetes/pod-mode/) for when to choose it, and [its settings](#pod-mode) below. | `default` |
-| `image.registry` | Where the [four images](/kubernetes/#images) come from. Point it at your mirror. | `ghcr.io/aerol-ai` |
+| `image.registry` | Where the [five images](/kubernetes/#images) come from. Point it at your mirror. | `ghcr.io/aerol-ai` |
 | `image.tag` | The image version. In cluster mode, the operator's image; set `cluster.version` to the same value. Use a digest-pinned tag in production. | The chart's `appVersion` |
 | `image.pullPolicy` | The pull policy for every AerolVM container. | `IfNotPresent` |
+| `image.digests` | Each image's digest, by image name. A chart from a release has them, so it runs its images by tag and digest, and a tag moved later changes nothing. Used only while `image.registry` is `ghcr.io/aerol-ai` and `image.tag` is empty: a mirror's copy can have another digest. Leave it as the release wrote it. | Set by the release; empty in a clone |
 | `apiToken.existingSecret` | Single mode: your own token Secret (key `SB_PAT_TOKEN`), instead of the one the chart makes. | none |
 | `identity.enabled` | Turn on AerolVM's own [API tokens](/cli/#manage-api-tokens) on every node: the worker in single mode; servers, gateways and workers in cluster mode. A [read-only scrape token](/kubernetes/operations/#use-a-read-only-scrape-token) needs it. A pod reads it when it is made, so set it at install. | `false` |
 | `identity.tokenMaxTTL` | The longest an API token may last, on every node, such as `2160h` (90 days). The leader's value binds every token write. | sandboxd's: 365 days, 90 in enterprise mode |
@@ -192,6 +193,9 @@ Everything under `cluster` applies when `mode: cluster`.
 | `cluster.orchestrator.controlOnly.linkService` | The link Service: `type` and `annotations`. | `LoadBalancer` |
 | `cluster.operator.replicas` | Operator pods. One leads at a time. | `2` |
 | `cluster.operator.upgradeCRDs` | Update the two CRDs with a short Job on each `helm upgrade`. Set `false` if Argo CD or someone else manages CRDs. | `true` |
+| `cluster.operator.pinImageDigests` | Run the release images by the digest each tag pointed to when the operator first saw the version, so a moved tag changes nothing. Set `false` if the operator cannot read your mirror (see [Signed images](/kubernetes/security/#signed-images)). | `true` |
+| `cluster.operator.verifyImageSignatures` | Check each digest against the release's signed image list before the operator saves it. A version that fails the check gets no pods. Set `false` to run a release made before the list existed. Does nothing when `pinImageDigests` is `false`. | `true` |
+| `cluster.operator.releaseURL` | Where the operator downloads each release's signed image list, as `<releaseURL>/<version>/release-images.json` and `.sig`. Point it at your mirror if your cluster cannot reach GitHub. | `https://github.com/aerol-ai/microvm/releases/download` |
 | `cluster.operator.resources` | Each operator pod. | 0.1 CPU, 128 MiB request |
 | `cluster.operator.nodeSelector`, `cluster.operator.tolerations` | Where the operator runs. | none |
 

@@ -152,7 +152,7 @@ func TestStartEventMonitorReconnectsAfterStreamError(t *testing.T) {
 		case 2:
 			secondRequest <- struct{}{}
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"stop","id":"ctr-event-reconnect","time":1716336000,"Actor":{"Attributes":{"name":"/sb-event-reconnect"}}}` + "\n"))
+			_, _ = w.Write([]byte(`{"status":"stop","id":"ctr-sb-event-reconnect","time":1716336000,"Actor":{"Attributes":{"name":"/sb-event-reconnect"}}}` + "\n"))
 		default:
 			http.Error(w, "unexpected extra request", http.StatusInternalServerError)
 		}
@@ -201,9 +201,9 @@ func TestEventMonitorProcessesStartAndDestroyStream(t *testing.T) {
 	defer cancel()
 
 	svc, _, st := newCapacityHarness(t, nil, map[string]*models.SandboxRuntimeState{
-		"ctr-stream-event": {
+		"ctr-sb-stream-event": {
 			SandboxID:   "sb-stream-event",
-			ContainerID: "ctr-stream-event",
+			ContainerID: "ctr-sb-stream-event",
 			ContainerIP: "10.0.0.88",
 			Status:      models.SandboxStatusStarted,
 		},
@@ -237,8 +237,8 @@ func TestEventMonitorProcessesStartAndDestroyStream(t *testing.T) {
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"start","id":"ctr-stream-event","time":1716336000,"Actor":{"Attributes":{"name":"/sb-stream-event"}}}` + "\n"))
-		_, _ = w.Write([]byte(`{"status":"destroy","id":"ctr-stream-event","time":1716336001,"Actor":{"Attributes":{"name":"/sb-stream-event"}}}` + "\n"))
+		_, _ = w.Write([]byte(`{"status":"start","id":"ctr-sb-stream-event","time":1716336000,"Actor":{"Attributes":{"name":"/sb-stream-event"}}}` + "\n"))
+		_, _ = w.Write([]byte(`{"status":"destroy","id":"ctr-sb-stream-event","time":1716336001,"Actor":{"Attributes":{"name":"/sb-stream-event"}}}` + "\n"))
 	}))
 	svc.events = client
 	svc.cfg.EnableEventMonitor = true

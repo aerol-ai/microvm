@@ -51,7 +51,7 @@ PAT_FILE = os.environ.get("SPB_PAT_FILE", "/root/pat")
 PARKED_FILE = os.environ.get("SPB_PARKED_POOL_FILE", "/opt/spb/parked-pool.json")
 PID_FILE = os.environ.get("SPB_SANDBOXD_PID_FILE", "/run/sandboxd/spb.pid")
 HOST_VCPUS = int(os.environ.get("SPB_HOST_VCPUS") or os.cpu_count() or 1)
-IMAGE = "alpine:3.20"
+IMAGE = "public.ecr.aws/docker/library/alpine:3.20"
 NITRO = "firecracker-nitro"
 COLD_GO_MS = 2000.0
 # The budget fill's sandboxes take two vCPUs each, so the vCPU budget (5 per

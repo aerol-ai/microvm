@@ -41,7 +41,10 @@ const snapshotExportDirName = "_exports"
 // (coldBootInjectFiles). /etc/toolboxd.env holds the sandbox's toolbox token,
 // its credential; the others describe this sandbox only. A Firecracker create
 // from the snapshot writes fresh ones, and a container create mounts its own
-// agent. /lost+found is ext4's, not the image's.
+// agent. /etc/toolboxd.resolv.conf is on disks built before #1792 only.
+// /etc/resolv.conf stays in the image, as it did when the init wrote it at
+// boot: each create writes or mounts its own over it. /lost+found is
+// ext4's, not the image's.
 var snapshotExportExcluded = map[string]bool{
 	guestEnvPath:     true,
 	guestToolboxPath: true,

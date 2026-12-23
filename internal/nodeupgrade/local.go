@@ -226,12 +226,23 @@ func (l *Local) request(req upgradewire.NodeUpgradeRequest) (Request, error) {
 	if err := upgradewire.CheckFirecrackerFiles(req.FirecrackerFiles); err != nil {
 		return out, usageErr("%v", err)
 	}
+	if err := upgradewire.CheckSignedChecksums(req.SignedChecksums); err != nil {
+		return out, usageErr("%v", err)
+	}
 	// The Firecracker files come in a field of their own, which an older
 	// node ignores; here they join the others and meet the same rules.
 	if len(req.FirecrackerFiles) > 0 && len(req.Files) == 0 {
 		return out, usageErr("firecracker_files come with files: the release's sandboxd and toolboxd")
 	}
 	all := make(map[string]string, len(req.Files)+len(req.FirecrackerFiles))
+	// The signed checksums ride with the files (signature.go reads them
+	// from the uploaded set, or from the release URL), so a rollback with
+	// no files takes none.
+	if len(req.Files) > 0 {
+		for name, sum := range req.SignedChecksums {
+			all[name] = sum
+		}
+	}
 	for name, sum := range req.FirecrackerFiles {
 		if other, dup := req.Files[name]; dup && other != sum {
 			return out, usageErr("%s has two hashes: %s in files and %s in firecracker_files", name, other, sum)
@@ -242,9 +253,17 @@ func (l *Local) request(req upgradewire.NodeUpgradeRequest) (Request, error) {
 		all[name] = sum
 	}
 	kept := map[string]string{}
+	// The signed checksums fit every platform, so they do not count: a
+	// request for another CPU type alone must say so, not that it lacks
+	// sandboxd.
+	installs := 0
 	for name, sum := range all {
 		if !upgradewire.SHA256Re.MatchString(sum) {
 			return out, usageErr("files: %s: %q is not a lower-case hex SHA-256", name, sum)
+		}
+		if isSignedChecksumsFile(name) {
+			kept[name] = sum
+			continue
 		}
 		if _, err := roleOf(name, l.goos(), l.goarch()); err != nil {
 			if errors.Is(err, ErrUsage) {
@@ -253,9 +272,10 @@ func (l *Local) request(req upgradewire.NodeUpgradeRequest) (Request, error) {
 			continue // another CPU type's file
 		}
 		kept[name] = sum
+		installs++
 	}
 	if len(req.Files) > 0 {
-		if len(kept) == 0 {
+		if installs == 0 {
 			return out, usageErr("the request names no file for this node's platform (%s)", l.Platform())
 		}
 		out.SHA256 = kept

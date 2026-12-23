@@ -654,6 +654,48 @@ func TestV1ListTemplates_ReturnsRows(t *testing.T) {
 	}
 }
 
+// TestV1ListTemplates_FlagsTemplatesNeedingRecreate: listing templates
+// counts the ones an operator must create again (#1792) into the gauge, and
+// the count follows the list: it drops once the old template is deleted.
+func TestV1ListTemplates_FlagsTemplatesNeedingRecreate(t *testing.T) {
+	const gauge = "aerolvm_firecracker_templates_needing_recreate"
+	ctx := context.Background()
+	env := newTemplateV1TestEnv(t)
+	now := time.Now().UTC()
+	// A disk with no record next to it: built by an older release.
+	if err := env.store.CreateTemplate(ctx, &models.Template{
+		ID: "tpl-old", Image: "docker://alpine:3.19", Status: models.TemplateStatusReadyNoSnapshot,
+		RootfsPath: filepath.Join(t.TempDir(), "rootfs.ext4"), CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// forwarded: the list a node answers for the node gathering the
+	// cluster's list, which skips that node's 2s cache of the whole list.
+	list := func(forwarded bool) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/v1/templates", nil)
+		if forwarded {
+			req.Header.Set(clusterTemplateForwardedHeader, "1")
+		}
+		rr := httptest.NewRecorder()
+		env.handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rr.Code, rr.Body.String())
+		}
+	}
+	list(false)
+	if got := readExpvarInt(t, gauge); got != 1 {
+		t.Fatalf("%s = %d after the list, want 1", gauge, got)
+	}
+	if err := env.svc.DeleteTemplate(ctx, "tpl-old"); err != nil {
+		t.Fatal(err)
+	}
+	list(true)
+	if got := readExpvarInt(t, gauge); got != 0 {
+		t.Fatalf("%s = %d after the old template was deleted, want 0", gauge, got)
+	}
+}
+
 // TestV1RebuildTemplate_ReadyReturns202 pins the operator-rebuild
 // contract: POST against a ready template returns 202 + the (now
 // unhealthy or post-rebuild) row. The service-layer concurrency tests

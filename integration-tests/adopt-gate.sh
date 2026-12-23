@@ -192,7 +192,7 @@ if [[ "$got" == "$want" && "$versions" == "$WANT_VERSION" ]]; then
 else
   die UC-634 "$got members alive (want $want), versions $versions"
 fi
-sb="$(api -X POST "$BASE/v1/sandboxes" -d '{"name":"adopt-gate-after","image":"alpine:3.20"}')"
+sb="$(api -X POST "$BASE/v1/sandboxes" -d '{"name":"adopt-gate-after","image":"'"$AEROL_TEST_IMAGE"'"}')"
 id="$(jq -r '.id // empty' <<<"$sb")"
 if [[ -n "$id" ]]; then
   pass UC-634 "a sandbox was created after the join ($id)"

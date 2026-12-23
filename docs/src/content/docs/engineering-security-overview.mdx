@@ -453,7 +453,7 @@ flowchart TB
     Prov --> You
 ```
 
-- **Checksums.** `checksums.txt` lists a SHA-256 fingerprint for every file. The installer refuses a download whose fingerprint does not match.
+- **Checksums.** `checksums.txt` lists a SHA-256 fingerprint for every file. The installer refuses a download whose fingerprint does not match. The release key signs `checksums.txt`. Nodes check that signature before an upgrade. The installer checks it too when the host has OpenSSL 3 or later.
 - **A bill of materials.** `sbom.cdx.json` lists every Go module in the release, so you can check them against known problems.
 - **A signed build record.** Each release has a SLSA build provenance file made by GitHub's attestation service. It says which code and which workflow built the release.
 - **Pinned tools.** Every outside build step is pinned to an exact version, so a changed tool cannot slip in.

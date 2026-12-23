@@ -49,7 +49,7 @@ func TestDockerReadinessSocketPushNonRoot(t *testing.T) {
 	defer cancel()
 
 	sb, err := c.SDK().Create(ctx, sdktypes.CreateSandboxOptions{
-		Image: "node:22-slim",
+		Image: "public.ecr.aws/docker/library/node:22-slim",
 		Name:  harness.UniqueName(sc, t),
 	})
 	if err != nil {

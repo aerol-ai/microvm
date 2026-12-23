@@ -8,9 +8,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -593,8 +595,9 @@ func belowFloor(meta *release.Metadata, have []string) []string {
 // uploadFiles sends every file the server lacks: HEAD first, then a
 // streamed PUT, so a retry after a dropped upload sends only what is left.
 func (a *app) uploadFiles(ctx context.Context, c *commonFlags, conn connection, filesPath string, set *releaseSet) error {
-	for _, name := range set.sortedFiles() {
-		sum := set.files[name]
+	files := set.uploads()
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		sum := files[name]
 		status, err := a.upgradeDo(ctx, c, conn, upgradeCall{method: http.MethodHead, path: filesPath + "/" + sum, timeout: upgradeCallTimeout})
 		if err != nil {
 			return err
@@ -642,7 +645,8 @@ func (a *app) applySingle(ctx context.Context, c *commonFlags, t upgradeTarget, 
 		source = upgradewire.SourceUpload
 	}
 	files, firecracker := set.split()
-	req := upgradewire.NodeUpgradeRequest{Version: o.version, Files: files, FirecrackerFiles: firecracker, Source: source, AllowUnversioned: o.unversioned}
+	req := upgradewire.NodeUpgradeRequest{Version: o.version, Files: files, FirecrackerFiles: firecracker, SignedChecksums: set.signed,
+		Source: source, AllowUnversioned: o.unversioned}
 	if o.nodeTimeoutSet {
 		req.HealthTimeout = o.nodeTimeout.String()
 	}
@@ -756,7 +760,7 @@ func (a *app) applyCluster(ctx context.Context, c *commonFlags, t upgradeTarget,
 		source = upgradewire.SourceUpload
 	}
 	files, firecracker := set.split()
-	req := upgradewire.ApplyRequest{Version: o.version, Files: files, FirecrackerFiles: firecracker, Source: source, Hold: o.hold, Batch: o.batch,
+	req := upgradewire.ApplyRequest{Version: o.version, Files: files, FirecrackerFiles: firecracker, SignedChecksums: set.signed, Source: source, Hold: o.hold, Batch: o.batch,
 		PauseAfter: o.pauseAfter, NodeTimeout: o.nodeTimeout.String(), AllowDowntime: o.allowDowntime, AllowUnversioned: o.unversioned}
 	var ro upgradewire.Rollout
 	status, err := a.upgradeDo(ctx, c, t.conn, upgradeCall{method: http.MethodPost, path: upgradewire.ClusterUpgradePath, in: req, out: &ro, timeout: upgradeCallTimeout})

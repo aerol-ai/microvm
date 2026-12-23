@@ -402,7 +402,7 @@ Start with `kubectl -n aerolvm-system get aerolcluster,aerolnodes`. Most problem
 | A node has the condition `IdentityDenied` | The operator refused the pod's identity. `kubectl -n aerolvm-system describe aerolnode <name>` says why. Check the cluster runs Kubernetes 1.30 or later. |
 | The `AerolCluster` phase is `Refused` | The spec asks for something the operator will not do, such as turning external-CA mode on after the first server started. `kubectl -n aerolvm-system describe aerolcluster aerolvm` says what. |
 | The phase is `Degraded` | A server is missing or not ready. Look for the server whose state is not `Serving`. |
-| Pods show `ImagePullBackOff` | The nodes cannot reach `ghcr.io`. Mirror the [four images](/kubernetes/#images) and set `image.registry`. |
+| Pods show `ImagePullBackOff` | The nodes cannot reach `ghcr.io`. Mirror the [images](/kubernetes/#images) and set `image.registry`. |
 
 ## Uninstall
 

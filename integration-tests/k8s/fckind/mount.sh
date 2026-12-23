@@ -36,7 +36,7 @@ for s in json.load(sys.stdin)["items"]:
   # shellcheck disable=SC2086 # $k is a command and its flags
   minio_store_up $k || { say "RESULT FAIL: mount: the test MinIO did not start"; return; }
   say "store: MinIO at $MINIO_IP, bucket $MINIO_BUCKET"
-  body=$(python3 -c 'import json, sys; print(json.dumps({"runtime": "gvisor", "image": "alpine:3.20", "mounts": [{"type": "rclone", "source": sys.argv[1], "target": "/mnt/ext", "credentials": {"rclone_conf": sys.argv[2]}}]}))' \
+  body=$(python3 -c 'import json, sys; print(json.dumps({"runtime": "gvisor", "image": "public.ecr.aws/docker/library/alpine:3.20", "mounts": [{"type": "rclone", "source": sys.argv[1], "target": "/mnt/ext", "credentials": {"rclone_conf": sys.argv[2]}}]}))' \
     "store:$MINIO_BUCKET" "$MINIO_RCLONE_CONF")
   # Off by default: the namespace stays unshared, so the edge container
   # cannot read the pod's command lines, and a mount is refused rather

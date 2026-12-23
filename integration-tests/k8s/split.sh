@@ -143,7 +143,7 @@ worker_logs() {
 }
 mk() {
   local out
-  out="$(cli create --image alpine:3.20 --json "$@" 2>&1)"
+  out="$(cli create --image public.ecr.aws/docker/library/alpine:3.20 --json "$@" 2>&1)"
   [[ "$out" == *'"id"'* ]] || echo "  create $*: $(head -c 300 <<<"$out")" >&2
   jq -r '.id // empty' <<<"$out" 2>/dev/null
 }
@@ -226,7 +226,7 @@ step_hostport() {
   pod_ip="$(k get pod "$pod" -o jsonpath='{.status.podIP}')"
   got=""
   for _ in $(seq 1 10); do
-    got="$(k run "split-tcp-$RANDOM" --rm -i --restart=Never --image=busybox:1.36 --quiet -- nc -w 5 "$pod_ip" "$hp" 2>/dev/null | head -1)" && [[ "$got" == split-tcp ]] && break
+    got="$(k run "split-tcp-$RANDOM" --rm -i --restart=Never --image=public.ecr.aws/docker/library/busybox:1.36 --quiet -- nc -w 5 "$pod_ip" "$hp" 2>/dev/null | head -1)" && [[ "$got" == split-tcp ]] && break
     sleep 2
   done
   check "hostport: $pod_ip:${hp:-?} answers from another pod ($got)" test "$got" = split-tcp
@@ -244,7 +244,7 @@ step_mount() {
   echo seed-ok | minio_mc pipe "store/$MINIO_BUCKET/seed.txt" >/dev/null
   local body out
   body="$(jq -nc --arg src "store:$MINIO_BUCKET" --arg conf "$MINIO_RCLONE_CONF" \
-    '{runtime:"gvisor", image:"alpine:3.20", mounts:[{type:"rclone", source:$src, target:"/mnt/ext", credentials:{rclone_conf:$conf}}]}')"
+    '{runtime:"gvisor", image:"public.ecr.aws/docker/library/alpine:3.20", mounts:[{type:"rclone", source:$src, target:"/mnt/ext", credentials:{rclone_conf:$conf}}]}')"
   out="$(api -X POST "$SB_API_URL/v1/sandboxes" -d "$body")"
   mount_id="$(jq -r '.id // empty' <<<"$out")"
   if [[ -z "$mount_id" ]]; then fail "mount: create refused: $(head -c 300 <<<"$out")"; return; fi

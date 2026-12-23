@@ -32,7 +32,9 @@ func TestDeepCopies(t *testing.T) {
 				ControlOnly: &ControlOnlySpec{LinkEndpoints: []string{"link:443"}, LinkService: GatewayServiceSpec{Annotations: map[string]string{"a": "b"}}},
 			},
 		},
-		Status: AerolClusterStatus{Rollout: &RolloutStatus{ID: "r"}, DataRing: &DataRingStatus{Kind: "Wrapped", Fingerprint: "f"}, Conditions: []metav1.Condition{{Type: "Ready"}}},
+		Status: AerolClusterStatus{Rollout: &RolloutStatus{ID: "r"}, DataRing: &DataRingStatus{Kind: "Wrapped", Fingerprint: "f"}, Conditions: []metav1.Condition{{Type: "Ready"}},
+			ReleaseImages:    []ReleaseImages{{Version: "v1.0.0", Registry: "r", Digests: map[string]string{"aerolvm": "sha256:a"}}},
+			RanBeforePinning: &VersionsSeen{Versions: []string{"v0.9.0"}, Digests: []VersionDigests{{Version: "v0.9.0", Digests: map[string]string{"aerolvm": "sha256:b"}}}}},
 	}
 	cp := c.DeepCopy()
 	if !reflect.DeepEqual(c, cp) {
@@ -42,7 +44,12 @@ func TestDeepCopies(t *testing.T) {
 	cp.Spec.WorkerPools[0].Runtimes[0] = "changed"
 	*cp.Spec.Servers.Storage.StorageClassName = "changed"
 	cp.Spec.WorkerPools[0].AgentCPU.Add(resource.MustParse("1"))
-	if c.Spec.Zones[0] != "a" || c.Spec.WorkerPools[0].Runtimes[0] != "gvisor" || class != "gp3" || cpu.String() != "1" {
+	cp.Status.ReleaseImages[0].Digests["aerolvm"] = "changed"
+	cp.Status.RanBeforePinning.Versions[0] = "changed"
+	cp.Status.RanBeforePinning.Digests[0].Digests["aerolvm"] = "changed"
+	if c.Spec.Zones[0] != "a" || c.Spec.WorkerPools[0].Runtimes[0] != "gvisor" || class != "gp3" || cpu.String() != "1" ||
+		c.Status.ReleaseImages[0].Digests["aerolvm"] != "sha256:a" || c.Status.RanBeforePinning.Versions[0] != "v0.9.0" ||
+		c.Status.RanBeforePinning.Digests[0].Digests["aerolvm"] != "sha256:b" {
 		t.Fatal("the copy shares memory with the original")
 	}
 	// A copy's data ring, endpoints or CA never reach the original's.

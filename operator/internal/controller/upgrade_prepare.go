@@ -56,7 +56,7 @@ func upgradePrepareOp(version string) string {
 // read, and the call that starts the run.
 func (r *NodeReconciler) upgradePrepare(ctx context.Context, c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod, version string, api AerolAPI) bool {
 	i := containerIndex(pod.Spec.Containers, AgentContainer)
-	if n.Spec.Role == v1.RoleGateway || i < 0 || pod.Spec.Containers[i].Image == ReleaseImage(c.Spec.Images.Registry, "aerolvm", version) {
+	if n.Spec.Role == v1.RoleGateway || i < 0 || sameRelease(pod.Spec.Containers[i].Image, clusterImage(c, "aerolvm", version)) {
 		// A gateway runs no sandboxes; nothing to swap is nothing to wait for.
 		return false
 	}
