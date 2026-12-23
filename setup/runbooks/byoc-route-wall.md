@@ -68,7 +68,9 @@ does not do this.
 orchestrator named one of its own nodes as a sandbox's owner or as a
 create's target, the place where the sandbox's data would go. The gateway
 sent nothing and answered `501` with the code `remote_mode_unsupported`. An
-honest cell never does this: its nodes run no sandboxes.
+honest cell never does this: its nodes run no sandboxes. A server with
+`SB_CLUSTER_LINK_LISTEN` does not start unless it also has
+`SB_CLUSTER_SERVE_SANDBOX_ROUTES=false` and only the server role.
 
 1. Read the log line `refused to send a call where the orchestrator pointed`
    with `reason=cell_target` on the node: it names the orchestrator node.
