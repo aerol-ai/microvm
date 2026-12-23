@@ -19,6 +19,7 @@ package imagelist
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -36,6 +37,22 @@ import (
 // DefaultBaseURL is where GitHub serves each release's assets, as
 // <DefaultBaseURL>/<version>/<file>.
 const DefaultBaseURL = "https://github.com/aerol-ai/microvm/releases/download"
+
+// ErrNoList is a release that publishes no signed image list: GitHub (or
+// the mirror) answers 404 for its release-images.json, as for every
+// release from before the list. The operator lets a version it saw the
+// cluster run before it checked lists keep running on that answer
+// (controller ranBeforePinning); every other version is refused. A list
+// that is there but whose signature is missing or bad is not this error.
+var ErrNoList = errors.New("the release publishes no signed image list")
+
+// statusError is a download answered with something other than 200.
+type statusError struct {
+	code int
+	msg  string
+}
+
+func (e *statusError) Error() string { return e.msg }
 
 // fetchTimeout bounds one file's download. The caller's context bounds the
 // whole check (ImagePins.Timeout); this only stops one stalled server from
@@ -146,6 +163,9 @@ func (v *Verifier) fetch(ctx context.Context, version string) (releasesig.Images
 	// ".." in it must not reach another path on the server.
 	dir := base + "/" + url.PathEscape(version) + "/"
 	raw, err := v.get(ctx, dir+releasesig.ImagesName, releasesig.MaxImagesSize)
+	if se := (*statusError)(nil); errors.As(err, &se) && se.code == http.StatusNotFound {
+		return releasesig.Images{}, fmt.Errorf("%w: %v", ErrNoList, err)
+	}
 	if err != nil {
 		return releasesig.Images{}, err
 	}
@@ -178,7 +198,7 @@ func (v *Verifier) get(ctx context.Context, u string, max int64) ([]byte, error)
 		if resp.StatusCode == http.StatusNotFound {
 			hint = " (a release made before signed image lists has none; a mirror must host it beside the release's other files; --verify-image-signatures=false pins digests unchecked)"
 		}
-		return nil, fmt.Errorf("image list: GET %s: %s%s", u, resp.Status, hint)
+		return nil, &statusError{code: resp.StatusCode, msg: fmt.Sprintf("image list: GET %s: %s%s", u, resp.Status, hint)}
 	}
 	// One byte over the bound is read so an oversized file is refused, not
 	// cut short into bytes no key signed.

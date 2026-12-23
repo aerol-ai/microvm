@@ -1,0 +1,325 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/operator/internal/registry"
+)
+
+// serveVersion puts every node of the cluster on version, as their agents
+// report it.
+func serveVersion(t *testing.T, cl client.Client, version string) {
+	t.Helper()
+	var list v1.AerolNodeList
+	if err := cl.List(context.Background(), &list); err != nil {
+		t.Fatal(err)
+	}
+	for i := range list.Items {
+		list.Items[i].Status.State, list.Items[i].Status.Version = v1.StateServing, version
+		if err := cl.Status().Update(context.Background(), &list.Items[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// setSpecVersion sets the cluster's spec.version, as a helm upgrade, a
+// helm rollback or a managed fleet's control plane does.
+func setSpecVersion(t *testing.T, cl client.Client, version string) {
+	t.Helper()
+	var c v1.AerolCluster
+	if err := cl.Get(context.Background(), client.ObjectKey{Namespace: testNS, Name: "prod"}, &c); err != nil {
+		t.Fatal(err)
+	}
+	c.Spec.Version = version
+	if err := cl.Update(context.Background(), &c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A cluster on a release from before signed image lists (every cluster
+// before this operator) takes the operator through a plain helm upgrade,
+// with both checks on by default. Its version has no image list, but the
+// cluster ran it before the operator checked lists: it gets a record by
+// digest, unchecked, with a Warning, and a lost pod is made again. (The
+// review's TestReviewClusterOnAPreListReleaseStillHeals, made real.)
+func TestClusterOnAPreListReleaseStillHeals(t *testing.T) {
+	c := bootstrapped(testCluster())
+	c.Status.Version = "v0.7.2" // running, and spec.version: a release with no list
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.2", "")
+	ver := &fakeVerifier{noList: map[string]bool{"v0.7.2": true}}
+	pins := &ImagePins{Resolver: res, Verifier: ver}
+	r, _, _ := clusterRig(t, c)
+	r.Pins = pins
+	c = reconcileCluster(t, r)
+
+	if got := c.Status.RanBeforePinning; got == nil || !slices.Equal(got.Versions, []string{"v0.7.2"}) {
+		t.Fatalf("ranBeforePinning = %+v, want v0.7.2", got)
+	}
+	want := pinnedRecord("v0.7.2", "")
+	want.NoImageList = true
+	if rec := releaseRecord(c, "v0.7.2"); rec == nil || fmt.Sprint(*rec) != fmt.Sprint(want) {
+		t.Fatalf("record = %+v, want %+v", rec, want)
+	}
+	cond := meta.FindStatusCondition(c.Status.Conditions, CondImagesPinned)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != "PinnedUnchecked" || !strings.Contains(cond.Message, "publish none: v0.7.2") {
+		t.Fatalf("condition = %+v", cond)
+	}
+	if ev := drainEvents(r.Recorder); !strings.Contains(ev, "Warning ImagesUnchecked v0.7.2 runs aerolvm@sha256:") {
+		t.Fatalf("events:\n%s", ev)
+	}
+
+	// A worker whose pod is gone (drained, reclaimed): the node controller
+	// makes it again, by the recorded digests.
+	n := node("prod-general-hhhhh", v1.RoleWorker, "general", "z-a")
+	g := newNodeRig(t, c, n, machine("m1"))
+	g.r.Pins = pins
+	g.reconcile(n.Name)
+	p := g.pod(testWorkerNS, n.Name)
+	if p == nil {
+		st := g.node(n.Name).Status
+		t.Fatalf("a cluster already running v0.7.2 cannot replace a lost pod after the operator upgrade: %s: %s", st.State, st.Reason)
+	}
+	if img := testRegistry + "/aerolvm:v0.7.2@" + want.Digests["aerolvm"]; p.Spec.Containers[1].Image != img {
+		t.Fatalf("agent image = %s, want %s", p.Spec.Containers[1].Image, img)
+	}
+
+	// The record is used as it is: no check again at each pass.
+	calls := len(ver.calls)
+	c = reconcileCluster(t, r)
+	if len(ver.calls) != calls || res.count() != 3 {
+		t.Fatalf("checked again: %d checks, %d resolves", len(ver.calls)-calls, res.count())
+	}
+	if cond := meta.FindStatusCondition(c.Status.Conditions, CondImagesPinned); cond == nil || cond.Reason != "PinnedUnchecked" {
+		t.Fatalf("condition = %+v", cond)
+	}
+}
+
+// Only a version the cluster ran before the operator checked lists may run
+// without one. An old release put in spec.version later (in a managed
+// fleet, by its control plane) is refused like any unsigned version: no
+// record, no rollout, no pod. Its tags may name anything.
+func TestAnOldReleaseNeverRunHereIsRefused(t *testing.T) {
+	c := bootstrapped(testCluster()) // spec.version v0.7.2, which has a list
+	c.Status.Version = "v0.7.2"
+	r, api, cl := clusterRig(t, c)
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.2", "")
+	res.tag(testRegistry, "v0.7.0", "")
+	ver := &fakeVerifier{noList: map[string]bool{"v0.7.0": true}}
+	r.Pins = &ImagePins{Resolver: res, Verifier: ver}
+	first := reconcileCluster(t, r) // makes the nodes
+	seen := first.Status.RanBeforePinning
+	if seen == nil || !slices.Equal(seen.Versions, []string{"v0.7.2"}) {
+		t.Fatalf("ranBeforePinning = %+v", seen)
+	}
+	serveVersion(t, cl, "v0.7.2")
+	reconcileCluster(t, r)
+	drainEvents(r.Recorder)
+
+	setSpecVersion(t, cl, "v0.7.0")
+	got := reconcileCluster(t, r)
+	if len(api.applied) != 0 {
+		t.Fatalf("applied %v: a rollout to an old release the cluster never ran", api.applied)
+	}
+	if releaseRecord(got, "v0.7.0") != nil {
+		t.Fatalf("records = %+v", got.Status.ReleaseImages)
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, CondImagesPinned)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "v0.7.0: ") || !strings.Contains(cond.Message, "publishes no signed image list") {
+		t.Fatalf("condition = %+v", cond)
+	}
+	if ev := drainEvents(r.Recorder); !strings.Contains(ev, "Warning UpgradeNotStarted the upgrade from v0.7.2 to v0.7.0 waits") {
+		t.Fatalf("events:\n%s", ev)
+	}
+	// Written once: the spec change did not add to it.
+	if after := got.Status.RanBeforePinning; after == nil || !slices.Equal(after.Versions, seen.Versions) || !after.Time.Equal(&seen.Time) {
+		t.Fatalf("ranBeforePinning changed: %+v, was %+v", after, seen)
+	}
+	// Nor does a pod at it get made.
+	n := node("prod-general-ooooo", v1.RoleWorker, "general", "z-a")
+	n.Annotations = map[string]string{AnnotationAgentVersion: "v0.7.0"}
+	g := newNodeRig(t, got, n, machine("m1"))
+	g.r.Pins = r.Pins
+	g.reconcile(n.Name)
+	if g.pod(testWorkerNS, n.Name) != nil {
+		t.Fatal("a pod made at an old release the cluster never ran")
+	}
+}
+
+// The first upgrade from a release with no list, and the rollback to it:
+// the target is checked, and the old version, which the cluster ran
+// before, keeps its unchecked record, so the rollback can start.
+func TestRollbackToAPreListReleaseTheClusterRan(t *testing.T) {
+	c := bootstrapped(testCluster()) // spec.version v0.7.2
+	c.Status.Version = "v0.7.1"      // running: a release with no list
+	r, api, cl := clusterRig(t, c)
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.1", "")
+	res.tag(testRegistry, "v0.7.2", "")
+	r.Pins = &ImagePins{Resolver: res, Verifier: &fakeVerifier{noList: map[string]bool{"v0.7.1": true}}}
+	reconcileCluster(t, r) // makes the nodes
+	serveVersion(t, cl, "v0.7.1")
+	got := reconcileCluster(t, r)
+	if !slices.Contains(api.applied, "v0.7.2") || slices.Contains(api.applied, "v0.7.1") {
+		t.Fatalf("applied = %v, want the upgrade to v0.7.2", api.applied)
+	}
+	if rec := releaseRecord(got, "v0.7.2"); rec == nil || !rec.SignatureChecked {
+		t.Fatalf("v0.7.2's record = %+v, want checked", rec)
+	}
+	if rec := releaseRecord(got, "v0.7.1"); rec == nil || !rec.NoImageList {
+		t.Fatalf("v0.7.1's record = %+v, want unchecked (no list)", rec)
+	}
+
+	serveVersion(t, cl, "v0.7.2")
+	reconcileCluster(t, r)
+	setSpecVersion(t, cl, "v0.7.1")
+	reconcileCluster(t, r)
+	if last := api.applied[len(api.applied)-1]; last != "v0.7.1" {
+		t.Fatalf("applied = %v, want the rollback to v0.7.1", api.applied)
+	}
+}
+
+// What the cluster runs when the operator starts pinning, once: the
+// running version, a rollout's target and each node's last turn, not the
+// spec's alone. Recorded with pullPolicy Never too, so a later policy
+// change cannot add a version; not without pinning.
+func TestRecordRanBeforePinning(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	c := testCluster()
+	c.Spec.Version = "v0.6.0"
+	c.Status.Version = "v0.7.1"
+	c.Status.Rollout = &v1.RolloutStatus{Target: "v0.7.2"}
+	n1, n2 := *node("a", v1.RoleWorker, "general", "z-a"), *node("b", v1.RoleServer, "", "z-a")
+	n1.Annotations = map[string]string{AnnotationAgentVersion: "v0.7.0"}
+	recordRanBeforePinning(c, []v1.AerolNode{n1, n2}, now)
+	want := []string{"v0.7.0", "v0.7.1", "v0.7.2"}
+	if got := c.Status.RanBeforePinning; got == nil || !slices.Equal(got.Versions, want) || !got.Time.Time.Equal(now) {
+		t.Fatalf("ranBeforePinning = %+v, want %v at %v", got, want, now)
+	}
+	c.Status.Version = "v0.6.0"
+	recordRanBeforePinning(c, nil, now.Add(time.Hour))
+	if got := c.Status.RanBeforePinning; !slices.Equal(got.Versions, want) || !got.Time.Time.Equal(now) {
+		t.Fatalf("written again: %+v", got)
+	}
+	fresh := testCluster()
+	recordRanBeforePinning(fresh, nil, now)
+	if got := fresh.Status.RanBeforePinning; got == nil || len(got.Versions) != 0 {
+		t.Fatalf("a new cluster: %+v, want recorded and empty", got)
+	}
+
+	never := bootstrapped(testCluster())
+	never.Status.Version = "v0.7.1"
+	never.Spec.Images.PullPolicy = corev1.PullNever
+	r, _, _ := clusterRig(t, never)
+	r.Pins = &ImagePins{Resolver: &fakeResolver{}}
+	if got := reconcileCluster(t, r).Status.RanBeforePinning; got == nil || !slices.Equal(got.Versions, []string{"v0.7.1"}) {
+		t.Fatalf("pullPolicy Never: %+v", got)
+	}
+	off := bootstrapped(testCluster())
+	off.Status.Version = "v0.7.1"
+	r, _, _ = clusterRig(t, off)
+	if got := reconcileCluster(t, r).Status.RanBeforePinning; got != nil {
+		t.Fatalf("not pinning: %+v", got)
+	}
+}
+
+// A version that fails to pin is not tried again until its backoff ends,
+// which doubles to a cap; the condition says when. A success, or the
+// cluster no longer needing the version, forgets it.
+func TestFailedPinsBackOff(t *testing.T) {
+	c := bootstrapped(testCluster()) // spec.version v0.7.2
+	r, _, cl := clusterRig(t, c)
+	res := &fakeResolver{} // no tags: every resolve fails
+	clk := newTestClock()
+	r.Pins = &ImagePins{Resolver: res, Now: clk.now}
+	pass := func(after time.Duration, wantResolves int) *v1.AerolCluster {
+		t.Helper()
+		clk.add(after)
+		got := reconcileCluster(t, r)
+		if res.count() != wantResolves {
+			t.Fatalf("after %s more: %d resolves, want %d: %v", after, res.count(), wantResolves, res.calls)
+		}
+		return got
+	}
+	pass(0, 1)
+	got := pass(5*time.Second, 1)
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondImagesPinned); cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "(next try in 5s)") {
+		t.Fatalf("condition = %+v", cond)
+	}
+	pass(5*time.Second, 2)  // 10 s: the first backoff ended
+	pass(19*time.Second, 2) // the second is 20 s
+	pass(time.Second, 3)
+	res.tag(testRegistry, "v0.7.2", "")
+	got = pass(40*time.Second, 6)
+	if releaseRecord(got, "v0.7.2") == nil || len(r.Pins.failures) != 0 {
+		t.Fatalf("records %+v, failures %v", got.Status.ReleaseImages, r.Pins.failures)
+	}
+
+	setSpecVersion(t, cl, "v0.7.3") // never tagged
+	pass(0, 7)
+	if len(r.Pins.failures) != 1 {
+		t.Fatalf("failures = %v", r.Pins.failures)
+	}
+	setSpecVersion(t, cl, "v0.7.2")
+	pass(0, 10) // v0.7.2 again: its record went when nothing needed it
+	if len(r.Pins.failures) != 0 {
+		t.Fatalf("a version no longer needed was kept: %v", r.Pins.failures)
+	}
+
+	p := &ImagePins{}
+	now := clk.now()
+	for range 10 {
+		p.failed("k", fmt.Errorf("down"), now)
+	}
+	if f := p.failures["k"]; f.delay != pinRetryMax || !f.next.Equal(now.Add(pinRetryMax)) {
+		t.Fatalf("after 10 failures: %+v, want the %s cap", f, pinRetryMax)
+	}
+}
+
+// deadlineResolver notes each call's deadline, then fails.
+type deadlineResolver struct {
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (d *deadlineResolver) Digest(ctx context.Context, _ string, _ registry.Logins) (string, error) {
+	dl, _ := ctx.Deadline()
+	d.mu.Lock()
+	d.deadlines = append(d.deadlines, dl)
+	d.mu.Unlock()
+	return "", fmt.Errorf("registry down")
+}
+
+// One pass spends at most Timeout on every version together, so a
+// registry that is down holds a pass once, not once per version.
+func TestOnePassOneBudget(t *testing.T) {
+	c := bootstrapped(testCluster())
+	c.Status.Version = "v0.7.1"
+	c.Status.Rollout = &v1.RolloutStatus{Target: "v0.7.3"}
+	r, _, _ := clusterRig(t, c)
+	res := &deadlineResolver{}
+	r.Pins = &ImagePins{Resolver: res, Timeout: time.Hour}
+	start := time.Now()
+	reconcileCluster(t, r)
+	if len(res.deadlines) != 3 {
+		t.Fatalf("%d resolves, want one per version", len(res.deadlines))
+	}
+	for _, dl := range res.deadlines {
+		if !dl.Equal(res.deadlines[0]) || dl.Before(start.Add(time.Hour)) || dl.After(time.Now().Add(time.Hour)) {
+			t.Fatalf("deadlines %v: want one an hour from the pass's start", res.deadlines)
+		}
+	}
+}

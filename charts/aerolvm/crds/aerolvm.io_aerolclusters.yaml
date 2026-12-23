@@ -880,6 +880,27 @@ spec:
                   - name
                   type: object
                 type: array
+              ranBeforePinning:
+                description: |-
+                  RanBeforePinning are the versions the cluster ran when the operator
+                  first pinned release images: status.version, each node's last
+                  rollout turn, and a rollout's target. The operator writes it once
+                  and never changes it. A version here whose release has no signed
+                  image list (a release from before the list) may still run, by the
+                  digests its tags named then, unchecked: so the cluster can replace
+                  its pods and roll back to it. No other version can, so setting
+                  spec.version to an old release does not get around the check.
+                properties:
+                  time:
+                    format: date-time
+                    type: string
+                  versions:
+                    items:
+                      type: string
+                    type: array
+                required:
+                - time
+                type: object
               releaseImages:
                 description: |-
                   ReleaseImages are the release images by digest, for each version
@@ -899,6 +920,12 @@ spec:
                         aerolvm-runtime) to the digest (sha256:...) its tag named when the
                         operator resolved it.
                       type: object
+                    noImageList:
+                      description: |-
+                        NoImageList says the version's release publishes no signed image
+                        list, so the digests were recorded unchecked. Only a version in
+                        status.ranBeforePinning gets such a record.
+                      type: boolean
                     registry:
                       type: string
                     signatureChecked:

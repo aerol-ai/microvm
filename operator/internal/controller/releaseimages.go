@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -14,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/operator/internal/imagelist"
 	"github.com/aerol-ai/microvm/operator/internal/registry"
 )
 
@@ -40,6 +44,23 @@ import (
 // A cluster whose images are pulled with pullPolicy Never is left on tags:
 // its machines run what was loaded onto them (kind, dev builds), and the
 // kubelet pulls from no registry whose tag could move.
+//
+// A release from before the image list has none, so the Verifier refuses
+// every digest of it. A cluster still running one when this operator first
+// starts would then never make a pod at it again, not to replace a lost
+// one, nor in a rollback to it. So the first pass with pinning on records
+// the versions the cluster runs (status.ranBeforePinning), once: one of
+// those whose release has no list (imagelist.ErrNoList, a 404, not a bad
+// or missing signature) gets a record by the digests its tags name then,
+// marked noImageList, with a Warning. No other version does: in a managed
+// fleet spec.version is not the customer's to trust, and an old release
+// set there must not get around the check.
+//
+// A version that fails is not tried again until a backoff ends (10 s,
+// doubling to 5 min), and one pass spends at most Timeout on all of them,
+// so a registry or mirror that is down does not hold each pass for a
+// minute per version. The pass after the backoff tries again; the cluster
+// controller passes every 30 s.
 
 // CondImagesPinned says whether every version the cluster runs or rolls
 // out to has its release images recorded by digest.
@@ -64,14 +85,89 @@ type ImageVerifier interface {
 	Verify(ctx context.Context, image, version string, logins registry.Logins) error
 }
 
-// ImagePins pins the release images by digest.
+// ImagePins pins the release images by digest. Use it by pointer: it keeps
+// the failures it backs off from.
 type ImagePins struct {
 	Resolver ImageResolver
 	// Verifier checks each digest's signature before it is recorded; nil
 	// records it unchecked.
 	Verifier ImageVerifier
-	// Timeout bounds one version's resolve and check; zero is a minute.
+	// Timeout bounds one pass's resolves and checks, all versions
+	// together; zero is a minute.
 	Timeout time.Duration
+	// Now is the clock the backoff reads; nil is time.Now.
+	Now func() time.Time
+
+	mu sync.Mutex
+	// failures are the versions whose pin failed, by pinFailureKey, until
+	// one succeeds or the cluster no longer needs the version.
+	failures map[string]*pinFailure
+}
+
+// pinFailure is a version's last failed pin and when to try again.
+type pinFailure struct {
+	err   error
+	delay time.Duration
+	next  time.Time
+}
+
+const (
+	pinRetryMin = 10 * time.Second
+	pinRetryMax = 5 * time.Minute
+)
+
+func (p *ImagePins) now() time.Time {
+	if p.Now != nil {
+		return p.Now()
+	}
+	return time.Now()
+}
+
+// pinFailureKey keys a failure by cluster, registry and version: another
+// cluster's credentials, or another registry, may well succeed.
+func pinFailureKey(c *v1.AerolCluster, version string) string {
+	return c.Namespace + "/" + c.Name + " " + releaseRegistry(c) + " " + version
+}
+
+// backingOff is the last failure of key while its backoff runs.
+func (p *ImagePins) backingOff(key string, now time.Time) (*pinFailure, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	f, ok := p.failures[key]
+	if !ok || !now.Before(f.next) {
+		return nil, false
+	}
+	cp := *f
+	return &cp, true
+}
+
+// failed notes a failed pin of key and starts or doubles its backoff.
+func (p *ImagePins) failed(key string, err error, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.failures == nil {
+		p.failures = map[string]*pinFailure{}
+	}
+	f, ok := p.failures[key]
+	if !ok {
+		f = &pinFailure{}
+		p.failures[key] = f
+	}
+	f.delay = min(max(2*f.delay, pinRetryMin), pinRetryMax)
+	f.err, f.next = err, now.Add(f.delay)
+}
+
+// forget drops c's failures except those of keep's versions: a pin that
+// succeeded, or a version the cluster no longer needs.
+func (p *ImagePins) forget(c *v1.AerolCluster, keep map[string]bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	prefix := c.Namespace + "/" + c.Name + " "
+	for key := range p.failures {
+		if strings.HasPrefix(key, prefix) && !keep[key] {
+			delete(p.failures, key)
+		}
+	}
 }
 
 // releaseRegistry is the cluster's image registry, as ReleaseImage writes it.
@@ -122,28 +218,53 @@ func sameRelease(a, b string) bool {
 	return strip(a) == strip(b)
 }
 
-// recordUsable says rec may be used as it is: it names every release image
-// and, with a verifier, was checked.
-func (p *ImagePins) recordUsable(rec *v1.ReleaseImages) bool {
+// recordUsable says rec may be used as it is in c: it names every release
+// image and, with a verifier, was checked, or its release has no list and
+// c ran it before the operator pinned.
+func (p *ImagePins) recordUsable(c *v1.AerolCluster, rec *v1.ReleaseImages) bool {
 	for _, name := range releaseImageNames {
 		if !strings.HasPrefix(rec.Digests[name], "sha256:") {
 			return false
 		}
 	}
-	return p.Verifier == nil || rec.SignatureChecked
+	return p.Verifier == nil || rec.SignatureChecked || (rec.NoImageList && ranBeforePinning(c, rec.Version))
+}
+
+// ranBeforePinning says c ran version when the operator first pinned.
+func ranBeforePinning(c *v1.AerolCluster, version string) bool {
+	return c.Status.RanBeforePinning != nil && slices.Contains(c.Status.RanBeforePinning.Versions, version)
+}
+
+// recordRanBeforePinning notes, once, the versions c runs now: what
+// ranBeforePinning reads. Not the spec's, unless it runs: an old release
+// put there is not one the cluster ran.
+func recordRanBeforePinning(c *v1.AerolCluster, nodes []v1.AerolNode, now time.Time) {
+	if c.Status.RanBeforePinning != nil {
+		return
+	}
+	set := map[string]bool{}
+	add := func(v string) {
+		if v != "" {
+			set[v] = true
+		}
+	}
+	add(c.Status.Version)
+	if c.Status.Rollout != nil {
+		add(c.Status.Rollout.Target)
+	}
+	for _, n := range nodes {
+		add(n.Annotations[AnnotationAgentVersion])
+	}
+	c.Status.RanBeforePinning = &v1.VersionsSeen{Versions: slices.Sorted(maps.Keys(set)), Time: metav1.NewTime(now)}
 }
 
 // pin reads version's tags in c's registry and checks each digest. A
 // record already made but not checked (made before a verifier was set) has
 // its digests checked, never read again: the record stays what the
-// cluster's pods may already run.
+// cluster's pods may already run. A release with no image list, of a
+// version c ran before the operator pinned, is recorded unchecked
+// (NoImageList).
 func (p *ImagePins) pin(ctx context.Context, c *v1.AerolCluster, version string, have *v1.ReleaseImages, logins registry.Logins) (v1.ReleaseImages, error) {
-	timeout := p.Timeout
-	if timeout <= 0 {
-		timeout = time.Minute
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	rec := v1.ReleaseImages{Version: version, Registry: releaseRegistry(c), Digests: map[string]string{}}
 	for _, name := range releaseImageNames {
 		d := ""
@@ -164,7 +285,12 @@ func (p *ImagePins) pin(ctx context.Context, c *v1.AerolCluster, version string,
 	if p.Verifier != nil {
 		for _, name := range releaseImageNames {
 			image := rec.Registry + "/" + name + "@" + rec.Digests[name]
-			if err := p.Verifier.Verify(ctx, image, version, logins); err != nil {
+			err := p.Verifier.Verify(ctx, image, version, logins)
+			if errors.Is(err, imagelist.ErrNoList) && ranBeforePinning(c, version) {
+				rec.NoImageList = true
+				return rec, nil
+			}
+			if err != nil {
 				return rec, fmt.Errorf("%s: %w", image, err)
 			}
 		}
@@ -237,6 +363,12 @@ func (r *ClusterReconciler) registryLogins(ctx context.Context, c *v1.AerolClust
 // CondImagesPinned; an error names the versions it could not pin, which
 // then run nowhere until a later pass pins them.
 func (r *ClusterReconciler) pinReleaseImages(ctx context.Context, c *v1.AerolCluster, nodes []v1.AerolNode) error {
+	if r.Pins != nil {
+		// Whether or not this cluster's images are pulled (pullPolicy
+		// Never): what runs when the operator starts pinning is what it
+		// ran before, and a later spec change must not add to it.
+		recordRanBeforePinning(c, nodes, r.Pins.now())
+	}
 	if r.Pins == nil || !pinsDigests(c) {
 		// Records left would still pin pods (clusterImage), to digests
 		// nothing keeps current any more.
@@ -251,10 +383,33 @@ func (r *ClusterReconciler) pinReleaseImages(ctx context.Context, c *v1.AerolClu
 	keep := make([]v1.ReleaseImages, 0, len(versions))
 	var logins registry.Logins
 	var failed []error
+	var unchecked []string
+	backoffs := map[string]bool{}
+	timeout := r.Pins.Timeout
+	if timeout <= 0 {
+		timeout = time.Minute
+	}
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	for _, version := range versions {
 		have := releaseRecord(c, version)
-		if have != nil && r.Pins.recordUsable(have) {
+		if have != nil && r.Pins.recordUsable(c, have) {
 			keep = append(keep, *have)
+			if !have.SignatureChecked && have.NoImageList {
+				unchecked = append(unchecked, version)
+			}
+			continue
+		}
+		if have != nil {
+			// Not usable, but what pods may already run: kept, so a later
+			// check never reads the tag again.
+			keep = append(keep, *have)
+		}
+		key := pinFailureKey(c, version)
+		now := r.Pins.now()
+		if f, ok := r.Pins.backingOff(key, now); ok {
+			backoffs[key] = true
+			failed = append(failed, fmt.Errorf("%s: %w (next try in %s)", version, f.err, f.next.Sub(now).Round(time.Second)))
 			continue
 		}
 		if logins == nil {
@@ -264,25 +419,37 @@ func (r *ClusterReconciler) pinReleaseImages(ctx context.Context, c *v1.AerolClu
 				break
 			}
 		}
-		rec, err := r.Pins.pin(ctx, c, version, have, logins)
+		rec, err := r.Pins.pin(pctx, c, version, have, logins)
 		if err != nil {
+			r.Pins.failed(key, err, r.Pins.now())
+			backoffs[key] = true
 			failed = append(failed, fmt.Errorf("%s: %w", version, err))
-			if have != nil {
-				// Not usable, but what pods may already run: kept, so a
-				// later check never reads the tag again.
-				keep = append(keep, *have)
-			}
 			continue
 		}
+		if have != nil {
+			keep = keep[:len(keep)-1]
+		}
 		keep = append(keep, rec)
-		r.event(c, corev1.EventTypeNormal, "ImagesPinned", fmt.Sprintf("%s runs %s", version, digestList(rec)))
+		if rec.NoImageList {
+			unchecked = append(unchecked, version)
+			r.event(c, corev1.EventTypeWarning, "ImagesUnchecked", fmt.Sprintf("%s runs %s, unchecked: its release publishes no signed image list, and the cluster ran it before the operator checked lists", version, digestList(rec)))
+		} else {
+			r.event(c, corev1.EventTypeNormal, "ImagesPinned", fmt.Sprintf("%s runs %s", version, digestList(rec)))
+		}
 	}
+	r.Pins.forget(c, backoffs)
 	c.Status.ReleaseImages = keep
 	if err := errors.Join(failed...); err != nil {
 		msg := "release images not pinned by digest, so nothing runs them: " + err.Error()
 		r.setCondition(c, CondImagesPinned, metav1.ConditionFalse, "NotPinned", msg)
 		r.event(c, corev1.EventTypeWarning, "ImagesNotPinned", msg)
 		return err
+	}
+	if len(unchecked) > 0 {
+		r.setCondition(c, CondImagesPinned, metav1.ConditionTrue, "PinnedUnchecked", "release images run by digest: "+strings.Join(versions, ", ")+
+			"; not checked against a signed image list, as their releases publish none: "+strings.Join(unchecked, ", ")+
+			" (the cluster ran them before the operator checked lists; no other version without a list runs)")
+		return nil
 	}
 	r.setCondition(c, CondImagesPinned, metav1.ConditionTrue, "Pinned", "release images run by digest: "+strings.Join(versions, ", "))
 	return nil
@@ -303,5 +470,5 @@ func (r *NodeReconciler) awaitsDigests(c *v1.AerolCluster, version string) bool 
 		return false
 	}
 	rec := releaseRecord(c, version)
-	return rec == nil || !r.Pins.recordUsable(rec)
+	return rec == nil || !r.Pins.recordUsable(c, rec)
 }

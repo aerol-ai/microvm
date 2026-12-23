@@ -86,7 +86,7 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 		return nil
 	}
 	if r.Pins != nil && pinsDigests(c) {
-		if rec := releaseRecord(c, want); rec == nil || !r.Pins.recordUsable(rec) {
+		if rec := releaseRecord(c, want); rec == nil || !r.Pins.recordUsable(c, rec) {
 			// Fail closed (releaseimages.go): no rollout to images the
 			// operator has not pinned by digest. Nothing has moved yet.
 			r.event(c, corev1.EventTypeWarning, "UpgradeNotStarted", fmt.Sprintf("the upgrade from %s to %s waits until %s's release images are pinned by digest (condition %s)", running, want, want, CondImagesPinned))

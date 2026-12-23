@@ -26,7 +26,8 @@ func TestDeepCopies(t *testing.T) {
 			Security:    SecuritySpec{ExternalCA: &ExternalCASpec{}},
 		},
 		Status: AerolClusterStatus{Rollout: &RolloutStatus{ID: "r"}, Conditions: []metav1.Condition{{Type: "Ready"}},
-			ReleaseImages: []ReleaseImages{{Version: "v1.0.0", Registry: "r", Digests: map[string]string{"aerolvm": "sha256:a"}}}},
+			ReleaseImages:    []ReleaseImages{{Version: "v1.0.0", Registry: "r", Digests: map[string]string{"aerolvm": "sha256:a"}}},
+			RanBeforePinning: &VersionsSeen{Versions: []string{"v0.9.0"}}},
 	}
 	cp := c.DeepCopy()
 	if !reflect.DeepEqual(c, cp) {
@@ -37,8 +38,9 @@ func TestDeepCopies(t *testing.T) {
 	*cp.Spec.Servers.Storage.StorageClassName = "changed"
 	cp.Spec.WorkerPools[0].AgentCPU.Add(resource.MustParse("1"))
 	cp.Status.ReleaseImages[0].Digests["aerolvm"] = "changed"
+	cp.Status.RanBeforePinning.Versions[0] = "changed"
 	if c.Spec.Zones[0] != "a" || c.Spec.WorkerPools[0].Runtimes[0] != "gvisor" || class != "gp3" || cpu.String() != "1" ||
-		c.Status.ReleaseImages[0].Digests["aerolvm"] != "sha256:a" {
+		c.Status.ReleaseImages[0].Digests["aerolvm"] != "sha256:a" || c.Status.RanBeforePinning.Versions[0] != "v0.9.0" {
 		t.Fatal("the copy shares memory with the original")
 	}
 	n := &AerolNode{Status: AerolNodeStatus{Decommission: &DecommissionStatus{Moved: 1}, Conditions: []metav1.Condition{{Type: "X"}}}}

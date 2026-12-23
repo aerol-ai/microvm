@@ -15,11 +15,7 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/releasesig"
-	"github.com/aerol-ai/microvm/operator/internal/controller"
 )
-
-// The controller takes it as its ImageVerifier.
-var _ controller.ImageVerifier = (*Verifier)(nil)
 
 const (
 	version = "v0.7.15"
@@ -122,6 +118,10 @@ func TestVerify(t *testing.T) {
 		keys  func() ([]ed25519.PublicKey, error)
 		image string
 		want  string // "" is no error; else a part of the error
+		// noList: the error is ErrNoList, which only a 404 for the list
+		// itself is (the operator lets a version that ran before it keep
+		// running on it); any other failure must not be.
+		noList bool
 	}{
 		{name: "listed", image: image("aerolvm", digA)},
 		{name: "edge", image: image("aerolvm-edge", digB)},
@@ -138,7 +138,7 @@ func TestVerify(t *testing.T) {
 		{name: "not sha256", image: "ghcr.io/aerol-ai/aerolvm@sha512:abc", want: "names no sha256 digest"},
 		{name: "no name", image: "ghcr.io/aerol-ai/@" + digA, want: "names no image"},
 		{name: "no list", files: map[string][]byte{sigPath: sig}, image: image("aerolvm", digA),
-			want: "GET %s" + listPath + ": 404 Not Found (a release made before"},
+			want: "GET %s" + listPath + ": 404 Not Found (a release made before", noList: true},
 		{name: "no signature", files: map[string][]byte{listPath: raw}, image: image("aerolvm", digA),
 			want: "GET %s" + sigPath + ": 404 Not Found"},
 		{name: "server error", codes: map[string]int{listPath: http.StatusBadGateway}, image: image("aerolvm", digA),
@@ -182,6 +182,9 @@ func TestVerify(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("Verify = %v, want %q", err, want)
+			}
+			if got := errors.Is(err, ErrNoList); got != tc.noList {
+				t.Fatalf("errors.Is(%v, ErrNoList) = %v, want %v", err, got, tc.noList)
 			}
 		})
 	}

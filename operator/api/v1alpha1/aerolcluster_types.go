@@ -364,6 +364,16 @@ type AerolClusterStatus struct {
 	// digests, so a tag moved mid-rollout changes nothing.
 	// +optional
 	ReleaseImages []ReleaseImages `json:"releaseImages,omitempty"`
+	// RanBeforePinning are the versions the cluster ran when the operator
+	// first pinned release images: status.version, each node's last
+	// rollout turn, and a rollout's target. The operator writes it once
+	// and never changes it. A version here whose release has no signed
+	// image list (a release from before the list) may still run, by the
+	// digests its tags named then, unchecked: so the cluster can replace
+	// its pods and roll back to it. No other version can, so setting
+	// spec.version to an old release does not get around the check.
+	// +optional
+	RanBeforePinning *VersionsSeen `json:"ranBeforePinning,omitempty"`
 	// PoolDecommission is each worker pool's decommission settings as the
 	// operator last saw them in the spec. A pool removed from the spec still
 	// has workers to decommission, and they keep its settings, the
@@ -403,6 +413,18 @@ type ReleaseImages struct {
 	// signature before it recorded them.
 	// +optional
 	SignatureChecked bool `json:"signatureChecked,omitempty"`
+	// NoImageList says the version's release publishes no signed image
+	// list, so the digests were recorded unchecked. Only a version in
+	// status.ranBeforePinning gets such a record.
+	// +optional
+	NoImageList bool `json:"noImageList,omitempty"`
+}
+
+// VersionsSeen are versions the operator saw the cluster run, and when.
+type VersionsSeen struct {
+	// +optional
+	Versions []string    `json:"versions,omitempty"`
+	Time     metav1.Time `json:"time"`
 }
 
 // RolloutStatus mirrors the leader's rollout record.

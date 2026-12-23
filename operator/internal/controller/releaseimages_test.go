@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -21,6 +22,7 @@ import (
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
+	"github.com/aerol-ai/microvm/operator/internal/imagelist"
 	"github.com/aerol-ai/microvm/operator/internal/registry"
 )
 
@@ -71,21 +73,49 @@ func (f *fakeResolver) count() int {
 	return len(f.calls)
 }
 
-// fakeVerifier fails the images in bad (registry/name@digest).
+// fakeVerifier fails the images in bad (registry/name@digest), and every
+// image of a version in noList as a release with no image list does.
 type fakeVerifier struct {
-	calls []string
-	bad   map[string]bool
+	calls  []string
+	bad    map[string]bool
+	noList map[string]bool
 }
 
 func (f *fakeVerifier) Verify(_ context.Context, image, version string, _ registry.Logins) error {
 	f.calls = append(f.calls, image+" "+version)
+	if f.noList[version] {
+		return fmt.Errorf("%w: image list: GET https://example/%s/release-images.json: 404 Not Found", imagelist.ErrNoList, version)
+	}
 	if f.bad[image] {
 		return errors.New("no signature by the release workflow at " + version)
 	}
 	return nil
 }
 
+// The operator's verifier is the one the cluster controller takes.
+var _ ImageVerifier = (*imagelist.Verifier)(nil)
+
 const testRegistry = "registry.example/aerol"
+
+// testClock is a clock a test moves, for ImagePins.Now.
+type testClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newTestClock() *testClock { return &testClock{t: time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)} }
+
+func (c *testClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *testClock) add(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
 
 func pinnedRecord(version, salt string) v1.ReleaseImages {
 	rec := v1.ReleaseImages{Version: version, Registry: testRegistry, Digests: map[string]string{}}
@@ -146,7 +176,8 @@ func TestUpgradeWaitsForPinnedImages(t *testing.T) {
 	r, api, cl := clusterRig(t, c)
 	res := &fakeResolver{}
 	res.tag(testRegistry, "v0.7.1", "")
-	r.Pins = &ImagePins{Resolver: res}
+	clk := newTestClock()
+	r.Pins = &ImagePins{Resolver: res, Now: clk.now}
 	reconcileCluster(t, r) // makes the nodes
 	var list v1.AerolNodeList
 	if err := cl.List(context.Background(), &list); err != nil {
@@ -178,6 +209,7 @@ func TestUpgradeWaitsForPinnedImages(t *testing.T) {
 	}
 
 	res.tag(testRegistry, "v0.7.2", "")
+	clk.add(pinRetryMin) // the failure's backoff
 	got = reconcileCluster(t, r)
 	if strings.Join(api.applied, ",") != "v0.7.2" {
 		t.Fatalf("applied = %v", api.applied)
@@ -190,10 +222,10 @@ func TestUpgradeWaitsForPinnedImages(t *testing.T) {
 	}
 }
 
-// The first upgrade from a release made before the signed image list: the
-// running version fails the check, the target passes. The rollout needs
-// only the target's record, so it starts, and the condition names the old
-// version, which gets no record (docs: kubernetes/security.mdx).
+// The running version fails the check (a bad signature, not a release with
+// no list: TestClusterOnAPreListReleaseStillHeals), the target passes. The
+// rollout needs only the target's record, so it starts, and the condition
+// names the old version, which gets no record.
 func TestUpgradeStartsWhenOnlyTheRunningVersionFailsTheCheck(t *testing.T) {
 	c := bootstrapped(testCluster())
 	r, api, cl := clusterRig(t, c)
@@ -374,19 +406,21 @@ func TestPinReleaseImagesChecksSignatures(t *testing.T) {
 	res = &fakeResolver{}
 	res.tag(testRegistry, "v0.7.2", "moved")
 	ver = &fakeVerifier{bad: map[string]bool{testRegistry + "/aerolvm@" + pinnedRecord("v0.7.2", "").Digests["aerolvm"]: true}}
-	r.Pins = &ImagePins{Resolver: res, Verifier: ver}
+	clk := newTestClock()
+	r.Pins = &ImagePins{Resolver: res, Verifier: ver, Now: clk.now}
 	c = reconcileCluster(t, r)
 	rec = releaseRecord(c, "v0.7.2")
 	if rec == nil || rec.SignatureChecked || res.count() != 0 {
 		t.Fatalf("record %+v, resolved %v", rec, res.calls)
 	}
-	if r.Pins.recordUsable(rec) {
+	if r.Pins.recordUsable(c, rec) {
 		t.Fatal("a record whose check failed is usable")
 	}
 	if cond := meta.FindStatusCondition(c.Status.Conditions, CondImagesPinned); cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "no signature by the release workflow at v0.7.2") {
 		t.Fatalf("condition = %+v", cond)
 	}
 	ver.bad = nil
+	clk.add(pinRetryMin) // the failure's backoff
 	c = reconcileCluster(t, r)
 	if rec = releaseRecord(c, "v0.7.2"); rec == nil || !rec.SignatureChecked || rec.Digests["aerolvm"] != pinnedRecord("v0.7.2", "").Digests["aerolvm"] {
 		t.Fatalf("record %+v", rec)
@@ -446,22 +480,37 @@ func TestRecordUsableAndSameRelease(t *testing.T) {
 	delete(part.Digests, "aerolvm-runtime")
 	checked := pinnedRecord("v1", "")
 	checked.SignatureChecked = true
+	noList := pinnedRecord("v1", "")
+	noList.NoImageList = true
+	ranV1 := testCluster()
+	ranV1.Status.RanBeforePinning = &v1.VersionsSeen{Versions: []string{"v0", "v1"}}
+	ranOther := testCluster()
+	ranOther.Status.RanBeforePinning = &v1.VersionsSeen{Versions: []string{"v0"}}
 	for _, tc := range []struct {
 		name     string
 		rec      v1.ReleaseImages
+		c        *v1.AerolCluster
 		verifier bool
 		want     bool
 	}{
-		{"whole, no verifier", whole, false, true},
-		{"an image missing", part, false, false},
-		{"unchecked, verifier", whole, true, false},
-		{"checked, verifier", checked, true, true},
+		{"whole, no verifier", whole, testCluster(), false, true},
+		{"an image missing", part, testCluster(), false, false},
+		{"unchecked, verifier", whole, testCluster(), true, false},
+		{"checked, verifier", checked, testCluster(), true, true},
+		// A release with no image list runs only where the cluster ran it
+		// before the operator pinned.
+		{"no list, ran before", noList, ranV1, true, true},
+		{"no list, another version ran before", noList, ranOther, true, false},
+		{"no list, nothing recorded", noList, testCluster(), true, false},
+		// Ran before, but the record does not say its release has no list
+		// (made before a verifier was set): checked like any other.
+		{"unchecked, ran before", whole, ranV1, true, false},
 	} {
 		p := &ImagePins{}
 		if tc.verifier {
 			p.Verifier = &fakeVerifier{}
 		}
-		if got := p.recordUsable(&tc.rec); got != tc.want {
+		if got := p.recordUsable(tc.c, &tc.rec); got != tc.want {
 			t.Errorf("%s: recordUsable = %v", tc.name, got)
 		}
 	}
