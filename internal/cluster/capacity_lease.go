@@ -1006,7 +1006,7 @@ func fetchCapacitySnapshot(ctx context.Context, client *http.Client, endpoint, p
 	}
 	req.Header.Set("Accept", "application/json")
 	if patToken != "" {
-		req.Header.Set("Authorization", "Bearer "+patToken)
+		setPeerPAT(req, patToken)
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {

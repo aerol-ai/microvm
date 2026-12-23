@@ -1976,7 +1976,7 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 	}
 	SetPeerNodeIDHeader(req, a.nodeID)
 	if a.patToken != "" {
-		req.Header.Set("Authorization", "Bearer "+a.patToken)
+		setPeerPAT(req, a.patToken)
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {

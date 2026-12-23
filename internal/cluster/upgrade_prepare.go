@@ -95,7 +95,7 @@ func upgradePrepareOnPeer(ctx context.Context, client *http.Client, pat, selfID,
 	}
 	SetPeerNodeIDHeader(hreq, selfID)
 	if pat != "" {
-		hreq.Header.Set("Authorization", "Bearer "+pat)
+		setPeerPAT(hreq, pat)
 	}
 	resp, err := DoPeer(client, hreq)
 	if err != nil {
