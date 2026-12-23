@@ -60,6 +60,31 @@ type RemoteOrchestratorSpec struct {
 	// EnrollmentSecret names a Secret in this namespace whose key "token"
 	// is the operator's credential on the remote cell.
 	EnrollmentSecret corev1.LocalObjectReference `json:"enrollmentSecret"`
+	// DataRing is the data plane's key ring (plans/managed-sandbox-plane.md
+	// Phase 4a): it seals the customer's data on the gateways and workers,
+	// and the orchestrator never holds it, so a remote join's answer
+	// carries no key ring. Required, unless the AerolCluster annotation
+	// aerolvm.io/insecure-data-ring is "true" (a lab only: the operator
+	// then makes a plain key, with no key store).
+	// +optional
+	DataRing *DataRingSpec `json:"dataRing,omitempty"`
+}
+
+// DataRingSpec is where a remote cell's data ring and its key store
+// settings are. Both Secrets are in this namespace; the operator copies
+// them to the worker namespace.
+type DataRingSpec struct {
+	// WrappedKeySecret names a Secret whose key "wrapped" is the data ring
+	// wrapped by the customer's key store: made once with
+	// `sandboxd key wrap --generate --seed` and the key store settings
+	// below, and never sent to the orchestrator.
+	WrappedKeySecret corev1.LocalObjectReference `json:"wrappedKeySecret"`
+	// KeyStoreSecret names a Secret whose keys are the key store's
+	// settings, given to the gateways and workers as environment:
+	// SB_SECRET_PROVIDER (awskms, vault or pkcs11) and its own, such as
+	// SB_SECRET_AWS_KMS_KEY_ID and AWS_REGION. Only the gateways' and
+	// workers' identity may unwrap with the key.
+	KeyStoreSecret corev1.LocalObjectReference `json:"keyStoreSecret"`
 }
 
 // ControlOnlySpec shapes an orchestrator-only cell.

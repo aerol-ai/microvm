@@ -29,6 +29,13 @@ that works is this cell's admin token, which must never leave it. */}}
 {{- if and (hasPrefix "http://" $remote.apiURL) (not $remote.insecureAPI) }}
 {{- fail "cluster.orchestrator.remote.apiURL is http://: the enrollment credential would cross the network in the clear; use https://, or insecureAPI: true for a lab on one machine" }}
 {{- end }}
+{{- $ring := $remote.dataRing | default dict }}
+{{- if and $remote.insecureDataRing (or $ring.wrappedKeySecret $ring.keyStoreSecret) }}
+{{- fail "cluster.orchestrator.remote.dataRing and insecureDataRing are both set: use one" }}
+{{- end }}
+{{- if and (not $remote.insecureDataRing) (not (and $ring.wrappedKeySecret $ring.keyStoreSecret)) }}
+{{- fail "cluster.orchestrator.remote needs dataRing.wrappedKeySecret and dataRing.keyStoreSecret: the gateways and workers hold the data plane's own key ring, wrapped by your key store, and a remote join sends none (insecureDataRing: true for a lab on one machine)" }}
+{{- end }}
 {{- if .Values.cluster.externalCA.issuerRef.name }}
 {{- fail "cluster.externalCA is not supported with cluster.orchestrator.remote yet" }}
 {{- end }}
@@ -194,9 +201,14 @@ metadata:
   name: {{ .Values.cluster.name }}
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
-  {{- if and $isRemote $remote.insecureAPI }}
+  {{- if and $isRemote (or $remote.insecureAPI $remote.insecureDataRing) }}
   annotations:
+    {{- if $remote.insecureAPI }}
     aerolvm.io/insecure-orchestrator-api: "true"
+    {{- end }}
+    {{- if $remote.insecureDataRing }}
+    aerolvm.io/insecure-data-ring: "true"
+    {{- end }}
   {{- end }}
 spec:
   version: {{ .Values.cluster.version | default .Chart.AppVersion | quote }}
@@ -284,6 +296,13 @@ spec:
       {{- with $remote.caBundleSecret }}
       caBundleSecret:
         name: {{ . | quote }}
+      {{- end }}
+      {{- if not $remote.insecureDataRing }}
+      dataRing:
+        wrappedKeySecret:
+          name: {{ $remote.dataRing.wrappedKeySecret | quote }}
+        keyStoreSecret:
+          name: {{ $remote.dataRing.keyStoreSecret | quote }}
       {{- end }}
   {{- else if $controlOnly }}
   orchestrator:

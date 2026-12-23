@@ -395,6 +395,9 @@ cluster:
       joinURL: https://$join:443
       endpoints: ["$link:443"]
       enrollmentSecret: byoc-enrollment
+      # B's own data ring (Phase 4a): a remote join sends none. The lab
+      # has no key store, so the operator makes a plain one.
+      insecureDataRing: true
   operator:
     replicas: 1
 VALUES

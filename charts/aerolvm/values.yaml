@@ -752,6 +752,25 @@ cluster:
       # A Secret in this namespace whose key "ca.crt" is the CA bundle the
       # operator trusts apiURL by. Empty: the system roots.
       caBundleSecret: ""
+      # The data plane's own key ring. It seals what the gateways and
+      # workers keep (sandbox env, registry and mount credentials, cluster
+      # secrets, sandbox tokens). The orchestrator never holds it, and a
+      # remote join sends none, so it is required. Make both Secrets first.
+      dataRing:
+        # A Secret in this namespace whose key "wrapped" is the ring,
+        # wrapped by your key store: run `sandboxd key wrap --generate
+        # --seed` once, with the settings below.
+        wrappedKeySecret: ""
+        # A Secret in this namespace whose keys are the key store's
+        # settings, given to the gateways and workers as environment:
+        # SB_SECRET_PROVIDER (awskms, vault or pkcs11) and its own, such as
+        # SB_SECRET_AWS_KMS_KEY_ID and AWS_REGION. Only the gateways' and
+        # workers' identity may decrypt with the key.
+        keyStoreSecret: ""
+      # A lab on one machine only, in place of dataRing: the operator makes
+      # a plain ring with no key store, and the nodes start with
+      # SB_CLUSTER_INSECURE_CREDENTIALS=true.
+      insecureDataRing: false
     # This install runs only the orchestrator, for gateways and workers in
     # another cluster: no gateways or worker pools are made, whatever
     # gateways and workerPools say. Its servers listen for links on 7443,

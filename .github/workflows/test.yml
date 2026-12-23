@@ -1287,6 +1287,8 @@ jobs:
             --set 'cluster.orchestrator.remote.endpoints={link.cell-1.example:443}' \
             --set cluster.orchestrator.remote.enrollmentSecret=enroll \
             --set cluster.orchestrator.remote.caBundleSecret=cell-ca \
+            --set cluster.orchestrator.remote.dataRing.wrappedKeySecret=data-ring-wrapped \
+            --set cluster.orchestrator.remote.dataRing.keyStoreSecret=key-store \
             --show-only templates/cluster.yaml > "$RUNNER_TEMP/chart-cluster-remote.yaml"
           helm template t charts/aerolvm --namespace aerolvm-system \
             --set mode=cluster --set 'cluster.zones={z-a,z-b,z-c}' \
@@ -1441,9 +1443,10 @@ jobs:
           # BYOC (cluster.orchestrator): a remote cell renders no servers;
           # an orchestrator-only cell no gateways or pools, and opens its
           # servers' link port. Both at once, a remote cell missing its
-          # join address, or an orchestrator-only cell with identity off
-          # (no node would take a remote operator's token) is refused.
-          remote="--set cluster.orchestrator.remote.apiURL=https://api.cell-1.example --set cluster.orchestrator.remote.joinURL=https://join.cell-1.example:443 --set cluster.orchestrator.remote.endpoints={link.cell-1.example:443} --set cluster.orchestrator.remote.enrollmentSecret=enroll"
+          # join address or its data ring, or an orchestrator-only cell
+          # with identity off (no node would take a remote operator's
+          # token) is refused.
+          remote="--set cluster.orchestrator.remote.apiURL=https://api.cell-1.example --set cluster.orchestrator.remote.joinURL=https://join.cell-1.example:443 --set cluster.orchestrator.remote.endpoints={link.cell-1.example:443} --set cluster.orchestrator.remote.enrollmentSecret=enroll --set cluster.orchestrator.remote.dataRing.wrappedKeySecret=data-ring-wrapped --set cluster.orchestrator.remote.dataRing.keyStoreSecret=key-store"
           helm lint charts/aerolvm $cluster $remote
           out="$(helm template t charts/aerolvm $cluster $remote)"
           grep -q 'remote:' <<<"$out" && grep -q 'count: 0' <<<"$out" || { echo "::error::the remote shape rendered servers or no orchestrator.remote"; exit 1; }
@@ -1457,6 +1460,14 @@ jobs:
           fi
           if helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.joinURL= >/dev/null 2>&1; then
             echo "::error::a remote cell with no joinURL rendered"
+            exit 1
+          fi
+          if helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.dataRing.keyStoreSecret= >/dev/null 2>&1; then
+            echo "::error::a remote cell with no data ring rendered"
+            exit 1
+          fi
+          if helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.insecureDataRing=true >/dev/null 2>&1; then
+            echo "::error::a remote cell with both data rings rendered"
             exit 1
           fi
           if helm template t charts/aerolvm $control --set identity.enabled=false >/dev/null 2>&1; then

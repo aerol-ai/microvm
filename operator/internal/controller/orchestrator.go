@@ -42,6 +42,10 @@ import (
 //	  workers   SB_CLUSTER_ORCHESTRATOR=remote, reach it through a gateway
 //	  both      the data plane's own gossip key (<cell>-gossip) and peers
 //	            (the gateways' names), never the orchestrator's
+//	  both      the data plane's own key ring (Phase 4a): wrapped by the
+//	            customer's key store (orchestrator.remote.dataRing), or
+//	            for a lab a plain one (<cell>-data-ring). A remote join's
+//	            answer carries no key ring.
 //
 // A cell keeps the shape it started in (refuseModeChange).
 
@@ -57,6 +61,9 @@ const (
 	// CondOrchestratorReachable says whether a remote cell's operator
 	// reaches its orchestrator with its enrollment credential.
 	CondOrchestratorReachable = "OrchestratorReachable"
+	// CondDataRing says whether a remote cell's data ring is there:
+	// Wrapped (the customer's key store) or Insecure (a lab's plain key).
+	CondDataRing = "DataRing"
 	// OrchestratorVolume holds a remote gateway's orchestrator file.
 	OrchestratorVolume = "orchestrator"
 	// orchestratorDir is where it is mounted. A whole-directory mount,
@@ -72,6 +79,20 @@ const (
 	// orchestrator.remote names.
 	EnrollmentTokenKey = "token"
 	CABundleKey        = "ca.crt"
+	// AnnotationInsecureDataRing gives a remote cell a plain data ring the
+	// operator makes, with no key store: a lab only.
+	AnnotationInsecureDataRing = "aerolvm.io/insecure-data-ring"
+	// WrappedDataRingKey is the key of orchestrator.remote.dataRing's
+	// wrappedKeySecret, and DataRingKey the key of a lab's plain ring.
+	WrappedDataRingKey = "wrapped"
+	DataRingKey        = "key"
+	// DataRingVolume holds the wrapped data ring, read only by setup: the
+	// kubelet gives a Secret's files group bits (fsGroup), and sandboxd
+	// refuses a key file anyone but its owner can read, so setup copies it
+	// to dataRingFile (umask 077) and sandboxd reads that.
+	DataRingVolume = "data-ring"
+	dataRingDir    = "/etc/aerolvm/data-ring"
+	dataRingFile   = "/etc/sandboxd/data-ring.wrapped"
 )
 
 // Orchestrator shapes, as CondOrchestrator's reason records them.
@@ -86,6 +107,14 @@ func OrchestratorConfigMap(cluster string) string { return cluster + "-orchestra
 
 // GossipSecret holds a remote cell's data-plane gossip key.
 func GossipSecret(cluster string) string { return cluster + "-gossip" }
+
+// DataRingSecret holds a lab remote cell's plain data ring.
+func DataRingSecret(cluster string) string { return cluster + "-data-ring" }
+
+// insecureDataRing: a lab remote cell, whose data ring is a plain key.
+func insecureDataRing(c *v1.AerolCluster) bool {
+	return c.Annotations[AnnotationInsecureDataRing] == "true"
+}
 
 // LinkService is a control-only cell's link listener Service.
 func LinkService(cluster string) string { return cluster + "-link" }
@@ -161,6 +190,9 @@ func refuseOrchestrator(c *v1.AerolCluster) string {
 		if r.CABundleSecret != nil && r.CABundleSecret.Name == "" {
 			return "orchestrator.remote.caBundleSecret.name is empty"
 		}
+		if why := checkDataRing(c, r.DataRing); why != "" {
+			return why
+		}
 		if externalCA(c) {
 			// Phase 4h joins remote nodes by the customer's CA; until
 			// then a remote cell's nodes join with tokens.
@@ -198,6 +230,31 @@ func checkRemoteAPIURL(c *v1.AerolCluster, raw string) string {
 	}
 	if u.Scheme == "http" && c.Annotations[AnnotationInsecureOrchestratorAPI] != "true" {
 		return "orchestrator.remote.apiURL is http://: the enrollment credential would cross the network in the clear; use https://, or for a lab on one machine set the annotation " + AnnotationInsecureOrchestratorAPI + `: "true"`
+	}
+	return ""
+}
+
+// checkDataRing mirrors sandboxd's check (internal/config/key_rings.go): a
+// remote gateway or worker starts only with its own wrapped data ring, or
+// with the lab opt-out.
+func checkDataRing(c *v1.AerolCluster, d *v1.DataRingSpec) string {
+	switch {
+	case d != nil && insecureDataRing(c):
+		return "orchestrator.remote.dataRing and the annotation " + AnnotationInsecureDataRing + " are both set: use one"
+	case d == nil && !insecureDataRing(c):
+		return "orchestrator.remote.dataRing is empty: the gateways and workers need the data plane's own key ring, wrapped by your key store (a remote join never sends one); for a lab on one machine set the annotation " + AnnotationInsecureDataRing + `: "true"`
+	case d == nil:
+		return ""
+	case d.WrappedKeySecret.Name == "":
+		return "orchestrator.remote.dataRing.wrappedKeySecret.name is empty"
+	case d.KeyStoreSecret.Name == "":
+		return "orchestrator.remote.dataRing.keyStoreSecret.name is empty"
+	}
+	// The operator copies them to the worker namespace by name.
+	for _, name := range []string{d.WrappedKeySecret.Name, d.KeyStoreSecret.Name} {
+		if name == GossipSecret(c.Name) || name == DataRingSecret(c.Name) {
+			return fmt.Sprintf("orchestrator.remote.dataRing names %s, a Secret the operator makes: use another name", name)
+		}
 	}
 	return ""
 }
@@ -305,9 +362,12 @@ func orchestratorFile(ro *v1.RemoteOrchestratorSpec) (string, error) {
 }
 
 // ensureRemoteObjects makes what a remote cell's pods mount: the gateways'
-// orchestrator file, rewritten when the endpoints change, and the data
-// plane's gossip key, made once and copied to the worker namespace. The
-// key never leaves this cluster: a remote join's answer carries none.
+// orchestrator file, rewritten when the endpoints change, the data plane's
+// gossip key and, for a lab, its plain data ring, each made once, and
+// copies of those and of the customer's data-ring Secrets in the worker
+// namespace. None of them leaves this cluster: a remote join's answer
+// carries no gossip key and no key ring. A customer Secret not there yet
+// is skipped here and named on the cell (remoteDataRing).
 func (r *ClusterReconciler) ensureRemoteObjects(ctx context.Context, c *v1.AerolCluster) error {
 	ro := remoteOrchestrator(c)
 	if ro == nil {
@@ -324,34 +384,91 @@ func (r *ClusterReconciler) ensureRemoteObjects(ctx context.Context, c *v1.Aerol
 	}); err != nil {
 		return err
 	}
-	key, err := r.ensureGossipKey(ctx, c)
+	key, err := r.ensureMadeKey(ctx, c, GossipSecret(c.Name), GossipKeyKey)
 	if err != nil {
 		return err
+	}
+	copies := map[string]map[string][]byte{GossipSecret(c.Name): {GossipKeyKey: key}}
+	switch d := ro.DataRing; {
+	case insecureDataRing(c):
+		ring, err := r.ensureMadeKey(ctx, c, DataRingSecret(c.Name), DataRingKey)
+		if err != nil {
+			return err
+		}
+		copies[DataRingSecret(c.Name)] = map[string][]byte{DataRingKey: ring}
+	case d != nil:
+		for _, name := range []string{d.WrappedKeySecret.Name, d.KeyStoreSecret.Name} {
+			var s corev1.Secret
+			err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, &s)
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			copies[name] = s.Data
+		}
 	}
 	if r.WorkerNamespace == "" || r.WorkerNamespace == c.Namespace {
 		return nil
 	}
-	dst := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: GossipSecret(c.Name), Namespace: r.WorkerNamespace}}
-	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, dst, func() error {
-		dst.Labels = clusterLabels(c)
-		dst.Data = map[string][]byte{GossipKeyKey: key}
-		return nil
-	})
-	return err
+	for name, data := range copies {
+		dst := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: r.WorkerNamespace}}
+		if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, dst, func() error {
+			dst.Labels = clusterLabels(c)
+			dst.Data = data
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// ensureGossipKey reads the data plane's gossip key, or makes it: 32
-// random bytes, base64, as SB_GOSSIP_SECRET_KEY takes it. Never changed
-// once made: every gateway and worker gossips under it.
-func (r *ClusterReconciler) ensureGossipKey(ctx context.Context, c *v1.AerolCluster) ([]byte, error) {
+// remoteDataRing says what a remote cell's data ring lacks, or nil: the
+// gateways and workers start only with it (config.checkDataRing), so no
+// node is made before it is there.
+func remoteDataRing(ctx context.Context, rd client.Reader, c *v1.AerolCluster) error {
+	d := remoteOrchestrator(c).DataRing
+	if d == nil {
+		return nil // the lab's plain ring, made by ensureRemoteObjects
+	}
+	for _, want := range []struct{ name, key string }{{d.WrappedKeySecret.Name, WrappedDataRingKey}, {d.KeyStoreSecret.Name, ""}} {
+		var s corev1.Secret
+		if err := rd.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: want.name}, &s); err != nil {
+			return fmt.Errorf("the data ring: %w", err)
+		}
+		if want.key != "" && len(s.Data[want.key]) == 0 {
+			return fmt.Errorf("secret %s has no %q: put the wrapped data ring (sandboxd key wrap --generate --seed) there", want.name, want.key)
+		}
+		if want.key == "" && len(s.Data["SB_SECRET_PROVIDER"]) == 0 {
+			return fmt.Errorf("secret %s has no SB_SECRET_PROVIDER: it holds the key store settings the gateways and workers unwrap the data ring with", want.name)
+		}
+	}
+	return nil
+}
+
+func dataRingReason(c *v1.AerolCluster) string {
+	if insecureDataRing(c) {
+		return "Insecure"
+	}
+	return "Wrapped"
+}
+
+// ensureMadeKey reads a key the operator made for the data plane, or makes
+// it: 32 random bytes, base64, as SB_GOSSIP_SECRET_KEY and
+// SB_CREDENTIAL_ENCRYPTION_KEY take them. Never changed once made: every
+// gateway and worker gossips under the gossip key, and a lab's data ring
+// seals what they keep.
+func (r *ClusterReconciler) ensureMadeKey(ctx context.Context, c *v1.AerolCluster, name, dataKey string) ([]byte, error) {
 	var s corev1.Secret
-	key := types.NamespacedName{Namespace: c.Namespace, Name: GossipSecret(c.Name)}
+	key := types.NamespacedName{Namespace: c.Namespace, Name: name}
 	err := r.Get(ctx, key, &s)
 	if err == nil {
-		if k := s.Data[GossipKeyKey]; len(k) > 0 {
+		if k := s.Data[dataKey]; len(k) > 0 {
 			return k, nil
 		}
-		return nil, fmt.Errorf("secret %s has no %q", key.Name, GossipKeyKey)
+		return nil, fmt.Errorf("secret %s has no %q", key.Name, dataKey)
 	}
 	if !apierrors.IsNotFound(err) {
 		return nil, err
@@ -363,7 +480,7 @@ func (r *ClusterReconciler) ensureGossipKey(ctx context.Context, c *v1.AerolClus
 	k := []byte(base64.StdEncoding.EncodeToString(raw))
 	s = corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: c.Namespace, Labels: clusterLabels(c)},
-		Data:       map[string][]byte{GossipKeyKey: k},
+		Data:       map[string][]byte{dataKey: k},
 	}
 	if err := controllerutil.SetControllerReference(c, &s, r.Scheme); err != nil {
 		return nil, err
@@ -429,7 +546,38 @@ func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
 			spec.Containers[i].VolumeMounts = append(spec.Containers[i].VolumeMounts,
 				corev1.VolumeMount{Name: OrchestratorVolume, MountPath: orchestratorDir, ReadOnly: true})
 		}
-		setEnv(spec, AgentContainer, env)
+		setEnv(spec, AgentContainer, append(env, addDataRing(spec, c)...))
+	}
+}
+
+// addDataRing gives a remote gateway or worker the data plane's key ring
+// (Phase 4a) and returns its settings. The customer's ring is wrapped: the
+// key store settings come from keyStoreSecret, and the wrapped file from a
+// volume only setup mounts (addSetup), which copies it where sandboxd reads
+// it (setupScript). A lab's plain ring comes from <cell>-data-ring, with
+// the opt-out sandboxd needs to take a plain key on a remote node.
+func addDataRing(spec *corev1.PodSpec, c *v1.AerolCluster) []corev1.EnvVar {
+	d := remoteOrchestrator(c).DataRing
+	if d == nil {
+		// refuseOrchestrator lets a remote cell have no dataRing only with
+		// the lab annotation.
+		return []corev1.EnvVar{
+			{Name: "SB_CLUSTER_INSECURE_CREDENTIALS", Value: "true"},
+			{Name: "SB_CREDENTIAL_ENCRYPTION_KEY", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: DataRingSecret(c.Name)}, Key: DataRingKey,
+			}}},
+		}
+	}
+	agent := &spec.Containers[containerIndex(spec.Containers, AgentContainer)]
+	agent.EnvFrom = append(agent.EnvFrom, corev1.EnvFromSource{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: d.KeyStoreSecret}})
+	spec.Volumes = append(spec.Volumes, corev1.Volume{Name: DataRingVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+		SecretName:  d.WrappedKeySecret.Name,
+		Items:       []corev1.KeyToPath{{Key: WrappedDataRingKey, Path: WrappedDataRingKey}},
+		DefaultMode: ptr(readMode(spec, setupSecurity(agent.SecurityContext), 0o400)),
+	}}})
+	return []corev1.EnvVar{
+		{Name: "SB_CREDENTIAL_KEY_CUSTODY", Value: "wrapped"},
+		{Name: "SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH", Value: dataRingFile},
 	}
 }
 

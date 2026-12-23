@@ -190,6 +190,17 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			r.updateStatus(ctx, &c, nodes)
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, r.Status().Update(ctx, &c)
 		}
+		// The same for the data ring, which the customer makes: no
+		// gateway or worker starts without it.
+		if err := remoteDataRing(ctx, r.Client, &c); err != nil {
+			if cond := meta.FindStatusCondition(c.Status.Conditions, CondOrchestratorReachable); cond != nil && cond.Reason == "NoEnrollmentCredential" {
+				meta.RemoveStatusCondition(&c.Status.Conditions, CondOrchestratorReachable)
+			}
+			r.setCondition(&c, CondDataRing, metav1.ConditionFalse, "NoDataRing", err.Error())
+			r.updateStatus(ctx, &c, nodes)
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, r.Status().Update(ctx, &c)
+		}
+		r.setCondition(&c, CondDataRing, metav1.ConditionTrue, dataRingReason(&c), "the gateways and workers hold the data plane's own key ring")
 	} else {
 		if err := r.ensureServers(ctx, &c, nodes); err != nil {
 			return ctrl.Result{}, err

@@ -120,6 +120,61 @@ func TestSetupScriptKeepsTheJoinedToken(t *testing.T) {
 	}
 }
 
+// TestSetupScriptCopiesTheDataRing: a remote node's wrapped data ring is
+// copied out of its Secret volume owner-only at every start, so sandboxd
+// takes it (it refuses a key file with group bits) and a changed Secret
+// lands; with no volume, nothing is written.
+func TestSetupScriptCopiesTheDataRing(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh")
+	}
+	src := dataRingDir + "/" + WrappedDataRingKey
+	if !strings.Contains(setupScript, src) || !strings.Contains(setupScript, dataRingFile) {
+		t.Fatalf("setupScript does not copy %s to %s", src, dataRingFile)
+	}
+	run := func(t *testing.T, etc, ring string) {
+		t.Helper()
+		script := strings.ReplaceAll(setupScript+"printf 'x=1\\n' > /etc/sandboxd/cluster.env\n", dataRingDir, ring)
+		cmd := exec.Command("/bin/sh", "-c", strings.ReplaceAll(script, "/etc/sandboxd", etc))
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "SB_CLUSTER_ORCHESTRATOR=remote"}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("setup: %v: %s", err, out)
+		}
+	}
+	etc, ring := t.TempDir(), t.TempDir()
+	copied := strings.ReplaceAll(dataRingFile, "/etc/sandboxd", etc)
+	// The kubelet's mode for a Secret file under fsGroup.
+	if err := os.WriteFile(filepath.Join(ring, WrappedDataRingKey), []byte(`{"v":1}`), 0o440); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{`{"v":1}`, `{"v":2}`} {
+		if i == 1 {
+			// The Secret changed (the kubelet swaps the file); the
+			// restart finds the cluster files.
+			if err := os.Remove(filepath.Join(ring, WrappedDataRingKey)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(ring, WrappedDataRingKey), []byte(want), 0o440); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run(t, etc, ring)
+		raw, err := os.ReadFile(copied)
+		if err != nil || string(raw) != want {
+			t.Fatalf("start %d: copy = %q, %v", i, raw, err)
+		}
+		if fi, err := os.Stat(copied); err != nil || fi.Mode().Perm()&0o077 != 0 {
+			t.Fatalf("start %d: copy mode = %v, %v", i, fi.Mode(), err)
+		}
+	}
+	// A node with no wrapped ring (local, control-only, a lab's plain ring).
+	bare := t.TempDir()
+	run(t, bare, filepath.Join(t.TempDir(), "none"))
+	if _, err := os.Stat(strings.ReplaceAll(dataRingFile, "/etc/sandboxd", bare)); !os.IsNotExist(err) {
+		t.Fatalf("a node with no wrapped ring got a copy: %v", err)
+	}
+}
+
 // TestStampedSetupRunsTheScript: the test above runs what each role's
 // setup container runs.
 func TestStampedSetupRunsTheScript(t *testing.T) {

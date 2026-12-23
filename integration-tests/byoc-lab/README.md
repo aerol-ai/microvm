@@ -80,3 +80,7 @@ BYOC_LAB_NETEM= integration-tests/byoc-lab/lab.sh /tmp/byoc-lab netem
   Phase 5 replaces it with a scoped enrollment credential.
 - **TLS on the API.** The lab's API forwarder passes plain HTTP, so B's
   install sets `insecureAPI: true`. Aerol's real API entry serves HTTPS.
+- **A wrapped data ring.** B holds its own key ring, apart from A's, but
+  the lab has no key store, so B's install sets `insecureDataRing: true`
+  and the operator makes a plain ring. A real install sets
+  `dataRing.wrappedKeySecret` and `dataRing.keyStoreSecret`.

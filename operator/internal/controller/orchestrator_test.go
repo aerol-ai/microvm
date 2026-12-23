@@ -12,6 +12,7 @@ import (
 	"errors"
 	"math/big"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -40,8 +41,31 @@ func remoteCluster() *v1.AerolCluster {
 		APIURL: "https://api.cell-1.example/", JoinURL: "https://join.cell-1.example:443/",
 		Endpoints:        []string{"link.cell-1.example:443", " link-b.cell-1.example:443"},
 		EnrollmentSecret: corev1.LocalObjectReference{Name: "enroll"},
+		DataRing: &v1.DataRingSpec{
+			WrappedKeySecret: corev1.LocalObjectReference{Name: "data-ring-wrapped"},
+			KeyStoreSecret:   corev1.LocalObjectReference{Name: "key-store"},
+		},
 	}}
 	return c
+}
+
+// labDataRing is c with a lab's plain data ring in place of the
+// customer's.
+func labDataRing(c *v1.AerolCluster) *v1.AerolCluster {
+	c.Spec.Orchestrator.Remote.DataRing = nil
+	c.Annotations = map[string]string{AnnotationInsecureDataRing: "true"}
+	return c
+}
+
+// dataRingSecrets are the customer's data-ring Secrets remoteCluster
+// names: the wrapped ring and the key store's settings.
+func dataRingSecrets() []*corev1.Secret {
+	return []*corev1.Secret{
+		{ObjectMeta: metav1.ObjectMeta{Name: "data-ring-wrapped", Namespace: testNS}, Data: map[string][]byte{WrappedDataRingKey: []byte(`{"format":2}`)}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "key-store", Namespace: testNS}, Data: map[string][]byte{
+			"SB_SECRET_PROVIDER": []byte("awskms"), "SB_SECRET_AWS_KMS_KEY_ID": []byte("alias/customer-data-ring"), "AWS_REGION": []byte("eu-west-1"),
+		}},
+	}
 }
 
 // controlOnlyCluster is Aerol's side of the same cell: servers only.
@@ -103,6 +127,19 @@ func TestRefuseOrchestrator(t *testing.T) {
 		{"remote external CA", remoteCluster, func(c *v1.AerolCluster) {
 			c.Spec.Security.ExternalCA = &v1.ExternalCASpec{IssuerRef: v1.IssuerRef{Name: "bank"}}
 		}, "not supported with orchestrator.remote"},
+		// Phase 4a: a remote join sends no key ring, so the cell brings one.
+		{"remote no data ring", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.DataRing = nil }, "dataRing is empty"},
+		{"remote data ring and the lab's", remoteCluster, func(c *v1.AerolCluster) {
+			c.Annotations = map[string]string{AnnotationInsecureDataRing: "true"}
+		}, "both set"},
+		{"remote no wrapped key name", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.DataRing.WrappedKeySecret.Name = "" }, "wrappedKeySecret.name is empty"},
+		{"remote no key store name", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.DataRing.KeyStoreSecret.Name = "" }, "keyStoreSecret.name is empty"},
+		{"remote data ring in the gossip secret", remoteCluster, func(c *v1.AerolCluster) {
+			c.Spec.Orchestrator.Remote.DataRing.KeyStoreSecret.Name = GossipSecret(c.Name)
+		}, "a Secret the operator makes"},
+		{"remote data ring in the lab's secret", remoteCluster, func(c *v1.AerolCluster) {
+			c.Spec.Orchestrator.Remote.DataRing.WrappedKeySecret.Name = DataRingSecret(c.Name)
+		}, "a Secret the operator makes"},
 		{"remote no gateways", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Gateways.MinReplicas = 0 }, "at least 1"},
 		{"remote no pools", remoteCluster, func(c *v1.AerolCluster) { c.Spec.WorkerPools = nil }, "workerPools is empty"},
 		{"control-only gateways", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Gateways.MinReplicas = 1 }, "runs no gateways or workers"},
@@ -130,6 +167,9 @@ func TestRefuseOrchestrator(t *testing.T) {
 	lab.Annotations = map[string]string{AnnotationInsecureOrchestratorAPI: "true"}
 	if got := refuseSpec(lab); got != "" {
 		t.Errorf("an http:// lab API with the annotation is refused: %s", got)
+	}
+	if got := refuseSpec(labDataRing(remoteCluster())); got != "" {
+		t.Errorf("a lab data ring with the annotation is refused: %s", got)
 	}
 	noLinks := controlOnlyCluster()
 	noLinks.Spec.Orchestrator.ControlOnly.LinkEndpoints = nil
@@ -226,12 +266,38 @@ func TestRemoteCellReconcile(t *testing.T) {
 		t.Fatal("the worker namespace has another gossip key")
 	}
 
-	// The credential lands; the remote cell does not answer yet.
+	// The credential lands, but the customer's data ring is not there: no
+	// node is made, the cell says why, and nothing is called.
 	if err := cl.Create(ctx, enrollSecret(" enroll-tok\n")); err != nil {
 		t.Fatal(err)
 	}
+	got = reconcileCluster(t, r)
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondDataRing); cond == nil || cond.Reason != "NoDataRing" || !strings.Contains(cond.Message, "data-ring-wrapped") {
+		t.Fatalf("no data ring: %+v", got.Status.Conditions)
+	}
+	if meta.FindStatusCondition(got.Status.Conditions, CondOrchestratorReachable) != nil || len(api.clients) != 0 || len(nodesByRole(t, cl)) != 0 {
+		t.Fatalf("a cell with no data ring went on: %+v, %d calls", got.Status.Conditions, len(api.clients))
+	}
+	for _, s := range dataRingSecrets() {
+		if err := cl.Create(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The remote cell does not answer yet.
 	api.ready = false
 	got = reconcileCluster(t, r)
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondDataRing); cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != "Wrapped" {
+		t.Fatalf("data ring: %+v", cond)
+	}
+	// Workers run in their own namespace: the customer's Secrets are
+	// copied there, as they are.
+	for _, want := range dataRingSecrets() {
+		var s corev1.Secret
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: testWorkerNS, Name: want.Name}, &s); err != nil || !reflect.DeepEqual(s.Data, want.Data) {
+			t.Fatalf("copy of %s in the worker namespace = %v, %v", want.Name, s.Data, err)
+		}
+	}
 	if cond := meta.FindStatusCondition(got.Status.Conditions, CondOrchestratorReachable); cond == nil || cond.Reason != "Unreachable" {
 		t.Fatalf("unreachable: %+v", got.Status.Conditions)
 	}
@@ -508,6 +574,149 @@ func TestOrchestratorPodSettings(t *testing.T) {
 	local := stamp(testCluster(), node("prod-gateway-0", v1.RoleGateway, "", "z-a"), TemplateGateway)
 	if _, ok := env(local, AgentContainer, "SB_CLUSTER_ORCHESTRATOR"); ok {
 		t.Fatal("a local cell's gateway is remote")
+	}
+
+	// Phase 4a: both remote roles hold the data ring, wrapped by the
+	// customer's key store; a local cell's nodes are as before.
+	mounts := func(p *corev1.Pod, list []corev1.Container, name string) *corev1.VolumeMount {
+		for _, m := range list[containerIndex(list, name)].VolumeMounts {
+			if m.Name == DataRingVolume {
+				return &m
+			}
+		}
+		return nil
+	}
+	for what, p := range map[string]*corev1.Pod{"gateway": gw, "worker": wk} {
+		if !has(p, "SB_CREDENTIAL_KEY_CUSTODY", "wrapped") || !has(p, "SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH", dataRingFile) {
+			t.Fatalf("remote %s data ring env = %+v", what, p.Spec.Containers[containerIndex(p.Spec.Containers, AgentContainer)].Env)
+		}
+		for _, insecure := range []string{"SB_CLUSTER_INSECURE_CREDENTIALS", "SB_CREDENTIAL_ENCRYPTION_KEY"} {
+			if _, ok := env(p, AgentContainer, insecure); ok {
+				t.Fatalf("remote %s with a wrapped ring sets %s", what, insecure)
+			}
+		}
+		agent := p.Spec.Containers[containerIndex(p.Spec.Containers, AgentContainer)]
+		setup := p.Spec.InitContainers[containerIndex(p.Spec.InitContainers, SetupContainer)]
+		for name, from := range map[string][]corev1.EnvFromSource{AgentContainer: agent.EnvFrom, SetupContainer: setup.EnvFrom} {
+			found := false
+			for _, f := range from {
+				found = found || (f.SecretRef != nil && f.SecretRef.Name == "key-store")
+			}
+			if !found {
+				t.Fatalf("remote %s %s lacks the key store settings: %+v", what, name, from)
+			}
+		}
+		v := volumeNamed(p.Spec.Volumes, DataRingVolume)
+		if v == nil || v.Secret == nil || v.Secret.SecretName != "data-ring-wrapped" || len(v.Secret.Items) != 1 || v.Secret.Items[0].Key != WrappedDataRingKey ||
+			v.Secret.DefaultMode == nil || *v.Secret.DefaultMode&0o007 != 0 {
+			t.Fatalf("remote %s data ring volume = %+v", what, v)
+		}
+		// Only setup reads the Secret's file; sandboxd reads setup's copy.
+		if m := mounts(p, p.Spec.InitContainers, SetupContainer); m == nil || m.MountPath != dataRingDir || !m.ReadOnly {
+			t.Fatalf("remote %s setup data ring mount = %+v", what, m)
+		}
+		if m := mounts(p, p.Spec.Containers, AgentContainer); m != nil {
+			t.Fatalf("remote %s agent mounts the data ring Secret: %+v", what, m)
+		}
+		if !hasEnv(setup.Env, "SB_CREDENTIAL_KEY_CUSTODY") || !hasEnv(setup.Env, "SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH") {
+			t.Fatalf("remote %s setup lacks the data ring settings", what)
+		}
+	}
+	for _, p := range []*corev1.Pod{local, srv} {
+		if _, ok := env(p, AgentContainer, "SB_CREDENTIAL_KEY_CUSTODY"); ok || volumeNamed(p.Spec.Volumes, DataRingVolume) != nil {
+			t.Fatal("a local or control-only node got a data ring")
+		}
+	}
+
+	// A lab's plain ring: the operator's own Secret, with the opt-out.
+	lab := stamp(labDataRing(remoteCluster()), node("prod-general-aaaaa", v1.RoleWorker, "general", "z-a"), TemplateWorker)
+	if !has(lab, "SB_CLUSTER_INSECURE_CREDENTIALS", "true") {
+		t.Fatal("a lab worker lacks the opt-out")
+	}
+	if e, _ := env(lab, AgentContainer, "SB_CREDENTIAL_ENCRYPTION_KEY"); e.ValueFrom == nil || e.ValueFrom.SecretKeyRef.Name != DataRingSecret("prod") || e.ValueFrom.SecretKeyRef.Key != DataRingKey {
+		t.Fatalf("lab data ring = %+v", e)
+	}
+	if _, ok := env(lab, AgentContainer, "SB_CREDENTIAL_KEY_CUSTODY"); ok || volumeNamed(lab.Spec.Volumes, DataRingVolume) != nil {
+		t.Fatal("a lab worker got the wrapped ring's settings")
+	}
+}
+
+// A lab remote cell's plain data ring is made once, kept, and copied to
+// the worker namespace; the cell names it Insecure.
+func TestRemoteCellLabDataRing(t *testing.T) {
+	ctx := context.Background()
+	r, _, cl := clusterRig(t, labDataRing(remoteCluster()))
+	r.WorkerNamespace = testWorkerNS
+	if err := cl.Create(ctx, enrollSecret("enroll-tok")); err != nil {
+		t.Fatal(err)
+	}
+	got := reconcileCluster(t, r)
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondDataRing); cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != "Insecure" {
+		t.Fatalf("data ring: %+v", got.Status.Conditions)
+	}
+	ring := func(ns string) []byte {
+		t.Helper()
+		var s corev1.Secret
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: DataRingSecret("prod")}, &s); err != nil {
+			t.Fatal(err)
+		}
+		return s.Data[DataRingKey]
+	}
+	first := ring(testNS)
+	if raw, err := base64.StdEncoding.DecodeString(string(first)); err != nil || len(raw) != 32 {
+		t.Fatalf("lab data ring = %q, %v", first, err)
+	}
+	if string(ring(testWorkerNS)) != string(first) {
+		t.Fatal("the worker namespace has another data ring")
+	}
+	reconcileCluster(t, r)
+	if string(ring(testNS)) != string(first) {
+		t.Fatal("the lab data ring changed: what it sealed would not open")
+	}
+	// The gossip key and the data ring are two keys.
+	var g corev1.Secret
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: GossipSecret("prod")}, &g); err != nil || string(g.Data[GossipKeyKey]) == string(first) {
+		t.Fatalf("gossip key = data ring: %v", err)
+	}
+}
+
+// remoteDataRing names what the customer's data ring lacks.
+func TestRemoteDataRingLacks(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		edit  func([]*corev1.Secret)
+		want  string
+		empty bool
+	}{
+		{name: "all there"},
+		{name: "no wrapped ring", edit: func(s []*corev1.Secret) { s[0].Data = map[string][]byte{"other": []byte("x")} }, want: `has no "wrapped"`},
+		{name: "no provider", edit: func(s []*corev1.Secret) { delete(s[1].Data, "SB_SECRET_PROVIDER") }, want: "has no SB_SECRET_PROVIDER"},
+		{name: "no secrets", empty: true, want: `"data-ring-wrapped" not found`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			secrets := dataRingSecrets()
+			if tc.edit != nil {
+				tc.edit(secrets)
+			}
+			var objs []client.Object
+			if !tc.empty {
+				for _, s := range secrets {
+					objs = append(objs, s)
+				}
+			}
+			r, _, _ := clusterRig(t, remoteCluster(), objs...)
+			err := remoteDataRing(ctx, r.Client, remoteCluster())
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }
 

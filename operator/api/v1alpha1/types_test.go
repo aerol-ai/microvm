@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -24,6 +25,12 @@ func TestDeepCopies(t *testing.T) {
 			WorkerPools: []WorkerPoolSpec{{Name: "p", Runtimes: []string{"gvisor"}, Images: []string{"x"}, Decommission: DecommissionSpec{DrainWindow: &d, Deadline: &d}, AgentCPU: &cpu}},
 			Edge:        EdgeSpec{IssuerRef: &IssuerRef{Kind: "ClusterIssuer", Name: "i"}},
 			Security:    SecuritySpec{ExternalCA: &ExternalCASpec{}},
+			// Never both on a real cell; here only to copy each.
+			Orchestrator: &OrchestratorSpec{
+				Remote: &RemoteOrchestratorSpec{Endpoints: []string{"link:443"}, CABundleSecret: &corev1.LocalObjectReference{Name: "ca"},
+					DataRing: &DataRingSpec{WrappedKeySecret: corev1.LocalObjectReference{Name: "w"}, KeyStoreSecret: corev1.LocalObjectReference{Name: "k"}}},
+				ControlOnly: &ControlOnlySpec{LinkEndpoints: []string{"link:443"}, LinkService: GatewayServiceSpec{Annotations: map[string]string{"a": "b"}}},
+			},
 		},
 		Status: AerolClusterStatus{Rollout: &RolloutStatus{ID: "r"}, Conditions: []metav1.Condition{{Type: "Ready"}}},
 	}
@@ -37,6 +44,15 @@ func TestDeepCopies(t *testing.T) {
 	cp.Spec.WorkerPools[0].AgentCPU.Add(resource.MustParse("1"))
 	if c.Spec.Zones[0] != "a" || c.Spec.WorkerPools[0].Runtimes[0] != "gvisor" || class != "gp3" || cpu.String() != "1" {
 		t.Fatal("the copy shares memory with the original")
+	}
+	// A copy's data ring, endpoints or CA never reach the original's.
+	cp.Spec.Orchestrator.Remote.DataRing.WrappedKeySecret.Name = "changed"
+	cp.Spec.Orchestrator.Remote.Endpoints[0] = "changed"
+	cp.Spec.Orchestrator.Remote.CABundleSecret.Name = "changed"
+	cp.Spec.Orchestrator.ControlOnly.LinkEndpoints[0] = "changed"
+	if o := c.Spec.Orchestrator; o.Remote.DataRing.WrappedKeySecret.Name != "w" || o.Remote.Endpoints[0] != "link:443" ||
+		o.Remote.CABundleSecret.Name != "ca" || o.ControlOnly.LinkEndpoints[0] != "link:443" {
+		t.Fatal("the orchestrator copy shares memory with the original")
 	}
 	n := &AerolNode{Status: AerolNodeStatus{Decommission: &DecommissionStatus{Moved: 1}, Conditions: []metav1.Condition{{Type: "X"}}}}
 	if !reflect.DeepEqual(n, n.DeepCopy()) {
