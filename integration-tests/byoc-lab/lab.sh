@@ -377,6 +377,11 @@ install_b() {
   # edge: the previews step's. Its certificate comes from a self-signed
   # issuer, as scripts/k8s-dev.sh makes; cert-manager's webhook answers a
   # little after it reports Available.
+  # worker.diskFloorRatio 0: every kind node's sandbox volume is the one
+  # Docker disk this machine's other clusters and images fill too. With
+  # the default 20% floor every create failed "at capacity" on a laptop
+  # with 9% of it free. The floor guards a worker's own disk, which this
+  # lab does not test.
   for _ in $(seq 1 30); do
     printf 'apiVersion: cert-manager.io/v1\nkind: ClusterIssuer\nmetadata: {name: byoc-lab}\nspec: {selfSigned: {}}\n' |
       kb apply -f - >/dev/null 2>&1 && break
@@ -386,6 +391,7 @@ install_b() {
 mode: cluster
 privilegeMode: single
 identity: { enabled: true }
+worker: { diskFloorRatio: "0" }
 networkPolicy:
   extraEgressCIDRs: ["$join/32"]
 edge:
