@@ -52,6 +52,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -159,6 +160,12 @@ var (
 	// once after an answer said it did (a rollback). It ends that node's
 	// lanes until its next answer.
 	linkLanesUnconfirmed = expvar.NewInt("aerolvm_cluster_link_lanes_unconfirmed_total")
+	// linkServersUnlinked is, on a gateway, how many orchestrator nodes
+	// its view names that it holds no session to: workers' calls to those
+	// nodes go to another gateway. Above 0 for long means this gateway
+	// cannot reach part of the cell. A gateway that lost every session
+	// shows 0 here and 0 in aerolvm_cluster_link_sessions_open.
+	linkServersUnlinked = expvar.NewInt("aerolvm_cluster_link_servers_unlinked")
 	// The orchestrator file reload (link_reload.go): files taken, files
 	// refused (each bad file once), and 1 while the file on disk is
 	// refused and an older one is in use. Alert on the gauge.
@@ -370,6 +377,9 @@ type linkStreamConn struct {
 	net.Conn
 	statusOnce sync.Once
 	statusErr  error
+	// onRefused, when set, hears a refusal as it is read: a worker's entry
+	// dialer learns which gateway refused (linkEntryDialer.open).
+	onRefused func(*LinkRefusedError)
 }
 
 func (c *linkStreamConn) Read(p []byte) (int, error) {
@@ -387,7 +397,11 @@ func (c *linkStreamConn) readStatus() {
 		c.statusErr = fmt.Errorf("cluster link: read stream status: %w", err)
 	case line == "OK":
 	case strings.HasPrefix(line, "NO "):
-		c.statusErr = &LinkRefusedError{Reason: strings.TrimPrefix(line, "NO ")}
+		refused := &LinkRefusedError{Reason: strings.TrimPrefix(line, "NO ")}
+		c.statusErr = refused
+		if c.onRefused != nil {
+			c.onRefused(refused)
+		}
 	default:
 		c.statusErr = errors.New("cluster link: bad stream status")
 	}
@@ -1147,7 +1161,21 @@ func (c *LinkClient) sessionEnded(sess *linkSession) {
 	if current, gone := c.reg.drop(sess); current && gone {
 		c.infos.drop(sess.peerID)
 	}
+	c.noteUnlinked()
 	_ = sess.mux.Close()
+}
+
+// noteUnlinked sets linkServersUnlinked from the current view and
+// sessions.
+func (c *LinkClient) noteUnlinked() {
+	linked := c.reg.peers()
+	n := 0
+	for _, s := range c.infos.view().Servers {
+		if !slices.Contains(linked, s.NodeID) {
+			n++
+		}
+	}
+	linkServersUnlinked.Set(int64(n))
 }
 
 // lanesOf is how many sessions to keep to node id: the lane count its own
@@ -1410,6 +1438,7 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 	}
 	sess := &linkSession{peerID: peerID, lane: target.lane, mux: mux, started: time.Now(), endpoint: endpoint}
 	c.reg.put(sess)
+	c.noteUnlinked()
 	if c.cfg.Logger != nil {
 		c.cfg.Logger.Info("cluster link: linked to orchestrator", "endpoint", endpoint, "orchestrator", peerID, "lane", target.lane)
 	}
@@ -1445,6 +1474,7 @@ func (c *LinkClient) syncLoop(ctx context.Context, sess *linkSession) {
 		info, err := linkSyncOnce(ctx, sess, report)
 		if err == nil {
 			c.infos.put(info, time.Now())
+			c.noteUnlinked()
 			// The answer may name a node no loop can cover yet.
 			c.mu.Lock()
 			c.reconcileCoversLocked()

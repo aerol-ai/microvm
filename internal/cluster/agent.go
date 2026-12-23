@@ -1823,6 +1823,14 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 	var firstErr error
 	for _, m := range members {
 		err := a.tryControlPlaneMember(ctx, m, method, publicPath, internalPath, body, out)
+		// A gateway that holds no session to m refused before any byte
+		// left it. The entry dialer now puts that gateway last for m, so
+		// the same call goes to m through another gateway
+		// (link_entry.go). Without this a worker stuck to a gateway that
+		// lost its uplink would walk every node through that gateway.
+		for try := 1; err != nil && gatewayRefusal(err) && try < linkEntryTries; try++ {
+			err = a.tryControlPlaneMember(ctx, m, method, publicPath, internalPath, body, out)
+		}
 		if err == nil {
 			a.contact.record(time.Now())
 			if leaderCall {

@@ -417,12 +417,14 @@ func (a *Agent) gatewayEntries(port string) []string {
 // refreshInfo asks an entry for the cell's view right away and then every
 // linkSyncEvery. A failed ask keeps the last good answer: a worker whose
 // gateways are all gone has no way to call anyway, and one that comes back
-// should not wait for a fresh list.
+// should not wait for a fresh list. An answer that names no orchestrator
+// node never replaces one that does: with no node in view the worker
+// would stop calling at all (doControlPlaneBytes).
 func (l *agentLink) refreshInfo(ctx context.Context) {
 	t := time.NewTicker(linkSyncEvery)
 	defer t.Stop()
 	for {
-		if info, err := l.dialer.info(ctx); err == nil {
+		if info, err := l.dialer.info(ctx); err == nil && len(info.Servers) > 0 {
 			l.info.Store(&info)
 		}
 		select {
