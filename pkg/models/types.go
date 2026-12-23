@@ -1708,7 +1708,12 @@ type HealthStatus struct {
 	// (SB_CLUSTER_INSECURE_SHARED_RING), so it could open the data plane's
 	// sealed data; otherwise empty (plans/managed-sandbox-plane.md 4a).
 	KeyRing string `json:"key_ring,omitempty"`
-	Version string `json:"version"`
+	// DataRingWrapping is a digest of the wrapping a remote node on
+	// Kubernetes starts its data ring from, when the operator manages it:
+	// the operator counts the nodes on a rewrap's new wrapping with it. It
+	// names no key; empty otherwise (plans/managed-sandbox-plane.md 4a.1).
+	DataRingWrapping string `json:"data_ring_wrapping,omitempty"`
+	Version          string `json:"version"`
 }
 
 type ExecRequest struct {

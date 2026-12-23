@@ -106,6 +106,19 @@ type DataRingSpec struct {
 	// that adds the token itself.
 	// +optional
 	VaultTokenSecret *corev1.LocalObjectReference `json:"vaultTokenSecret,omitempty"`
+	// RewrapGeneration, raised, rewraps the data ring under the key
+	// store's newest key version (plans/managed-sandbox-plane.md 4a.1).
+	// The operator runs one Job, under the workers' service account and
+	// with no Kubernetes API rights, that hands back the new file; the
+	// operator checks it is the same ring and writes it to
+	// wrappedKeySecret, keeping the old file as "wrapped.prev". The
+	// gateways and workers take it within one key re-check, with no
+	// restart. status.dataRing.rewrap shows how many have it: retire the
+	// old key version only when all of them do. The gateways and workers
+	// never rewrap the operator's file themselves.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	RewrapGeneration int64 `json:"rewrapGeneration,omitempty"`
 }
 
 // DataRingStatus names the data ring a remote cell started with.
@@ -118,9 +131,47 @@ type DataRingStatus struct {
 	// differs for a ring made again.
 	Fingerprint string `json:"fingerprint"`
 	// WrappingKey is what a wrapped ring is wrapped under: the provider,
-	// its key and, for Vault, the key versions.
+	// its key and, for Vault, the key versions. Once the cell has started
+	// it changes only through dataRing.rewrapGeneration: a Secret wrapped
+	// under anything else (a GitOps tool that put an old file back, say)
+	// is refused with the DataRing condition, and the nodes keep their
+	// file.
 	// +optional
 	WrappingKey string `json:"wrappingKey,omitempty"`
+	// Rewrap is the last rewrap dataRing.rewrapGeneration asked for.
+	// +optional
+	Rewrap *DataRingRewrapStatus `json:"rewrap,omitempty"`
+}
+
+// DataRingRewrapStatus is one rewrap of a remote cell's data ring.
+type DataRingRewrapStatus struct {
+	// Generation is the dataRing.rewrapGeneration it is for.
+	Generation int64 `json:"generation"`
+	// Phase is Running (the Job runs), Writing (the new file is checked
+	// and being written), Succeeded or Failed.
+	Phase string `json:"phase"`
+	// Job is the Job's name, in the workers' namespace.
+	// +optional
+	Job string `json:"job,omitempty"`
+	// SourceResourceVersion is wrappedKeySecret's resourceVersion when the
+	// Job started: the new file is written only over that version.
+	// +optional
+	SourceResourceVersion string `json:"sourceResourceVersion,omitempty"`
+	// WrappingKey is what the new file is wrapped under.
+	// +optional
+	WrappingKey string `json:"wrappingKey,omitempty"`
+	// Wrapping is a digest of the new file's wrapping, the one a gateway
+	// or worker shows on GET /health (data_ring_wrapping) once it has it.
+	// +optional
+	Wrapping string `json:"wrapping,omitempty"`
+	// Message says why a rewrap failed.
+	// +optional
+	Message string `json:"message,omitempty"`
+	// PodsUpdated of PodsTotal gateways and workers run on the new file.
+	// +optional
+	PodsUpdated int32 `json:"podsUpdated,omitempty"`
+	// +optional
+	PodsTotal int32 `json:"podsTotal,omitempty"`
 }
 
 // ControlOnlySpec shapes an orchestrator-only cell.

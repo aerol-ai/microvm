@@ -686,6 +686,27 @@ func TestOrchestratorPodSettings(t *testing.T) {
 		if !hasEnv(setup.Env, "SB_CREDENTIAL_KEY_CUSTODY") || !hasEnv(setup.Env, "SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH") {
 			t.Fatalf("remote %s setup lacks the data ring settings", what)
 		}
+		// Phase 4a.1: sandboxd's live view holds the ring's two ciphertext
+		// files, never the Vault token, and only sandboxd mounts it.
+		live := volumeNamed(p.Spec.Volumes, LiveRingVolume)
+		if live == nil || live.Secret == nil || live.Secret.SecretName != NodeDataRingSecret("prod") || live.Secret.Optional == nil || !*live.Secret.Optional ||
+			len(live.Secret.Items) != 2 || live.Secret.Items[0].Key != WrappedDataRingKey || live.Secret.Items[1].Key != WrappedDataRingPrevKey {
+			t.Fatalf("remote %s live ring volume = %+v", what, live)
+		}
+		var liveMount *corev1.VolumeMount
+		for i, m := range agent.VolumeMounts {
+			if m.Name == LiveRingVolume {
+				liveMount = &agent.VolumeMounts[i]
+			}
+		}
+		if liveMount == nil || !liveMount.ReadOnly || !has(p, "SB_CREDENTIAL_KEY_WRAPPED_SOURCE", liveRingDir+"/"+WrappedDataRingKey) {
+			t.Fatalf("remote %s agent live ring mount = %+v", what, liveMount)
+		}
+		for _, m := range setup.VolumeMounts {
+			if m.Name == LiveRingVolume {
+				t.Fatalf("remote %s setup mounts the live ring", what)
+			}
+		}
 	}
 	for _, p := range []*corev1.Pod{local, srv} {
 		if _, ok := env(p, AgentContainer, "SB_CREDENTIAL_KEY_CUSTODY"); ok || volumeNamed(p.Spec.Volumes, DataRingVolume) != nil {
@@ -705,6 +726,9 @@ func TestOrchestratorPodSettings(t *testing.T) {
 	}
 	if v := volumeNamed(lab.Spec.Volumes, DataRingVolume); v == nil || v.Secret.SecretName != NodeDataRingSecret("prod") || len(v.Secret.Items) != 1 || v.Secret.Items[0].Key != DataRingKey {
 		t.Fatalf("lab data ring volume = %+v", v)
+	}
+	if volumeNamed(lab.Spec.Volumes, LiveRingVolume) != nil {
+		t.Fatal("a lab worker got the live wrapped ring view")
 	}
 	if m := mounts(lab, lab.Spec.Containers, AgentContainer); m != nil {
 		t.Fatal("a lab worker's sandboxd container mounts the ring")

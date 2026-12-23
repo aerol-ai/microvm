@@ -325,6 +325,9 @@ spec:
         vaultTokenSecret:
           name: {{ . | quote }}
         {{- end }}
+        {{- with $remote.dataRing.rewrapGeneration }}
+        rewrapGeneration: {{ int64 . }}
+        {{- end }}
       {{- end }}
   {{- else if $controlOnly }}
   orchestrator:

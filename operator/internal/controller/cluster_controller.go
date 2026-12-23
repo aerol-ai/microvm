@@ -84,6 +84,9 @@ type ClusterReconciler struct {
 	// Forward opens a port-forward to a pod (portforward.go), for the
 	// operator's first API token in enterprise mode (operator_token.go).
 	Forward PortForwarder
+	// PodWrapping reads the data ring wrapping a gateway or worker shows
+	// on GET /health (rewrap.go); nil uses HTTP. Tests replace it.
+	PodWrapping func(context.Context, *corev1.Pod) (string, error)
 	// Now is the clock; tests replace it.
 	Now func() time.Time
 
@@ -112,6 +115,7 @@ func (r *ClusterReconciler) apiReader() client.Reader { return pastCache(r.Reade
 // +kubebuilder:rbac:groups=aerolvm.io,resources=aerolclusters/status;aerolnodes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=secrets;services;persistentvolumeclaims;configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;delete
 // Pod mode: each worker's gateway policy in the sandbox namespace (podmode.go).
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;create;update;delete
 // In enterprise mode only: the operator's first API token (operator_token.go).

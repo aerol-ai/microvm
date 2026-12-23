@@ -85,6 +85,11 @@ type dataRingSource struct {
 	id       v1.DataRingStatus
 	ring     map[string][]byte
 	keyStore map[string][]byte
+	// wire is what the wrapped file says about itself (ringwire); zero for
+	// a lab ring.
+	wire ringwire.Identity
+	// resourceVersion is wrappedKeySecret's.
+	resourceVersion string
 }
 
 // dataRingProvider is dataRing.provider with its default.
@@ -123,11 +128,18 @@ func (r *ClusterReconciler) readDataRing(ctx context.Context, c *v1.AerolCluster
 	if d == nil {
 		return r.readLabRing(ctx, c)
 	}
+	var rv string
 	get := func(name string) (map[string][]byte, error) {
 		var s corev1.Secret
-		err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, &s)
+		// Past the cache: right after a rewrap wrote wrappedKeySecret, a
+		// cached read could still show the old file and refuse it as a
+		// wrapping changed by hand (checkRingChange).
+		err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, &s)
 		if apierrors.IsNotFound(err) {
 			return nil, refuseRing("NoDataRing", "the data ring: %v", err)
+		}
+		if name == d.WrappedKeySecret.Name {
+			rv = s.ResourceVersion
 		}
 		return s.Data, err
 	}
@@ -155,6 +167,14 @@ func (r *ClusterReconciler) readDataRing(ctx context.Context, c *v1.AerolCluster
 		return dataRingSource{}, refuseRing("NoDataRing", "secret %s's ring is wrapped by %s, and orchestrator.remote.dataRing.provider is %s", d.WrappedKeySecret.Name, id.Provider, dataRingProvider(d))
 	}
 	ring := map[string][]byte{WrappedDataRingKey: raw}
+	// The wrapping before the last rewrap, for a node that cannot open the
+	// new one yet (sandboxd tries it second at start). Only the same ring:
+	// anything else is dropped, never passed on.
+	if prev := wrapped[WrappedDataRingPrevKey]; len(prev) > 0 {
+		if p, err := ringwire.Parse(prev); err == nil && p.Fingerprint == id.Fingerprint {
+			ring[WrappedDataRingPrevKey] = prev
+		}
+	}
 	if t := d.VaultTokenSecret; t != nil {
 		tok, err := get(t.Name)
 		if err != nil {
@@ -166,9 +186,11 @@ func (r *ClusterReconciler) readDataRing(ctx context.Context, c *v1.AerolCluster
 		ring[nodeVaultTokenKey] = tok[VaultTokenKey]
 	}
 	return dataRingSource{
-		id:       v1.DataRingStatus{Kind: ringWrapped, Fingerprint: id.Fingerprint, WrappingKey: id.WrappingKey()},
-		ring:     ring,
-		keyStore: keyStore,
+		id:              v1.DataRingStatus{Kind: ringWrapped, Fingerprint: id.Fingerprint, WrappingKey: id.WrappingKey()},
+		ring:            ring,
+		keyStore:        keyStore,
+		wire:            id,
+		resourceVersion: rv,
 	}, nil
 }
 
@@ -271,9 +293,10 @@ func ringStarted(c *v1.AerolCluster, nodes []v1.AerolNode) bool {
 
 // checkRingChange says whether cur may replace the ring the cell
 // recorded. Before the start, anything goes: no node holds a ring yet.
-// After it, only the same ring (a rewrap or a key rotation keeps the
-// fingerprint), or a new one the annotation names; never the lab's plain
-// ring in place of a wrapped one.
+// After it, only the same ring (a key rotation keeps the fingerprint)
+// under the same wrapping, or under the one a rewrap wrote (Phase 4a.1);
+// or a new ring the annotation names; never the lab's plain ring in place
+// of a wrapped one.
 func checkRingChange(c *v1.AerolCluster, cur v1.DataRingStatus, started bool) *ringRefusal {
 	rec := recordedRing(c)
 	switch {
@@ -282,6 +305,10 @@ func checkRingChange(c *v1.AerolCluster, cur v1.DataRingStatus, started bool) *r
 	case rec.Kind == ringWrapped && cur.Kind == ringInsecure:
 		return refuseRing("RingChanged", "the cell started with a wrapped data ring, and never moves to the lab's plain ring: the gateways and workers keep the ring they have; put orchestrator.remote.dataRing back")
 	case rec.Kind == cur.Kind && (rec.Fingerprint == "" || rec.Fingerprint == cur.Fingerprint):
+		if rec.Kind == ringWrapped && rec.WrappingKey != "" && cur.WrappingKey != rec.WrappingKey && !rewrapWrote(rec, cur.WrappingKey) {
+			return refuseRing("WrappingChanged", "the cell runs on its data ring wrapped under %s, and its Secret now holds it wrapped under %s: a wrapping changes only through orchestrator.remote.dataRing.rewrapGeneration, so the gateways and workers keep the file they have. Put back the file the operator wrote (a GitOps tool may have put an older one back), or raise rewrapGeneration",
+				rec.WrappingKey, orNone(cur.WrappingKey))
+		}
 		return nil
 	case cur.Fingerprint != "" && c.Annotations[AnnotationAcceptDataRing] == cur.Fingerprint:
 		return nil
@@ -302,6 +329,18 @@ func orUnknown(s string) string {
 		return "(fingerprint not recorded)"
 	}
 	return s
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "(nothing named)"
+	}
+	return s
+}
+
+// sameRingID: a and b name the same ring under the same wrapping.
+func sameRingID(a, b v1.DataRingStatus) bool {
+	return a.Kind == b.Kind && a.Fingerprint == b.Fingerprint && a.WrappingKey == b.WrappingKey
 }
 
 // syncDataRing gives a remote cell's nodes their data ring: it records
@@ -329,7 +368,7 @@ func (r *ClusterReconciler) syncDataRing(ctx context.Context, c *v1.AerolCluster
 	if f := checkRingChange(c, src.id, started); f != nil {
 		return f
 	}
-	if rec := c.Status.DataRing; rec == nil || *rec != src.id {
+	if rec := c.Status.DataRing; rec == nil || !sameRingID(*rec, src.id) {
 		switch {
 		case rec != nil && rec.Fingerprint != src.id.Fingerprint:
 			r.event(c, corev1.EventTypeWarning, "DataRingReplaced", fmt.Sprintf("the data ring is now %s (was %s)", src.id.Fingerprint, rec.Fingerprint))
@@ -337,6 +376,9 @@ func (r *ClusterReconciler) syncDataRing(ctx context.Context, c *v1.AerolCluster
 			r.event(c, corev1.EventTypeNormal, "DataRingRewrapped", fmt.Sprintf("the data ring is now wrapped under %s (was %s)", src.id.WrappingKey, rec.WrappingKey))
 		}
 		id := src.id
+		if rec != nil && rec.Fingerprint == id.Fingerprint {
+			id.Rewrap = rec.Rewrap
+		}
 		c.Status.DataRing = &id
 		// Recorded before any node Secret has it: a pod never holds a
 		// ring the cell has not recorded.
@@ -354,7 +396,8 @@ func (r *ClusterReconciler) syncDataRing(ctx context.Context, c *v1.AerolCluster
 			}
 		}
 	}
-	return nil
+	// After the node Secrets: a rewrap Job reads the ring from them.
+	return r.syncRewrap(ctx, c, src)
 }
 
 // nodeNamespaces are the namespaces a remote cell's nodes run in: the
@@ -395,11 +438,11 @@ func (r *ClusterReconciler) writeNodeSecret(ctx context.Context, c *v1.AerolClus
 	return err
 }
 
-func ownedCopy(s *corev1.Secret, c *v1.AerolCluster, from string) bool {
-	if s.Namespace == c.Namespace {
+func ownedCopy(s metav1.Object, c *v1.AerolCluster, from string) bool {
+	if s.GetNamespace() == c.Namespace {
 		return metav1.IsControlledBy(s, c)
 	}
-	return s.Annotations[AnnotationCopiedFrom] == from && s.Labels[LabelCluster] == c.Name
+	return s.GetAnnotations()[AnnotationCopiedFrom] == from && s.GetLabels()[LabelCluster] == c.Name
 }
 
 // isRefusal reports a *ringRefusal in err.

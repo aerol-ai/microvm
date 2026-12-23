@@ -7522,19 +7522,20 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 	}
 
 	return models.HealthStatus{
-		Status:          status,
-		Sandboxes:       live,
-		Docker:          dockerStatus,
-		Caddy:           caddyStatus,
-		Firecracker:     firecrackerStatus,
-		Wasm:            wasmStatus,
-		Isolate:         isolateStatus,
-		SSHGateway:      sshStatus,
-		ClusterTopology: clusterTopology,
-		ClusterNodes:    clusterNodes,
-		KeyCustody:      keyCustody,
-		KeyRing:         keyRing,
-		Version:         version.Version,
+		Status:           status,
+		Sandboxes:        live,
+		Docker:           dockerStatus,
+		Caddy:            caddyStatus,
+		Firecracker:      firecrackerStatus,
+		Wasm:             wasmStatus,
+		Isolate:          isolateStatus,
+		SSHGateway:       sshStatus,
+		ClusterTopology:  clusterTopology,
+		ClusterNodes:     clusterNodes,
+		KeyCustody:       keyCustody,
+		KeyRing:          keyRing,
+		DataRingWrapping: s.DataRingWrapping(),
+		Version:          version.Version,
 	}, nil
 }
 

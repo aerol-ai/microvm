@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -162,6 +163,64 @@ func TestOpenServerKey(t *testing.T) {
 	}
 	if bootNodeID(config.Config{NodeID: " n1 "}) != "n1" || bootNodeID(config.Config{}) != "standalone" {
 		t.Fatal("bootNodeID")
+	}
+}
+
+// Phase 4a.1 boot: a remote node on Kubernetes starts from the operator's
+// copy of its data ring, else from the wrapping before the last rewrap,
+// and with neither opening it does not start, naming the key.
+func TestOpenServerKeyFromTheOperatorsCopy(t *testing.T) {
+	ctx := context.Background()
+	fake, err := secrets.NewFakeKMS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _ := secrets.NewFakeKMS()
+	key, _ := secrets.NewServerKey()
+	mine, err := secrets.WrapServerKey(ctx, fake, key, "awskms", "alias/data-ring")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := secrets.WrapServerKey(ctx, other, key, "awskms", "alias/new-data-ring")
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(path string, f secrets.WrappedKeyFile) {
+		t.Helper()
+		raw, _ := json.Marshal(f)
+		if err := os.WriteFile(path, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "live", "wrapped")
+	if err := os.MkdirAll(filepath.Dir(src), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		SecretProvider: "awskms", SecretAWSkmsKeyID: "alias/data-ring", CredentialKeyCustody: "wrapped", EnableCluster: true,
+		CredentialEncryptionKeyPath: filepath.Join(dir, "credential_encryption.key"),
+		CredentialKeyWrappedPath:    filepath.Join(dir, "data-ring.wrapped"),
+		CredentialKeyWrappedSource:  src,
+		DBPath:                      filepath.Join(dir, "state.db"),
+	}
+	// setup's copy from the pod's start: a wrapping this node cannot open.
+	if err := secrets.WriteWrappedKeyFile(cfg.CredentialKeyWrappedPath, foreign); err != nil {
+		t.Fatal(err)
+	}
+	put(src, foreign)
+	put(secrets.ManagedRingPrev(src), mine)
+	var logs strings.Builder
+	c, err := openServerKey(ctx, cfg, fake, slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatalf("the previous wrapping did not start the node: %v", err)
+	}
+	if want, _ := secrets.NewCipherFromKey(key); c.CurrentKeyID() != want.CurrentKeyID() || !strings.Contains(logs.String(), "starting from the operator's copy") {
+		t.Fatalf("started on another key, or did not say so: %s", logs.String())
+	}
+	put(secrets.ManagedRingPrev(src), foreign)
+	if _, err := openServerKey(ctx, cfg, fake, nil); err == nil || !strings.Contains(err.Error(), "awskms alias/new-data-ring") || !strings.Contains(err.Error(), "opens from neither") {
+		t.Fatalf("neither opening = %v", err)
 	}
 }
 

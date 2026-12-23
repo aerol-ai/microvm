@@ -18,6 +18,7 @@ package ringwire
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,12 @@ const CheckLabel = "aerolvm-server-key-check/v1"
 // fingerprintLabel keeps a fingerprint from being the check value itself,
 // so the two are never confused in a status or a log line.
 const fingerprintLabel = "aerolvm-ring-fingerprint/v1\x00"
+
+// wrappingLabel starts Identity.Wrapping's digest.
+const wrappingLabel = "aerolvm-ring-wrapping/v1\x00"
+
+// shapeLabel starts Identity.Shape's digest.
+const shapeLabel = "aerolvm-ring-shape/v1\x00"
 
 // Wrapped-key tags the key stores put in front of what they wrap
 // (pkg/secrets route.go): Vault Transit's "vault:v3:..." and PKCS#11's
@@ -99,6 +106,16 @@ type Identity struct {
 	// Versions are the key-store versions the live keys are wrapped
 	// under, sorted, each once; empty for AWS KMS.
 	Versions []string
+	// Wrapping is a short digest of the live keys' wrapped bytes: the same
+	// for two copies of one wrapping, different after any rewrap, even one
+	// under the same AWS KMS key, whose name does not change. It names no
+	// key. A node shows it on GET /health, so the operator can count the
+	// nodes on a rewrap's new wrapping (Phase 4a.1).
+	Wrapping string
+	// Shape is a short digest of every key's id, state and check, retired
+	// ones too: a rewrap keeps it, and a rotation step changes it. The
+	// operator refuses a rewrap whose file has another shape.
+	Shape string
 }
 
 // WrappingKey is Provider, KeyRef and Versions as one string, for a status
@@ -157,18 +174,33 @@ func Parse(raw []byte) (Identity, error) {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
 	seen := map[string]bool{}
 	var versions []string
+	wrapping, shape := sha256.New(), sha256.New()
+	wrapping.Write([]byte(wrappingLabel))
+	shape.Write([]byte(shapeLabel))
 	for i, e := range entries {
 		if len(e.Check) != 16 || (i > 0 && e.ID == entries[i-1].ID) {
 			return Identity{}, fmt.Errorf("%w: ring key %d has no check, or its id twice", ErrNotARing, e.ID)
 		}
+		var n [8]byte
+		binary.BigEndian.PutUint32(n[:4], e.ID)
+		binary.BigEndian.PutUint32(n[4:], uint32(len(e.State)))
+		shape.Write(n[:])
+		shape.Write([]byte(e.State))
+		shape.Write(e.Check)
 		if e.State == retired {
 			continue
 		}
+		binary.BigEndian.PutUint32(n[4:], uint32(len(e.Wrapped)))
+		wrapping.Write(n[:])
+		wrapping.Write(e.Wrapped)
 		if v := KeyVersion(e.Wrapped); v != "" && !seen[v] {
 			seen[v] = true
 			versions = append(versions, v)
 		}
 	}
 	sort.Strings(versions)
-	return Identity{Fingerprint: Fingerprint(entries[0].Check), Provider: f.Provider, KeyRef: f.KeyRef, Versions: versions}, nil
+	return Identity{
+		Fingerprint: Fingerprint(entries[0].Check), Provider: f.Provider, KeyRef: f.KeyRef, Versions: versions,
+		Wrapping: hex.EncodeToString(wrapping.Sum(nil)[:8]), Shape: hex.EncodeToString(shape.Sum(nil)[:8]),
+	}, nil
 }

@@ -140,6 +140,13 @@ func ReadWrappedKeyFile(path string) (WrappedKeyFile, error) {
 	if err != nil {
 		return WrappedKeyFile{}, fmt.Errorf("read wrapped server key: %w", err)
 	}
+	return ParseWrappedKeyFile(raw, path)
+}
+
+// ParseWrappedKeyFile is ReadWrappedKeyFile's check of the file's bytes,
+// for bytes that come from elsewhere than a key file of this node: an
+// operator's Secret, a rewrap Job's answer. name names them in errors.
+func ParseWrappedKeyFile(raw []byte, path string) (WrappedKeyFile, error) {
 	var f WrappedKeyFile
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return WrappedKeyFile{}, fmt.Errorf("wrapped server key %s is not valid JSON: %w", path, err)
