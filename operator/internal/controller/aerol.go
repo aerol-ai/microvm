@@ -40,6 +40,10 @@ var _ AerolAPI = (*aerolapi.Client)(nil)
 type Credentials struct {
 	Token    string
 	Fallback string
+	// CABundle (PEM) is what a remote cell's API is trusted by
+	// (orchestrator.remote.caBundleSecret); empty: the system roots. A
+	// string, so Credentials stay comparable.
+	CABundle string
 }
 
 // APIFactory makes the admin API client for one cluster, from its API
@@ -50,5 +54,8 @@ type APIFactory func(baseURL string, cred Credentials) AerolAPI
 func DefaultAPIFactory(baseURL string, cred Credentials) AerolAPI {
 	c := aerolapi.New(baseURL, cred.Token)
 	c.Fallback = cred.Fallback
+	if cred.CABundle != "" {
+		c.TrustOnly([]byte(cred.CABundle))
+	}
 	return c
 }

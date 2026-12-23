@@ -50,6 +50,10 @@
 #   AEROL_K8S_GO_IMAGE=<ref> ...   # the golang image that builds sandboxd
 #                                  # (default golang:1.26; CI pins it to a
 #                                  # digest)
+#   AEROL_K8S_BUILD_ONLY=1 ...     # build the images and stop: no kind
+#                                  # cluster, no install (the BYOC lab,
+#                                  # integration-tests/byoc-lab, loads them
+#                                  # into two clusters of its own)
 #
 # Needs Docker, kind, kubectl and Helm 3.8 or later (HELM names another).
 # sandboxd links glibc, so it is compiled in a golang container; toolboxd, the
@@ -185,6 +189,10 @@ if [[ "$edge" == 1 ]]; then
 fi
 [[ "$mode" == cluster ]] && images="$images,aerolvm-operator"
 scripts/build-images.sh --dist "$dist" --version "$tag" --platforms "linux/$arch" --images "$images"
+if [[ "${AEROL_K8S_BUILD_ONLY:-0}" == 1 ]]; then
+  echo "k8s-dev: built $(printf "ghcr.io/aerol-ai/%s:$tag " ${images//,/ })" >&2
+  exit 0
+fi
 
 if ! kind get clusters 2>/dev/null | grep -qx "$cluster"; then
   if [[ "$mode" == cluster ]]; then

@@ -177,6 +177,8 @@ type gossipNode struct {
 	// rejoinInFlight keeps a slow rejoin (serial dials, TCP timeouts to a
 	// vanished host) off the refresh loop and stops attempts from stacking.
 	rejoinInFlight atomic.Bool
+	// linkMembers is gossipSetupConfig.LinkMembers.
+	linkMembers func() []Member
 	// refreshDone closes once the refresh loop has returned. Cancelling
 	// stopRefresh alone does not prove the loop is idle: a tick already
 	// selected can still rewrite the index afterwards. Nil when no loop runs.
@@ -305,7 +307,14 @@ func (i *gossipMemberIndex) controlPlaneSnapshot() []Member {
 }
 
 func (i *gossipMemberIndex) upsert(m Member) {
-	if i == nil || m.NodeID == "" {
+	i.upsertAll([]Member{m})
+}
+
+// upsertAll puts ms in the index with one rebuild. Each rebuild walks the
+// whole index, so a gateway's first report of 2,000 workers took ~0.6 s
+// one upsert at a time and ~2 ms in one (BYOC M1 review, core P3 1).
+func (i *gossipMemberIndex) upsertAll(ms []Member) {
+	if i == nil || len(ms) == 0 {
 		return
 	}
 	now := time.Now().UnixNano()
@@ -313,14 +322,25 @@ func (i *gossipMemberIndex) upsert(m Member) {
 	if i.seen == nil {
 		i.seen = make(map[string]int64)
 	}
-	if !i.keep(m.NodeID) {
-		delete(i.members, m.NodeID)
-		delete(i.seen, m.NodeID)
-	} else {
+	put := false
+	for _, m := range ms {
+		if m.NodeID == "" {
+			continue
+		}
+		put = true
+		if !i.keep(m.NodeID) {
+			delete(i.members, m.NodeID)
+			delete(i.seen, m.NodeID)
+			continue
+		}
 		if m.Alive {
 			i.seen[m.NodeID] = now
 		}
 		i.members[m.NodeID] = m
+	}
+	if !put {
+		i.mu.Unlock()
+		return
 	}
 	i.rebuildControlPlaneLocked()
 	i.recordFeatureFloorLocked()
@@ -598,6 +618,11 @@ type gossipSetupConfig struct {
 	Denied func(string) bool
 	// DenyHits counts and logs those refusals.
 	DenyHits *denyHitRecorder
+	// LinkMembers lists the data-plane nodes an orchestrator node knows
+	// only from gateway reports (link_wire.go); nil off the link. Each
+	// refresh merges them into the index, and a gossip member with the
+	// same id wins.
+	LinkMembers func() []Member
 }
 
 // testTuneMemberlist is set only by this package's TestMain, to shorten
@@ -729,6 +754,7 @@ func setupGossip(cfg gossipSetupConfig, admitter *capacity.Admitter, logger *slo
 		peerCache:          newGossipPeerCache(cfg.PeerCacheDir),
 		memberCache:        newGossipMemberCache(cfg.PeerCacheDir),
 		selfGossipAddr:     selfGossipAddr,
+		linkMembers:        cfg.LinkMembers,
 	}
 	// Loaded but deliberately not dialled here: setupGossip is on the boot
 	// path, and a stale entry whose host is gone costs a full TCP timeout.
@@ -922,7 +948,53 @@ func (g *gossipNode) refreshMemberIndex() {
 	if index == nil {
 		return
 	}
-	index.replace(g.scanMembers())
+	members := g.scanMembers()
+	if g.linkMembers != nil {
+		members = mergeLinkMembers(members, g.linkMembers())
+	}
+	index.replace(members)
+}
+
+// mergeLinkMembers appends the link members gossip does not hold. Gossip
+// wins: a gateway report must never replace an orchestrator node's entry.
+func mergeLinkMembers(gossip, link []Member) []Member {
+	if len(link) == 0 {
+		return gossip
+	}
+	seen := make(map[string]struct{}, len(gossip))
+	for _, m := range gossip {
+		seen[m.NodeID] = struct{}{}
+	}
+	for _, m := range link {
+		if _, ok := seen[m.NodeID]; !ok {
+			gossip = append(gossip, m)
+		}
+	}
+	return gossip
+}
+
+// upsertLinkMember puts one link member in the index at once, unless
+// gossip holds that id. The next refresh settles any race with a gossip
+// join.
+func (g *gossipNode) upsertLinkMember(m Member) {
+	g.upsertLinkMembers([]Member{m})
+}
+
+// upsertLinkMembers is upsertLinkMember for a whole report, with one
+// index rebuild.
+func (g *gossipNode) upsertLinkMembers(ms []Member) {
+	index := g.currentMemberIndex()
+	if index == nil {
+		return
+	}
+	put := make([]Member, 0, len(ms))
+	for _, m := range ms {
+		if cur, ok := index.get(m.NodeID); ok && !isLinkInternalURL(cur.InternalURL) {
+			continue
+		}
+		put = append(put, m)
+	}
+	index.upsertAll(put)
 }
 
 func (g *gossipNode) currentMemberIndex() *gossipMemberIndex {

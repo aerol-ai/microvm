@@ -143,6 +143,12 @@ type capacityLeaseCache struct {
 	// covers. Never nil after newCapacityLeaseCache; New shares it with the
 	// FSM, which records into it.
 	unreported *unreportedLoad
+	// pushEpoch names this cache's unreported-load counter in the marks a
+	// pushing node gets back (capacity_push.go). Set once, never changed.
+	pushEpoch string
+	// pushSeen is the newest push taken from each pushing node's process
+	// (pushOrder). Guarded by mu.
+	pushSeen map[string]pushPos
 
 	// onDemand / onDemandFailed are the leader's on-demand fetches in
 	// progress and when each worker's last one failed
@@ -170,6 +176,7 @@ func newCapacityLeaseCache(selfID string, admitter *capacity.Admitter, interval 
 		lastAttempt: make(map[string]time.Time),
 		slowPeers:   make(map[string]bool),
 		unreported:  newUnreportedLoad(),
+		pushEpoch:   newPushEpoch(),
 	}
 }
 
@@ -346,22 +353,47 @@ func (c *capacityLeaseCache) SetLocalSnapshotFormatProvider(fn func() string) {
 // setReported stores a snapshot requested after mark and drops the unreported
 // load it now shows. Callers take mark before the request goes out.
 func (c *capacityLeaseCache) setReported(nodeID string, snap capacity.Snapshot, updated time.Time, mark uint64) {
+	c.putReported(nodeID, snap, updated, mark, true, nil)
+}
+
+// putReported stores a snapshot. A marked one keeps the mark order and
+// clears the unreported load up to mark; an unmarked one replaces the
+// lease and clears nothing (setReportedUnmarked). admit, when set, runs
+// under the same lock as the write and can refuse it, so no other store
+// lands between the check and the write (takePush's push order).
+func (c *capacityLeaseCache) putReported(nodeID string, snap capacity.Snapshot, updated time.Time, mark uint64, marked bool, admit func() bool) bool {
 	if c == nil || nodeID == "" {
-		return
+		return false
 	}
 	c.mu.Lock()
+	if admit != nil && !admit() {
+		c.mu.Unlock()
+		return false
+	}
 	if c.leases == nil {
 		c.leases = make(map[string]capacityLease)
 	}
 	// Our own lease is refreshed by every placement call at once, so two
 	// reads of the admitter can finish out of order. Storing the older one
 	// last would put back a snapshot that misses load the newer one cleared.
-	if cur, ok := c.leases[nodeID]; !ok || mark >= cur.mark {
+	if cur, ok := c.leases[nodeID]; !marked || !ok || mark >= cur.mark {
 		c.leases[nodeID] = capacityLease{snapshot: snap, updated: updated, mark: mark}
 	}
 	c.mu.Unlock()
 	c.zones.recordFact(nodeID, nodeFact{zone: memberZone(Member{Capacity: snap}), leaseFile: snap.OwnershipLeaseFile})
-	c.unreported.reported(nodeID, mark)
+	if marked {
+		c.unreported.reported(nodeID, mark)
+	}
+	return true
+}
+
+// setReportedUnmarked stores a pushed snapshot that covers no mark this
+// server handed out (takePush): it clears no unreported load, and it
+// replaces the lease whatever mark that holds. setReported's order check
+// is for reads of one node that can finish out of order (this server's
+// own lease, pulls); a node's first push is simply its newest snapshot.
+func (c *capacityLeaseCache) setReportedUnmarked(nodeID string, snap capacity.Snapshot, updated time.Time) {
+	c.putReported(nodeID, snap, updated, 0, false, nil)
 }
 
 // forgetNode drops what this server kept about nodeID for its failover
@@ -566,6 +598,11 @@ func (c *capacityLeaseCache) retain(live map[string]struct{}) int {
 			delete(c.slowPeers, id)
 		}
 	}
+	for id := range c.pushSeen {
+		if _, ok := live[id]; !ok {
+			delete(c.pushSeen, id)
+		}
+	}
 	return dropped
 }
 
@@ -654,7 +691,8 @@ func (c *Cluster) refreshCapacityLeases(ctx context.Context) {
 			continue
 		}
 		live[m.NodeID] = struct{}{}
-		if m.NodeID == c.nodeID || !m.Alive || !CanOwnSandboxRole(m.Role) || m.InternalURL == "" {
+		// A node behind the link pushes its own (capacity_push.go).
+		if m.NodeID == c.nodeID || !m.Alive || !CanOwnSandboxRole(m.Role) || m.InternalURL == "" || !pullsCapacity(m) {
 			continue
 		}
 		// Peers in backoff are skipped entirely this tick. A dead endpoint
@@ -983,7 +1021,7 @@ func fetchCapacitySnapshot(ctx context.Context, client *http.Client, endpoint, p
 	}
 	req.Header.Set("Accept", "application/json")
 	if patToken != "" {
-		req.Header.Set("Authorization", "Bearer "+patToken)
+		setPeerPAT(req, patToken)
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {
