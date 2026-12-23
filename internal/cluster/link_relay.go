@@ -254,7 +254,24 @@ func (d *linkRelayDialer) dialNode(ctx context.Context, nodeID string) (net.Conn
 			break
 		}
 	}
+	if ctx.Err() == nil {
+		// No gateway reaches it: the route is stale (the worker left).
+		d.forget(nodeID)
+	}
 	return nil, fmt.Errorf("cluster link: no gateway could reach %s: %w", nodeID, errors.Join(errs...))
+}
+
+// forget drops nodeID's route. via only shrank when a gateway went, so
+// every worker an autoscaler ever replaced kept an entry (BYOC M1 review,
+// core P3 7); now a node's route goes when it is deleted
+// (Cluster.dropLinkPeer) or no gateway reaches it.
+func (d *linkRelayDialer) forget(nodeID string) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	delete(d.via, nodeID)
+	d.mu.Unlock()
 }
 
 // gatewayGone forgets the routes through gw and returns the nodes that

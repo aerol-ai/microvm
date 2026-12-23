@@ -36,6 +36,42 @@ func TestLinkRelayToSelfDialsTheListenAddress(t *testing.T) {
 	}
 }
 
+// TestLinkRelayRouteGoesWithTheNode: a relay route is forgotten when no
+// gateway reaches the node, or when the node is deleted, but not when the
+// caller gave up (BYOC M1 review, core P3 7).
+func TestLinkRelayRouteGoesWithTheNode(t *testing.T) {
+	open := &fakeLinkOpener{linked: []string{"gw-1", "gw-2"}, err: &LinkRefusedError{Reason: "unknown node"}}
+	d := newLinkRelayDialer(open)
+	route := func(id string) string {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.via[id]
+	}
+	d.via["w-gone"], d.via["w-busy"], d.via["w-deleted"] = "gw-1", "gw-1", "gw-2"
+
+	if _, err := d.dialNode(context.Background(), "w-gone"); err == nil {
+		t.Fatal("a relay no gateway can make worked")
+	}
+	if route("w-gone") != "" {
+		t.Fatal("the route of a node no gateway reaches was kept")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := d.dialNode(ctx, "w-busy"); err == nil {
+		t.Fatal("a cancelled relay worked")
+	}
+	if route("w-busy") != "gw-1" {
+		t.Fatal("a cancelled call dropped the route")
+	}
+
+	c := &Cluster{link: &orchestratorLink{server: &LinkServer{reg: newLinkRegistry()}, relay: d}}
+	c.dropLinkPeer("w-deleted")
+	if route("w-deleted") != "" || route("w-busy") != "gw-1" {
+		t.Fatalf("after the delete: routes %v", d.via)
+	}
+	(*linkRelayDialer)(nil).forget("w-1") // no relay dialer: a no-op
+}
+
 // TestLinkAnyReportMakesTheCellHeard pins a known gap (BYOC M1 review,
 // core P3 10; closed by Phase 3's per-node brake): the witness keeps one
 // clock for the whole cell, so a report that names no worker still makes

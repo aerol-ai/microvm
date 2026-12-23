@@ -220,10 +220,12 @@ func (c *Cluster) linkInfo() LinkInfo {
 
 // dropLinkPeer ends a deleted node's link sessions to this node at once,
 // where the deny is applied; the other orchestrator nodes end theirs at
-// the gateway's next sync (LinkServer.recheck).
+// the gateway's next sync (LinkServer.recheck). It forgets the node's
+// relay route too; elsewhere it goes at the first relay that fails.
 func (c *Cluster) dropLinkPeer(nodeID string) {
 	if c.link != nil {
 		c.link.server.DropPeer(nodeID)
+		c.link.relay.forget(nodeID)
 	}
 }
 
