@@ -292,7 +292,7 @@ func (c *Cluster) forwardToLeaderJSON(ctx context.Context, what, path string, in
 	httpReq.Header.Set("Content-Type", "application/json")
 	SetPeerNodeIDHeader(httpReq, c.nodeID)
 	if c.patToken != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+c.patToken)
+		setPeerPAT(httpReq, c.patToken)
 	}
 	resp, err := DoPeer(c.ClientForPeer(leader), httpReq)
 	if err != nil {

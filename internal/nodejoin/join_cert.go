@@ -112,6 +112,13 @@ func (j *Joiner) runByCert(ctx context.Context, o JoinOptions) (JoinResult, erro
 				return JoinResult{}, fmt.Errorf("%s; %s", c.Detail, c.Fix)
 			}
 		}
+		nodeRole := o.Address.NodeRole
+		if nodeRole == "" {
+			nodeRole = role
+		}
+		if c := rj.peersCheck(nodeRole, env); c.Status == StatusFail {
+			return JoinResult{}, fmt.Errorf("%s; %s", c.Detail, c.Fix)
+		}
 	} else {
 		closeListeners, err := dialBackListeners(j.Host, rolePorts(role, false))
 		if err != nil {

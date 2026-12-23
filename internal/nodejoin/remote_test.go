@@ -86,11 +86,11 @@ func TestJoinRemoteGateway(t *testing.T) {
 }
 
 // A worker whose settings already say remote: no flag needed, its own key
-// from sandboxd.env, no orchestrator file, and no peers when none is given.
+// and peers from sandboxd.env, and no orchestrator file.
 func TestJoinRemoteWorkerFromSettings(t *testing.T) {
 	r := remoteRig(t)
 	f, _ := os.OpenFile(r.paths.EnvFile, os.O_APPEND|os.O_WRONLY, 0)
-	_, _ = f.WriteString("SB_CLUSTER_ORCHESTRATOR=remote\nSB_GOSSIP_SECRET_KEY=" + dataPlaneKey + "\n")
+	_, _ = f.WriteString("SB_CLUSTER_ORCHESTRATOR=remote\nSB_GOSSIP_SECRET_KEY=" + dataPlaneKey + "\nSB_BOOTSTRAP_PEERS=10.0.0.6:7001\n")
 	_ = f.Close()
 	if _, err := r.run(t, JoinOptions{Token: r.srv.token(cluster.JoinRoleWorker)}); err != nil {
 		t.Fatalf("remote worker join: %v\n%s", err, r.out.String())
@@ -102,13 +102,12 @@ func TestJoinRemoteWorkerFromSettings(t *testing.T) {
 	if exists(r.paths.orchestratorFilePath()) || r.srv.remoteCalls != 2 {
 		t.Fatalf("a worker got an orchestrator file, or the join was not remote (%d)", r.srv.remoteCalls)
 	}
-	// The first node of a data plane has no peer: sandboxd must still
-	// start on what the join wrote (BYOC M1 review P2-W2).
+	// sandboxd must start on what the join wrote (BYOC M1 review P2-W2).
 	cfg, err := loadWrittenConfig(t, r)
 	if err != nil {
 		t.Fatalf("sandboxd would not start on what the join wrote: %v", err)
 	}
-	if !cfg.OrchestratorRemote() || !cfg.IsWorker() || len(cfg.BootstrapPeers) != 0 {
+	if !cfg.OrchestratorRemote() || !cfg.IsWorker() || len(cfg.BootstrapPeers) != 1 {
 		t.Fatalf("loaded: remote %v, worker %v, peers %v", cfg.OrchestratorRemote(), cfg.IsWorker(), cfg.BootstrapPeers)
 	}
 	assertKeptDataRing(t, r)
@@ -143,7 +142,9 @@ func TestJoinRemoteNeedsItsDataRing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := remoteRig(t)
 			tc.setup(r)
-			if _, err := r.run(t, JoinOptions{Token: r.srv.token(cluster.JoinRoleWorker), Remote: true, GossipKey: dataPlaneKey}); !errors.Is(err, ErrPreflight) || !strings.Contains(r.out.String(), tc.want) {
+			// A worker with a peer (peersCheck), so only the ring is missing.
+			peers := []string{"10.0.0.6:7001"}
+			if _, err := r.run(t, JoinOptions{Token: r.srv.token(cluster.JoinRoleWorker), Remote: true, GossipKey: dataPlaneKey, Peers: peers}); !errors.Is(err, ErrPreflight) || !strings.Contains(r.out.String(), tc.want) {
 				t.Fatalf("token join = %v\n%s", err, r.out.String())
 			}
 			if exists(r.paths.ClusterEnv) || r.srv.remoteCalls != 1 {
@@ -151,7 +152,7 @@ func TestJoinRemoteNeedsItsDataRing(t *testing.T) {
 			}
 			r.host.notRoot = true
 			writeExternalCATLS(t, r, "pod-w1", cluster.JoinRoleWorker)
-			if _, err := r.run(t, JoinOptions{ByCertificate: true, FilesOnly: true, Remote: true, GossipKey: dataPlaneKey}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := r.run(t, JoinOptions{ByCertificate: true, FilesOnly: true, Remote: true, GossipKey: dataPlaneKey, Peers: peers}); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("cert join = %v", err)
 			}
 			if exists(r.paths.ClusterEnv) {
@@ -160,7 +161,7 @@ func TestJoinRemoteNeedsItsDataRing(t *testing.T) {
 			f, _ := os.OpenFile(r.paths.EnvFile, os.O_APPEND|os.O_WRONLY, 0)
 			_, _ = f.WriteString("SB_CLUSTER_INSECURE_CREDENTIALS=true\n")
 			_ = f.Close()
-			if _, err := r.run(t, JoinOptions{ByCertificate: true, FilesOnly: true, Remote: true, GossipKey: dataPlaneKey}); err != nil {
+			if _, err := r.run(t, JoinOptions{ByCertificate: true, FilesOnly: true, Remote: true, GossipKey: dataPlaneKey, Peers: peers}); err != nil {
 				t.Fatalf("lab opt-out cert join = %v", err)
 			}
 		})
@@ -209,7 +210,7 @@ func loadWrittenConfig(t *testing.T, r *joinRig) (config.Config, error) {
 func TestJoinRemoteWaitsForTheOrchestrator(t *testing.T) {
 	r := remoteRig(t)
 	r.host.onRestart = func() { r.api.setMembers(localMember{NodeID: "node-a", Alive: true}) }
-	_, err := r.run(t, JoinOptions{Token: r.srv.token(cluster.JoinRoleWorker), Remote: true, GossipKey: dataPlaneKey, WaitTimeout: 100 * time.Millisecond})
+	_, err := r.run(t, JoinOptions{Token: r.srv.token(cluster.JoinRoleWorker), Remote: true, GossipKey: dataPlaneKey, Peers: []string{"10.0.0.6:7001"}, WaitTimeout: 100 * time.Millisecond})
 	if err == nil || !strings.Contains(err.Error(), "the orchestrator does not list node-a yet") || !strings.Contains(err.Error(), "own gossip") {
 		t.Fatalf("join with no orchestrator in view = %v", err)
 	}
@@ -253,6 +254,10 @@ func TestJoinRemoteRefusals(t *testing.T) {
 			wantErr: "--peers wants host:port"},
 		{name: "no gossip key anywhere", o: JoinOptions{Remote: true}, role: cluster.JoinRoleWorker,
 			wantErr: ErrPreflight.Error(), wantOut: "openssl rand -base64 32"},
+		// A remote worker finds its gateways through gossip alone, so with
+		// no peer it would start and never reach the cell (review r2).
+		{name: "a worker with no peers", o: JoinOptions{Remote: true, GossipKey: dataPlaneKey}, role: cluster.JoinRoleWorker,
+			wantErr: ErrPreflight.Error(), wantOut: "give --peers"},
 		{name: "a gateway with no endpoints and no file", o: JoinOptions{Remote: true, GossipKey: dataPlaneKey}, role: cluster.JoinRoleIngress,
 			setup: func(r *joinRig) { r.srv.linkEndpoints = nil }, wantErr: "no SB_CLUSTER_ORCHESTRATOR_FILE"},
 		{name: "bad endpoints in the answer", o: JoinOptions{Remote: true, GossipKey: dataPlaneKey}, role: cluster.JoinRoleIngress,
@@ -310,6 +315,32 @@ func TestJoinRemoteByCertificate(t *testing.T) {
 		t.Fatalf("cluster.env = %v, remote calls %d", env, r.srv.remoteCalls)
 	}
 	assertKeptDataRing(t, r)
+}
+
+// A worker token joined as worker,ingress makes a gateway too, which may
+// be its data plane's first node: no peers needed.
+func TestJoinRemoteHybridGatewayNeedsNoPeers(t *testing.T) {
+	r := remoteRig(t)
+	if _, err := r.run(t, JoinOptions{Token: r.srv.token(cluster.JoinRoleWorker), Remote: true, GossipKey: dataPlaneKey, Address: AddressOptions{NodeRole: "worker,ingress"}}); err != nil {
+		t.Fatalf("remote worker,ingress join with no peers: %v\n%s", err, r.out.String())
+	}
+	if !strings.Contains(r.out.String(), "a gateway may be its data plane's first node") {
+		t.Fatalf("output:\n%s", r.out.String())
+	}
+}
+
+// A remote worker's cert join needs peers too: it finds its gateways
+// through gossip alone (BYOC M1 review r2).
+func TestJoinRemoteWorkerByCertificateNeedsPeers(t *testing.T) {
+	r := remoteRig(t)
+	r.host.notRoot = true
+	writeExternalCATLS(t, r, "pod-w1", cluster.JoinRoleWorker)
+	if _, err := r.run(t, JoinOptions{ByCertificate: true, FilesOnly: true, Remote: true, GossipKey: dataPlaneKey}); err == nil || !strings.Contains(err.Error(), "give --peers") || r.srv.remoteCalls != 0 {
+		t.Fatalf("remote worker cert join with no peers = %v (remote calls %d)", err, r.srv.remoteCalls)
+	}
+	if _, err := r.run(t, JoinOptions{ByCertificate: true, FilesOnly: true, Remote: true, GossipKey: dataPlaneKey, Peers: []string{"10.0.0.6:7001"}}); err != nil {
+		t.Fatalf("remote worker cert join with peers: %v", err)
+	}
 }
 
 func TestPreflightRemote(t *testing.T) {

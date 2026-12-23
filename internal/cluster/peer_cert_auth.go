@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
@@ -36,6 +37,21 @@ import (
 // the join answer that leaves the PAT out, because an older peer would
 // refuse every call such a node makes.
 const peerCertAuthFSMOpsVersion = 15
+
+// setPeerPAT puts the operator PAT on a peer call as its bearer, unless
+// the call goes to a link address: a node behind the link runs in the
+// customer's network, and the PAT is this cell's fleet admin credential.
+// Such a node runs a build with the link, so it takes a cert-only call as
+// node:<id>, the same caller the PAT made. Every peer call that sends the
+// PAT goes through here (TestPeerPATOnlyThroughOneHelper); the rollout
+// steps, decommission moves and upgrade pre-steps sent it to remote
+// workers before (BYOC M1 review N2).
+func setPeerPAT(req *http.Request, pat string) {
+	if pat == "" || req == nil || req.URL == nil || strings.HasSuffix(req.URL.Hostname(), linkHostSuffix) {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+pat)
+}
 
 // Headers for a forward of a request this node accepted from a local tool
 // with its node-local token (pkg/api): that token means nothing on the

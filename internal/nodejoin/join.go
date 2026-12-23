@@ -148,6 +148,13 @@ func (j *Joiner) Run(ctx context.Context, o JoinOptions) (JoinResult, error) {
 	report.add(remote.checks...)
 	if rj.on {
 		report.add(rj.gossipKeyCheck(env), dataRingCheck(env))
+		if role != "" {
+			nodeRole := o.Address.NodeRole
+			if nodeRole == "" {
+				nodeRole = role
+			}
+			report.add(rj.peersCheck(nodeRole, env))
+		}
 	}
 	if remote.disc != nil {
 		report.add(j.stateCheck(env, nodeID, remote.disc))

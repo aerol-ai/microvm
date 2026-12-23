@@ -136,7 +136,7 @@ func (c *Cluster) AuthoritativeNodeStorageRetirements(ctx context.Context) ([]No
 	}
 	SetPeerNodeIDHeader(req, c.nodeID)
 	if c.patToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.patToken)
+		setPeerPAT(req, c.patToken)
 	}
 	resp, err := DoPeer(c.ClientForPeer(leader), req)
 	if err != nil {

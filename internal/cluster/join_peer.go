@@ -141,7 +141,7 @@ func postPeerJSON(ctx context.Context, client *http.Client, endpoint, selfID, pa
 	req.Header.Set("Content-Type", "application/json")
 	SetPeerNodeIDHeader(req, selfID)
 	if pat != "" {
-		req.Header.Set("Authorization", "Bearer "+pat)
+		setPeerPAT(req, pat)
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {

@@ -1862,13 +1862,15 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 // every call that tried it first (Phase 3 zone-loss drill). An error after
 // the request went out stays final: the server may have applied it.
 //
-// A link refusal counts too: the status line is the first thing read on a
-// link stream, before the TLS handshake ends, so no request byte has gone
-// (link_entry.go).
+// A link refusal counts too, and so does a link stream closed before its
+// status line came: the status line is the first thing read on a link
+// stream, before the TLS handshake ends, so no request byte has gone
+// (link_entry.go, linkStatusError).
 func neverReachedPeer(err error) bool {
 	var op *net.OpError
 	var refused *LinkRefusedError
-	return (errors.As(err, &op) && op.Op == "dial") || errors.As(err, &refused)
+	var status *linkStatusError
+	return (errors.As(err, &op) && op.Op == "dial") || errors.As(err, &refused) || errors.As(err, &status)
 }
 
 func (a *Agent) tryControlPlaneMember(ctx context.Context, m Member, method, publicPath, internalPath string, body []byte, out any) error {
@@ -1976,7 +1978,7 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 	}
 	SetPeerNodeIDHeader(req, a.nodeID)
 	if a.patToken != "" {
-		req.Header.Set("Authorization", "Bearer "+a.patToken)
+		setPeerPAT(req, a.patToken)
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {

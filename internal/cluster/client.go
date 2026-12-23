@@ -1501,7 +1501,7 @@ func (c *Cluster) doLeaderLifecycle(ctx context.Context, client *http.Client, en
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if c.patToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.patToken)
+		setPeerPAT(req, c.patToken)
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {
@@ -2070,7 +2070,7 @@ func (c *Cluster) doLeaderApply(ctx context.Context, client *http.Client, endpoi
 	req.Header.Set("Content-Type", "application/octet-stream")
 	SetPeerNodeIDHeader(req, c.nodeID)
 	if c.patToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.patToken)
+		setPeerPAT(req, c.patToken)
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {
@@ -2378,7 +2378,7 @@ func (c *Cluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string
 	req.Header.Set("Content-Type", "application/json")
 	SetPeerNodeIDHeader(req, c.nodeID)
 	if c.patToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.patToken)
+		setPeerPAT(req, c.patToken)
 	}
 	resp, err := DoPeer(c.ClientForPeer(leader), req)
 	if err != nil {
