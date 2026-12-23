@@ -39,7 +39,7 @@ From the release that adds them, each release also has three files signed with t
 - `release-images.json` lists the digest of each Kubernetes image in the release.
 - `release-images.json.sig` is the signature of `release-images.json`.
 
-Nodes check `checksums.txt.sig` before an upgrade. The Kubernetes operator checks `release-images.json.sig` before it runs an image. Both use the public keys in `internal/rootswap/release-keys.pub`. A signature file holds one ed25519 signature of the file's exact bytes, in base64.
+Nodes check `checksums.txt.sig` before an upgrade. `install.sh` checks it too, when the host has OpenSSL 3 or later: a bad signature stops the install. With no signature to check (an older release) or no OpenSSL 3, it prints a warning and checks each file against `checksums.txt` alone. The Kubernetes operator checks `release-images.json.sig` before it runs an image. Both use the public keys in `internal/rootswap/release-keys.pub`. A signature file holds one ed25519 signature of the file's exact bytes, in base64.
 
 To check them by hand, you need OpenSSL 3.0 or later. The `openssl` that comes with macOS is LibreSSL, which cannot do this, so use Homebrew's `openssl@3`. Take the public keys from the release tag in a clone of the repository, not from the download mirror:
 

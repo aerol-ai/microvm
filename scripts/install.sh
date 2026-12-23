@@ -13,6 +13,18 @@ VERSION="latest"
 SANDBOXD_URL=""
 TOOLBOXD_URL=""
 CHECKSUMS_URL=""
+# The release key's signature over checksums.txt (check_checksums_signature):
+# "none" once this run found the release has none, so later file groups do
+# not ask again; the note that it went unchecked is printed once.
+CHECKSUMS_SIG_STATE=""
+CHECKSUMS_SIG_NOTED="false"
+# The release public keys checksums.txt.sig is checked against: the ones
+# every sandboxd has built in (internal/rootswap/release-keys.pub), which
+# TestInstallShReleaseKeysMatchTheNodes keeps equal. A change here is
+# reviewed like a change to that file.
+RELEASE_PUBLIC_KEYS='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAMgf89eeSq2QP6k8liLcrPQNQRaAXrQtHZ6zsOIayM2k=
+-----END PUBLIC KEY-----'
 # The root helper of --privilege-mode split, looked for beside sandboxd
 # (resolve_release_urls), with its .manifest and .sig.
 ROOTD_URL=""
@@ -1093,6 +1105,92 @@ sha256_of() {
 	echo "${out%% *}"
 }
 
+# fetch_checksums_signature downloads the release key's signature over
+# checksums.txt to <dest>: from beside CHECKSUMS_URL, then the download
+# mirror. It fails, and the run stops asking, when the release has none.
+fetch_checksums_signature() {
+	local dest="$1" url="${CHECKSUMS_URL}.sig" mirror_path src
+	# A presigned (query) checksums URL names no signature beside it.
+	if [[ "${CHECKSUMS_SIG_STATE:-}" == "none" || "$CHECKSUMS_URL" == *\?* ]]; then
+		return 1
+	fi
+	local sources=("$url")
+	mirror_path="$(release_mirror_path "$url")"
+	if [[ -n "$mirror_path" ]] && mirror_url_for "$mirror_path"; then
+		sources+=("$MIRROR_URL")
+	fi
+	# Not curl_download: it retries every error, a 404 too, and a release
+	# from before signed checksums answers 404. These retry only the errors
+	# curl calls transient (5xx, timeouts), so a missing file costs one
+	# request per source.
+	for src in "${sources[@]}"; do
+		rm -f "$dest"
+		if curl -fsSL --retry 2 --retry-delay 2 --connect-timeout "$DOWNLOAD_CONNECT_TIMEOUT" --max-time 60 "$src" -o "$dest" 2>/dev/null; then
+			return 0
+		fi
+	done
+	rm -f "$dest"
+	CHECKSUMS_SIG_STATE="none"
+	return 1
+}
+
+# openssl_checks_ed25519 says this host's openssl can check an ed25519
+# signature: OpenSSL 3 or newer (pkeyutl -rawin). LibreSSL, macOS's
+# openssl, cannot.
+openssl_checks_ed25519() {
+	command -v openssl >/dev/null 2>&1 || return 1
+	[[ "$(openssl version 2>/dev/null)" =~ ^OpenSSL\ ([3-9]|[1-9][0-9]+)\. ]]
+}
+
+# checksums_signature_note prints, once a run, why checksums.txt's release
+# signature went unchecked.
+checksums_signature_note() {
+	[[ "${CHECKSUMS_SIG_NOTED:-false}" == "true" ]] && return 0
+	CHECKSUMS_SIG_NOTED="true"
+	echo "Warning: $1" >&2
+}
+
+# check_checksums_signature checks <dir>/checksums.txt against the release
+# key's signature, <CHECKSUMS_URL>.sig, which it leaves at
+# <dir>/checksums.txt.sig: the check every sandboxd makes before an upgrade
+# (internal/nodeupgrade signature.go), here for a fresh install too. A
+# signature that no release key made refuses the install. When there is
+# nothing to check with (a release from before signed checksums, a build
+# that is not a release, or no OpenSSL 3), it warns and goes on as installs
+# did before it: each file is still checked against checksums.txt.
+check_checksums_signature() {
+	local dir="$1" work key ok="false"
+	if ! fetch_checksums_signature "$dir/checksums.txt.sig"; then
+		checksums_signature_note "the release publishes no checksums.txt.sig (a release from before signed checksums, or a build that is not a release): the files are checked against checksums.txt, but who made it is not"
+		return 0
+	fi
+	if ! openssl_checks_ed25519; then
+		checksums_signature_note "OpenSSL 3 or newer is not installed, so the release signature on checksums.txt is not checked: the files are checked against checksums.txt, but who made it is not"
+		return 0
+	fi
+	work="$(mktemp -d)"
+	if tr -d '\r\n' <"$dir/checksums.txt.sig" | openssl base64 -d -A -out "$work/signature" 2>/dev/null; then
+		printf '%s\n' "$RELEASE_PUBLIC_KEYS" | awk -v dir="$work" '
+			/-----BEGIN PUBLIC KEY-----/ { n++; f = dir "/key" n ".pem" }
+			f { print > f }
+			/-----END PUBLIC KEY-----/ { close(f); f = "" }'
+		for key in "$work"/key*.pem; do
+			if [[ -f "$key" ]] && openssl pkeyutl -verify -pubin -inkey "$key" -rawin \
+				-in "$dir/checksums.txt" -sigfile "$work/signature" >/dev/null 2>&1; then
+				ok="true"
+				break
+			fi
+		done
+	fi
+	rm -rf "$work"
+	if [[ "$ok" != "true" ]]; then
+		echo "checksums.txt is not signed by an AerolVM release key: checksums.txt.sig does not match it. Refusing to install from it." >&2
+		echo "If --version latest moved to a new release during this run, run the installer again, or pin one release with --version <tag>." >&2
+		return 1
+	fi
+	return 0
+}
+
 verify_downloads() {
 	local tmp_dir="$1"
 	shift
@@ -1104,6 +1202,11 @@ verify_downloads() {
 
 	if ! download_asset "$CHECKSUMS_URL" "$tmp_dir/checksums.txt"; then
 		echo "Failed to download release checksums; refusing unverified installation" >&2
+		return 1
+	fi
+	# Leaves checksums.txt.sig beside checksums.txt when the release has
+	# one, which the upgrader hand-off needs (prepare_upgrader_handoff).
+	if ! check_checksums_signature "$tmp_dir"; then
 		return 1
 	fi
 
@@ -2758,7 +2861,7 @@ install_custom_caddy() {
 			# can be given its hash: it swaps Caddy, and restarts it, only
 			# when the file changed.
 			if [[ "$UPGRADER_HANDOFF" == "true" && "$CADDY_BINARY_URL_EXPLICIT" != "true" ]]; then
-				handoff_add "$tmp_binary" "$prebuilt_asset" "$prebuilt_dir/checksums.txt" caddy
+				handoff_add "$tmp_binary" "$prebuilt_asset" "$prebuilt_dir/checksums.txt" "$prebuilt_asset"
 				rm -rf "$prebuilt_dir"
 				return
 			fi
@@ -2866,8 +2969,8 @@ install_binaries() {
 
 		if [[ "$UPGRADER_HANDOFF" == "true" ]]; then
 			# hand_off_to_upgrader installs them.
-			handoff_add "$tmp_dir/$sandboxd_asset" "$sandboxd_asset" "$tmp_dir/checksums.txt" sandboxd
-			handoff_add "$tmp_dir/$toolboxd_asset" "$toolboxd_asset" "$tmp_dir/checksums.txt" toolboxd
+			handoff_add "$tmp_dir/$sandboxd_asset" "$sandboxd_asset" "$tmp_dir/checksums.txt" "$sandboxd_asset"
+			handoff_add "$tmp_dir/$toolboxd_asset" "$toolboxd_asset" "$tmp_dir/checksums.txt" "$toolboxd_asset"
 			rm -rf "$tmp_dir"
 			return 0
 		fi
@@ -3611,13 +3714,21 @@ prepare_upgrader_handoff() {
 		return 0
 	fi
 	handoff_add "$HANDOFF_DIR/release.json" release.json "$HANDOFF_DIR/checksums.txt" release.json
+	# verify_downloads left checksums.txt in HANDOFF_DIR, and
+	# checksums.txt.sig beside it when the release has one: a sandboxd that
+	# checks release signatures reads both from --from. Without the
+	# signature (a release from before it) that sandboxd refuses, and an
+	# older one never looks.
 	UPGRADER_HANDOFF="true"
 	echo "The installed sandboxd has 'sandboxd upgrade node'; it will install $HANDOFF_VERSION"
 }
 
 # handoff_add puts a downloaded, checked file into HANDOFF_DIR under the name
 # the upgrader takes ($4), and notes its hash from the checksums file it was
-# checked against.
+# checked against. That name is the release asset's own
+# (sandboxd_linux_amd64, not sandboxd): a sandboxd that checks release
+# signatures looks each file up by it in the signed checksums.txt, and every
+# sandboxd with `upgrade node` takes it.
 handoff_add() {
 	local file="$1" asset="$2" sums="$3" name="$4" hash
 	hash="$(awk -v name="$asset" '$2 == name { print $1 }' "$sums" | head -n1)"
