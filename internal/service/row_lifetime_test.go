@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"expvar"
 	"sync"
 	"testing"
 	"time"
@@ -141,12 +142,23 @@ func TestSecondRowDeleterLeavesTheNextLifetime(t *testing.T) {
 	type path struct {
 		name string
 		run  func(t *testing.T, ctx context.Context, svc *Service, rt *rowLifeRuntime, old *models.Sandbox, oldRef string, oldStart time.Time) error
+		// moved: the path runs with the placement on another node, and the
+		// create of the id's next lifetime runs single-node again.
+		moved bool
 	}
 	paths := []path{
 		{name: "api destroy", run: func(t *testing.T, ctx context.Context, svc *Service, _ *rowLifeRuntime, _ *models.Sandbox, _ string, _ time.Time) error {
 			return svc.DestroySandbox(ctx, id)
 		}},
 		{name: "destroy event", run: func(t *testing.T, ctx context.Context, svc *Service, _ *rowLifeRuntime, _ *models.Sandbox, oldRef string, oldStart time.Time) error {
+			return svc.handleDockerEvent(ctx, docker.DockerEvent{SandboxID: id, ContainerID: oldRef, Action: "destroy", Time: oldStart.Add(20 * time.Second)})
+		}},
+		// The event's obsolete branch: it finalizes only this node's copy,
+		// and so meters the final usage and drops the usage cursor only if
+		// that finalize removed the row (review of #1959, P3-1).
+		{name: "destroy event, placement moved away", moved: true, run: func(t *testing.T, ctx context.Context, svc *Service, _ *rowLifeRuntime, _ *models.Sandbox, oldRef string, oldStart time.Time) error {
+			svc.cfg.EnableCluster = true
+			svc.AttachCluster(&stubStaleCluster{Noop: cluster.NewNoop("self", "http://self", ""), otherNode: "node-b", otherURL: "http://node-b"})
 			return svc.handleDockerEvent(ctx, docker.DockerEvent{SandboxID: id, ContainerID: oldRef, Action: "destroy", Time: oldStart.Add(20 * time.Second)})
 		}},
 		{name: "reconcile reaps it", run: func(t *testing.T, ctx context.Context, svc *Service, _ *rowLifeRuntime, _ *models.Sandbox, _ string, _ time.Time) error {
@@ -206,6 +218,12 @@ func TestSecondRowDeleterLeavesTheNextLifetime(t *testing.T) {
 							}
 							svc.releaseSlot(old)
 							svc.runStarts.forgetIf(id, oldStart)
+							if p.moved {
+								// The placement came back: the next lifetime
+								// is created here.
+								svc.cfg.EnableCluster = false
+								svc.ClearClusterForTest()
+							}
 							// A create of the id, which has no row now.
 							if rowWritten {
 								srt.createState = &models.SandboxRuntimeState{SandboxID: id, ContainerID: sh.newRef,
@@ -470,5 +488,94 @@ func TestStaleOwnershipFinalizeKeepsToItsLifetime(t *testing.T) {
 	_ = svc.store.Close()
 	if err := svc.reapStaleLocalSandbox(ctx, later, placement); err == nil {
 		t.Fatal("finalized a sandbox whose row could not be read")
+	}
+}
+
+// reapSkips is aerolvm_sandbox_reap_skips_total{key=pass}.
+func reapSkips(pass string) int64 {
+	if v, ok := sandboxReapSkipsTotal.Get(pass).(*expvar.Int); ok {
+		return v.Value()
+	}
+	return 0
+}
+
+// TestReapSkipsOnlyBehindItsOwnTeardown: both reaps try the sandbox's own
+// destroy lock. A destroy of another sandbox never makes them skip; a
+// teardown of the same sandbox does, and the skip is counted. The destroy
+// lock was 64 shared stripes, and a reap then skipped behind any destroy on
+// its stripe: a destroy that hung kept 1/64 of all ids from being reaped
+// (review of #1959, P3-2). sb-other-44 was on sb-row-life's stripe.
+func TestReapSkipsOnlyBehindItsOwnTeardown(t *testing.T) {
+	const id, other = "sb-row-life", "sb-other-44"
+	placement := cluster.Placement{SandboxID: id, OwnerNodeID: "other", IncarnationID: "inc-elsewhere"}
+	passes := []struct {
+		name, key string
+		reap      func(ctx context.Context, svc *Service, listed *models.Sandbox) error
+	}{
+		{name: "reconcile, runtime gone", key: reapSkipGone, reap: func(ctx context.Context, svc *Service, _ *models.Sandbox) error {
+			return svc.Reconcile(ctx)
+		}},
+		{name: "stale ownership", key: reapSkipStaleOwner, reap: func(ctx context.Context, svc *Service, listed *models.Sandbox) error {
+			return svc.reapStaleLocalSandbox(ctx, listed, placement)
+		}},
+	}
+	for _, p := range passes {
+		t.Run(p.name, func(t *testing.T) {
+			ctx := context.Background()
+			svc, srt, admitter := newSlotLifeHarness(t)
+			create := func() *models.Sandbox {
+				t.Helper()
+				srt.createState = &models.SandboxRuntimeState{SandboxID: id, ContainerID: id,
+					ContainerIP: "10.0.0.2", Status: models.SandboxStatusStarted, StartedAt: time.Now().UTC()}
+				if err := slotLifeCreate(ctx, svc, id, 1, 512); err != nil {
+					t.Fatal(err)
+				}
+				listed, err := svc.store.Get(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return listed
+			}
+			reap := func(listed *models.Sandbox) {
+				t.Helper()
+				if err := within(t, p.name, func() error { return p.reap(ctx, svc, listed) }); err != nil {
+					t.Fatalf("%s: %v", p.name, err)
+				}
+			}
+
+			// Another sandbox's destroy is under way (or hung).
+			listed := create()
+			skips := reapSkips(p.key)
+			unlock := svc.destroyLocks.lock(other)
+			reap(listed)
+			unlock()
+			if _, err := svc.store.Get(ctx, id); !errors.Is(err, storepkg.ErrNotFound) {
+				t.Fatalf("not reaped while another sandbox's destroy held its own lock: %v", err)
+			}
+			if got := reapSkips(p.key) - skips; got != 0 {
+				t.Fatalf("aerolvm_sandbox_reap_skips_total{key=%s} moved by %d, want 0", p.key, got)
+			}
+			assertSlot(t, admitter, 0, 0, 0, "after the reap")
+
+			// A teardown of the same sandbox is under way: skipped, counted,
+			// and the next pass reaps it.
+			listed = create()
+			unlock = svc.destroyLocks.lock(id)
+			reap(listed)
+			unlock()
+			if _, err := svc.store.Get(ctx, id); err != nil {
+				t.Fatalf("reaped a sandbox whose own teardown held the lock: %v", err)
+			}
+			if got := reapSkips(p.key) - skips; got != 1 {
+				t.Fatalf("aerolvm_sandbox_reap_skips_total{key=%s} moved by %d, want 1", p.key, got)
+			}
+			reap(listed)
+			if _, err := svc.store.Get(ctx, id); !errors.Is(err, storepkg.ErrNotFound) {
+				t.Fatalf("the pass after the teardown let go did not reap: %v", err)
+			}
+			if n := svc.destroyLocks.keys(); n != 0 {
+				t.Fatalf("destroy locks left behind: %d", n)
+			}
+		})
 	}
 }
