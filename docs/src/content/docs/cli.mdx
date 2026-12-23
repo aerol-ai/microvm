@@ -608,7 +608,7 @@ Check the `code` field. It does not change between versions. Common codes are `n
 |---|---|
 | `0` | It worked. |
 | `1` | The command failed. |
-| `2` | Bad usage, such as an unknown flag. |
+| `2` | Bad usage, such as an unknown flag. `support bundle` also exits with `2` when it finds more than one install and you named none (see [Support bundle](/support-bundle/)). |
 
 `exec` and `shell` exit with the remote command's own code instead. It is `128+n` when signal `n` killed the command, and `125` when `aerolvm` itself failed. `exec` exits with `124` when `--timeout` fires, and `shell` with `0` when you detach.
 

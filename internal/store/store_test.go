@@ -3340,3 +3340,112 @@ func TestConversionRestoreRoundTrip(t *testing.T) {
 		t.Fatalf("Finish on a closed store = %v", err)
 	}
 }
+
+// A sandbox id lives again after a delete, and two paths can tear down the
+// same lifetime (#1954). DeleteLifetime removes the row only while it is
+// the lifetime the caller read; the second deleter, or a stale one, finds
+// no row or a later lifetime's and removes nothing: not the row, its
+// ports, or a reclaim-ledger row for its volumes. RollbackSandboxCreate is
+// scoped the same way.
+func TestDeleteLifetimeRemovesOnlyItsOwnLifetime(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	if err := st.CreateVolume(ctx, &models.Volume{ID: "v-dws", Tenant: "t-a", Name: "dws", Backend: "s3", Source: "b/t-a/dws", DeleteWithSandbox: true}); err != nil {
+		t.Fatal(err)
+	}
+	put := func(id, inc string) {
+		t.Helper()
+		sb := sampleVolumeSandbox(id)
+		sb.AuditIncarnationID = inc
+		if err := st.Create(ctx, sb); err != nil {
+			t.Fatal(err)
+		}
+		if inc == "" {
+			if _, err := st.db.ExecContext(ctx, `UPDATE sandboxes SET audit_incarnation_id = '' WHERE id = ?`, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	exists := func(id string) bool {
+		t.Helper()
+		_, err := st.Get(ctx, id)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+
+	put("sb-life", "inc-new")
+	if err := st.PutVolumeAttachments(ctx, []models.VolumeAttachment{{Tenant: "t-a", VolumeID: "v-dws", SandboxID: "sb-life", IncarnationID: "inc-new", Target: "/d", Source: "b/t-a/dws"}}); err != nil {
+		t.Fatal(err)
+	}
+	// A stale deleter that read the earlier lifetime.
+	if removed, err := st.DeleteLifetime(ctx, "sb-life", "inc-old"); err != nil || removed {
+		t.Fatalf("stale DeleteLifetime = %v, %v; want false, nil", removed, err)
+	}
+	if !exists("sb-life") {
+		t.Fatal("a stale deleter removed the later lifetime's row")
+	}
+	if pending, err := st.ListPendingVolumeDeletions(ctx); err != nil || len(pending) != 0 {
+		t.Fatalf("a stale deleter wrote ledger rows %+v (%v)", pending, err)
+	}
+	// The lifetime's own deleter.
+	if removed, err := st.DeleteLifetime(ctx, "sb-life", " inc-new "); err != nil || !removed {
+		t.Fatalf("own DeleteLifetime = %v, %v; want true, nil", removed, err)
+	}
+	if exists("sb-life") {
+		t.Fatal("the row survived its own lifetime's delete")
+	}
+	if pending, err := st.ListPendingVolumeDeletions(ctx); err != nil || len(pending) != 1 || pending[0].VolumeID != "v-dws" {
+		t.Fatalf("ledger after the own delete = %+v (%v), want v-dws", pending, err)
+	}
+	// The second deleter of the same lifetime: nothing left, no error.
+	if removed, err := st.DeleteLifetime(ctx, "sb-life", "inc-new"); err != nil || removed {
+		t.Fatalf("second DeleteLifetime = %v, %v; want false, nil", removed, err)
+	}
+
+	cases := []struct {
+		name, rowInc, callerInc string
+		removed                 bool
+	}{
+		{name: "a row that names no lifetime goes to any caller", rowInc: "", callerInc: "inc-x", removed: true},
+		{name: "and to a caller that read no lifetime", rowInc: "", callerInc: "", removed: true},
+		{name: "a caller that read no lifetime leaves a named one", rowInc: "inc-x", callerInc: "", removed: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			put("sb-legacy", tc.rowInc)
+			removed, err := st.DeleteLifetime(ctx, "sb-legacy", tc.callerInc)
+			if err != nil || removed != tc.removed || exists("sb-legacy") == tc.removed {
+				t.Fatalf("DeleteLifetime = %v, %v; want %v (row exists %v)", removed, err, tc.removed, exists("sb-legacy"))
+			}
+			if _, err := st.DeleteLifetime(ctx, "sb-legacy", tc.rowInc); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+
+	// A create's rollback removes only the row that create wrote.
+	put("sb-rollback", "inc-later")
+	if err := st.RollbackSandboxCreate(ctx, "sb-rollback", "inc-earlier"); err != nil {
+		t.Fatal(err)
+	}
+	if !exists("sb-rollback") {
+		t.Fatal("a rollback removed a later lifetime's row")
+	}
+	if err := st.RollbackSandboxCreate(ctx, "sb-rollback", "inc-later"); err != nil {
+		t.Fatal(err)
+	}
+	if exists("sb-rollback") {
+		t.Fatal("a rollback left its own row")
+	}
+
+	// A closed store reports the error, not a silent false.
+	put("sb-closed", "inc-c")
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := st.DeleteLifetime(ctx, "sb-closed", "inc-c"); err == nil || removed {
+		t.Fatalf("DeleteLifetime on a closed store = %v, %v; want an error", removed, err)
+	}
+}
