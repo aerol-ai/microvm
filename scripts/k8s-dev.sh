@@ -175,16 +175,11 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e GOPATH=/tmp/go -e GOM
 
 images="aerolvm,aerolvm-runtime"
 if [[ "$edge" == 1 ]]; then
-  # The release's Caddy, from the pins install.sh keeps (the release job
-  # builds the same; integration-tests/safety keeps the two in step).
-  pin() { sed -n "s/^$1=\"\(.*\)\"$/\1/p" scripts/install.sh; }
-  echo "k8s-dev: building Caddy $(pin CADDY_BUILD_VERSION)" >&2
-  GOBIN="$dist/bin" go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.6
-  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" "$dist/bin/xcaddy" \
-    build "$(pin CADDY_BUILD_VERSION)" --output "$dist/caddy_linux_$arch" \
-    --with github.com/aerol-ai/microvm/caddymod=./caddymod \
-    --with "$(pin CADDY_L4_MODULE)" --with "$(pin CADDY_DNS_CLOUDFLARE_MODULE)" \
-    --with "$(pin CADDY_STORAGE_S3_MODULE)"
+  # The release's Caddy: the release job runs the same script, with the
+  # same pins and patches (integration-tests/safety keeps the two in step).
+  echo "k8s-dev: building Caddy" >&2
+  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+    bash scripts/build-caddy.sh build --output "$dist/caddy_linux_$arch"
   images="$images,aerolvm-edge"
 fi
 [[ "$mode" == cluster ]] && images="$images,aerolvm-operator"

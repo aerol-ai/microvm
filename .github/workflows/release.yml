@@ -405,19 +405,15 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          # The Caddy core and plugins are pinned in scripts/install.sh
-          # (CADDY_BUILD_VERSION and the CADDY_*_MODULE lines);
-          # integration-tests/safety/caddy_version_test.go keeps this in step.
-          # caddymod is AerolVM's own plugin, from this checkout: the owner
-          # route's upstream lookup (pkg/caddy staticRouteSource).
-          go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.6
+          # scripts/build-caddy.sh is the one way Caddy is built: the core
+          # and plugins pinned in scripts/install.sh (CADDY_BUILD_VERSION and
+          # the CADDY_*_MODULE lines), caddymod (AerolVM's own plugin, from
+          # this checkout: the owner route's upstream lookup), and the
+          # patches in caddymod/patches (a refused certificate reload must
+          # not wedge TLS). integration-tests/safety/caddy_version_test.go
+          # keeps every Caddy build on it.
           CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} GOARM=${{ matrix.goarm }} \
-            "$(go env GOPATH)/bin/xcaddy" build v2.11.8-0.20261106223313-31f9f0cb9949 \
-            --output dist/caddy_${{ matrix.suffix }} \
-            --with github.com/aerol-ai/microvm/caddymod=./caddymod \
-            --with github.com/mholt/caddy-l4@v0.1.2 \
-            --with github.com/caddy-dns/cloudflare@v0.2.4 \
-            --with github.com/ss098/certmagic-s3@v0.0.0-20250922022452-8af482af5f39
+            bash scripts/build-caddy.sh build --output dist/caddy_${{ matrix.suffix }}
           chmod 0755 dist/caddy_${{ matrix.suffix }}
           if [[ "${{ matrix.goarch }}" == "amd64" ]]; then
             dist/caddy_${{ matrix.suffix }} list-modules | grep -qx 'layer4'

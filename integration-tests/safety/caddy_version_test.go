@@ -1,11 +1,14 @@
 package safety
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -19,6 +22,12 @@ import (
 // release (CADDY_VERSION: the stock package and the build-service fallback),
 // the core of every custom build (CADDY_BUILD_VERSION) and the plugin
 // versions. These tests keep every other Caddy build in step with them.
+//
+// Every custom build also carries the patches in caddymod/patches: without
+// them, an hour after Caddy refuses a certificate reload, every TLS
+// handshake hangs. So scripts/build-caddy.sh is the one place that runs
+// xcaddy, and every other build calls it; these tests check that, and that
+// the patch manifest matches the patch files and the pins.
 
 type caddyPins struct {
 	version, buildVersion, l4, cloudflare, s3 string
@@ -60,58 +69,64 @@ func readCaddyPins(t *testing.T) caddyPins {
 
 // caddyPlugin is AerolVM's own Caddy plugin (the sandbox route's upstream
 // lookup), built from the checkout. Not an install.sh pin: Caddy's build
-// service cannot add it, so only xcaddy builds carry it.
+// service cannot add it, so only our own builds carry it.
 const caddyPlugin = "github.com/aerol-ai/microvm/caddymod=./caddymod"
 
+// caddyBuildScript is the one place that runs xcaddy. It reads the pins from
+// install.sh and applies caddymod/patches (a refused certificate reload
+// must not wedge TLS: caddymod/patches/README.md). Every other place that
+// builds Caddy calls it, so none can drop a pin or a patch.
+const caddyBuildScript = "scripts/build-caddy.sh"
+
+// caddyBuildCall is how the others call it.
+const caddyBuildCall = "bash scripts/build-caddy.sh build --output "
+
 // caddyBuilders lists every file that builds Caddy, and what each must say.
-// Every one of them builds the custom Caddy, so every one names
-// CADDY_BUILD_VERSION, or reads it and the plugin pins from install.sh.
 func caddyBuilders(p caddyPins) map[string][]string {
 	v := p.buildVersion
 	return map[string][]string{
+		caddyBuildScript: {
+			`pin() { sed -n "s/^$1=\"\(.*\)\"$/\1/p" "$root/scripts/install.sh"; }`,
+			`version="$(pin CADDY_BUILD_VERSION)"`,
+			`l4="$(pin CADDY_L4_MODULE)"`,
+			`cloudflare="$(pin CADDY_DNS_CLOUDFLARE_MODULE)"`,
+			`s3="$(pin CADDY_STORAGE_S3_MODULE)"`,
+			`plugin="` + caddyPlugin + `"`,
+			`xcaddy_module="github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.6"`,
+			`manifest="$patches/manifest.txt"`,
+			`--with "$plugin"`, `--with "$l4"`, `--with "$cloudflare"`, `--with "$s3"`,
+			`${replaces[@]+"${replaces[@]}"}`,
+			`check_build_info "$out" "$work/src"`,
+		},
 		".github/workflows/release.yml": {
-			`xcaddy" build ` + v + ` \`,
-			"--with " + caddyPlugin + " \\",
+			caddyBuildCall + "dist/caddy_${{ matrix.suffix }}",
 			"list-modules | grep -qx 'http.reverse_proxy.upstreams.aerolvm_route'",
-			"--with " + p.l4 + " ",
-			"--with " + p.cloudflare + " ",
-			"--with " + p.s3 + "\n",
 			`version | grep -q '^` + strings.ReplaceAll(v, ".", `\.`) + ` '`,
 		},
 		"integration-tests/lib/build.sh": {
-			"xcaddy build " + v + ` \`,
-			"--with " + caddyPlugin + " \\",
-			"--with " + p.l4 + " ",
-			"--with " + p.cloudflare + " ",
-			"--with " + p.s3 + " ",
+			caddyBuildCall + `"${out}/caddy_linux_${arch}"`,
 		},
-		// The edge image for kind (C25) reads the pins at build time.
+		// The edge image for kind (C25).
 		"scripts/k8s-dev.sh": {
-			`pin() { sed -n "s/^$1=\"\(.*\)\"$/\1/p" scripts/install.sh; }`,
-			`xcaddy" \` + "\n" + `    build "$(pin CADDY_BUILD_VERSION)"`,
-			"--with " + caddyPlugin + " \\",
-			`--with "$(pin CADDY_L4_MODULE)"`,
-			`--with "$(pin CADDY_DNS_CLOUDFLARE_MODULE)"`,
-			`--with "$(pin CADDY_STORAGE_S3_MODULE)"`,
+			caddyBuildCall + `"$dist/caddy_linux_$arch"`,
 		},
-		// The edge image for the EKS cell (cell.sh build, AEROL_BUILD_EDGE=1)
-		// reads the pins from the commit it builds.
+		// The edge image for the EKS cell (cell.sh build, AEROL_BUILD_EDGE=1).
 		"integration-tests/k8s/cell/build-job.yaml": {
-			`pin() { sed -n "s/^$1=\"\(.*\)\"$/\1/p" scripts/install.sh; }`,
-			`build "$(pin CADDY_BUILD_VERSION)"`,
-			"--with " + caddyPlugin + " \\",
-			`--with "$(pin CADDY_L4_MODULE)"`,
-			`--with "$(pin CADDY_DNS_CLOUDFLARE_MODULE)"`,
-			`--with "$(pin CADDY_STORAGE_S3_MODULE)"`,
+			caddyBuildCall + `"$out/caddy"`,
 		},
 		"Makefile": {
-			"CADDY_E2E_VERSION ?= " + v + "\n",
-			"--with " + p.l4 + ";",
+			caddyBuildCall + "$(CADDY_E2E_BIN)",
+			`CADDY_E2E_VERSION = $(shell sed -n 's/^CADDY_BUILD_VERSION="\(.*\)"$$/\1/p' scripts/install.sh)`,
+			"CADDY_E2E_PATCHES = $(shell git hash-object caddymod/patches/manifest.txt",
+		},
+		// CI builds the release Caddy on every pull request that can change it.
+		".github/workflows/test.yml": {
+			caddyBuildCall + `"$RUNNER_TEMP/caddy"`,
 		},
 		"internal/service/testfixtures/caddyfx/xcaddy.go": {
 			`const caddyVersion = "` + v + `"`,
-			`const certmagicS3Module = "` + p.s3 + `"`,
-			`"build", caddyVersion,`,
+			`exec.Command("bash", filepath.Join(root, "scripts", "build-caddy.sh"), "build", "--output", binPath)`,
+			`"manifest.txt"`,
 		},
 	}
 }
@@ -122,7 +137,7 @@ func TestCaddyBuildsUseThePinnedVersion(t *testing.T) {
 		src := readRepoFile(t, strings.Split(file, "/")...)
 		for _, want := range wants {
 			if !strings.Contains(src, want) {
-				t.Errorf("%s does not contain %q: it must build Caddy %s (install.sh's CADDY_BUILD_VERSION) with install.sh's plugin pins", file, want, p.buildVersion)
+				t.Errorf("%s does not contain %q: it must build Caddy %s (install.sh's CADDY_BUILD_VERSION) with install.sh's plugin pins and caddymod/patches, through %s", file, want, p.buildVersion, caddyBuildScript)
 			}
 		}
 	}
@@ -141,10 +156,11 @@ func TestCaddyPluginUsesThePinnedVersion(t *testing.T) {
 	}
 }
 
-// A new place that builds Caddy with xcaddy must join caddyBuilders, so it
-// cannot quietly build another version.
+// Only the build script runs xcaddy, and every place that calls it is in
+// caddyBuilders: a new place that builds Caddy cannot skip a pin or a patch.
 func TestEveryXcaddyBuildIsChecked(t *testing.T) {
 	builds := regexp.MustCompile(`xcaddy/cmd/xcaddy@|\bxcaddy"?\s+build\b`)
+	calls := regexp.MustCompile(`build-caddy\.sh"?\)?,? "?build\b`)
 	known := caddyBuilders(readCaddyPins(t))
 	root := filepath.Join("..", "..")
 	skipDirs := map[string]bool{".git": true, "node_modules": true, "docs": true, "bin": true, "vendor": true, ".claude": true, "safety": true}
@@ -171,15 +187,120 @@ func TestEveryXcaddyBuildIsChecked(t *testing.T) {
 		}
 		rel, _ := filepath.Rel(root, path)
 		rel = filepath.ToSlash(rel)
-		if builds.Match(raw) {
+		if builds.Match(raw) && rel != caddyBuildScript {
+			t.Errorf("%s runs xcaddy itself; build Caddy with %s, which applies install.sh's pins and caddymod/patches", rel, caddyBuildScript)
+		}
+		if calls.Match(raw) {
 			if _, ok := known[rel]; !ok {
-				t.Errorf("%s builds Caddy with xcaddy but is not in caddyBuilders; pin it to install.sh's CADDY_BUILD_VERSION and plugins, and add it there", rel)
+				t.Errorf("%s builds Caddy with %s but is not in caddyBuilders; add it there", rel, caddyBuildScript)
 			}
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// caddyPatch is one line of caddymod/patches/manifest.txt.
+type caddyPatch struct {
+	module, version, moduleSum, file, sha256 string
+}
+
+func readCaddyPatches(t *testing.T) []caddyPatch {
+	t.Helper()
+	var out []caddyPatch
+	for _, line := range strings.Split(readRepoFile(t, "caddymod", "patches", "manifest.txt"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) != 5 {
+			t.Fatalf("caddymod/patches/manifest.txt: %q has %d fields, want 5", line, len(f))
+		}
+		out = append(out, caddyPatch{module: f[0], version: f[1], moduleSum: f[2], file: f[3], sha256: f[4]})
+	}
+	return out
+}
+
+// The manifest is what every Caddy build applies, so it must agree with the
+// patch files byte for byte, with the pins, and with caddymod's go.mod and
+// go.sum: the patch tests (scripts/build-caddy.sh test) compile against the
+// versions caddymod requires, and go.sum's hashes are the checksum
+// database's, so a manifest hash that differs is a module nobody verified.
+func TestCaddyPatchManifest(t *testing.T) {
+	p := readCaddyPins(t)
+	patches := readCaddyPatches(t)
+	goMod := readRepoFile(t, "caddymod", "go.mod")
+	goSum := readRepoFile(t, "caddymod", "go.sum")
+	readme := readRepoFile(t, "caddymod", "patches", "README.md")
+	listed := map[string]bool{}
+	for _, cp := range patches {
+		listed[cp.file] = true
+		raw, err := os.ReadFile(filepath.Join("..", "..", "caddymod", "patches", cp.file))
+		if err != nil {
+			t.Errorf("the manifest names %s: %v", cp.file, err)
+			continue
+		}
+		if got := fmt.Sprintf("%x", sha256.Sum256(raw)); got != cp.sha256 {
+			t.Errorf("%s has SHA-256 %s; the manifest says %s. Record the new hash only for a reviewed change to the patch.", cp.file, got, cp.sha256)
+		}
+		// A pin bump lands here first. The patch was written for one version
+		// of its module, so the build must not quietly take another: drop
+		// the patch if the new version has the fix, or rebase it.
+		if cp.module == "github.com/caddyserver/caddy/v2" && cp.version != p.buildVersion {
+			t.Errorf("%s patches Caddy %s, but install.sh's CADDY_BUILD_VERSION is %s. Drop the patch if that Caddy includes caddyserver/caddy#8406 (or another fix of #8231); otherwise rebase it. See caddymod/patches/README.md.", cp.file, cp.version, p.buildVersion)
+		}
+		if !regexp.MustCompile(`(?m)^\t` + regexp.QuoteMeta(cp.module+" "+cp.version) + `( // indirect)?$`).MatchString(goMod) {
+			t.Errorf("caddymod/go.mod must require %s %s, the version %s patches. If a bump moved it, drop the patch if the new version has the fix (for certmagic: a release that includes caddyserver/certmagic#428); otherwise rebase it. See caddymod/patches/README.md.", cp.module, cp.version, cp.file)
+		}
+		if !strings.Contains(goSum, cp.module+" "+cp.version+" "+cp.moduleSum+"\n") {
+			t.Errorf("caddymod/go.sum has no %s %s %s: the manifest's module hash must be the checksum database's", cp.module, cp.version, cp.moduleSum)
+		}
+		if !strings.Contains(readme, cp.file) {
+			t.Errorf("caddymod/patches/README.md does not explain %s (why, and when to drop it)", cp.file)
+		}
+	}
+	files, err := filepath.Glob(filepath.Join("..", "..", "caddymod", "patches", "*.patch"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if !listed[filepath.Base(f)] {
+			t.Errorf("caddymod/patches/%s is not in manifest.txt, so no build applies it", filepath.Base(f))
+		}
+	}
+}
+
+// A pin bump must fail in CI, not in a release, when a patch stops applying
+// or its test stops passing. The caddy-plugin-tests job applies the patches,
+// runs their tests and builds the release Caddy; installer_harness runs the
+// checks in this file. Both must start for every file that decides what the
+// patched Caddy is.
+func TestCaddyPatchTestsRunInCI(t *testing.T) {
+	ci := readRepoFile(t, ".github", "workflows", "test.yml")
+	for _, want := range []string{"bash scripts/build-caddy.sh test", caddyBuildCall + `"$RUNNER_TEMP/caddy"`} {
+		if !strings.Contains(ci, want) {
+			t.Errorf(".github/workflows/test.yml does not contain %q", want)
+		}
+	}
+	for _, c := range []struct{ filter, path string }{
+		{"caddy_plugin", "caddymod/patches/manifest.txt"},
+		{"caddy_plugin", "caddymod/patches/" + readCaddyPatches(t)[0].file},
+		{"caddy_plugin", "caddymod/go.mod"},
+		{"caddy_plugin", "scripts/build-caddy.sh"},
+		{"caddy_plugin", "scripts/install.sh"},
+		{"installer_harness", "caddymod/patches/manifest.txt"},
+		{"installer_harness", "caddymod/go.mod"},
+		{"installer_harness", "caddymod/go.sum"},
+		{"installer_harness", "scripts/build-caddy.sh"},
+		{"installer_harness", "scripts/install.sh"},
+		{"installer_harness", "Makefile"},
+	} {
+		if !slices.ContainsFunc(testYMLFilter(t, c.filter), func(p string) bool { return pathFilterMatch(p, c.path) }) {
+			t.Errorf("test.yml's %s filter does not match %s, so a change to it skips the Caddy patch checks", c.filter, c.path)
+		}
 	}
 }
 

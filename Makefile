@@ -39,7 +39,7 @@ test:
 	$(GO) test ./...
 
 # Operator-runnable ACME end-to-end test. Requires a local Docker daemon;
-# pulls Pebble + localstack images and builds Caddy via xcaddy on first run.
+# pulls Pebble + localstack images and builds Caddy (scripts/build-caddy.sh) on first run.
 # Not wired into CI — gated by the e2e build tag.
 test-acme-e2e:
 	$(GO) test -tags=e2e -count=1 -timeout=10m ./internal/service -run TestACME
@@ -48,16 +48,17 @@ test-acme-e2e:
 # reloads under sandbox churn, and the gate that the static routes of
 # SB_INGRESS_PROXY_ROUTING drop none (pkg/caddy TestE2EIngressReloadChurn).
 # Needs a Caddy with caddy-l4: AEROL_E2E_CADDY_BIN, or this builds the
-# release combination (.github/workflows/release.yml) with xcaddy. Linux
-# only (the test is build-tagged linux): on macOS run it in a Linux container.
-# The version and caddy-l4 match scripts/install.sh's pins (caddy_version_test).
-# The version is in the binary's name, so a bump never reuses an old build.
-CADDY_E2E_VERSION ?= v2.11.8-0.20261106223313-31f9f0cb9949
-CADDY_E2E_BIN ?= $(BIN_DIR)/caddy-l4-e2e-$(CADDY_E2E_VERSION)
+# release Caddy with scripts/build-caddy.sh, as release.yml does (install.sh's
+# pins and caddymod/patches; caddy_version_test). Linux only (the test is
+# build-tagged linux): on macOS run it in a Linux container. The Caddy
+# version and the patch manifest's hash are in the binary's name, so a bump
+# or a patch change never reuses an old build.
+CADDY_E2E_VERSION = $(shell sed -n 's/^CADDY_BUILD_VERSION="\(.*\)"$$/\1/p' scripts/install.sh)
+CADDY_E2E_PATCHES = $(shell git hash-object caddymod/patches/manifest.txt | cut -c1-12)
+CADDY_E2E_BIN ?= $(BIN_DIR)/caddy-e2e-$(CADDY_E2E_VERSION)-$(CADDY_E2E_PATCHES)
 test-ingress-reload-e2e:
 	@if [ -z "$$AEROL_E2E_CADDY_BIN" ] && [ ! -x "$(CADDY_E2E_BIN)" ]; then \
-		mkdir -p $(BIN_DIR) && CGO_ENABLED=0 $(GO) run github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.6 build $(CADDY_E2E_VERSION) \
-			--output $(CADDY_E2E_BIN) --with github.com/mholt/caddy-l4@v0.1.2; \
+		mkdir -p $(BIN_DIR) && bash scripts/build-caddy.sh build --output $(CADDY_E2E_BIN); \
 	fi
 	AEROL_E2E_CADDY_BIN="$${AEROL_E2E_CADDY_BIN:-$(abspath $(CADDY_E2E_BIN))}" \
 		$(GO) test -tags=e2e -count=1 -timeout=10m -v ./pkg/caddy -run TestE2EIngressReloadChurn

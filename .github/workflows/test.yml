@@ -191,9 +191,13 @@ jobs:
               - 'pkg/models/confidential.go'
               - 'cmd/aerolvm-guest-init/envbox*.go'
             # AerolVM's Caddy plugin: its own Go module, so go-tests (./...
-            # from the root) never reaches it.
+            # from the root) never reaches it. Also the Caddy patches and
+            # the script that builds Caddy with them, and install.sh, whose
+            # pins choose the Caddy the patches must apply to.
             caddy_plugin:
               - 'caddymod/**'
+              - 'scripts/build-caddy.sh'
+              - 'scripts/install.sh'
               - '.github/workflows/test.yml'
             # The download pins in install.sh, and the script that copies
             # them to the mirror.
@@ -222,8 +226,14 @@ jobs:
               # build script and PCR recipe, and its init's source.
               - 'packaging/guest-initrd/**'
               - 'cmd/aerolvm-guest-init/**'
-              # caddy_version_test checks the plugin's Caddy pin.
+              # caddy_version_test checks the plugin's Caddy pin, the Caddy
+              # patches and their manifest against go.mod and go.sum, and
+              # that every Caddy build (the Makefile's e2e one too) goes
+              # through scripts/build-caddy.sh.
               - 'caddymod/go.mod'
+              - 'caddymod/go.sum'
+              - 'caddymod/patches/**'
+              - 'Makefile'
               # chart_values_docs_test checks the Helm values page names
               # every setting in the chart's values.yaml.
               - 'charts/aerolvm/values.yaml'
@@ -862,12 +872,16 @@ jobs:
         run: go test -count=1 -run '^(TestSDKBoxes|TestEnvBoxSDKBoxes)$' ./pkg/envbox/ ./cmd/aerolvm-guest-init/
 
   # The Caddy plugin in every release Caddy (the sandbox route's upstream
-  # lookup). One of its tests runs a whole Caddy in process.
+  # lookup). One of its tests runs a whole Caddy in process. Then the
+  # patches every release Caddy carries (caddymod/patches): their tests run
+  # against the patched sources, and the release Caddy is built the way
+  # release.yml builds it. A pin bump that drops a patch upstream has not
+  # fixed fails here.
   caddy-plugin-tests:
     needs: paths
     if: needs.paths.outputs.caddy_plugin == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: caddymod
@@ -886,6 +900,18 @@ jobs:
         run: |
           go vet ./...
           go test -race -count=1 ./...
+
+      - name: Test the Caddy patches (refused reload, scan lock)
+        working-directory: .
+        run: bash scripts/build-caddy.sh test -race -v
+
+      - name: Build the release Caddy with the patches
+        working-directory: .
+        run: |
+          bash scripts/build-caddy.sh build --output "$RUNNER_TEMP/caddy"
+          "$RUNNER_TEMP/caddy" list-modules | grep -qx 'layer4'
+          "$RUNNER_TEMP/caddy" list-modules | grep -qx 'http.reverse_proxy.upstreams.aerolvm_route'
+          "$RUNNER_TEMP/caddy" version
 
   java-sdk-tests:
     needs: paths
