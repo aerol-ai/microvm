@@ -31,7 +31,9 @@ type fakeTemplateBuilder struct {
 	lastReq  TemplateBuildRequest
 	err      error
 	sizeOnly bool
-	done     chan struct{}
+	// resolvConf is the result's ResolvConf: the disk got /etc/resolv.conf.
+	resolvConf bool
+	done       chan struct{}
 }
 
 func (f *fakeTemplateBuilder) Build(ctx context.Context, req TemplateBuildRequest) (*TemplateBuildResult, error) {
@@ -64,6 +66,7 @@ func (f *fakeTemplateBuilder) Build(ctx context.Context, req TemplateBuildReques
 		RootfsPath: req.OutPath,
 		StagingDir: stagingDir,
 		SizeBytes:  4,
+		ResolvConf: f.resolvConf,
 	}, nil
 }
 

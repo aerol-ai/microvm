@@ -95,7 +95,7 @@ func (h *handlers) clusterListTemplatesWrap(w http.ResponseWriter, r *http.Reque
 	}
 
 	aggregate, err := h.templateLists.cached(r, func(req *http.Request) (clusterListAggregate[*models.Template], error) {
-		local, localErr := h.deps.Service.ListTemplates(req.Context())
+		local, localErr := h.localTemplates(req.Context())
 		return clusterListSweep(req, c, models.RuntimeFirecracker, clusterTemplateForwardedHeader,
 			local, localErr, templateListKey, h.deps.Logger, "templates", clusterTemplateLocationIndex,
 			h.templateCatalogReader())
@@ -359,8 +359,20 @@ func (h *handlers) createTemplate(w http.ResponseWriter, r *http.Request) {
 	apihttp.WriteJSON(w, http.StatusAccepted, template)
 }
 
+// localTemplates is this node's templates, for GET /v1/templates. Listing
+// them also counts, and warns once about, the templates an operator must
+// create again (Service.FlagTemplatesNeedingRecreate). Here and not in
+// Service.ListTemplates, which the warm pool's refill calls too.
+func (h *handlers) localTemplates(ctx context.Context) ([]*models.Template, error) {
+	templates, err := h.deps.Service.ListTemplates(ctx)
+	if err == nil {
+		h.deps.Service.FlagTemplatesNeedingRecreate(templates)
+	}
+	return templates, err
+}
+
 func (h *handlers) listTemplates(w http.ResponseWriter, r *http.Request) {
-	templates, err := h.deps.Service.ListTemplates(r.Context())
+	templates, err := h.localTemplates(r.Context())
 	if err != nil {
 		apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
 		return

@@ -370,7 +370,11 @@ type Service struct {
 	templateResaveMu      sync.Mutex
 	templateResaveQueue   []string
 	templateResaveRunning bool
-	testAuditFetcher      cluster.AuditPeerFetcher
+	// templateRecreateWarned holds the id of each template this process has
+	// already warned needs creating again (template_recreate.go): one
+	// warning per template per start, however often templates are listed.
+	templateRecreateWarned sync.Map
+	testAuditFetcher       cluster.AuditPeerFetcher
 	// nodeRetirements caches the operator storage-destruction attestations
 	// consulted by the delete-outbox pass. See node_storage_retirement.go.
 	nodeRetirementMu sync.Mutex
