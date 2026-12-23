@@ -456,9 +456,11 @@ type VersionsSeen struct {
 	Digests []VersionDigests `json:"digests,omitempty"`
 	// RolloutID and RolloutTarget name the rollout open then, if any: one
 	// ordered before the operator checked lists. Its target counts as a
-	// version the cluster runs while status.rollout names this same
-	// rollout and target, so the node whose turn came can move to it. A
-	// rollback, or a rollout started later, has another ID or target.
+	// version the cluster runs while status.rollout shows this same
+	// rollout and target, still open, so the node whose turn came can
+	// move to it. The first pass that shows anything else (done, failed,
+	// stopped, a rollback, another rollout, none) clears both for good: a
+	// restage of the same rollout does not count again.
 	// +optional
 	RolloutID string `json:"rolloutID,omitempty"`
 	// +optional
