@@ -37,6 +37,9 @@ type remoteGatewayCluster struct {
 	catalog func() []*models.Template
 
 	oldCell bool
+	// failRead makes the catalogue read with this number (1 is the first
+	// since takeCatalogReads) fail, as a cell that cannot be reached does.
+	failRead int
 
 	mu           sync.Mutex
 	cellCalls    []string
@@ -104,7 +107,11 @@ func (c *remoteGatewayCluster) PeerDialMember(m cluster.Member) (*http.Client, s
 func (c *remoteGatewayCluster) ArtifactCatalog(_ context.Context, req cluster.ArtifactCatalogRequest) (cluster.ArtifactCatalogPage, error) {
 	c.mu.Lock()
 	c.catalogReads = append(c.catalogReads, req)
+	n := len(c.catalogReads)
 	c.mu.Unlock()
+	if c.failRead != 0 && n == c.failRead {
+		return cluster.ArtifactCatalogPage{}, errors.New("cluster: control plane unavailable")
+	}
 	page := cluster.ArtifactCatalogPage{Authoritative: true}
 	if req.Kind != cluster.ArtifactKindTemplate || c.catalog == nil {
 		return page, nil
@@ -350,20 +357,25 @@ func TestRemoteGatewayTemplateMissIsAPointRead(t *testing.T) {
 		return []*models.Template{{ID: "tpl-a"}, {ID: "tpl-b"}, {ID: "tpl-ghost"}}
 	}
 	for _, tc := range []struct {
-		name    string
-		oldCell bool
-		id      string
-		code    int
-		reads   int
+		name     string
+		oldCell  bool
+		failRead int
+		id       string
+		code     int
+		reads    int
 	}{
-		{"catalogued", false, "tpl-ghost", http.StatusNotFound, 1},
-		{"not catalogued", false, "tpl-nobody", http.StatusServiceUnavailable, 1},
+		{"catalogued", false, 0, "tpl-ghost", http.StatusNotFound, 1},
+		{"not catalogued", false, 0, "tpl-nobody", http.StatusServiceUnavailable, 1},
 		// One ignored point read, then the walk's three one-row pages.
-		{"catalogued, an old cell", true, "tpl-ghost", http.StatusNotFound, 4},
-		{"not catalogued, an old cell", true, "tpl-nobody", http.StatusServiceUnavailable, 4},
+		{"catalogued, an old cell", true, 0, "tpl-ghost", http.StatusNotFound, 4},
+		{"not catalogued, an old cell", true, 0, "tpl-nobody", http.StatusServiceUnavailable, 4},
+		// A read that fails counts as "not catalogued": the answer is the
+		// one for an id the catalogue does not list, never a fan-out.
+		{"the point read fails", false, 1, "tpl-ghost", http.StatusServiceUnavailable, 1},
+		{"an old cell's walk fails", true, 3, "tpl-ghost", http.StatusServiceUnavailable, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc.oldCell = tc.oldCell
+			fc.oldCell, fc.failRead = tc.oldCell, tc.failRead
 			fc.takeCatalogReads()
 			if rr := serveGW(gw, http.MethodGet, "/v1/templates/"+tc.id, ""); rr.Code != tc.code {
 				t.Fatalf("= %d %s, want %d", rr.Code, rr.Body.String(), tc.code)
