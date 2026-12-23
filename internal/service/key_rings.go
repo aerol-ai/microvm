@@ -36,6 +36,10 @@ import (
 // and each node reseals only the rows its own ring sealed.
 // TestKeyRingCallSites fails on any other use of s.cipher.
 
+// KeyRingInsecureShared is /health's key_ring on a lab's orchestrator
+// node that keeps one shared ring (config.SharedRingLab).
+const KeyRingInsecureShared = "insecure-shared"
+
 // keyRing is the ring this node holds. A zero Service is a single node.
 func (s *Service) keyRing() config.KeyRing {
 	if s == nil {

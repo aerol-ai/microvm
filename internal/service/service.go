@@ -7498,6 +7498,12 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 		keyCustody = "revoked"
 		status = "degraded"
 	}
+	// A lab's orchestrator node on one shared ring says so where an
+	// operator looks. Not degraded: it is how the lab is meant to run.
+	keyRing := ""
+	if s.cfg.SharedRingLab() {
+		keyRing = KeyRingInsecureShared
+	}
 
 	clusterTopology := ""
 	clusterNodes := 0
@@ -7527,6 +7533,7 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 		ClusterTopology: clusterTopology,
 		ClusterNodes:    clusterNodes,
 		KeyCustody:      keyCustody,
+		KeyRing:         keyRing,
 		Version:         version.Version,
 	}, nil
 }

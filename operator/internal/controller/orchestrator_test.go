@@ -147,6 +147,11 @@ func TestRefuseOrchestrator(t *testing.T) {
 		{"control-only bad endpoint", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.LinkEndpoints = []string{":443"} }, "linkEndpoints"},
 		{"control-only no servers", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Servers.Count = 0 }, "3 or 5"},
 		{"control-only no disk", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Servers.Storage = v1.StorageSpec{} }, "storage.size is empty"},
+		// Each lab key switch on its own shape only.
+		{"lab data ring on a control-only cell", controlOnlyCluster, annotate(AnnotationInsecureDataRing), "orchestrator.remote only"},
+		{"lab data ring on a local cell", testCluster, annotate(AnnotationInsecureDataRing), "orchestrator.remote only"},
+		{"lab shared ring on a remote cell", remoteCluster, annotate(AnnotationInsecureSharedRing), "orchestrator.controlOnly only"},
+		{"lab shared ring on a local cell", testCluster, annotate(AnnotationInsecureSharedRing), "orchestrator.controlOnly only"},
 		{"local no servers", testCluster, func(c *v1.AerolCluster) { c.Spec.Servers.Count = 0 }, "3 or 5"},
 		{"local no gateways", testCluster, func(c *v1.AerolCluster) { c.Spec.Gateways.MinReplicas = 0 }, "at least 1"},
 		{"local no pools", testCluster, func(c *v1.AerolCluster) { c.Spec.WorkerPools = nil }, "workerPools is empty"},
@@ -175,6 +180,21 @@ func TestRefuseOrchestrator(t *testing.T) {
 	noLinks.Spec.Orchestrator.ControlOnly.LinkEndpoints = nil
 	if got := refuseSpec(noLinks); got != "" {
 		t.Errorf("control-only with no link endpoints is refused: %s", got)
+	}
+	labRing := controlOnlyCluster()
+	annotate(AnnotationInsecureSharedRing)(labRing)
+	if got := refuseSpec(labRing); got != "" {
+		t.Errorf("a lab shared ring on a control-only cell is refused: %s", got)
+	}
+}
+
+// annotate sets one lab annotation to "true".
+func annotate(key string) func(c *v1.AerolCluster) {
+	return func(c *v1.AerolCluster) {
+		if c.Annotations == nil {
+			c.Annotations = map[string]string{}
+		}
+		c.Annotations[key] = "true"
 	}
 }
 
@@ -532,6 +552,16 @@ func TestOrchestratorPodSettings(t *testing.T) {
 	bare.Spec.Orchestrator.ControlOnly.LinkEndpoints = nil
 	if _, ok := env(stamp(bare, node("prod-server-1", v1.RoleServer, "", "z-b"), TemplateServer), AgentContainer, "SB_CLUSTER_LINK_ENDPOINTS"); ok {
 		t.Fatal("link endpoints set with none given")
+	}
+	// A control-only server holds the control ring alone unless the lab
+	// annotation asks for one shared ring.
+	if _, ok := env(srv, AgentContainer, "SB_CLUSTER_INSECURE_SHARED_RING"); ok {
+		t.Fatal("a control-only server keeps a shared ring without the lab annotation")
+	}
+	labCell := controlOnlyCluster()
+	annotate(AnnotationInsecureSharedRing)(labCell)
+	if lab := stamp(labCell, node("prod-server-1", v1.RoleServer, "", "z-b"), TemplateServer); !has(lab, "SB_CLUSTER_INSECURE_SHARED_RING", "true") {
+		t.Fatalf("lab control-only server env = %+v", lab.Spec.Containers[containerIndex(lab.Spec.Containers, AgentContainer)].Env)
 	}
 
 	gw := stamp(remoteCluster(), node("prod-gateway-0", v1.RoleGateway, "", "z-a"), TemplateGateway)

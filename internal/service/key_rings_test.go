@@ -37,6 +37,47 @@ func dataRingCfg() config.Config {
 	return config.Config{EnableCluster: true, NodeRole: config.NodeRoleWorker, ClusterOrchestratorRemote: true}
 }
 
+// labSharedRingCfg is a lab's orchestrator node on the opt-out
+// (SB_CLUSTER_INSECURE_SHARED_RING): a link listener and one shared ring.
+func labSharedRingCfg() config.Config {
+	return config.Config{EnableCluster: true, NodeRole: config.NodeRoleMixed, ClusterLinkListenAddr: "127.0.0.1:7443", ClusterInsecureSharedRing: true}
+}
+
+// TestHealthShowsTheLabRing: /health names a lab's shared-ring
+// orchestrator node, and nothing else, without degrading it.
+func TestHealthShowsTheLabRing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  config.Config
+		want string
+	}{
+		{"lab opt-out", labSharedRingCfg(), KeyRingInsecureShared},
+		{"split orchestrator", controlRingCfg(), ""},
+		{"single node", config.Config{}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+			svc.docker = &fakeCapacityRuntime{}
+			svc.cfg.EnableCluster = tc.cfg.EnableCluster
+			svc.cfg.NodeRole = tc.cfg.NodeRole
+			svc.cfg.ClusterLinkListenAddr = tc.cfg.ClusterLinkListenAddr
+			svc.cfg.ClusterNoSandboxRoutes = tc.cfg.ClusterNoSandboxRoutes
+			svc.cfg.ClusterInsecureSharedRing = tc.cfg.ClusterInsecureSharedRing
+			h, err := svc.Health(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.KeyRing != tc.want {
+				t.Fatalf("key_ring = %q, want %q", h.KeyRing, tc.want)
+			}
+			raw, _ := json.Marshal(h)
+			if strings.Contains(string(raw), `"key_ring"`) != (tc.want != "") {
+				t.Fatalf("health JSON = %s", raw)
+			}
+		})
+	}
+}
+
 func TestKeyRingAccessors(t *testing.T) {
 	c := newTestCipher(t)
 	for _, tc := range []struct {
@@ -48,6 +89,10 @@ func TestKeyRingAccessors(t *testing.T) {
 		{"flat server", sharedRingCfg(), true, true, true},
 		{"flat worker", config.Config{EnableCluster: true, NodeRole: config.NodeRoleWorker}, true, true, true},
 		{"split orchestrator", controlRingCfg(), false, true, false},
+		// Routes on are never read as leave to hold the data ring (config
+		// refuses this node at start; here, the accessors still hold).
+		{"link listener with routes on", config.Config{EnableCluster: true, NodeRole: config.NodeRoleMixed, ClusterLinkListenAddr: "127.0.0.1:7443"}, false, true, false},
+		{"link listener on the lab opt-out", labSharedRingCfg(), true, true, true},
 		{"remote gateway or worker", dataRingCfg(), true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

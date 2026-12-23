@@ -20,13 +20,19 @@ import (
 //	              never sent over the link: a remote join's answer carries
 //	              no key ring (internal/cluster remoteJoinAnswer).
 //	control ring  Aerol's: what only the orchestrator opens (the server
-//	              signing seed, until Phase 4b moves it). Held by
-//	              orchestrator nodes that listen for links and serve no
-//	              sandbox route.
+//	              signing seed, until Phase 4b moves it). Held by every
+//	              orchestrator node that listens for links
+//	              (SB_CLUSTER_LINK_LISTEN), whatever else it sets.
 //
 // A node still holds one ring. The two never meet because the data ring is
 // made on the customer's side and nothing carries it across; which users
 // may use the ring on which node is internal/service's key_rings.go.
+//
+// A control node never infers it may hold more: the link listener alone
+// makes it one, and it refuses to start with anything that would make it
+// a holder of the data plane's data (checkControlRing). The one way out is
+// SB_CLUSTER_INSECURE_SHARED_RING=true, for a lab, which keeps one shared
+// ring, logs a warning at start and shows on /health.
 
 // KeyRing is the ring a node holds.
 type KeyRing int
@@ -35,10 +41,9 @@ const (
 	// KeyRingShared is one ring for both jobs: a single node, a flat
 	// cluster, and anything not split. The default.
 	KeyRingShared KeyRing = iota
-	// KeyRingControl is an orchestrator node of a split cell: it listens
-	// for links (SB_CLUSTER_LINK_LISTEN) and serves no sandbox route
-	// (SB_CLUSTER_SERVE_SANDBOX_ROUTES=false, which only a server-only node
-	// may set). It never holds the customer's data ring.
+	// KeyRingControl is an orchestrator node of a split cell: any node
+	// that listens for links (SB_CLUSTER_LINK_LISTEN). It never holds the
+	// customer's data ring.
 	KeyRingControl
 	// KeyRingData is a gateway or worker of a split cell
 	// (SB_CLUSTER_ORCHESTRATOR=remote). It holds the data ring.
@@ -55,19 +60,60 @@ func (k KeyRing) String() string {
 	return "shared"
 }
 
-// KeyRing reports which ring this node holds. A link listener on a node
-// that still serves sandbox routes (a lab shape) keeps one shared ring: it
-// seals its own sandboxes' data, so it needs the ring for both jobs.
+// KeyRing reports which ring this node holds. The link listener alone
+// decides it for an orchestrator node: nothing else it sets (its routes,
+// its roles) is read as leave to hold more. Only the lab opt-out keeps a
+// shared ring there.
 func (c Config) KeyRing() KeyRing {
 	switch {
 	case !c.EnableCluster:
 		return KeyRingShared
 	case c.ClusterOrchestratorRemote:
 		return KeyRingData
-	case c.ClusterLinkListenAddr != "" && c.ClusterNoSandboxRoutes:
+	case c.ClusterLinkListenAddr != "" && !c.ClusterInsecureSharedRing:
 		return KeyRingControl
 	}
 	return KeyRingShared
+}
+
+// SharedRingLab reports a link-listener node on the lab opt-out: it holds
+// one ring for both jobs, so it could open the data plane's sealed data.
+// sandboxd warns at start and /health shows it.
+func (c Config) SharedRingLab() bool {
+	return c.EnableCluster && c.ClusterLinkListenAddr != "" && c.ClusterInsecureSharedRing
+}
+
+// checkControlRing refuses a control node anything that would make it hold
+// the data plane's data:
+//
+//   - Sandbox routes. It holds no data ring, so it can seal no sandbox's
+//     data (its roles follow: SB_CLUSTER_SERVE_SANDBOX_ROUTES=false is for
+//     server-only nodes).
+//   - SB_CLUSTER_INSECURE_CREDENTIALS. That switch skips the cluster's
+//     key checks so a node runs on a plain key handed in from outside its
+//     cell, which is how a lab gives nodes a plain data ring. A control
+//     node's ring comes only from its own cell: init on the first server
+//     writes it, a server join copies it. That plain key in sandboxd.env
+//     is the control ring itself, so it is not refused.
+//
+// A data ring by its other name, SB_CLUSTER_ORCHESTRATOR=remote, is
+// already refused with a link listener: the listener needs the server role
+// and remote mode refuses it (validateLinkConfig). A wrapped file
+// cannot be told apart from a data ring by its bytes; the guard there is
+// that nothing sends the data ring to this side (no join answer carries
+// it, and the operator gives one only to a remote cell's nodes).
+func checkControlRing(cfg Config) error {
+	if cfg.KeyRing() != KeyRingControl {
+		return nil
+	}
+	const optOut = " (SB_CLUSTER_INSECURE_SHARED_RING=true keeps one shared ring, for a lab only)"
+	if !cfg.ClusterNoSandboxRoutes {
+		return errors.New("SB_CLUSTER_LINK_LISTEN makes this node an orchestrator node that holds only the control ring, so it can seal no sandbox's data: set SB_CLUSTER_SERVE_SANDBOX_ROUTES=false and give it only the server role" + optOut)
+	}
+	if cfg.ClusterInsecureCredentials {
+		return errors.New("SB_CLUSTER_LINK_LISTEN refuses SB_CLUSTER_INSECURE_CREDENTIALS=true: an orchestrator node's ring comes only from its own cell (init on the first server, a server join after), never from a plain key handed in past the key checks, which could be the data plane's" + optOut)
+	}
+	return nil
 }
 
 // errDataRingNotWrapped is a remote node whose data ring is not wrapped.

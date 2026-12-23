@@ -180,6 +180,11 @@ func (cfg *Config) loadLinkConfig() error {
 		return err
 	}
 	cfg.ClusterNoSandboxRoutes = set && !serve
+	shared, _, err := envBoolStrict("SB_CLUSTER_INSECURE_SHARED_RING")
+	if err != nil {
+		return err
+	}
+	cfg.ClusterInsecureSharedRing = shared
 	return cfg.validateLinkConfig()
 }
 
@@ -209,6 +214,9 @@ func (cfg *Config) validateLinkConfig() error {
 		if other := cfg.linkPortTaken(port, "SB_CLUSTER_LINK_LISTEN"); other != "" {
 			return fmt.Errorf("SB_CLUSTER_LINK_LISTEN %q uses the port of %s; give it a port of its own", cfg.ClusterLinkListenAddr, other)
 		}
+	}
+	if cfg.ClusterInsecureSharedRing && cfg.ClusterLinkListenAddr == "" {
+		return errors.New("SB_CLUSTER_INSECURE_SHARED_RING is for a lab's orchestrator node: it needs SB_CLUSTER_LINK_LISTEN")
 	}
 	if len(cfg.ClusterLinkEndpoints) > 0 {
 		// What remote gateways dial: the link listener as reached from the

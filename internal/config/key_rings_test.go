@@ -20,8 +20,11 @@ func TestKeyRingRole(t *testing.T) {
 		{"flat server", Config{EnableCluster: true, NodeRole: NodeRoleServer}, KeyRingShared},
 		{"flat worker", Config{EnableCluster: true, NodeRole: NodeRoleWorker}, KeyRingShared},
 		{"flat server serving no sandbox route", Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterNoSandboxRoutes: true}, KeyRingShared},
-		{"link listener still serving sandbox routes (lab)", Config{EnableCluster: true, NodeRole: NodeRoleMixed, ClusterLinkListenAddr: ":7443"}, KeyRingShared},
+		// The link listener alone decides: serving routes is never read as
+		// leave to hold the data ring (checkControlRing refuses that node).
+		{"link listener still serving sandbox routes", Config{EnableCluster: true, NodeRole: NodeRoleMixed, ClusterLinkListenAddr: ":7443"}, KeyRingControl},
 		{"split orchestrator", Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterLinkListenAddr: ":7443", ClusterNoSandboxRoutes: true}, KeyRingControl},
+		{"link listener on the lab opt-out", Config{EnableCluster: true, NodeRole: NodeRoleMixed, ClusterLinkListenAddr: ":7443", ClusterInsecureSharedRing: true}, KeyRingShared},
 		{"remote gateway", Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true}, KeyRingData},
 		{"remote worker", Config{EnableCluster: true, NodeRole: NodeRoleWorker, ClusterOrchestratorRemote: true}, KeyRingData},
 	}
@@ -29,6 +32,11 @@ func TestKeyRingRole(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.cfg.KeyRing(); got != tc.want {
 				t.Fatalf("KeyRing() = %s, want %s", got, tc.want)
+			}
+			// Only a link-listener node on the opt-out is the lab case.
+			lab := tc.cfg.EnableCluster && tc.cfg.ClusterLinkListenAddr != "" && tc.want == KeyRingShared
+			if tc.cfg.SharedRingLab() != lab {
+				t.Fatalf("SharedRingLab() = %v, want %v", tc.cfg.SharedRingLab(), lab)
 			}
 		})
 	}
@@ -126,5 +134,121 @@ func TestLoadRemoteDataRing(t *testing.T) {
 				t.Fatalf("remote %s holds the %s ring", role, cfg.KeyRing())
 			}
 		})
+	}
+}
+
+// setControlNodeEnv is an orchestrator server with a link listener and
+// its ring as init or a server join leaves it in sandboxd.env (the key
+// file and the same key in SB_CREDENTIAL_ENCRYPTION_KEY), sandbox routes
+// on (the default) until the test turns them off.
+func setControlNodeEnv(t *testing.T, role string) {
+	t.Helper()
+	setJoinClusterEnv(t, role)
+	const key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	keyFile := filepath.Join(t.TempDir(), "credential_encryption.key")
+	if err := os.WriteFile(keyFile, []byte(key+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SB_CREDENTIAL_ENCRYPTION_KEY", key)
+	t.Setenv("SB_CREDENTIAL_ENCRYPTION_KEY_PATH", keyFile)
+	t.Setenv("SB_CREDENTIAL_KEY_CUSTODY", "")
+	t.Setenv("SB_CLUSTER_INSECURE_CREDENTIALS", "")
+	t.Setenv("SB_CLUSTER_LINK_LISTEN", "0.0.0.0:7443")
+	t.Setenv("SB_CLUSTER_SERVE_SANDBOX_ROUTES", "")
+	t.Setenv("SB_CLUSTER_INSECURE_SHARED_RING", "")
+}
+
+// TestLoadControlRing: a server with a link listener is a control node
+// whatever else it sets (fail closed: nothing is inferred from routes or
+// roles). It refuses to start when it would hold the data plane's data
+// or a plain key handed in past the key checks; only the lab opt-out
+// keeps one shared ring, and that is loud.
+func TestLoadControlRing(t *testing.T) {
+	for _, tc := range []struct {
+		name, role string
+		env        map[string]string
+		want       string // "" loads
+		ring       KeyRing
+	}{
+		{name: "server-only, routes off, ring from its own cell", role: NodeRoleServer,
+			env: map[string]string{"SB_CLUSTER_SERVE_SANDBOX_ROUTES": "false"}, ring: KeyRingControl},
+		{name: "ring only in the key file", role: NodeRoleServer,
+			env: map[string]string{"SB_CLUSTER_SERVE_SANDBOX_ROUTES": "false", "SB_CREDENTIAL_ENCRYPTION_KEY": ""}, ring: KeyRingControl},
+		{name: "routes on", role: NodeRoleServer,
+			want: "set SB_CLUSTER_SERVE_SANDBOX_ROUTES=false"},
+		{name: "routes on, a mixed node", role: NodeRoleMixed,
+			want: "set SB_CLUSTER_SERVE_SANDBOX_ROUTES=false"},
+		{name: "a plain key handed in past the key checks", role: NodeRoleServer,
+			env:  map[string]string{"SB_CLUSTER_SERVE_SANDBOX_ROUTES": "false", "SB_CLUSTER_INSECURE_CREDENTIALS": "true"},
+			want: "refuses SB_CLUSTER_INSECURE_CREDENTIALS=true"},
+		{name: "lab opt-out: routes on and a plain key past the checks", role: NodeRoleMixed,
+			env:  map[string]string{"SB_CLUSTER_INSECURE_SHARED_RING": "true", "SB_CLUSTER_INSECURE_CREDENTIALS": "true"},
+			ring: KeyRingShared},
+		{name: "opt-out typo", role: NodeRoleServer,
+			env: map[string]string{"SB_CLUSTER_INSECURE_SHARED_RING": "yes"}, want: "must be true or false"},
+		{name: "opt-out with no link listener", role: NodeRoleServer,
+			env: map[string]string{"SB_CLUSTER_LINK_LISTEN": "", "SB_CLUSTER_INSECURE_SHARED_RING": "true"}, want: "needs SB_CLUSTER_LINK_LISTEN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setControlNodeEnv(t, tc.role)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			cfg, err := Load()
+			if tc.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("Load = %v, want %q", err, tc.want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.KeyRing() != tc.ring || cfg.SharedRingLab() != (tc.ring == KeyRingShared) {
+				t.Fatalf("ring %s, lab %v", cfg.KeyRing(), cfg.SharedRingLab())
+			}
+		})
+	}
+	// A data ring by its other name: remote mode, even with a properly
+	// wrapped data ring, is refused on a link-listener server, because the
+	// listener needs the server role and remote mode refuses it.
+	setControlNodeEnv(t, NodeRoleServer)
+	t.Setenv("SB_CLUSTER_SERVE_SANDBOX_ROUTES", "false")
+	t.Setenv("SB_CLUSTER_ORCHESTRATOR", "remote")
+	setDataRingEnv(t)
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_ORCHESTRATOR=remote refuses SB_NODE_ROLE") {
+		t.Fatalf("a link-listener server with a wrapped data ring = %v", err)
+	}
+	// `sandboxd key` still loads on a misconfigured control node: it is
+	// how the key is put right.
+	setControlNodeEnv(t, NodeRoleServer)
+	t.Setenv("SB_CLUSTER_ORCHESTRATOR", "")
+	if _, err := LoadForKeyTool(); err != nil {
+		t.Fatalf("key tool on a control node = %v", err)
+	}
+}
+
+// TestSharedRingLabNotInEnterprise: enterprise mode refuses the lab
+// opt-out with the other cluster escape hatches.
+func TestSharedRingLabNotInEnterprise(t *testing.T) {
+	for k, v := range map[string]string{
+		"SB_PAT_TOKEN":                        strings.Repeat("x", minEnterpriseCredentialBytes),
+		"SB_ENTERPRISE_MODE":                  "true",
+		"SB_ENABLE_CLUSTER":                   "true",
+		"SB_CLUSTER_BOOTSTRAP":                "true",
+		"SB_CLUSTER_TLS_DIR":                  t.TempDir(),
+		"SB_SECRET_AUDIT_EXPORT_URL":          "https://audit.example/export",
+		"SB_SECRET_AUDIT_EXPORT_BEARER_TOKEN": strings.Repeat("e", minEnterpriseCredentialBytes),
+		"SB_GOSSIP_SECRET_KEY":                strings.Repeat("g", 32),
+		"SB_CREDENTIAL_ENCRYPTION_KEY":        strings.Repeat("k", 32),
+		"SB_MCP_RATE_LIMIT":                   "20",
+		"SB_SECRET_RECIPIENT_BACKUP_COUNT":    "2",
+		"SB_CLUSTER_LINK_LISTEN":              "0.0.0.0:7443",
+		"SB_CLUSTER_INSECURE_SHARED_RING":     "true",
+	} {
+		t.Setenv(k, v)
+	}
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "insecure escape hatches") {
+		t.Fatalf("enterprise lab ring = %v", err)
 	}
 }

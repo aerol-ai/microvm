@@ -2257,6 +2257,11 @@ type Config struct {
 	// orchestrator node that serves no sandbox route (D5). Stored the
 	// other way round so a Config built in code serves them, as before.
 	ClusterNoSandboxRoutes bool
+	// ClusterInsecureSharedRing is SB_CLUSTER_INSECURE_SHARED_RING=true: a
+	// lab's orchestrator node with a link listener keeps one shared key
+	// ring instead of the control ring alone (key_rings.go). Never in
+	// enterprise mode.
+	ClusterInsecureSharedRing bool
 	// ClusterJoinListenAddr is the join listener (plans/kubectl-style-
 	// cluster-ops.md eng D3): TLS with this server's node cert, no client
 	// cert, and only the three join paths. Server roles in cluster mode
@@ -3923,6 +3928,13 @@ func load(keyTool bool) (Config, error) {
 	if err := cfg.loadLinkConfig(); err != nil {
 		return Config{}, err
 	}
+	// After the link settings, which decide the ring (key_rings.go). Not
+	// for `sandboxd key`, which is how a node's key is put right.
+	if !keyTool {
+		if err := checkControlRing(cfg); err != nil {
+			return Config{}, err
+		}
+	}
 	if err := cfg.loadPATScopeConfig(); err != nil {
 		return Config{}, err
 	}
@@ -4049,7 +4061,7 @@ func load(keyTool bool) (Config, error) {
 			return Config{}, errors.New("SB_ISOLATE_JAIL_PIDS_MAX must be > 0 when SB_ENTERPRISE_MODE=true and SB_ENABLE_ISOLATE=true (an unbounded tenant cgroup can exhaust the host PID space)")
 		}
 		if cfg.EnableCluster {
-			if cfg.ClusterInsecureGossip || cfg.ClusterInsecureCredentials {
+			if cfg.ClusterInsecureGossip || cfg.ClusterInsecureCredentials || cfg.ClusterInsecureSharedRing {
 				return Config{}, errors.New("cluster insecure escape hatches are forbidden when SB_ENTERPRISE_MODE=true")
 			}
 			caKeyPath := filepath.Join(cfg.ClusterTLSDir, "ca.key")

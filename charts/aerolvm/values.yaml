@@ -784,6 +784,12 @@ cluster:
       linkService:
         type: LoadBalancer
         annotations: {}
+      # The servers hold only the control ring, never a customer's data
+      # ring, and refuse to start with anything that would give them one.
+      # true keeps one shared key ring on them instead: a lab only. Each
+      # server warns at start and shows key_ring "insecure-shared" on
+      # /health.
+      insecureSharedRing: false
   # The Kubernetes agent-sandbox API (C17; docs: Kubernetes API): the
   # gateways serve agents.x-k8s.io/v1beta1 Sandbox, so `kubectl get
   # sandboxes` and agent-sandbox clients work against AerolVM. Namespace N

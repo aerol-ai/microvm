@@ -1474,6 +1474,17 @@ jobs:
             echo "::error::an orchestrator-only cell with identity off rendered"
             exit 1
           fi
+          # The servers' lab shared-ring switch: off by default, an
+          # annotation when on, and only on an orchestrator-only cell.
+          if grep -q 'insecure-shared-ring' <<<"$out"; then
+            echo "::error::an orchestrator-only cell kept a shared key ring by default"
+            exit 1
+          fi
+          helm template t charts/aerolvm $control --set cluster.orchestrator.controlOnly.insecureSharedRing=true | grep -q 'aerolvm.io/insecure-shared-ring: "true"' || { echo "::error::the lab shared-ring switch rendered no annotation"; exit 1; }
+          if helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.controlOnly.insecureSharedRing=true >/dev/null 2>&1; then
+            echo "::error::a shared key ring on a cell that is not orchestrator-only rendered"
+            exit 1
+          fi
           edge="--set edge.enabled=true --set edge.domain=aerolvm.test --set edge.certManager.issuerRef.name=ci"
           helm lint charts/aerolvm $edge
           helm template t charts/aerolvm $edge | grep -q 'kind: Certificate'

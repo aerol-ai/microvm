@@ -16,6 +16,10 @@ that works is this cell's admin token, which must never leave it. */}}
 {{- if and $controlOnly (not .Values.identity.enabled) }}
 {{- fail "cluster.orchestrator.controlOnly needs identity.enabled=true: each remote cell's operator signs in with an API token made on this cell, and with identity off no node takes one" }}
 {{- end }}
+{{- $sharedRing := .Values.cluster.orchestrator.controlOnly.insecureSharedRing }}
+{{- if and $sharedRing (not $controlOnly) }}
+{{- fail "cluster.orchestrator.controlOnly.insecureSharedRing is for a control-only cell: set controlOnly.enabled, or leave it false" }}
+{{- end }}
 {{- if $isRemote }}
 {{- if not $remote.joinURL }}
 {{- fail "cluster.orchestrator.remote needs joinURL, the orchestrator's join listener as this cluster reaches it" }}
@@ -201,13 +205,16 @@ metadata:
   name: {{ .Values.cluster.name }}
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
-  {{- if and $isRemote (or $remote.insecureAPI $remote.insecureDataRing) }}
+  {{- if or (and $isRemote (or $remote.insecureAPI $remote.insecureDataRing)) $sharedRing }}
   annotations:
-    {{- if $remote.insecureAPI }}
+    {{- if and $isRemote $remote.insecureAPI }}
     aerolvm.io/insecure-orchestrator-api: "true"
     {{- end }}
-    {{- if $remote.insecureDataRing }}
+    {{- if and $isRemote $remote.insecureDataRing }}
     aerolvm.io/insecure-data-ring: "true"
+    {{- end }}
+    {{- if $sharedRing }}
+    aerolvm.io/insecure-shared-ring: "true"
     {{- end }}
   {{- end }}
 spec:

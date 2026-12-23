@@ -82,6 +82,10 @@ const (
 	// AnnotationInsecureDataRing gives a remote cell a plain data ring the
 	// operator makes, with no key store: a lab only.
 	AnnotationInsecureDataRing = "aerolvm.io/insecure-data-ring"
+	// AnnotationInsecureSharedRing keeps one shared key ring on a
+	// control-only cell's servers instead of the control ring alone: a lab
+	// only. sandboxd warns at start and shows it on /health.
+	AnnotationInsecureSharedRing = "aerolvm.io/insecure-shared-ring"
 	// WrappedDataRingKey is the key of orchestrator.remote.dataRing's
 	// wrappedKeySecret, and DataRingKey the key of a lab's plain ring.
 	WrappedDataRingKey = "wrapped"
@@ -114,6 +118,12 @@ func DataRingSecret(cluster string) string { return cluster + "-data-ring" }
 // insecureDataRing: a lab remote cell, whose data ring is a plain key.
 func insecureDataRing(c *v1.AerolCluster) bool {
 	return c.Annotations[AnnotationInsecureDataRing] == "true"
+}
+
+// insecureSharedRing: a lab control-only cell, whose servers keep one
+// shared key ring (SB_CLUSTER_INSECURE_SHARED_RING).
+func insecureSharedRing(c *v1.AerolCluster) bool {
+	return c.Annotations[AnnotationInsecureSharedRing] == "true"
 }
 
 // LinkService is a control-only cell's link listener Service.
@@ -168,6 +178,15 @@ func refuseOrchestrator(c *v1.AerolCluster) string {
 	o, s := c.Spec.Orchestrator, c.Spec
 	if o != nil && o.Remote != nil && o.ControlOnly != nil {
 		return "orchestrator.remote and orchestrator.controlOnly are both set: a cell either runs its orchestrator elsewhere or is only one"
+	}
+	// Each lab key switch on its own shape only: a data ring is never
+	// given to an orchestrator node, and the shared-ring opt-out is only
+	// for one.
+	if insecureDataRing(c) && orchestratorShape(c) != shapeRemote {
+		return "the annotation " + AnnotationInsecureDataRing + " is for orchestrator.remote only: no other cell's nodes hold a data ring"
+	}
+	if insecureSharedRing(c) && orchestratorShape(c) != shapeControlOnly {
+		return "the annotation " + AnnotationInsecureSharedRing + " is for orchestrator.controlOnly only"
 	}
 	switch orchestratorShape(c) {
 	case shapeRemote:
@@ -525,6 +544,11 @@ func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
 		}
 		if eps := c.Spec.Orchestrator.ControlOnly.LinkEndpoints; len(eps) > 0 {
 			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_LINK_ENDPOINTS", Value: strings.Join(eps, ",")})
+		}
+		// Only from the lab annotation: a server with a link listener
+		// otherwise holds the control ring alone (config.KeyRing).
+		if insecureSharedRing(c) {
+			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_INSECURE_SHARED_RING", Value: "true"})
 		}
 		setEnv(spec, AgentContainer, env)
 	case remoteOrchestrator(c) != nil && role != v1.RoleServer:

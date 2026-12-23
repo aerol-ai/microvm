@@ -152,6 +152,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		}
 	}()
 	logger.Info("starting sandboxd", "version", version.Version, "addr", cfg.ListenAddr())
+	warnSharedRingLab(logger, cfg)
 	configureHostMediatedNodeGuard(cfg, logger)
 	configureEgressRanges(cfg, logger)
 	// Before anything dials a toolbox: every toolbox connection is
@@ -2297,6 +2298,18 @@ func warnSwitchedOffRuntimes(logger *slog.Logger, switchedOff []string) {
 	}
 	logger.Warn("SB_HOST_RUNTIMES lists runtimes this node cannot run, so it does not advertise them: turn on SB_ENABLE_FIRECRACKER, SB_ENABLE_WASM or SB_ENABLE_ISOLATE (WASM and isolate run only on a worker; firecracker-nitro only with SB_FIRECRACKER_BACKEND=nitro, firecracker only without it), or remove them from SB_HOST_RUNTIMES",
 		"runtimes", strings.Join(switchedOff, ","))
+}
+
+// warnSharedRingLab says, at start, that this orchestrator node keeps one
+// shared key ring on the lab opt-out (plans/managed-sandbox-plane.md 4a):
+// with it the node could open the data plane's sealed data, which a
+// customer's cell must never allow. /health shows it too (key_ring).
+func warnSharedRingLab(logger *slog.Logger, cfg config.Config) {
+	if logger == nil || !cfg.SharedRingLab() {
+		return
+	}
+	logger.Warn("LAB ONLY: SB_CLUSTER_INSECURE_SHARED_RING=true: this orchestrator node keeps ONE SHARED KEY RING instead of the control ring alone, so it could open the data plane's sealed data; never run a customer's cell like this",
+		"key_ring", service.KeyRingInsecureShared)
 }
 
 // writeBypassMarker persists the current bypass flag for the next boot's
