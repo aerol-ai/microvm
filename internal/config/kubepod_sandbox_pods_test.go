@@ -55,6 +55,32 @@ func TestToolboxFollowsAnInPlaceUpgradeWithAStampedChart(t *testing.T) {
 	}
 }
 
+// Review round 3: a stamped chart image through an in-place upgrade and a
+// rollback (the env never changes, the worker's version does), a mirror
+// with a port, and a bare digest.
+func TestToolboxImageThroughUpgradeAndRollback(t *testing.T) {
+	d := "@sha256:" + strings.Repeat("a", 64)
+	stamped := "ghcr.io/aerol-ai/aerolvm:v0.7.14" + d
+	for _, s := range []struct{ ver, want string }{
+		{"v0.7.14", stamped},                            // the chart's own release: digest kept
+		{"v0.7.15", "ghcr.io/aerol-ai/aerolvm:v0.7.15"}, // upgraded in place: new tag, old digest dropped
+		{"v0.7.14", stamped},                            // rolled back: the stamped digest again
+		{"v0.7.14-12-gabc123", stamped},                 // a local build: as configured
+	} {
+		if got := toolboxImageFor(stamped, s.ver); got != s.want {
+			t.Fatalf("worker %s: toolbox %s, want %s", s.ver, got, s.want)
+		}
+	}
+	mirror := "localhost:5000/aerol/aerolvm:v0.7.14" + d
+	if got := toolboxImageFor(mirror, "v0.7.15"); got != "localhost:5000/aerol/aerolvm:v0.7.15" {
+		t.Fatalf("mirror with a port: %s", got)
+	}
+	bare := "localhost:5000/aerol/aerolvm" + d
+	if got := toolboxImageFor(bare, "v0.7.15"); got != bare {
+		t.Fatalf("bare digest: %s", got)
+	}
+}
+
 func TestLoadKubepodSandboxPods(t *testing.T) {
 	old := version.Version
 	t.Cleanup(func() { version.Version = old })
