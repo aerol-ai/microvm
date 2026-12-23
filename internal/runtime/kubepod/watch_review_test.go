@@ -313,6 +313,24 @@ func TestLostExitIsStampedWhenTheDeleteWasAsked(t *testing.T) {
 			t.Fatalf("events = %+v, want one die at %s", got, asked)
 		}
 	})
+	// A pod that went between two lists was never seen being deleted. Its
+	// exit had no time, and the service handled it against the sandbox's
+	// current run: after a destroy and a create of the same ID (#1890), a
+	// new pod of the same name, it stopped the new sandbox. It is stamped
+	// with the time the view found the pod gone: after its exit, and before
+	// any newer pod of its name started (the list held none).
+	t.Run("gone between two lists: when the view found it gone", func(t *testing.T) {
+		c := newPodCache()
+		seen := time.Date(2026, 12, 23, 9, 30, 0, 0, time.FixedZone("IST", 5*3600+1800))
+		c.now = func() time.Time { return seen }
+		c.replace([]Pod{runningPod("uid-1")}, "1")
+		ch, _ := c.subscribe()
+		c.replace(nil, "2")
+		got := drain(ch)
+		if len(got) != 1 || got[0].Action != "die" || got[0].ExitCode != ExitLost || !got[0].Time.Equal(seen) || got[0].Time.Location() != time.UTC {
+			t.Fatalf("events = %+v, want one lost exit at %s, in UTC", got, seen.UTC())
+		}
+	})
 	t.Run("a stop through the watch", func(t *testing.T) {
 		// The fake's kubelet never reports the container's end, so the
 		// stopped pod's exit is a lost one.
