@@ -200,6 +200,7 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 	// Its decommission, if any, is over.
 	c.keepDecommission(nodeID, nil)
 	c.invalidatePeerClient(nodeID)
+	c.dropLinkPeer(nodeID)
 	c.gossip.applyDenySet()
 	c.logger.Info("cluster: deleted node", "node_id", nodeID, "role", deny.Record.Role,
 		"already_deleted", !deny.Changed, "reassigned", reassigned, "orphaned", orphaned, "force", force)

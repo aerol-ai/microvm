@@ -49,6 +49,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -432,6 +433,9 @@ type linkSession struct {
 	// endpoint is the address the gateway dialed ("" on the
 	// orchestrator's end).
 	endpoint string
+	// leaf is the certificate the gateway presented (nil on the
+	// gateway's end): Authorize runs on it again (LinkServer.recheck).
+	leaf *x509.Certificate
 }
 
 // open starts a stream of kind with arg. It does not wait for the
@@ -569,6 +573,22 @@ func (r *linkRegistry) closeWhere(match func(*linkSession) bool) {
 			}
 		}
 	}
+}
+
+// leaf is the certificate of peer's newest open session, or nil.
+func (r *linkRegistry) leaf(peer string) *x509.Certificate {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var newest *linkSession
+	for _, s := range r.sessions[peer] {
+		if s != nil && s.leaf != nil && !s.mux.IsClosed() && (newest == nil || s.started.After(newest.started)) {
+			newest = s
+		}
+	}
+	if newest == nil {
+		return nil
+	}
+	return newest.leaf
 }
 
 // peers lists the peers that hold at least one open session.
@@ -746,13 +766,62 @@ func NewLinkServer(cfg LinkServerConfig) (*LinkServer, error) {
 		return nil, fmt.Errorf("cluster link: %d lanes, at most %d", cfg.Lanes, MaxLinkLanes)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &LinkServer{
-		cfg:     cfg,
-		reg:     newLinkRegistry(),
-		streams: &linkStreamServer{handlers: cfg.Handlers, maxStreams: cfg.MaxStreams, logger: cfg.Logger},
-		ctx:     ctx,
-		cancel:  cancel,
-	}, nil
+	s := &LinkServer{
+		cfg:    cfg,
+		reg:    newLinkRegistry(),
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	handlers := cfg.Handlers
+	if sync, ok := handlers[LinkStreamSync]; ok && cfg.Authorize != nil {
+		handlers = maps.Clone(handlers)
+		handlers[LinkStreamSync] = s.recheck(sync)
+	}
+	s.streams = &linkStreamServer{handlers: handlers, maxStreams: cfg.MaxStreams, logger: cfg.Logger}
+	return s, nil
+}
+
+// recheck runs Authorize again on each sync, every linkSyncEvery: a
+// gateway deleted after it linked (the deny list) or whose key was
+// replaced loses every session within one sync, on every orchestrator
+// node, and its report is not taken. Authorize ran only when a session
+// opened before, so a deleted gateway kept its link, kept reporting, and
+// kept carrying relays (BYOC M1 review P2-1). The node that applies the
+// delete drops it at once (Cluster.dropLinkPeer).
+func (s *LinkServer) recheck(next LinkStreamHandler) LinkStreamHandler {
+	return func(ctx context.Context, peerID, arg string) (func(net.Conn), error) {
+		if err := s.stillAuthorized(peerID); err != nil {
+			return nil, err
+		}
+		return next(ctx, peerID, arg)
+	}
+}
+
+// stillAuthorized runs Authorize on the certificate gatewayID's sessions
+// presented, and drops every one of them when it fails.
+func (s *LinkServer) stillAuthorized(gatewayID string) error {
+	if s.cfg.Authorize == nil {
+		return nil
+	}
+	leaf := s.reg.leaf(gatewayID)
+	if leaf == nil {
+		return nil
+	}
+	if err := s.cfg.Authorize(gatewayID, leaf); err != nil {
+		linkSessionRefusals.Add("revoked", 1)
+		if s.cfg.Logger != nil {
+			s.cfg.Logger.Warn("cluster link: gateway no longer authorized; ending its sessions", "peer", gatewayID, "error", err)
+		}
+		s.DropPeer(gatewayID)
+		return err
+	}
+	return nil
+}
+
+// DropPeer ends every session gatewayID holds to this node. Its redial is
+// refused while Authorize refuses it.
+func (s *LinkServer) DropPeer(gatewayID string) {
+	s.reg.closeWhere(func(sess *linkSession) bool { return sess.peerID == gatewayID })
 }
 
 // Listen binds addr and serves gateway sessions on it until Close.
@@ -827,7 +896,7 @@ func (s *LinkServer) accept(raw net.Conn) {
 		_ = conn.Close()
 		return
 	}
-	sess := &linkSession{peerID: peerID, lane: lane, mux: mux, started: time.Now()}
+	sess := &linkSession{peerID: peerID, lane: lane, mux: mux, started: time.Now(), leaf: leaf}
 	s.reg.put(sess)
 	if s.cfg.Logger != nil {
 		s.cfg.Logger.Info("cluster link: gateway linked", "peer", peerID, "lane", lane, "remote", raw.RemoteAddr().String())
@@ -901,6 +970,10 @@ func (s *LinkServer) Open(ctx context.Context, gatewayID, kind, arg string) (net
 	sess, ok := s.reg.get(gatewayID)
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrLinkNotLinked, gatewayID)
+	}
+	// A gateway deleted since its last sync carries nothing more.
+	if err := s.stillAuthorized(gatewayID); err != nil {
+		return nil, fmt.Errorf("%w: %s: %v", ErrLinkNotLinked, gatewayID, err)
 	}
 	return sess.open(ctx, kind, arg)
 }

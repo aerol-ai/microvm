@@ -215,6 +215,15 @@ func (c *Cluster) linkInfo() LinkInfo {
 	return info
 }
 
+// dropLinkPeer ends a deleted node's link sessions to this node at once,
+// where the deny is applied; the other orchestrator nodes end theirs at
+// the gateway's next sync (LinkServer.recheck).
+func (c *Cluster) dropLinkPeer(nodeID string) {
+	if c.link != nil {
+		c.link.server.DropPeer(nodeID)
+	}
+}
+
 // linkGatewayGone drops the cached clients whose connections rode the
 // gateway's session.
 func (c *Cluster) linkGatewayGone(gw string) {
