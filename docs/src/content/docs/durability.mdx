@@ -75,10 +75,22 @@ This is a rebuild, not a live migration. Node B starts the sandbox again from it
 ### How long it takes
 
 - **The cluster waits 30 seconds first.** A node must be silent that long before anything moves, so a short network blip does not trigger a handoff. Operators can change this with `SB_DEAD_OWNER_GRACE`.
+- **A remote cell waits 120 seconds.** When the servers run away from the workers and reach them over a link (a cell in your own cloud account), short network cuts are more common, so the wait is 120 seconds instead of 30. Counting the time the cell takes to notice the death (15 to 20 seconds), a dead worker's sandboxes start to move about 135 to 145 seconds after it dies. We worked this out from the settings; it has not been measured on a live cell. `SB_DEAD_OWNER_GRACE` changes this too.
 - **A restart gets two minutes.** When sandboxd stops cleanly (a `systemctl restart`, an upgrade, a Kubernetes pod restart), it first tells the cluster "I am restarting". The cluster then waits up to 120 seconds for it to come back before anything moves, and sends it no new sandboxes meanwhile. A crash sends no notice, so it gets the 30 seconds above. Operators can change this with `SB_CLUSTER_RESTART_WINDOW` (`0` turns it off).
 - **Then the new node takes over within about 5 seconds** and rebuilds the sandbox. A rebuild takes as long as a normal create, or longer if the node must download the image first.
 - **If a rebuild keeps failing,** 5 times in a row (about 25 seconds), the cluster hands the sandbox to another node.
 - **Requests during the handoff fail.** A request that arrives while the sandbox is moving can get `503` with "Sandbox placement in flux". Retry it.
+
+### When many nodes die at once
+
+A cut network link can look like a dead fleet: every node behind the cut goes silent at once. Moving all of their sandboxes would restart thousands of programs that were running fine. So the cluster has a brake.
+
+- **It holds when too many workers die at once.** If more than half of the workers go silent within 5 minutes, the cluster stops moving sandboxes off nodes it cannot be sure are dead. Those sandboxes stay where they are until the nodes come back.
+- **It holds when the cluster cannot hear.** In a remote cell, the gateways in your network report which workers they see. If no gateway reports, the cluster cannot tell a dead worker from a cut link, so it moves nothing.
+- **A confirmed death still moves.** When a worker's own link is gone and the gateways also lost it, both views agree. That sandbox moves, even while the brake holds.
+- **An admin can release it.** If the nodes are really gone, an admin runs `aerolvm brake release --reason "..."` (see [the CLI](/cli/#when-many-nodes-die-at-once)). The held sandboxes then move for one window. The reason goes in the audit log.
+
+The brake is on by default in a remote cell. On a cluster in one network it is off unless an operator sets `SB_CLUSTER_BRAKE=true`, so a cluster in one network fails over as before.
 
 ### Where the environment variables are
 

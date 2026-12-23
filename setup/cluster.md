@@ -222,6 +222,18 @@ If a workload can tolerate writable-layer loss but should keep its sandbox ID,
 create it with `failover.policy="recreate"`. Local-only images are rejected
 for this policy because another worker cannot pull them.
 
+**When many owners die at once, the brake may hold failover.** The leader
+holds every move and orphaning it cannot confirm while more than
+`SB_CLUSTER_BRAKE_SHARE` (50%) of the workers died inside
+`SB_CLUSTER_BRAKE_WINDOW`, and on a remote cell while the cell cannot hear
+a death at all. It is on by default only on a remote cell's orchestrator
+nodes (`SB_CLUSTER_LINK_LISTEN`); a flat cluster turns it on with
+`SB_CLUSTER_BRAKE=true`. A remote cell also waits 120 s, not 30 s
+(`SB_DEAD_OWNER_GRACE`), so a dead worker's sandboxes start to move about
+135 to 145 seconds after it dies. See
+[`runbooks/cluster-brake.md`](runbooks/cluster-brake.md) for the states,
+the manual release (`aerolvm brake release --reason`), and the alerts.
+
 See [Durability and Failover](https://microvm.aerol.ai/durability) for the
 production runbook.
 

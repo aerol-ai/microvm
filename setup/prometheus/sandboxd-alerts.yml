@@ -854,6 +854,58 @@ groups:
           description: "aerolvm_cluster_topology_ok has been 0 for 5 minutes on {{ $labels.instance }}. Either more than 10 live ingress nodes without a declared shard-aware router, or mixed/hybrid roles above 10 live nodes. See /health cluster_topology for the exact reason."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-ingress-topology.md"
 
+  # The mass-death brake and the gateways' liveness reports
+  # (internal/cluster/brake.go, liveness.go). Only the leader sets the held
+  # gauge; every other server reports 0, so the rules take the max.
+  - name: sandboxd.cluster-brake
+    interval: 30s
+    rules:
+      # The leader holds the moves of nodes it calls dead: more than the
+      # share of workers died inside the window, or the cell cannot hear
+      # them (its gateways stopped reporting). Their sandboxes stay where
+      # they are, down, until the nodes come back or an admin releases the
+      # brake. A short hold is a cut that healed; five minutes needs a
+      # person to decide.
+      - alert: SandboxdClusterBrakeHeld
+        expr: max(aerolvm_cluster_brake_held) == 1
+        for: 5m
+        labels:
+          severity: critical
+          component: cluster-brake
+        annotations:
+          summary: "The mass-death brake holds: sandboxes on dead nodes are not being moved"
+          description: "aerolvm_cluster_brake_held has been 1 for 5 minutes. The leader is holding failover for nodes it calls dead, because more than the share of workers died at once or the cell's gateways stopped reporting. Run `aerolvm brake` to see why and which nodes. If the nodes are really gone, release it with `aerolvm brake release --reason`."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterbrakeheld"
+      # A worker's own link (its capacity pushes) still reaches the cell
+      # while the gateways' gossip has lost it, for a quarter of an hour:
+      # a partition inside the data plane. The worker is not moved; its
+      # sandboxes may not be reachable through the gateways.
+      - alert: SandboxdClusterLivenessViewsDisagree
+        expr: sum(rate(aerolvm_cluster_liveness_views_disagree_total[10m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: cluster-brake
+        annotations:
+          summary: "Gateways lost a worker that still reaches the cell"
+          description: "For 15 minutes the leader has found a worker that the gateways' liveness reports no longer name while its own capacity pushes still arrive. The worker is kept, not moved. Check the gateways' gossip against the worker (`aerolvm get nodes`)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlivenessviewsdisagree"
+      # Orchestrator nodes keep refusing liveness reports: a change-only or
+      # hash-only report that does not match the list they hold. Each
+      # refusal makes the gateway send its full list next, so a steady rate
+      # means the two sides never agree, and the reports cost a full list
+      # every sync.
+      - alert: SandboxdClusterLivenessReportsRefused
+        expr: sum(rate(aerolvm_cluster_liveness_reports_total{key="refused"}[10m])) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+          component: cluster-brake
+        annotations:
+          summary: "Orchestrator nodes keep refusing the gateways' liveness reports"
+          description: "More than one liveness report every 10 seconds has been refused for 15 minutes. A gateway and an orchestrator node disagree on the list the reports build on. The cell still works (each refusal brings a full list), but check that gateways and orchestrator nodes run builds of one release."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlivenessreportsrefused"
+
   - name: sandboxd.remote-mcp
     interval: 30s
     rules:

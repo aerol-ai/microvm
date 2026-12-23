@@ -353,6 +353,17 @@ wrk-2        worker   Ready,SchedulingDisabled   v0.7.0    9
 
 `drain` waits 10 minutes by default and leaves the node cordoned either way. `--migrate` moves its WASM sandboxes to another worker first. `--evacuate` moves each `failover.policy="recreate"` sandbox to another worker, in another zone when one has room: the new copy's image is pulled first, then the old copy stops and the new one starts with the same ID and link, so the downtime is a stop plus a start. The owners of its other sandboxes get a notice in each sandbox's audit log. `delete node` works for every role. A deleted node is refused by every other node until it joins again with a new token, so run `sudo sandboxd reset --yes` on that machine before you reuse it. Deleting a node that still owns sandboxes needs `--force`. Each of these is safe to run again.
 
+### When many nodes die at once
+
+If more than a share of the workers die at once, or the cluster cannot hear whether they died, the leader holds their sandboxes where they are. It does not move them. A cut network link looks like a dead fleet, and moving every sandbox would be worse than waiting. See [Durability](/durability/#when-many-nodes-die-at-once).
+
+| To do this | Run |
+|---|---|
+| See whether the brake holds, and which nodes it holds | `aerolvm brake` |
+| Let the held moves go ahead for one window | `aerolvm brake release --reason "zone eu-1a is gone"` |
+
+`release` needs an admin and a reason, which goes in the audit log. After the window (5 minutes by default) the brake holds again if the nodes are still dead. A second release inside the window changes nothing.
+
 ### Add a node
 
 ```bash
