@@ -30,16 +30,17 @@
 # exactly stops the build.
 #
 # The patched module is then served from a module proxy in a local folder
-# (GOPROXY=file://...) under a version of its own, for example
-# github.com/caddyserver/certmagic v0.25.6-aerolvm.1, and the build replaces
-# the upstream module with that version. Its h1: hash is pinned in the
-# manifest and written into the build's go.sum, so the go command refuses
-# any other content. The binary's build info then names the patched module
-# with a version and a hash, the way vulnerability scanners (govulncheck,
-# Trivy, Grype) read it; a replacement by a local folder would have no
-# version, and scanners skip it. After the build, the build info must show
-# each patched module at the manifest's versions and hash, or the binary is
-# not written to --output.
+# (GOPROXY=file://...) under a version of its own that sorts just after the
+# upstream version, for example github.com/caddyserver/certmagic
+# v0.25.7-0.0.aerolvm.1 for v0.25.6 (patched_prefix has the rule), and the
+# build replaces the upstream module with that version. Its h1: hash is
+# pinned in the manifest and written into the build's go.sum, so the go
+# command refuses any other content. The binary's build info then names the
+# patched module with a version and a hash, the way vulnerability scanners
+# (govulncheck, Trivy, Grype) read it; a replacement by a local folder would
+# have no version, and scanners skip it. After the build, the build info
+# must show each patched module at the manifest's versions and hash, or the
+# binary is not written to --output.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -69,14 +70,13 @@ sha256() {
 # host_go runs go for this machine, whatever GOOS and GOARCH ask of the build.
 host_go() { env -u GOOS -u GOARCH -u GOARM go "$@"; }
 
-# build_go runs go for the build: the patched modules from the local proxy
-# first, everything else from the caller's GOPROXY. A caller's GOFLAGS or
-# GOPRIVATE could otherwise send the patched versions past the local proxy
-# or change how go.sum is used.
-build_go() {
-	env -u GOFLAGS -u GOPRIVATE -u GONOPROXY GOWORK=off GOPROXY="$proxy_env" go "$@"
-}
-host_build_go() { env -u GOOS -u GOARCH -u GOARM -u GOFLAGS -u GOPRIVATE -u GONOPROXY GOWORK=off GOPROXY="$proxy_env" go "$@"; }
+# build_go runs go for the build, with the settings new_work chose
+# (go_settings): the patched modules from the local proxy first, everything
+# else from the caller's GOPROXY. GOFLAGS, GOPRIVATE or GONOPROXY could send
+# the patched versions past the local proxy or change how go.sum is used, so
+# the build takes none of them, from the environment or from the go env file.
+build_go() { env -u GOFLAGS -u GOPRIVATE -u GONOPROXY "${go_settings[@]}" go "$@"; }
+host_build_go() { env -u GOOS -u GOARCH -u GOARM -u GOFLAGS -u GOPRIVATE -u GONOPROXY "${go_settings[@]}" go "$@"; }
 
 # manifest_lines prints the manifest's patch lines.
 manifest_lines() { grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$manifest" || true; }
@@ -86,7 +86,7 @@ manifest_lines() { grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$manifest" |
 manifest_modules() { manifest_lines | awk '!seen[$1]++ {print $1, $2, $6, $7}'; }
 
 work=""
-proxy_env=""
+go_settings=()
 cleanup() {
 	# The private module cache is made writable (-modcacherw), so this can
 	# remove it.
@@ -95,15 +95,55 @@ cleanup() {
 trap cleanup EXIT
 
 new_work() {
+	local proxy sumdb modcache cache toolchain auth flags private noproxy
 	work="$(mktemp -d "${TMPDIR:-/tmp}/build-caddy.XXXXXX")"
+	# The caller's settings as go sees them: the environment, then the go
+	# env file (go env -w). An empty environment variable does not hide a
+	# setting in that file, so the build runs with GOENV=off and carries
+	# over only these (GOAUTH: a private GOPROXY mirror may need it).
+	{
+		read -r proxy
+		read -r sumdb
+		read -r modcache
+		read -r cache
+		read -r toolchain
+		read -r auth
+		read -r flags
+		read -r private
+		read -r noproxy
+	} < <(host_go env GOPROXY GOSUMDB GOMODCACHE GOCACHE GOTOOLCHAIN GOAUTH GOFLAGS GOPRIVATE GONOPROXY)
 	# Absolute, so file:// gets three slashes.
-	proxy_env="file://$work/proxy,$(host_go env GOPROXY)"
+	go_settings=(GOENV=off GOWORK=off "GOPROXY=file://$work/proxy,$proxy" "GOSUMDB=$sumdb"
+		"GOMODCACHE=$modcache" "GOCACHE=$cache" "GOTOOLCHAIN=$toolchain" "GOAUTH=$auth")
+	[[ -z "$flags$private$noproxy" ]] ||
+		log "the build ignores GOFLAGS='$flags' GOPRIVATE='$private' GONOPROXY='$noproxy' (environment or go env -w): they could send the patched modules past the local proxy"
+}
+
+# patched_prefix VERSION prints what a patched version of VERSION starts
+# with; the manifest's patched version is that and <n>. The patched module
+# must match the same advisories as the upstream one, and an advisory is a
+# range of versions, so the patched version sorts just after VERSION: above
+# it, and below the next release and every later commit.
+#   release vX.Y.Z     -> vX.Y.(Z+1)-0.0.aerolvm.<n>
+#   pseudo-version P   -> P-aerolvm.<n> (P is vX.Y.Z-0.<time>-<commit>)
+# Not vX.Y.Z-aerolvm.<n>: a pre-release sorts below vX.Y.Z, so an advisory
+# that starts at vX.Y.Z would miss the binary. Not vX.Y.(Z+1)-0.aerolvm.<n>
+# either: it sorts above the pseudo-versions of later commits
+# (vX.Y.(Z+1)-0.<time>-<commit>), so an advisory fixed at one of them would
+# miss the binary. A numeric 0 sorts below them. Other bases (pre-releases)
+# have no rule yet and are refused.
+patched_prefix() {
+	if [[ "$1" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+		echo "v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))-0.0.aerolvm."
+	elif [[ "$1" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-0\.[0-9]{14}-[0-9a-f]{12}$ ]]; then
+		echo "$1-aerolvm."
+	fi
 }
 
 # check_manifest checks the manifest against the patch files and the pins.
 check_manifest() {
 	[[ -s "$manifest" ]] || die "no $manifest"
-	local mod ver sum patch want pver psum extra got f version n
+	local mod ver sum patch want pver psum extra got f version n prefix
 	version="$(pin CADDY_BUILD_VERSION)"
 	[[ -n "$version" ]] || die "scripts/install.sh has no CADDY_BUILD_VERSION"
 	while read -r mod ver sum patch want pver psum extra; do
@@ -114,11 +154,11 @@ check_manifest() {
 		if [[ "$mod" == "$caddy_module" && "$ver" != "$version" ]]; then
 			die "the manifest patches Caddy $ver, but install.sh's CADDY_BUILD_VERSION is $version"
 		fi
-		# A pre-release of the upstream version: an advisory for the
-		# upstream version still matches it.
-		n="${pver#"$ver-aerolvm."}"
-		[[ "$pver" == "$ver-aerolvm.$n" && "$n" =~ ^[1-9][0-9]*$ ]] ||
-			die "$mod's patched version must be $ver-aerolvm.<n>, not $pver"
+		prefix="$(patched_prefix "$ver")"
+		[[ -n "$prefix" ]] || die "$mod $ver is neither a release (vX.Y.Z) nor a pseudo-version; there is no patched-version rule for it"
+		n="${pver#"$prefix"}"
+		[[ "$pver" == "$prefix$n" && "$n" =~ ^[1-9][0-9]*$ ]] ||
+			die "$mod's patched version must be ${prefix}<n>, not $pver (patched_prefix in this script says why)"
 		[[ "$sum" == h1:* && "$psum" == h1:* ]] || die "manifest line for $mod: hashes must be h1: hashes"
 	done < <(manifest_lines)
 	manifest_lines | awk '{k = $1; v = $6 " " $7; if ((k in seen) && seen[k] != v) bad = k; seen[k] = v} END {print bad}' |
@@ -179,11 +219,11 @@ serve_patched() {
 	local sums="$1" mod ver pver psum zip gomod_sum stamp got got_mod
 	while read -r mod ver pver psum; do
 		read -r zip gomod_sum stamp < <(awk -v m="$mod" '$1 == m {print $3, $4, $5}' "$work/upstream.txt")
-		read -r got got_mod < <(cd "$work" && GOFLAGS="" GOWORK=off host_go run "$modzip" \
+		read -r got got_mod < <(cd "$work" && host_build_go run "$modzip" \
 			-zip "$zip" -module "$mod" -from "$ver" -to "$pver" -src "$work/src/$mod" -proxy "$work/proxy" -time "$stamp" </dev/null) ||
 			die "could not serve the patched $mod"
 		[[ "$got" == "$psum" ]] ||
-			die "the patched $mod hashes to $got; the manifest says $psum. After a reviewed change to its patches, give it a new version ($ver-aerolvm.<n+1>) and record this hash."
+			die "the patched $mod hashes to $got; the manifest says $psum. After a reviewed change to its patches, raise <n> in its patched version ($pver) and record the hash the new version gives."
 		# The patches leave go.mod alone, so its hash is upstream's, which
 		# the checksum database vouched for.
 		[[ "$got_mod" == "$gomod_sum" ]] || die "a patch changed $mod's go.mod; the build does not support that"
@@ -311,7 +351,7 @@ sources)
 	cmd_sources "$@"
 	;;
 *)
-	sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//' >&2
+	sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//' >&2
 	exit 2
 	;;
 esac

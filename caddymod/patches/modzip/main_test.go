@@ -231,6 +231,48 @@ func TestModzipNoGoMod(t *testing.T) {
 	}
 }
 
+// A symlink in the patched tree is refused, even one that stands where the
+// upstream zip has a file: the zip must hold what the patches wrote, not
+// what a link points at.
+func TestModzipRefusesASymlink(t *testing.T) {
+	src := tree(t, patched())
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("not module code\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := filepath.Join(src, "m.go")
+	if err := os.Remove(m); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, m); err != nil {
+		t.Skip("no symlinks here:", err)
+	}
+	_, err := run(options{zip: upstreamZip(t, "v1.2.3", upstream), module: testModule, from: "v1.2.3", to: "v1.2.3-aerolvm.1", src: src, proxy: t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("got %v, want a refusal of the symlink", err)
+	}
+}
+
+// Two dots inside a name are fine; only a ".." element climbs out.
+func TestModzipTakesDotsInsideAName(t *testing.T) {
+	files := map[string]string{"go.mod": "module " + testModule + "\n", "a..b.go": "package m\n", "sub/c..d/e.go": "package e\n"}
+	if _, err := run(options{zip: upstreamZip(t, "v1.0.0", files), module: testModule, from: "v1.0.0", to: "v1.0.0-aerolvm.1", src: tree(t, files), proxy: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPlainName(t *testing.T) {
+	for name, want := range map[string]bool{
+		"m.go": true, "sub/m.go": true, "a..b.go": true, "..m.go": true, "sub/...": true,
+		"": false, "../m.go": false, "sub/../../m.go": false, "sub/..": false, "./m.go": false,
+		"sub//m.go": false, "/m.go": false, `sub\m.go`: false, "sub/": false,
+	} {
+		if got := plainName(name); got != want {
+			t.Errorf("plainName(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
 // A second run for the same version leaves one line in @v/list.
 func TestAddToListOnce(t *testing.T) {
 	f := filepath.Join(t.TempDir(), "list")

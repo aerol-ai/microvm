@@ -49,8 +49,41 @@ after `=>`, with an `-aerolvm.<n>` version, for example
 `v2.11.8-0.20261106223313-31f9f0cb9949 => github.com/caddyserver/caddy/v2@v2.11.8-0.20261106223313-31f9f0cb9949-aerolvm.1 h1:A3l0rCGlVyqxGjhmOQaxAeMIvHkGE07+jlBoyfqDLMk=`.
 A version with no `=>` part is a stock build and has the bug.
 `go version -m caddy` shows the patched certmagic the same
-way: `=> github.com/caddyserver/certmagic v0.25.6-aerolvm.1`.
+way: `=> github.com/caddyserver/certmagic v0.25.7-0.0.aerolvm.1`. That
+version is certmagic v0.25.6 with the patch; it is not certmagic v0.25.7.
 
 If you build Caddy yourself, build it with `scripts/build-caddy.sh build`.
 A plain xcaddy build, or a Caddy from Caddy's download service, does not
 have the fix.
+
+## A release stopped by a Caddy vulnerability scan
+
+The release checks Caddy's modules against the Go vulnerability database
+twice, with `govulncheck` (its output names the advisory and the module):
+caddymod's modules before any Caddy is built, and every module in the
+built Caddy after the Linux amd64 build. The test workflow's
+`caddy-plugin-tests` job runs the same scans on pull requests. Any known
+advisory stops the release, whether the code it names is used or not.
+
+The scan is right to stop it; do not skip the scan. To unblock the release,
+move the module to a version that has the fix, then run the release again:
+
+- Go itself (the module is `stdlib` or `toolchain`): bump the `go` line in
+  the root `go.mod` to a Go release with the fix. CI and the release
+  install the Go that line names.
+- A plugin or one of its modules (layer4, Cloudflare DNS, S3 storage,
+  minio-go and so on): bump the plugin's `CADDY_*_MODULE` pin in
+  `scripts/install.sh` to a version that has the fix, or that requires a
+  version of the module that has it.
+- One of caddymod's modules: bump it in `caddymod/go.mod` with
+  `go get <module>@<fixed version>` and `go mod tidy`.
+- The Caddy core or certmagic: bump `CADDY_BUILD_VERSION`, or certmagic in
+  `caddymod/go.mod`. The patches are written for one version, so follow
+  "Dropping or moving a patch" in
+  [caddymod/patches/README.md](../../caddymod/patches/README.md).
+
+`bash scripts/build-caddy.sh build --output /tmp/caddy` and then
+`go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -mode=binary -scan module /tmp/caddy`
+show locally whether the bump fixed it. If no fixed version exists yet,
+the release waits for one; a Caddy release with a known advisory needs a
+maintainer's decision, written in the release notes.

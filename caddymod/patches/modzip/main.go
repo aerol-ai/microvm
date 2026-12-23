@@ -12,11 +12,13 @@
 // local folder records it in the binary as a path with no version and no
 // hash, and vulnerability scanners that read Go build info (govulncheck,
 // Trivy, Grype) then skip it. Served as github.com/caddyserver/certmagic
-// v0.25.6-aerolvm.1, it is still matched by every advisory for v0.25.6: a
-// pre-release sorts below its release.
+// v0.25.7-0.0.aerolvm.1, a version that sorts just after v0.25.6, it is
+// matched by the same advisories as v0.25.6 (scripts/build-caddy.sh,
+// check_manifest, has the naming rule and why).
 //
 // The file set stays the upstream zip's. A patch that adds or removes a file
 // is refused: it would need a new zip layout, which this tool does not make.
+// So is anything in the patched tree that is not a regular file.
 // The standard library only, so it adds nothing to caddymod's go.mod, which
 // takes part in the release build's version selection.
 package main
@@ -119,16 +121,21 @@ func run(o options) (result, error) {
 		if !ok || rel == "" {
 			return result{}, fmt.Errorf("%s holds %q, outside %s", o.zip, f.Name, oldPrefix)
 		}
-		// The name is joined to -src below. A Go module zip holds only plain
-		// relative names (the go command refuses others), and this one was
-		// checked against the checksum database, but refuse any other here
-		// too: no name may reach outside -src.
-		if strings.Contains(rel, "..") || strings.Contains(rel, `\`) || !filepath.IsLocal(rel) {
+		// A Go module zip holds only plain relative names (the go command
+		// refuses others), and this one was checked against the checksum
+		// database. Refuse any other name anyway. The names are only
+		// compared with the patched tree's own file list; no file path is
+		// ever built from one.
+		if !plainName(rel) {
 			return result{}, fmt.Errorf("%s holds %q, which is not a plain relative path", o.zip, f.Name)
 		}
 		names = append(names, rel)
 	}
-	if err := sameFiles(o.src, names); err != nil {
+	tree, err := readTree(o.src)
+	if err != nil {
+		return result{}, err
+	}
+	if err := sameFiles(o.src, tree, names); err != nil {
 		return result{}, err
 	}
 	sort.Strings(names)
@@ -142,10 +149,7 @@ func run(o options) (result, error) {
 	sums := make(map[string][]byte, len(names))
 	var goMod []byte
 	for _, rel := range names {
-		content, err := os.ReadFile(filepath.Join(o.src, filepath.FromSlash(rel)))
-		if err != nil {
-			return result{}, err
-		}
+		content := tree[rel]
 		if rel == "go.mod" {
 			goMod = content
 		}
@@ -190,14 +194,27 @@ func run(o options) (result, error) {
 	}, nil
 }
 
-// sameFiles fails unless src holds exactly the files named (slash-separated,
-// relative to src): a patch may change files, not add or remove them.
-func sameFiles(src string, names []string) error {
-	want := make(map[string]bool, len(names))
-	for _, n := range names {
-		want[n] = true
+// plainName reports whether rel is a plain relative file name, slash
+// separated: no empty, "." or ".." element, no backslash, not absolute. A
+// name such as "a..b.go" is plain.
+func plainName(rel string) bool {
+	if rel == "" || strings.Contains(rel, `\`) || !filepath.IsLocal(filepath.FromSlash(rel)) {
+		return false
 	}
-	var extra []string
+	for _, elem := range strings.Split(rel, "/") {
+		if elem == "" || elem == "." || elem == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// readTree reads every file under src, by its slash-separated name relative
+// to src. Anything that is not a directory or a regular file (a symlink, a
+// device) is refused: a patch changes file contents, and the zip must hold
+// what is in the tree, not what a link points at.
+func readTree(src string) (map[string][]byte, error) {
+	tree := map[string][]byte{}
 	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -210,14 +227,32 @@ func sameFiles(src string, names []string) error {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("%s in %s is not a regular file (%s): the patched tree may hold only regular files", rel, src, d.Type())
+		}
+		content, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		tree[rel] = content
+		return nil
+	})
+	return tree, err
+}
+
+// sameFiles fails unless the tree read from src holds exactly the files
+// named: a patch may change files, not add or remove them.
+func sameFiles(src string, tree map[string][]byte, names []string) error {
+	want := make(map[string]bool, len(names))
+	for _, n := range names {
+		want[n] = true
+	}
+	var extra []string
+	for rel := range tree {
 		if !want[rel] {
 			extra = append(extra, rel)
 		}
 		delete(want, rel)
-		return nil
-	})
-	if err != nil {
-		return err
 	}
 	var missing []string
 	for n := range want {

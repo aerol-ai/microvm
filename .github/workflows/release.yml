@@ -404,7 +404,7 @@ jobs:
       # tests (a refused certificate reload must not wedge TLS) against the
       # patched modules, and caddymod's modules (Caddy core and certmagic
       # among them) against the Go vulnerability database. Either failing
-      # stops the release.
+      # stops the release; so does the binary scan after the amd64 build.
       - name: Test the Caddy patches and check Caddy's modules (Linux amd64)
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         shell: bash
@@ -435,6 +435,11 @@ jobs:
             dist/caddy_${{ matrix.suffix }} list-modules | grep -qx 'http.reverse_proxy.upstreams.aerolvm_route'
             dist/caddy_${{ matrix.suffix }} list-modules | grep -qx 'admin.api.aerolvm_route'
             dist/caddy_${{ matrix.suffix }} version | grep -q '^v2\.11\.8-0\.20261106223313-31f9f0cb9949 '
+            # Every module in the built binary against the Go vulnerability
+            # database, the plugins' own modules included, which the module
+            # scan above does not see. A known advisory stops the release:
+            # setup/runbooks/edge-certificate-reload.md says how to unblock it.
+            go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -mode=binary -scan module dist/caddy_${{ matrix.suffix }}
           fi
 
       - name: Upload build artifacts

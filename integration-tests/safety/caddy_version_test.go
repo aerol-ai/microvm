@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -98,9 +99,11 @@ func caddyBuilders(p caddyPins) map[string][]string {
 			`reqs=(-require="$caddy_module@$version" -require="$l4" -require="$cloudflare" -require="$s3")`,
 			`reps=(-replace="$plugin=$root/caddymod")`,
 			// The patched modules come by version from the local proxy,
-			// and the build takes only go.sum's hashes for them.
+			// and the build takes only go.sum's hashes for them. No
+			// setting saved with go env -w (GOPRIVATE, GOFLAGS) applies.
 			`reps+=(-replace="$mod=$mod@$pver")`,
-			`proxy_env="file://$work/proxy,`,
+			`go_settings=(GOENV=off GOWORK=off "GOPROXY=file://$work/proxy,$proxy"`,
+			`build_go() { env -u GOFLAGS -u GOPRIVATE -u GONOPROXY "${go_settings[@]}" go "$@"; }`,
 			`build -mod=readonly -trimpath`,
 			`-tags nobadger,nomysql,nopgx`,
 		},
@@ -255,8 +258,29 @@ type caddyPatchInputs struct {
 
 var (
 	h1Hash        = regexp.MustCompile(`^h1:[A-Za-z0-9+/]{43}=$`)
-	patchedSuffix = regexp.MustCompile(`^-aerolvm\.[1-9][0-9]*$`)
+	releaseTag    = regexp.MustCompile(`^v([0-9]+)\.([0-9]+)\.([0-9]+)$`)
+	pseudoVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+-0\.[0-9]{14}-[0-9a-f]{12}$`)
+	patchNumber   = regexp.MustCompile(`^[1-9][0-9]*$`)
 )
+
+// patchedPrefix is what a patched version of version must start with; a
+// number from 1 up follows it. It is scripts/build-caddy.sh's patched_prefix,
+// which says why: the patched version sorts just after version (above it,
+// below the next release and every later commit's pseudo-version), so the
+// binary matches the same advisories as the upstream module.
+func patchedPrefix(version string) (string, bool) {
+	if m := releaseTag.FindStringSubmatch(version); m != nil {
+		patch, err := strconv.Atoi(m[3])
+		if err != nil {
+			return "", false
+		}
+		return fmt.Sprintf("v%s.%s.%d-0.0.aerolvm.", m[1], m[2], patch+1), true
+	}
+	if pseudoVersion.MatchString(version) {
+		return version + "-aerolvm.", true
+	}
+	return "", false
+}
 
 // caddyPatchProblems checks the manifest against the patch files byte for
 // byte, the pins, and caddymod's go.mod and go.sum: the patch tests
@@ -295,11 +319,12 @@ func caddyPatchProblems(in caddyPatchInputs) []string {
 		if !strings.Contains(in.readme, cp.file) {
 			bad("caddymod/patches/README.md does not explain %s (why, and when to drop it)", cp.file)
 		}
-		// The binary names the patched module by this version, and an
-		// advisory for cp.version must still match it: a pre-release of
-		// cp.version does.
-		if suffix, ok := strings.CutPrefix(cp.patchedVersion, cp.version); !ok || !patchedSuffix.MatchString(suffix) {
-			bad("%s is served as %s; it must be %s-aerolvm.<n>, a pre-release of the version it patches, so an advisory for %s still matches the binary", cp.module, cp.patchedVersion, cp.version, cp.version)
+		// The binary names the patched module by this version, and every
+		// advisory that matches cp.version must still match it.
+		if prefix, ok := patchedPrefix(cp.version); !ok {
+			bad("%s %s is neither a release (vX.Y.Z) nor a pseudo-version; there is no patched-version rule for it", cp.module, cp.version)
+		} else if n, ok := strings.CutPrefix(cp.patchedVersion, prefix); !ok || !patchNumber.MatchString(n) {
+			bad("%s is served as %s; it must be %s<n>, which sorts just after %s, so the binary matches the same advisories as %s", cp.module, cp.patchedVersion, prefix, cp.version, cp.version)
 		}
 		if !h1Hash.MatchString(cp.moduleSum) || !h1Hash.MatchString(cp.patchedSum) {
 			bad("%s's manifest hashes must be h1: hashes, as go.sum writes them", cp.module)
@@ -359,15 +384,30 @@ func TestCaddyPatchManifestChecks(t *testing.T) {
 	const (
 		mod   = "github.com/caddyserver/certmagic"
 		ver   = "v0.25.6"
+		pver  = "v0.25.7-0.0.aerolvm.1"
 		sum   = "h1:vHMtFSLKTa6kuZz6w0SnRMpQ388tSkww8ye355BgAM4="
-		psum  = "h1:4b6bkY2JIu5HRo5EAQ/1c8Y9Q3ADjsNOa5Jv41sEvNc="
+		psum  = "h1:9UbPKtWByY2KhzminLLX8tzkX+FjsbsW5Jpi1pm8vYg="
 		patch = "a.patch"
+		// A pseudo-version base, as Caddy's is.
+		pseudo = "v0.25.7-0.20261220093040-1055128d24dc"
 	)
 	body := []byte("--- a/x\n+++ b/x\n")
 	line := func(f ...string) string { return strings.Join(f, " ") + "\n" }
+	servedAs := func(v string) func(*caddyPatchInputs) {
+		return func(in *caddyPatchInputs) { in.manifest = strings.Replace(in.manifest, " "+pver+" ", " "+v+" ", 1) }
+	}
+	// onBase moves the good manifest to another base version, served as
+	// patched.
+	onBase := func(base, patched string) func(*caddyPatchInputs) {
+		return func(in *caddyPatchInputs) {
+			in.manifest = strings.Replace(strings.Replace(in.manifest, " "+pver+" ", " "+patched+" ", 1), " "+ver+" ", " "+base+" ", 1)
+			in.goMod = strings.Replace(in.goMod, ver, base, 1)
+			in.goSum = strings.Replace(in.goSum, ver, base, 1)
+		}
+	}
 	good := func() caddyPatchInputs {
 		return caddyPatchInputs{
-			manifest:     "# header\n" + line(mod, ver, sum, patch, fmt.Sprintf("%x", sha256.Sum256(body)), ver+"-aerolvm.1", psum),
+			manifest:     "# header\n" + line(mod, ver, sum, patch, fmt.Sprintf("%x", sha256.Sum256(body)), pver, psum),
 			buildVersion: "v2.11.8",
 			goMod:        "require (\n\t" + mod + " " + ver + "\n)\n",
 			goSum:        mod + " " + ver + " " + sum + "\n",
@@ -393,21 +433,24 @@ func TestCaddyPatchManifestChecks(t *testing.T) {
 		{"caddymod requires another version", func(in *caddyPatchInputs) { in.goMod = "\t" + mod + " v0.25.7\n" }, "caddyserver/certmagic#428"},
 		{"go.sum lacks the hash", func(in *caddyPatchInputs) { in.goSum = "" }, "checksum database's"},
 		{"the README skips the patch", func(in *caddyPatchInputs) { in.readme = "" }, "does not explain"},
-		{"a patched version that is a release", func(in *caddyPatchInputs) {
-			in.manifest = strings.Replace(in.manifest, ver+"-aerolvm.1", "v0.25.7", 1)
-		}, "pre-release"},
-		{"a patched version of another base", func(in *caddyPatchInputs) {
-			in.manifest = strings.Replace(in.manifest, ver+"-aerolvm.1", "v0.25.5-aerolvm.1", 1)
-		}, "pre-release"},
-		{"a patched version numbered 0", func(in *caddyPatchInputs) {
-			in.manifest = strings.Replace(in.manifest, ver+"-aerolvm.1", ver+"-aerolvm.0", 1)
-		}, "pre-release"},
+		// A pre-release of the base sorts below it: an advisory that
+		// starts at the base would miss the binary.
+		{"a pre-release of the base", servedAs(ver + "-aerolvm.1"), "sorts just after"},
+		// Sorts above later commits' pseudo-versions: an advisory fixed
+		// at one of them would miss the binary.
+		{"the next release's pre-release 0", servedAs("v0.25.7-0.aerolvm.1"), "sorts just after"},
+		{"a patched version that is a release", servedAs("v0.25.7"), "sorts just after"},
+		{"a patched version of another base", servedAs("v0.25.8-0.0.aerolvm.1"), "sorts just after"},
+		{"a patched version numbered 0", servedAs("v0.25.7-0.0.aerolvm.0"), "sorts just after"},
+		{"a pseudo-version base", onBase(pseudo, pseudo+"-aerolvm.1"), ""},
+		{"a pseudo-version base served like a release", onBase(pseudo, "v0.25.8-0.0.aerolvm.1"), "sorts just after"},
+		{"a pre-release base", onBase("v0.25.7-rc.1", "v0.25.7-rc.1-aerolvm.1"), "no patched-version rule"},
 		{"a patched hash that is not h1:", func(in *caddyPatchInputs) { in.manifest = strings.Replace(in.manifest, psum, "h1:unset", 1) }, "h1: hashes"},
 		{"two patched hashes for one module", func(in *caddyPatchInputs) {
 			b := []byte("second")
 			in.files["b.patch"] = b
 			in.readme += "b.patch\n"
-			in.manifest += line(mod, ver, sum, "b.patch", fmt.Sprintf("%x", sha256.Sum256(b)), ver+"-aerolvm.1", "h1:"+strings.Repeat("A", 43)+"=")
+			in.manifest += line(mod, ver, sum, "b.patch", fmt.Sprintf("%x", sha256.Sum256(b)), pver, "h1:"+strings.Repeat("A", 43)+"=")
 		}, "two patched versions or hashes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -426,15 +469,19 @@ func TestCaddyPatchManifestChecks(t *testing.T) {
 
 // A pin bump must fail in CI, not in a release, when a patch stops applying
 // or its test stops passing. The caddy-plugin-tests job applies the patches,
-// runs their tests, scans caddymod's modules and builds the release Caddy;
+// runs their tests, scans caddymod's modules, builds the release Caddy and
+// scans the modules in the binary;
 // installer_harness runs the checks in this file. Both must start for every
 // file that decides what the patched Caddy is. The release runs the patch
-// tests and the scan again before it builds.
+// tests and both scans again.
 func TestCaddyPatchTestsRunInCI(t *testing.T) {
-	const scan = "go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -scan module"
+	const (
+		scan       = "go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -scan module"
+		binaryScan = "go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -mode=binary -scan module "
+	)
 	for file, wants := range map[string][]string{
-		".github/workflows/test.yml":    {"bash scripts/build-caddy.sh test", caddyBuildCall + `"$RUNNER_TEMP/caddy"`, scan},
-		".github/workflows/release.yml": {"bash scripts/build-caddy.sh test\n", scan},
+		".github/workflows/test.yml":    {"bash scripts/build-caddy.sh test", caddyBuildCall + `"$RUNNER_TEMP/caddy"`, scan, binaryScan + `"$RUNNER_TEMP/caddy"`},
+		".github/workflows/release.yml": {"bash scripts/build-caddy.sh test\n", scan, binaryScan + "dist/caddy_${{ matrix.suffix }}"},
 	} {
 		src := readRepoFile(t, strings.Split(file, "/")...)
 		for _, want := range wants {

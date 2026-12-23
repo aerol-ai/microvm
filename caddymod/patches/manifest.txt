@@ -10,13 +10,15 @@
 # caddymod/go.sum, and the patch hashes must match the files:
 # integration-tests/safety/caddy_version_test.go checks all of that.
 #
-# The build serves the patched module under <patched version>, always
-# <version>-aerolvm.<n>: a pre-release of <version>, so an advisory for
-# <version> still matches it. <patched h1: hash> is the patched zip's hash;
+# The build serves the patched module under <patched version>, which sorts
+# just after <version>, so it matches the same advisories as <version>:
+# vX.Y.(Z+1)-0.0.aerolvm.<n> for a release vX.Y.Z, and
+# <version>-aerolvm.<n> for a pseudo-version (patched_prefix in
+# scripts/build-caddy.sh says why). <patched h1: hash> is the patched zip's hash;
 # the build writes it into go.sum, so the go command refuses any other
 # content. A module's lines all name the same patched version and hash.
 # After a reviewed change to a module's patches, raise <n> and record the
 # new hash (the script prints it): a version never names two contents.
 # Why each patch is here, and when to drop it: README.md.
 github.com/caddyserver/caddy/v2 v2.11.8-0.20261106223313-31f9f0cb9949 h1:+aVMSyuY48860YZDogXrnW5wsuzSxqysERuxY6uoCl0= caddy-tls-cache-callback-on-start.patch d8a3c520a2e669ce3ebf8921676e789fb3b8b116a958e9cb8250349590771b2c v2.11.8-0.20261106223313-31f9f0cb9949-aerolvm.1 h1:A3l0rCGlVyqxGjhmOQaxAeMIvHkGE07+jlBoyfqDLMk=
-github.com/caddyserver/certmagic v0.25.6 h1:vHMtFSLKTa6kuZz6w0SnRMpQ388tSkww8ye355BgAM4= certmagic-release-scan-read-lock.patch b400de44e9207ac256d71d8e00089344d71a4a2d4d2bf2a5886a7547b0d6641a v0.25.6-aerolvm.1 h1:4b6bkY2JIu5HRo5EAQ/1c8Y9Q3ADjsNOa5Jv41sEvNc=
+github.com/caddyserver/certmagic v0.25.6 h1:vHMtFSLKTa6kuZz6w0SnRMpQ388tSkww8ye355BgAM4= certmagic-release-scan-read-lock.patch b400de44e9207ac256d71d8e00089344d71a4a2d4d2bf2a5886a7547b0d6641a v0.25.7-0.0.aerolvm.1 h1:9UbPKtWByY2KhzminLLX8tzkX+FjsbsW5Jpi1pm8vYg=

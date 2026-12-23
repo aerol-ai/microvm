@@ -903,9 +903,9 @@ jobs:
 
       # Every module caddymod's build graph holds, Caddy core and certmagic
       # included, against the Go vulnerability database, whether the code
-      # is reachable or not. The shipped binary names the patched modules as
-      # pre-releases of these versions (caddymod/patches/README.md), so a
-      # binary scan matches the same advisories; this catches them earlier.
+      # is reachable or not. The shipped binary names each patched module by
+      # a version that matches the same advisories as the one it patches
+      # (caddymod/patches/README.md); this catches them before the build.
       - name: Check caddymod's modules for known vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -scan module
 
@@ -913,13 +913,17 @@ jobs:
         working-directory: .
         run: bash scripts/build-caddy.sh test -race -v
 
-      - name: Build the release Caddy with the patches
+      # The binary scan reads the built Caddy's build info, so it also covers
+      # the modules only the release build pulls in (the layer4, Cloudflare
+      # DNS and S3 storage plugins and theirs), which the scan above misses.
+      - name: Build the release Caddy with the patches and check its modules
         working-directory: .
         run: |
           bash scripts/build-caddy.sh build --output "$RUNNER_TEMP/caddy"
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'layer4'
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'http.reverse_proxy.upstreams.aerolvm_route'
           "$RUNNER_TEMP/caddy" version
+          go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -mode=binary -scan module "$RUNNER_TEMP/caddy"
 
   java-sdk-tests:
     needs: paths

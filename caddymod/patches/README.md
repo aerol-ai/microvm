@@ -76,16 +76,19 @@ under. `scripts/build-caddy.sh`:
 3. applies the patches with `git apply`, which takes no fuzz: a patch that
    does not apply exactly stops the build;
 4. serves each patched module from a module proxy in a local folder
-   (`GOPROXY=file://...`, written by `modzip/`) under its own version:
-   `<version>-aerolvm.<n>`, for example
-   `github.com/caddyserver/certmagic v0.25.6-aerolvm.1`. The patched zip
+   (`GOPROXY=file://...`, written by `modzip/`) under its own version, for
+   example `github.com/caddyserver/certmagic v0.25.7-0.0.aerolvm.1` for
+   certmagic v0.25.6 ("What scanners see" has the rule). The patched zip
    must hash to the manifest's `h1:` hash;
 5. builds Caddy with the go command, the way xcaddy does (same main
    package, same flags), with the plugins `scripts/install.sh` pins,
    `caddymod` from the checkout, and each patched module replaced by its
    patched version. The manifest's hashes go into the build's `go.sum`
    before the go command sees it, and the build runs with `-mod=readonly`:
-   content that does not match fails the build;
+   content that does not match fails the build. The build ignores
+   `GOFLAGS`, `GOPRIVATE` and `GONOPROXY`, set in the environment or saved
+   with `go env -w`, and says so: they could send the patched modules past
+   the local proxy;
 6. reads the binary's build info (`go version -m`) and fails unless each
    patched module is the manifest's version, replaced by its patched version
    and hash. A plugin that asked for a newer certmagic would otherwise get
@@ -103,22 +106,38 @@ shows:
 
 ```
 dep	github.com/caddyserver/certmagic	v0.25.6
-=>	github.com/caddyserver/certmagic	v0.25.6-aerolvm.1	h1:4b6bkY2JIu5HRo5EAQ/1c8Y9Q3ADjsNOa5Jv41sEvNc=
+=>	github.com/caddyserver/certmagic	v0.25.7-0.0.aerolvm.1	h1:9UbPKtWByY2KhzminLLX8tzkX+FjsbsW5Jpi1pm8vYg=
 ```
 
-A scanner reads `v0.25.6-aerolvm.1`. That is a pre-release of `v0.25.6`,
-and a pre-release sorts below its release, so every advisory that covers
-`v0.25.6` covers it too. An advisory fixed in exactly `v0.25.6` covers it
-as well: a scanner may report that one although the build has the fix. We
-accept that noise rather than hide a real advisory. In an SBOM (Trivy's
-CycloneDX, for example) the component is
-`pkg:golang/github.com/caddyserver/certmagic@v0.25.6-aerolvm.1`.
+A scanner reads `v0.25.7-0.0.aerolvm.1`. An advisory is a range of
+versions (from the version that brought the bug, up to the one that fixed
+it), so the patched version must sit where the upstream version sits: just
+after `v0.25.6`, before `v0.25.7`, and before every later commit too. A
+later commit has a pseudo-version such as `v0.25.7-0.20261220093040-<commit>`,
+and the Go vulnerability database names a fix by one when no release has it
+yet. The patched version is named by this rule (`patched_prefix` in
+`scripts/build-caddy.sh`):
 
-The Caddy core's version is a pseudo-version, so its patched version
-(`v2.11.8-0.20261106223313-31f9f0cb9949-aerolvm.1`) sorts just above the
-commit it patches, but still below `v2.11.8`. Advisories name releases, so
-it matches every advisory for the Caddy releases before `v2.11.8`, the same
-as the unpatched commit.
+| Upstream version | Patched version | Example |
+|---|---|---|
+| a release, `vX.Y.Z` | `vX.Y.(Z+1)-0.0.aerolvm.<n>` | certmagic `v0.25.6` → `v0.25.7-0.0.aerolvm.1` |
+| a pseudo-version (a commit) | `<pseudo-version>-aerolvm.<n>` | Caddy `v2.11.8-0.20261106223313-31f9f0cb9949` → `v2.11.8-0.20261106223313-31f9f0cb9949-aerolvm.1` |
+
+Two names that look right are wrong:
+
+- `v0.25.6-aerolvm.1` is a pre-release of `v0.25.6`, and a pre-release
+  sorts below its release. An advisory that starts at `v0.25.6` would miss
+  the binary, and one fixed in `v0.25.6` would match it.
+- `v0.25.7-0.aerolvm.1` sorts above the later commits' pseudo-versions
+  (`aerolvm` is text, and text sorts after a number). An advisory fixed at
+  one of those commits would miss the binary. `0.0.aerolvm` has a number
+  there, `0`, and sorts below them.
+
+So the binary matches the same advisories as stock Caddy. In an SBOM
+(Trivy's CycloneDX, for example) the component is
+`pkg:golang/github.com/caddyserver/certmagic@v0.25.7-0.0.aerolvm.1`. An
+upstream pre-release (such as `v0.25.7-rc.1`) has no rule yet, and the
+build refuses it.
 
 `caddy version` on a patched build shows the replacement:
 `v2.11.8-0.20261106223313-31f9f0cb9949 => github.com/caddyserver/caddy/v2@v2.11.8-0.20261106223313-31f9f0cb9949-aerolvm.1 h1:A3l0rCGlVyqxGjhmOQaxAeMIvHkGE07+jlBoyfqDLMk=`.
@@ -155,10 +174,15 @@ way the build uses them:
   not keep the read lock: caching another certificate must not wait.
 
 The CI job `caddy-plugin-tests` runs them (with `-race`), checks caddymod's
-modules with `govulncheck -scan module`, and builds the release Caddy on
-every pull request that touches `caddymod/`, `scripts/build-caddy.sh` or
-`scripts/install.sh`. The release runs the tests and the scan again before
-it builds any Caddy; either failing stops the release.
+modules with `govulncheck -scan module`, builds the release Caddy, and
+checks every module in that binary with `govulncheck -mode=binary -scan
+module`, on every pull request that touches `caddymod/`,
+`scripts/build-caddy.sh` or `scripts/install.sh`. The binary scan also
+covers the modules that only the release build pulls in (the layer4,
+Cloudflare DNS and S3 storage plugins and what they use). The release runs
+the tests and both scans again; any of them failing stops the release.
+`setup/runbooks/edge-certificate-reload.md` says how to unblock a release
+that a scan stopped.
 
 Without the patches, they fail. To run them against the stock modules:
 
@@ -201,8 +225,9 @@ When you move `CADDY_BUILD_VERSION` (or a Caddy bump moves certmagic):
    change on the new version's source, write the patch with `git diff`,
    and put the new version, the module's `h1:` hash from `caddymod/go.sum`
    and the patch's SHA-256 in the manifest. The patched version starts
-   again at `<new version>-aerolvm.1`; `scripts/build-caddy.sh test` prints
-   the patched `h1:` hash to record.
+   again at `<n>` = 1, by the rule in "What scanners see" (certmagic
+   `v0.25.8` would be `v0.25.9-0.0.aerolvm.1`); `scripts/build-caddy.sh
+   test` prints the patched `h1:` hash to record.
 3. Run `scripts/build-caddy.sh test`.
 
 ## Building Caddy yourself
