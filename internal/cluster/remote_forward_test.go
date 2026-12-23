@@ -241,6 +241,40 @@ func TestAgentForwardToServerInRemoteMode(t *testing.T) {
 	}
 }
 
+// Round 2 P0-A: the workers a remote-mode sweep may ask are the live
+// workers this node's own gossip holds at a usable address; a dead one,
+// one gossiping a link address, one with none, another gateway, this node
+// and anything only the cell names are not.
+func TestAgentDataPlaneWorkers(t *testing.T) {
+	const own = "https://10.0.0.7:7002"
+	g := remoteTestGossip(own)
+	g.memberIndex.upsert(Member{NodeID: "w-self", Role: config.NodeRoleWorker, Alive: true, InternalURL: "https://10.0.0.3:7002"})
+	a := &Agent{nodeID: "w-self", gossip: g, link: remoteTestLink(),
+		cfg: config.Config{EnableCluster: true, NodeRole: config.NodeRoleWorker, ClusterOrchestratorRemote: true}}
+	if !a.OrchestratorRemote() {
+		t.Fatal("remote mode not reported")
+	}
+	ws := a.DataPlaneWorkers()
+	if len(ws) != 1 || ws[0].NodeID != "w-1" || ws[0].InternalURL != own {
+		t.Fatalf("DataPlaneWorkers = %+v, want only w-1", ws)
+	}
+	for id, want := range map[string]bool{"w-1": true, " w-1 ": true, "w-dead": false, "w-link": false, "w-none": false, "gw-2": false, "orch-1": false, "orch-2": false, "": false} {
+		if _, ok := a.DataPlaneWorker(id); ok != want {
+			t.Errorf("DataPlaneWorker(%q) = %v, want %v", id, ok, want)
+		}
+	}
+	var none *Agent
+	if none.OrchestratorRemote() || none.DataPlaneWorkers() != nil {
+		t.Fatal("a nil agent has a data plane")
+	}
+	if _, ok := (&Agent{}).DataPlaneWorker("w-1"); ok {
+		t.Fatal("an agent with no gossip found a worker")
+	}
+	if (&Agent{}).DataPlaneWorkers() != nil {
+		t.Fatal("an agent with no gossip listed workers")
+	}
+}
+
 // readCounter counts the bytes read from a request body.
 type readCounter struct {
 	r io.Reader

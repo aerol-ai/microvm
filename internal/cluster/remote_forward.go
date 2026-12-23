@@ -107,6 +107,39 @@ func (a *Agent) remoteTarget(nodeID, internalURL string) (Member, error) {
 	return m, err
 }
 
+// OrchestratorRemote reports whether this node's orchestrator is the cell
+// (SB_CLUSTER_ORCHESTRATOR=remote).
+func (a *Agent) OrchestratorRemote() bool { return a != nil && a.cfg.OrchestratorRemote() }
+
+// DataPlaneWorker is nodeID as this node's own gossip has it, when that
+// is a live worker at a usable address: the node a remote-mode sweep may
+// ask (round 2 P0-A). The cell's answers name owners; this says what the
+// owner is and where. A node gossip holds with role "" is no worker.
+func (a *Agent) DataPlaneWorker(nodeID string) (Member, bool) {
+	if a == nil || a.gossip == nil {
+		return Member{}, false
+	}
+	m, err := dataPlaneWorker(a.gossip.lookupMember, strings.TrimSpace(nodeID))
+	return m, err == nil
+}
+
+// DataPlaneWorkers is every DataPlaneWorker but this node.
+func (a *Agent) DataPlaneWorkers() []Member {
+	if a == nil || a.gossip == nil {
+		return nil
+	}
+	var out []Member
+	for _, m := range a.gossip.members() {
+		if m.NodeID == a.nodeID {
+			continue
+		}
+		if w, ok := a.DataPlaneWorker(m.NodeID); ok {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
 // isCellNode reports whether the link names nodeID as one of the cell's.
 func (a *Agent) isCellNode(nodeID string) bool {
 	if a == nil || a.link == nil || nodeID == "" {
