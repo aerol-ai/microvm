@@ -237,14 +237,18 @@ func TestDestroySandboxOnADeletedNodeRetries(t *testing.T) {
 // deletedNodeRemote is a gateway in remote mode (round 3 N2): not a server,
 // but its deletes of a sandbox left on a deleted node go to the cell as its
 // own (cluster.AbandonedDeleter), which here deletes with the server's
-// rounds. remote false is a flat cluster's gateway that has the method.
+// rounds. remote false is a flat cluster's gateway that has the method;
+// worker is a worker in remote mode, which has no deleter (round 4 R4-1).
 type deletedNodeRemote struct {
 	*deletedNodeCluster
 	remote  bool
+	worker  bool
 	viaCell int
 }
 
 func (c *deletedNodeRemote) OrchestratorRemote() bool { return c.remote }
+
+func (c *deletedNodeRemote) DeletesAbandonedViaCell() bool { return c.remote && !c.worker }
 
 func (c *deletedNodeRemote) DeleteAbandonedPlacementViaCell(ctx context.Context, p cluster.Placement) error {
 	c.mu.Lock()
@@ -279,6 +283,7 @@ func TestDestroySandboxOnADeletedNodeInRemoteMode(t *testing.T) {
 		edit   func(*cluster.Placement)
 		ctx    context.Context
 		flat   bool
+		worker bool
 		want   error
 		caller string // in the audit line
 	}{
@@ -289,11 +294,13 @@ func TestDestroySandboxOnADeletedNodeInRemoteMode(t *testing.T) {
 		{name: "on a live node", owner: abandonedLive, ctx: tokenCaller, want: store.ErrNotFound},
 		{name: "orphan of a node that only died", owner: abandonedDied, edit: orphanedFrom(abandonedDied), ctx: tokenCaller, want: store.ErrNotFound},
 		{name: "remote mode off", owner: abandonedDeleted, ctx: tokenCaller, flat: true, want: store.ErrNotFound},
+		// Round 4 R4-1: the cell takes this delete from gateways only.
+		{name: "a worker in remote mode", owner: abandonedDeleted, ctx: tokenCaller, worker: true, want: store.ErrNotFound},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, dc, _ := newAbandonedHarness(t, false)
-			rc := &deletedNodeRemote{deletedNodeCluster: dc, remote: !tc.flat}
+			rc := &deletedNodeRemote{deletedNodeCluster: dc, remote: !tc.flat, worker: tc.worker}
 			svc.AttachCluster(rc)
 			var logs bytes.Buffer
 			svc.logger = slog.New(slog.NewTextHandler(&logs, nil))

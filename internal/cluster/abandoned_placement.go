@@ -32,8 +32,9 @@ import (
 // by a server, never forwarded to the node: the router sends it to one
 // (pkg/api/clusterroute), and the service deletes the placement there
 // (DeleteAbandonedPlacement). In remote mode, where the servers are the
-// cell and take no user's call, the node the DELETE reached runs it, and
-// its delete goes to the cell as its own proposal (AbandonedDeleter). An
+// cell and take no user's call, a gateway the DELETE reached runs it, and
+// its delete goes to the cell as its own proposal (AbandonedDeleter); a
+// worker answers 421 and the caller asks a gateway. An
 // orphan of a node that only died keeps its 410: that node may still come
 // back and claim it.
 //
@@ -88,7 +89,7 @@ type AbandonedPlacementDeleter interface {
 
 // remoteAbandonedDeleter is a node in remote mode (Agent).
 type remoteAbandonedDeleter interface {
-	OrchestratorRemote() bool
+	DeletesAbandonedViaCell() bool
 	DeleteAbandonedPlacementViaCell(ctx context.Context, p Placement) error
 }
 
@@ -103,21 +104,24 @@ func (f abandonedDeleterFunc) DeleteAbandonedPlacement(ctx context.Context, p Pl
 // itself, or false when it sends the DELETE on to a server instead.
 //
 //   - A server deletes it (Cluster).
-//   - A node in remote mode cannot send a user's call to a server: the
+//   - A gateway in remote mode cannot send a user's call to a server: the
 //     servers are the cell (remote_forward.go), and such a DELETE answered
 //     501 (route-wall review round 3 N2). So it checks the caller here,
 //     with its own token mirror and the owner check, and then proposes the
 //     exact delete as itself, with no user credential
 //     (Agent.DeleteAbandonedPlacementViaCell). The cell's leader takes it
-//     only when its own deny set says the node was deleted
-//     (abandonedDeleteBound).
+//     only from a gateway, and only when its own deny set says the node
+//     was deleted (abandonedDeleteBound).
+//   - A worker in remote mode: false. It runs tenant code, so the leader
+//     takes this delete from no worker (round 4 R4-1); its router answers
+//     421 and the caller asks a gateway.
 //   - A flat cluster's worker or gateway: false, as before. The leader
 //     binds its delete to itself, so it sends the call to a server.
 func AbandonedDeleter(c Client) (AbandonedPlacementDeleter, bool) {
 	if d, ok := c.(AbandonedPlacementDeleter); ok {
 		return d, true
 	}
-	if r, ok := c.(remoteAbandonedDeleter); ok && r.OrchestratorRemote() {
+	if r, ok := c.(remoteAbandonedDeleter); ok && r.DeletesAbandonedViaCell() {
 		return abandonedDeleterFunc(r.DeleteAbandonedPlacementViaCell), true
 	}
 	return nil, false
@@ -129,14 +133,23 @@ func (c *Cluster) DeleteAbandonedPlacement(ctx context.Context, p Placement) err
 	return deleteAbandonedPlacement(ctx, c, p)
 }
 
-// DeleteAbandonedPlacementViaCell is DeleteAbandonedPlacement for a node in
-// remote mode (AbandonedDeleter): the same rounds, each delete this node's
-// own proposal, sent to the cell over the link. Its caller has already
-// checked who asked. A node not in remote mode is refused before anything
-// is sent: its leader would refuse the proposal anyway.
+// DeletesAbandonedViaCell reports whether this node deletes a sandbox left
+// on a deleted node itself, through the cell: a gateway in remote mode. A
+// node whose certificate says worker (a worker, or a gateway that also
+// runs sandboxes: joinRoleForNodeRole) does not, since the leader takes
+// the delete from no worker.
+func (a *Agent) DeletesAbandonedViaCell() bool {
+	return a != nil && a.OrchestratorRemote() && joinRoleForNodeRole(a.cfg.NodeRole) == JoinRoleIngress
+}
+
+// DeleteAbandonedPlacementViaCell is DeleteAbandonedPlacement for a gateway
+// in remote mode (AbandonedDeleter): the same rounds, each delete this
+// node's own proposal, sent to the cell over the link. Its caller has
+// already checked who asked. Any other node is refused before anything is
+// sent: the leader would refuse the proposal anyway.
 func (a *Agent) DeleteAbandonedPlacementViaCell(ctx context.Context, p Placement) error {
-	if !a.OrchestratorRemote() {
-		return fmt.Errorf("%w: only a server deletes a placement another node owns", ErrPeerProposalRefused)
+	if !a.DeletesAbandonedViaCell() {
+		return fmt.Errorf("%w: only a server, or a gateway in remote mode, deletes a placement another node owns", ErrPeerProposalRefused)
 	}
 	return deleteAbandonedPlacement(ctx, a, p)
 }

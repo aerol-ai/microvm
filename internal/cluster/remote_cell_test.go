@@ -273,6 +273,19 @@ func TestRemoteGatewayDeletesAbandonedSandboxThroughTheCell(t *testing.T) {
 	if !ok {
 		t.Fatal("the remote gateway has no deleter")
 	}
+	// Round 4 R4-1: a worker runs tenant code. It has no deleter, and the
+	// cell refuses the same delete from it, and from it with the volume
+	// reclaims put on another node.
+	if _, ok := AbandonedDeleter(rc.w); ok {
+		t.Fatal("a remote worker has a deleter")
+	}
+	left := read("sb-left")
+	if err := rc.w.DeletePlacementExact(ctx, "sb-left", left.OwnerNodeID, left.IncarnationID); !errors.Is(err, ErrPeerProposalRefused) {
+		t.Fatalf("the cell took a worker's delete of a sandbox on a deleted node: %v", err)
+	}
+	if _, found := rc.orch.fsm.get("sb-left"); !found {
+		t.Fatal("a worker deleted a sandbox on a deleted node")
+	}
 	for _, id := range []string{"sb-left", "sb-orphan"} {
 		p := read(id)
 		if err := d.DeleteAbandonedPlacement(ctx, p); err != nil {

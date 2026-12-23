@@ -183,13 +183,17 @@ func (c *byNameServerStub) DeleteAbandonedPlacement(context.Context, cluster.Pla
 
 // abandonedRemoteStub is a gateway in remote mode: its servers are the
 // cell, so it deletes a sandbox left on a deleted node itself, through the
-// cell (cluster.AbandonedDeleter). remote false is a flat cluster's gateway.
+// cell (cluster.AbandonedDeleter). remote false is a flat cluster's gateway;
+// worker is a worker in remote mode, which does not.
 type abandonedRemoteStub struct {
 	*abandonedStub
 	remote bool
+	worker bool
 }
 
 func (c *abandonedRemoteStub) OrchestratorRemote() bool { return c.remote }
+
+func (c *abandonedRemoteStub) DeletesAbandonedViaCell() bool { return c.remote && !c.worker }
 
 func (c *abandonedRemoteStub) DeleteAbandonedPlacementViaCell(context.Context, cluster.Placement) error {
 	return nil
@@ -219,6 +223,7 @@ func TestWrapSandboxOnADeletedNodeInRemoteMode(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		flat      bool
+		worker    bool
 		owner     cluster.OwnerInfo
 		ownerErr  error
 		place     cluster.Placement
@@ -240,6 +245,10 @@ func TestWrapSandboxOnADeletedNodeInRemoteMode(t *testing.T) {
 		{name: "DELETE, owner live", owner: cluster.OwnerInfo{NodeID: live, APIURL: "http://" + live}, place: cluster.Placement{SandboxID: "sb", IncarnationID: "inc", OwnerNodeID: live}, destroy: true, bearer: true, want: forward},
 		{name: "remote mode off: DELETE goes to a server", flat: true, ownerErr: cluster.ErrOrphaned, place: orphan, destroy: true, bearer: true, want: toServer},
 		{name: "remote mode off: Kubernetes DELETE goes to a server", flat: true, ownerErr: cluster.ErrOrphaned, place: orphan, destroy: true, access: kube, want: toServer},
+		// Round 4 R4-1: a worker runs tenant code, so the cell takes this
+		// delete from gateways only. Nothing runs, nothing goes to the cell.
+		{name: "a remote worker: DELETE gets 421", worker: true, ownerErr: cluster.ErrOrphaned, place: orphan, destroy: true, bearer: true, status: http.StatusMisdirectedRequest},
+		{name: "a remote worker: Kubernetes DELETE gets 421", worker: true, owner: cluster.OwnerInfo{NodeID: deleted}, place: onDeleted, destroy: true, access: kube, status: http.StatusMisdirectedRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := &abandonedStub{
@@ -248,7 +257,7 @@ func TestWrapSandboxOnADeletedNodeInRemoteMode(t *testing.T) {
 				place:       tc.place,
 				placed:      true,
 			}
-			c := &abandonedRemoteStub{abandonedStub: base, remote: !tc.flat}
+			c := &abandonedRemoteStub{abandonedStub: base, remote: !tc.flat, worker: tc.worker}
 			lh, ran := local()
 			r := req("sb")
 			if tc.destroy {

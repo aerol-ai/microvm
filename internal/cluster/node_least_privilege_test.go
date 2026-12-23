@@ -362,6 +362,7 @@ func TestPeerMayProposeAbandonedDelete(t *testing.T) {
 		return command{Op: opDelete, SandboxID: id, ExpectedOwnerNodeID: owner, ExpectedOwnerNodeIDSet: true, ExpectedIncarnationID: inc}
 	}
 	onDeleted := exact("sb-on-deleted", "wkr-deleted", "inc-1")
+	reclaimBy := func(node string) command { c := onDeleted; c.VolumeReclaimNodeID = node; return c }
 	for _, tc := range []struct {
 		name string
 		st   fakeProposalState
@@ -370,8 +371,13 @@ func TestPeerMayProposeAbandonedDelete(t *testing.T) {
 		want bool
 	}{
 		{"still on the deleted node, from a gateway", st, JoinRoleIngress, onDeleted, true},
-		{"still on the deleted node, from a worker", st, JoinRoleWorker, onDeleted, true},
 		{"orphaned from the deleted node", st, JoinRoleIngress, exact("sb-orphan", "", "inc-2"), true},
+		{"its volume reclaims drained by the sender", st, JoinRoleIngress, reclaimBy("gw-1"), true},
+		// Round 4 R4-1: a worker runs tenant code, and the leader cannot
+		// check the tenant.
+		{"still on the deleted node, from a worker", st, JoinRoleWorker, onDeleted, false},
+		{"orphaned from the deleted node, from a worker", st, JoinRoleWorker, exact("sb-orphan", "", "inc-2"), false},
+		{"its volume reclaims put on another node", st, JoinRoleIngress, reclaimBy("wkr-live"), false},
 		{"a retry after it is gone", st, JoinRoleIngress, exact("sb-gone", "wkr-deleted", "inc-9"), true},
 		{"a fence the placement no longer has", st, JoinRoleIngress, exact("sb-live", "wkr-deleted", "inc-4"), true},
 		{"another lifetime under the id", st, JoinRoleIngress, exact("sb-on-deleted", "wkr-deleted", "inc-old"), true},
@@ -404,6 +410,40 @@ func TestPeerMayProposeAbandonedDelete(t *testing.T) {
 	if !ls.nodeDeletedForProposal(" wkr-deleted ") || ls.nodeDeletedForProposal("wkr-live") || ls.nodeDeletedForProposal("") ||
 		(leaderProposalState{}).nodeDeletedForProposal("wkr-deleted") {
 		t.Fatal("the leader's deny set is not what the rule reads")
+	}
+}
+
+// Route-wall review round 4 R4-1, the reviewer's probe kept as a test: a
+// worker that never owned a sandbox (a sandbox escape on any worker) may
+// not delete another tenant's recreate-policy sandbox orphaned from a
+// deleted node, which the leader is still rebuilding elsewhere. A gateway
+// may, for a caller it checked; a flat leader takes it from no one.
+func TestWorkerMayNotDeleteAnotherTenantsOrphan(t *testing.T) {
+	st := fakeProposalState{
+		remote: true,
+		denied: map[string]bool{"wkr-deleted": true},
+		placements: map[string]Placement{
+			"sb-other": {
+				SandboxID: "sb-other", IncarnationID: "inc-o", OwnerRef: "team-other",
+				OwnerState: PlacementOwnerStateOrphaned, OrphanedOwnerNodeID: "wkr-deleted",
+				Spec: &models.CreateSandboxRequest{Image: "app", Failover: &models.Failover{Policy: "recreate"}},
+			},
+		},
+	}
+	if !placementRebuildsElsewhere(st.placements["sb-other"]) {
+		t.Fatal("setup: the orphan is not one the leader rebuilds")
+	}
+	cmd := command{Op: opDelete, SandboxID: "sb-other", ExpectedOwnerNodeIDSet: true, ExpectedIncarnationID: "inc-o"}
+	if peerMayPropose(JoinRoleWorker, "wkr-evil", cmd, st) {
+		t.Fatal("a worker that never owned it may delete another tenant's recoverable orphan")
+	}
+	if !peerMayPropose(JoinRoleIngress, "gw-1", cmd, st) {
+		t.Fatal("a gateway may not delete it")
+	}
+	flat := st
+	flat.remote = false
+	if peerMayPropose(JoinRoleWorker, "wkr-evil", cmd, flat) || peerMayPropose(JoinRoleIngress, "gw-1", cmd, flat) {
+		t.Fatal("a flat leader takes it")
 	}
 }
 

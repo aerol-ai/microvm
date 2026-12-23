@@ -504,6 +504,17 @@ func TestAbandonedDeleter(t *testing.T) {
 	if err := d.DeleteAbandonedPlacement(ctx, Placement{SandboxID: "sb"}); !errors.Is(err, ErrIncarnationConflict) {
 		t.Fatalf("no lifetime = %v, want ErrIncarnationConflict", err)
 	}
+	// Round 4 R4-1: a node whose certificate says worker has none, a
+	// gateway that also runs sandboxes included (joinRoleForNodeRole).
+	for _, role := range []string{config.NodeRoleWorker, "ingress,worker"} {
+		w := &Agent{nodeID: "w-1", cfg: config.Config{EnableCluster: true, NodeRole: role, ClusterOrchestratorRemote: true}}
+		if _, ok := AbandonedDeleter(w); ok {
+			t.Fatalf("a remote %q node has a deleter", role)
+		}
+		if err := w.DeleteAbandonedPlacementViaCell(ctx, Placement{SandboxID: "sb", IncarnationID: "inc"}); !errors.Is(err, ErrPeerProposalRefused) {
+			t.Fatalf("a remote %q node's delete = %v, want ErrPeerProposalRefused", role, err)
+		}
+	}
 }
 
 func TestPlacementAbandonedNeedsADenySet(t *testing.T) {
