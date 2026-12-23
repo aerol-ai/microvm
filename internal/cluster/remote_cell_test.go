@@ -1,0 +1,198 @@
+package cluster
+
+import (
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/config"
+)
+
+// remoteCell is the BYOC lab in one process: an orchestrator node with a
+// link listener (orch-1), a remote-mode gateway linked to it (gw-1) and a
+// remote-mode worker behind the gateway (w-1). The worker serves
+// workerAPI on its internal listener, as a node serves its API there
+// (pkg/daemon). Whatever reaches the orchestrator node's internal
+// listener is recorded in cellSeen.
+type remoteCell struct {
+	orch     *Cluster
+	gw, w    *Agent
+	cellSeen chan cellCall
+}
+
+// cellCall is one call that reached the orchestrator node.
+type cellCall struct{ peer, path, auth, body string }
+
+func startRemoteCell(t *testing.T, workerAPI http.Handler) *remoteCell {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("starts a Raft node and two agents")
+	}
+	// The gateway relays to a worker on its own internal port, so the two
+	// need the same port on different addresses: IPv4 and IPv6 loopback.
+	probe, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback: %v", err)
+	}
+	_ = probe.Close()
+	dirs := linkTestTLSDirs(t, map[string]string{"orch-1": JoinRoleServer, "gw-1": JoinRoleIngress, "w-1": JoinRoleWorker})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	ocfg := testClusterConfig(t, "orch-1", true, nil, fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t)), t.TempDir())
+	ocfg.NodeRole = config.NodeRoleServer
+	ocfg.ClusterTLSDir = dirs["orch-1"]
+	ocfg.ClusterLinkListenAddr = "127.0.0.1:0"
+	orch, closeOrch := newTestClusterFromConfig(t, ocfg)
+	t.Cleanup(closeOrch)
+	linkWaitLong(t, "orchestrator leader", func() bool { return orch.Leader() == "orch-1" })
+	rc := &remoteCell{orch: orch, cellSeen: make(chan cellCall, 16)}
+	orch.internalServer.SetExtraHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peer, _ := InternalPeerFromContext(r.Context())
+		b, _ := io.ReadAll(r.Body)
+		select {
+		case rc.cellSeen <- cellCall{peer, r.URL.Path, r.Header.Get("Authorization"), string(b)}:
+		default:
+		}
+		_, _ = io.WriteString(w, `{"stdout":"whatever the cell says"}`)
+	}))
+
+	internalPort, entryPort := pickFreeTCPPort(t), pickFreeTCPPort(t)
+	orchFile := filepath.Join(t.TempDir(), "orchestrator.json")
+	if err := os.WriteFile(orchFile, []byte(`{"endpoints":["`+orch.link.addr.String()+`"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := func(id, role, host string, peers []string, orchestratorFile string) *Agent {
+		cfg := config.Config{
+			EnableCluster:                 true,
+			NodeID:                        id,
+			NodeRole:                      role,
+			GossipBindAddr:                "127.0.0.1:0",
+			GossipAdvertiseAddr:           "127.0.0.1:0",
+			BootstrapPeers:                peers,
+			SelfAPIAdvertiseURL:           fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t)),
+			ClusterRaftCommitTimeout:      2 * time.Second,
+			ClusterCapacityGossipInterval: time.Second,
+			ClusterTLSDir:                 dirs[id],
+			ClusterInternalListenAddr:     net.JoinHostPort(host, fmt.Sprint(internalPort)),
+			ClusterOrchestratorRemote:     true,
+			ClusterOrchestratorFile:       orchestratorFile,
+			ClusterLinkEntryListenAddr:    net.JoinHostPort("127.0.0.1", fmt.Sprint(entryPort)),
+		}
+		testClusterMu.Lock()
+		a, err := NewAgent(cfg, logger, nil)
+		testClusterMu.Unlock()
+		if err != nil {
+			t.Fatalf("NewAgent(%s): %v", id, err)
+		}
+		guardClusterConfig(t, &a.cfg)
+		// Agent.Close runs once: memberlist panics on a second Leave.
+		t.Cleanup(sync.OnceFunc(func() { _ = a.Close() }))
+		return a
+	}
+	rc.gw = start("gw-1", config.NodeRoleIngress, "127.0.0.1", nil, orchFile)
+	// A worker never dials the orchestrator: it has no orchestrator file.
+	rc.w = start("w-1", config.NodeRoleWorker, "::1", []string{rc.gw.gossip.ml.LocalNode().Address()}, "")
+	rc.w.AttachInternalHandler(workerAPI)
+	linkWaitLong(t, "gateway linked, worker reported", func() bool {
+		m, ok := orch.LookupMember("w-1")
+		return ok && m.Alive && orch.link.server.IsLinked("gw-1")
+	})
+	linkWaitLong(t, "the gateway's gossip holds the worker", func() bool {
+		m, ok := rc.gw.gossip.lookupMember("w-1")
+		return ok && m.Alive
+	})
+	// The worker takes the orchestrator node's calls once its link view,
+	// read from the gateway's entry, names that node (peerAuthorizer).
+	linkWaitLong(t, "the worker sees the orchestrator", func() bool { return len(rc.w.controlPlaneMembers()) == 1 })
+	return rc
+}
+
+// Route-wall review P0-2 through the real link: the cell answers a
+// placement read or a create with itself, another node's address or a
+// host in the customer's network, and the gateway forwards nothing there.
+// The cell never sees the user's call, its body or its bearer; the
+// worker the cell names, at its own address, still gets it.
+func TestRemoteGatewaySendsUserCallsOnlyToItsWorkers(t *testing.T) {
+	type workerCall struct{ peer, auth string }
+	workerSeen := make(chan workerCall, 16)
+	rc := startRemoteCell(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peer, _ := InternalPeerFromContext(r.Context())
+		select {
+		case workerSeen <- workerCall{peer, r.Header.Get("Authorization")}:
+		default:
+		}
+		_, _ = io.WriteString(w, "w-1 here")
+	}))
+	// A host in the customer's network the cell might aim the gateway at
+	// (the near threat T9): it must see no connection.
+	aimed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = aimed.Close() })
+	var aimedConns atomic.Int32
+	go func() {
+		for {
+			c, err := aimed.Accept()
+			if err != nil {
+				return
+			}
+			aimedConns.Add(1)
+			_ = c.Close()
+		}
+	}()
+
+	const exec = "/v1/sandboxes/sb-1/toolbox/process/execute"
+	for _, tc := range []struct {
+		name, path string
+		to         Endpoint
+		code       int
+	}{
+		{"exec, the owner a cell node", exec, Endpoint{NodeID: "orch-1", InternalURL: linkInternalURL("orch-1")}, http.StatusServiceUnavailable},
+		{"a create, the target a cell node", "/v1/sandboxes", Endpoint{NodeID: "orch-1", InternalURL: linkInternalURL("orch-1")}, http.StatusServiceUnavailable},
+		{"exec, the owner the worker at a cell node's link address", exec, Endpoint{NodeID: "w-1", InternalURL: linkInternalURL("orch-1")}, http.StatusBadGateway},
+		{"exec, the owner the worker at a host the cell picked", exec, Endpoint{NodeID: "w-1", InternalURL: "https://" + aimed.Addr().String()}, http.StatusBadGateway},
+		{"exec, the owner the gateway itself", exec, Endpoint{NodeID: "gw-1", InternalURL: linkInternalURL("gw-1")}, http.StatusBadGateway},
+		{"exec, the owner unknown", exec, Endpoint{NodeID: "w-9", InternalURL: linkInternalURL("w-9")}, http.StatusServiceUnavailable},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"command":"cat /secrets/db-password"}`))
+		req.Header.Set("Authorization", "Bearer avm_customer_user_token")
+		rec := httptest.NewRecorder()
+		rc.gw.ForwardHTTP(tc.to, rec, req)
+		if rec.Code != tc.code {
+			t.Fatalf("%s: gateway answered %d %q, want %d", tc.name, rec.Code, rec.Body.String(), tc.code)
+		}
+	}
+	// A real worker, at the link address the cell names it by: the call
+	// reaches it from the gateway, with the user's bearer.
+	req := httptest.NewRequest(http.MethodPost, exec, strings.NewReader(`{"command":"id"}`))
+	req.Header.Set("Authorization", "Bearer avm_customer_user_token")
+	rec := httptest.NewRecorder()
+	rc.gw.ForwardHTTP(Endpoint{NodeID: "w-1", InternalURL: linkInternalURL("w-1")}, rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "w-1 here" {
+		t.Fatalf("forward to the worker = %d %q", rec.Code, rec.Body.String())
+	}
+	if got := <-workerSeen; got.peer != "gw-1" || got.auth != "Bearer avm_customer_user_token" {
+		t.Fatalf("worker saw %+v", got)
+	}
+	// Every refusal sent nothing: ForwardHTTP returns after the send, so
+	// anything sent has arrived by now.
+	select {
+	case got := <-rc.cellSeen:
+		t.Fatalf("the cell received a user's call: %+v", got)
+	default:
+	}
+	if n := aimedConns.Load(); n != 0 {
+		t.Fatalf("the host the cell picked saw %d connections", n)
+	}
+}

@@ -492,9 +492,19 @@ func (a *Agent) ClientForPeer(nodeID string) *http.Client {
 }
 
 // PeerDialMember selects the peer client/URL using the per-node mTLS cache.
+// In remote mode m often comes from the cell (members, a move's target),
+// so only a live worker in this node's own data plane is dialed, at its
+// gossiped address (remote_forward.go).
 func (a *Agent) PeerDialMember(m Member) (*http.Client, string, error) {
 	if a == nil {
 		return PeerDial(m, nil)
+	}
+	if a.cfg.OrchestratorRemote() {
+		own, err := a.remoteTarget(m.NodeID, m.InternalURL)
+		if err != nil {
+			return nil, "", err
+		}
+		m = own
 	}
 	return PeerDialCached(m, a.internalClient, a.ClientForPeer(m.NodeID))
 }
@@ -1307,7 +1317,18 @@ func (a *Agent) AssertOwnership(ctx context.Context, local []LocalSandboxState) 
 	return firstErr
 }
 
+// ForwardHTTP sends a user's call or create to target. In remote mode the
+// cell chose target, so the call goes only to a live worker in this
+// node's own data plane, at its gossiped address (remote_forward.go).
 func (a *Agent) ForwardHTTP(target Endpoint, w http.ResponseWriter, r *http.Request) {
+	if a.cfg.OrchestratorRemote() {
+		m, err := a.remoteTarget(target.NodeID, target.InternalURL)
+		if err != nil {
+			writeRemoteForwardRefused(w, err)
+			return
+		}
+		target = Endpoint{NodeID: m.NodeID, InternalURL: m.InternalURL, APIURL: m.APIURL}
+	}
 	SetPeerNodeIDHeader(r, a.nodeID)
 	forwardHTTPWithMetrics(a.mtlsProxies, a.ClientForPeer, target, w, r)
 }
