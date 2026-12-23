@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	storepkg "github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -237,5 +238,288 @@ func TestCreateRollbackForgetsItsRunStart(t *testing.T) {
 	_, _ = svc.CreateSandboxWithID(ctx, models.CreateSandboxRequest{Image: "alpine:3.20", CPU: 1, MemoryMB: 512}, id)
 	if _, old := svc.runStarts.predates(id, start.Add(-time.Second)); old {
 		t.Fatal("the failed create's run start is still recorded")
+	}
+}
+
+// A create that rolls back after a later start was recorded for the ID
+// takes back its own start only: the later one stays.
+func TestCreateRollbackLeavesALaterRunStart(t *testing.T) {
+	ctx := context.Background()
+	const id = "sb-late-event-rollback-later"
+	svc, rt, _ := newSlotLifeHarness(t)
+	start := time.Now().UTC()
+	later := start.Add(time.Minute)
+	rt.createState = &models.SandboxRuntimeState{SandboxID: id, ContainerID: id,
+		ContainerIP: "10.0.0.2", Status: models.SandboxStatusStarted, StartedAt: start}
+	// The row is written, a later start is recorded, and then a step after
+	// the row fails, so the create rolls back.
+	svc.testAfterStoreCreate = func() { svc.noteRunStart(id, later) }
+	svc.testForcePlatformAttachments = []models.VolumeAttachment{{VolumeID: "ghost", Tenant: "op", Target: "/data"}}
+	svc.testVolumeMeta = &scriptedVolumeMeta{putAttachmentsErr: errors.New("put boom")}
+	if _, err := svc.CreateSandboxWithID(ctx, models.CreateSandboxRequest{Image: "alpine:3.20", CPU: 1, MemoryMB: 512}, id); err == nil {
+		t.Fatal("the create did not fail")
+	}
+	if got := svc.runStarts.at(id); !got.Equal(later) {
+		t.Fatalf("run start after the rollback = %v, want the later start %v", got, later)
+	}
+}
+
+// rowDeletePath is one of the paths that delete a sandbox's row. between,
+// when set, runs once the row is gone and before the path forgets the
+// row's run start: the window a create of the same ID can land in. at is
+// the time of a destroy event the path may need.
+type rowDeletePath struct {
+	name string
+	run  func(t *testing.T, ctx context.Context, svc *Service, rt *slotLifeRuntime, id, ref string, at time.Time, between func())
+}
+
+// afterRowDelete runs between once, from the hook that runs right after
+// the row delete.
+func afterRowDelete(svc *Service, between func()) {
+	if between == nil {
+		return
+	}
+	svc.testAfterSandboxRowDelete = func(string) {
+		svc.testAfterSandboxRowDelete = nil
+		between()
+	}
+}
+
+func rowDeletePaths() []rowDeletePath {
+	finalize := func(destroyErr error) func(*testing.T, context.Context, *Service, *slotLifeRuntime, string, string, time.Time, func()) {
+		return func(t *testing.T, ctx context.Context, svc *Service, rt *slotLifeRuntime, id, _ string, _ time.Time, between func()) {
+			old, err := svc.store.Get(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The runtime destroy runs after the row delete and before the
+			// forget, as the slot test has it.
+			rt.onDestroy = func() {
+				rt.onDestroy = nil
+				if between != nil {
+					between()
+				}
+				rt.destroyErr = destroyErr
+			}
+			finErr := svc.finalizeStaleLocalSandbox(ctx, old, cluster.Placement{
+				SandboxID: id, OwnerNodeID: "other", IncarnationID: "inc-elsewhere",
+			}, false)
+			rt.destroyErr = nil
+			if (finErr != nil) != (destroyErr != nil) {
+				t.Fatalf("finalize = %v, want error %v", finErr, destroyErr != nil)
+			}
+		}
+	}
+	return []rowDeletePath{
+		{name: "api destroy", run: func(t *testing.T, ctx context.Context, svc *Service, _ *slotLifeRuntime, id, _ string, _ time.Time, between func()) {
+			// The hook #1881's slot test uses: after the row delete, before
+			// the forget.
+			if between != nil {
+				svc.testAfterStoreDeleteOnDestroy = func() {
+					svc.testAfterStoreDeleteOnDestroy = nil
+					between()
+				}
+			}
+			if err := svc.DestroySandbox(ctx, id); err != nil {
+				t.Fatalf("DestroySandbox: %v", err)
+			}
+		}},
+		{name: "destroy event", run: func(t *testing.T, ctx context.Context, svc *Service, _ *slotLifeRuntime, id, ref string, at time.Time, between func()) {
+			afterRowDelete(svc, between)
+			if err := svc.handleDockerEvent(ctx, docker.DockerEvent{SandboxID: id, ContainerID: ref, Action: "destroy", Time: at}); err != nil {
+				t.Fatalf("destroy event: %v", err)
+			}
+		}},
+		{name: "reconcile reaps it", run: func(t *testing.T, ctx context.Context, svc *Service, _ *slotLifeRuntime, _, _ string, _ time.Time, between func()) {
+			afterRowDelete(svc, between)
+			if err := svc.Reconcile(ctx); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+		}},
+		{name: "stale local copy", run: finalize(nil)},
+		{name: "stale local copy, runtime destroy fails", run: finalize(errors.New("the VM will not stop"))},
+	}
+}
+
+// Every path that deletes a row forgets the row's run start: no time is
+// kept for an ID with no row.
+func TestRowDeleteForgetsItsRunStart(t *testing.T) {
+	for _, p := range rowDeletePaths() {
+		t.Run(p.name, func(t *testing.T) {
+			ctx := context.Background()
+			const id = "sb-row-delete-forget"
+			svc, rt, _ := newSlotLifeHarness(t)
+			start := time.Now().UTC().Add(-time.Minute)
+			rt.createState = &models.SandboxRuntimeState{SandboxID: id, ContainerID: id,
+				ContainerIP: "10.0.0.2", Status: models.SandboxStatusStarted, StartedAt: start}
+			if err := slotLifeCreate(ctx, svc, id, 1, 512); err != nil {
+				t.Fatal(err)
+			}
+			p.run(t, ctx, svc, rt, id, id, start.Add(20*time.Second), nil)
+			if _, err := svc.store.Get(ctx, id); !errors.Is(err, storepkg.ErrNotFound) {
+				t.Fatalf("row after the path: %v, want it gone", err)
+			}
+			if got := svc.runStarts.at(id); !got.IsZero() {
+				t.Fatalf("run start %v outlived the row", got)
+			}
+		})
+	}
+}
+
+// A path deletes the old lifetime's row, then forgets its run start. A
+// create of the same ID that runs in between records its own start and
+// writes its row; a forget by ID then took the new lifetime's start, and
+// where the container name repeats (cold containerd, kubepod) the old
+// container's late die or destroy acted on the new sandbox again (#1890,
+// review of #1942). Each path takes back only the start its row had.
+func TestRowDeleteKeepsALaterLifetimesRunStart(t *testing.T) {
+	const id = "sb-row-delete-later"
+	shapes := []struct {
+		name           string
+		oldRef, newRef string
+	}{
+		{name: "docker", oldRef: "4f1c0aa1d2", newRef: "9b7e33c0e8"},
+		{name: "containerd", oldRef: id, newRef: id},
+		{name: "kubepod", oldRef: id + "-sbx", newRef: id + "-sbx"},
+	}
+	for _, p := range rowDeletePaths() {
+		for _, sh := range shapes {
+			for _, action := range []string{"die", "destroy"} {
+				t.Run(p.name+"/"+sh.name+"/"+action, func(t *testing.T) {
+					ctx := context.Background()
+					svc, rt, admitter := newSlotLifeHarness(t)
+					oldStart := time.Now().UTC().Add(-time.Minute)
+					rt.createState = &models.SandboxRuntimeState{SandboxID: id, ContainerID: sh.oldRef,
+						ContainerIP: "10.0.0.2", Status: models.SandboxStatusStarted, StartedAt: oldStart}
+					if err := slotLifeCreate(ctx, svc, id, 1, 512); err != nil {
+						t.Fatal(err)
+					}
+					newStart := oldStart.Add(40 * time.Second)
+					created := false
+					var createErr error
+					between := func() {
+						created = true
+						rt.createState = &models.SandboxRuntimeState{SandboxID: id, ContainerID: sh.newRef,
+							ContainerIP: "10.0.0.3", Status: models.SandboxStatusStarted, StartedAt: newStart}
+						createErr = slotLifeCreate(ctx, svc, id, 3, 2048)
+					}
+					p.run(t, ctx, svc, rt, id, sh.oldRef, oldStart.Add(20*time.Second), between)
+					if !created {
+						t.Fatal("the path never reached the window after its row delete")
+					}
+					if createErr != nil {
+						t.Fatalf("same-id create after the row delete: %v", createErr)
+					}
+					if got := svc.runStarts.at(id); !got.Equal(newStart) {
+						t.Fatalf("run start = %v, want the new lifetime's %v", got, newStart)
+					}
+					late := docker.DockerEvent{SandboxID: id, ContainerID: sh.oldRef, Action: action, ExitCode: 137, Time: oldStart.Add(30 * time.Second)}
+					if err := svc.handleDockerEvent(ctx, late); err != nil {
+						t.Fatalf("late %s: %v", action, err)
+					}
+					row, err := svc.store.Get(ctx, id)
+					if err != nil {
+						t.Fatalf("the new sandbox's row after the old %s: %v", action, err)
+					}
+					if row.Status != models.SandboxStatusStarted || row.StatusReason != "" || row.ContainerID != sh.newRef {
+						t.Fatalf("after the old %s: status %q reason %q container %q, want the new sandbox started on %q",
+							action, row.Status, row.StatusReason, row.ContainerID, sh.newRef)
+					}
+					assertSlot(t, admitter, 1, 3, 2048, "after the old lifetime's late "+action)
+				})
+			}
+		}
+	}
+}
+
+// An exit of another container leaves this run's OOM record: the record is
+// this run's, so this run's own exit still reads as an OOM kill. (An exit
+// of an earlier run of the same container drops it: that oom was the
+// earlier run's.)
+func TestExitOfAnotherContainerKeepsThisRunsOOM(t *testing.T) {
+	for _, action := range []string{"die", "stop"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := context.Background()
+			const id = "sb-late-event-oom"
+			svc, rt, _ := newSlotLifeHarness(t)
+			start := time.Now().UTC().Add(-time.Minute)
+			rt.createState = &models.SandboxRuntimeState{SandboxID: id, ContainerID: "9b7e33c0e8",
+				ContainerIP: "10.0.0.3", Status: models.SandboxStatusStarted, StartedAt: start}
+			if err := slotLifeCreate(ctx, svc, id, 1, 512); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.handleDockerEvent(ctx, docker.DockerEvent{SandboxID: id, ContainerID: "9b7e33c0e8", Action: "oom", Time: start.Add(time.Second)}); err != nil {
+				t.Fatal(err)
+			}
+			before := staleEventCount(eventOfAnotherContainer)
+			if err := svc.handleDockerEvent(ctx, docker.DockerEvent{SandboxID: id, ContainerID: "4f1c0aa1d2", Action: action, ExitCode: 137, Time: start.Add(2 * time.Second)}); err != nil {
+				t.Fatal(err)
+			}
+			if got := staleEventCount(eventOfAnotherContainer) - before; got != 1 {
+				t.Fatalf("the other container's %s was not skipped (counter moved by %d)", action, got)
+			}
+			if err := svc.handleDockerEvent(ctx, docker.DockerEvent{SandboxID: id, ContainerID: "9b7e33c0e8", Action: "die", ExitCode: 137, Time: start.Add(3 * time.Second)}); err != nil {
+				t.Fatal(err)
+			}
+			row, err := svc.store.Get(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantReason(t, row, models.SandboxStatusStopped, models.StatusReasonOutOfMemory, intPtr(137))
+		})
+	}
+}
+
+// A start event of another container is not this sandbox's new run: it
+// leaves this run's OOM record (and its usage cursor) alone, and is
+// counted. A start of the row's own container, or one that names no
+// container, is a new run and drops the OOM record, as before.
+func TestStartOfAnotherContainerLeavesThisRun(t *testing.T) {
+	const own = "9b7e33c0e8"
+	cases := []struct {
+		name    string
+		ref     string
+		skipped bool
+		reason  string
+	}{
+		{name: "the old lifetime's container", ref: "4f1c0aa1d2", skipped: true, reason: models.StatusReasonOutOfMemory},
+		{name: "its own container", ref: own, reason: models.StatusReasonCrashed},
+		{name: "no container named", reason: models.StatusReasonCrashed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			const id = "sb-late-event-start"
+			svc, rt, _ := newSlotLifeHarness(t)
+			start := time.Now().UTC().Add(-time.Minute)
+			rt.createState = &models.SandboxRuntimeState{SandboxID: id, ContainerID: own,
+				ContainerIP: "10.0.0.3", Status: models.SandboxStatusStarted, StartedAt: start}
+			if err := slotLifeCreate(ctx, svc, id, 1, 512); err != nil {
+				t.Fatal(err)
+			}
+			rt.setRunning(own, id, "10.0.0.3")
+			if err := svc.handleDockerEvent(ctx, docker.DockerEvent{SandboxID: id, ContainerID: own, Action: "oom", Time: start.Add(time.Second)}); err != nil {
+				t.Fatal(err)
+			}
+			before := staleEventCount(eventOfAnotherContainer)
+			if err := svc.handleDockerEvent(ctx, docker.DockerEvent{SandboxID: id, ContainerID: tc.ref, Action: "start", Time: start.Add(2 * time.Second)}); err != nil {
+				t.Fatal(err)
+			}
+			want := int64(0)
+			if tc.skipped {
+				want = 1
+			}
+			if got := staleEventCount(eventOfAnotherContainer) - before; got != want {
+				t.Fatalf("aerolvm_sandbox_stale_events_total{key=%s} moved by %d, want %d", eventOfAnotherContainer, got, want)
+			}
+			if err := svc.handleDockerEvent(ctx, docker.DockerEvent{SandboxID: id, ContainerID: own, Action: "die", ExitCode: 137, Time: start.Add(3 * time.Second)}); err != nil {
+				t.Fatal(err)
+			}
+			row, err := svc.store.Get(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantReason(t, row, models.SandboxStatusStopped, tc.reason, intPtr(137))
+		})
 	}
 }

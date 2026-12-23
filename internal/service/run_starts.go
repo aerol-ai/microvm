@@ -66,6 +66,14 @@ import (
 //     its name is gone, so the old one's exit and removal are stamped before
 //     the new run's start: Docker's State.StartedAt, the containerd driver's
 //     clock read after its new container exists, the kubelet's start.
+//     Kubernetes times are whole seconds, so an old pod's exit in the same
+//     second as the new pod's start is not before it and is handled: the
+//     old pod would have to be gone and the new one scheduled and started
+//     within that second.
+//
+// A start record belongs to one lifetime too: a path that deletes a row
+// takes back only the start that row's lifetime recorded
+// (forgetRunStartOf), as the admission slot is released (releaseSlot).
 //
 // Each skipped event is logged and counted in
 // aerolvm_sandbox_stale_events_total{key=other_container|earlier_run}.
@@ -102,15 +110,16 @@ func (r *sandboxRunStarts) predates(id string, at time.Time) (time.Time, bool) {
 	return start, ok && at.Before(start)
 }
 
-// forget drops id's start time once its row is gone.
-func (r *sandboxRunStarts) forget(id string) {
+// at returns id's recorded run start, zero when there is none.
+func (r *sandboxRunStarts) at(id string) time.Time {
 	r.mu.Lock()
-	delete(r.started, id)
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	return r.started[id]
 }
 
 // forgetIf drops id's start time only while it is still at: a create's
-// rollback takes back its own record and leaves one a later start wrote.
+// rollback takes back its own record and leaves one a later start wrote,
+// and so does a path that deleted a row (forgetRunStartOf).
 func (r *sandboxRunStarts) forgetIf(id string, at time.Time) {
 	if at.IsZero() {
 		return
@@ -138,8 +147,7 @@ var sandboxStaleEventsTotal = expvar.NewMap("aerolvm_sandbox_stale_events_total"
 // side with no ref, or no time, tells nothing, and the event is handled as
 // before.
 func (s *Service) eventOfAnotherRun(sandbox *models.Sandbox, event docker.DockerEvent) (string, time.Time) {
-	ref, row := strings.TrimSpace(event.ContainerID), strings.TrimSpace(sandbox.ContainerID)
-	if ref != "" && row != "" && ref != row {
+	if namesAnotherContainer(sandbox, event) {
 		return eventOfAnotherContainer, time.Time{}
 	}
 	if runStart, old := s.runStarts.predates(sandbox.ID, event.Time); old {
@@ -148,12 +156,38 @@ func (s *Service) eventOfAnotherRun(sandbox *models.Sandbox, event docker.Docker
 	return "", time.Time{}
 }
 
+// namesAnotherContainer reports whether event and sandbox's row name two
+// different containers.
+func namesAnotherContainer(sandbox *models.Sandbox, event docker.DockerEvent) bool {
+	ref, row := strings.TrimSpace(event.ContainerID), strings.TrimSpace(sandbox.ContainerID)
+	return ref != "" && row != "" && ref != row
+}
+
 // skipEventOfAnotherRun logs and counts an event of another run, and says
 // why it is one; "" means the event is this run's, to handle.
 func (s *Service) skipEventOfAnotherRun(sandbox *models.Sandbox, event docker.DockerEvent) string {
 	why, runStart := s.eventOfAnotherRun(sandbox, event)
+	s.noteSkippedEvent(sandbox, event, why, runStart)
+	return why
+}
+
+// skipStartOfAnotherContainer is skipEventOfAnotherRun for a start event,
+// by its container only. A start is not checked by time: its event is
+// stamped after its run began, but on kubepod in whole seconds against the
+// kubelet's start, so the time could drop a real one.
+func (s *Service) skipStartOfAnotherContainer(sandbox *models.Sandbox, event docker.DockerEvent) bool {
+	if !namesAnotherContainer(sandbox, event) {
+		return false
+	}
+	s.noteSkippedEvent(sandbox, event, eventOfAnotherContainer, time.Time{})
+	return true
+}
+
+// noteSkippedEvent logs and counts an event skipped for why; an empty why
+// is an event that was handled, and notes nothing.
+func (s *Service) noteSkippedEvent(sandbox *models.Sandbox, event docker.DockerEvent, why string, runStart time.Time) {
 	if why == "" {
-		return ""
+		return
 	}
 	sandboxStaleEventsTotal.Add(why, 1)
 	if s.logger != nil {
@@ -168,7 +202,34 @@ func (s *Service) skipEventOfAnotherRun(sandbox *models.Sandbox, event docker.Do
 			"run_started_at", runStart,
 		)
 	}
-	return why
+}
+
+// runStartOfRow reads the run start of the lifetime whose row a path is
+// about to delete, for forgetRunStartOf once the row is gone. Read before
+// the delete: a create of the id waits for the row to be gone (it replays
+// the row while it exists), so what is read here is never a later
+// lifetime's.
+func (s *Service) runStartOfRow(id string) time.Time {
+	return s.runStarts.at(id)
+}
+
+// forgetRunStartOf drops id's run start after its row's delete, if it is
+// still the one runStartOfRow read. A create of the id that ran once the
+// row was gone has recorded its own start by now; dropping that by id
+// would let the old container's late die or destroy act on the new
+// sandbox, where the container name repeats (cold containerd, kubepod),
+// which is #1890 again. The slot is kept by its lifetime the same way
+// (releaseSlot).
+func (s *Service) forgetRunStartOf(id string, runStart time.Time) {
+	s.runStarts.forgetIf(id, runStart)
+}
+
+// afterSandboxRowDelete runs the test hook for the window after a row
+// delete; nothing in production.
+func (s *Service) afterSandboxRowDelete(id string) {
+	if s.testAfterSandboxRowDelete != nil {
+		s.testAfterSandboxRowDelete(id)
+	}
 }
 
 // noteRunStart records the start of id's new run, from the runtime's report.

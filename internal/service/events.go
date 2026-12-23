@@ -223,10 +223,13 @@ func (s *Service) handleDockerEvent(ctx context.Context, event docker.DockerEven
 		s.emitLifecycleStopUsage(ctx, sandbox, time.Now(), true)
 		return nil
 	case "start":
-		// Not checked against the run, unlike the events above: the start
-		// handler reads the state of the row's own container (Inspect),
-		// not the event's, so a late start of another container writes this
-		// one's state again.
+		// A start of another container is not this sandbox's new run: it
+		// would forget this run's OOM record, so this run's OOM kill read as
+		// a crash, and move the usage cursor past time not yet metered. It
+		// is checked by container only (skipStartOfAnotherContainer).
+		if s.skipStartOfAnotherContainer(sandbox, event) {
+			return nil
+		}
 		// A new run: an OOM recorded before it explains none of its exits.
 		s.sandboxOOMs.forget(sandbox.ID)
 		if err := s.handleStartEvent(ctx, sandbox); err != nil {
@@ -473,11 +476,13 @@ func (s *Service) handleDestroyEvent(ctx context.Context, sandbox *models.Sandbo
 	// non-destroyed row here would make every future sweep skip this
 	// image. ErrNotFound is benign — the API-driven destroy path may have
 	// raced us.
+	runStart := s.runStartOfRow(sandbox.ID)
 	if err := s.store.Delete(ctx, sandbox.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("delete sandbox: %w", err)
 	}
 	s.closeUsageMetrics(sandbox.ID)
-	s.runStarts.forget(sandbox.ID)
+	s.afterSandboxRowDelete(sandbox.ID)
+	s.forgetRunStartOf(sandbox.ID, runStart)
 	s.conversions.forget(sandbox.ID)
 	s.finishSandboxVolumeDeletes(ctx, sandbox.ID, dwsVolumes)
 	s.releaseSlot(sandbox)
