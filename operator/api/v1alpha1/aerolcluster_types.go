@@ -33,15 +33,26 @@ type AerolClusterSpec struct {
 	// +optional
 	Images ImageSpec `json:"images,omitempty"`
 
-	// Servers are the Raft servers: three or five, one zone each.
-	Servers ServerSpec `json:"servers"`
+	// Servers are the Raft servers: three or five, one zone each. None
+	// with orchestrator.remote.
+	// +optional
+	Servers ServerSpec `json:"servers,omitempty"`
 
 	// Gateways serve the API, sandbox links, SSH and TLS ports (C11).
-	Gateways GatewaySpec `json:"gateways"`
+	// None with orchestrator.controlOnly.
+	// +optional
+	Gateways GatewaySpec `json:"gateways,omitempty"`
 
-	// WorkerPools run the sandboxes, one worker pod per machine.
-	// +kubebuilder:validation:MinItems=1
-	WorkerPools []WorkerPoolSpec `json:"workerPools"`
+	// WorkerPools run the sandboxes, one worker pod per machine. At least
+	// one, except with orchestrator.controlOnly, which has none.
+	// +optional
+	WorkerPools []WorkerPoolSpec `json:"workerPools,omitempty"`
+
+	// Orchestrator says where the orchestrator runs, for BYOC: here only
+	// (controlOnly), or elsewhere (remote). Unset: here, with gateways
+	// and workers, as before.
+	// +optional
+	Orchestrator *OrchestratorSpec `json:"orchestrator,omitempty"`
 
 	// Edge is the sandbox-link domain and its certificate (C25).
 	// +optional
@@ -90,13 +101,14 @@ type ImageSpec struct {
 // ServerSpec is the Raft server tier.
 type ServerSpec struct {
 	// Count is 3 or 5. Three survive any one zone; five survive any one
-	// zone or any two servers (§11).
-	// +kubebuilder:validation:Enum=3;5
+	// zone or any two servers (§11). 0 only with orchestrator.remote.
+	// +kubebuilder:validation:Enum=0;3;5
 	// +kubebuilder:default=3
 	Count int32 `json:"count"`
 	// Storage is each server's disk. It cannot move between zones, so each
 	// server is pinned to its zone.
-	Storage StorageSpec `json:"storage"`
+	// +optional
+	Storage StorageSpec `json:"storage,omitempty"`
 	// LogStorage, when set, is a second disk for each server that holds
 	// only its Raft log (sandboxd's SB_RAFT_WAL_DIR). A commit waits for a
 	// log write on the leader and then on a follower, so the log's disk
@@ -126,9 +138,11 @@ type StorageSpec struct {
 // GatewaySpec is the stateless gateway tier.
 type GatewaySpec struct {
 	// MinReplicas is how many gateways the cluster keeps, at least one per
-	// zone. Lowering it retires the surplus.
-	// +kubebuilder:validation:Minimum=1
-	MinReplicas int32 `json:"minReplicas"`
+	// zone. Lowering it retires the surplus. 0 only with
+	// orchestrator.controlOnly.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MinReplicas int32 `json:"minReplicas,omitempty"`
 	// MaxReplicas caps the gateways. The operator refuses a cap below
 	// minReplicas or below one per zone. Zero: no cap.
 	// +optional

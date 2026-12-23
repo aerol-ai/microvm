@@ -55,7 +55,7 @@ const (
 // and it has no Raft address.
 func NodeRecord(c *v1.AerolCluster, role, name, namespace string) gossipwire.NodeMeta {
 	host := nodeDNS(name, roleService(role, c.Name), namespace)
-	version := c.Spec.Version
+	version := newNodeVersion(c)
 	if len(version) < recordVersionRoom {
 		version += strings.Repeat("x", recordVersionRoom-len(version))
 	}

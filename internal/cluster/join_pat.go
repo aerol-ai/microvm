@@ -36,8 +36,24 @@ func (c *Cluster) PATFreeJoin() bool {
 // calls (PATFreeJoin); otherwise it gets the PAT's hashes and the operator
 // volume scope. A server that holds no PAT itself can only hand out the
 // hashes, to any role.
-func (c *Cluster) addJoinPAT(out *JoinResponse, server bool) {
-	if c.patToken != "" && (server || !c.PATFreeJoin()) {
+//
+// A remote node (BYOC) never gets the PAT, whatever the floor: it runs in
+// the customer's cloud, and the PAT is this cell's fleet admin
+// credential. The floor counts the members gateways report
+// (mergeLinkMembers), so one old or made-up reported member would
+// otherwise put the PAT in every remote answer (BYOC M1 review P2-W3). A
+// remote node runs a build with the link, so it makes cert-only calls.
+//
+// "Remote" is this server's call, not the joiner's: the joiner's flag is
+// its own claim, so with the link on no worker or gateway answer carries
+// the PAT, flag or not (BYOC M1 review N1). A flat worker of a
+// self-hosted cell with the link gets the hashes too, so its calls to a
+// member below the cert-only floor fail until that member is upgraded.
+func (c *Cluster) addJoinPAT(out *JoinResponse, server, remote bool) {
+	if c.link != nil {
+		remote = remote || !server
+	}
+	if c.patToken != "" && !remote && (server || !c.PATFreeJoin()) {
 		out.PATToken = c.patToken
 		return
 	}

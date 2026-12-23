@@ -52,9 +52,14 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 		c.Status.Rollout = &v1.RolloutStatus{ID: ro.ID, State: ro.State, Target: rolloutVersion(ro)}
 	}
 	want := c.Spec.Version
+	// A remote cell's rollouts are started and rolled back on the cell's
+	// side only; this side follows them whatever spec.version says, or a
+	// customer's operator still on the old version would roll back
+	// Aerol's upgrade (plan Phase 7 item 1, "one rollout driver", ER19).
+	remote := remoteOrchestrator(c) != nil
 	if ro != nil && rolloutActive(ro.State) {
 		switch {
-		case rolloutVersion(ro) == want:
+		case rolloutVersion(ro) == want, remote:
 			return r.carryOut(ctx, ro, nodes)
 		case ro.Direction == upgradewire.DirectionUpgrade && ro.PreviousVersion == want:
 			r.event(c, corev1.EventTypeNormal, "Rollback", fmt.Sprintf("spec.version is back to %s: rolling back", want))
@@ -68,7 +73,7 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 	if running == "" || running == want {
 		return nil
 	}
-	if ro != nil && ro.State == upgradewire.StateDone && rolloutVersion(ro) == want {
+	if ro != nil && ro.State == upgradewire.StateDone && (rolloutVersion(ro) == want || remote) {
 		// Done but some node still reports the old version (it joined or
 		// was replaced meanwhile): its own pod gets the new image, below.
 		return r.carryOut(ctx, ro, nodes)
@@ -83,6 +88,10 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 		// took 7 minutes to end after the finalize; the operator made 72
 		// no-op applies in them, each with an "Upgrade" event.
 		r.warnVersionBehind(c, ro, nodes)
+		return nil
+	}
+	if remote {
+		r.warnRemoteVersion(c, want)
 		return nil
 	}
 	if r.Pins != nil && pinsDigests(c) {
@@ -123,17 +132,7 @@ func (r *ClusterReconciler) warnVersionBehind(c *v1.AerolCluster, ro *upgradewir
 		return
 	}
 	sort.Strings(behind)
-	key := ro.ID + "\x00" + strings.Join(behind, ",")
-	r.lagMu.Lock()
-	seen := r.lagWarned[c.UID] == key
-	if !seen {
-		if r.lagWarned == nil {
-			r.lagWarned = map[types.UID]string{}
-		}
-		r.lagWarned[c.UID] = key
-	}
-	r.lagMu.Unlock()
-	if seen {
+	if !r.firstTime(c, ro.ID+"\x00"+strings.Join(behind, ",")) {
 		return
 	}
 	more := ""
@@ -143,6 +142,22 @@ func (r *ClusterReconciler) warnVersionBehind(c *v1.AerolCluster, ro *upgradewir
 	}
 	r.event(c, corev1.EventTypeWarning, "VersionBehind", fmt.Sprintf("the rollout to %s is finalized; status.version stays %s while these nodes report another version: %s%s",
 		ro.TargetVersion, c.Status.Version, strings.Join(behind, ", "), more))
+}
+
+// firstTime reports whether key is new for c's last warning: a warning
+// is said once per state, not once per pass. Kept in memory, so an
+// operator restart says it once more.
+func (r *ClusterReconciler) firstTime(c *v1.AerolCluster, key string) bool {
+	r.lagMu.Lock()
+	defer r.lagMu.Unlock()
+	if r.lagWarned[c.UID] == key {
+		return false
+	}
+	if r.lagWarned == nil {
+		r.lagWarned = map[types.UID]string{}
+	}
+	r.lagWarned[c.UID] = key
+	return true
 }
 
 // carryOut marks each node whose turn the leader marked: the node

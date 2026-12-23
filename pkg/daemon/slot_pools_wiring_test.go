@@ -44,6 +44,40 @@ func TestRegisterSlotPoolsProvider(t *testing.T) {
 	}
 }
 
+type pushSourceRecorder struct {
+	fn func() capacity.Snapshot
+}
+
+func (r *pushSourceRecorder) SetCapacityPushSource(fn func() capacity.Snapshot) { r.fn = fn }
+
+// Only a worker behind the link pushes its capacity; everything else is
+// pulled, or owns no sandboxes.
+func TestRegisterCapacityPushSource(t *testing.T) {
+	snap := func() capacity.Snapshot { return capacity.Snapshot{HostCPUCores: 8} }
+	remote := func(role string) config.Config {
+		return config.Config{NodeRole: role, ClusterOrchestratorRemote: true}
+	}
+	for _, tc := range []struct {
+		name string
+		cfg  config.Config
+		src  func() capacity.Snapshot
+		want bool
+	}{
+		{"remote worker", remote(config.NodeRoleWorker), snap, true},
+		{"remote gateway and worker", remote("ingress,worker"), snap, true},
+		{"remote gateway", remote(config.NodeRoleIngress), snap, false},
+		{"flat worker", config.Config{NodeRole: config.NodeRoleWorker}, snap, false},
+		{"no source", remote(config.NodeRoleWorker), nil, false},
+	} {
+		rec := &pushSourceRecorder{}
+		registerCapacityPushSource(tc.cfg, rec, tc.src)
+		if got := rec.fn != nil; got != tc.want || (got && rec.fn().HostCPUCores != 8) {
+			t.Fatalf("%s: registered = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	registerCapacityPushSource(remote(config.NodeRoleWorker), struct{}{}, snap) // no hook: left alone
+}
+
 // A pool bigger than one bridge can hold is a configuration the operator
 // must hear about at boot: the slots past 1023 can never be realized.
 func TestWireContainerdNativeNetnsPoolWarnsPastBridgeLimit(t *testing.T) {

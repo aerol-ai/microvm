@@ -99,6 +99,9 @@ type Cluster struct {
 	internalClientMu sync.RWMutex
 	// mtlsProxies caches reverse proxies by peer identity and InternalURL.
 	mtlsProxies *proxyCache
+	// link is the BYOC link's orchestrator end (link_wire.go); nil unless
+	// SB_CLUSTER_LINK_LISTEN is set.
+	link *orchestratorLink
 	// peerClients caches per-node mTLS HTTP clients (VerifyPeerCertificate
 	// bound to node:<id>). Invalidated on gossip leave.
 	peerClients peerClientCache
@@ -354,6 +357,19 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 		c.internalServer = is
 		c.internalURL = deriveInternalAdvertiseURL(cfg.ClusterInternalAdvertiseURL, cfg.ClusterInternalListenAddr, is.Addr())
 	}
+	link, err := c.newOrchestratorLink(cfg, clusterTLS, logger)
+	if err != nil {
+		if c.internalServer != nil {
+			_ = c.internalServer.Close()
+		}
+		_ = rn.Close()
+		return nil, fmt.Errorf("cluster.New: link: %w", err)
+	}
+	c.link = link
+	var linkMembers func() []Member
+	if link != nil {
+		linkMembers = link.members
+	}
 
 	// Carry the raft transport's *advertise* address (post-resolution) so peers
 	// can reach us. Falls back to the configured bind address if advertise
@@ -398,6 +414,7 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 		PATScope:       cfg.PATScope,
 		Denied:         fsm.isNodeDenied,
 		DenyHits:       c.denyHits,
+		LinkMembers:    linkMembers,
 	}, admitter, logger)
 	if err != nil {
 		if c.internalServer != nil {
@@ -408,15 +425,17 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 	}
 	c.gossip = gn
 	if c.internalServer != nil {
-		c.internalServer.SetPeerAuthorizer(func(nodeID string) bool {
-			m, ok := gn.lookupMember(nodeID)
-			return ok && m.Alive
-		})
+		c.internalServer.SetPeerAuthorizer(c.peerAuthorizer(gn))
 	}
 	leases := newCapacityLeaseCache(c.nodeID, admitter, cfg.ClusterCapacityGossipInterval, logger)
 	leases.unreported = unreported
 	c.capacityLeases = leases
 	c.startCapacityLeaseLoop(cfg.ClusterCapacityGossipInterval)
+	// Nodes behind the link push their capacity (capacity_push.go). Set
+	// before listenLink, which is the only way such a node reaches here.
+	if c.link != nil && c.internalServer != nil {
+		c.internalServer.SetCapacityPushHandler(c.takeCapacityPush)
+	}
 
 	// Slow reconcile loop: catches the "joined too fast" race where the
 	// memberlist event fires before the joiner's nodeMeta has propagated. The
@@ -456,6 +475,12 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 
 	c.startJoinService()
 	c.startRollouts()
+
+	// Last: a gateway's first sync reads gossip, Raft and the witness.
+	if err := c.listenLink(cfg.ClusterLinkListenAddr); err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("cluster.New: link: %w", err)
+	}
 
 	return c, nil
 }
@@ -1476,7 +1501,7 @@ func (c *Cluster) doLeaderLifecycle(ctx context.Context, client *http.Client, en
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if c.patToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.patToken)
+		setPeerPAT(req, c.patToken)
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {
@@ -2045,7 +2070,7 @@ func (c *Cluster) doLeaderApply(ctx context.Context, client *http.Client, endpoi
 	req.Header.Set("Content-Type", "application/octet-stream")
 	SetPeerNodeIDHeader(req, c.nodeID)
 	if c.patToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.patToken)
+		setPeerPAT(req, c.patToken)
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {
@@ -2353,7 +2378,7 @@ func (c *Cluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string
 	req.Header.Set("Content-Type", "application/json")
 	SetPeerNodeIDHeader(req, c.nodeID)
 	if c.patToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.patToken)
+		setPeerPAT(req, c.patToken)
 	}
 	resp, err := DoPeer(c.ClientForPeer(leader), req)
 	if err != nil {
@@ -2477,6 +2502,13 @@ func (c *Cluster) Close() error {
 			firstErr = fmt.Errorf("cluster: gossip close: %w", err)
 		}
 	}
+	// Gateways' sessions carry calls into the internal server: end them
+	// first, with the same reason.
+	if c.link != nil {
+		if err := c.link.server.Close(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("cluster: link close: %w", err)
+		}
+	}
 	// Stop the internal HTTPS listener before closing raft so a peer that just
 	// started a forward can see a clean shutdown rather than a mid-apply error.
 	if c.internalServer != nil {
@@ -2538,10 +2570,16 @@ func deriveInternalAdvertiseURL(operator string, listenAddr string, boundAddr st
 	if host == "" {
 		host = "127.0.0.1"
 	}
+	// An IPv6 host needs its brackets back: "https://::1:7002" is no URL,
+	// and every peer would refuse it (validatePeerInternalURL).
+	host = strings.Trim(host, "[]")
 	if port == "" {
+		if strings.Contains(host, ":") {
+			return "https://[" + host + "]"
+		}
 		return "https://" + host
 	}
-	return "https://" + host + ":" + port
+	return "https://" + net.JoinHostPort(host, port)
 }
 
 // splitHostForAdvertise splits "host:port" tolerantly. Returns ("", "") on

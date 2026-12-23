@@ -560,7 +560,7 @@ func headSecretBlob(ctx context.Context, client *http.Client, endpoint, pat, sel
 	}
 	SetPeerNodeIDHeader(req, selfID)
 	if pat != "" {
-		req.Header.Set("Authorization", "Bearer "+pat)
+		setPeerPAT(req, pat)
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {
@@ -612,7 +612,7 @@ func postSecretBlob(ctx context.Context, client *http.Client, endpoint, pat, sel
 	req.Header.Set("Content-Type", "application/json")
 	SetPeerNodeIDHeader(req, selfID)
 	if pat != "" {
-		req.Header.Set("Authorization", "Bearer "+pat)
+		setPeerPAT(req, pat)
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {
@@ -633,7 +633,7 @@ func deleteSecretBlob(ctx context.Context, client *http.Client, endpoint, pat, s
 	}
 	SetPeerNodeIDHeader(req, selfID)
 	if pat != "" {
-		req.Header.Set("Authorization", "Bearer "+pat)
+		setPeerPAT(req, pat)
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {

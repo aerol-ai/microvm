@@ -387,8 +387,9 @@ func (r *NodeReconciler) createPod(ctx context.Context, c *v1.AerolCluster, n *v
 	// The version last ordered for this node (its rollout turn), else the
 	// cluster's: a pod made again during an upgrade, before its turn, keeps
 	// its version, so swapAgent never moves it back down and the leader's
-	// order holds. A node new to the cluster has no turn and takes the target.
-	version := c.Spec.Version
+	// order holds. A node new to the cluster has no turn and takes the
+	// target (newNodeVersion: in a remote cell, the cell's own version).
+	version := newNodeVersion(c)
 	if v := n.Annotations[AnnotationAgentVersion]; v != "" {
 		version = v
 	}

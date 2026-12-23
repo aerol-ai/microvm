@@ -348,6 +348,7 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 	pod.Spec.Subdomain = roleService(n.Spec.Role, c.Name)
 
 	setEnv(&pod.Spec, AgentContainer, nodeEnv(in))
+	addOrchestrator(&pod.Spec, in)
 	if externalCA(c) {
 		useNodeCert(&pod.Spec, n.Name, in.Maintenance)
 	}
@@ -529,7 +530,9 @@ func setupMounts(agent []corev1.VolumeMount) []corev1.VolumeMount {
 	var out []corev1.VolumeMount
 	for _, m := range agent {
 		switch m.Name {
-		case EtcVolume, StateVolume, TLSVolume, "tmp":
+		case EtcVolume, StateVolume, TLSVolume, OrchestratorVolume, "tmp":
+			// A remote gateway's orchestrator file too: the join then
+			// keeps it and writes none of its own.
 			out = append(out, m)
 		}
 	}
