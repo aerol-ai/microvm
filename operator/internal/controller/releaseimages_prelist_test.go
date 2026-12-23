@@ -192,6 +192,118 @@ func TestRollbackToAPreListReleaseTheClusterRan(t *testing.T) {
 	}
 }
 
+// Review P2-R2: status.ranBeforePinning says a pre-list version runs "by
+// the digests its tags named then". Once the upgrade off it finishes, no
+// node runs it, but its unchecked record stays: a rollback after the old
+// tag moved (the attack the check is about) runs the digests the cluster
+// ran, and never reads the tag again.
+func TestRollbackToAPreListReleaseUsesTheDigestsItRan(t *testing.T) {
+	c := bootstrapped(testCluster()) // spec.version v0.7.2
+	c.Status.Version = "v0.7.1"      // running: a release with no list
+	r, api, cl := clusterRig(t, c)
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.1", "")
+	res.tag(testRegistry, "v0.7.2", "")
+	r.Pins = &ImagePins{Resolver: res, Verifier: &fakeVerifier{noList: map[string]bool{"v0.7.1": true}}}
+	reconcileCluster(t, r)
+	serveVersion(t, cl, "v0.7.1")
+	ran := releaseRecord(reconcileCluster(t, r), "v0.7.1")
+	if ran == nil || !ran.NoImageList {
+		t.Fatalf("v0.7.1's record = %+v, want unchecked (no list)", ran)
+	}
+
+	serveVersion(t, cl, "v0.7.2")
+	// The rollout is done: every node's last turn is v0.7.2, so no node
+	// and no status field names v0.7.1 any more.
+	var list v1.AerolNodeList
+	if err := cl.List(context.Background(), &list); err != nil {
+		t.Fatal(err)
+	}
+	for i := range list.Items {
+		n := &list.Items[i]
+		if n.Annotations == nil {
+			n.Annotations = map[string]string{}
+		}
+		n.Annotations[AnnotationAgentVersion] = "v0.7.2"
+		if err := cl.Update(context.Background(), n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcileCluster(t, r)
+	got := reconcileCluster(t, r)
+	if v := pinnedVersions(got, list.Items); slices.Contains(v, "v0.7.1") {
+		t.Fatalf("pinned versions %v still name v0.7.1: the test does not reach the drop", v)
+	}
+	if rec := releaseRecord(got, "v0.7.1"); rec == nil || fmt.Sprint(*rec) != fmt.Sprint(*ran) {
+		t.Fatalf("after the upgrade, v0.7.1's record = %+v, want kept: %+v", rec, *ran)
+	}
+
+	res.tag(testRegistry, "v0.7.1", "moved") // someone moves the old tag
+	calls := res.count()
+	setSpecVersion(t, cl, "v0.7.1")
+	got = reconcileCluster(t, r)
+	if last := api.applied[len(api.applied)-1]; last != "v0.7.1" {
+		t.Fatalf("applied = %v, want the rollback to v0.7.1", api.applied)
+	}
+	if rec := releaseRecord(got, "v0.7.1"); rec == nil || fmt.Sprint(*rec) != fmt.Sprint(*ran) {
+		t.Fatalf("the rollback runs %+v, want the digests the cluster ran: %+v", rec, *ran)
+	}
+	if want := testRegistry + "/aerolvm:v0.7.1@" + ran.Digests["aerolvm"]; clusterImage(got, "aerolvm", "v0.7.1") != want {
+		t.Fatalf("rollback image = %s, want %s", clusterImage(got, "aerolvm", "v0.7.1"), want)
+	}
+	if res.count() != calls {
+		t.Fatalf("the rollback read tags again: %v", res.calls[calls:])
+	}
+}
+
+// Review P2-R2: the pre-list exception is the registry's as much as the
+// version's. A CR editor (in a managed fleet, the customer, whom
+// spec.version is not trusted from either) who points spec.images.registry
+// at a registry of their own gets no unchecked record for the old version
+// there, so no pod runs what that registry's tag names. Back on the
+// registry the cluster ran it from, the record it ran is still there.
+func TestAnotherRegistryForAPreListVersionIsRefused(t *testing.T) {
+	c := bootstrapped(testCluster())
+	c.Spec.Version = "v0.7.1"
+	c.Status.Version = "v0.7.1" // running: a release with no list
+	r, _, cl := clusterRig(t, c)
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.1", "")
+	res.tag("evil.example/aerol", "v0.7.1", "evil")
+	r.Pins = &ImagePins{Resolver: res, Verifier: &fakeVerifier{noList: map[string]bool{"v0.7.1": true}}}
+	reconcileCluster(t, r)
+	serveVersion(t, cl, "v0.7.1")
+	ran := releaseRecord(reconcileCluster(t, r), "v0.7.1")
+	if ran == nil || !ran.NoImageList {
+		t.Fatalf("v0.7.1's record = %+v, want unchecked (no list)", ran)
+	}
+
+	setRegistry := func(reg string) *v1.AerolCluster {
+		t.Helper()
+		var cur v1.AerolCluster
+		if err := cl.Get(context.Background(), client.ObjectKey{Namespace: testNS, Name: "prod"}, &cur); err != nil {
+			t.Fatal(err)
+		}
+		cur.Spec.Images.Registry = reg
+		if err := cl.Update(context.Background(), &cur); err != nil {
+			t.Fatal(err)
+		}
+		return reconcileCluster(t, r)
+	}
+	got := setRegistry("evil.example/aerol")
+	if rec := releaseRecord(got, "v0.7.1"); rec != nil && r.Pins.recordUsable(got, rec) {
+		t.Fatalf("v0.7.1 from a registry the cluster never ran it from is usable, unchecked: %s (noImageList=%v)", clusterImage(got, "aerolvm", "v0.7.1"), rec.NoImageList)
+	}
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondImagesPinned); cond == nil || cond.Status != metav1.ConditionFalse {
+		t.Fatalf("condition = %+v, want not pinned", cond)
+	}
+
+	got = setRegistry(testRegistry)
+	if rec := releaseRecord(got, "v0.7.1"); rec == nil || fmt.Sprint(*rec) != fmt.Sprint(*ran) || !r.Pins.recordUsable(got, rec) {
+		t.Fatalf("back on %s, v0.7.1's record = %+v, want the one it ran: %+v", testRegistry, rec, *ran)
+	}
+}
+
 // What the cluster runs when the operator starts pinning, once: the
 // running version, a rollout's target and each node's last turn, not the
 // spec's alone. Recorded with pullPolicy Never too, so a later policy
@@ -206,12 +318,13 @@ func TestRecordRanBeforePinning(t *testing.T) {
 	n1.Annotations = map[string]string{AnnotationAgentVersion: "v0.7.0"}
 	recordRanBeforePinning(c, []v1.AerolNode{n1, n2}, now)
 	want := []string{"v0.7.0", "v0.7.1", "v0.7.2"}
-	if got := c.Status.RanBeforePinning; got == nil || !slices.Equal(got.Versions, want) || !got.Time.Time.Equal(now) {
-		t.Fatalf("ranBeforePinning = %+v, want %v at %v", got, want, now)
+	if got := c.Status.RanBeforePinning; got == nil || !slices.Equal(got.Versions, want) || got.Registry != testRegistry || !got.Time.Time.Equal(now) {
+		t.Fatalf("ranBeforePinning = %+v, want %v from %s at %v", got, want, testRegistry, now)
 	}
 	c.Status.Version = "v0.6.0"
+	c.Spec.Images.Registry = "evil.example/aerol"
 	recordRanBeforePinning(c, nil, now.Add(time.Hour))
-	if got := c.Status.RanBeforePinning; !slices.Equal(got.Versions, want) || !got.Time.Time.Equal(now) {
+	if got := c.Status.RanBeforePinning; !slices.Equal(got.Versions, want) || got.Registry != testRegistry || !got.Time.Time.Equal(now) {
 		t.Fatalf("written again: %+v", got)
 	}
 	fresh := testCluster()

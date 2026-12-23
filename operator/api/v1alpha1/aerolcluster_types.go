@@ -368,10 +368,14 @@ type AerolClusterStatus struct {
 	// first pinned release images: status.version, each node's last
 	// rollout turn, and a rollout's target. The operator writes it once
 	// and never changes it. A version here whose release has no signed
-	// image list (a release from before the list) may still run, by the
-	// digests its tags named then, unchecked: so the cluster can replace
-	// its pods and roll back to it. No other version can, so setting
-	// spec.version to an old release does not get around the check.
+	// image list (a release from before the list) may still run, from
+	// this registry only, by the digests its tags named then, unchecked:
+	// so the cluster can replace its pods and roll back to it. Those
+	// digests are recorded once (noImageList) and kept after the cluster
+	// moves to another version, so a rollback never reads the tags again.
+	// No other version or registry can, so setting spec.version to an old
+	// release, or spec.images.registry to another registry, does not get
+	// around the check.
 	// +optional
 	RanBeforePinning *VersionsSeen `json:"ranBeforePinning,omitempty"`
 	// PoolDecommission is each worker pool's decommission settings as the
@@ -415,15 +419,20 @@ type ReleaseImages struct {
 	SignatureChecked bool `json:"signatureChecked,omitempty"`
 	// NoImageList says the version's release publishes no signed image
 	// list, so the digests were recorded unchecked. Only a version in
-	// status.ranBeforePinning gets such a record.
+	// status.ranBeforePinning, in its registry, gets such a record, and it
+	// is kept while that is so.
 	// +optional
 	NoImageList bool `json:"noImageList,omitempty"`
 }
 
-// VersionsSeen are versions the operator saw the cluster run, and when.
+// VersionsSeen are versions the operator saw the cluster run, the registry
+// it ran them from, and when.
 type VersionsSeen struct {
 	// +optional
-	Versions []string    `json:"versions,omitempty"`
+	Versions []string `json:"versions,omitempty"`
+	// Registry is spec.images.registry then, or the default registry.
+	// +optional
+	Registry string      `json:"registry,omitempty"`
 	Time     metav1.Time `json:"time"`
 }
 

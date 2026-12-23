@@ -483,9 +483,12 @@ func TestRecordUsableAndSameRelease(t *testing.T) {
 	noList := pinnedRecord("v1", "")
 	noList.NoImageList = true
 	ranV1 := testCluster()
-	ranV1.Status.RanBeforePinning = &v1.VersionsSeen{Versions: []string{"v0", "v1"}}
+	ranV1.Status.RanBeforePinning = &v1.VersionsSeen{Versions: []string{"v0", "v1"}, Registry: testRegistry}
 	ranOther := testCluster()
-	ranOther.Status.RanBeforePinning = &v1.VersionsSeen{Versions: []string{"v0"}}
+	ranOther.Status.RanBeforePinning = &v1.VersionsSeen{Versions: []string{"v0"}, Registry: testRegistry}
+	// v1 ran, but from another registry (review P2-R2).
+	ranElsewhere := testCluster()
+	ranElsewhere.Status.RanBeforePinning = &v1.VersionsSeen{Versions: []string{"v1"}, Registry: "mirror.example/aerol"}
 	for _, tc := range []struct {
 		name     string
 		rec      v1.ReleaseImages
@@ -502,6 +505,7 @@ func TestRecordUsableAndSameRelease(t *testing.T) {
 		{"no list, ran before", noList, ranV1, true, true},
 		{"no list, another version ran before", noList, ranOther, true, false},
 		{"no list, nothing recorded", noList, testCluster(), true, false},
+		{"no list, ran before from another registry", noList, ranElsewhere, true, false},
 		// Ran before, but the record does not say its release has no list
 		// (made before a verifier was set): checked like any other.
 		{"unchecked, ran before", whole, ranV1, true, false},

@@ -227,17 +227,22 @@ func (p *ImagePins) recordUsable(c *v1.AerolCluster, rec *v1.ReleaseImages) bool
 			return false
 		}
 	}
-	return p.Verifier == nil || rec.SignatureChecked || (rec.NoImageList && ranBeforePinning(c, rec.Version))
+	return p.Verifier == nil || rec.SignatureChecked || (rec.NoImageList && ranBeforePinning(c, rec.Registry, rec.Version))
 }
 
-// ranBeforePinning says c ran version when the operator first pinned.
-func ranBeforePinning(c *v1.AerolCluster, version string) bool {
-	return c.Status.RanBeforePinning != nil && slices.Contains(c.Status.RanBeforePinning.Versions, version)
+// ranBeforePinning says c ran version from registry reg when the operator
+// first pinned. The registry matters as much as the version: a CR editor
+// who points spec.images.registry at a registry of their own must not get
+// an old version's unchecked exception there.
+func ranBeforePinning(c *v1.AerolCluster, reg, version string) bool {
+	seen := c.Status.RanBeforePinning
+	return seen != nil && seen.Registry == reg && slices.Contains(seen.Versions, version)
 }
 
-// recordRanBeforePinning notes, once, the versions c runs now: what
-// ranBeforePinning reads. Not the spec's, unless it runs: an old release
-// put there is not one the cluster ran.
+// recordRanBeforePinning notes, once, the versions c runs now and the
+// registry it runs them from: what ranBeforePinning reads. Not the spec's
+// version, unless it runs: an old release put there is not one the cluster
+// ran.
 func recordRanBeforePinning(c *v1.AerolCluster, nodes []v1.AerolNode, now time.Time) {
 	if c.Status.RanBeforePinning != nil {
 		return
@@ -255,15 +260,15 @@ func recordRanBeforePinning(c *v1.AerolCluster, nodes []v1.AerolNode, now time.T
 	for _, n := range nodes {
 		add(n.Annotations[AnnotationAgentVersion])
 	}
-	c.Status.RanBeforePinning = &v1.VersionsSeen{Versions: slices.Sorted(maps.Keys(set)), Time: metav1.NewTime(now)}
+	c.Status.RanBeforePinning = &v1.VersionsSeen{Versions: slices.Sorted(maps.Keys(set)), Registry: releaseRegistry(c), Time: metav1.NewTime(now)}
 }
 
 // pin reads version's tags in c's registry and checks each digest. A
 // record already made but not checked (made before a verifier was set) has
 // its digests checked, never read again: the record stays what the
 // cluster's pods may already run. A release with no image list, of a
-// version c ran before the operator pinned, is recorded unchecked
-// (NoImageList).
+// version c ran from this registry before the operator pinned, is recorded
+// unchecked (NoImageList).
 func (p *ImagePins) pin(ctx context.Context, c *v1.AerolCluster, version string, have *v1.ReleaseImages, logins registry.Logins) (v1.ReleaseImages, error) {
 	rec := v1.ReleaseImages{Version: version, Registry: releaseRegistry(c), Digests: map[string]string{}}
 	for _, name := range releaseImageNames {
@@ -286,7 +291,7 @@ func (p *ImagePins) pin(ctx context.Context, c *v1.AerolCluster, version string,
 		for _, name := range releaseImageNames {
 			image := rec.Registry + "/" + name + "@" + rec.Digests[name]
 			err := p.Verifier.Verify(ctx, image, version, logins)
-			if errors.Is(err, imagelist.ErrNoList) && ranBeforePinning(c, version) {
+			if errors.Is(err, imagelist.ErrNoList) && ranBeforePinning(c, rec.Registry, version) {
 				rec.NoImageList = true
 				return rec, nil
 			}
@@ -437,6 +442,16 @@ func (r *ClusterReconciler) pinReleaseImages(ctx context.Context, c *v1.AerolClu
 			r.event(c, corev1.EventTypeNormal, "ImagesPinned", fmt.Sprintf("%s runs %s", version, digestList(rec)))
 		}
 	}
+	// A pre-list version's unchecked record outlives the versions above:
+	// after the cluster moves off it (or to another registry and back), a
+	// rollback runs the digests the cluster ran, never what the tag names
+	// by then. At most one per version in status.ranBeforePinning.
+	for _, old := range c.Status.ReleaseImages {
+		if old.NoImageList && ranBeforePinning(c, old.Registry, old.Version) &&
+			!slices.ContainsFunc(keep, func(k v1.ReleaseImages) bool { return k.Version == old.Version && k.Registry == old.Registry }) {
+			keep = append(keep, old)
+		}
+	}
 	r.Pins.forget(c, backoffs)
 	c.Status.ReleaseImages = keep
 	if err := errors.Join(failed...); err != nil {
@@ -448,7 +463,7 @@ func (r *ClusterReconciler) pinReleaseImages(ctx context.Context, c *v1.AerolClu
 	if len(unchecked) > 0 {
 		r.setCondition(c, CondImagesPinned, metav1.ConditionTrue, "PinnedUnchecked", "release images run by digest: "+strings.Join(versions, ", ")+
 			"; not checked against a signed image list, as their releases publish none: "+strings.Join(unchecked, ", ")+
-			" (the cluster ran them before the operator checked lists; no other version without a list runs)")
+			" (the cluster ran them, from this registry, before the operator checked lists; no other version or registry without a list runs)")
 		return nil
 	}
 	r.setCondition(c, CondImagesPinned, metav1.ConditionTrue, "Pinned", "release images run by digest: "+strings.Join(versions, ", "))
