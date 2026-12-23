@@ -273,6 +273,7 @@ It exits 1 if any rule fails:
 - NetworkPolicies limit the workers' egress, and who reaches the workers and servers;
 - on AWS, worker machines allow IMDSv2 only, with a hop limit of 1;
 - with `gatewayRef`, your Gateway accepted every AerolVM route, and the sandbox-link listener passes TLS through;
+- with the edge on, your domain and its wildcard point at the edge's load balancer, and the edge certificate covers both with 14 days or more left (see [DNS and certificates](/kubernetes/dns-and-certificates/));
 - a runc and a gVisor sandbox cannot reach the worker, another pod, or the Kubernetes API.
 
 The network test runs a command inside each test sandbox. It skips a runtime, with `SKIP` and a warning, in two cases:

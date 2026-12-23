@@ -70,6 +70,7 @@ const kubernetesPages = [
     ['production', 'Production install'],
     ['node-pools', 'Node pools for each option'],
     ['networking', 'HTTPS and networking'],
+    ['dns-and-certificates', 'DNS and certificates'],
     ['security', 'Security'],
     ['pod-mode', 'Pod mode (no privileged pod)'],
     ['operations', 'Operate'],

@@ -1,0 +1,259 @@
+---
+title: DNS and certificates
+description: Point your domain at AerolVM with any DNS provider, and get its HTTPS certificate from any issuer. AerolVM checks both and never calls your DNS provider.
+---
+
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+With the [edge](/kubernetes/networking/#https-for-the-api-and-sandbox-links) on, AerolVM serves the API and every sandbox link under one domain. This page shows the ways to set up that domain's DNS records and its certificate, and how AerolVM checks them.
+
+AerolVM never calls a DNS provider. It holds no DNS provider token. It only reads the records, the same way your users' computers do.
+
+## What AerolVM needs
+
+Say your domain is `sandboxes.example.com`. AerolVM needs three things:
+
+| What | Why |
+|---|---|
+| A DNS record for `sandboxes.example.com` | The API is `https://sandboxes.example.com`. |
+| A DNS record for `*.sandboxes.example.com` | Each sandbox link is a name under it, such as `https://<sandbox id>-3000.sandboxes.example.com`. |
+| One certificate for both names | One wildcard certificate covers every sandbox link. |
+
+Both records point at the edge's load balancer:
+
+| Mode | The edge's Service |
+|---|---|
+| Single mode | `<release>-edge`, such as `aerolvm-edge` |
+| Cluster mode | `<cluster>-gateway`, such as `aerolvm-gateway` |
+
+<Aside type="caution">
+Do not put a proxy in front, such as Cloudflare's orange cloud. A proxy breaks SSH and raw TCP ports, and your sandbox traffic would go through a third party. AerolVM's check fails on a proxy on purpose.
+</Aside>
+
+## Choose who writes the records
+
+Set `edge.records` to one of three values.
+
+### You write them (the default)
+
+```yaml title="values.yaml"
+edge:
+  enabled: true
+  domain: sandboxes.example.com
+  records: manual
+```
+
+After the install, read the load balancer's address:
+
+```bash title="Your machine"
+kubectl -n aerolvm get svc aerolvm-edge                # single mode
+kubectl -n aerolvm-system get svc aerolvm-gateway      # cluster mode
+```
+
+Then add two records at your DNS provider, once:
+
+- If the address is a name (as on AWS), add a `CNAME` for each name, pointing at it. A domain at the top of its zone (`example.com` itself) cannot have a `CNAME`; use your provider's alias or flattened record there.
+- If the address is an IP (as on GKE and AKS), add an `A` record for each name.
+
+### ExternalDNS writes them
+
+If your cluster runs [ExternalDNS](https://kubernetes-sigs.github.io/external-dns/), let it write the records:
+
+```yaml title="values.yaml"
+edge:
+  enabled: true
+  domain: sandboxes.example.com
+  records: externalDNS
+```
+
+The chart puts ExternalDNS's annotation on the edge's Service:
+
+```yaml
+external-dns.alpha.kubernetes.io/hostname: sandboxes.example.com,*.sandboxes.example.com
+```
+
+ExternalDNS then writes both records with its own credentials, at any provider it supports. If you set the same annotation yourself in `cluster.gateways.service.annotations`, yours wins. Behind your own Gateway (`cluster.gateways.gatewayRef`), the chart adds no annotation: ExternalDNS can read the names from the routes instead.
+
+### Aerol writes them
+
+For a name under an Aerol zone (the managed sandbox plane), Aerol writes both records and keeps them pointing at your edge. You do nothing.
+
+```yaml title="values.yaml"
+edge:
+  enabled: true
+  domain: <your org>.<region>.<aerol domain>
+  records: aerol
+```
+
+## Choose where the certificate comes from
+
+Pick one of three.
+
+### Your cert-manager issuer
+
+Name any [cert-manager](https://cert-manager.io) issuer that can sign a wildcard:
+
+```yaml title="values.yaml"
+edge:
+  certManager:
+    issuerRef: { name: letsencrypt-dns, kind: ClusterIssuer }
+```
+
+That can be:
+
+- ACME DNS-01 with one of cert-manager's built-in DNS providers (Route 53, Cloudflare, Azure DNS, Google Cloud DNS, Akamai, DigitalOcean, RFC2136, acme-dns), or a webhook provider for any other.
+- A private certificate authority, such as Vault, Venafi or AWS Private CA.
+
+At most DNS providers, Cloudflare included, a token can change a whole zone, not one name. To keep a token for your main domain out of the cluster, add one `CNAME` from `_acme-challenge.sandboxes.example.com` to a small zone that only cert-manager writes, and set `cnameStrategy: Follow` on the issuer's DNS-01 solver.
+
+### acme-dns (cluster mode)
+
+[acme-dns](https://github.com/joohoi/acme-dns) is a small DNS server that holds challenge records. Its login can change one record and nothing else, so there is no DNS provider token anywhere. Aerol uses it for Aerol names, and you can run your own.
+
+1. Register with the acme-dns server. Its answer has a `username`, `password`, `subdomain` and `fulldomain`.
+2. At your DNS provider, add a `CNAME` from `_acme-challenge.sandboxes.example.com` to that `fulldomain`.
+3. Put the login in a Secret in the release namespace:
+
+   ```bash title="Your machine"
+   kubectl -n aerolvm-system create secret generic edge-acme-dns-login \
+     --from-literal=username=<username> --from-literal=password=<password> \
+     --from-literal=subdomain=<subdomain> --from-literal=fulldomain=<fulldomain>
+   ```
+
+4. Set the values. Leave `certManager.issuerRef` empty:
+
+   ```yaml title="values.yaml"
+   edge:
+     enabled: true
+     domain: sandboxes.example.com
+     acmeDNS:
+       host: https://auth.acme-dns.example.com
+       loginSecret: edge-acme-dns-login
+       email: ops@example.com
+   ```
+
+The chart makes an `Issuer` named `<release>-edge` with cert-manager's built-in `acmeDNS` solver. The operator turns your login into the account Secret that solver reads (`<cluster>-edge-acme-dns`). If the login is missing or has an empty key, the AerolCluster's `EdgeACMEDNS` condition says so, and the certificate waits.
+
+The ACME server is Let's Encrypt by default. To use another one, set `server`. A server that needs external account binding (such as ZeroSSL or Google) also needs `externalAccountBinding.keyID`, and `keySecret`: a Secret with the key `secret` that holds the MAC key the server gives you.
+
+### Bring your own certificate
+
+Put the certificate and key in a `kubernetes.io/tls` Secret for both names, and name it:
+
+```yaml title="values.yaml"
+edge:
+  existingTLSSecret: my-edge-tls
+```
+
+Nothing in AerolVM renews it. Put the new one in the same Secret before it expires; the edge serves it within about two minutes, with no restart. The expiry alert below warns you 14 days ahead.
+
+## How AerolVM checks
+
+The checks are the same, whichever way you chose.
+
+**The records (cluster mode).** Once a minute, the operator looks up your domain and a random name under it. It compares the answers with the load balancer's addresses. It writes the result in the AerolCluster's `EdgeDNS` condition, and in the metric `aerolvm_edge_dns_ok` (1 when both records are right, 0 when not):
+
+```bash title="Your machine"
+kubectl -n aerolvm-system describe aerolcluster aerolvm
+```
+
+| `EdgeDNS` reason | What it means |
+|---|---|
+| `OnEdge` | Both records point at the edge. |
+| `NoRecord` | A record is missing. The message names it. |
+| `WrongAddress` | A record points somewhere else: an old load balancer, or a proxy in front. |
+| `NoEdgeAddress` | The load balancer has no address yet. Wait a minute. |
+| `LookupFailed` | The cluster's DNS did not answer. The check tries again in a minute. |
+| `NotALoadBalancer` | The gateways' Service is not a load balancer. Point the records at what is in front of it. |
+| `BehindGateway` | The gateways are behind your own Gateway. Point the records at its address. |
+
+**The certificate.** Once a minute, sandboxd reads the certificate file the edge serves. It publishes when the certificate expires, as `aerolvm_edge_cert_not_after_unix`.
+
+**Alerts.** With `monitoring.enabled`, the chart adds two alerts:
+
+| Alert | Fires when |
+|---|---|
+| [`AerolVMEdgeDNSNotOnEdge`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgednsnotonedge) | `aerolvm_edge_dns_ok` is 0 for 15 minutes. |
+| [`SandboxdEdgeCertExpiring`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertexpiring) | The certificate has less than 14 days left, or has expired. |
+
+**Before you go live.** [`aerolvm k8s verify`](/kubernetes/security/#check-a-live-install) checks both records from your own machine, and checks that the certificate covers both names with 14 days or more left. It reads only the certificate from the Secret, never the key.
+
+## Check it from your app
+
+Set `SB_API_URL=https://sandboxes.example.com` and run a sandbox. If DNS or the certificate is wrong, the first call fails with a DNS or TLS error.
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { MicroVM } from "@aerol-ai/aerolvm-sdk";
+
+    const client = new MicroVM(); // reads SB_API_URL and SB_PAT_TOKEN
+
+    const sandbox = await client.create({ image: "ubuntu:22.04" });
+    const result = await sandbox.exec("echo hello over HTTPS");
+    console.log(result.stdout);
+
+    await sandbox.destroy();
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    from microvm import MicroVM
+
+    client = MicroVM()  # reads SB_API_URL and SB_PAT_TOKEN
+
+    sandbox = client.create(image="ubuntu:22.04")
+    result = sandbox.exec("echo hello over HTTPS")
+    print(result["stdout"])
+
+    sandbox.destroy()
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    client, err := microvm.NewClient() // reads SB_API_URL and SB_PAT_TOKEN
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    sandbox, err := client.Create(ctx, sdktypes.CreateSandboxOptions{Image: "ubuntu:22.04"})
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer sandbox.Destroy(ctx)
+
+    result, err := sandbox.ExecCommand(ctx, "echo hello over HTTPS")
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Print(result.Stdout)
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use aerolvm_sdk::{Client, CreateOptions};
+
+    let client = Client::new(None, None)?; // reads SB_API_URL and SB_PAT_TOKEN
+
+    let sandbox = client.create(CreateOptions {
+        image: "ubuntu:22.04".into(),
+        ..Default::default()
+    })?;
+    let result = sandbox.exec("echo hello over HTTPS")?;
+    print!("{}", result.stdout);
+
+    sandbox.destroy()?;
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    MicroVMClient client = new MicroVMClient(); // reads SB_API_URL and SB_PAT_TOKEN
+
+    Sandbox sandbox = client.create(new CreateOptions().setImage("ubuntu:22.04"));
+    ExecResult result = sandbox.exec("echo hello over HTTPS");
+    System.out.print(result.stdout);
+
+    sandbox.destroy();
+    ```
+  </TabItem>
+</Tabs>

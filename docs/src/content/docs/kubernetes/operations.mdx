@@ -209,7 +209,7 @@ In cluster mode, Prometheus also needs [a scrape token](#use-a-read-only-scrape-
 You get:
 
 - **Scraping.** A ServiceMonitor per kind of pod. Prometheus reads [`/v1/metrics`](/dashboard/#collect-metrics-with-prometheus) on every AerolVM pod, once each.
-- **24 alerts** in a PrometheusRule: a pod not ready, a `runtime` container that restarted, a disk filling up, no room for new sandboxes, a stuck upgrade, and more. Each links to its entry in the [Kubernetes runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md), which says what it means and what to do.
+- **25 alerts** in a PrometheusRule: a pod not ready, a `runtime` container that restarted, a disk filling up, no room for new sandboxes, a stuck upgrade, and more. With the edge on, two more watch [its DNS records and its certificate](/kubernetes/dns-and-certificates/#how-aerolvm-checks). Each links to its entry in the [Kubernetes runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md), which says what it means and what to do.
 - **Two Grafana dashboards**, as ConfigMaps for the Grafana sidecar: **AerolVM on Kubernetes** (health, room, sandboxes, failover, upgrades) and **AerolVM usage per team**. The sidecar must watch the namespace they land in (`monitoring.dashboardsNamespace`, by default the release namespace).
 - **The [usage per team](#usage-per-team) recording rules.**
 
