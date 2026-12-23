@@ -103,6 +103,16 @@ func LocalCallerFromContext(ctx context.Context) bool {
 	return local
 }
 
+// forwardsPATToLink reports a forward of an operator or node caller, whose
+// credential is the PAT, to a node at a link address.
+func forwardsPATToLink(out *http.Request, access controlplane.Access) bool {
+	switch access.Principal.Kind {
+	case controlplane.PrincipalOperator, controlplane.PrincipalNode:
+		return out.URL != nil && strings.HasSuffix(out.URL.Hostname(), linkHostSuffix)
+	}
+	return false
+}
+
 // stampCaller is StampForward's credential step. A request a local tool
 // made with this node's own token loses its credential, which no peer would
 // accept, and says the edge node speaks for it. Any other forward keeps the
@@ -119,6 +129,16 @@ func stampCaller(out *http.Request, access controlplane.Access) {
 		out.Header.Set(HeaderCaller, CallerNode)
 		out.Header.Set(HeaderOnBehalfOf, access.Principal.ID)
 		out.Header.Set(HeaderOnBehalfOwner, access.Identity.OwnerRef)
+		return
+	}
+	if forwardsPATToLink(out, access) {
+		// The operator PAT (or a peer's) never goes into the customer's
+		// network: a node behind the link takes this node's certificate
+		// as the caller instead, the same way setPeerPAT's calls reach it.
+		// A customer's own token still follows (BYOC M1 review r3, N2).
+		out.Header.Del("Authorization")
+		out.Header.Del("X-API-KEY")
+		out.Header.Set(HeaderCaller, CallerNode)
 		return
 	}
 	if !LocalCallerFromContext(out.Context()) {
