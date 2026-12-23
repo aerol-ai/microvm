@@ -332,14 +332,18 @@ agent_may_own_folders() {
 # Two Caddy pins. CADDY_VERSION is a Caddy release: the stock package below
 # and the build-service fallback in install_custom_caddy, which can only
 # build releases. CADDY_BUILD_VERSION is the Caddy core (a Go module
-# version) of every custom build this project makes: the build each release
-# attaches (.github/workflows/release.yml), the integration harness
-# (integration-tests/lib/build.sh), the e2e tests (Makefile,
-# internal/service/testfixtures/caddyfx). Before these pins, the release
-# build named no version and shipped whatever Caddy was newest on release
-# day, untested. integration-tests/safety/caddy_version_test.go fails if any
-# of those places names another version or plugin. To move Caddy: change the
-# pins and the package hashes here, then the places that test lists, then
+# version) of every custom build this project makes. Each one runs
+# scripts/build-caddy.sh, which reads these pins and applies the patches in
+# caddymod/patches: the build each release attaches
+# (.github/workflows/release.yml), the integration harness
+# (integration-tests/lib/build.sh), the kind and EKS edge images
+# (scripts/k8s-dev.sh, integration-tests/k8s/cell/build-job.yaml), the e2e
+# tests (Makefile, internal/service/testfixtures/caddyfx). Before these pins,
+# the release build named no version and shipped whatever Caddy was newest
+# on release day, untested. integration-tests/safety/caddy_version_test.go
+# fails if any place builds Caddy without that script, or if the patches no
+# longer match the pins. To move Caddy: change the pins and the package
+# hashes here, drop or rebase the patches (caddymod/patches/README.md), then
 # run mirror-sync.sh --deps.
 CADDY_VERSION="2.11.9"
 # v2.11.9 still requires github.com/go-jose/go-jose/v3 v3.0.5

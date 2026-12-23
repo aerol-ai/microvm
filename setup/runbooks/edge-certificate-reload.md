@@ -14,8 +14,11 @@ it refuses a certificate reload. Releases whose Caddy does not carry
   1. one or more `admin.api` errors like
      `loading certificates: tls: private key does not match public key`
      (a reload Caddy refused);
-  2. up to an hour later, one `tls.cache.maintenance` line with
-     `"msg":"panic"` and `invalid memory address or nil pointer dereference`;
+  2. minutes to an hour later, one `tls.cache.maintenance` line with
+     `"msg":"panic"` and `invalid memory address or nil pointer dereference`.
+     It comes at the next renewal scan (every 10 minutes) if Caddy manages
+     any certificate itself (ACME or on-demand TLS), and at the next OCSP
+     scan (every hour) in any case;
   3. then no more successful reloads.
 
 ## Recover now
@@ -34,15 +37,19 @@ it refuses a certificate reload. Releases whose Caddy does not carry
 
 After any refused certificate reload, load a good config (or restart Caddy)
 at once. A good reload points Caddy's certificate cache back at a working
-config. The next scan that can trigger the panic may come at any moment in
-the hour after the refusal, not only at its end.
+config. The next scan that can trigger the panic may come within minutes
+of the refusal: the renewal scan runs every 10 minutes when Caddy manages
+certificates itself, and the OCSP scan at most an hour later.
 
 ## Fix
 
 Upgrade to a release whose Caddy carries the patches. To check a Caddy
-binary, run `caddy version`: a patched build shows the replaced module, for
-example `v2.11.8-0.20261106223313-31f9f0cb9949 => /tmp/build-caddy.Ab12Cd/src/github.com/caddyserver/caddy/v2@(devel)`.
+binary, run `caddy version`: a patched build shows the patched Caddy core
+after `=>`, with an `-aerolvm.<n>` version, for example
+`v2.11.8-0.20261106223313-31f9f0cb9949 => github.com/caddyserver/caddy/v2@v2.11.8-0.20261106223313-31f9f0cb9949-aerolvm.1 h1:A3l0rCGlVyqxGjhmOQaxAeMIvHkGE07+jlBoyfqDLMk=`.
 A version with no `=>` part is a stock build and has the bug.
+`go version -m caddy` shows the patched certmagic the same
+way: `=> github.com/caddyserver/certmagic v0.25.6-aerolvm.1`.
 
 If you build Caddy yourself, build it with `scripts/build-caddy.sh build`.
 A plain xcaddy build, or a Caddy from Caddy's download service, does not
