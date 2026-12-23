@@ -565,6 +565,7 @@ func (b *massDeathBrake) lostLead() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.held, b.reason, b.since, b.clearSince = false, "", time.Time{}, time.Time{}
+	b.grace, b.linkMissing = 0, 0 // a new term logs them again
 	clear(b.moved)
 	clear(b.holding)
 	clear(b.vetoes)

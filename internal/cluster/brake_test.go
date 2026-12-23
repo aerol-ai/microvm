@@ -556,4 +556,22 @@ func TestBrakeSurvivesALeaderChange(t *testing.T) {
 	if _, err := next.OwnerOf("sb-held"); !errors.Is(err, ErrOrphaned) {
 		t.Fatalf("after the free: OwnerOf err = %v, want ErrOrphaned", err)
 	}
+
+	// A server that is not the leader reports 0 on every leader gauge, so
+	// an alert that takes the max never fires from a former leader.
+	for _, g := range []interface{ Set(int64) }{brakeHeldGauge, brakeHeldNodes, deadOwnerGraceRaised, deadOwnerGraceSeconds, linkServersMissing} {
+		g.Set(1)
+	}
+	for _, s := range fc.up() {
+		if s.cluster() != next {
+			s.cluster().reconcileDeadOwners(ctx)
+			break
+		}
+	}
+	for name, v := range map[string]int64{"held": brakeHeldGauge.Value(), "held_nodes": brakeHeldNodes.Value(),
+		"grace_raised": deadOwnerGraceRaised.Value(), "grace_seconds": deadOwnerGraceSeconds.Value(), "link_servers_missing": linkServersMissing.Value()} {
+		if v != 0 {
+			t.Errorf("a follower left %s at %d", name, v)
+		}
+	}
 }

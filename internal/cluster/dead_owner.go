@@ -224,6 +224,8 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 	if !leading {
 		c.brake.lostLead()
 		linkServersMissing.Set(0)
+		deadOwnerGraceRaised.Set(0)
+		deadOwnerGraceSeconds.Set(0)
 		return
 	}
 	grace := c.effectiveDeadOwnerGrace(judge.remote)
