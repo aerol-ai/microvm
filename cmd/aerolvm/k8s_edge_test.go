@@ -430,8 +430,12 @@ func TestK8sResolver(t *testing.T) {
 		t.Fatalf("no --dns-server: %v", r)
 	}
 	r := k8sResolver(k8sEnv{}, k8sVerifyOptions{dnsServers: []string{"192.0.2.53"}})
-	if nr, ok := r.(*net.Resolver); !ok || nr == net.DefaultResolver || !nr.PreferGo {
-		t.Fatalf("--dns-server: %#v", r)
+	want, err := edgedns.NewResolver([]string{"192.0.2.53"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r == nil || r == edgedns.Resolver(net.DefaultResolver) || fmt.Sprintf("%T", r) != fmt.Sprintf("%T", want) {
+		t.Fatalf("--dns-server: %#v; want edgedns.NewResolver's %T", r, want)
 	}
 	if r := k8sResolver(k8sEnv{}, k8sVerifyOptions{dnsServers: []string{"a b"}}); r != net.DefaultResolver {
 		t.Fatalf("a server runK8s refuses: %v", r)

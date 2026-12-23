@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,11 +44,19 @@ func answer(t *testing.T, query []byte) []byte {
 
 // udpDNS serves answer on a loopback UDP port.
 func udpDNS(t *testing.T) string {
+	addr, _ := countedUDPDNS(t, true)
+	return addr
+}
+
+// countedUDPDNS is udpDNS that counts the queries it gets; with reply
+// false it never replies, like a server behind a firewall that drops.
+func countedUDPDNS(t *testing.T, reply bool) (string, *atomic.Int32) {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { pc.Close() })
+	var asked atomic.Int32
 	go func() {
 		buf := make([]byte, 1500)
 		for {
@@ -55,10 +64,13 @@ func udpDNS(t *testing.T) string {
 			if err != nil {
 				return
 			}
-			_, _ = pc.WriteTo(answer(t, buf[:n]), from)
+			asked.Add(1)
+			if reply {
+				_, _ = pc.WriteTo(answer(t, buf[:n]), from)
+			}
 		}
 	}()
-	return pc.LocalAddr().String()
+	return pc.LocalAddr().String(), &asked
 }
 
 // tcpDNS serves answer on a loopback TCP port, as DNS over TCP frames it.
@@ -128,7 +140,11 @@ func TestNewResolver(t *testing.T) {
 			if err != nil || len(ips) != 1 || ips[0] != "192.0.2.7" {
 				t.Fatalf("LookupHost = %v, %v", ips, err)
 			}
-			if _, err := r.LookupHost(ctx, "missing.test."); !notFound(err) {
+			if cname, err := r.LookupCNAME(ctx, "edge.test."); err != nil || cname != "edge.test." {
+				t.Fatalf("LookupCNAME = %q, %v", cname, err)
+			}
+			// No deadline: each server is asked with the caller's context.
+			if _, err := r.LookupHost(context.Background(), "missing.test."); !notFound(err) {
 				t.Fatalf("a missing name: %v", err)
 			}
 		})
@@ -142,5 +158,64 @@ func TestNewResolver(t *testing.T) {
 		if _, err := NewResolver([]string{s}); err == nil || !strings.Contains(err.Error(), "not an address, a host name or host:port") {
 			t.Errorf("%q: %v, want refused", s, err)
 		}
+	}
+}
+
+// A first server that drops every query gets half the caller's time, not
+// all of it: the second server still answers before the deadline. Every
+// lookup asks the dead one first, again and again, so a resolver that
+// shares one round-robin over both fails here too.
+func TestNewResolverSharesTheDeadline(t *testing.T) {
+	silent, asked := countedUDPDNS(t, false)
+	r, err := NewResolver([]string{silent, udpDNS(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ips, err := r.LookupHost(ctx, "edge.test.")
+		cancel()
+		if err != nil || len(ips) != 1 || ips[0] != "192.0.2.7" {
+			t.Fatalf("lookup %d = %v, %v; want the second server's answer", i, ips, err)
+		}
+	}
+	if asked.Load() == 0 {
+		t.Fatal("the silent server was never asked: the lookups did not go in order")
+	}
+
+	// No server answers: the lookup fails by the deadline, and not as "no
+	// such name", which would read as a missing record.
+	other, _ := countedUDPDNS(t, false)
+	r, err = NewResolver([]string{silent, other})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if ips, err := r.LookupHost(ctx, "edge.test."); err == nil || notFound(err) {
+		t.Fatalf("no server answers: %v, %v; want a failed lookup", ips, err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("took %v, past the caller's deadline", took)
+	}
+}
+
+// A name the first server says does not exist is an answer: the next
+// server is not asked, so a split-horizon zone's first answer stands.
+func TestNewResolverStopsAtNoSuchName(t *testing.T) {
+	first, firstAsked := countedUDPDNS(t, true)
+	second, secondAsked := countedUDPDNS(t, true)
+	r, err := NewResolver([]string{first, second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := r.LookupHost(ctx, "missing.test."); !notFound(err) {
+		t.Fatalf("a missing name: %v", err)
+	}
+	if firstAsked.Load() == 0 || secondAsked.Load() != 0 {
+		t.Fatalf("asked first %d, second %d times; want only the first", firstAsked.Load(), secondAsked.Load())
 	}
 }

@@ -645,7 +645,8 @@ edge:
     enabled: true
     # DNS servers to ask instead of the cluster's DNS, when it cannot see
     # the public records (a DNS firewall, a private zone): "1.1.1.1",
-    # "10.0.0.2:53", or "tcp://host:port" for TCP only.
+    # "10.0.0.2:53", or "tcp://host:port" for TCP only. With more than
+    # one, they are asked in order: the next only when one does not answer.
     nameservers: []
     # More answers that count as the edge, for split horizon: addresses,
     # CIDRs, or host names (an internal load balancer, a PrivateLink
