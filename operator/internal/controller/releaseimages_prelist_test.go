@@ -17,6 +17,7 @@ import (
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/registry"
+	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
 // serveVersion puts every node of the cluster on version, as their agents
@@ -416,6 +417,52 @@ func TestNoSavedDigestsRefusesTheRollback(t *testing.T) {
 	cond := meta.FindStatusCondition(got.Status.Conditions, CondImagesPinned)
 	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "v0.7.1: its release has no image list, and its digests were not saved while the cluster ran it") ||
 		!strings.Contains(cond.Message, "verifyImageSignatures false") {
+		t.Fatalf("condition = %+v", cond)
+	}
+}
+
+// Review round 4 (N1): status.rollout.target is not "running". The
+// operator copies it from the leader's rollout record, which a rollback
+// (spec.version put back while the upgrade's rollout is open) sets to the
+// previous version, and which any holder of the admin token can set too.
+// Here every node runs v0.7.2, and v0.7.1 ran before pinning with no
+// digests saved (its pins failed while it ran). A rollback record that
+// names v0.7.1 must not get its tag read and run, unchecked.
+func TestRollbackTargetIsNotARunningVersion(t *testing.T) {
+	c := bootstrapped(testCluster())
+	c.Spec.Version = "v0.7.2"
+	c.Status.Version = "v0.7.2"
+	c.Status.RanBeforePinning = &v1.VersionsSeen{Versions: []string{"v0.7.1"}, Registry: testRegistry} // no digests saved
+	r, api, cl := clusterRig(t, c)
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.2", "")
+	clk := newTestClock()
+	r.Pins = &ImagePins{Resolver: res, Verifier: &fakeVerifier{noList: map[string]bool{"v0.7.1": true}}, Now: clk.now}
+	reconcileCluster(t, r)
+	serveVersion(t, cl, "v0.7.2")
+	reconcileCluster(t, r)
+
+	res.tag(testRegistry, "v0.7.1", "moved")
+	updateCluster(t, cl, func(c *v1.AerolCluster) { c.Spec.Version = "v0.7.1" })
+	api.rollout = &upgradewire.Rollout{ID: "ro-1", TargetVersion: "v0.7.2", PreviousVersion: "v0.7.1",
+		Direction: upgradewire.DirectionRollback, State: upgradewire.StateRollingBack}
+	reconcileCluster(t, r) // writes status.rollout.target = v0.7.1
+	clk.add(time.Hour)     // past any backoff
+	got := reconcileCluster(t, r)
+	if got.Status.Rollout == nil || got.Status.Rollout.Target != "v0.7.1" {
+		t.Fatalf("status.rollout = %+v, want the rollback's target v0.7.1", got.Status.Rollout)
+	}
+	if running := versionsRunning(got, nil); slices.Contains(running, "v0.7.1") {
+		t.Fatalf("versionsRunning = %v counts the rollout target", running)
+	}
+	if rec := releaseRecord(got, "v0.7.1"); rec != nil && r.Pins.recordUsable(got, rec) {
+		t.Fatalf("no node runs v0.7.1 and none of its digests were saved, yet the rollback record makes it run unchecked by its tag: %s", clusterImage(got, "aerolvm", "v0.7.1"))
+	}
+	if ranDigests(got, testRegistry, "v0.7.1") != nil {
+		t.Fatal("digests saved for v0.7.1 from its moved tag")
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, CondImagesPinned)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "v0.7.1: its release has no image list, and its digests were not saved while the cluster ran it") {
 		t.Fatalf("condition = %+v", cond)
 	}
 }

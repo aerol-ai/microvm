@@ -272,23 +272,32 @@ func ranBeforePinning(c *v1.AerolCluster, reg, version string) bool {
 }
 
 // versionsRunning are the versions c runs now, as its status says:
-// status.version, a rollout's target, and each node's status.version. Only
-// the operator writes status (the API server drops it from a create). An
-// AerolNode's annotations, which anyone who may edit AerolNodes can set,
-// are never read here.
+// status.version and each node's status.version. Only the operator writes
+// status (the API server drops it from a create). An AerolNode's
+// annotations, which anyone who may edit AerolNodes can set, are never read
+// here. Nor is a rollout's target: the operator copies it from the
+// leader's rollout record, which a rollback (spec.version put back) or any
+// holder of the admin token sets to another version before a node runs
+// it. Counted as running, a pre-list version with no saved digests had its
+// tag read and run, unchecked (review round 4, N1). A node that runs the
+// target says so in its own status.
 func versionsRunning(c *v1.AerolCluster, nodes []v1.AerolNode) []string {
+	return versionSet(nodes, c.Status.Version)
+}
+
+// versionSet is the sorted set of versions, and of each node's
+// status.version, with "" left out.
+func versionSet(nodes []v1.AerolNode, versions ...string) []string {
 	set := map[string]bool{}
-	add := func(v string) {
+	for _, v := range versions {
 		if v != "" {
 			set[v] = true
 		}
 	}
-	add(c.Status.Version)
-	if c.Status.Rollout != nil {
-		add(c.Status.Rollout.Target)
-	}
 	for _, n := range nodes {
-		add(n.Status.Version)
+		if n.Status.Version != "" {
+			set[n.Status.Version] = true
+		}
 	}
 	return slices.Sorted(maps.Keys(set))
 }
@@ -298,14 +307,20 @@ func versionsRunning(c *v1.AerolCluster, nodes []v1.AerolNode) []string {
 // version, unless it runs: an old release put there is not one the cluster
 // ran. A cluster that has not run yet (not bootstrapped, no status.version)
 // gets an empty record: whatever it runs later, it ran after the operator
-// pinned, so it is checked.
+// pinned, so it is checked. A rollout's target counts here, only on this
+// first pass: the operator was not checking when it was ordered. Its
+// digests are saved only once a node runs it (versionsRunning).
 func recordRanBeforePinning(c *v1.AerolCluster, nodes []v1.AerolNode, now time.Time) {
 	if c.Status.RanBeforePinning != nil {
 		return
 	}
 	var versions []string
 	if c.Status.Version != "" || meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped) {
-		versions = versionsRunning(c, nodes)
+		var target string
+		if c.Status.Rollout != nil {
+			target = c.Status.Rollout.Target
+		}
+		versions = versionSet(nodes, c.Status.Version, target)
 	}
 	c.Status.RanBeforePinning = &v1.VersionsSeen{Versions: versions, Registry: releaseRegistry(c), Time: metav1.NewTime(now)}
 }
