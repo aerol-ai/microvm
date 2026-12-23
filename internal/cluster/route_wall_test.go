@@ -42,6 +42,7 @@ func wallRefusalsOf(kind, pattern string) int64 {
 // two first refusals of one kind at once lose neither count.
 func TestRefuseOrchestratorCall(t *testing.T) {
 	const pattern = "POST /test/refuse-orchestrator-call"
+	noRole := wallRefusalsOf(wallRefusedNoRole, pattern)
 	if RefuseOrchestratorCall(JoinRoleServer, pattern) != OrchestratorCallRefusedMessage ||
 		RefuseOrchestratorCall("", pattern) != NoRoleCallRefusedMessage {
 		t.Fatal("refusal texts")
@@ -57,7 +58,7 @@ func TestRefuseOrchestratorCall(t *testing.T) {
 	if got := wallRefusalsOf(wallRefusedOrchestrator, pattern); got != 8 {
 		t.Fatalf("counted %d of 8", got)
 	}
-	if wallRefusalsOf(wallRefusedNoRole, pattern) != 1 {
+	if wallRefusalsOf(wallRefusedNoRole, pattern)-noRole != 1 {
 		t.Fatal("the no-role refusal was not counted apart")
 	}
 }
