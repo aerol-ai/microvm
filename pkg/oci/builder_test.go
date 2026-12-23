@@ -364,6 +364,118 @@ func TestInjectFiles_RejectsSymlinkDestination(t *testing.T) {
 	}
 }
 
+// TestInjectFiles_ReplaceSymlink: a file marked ReplaceSymlink takes the
+// place of a symlink the image has at its path (/etc/resolv.conf to a stub
+// resolver, #1792), and the link's target is never written, whether it
+// dangles, points at a host file by an absolute path, or climbs out with
+// "..". A symlinked parent is still refused: only the last part may be a
+// link.
+func TestInjectFiles_ReplaceSymlink(t *testing.T) {
+	const body = "nameserver 10.0.0.2\n"
+	for _, tc := range []struct {
+		name   string
+		target func(base string) string
+	}{
+		{"dangling", func(string) string { return "../run/systemd/resolve/stub-resolv.conf" }},
+		{"absolute path to a host file", func(base string) string { return filepath.Join(base, "host-file") }},
+		{"climbs out of the rootfs", func(string) string { return "../../host-file" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			root := filepath.Join(base, "rootfs")
+			hostFile := filepath.Join(base, "host-file")
+			if err := os.MkdirAll(filepath.Join(root, "etc"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(hostFile, []byte("host\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(root, "etc/resolv.conf")
+			if err := os.Symlink(tc.target(base), link); err != nil {
+				t.Fatal(err)
+			}
+			if err := injectFiles(root, []InjectFile{
+				{Content: []byte(body), GuestPath: "/etc/resolv.conf", Mode: 0o644, ReplaceSymlink: true},
+			}); err != nil {
+				t.Fatalf("injectFiles: %v", err)
+			}
+			info, err := os.Lstat(link)
+			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o644 {
+				t.Fatalf("resolv.conf = %v, %v; want a regular 0644 file", info, err)
+			}
+			if got, _ := os.ReadFile(link); string(got) != body {
+				t.Fatalf("resolv.conf = %q, want %q", got, body)
+			}
+			if got, _ := os.ReadFile(hostFile); string(got) != "host\n" {
+				t.Fatalf("the link's target was written: %q", got)
+			}
+		})
+	}
+
+	t.Run("a regular file is replaced too", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "etc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "etc/resolv.conf"), []byte("nameserver 127.0.0.11\noptions ndots:0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := injectFiles(root, []InjectFile{
+			{Content: []byte(body), GuestPath: "/etc/resolv.conf", ReplaceSymlink: true},
+		}); err != nil {
+			t.Fatalf("injectFiles: %v", err)
+		}
+		if got, _ := os.ReadFile(filepath.Join(root, "etc/resolv.conf")); string(got) != body {
+			t.Fatalf("resolv.conf = %q, want %q", got, body)
+		}
+	})
+
+	t.Run("a symlinked parent is still refused", func(t *testing.T) {
+		base := t.TempDir()
+		root := filepath.Join(base, "rootfs")
+		outside := filepath.Join(base, "outside")
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(root, "etc")); err != nil {
+			t.Fatal(err)
+		}
+		err := injectFiles(root, []InjectFile{
+			{Content: []byte(body), GuestPath: "/etc/resolv.conf", ReplaceSymlink: true},
+		})
+		if err == nil {
+			t.Fatal("expected symlink-parent rejection")
+		}
+		if _, statErr := os.Lstat(filepath.Join(outside, "resolv.conf")); statErr == nil {
+			t.Fatal("injected file followed a symlinked parent outside the rootfs")
+		}
+	})
+
+	t.Run("a link that cannot be removed fails the build", func(t *testing.T) {
+		root := t.TempDir()
+		etc := filepath.Join(root, "etc")
+		if err := os.MkdirAll(etc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/run/systemd/resolve/stub-resolv.conf", filepath.Join(etc, "resolv.conf")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(etc, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(etc, 0o755) })
+		err := injectFiles(root, []InjectFile{
+			{Content: []byte(body), GuestPath: "/etc/resolv.conf", ReplaceSymlink: true},
+		})
+		if err == nil || !strings.Contains(err.Error(), "replace symlink") {
+			t.Fatalf("injectFiles = %v, want a replace symlink error", err)
+		}
+	})
+}
+
 // TestBuild_StageFailure_SurfacesTail confirms a non-zero exit from any
 // stage carries the binary's stderr in the returned error. Operators
 // staring at a failed sandbox create need this; without it the only

@@ -26,10 +26,16 @@ const (
 	guestToolboxPath = "/usr/local/bin/toolboxd"
 	guestInitPath    = "/usr/local/bin/toolboxd-init"
 	guestEnvPath     = "/etc/toolboxd.env"
-	// guestResolvPath is where the host's resolvers are injected for
-	// toolboxd-init to install as /etc/resolv.conf. Not injected there
-	// directly: the rootfs builder refuses a destination that is a symlink,
-	// which /etc/resolv.conf is in some images.
+	// guestResolvConfPath is where the host's resolvers go, on the disk as
+	// it is built (guestResolvConf). Written there, not at boot: a
+	// template's guest whose root stays read-only (no overlayfs in its
+	// kernel, SB_FIRECRACKER_TEMPLATE_OVERLAY_GB=0) cannot write it, and
+	// then had no DNS at all (#1792).
+	guestResolvConfPath = "/etc/resolv.conf"
+	// guestResolvPath is where disks built before #1792 have the host's
+	// resolvers, for their toolboxd-init to copy to /etc/resolv.conf at
+	// boot. Nothing writes it now; a snapshot export still leaves it out of
+	// such a disk.
 	guestResolvPath = "/etc/toolboxd.resolv.conf"
 
 	// guestToolboxPort is the in-guest HTTP port toolboxd listens on
@@ -62,7 +68,10 @@ func coldBootInjectFiles(toolboxBinaryPath, toolboxToken string, slot *TapSlot) 
 	}
 	return append(agent,
 		InjectFile{Content: []byte(toolboxEnvFile(toolboxToken, slot)), GuestPath: guestEnvPath, Mode: 0o600},
-		InjectFile{Content: guestResolvConf(), GuestPath: guestResolvPath, Mode: 0o644},
+		// Some images ship /etc/resolv.conf as a symlink (to systemd's stub,
+		// which no guest runs). The guest's init used to remove it and write
+		// a file; the build does the same now.
+		InjectFile{Content: guestResolvConf(), GuestPath: guestResolvConfPath, Mode: 0o644, ReplaceSymlink: true},
 	)
 }
 
@@ -93,7 +102,7 @@ func toolboxEnvFile(toolboxToken string, slot *TapSlot) string {
 
 // guestResolvConf is the resolver configuration a guest gets: the host's
 // upstream resolvers, as a container gets them. A container runtime mounts
-// one in; a VM has only what its image ships, and stock images (alpine)
+// one in; a VM has only what its disk holds, and stock images (alpine)
 // ship none, so musl asked 127.0.0.1 and no lookup left the guest, not even
 // to the egress gateway's DNS redirect on the TAP (UC-204). Variables so
 // tests can stand in a host.

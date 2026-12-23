@@ -155,6 +155,12 @@ type InjectFile struct {
 	Content   []byte
 	GuestPath string
 	Mode      os.FileMode
+	// ReplaceSymlink: when the image has a symlink at GuestPath, remove the
+	// link and write a regular file in its place. The link is never
+	// followed, so it cannot point the write at a host file. Without it a
+	// symlink there fails the build. For /etc/resolv.conf, which some
+	// images ship as a link to a stub resolver the guest never runs.
+	ReplaceSymlink bool
 }
 
 // Result reports a finished build. RootfsPath is OutPath echoed back for
@@ -321,7 +327,7 @@ func injectFiles(rootfsSrc string, files []InjectFile) error {
 		if f.GuestPath == "" {
 			return errors.New("oci: inject file with empty GuestPath")
 		}
-		dst, err := prepareInjectDestination(rootfsSrc, f.GuestPath)
+		dst, err := prepareInjectDestination(rootfsSrc, f.GuestPath, f.ReplaceSymlink)
 		if err != nil {
 			return err
 		}
@@ -346,7 +352,7 @@ func injectFiles(rootfsSrc string, files []InjectFile) error {
 	return nil
 }
 
-func prepareInjectDestination(rootfsSrc, guestPath string) (string, error) {
+func prepareInjectDestination(rootfsSrc, guestPath string, replaceSymlink bool) (string, error) {
 	root, err := filepath.Abs(rootfsSrc)
 	if err != nil {
 		return "", fmt.Errorf("oci: inject rootfs path %s: %w", rootfsSrc, err)
@@ -378,7 +384,13 @@ func prepareInjectDestination(rootfsSrc, guestPath string) (string, error) {
 	}
 	dst := filepath.Join(root, rel)
 	if info, err := os.Lstat(dst); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("oci: inject destination %s is a symlink", dst)
+		if !replaceSymlink {
+			return "", fmt.Errorf("oci: inject destination %s is a symlink", dst)
+		}
+		// Remove removes the link itself, never its target.
+		if err := os.Remove(dst); err != nil {
+			return "", fmt.Errorf("oci: inject replace symlink %s: %w", dst, err)
+		}
 	} else if err != nil && !os.IsNotExist(err) {
 		return "", fmt.Errorf("oci: inject stat %s: %w", dst, err)
 	}

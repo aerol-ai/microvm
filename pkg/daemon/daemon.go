@@ -2376,23 +2376,34 @@ type firecrackerRootfsAdapter struct {
 	inner *oci.Builder
 }
 
-func (a *firecrackerRootfsAdapter) Build(ctx context.Context, req fcruntime.RootfsBuildRequest) (*fcruntime.RootfsResult, error) {
-	inject := make([]oci.InjectFile, len(req.InjectFiles))
-	for i, f := range req.InjectFiles {
-		inject[i] = oci.InjectFile{
-			HostPath:  f.HostPath,
-			Content:   f.Content,
-			GuestPath: f.GuestPath,
-			Mode:      f.Mode,
+// ociInjectFiles converts the driver's inject files for the OCI builder.
+// One copy for both adapters: a field one of them forgot would be dropped
+// on that path alone (ReplaceSymlink, and with it a template's DNS, #1792).
+func ociInjectFiles(files []fcruntime.InjectFile) []oci.InjectFile {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]oci.InjectFile, len(files))
+	for i, f := range files {
+		out[i] = oci.InjectFile{
+			HostPath:       f.HostPath,
+			Content:        f.Content,
+			GuestPath:      f.GuestPath,
+			Mode:           f.Mode,
+			ReplaceSymlink: f.ReplaceSymlink,
 		}
 	}
+	return out
+}
+
+func (a *firecrackerRootfsAdapter) Build(ctx context.Context, req fcruntime.RootfsBuildRequest) (*fcruntime.RootfsResult, error) {
 	res, err := a.inner.Build(ctx, oci.BuildRequest{
 		ImageRef:    req.ImageRef,
 		Auth:        req.Auth,
 		OutPath:     req.OutPath,
 		MinSizeMiB:  req.MinSizeMiB,
 		Tag:         req.Tag,
-		InjectFiles: inject,
+		InjectFiles: ociInjectFiles(req.InjectFiles),
 	})
 	if err != nil {
 		return nil, err
@@ -2498,24 +2509,15 @@ func (a *templateBuilderAdapter) Build(ctx context.Context, req service.Template
 }
 
 func (a *templateBuilderAdapter) build(ctx context.Context, req service.TemplateBuildRequest) (*service.TemplateBuildResult, error) {
-	var inject []oci.InjectFile
 	// No token, on purpose: the template's disk and snapshot are shared by
 	// every sandbox booted from it, so its agent boots token-less, serves
 	// nothing, and is adopted per sandbox over vsock (the driver's adopt op).
-	for _, f := range fcruntime.ColdBootInjectFiles(a.toolboxBinaryPath, "", nil) {
-		inject = append(inject, oci.InjectFile{
-			HostPath:  f.HostPath,
-			Content:   f.Content,
-			GuestPath: f.GuestPath,
-			Mode:      f.Mode,
-		})
-	}
 	res, err := a.inner.Build(ctx, oci.BuildRequest{
 		ImageRef:    req.ImageRef,
 		OutPath:     req.OutPath,
 		MinSizeMiB:  req.MinSizeMiB,
 		Tag:         req.Tag,
-		InjectFiles: inject,
+		InjectFiles: ociInjectFiles(fcruntime.ColdBootInjectFiles(a.toolboxBinaryPath, "", nil)),
 	})
 	if err != nil {
 		return nil, err

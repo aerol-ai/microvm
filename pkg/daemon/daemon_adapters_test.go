@@ -379,6 +379,46 @@ func TestFirecrackerRootfsAdapter_BuildSuccess(t *testing.T) {
 	}
 }
 
+// TestOCIInjectFilesKeepsEveryField: both rootfs adapters hand the builder
+// the driver's files through one conversion. A template's disk carries the
+// host's resolvers at /etc/resolv.conf, replacing an image's symlink, so a
+// template whose root stays read-only still resolves names (#1792); the
+// flag that allows the replace must survive the conversion.
+func TestOCIInjectFilesKeepsEveryField(t *testing.T) {
+	if got := ociInjectFiles(nil); got != nil {
+		t.Fatalf("ociInjectFiles(nil) = %+v, want nil", got)
+	}
+	in := []fcruntime.InjectFile{
+		{HostPath: "/opt/toolboxd", GuestPath: "/usr/local/bin/toolboxd", Mode: 0o755},
+		{Content: []byte("nameserver 10.0.0.2\n"), GuestPath: "/etc/resolv.conf", Mode: 0o644, ReplaceSymlink: true},
+	}
+	got := ociInjectFiles(in)
+	want := []oci.InjectFile{
+		{HostPath: "/opt/toolboxd", GuestPath: "/usr/local/bin/toolboxd", Mode: 0o755},
+		{Content: []byte("nameserver 10.0.0.2\n"), GuestPath: "/etc/resolv.conf", Mode: 0o644, ReplaceSymlink: true},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ociInjectFiles = %+v", got)
+	}
+	for i := range want {
+		if got[i].HostPath != want[i].HostPath || string(got[i].Content) != string(want[i].Content) ||
+			got[i].GuestPath != want[i].GuestPath || got[i].Mode != want[i].Mode || got[i].ReplaceSymlink != want[i].ReplaceSymlink {
+			t.Fatalf("file %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	// The template builder's own list, as it reaches the OCI builder.
+	var resolv *oci.InjectFile
+	for _, f := range ociInjectFiles(fcruntime.ColdBootInjectFiles("/opt/toolboxd", "", nil)) {
+		if f.GuestPath == "/etc/resolv.conf" {
+			resolv = &f
+		}
+	}
+	if resolv == nil || !resolv.ReplaceSymlink || !strings.Contains(string(resolv.Content), "nameserver ") {
+		t.Fatalf("template disk resolv.conf = %+v, want the host's resolvers replacing any symlink", resolv)
+	}
+}
+
 func TestFirecrackerRootfsAdapter_BuildWithInjectFiles(t *testing.T) {
 
 	in := &tap.Slot{TapName: "fctap1", CIDR: "172.16.0.0/30", HostIP: "172.16.0.1", GuestIP: "172.16.0.2", VsockCID: 33, GuestMAC: "02:00:00:00:00:03"}
