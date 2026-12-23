@@ -223,15 +223,16 @@ func TestTemplateReadsUseTheLeaderWithRemoteModeOff(t *testing.T) {
 }
 
 // The item read's last step on a remote-mode node: each own worker in
-// turn, a 404 moves on, a failed worker is a 502 when no one answers.
+// turn, a 404 moves on, a failed worker is a 502 when no one answers, and
+// when every worker says 404 nothing is written: the caller gives its own.
 func TestTemplateFromOwnWorkers(t *testing.T) {
-	notFound := httptest.NewRecorder()
-	notFound.WriteHeader(http.StatusNotFound)
-	_, _ = io.WriteString(notFound, `{"error":"template not found"}`)
 	h := &handlers{deps: Deps{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}}
-	run := func(c cluster.Client) *httptest.ResponseRecorder {
+	run := func(c cluster.Client, wantAnswered bool) *httptest.ResponseRecorder {
+		t.Helper()
 		rr := httptest.NewRecorder()
-		h.templateFromOwnWorkers(rr, httptest.NewRequest(http.MethodGet, "/v1/templates/tpl-1", nil), c, nil, notFound)
+		if got := h.templateFromOwnWorkers(rr, httptest.NewRequest(http.MethodGet, "/v1/templates/tpl-1", nil), c, nil); got != wantAnswered {
+			t.Fatalf("answered = %v, want %v", got, wantAnswered)
+		}
 		return rr
 	}
 	miss := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }))
@@ -243,17 +244,45 @@ func TestTemplateFromOwnWorkers(t *testing.T) {
 			worker:               cluster.Member{NodeID: "w-1", Role: config.NodeRoleWorker, Alive: true, InternalURL: url},
 		}
 	}
-	if rr := run(gw(miss.URL)); rr.Code != http.StatusNotFound || !strings.Contains(rr.Body.String(), "template not found") {
-		t.Fatalf("every worker 404: %d %s", rr.Code, rr.Body.String())
+	if rr := run(gw(miss.URL), false); rr.Body.Len() != 0 || len(rr.Header()) != 0 {
+		t.Fatalf("every worker 404 wrote %v %q", rr.Header(), rr.Body.String())
 	}
-	if rr := run(gw("http://127.0.0.1:1")); rr.Code != http.StatusBadGateway {
+	if rr := run(gw("http://127.0.0.1:1"), true); rr.Code != http.StatusBadGateway {
 		t.Fatalf("worker down: %d %s", rr.Code, rr.Body.String())
 	}
 	// A worker the gossip has that cannot hold templates is not asked.
 	wasm := gw(miss.URL)
 	wasm.worker.Capacity.SupportedRuntimes = []string{models.RuntimeWasm}
-	if rr := run(wasm); rr.Code != http.StatusNotFound {
-		t.Fatalf("no template worker: %d", rr.Code)
+	run(wasm, false)
+}
+
+// A template the catalogue lists but no own worker holds, while the
+// worker's inventory is not known yet: the worker is asked, says 404, and
+// the gateway answers with its own 404, not 503 "not converged" (the
+// answer without the catalogue step).
+func TestRemoteGatewayCataloguedTemplateNoWorkerHolds(t *testing.T) {
+	worker, srv, workerCalls := remoteTemplateWorker(t)
+	gw, fc := remoteTemplateGateway(t, true, worker, srv.URL)
+	fc.worker.Capacity.LocalTemplateCatalogInventoryKnown = false
+	fc.catalog = func() []*models.Template { return []*models.Template{{ID: "tpl-ghost"}} }
+
+	rr := serveGW(gw, http.MethodGet, "/v1/templates/tpl-ghost", "")
+	if rr.Code != http.StatusNotFound || !strings.Contains(rr.Body.String(), "not found") {
+		t.Fatalf("catalogued, held by no worker: %d %s", rr.Code, rr.Body.String())
+	}
+	if calls := workerCalls(); len(calls) != 1 || !strings.HasPrefix(calls[0], "GET /v1/templates/tpl-ghost") {
+		t.Fatalf("worker calls = %q, want the one item read", calls)
+	}
+	if got := fc.cellSaw(); len(got) != 0 {
+		t.Fatalf("calls aimed at the cell: %q", got)
+	}
+	// Not in the catalogue, inventory unknown: 503 as before, and no
+	// worker is asked.
+	if rr := serveGW(gw, http.MethodGet, "/v1/templates/tpl-nobody", ""); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unknown template, inventory unknown: %d %s", rr.Code, rr.Body.String())
+	}
+	if calls := workerCalls(); len(calls) != 1 {
+		t.Fatalf("an unknown id reached the worker: %q", calls)
 	}
 }
 

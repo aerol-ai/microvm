@@ -211,8 +211,12 @@ func (h *handlers) clusterTemplateItemWrap(local http.Handler) http.HandlerFunc 
 			peer, ok = templateOwnerFromCatalog(c, r.PathValue("id"))
 		}
 		if !ok && clusterRemoteMode(c) && h.templateInCatalog(r, r.PathValue("id")) {
-			h.templateFromOwnWorkers(w, r, c, raw, localRR)
-			return
+			if h.templateFromOwnWorkers(w, r, c, raw) {
+				return
+			}
+			// Every own template worker was asked and said 404, so the
+			// answer is 404 even while a heartbeat's inventory trails.
+			inventoryUnknown = false
 		}
 		if !ok {
 			if inventoryUnknown {

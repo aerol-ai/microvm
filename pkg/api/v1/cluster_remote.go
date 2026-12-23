@@ -2,7 +2,6 @@ package v1
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"sort"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -71,7 +70,11 @@ func (h *handlers) templateInCatalog(r *http.Request, id string) bool {
 // own template workers in turn, lowest node id first. A worker that does
 // not hold the template answers 404 and changes nothing, so asking in turn
 // is safe for DELETE and rebuild too; the first other answer is the reply.
-func (h *handlers) templateFromOwnWorkers(w http.ResponseWriter, r *http.Request, c cluster.Client, raw []byte, notFound *httptest.ResponseRecorder) {
+//
+// It reports whether it answered. When every worker says 404 it writes
+// nothing: the caller answers with the node's own 404, the one a node with
+// remote mode off gives, rather than this replaying a recorded body.
+func (h *handlers) templateFromOwnWorkers(w http.ResponseWriter, r *http.Request, c cluster.Client, raw []byte) bool {
 	var workers []cluster.Member
 	for _, m := range clusterSweepMembers(c) {
 		if clusterTemplateMemberEligible(c, m) {
@@ -95,13 +98,11 @@ func (h *handlers) templateFromOwnWorkers(w http.ResponseWriter, r *http.Request
 		copyHeaderValues(w.Header(), header)
 		w.WriteHeader(status)
 		_, _ = w.Write(body)
-		return
+		return true
 	}
 	if failed {
 		apihttp.WriteError(w, http.StatusBadGateway, "template owner unavailable")
-		return
+		return true
 	}
-	copyHeaderValues(w.Header(), notFound.Header())
-	w.WriteHeader(http.StatusNotFound)
-	_, _ = w.Write(notFound.Body.Bytes())
+	return false
 }
