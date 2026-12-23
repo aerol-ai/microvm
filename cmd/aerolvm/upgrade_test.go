@@ -31,6 +31,9 @@ func distDir(t *testing.T, version string, meta bool) (string, map[string][]byte
 	if err := os.WriteFile(filepath.Join(dir, checksumsName), checksumsFor(all), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, checksumsSigName), []byte("signature\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	return dir, all
 }
 
@@ -74,11 +77,13 @@ func TestUpgradeSingleNodeFromDirWaitRepeatRollback(t *testing.T) {
 		t.Fatalf("apply = %d %s", code, h.stderr.String())
 	}
 	checkGoldenIn(t, "upgrade", "apply-single-wait.golden", h.cleanTranscript(code, repl...))
-	if f.running != "v0.6.13" || len(f.files) != 4 || f.sawCall("PUT "+upgradewire.NodeUpgradeFilesPath+"/"+sha(all["sandboxd_linux_amd64"])) != 1 {
+	// The four files and the signed checksums, which go in their own field.
+	if f.running != "v0.6.13" || len(f.files) != 6 || f.sawCall("PUT "+upgradewire.NodeUpgradeFilesPath+"/"+sha(all["sandboxd_linux_amd64"])) != 1 {
 		t.Fatalf("node runs %s with %d files", f.running, len(f.files))
 	}
 	req := f.nodeReqs[0]
-	if req.Source != upgradewire.SourceUpload || req.Version != "v0.6.13" || len(req.Files) != 4 || req.Files["release.json"] != sha(all["release.json"]) || req.HealthTimeout != "" {
+	if req.Source != upgradewire.SourceUpload || req.Version != "v0.6.13" || len(req.Files) != 4 || req.Files["release.json"] != sha(all["release.json"]) || req.HealthTimeout != "" ||
+		req.SignedChecksums[checksumsName] != sha(checksumsFor(all)) || req.SignedChecksums[checksumsSigName] != sha([]byte("signature\n")) {
 		t.Fatalf("request = %+v", req)
 	}
 
@@ -449,15 +454,16 @@ func TestUpgradeClusterStatusStopRollbackTable(t *testing.T) {
 	f.manual["wkr-3"] = true
 	h := upgradeHarness(t, f)
 	dir, all := distDir(t, "v0.6.13", true)
-	// The leader already has sandboxd: only the other three are sent.
+	// The leader already has sandboxd: only the other three, checksums.txt
+	// and its signature are sent.
 	f.files[sha(all["sandboxd_linux_amd64"])] = all["sandboxd_linux_amd64"]
 	if code := h.run("upgrade", "apply", "v0.6.13", "--from", dir, "--hold"); code != exitOK {
 		t.Fatal(h.stderr.String())
 	}
-	if heads, puts := countPrefix(f.calls, "HEAD "+upgradewire.ClusterUpgradeFilesPath), countPrefix(f.calls, "PUT "+upgradewire.ClusterUpgradeFilesPath); heads != 4 || puts != 3 {
+	if heads, puts := countPrefix(f.calls, "HEAD "+upgradewire.ClusterUpgradeFilesPath), countPrefix(f.calls, "PUT "+upgradewire.ClusterUpgradeFilesPath); heads != 6 || puts != 5 {
 		t.Fatalf("HEAD %d, PUT %d", heads, puts)
 	}
-	if req := f.applyReqs[0]; req.Source != upgradewire.SourceUpload || !req.Hold || len(req.Files) != 4 {
+	if req := f.applyReqs[0]; req.Source != upgradewire.SourceUpload || !req.Hold || len(req.Files) != 4 || len(req.SignedChecksums) != 2 {
 		t.Fatalf("apply = %+v", req)
 	}
 	// The leader's first look at the rollout skips wkr-2, down when

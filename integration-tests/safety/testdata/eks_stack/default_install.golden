@@ -109,7 +109,7 @@ kubectl -n aerolvm-system get secret aerolvm-admin -o jsonpath={.data.token}
 aerolvm create --name launch-check-N --image public.ecr.aws/docker/library/alpine:3.20 --runtime gvisor
 aerolvm exec launch-check-N -- echo hello-from-aerolvm
 aerolvm destroy launch-check-N
-aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --skip-signatures --probe-runtimes gvisor --probe-image public.ecr.aws/docker/library/alpine:3.20
+aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --probe-runtimes gvisor --probe-image public.ecr.aws/docker/library/alpine:3.20
 ---- respond
 SUCCESS
 AerolVM 0.7.7 is running.

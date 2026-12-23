@@ -114,16 +114,17 @@ func TestReleasePullRoundTrip(t *testing.T) {
 	for _, e := range entries {
 		names = append(names, e.name)
 	}
-	want := "manifest.json checksums.txt caddy_linux_amd64 caddy_linux_arm64 release.json sandboxd_linux_amd64 sandboxd_linux_arm64 toolboxd_linux_amd64 toolboxd_linux_arm64 v0.6.13.intoto.jsonl"
+	want := "manifest.json checksums.txt checksums.txt.sig caddy_linux_amd64 caddy_linux_arm64 release.json sandboxd_linux_amd64 sandboxd_linux_arm64 toolboxd_linux_amd64 toolboxd_linux_arm64 v0.6.13.intoto.jsonl"
 	if strings.Join(names, " ") != want {
 		t.Fatalf("bundle = %s", strings.Join(names, " "))
 	}
-	// checksums.txt and the provenance travel unchanged.
-	if !bytes.Equal(entries[1].body, r.files["v0.6.13"][checksumsName]) || !bytes.Equal(entries[9].body, r.files["v0.6.13"]["v0.6.13.intoto.jsonl"]) {
-		t.Fatal("checksums.txt or the provenance changed on the way")
+	// checksums.txt, its signature and the provenance travel unchanged.
+	if !bytes.Equal(entries[1].body, r.files["v0.6.13"][checksumsName]) || !bytes.Equal(entries[2].body, r.files["v0.6.13"][checksumsSigName]) ||
+		!bytes.Equal(entries[10].body, r.files["v0.6.13"]["v0.6.13.intoto.jsonl"]) {
+		t.Fatal("checksums.txt, its signature or the provenance changed on the way")
 	}
 	var m bundleManifest
-	if err := json.Unmarshal(entries[0].body, &m); err != nil || m.BundleFormat != bundleFormat || m.Version != "v0.6.13" || len(m.Files) != 9 {
+	if err := json.Unmarshal(entries[0].body, &m); err != nil || m.BundleFormat != bundleFormat || m.Version != "v0.6.13" || len(m.Files) != 10 {
 		t.Fatalf("manifest = %+v %v", m, err)
 	}
 	// And back: apply --from reads it and every check passes.
@@ -132,7 +133,8 @@ func TestReleasePullRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer set.cleanup()
-	if strings.Join(set.arches(), ",") != "amd64,arm64" || set.meta == nil || set.meta.OneWayMigrations[0] != 7 || set.bundle == nil || len(set.files) != 7 {
+	if strings.Join(set.arches(), ",") != "amd64,arm64" || set.meta == nil || set.meta.OneWayMigrations[0] != 7 || set.bundle == nil || len(set.files) != 7 ||
+		set.signed[checksumsSigName] != sha(r.files["v0.6.13"][checksumsSigName]) {
 		t.Fatalf("set = %+v", set)
 	}
 	if got, _ := os.ReadFile(set.paths["sandboxd_linux_arm64"]); !bytes.Equal(got, r.files["v0.6.13"]["sandboxd_linux_arm64"]) {
@@ -145,7 +147,7 @@ func TestReleasePullRoundTrip(t *testing.T) {
 	}
 	var m2 bundleManifest
 	h.jsonOut(&m2)
-	if len(m2.Files) != 6 || strings.Contains(h.stdout.String(), "arm64") {
+	if len(m2.Files) != 7 || strings.Contains(h.stdout.String(), "arm64") {
 		t.Fatalf("amd64 manifest = %s", h.stdout.String())
 	}
 	// The default name is aerolvm-<version>.tgz in the current directory.

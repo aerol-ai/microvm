@@ -461,15 +461,30 @@ func TestImageHelpers(t *testing.T) {
 			t.Fatalf("imageName(%s) = %s", in, got)
 		}
 	}
-	if ReleaseImage("", "aerolvm", "v1") != "ghcr.io/aerol-ai/aerolvm:v1" {
+	if ReleaseImage("", "aerolvm", "v1", "") != "ghcr.io/aerol-ai/aerolvm:v1" {
 		t.Fatal("default registry")
 	}
+	if got := ReleaseImage("r.example/x/", "aerolvm", "v1", "sha256:ab"); got != "r.example/x/aerolvm:v1@sha256:ab" {
+		t.Fatalf("pinned = %s", got)
+	}
+	cl := &v1.AerolCluster{Spec: v1.AerolClusterSpec{Images: v1.ImageSpec{Registry: "r"}}}
 	c := corev1.Container{Image: "busybox:1"}
-	setReleaseImage(&c, "r", "v2")
+	setReleaseImage(&c, cl, "v2")
 	if c.Image != "busybox:1" {
 		t.Fatal("a non-release image was retagged")
 	}
-	setReleaseImage(&c, "r", "")
+	setReleaseImage(&c, cl, "")
+	// A version with a record runs its digests; another stays on its tag.
+	cl.Status.ReleaseImages = []v1.ReleaseImages{{Version: "v2", Registry: "r", Digests: map[string]string{"aerolvm": "sha256:a2"}}}
+	agent := corev1.Container{Image: "ghcr.io/aerol-ai/aerolvm:v1"}
+	setReleaseImage(&agent, cl, "v2")
+	if agent.Image != "r/aerolvm:v2@sha256:a2" {
+		t.Fatalf("pinned agent = %s", agent.Image)
+	}
+	setReleaseImage(&agent, cl, "v3")
+	if agent.Image != "r/aerolvm:v3" {
+		t.Fatalf("unrecorded version = %s", agent.Image)
+	}
 	// A template's existing affinity term gains the zone, not a new term.
 	spec := corev1.PodSpec{Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
 		RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{

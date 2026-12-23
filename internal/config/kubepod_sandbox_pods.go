@@ -34,17 +34,25 @@ var releaseVersionRE = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.
 // its env, so the configured image keeps the version the worker pod was
 // made with, and every new sandbox pod would get that release's toolboxd.
 // Only a tag that is itself a release version is replaced, and only by a
-// release version: a digest, another tag (latest, a mirror's own) or a
-// local build keeps the image as configured.
+// release version: a bare digest, another tag (latest, a mirror's own) or
+// a local build keeps the image as configured. A chart from a release
+// names the image by tag and digest (image.digests): while the worker runs
+// that release the image is kept, digest and all; once it runs another,
+// the digest names the old release's image, so it is dropped with the
+// old tag.
 func toolboxImageFor(image, ver string) string {
-	if !releaseVersionRE.MatchString(ver) || strings.Contains(image, "@") {
+	if !releaseVersionRE.MatchString(ver) {
 		return image
 	}
-	i := strings.LastIndexByte(image, ':')
-	if i < 0 || strings.Contains(image[i:], "/") || !releaseVersionRE.MatchString(image[i+1:]) {
+	ref, _, _ := strings.Cut(image, "@")
+	i := strings.LastIndexByte(ref, ':')
+	if i < 0 || strings.Contains(ref[i:], "/") || !releaseVersionRE.MatchString(ref[i+1:]) {
 		return image
 	}
-	return image[:i+1] + ver
+	if ref[i+1:] == ver {
+		return image
+	}
+	return ref[:i+1] + ver
 }
 
 // loadKubepodSandboxPods reads what every sandbox pod gets from the
