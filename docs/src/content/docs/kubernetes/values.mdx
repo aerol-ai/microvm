@@ -144,6 +144,7 @@ Know this about warm sandboxes:
 | `edge.acmeDNS.allowInsecureHTTP` | Let `edge.acmeDNS.host` be `http://`. For a lab only: the login then crosses the network unencrypted. | `false` |
 | `edge.acmeDNS.loginSecret` | The Secret with the acme-dns login: `username`, `password`, `subdomain`, `fulldomain`. | none |
 | `edge.acmeDNS.server` | The ACME server. | Let's Encrypt |
+| `edge.acmeDNS.caBundle` | For an ACME server of your own: the PEM of the CA behind its TLS certificate. The chart encodes it. | none (public roots) |
 | `edge.acmeDNS.email` | The ACME account's email. | none |
 | `edge.acmeDNS.externalAccountBinding` | For an ACME server that needs it: `keyID`, and `keySecret`, a Secret with the key `secret`. | none |
 | `edge.dnsCheck.enabled` | Cluster mode: the operator checks the domain's records and the `_acme-challenge` CNAME once a minute. `false` turns both checks off. | `true` |

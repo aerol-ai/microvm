@@ -31,6 +31,12 @@ the path could get a certificate for the wildcard with it. */}}
 {{- if not (eq (empty (dig "acmeDNS" "externalAccountBinding" "keyID" "" .Values.edge)) (empty (dig "acmeDNS" "externalAccountBinding" "keySecret" "" .Values.edge))) }}
 {{- fail "edge.acmeDNS.externalAccountBinding needs both keyID and keySecret" }}
 {{- end }}
+{{- /* The chart encodes it for the Issuer: a value already in base64 would
+be encoded twice, and cert-manager would trust nothing. */}}
+{{- $caBundle := dig "acmeDNS" "caBundle" "" .Values.edge }}
+{{- if and $caBundle (not (contains "-----BEGIN CERTIFICATE-----" $caBundle)) }}
+{{- fail "edge.acmeDNS.caBundle is PEM: one or more -----BEGIN CERTIFICATE----- blocks, not base64 (the chart encodes it)" }}
+{{- end }}
 {{- end }}
 # The edge container's Caddyfile (C25): the same sites install.sh writes for
 # a domain install (scripts/install.sh write_caddyfile), with the wildcard

@@ -1,6 +1,7 @@
 package prometheus_test
 
 import (
+	"encoding/base64"
 	"os"
 	"strings"
 	"testing"
@@ -175,7 +176,8 @@ func TestKubernetesChartEdgeRecordsAndCertificates(t *testing.T) {
 		}
 		acme := dig(is, "spec", "acme")
 		if dig(acme, "server") != "https://acme-v02.api.letsencrypt.org/directory" || dig(acme, "email") != "ops@example.com" ||
-			dig(acme, "privateKeySecretRef", "name") != "t-edge-acme-account" || dig(acme, "externalAccountBinding") != nil {
+			dig(acme, "privateKeySecretRef", "name") != "t-edge-acme-account" || dig(acme, "externalAccountBinding") != nil ||
+			dig(acme, "caBundle") != nil {
 			t.Errorf("Issuer acme %v", acme)
 		}
 		solver := dig(acme, "solvers", 0)
@@ -217,6 +219,23 @@ func TestKubernetesChartEdgeRecordsAndCertificates(t *testing.T) {
 			dig(acme, "externalAccountBinding", "keySecretRef", "name") != "zerossl-eab" ||
 			dig(acme, "externalAccountBinding", "keySecretRef", "key") != "secret" {
 			t.Errorf("Issuer with EAB %v", acme)
+		}
+	})
+
+	// The edge lab (integration-tests/k8s/edgelab.sh) found that a private
+	// ACME server could not be used: cert-manager refused its TLS
+	// certificate ("x509: certificate signed by unknown authority") and the
+	// chart had no way to name its CA.
+	t.Run("a private ACME server's CA", func(t *testing.T) {
+		const pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+		docs, err := renderChart(t, root, helm, sets(edgeClusterSets, edgeOnSets, acmeDNSSets, []string{
+			"edge.acmeDNS.server=https://acme.bank.internal/directory", "edge.acmeDNS.caBundle=" + pem})...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		acme := dig(namedDoc(docs, "Issuer", "t-edge"), "spec", "acme")
+		if dig(acme, "caBundle") != base64.StdEncoding.EncodeToString([]byte(pem)) || dig(acme, "server") != "https://acme.bank.internal/directory" {
+			t.Errorf("Issuer acme %v", acme)
 		}
 	})
 
@@ -300,6 +319,8 @@ func TestKubernetesChartEdgeRecordsAndCertificates(t *testing.T) {
 				`edge.acmeDNS.host is "http://auth.acme-dns.example", plain HTTP: the acme-dns login would cross the network unencrypted, and anyone on the path could get a certificate for *.` + edgeTestDomain + ` with it. Use https://, or set edge.acmeDNS.allowInsecureHTTP for a lab`},
 			{"half an external account binding", sets(edgeClusterSets, edgeOnSets, acmeDNSSets, []string{"edge.acmeDNS.externalAccountBinding.keyID=kid"}),
 				"edge.acmeDNS.externalAccountBinding needs both keyID and keySecret"},
+			{"a CA bundle already in base64", sets(edgeClusterSets, edgeOnSets, acmeDNSSets, []string{"edge.acmeDNS.caBundle=LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t"}),
+				"edge.acmeDNS.caBundle is PEM"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if _, err := renderChart(t, root, helm, tc.sets...); err == nil || !strings.Contains(err.Error(), tc.want) {

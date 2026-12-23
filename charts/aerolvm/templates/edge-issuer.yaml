@@ -20,6 +20,11 @@ spec:
     {{- with $acme.email }}
     email: {{ . | quote }}
     {{- end }}
+    {{- /* A private ACME server (the bank's own CA, a lab's Pebble) has a
+    TLS certificate from a CA cert-manager does not trust. */}}
+    {{- with $acme.caBundle }}
+    caBundle: {{ b64enc . }}
+    {{- end }}
     privateKeySecretRef:
       name: {{ include "aerolvm.name" . }}-edge-acme-account
     {{- if dig "keyID" "" $eab }}

@@ -152,6 +152,20 @@ The chart makes an `Issuer` named `<release>-edge` with cert-manager's built-in 
 
 The ACME server is Let's Encrypt by default. To use another one, set `server`. A server that needs external account binding (such as ZeroSSL or Google) also needs `externalAccountBinding.keyID`, and `keySecret`: a Secret with the key `secret` that holds the MAC key the server gives you.
 
+An ACME server of your own (for example step-ca on your network) often has a TLS certificate from your own CA. cert-manager does not trust that CA, and the Issuer stays not ready with `x509: certificate signed by unknown authority`. Put the CA's PEM in `caBundle`:
+
+```yaml title="values.yaml"
+edge:
+  acmeDNS:
+    server: https://acme.example.internal/directory
+    caBundle: |
+      -----BEGIN CERTIFICATE-----
+      ...
+      -----END CERTIFICATE-----
+```
+
+`caBundle` is only for the ACME server. cert-manager talks to the acme-dns server (`host`) with the public roots, so that server needs a publicly trusted certificate.
+
 ### Bring your own certificate
 
 Put the certificate and key in a `kubernetes.io/tls` Secret for both names, and name it:

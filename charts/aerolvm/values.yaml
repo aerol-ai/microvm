@@ -675,6 +675,9 @@ edge:
     # externalAccountBinding: keyID, and keySecret, a Secret with key
     # "secret" holding the base64url MAC key the CA gives.
     server: https://acme-v02.api.letsencrypt.org/directory
+    # PEM of the CA behind the ACME server's own TLS certificate, for a
+    # private ACME server (your own CA). Empty: the public roots.
+    caBundle: ""
     email: ""
     externalAccountBinding:
       keyID: ""
