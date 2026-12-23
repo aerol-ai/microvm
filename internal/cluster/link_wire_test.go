@@ -595,7 +595,7 @@ func TestLinkRemoteCell(t *testing.T) {
 	// The same relay to the worker's own Raft-apply route: a remote-mode
 	// node walls it for the orchestrator (Phase 4 d, route_wall.go), and
 	// not for its own gateway.
-	refusedBefore := orchestratorCallsRefused.Value()
+	refusedBefore := wallRefusals()
 	for _, tc := range []struct {
 		from   *http.Client
 		walled bool
@@ -609,7 +609,7 @@ func TestLinkRemoteCell(t *testing.T) {
 			t.Fatalf("apply on the worker = %d, want walled %v", resp.StatusCode, tc.walled)
 		}
 	}
-	if got := orchestratorCallsRefused.Value() - refusedBefore; got != 1 {
+	if got := wallRefusals() - refusedBefore; got != 1 {
 		t.Fatalf("refusal counter moved by %d, want 1", got)
 	}
 

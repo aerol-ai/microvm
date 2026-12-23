@@ -35,11 +35,11 @@ type gateMux struct {
 	// noSandboxRoutes is D5.
 	noSandboxRoutes bool
 	// fromOrchestrator is the wall's test of a call; nil with the wall off.
-	fromOrchestrator func(*http.Request) bool
+	fromOrchestrator func(*http.Request) (role string, walled bool)
 }
 
 func (m gateMux) Handle(pattern string, h http.Handler) {
-	g := routeGate{next: h, fromOrchestrator: m.fromOrchestrator}
+	g := routeGate{next: h, pattern: pattern, fromOrchestrator: m.fromOrchestrator}
 	if m.noSandboxRoutes {
 		if isSandboxFacade(pattern) {
 			g.facade = true
@@ -64,6 +64,8 @@ func (m gateMux) Handle(pattern string, h http.Handler) {
 // routeGate is one route behind the gate.
 type routeGate struct {
 	next http.Handler
+	// pattern is the route's: the wall counts its refusals by it.
+	pattern string
 	// facade (D5): the whole route is an SDK facade's.
 	facade bool
 	// route (D5): the calls that need a sandbox verb are refused. RouteBy
@@ -71,7 +73,7 @@ type routeGate struct {
 	// only with include_env).
 	route *apihttp.RouteHandler
 	// fromOrchestrator and orchestratorOK are the wall.
-	fromOrchestrator func(*http.Request) bool
+	fromOrchestrator func(*http.Request) (role string, walled bool)
 	orchestratorOK   bool
 }
 
@@ -81,10 +83,11 @@ func (g routeGate) refusesSandbox(r *http.Request) bool {
 }
 
 func (g routeGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if g.fromOrchestrator != nil && !g.orchestratorOK && g.fromOrchestrator(r) {
-		cluster.RecordOrchestratorCallRefused()
-		writeError(w, http.StatusMisdirectedRequest, cluster.OrchestratorCallRefusedMessage)
-		return
+	if g.fromOrchestrator != nil && !g.orchestratorOK {
+		if role, walled := g.fromOrchestrator(r); walled {
+			writeError(w, http.StatusMisdirectedRequest, cluster.RefuseOrchestratorCall(role, g.pattern))
+			return
+		}
 	}
 	if g.refusesSandbox(r) {
 		refuseSandboxRoute(w, r)
@@ -98,14 +101,16 @@ func (g routeGate) Unwrap() http.Handler { return g.next }
 
 // fromOrchestrator reports whether r came from an orchestrator node: over
 // mTLS with a verified certificate whose role is not the data plane's
-// (cluster.OrchestratorPeerRole). Read from the certificate alone: a call
-// with no verified certificate is a token's, and the token rules apply. The
-// node id comes from the certificate too, never the peer-id header, which
-// a caller could set to make mtlsPeer fail and so look like no peer at all.
-func (s *Server) fromOrchestrator(r *http.Request) bool {
+// (cluster.OrchestratorPeerRole), and that role ("" when the certificate
+// names none). Read from the certificate alone: a call with no verified
+// certificate is a token's, and the token rules apply. The node id comes
+// from the certificate too, never the peer-id header, which a caller could
+// set to make mtlsPeer fail and so look like no peer at all.
+func (s *Server) fromOrchestrator(r *http.Request) (string, bool) {
 	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0 {
-		return false
+		return "", false
 	}
 	leaf := r.TLS.PeerCertificates[0]
-	return cluster.OrchestratorPeerRole(s.nodeRole(r, cluster.ExtractPeerNodeID(leaf)))
+	role := s.nodeRole(r, cluster.ExtractPeerNodeID(leaf))
+	return role, cluster.OrchestratorPeerRole(role)
 }

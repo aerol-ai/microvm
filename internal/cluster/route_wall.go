@@ -17,6 +17,7 @@ package cluster
 import (
 	"expvar"
 	"net/http"
+	"sync"
 
 	"github.com/aerol-ai/microvm/internal/routetable"
 )
@@ -26,13 +27,54 @@ import (
 // on a gateway, and SDKs neither retry it nor read it as "not found".
 const OrchestratorCallRefusedMessage = "this node is behind the link and serves orchestrator nodes only their commands; call a gateway"
 
-// orchestratorCallsRefused counts calls the wall refused, on either layer.
-// It moves only in remote mode; any growth is an orchestrator node calling
-// a route it may not, which an honest cell never does.
-var orchestratorCallsRefused = expvar.NewInt("aerolvm_cluster_orchestrator_calls_refused_total")
+// NoRoleCallRefusedMessage is the refusal's text for a certificate that
+// names no role. It is walled like the cell (an unclear role gets the
+// least), but it is most likely one of the customer's own nodes, from an
+// external CA that left the role out, and the fix is on their side
+// (route-wall review P3).
+const NoRoleCallRefusedMessage = "this node is behind the link and takes peer calls only from certificates that name a node role; " +
+	"this one names none (with an external CA, add the aerolvm-role URI)"
 
-// RecordOrchestratorCallRefused counts one refusal.
-func RecordOrchestratorCallRefused() { orchestratorCallsRefused.Add(1) }
+// Wall refusal kinds: the key label of
+// aerolvm_cluster_orchestrator_calls_refused_total.
+const (
+	wallRefusedOrchestrator = "orchestrator"
+	wallRefusedNoRole       = "no_role"
+)
+
+// orchestratorCallsRefused counts calls the wall refused, on either layer,
+// by kind (key) and route (key2: the table row's pattern, never the
+// request's path, so the series stay bounded by the route table). It moves
+// only in remote mode. An orchestrator refusal is a cell calling a route
+// it may not, which an honest cell never does; a no-role refusal is a
+// customer node's certificate without its role.
+var (
+	orchestratorCallsRefused   = expvar.NewMap("aerolvm_cluster_orchestrator_calls_refused_total")
+	orchestratorCallsRefusedMu sync.Mutex
+)
+
+// RefuseOrchestratorCall counts one call the wall refused on route
+// pattern, from a peer whose certificate named role, and returns the
+// refusal's text.
+func RefuseOrchestratorCall(role, pattern string) string {
+	kind, message := wallRefusedOrchestrator, OrchestratorCallRefusedMessage
+	if role == "" {
+		kind, message = wallRefusedNoRole, NoRoleCallRefusedMessage
+	}
+	inner, ok := orchestratorCallsRefused.Get(kind).(*expvar.Map)
+	if !ok {
+		// Two first refusals of one kind must not each Set a map and lose
+		// the other's count.
+		orchestratorCallsRefusedMu.Lock()
+		if inner, ok = orchestratorCallsRefused.Get(kind).(*expvar.Map); !ok {
+			inner = new(expvar.Map)
+			orchestratorCallsRefused.Set(kind, inner)
+		}
+		orchestratorCallsRefusedMu.Unlock()
+	}
+	inner.Add(pattern, 1)
+	return message
+}
 
 // OrchestratorPeerRole reports whether a peer admitted with role is an
 // orchestrator node to the wall: any role but the data plane's.
@@ -84,10 +126,10 @@ func (s *internalServer) walls(w http.ResponseWriter, r *http.Request, pattern s
 	if row, ok := routetable.Lookup(routetable.Internal, pattern); ok && row.Allows(routetable.Orchestrator) {
 		return false
 	}
-	if !OrchestratorPeerRole(ExtractPeerRole(r.TLS.PeerCertificates[0])) {
+	role := ExtractPeerRole(r.TLS.PeerCertificates[0])
+	if !OrchestratorPeerRole(role) {
 		return false
 	}
-	RecordOrchestratorCallRefused()
-	http.Error(w, OrchestratorCallRefusedMessage, http.StatusMisdirectedRequest)
+	http.Error(w, RefuseOrchestratorCall(role, pattern), http.StatusMisdirectedRequest)
 	return true
 }

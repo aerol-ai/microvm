@@ -3,6 +3,7 @@ package api
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"expvar"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -237,8 +238,8 @@ func TestOrchestratorWallOverEveryRoute(t *testing.T) {
 			}
 			for _, req := range sampleRequests(pattern) {
 				req.TLS = orchestratorTLS()
-				if !gate.fromOrchestrator(req) {
-					t.Fatalf("a server's certificate does not read as an orchestrator node")
+				if peerRole, walled := gate.fromOrchestrator(req); !walled || peerRole != controlplane.NodeRoleServer {
+					t.Fatalf("a server's certificate reads as %q, walled %v", peerRole, walled)
 				}
 				if gate.orchestratorOK {
 					allowed++
@@ -246,14 +247,16 @@ func TestOrchestratorWallOverEveryRoute(t *testing.T) {
 				}
 				// The handler underneath would panic on a nil service: a
 				// 421 proves it never ran.
-				before := orchestratorRefusals()
+				before, labelled := orchestratorRefusals(), orchestratorRefusalsOf("orchestrator", pattern)
 				rec := httptest.NewRecorder()
 				gate.ServeHTTP(rec, req)
 				if rec.Code != http.StatusMisdirectedRequest || !strings.Contains(rec.Body.String(), "call a gateway") {
 					t.Errorf("%s node: %s %s from the cell = %d %q, want 421", role, req.Method, req.URL, rec.Code, rec.Body.String())
 				}
-				if orchestratorRefusals()-before != 1 {
-					t.Errorf("%s node: %s %s: the refusal was not counted", role, req.Method, req.URL)
+				// Counted once, under the route's own pattern: the label
+				// set is the route table, never a request's path.
+				if orchestratorRefusals()-before != 1 || orchestratorRefusalsOf("orchestrator", pattern)-labelled != 1 {
+					t.Errorf("%s node: %s %s: the refusal was not counted under %q", role, req.Method, req.URL, pattern)
 				}
 				walled++
 			}
@@ -264,8 +267,37 @@ func TestOrchestratorWallOverEveryRoute(t *testing.T) {
 	}
 }
 
+// orchestratorRefusals is every wall refusal so far, of either kind.
 func orchestratorRefusals() int64 {
-	return ensureExpvarInt("aerolvm_cluster_orchestrator_calls_refused_total").Value()
+	var n int64
+	root, _ := expvar.Get("aerolvm_cluster_orchestrator_calls_refused_total").(*expvar.Map)
+	if root == nil {
+		return 0
+	}
+	root.Do(func(kv expvar.KeyValue) {
+		if inner, ok := kv.Value.(*expvar.Map); ok {
+			inner.Do(func(kv expvar.KeyValue) {
+				if v, ok := kv.Value.(*expvar.Int); ok {
+					n += v.Value()
+				}
+			})
+		}
+	})
+	return n
+}
+
+// orchestratorRefusalsOf is the wall's count for one kind and route.
+func orchestratorRefusalsOf(kind, pattern string) int64 {
+	root, _ := expvar.Get("aerolvm_cluster_orchestrator_calls_refused_total").(*expvar.Map)
+	if root == nil {
+		return 0
+	}
+	if inner, ok := root.Get(kind).(*expvar.Map); ok {
+		if v, ok := inner.Get(pattern).(*expvar.Int); ok {
+			return v.Value()
+		}
+	}
+	return 0
 }
 
 // Who reads as an orchestrator node: only the TLS peer counts, and an
@@ -275,22 +307,24 @@ func TestFromOrchestrator(t *testing.T) {
 	noNodeID := &x509.Certificate{DNSNames: []string{"role:" + controlplane.NodeRoleWorker}}
 	unverified := peerTLSRole("orch-1", controlplane.NodeRoleServer)
 	unverified.VerifiedChains = nil
+	server := controlplane.NodeRoleServer
 	for _, tc := range []struct {
 		name   string
 		tls    *tls.ConnectionState
 		header string
 		want   bool
+		role   string
 	}{
-		{"a server", orchestratorTLS(), "", true},
-		{"a node whose certificate names no role", peerTLSRole("old-1", ""), "", true},
-		{"a worker", peerTLSRole("w-2", controlplane.NodeRoleWorker), "", false},
-		{"a gateway", peerTLSRole("gw-1", controlplane.NodeRoleIngress), "", false},
-		{"no TLS: a token's call on the public listener", nil, "", false},
-		{"a client certificate nobody verified", unverified, "", false},
-		{"a verified certificate with no node id", &tls.ConnectionState{PeerCertificates: []*x509.Certificate{noNodeID}, VerifiedChains: [][]*x509.Certificate{{noNodeID}}}, "", true},
+		{"a server", orchestratorTLS(), "", true, server},
+		{"a node whose certificate names no role", peerTLSRole("old-1", ""), "", true, ""},
+		{"a worker", peerTLSRole("w-2", controlplane.NodeRoleWorker), "", false, controlplane.NodeRoleWorker},
+		{"a gateway", peerTLSRole("gw-1", controlplane.NodeRoleIngress), "", false, controlplane.NodeRoleIngress},
+		{"no TLS: a token's call on the public listener", nil, "", false, ""},
+		{"a client certificate nobody verified", unverified, "", false, ""},
+		{"a verified certificate with no node id", &tls.ConnectionState{PeerCertificates: []*x509.Certificate{noNodeID}, VerifiedChains: [][]*x509.Certificate{{noNodeID}}}, "", true, ""},
 		// The peer-id header disagrees with the certificate: mtlsPeer
 		// fails on it, the wall does not.
-		{"a server naming a worker in the peer-id header", orchestratorTLS(), "w-2", true},
+		{"a server naming a worker in the peer-id header", orchestratorTLS(), "w-2", true, server},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes/sb-1/toolbox/process/execute", nil)
@@ -298,10 +332,42 @@ func TestFromOrchestrator(t *testing.T) {
 			if tc.header != "" {
 				req.Header.Set(cluster.PeerNodeIDHeader, tc.header)
 			}
-			if got := s.fromOrchestrator(req); got != tc.want {
-				t.Fatalf("fromOrchestrator = %v, want %v", got, tc.want)
+			if role, got := s.fromOrchestrator(req); got != tc.want || role != tc.role {
+				t.Fatalf("fromOrchestrator = %q, %v; want %q, %v", role, got, tc.role, tc.want)
 			}
 		})
+	}
+}
+
+// A walled certificate that names no role is most likely one of the
+// customer's own nodes, from an external CA that left the role out: its
+// refusal says so, and counts apart from the cell's (route-wall review
+// P3).
+func TestWallRefusalByRole(t *testing.T) {
+	const exec = "/v1/sandboxes/{id}/toolbox/{path...}"
+	s := NewServer(discardLogger(), nil, nil, nil, remoteNode(config.NodeRoleWorker), "pat-token", nil)
+	gate, ok := registeredRoutes(t, s)[exec].(routeGate)
+	if !ok {
+		t.Fatal("exec is not behind the gate")
+	}
+	for _, tc := range []struct {
+		tls        *tls.ConnectionState
+		kind, text string
+	}{
+		{orchestratorTLS(), "orchestrator", cluster.OrchestratorCallRefusedMessage},
+		{peerTLSRole("w-9", ""), "no_role", cluster.NoRoleCallRefusedMessage},
+	} {
+		before := orchestratorRefusalsOf(tc.kind, exec)
+		req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes/sb-1/toolbox/process/execute", nil)
+		req.TLS = tc.tls
+		rec := httptest.NewRecorder()
+		gate.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMisdirectedRequest || !strings.Contains(rec.Body.String(), tc.text) {
+			t.Fatalf("%s: = %d %s, want 421 %q", tc.kind, rec.Code, rec.Body.String(), tc.text)
+		}
+		if orchestratorRefusalsOf(tc.kind, exec)-before != 1 {
+			t.Fatalf("%s: not counted under %q", tc.kind, exec)
+		}
 	}
 }
 
@@ -348,7 +414,8 @@ func TestOperatorTokenThroughTheCellCannotReachExec(t *testing.T) {
 				before := orchestratorRefusals()
 				rec := httptest.NewRecorder()
 				srv.Handler().ServeHTTP(rec, req)
-				walled := rec.Code == http.StatusMisdirectedRequest && strings.Contains(rec.Body.String(), "call a gateway")
+				walled := rec.Code == http.StatusMisdirectedRequest &&
+					(strings.Contains(rec.Body.String(), cluster.OrchestratorCallRefusedMessage) || strings.Contains(rec.Body.String(), cluster.NoRoleCallRefusedMessage))
 				if walled != tc.walled {
 					t.Fatalf("= %d %s, want walled %v", rec.Code, rec.Body.String(), tc.walled)
 				}
