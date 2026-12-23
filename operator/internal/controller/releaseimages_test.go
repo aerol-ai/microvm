@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -469,7 +470,7 @@ func TestPinRefusesWhatIsNotADigest(t *testing.T) {
 	res := &fakeResolver{tags: map[string]string{}}
 	res.tag(testRegistry, "v0.7.2", "")
 	res.tags[testRegistry+"/aerolvm-edge:v0.7.2"] = "md5:abc"
-	if _, err := (&ImagePins{Resolver: res}).pin(context.Background(), c, "v0.7.2", nil, nil); err == nil || !strings.Contains(err.Error(), "not a sha256 digest") {
+	if _, err := (&ImagePins{Resolver: res}).pin(context.Background(), c, "v0.7.2", nil, nil, false); err == nil || !strings.Contains(err.Error(), "not a sha256 digest") {
 		t.Fatalf("pin = %v", err)
 	}
 }
@@ -483,7 +484,14 @@ func TestRecordUsableAndSameRelease(t *testing.T) {
 	noList := pinnedRecord("v1", "")
 	noList.NoImageList = true
 	ranV1 := testCluster()
-	ranV1.Status.RanBeforePinning = &v1.VersionsSeen{Versions: []string{"v0", "v1"}, Registry: testRegistry}
+	ranV1.Status.RanBeforePinning = &v1.VersionsSeen{Versions: []string{"v0", "v1"}, Registry: testRegistry,
+		Digests: []v1.VersionDigests{{Version: "v1", Digests: maps.Clone(noList.Digests)}}}
+	// v1 ran, but its digests were never saved (review round 3).
+	ranUnsaved := testCluster()
+	ranUnsaved.Status.RanBeforePinning = &v1.VersionsSeen{Versions: []string{"v1"}, Registry: testRegistry}
+	// v1's tag moved: a record of what it names now is not what ran.
+	moved := pinnedRecord("v1", "moved")
+	moved.NoImageList = true
 	ranOther := testCluster()
 	ranOther.Status.RanBeforePinning = &v1.VersionsSeen{Versions: []string{"v0"}, Registry: testRegistry}
 	// v1 ran, but from another registry (review P2-R2).
@@ -506,6 +514,8 @@ func TestRecordUsableAndSameRelease(t *testing.T) {
 		{"no list, another version ran before", noList, ranOther, true, false},
 		{"no list, nothing recorded", noList, testCluster(), true, false},
 		{"no list, ran before from another registry", noList, ranElsewhere, true, false},
+		{"no list, ran before, no digests saved", noList, ranUnsaved, true, false},
+		{"no list, ran before, not the saved digests", moved, ranV1, true, false},
 		// Ran before, but the record does not say its release has no list
 		// (made before a verifier was set): checked like any other.
 		{"unchecked, ran before", whole, ranV1, true, false},

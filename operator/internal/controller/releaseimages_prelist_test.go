@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -192,11 +193,11 @@ func TestRollbackToAPreListReleaseTheClusterRan(t *testing.T) {
 	}
 }
 
-// Review P2-R2: status.ranBeforePinning says a pre-list version runs "by
-// the digests its tags named then". Once the upgrade off it finishes, no
-// node runs it, but its unchecked record stays: a rollback after the old
-// tag moved (the attack the check is about) runs the digests the cluster
-// ran, and never reads the tag again.
+// Review P2-R2, P3s round 3: a pre-list version runs by the digests its
+// tags named while the cluster ran it, saved in ranBeforePinning. Once the
+// upgrade off it finishes, its record goes, but the saved digests stay: a
+// rollback after the old tag moved (the attack the check is about) runs
+// them, and never reads the tag again.
 func TestRollbackToAPreListReleaseUsesTheDigestsItRan(t *testing.T) {
 	c := bootstrapped(testCluster()) // spec.version v0.7.2
 	c.Status.Version = "v0.7.1"      // running: a release with no list
@@ -234,8 +235,8 @@ func TestRollbackToAPreListReleaseUsesTheDigestsItRan(t *testing.T) {
 	if v := pinnedVersions(got, list.Items); slices.Contains(v, "v0.7.1") {
 		t.Fatalf("pinned versions %v still name v0.7.1: the test does not reach the drop", v)
 	}
-	if rec := releaseRecord(got, "v0.7.1"); rec == nil || fmt.Sprint(*rec) != fmt.Sprint(*ran) {
-		t.Fatalf("after the upgrade, v0.7.1's record = %+v, want kept: %+v", rec, *ran)
+	if saved := ranDigests(got, testRegistry, "v0.7.1"); !maps.Equal(saved, ran.Digests) {
+		t.Fatalf("after the upgrade, v0.7.1's saved digests = %v, want the ones it ran: %v", saved, ran.Digests)
 	}
 
 	res.tag(testRegistry, "v0.7.1", "moved") // someone moves the old tag
@@ -304,10 +305,151 @@ func TestAnotherRegistryForAPreListVersionIsRefused(t *testing.T) {
 	}
 }
 
-// What the cluster runs when the operator starts pinning, once: the
-// running version, a rollout's target and each node's last turn, not the
-// spec's alone. Recorded with pullPolicy Never too, so a later policy
-// change cannot add a version; not without pinning.
+// updateCluster edits the cluster's spec, as a helm upgrade does.
+func updateCluster(t *testing.T, cl client.Client, edit func(*v1.AerolCluster)) {
+	t.Helper()
+	var c v1.AerolCluster
+	if err := cl.Get(context.Background(), client.ObjectKey{Namespace: testNS, Name: "prod"}, &c); err != nil {
+		t.Fatal(err)
+	}
+	edit(&c)
+	if err := cl.Update(context.Background(), &c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// finishRollout puts every node on version, as their agents report it,
+// with version as each one's last rollout turn: no node or status field
+// names the version before it any more.
+func finishRollout(t *testing.T, cl client.Client, version string) {
+	t.Helper()
+	serveVersion(t, cl, version)
+	var list v1.AerolNodeList
+	if err := cl.List(context.Background(), &list); err != nil {
+		t.Fatal(err)
+	}
+	for i := range list.Items {
+		n := &list.Items[i]
+		if n.Annotations == nil {
+			n.Annotations = map[string]string{}
+		}
+		n.Annotations[AnnotationAgentVersion] = version
+		if err := cl.Update(context.Background(), n); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Review round 3 (P3): the tags-only path (images.pullPolicy Never, or an
+// operator run with --pin-image-digests=false) clears status.releaseImages.
+// The digests a pre-list version ran by live in ranBeforePinning, which it
+// does not clear: turned back on, a rollback after the old tag moved runs
+// them.
+func TestTagsOnlyForAWhileKeepsTheSavedDigests(t *testing.T) {
+	c := bootstrapped(testCluster()) // spec.version v0.7.2
+	c.Status.Version = "v0.7.1"      // running: a release with no list
+	r, _, cl := clusterRig(t, c)
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.1", "")
+	res.tag(testRegistry, "v0.7.2", "")
+	r.Pins = &ImagePins{Resolver: res, Verifier: &fakeVerifier{noList: map[string]bool{"v0.7.1": true}}}
+	reconcileCluster(t, r)
+	serveVersion(t, cl, "v0.7.1")
+	ran := releaseRecord(reconcileCluster(t, r), "v0.7.1")
+	if ran == nil {
+		t.Fatal("no v0.7.1 record")
+	}
+	finishRollout(t, cl, "v0.7.2")
+	reconcileCluster(t, r)
+
+	updateCluster(t, cl, func(c *v1.AerolCluster) { c.Spec.Images.PullPolicy = corev1.PullNever })
+	if got := reconcileCluster(t, r); len(got.Status.ReleaseImages) != 0 || ranDigests(got, testRegistry, "v0.7.1") == nil {
+		t.Fatalf("tags only: records %v, saved digests %v; want no records, the saved digests kept", got.Status.ReleaseImages, got.Status.RanBeforePinning)
+	}
+	updateCluster(t, cl, func(c *v1.AerolCluster) { c.Spec.Images.PullPolicy = corev1.PullIfNotPresent })
+	reconcileCluster(t, r)
+
+	res.tag(testRegistry, "v0.7.1", "moved")
+	calls := res.count()
+	updateCluster(t, cl, func(c *v1.AerolCluster) { c.Spec.Version = "v0.7.1" })
+	got := reconcileCluster(t, r)
+	rec := releaseRecord(got, "v0.7.1")
+	if rec == nil || !maps.Equal(rec.Digests, ran.Digests) || !r.Pins.recordUsable(got, rec) {
+		t.Fatalf("after a tags-only spell, the rollback to v0.7.1 runs %+v, want the digests the cluster ran: %v", rec, ran.Digests)
+	}
+	if res.count() != calls {
+		t.Fatalf("the rollback read tags again: %v", res.calls[calls:])
+	}
+}
+
+// Review round 3 (P3): a version in ranBeforePinning whose digests were
+// never saved (its first pin failed while it ran, then the cluster moved
+// on) is refused at rollback, with a condition that says why and how to
+// run it anyway. What its tag names by then is never trusted.
+func TestNoSavedDigestsRefusesTheRollback(t *testing.T) {
+	c := bootstrapped(testCluster()) // spec.version v0.7.2
+	c.Status.Version = "v0.7.1"
+	r, _, cl := clusterRig(t, c)
+	res := &fakeResolver{}
+	res.tag(testRegistry, "v0.7.2", "") // v0.7.1's tags cannot be read yet
+	clk := newTestClock()
+	r.Pins = &ImagePins{Resolver: res, Verifier: &fakeVerifier{noList: map[string]bool{"v0.7.1": true}}, Now: clk.now}
+	reconcileCluster(t, r)
+	serveVersion(t, cl, "v0.7.1")
+	got := reconcileCluster(t, r)
+	if releaseRecord(got, "v0.7.1") != nil {
+		t.Fatal("v0.7.1 got a record; the test wants none")
+	}
+	finishRollout(t, cl, "v0.7.2")
+	reconcileCluster(t, r)
+	clk.add(time.Hour) // past any backoff
+
+	res.tag(testRegistry, "v0.7.1", "moved") // readable for the first time now
+	updateCluster(t, cl, func(c *v1.AerolCluster) { c.Spec.Version = "v0.7.1" })
+	got = reconcileCluster(t, r)
+	if rec := releaseRecord(got, "v0.7.1"); rec != nil && r.Pins.recordUsable(got, rec) {
+		t.Fatalf("v0.7.1, never pinned while it ran, is usable unchecked from its tag at rollback time: %s", clusterImage(got, "aerolvm", "v0.7.1"))
+	}
+	if ranDigests(got, testRegistry, "v0.7.1") != nil {
+		t.Fatal("digests saved for v0.7.1 while the cluster did not run it")
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, CondImagesPinned)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "v0.7.1: its release has no image list, and its digests were not saved while the cluster ran it") ||
+		!strings.Contains(cond.Message, "verifyImageSignatures false") {
+		t.Fatalf("condition = %+v", cond)
+	}
+}
+
+// Review round 3 (P2): a brand-new cluster ran nothing. An AerolNode made
+// for it ahead of time (anyone who may write AerolNodes can, with any
+// annotation), plus spec.images.registry, must not give an old version the
+// unchecked exception from that registry.
+func TestNewClusterWithAPlantedNodeGetsNoException(t *testing.T) {
+	c := testCluster() // new: not bootstrapped, no status.version
+	c.Spec.Version = "v0.7.1"
+	c.Spec.Images.Registry = "evil.example/aerol"
+	planted := node("prod-general-zzzzz", v1.RoleWorker, "general", "z-a")
+	planted.Labels = map[string]string{LabelCluster: "prod"}
+	planted.Annotations = map[string]string{AnnotationAgentVersion: "v0.7.1"}
+	r, _, _ := clusterRig(t, c, planted)
+	res := &fakeResolver{}
+	res.tag("evil.example/aerol", "v0.7.1", "evil")
+	r.Pins = &ImagePins{Resolver: res, Verifier: &fakeVerifier{noList: map[string]bool{"v0.7.1": true}}}
+	got := reconcileCluster(t, r)
+	if seen := got.Status.RanBeforePinning; seen == nil || len(seen.Versions) != 0 {
+		t.Fatalf("ranBeforePinning = %+v, want recorded and empty", seen)
+	}
+	if rec := releaseRecord(got, "v0.7.1"); rec != nil && r.Pins.recordUsable(got, rec) {
+		t.Fatalf("a new cluster runs v0.7.1 from evil.example unchecked: %s", clusterImage(got, "aerolvm", "v0.7.1"))
+	}
+}
+
+// What the cluster runs when the operator starts pinning, once, as its
+// status says: the running version, a rollout's target and each node's
+// reported version, not the spec's alone, and never a node's annotation
+// (anyone who may edit AerolNodes sets those). Recorded with pullPolicy
+// Never too, so a later policy change cannot add a version; not without
+// pinning.
 func TestRecordRanBeforePinning(t *testing.T) {
 	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	c := testCluster()
@@ -315,7 +457,8 @@ func TestRecordRanBeforePinning(t *testing.T) {
 	c.Status.Version = "v0.7.1"
 	c.Status.Rollout = &v1.RolloutStatus{Target: "v0.7.2"}
 	n1, n2 := *node("a", v1.RoleWorker, "general", "z-a"), *node("b", v1.RoleServer, "", "z-a")
-	n1.Annotations = map[string]string{AnnotationAgentVersion: "v0.7.0"}
+	n1.Status.Version = "v0.7.0"
+	n2.Annotations = map[string]string{AnnotationAgentVersion: "v0.5.0"}
 	recordRanBeforePinning(c, []v1.AerolNode{n1, n2}, now)
 	want := []string{"v0.7.0", "v0.7.1", "v0.7.2"}
 	if got := c.Status.RanBeforePinning; got == nil || !slices.Equal(got.Versions, want) || got.Registry != testRegistry || !got.Time.Time.Equal(now) {
@@ -331,6 +474,25 @@ func TestRecordRanBeforePinning(t *testing.T) {
 	recordRanBeforePinning(fresh, nil, now)
 	if got := fresh.Status.RanBeforePinning; got == nil || len(got.Versions) != 0 {
 		t.Fatalf("a new cluster: %+v, want recorded and empty", got)
+	}
+	// A cluster that never ran (not bootstrapped, no status.version)
+	// records nothing, whatever its nodes say (review round 3).
+	planted := testCluster()
+	planted.Status.Rollout = &v1.RolloutStatus{Target: "v0.7.2"}
+	pn := *node("p", v1.RoleWorker, "general", "z-a")
+	pn.Status.Version = "v0.7.1"
+	recordRanBeforePinning(planted, []v1.AerolNode{pn}, now)
+	if got := planted.Status.RanBeforePinning; got == nil || len(got.Versions) != 0 {
+		t.Fatalf("a cluster that never ran: %+v, want recorded and empty", got)
+	}
+	// Bootstrapped, though status.version is not set (nodes disagree
+	// mid-rollout): what its status says runs.
+	mid := bootstrapped(testCluster())
+	mn := *node("m", v1.RoleWorker, "general", "z-a")
+	mn.Status.Version = "v0.7.1"
+	recordRanBeforePinning(mid, []v1.AerolNode{mn}, now)
+	if got := mid.Status.RanBeforePinning; got == nil || !slices.Equal(got.Versions, []string{"v0.7.1"}) {
+		t.Fatalf("bootstrapped, nodes on v0.7.1: %+v", got)
 	}
 
 	never := bootstrapped(testCluster())

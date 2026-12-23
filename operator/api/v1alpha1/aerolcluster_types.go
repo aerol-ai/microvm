@@ -365,17 +365,16 @@ type AerolClusterStatus struct {
 	// +optional
 	ReleaseImages []ReleaseImages `json:"releaseImages,omitempty"`
 	// RanBeforePinning are the versions the cluster ran when the operator
-	// first pinned release images: status.version, each node's last
-	// rollout turn, and a rollout's target. The operator writes it once
-	// and never changes it. A version here whose release has no signed
+	// first pinned release images, as its status says: status.version,
+	// each node's status.version, and a rollout's target. Empty for a
+	// cluster that had not run yet. The operator writes the versions once
+	// and never changes them. A version here whose release has no signed
 	// image list (a release from before the list) may still run, from
-	// this registry only, by the digests its tags named then, unchecked:
-	// so the cluster can replace its pods and roll back to it. Those
-	// digests are recorded once (noImageList) and kept after the cluster
-	// moves to another version, so a rollback never reads the tags again.
-	// No other version or registry can, so setting spec.version to an old
-	// release, or spec.images.registry to another registry, does not get
-	// around the check.
+	// this registry only, unchecked, by the digests saved here: so the
+	// cluster can replace its pods and roll back to it. No other version
+	// or registry can, so setting spec.version to an old release, or
+	// spec.images.registry to another registry, does not get around the
+	// check.
 	// +optional
 	RanBeforePinning *VersionsSeen `json:"ranBeforePinning,omitempty"`
 	// PoolDecommission is each worker pool's decommission settings as the
@@ -419,8 +418,8 @@ type ReleaseImages struct {
 	SignatureChecked bool `json:"signatureChecked,omitempty"`
 	// NoImageList says the version's release publishes no signed image
 	// list, so the digests were recorded unchecked. Only a version in
-	// status.ranBeforePinning, in its registry, gets such a record, and it
-	// is kept while that is so.
+	// status.ranBeforePinning, in its registry, gets such a record, with
+	// the digests saved there.
 	// +optional
 	NoImageList bool `json:"noImageList,omitempty"`
 }
@@ -432,8 +431,22 @@ type VersionsSeen struct {
 	Versions []string `json:"versions,omitempty"`
 	// Registry is spec.images.registry then, or the default registry.
 	// +optional
-	Registry string      `json:"registry,omitempty"`
-	Time     metav1.Time `json:"time"`
+	Registry string `json:"registry,omitempty"`
+	// Digests are, for each version above whose release has no image
+	// list, the digests its tags named the first time the operator read
+	// them, while the cluster ran that version. Saved once and never
+	// changed: a rollback, or a pass after a time of running by tag, uses
+	// them and never reads the tags again. A version with none here does
+	// not run unchecked once the cluster no longer runs it.
+	// +optional
+	Digests []VersionDigests `json:"digests,omitempty"`
+	Time    metav1.Time      `json:"time"`
+}
+
+// VersionDigests are one version's release image digests, by image name.
+type VersionDigests struct {
+	Version string            `json:"version"`
+	Digests map[string]string `json:"digests"`
 }
 
 // RolloutStatus mirrors the leader's rollout record.
