@@ -1586,8 +1586,8 @@ jobs:
           echo "Mirrored $(ls dist | wc -l) files to $url"
 
       # install.sh finds "latest" on the mirror by reading aerolvm/latest.txt
-      # (#1051, the download side). It names this tag only when the release
-      # job made it GitHub's latest, and moves only after every file is up and
+      # (#1051, the download side). It names this tag only when mark-latest
+      # made it GitHub's latest, and moves only after every file is up and
       # checked above, so an install that reads it never finds a release half
       # uploaded. Same format as scripts/mirror-sync.sh writes.
       - name: Point the mirror's latest.txt at this release, if it is GitHub's latest
