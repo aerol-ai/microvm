@@ -79,7 +79,7 @@ func (s *Service) IssueSandboxToken(ctx context.Context, sandboxID string, req m
 	if sandbox.Status == models.SandboxStatusDestroyed {
 		return models.SandboxToken{}, fmt.Errorf("%w: sandbox %s", store.ErrNotFound, sandboxID)
 	}
-	if s.cipher == nil {
+	if s.dataRing() == nil {
 		return models.SandboxToken{}, ErrSandboxTokensUnavailable
 	}
 	id, err := sandboxtoken.NewTokenID()
@@ -252,7 +252,9 @@ func (s *Service) signSandboxToken(ctx context.Context, c sandboxtoken.Claims) (
 		return "", c, fmt.Errorf("%w: the server tier did not say which key signs tokens", ErrSandboxTokensUnavailable)
 	}
 	if !mode.on {
-		return sandboxtoken.Sign(s.cipher, c)
+		// Signed and checked on the data side only: gateways and workers
+		// take sandbox traffic, and the data ring's keys sign it.
+		return sandboxtoken.Sign(s.dataRing(), c)
 	}
 	switch cl := s.Cluster().(type) {
 	case serverSigningCluster:

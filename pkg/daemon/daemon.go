@@ -214,7 +214,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		return fmt.Errorf("initialize credential cipher: %w", err)
 	}
 
-	db, err := store.OpenWithSecretCipher(cfg.DBPath, cipher, storeOptions(cfg, logger)...)
+	// The store seals only the customer's data, so a split cell's control
+	// node opens it with no ring at all (internal/service key_rings.go).
+	db, err := store.OpenWithSecretCipher(cfg.DBPath, service.DataRingFor(cfg, cipher), storeOptions(cfg, logger)...)
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
