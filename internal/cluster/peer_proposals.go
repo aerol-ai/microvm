@@ -33,7 +33,8 @@ import (
 //	delete                                 also, from a gateway only, on a
 //	                                       leader that serves remote nodes,
 //	                                       one fenced exactly on a placement
-//	                                       left on a node this leader's deny
+//	                                       this leader holds, after a
+//	                                       barrier, left on a node its deny
 //	                                       set holds (a remote gateway's
 //	                                       DELETE of a sandbox on a deleted
 //	                                       node: abandonedDeleteBound). A
@@ -147,7 +148,7 @@ func (c *Cluster) checkPeerProposal(ctx context.Context, cmd command) (sender, r
 	if peer.nodeID != "" {
 		role = PeerRole(c, peer.nodeID, peer.leaf)
 	}
-	if peerMayPropose(role, peer.nodeID, cmd, leaderProposalState{placementFSM: c.fsm, c: c, now: time.Now()}) {
+	if peerMayPropose(role, peer.nodeID, cmd, leaderProposalState{placementFSM: c.fsm, c: c, now: time.Now(), ctx: ctx}) {
 		return peer.nodeID, role, nil
 	}
 	if role == "" {
@@ -294,6 +295,9 @@ type proposalState interface {
 	// set holds nodeID (abandonedDeleteBound).
 	servesRemoteNodes() bool
 	nodeDeletedForProposal(nodeID string) bool
+	// authoritativeForProposal reports whether the leader is still the
+	// leader and has applied every committed write (abandonedDeleteBound).
+	authoritativeForProposal() bool
 }
 
 func (s leaderProposalState) servesRemoteNodes() bool {
@@ -302,6 +306,17 @@ func (s leaderProposalState) servesRemoteNodes() bool {
 
 func (s leaderProposalState) nodeDeletedForProposal(nodeID string) bool {
 	return s.isNodeDenied(strings.TrimSpace(nodeID))
+}
+
+func (s leaderProposalState) authoritativeForProposal() bool {
+	if s.c == nil {
+		return false
+	}
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.c.awaitAuthoritativeFSM(ctx) == nil
 }
 
 func (s leaderProposalState) proposalNowUnix() int64 {
@@ -325,6 +340,9 @@ type leaderProposalState struct {
 	*placementFSM
 	c   *Cluster
 	now time.Time
+	// ctx bounds a barrier the rule runs (authoritativeForProposal): the
+	// proposing peer's request.
+	ctx context.Context
 }
 
 func (s leaderProposalState) reclaimAdoptable(cur VolumeReclaim, sender string) bool {
@@ -525,11 +543,16 @@ func peerMayPropose(role, sender string, cmd command, st proposalState) bool {
 //     (round 4 R4-1). The leader cannot check the tenant itself.
 //   - Only on a leader that serves remote nodes (a link listener), so a
 //     flat cluster's leader refuses it as before.
-//   - The delete names the lifetime exactly, and when that is the
-//     placement the leader holds now, the leader's own deny set says the
-//     node the placement is left on was deleted: a gateway's word, or its
-//     mirror, counts for nothing. A reservation never qualifies: its
-//     create owns the rollback.
+//   - The delete names the lifetime exactly, and the leader holds that
+//     placement after a barrier: every write committed before this check
+//     is applied (awaitAuthoritativeFSM). Without it, a new leader still
+//     catching up reads a placement it has not applied yet as gone, and a
+//     delete let through then lands on it once applied (round 4 R4-2). A
+//     placement that is gone, or not this fence's, is refused: the
+//     gateway reads again and answers from that (deleteAbandonedPlacement).
+//   - The leader's own deny set says the node the placement is left on was
+//     deleted: a gateway's word, or its mirror, counts for nothing. A
+//     reservation never qualifies: its create owns the rollback.
 //
 // The FSM compares the fence again when it applies, so a placement handed
 // to a live node in between is left alone.
@@ -541,13 +564,12 @@ func abandonedDeleteBound(role string, cmd command, st proposalState) bool {
 	if !cmd.ExpectedOwnerNodeIDSet || inc == "" {
 		return false
 	}
+	if !st.authoritativeForProposal() {
+		return false
+	}
 	p, ok := st.placementForProposal(cmd.SandboxID, false)
 	if !ok || strings.TrimSpace(p.IncarnationID) != inc || strings.TrimSpace(p.OwnerNodeID) != strings.TrimSpace(cmd.ExpectedOwnerNodeID) {
-		// Gone, or not this fence's: the FSM deletes no placement. A gone
-		// one is a retry, which answers as the delete that landed did; the
-		// clean-up a delete of a gone id runs is one a fence on the sender
-		// already gets.
-		return true
+		return false
 	}
 	if p.IsReserved() {
 		return false

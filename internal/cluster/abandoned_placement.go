@@ -163,6 +163,12 @@ func (a *Agent) DeleteAbandonedPlacementViaCell(ctx context.Context, p Placement
 // write) means one more round; on a live node it is
 // ErrPlacementNotAbandoned. A retry after a delete that landed finds it
 // gone and answers nil, as the first did.
+//
+// The cell's leader refuses a gateway's delete of a placement it does not
+// hold, or no longer under that fence (abandonedDeleteBound), where a
+// server's own delete is a no-op. So a refusal is read the same way: gone
+// or another lifetime is nil, an owner value that moved is one more round,
+// and only the same placement keeps the refusal.
 func deleteAbandonedPlacement(ctx context.Context, c Client, p Placement) error {
 	id := strings.TrimSpace(p.SandboxID)
 	inc := strings.TrimSpace(p.IncarnationID)
@@ -173,20 +179,35 @@ func deleteAbandonedPlacement(ctx context.Context, c Client, p Placement) error 
 		if !PlacementAbandoned(c, p) {
 			return fmt.Errorf("%w: %s", ErrPlacementNotAbandoned, id)
 		}
-		if err := c.DeletePlacementExact(ctx, id, p.OwnerNodeID, inc); err != nil {
-			return err
+		refused := c.DeletePlacementExact(ctx, id, p.OwnerNodeID, inc)
+		if refused != nil && !errors.Is(refused, ErrPeerProposalRefused) {
+			return refused
 		}
 		read, err := c.AuthoritativePlacementsByIDs(ctx, []string{id})
 		if err != nil {
+			if refused != nil {
+				return refused
+			}
 			return err
 		}
 		next, ok := read[id]
 		if !ok || strings.TrimSpace(next.IncarnationID) != inc {
 			return nil
 		}
+		if refused != nil && sameAbandonedOwner(p, next) {
+			return refused
+		}
 		p = next
 	}
 	return fmt.Errorf("%w: %s kept changing", ErrPlacementNotAbandoned, id)
+}
+
+// sameAbandonedOwner reports whether a and b name the same owner the same
+// way: a refused delete of b would be refused again.
+func sameAbandonedOwner(a, b Placement) bool {
+	return strings.TrimSpace(a.OwnerNodeID) == strings.TrimSpace(b.OwnerNodeID) &&
+		a.OwnerState == b.OwnerState &&
+		strings.TrimSpace(a.OrphanedOwnerNodeID) == strings.TrimSpace(b.OrphanedOwnerNodeID)
 }
 
 // finishDeletedNodeDelete is evictOwnerPlacements' step for a deleting

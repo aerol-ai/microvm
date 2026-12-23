@@ -119,11 +119,16 @@ type fakeProposalState struct {
 	// set.
 	remote bool
 	denied map[string]bool
+	// stale is a leader whose barrier fails: it cannot prove it is still
+	// the leader with every committed write applied.
+	stale bool
 }
 
 func (f fakeProposalState) servesRemoteNodes() bool { return f.remote }
 
 func (f fakeProposalState) nodeDeletedForProposal(id string) bool { return f.denied[id] }
+
+func (f fakeProposalState) authoritativeForProposal() bool { return !f.stale }
 
 func (f fakeProposalState) reclaimAdoptable(cur VolumeReclaim, _ string) bool {
 	return f.adoptable[cur.key()]
@@ -358,6 +363,8 @@ func TestPeerMayProposeAbandonedDelete(t *testing.T) {
 	}
 	flat := st
 	flat.remote = false
+	stale := st
+	stale.stale = true
 	exact := func(id, owner, inc string) command {
 		return command{Op: opDelete, SandboxID: id, ExpectedOwnerNodeID: owner, ExpectedOwnerNodeIDSet: true, ExpectedIncarnationID: inc}
 	}
@@ -378,9 +385,11 @@ func TestPeerMayProposeAbandonedDelete(t *testing.T) {
 		{"still on the deleted node, from a worker", st, JoinRoleWorker, onDeleted, false},
 		{"orphaned from the deleted node, from a worker", st, JoinRoleWorker, exact("sb-orphan", "", "inc-2"), false},
 		{"its volume reclaims put on another node", st, JoinRoleIngress, reclaimBy("wkr-live"), false},
-		{"a retry after it is gone", st, JoinRoleIngress, exact("sb-gone", "wkr-deleted", "inc-9"), true},
-		{"a fence the placement no longer has", st, JoinRoleIngress, exact("sb-live", "wkr-deleted", "inc-4"), true},
-		{"another lifetime under the id", st, JoinRoleIngress, exact("sb-on-deleted", "wkr-deleted", "inc-old"), true},
+		// Round 4 R4-2: only a placement the leader holds, after a barrier.
+		{"a leader that cannot prove it is caught up", stale, JoinRoleIngress, onDeleted, false},
+		{"a placement the leader does not hold", st, JoinRoleIngress, exact("sb-gone", "wkr-deleted", "inc-9"), false},
+		{"a fence the placement no longer has", st, JoinRoleIngress, exact("sb-live", "wkr-deleted", "inc-4"), false},
+		{"another lifetime under the id", st, JoinRoleIngress, exact("sb-on-deleted", "wkr-deleted", "inc-old"), false},
 		{"on a node that still exists", st, JoinRoleIngress, exact("sb-live", "wkr-live", "inc-4"), false},
 		{"orphaned from a node that only died", st, JoinRoleIngress, exact("sb-died", "", "inc-3"), false},
 		{"a reservation on the deleted node", st, JoinRoleIngress, exact("sb-reserved", "wkr-deleted", "inc-5"), false},
@@ -410,6 +419,11 @@ func TestPeerMayProposeAbandonedDelete(t *testing.T) {
 	if !ls.nodeDeletedForProposal(" wkr-deleted ") || ls.nodeDeletedForProposal("wkr-live") || ls.nodeDeletedForProposal("") ||
 		(leaderProposalState{}).nodeDeletedForProposal("wkr-deleted") {
 		t.Fatal("the leader's deny set is not what the rule reads")
+	}
+	// No Raft, no barrier: not authoritative. A real leader's barrier is
+	// TestRemoteGatewayDeletesAbandonedSandboxThroughTheCell's.
+	if ls.authoritativeForProposal() || (leaderProposalState{}).authoritativeForProposal() {
+		t.Fatal("a leader with no Raft is authoritative")
 	}
 }
 
@@ -444,6 +458,25 @@ func TestWorkerMayNotDeleteAnotherTenantsOrphan(t *testing.T) {
 	flat.remote = false
 	if peerMayPropose(JoinRoleWorker, "wkr-evil", cmd, flat) || peerMayPropose(JoinRoleIngress, "gw-1", cmd, flat) {
 		t.Fatal("a flat leader takes it")
+	}
+}
+
+// Round 4 R4-2, the reviewer's probe kept as a test: a leader that has
+// not applied a placement yet refuses a delete of it, so the delete
+// cannot land on it once it is applied.
+func TestLaggingLeaderRefusesAbandonedDelete(t *testing.T) {
+	c := &Cluster{fsm: newPlacementFSM()}
+	c.cfg.ClusterLinkListenAddr = "0.0.0.0:7443"
+	set := map[string]bool{"wkr-live": true}
+	c.fsm.deniedSet.Store(&set)
+	cmd := command{Op: opDelete, SandboxID: "sb-live", ExpectedOwnerNodeID: "wkr-live", ExpectedOwnerNodeIDSet: true, ExpectedIncarnationID: "inc-live"}
+	if peerMayPropose(JoinRoleIngress, "gw-1", cmd, leaderProposalState{placementFSM: c.fsm, c: c, now: time.Now()}) {
+		t.Fatal("a leader with no barrier took the delete")
+	}
+	// Caught up but without the placement: still refused.
+	st := fakeProposalState{remote: true, denied: map[string]bool{"wkr-live": true}}
+	if peerMayPropose(JoinRoleIngress, "gw-1", cmd, st) {
+		t.Fatal("a leader that does not hold the placement took the delete")
 	}
 }
 
