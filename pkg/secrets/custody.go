@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,6 +11,8 @@ import (
 	"io"
 	"os"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/ringwire"
 )
 
 // Server-key custody (plans/customer-key-custody.md §3). With custody
@@ -29,7 +30,7 @@ const WrappedKeyFormat = 1
 // serverKeyCheckLabel keys the check HMAC; serverKeyWrapContext is the
 // encryption context of every server-key wrap, so a server-key wrap cannot be
 // swapped with a row DEK.
-const serverKeyCheckLabel = "aerolvm-server-key-check/v1"
+const serverKeyCheckLabel = ringwire.CheckLabel
 
 func serverKeyWrapContext() map[string]string {
 	return map[string]string{"aerolvm.purpose": "server-key", "aerolvm.format": "1"}
@@ -58,10 +59,31 @@ type WrappedKeyFile struct {
 // "vault:v3", "p11:<label>", or "" when the backend does not say.
 func (f WrappedKeyFile) KeyVersion() string { return WrappedKeyVersion(f.Wrapped) }
 
-func serverKeyCheck(key []byte) []byte {
-	m := hmac.New(sha256.New, key)
-	m.Write([]byte(serverKeyCheckLabel))
-	return m.Sum(nil)[:16]
+// Fingerprint names the ring the file holds, the same through a rewrap and
+// a key rotation (pkg/ringwire): what the operator records for a remote
+// cell's data ring.
+func (f WrappedKeyFile) Fingerprint() string {
+	return ringwire.Fingerprint(sortedEntries(f.Entries())[0].Check)
+}
+
+func serverKeyCheck(key []byte) []byte { return ringwire.KeyCheck(key) }
+
+// CheckWrappedKeyFile is a wrapped server-key file as a check before
+// anything is spent on it (a remote join's single-use token, the boot's
+// config check) sees it: a regular file, mode 0600 or 0400, that
+// ReadWrappedKeyFile takes. It does not unwrap: that needs the key store.
+func CheckWrappedKeyFile(path string) (WrappedKeyFile, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return WrappedKeyFile{}, err
+	}
+	if !st.Mode().IsRegular() {
+		return WrappedKeyFile{}, fmt.Errorf("wrapped server key %s is not a regular file", path)
+	}
+	if p := st.Mode().Perm(); p != 0o600 && p != 0o400 {
+		return WrappedKeyFile{}, fmt.Errorf("wrapped server key %s has mode %04o; it must be 0600 or 0400", path, p)
+	}
+	return ReadWrappedKeyFile(path)
 }
 
 // NewServerKey returns 32 fresh random bytes.

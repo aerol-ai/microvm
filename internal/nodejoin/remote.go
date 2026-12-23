@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/secrets"
 )
 
 // Remote joins (plans/managed-sandbox-plane.md Phase 1 item 5). A BYOC
@@ -103,11 +105,18 @@ func dataRingCheck(env nodeEnv) Check {
 	}
 	wrapped := env.wrappedKeyPath()
 	fix := "make the data ring once with the customer's key store settings: sandboxd key wrap --generate --seed; then give the same wrapped file to every gateway and worker, with SB_CREDENTIAL_KEY_CUSTODY=wrapped"
-	switch {
-	case !strings.EqualFold(env.get("SB_CREDENTIAL_KEY_CUSTODY"), "wrapped"):
+	if !strings.EqualFold(env.get("SB_CREDENTIAL_KEY_CUSTODY"), "wrapped") {
 		c.Status, c.Detail, c.Fix = StatusFail, "a remote node's join answer carries no key ring, and this node's key is not wrapped (SB_CREDENTIAL_KEY_CUSTODY)", fix
-	case !fileExistsAt(wrapped):
+		return c
+	}
+	// The file sandboxd will read, checked as its boot checks it, before
+	// the single-use token is spent (Phase 4a review P3-1).
+	_, err := secrets.CheckWrappedKeyFile(wrapped)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
 		c.Status, c.Detail, c.Fix = StatusFail, "a remote node's join answer carries no key ring, and this node has no wrapped data ring at "+wrapped, fix
+	case err != nil:
+		c.Status, c.Detail, c.Fix = StatusFail, "this node's wrapped data ring cannot be used: "+err.Error(), "copy the data ring made with sandboxd key wrap --generate --seed again, unchanged, as a regular file with mode 0600"
 	default:
 		c.Detail = "the data plane's own ring, wrapped by " + env.get("SB_SECRET_PROVIDER") + ", at " + wrapped
 	}

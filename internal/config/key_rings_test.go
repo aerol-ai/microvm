@@ -73,7 +73,7 @@ func TestCheckDataRing(t *testing.T) {
 	if err := checkClusterCredentialKey(remote); err == nil || !strings.Contains(err.Error(), "wrapped data ring at "+wrapped) {
 		t.Fatalf("remote node with no wrapped file = %v", err)
 	}
-	if err := os.WriteFile(wrapped, []byte("{}"), 0o600); err != nil {
+	if err := os.WriteFile(wrapped, []byte(testWrappedRing), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := checkClusterCredentialKey(remote); err != nil {
@@ -83,6 +83,36 @@ func TestCheckDataRing(t *testing.T) {
 	if err := checkClusterCredentialKey(remote); err == nil || !strings.Contains(err.Error(), "stat ") {
 		t.Fatalf("unreadable wrapped path = %v", err)
 	}
+	// What sandboxd would refuse at boot is refused here, by the same
+	// check (Phase 4a review P3-1): not only a missing file.
+	for name, tc := range map[string]struct {
+		body string
+		mode os.FileMode
+		want string
+	}{
+		"not a ring":   {`{"format":1}`, 0o600, "missing its wrapped key"},
+		"empty json":   {"{}", 0o600, "has format 0"},
+		"garbage":      {"not a wrapped ring", 0o600, "not valid JSON"},
+		"others read":  {testWrappedRing, 0o644, "mode 0644"},
+		"owner only r": {testWrappedRing, 0o400, ""},
+	} {
+		p := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
+		if err := os.WriteFile(p, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, tc.mode); err != nil {
+			t.Fatal(err)
+		}
+		remote.CredentialKeyWrappedPath = p
+		err := checkClusterCredentialKey(remote)
+		if (tc.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: %v, want %q", name, err, tc.want)
+		}
+	}
+	remote.CredentialKeyWrappedPath = dir
+	if err := checkClusterCredentialKey(remote); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("a directory as the data ring = %v", err)
+	}
 	// Before loadLinkConfig sets the field, Load's check reads the env.
 	t.Setenv("SB_CLUSTER_ORCHESTRATOR", "remote")
 	if err := checkClusterCredentialKey(flat); err == nil || !strings.Contains(err.Error(), "needs SB_CREDENTIAL_KEY_CUSTODY=wrapped") {
@@ -90,12 +120,16 @@ func TestCheckDataRing(t *testing.T) {
 	}
 }
 
+// testWrappedRing is a wrapped data ring's shape: Load checks the file,
+// and only openServerKey unwraps it.
+const testWrappedRing = `{"format":1,"provider":"awskms","wrapped":"YQ==","check":"AAAAAAAAAAAAAAAAAAAAAA=="}`
+
 // setDataRingEnv gives a remote node a wrapped data ring: an awskms key
-// store and a wrapped file (Load only checks that it is there).
+// store and a wrapped file.
 func setDataRingEnv(t *testing.T) string {
 	t.Helper()
 	wrapped := filepath.Join(t.TempDir(), "cred.key.wrapped")
-	if err := os.WriteFile(wrapped, []byte("{}"), 0o600); err != nil {
+	if err := os.WriteFile(wrapped, []byte(testWrappedRing), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("SB_CREDENTIAL_ENCRYPTION_KEY", "")

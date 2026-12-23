@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+
+	"github.com/aerol-ai/microvm/pkg/secrets"
 )
 
 // Two key rings (plans/managed-sandbox-plane.md Phase 4a, D6).
@@ -128,11 +130,14 @@ func checkDataRing(cfg Config) error {
 	if cfg.CredentialKeyCustody != "wrapped" {
 		return errDataRingNotWrapped
 	}
-	if _, err := os.Stat(cfg.CredentialKeyWrappedPath); err != nil {
+	// The whole file check, not a stat: a directory, a file others can
+	// read or one that is not a ring would pass a stat here and stop the
+	// boot later in openServerKey (Phase 4a review P3-1).
+	if _, err := secrets.CheckWrappedKeyFile(cfg.CredentialKeyWrappedPath); err != nil {
 		if os.IsNotExist(err) {
 			return fmt.Errorf("SB_CLUSTER_ORCHESTRATOR=remote needs this data plane's wrapped data ring at %s (SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH): the orchestrator never sends a key ring, so every gateway and worker gets the same wrapped file from the customer's side (set SB_CLUSTER_INSECURE_CREDENTIALS=true to opt out, for a lab only)", cfg.CredentialKeyWrappedPath)
 		}
-		return fmt.Errorf("stat %s: %w", cfg.CredentialKeyWrappedPath, err)
+		return fmt.Errorf("SB_CLUSTER_ORCHESTRATOR=remote: the wrapped data ring at %s cannot be used: %w", cfg.CredentialKeyWrappedPath, err)
 	}
 	return nil
 }

@@ -18,6 +18,10 @@ import (
 // not the fake orchestrator's.
 const dataPlaneKey = "ZGF0YS1wbGFuZS1rZXktMQ=="
 
+// testWrappedRing is a wrapped data ring's shape: the join checks the file,
+// and only sandboxd's boot unwraps it.
+const testWrappedRing = `{"format":1,"provider":"awskms","wrapped":"YQ==","check":"AAAAAAAAAAAAAAAAAAAAAA=="}`
+
 // remoteRig is a joinRig whose orchestrator answers remote joins and, once
 // sandboxd restarts, lists the node through a gateway: the node itself and
 // an orchestrator node. The node has its data plane's wrapped data ring,
@@ -32,7 +36,7 @@ func remoteRig(t *testing.T) *joinRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mustWrite(t, env["SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH"], "{}")
+	mustWrite(t, env["SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH"], testWrappedRing)
 	f, _ := os.OpenFile(r.paths.EnvFile, os.O_APPEND|os.O_WRONLY, 0)
 	_, _ = f.WriteString("SB_SECRET_PROVIDER=awskms\nSB_SECRET_AWS_KMS_KEY_ID=alias/customer-data-ring\nSB_CREDENTIAL_KEY_CUSTODY=wrapped\n")
 	_ = f.Close()
@@ -131,6 +135,28 @@ func TestJoinRemoteNeedsItsDataRing(t *testing.T) {
 		_, _ = f.WriteString("SB_CREDENTIAL_KEY_CUSTODY=file\n")
 		_ = f.Close()
 	}
+	// What sandboxd would refuse at boot stops the join before the token
+	// is spent (Phase 4a review P3-1), not only a missing file.
+	ring := func(body string, mode os.FileMode) func(*joinRig) {
+		return func(r *joinRig) {
+			env, _ := readEnvFile(r.paths.EnvFile)
+			p := env["SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH"]
+			mustWrite(t, p, body)
+			if err := os.Chmod(p, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	dirRing := func(r *joinRig) {
+		env, _ := readEnvFile(r.paths.EnvFile)
+		p := env["SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH"]
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, tc := range []struct {
 		name  string
 		setup func(*joinRig)
@@ -138,6 +164,10 @@ func TestJoinRemoteNeedsItsDataRing(t *testing.T) {
 	}{
 		{"no wrapped file", noRing, "no wrapped data ring at"},
 		{"custody not wrapped", notWrapped, "this node's key is not wrapped"},
+		{"empty file", ring("", 0o600), "cannot be used"},
+		{"not a ring", ring("garbage", 0o600), "not valid JSON"},
+		{"others can read it", ring(testWrappedRing, 0o644), "mode 0644"},
+		{"a directory", dirRing, "not a regular file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := remoteRig(t)
@@ -183,7 +213,7 @@ func assertKeptDataRing(t *testing.T, r *joinRig) {
 	if exists(base["SB_CREDENTIAL_ENCRYPTION_KEY_PATH"]) {
 		t.Fatal("a remote join installed the orchestrator's key")
 	}
-	if readFile(t, base["SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH"]) != "{}" {
+	if readFile(t, base["SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH"]) != testWrappedRing {
 		t.Fatal("a remote join replaced the node's wrapped data ring")
 	}
 }
