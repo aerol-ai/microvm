@@ -3,12 +3,15 @@ package controller
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,9 +39,10 @@ import (
 //	                                   no: condition, node Secrets unchanged
 
 const (
-	// AnnotationAcceptDataRing names a new ring's fingerprint, to let a
-	// started cell move to it. What the old ring sealed stops opening, so
-	// it is for a ring that is lost or must not be used again.
+	// AnnotationAcceptDataRing names a ring the state model refuses
+	// (acceptName: its fingerprint and key set), to let a started cell
+	// take it anyway, once. What the ring cannot open stops opening, so it
+	// is for a ring that is lost or must not be used again.
 	AnnotationAcceptDataRing = "aerolvm.io/accept-data-ring"
 	// VaultTokenKey is the key of dataRing.vaultTokenSecret.
 	VaultTokenKey = "token"
@@ -166,7 +170,7 @@ func (r *ClusterReconciler) readDataRing(ctx context.Context, c *v1.AerolCluster
 		ring[nodeVaultTokenKey] = tok[VaultTokenKey]
 	}
 	return dataRingSource{
-		id:       v1.DataRingStatus{Kind: ringWrapped, Fingerprint: id.Fingerprint, WrappingKey: id.WrappingKey()},
+		id:       ringStatus(ringWrapped, id),
 		ring:     ring,
 		keyStore: keyStore,
 	}, nil
@@ -199,7 +203,7 @@ func (r *ClusterReconciler) readLabRing(ctx context.Context, c *v1.AerolCluster)
 		return dataRingSource{}, refuseRing("NoDataRing", "secret %s's %q is not a 32-byte key in base64", DataRingSecret(c.Name), DataRingKey)
 	}
 	return dataRingSource{
-		id:   v1.DataRingStatus{Kind: ringInsecure, Fingerprint: ringwire.PlainFingerprint(raw)},
+		id:   labRingStatus(raw),
 		ring: map[string][]byte{DataRingKey: key},
 	}, nil
 }
@@ -269,25 +273,123 @@ func ringStarted(c *v1.AerolCluster, nodes []v1.AerolNode) bool {
 	return meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped) || len(nodes) > 0
 }
 
-// checkRingChange says whether cur may replace the ring the cell
-// recorded. Before the start, anything goes: no node holds a ring yet.
-// After it, only the same ring (a rewrap or a key rotation keeps the
-// fingerprint), or a new one the annotation names; never the lab's plain
-// ring in place of a wrapped one.
-func checkRingChange(c *v1.AerolCluster, cur v1.DataRingStatus, started bool) *ringRefusal {
-	rec := recordedRing(c)
-	switch {
-	case rec == nil || !started:
-		return nil
-	case rec.Kind == ringWrapped && cur.Kind == ringInsecure:
-		return refuseRing("RingChanged", "the cell started with a wrapped data ring, and never moves to the lab's plain ring: the gateways and workers keep the ring they have; put orchestrator.remote.dataRing back")
-	case rec.Kind == cur.Kind && (rec.Fingerprint == "" || rec.Fingerprint == cur.Fingerprint):
-		return nil
-	case cur.Fingerprint != "" && c.Annotations[AnnotationAcceptDataRing] == cur.Fingerprint:
-		return nil
+// ringStatus is status.dataRing for a ring file's identity.
+func ringStatus(kind string, id ringwire.Identity) v1.DataRingStatus {
+	keys := make([]v1.DataRingKey, 0, len(id.Keys))
+	for _, k := range id.Keys {
+		keys = append(keys, v1.DataRingKey{ID: int64(k.ID), State: k.State, Check: hex.EncodeToString(k.Check)})
 	}
-	return refuseRing("RingChanged", "the cell started on the %s data ring %s, and its Secret now holds the %s ring %s: a different ring cannot open what the cell sealed, so the gateways and workers keep the ring they have. Put the cell's own ring back; or, to replace it and lose what the old ring sealed, set the annotation %s: %q",
-		ringWords(rec.Kind), orUnknown(rec.Fingerprint), ringWords(cur.Kind), cur.Fingerprint, AnnotationAcceptDataRing, cur.Fingerprint)
+	return v1.DataRingStatus{Kind: kind, Fingerprint: id.Fingerprint, WrappingKey: id.WrappingKey(), Keys: keys, CurrentKey: int64(id.Current)}
+}
+
+// labRingStatus is status.dataRing for a lab's plain ring: one key.
+func labRingStatus(key []byte) v1.DataRingStatus {
+	return ringStatus(ringInsecure, ringwire.Identity{Fingerprint: ringwire.PlainFingerprint(key), Keys: ringwire.PlainKeys(key)})
+}
+
+// ringKeys reads status.dataRing's keys back; false when there are none,
+// or when one does not read (a status edited by hand).
+func ringKeys(st *v1.DataRingStatus) ([]ringwire.Key, bool) {
+	if st == nil || len(st.Keys) == 0 {
+		return nil, false
+	}
+	keys := make([]ringwire.Key, 0, len(st.Keys))
+	for _, k := range st.Keys {
+		check, err := hex.DecodeString(k.Check)
+		if err != nil || len(check) != 16 || k.ID < 0 || k.ID > math.MaxUint32 {
+			return nil, false
+		}
+		keys = append(keys, ringwire.Key{ID: uint32(k.ID), State: k.State, Check: check})
+	}
+	return keys, true
+}
+
+// acceptName is what AnnotationAcceptDataRing says to let a ring in: its
+// fingerprint and its key set. The fingerprint alone would not do: a copy
+// from before a rotation has the same one, and an annotation left on the
+// cell would let every such copy through.
+func acceptName(st v1.DataRingStatus) string {
+	keys, _ := ringKeys(&st)
+	return st.Fingerprint + "/" + ringwire.KeySetName(keys)
+}
+
+// ringEvent is an event a data ring change raises once it is recorded.
+type ringEvent struct{ typ, reason, msg string }
+
+// decideRing says what becomes of status.dataRing when the customer's side
+// holds cur: the record to keep and what to say, or a refusal. rec is the
+// record (nil: none); started says whether a node may hold it.
+//
+// Before the start, anything goes: no node holds a ring yet. After it, the
+// ring must be a later state of the recorded one (ringwire.Follow: the
+// same key under each id, the current key's id never lower, a retired key
+// never back), so a stage, a promote, a retire and a rewrap go through,
+// and a copy from before any of them does not (#1955 review R2-P2-1). A
+// record with no key list, or none at all, lets nothing through. The lab's
+// plain ring never replaces a wrapped one. Everything else is refused,
+// unless AnnotationAcceptDataRing names cur exactly, once.
+func decideRing(c *v1.AerolCluster, rec *v1.DataRingStatus, cur v1.DataRingStatus, started bool) (v1.DataRingStatus, []ringEvent, *ringRefusal) {
+	accept := c.Annotations[AnnotationAcceptDataRing]
+	if !started {
+		var events []ringEvent
+		if rec != nil && rec.Fingerprint != "" && rec.Fingerprint != cur.Fingerprint {
+			events = append(events, ringEvent{corev1.EventTypeWarning, "DataRingReplaced", fmt.Sprintf("the data ring is now %s (was %s); no node held the old one", cur.Fingerprint, rec.Fingerprint)})
+		}
+		return cur, events, nil
+	}
+	override := func(f *ringRefusal) (v1.DataRingStatus, []ringEvent, *ringRefusal) {
+		name := acceptName(cur)
+		if accept != name || (rec != nil && rec.AcceptedOverride == name) {
+			f.why += fmt.Sprintf(". The gateways and workers keep the ring they have. To give them this ring anyway, and lose what it cannot open, set the annotation %s: %q", AnnotationAcceptDataRing, name)
+			if rec != nil && rec.AcceptedOverride == name {
+				f.why += " (that value was used once already: take the annotation off, then put it back)"
+			}
+			return v1.DataRingStatus{}, nil, f
+		}
+		next := cur
+		next.AcceptedOverride = name
+		return next, []ringEvent{{corev1.EventTypeWarning, "DataRingOverride", fmt.Sprintf("the annotation %s let the data ring %s in: %s", AnnotationAcceptDataRing, name, f.why)}}, nil
+	}
+	switch {
+	case rec == nil:
+		return override(refuseRing("RingUnknown", "the cell has started, and neither status.dataRing nor the nodes' own Secret %s says which data ring they hold", NodeDataRingSecret(c.Name)))
+	case rec.Kind == ringWrapped && cur.Kind == ringInsecure:
+		return v1.DataRingStatus{}, nil, refuseWrappedToLab()
+	case rec.Kind != cur.Kind:
+		return override(refuseRing("RingChanged", "the cell started on the %s data ring %s, and its Secret now holds the %s ring %s: a different ring cannot open what the cell sealed", ringWords(rec.Kind), orUnknown(rec.Fingerprint), ringWords(cur.Kind), cur.Fingerprint))
+	}
+	from, ok := ringKeys(rec)
+	if !ok {
+		return override(refuseRing("RingUnknown", "status.dataRing names the ring %s but not its keys, and the nodes' own Secret %s does not confirm it", orUnknown(rec.Fingerprint), NodeDataRingSecret(c.Name)))
+	}
+	to, _ := ringKeys(&cur)
+	step, keys, err := ringwire.Follow(from, to)
+	if err != nil {
+		return override(refuseRing("RingChanged", "the cell's data ring %s is at key %d, and its Secret now holds %s at key %d, which is not a later state of it (%v)", rec.Fingerprint, rec.CurrentKey, cur.Fingerprint, cur.CurrentKey, err))
+	}
+	next := ringStatus(cur.Kind, ringwire.Identity{Keys: keys, Current: uint32(cur.CurrentKey)})
+	// The ring's own name: a step never moves it (new keys go above the
+	// first), though a file that leaves its first key out has another.
+	next.Fingerprint, next.WrappingKey = rec.Fingerprint, cur.WrappingKey
+	if accept != "" {
+		next.AcceptedOverride = rec.AcceptedOverride
+	}
+	var events []ringEvent
+	if len(step.Staged) > 0 || step.Promoted {
+		events = append(events, ringEvent{corev1.EventTypeNormal, "DataRingRotated", fmt.Sprintf("the data ring %s: keys %v staged, key %d current", next.Fingerprint, step.Staged, next.CurrentKey)})
+	}
+	if len(step.Retired) > 0 {
+		events = append(events, ringEvent{corev1.EventTypeNormal, "DataRingKeyRetired", fmt.Sprintf("the data ring %s: keys %v retired; the gateways and workers no longer hold them, and anything still sealed with them stops opening", next.Fingerprint, step.Retired)})
+	}
+	if rec.WrappingKey != next.WrappingKey {
+		events = append(events, ringEvent{corev1.EventTypeNormal, "DataRingRewrapped", fmt.Sprintf("the data ring is now wrapped under %s (was %s)", next.WrappingKey, rec.WrappingKey)})
+	}
+	return next, events, nil
+}
+
+// refuseWrappedToLab: never, not even with the annotation.
+func refuseWrappedToLab() *ringRefusal {
+	return refuseRing("RingChanged", "the cell started with a wrapped data ring, and never moves to the lab's plain ring: the gateways and workers keep the ring they have; put orchestrator.remote.dataRing back")
 }
 
 func ringWords(kind string) string {
@@ -304,9 +406,42 @@ func orUnknown(s string) string {
 	return s
 }
 
+// nodeRingRecord is status.dataRing rebuilt from the ring the nodes were
+// given, the operator's own <cell>-node-data-ring in the cell's namespace,
+// for a record that is lost (a restore of the cell without its status) or
+// has no key list (written before there was one). nil when there is none
+// to trust: then decideRing lets no ring through until an admin names one.
+func (r *ClusterReconciler) nodeRingRecord(ctx context.Context, c *v1.AerolCluster) (*v1.DataRingStatus, error) {
+	var s corev1.Secret
+	err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: NodeDataRingSecret(c.Name)}, &s)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !ownedCopy(&s, c, c.Namespace+"/"+c.Name) {
+		return nil, nil
+	}
+	if raw := s.Data[WrappedDataRingKey]; len(raw) > 0 {
+		id, err := ringwire.Parse(raw)
+		if err != nil {
+			return nil, nil
+		}
+		st := ringStatus(ringWrapped, id)
+		return &st, nil
+	}
+	key, err := base64.StdEncoding.DecodeString(string(s.Data[DataRingKey]))
+	if err != nil || len(key) != 32 {
+		return nil, nil
+	}
+	st := labRingStatus(key)
+	return &st, nil
+}
+
 // syncDataRing gives a remote cell's nodes their data ring: it records
 // the ring before any node gets it, and fills the node Secrets only with
-// that ring. A *ringRefusal says why it did not.
+// a ring decideRing lets through. A *ringRefusal says why it did not.
 func (r *ClusterReconciler) syncDataRing(ctx context.Context, c *v1.AerolCluster, nodes []v1.AerolNode) error {
 	// A record the DataRing condition alone holds moves into the status
 	// first: a refusal below sets that condition False, and the record
@@ -317,32 +452,46 @@ func (r *ClusterReconciler) syncDataRing(ctx context.Context, c *v1.AerolCluster
 	started := ringStarted(c, nodes)
 	// The kind first, from the spec: a refused move to the lab ring makes
 	// no lab ring and reads none.
-	if rec := c.Status.DataRing; rec != nil && rec.Kind == ringWrapped && remoteOrchestrator(c).DataRing == nil {
-		if f := checkRingChange(c, v1.DataRingStatus{Kind: ringInsecure}, started); f != nil {
-			return f
+	if rec := c.Status.DataRing; started && rec != nil && rec.Kind == ringWrapped && remoteOrchestrator(c).DataRing == nil {
+		return refuseWrappedToLab()
+	}
+	// A record lost, or with no key list: rebuilt from what the nodes
+	// hold, if that is the same ring the record names.
+	if rec := c.Status.DataRing; started && (rec == nil || len(rec.Keys) == 0) {
+		got, err := r.nodeRingRecord(ctx, c)
+		if err != nil {
+			return err
 		}
+		if got != nil && (rec == nil || (rec.Kind == got.Kind && (rec.Fingerprint == "" || rec.Fingerprint == got.Fingerprint))) {
+			if rec != nil {
+				got.AcceptedOverride = rec.AcceptedOverride
+			}
+			r.event(c, corev1.EventTypeNormal, "DataRingRecordRebuilt", fmt.Sprintf("status.dataRing had no key list; rebuilt from the nodes' Secret %s: the ring %s at key %d", NodeDataRingSecret(c.Name), got.Fingerprint, got.CurrentKey))
+			c.Status.DataRing = got
+		}
+	}
+	// An override is used once, and forgotten once its annotation is gone.
+	if rec := c.Status.DataRing; rec != nil && rec.AcceptedOverride != "" && c.Annotations[AnnotationAcceptDataRing] == "" {
+		rec.AcceptedOverride = ""
 	}
 	src, err := r.readDataRing(ctx, c)
 	if err != nil {
 		return err
 	}
-	if f := checkRingChange(c, src.id, started); f != nil {
+	next, events, f := decideRing(c, c.Status.DataRing, src.id, started)
+	if f != nil {
 		return f
 	}
-	if rec := c.Status.DataRing; rec == nil || *rec != src.id {
-		switch {
-		case rec != nil && rec.Fingerprint != src.id.Fingerprint:
-			r.event(c, corev1.EventTypeWarning, "DataRingReplaced", fmt.Sprintf("the data ring is now %s (was %s)", src.id.Fingerprint, rec.Fingerprint))
-		case rec != nil && rec.WrappingKey != src.id.WrappingKey:
-			r.event(c, corev1.EventTypeNormal, "DataRingRewrapped", fmt.Sprintf("the data ring is now wrapped under %s (was %s)", src.id.WrappingKey, rec.WrappingKey))
-		}
-		id := src.id
-		c.Status.DataRing = &id
+	if rec := c.Status.DataRing; rec == nil || !apiequality.Semantic.DeepEqual(*rec, next) {
+		c.Status.DataRing = &next
 		// Recorded before any node Secret has it: a pod never holds a
 		// ring the cell has not recorded.
 		if err := r.Status().Update(ctx, c); err != nil {
 			return err
 		}
+	}
+	for _, e := range events {
+		r.event(c, e.typ, e.reason, e.msg)
 	}
 	for _, ns := range r.nodeNamespaces(c) {
 		if err := r.writeNodeSecret(ctx, c, ns, NodeDataRingSecret(c.Name), src.ring); err != nil {

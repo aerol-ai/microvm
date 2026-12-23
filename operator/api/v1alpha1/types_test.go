@@ -32,7 +32,7 @@ func TestDeepCopies(t *testing.T) {
 				ControlOnly: &ControlOnlySpec{LinkEndpoints: []string{"link:443"}, LinkService: GatewayServiceSpec{Annotations: map[string]string{"a": "b"}}},
 			},
 		},
-		Status: AerolClusterStatus{Rollout: &RolloutStatus{ID: "r"}, DataRing: &DataRingStatus{Kind: "Wrapped", Fingerprint: "f"}, Conditions: []metav1.Condition{{Type: "Ready"}},
+		Status: AerolClusterStatus{Rollout: &RolloutStatus{ID: "r"}, DataRing: &DataRingStatus{Kind: "Wrapped", Fingerprint: "f", Keys: []DataRingKey{{ID: 0, State: "current", Check: "c"}}}, Conditions: []metav1.Condition{{Type: "Ready"}},
 			ReleaseImages:    []ReleaseImages{{Version: "v1.0.0", Registry: "r", Digests: map[string]string{"aerolvm": "sha256:a"}}},
 			RanBeforePinning: &VersionsSeen{Versions: []string{"v0.9.0"}, Digests: []VersionDigests{{Version: "v0.9.0", Digests: map[string]string{"aerolvm": "sha256:b"}}}}},
 	}

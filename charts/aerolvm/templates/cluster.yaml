@@ -20,6 +20,15 @@ that works is this cell's admin token, which must never leave it. */}}
 {{- if and $sharedRing (not $controlOnly) }}
 {{- fail "cluster.orchestrator.controlOnly.insecureSharedRing is for a control-only cell: set controlOnly.enabled, or leave it false" }}
 {{- end }}
+{{- /* Both lab ring switches are refused by sandboxd in enterprise mode at
+start, so every pod would crash-loop: refused here instead. */}}
+{{- $enterprise := (.Values.enterprise | default dict).enabled }}
+{{- if and $enterprise $sharedRing }}
+{{- fail "cluster.orchestrator.controlOnly.insecureSharedRing is a lab switch, and enterprise mode refuses it at start: every server would crash-loop. Leave it false, or turn enterprise.enabled off for the lab" }}
+{{- end }}
+{{- if and $enterprise $isRemote $remote.insecureDataRing }}
+{{- fail "cluster.orchestrator.remote.insecureDataRing is a lab switch, and enterprise mode refuses it at start: every gateway and worker would crash-loop. Use dataRing with your key store, or turn enterprise.enabled off for the lab" }}
+{{- end }}
 {{- if $isRemote }}
 {{- if not $remote.joinURL }}
 {{- fail "cluster.orchestrator.remote needs joinURL, the orchestrator's join listener as this cluster reaches it" }}

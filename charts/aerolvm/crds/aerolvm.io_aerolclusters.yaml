@@ -1023,12 +1023,50 @@ spec:
                   hold, recorded before the first of them gets it. Once the cell has
                   started, the operator gives the nodes no other ring.
                 properties:
+                  acceptedOverride:
+                    description: |-
+                      AcceptedOverride is the aerolvm.io/accept-data-ring value the
+                      operator last acted on. An override is used once: the same value
+                      left on the cell lets nothing else through, and the operator forgets
+                      it once the annotation is gone.
+                    type: string
+                  currentKey:
+                    description: CurrentKey is the id of the key that seals.
+                    format: int64
+                    type: integer
                   fingerprint:
                     description: |-
                       Fingerprint names the ring itself: a hash of its first key's check
                       value. It stays the same through a rewrap and a key rotation, and
                       differs for a ring made again.
                     type: string
+                  keys:
+                    description: |-
+                      Keys are every key the ring has had since the cell recorded it,
+                      retired ones kept. A ring the customer's Secret holds later reaches
+                      the nodes only as a later state of these: the same key under each
+                      id, the current key's id never lower, a retired key never back. A
+                      copy from before a rotation has the same fingerprint and fails this.
+                    items:
+                      description: |-
+                        DataRingKey is one key of a data ring: its id, its state, and its check
+                        value, which names the key and says nothing about it.
+                      properties:
+                        check:
+                          description: Check is the key's check value, in hex.
+                          type: string
+                        id:
+                          format: int64
+                          type: integer
+                        state:
+                          description: State is current, decrypt or retired.
+                          type: string
+                      required:
+                      - check
+                      - id
+                      - state
+                      type: object
+                    type: array
                   kind:
                     description: |-
                       Kind is Wrapped (the customer's key store) or Insecure (a lab's

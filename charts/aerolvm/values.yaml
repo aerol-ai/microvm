@@ -768,9 +768,11 @@ cluster:
       # remote join sends none, so it is required. Make the Secrets first.
       # The nodes never read them directly: the operator copies them into
       # Secrets of its own, and only while the ring is the one the cell
-      # started with (status.dataRing on the AerolCluster). To move a
-      # started cell to another ring, see the annotation
-      # aerolvm.io/accept-data-ring in the BYOC docs.
+      # started with (status.dataRing on the AerolCluster), at the state
+      # it recorded or a later one: a key rotation and a rewrap go
+      # through, and a copy from before one (a GitOps revert) is refused.
+      # To give a started cell a refused ring on purpose, see the
+      # annotation aerolvm.io/accept-data-ring in docs/kubernetes/values.
       dataRing:
         # A Secret in this namespace whose key "wrapped" is the ring,
         # wrapped by your key store: run `sandboxd key wrap --generate

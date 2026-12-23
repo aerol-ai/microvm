@@ -108,7 +108,8 @@ type DataRingSpec struct {
 	VaultTokenSecret *corev1.LocalObjectReference `json:"vaultTokenSecret,omitempty"`
 }
 
-// DataRingStatus names the data ring a remote cell started with.
+// DataRingStatus names the data ring a remote cell started with, and the
+// state of it the gateways and workers hold.
 type DataRingStatus struct {
 	// Kind is Wrapped (the customer's key store) or Insecure (a lab's
 	// plain ring).
@@ -121,6 +122,32 @@ type DataRingStatus struct {
 	// its key and, for Vault, the key versions.
 	// +optional
 	WrappingKey string `json:"wrappingKey,omitempty"`
+	// Keys are every key the ring has had since the cell recorded it,
+	// retired ones kept. A ring the customer's Secret holds later reaches
+	// the nodes only as a later state of these: the same key under each
+	// id, the current key's id never lower, a retired key never back. A
+	// copy from before a rotation has the same fingerprint and fails this.
+	// +optional
+	Keys []DataRingKey `json:"keys,omitempty"`
+	// CurrentKey is the id of the key that seals.
+	// +optional
+	CurrentKey int64 `json:"currentKey,omitempty"`
+	// AcceptedOverride is the aerolvm.io/accept-data-ring value the
+	// operator last acted on. An override is used once: the same value
+	// left on the cell lets nothing else through, and the operator forgets
+	// it once the annotation is gone.
+	// +optional
+	AcceptedOverride string `json:"acceptedOverride,omitempty"`
+}
+
+// DataRingKey is one key of a data ring: its id, its state, and its check
+// value, which names the key and says nothing about it.
+type DataRingKey struct {
+	ID int64 `json:"id"`
+	// State is current, decrypt or retired.
+	State string `json:"state"`
+	// Check is the key's check value, in hex.
+	Check string `json:"check"`
 }
 
 // ControlOnlySpec shapes an orchestrator-only cell.
