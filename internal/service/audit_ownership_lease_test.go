@@ -449,7 +449,7 @@ func TestEgressAuditBindingRejectsLeaseMintedDuringDeletion(t *testing.T) {
 			t.Errorf("mid-destroy resolve rejected while the row still exists: %v", err)
 		}
 	}
-	if err := svc.deleteSandboxRowAndFenceAudit(ctx, sb.ID); err != nil {
+	if removed, _, err := svc.deleteSandboxRowAndFenceAudit(ctx, sb); err != nil || !removed {
 		t.Fatalf("delete: %v", err)
 	}
 
@@ -481,12 +481,12 @@ func TestEgressAuditBindingFencesEvenWhenDeleteFails(t *testing.T) {
 			t.Errorf("mid-destroy resolve rejected while the row still exists: %v", err)
 		}
 		// The row goes away underneath the delete, which then reports
-		// ErrNotFound — the caller treats that as success.
+		// nothing removed (removed is false) — the caller treats that as success.
 		if err := st.Delete(ctx, sb.ID); err != nil {
 			t.Errorf("racing delete: %v", err)
 		}
 	}
-	if err := svc.deleteSandboxRowAndFenceAudit(ctx, sb.ID); err == nil {
+	if removed, _, err := svc.deleteSandboxRowAndFenceAudit(ctx, sb); err != nil || removed {
 		t.Fatal("the fixture no longer models a delete that does not find its row")
 	}
 	if err := svc.validateEgressAuditBinding(ctx, sb.ID, "inc-1"); err == nil {
