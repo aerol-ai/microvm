@@ -1,0 +1,780 @@
+#!/usr/bin/env bash
+# lab.sh: the BYOC split on one machine (plans/managed-sandbox-plane.md,
+# M1: "the split works with only outbound 443, on one laptop"). Cell A runs
+# only the orchestrator (orchestrator.controlOnly). Cell B runs the gateways
+# and workers (orchestrator.remote) and reaches A only on port 443, through
+# three forwarders (edge.py) that stand in for Aerol's edge. No cloud.
+#
+#   HELM=<helm 3.8 or later> integration-tests/byoc-lab/lab.sh <state-dir> up check
+#   integration-tests/byoc-lab/lab.sh <state-dir> upgrade
+#   integration-tests/byoc-lab/lab.sh <state-dir> down
+#
+#   kind cluster A                     kind Docker network         kind cluster B
+#   servers x3, :7443 link  <- NodePort <- byoc-edge-link :443 <- gateways (orchestrator file)
+#               :7003 join  <- NodePort <- byoc-edge-join :443 <- setup (the remote join)
+#               :21212 API  <- NodePort <- byoc-edge-api  :443 <- B's operator (enrollment token)
+#                                                                 workers -> a gateway's link entry
+#
+# Steps (each prints PASS or FAIL into <state-dir>/lab.txt):
+#   up         builds the images (scripts/k8s-dev.sh with AEROL_K8S_BUILD_ONLY),
+#              makes both kind clusters and cert-manager in each, installs A,
+#              the forwarders, an admin API token on A as B's enrollment
+#              credential, then B, and waits until both cells are Ready
+#   check      only443, members, create-exec, failover, drain and previews
+#   only443    a pod in B reaches A through the forwarders on 443, and none
+#              of A's own ports: B's nodes carry a firewall (chain BYOC-LAB,
+#              the customer's) that lets out only 443 and DNS, and nothing
+#              at all to A
+#   members    A lists every B gateway and worker alive
+#   create-exec a sandbox made through a B gateway runs a command
+#   failover   A's Raft leader pod deleted, then a B gateway pod: a create
+#              works after each
+#   drain      the worker holding a sandbox is decommissioned through the
+#              link; it leaves, a new one serves, and a create works
+#   previews   a sandbox's port, exposed through a B gateway, answers at
+#              its preview URL on B's edge (the gateways' Caddy, on the
+#              lab's domain with a self-signed certificate)
+#   upgrade    a second build; A's spec.version raised alone: the cell rolls
+#              B's nodes too, B follows with its spec.version still on the
+#              old one and rolls nothing back
+#   down       both kind clusters and the forwarders
+#
+# The spike's steps (Phase 1 item 0), run on cells that are up:
+#   netem      puts BYOC_LAB_NETEM (tc netem arguments, for example
+#              "delay 20ms loss 1%") between the cells, on each forwarder;
+#              empty takes it off. Each packet crosses a forwarder once each
+#              way, so "delay 20ms" adds 40 ms to a round trip
+#   latency    BYOC_LAB_SAMPLES (20) creates through a B gateway, each with
+#              one exec: p50 and p99 of both, and what A saw meanwhile
+#              (capacity pushes, refusals, failovers) and B's "not leader"
+#              answers. It passes when no call failed, A took at least 80 %
+#              of one push per worker per 5 s, refused none and nothing
+#              failed over
+#
+# Needs Docker, kind, kubectl, curl, python3 and Helm 3.8 or later (HELM).
+# It touches only what it makes: the kind clusters aerolvm-byoc-a and
+# aerolvm-byoc-b, the byoc-edge-* containers and <state-dir>, which holds
+# each cluster's own kubeconfig (never ~/.kube/config). About 4 CPUs and
+# 8 GiB of Docker's memory. The sandbox image comes from Docker Hub.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+usage() { sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+[[ $# -ge 2 ]] || usage
+sd="$1"
+shift
+mkdir -p "$sd"
+sd="$(cd "$sd" && pwd)"
+report="$sd/lab.txt"
+
+A=aerolvm-byoc-a
+B=aerolvm-byoc-b
+NS=aerolvm-system
+tag="${BYOC_LAB_VERSION:-v0.0.0-byoc.1}"
+tag2="${BYOC_LAB_VERSION2:-v0.0.0-byoc.2}"
+helm="${HELM:-helm}"
+python_image=python:3.12-slim
+sandbox_image="${BYOC_LAB_IMAGE:-docker.io/library/alpine:3.20}"
+port_a="${BYOC_LAB_PORT_A:-31521}"
+port_b="${BYOC_LAB_PORT_B:-31522}"
+port_edge="${BYOC_LAB_PORT_EDGE:-31523}"
+port_vars="${BYOC_LAB_PORT_VARS:-31524}"
+# B's edge domain: a name nothing resolves, reached through a port-forward.
+domain=byoc.test
+b_pods=10.245.0.0/16
+b_services=10.97.0.0/16
+
+die() { echo "lab.sh: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null || die "needs $1 on PATH"; }
+
+ka() { kubectl --kubeconfig "$sd/kubeconfig-$A" --context "kind-$A" "$@"; }
+kb() { kubectl --kubeconfig "$sd/kubeconfig-$B" --context "kind-$B" "$@"; }
+
+failed=0
+# step <rc> <what> [<evidence>]. Checks set rc and never end in a bare
+# failing test: under set -e that would stop the run before its FAIL line.
+step() {
+  if [[ "$1" == 0 ]]; then
+    echo "PASS $2" | tee -a "$report"
+  else
+    echo "FAIL $2${3:+ | $3}" | tee -a "$report"
+    failed=1
+  fi
+}
+
+# j <python expression over d>: reads JSON on stdin.
+j() { python3 -c 'import json,sys
+d = json.load(sys.stdin)
+print(eval(sys.argv[1]))' "$1"; }
+
+touch "$sd/pf.pids"
+# shellcheck disable=SC2329 # run by the EXIT trap
+stop_forwards() {
+  local p
+  while read -r p; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done <"$sd/pf.pids"
+  : >"$sd/pf.pids"
+}
+trap stop_forwards EXIT
+
+# forward <a|b> <svc> <remote port> <local port>: a port-forward from this
+# machine, waited for until /ready answers. Only the lab's own client uses
+# it: B's pods never reach A this way.
+forward() {
+  local k="k$1" i
+  "$k" -n "$NS" port-forward "svc/$2" "$4:$3" >"$sd/pf-$1-$2.log" 2>&1 &
+  echo $! >>"$sd/pf.pids"
+  for i in $(seq 1 30); do
+    curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$4/ready" && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# auth: the cell's admin token, which every node of it takes, B's gateways
+# too (the PAT hashes come with the remote join). printf is a builtin, so
+# the token is on no command line.
+auth() {
+  [[ -s "$sd/auth" ]] && return 0
+  (umask 077; printf 'Authorization: Bearer %s\n' "$(ka -n "$NS" get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)" >"$sd/auth")
+}
+
+# api <a|b> <method> <path> [<body>]: a call to A's API or a B gateway. A
+# gateway's port-forward is made again when it stopped answering (its pod
+# was deleted).
+api() {
+  local port="$port_a" svc=aerolvm-api
+  # With the edge on, B's gateway Service carries only 443 and 2220; the
+  # gateways' names Service still has the API port.
+  [[ "$1" == b ]] && port="$port_b" svc=aerolvm-gateways
+  if ! curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port/ready"; then
+    forward "$1" "$svc" 21212 "$port" || return 1
+  fi
+  auth
+  curl -s --max-time 120 -H "@$sd/auth" -H 'Content-Type: application/json' -X "$2" "http://127.0.0.1:$port/v1$3" ${4:+-d "$4"}
+}
+
+build_images() {
+  echo "lab.sh: building $1" >&2
+  (cd "$ROOT" && AEROL_K8S_MODE=cluster AEROL_K8S_EDGE=1 AEROL_K8S_VERSION="$1" AEROL_K8S_BUILD_ONLY=1 \
+    AEROL_K8S_GOCACHE="$sd/gocache" scripts/k8s-dev.sh)
+}
+
+load_images() {
+  kind load docker-image --name "$1" "ghcr.io/aerol-ai/aerolvm:$2" "ghcr.io/aerol-ai/aerolvm-runtime:$2" \
+    "ghcr.io/aerol-ai/aerolvm-operator:$2" "ghcr.io/aerol-ai/aerolvm-edge:$2" >/dev/null
+}
+
+# make_cluster <name> <worker nodes> [<pod subnet> <service subnet>]:
+# every node in zone z-a. A has no worker node (its one node takes pods);
+# B has two, so its two worker pods fit on paper (each node reports the
+# whole machine). B's subnets differ from A's, so B's firewall names B's
+# own pods and Services by address.
+make_cluster() {
+  local i
+  if kind get clusters 2>/dev/null | grep -qx "$1"; then
+    kind get kubeconfig --name "$1" >"$sd/kubeconfig-$1"
+    return 0
+  fi
+  {
+    printf 'kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n'
+    [[ -z "${3:-}" ]] || printf 'networking: { podSubnet: "%s", serviceSubnet: "%s" }\n' "$3" "$4"
+    printf 'nodes:\n'
+    printf '  - role: control-plane\n    labels: { topology.kubernetes.io/zone: z-a }\n'
+    for ((i = 0; i < $2; i++)); do printf '  - role: worker\n    labels: { topology.kubernetes.io/zone: z-a }\n'; done
+  } >"$sd/kind-$1.yaml"
+  kind create cluster --name "$1" --kubeconfig "$sd/kubeconfig-$1" --config "$sd/kind-$1.yaml"
+}
+
+# cert_manager <a|b>: the operator's webhook certificate needs it. The pin
+# is scripts/k8s-dev.sh's.
+cert_manager() {
+  local k="k$1" v sum
+  v="$(sed -n 's/^cert_manager_version="\(.*\)"$/\1/p' "$ROOT/scripts/k8s-dev.sh")"
+  sum="$(sed -n 's/^cert_manager_sha256="\(.*\)"$/\1/p' "$ROOT/scripts/k8s-dev.sh")"
+  if [[ ! -s "$sd/cert-manager.yaml" ]]; then
+    curl -fsSL --retry 5 --connect-timeout 10 -o "$sd/cert-manager.yaml" \
+      "https://github.com/cert-manager/cert-manager/releases/download/$v/cert-manager.yaml"
+  fi
+  echo "$sum  $sd/cert-manager.yaml" | shasum -a 256 -c - >/dev/null || die "cert-manager.yaml checksum"
+  "$k" apply -f "$sd/cert-manager.yaml" >/dev/null
+  "$k" -n cert-manager wait --for=condition=Available deployment --all --timeout=5m >/dev/null
+}
+
+# wait_phase <a|b> <seconds>: until the AerolCluster says Ready.
+wait_phase() {
+  local k="k$1" phase="" end=$((SECONDS + $2))
+  while ((SECONDS < end)); do
+    phase="$("$k" -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    [[ "$phase" == Ready ]] && return 0
+    sleep 5
+  done
+  "$k" -n "$NS" get aerolcluster,aerolnodes -o wide >&2 || true
+  "$k" -n "$NS" get aerolcluster aerolvm -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}' >&2 || true
+  echo "lab.sh: cell $1 is ${phase:-unknown}, not Ready" >&2
+  return 1
+}
+
+helm_install() {
+  local k="k$1" c="$A"
+  [[ "$1" == b ]] && c="$B"
+  "$k" create namespace "$NS" --dry-run=client -o yaml | "$k" apply -f - >/dev/null
+  "$k" label namespace "$NS" pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null
+  "$helm" --kubeconfig "$sd/kubeconfig-$c" --kube-context "kind-$c" upgrade --install aerolvm "$ROOT/charts/aerolvm" \
+    -n "$NS" -f "$sd/values-$1.yaml" --set image.tag="$tag" --set cluster.version="$tag" --set image.pullPolicy=Never >/dev/null
+}
+
+install_a() {
+  # identity: B's operator signs in with an API token made on A, and only
+  # a node with identity on takes one (the chart refuses controlOnly
+  # without it).
+  cat >"$sd/values-a.yaml" <<'VALUES'
+mode: cluster
+privilegeMode: single
+identity: { enabled: true }
+cluster:
+  zones: [z-a]
+  servers:
+    count: 3
+    storage: { size: 1Gi }
+    resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { cpu: "1", memory: 1Gi } }
+  orchestrator:
+    controlOnly:
+      enabled: true
+      linkService: { type: NodePort }
+  operator:
+    replicas: 1
+VALUES
+  helm_install a
+  # What Aerol's hosting side exposes besides the link (plan Phase 2 item
+  # 3): the API and join ports, here as NodePorts behind the forwarders.
+  ka -n "$NS" apply -f - >/dev/null <<'YAML'
+apiVersion: v1
+kind: Service
+metadata: { name: byoc-lab-entry }
+spec:
+  type: NodePort
+  selector: { app.kubernetes.io/component: server, aerolvm.io/cluster: aerolvm }
+  ports:
+    - { name: api, port: 21212, targetPort: 21212 }
+    - { name: join, port: 7003, targetPort: 7003 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: byoc-lab-entry }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/component: server } }
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{ protocol: TCP, port: 21212 }, { protocol: TCP, port: 7003 }]
+YAML
+  wait_phase a 900
+}
+
+node_ip() { docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' "$1"; }
+
+edge_up() {
+  local aip name port
+  aip="$(node_ip "$A-control-plane")"
+  docker image inspect "$python_image" >/dev/null 2>&1 || docker pull -q "$python_image" >/dev/null
+  for name in link join api; do
+    case "$name" in
+      link) port="$(ka -n "$NS" get svc aerolvm-link -o jsonpath='{.spec.ports[0].nodePort}')" ;;
+      join) port="$(ka -n "$NS" get svc byoc-lab-entry -o jsonpath='{.spec.ports[?(@.name=="join")].nodePort}')" ;;
+      api) port="$(ka -n "$NS" get svc byoc-lab-entry -o jsonpath='{.spec.ports[?(@.name=="api")].nodePort}')" ;;
+    esac
+    [[ -n "$port" ]] || die "no NodePort for $name on cell A"
+    docker rm -f "byoc-edge-$name" >/dev/null 2>&1 || true
+    docker run -d --name "byoc-edge-$name" --network kind -v "$HERE/edge.py:/edge.py:ro" "$python_image" \
+      python -u /edge.py 443 "$aip" "$port" >/dev/null
+  done
+}
+
+# firewall: the customer's firewall, on each of B's kind nodes (every pod's
+# traffic leaves through its node). Out of the node (eth0) go only replies,
+# B's own nodes, pods and Services, DNS and TCP 443; nothing at all goes to
+# A's nodes. Set before B is installed, so B never had another way to A.
+# Run again, it starts the chain over.
+firewall() {
+  local node aips="" bips="" ip
+  for node in $(kind get nodes --name "$A"); do aips+=" $(node_ip "$node")"; done
+  for node in $(kind get nodes --name "$B"); do bips+=" $(node_ip "$node")"; done
+  for node in $(kind get nodes --name "$B"); do
+    {
+      echo 'set -e'
+      # kube-proxy rewrites the node's rules all the time: wait for the
+      # xtables lock instead of failing on it.
+      echo 'iptables() { command iptables -w 30 "$@"; }'
+      echo 'ip6tables() { command ip6tables -w 30 "$@"; }'
+      echo 'iptables -N BYOC-LAB 2>/dev/null || iptables -F BYOC-LAB'
+      echo 'iptables -A BYOC-LAB -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN'
+      for ip in $aips; do echo "iptables -A BYOC-LAB -d $ip -j REJECT"; done
+      for ip in $bips "$b_pods" "$b_services"; do echo "iptables -A BYOC-LAB -d $ip -j RETURN"; done
+      echo 'iptables -A BYOC-LAB -p udp --dport 53 -j RETURN'
+      echo 'iptables -A BYOC-LAB -p tcp --dport 53 -j RETURN'
+      echo 'iptables -A BYOC-LAB -p tcp --dport 443 -j RETURN'
+      echo 'iptables -A BYOC-LAB -j REJECT'
+      for c in FORWARD OUTPUT; do
+        echo "iptables -C $c -o eth0 -j BYOC-LAB 2>/dev/null || iptables -I $c 1 -o eth0 -j BYOC-LAB"
+      done
+      # kind's network may have IPv6 too: the same, without B's IPv4
+      # ranges. A node with no IPv6 has nothing to close.
+      echo 'ip6tables -L >/dev/null 2>&1 || exit 0'
+      echo 'ip6tables -N BYOC-LAB 2>/dev/null || ip6tables -F BYOC-LAB'
+      echo 'ip6tables -A BYOC-LAB -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN'
+      echo 'ip6tables -A BYOC-LAB -p udp --dport 53 -j RETURN'
+      echo 'ip6tables -A BYOC-LAB -p tcp --dport 53 -j RETURN'
+      echo 'ip6tables -A BYOC-LAB -p tcp --dport 443 -j RETURN'
+      echo 'ip6tables -A BYOC-LAB -j REJECT'
+      for c in FORWARD OUTPUT; do
+        echo "ip6tables -C $c -o eth0 -j BYOC-LAB 2>/dev/null || ip6tables -I $c 1 -o eth0 -j BYOC-LAB"
+      done
+    } | docker exec -i "$node" bash || die "the firewall on $node"
+  done
+}
+
+# enroll: B's operator calls the cell with a credential of its own. Until
+# the enrollment service (Phase 5) exists, an admin API token made on A.
+enroll() {
+  local out tok
+  kb create namespace "$NS" --dry-run=client -o yaml | kb apply -f - >/dev/null
+  kb -n "$NS" get secret byoc-enrollment >/dev/null 2>&1 && return 0
+  out="$(api a POST /tokens '{"name":"byoc-lab-enrollment","role":"admin","team":"*","expires_in":"720h"}')"
+  tok="$(j "d['token']" <<<"$out")" || die "no enrollment token from cell A: $(cut -c1-200 <<<"$out")"
+  (umask 077; printf '%s' "$tok" >"$sd/enrollment-token")
+  kb -n "$NS" create secret generic byoc-enrollment --from-file=token="$sd/enrollment-token" >/dev/null
+  rm -f "$sd/enrollment-token"
+}
+
+install_b() {
+  local api join link
+  api="$(node_ip byoc-edge-api)" join="$(node_ip byoc-edge-join)" link="$(node_ip byoc-edge-link)"
+  # identity: B's gateways take the API tokens made on A (their token
+  # mirror reads A's through the link). machine: the size scripts/k8s-dev.sh
+  # uses; a smaller one leaves a worker's runtime container under 1 GiB.
+  # extraEgressCIDRs: workers join through the join forwarder, which here
+  # has a private address; the chart's worker policy shuts those (as for a
+  # customer who reaches Aerol through PrivateLink).
+  # edge: the previews step's. Its certificate comes from a self-signed
+  # issuer, as scripts/k8s-dev.sh makes; cert-manager's webhook answers a
+  # little after it reports Available.
+  for _ in $(seq 1 30); do
+    printf 'apiVersion: cert-manager.io/v1\nkind: ClusterIssuer\nmetadata: {name: byoc-lab}\nspec: {selfSigned: {}}\n' |
+      kb apply -f - >/dev/null 2>&1 && break
+    sleep 2
+  done
+  cat >"$sd/values-b.yaml" <<VALUES
+mode: cluster
+privilegeMode: single
+identity: { enabled: true }
+networkPolicy:
+  extraEgressCIDRs: ["$join/32"]
+edge:
+  enabled: true
+  domain: $domain
+  certManager: { issuerRef: { name: byoc-lab, kind: ClusterIssuer } }
+  service: { type: ClusterIP }
+cluster:
+  zones: [z-a]
+  gateways:
+    minReplicas: 2
+    resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { cpu: "1", memory: 1Gi } }
+    service: { type: ClusterIP }
+  workerPools:
+    - name: general
+      runtimes: [runc]
+      machine: { cpu: 4, memoryGiB: 8 }
+      minWorkers: 2
+      maxWorkers: 3
+      headroomPercent: 0
+      decommission: { drainWindow: 30s, deadline: 5m }
+  orchestrator:
+    remote:
+      apiURL: http://$api:443
+      insecureAPI: true
+      joinURL: https://$join:443
+      endpoints: ["$link:443"]
+      enrollmentSecret: byoc-enrollment
+  operator:
+    replicas: 1
+VALUES
+  helm_install b
+  wait_phase b 1200
+}
+
+up() {
+  local c
+  need docker; need kind; need kubectl; need curl; need python3; need "$helm"
+  "$helm" version --template '{{.Version}}' | grep -Eq '^v3\.([89]|[1-9][0-9])\.' || die "needs Helm 3.8 or later (HELM=...)"
+  : >"$report"
+  # A new cell A has a new admin token: never use the last run's.
+  rm -f "$sd/auth"
+  build_images "$tag"
+  make_cluster "$A" 0
+  make_cluster "$B" 2 "$b_pods" "$b_services"
+  for c in a b; do cert_manager "$c"; done
+  load_images "$A" "$tag"
+  load_images "$B" "$tag"
+  install_a
+  edge_up
+  firewall
+  enroll
+  install_b
+  step 0 "up: cell A (controlOnly) and cell B (remote) are Ready"
+}
+
+# probe <host> <port>...: from a pod in B (behind B's firewall, as every
+# pod there is), one TCP connect per host:port pair; prints "host:port ok"
+# or "host:port no".
+probe() {
+  local out
+  kb -n "$NS" delete pod byoc-lab-probe --ignore-not-found --wait=true >/dev/null
+  kind load docker-image --name "$B" "$python_image" >/dev/null
+  kb -n "$NS" apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: byoc-lab-probe
+spec:
+  restartPolicy: Never
+  securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+  containers:
+    - name: probe
+      image: $python_image
+      imagePullPolicy: Never
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+      command: [python3, -c]
+      args:
+        - |
+          import socket, sys
+          a = sys.argv[1:]
+          for h, p in zip(a[::2], a[1::2]):
+              try:
+                  socket.create_connection((h, int(p)), 5).close(); print(h + ":" + p, "ok")
+              except OSError:
+                  print(h + ":" + p, "no")
+$(for x in "$@"; do printf '        - "%s"\n' "$x"; done)
+YAML
+  kb -n "$NS" wait --for=jsonpath='{.status.phase}'=Succeeded pod/byoc-lab-probe --timeout=3m >/dev/null || true
+  out="$(kb -n "$NS" logs byoc-lab-probe 2>&1)"
+  kb -n "$NS" delete pod byoc-lab-probe --wait=false >/dev/null
+  echo "$out"
+}
+
+check_only443() {
+  local aip api join link apiport joinport linkport out
+  aip="$(node_ip "$A-control-plane")"
+  api="$(node_ip byoc-edge-api)" join="$(node_ip byoc-edge-join)" link="$(node_ip byoc-edge-link)"
+  apiport="$(ka -n "$NS" get svc byoc-lab-entry -o jsonpath='{.spec.ports[?(@.name=="api")].nodePort}')"
+  joinport="$(ka -n "$NS" get svc byoc-lab-entry -o jsonpath='{.spec.ports[?(@.name=="join")].nodePort}')"
+  linkport="$(ka -n "$NS" get svc aerolvm-link -o jsonpath='{.spec.ports[0].nodePort}')"
+  out="$(probe "$api" 443 "$join" 443 "$link" 443 "$aip" "$apiport" "$aip" "$joinport" "$aip" "$linkport" "$aip" 6443)"
+  rc=0
+  grep -q "^$api:443 ok" <<<"$out" && grep -q "^$join:443 ok" <<<"$out" && grep -q "^$link:443 ok" <<<"$out" || rc=1
+  step "$rc" "only443: a pod in B reaches A's API, join and link through the forwarders on 443" "$(tr '\n' ' ' <<<"$out")"
+  rc=0
+  if grep -q "^$aip:.* ok" <<<"$out" || ! grep -q "^$aip:6443 no" <<<"$out"; then rc=1; fi
+  step "$rc" "only443: a pod in B reaches none of A's own ports (API, join, link, Kubernetes)" "$(tr '\n' ' ' <<<"$out")"
+  out="$(docker logs byoc-edge-link 2>&1 | grep -c '^conn ' || true)"
+  rc=0
+  [[ "$out" -gt 0 ]] || rc=1
+  step "$rc" "only443: the gateways' links went through the link forwarder ($out connections)"
+}
+
+check_members() {
+  local want out missing
+  want="$(kb -n "$NS" get aerolnodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')"
+  out="$(api a GET /cluster/members | j "'\n'.join(m['node_id'] + ' ' + str(m.get('alive')) + ' ' + m.get('role', '') for m in d['members'])" || true)"
+  missing="$(while read -r n; do [[ -z "$n" ]] || grep -q "^$n True" <<<"$out" || echo "$n"; done <<<"$want")"
+  rc=0
+  [[ -n "$want" && -z "$missing" ]] || rc=1
+  step "$rc" "members: A lists every B gateway and worker alive" "missing: $(tr '\n' ' ' <<<"$missing"); members: $(tr '\n' ';' <<<"$out")"
+}
+
+# create <body extras>: prints the new sandbox's id, or the answer.
+create() {
+  local out
+  out="$(api b POST /sandboxes '{"image":"'"$sandbox_image"'","runtime":"docker","container_command":["sleep","36000"]'"${1:-}"'}')"
+  j "d['id']" <<<"$out" 2>/dev/null || { echo "no id: $(cut -c1-300 <<<"$out")"; return 1; }
+}
+
+run() {
+  local body
+  body="$(python3 -c 'import json,sys; print(json.dumps({"command": sys.argv[1]}))' "$2")"
+  api b POST "/sandboxes/$1/toolbox/process/execute" "$body" |
+    j "d.get('result','')+d.get('stdout','')+d.get('stderr','')+('error: '+str(d['error']) if d.get('error') else '')" 2>/dev/null || true
+}
+
+check_create_exec() {
+  local id out rc=0
+  id="$(create)" || rc=1
+  step "$rc" "create-exec: a create through a B gateway" "$id"
+  # The sandbox's shell works the sum out: the answer is not the command.
+  # shellcheck disable=SC2016
+  out="$(run "$id" 'echo byoc-$((40+2))')"
+  rc=0
+  grep -q byoc-42 <<<"$out" || rc=1
+  step "$rc" "create-exec: the sandbox runs a command" "$out"
+  api b DELETE "/sandboxes/$id" >/dev/null || true
+}
+
+# create_within <seconds> <what>: a create retried until one works.
+create_within() {
+  local end=$((SECONDS + $1)) id t0=$SECONDS
+  while ((SECONDS < end)); do
+    if id="$(create)"; then
+      step 0 "$2: a create works $((SECONDS - t0)) s after"
+      api b DELETE "/sandboxes/$id" >/dev/null || true
+      return 0
+    fi
+    sleep 3
+  done
+  step 1 "$2: no create worked in $1 s" "$id"
+}
+
+check_failover() {
+  local leader gw
+  leader="$(api a GET /cluster/leader | j "d['leader']" 2>/dev/null || true)"
+  if [[ -z "$leader" ]]; then
+    step 1 "failover: A names its Raft leader"
+  else
+    ka -n "$NS" delete pod "$leader" --wait=false >/dev/null
+    create_within 120 "failover: A's leader $leader deleted"
+  fi
+  gw="$(kb -n "$NS" get pods -l app.kubernetes.io/component=gateway -o jsonpath='{.items[0].metadata.name}')"
+  kb -n "$NS" delete pod "$gw" --wait=false >/dev/null
+  create_within 180 "failover: B's gateway $gw deleted"
+}
+
+check_drain() {
+  local id owner end state rc
+  id="$(create)" || { step 1 "drain: a sandbox to drain" "$id"; return; }
+  owner="$(api b GET "/cluster/placements/$id" | j "d['owner']['node_id']" 2>/dev/null || true)"
+  [[ -n "$owner" ]] || { step 1 "drain: the sandbox's worker is known" "$id"; return; }
+  kb -n "$NS" annotate aerolnode "$owner" aerolvm.io/decommission=true --overwrite >/dev/null
+  end=$((SECONDS + 600))
+  while ((SECONDS < end)); do
+    state="$(kb -n "$NS" get aerolnodes -o jsonpath="{range .items[?(@.metadata.name==\"$owner\")]}{.status.state}{end}" || echo "?")"
+    [[ -z "$state" || "$state" == Removed ]] && break
+    sleep 10
+  done
+  rc=0
+  [[ -z "$state" || "$state" == Removed ]] || rc=1
+  step "$rc" "drain: worker $owner, decommissioned through the link, leaves the cell" "state ${state:-gone}"
+  rc=0
+  wait_phase b 600 || rc=1
+  step "$rc" "drain: cell B is Ready again (a new worker serves)"
+  create_within 120 "drain: after $owner left"
+  api b DELETE "/sandboxes/$id" >/dev/null || true
+}
+
+# A port-forward to B's edge (the gateway Service's 443), up when it
+# answers HTTPS for the domain at all (Caddy picks its certificate by the
+# name, so a bare address would get no handshake).
+b_edge_answers() { curl -sk -o /dev/null --max-time 2 --resolve "$domain:$port_edge:127.0.0.1" "https://$domain:$port_edge/"; }
+edge_forward() {
+  local i
+  b_edge_answers && return 0
+  kb -n "$NS" port-forward svc/aerolvm-gateway "$port_edge:443" >"$sd/pf-b-edge.log" 2>&1 &
+  echo $! >>"$sd/pf.pids"
+  for i in $(seq 1 30); do
+    b_edge_answers && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# previews: a busybox nc loop in the sandbox answers HTTP on 8080; the
+# port is exposed through a B gateway, and its preview URL is fetched from
+# B's edge with the name pinned to the port-forward.
+check_previews() {
+  local id url host out="" rc=0 end srv
+  id="$(create)" || { step 1 "previews: a create for the preview" "$id"; return 0; }
+  # base64, so no quote of the server reaches the sandbox's shell twice.
+  srv="$(printf '%s\n' 'while :; do printf "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nbyoc-preview" | nc -l -p 8080; done' | base64 | tr -d '\n')"
+  run "$id" "echo $srv | base64 -d >/tmp/srv.sh && (setsid sh /tmp/srv.sh >/dev/null 2>&1 </dev/null &) && echo started" >/dev/null
+  url="$(api b POST "/sandboxes/$id/ports/8080" '{}' | j "d['public_url']" 2>/dev/null || true)"
+  host="${url#*://}" host="${host%%/*}" host="${host%%:*}"
+  if [[ "$host" != *".$domain" ]]; then
+    step 1 "previews: port 8080 exposed with a URL on $domain" "${url:-no URL}"
+    api b DELETE "/sandboxes/$id" >/dev/null || true
+    return 0
+  fi
+  step 0 "previews: port 8080 exposed with a URL on $domain" "$url"
+  end=$((SECONDS + 120))
+  while ((SECONDS < end)); do
+    if edge_forward; then
+      out="$(curl -sk --max-time 10 --resolve "$host:$port_edge:127.0.0.1" "https://$host:$port_edge/" || true)"
+      [[ "$out" == byoc-preview ]] && break
+    fi
+    sleep 3
+  done
+  [[ "$out" == byoc-preview ]] || rc=1
+  step "$rc" "previews: the preview URL answers through B's edge" "$(cut -c1-200 <<<"$out")"
+  api b DELETE "/sandboxes/$id" >/dev/null || true
+}
+
+netem() {
+  local name img
+  img="$(docker inspect -f '{{.Config.Image}}' "$A-control-plane")"
+  for name in link join api; do
+    if [[ -n "${BYOC_LAB_NETEM:-}" ]]; then
+      # shellcheck disable=SC2086 # netem's arguments are separate words
+      docker run --rm --net "container:byoc-edge-$name" --cap-add NET_ADMIN --entrypoint tc "$img" \
+        qdisc replace dev eth0 root netem $BYOC_LAB_NETEM limit 100000 || die "netem on byoc-edge-$name"
+    else
+      docker run --rm --net "container:byoc-edge-$name" --cap-add NET_ADMIN --entrypoint tc "$img" \
+        qdisc del dev eth0 root >/dev/null 2>&1 || true
+    fi
+  done
+  echo "lab.sh: between the cells: ${BYOC_LAB_NETEM:-no netem}" >&2
+}
+
+# vars <a|b> <pod>: the pod's expvar JSON, through a port-forward of its own.
+vars() {
+  local k="k$1" pid out i
+  "$k" -n "$NS" port-forward "pod/$2" "$port_vars:21212" >/dev/null 2>&1 &
+  pid=$!
+  for i in $(seq 1 20); do
+    curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$port_vars/ready" && break
+    sleep 0.5
+  done
+  auth
+  out="$(curl -s --max-time 10 -H "@$sd/auth" "http://127.0.0.1:$port_vars/debug/vars" || true)"
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  printf '%s' "$out"
+}
+
+# timed <method> <path> [<json>]: a call to B's API; the body on stdout and
+# curl's own total time, in ms, in $sd/last-ms.
+timed() {
+  local out
+  curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port_b/ready" || forward b aerolvm-gateways 21212 "$port_b" || return 1
+  auth
+  out="$(curl -s --max-time 120 -H "@$sd/auth" -H 'Content-Type: application/json' -X "$1" -w '\n%{time_total}' \
+    "http://127.0.0.1:$port_b/v1$2" ${3:+-d "$3"})"
+  printf '%s\n' "${out%$'\n'*}"
+  python3 -c 'import sys; print(round(float(sys.argv[1]) * 1000))' "${out##*$'\n'}" >"$sd/last-ms"
+}
+
+# a_counts: A's leader's capacity-push and failover counters, B's gateways'
+# "not leader" answers and B's worker count, as one line of JSON. A has no
+# lease-age metric for nodes behind the link, so the pushes it takes stand
+# in: one per worker per push interval (5 s) keeps every lease well inside
+# its 15 s TTL.
+a_counts() {
+  local leader gw nl=0 v workers t
+  leader="$(api a GET /cluster/leader | j "d['leader']" 2>/dev/null || true)"
+  v="$(vars a "$leader")"
+  # The time of the leader's counters, before the gateways are read: a new
+  # gateway's API is not up for about a minute, and waiting on it must not
+  # count as push time.
+  t="$(python3 -c 'import time; print(time.time())')"
+  for gw in $(kb -n "$NS" get pods -o name | sed -n 's|^pod/\(aerolvm-gateway-.*\)|\1|p'); do
+    nl=$((nl + $(vars b "$gw" | j "d.get('aerolvm_cluster_agent_not_leader_total', 0)" 2>/dev/null || echo 0)))
+  done
+  workers="$(kb -n "$NS" get aerolnodes -o name 2>/dev/null | grep -c "/aerolvm-general-" || true)"
+  [[ -n "$v" ]] || v='{}'
+  python3 -c 'import json, sys
+d = json.loads(sys.argv[1])
+print(json.dumps({"t": float(sys.argv[4]), "workers": int(sys.argv[3]),
+    "pushes": d.get("aerolvm_cluster_capacity_pushes_total", 0),
+    "refused": d.get("aerolvm_cluster_capacity_push_refused_total", 0),
+    "on_demand": d.get("aerolvm_capacity_lease_on_demand_fetches_total", 0),
+    "failovers": d.get("aerolvm_cluster_failover_recreate_total", 0) + d.get("aerolvm_cluster_failover_reassign_total", 0),
+    "not_leader": int(sys.argv[2])}))' "$v" "$nl" "${workers:-0}" "$t"
+}
+
+check_latency() {
+  local n="${BYOC_LAB_SAMPLES:-20}" i id out creates=() execs=() fails=0 before after rc=0 sum
+  before="$(a_counts)"
+  for ((i = 1; i <= n; i++)); do
+    out="$(timed POST /sandboxes '{"image":"'"$sandbox_image"'","runtime":"docker","container_command":["sleep","36000"]}')"
+    if ! id="$(j "d['id']" <<<"$out" 2>/dev/null)"; then
+      fails=$((fails + 1))
+      continue
+    fi
+    creates+=("$(cat "$sd/last-ms")")
+    out="$(timed POST "/sandboxes/$id/toolbox/process/execute" '{"command":"true"}')"
+    if j "'error' not in d or not d['error']" <<<"$out" 2>/dev/null | grep -qx True; then
+      execs+=("$(cat "$sd/last-ms")")
+    else
+      fails=$((fails + 1))
+    fi
+    api b DELETE "/sandboxes/$id" >/dev/null || true
+  done
+  after="$(a_counts)"
+  sum="$(python3 -c 'import json, sys
+b, a = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+def p(xs, q):
+    xs = sorted(int(x) for x in xs.split())
+    return xs[round((len(xs) - 1) * q)] if xs else -1
+c, e = sys.argv[3], sys.argv[4]
+secs = a["t"] - b["t"]
+want = max(a["workers"], 1) * secs / 5
+pushes, refused, od, fo, nl = (a[k] - b[k] for k in ("pushes", "refused", "on_demand", "failovers", "not_leader"))
+share = pushes / want if want else 0
+print("create p50 %d ms p99 %d ms, exec p50 %d ms p99 %d ms; over %.0f s the leader took %d pushes from %d workers (%.0f%% of one per 5 s), refused +%d, on-demand lease fetches +%d, failovers +%d, not leader +%d"
+      % (p(c, .5), p(c, .99), p(e, .5), p(e, .99), secs, pushes, a["workers"], 100 * share, refused, od, fo, nl))
+sys.exit(0 if share >= 0.8 and refused == 0 and fo == 0 else 3)' "$before" "$after" "${creates[*]:-}" "${execs[*]:-}")" || rc=$?
+  echo "MEASURE latency (${BYOC_LAB_NETEM:-no netem}, n=$n): $sum" | tee -a "$report"
+  ((fails == 0 && rc == 0)) || rc=1
+  step "$rc" "latency: ${BYOC_LAB_NETEM:-no netem}: every call worked, pushes kept coming, none refused, no failover" "$fails calls failed; $sum"
+}
+
+check_upgrade() {
+  local end v_a v_b ro spec_b rc
+  build_images "$tag2"
+  load_images "$A" "$tag2"
+  load_images "$B" "$tag2"
+  ka -n "$NS" patch aerolcluster aerolvm --type merge -p "{\"spec\":{\"version\":\"$tag2\"}}" >/dev/null
+  end=$((SECONDS + 1800))
+  while ((SECONDS < end)); do
+    v_a="$(ka -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.version}' || true)"
+    v_b="$(kb -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.version}' || true)"
+    [[ "$v_a" == "$tag2" && "$v_b" == "$tag2" ]] && break
+    sleep 15
+  done
+  rc=0
+  [[ "$v_a" == "$tag2" ]] || rc=1
+  step "$rc" "upgrade: A's servers run $tag2" "A at ${v_a:-?}"
+  rc=0
+  [[ "$v_b" == "$tag2" ]] || rc=1
+  step "$rc" "upgrade: B's gateways and workers follow the cell to $tag2" "B at ${v_b:-?}"
+  spec_b="$(kb -n "$NS" get aerolcluster aerolvm -o jsonpath='{.spec.version}' || true)"
+  ro="$(api a GET /cluster/upgrade | j "d.get('direction','') + ' ' + d.get('state','') + ' ' + d.get('target_version','')" 2>/dev/null || true)"
+  rc=0
+  [[ "$spec_b" == "$tag" && "$ro" != *rollback* ]] || rc=1
+  step "$rc" "upgrade: B, still asking for $spec_b, rolled nothing back" "rollout: $ro"
+  create_within 120 "upgrade: after the rollout"
+}
+
+down() {
+  local c n
+  for n in link join api; do docker rm -f "byoc-edge-$n" >/dev/null 2>&1 || true; done
+  rm -f "$sd/auth"
+  for c in "$A" "$B"; do
+    kind get clusters 2>/dev/null | grep -qx "$c" && kind delete cluster --name "$c"
+  done
+  return 0
+}
+
+for s in "$@"; do
+  case "$s" in
+    up) up ;;
+    check) check_only443; check_members; check_create_exec; check_failover; check_drain; check_previews ;;
+    only443) check_only443 ;;
+    members) check_members ;;
+    create-exec) check_create_exec ;;
+    failover) check_failover ;;
+    drain) check_drain ;;
+    previews) check_previews ;;
+    upgrade) check_upgrade ;;
+    netem) netem ;;
+    latency) check_latency ;;
+    down) down ;;
+    *) usage ;;
+  esac
+done
+exit "$failed"

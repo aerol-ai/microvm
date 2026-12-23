@@ -322,7 +322,7 @@ func (c *Cluster) forwardArtifactCatalogEpochToLeader(ctx context.Context, kind,
 	req.Header.Set("Content-Type", "application/json")
 	SetPeerNodeIDHeader(req, c.nodeID)
 	if c.patToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.patToken)
+		setPeerPAT(req, c.patToken)
 	}
 	resp, err := DoPeer(c.ClientForPeer(leader), req)
 	if err != nil {

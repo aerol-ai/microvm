@@ -962,7 +962,7 @@ func FetchMoveBundle(ctx context.Context, c Client, source, sandboxID string, w 
 	}
 	SetPeerNodeIDHeader(req, p.SelfNodeID())
 	if pat := wasmMigratePAT(c); pat != "" {
-		req.Header.Set("Authorization", "Bearer "+pat)
+		setPeerPAT(req, pat)
 	}
 	// A VM's memory and disks take as long as ctx allows (importMoveTimeout,
 	// or a gVisor move's budget), not the internal client's per-call limit,

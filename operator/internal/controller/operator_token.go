@@ -184,6 +184,11 @@ func (t operatorToken) data() map[string][]byte {
 // apiCredentials is what the operator calls cluster c's servers with. See
 // credentialsFor.
 func apiCredentials(ctx context.Context, r client.Reader, c *v1.AerolCluster, now time.Time) (Credentials, error) {
+	if remoteOrchestrator(c) != nil {
+		// A remote cell: the enrollment credential, never an admin token
+		// (there are no servers here to hold one).
+		return remoteCredentials(ctx, r, c)
+	}
 	tok, err := readOperatorToken(ctx, r, c)
 	if err != nil {
 		return Credentials{}, err

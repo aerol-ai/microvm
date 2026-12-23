@@ -257,7 +257,13 @@ type Agent struct {
 	internalServer *internalServer
 	internalClient *http.Client
 	mtlsProxies    *proxyCache
-	peerClients    peerClientCache
+	// link is the agent's way to a remote orchestrator (link_wire.go); nil
+	// unless SB_CLUSTER_ORCHESTRATOR=remote.
+	link *agentLink
+	// leaderHint is the node id that last answered a leader call, tried
+	// first by the next one (agent_leader.go).
+	leaderHint  atomic.Value
+	peerClients peerClientCache
 	// serverClients are peerClients that also require the server role in
 	// the peer's certificate (ServerClientForPeer): for the calls only a
 	// server may answer, never one a member merely claims in gossip.
@@ -412,11 +418,16 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	}
 	a.gossip = gn
 	a.ownerCache = newAgentOwnerCache(a)
+	// Before the authorizer and the loops below: both read a.link.
+	if err := a.startAgentLink(cfg, clusterTLS); err != nil {
+		_ = gn.Close()
+		if a.internalServer != nil {
+			_ = a.internalServer.Close()
+		}
+		return nil, fmt.Errorf("cluster.NewAgent: link: %w", err)
+	}
 	if a.internalServer != nil {
-		a.internalServer.SetPeerAuthorizer(func(nodeID string) bool {
-			m, ok := gn.lookupMember(nodeID)
-			return ok && m.Alive
-		})
+		a.internalServer.SetPeerAuthorizer(a.peerAuthorizer(gn))
 	}
 	// Worker/ingress nodes own sandboxes too. Without this loop a placement
 	// reassigned to a dedicated worker is never materialized by anything:
@@ -1330,7 +1341,12 @@ func (a *Agent) LocalMembers() []Member {
 }
 
 // LookupMember resolves one peer by ID via the local gossip index (O(1)),
-// falling back to a membership scan only when the index misses.
+// falling back to a membership scan only when the index misses. In remote
+// mode an orchestrator node is in no gossip this node shares: it is found
+// in the link's view of the cell, at its link address. Gossip wins on an
+// id. Every peer check reads this (IsLivePeer), so the leader's calls to
+// this node's peer routes, a decommission's moves among them, are taken
+// as they are on the internal listener (peerAuthorizer).
 func (a *Agent) LookupMember(id string) (Member, bool) {
 	if a == nil || id == "" {
 		return Member{}, false
@@ -1344,6 +1360,11 @@ func (a *Agent) LookupMember(id string) (Member, bool) {
 	// control-plane round trip that would carry the whole fleet.
 	for _, m := range a.LocalMembers() {
 		if m.NodeID == id {
+			return m, true
+		}
+	}
+	if a.link != nil {
+		if m, ok := a.link.server(id); ok {
 			return m, true
 		}
 	}
@@ -1691,6 +1712,7 @@ func (a *Agent) Close() error {
 	}
 	a.stopOwnerWatcher()
 	a.stopPlacementFeed()
+	a.link.close()
 	if a.gossip != nil {
 		if err := a.gossip.Close(); err != nil {
 			firstErr = fmt.Errorf("cluster agent: gossip close: %w", err)
@@ -1794,15 +1816,33 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 		a.logNoControlPlaneMembers(method, publicPath, internalPath)
 		return errors.New("cluster agent: no live server-role control-plane members")
 	}
+	leaderCall := isLeaderCall(internalPath)
+	if leaderCall {
+		members = a.leaderFirst(members)
+	}
 	var firstErr error
 	for _, m := range members {
 		err := a.tryControlPlaneMember(ctx, m, method, publicPath, internalPath, body, out)
+		// A gateway that holds no session to m refused before any byte
+		// left it. The entry dialer now puts that gateway last for m, so
+		// the same call goes to m through another gateway
+		// (link_entry.go). Without this a worker stuck to a gateway that
+		// lost its uplink would walk every node through that gateway.
+		for try := 1; err != nil && gatewayRefusal(err) && try < linkEntryTries; try++ {
+			err = a.tryControlPlaneMember(ctx, m, method, publicPath, internalPath, body, out)
+		}
 		if err == nil {
 			a.contact.record(time.Now())
+			if leaderCall {
+				a.leaderHint.Store(m.NodeID)
+			}
 			return nil
 		}
 		if firstErr == nil {
 			firstErr = err
+		}
+		if leaderCall && errors.Is(err, ErrNotLeader) {
+			agentNotLeaderTotal.Add(1)
 		}
 		if isStatus(err, http.StatusServiceUnavailable) || errors.Is(err, ErrNotLeader) || neverReachedPeer(err) {
 			continue
@@ -1821,9 +1861,16 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 // until then it stays in the list, and before this one such server failed
 // every call that tried it first (Phase 3 zone-loss drill). An error after
 // the request went out stays final: the server may have applied it.
+//
+// A link refusal counts too, and so does a link stream closed before its
+// status line came: the status line is the first thing read on a link
+// stream, before the TLS handshake ends, so no request byte has gone
+// (link_entry.go, linkStatusError).
 func neverReachedPeer(err error) bool {
 	var op *net.OpError
-	return errors.As(err, &op) && op.Op == "dial"
+	var refused *LinkRefusedError
+	var status *linkStatusError
+	return (errors.As(err, &op) && op.Op == "dial") || errors.As(err, &refused) || errors.As(err, &status)
 }
 
 func (a *Agent) tryControlPlaneMember(ctx context.Context, m Member, method, publicPath, internalPath string, body []byte, out any) error {
@@ -1931,7 +1978,7 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 	}
 	SetPeerNodeIDHeader(req, a.nodeID)
 	if a.patToken != "" {
-		req.Header.Set("Authorization", "Bearer "+a.patToken)
+		setPeerPAT(req, a.patToken)
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {
@@ -2056,6 +2103,10 @@ var errControlPlaneResponseTooLarge = errors.New("cluster control-plane JSON res
 func (a *Agent) controlPlaneMembers() []Member {
 	if a == nil || a.gossip == nil {
 		return nil
+	}
+	if a.link != nil {
+		// Remote mode: no orchestrator node is in this cell's gossip.
+		return a.link.servers()
 	}
 	index := a.gossip.currentMemberIndex()
 	var candidates []Member

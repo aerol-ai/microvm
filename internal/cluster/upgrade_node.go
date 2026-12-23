@@ -686,7 +686,7 @@ func (u *upgradeNode) copyFrom(ctx context.Context, m Member, sum string) (io.Re
 	}
 	SetPeerNodeIDHeader(req, u.nodeID)
 	if u.patToken != "" {
-		req.Header.Set("Authorization", "Bearer "+u.patToken)
+		setPeerPAT(req, u.patToken)
 	}
 	resp, err := DoPeer(&client, req)
 	if err != nil {
