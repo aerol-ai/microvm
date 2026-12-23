@@ -37,6 +37,11 @@ type capacityPusher struct {
 	// marks is each orchestrator node's answer to the last push to it.
 	// Only the push loop touches it.
 	marks map[string]CapacityPushMark
+	// boot names this process in its pushes, and count numbers its
+	// rounds, so a server can drop a push that arrives after a newer one
+	// (CapacityPush.Boot). Only the push loop touches count.
+	boot  string
+	count uint64
 }
 
 func (p *capacityPusher) run(ctx context.Context, every time.Duration) {
@@ -69,6 +74,8 @@ func (p *capacityPusher) round(ctx context.Context) {
 	// Read after every answer to the last round arrived, so each mark sent
 	// below was handed out before this read (capacity_push.go).
 	snap := (*fn)()
+	p.count++
+	count := p.count
 	next := make(map[string]CapacityPushMark, len(servers))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -79,7 +86,7 @@ func (p *capacityPusher) round(ctx context.Context) {
 			defer wg.Done()
 			pctx, cancel := context.WithTimeout(ctx, capacityPushTimeout)
 			defer cancel()
-			mark, err := p.send(pctx, s, CapacityPush{Snapshot: snap, Mark: prev})
+			mark, err := p.send(pctx, s, CapacityPush{Snapshot: snap, Mark: prev, Boot: p.boot, Count: count})
 			if err != nil {
 				// The last mark stays true: it was handed out before any
 				// later read. The server may have stored this push anyway.

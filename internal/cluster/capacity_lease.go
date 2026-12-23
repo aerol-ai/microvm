@@ -146,6 +146,9 @@ type capacityLeaseCache struct {
 	// pushEpoch names this cache's unreported-load counter in the marks a
 	// pushing node gets back (capacity_push.go). Set once, never changed.
 	pushEpoch string
+	// pushSeen is the newest push taken from each pushing node's process
+	// (pushOrder). Guarded by mu.
+	pushSeen map[string]pushPos
 
 	// onDemand / onDemandFailed are the leader's on-demand fetches in
 	// progress and when each worker's last one failed
@@ -586,6 +589,11 @@ func (c *capacityLeaseCache) retain(live map[string]struct{}) int {
 	for id := range c.slowPeers {
 		if _, ok := live[id]; !ok && id != c.selfID {
 			delete(c.slowPeers, id)
+		}
+	}
+	for id := range c.pushSeen {
+		if _, ok := live[id]; !ok {
+			delete(c.pushSeen, id)
 		}
 	}
 	return dropped
