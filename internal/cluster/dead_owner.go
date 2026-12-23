@@ -221,8 +221,12 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 	// sign of it (the plan's "a restarted server may miss a dead worker").
 	// A mark only starts the grace; a node gossip shows alive by then is
 	// cleared above on the next tick.
+	//
+	// With the BYOC link, a remote worker is in the member list only from
+	// gateway reports. While no gateway reports, the cell is unheard, not
+	// dead (D8): owners gossip does not hold are left alone.
 	for _, id := range c.fsm.ownerNodeIDs() {
-		if id != c.nodeID && !live[id] {
+		if id != c.nodeID && !live[id] && !c.linkUnheard(id) {
 			c.deadOwners.markDead(id, time.Now())
 		}
 	}

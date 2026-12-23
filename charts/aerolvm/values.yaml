@@ -723,6 +723,48 @@ cluster:
   federation:
     idKeySecret: ""
     cells: {}
+  # BYOC (docs: plans/managed-sandbox-plane.md): the orchestrator (this
+  # cell's servers) in one cluster, its gateways and workers in another
+  # that reaches it with outbound 443 only. Leave both off for a cell that
+  # runs its own. A cell keeps the shape it started in.
+  orchestrator:
+    # This install runs the gateways and workers only. On when apiURL is
+    # set; then no servers are made, whatever servers says.
+    remote:
+      # The orchestrator's API, which the operator calls for join tokens,
+      # members and rollouts. https://; http:// only for a lab on one
+      # machine, with insecureAPI: true (the enrollment credential would
+      # cross the network in the clear).
+      apiURL: ""
+      insecureAPI: false
+      # Its join listener as this cluster reaches it, such as
+      # https://join.cell-1.example:443. TLS must pass through to it.
+      # Workers join through it too, and with networkPolicy.enabled a
+      # worker reaches a private address (a PrivateLink endpoint) only
+      # once networkPolicy.extraEgressCIDRs lists it.
+      joinURL: ""
+      # Its link addresses, host:port, which the gateways dial out to. A
+      # change reaches running gateways without a restart.
+      endpoints: []
+      # A Secret in this namespace whose key "token" is this install's
+      # enrollment credential on the orchestrator. Make it first.
+      enrollmentSecret: ""
+      # A Secret in this namespace whose key "ca.crt" is the CA bundle the
+      # operator trusts apiURL by. Empty: the system roots.
+      caBundleSecret: ""
+    # This install runs only the orchestrator, for gateways and workers in
+    # another cluster: no gateways or worker pools are made, whatever
+    # gateways and workerPools say. Its servers listen for links on 7443,
+    # behind a Service on 443, and serve no sandbox route.
+    controlOnly:
+      enabled: false
+      # What remote gateways dial to reach the link Service, host:port
+      # (its load balancer's name). The servers send it in a remote join's
+      # answer. Empty: the gateways' own orchestrator file names it.
+      linkEndpoints: []
+      linkService:
+        type: LoadBalancer
+        annotations: {}
   # The Kubernetes agent-sandbox API (C17; docs: Kubernetes API): the
   # gateways serve agents.x-k8s.io/v1beta1 Sandbox, so `kubectl get
   # sandboxes` and agent-sandbox clients work against AerolVM. Namespace N

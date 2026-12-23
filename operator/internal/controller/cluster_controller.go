@@ -152,10 +152,17 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	// Fixed: the status update at the end of this pass clears it.
 	meta.RemoveStatusCondition(&c.Status.Conditions, CondRefused)
-	if _, err := r.ensureAdminSecret(ctx, &c); err != nil {
-		return ctrl.Result{}, err
+	remote := remoteOrchestrator(&c) != nil
+	if !remote {
+		// A remote cell's servers are elsewhere: nothing here runs init.
+		if _, err := r.ensureAdminSecret(ctx, &c); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if err := r.ensureServices(ctx, &c); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.ensureRemoteObjects(ctx, &c); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.syncEdgeSecret(ctx, &c); err != nil {
@@ -174,32 +181,56 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.ensureServers(ctx, &c, nodes); err != nil {
-		return ctrl.Result{}, err
-	}
-	// Before any call: in enterprise mode the servers refuse the admin
-	// token over the API Service. A failure is retried. The calls below use
-	// the token it returns, not a re-read of the cache, which may not show
-	// a token just stored.
-	held, err := r.ensureOperatorToken(ctx, &c)
-	if err != nil {
-		logger.Info("the operator's API token is not ready; retrying", "err", err.Error())
-	}
-	cred, err := credentialsFor(ctx, r.Client, &c, r.now(), held)
-	if err != nil {
-		return ctrl.Result{}, err
+	var cred Credentials
+	if remote {
+		if cred, err = remoteCredentials(ctx, r.Client, &c); err != nil {
+			// Not there yet, most likely: the enrollment Secret comes with
+			// the customer's install. Say why on the cell.
+			r.setCondition(&c, CondOrchestratorReachable, metav1.ConditionFalse, "NoEnrollmentCredential", err.Error())
+			r.updateStatus(ctx, &c, nodes)
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, r.Status().Update(ctx, &c)
+		}
+	} else {
+		if err := r.ensureServers(ctx, &c, nodes); err != nil {
+			return ctrl.Result{}, err
+		}
+		// Before any call: in enterprise mode the servers refuse the admin
+		// token over the API Service. A failure is retried. The calls below
+		// use the token it returns, not a re-read of the cache, which may
+		// not show a token just stored.
+		held, err := r.ensureOperatorToken(ctx, &c)
+		if err != nil {
+			logger.Info("the operator's API token is not ready; retrying", "err", err.Error())
+		}
+		if cred, err = credentialsFor(ctx, r.Client, &c, r.now(), held); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	api := r.API(apiURL(&c), cred)
 	bootstrapped := meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped)
+	if !bootstrapped && remote {
+		// The remote cell started itself: this cell starts when it answers.
+		if api.Ready(ctx) {
+			r.setCondition(&c, CondOrchestratorReachable, metav1.ConditionTrue, "Answered", "the remote orchestrator at "+apiURL(&c)+" answered")
+			r.setCondition(&c, CondBootstrapped, metav1.ConditionTrue, "RemoteOrchestrator", "the remote orchestrator at "+apiURL(&c)+" answered")
+			r.recordMode(&c)
+			r.recordShape(&c)
+			r.event(&c, corev1.EventTypeNormal, "Bootstrapped", "the remote orchestrator answered")
+			bootstrapped = true
+		} else {
+			r.setCondition(&c, CondOrchestratorReachable, metav1.ConditionFalse, "Unreachable", "the remote orchestrator at "+apiURL(&c)+" does not answer")
+		}
+	}
 	if !bootstrapped {
 		// The rest needs a running control plane: join tokens come from it.
-		if api.Ready(ctx) {
+		if !remote && api.Ready(ctx) {
 			if err := api.Adopt(ctx); err != nil {
 				logger.Info("adopt on the first server failed; retrying", "err", err)
 				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 			}
 			r.setCondition(&c, CondBootstrapped, metav1.ConditionTrue, "FirstServerUp", ServerName(c.Name, 0)+" started the cluster")
 			r.recordMode(&c)
+			r.recordShape(&c)
 			r.event(&c, corev1.EventTypeNormal, "Bootstrapped", ServerName(c.Name, 0)+" started the cluster")
 		}
 		r.updateStatus(ctx, &c, nodes)
@@ -211,6 +242,15 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	members, merr := api.Members(ctx)
 	if merr != nil {
 		logger.Info("reading members failed; scaling waits", "err", merr)
+	}
+	if remote {
+		// Every pass reads the members: that read says whether the remote
+		// orchestrator answers, with no call of its own.
+		if merr != nil {
+			r.setCondition(&c, CondOrchestratorReachable, metav1.ConditionFalse, "Unreachable", "reading the members: "+merr.Error())
+		} else {
+			r.setCondition(&c, CondOrchestratorReachable, metav1.ConditionTrue, "Answered", "the remote orchestrator at "+apiURL(&c)+" answers")
+		}
 	}
 	if err := r.ensureWorkers(ctx, &c, nodes, members, merr == nil); err != nil {
 		return ctrl.Result{}, err
@@ -235,14 +275,17 @@ func refuseSpec(c *v1.AerolCluster) string {
 	if why := refuseModeChange(c); why != "" {
 		return why
 	}
+	if why := refuseShapeChange(c); why != "" {
+		return why
+	}
 	if ca := c.Spec.Security.ExternalCA; ca != nil && ca.IssuerRef.Name == "" {
 		return "security.externalCA.issuerRef.name is empty"
 	}
 	if len(c.Spec.Zones) == 0 {
 		return "zones is empty"
 	}
-	if c.Spec.Servers.Count != 3 && c.Spec.Servers.Count != 5 {
-		return "servers.count must be 3 or 5"
+	if why := refuseOrchestrator(c); why != "" {
+		return why
 	}
 	if g := c.Spec.Gateways; g.MaxReplicas > 0 && int(g.MaxReplicas) < wantedGateways(c) {
 		return fmt.Sprintf("gateways.maxReplicas (%d) is below the %d gateways the cluster keeps: minReplicas, and at least one per zone", g.MaxReplicas, wantedGateways(c))
@@ -293,7 +336,12 @@ func refuseSpec(c *v1.AerolCluster) string {
 	return ""
 }
 
+// apiURL is the cell's API: its own servers' Service, or a remote
+// cell's address (orchestrator.remote.apiURL).
 func apiURL(c *v1.AerolCluster) string {
+	if ro := remoteOrchestrator(c); ro != nil {
+		return strings.TrimRight(ro.APIURL, "/")
+	}
 	return fmt.Sprintf("http://%s.%s.svc:%d", APIService(c.Name), c.Namespace, APIPort)
 }
 
@@ -344,6 +392,11 @@ func clusterLabels(c *v1.AerolCluster) map[string]string {
 // peers first, and a node joins with its name before it is ready), the API
 // Service in front of the servers, and the gateways' load balancer.
 func (r *ClusterReconciler) ensureServices(ctx context.Context, c *v1.AerolCluster) error {
+	if remoteOrchestrator(c) != nil {
+		// No servers here: only the names of the gateways and workers,
+		// and the gateways' load balancer.
+		return r.ensureEdgeServices(ctx, c)
+	}
 	servers := map[string]string{LabelCluster: c.Name, LabelComponent: v1.RoleServer}
 	headless := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: ServersService(c.Name), Namespace: c.Namespace}}
 	if err := r.apply(ctx, c, headless, func() {
@@ -357,6 +410,24 @@ func (r *ClusterReconciler) ensureServices(ctx context.Context, c *v1.AerolClust
 	}); err != nil {
 		return err
 	}
+	api := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: APIService(c.Name), Namespace: c.Namespace}}
+	if err := r.apply(ctx, c, api, func() {
+		api.Labels = clusterLabels(c)
+		api.Spec.Selector = servers
+		api.Spec.Ports = []corev1.ServicePort{port("api", APIPort)}
+	}); err != nil {
+		return err
+	}
+	if controlOnly(c) {
+		// No gateways or workers here: the link Service instead.
+		return r.ensureLinkService(ctx, c)
+	}
+	return r.ensureEdgeServices(ctx, c)
+}
+
+// ensureEdgeServices makes the gateways' and workers' name Services and
+// the gateways' load balancer.
+func (r *ClusterReconciler) ensureEdgeServices(ctx context.Context, c *v1.AerolCluster) error {
 	if err := r.ensureNamesService(ctx, c, GatewaysService(c.Name), c.Namespace, v1.RoleGateway); err != nil {
 		return err
 	}
@@ -365,14 +436,6 @@ func (r *ClusterReconciler) ensureServices(ctx context.Context, c *v1.AerolClust
 		workerNS = c.Namespace
 	}
 	if err := r.ensureNamesService(ctx, c, WorkersService(c.Name), workerNS, v1.RoleWorker); err != nil {
-		return err
-	}
-	api := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: APIService(c.Name), Namespace: c.Namespace}}
-	if err := r.apply(ctx, c, api, func() {
-		api.Labels = clusterLabels(c)
-		api.Spec.Selector = servers
-		api.Spec.Ports = []corev1.ServicePort{port("api", APIPort)}
-	}); err != nil {
 		return err
 	}
 	gw := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: GatewayService(c.Name), Namespace: c.Namespace}}
@@ -653,6 +716,9 @@ func keepPoolDecommission(c *v1.AerolCluster, nodes []v1.AerolNode) {
 // at least one per zone. maxReplicas caps it (refuseSpec refuses a cap
 // below it); nothing scales gateways past it.
 func wantedGateways(c *v1.AerolCluster) int {
+	if controlOnly(c) {
+		return 0
+	}
 	return int(max(c.Spec.Gateways.MinReplicas, int32(len(c.Spec.Zones))))
 }
 
@@ -802,7 +868,9 @@ func (r *ClusterReconciler) updateStatus(_ context.Context, c *v1.AerolCluster, 
 		c.Status.Phase = "Bootstrapping"
 	case c.Status.Rollout != nil && c.Status.Rollout.State != "" && c.Status.Rollout.State != upgradewire.StateDone && c.Status.Rollout.State != upgradewire.StateFinalized:
 		c.Status.Phase = "Upgrading"
-	case servers.Ready < servers.Desired || gateways.Ready == 0:
+	case servers.Ready < servers.Desired || (gateways.Ready == 0 && !controlOnly(c)):
+		// An orchestrator-only cell has no gateways of its own: its
+		// gateways are in the data plane's cluster.
 		c.Status.Phase = "Degraded"
 	default:
 		c.Status.Phase = "Ready"

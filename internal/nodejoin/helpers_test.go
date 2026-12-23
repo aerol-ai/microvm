@@ -174,6 +174,10 @@ type fakeJoinServer struct {
 	patFree bool
 	// certAnswer changes a join by certificate's answer before it is sent.
 	certAnswer func(*cluster.JoinResponse)
+	// linkEndpoints go in a remote join's answer; remoteCalls counts the
+	// preflights and joins that said remote (cluster.joinReach).
+	linkEndpoints []string
+	remoteCalls   int
 }
 
 type joinRefuseSpec struct {
@@ -294,10 +298,19 @@ func (f *fakeJoinServer) preflight(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	role, ok := f.tokens[req.Token]
 	inUse := f.inUse[req.NodeID]
+	if req.Remote {
+		f.remoteCalls++
+	}
 	f.mu.Unlock()
 	if !ok {
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "bad token", "reason": "token_invalid"})
+		return
+	}
+	if req.Remote {
+		_ = json.NewEncoder(w).Encode(cluster.PreflightResponse{
+			OK: !inUse, Role: role, DialBack: []cluster.DialBackResult{}, ServerTime: time.Now().Add(f.skew), Version: f.version, NodeIDInUse: inUse,
+		})
 		return
 	}
 	_ = json.NewEncoder(w).Encode(cluster.PreflightResponse{
@@ -320,7 +333,10 @@ func (f *fakeJoinServer) join(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "bad token", "reason": "token_invalid"})
 		return
 	}
-	if f.dialFail {
+	if req.Remote {
+		f.remoteCalls++
+	}
+	if f.dialFail && !req.Remote {
 		w.WriteHeader(http.StatusPreconditionFailed)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": "dial back", "reason": "dial_back", "dial_back": f.results()})
 		return
@@ -353,6 +369,9 @@ func (f *fakeJoinServer) join(w http.ResponseWriter, r *http.Request) {
 		resp.CAKey = string(f.ca.KeyPEM())
 	} else if f.patFree {
 		resp.PATToken, resp.PATSHA256, resp.OperatorVolumeScope = "", []string{config.PATSHA256(f.pat)}, "op-cluster"
+	}
+	if req.Remote {
+		resp.GossipKey, resp.BootstrapPeers, resp.DialBack, resp.LinkEndpoints = "", []string{}, nil, f.linkEndpoints
 	}
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -472,13 +491,21 @@ func (f *fakeJoinServer) joinByCert(w http.ResponseWriter, r *http.Request) {
 	}
 	leaf := r.TLS.PeerCertificates[0]
 	roles := cluster.ExtractCertRoles(leaf)
+	var req cluster.JoinByCertRequest
+	_ = json.NewDecoder(r.Body).Decode(&req)
 	f.mu.Lock()
 	f.joins++
+	if req.Remote {
+		f.remoteCalls++
+	}
 	f.mu.Unlock()
 	resp := cluster.JoinResponse{
 		NodeID: cluster.ExtractPeerNodeID(leaf), Role: roles[0], ClusterID: cluster.CACertHash(f.ca.Certificate()),
 		GossipKey: "Z29zc2lwLWtleS0xNi1ieXRlcw==", BootstrapPeers: []string{"10.0.0.5:7001"}, JoinURLs: []string{f.url},
 		Credentials: f.custody, NotAfter: leaf.NotAfter, Version: f.version, PATToken: f.pat,
+	}
+	if req.Remote {
+		resp.GossipKey, resp.BootstrapPeers, resp.LinkEndpoints = "", []string{}, f.linkEndpoints
 	}
 	if f.certAnswer != nil {
 		f.certAnswer(&resp)

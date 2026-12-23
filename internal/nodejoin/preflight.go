@@ -388,6 +388,8 @@ func clockCheck(server, local time.Time) Check {
 type remoteInput struct {
 	joinURL, token, pin, role, nodeID, keyHash, version string
 	client                                              *http.Client
+	// remote is a BYOC node's check (remote.go): no dial-back.
+	remote bool
 }
 
 // remoteResult is what the join-server checks learned.
@@ -437,14 +439,16 @@ func remoteChecksInner(ctx context.Context, h Host, in remoteInput) (*discovery,
 			Fix:    "the join server refuses a build no member runs; install " + d.info.Version + " (the installer does)"})
 	}
 
-	ports := rolePorts(cluster.JoinRoleServer, false)
-	closeListeners, err := dialBackListeners(h, ports)
-	if err != nil {
-		return d, "", append(out, Check{Name: "dial-back", Status: StatusFail, Detail: err.Error(), Fix: "stop the program that holds the port"})
+	closeListeners := func() {}
+	if !in.remote {
+		closeListeners, err = dialBackListeners(h, rolePorts(cluster.JoinRoleServer, false))
+		if err != nil {
+			return d, "", append(out, Check{Name: "dial-back", Status: StatusFail, Detail: err.Error(), Fix: "stop the program that holds the port"})
+		}
 	}
 	var resp cluster.PreflightResponse
 	err = postJoin(ctx, pinnedClient(d.pool), in.joinURL, cluster.JoinPreflightPath, cluster.PreflightRequest{
-		Token: in.token, Role: in.role, NodeID: in.nodeID, KeyHash: in.keyHash,
+		Token: in.token, Role: in.role, NodeID: in.nodeID, KeyHash: in.keyHash, Remote: in.remote,
 	}, &resp)
 	closeListeners()
 	if err != nil {
@@ -455,7 +459,11 @@ func remoteChecksInner(ctx context.Context, h Host, in remoteInput) (*discovery,
 		}
 		return d, "", append(out, c)
 	}
-	out = append(out, dialBackCheck(resp.DialBack),
+	back := dialBackCheck(resp.DialBack)
+	if in.remote {
+		back.Detail = "not needed: the orchestrator reaches a remote node only through a gateway's link"
+	}
+	out = append(out, back,
 		Check{Name: "gossip udp", Status: StatusWarn, Detail: "UDP 7001 can't be tested before this node has the gossip key",
 			Fix: "make sure UDP 7001 is open between nodes"})
 	serverTime := resp.ServerTime
@@ -493,6 +501,9 @@ type PreflightOptions struct {
 	Role         string
 	NodeID       string
 	MinFreeBytes uint64
+	// Remote checks a BYOC node (remote.go): no dial-back, and the gossip
+	// key and gateway entry port are its own.
+	Remote bool
 }
 
 // Preflighter runs the checks.
@@ -540,15 +551,23 @@ func (pf *Preflighter) Run(ctx context.Context, o PreflightOptions) (Report, err
 	}
 	// The remote checks first: they learn the token's role, which picks the
 	// ports the local check needs free.
+	isRemote := o.Remote || env.orchestratorRemote()
 	remote := remoteChecks(ctx, pf.Host, remoteInput{
 		joinURL: joinURL, token: o.Token, pin: o.CACertHash, role: role, nodeID: strings.TrimSpace(o.NodeID),
-		keyHash: keyH, version: pf.Version, client: pf.Client,
+		keyHash: keyH, version: pf.Version, client: pf.Client, remote: isRemote,
 	})
 	if remote.role != "" {
 		portsRole = remote.role
 	}
-	r.add(localChecks(pf.Host, pf.Paths, env, rolePorts(portsRole, false), minFree)...)
+	ports := rolePorts(portsRole, false)
+	if isRemote {
+		ports = remotePorts(portsRole, env)
+	}
+	r.add(localChecks(pf.Host, pf.Paths, env, ports, minFree)...)
 	r.add(remote.checks...)
+	if isRemote {
+		r.add(remoteJoin{on: true}.gossipKeyCheck(env))
+	}
 	joinRole := role
 	if remote.role != "" {
 		joinRole = remote.role
