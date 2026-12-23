@@ -80,27 +80,44 @@ func TestLinkConfigLoad(t *testing.T) {
 
 // TestRemoteFirstNodeNeedsNoPeers is the regression test for BYOC M1
 // review P2-W2: a remote data plane's first node has no gossip peer and
-// may not bootstrap, so Load must take it with no SB_BOOTSTRAP_PEERS. A
-// node that is not remote still needs them.
+// may not bootstrap, so Load must take it with no SB_BOOTSTRAP_PEERS. Only
+// a gateway can be that node: a remote worker finds its gateways through
+// gossip, so it still needs peers (review r2). A node that is not remote
+// always needs them.
 func TestRemoteFirstNodeNeedsNoPeers(t *testing.T) {
-	for _, role := range []string{NodeRoleWorker, NodeRoleIngress} {
-		t.Run(role, func(t *testing.T) {
-			setJoinClusterEnv(t, role)
+	for _, tc := range []struct {
+		role      string
+		remoteOK  bool
+		isGateway bool
+	}{
+		{role: NodeRoleIngress, remoteOK: true, isGateway: true},
+		{role: NodeRoleWorker + "," + NodeRoleIngress, remoteOK: true, isGateway: true},
+		{role: NodeRoleWorker},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			setJoinClusterEnv(t, tc.role)
+			t.Setenv("SB_CLUSTER_BOOTSTRAP", "false")
 			t.Setenv("SB_CLUSTER_ORCHESTRATOR", "remote")
 			t.Setenv("SB_BOOTSTRAP_PEERS", "")
-			if role == NodeRoleIngress {
+			if tc.isGateway {
 				t.Setenv("SB_CLUSTER_ORCHESTRATOR_FILE", writeOrchestratorFile(t, `{"endpoints":["link.cell-1.example:443"]}`))
 			}
 			cfg, err := Load()
+			if !tc.remoteOK {
+				if err == nil || !strings.Contains(err.Error(), "only a remote gateway") {
+					t.Fatalf("remote %s with no peers = %v, want refused", tc.role, err)
+				}
+				return
+			}
 			if err != nil {
-				t.Fatalf("remote %s with no peers: %v", role, err)
+				t.Fatalf("remote %s with no peers: %v", tc.role, err)
 			}
 			if !cfg.OrchestratorRemote() || len(cfg.BootstrapPeers) != 0 {
 				t.Fatalf("remote %v, peers %v", cfg.OrchestratorRemote(), cfg.BootstrapPeers)
 			}
 			t.Setenv("SB_CLUSTER_ORCHESTRATOR", "")
 			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_BOOTSTRAP_PEERS is required") {
-				t.Fatalf("a flat %s with no peers = %v", role, err)
+				t.Fatalf("a flat %s with no peers = %v", tc.role, err)
 			}
 		})
 	}

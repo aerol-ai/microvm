@@ -86,6 +86,27 @@ func (rj remoteJoin) gossipKeyCheck(env nodeEnv) Check {
 	return c
 }
 
+// peersCheck: a remote worker reaches the cell only through a gateway
+// of its data plane, and it finds the gateways through gossip, so it
+// needs a peer to gossip with. A gateway may be the data plane's first
+// node and start with none.
+func (rj remoteJoin) peersCheck(nodeRole string, env nodeEnv) Check {
+	c := Check{Name: "gossip peers", Status: StatusOK, Detail: "the data plane's own peers, from --peers"}
+	switch {
+	case len(rj.peers) > 0:
+		return c
+	case env.get("SB_BOOTSTRAP_PEERS") != "":
+		c.Detail = "the data plane's own peers, from SB_BOOTSTRAP_PEERS"
+		return c
+	case cluster.CanServeIngressRole(nodeRole):
+		c.Detail = "none: a gateway may be its data plane's first node"
+		return c
+	}
+	c.Status, c.Detail = StatusFail, "a remote worker finds its data plane's gateways through gossip, and this node has no peer"
+	c.Fix = "give --peers: the gossip host:port of a gateway or node of this data plane"
+	return c
+}
+
 // remotePorts are the TCP ports a remote node listens on: its role's, and
 // on a gateway the entry its workers dial (SB_CLUSTER_LINK_ENTRY_LISTEN).
 func remotePorts(role string, env nodeEnv) []portSpec {
