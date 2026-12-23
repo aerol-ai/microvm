@@ -199,7 +199,7 @@ Each release signs its `checksums.txt` with the AerolVM release key. This is the
 
 If one check fails, the node refuses the upgrade and changes nothing. `aerolvm upgrade status` shows the node `failed` with `not signed by an AerolVM release` and the reason.
 
-`aerolvm upgrade apply` and `aerolvm release pull` carry `checksums.txt` and its signature with the files. When a release has no signature, they print a warning and send the files anyway, so an older cluster can still take an older release. An `aerolvm` from before signed checksums sends no signature, so nodes that check refuse its upload or `--from` upgrade. Use an `aerolvm` of the same release as the nodes, or newer.
+`aerolvm upgrade apply` and `aerolvm release pull` carry `checksums.txt` and its signature with the files. When a release has no signature, they print a warning and send the files anyway, so an older cluster can still take an older release. An `aerolvm` from before signed checksums sends no signature. A node then reads `checksums.txt` and its signature from its release URL (`SB_RELEASE_URL`, GitHub by default). If you set `SB_RELEASE_URL` to your own mirror, the mirror must hold `checksums.txt.sig` too. A node that cannot reach the URL refuses. Then use an `aerolvm` of the same release as the nodes, or newer. A rollout started by an older `aerolvm` keeps its files when you apply it again, so roll it back first, then apply again.
 
 Some things to know:
 

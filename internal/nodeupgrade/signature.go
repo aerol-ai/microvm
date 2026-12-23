@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/releasesig"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
@@ -158,7 +159,16 @@ func (u *Upgrader) signedChecksumsFiles(ctx context.Context, req Request) (check
 	return out[0], out[1], nil
 }
 
-// readReleaseFile reads one small release file, at most limit bytes.
+// releaseFileFallbackTimeout bounds reading a signed-checksums file from the
+// release URL when --from lacks it: a node with no way out answers within
+// it, rather than after the OS gives up connecting.
+var releaseFileFallbackTimeout = 30 * time.Second
+
+// readReleaseFile reads one small release file, at most limit bytes: from
+// --from, or the release URL. A --from folder that lacks it (an aerolvm
+// from before signed checksums sent the files, or an older leader did) gets
+// it from the release URL: only the release key can have signed what comes
+// back, so where it came from adds no trust.
 func (u *Upgrader) readReleaseFile(ctx context.Context, req Request, name string, limit int64) ([]byte, string, error) {
 	var (
 		r    io.ReadCloser
@@ -169,15 +179,27 @@ func (u *Upgrader) readReleaseFile(ctx context.Context, req Request, name string
 		from = filepath.Join(req.From, name)
 		r, err = os.Open(from)
 		if errors.Is(err, fs.ErrNotExist) {
-			// An aerolvm from before signed checksums sends the files with
-			// no signature, so the folder lacks them too: the fix there is a
-			// newer aerolvm, not a switch that turns the check off.
-			return nil, from, fmt.Errorf("%s is not in %s: a release from before signed checksums, an aerolvm from before them that sent the files "+
-				"(use a newer aerolvm), or a build that is not a release "+
-				"(for a dev or test build: sudo sandboxd upgrade node --allow-unsigned on the node, or SB_UPGRADE_ALLOW_UNSIGNED=true in its env file)", name, req.From)
+			missing := from
+			err = errors.New("no release URL is set")
+			if u.Paths.ReleaseURL != "" {
+				fctx, cancel := context.WithTimeout(ctx, releaseFileFallbackTimeout)
+				defer cancel()
+				from = u.releaseFileURL(req.Version, name)
+				r, _, err = u.Host.Fetch(fctx, from)
+			}
+			if err != nil {
+				// The fix for an old aerolvm is a newer one, not a switch
+				// that turns the check off.
+				return nil, missing, fmt.Errorf("%s is not in %s, nor at the release URL (%v): a release from before signed checksums, "+
+					"an aerolvm from before them that sent the files (use a newer aerolvm; a rollout one started keeps its files when applied again, so roll it back, then apply again), "+
+					"or a build that is not a release "+
+					"(for a dev or test build: sudo sandboxd upgrade node --allow-unsigned on the node, or SB_UPGRADE_ALLOW_UNSIGNED=true in its env file)",
+					name, req.From, err)
+			}
+			u.logf("%s is not in %s; read it from %s", name, req.From, from)
 		}
 	} else {
-		from = u.Paths.ReleaseURL + "/" + url.PathEscape(req.Version) + "/" + url.PathEscape(name)
+		from = u.releaseFileURL(req.Version, name)
 		r, _, err = u.Host.Fetch(ctx, from)
 	}
 	if err != nil {
@@ -192,4 +214,8 @@ func (u *Upgrader) readReleaseFile(ctx context.Context, req Request, name string
 		return nil, from, fmt.Errorf("%s from %s is over %d bytes", name, from, limit)
 	}
 	return buf.Bytes(), from, nil
+}
+
+func (u *Upgrader) releaseFileURL(version, name string) string {
+	return u.Paths.ReleaseURL + "/" + url.PathEscape(version) + "/" + url.PathEscape(name)
 }

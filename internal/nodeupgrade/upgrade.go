@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -573,7 +572,7 @@ func (u *Upgrader) stage(ctx context.Context, f *FileState, stageDir, version st
 		from = f.source
 		r, err = openSource(f)
 	} else {
-		from = u.Paths.ReleaseURL + "/" + url.PathEscape(version) + "/" + url.PathEscape(f.Asset)
+		from = u.releaseFileURL(version, f.Asset)
 		r, _, err = u.Host.Fetch(ctx, from)
 	}
 	if err != nil {

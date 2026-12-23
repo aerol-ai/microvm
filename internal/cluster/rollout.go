@@ -435,7 +435,12 @@ func ParseRolloutBatch(batch string, workers int) (int, error) {
 //
 // The signed checksums count the same way: only when both name them, so a
 // CLI from before them repeating a newer one's apply, or the other way
-// round, is the same rollout.
+// round, is the same rollout. A repeat never adds them to the record (a
+// restage keeps its files, and the FSM stays as every server's applies
+// it). A node sent no signed checksums reads them from its release URL
+// instead (nodeupgrade readReleaseFile); a node that cannot reach it says
+// to roll the rollout back and apply it again, which starts a new one
+// with this apply's files.
 func sameRolloutFiles(cur, spec map[string]string) bool {
 	curFiles, curSigned := splitSignedChecksums(cur)
 	specFiles, specSigned := splitSignedChecksums(spec)

@@ -104,7 +104,7 @@ func TestUpgradeRefusesFilesTheReleaseDidNotSign(t *testing.T) {
 		}, "checksums.txt.sig is not in"},
 		{"no checksums.txt", func(t *testing.T, r *rig, req *Request) {
 			_ = os.Remove(filepath.Join(req.From, releasesig.ChecksumsName))
-		}, "an aerolvm from before them that sent the files (use a newer aerolvm)"},
+		}, "an aerolvm from before them that sent the files (use a newer aerolvm; a rollout one started keeps its files when applied again, so roll it back, then apply again)"},
 		{"another key", func(t *testing.T, r *rig, req *Request) {
 			raw := []byte(readFile(t, filepath.Join(req.From, releasesig.ChecksumsName)))
 			writeFile(t, filepath.Join(req.From, releasesig.ChecksumsSigName), signWith(t, otherPriv, raw))
@@ -296,4 +296,73 @@ func TestCheckSignedTaggedNames(t *testing.T) {
 			t.Errorf("%s: checkSigned = %v", tc.asset, err)
 		}
 	}
+}
+
+// A --from folder that lacks checksums.txt or its signature gets it from
+// the node's release URL: what an aerolvm from before signed checksums
+// sends, or an install.sh from before it hands over. The release key's
+// signature is still checked, so the URL adds no trust: a signature for
+// other bytes, or none there either, is refused.
+func TestSignedChecksumsMissingFromTheFolderComeFromTheReleaseURL(t *testing.T) {
+	priv := testKey(t)
+	next := newRelease("v0.6.12").withMeta(nil)
+	urlOf := func(r *rig, name string) string { return r.paths.ReleaseURL + "/" + next.version + "/" + name }
+	cases := []struct {
+		name    string
+		missing []string          // removed from --from
+		served  func(*rig) []byte // the release URL's checksums.txt.sig; nil: none
+		wantErr string
+	}{
+		{name: "signature", missing: []string{releasesig.ChecksumsSigName},
+			served: func(r *rig) []byte { return signWith(t, priv, checksumsFor(next.version, next.files(t))) }},
+		{name: "both", missing: []string{releasesig.ChecksumsName, releasesig.ChecksumsSigName},
+			served: func(r *rig) []byte { return signWith(t, priv, checksumsFor(next.version, next.files(t))) }},
+		{name: "a signature over other bytes", missing: []string{releasesig.ChecksumsSigName},
+			served:  func(r *rig) []byte { return signWith(t, priv, []byte("other\n")) },
+			wantErr: "no release key signed it"},
+		{name: "nowhere", missing: []string{releasesig.ChecksumsSigName},
+			wantErr: "checksums.txt.sig is not in "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, newRelease("v0.6.11"))
+			req := r.signedFrom(next, priv)
+			req.SkipHostApply = true
+			r.host.fetch[urlOf(r, releasesig.ChecksumsName)] = checksumsFor(next.version, next.files(t))
+			if tc.served != nil {
+				r.host.fetch[urlOf(r, releasesig.ChecksumsSigName)] = tc.served(r)
+			}
+			for _, name := range tc.missing {
+				if err := os.Remove(filepath.Join(req.From, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := r.u.Run(context.Background(), req)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Run: %v\n%s", err, r.out)
+				}
+				r.assertInstalled(next, next.caddy)
+				if !strings.Contains(r.out.String(), "checksums.txt.sig is not in "+req.From+"; read it from "+urlOf(r, releasesig.ChecksumsSigName)) {
+					t.Fatalf("the log does not say where the signature came from:\n%s", r.out)
+				}
+				return
+			}
+			if !errors.Is(err, ErrUnsigned) || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want %q", err, tc.wantErr)
+			}
+			r.assertInstalled(newRelease("v0.6.11"), newRelease("v0.6.11").caddy)
+		})
+	}
+	t.Run("no release URL", func(t *testing.T) {
+		r := newRig(t, newRelease("v0.6.11"))
+		r.u.Paths.ReleaseURL = ""
+		req := r.signedFrom(next, priv)
+		if err := os.Remove(filepath.Join(req.From, releasesig.ChecksumsSigName)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.u.Run(context.Background(), req); !errors.Is(err, ErrUnsigned) || !strings.Contains(err.Error(), "no release URL is set") {
+			t.Fatalf("err = %v", err)
+		}
+	})
 }
