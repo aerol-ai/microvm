@@ -372,6 +372,10 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 		if err != nil {
 			return nil, fmt.Errorf("cluster.NewAgent: internal server: %w", err)
 		}
+		// The data-route wall (route_wall.go), set before the peer
+		// authorizer: until that comes, after gossip, every route answers
+		// 503, so no peer call is served before the wall is up.
+		is.SetOrchestratorWall(cfg.OrchestratorRemote())
 		is.SetPeerDenyCheck(a.refuseDeniedPeer)
 		is.SetPeerKeyCheck(a.CheckPeerKey)
 		a.internalServer = is

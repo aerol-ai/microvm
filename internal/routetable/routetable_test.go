@@ -1,0 +1,80 @@
+package routetable
+
+import (
+	"slices"
+	"testing"
+)
+
+// The route test that walks every mux is in pkg/api (route_table_test.go),
+// next to the muxes. This one checks the table's own reads.
+func TestLookup(t *testing.T) {
+	for _, tc := range []struct {
+		listener Listener
+		pattern  string
+		found    bool
+		allows   Caller
+		refuses  Caller
+		data     bool
+		log      bool
+	}{
+		{API, "/v1/sandboxes/{id}/toolbox/{path...}", true, Customer, Orchestrator | Peer | Anyone, true, false},
+		{API, "POST /v1/cluster/nodes/{id}/move", true, Orchestrator | Peer, Customer, false, false},
+		{API, "POST /v1/cluster/nodes/{id}/drain", true, Customer | FleetTicket, Orchestrator, false, true},
+		{API, "DELETE /v1/cluster/nodes/{id}", true, Customer, FleetTicket | Orchestrator, false, true},
+		{API, "GET /health", true, Anyone, Orchestrator, false, false},
+		{API, "GET /v1/cluster/internal/move/{id}/bundle", true, Peer, Orchestrator, true, false},
+		{Internal, "/", true, Orchestrator | Peer, Customer, false, false},
+		{Internal, "POST /internal/apply", true, Peer, Orchestrator, false, false},
+		{Join, "POST /v1/join", true, Anyone, Orchestrator, false, true},
+		// No row: a caller that the wall checks is refused.
+		{API, "GET /v1/no-such-route", false, 0, Orchestrator, false, false},
+		{"other", "/", false, 0, Orchestrator, false, false},
+	} {
+		row, ok := Lookup(tc.listener, tc.pattern)
+		if ok != tc.found {
+			t.Errorf("%s %q: found %v, want %v", tc.listener, tc.pattern, ok, tc.found)
+			continue
+		}
+		for c := Anyone; c <= Orchestrator; c <<= 1 {
+			if tc.allows&c != 0 && !row.Allows(c) {
+				t.Errorf("%s %q: refuses caller %d", tc.listener, tc.pattern, c)
+			}
+			if tc.refuses&c != 0 && row.Allows(c) {
+				t.Errorf("%s %q: allows caller %d", tc.listener, tc.pattern, c)
+			}
+		}
+		if row.SandboxData != tc.data || row.ActionLog != tc.log {
+			t.Errorf("%s %q: data %v log %v, want %v %v", tc.listener, tc.pattern, row.SandboxData, row.ActionLog, tc.data, tc.log)
+		}
+	}
+}
+
+func TestPatternsAndListeners(t *testing.T) {
+	if got := Listeners(); !slices.Equal(got, []Listener{API, Internal, Join}) {
+		t.Fatalf("Listeners() = %v", got)
+	}
+	for _, l := range Listeners() {
+		ps := Patterns(l)
+		if len(ps) == 0 || !slices.IsSorted(ps) {
+			t.Fatalf("Patterns(%s) = %v, want sorted and not empty", l, ps)
+		}
+		for _, p := range ps {
+			if _, ok := Lookup(l, p); !ok {
+				t.Fatalf("Patterns(%s) lists %q, which has no row", l, p)
+			}
+		}
+	}
+	if got := Patterns(Internal); !slices.Equal(got, []string{"/", "GET /internal/read-index", "POST /internal/apply", "POST /internal/capacity"}) {
+		t.Fatalf("Patterns(internal) = %v", got)
+	}
+	if got := Patterns("other"); len(got) != 0 {
+		t.Fatalf("Patterns of an unknown listener = %v", got)
+	}
+}
+
+func TestCommandRows(t *testing.T) {
+	row := command("rollout steps")
+	if !row.Allows(Orchestrator) || !row.Allows(Peer) || row.Allows(Customer) || row.Why != "rollout steps" || row.SandboxData || row.ActionLog {
+		t.Fatalf("command() = %+v", row)
+	}
+}
