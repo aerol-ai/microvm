@@ -1,7 +1,7 @@
 package cluster
 
 // Where a remote-mode node sends a user's call (BYOC route-wall review
-// P0-2).
+// P0-2, round 2 P0-B and P2).
 //
 // In remote mode the orchestrator cell names the owner of every sandbox
 // and the target of every create: a node id and an address, the link
@@ -16,16 +16,30 @@ package cluster
 // (dataPlaneWorker). The cell's answer still picks which worker; it never
 // picks where the bytes go.
 //
+// The calls a flat cluster sends to a server (Agent.ForwardToServer: token
+// writes, settings writes, operator calls about another node, creates
+// with platform volumes, custom domains or a cloud identity) would go to
+// the cell, with the caller's credential and body. In remote mode they are
+// refused instead, with nothing sent: the customer's operator makes those
+// calls on the cell's own API. So is a call whose target the cell named
+// as one of its own nodes (a list or a template call routed to the Raft
+// leader).
+//
 // A refusal sends nothing and is counted by reason in
-// aerolvm_cluster_remote_forward_refusals_total. Unknown and dead answer
-// 503 with Retry-After, since this node's gossip can trail what the cell
-// heard from another gateway by a round; another role or an address that
-// is not the worker's own answer 502, since the cell's answer is wrong.
+// aerolvm_cluster_remote_forward_refusals_total:
+//
+//	unknown, dead   503 + Retry-After: this node's gossip can trail what
+//	                the cell heard from another gateway by a round
+//	role, address   502: the cell's answer is wrong
+//	cell            501, code remote_mode_unsupported, no Retry-After: the
+//	                call needs the cell, and never goes there; retrying
+//	                cannot help, so no client should spin on it
 //
 // With remote mode off nothing here runs: a flat cluster's servers are in
 // the same network, and placement answers are trusted as before.
 
 import (
+	"encoding/json"
 	"errors"
 	"expvar"
 	"fmt"
@@ -34,21 +48,28 @@ import (
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/loglimit"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // remoteForwardRefusals counts the calls a remote-mode node would not
 // send where the cell pointed, by reason (the relay's reasons: unknown,
-// role, dead, address).
+// role, dead, address; and cell).
 var remoteForwardRefusals = expvar.NewMap("aerolvm_cluster_remote_forward_refusals_total")
 
 // remoteForwardLog spaces out the refusal lines: a client can repeat a
 // refused call as fast as it likes.
 var remoteForwardLog loglimit.Limiter
 
+// remoteForwardCell is the reason for a call that would go to the cell.
+const remoteForwardCell = "cell"
+
 // The refusal texts name no node and no address: tenants never see either.
 const (
 	remoteForwardBehindMessage  = "cluster: the node chosen for this call is not a live worker in this network yet; retry shortly"
 	remoteForwardRefusedMessage = "cluster: the orchestrator chose a node that is not a worker in this network; the call was not sent"
+	// RemoteModeUnsupportedMessage is the text of every call a remote-mode
+	// node refuses because only the cell could serve it.
+	RemoteModeUnsupportedMessage = "this call is served only by the orchestrator, and a node in remote mode (SB_CLUSTER_ORCHESTRATOR=remote) never sends a user's call or credential to it; make it on the orchestrator's API"
 )
 
 // remoteDataPlaneTarget is the member a remote-mode node may send a call
@@ -69,16 +90,30 @@ func remoteDataPlaneTarget(lookup func(string) (Member, bool), nodeID, internalU
 }
 
 // remoteTarget is remoteDataPlaneTarget over this agent's own gossip,
-// with a refusal counted and logged.
+// with a refusal counted and logged. A node this gossip does not hold but
+// the link names as one of the cell's is refused as cell, not unknown:
+// waiting for it to appear would never end (round 2 P2).
 func (a *Agent) remoteTarget(nodeID, internalURL string) (Member, error) {
 	m, err := remoteDataPlaneTarget(a.gossip.lookupMember, nodeID, internalURL)
 	if err != nil {
+		if remoteRefusalReason(err) == linkRelayUnknown && a.isCellNode(strings.TrimSpace(nodeID)) {
+			err = &linkRelayError{remoteForwardCell, fmt.Errorf("node %s is the orchestrator's", nodeID)}
+		}
 		reason := remoteRefusalReason(err)
 		remoteForwardRefusals.Add(reason, 1)
 		remoteForwardLog.Warn(a.logger, nodeID, "cluster: refused to send a call where the orchestrator pointed",
 			"node_id", nodeID, "reason", reason, "err", err)
 	}
 	return m, err
+}
+
+// isCellNode reports whether the link names nodeID as one of the cell's.
+func (a *Agent) isCellNode(nodeID string) bool {
+	if a == nil || a.link == nil || nodeID == "" {
+		return false
+	}
+	_, ok := a.link.server(nodeID)
+	return ok
 }
 
 // remoteRefusalReason is err's counted reason.
@@ -90,13 +125,47 @@ func remoteRefusalReason(err error) string {
 	return linkRelayUnknown
 }
 
-// writeRemoteForwardRefused answers a call remoteTarget refused.
+// writeRemoteForwardRefused answers a call remoteTarget refused, in the
+// API's error envelope.
 func writeRemoteForwardRefused(w http.ResponseWriter, err error) {
 	switch remoteRefusalReason(err) {
+	case remoteForwardCell:
+		writeRemoteModeUnsupported(w)
 	case linkRelayUnknown, linkRelayDead:
 		w.Header().Set("Retry-After", strconv.Itoa(CapacityRetryAfterSeconds))
-		http.Error(w, remoteForwardBehindMessage, http.StatusServiceUnavailable)
+		writeJSON(w, http.StatusServiceUnavailable, models.ErrorResponse{Error: remoteForwardBehindMessage})
 	default:
-		http.Error(w, remoteForwardRefusedMessage, http.StatusBadGateway)
+		writeJSON(w, http.StatusBadGateway, models.ErrorResponse{Error: remoteForwardRefusedMessage})
 	}
+}
+
+// writeRemoteModeUnsupported answers a call only the cell could serve. 501
+// and no Retry-After: every SDK retries 502 and 503, and this answer is
+// the same however often it is asked.
+func writeRemoteModeUnsupported(w http.ResponseWriter) {
+	writeJSON(w, http.StatusNotImplemented, models.ErrorResponse{
+		Error: RemoteModeUnsupportedMessage,
+		Code:  models.ErrorCodeRemoteModeUnsupported,
+	})
+}
+
+// writeJSON writes body as the API's JSON error envelope.
+func writeJSON(w http.ResponseWriter, status int, body models.ErrorResponse) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// refuseServerCall answers, in remote mode, a call this node would send
+// to a server (ForwardToServer), and reports whether it did. Nothing is
+// read or sent: in remote mode the servers are the cell.
+func (a *Agent) refuseServerCall(w http.ResponseWriter, r *http.Request) bool {
+	if !a.cfg.OrchestratorRemote() {
+		return false
+	}
+	remoteForwardRefusals.Add(remoteForwardCell, 1)
+	remoteForwardLog.Warn(a.logger, "server-call", "cluster: refused a call that only the orchestrator serves",
+		"method", r.Method, "path", r.URL.Path)
+	writeRemoteModeUnsupported(w)
+	return true
 }

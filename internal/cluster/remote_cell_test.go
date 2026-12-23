@@ -158,8 +158,10 @@ func TestRemoteGatewaySendsUserCallsOnlyToItsWorkers(t *testing.T) {
 		to         Endpoint
 		code       int
 	}{
-		{"exec, the owner a cell node", exec, Endpoint{NodeID: "orch-1", InternalURL: linkInternalURL("orch-1")}, http.StatusServiceUnavailable},
-		{"a create, the target a cell node", "/v1/sandboxes", Endpoint{NodeID: "orch-1", InternalURL: linkInternalURL("orch-1")}, http.StatusServiceUnavailable},
+		// A cell node is never a target: one fixed 501 no SDK retries
+		// (round 2 P2), not the 503 an unseen worker gets.
+		{"exec, the owner a cell node", exec, Endpoint{NodeID: "orch-1", InternalURL: linkInternalURL("orch-1")}, http.StatusNotImplemented},
+		{"a create, the target a cell node", "/v1/sandboxes", Endpoint{NodeID: "orch-1", InternalURL: linkInternalURL("orch-1")}, http.StatusNotImplemented},
 		{"exec, the owner the worker at a cell node's link address", exec, Endpoint{NodeID: "w-1", InternalURL: linkInternalURL("orch-1")}, http.StatusBadGateway},
 		{"exec, the owner the worker at a host the cell picked", exec, Endpoint{NodeID: "w-1", InternalURL: "https://" + aimed.Addr().String()}, http.StatusBadGateway},
 		{"exec, the owner the gateway itself", exec, Endpoint{NodeID: "gw-1", InternalURL: linkInternalURL("gw-1")}, http.StatusBadGateway},
@@ -184,6 +186,30 @@ func TestRemoteGatewaySendsUserCallsOnlyToItsWorkers(t *testing.T) {
 	}
 	if got := <-workerSeen; got.peer != "gw-1" || got.auth != "Bearer avm_customer_user_token" {
 		t.Fatalf("worker saw %+v", got)
+	}
+	// A plain create still reaches the worker the cell placed it on.
+	req = httptest.NewRequest(http.MethodPost, "/v1/sandboxes", strings.NewReader(`{"image":"app"}`))
+	req.Header.Set("Authorization", "Bearer avm_customer_user_token")
+	rec = httptest.NewRecorder()
+	rc.gw.ForwardHTTP(Endpoint{NodeID: "w-1", InternalURL: linkInternalURL("w-1")}, rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "w-1 here" {
+		t.Fatalf("plain create to the worker = %d %q", rec.Code, rec.Body.String())
+	}
+	if got := <-workerSeen; got.peer != "gw-1" {
+		t.Fatalf("worker saw %+v", got)
+	}
+	// Round 2 P0-B: the calls a flat cluster sends to a server (a create
+	// with env and platform volumes here) never go to the cell, on either
+	// forward.
+	for _, forward := range []func(http.ResponseWriter, *http.Request){rc.gw.ForwardToServer, rc.gw.ForwardToServerOnce} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes",
+			strings.NewReader(`{"image":"app","env":{"DB_PASSWORD":"hunter2"},"platform_volumes":[{"name":"data","mount_path":"/data"}]}`))
+		req.Header.Set("Authorization", "Bearer avm_customer_user_token")
+		rec := httptest.NewRecorder()
+		forward(rec, req)
+		if rec.Code != http.StatusNotImplemented {
+			t.Fatalf("a create with platform volumes = %d %q, want 501", rec.Code, rec.Body.String())
+		}
 	}
 	// Every refusal sent nothing: ForwardHTTP returns after the send, so
 	// anything sent has arrived by now.

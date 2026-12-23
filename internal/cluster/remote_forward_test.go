@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"encoding/json"
 	"errors"
 	"expvar"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // remoteRefusals is aerolvm_cluster_remote_forward_refusals_total{reason}.
@@ -36,6 +38,33 @@ func remoteTestGossip(workerURL string) *gossipNode {
 		g.memberIndex.upsert(m)
 	}
 	return g
+}
+
+// remoteTestLink is a gateway's link view: the cell's two nodes.
+func remoteTestLink() *agentLink {
+	l := &agentLink{}
+	l.info.Store(&LinkInfo{NodeID: "orch-1", LeaderID: "orch-2", Servers: []LinkMember{
+		{NodeID: "orch-1", Role: JoinRoleServer},
+		// A hostile cell may write any role for its own nodes.
+		{NodeID: "orch-2", Role: ""},
+	}})
+	return l
+}
+
+// assertRemoteRefusalBody checks a refusal's JSON envelope: the
+// remote_mode_unsupported code exactly when cell is true.
+func assertRemoteRefusalBody(t *testing.T, rec *httptest.ResponseRecorder, cell bool) {
+	t.Helper()
+	var body models.ErrorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.Error == "" {
+		t.Fatalf("refusal body %q is not the API's error envelope: %v", rec.Body.String(), err)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type %q", ct)
+	}
+	if (body.Code == models.ErrorCodeRemoteModeUnsupported) != cell || (cell && rec.Code != http.StatusNotImplemented) {
+		t.Fatalf("= %d %+v; want code %q only for a call that needs the cell", rec.Code, body, models.ErrorCodeRemoteModeUnsupported)
+	}
 }
 
 // The rule in one table: the cell may name a worker, never an address.
@@ -95,6 +124,7 @@ func TestAgentForwardHTTPInRemoteMode(t *testing.T) {
 		}
 	}
 	a := agent(true, remoteTestGossip(worker.URL))
+	a.link = remoteTestLink()
 	const exec = "/v1/sandboxes/sb-1/toolbox/process/execute"
 	for _, tc := range []struct {
 		name, method, path string
@@ -102,8 +132,9 @@ func TestAgentForwardHTTPInRemoteMode(t *testing.T) {
 		code               int
 		reason             string
 	}{
-		{"exec to an owner that is a cell node", http.MethodPost, exec, Endpoint{NodeID: "orch-1", InternalURL: linkInternalURL("orch-1")}, http.StatusServiceUnavailable, linkRelayUnknown},
-		{"a create whose target is a cell node", http.MethodPost, "/v1/sandboxes", Endpoint{NodeID: "orch-1", InternalURL: linkInternalURL("orch-1")}, http.StatusServiceUnavailable, linkRelayUnknown},
+		{"exec to an owner that is a cell node", http.MethodPost, exec, Endpoint{NodeID: "orch-1", InternalURL: linkInternalURL("orch-1")}, http.StatusNotImplemented, remoteForwardCell},
+		{"a create whose target is a cell node", http.MethodPost, "/v1/sandboxes", Endpoint{NodeID: "orch-1", InternalURL: linkInternalURL("orch-1")}, http.StatusNotImplemented, remoteForwardCell},
+		{"a list sent to the cell's leader, at an address of its own", http.MethodGet, "/v1/templates", Endpoint{NodeID: "orch-2", InternalURL: "https://10.0.0.9:7002"}, http.StatusNotImplemented, remoteForwardCell},
 		{"an owner this gateway does not know", http.MethodPost, exec, Endpoint{NodeID: "w-9", InternalURL: linkInternalURL("w-9")}, http.StatusServiceUnavailable, linkRelayUnknown},
 		{"a dead worker", http.MethodPost, exec, Endpoint{NodeID: "w-dead", InternalURL: linkInternalURL("w-dead")}, http.StatusServiceUnavailable, linkRelayDead},
 		{"another gateway", http.MethodPost, exec, Endpoint{NodeID: "gw-2", InternalURL: "https://10.0.0.2:7002"}, http.StatusBadGateway, linkRelayRole},
@@ -142,6 +173,9 @@ func TestAgentForwardHTTPInRemoteMode(t *testing.T) {
 			if retry := rec.Header().Get("Retry-After"); (tc.code == http.StatusServiceUnavailable) != (retry != "") {
 				t.Fatalf("Retry-After %q on a %d", retry, tc.code)
 			}
+			// Round 2 P2: a call that needs the cell gets one fixed,
+			// machine-readable answer no SDK retries.
+			assertRemoteRefusalBody(t, rec, tc.reason == remoteForwardCell)
 		})
 	}
 
@@ -156,6 +190,69 @@ func TestAgentForwardHTTPInRemoteMode(t *testing.T) {
 	}
 }
 
+// Round 2 P0-B: in remote mode the servers ForwardToServer sends to are
+// the cell. A create with env and platform volumes reached the cell with
+// the user's bearer. Now no call, body or credential goes there, on either
+// forward: the caller gets one fixed 501 with remote_mode_unsupported and
+// no Retry-After, counted as cell. Remote mode off sends as before.
+func TestAgentForwardToServerInRemoteMode(t *testing.T) {
+	ca, base := tokenForwardCA(t)
+	var hits atomic.Int32
+	srv := tokenForwardServer(t, ca, "orch-1", JoinRoleServer, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	index := newGossipMemberIndex()
+	index.upsert(Member{NodeID: "orch-1", Role: config.NodeRoleServer, Alive: true, InternalURL: srv.URL})
+	a := &Agent{
+		nodeID: "gw-1", internalClient: base, gossip: &gossipNode{memberIndex: index},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		cfg:    config.Config{EnableCluster: true, NodeRole: config.NodeRoleIngress, ClusterOrchestratorRemote: true},
+	}
+	const create = `{"image":"app","env":{"DB_PASSWORD":"hunter2"},"platform_volumes":[{"name":"data","mount_path":"/data"}]}`
+	for name, forward := range map[string]func(http.ResponseWriter, *http.Request){
+		"ForwardToServer": a.ForwardToServer, "ForwardToServerOnce": a.ForwardToServerOnce,
+	} {
+		before := remoteRefusals(remoteForwardCell)
+		body := &readCounter{r: strings.NewReader(create)}
+		req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", body)
+		req.Header.Set("Authorization", "Bearer avm_customer_user_token")
+		rec := httptest.NewRecorder()
+		forward(rec, req)
+		if rec.Code != http.StatusNotImplemented || rec.Header().Get("Retry-After") != "" {
+			t.Fatalf("%s = %d (Retry-After %q), want 501 and no Retry-After", name, rec.Code, rec.Header().Get("Retry-After"))
+		}
+		assertRemoteRefusalBody(t, rec, true)
+		if hits.Load() != 0 || body.n.Load() != 0 {
+			t.Fatalf("%s: the server got %d calls; %d body bytes were read", name, hits.Load(), body.n.Load())
+		}
+		if got := remoteRefusals(remoteForwardCell) - before; got != 1 {
+			t.Fatalf("%s: counted %d, want 1", name, got)
+		}
+		if strings.Contains(rec.Body.String(), "hunter2") || strings.Contains(rec.Body.String(), "orch-1") {
+			t.Fatalf("%s: the answer echoes the call: %q", name, rec.Body.String())
+		}
+	}
+	a.cfg.ClusterOrchestratorRemote = false
+	rec := httptest.NewRecorder()
+	a.ForwardToServer(rec, httptest.NewRequest(http.MethodPost, "/v1/tokens", strings.NewReader(`{"name":"ci"}`)))
+	if rec.Code != http.StatusCreated || hits.Load() != 1 {
+		t.Fatalf("remote mode off: %d after %d calls, want the server's 201", rec.Code, hits.Load())
+	}
+}
+
+// readCounter counts the bytes read from a request body.
+type readCounter struct {
+	r io.Reader
+	n atomic.Int64
+}
+
+func (c *readCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
 // A remote-mode agent's peer reads (list sweeps, a move's push, audit
 // pages) dial only its own workers too; the members the cell lists are
 // names, not addresses. Remote mode off dials as before.
@@ -165,12 +262,17 @@ func TestAgentPeerDialMemberInRemoteMode(t *testing.T) {
 		nodeID: "gw-1", gossip: remoteTestGossip(own), internalClient: http.DefaultClient,
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		cfg:    config.Config{EnableCluster: true, NodeRole: config.NodeRoleIngress, ClusterOrchestratorRemote: true},
+		link:   remoteTestLink(),
 	}
 	for _, tc := range []struct {
 		m      Member
 		reason string
 	}{
-		{Member{NodeID: "orch-1", Role: config.NodeRoleWorker, Alive: true, InternalURL: linkInternalURL("orch-1")}, linkRelayUnknown},
+		{Member{NodeID: "orch-1", Role: config.NodeRoleWorker, Alive: true, InternalURL: linkInternalURL("orch-1")}, remoteForwardCell},
+		// Round 2 P0-A: a cell node listed with role "" (which
+		// CanOwnSandboxRole lets pass) is still the cell's.
+		{Member{NodeID: "orch-2", Role: "", Alive: true, InternalURL: linkInternalURL("orch-2")}, remoteForwardCell},
+		{Member{NodeID: "w-9", Role: config.NodeRoleWorker, Alive: true, InternalURL: linkInternalURL("w-9")}, linkRelayUnknown},
 		{Member{NodeID: "w-1", Role: config.NodeRoleWorker, Alive: true, InternalURL: "https://10.9.9.9:7002"}, linkRelayAddress},
 		{Member{NodeID: "gw-2", Role: config.NodeRoleWorker, Alive: true, InternalURL: "https://10.0.0.2:7002"}, linkRelayRole},
 	} {
