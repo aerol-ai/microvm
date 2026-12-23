@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -118,8 +119,9 @@ func (cfg *Config) loadPATScopeConfig() error {
 // these on loopback too: the chart first gave the admin token listener
 // 127.0.0.1:21213, the gateway's ingress proxy address, and every gateway
 // then failed to start on "address already in use". The host is not
-// compared: 0.0.0.0 and 127.0.0.1 on one port clash as well.
-func (cfg *Config) listenerOnPort(port string) string {
+// compared: 0.0.0.0 and 127.0.0.1 on one port clash as well. skip leaves
+// out the asking setting itself.
+func (cfg *Config) listenerOnPort(port string, skip ...string) string {
 	listeners := []struct{ env, addr string }{
 		{"SB_INTERNAL_INGRESS_ADDR", cfg.InternalIngressAddr},
 		{"SB_INTERNAL_L4_WAKE_ADDR", cfg.InternalL4WakeAddr},
@@ -133,12 +135,17 @@ func (cfg *Config) listenerOnPort(port string) string {
 		{"SB_HOSTPORT_REDIRECT_PORT", ":" + strconv.Itoa(cfg.HostPortRedirectPort)},
 		{"SB_EGRESS_PROXY_PORT", ":" + strconv.Itoa(cfg.EgressProxyPort)},
 		{"SB_EGRESS_DNS_PORT", ":" + strconv.Itoa(cfg.EgressDNSPort)},
+		{"SB_CLUSTER_LINK_LISTEN", cfg.ClusterLinkListenAddr},
+		{"SB_CLUSTER_LINK_ENTRY_LISTEN", cfg.linkEntryListen()},
 	}
 	// Caddy, in the same pod (the edge container) or on the same VM.
 	if u, err := url.Parse(cfg.CaddyAdminURL); err == nil {
 		listeners = append(listeners, struct{ env, addr string }{"SB_CADDY_ADMIN_URL", u.Host})
 	}
 	for _, l := range listeners {
+		if slices.Contains(skip, l.env) {
+			continue
+		}
 		if _, p, err := net.SplitHostPort(strings.TrimSpace(l.addr)); err == nil && p == port {
 			return l.env
 		}

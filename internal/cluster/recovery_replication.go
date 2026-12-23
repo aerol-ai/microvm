@@ -157,7 +157,7 @@ func doRecoveryHTTPRequest(ctx context.Context, client *http.Client, endpoint, m
 	}
 	SetPeerNodeIDHeader(req, selfID)
 	if pat != "" {
-		req.Header.Set("Authorization", "Bearer "+pat)
+		setPeerPAT(req, pat)
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {

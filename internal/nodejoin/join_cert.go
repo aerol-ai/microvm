@@ -102,11 +102,28 @@ func (j *Joiner) runByCert(ctx context.Context, o JoinOptions) (JoinResult, erro
 			return JoinResult{}, fmt.Errorf("--role %s, but the certificate's role is %s", o.Address.NodeRole, role)
 		}
 	}
-	closeListeners, err := dialBackListeners(j.Host, rolePorts(role, false))
+	rj, err := remoteJoinFor(o, env)
 	if err != nil {
 		return JoinResult{}, err
 	}
-	defer closeListeners()
+	if rj.on {
+		if c := rj.gossipKeyCheck(env); c.Status == StatusFail {
+			return JoinResult{}, fmt.Errorf("%s; %s", c.Detail, c.Fix)
+		}
+		nodeRole := o.Address.NodeRole
+		if nodeRole == "" {
+			nodeRole = role
+		}
+		if c := rj.peersCheck(nodeRole, env); c.Status == StatusFail {
+			return JoinResult{}, fmt.Errorf("%s; %s", c.Detail, c.Fix)
+		}
+	} else {
+		closeListeners, err := dialBackListeners(j.Host, rolePorts(role, false))
+		if err != nil {
+			return JoinResult{}, err
+		}
+		defer closeListeners()
+	}
 	client := j.Client
 	if client == nil {
 		client = certClient(pool, pair)
@@ -114,7 +131,7 @@ func (j *Joiner) runByCert(ctx context.Context, o JoinOptions) (JoinResult, erro
 	j.printf("[join] joining as %s (%s) by its certificate\n", nodeID, role)
 	var resp cluster.JoinResponse
 	err = postJoin(ctx, client, joinURL, cluster.JoinByCertPath, cluster.JoinByCertRequest{
-		Version: j.Version, FSMOpsVersion: cluster.FSMOpsVersion(),
+		Version: j.Version, FSMOpsVersion: cluster.FSMOpsVersion(), Remote: rj.on,
 	}, &resp)
 	var refusal *JoinRefusal
 	if errors.As(err, &refusal) && refusal.Reason == "dial_back" {

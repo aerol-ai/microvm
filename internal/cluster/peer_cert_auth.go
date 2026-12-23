@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
@@ -36,6 +37,21 @@ import (
 // the join answer that leaves the PAT out, because an older peer would
 // refuse every call such a node makes.
 const peerCertAuthFSMOpsVersion = 15
+
+// setPeerPAT puts the operator PAT on a peer call as its bearer, unless
+// the call goes to a link address: a node behind the link runs in the
+// customer's network, and the PAT is this cell's fleet admin credential.
+// Such a node runs a build with the link, so it takes a cert-only call as
+// node:<id>, the same caller the PAT made. Every peer call that sends the
+// PAT goes through here (TestPeerPATOnlyThroughOneHelper); the rollout
+// steps, decommission moves and upgrade pre-steps sent it to remote
+// workers before (BYOC M1 review N2).
+func setPeerPAT(req *http.Request, pat string) {
+	if pat == "" || req == nil || req.URL == nil || strings.HasSuffix(req.URL.Hostname(), linkHostSuffix) {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+pat)
+}
 
 // Headers for a forward of a request this node accepted from a local tool
 // with its node-local token (pkg/api): that token means nothing on the
@@ -87,6 +103,16 @@ func LocalCallerFromContext(ctx context.Context) bool {
 	return local
 }
 
+// forwardsPATToLink reports a forward of an operator or node caller, whose
+// credential is the PAT, to a node at a link address.
+func forwardsPATToLink(out *http.Request, access controlplane.Access) bool {
+	switch access.Principal.Kind {
+	case controlplane.PrincipalOperator, controlplane.PrincipalNode:
+		return out.URL != nil && strings.HasSuffix(out.URL.Hostname(), linkHostSuffix)
+	}
+	return false
+}
+
 // stampCaller is StampForward's credential step. A request a local tool
 // made with this node's own token loses its credential, which no peer would
 // accept, and says the edge node speaks for it. Any other forward keeps the
@@ -103,6 +129,16 @@ func stampCaller(out *http.Request, access controlplane.Access) {
 		out.Header.Set(HeaderCaller, CallerNode)
 		out.Header.Set(HeaderOnBehalfOf, access.Principal.ID)
 		out.Header.Set(HeaderOnBehalfOwner, access.Identity.OwnerRef)
+		return
+	}
+	if forwardsPATToLink(out, access) {
+		// The operator PAT (or a peer's) never goes into the customer's
+		// network: a node behind the link takes this node's certificate
+		// as the caller instead, the same way setPeerPAT's calls reach it.
+		// A customer's own token still follows (BYOC M1 review r3, N2).
+		out.Header.Del("Authorization")
+		out.Header.Del("X-API-KEY")
+		out.Header.Set(HeaderCaller, CallerNode)
 		return
 	}
 	if !LocalCallerFromContext(out.Context()) {

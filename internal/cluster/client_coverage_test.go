@@ -126,6 +126,17 @@ func TestDeriveInternalAdvertiseURLBranches(t *testing.T) {
 	if got := deriveInternalAdvertiseURL("", "0.0.0.0:9443", "0.0.0.0:9443"); got != "https://127.0.0.1:9443" {
 		t.Fatalf("both wildcard=%q", got)
 	}
+	// IPv6 keeps its brackets, so peers can parse the URL.
+	for _, tc := range []struct{ listen, bound, want string }{
+		{"[::1]:7002", "[::1]:7002", "https://[::1]:7002"},
+		{"[fd00::5]:7002", "[::]:7002", "https://[fd00::5]:7002"},
+		{"", "fd00::5", "https://[fd00::5]"},
+	} {
+		got := deriveInternalAdvertiseURL("", tc.listen, tc.bound)
+		if got != tc.want || validatePeerInternalURL(got) != nil {
+			t.Fatalf("deriveInternalAdvertiseURL(%q, %q) = %q, want %q", tc.listen, tc.bound, got, tc.want)
+		}
+	}
 	if got := deriveInternalAdvertiseURL("", "host-only", ""); !strings.HasPrefix(got, "https://") {
 		t.Fatalf("bare host=%q", got)
 	}
