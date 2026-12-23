@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -138,7 +139,10 @@ func selfDeletableWithoutRow(c cluster.Client, p cluster.Placement) bool {
 // enforceOwner holds it to its own tenant. In remote mode the delete then
 // goes to the cell as this node's proposal, with no user credential, and
 // the cell checks only that the node is gone (round 3 N2). So the audit
-// line names the caller: the cell's record of the write names this node.
+// lines name the caller: the cell's record of the write names this node.
+// One is written before the delete is sent and one after, with its result,
+// so a node that stops in between still has the caller on record
+// (round 4 R4-3).
 //
 // The lifetime's sealed secrets are not deleted from here: this node is not
 // a recipient, and a holder takes a delete only from the owner or another
@@ -157,22 +161,33 @@ func (s *Service) deleteAbandonedPlacement(ctx context.Context, c cluster.Client
 	if err := enforceOwner(ctx, &models.Sandbox{ID: placement.SandboxID, OwnerRef: placement.OwnerRef}); err != nil {
 		return err
 	}
+	audit := s.abandonedDeleteAudit(ctx, placement)
+	audit(slog.LevelInfo, "audit sandbox destroy after its node was deleted: requested")
 	deleteCtx, cancel := context.WithTimeout(ctx, unmaterializedDeleteTimeout)
 	defer cancel()
 	if err := deleter.DeleteAbandonedPlacement(deleteCtx, placement); err != nil {
+		audit(slog.LevelWarn, "audit sandbox destroy after its node was deleted: failed", "err", err)
 		return fmt.Errorf("%w: delete the placement of a sandbox whose node was deleted: %v", ErrClusterFinalizationUnavailable, err)
 	}
-	if s.logger != nil {
-		caller := AuditCallerFromContext(ctx)
-		if caller == nil {
-			caller = &auditlog.Caller{}
-		}
-		s.logger.Info("audit sandbox destroyed after its node was deleted",
-			"sandbox_id", placement.SandboxID, "incarnation_id", placement.IncarnationID,
-			"node_id", abandonedNode(placement), "owner_ref", placement.OwnerRef,
-			"caller_kind", caller.Kind, "caller_id", caller.ID, "caller_team", caller.Team, "caller_via", caller.Via)
-	}
+	audit(slog.LevelInfo, "audit sandbox destroyed after its node was deleted")
 	return nil
+}
+
+// abandonedDeleteAudit writes deleteAbandonedPlacement's audit lines: the
+// sandbox, the deleted node, the tenant and the caller, then extra.
+func (s *Service) abandonedDeleteAudit(ctx context.Context, p cluster.Placement) func(level slog.Level, msg string, extra ...any) {
+	caller := AuditCallerFromContext(ctx)
+	if caller == nil {
+		caller = &auditlog.Caller{}
+	}
+	attrs := []any{"sandbox_id", p.SandboxID, "incarnation_id", p.IncarnationID,
+		"node_id", abandonedNode(p), "owner_ref", p.OwnerRef,
+		"caller_kind", caller.Kind, "caller_id", caller.ID, "caller_team", caller.Team, "caller_via", caller.Via}
+	return func(level slog.Level, msg string, extra ...any) {
+		if s.logger != nil {
+			s.logger.Log(ctx, level, msg, append(attrs[:len(attrs):len(attrs)], extra...)...)
+		}
+	}
 }
 
 // abandonedNode is the deleted node p is left on.

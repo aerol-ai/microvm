@@ -238,11 +238,13 @@ func TestDestroySandboxOnADeletedNodeRetries(t *testing.T) {
 // but its deletes of a sandbox left on a deleted node go to the cell as its
 // own (cluster.AbandonedDeleter), which here deletes with the server's
 // rounds. remote false is a flat cluster's gateway that has the method;
-// worker is a worker in remote mode, which has no deleter (round 4 R4-1).
+// worker is a worker in remote mode, which has no deleter (round 4 R4-1);
+// cellErr is a cell that refuses the delete.
 type deletedNodeRemote struct {
 	*deletedNodeCluster
 	remote  bool
 	worker  bool
+	cellErr error
 	viaCell int
 }
 
@@ -254,6 +256,9 @@ func (c *deletedNodeRemote) DeleteAbandonedPlacementViaCell(ctx context.Context,
 	c.mu.Lock()
 	c.viaCell++
 	c.mu.Unlock()
+	if c.cellErr != nil {
+		return c.cellErr
+	}
 	return (&deletedNodeServer{deletedNodeCluster: c.deletedNodeCluster}).DeleteAbandonedPlacement(ctx, p)
 }
 
@@ -319,15 +324,43 @@ func TestDestroySandboxOnADeletedNodeInRemoteMode(t *testing.T) {
 			if found || rc.viaCell != 1 {
 				t.Fatalf("placement found=%v after %d cell deletes, want gone after 1", found, rc.viaCell)
 			}
-			line := logs.String()
-			if !strings.Contains(line, "audit sandbox destroyed after its node was deleted") || !strings.Contains(line, tc.caller) || !strings.Contains(line, "owner_ref=acct-a") {
-				t.Fatalf("audit line = %q, want the caller %q", line, tc.caller)
+			// Round 4 R4-3: a line before the delete is sent, and one after.
+			lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+			if len(lines) != 2 || !strings.Contains(lines[0], "requested") || !strings.Contains(lines[1], "audit sandbox destroyed after its node was deleted") {
+				t.Fatalf("audit lines = %q, want the request, then the result", lines)
+			}
+			for _, line := range lines {
+				if !strings.Contains(line, tc.caller) || !strings.Contains(line, "owner_ref=acct-a") {
+					t.Fatalf("audit line = %q, want the caller %q", line, tc.caller)
+				}
 			}
 			if err := svc.DestroySandbox(tc.ctx, id); !errors.Is(err, store.ErrNotFound) || rc.viaCell != 1 {
 				t.Fatalf("second DELETE = %v after %d cell deletes, want ErrNotFound and no second write", err, rc.viaCell)
 			}
 		})
 	}
+
+	// Round 4 R4-3: a delete the cell refuses still leaves the caller on
+	// record, with the result.
+	t.Run("the cell refuses", func(t *testing.T) {
+		svc, dc, _ := newAbandonedHarness(t, false)
+		rc := &deletedNodeRemote{deletedNodeCluster: dc, remote: true, cellErr: fmt.Errorf("%w: no", cluster.ErrPeerProposalRefused)}
+		svc.AttachCluster(rc)
+		var logs bytes.Buffer
+		svc.logger = slog.New(slog.NewTextHandler(&logs, nil))
+		dc.put(abandonedTestPlacement("sb-remote-refused", abandonedDeleted, nil))
+		if err := svc.DestroySandbox(tokenCaller, "sb-remote-refused"); !errors.Is(err, ErrClusterFinalizationUnavailable) {
+			t.Fatalf("DestroySandbox = %v, want ErrClusterFinalizationUnavailable", err)
+		}
+		lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+		if len(lines) != 2 || !strings.Contains(lines[0], "requested") || !strings.Contains(lines[1], "failed") ||
+			!strings.Contains(lines[1], "caller_id=tok-alice") || !strings.Contains(lines[1], "level=WARN") {
+			t.Fatalf("audit lines = %q, want the request, then the failure", lines)
+		}
+		if _, found := dc.get("sb-remote-refused"); !found {
+			t.Fatal("a refused delete removed the placement")
+		}
+	})
 
 	// The facades (Daytona, Runloop) take the same path.
 	t.Run("a facade delete", func(t *testing.T) {
