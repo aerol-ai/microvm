@@ -119,6 +119,13 @@ func run(o options) (result, error) {
 		if !ok || rel == "" {
 			return result{}, fmt.Errorf("%s holds %q, outside %s", o.zip, f.Name, oldPrefix)
 		}
+		// The name is joined to -src below. A Go module zip holds only plain
+		// relative names (the go command refuses others), and this one was
+		// checked against the checksum database, but refuse any other here
+		// too: no name may reach outside -src.
+		if strings.Contains(rel, "..") || strings.Contains(rel, `\`) || !filepath.IsLocal(rel) {
+			return result{}, fmt.Errorf("%s holds %q, which is not a plain relative path", o.zip, f.Name)
+		}
 		names = append(names, rel)
 	}
 	if err := sameFiles(o.src, names); err != nil {
