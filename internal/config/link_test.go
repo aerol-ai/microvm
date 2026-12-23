@@ -77,6 +77,34 @@ func TestLinkConfigLoad(t *testing.T) {
 	}
 }
 
+// TestRemoteFirstNodeNeedsNoPeers is the regression test for BYOC M1
+// review P2-W2: a remote data plane's first node has no gossip peer and
+// may not bootstrap, so Load must take it with no SB_BOOTSTRAP_PEERS. A
+// node that is not remote still needs them.
+func TestRemoteFirstNodeNeedsNoPeers(t *testing.T) {
+	for _, role := range []string{NodeRoleWorker, NodeRoleIngress} {
+		t.Run(role, func(t *testing.T) {
+			setJoinClusterEnv(t, role)
+			t.Setenv("SB_CLUSTER_ORCHESTRATOR", "remote")
+			t.Setenv("SB_BOOTSTRAP_PEERS", "")
+			if role == NodeRoleIngress {
+				t.Setenv("SB_CLUSTER_ORCHESTRATOR_FILE", writeOrchestratorFile(t, `{"endpoints":["link.cell-1.example:443"]}`))
+			}
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("remote %s with no peers: %v", role, err)
+			}
+			if !cfg.OrchestratorRemote() || len(cfg.BootstrapPeers) != 0 {
+				t.Fatalf("remote %v, peers %v", cfg.OrchestratorRemote(), cfg.BootstrapPeers)
+			}
+			t.Setenv("SB_CLUSTER_ORCHESTRATOR", "")
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_BOOTSTRAP_PEERS is required") {
+				t.Fatalf("a flat %s with no peers = %v", role, err)
+			}
+		})
+	}
+}
+
 func TestValidateLinkConfig(t *testing.T) {
 	good := writeOrchestratorFile(t, `{"endpoints":["link.cell-1.example:443","10.1.0.5:7443"]}`)
 	bad := writeOrchestratorFile(t, `{"endpoints":[]}`)

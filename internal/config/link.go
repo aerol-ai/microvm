@@ -128,6 +128,12 @@ func (c Config) ServesSandboxRoutes() bool { return !c.ClusterNoSandboxRoutes }
 // TestLinkLanesBoundMatches keeps the two equal.
 const MaxLinkLanes = 16
 
+// orchestratorRemoteEnv reports SB_CLUSTER_ORCHESTRATOR=remote for the
+// cluster checks that run before loadLinkConfig, which refuses a bad value.
+func orchestratorRemoteEnv() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("SB_CLUSTER_ORCHESTRATOR")), "remote")
+}
+
 // loadLinkConfig reads the link settings after the node roles are known.
 func (cfg *Config) loadLinkConfig() error {
 	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("SB_CLUSTER_ORCHESTRATOR"))); v {

@@ -57,6 +57,9 @@ func TestJoinRemoteGateway(t *testing.T) {
 	if err != nil || !slices.Equal(got.Endpoints, r.srv.linkEndpoints) {
 		t.Fatalf("orchestrator file = %+v, %v", got, err)
 	}
+	if cfg, err := loadWrittenConfig(t, r); err != nil || !cfg.OrchestratorRemote() || cfg.ClusterOrchestratorFile != file {
+		t.Fatalf("sandboxd on what the join wrote: %v (remote %v, file %q)", err, cfg.OrchestratorRemote(), cfg.ClusterOrchestratorFile)
+	}
 	if !strings.Contains(r.out.String(), "waiting until the orchestrator sees node-a through a gateway") {
 		t.Fatalf("output:\n%s", r.out.String())
 	}
@@ -85,6 +88,32 @@ func TestJoinRemoteWorkerFromSettings(t *testing.T) {
 	if exists(r.paths.orchestratorFilePath()) || r.srv.remoteCalls != 2 {
 		t.Fatalf("a worker got an orchestrator file, or the join was not remote (%d)", r.srv.remoteCalls)
 	}
+	// The first node of a data plane has no peer: sandboxd must still
+	// start on what the join wrote (BYOC M1 review P2-W2).
+	cfg, err := loadWrittenConfig(t, r)
+	if err != nil {
+		t.Fatalf("sandboxd would not start on what the join wrote: %v", err)
+	}
+	if !cfg.OrchestratorRemote() || !cfg.IsWorker() || len(cfg.BootstrapPeers) != 0 {
+		t.Fatalf("loaded: remote %v, worker %v, peers %v", cfg.OrchestratorRemote(), cfg.IsWorker(), cfg.BootstrapPeers)
+	}
+}
+
+// loadWrittenConfig runs sandboxd's own config.Load on the files the join
+// wrote, as systemd hands them over: sandboxd.env, then cluster.env on
+// top. The rig's fake restart cannot tell whether sandboxd would start.
+func loadWrittenConfig(t *testing.T, r *joinRig) (config.Config, error) {
+	t.Helper()
+	for _, f := range []string{r.paths.EnvFile, r.paths.ClusterEnv} {
+		env, err := readEnvFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range env {
+			t.Setenv(k, v)
+		}
+	}
+	return config.Load()
 }
 
 // The wait ends only when the orchestrator lists the node: a sandboxd that
