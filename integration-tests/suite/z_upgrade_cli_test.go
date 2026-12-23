@@ -263,6 +263,7 @@ func TestUpgradeCLIApplySingleNode(t *testing.T) {
 	waitRunning(t, sb)
 	execOK(t, sb, "echo before > /tmp/uc661")
 
+	allowUnsignedUpgrades(t, harness.LoadIntegrationTargets())
 	start := time.Now()
 	r := aerolvmOnNode(t, "upgrade", "apply", upgradeLive.versionB, "--from", upgradeLive.dirB, "--allow-unversioned", "--wait")
 	if r.code != 0 {

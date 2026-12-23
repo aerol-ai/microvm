@@ -93,7 +93,7 @@ func TestUC80_FirecrackerTemplateClonesDistinctEntropy(t *testing.T) {
 	defer cancel()
 
 	tmpl, err := c.SDK().CreateTemplate(ctx, sdktypes.CreateTemplateOptions{
-		Image: "docker://alpine:3.20",
+		Image: "docker://" + harness.DefaultImage,
 	})
 	if err != nil {
 		t.Fatalf("create template: %v", err)

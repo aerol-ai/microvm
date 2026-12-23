@@ -97,10 +97,10 @@ func TestParityCreatePolicyRefusesLive(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 		defer cancel()
 
-		_, err := c.SDK().Create(ctx, sdktypes.CreateSandboxOptions{Image: "alpine:3.20", Name: harness.UniqueName(sc, t) + "-cpu", CPU: 32})
+		_, err := c.SDK().Create(ctx, sdktypes.CreateSandboxOptions{Image: harness.DefaultImage, Name: harness.UniqueName(sc, t) + "-cpu", CPU: 32})
 		requirePolicyRefusal(t, err, "limits.max_cpu")
 		_, err = c.SDK().Create(ctx, sdktypes.CreateSandboxOptions{
-			Image: "alpine:3.20", Name: harness.UniqueName(sc, t) + "-gpu", GPUs: &sdktypes.GPURequest{Count: 1},
+			Image: harness.DefaultImage, Name: harness.UniqueName(sc, t) + "-gpu", GPUs: &sdktypes.GPURequest{Count: 1},
 		})
 		requirePolicyRefusal(t, err, "allow_gpu")
 
@@ -115,7 +115,7 @@ func TestParityCreatePolicyRefusesLive(t *testing.T) {
 		deadline := time.Now().Add(45 * time.Second)
 		for attempt := 0; ; attempt++ {
 			var made *microvm.Sandbox
-			made, err = c.SDK().Create(ctx, sdktypes.CreateSandboxOptions{Image: "alpine:3.20", Name: harness.UniqueName(sc, t) + "-rt" + strconv.Itoa(attempt), Runtime: "docker"})
+			made, err = c.SDK().Create(ctx, sdktypes.CreateSandboxOptions{Image: harness.DefaultImage, Name: harness.UniqueName(sc, t) + "-rt" + strconv.Itoa(attempt), Runtime: "docker"})
 			if err != nil || time.Now().After(deadline) {
 				if made != nil {
 					_ = made.Destroy(ctx)
@@ -317,7 +317,7 @@ func TestParityNormalVolumeSurvivesLive(t *testing.T) {
 	}
 
 	_, err := c.SDK().Create(ctx, sdktypes.CreateSandboxOptions{
-		Image: "alpine:3.20", Name: harness.UniqueName(sc, t) + "-flip",
+		Image: harness.DefaultImage, Name: harness.UniqueName(sc, t) + "-flip",
 		PlatformVolumes: []sdktypes.PlatformVolumeMount{{Name: keep, Path: "/keep", DeleteWithSandbox: true}},
 	})
 	var apiErr *microvm.APIError

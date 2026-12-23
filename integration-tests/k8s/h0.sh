@@ -35,7 +35,7 @@ wait_ready
 wait_api
 
 t0=$(ms)
-created="$(api /v1/sandboxes -X POST -d '{"image":"alpine:3.20","runtime":"gvisor"}')"
+created="$(api /v1/sandboxes -X POST -d '{"image":"public.ecr.aws/docker/library/alpine:3.20","runtime":"gvisor"}')"
 t1=$(ms)
 id="$(jq -r '.id // empty' <<<"$created")"
 [[ -n "$id" ]] || { echo "h0: create returned no id: $created" >&2; exit 1; }

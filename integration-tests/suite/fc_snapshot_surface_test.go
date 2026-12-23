@@ -19,7 +19,7 @@ import (
 func registerImageSnapshot(t *testing.T, c *harness.Client, ctx context.Context, label string) string {
 	t.Helper()
 	name := fcSnapshotName(t, label)
-	if _, err := c.SDK().RegisterSnapshot(ctx, sdktypes.RegisterSnapshotOptions{Name: name, Image: "alpine:3.20"}); err != nil {
+	if _, err := c.SDK().RegisterSnapshot(ctx, sdktypes.RegisterSnapshotOptions{Name: name, Image: harness.DefaultImage}); err != nil {
 		t.Fatalf("register snapshot %q: %v", name, err)
 	}
 	t.Cleanup(func() {
@@ -120,7 +120,7 @@ func TestV1SnapshotDelete(t *testing.T) {
 	defer cancel()
 
 	name := fcSnapshotName(t, "del")
-	if _, err := c.SDK().RegisterSnapshot(ctx, sdktypes.RegisterSnapshotOptions{Name: name, Image: "alpine:3.20"}); err != nil {
+	if _, err := c.SDK().RegisterSnapshot(ctx, sdktypes.RegisterSnapshotOptions{Name: name, Image: harness.DefaultImage}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
 	if err := c.SDK().DeleteSnapshot(ctx, name); err != nil {

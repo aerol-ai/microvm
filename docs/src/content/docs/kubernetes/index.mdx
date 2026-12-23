@@ -101,8 +101,9 @@ A gateway is what [Cluster Setup](/cluster/how-it-works/) calls an **ingress nod
 | `ghcr.io/aerol-ai/aerolvm-runtime` | The worker's `runtime` container: containerd, runc and gVisor |
 | `ghcr.io/aerol-ai/aerolvm-edge` | The HTTPS edge, when you turn it on |
 | `ghcr.io/aerol-ai/aerolvm-operator` | The operator (cluster mode) |
+| `ghcr.io/aerol-ai/aerolvm-netprobe` | Not part of the install: the probe sandbox that `aerolvm k8s verify --sealed-probe` starts |
 
-All four are built for amd64 and arm64, and signed by AerolVM's release workflow. To use a mirror, set `image.registry`.
+All five are built for amd64 and arm64, and signed by AerolVM's release workflow. To use a mirror, set `image.registry`, and mirror `aerolvm-netprobe` too if you run the sealed probe.
 
 ## Why the worker pod is privileged
 

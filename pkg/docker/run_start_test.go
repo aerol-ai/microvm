@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // TestStartReportsTheRunStart: a start reports Docker's State.StartedAt, the
@@ -56,6 +58,39 @@ func TestStartReportsTheRunStart(t *testing.T) {
 
 	if got := runStartedAt(containerInspect{}); !got.IsZero() {
 		t.Fatalf("runStartedAt without a State = %v, want zero", got)
+	}
+}
+
+// TestCreateReportsTheRunStart: a create reports its first run's start too,
+// from the inspect it already makes (no extra call), so the service can
+// tell a late event of an earlier container of the same name (#1890).
+func TestCreateReportsTheRunStart(t *testing.T) {
+	ip, _, closeFn := toolboxServer(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	defer closeFn()
+	body := strings.Replace(inspectBody("cid", "/sb-run-create", ip, true, "running", 7), `"Pid":7`, `"Pid":7,"StartedAt":"2026-12-23T10:11:12.123456789Z"`, 1)
+	inspects := 0
+	d := &fakeDaemon{
+		t: t,
+		imageInspect: func() *http.Response {
+			return jsonResponse(http.StatusOK, map[string]any{"Config": map[string]any{"Entrypoint": []string{"/bin/sh"}}})
+		},
+		create: func() *http.Response { return jsonResponse(http.StatusCreated, map[string]string{"Id": "cid"}) },
+		start:  func() *http.Response { return textResponse(http.StatusNoContent, "") },
+		containerGet: func() *http.Response {
+			inspects++
+			return textResponse(http.StatusOK, body)
+		},
+	}
+	c := newCreateClient(t, d, true, nil)
+	rt, err := c.Create(context.Background(), models.CreateSandboxRequest{Image: "img"}, "sb-run-create", "tok", nil)
+	if err != nil {
+		t.Fatalf("Create() = %v", err)
+	}
+	if want := time.Date(2026, 12, 23, 10, 11, 12, 123456789, time.UTC); !rt.StartedAt.Equal(want) {
+		t.Fatalf("StartedAt = %v, want %v", rt.StartedAt, want)
+	}
+	if inspects != 1 {
+		t.Fatalf("container inspects = %d, want the create's one", inspects)
 	}
 }
 

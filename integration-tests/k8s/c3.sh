@@ -28,7 +28,7 @@ wait_ready
 wait_api
 wx() { kubectl -n "$NS" exec "$POD" -c worker -- sh -c "$1"; }
 say "conflist range: $(wx "grep -o '\"subnet\": *\"[^\"]*\"' /etc/cni/net.d/aerolvm.conflist")"
-mk() { api /v1/sandboxes -X POST -d "{\"image\":\"alpine:3.20\",\"runtime\":\"$1\"}" | jq -r '.id // empty'; }
+mk() { api /v1/sandboxes -X POST -d "{\"image\":\"public.ecr.aws/docker/library/alpine:3.20\",\"runtime\":\"$1\"}" | jq -r '.id // empty'; }
 run() { api "/v1/sandboxes/$1/toolbox/process/execute" -X POST -d "{\"command\":\"$2\"}" | jq -r '"exit \(.exit_code): \(.stdout | gsub("\n"; " | ") | .[0:200])"'; }
 r="$(mk docker)"; g="$(mk gvisor)"
 [[ -n "$r" && -n "$g" ]] || { echo "c3: creates failed" >&2; exit 1; }

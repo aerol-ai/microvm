@@ -199,7 +199,7 @@ var firecrackerFileEstimate = map[string]uint64{
 // installed binary it replaces, with room to grow, else a fixed guess.
 func stagedSizeEstimate(p Paths, asset string) uint64 {
 	role := assetBinary(asset)
-	if role == roleRelease {
+	if role == roleRelease || isSignedChecksumsFile(asset) {
 		return 1 << 20
 	}
 	if dst := installedPath(p, asset); dst != "" {

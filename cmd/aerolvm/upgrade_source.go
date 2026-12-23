@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -35,8 +36,13 @@ import (
 const defaultReleaseURL = "https://github.com/aerol-ai/microvm/releases/download"
 
 const (
-	checksumsName = "checksums.txt"
-	manifestName  = "manifest.json"
+	checksumsName = release.ChecksumsName
+	// checksumsSigName is the release key's signature over checksums.txt.
+	// aerolvm only carries it: the key check needs the root helper's key
+	// set, which this cross-platform CLI does not link, and the node's
+	// upgrader is what must trust it.
+	checksumsSigName = release.ChecksumsSigName
+	manifestName     = "manifest.json"
 	// bundleFormat is the offline bundle layout this aerolvm writes and
 	// reads. A bundle with another number is refused before anything is
 	// read from it.
@@ -68,6 +74,11 @@ type releaseSet struct {
 	// paths maps each of files to a local copy; nil for the release URL,
 	// where the nodes download them.
 	paths map[string]string
+	// signed maps checksums.txt and its signature to their SHA-256, for
+	// the request's SignedChecksums; nil when the release has no signature
+	// (a release from before signed checksums, a dev build). With paths
+	// set, paths names both too.
+	signed map[string]string
 	// meta is release.json; nil when the release has none (releases before
 	// v0.7.0, dev builds).
 	meta *release.Metadata
@@ -88,6 +99,14 @@ func (s *releaseSet) arches() []string {
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+// uploads is every file an offline set sends the server, sorted: the
+// release files and the signed checksums.
+func (s *releaseSet) uploads() map[string]string {
+	out := maps.Clone(s.files)
+	maps.Copy(out, s.signed)
 	return out
 }
 
@@ -303,6 +322,9 @@ func loadDirSource(dir, version string, arches []string) (*releaseSet, error) {
 	if err := set.checkDir(dir); err != nil {
 		return nil, err
 	}
+	if err := set.addSigned(dir); err != nil {
+		return nil, fmt.Errorf("--from %s: %w", dir, err)
+	}
 	if p, ok := set.paths[release.FileName]; ok {
 		if set.meta, err = readMeta(p, version); err != nil {
 			return nil, fmt.Errorf("--from %s: %w", dir, err)
@@ -338,6 +360,29 @@ func (s *releaseSet) checkDir(dir string) error {
 			return fmt.Errorf("--from %s: %s is larger than the 256 MiB upload limit", dir, name)
 		}
 		s.paths[name] = path
+	}
+	return nil
+}
+
+// addSigned notes dir's checksums.txt and its signature, when dir has the
+// signature: they go to the server with the files, and the node checks the
+// signature before it trusts a hash. Without one the set has none.
+func (s *releaseSet) addSigned(dir string) error {
+	sigPath := filepath.Join(dir, checksumsSigName)
+	if fi, err := os.Stat(sigPath); err != nil || !fi.Mode().IsRegular() {
+		return nil
+	}
+	s.signed = map[string]string{}
+	for _, name := range []string{checksumsName, checksumsSigName} {
+		path := filepath.Join(dir, name)
+		sum, size, err := hashFile(path)
+		if err != nil {
+			return err
+		}
+		if size > maxMetaBytes {
+			return fmt.Errorf("%s is larger than %d bytes", name, maxMetaBytes)
+		}
+		s.signed[name], s.paths[name] = sum, path
 	}
 	return nil
 }
@@ -584,13 +629,30 @@ func (f *releaseFetcher) download(ctx context.Context, version, name, path, want
 	return n, nil
 }
 
-// checksums downloads and parses a release's checksums.txt.
-func (f *releaseFetcher) checksums(ctx context.Context, version string) (map[string]string, error) {
+// checksums downloads and parses a release's checksums.txt, and hashes
+// it with its signature for SignedChecksums (nil when the release
+// publishes no signature).
+func (f *releaseFetcher) checksums(ctx context.Context, version string) (sums, signed map[string]string, err error) {
 	raw, err := f.small(ctx, version, checksumsName, maxMetaBytes)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return parseChecksums(strings.NewReader(string(raw)))
+	if sums, err = parseChecksums(strings.NewReader(string(raw))); err != nil {
+		return nil, nil, err
+	}
+	sig, err := f.small(ctx, version, checksumsSigName, maxMetaBytes)
+	if errors.Is(err, errNotPublished) {
+		return sums, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return sums, map[string]string{checksumsName: sha256Hex(raw), checksumsSigName: sha256Hex(sig)}, nil
+}
+
+func sha256Hex(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
 }
 
 // meta downloads release.json for version, checked against sum when given.
@@ -604,8 +666,7 @@ func (f *releaseFetcher) meta(ctx context.Context, version, sum string) (*releas
 		return nil, err
 	}
 	if sum != "" {
-		h := sha256.Sum256(raw)
-		if got := hex.EncodeToString(h[:]); got != sum {
+		if got := sha256Hex(raw); got != sum {
 			return nil, fmt.Errorf("%s of %s has SHA-256 %s, but %s says %s", release.FileName, version, got, checksumsName, sum)
 		}
 	}
@@ -622,7 +683,7 @@ func (f *releaseFetcher) meta(ctx context.Context, version, sum string) (*releas
 // loadReleaseSource reads a published release's hashes: the nodes download
 // the files themselves, and check them against these.
 func (f *releaseFetcher) loadReleaseSource(ctx context.Context, version string, arches []string) (*releaseSet, error) {
-	sums, err := f.checksums(ctx, version)
+	sums, signed, err := f.checksums(ctx, version)
 	if err != nil {
 		return nil, fmt.Errorf("read the release's %s: %w", checksumsName, err)
 	}
@@ -630,7 +691,7 @@ func (f *releaseFetcher) loadReleaseSource(ctx context.Context, version string, 
 	if err != nil {
 		return nil, fmt.Errorf("release %s: %w", version, err)
 	}
-	set := &releaseSet{version: version, origin: f.base + "/" + version, files: files, cleanup: func() {}}
+	set := &releaseSet{version: version, origin: f.base + "/" + version, files: files, signed: signed, cleanup: func() {}}
 	if sum, ok := files[release.FileName]; ok {
 		if set.meta, err = f.meta(ctx, version, sum); err != nil {
 			return nil, err
@@ -642,15 +703,26 @@ func (f *releaseFetcher) loadReleaseSource(ctx context.Context, version string, 
 	return set, nil
 }
 
-// loadSource is --from (a directory or a bundle) or the release URL.
+// loadSource is --from (a directory or a bundle) or the release URL. A set
+// with no signed checksums is sent anyway, with a warning: a node from
+// before the signature check installs it as it always did, and a newer
+// node refuses it with the reason, so this CLI can still upgrade an older
+// cluster to an older release.
 func (a *app) loadSource(ctx context.Context, c *commonFlags, from, releaseURL, version string, arches []string) (*releaseSet, error) {
+	var set *releaseSet
+	var err error
 	switch {
 	case from == "":
-		return a.releaseFetcher(c, releaseURL).loadReleaseSource(ctx, version, arches)
+		set, err = a.releaseFetcher(c, releaseURL).loadReleaseSource(ctx, version, arches)
 	case isBundlePath(from):
-		return loadBundleSource(from, version, arches)
+		set, err = loadBundleSource(from, version, arches)
+	default:
+		set, err = loadDirSource(from, version, arches)
 	}
-	return loadDirSource(from, version, arches)
+	if err == nil && set.signed == nil {
+		a.note("aerolvm: warning: %s has no %s; a node whose sandboxd checks release signatures refuses to install it", set.origin, checksumsSigName)
+	}
+	return set, err
 }
 
 // parseArches reads --arch amd64,arm64.

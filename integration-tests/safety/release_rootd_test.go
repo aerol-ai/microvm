@@ -46,8 +46,11 @@ func TestReleaseWorkflowSignsTheRootHelper(t *testing.T) {
 	if n := strings.Count(wf, value); n != 1 || !strings.Contains(wf, "        env:\n          "+value+"\n") {
 		t.Errorf("the signing key's value appears %d times, or not as one step's env", n)
 	}
-	if n := strings.Count(wf, "secrets.AEROLVM_ROOTD_SIGNING_KEY"); n != 2 {
-		t.Errorf("release.yml names the signing key %d times; only sign-rootd may", n)
+	// sign-release reads the same key, under the same rules
+	// (TestReleaseWorkflowSignsChecksumsAndImages); no other job names it.
+	const secret = "secrets.AEROLVM_ROOTD_SIGNING_KEY"
+	if n, inRootd, inRelease := strings.Count(wf, secret), strings.Count(job(wf, "sign-rootd"), secret), strings.Count(job(wf, "sign-release"), secret); n != 4 || inRootd != 2 || inRelease != 2 {
+		t.Errorf("release.yml names the signing key %d times (sign-rootd %d, sign-release %d); want twice in each of those jobs and nowhere else", n, inRootd, inRelease)
 	}
 	sign := regexp.MustCompile(`(?s)- name: Sign aerolvm-rootd\n.*?\n\n`).FindString(wf)
 	if sign == "" || !strings.Contains(sign, "-no-exec") || strings.Contains(sign, "go run") || strings.Contains(sign, "go build") {

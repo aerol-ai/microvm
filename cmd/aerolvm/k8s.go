@@ -25,6 +25,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/release"
 	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 	"github.com/aerol-ai/microvm/sdk/go/pkg/microvm"
 )
@@ -52,9 +53,10 @@ const (
 	k8sFail = "fail"
 	k8sSkip = "skip"
 
-	// The release workflow's keyless signing identity (RELEASE-VERIFICATION.md).
-	k8sSignerIdentity = `^https://github.com/aerol-ai/microvm/.github/workflows/release.yml@refs/tags/v`
-	k8sSignerIssuer   = "https://token.actions.githubusercontent.com"
+	// The release workflow's keyless signing identity (RELEASE-VERIFICATION.md),
+	// the rule anything that checks a release shares (pkg/release).
+	k8sSignerIdentity = release.SignerIdentityRegexp
+	k8sSignerIssuer   = release.SignerIssuer
 
 	// sandboxd's SSH gateway port: open on the worker, never to sandboxes.
 	k8sSSHGatewayPort = 2220

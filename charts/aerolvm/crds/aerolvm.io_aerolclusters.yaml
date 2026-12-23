@@ -991,6 +991,108 @@ spec:
                   - name
                   type: object
                 type: array
+              ranBeforePinning:
+                description: |-
+                  RanBeforePinning are the versions the cluster ran when the operator
+                  first pinned release images, as its status says: status.version,
+                  each node's status.version, and a rollout's target. Empty for a
+                  cluster that had not run yet. The operator writes the versions once
+                  and never changes them. A version here whose release has no signed
+                  image list (a release from before the list) may still run, from
+                  this registry only, unchecked, by the digests saved here: so the
+                  cluster can replace its pods and roll back to it. No other version
+                  or registry can, so setting spec.version to an old release, or
+                  spec.images.registry to another registry, does not get around the
+                  check.
+                properties:
+                  digests:
+                    description: |-
+                      Digests are, for each version above whose release has no image
+                      list, the digests its tags named the first time the operator read
+                      them, while the cluster ran that version. Saved once and never
+                      changed: a rollback, or a pass after a time of running by tag, uses
+                      them and never reads the tags again. A version with none here does
+                      not run unchecked once the cluster no longer runs it.
+                    items:
+                      description: VersionDigests are one version's release image
+                        digests, by image name.
+                      properties:
+                        digests:
+                          additionalProperties:
+                            type: string
+                          type: object
+                        version:
+                          type: string
+                      required:
+                      - digests
+                      - version
+                      type: object
+                    type: array
+                  registry:
+                    description: Registry is spec.images.registry then, or the default
+                      registry.
+                    type: string
+                  rolloutID:
+                    description: |-
+                      RolloutID and RolloutTarget name the rollout open then, if any: one
+                      ordered before the operator checked lists. Its target counts as a
+                      version the cluster runs while status.rollout names this same
+                      rollout and target, so the node whose turn came can move to it. A
+                      rollback, or a rollout started later, has another ID or target.
+                    type: string
+                  rolloutTarget:
+                    type: string
+                  time:
+                    format: date-time
+                    type: string
+                  versions:
+                    items:
+                      type: string
+                    type: array
+                required:
+                - time
+                type: object
+              releaseImages:
+                description: |-
+                  ReleaseImages are the release images by digest, for each version
+                  the cluster runs or rolls out to. The operator resolves a version's
+                  tags once and every pod it makes or swaps to that version runs these
+                  digests, so a tag moved mid-rollout changes nothing.
+                items:
+                  description: |-
+                    ReleaseImages is one version's release images in one registry, by
+                    digest.
+                  properties:
+                    digests:
+                      additionalProperties:
+                        type: string
+                      description: |-
+                        Digests maps each release image (aerolvm, aerolvm-edge,
+                        aerolvm-runtime) to the digest (sha256:...) its tag named when the
+                        operator resolved it.
+                      type: object
+                    noImageList:
+                      description: |-
+                        NoImageList says the version's release publishes no signed image
+                        list, so the digests were recorded unchecked. Only a version in
+                        status.ranBeforePinning, in its registry, gets such a record, with
+                        the digests saved there.
+                      type: boolean
+                    registry:
+                      type: string
+                    signatureChecked:
+                      description: |-
+                        SignatureChecked says the operator checked each digest's release
+                        signature before it recorded them.
+                      type: boolean
+                    version:
+                      type: string
+                  required:
+                  - digests
+                  - registry
+                  - version
+                  type: object
+                type: array
               rollout:
                 description: Rollout is AerolVM's own upgrade record, when one exists.
                 properties:

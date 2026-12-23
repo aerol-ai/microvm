@@ -130,7 +130,7 @@ func TestSnapshotBackedFailover(t *testing.T) {
 	// would be refused by the recreate portability check before failover.
 	if _, err := c.SDK().RegisterSnapshot(ctx, sdktypes.RegisterSnapshotOptions{
 		Name:  snapName,
-		Image: "alpine:3.20",
+		Image: harness.DefaultImage,
 	}); err != nil {
 		t.Fatalf("RegisterSnapshot(%q): %v", snapName, err)
 	}

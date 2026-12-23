@@ -3,7 +3,8 @@
 // Kubernetes client libraries, and a flaw in them is reported against the
 // aerolvm-operator image only (eng review D1). It talks to AerolVM only
 // through its admin API; from the main module it imports the wire types in
-// pkg/ and nothing in internal/.
+// pkg/, and from internal/ only releasesig, the release key's check, so it
+// trusts the one key file the nodes trust (G9).
 module github.com/aerol-ai/microvm/operator
 
 go 1.26.12
@@ -16,6 +17,7 @@ require (
 	k8s.io/apiextensions-apiserver v0.37.0
 	k8s.io/apimachinery v0.37.2
 	k8s.io/client-go v0.37.2
+	oras.land/oras-go/v2 v2.7.0
 	sigs.k8s.io/controller-runtime v0.25.2
 	sigs.k8s.io/yaml v1.6.0
 )
@@ -52,6 +54,8 @@ require (
 	github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd // indirect
 	github.com/modern-go/reflect2 v1.0.3-0.20250322232337-35a7c28c31ee // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
+	github.com/opencontainers/go-digest v1.0.0 // indirect
+	github.com/opencontainers/image-spec v1.1.1 // indirect
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
 	github.com/prometheus/common v0.72.0 // indirect
 	github.com/prometheus/procfs v0.22.0 // indirect

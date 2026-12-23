@@ -18,7 +18,7 @@ func TestDaytonaCreateLive(t *testing.T) {
 	harness.Require(t, sc, "UC-252")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	st, body := fcDo(t, ctx, http.MethodPost, "", "/daytona/sandbox", map[string]any{"snapshot": "alpine:3.20"}, nil)
+	st, body := fcDo(t, ctx, http.MethodPost, "", "/daytona/sandbox", map[string]any{"snapshot": harness.DefaultImage}, nil)
 	if st != http.StatusOK {
 		t.Fatalf("Daytona create = %d, want 200 (Daytona's API answers 200); body=%s", st, string(body))
 	}
@@ -55,7 +55,7 @@ func TestDaytonaCreateClusterPlaced(t *testing.T) {
 	c := client(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	st, body := fcDo(t, ctx, http.MethodPost, "", "/daytona/sandbox", map[string]any{"snapshot": "alpine:3.20"}, nil)
+	st, body := fcDo(t, ctx, http.MethodPost, "", "/daytona/sandbox", map[string]any{"snapshot": harness.DefaultImage}, nil)
 	if st != http.StatusOK {
 		t.Fatalf("Daytona cluster create = %d, want 200; body=%s", st, string(body))
 	}

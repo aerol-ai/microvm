@@ -98,6 +98,8 @@ type InjectFile struct {
 	Content   []byte
 	GuestPath string
 	Mode      os.FileMode
+	// ReplaceExisting mirrors pkg/oci.InjectFile.ReplaceExisting.
+	ReplaceExisting bool
 }
 
 // RootfsResult is the seam-side mirror of pkg/oci.Result. The driver

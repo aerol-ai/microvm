@@ -14,6 +14,15 @@
 SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
   -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR)
 
+# AEROL_TEST_IMAGE is the image the live runs make their plain sandboxes
+# from, and the one run.sh pins the warm pools to (a create from any other
+# name misses them). It is the ECR Public copy of Docker's official
+# alpine:3.20, with the same digest: Docker Hub limits anonymous pulls per
+# IP, and a paid live run failed half way on toomanyrequests (#1793). It
+# must equal the Go suite's harness.DefaultImage; safety/test_images_test.go
+# checks that.
+AEROL_TEST_IMAGE=public.ecr.aws/docker/library/alpine:3.20
+
 # tf_init_failover runs `terraform <args>` (an init) so that a provider
 # download failing does not stop the run. Some providers are served from
 # GitHub release assets (cloudflare), and on 2026-11-09 those answered 504

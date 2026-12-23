@@ -1573,12 +1573,15 @@ var backfillFreshBootFactsAtBoot = func(svc *service.Service, ctx context.Contex
 
 // templateSweepsAtBoot are the start's template sweeps on a Firecracker
 // worker: the unhealthy rekick, then the re-saves (nested virtualization,
-// pre-overlay, snapshot format). After the rekick, so no template is kicked
-// twice: the re-save moves only ready rows. A variable so a test can see
-// that the fresh-boot back-fill ran before it.
+// pre-overlay, snapshot format), then the warning for each template whose
+// sandboxes may have no DNS until an operator creates it again (it only
+// reads). After the rekick, so no template is kicked twice: the re-save
+// moves only ready rows. A variable so a test can see that the fresh-boot
+// back-fill ran before it.
 var templateSweepsAtBoot = func(svc *service.Service, ctx context.Context) {
 	svc.RekickUnhealthyTemplatesAtStart(ctx)
 	svc.ResaveTemplateSnapshotsForNestedVirtAtStart(ctx)
+	svc.FlagTemplatesNeedingRecreateAtStart(ctx)
 }
 
 func startClusterOwnershipReplayRetry(ctx context.Context, svc *service.Service, logger *slog.Logger) {
@@ -2395,23 +2398,34 @@ type firecrackerRootfsAdapter struct {
 	inner *oci.Builder
 }
 
-func (a *firecrackerRootfsAdapter) Build(ctx context.Context, req fcruntime.RootfsBuildRequest) (*fcruntime.RootfsResult, error) {
-	inject := make([]oci.InjectFile, len(req.InjectFiles))
-	for i, f := range req.InjectFiles {
-		inject[i] = oci.InjectFile{
-			HostPath:  f.HostPath,
-			Content:   f.Content,
-			GuestPath: f.GuestPath,
-			Mode:      f.Mode,
+// ociInjectFiles converts the driver's inject files for the OCI builder.
+// One copy for both adapters: a field one of them forgot would be dropped
+// on that path alone (ReplaceExisting, and with it a template's DNS, #1792).
+func ociInjectFiles(files []fcruntime.InjectFile) []oci.InjectFile {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]oci.InjectFile, len(files))
+	for i, f := range files {
+		out[i] = oci.InjectFile{
+			HostPath:        f.HostPath,
+			Content:         f.Content,
+			GuestPath:       f.GuestPath,
+			Mode:            f.Mode,
+			ReplaceExisting: f.ReplaceExisting,
 		}
 	}
+	return out
+}
+
+func (a *firecrackerRootfsAdapter) Build(ctx context.Context, req fcruntime.RootfsBuildRequest) (*fcruntime.RootfsResult, error) {
 	res, err := a.inner.Build(ctx, oci.BuildRequest{
 		ImageRef:    req.ImageRef,
 		Auth:        req.Auth,
 		OutPath:     req.OutPath,
 		MinSizeMiB:  req.MinSizeMiB,
 		Tag:         req.Tag,
-		InjectFiles: inject,
+		InjectFiles: ociInjectFiles(req.InjectFiles),
 	})
 	if err != nil {
 		return nil, err
@@ -2517,24 +2531,16 @@ func (a *templateBuilderAdapter) Build(ctx context.Context, req service.Template
 }
 
 func (a *templateBuilderAdapter) build(ctx context.Context, req service.TemplateBuildRequest) (*service.TemplateBuildResult, error) {
-	var inject []oci.InjectFile
 	// No token, on purpose: the template's disk and snapshot are shared by
 	// every sandbox booted from it, so its agent boots token-less, serves
 	// nothing, and is adopted per sandbox over vsock (the driver's adopt op).
-	for _, f := range fcruntime.ColdBootInjectFiles(a.toolboxBinaryPath, "", nil) {
-		inject = append(inject, oci.InjectFile{
-			HostPath:  f.HostPath,
-			Content:   f.Content,
-			GuestPath: f.GuestPath,
-			Mode:      f.Mode,
-		})
-	}
+	files := fcruntime.ColdBootInjectFiles(a.toolboxBinaryPath, "", nil)
 	res, err := a.inner.Build(ctx, oci.BuildRequest{
 		ImageRef:    req.ImageRef,
 		OutPath:     req.OutPath,
 		MinSizeMiB:  req.MinSizeMiB,
 		Tag:         req.Tag,
-		InjectFiles: inject,
+		InjectFiles: ociInjectFiles(files),
 	})
 	if err != nil {
 		return nil, err
@@ -2543,6 +2549,7 @@ func (a *templateBuilderAdapter) build(ctx context.Context, req service.Template
 		RootfsPath: res.RootfsPath,
 		StagingDir: res.StagingDir,
 		SizeBytes:  res.SizeBytes,
+		ResolvConf: fcruntime.InjectsResolvConf(files),
 	}, nil
 }
 

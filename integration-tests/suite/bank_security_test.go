@@ -1635,7 +1635,7 @@ func bankPythonImage(rt bankRuntime) string {
 	if rt.vm {
 		return "public.ecr.aws/docker/library/python:3.12-alpine"
 	}
-	return "python:3.12-alpine"
+	return "public.ecr.aws/docker/library/python:3.12-alpine"
 }
 
 // bankNoIPv6Path is UC-318 over IPv6. Every host rule between sandboxes is
@@ -1896,7 +1896,7 @@ func TestBankIdempotencyKeyReuseRefused(t *testing.T) {
 			hdr := map[string]string{"Idempotency-Key": key}
 			oldSecret, newSecret := secretValue(t, "365old"), secretValue(t, "365new")
 			body := func(secret string) map[string]any {
-				return map[string]any{surface.imageField: "alpine:3.20", "env": map[string]string{"UC365_TOKEN": secret}}
+				return map[string]any{surface.imageField: harness.DefaultImage, "env": map[string]string{"UC365_TOKEN": secret}}
 			}
 
 			st, b := fcDo(t, ctx, http.MethodPost, "", surface.path, body(oldSecret), hdr)

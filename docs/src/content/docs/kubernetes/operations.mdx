@@ -100,7 +100,7 @@ Watch it: `kubectl -n aerolvm-system get aerolcluster` shows `VERSION` (wanted) 
 
 **Pod mode:** a sandbox pod keeps the name it was made with. So after the upgrade to pod names of the form `<sandbox-id>-0`, pods made before keep their old names until the sandbox is deleted, and on EKS they share one network policy group. Finish the upgrade on every worker, then make those sandboxes again. See [Pod mode upgrades](/kubernetes/pod-mode/#upgrades).
 
-**To roll back**, run `helm upgrade` again with the old `--version`, or set `cluster.version` back. A `helm rollback` works too, and keeps the newer CRDs: their new fields do no harm to an older operator.
+**To roll back**, run `helm upgrade` again with the old `--version`, or set `cluster.version` back. A `helm rollback` works too, and keeps the newer CRDs: their new fields do no harm to an older operator. The operator checks the old version's signed image list before it rolls back. A release made before signed image lists has none. Rolling back to it still works if your cluster ran it when the operator first checked (see [Signed images](/kubernetes/security/#signed-images)). Any other such release waits, and the `ImagesPinned` condition says why.
 
 In pod mode, an older release can still inspect, stop and delete sandbox pods named `<sandbox-id>-0`, but it cannot start a sandbox that the newer release made and that was then stopped. That start fails with an error and nothing is deleted; it works again once you upgrade again.
 

@@ -218,7 +218,7 @@ At the end of the install, the stack did these checks:
 - With **Firecracker VMs with nested virtualization** on, `aerolvm k8s verify` also checked the network walls from inside a Firecracker VM. Its result is part of **InstallCheck**.
 - With **Raft log disk for each server** set to `io2` or `gp3` and an AerolVM version of 0.7.7 or older, **InstallCheck** ends with `the Raft log is on each server's data disk`: that version cannot give the servers a second disk. The install still succeeds.
 
-The stack skips one check: image signatures, because it has no `cosign`. To run every check, install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) and run:
+`aerolvm k8s verify` also checks that AerolVM's release workflow signed every image. For that, the stack downloads a fixed version of `cosign` and checks the file's SHA-256 before it runs it. To run the same checks again later, install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) v3 or later and run:
 
 ```bash title="Your machine"
 aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --cluster aerolvm

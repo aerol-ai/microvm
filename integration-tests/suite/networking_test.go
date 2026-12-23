@@ -19,7 +19,7 @@ func TestExposePortReturnsURL(t *testing.T) {
 	c := client(t)
 	// A tiny http server so the exposed port has something to answer with.
 	sb := c.NewSandbox(t, sdktypes.CreateSandboxOptions{
-		Image:            "python:3.12-alpine",
+		Image:            "public.ecr.aws/docker/library/python:3.12-alpine",
 		Name:             harness.UniqueName(sc, t),
 		ContainerCommand: []string{"python3", "-m", "http.server", "8080"},
 	})

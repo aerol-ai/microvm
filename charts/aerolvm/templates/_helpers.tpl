@@ -26,7 +26,17 @@ registry and tag. */ -}}
 {{- printf "%s/%s@%s" $az.registry $az.image $az.digest -}}
 {{- else -}}
 {{- $tag := .root.Values.image.tag | default .root.Chart.AppVersion -}}
+{{- /* The digests the release stamped (values.yaml image.digests): only for
+its own registry and tag, which are what they name. */ -}}
+{{- $digest := "" -}}
+{{- if and (not .root.Values.image.tag) (eq .root.Values.image.registry "ghcr.io/aerol-ai") -}}
+{{- $digest = dig .name "" (.root.Values.image.digests | default dict) -}}
+{{- end -}}
+{{- if $digest -}}
+{{- printf "%s/%s:%s@%s" .root.Values.image.registry .name $tag $digest -}}
+{{- else -}}
 {{- printf "%s/%s:%s" .root.Values.image.registry .name $tag -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 

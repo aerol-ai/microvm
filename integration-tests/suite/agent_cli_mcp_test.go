@@ -32,7 +32,7 @@ import (
 // a run tests the branch, not a release.
 
 // agentImage has python for the dev server the expose steps start.
-const agentImage = "python:3.12-alpine"
+const agentImage = "public.ecr.aws/docker/library/python:3.12-alpine"
 
 var (
 	aerolvmOnce sync.Once

@@ -56,7 +56,7 @@ minio_store_up kubectl -n "$NS" || { say "the test MinIO did not start"; exit 1;
 say "store: MinIO at $MINIO_IP, bucket $MINIO_BUCKET"
 echo from-the-store | minio_mc pipe "store/$MINIO_BUCKET/seed" >/dev/null
 store_cat() { minio_mc cat "store/$MINIO_BUCKET/$1" 2>&1; }
-body="$(jq -cn --arg conf "$MINIO_RCLONE_CONF" --arg src "store:$MINIO_BUCKET" '{image: "alpine:3.20", runtime: "gvisor",
+body="$(jq -cn --arg conf "$MINIO_RCLONE_CONF" --arg src "store:$MINIO_BUCKET" '{image: "public.ecr.aws/docker/library/alpine:3.20", runtime: "gvisor",
   mounts: [{type: "rclone", source: $src, target: "/mnt/ext", credentials: {rclone_conf: $conf}}]}')"
 created="$(api /v1/sandboxes -X POST -d "$body" 2>&1 || true)"
 id="$(jq -r '.id // empty' <<<"$created" 2>/dev/null || true)"
