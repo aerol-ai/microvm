@@ -47,13 +47,23 @@
 //	             issuer). AWS KMS: ECDSA_SHA_256 with MessageType DIGEST.
 //	ECDSA P-384  SHA-384 of message, ASN.1 DER: ECDSA_SHA_384, DIGEST.
 //
-// Any other key is refused. A new key type is one case in newKey and a row
-// in the contract test; it changes no byte of the format, because the key
-// id already names the key. A crypto.Signer that is a KMS or Vault adapter
-// should cache its Public(): Sign calls it every time.
+// Any other key is refused, and so is an Ed25519 key that is not a
+// canonical encoding or is a point of small order (with one, a signature
+// verifies without the private key). A new key type is one case in newKey
+// and a row in the contract test; it changes no byte of the format,
+// because the key id already names the key. A crypto.Signer that is a KMS
+// or Vault adapter should cache its Public(): Sign calls it every time.
 //
 // A KeySet maps key id to public key, so a rotation holds the old key and
-// the new one side by side, and Verify reports which one signed.
+// the new one side by side, and Verify reports which one signed. A KeySet
+// should hold only the keys allowed to sign the one kind it checks.
+//
+// # What Verify does not check
+//
+// Verify says who signed what, and nothing about when or for whom: it
+// checks no expiry, audience or replay. A kind that needs them puts them
+// in its payload (an expiry time, the node it is for, a nonce or a
+// counter) and checks them after Verify.
 //
 // # Limits
 //
@@ -75,6 +85,8 @@ package signing
 import (
 	"bytes"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -115,9 +127,10 @@ var (
 	// ErrMalformed: not a signed message of this version, or one that
 	// breaks a size limit (empty and truncated input land here).
 	ErrMalformed = errors.New("signing: malformed signed message")
-	// ErrUnknownKey: signed by a key the key set does not hold, such as a
-	// key a rotation has removed.
-	ErrUnknownKey = errors.New("signing: signed by a key not in the key set")
+	// ErrUnknownKey: the message names a key the key set does not hold. It
+	// is not verified, so it may be noise as well as a key a rotation has
+	// removed.
+	ErrUnknownKey = errors.New("signing: names a key not in the key set")
 	// ErrBadSignature: the signature does not verify under the key the
 	// message names.
 	ErrBadSignature = errors.New("signing: bad signature")
@@ -156,8 +169,8 @@ func Sign(s crypto.Signer, kind string, payload []byte) ([]byte, error) {
 	if len(payload) == 0 || len(payload) > MaxPayloadSize {
 		return nil, fmt.Errorf("%w: %d bytes, want 1 to %d", ErrPayloadSize, len(payload), MaxPayloadSize)
 	}
-	if s == nil {
-		return nil, fmt.Errorf("%w: no signer", ErrUnsupportedKey)
+	if err := checkSigner(s); err != nil {
+		return nil, err
 	}
 	k, err := newKey(s.Public())
 	if err != nil {
@@ -179,7 +192,10 @@ func Sign(s crypto.Signer, kind string, payload []byte) ([]byte, error) {
 // form). The payload is a copy: changing signed later does not change it.
 //
 // The checks run in this order: format, key, signature, kind. So
-// ErrWrongKind is only ever a genuine signature on another kind.
+// ErrWrongKind is only ever a genuine signature on another kind, while
+// ErrMalformed and ErrUnknownKey come before any signature is checked and
+// may be noise. Expiry, audience and replay are the caller's to check, in
+// the payload (see "What Verify does not check").
 func Verify(keys KeySet, kind string, signed []byte) (payload []byte, keyID string, err error) {
 	if err := checkKind(kind); err != nil {
 		return nil, "", err
@@ -199,6 +215,26 @@ func Verify(keys KeySet, kind string, signed []byte) (payload []byte, keyID stri
 		return nil, "", ErrWrongKind
 	}
 	return bytes.Clone(p.payload), hex.EncodeToString(p.id[:]), nil
+}
+
+// checkSigner refuses the signer values whose Public would panic: none at
+// all, a nil ECDSA key, and an Ed25519 private key of the wrong size (a
+// 32-byte seed passed as the 64-byte key is the usual one). Any other
+// signer answers for its own Public.
+func checkSigner(s crypto.Signer) error {
+	switch k := s.(type) {
+	case nil:
+		return fmt.Errorf("%w: no signer", ErrUnsupportedKey)
+	case *ecdsa.PrivateKey:
+		if k == nil {
+			return fmt.Errorf("%w: nil ECDSA private key", ErrUnsupportedKey)
+		}
+	case ed25519.PrivateKey:
+		if len(k) != ed25519.PrivateKeySize {
+			return fmt.Errorf("%w: Ed25519 private key of %d bytes, want %d", ErrUnsupportedKey, len(k), ed25519.PrivateKeySize)
+		}
+	}
+	return nil
 }
 
 // checkKind enforces the kind rules: 1 to MaxKindLen bytes, a lowercase

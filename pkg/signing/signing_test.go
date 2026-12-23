@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -133,6 +134,15 @@ func mustKeyID(t *testing.T, pub crypto.PublicKey) string {
 	return id
 }
 
+func mustRawID(t *testing.T, pub crypto.PublicKey) [keyIDSize]byte {
+	t.Helper()
+	b, err := hex.DecodeString(mustKeyID(t, pub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return [keyIDSize]byte(b)
+}
+
 func isAny(err error, targets ...error) bool {
 	for _, target := range targets {
 		if errors.Is(err, target) {
@@ -226,6 +236,14 @@ func TestKindAndPayloadAreFramed(t *testing.T) {
 	if _, _, err := Verify(keys, "a", ab); !errors.Is(err, ErrWrongKind) {
 		t.Fatalf(`"ab" checked as "a": err = %v, want ErrWrongKind`, err)
 	}
+	// The kind must match whole: neither a longer nor a shorter name that
+	// shares its start passes.
+	record := mustSign(t, priv, "token-record", []byte("p"))
+	for _, asked := range []string{"token-record-delete", "token"} {
+		if _, _, err := Verify(keys, asked, record); !errors.Is(err, ErrWrongKind) {
+			t.Errorf(`"token-record" checked as %q: err = %v, want ErrWrongKind`, asked, err)
+		}
+	}
 }
 
 // TestKeyIDSwapIsRefused: pointing a message at another key in the set,
@@ -302,6 +320,7 @@ func TestSignRefuses(t *testing.T) {
 		{"empty kind", ed, "", []byte("p"), ErrBadKind},
 		{"kind too long", ed, strings.Repeat("k", MaxKindLen+1), []byte("p"), ErrBadKind},
 		{"upper case", ed, "Hold", []byte("p"), ErrBadKind},
+		{"upper case inside", ed, "hOld", []byte("p"), ErrBadKind},
 		{"digit first", ed, "9hold", []byte("p"), ErrBadKind},
 		{"dash first", ed, "-hold", []byte("p"), ErrBadKind},
 		{"space", ed, "fleet ticket", []byte("p"), ErrBadKind},
@@ -319,6 +338,12 @@ func TestSignRefuses(t *testing.T) {
 		{"nil ecdsa key", fakeSigner{pub: (*ecdsa.PublicKey)(nil)}, "hold", []byte("p"), ErrUnsupportedKey},
 		{"ecdsa point off its curve", fakeSigner{pub: offCurve}, "hold", []byte("p"), ErrUnsupportedKey},
 		{"short ed25519 key", fakeSigner{pub: ed25519.PublicKey(make([]byte, 31))}, "hold", []byte("p"), ErrUnsupportedKey},
+		{"small-order ed25519 key", fakeSigner{pub: ed25519.PublicKey(identityKey[:])}, "hold", []byte("p"), ErrUnsupportedKey},
+		{"32-byte seed as ed25519 private key", ed25519.PrivateKey(seed(3)), "hold", []byte("p"), ErrUnsupportedKey},
+		{"16-byte ed25519 private key", ed25519.PrivateKey(make([]byte, 16)), "hold", []byte("p"), ErrUnsupportedKey},
+		{"nil ecdsa private key", (*ecdsa.PrivateKey)(nil), "hold", []byte("p"), ErrUnsupportedKey},
+		{"ecdsa private key with no point", &ecdsa.PrivateKey{PublicKey: ecdsa.PublicKey{Curve: elliptic.P256()}}, "hold", []byte("p"), ErrUnsupportedKey},
+		{"ecdsa public key with nil y", fakeSigner{pub: &ecdsa.PublicKey{Curve: elliptic.P256(), X: big.NewInt(1)}}, "hold", []byte("p"), ErrUnsupportedKey},
 		{"signer fails", fakeSigner{pub: ed.Public(), err: signerDown}, "hold", []byte("p"), signerDown},
 		{"signer returns junk", fakeSigner{pub: ed.Public(), sig: make([]byte, ed25519.SignatureSize)}, "hold", []byte("p"), ErrSignerMismatch},
 		{"kms ED25519_PH_SHA_512", kmsEd25519{priv: ed, prehash: true}, "hold", []byte("p"), ErrSignerMismatch},
@@ -381,8 +406,20 @@ func TestNewKeySet(t *testing.T) {
 	if _, err := NewKeySet(); err == nil {
 		t.Error("NewKeySet() with no key: want an error")
 	}
-	if _, err := NewKeySet(priv.Public(), "not a key"); !errors.Is(err, ErrUnsupportedKey) {
-		t.Errorf("NewKeySet with a string: err = %v, want ErrUnsupportedKey", err)
+	for _, tc := range []struct {
+		name string
+		pub  crypto.PublicKey
+	}{
+		{"a string", "not a key"},
+		{"small-order ed25519 key (the identity)", ed25519.PublicKey(identityKey[:])},
+		{"the key of a seed passed as a private key", ed25519.PrivateKey(seed(3)).Public()},
+		{"ecdsa key with nil x and y", &ecdsa.PublicKey{Curve: elliptic.P256()}},
+		{"ecdsa key with nil y", &ecdsa.PublicKey{Curve: elliptic.P384(), X: big.NewInt(1)}},
+		{"ecdsa key with nil x", &ecdsa.PublicKey{Curve: elliptic.P256(), Y: big.NewInt(1)}},
+	} {
+		if _, err := NewKeySet(priv.Public(), tc.pub); !errors.Is(err, ErrUnsupportedKey) {
+			t.Errorf("NewKeySet with %s: err = %v, want ErrUnsupportedKey", tc.name, err)
+		}
 	}
 	twice := mustKeySet(t, priv.Public(), priv.Public())
 	if n := len(twice.keys); n != 1 {
@@ -393,6 +430,190 @@ func TestNewKeySet(t *testing.T) {
 	}
 	if _, _, err := Verify(KeySet{}, "hold", signed); !errors.Is(err, ErrUnknownKey) {
 		t.Errorf("zero KeySet: err = %v, want ErrUnknownKey", err)
+	}
+}
+
+// identityKey is the Ed25519 encoding of the identity point (x 0, y 1).
+var identityKey = [ed25519.PublicKeySize]byte{1}
+
+// fieldP is p = 2^255 - 19, the Ed25519 field prime.
+var fieldP = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(19))
+
+// leKey is the Ed25519 public key encoding of y (little-endian, below
+// 2^255) with the given sign bit.
+func leKey(y *big.Int, sign bool) ed25519.PublicKey {
+	k := make(ed25519.PublicKey, ed25519.PublicKeySize)
+	y.FillBytes(k)
+	slices.Reverse(k)
+	if sign {
+		k[31] |= 0x80
+	}
+	return k
+}
+
+func fromLE(b [ed25519.PublicKeySize]byte) *big.Int {
+	be := bytes.Clone(b[:])
+	slices.Reverse(be)
+	return new(big.Int).SetBytes(be)
+}
+
+// forges reports whether Go's ed25519.Verify, for some message among 256,
+// accepts the signature R = identity, S = 0 under pub, with no private
+// key. That happens only when 8·pub is the identity: a small-order key.
+func forges(pub ed25519.PublicKey) bool {
+	sig := make([]byte, ed25519.SignatureSize)
+	sig[0] = 1
+	for i := range 256 {
+		if ed25519.Verify(pub, fmt.Appendf(nil, "message %d", i), sig) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestEd25519WeakKeysAreRefused: every small-order Ed25519 key, in every
+// encoding, and every non-canonical one is refused by NewKeySet, KeyID and
+// Sign. forges shows, with Go's own ed25519.Verify, that each small-order
+// key would let anyone sign; so each row of ed25519SmallOrder is a real
+// threat, and the eight points they name are all there are.
+func TestEd25519WeakKeysAreRefused(t *testing.T) {
+	if new(big.Int).Add(fromLE(ed25519SmallOrder[3]), fromLE(ed25519SmallOrder[4])).Cmp(fieldP) != 0 {
+		t.Fatal("the two order-8 rows are not y and p-y")
+	}
+
+	var weak []ed25519.PublicKey
+	for _, y := range ed25519SmallOrder {
+		for _, sign := range []bool{false, true} {
+			k := ed25519.PublicKey(bytes.Clone(y[:]))
+			if sign {
+				k[31] |= 0x80
+			}
+			weak = append(weak, k)
+		}
+	}
+	// p and p+1 encode 0 and 1 again, non-canonically.
+	for i := range int64(2) {
+		for _, sign := range []bool{false, true} {
+			weak = append(weak, leKey(new(big.Int).Add(fieldP, big.NewInt(i)), sign))
+		}
+	}
+	if len(weak) != 14 {
+		t.Fatalf("%d small-order encodings, want 14 (libsodium's 7 rows, both signs)", len(weak))
+	}
+	for _, pub := range weak {
+		t.Run("small order "+hex.EncodeToString(pub), func(t *testing.T) {
+			if !forges(pub) {
+				t.Fatal("ed25519.Verify took no forged signature: not a small-order key")
+			}
+			refusedEverywhere(t, pub)
+		})
+	}
+
+	// Every other y >= p, either sign, is a second encoding of a point.
+	for i := int64(2); new(big.Int).Add(fieldP, big.NewInt(i)).BitLen() <= 255; i++ {
+		for _, sign := range []bool{false, true} {
+			pub := leKey(new(big.Int).Add(fieldP, big.NewInt(i)), sign)
+			t.Run("non-canonical "+hex.EncodeToString(pub), func(t *testing.T) { refusedEverywhere(t, pub) })
+		}
+	}
+
+	// The largest canonical y that is not small order passes these checks.
+	if _, err := KeyID(leKey(new(big.Int).Sub(fieldP, big.NewInt(2)), false)); err != nil {
+		t.Fatalf("y = p-2: %v", err)
+	}
+}
+
+func refusedEverywhere(t *testing.T, pub ed25519.PublicKey) {
+	t.Helper()
+	if _, err := NewKeySet(pub); !errors.Is(err, ErrUnsupportedKey) {
+		t.Errorf("NewKeySet: err = %v, want ErrUnsupportedKey", err)
+	}
+	if _, err := KeyID(pub); !errors.Is(err, ErrUnsupportedKey) {
+		t.Errorf("KeyID: err = %v, want ErrUnsupportedKey", err)
+	}
+	if _, err := Sign(fakeSigner{pub: pub, sig: make([]byte, ed25519.SignatureSize)}, "hold", []byte("p")); !errors.Is(err, ErrUnsupportedKey) {
+		t.Errorf("Sign: err = %v, want ErrUnsupportedKey", err)
+	}
+}
+
+// TestKeySetCopiesKeys: a caller that reuses a key's memory after
+// NewKeySet cannot change what the set checks. If the set kept the
+// caller's key, a message signed by whatever key now sits in that memory,
+// naming the trusted key's id, would pass as signed by the trusted key.
+func TestKeySetCopiesKeys(t *testing.T) {
+	t.Run("ed25519 buffer reused", func(t *testing.T) {
+		trusted := ed25519.NewKeyFromSeed(seed(1))
+		attacker := ed25519.NewKeyFromSeed(seed(7))
+		buf := bytes.Clone(trusted.Public().(ed25519.PublicKey))
+		keys := mustKeySet(t, ed25519.PublicKey(buf))
+		copy(buf, attacker.Public().(ed25519.PublicKey))
+
+		msg := message("key-set-entry", mustRawID(t, trusted.Public()), []byte("attacker payload"))
+		if _, _, err := Verify(keys, "key-set-entry", append(msg, ed25519.Sign(attacker, msg)...)); !errors.Is(err, ErrBadSignature) {
+			t.Fatalf("attacker's message: err = %v, want ErrBadSignature", err)
+		}
+		if _, _, err := Verify(keys, "key-set-entry", mustSign(t, trusted, "key-set-entry", []byte("p"))); err != nil {
+			t.Fatalf("trusted key's message: %v", err)
+		}
+	})
+	t.Run("ecdsa point changed", func(t *testing.T) {
+		trusted := newECDSA(t, elliptic.P256())
+		attacker := newECDSA(t, elliptic.P256())
+		// A caller's own copy of the trusted key, changed in place after.
+		pub := &ecdsa.PublicKey{Curve: elliptic.P256(), X: new(big.Int).Set(trusted.X), Y: new(big.Int).Set(trusted.Y)}
+		keys := mustKeySet(t, pub)
+		pub.X.Set(attacker.X)
+		pub.Y.Set(attacker.Y)
+
+		msg := message("key-set-entry", mustRawID(t, trusted.Public()), []byte("attacker payload"))
+		sum := sha256.Sum256(msg)
+		sig, err := ecdsa.SignASN1(rand.Reader, attacker, sum[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Verify(keys, "key-set-entry", append(msg, sig...)); !errors.Is(err, ErrBadSignature) {
+			t.Fatalf("attacker's message: err = %v, want ErrBadSignature", err)
+		}
+		if _, _, err := Verify(keys, "key-set-entry", mustSign(t, trusted, "key-set-entry", []byte("p"))); err != nil {
+			t.Fatalf("trusted key's message: %v", err)
+		}
+	})
+}
+
+// TestSignaturesAreStandard: a signature made outside this package with
+// the algorithm "Keys" names verifies, and Sign's signature verifies
+// outside it. So each key type's hash is pinned, not only the same at both
+// ends (a P-384 key that hashed with SHA-256 on both sides would pass
+// every other test).
+func TestSignaturesAreStandard(t *testing.T) {
+	for _, tc := range []struct {
+		curve elliptic.Curve
+		sum   func([]byte) []byte
+	}{
+		{elliptic.P256(), func(m []byte) []byte { s := sha256.Sum256(m); return s[:] }},
+		{elliptic.P384(), func(m []byte) []byte { s := sha512.Sum384(m); return s[:] }},
+	} {
+		t.Run(tc.curve.Params().Name, func(t *testing.T) {
+			priv := newECDSA(t, tc.curve)
+			msg := message("hold", mustRawID(t, priv.Public()), []byte("p"))
+			sig, err := ecdsa.SignASN1(rand.Reader, priv, tc.sum(msg))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := Verify(mustKeySet(t, priv.Public()), "hold", append(msg, sig...)); err != nil {
+				t.Errorf("signature made outside refused: %v", err)
+			}
+			signed := mustSign(t, priv, "hold", []byte("p"))
+			if !ecdsa.VerifyASN1(&priv.PublicKey, tc.sum(signed[:len(msg)]), signed[len(msg):]) {
+				t.Error("Sign's signature does not verify outside this package")
+			}
+		})
+	}
+	ed := ed25519.NewKeyFromSeed(seed(1))
+	msg := message("hold", mustRawID(t, ed.Public()), []byte("p"))
+	signed := mustSign(t, ed, "hold", []byte("p"))
+	if !ed25519.Verify(ed.Public().(ed25519.PublicKey), signed[:len(msg)], signed[len(msg):]) {
+		t.Error("Ed25519: Sign's signature does not verify outside this package")
 	}
 }
 
