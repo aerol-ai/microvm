@@ -568,6 +568,58 @@ func TestRemoteCellFollowsTheRollout(t *testing.T) {
 	}
 }
 
+// TestNewNodeVersion: a node with no rollout turn takes spec.version in a
+// cell of its own, and the cell's own version in a remote cell (BYOC M1
+// review P1-W1).
+func TestNewNodeVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		remote  bool
+		rollout *v1.RolloutStatus
+		status  string
+		want    string
+	}{
+		{"local cell", false, &v1.RolloutStatus{Target: "v0.7.2"}, "v0.7.2", "v0.7.1"},
+		{"remote, rollout target", true, &v1.RolloutStatus{State: upgradewire.StateFinalized, Target: "v0.7.2"}, "v0.7.1", "v0.7.2"},
+		{"remote, rolled back", true, &v1.RolloutStatus{State: upgradewire.StateRollingBack, Target: "v0.7.0"}, "v0.7.2", "v0.7.0"},
+		{"remote, no rollout: what the nodes run", true, nil, "v0.7.3", "v0.7.3"},
+		{"remote, nothing known yet", true, &v1.RolloutStatus{}, "", "v0.7.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testCluster()
+			if tc.remote {
+				c = remoteCluster()
+			}
+			c.Spec.Version = "v0.7.1"
+			c.Status.Rollout, c.Status.Version = tc.rollout, tc.status
+			if got := newNodeVersion(c); got != tc.want {
+				t.Fatalf("newNodeVersion = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRemoteCellNewNodeTakesTheCellVersion: Aerol upgraded the cell to
+// v0.7.2 while this side's spec.version still says v0.7.1. A worker made
+// now (autoscaled, or a replaced pod) runs v0.7.2, not the older version
+// the cell's join would refuse once the op set moved.
+func TestRemoteCellNewNodeTakesTheCellVersion(t *testing.T) {
+	c := bootstrapped(remoteCluster())
+	c.Spec.Version = "v0.7.1"
+	c.Status.Version = "v0.7.2"
+	c.Status.Rollout = &v1.RolloutStatus{ID: "r1", State: upgradewire.StateFinalized, Target: "v0.7.2"}
+	fresh := node("prod-general-hhhhh", v1.RoleWorker, "general", "z-a")
+	g := newNodeRig(t, c, fresh, machine("m1"), enrollSecret("avm_enroll"))
+	g.reconcile(fresh.Name)
+	p := g.pod(testWorkerNS, fresh.Name)
+	if p == nil {
+		t.Fatalf("no pod for the new worker: %+v", g.node(fresh.Name).Status)
+	}
+	if got := p.Spec.Containers[containerIndex(p.Spec.Containers, AgentContainer)].Image; got != "registry.example/aerol/aerolvm:v0.7.2" {
+		t.Fatalf("a new worker in the remote cell runs %s, want the cell's v0.7.2", got)
+	}
+}
+
 func hasEnv(env []corev1.EnvVar, name string) bool {
 	for _, e := range env {
 		if e.Name == name {
