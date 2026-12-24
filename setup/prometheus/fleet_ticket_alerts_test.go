@@ -86,31 +86,34 @@ func TestFleetTicketAlertRules(t *testing.T) {
 }
 
 // TestFleetTicketClockAlertsFire runs promtool's unit tests for the clock
-// alerts (testdata/sandboxd-fleet-ticket-clock.test.yaml): a clock 7 s
-// ahead or behind the scrape fires each skew alert and 4 s does not, and a
-// host that stopped syncing fires the not-synced alert before it drifts.
-// It runs them on the setup file and again on the Helm chart's copies,
-// whose group has no 30s interval of its own. It needs promtool on PATH
-// (or PROMTOOL), and skips without it unless AEROLVM_CHART_TOOLS=require.
+// alerts: a clock 7 s ahead or behind the scrape fires each skew alert and
+// 4 s does not, and a host that stopped syncing fires the not-synced alert
+// before it drifts. Both files run on the setup rules. The Helm chart
+// carries SandboxdClockSkew only, so its copy runs again under
+// testdata/sandboxd-clock-skew.test.yaml, in a group with no 30s interval
+// of its own. It needs promtool on PATH (or PROMTOOL), and skips without
+// it unless AEROLVM_CHART_TOOLS=require.
 func TestFleetTicketClockAlertsFire(t *testing.T) {
 	root := repoRoot(t)
 	promtool := chartTool(t, "PROMTOOL", "promtool")
-	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-fleet-ticket-clock.test.yaml")
+	dir := filepath.Join(root, "setup", "prometheus", "testdata")
+	skew := filepath.Join(dir, "sandboxd-clock-skew.test.yaml")
+	node := filepath.Join(dir, "sandboxd-fleet-ticket-clock.test.yaml")
 	t.Run("setup", func(t *testing.T) {
-		if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
+		if _, err := runTool(t, root, promtool, "test", "rules", skew, node); err != nil {
 			t.Fatal(err)
 		}
 	})
 	t.Run("chart", func(t *testing.T) {
-		raw, err := os.ReadFile(tests)
+		raw, err := os.ReadFile(skew)
 		if err != nil {
 			t.Fatal(err)
 		}
 		const setupRules = "  - ../sandboxd-alerts.yml\n"
 		if n := strings.Count(string(raw), setupRules); n != 1 {
-			t.Fatalf("%s names ../sandboxd-alerts.yml %d times in rule_files, want 1", tests, n)
+			t.Fatalf("%s names ../sandboxd-alerts.yml %d times in rule_files, want 1", skew, n)
 		}
-		chartTests := filepath.Join(t.TempDir(), "chart-fleet-ticket-clock.test.yaml")
+		chartTests := filepath.Join(t.TempDir(), "chart-clock-skew.test.yaml")
 		swapped := strings.Replace(string(raw), setupRules, "  - "+chartRulesPath(root)+"\n", 1)
 		if err := os.WriteFile(chartTests, []byte(swapped), 0o600); err != nil {
 			t.Fatal(err)
@@ -119,4 +122,28 @@ func TestFleetTicketClockAlertsFire(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// TestChartLeavesOutNodeClockAlerts pins what the chart carries of the
+// fleet-ticket group. Its two node_exporter alerts have no selector, so on
+// a shared cluster they would fire for every node, repeating
+// kube-prometheus-stack's NodeClockSkewDetected and
+// NodeClockNotSynchronising. SandboxdClockSkew reads sandboxd's own clock,
+// so only nodes that run sandboxd can fire it.
+func TestChartLeavesOutNodeClockAlerts(t *testing.T) {
+	chart := alertsByName(t, chartRulesPath(repoRoot(t)))
+	for name, want := range map[string]bool{
+		"SandboxdClockSkew":            true,
+		"SandboxdServerClockOffset":    false,
+		"SandboxdServerClockNotSynced": false,
+	} {
+		if _, got := chart[name]; got != want {
+			t.Errorf("the chart carries %s: %v, want %v", name, got, want)
+		}
+	}
+	for name, r := range chart {
+		if strings.Contains(r.Expr, "node_time") {
+			t.Errorf("%s reads node_exporter's clock (%s); leave it to kube-prometheus-stack's node alerts", name, r.Expr)
+		}
+	}
 }
