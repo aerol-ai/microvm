@@ -96,6 +96,43 @@ func TestSignInRoutesByRole(t *testing.T) {
 	}
 }
 
+// admittedSignInStub is a server whose admitted records give each node a
+// role (cluster.PeerRoleReader), as a real server's FSM does.
+type admittedSignInStub struct {
+	*signInStub
+	admitted map[string]string
+}
+
+func (s *admittedSignInStub) PeerRoleFor(nodeID, _ string) string { return s.admitted[nodeID] }
+
+// P3-18: the role is the admitted record's, never the certificate's
+// alone. A certificate that says gateway, for a node the cell admitted as
+// a worker, gets neither route; one that says worker, for a node admitted
+// as a gateway, gets both.
+func TestSignInRoleFromTheAdmittedRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		cert, admitted string
+		want           int
+	}{
+		{"a gateway certificate, admitted as a worker", cluster.JoinRoleIngress, cluster.JoinRoleWorker, http.StatusForbidden},
+		{"a worker certificate, admitted as a gateway", cluster.JoinRoleWorker, cluster.JoinRoleIngress, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &admittedSignInStub{signInStub: newSignInStub(), admitted: map[string]string{"node-1": tc.admitted}}
+			stub.st.Current = &cluster.SignInFile{Version: 1}
+			h := newOwnedRecoveryHandlers(t, stub)
+			if rr := getSignIn(h, "node-1", tc.cert); rr.Code != tc.want {
+				t.Fatalf("feed = %d %s, want %d", rr.Code, rr.Body.String(), tc.want)
+			}
+			rr := postSignInApprove(h, "node-1", tc.cert, signInApproveBody)
+			if got := stub.writes == 1; rr.Code != tc.want || got != (tc.want == http.StatusOK) {
+				t.Fatalf("approval = %d %s, %d writes; want %d", rr.Code, rr.Body.String(), stub.writes, tc.want)
+			}
+		})
+	}
+}
+
 // Remote mode off changes nothing: in a flat cluster (no link) both routes
 // answer 404 before anything reaches the cluster, and a node with no Raft
 // state answers 503, so the caller tries a server.

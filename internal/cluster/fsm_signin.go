@@ -46,6 +46,11 @@ const (
 // opApproveSignIn.
 const signInFSMOpsVersion = 34
 
+// The bounds below, identity.MaxFileBytes, signing.MaxSignedSize and
+// safeToPrint are checked in the apply and again on restore. Never tighten
+// one without a new FSM gate: a restore would then drop what a replay
+// keeps, and replicas would differ. A dropped current file also takes the
+// version back to 0, where an old approval fits again.
 const (
 	// SignInProposalTTL is how long a proposal waits for approval. The
 	// apply sets the expiry from the entry's stamp, so the console cannot
@@ -105,13 +110,18 @@ type SignInProposal struct {
 }
 
 // SignInProposalWrite is opSignInProposal's payload: put a proposal, or
-// withdraw one (only ID is read).
+// withdraw one (only ID and IfExpired are read).
 type SignInProposalWrite struct {
 	ID          string `json:"id"`
 	BaseVersion uint64 `json:"base_version,omitempty"`
 	Content     []byte `json:"content,omitempty"`
 	Proposer    string `json:"proposer,omitempty"`
 	Withdraw    bool   `json:"withdraw,omitempty"`
+	// IfExpired makes a withdraw drop only what has expired by the
+	// entry's stamp, the named id included. The sweep sets it: it read
+	// the id as expired, and a new proposal may have taken the id since,
+	// which a withdraw by id alone would drop.
+	IfExpired bool `json:"if_expired,omitempty"`
 }
 
 // SignInFile is the current approved identity file.
@@ -260,6 +270,17 @@ func (s *signInState) pruneExpiredLocked(stamp int64) {
 	}
 }
 
+// proposalBehind refuses a proposal made against a version the cell has
+// passed: an approval needs its base to be the current version, which
+// only goes up, so it could never be approved. A retry of one stored
+// before the cell moved on is answered before this runs.
+func proposalBehind(w *SignInProposalWrite, cur uint64) error {
+	if w.BaseVersion < cur {
+		return fmt.Errorf("%w: proposal made against version %d, the current version is %d", ErrSignInStale, w.BaseVersion, cur)
+	}
+	return nil
+}
+
 func sameSignInProposal(p *SignInProposal, w *SignInProposalWrite) bool {
 	return p.BaseVersion == w.BaseVersion && bytes.Equal(p.Content, w.Content) && p.Proposer == w.Proposer
 }
@@ -286,10 +307,12 @@ func (f *placementFSM) applySignInProposalLocked(cmd command) (any, error) {
 		// A withdraw is idempotent: one already gone is no change. It
 		// also drops every expired proposal, which is how the leader's
 		// sweep (sweepSignInProposals) clears them in one entry.
-		_, ok := s.proposals[w.ID]
-		delete(s.proposals, w.ID)
+		before := len(s.proposals)
+		if !w.IfExpired {
+			delete(s.proposals, w.ID)
+		}
 		s.pruneExpiredLocked(cmd.StampUnixNano)
-		return signInApplyResult{Changed: ok}, nil
+		return signInApplyResult{Changed: len(s.proposals) != before}, nil
 	}
 	if old, ok := s.proposals[w.ID]; ok && old.ExpiresUnixNano > cmd.StampUnixNano {
 		// A retry of the same proposal is answered with it as it stands;
@@ -303,6 +326,9 @@ func (f *placementFSM) applySignInProposalLocked(cmd command) (any, error) {
 		// A base the cell never had could only be approved once some
 		// other change reached it, so it is a mistake now.
 		return nil, fmt.Errorf("%w: base version %d is past the current version %d", ErrSignInInvalid, w.BaseVersion, cur)
+	}
+	if err := proposalBehind(w, s.currentVersion()); err != nil {
+		return nil, err
 	}
 	s.pruneExpiredLocked(cmd.StampUnixNano)
 	sum := sha256.Sum256(w.Content)
@@ -401,7 +427,9 @@ func (f *placementFSM) signInSnapshotLocked() *SignInState {
 // restoreSignInLocked loads a snapshot's state. A snapshot from before it
 // has none. A proposal or file the apply would not have made is dropped:
 // a proposal is made again by the console, and a file is sent again by a
-// gateway from its Secret.
+// gateway from its Secret. The checks must match the apply's on every
+// build (see the bounds above): on one build the apply never makes what
+// this drops.
 func (f *placementFSM) restoreSignInLocked(st *SignInState) {
 	f.signIn = nil
 	if st == nil {
@@ -435,12 +463,16 @@ func (c *Cluster) SignIn() SignInState {
 }
 
 // signInStanding answers a write that changes nothing from this server's
-// copy: a retry of a proposal that still waits, a withdraw of one already
-// gone, or an approval already applied. The leader answers those with no
-// log entry, so a gateway that sends its Secret's approval again after a
-// link cut costs the cell nothing. Each answer stays true however far the
-// copy lags: a proposal never changes under its id, and the current
-// version only goes up.
+// copy: a retry of a proposal that still waits, or an approval already
+// applied. The leader answers those with no log entry, so a gateway that
+// sends its Secret's approval again after a link cut costs the cell
+// nothing. Each answer stays true however far the copy lags: a proposal
+// never changes under its id, and the current version only goes up.
+//
+// A withdraw is never answered from the copy. A new leader's copy can lag
+// its own log, so "already gone" could be said of a proposal still to be
+// applied there, which would then outlive the withdraw. It always takes
+// an entry; withdraws are rare (the console, and the hourly sweep).
 func (f *placementFSM) signInStanding(cmd command, now int64) (signInApplyResult, bool) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -450,8 +482,7 @@ func (f *placementFSM) signInStanding(cmd command, now int64) (signInApplyResult
 	}
 	switch {
 	case cmd.SignInProposal != nil && cmd.SignInProposal.Withdraw:
-		_, ok := s.proposals[cmd.SignInProposal.ID]
-		return signInApplyResult{}, !ok
+		return signInApplyResult{}, false
 	case cmd.SignInProposal != nil:
 		p, ok := s.proposals[cmd.SignInProposal.ID]
 		if ok && p.ExpiresUnixNano > now && sameSignInProposal(p, cmd.SignInProposal) {
@@ -461,6 +492,41 @@ func (f *placementFSM) signInStanding(cmd command, now int64) (signInApplyResult
 		return signInApplyResult{Current: cloneSignInFile(s.current)}, true
 	}
 	return signInApplyResult{}, false
+}
+
+// signInBehind refuses, with no log entry, a write made against a version
+// this server's copy has passed, with the answer the apply would give:
+// ErrSignInStale. Neither could ever apply, since the current version only
+// goes up; a retry of what stands was answered before this runs. Two
+// kinds:
+//   - a proposal whose base is behind (proposalBehind), unless a live one
+//     holds its id: the apply refuses that as taken first;
+//   - a Helm file's approval whose base (its version - 1) is behind. It
+//     carries the whole file, up to identity.MaxFileBytes, so a gateway
+//     that sends a stale one again would cost the log that much each time.
+//     A proposal's approval carries only hashes and is left to the apply,
+//     which knows whether its proposal is still there.
+//
+// The copy may lag, which only lets more through; the apply refuses those
+// the same way.
+func (f *placementFSM) signInBehind(cmd command, now int64) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.signIn == nil {
+		return nil
+	}
+	s := f.signIn
+	cur := s.currentVersion()
+	if w := cmd.SignInProposal; w != nil && !w.Withdraw {
+		if p, ok := s.proposals[w.ID]; ok && p.ExpiresUnixNano > now {
+			return nil
+		}
+		return proposalBehind(w, cur)
+	}
+	if w := cmd.SignInApprove; w != nil && w.ProposalID == "" && w.Version-1 < cur {
+		return fmt.Errorf("%w: made against version %d, the current version is %d", ErrSignInStale, w.Version-1, cur)
+	}
+	return nil
 }
 
 // ProposeSignIn puts or withdraws a console proposal on this leader and
@@ -501,6 +567,9 @@ func (c *Cluster) writeSignIn(ctx context.Context, cmd command, shape error) (si
 	if res, ok := c.fsm.signInStanding(cmd, now); ok {
 		return res, nil
 	}
+	if err := c.fsm.signInBehind(cmd, now); err != nil {
+		return signInApplyResult{}, err
+	}
 	if err := c.raftServersSupport(signInFSMOpsVersion, "sign-in changes"); err != nil {
 		return signInApplyResult{}, err
 	}
@@ -526,7 +595,8 @@ const signInSweepEvery = time.Hour
 // them in one entry (a withdraw drops every expired one). It reports
 // whether it wrote. Any other node, a cell with no link, or one with
 // nothing expired writes nothing. A sweep a leader change cuts short is
-// done by the next leader's.
+// done by the next leader's. It names the id with IfExpired, so a
+// new proposal that took the id after this read is kept.
 func (c *Cluster) sweepSignInProposals(ctx context.Context, now time.Time) (bool, error) {
 	if !c.ServesLink() || c.raft == nil || c.raft.raft == nil || !c.IsLeader() {
 		return false, nil
@@ -541,7 +611,7 @@ func (c *Cluster) sweepSignInProposals(ctx context.Context, now time.Time) (bool
 	if expired == "" {
 		return false, nil
 	}
-	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: expired, Withdraw: true}); err != nil {
+	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: expired, Withdraw: true, IfExpired: true}); err != nil {
 		return false, err
 	}
 	return true, nil

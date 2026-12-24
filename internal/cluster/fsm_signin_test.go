@@ -39,6 +39,11 @@ func withdrawProposal(id string) command {
 	return command{Op: opSignInProposal, SignInProposal: &SignInProposalWrite{ID: id, Withdraw: true}}
 }
 
+// sweepWithdraw is the sweep's withdraw: only what has expired goes.
+func sweepWithdraw(id string) command {
+	return command{Op: opSignInProposal, SignInProposal: &SignInProposalWrite{ID: id, Withdraw: true, IfExpired: true}}
+}
+
 // approveProposal approves proposal id as version, with the hash of
 // content (the content the gateway showed its admin).
 func approveProposal(id string, version uint64, content, approval string) command {
@@ -120,6 +125,38 @@ func TestFSMSignInProposals(t *testing.T) {
 	// proposal's life by sending it again.
 	if p2.CreatedUnixNano != t0+hr || p2.ExpiresUnixNano != t0+hr+int64(SignInProposalTTL) {
 		t.Fatalf("p2 = %+v", p2)
+	}
+}
+
+// P3-22: the sweep reads an id as expired, then a new proposal takes the
+// id before the sweep's withdraw is applied. The withdraw keeps the new
+// one, and still drops every proposal expired by its stamp.
+func TestFSMSignInSweepKeepsANewProposal(t *testing.T) {
+	f := newPlacementFSM()
+	ttl := int64(SignInProposalTTL)
+	steps := []struct {
+		name    string
+		cmd     command
+		stamp   int64
+		changed bool
+		ids     []string
+	}{
+		{"p1", putProposal("p1", 0, "file-a", "console:alice"), t0, true, []string{"p1"}},
+		{"p2", putProposal("p2", 0, "file-b", "console:alice"), t0 + hr, true, []string{"p1", "p2"}},
+		{"p1 again, after it expired", putProposal("p1", 0, "file-c", "console:bob"), t0 + ttl, true, []string{"p1", "p2"}},
+		{"the sweep's withdraw of p1, which is new now", sweepWithdraw("p1"), t0 + ttl, false, []string{"p1", "p2"}},
+		{"the sweep's withdraw of p1, at p2's expiry", sweepWithdraw("p1"), t0 + hr + ttl, true, []string{"p1"}},
+		{"the sweep's withdraw of p1, at its expiry", sweepWithdraw("p1"), t0 + 2*ttl, true, []string{}},
+	}
+	for i, s := range steps {
+		res := applySignInAt(t, f, uint64(i+1), s.stamp, s.cmd)
+		out, ok := res.(signInApplyResult)
+		if !ok || out.Changed != s.changed {
+			t.Fatalf("%s: %v, want changed %v", s.name, res, s.changed)
+		}
+		if got := proposalIDs(f.signInView()); !reflect.DeepEqual(got, s.ids) {
+			t.Fatalf("%s: proposals %v, want %v", s.name, got, s.ids)
+		}
 	}
 }
 
@@ -213,6 +250,8 @@ func TestFSMSignInApprovals(t *testing.T) {
 		{"another Helm file as version 3", approveHelm(3, "helm-2", "sig-h2"), t0 + 3*hr, ErrSignInStale, 3},
 		{"a Helm file far ahead", approveHelm(9, "helm-2", "sig-h2"), t0 + 3*hr, ErrSignInStale, 3},
 		{"p4, made against version 0", approveProposal("p4", 1, "file-p4", "sig-4"), t0 + 3*hr, ErrSignInStale, 3},
+		{"a proposal behind the current version", putProposal("p7", 2, "file-p7", "console:alice"), t0 + 3*hr, ErrSignInStale, 3},
+		{"p4's retry, stored before the cell moved on", putProposal("p4", 0, "file-p4", "console:alice"), t0 + 3*hr, nil, 3},
 		{"p5 against version 3, made", putProposal("p5", 3, "file-p5", "console:alice"), t0 + 3*hr, nil, 3},
 		{"p5 at its expiry", approveProposal("p5", 4, "file-p5", "sig-5"), t0 + 3*hr + int64(SignInProposalTTL), ErrSignInExpired, 3},
 	}
@@ -267,6 +306,7 @@ func TestFSMSignInRefusesShapes(t *testing.T) {
 		{"a proposer with a C1 control", putProposal("p", 0, "f", "console:\u0085x")},
 		{"a proposer with a line separator", putProposal("p", 0, "f", "console:\u2028x")},
 		{"a proposer with a bidi override", putProposal("p", 0, "f", "console:\u202ex")},
+		{"a proposer with a zero-width space", putProposal("p", 0, "f", "console:\u200bx")},
 		{"no approval", command{Op: opApproveSignIn}},
 		{"neither a proposal nor a file", command{Op: opApproveSignIn, SignInApprove: &SignInApproveWrite{Version: 1, ContentSHA256: hash, Approval: []byte("s")}}},
 		{"both a proposal and a file", command{Op: opApproveSignIn, SignInApprove: &SignInApproveWrite{ProposalID: "p", Content: []byte("f"), Version: 1, ContentSHA256: hash, Approval: []byte("s")}}},
@@ -452,6 +492,12 @@ func TestFSMSignInReplay(t *testing.T) {
 // signInOpsInLog counts ops 60 and 61 in c's Raft log.
 func signInOpsInLog(t *testing.T, c *Cluster) int {
 	t.Helper()
+	return len(signInOpsLogged(t, c))
+}
+
+// signInOpsLogged is every op 60 and 61 in c's log, in order.
+func signInOpsLogged(t *testing.T, c *Cluster) []command {
+	t.Helper()
 	first, err := c.raft.logStore.FirstIndex()
 	if err != nil {
 		t.Fatal(err)
@@ -460,17 +506,17 @@ func signInOpsInLog(t *testing.T, c *Cluster) int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := 0
+	var out []command
 	for i := max(first, 1); i <= last; i++ {
 		var entry raft.Log
 		if err := c.raft.logStore.GetLog(i, &entry); err != nil || entry.Type != raft.LogCommand {
 			continue
 		}
 		if cmd, err := decodeCommand(entry.Data); err == nil && (cmd.Op == opSignInProposal || cmd.Op == opApproveSignIn) {
-			n++
+			out = append(out, cmd)
 		}
 	}
-	return n
+	return out
 }
 
 // The write path on a leader: a cell with no link (a flat cluster)
@@ -525,10 +571,12 @@ func TestWriteSignIn(t *testing.T) {
 	if _, err := c.ApproveSignIn(ctx, SignInApproveWrite{ProposalID: "p1"}); !errors.Is(err, ErrSignInInvalid) {
 		t.Fatalf("a malformed approval = %v", err)
 	}
-	// The proposal and the refused "other content" each took one entry; the
-	// retry, the malformed writes and the withdraw of none took none.
-	if n := signInOpsInLog(t, c); n != 2 {
-		t.Fatalf("ops 60/61 are in the log %d times, want 2", n)
+	// The proposal, the refused "other content" and the withdraw of none
+	// each took one entry; the retry and the malformed writes took none. A
+	// withdraw always takes one (P3-21): a new leader's copy may lag, so
+	// "already gone" is never said from it.
+	if n := signInOpsInLog(t, c); n != 3 {
+		t.Fatalf("ops 60/61 are in the log %d times, want 3", n)
 	}
 	cur, err := c.ApproveSignIn(ctx, a1)
 	if err != nil || cur.Version != 1 || string(cur.Content) != "file-p1" {
@@ -537,11 +585,21 @@ func TestWriteSignIn(t *testing.T) {
 	if again, err := c.ApproveSignIn(ctx, a1); err != nil || !reflect.DeepEqual(again, cur) {
 		t.Fatalf("the same approval again = %+v %v", again, err)
 	}
-	if n := signInOpsInLog(t, c); n != 3 {
-		t.Fatalf("ops 60/61 are in the log %d times, want 3", n)
+	// A proposal against version 0, now behind version 1, could never be
+	// approved: refused before the log (P3-23).
+	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "p0", Content: []byte("f"), Proposer: "console:alice"}); !errors.Is(err, ErrSignInStale) {
+		t.Fatalf("a proposal behind the current version = %v", err)
+	}
+	if n := signInOpsInLog(t, c); n != 4 {
+		t.Fatalf("ops 60/61 are in the log %d times, want 4", n)
 	}
 	if _, err := c.ApproveSignIn(ctx, SignInApproveWrite{Content: []byte("helm"), Version: 1, ContentSHA256: sha([]byte("helm")), Approval: []byte("sig-h")}); !errors.Is(err, ErrSignInStale) {
 		t.Fatalf("a Helm file against version 0 = %v", err)
+	}
+	// A Helm approval carries the whole file, so a stale one is refused
+	// before the log, as the apply would refuse it (P3-23).
+	if n := signInOpsInLog(t, c); n != 4 {
+		t.Fatalf("a stale Helm approval took an entry: %d, want 4", n)
 	}
 	if st := c.SignIn(); st.Current == nil || st.Current.Version != 1 || len(st.Proposals) != 0 {
 		t.Fatalf("state = %+v", st)
@@ -568,6 +626,11 @@ func TestWriteSignIn(t *testing.T) {
 	if wrote, err := c.sweepSignInProposals(ctx, time.Now()); !wrote || err != nil {
 		t.Fatalf("a sweep with two expired = %v %v", wrote, err)
 	}
+	// It withdraws only what has expired (P3-22), so a new proposal that
+	// took the id between its read and its entry is kept.
+	if ops := signInOpsLogged(t, c); ops[len(ops)-1].SignInProposal == nil || !ops[len(ops)-1].SignInProposal.IfExpired {
+		t.Fatalf("the sweep wrote %+v, want a withdraw with IfExpired", ops[len(ops)-1].SignInProposal)
+	}
 	if st := c.SignIn(); len(st.Proposals) != 0 {
 		t.Fatalf("after the sweep: %+v", st.Proposals)
 	}
@@ -578,6 +641,24 @@ func TestWriteSignIn(t *testing.T) {
 		t.Fatalf("the sweep took %d entries, want 1", n-before)
 	}
 
+	// An expired proposal put again is a new one: one entry, a new stamp
+	// (P3-27). The copy's expired one is never the answer.
+	first, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "p6", BaseVersion: 1, Content: []byte("p6"), Proposer: "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.fsm.mu.Lock()
+	c.fsm.signIn.proposals["p6"].ExpiresUnixNano = time.Now().Add(-time.Minute).UnixNano()
+	c.fsm.mu.Unlock()
+	before = signInOpsInLog(t, c)
+	renewed, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "p6", BaseVersion: 1, Content: []byte("p6"), Proposer: "c"})
+	if err != nil || renewed.CreatedUnixNano <= first.CreatedUnixNano || renewed.ExpiresUnixNano <= time.Now().UnixNano() {
+		t.Fatalf("an expired proposal put again = %+v %v, first %+v", renewed, err, first)
+	}
+	if n := signInOpsInLog(t, c); n != before+1 {
+		t.Fatalf("putting an expired proposal again took %d entries, want 1", n-before)
+	}
+
 	// No peer, not even a server, carries either op past the routes raw.
 	for _, cmd := range []command{putProposal("raw", 1, "f", "c"), approveHelm(2, "f", "s")} {
 		payload, _ := encodeCommand(cmd)
@@ -586,17 +667,55 @@ func TestWriteSignIn(t *testing.T) {
 		}
 	}
 
+	// A retry of a proposal stored before the cell moved past its base is
+	// answered from the copy with no entry: the retry check comes before
+	// the behind check.
+	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "p5", BaseVersion: 1, Content: []byte("p5"), Proposer: "c"}); err != nil {
+		t.Fatal(err)
+	}
+	h2 := SignInApproveWrite{Content: []byte("helm-2"), Version: 2, ContentSHA256: sha([]byte("helm-2")), BaseSHA256: sha([]byte("file-p1")), Approval: []byte("sig-h2")}
+	if cur, err := c.ApproveSignIn(ctx, h2); err != nil || cur.Version != 2 {
+		t.Fatalf("a Helm file as version 2 = %+v %v", cur, err)
+	}
+	before = signInOpsInLog(t, c)
+	if again, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "p5", BaseVersion: 1, Content: []byte("p5"), Proposer: "c"}); err != nil || again.ID != "p5" {
+		t.Fatalf("a retry of a proposal now behind = %+v %v", again, err)
+	}
+	if n := signInOpsInLog(t, c); n != before {
+		t.Fatalf("the retry took %d entries", n-before)
+	}
+	// Other content under p5's live id is refused as taken, as the apply
+	// says, not as behind.
+	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "p5", BaseVersion: 1, Content: []byte("other"), Proposer: "c"}); !errors.Is(err, ErrSignInProposalExists) {
+		t.Fatalf("other content under a live id that is behind = %v, want ErrSignInProposalExists", err)
+	}
+	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "p8", BaseVersion: 2, Content: []byte("f"), Proposer: "c"}); err != nil {
+		t.Fatal(err)
+	}
+
 	// A Raft server on an older build holds every new write back; a retry
 	// of what stands needs no entry, so it still answers.
 	if err := c.raft.raft.AddNonvoter("old-server", raft.ServerAddress("127.0.0.1:1"), 0, time.Second).Error(); err != nil {
 		t.Fatalf("add old server: %v", err)
 	}
 	c.gossip.memberIndex.upsert(Member{NodeID: "old-server", Alive: false, Role: config.NodeRoleServer, FSMOpsVersion: signInFSMOpsVersion - 1})
-	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "p7", BaseVersion: 1, Content: []byte("f"), Proposer: "c"}); !errors.Is(err, ErrClusterVersion) {
+	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "p7", BaseVersion: 2, Content: []byte("f"), Proposer: "c"}); !errors.Is(err, ErrClusterVersion) {
 		t.Fatalf("a proposal with an old server = %v", err)
 	}
-	if again, err := c.ApproveSignIn(ctx, a1); err != nil || again.Version != 1 {
+	if again, err := c.ApproveSignIn(ctx, h2); err != nil || again.Version != 2 {
 		t.Fatalf("a retry with an old server = %+v %v", again, err)
+	}
+	// The sweep is held back too, and says so: the rollout loop logs it
+	// (P3-24). Nothing was written.
+	c.fsm.mu.Lock()
+	c.fsm.signIn.proposals["p8"].ExpiresUnixNano = time.Now().Add(-time.Minute).UnixNano()
+	c.fsm.mu.Unlock()
+	before = signInOpsInLog(t, c)
+	if wrote, err := c.sweepSignInProposals(ctx, time.Now()); wrote || !errors.Is(err, ErrClusterVersion) {
+		t.Fatalf("a sweep with an old server = %v %v, want ErrClusterVersion", wrote, err)
+	}
+	if n := signInOpsInLog(t, c); n != before {
+		t.Fatalf("a held-back sweep took %d entries", n-before)
 	}
 }
 
