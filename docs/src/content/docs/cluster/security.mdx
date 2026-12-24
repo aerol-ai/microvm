@@ -140,6 +140,31 @@ The first line it prints is the new token. Save it in your password manager. The
 
 The [identity and access runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/identity-and-access.md#rotatepat) has the same steps, for operators.
 
+## Aerol's fleet tickets (managed cells)
+
+This applies only when Aerol runs your cluster's servers for you (a managed cell: servers with `SB_CLUSTER_LINK_LISTEN`). Everywhere else nothing here is on.
+
+Aerol's fleet manager keeps no standing token for your cell. Each call it makes carries a **fleet ticket**:
+
+- It is signed by the AWS region's key, which never leaves AWS KMS.
+- It names your cell, one action (such as `node.drain`), and the exact call: its method, its path and query, and a hash of its body.
+- It lives five minutes at most.
+- The cell takes it once: every ticket call goes to the cell's leader, which refuses a copy sent again.
+
+So a ticket that leaks can only repeat the one call it names, on your cell, before it expires.
+
+A ticket works only for node care and for the servers Aerol runs:
+
+| Who | What they may do on a managed cell |
+|---|---|
+| **Aerol, with a ticket** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Run upgrades: start, stop, resume, finish, roll back, and send release files. Move the leader. |
+| **Your admin** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Delete nodes and sandbox placements, manage tokens and join tokens, and keep the list of removed nodes. A ticket never opens these. |
+| **Only Aerol** | Upgrades and moving the leader change the servers Aerol runs. On a managed cell your tokens are refused there with `403`. The cell's admin token, kept for emergencies, still works. |
+
+Each ticket call writes one record to the cell's audit log. It names the ticket, the person at Aerol, the action, the reason, and the node or file it was for. A refused ticket is counted in `aerolvm_auth_failures_total{key="fleet_ticket"}`, with the reason as `key2`.
+
+The cell's settings are `SB_FLEET_CELL_ID` (the cell's name) and `SB_FLEET_TICKET_KEY` (the region's public key). `SB_FLEET_TICKET_KEY_NEXT` holds the next key while the region's key changes, so the change needs no outage. With no key set, the cell takes no ticket. The [fleet tickets runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md) has the steps for operators.
+
 ## After a leak
 
 | What leaked | What to do |
