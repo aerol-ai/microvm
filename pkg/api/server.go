@@ -103,6 +103,10 @@ type Server struct {
 	// ticketsSince is when this server began to take tickets: the term
 	// fence for a cluster client that cannot say when its term began.
 	ticketsSince time.Time
+	// ticketDenials holds the refused tickets already recorded, so each
+	// ticket writes one denied record per reason (ticket_denials.go);
+	// set where tickets are on.
+	ticketDenials *heldTickets[ticketDenialKey]
 	// pprofEnabled mounts /debug/pprof/ for fleet.admin (SB_ENABLE_PPROF,
 	// pprof.go).
 	pprofEnabled bool

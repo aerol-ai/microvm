@@ -122,12 +122,22 @@ is refused (`replay`).
 
 The leader keeps that record in memory, so a new leader, or the same
 server after a restart, does not know what was taken before. The term
-fence covers this. A leader takes only tickets signed at least 62 seconds
-after it began to lead: 60 seconds for a fleet manager clock that runs
-ahead, plus 2 seconds of slack. A ticket the old leader took was signed
-before that, so it cannot run again. A leader that lost its place stops
-leading within half a second (Raft's leader lease), so it cannot take a
-new ticket either.
+fence covers this. A leader takes only tickets signed at least 72 seconds
+after it began to lead: 60 seconds, because the old leader took tickets
+signed up to a minute past its own clock, plus 12 seconds of slack. A
+ticket the old leader took was signed before that, so it cannot run
+again. A leader that lost its place stops leading within half a second
+(Raft's leader lease), so it cannot take a new ticket either.
+
+This holds while the cell's servers' clocks are within 10 seconds of
+each other: an old leader whose clock runs more than that ahead of the
+new leader's could have taken a ticket the new leader would take too.
+The fleet manager's clock does not matter here. With NTP on, servers
+are far under a second apart; 10 seconds also covers a server that
+lost its time source for a while, or that boots with its clock a few
+seconds off. Keep NTP on, and after a server's clock has been far off
+(more than 10 seconds), treat tickets taken around an election as
+possibly run twice: read the cell's state.
 
 Why a second run matters: running a ticket call twice is not harmless.
 The routes come in pairs that undo each other. An old uncordon copy, run
@@ -135,12 +145,13 @@ after a later cordon, undoes the cordon, and an old resume undoes a later
 stop. Without the fence, one leader-transfer copy could move the leader
 from server to server, because each new leader's record starts empty.
 
-The cost: for about a minute after each election (up to 67 seconds after
-a restart), every ticket gets `503` (`new_leader`) with `Retry-After`. The
-fleet manager waits, signs a new ticket, and sends it. A ticket signed
-before the fence never becomes good. The fence assumes the fleet
-manager's clock and the cell's clocks are within a minute of each other,
-which the ticket's time check needs too. Keep NTP on.
+The cost: for about 72 seconds after each election (up to 77 seconds
+after a restart), every ticket gets `503` (`new_leader`) with
+`Retry-After`. The fleet manager waits, signs a new ticket, and sends
+it. `Retry-After` is enough: a ticket signed after waiting that long is
+past the fence. A ticket signed before the fence never becomes good.
+The ticket's time check needs the fleet manager's clock within a minute
+of the cell's. Keep NTP on.
 
 Why not record ticket ids in Raft: every ticket call would wait for a Raft
 write before it runs; the state machine and its snapshots would carry a
@@ -159,6 +170,15 @@ denied record that names the ticket. Both are written even with
 their own calls, and these records are the customer's account of what
 Aerol did. The customer's own calls, and a ticket that is no good (an
 `auth_denied` record), follow the setting as before.
+
+A refused ticket writes one denied record per server for each reason,
+however often it is sent: the first refusal says what every later copy
+would, and `aerolvm_auth_failures_total` still counts each one. So one
+ticket, even a spent one, cannot fill the audit log in its five minutes.
+Each server holds this list until the ticket expires, up to 100,000
+tickets; past that it records no new refusal and logs "fleet ticket
+refusals not recorded". Only Aerol's key makes tickets, so that log line
+means a flood from Aerol's side: raise it.
 
 One case writes no record for anyone: the cluster's audit gate is closed
 while a live member runs a build too old to read caller records. The
