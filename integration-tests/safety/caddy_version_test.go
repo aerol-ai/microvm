@@ -127,6 +127,8 @@ func caddyBuilders(p caddyPins) map[string][]string {
 		".github/workflows/release.yml": {
 			caddyBuildCall + "dist/caddy_${{ matrix.suffix }}",
 			"list-modules | grep -qx 'http.reverse_proxy.upstreams.aerolvm_route'",
+			// The gateways' SNI route (#1997).
+			"list-modules | grep -qx 'layer4.handlers.aerolvm_route'",
 			// sandboxd asks it before a certificate reload (pkg/caddy cert_reload.go).
 			"list-modules | grep -qx 'admin.api.aerolvm_tls_pairs'",
 			`version | grep -q '^` + strings.ReplaceAll(v, ".", `\.`) + ` '`,
@@ -147,9 +149,11 @@ func caddyBuilders(p caddyPins) map[string][]string {
 			`CADDY_E2E_VERSION = $(shell sed -n 's/^CADDY_BUILD_VERSION="\(.*\)"$$/\1/p' scripts/install.sh)`,
 			"CADDY_E2E_PATCHES = $(shell git hash-object caddymod/patches/manifest.txt",
 		},
-		// CI builds the release Caddy on every pull request that can change it.
+		// CI builds the release Caddy on every pull request that can change it,
+		// and checks the gateways' SNI route handler is in it (#1997).
 		".github/workflows/test.yml": {
 			caddyBuildCall + `"$RUNNER_TEMP/caddy"`,
+			"list-modules | grep -qx 'layer4.handlers.aerolvm_route'",
 		},
 		"internal/service/testfixtures/caddyfx/xcaddy.go": {
 			`const caddyVersion = "` + v + `"`,
@@ -208,6 +212,11 @@ func TestCaddyPluginUsesThePinnedVersion(t *testing.T) {
 	src := readRepoFile(t, "caddymod", "go.mod")
 	if want := "\tgithub.com/caddyserver/caddy/v2 " + p.buildVersion + "\n"; !strings.Contains(src, want) {
 		t.Fatalf("caddymod/go.mod must require Caddy %s, install.sh's CADDY_BUILD_VERSION", p.buildVersion)
+	}
+	// The plugin's layer4 handler (#1997) builds against caddy-l4, so the
+	// same holds for that pin.
+	if want := "\t" + strings.Replace(p.l4, "@", " ", 1) + "\n"; !strings.Contains(src, want) {
+		t.Fatalf("caddymod/go.mod must require %s, install.sh's CADDY_L4_MODULE", p.l4)
 	}
 }
 

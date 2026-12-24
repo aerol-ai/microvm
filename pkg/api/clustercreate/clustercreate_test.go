@@ -724,6 +724,11 @@ func TestPrepare_GuardsAndPlacementBranches(t *testing.T) {
 			// with a machine-readable code and no Retry-After (re-create, do
 			// not wait); it bypasses the caller's writeError.
 			{name: "artifact_node_unavailable", err: cluster.ErrArtifactNodeUnavailable, wantStatus: http.StatusServiceUnavailable, wantCode: models.ErrorCodeArtifactNodeUnavailable},
+			// Phase 3 item 4: a remote-mode node whose cell is cut off
+			// answers 503 orchestrator_unreachable with Retry-After, not
+			// the generic 500. Nothing was reserved: a retry is safe.
+			{name: "orchestrator_unreachable", err: fmt.Errorf("%w: no cell node in view", cluster.ErrOrchestratorUnreachable),
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.OrchestratorUnreachableRetryAfterSeconds), wantCode: models.ErrorCodeOrchestratorUnreachable},
 		}
 
 		for _, tc := range tests {
@@ -1084,6 +1089,11 @@ func TestPrepare_ReservePaths(t *testing.T) {
 				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"127.0.0.1", "deadline", "timed out"}, wantMessage: "cluster: reserve placement failed: a call between cluster nodes failed; retry shortly"},
 			{name: "reserve_deadline_on_this_node", err: fmt.Errorf("raft apply: %w", context.DeadlineExceeded),
 				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"deadline"}, wantMessage: "cluster: reserve placement failed: a call between cluster nodes failed; retry shortly"},
+			// A remote-mode node whose cell is cut off: the agent wraps the
+			// refused dial, and the answer is the cut's, not the peer-call
+			// one (Phase 3 item 4).
+			{name: "orchestrator_unreachable", err: fmt.Errorf("%w: %w", cluster.ErrOrchestratorUnreachable, peer.refused),
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.OrchestratorUnreachableRetryAfterSeconds), wantNot: []string{"127.0.0.1", "refused"}, wantMessage: apihttp.OrchestratorUnreachableMessage},
 		}
 
 		for _, tc := range tests {

@@ -766,7 +766,7 @@ func TestIdentityRefresher(t *testing.T) {
 	seed("sb-fresh", models.SandboxStatusStarted, now.Add(50*time.Minute))
 	seed("sb-stopped", models.SandboxStatusStopped, now.Add(time.Minute))
 	seed("sb-busy", models.SandboxStatusStarted, now.Add(time.Minute))
-	h.svc.identity.inflight.Store("sb-busy", struct{}{})
+	h.svc.identity.pushes.claim("sb-busy")
 	if n := h.svc.refreshIdentityTokens(ctx); n != 2 {
 		t.Fatalf("pushed %d, want the due and the new one", n)
 	}
@@ -867,15 +867,27 @@ func TestPushIdentityTokenByIDOutcomes(t *testing.T) {
 	if done, err := h.svc.pushIdentityTokenByID(ctx, "sb-ip", identityPushFirst); done || err == nil {
 		t.Fatalf("transient failure = %v %v", done, err)
 	}
-	// A second request for a sandbox a push already runs for is a no-op.
-	h.svc.identity.inflight.Store("sb-ip", struct{}{})
+	// A second request for a sandbox a push already runs for starts no
+	// second push: it is handed to the run that holds the sandbox when that
+	// run ends (#2034).
+	if !h.svc.identity.pushes.claim("sb-ip") {
+		t.Fatal("no push runs for sb-ip, but it could not be claimed")
+	}
 	h.setFail(nil)
 	h.svc.pushIdentityTokenSoon("sb-ip", identityPushStart)
 	time.Sleep(50 * time.Millisecond)
 	if len(h.tokens("sb-ip")) != 0 {
 		t.Fatal("a duplicate push ran")
 	}
-	h.svc.identity.inflight.Delete("sb-ip")
+	if why, again := h.svc.identity.pushes.release("sb-ip"); !again || why != identityPushStart {
+		t.Fatalf("release = %q %v, want the start's push handed over", why, again)
+	}
+	if !h.svc.identityPushInFlight("sb-ip") {
+		t.Fatal("the sandbox was let go while a push it was asked for is still owed")
+	}
+	if why, again := h.svc.identity.pushes.release("sb-ip"); again || why != "" || h.svc.identityPushInFlight("sb-ip") {
+		t.Fatalf("second release = %q %v, want the sandbox let go", why, again)
+	}
 	// A sandbox that comes up during the window gets its token.
 	if err := h.st.UpdateStatus(ctx, "sb-creating", models.SandboxStatusCreating, ""); err != nil {
 		t.Fatal(err)
