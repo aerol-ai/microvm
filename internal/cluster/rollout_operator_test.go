@@ -259,6 +259,56 @@ func TestValidateApplyImagesSource(t *testing.T) {
 	}
 }
 
+// upgrade_from_min, the floor a servers-only rollout carries
+// (checkApplyFloor): required there, fail closed, as an images rollout has
+// no release.json at the leader, so a fleet manager from before the field
+// starts nothing; a release tag no newer than the target; and no other
+// scope takes it, as nothing would check it there.
+func TestValidateApplyUpgradeFromMin(t *testing.T) {
+	k8s := &Cluster{cfg: config.Config{UpgradeDriver: config.UpgradeDriverOperator}}
+	servers, data := upgradewire.ScopeServers, upgradewire.ScopeDataPlane
+	for _, tc := range []struct {
+		name, scope, floor, version string
+		unversioned                 bool
+		wantReason, wantHint        string
+	}{
+		{name: "servers with the floor", scope: servers, floor: "v0.7.8"},
+		{name: "servers, the floor is the target", scope: servers, floor: "v9.9.9"},
+		{name: "servers, a pre-release floor", scope: servers, floor: "v9.9.9-rc.1"},
+		{name: "servers without the floor", scope: servers,
+			wantReason: "needs upgrade_from_min", wantHint: "spec.orchestrator.controlOnly.upgradeFromMin"},
+		{name: "servers, a dev build needs none", scope: servers, version: "dev-build", unversioned: true},
+		{name: "servers, a dev build's floor is still a release tag", scope: servers, version: "dev-build", unversioned: true, floor: "main",
+			wantReason: `upgrade_from_min "main" is not a release tag`},
+		{name: "servers, a floor that is not a release tag", scope: servers, floor: "v0.7", wantReason: "is not a release tag"},
+		{name: "servers, a floor past the target", scope: servers, floor: "v10.0.0", wantReason: "v10.0.0 is newer than the target v9.9.9"},
+		{name: "every node takes none", floor: "v0.7.8", wantReason: `goes with scope "servers" only`},
+		{name: "data plane takes none", scope: data, floor: "v0.7.8", wantReason: `goes with scope "servers" only`},
+		{name: "every node without one"},
+		{name: "data plane without one", scope: data},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := tc.version
+			if v == "" {
+				v = "v9.9.9"
+			}
+			spec, err := k8s.validateApply(upgradewire.ApplyRequest{Version: v, Source: upgradewire.SourceImages, Scope: tc.scope,
+				UpgradeFromMin: tc.floor, AllowUnversioned: tc.unversioned})
+			if tc.wantReason == "" {
+				if err != nil || spec.Scope != tc.scope {
+					t.Fatalf("refused: %v", err)
+				}
+				return
+			}
+			var re *RolloutError
+			if !errors.As(err, &re) || re.Status != http.StatusBadRequest || re.Body.Error != "bad_request" ||
+				!strings.Contains(re.Body.Reason, tc.wantReason) || !strings.Contains(re.Body.Hint, tc.wantHint) {
+				t.Fatalf("got %+v, want a 400 saying %q with hint %q", err, tc.wantReason, tc.wantHint)
+			}
+		})
+	}
+}
+
 // In an images rollout every operator-driven node is walked as before; a
 // node that would stage files itself has none and is left to a person.
 func TestRolloutDriverImagesRollout(t *testing.T) {

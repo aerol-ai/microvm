@@ -4,6 +4,7 @@ import (
 	"context"
 	"expvar"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"sync"
 	"time"
@@ -12,7 +13,8 @@ import (
 )
 
 // Agent half of the placement delta feed (plans/ingress-proxy-routing.md
-// §3.4, task T2). With SB_INGRESS_PROXY_ROUTING on, an ingress Agent keeps
+// §3.4, task T2). An Agent that wants it (placementFeedWanted: proxy
+// routing, or an ingress whose edge serves sandbox links) keeps
 // the whole placement view current from the server's change log instead of
 // re-walking /internal/placements/page every 5s:
 //
@@ -26,8 +28,8 @@ import (
 // higher Placement.Version, and a delete removes a row only if the row is
 // not newer than the delete's index, which makes replay idempotent.
 //
-// With the flag off, none of this runs: PlacementsForShards keeps its page
-// walk and SubscribePlacement returns nil, exactly as before.
+// On a node that does not want it, none of this runs: PlacementsForShards
+// keeps its page walk and SubscribePlacement returns nil.
 //
 // Age limit (plan C4 part 3, invariant I7). The rows are only as fresh as the
 // last poll the control plane answered. An ingress cut off from every server
@@ -52,6 +54,10 @@ type agentPlacementFeed struct {
 	rows   map[string]Placement
 	synced bool
 	cursor uint64
+	// loadedOnce is set by the first full load and never cleared (synced
+	// drops for each resync). A remote gateway is ready only once it is
+	// set (Agent.PlacementFeedState).
+	loadedOnce bool
 
 	// lastAnswered is when the control plane last answered a poll or a
 	// resync. maxStale is the age past which the rows are handed out in flux;
@@ -68,6 +74,10 @@ type agentPlacementFeed struct {
 	transitionMu sync.Mutex
 	// clock is time.Now except in tests.
 	clock func() time.Time
+	// rand and sleep are the resnapshot wait's random source and timer
+	// (resnapshotDelay); nil means math/rand/v2 and a real timer.
+	rand  func() float64
+	sleep func(ctx context.Context, d time.Duration) bool
 
 	subMu       sync.Mutex
 	subs        []chan struct{}
@@ -90,16 +100,73 @@ var (
 	feedBackoffMax = 30 * time.Second
 )
 
-// placementFeedWanted: the feed runs for proxy routing (which needs Caddy
-// and a domain, IngressProxyRoutingApplies) and for the agent-sandbox API
-// on an ingress node (C17), whose hub needs it whether the node serves
-// sandbox links or not.
-func placementFeedWanted(cfg config.Config) bool {
-	return cfg.IngressProxyRouting || (cfg.AgentSandboxAPI && cfg.IsIngress())
+// feedResnapshotSpreadMax caps the random wait before the page walk a
+// resnapshot answer asks for (resnapshotDelay): the token mirror's 30 s
+// (identity.DefaultResnapshotSpread). A var so tests can shrink it.
+var feedResnapshotSpreadMax = 30 * time.Second
+
+// resnapshotDelay is how long a feed the server told to resnapshot waits
+// before its page walk: uniform over [0, spread), like the token mirror's
+// (identity.TokenMirror.ResnapshotDelay). One event can take away every
+// gateway's cursor at once: a cell node restored from a snapshot newer
+// than the cursors, or more than 65,536 changes during a long link cut.
+// Without the wait every gateway walks every page at the same moment (62
+// MiB each at 100k placements, and a read-lock hold per page). The spread
+// is at most half the age limit, so the wait alone never puts the rows
+// past it; the first load at start does not wait.
+func (f *agentPlacementFeed) resnapshotDelay() time.Duration {
+	spread := feedResnapshotSpreadMax
+	if f.maxStale > 0 {
+		spread = min(spread, f.maxStale/2)
+	}
+	r := rand.Float64
+	if f.rand != nil {
+		r = f.rand
+	}
+	return time.Duration(r() * float64(spread))
 }
 
-// startPlacementFeed launches the feed when the node routes without
-// per-sandbox Caddy writes. It is idempotent.
+// waitBeforeResnapshot sleeps resnapshotDelay; false means ctx ended.
+func (f *agentPlacementFeed) waitBeforeResnapshot(ctx context.Context) bool {
+	d := f.resnapshotDelay()
+	if f.sleep != nil {
+		return f.sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// placementFeedWanted: the feed runs for proxy routing (which needs Caddy
+// and a domain, IngressProxyRoutingApplies), on an ingress node whose edge
+// serves sandbox links (Caddy and a domain), and for the agent-sandbox API
+// on an ingress node (C17), whose hub needs it whether the node serves
+// sandbox links or not. It also runs on every remote-mode gateway
+// (SB_CLUSTER_ORCHESTRATOR=remote): when the link to the cell is cut, the
+// gateway routes calls on running sandboxes from these rows (CutOwnerOf).
+//
+// An ingress with routing off still serves every link through its own
+// per-sandbox Caddy routes, and the feed is what keeps them current: it
+// wakes the ingress reconcile on each placement change
+// (SubscribePlacement), and the reconcile reads the feed's rows instead of
+// walking the placement pages. Without it a new link answers 404 through
+// that ingress until the next reconcile tick (up to 5 s), and each tick
+// walks the pages. Chart gateways run with routing off (#1997): tying the
+// feed to the routing flag took it from them (review of #2007, P2-1).
+func placementFeedWanted(cfg config.Config) bool {
+	if cfg.IngressProxyRouting {
+		return true
+	}
+	return cfg.IsIngress() && (cfg.IngressProxyRoutingApplies() || cfg.AgentSandboxAPI || cfg.OrchestratorRemote())
+}
+
+// startPlacementFeed launches the feed when placementFeedWanted. It is
+// idempotent.
 func (a *Agent) startPlacementFeed() {
 	if a == nil || !placementFeedWanted(a.cfg) || a.feed != nil {
 		return
@@ -186,6 +253,9 @@ func (a *Agent) runPlacementFeed(ctx context.Context, f *agentPlacementFeed) {
 			f.mu.Lock()
 			f.synced = false
 			f.mu.Unlock()
+			if !f.waitBeforeResnapshot(ctx) {
+				return
+			}
 			continue
 		}
 		f.transitionMu.Lock()
@@ -235,6 +305,7 @@ func (a *Agent) resyncPlacementFeed(ctx context.Context, f *agentPlacementFeed) 
 	f.rows = next
 	f.cursor = v0
 	f.synced = true
+	f.loadedOnce = true
 	f.lastAnswered = f.now()
 	if f.inFluxSent {
 		// The full view below replaces the all-in-flux one watchers hold.

@@ -79,6 +79,10 @@ type internalServer struct {
 	tlsCfg   *tls.Config
 	linkOnce sync.Once
 	linkLn   *linkListener
+	// ct makes this listener's connections, and the link's call streams,
+	// trackable by the role pins (ca_pins.go). nil in tests that build the
+	// server by hand: plain crypto/tls.
+	ct *ClusterTLS
 }
 
 type readIndexFunc func(context.Context) (uint64, error)
@@ -94,12 +98,12 @@ func startInternalServer(bindAddr string, ct *ClusterTLS, applyHandler func(cont
 	if ct == nil {
 		return nil, errors.New("cluster internal server: TLS material required")
 	}
-	is := &internalServer{logger: logger}
+	is := &internalServer{logger: logger, ct: ct}
 	mux := http.NewServeMux()
 	is.registerRoutes(mux, applyHandler)
 
 	is.tlsCfg = ct.serverConfig()
-	tlsListener, err := tls.Listen("tcp", bindAddr, is.tlsCfg)
+	tlsListener, err := ct.listen("tcp", bindAddr, is.tlsCfg)
 	if err != nil {
 		return nil, fmt.Errorf("cluster internal server: listen on %q: %w", bindAddr, err)
 	}
@@ -339,7 +343,7 @@ func (s *internalServer) linkCallHandler() LinkStreamHandler {
 		})
 		return func(c net.Conn) {
 			nc := &notifyCloseConn{Conn: c, closed: make(chan struct{})}
-			if !s.linkLn.push(ctx, tls.Server(nc, s.tlsCfg)) {
+			if !s.linkLn.push(ctx, s.ct.serverConn(nc, s.tlsCfg)) {
 				return
 			}
 			select {

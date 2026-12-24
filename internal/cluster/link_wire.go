@@ -387,6 +387,11 @@ func (a *Agent) startAgentLink(cfg config.Config, ct *ClusterTLS) error {
 			l.push.run(ctx, cfg.ClusterCapacityGossipInterval)
 		}()
 	}
+	l.wg.Add(1)
+	go func() {
+		defer l.wg.Done()
+		a.watchCellLink(ctx, l)
+	}()
 	a.link = l
 	return nil
 }

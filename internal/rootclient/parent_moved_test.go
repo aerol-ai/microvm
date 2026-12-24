@@ -665,3 +665,79 @@ func TestHandshakeFromBeforeTheDialDoesNotVouchForIt(t *testing.T) {
 		return nil
 	})
 }
+
+// TestHandshakeStartedDuringTheDialDoesNotVouchForIt (#1992): a containerd
+// dial reads its floor, the count of handshakes started, only once dial has
+// returned, so it waits out every handshake that started before then and
+// never takes its answer. Read before the dial, the floor would let a
+// handshake that started while the dial was still connecting vouch for it.
+// Sent to the helper before a restart, that handshake answers yes, and the
+// connection, which reached the helper after it, would pass: #1992 again,
+// in a smaller window. The test starts that handshake from the dial's peer
+// check, the one step inside dial a test can reach, with the moved helper
+// at the socket, and has it answer yes.
+func TestHandshakeStartedDuringTheDialDoesNotVouchForIt(t *testing.T) {
+	sw, newSock, reached := restartedHelpers(t)
+	c := parentClient(t, sw.path, "/kubepods/pod1/ctr-a/sandboxes", &movedHook{})
+	idle, err := grpc.NewClient("passthrough:///during", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = idle.Close() })
+	// The session's own dials run the peer check too, so it is wrapped
+	// before the first one, and starts the handshake only once armed.
+	var armed atomic.Bool
+	var during atomic.Pointer[attempt]
+	check := c.peer
+	c.peer = func(conn net.Conn) error {
+		if armed.CompareAndSwap(true, false) {
+			c.mu.Lock()
+			a := &attempt{done: make(chan struct{}), conn: idle, seq: c.started.Add(1)}
+			c.inflight = a
+			c.mu.Unlock()
+			during.Store(a)
+		}
+		return check(conn)
+	}
+	if err := c.Ensure(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
+	sw.to(newSock)
+	var waits atomic.Int32
+	var ended atomic.Bool
+	c.testDialStep = func(step string) {
+		if step != "wait" {
+			return
+		}
+		waits.Add(1)
+		a := during.Load()
+		if a == nil || !ended.CompareAndSwap(false, true) {
+			return
+		}
+		c.mu.Lock()
+		if c.inflight == a {
+			c.inflight = nil
+		}
+		c.mu.Unlock()
+		close(a.done) // a.err stays nil: the answer is yes
+	}
+	armed.Store(true)
+	conn, err := c.DialContainerd(ctxT(t), "")
+	if during.Load() == nil {
+		t.Fatal("the dial's peer check started no handshake")
+	}
+	if conn != nil {
+		_ = conn.Close()
+		t.Fatalf("the dial took the yes of a handshake that started while it was connecting (%d waits)", waits.Load())
+	}
+	var pm *ParentMovedError
+	if !errors.As(err, &pm) && !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("dial = %v, want a ParentMovedError or ErrUnavailable", err)
+	}
+	if n := waits.Load(); n < 2 {
+		t.Fatalf("the dial waited on %d handshakes, want the one from its dial and its own", n)
+	}
+	if n := reached.Load(); n != 0 {
+		t.Fatalf("%d containerd calls reached the new helper's gate", n)
+	}
+}

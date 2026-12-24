@@ -1196,6 +1196,7 @@ file themselves can set them directly in `/etc/sandboxd/cluster.env`.
 | `SB_GOSSIP_ADVERTISE_ADDR` | yes | Gossip address peers connect to. Cannot be `0.0.0.0`. |
 | `SB_GOSSIP_SECRET_KEY` | yes | Base64 16/24/32-byte AES key. Same on every node. |
 | `SB_CLUSTER_INSECURE_GOSSIP` | no | Opt out of gossip-key requirement. **Only safe on a fully isolated network.** |
+| `SB_CLUSTER_RAFT_REQUIRE_ROLE` | no | Servers only. `true`: the Raft port refuses a certificate that names no role, and a server whose own certificate does not name the server role refuses to start. Default `false`: such a certificate is taken and counted. A certificate naming another role is refused either way. See `docs/src/content/docs/cluster/security.mdx`. |
 | `SB_CREDENTIAL_ENCRYPTION_KEY` | yes | Base64 32-byte key for sealed registry/mount creds. Same on every node. |
 | `SB_CREDENTIAL_ENCRYPTION_KEY_PATH` | no | Fallback file if env unset. Default `/var/lib/sandboxd/credential_encryption.key`. |
 | `SB_CLUSTER_INSECURE_CREDENTIALS` | no | Opt out of shared-key requirement. **Recovered sandboxes lose private-registry/mount creds without it.** |

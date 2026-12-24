@@ -1048,6 +1048,10 @@ func (a *app) printRollout(ro upgradewire.Rollout) {
 	if ro.AllowDowntime {
 		settings = append(settings, "allow downtime")
 	}
+	if ro.Scope != upgradewire.ScopeAll {
+		// One half of the cluster (a managed cell): say which.
+		settings = append(settings, ro.Scope+" only")
+	}
 	// A rollback keeps the record's target_version and turns only its
 	// direction (fsm_rollout.go, evRollback), so its nodes go to
 	// previous_version.

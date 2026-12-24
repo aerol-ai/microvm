@@ -24,6 +24,9 @@ import (
 // ErrorWriter renders one error in the calling facade's envelope.
 type ErrorWriter func(w http.ResponseWriter, status int, message string)
 
+// CodeErrorWriter is ErrorWriter with a machine-readable error code.
+type CodeErrorWriter func(w http.ResponseWriter, status int, code, message string)
+
 // Options configures Wrap for one facade.
 type Options struct {
 	// PathKey is the request path value holding the sandbox id. "" means "id".
@@ -37,6 +40,11 @@ type Options struct {
 	ID func(*http.Request) string
 	// WriteError renders an error in the facade's envelope. Required.
 	WriteError ErrorWriter
+	// WriteErrorCode, when set, renders an error with a machine-readable
+	// code (v1's models.ErrorResponse.Code). Only the answers that have a
+	// code use it (orchestrator_unreachable); a facade whose SDK reads no
+	// AerolVM code leaves it nil and gets the same status and words.
+	WriteErrorCode CodeErrorWriter
 	// Destroy marks the route that deletes the sandbox. A sandbox left on a
 	// node an operator deleted has no owner to take the delete; a server
 	// deletes its placement instead (abandoned.go).
@@ -222,6 +230,46 @@ func (rt *router) serveFromLease() bool {
 	return false
 }
 
+// cutOwner is the owner by this gateway's placement feed for a call made
+// while the cell cannot be reached (cluster.CutOwnerReader), for a sandbox
+// the cell does not recreate (see cluster/cut_routing.go for what can be
+// stale). A scoped caller gets it only for its own sandbox: one
+// of another tenant answers as an id the feed does not hold, with the
+// cut's 503, so the cut adds no way to tell the two apart.
+func (rt *router) cutOwner() (cluster.OwnerInfo, bool) {
+	cr, ok := rt.c.(cluster.CutOwnerReader)
+	if !ok {
+		return cluster.OwnerInfo{}, false
+	}
+	p, owner, ok := cr.CutOwnerOf(rt.id)
+	if !ok {
+		return cluster.OwnerInfo{}, false
+	}
+	if caller := strings.TrimSpace(service.OwnerRefForCreate(rt.r.Context())); caller != "" && strings.TrimSpace(p.OwnerRef) != caller {
+		return cluster.OwnerInfo{}, false
+	}
+	return owner, true
+}
+
+// serveOwnStoreInACut answers a forwarded call from this node's own store
+// while the cell cannot be reached. The edge routed it here by a feed row,
+// which may trail a delete made just before the cut: then the store holds
+// no row and the local handler answers 404, and nothing runs on any other
+// sandbox. A held sandbox the cell does not recreate is served
+// (serveLocal still applies the ownership fence and the catch-up check).
+// A recreate one, a row released for a move, or a store that cannot be
+// read, reports false: the cut's 503 answers. This runs only when this
+// node's own lookup fails with the cut: when it reaches the cell (only
+// the gateway lost its link), a moved sandbox gets the usual "not here".
+func (rt *router) serveOwnStoreInACut(localID string) bool {
+	held, servable := rt.svc.LocalSandboxInACut(rt.r.Context(), localID)
+	if held && !servable {
+		return false
+	}
+	rt.serveLocal(localID)
+	return true
+}
+
 // serveLocal hands the request to the local handler, whose answer for an id
 // with no local row is 404. While this node's placement view is catching up
 // after a restart that 404 is a guess: the placement (or the move away from
@@ -389,6 +437,19 @@ func (rt *router) route(fromLeader bool) (again bool) {
 			localID, owner = id, leaderOwner
 		}
 	}
+	if errors.Is(err, cluster.ErrOrchestratorUnreachable) {
+		// The control cell cannot be reached (cluster/cut_routing.go).
+		switch rt.hop {
+		case cluster.RouteHopOwner:
+			if rt.serveOwnStoreInACut(localID) {
+				return false
+			}
+		case cluster.RouteHopEdge:
+			if cutOwner, ok := rt.cutOwner(); ok {
+				owner, err = cutOwner, nil
+			}
+		}
+	}
 	lookupFailed := err != nil && !errors.Is(err, cluster.ErrUnknownSandbox) && !errors.Is(err, cluster.ErrOrphaned)
 	if rt.hint != "" && !lookupFailed && (err != nil || !owner.IsSelf) {
 		// A forward the edge can send again, and this node's lookup says
@@ -450,7 +511,7 @@ func (rt *router) route(fromLeader bool) (again bool) {
 		// A transient lookup failure: retryable, so 503 (v1 used to
 		// return 500 here). Fixed words: the error can name a server's
 		// internal URL.
-		WriteLookupFailed(w, write, opts.Logger, OwnerLookup, rt.id, err)
+		WriteLookupFailedCode(w, write, opts.WriteErrorCode, opts.Logger, OwnerLookup, rt.id, err)
 		return false
 	}
 	if owner.IsSelf {

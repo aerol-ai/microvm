@@ -62,6 +62,9 @@ func (c *Cluster) EnrollmentNode(nodeID string) EnrollmentNodeView {
 // other failure is an error. Never a guess: an error is not "unknown".
 func (c *Cluster) LeaderEnrollmentNode(ctx context.Context, nodeID string) (EnrollmentNodeView, error) {
 	if c.readsOwnCopyAsLeader() {
+		if err := c.LeaderReadReady(ctx); err != nil {
+			return EnrollmentNodeView{}, err
+		}
 		return c.EnrollmentNode(nodeID), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, controlPlaneRequestTimeout)

@@ -232,6 +232,15 @@ func refuseOrchestrator(c *v1.AerolCluster) string {
 	if insecureSharedRing(c) && orchestratorShape(c) != shapeControlOnly {
 		return "the annotation " + AnnotationInsecureSharedRing + " is for orchestrator.controlOnly only"
 	}
+	if insecureNoRolePins(c) && orchestratorShape(c) != shapeRemote {
+		return "the annotation " + AnnotationInsecureNoRolePins + " is for orchestrator.remote only: no other cell needs role pins"
+	}
+	// One issuer signs every node of a cell (nodeCertificate), and no CA
+	// may be on both lists: a cell with servers and gateways or workers
+	// would have every node refuse to start (4h review L1).
+	if rolePins(c) != nil && orchestratorShape(c) == shapeLocal {
+		return "security.externalCA.rolePins is for an orchestrator.remote or orchestrator.controlOnly cell: this cell's servers, gateways and workers all get their certificates from the one issuer, and no CA may be on both lists"
+	}
 	switch orchestratorShape(c) {
 	case shapeRemote:
 		r := o.Remote
@@ -256,10 +265,8 @@ func refuseOrchestrator(c *v1.AerolCluster) string {
 		if why := checkDataRing(c, r.DataRing); why != "" {
 			return why
 		}
-		if externalCA(c) {
-			// Phase 4h joins remote nodes by the customer's CA; until
-			// then a remote cell's nodes join with tokens.
-			return "security.externalCA is not supported with orchestrator.remote yet"
+		if why := checkRemotePins(c); why != "" {
+			return why
 		}
 	case shapeControlOnly:
 		if s.Gateways.MinReplicas != 0 || len(s.WorkerPools) != 0 {

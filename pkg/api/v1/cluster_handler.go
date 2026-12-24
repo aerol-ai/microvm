@@ -57,14 +57,14 @@ const (
 // and falls through to the local handler. The X-Cluster-Forwarded header set
 // by ForwardHTTP guards against infinite loops if the placement view is stale.
 func (h *handlers) clusterForwardWrap(local http.Handler) http.Handler {
-	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError, Logger: h.deps.Logger}, local)
+	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError, WriteErrorCode: apihttp.WriteErrorCode, Logger: h.deps.Logger}, local)
 }
 
 // clusterDestroyForwardWrap is clusterForwardWrap for the sandbox DELETE: a
 // sandbox left on a deleted node is deleted by a server instead of
 // forwarded (clusterroute abandoned.go).
 func (h *handlers) clusterDestroyForwardWrap(local http.Handler) http.Handler {
-	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError, Destroy: true, Logger: h.deps.Logger}, local)
+	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError, WriteErrorCode: apihttp.WriteErrorCode, Destroy: true, Logger: h.deps.Logger}, local)
 }
 
 // clusterCreateWrap is the handler for POST /v1/sandboxes. It implements the
@@ -588,7 +588,7 @@ func (h *handlers) clusterListByName(w http.ResponseWriter, r *http.Request, c c
 		return
 	case err != nil:
 		// Fixed words: the error can name a server's internal URL.
-		clusterroute.WriteLookupFailed(w, apihttp.WriteError, h.deps.Logger, clusterroute.SandboxNameLookup, name, err)
+		clusterroute.WriteLookupFailedCode(w, apihttp.WriteError, apihttp.WriteErrorCode, h.deps.Logger, clusterroute.SandboxNameLookup, name, err)
 		return
 	}
 	if owner.IsSelf {
@@ -1451,9 +1451,27 @@ func refuseLeaderReadOnFollower(w http.ResponseWriter, r *http.Request, c cluste
 		return false
 	}
 	if leader := c.Leader(); leader != "" && leader == c.SelfNodeID() {
-		return false
+		return refuseUnreadyLeaderRead(w, r, c)
 	}
 	apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not leader")
+	return true
+}
+
+// refuseUnreadyLeaderRead answers 503 with Retry-After, and reports true,
+// on a leader whose copy is not yet known to hold everything an earlier
+// leader committed (cluster.LeaderReadReady): right after an election it
+// can name a sandbox's owner from before a failover, and the reconciler
+// that asked destroys the new owner's copy on that answer. Every leader
+// read calls it once it knows this server leads. The asker reads the 503
+// as "ask again", never as an answer.
+func refuseUnreadyLeaderRead(w http.ResponseWriter, r *http.Request, c cluster.Client) bool {
+	err := cluster.LeaderReadReady(r.Context(), c)
+	if err == nil {
+		return false
+	}
+	cls := apihttp.Classify(err)
+	cls.SetRetryAfter(w)
+	apihttp.WriteError(w, cls.Status, cls.Message)
 	return true
 }
 

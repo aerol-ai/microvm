@@ -658,6 +658,10 @@ type Member struct {
 	// placement sends it nothing new, and the leader waits the restart
 	// window, not only the grace, before moving its sandboxes.
 	Restarting bool `json:"restarting,omitempty"`
+	// CellLinked says the node is a remote-mode gateway that holds a link
+	// to its control cell ("cl"). False on every other node, and on a
+	// peer on a build that predates the field.
+	CellLinked bool `json:"cell_linked,omitempty"`
 	// LinkServer says the node serves the BYOC link ("lk"): a remote cell.
 	LinkServer bool `json:"link_server,omitempty"`
 	// Voter and Leader come from the Raft configuration and leadership, not
