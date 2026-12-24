@@ -177,6 +177,8 @@ edge:
 
 Nothing in AerolVM renews it. Put the new one in the same Secret before it expires; the edge serves it within about two minutes, with no restart. The expiry alert below warns you 14 days ahead.
 
+Put your certificate first in `tls.crt`, then the intermediate certificates. The edge serves the file as it is, and nothing on the edge checks the chain: a client that cannot build a chain to a root it trusts fails TLS. `aerolvm k8s verify` warns about such a chain (see below).
+
 ## How AerolVM checks
 
 The checks are the same, whichever way you chose.
@@ -226,11 +228,11 @@ A fixed record turns the condition `True` as soon as the DNS the operator asks g
 | `aerolvm_edge_tls_ok` | 1 if the last handshake got a certificate back, 0 if it failed or timed out. |
 | `aerolvm_edge_cert_not_after_unix` | When the served certificate expires. 0 while the handshake fails. |
 | `aerolvm_edge_cert_names_missing` | How many of `<domain>` and `*.<domain>` the served certificate does not name: 0, 1 or 2. 0 while the handshake fails. |
-| `aerolvm_edge_cert_reload_failures_total` | How often the edge refused a changed certificate, most often a key that does not match. |
+| `aerolvm_edge_cert_reload_failures_total` | How often the edge did not take a changed certificate, most often because the key does not match. |
 | `aerolvm_edge_cert_read_failures_total` | How many handshakes failed. |
 | `aerolvm_edge_config_repairs_total` | How often the edge had lost its `:443` listener or sandbox routes, most often after it restarted alone, and sandboxd put them back. sandboxd checks once a minute. |
 
-A refused certificate needs fixing within the hour. In the Caddy that AerolVM ships, it can stop the edge from serving TLS at all about an hour later, until the edge restarts. `aerolvm_edge_tls_ok` shows that, and the runbook entry for `AerolVMEdgeTLSDown` has the fix. In cluster mode the workers run an edge too. Deleting a worker's pod ends its sandboxes, so the runbook restarts only its edge and its sandboxd.
+Before each reload, the edge checks the new certificate and key the way Caddy loads them. If Caddy would refuse them, sandboxd does not send the reload, counts a failure, and checks again a minute later. The edge goes on serving the certificate before. The check covers only this reload. Caddy reads the files again on any change to the edge's config, so until the Secret is fixed, those changes fail too (a `tls` port exposure, for example), and their error says the certificate files do not load. A reload counts as done only once the edge serves the new certificate: sandboxd and the edge read the Secret from two volumes that can change a moment apart, so sandboxd reloads again until the edge serves it. This matters because in older edge images a refused reload could stop the edge from serving TLS at all about an hour later, until the edge restarts. `aerolvm_edge_tls_ok` shows that, and the runbook entry for `AerolVMEdgeTLSDown` has the fix. In cluster mode the workers run an edge too. Deleting a worker's pod ends its sandboxes, so the runbook restarts only its edge and its sandboxd.
 
 sandboxd also makes the edge load the Secret's files once when it starts, so a renewal that came while it was down is not missed.
 
@@ -240,12 +242,12 @@ sandboxd also makes the edge load the Secret's files once when it starts, so a r
 |---|---|
 | [`AerolVMEdgeDNSNotOnEdge`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgednsnotonedge) | `aerolvm_edge_dns_ok` is 0 for 15 minutes. |
 | [`AerolVMEdgeCertExpiring`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertexpiring) | A pod serves a certificate with less than 14 days left, or an expired one. |
-| [`AerolVMEdgeCertReloadFailing`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreloadfailing) | A pod's edge refused a changed certificate for 10 minutes, so it still serves the one before. |
+| [`AerolVMEdgeCertReloadFailing`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreloadfailing) | A pod's edge has not taken a changed certificate for 10 minutes, so it still serves the one before. |
 | [`AerolVMEdgeCertWrongNames`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertwrongnames) | A pod serves a certificate that does not name `<domain>` or `*.<domain>`, for 10 minutes. |
 | [`AerolVMEdgeTLSDown`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgetlsdown) | A pod's edge has answered no handshake for 10 minutes. Critical. |
 | [`AerolVMEdgeCertReadFailing`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreadfailing) | 3 or more of a pod's handshakes failed in 15 minutes. |
 
-**Before you go live.** [`aerolvm k8s verify`](/kubernetes/security/#check-a-live-install) checks both records from your own machine, or from the DNS servers you give in `--dns-server`. In cluster mode it also takes `edge.dnsCheck.alsoAccept` and `nat64Prefixes`. It checks that the certificate in the Secret covers both names with 14 days or more left. When `<domain>:443` answers from your machine, it also checks that the edge serves that same certificate. With acme-dns, it also checks the `_acme-challenge` CNAME. verify asks kubectl for the Secret's `tls.crt` and the login's `fulldomain` only. kubectl itself receives each whole Secret from the API server, the key and the password included; verify never reads them.
+**Before you go live.** [`aerolvm k8s verify`](/kubernetes/security/#check-a-live-install) checks both records from your own machine, or from the DNS servers you give in `--dns-server`. In cluster mode it also takes `edge.dnsCheck.alsoAccept` and `nat64Prefixes`. It checks that the certificate in the Secret covers both names with 14 days or more left. When `<domain>:443` answers from your machine, it also checks that the edge serves that same certificate. It warns, without failing, when the Secret's chain does not lead to a root your machine trusts: a missing intermediate certificate, a staging CA or a self-signed certificate. With acme-dns, it also checks the `_acme-challenge` CNAME. verify asks kubectl for the Secret's `tls.crt` and the login's `fulldomain` only. kubectl itself receives each whole Secret from the API server, the key and the password included; verify never reads them.
 
 ## Check it from your app
 

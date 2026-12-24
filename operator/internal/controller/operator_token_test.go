@@ -21,6 +21,7 @@ import (
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
+	"github.com/aerol-ai/microvm/pkg/identitywire"
 )
 
 // hostScopedTemplates is the chart's templates with enterprise mode's
@@ -712,6 +713,10 @@ func TestOperatorTokenSweepLeavesYoungTokens(t *testing.T) {
 		"tok_unknown": "aerolvm-operator-z",                       // neither: old enough
 	}
 	api.liveCreated = map[string]time.Time{"tok_young": start.Add(-time.Minute), "tok_old": start.Add(-20 * time.Minute)}
+	// Made as the operator makes its own: by the admin token, or by the
+	// current token (a rotation). Others are TestOperatorTokenSweepRevokesAChainAtOnce.
+	api.liveCreatedBy = map[string]string{"tok_young": identitywire.AdminTokenCreator, "tok_named": "tok_cur",
+		"tok_old": "tok_cur", "tok_unknown": identitywire.AdminTokenCreator}
 	reconcileCluster(t, r)
 	if got := revoked(api); len(got) != 2 || !got["tok_old"] || !got["tok_unknown"] {
 		t.Fatalf("first sweep revoked %v, want tok_old and tok_unknown", got)
@@ -721,5 +726,93 @@ func TestOperatorTokenSweepLeavesYoungTokens(t *testing.T) {
 	reconcileCluster(t, r)
 	if got := revoked(api); !got["tok_young"] || !got["tok_named"] || got["tok_cur"] {
 		t.Fatalf("a later sweep revoked %v, want the two leftovers too", got)
+	}
+}
+
+// The round-3 review's 4-deep branch: the servers let any operator token
+// make more operator tokens, at any depth, so a stolen one could make the
+// next every few minutes and always hold one younger than the grace. The
+// sweep gives the grace only to what the operator itself may have made
+// and not stored yet (made by the admin token, the current token, or a
+// replaced one still in its wait), and revokes the rest at once.
+func TestOperatorTokenSweepRevokesAChainAtOnce(t *testing.T) {
+	start := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+	sec := tokenSecret("avm_cur", "tok_cur", start.Add(-time.Hour), start.Add(29*24*time.Hour),
+		"previous_id", "tok_wait", "previous_revoke_at", start.Add(5*time.Minute).Format(time.RFC3339))
+	r, api, _, _, now := tokenRig(t, bootstrapped(testCluster()), adminSecret(), hostScopedTemplates(t), hostServerPod("prod-server-0", true), sec)
+	api.tokNow = func() time.Time { return *now }
+	api.liveTokens = map[string]string{"tok_cur": "aerolvm-operator-cur", "tok_wait": "aerolvm-operator-wait", "tok_ci": "ci"}
+	api.liveCreatedBy = map[string]string{"tok_cur": identitywire.AdminTokenCreator, "tok_wait": identitywire.AdminTokenCreator, "tok_ci": "oidc:someone"}
+	api.secretIDs = map[string]string{"avm_cur": "tok_cur", "avm_wait": "tok_wait"}
+	api.liveCreated = map[string]time.Time{}
+	mint := func(parent, name string) string {
+		t.Helper()
+		made, err := api.factory("https://api", Credentials{Token: parent}).CreateToken(context.Background(), name, "admin", "*", "720h")
+		if err != nil {
+			t.Fatalf("mint %s: %v", name, err)
+		}
+		api.liveCreated[made.ID] = made.CreatedAt // as the servers list it
+		return made.Token
+	}
+	id := func(secret string) string { return api.secretIDs[secret] }
+	// Someone holding the current token: two children, and a chain four
+	// deep from the current token (cur -> t2 -> t3 -> t5), branching at cur.
+	t2 := mint("avm_cur", "aerolvm-operator-2")
+	t3 := mint(t2, "aerolvm-operator-3")
+	t4 := mint("avm_cur", "aerolvm-operator-4")
+	t5 := mint(t3, "aerolvm-operator-5")
+	// What the operator itself may not have stored yet: a token the admin
+	// token made, and one a replaced token still in its wait made.
+	fromPAT := mint(string(adminSecret().Data["token"]), "aerolvm-operator-6")
+	fromWait := mint("avm_wait", "aerolvm-operator-7")
+	for secret, parent := range map[string]string{t2: "tok_cur", t3: id(t2), t4: "tok_cur", t5: id(t3), fromPAT: identitywire.AdminTokenCreator, fromWait: "tok_wait"} {
+		if got := api.liveCreatedBy[id(secret)]; got != parent {
+			t.Fatalf("harness: %s created_by %q, want %q", id(secret), got, parent)
+		}
+	}
+
+	// Every token is a minute old or less: only the chain below the
+	// current token's children goes now.
+	reconcileCluster(t, r)
+	got := revoked(api)
+	if len(got) != 2 || !got[id(t3)] || !got[id(t5)] {
+		t.Fatalf("first sweep revoked %v, want %s and %s (made by tokens the operator never held)", got, id(t3), id(t5))
+	}
+
+	// Past the grace, every leftover goes; the current token and the
+	// ordinary token stay.
+	*now = now.Add(20 * time.Minute)
+	reconcileCluster(t, r)
+	got = revoked(api)
+	for _, gone := range []string{id(t2), id(t4), id(fromPAT), id(fromWait), "tok_wait"} {
+		if !got[gone] {
+			t.Errorf("after the grace, %s was not revoked (revoked %v)", gone, got)
+		}
+	}
+	if got["tok_cur"] || got["tok_ci"] {
+		t.Fatalf("revoked %v: the current token or an ordinary one", got)
+	}
+}
+
+// madeByOperator names the parents of a token the operator may have made:
+// the admin token, the current token and a replaced one still in its wait.
+// Nothing else, and an empty created_by names no parent.
+func TestOperatorTokenMadeByOperator(t *testing.T) {
+	cur := operatorToken{ID: "tok_cur", PrevID: "tok_prev", Earlier: map[string]time.Time{"tok_earlier": {}}}
+	for createdBy, want := range map[string]bool{
+		identitywire.AdminTokenCreator: true,
+		"tok_cur":                      true,
+		"tok_prev":                     true,
+		"tok_earlier":                  true,
+		"":                             false,
+		"tok_other":                    false,
+		"oidc:someone":                 false,
+	} {
+		if got := cur.madeByOperator(aerolapi.APIToken{CreatedBy: createdBy}); got != want {
+			t.Errorf("madeByOperator(created_by %q) = %v, want %v", createdBy, got, want)
+		}
+	}
+	if (operatorToken{}).madeByOperator(aerolapi.APIToken{}) {
+		t.Fatal("with no token held, an empty created_by matched the empty current id")
 	}
 }

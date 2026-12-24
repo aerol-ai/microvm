@@ -8,6 +8,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -143,6 +144,55 @@ type Router struct {
 	Deny DenyWriter
 	// Audit is the T5 seam (AuditHook).
 	Audit AuditHook
+	// Enrollment is what every route this Router builds grants the
+	// enrollment credential (EnrollmentGrant). nil, the zero value,
+	// refuses it: a route opens to it only where the route table sets this.
+	Enrollment EnrollmentGrant
+}
+
+// EnrollmentGrant decides whether the enrollment credential
+// (controlplane.RoleEnrollment) may make this request. That credential
+// holds no permission of its own, so a route it may call says so here, by
+// request where it matters (a worker join token but not a server one, a
+// data-plane node but not a server). It is asked only for that credential,
+// never for any other caller. A grant may read the request body if it
+// leaves an equal body in place for the handler.
+type EnrollmentGrant func(r *http.Request, a controlplane.Access) EnrollmentVerdict
+
+// EnrollmentVerdict is an EnrollmentGrant's answer.
+type EnrollmentVerdict uint8
+
+const (
+	// EnrollmentRefused refuses the request with the route table's 403.
+	// It is the zero value.
+	EnrollmentRefused EnrollmentVerdict = iota
+	// EnrollmentAllowed lets the request through to the handler.
+	EnrollmentAllowed
+	// EnrollmentNotFound refuses the request with a 404: it names an
+	// object outside the credential's reach that the caller is not told
+	// more about, such as a node the cell does not know as one of its
+	// gateways or workers. The remote operator reads a 404 on a node as
+	// "not there" and goes on, where a 403 would keep it retrying.
+	EnrollmentNotFound
+	// EnrollmentNotCaughtUp refuses the request with a 503 and
+	// Retry-After, as a handler answers cluster.ErrNotCaughtUp: the
+	// server has restarted and not yet applied the log, so a node it does
+	// not know may still exist. Never a 404, which the operator takes as
+	// done.
+	EnrollmentNotCaughtUp
+	// EnrollmentLeaderUnknown refuses the request with a 503 and
+	// Retry-After: a follower that does not know the node could not ask
+	// the raft leader's copy (no leader, a leader change, a failed call),
+	// so the node may still exist. Never a 404, for the same reason.
+	EnrollmentLeaderUnknown
+)
+
+// EnrollIf is the verdict for a yes-or-no grant: allowed or refused.
+func EnrollIf(ok bool) EnrollmentVerdict {
+	if ok {
+		return EnrollmentAllowed
+	}
+	return EnrollmentRefused
 }
 
 // Route returns next behind authenticate → authorize(perm) → audit seam.
@@ -188,12 +238,12 @@ func (rt Router) build(tag string, classify func(*http.Request) controlplane.Per
 	if deny == nil {
 		deny = WriteForbidden
 	}
-	authorized := authorize(classify, grant, deny, rt.Audit, next)
+	authorized := authorize(classify, grant, rt.Enrollment, deny, rt.Audit, next)
 	serve := authorized
 	if rt.Authenticate != nil {
 		serve = stampRoutePermission(classify, rt.Authenticate(authorized))
 	}
-	return &RouteHandler{tag: tag, classify: classify, grant: grant, authenticates: rt.Authenticate != nil, serve: serve}
+	return &RouteHandler{tag: tag, classify: classify, grant: grant, enroll: rt.Enrollment, authenticates: rt.Authenticate != nil, serve: serve}
 }
 
 // stampRoutePermission puts the route's permission on the request before
@@ -210,7 +260,7 @@ func stampRoutePermission(classify func(*http.Request) controlplane.Permission, 
 // production it always finds the caller's Access. Without an authenticator
 // (unit tests only) it keeps the pre-T2 contract: routes that were behind
 // d.Auth stay open, and the routes the operator gate guarded stay refused.
-func authorize(classify func(*http.Request) controlplane.Permission, grant NodeGrant, deny DenyWriter, audit AuditHook, next http.Handler) http.Handler {
+func authorize(classify func(*http.Request) controlplane.Permission, grant NodeGrant, enroll EnrollmentGrant, deny DenyWriter, audit AuditHook, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		perm := classify(r)
 		if span := oteltrace.SpanFromContext(r.Context()); span.IsRecording() {
@@ -220,13 +270,27 @@ func authorize(classify func(*http.Request) controlplane.Permission, grant NodeG
 		}
 		access, ok := controlplane.AccessFromContext(r.Context())
 		call := RouteCall{Permission: perm, Access: access, HasAccess: ok}
+		verdict := EnrollmentRefused
 		if ok {
 			call.Allowed = access.Can(perm) || (grant != nil && access.NodeLimited() && grant(r, access))
+			if !call.Allowed && enroll != nil && access.Enrollment() {
+				verdict = enroll(r, access)
+				call.Allowed = verdict == EnrollmentAllowed
+			}
 		} else {
 			call.Allowed = teamVerb(perm)
 		}
 		if !call.Allowed {
-			deny(w, r, Denial{Permission: perm, Access: access})
+			switch verdict {
+			case EnrollmentNotFound:
+				WriteError(w, http.StatusNotFound, "not found")
+			case EnrollmentNotCaughtUp:
+				writeNotCaughtUp(w)
+			case EnrollmentLeaderUnknown:
+				writeLeaderUnknown(w)
+			default:
+				deny(w, r, Denial{Permission: perm, Access: access})
+			}
 			if audit != nil {
 				audit(w, r, call, nil)
 			}
@@ -246,9 +310,14 @@ type RouteHandler struct {
 	tag           string
 	classify      func(*http.Request) controlplane.Permission
 	grant         NodeGrant
+	enroll        EnrollmentGrant
 	authenticates bool
 	serve         http.Handler
 }
+
+// EnrollmentGrant is the route's grant to the enrollment credential, or nil:
+// the route refuses it.
+func (h *RouteHandler) EnrollmentGrant() EnrollmentGrant { return h.enroll }
 
 func (h *RouteHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.serve.ServeHTTP(w, r) }
 
@@ -324,3 +393,23 @@ func ReadOrSecrets(r *http.Request) controlplane.Permission {
 
 // ReadOrSecretsTag is the registry tag of a ReadOrSecrets route.
 const ReadOrSecretsTag = string(controlplane.PermSandboxRead) + "|" + string(controlplane.PermSandboxSecrets) + " with include_env"
+
+// writeNotCaughtUp answers cluster.ErrNotCaughtUp as the handlers do
+// (clusterroute.WriteNotCaughtUp, which this package cannot import): 503,
+// Retry-After, and the rejection counted.
+func writeNotCaughtUp(w http.ResponseWriter) {
+	cluster.RecordNotCaughtUpReject()
+	cls := Classify(cluster.ErrNotCaughtUp)
+	cls.SetRetryAfter(w)
+	WriteError(w, cls.Status, cls.Message)
+}
+
+// writeLeaderUnknown answers an EnrollmentLeaderUnknown verdict: 503 with
+// the leader-change Retry-After. The message names no peer: the cause
+// stays in this server.
+func writeLeaderUnknown(w http.ResponseWriter) {
+	cls := Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.LeaderChangeRetryAfterSeconds,
+		Message: "this server could not check the node with the cluster leader; retry shortly"}
+	cls.SetRetryAfter(w)
+	WriteError(w, cls.Status, cls.Message)
+}

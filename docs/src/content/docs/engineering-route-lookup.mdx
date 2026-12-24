@@ -188,7 +188,7 @@ This section covers the two parts that were harder than the notebook.
 
 ### How does sandboxd know the plugin is there?
 
-Not every server's Caddy has our plugin. The installer downloads the Caddy from AerolVM's release, or from AerolVM's mirror of it. If both fail, it falls back to Caddy's own build service. That service only adds plugins listed on Caddy's website, and ours is not one of them.
+Not every server's Caddy has our plugin. The installer downloads the Caddy from AerolVM's release, or from AerolVM's mirror of it. If both fail, the install stops, unless you pass `--allow-unpatched-caddy`: then it takes a Caddy from Caddy's own build service. That service only adds plugins listed on Caddy's website, and ours is not one of them.
 
 If sandboxd writes a route that names a plugin Caddy does not have, Caddy refuses it. Worse, sandboxd writes the new route and removes the old per-sandbox routes in one batch. One refused piece fails the whole batch. So "try it and see" was not an option.
 

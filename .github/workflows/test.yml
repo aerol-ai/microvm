@@ -922,6 +922,7 @@ jobs:
           bash scripts/build-caddy.sh build --output "$RUNNER_TEMP/caddy"
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'layer4'
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'http.reverse_proxy.upstreams.aerolvm_route'
+          "$RUNNER_TEMP/caddy" list-modules | grep -qx 'admin.api.aerolvm_tls_pairs'
           "$RUNNER_TEMP/caddy" version
           go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -mode=binary -scan module "$RUNNER_TEMP/caddy"
 
@@ -1325,6 +1326,8 @@ jobs:
             --set 'cluster.orchestrator.remote.endpoints={link.cell-1.example:443}' \
             --set cluster.orchestrator.remote.enrollmentSecret=enroll \
             --set cluster.orchestrator.remote.caBundleSecret=cell-ca \
+            --set cluster.orchestrator.remote.dataRing.wrappedKeySecret=data-ring-wrapped \
+            --set cluster.orchestrator.remote.dataRing.keyStoreSecret=key-store \
             --show-only templates/cluster.yaml > "$RUNNER_TEMP/chart-cluster-remote.yaml"
           helm template t charts/aerolvm --namespace aerolvm-system \
             --set mode=cluster --set 'cluster.zones={z-a,z-b,z-c}' \
@@ -1479,9 +1482,10 @@ jobs:
           # BYOC (cluster.orchestrator): a remote cell renders no servers;
           # an orchestrator-only cell no gateways or pools, and opens its
           # servers' link port. Both at once, a remote cell missing its
-          # join address, or an orchestrator-only cell with identity off
-          # (no node would take a remote operator's token) is refused.
-          remote="--set cluster.orchestrator.remote.apiURL=https://api.cell-1.example --set cluster.orchestrator.remote.joinURL=https://join.cell-1.example:443 --set cluster.orchestrator.remote.endpoints={link.cell-1.example:443} --set cluster.orchestrator.remote.enrollmentSecret=enroll"
+          # join address or its data ring, or an orchestrator-only cell
+          # with identity off (no node would take a remote operator's
+          # token) is refused.
+          remote="--set cluster.orchestrator.remote.apiURL=https://api.cell-1.example --set cluster.orchestrator.remote.joinURL=https://join.cell-1.example:443 --set cluster.orchestrator.remote.endpoints={link.cell-1.example:443} --set cluster.orchestrator.remote.enrollmentSecret=enroll --set cluster.orchestrator.remote.dataRing.wrappedKeySecret=data-ring-wrapped --set cluster.orchestrator.remote.dataRing.keyStoreSecret=key-store"
           helm lint charts/aerolvm $cluster $remote
           out="$(helm template t charts/aerolvm $cluster $remote)"
           grep -q 'remote:' <<<"$out" && grep -q 'count: 0' <<<"$out" || { echo "::error::the remote shape rendered servers or no orchestrator.remote"; exit 1; }
@@ -1497,8 +1501,54 @@ jobs:
             echo "::error::a remote cell with no joinURL rendered"
             exit 1
           fi
+          if helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.dataRing.keyStoreSecret= >/dev/null 2>&1; then
+            echo "::error::a remote cell with no data ring rendered"
+            exit 1
+          fi
+          if helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.insecureDataRing=true >/dev/null 2>&1; then
+            echo "::error::a remote cell with both data rings rendered"
+            exit 1
+          fi
+          # The operator cannot give the nodes a PKCS#11 module or PIN yet.
+          if helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.dataRing.provider=pkcs11 >/dev/null 2>&1; then
+            echo "::error::a remote cell with a pkcs11 data ring rendered"
+            exit 1
+          fi
+          if helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.dataRing.vaultTokenSecret=tok >/dev/null 2>&1; then
+            echo "::error::a Vault token with an awskms data ring rendered"
+            exit 1
+          fi
+          helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.dataRing.provider=vault --set cluster.orchestrator.remote.dataRing.vaultTokenSecret=tok --show-only templates/cluster.yaml | grep -q 'provider: "vault"' || { echo "::error::the vault data ring did not render"; exit 1; }
+          # A rewrap (orchestrator.remote.dataRing.rewrapGeneration) renders as a number.
+          helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.dataRing.rewrapGeneration=3 --show-only templates/cluster.yaml | grep -q 'rewrapGeneration: 3$' || { echo "::error::rewrapGeneration did not render"; exit 1; }
           if helm template t charts/aerolvm $control --set identity.enabled=false >/dev/null 2>&1; then
             echo "::error::an orchestrator-only cell with identity off rendered"
+            exit 1
+          fi
+          # The servers' lab shared-ring switch: off by default, an
+          # annotation when on, and only on an orchestrator-only cell.
+          if grep -q 'insecure-shared-ring' <<<"$out"; then
+            echo "::error::an orchestrator-only cell kept a shared key ring by default"
+            exit 1
+          fi
+          helm template t charts/aerolvm $control --set cluster.orchestrator.controlOnly.insecureSharedRing=true | grep -q 'aerolvm.io/insecure-shared-ring: "true"' || { echo "::error::the lab shared-ring switch rendered no annotation"; exit 1; }
+          if helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.controlOnly.insecureSharedRing=true >/dev/null 2>&1; then
+            echo "::error::a shared key ring on a cell that is not orchestrator-only rendered"
+            exit 1
+          fi
+          # Enterprise mode refuses both lab ring switches at start, so the
+          # chart refuses them too, before any pod crash-loops; without a
+          # switch, enterprise mode renders.
+          ent="--set identity.enabled=true --set enterprise.enabled=true --set audit.witness.bucket=witness --set audit.export.backend=s3 --set audit.export.s3.bucket=audit"
+          labring="--set cluster.orchestrator.remote.dataRing.wrappedKeySecret= --set cluster.orchestrator.remote.dataRing.keyStoreSecret= --set cluster.orchestrator.remote.insecureDataRing=true"
+          helm template t charts/aerolvm $control $ent >/dev/null || { echo "::error::an orchestrator-only cell in enterprise mode did not render"; exit 1; }
+          helm template t charts/aerolvm $cluster $remote $ent >/dev/null || { echo "::error::a remote cell in enterprise mode did not render"; exit 1; }
+          if helm template t charts/aerolvm $control $ent --set cluster.orchestrator.controlOnly.insecureSharedRing=true >/dev/null 2>&1; then
+            echo "::error::the lab shared-ring switch rendered in enterprise mode"
+            exit 1
+          fi
+          if helm template t charts/aerolvm $cluster $remote $labring $ent >/dev/null 2>&1; then
+            echo "::error::the lab data ring rendered in enterprise mode"
             exit 1
           fi
           edge="--set edge.enabled=true --set edge.domain=aerolvm.test --set edge.certManager.issuerRef.name=ci"

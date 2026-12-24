@@ -134,3 +134,45 @@ orchestrator node, which answers `421`.
 1. Find what points at the server: a DNS name, a load balancer target group,
    or an SDK's base URL.
 2. Point it at the gateways instead.
+
+## Node change answered `404` (no alert)
+
+The remote operator's enrollment credential may cordon, evacuate, mark as
+gone, prepare or delete only a gateway or worker the orchestrator already
+knows. A change to any other node ID answers `404`, and the operator reads
+that as "not there" and goes on. A server ID answers `403`. A server that
+has just restarted and not yet caught up with the cluster answers `503`
+with `Retry-After` instead of `404`, because it may not know the node yet;
+the operator retries. A server that is not the Raft leader and does not
+know the node asks the leader before it answers `404`, because its own
+copy can be a little behind. If it cannot reach the leader (an election,
+a network split), it answers `503` with `Retry-After` and the operator
+retries.
+
+One case is expected. The operator cordons a worker it is taking away
+before that worker has joined (a scale-down racing a new pod). The cordon
+answers `404`, so no drain mark is written ahead of the join, and the
+operator removes the worker as one that never joined. If the worker joins
+in those few seconds, nothing stops it taking new sandboxes: it was never
+cordoned. The decommission then goes on as for any joined worker, or, if
+its pod is already going, the dead-owner failover takes what it holds. A
+join token does not name the node it is for, so the orchestrator cannot
+tell this worker from a made-up ID. Nothing needs fixing.
+
+A `404` on a node that has joined is not expected: check
+`aerolvm get nodes` on the orchestrator and the operator's log.
+
+## Server join token refused (no alert)
+
+On an orchestrator node that takes links (`SB_CLUSTER_LINK_LISTEN`), a
+server join token answers `403` unless the call came straight to the
+orchestrator with the admin token, a server's certificate, the
+Kubernetes operator's own API token (`aerolvm-operator-...`), or a fleet
+ticket for `cluster.server-join-token` that names this exact call
+(`byoc-fleet-tickets.md`). A call over a link, a sign-in (SSO or another
+identity provider), a Kubernetes user, a managed provider's caller and
+every other API token are refused, an admin token for team `*` included.
+A fleet ticket that asks for a worker or ingress token is refused too
+("a fleet ticket makes a server join token only"): sign a new ticket for
+a server token. Make server join tokens with the admin token on the
+orchestrator itself, or with a ticket from the fleet manager.

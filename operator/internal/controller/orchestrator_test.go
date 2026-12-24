@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,10 +9,13 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +32,7 @@ import (
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
+	"github.com/aerol-ai/microvm/pkg/ringwire"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
@@ -40,8 +45,90 @@ func remoteCluster() *v1.AerolCluster {
 		APIURL: "https://api.cell-1.example/", JoinURL: "https://join.cell-1.example:443/",
 		Endpoints:        []string{"link.cell-1.example:443", " link-b.cell-1.example:443"},
 		EnrollmentSecret: corev1.LocalObjectReference{Name: "enroll"},
+		DataRing: &v1.DataRingSpec{
+			WrappedKeySecret: corev1.LocalObjectReference{Name: "data-ring-wrapped"},
+			KeyStoreSecret:   corev1.LocalObjectReference{Name: "key-store"},
+		},
 	}}
 	return c
+}
+
+// labDataRing is c with a lab's plain data ring in place of the
+// customer's.
+func labDataRing(c *v1.AerolCluster) *v1.AerolCluster {
+	c.Spec.Orchestrator.Remote.DataRing = nil
+	c.Annotations = map[string]string{AnnotationInsecureDataRing: "true"}
+	return c
+}
+
+// dataRingSecrets are the customer's data-ring Secrets remoteCluster
+// names: the wrapped ring and the key store's settings.
+func dataRingSecrets() []*corev1.Secret {
+	return []*corev1.Secret{
+		{ObjectMeta: metav1.ObjectMeta{Name: "data-ring-wrapped", Namespace: testNS}, Data: map[string][]byte{WrappedDataRingKey: wrappedRing(1, "awskms", "")}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "key-store", Namespace: testNS}, Data: map[string][]byte{
+			"SB_SECRET_PROVIDER": []byte("awskms"), "SB_SECRET_AWS_KMS_KEY_ID": []byte("alias/customer-data-ring"), "AWS_REGION": []byte("eu-west-1"),
+		}},
+	}
+}
+
+// wrappedRing is a wrapped data ring file whose first key's check is
+// first repeated: the same first byte is the same ring, whatever the
+// wrapping. tag is the key store's version tag ("vault:v2:"), or none.
+func wrappedRing(first byte, provider, tag string) []byte {
+	check := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{first}, 16))
+	wrapped := base64.StdEncoding.EncodeToString([]byte(tag + "ciphertext"))
+	return []byte(fmt.Sprintf(`{"format":1,"provider":%q,"key_ref":"alias/customer-data-ring","wrapped":%q,"check":%q}`, provider, wrapped, check))
+}
+
+// ringFingerprint is the fingerprint of wrappedRing(first, ...).
+func ringFingerprint(first byte) string {
+	return ringwire.Fingerprint(bytes.Repeat([]byte{first}, 16))
+}
+
+// oneKey is status.dataRing.keys of a ring of one key, key 0.
+func oneKey(check []byte) []v1.DataRingKey {
+	return []v1.DataRingKey{{ID: 0, State: ringwire.StateCurrent, Check: hex.EncodeToString(check)}}
+}
+
+// testKey is one key of ringFile: its id, state, and the byte its check
+// repeats.
+type testKey struct {
+	id    uint32
+	state string
+	check byte
+}
+
+// ringFile is a format 2 wrapped ring of keys, wrapped under tag (a key
+// store's version tag, or none): what `sandboxd key rotate` leaves.
+func ringFile(tag string, keys ...testKey) []byte {
+	b64 := func(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
+	var entries []string
+	top := ""
+	for _, k := range keys {
+		check := b64(bytes.Repeat([]byte{k.check}, 16))
+		if k.state == ringwire.StateRetired {
+			entries = append(entries, fmt.Sprintf(`{"id":%d,"state":"retired","check":%q}`, k.id, check))
+			continue
+		}
+		w := b64([]byte(fmt.Sprintf("%sciphertext-%d", tag, k.id)))
+		entries = append(entries, fmt.Sprintf(`{"id":%d,"state":%q,"wrapped":%q,"check":%q}`, k.id, k.state, w, check))
+		if k.state == ringwire.StateCurrent {
+			top = fmt.Sprintf(`"wrapped":%q,"check":%q`, w, check)
+		}
+	}
+	return []byte(fmt.Sprintf(`{"format":2,"provider":"awskms","key_ref":"alias/customer-data-ring",%s,"ring":[%s]}`, top, strings.Join(entries, ",")))
+}
+
+// acceptFor is the aerolvm.io/accept-data-ring value that lets the ring
+// file raw in over the record rec.
+func acceptFor(t *testing.T, rec *v1.DataRingStatus, raw []byte) string {
+	t.Helper()
+	id, err := ringwire.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return acceptName(rec, ringStatus(ringWrapped, id))
 }
 
 // controlOnlyCluster is Aerol's side of the same cell: servers only.
@@ -103,6 +190,19 @@ func TestRefuseOrchestrator(t *testing.T) {
 		{"remote external CA", remoteCluster, func(c *v1.AerolCluster) {
 			c.Spec.Security.ExternalCA = &v1.ExternalCASpec{IssuerRef: v1.IssuerRef{Name: "bank"}}
 		}, "not supported with orchestrator.remote"},
+		// Phase 4a: a remote join sends no key ring, so the cell brings one.
+		{"remote no data ring", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.DataRing = nil }, "dataRing is empty"},
+		{"remote data ring and the lab's", remoteCluster, func(c *v1.AerolCluster) {
+			c.Annotations = map[string]string{AnnotationInsecureDataRing: "true"}
+		}, "both set"},
+		{"remote no wrapped key name", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.DataRing.WrappedKeySecret.Name = "" }, "wrappedKeySecret.name is empty"},
+		{"remote no key store name", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.DataRing.KeyStoreSecret.Name = "" }, "keyStoreSecret.name is empty"},
+		{"remote data ring in the gossip secret", remoteCluster, func(c *v1.AerolCluster) {
+			c.Spec.Orchestrator.Remote.DataRing.KeyStoreSecret.Name = GossipSecret(c.Name)
+		}, "a Secret the operator makes"},
+		{"remote data ring in the lab's secret", remoteCluster, func(c *v1.AerolCluster) {
+			c.Spec.Orchestrator.Remote.DataRing.WrappedKeySecret.Name = DataRingSecret(c.Name)
+		}, "a Secret the operator makes"},
 		{"remote no gateways", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Gateways.MinReplicas = 0 }, "at least 1"},
 		{"remote no pools", remoteCluster, func(c *v1.AerolCluster) { c.Spec.WorkerPools = nil }, "workerPools is empty"},
 		{"control-only gateways", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Gateways.MinReplicas = 1 }, "runs no gateways or workers"},
@@ -110,6 +210,11 @@ func TestRefuseOrchestrator(t *testing.T) {
 		{"control-only bad endpoint", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.LinkEndpoints = []string{":443"} }, "linkEndpoints"},
 		{"control-only no servers", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Servers.Count = 0 }, "3 or 5"},
 		{"control-only no disk", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Servers.Storage = v1.StorageSpec{} }, "storage.size is empty"},
+		// Each lab key switch on its own shape only.
+		{"lab data ring on a control-only cell", controlOnlyCluster, annotate(AnnotationInsecureDataRing), "orchestrator.remote only"},
+		{"lab data ring on a local cell", testCluster, annotate(AnnotationInsecureDataRing), "orchestrator.remote only"},
+		{"lab shared ring on a remote cell", remoteCluster, annotate(AnnotationInsecureSharedRing), "orchestrator.controlOnly only"},
+		{"lab shared ring on a local cell", testCluster, annotate(AnnotationInsecureSharedRing), "orchestrator.controlOnly only"},
 		{"local no servers", testCluster, func(c *v1.AerolCluster) { c.Spec.Servers.Count = 0 }, "3 or 5"},
 		{"local no gateways", testCluster, func(c *v1.AerolCluster) { c.Spec.Gateways.MinReplicas = 0 }, "at least 1"},
 		{"local no pools", testCluster, func(c *v1.AerolCluster) { c.Spec.WorkerPools = nil }, "workerPools is empty"},
@@ -131,10 +236,100 @@ func TestRefuseOrchestrator(t *testing.T) {
 	if got := refuseSpec(lab); got != "" {
 		t.Errorf("an http:// lab API with the annotation is refused: %s", got)
 	}
+	if got := refuseSpec(labDataRing(remoteCluster())); got != "" {
+		t.Errorf("a lab data ring with the annotation is refused: %s", got)
+	}
 	noLinks := controlOnlyCluster()
 	noLinks.Spec.Orchestrator.ControlOnly.LinkEndpoints = nil
 	if got := refuseSpec(noLinks); got != "" {
 		t.Errorf("control-only with no link endpoints is refused: %s", got)
+	}
+	labRing := controlOnlyCluster()
+	annotate(AnnotationInsecureSharedRing)(labRing)
+	if got := refuseSpec(labRing); got != "" {
+		t.Errorf("a lab shared ring on a control-only cell is refused: %s", got)
+	}
+}
+
+// annotate sets one lab annotation to "true".
+func annotate(key string) func(c *v1.AerolCluster) {
+	return func(c *v1.AerolCluster) {
+		if c.Annotations == nil {
+			c.Annotations = map[string]string{}
+		}
+		c.Annotations[key] = "true"
+	}
+}
+
+// withEnterprise is the templates ConfigMap with SB_ENTERPRISE_MODE=v on
+// role's agent.
+func withEnterprise(t *testing.T, cm *corev1.ConfigMap, role, v string) *corev1.ConfigMap {
+	t.Helper()
+	tpl, err := ParsePodTemplate(cm.Data[role])
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := containerIndex(tpl.Spec.Containers, AgentContainer)
+	tpl.Spec.Containers[i].Env = append(tpl.Spec.Containers[i].Env, corev1.EnvVar{Name: "SB_ENTERPRISE_MODE", Value: v})
+	raw, err := yaml.Marshal(tpl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data[role] = string(raw)
+	return cm
+}
+
+// TestLabRingRefusedInEnterprise (#1955 review R2-P3-1): sandboxd in
+// enterprise mode refuses the lab ring switches at start, so the operator
+// refuses a cell with one whose templates run enterprise mode, before any
+// pod crash-loops: the shared ring by the servers' template, the lab data
+// ring by the gateways' and the workers'.
+func TestLabRingRefusedInEnterprise(t *testing.T) {
+	ctx := context.Background()
+	shared := func() *v1.AerolCluster {
+		c := controlOnlyCluster()
+		c.Annotations = map[string]string{AnnotationInsecureSharedRing: "true"}
+		return c
+	}
+	for _, tc := range []struct {
+		name string
+		c    *v1.AerolCluster
+		cm   func(*corev1.ConfigMap) *corev1.ConfigMap
+		tpl  string
+		want string
+	}{
+		{"shared ring, enterprise servers", shared(), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateServer, "true") }, "aerolvm-pod-templates", "the chart's server template runs sandboxd in enterprise mode"},
+		{"lab data ring, enterprise gateways", labDataRing(remoteCluster()), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateGateway, "1") }, "aerolvm-pod-templates", "every gateway pod would crash-loop"},
+		{"lab data ring, enterprise workers", labDataRing(remoteCluster()), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateWorker, "TRUE") }, "aerolvm-pod-templates", AnnotationInsecureDataRing + " is a lab switch"},
+		{"lab data ring, enterprise off", labDataRing(remoteCluster()), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateWorker, "false") }, "aerolvm-pod-templates", ""},
+		{"lab data ring, a value sandboxd does not read", labDataRing(remoteCluster()), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateWorker, "yes") }, "aerolvm-pod-templates", ""},
+		{"shared ring, enterprise workers only", shared(), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateWorker, "true") }, "aerolvm-pod-templates", ""},
+		{"no lab switch, enterprise everywhere", remoteCluster(), func(cm *corev1.ConfigMap) *corev1.ConfigMap {
+			return withEnterprise(t, withEnterprise(t, cm, TemplateServer, "true"), TemplateWorker, "true")
+		}, "aerolvm-pod-templates", ""},
+		{"no templates to read", shared(), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateServer, "true") }, "", ""},
+		{"the templates are not there", shared(), func(cm *corev1.ConfigMap) *corev1.ConfigMap { return withEnterprise(t, cm, TemplateServer, "true") }, "no-such-templates", ""},
+		{"a template that does not parse", shared(), func(cm *corev1.ConfigMap) *corev1.ConfigMap {
+			cm.Data[TemplateServer] = "{"
+			return cm
+		}, "aerolvm-pod-templates", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, _ := clusterRig(t, tc.c, tc.cm(templates(t)))
+			r.Templates = tc.tpl
+			got, err := r.refuseLabRingInEnterprise(ctx, tc.c)
+			if err != nil || (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+				t.Fatalf("refusal = %q, %v; want %q", got, err, tc.want)
+			}
+			if tc.want == "" {
+				return
+			}
+			// The cell says so, and nothing is made.
+			c := reconcileCluster(t, r)
+			if cond := meta.FindStatusCondition(c.Status.Conditions, CondRefused); cond == nil || !strings.Contains(cond.Message, tc.want) || c.Status.Phase != "Refused" {
+				t.Fatalf("condition %+v, phase %s", cond, c.Status.Phase)
+			}
+		})
 	}
 }
 
@@ -226,12 +421,53 @@ func TestRemoteCellReconcile(t *testing.T) {
 		t.Fatal("the worker namespace has another gossip key")
 	}
 
-	// The credential lands; the remote cell does not answer yet.
+	// The credential lands, but the customer's data ring is not there: no
+	// node is made, the cell says why, and nothing is called.
 	if err := cl.Create(ctx, enrollSecret(" enroll-tok\n")); err != nil {
 		t.Fatal(err)
 	}
+	got = reconcileCluster(t, r)
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondDataRing); cond == nil || cond.Reason != "NoDataRing" || !strings.Contains(cond.Message, "data-ring-wrapped") {
+		t.Fatalf("no data ring: %+v", got.Status.Conditions)
+	}
+	if meta.FindStatusCondition(got.Status.Conditions, CondOrchestratorReachable) != nil || len(api.clients) != 0 || len(nodesByRole(t, cl)) != 0 {
+		t.Fatalf("a cell with no data ring went on: %+v, %d calls", got.Status.Conditions, len(api.clients))
+	}
+	for _, s := range dataRingSecrets() {
+		if err := cl.Create(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The remote cell does not answer yet.
 	api.ready = false
 	got = reconcileCluster(t, r)
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondDataRing); cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != "Wrapped" {
+		t.Fatalf("data ring: %+v", cond)
+	}
+	// The nodes get the ring and the settings from the operator's own
+	// Secrets, in the cell's namespace (gateways) and the worker
+	// namespace; the customer's Secrets are not copied as they are.
+	want := dataRingSecrets()
+	for _, ns := range []string{testNS, testWorkerNS} {
+		for name, data := range map[string]map[string][]byte{NodeDataRingSecret("prod"): want[0].Data, NodeKeyStoreSecret("prod"): want[1].Data} {
+			var s corev1.Secret
+			if err := cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &s); err != nil || !reflect.DeepEqual(s.Data, data) {
+				t.Fatalf("%s/%s = %v, %v", ns, name, s.Data, err)
+			}
+		}
+		for _, src := range want {
+			if ns == testWorkerNS {
+				var s corev1.Secret
+				if err := cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: src.Name}, &s); !apierrors.IsNotFound(err) {
+					t.Fatalf("the customer's %s was copied to the worker namespace: %v", src.Name, err)
+				}
+			}
+		}
+	}
+	if want := (v1.DataRingStatus{Kind: "Wrapped", Fingerprint: ringFingerprint(1), WrappingKey: "awskms alias/customer-data-ring", Keys: oneKey(bytes.Repeat([]byte{1}, 16))}); got.Status.DataRing == nil || !reflect.DeepEqual(*got.Status.DataRing, want) {
+		t.Fatalf("status.dataRing = %+v", got.Status.DataRing)
+	}
 	if cond := meta.FindStatusCondition(got.Status.Conditions, CondOrchestratorReachable); cond == nil || cond.Reason != "Unreachable" {
 		t.Fatalf("unreachable: %+v", got.Status.Conditions)
 	}
@@ -467,6 +703,16 @@ func TestOrchestratorPodSettings(t *testing.T) {
 	if _, ok := env(stamp(bare, node("prod-server-1", v1.RoleServer, "", "z-b"), TemplateServer), AgentContainer, "SB_CLUSTER_LINK_ENDPOINTS"); ok {
 		t.Fatal("link endpoints set with none given")
 	}
+	// A control-only server holds the control ring alone unless the lab
+	// annotation asks for one shared ring.
+	if _, ok := env(srv, AgentContainer, "SB_CLUSTER_INSECURE_SHARED_RING"); ok {
+		t.Fatal("a control-only server keeps a shared ring without the lab annotation")
+	}
+	labCell := controlOnlyCluster()
+	annotate(AnnotationInsecureSharedRing)(labCell)
+	if lab := stamp(labCell, node("prod-server-1", v1.RoleServer, "", "z-b"), TemplateServer); !has(lab, "SB_CLUSTER_INSECURE_SHARED_RING", "true") {
+		t.Fatalf("lab control-only server env = %+v", lab.Spec.Containers[containerIndex(lab.Spec.Containers, AgentContainer)].Env)
+	}
 
 	gw := stamp(remoteCluster(), node("prod-gateway-0", v1.RoleGateway, "", "z-a"), TemplateGateway)
 	file := orchestratorDir + "/" + OrchestratorFileKey
@@ -510,6 +756,120 @@ func TestOrchestratorPodSettings(t *testing.T) {
 		t.Fatal("a local cell's gateway is remote")
 	}
 
+	// Phase 4a: both remote roles hold the data ring, wrapped by the
+	// customer's key store; a local cell's nodes are as before.
+	mounts := func(p *corev1.Pod, list []corev1.Container, name string) *corev1.VolumeMount {
+		for _, m := range list[containerIndex(list, name)].VolumeMounts {
+			if m.Name == DataRingVolume {
+				return &m
+			}
+		}
+		return nil
+	}
+	for what, p := range map[string]*corev1.Pod{"gateway": gw, "worker": wk} {
+		if !has(p, "SB_CREDENTIAL_KEY_CUSTODY", "wrapped") || !has(p, "SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH", dataRingFile) {
+			t.Fatalf("remote %s data ring env = %+v", what, p.Spec.Containers[containerIndex(p.Spec.Containers, AgentContainer)].Env)
+		}
+		for _, insecure := range []string{"SB_CLUSTER_INSECURE_CREDENTIALS", "SB_CREDENTIAL_ENCRYPTION_KEY"} {
+			if _, ok := env(p, AgentContainer, insecure); ok {
+				t.Fatalf("remote %s with a wrapped ring sets %s", what, insecure)
+			}
+		}
+		agent := p.Spec.Containers[containerIndex(p.Spec.Containers, AgentContainer)]
+		setup := p.Spec.InitContainers[containerIndex(p.Spec.InitContainers, SetupContainer)]
+		for name, from := range map[string][]corev1.EnvFromSource{AgentContainer: agent.EnvFrom, SetupContainer: setup.EnvFrom} {
+			found := false
+			for _, f := range from {
+				found = found || (f.SecretRef != nil && f.SecretRef.Name == NodeKeyStoreSecret("prod"))
+				if f.SecretRef != nil && f.SecretRef.Name == "key-store" {
+					t.Fatalf("remote %s %s reads the customer's key store Secret", what, name)
+				}
+			}
+			if !found {
+				t.Fatalf("remote %s %s lacks the key store settings: %+v", what, name, from)
+			}
+		}
+		v := volumeNamed(p.Spec.Volumes, DataRingVolume)
+		if v == nil || v.Secret == nil || v.Secret.SecretName != NodeDataRingSecret("prod") || len(v.Secret.Items) != 1 || v.Secret.Items[0].Key != WrappedDataRingKey ||
+			v.Secret.DefaultMode == nil || *v.Secret.DefaultMode&0o007 != 0 {
+			t.Fatalf("remote %s data ring volume = %+v", what, v)
+		}
+		// Only setup reads the Secret's file; sandboxd reads setup's copy.
+		if m := mounts(p, p.Spec.InitContainers, SetupContainer); m == nil || m.MountPath != dataRingDir || !m.ReadOnly {
+			t.Fatalf("remote %s setup data ring mount = %+v", what, m)
+		}
+		if m := mounts(p, p.Spec.Containers, AgentContainer); m != nil {
+			t.Fatalf("remote %s agent mounts the data ring Secret: %+v", what, m)
+		}
+		if !hasEnv(setup.Env, "SB_CREDENTIAL_KEY_CUSTODY") || !hasEnv(setup.Env, "SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH") {
+			t.Fatalf("remote %s setup lacks the data ring settings", what)
+		}
+		// Phase 4a.1: sandboxd's live view holds the ring's two ciphertext
+		// files, never the Vault token, and only sandboxd mounts it.
+		live := volumeNamed(p.Spec.Volumes, LiveRingVolume)
+		if live == nil || live.Secret == nil || live.Secret.SecretName != NodeDataRingSecret("prod") || live.Secret.Optional == nil || !*live.Secret.Optional ||
+			len(live.Secret.Items) != 2 || live.Secret.Items[0].Key != WrappedDataRingKey || live.Secret.Items[1].Key != WrappedDataRingPrevKey {
+			t.Fatalf("remote %s live ring volume = %+v", what, live)
+		}
+		var liveMount *corev1.VolumeMount
+		for i, m := range agent.VolumeMounts {
+			if m.Name == LiveRingVolume {
+				liveMount = &agent.VolumeMounts[i]
+			}
+		}
+		if liveMount == nil || !liveMount.ReadOnly || !has(p, "SB_CREDENTIAL_KEY_WRAPPED_SOURCE", liveRingDir+"/"+WrappedDataRingKey) {
+			t.Fatalf("remote %s agent live ring mount = %+v", what, liveMount)
+		}
+		for _, m := range setup.VolumeMounts {
+			if m.Name == LiveRingVolume {
+				t.Fatalf("remote %s setup mounts the live ring", what)
+			}
+		}
+	}
+	for _, p := range []*corev1.Pod{local, srv} {
+		if _, ok := env(p, AgentContainer, "SB_CREDENTIAL_KEY_CUSTODY"); ok || volumeNamed(p.Spec.Volumes, DataRingVolume) != nil {
+			t.Fatal("a local or control-only node got a data ring")
+		}
+	}
+
+	// A lab's plain ring: a file setup copies from the operator's Secret,
+	// with the opt-out. Never environment (review P3-4): neither the pod
+	// spec nor sandboxd.env holds the key.
+	lab := stamp(labDataRing(remoteCluster()), node("prod-general-aaaaa", v1.RoleWorker, "general", "z-a"), TemplateWorker)
+	if !has(lab, "SB_CLUSTER_INSECURE_CREDENTIALS", "true") || !has(lab, "SB_CREDENTIAL_ENCRYPTION_KEY_PATH", labRingFile) {
+		t.Fatal("a lab worker lacks the opt-out or its ring file")
+	}
+	if _, ok := env(lab, AgentContainer, "SB_CREDENTIAL_ENCRYPTION_KEY"); ok {
+		t.Fatal("a lab worker has its ring in its environment")
+	}
+	if v := volumeNamed(lab.Spec.Volumes, DataRingVolume); v == nil || v.Secret.SecretName != NodeDataRingSecret("prod") || len(v.Secret.Items) != 1 || v.Secret.Items[0].Key != DataRingKey {
+		t.Fatalf("lab data ring volume = %+v", v)
+	}
+	if volumeNamed(lab.Spec.Volumes, LiveRingVolume) != nil {
+		t.Fatal("a lab worker got the live wrapped ring view")
+	}
+	if m := mounts(lab, lab.Spec.Containers, AgentContainer); m != nil {
+		t.Fatal("a lab worker's sandboxd container mounts the ring")
+	}
+	if _, ok := env(lab, AgentContainer, "SB_CREDENTIAL_KEY_CUSTODY"); ok {
+		t.Fatal("a lab worker got the wrapped ring's settings")
+	}
+
+	// Vault with a token Secret: the token is in the setup-only volume,
+	// and sandboxd is told the file (review P2-3).
+	vc := remoteCluster()
+	vc.Spec.Orchestrator.Remote.DataRing.Provider = "vault"
+	vc.Spec.Orchestrator.Remote.DataRing.VaultTokenSecret = &corev1.LocalObjectReference{Name: "vault-token"}
+	vw := stamp(vc, node("prod-general-aaaaa", v1.RoleWorker, "general", "z-a"), TemplateWorker)
+	if !has(vw, "SB_SECRET_VAULT_TOKEN_FILE", vaultTokenFile) {
+		t.Fatal("a vault worker is not told its token file")
+	}
+	if v := volumeNamed(vw.Spec.Volumes, DataRingVolume); v == nil || len(v.Secret.Items) != 2 || v.Secret.Items[1].Key != nodeVaultTokenKey {
+		t.Fatalf("vault data ring volume = %+v", v)
+	}
+	if m := mounts(vw, vw.Spec.Containers, AgentContainer); m != nil {
+		t.Fatal("a vault worker's sandboxd container mounts the token")
+	}
 	// Route-wall review round 2 P3: a remote cell's gateway and worker take
 	// the admin token on a loopback listener of their own, never the API
 	// port (a mesh sidecar delivers outside callers there from loopback);
@@ -538,6 +898,150 @@ func TestOrchestratorPodSettings(t *testing.T) {
 	}
 	if volumeNamed(local.Spec.Volumes, PublicAPIVolume) != nil {
 		t.Fatal("a local cell's gateway got the public socket volume")
+	}
+}
+
+// A lab remote cell's plain data ring is made once, kept, and copied to
+// the worker namespace; the cell names it Insecure.
+func TestRemoteCellLabDataRing(t *testing.T) {
+	ctx := context.Background()
+	r, _, cl := clusterRig(t, labDataRing(remoteCluster()))
+	r.WorkerNamespace = testWorkerNS
+	if err := cl.Create(ctx, enrollSecret("enroll-tok")); err != nil {
+		t.Fatal(err)
+	}
+	got := reconcileCluster(t, r)
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondDataRing); cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != "Insecure" {
+		t.Fatalf("data ring: %+v", got.Status.Conditions)
+	}
+	ring := func(ns, name string) []byte {
+		t.Helper()
+		var s corev1.Secret
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &s); err != nil {
+			t.Fatal(err)
+		}
+		return s.Data[DataRingKey]
+	}
+	first := ring(testNS, DataRingSecret("prod"))
+	raw, err := base64.StdEncoding.DecodeString(string(first))
+	if err != nil || len(raw) != 32 {
+		t.Fatalf("lab data ring = %q, %v", first, err)
+	}
+	for _, ns := range []string{testNS, testWorkerNS} {
+		if string(ring(ns, NodeDataRingSecret("prod"))) != string(first) {
+			t.Fatalf("the nodes in %s get another data ring", ns)
+		}
+	}
+	if want := (v1.DataRingStatus{Kind: "Insecure", Fingerprint: ringwire.PlainFingerprint(raw), Keys: oneKey(ringwire.KeyCheck(raw))}); got.Status.DataRing == nil || !reflect.DeepEqual(*got.Status.DataRing, want) {
+		t.Fatalf("status.dataRing = %+v", got.Status.DataRing)
+	}
+	reconcileCluster(t, r)
+	if string(ring(testNS, DataRingSecret("prod"))) != string(first) {
+		t.Fatal("the lab data ring changed: what it sealed would not open")
+	}
+	// The gossip key and the data ring are two keys.
+	var g corev1.Secret
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: GossipSecret("prod")}, &g); err != nil || string(g.Data[GossipKeyKey]) == string(first) {
+		t.Fatalf("gossip key = data ring: %v", err)
+	}
+}
+
+// readDataRing names what the customer's data ring lacks, and refuses a
+// key store Secret that holds more than settings (review P2-3, P3-4).
+func TestReadDataRing(t *testing.T) {
+	ctx := context.Background()
+	vault := func(c *v1.AerolCluster) {
+		c.Spec.Orchestrator.Remote.DataRing.Provider = "vault"
+		c.Spec.Orchestrator.Remote.DataRing.VaultTokenSecret = &corev1.LocalObjectReference{Name: "vault-token"}
+	}
+	vaultSecrets := func(s []*corev1.Secret) []*corev1.Secret {
+		s[0].Data[WrappedDataRingKey] = wrappedRing(1, "vault", "vault:v2:")
+		s[1].Data = map[string][]byte{"SB_SECRET_PROVIDER": []byte("vault"), "SB_SECRET_VAULT_ADDR": []byte("https://vault.bank.example:8200"), "SB_SECRET_VAULT_KEY_NAME": []byte("data-ring")}
+		return append(s, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "vault-token", Namespace: testNS}, Data: map[string][]byte{VaultTokenKey: []byte("hvs.token")}})
+	}
+	for _, tc := range []struct {
+		name    string
+		cluster func(*v1.AerolCluster)
+		edit    func([]*corev1.Secret) []*corev1.Secret
+		want    string
+		check   func(t *testing.T, src dataRingSource)
+	}{
+		{name: "all there", check: func(t *testing.T, src dataRingSource) {
+			if src.id.Fingerprint != ringFingerprint(1) || src.keyStore["AWS_REGION"] == nil || len(src.ring) != 1 {
+				t.Fatalf("source = %+v", src)
+			}
+		}},
+		{name: "no wrapped ring", edit: func(s []*corev1.Secret) []*corev1.Secret {
+			s[0].Data = map[string][]byte{"other": []byte("x")}
+			return s
+		}, want: `has no "wrapped"`},
+		{name: "not a ring", edit: func(s []*corev1.Secret) []*corev1.Secret {
+			s[0].Data[WrappedDataRingKey] = []byte(`{"format":2}`)
+			return s
+		}, want: "is not a wrapped data ring"},
+		{name: "no provider", edit: func(s []*corev1.Secret) []*corev1.Secret { delete(s[1].Data, "SB_SECRET_PROVIDER"); return s }, want: "has no SB_SECRET_PROVIDER"},
+		{name: "another provider", edit: func(s []*corev1.Secret) []*corev1.Secret { s[1].Data["SB_SECRET_PROVIDER"] = []byte("vault"); return s }, want: "make them the same"},
+		{name: "ring wrapped by another provider", edit: func(s []*corev1.Secret) []*corev1.Secret {
+			s[0].Data[WrappedDataRingKey] = wrappedRing(1, "vault", "")
+			return s
+		}, want: "is wrapped by vault"},
+		{name: "a Vault token in the settings", edit: func(s []*corev1.Secret) []*corev1.Secret { s[1].Data["VAULT_TOKEN"] = []byte("x"); return s }, want: "has VAULT_TOKEN: it holds only the key store's settings"},
+		{name: "an AWS secret key in the settings", edit: func(s []*corev1.Secret) []*corev1.Secret { s[1].Data["AWS_SECRET_ACCESS_KEY"] = []byte("x"); return s }, want: "has AWS_SECRET_ACCESS_KEY"},
+		{name: "another sandboxd setting", edit: func(s []*corev1.Secret) []*corev1.Secret {
+			s[1].Data["SB_CREDENTIAL_ENCRYPTION_KEY"] = []byte("x")
+			return s
+		}, want: "has SB_CREDENTIAL_ENCRYPTION_KEY"},
+		{name: "pkcs11 settings", edit: func(s []*corev1.Secret) []*corev1.Secret {
+			s[1].Data["SB_SECRET_PKCS11_MODULE"] = []byte("/x.so")
+			return s
+		}, want: "pkcs11 is not supported"},
+		{name: "no secrets", edit: func([]*corev1.Secret) []*corev1.Secret { return nil }, want: `"data-ring-wrapped" not found`},
+		{name: "vault with its token", cluster: vault, edit: vaultSecrets, check: func(t *testing.T, src dataRingSource) {
+			if string(src.ring[nodeVaultTokenKey]) != "hvs.token" || src.id.WrappingKey != "vault alias/customer-data-ring [vault:v2]" {
+				t.Fatalf("source = %+v", src)
+			}
+			if _, ok := src.keyStore["SB_SECRET_VAULT_TOKEN_FILE"]; ok || len(src.keyStore) != 3 {
+				t.Fatalf("settings = %v", src.keyStore)
+			}
+		}},
+		{name: "vault token file set twice", cluster: vault, edit: func(s []*corev1.Secret) []*corev1.Secret {
+			s = vaultSecrets(s)
+			s[1].Data["SB_SECRET_VAULT_TOKEN_FILE"] = []byte("/x")
+			return s
+		}, want: "set one or the other"},
+		{name: "vault token Secret empty", cluster: vault, edit: func(s []*corev1.Secret) []*corev1.Secret {
+			s = vaultSecrets(s)
+			s[2].Data = map[string][]byte{}
+			return s
+		}, want: `vault-token has no "token"`},
+		{name: "vault token Secret missing", cluster: vault, edit: func(s []*corev1.Secret) []*corev1.Secret { return vaultSecrets(s)[:2] }, want: `"vault-token" not found`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := remoteCluster()
+			if tc.cluster != nil {
+				tc.cluster(c)
+			}
+			secrets := dataRingSecrets()
+			if tc.edit != nil {
+				secrets = tc.edit(secrets)
+			}
+			var objs []client.Object
+			for _, s := range secrets {
+				objs = append(objs, s)
+			}
+			r, _, _ := clusterRig(t, c, objs...)
+			src, err := r.readDataRing(ctx, c)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				tc.check(t, src)
+				return
+			}
+			if _, ok := isRefusal(err); !ok || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want a refusal with %q", err, tc.want)
+			}
+		})
 	}
 }
 

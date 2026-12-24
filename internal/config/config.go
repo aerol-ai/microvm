@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -695,6 +696,14 @@ type Config struct {
 	// CredentialKeyWrappedPath is the wrapped server-key file used when
 	// CredentialKeyCustody=wrapped. SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH.
 	CredentialKeyWrappedPath string
+	// CredentialKeyWrappedSource is the operator's copy of a remote node's
+	// wrapped data ring on Kubernetes (its Secret, mounted read-only), with
+	// the wrapping before the last rewrap next to it as <path>.prev. When
+	// set, sandboxd starts from the first of the two that opens, takes a
+	// later wrapping of the same ring from it, and never rewraps its key
+	// file itself: the operator's rewrap Job does (Phase 4a.1, review
+	// P2-2). SB_CREDENTIAL_KEY_WRAPPED_SOURCE.
+	CredentialKeyWrappedSource string
 	// CredentialKeyRingPath is custody=file's server-key ring, written by
 	// `sandboxd key rotate` (plans/customer-key-custody.md §13).
 	// SB_CREDENTIAL_KEY_RING_PATH; empty means KeyRingPath's default.
@@ -2253,10 +2262,20 @@ type Config struct {
 	// how many link sessions one gateway may hold to it (1 to
 	// MaxLinkLanes); 0 means the cluster package's default, 4.
 	ClusterLinkLanes int
+	// FleetCellID (SB_FLEET_CELL_ID) and FleetTicketKeys
+	// (SB_FLEET_TICKET_KEY, then SB_FLEET_TICKET_KEY_NEXT) are a remote
+	// cell's fleet ticket settings (fleet_ticket.go). No key: tickets off.
+	FleetCellID     string
+	FleetTicketKeys []ed25519.PublicKey
 	// ClusterNoSandboxRoutes is SB_CLUSTER_SERVE_SANDBOX_ROUTES=false: an
 	// orchestrator node that serves no sandbox route (D5). Stored the
 	// other way round so a Config built in code serves them, as before.
 	ClusterNoSandboxRoutes bool
+	// ClusterInsecureSharedRing is SB_CLUSTER_INSECURE_SHARED_RING=true: a
+	// lab's orchestrator node with a link listener keeps one shared key
+	// ring instead of the control ring alone (key_rings.go). Never in
+	// enterprise mode.
+	ClusterInsecureSharedRing bool
 	// ClusterJoinListenAddr is the join listener (plans/kubectl-style-
 	// cluster-ops.md eng D3): TLS with this server's node cert, no client
 	// cert, and only the three join paths. Server roles in cluster mode
@@ -2809,6 +2828,7 @@ func load(keyTool bool) (Config, error) {
 		CredentialEncryptionKeyPath:       getEnv("SB_CREDENTIAL_ENCRYPTION_KEY_PATH", "/var/lib/sandboxd/credential_encryption.key"),
 		CredentialKeyCustody:              strings.ToLower(strings.TrimSpace(getEnv("SB_CREDENTIAL_KEY_CUSTODY", "file"))),
 		CredentialKeyWrappedPath:          getEnv("SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH", "/var/lib/sandboxd/credential_encryption.key.wrapped"),
+		CredentialKeyWrappedSource:        strings.TrimSpace(os.Getenv("SB_CREDENTIAL_KEY_WRAPPED_SOURCE")),
 		CredentialKeyRingPath:             strings.TrimSpace(os.Getenv("SB_CREDENTIAL_KEY_RING_PATH")),
 		MountsRootPath:                    getEnv("SB_MOUNTS_ROOT", "/var/lib/sandboxd/mounts"),
 		MountsCredentialsRuntimeDir:       getEnv("SB_MOUNTS_CRED_DIR", "/run/sandboxd"),
@@ -3179,7 +3199,9 @@ func load(keyTool bool) (Config, error) {
 		cfg.OTELTracesEnabled = true
 	}
 
-	if cfg.PATToken == "" {
+	// `sandboxd key` serves nothing: the operator's rewrap Job (Phase 4a.1)
+	// runs it with the key store's settings alone.
+	if cfg.PATToken == "" && !keyTool {
 		return Config{}, errors.New("SB_PAT_TOKEN is required")
 	}
 	cfg.WasmCodeRunModules = wasmCodeRunModules(getEnv("SB_WASM_CODERUN_MODULES", ""), cfg.WasmStandardModules)
@@ -3923,6 +3945,19 @@ func load(keyTool bool) (Config, error) {
 	if err := cfg.loadLinkConfig(); err != nil {
 		return Config{}, err
 	}
+	if err := cfg.loadFleetTicketConfig(); err != nil {
+		return Config{}, err
+	}
+	// After the link settings, which decide the ring (key_rings.go). Not
+	// for `sandboxd key`, which is how a node's key is put right.
+	if !keyTool {
+		if err := checkControlRing(cfg); err != nil {
+			return Config{}, err
+		}
+	}
+	if err := checkManagedRing(cfg); err != nil {
+		return Config{}, err
+	}
 	if err := cfg.loadPATScopeConfig(); err != nil {
 		return Config{}, err
 	}
@@ -4049,7 +4084,7 @@ func load(keyTool bool) (Config, error) {
 			return Config{}, errors.New("SB_ISOLATE_JAIL_PIDS_MAX must be > 0 when SB_ENTERPRISE_MODE=true and SB_ENABLE_ISOLATE=true (an unbounded tenant cgroup can exhaust the host PID space)")
 		}
 		if cfg.EnableCluster {
-			if cfg.ClusterInsecureGossip || cfg.ClusterInsecureCredentials {
+			if cfg.ClusterInsecureGossip || cfg.ClusterInsecureCredentials || cfg.ClusterInsecureSharedRing {
 				return Config{}, errors.New("cluster insecure escape hatches are forbidden when SB_ENTERPRISE_MODE=true")
 			}
 			caKeyPath := filepath.Join(cfg.ClusterTLSDir, "ca.key")
@@ -4509,7 +4544,15 @@ func getEnv(key, fallback string) string {
 // distributed key file. With custody=wrapped it is the wrapped file only: a
 // plaintext copy is exactly what wrapped custody removes, so it does not
 // count here.
+//
+// Each role is asked only for its own ring (key_rings.go): a remote
+// gateway or worker for the data ring, wrapped; every other node for the
+// ring it holds, as before. It runs before loadLinkConfig, so remote mode
+// is read from the environment too.
 func checkClusterCredentialKey(cfg Config) error {
+	if cfg.ClusterOrchestratorRemote || orchestratorRemoteEnv() {
+		return checkDataRing(cfg)
+	}
 	if cfg.CredentialKeyCustody == "wrapped" {
 		if _, err := os.Stat(cfg.CredentialKeyWrappedPath); err != nil {
 			if os.IsNotExist(err) {

@@ -253,7 +253,8 @@ func (s *Service) CommitIngressProxyRouting(ctx context.Context, r *IngressRouti
 	if static.RouteUpstream {
 		s.logger.Info("ingress proxy routing committed", "caddy_entries_removed", removed, "route_lookup", "aerolvm_route")
 	} else {
-		// A Caddy without the plugin (install.sh's build-service fallback):
+		// A Caddy without the plugin (from Caddy's build service, which
+		// install.sh uses only with --allow-unpatched-caddy):
 		// routing works, but past 100 active hosts every request queues
 		// on Caddy's one lookup lock.
 		s.logger.Warn("ingress proxy routing committed with Caddy's stock lookup; install the release Caddy for the aerolvm_route plugin",

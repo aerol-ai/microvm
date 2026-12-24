@@ -122,6 +122,91 @@ func TestRecordAPICall(t *testing.T) {
 	}
 }
 
+// A fleet ticket call's record carries the five things a ticket call is
+// audited by: the ticket id and the person in the caller, the route and
+// target in the request, and the action and why in Reason. Any other
+// caller's record has no reason, as before.
+func TestRecordAPICallFleetTicket(t *testing.T) {
+	s, sink := apiAuditService(t, config.Config{})
+	ticket := controlplane.FleetTicketAccess(controlplane.FleetTicketCall{
+		ID: "00112233445566778899aabbccddeeff", Action: "node.drain", Actor: "Ana Lima", Reason: "kernel patch\x1b[31m CHG-42",
+	}, time.Now().Add(time.Minute))
+	ctx := controlplane.ContextWithAccess(context.Background(), ticket)
+	s.RecordAPICall(ctx, APICall{Method: "POST", Route: "/v1/cluster/nodes/{id}/drain", Status: 200, Target: "w-1"})
+	s.RecordAPICall(tokenCtx(), APICall{Method: "POST", Route: "/v1/cluster/nodes/{id}/drain", Status: 200, Target: "w-1"})
+	s.RecordAPICall(nil, APICall{Method: "POST", Route: "/v1/x", Status: 200}) // the daemon's own call may carry no context
+	evs := sink.Events()
+	if len(evs) != 3 {
+		t.Fatalf("records = %d, want 3", len(evs))
+	}
+	ev := evs[0]
+	if ev.Caller == nil || ev.Caller.Kind != "fleet_ticket" || ev.Caller.ID != "fleet_ticket:00112233445566778899aabbccddeeff" || ev.Caller.Name != "Ana Lima" {
+		t.Fatalf("caller = %+v", ev.Caller)
+	}
+	if ev.Request.Route != "/v1/cluster/nodes/{id}/drain" || ev.Request.Target != "w-1" || ev.Reason != "fleet_ticket action=node.drain: kernel patch[31m CHG-42" {
+		t.Fatalf("record = %+v, reason %q", ev.Request, ev.Reason)
+	}
+	if evs[1].Reason != "" || evs[2].Reason != "" {
+		t.Fatalf("another caller's record has a reason: %q, %q", evs[1].Reason, evs[2].Reason)
+	}
+}
+
+// A fleet ticket call is the customer's record of what Aerol did, so
+// SB_AUDIT_API_RECORDS=off (the customer's switch for their own calls)
+// does not hide it; every other caller is still off. The cluster audit
+// gate still holds for everyone.
+func TestFleetTicketRecordedWithRecordsOff(t *testing.T) {
+	ticket := controlplane.ContextWithAccess(context.Background(), controlplane.FleetTicketAccess(controlplane.FleetTicketCall{
+		ID: "00112233445566778899aabbccddeeff", Action: "node.drain", Actor: "Ana Lima", Reason: "CHG-42",
+	}, time.Now().Add(time.Minute)))
+	call := APICall{Method: "POST", Route: "/v1/cluster/nodes/{id}/drain", Status: 200, Target: "w-1"}
+
+	off, sink := apiAuditService(t, config.Config{AuditAPIRecords: config.AuditAPIRecordsOff, AuditAPIDurable: true})
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want APIAuditPolicy
+	}{
+		{"ticket", ticket, APIAuditPolicy{Enabled: true, Durable: true}},
+		{"token", tokenCtx(), APIAuditPolicy{}},
+		{"no caller", context.Background(), APIAuditPolicy{}},
+		{"nil context", nil, APIAuditPolicy{}},
+	} {
+		if got := off.APIAuditPolicyFor(tc.ctx); got != tc.want {
+			t.Errorf("off, %s: policy %+v, want %+v", tc.name, got, tc.want)
+		}
+	}
+	off.RecordAPICall(ticket, call)
+	off.RecordAPICall(tokenCtx(), call)
+	off.RecordAPICall(nil, call)
+	evs := sink.Events()
+	if len(evs) != 1 || evs[0].Caller == nil || evs[0].Caller.Kind != "fleet_ticket" {
+		t.Fatalf("records with off = %+v, want the ticket call's only", evs)
+	}
+
+	// With records on, every caller gets the configured policy unchanged.
+	on, _ := apiAuditService(t, config.Config{AuditAPIRecords: config.AuditAPIRecordsAll})
+	if a, b := on.APIAuditPolicyFor(ticket), on.APIAuditPolicy(); a != b || !a.AllReads {
+		t.Fatalf("on: ticket policy %+v, configured %+v", a, b)
+	}
+
+	// The cluster gate closed: not even a ticket call.
+	gated := &gateCluster{Noop: cluster.NewNoop("n1", "", "")}
+	closed, closedSink := apiAuditService(t, config.Config{EnableCluster: true, AuditAPIRecords: config.AuditAPIRecordsOff})
+	closed.cluster = gated
+	if closed.APIAuditPolicyFor(ticket).Enabled {
+		t.Fatal("a ticket call recorded behind a closed gate")
+	}
+	closed.RecordAPICall(ticket, call)
+	if n := len(closedSink.Events()); n != 0 {
+		t.Fatalf("%d records behind a closed gate", n)
+	}
+	var nilSvc *Service
+	if nilSvc.APIAuditPolicyFor(ticket).Enabled {
+		t.Fatal("a nil service records")
+	}
+}
+
 func expvarMapInt(t *testing.T, name, key string) int64 {
 	t.Helper()
 	m, ok := expvar.Get(name).(*expvar.Map)

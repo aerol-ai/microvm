@@ -20,6 +20,11 @@ var clusterScoped = []string{"nodes", "nodeclaims", "servicecidrs", "tokenreview
 // namespace.
 var releaseOnly = []string{"pods/portforward"}
 
+// workerOnly are rights the operator uses only in the worker namespace:
+// the data ring rewrap Job runs there and nowhere else (#1966 review
+// R3-P3-7).
+var workerOnly = []string{"jobs"}
+
 // sandboxOnly are rights the operator uses only in the sandbox namespace
 // (pod mode, the gateway policies): the chart grants them in its Role
 // there, when it renders one, and nowhere else.
@@ -83,6 +88,12 @@ func checkChartGrants(t *testing.T, path string, podMode bool) {
 					if ns == workerNS && slices.Contains(releaseOnly, res) {
 						if grants(chart.clusterRoles, group, res, verb, nil) || grants(chart.roles[ns], group, res, verb, nil) {
 							t.Errorf("the chart grants %s %s/%s in %s; the operator needs it only in its own namespace", verb, group, res, ns)
+						}
+						continue
+					}
+					if ns == releaseNS && slices.Contains(workerOnly, res) {
+						if grants(chart.clusterRoles, group, res, verb, nil) || grants(chart.roles[ns], group, res, verb, nil) {
+							t.Errorf("the chart grants %s %s/%s in %s; the operator needs it only in the worker namespace", verb, group, res, ns)
 						}
 						continue
 					}

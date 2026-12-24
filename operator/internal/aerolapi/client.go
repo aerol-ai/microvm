@@ -435,10 +435,13 @@ func (c *Client) Rollback(ctx context.Context) error {
 
 // APIToken is an API token as the server lists it: never its secret.
 type APIToken struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Role      string    `json:"role"`
-	Team      string    `json:"team"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Role string `json:"role"`
+	Team string `json:"team"`
+	// CreatedBy is who made the token: identitywire.AdminTokenCreator for
+	// the admin token, else the id of the token that made it.
+	CreatedBy string    `json:"created_by"`
 	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt time.Time `json:"expires_at"`
 }

@@ -448,7 +448,7 @@ func (s *Service) putClusterSecretsForRecipientsAndIncarnation(ctx context.Conte
 	}
 	p := s.provider()
 	if p == nil {
-		if s == nil || s.cipher == nil {
+		if s.dataRing() == nil {
 			return cluster.PlacementSecrets{}, errors.New("cluster secrets cipher is not configured")
 		}
 		return cluster.PlacementSecrets{}, errors.New("cluster secret store is not configured")

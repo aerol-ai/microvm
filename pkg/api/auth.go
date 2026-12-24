@@ -74,6 +74,8 @@ type serverOptions struct {
 	credentials []authLink
 	discovery   func() []identitywire.DiscoveryIssuer
 	mcpResource func() MCPResource
+	// ticketActions is Aerol's action log hook (WithFleetTicketActionLog).
+	ticketActions func(context.Context, FleetTicketAction)
 }
 
 // WithCredentialAuthenticator adds a named-credential authenticator: the avm_
@@ -358,6 +360,9 @@ func (s *Server) authenticate(r *http.Request, bearer string) (controlplane.Acce
 	if bearer == "" {
 		if access, ok := nodeCertAccess(r, s.nodeRole); ok {
 			access, err := runPostMatchSteps(r, access)
+			if err == nil {
+				err = s.aerolOnly(r, access)
+			}
 			if err != nil {
 				return controlplane.Access{}, mapAuthFailure(string(controlplane.PrincipalNode), err)
 			}
@@ -375,7 +380,12 @@ func (s *Server) authenticate(r *http.Request, bearer string) (controlplane.Acce
 			err = s.operatorTokenPlace(r, access)
 		}
 		if err == nil {
-			if access, err = runPostMatchSteps(r, access); err != nil {
+			if access, err = runPostMatchSteps(r, access); err == nil {
+				// Who may call the route on this node at all (a remote
+				// cell's rollouts are Aerol's), after the team is chosen.
+				err = s.aerolOnly(r, access)
+			}
+			if err != nil {
 				// The credential itself was good: a post-match step refused
 				// the request (a team it is not bound to). The caller is
 				// known, so the refusal can name them (§5.9: a 403 is an api
@@ -680,6 +690,9 @@ type authFailure struct {
 	// noBinding is set on a "no binding" 403 for a verified OIDC token: v1
 	// adds its fields (reason, issuer, name, groups) to the body (DR8).
 	noBinding *controlplane.NoBindingError
+	// toLeader is not a refusal: a good fleet ticket on a follower, which
+	// withAuth sends to the leader (fleet_ticket.go).
+	toLeader bool
 }
 
 // identityStaleRetryAfter is the Retry-After of a stale-mirror 503: about
@@ -702,6 +715,13 @@ const identityUnavailableRetryAfter = 30
 // managed provider and an unrecognised bearer keep today's bare 401, even if
 // a provider returns a CredentialError.
 func mapAuthFailure(linkKind string, err error) *authFailure {
+	var ticket *fleetTicketRefusal
+	if errors.As(err, &ticket) {
+		return mapTicketRefusal(linkKind, ticket)
+	}
+	if errors.Is(err, errTicketToLeader) {
+		return &authFailure{kind: linkKind, toLeader: true}
+	}
 	if ce, ok := controlplane.AsCredentialError(err); ok {
 		switch ce.Kind {
 		case controlplane.PrincipalToken, controlplane.PrincipalOIDC, controlplane.PrincipalSandboxToken:
@@ -743,6 +763,8 @@ func mapAuthFailure(linkKind string, err error) *authFailure {
 		return &authFailure{status: http.StatusUnauthorized, kind: linkKind, reason: "pat_remote", message: patScopeMessage}
 	case errors.Is(err, errOperatorTokenPlace):
 		return &authFailure{status: http.StatusUnauthorized, kind: linkKind, reason: "servers_only"}
+	case errors.Is(err, errAerolOnly):
+		return &authFailure{status: http.StatusForbidden, kind: linkKind, reason: "aerol_only", message: errAerolOnly.Error()}
 	case errors.Is(err, errBadTeamHeader):
 		return &authFailure{status: http.StatusBadRequest, kind: linkKind, reason: "bad_team", message: err.Error()}
 	case errors.As(err, &notBound):
@@ -841,6 +863,15 @@ func (s *Server) withAuth(surface authSurface, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		credential := surface.credential(s, r)
 		access, failure := s.authenticate(r, credential)
+		if failure != nil && failure.toLeader {
+			// The leader takes the ticket, counts it and records the call.
+			if s.ticketToLeader == nil {
+				writeTicketNoLeader(w)
+				return
+			}
+			s.ticketToLeader(w, r)
+			return
+		}
 		s.observeAuth(r, access, failure)
 		if failure != nil {
 			challenge := ""

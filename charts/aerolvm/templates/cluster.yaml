@@ -16,6 +16,19 @@ that works is this cell's admin token, which must never leave it. */}}
 {{- if and $controlOnly (not .Values.identity.enabled) }}
 {{- fail "cluster.orchestrator.controlOnly needs identity.enabled=true: each remote cell's operator signs in with an API token made on this cell, and with identity off no node takes one" }}
 {{- end }}
+{{- $sharedRing := .Values.cluster.orchestrator.controlOnly.insecureSharedRing }}
+{{- if and $sharedRing (not $controlOnly) }}
+{{- fail "cluster.orchestrator.controlOnly.insecureSharedRing is for a control-only cell: set controlOnly.enabled, or leave it false" }}
+{{- end }}
+{{- /* Both lab ring switches are refused by sandboxd in enterprise mode at
+start, so every pod would crash-loop: refused here instead. */}}
+{{- $enterprise := (.Values.enterprise | default dict).enabled }}
+{{- if and $enterprise $sharedRing }}
+{{- fail "cluster.orchestrator.controlOnly.insecureSharedRing is a lab switch, and enterprise mode refuses it at start: every server would crash-loop. Leave it false, or turn enterprise.enabled off for the lab" }}
+{{- end }}
+{{- if and $enterprise $isRemote $remote.insecureDataRing }}
+{{- fail "cluster.orchestrator.remote.insecureDataRing is a lab switch, and enterprise mode refuses it at start: every gateway and worker would crash-loop. Use dataRing with your key store, or turn enterprise.enabled off for the lab" }}
+{{- end }}
 {{- if $isRemote }}
 {{- if not $remote.joinURL }}
 {{- fail "cluster.orchestrator.remote needs joinURL, the orchestrator's join listener as this cluster reaches it" }}
@@ -28,6 +41,23 @@ that works is this cell's admin token, which must never leave it. */}}
 {{- end }}
 {{- if and (hasPrefix "http://" $remote.apiURL) (not $remote.insecureAPI) }}
 {{- fail "cluster.orchestrator.remote.apiURL is http://: the enrollment credential would cross the network in the clear; use https://, or insecureAPI: true for a lab on one machine" }}
+{{- end }}
+{{- $ring := $remote.dataRing | default dict }}
+{{- if and $remote.insecureDataRing (or $ring.wrappedKeySecret $ring.keyStoreSecret) }}
+{{- fail "cluster.orchestrator.remote.dataRing and insecureDataRing are both set: use one" }}
+{{- end }}
+{{- if and (not $remote.insecureDataRing) (not (and $ring.wrappedKeySecret $ring.keyStoreSecret)) }}
+{{- fail "cluster.orchestrator.remote needs dataRing.wrappedKeySecret and dataRing.keyStoreSecret: the gateways and workers hold the data plane's own key ring, wrapped by your key store, and a remote join sends none (insecureDataRing: true for a lab on one machine)" }}
+{{- end }}
+{{- $provider := $ring.provider | default "awskms" }}
+{{- if eq $provider "pkcs11" }}
+{{- fail "cluster.orchestrator.remote.dataRing.provider pkcs11 is not supported by the operator yet: sandboxd would need the vendor's PKCS#11 module in its image and a PIN file, which the operator cannot give the nodes; use awskms or vault" }}
+{{- end }}
+{{- if not (has $provider (list "awskms" "vault")) }}
+{{- fail (printf "cluster.orchestrator.remote.dataRing.provider %q is not awskms or vault" $provider) }}
+{{- end }}
+{{- if and $ring.vaultTokenSecret (ne $provider "vault") }}
+{{- fail "cluster.orchestrator.remote.dataRing.vaultTokenSecret is for provider vault only" }}
 {{- end }}
 {{- if .Values.cluster.externalCA.issuerRef.name }}
 {{- fail "cluster.externalCA is not supported with cluster.orchestrator.remote yet" }}
@@ -197,10 +227,16 @@ metadata:
   {{- $dnsCheck := .Values.edge.dnsCheck | default dict }}
   {{- $dnsCheckOff := eq (toString (dig "enabled" true $dnsCheck)) "false" }}
   {{- $insecureOrchestrator := and $isRemote $remote.insecureAPI }}
-  {{- if or $insecureOrchestrator (include "aerolvm.edgeACMEDNS" .) $dnsCheckOff $dnsCheck.nameservers $dnsCheck.alsoAccept $dnsCheck.nat64Prefixes }}
+  {{- if or $insecureOrchestrator (and $isRemote $remote.insecureDataRing) $sharedRing (include "aerolvm.edgeACMEDNS" .) $dnsCheckOff $dnsCheck.nameservers $dnsCheck.alsoAccept $dnsCheck.nat64Prefixes }}
   annotations:
     {{- if $insecureOrchestrator }}
     aerolvm.io/insecure-orchestrator-api: "true"
+    {{- end }}
+    {{- if and $isRemote $remote.insecureDataRing }}
+    aerolvm.io/insecure-data-ring: "true"
+    {{- end }}
+    {{- if $sharedRing }}
+    aerolvm.io/insecure-shared-ring: "true"
     {{- end }}
     {{- if include "aerolvm.edgeACMEDNS" . }}
     # The acme-dns login (edge.acmeDNS): the operator writes cert-manager's
@@ -320,6 +356,21 @@ spec:
       {{- with $remote.caBundleSecret }}
       caBundleSecret:
         name: {{ . | quote }}
+      {{- end }}
+      {{- if not $remote.insecureDataRing }}
+      dataRing:
+        wrappedKeySecret:
+          name: {{ $remote.dataRing.wrappedKeySecret | quote }}
+        keyStoreSecret:
+          name: {{ $remote.dataRing.keyStoreSecret | quote }}
+        provider: {{ $remote.dataRing.provider | default "awskms" | quote }}
+        {{- with $remote.dataRing.vaultTokenSecret }}
+        vaultTokenSecret:
+          name: {{ . | quote }}
+        {{- end }}
+        {{- with $remote.dataRing.rewrapGeneration }}
+        rewrapGeneration: {{ int64 . }}
+        {{- end }}
       {{- end }}
   {{- else if $controlOnly }}
   orchestrator:

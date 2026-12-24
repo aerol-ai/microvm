@@ -38,6 +38,17 @@ type Deps struct {
 	// (clusterlist.Admit); nil admits every list. One gate is shared by v1
 	// and every facade: they cost the same fan-out.
 	ListGate *apihttp.Gate
+
+	// enroll is what routes built from this Deps grant the enrollment
+	// credential. Only the routes enrollment.go lists set it (enrolled).
+	enroll apihttp.EnrollmentGrant
+}
+
+// enrolled is d for a route the enrollment credential may call, as grant
+// says (enrollment.go lists them). Every other route refuses it.
+func (d Deps) enrolled(grant apihttp.EnrollmentGrant) Deps {
+	d.enroll = grant
+	return d
 }
 
 // Route returns h behind authenticate → authorize(perm) → audit seam
@@ -98,7 +109,7 @@ func nodeGrantSSHBridge(r *http.Request, _ controlplane.Access) bool {
 }
 
 func (d Deps) router() apihttp.Router {
-	return apihttp.Router{Authenticate: d.Auth, Deny: writeForbidden, Audit: d.Audit}
+	return apihttp.Router{Authenticate: d.Auth, Deny: writeForbidden, Audit: d.Audit, Enrollment: d.enroll}
 }
 
 // writeForbidden is the v1 403. A PAT request on a cluster-internal route
@@ -137,7 +148,7 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 
 	// Who the caller is (identity-and-access §5.2): needs only a valid
 	// principal, describes only the caller, never forwarded.
-	mux.Handle("GET "+PathPrefix+"/whoami", d.Route(controlplane.PermAuthenticated, http.HandlerFunc(h.whoami)))
+	mux.Handle("GET "+PathPrefix+"/whoami", d.enrolled(enrollAny).Route(controlplane.PermAuthenticated, http.HandlerFunc(h.whoami)))
 	// Scoped API tokens (identity-and-access §5.4): admin mints and
 	// revokes, auditor and admin list. Not sandbox-scoped, never forwarded;
 	// in a cluster the service writes them through Raft.
@@ -309,12 +320,17 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// holds (a peer's SB_PAT_TOKEN over mTLS, on its own behalf), and
 	// withInternalMTLS still requires that peer to be a live member.
 	op := func(next http.Handler) http.Handler { return d.Route(permFleet, next) }
+	// enrollOp is op for a route the enrollment credential may call too,
+	// as grant says (enrollment.go lists them).
+	enrollOp := func(grant apihttp.EnrollmentGrant, next http.Handler) http.Handler {
+		return d.enrolled(grant).Route(permFleet, next)
+	}
 	internalOp := func(next http.Handler) http.Handler {
 		return d.Route(permInternal, withInternalMTLS(d, next))
 	}
 	// Workers and gateways read membership and the leader as themselves,
 	// and a node may remove or read itself; nothing else here.
-	mux.Handle("GET "+PathPrefix+"/cluster/members", d.RouteForNodes(permFleet, nodeGrantAny, http.HandlerFunc(h.clusterMembers)))
+	mux.Handle("GET "+PathPrefix+"/cluster/members", d.enrolled(enrollAny).RouteForNodes(permFleet, nodeGrantAny, http.HandlerFunc(h.clusterMembers)))
 	mux.Handle("DELETE "+PathPrefix+"/cluster/members/{id}", d.RouteForNodes(permFleet, nodeGrantSelf, h.viaServers(h.otherNode, http.HandlerFunc(h.clusterRemoveMember))))
 	mux.Handle("GET "+PathPrefix+"/cluster/leader", d.RouteForNodes(permFleet, nodeGrantAny, http.HandlerFunc(h.clusterLeader)))
 	mux.Handle("GET "+PathPrefix+"/cluster/placements/{id}", op(http.HandlerFunc(h.clusterPlacement)))
@@ -334,23 +350,23 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/drain", op(h.viaServers(h.otherNode, http.HandlerFunc(h.clusterDrainNode))))
 	// cordon is drain's clear name (`aerolvm cordon`): the same admission-
 	// only mark. /drain stays for older clients and the lifecycle script.
-	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/cordon", op(h.viaServers(h.otherNode, http.HandlerFunc(h.clusterDrainNode))))
-	mux.Handle("GET "+PathPrefix+"/cluster/nodes/{id}", d.RouteForNodes(permFleet, nodeGrantSelf, h.viaServers(h.otherNode, http.HandlerFunc(h.clusterGetNode))))
+	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/cordon", enrollOp(h.enrollOwnNodeWrite, h.viaServers(h.otherNode, http.HandlerFunc(h.clusterDrainNode))))
+	mux.Handle("GET "+PathPrefix+"/cluster/nodes/{id}", d.enrolled(h.enrollOwnNode).RouteForNodes(permFleet, nodeGrantSelf, h.viaServers(h.otherNode, http.HandlerFunc(h.clusterGetNode))))
 	// Any role. DELETE /cluster/members/{id} keeps its servers-only answers.
-	mux.Handle("DELETE "+PathPrefix+"/cluster/nodes/{id}", op(h.viaServers(nil, http.HandlerFunc(h.clusterDeleteNode))))
+	mux.Handle("DELETE "+PathPrefix+"/cluster/nodes/{id}", enrollOp(h.enrollOwnNodeWrite, h.viaServers(nil, http.HandlerFunc(h.clusterDeleteNode))))
 	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/uncordon", op(h.viaServers(h.otherNode, http.HandlerFunc(h.clusterUncordonNode))))
 	// How far a node's audit export trails its disk: the operator waits for
 	// it before it deletes a decommissioned worker's pod. A server asks the
 	// node (the internal route below); a worker sends it to a server.
-	mux.Handle("GET "+PathPrefix+"/cluster/nodes/{id}/audit-export", op(h.viaServers(h.otherNode, http.HandlerFunc(h.clusterNodeAuditExport))))
+	mux.Handle("GET "+PathPrefix+"/cluster/nodes/{id}/audit-export", enrollOp(h.enrollOwnNode, h.viaServers(h.otherNode, http.HandlerFunc(h.clusterNodeAuditExport))))
 	mux.Handle("GET "+cluster.PublicInternalAuditExportPath, internalOp(http.HandlerFunc(h.clusterInternalAuditExport)))
 	// The operator's "this node's machine is gone" (C19): the leader may
 	// fail it over at its ownership lease limit instead of after the grace.
-	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/gone", op(http.HandlerFunc(h.clusterNodeGone)))
+	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/gone", enrollOp(h.enrollOwnNodeWrite, http.HandlerFunc(h.clusterNodeGone)))
 	// One decommission pass over a cordoned node (C9): moves its
 	// recreate-policy sandboxes, tells the owners of the rest, and at the
 	// deadline stops them. The operator calls it until done.
-	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/evacuate", op(http.HandlerFunc(h.clusterEvacuateNode)))
+	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/evacuate", enrollOp(h.enrollOwnNodeWrite, http.HandlerFunc(h.clusterEvacuateNode)))
 	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/storage-retired", op(h.viaServers(nil, http.HandlerFunc(h.clusterRetireNodeStorage))))
 	mux.Handle("DELETE "+PathPrefix+"/cluster/nodes/{id}/storage-retired", op(h.viaServers(nil, http.HandlerFunc(h.clusterRevokeNodeStorageRetirement))))
 	mux.Handle("GET "+PathPrefix+"/cluster/storage-retirements", op(http.HandlerFunc(h.clusterListNodeStorageRetirements)))
@@ -369,22 +385,22 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// that node's half, for a server's certificate only. No SDK method (D5).
 	mux.Handle("POST "+upgradewire.NodeUpgradePreparePath, op(http.HandlerFunc(h.nodeUpgradePrepareStart)))
 	mux.Handle("GET "+upgradewire.NodeUpgradePreparePath, op(http.HandlerFunc(h.nodeUpgradePrepareStatus)))
-	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}"+upgradewire.ClusterNodeUpgradePrepareSuffix, op(h.viaServers(h.otherNode, http.HandlerFunc(h.clusterNodeUpgradePrepare))))
-	mux.Handle("GET "+PathPrefix+"/cluster/nodes/{id}"+upgradewire.ClusterNodeUpgradePrepareSuffix, op(h.viaServers(h.otherNode, http.HandlerFunc(h.clusterNodeUpgradePrepare))))
+	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}"+upgradewire.ClusterNodeUpgradePrepareSuffix, enrollOp(h.enrollOwnNodeWrite, h.viaServers(h.otherNode, http.HandlerFunc(h.clusterNodeUpgradePrepare))))
+	mux.Handle("GET "+PathPrefix+"/cluster/nodes/{id}"+upgradewire.ClusterNodeUpgradePrepareSuffix, enrollOp(h.enrollOwnNode, h.viaServers(h.otherNode, http.HandlerFunc(h.clusterNodeUpgradePrepare))))
 	mux.Handle("POST "+cluster.PublicInternalUpgradePreparePath, internalOp(http.HandlerFunc(h.clusterInternalUpgradePrepare)))
 	mux.Handle("GET "+cluster.PublicInternalUpgradePreparePath, internalOp(http.HandlerFunc(h.clusterInternalUpgradePrepare)))
 	// Join service (plans/kubectl-style-cluster-ops.md §4): tokens and
 	// adopt for operators; renewal, the CA key and join writes for peers.
 	// The new machine's own calls never reach this mux: they go to the join
 	// listener (:7003) on servers.
-	mux.Handle("POST "+cluster.PublicJoinTokensPath, op(h.viaServers(nil, http.HandlerFunc(h.clusterCreateJoinToken))))
+	mux.Handle("POST "+cluster.PublicJoinTokensPath, enrollOp(enrollJoinToken, h.viaServers(nil, http.HandlerFunc(h.clusterCreateJoinToken))))
 	mux.Handle("GET "+cluster.PublicJoinTokensPath, op(h.viaServers(nil, http.HandlerFunc(h.clusterListJoinTokens))))
 	mux.Handle("DELETE "+cluster.PublicJoinTokensPath+"/{id}", op(h.viaServers(nil, http.HandlerFunc(h.clusterRevokeJoinToken))))
 	mux.Handle("POST "+cluster.PublicAdoptPath, op(http.HandlerFunc(h.clusterAdopt)))
 	// Cluster upgrades (plans/kubectl-style-cluster-ops.md §6,
 	// cluster_upgrade.go): the rollout for operators; the node step, the
 	// fence and release-file copies for peers.
-	mux.Handle("GET "+upgradewire.ClusterUpgradePath, op(http.HandlerFunc(h.clusterGetUpgrade)))
+	mux.Handle("GET "+upgradewire.ClusterUpgradePath, enrollOp(enrollAny, http.HandlerFunc(h.clusterGetUpgrade)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradePath, op(http.HandlerFunc(h.clusterApplyUpgrade)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradeStopPath, op(h.clusterUpgradeCommand(cluster.RolloutStop)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradeResumePath, op(h.clusterUpgradeCommand(cluster.RolloutResume)))
@@ -448,6 +464,7 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("GET "+cluster.PublicInternalSnapshotNodePath, internalOp(http.HandlerFunc(h.clusterInternalSnapshotNode)))
 	mux.Handle("GET "+cluster.PublicInternalSnapshotIndexPath, internalOp(http.HandlerFunc(h.clusterInternalSnapshotIndex)))
 	mux.Handle("GET "+cluster.PublicInternalDrainStatePath+"{id}", internalOp(http.HandlerFunc(h.clusterInternalDrainState)))
+	mux.Handle("GET "+cluster.PublicInternalEnrollmentNodePath+"{id}", internalOp(http.HandlerFunc(h.clusterInternalEnrollmentNode)))
 	mux.Handle("GET "+cluster.PublicInternalDrainedNodesPath, internalOp(http.HandlerFunc(h.clusterInternalDrainedNodes)))
 	mux.Handle("GET "+cluster.PublicInternalActiveVersionPath, internalOp(http.HandlerFunc(h.clusterInternalActiveVersion)))
 	mux.Handle("GET "+cluster.PublicInternalDeniedNodesPath, internalOp(http.HandlerFunc(h.clusterInternalDeniedNodes)))

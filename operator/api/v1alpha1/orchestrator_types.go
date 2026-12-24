@@ -60,6 +60,148 @@ type RemoteOrchestratorSpec struct {
 	// EnrollmentSecret names a Secret in this namespace whose key "token"
 	// is the operator's credential on the remote cell.
 	EnrollmentSecret corev1.LocalObjectReference `json:"enrollmentSecret"`
+	// DataRing is the data plane's key ring (plans/managed-sandbox-plane.md
+	// Phase 4a): it seals the customer's data on the gateways and workers,
+	// and the orchestrator never holds it, so a remote join's answer
+	// carries no key ring. Required, unless the AerolCluster annotation
+	// aerolvm.io/insecure-data-ring is "true" (a lab only: the operator
+	// then makes a plain key, with no key store).
+	// +optional
+	DataRing *DataRingSpec `json:"dataRing,omitempty"`
+}
+
+// DataRingSpec is where a remote cell's data ring and its key store
+// settings are. The Secrets are in this namespace. The gateways and
+// workers never read them directly: the operator copies them into Secrets
+// of its own (<cell>-node-data-ring, <cell>-node-key-store) in each
+// namespace the nodes run in, and only while the ring is the one the cell
+// started with (status.dataRing).
+type DataRingSpec struct {
+	// WrappedKeySecret names a Secret whose key "wrapped" is the data ring
+	// wrapped by the customer's key store: made once with
+	// `sandboxd key wrap --generate --seed` and the key store settings
+	// below, and never sent to the orchestrator.
+	WrappedKeySecret corev1.LocalObjectReference `json:"wrappedKeySecret"`
+	// KeyStoreSecret names a Secret whose keys are the key store's
+	// settings, given to the gateways and workers as environment:
+	// SB_SECRET_PROVIDER and its own SB_SECRET_* settings, such as
+	// SB_SECRET_AWS_KMS_KEY_ID or SB_SECRET_VAULT_ADDR, and AWS_* settings
+	// such as AWS_REGION. Settings only: a credential there (VAULT_TOKEN,
+	// AWS_SECRET_ACCESS_KEY, any other key) is refused, because it would
+	// land in the node's environment. Only the gateways' and workers'
+	// identity may unwrap with the key.
+	KeyStoreSecret corev1.LocalObjectReference `json:"keyStoreSecret"`
+	// Provider is the key store that wraps the ring: awskms (default) or
+	// vault, and keyStoreSecret's SB_SECRET_PROVIDER must be the same.
+	// pkcs11 is refused for now: sandboxd would need the vendor's PKCS#11
+	// module in its image and a PIN file, which the operator cannot give.
+	// +optional
+	Provider string `json:"provider,omitempty"`
+	// VaultTokenSecret names a Secret whose key "token" is the Vault token,
+	// for provider vault. Only the setup container mounts it, and writes it
+	// owner-only to the file sandboxd reads (SB_SECRET_VAULT_TOKEN_FILE);
+	// the sandboxd container never mounts it. Setup copies it at each pod
+	// start, so use a token that outlives the pods, or none: without it,
+	// SB_SECRET_VAULT_ADDR in keyStoreSecret points at a Vault Agent proxy
+	// that adds the token itself.
+	// +optional
+	VaultTokenSecret *corev1.LocalObjectReference `json:"vaultTokenSecret,omitempty"`
+	// RewrapGeneration, raised, rewraps the data ring under the key
+	// store's newest key version (plans/managed-sandbox-plane.md 4a.1).
+	// The operator runs one Job, under the workers' service account and
+	// with no Kubernetes API rights, that hands back the new file; the
+	// operator checks it is the same ring and writes it to
+	// wrappedKeySecret, keeping the old file as "wrapped.prev". The
+	// gateways and workers take it within one key re-check, with no
+	// restart. status.dataRing.rewrap shows how many have it. Retire the
+	// old key version only when all of them do and aerolvm_key_rows_stale
+	// is 0 on every gateway and worker: each cluster secret row wraps its
+	// own data key under the key store too, and the hourly sweep moves
+	// those rows, not this Job. The gateways and workers never rewrap the
+	// operator's file themselves.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	RewrapGeneration int64 `json:"rewrapGeneration,omitempty"`
+}
+
+// DataRingStatus names the data ring a remote cell started with, and the
+// state of it the gateways and workers hold.
+type DataRingStatus struct {
+	// Kind is Wrapped (the customer's key store) or Insecure (a lab's
+	// plain ring).
+	Kind string `json:"kind"`
+	// Fingerprint names the ring itself: a hash of its first key's check
+	// value. It stays the same through a rewrap and a key rotation, and
+	// differs for a ring made again.
+	Fingerprint string `json:"fingerprint"`
+	// WrappingKey is what a wrapped ring is wrapped under: the provider,
+	// its key and, for Vault, the key versions. Once the cell has started
+	// it changes only through dataRing.rewrapGeneration: a Secret wrapped
+	// under anything else (a GitOps tool that put an old file back, say)
+	// is refused with the DataRing condition, and the nodes keep their
+	// file.
+	// +optional
+	WrappingKey string `json:"wrappingKey,omitempty"`
+	// Keys are every key the ring has had since the cell recorded it,
+	// retired ones kept. A ring the customer's Secret holds later reaches
+	// the nodes only as a later state of these: the same key under each
+	// id, the current key's id never lower, a retired key never back. A
+	// copy from before a rotation has the same fingerprint and fails this.
+	// +optional
+	Keys []DataRingKey `json:"keys,omitempty"`
+	// CurrentKey is the id of the key that seals.
+	// +optional
+	CurrentKey int64 `json:"currentKey,omitempty"`
+	// AcceptedOverride is the aerolvm.io/accept-data-ring value the
+	// operator last acted on. A value names one move, from the state the
+	// cell was at to the ring it let in, so once used it lets nothing
+	// else through, left on the cell or put back later.
+	// +optional
+	AcceptedOverride string `json:"acceptedOverride,omitempty"`
+	// Rewrap is the last rewrap dataRing.rewrapGeneration asked for.
+	// +optional
+	Rewrap *DataRingRewrapStatus `json:"rewrap,omitempty"`
+}
+
+// DataRingKey is one key of a data ring: its id, its state, and its check
+// value, which names the key and says nothing about it.
+type DataRingKey struct {
+	ID int64 `json:"id"`
+	// State is current, decrypt or retired.
+	State string `json:"state"`
+	// Check is the key's check value, in hex.
+	Check string `json:"check"`
+}
+
+// DataRingRewrapStatus is one rewrap of a remote cell's data ring.
+type DataRingRewrapStatus struct {
+	// Generation is the dataRing.rewrapGeneration it is for.
+	Generation int64 `json:"generation"`
+	// Phase is Running (the Job runs), Writing (the new file is checked
+	// and being written), Succeeded or Failed.
+	Phase string `json:"phase"`
+	// Job is the Job's name, in the workers' namespace.
+	// +optional
+	Job string `json:"job,omitempty"`
+	// SourceResourceVersion is wrappedKeySecret's resourceVersion when the
+	// Job started: the new file is written only over that version.
+	// +optional
+	SourceResourceVersion string `json:"sourceResourceVersion,omitempty"`
+	// WrappingKey is what the new file is wrapped under.
+	// +optional
+	WrappingKey string `json:"wrappingKey,omitempty"`
+	// Wrapping is a digest of the new file's wrapping, the one a gateway
+	// or worker shows on GET /health (data_ring_wrapping) once it has it.
+	// +optional
+	Wrapping string `json:"wrapping,omitempty"`
+	// Message says why a rewrap failed.
+	// +optional
+	Message string `json:"message,omitempty"`
+	// PodsUpdated of PodsTotal gateways and workers run on the new file.
+	// +optional
+	PodsUpdated int32 `json:"podsUpdated,omitempty"`
+	// +optional
+	PodsTotal int32 `json:"podsTotal,omitempty"`
 }
 
 // ControlOnlySpec shapes an orchestrator-only cell.

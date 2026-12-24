@@ -76,7 +76,15 @@ BYOC_LAB_NETEM= integration-tests/byoc-lab/lab.sh /tmp/byoc-lab netem
 - **Real network paths.** The forwarders and the firewall are local
   stand-ins. The paid spike (plan Phase 1 item 0) measures a real
   cross-cloud link.
-- **The enrollment service.** B's operator uses an admin token made on A.
-  Phase 5 replaces it with a scoped enrollment credential.
+- **The enrollment service.** B's operator uses an API token made on A
+  with role `enrollment`, which calls only what a remote cell's operator
+  needs. The lab makes it by hand; Phase 5's enrollment service will make
+  and renew it.
 - **TLS on the API.** The lab's API forwarder passes plain HTTP, so B's
   install sets `insecureAPI: true`. Aerol's real API entry serves HTTPS.
+- **A wrapped data ring.** B holds its own key ring, apart from A's, but
+  the lab has no key store, so B's install sets `insecureDataRing: true`
+  and the operator makes a plain ring. A real install sets
+  `dataRing.wrappedKeySecret` and `dataRing.keyStoreSecret`. A's servers
+  are not a stand-in: they hold the control ring alone, as a real cell's
+  do, and the lab leaves `controlOnly.insecureSharedRing` off.

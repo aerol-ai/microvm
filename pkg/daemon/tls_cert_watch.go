@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
@@ -132,10 +133,13 @@ func watchTLSCertificate(ctx context.Context, path, domain string, reload func(c
 			logger.Warn("tls certificate watch: cannot read the certificate", "path", path, "error", err)
 		} else if cur != loaded {
 			reloaded, err := reload(ctx)
-			if err != nil {
+			switch {
+			case err != nil:
 				edgeCertReloadFailures.Add(1)
 				logger.Warn("tls certificate changed but caddy did not reload it; the edge serves the one before; trying again", "path", path, "error", err)
-			} else {
+			case reloaded && served != nil && !edgeServesFile(ctx, served, servedFrom, path, logger):
+				// Not recorded: the next check reloads again.
+			default:
 				loaded = cur
 				logger.Info("tls certificate changed; caddy reloaded its certificates", "path", path, "reloaded", reloaded)
 				if served == nil {
@@ -144,6 +148,47 @@ func watchTLSCertificate(ctx context.Context, path, domain string, reload func(c
 			}
 		}
 	})
+}
+
+// edgeServesFile reports whether the edge, right after a reload, serves the
+// leaf in path. sandboxd and the edge read the Secret from two volumes,
+// which the kubelet updates each on its own (review of #1981, P3-3). When
+// sandboxd's copy changes first, the reload makes the edge read its old
+// files again, and it succeeds. Recording the new file as loaded then would
+// stop the reloads for good, and the edge would serve the old certificate
+// until it expired. So the file counts as loaded only once the edge serves
+// it. Caddy has put the new certificates in place when the reload returns,
+// so one handshake is enough.
+//
+// A handshake that fails says nothing either way: the next check reloads
+// again, and the reader counts the failure. A file whose leaf does not
+// parse cannot be compared, so it counts as loaded, as before this check.
+func edgeServesFile(ctx context.Context, served servedCert, servedFrom <-chan struct{}, path string, logger *slog.Logger) bool {
+	want, err := fileLeaf(path)
+	if err != nil {
+		return true
+	}
+	// The handshake goes through the :443 listener boot puts in, as the
+	// reader's does: before it, the handshake fails for sure, and the next
+	// check would reload again.
+	if servedFrom != nil {
+		select {
+		case <-servedFrom:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	got, err := served(ctx)
+	if err != nil {
+		return false
+	}
+	if bytes.Equal(got.Raw, want.Raw) {
+		return true
+	}
+	edgeCertReloadFailures.Add(1)
+	logger.Warn("tls certificate watch: caddy reloaded its certificates, but the edge serves another one than the file (its copy of the Secret may not have changed yet); trying again",
+		"path", path, "served_not_after", got.NotAfter, "file_not_after", want.NotAfter)
+	return false
 }
 
 // everyWatchInterval runs f now and then each tlsCertWatchInterval until
@@ -237,24 +282,29 @@ func recordEdgeCertExpiry(path string, logger *slog.Logger) {
 // chain after it. The leaf alone, because a chain may carry an expired
 // cross-signed certificate that clients never use.
 func leafNotAfter(path string) (time.Time, error) {
-	raw, err := os.ReadFile(path)
+	leaf, err := fileLeaf(path)
 	if err != nil {
 		return time.Time{}, err
+	}
+	return leaf.NotAfter, nil
+}
+
+// fileLeaf is the first certificate in the PEM file at path.
+func fileLeaf(path string) (*x509.Certificate, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
 	for {
 		var block *pem.Block
 		block, raw = pem.Decode(raw)
 		if block == nil {
-			return time.Time{}, errors.New("no CERTIFICATE block")
+			return nil, errors.New("no CERTIFICATE block")
 		}
 		if block.Type != "CERTIFICATE" {
 			continue
 		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return time.Time{}, err
-		}
-		return cert.NotAfter, nil
+		return x509.ParseCertificate(block.Bytes)
 	}
 }
 

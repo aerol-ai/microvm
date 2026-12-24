@@ -10,10 +10,12 @@ type CreateAPITokenRequest struct {
 	// Name is 1 to 64 characters of A-Z, a-z, 0-9, '.', '_' and '-',
 	// unique among the team's tokens.
 	Name string `json:"name"`
-	// Role is viewer, runner, auditor or admin.
+	// Role is viewer, runner, auditor, admin or enrollment (a remote
+	// cell's enrollment credential, which calls only the routes that
+	// grant it).
 	Role string `json:"role"`
 	// Team is a team name (1 to 63 of a-z, 0-9, '-') or "*" for every
-	// team. auditor and admin require "*".
+	// team. auditor, admin and enrollment require "*".
 	Team string `json:"team"`
 	// ExpiresIn is the lifetime: "90d", "720h" or any Go duration. It is
 	// required and capped by SB_TOKEN_MAX_TTL.
