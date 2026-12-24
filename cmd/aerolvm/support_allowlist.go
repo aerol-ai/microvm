@@ -427,6 +427,8 @@ var supportEventReasons = supportWords(
 	// AerolVM's operator (operator/internal/controller): its event reasons,
 	// and the AerolNode states it names an event after.
 	"AuditExportBehind", "Bootstrapped", "Decommission", "EvacuateRefused", "FailoverIncomplete",
+	"DataRingKeyRetired", "DataRingOverride", "DataRingRecordRebuilt", "DataRingRefused",
+	"DataRingReplaced", "DataRingRewrapped", "DataRingRotated", "SecretNotOurs",
 	"ImagesNotPinned", "ImagesPinned", "ImagesUnchecked", "NodeAdded", "PodEnded",
 	"PrePull", "PrePullFailing", "PrePullRefused", "PrePullSkipped", "Rollback", "Upgrade",
 	"UpgradeIsRemote", "UpgradeNotStarted", "UpgradePrepare", "UpgradePrepared", "UpgradePrepareSkipped",

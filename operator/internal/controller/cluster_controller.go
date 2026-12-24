@@ -143,6 +143,12 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 	why, reason := refuseSpec(&c), "Unsupported"
+	if why == "" {
+		var err error
+		if why, err = r.refuseLabRingInEnterprise(ctx, &c); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if why == "" && !meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped) {
 		// The webhook refuses these names at create; this holds when it
 		// could not: on a first install the operator is not up to answer
@@ -213,6 +219,34 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			r.setCondition(&c, CondOrchestratorReachable, metav1.ConditionFalse, "NoEnrollmentCredential", err.Error())
 			r.updateStatus(ctx, &c, nodes)
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, r.Status().Update(ctx, &c)
+		}
+		// The same for the data ring, which the customer makes: no
+		// gateway or worker starts without it. Once the cell has started,
+		// a ring that is wrong or another one stops nothing else: the
+		// nodes keep the ring in the operator's own Secrets, which
+		// syncDataRing left as they were, and the cell says why.
+		if err := r.syncDataRing(ctx, &c, nodes); err != nil {
+			f, ok := isRefusal(err)
+			if !ok {
+				return ctrl.Result{}, err
+			}
+			if cond := meta.FindStatusCondition(c.Status.Conditions, CondOrchestratorReachable); cond != nil && cond.Reason == "NoEnrollmentCredential" {
+				meta.RemoveStatusCondition(&c.Status.Conditions, CondOrchestratorReachable)
+			}
+			// An event once per refusal, not once per pass.
+			if cond := meta.FindStatusCondition(c.Status.Conditions, CondDataRing); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != f.reason || cond.Message != f.why {
+				// One fixed reason: a support bundle copies only the
+				// reasons it lists (cmd/aerolvm supportEventReasons), and
+				// the condition carries f.reason.
+				r.event(&c, corev1.EventTypeWarning, "DataRingRefused", f.reason+": "+f.why)
+			}
+			r.setCondition(&c, CondDataRing, metav1.ConditionFalse, f.reason, f.why)
+			if !ringStarted(&c, nodes) {
+				r.updateStatus(ctx, &c, nodes)
+				return ctrl.Result{RequeueAfter: 10 * time.Second}, r.Status().Update(ctx, &c)
+			}
+		} else {
+			r.setCondition(&c, CondDataRing, metav1.ConditionTrue, c.Status.DataRing.Kind, "the gateways and workers hold the data plane's own key ring "+c.Status.DataRing.Fingerprint)
 		}
 	} else {
 		if err := r.ensureServers(ctx, &c, nodes); err != nil {

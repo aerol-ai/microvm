@@ -100,10 +100,11 @@ var (
 	// listen for links: nothing could ever reach the node it would admit.
 	ErrJoinNoLink = errors.New("cluster: this orchestrator node has no link listener (SB_CLUSTER_LINK_LISTEN), so it cannot admit a remote node")
 	// ErrJoinFlatOnControlOnly is a worker or gateway join without --remote
-	// on an orchestrator-only cell (it serves no sandbox routes, D5): the
-	// cell's workers and gateways are all remote, and a flat answer would
-	// carry this side's gossip key (BYOC M1 review N1).
-	ErrJoinFlatOnControlOnly = errors.New("cluster: this cell runs only the orchestrator (SB_CLUSTER_SERVE_SANDBOX_ROUTES=false): a worker or gateway joins it only with --remote")
+	// on an orchestrator-only cell (it listens for links, or serves no
+	// sandbox routes, D5): the cell's workers and gateways are all remote,
+	// and a flat answer would carry this side's gossip key and key ring
+	// (BYOC M1 review N1, Phase 4a review P1-1).
+	ErrJoinFlatOnControlOnly = errors.New("cluster: this cell runs only the orchestrator (it listens for links, or SB_CLUSTER_SERVE_SANDBOX_ROUTES=false): a worker or gateway joins it only with --remote")
 )
 
 // JoinTokenCreateRequest makes a join token. TTL is a Go duration ("2h");
@@ -227,6 +228,7 @@ type JoinRequest struct {
 // aerolvm-cred-bundle.tar.gz carries. With wrapped custody only the wrapped
 // blob travels (the node unwraps it with its own key access); file custody
 // sends the key file and its ring. Values are the files' bytes, base64.
+// A remote node's answer leaves it empty (remoteJoinAnswer).
 type JoinCredentials struct {
 	Custody string `json:"custody"`
 	Key     string `json:"key,omitempty"`
@@ -960,7 +962,8 @@ func (c *Cluster) joinReach(ctx context.Context, role string, remote bool, p *Jo
 		}
 		return []DialBackResult{}, true, nil
 	}
-	if role != JoinRoleServer && c.cfg.ClusterNoSandboxRoutes {
+	// Before the token is spent: every caller checks reach first.
+	if role != JoinRoleServer && (c.cfg.ClusterNoSandboxRoutes || c.orchestratorNode()) {
 		return nil, false, ErrJoinFlatOnControlOnly
 	}
 	ports, err := dialBackPorts(role, p)
@@ -971,15 +974,43 @@ func (c *Cluster) joinReach(ctx context.Context, role string, remote bool, p *Jo
 	return results, ok, nil
 }
 
-// remoteJoinAnswer is a remote node's answer. Its data plane gossips only
+// orchestratorNode is a server that listens for links
+// (SB_CLUSTER_LINK_LISTEN): Aerol's side of a split cell, which holds the
+// control ring (config.KeyRing), and a remote join's only way in.
+func (c *Cluster) orchestratorNode() bool {
+	return c.cfg.ClusterLinkListenAddr != "" || c.link != nil
+}
+
+// addServerSecrets is the one place a join answer gets this side's
+// secrets: the gossip key, the gossip addresses of the servers, and the key
+// ring (credentialBundle). Every join path calls it right after the
+// admitted role is known, before any role-specific code.
+//
+// On an orchestrator node they go to servers only (Phase 4a, D6). A
+// gateway or worker there is the customer's: its data plane gossips only
 // within itself, under a key and with peers of its own (Phase 4h keeps
-// both on the customer's side), so the answer carries neither this side's
-// gossip key nor this side's gossip addresses: the key would let the node
-// into the orchestrator's gossip, and the addresses are ones it cannot
-// reach. It names the link endpoints instead.
+// both on the customer's side), and it brings its own data ring, wrapped
+// by a key store the customer holds (config.checkDataRing). This side's
+// ring is the orchestrator's control ring, which no gateway or worker may
+// hold, and this side's gossip key would let the node into the
+// orchestrator's gossip. joinReach refuses such a node's flat join first;
+// this is the second wall, and the reason a remote answer carries none.
+func (c *Cluster) addServerSecrets(out *JoinResponse, server bool) {
+	if c.orchestratorNode() && !server {
+		out.GossipKey = ""
+		out.BootstrapPeers = []string{}
+		out.Credentials = JoinCredentials{}
+		return
+	}
+	out.GossipKey = c.cfg.ClusterGossipSecretKey
+	out.BootstrapPeers = c.bootstrapPeers()
+	out.Credentials = c.credentialBundle()
+}
+
+// remoteJoinAnswer is a remote node's answer: it names the link endpoints,
+// the only way it reaches the orchestrator. It holds no secret of this
+// side (addServerSecrets: a remote join is never a server's).
 func (c *Cluster) remoteJoinAnswer(out *JoinResponse) {
-	out.GossipKey = ""
-	out.BootstrapPeers = []string{}
 	out.LinkEndpoints = append([]string(nil), c.cfg.ClusterLinkEndpoints...)
 }
 
@@ -1081,10 +1112,10 @@ func (c *Cluster) Join(ctx context.Context, req JoinRequest, source netip.Addr) 
 	out := JoinResponse{
 		NodeID: nodeID, Role: admitted.Node.Role, ClusterID: CACertHash(signer.Certificate()),
 		NodeCert: string(certPEM), CACert: string(signer.CertPEM()),
-		GossipKey: c.cfg.ClusterGossipSecretKey, BootstrapPeers: c.bootstrapPeers(), JoinURLs: c.joinURLs(),
-		Credentials: c.credentialBundle(), NotAfter: leaf.NotAfter.UTC(), Version: c.joinVersion(),
+		JoinURLs: c.joinURLs(), NotAfter: leaf.NotAfter.UTC(), Version: c.joinVersion(),
 		Replay: admitted.Replay, DialBack: results,
 	}
+	c.addServerSecrets(&out, admitted.Node.IsServer())
 	// The CA key goes to servers only (D5), by the token's role.
 	if admitted.Node.IsServer() {
 		out.CAKey = string(signer.KeyPEM())

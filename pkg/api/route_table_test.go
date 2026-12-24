@@ -17,6 +17,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/fleetticket"
 )
 
 // The one route test (plans/managed-sandbox-plane.md Phase 4 d, ER8): it
@@ -103,23 +104,41 @@ var orchestratorRoutes = map[routetable.Listener][]string{
 	routetable.Internal: {"/"},
 }
 
-// fleetTicketRoutes are the admin routes the fleet manager's ticket will
-// open (Phase 5 item 6). Placement deletes, node deletes, token admin and
-// the deny list stay with the customer's admin, so none of them is here.
-// The brake release is open to the customer's admin today (D23); a
-// fleet ticket may release too once that check lands.
-var fleetTicketRoutes = []string{
-	"POST /v1/cluster/brake/release",
-	"POST /v1/cluster/nodes/{id}/cordon",
-	"POST /v1/cluster/nodes/{id}/drain",
-	"POST /v1/cluster/nodes/{id}/evacuate",
-	"POST /v1/cluster/nodes/{id}/uncordon",
-	"POST /v1/cluster/nodes/{id}/upgrade-prepare",
+// fleetTicketRoutes are the admin routes a fleet manager's ticket opens
+// (Phase 5 item 6), with the action its ticket must name. Placement
+// deletes, node deletes, token admin (except a server join token) and the
+// deny list stay with the customer's admin, so none of them is here. A new
+// entry gives Aerol a power on every customer's cell: a reviewer must see
+// it here.
+var fleetTicketRoutes = map[string]string{
+	"POST /v1/cluster/brake/release":              "cluster.brake-release",
+	"POST /v1/cluster/nodes/{id}/cordon":          "node.cordon",
+	"POST /v1/cluster/nodes/{id}/drain":           "node.drain",
+	"POST /v1/cluster/nodes/{id}/evacuate":        "node.evacuate",
+	"POST /v1/cluster/nodes/{id}/uncordon":        "node.uncordon",
+	"POST /v1/cluster/nodes/{id}/upgrade-prepare": "node.upgrade-prepare",
+	"POST /v1/cluster/upgrade":                    "rollout.start",
+	"POST /v1/cluster/upgrade/finalize":           "rollout.finalize",
+	"POST /v1/cluster/upgrade/resume":             "rollout.resume",
+	"POST /v1/cluster/upgrade/rollback":           "rollout.rollback",
+	"POST /v1/cluster/upgrade/stop":               "rollout.stop",
+	"PUT /v1/cluster/upgrade/files/{sha256}":      "rollout.upload-file",
+	"POST /v1/cluster/leader/transfer":            "cluster.leader-transfer",
+	"POST /v1/cluster/join-tokens":                "cluster.server-join-token",
+}
+
+// aerolOnRemoteCellRoutes are the routes that, on a server of a remote
+// cell, only Aerol (a ticket, the cell's PAT, the cell's operator token)
+// may call: they change the servers Aerol runs. A new entry takes a route
+// from the customer's admin on a remote cell.
+var aerolOnRemoteCellRoutes = []string{
+	"POST /v1/cluster/leader/transfer",
 	"POST /v1/cluster/upgrade",
 	"POST /v1/cluster/upgrade/finalize",
 	"POST /v1/cluster/upgrade/resume",
 	"POST /v1/cluster/upgrade/rollback",
 	"POST /v1/cluster/upgrade/stop",
+	"PUT /v1/cluster/upgrade/files/{sha256}",
 }
 
 // enrollmentRoutes are the routes a remote cell's operator calls with the
@@ -160,7 +179,8 @@ func TestRouteTableRules(t *testing.T) {
 		}
 	}
 	var gotOrch = map[routetable.Listener][]string{}
-	var gotTicket, gotEnroll []string
+	gotTicket := map[string]string{}
+	var gotAerol, gotEnroll []string
 	for _, l := range routetable.Listeners() {
 		for _, p := range routetable.Patterns(l) {
 			row, _ := routetable.Lookup(l, p)
@@ -174,10 +194,24 @@ func TestRouteTableRules(t *testing.T) {
 				}
 			}
 			if row.Allows(routetable.FleetTicket) {
-				gotTicket = append(gotTicket, p)
+				if l != routetable.API {
+					t.Errorf("%s %q: a ticket is taken on the API listener only", l, p)
+				}
+				gotTicket[p] = row.Ticket
 				if !row.ActionLog || row.SandboxData {
 					t.Errorf("%s %q: a fleet-ticket route logs its action and moves no sandbox data", l, p)
 				}
+				if !fleetticket.ValidAction(row.Ticket) {
+					t.Errorf("%s %q: action %q is not one a ticket can name", l, p, row.Ticket)
+				}
+			} else if row.Ticket != "" || row.AerolOnRemoteCell || row.BodyInPath {
+				t.Errorf("%s %q: a ticket action, Aerol-only or body-in-path on a row that takes no ticket", l, p)
+			}
+			if row.AerolOnRemoteCell {
+				gotAerol = append(gotAerol, p)
+			}
+			if row.BodyInPath && (!strings.HasPrefix(p, "PUT ") || !strings.HasSuffix(p, "/{sha256}")) {
+				t.Errorf("%s %q: only an upload named by its {sha256} carries its body hash in its path", l, p)
 			}
 			if row.Allows(routetable.Enrollment) {
 				gotEnroll = append(gotEnroll, p)
@@ -203,8 +237,15 @@ func TestRouteTableRules(t *testing.T) {
 	if !maps.EqualFunc(gotOrch, orchestratorRoutes, slices.Equal) {
 		t.Errorf("orchestrator allow-list = %v, want %v", gotOrch, orchestratorRoutes)
 	}
-	if !slices.Equal(gotTicket, fleetTicketRoutes) {
+	if !maps.Equal(gotTicket, fleetTicketRoutes) {
 		t.Errorf("fleet-ticket routes = %v, want %v", gotTicket, fleetTicketRoutes)
+	}
+	// One action, one route: a ticket for one route never fits another.
+	if actions := slices.Collect(maps.Values(gotTicket)); len(slices.Compact(slices.Sorted(slices.Values(actions)))) != len(actions) {
+		t.Errorf("two routes share a ticket action: %v", gotTicket)
+	}
+	if !slices.Equal(gotAerol, aerolOnRemoteCellRoutes) {
+		t.Errorf("Aerol-only routes on a remote cell = %v, want %v", gotAerol, aerolOnRemoteCellRoutes)
 	}
 	if !slices.Equal(gotEnroll, enrollmentRoutes) {
 		t.Errorf("enrollment routes = %v, want %v", gotEnroll, enrollmentRoutes)

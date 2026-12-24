@@ -437,12 +437,28 @@ func advertise(in StampInput) string {
 // keeps the file's SB_PAT_TOKEN line when the pod sets none. A pod that
 // sets one (a server) wins, so a rotated token still lands. The script
 // never prints the value.
+//
+// A remote gateway or worker (addDataRing) gets its data ring, wrapped or a
+// lab's plain one, and a Vault token, copied out of the operator's
+// <cell>-node-data-ring volume, owner-only (umask 077), at every start:
+// the kubelet gives a Secret's files group bits, which sandboxd refuses on
+// a key file, and the sandboxd container never mounts the volume. Before
+// the cluster-files exit, so the ring the operator holds lands.
 const setupScript = `set -eu
 umask 077
 keep="$(grep '^SB_PAT_TOKEN=.' /etc/sandboxd/sandboxd.env 2>/dev/null | tail -n 1 || true)"
 env | grep '^SB_' | grep -v '^SB_JOIN_' > /etc/sandboxd/sandboxd.env
 if [ -n "$keep" ] && ! grep -q '^SB_PAT_TOKEN=.' /etc/sandboxd/sandboxd.env; then
   printf '%s\n' "$keep" >> /etc/sandboxd/sandboxd.env
+fi
+if [ -r /etc/aerolvm/data-ring/wrapped ]; then
+  cat /etc/aerolvm/data-ring/wrapped > /etc/sandboxd/data-ring.wrapped
+fi
+if [ -r /etc/aerolvm/data-ring/key ]; then
+  cat /etc/aerolvm/data-ring/key > /etc/sandboxd/data-ring.key
+fi
+if [ -r /etc/aerolvm/data-ring/vault-token ]; then
+  cat /etc/aerolvm/data-ring/vault-token > /etc/sandboxd/vault.token
 fi
 if [ -s /etc/sandboxd/cluster.env ]; then
   echo "cluster files already here"; exit 0
@@ -493,6 +509,12 @@ func addSetup(spec *corev1.PodSpec, in StampInput) error {
 		setup.VolumeMounts = append(append([]corev1.VolumeMount{}, setup.VolumeMounts...),
 			corev1.VolumeMount{Name: JoinIdentityVolume, MountPath: joinIdentityMount, ReadOnly: true})
 		setup.Env = append(setup.Env, corev1.EnvVar{Name: JoinCAEnv, Value: base64.StdEncoding.EncodeToString(in.JoinCA)})
+	}
+	// The data ring and a Vault token (addDataRing): setup copies them;
+	// the agent reads only the copies.
+	if hasVolume(spec.Volumes, DataRingVolume) {
+		setup.VolumeMounts = append(append([]corev1.VolumeMount{}, setup.VolumeMounts...),
+			corev1.VolumeMount{Name: DataRingVolume, MountPath: dataRingDir, ReadOnly: true})
 	}
 	// After the template's own: a worker's preflight checks its machine
 	// before setup spends the single-use join token on it.

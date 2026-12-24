@@ -185,3 +185,25 @@ func TestWarnSwitchedOffRuntimes(t *testing.T) {
 		t.Fatalf("warning = %q", out)
 	}
 }
+
+// TestWarnSharedRingLab: a lab's orchestrator node on one shared ring
+// warns once at start; a control node, a single node and no logger stay
+// quiet.
+func TestWarnSharedRingLab(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	lab := config.Config{EnableCluster: true, NodeRole: config.NodeRoleMixed, ClusterLinkListenAddr: "127.0.0.1:7443", ClusterInsecureSharedRing: true}
+	control := lab
+	control.ClusterInsecureSharedRing = false
+	warnSharedRingLab(logger, control)
+	warnSharedRingLab(logger, config.Config{})
+	warnSharedRingLab(nil, lab)
+	if buf.Len() != 0 {
+		t.Fatalf("logged for a control node, a single node or no logger: %s", buf.String())
+	}
+	warnSharedRingLab(logger, lab)
+	out := buf.String()
+	if strings.Count(out, "level=WARN") != 1 || !strings.Contains(out, "LAB ONLY") || !strings.Contains(out, "key_ring=insecure-shared") {
+		t.Fatalf("warning = %q", out)
+	}
+}

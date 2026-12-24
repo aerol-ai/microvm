@@ -49,6 +49,8 @@ func TestBrakeDefaults(t *testing.T) {
 		{name: "remote worker", env: func(t *testing.T) {
 			setJoinClusterEnv(t, NodeRoleWorker)
 			t.Setenv("SB_CLUSTER_ORCHESTRATOR", "remote")
+			// The grace is what this case checks, not the data ring (key_rings.go).
+			t.Setenv("SB_CLUSTER_INSECURE_CREDENTIALS", "true")
 		}, grace: 120 * time.Second, window: 5 * time.Minute, shareWant: 0.5},
 		{name: "long grace stretches the window", env: func(t *testing.T) {
 			setJoinClusterEnv(t, NodeRoleServer)

@@ -349,3 +349,82 @@ func TestRenewingByReadsCoversThePodModeCadence(t *testing.T) {
 		}
 	}
 }
+
+// leaderStart reads the term start the dead-owner tick recorded, and only
+// for the term asked about: a new term the tick has not seen, a look that
+// saw no leadership, and a fresh tracker (a restarted server) all say
+// "not known", which fleet tickets read as "no ticket yet".
+func TestGoneTrackerLeaderStart(t *testing.T) {
+	t0 := time.Unix(100, 0)
+	for _, tc := range []struct {
+		name    string
+		observe func(g *goneTracker)
+		term    uint64
+		want    time.Time
+		wantOK  bool
+	}{
+		{"never observed (a restart)", func(*goneTracker) {}, 3, time.Time{}, false},
+		{"leading in the term asked", func(g *goneTracker) { g.observeLeadership(true, 3, t0) }, 3, t0, true},
+		{"a later look in the same term keeps the start", func(g *goneTracker) {
+			g.observeLeadership(true, 3, t0)
+			g.observeLeadership(true, 3, t0.Add(time.Hour))
+		}, 3, t0, true},
+		{"a term the tick has not seen", func(g *goneTracker) { g.observeLeadership(true, 3, t0) }, 4, time.Time{}, false},
+		{"lost and won back is a new start", func(g *goneTracker) {
+			g.observeLeadership(true, 3, t0)
+			g.observeLeadership(false, 0, t0.Add(time.Second))
+			g.observeLeadership(true, 5, t0.Add(2*time.Second))
+		}, 5, t0.Add(2 * time.Second), true},
+		{"not leading", func(g *goneTracker) {
+			g.observeLeadership(true, 3, t0)
+			g.observeLeadership(false, 0, t0.Add(time.Second))
+		}, 3, time.Time{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var g goneTracker
+			tc.observe(&g)
+			got, ok := g.leaderStart(tc.term)
+			if ok != tc.wantOK || !got.Equal(tc.want) {
+				t.Fatalf("leaderStart(%d) = %v %v, want %v %v", tc.term, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+	// A read never starts a term: the C19 contacts stay as they were.
+	var g goneTracker
+	g.observeLeadership(true, 3, t0)
+	g.noteContact("n", t0.Add(time.Second), time.Minute)
+	g.leaderStart(4)
+	if _, kept := g.contacts["n"]; !kept {
+		t.Fatal("leaderStart reset the contacts")
+	}
+}
+
+// On a live single-server cluster the term start is known once the
+// dead-owner tick (here called directly) has seen the leadership, and it
+// is the tick's time, never earlier. A follower or a nil cluster has none.
+func TestLeaderTermStart(t *testing.T) {
+	if _, ok := (*Cluster)(nil).LeaderTermStart(); ok {
+		t.Fatal("a nil cluster has a term start")
+	}
+	if _, ok := (&Cluster{}).LeaderTermStart(); ok {
+		t.Fatal("a cluster with no raft has a term start")
+	}
+	c, cleanup := newTestClusterWithCfg(t, "lts", true, nil, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	// Stop the loop's own ticks, then forget what it may have seen, as a
+	// restart does.
+	if c.deadOwnerLoopStop != nil {
+		c.deadOwnerLoopStop()
+	}
+	c.gone.observeLeadership(false, 0, time.Now())
+	if _, ok := c.LeaderTermStart(); ok {
+		t.Fatal("a term start before the tick saw the leadership")
+	}
+	before := time.Now()
+	c.reconcileDeadOwners(context.Background())
+	start, ok := c.LeaderTermStart()
+	if !ok || start.Before(before) || start.After(time.Now()) {
+		t.Fatalf("LeaderTermStart = %v %v, want a time from the tick (after %v)", start, ok, before)
+	}
+}

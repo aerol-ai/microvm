@@ -147,7 +147,7 @@ func (j *Joiner) Run(ctx context.Context, o JoinOptions) (JoinResult, error) {
 	}
 	report.add(remote.checks...)
 	if rj.on {
-		report.add(rj.gossipKeyCheck(env))
+		report.add(rj.gossipKeyCheck(env), dataRingCheck(env))
 		if role != "" {
 			nodeRole := o.Address.NodeRole
 			if nodeRole == "" {
@@ -433,8 +433,13 @@ func (j *Joiner) writeJoinFiles(jr *fileJournal, env nodeEnv, resp cluster.JoinR
 		}
 		set.set("SB_BOOTSTRAP_PEERS", peers)
 	}
-	if err := j.writeCredentials(jr, env, resp.Credentials, &set); err != nil {
-		return err
+	// A remote node keeps the data ring it already has: its answer carries
+	// none (dataRingCheck), and writing the empty bundle would only print a
+	// warning or, worse, clear the node's key settings.
+	if !rj.on {
+		if err := j.writeCredentials(jr, env, resp.Credentials, &set); err != nil {
+			return err
+		}
 	}
 	patSettings(&set, resp)
 	if err := jr.mergeEnv(j.Paths.ClusterEnv, clusterEnvHeader, set); err != nil {

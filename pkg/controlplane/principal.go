@@ -41,7 +41,27 @@ const (
 	// A1): its id is the token's public id (stk_…), never the token. It
 	// holds sandbox.exec on one sandbox's toolbox and nothing else.
 	PrincipalSandboxToken PrincipalKind = "sandbox_token"
+	// PrincipalFleetTicket is Aerol's fleet manager calling a BYOC cell
+	// with a ticket for one call (pkg/fleetticket, plans/managed-sandbox-
+	// plane.md Phase 5 item 6): its id is "fleet_ticket:<ticket id>", its
+	// name the person at Aerol the ticket names. It holds fleet.admin on
+	// the one route the ticket covers and nothing else.
+	PrincipalFleetTicket PrincipalKind = "fleet_ticket"
 )
+
+// FleetTicketCall is what a fleet ticket caller's Access says about its
+// ticket, for the audit record and the action log.
+type FleetTicketCall struct {
+	// ID is the ticket's id, hex. Action is the route's action.
+	ID     string
+	Action string
+	// Actor is the person at Aerol the ticket names, and Reason why.
+	Actor  string
+	Reason string
+	// KeyID is the region key that signed it (signing.KeyID's form): it
+	// says which side of a key rotation the fleet manager is on.
+	KeyID string
+}
 
 // Principal is who made the request. ID is stable and safe for audit records
 // and trace attributes ("operator", "node:n3", "controlplane:<external id>",
@@ -143,6 +163,24 @@ func NodeAccess(nodeID, role string) Access {
 		a.Role = RoleAdmin
 	}
 	return a
+}
+
+// FleetTicketAccess is a fleet ticket the API edge checked against the
+// route and the request it serves (pkg/api fleet_ticket.go). Fleet-wide,
+// because a cell's admin routes act on every team; the role is admin, and
+// Can narrows it to fleet.admin alone. expires is the ticket's expiry.
+func FleetTicketAccess(t FleetTicketCall, expires time.Time) Access {
+	return Access{
+		Fleet: true,
+		Role:  RoleAdmin,
+		Principal: Principal{
+			Kind: PrincipalFleetTicket,
+			ID:   string(PrincipalFleetTicket) + ":" + t.ID,
+			Name: SanitizeDisplayName(t.Actor),
+		},
+		ExpiresAt:   expires,
+		FleetTicket: &t,
+	}
 }
 
 // NodeLimited reports whether a is a node principal whose role is not

@@ -60,6 +60,94 @@ type RemoteOrchestratorSpec struct {
 	// EnrollmentSecret names a Secret in this namespace whose key "token"
 	// is the operator's credential on the remote cell.
 	EnrollmentSecret corev1.LocalObjectReference `json:"enrollmentSecret"`
+	// DataRing is the data plane's key ring (plans/managed-sandbox-plane.md
+	// Phase 4a): it seals the customer's data on the gateways and workers,
+	// and the orchestrator never holds it, so a remote join's answer
+	// carries no key ring. Required, unless the AerolCluster annotation
+	// aerolvm.io/insecure-data-ring is "true" (a lab only: the operator
+	// then makes a plain key, with no key store).
+	// +optional
+	DataRing *DataRingSpec `json:"dataRing,omitempty"`
+}
+
+// DataRingSpec is where a remote cell's data ring and its key store
+// settings are. The Secrets are in this namespace. The gateways and
+// workers never read them directly: the operator copies them into Secrets
+// of its own (<cell>-node-data-ring, <cell>-node-key-store) in each
+// namespace the nodes run in, and only while the ring is the one the cell
+// started with (status.dataRing).
+type DataRingSpec struct {
+	// WrappedKeySecret names a Secret whose key "wrapped" is the data ring
+	// wrapped by the customer's key store: made once with
+	// `sandboxd key wrap --generate --seed` and the key store settings
+	// below, and never sent to the orchestrator.
+	WrappedKeySecret corev1.LocalObjectReference `json:"wrappedKeySecret"`
+	// KeyStoreSecret names a Secret whose keys are the key store's
+	// settings, given to the gateways and workers as environment:
+	// SB_SECRET_PROVIDER and its own SB_SECRET_* settings, such as
+	// SB_SECRET_AWS_KMS_KEY_ID or SB_SECRET_VAULT_ADDR, and AWS_* settings
+	// such as AWS_REGION. Settings only: a credential there (VAULT_TOKEN,
+	// AWS_SECRET_ACCESS_KEY, any other key) is refused, because it would
+	// land in the node's environment. Only the gateways' and workers'
+	// identity may unwrap with the key.
+	KeyStoreSecret corev1.LocalObjectReference `json:"keyStoreSecret"`
+	// Provider is the key store that wraps the ring: awskms (default) or
+	// vault, and keyStoreSecret's SB_SECRET_PROVIDER must be the same.
+	// pkcs11 is refused for now: sandboxd would need the vendor's PKCS#11
+	// module in its image and a PIN file, which the operator cannot give.
+	// +optional
+	Provider string `json:"provider,omitempty"`
+	// VaultTokenSecret names a Secret whose key "token" is the Vault token,
+	// for provider vault. Only the setup container mounts it, and writes it
+	// owner-only to the file sandboxd reads (SB_SECRET_VAULT_TOKEN_FILE);
+	// the sandboxd container never mounts it. Setup copies it at each pod
+	// start, so use a token that outlives the pods, or none: without it,
+	// SB_SECRET_VAULT_ADDR in keyStoreSecret points at a Vault Agent proxy
+	// that adds the token itself.
+	// +optional
+	VaultTokenSecret *corev1.LocalObjectReference `json:"vaultTokenSecret,omitempty"`
+}
+
+// DataRingStatus names the data ring a remote cell started with, and the
+// state of it the gateways and workers hold.
+type DataRingStatus struct {
+	// Kind is Wrapped (the customer's key store) or Insecure (a lab's
+	// plain ring).
+	Kind string `json:"kind"`
+	// Fingerprint names the ring itself: a hash of its first key's check
+	// value. It stays the same through a rewrap and a key rotation, and
+	// differs for a ring made again.
+	Fingerprint string `json:"fingerprint"`
+	// WrappingKey is what a wrapped ring is wrapped under: the provider,
+	// its key and, for Vault, the key versions.
+	// +optional
+	WrappingKey string `json:"wrappingKey,omitempty"`
+	// Keys are every key the ring has had since the cell recorded it,
+	// retired ones kept. A ring the customer's Secret holds later reaches
+	// the nodes only as a later state of these: the same key under each
+	// id, the current key's id never lower, a retired key never back. A
+	// copy from before a rotation has the same fingerprint and fails this.
+	// +optional
+	Keys []DataRingKey `json:"keys,omitempty"`
+	// CurrentKey is the id of the key that seals.
+	// +optional
+	CurrentKey int64 `json:"currentKey,omitempty"`
+	// AcceptedOverride is the aerolvm.io/accept-data-ring value the
+	// operator last acted on. An override is used once: the same value
+	// left on the cell lets nothing else through, and the operator forgets
+	// it once the annotation is gone.
+	// +optional
+	AcceptedOverride string `json:"acceptedOverride,omitempty"`
+}
+
+// DataRingKey is one key of a data ring: its id, its state, and its check
+// value, which names the key and says nothing about it.
+type DataRingKey struct {
+	ID int64 `json:"id"`
+	// State is current, decrypt or retired.
+	State string `json:"state"`
+	// Check is the key's check value, in hex.
+	Check string `json:"check"`
 }
 
 // ControlOnlySpec shapes an orchestrator-only cell.
