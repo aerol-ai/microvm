@@ -140,7 +140,10 @@ orchestrator node, which answers `421`.
 The remote operator's enrollment credential may cordon, evacuate, mark as
 gone, prepare or delete only a gateway or worker the orchestrator already
 knows. A change to any other node ID answers `404`, and the operator reads
-that as "not there" and goes on. A server ID answers `403`.
+that as "not there" and goes on. A server ID answers `403`. A server that
+has just restarted and not yet caught up with the cluster answers `503`
+with `Retry-After` instead of `404`, because it may not know the node yet;
+the operator retries.
 
 One case is expected. The operator cordons a worker it is taking away
 before that worker has joined (a scale-down racing a new pod). The cordon
@@ -159,9 +162,9 @@ A `404` on a node that has joined is not expected: check
 
 On an orchestrator node that takes links (`SB_CLUSTER_LINK_LISTEN`), a
 server join token answers `403` unless the call came straight to the
-orchestrator with the admin token, a server's certificate or an admin API
-token for team `*`. A call over a link, a sign-in (SSO or another identity
-provider), a Kubernetes user, a managed provider's caller and a team's
-token are all refused. Make server join tokens with the admin token on the
-orchestrator itself. Never give a customer a team `*` token to get around
-this.
+orchestrator with the admin token, a server's certificate or the
+Kubernetes operator's own API token (`aerolvm-operator-...`). A call over a
+link, a sign-in (SSO or another identity provider), a Kubernetes user, a
+managed provider's caller and every other API token are refused, an admin
+token for team `*` included. Make server join tokens with the admin token
+on the orchestrator itself.

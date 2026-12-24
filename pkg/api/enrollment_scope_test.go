@@ -504,6 +504,7 @@ func joinScopeHandler(t *testing.T, c cluster.Client) http.Handler {
 		"avm_enrollment": tokenAccess(controlplane.FleetTeam, controlplane.RoleEnrollment),
 		"avm_admin_all":  tokenAccess(controlplane.FleetTeam, controlplane.RoleAdmin),
 		"avm_admin_acme": tokenAccess("acme", controlplane.RoleAdmin),
+		"avm_operator":   operatorTokenAccess(),
 	}}
 	oidc := stubCredential{prefix: "eyJ", kind: controlplane.PrincipalOIDC, accept: map[string]controlplane.Access{
 		"eyJadmin": oidcAccess(controlplane.FleetTeam, controlplane.RoleAdmin),
@@ -518,9 +519,9 @@ func joinScopeHandler(t *testing.T, c cluster.Client) http.Handler {
 // enrollment credential is stopped by the route table; an admin token for
 // team *, and even the operator token, over the link by the handler. On a
 // cell that takes links, a direct call gets one only with a fleet
-// credential: the operator token or an admin token for team *, Aerol's own.
-// A team's admin is refused by the route table, and an SSO fleet admin by
-// the handler. A cell that takes no links is as before. The worker and
+// credential: the admin token or the Kubernetes operator's own API token,
+// Aerol's own. A team's admin is refused by the route table; an SSO fleet
+// admin and any other admin token for team * by the handler. A cell that takes no links is as before. The worker and
 // gateway tokens the remote operator needs still work.
 func TestServerJoinTokenRefusedOverTheLink(t *testing.T) {
 	const linkCell, flatCell = true, false
@@ -538,7 +539,11 @@ func TestServerJoinTokenRefusedOverTheLink(t *testing.T) {
 		{"admin token for team * over the link, worker", "avm_admin_all", "worker", true, linkCell, http.StatusCreated, ""},
 		{"operator token over the link, server", "pat-token", "server", true, linkCell, http.StatusForbidden, "came over the link"},
 		{"operator token on a link cell, server", "pat-token", "server", false, linkCell, http.StatusCreated, ""},
-		{"admin token for team * on a link cell, server", "avm_admin_all", "server", false, linkCell, http.StatusCreated, ""},
+		// Any admin may make an admin token for team *, so on a link cell
+		// it is not enough: only the operator's own token is (R2-A).
+		{"admin token for team * on a link cell, server", "avm_admin_all", "server", false, linkCell, http.StatusForbidden, "takes links"},
+		{"operator's own token on a link cell, server", "avm_operator", "server", false, linkCell, http.StatusCreated, ""},
+		{"operator's own token over the link, server", "avm_operator", "server", true, linkCell, http.StatusForbidden, "came over the link"},
 		{"team admin on a link cell, server", "avm_admin_acme", "server", false, linkCell, http.StatusForbidden, "cannot fleet.admin"},
 		{"sso fleet admin on a link cell, server", "eyJadmin", "server", false, linkCell, http.StatusForbidden, "takes links"},
 		{"sso fleet admin on a link cell, ingress", "eyJadmin", "ingress", false, linkCell, http.StatusCreated, ""},
@@ -562,6 +567,56 @@ func TestServerJoinTokenRefusedOverTheLink(t *testing.T) {
 		}
 		if tc.why != "" && !strings.Contains(rec.Body.String(), tc.why) {
 			t.Fatalf("%s: refusal %s", tc.name, rec.Body.String())
+		}
+	}
+}
+
+// operatorTokenAccess is the Kubernetes operator's own API token as the
+// token authenticator gives it: admin, team *, named as the operator names
+// it (opTokenName).
+func operatorTokenAccess() controlplane.Access {
+	a := tokenAccess(controlplane.FleetTeam, controlplane.RoleAdmin)
+	a.Principal.Name = opTokenName
+	return a
+}
+
+// The Kubernetes operator's server-pod path, end to end on a cell's server:
+// real tokens in a token index, the real token authenticator, the
+// operator-token placement rule, the route table and the handler. On a
+// cell that takes links, the operator's own token and the PAT get a server
+// join token; an ordinary admin token for team * does not. On a cell that
+// takes no links, both tokens do, as before.
+func TestOperatorTokenServerJoinTokenOnALinkCell(t *testing.T) {
+	set, operator, ordinary := opTokens(t)
+	for _, tc := range []struct {
+		name   string
+		links  bool
+		bearer string
+		want   int
+	}{
+		{"operator's token, link cell", true, operator, http.StatusCreated},
+		{"PAT, link cell", true, "pat-token", http.StatusCreated},
+		{"ordinary admin token for team *, link cell", true, ordinary, http.StatusForbidden},
+		{"operator's token, no links", false, operator, http.StatusCreated},
+		{"ordinary admin token for team *, no links", false, ordinary, http.StatusCreated},
+	} {
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer, PATToken: "pat-token"}
+		svc := service.New(cfg, discardLogger(), st, nil, nil, nil, nil, nil, nil)
+		c := &joinScopeCluster{enrollmentScopeCluster: &enrollmentScopeCluster{&nodeRoleCluster{Noop: cluster.NewNoop("srv-1", "http://srv-1", "")}}, links: tc.links}
+		svc.AttachCluster(c)
+		h := opNode(set, cfg, svc).Handler()
+		req := httptest.NewRequest(http.MethodPost, cluster.PublicJoinTokensPath, strings.NewReader(`{"role":"server","ttl":"10m0s","reusable":false,"created_by":"aerolvm-operator:srv-1"}`))
+		req.Header.Set("Authorization", "Bearer "+tc.bearer)
+		req.RemoteAddr = "10.0.0.5:51000"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		_ = st.Close()
+		if rec.Code != tc.want || (tc.want == http.StatusCreated) != (len(c.asked) == 1 && c.asked[0] == "server") {
+			t.Fatalf("%s: %d %s (cluster asked for %v)", tc.name, rec.Code, rec.Body.String(), c.asked)
 		}
 	}
 }

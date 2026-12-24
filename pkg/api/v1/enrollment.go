@@ -10,6 +10,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/identitywire"
 )
 
 // What the enrollment credential may call (plans/managed-sandbox-plane.md
@@ -22,7 +23,7 @@ import (
 //	GET    /v1/cluster/members                      the members, every pass
 //	GET    /v1/cluster/upgrade                      the rollout (the desired version)
 //	POST   /v1/cluster/join-tokens                  worker and gateway tokens only
-//	GET    /v1/cluster/nodes/{id}                   any node but a server (enrollOwnNode)
+//	GET    /v1/cluster/nodes/{id}                   any node but a server (enrollOwnNode), no sandbox IDs
 //	GET    /v1/cluster/nodes/{id}/audit-export      "
 //	GET    /v1/cluster/nodes/{id}/upgrade-prepare   "
 //	POST   /v1/cluster/nodes/{id}/cordon            a known gateway or worker (enrollOwnNodeWrite)
@@ -114,7 +115,10 @@ func (h *handlers) enrollOwnNode(r *http.Request, _ controlplane.Access) apihttp
 // node the cell knows by that role and never as a server. A server is
 // refused. Any other ID (made up, or a server's that has not joined yet)
 // is not found, so nothing is written for it; the operator reads a 404 on
-// a node as "not there" and goes on.
+// a node as "not there" and goes on. So a server that has restarted and
+// not yet applied the log, which may not know a node that exists, answers
+// 503 instead (cluster.ErrNotCaughtUp, as deleteNodeLocal does): taken as
+// done, a delete's 404 would leave the node admitted and its cert good.
 func (h *handlers) enrollOwnNodeWrite(r *http.Request, _ controlplane.Access) apihttp.EnrollmentVerdict {
 	id, checker, ok := h.enrollNodeChecker(r)
 	switch {
@@ -122,6 +126,8 @@ func (h *handlers) enrollOwnNodeWrite(r *http.Request, _ controlplane.Access) ap
 		return apihttp.EnrollmentRefused
 	case checker.NodeIsWorkerOrGateway(id):
 		return apihttp.EnrollmentAllowed
+	case !cluster.CaughtUp(h.deps.Service.Cluster()):
+		return apihttp.EnrollmentNotCaughtUp
 	}
 	return apihttp.EnrollmentNotFound
 }
@@ -144,14 +150,14 @@ func (h *handlers) refuseServerJoinTokenCaller(w http.ResponseWriter, r *http.Re
 	case cluster.ArrivedOverLink(r):
 		why = "a call that came over the link never gets a server join token"
 	case h.servesLink() && !linkCellServerTokenCaller(access):
-		why = "this cell takes links, so a server join token needs a fleet credential"
+		why = "this cell takes links, so a server join token needs the admin token, a server's certificate or the operator's own token"
 	default:
 		return false
 	}
 	if h.deps.Logger != nil {
 		h.deps.Logger.Warn("cluster: refused a server join token", "principal", access.Principal.ID, "why", why)
 	}
-	apihttp.WriteError(w, http.StatusForbidden, "cluster: "+why+"; make server join tokens on the cell itself with the admin token or an admin API token for team *")
+	apihttp.WriteError(w, http.StatusForbidden, "cluster: "+why+"; make server join tokens on the cell itself with the admin token")
 	return true
 }
 
@@ -168,12 +174,16 @@ func (h *handlers) servesLink() bool {
 // linkCellServerTokenCaller is who may make a server join token on a cell
 // that takes links: Aerol's own fleet credentials. That is the admin
 // token (PAT), a server's certificate (refuseNonServerNode checks it
-// again), and an API token for team * (the Kubernetes operator makes its
-// own with the PAT, and mints server pods' tokens with it). A customer
-// gets team tokens only, so a customer's admin is refused, and so is every
-// sign-in (SSO, an IdP), a Kubernetes user and the managed provider: each
-// may stand for a customer's person, and a server token puts a machine in
-// the cell's Raft. A kind added later is refused until it is named here.
+// again), and the Kubernetes operator's own API token, which mints server
+// pods' tokens (identitywire.OperatorTokenPrefix names it). Only the PAT
+// or an operator token may make a token with that name
+// (service.mayCreateOperatorToken), there is no rename, and only a server
+// takes it (pkg/api operatorTokenPlace). Any other API token for team * is
+// refused: every admin may make one (token.write), so a refused sign-in
+// would be one call away from a token that passes. Every sign-in (SSO, an
+// IdP), a Kubernetes user and the managed provider are refused: each may
+// stand for a customer's person, and a server token puts a machine in the
+// cell's Raft. A kind added later is refused until it is named here.
 func linkCellServerTokenCaller(a controlplane.Access) bool {
 	switch a.Principal.Kind {
 	case controlplane.PrincipalOperator:
@@ -181,7 +191,7 @@ func linkCellServerTokenCaller(a controlplane.Access) bool {
 	case controlplane.PrincipalNode:
 		return a.NodeRole == controlplane.NodeRoleServer
 	case controlplane.PrincipalToken:
-		return a.Fleet
+		return a.Fleet && identitywire.IsOperatorTokenName(a.Principal.Name)
 	}
 	return false
 }

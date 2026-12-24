@@ -23,6 +23,8 @@ func TestRouterEnrollmentGrant(t *testing.T) {
 			return EnrollIf(a.Enrollment())
 		case "unknown":
 			return EnrollmentNotFound
+		case "catching-up":
+			return EnrollmentNotCaughtUp
 		}
 		return EnrollmentRefused
 	}
@@ -38,6 +40,8 @@ func TestRouterEnrollmentGrant(t *testing.T) {
 		{"enrollment, granted", enroll, controlplane.PermFleetAdmin, onlyWorkers, "/x?role=worker", http.StatusNoContent},
 		{"enrollment, grant says no", enroll, controlplane.PermFleetAdmin, onlyWorkers, "/x?role=server", http.StatusForbidden},
 		{"enrollment, not in its reach", enroll, controlplane.PermFleetAdmin, onlyWorkers, "/x?role=unknown", http.StatusNotFound},
+		{"enrollment, server catching up", enroll, controlplane.PermFleetAdmin, onlyWorkers, "/x?role=catching-up", http.StatusServiceUnavailable},
+		{"admin, grant says catching up", tokenOn(controlplane.FleetTeam, controlplane.RoleAdmin), controlplane.PermFleetAdmin, onlyWorkers, "/x?role=catching-up", http.StatusNoContent},
 		{"enrollment, no grant", enroll, controlplane.PermFleetAdmin, nil, "/x?role=worker", http.StatusForbidden},
 		{"enrollment, no grant, authenticated only", enroll, controlplane.PermAuthenticated, nil, "/x", http.StatusForbidden},
 		{"enrollment, granted, authenticated only", enroll, controlplane.PermAuthenticated, grantAll, "/x", http.StatusNoContent},
@@ -104,6 +108,14 @@ func TestRouterEnrollmentGrant(t *testing.T) {
 	audited.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/x?role=unknown", nil))
 	if rec.Code != http.StatusNotFound || c.n != 0 || len(calls) != 1 || calls[0].Allowed {
 		t.Fatalf("not found: %d, reached %d, audited %+v", rec.Code, c.n, calls)
+	}
+	// A not-caught-up verdict is a 503 with Retry-After, never a 404 the
+	// operator would take as done; it is audited as not allowed too.
+	calls = nil
+	rec = httptest.NewRecorder()
+	audited.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/x?role=catching-up", nil))
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" || !strings.Contains(rec.Body.String(), "catching up") || c.n != 0 || len(calls) != 1 || calls[0].Allowed {
+		t.Fatalf("not caught up: %d %q %s, reached %d, audited %+v", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String(), c.n, calls)
 	}
 	if EnrollIf(true) != EnrollmentAllowed || EnrollIf(false) != EnrollmentRefused {
 		t.Fatal("EnrollIf")

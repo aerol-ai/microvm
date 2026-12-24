@@ -8,6 +8,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -173,6 +174,12 @@ const (
 	// gateways or workers. The remote operator reads a 404 on a node as
 	// "not there" and goes on, where a 403 would keep it retrying.
 	EnrollmentNotFound
+	// EnrollmentNotCaughtUp refuses the request with a 503 and
+	// Retry-After, as a handler answers cluster.ErrNotCaughtUp: the
+	// server has restarted and not yet applied the log, so a node it does
+	// not know may still exist. Never a 404, which the operator takes as
+	// done.
+	EnrollmentNotCaughtUp
 )
 
 // EnrollIf is the verdict for a yes-or-no grant: allowed or refused.
@@ -269,9 +276,12 @@ func authorize(classify func(*http.Request) controlplane.Permission, grant NodeG
 			call.Allowed = teamVerb(perm)
 		}
 		if !call.Allowed {
-			if verdict == EnrollmentNotFound {
+			switch verdict {
+			case EnrollmentNotFound:
 				WriteError(w, http.StatusNotFound, "not found")
-			} else {
+			case EnrollmentNotCaughtUp:
+				writeNotCaughtUp(w)
+			default:
 				deny(w, r, Denial{Permission: perm, Access: access})
 			}
 			if audit != nil {
@@ -376,3 +386,13 @@ func ReadOrSecrets(r *http.Request) controlplane.Permission {
 
 // ReadOrSecretsTag is the registry tag of a ReadOrSecrets route.
 const ReadOrSecretsTag = string(controlplane.PermSandboxRead) + "|" + string(controlplane.PermSandboxSecrets) + " with include_env"
+
+// writeNotCaughtUp answers cluster.ErrNotCaughtUp as the handlers do
+// (clusterroute.WriteNotCaughtUp, which this package cannot import): 503,
+// Retry-After, and the rejection counted.
+func writeNotCaughtUp(w http.ResponseWriter) {
+	cluster.RecordNotCaughtUpReject()
+	cls := Classify(cluster.ErrNotCaughtUp)
+	cls.SetRetryAfter(w)
+	WriteError(w, cls.Status, cls.Message)
+}

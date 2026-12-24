@@ -15,6 +15,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/identitywire"
 )
 
 // enrollmentCaller is the enrollment credential: an API token on every
@@ -23,11 +24,18 @@ func enrollmentCaller() controlplane.Access {
 	return controlplane.TokenAccess("tok_enr", "cell-1-enrollment", controlplane.RoleEnrollment, controlplane.FleetTeam, time.Now().Add(time.Hour))
 }
 
-// fleetAdminToken is an admin API token for team *: on a cell that takes
-// links, Aerol's own credential (the operator's token is one), never a
-// customer's.
+// fleetAdminToken is an admin API token for team * that is not the
+// operator's: any admin may make one, so on a cell that takes links it
+// gets no server join token.
 func fleetAdminToken() controlplane.Access {
 	return controlplane.TokenAccess("tok_adm", "fleet-admin", controlplane.RoleAdmin, controlplane.FleetTeam, time.Now().Add(time.Hour))
+}
+
+// operatorToken is the Kubernetes operator's own API token, named as the
+// operator names it (an aerolvm-operator- prefix and a time): admin, team
+// *. Only the PAT or an operator token can make one with that name.
+func operatorToken() controlplane.Access {
+	return controlplane.TokenAccess("tok_op", identitywire.OperatorTokenPrefix+"1766534400000000000", controlplane.RoleAdmin, controlplane.FleetTeam, time.Now().Add(time.Hour))
 }
 
 // teamAdminToken is an admin API token for one team: the strongest token a
@@ -167,8 +175,9 @@ func TestEnrollmentCredentialCannotMintServerJoinToken(t *testing.T) {
 // the enrollment credential, and on an orchestrator to any call that came
 // over the link, an admin's included. On a node that takes links, a direct
 // call gets one only with a fleet credential: the admin token, a server's
-// certificate, or an admin API token for team *. A team's admin, a
-// sign-in, a Kubernetes user and the managed provider are refused there,
+// certificate, or the operator's own API token. Any other API token (one
+// for team * included), a sign-in, a Kubernetes user and the managed
+// provider are refused there,
 // and still get one on a cell that takes no links. These run the handler
 // without the route table, so a grant that wrongly let a server token
 // through is still caught.
@@ -194,7 +203,11 @@ func TestServerJoinTokenCallerWall(t *testing.T) {
 		{"enrollment, ingress", enrollmentCaller(), direct, linkCell, "ingress", http.StatusCreated, ""},
 		// A cell that takes links: Aerol's fleet credentials only.
 		{"operator on a link cell, server", joinOperator(), direct, linkCell, "server", http.StatusCreated, ""},
-		{"fleet token on a link cell, server", fleetAdminToken(), direct, linkCell, "server", http.StatusCreated, ""},
+		{"operator token on a link cell, server", operatorToken(), direct, linkCell, "server", http.StatusCreated, ""},
+		{"fleet token not the operator's on a link cell, server", fleetAdminToken(), direct, linkCell, "server", http.StatusForbidden, "takes links"},
+		{"operator name for one team on a link cell, server", controlplane.TokenAccess("tok_op2", identitywire.OperatorTokenPrefix+"2", controlplane.RoleAdmin, "acme", time.Now().Add(time.Hour)), direct, linkCell, "server", http.StatusForbidden, "takes links"},
+		{"operator token over the link, server", operatorToken(), overLink, linkCell, "server", http.StatusForbidden, "came over the link"},
+		{"fleet token not the operator's on a link cell, worker", fleetAdminToken(), direct, linkCell, "worker", http.StatusCreated, ""},
 		{"server cert on a link cell, server", controlplane.NodeAccess("srv-2", controlplane.NodeRoleServer), direct, linkCell, "server", http.StatusCreated, ""},
 		{"team admin on a link cell, server", teamAdminToken(), direct, linkCell, "server", http.StatusForbidden, "takes links"},
 		{"worker cert on a link cell, server", controlplane.NodeAccess("wkr-1", controlplane.NodeRoleWorker), direct, linkCell, "server", http.StatusForbidden, "takes links"},

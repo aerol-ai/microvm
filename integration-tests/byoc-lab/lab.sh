@@ -135,7 +135,7 @@ forward() {
 # auth <a|b>: the header file for a call to cell A or to B, made once.
 # A's servers take the cell's admin token. B's gateways and workers take it
 # only from a tool on the node, never from the network (the route wall), so
-# the lab calls B as a customer does: with an admin API token made on A,
+# the lab calls B as the operator does: with an admin API token made on A,
 # which B's token mirror copies through the link within a sync or two.
 # printf is a builtin, so no token is on a command line.
 auth() {
