@@ -406,6 +406,7 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// fence and release-file copies for peers.
 	mux.Handle("GET "+upgradewire.ClusterUpgradePath, enrollOp(enrollAny, http.HandlerFunc(h.clusterGetUpgrade)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradePath, op(http.HandlerFunc(h.clusterApplyUpgrade)))
+	mux.Handle("POST "+upgradewire.ClusterUpgradeOperatorPath, enrollOp(enrollAny, http.HandlerFunc(h.clusterReportOperatorVersion)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradeStopPath, op(h.clusterUpgradeCommand(cluster.RolloutStop)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradeResumePath, op(h.clusterUpgradeCommand(cluster.RolloutResume)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradeFinalizePath, op(h.clusterUpgradeCommand(cluster.RolloutFinalize)))

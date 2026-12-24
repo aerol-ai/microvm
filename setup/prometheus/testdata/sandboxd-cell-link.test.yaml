@@ -1,0 +1,89 @@
+# promtool unit tests for the sandboxd.cell-link alert (sandboxd-alerts.yml,
+# plans/managed-sandbox-plane.md Phase 7 item 8). SandboxdCellLinkDown: a
+# node whose link to its cell stays down for 5 minutes fires, one alert
+# per node, named by its cell. A node with the link up, and a node whose
+# link comes back every other minute, do not. cell_link_alerts_test.go
+# runs them when promtool is on PATH.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # A gateway of cell 7 that lost the link at the start.
+      - series: 'aerolvm_cluster_cell_link_up{instance="gw1:21212",job="sandboxd",key="7"}'
+        values: '0x20'
+      # A worker of cell 7 whose leader stopped answering at 3 minutes.
+      - series: 'aerolvm_cluster_cell_link_up{instance="w1:21212",job="sandboxd",key="7"}'
+        values: '1 1 1 0x17'
+      # A gateway of cell 9 with its link up.
+      - series: 'aerolvm_cluster_cell_link_up{instance="gw2:21212",job="sandboxd",key="9"}'
+        values: '1x20'
+      # A gateway of cell 9 whose link comes back every other minute.
+      - series: 'aerolvm_cluster_cell_link_up{instance="gw3:21212",job="sandboxd",key="9"}'
+        values: '0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: SandboxdCellLinkDown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: SandboxdCellLinkDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: byoc
+              instance: "gw1:21212"
+              job: sandboxd
+              key: "7"
+            exp_annotations:
+              summary: "A node has not reached its control cell for 5 minutes"
+              description: "gw1:21212 has had no link to control cell 7 for 5 minutes. Sandboxes keep running, but calls that need the cell answer 503 orchestrator_unreachable with Retry-After until the link is back. API tokens keep working up to SB_IDENTITY_MAX_STALE (6 hours by default on a remote-mode node) into the cut."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdcelllinkdown"
+      - eval_time: 9m
+        alertname: SandboxdCellLinkDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: byoc
+              instance: "gw1:21212"
+              job: sandboxd
+              key: "7"
+            exp_annotations:
+              summary: "A node has not reached its control cell for 5 minutes"
+              description: "gw1:21212 has had no link to control cell 7 for 5 minutes. Sandboxes keep running, but calls that need the cell answer 503 orchestrator_unreachable with Retry-After until the link is back. API tokens keep working up to SB_IDENTITY_MAX_STALE (6 hours by default on a remote-mode node) into the cut."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdcelllinkdown"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              instance: "w1:21212"
+              job: sandboxd
+              key: "7"
+            exp_annotations:
+              summary: "A node has not reached its control cell for 5 minutes"
+              description: "w1:21212 has had no link to control cell 7 for 5 minutes. Sandboxes keep running, but calls that need the cell answer 503 orchestrator_unreachable with Retry-After until the link is back. API tokens keep working up to SB_IDENTITY_MAX_STALE (6 hours by default on a remote-mode node) into the cut."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdcelllinkdown"
+      - eval_time: 19m
+        alertname: SandboxdCellLinkDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: byoc
+              instance: "gw1:21212"
+              job: sandboxd
+              key: "7"
+            exp_annotations:
+              summary: "A node has not reached its control cell for 5 minutes"
+              description: "gw1:21212 has had no link to control cell 7 for 5 minutes. Sandboxes keep running, but calls that need the cell answer 503 orchestrator_unreachable with Retry-After until the link is back. API tokens keep working up to SB_IDENTITY_MAX_STALE (6 hours by default on a remote-mode node) into the cut."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdcelllinkdown"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              instance: "w1:21212"
+              job: sandboxd
+              key: "7"
+            exp_annotations:
+              summary: "A node has not reached its control cell for 5 minutes"
+              description: "w1:21212 has had no link to control cell 7 for 5 minutes. Sandboxes keep running, but calls that need the cell answer 503 orchestrator_unreachable with Retry-After until the link is back. API tokens keep working up to SB_IDENTITY_MAX_STALE (6 hours by default on a remote-mode node) into the cut."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdcelllinkdown"

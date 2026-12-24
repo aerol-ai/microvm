@@ -418,7 +418,7 @@ sweep (Design §11). Nothing else.
 
 | Backend | Grant |
 |---|---|
-| `awskms` | `kms:Encrypt`, `kms:Decrypt` and `kms:DescribeKey` (to tell a pending deletion from an outage, Design §10) on the one key. No `ReEncrypt`: AWS rotates in place, so there is no AWS sweep (Design §11). |
+| `awskms` | `kms:Encrypt`, `kms:Decrypt` and `kms:DescribeKey` (to tell a pending deletion from an outage, Design §10) on the one key, and `kms:Decrypt` on each key in `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS` during a move to another key. No `ReEncrypt`: the sweep decrypts and encrypts (Design §11). |
 | `vault` | `update` on `<mount>/encrypt/<key>` and `<mount>/decrypt/<key>`; `read` on `<mount>/keys/<key>` (latest version for the sweep). No `rewrap` (eng finding 2). **Never `create`** on the encrypt path: Transit would recreate a deleted key on the next encrypt (Phase 0); sandboxd checks this at boot through `sys/capabilities-self`, so the token also needs `update` on `sys/capabilities-self` (part of Vault's `default` policy; a token made with `no_default_policy` must be granted it). |
 | `pkcs11` | user login on the token; the key object with `CKA_ENCRYPT` and `CKA_DECRYPT`; the decrypt-only labels with `CKA_DECRYPT`. |
 
@@ -816,9 +816,17 @@ wrapped key, so the payload, the seal generation and the ref stay the same.
 |---|---|---|
 | `vault` | `vault:vN:` prefix with N below the latest version | decrypt and re-encrypt in sandboxd (Transit `rewrap` takes no AAD; eng finding 2) |
 | `pkcs11` | label in the `p11:` header is not `SB_SECRET_PKCS11_KEY_LABEL` | decrypt under the old label, encrypt under the new, inside one session |
+| `awskms` | only while `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS` is set (a move to another key): the row's `wrapped_under` is not `awskms:<id of the key SB_SECRET_AWS_KMS_KEY_ID names>`, or it has none | decrypt with the sealing key, then each listed key, and encrypt under the sealing key |
 
-AWS KMS has no sweep: it rotates key material in place and never retires it,
-and a changed key id is a provider switch, which v1 does not support.
+AWS KMS rotates key material in place and never retires it, so a cell that
+keeps its key has nothing to sweep. A move to another key (#1994) does: an
+AWS ciphertext does not say which key it is under, so each row, ring entry
+and server-key file names it beside the wrapped bytes (`wrapped_under`,
+from the key id Encrypt answers with). An older build ignores the field,
+so it needs no cluster gate; a row an older build writes again loses it,
+and the next pass of a move counts it stale and moves it. The node lists
+the other key in `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS` (key ids or ARNs, never
+an alias), like the PKCS#11 decrypt labels; the runbook has the four steps.
 
 **Where it runs.** Inside the daemon, never in a second process: SQLite has
 one writer per process (`MaxOpenConns=1`), and a CLI opening the database

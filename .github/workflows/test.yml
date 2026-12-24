@@ -922,6 +922,8 @@ jobs:
           bash scripts/build-caddy.sh build --output "$RUNNER_TEMP/caddy"
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'layer4'
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'http.reverse_proxy.upstreams.aerolvm_route'
+          "$RUNNER_TEMP/caddy" list-modules | grep -qx 'layer4.handlers.aerolvm_route'
+          "$RUNNER_TEMP/caddy" list-modules | grep -qx 'admin.api.aerolvm_l4_route'
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'admin.api.aerolvm_tls_pairs'
           "$RUNNER_TEMP/caddy" version
           go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -mode=binary -scan module "$RUNNER_TEMP/caddy"
@@ -1570,6 +1572,13 @@ jobs:
             exit 1
           fi
           helm template t charts/aerolvm $control --set cluster.orchestrator.controlOnly.insecureSharedRing=true | grep -q 'aerolvm.io/insecure-shared-ring: "true"' || { echo "::error::the lab shared-ring switch rendered no annotation"; exit 1; }
+          # The servers-only upgrade's floor: rendered when set, and not
+          # at all by default (the operator then starts no upgrade).
+          if grep -q 'upgradeFromMin: "' <<<"$out"; then
+            echo "::error::an orchestrator-only cell rendered a floor nobody set"
+            exit 1
+          fi
+          helm template t charts/aerolvm $control --set cluster.orchestrator.controlOnly.upgradeFromMin=v0.7.8 | grep -q 'upgradeFromMin: "v0.7.8"' || { echo "::error::the control-only upgradeFromMin did not render"; exit 1; }
           if helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.controlOnly.insecureSharedRing=true >/dev/null 2>&1; then
             echo "::error::a shared key ring on a cell that is not orchestrator-only rendered"
             exit 1

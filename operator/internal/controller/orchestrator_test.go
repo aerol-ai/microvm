@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/http"
 	"os"
 	"reflect"
 	"strings"
@@ -130,7 +131,7 @@ func acceptFor(t *testing.T, rec *v1.DataRingStatus, raw []byte) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return acceptName(rec, ringStatus(ringWrapped, id))
+	return acceptName(rec, ringStatus(ringWrapped, id), id.Wrapping)
 }
 
 // controlOnlyCluster is Aerol's side of the same cell: servers only.
@@ -138,7 +139,7 @@ func controlOnlyCluster() *v1.AerolCluster {
 	c := testCluster()
 	c.Spec.Gateways = v1.GatewaySpec{}
 	c.Spec.WorkerPools = nil
-	c.Spec.Orchestrator = &v1.OrchestratorSpec{ControlOnly: &v1.ControlOnlySpec{LinkEndpoints: []string{"link.cell-1.example:443"}}}
+	c.Spec.Orchestrator = &v1.OrchestratorSpec{ControlOnly: &v1.ControlOnlySpec{LinkEndpoints: []string{"link.cell-1.example:443"}, UpgradeFromMin: "v0.7.2"}}
 	return c
 }
 
@@ -1105,6 +1106,31 @@ func TestRemoteCellFollowsTheRollout(t *testing.T) {
 	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: gw.Name}, &n); err != nil || n.Annotations[AnnotationAgentVersion] != "v0.7.2" {
 		t.Fatalf("node not moved after done: %v %v", n.Annotations, err)
 	}
+	// Aerol rolls it back: followed too, to the previous version, and
+	// never answered with a rollback of this side's own.
+	api.rollout.State, api.rollout.Direction = upgradewire.StateRollingBack, upgradewire.DirectionRollback
+	if err := r.reconcileUpgrade(ctx, c, api, []v1.AerolNode{n}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: gw.Name}, &n); err != nil || n.Annotations[AnnotationAgentVersion] != "v0.7.1" {
+		t.Fatalf("node not rolled back: %v %v", n.Annotations, err)
+	}
+	if api.rolledBack != 0 || len(api.applied) != 0 || c.Status.Rollout.Target != "v0.7.1" {
+		t.Fatalf("rolled back %d, applied %v, status %+v", api.rolledBack, api.applied, c.Status.Rollout)
+	}
+	// Aerol moves its servers only (a servers-only rollout): this side
+	// has no node in it, and its target must not become the version a
+	// new node here takes. Read as no rollout.
+	api.rollout = &upgradewire.Rollout{ID: "r2", State: upgradewire.StateRunning, Direction: upgradewire.DirectionUpgrade,
+		PreviousVersion: "v0.7.1", TargetVersion: "v0.8.0", Scope: upgradewire.ScopeServers,
+		Nodes: []upgradewire.RolloutNode{{NodeID: "prod-server-0", Operator: true, State: upgradewire.NodeUpgrading}}}
+	if err := r.reconcileUpgrade(ctx, c, api, []v1.AerolNode{n}); err != nil {
+		t.Fatal(err)
+	}
+	if c.Status.Rollout.ID != "r1" || newNodeVersion(c) != "v0.7.1" || api.rolledBack != 0 || len(api.applied) != 0 {
+		t.Fatalf("servers-only rollout read: status %+v, new node version %s, rolled back %d, applied %v",
+			c.Status.Rollout, newNodeVersion(c), api.rolledBack, api.applied)
+	}
 	// No rollout, spec.version ahead: nothing started, said once.
 	api.rollout = nil
 	c.Spec.Version = "v0.7.3"
@@ -1116,13 +1142,171 @@ func TestRemoteCellFollowsTheRollout(t *testing.T) {
 	if len(api.applied) != 0 {
 		t.Fatalf("a remote cell started an upgrade: %v", api.applied)
 	}
-	if len(rec.Events) != 3 {
-		t.Fatalf("events = %d, want the node's two turns and one warning", len(rec.Events))
+	if len(rec.Events) != 5 {
+		t.Fatalf("events = %d, want the node's three turns and two warnings", len(rec.Events))
 	}
-	<-rec.Events
-	<-rec.Events
+	for range 3 {
+		<-rec.Events
+	}
+	if ev := <-rec.Events; !strings.Contains(ev, "UpgradeIsRemote") || !strings.Contains(ev, "v0.7.0") {
+		t.Fatalf("warning during the servers-only rollout = %q", ev)
+	}
 	if ev := <-rec.Events; !strings.Contains(ev, "UpgradeIsRemote") || !strings.Contains(ev, "v0.7.3") {
 		t.Fatalf("warning = %q", ev)
+	}
+}
+
+// Aerol's side of a managed cell (control-only) moves its servers only:
+// the customer's data plane moves in its own window (plan Phase 7 item 1,
+// R1). It reads the cell's cluster version first, and below the one with
+// scopes it starts nothing and never falls back to a rollout of every
+// node, which would move the data plane outside its window: a leader with
+// scopes refuses the scope there, and one from before scopes drops it and
+// moves every node. The condition and a Warning say why and the way out;
+// a read that fails is retried. The servers-only apply carries the cell's
+// floor (spec.orchestrator.controlOnly.upgradeFromMin), the only one the
+// leader has for an images rollout; with none set nothing starts (the
+// leader would refuse it) and the Warning names the field.
+func TestControlOnlyCellUpgradesServersOnly(t *testing.T) {
+	ctx := context.Background()
+	servers, floor := []string{upgradewire.ScopeServers}, []string{"v0.7.2"}
+	for _, tc := range []struct {
+		name      string
+		local     bool
+		noFloor   bool
+		fv        int // the cell's active version; 0 is the scope version
+		fvErr     error
+		applyErr  error
+		wantScope []string
+		wantFloor []string
+		wantEvent string
+		wantCond  string // status/reason of CondServersOnlyUpgrade; empty: not set
+		wantErr   bool
+	}{
+		{name: "a cell with scopes: servers only", wantScope: servers, wantFloor: floor, wantEvent: "Normal Upgrade", wantCond: "True/Supported"},
+		{name: "no floor set: nothing starts", noFloor: true, wantEvent: "waits for spec.orchestrator.controlOnly.upgradeFromMin"},
+		{name: "below the version: nothing starts", fv: upgradewire.ScopeFSMOpsVersion - 1,
+			wantEvent: "too old for a servers-only rollout: the cell's cluster version is 31 and it needs 32", wantCond: "False/ClusterVersionTooOld"},
+		{name: "a leader from before scopes: nothing starts", fv: 28,
+			wantEvent: "Start one rollout of every node first, in the customer's window", wantCond: "False/ClusterVersionTooOld"},
+		{name: "the version unread: nothing starts, retried", fvErr: &aerolapi.Error{Status: http.StatusNotFound},
+			wantEvent: "reading the cell's cluster version failed", wantCond: "False/ClusterVersionUnread", wantErr: true},
+		{name: "another refusal is not retried", applyErr: &aerolapi.Error{Status: http.StatusConflict, Code: upgradewire.ErrCodeSkew, Reason: "too far ahead"},
+			wantScope: servers, wantFloor: floor, wantEvent: "UpgradeNotStarted", wantCond: "True/Supported", wantErr: true},
+		{name: "a cell of its own moves every node, as before", local: true, wantScope: []string{upgradewire.ScopeAll}, wantFloor: []string{""}, wantEvent: "Normal Upgrade"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := bootstrapped(controlOnlyCluster())
+			if tc.local {
+				c = bootstrapped(testCluster())
+			}
+			if tc.noFloor {
+				c.Spec.Orchestrator.ControlOnly.UpgradeFromMin = ""
+			}
+			c.Spec.Version, c.Status.Version = "v0.8.0", "v0.7.2"
+			r, api, _ := clusterRig(t, c)
+			rec := record.NewFakeRecorder(10)
+			r.Recorder = rec
+			api.activeFVErr, api.applyErr = tc.fvErr, tc.applyErr
+			if tc.fv != 0 {
+				api.activeFV = tc.fv
+			}
+			err := r.reconcileUpgrade(ctx, c, api, nil)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v", err)
+			}
+			if !reflect.DeepEqual(api.scopes, tc.wantScope) || !reflect.DeepEqual(api.floors, tc.wantFloor) {
+				t.Fatalf("applied scopes %q floors %q, want %q %q", api.scopes, api.floors, tc.wantScope, tc.wantFloor)
+			}
+			if ev := <-rec.Events; !strings.Contains(ev, tc.wantEvent) || !strings.Contains(ev, "v0.8.0") {
+				t.Fatalf("first event = %q, want %s", ev, tc.wantEvent)
+			}
+			got := ""
+			if cond := meta.FindStatusCondition(c.Status.Conditions, CondServersOnlyUpgrade); cond != nil {
+				got = string(cond.Status) + "/" + cond.Reason
+			}
+			if got != tc.wantCond {
+				t.Fatalf("condition %s = %q, want %q", CondServersOnlyUpgrade, got, tc.wantCond)
+			}
+		})
+	}
+}
+
+// Once the fleet manager's first rollout of every node is finalized, the
+// rollout read already carries the new cluster version: the condition
+// turns True then, not at the next upgrade. A read below the version
+// leaves it as it was, and a cell of its own never gets it.
+func TestControlOnlyCellConditionFollowsTheRolloutRead(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		local    bool
+		fv       int
+		wantCond string
+	}{
+		{name: "the first full wave finalized", fv: upgradewire.ScopeFSMOpsVersion, wantCond: "True/Supported"},
+		{name: "still below the version", fv: upgradewire.ScopeFSMOpsVersion - 1, wantCond: "False/ClusterVersionTooOld"},
+		{name: "a cell of its own", local: true, fv: upgradewire.ScopeFSMOpsVersion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := bootstrapped(controlOnlyCluster())
+			if tc.local {
+				c = bootstrapped(testCluster())
+			} else {
+				meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{Type: CondServersOnlyUpgrade, Status: metav1.ConditionFalse, Reason: "ClusterVersionTooOld", Message: "x"})
+			}
+			c.Spec.Version, c.Status.Version = "v0.8.0", "v0.8.0"
+			r, api, _ := clusterRig(t, c)
+			api.rollout = &upgradewire.Rollout{ID: "r1", State: upgradewire.StateFinalized, Direction: upgradewire.DirectionUpgrade,
+				TargetVersion: "v0.8.0", ActiveFSMOpsVersion: tc.fv}
+			if err := r.reconcileUpgrade(ctx, c, api, nil); err != nil {
+				t.Fatal(err)
+			}
+			got := ""
+			if cond := meta.FindStatusCondition(c.Status.Conditions, CondServersOnlyUpgrade); cond != nil {
+				got = string(cond.Status) + "/" + cond.Reason
+			}
+			if got != tc.wantCond || len(api.applied) != 0 {
+				t.Fatalf("condition %q, applies %v; want %q and none", got, api.applied, tc.wantCond)
+			}
+		})
+	}
+}
+
+// Aerol's side never rolls back the data plane's rollout. The fleet
+// manager starts it in the customer's window, and its previous version is
+// the data plane's release: spec.version set back to that release while
+// it runs (to undo a servers-only upgrade) must not undo the customer's
+// upgrade. A servers rollout in the same state is still rolled back.
+func TestControlOnlyCellLeavesTheDataPlaneRollout(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name         string
+		scope        string
+		wantRollback int
+		wantEvent    string
+	}{
+		{name: "data plane", scope: upgradewire.ScopeDataPlane, wantEvent: "VersionWaits"},
+		{name: "servers only", scope: upgradewire.ScopeServers, wantRollback: 1, wantEvent: "Rollback"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := bootstrapped(controlOnlyCluster())
+			c.Spec.Version, c.Status.Version = "v0.8.0", "v0.9.0"
+			r, api, _ := clusterRig(t, c)
+			rec := record.NewFakeRecorder(10)
+			r.Recorder = rec
+			api.rollout = &upgradewire.Rollout{ID: "r9", State: upgradewire.StateRunning, Direction: upgradewire.DirectionUpgrade,
+				TargetVersion: "v0.9.0", PreviousVersion: "v0.8.0", Scope: tc.scope}
+			if err := r.reconcileUpgrade(ctx, c, api, nil); err != nil {
+				t.Fatal(err)
+			}
+			if api.rolledBack != tc.wantRollback || len(api.applied) != 0 {
+				t.Fatalf("rollbacks %d, applies %v", api.rolledBack, api.applied)
+			}
+			if ev := <-rec.Events; !strings.Contains(ev, tc.wantEvent) {
+				t.Fatalf("event = %q, want %s", ev, tc.wantEvent)
+			}
+		})
 	}
 }
 

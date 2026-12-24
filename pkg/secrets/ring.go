@@ -44,8 +44,12 @@ type RingEntry struct {
 	ID      uint32 `json:"id"`
 	State   string `json:"state"`
 	Wrapped []byte `json:"wrapped,omitempty"`
-	Key     []byte `json:"key,omitempty"`
-	Check   []byte `json:"check"`
+	// WrappedUnder names the AWS KMS key Wrapped is under (#1994), as the
+	// cluster secret rows do: the bytes do not say, and the sweep must
+	// find a file still under the old key after a move to another one.
+	WrappedUnder string `json:"wrapped_under,omitempty"`
+	Key          []byte `json:"key,omitempty"`
+	Check        []byte `json:"check"`
 }
 
 // KeyRingFile is custody=file's ring (SB_CREDENTIAL_KEY_RING_PATH, mode
@@ -106,7 +110,16 @@ func (f WrappedKeyFile) Entries() []RingEntry {
 	if f.Format == WrappedKeyRingFormat {
 		return append([]RingEntry(nil), f.Ring...)
 	}
-	return []RingEntry{{ID: 0, State: RingStateCurrent, Wrapped: f.Wrapped, Check: f.Check}}
+	return []RingEntry{{ID: 0, State: RingStateCurrent, Wrapped: f.Wrapped, WrappedUnder: f.WrappedUnder, Check: f.Check}}
+}
+
+// version names the key e is wrapped under: its name for AWS KMS, else
+// what the wrapped bytes say.
+func (e RingEntry) version() string {
+	if e.WrappedUnder != "" {
+		return e.WrappedUnder
+	}
+	return WrappedKeyVersion(e.Wrapped)
 }
 
 // SetEntries replaces the file's ring. The top-level wrapped key and check
@@ -117,7 +130,7 @@ func (f *WrappedKeyFile) SetEntries(entries []RingEntry) error {
 		return err
 	}
 	cur := currentEntry(entries)
-	f.Wrapped, f.Check = cur.Wrapped, cur.Check
+	f.Wrapped, f.WrappedUnder, f.Check = cur.Wrapped, cur.WrappedUnder, cur.Check
 	if len(entries) == 1 && cur.ID == 0 {
 		f.Format, f.Ring = WrappedKeyFormat, nil
 		return nil
@@ -309,7 +322,7 @@ func NewRingEntry(ctx context.Context, id uint32, w DataKeyWrapper) (RingEntry, 
 	if err != nil {
 		return RingEntry{}, err
 	}
-	e.Wrapped = f.Wrapped
+	e.Wrapped, e.WrappedUnder = f.Wrapped, f.WrappedUnder
 	return e, nil
 }
 
@@ -495,7 +508,7 @@ func LegacyRingEntry(key []byte) RingEntry {
 func (f WrappedKeyFile) StaleRingKeys(current string) int {
 	n := 0
 	for _, e := range f.Entries() {
-		if e.State != RingStateRetired && WrappedKeyVersion(e.Wrapped) != current {
+		if e.State != RingStateRetired && e.version() != current {
 			n++
 		}
 	}
@@ -518,7 +531,7 @@ func RewrapRing(ctx context.Context, w DataKeyWrapper, f WrappedKeyFile) (Wrappe
 		if err != nil {
 			return WrappedKeyFile{}, err
 		}
-		entries[i].Wrapped = nf.Wrapped
+		entries[i].Wrapped, entries[i].WrappedUnder = nf.Wrapped, nf.WrappedUnder
 	}
 	out := f
 	if err := out.SetEntries(entries); err != nil {
@@ -538,7 +551,7 @@ func WrapRing(ctx context.Context, w DataKeyWrapper, ring KeyRingFile, provider,
 			if err != nil {
 				return WrappedKeyFile{}, err
 			}
-			ne.Wrapped = f.Wrapped
+			ne.Wrapped, ne.WrappedUnder = f.Wrapped, f.WrappedUnder
 		}
 		entries = append(entries, ne)
 	}

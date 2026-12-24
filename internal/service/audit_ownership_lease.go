@@ -72,9 +72,10 @@ const (
 	// (cluster.LeaderChangeRetryAfterSeconds); the agent's read error does
 	// not carry the header, so the memo uses its value.
 	auditBindingReadErrorTTL = 2 * time.Second
-	// auditBindingStoreReadTimeout bounds the standalone row read, which
-	// runs apart from the request (see resolveAuditBinding): the same
-	// bound the agent's placement read has.
+	// auditBindingStoreReadTimeout bounds the local store reads (the
+	// standalone row, the cut-off journal row), which run apart from the
+	// request (see resolveAuditBinding): the same bound the agent's
+	// placement read has.
 	auditBindingStoreReadTimeout = 5 * time.Second
 )
 
@@ -306,17 +307,33 @@ func (s *Service) resolveAuditBinding(ctx context.Context, sandboxID string) (au
 		if c == nil {
 			return auditOwnershipLease{}, errAuditIngestBindingStale
 		}
+		// Both reads run apart from the request: other records join this
+		// resolve's single flight, so the first sender hanging up must not
+		// fail them all (#2073 review, round 2).
+		readCtx := context.WithoutCancel(ctx)
+		// A sandbox this node made while cut off has no placement until it
+		// registers, yet it is this node's and its egress is real: an open
+		// journal row binds it to self, with the record's incarnation, so
+		// none of its audit records is dropped meanwhile.
+		if s.store != nil {
+			jctx, cancel := context.WithTimeout(readCtx, auditBindingStoreReadTimeout)
+			inc, held, err := s.store.OpenCutoffJournalIncarnation(jctx, sandboxID)
+			cancel()
+			if err != nil {
+				return auditOwnershipLease{}, err
+			}
+			if held {
+				return auditOwnershipLease{incarnationID: strings.TrimSpace(inc), ownedBySelf: true, expiresAt: expiresAt}, nil
+			}
+		}
 		// A failed read is not an answer (#2054). An agent's PlacementOf
 		// answers a timeout, a 5xx or a connection error with "not found",
 		// which leased "not owned" here and dropped every record for the
 		// lease's life: the ingest said 401, and a worker never retries a
 		// 4xx. As an error it becomes a 503, and the worker spills the
-		// record for the drain instead.
-		//
-		// WithoutCancel: other records join this read's single flight, so
-		// the first sender hanging up must not fail them all. The read keeps
-		// its own timeout, as PlacementOf always had.
-		p, ok, err := cluster.LookupPlacement(context.WithoutCancel(ctx), c, sandboxID)
+		// record for the drain instead. The read keeps its own timeout, as
+		// PlacementOf always had.
+		p, ok, err := cluster.LookupPlacement(readCtx, c, sandboxID)
 		if err != nil {
 			return auditOwnershipLease{}, fmt.Errorf("egress audit binding: placement read: %w", err)
 		}

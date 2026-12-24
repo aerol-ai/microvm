@@ -34,7 +34,14 @@ type sealedSecretsEnvelope struct {
 	RefVersion    int      `json:"ref_version,omitempty"`
 	Generation    int64    `json:"generation,omitempty"`
 	WrappedKey    []byte   `json:"wrapped_key,omitempty"`
-	Payload       []byte   `json:"payload"`
+	// WrappedUnder names the key WrappedKey is under when its bytes do
+	// not (AWS KMS: "awskms:<key id>", #1994), so the sweep can find the
+	// rows under an old key after a move to another one. It sits next to
+	// the bytes, never in them, so a build that predates it opens the
+	// row as before and drops the name if it writes the row again; a row
+	// with no name is one the sweep moves while a move is under way.
+	WrappedUnder string `json:"wrapped_under,omitempty"`
+	Payload      []byte `json:"payload"`
 }
 
 // SealBinding authenticates ciphertext to a specific sandbox handle.
@@ -138,6 +145,15 @@ func SealRawEnvelopeWrappedBound(plain []byte, recipients []string, binding Seal
 	if wrap == nil {
 		return nil, fmt.Errorf("cluster secret key wrap function is required")
 	}
+	return sealRawEnvelopeNamed(plain, recipients, binding, func(dek []byte) ([]byte, string, error) {
+		wrapped, err := wrap(dek)
+		return wrapped, "", err
+	})
+}
+
+// sealRawEnvelopeNamed is SealRawEnvelopeWrappedBound with a wrap that also
+// names the key it wrapped under (NamedWrapper), kept as WrappedUnder.
+func sealRawEnvelopeNamed(plain []byte, recipients []string, binding SealBinding, wrap func(dek []byte) ([]byte, string, error)) ([]byte, error) {
 	var err error
 	recipients, err = requireRecipients(recipients)
 	if err != nil {
@@ -164,7 +180,7 @@ func SealRawEnvelopeWrappedBound(plain []byte, recipients []string, binding Seal
 		return nil, fmt.Errorf("cluster secret data nonce: %w", err)
 	}
 	payload := append(nonce, gcm.Seal(nil, nonce, plain, PayloadAADBound(recipients, binding))...)
-	wrappedKey, err := wrap(dek)
+	wrappedKey, under, err := wrap(dek)
 	if err != nil {
 		return nil, fmt.Errorf("wrap cluster secret data key: %w", err)
 	}
@@ -177,6 +193,7 @@ func SealRawEnvelopeWrappedBound(plain []byte, recipients []string, binding Seal
 		RefVersion:    binding.Version,
 		Generation:    binding.Generation,
 		WrappedKey:    wrappedKey,
+		WrappedUnder:  under,
 		Payload:       payload,
 	})
 	if err != nil {

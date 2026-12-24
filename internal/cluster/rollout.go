@@ -55,6 +55,7 @@ type Rollouts interface {
 	ApplyRollout(ctx context.Context, caller string, req upgradewire.ApplyRequest) (*upgradewire.Rollout, bool, error)
 	RolloutCommand(ctx context.Context, caller, command string) (*upgradewire.Rollout, error)
 	TransferLeadership(ctx context.Context, to string) (upgradewire.LeaderTransferResponse, error)
+	ReportOperatorVersion(ctx context.Context, caller, version string) (upgradewire.OperatorVersionReport, error)
 }
 
 // Rollout commands RolloutCommand takes.
@@ -80,7 +81,13 @@ func (c *Cluster) GetRollout(_ context.Context) (*upgradewire.Rollout, error) {
 	if r == nil {
 		return nil, rolloutErr(http.StatusNotFound, "not_found", "this cluster never had a rollout", "")
 	}
-	return RolloutAPIView(r, active), nil
+	out := RolloutAPIView(r, active)
+	if rec := c.fsm.operatorVersionView(); rec != nil {
+		// The customer's operator reads it here and reports its own
+		// version only when this differs (operator_skew.go).
+		out.OperatorVersion = rec.Version
+	}
+	return out, nil
 }
 
 // ApplyRollout starts a rollout, or answers the current one (§6.6 table).
@@ -93,14 +100,24 @@ func (c *Cluster) ApplyRollout(ctx context.Context, caller string, req upgradewi
 		return nil, false, err
 	}
 	if err := c.raftServersRunAtLeast(rolloutFSMOpsVersion, "rollouts"); err != nil {
-		return nil, false, rolloutErr(http.StatusConflict, "cluster_version", err.Error(), "upgrade every server to a release with rollouts first (install.sh, once per node)")
+		return nil, false, rolloutErr(http.StatusConflict, upgradewire.ErrCodeClusterVersion, err.Error(), "upgrade every server to a release with rollouts first (install.sh, once per node)")
 	}
 	spec, err := c.validateApply(req)
 	if err != nil {
 		return nil, false, err
 	}
+	if active := c.fsm.activeFVValue(); spec.Scope != upgradewire.ScopeAll && active < rolloutScopeFSMOpsVersion {
+		// One full wave first. The FSM reads a scope only from this
+		// active version (rolloutScopeLocked), so below it the entry
+		// would move every node: say so instead. Every server running a
+		// build with scopes is not enough, unlike raftServersSupport
+		// before the first write.
+		return nil, false, rolloutErr(http.StatusConflict, upgradewire.ErrCodeClusterVersion,
+			fmt.Sprintf("%v: the active cluster version is %d, and rollouts of one half of the cluster need %d", ErrClusterVersion, active, rolloutScopeFSMOpsVersion),
+			"run one rollout of every node (no scope) to a release with scopes and let it finalize; scoped rollouts work from then on")
+	}
 	cur, active := c.fsm.rolloutView()
-	v := decideRollout(cur, rolloutEvent{Kind: evApply, Target: spec.TargetVersion})
+	v := decideRollout(cur, rolloutEvent{Kind: evApply, Target: spec.TargetVersion, Scope: spec.Scope})
 	forward := false
 	switch v.Outcome {
 	case outcomeRefused:
@@ -124,7 +141,7 @@ func (c *Cluster) ApplyRollout(ctx context.Context, caller string, req upgradewi
 		// version is told what still works instead.
 		err := c.raftServersSupport(rolloutForwardFSMOpsVersion, "rollouts that go forward after a rollback")
 		if err != nil && cur.Direction == upgradewire.DirectionRollback {
-			return nil, false, rolloutErr(http.StatusConflict, "cluster_version", err.Error(),
+			return nil, false, rolloutErr(http.StatusConflict, upgradewire.ErrCodeClusterVersion, err.Error(),
 				"finish the rollback (aerolvm upgrade rollback); then apply this version again, which starts a new rollout")
 		}
 		forward = err == nil
@@ -136,11 +153,14 @@ func (c *Cluster) ApplyRollout(ctx context.Context, caller string, req upgradewi
 		}
 	}
 	if v.Outcome == outcomeNew {
-		rec, err := c.buildRollout(caller, spec, req)
+		rec, err := c.buildRollout(caller, spec, req, cur)
 		if err != nil {
 			return nil, false, err
 		}
 		if err := c.checkSkew(rec); err != nil {
+			return nil, false, err
+		}
+		if err := c.checkOperatorSkew(rec); err != nil {
 			return nil, false, err
 		}
 		spec = rec
@@ -191,11 +211,11 @@ func (c *Cluster) RolloutCommand(ctx context.Context, caller, command string) (*
 	case evStop:
 		cmd.Error = "stopped by " + caller
 	case evFinalize:
-		a, err := c.finalizeTarget(cur)
+		a, err := finalizeActive(cur, c.finalizeTarget)
 		if err != nil {
 			return nil, err
 		}
-		cmd.Active = &a
+		cmd.Active = a
 	}
 	res, err := c.proposeRolloutCommand(ctx, cmd)
 	if err != nil {
@@ -233,10 +253,45 @@ func (c *Cluster) finalizeTarget(r *RolloutRecord) (ActiveVersion, error) {
 			low = fv
 		}
 	}
+	if r.Scope == upgradewire.ScopeDataPlane && c.raft != nil && c.raft.raft != nil {
+		// The servers are not in a data-plane rollout, and the version
+		// must never pass one: the leader takes a server below it out of
+		// Raft (removeObsoleteServers). ApplyRollout keeps the data plane
+		// at or below the servers' release, so this holds the version
+		// only if a server was put back on an older build by hand.
+		floor, err := c.raftServerFloor()
+		if err != nil {
+			return ActiveVersion{}, rolloutErr(http.StatusServiceUnavailable, "retry", err.Error(), "")
+		}
+		if held := append(floor.unseen, floor.noVersion...); len(held) > 0 {
+			return ActiveVersion{}, rolloutErr(http.StatusConflict, upgradewire.ErrCodeRolloutConflict,
+				fmt.Sprintf("servers %v do not report their FSM op version (are they up?)", held), "wait for them to come back, or delete them", held...)
+		}
+		if floor.fv < low {
+			low = floor.fv
+		}
+	}
 	if low < cur {
 		low = cur
 	}
 	return ActiveVersion{FV: low, Release: r.TargetVersion}, nil
+}
+
+// finalizeActive is the active version a finalize of r commits: none for
+// a servers-only rollout, which is the version floor
+// (rolloutScopeFSMOpsVersion). The data plane still runs the older build,
+// and a member below the active version gets no placements, so the
+// version waits for the data plane's own rollout. The FSM keeps the same
+// rule, so an entry from a leader that got this wrong changes nothing.
+func finalizeActive(r *RolloutRecord, target func(*RolloutRecord) (ActiveVersion, error)) (*ActiveVersion, error) {
+	if r.Scope == upgradewire.ScopeServers {
+		return nil, nil
+	}
+	a, err := target(r)
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
 }
 
 // proposeRolloutCommand writes one opRolloutCommand on this leader.
@@ -361,6 +416,12 @@ func (c *Cluster) validateApply(req upgradewire.ApplyRequest) (*RolloutRecord, e
 	if err := upgradewire.CheckSignedChecksums(req.SignedChecksums); err != nil {
 		return nil, bad(err.Error())
 	}
+	if err := upgradewire.CheckScope(req.Scope); err != nil {
+		return nil, bad(err.Error())
+	}
+	if err := checkApplyFloor(req, target); err != nil {
+		return nil, err
+	}
 	// The record keeps every file in one map, the Firecracker ones too, so
 	// the FSM is what it was: a server on an older release applies the
 	// entry and keeps the names, and as leader its rolloutAssetRe passes
@@ -396,8 +457,41 @@ func (c *Cluster) validateApply(req upgradewire.ApplyRequest) (*RolloutRecord, e
 	return &RolloutRecord{
 		TargetVersion: target, Source: req.Source, Hold: req.Hold, Batch: batch, PauseAfter: req.PauseAfter,
 		NodeTimeoutNanos: int64(timeout), AllowDowntime: req.AllowDowntime, AllowUnversioned: req.AllowUnversioned,
-		Files: files,
+		Files: files, Scope: req.Scope,
 	}, nil
+}
+
+// checkApplyFloor checks upgrade_from_min (checkScopeVersions applies it).
+// A servers-only rollout of a release must carry it, fail closed: the
+// leader has no other floor for an images rollout, so a caller that never
+// learned it (a fleet manager from before the field) could leave the data
+// plane on a release the new servers no longer run beside. A dev build
+// (allow_unversioned) cannot be ordered, so it needs none. Like
+// release.json's, the floor is a release tag no newer than the target. No
+// other scope takes it: nothing would check it there.
+func checkApplyFloor(req upgradewire.ApplyRequest, target string) error {
+	bad := func(reason, hint string) error { return rolloutErr(http.StatusBadRequest, "bad_request", reason, hint) }
+	if req.Scope != upgradewire.ScopeServers {
+		if req.UpgradeFromMin != "" {
+			return bad(fmt.Sprintf("upgrade_from_min goes with scope %q only", upgradewire.ScopeServers), "leave it out")
+		}
+		return nil
+	}
+	if req.UpgradeFromMin == "" {
+		if req.AllowUnversioned {
+			return nil
+		}
+		return bad("a servers-only rollout needs upgrade_from_min, the oldest release the target runs beside: without it the leader cannot tell whether the data plane may stay on its release",
+			"send the target's upgrade_from_min from its release.json (on Kubernetes, the AerolCluster's spec.orchestrator.controlOnly.upgradeFromMin)")
+	}
+	from, err := release.ParseVersion(req.UpgradeFromMin)
+	if err != nil {
+		return bad(fmt.Sprintf("upgrade_from_min %q is not a release tag", req.UpgradeFromMin), "")
+	}
+	if tgt, err := release.ParseVersion(target); err == nil && from.Compare(tgt) > 0 {
+		return bad(fmt.Sprintf("upgrade_from_min %s is newer than the target %s", req.UpgradeFromMin, target), "")
+	}
+	return nil
 }
 
 // ParseRolloutBatch turns --batch into a batch size for workers workers:
@@ -511,17 +605,19 @@ type rolloutMember struct {
 	tier string
 }
 
-// buildRollout fills a new rollout: every member that is not deleted, its
-// tier, CPU type, order and batch (§6.2), and its own cordon mark.
-func (c *Cluster) buildRollout(caller string, spec *RolloutRecord, req upgradewire.ApplyRequest) (*RolloutRecord, error) {
+// buildRollout fills a new rollout: every member that is not deleted and
+// is in its scope, its tier, CPU type, order and batch (§6.2), and its own
+// cordon mark. prev is the rollout it replaces, if any.
+func (c *Cluster) buildRollout(caller string, spec *RolloutRecord, req upgradewire.ApplyRequest, prev *RolloutRecord) (*RolloutRecord, error) {
 	voters, err := c.raftVoters()
 	if err != nil {
 		return nil, rolloutErr(http.StatusServiceUnavailable, "retry", err.Error(), "")
 	}
 	// With one or two voters, restarting any one leaves no majority up, so
 	// the driver restarts no server without allow_downtime (quorumRefusal).
-	// Say so now, before anything is staged.
-	if len(voters) < 3 && !req.AllowDowntime {
+	// Say so now, before anything is staged. A data-plane rollout
+	// restarts no server.
+	if len(voters) < 3 && !req.AllowDowntime && spec.Scope != upgradewire.ScopeDataPlane {
 		reason := "this cluster has one Raft voter: no majority stays up and leadership cannot move while it restarts, so the API is down for that restart (sandboxes keep running)"
 		if len(voters) == 2 {
 			reason = "this cluster has two Raft voters: while either one restarts, one of two is up, which is no majority, so the API is down for each server restart (sandboxes keep running)"
@@ -552,6 +648,26 @@ func (c *Cluster) buildRollout(caller string, spec *RolloutRecord, req upgradewi
 		if !seen[id] {
 			add(Member{NodeID: id, Role: "server"})
 		}
+	}
+	var meta *release.Metadata
+	if spec.Scope == upgradewire.ScopeServers && !spec.AllowUnversioned {
+		meta = c.leaderReleaseMeta(spec.Files)
+	}
+	if err := checkScopeVersions(spec, members, prev, meta, req.UpgradeFromMin); err != nil {
+		return nil, err
+	}
+	if spec.Scope != upgradewire.ScopeAll {
+		var in []rolloutMember
+		for _, m := range members {
+			if scopeHoldsTier(spec.Scope, m.tier) {
+				in = append(in, m)
+			}
+		}
+		if len(in) == 0 {
+			return nil, rolloutErr(http.StatusConflict, upgradewire.ErrCodeRolloutConflict,
+				fmt.Sprintf("the cluster has no node a %s rollout moves", scopeName(spec.Scope)), "")
+		}
+		members = in
 	}
 	spec.ID = newRolloutID(time.Now())
 	spec.Caller = caller
@@ -780,6 +896,92 @@ func (c *Cluster) checkSkew(r *RolloutRecord) error {
 			if err := meta.UpgradeAllowedFrom(n.Version); err != nil {
 				return rolloutErr(http.StatusConflict, upgradewire.ErrCodeSkew, err.Error(), "upgrade through the releases in between first", n.NodeID)
 			}
+		}
+	}
+	return nil
+}
+
+// checkScopeVersions keeps the two halves of a cluster within the skew the
+// servers support (rolloutScopeFSMOpsVersion): the data plane runs a
+// release the servers' target runs beside, and never runs ahead of the
+// servers. members is every node, both halves; prev is the rollout the
+// new one replaces. A node whose version is not a release tag is passed
+// over, as checkSkew does.
+//
+// How far the servers may lead is the target's own word, not a count kept
+// here: its upgrade_from_min, the oldest release the target runs beside,
+// during a rollout or for as long as a pinned data plane stays behind.
+// floor is the caller's copy, which every servers-only rollout of a
+// release carries (checkApplyFloor), and the only one an images rollout
+// has; meta is the target's release.json when the leader holds it (an
+// upload). The data plane must be at or above both. The leader cannot
+// count the releases in between (it holds no release list), and a pin of
+// a managed cell may last 2 releases that change cluster state
+// (plans/managed-sandbox-plane.md, Phase 7 item 1):
+// so every release keeps upgrade_from_min at or below the release two
+// state-changing releases back (cmd/releasemeta/policy.go), and the fleet
+// manager, which holds the release list, ends a pin past that. Nothing
+// else limits the lead: the data plane is not in Raft, and the active
+// version stays at the data plane's (a servers-only finalize leaves it),
+// so the servers apply no op the data plane does not know. checkSkew
+// sees only the rollout's own nodes, the servers, so the data plane's
+// release is checked here.
+//
+// A rollout of every node is refused while the servers run ahead of the
+// data plane after a scoped rollout. Its rollback would take the servers
+// back to the release the data plane runs, below the one they finalized,
+// and their one-way migrations may have run (§6.8).
+func checkScopeVersions(spec *RolloutRecord, members []rolloutMember, prev *RolloutRecord, meta *release.Metadata, floor string) error {
+	if spec.AllowUnversioned {
+		return nil
+	}
+	tgt, err := release.ParseVersion(spec.TargetVersion)
+	if err != nil {
+		return nil
+	}
+	var server, data *release.Version
+	var serverID, dataID string
+	for _, m := range members {
+		v, err := release.ParseVersion(m.Version)
+		if err != nil {
+			continue
+		}
+		if m.tier == rolloutTierServer {
+			if server == nil || v.Compare(*server) < 0 {
+				server, serverID = &v, m.NodeID
+			}
+		} else if data == nil || v.Compare(*data) < 0 {
+			data, dataID = &v, m.NodeID
+		}
+	}
+	switch spec.Scope {
+	case upgradewire.ScopeServers:
+		floors := []string{floor}
+		if meta != nil {
+			floors = append(floors, meta.UpgradeFromMin)
+		}
+		for _, from := range floors {
+			if data == nil || from == "" {
+				continue
+			}
+			m := release.Metadata{Version: spec.TargetVersion, UpgradeFromMin: from}
+			if err := m.UpgradeAllowedFrom(data.String()); err != nil {
+				return rolloutErr(http.StatusConflict, upgradewire.ErrCodeSkew,
+					fmt.Sprintf("%s runs beside releases from %s on, and data-plane node %s runs %s", spec.TargetVersion, from, dataID, data),
+					"move the data plane first (a rollout with scope data-plane)", dataID)
+			}
+		}
+	case upgradewire.ScopeDataPlane:
+		if server != nil && tgt.Compare(*server) > 0 {
+			return rolloutErr(http.StatusConflict, upgradewire.ErrCodeSkew,
+				fmt.Sprintf("%s is newer than %s, which server %s runs: the data plane never runs ahead of the servers", spec.TargetVersion, server, serverID),
+				"move the servers first (a rollout with scope servers)", serverID)
+		}
+	default:
+		if prev != nil && prev.Scope != upgradewire.ScopeAll && server != nil && data != nil && server.Compare(*data) > 0 {
+			return rolloutErr(http.StatusConflict, upgradewire.ErrCodeRolloutConflict,
+				fmt.Sprintf("the servers run %s, ahead of %s on data-plane node %s: rolling back a rollout of every node would take the servers below the release they finalized", server, data, dataID),
+				fmt.Sprintf("move the data plane to %s first (a rollout with scope data-plane)", server), dataID)
 		}
 	}
 	return nil

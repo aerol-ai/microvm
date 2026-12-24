@@ -104,6 +104,11 @@ type ClusterReconciler struct {
 	lagMu     sync.Mutex
 	lagWarned map[types.UID]string
 
+	// The release each remote cell last got from this operator, and when
+	// (reportOperatorVersion).
+	opReportMu sync.Mutex
+	opReported map[types.UID]operatorReport
+
 	// Resolver answers the edge DNS check (edge_dns.go); nil is the pod's
 	// own DNS. DNS runs the edge's lookups off this worker; nil makes
 	// one, which SetupWithManager starts.

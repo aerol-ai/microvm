@@ -546,3 +546,53 @@ tests:
               summary: "TLS handshakes with prod's edge fail"
               description: "In cells/prod, 6 of a pod's once-a-minute TLS handshakes with its own edge failed in 15 minutes. Clients get the same failures. The pod's sandboxd log says why (\"cannot read the certificate the edge serves\")."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreadfailing"
+
+  # AerolVMClusterCAExpiring: one pod of cluster prod trusts a CA with 29
+  # days left, the others one with 90; one alert, with the soonest expiry.
+  # Cluster ok (31 days) and a pod that has read nothing yet (0) do not
+  # fire. promtool's clock starts at 0, so the value is the time left.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_cluster_mtls_ca_not_after_unix{namespace="cells",aerolvm_cluster="prod",aerolvm_component="gateway",pod="prod-gateway-a",instance="10.0.0.5:21212"}'
+        values: '2505600x20'
+      - series: 'aerolvm_cluster_mtls_ca_not_after_unix{namespace="cells",aerolvm_cluster="prod",aerolvm_component="worker",pod="prod-worker-0",instance="10.0.0.3:21212"}'
+        values: '7776000x20'
+      - series: 'aerolvm_cluster_mtls_ca_not_after_unix{namespace="cells",aerolvm_cluster="ok",aerolvm_component="worker",pod="ok-worker-0",instance="10.0.1.1:21212"}'
+        values: '2678400x20'
+      - series: 'aerolvm_cluster_mtls_ca_not_after_unix{namespace="cells",aerolvm_cluster="ok",aerolvm_component="worker",pod="ok-worker-1",instance="10.0.1.2:21212"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AerolVMClusterCAExpiring
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: AerolVMClusterCAExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: identity
+              namespace: cells
+              aerolvm_cluster: prod
+            exp_annotations:
+              summary: "prod's cluster CA expires within 30 days"
+              description: "A pod of cells/prod trusts a CA certificate that expires in 28d 23h 48m 0s (a negative time has expired). Once it expires, nodes refuse each other's certificates: links, joins and Raft fail. Nodes read ca.crt only when they start; plan the change with the CA's owner now."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmclustercaexpiring"
+
+  # An expired CA still fires: that is when it matters most.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_cluster_mtls_ca_not_after_unix{namespace="cells",aerolvm_cluster="prod",aerolvm_component="worker",pod="prod-worker-0",instance="10.0.0.3:21212"}'
+        values: '60x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: AerolVMClusterCAExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: identity
+              namespace: cells
+              aerolvm_cluster: prod
+            exp_annotations:
+              summary: "prod's cluster CA expires within 30 days"
+              description: "A pod of cells/prod trusts a CA certificate that expires in -24m 0s (a negative time has expired). Once it expires, nodes refuse each other's certificates: links, joins and Raft fail. Nodes read ca.crt only when they start; plan the change with the CA's owner now."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmclustercaexpiring"

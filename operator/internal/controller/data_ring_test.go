@@ -215,36 +215,64 @@ func TestLabRingNotMadeAgain(t *testing.T) {
 // (#1955 review R2-P2-1), one record and one ring at a time: a stage, a
 // promote, a retire and a rewrap go through; a copy from before any of
 // them, another ring, a lost record and a record with no key list do not,
-// unless the annotation names the ring exactly, once.
+// unless the annotation names the ring exactly, once. A Vault rotation
+// step that only adds keys under a newer version needs no annotation
+// (#1993), and a value names one file, wrapping included (#1995).
 func TestDecideRing(t *testing.T) {
-	st := func(raw []byte) v1.DataRingStatus {
+	// ringAt is a ring file as decideRing gets it: its status and its
+	// wrapping digest.
+	type ringAt struct {
+		st       v1.DataRingStatus
+		wrapping string
+	}
+	at := func(raw []byte) ringAt {
 		t.Helper()
 		id, err := ringwire.Parse(raw)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return ringStatus(ringWrapped, id)
+		return ringAt{ringStatus(ringWrapped, id), id.Wrapping}
 	}
-	one := st(wrappedRing(1, "awskms", ""))
-	staged := st(ringFile("", testKey{0, "current", 1}, testKey{1, "decrypt", 2}))
-	promoted := st(ringFile("", testKey{0, "decrypt", 1}, testKey{1, "current", 2}))
-	retired := st(ringFile("", testKey{0, "retired", 1}, testKey{1, "current", 2}))
-	rewrapped := st(ringFile("vault:v2:", testKey{0, "decrypt", 1}, testKey{1, "current", 2}))
-	rewrapped.WrappingKey = "vault transit/k [vault:v2]"
-	other := st(wrappedRing(9, "awskms", ""))
-	lab := labRingStatus(bytes.Repeat([]byte{5}, 32))
-	legacy := &v1.DataRingStatus{Kind: ringWrapped, Fingerprint: one.Fingerprint}
-	badKeys := promoted
+	name := func(rec *v1.DataRingStatus, to ringAt) string { return acceptName(rec, to.st, to.wrapping) }
+	ptr := func(s v1.DataRingStatus) *v1.DataRingStatus { return &s }
+	one := at(wrappedRing(1, "awskms", ""))
+	staged := at(ringFile("", testKey{0, "current", 1}, testKey{1, "decrypt", 2}))
+	promoted := at(ringFile("", testKey{0, "decrypt", 1}, testKey{1, "current", 2}))
+	retired := at(ringFile("", testKey{0, "retired", 1}, testKey{1, "current", 2}))
+	rewrapped := at(ringFile("vault:v2:", testKey{0, "decrypt", 1}, testKey{1, "current", 2}))
+	rewrapped.st.WrappingKey = "vault transit/k [vault:v2]"
+	other := at(wrappedRing(9, "awskms", ""))
+	lab := ringAt{st: labRingStatus(bytes.Repeat([]byte{5}, 32))}
+	legacy := &v1.DataRingStatus{Kind: ringWrapped, Fingerprint: one.st.Fingerprint}
+	badKeys := promoted.st
 	badKeys.Keys = []v1.DataRingKey{{ID: 0, State: "current", Check: "not hex"}}
-	used := promoted
-	used.AcceptedOverride = acceptName(&promoted, one)
+	used := promoted.st
+	used.AcceptedOverride = name(&promoted.st, one)
 	// The rewrap Job's own file (Phase 4a.1): status says it is writing
 	// that wrapping.
-	writing := promoted
-	writing.Rewrap = &v1.DataRingRewrapStatus{Generation: 1, Phase: rewrapWriting, WrappingKey: rewrapped.WrappingKey}
-	elsewhere := st(ringFile("vault:v3:", testKey{0, "decrypt", 1}, testKey{1, "current", 2}))
-	elsewhere.WrappingKey = "vault transit/k [vault:v3]"
-	ptr := func(s v1.DataRingStatus) *v1.DataRingStatus { return &s }
+	writing := promoted.st
+	writing.Rewrap = &v1.DataRingRewrapStatus{Generation: 1, Phase: rewrapWriting, WrappingKey: rewrapped.st.WrappingKey}
+	elsewhere := at(ringFile("vault:v3:", testKey{0, "decrypt", 1}, testKey{1, "current", 2}))
+	elsewhere.st.WrappingKey = "vault transit/k [vault:v3]"
+	// A Vault cell (#1993): key 0 under v1; key 1 staged after a transit
+	// rotate, under v2; both rewrapped to v2; key 1 promoted, key 0 retired.
+	vault := func(ref string, keys ...taggedKey) ringAt { return at(taggedRing("vault", ref, keys...)) }
+	const ref = "transit/data-ring"
+	vOne := vault(ref, taggedKey{0, "current", 1, "vault:v1:"})
+	vStaged := vault(ref, taggedKey{0, "current", 1, "vault:v1:"}, taggedKey{1, "decrypt", 7, "vault:v2:"})
+	vRewrapped := vault(ref, taggedKey{0, "current", 1, "vault:v2:"}, taggedKey{1, "decrypt", 7, "vault:v2:"})
+	vPromoted := vault(ref, taggedKey{0, "decrypt", 1, "vault:v1:"}, taggedKey{1, "current", 7, "vault:v2:"})
+	vRetired := vault(ref, taggedKey{0, "retired", 1, ""}, taggedKey{1, "current", 7, "vault:v2:"})
+	vOtherKey := vault("transit/other-key", taggedKey{0, "current", 1, "vault:v1:"}, taggedKey{1, "decrypt", 7, "vault:v2:"})
+	vOlderNew := vault(ref, taggedKey{0, "current", 1, "vault:v2:"}, taggedKey{1, "decrypt", 7, "vault:v1:"})
+	vMoved := vault(ref, taggedKey{0, "current", 1, "vault:v2:"}, taggedKey{1, "decrypt", 7, "vault:v3:"})
+	vElsewhere := vault(ref, taggedKey{0, "current", 1, "vault:v9:"}, taggedKey{1, "decrypt", 7, "vault:v9:"})
+	vRewrappedOne := vault(ref, taggedKey{0, "current", 1, "vault:v2:"})
+	vNoVersions := vOne.st
+	vNoVersions.Keys = []v1.DataRingKey{{ID: 0, State: "current", Check: vOne.st.Keys[0].Check}}
+	// The same key in a file that says vault and names no version: equal
+	// to a record with none, so only the record's own check refuses it.
+	vUntagged := vault(ref, taggedKey{0, "current", 1, ""})
 	annotated := func(v string) *v1.AerolCluster {
 		c := remoteCluster()
 		c.Annotations[AnnotationAcceptDataRing] = v
@@ -254,7 +282,7 @@ func TestDecideRing(t *testing.T) {
 		name    string
 		c       *v1.AerolCluster
 		rec     *v1.DataRingStatus
-		cur     v1.DataRingStatus
+		cur     ringAt
 		started bool
 		reason  string // the refusal's, or "" when it goes through
 		keys    int    // the record's keys after
@@ -262,35 +290,54 @@ func TestDecideRing(t *testing.T) {
 		event   string
 	}{
 		{"before the start, nothing recorded", remoteCluster(), nil, promoted, false, "", 2, 1, ""},
-		{"before the start, another ring", remoteCluster(), ptr(one), other, false, "", 1, 0, "DataRingReplaced"},
-		{"the same ring", remoteCluster(), ptr(promoted), promoted, true, "", 2, 1, ""},
-		{"stage", remoteCluster(), ptr(one), staged, true, "", 2, 0, "DataRingRotated"},
-		{"promote", remoteCluster(), ptr(staged), promoted, true, "", 2, 1, "DataRingRotated"},
-		{"retire", remoteCluster(), ptr(promoted), retired, true, "", 2, 1, "DataRingKeyRetired"},
+		{"before the start, another ring", remoteCluster(), ptr(one.st), other, false, "", 1, 0, "DataRingReplaced"},
+		{"the same ring", remoteCluster(), ptr(promoted.st), promoted, true, "", 2, 1, ""},
+		{"stage", remoteCluster(), ptr(one.st), staged, true, "", 2, 0, "DataRingRotated"},
+		{"promote", remoteCluster(), ptr(staged.st), promoted, true, "", 2, 1, "DataRingRotated"},
+		{"retire", remoteCluster(), ptr(promoted.st), retired, true, "", 2, 1, "DataRingKeyRetired"},
 		{"rewrap: the same keys, the wrapping the rewrap Job wrote", remoteCluster(), ptr(writing), rewrapped, true, "", 2, 1, "DataRingRewrapped"},
-		{"the same keys, a wrapping no rewrap wrote", remoteCluster(), ptr(promoted), rewrapped, true, "WrappingChanged", 0, 0, ""},
-		{"the same keys, a wrapping no rewrap wrote, named", annotated(acceptName(&promoted, rewrapped)), ptr(promoted), rewrapped, true, "", 2, 1, "DataRingOverride"},
-		{"the same keys, a wrapping no rewrap wrote, named over another record", annotated(acceptName(&staged, rewrapped)), ptr(promoted), rewrapped, true, "WrappingChanged", 0, 0, ""},
+		{"the same keys, a wrapping no rewrap wrote", remoteCluster(), ptr(promoted.st), rewrapped, true, "WrappingChanged", 0, 0, ""},
+		{"the same keys, a wrapping no rewrap wrote, named", annotated(name(&promoted.st, rewrapped)), ptr(promoted.st), rewrapped, true, "", 2, 1, "DataRingOverride"},
+		{"the same keys, a wrapping no rewrap wrote, named over another record", annotated(name(&staged.st, rewrapped)), ptr(promoted.st), rewrapped, true, "WrappingChanged", 0, 0, ""},
 		{"the same keys, not the wrapping the rewrap writes", remoteCluster(), ptr(writing), elsewhere, true, "WrappingChanged", 0, 0, ""},
-		{"revert to before the rotation", remoteCluster(), ptr(promoted), one, true, "RingChanged", 0, 0, ""},
-		{"revert to before the retire", remoteCluster(), ptr(retired), promoted, true, "RingChanged", 0, 0, ""},
-		{"revert, the fingerprint alone named", annotated(one.Fingerprint), ptr(promoted), one, true, "RingChanged", 0, 0, ""},
-		{"revert, named exactly", annotated(acceptName(&promoted, one)), ptr(promoted), one, true, "", 1, 0, "DataRingOverride"},
-		{"revert, named for the same move from another record", annotated(acceptName(&staged, one)), ptr(promoted), one, true, "RingChanged", 0, 0, ""},
-		{"revert, named by an override used already", annotated(acceptName(&promoted, one)), ptr(used), one, true, "RingChanged", 0, 0, ""},
-		{"revert, named again after an override was used", annotated(acceptName(&used, one)), ptr(used), one, true, "", 1, 0, "DataRingOverride"},
-		{"another ring", remoteCluster(), ptr(one), other, true, "RingChanged", 0, 0, ""},
-		{"another ring, named", annotated(acceptName(&one, other)), ptr(one), other, true, "", 1, 0, "DataRingOverride"},
+		{"revert to before the rotation", remoteCluster(), ptr(promoted.st), one, true, "RingChanged", 0, 0, ""},
+		{"revert to before the retire", remoteCluster(), ptr(retired.st), promoted, true, "RingChanged", 0, 0, ""},
+		{"revert, the fingerprint alone named", annotated(one.st.Fingerprint), ptr(promoted.st), one, true, "RingChanged", 0, 0, ""},
+		{"revert, named exactly", annotated(name(&promoted.st, one)), ptr(promoted.st), one, true, "", 1, 0, "DataRingOverride"},
+		{"revert, named for the same move from another record", annotated(name(&staged.st, one)), ptr(promoted.st), one, true, "RingChanged", 0, 0, ""},
+		{"revert, named by an override used already", annotated(name(&promoted.st, one)), ptr(used), one, true, "RingChanged", 0, 0, ""},
+		{"revert, named again after an override was used", annotated(name(&used, one)), ptr(used), one, true, "", 1, 0, "DataRingOverride"},
+		{"another ring", remoteCluster(), ptr(one.st), other, true, "RingChanged", 0, 0, ""},
+		{"another ring, named", annotated(name(&one.st, other)), ptr(one.st), other, true, "", 1, 0, "DataRingOverride"},
 		{"no record after the start", remoteCluster(), nil, one, true, "RingUnknown", 0, 0, ""},
-		{"no record after the start, named", annotated(acceptName(nil, one)), nil, one, true, "", 1, 0, "DataRingOverride"},
+		{"no record after the start, named", annotated(name(nil, one)), nil, one, true, "", 1, 0, "DataRingOverride"},
 		{"a legacy record with no key list", remoteCluster(), legacy, one, true, "RingUnknown", 0, 0, ""},
 		{"a record whose keys do not read", remoteCluster(), &badKeys, promoted, true, "RingUnknown", 0, 0, ""},
-		{"wrapped to the lab ring", remoteCluster(), ptr(one), lab, true, "RingChanged", 0, 0, ""},
-		{"wrapped to the lab ring, named", annotated(acceptName(&one, lab)), ptr(one), lab, true, "RingChanged", 0, 0, ""},
-		{"the lab ring to wrapped", remoteCluster(), ptr(lab), one, true, "RingChanged", 0, 0, ""},
-		{"the lab ring to wrapped, named", annotated(acceptName(&lab, one)), ptr(lab), one, true, "", 1, 0, "DataRingOverride"},
+		{"wrapped to the lab ring", remoteCluster(), ptr(one.st), lab, true, "RingChanged", 0, 0, ""},
+		{"wrapped to the lab ring, named", annotated(name(&one.st, lab)), ptr(one.st), lab, true, "RingChanged", 0, 0, ""},
+		{"the lab ring to wrapped", remoteCluster(), ptr(lab.st), one, true, "RingChanged", 0, 0, ""},
+		{"the lab ring to wrapped, named", annotated(name(&lab.st, one)), ptr(lab.st), one, true, "", 1, 0, "DataRingOverride"},
+		// A Vault rotation (#1993): each step goes through on its own.
+		{"vault: a key staged after a transit rotate", remoteCluster(), ptr(vOne.st), vStaged, true, "", 2, 0, "DataRingRotated"},
+		{"vault: promote", remoteCluster(), ptr(vStaged.st), vPromoted, true, "", 2, 1, "DataRingRotated"},
+		{"vault: a retire takes its version with it", remoteCluster(), ptr(vPromoted.st), vRetired, true, "", 2, 1, "DataRingKeyRetired"},
+		{"vault: a key staged under the newest version, after a rewrap", remoteCluster(), ptr(vRewrappedOne.st), vRewrapped, true, "", 2, 0, "DataRingRotated"},
+		// ... and the files that are not one stay refused.
+		{"vault: the older file put back", remoteCluster(), ptr(vRewrapped.st), vStaged, true, "WrappingChanged", 0, 0, ""},
+		{"vault: a recorded key under another version", remoteCluster(), ptr(vStaged.st), vMoved, true, "WrappingChanged", 0, 0, ""},
+		{"vault: a recorded key rewrapped by no rewrap", remoteCluster(), ptr(vOne.st), vRewrappedOne, true, "WrappingChanged", 0, 0, ""},
+		{"vault: the new key under another transit key", remoteCluster(), ptr(vOne.st), vOtherKey, true, "WrappingChanged", 0, 0, ""},
+		{"vault: the new key under an older version", remoteCluster(), ptr(vRewrappedOne.st), vOlderNew, true, "WrappingChanged", 0, 0, ""},
+		{"vault: a record from before per-key versions", remoteCluster(), &vNoVersions, vStaged, true, "WrappingChanged", 0, 0, ""},
+		{"vault: a record from before per-key versions, a key under no version", remoteCluster(), &vNoVersions, vUntagged, true, "WrappingChanged", 0, 0, ""},
+		// A value names one file (#1995): the one named for the older file
+		// put back lets that file in, and no other wrapping of the same keys
+		// that took its place in the Secret before the annotation came.
+		{"vault: the older file put back, named", annotated(name(&vRewrapped.st, vStaged)), ptr(vRewrapped.st), vStaged, true, "", 2, 0, "DataRingOverride"},
+		{"vault: the value named for the older file, on another wrapping", annotated(name(&vRewrapped.st, vStaged)), ptr(vRewrapped.st), vElsewhere, true, "WrappingChanged", 0, 0, ""},
+		{"vault: the value named for the older file, on another wrapping, named", annotated(name(&vRewrapped.st, vElsewhere)), ptr(vRewrapped.st), vElsewhere, true, "", 2, 0, "DataRingOverride"},
 	} {
-		next, events, f := decideRing(tc.c, tc.rec, tc.cur, tc.started)
+		next, events, f := decideRing(tc.c, tc.rec, tc.cur.st, tc.cur.wrapping, tc.started)
 		if tc.reason != "" {
 			if f == nil || f.reason != tc.reason {
 				t.Errorf("%s: refusal %v, want %s", tc.name, f, tc.reason)
@@ -311,45 +358,58 @@ func TestDecideRing(t *testing.T) {
 	}
 
 	// The record keeps the ring's own name and the keys that left.
-	next, _, _ := decideRing(remoteCluster(), ptr(promoted), st(ringFile("", testKey{1, "current", 2})), true)
-	if next.Fingerprint != one.Fingerprint || len(next.Keys) != 2 || next.Keys[0].State != "retired" {
+	next, _, _ := decideRing(remoteCluster(), ptr(promoted.st), at(ringFile("", testKey{1, "current", 2})).st, "", true)
+	if next.Fingerprint != one.st.Fingerprint || len(next.Keys) != 2 || next.Keys[0].State != "retired" {
 		t.Fatalf("a retire by leaving key 0 out: %+v", next)
+	}
+	// The record keeps each key's version, and a record from before them
+	// gets them from the file it already holds.
+	next, _, _ = decideRing(remoteCluster(), ptr(vOne.st), vStaged.st, vStaged.wrapping, true)
+	if next.Keys[0].Version != "vault:v1" || next.Keys[1].Version != "vault:v2" || next.WrappingKey != "vault transit/data-ring [vault:v1 vault:v2]" {
+		t.Fatalf("a Vault stage's record: %+v", next)
+	}
+	if next, _, f := decideRing(remoteCluster(), &vNoVersions, vOne.st, vOne.wrapping, true); f != nil || next.Keys[0].Version != "vault:v1" {
+		t.Fatalf("a record from before per-key versions, same file: %+v, %v", next, f)
 	}
 	// An override is recorded once used, and kept with or without its
 	// annotation (#1966 review R3-P3-1): it is what makes every later
 	// value differ from it.
-	v := acceptName(&promoted, one)
-	next, _, _ = decideRing(annotated(v), ptr(promoted), one, true)
+	v := name(&promoted.st, one)
+	next, _, _ = decideRing(annotated(v), ptr(promoted.st), one.st, one.wrapping, true)
 	if next.AcceptedOverride != v {
 		t.Fatalf("override not recorded: %+v", next)
 	}
-	if next, _, _ = decideRing(remoteCluster(), &next, one, true); next.AcceptedOverride != v {
+	if next, _, _ = decideRing(remoteCluster(), &next, one.st, one.wrapping, true); next.AcceptedOverride != v {
 		t.Fatalf("override dropped with its annotation: %+v", next)
 	}
 	// Back at promoted by a later step, the used value still lets nothing
 	// in, and the next value differs from it.
-	back := promoted
+	back := promoted.st
 	back.AcceptedOverride = v
-	if _, _, f := decideRing(annotated(v), &back, one, true); f == nil || f.reason != "RingChanged" {
+	if _, _, f := decideRing(annotated(v), &back, one.st, one.wrapping, true); f == nil || f.reason != "RingChanged" {
 		t.Fatalf("a used value, back at the state it moved from: %v", f)
 	}
-	if acceptName(&back, one) == v || acceptName(&staged, one) == v || acceptName(nil, one) == v {
+	if name(&back, one) == v || name(&staged.st, one) == v || name(nil, one) == v {
 		t.Fatal("two moves share one value")
 	}
+	// The same keys under another wrapping name another value (#1995).
+	if name(&vRewrapped.st, vStaged) == name(&vRewrapped.st, vElsewhere) {
+		t.Fatal("two wrappings of the same keys share one value")
+	}
 	// The refusal says what to set.
-	_, _, f := decideRing(annotated(v), ptr(used), one, true)
-	if f == nil || !strings.Contains(f.why, AnnotationAcceptDataRing+`: "`+acceptName(&used, one)+`"`) ||
+	_, _, f := decideRing(annotated(v), ptr(used), one.st, one.wrapping, true)
+	if f == nil || !strings.Contains(f.why, AnnotationAcceptDataRing+`: "`+name(&used, one)+`"`) ||
 		!strings.Contains(f.why, "goes back from key 1 to key 0") {
 		t.Fatalf("refusal = %v", f)
 	}
 	// WrappingChanged names its ways out, and not rewrapGeneration as one
 	// (#1966 review R3-P3-6): a rewrap rewraps the nodes' file, not this.
-	_, _, f = decideRing(remoteCluster(), ptr(promoted), rewrapped, true)
-	if f == nil || !strings.Contains(f.why, "Put back the file the operator wrote") || !strings.Contains(f.why, "Vault transit rotate") ||
-		!strings.Contains(f.why, AnnotationAcceptDataRing+`: "`+acceptName(&promoted, rewrapped)+`"`) || strings.Contains(f.why, "or raise rewrapGeneration") {
+	_, _, f = decideRing(remoteCluster(), ptr(promoted.st), rewrapped.st, rewrapped.wrapping, true)
+	if f == nil || !strings.Contains(f.why, "Put back the file the operator wrote") || !strings.Contains(f.why, "if this file is right, let it in") ||
+		!strings.Contains(f.why, AnnotationAcceptDataRing+`: "`+name(&promoted.st, rewrapped)+`"`) || strings.Contains(f.why, "or raise rewrapGeneration") {
 		t.Fatalf("WrappingChanged = %v", f)
 	}
-	if _, _, f := decideRing(remoteCluster(), &v1.DataRingStatus{Kind: ringInsecure}, one, true); f == nil || !strings.Contains(f.why, "lab's plain data ring (fingerprint not recorded)") {
+	if _, _, f := decideRing(remoteCluster(), &v1.DataRingStatus{Kind: ringInsecure}, one.st, one.wrapping, true); f == nil || !strings.Contains(f.why, "lab's plain data ring (fingerprint not recorded)") {
 		t.Fatalf("message = %v", f)
 	}
 }

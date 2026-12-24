@@ -118,6 +118,13 @@ type Key struct {
 	ID    uint32
 	State string
 	Check []byte
+	// Version is the key-store version this key's wrapped bytes are under
+	// (KeyVersion): "" for a retired key and for an untagged one. Which
+	// key is under which version is what tells a Vault rotation step
+	// (only new keys under a newer version) from an older file put back
+	// (a key the record has under another version) (#1993). KeySetName
+	// leaves it out: a rewrap keeps the keys and changes their versions.
+	Version string
 }
 
 // Identity is what a wrapped ring file says about itself.
@@ -166,7 +173,9 @@ type entry struct {
 }
 
 // file has every field pkg/secrets' WrappedKeyFile has, with the same
-// types, so a file one of them reads the other reads too.
+// types, so a file one of them reads the other reads too, except
+// wrapped_under (the AWS KMS key a key is under, #1994): only sandboxd's
+// sweep reads it, and JSON leaves it out here as it does in older builds.
 type file struct {
 	Format                int     `json:"format"`
 	Provider              string  `json:"provider"`
@@ -216,7 +225,11 @@ func Parse(raw []byte) (Identity, error) {
 	wrapping := sha256.New()
 	wrapping.Write([]byte(wrappingLabel))
 	for _, e := range entries {
-		id.Keys = append(id.Keys, Key{ID: e.ID, State: e.State, Check: append([]byte(nil), e.Check...)})
+		k := Key{ID: e.ID, State: e.State, Check: append([]byte(nil), e.Check...)}
+		if e.State != StateRetired {
+			k.Version = KeyVersion(e.Wrapped)
+		}
+		id.Keys = append(id.Keys, k)
 		if e.State == StateRetired {
 			continue
 		}

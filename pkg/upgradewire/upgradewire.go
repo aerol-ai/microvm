@@ -51,6 +51,13 @@ const (
 	ClusterUpgradeSigningPath             = "/v1/cluster/upgrade/signing"
 	ClusterUpgradeSigningStartPath        = "/v1/cluster/upgrade/signing/start"
 	ClusterUpgradeSigningEndOldTokensPath = "/v1/cluster/upgrade/signing/end-old-tokens"
+	// ClusterUpgradeOperatorPath: POST, the customer's operator on a
+	// remote cell reports its own release (OperatorVersionReport) and
+	// gets OperatorVersionReport back. The enrollment credential may call
+	// it. The leader writes the version only when it changes, so a repeat
+	// is cheap; the operator still sends it only when the rollout read's
+	// OperatorVersion is not its own.
+	ClusterUpgradeOperatorPath = "/v1/cluster/upgrade/operator"
 
 	// NodeUpgradePath is the single-node route (no cluster mode): POST
 	// starts an upgrade of this node (NodeUpgradeRequest) and answers 202
@@ -93,7 +100,37 @@ const (
 	ErrCodeFilesMissing          = "files_missing"           // source=upload but the leader lacks a file
 	ErrCodeUpgradeRunning        = "upgrade_running"         // a local upgrade already holds the node's lock
 	ErrCodeUploadQuota           = "upload_quota"            // the node holds MaxUploadTotalBytes of uploads already
+	ErrCodeClusterVersion        = "cluster_version"         // the active cluster version is below what the request needs
+	ErrCodeOperatorSkew          = "operator_skew"           // the customer's operator is too old for the target, or its version is unknown
 )
+
+// Scopes of a rollout: which nodes it moves. A managed cell upgrades its
+// servers first and the customer's data plane later, in its own window
+// (plans/managed-sandbox-plane.md Phase 7 item 1, R1): two rollouts, one
+// per half, so a rollback of either half never moves the other.
+const (
+	// ScopeAll ("") moves every node of the cluster, as every rollout did
+	// before scopes.
+	ScopeAll = ""
+	// ScopeServers moves the server tier only. Its finalize leaves the
+	// active cluster version where the data plane holds it (the version
+	// floor), and the servers may run ahead of a pinned data plane, as
+	// far as the target's upgrade_from_min allows (the pin: up to 2
+	// releases that change cluster state).
+	ScopeServers = "servers"
+	// ScopeDataPlane moves the workers and ingress nodes only, up to the
+	// release the servers run.
+	ScopeDataPlane = "data-plane"
+)
+
+// ScopeFSMOpsVersion is the active cluster version (its FSM op number)
+// from which a leader takes a scope. Below it, a leader with scopes
+// refuses one (ErrCodeClusterVersion), but a leader from before scopes
+// drops the field and moves every node. So a caller that must not move
+// the data plane reads the version first (ServerSigningStatus) and sends
+// no scope below it. internal/cluster's rolloutScopeFSMOpsVersion is the
+// same number, and a test there keeps the two equal.
+const ScopeFSMOpsVersion = 32
 
 // ErrorResponse is the body of every refusal on these routes.
 type ErrorResponse struct {
@@ -157,6 +194,28 @@ type ApplyRequest struct {
 	// them. A field of their own for the reason FirecrackerFiles has one:
 	// a leader or node from before them ignores it.
 	SignedChecksums map[string]string `json:"signed_checksums,omitempty"`
+	// Scope is ScopeAll, ScopeServers or ScopeDataPlane. A leader from
+	// before scopes ignores the field and moves every node, so a caller
+	// that must not move the data plane reads Scope back from the answer.
+	Scope string `json:"scope,omitempty"`
+	// UpgradeFromMin is the target's upgrade_from_min, from its
+	// release.json: the oldest release its servers run beside. A
+	// ScopeServers rollout must carry it, and the leader refuses one while
+	// a data-plane node runs an older release. The leader holds no
+	// release.json for an images rollout (Kubernetes), so this copy is
+	// the only floor it has; a request without it is refused, so a caller
+	// that never learned the floor cannot leave the data plane below it.
+	// Other scopes take none: it would be checked nowhere.
+	UpgradeFromMin string `json:"upgrade_from_min,omitempty"`
+}
+
+// CheckScope accepts the three scopes and nothing else.
+func CheckScope(scope string) error {
+	switch scope {
+	case ScopeAll, ScopeServers, ScopeDataPlane:
+		return nil
+	}
+	return fmt.Errorf("scope: %q is not %q, %q or empty", scope, ScopeServers, ScopeDataPlane)
 }
 
 // CheckSignedChecksums checks a SignedChecksums map: empty, or exactly
@@ -312,8 +371,23 @@ type Rollout struct {
 	// operator adds while the rollout runs (cluster version 29 and up).
 	// When false, it keeps only the cordons that were on when the rollout
 	// began, and takes off one added later when it is done with the node.
-	KeepsOperatorCordons bool          `json:"keeps_operator_cordons,omitempty"`
-	Nodes                []RolloutNode `json:"nodes"`
+	KeepsOperatorCordons bool `json:"keeps_operator_cordons,omitempty"`
+	// Scope is the nodes the rollout moves: ScopeAll, or ScopeServers.
+	Scope string `json:"scope,omitempty"`
+	// OperatorVersion is the release the customer's operator last
+	// reported on ClusterUpgradeOperatorPath; empty when none did. A
+	// customer's operator that reads another value reports its own.
+	OperatorVersion string        `json:"operator_version,omitempty"`
+	Nodes           []RolloutNode `json:"nodes"`
+}
+
+// OperatorVersionReport is ClusterUpgradeOperatorPath's body and answer:
+// the release of the customer's operator, as its build stamps it
+// (internal/version), for example v0.8.0. Changed is true in the answer
+// when this report moved the cell's record.
+type OperatorVersionReport struct {
+	Version string `json:"version"`
+	Changed bool   `json:"changed,omitempty"`
 }
 
 // ServerSigningStatus is ClusterUpgradeSigningPath's answer.

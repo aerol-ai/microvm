@@ -1049,6 +1049,28 @@ groups:
           description: "{{ $labels.aerolvm_cluster }}: {{ $value }} server(s) in a cell with remote workers do not set SB_CLUSTER_LINK_LISTEN. While one of them leads, no worker behind the link fails over. Set SB_CLUSTER_LINK_LISTEN on every server."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlinkserversmissing"
 
+  # A remote-mode node's link to its control cell (plans/managed-sandbox-
+  # plane.md Phase 7 item 8). aerolvm_cluster_cell_link_up{key=<cell>} is 1
+  # while the link is up: on a gateway, it holds a session to the cell and
+  # knows its leader; on a worker, the leader answered within
+  # SB_READY_LEADER_GRACE. Flat clusters and the cell's own servers do not
+  # report it, so the rule is quiet there. One alert per node, so a full
+  # cut fires on every node and a partial one names the node that lost it.
+  # The chart has its own two rules, per data plane and per gateway.
+  - name: sandboxd.cell-link
+    interval: 30s
+    rules:
+      - alert: SandboxdCellLinkDown
+        expr: aerolvm_cluster_cell_link_up == 0
+        for: 5m
+        labels:
+          severity: critical
+          component: byoc
+        annotations:
+          summary: "A node has not reached its control cell for 5 minutes"
+          description: "{{ $labels.instance }} has had no link to control cell {{ $labels.key }} for 5 minutes. Sandboxes keep running, but calls that need the cell answer 503 orchestrator_unreachable with Retry-After until the link is back. API tokens keep working up to SB_IDENTITY_MAX_STALE (6 hours by default on a remote-mode node) into the cut."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdcelllinkdown"
+
   - name: sandboxd.remote-mcp
     interval: 30s
     rules:
@@ -1386,6 +1408,23 @@ groups:
           summary: "servers do not sign sandbox tokens yet, though every server could"
           description: "Nodes still sign sandbox tokens with the shared server key. `aerolvm upgrade signing` names the members that hold it back. Upgrade or delete them, or start server signing anyway (`aerolvm upgrade signing start`)."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#server-signing-held"
+
+      # The leader refused a data-plane rollout, or one of every node, for
+      # the customer's operator (internal/cluster operator_skew.go): it is
+      # more than one minor release behind the target, or on a cell with
+      # an enrollment credential it never reported its version. The wave
+      # waits for the customer's chart upgrade. Only the leader counts, so
+      # sum() over the servers. Servers-only rollouts are never refused.
+      - alert: SandboxdRolloutOperatorTooOld
+        expr: sum(increase(aerolvm_rollout_operator_skew_refusals_total[1h])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: rollout
+        annotations:
+          summary: "a rollout waits for the customer to upgrade the AerolVM chart"
+          description: "The leader refused a rollout of the data plane because the customer's operator is more than one minor release behind the target, or has not reported its version. The refusal's hint names the chart upgrade the customer runs (or the EKS stack update). The operator reports its new version by itself; then start the rollout again."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#operator-too-old"
 
   # The root helper (aerolvm-rootd, plans/security-gaps-m1-m4.md §3.3, eng
   # review D9). sandboxd counts every call the helper or its containerd

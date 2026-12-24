@@ -415,6 +415,27 @@ func (c *Client) Rollout(ctx context.Context) (*upgradewire.Rollout, error) {
 	return &out, nil
 }
 
+// ActiveFSMOpsVersion reads the cell's active cluster version, as its FSM
+// op number. It asks the server-signing status, which a leader answers
+// whether or not the cell ever had a rollout (GET ClusterUpgradePath is a
+// 404 until the first one). A leader before v0.7.7 has no such route.
+func (c *Client) ActiveFSMOpsVersion(ctx context.Context) (int, error) {
+	var out upgradewire.ServerSigningStatus
+	if err := c.do(ctx, http.MethodGet, upgradewire.ClusterUpgradeSigningPath, nil, &out); err != nil {
+		return 0, err
+	}
+	return out.ActiveFSMOpsVersion, nil
+}
+
+// ReportOperatorVersion tells a remote cell the release this operator runs
+// (upgradewire.ClusterUpgradeOperatorPath). The cell refuses a data-plane
+// rollout too far past it. A cell from before the route answers 404.
+func (c *Client) ReportOperatorVersion(ctx context.Context, version string) (upgradewire.OperatorVersionReport, error) {
+	var out upgradewire.OperatorVersionReport
+	err := c.do(ctx, http.MethodPost, upgradewire.ClusterUpgradeOperatorPath, upgradewire.OperatorVersionReport{Version: version}, &out)
+	return out, err
+}
+
 // operatorDriver marks a call the Kubernetes-managed leader accepts (C13).
 const operatorDriver = "?driver=operator"
 

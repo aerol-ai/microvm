@@ -80,6 +80,10 @@ type IngressRouting struct {
 	opts        IngressRoutingOptions
 	indexSynced chan struct{}
 	stop        context.CancelFunc
+	// l4Route: Caddy has the plugin's layer4 handler, so the SNI route asks
+	// the responder itself. Decided once, at the probe, so Commit writes the
+	// route shape the probe proved.
+	l4Route bool
 }
 
 // Stop ends the responder, the index watcher and the redirect listener.
@@ -109,6 +113,13 @@ func (s *Service) StartIngressProxyRouting(ctx context.Context, opts IngressRout
 	}
 	if opts.ProbeTimeout <= 0 {
 		opts.ProbeTimeout = 60 * time.Second
+	}
+	// Before the responder answers anything: a Caddy that kept running
+	// across this restart may hold the owner route an older sandboxd wrote,
+	// which asks names this responder answers for another route. Commit
+	// would rewrite it only after the probes and the boot reconcile.
+	if _, err := s.caddy.RefreshStaticSandboxRoute(ctx, opts.Static); err != nil {
+		return nil, fmt.Errorf("bring the owner's static route up to date before the route responder starts: %w", err)
 	}
 
 	rctx, cancel := context.WithCancel(ctx)
@@ -150,23 +161,36 @@ func (s *Service) StartIngressProxyRouting(ctx context.Context, opts IngressRout
 	systemServed := served
 	if s.cfg.RouteDNSLinkAddr != "" {
 		systemServed = serveRouteResponder(rctx, responder, s.cfg.RouteDNSLinkAddr, opts.ProbeTimeout)
-	} else if r.Ingress != nil {
-		s.logger.Warn("ingress proxy routing: no SB_ROUTE_DNS_LINK_ADDR; if systemd-resolved routes *.rt.internal to the loopback responder, its link-pinned UDP queries are dropped and lookups stall for about 20s every few minutes (new connections then fail). Re-run install.sh --ingress-proxy-routing",
-			"route_dns_addr", s.cfg.RouteDNSAddr)
 	}
 
 	fail := func(err error) (*IngressRouting, error) {
 		cancel()
 		return nil, err
 	}
-	// The owner's static route asks the responder directly; the ingress
-	// dials through the system resolver, which must route the zone here.
-	if err := waitRouteProbe(rctx, directResolver(s.cfg.RouteDNSAddr), opts.ProbeTimeout, served); err != nil {
+	// The owner's static route asks the responder directly.
+	direct := directResolver(s.cfg.RouteDNSAddr)
+	if err := waitRouteProbe(rctx, func(ctx context.Context) error { return checkRouteResolver(ctx, direct) }, opts.ProbeTimeout, served); err != nil {
 		return fail(fmt.Errorf("route responder on %s: %w", s.cfg.RouteDNSAddr, err))
 	}
 	if r.Ingress != nil {
-		if err := waitRouteProbe(rctx, opts.SystemResolver, opts.ProbeTimeout, systemServed); err != nil {
-			return fail(err)
+		// The SNI route's dial. With the plugin's layer4 handler Caddy asks
+		// the responder itself (#1997), as the owner route does. Without
+		// it, the system resolver must route the zone here, which only
+		// install.sh sets up: a Kubernetes pod never has it. Caddy is asked
+		// on every try, so one that comes up late still counts.
+		ingressDial := func(ctx context.Context) error {
+			if s.caddy.HasL4Route(ctx) {
+				r.l4Route = true
+				return nil
+			}
+			return checkRouteResolver(ctx, opts.SystemResolver)
+		}
+		if err := waitRouteProbe(rctx, ingressDial, opts.ProbeTimeout, systemServed); err != nil {
+			return fail(fmt.Errorf("%w; or run the release Caddy, whose %s plugin asks the responder itself", err, caddyRouteLookup))
+		}
+		if !r.l4Route && s.cfg.RouteDNSLinkAddr == "" {
+			s.logger.Warn("ingress proxy routing: no SB_ROUTE_DNS_LINK_ADDR; if systemd-resolved routes *.rt.internal to the loopback responder, its link-pinned UDP queries are dropped and lookups stall for about 20s every few minutes (new connections then fail). Re-run install.sh --ingress-proxy-routing",
+				"route_dns_addr", s.cfg.RouteDNSAddr)
 		}
 		var once sync.Once
 		if !s.watchIngressRouteIndex(rctx, r.Ingress, func() { once.Do(func() { close(r.indexSynced) }) }) {
@@ -189,8 +213,23 @@ func (s *Service) StartIngressProxyRouting(ctx context.Context, opts IngressRout
 	s.setRouteWriter(w)
 	s.logger.Info("ingress proxy routing engaged",
 		"route_dns_addr", s.cfg.RouteDNSAddr, "route_dns_link_addr", s.cfg.RouteDNSLinkAddr,
-		"ingress_index", r.Ingress != nil, "redirect_port", w.redirectPort)
+		"ingress_index", r.Ingress != nil, "ingress_dial", r.ingressDial(), "redirect_port", w.redirectPort)
 	return r, nil
+}
+
+// caddyRouteLookup names the plugin in logs.
+const caddyRouteLookup = "aerolvm_route"
+
+// ingressDial names how the SNI route finds the owner, for the logs.
+func (r *IngressRouting) ingressDial() string {
+	switch {
+	case r.Ingress == nil:
+		return "none"
+	case r.l4Route:
+		return caddyRouteLookup
+	default:
+		return "system_resolver"
+	}
 }
 
 // CommitIngressProxyRouting removes what the static routes replace, in one
@@ -222,6 +261,10 @@ func (s *Service) CommitIngressProxyRouting(ctx context.Context, r *IngressRouti
 	// batch: a route naming a module this Caddy lacks would fail the load.
 	static := r.opts.Static
 	static.RouteUpstream = s.caddy.HasRouteUpstream(ctx)
+	// Not asked again: Start proved the system resolver path only when
+	// Caddy lacked the handler. A Caddy that lost it since fails the load,
+	// and the node rolls back to per-sandbox routes.
+	static.L4Route = r.l4Route
 	removed := 0
 	err := s.caddy.Batch(ctx, func() error {
 		if err := s.caddy.EnsureStaticSandboxRoute(ctx, static); err != nil {
@@ -251,14 +294,14 @@ func (s *Service) CommitIngressProxyRouting(ctx context.Context, r *IngressRouti
 			"owner_reasserted", ownerReasserted, "ingress_reasserted", ingressReasserted)
 	}
 	if static.RouteUpstream {
-		s.logger.Info("ingress proxy routing committed", "caddy_entries_removed", removed, "route_lookup", "aerolvm_route")
+		s.logger.Info("ingress proxy routing committed", "caddy_entries_removed", removed, "route_lookup", caddyRouteLookup, "ingress_dial", r.ingressDial())
 	} else {
 		// A Caddy without the plugin (from Caddy's build service, which
 		// install.sh uses only with --allow-unpatched-caddy):
 		// routing works, but past 100 active hosts every request queues
 		// on Caddy's one lookup lock.
 		s.logger.Warn("ingress proxy routing committed with Caddy's stock lookup; install the release Caddy for the aerolvm_route plugin",
-			"caddy_entries_removed", removed, "route_lookup", "a")
+			"caddy_entries_removed", removed, "route_lookup", "a", "ingress_dial", r.ingressDial())
 	}
 	return nil
 }
@@ -340,9 +383,9 @@ func directResolver(addr string) *net.Resolver {
 	}
 }
 
-// waitRouteProbe retries checkRouteResolver until it passes, the timeout
-// ends, or the responder stops serving.
-func waitRouteProbe(ctx context.Context, resolver *net.Resolver, timeout time.Duration, served <-chan error) error {
+// waitRouteProbe retries probe until it passes, the timeout ends, or the
+// responder stops serving.
+func waitRouteProbe(ctx context.Context, probe func(context.Context) error, timeout time.Duration, served <-chan error) error {
 	deadline := time.Now().Add(timeout)
 	for {
 		// Each probe gets what is left of the timeout, at most 2s; once
@@ -350,7 +393,7 @@ func waitRouteProbe(ctx context.Context, resolver *net.Resolver, timeout time.Du
 		// ends), so a probe never runs past ProbeTimeout.
 		attempt := min(2*time.Second, max(time.Until(deadline), 0))
 		pctx, cancel := context.WithTimeout(ctx, attempt)
-		err := checkRouteResolver(pctx, resolver)
+		err := probe(pctx)
 		cancel()
 		if err == nil {
 			return nil
