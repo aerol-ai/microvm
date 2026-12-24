@@ -244,6 +244,7 @@ func TestSnapshotNameCreatePinnedToHomeRunsThere(t *testing.T) {
 			req := models.CreateSandboxRequest{Image: name}
 			arrived := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil).WithContext(tenantCtx(tc.caller))
 			arrived.Header.Set(HeaderTarget, "node-b")
+			arrived.Header.Set(cluster.HeaderForwarded, "1")
 			w := httptest.NewRecorder()
 			decision, ok := Prepare(w, arrived, homeSvc, req, nil, PrepareOptions{})
 			if len(home.lookups) != 0 || home.forwards != 0 {

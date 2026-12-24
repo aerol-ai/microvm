@@ -178,7 +178,7 @@ const bearerSubprotocol = "sandbox.bearer"
 
 // hostToolboxRequest is the caller's request as an in-process toolbox host
 // (WASM, isolate) must see it: the sandbox's own toolbox token in place of
-// the caller's credential, as the container path's Director sets it. The
+// the caller's credential, as the container path's proxy sets it. The
 // host checks that token on every route, so passing the caller's PAT on
 // made every authenticated /v1 toolbox call answer 401. sandboxd has
 // already authenticated and authorized the caller by the time it gets here.

@@ -364,16 +364,20 @@ type Service struct {
 	// templateResaves holds a flag per template whose snapshot a re-save
 	// is queued for or running (template_format.go). templateResaveMu
 	// guards the queue of those re-saves, the one its worker is saving
-	// (templateResaveSaving), when each of those was queued
-	// (templateResaveSince) and whether the worker runs
+	// (templateResaveSaving), when the worker took that one
+	// (templateResaveSavingSince, zero once that save ends), a number per
+	// save (templateResaveSaveSeq), whether that save has run past its time
+	// limit (templateResaveStuck) and whether the worker runs
 	// (queueTemplateResave).
-	templateFormats       TemplateSnapshotFormats
-	templateResaves       sync.Map
-	templateResaveMu      sync.Mutex
-	templateResaveQueue   []string
-	templateResaveSaving  string
-	templateResaveSince   map[string]time.Time
-	templateResaveRunning bool
+	templateFormats           TemplateSnapshotFormats
+	templateResaves           sync.Map
+	templateResaveMu          sync.Mutex
+	templateResaveQueue       []string
+	templateResaveSaving      string
+	templateResaveSavingSince time.Time
+	templateResaveSaveSeq     uint64
+	templateResaveStuck       bool
+	templateResaveRunning     bool
 	// templateRecreateWarned holds the id of each template this process has
 	// already warned needs creating again (template_recreate.go): one
 	// warning per template per start, however often templates are listed.
@@ -382,12 +386,21 @@ type Service struct {
 	// recreate at a time (countTemplatesNeedingRecreate), so the last count
 	// to set the gauge is also the one that read the newest state.
 	templateRecreateCountMu sync.Mutex
+	// templateRecreateListMu guards templateRecreateListNext, the count
+	// that GET /v1/templates calls join while it has not started
+	// (ListTemplatesCountingRecreate).
+	templateRecreateListMu   sync.Mutex
+	templateRecreateListNext *templateRecreateList
 	// testAfterRecreateCountPending runs in countTemplatesNeedingRecreate
 	// after it reads the pending re-saves and before it lists the
 	// templates, so a test can end a re-save between the two. Nil in
 	// production.
 	testAfterRecreateCountPending func()
-	testAuditFetcher              cluster.AuditPeerFetcher
+	// testOnRecreateListJoin runs in ListTemplatesCountingRecreate once the
+	// call has joined or started a count, so a test can tell every call
+	// joined before it lets a count go on. Nil in production.
+	testOnRecreateListJoin func()
+	testAuditFetcher       cluster.AuditPeerFetcher
 	// nodeRetirements caches the operator storage-destruction attestations
 	// consulted by the delete-outbox pass. See node_storage_retirement.go.
 	nodeRetirementMu sync.Mutex
@@ -2433,8 +2446,8 @@ func (s *Service) validateCreateMounts(ctx context.Context, mounts []models.Moun
 	// A rebuild on a node that never had the sandbox has no host powers;
 	// its mounts are the owner's platform volumes, rebuilt from this node's
 	// configuration (rebuildSpecWithoutHostPowers), and nothing else.
-	if !hostCapable(ctx) && len(mounts) > 0 && !isRebuiltSpec(ctx) {
-		return models.ErrMountOperatorOnly
+	if err := refuseRawMounts(ctx, mounts); err != nil {
+		return err
 	}
 	for i := range mounts {
 		if err := mounts[i].Validate(s.cfg.ToolboxMountPath); err != nil {
@@ -2472,6 +2485,29 @@ func (s *Service) validateCreateMounts(ctx context.Context, mounts []models.Moun
 		return s.mounts.Available()
 	}
 	return nil
+}
+
+// refuseRawMounts is the raw-mount host power: a caller that is not
+// host-capable may name no raw mount (validateCreateMounts says why). A
+// rebuild's mounts are its owner's platform volumes, rebuilt here.
+func refuseRawMounts(ctx context.Context, mounts []models.MountSpec) error {
+	if !hostCapable(ctx) && len(mounts) > 0 && !isRebuiltSpec(ctx) {
+		return models.ErrMountOperatorOnly
+	}
+	return nil
+}
+
+// CheckCreateHostPowers is the cluster router's check of a create's host
+// powers, against the caller it authenticated, before it reserves and
+// forwards. It covers raw mounts, the one host-capable create input no
+// check at intake covered: the server that takes a create proves its custom
+// domains (BindCreateCustomDomains), and intake refuses file:// bundle refs
+// (ValidateClusterIsolateBundleRef) and images read off the host
+// (requireRegistryImage). The node that runs the create asks again
+// (validateCreateMounts), so the answer never rests on one node's view of
+// the caller.
+func CheckCreateHostPowers(ctx context.Context, req models.CreateSandboxRequest) error {
+	return refuseRawMounts(ctx, req.Mounts)
 }
 
 func validateUniqueMountTargets(mounts []models.MountSpec) error {
