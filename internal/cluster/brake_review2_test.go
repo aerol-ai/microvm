@@ -22,6 +22,8 @@ import (
 // its grace, never before.
 func TestOneAnswerForAlive(t *testing.T) {
 	b := newBrakeCell(t, 1, true, func(cfg *config.Config) { cfg.ClusterDeadOwnerGrace = 120 * time.Second })
+	// Another worker's long lease sets that worker's wait, not w-1's.
+	b.c.capacityLeases.setReportedUnmarked("w-big", leaseSnapshot(10*time.Minute), time.Now())
 	reports := map[string][]string{"gw-1": {"gw-1", "w-1"}}
 	b.settle(reports)
 	refreshView(t, b)

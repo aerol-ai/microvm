@@ -510,6 +510,16 @@ func TestLinkRemoteCell(t *testing.T) {
 	if m, _ := orch.LookupMember("w-1"); m.InternalURL != linkInternalURL("w-1") {
 		t.Fatalf("w-1 at %q", m.InternalURL)
 	}
+	// The witness hears of each new session (a reconnect settles again)
+	// and of the gateways the operator removed (no longer namers).
+	if orch.link.server.cfg.OnLink == nil || orch.link.witness.removed == nil {
+		t.Fatal("the witness is not told of new sessions or removed gateways")
+	}
+	orch.gone.markGone("gw-9", time.Now())
+	if !orch.link.witness.removed("gw-9") || orch.link.witness.removed("gw-1") {
+		t.Fatal("the witness's removed check does not read the gone marks")
+	}
+	orch.gone.forget("gw-9")
 
 	// The worker learns the orchestrator from the gateway's entry, and its
 	// calls reach orch-1 as itself.
