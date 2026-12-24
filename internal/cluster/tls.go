@@ -520,17 +520,23 @@ func ClientForPeer(base *http.Client, expectedNodeID string) *http.Client {
 		}
 		return fmt.Errorf("cluster tls: peer node id mismatch: want node:%s", want)
 	}
-	cloned := tr.Clone()
-	cloned.TLSClientConfig = tlsCfg
-	// A tracked transport (role pins) dials TLS itself with its own config,
-	// which the clone just changed: re-point the clone's dial at it.
-	if tr.DialTLSContext != nil {
-		trackClone(tr, cloned)
-	}
 	return &http.Client{
-		Transport:     cloned,
+		Transport:     peerTransport(tr, tlsCfg),
 		CheckRedirect: base.CheckRedirect,
 		Jar:           base.Jar,
 		Timeout:       base.Timeout,
 	}
+}
+
+// peerTransport is tr cloned with cfg as its TLS config. Every clone of a
+// peer transport goes through here: a tracked transport (role pins) dials
+// TLS itself with its own config, so a clone that kept the copied dial
+// would dial with tr's config and skip cfg's checks (4h review F1).
+func peerTransport(tr *http.Transport, cfg *tls.Config) *http.Transport {
+	cloned := tr.Clone()
+	cloned.TLSClientConfig = cfg
+	if tr.DialTLSContext != nil {
+		trackClone(tr, cloned)
+	}
+	return cloned
 }

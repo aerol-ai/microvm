@@ -1,10 +1,13 @@
 package cluster
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"testing"
@@ -304,4 +307,71 @@ func TestPinnedRecordChainsLanes(t *testing.T) {
 	w.writePins(t, pins, cas(w.aerol), cas(newPinCA(t, "another data plane", w.root)))
 	orch.currentPins()
 	linkWait(t, "every lane closed", func() bool { return linkLaneCount(srv.reg, "gw-1") == 0 })
+}
+
+// TestCAPinsSwapClosesLinkCallStreams: a worker behind a gateway calls
+// the orchestrator's internal server through the link (a call stream,
+// TLS end to end). That stream is tracked like the link itself: a pins
+// change that refuses the worker's CA, but not the gateway's, closes the
+// worker's stream and leaves the gateway's link up (4h review T1, R4).
+func TestCAPinsSwapClosesLinkCallStreams(t *testing.T) {
+	w := newPinWorld(t)
+	data2 := newPinCA(t, "second data plane", w.root)
+	orchPins := w.pinsPath(t, cas(w.aerol), cas(w.data, data2))
+	orch := w.node(t, w.aerol, "orch-1", JoinRoleServer, orchPins)
+	gw := w.node(t, w.data, "gw-1", JoinRoleIngress, w.pinsPath(t, cas(w.aerol), cas(w.data, data2)))
+	wkr := w.load(t, data2, "w-1", JoinRoleWorker)
+
+	is, err := startInternalServer("127.0.0.1:0", orch, func(context.Context, []byte) error { return nil }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = is.Close() })
+	srv, addr := startLinkServer(t, orch, LinkServerConfig{Handlers: map[string]LinkStreamHandler{
+		LinkStreamCall: is.linkCallHandler(),
+		LinkStreamSync: linkSyncHandler(func(string, LinkReport) {}, func() LinkInfo {
+			return LinkInfo{NodeID: "orch-1", LeaderID: "orch-1", Servers: []LinkMember{{NodeID: "orch-1", Role: JoinRoleServer}}}
+		}),
+	}})
+	cli := startLinkClient(t, gw, LinkClientConfig{Endpoints: []string{addr}, Report: func() LinkReport {
+		return LinkReport{Members: []LinkMember{{NodeID: "gw-1", Role: JoinRoleIngress}, {NodeID: "w-1", Role: JoinRoleWorker}}}
+	}})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := NewLinkEntry(ln, cli, nil)
+	t.Cleanup(func() { _ = entry.Close() })
+	linkWait(t, "linked and synced", func() bool { return srv.IsLinked("gw-1") && cli.Info().LeaderID == "orch-1" })
+
+	// The worker's call stream, kept open after one answer.
+	d := newLinkEntryDialer(func() []string { return []string{entry.Addr().String()} })
+	raw, err := d.dialServer(context.Background(), "orch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := tls.Client(raw, wkr.clientConfig())
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: orch-1\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("the worker's call through the link: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	closed := caPinClosed.Value()
+	w.writePins(t, orchPins, cas(w.aerol), cas(w.data))
+	orch.currentPins()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the worker's call stream is open after its CA left the pins: %v", err)
+	}
+	if caPinClosed.Value() == closed {
+		t.Fatal("no tracked connection was closed")
+	}
+	if !srv.IsLinked("gw-1") {
+		t.Fatal("the gateway's link was cut, but its CA is still pinned")
+	}
 }

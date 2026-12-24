@@ -171,8 +171,11 @@ Every node trusts your root, so the cluster ID stays the root's hash. On its own
 Point every node at it with `SB_CLUSTER_CA_PINS_FILE=/etc/sandboxd/ca-pins.json`. Then:
 
 - A **server** certificate must come from a CA on the `orchestrator` list. A **worker** or **gateway** (`ingress`) certificate must come from a CA on the `data_plane` list. A CA further down counts too.
-- Every node checks this on every connection to another node, in both directions: node to node calls, Raft, the link and its gateways, and joins. So the orchestrator CA cannot sign a worker or a gateway: no node takes one, no join admits one, and no gateway sends it a sandbox.
-- A join refused this way gets `403` with the reason `role_pin`.
+- Every node checks this on every connection to another node, in both directions: node to node calls, Raft, the link and its gateways, and joins.
+- A gateway or a worker that calls a worker or a gateway also checks that the certificate names that role. So a server certificate the orchestrator CA signed, with a worker's name in it, is refused too.
+- A server never counts a node as a server, or as any other role, unless the node's certificate names that role.
+- So the orchestrator CA cannot sign a worker or a gateway: no node takes one, no join admits one, and no gateway sends it a sandbox.
+- A join refused this way gets `403` with the reason `role_pin`. A node that joins by its certificate checks the other side too: the join port must show a server certificate, from a CA on the `orchestrator` list when the node has a pins file.
 
 A hash is `sha256:` and the SHA-256 of the CA's public key, the same form as the cluster ID. To get one:
 

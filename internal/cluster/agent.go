@@ -270,6 +270,9 @@ type Agent struct {
 	// the peer's certificate (ServerClientForPeer): for the calls only a
 	// server may answer, never one a member merely claims in gossip.
 	serverClients peerClientCache
+	// dataPlane binds a dial to a worker or a gateway to that role in the
+	// peer's certificate (peer_dial.go); nil without role pins.
+	dataPlane *dataPlanePeers
 	// serverProven is set once a server has proven its role to this node:
 	// from then on, servers whose certificates name no role never stand
 	// for the whole server tier (FetchSigningKeys).
@@ -376,6 +379,9 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 			Transport: tr,
 		}
 		a.mtlsProxies = newProxyCache(logger)
+		if clusterTLS.pinned() {
+			a.dataPlane = newDataPlanePeers(logger)
+		}
 		is, err := startInternalServer(cfg.ClusterInternalListenAddr, clusterTLS, a.ApplyEncoded, logger)
 		if err != nil {
 			return nil, fmt.Errorf("cluster.NewAgent: internal server: %w", err)
@@ -515,7 +521,29 @@ func (a *Agent) PeerDialMember(m Member) (*http.Client, string, error) {
 		}
 		m = own
 	}
+	if p := a.boundPeers(m.NodeID); p != nil {
+		client := p.client(a.internalClient, m.NodeID)
+		if client == nil {
+			return nil, "", ErrPeerInternalURLRequired
+		}
+		return PeerDialCached(m, a.internalClient, client)
+	}
 	return PeerDialCached(m, a.internalClient, a.ClientForPeer(m.NodeID))
+}
+
+// boundPeers is the role-bound set (dataPlanePeers) for a dial to nodeID:
+// by the role this node's own gossip gives it, never one a caller or the
+// cell names. nil without role pins, and for a member the gossip names a
+// server or does not hold, which is dialed as before.
+func (a *Agent) boundPeers(nodeID string) *roleBoundPeers {
+	if a.dataPlane == nil || a.gossip == nil {
+		return nil
+	}
+	m, ok := a.gossip.lookupMember(strings.TrimSpace(nodeID))
+	if !ok {
+		return nil
+	}
+	return a.dataPlane.forRole(m.Role)
 }
 
 func (a *Agent) invalidatePeerClient(nodeID string) {
@@ -524,6 +552,7 @@ func (a *Agent) invalidatePeerClient(nodeID string) {
 	}
 	a.peerClients.invalidate(nodeID)
 	a.serverClients.invalidate(nodeID)
+	a.dataPlane.invalidate(nodeID)
 	a.mtlsProxies.invalidate(nodeID)
 }
 
@@ -1339,6 +1368,10 @@ func (a *Agent) ForwardHTTP(target Endpoint, w http.ResponseWriter, r *http.Requ
 		target = Endpoint{NodeID: m.NodeID, InternalURL: m.InternalURL, APIURL: m.APIURL}
 	}
 	SetPeerNodeIDHeader(r, a.nodeID)
+	if p := a.boundPeers(target.NodeID); p != nil {
+		forwardHTTPWithMetrics(p.proxies, func(id string) *http.Client { return p.client(a.internalClient, id) }, target, w, r)
+		return
+	}
 	forwardHTTPWithMetrics(a.mtlsProxies, a.ClientForPeer, target, w, r)
 }
 

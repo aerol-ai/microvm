@@ -133,6 +133,32 @@ func (p *caPins) check(chains [][]*x509.Certificate) error {
 	return fmt.Errorf("%w: role %s needs a CA on the %s list", ErrCAPinRefused, role, list)
 }
 
+// JoinServerCheck is a joining node's check of the join port in
+// external-CA mode (nodejoin's join by certificate), for its TLS config's
+// VerifyConnection: the port must show a server's certificate and, with
+// pins (nil for none), one a CA on the orchestrator list signed. The TLS
+// config checks only the chain and the name, which every role's
+// certificate carries, so without this a gateway's or a worker's
+// certificate could answer a join (4h review J1).
+func JoinServerCheck(pins *config.CAPinsFile) func(tls.ConnectionState) error {
+	var p *caPins
+	if pins != nil {
+		p = newCAPins(*pins, nil)
+	}
+	return func(cs tls.ConnectionState) error {
+		if len(cs.VerifiedChains) == 0 || len(cs.VerifiedChains[0]) == 0 {
+			return errors.New("cluster tls: the join port showed no verified certificate")
+		}
+		if role := ExtractPeerRole(cs.VerifiedChains[0][0]); role != JoinRoleServer {
+			return fmt.Errorf("%w: the join port's certificate is a %q certificate", ErrPeerCertNotServer, role)
+		}
+		if p != nil {
+			return p.check(cs.VerifiedChains)
+		}
+		return nil
+	}
+}
+
 // pinRole is the label a refusal counts under.
 func pinRole(chains [][]*x509.Certificate) string {
 	if len(chains) > 0 && len(chains[0]) > 0 {

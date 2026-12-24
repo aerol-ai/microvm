@@ -203,6 +203,9 @@ func TestPinsRefuseTheStart(t *testing.T) {
 	if tr, ok := a.internalClient.Transport.(*http.Transport); !ok || tr.DialTLSContext == nil {
 		t.Fatal("the agent's peer client is not tracked")
 	}
+	if a.dataPlane == nil {
+		t.Fatal("a pinned agent does not bind its dials to workers and gateways to their roles")
+	}
 	testClusterMu.Lock()
 	defer testClusterMu.Unlock()
 	_ = a.Close()
