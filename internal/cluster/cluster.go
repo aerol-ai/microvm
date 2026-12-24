@@ -662,6 +662,8 @@ type Member struct {
 	// to its control cell ("cl"). False on every other node, and on a
 	// peer on a build that predates the field.
 	CellLinked bool `json:"cell_linked,omitempty"`
+	// LinkServer says the node serves the BYOC link ("lk"): a remote cell.
+	LinkServer bool `json:"link_server,omitempty"`
 	// Voter and Leader come from the Raft configuration and leadership, not
 	// gossip, so only a Raft server can fill them in (AnnotateRaftRoles).
 	// Both stay false for workers, ingress nodes and any member listed

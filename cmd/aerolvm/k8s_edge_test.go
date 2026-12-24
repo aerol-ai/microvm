@@ -119,6 +119,36 @@ func edgeClusterK8s(t *testing.T) *fakeK8s {
 	return f
 }
 
+// singleModeEdgeK8s is a clean single-mode install with the edge on,
+// behind a load balancer with an address.
+func singleModeEdgeK8s(t *testing.T) *fakeK8s {
+	f := goodK8s()
+	f.pods = strings.Replace(k8sGoodPods, `{"name":"SB_ROUTE_DNS_ADDR","value":"127.0.0.1:53053"}`,
+		`{"name":"SB_ROUTE_DNS_ADDR","value":"127.0.0.1:53053"},{"name":"SB_DOMAIN","value":"`+edgeTestDomain+`."}`, 1)
+	f.edgeSvcs = map[string]string{"aerolvm-edge": lbService("LoadBalancer", `{"ip":"203.0.113.5"}`)}
+	f.secrets = map[string]string{"aerolvm/aerolvm-edge-tls": edgeCertB64(t, time.Now().Add(80*24*time.Hour), edgeTestDomain, "*."+edgeTestDomain)}
+	f.resolver = edgeDNS{hosts: map[string][]string{edgeTestDomain: {"203.0.113.5"}, "*." + edgeTestDomain: {"203.0.113.5"}}}
+	return f
+}
+
+// A warning passes the run. The table says WARN, and the run says it
+// apart from the table, where a person or a CI log sees it, as it does a
+// skip.
+func TestK8sVerifyCommandWarns(t *testing.T) {
+	h := newHarness(t)
+	f := singleModeEdgeK8s(t)
+	orig := k8sEnvFor
+	t.Cleanup(func() { k8sEnvFor = orig })
+	k8sEnvFor = func(*app, *commonFlags, string) k8sEnv { return f.env() }
+	if code := h.run("k8s", "verify"); code != exitOK {
+		t.Fatalf("a warning exited %d: %s %s", code, h.stdout.String(), h.stderr.String())
+	}
+	want := "aerolvm: warning: " + k8sRuleEdgeChain + ": Secret aerolvm/aerolvm-edge-tls, issued by R11, does not lead to a root this machine trusts"
+	if !strings.Contains(h.stdout.String(), "WARN") || !strings.Contains(h.stderr.String(), want) || strings.Contains(h.stderr.String(), "not checked") {
+		t.Fatalf("stdout %q\nstderr %q\nwant %q", h.stdout.String(), h.stderr.String(), want)
+	}
+}
+
 const edgeTestFull = "d420c923-bbd7-4056-ab64-c3ca54c9b3cf.auth.acme-dns.example"
 
 // The edge rules (ER15), each way the records, the load balancer and the
@@ -132,6 +162,7 @@ func TestK8sVerifyEdge(t *testing.T) {
 		wrap     func(k8sEnv) k8sEnv // changes the env f makes
 		dns, crt string              // "result: detail" prefixes; "" = not reported
 		chall    string              // the same for the _acme-challenge rule; "" = "pass: "
+		chain    string              // the same for the chain rule; "" = a warning, with crt
 	}{
 		{name: "records and certificate in order",
 			dns:   "pass: " + edgeTestDomain + " and *." + edgeTestDomain + " point at the edge's load balancer (CNAME " + edgeTestLB + ")",
@@ -178,14 +209,7 @@ func TestK8sVerifyEdge(t *testing.T) {
 			dns:  "pass: ", crt: "pass: ",
 			chall: "fail: Secret aerolvm-system/edge-acme-dns-login has no fulldomain"},
 		{name: "single mode, a load balancer with an address",
-			edit: func(t *testing.T, f *fakeK8s) {
-				*f = *goodK8s()
-				f.pods = strings.Replace(k8sGoodPods, `{"name":"SB_ROUTE_DNS_ADDR","value":"127.0.0.1:53053"}`,
-					`{"name":"SB_ROUTE_DNS_ADDR","value":"127.0.0.1:53053"},{"name":"SB_DOMAIN","value":"`+edgeTestDomain+`."}`, 1)
-				f.edgeSvcs = map[string]string{"aerolvm-edge": lbService("LoadBalancer", `{"ip":"203.0.113.5"}`)}
-				f.secrets = map[string]string{"aerolvm/aerolvm-edge-tls": edgeCertB64(t, time.Now().Add(80*24*time.Hour), edgeTestDomain, "*."+edgeTestDomain)}
-				f.resolver = edgeDNS{hosts: map[string][]string{edgeTestDomain: {"203.0.113.5"}, "*." + edgeTestDomain: {"203.0.113.5"}}}
-			},
+			edit: func(t *testing.T, f *fakeK8s) { *f = *singleModeEdgeK8s(t) },
 			opts: &k8sOpts,
 			dns:  "pass: " + edgeTestDomain + " and *." + edgeTestDomain + " point at the edge's load balancer (A/AAAA 203.0.113.5)",
 			crt:  "pass: Secret aerolvm/aerolvm-edge-tls, issued by R11"},
@@ -250,21 +274,25 @@ func TestK8sVerifyEdge(t *testing.T) {
 			edit: func(t *testing.T, f *fakeK8s) {
 				f.secretErrs = map[string]error{k8sWorkerNS + "/prod-edge-tls": errors.New(`Error from server (NotFound): secrets "prod-edge-tls" not found`)}
 			},
-			dns: "pass: ", crt: "fail: Secret aerolvm-workers/prod-edge-tls does not exist: the certificate was never issued"},
+			dns: "pass: ", crt: "fail: Secret aerolvm-workers/prod-edge-tls does not exist: the certificate was never issued",
+			chain: "skip: no certificate to check: Secret aerolvm-workers/prod-edge-tls does not exist"},
 		{name: "a Secret verify may not read",
 			edit: func(t *testing.T, f *fakeK8s) { f.secrets = nil },
 			dns:  "pass: ", crt: "skip: cannot read Secret aerolvm-workers/prod-edge-tls: forbidden",
+			chain: "skip: no certificate to check: cannot read Secret aerolvm-workers/prod-edge-tls: forbidden",
 			chall: "skip: cannot read Secret aerolvm-system/edge-acme-dns-login: forbidden"},
 		{name: "a tls.crt that is not a certificate",
 			edit: func(t *testing.T, f *fakeK8s) {
 				f.secrets[k8sWorkerNS+"/prod-edge-tls"] = base64.StdEncoding.EncodeToString([]byte("not a certificate"))
 			},
-			dns: "pass: ", crt: "fail: Secret aerolvm-workers/prod-edge-tls: tls.crt: no CERTIFICATE block"},
+			dns: "pass: ", crt: "fail: Secret aerolvm-workers/prod-edge-tls: tls.crt: no CERTIFICATE block",
+			chain: "skip: no certificate to check: Secret aerolvm-workers/prod-edge-tls: tls.crt: no CERTIFICATE block"},
 		{name: "an edge with no certificate mounted",
 			edit: func(t *testing.T, f *fakeK8s) {
 				f.workerPods = strings.Replace(edgeWorkers, `"name":"edge-tls"`, `"name":"other"`, 1)
 			},
-			dns: "pass: ", crt: "fail: pod prod-worker-a serves " + edgeTestDomain + " but mounts no edge-tls Secret"},
+			dns: "pass: ", crt: "fail: pod prod-worker-a serves " + edgeTestDomain + " but mounts no edge-tls Secret",
+			chain: "skip: no certificate to check: pod prod-worker-a serves "},
 		// Review of #1940, P2-1: what the edge serves is compared with the
 		// Secret when the edge answers from here.
 		{name: "the edge serves the Secret's certificate",
@@ -280,10 +308,7 @@ func TestK8sVerifyEdge(t *testing.T) {
 			dns: "pass: ", crt: "pass: Secret aerolvm-workers/prod-edge-tls, issued by R11, expires on "},
 		{name: "the edge serves the certificate before (a refused reload)",
 			edit: func(t *testing.T, f *fakeK8s) {
-				old, err := k8sLeafCert([]byte(edgeCertB64(t, soon, edgeTestDomain, "*."+edgeTestDomain)))
-				if err != nil {
-					t.Fatal(err)
-				}
+				old := leafOf(t, edgeCertB64(t, soon, edgeTestDomain, "*."+edgeTestDomain))
 				f.served = func(string, string) (*x509.Certificate, error) { return old, nil }
 			},
 			dns: "pass: ",
@@ -355,7 +380,13 @@ func TestK8sVerifyEdge(t *testing.T) {
 			case tc.dns == "skip: " && tc.chall == "":
 				chall = "skip: cannot look up _acme-challenge." + edgeTestDomain
 			}
-			for rule, want := range map[string]string{k8sRuleEdgeDNS: tc.dns, k8sRuleEdgeCert: tc.crt, k8sRuleEdgeChallenge: chall} {
+			// The fixtures' certificates are self-signed, so the chain rule
+			// warns whenever it has a certificate to check.
+			chain := tc.chain
+			if chain == "" && tc.crt != "" {
+				chain = "warn: Secret "
+			}
+			for rule, want := range map[string]string{k8sRuleEdgeDNS: tc.dns, k8sRuleEdgeCert: tc.crt, k8sRuleEdgeChain: chain, k8sRuleEdgeChallenge: chall} {
 				switch g, ok := got[rule]; {
 				case want == "" && ok:
 					t.Errorf("%s reported: %s", rule, g)
@@ -389,23 +420,26 @@ func TestK8sEdgeService(t *testing.T) {
 	}
 }
 
-func TestK8sLeafCert(t *testing.T) {
+func TestK8sCertChain(t *testing.T) {
 	good := edgeCertB64(t, time.Now().Add(time.Hour), edgeTestDomain)
 	raw, _ := base64.StdEncoding.DecodeString(good)
 	withKeyFirst := base64.StdEncoding.EncodeToString(append([]byte("-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n"), raw...))
+	badBlock := []byte("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
 	for _, tc := range []struct {
 		name, in, err string
+		certs         int
 	}{
-		{"the leaf of a chain", good + "\n", ""},
-		{"a key block before it", withKeyFirst, ""},
-		{"not base64", "%%%", "not base64"},
-		{"no certificate", base64.StdEncoding.EncodeToString([]byte("hello")), "no CERTIFICATE block"},
-		{"a bad certificate", base64.StdEncoding.EncodeToString([]byte("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")), "x509"},
+		{"a leaf and its chain", good + "\n", "", 2},
+		{"a key block before it", withKeyFirst, "", 2},
+		{"a chain certificate that does not parse is left out", base64.StdEncoding.EncodeToString(append(raw, badBlock...)), "", 2},
+		{"not base64", "%%%", "not base64", 0},
+		{"no certificate", base64.StdEncoding.EncodeToString([]byte("hello")), "no CERTIFICATE block", 0},
+		{"a bad leaf", base64.StdEncoding.EncodeToString(append(badBlock, raw...)), "x509", 0},
 	} {
-		cert, err := k8sLeafCert([]byte(tc.in))
+		certs, err := k8sCertChain([]byte(tc.in))
 		switch {
-		case tc.err == "" && (err != nil || cert.DNSNames[0] != edgeTestDomain):
-			t.Errorf("%s: %v", tc.name, err)
+		case tc.err == "" && (err != nil || len(certs) != tc.certs || certs[0].DNSNames[0] != edgeTestDomain):
+			t.Errorf("%s: %d certificates, %v", tc.name, len(certs), err)
 		case tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)):
 			t.Errorf("%s: err %v, want %q", tc.name, err, tc.err)
 		}
@@ -415,11 +449,101 @@ func TestK8sLeafCert(t *testing.T) {
 // secretLeaf is the leaf of the fixture's edge Secret.
 func secretLeaf(t *testing.T, f *fakeK8s) *x509.Certificate {
 	t.Helper()
-	leaf, err := k8sLeafCert([]byte(f.secrets[k8sWorkerNS+"/prod-edge-tls"]))
+	return leafOf(t, f.secrets[k8sWorkerNS+"/prod-edge-tls"])
+}
+
+// leafOf is the leaf of a base64 tls.crt.
+func leafOf(t *testing.T, b64 string) *x509.Certificate {
+	t.Helper()
+	certs, err := k8sCertChain([]byte(b64))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return leaf
+	return certs[0]
+}
+
+// testCA is a CA certificate and its key, for chains a test builds.
+type testCA struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
+}
+
+// issue makes a certificate signed by ca (itself when ca is nil): a CA
+// named cn, or with names a leaf for those names.
+func issue(t *testing.T, ca *testCA, cn string, names ...string) *testCA {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: cn}, DNSNames: names,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(90 * 24 * time.Hour)}
+	if len(names) == 0 {
+		tmpl.IsCA, tmpl.BasicConstraintsValid, tmpl.KeyUsage = true, true, x509.KeyUsageCertSign
+	}
+	parent, signer := tmpl, key
+	if ca != nil {
+		parent, signer = ca.cert, ca.key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &key.PublicKey, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testCA{cert: cert, key: key}
+}
+
+// tlsCrt is certs as a Secret's tls.crt, base64 as kubectl prints it.
+func tlsCrt(certs ...*testCA) string {
+	var out []byte
+	for _, c := range certs {
+		out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.cert.Raw})...)
+	}
+	return base64.StdEncoding.EncodeToString(out)
+}
+
+// Review of #1940, P3-R2-6: the chain rule warns, and never fails, when
+// the Secret's chain does not lead to a root verify trusts; a full chain
+// passes. Run through the whole of verify, as the edge rules run.
+func TestK8sEdgeChain(t *testing.T) {
+	root := issue(t, nil, "Test Root CA")
+	inter := issue(t, root, "Test Intermediate")
+	leaf := issue(t, inter, "", edgeTestDomain, "*."+edgeTestDomain)
+	other := issue(t, nil, "Other Root CA")
+	selfSigned := issue(t, nil, edgeTestDomain, edgeTestDomain, "*."+edgeTestDomain)
+	roots := x509.NewCertPool()
+	roots.AddCert(root.cert)
+	for _, tc := range []struct {
+		name, crt, want string
+	}{
+		{"the full chain", tlsCrt(leaf, inter), "pass: Secret aerolvm-workers/prod-edge-tls leads to Test Root CA in 3 certificates"},
+		{"the full chain and the root", tlsCrt(leaf, inter, root), "pass: Secret aerolvm-workers/prod-edge-tls leads to Test Root CA in 3 certificates"},
+		{"the intermediate left out", tlsCrt(leaf),
+			"warn: Secret aerolvm-workers/prod-edge-tls, issued by Test Intermediate, does not lead to a root this machine trusts (x509: certificate signed by unknown authority"},
+		{"another CA's intermediate", tlsCrt(leaf, other),
+			"warn: Secret aerolvm-workers/prod-edge-tls, issued by Test Intermediate, does not lead to a root this machine trusts"},
+		{"self-signed", tlsCrt(selfSigned),
+			"warn: Secret aerolvm-workers/prod-edge-tls, issued by " + edgeTestDomain + ", does not lead to a root this machine trusts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := edgeClusterK8s(t)
+			f.roots = roots
+			f.secrets[k8sWorkerNS+"/prod-edge-tls"] = tc.crt
+			got := k8sResults(k8sVerify(context.Background(), f.env(), k8sClusterOpts))
+			if g := got[k8sRuleEdgeChain]; !strings.HasPrefix(g, tc.want) {
+				t.Fatalf("chain rule = %q, want %q…", g, tc.want)
+			}
+			if g := got[k8sRuleEdgeCert]; !strings.HasPrefix(g, "pass: ") {
+				t.Fatalf("the certificate rule does not depend on the chain: %q", g)
+			}
+			if strings.HasPrefix(tc.want, "warn: ") && !strings.Contains(got[k8sRuleEdgeChain], "With a private CA that your clients trust, this warning is expected") {
+				t.Fatalf("the warning does not say when it is expected: %q", got[k8sRuleEdgeChain])
+			}
+		})
+	}
 }
 
 // The edge checks ask --dns-server's servers when given, else this

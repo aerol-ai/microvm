@@ -25,6 +25,8 @@ import (
 const (
 	k8sRuleEdgeDNS  = "the edge domain and its wildcard point at the edge's load balancer"
 	k8sRuleEdgeCert = "the edge certificate covers the domain and its wildcard, with 14 days or more left"
+	// Warns, never fails (k8sEdgeChain).
+	k8sRuleEdgeChain = "the edge certificate's chain leads to a root this machine trusts"
 	// Only with acme-dns (cluster mode, edge.acmeDNS).
 	k8sRuleEdgeChallenge = "the _acme-challenge record points at the edge's acme-dns account"
 )
@@ -51,12 +53,12 @@ func k8sEdgeChecks(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOp
 		return nil
 	}
 	if !k8sIsCluster(pods) {
-		return []k8sCheck{k8sEdgeDNS(ctx, env, pods, o, domain, nil, nil), k8sEdgeCert(ctx, env, o, pod, domain)}
+		return append([]k8sCheck{k8sEdgeDNS(ctx, env, pods, o, domain, nil, nil)}, k8sEdgeCert(ctx, env, o, pod, domain)...)
 	}
 	// Cluster mode: the AerolCluster carries the DNS check's settings
 	// (edge.dnsCheck) and names the acme-dns login (edge.acmeDNS).
 	ann, annErr := k8sAerolClusterAnnotations(ctx, env, o)
-	checks := []k8sCheck{k8sEdgeDNS(ctx, env, pods, o, domain, ann, annErr), k8sEdgeCert(ctx, env, o, pod, domain)}
+	checks := append([]k8sCheck{k8sEdgeDNS(ctx, env, pods, o, domain, ann, annErr)}, k8sEdgeCert(ctx, env, o, pod, domain)...)
 	return append(checks, k8sEdgeChallenge(ctx, env, o, domain, ann, annErr)...)
 }
 
@@ -245,13 +247,26 @@ func k8sEdgeChallenge(ctx context.Context, env k8sEnv, o k8sVerifyOptions, domai
 }
 
 // k8sEdgeCert checks the certificate in the Secret the edge pod mounts as
-// edge-tls: it names domain and *.domain, and has 14 days or more left. It
-// asks kubectl for tls.crt alone (jsonpath): kubectl receives the whole
-// Secret, tls.key included, but prints only tls.crt, so the key never
-// reaches this process. Then, when domain:443 answers from this machine,
-// the certificate the edge serves must be the Secret's: Caddy keeps
-// serving the one before when it refuses a reload (review of #1940, P2-1).
-func k8sEdgeCert(ctx context.Context, env k8sEnv, o k8sVerifyOptions, pod k8sPod, domain string) k8sCheck {
+// edge-tls, and returns two checks. k8sRuleEdgeCert: it names domain and
+// *.domain, and has 14 days or more left. Then, when domain:443 answers
+// from this machine, the certificate the edge serves must be the Secret's:
+// Caddy keeps serving the one before when it refuses a reload (review of
+// #1940, P2-1). k8sRuleEdgeChain: k8sEdgeChain. It asks kubectl for
+// tls.crt alone (jsonpath): kubectl receives the whole Secret, tls.key
+// included, but prints only tls.crt, so the key never reaches this
+// process.
+func k8sEdgeCert(ctx context.Context, env k8sEnv, o k8sVerifyOptions, pod k8sPod, domain string) []k8sCheck {
+	certs, where, failed := k8sEdgeSecretCerts(ctx, env, pod, domain)
+	if failed != nil {
+		return []k8sCheck{*failed, {Name: k8sRuleEdgeChain, Result: k8sSkip, Detail: "no certificate to check: " + failed.Detail}}
+	}
+	return []k8sCheck{k8sEdgeLeaf(ctx, env, o, domain, where, certs[0]), k8sEdgeChain(env, where, certs)}
+}
+
+// k8sEdgeSecretCerts reads the certificates in the edge pod's edge-tls
+// Secret, leaf first, and names the Secret. When it cannot, failed is
+// k8sRuleEdgeCert's check that says why.
+func k8sEdgeSecretCerts(ctx context.Context, env k8sEnv, pod k8sPod, domain string) (certs []*x509.Certificate, where string, failed *k8sCheck) {
 	const name = k8sRuleEdgeCert
 	secret := ""
 	for _, v := range pod.Spec.Volumes {
@@ -260,20 +275,26 @@ func k8sEdgeCert(ctx context.Context, env k8sEnv, o k8sVerifyOptions, pod k8sPod
 		}
 	}
 	if secret == "" {
-		return k8sCheck{Name: name, Result: k8sFail, Detail: fmt.Sprintf("pod %s serves %s but mounts no edge-tls Secret", pod.Metadata.Name, domain)}
+		return nil, "", &k8sCheck{Name: name, Result: k8sFail, Detail: fmt.Sprintf("pod %s serves %s but mounts no edge-tls Secret", pod.Metadata.Name, domain)}
 	}
-	where := fmt.Sprintf("Secret %s/%s", pod.Metadata.Namespace, secret)
+	where = fmt.Sprintf("Secret %s/%s", pod.Metadata.Namespace, secret)
 	raw, err := env.kubectl(ctx, "get", "secret", secret, "-n", pod.Metadata.Namespace, "-o", `jsonpath={.data.tls\.crt}`)
 	switch {
 	case err != nil && strings.Contains(err.Error(), "NotFound"):
-		return k8sCheck{Name: name, Result: k8sFail, Detail: where + " does not exist: the certificate was never issued (with cert-manager, read the Certificate's events)"}
+		return nil, where, &k8sCheck{Name: name, Result: k8sFail, Detail: where + " does not exist: the certificate was never issued (with cert-manager, read the Certificate's events)"}
 	case err != nil:
-		return k8sCheck{Name: name, Result: k8sSkip, Detail: fmt.Sprintf("cannot read %s: %v", where, err)}
+		return nil, where, &k8sCheck{Name: name, Result: k8sSkip, Detail: fmt.Sprintf("cannot read %s: %v", where, err)}
 	}
-	cert, err := k8sLeafCert(raw)
+	certs, err = k8sCertChain(raw)
 	if err != nil {
-		return k8sCheck{Name: name, Result: k8sFail, Detail: fmt.Sprintf("%s: tls.crt: %v", where, err)}
+		return nil, where, &k8sCheck{Name: name, Result: k8sFail, Detail: fmt.Sprintf("%s: tls.crt: %v", where, err)}
 	}
+	return certs, where, nil
+}
+
+// k8sEdgeLeaf is k8sRuleEdgeCert's check of cert, the leaf in where.
+func k8sEdgeLeaf(ctx context.Context, env k8sEnv, o k8sVerifyOptions, domain, where string, cert *x509.Certificate) k8sCheck {
+	const name = k8sRuleEdgeCert
 	// A random name stands for *.domain: a certificate that lists only
 	// some sandbox names does not cover the next one.
 	var uncovered []string
@@ -294,7 +315,7 @@ func k8sEdgeCert(ctx context.Context, env k8sEnv, o k8sVerifyOptions, pod k8sPod
 	case left < k8sEdgeCertMinLeft:
 		return k8sCheck{Name: name, Result: k8sFail, Detail: fmt.Sprintf("%s expires on %s, in %d days: renewals are failing, or nothing renews a certificate you brought", where, expires, int(left.Hours()/24))}
 	}
-	detail := fmt.Sprintf("%s, issued by %s, expires on %s (%d days)", where, cmp.Or(cert.Issuer.CommonName, cert.Issuer.String()), expires, int(left.Hours()/24))
+	detail := fmt.Sprintf("%s, issued by %s, expires on %s (%d days)", where, k8sIssuer(cert), expires, int(left.Hours()/24))
 	served, err := k8sServedCert(ctx, env, o, domain)
 	switch {
 	case err != nil:
@@ -304,6 +325,44 @@ func k8sEdgeCert(ctx context.Context, env k8sEnv, o k8sVerifyOptions, pod k8sPod
 			domain, where, served.NotAfter.UTC().Format(time.DateOnly), expires)}
 	}
 	return k8sCheck{Name: name, Result: k8sPass, Detail: detail + "; " + domain + ":443 serves it"}
+}
+
+// k8sEdgeChain warns, and never fails, when the Secret's certificates do
+// not lead to a root this machine trusts (review of #1940, P3-R2-6). A
+// tls.crt without its intermediate certificate, a certificate from a
+// staging CA, or a self-signed one is served like any other: sandboxd's
+// handshake reads it without checking whom it trusts, so the edge metrics
+// and the other rules stay quiet while every client that does not trust
+// the issuer fails. A warning, not a failure: a private CA that this
+// machine does not trust may be right for the clients that use the edge.
+//
+// The roots are this machine's (env.roots in tests). On Linux,
+// SSL_CERT_FILE and SSL_CERT_DIR choose them. On macOS and Windows the
+// system verifier decides, and it may fetch a missing intermediate that
+// other clients would not.
+func k8sEdgeChain(env k8sEnv, where string, certs []*x509.Certificate) k8sCheck {
+	const name = k8sRuleEdgeChain
+	intermediates := x509.NewCertPool()
+	for _, c := range certs[1:] {
+		intermediates.AddCert(c)
+	}
+	chains, err := certs[0].Verify(x509.VerifyOptions{Roots: env.roots, Intermediates: intermediates})
+	if err != nil {
+		return k8sCheck{Name: name, Result: k8sWarn, Detail: fmt.Sprintf("%s, issued by %s, does not lead to a root this machine trusts (%v). Clients that do not trust %s fail TLS. Put the intermediate certificates after yours in tls.crt. With a private CA that your clients trust, this warning is expected",
+			where, k8sIssuer(certs[0]), err, k8sIssuer(certs[0]))}
+	}
+	chain := chains[0]
+	return k8sCheck{Name: name, Result: k8sPass, Detail: fmt.Sprintf("%s leads to %s in %d certificates", where, k8sSubject(chain[len(chain)-1]), len(chain))}
+}
+
+// k8sIssuer names who issued cert, as people know it.
+func k8sIssuer(cert *x509.Certificate) string {
+	return cmp.Or(cert.Issuer.CommonName, cert.Issuer.String(), "an issuer with no name")
+}
+
+// k8sSubject names cert, as people know it.
+func k8sSubject(cert *x509.Certificate) string {
+	return cmp.Or(cert.Subject.CommonName, cert.Subject.String(), "a root with no name")
 }
 
 // k8sServedCert reads the leaf certificate domain:443 serves, reached at
@@ -325,21 +384,35 @@ func k8sServedCert(ctx context.Context, env k8sEnv, o k8sVerifyOptions, domain s
 	return cert, nil
 }
 
-// k8sLeafCert is the first certificate of a base64 PEM file, as kubectl
-// prints a Secret's tls.crt: the leaf, with the chain after it.
-func k8sLeafCert(b64 []byte) (*x509.Certificate, error) {
+// k8sCertChain is the certificates of a base64 PEM file, as kubectl prints
+// a Secret's tls.crt: the leaf first, then its chain. Blocks of another
+// type are skipped. A chain certificate that does not parse is left out,
+// and the chain rule then finds the chain incomplete; a leaf that does not
+// parse is an error.
+func k8sCertChain(b64 []byte) ([]*x509.Certificate, error) {
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b64)))
 	if err != nil {
 		return nil, fmt.Errorf("not base64: %w", err)
 	}
+	var certs []*x509.Certificate
 	for {
 		var block *pem.Block
-		block, raw = pem.Decode(raw)
-		if block == nil {
-			return nil, errors.New("no CERTIFICATE block")
+		if block, raw = pem.Decode(raw); block == nil {
+			break
 		}
-		if block.Type == "CERTIFICATE" {
-			return x509.ParseCertificate(block.Bytes)
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		switch {
+		case err != nil && len(certs) == 0:
+			return nil, err
+		case err == nil:
+			certs = append(certs, cert)
 		}
 	}
+	if len(certs) == 0 {
+		return nil, errors.New("no CERTIFICATE block")
+	}
+	return certs, nil
 }

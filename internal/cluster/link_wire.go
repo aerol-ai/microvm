@@ -150,6 +150,7 @@ func (c *Cluster) newOrchestratorLink(cfg config.Config, ct *ClusterTLS, logger 
 		return nil, errors.New("SB_CLUSTER_LINK_LISTEN needs cluster TLS (SB_CLUSTER_TLS_DIR)")
 	}
 	l := &orchestratorLink{witness: newLinkWitness()}
+	l.witness.removed = c.nodeRemoved
 	srv, err := NewLinkServer(LinkServerConfig{
 		TLS:       ct,
 		Authorize: c.authorizeLinkGateway,
@@ -158,6 +159,7 @@ func (c *Cluster) newOrchestratorLink(cfg config.Config, ct *ClusterTLS, logger 
 			LinkStreamSync: linkSyncHandler(c.recordLinkReport, c.linkInfo),
 		},
 		Lanes:    cfg.ClusterLinkLanes,
+		OnLink:   c.linkGatewayLinked,
 		OnUnlink: c.linkGatewayGone,
 		Logger:   logger,
 	})
@@ -229,6 +231,24 @@ func (c *Cluster) dropLinkPeer(nodeID string) {
 	}
 }
 
+// linkGatewayLinked starts the gateway's run of reports again on a new
+// sync session (lane 0, the one its reports ride). A gateway that
+// restarted opens every lane again, and may send lists its gossip has not
+// filled in yet; its reports confirm no death until it has reported for
+// linkConfirmAfter on the new session (linkWitness.newRun), however short
+// the gap. Another lane coming back stops no report, so it starts nothing.
+func (c *Cluster) linkGatewayLinked(gw string, lane int) {
+	if lane == 0 && c.link != nil {
+		c.link.witness.newRun(gw)
+	}
+}
+
+// nodeRemoved reports a node the operator deleted (on every server, from
+// the FSM) or called gone (on the leader that took the call).
+func (c *Cluster) nodeRemoved(nodeID string) bool {
+	return c.fsm.isNodeDenied(nodeID) || c.gone.isGone(nodeID)
+}
+
 // linkGatewayGone drops the cached clients whose connections rode the
 // gateway's session.
 func (c *Cluster) linkGatewayGone(gw string) {
@@ -265,23 +285,6 @@ func (c *Cluster) peerAuthorizer(gn *gossipNode) func(string) bool {
 		l := c.link
 		return l != nil && (l.server.IsLinked(nodeID) || l.witness.reportedWithin(nodeID, LinkAuthorizeGrace))
 	}
-}
-
-// linkUnheard reports whether the dead-owner loop must leave nodeID
-// alone: the link is on, no gateway has reported lately, and gossip does
-// not hold the node. A cut link is not a dead fleet (D8).
-//
-// "Gossip does not hold the node" also takes a flat owner that gossip
-// has already forgotten. So on a cell that mixes flat workers with the
-// link, while no gateway reports, such an owner is spared too, until a
-// gateway reports again. Only a self-hosted mix can hit this; a BYOC cell
-// has no flat workers.
-func (c *Cluster) linkUnheard(nodeID string) bool {
-	if c.link == nil || c.link.witness.heard() {
-		return false
-	}
-	m, ok := c.gossip.lookupMember(nodeID)
-	return !ok || isLinkInternalURL(m.InternalURL)
 }
 
 // agentLink is a remote-mode gateway's or worker's way to the

@@ -11,6 +11,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/routetable"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
+	"github.com/aerol-ai/microvm/pkg/api/clusterroute"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
 )
@@ -174,6 +175,14 @@ func (h *handlers) clusterInternalEnrollmentNode(w http.ResponseWriter, r *http.
 	}
 	if leader := c.Leader(); leader == "" || leader != c.SelfNodeID() {
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not leader")
+		return
+	}
+	// A leader still catching up after a restart may not hold the node yet,
+	// and its "unknown" would reach the operator as a 404, which it takes
+	// as done. The asker reads this 503 as "could not check" and answers
+	// 503 too, as the placement leader read does (writeInternalNoPlacement).
+	if !cluster.CaughtUp(c) {
+		clusterroute.WriteNotCaughtUp(w, apihttp.WriteError)
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))

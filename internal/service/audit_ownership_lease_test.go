@@ -235,6 +235,10 @@ func TestAuditIngestHandlerDoesNotReadPerEvent(t *testing.T) {
 
 	svc := &Service{cfg: config.Config{DBPath: dbPath, EnableCluster: true}, store: st, cluster: cl}
 	t.Cleanup(svc.CloseSecretAuditSink)
+	// The test counts reads per event, not lease ends: on a slow host the
+	// 200 posts took longer than the real 15 s lease, which then ended
+	// mid-test and read placement once more (#1977).
+	svc.ownershipLeases().ttl = time.Hour
 	ing := &auditIngestServer{svc: svc, token: "master-key"}
 	capability := scopedAuditCapability(t, "master-key", sandboxID, "inc-1")
 
@@ -261,6 +265,38 @@ func TestAuditIngestHandlerDoesNotReadPerEvent(t *testing.T) {
 	}
 	if got := cl.readCount(); got != afterFirst {
 		t.Fatalf("placement reads grew from %d to %d over another 100 events; the cost must not scale with traffic", afterFirst, got)
+	}
+}
+
+// A resolved answer is reused for auditOwnershipLeaseTTL, no longer: the TTL
+// moved onto the lease map so a test can set its own, and production keeps
+// the constant.
+func TestAuditOwnershipLeaseUsesTheTTL(t *testing.T) {
+	const sandboxID = "sb-ttl"
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	cl := newBindingCluster("node-a")
+	cl.placement = cluster.Placement{SandboxID: sandboxID, OwnerNodeID: "node-a", IncarnationID: "inc-1", OwnerRef: "acct-1"}
+	cl.present = true
+	svc := &Service{cfg: config.Config{DBPath: dbPath, EnableCluster: true}, store: st, cluster: cl}
+	if got := svc.ownershipLeases().ttl; got != auditOwnershipLeaseTTL {
+		t.Fatalf("lease ttl = %v, want %v", got, auditOwnershipLeaseTTL)
+	}
+	// A length that is not the default: a lease that used the const would
+	// end 15 s after the read, not 2 h.
+	const ttl = 2 * time.Hour
+	svc.ownershipLeases().ttl = ttl
+	before := time.Now()
+	lease, err := svc.resolveAuditBinding(t.Context(), sandboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.expiresAt.Before(before.Add(ttl)) || lease.expiresAt.After(time.Now().Add(ttl)) {
+		t.Fatalf("lease expires at %v, want %v after the read", lease.expiresAt, ttl)
 	}
 }
 

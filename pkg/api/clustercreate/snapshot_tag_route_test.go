@@ -331,6 +331,8 @@ func TestSnapshotTagCreateForwardedToHomeKeepsOwnerChecks(t *testing.T) {
 			seedCommittedSnapshot(t, homeStore, "tenant-a", "demo")
 			arrived := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil).WithContext(tenantCtx(tc.caller))
 			arrived.Header = r.Header.Clone()
+			// The peer proxy adds the forward marker on the way.
+			arrived.Header.Set(cluster.HeaderForwarded, "1")
 			decision, ok := Prepare(httptest.NewRecorder(), arrived, homeSvc, forwarded, nil, PrepareOptions{})
 			if !ok || decision.ReservationID != "" {
 				t.Fatalf("home ok=%v reservation=%q, want a local create without reservation", ok, decision.ReservationID)

@@ -185,6 +185,7 @@ func TestClusterCreateWrap_ForwardedRetryWithAReusedKey(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", strings.NewReader(`{"image":"alpine:3.20","create_request_digests":`+digests+`}`))
 		req.Header.Set("Idempotency-Key", "job-77")
 		req.Header.Set(clustercreate.HeaderTarget, "node-a")
+		req.Header.Set(cluster.HeaderForwarded, "1")
 		req.Header.Set(clustercreate.HeaderID, id)
 		h.clusterCreateWrap(rr, req)
 		return rr

@@ -24,7 +24,9 @@ it refuses a certificate reload. Releases whose Caddy does not carry
 ## Recover now
 
 1. Restart Caddy: `systemctl restart caddy` on a node, or delete the edge
-   pod on Kubernetes. Nothing else frees it.
+   pod on Kubernetes. Nothing else frees it. The new Caddy starts with
+   only its base config; sandboxd puts its routes back within a minute
+   (an older sandboxd only when it restarts).
 2. Fix the certificate before the next reload. Check that the key matches
    the certificate; the two lines must be the same:
 

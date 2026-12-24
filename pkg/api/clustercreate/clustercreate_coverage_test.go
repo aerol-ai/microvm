@@ -249,6 +249,7 @@ func TestPrepareCoverage95Branches(t *testing.T) {
 		svc := testServiceWithCluster(stub)
 		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
 		r.Header.Set(HeaderTarget, "node-b")
+		r.Header.Set(cluster.HeaderForwarded, "1")
 		w := httptest.NewRecorder()
 		_, ok := Prepare(w, r, svc, models.CreateSandboxRequest{Image: "alpine:3.20"}, nil, PrepareOptions{})
 		if ok || w.Code != http.StatusMisdirectedRequest {

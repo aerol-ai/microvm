@@ -243,6 +243,13 @@ func TestFirecrackerCreateUntimedRecordsNoStage(t *testing.T) {
 // and in svc_persist on the container path, never in svc_persist_insert,
 // the store write alone. An insert clock started before the seal would
 // take it in.
+//
+// The check reads where the seal's time is, not how long the store write
+// took. The insert runs inside the parent stage, and so does the seal, so
+// with the seal outside the insert the parent is at least the insert plus
+// the seal, however slow the store is. The test used to check that the
+// insert took less than the seal's 100 ms, and a commit slowed by a
+// loaded box broke that (store_insert_commit 268 ms, #1983).
 func TestPersistInsertLeavesOutTheSeal(t *testing.T) {
 	const slow = 100 * time.Millisecond
 	slowMS := float64(slow.Milliseconds())
@@ -282,8 +289,14 @@ func TestPersistInsertLeavesOutTheSeal(t *testing.T) {
 			if durs[tc.parent] < slowMS {
 				t.Errorf("%s %.3f ms, want the slow seal's %v in it: %v", tc.parent, durs[tc.parent], slow, durs)
 			}
-			if _, ok := durs["svc_persist_insert"]; !ok || durs["svc_persist_insert"] >= slowMS {
-				t.Errorf("svc_persist_insert %.3f ms (recorded %v) holds the seal's time: %v", durs["svc_persist_insert"], ok, durs)
+			insert, ok := durs["svc_persist_insert"]
+			if !ok {
+				t.Fatalf("no svc_persist_insert: %v", durs)
+			}
+			// Less 2 µs: each stage is cut to whole microseconds.
+			if outside := durs[tc.parent] - insert; outside < slowMS-0.002 {
+				t.Errorf("%s holds %.3f ms outside svc_persist_insert, want the slow seal's %v there: the insert holds the seal's time: %v",
+					tc.parent, outside, slow, durs)
 			}
 		})
 	}

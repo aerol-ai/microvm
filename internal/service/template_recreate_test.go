@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -349,7 +350,7 @@ func TestTemplateRecreateCountReadsPendingBeforeTheList(t *testing.T) {
 	svc.ResaveTemplateSnapshotsForNestedVirtAtStart(context.Background())
 	svc.testAfterRecreateCountPending = firstCountOnly(func() {
 		release()
-		waitRecreateTest(t, "the re-save to end", func() bool { return len(svc.templateResavesPending()) == 0 })
+		waitRecreateTest(t, "the re-save to end", func() bool { return len(svc.templateResavesPending().pending) == 0 })
 	})
 	if got := recreateCount(t, svc); got != 1 {
 		t.Fatalf("a count across the end of the re-save: gauge = %d, want 1 (tpl-other only)", got)
@@ -373,15 +374,29 @@ func TestTemplateRecreateCountReadsPendingBeforeTheList(t *testing.T) {
 func TestTemplateRecreateCountsRunOneAtATime(t *testing.T) {
 	svc, logs, _, release := recreateResaveHarness(t, false)
 	svc.ResaveTemplateSnapshotsForNestedVirtAtStart(context.Background())
-	svc.testAfterRecreateCountPending = firstCountOnly(func() {
-		release()
-		waitRecreateTest(t, "the re-save to end", func() bool { return len(svc.templateResavesPending()) == 0 })
-		// Time for the worker's count to run, if it did not wait for this one.
-		if svc.WaitForTemplateRebuilds(300 * time.Millisecond) {
-			t.Error("the worker's count ran while a list's count was running")
+	// The worker's count waits until the test has read the gauge the list's
+	// count set: else it could set its own first, once the list's count let
+	// go of the count lock and before the list's caller read the gauge.
+	gaugeRead := make(chan struct{})
+	letWorker := sync.OnceFunc(func() { close(gaugeRead) })
+	t.Cleanup(letWorker)
+	var counts atomic.Int32
+	svc.testAfterRecreateCountPending = func() {
+		switch counts.Add(1) {
+		case 1:
+			release()
+			waitRecreateTest(t, "the re-save to end", func() bool { return len(svc.templateResavesPending().pending) == 0 })
+			// Time for the worker's count to run, if it did not wait for this one.
+			if svc.WaitForTemplateRebuilds(300 * time.Millisecond) {
+				t.Error("the worker's count ran while a list's count was running")
+			}
+		case 2:
+			<-gaugeRead
 		}
-	})
-	if got := recreateCount(t, svc); got != 1 {
+	}
+	got := recreateCount(t, svc)
+	letWorker()
+	if got != 1 {
 		t.Fatalf("the list's count: gauge = %d, want 1 (tpl-a was being saved)", got)
 	}
 	if !svc.WaitForTemplateRebuilds(10 * time.Second) {
@@ -396,10 +411,10 @@ func TestTemplateRecreateCountsRunOneAtATime(t *testing.T) {
 }
 
 // TestTemplateRecreateCountTakesInAnOverdueResave (the review's stuck
-// re-save): a template whose re-save has been pending for longer than one
-// save may take is counted, and its warning says the re-save is pending.
-// The count when the re-saves end drops it from the gauge if the new
-// snapshot settles it.
+// re-save): once the save running now has had longer than one save may
+// take, a template whose re-save is pending is counted, and its warning
+// names the stuck re-save. The count when the re-saves end drops it from
+// the gauge if the new snapshot settles it.
 func TestTemplateRecreateCountTakesInAnOverdueResave(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -410,23 +425,28 @@ func TestTemplateRecreateCountTakesInAnOverdueResave(t *testing.T) {
 		{name: "the re-save keeps a read-only root", wantAfter: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			svc, logs, _, release := recreateResaveHarness(t, tc.rootOverlay)
+			svc, logs, snap, release := recreateResaveHarness(t, tc.rootOverlay)
 			ctx := context.Background()
 			svc.ResaveTemplateSnapshotsForNestedVirtAtStart(ctx)
 			svc.FlagTemplatesNeedingRecreateAtStart(ctx)
 			if got := templatesNeedingRecreateGauge.Value(); got != 1 || recreateWarnings(logs.String(), "tpl-a") != 0 {
 				t.Fatalf("at start: gauge = %d, want 1 and no warning for tpl-a:\n%s", got, logs.String())
 			}
-			// The re-save was queued two hours ago; one save may take one.
+			// The worker took tpl-a two hours ago; one save may take one.
+			waitRecreateTest(t, "the save to start", func() bool {
+				snap.mu.Lock()
+				defer snap.mu.Unlock()
+				return snap.calls == 1
+			})
 			svc.templateResaveMu.Lock()
-			svc.templateResaveSince["tpl-a"] = time.Now().Add(-2 * time.Hour)
+			svc.templateResaveSavingSince = time.Now().Add(-2 * time.Hour)
 			svc.templateResaveMu.Unlock()
 			if got := recreateCount(t, svc); got != 2 {
 				t.Fatalf("with the re-save overdue: gauge = %d, want 2", got)
 			}
-			if recreateWarnings(logs.String(), "tpl-a") != 1 || !strings.Contains(logs.String(), "resave_pending_for=2h0m0s") ||
-				!strings.Contains(logs.String(), "re-save of its snapshot is still pending") {
-				t.Fatalf("tpl-a's warning does not say its re-save is pending:\n%s", logs.String())
+			if recreateWarnings(logs.String(), "tpl-a") != 1 || !strings.Contains(logs.String(), "stuck_resave=tpl-a stuck_resave_running_for=2h0m0s") ||
+				!strings.Contains(logs.String(), "pending behind a re-save that has run longer") {
+				t.Fatalf("tpl-a's warning does not name the stuck re-save:\n%s", logs.String())
 			}
 
 			release()
@@ -443,10 +463,34 @@ func TestTemplateRecreateCountTakesInAnOverdueResave(t *testing.T) {
 	}
 }
 
-// TestTemplateQueuedAgainWhileSavingKeepsItsWait: a template queued again
-// while its save runs (its flag is let go before the worker moves on) is
-// pending from that new queueing, not overdue as if it had no start.
-func TestTemplateQueuedAgainWhileSavingKeepsItsWait(t *testing.T) {
+// TestTemplateResaveStuckClock: a queue is stuck only when the save running
+// now has had its time limit. Time in the queue does not count, so a long
+// queue that keeps moving is never stuck (the review's healthy queue: it
+// counted from queue time and warned about templates still waiting their
+// turn).
+func TestTemplateResaveStuckClock(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name  string
+		since time.Time
+		want  bool
+	}{
+		{"between saves", time.Time{}, false},
+		{"a save inside its limit", now.Add(-59 * time.Minute), false},
+		{"a save at its limit", now.Add(-time.Hour), true},
+		{"a save past its limit", now.Add(-2 * time.Hour), true},
+	} {
+		if got := (templateResaveWait{savingSince: tc.since}).stuck(now, time.Hour); got != tc.want {
+			t.Errorf("%s: stuck = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestTemplateResaveClockRestartsWithEachSave: each save gets its own clock
+// (and number), from when the worker takes it, and the clock stops when the
+// save ends. A template queued again while its save runs is waiting, not
+// stuck: the second save's clock starts when it starts.
+func TestTemplateResaveClockRestartsWithEachSave(t *testing.T) {
 	svc, _, snap, release := recreateResaveHarness(t, false)
 	calls := func() int {
 		snap.mu.Lock()
@@ -458,6 +502,7 @@ func TestTemplateQueuedAgainWhileSavingKeepsItsWait(t *testing.T) {
 	snap.err = errors.New("save failed")
 	svc.ResaveTemplateSnapshotsForNestedVirtAtStart(context.Background())
 	waitRecreateTest(t, "the first save", func() bool { return calls() == 1 })
+	first := svc.templateResavesPending()
 	second := make(chan struct{})
 	letSecond := sync.OnceFunc(func() { close(second) })
 	t.Cleanup(letSecond)
@@ -465,12 +510,19 @@ func TestTemplateQueuedAgainWhileSavingKeepsItsWait(t *testing.T) {
 	snap.err, snap.block = nil, second
 	snap.mu.Unlock()
 
-	queuedAgain := time.Now()
 	svc.queueTemplateResave("tpl-a")
+	beforeSecond := time.Now()
 	release()
 	waitRecreateTest(t, "the second save", func() bool { return calls() == 2 })
-	if since, ok := svc.templateResavesPending()["tpl-a"]; !ok || since.Before(queuedAgain) {
-		t.Fatalf("during its second save, tpl-a is pending since %v (%v), want %v or later", since, ok, queuedAgain)
+	wait := svc.templateResavesPending()
+	svc.templateResaveMu.Lock()
+	seq := svc.templateResaveSaveSeq
+	svc.templateResaveMu.Unlock()
+	if _, ok := wait.pending["tpl-a"]; !ok || wait.saving != "tpl-a" || wait.savingSince.Before(beforeSecond) || seq != 2 {
+		t.Fatalf("during the second save: %+v (save %d), want tpl-a saving since %v or later, save 2", wait, seq, beforeSecond)
+	}
+	if first.savingSince.IsZero() || !first.savingSince.Before(wait.savingSince) {
+		t.Fatalf("the clock did not restart: first save from %v, second from %v", first.savingSince, wait.savingSince)
 	}
 	if got := recreateCount(t, svc); got != 1 {
 		t.Fatalf("during the second save: gauge = %d, want 1 (tpl-a is not overdue)", got)
@@ -479,8 +531,198 @@ func TestTemplateQueuedAgainWhileSavingKeepsItsWait(t *testing.T) {
 	if !svc.WaitForTemplateRebuilds(10 * time.Second) {
 		t.Fatal("the re-saves did not end")
 	}
-	if pending := svc.templateResavesPending(); len(pending) != 0 || len(svc.templateResaveSince) != 0 {
-		t.Fatalf("after the re-saves: pending %v, queue times %v", pending, svc.templateResaveSince)
+	if wait := svc.templateResavesPending(); len(wait.pending) != 0 || !wait.savingSince.IsZero() {
+		t.Fatalf("after the re-saves: %+v", wait)
+	}
+}
+
+// TestStuckTemplateResaveIsFlaggedWithoutAList (the review's stuck save,
+// seen by no one until a list): a save still running at its time limit is
+// reported then, with no list: a warning that names it, even when it needs
+// no recreate, the stuck gauge, and a count that takes in the templates
+// waiting behind it. The gauge clears when that save ends.
+func TestStuckTemplateResaveIsFlaggedWithoutAList(t *testing.T) {
+	t.Cleanup(func() { templateResavesStuckGauge.Set(0) })
+	svc, logs, _, release := recreateResaveHarness(t, false)
+	svc.cfg.FirecrackerTemplateBuildTimeout = 50 * time.Millisecond
+	// tpl-settled needs a re-save but no recreate: its disk has resolv.conf.
+	settled := seedTemplateFormat(t, svc.store, svc.cfg.FirecrackerTemplatesDir, "tpl-settled", "v8.0.0")
+	if err := writeTemplateDiskRecord(filepath.Dir(settled.RootfsPath), templateDiskRecord{ResolvConf: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Both gauges are process-wide: start them from values no count sets.
+	templateResavesStuckGauge.Set(0)
+	templatesNeedingRecreateGauge.Set(-1)
+	svc.ResaveTemplateForFormat("tpl-settled") // saved first, and it hangs
+	svc.ResaveTemplateForFormat("tpl-a")       // waits behind it
+
+	waitRecreateTest(t, "the stuck gauge", func() bool { return templateResavesStuckGauge.Value() == 1 })
+	// The stuck save's count: tpl-other, and tpl-a waiting behind it.
+	waitRecreateTest(t, "the count of the stuck queue", func() bool { return templatesNeedingRecreateGauge.Value() == 2 })
+	out := logs.String()
+	if !strings.Contains(out, "has run past its time limit") || !strings.Contains(out, "template_id=tpl-settled limit=50ms queued_behind_it=1") {
+		t.Fatalf("no warning names the stuck save:\n%s", out)
+	}
+	if recreateWarnings(out, "tpl-a") != 1 || !strings.Contains(out, "stuck_resave=tpl-settled") {
+		t.Fatalf("tpl-a's warning does not name the save it waits for:\n%s", out)
+	}
+	release()
+	if !svc.WaitForTemplateRebuilds(10 * time.Second) {
+		t.Fatal("the re-saves did not end")
+	}
+	if got := templateResavesStuckGauge.Value(); got != 0 {
+		t.Fatalf("after the stuck save ended: stuck gauge = %d, want 0", got)
+	}
+	if !strings.Contains(logs.String(), "ran past its time limit has ended") {
+		t.Fatalf("the end of the stuck save is not logged:\n%s", logs.String())
+	}
+}
+
+// TestStuckTemplateResaveTimerAfterTheSave: a timer that fires once its
+// save has ended, or for an earlier save, flags nothing, so the gauge is
+// never left set by a timer that lost the race with the save's end.
+func TestStuckTemplateResaveTimerAfterTheSave(t *testing.T) {
+	t.Cleanup(func() { templateResavesStuckGauge.Set(0) })
+	svc, logs, _, _ := recreateResaveHarness(t, false)
+	svc.templateResaveMu.Lock()
+	svc.templateResaveSaving, svc.templateResaveSaveSeq = "tpl-a", 5
+	svc.templateResaveMu.Unlock()
+
+	svc.flagStuckTemplateResave("tpl-a", 5, time.Minute) // the save ended: no clock
+	svc.templateResaveMu.Lock()
+	svc.templateResaveSavingSince = time.Now()
+	svc.templateResaveMu.Unlock()
+	svc.flagStuckTemplateResave("tpl-a", 4, time.Minute) // an earlier save's timer
+	if got := templateResavesStuckGauge.Value(); got != 0 || strings.Contains(logs.String(), "past its time limit") {
+		t.Fatalf("a late timer flagged a save: gauge %d\n%s", got, logs.String())
+	}
+
+	svc.flagStuckTemplateResave("tpl-a", 5, time.Minute) // the save runs on
+	if got := templateResavesStuckGauge.Value(); got != 1 {
+		t.Fatalf("stuck gauge = %d, want 1", got)
+	}
+	svc.endTemplateResave("tpl-a")
+	if got := templateResavesStuckGauge.Value(); got != 0 {
+		t.Fatalf("after the save's end: stuck gauge = %d, want 0", got)
+	}
+	svc.flagStuckTemplateResave("tpl-a", 5, time.Minute) // fired as it ended
+	if got := templateResavesStuckGauge.Value(); got != 0 {
+		t.Fatalf("a timer after the end set the gauge again: %d", got)
+	}
+}
+
+// TestTemplateListsShareOneCount (the review's GETs in a line): calls at
+// once share a count, so 16 of them cost two counts, not 16 one after
+// another. Every call gets a count that started after it was made: the
+// calls made while a count runs wait for the next one, which sees what
+// changed meanwhile.
+func TestTemplateListsShareOneCount(t *testing.T) {
+	svc, _, _, _ := recreateResaveHarness(t, false)
+	ctx := context.Background()
+	var counts, joins atomic.Int32
+	svc.testOnRecreateListJoin = func() { joins.Add(1) }
+	letFirst := make(chan struct{})
+	svc.testAfterRecreateCountPending = func() {
+		n := counts.Add(1)
+		// Each count adds a template before its list, so a list shows
+		// which counts had started when it was read.
+		if err := svc.store.CreateTemplate(ctx, &models.Template{ID: fmt.Sprintf("seq-%d", n), Image: "docker://seq:1",
+			Status: models.TemplateStatusReady}); err != nil {
+			t.Error(err)
+		}
+		if n == 1 {
+			<-letFirst
+		}
+	}
+	ids := func(templates []*models.Template) map[string]bool {
+		out := map[string]bool{}
+		for _, tpl := range templates {
+			out[tpl.ID] = true
+		}
+		return out
+	}
+
+	firstDone := make(chan map[string]bool, 1)
+	go func() {
+		templates, err := svc.ListTemplatesCountingRecreate(ctx)
+		if err != nil {
+			t.Error(err)
+		}
+		firstDone <- ids(templates)
+	}()
+	waitRecreateTest(t, "the first count", func() bool { return counts.Load() == 1 })
+
+	results := make(chan map[string]bool, 16)
+	for range 16 {
+		go func() {
+			templates, err := svc.ListTemplatesCountingRecreate(ctx)
+			if err != nil {
+				t.Error(err)
+			}
+			results <- ids(templates)
+		}()
+	}
+	waitRecreateTest(t, "every call to join", func() bool { return joins.Load() == 17 })
+	close(letFirst)
+
+	if got := <-firstDone; !got["seq-1"] || got["seq-2"] {
+		t.Fatalf("the first call's list = %v, want the first count's", got)
+	}
+	for range 16 {
+		if got := <-results; !got["seq-2"] {
+			t.Fatalf("a call made during the first count got a list without seq-2 (%v): a count from before it", got)
+		}
+	}
+	if n := counts.Load(); n != 2 {
+		t.Fatalf("17 calls ran %d counts, want 2", n)
+	}
+}
+
+// TestTemplateListCallerThatLeaves: a call whose client leaves stops
+// waiting at once, and the count it started still runs, for the calls that
+// joined it and for the gauge. The count does not run on that client's
+// context.
+func TestTemplateListCallerThatLeaves(t *testing.T) {
+	svc, _, _, _ := recreateResaveHarness(t, false)
+	var counts, joins atomic.Int32
+	svc.testOnRecreateListJoin = func() { joins.Add(1) }
+	letFirst := make(chan struct{})
+	svc.testAfterRecreateCountPending = func() {
+		if counts.Add(1) == 1 {
+			<-letFirst
+		}
+	}
+	go func() { _, _ = svc.ListTemplatesCountingRecreate(context.Background()) }()
+	waitRecreateTest(t, "the first count", func() bool { return counts.Load() == 1 })
+
+	leaverCtx, leave := context.WithCancel(context.Background())
+	leaverDone := make(chan error, 1)
+	go func() {
+		_, err := svc.ListTemplatesCountingRecreate(leaverCtx) // starts the second count
+		leaverDone <- err
+	}()
+	waitRecreateTest(t, "the leaver to join", func() bool { return joins.Load() == 2 })
+	type result struct {
+		n   int
+		err error
+	}
+	stayerDone := make(chan result, 1)
+	go func() {
+		templates, err := svc.ListTemplatesCountingRecreate(context.Background())
+		stayerDone <- result{len(templates), err}
+	}()
+	waitRecreateTest(t, "the stayer to join", func() bool { return joins.Load() == 3 })
+
+	leave()
+	if err := <-leaverDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the caller that left got %v, want context.Canceled", err)
+	}
+	close(letFirst)
+	if got := <-stayerDone; got.err != nil || got.n != 2 {
+		t.Fatalf("the caller that stayed got %d templates, %v: the count ran on the leaver's context", got.n, got.err)
+	}
+	if n := counts.Load(); n != 2 {
+		t.Fatalf("%d counts ran, want 2", n)
 	}
 }
 
