@@ -398,6 +398,9 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 				writeMsg(w, http.StatusServiceUnavailable, err.Error())
 				return Decision{}, false
 			}
+			if writeOrchestratorUnreachable(w, err, writeError, opts.Logger) {
+				return Decision{}, false
+			}
 			writeMsg(w, http.StatusInternalServerError, "placement: "+err.Error())
 			return Decision{}, false
 		}
@@ -480,6 +483,9 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 				w.Header().Set("Retry-After", strconv.Itoa(cluster.CapacityRetryAfterSeconds))
 			}
 			writeMsg(w, http.StatusServiceUnavailable, err.Error())
+			return Decision{}, false
+		}
+		if writeOrchestratorUnreachable(w, err, writeError, opts.Logger) {
 			return Decision{}, false
 		}
 		writeMsg(w, http.StatusInternalServerError, "placement: "+err.Error())
@@ -661,6 +667,14 @@ func sendCreateToServer(w http.ResponseWriter, r *http.Request, c cluster.Client
 	fw.ForwardToServerOnce(w, r)
 }
 
+// writeOrchestratorUnreachable answers a create step that needed the
+// control cell while this remote-mode node cannot reach it: 503
+// orchestrator_unreachable with Retry-After, not the 500 an unknown
+// placement error gets. Nothing was reserved, so a retry is safe.
+func writeOrchestratorUnreachable(w http.ResponseWriter, err error, writeError ErrorWriter, logger *slog.Logger) bool {
+	return errors.Is(err, cluster.ErrOrchestratorUnreachable) && WriteClassifiedError(w, err, writeError, logger)
+}
+
 // WriteClassifiedError answers err with apihttp.Classify's answer when the
 // table knows it, and reports whether it did. An error that only reaches
 // Classify's catch-all is left to the caller, which keeps its own answer
@@ -688,6 +702,11 @@ func WriteClassifiedError(w http.ResponseWriter, err error, writeError ErrorWrit
 // local create is rolled back.
 func WritePeerCallFailure(w http.ResponseWriter, err error, what string, writeError ErrorWriter, logger *slog.Logger) bool {
 	if !errors.Is(err, cluster.ErrPeerUnavailable) && !errors.Is(err, cluster.ErrPeerReplyLost) && !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, cluster.ErrOrchestratorUnreachable) {
+		// A cut link wraps the failed dial: WriteClassifiedError answers it
+		// with its code (orchestrator_unreachable).
 		return false
 	}
 	if logger != nil {

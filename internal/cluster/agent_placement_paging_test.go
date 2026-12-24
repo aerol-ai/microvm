@@ -19,7 +19,7 @@ import (
 // ceiling, and the failure returned an empty fallback view on a cold agent —
 // which a reconcile pass would read as "no routes anywhere". Page instead.
 func TestAgentPlacementsForShardsPagesInsteadOfOneUnboundedRead(t *testing.T) {
-	const total = 3*MaxPlacementPageLimit + 11
+	const total = 3*agentPlacementPageLimit + 11
 	unfilteredReads := 0
 	pageReads := 0
 	agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -35,8 +35,11 @@ func TestAgentPlacementsForShardsPagesInsteadOfOneUnboundedRead(t *testing.T) {
 				http.Error(w, "bad", http.StatusBadRequest)
 				return
 			}
-			if req.Limit > MaxPlacementPageLimit {
-				t.Errorf("page limit %d exceeds %d", req.Limit, MaxPlacementPageLimit)
+			// Each page holds the server's FSM read lock while it is built,
+			// about 2.5 us a row: the agent asks for 1000-row pages, not the
+			// server's 5000 maximum.
+			if req.Limit != agentPlacementPageLimit || agentPlacementPageLimit > 1000 {
+				t.Errorf("page limit %d, want %d (at most 1000)", req.Limit, agentPlacementPageLimit)
 			}
 			start := 0
 			if req.PageToken != "" {

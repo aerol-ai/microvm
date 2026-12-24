@@ -205,6 +205,9 @@ func TestPlacementFeedWanted(t *testing.T) {
 		"the API on an ingress": {config.Config{AgentSandboxAPI: true, NodeRole: config.NodeRoleIngress}, true},
 		"the API on a worker":   {config.Config{AgentSandboxAPI: true, NodeRole: config.NodeRoleWorker}, false},
 		"neither":               {config.Config{NodeRole: config.NodeRoleIngress}, false},
+		// Phase 3 item 4: a remote gateway routes from the feed in a cut.
+		"a remote gateway": {config.Config{ClusterOrchestratorRemote: true, NodeRole: config.NodeRoleIngress}, true},
+		"a remote worker":  {config.Config{ClusterOrchestratorRemote: true, NodeRole: config.NodeRoleWorker}, false},
 	} {
 		if got := placementFeedWanted(tc.cfg); got != tc.want {
 			t.Errorf("%s = %v, want %v", name, got, tc.want)

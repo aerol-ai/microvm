@@ -2,7 +2,10 @@ package v1
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +16,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/api/clusterroute"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // Each v1 wrap hands this package's logger to clusterroute: a refusal that
@@ -53,6 +57,29 @@ func TestClusterWrapsLogWhatTheAnswerHides(t *testing.T) {
 		}
 	}
 	t.Run("snapshot wrap", snapshotWrapLogsWhatTheAnswerHides)
+}
+
+// Phase 3 item 4: both v1 sandbox wraps answer a lookup that needed the
+// cut-off control cell with v1's code, orchestrator_unreachable, so an SDK
+// can tell a cut from any other 503.
+func TestClusterWrapsAnswerACutWithItsCode(t *testing.T) {
+	t.Cleanup(clusterroute.ResetLogLimits)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
+	svc.AttachCluster(&ownerOfStubCluster{Noop: cluster.NewNoop("node-a", "http://node-a", ""),
+		err: fmt.Errorf("%w: no cell node in view", cluster.ErrOrchestratorUnreachable)})
+	h := &handlers{deps: Deps{Service: svc, Logger: logger}}
+	for wrapName, wrap := range map[string]func(http.Handler) http.Handler{"forward": h.clusterForwardWrap, "destroy": h.clusterDestroyForwardWrap} {
+		req := httptest.NewRequest(http.MethodDelete, "/v1/sandboxes/sb-1", nil)
+		req.SetPathValue("id", "sb-1")
+		rr := httptest.NewRecorder()
+		wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("local handler ran") })).ServeHTTP(rr, req)
+		var body models.ErrorResponse
+		_ = json.Unmarshal(rr.Body.Bytes(), &body)
+		if rr.Code != http.StatusServiceUnavailable || body.Code != models.ErrorCodeOrchestratorUnreachable || rr.Header().Get("Retry-After") == "" {
+			t.Errorf("%s: answer %d %+v Retry-After %q, want 503 orchestrator_unreachable with Retry-After", wrapName, rr.Code, body, rr.Header().Get("Retry-After"))
+		}
+	}
 }
 
 // The v1 snapshot wrap hands this package's logger to clusterroute too: a

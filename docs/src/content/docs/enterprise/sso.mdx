@@ -957,7 +957,7 @@ Every action that changes something is recorded, with one exception. Calls in th
 | `SB_IDENTITY_FILE` | Empty | The identity file. Empty means tokens-only mode. |
 | `SB_TOKEN_MAX_TTL` | `8760h` (365 days) | The longest an API token may last. 90 days at most in enterprise mode. |
 | `SB_IDENTITY_SYNC_INTERVAL` | `5s` | How often servers without the cluster's shared state fetch token changes. |
-| `SB_IDENTITY_MAX_STALE` | `60s` | After this long without a sync, a server refuses API tokens, except to read metrics. |
+| `SB_IDENTITY_MAX_STALE` | `60s` (`6h` when `SB_CLUSTER_ORCHESTRATOR=remote`) | After this long without a sync, a server refuses API tokens, except to read metrics. On a split install the copy can be 6 hours old, so tokens keep working through a link cut; a token revoked during the cut stops working within about 30 seconds of the link coming back. Set it lower to shorten that window. |
 | `SB_PAT_SCOPE` | `any` | `host` limits the server token to the server and cluster servers. Enterprise mode requires it. |
 | `SB_PUBLIC_API_SOCKET` | `/run/sandboxd-public/api.sock` | The socket Caddy uses when `SB_PAT_SCOPE=host`. |
 | `SB_PAT_LOCAL_LISTEN` | Empty | With `SB_PAT_SCOPE=host`, a loopback listener of its own (`127.0.0.1:<port>`) where the server token works; the API port then takes it from no one, loopback included. The node's own tools (`sandboxd key rotate`, the upgrade check, `sandboxd init`, `join` and `adopt`) send the server token there. Pick a port no other listener uses: the node refuses one that is (21213 is the ingress proxy's) or one in `SB_L4_PORT_RANGE_START`..`END`. The Helm chart sets `127.0.0.1:21219` in enterprise mode, since a mesh sidecar delivers outside callers from loopback. |

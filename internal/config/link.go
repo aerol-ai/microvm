@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // BYOC link settings (plans/managed-sandbox-plane.md Phase 2 item 1).
@@ -144,6 +145,16 @@ func (c Config) ServesSandboxRoutes() bool { return !c.ClusterNoSandboxRoutes }
 // TestLinkLanesBoundMatches keeps the two equal.
 const MaxLinkLanes = 16
 
+// DefaultRemoteIdentityMaxStale is SB_IDENTITY_MAX_STALE's default on a
+// remote-mode node (plans/managed-sandbox-plane.md ER6 item 10): API tokens
+// keep working 6 hours into a link cut, where a flat cluster's 60 s would
+// lock every caller out of their running sandboxes within a minute. A
+// token revoked during a cut stops working once the mirror's next good sync
+// replays the revoke: within about 30 s of the link coming back (the
+// mirror's retry backoff is capped at 30 s, plus one 5 s poll). A customer
+// who wants a shorter window sets SB_IDENTITY_MAX_STALE.
+const DefaultRemoteIdentityMaxStale = 6 * time.Hour
+
 // orchestratorRemoteEnv reports SB_CLUSTER_ORCHESTRATOR=remote for the
 // cluster checks that run before loadLinkConfig, which refuses a bad value.
 func orchestratorRemoteEnv() bool {
@@ -159,6 +170,9 @@ func (cfg *Config) loadLinkConfig() error {
 		cfg.ClusterOrchestratorRemote = true
 	default:
 		return fmt.Errorf("SB_CLUSTER_ORCHESTRATOR must be local or remote, got %q", v)
+	}
+	if cfg.ClusterOrchestratorRemote {
+		cfg.IdentityMaxStale = getEnvDuration("SB_IDENTITY_MAX_STALE", DefaultRemoteIdentityMaxStale)
 	}
 	cfg.ClusterLinkListenAddr = strings.TrimSpace(os.Getenv("SB_CLUSTER_LINK_LISTEN"))
 	cfg.ClusterLinkEndpoints = nil
