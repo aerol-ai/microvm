@@ -173,9 +173,10 @@ func (h *handlers) clusterInternalAPITokenWrite(w http.ResponseWriter, r *http.R
 //     token named as the Kubernetes operator's, which the servers take on
 //     routes that are Aerol's on a remote cell (pkg/api fleet_ticket.go
 //     aerolOnly). The customer's gateway must not mint those.
-//   - created_by bounded and printable: the apply's fixed rule
-//     (cluster.CheckSignedCreatedBy), so it fails here rather than in the
-//     apply, and this build's Unicode tables (cluster.SafeToPrint).
+//   - created_by bounded and printable, so it fails here rather than in
+//     the apply: this build's Unicode tables (cluster.SafeToPrint), which
+//     refuse all that the apply's fixed rule refuses, then the apply's
+//     own check (cluster.CheckSignedCreatedBy) for the bound.
 //
 // The gateway's role comes from its verified certificate and admitted
 // record (cluster.PeerRole), never from the request. A worker gets
