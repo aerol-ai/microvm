@@ -372,14 +372,12 @@ func (h *handlers) createTemplate(w http.ResponseWriter, r *http.Request) {
 
 // localTemplates is this node's templates, for GET /v1/templates. Listing
 // them also counts, and warns once about, the templates an operator must
-// create again (Service.FlagTemplatesNeedingRecreate). Here and not in
-// Service.ListTemplates, which the warm pool's refill calls too.
+// create again (Service.ListTemplatesCountingRecreate). Here and not in
+// Service.ListTemplates, which the warm pool's refill calls too. The list
+// comes from the count, so the gauge is never set from a list read before
+// another count.
 func (h *handlers) localTemplates(ctx context.Context) ([]*models.Template, error) {
-	templates, err := h.deps.Service.ListTemplates(ctx)
-	if err == nil {
-		h.deps.Service.FlagTemplatesNeedingRecreate(templates)
-	}
-	return templates, err
+	return h.deps.Service.ListTemplatesCountingRecreate(ctx)
 }
 
 func (h *handlers) listTemplates(w http.ResponseWriter, r *http.Request) {
