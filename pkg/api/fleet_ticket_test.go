@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -652,6 +653,7 @@ func TestFleetTicketAuditRecord(t *testing.T) {
 	sink := &recSink{}
 	svc.UseAuditSinkForTest(sink)
 	s := NewServer(discardLogger(), svc, nil, nil, remoteCellConfig(key), "pat-token", nil)
+	leaderSinceLongAgo(t, s)
 	h, _ := ticketProbe(s)
 
 	req := newTicketRequest(http.MethodPost, "/v1/cluster/nodes/w-1/drain", "")
@@ -759,7 +761,7 @@ func TestFleetTicketUnusableKeysRefuseAll(t *testing.T) {
 
 func TestTicketRefusalMessages(t *testing.T) {
 	for _, reason := range []string{"not_direct", "malformed", "unknown_key", "bad_signature", "expired", "not_yet_valid", "too_long",
-		"wrong_cell", "replay", "wrong_route", "wrong_action", "wrong_request", "wrong_body", "body_too_large", "body_unreadable", "replay_cache_full", "no_leader", "not_leader"} {
+		"wrong_cell", "replay", "wrong_route", "wrong_action", "wrong_request", "wrong_body", "body_too_large", "body_unreadable", "replay_cache_full", "no_leader", "not_leader", "new_leader"} {
 		e := &fleetTicketRefusal{reason: reason}
 		if m := e.message(); m == "fleet ticket refused" || !strings.HasPrefix(m, "fleet ticket refused: ") {
 			t.Errorf("%s: message %q", reason, m)
@@ -782,9 +784,20 @@ type cellCluster struct {
 	leader  *string
 	members map[string]cluster.Member
 	forward func(self string, target cluster.Endpoint, w http.ResponseWriter, r *http.Request)
+	// since is each server's term start as leader; a server missing from
+	// it has not recorded one yet.
+	since map[string]time.Time
 }
 
 func (c cellCluster) Leader() string { return *c.leader }
+
+func (c cellCluster) LeaderTermStart() (time.Time, bool) {
+	if *c.leader != c.SelfNodeID() {
+		return time.Time{}, false
+	}
+	at, ok := c.since[c.SelfNodeID()]
+	return at, ok
+}
 
 func (c cellCluster) LookupMember(id string) (cluster.Member, bool) {
 	m, ok := c.members[id]
@@ -803,30 +816,8 @@ func (c cellCluster) ForwardHTTP(target cluster.Endpoint, w http.ResponseWriter,
 // nothing. A ticket the follower refuses is never forwarded.
 func TestFleetTicketForwardPath(t *testing.T) {
 	key := ticketKey(1)
-	cfg := remoteCellConfig(key)
-	leader := "srv-l"
-	members := map[string]cluster.Member{}
-	for _, id := range []string{"srv-l", "srv-a", "srv-b"} {
-		members[id] = cluster.Member{NodeID: id, Alive: true, InternalURL: "https://" + id + ":7001"}
-	}
-	servers := map[string]*Server{}
-	handlers := map[string]http.Handler{}
-	ran := map[string]func() []probeCall{}
-	var forwards []string
-	forward := func(self string, target cluster.Endpoint, w http.ResponseWriter, r *http.Request) {
-		forwards = append(forwards, self+">"+target.NodeID)
-		fwd := r.Clone(r.Context())
-		fwd.TLS = peerTLSRole(self, controlplane.NodeRoleServer)
-		fwd.Header.Set(cluster.HeaderForwarded, "1")
-		fwd.RemoteAddr = "10.0.0.2:7001"
-		handlers[target.NodeID].ServeHTTP(w, fwd)
-	}
-	for id := range members {
-		svc := service.New(cfg, discardLogger(), nil, nil, nil, nil, nil, nil, nil)
-		svc.AttachCluster(cellCluster{Noop: cluster.NewNoop(id, "", ""), leader: &leader, members: members, forward: forward})
-		servers[id] = NewServer(discardLogger(), svc, nil, nil, cfg, "pat-token", nil)
-		handlers[id], ran[id] = ticketProbe(servers[id])
-	}
+	cell := newTestCell(remoteCellConfig(key), "srv-l", "srv-l", "srv-a", "srv-b")
+	handlers, ran, members := cell.handlers, cell.ran, cell.members
 	const drain = "/v1/cluster/nodes/w-1/drain"
 	body := `{"grace_seconds":600}`
 	ticket := func() string {
@@ -871,23 +862,23 @@ func TestFleetTicketForwardPath(t *testing.T) {
 
 	// A follower refuses a ticket for another call itself; nothing goes
 	// to the leader.
-	sent := len(forwards)
-	if rec := send("srv-a", ticket(), `{"grace_seconds":0}`); rec.Code != http.StatusForbidden || len(forwards) != sent {
-		t.Fatalf("a wrong body on a follower: %d, forwards %d", rec.Code, len(forwards)-sent)
+	sent := len(cell.forwards)
+	if rec := send("srv-a", ticket(), `{"grace_seconds":0}`); rec.Code != http.StatusForbidden || len(cell.forwards) != sent {
+		t.Fatalf("a wrong body on a follower: %d, forwards %d", rec.Code, len(cell.forwards)-sent)
 	}
 
 	// No leader, or a leader the follower cannot reach: 503, and the same
 	// ticket works once the leader is back.
 	later := ticket()
-	leader = ""
+	cell.leader = ""
 	if rec := send("srv-a", later, body); rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
 		t.Fatalf("no leader: %d %v", rec.Code, rec.Header())
 	}
-	leader = "srv-gone"
+	cell.leader = "srv-gone"
 	if rec := send("srv-a", later, body); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "cannot be reached") {
 		t.Fatalf("an unknown leader: %d %s", rec.Code, rec.Body.String())
 	}
-	leader = "srv-l"
+	cell.leader = "srv-l"
 	members["srv-l"] = cluster.Member{NodeID: "srv-l", Alive: false, InternalURL: "https://srv-l:7001"}
 	if rec := send("srv-a", later, body); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("a dead leader: %d", rec.Code)
@@ -904,8 +895,8 @@ func TestFleetTicketForwardPath(t *testing.T) {
 	fwd.Header.Set("Authorization", "Bearer "+moved)
 	fwd.TLS = peerTLSRole("srv-a", controlplane.NodeRoleServer)
 	fwd.Header.Set(cluster.HeaderForwarded, "1")
-	sent = len(forwards)
-	if rec := serveReq(handlers["srv-b"], fwd); rec.Code != http.StatusServiceUnavailable || len(forwards) != sent ||
+	sent = len(cell.forwards)
+	if rec := serveReq(handlers["srv-b"], fwd); rec.Code != http.StatusServiceUnavailable || len(cell.forwards) != sent ||
 		!strings.Contains(rec.Body.String(), "leader changed") {
 		t.Fatalf("a forward on a follower: %d %s", rec.Code, rec.Body.String())
 	}
@@ -988,5 +979,259 @@ func TestServeAuditWithoutHook(t *testing.T) {
 	serveAudit(nil, rec, httptest.NewRequest(http.MethodPost, "/", nil), apihttp.RouteCall{}, nil)
 	if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
 		t.Fatalf("no hook, no handler: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+// testCell is a cell's servers in one process: who leads, each server's
+// term start as leader, the gossip index, and a forward served on the
+// target's handler as the cluster's node-pinned mTLS forward delivers it
+// (the sender's server certificate, the forward marker, Authorization and
+// the body as sent).
+type testCell struct {
+	cfg      config.Config
+	leader   string
+	since    map[string]time.Time
+	members  map[string]cluster.Member
+	servers  map[string]*Server
+	handlers map[string]http.Handler
+	ran      map[string]func() []probeCall
+	forwards []string
+}
+
+// newTestCell builds the cell's servers, each a leader since an hour ago
+// when it leads, so the term fence passes until a test moves it.
+func newTestCell(cfg config.Config, leader string, ids ...string) *testCell {
+	c := &testCell{
+		cfg: cfg, leader: leader, since: map[string]time.Time{}, members: map[string]cluster.Member{},
+		servers: map[string]*Server{}, handlers: map[string]http.Handler{}, ran: map[string]func() []probeCall{},
+	}
+	for _, id := range ids {
+		c.members[id] = cluster.Member{NodeID: id, Alive: true, InternalURL: "https://" + id + ":7001"}
+		c.since[id] = time.Now().Add(-time.Hour)
+		c.start(id)
+	}
+	return c
+}
+
+// start builds server id afresh: a new process, with an empty replay
+// record, as after a restart.
+func (c *testCell) start(id string) {
+	svc := service.New(c.cfg, discardLogger(), nil, nil, nil, nil, nil, nil, nil)
+	svc.AttachCluster(cellCluster{Noop: cluster.NewNoop(id, "", ""), leader: &c.leader, members: c.members, forward: c.forward, since: c.since})
+	c.servers[id] = NewServer(discardLogger(), svc, nil, nil, c.cfg, "pat-token", nil)
+	c.handlers[id], c.ran[id] = ticketProbe(c.servers[id])
+}
+
+func (c *testCell) forward(self string, target cluster.Endpoint, w http.ResponseWriter, r *http.Request) {
+	c.forwards = append(c.forwards, self+">"+target.NodeID)
+	fwd := r.Clone(r.Context())
+	fwd.TLS = peerTLSRole(self, controlplane.NodeRoleServer)
+	fwd.Header.Set(cluster.HeaderForwarded, "1")
+	fwd.RemoteAddr = "10.0.0.2:7001"
+	c.handlers[target.NodeID].ServeHTTP(w, fwd)
+}
+
+// leaderSinceLongAgo puts s's term start an hour back, for a test about
+// something other than the term fence.
+func leaderSinceLongAgo(t *testing.T, s *Server) {
+	t.Helper()
+	setTicketAuth(t, s, func(a *fleetTicketAuthenticator) {
+		a.termStart = func() (time.Time, bool) { return time.Now().Add(-time.Hour), true }
+	})
+}
+
+// The term fence: a leader takes only tickets signed from its term start
+// plus MaxSkew plus termFenceSlack, so a copy of a ticket an old leader
+// (or the same server before a restart) took is refused, with no record
+// of the old take needed. A 503 with the wait until the fence, nothing
+// spent; a ticket signed after the fence works.
+func TestFleetTicketTermFence(t *testing.T) {
+	key := ticketKey(1)
+	cell := newTestCell(remoteCellConfig(key), "srv-a", "srv-a", "srv-b")
+	const drain = "/v1/cluster/nodes/w-1/drain"
+	signed := func(at time.Time) string {
+		req := newTicketRequest(http.MethodPost, drain, "")
+		tk := ticketFor(t, req, "", "node.drain")
+		tk.IssuedAt, tk.ExpiresAt = at.Truncate(time.Second), at.Truncate(time.Second).Add(fleetticket.MaxLife)
+		return bearerOf(t, key, tk)
+	}
+	send := func(to, bearer string) *httptest.ResponseRecorder {
+		req := newTicketRequest(http.MethodPost, drain, "")
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		return serveReq(cell.handlers[to], req)
+	}
+	fenced := func(name string, rec *httptest.ResponseRecorder, wantRetry int) {
+		t.Helper()
+		retry, _ := strconv.Atoi(rec.Header().Get("Retry-After"))
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "new leader") || retry < wantRetry-1 || retry > wantRetry+1 {
+			t.Fatalf("%s: %d Retry-After %q %s, want 503 new_leader, Retry-After about %d", name, rec.Code, rec.Header().Get("Retry-After"), rec.Body.String(), wantRetry)
+		}
+	}
+	fence := int((fleetticket.MaxSkew + termFenceSlack) / time.Second)
+
+	// srv-a has led for an hour and takes a ticket.
+	old := signed(time.Now().Add(-30 * time.Second))
+	if rec := send("srv-a", old); rec.Code != http.StatusAccepted {
+		t.Fatalf("before the election: %d %s", rec.Code, rec.Body.String())
+	}
+	// An election: srv-b leads from now. The copy is no replay to srv-b's
+	// empty record, but it was signed before the fence: refused, through a
+	// follower too, and refused again after the fence (it never becomes
+	// good), while nothing runs.
+	cell.leader, cell.since["srv-b"] = "srv-b", time.Now()
+	refusals := authCounter(authFailures, "fleet_ticket", "new_leader")
+	fenced("the copy on the new leader", send("srv-b", old), fence)
+	fenced("the copy through a follower", send("srv-a", old), fence)
+	fresh := signed(time.Now())
+	fenced("a ticket signed inside the fence", send("srv-b", fresh), fence)
+	if got := authCounter(authFailures, "fleet_ticket", "new_leader") - refusals; got != 3 || len(cell.ran["srv-b"]()) != 0 {
+		t.Fatalf("refusals counted %d, srv-b ran %d", got, len(cell.ran["srv-b"]()))
+	}
+	// Past the fence: a ticket signed now works; the old copy still not.
+	cell.since["srv-b"] = time.Now().Add(-time.Duration(fence+1) * time.Second)
+	if rec := send("srv-b", signed(time.Now())); rec.Code != http.StatusAccepted {
+		t.Fatalf("a ticket signed past the fence: %d %s", rec.Code, rec.Body.String())
+	}
+	fenced("the old copy past the fence", send("srv-b", old), 1)
+
+	// A restart of the leader is a new term: it forgot the tickets it
+	// took, and its term start is when it led again.
+	taken := signed(time.Now())
+	if rec := send("srv-b", taken); rec.Code != http.StatusAccepted {
+		t.Fatalf("before the restart: %d", rec.Code)
+	}
+	cell.start("srv-b")
+	cell.since["srv-b"] = time.Now()
+	fenced("a ticket taken before the restart", send("srv-b", taken), fence)
+	// Until the new leader's term start is recorded, no ticket: the wait
+	// covers one dead-owner tick and the fence.
+	delete(cell.since, "srv-b")
+	fenced("no term start yet", send("srv-b", signed(time.Now())), int(termStartUnknownRetry/time.Second))
+}
+
+// leaderTermStart: no cluster (tests only) fences on nothing; a client
+// that says when its term began is asked; any other client (the Noop a
+// cluster-mode service holds before the real one is attached) fences on
+// the server's own start.
+func TestLeaderTermStartSources(t *testing.T) {
+	key := ticketKey(1)
+	bare := NewServer(discardLogger(), nil, nil, nil, remoteCellConfig(key), "pat-token", nil)
+	if at, ok := bare.leaderTermStart(); !ok || !at.IsZero() {
+		t.Fatalf("no cluster: %v %v", at, ok)
+	}
+	svc := service.New(config.Config{}, discardLogger(), nil, nil, nil, nil, nil, nil, nil)
+	noop := NewServer(discardLogger(), svc, nil, nil, remoteCellConfig(key), "pat-token", nil)
+	if at, ok := noop.leaderTermStart(); !ok || !at.Equal(noop.ticketsSince) || noop.ticketsSince.IsZero() {
+		t.Fatalf("a client that cannot say: %v %v, want the server's start %v", at, ok, noop.ticketsSince)
+	}
+	cell := newTestCell(remoteCellConfig(key), "srv-a", "srv-a")
+	if at, ok := cell.servers["srv-a"].leaderTermStart(); !ok || !at.Equal(cell.since["srv-a"]) {
+		t.Fatalf("a client that says: %v %v", at, ok)
+	}
+}
+
+// With SB_AUDIT_API_RECORDS=off a ticket call still writes its record, and
+// so does a ticket refused for its call (it names its caller): they are the
+// customer's record of what Aerol did. The customer's own calls, and 401s
+// that name no caller, stay off, and so does the auth_denied loop. A
+// server that takes no ticket keeps no hook at all with "off".
+func TestFleetTicketRecordedWithRecordsOff(t *testing.T) {
+	key := ticketKey(1)
+	svc := service.New(config.Config{AuditAPIRecords: config.AuditAPIRecordsOff}, discardLogger(), storeWith(t, "ft-off"), nil, nil, nil, nil, nil, nil)
+	sink := &recSink{}
+	svc.UseAuditSinkForTest(sink)
+	s := NewServer(discardLogger(), svc, nil, nil, remoteCellConfig(key), "pat-token", nil)
+	leaderSinceLongAgo(t, s)
+	h, _ := ticketProbe(s)
+	if s.audit == nil || s.recordsAuthDenied() {
+		t.Fatalf("hook installed %v, auth_denied records %v; want the hook and no auth_denied", s.audit != nil, s.recordsAuthDenied())
+	}
+	drain := func(bearer, body string) int {
+		req := newTicketRequest(http.MethodPost, "/v1/cluster/nodes/w-1/drain", body)
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		return serveReq(h, req).Code
+	}
+	ticket := func(edit func(*fleetticket.Ticket)) (fleetticket.Ticket, string) {
+		tk := ticketFor(t, newTicketRequest(http.MethodPost, "/v1/cluster/nodes/w-1/drain", ""), "", "node.drain")
+		edit(&tk)
+		return tk, bearerOf(t, key, tk)
+	}
+
+	tk, bearer := ticket(func(*fleetticket.Ticket) {})
+	if code := drain(bearer, ""); code != http.StatusAccepted {
+		t.Fatalf("drain: %d", code)
+	}
+	if recs := sink.waitRecords(t, 1); len(recs) != 1 || recs[0].Caller == nil || recs[0].Caller.ID != "fleet_ticket:"+tk.IDString() ||
+		recs[0].Result == auditlog.APIResultDenied {
+		t.Fatalf("ticket call with off: %+v", recs)
+	}
+	sink.reset()
+	tk, bearer = ticket(func(*fleetticket.Ticket) {})
+	if code := drain(bearer, `{"x":1}`); code != http.StatusForbidden {
+		t.Fatalf("wrong body: %d", code)
+	}
+	if recs := sink.waitRecords(t, 1); len(recs) != 1 || recs[0].Result != auditlog.APIResultDenied || recs[0].Caller.ID != "fleet_ticket:"+tk.IDString() {
+		t.Fatalf("refused ticket with off: %+v", recs)
+	}
+
+	sink.reset()
+	if code := drain("pat-token", ""); code != http.StatusAccepted {
+		t.Fatalf("PAT drain: %d", code)
+	}
+	_, bearer = ticket(func(tk *fleetticket.Ticket) { tk.Cell = "use1-other-1" })
+	if code := drain(bearer, ""); code != http.StatusUnauthorized {
+		t.Fatalf("another cell: %d", code)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if recs := sink.records(); len(recs) != 0 {
+		t.Fatalf("off wrote the customer's call or a 401: %+v", recs)
+	}
+
+	flat := NewServer(discardLogger(), svc, nil, nil, config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer}, "pat-token", nil)
+	if flat.audit != nil {
+		t.Fatal("a server with no tickets keeps the hook with off")
+	}
+}
+
+// "Managed" is exactly a server with the link listener (config.RemoteCell):
+// only there do Aerol's routes refuse the customer's admin token, with a
+// ticket key or without. A single node, a flat cluster, a flat server that
+// serves no sandbox route, and a remote-mode worker keep today's rules.
+func TestAerolOnlyRuleIsExactlyTheLinkListener(t *testing.T) {
+	key := ticketKey(1)
+	set, _, ordinary := opTokens(t)
+	noSandboxes := config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer, ClusterNoSandboxRoutes: true}
+	for _, tc := range []struct {
+		name    string
+		cfg     config.Config
+		managed bool
+	}{
+		{"single node", config.Config{}, false},
+		{"flat cluster server", config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer}, false},
+		{"flat server serving no sandbox route", noSandboxes, false},
+		{"remote-mode worker", config.Config{EnableCluster: true, NodeRole: config.NodeRoleWorker, ClusterOrchestratorRemote: true}, false},
+		{"link listener, no ticket key", remoteCellConfig(), true},
+		{"link listener and a ticket key", remoteCellConfig(key), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := opNode(set, tc.cfg, nil)
+			if s.remoteCell != tc.managed || tc.cfg.RemoteCell() != tc.managed || s.remoteCell != (tc.cfg.ClusterLinkListenAddr != "") {
+				t.Fatalf("remoteCell %v, config %v, want %v", s.remoteCell, tc.cfg.RemoteCell(), tc.managed)
+			}
+			h, _ := ticketProbe(s)
+			for pattern := range fleetTicketRoutes {
+				row, _ := routetable.Lookup(routetable.API, pattern)
+				method, path, _ := strings.Cut(pattern, " ")
+				req := newTicketRequest(method, strings.NewReplacer("{id}", "w-1", "{sha256}", strings.Repeat("ab", 32)).Replace(path), "")
+				req.Header.Set("Authorization", "Bearer "+ordinary)
+				want := http.StatusAccepted
+				if tc.managed && row.AerolOnRemoteCell {
+					want = http.StatusForbidden
+				}
+				if rec := serveReq(h, req); rec.Code != want {
+					t.Errorf("%s: the customer's admin token got %d, want %d", pattern, rec.Code, want)
+				}
+			}
+		})
 	}
 }

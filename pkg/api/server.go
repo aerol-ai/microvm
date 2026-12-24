@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/internal/config"
@@ -96,6 +97,9 @@ type Server struct {
 	// ticketToLeader sends a follower's ticket call to the leader
 	// (fleet_ticket.go); set only where tickets are on.
 	ticketToLeader func(http.ResponseWriter, *http.Request)
+	// ticketsSince is when this server began to take tickets: the term
+	// fence for a cluster client that cannot say when its term began.
+	ticketsSince time.Time
 	// pprofEnabled mounts /debug/pprof/ for fleet.admin (SB_ENABLE_PPROF,
 	// pprof.go).
 	pprofEnabled bool
@@ -242,9 +246,11 @@ func NewServer(logger *slog.Logger, service *service.Service, dockerClient *dock
 	s.authChain = buildAuthChain(s.patAuth(), s.sandboxTokenAuth(), validator, options.credentials)
 	// Fleet tickets: only on a server of a remote cell with a region key.
 	s.authChain = s.withFleetTickets(cfg, s.authChain)
-	if service != nil && service.APIRecordsConfigured() {
+	if service != nil && (service.APIRecordsConfigured() || cfg.FleetTicketsOn()) {
 		// Before registerRoutes: every surface captures the hook when it
-		// mounts its routes.
+		// mounts its routes. Where tickets are on the hook stays with
+		// SB_AUDIT_API_RECORDS=off: a ticket call is recorded whatever it
+		// says (recordRoute asks the policy per caller).
 		s.audit = s.recordRoute
 	}
 	if cfg.FleetTicketsOn() && options.ticketActions != nil {

@@ -183,15 +183,20 @@ func (l *authDeniedLimiter) sweep(now time.Time) {
 
 // recordAuthFailure writes the evidence of a refused request (see above).
 func (s *Server) recordAuthFailure(r *http.Request, f *authFailure) {
-	if s.service == nil || s.audit == nil || !s.service.APIAuditPolicy().Enabled {
+	if s.service == nil || s.audit == nil {
 		return
 	}
-	route := describeRoute(r)
 	if f.status != http.StatusUnauthorized {
 		if !f.hasCaller {
 			return
 		}
+		// The caller's policy: a refused fleet ticket that named its
+		// caller is Aerol's attempt, recorded with "off" too.
 		ctx := controlplane.ContextWithAccess(r.Context(), f.caller)
+		if !s.service.APIAuditPolicyFor(ctx).Enabled {
+			return
+		}
+		route := describeRoute(r)
 		s.service.RecordAPICall(withCorrelationID(ctx, r), service.APICall{
 			Method: r.Method, Route: route.route, Status: f.status,
 			SandboxID: route.sandboxID, Target: route.target, Denied: true,
@@ -199,6 +204,11 @@ func (s *Server) recordAuthFailure(r *http.Request, f *authFailure) {
 		})
 		return
 	}
+	// A 401 names no caller: the customer's switch decides.
+	if !s.service.APIAuditPolicy().Enabled {
+		return
+	}
+	route := describeRoute(r)
 	source := s.clientAddress(r)
 	ok, count := s.authDenied.admit(source, authDeniedRequest{method: r.Method, route: route.route, reason: f.reason})
 	if !ok {
@@ -208,9 +218,11 @@ func (s *Server) recordAuthFailure(r *http.Request, f *authFailure) {
 }
 
 // recordsAuthDenied reports whether this server can ever write an
-// auth_denied record: api records are not off.
+// auth_denied record: api records are not off. Not s.audit != nil: a
+// server that takes fleet tickets keeps its hook with "off", for the
+// ticket calls only.
 func (s *Server) recordsAuthDenied() bool {
-	return s.service != nil && s.audit != nil && s.authDenied != nil
+	return s.service != nil && s.service.APIRecordsConfigured() && s.audit != nil && s.authDenied != nil
 }
 
 // flushAuthDenied writes the records takeOwed returns. While the audit

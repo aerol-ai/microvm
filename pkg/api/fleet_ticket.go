@@ -48,26 +48,38 @@ import (
 //	           hash, which the handler holds the bytes to)
 //	leader     the leader serves every ticket call: a server that is not
 //	           the leader forwards a good ticket there, without taking it
+//	term       signed after the leader began to lead: from its term start
+//	           plus MaxSkew plus termFenceSlack
 //	replay     the leader has not taken the ticket before
 //
 // The first four are 401s: the ticket is no good here. The route and the
 // request are 403s naming the ticket's caller: the ticket is good, for
-// another call. A body over 1 MiB is a 413. No leader, or a forward that
-// reached a server that no longer leads, is a 503 with Retry-After, and
-// the ticket is not spent. Every refusal is counted in
-// aerolvm_auth_failures_total under kind fleet_ticket with its reason.
+// another call. A body over 1 MiB is a 413. No leader, a forward that
+// reached a server that no longer leads, and a ticket signed before the
+// term fence are 503s with Retry-After, and nothing is spent. Every
+// refusal is counted in aerolvm_auth_failures_total under kind
+// fleet_ticket with its reason.
 //
 // Replays. Only the leader takes a ticket, and it keeps the ids it took
 // until they expire. A follower checks a ticket in full, so it forwards no
 // junk, but takes nothing: the forward is the one call the leader takes,
 // never a replay of a take on the follower. So the same ticket sent to two
 // servers, or twice to one, reaches the one leader twice, and the leader
-// refuses the second copy. What is left: the leader's record is its own
-// memory, so a copy sent after a leader change or a leader restart, and
-// before the ticket expires, is taken once more by the new leader. It can
-// only repeat the exact call the ticket names, on this cell, within its
-// five minutes, and every call a ticket opens sets a state (stopped,
-// cordoned, finalized), so running it twice leaves the cell as once.
+// refuses the second copy. The record is the leader's memory, so a new
+// leader, or the same server after a restart, knows nothing of what was
+// taken before; the term fence covers that. A new leader takes no ticket
+// signed before its term start plus MaxSkew (the fleet manager's clock may
+// run up to a minute ahead), so no ticket an old leader took can run
+// again, and none that a deposed leader (out within Raft's 500 ms lease)
+// could still take. The cost: no ticket for about a minute after each
+// election; the fleet manager signs a new one after Retry-After.
+//
+// Why not record ticket ids in Raft: every ticket call would wait for a
+// Raft write before it runs, the FSM and its snapshots would carry a
+// table of short-lived ids with its own expiry sweep, and a new FSM
+// command is a change every server's log replay must understand forever.
+// The fence needs no new state, and elections are rare.
+//
 // Serving every ticket call on the leader moves no work: the rollout
 // routes, evacuate and leader transfer run there anyway, and drain,
 // cordon and upgrade-prepare are a Raft write or a call to the node from
@@ -76,8 +88,11 @@ import (
 // The caller is controlplane.FleetTicketAccess: fleet.admin and nothing
 // else, never host power. Its api record carries the ticket's id, the
 // person, the route and target, and the action and reason (service
-// RecordAPICall); a log line names each ticket taken. Aerol's action log
-// (Phase 4 g, not built) plugs in with WithFleetTicketActionLog.
+// RecordAPICall). It is written even with SB_AUDIT_API_RECORDS=off, the
+// customer's switch for their own calls: it is their record of what
+// Aerol did (service.APIAuditPolicyFor). A log line names each ticket
+// taken. Aerol's action log (Phase 4 g, not built) plugs in with
+// WithFleetTicketActionLog.
 
 // maxTicketBody is the largest body a ticket's hash is checked on. The
 // routes a ticket opens take small JSON; the one large body, a release
@@ -95,6 +110,15 @@ const maxReplayEntries = 100_000
 // ticket new again.
 const replayHold = time.Minute
 
+// termFenceSlack is added to the term fence past fleetticket.MaxSkew: the
+// old leader may take a ticket until Raft's leader lease (500 ms) runs out
+// after the election, and the term start is read in whole seconds.
+const termFenceSlack = 2 * time.Second
+
+// termStartUnknownRetry is the Retry-After while a new leader's term start
+// is not recorded yet: one 5 s dead-owner tick, then the fence.
+const termStartUnknownRetry = 5*time.Second + fleetticket.MaxSkew + termFenceSlack
+
 // fleetTicketRefusal is one refused ticket: its status, its metric reason,
 // and, past the signature, the ticket's caller, so a 403 is an api record
 // that names them.
@@ -102,6 +126,8 @@ type fleetTicketRefusal struct {
 	status int
 	reason string
 	caller *controlplane.Access
+	// retryAfter, when set, is the refusal's own Retry-After in seconds.
+	retryAfter int
 }
 
 func (e *fleetTicketRefusal) Error() string { return "fleet ticket refused: " + e.reason }
@@ -139,6 +165,8 @@ func (e *fleetTicketRefusal) message() string {
 		return "fleet ticket refused: the cell has no leader right now; retry with the same ticket"
 	case "not_leader":
 		return "fleet ticket refused: the leader changed while the call was forwarded; retry with the same ticket"
+	case "new_leader":
+		return "fleet ticket refused: the cell has a new leader, which takes only tickets signed after it took over; sign a new ticket after Retry-After"
 	}
 	return "fleet ticket refused"
 }
@@ -147,13 +175,22 @@ func refuseTicket(status int, reason string, caller *controlplane.Access) error 
 	return &fleetTicketRefusal{status: status, reason: reason, caller: caller}
 }
 
+// refuseTicketAfter is a 503 that says when to send a new ticket: wait,
+// rounded up to whole seconds, at least one.
+func refuseTicketAfter(reason string, caller *controlplane.Access, wait time.Duration) error {
+	secs := int((wait + time.Second - 1) / time.Second)
+	return &fleetTicketRefusal{status: http.StatusServiceUnavailable, reason: reason, caller: caller, retryAfter: max(secs, 1)}
+}
+
 // mapTicketRefusal maps a refusal into the edge's authFailure.
 func mapTicketRefusal(linkKind string, e *fleetTicketRefusal) *authFailure {
 	f := &authFailure{status: e.status, kind: linkKind, reason: e.reason, message: e.message()}
-	switch e.reason {
-	case "replay_cache_full":
+	switch {
+	case e.retryAfter > 0:
+		f.retryAfter = e.retryAfter
+	case e.reason == "replay_cache_full":
 		f.retryAfter = 60
-	case "no_leader", "not_leader":
+	case e.reason == "no_leader" || e.reason == "not_leader":
 		// About one election.
 		f.retryAfter = 1
 	}
@@ -178,7 +215,10 @@ type fleetTicketAuthenticator struct {
 	// leader reports whether this server leads the cell, and whether the
 	// cell has a leader at all.
 	leader func() (self, known bool)
-	logger *slog.Logger
+	// termStart is when this server, the leader, started leading in its
+	// current term; ok is false while that is not recorded yet.
+	termStart func() (start time.Time, ok bool)
+	logger    *slog.Logger
 }
 
 // errTicketToLeader: a good ticket on a server that does not lead the
@@ -251,6 +291,19 @@ func (f fleetTicketAuthenticator) Authenticate(r *http.Request, bearer string) (
 		return controlplane.Access{}, true, refuseTicket(http.StatusServiceUnavailable, "not_leader", &access)
 	case !self:
 		return access, true, errTicketToLeader
+	}
+	// The term fence. The replay record is this leader's memory, so it
+	// knows nothing of what an old leader, or itself before a restart,
+	// took. So it takes only tickets signed after it began to lead: from
+	// its term start, plus MaxSkew for a fleet manager clock up to a
+	// minute ahead, plus termFenceSlack. Any ticket an old leader took was
+	// signed before that, as the old leader stopped leading within Raft's
+	// 500 ms lease. This holds while the fleet manager's clock is within
+	// MaxSkew of this server's, which the time check above needs too.
+	if start, ok := f.termStart(); !ok {
+		return controlplane.Access{}, true, refuseTicketAfter("new_leader", &access, termStartUnknownRetry)
+	} else if fence := start.Add(fleetticket.MaxSkew + termFenceSlack); t.IssuedAt.Before(fence) {
+		return controlplane.Access{}, true, refuseTicketAfter("new_leader", &access, fence.Sub(now))
 	}
 	// Last, so a ticket refused above is not spent: the fleet manager may
 	// fix the call and send the same ticket again.
@@ -460,10 +513,10 @@ func (s *Server) withFleetTickets(cfg config.Config, chain []authLink) []authLin
 			peer, ok := mtlsPeer(r)
 			return ok && s.nodeRole(r, peer) == controlplane.NodeRoleServer
 		},
-		leader: s.leadsCell,
+		leader: s.leadsCell, termStart: s.leaderTermStart,
 		logger: s.logger,
 	}}
-	s.ticketToLeader = s.forwardTicketToLeader
+	s.ticketToLeader, s.ticketsSince = s.forwardTicketToLeader, time.Now()
 	at := 1
 	for at < len(chain) && chain[at].kind == string(controlplane.PrincipalSandboxToken) {
 		at++
@@ -489,6 +542,22 @@ func (s *Server) leadsCell() (self, known bool) {
 	}
 	leader := strings.TrimSpace(c.Leader())
 	return leader != "" && leader == c.SelfNodeID(), leader != ""
+}
+
+// leaderTermStart is when this server started leading in its current term
+// (cluster.Cluster.LeaderTermStart). A server with no cluster (never a
+// remote cell; only tests) has no term to fence on. A client that cannot
+// say, as the Noop a cluster-mode service holds before the real client is
+// attached, fences on this server's own start: a restart is a new term.
+func (s *Server) leaderTermStart() (time.Time, bool) {
+	c := s.cell()
+	if c == nil {
+		return time.Time{}, true
+	}
+	if terms, ok := c.(interface{ LeaderTermStart() (time.Time, bool) }); ok {
+		return terms.LeaderTermStart()
+	}
+	return s.ticketsSince, true
 }
 
 // forwardTicketToLeader sends a ticket call this follower checked to the
