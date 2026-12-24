@@ -7594,8 +7594,10 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 
 	clusterTopology := ""
 	clusterNodes := 0
+	var clusterLink *models.ClusterLinkStatus
 	if s.cfg.EnableCluster {
 		clusterTopology = "ok"
+		clusterLink = cellLinkStatus(s.Cluster())
 		if c := s.Cluster(); c != nil {
 			// Health reports node counts and the topology contract, both
 			// of which are identity/role facts.
@@ -7620,6 +7622,7 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 		ClusterTopology: clusterTopology,
 		ClusterNodes:    clusterNodes,
 		KeyCustody:      keyCustody,
+		ClusterLink:     clusterLink,
 		Version:         version.Version,
 	}, nil
 }

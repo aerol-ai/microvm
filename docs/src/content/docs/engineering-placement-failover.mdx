@@ -645,6 +645,21 @@ Each server offers these counters at `GET /v1/metrics` (see [Dashboard](/dashboa
 | `aerolvm_cluster_route_leader_reads_limited_total` | Deletes of an id this node's lookup did not know that it answered without asking the leader, because its budget of 50 leader reads a second was spent. A steady count means a client deletes many ids that do not exist. |
 | `aerolvm_cluster_owner_cache_hits_total`, `_misses_total`, `_retries_total`, `_not_owner_total`, `_entries` | The owner cache, when it is on: calls routed from an entry, calls with no usable entry, cached forwards the owner turned down that were routed again, cached forwards this node turned down, and entries held. |
 
+## When a remote data plane loses its control cell
+
+In a split install (`SB_CLUSTER_ORCHESTRATOR=remote`, or `cluster.orchestrator.remote` in the Helm chart), the gateways and workers run in your network, and the servers (the control cell) run somewhere else. The gateways dial out to the cell over one link. Workers reach the cell through the gateways. If that link is cut:
+
+- **Sandboxes keep running.** The workers do not stop them. Sandboxes with `failover.policy=recreate` pause, as on any worker that loses the leader (see above).
+- **Calls that need the cell answer 503 with code `orchestrator_unreachable`** and a `Retry-After` header. That covers creates, deletes, other changes the cell records, and calls whose sandbox the gateway has to look up. The node sends this answer only when no call got to any cell node, so nothing ran there and the call is safe to send again. A call that got to the cell and lost its answer keeps its 502 or 504, so a create with no name is never sent twice.
+- **Gateways stay in the load balancer.** On a split install, a node is ready (`GET /ready`) once it has reached the cell since it started and, on a gateway, once its placement feed has loaded. Losing the cell after that does not make it not ready, so clients get the 503 with `Retry-After` instead of a closed port. A gateway that restarts during a cut stays not ready until the link is back: it has nothing to route from yet. Every other cluster keeps the usual rule: not ready after 10 seconds without the leader (`SB_READY_LEADER_GRACE`).
+- **`GET /health` keeps answering 200** and adds `cluster_link`: `state` (`up` or `down`), `linked_cell_nodes`, `leader_known` and `seconds_since_contact`. It names no node, since `/health` needs no token.
+- **API tokens keep working for 6 hours** into the cut. Gateways and workers check tokens against a copy of the cell's token list. On a split install that copy may be up to 6 hours old (`SB_IDENTITY_MAX_STALE`, 60 seconds on every other cluster). A token you revoke during the cut works until the link is back. Then the next sync applies the revoke and the token stops working. To lower that window, set `SB_IDENTITY_MAX_STALE` lower on the gateways and workers. API tokens then get 503 once that much time has passed in a cut.
+
+| Metric | What it tells you |
+|---|---|
+| `aerolvm_cluster_cell_link_up` | 1 while this gateway or worker reaches its cell, 0 while it cannot, with the cell (`SB_CELL_ID`) as `key`. The chart's `AerolVMCellUnreachable` alert fires when no gateway of an install has had the link for 5 minutes. |
+| `aerolvm_cluster_link_sessions_open` | Open link sessions on this node. On a gateway, 0 means it holds none to the cell. |
+
 ## Keeping secrets out of the Raft log
 
 Sandbox specs can contain secrets, so credentials are removed before a spec enters the Raft log. `opPlace`, `opClaimOrphan`, `opUpsertSpec`, `opReserve` and `opReserveBatch` all carry the sandbox spec. A raw spec may hold plaintext secrets, such as mount credentials or environment variables, and those must never enter the log in the clear.

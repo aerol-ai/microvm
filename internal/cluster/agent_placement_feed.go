@@ -52,6 +52,10 @@ type agentPlacementFeed struct {
 	rows   map[string]Placement
 	synced bool
 	cursor uint64
+	// loadedOnce is set by the first full load and never cleared (synced
+	// drops for each resync). A remote gateway is ready only once it is
+	// set (Agent.PlacementFeedState).
+	loadedOnce bool
 
 	// lastAnswered is when the control plane last answered a poll or a
 	// resync. maxStale is the age past which the rows are handed out in flux;
@@ -235,6 +239,7 @@ func (a *Agent) resyncPlacementFeed(ctx context.Context, f *agentPlacementFeed) 
 	f.rows = next
 	f.cursor = v0
 	f.synced = true
+	f.loadedOnce = true
 	f.lastAnswered = f.now()
 	if f.inFluxSent {
 		// The full view below replaces the all-in-flux one watchers hold.

@@ -460,6 +460,39 @@ func TestClassifyPeerCallFailures(t *testing.T) {
 	}
 }
 
+// Phase 3 item 4: a remote-mode node whose control cell is cut off answers
+// a call that needs the cell with 503 orchestrator_unreachable and a
+// Retry-After, in fixed words, however the error is wrapped. The dial
+// failure it wraps would get a 503 with no code; the code wins. A plain
+// peer failure keeps its own answer.
+func TestClassifyOrchestratorUnreachable(t *testing.T) {
+	refused := fmt.Errorf("%w: %w", cluster.ErrPeerUnavailable, &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.ParseIP("10.0.3.17"), Port: 7443}, Err: syscall.ECONNREFUSED})
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"no cell node in view", fmt.Errorf("%w: no cell node in view", cluster.ErrOrchestratorUnreachable)},
+		{"every try refused", fmt.Errorf("%w: %w", cluster.ErrOrchestratorUnreachable, refused)},
+		{"wrapped by the caller", fmt.Errorf("cluster: delete placement: %w", fmt.Errorf("%w: %w", cluster.ErrOrchestratorUnreachable, refused))},
+	} {
+		c := Classify(tc.err)
+		if c.Status != http.StatusServiceUnavailable || c.Code != models.ErrorCodeOrchestratorUnreachable ||
+			c.RetryAfter != cluster.OrchestratorUnreachableRetryAfterSeconds || c.Message != OrchestratorUnreachableMessage || !c.Log {
+			t.Fatalf("%s: classification = %+v, want a logged 503 orchestrator_unreachable with Retry-After %d", tc.name, c, cluster.OrchestratorUnreachableRetryAfterSeconds)
+		}
+		rec := httptest.NewRecorder()
+		WriteStoreAwareError(nil, rec, tc.err)
+		var body models.ErrorResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		if rec.Code != http.StatusServiceUnavailable || body.Code != models.ErrorCodeOrchestratorUnreachable || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("%s: WriteStoreAwareError = %d %+v Retry-After %q", tc.name, rec.Code, body, rec.Header().Get("Retry-After"))
+		}
+	}
+	if c := Classify(refused); c.Code != "" || c.RetryAfter != cluster.LeaderChangeRetryAfterSeconds {
+		t.Fatalf("a plain peer failure = %+v, want its own answer", c)
+	}
+}
+
 // A network policy the node's firewall can't enforce reaches the client as
 // 501 with its stable code and the service's message, which names the
 // refused field and the flag that fixes the node.

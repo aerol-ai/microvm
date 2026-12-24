@@ -1006,6 +1006,55 @@ failures. If every handshake fails for 10 minutes,
 [the edge stops serving TLS about an hour after a refused certificate](#the-edge-stops-serving-tls-about-an-hour-after-a-refused-certificate).
 An edge that restarts: its log (`-c edge`) says why.
 
+## AerolVMCellUnreachable
+
+**What it means.** This install runs gateways and workers for a control
+cell in another cluster (`cluster.orchestrator.remote`). No gateway has held a
+link to that cell for over 5 minutes. The `cell` label names the cell.
+
+While the link is down:
+
+- Sandboxes keep running on their workers. Sandboxes with
+  `failover.policy=recreate` pause until the link is back, as on any
+  worker that loses the cluster's leader.
+- Calls that need the cell answer 503 with code `orchestrator_unreachable`
+  and a `Retry-After` header: creates, deletes, other changes, and calls
+  whose sandbox the gateway must look up. Nothing ran in the cell, so a
+  client can send the call again.
+- Gateways stay ready. A gateway is ready once it has reached the cell
+  and loaded its placements since it started; losing the cell after that
+  does not take it out of the load balancer, so clients get the 503 with
+  `Retry-After` instead of a closed port.
+- API tokens keep working up to `SB_IDENTITY_MAX_STALE` into the cut (6
+  hours by default in this mode). A token revoked during the cut stops
+  working as soon as the link is back.
+- A gateway that restarts during the cut stays not ready until the link
+  is back: it has nothing to route from yet. Do not restart gateways to
+  "fix" a cut.
+
+**Check.**
+
+- `GET /health` on a gateway: `cluster_link.state` is `down`, and
+  `seconds_since_contact` says how long ago it last reached the cell.
+- The gateway's log: look for `cluster link: session to orchestrator
+  ended` and `cluster link: dial orchestrator failed`. The error on the
+  dial line says whether the connection or the TLS handshake failed.
+- From a gateway pod, can it reach each `host:port` in
+  `cluster.orchestrator.remote.endpoints` (port 443 for a cell made with
+  this chart's `controlOnly`)? A firewall, proxy or DNS change on your
+  side is the usual cause.
+- Is the cell itself up? Ask its operator (for a managed cell, Aerol).
+
+**Fix.**
+
+- Restore the outbound path to the link addresses. Gateways dial again on
+  their own; the alert clears within a minute of the first session.
+- The cell moved to new addresses: update `cluster.orchestrator.remote.endpoints`.
+  Running gateways pick up the change without a restart.
+- Want tokens to stop sooner in a long cut? Set `SB_IDENTITY_MAX_STALE`
+  lower on the gateways and workers. Calls with API tokens then answer 503
+  once that time has passed.
+
 ## SandboxdEdgeCertExpiring
 
 The per-instance version of

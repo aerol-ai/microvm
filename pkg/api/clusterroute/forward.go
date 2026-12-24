@@ -24,6 +24,9 @@ import (
 // ErrorWriter renders one error in the calling facade's envelope.
 type ErrorWriter func(w http.ResponseWriter, status int, message string)
 
+// CodeErrorWriter is ErrorWriter with a machine-readable error code.
+type CodeErrorWriter func(w http.ResponseWriter, status int, code, message string)
+
 // Options configures Wrap for one facade.
 type Options struct {
 	// PathKey is the request path value holding the sandbox id. "" means "id".
@@ -37,6 +40,11 @@ type Options struct {
 	ID func(*http.Request) string
 	// WriteError renders an error in the facade's envelope. Required.
 	WriteError ErrorWriter
+	// WriteErrorCode, when set, renders an error with a machine-readable
+	// code (v1's models.ErrorResponse.Code). Only the answers that have a
+	// code use it (orchestrator_unreachable); a facade whose SDK reads no
+	// AerolVM code leaves it nil and gets the same status and words.
+	WriteErrorCode CodeErrorWriter
 	// Destroy marks the route that deletes the sandbox. A sandbox left on a
 	// node an operator deleted has no owner to take the delete; a server
 	// deletes its placement instead (abandoned.go).
@@ -450,7 +458,7 @@ func (rt *router) route(fromLeader bool) (again bool) {
 		// A transient lookup failure: retryable, so 503 (v1 used to
 		// return 500 here). Fixed words: the error can name a server's
 		// internal URL.
-		WriteLookupFailed(w, write, opts.Logger, OwnerLookup, rt.id, err)
+		WriteLookupFailedCode(w, write, opts.WriteErrorCode, opts.Logger, OwnerLookup, rt.id, err)
 		return false
 	}
 	if owner.IsSelf {

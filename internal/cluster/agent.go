@@ -1839,6 +1839,11 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 	members := a.controlPlaneMembers()
 	if len(members) == 0 {
 		a.logNoControlPlaneMembers(method, publicPath, internalPath)
+		if a.link != nil {
+			// A gateway drops a cell node from its view when its last
+			// session to it ends, so an empty view is a cut link.
+			return fmt.Errorf("%w: no cell node in view", ErrOrchestratorUnreachable)
+		}
 		return errors.New("cluster agent: no live server-role control-plane members")
 	}
 	leaderCall := isLeaderCall(internalPath)
@@ -1846,6 +1851,11 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 		members = a.leaderFirst(members)
 	}
 	var firstErr error
+	// reached turns true for good once a try may have got to a cell node.
+	// Only a remote-mode call that reached none is ErrOrchestratorUnreachable:
+	// one that may have run keeps its own error, so a create with no name
+	// is never answered with a 503 an SDK would send again.
+	reached := false
 	for _, m := range members {
 		err := a.tryControlPlaneMember(ctx, m, method, publicPath, internalPath, body, out)
 		// A gateway that holds no session to m refused before any byte
@@ -1869,12 +1879,18 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 		if leaderCall && errors.Is(err, ErrNotLeader) {
 			agentNotLeaderTotal.Add(1)
 		}
+		if !neverReachedPeer(err) {
+			reached = true
+		}
 		if isStatus(err, http.StatusServiceUnavailable) || errors.Is(err, ErrNotLeader) || neverReachedPeer(err) {
 			continue
 		}
 		return err
 	}
 	if firstErr != nil {
+		if a.link != nil && !reached {
+			return fmt.Errorf("%w: %w", ErrOrchestratorUnreachable, firstErr)
+		}
 		return firstErr
 	}
 	return ErrNotLeader

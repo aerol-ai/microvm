@@ -385,6 +385,20 @@ func TestRootHelperRefusalAlertFires(t *testing.T) {
 	})
 }
 
+// TestIdentityMirrorAlertFollowsTheNodeLimit runs promtool's unit tests for
+// SandboxdIdentityMirrorRefusingTokens
+// (testdata/sandboxd-identity-mirror.test.yaml): it fires past the node's
+// own limit, so a remote-mode node 1 h into a link cut, whose tokens still
+// work, does not page. Like TestRootHelperRefusalAlertFires it needs
+// promtool, and go-tests CI requires it.
+func TestIdentityMirrorAlertFollowsTheNodeLimit(t *testing.T) {
+	root := repoRoot(t)
+	promtool := chartTool(t, "PROMTOOL", "promtool")
+	if _, err := runTool(t, root, promtool, "test", "rules", filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-identity-mirror.test.yaml")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestChartCarriesSetupAlertsAsIs checks the alerts the Helm chart carries
 // from setup/prometheus/sandboxd-alerts.yml (chartSetupAlerts). Each is in
 // both files once, and the chart's copy has the same expression (spacing

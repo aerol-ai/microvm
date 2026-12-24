@@ -102,6 +102,14 @@ servers. At 30 seconds it warns. At 60 seconds (`SB_IDENTITY_MAX_STALE`) it
 answers every API token with `503 identity data is stale on this node`, except
 metrics scrapes, which keep working. SSO and the PAT are not affected.
 
+On a node whose control cell is remote (`SB_CLUSTER_ORCHESTRATOR=remote`),
+the limit is 6 hours, so API tokens keep working through a link cut. A token
+revoked during the cut works on that node until the link is back; the first
+sync after it applies the revoke. Set `SB_IDENTITY_MAX_STALE` lower to shorten
+that window. The warning still fires at 30 seconds; the critical alert fires
+only past the node's own limit. A cut link is the usual cause there: see
+[AerolVMCellUnreachable](kubernetes.md#aerolvmcellunreachable).
+
 1. Check the server tier: `GET /v1/cluster/leader` and `/v1/cluster/members`.
    A server tier that is down already blocks creates; fix that first
    (`lost-quorum-recovery.md`).

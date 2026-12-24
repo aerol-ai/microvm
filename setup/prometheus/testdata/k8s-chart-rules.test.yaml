@@ -235,6 +235,38 @@ tests:
               description: "The servers refused 1 join(s) in the last 10 minutes with reason token_used. A join token used twice, a node name in use or a revoked key can mean someone else holds a node's credentials. The audit log names the caller's address and token."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcertsignerdenied"
 
+  # BYOC: no gateway of c1 reaches cell 3 from minute 5 (gw-0 lost it at
+  # once, gw-1 at minute 5): it fires past 5 minutes with the cell label.
+  # A worker's 0 never counts, and an install whose gateway keeps the link
+  # does not fire.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_cluster_cell_link_up{aerolvm_cluster="c1",aerolvm_component="gateway",key="3",pod="gw-0"}'
+        values: '0x20'
+      - series: 'aerolvm_cluster_cell_link_up{aerolvm_cluster="c1",aerolvm_component="gateway",key="3",pod="gw-1"}'
+        values: '1x4 0x16'
+      - series: 'aerolvm_cluster_cell_link_up{aerolvm_cluster="c2",aerolvm_component="worker",key="4",pod="w-0"}'
+        values: '0x20'
+      - series: 'aerolvm_cluster_cell_link_up{aerolvm_cluster="c2",aerolvm_component="gateway",key="4",pod="gw-0"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: AerolVMCellUnreachable
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: AerolVMCellUnreachable
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: byoc
+              aerolvm_cluster: c1
+              key: "3"
+              cell: "3"
+            exp_annotations:
+              summary: "No gateway of c1 has reached control cell 3 for over 5 minutes"
+              description: "Every gateway lost its link to the control cell. Sandboxes keep running, but calls that need the cell answer 503 orchestrator_unreachable with Retry-After until the link is back. API tokens keep working up to SB_IDENTITY_MAX_STALE (6 hours by default) into the cut."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellunreachable"
+
   # The usage sums add every worker and every incarnation of one team.
   - interval: 1m
     input_series:

@@ -117,8 +117,14 @@ const (
 // MirrorConfig tunes a TokenMirror. Zero values take the defaults; tests
 // inject the clock, the random source and the sleep.
 type MirrorConfig struct {
-	SyncInterval     time.Duration
-	MaxStale         time.Duration
+	SyncInterval time.Duration
+	MaxStale     time.Duration
+	// StaleFloor, when set, returns a floor for MaxStale, read on every
+	// lookup: the life of a cut-off grant (plans/managed-sandbox-plane.md
+	// Phase 3 item 6), so a token keeps working as long as the grant that
+	// lets the data plane create during a cut. Grants are not built yet, so
+	// nothing sets it; zero leaves MaxStale as it is.
+	StaleFloor       func() time.Duration
 	ResnapshotSpread time.Duration
 	PageLimit        int
 	Logger           *slog.Logger
@@ -201,13 +207,23 @@ func NewTokenMirror(feed TokenFeed, cfg MirrorConfig) *TokenMirror {
 }
 
 // LookupToken answers from the copy. fresh is false before the first sync
-// and once the copy is older than MaxStale.
+// and once the copy is older than MaxStale (or StaleFloor, if longer).
 func (m *TokenMirror) LookupToken(id string) (TokenRecord, bool, bool) {
 	m.mu.RLock()
 	rec, ok := m.rows[id]
 	synced := m.synced
 	m.mu.RUnlock()
-	return rec, ok, synced && m.age() <= m.cfg.MaxStale
+	return rec, ok, synced && m.age() <= m.maxStale()
+}
+
+// maxStale is MaxStale, raised to StaleFloor's answer when that is longer.
+func (m *TokenMirror) maxStale() time.Duration {
+	if m.cfg.StaleFloor != nil {
+		if floor := m.cfg.StaleFloor(); floor > m.cfg.MaxStale {
+			return floor
+		}
+	}
+	return m.cfg.MaxStale
 }
 
 // Age is how long since the copy was last known current. Before the first
@@ -435,10 +451,10 @@ func (m *TokenMirror) noteFresh() {
 
 // noteStale logs entering the stale state once.
 func (m *TokenMirror) noteStale() {
-	if !m.staleLogged && m.age() > m.cfg.MaxStale {
+	if limit := m.maxStale(); !m.staleLogged && m.age() > limit {
 		m.staleLogged = true
 		m.logWarn("identity: token mirror is stale; API tokens are refused with 503 except on metrics.read routes",
-			"age", m.age().Round(time.Second), "max_stale", m.cfg.MaxStale)
+			"age", m.age().Round(time.Second), "max_stale", limit)
 	}
 }
 
@@ -482,6 +498,16 @@ func init() {
 	expvar.Publish("aerolvm_identity_mirror_age_seconds", expvar.Func(func() any {
 		if m := activeMirror.Load(); m != nil {
 			return m.age().Seconds()
+		}
+		return 0
+	}))
+	// aerolvm_identity_mirror_max_stale_seconds: the age past which this
+	// node refuses API tokens. The limit differs by mode (60 s, 6 h on a
+	// remote-mode node), so an alert compares the age with this node's own
+	// limit rather than a fixed number. 0 on a node with no mirror.
+	expvar.Publish("aerolvm_identity_mirror_max_stale_seconds", expvar.Func(func() any {
+		if m := activeMirror.Load(); m != nil {
+			return m.maxStale().Seconds()
 		}
 		return 0
 	}))

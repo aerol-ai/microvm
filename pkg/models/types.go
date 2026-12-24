@@ -1706,7 +1706,28 @@ type HealthStatus struct {
 	// the server key and the node has stopped processing their data;
 	// otherwise empty (plans/customer-key-custody.md §10).
 	KeyCustody string `json:"key_custody,omitempty"`
-	Version    string `json:"version"`
+	// ClusterLink is a remote-mode node's link to its control cell
+	// (SB_CLUSTER_ORCHESTRATOR=remote); nil on every other node. A down
+	// link never changes Status: the node keeps serving calls on running
+	// sandboxes (plans/managed-sandbox-plane.md §5.5).
+	ClusterLink *ClusterLinkStatus `json:"cluster_link,omitempty"`
+	Version     string             `json:"version"`
+}
+
+// ClusterLinkStatus is HealthStatus.ClusterLink. /health is public, so it
+// names no node.
+type ClusterLinkStatus struct {
+	// State is "up" or "down".
+	State string `json:"state"`
+	// LinkedCellNodes is how many cell nodes a gateway holds a link
+	// session to; always 0 on a worker, which reaches the cell through
+	// its gateways.
+	LinkedCellNodes int `json:"linked_cell_nodes"`
+	// LeaderKnown says this node knows the cell's current leader.
+	LeaderKnown bool `json:"leader_known"`
+	// SecondsSinceContact is the age of this node's last successful call
+	// to the cell; absent when it has made none since it started.
+	SecondsSinceContact *int64 `json:"seconds_since_contact,omitempty"`
 }
 
 type ExecRequest struct {
@@ -1941,6 +1962,13 @@ const ErrorCodeFailoverRecreateUnavailable = "failover_recreate_unavailable"
 // serve: such a node never sends a user's call, body or credential to it.
 // Retrying won't help: make the call on the orchestrator's own API.
 const ErrorCodeRemoteModeUnsupported = "remote_mode_unsupported"
+
+// ErrorCodeOrchestratorUnreachable is returned (503, Retry-After) by a
+// gateway or worker whose control cell (SB_CLUSTER_ORCHESTRATOR=remote)
+// cannot be reached over the link, for a call that needs the cell: a
+// create, a delete, a change the cell records, or a lookup only the cell
+// can answer. Nothing ran in the cell; retry after the hint.
+const ErrorCodeOrchestratorUnreachable = "orchestrator_unreachable"
 
 // Key-store error codes, each returned with 503 when the key store that wraps
 // sandbox secrets (SB_SECRET_PROVIDER) answers with one of its five error

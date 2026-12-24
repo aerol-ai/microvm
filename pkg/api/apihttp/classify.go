@@ -146,6 +146,10 @@ func cutAtRune(message string, max int) string {
 	return message[:cut]
 }
 
+// OrchestratorUnreachableMessage is the fixed text of the
+// orchestrator_unreachable answer, shared with the router's lookup refusal.
+const OrchestratorUnreachableMessage = "cluster: this call needs the control cell, which cannot be reached right now; retry shortly"
+
 // Classify maps a service-layer error to its HTTP rendering. The mapping is
 // the one that used to live inline in WriteStoreAwareError; it now has one
 // home so v1, Daytona, E2B and Runloop cannot drift (plan D1).
@@ -565,6 +569,12 @@ func Classify(err error) Classification {
 	// name an internal address or host; the error goes to this node's log.
 	case errors.Is(err, cluster.ErrClusterTLS):
 		return Classification{Status: http.StatusInternalServerError, Message: "internal error: this node's TLS connection to another cluster node failed; an operator must check the cluster certificates", Log: true, LogLevel: slog.LevelError}
+	// A remote-mode node reached no node of its control cell (the link is
+	// cut): nothing ran there, so retryable, with a code an SDK can act on.
+	// Above the transport cases below: the error wraps the dial failure
+	// that proved it, and that one's answer has no code.
+	case errors.Is(err, cluster.ErrOrchestratorUnreachable):
+		return Classification{Status: http.StatusServiceUnavailable, Code: models.ErrorCodeOrchestratorUnreachable, RetryAfter: cluster.OrchestratorUnreachableRetryAfterSeconds, Message: OrchestratorUnreachableMessage, LogLevel: slog.LevelWarn, Log: true}
 	// A write that found no reachable leader: an election is in flight.
 	// Retryable, and worded without the error itself, which names the old
 	// leader's internal address.

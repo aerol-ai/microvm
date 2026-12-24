@@ -27,6 +27,61 @@ func TestIdentityDefaults(t *testing.T) {
 	}
 }
 
+// The token mirror's staleness limit by mode (plans/managed-sandbox-plane.md
+// ER6 item 10, Phase 3 item 4): a remote-mode node keeps tokens working 6
+// hours into a link cut; a flat cluster keeps 60 s. An operator's value
+// wins in both, a bad one takes the mode's default, and the "one poll at
+// least" check still applies.
+func TestIdentityMaxStaleByMode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		role    string
+		remote  bool
+		env     map[string]string
+		want    time.Duration
+		wantErr string
+	}{
+		{name: "flat worker", role: NodeRoleWorker, want: 60 * time.Second},
+		{name: "flat worker, operator value", role: NodeRoleWorker, env: map[string]string{"SB_IDENTITY_MAX_STALE": "10m"}, want: 10 * time.Minute},
+		{name: "remote worker", role: NodeRoleWorker, remote: true, want: 6 * time.Hour},
+		{name: "remote gateway", role: NodeRoleIngress, remote: true, want: 6 * time.Hour},
+		{name: "remote worker, shorter operator value", role: NodeRoleWorker, remote: true, env: map[string]string{"SB_IDENTITY_MAX_STALE": "15m"}, want: 15 * time.Minute},
+		{name: "remote worker, bad value", role: NodeRoleWorker, remote: true, env: map[string]string{"SB_IDENTITY_MAX_STALE": "soon"}, want: 6 * time.Hour},
+		{name: "remote worker, shorter than a poll", role: NodeRoleWorker, remote: true,
+			env: map[string]string{"SB_IDENTITY_SYNC_INTERVAL": "10s", "SB_IDENTITY_MAX_STALE": "5s"}, wantErr: "SB_IDENTITY_MAX_STALE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setJoinClusterEnv(t, tc.role)
+			t.Setenv("SB_ENTERPRISE_MODE", "false")
+			for _, k := range []string{"SB_IDENTITY_SYNC_INTERVAL", "SB_IDENTITY_MAX_STALE", "SB_CLUSTER_ORCHESTRATOR", "SB_CLUSTER_ORCHESTRATOR_FILE"} {
+				t.Setenv(k, "")
+			}
+			if tc.remote {
+				t.Setenv("SB_CLUSTER_ORCHESTRATOR", "remote")
+				if tc.role == NodeRoleIngress {
+					t.Setenv("SB_CLUSTER_ORCHESTRATOR_FILE", writeOrchestratorFile(t, `{"endpoints":["link.cell-1.example:443"]}`))
+				}
+			}
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			cfg, err := Load()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Load error = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.OrchestratorRemote() != tc.remote || cfg.IdentityMaxStale != tc.want {
+				t.Fatalf("remote=%v IdentityMaxStale=%v, want remote=%v %v", cfg.OrchestratorRemote(), cfg.IdentityMaxStale, tc.remote, tc.want)
+			}
+		})
+	}
+}
+
 // TestIdentitySettings is the boot table for the T3 settings: a strict
 // token lifetime (days allowed), the enterprise 90-day cap, and a mirror
 // that gets at least one poll before it counts as stale.

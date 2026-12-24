@@ -1045,8 +1045,9 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/identity-and-access.md#patscopedrift"
 
       # The token mirror on a worker or ingress node has not synced from
-      # the server tier. Past SB_IDENTITY_MAX_STALE (60s) the node refuses
-      # API tokens with 503; metrics.read scrapes keep working (D16).
+      # the server tier. Past SB_IDENTITY_MAX_STALE (60s; 6h on a
+      # remote-mode node) the node refuses API tokens with 503;
+      # metrics.read scrapes keep working (D16).
       - alert: SandboxdIdentityMirrorStale
         expr: max by (instance) (aerolvm_identity_mirror_age_seconds) > 30
         for: 2m
@@ -1055,11 +1056,14 @@ groups:
           component: identity
         annotations:
           summary: "API token mirror is falling behind"
-          description: "The token mirror on {{ $labels.instance }} is {{ $value }}s old (it polls every 5s). At 60s the node refuses API tokens with 503."
+          description: "The token mirror on {{ $labels.instance }} is {{ $value }}s old (it polls every 5s). Past SB_IDENTITY_MAX_STALE (60s, or 6h on a node whose control cell is remote) the node refuses API tokens with 503."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/identity-and-access.md#mirrorstale"
 
+      # Past the node's own limit (aerolvm_identity_mirror_max_stale_seconds),
+      # not a fixed 60s: a remote-mode node keeps tokens working 6h into a
+      # cut. A node too old to publish the limit is held to 60s.
       - alert: SandboxdIdentityMirrorRefusingTokens
-        expr: max by (instance) (aerolvm_identity_mirror_age_seconds) > 60
+        expr: max by (instance) (aerolvm_identity_mirror_age_seconds) > max by (instance) (aerolvm_identity_mirror_max_stale_seconds or aerolvm_identity_mirror_age_seconds * 0 + 60)
         for: 1m
         labels:
           severity: critical

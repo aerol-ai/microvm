@@ -8,6 +8,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // ErrNotReady wraps every reason Ready gives for a node that should not get
@@ -38,6 +39,9 @@ func (s *Service) Ready(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
+	if s.cfg.OrchestratorRemote() {
+		return s.readyRemote(ctx, r)
+	}
 	contact := r.ControlPlaneContact(ctx)
 	if !contact.Member {
 		return fmt.Errorf("%w: this server is not in the control plane's raft configuration", ErrNotReady)
@@ -53,4 +57,59 @@ func (s *Service) Ready(ctx context.Context) error {
 		return fmt.Errorf("%w: no contact with the control plane for %s (more than %s)", ErrNotReady, since.Round(time.Second), grace)
 	}
 	return nil
+}
+
+// readyRemote is Ready on a remote-mode gateway or worker
+// (SB_CLUSTER_ORCHESTRATOR=remote; plans/managed-sandbox-plane.md Phase 3
+// item 4). Such a node keeps serving calls on running sandboxes while its
+// control cell is cut off, so losing the cell must not take it out of
+// rotation: the 10 s rule above would send every gateway of a data plane
+// out together and turn a cut into an outage. It is ready once it has
+// reached the cell since it started and, on a gateway that runs the
+// placement feed, once the feed has loaded. A node that starts during a
+// cut stays not ready until the cell answers: it has nothing to route
+// from yet.
+func (s *Service) readyRemote(ctx context.Context, r cluster.ControlPlaneContactReporter) error {
+	c := s.Cluster()
+	reached := false
+	if l, ok := c.(cluster.CellLinkReporter); ok {
+		if st, ok := l.CellLink(); ok && !st.LastContact.IsZero() {
+			reached = true
+		}
+	}
+	// No call has reached the cell yet: ask once (ControlPlaneContact
+	// sends at most one probe at a time). Past the first contact no probe
+	// is needed, so a cut costs /ready nothing.
+	if !reached && r.ControlPlaneContact(ctx).Last.IsZero() {
+		return fmt.Errorf("%w: this node has not reached its control cell since it started", ErrNotReady)
+	}
+	if f, ok := c.(cluster.PlacementFeedReporter); ok && s.cfg.IsIngress() {
+		if running, loaded := f.PlacementFeedState(); running && !loaded {
+			return fmt.Errorf("%w: the placement feed has not loaded yet", ErrNotReady)
+		}
+	}
+	return nil
+}
+
+// cellLinkStatus is /health's cluster_link: nil unless c is a remote-mode
+// node. It reads state the link keeps anyway, so a busy probe costs
+// nothing, and it never changes the health status.
+func cellLinkStatus(c cluster.Client) *models.ClusterLinkStatus {
+	l, ok := c.(cluster.CellLinkReporter)
+	if !ok {
+		return nil
+	}
+	st, ok := l.CellLink()
+	if !ok {
+		return nil
+	}
+	out := &models.ClusterLinkStatus{State: "down", LinkedCellNodes: st.LinkedCellNodes, LeaderKnown: st.LeaderID != ""}
+	if st.Up {
+		out.State = "up"
+	}
+	if !st.LastContact.IsZero() {
+		age := int64(time.Since(st.LastContact) / time.Second)
+		out.SecondsSinceContact = &age
+	}
+	return out
 }
