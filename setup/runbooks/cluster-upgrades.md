@@ -333,7 +333,7 @@ the EKS stack). An operator that is too old can build pods that a new
 
 So the customer's operator reports its own release to the cell. The
 rollout read shows it as `operator_version`, and the operator reports
-again whenever that is not its own. From cluster version 37 (a number
+again whenever that is not its own. From cluster version 33 (a number
 that may still change before release), the leader refuses a new rollout
 with `operator_skew` (409) when:
 

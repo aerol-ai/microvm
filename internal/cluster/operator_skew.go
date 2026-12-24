@@ -52,10 +52,8 @@ const (
 
 	// operatorSkewFSMOpsVersion is the build that applies
 	// opSetOperatorVersion. From this active version on, the leader
-	// refuses a rollout too far past the customer's operator. 37 is a
-	// placeholder: 33 to 36 are held by other pull requests, and the
-	// number settles by landing order (TestFSMOpsVersionGatesAreUnique).
-	operatorSkewFSMOpsVersion = 37
+	// refuses a rollout too far past the customer's operator.
+	operatorSkewFSMOpsVersion = 33
 
 	// operatorSkewMinors is how many minor releases a rollout's target
 	// may run ahead of the customer's operator (the plan's "one minor
