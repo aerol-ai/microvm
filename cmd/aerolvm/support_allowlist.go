@@ -430,7 +430,7 @@ var supportEventReasons = supportWords(
 	"AuditExportBehind", "Bootstrapped", "Decommission", "EvacuateRefused", "FailoverIncomplete",
 	"DataRingKeyRetired", "DataRingOverride", "DataRingRecordRebuilt", "DataRingRefused",
 	"DataRingReplaced", "DataRingRewrapFailed", "DataRingRewrapStarted", "DataRingRewrapped",
-	"DataRingRotated", "SecretNotOurs",
+	"DataRingRotated", "SecretNotOurs", "GatewayLeaving",
 	"ImagesNotPinned", "ImagesPinned", "ImagesUnchecked", "NodeAdded", "PodEnded",
 	"PrePull", "PrePullFailing", "PrePullRefused", "PrePullSkipped", "Rollback", "Upgrade",
 	"UpgradeIsRemote", "UpgradeNotStarted", "UpgradePrepare", "UpgradePrepared", "UpgradePrepareSkipped",

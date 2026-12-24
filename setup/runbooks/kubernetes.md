@@ -52,6 +52,7 @@ single mode), `aerolvm_component` is the kind of pod, and `namespace` and
 | What breaks | What the operator does | What AerolVM does | What a person does | Alerts |
 |---|---|---|---|---|
 | A gateway pod | Starts a new gateway pod. | The load balancer drops the old one. Clients retry and connect through another gateway. | Nothing, unless it keeps happening. | [AerolVMPodNotReady](#aerolvmpodnotready) |
+| Every gateway of a remote cell at once (`cluster.orchestrator.remote`) | Takes each old gateway out of the cluster once its pod is gone, then starts new gateways. Each new gateway is a new node. | The cell has no link until a new gateway links. The control cell keeps its last view of this cell, so nothing moves meanwhile. | Nothing. With an operator from before the fix for [#2029](https://github.com/aerol-ai/microvm/issues/2029), see [Every gateway of a remote cell is gone](#every-gateway-of-a-remote-cell-is-gone). | [AerolVMNodeLost](#aerolvmnodelost) |
 | A server pod | Starts a new server pod in the same zone, with the same disk. | Raft keeps working with the other servers. | Nothing. If the disk is lost too, see the next row. | [AerolVMNodeLost](#aerolvmnodelost), [AerolVMPodNotReady](#aerolvmpodnotready) |
 | Two of three servers | Starts new pods where the disks still exist. It replaces no lost server while any server is in maintenance mode. | No new sandboxes can be placed until a majority is back. Running sandboxes keep running, and their links keep working. | If two disks are lost, recover the cluster from the last server: see [Recover from lost servers](#recover-from-lost-servers). | [AerolVMNodeLost](#aerolvmnodelost) |
 | A worker's `agent` container | Nothing. The node shows as Restarting for a short time. | The kubelet restarts the container. It finds its sandboxes again; they never stopped. | Nothing, unless it does not come back. | [AerolVMPodNotReady](#aerolvmpodnotready) |
@@ -96,6 +97,49 @@ itself.
 
 4. Check that a leader is back with `aerolvm cluster-info`. The operator
    then starts new servers in place of the lost ones.
+
+### Every gateway of a remote cell is gone
+
+This is for a remote cell (`cluster.orchestrator.remote`) whose gateways
+all went at once: a gateway node pool replaced or lost, a bad rollout, or
+a zone outage with every gateway in that zone.
+
+The control cell hears about this cell only through its gateways. With no
+gateway left, it hears nothing, so it keeps listing the old gateways as
+alive. That is on purpose: it keeps placement and routing steady through a
+cut link. The operator does not wait for those gateways to show as not
+alive: a gateway owns no sandboxes, so once its pod is gone the operator
+takes it out of the cluster and starts a new one.
+
+An operator from before the fix for
+[#2029](https://github.com/aerol-ai/microvm/issues/2029) waits for "not
+alive", which never comes. You see:
+
+- the old gateways' AerolNodes stay `Suspect`, with no new gateway made;
+- the cell's workers show `Restarting`;
+- [AerolVMNodeLost](#aerolvmnodelost) fires with `role="gateway"`.
+
+With such an operator, take each old gateway out of the cluster yourself.
+Do this only for gateways whose pods are gone:
+
+```bash
+kubectl get pods -n <namespace> -l app.kubernetes.io/component=gateway   # the old pods must not be listed
+aerolvm delete node <old gateway>
+```
+
+Run `aerolvm delete node` against the control cell's API, not this
+cell's: with no gateway, this cell has no API. The control cell's address
+is `cluster.orchestrator.remote.apiURL`; point `SB_API_URL` or your login
+at it. The delete needs `fleet.admin` there. When Aerol runs the control
+cell, that means Aerol's fleet manager (as for a
+[brake release](cluster-brake.md)): send Aerol the old gateway names and
+ask for the delete.
+
+The plain delete is enough, because a gateway owns no sandboxes. Do not add
+`--force`: if the delete says the node still serves sandboxes, it is not a
+gateway, so stop. After the delete, the operator marks the old gateway
+Removed within about 30 seconds and starts a new one. The delete also
+fences the old name: the cell refuses any link from it from then on.
 
 ## AerolVMMetricsDown
 
@@ -343,6 +387,8 @@ Suspect first, then Dead after the grace period.
   it dead and it still owns sandboxes, which the failover moves. After 10
   minutes the operator removes it anyway, with a `FailoverIncomplete`
   Warning event; removing it hands over what is left.
+- Gateways of a remote cell that stay `Suspect` with no new gateway: see
+  [Every gateway of a remote cell is gone](#every-gateway-of-a-remote-cell-is-gone).
 
 **Fix.**
 

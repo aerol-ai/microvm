@@ -95,6 +95,11 @@ func newBrakeCell(t *testing.T, workers int, link bool, mutate func(*config.Conf
 		b.place(fmt.Sprintf("sb-%d", i), id)
 	}
 	seedGossipView(t, c, view)
+	// As New wires it (Denied: fsm.isNodeDenied): a deleted node leaves
+	// Members(). seedGossipView's fresh index has no check, so without
+	// this a delete that writes no deny record would pass here.
+	index := c.gossip.currentMemberIndex()
+	index.selfID, index.denied = c.nodeID, c.fsm.isNodeDenied
 	if link {
 		b.at.Store(brakeT0.UnixNano())
 		b.w = newLinkWitness()
