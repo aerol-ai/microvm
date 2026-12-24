@@ -214,7 +214,9 @@ func (s *Service) handleDockerEvent(ctx context.Context, event docker.DockerEven
 		s.sandboxOOMs.forget(sandbox.ID)
 		// The row outlived any API destroy, so nobody asked for this one.
 		done := s.beginSystemAction(ctx, sandbox.ID, systemActionRuntimeRemoved)
-		removed, err := s.destroyEventTeardown(ctx, sandbox)
+		// The runtime is already removed: the node's own finding, so the
+		// teardown takes a held sandbox too.
+		removed, err := s.destroyEventTeardown(withCellLocalDecision(ctx, cellReasonRuntimeRemoved), sandbox)
 		done(err)
 		if err != nil || !removed {
 			return err
@@ -393,7 +395,8 @@ func (s *Service) markSandboxStopped(ctx context.Context, sandbox *models.Sandbo
 // SB_AUTO_RECONCILE=false or a stalled reconcile loop, that slot would be
 // stuck indefinitely.
 func (s *Service) handleDestroyEvent(ctx context.Context, sandbox *models.Sandbox) error {
-	_, err := s.destroyEventTeardown(ctx, sandbox)
+	// The same runtime-removed decision as the event path above.
+	_, err := s.destroyEventTeardown(withCellLocalDecision(ctx, cellReasonRuntimeRemoved), sandbox)
 	return err
 }
 
@@ -402,6 +405,9 @@ func (s *Service) handleDestroyEvent(ctx context.Context, sandbox *models.Sandbo
 // holds a later lifetime now. The lifetime's teardown, its final usage
 // included, is then not this event's (#1954).
 func (s *Service) destroyEventTeardown(ctx context.Context, sandbox *models.Sandbox) (removed bool, err error) {
+	if err := s.cellTeardownGate(ctx, sandbox.ID, "destroy event"); err != nil {
+		return false, err
+	}
 	previousIP := sandbox.ContainerIP
 	s.cancelRestartTimer(sandbox.ID)
 

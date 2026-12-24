@@ -203,8 +203,33 @@ var newerSchemaMigrations = []schemaMigration{
 		}
 		return nil
 	}},
-	// 21 is the cut-off journal (BYOC cut-off PR A), built at the same
-	// time; numbers need only grow.
+	// 21: cutoff_journal (cell_holds.go), one row per sandbox a worker
+	// made while its cell link was cut and the cell has not decided yet.
+	// A new table the previous release never reads: safe at open. Empty
+	// unless cut-off creates run, so the partial index on open rows is
+	// empty too and the held-set load at open is one empty index probe.
+	{number: 21, name: "cutoff_journal", n1Safe: true, applyTx: func(ctx context.Context, tx *sql.Tx) error {
+		for _, stmt := range []string{
+			`CREATE TABLE IF NOT EXISTS cutoff_journal (
+				sandbox_id TEXT NOT NULL,
+				incarnation_id TEXT NOT NULL,
+				record BLOB NOT NULL DEFAULT x'',
+				generation TEXT NOT NULL DEFAULT '',
+				state TEXT NOT NULL,
+				outcome TEXT NOT NULL DEFAULT '',
+				reason TEXT NOT NULL DEFAULT '',
+				created_at DATETIME NOT NULL,
+				updated_at DATETIME NOT NULL,
+				PRIMARY KEY (sandbox_id, incarnation_id)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_cutoff_journal_open ON cutoff_journal(sandbox_id) WHERE state IN ('pending', 'held', 'lost');`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}},
 	{number: 22, name: "cell_generation", n1Safe: true, applyTx: createCellGenerationTable},
 }
 

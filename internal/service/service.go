@@ -1828,6 +1828,12 @@ func (s *Service) reconcileStaleOwnership(ctx context.Context) {
 		if s.movedInHeld(sb, time.Now()) {
 			continue
 		}
+		// A sandbox the cell has not decided yet may share its id with a
+		// placement on another node (a second copy made in the same cut):
+		// registration settles which one lives, not this pass.
+		if s.skipCellHeld(sb.ID, cellPathStaleOwnership) {
+			continue
+		}
 		// No placement can be a fresh local create awaiting ownership replay;
 		// an orphan has no replacement owner yet. Neither is proof that this
 		// node's runtime is stale. A row with no placement is the ownership
@@ -1901,6 +1907,9 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 func (s *Service) finalizeStaleLocalSandboxRemoved(ctx context.Context, sandbox *models.Sandbox, placement cluster.Placement, runtimeAlreadyGone bool) (removed bool, err error) {
 	if s == nil || sandbox == nil || strings.TrimSpace(sandbox.ID) == "" {
 		return false, nil
+	}
+	if err := s.cellTeardownGate(ctx, sandbox.ID, "stale teardown"); err != nil {
+		return false, err
 	}
 	self := ""
 	if c := s.Cluster(); c != nil {
@@ -2004,6 +2013,12 @@ func (s *Service) finalizeStaleLocalSandboxRemoved(ctx context.Context, sandbox 
 // freshly-created local row may still be awaiting ownership replay.
 func (s *Service) obsoleteLocalPlacement(ctx context.Context, sandbox *models.Sandbox) (cluster.Placement, bool, error) {
 	if s == nil || sandbox == nil || !s.cfg.EnableCluster {
+		return cluster.Placement{}, false, nil
+	}
+	// A held id is never obsolete, and asks the cell nothing: in a cut the
+	// read fails, and that error would end the whole Reconcile pass. An id
+	// clash with another node's copy is registration's to settle.
+	if s.skipCellHeld(sandbox.ID, cellPathObsoletePlacement) {
 		return cluster.Placement{}, false, nil
 	}
 	c := s.Cluster()
@@ -5150,6 +5165,10 @@ func (s *Service) StopSandbox(ctx context.Context, id string) (*models.Sandbox, 
 // takes the create lease, and the lock order is create lease, then lifecycle
 // lock (a create's rollback destroys under its lease).
 func (s *Service) DestroySandbox(ctx context.Context, id string) error {
+	// Every caller is a local decision: a user's delete through any facade,
+	// a fleet delete by owner, or a create undoing itself. The cell-side
+	// destroy (an unplaced row) calls destroySandboxLocked, not this.
+	ctx = withCellLocalDecision(ctx, cellReasonUserDelete)
 	err := s.destroySandboxUnderLifecycleLock(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return s.destroyUnmaterializedPlacement(ctx, id, err)
@@ -5171,6 +5190,11 @@ func (s *Service) destroySandboxUnderLifecycleLock(ctx context.Context, id strin
 // destroySandboxLocked is the destroy itself. The caller holds the lifecycle
 // boundary for id.
 func (s *Service) destroySandboxLocked(ctx context.Context, id string) error {
+	// Before anything, even the restart timer: a held id that a cell-side
+	// caller reaches stays exactly as it was.
+	if err := s.cellTeardownGate(ctx, id, "destroy"); err != nil {
+		return err
+	}
 	// A pending restart on failure is for a sandbox that is going away.
 	s.cancelRestartTimer(id)
 	unlock := s.destroyLocks.lock(id)
@@ -8163,7 +8187,15 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			if !s.reconcileGoneContainerConfirmed(ctx, sandbox) {
 				continue
 			}
-			if err := s.reapGoneSandbox(ctx, sandbox); err != nil {
+			// A runtime that is definitively gone is the node's own
+			// finding, so the reap takes a held sandbox too. A refusal
+			// still never ends the pass: it would stop every later step
+			// for every sandbox on the node until the row registers.
+			if err := s.reapGoneSandbox(withCellLocalDecision(ctx, cellReasonRuntimeGone), sandbox); err != nil {
+				if errors.Is(err, store.ErrCellHeld) {
+					cellHoldSkips.Add(cellPathReconcileReap, 1)
+					continue
+				}
 				return err
 			}
 			continue
@@ -8755,7 +8787,9 @@ func (s *Service) runLifecycleAction(ctx context.Context, id string, now time.Ti
 	switch action {
 	case lifecycleDestroy:
 		done := s.beginSystemActionReason(ctx, id, systemActionAutoDelete, reason)
-		err := s.destroySandboxLocked(ctx, id)
+		// A TTL or idle delete is the node's own decision: it takes a held
+		// sandbox too.
+		err := s.destroySandboxLocked(withCellLocalDecision(ctx, cellReasonAutoDelete), id)
 		done(err)
 		if err != nil {
 			s.logger.Warn("auto-destroy failed", "sandbox_id", id, "error", err)
