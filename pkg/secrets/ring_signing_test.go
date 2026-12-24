@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 	"testing"
 
@@ -65,6 +66,50 @@ func TestRingSigningKeyAgreesAcrossNodes(t *testing.T) {
 	}
 	if _, token, err := a.SandboxTokenSigner(); err != nil || token.Equal(key) {
 		t.Fatalf("the signing key is the sandbox-token key (err %v)", err)
+	}
+}
+
+// The ring signing key is pinned, label and all: once entries are stored
+// (Phase 4b), every node of every build must derive this same key from the
+// same ring key, or the cell's signed key sets stop checking. A changed
+// label or HKDF call fails here, and the key is none of the ring key's
+// other derived keys.
+func TestRingSigningKeyKnownAnswer(t *testing.T) {
+	ring := make([]byte, 32)
+	for i := range ring {
+		ring[i] = byte(i)
+	}
+	c := mustRing(t, RingKey{ID: 0, Key: ring, Current: true})
+	key, err := c.RingSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		wantSeed = "07d57fb13fed852f26ed364ff96c5ae8381fb560bd3a5ae1a380d79872b064d0"
+		wantPub  = "7e41eb42422bbb3cfacd50d3ea1d31a2c534a8efdc1b6a5e40356af2651a76f0"
+	)
+	if got := hex.EncodeToString(key.Seed()); got != wantSeed {
+		t.Fatalf("seed %s, want %s: the ring signing key's derivation changed", got, wantSeed)
+	}
+	if got := hex.EncodeToString(key.Public().(ed25519.PublicKey)); got != wantPub {
+		t.Fatalf("public key %s, want %s", got, wantPub)
+	}
+	pubs := c.RingVerifyKeys()
+	if len(pubs) != 1 || hex.EncodeToString(pubs[0].(ed25519.PublicKey)) != wantPub {
+		t.Fatalf("RingVerifyKeys = %x", pubs)
+	}
+	digest, err := deriveDigestKey(ring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := c.SandboxTokenSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, other := range map[string][]byte{"ring key": ring, "digest key": digest, "sandbox-token key": token.Seed()} {
+		if bytes.Equal(key.Seed(), other) {
+			t.Fatalf("the ring signing key is the %s", name)
+		}
 	}
 }
 

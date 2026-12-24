@@ -10,6 +10,7 @@ import (
 	"crypto/rsa"
 	"errors"
 	"math/big"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -26,7 +27,7 @@ var (
 
 // identityKey is one RSA-2048 key for the whole package: making one takes
 // a while.
-func identityKey(t *testing.T) *rsa.PrivateKey {
+func identityKey(t testing.TB) *rsa.PrivateKey {
 	t.Helper()
 	rsaOnce.Do(func() {
 		var err error
@@ -80,8 +81,8 @@ func TestRoundTrip(t *testing.T) {
 	end := time.Unix(1_800_000_000, 0)
 	for _, e := range []Entry{
 		tokenEntry(),
-		{Use: UseSandboxToken, KeyID: "0", Generation: 1, Public: tokenKey(2)},
-		{Use: UseSandboxToken, KeyID: "4294967295", Generation: ^uint64(0), NotAfter: end, Public: tokenKey(3)},
+		{Use: UseSandboxToken, KeyID: "1073741825", Generation: 1, Public: tokenKey(2)},
+		{Use: UseSandboxToken, KeyID: "2147483647", Generation: ^uint64(0), NotAfter: end, Public: tokenKey(3)},
 		identityEntry(t),
 		{Use: UseCloudIdentity, KeyID: strings.Repeat("k", MaxKeyIDLen), Generation: 9, NotAfter: end, Public: &identityKey(t).PublicKey},
 	} {
@@ -132,6 +133,15 @@ func TestEncodeRefuses(t *testing.T) {
 		{"token kid not a number", tok(func(e *Entry) { e.KeyID = "7a" })},
 		{"token kid over uint32", tok(func(e *Entry) { e.KeyID = "4294967296" })},
 		{"token kid 11 digits", tok(func(e *Entry) { e.KeyID = "10000000000" })},
+		// Each kind of token key has its own kid range, so an entry never
+		// shadows a ring-derived or a server key.
+		{"token kid 0", tok(func(e *Entry) { e.KeyID = "0" })},
+		{"token kid a ring id", tok(func(e *Entry) { e.KeyID = "5" })},
+		{"token kid below the gateways' range", tok(func(e *Entry) { e.KeyID = "1073741823" })},
+		{"token kid the bare gateway bit", tok(func(e *Entry) { e.KeyID = "1073741824" })},
+		{"token kid a server's", tok(func(e *Entry) { e.KeyID = strconv.FormatUint(uint64(secrets.ServerKeyIDBit|1), 10) })},
+		{"token kid a server's with the gateway bit", tok(func(e *Entry) { e.KeyID = "3221225473" })},
+		{"token kid the largest uint32", tok(func(e *Entry) { e.KeyID = "4294967295" })},
 		{"token key is RSA", tok(func(e *Entry) { e.Public = &identityKey(t).PublicKey })},
 		{"token key is ECDSA", tok(func(e *Entry) { e.Public = &p256.PublicKey })},
 		{"token key is nil", tok(func(e *Entry) { e.Public = nil })},
@@ -206,6 +216,8 @@ func TestDecodeRefuses(t *testing.T) {
 		{"key id length past the end", at(kidAt, 0xff)},
 		{"key id length 0", at(kidAt, 0)},
 		{"key id not a number", at(kidAt+1, 'x')},
+		// 1073741825 to 3073741825: bit 31 set, a server's range.
+		{"key id outside the gateways' range", at(kidAt+1, '3')},
 		{"key length too long", at(derLenAt+1, good[derLenAt+1]+1)},
 		{"key length too short", at(derLenAt+1, good[derLenAt+1]-1)},
 		{"key not DER", withDER([]byte{1, 2, 3})},
@@ -311,6 +323,16 @@ func TestEntryHelpers(t *testing.T) {
 	if _, ok := bad.TokenKeyID(); ok {
 		t.Fatal("a bad kid parsed")
 	}
+	// An identity entry whose kid would pass as a token kid: the use, not
+	// the kid's form, keeps it out of the token key set.
+	numeric := identityEntry(t)
+	numeric.KeyID = "1073741825"
+	if _, err := Encode(numeric); err != nil {
+		t.Fatalf("an all-digit identity kid: %v", err)
+	}
+	if _, ok := numeric.TokenKeyID(); ok {
+		t.Fatal("an identity entry with an all-digit kid has a token kid")
+	}
 	for _, c := range []struct {
 		notAfter time.Time
 		live     bool
@@ -329,7 +351,10 @@ func TestEntryHelpers(t *testing.T) {
 
 // Decode never panics, and what it takes encodes back to the same bytes.
 func FuzzDecode(f *testing.F) {
-	for _, e := range []Entry{tokenEntry(), {Use: UseSandboxToken, KeyID: "5", Generation: 2, NotAfter: time.Unix(9, 0), Public: tokenKey(4)}} {
+	// A token entry and an identity one, so the RSA path of the
+	// one-encoding rule is fuzzed too.
+	for _, e := range []Entry{tokenEntry(), {Use: UseSandboxToken, KeyID: "2147483647", Generation: 2, NotAfter: time.Unix(9, 0), Public: tokenKey(4)},
+		{Use: UseCloudIdentity, KeyID: "123", Generation: 5, NotAfter: time.Unix(9, 0), Public: &identityKey(f).PublicKey}} {
 		p, err := Encode(e)
 		if err != nil {
 			f.Fatal(err)

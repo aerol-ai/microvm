@@ -42,14 +42,16 @@
 // names no algorithm and a writer cannot pick another one:
 //
 //	sandbox token   Ed25519 (EdDSA); the key id is the token's kid, a
-//	                canonical decimal uint32 (pkg/sandboxtoken)
+//	                canonical decimal uint32 (pkg/sandboxtoken) in the
+//	                gateways' range (GatewayKeyIDBit)
 //	cloud identity  RSA, 2048 to 4096 bits, exponent 65537 (RS256); the
 //	                key id is the JWKS kid, base64url characters
 //
 // Decode refuses anything Encode would not make: another version or use, a
 // field out of its range, DER that is not the key's one encoding, and bytes
-// left over. The longest payload is 1,109 bytes, well under
-// signing.MaxPayloadSize.
+// left over. The longest payload Encode makes is 635 bytes (a 64-byte key
+// id and a 4096-bit RSA key); Decode reads at most 1,109, the fields'
+// limits added up, both well under signing.MaxPayloadSize.
 package signedkey
 
 import (
@@ -104,6 +106,14 @@ const (
 	MinRSABits = 2048
 	MaxRSABits = 4096
 )
+
+// GatewayKeyIDBit marks a sandbox-token kid as a gateway's: bit 30 set,
+// bit 31 clear, and the low 30 bits the gateways' key counter, 1 or more.
+// A verifier holds three kinds of token key, and each has its own range:
+// ring-derived kids are the ring's small key ids, and server kids carry
+// bit 31 (secrets.ServerKeyIDBit). So an entry can never shadow a key of
+// another kind, and the codec, not each reader, holds that rule.
+const GatewayKeyIDBit uint32 = 1 << 30
 
 const (
 	headerLen      = 1 + 1 + 8 + 8
@@ -294,8 +304,20 @@ func (e Entry) check() ([]byte, error) {
 }
 
 // parseTokenKeyID reads a sandbox token's kid: a canonical decimal uint32,
-// the form pkg/sandboxtoken writes and reads.
+// the form pkg/sandboxtoken writes and reads, in the gateways' range.
 func parseTokenKeyID(s string) (uint32, error) {
+	n, err := parseUint32(s)
+	if err != nil {
+		return 0, err
+	}
+	if n>>30 != GatewayKeyIDBit>>30 || n&(GatewayKeyIDBit-1) == 0 {
+		return 0, fmt.Errorf("%w: sandbox-token key id %d is outside the gateways' range", ErrMalformed, n)
+	}
+	return n, nil
+}
+
+// parseUint32 reads a canonical decimal uint32.
+func parseUint32(s string) (uint32, error) {
 	if s == "" || len(s) > 10 || (len(s) > 1 && s[0] == '0') {
 		return 0, fmt.Errorf("%w: sandbox-token key id %q", ErrMalformed, s)
 	}
