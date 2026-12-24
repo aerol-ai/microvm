@@ -317,6 +317,20 @@ func TestMarkerHoldsMembership(t *testing.T) {
 	}
 	leader.cellGen.marker.Store(nil)
 	waitForVoter(t, leader, "fol-gen-hold", 15*time.Second)
+
+	// The reconcile also removes servers below the active version. While a
+	// marker is pending it removes none either: the follower looks obsolete
+	// here, and stays.
+	leader.cellGen.marker.Store(&cellGenerationMarker{Nonce: genID('f'), CutIndex: 1, Reason: CellGenerationRestore})
+	active := leader.fsm.activeFVValue()
+	leader.fsm.activeFV.Store(int64(fsmOpsVersion + 1))
+	leader.reconcileVoters()
+	held := raftHasServer(t, leader, "fol-gen-hold")
+	leader.fsm.activeFV.Store(int64(active))
+	leader.cellGen.marker.Store(nil)
+	if !held {
+		t.Fatal("the reconcile removed a server while a marker was pending")
+	}
 }
 
 func raftHasServer(t *testing.T, c *Cluster, id string) bool {
