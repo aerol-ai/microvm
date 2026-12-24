@@ -1,0 +1,197 @@
+package v1
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/pkg/api/apihttp"
+	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/identitywire"
+)
+
+// What the enrollment credential may call (plans/managed-sandbox-plane.md
+// Phase 5 item 3; controlplane.RoleEnrollment). A remote cell's operator,
+// in the customer's cluster, holds it. It holds no permission of its own;
+// these routes grant it by name in routes.go (Deps.enroll), and every other
+// route refuses it:
+//
+//	GET    /v1/whoami                               who it is
+//	GET    /v1/cluster/members                      the members, every pass
+//	GET    /v1/cluster/upgrade                      the rollout (the desired version)
+//	POST   /v1/cluster/join-tokens                  worker and gateway tokens only
+//	GET    /v1/cluster/nodes/{id}                   any node but a server (enrollOwnNode), no sandbox IDs
+//	GET    /v1/cluster/nodes/{id}/audit-export      "
+//	GET    /v1/cluster/nodes/{id}/upgrade-prepare   "
+//	POST   /v1/cluster/nodes/{id}/cordon            a known gateway or worker (enrollOwnNodeWrite)
+//	POST   /v1/cluster/nodes/{id}/evacuate          "
+//	POST   /v1/cluster/nodes/{id}/gone              "
+//	DELETE /v1/cluster/nodes/{id}                   "
+//	POST   /v1/cluster/nodes/{id}/upgrade-prepare   "
+//
+// Never a rollout start, stop, resume, finalize or rollback, never a
+// placement or a sandbox, never a token, a server join token or the cell's
+// secrets, and never a server node (cluster.EnrollmentNodeChecker).
+//
+// What a leaked one can do: take the customer's own gateways and workers
+// out of service (cordon, evacuate, mark as gone, delete). Evacuate moves
+// or stops a node's sandboxes; gone and delete let failover move or stop
+// them. That reach is one customer's data plane only, because each
+// customer has a control cell of their own (plans/managed-sandbox-plane.md
+// D2); the grants check no owner.
+//
+// The sub-CA renewal (the cell sends a new CSR to the customer's operator
+// 60 days before its sub-CA expires) is the enrollment service's other half
+// in Phase 5 item 3 and has no route yet. When it lands, its route takes
+// enrollAny here, like the rollout read.
+
+// enrollAny grants the enrollment credential every request on the route.
+func enrollAny(*http.Request, controlplane.Access) apihttp.EnrollmentVerdict {
+	return apihttp.EnrollmentAllowed
+}
+
+// enrollJoinTokenRoles are the join tokens the enrollment credential may
+// make: the roles of the nodes a remote cell's operator runs.
+var enrollJoinTokenRoles = map[string]bool{cluster.JoinRoleWorker: true, cluster.JoinRoleIngress: true}
+
+// enrollJoinToken grants a join token for a worker or a gateway, never for
+// a server: a server join hands out the control ring, the CA key and a Raft
+// seat. It reads the role the way CreateJoinToken does (trimmed, lower
+// case, empty is worker) from the body it puts back for the handler. A body
+// it cannot read is refused.
+func enrollJoinToken(r *http.Request, _ controlplane.Access) apihttp.EnrollmentVerdict {
+	if r.Body == nil {
+		return apihttp.EnrollmentRefused
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, apihttp.MaxJSONBodyBytes+1))
+	_ = r.Body.Close()
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if err != nil || int64(len(body)) > apihttp.MaxJSONBodyBytes {
+		return apihttp.EnrollmentRefused
+	}
+	var req cluster.JoinTokenCreateRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		return apihttp.EnrollmentRefused
+	}
+	role := strings.ToLower(strings.TrimSpace(req.Role))
+	if role == "" {
+		role = cluster.JoinRoleWorker
+	}
+	return apihttp.EnrollIf(enrollJoinTokenRoles[role])
+}
+
+// enrollNodeIDMaxBytes caps the {id} an enrollment grant looks up: a DNS
+// name's limit, which a Kubernetes pod name and a node on the link
+// (validLinkToken) keep to. No node of the cell has a longer one.
+const enrollNodeIDMaxBytes = 253
+
+// enrollNodeChecker is the node grants' view of the cell, or false on a
+// node that cannot tell a server from a worker (a worker, a gateway, a
+// single node): the grants then refuse. The operator calls the cell's
+// API, which a server answers.
+func (h *handlers) enrollNodeChecker(r *http.Request) (string, cluster.EnrollmentNodeChecker, bool) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" || len(id) > enrollNodeIDMaxBytes || h.deps.Service == nil {
+		return "", nil, false
+	}
+	checker, ok := h.deps.Service.Cluster().(cluster.EnrollmentNodeChecker)
+	return id, checker, ok
+}
+
+// enrollOwnNode grants a node read for any node that this server knows is
+// not one of the cell's servers. A node that has not joined yet passes, so
+// the read answers 404 as it does for anyone: the operator reads that as
+// "still joining".
+func (h *handlers) enrollOwnNode(r *http.Request, _ controlplane.Access) apihttp.EnrollmentVerdict {
+	id, checker, ok := h.enrollNodeChecker(r)
+	return apihttp.EnrollIf(ok && !checker.NodeMayBeServer(id))
+}
+
+// enrollOwnNodeWrite grants a node write (cordon, evacuate, gone, delete,
+// upgrade-prepare) only for one of the cell's own gateways and workers: a
+// node the cell knows by that role and never as a server. A server is
+// refused. Any other ID (made up, or a server's that has not joined yet)
+// is not found, so nothing is written for it; the operator reads a 404 on
+// a node as "not there" and goes on. So a server that has restarted and
+// not yet applied the log, which may not know a node that exists, answers
+// 503 instead (cluster.ErrNotCaughtUp, as deleteNodeLocal does): taken as
+// done, a delete's 404 would leave the node admitted and its cert good.
+func (h *handlers) enrollOwnNodeWrite(r *http.Request, _ controlplane.Access) apihttp.EnrollmentVerdict {
+	id, checker, ok := h.enrollNodeChecker(r)
+	switch {
+	case !ok || checker.NodeMayBeServer(id):
+		return apihttp.EnrollmentRefused
+	case checker.NodeIsWorkerOrGateway(id):
+		return apihttp.EnrollmentAllowed
+	case !cluster.CaughtUp(h.deps.Service.Cluster()):
+		return apihttp.EnrollmentNotCaughtUp
+	}
+	return apihttp.EnrollmentNotFound
+}
+
+// refuseServerJoinTokenCaller is the second wall on a server join token,
+// after the route table: the enrollment credential never gets one, and on
+// an orchestrator node no call that came over the link does, whatever
+// credential it carries. A link call comes from the customer's network:
+// their gateways, their workers, and their own users' calls those
+// forward. A server token for any of them would put the customer's
+// machine in the cell's Raft. On a node that takes links, a direct call
+// gets one only with Aerol's own fleet credential (linkCellServerTokenCaller).
+// It reports whether it answered.
+func (h *handlers) refuseServerJoinTokenCaller(w http.ResponseWriter, r *http.Request) bool {
+	access, _ := controlplane.AccessFromContext(r.Context())
+	var why string
+	switch {
+	case access.Enrollment():
+		why = "the enrollment credential makes worker and gateway join tokens only"
+	case cluster.ArrivedOverLink(r):
+		why = "a call that came over the link never gets a server join token"
+	case h.servesLink() && !linkCellServerTokenCaller(access):
+		why = "this cell takes links, so a server join token needs the admin token, a server's certificate or the operator's own token"
+	default:
+		return false
+	}
+	if h.deps.Logger != nil {
+		h.deps.Logger.Warn("cluster: refused a server join token", "principal", access.Principal.ID, "why", why)
+	}
+	apihttp.WriteError(w, http.StatusForbidden, "cluster: "+why+"; make server join tokens on the cell itself with the admin token")
+	return true
+}
+
+// servesLink reports whether this node takes links from remote gateways:
+// a cell whose gateways and workers run on a customer's network.
+func (h *handlers) servesLink() bool {
+	if h.deps.Service == nil {
+		return false
+	}
+	cell, ok := h.deps.Service.Cluster().(cluster.LinkCell)
+	return ok && cell.ServesLink()
+}
+
+// linkCellServerTokenCaller is who may make a server join token on a cell
+// that takes links: Aerol's own fleet credentials. That is the admin
+// token (PAT), a server's certificate (refuseNonServerNode checks it
+// again), and the Kubernetes operator's own API token, which mints server
+// pods' tokens (identitywire.OperatorTokenPrefix names it). Only the PAT
+// or an operator token may make a token with that name
+// (service.mayCreateOperatorToken), there is no rename, and only a server
+// takes it (pkg/api operatorTokenPlace). Any other API token for team * is
+// refused: every admin may make one (token.write), so a refused sign-in
+// would be one call away from a token that passes. Every sign-in (SSO, an
+// IdP), a Kubernetes user and the managed provider are refused: each may
+// stand for a customer's person, and a server token puts a machine in the
+// cell's Raft. A kind added later is refused until it is named here.
+func linkCellServerTokenCaller(a controlplane.Access) bool {
+	switch a.Principal.Kind {
+	case controlplane.PrincipalOperator:
+		return true
+	case controlplane.PrincipalNode:
+		return a.NodeRole == controlplane.NodeRoleServer
+	case controlplane.PrincipalToken:
+		return a.Fleet && identitywire.IsOperatorTokenName(a.Principal.Name)
+	}
+	return false
+}

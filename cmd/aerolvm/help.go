@@ -382,7 +382,11 @@ Usage: aerolvm token create --name N --role R --team T --expires-in D
        aerolvm token revoke <token-id>
 
 A token acts with one role (viewer, runner, auditor or admin) on one team,
-or on every team with --team '*'. auditor and admin need --team '*'. Every
+or on every team with --team '*'. auditor and admin need --team '*'.
+Role enrollment (with --team '*') makes a remote cell's enrollment
+credential: it may only make worker and gateway join tokens, read the
+members and the rollout, and run node steps on the cell's own gateways and
+workers. Every
 token expires; --expires-in takes days (90d) or a duration (720h), up to
 the server's SB_TOKEN_MAX_TTL. sandboxd needs SB_IDENTITY_ENABLED=true to
 accept the tokens it mints.
@@ -400,7 +404,7 @@ create and revoke need an admin; list needs an auditor or admin.
 
 Flags (create):
   --name N         1 to 64 characters of A-Z, a-z, 0-9, '.', '_' and '-'
-  --role R         viewer, runner, auditor or admin
+  --role R         viewer, runner, auditor, admin or enrollment
   --team T         a team name (a-z, 0-9, '-'), or '*' for every team
   --expires-in D   lifetime, e.g. 90d
   --json           print the created token object, token included
@@ -409,6 +413,7 @@ Flags (create):
 Examples:
   aerolvm token create --name ci-deploy --role runner --team payments --expires-in 90d
   aerolvm token create --name prom-scrape --role viewer --team '*' --expires-in 90d --json
+  aerolvm token create --name cell-1-enrollment --role enrollment --team '*' --expires-in 30d
   aerolvm token list
   aerolvm token revoke tok_7Hq2aBcDeFgH
 `

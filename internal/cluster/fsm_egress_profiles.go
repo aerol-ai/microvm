@@ -94,7 +94,9 @@ const (
 // (moveAuditFSMOpsVersion in fsm_move_audit.go); 28 is an apply that turns a
 // failed or stopped rollback forward again (rolloutForwardFSMOpsVersion in
 // fsm_rollout.go); 29 is a rollout that keeps a cordon the operator adds
-// while it runs (rolloutCordonFSMOpsVersion in fsm_rollout.go); 30 is the
+// while it runs (rolloutCordonFSMOpsVersion in fsm_rollout.go); 30 is an
+// API token with role enrollment, which an older apply refuses
+// (enrollmentTokenFSMOpsVersion in enrollment.go, no new op), and the
 // mass-death brake, opSetBrake and opReleaseBrake (brakeFSMOpsVersion in
 // brake.go).
 // Versions

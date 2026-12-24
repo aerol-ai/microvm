@@ -4,12 +4,13 @@
 // may call it, whether it writes an action-log event, and whether it is a
 // sandbox data route.
 //
-// Three checks read it, so there is one list to keep, not three:
+// Four checks read it, so there is one list to keep, not four:
 //
 //	check                  plan             built  column
 //	the data-route wall    Phase 4 d        yes    Callers: Orchestrator
 //	the action-log check   Phase 4 g        no     ActionLog
 //	the fleet-ticket check Phase 5 item 6   no     Callers: FleetTicket
+//	the enrollment grants  Phase 5 item 3   yes    Callers: Enrollment
 //
 // The wall. In remote mode (SB_CLUSTER_ORCHESTRATOR=remote) a gateway or
 // worker sits in the customer's network and the orchestrator cell sits at
@@ -81,6 +82,13 @@ const (
 	// Orchestrator is an orchestrator node calling a remote-mode node:
 	// the 4 d allow-list.
 	Orchestrator
+	// Enrollment is a remote cell's operator, in the customer's cluster,
+	// with the enrollment credential (Phase 5 item 3): the reads and node
+	// actions it needs to run the customer's gateways and workers, and
+	// their join tokens. Never a server node and never a server join
+	// token. pkg/api/v1's routes grant it (routes.go, Deps.enrolled) and
+	// the route test checks that those grants and these rows agree.
+	Enrollment
 )
 
 // Row is one route's entry.
@@ -138,6 +146,12 @@ var (
 	joinLog    = Row{Callers: Anyone, ActionLog: true}
 )
 
+// enrolled is r for a route the enrollment credential may call too.
+func enrolled(r Row) Row {
+	r.Callers |= Enrollment
+	return r
+}
+
 // command is a cell-to-node command (5.3): the leader calls it on a node,
 // so in remote mode the orchestrator does.
 func command(why string) Row { return Row{Callers: Peer | Orchestrator, Why: why} }
@@ -186,7 +200,7 @@ var apiRows = map[string]Row{
 	"/e2b/runtime/":                                 publicData,
 
 	// Who is calling, and the MCP surface (every tool runs in a sandbox).
-	"GET /v1/whoami": call,
+	"GET /v1/whoami": enrolled(call),
 	"/mcp":           data,
 
 	// Sandbox data: exec, files, sessions, the toolbox.
@@ -303,17 +317,17 @@ var apiRows = map[string]Row{
 	// Fleet admin: reads.
 	"GET /v1/cluster/brake":                         call,
 	"GET /v1/cluster/leader":                        call,
-	"GET /v1/cluster/members":                       call,
+	"GET /v1/cluster/members":                       enrolled(call),
 	"GET /v1/cluster/join-tokens":                   call,
-	"GET /v1/cluster/nodes/{id}":                    call,
-	"GET /v1/cluster/nodes/{id}/audit-export":       call,
-	"GET /v1/cluster/nodes/{id}/upgrade-prepare":    call,
+	"GET /v1/cluster/nodes/{id}":                    enrolled(call),
+	"GET /v1/cluster/nodes/{id}/audit-export":       enrolled(call),
+	"GET /v1/cluster/nodes/{id}/upgrade-prepare":    enrolled(call),
 	"GET /v1/cluster/placements/{id}":               call,
 	"GET /v1/cluster/sandbox-index":                 call,
 	"GET /v1/cluster/sandboxes/{id}/secret-holders": call,
 	"GET /v1/cluster/storage-retirements":           call,
 	"GET /v1/cluster/ingress-route/{id}":            call,
-	"GET /v1/cluster/upgrade":                       call,
+	"GET /v1/cluster/upgrade":                       enrolled(call),
 	"GET /v1/cluster/upgrade/signing":               call,
 	"HEAD /v1/cluster/upgrade/files/{sha256}":       call,
 	"GET /v1/node/upgrade":                          call,
@@ -341,11 +355,11 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/upgrade/resume":             fleet,
 	"POST /v1/cluster/upgrade/finalize":           fleet,
 	"POST /v1/cluster/upgrade/rollback":           fleet,
-	"POST /v1/cluster/nodes/{id}/upgrade-prepare": fleet,
+	"POST /v1/cluster/nodes/{id}/upgrade-prepare": enrolled(fleet),
 	"POST /v1/cluster/nodes/{id}/drain":           fleet,
-	"POST /v1/cluster/nodes/{id}/cordon":          fleet,
+	"POST /v1/cluster/nodes/{id}/cordon":          enrolled(fleet),
 	"POST /v1/cluster/nodes/{id}/uncordon":        fleet,
-	"POST /v1/cluster/nodes/{id}/evacuate":        fleet,
+	"POST /v1/cluster/nodes/{id}/evacuate":        enrolled(fleet),
 	// The brake release (D23): the customer's admin today; a fleet ticket
 	// may release too once Phase 5 item 6 lands. It moves only the nodes
 	// held at that moment, by ID, and is audited with its caller.
@@ -354,12 +368,12 @@ var apiRows = map[string]Row{
 	// Fleet admin: writes that need the customer's admin. Placement
 	// deletes, node deletes, token admin and the deny list are on this
 	// side by Phase 5 item 6's rule.
-	"DELETE /v1/cluster/nodes/{id}":                   admin,
-	"POST /v1/cluster/nodes/{id}/gone":                admin,
+	"DELETE /v1/cluster/nodes/{id}":                   enrolled(admin),
+	"POST /v1/cluster/nodes/{id}/gone":                enrolled(admin),
 	"DELETE /v1/cluster/members/{id}":                 admin, // deny list
 	"DELETE /v1/cluster/orphans/{id}":                 admin, // placement delete
 	"POST /v1/cluster/orphans/{id}/reclaim-local":     admin,
-	"POST /v1/cluster/join-tokens":                    admin,
+	"POST /v1/cluster/join-tokens":                    enrolled(admin), // the enrollment credential: worker and gateway tokens only
 	"DELETE /v1/cluster/join-tokens/{id}":             admin,
 	"POST /v1/cluster/adopt":                          admin, // node admissions
 	"POST /v1/cluster/leader/transfer":                admin,
