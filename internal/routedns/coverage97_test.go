@@ -30,7 +30,7 @@ func TestCoverage97RejectsMalformedQuestion(t *testing.T) {
 	r := newTestResponder()
 	w := &coverage97DNSWriter{}
 	req := new(dns.Msg)
-	req.SetQuestion("sb1.sandbox.test.", dns.TypeA)
+	req.SetQuestion("sb1.sandbox.test."+OwnerZone+".", dns.TypeA)
 	req.Question = nil
 	r.ServeDNS(w, req)
 	if w.msg == nil || w.msg.Rcode != dns.RcodeFormatError {

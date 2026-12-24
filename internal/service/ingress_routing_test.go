@@ -197,7 +197,7 @@ func TestIngressProxyRoutingOwnerCycle(t *testing.T) {
 		t.Fatal("the boot reconcile did not fill the owner table")
 	}
 	// The responder answers from it, as Caddy's dynamic upstream asks.
-	addrs, err := directResolver(svc.cfg.RouteDNSAddr).LookupHost(ctx, resp.ID+".sandbox.test.")
+	addrs, err := directResolver(svc.cfg.RouteDNSAddr).LookupHost(ctx, resp.ID+".sandbox.test."+routedns.OwnerZone+".")
 	if err != nil || len(addrs) != 1 || addrs[0] != "10.0.0.2" {
 		t.Fatalf("responder answer = %v, %v", addrs, err)
 	}

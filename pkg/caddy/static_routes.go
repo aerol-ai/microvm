@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 )
@@ -19,13 +20,13 @@ import (
 //
 //	match: any host but the apex
 //	map {http.request.host} → {sbport}   (SandboxPortHostRegexp; default = toolbox port)
-//	reverse_proxy dynamic A name={http.request.host}. port={sbport} resolver=route responder
+//	reverse_proxy dynamic A name={http.request.host}.owner.internal. port={sbport} resolver=route responder
 //	              static upstream = sandboxd router  (used when the responder says NXDOMAIN)
 //	              lookup = AerolVM's Caddy plugin when Caddy has it (staticRouteSource)
 //
 // Ingress tls-mux: three routes ahead of the fallback.
 //
-//	0 local_ip LocalIP/32 → fallback   breaks the self-dial loop (see below)
+//	0 local_ip 127.0.0.0/8 → fallback  breaks the self-dial loop (see below)
 //	1 sni apex            → fallback   the API never goes through the responder
 //	2 tls (any SNI)       → aerolvm_route asks the responder for
 //	                        {l4.tls.server_name}.rt.internal, proxy dials
@@ -43,8 +44,16 @@ import (
 // answers LocalIP (owner == self, or an unroutable platform host), the
 // dial lands on tls-mux AGAIN. Route 0 matches that second pass by its
 // local address and hands it to the http app, which terminates with the
-// wildcard cert. External clients never arrive on a loopback local address.
-// Spike-verified with the production build.
+// wildcard cert. It matches all of 127.0.0.0/8, not only LocalIP: any
+// arrival on a loopback address is this node calling itself. External
+// clients never arrive on a loopback local address. Spike-verified with
+// the production build.
+//
+// The owner route and the SNI route ask the responder in zones of their
+// own: the owner route {host}.owner.internal (OwnerDNSZone), answered only
+// from the owner table with a sandbox's own address, and the SNI route
+// {sni}.rt.internal (RouteDNSZone). Each route gets only its own zone's
+// answers.
 
 const (
 	StaticSandboxRouteID  = "sandbox-ingress-proxy"
@@ -55,6 +64,11 @@ const (
 	// RouteDNSZone is appended to the SNI for the ingress dial. The node's
 	// resolver routes this domain, and only this domain, to the responder.
 	RouteDNSZone = "rt.internal"
+	// OwnerDNSZone is appended to the Host for the owner route's lookup.
+	// The responder answers it only with a sandbox's address from the owner
+	// table. It must not end in RouteDNSZone: the SNI route appends that to
+	// any SNI, so an SNI could then reach the owner answers.
+	OwnerDNSZone = "owner.internal"
 )
 
 // SandboxPortHostRegexp is the ONE rule for "which port does this Host
@@ -144,7 +158,7 @@ func staticRouteSource(spec StaticRouteSpec) map[string]any {
 	if spec.RouteUpstream {
 		return map[string]any{
 			"source":   routeUpstreamSource,
-			"name":     "{http.request.host}.",
+			"name":     ownerLookupName,
 			"port":     "{sbport}",
 			"refresh":  "1s",
 			"resolver": spec.RouteDNSAddr,
@@ -153,12 +167,26 @@ func staticRouteSource(spec StaticRouteSpec) map[string]any {
 	}
 	return map[string]any{
 		"source":   "a",
-		"name":     "{http.request.host}.",
+		"name":     ownerLookupName,
 		"port":     "{sbport}",
 		"refresh":  "1s",
 		"resolver": map[string]any{"addresses": []string{spec.RouteDNSAddr}},
 		"versions": map[string]any{"ipv4": true},
 	}
+}
+
+// ownerLookupName is the owner route's lookup name: the Host, in the owner
+// zone, fully qualified (trailing dot: no search-domain expansion).
+const ownerLookupName = "{http.request.host}." + OwnerDNSZone + "."
+
+// SelfDialRanges is route 0's local_ip match: all of loopback, plus localIP
+// when it lies outside it (an operator's own marker address).
+func SelfDialRanges(localIP string) []string {
+	ranges := []string{"127.0.0.0/8"}
+	if ip, err := netip.ParseAddr(localIP); err == nil && !netip.MustParsePrefix(ranges[0]).Contains(ip.Unmap()) {
+		ranges = append(ranges, netip.PrefixFrom(ip, ip.BitLen()).String())
+	}
+	return ranges
 }
 
 // HasRouteUpstream reports whether this Caddy has AerolVM's upstream plugin.
@@ -221,7 +249,7 @@ func (c *Client) StaticIngressRoutes(spec StaticRouteSpec) []map[string]any {
 	return []map[string]any{
 		{
 			"@id":    StaticLoopbackRouteID,
-			"match":  []map[string]any{{"local_ip": map[string]any{"ranges": []string{spec.LocalIP + "/32"}}}},
+			"match":  []map[string]any{{"local_ip": map[string]any{"ranges": SelfDialRanges(spec.LocalIP)}}},
 			"handle": fallback(),
 		},
 		{

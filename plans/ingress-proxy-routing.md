@@ -100,16 +100,18 @@ sandboxd restart or crash never resets established HTTP(S) connections
    (`sb3.example.local`) going to the responder itself.
    `TestCaddyStyleResolverNeverLeavesTheResponder` proves no query leaves the
    node. The static route must still name the host **fully qualified**
-   (`{http.request.host}.`) to skip search expansion, and the responder is
+   (`{http.request.host}.owner.internal.`) to skip search expansion, and the responder is
    authoritative with SOA minimum 1 s.
 
 ### 3.1 Static Caddy config (boot-time, idempotent, latch pattern)
 
 - **Owner http app.** One route, `@id sandbox-ingress-proxy`, after the
   apex/API routes. It runs the `map` step, then `reverse_proxy` with
-  `dynamic_upstreams {source a, name {http.request.host}, port {sbport},
-  resolver 127.0.0.1:$SB_ROUTE_DNS_PORT, refresh 1s}` and one static fallback
-  upstream, `127.0.0.1:21213`. The `{sbport}` default is the toolbox/preview
+  `dynamic_upstreams {source a, name {http.request.host}.owner.internal.,
+  port {sbport}, resolver 127.0.0.1:$SB_ROUTE_DNS_PORT, refresh 1s}` and one
+  static fallback upstream, `127.0.0.1:21213`. The owner zone is answered
+  only from the owner table, with a sandbox's own address, so a Host never
+  reaches the ingress zone's answers. The `{sbport}` default is the toolbox/preview
   port. Custom hosts map to their bound port through a responder SRV-free
   path: the responder returns the owner-local target IP, and the custom port
   comes from a per-host `map` entry. Custom-domain binding is rare (an attach),
