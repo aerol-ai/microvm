@@ -199,14 +199,14 @@ func TestStaticRoutesRefuseOutsideDomainMode(t *testing.T) {
 }
 
 // The static route's shape is the contract with the responder: a
-// fully-qualified A lookup against the responder, the map-derived port, and
-// the router as the static fallback.
+// fully-qualified A lookup in the owner zone against the responder, the
+// map-derived port, and the router as the static fallback.
 func TestStaticSandboxRouteShape(t *testing.T) {
 	c, _ := newStaticClient(t)
 	raw, _ := json.Marshal(c.StaticSandboxRoute(testSpec))
 	js := string(raw)
 	for _, want := range []string{
-		`"source":"a"`, `"name":"{http.request.host}."`, `"port":"{sbport}"`,
+		`"source":"a"`, `"name":"{http.request.host}.owner.internal."`, `"port":"{sbport}"`,
 		`"addresses":["127.0.0.1:53053"]`, `"dial":"127.0.0.1:21213"`, `"defaults":["2280"]`,
 		// The responder answers only A: an AAAA query is a wasted lookup.
 		`"versions":{"ipv4":true}`,
@@ -281,15 +281,16 @@ func TestStaticSandboxRouteUsesThePlugin(t *testing.T) {
 	}
 }
 
-// The plugin's source name and status path are its constants, read from
-// its source: it is its own Go module, so this module cannot import it.
-func TestRouteUpstreamMatchesThePlugin(t *testing.T) {
-	file, err := parser.ParseFile(token.NewFileSet(), filepath.Join("..", "..", "caddymod", "routeupstream.go"), nil, 0)
+// pluginConsts reads a caddymod file's string constants: it is its own Go
+// module, so this module cannot import it.
+func pluginConsts(t *testing.T, file string) map[string]string {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), filepath.Join("..", "..", "caddymod", file), nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	consts := map[string]string{}
-	ast.Inspect(file, func(n ast.Node) bool {
+	ast.Inspect(f, func(n ast.Node) bool {
 		if vs, ok := n.(*ast.ValueSpec); ok {
 			for i, name := range vs.Names {
 				if i < len(vs.Values) {
@@ -301,13 +302,32 @@ func TestRouteUpstreamMatchesThePlugin(t *testing.T) {
 		}
 		return true
 	})
+	return consts
+}
+
+// The plugin's names, status paths and placeholder are its constants.
+func TestRouteUpstreamMatchesThePlugin(t *testing.T) {
+	consts := pluginConsts(t, "routeupstream.go")
 	if consts["SourceName"] != routeUpstreamSource || consts["AdminPath"] != routeUpstreamStatusPath {
 		t.Fatalf("plugin SourceName=%q AdminPath=%q, want %q and %q",
 			consts["SourceName"], consts["AdminPath"], routeUpstreamSource, routeUpstreamStatusPath)
 	}
+	l4 := pluginConsts(t, "l4route.go")
+	if l4["L4AdminPath"] != l4RouteStatusPath || "{"+l4["L4UpstreamPlaceholder"]+"}" != l4RoutePlaceholder {
+		t.Fatalf("plugin L4AdminPath=%q L4UpstreamPlaceholder=%q, want %q and %q",
+			l4["L4AdminPath"], l4["L4UpstreamPlaceholder"], l4RouteStatusPath, l4RoutePlaceholder)
+	}
 }
 
 func TestHasRouteUpstream(t *testing.T) {
+	probes := []struct {
+		name string
+		path string
+		has  func(*Client, context.Context) bool
+	}{
+		{"HasRouteUpstream", routeUpstreamStatusPath, (*Client).HasRouteUpstream},
+		{"HasL4Route", l4RouteStatusPath, (*Client).HasL4Route},
+	}
 	cases := []struct {
 		name   string
 		status int // what Caddy answers on the status path; 0 = Caddy is down
@@ -318,33 +338,84 @@ func TestHasRouteUpstream(t *testing.T) {
 		{"an admin API error reads as no", http.StatusInternalServerError, false},
 		{"an unreachable Caddy reads as no", 0, false},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var gets int
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != routeUpstreamStatusPath || r.Method != http.MethodGet {
-					http.Error(w, "unexpected", http.StatusTeapot)
-					return
+	for _, p := range probes {
+		for _, tc := range cases {
+			t.Run(p.name+"/"+tc.name, func(t *testing.T) {
+				var gets int
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != p.path || r.Method != http.MethodGet {
+						http.Error(w, "unexpected", http.StatusTeapot)
+						return
+					}
+					gets++
+					w.WriteHeader(tc.status)
+				}))
+				if tc.status == 0 {
+					srv.Close()
+				} else {
+					defer srv.Close()
 				}
-				gets++
-				w.WriteHeader(tc.status)
-			}))
-			if tc.status == 0 {
-				srv.Close()
-			} else {
-				defer srv.Close()
-			}
-			c := New(config.Config{EnableCaddy: true, CaddyAdminURL: srv.URL, CaddyServerID: "srv0", Domain: "sandbox.test", HTTPClientTimeout: time.Second})
-			if got := c.HasRouteUpstream(context.Background()); got != tc.want {
-				t.Fatalf("HasRouteUpstream = %v, want %v", got, tc.want)
-			}
-			if tc.status != 0 && gets != 1 {
-				t.Fatalf("%d status reads, want 1", gets)
-			}
-		})
+				c := New(config.Config{EnableCaddy: true, CaddyAdminURL: srv.URL, CaddyServerID: "srv0", Domain: "sandbox.test", HTTPClientTimeout: time.Second})
+				if got := p.has(c, context.Background()); got != tc.want {
+					t.Fatalf("%s = %v, want %v", p.name, got, tc.want)
+				}
+				if tc.status != 0 && gets != 1 {
+					t.Fatalf("%d status reads, want 1", gets)
+				}
+			})
+		}
+		if p.has(New(config.Config{}), context.Background()) {
+			t.Fatalf("%s: a disabled client has no plugin", p.name)
+		}
 	}
-	if New(config.Config{}).HasRouteUpstream(context.Background()) {
-		t.Fatal("a disabled client has no plugin")
+}
+
+// With the plugin's layer4 handler, the SNI route asks the responder itself
+// (#1997); without it, the route dials through the system resolver as
+// before. The handler block matches the config the plugin's own tests load.
+func TestStaticIngressRoutesUseTheL4Handler(t *testing.T) {
+	c, _ := newStaticClient(t)
+	sniHandle := func(spec StaticRouteSpec) []map[string]any {
+		routes := c.StaticIngressRoutes(spec)
+		if len(routes) != 3 || routes[2]["@id"] != StaticSNIRouteID {
+			t.Fatalf("routes = %v", routes)
+		}
+		return routes[2]["handle"].([]map[string]any)
+	}
+
+	old, _ := json.Marshal(sniHandle(testSpec))
+	if want := `[{"handler":"proxy","upstreams":[{"dial":["{l4.tls.server_name}.rt.internal:443"]}]}]`; string(old) != want {
+		t.Fatalf("without the handler: %s, want %s", old, want)
+	}
+
+	spec := testSpec
+	spec.L4Route = true
+	handle := sniHandle(spec)
+	if len(handle) != 2 {
+		t.Fatalf("handle = %v, want the lookup then the proxy", handle)
+	}
+	got, _ := json.Marshal(handle[0])
+	want, err := os.ReadFile(filepath.Join("..", "..", "caddymod", "testdata", "l4_route_handler.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g, w any
+	_ = json.Unmarshal(got, &g)
+	if err := json.Unmarshal(want, &w); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(g, w) {
+		t.Fatalf("handler = %s\nwant (caddymod/testdata/l4_route_handler.json) %s", got, want)
+	}
+	proxy, _ := json.Marshal(handle[1])
+	if want := `{"handler":"proxy","upstreams":[{"dial":["{l4.aerolvm_route.upstream}"]}]}`; string(proxy) != want {
+		t.Fatalf("proxy = %s, want %s", proxy, want)
+	}
+	// Routes 0 and 1 do not change with it.
+	a, _ := json.Marshal(c.StaticIngressRoutes(testSpec)[:2])
+	b, _ := json.Marshal(c.StaticIngressRoutes(spec)[:2])
+	if string(a) != string(b) {
+		t.Fatalf("routes 0-1 changed with the handler:\n%s\n%s", a, b)
 	}
 }
 

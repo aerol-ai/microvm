@@ -1,6 +1,7 @@
 // Package caddymod holds AerolVM's Caddy plugins: the upstream source below,
-// and admin.api.aerolvm_tls_pairs (tlspairs.go), which checks a certificate
-// and key pair before sandboxd makes Caddy load it again.
+// its layer4 twin for the ingress SNI route (l4route.go), and
+// admin.api.aerolvm_tls_pairs (tlspairs.go), which checks a certificate and
+// key pair before sandboxd makes Caddy load it again.
 //
 // http.reverse_proxy.upstreams.aerolvm_route finds a sandbox host's upstream
 // by asking the sandboxd route responder (internal/routedns) for its A
@@ -26,6 +27,11 @@
 // per host is in flight at a time. A host the responder does not answer is
 // cached like any answer and served the fallback upstream (the router)
 // directly, with no error.
+//
+// It dials only a sandbox's own address. An answer that is loopback,
+// link-local, multicast, unspecified or one of this machine's own interface
+// addresses is refused and served the fallback, whatever the responder
+// says: the owner route is for sandboxes only.
 package caddymod
 
 import (
@@ -36,6 +42,7 @@ import (
 	"hash/maphash"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,7 +135,7 @@ func (ru *RouteUpstreams) Provision(caddy.Context) error {
 	}
 	ru.client = &dns.Client{Net: "udp", Timeout: lookupTimeout}
 	ru.sem = make(chan struct{}, maxLookups)
-	ru.cache = newRouteCache(ru.MaxEntries, time.Duration(ru.Refresh), time.Now)
+	ru.cache = newRouteCache(ru.MaxEntries, time.Duration(ru.Refresh), time.Now, &counters)
 	liveCaches.add(ru.cache)
 	return nil
 }
@@ -173,36 +180,111 @@ func (ru *RouteUpstreams) lookup(name, port string) (string, error) {
 	// and the first caller's client going away must not fail theirs.
 	ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
 	defer cancel()
-	select {
-	case ru.sem <- struct{}{}:
-		defer func() { <-ru.sem }()
-	case <-ctx.Done():
-		counters.errors.Add(1)
-		return "", fmt.Errorf("%s: look up %s: %d lookups already in flight", SourceName, name, maxLookups)
-	}
-	counters.lookups.Add(1)
-	q := new(dns.Msg)
-	q.SetQuestion(name, dns.TypeA)
-	q.RecursionDesired = false
-	resp, _, err := ru.client.ExchangeContext(ctx, q, ru.Resolver)
+	resp, err := exchangeA(ctx, ru.client, ru.sem, ru.Resolver, name, &counters)
 	if err != nil {
-		counters.errors.Add(1)
-		return "", fmt.Errorf("%s: look up %s: %w", SourceName, name, err)
+		return "", err
 	}
-	switch resp.Rcode {
-	case dns.RcodeSuccess:
-		for _, rr := range resp.Answer {
-			if a, ok := rr.(*dns.A); ok {
-				return net.JoinHostPort(a.A.String(), port), nil
+	for _, rr := range resp.Answer {
+		if a, ok := rr.(*dns.A); ok {
+			if !answerAllowed(a.A) {
+				counters.refused.Add(1)
+				return ru.Fallback, nil
 			}
+			return net.JoinHostPort(a.A.String(), port), nil
 		}
-	case dns.RcodeNameError:
-	default:
-		counters.errors.Add(1)
-		return "", fmt.Errorf("%s: look up %s: %s", SourceName, name, dns.RcodeToString[resp.Rcode])
 	}
 	counters.notFound.Add(1)
 	return ru.Fallback, nil
+}
+
+// exchangeA sends one A query for name to resolver, with at most cap(sem)
+// in flight. It returns the answer for NOERROR and NXDOMAIN (the caller
+// reads the records; NXDOMAIN has none), and an error for anything else.
+// Shared by the upstream source and the layer4 handler (l4route.go), each
+// with its own counters.
+func exchangeA(ctx context.Context, client *dns.Client, sem chan struct{}, resolver, name string, ctr *cacheCounters) (*dns.Msg, error) {
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		ctr.errors.Add(1)
+		return nil, fmt.Errorf("%s: look up %s: %d lookups already in flight", SourceName, name, maxLookups)
+	}
+	ctr.lookups.Add(1)
+	q := new(dns.Msg)
+	q.SetQuestion(name, dns.TypeA)
+	q.RecursionDesired = false
+	resp, _, err := client.ExchangeContext(ctx, q, resolver)
+	if err != nil {
+		ctr.errors.Add(1)
+		return nil, fmt.Errorf("%s: look up %s: %w", SourceName, name, err)
+	}
+	switch resp.Rcode {
+	case dns.RcodeSuccess, dns.RcodeNameError:
+		return resp, nil
+	default:
+		ctr.errors.Add(1)
+		return nil, fmt.Errorf("%s: look up %s: %s", SourceName, name, dns.RcodeToString[resp.Rcode])
+	}
+}
+
+// sandboxAddress reports whether ip can be a sandbox's own address: not
+// loopback, link-local, multicast, unspecified, or an address of this
+// machine's own interfaces. A sandbox's address lives in its own network
+// namespace or VM, never on the host's interfaces.
+func sandboxAddress(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return false
+	}
+	return !nodeAddrs.has(addr)
+}
+
+// answerAllowed is the check lookup applies; tests whose stand-in sandbox
+// listens on loopback widen it for that one address.
+var answerAllowed = sandboxAddress
+
+// nodeAddrs is this machine's interface addresses, read again at most every
+// nodeAddrsTTL, only on a cache miss: a bridge made since is seen within
+// that time.
+var nodeAddrs = &addrSet{list: net.InterfaceAddrs, now: time.Now}
+
+const nodeAddrsTTL = 5 * time.Second
+
+type addrSet struct {
+	mu    sync.Mutex
+	read  time.Time
+	addrs map[netip.Addr]struct{}
+	list  func() ([]net.Addr, error)
+	now   func() time.Time
+}
+
+func (s *addrSet) has(addr netip.Addr) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now := s.now(); s.addrs == nil || now.Sub(s.read) >= nodeAddrsTTL {
+		// A failed read keeps the last set: an error must not turn the
+		// check off, and the loopback and link-local checks above hold
+		// regardless.
+		if list, err := s.list(); err == nil {
+			addrs := make(map[netip.Addr]struct{}, len(list))
+			for _, a := range list {
+				if n, ok := a.(*net.IPNet); ok {
+					if ip, ok := netip.AddrFromSlice(n.IP); ok {
+						addrs[ip.Unmap()] = struct{}{}
+					}
+				}
+			}
+			s.addrs, s.read = addrs, now
+		}
+	}
+	_, ok := s.addrs[addr]
+	return ok
 }
 
 // routeCache maps "name port" to a dial address.
@@ -212,6 +294,7 @@ type routeCache struct {
 	ttl      time.Duration
 	now      func() time.Time
 	seed     maphash.Seed
+	ctr      *cacheCounters
 }
 
 type cacheShard struct {
@@ -235,8 +318,8 @@ func (e *cacheEntry) finished() bool {
 	}
 }
 
-func newRouteCache(maxEntries int, ttl time.Duration, now func() time.Time) *routeCache {
-	c := &routeCache{perShard: max(1, maxEntries/cacheShards), ttl: ttl, now: now, seed: maphash.MakeSeed()}
+func newRouteCache(maxEntries int, ttl time.Duration, now func() time.Time, ctr *cacheCounters) *routeCache {
+	c := &routeCache{perShard: max(1, maxEntries/cacheShards), ttl: ttl, now: now, seed: maphash.MakeSeed(), ctr: ctr}
 	for i := range c.shards {
 		c.shards[i].m = make(map[string]*cacheEntry)
 	}
@@ -261,7 +344,7 @@ func (c *routeCache) get(ctx context.Context, key string, lookup func() (string,
 		}
 		if c.now().Before(e.expires) {
 			sh.mu.Unlock()
-			counters.hits.Add(1)
+			c.ctr.hits.Add(1)
 			return e.dial, nil
 		}
 	} else {
@@ -321,10 +404,16 @@ func (c *routeCache) len() int {
 	return n
 }
 
-// counters are process-wide, like Caddy's own: they survive config reloads.
-var counters struct {
-	hits, lookups, notFound, errors atomic.Int64
+// cacheCounters are a module's lookup counters. They are process-wide, like
+// Caddy's own: they survive config reloads.
+type cacheCounters struct {
+	// refused: answers the upstream source turned down (sandboxAddress);
+	// the layer4 handler leaves it at zero.
+	hits, lookups, notFound, errors, refused atomic.Int64
 }
+
+// counters are the upstream source's.
+var counters cacheCounters
 
 // liveCaches is every provisioned source's cache, for the entry count. A
 // config reload provisions the new route before it cleans up the old one,
@@ -376,26 +465,36 @@ func (adminRoute) Routes() []caddy.AdminRoute {
 	return []caddy.AdminRoute{{Pattern: AdminPath, Handler: caddy.AdminHandlerFunc(serveStatus)}}
 }
 
+// serveStatus is the upstream source's status.
+var serveStatus = statusHandler(&liveCaches, &counters)
+
 type status struct {
 	Entries  int   `json:"entries"`
 	Hits     int64 `json:"hits"`
 	Lookups  int64 `json:"lookups"`
 	NotFound int64 `json:"not_found"`
 	Errors   int64 `json:"errors"`
+	// Refused counts answers that were not a sandbox's address
+	// (sandboxAddress), served the fallback instead.
+	Refused int64 `json:"refused"`
 }
 
-func serveStatus(w http.ResponseWriter, r *http.Request) error {
-	if r.Method != http.MethodGet {
-		return caddy.APIError{HTTPStatus: http.StatusMethodNotAllowed, Err: errors.New("method not allowed")}
+// statusHandler serves one module's cache counters.
+func statusHandler(set *cacheSet, ctr *cacheCounters) func(http.ResponseWriter, *http.Request) error {
+	return func(w http.ResponseWriter, r *http.Request) error {
+		if r.Method != http.MethodGet {
+			return caddy.APIError{HTTPStatus: http.StatusMethodNotAllowed, Err: errors.New("method not allowed")}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		return json.NewEncoder(w).Encode(status{
+			Entries:  set.entries(),
+			Hits:     ctr.hits.Load(),
+			Lookups:  ctr.lookups.Load(),
+			NotFound: ctr.notFound.Load(),
+			Errors:   ctr.errors.Load(),
+			Refused:  ctr.refused.Load(),
+		})
 	}
-	w.Header().Set("Content-Type", "application/json")
-	return json.NewEncoder(w).Encode(status{
-		Entries:  liveCaches.entries(),
-		Hits:     counters.hits.Load(),
-		Lookups:  counters.lookups.Load(),
-		NotFound: counters.notFound.Load(),
-		Errors:   counters.errors.Load(),
-	})
 }
 
 var (

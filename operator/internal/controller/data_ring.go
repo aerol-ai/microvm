@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -306,7 +307,7 @@ func ringStarted(c *v1.AerolCluster, nodes []v1.AerolNode) bool {
 func ringStatus(kind string, id ringwire.Identity) v1.DataRingStatus {
 	keys := make([]v1.DataRingKey, 0, len(id.Keys))
 	for _, k := range id.Keys {
-		keys = append(keys, v1.DataRingKey{ID: int64(k.ID), State: k.State, Check: hex.EncodeToString(k.Check)})
+		keys = append(keys, v1.DataRingKey{ID: int64(k.ID), State: k.State, Check: hex.EncodeToString(k.Check), Version: k.Version})
 	}
 	return v1.DataRingStatus{Kind: kind, Fingerprint: id.Fingerprint, WrappingKey: id.WrappingKey(), Keys: keys, CurrentKey: int64(id.Current)}
 }
@@ -328,14 +329,15 @@ func ringKeys(st *v1.DataRingStatus) ([]ringwire.Key, bool) {
 		if err != nil || len(check) != 16 || k.ID < 0 || k.ID > math.MaxUint32 {
 			return nil, false
 		}
-		keys = append(keys, ringwire.Key{ID: uint32(k.ID), State: k.State, Check: check})
+		keys = append(keys, ringwire.Key{ID: uint32(k.ID), State: k.State, Check: check, Version: k.Version})
 	}
 	return keys, true
 }
 
 // acceptName is what AnnotationAcceptDataRing says to let cur in over the
 // record rec: cur's fingerprint and key set, then a digest of where the
-// cell is now, the record's key set and the last value it used. The
+// cell is now, the record's key set and the last value it used, and of
+// cur's wrapping (ringwire.Identity.Wrapping, "" for a lab ring). The
 // fingerprint alone would not do: a copy from before a rotation has the
 // same one. The digest makes a value good for one move: once it is used,
 // the record holds it as AcceptedOverride, so every value named after
@@ -344,7 +346,13 @@ func ringKeys(st *v1.DataRingStatus) ([]ringwire.Key, bool) {
 // again, even once the cell is back at the state it moved from (#1966
 // review R3-P3-1); the same move made again on purpose needs the new
 // value its refusal names.
-func acceptName(rec *v1.DataRingStatus, cur v1.DataRingStatus) string {
+//
+// The wrapping makes a value name one file, not every file with those
+// keys. WrappingChanged is the one refusal where the keys are the same:
+// without it, the value named for the file the admin looked at would also
+// let in another wrapping of the same keys that lands in the Secret before
+// the annotation does, a file the operator cannot open to check (#1995).
+func acceptName(rec *v1.DataRingStatus, cur v1.DataRingStatus, wrapping string) string {
 	to, _ := ringKeys(&cur)
 	h := sha256.New()
 	h.Write([]byte("aerolvm accept-data-ring from\x00"))
@@ -355,6 +363,8 @@ func acceptName(rec *v1.DataRingStatus, cur v1.DataRingStatus) string {
 		h.Write([]byte{0})
 		h.Write([]byte(rec.AcceptedOverride))
 	}
+	h.Write([]byte("\x00wrapping\x00"))
+	h.Write([]byte(wrapping))
 	return cur.Fingerprint + "/" + ringwire.KeySetName(to) + "/" + hex.EncodeToString(h.Sum(nil)[:8])
 }
 
@@ -373,7 +383,9 @@ type ringEvent struct{ typ, reason, msg string }
 // record with no key list, or none at all, lets nothing through. The lab's
 // plain ring never replaces a wrapped one. Everything else is refused,
 // unless AnnotationAcceptDataRing names this move exactly (acceptName).
-func decideRing(c *v1.AerolCluster, rec *v1.DataRingStatus, cur v1.DataRingStatus, started bool) (v1.DataRingStatus, []ringEvent, *ringRefusal) {
+// wrapping is cur's file's wrapping digest (ringwire.Identity.Wrapping),
+// which only the override value uses: the record does not keep it.
+func decideRing(c *v1.AerolCluster, rec *v1.DataRingStatus, cur v1.DataRingStatus, wrapping string, started bool) (v1.DataRingStatus, []ringEvent, *ringRefusal) {
 	accept := c.Annotations[AnnotationAcceptDataRing]
 	if !started {
 		var events []ringEvent
@@ -383,7 +395,7 @@ func decideRing(c *v1.AerolCluster, rec *v1.DataRingStatus, cur v1.DataRingStatu
 		return cur, events, nil
 	}
 	override := func(f *ringRefusal) (v1.DataRingStatus, []ringEvent, *ringRefusal) {
-		name := acceptName(rec, cur)
+		name := acceptName(rec, cur, wrapping)
 		if accept != name {
 			f.why += fmt.Sprintf(". The gateways and workers keep the ring they have. To give them this ring anyway, and lose what it cannot open, set the annotation %s: %q", AnnotationAcceptDataRing, name)
 			return v1.DataRingStatus{}, nil, f
@@ -418,11 +430,12 @@ func decideRing(c *v1.AerolCluster, rec *v1.DataRingStatus, cur v1.DataRingStatu
 	// The same keys may still be an older file: a wrapping the operator did
 	// not write (dataRing.rewrapGeneration, Phase 4a.1) is refused, so a
 	// GitOps tool that puts back a file wrapped under an older key does
-	// not reach the nodes. A right file can change the wrapping too (a key
-	// staged after a Vault transit rotate is wrapped under the newer
-	// version), so the override lets one in (#1966 review R3-P3-5/6).
-	if rec.Kind == ringWrapped && rec.WrappingKey != "" && cur.WrappingKey != rec.WrappingKey && !rewrapWrote(rec, cur.WrappingKey) {
-		took, ev, f := override(refuseRing("WrappingChanged", "the cell's data ring is wrapped under %s, and its Secret now holds it wrapped under %s, which the operator did not write. A rewrap (orchestrator.remote.dataRing.rewrapGeneration) rewraps the file the nodes hold now, not this one. Put back the file the operator wrote (a GitOps tool may have put an older one back); or, if this file is right (a key staged after a Vault transit rotate is wrapped under the newer version), let it in",
+	// not reach the nodes. A key staged after a Vault transit rotate is
+	// wrapped under the newer version, which changes the wrapping too: that
+	// step goes through on its own (vaultStageWrapping, #1993). Any other
+	// right file needs the override (#1966 review R3-P3-5/6).
+	if rec.Kind == ringWrapped && rec.WrappingKey != "" && cur.WrappingKey != rec.WrappingKey && !rewrapWrote(rec, cur.WrappingKey) && !vaultStageWrapping(rec, cur) {
+		took, ev, f := override(refuseRing("WrappingChanged", "the cell's data ring is wrapped under %s, and its Secret now holds it wrapped under %s, which the operator did not write. A rewrap (orchestrator.remote.dataRing.rewrapGeneration) rewraps the file the nodes hold now, not this one. Put back the file the operator wrote (a GitOps tool may have put an older one back); or, if this file is right, let it in",
 			rec.WrappingKey, orNone(cur.WrappingKey)))
 		if f != nil {
 			return took, nil, f
@@ -440,6 +453,69 @@ func decideRing(c *v1.AerolCluster, rec *v1.DataRingStatus, cur v1.DataRingStatu
 		events = append(events, ringEvent{corev1.EventTypeNormal, "DataRingRewrapped", fmt.Sprintf("the data ring is now wrapped under %s (was %s)", next.WrappingKey, rec.WrappingKey)})
 	}
 	return next, events, nil
+}
+
+// vaultStageWrapping reports whether cur changes rec's wrapping only the
+// way a Vault rotation step does (#1993): the same provider (vault) and
+// transit key, every key both hold live under the version rec records for
+// it, and each key new in this step under a version no older than rec's
+// newest. A key that leaves (a retire) takes its version with it.
+//
+// Per key, not the version list: a record at [vault:v2] after a rewrap and
+// an older file at [vault:v1 vault:v2] put back only adds a version to
+// the list, but key 0 goes back from v2 to v1. A record from before the
+// per-key versions (no version on a live key) passes nothing here, not
+// even a file whose keys name no version either; the operator's next pass
+// over the file it holds records them (decideRing returns the file's
+// status).
+func vaultStageWrapping(rec *v1.DataRingStatus, cur v1.DataRingStatus) bool {
+	base := func(wk string) string {
+		if i := strings.Index(wk, " ["); i >= 0 {
+			return wk[:i]
+		}
+		return wk
+	}
+	if base(rec.WrappingKey) != base(cur.WrappingKey) || !strings.HasPrefix(cur.WrappingKey, providerVault+" ") {
+		return false
+	}
+	held := map[int64]string{}
+	newest := 0
+	for _, k := range rec.Keys {
+		if k.State == ringwire.StateRetired {
+			continue
+		}
+		n, ok := vaultVersion(k.Version)
+		if !ok {
+			return false
+		}
+		held[k.ID] = k.Version
+		newest = max(newest, n)
+	}
+	for _, k := range cur.Keys {
+		if k.State == ringwire.StateRetired {
+			continue
+		}
+		if v, ok := held[k.ID]; ok {
+			if v != k.Version {
+				return false
+			}
+			continue
+		}
+		if n, ok := vaultVersion(k.Version); !ok || n < newest {
+			return false
+		}
+	}
+	return true
+}
+
+// vaultVersion is the number of a Vault Transit version, "vault:v3" → 3.
+func vaultVersion(v string) (int, bool) {
+	num, ok := strings.CutPrefix(v, ringwire.TagVault+"v")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(num)
+	return n, err == nil && n > 0
 }
 
 // refuseWrappedToLab: never, not even with the annotation.
@@ -565,7 +641,7 @@ func (r *ClusterReconciler) syncDataRing(ctx context.Context, c *v1.AerolCluster
 	if err != nil {
 		return err
 	}
-	next, events, f := decideRing(c, c.Status.DataRing, src.id, started)
+	next, events, f := decideRing(c, c.Status.DataRing, src.id, src.wire.Wrapping, started)
 	if f != nil {
 		return f
 	}

@@ -279,7 +279,7 @@ func TestCAPinsSwapClosesLiveConnections(t *testing.T) {
 		t.Fatalf("the Raft stream from Aerol's orchestrator is open: %v", err)
 	}
 	// ...and the pooled peer connection, with no new handshake taken.
-	if n := caPinClosed.Value() - closed; n < 3 {
+	if n := pinClosedSince(closed, 3, bound); n < 3 {
 		t.Fatalf("closed %d connections, want the link, the pooled one and the Raft stream", n)
 	}
 	if err := call(peerA, urlA); !errors.Is(err, ErrCAPinRefused) {
@@ -296,6 +296,19 @@ func TestCAPinsSwapClosesLiveConnections(t *testing.T) {
 	if !srvOwn.IsLinked("gw-1") || linkLanesOf(srvOwn.reg, "gw-1")[0] != ownSession || len(cliOwn.Linked()) != 1 {
 		t.Fatal("the customer's own link was cut")
 	}
+}
+
+// pinClosedSince waits up to bound for caPinClosed to move want past
+// closed, and returns how far it moved. A sweep closes each connection in
+// its loop and counts them all after it, so a peer can see its connection
+// closed a moment before the count moves; reading it once right after the
+// close failed now and then on CI.
+func pinClosedSince(closed, want int64, bound time.Duration) int64 {
+	deadline := time.Now().Add(bound)
+	for caPinClosed.Value()-closed < want && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	return caPinClosed.Value() - closed
 }
 
 // TestPinnedRecordChainsLanes: the link listener answers a lane with a
@@ -382,7 +395,7 @@ func TestCAPinsSwapClosesLinkCallStreams(t *testing.T) {
 	if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("the worker's call stream is open after its CA left the pins: %v", err)
 	}
-	if caPinClosed.Value() == closed {
+	if pinClosedSince(closed, 1, 2*time.Second) < 1 {
 		t.Fatal("no tracked connection was closed")
 	}
 	if !srv.IsLinked("gw-1") {

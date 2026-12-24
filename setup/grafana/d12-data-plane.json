@@ -1,0 +1,197 @@
+{
+  "annotations": { "list": [] },
+  "description": "A data plane's gateways and workers and their control cell (plans/managed-sandbox-plane.md Phase 7 item 8). The brake row needs the control cell's servers in this Prometheus.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "links": [],
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 1,
+      "panels": [],
+      "title": "Control cell link",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "Gateways and workers whose link to the control cell is down now. A gateway's link is up while it holds a session to the cell and knows its leader; a worker's, while the leader answered within SB_READY_LEADER_GRACE. Alerts: SandboxdCellLinkDown, AerolVMCellUnreachable, AerolVMGatewayCellLinkDown.",
+      "fieldConfig": { "defaults": { "unit": "short", "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 1 },
+      "id": 2,
+      "options": { "colorMode": "value", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
+      "targets": [{ "expr": "count(aerolvm_cluster_cell_link_up == 0) or vector(0)", "legendFormat": "nodes without the link", "refId": "A" }],
+      "title": "Nodes without the cell link",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "1 while a node's link to its cell (the key label) is up, 0 while it is down.",
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1 }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 18, "x": 6, "y": 1 },
+      "id": 3,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [{ "expr": "aerolvm_cluster_cell_link_up", "legendFormat": "{{instance}} cell {{key}}", "refId": "A" }],
+      "title": "Cell link per node",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "On a gateway: the sessions it holds to the cell's servers, and the servers its view names that it holds no session to. A gateway that lost every session shows 0 in both.",
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 7 },
+      "id": 4,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [
+        { "expr": "aerolvm_cluster_link_sessions_open", "legendFormat": "{{instance}} open", "refId": "A" },
+        { "expr": "aerolvm_cluster_link_servers_unlinked", "legendFormat": "{{instance}} servers without a session", "refId": "B" }
+      ],
+      "title": "Link sessions per gateway",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "How often a gateway dials the cell again. A steady rate with the link up means a link that keeps dropping.",
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 7 },
+      "id": 5,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [{ "expr": "sum by (instance) (rate(aerolvm_cluster_link_redials_total[5m]))", "legendFormat": "{{instance}}", "refId": "A" }],
+      "title": "Link redials",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "Leader calls a cell server turned away with \"not leader\" (ER16). A few after a leader change are normal; a steady climb means the node's idea of the leader is wrong.",
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 7 },
+      "id": 6,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [{ "expr": "sum by (instance) (rate(aerolvm_cluster_agent_not_leader_total[5m]))", "legendFormat": "{{instance}}", "refId": "A" }],
+      "title": "\"Not leader\" answers",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 14 },
+      "id": 7,
+      "panels": [],
+      "title": "Certificates",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "Days until the soonest-expiring certificate in each node's ca.crt expires: the cluster's CA, or your issuer's in external-CA mode. Alerts at 30 days: AerolVMClusterCAExpiring, SandboxdClusterCertExpiring.",
+      "fieldConfig": { "defaults": { "unit": "d" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 15 },
+      "id": 8,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [{ "expr": "((aerolvm_cluster_mtls_ca_not_after_unix > 0) - time()) / 86400", "legendFormat": "{{instance}}", "refId": "A" }],
+      "title": "Cluster CA: days left",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "Days until each node's own certificate expires. Nodes renew it before then. Alert at 14 days: SandboxdClusterCertExpiring.",
+      "fieldConfig": { "defaults": { "unit": "d" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 15 },
+      "id": 9,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [{ "expr": "((aerolvm_cluster_mtls_cert_not_after_unix > 0) - time()) / 86400", "legendFormat": "{{instance}}", "refId": "A" }],
+      "title": "Node certificate: days left",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "Days until the edge certificate each node serves expires. Alerts at 14 days: AerolVMEdgeCertExpiring, SandboxdEdgeCertExpiring.",
+      "fieldConfig": { "defaults": { "unit": "d" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 15 },
+      "id": 10,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [{ "expr": "((aerolvm_edge_cert_not_after_unix > 0) - time()) / 86400", "legendFormat": "{{instance}}", "refId": "A" }],
+      "title": "Edge certificate: days left",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 22 },
+      "id": 11,
+      "panels": [],
+      "title": "Edge",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "1 while the node's last TLS handshake with its own edge worked. Alerts: AerolVMEdgeTLSDown, SandboxdEdgeTLSDown.",
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1 }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 12, "x": 0, "y": 23 },
+      "id": 12,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [{ "expr": "aerolvm_edge_tls_ok", "legendFormat": "{{instance}}", "refId": "A" }],
+      "title": "Edge TLS handshake",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "Kubernetes only: 1 while the operator finds the cluster's domain and its wildcard pointing at the gateways' load balancer. Alert after 15 minutes at 0: AerolVMEdgeDNSNotOnEdge.",
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1 }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 23 },
+      "id": 13,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [{ "expr": "aerolvm_edge_dns_ok", "legendFormat": "{{aerolcluster_namespace}}/{{aerolcluster}}", "refId": "A" }],
+      "title": "Edge DNS on the edge",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 29 },
+      "id": 14,
+      "panels": [],
+      "title": "Failover brake (control cell)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "Nodes whose failover the cell's leader holds now. Only the leader sets it, so this is empty unless this Prometheus scrapes the control cell's servers. Alert: SandboxdClusterBrakeHeld.",
+      "fieldConfig": { "defaults": { "unit": "short", "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 30 },
+      "id": 15,
+      "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
+      "targets": [{ "expr": "max(aerolvm_cluster_brake_held_nodes)", "legendFormat": "held nodes", "refId": "A" }],
+      "title": "Nodes held by the brake",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "How long the longest-held unheard node has been held. Alert above 15 minutes: SandboxdClusterNodeUnheardTooLong.",
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 8, "x": 8, "y": 30 },
+      "id": 16,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [{ "expr": "max(aerolvm_cluster_brake_oldest_unheard_seconds)", "legendFormat": "oldest unheard", "refId": "A" }],
+      "title": "Oldest unheard node",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "Nodes the brake started to hold, by reason: share (more than the set share of workers died in the window) or unheard (no proof the node died).",
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 8, "x": 16, "y": 30 },
+      "id": 17,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [{ "expr": "sum by (key) (increase(aerolvm_cluster_brake_refusals_total[1h]))", "legendFormat": "{{key}}", "refId": "A" }],
+      "title": "Nodes held, by reason (1 h)",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["aerolvm", "cluster", "byoc"],
+  "templating": { "list": [] },
+  "time": { "from": "now-6h", "to": "now" },
+  "timezone": "browser",
+  "title": "D12 Data Plane",
+  "uid": "aerolvm-d12-data-plane",
+  "version": 1
+}

@@ -438,35 +438,39 @@ func vaultCell(t *testing.T) (*ClusterReconciler, client.Client) {
 	return r, cl
 }
 
-// TestDataRingVaultStageAfterRotate (R3-P3-5/6): after a Vault transit
-// rotate, `sandboxd key rotate --stage` wraps the new key under the newer
-// version, which moves the wrapping key. That is refused as
-// WrappingChanged, with a message that names the ways out that work (the
-// operator's file, or the override) and not rewrapGeneration, and the
-// override lets it in. The next step under the same versions needs none.
+// TestDataRingVaultStageAfterRotate (#1993, was R3-P3-5/6): after a Vault
+// transit rotate, `sandboxd key rotate --stage` wraps the new key under the
+// newer version, which moves the wrapping key. The step adds a key under a
+// newer version of the same transit key and keeps key 0 under v1, so it
+// goes through with no annotation, and the event says the ring was
+// rotated. The promote and the retire that follow need none either. The
+// older file put back after that (key 1's stage again, key 0 back from
+// retired) is refused, and so is a file with key 1 moved to another
+// version: neither reaches the nodes.
 func TestDataRingVaultStageAfterRotate(t *testing.T) {
 	r, cl := vaultCell(t)
 	staged := taggedRing("vault", "transit/data-ring", taggedKey{0, "current", 1, "vault:v1:"}, taggedKey{1, "decrypt", 7, "vault:v2:"})
-	setWrapped(t, cl, staged)
-	got := reconcileCluster(t, r)
-	cond := meta.FindStatusCondition(got.Status.Conditions, CondDataRing)
-	want := acceptFor(t, got.Status.DataRing, staged)
-	if cond == nil || cond.Reason != "WrappingChanged" || !strings.Contains(cond.Message, "Vault transit rotate") ||
-		!strings.Contains(cond.Message, AnnotationAcceptDataRing+`: "`+want+`"`) || strings.Contains(cond.Message, "or raise rewrapGeneration") {
-		t.Fatalf("condition %+v", cond)
-	}
-	if nodeRing(t, cl, testWorkerNS) == string(staged) {
-		t.Fatal("a refused wrapping reached the nodes")
-	}
 	drainEvents(r.Recorder)
-	annotateAccept(t, cl, want)
-	got = reconcileCluster(t, r)
+	got := takeStep(t, r, cl, staged)
 	events := drainEvents(r.Recorder)
-	if !meta.IsStatusConditionTrue(got.Status.Conditions, CondDataRing) || nodeRing(t, cl, testWorkerNS) != string(staged) ||
-		got.Status.DataRing.WrappingKey != "vault transit/data-ring [vault:v1 vault:v2]" || got.Status.DataRing.AcceptedOverride != want ||
-		!strings.Contains(events, "DataRingOverride") || !strings.Contains(events, "DataRingRotated") {
-		t.Fatalf("the override: %+v %q", got.Status.DataRing, events)
+	if nodeRing(t, cl, testWorkerNS) != string(staged) || got.Status.DataRing.WrappingKey != "vault transit/data-ring [vault:v1 vault:v2]" ||
+		got.Status.DataRing.AcceptedOverride != "" || !strings.Contains(events, "DataRingRotated") || strings.Contains(events, "DataRingOverride") {
+		t.Fatalf("the stage: %+v %q", got.Status.DataRing, events)
 	}
-	annotateAccept(t, cl, "")
+	if k := got.Status.DataRing.Keys; len(k) != 2 || k[0].Version != "vault:v1" || k[1].Version != "vault:v2" {
+		t.Fatalf("the record's versions: %+v", k)
+	}
 	takeStep(t, r, cl, taggedRing("vault", "transit/data-ring", taggedKey{0, "decrypt", 1, "vault:v1:"}, taggedKey{1, "current", 7, "vault:v2:"}))
+	retired := taggedRing("vault", "transit/data-ring", taggedKey{0, "retired", 1, ""}, taggedKey{1, "current", 7, "vault:v2:"})
+	takeStep(t, r, cl, retired)
+	for _, back := range [][]byte{
+		staged,
+		taggedRing("vault", "transit/data-ring", taggedKey{0, "retired", 1, ""}, taggedKey{1, "current", 7, "vault:v1:"}),
+	} {
+		setWrapped(t, cl, back)
+		got = reconcileCluster(t, r)
+		if meta.IsStatusConditionTrue(got.Status.Conditions, CondDataRing) || nodeRing(t, cl, testWorkerNS) != string(retired) {
+			t.Fatalf("an older file reached the nodes: %+v", meta.FindStatusCondition(got.Status.Conditions, CondDataRing))
+		}
+	}
 }

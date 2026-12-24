@@ -121,7 +121,13 @@ func TestIdentityAlertRules(t *testing.T) {
 func goMetricLiterals(t *testing.T, root string) map[string]bool {
 	t.Helper()
 	out := map[string]bool{}
-	literal := regexp.MustCompile(`"(aerolvm_[a-z0-9_]+)"`)
+	// Only where Go registers a name: the first argument of a call
+	// (expvar.NewMap, expvar.Publish, scaleobs.NewDurationBuckets, a gauge
+	// helper), a collector's Name field, or a named constant a registration
+	// uses (usagemetrics.MetricReservedCPU = "…"). cmd/aerolvm's support
+	// allowlist quotes metric names as map keys, and those are not
+	// registrations.
+	literal := regexp.MustCompile(`(?:\w\(\s*|\bName:\s*|\w\s*=\s*)"(aerolvm_[a-z0-9_]+)"`)
 	for _, dir := range []string{"cmd", "internal", "pkg"} {
 		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
@@ -359,9 +365,25 @@ func TestRootHelperRefusalAlertRule(t *testing.T) {
 // PROMTOOL), and skips without it unless AEROLVM_CHART_TOOLS=require; the
 // go-tests CI job installs promtool and requires it.
 func TestRootHelperRefusalAlertFires(t *testing.T) {
+	promtoolOnSetupAndChart(t, "sandboxd-rootd-refusals.test.yaml")
+}
+
+// TestKeyRevokedAlertFires runs promtool's unit tests for SandboxdKeyRevoked
+// (testdata/sandboxd-key-revoked.test.yaml) on the setup file and on the
+// chart's copy: a revoke that lasts past 1 minute fires with the node's own
+// labels and clears when the key is back; a 30-second revoke never fires.
+func TestKeyRevokedAlertFires(t *testing.T) {
+	promtoolOnSetupAndChart(t, "sandboxd-key-revoked.test.yaml")
+}
+
+// promtoolOnSetupAndChart runs a testdata promtool file written against
+// ../sandboxd-alerts.yml, then again with the chart's rules in its place,
+// for an alert the chart carries as is (chartSetupAlerts).
+func promtoolOnSetupAndChart(t *testing.T, file string) {
+	t.Helper()
 	root := repoRoot(t)
 	promtool := chartTool(t, "PROMTOOL", "promtool")
-	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-rootd-refusals.test.yaml")
+	tests := filepath.Join(root, "setup", "prometheus", "testdata", file)
 	t.Run("setup", func(t *testing.T) {
 		if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
 			t.Fatal(err)
@@ -376,7 +398,7 @@ func TestRootHelperRefusalAlertFires(t *testing.T) {
 		if n := strings.Count(string(raw), setupRules); n != 1 {
 			t.Fatalf("%s names ../sandboxd-alerts.yml %d times in rule_files, want 1", tests, n)
 		}
-		chartTests := filepath.Join(t.TempDir(), "chart-rootd-refusals.test.yaml")
+		chartTests := filepath.Join(t.TempDir(), "chart-"+file)
 		swapped := strings.Replace(string(raw), setupRules, "  - "+chartRulesPath(root)+"\n", 1)
 		if err := os.WriteFile(chartTests, []byte(swapped), 0o600); err != nil {
 			t.Fatal(err)

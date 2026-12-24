@@ -1841,6 +1841,13 @@ type Config struct {
 	// a provider switch, plans/customer-key-custody.md §12).
 	// SB_SECRET_AWS_KMS_KEY_ID.
 	SecretAWSkmsKeyID string
+	// SecretAWSkmsDecryptKeyIDs are other AWS KMS keys this node opens rows
+	// with and never seals with, by key id or key ARN (an alias can point
+	// elsewhere later): the new key, then the old one, while a cell moves
+	// to another key. While one is set, rows name their key and the sweep
+	// moves every row onto SecretAWSkmsKeyID (#1994).
+	// SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS (comma-separated).
+	SecretAWSkmsDecryptKeyIDs []string
 	// Vault Transit / OpenBao settings for SecretProvider=vault
 	// (plans/customer-key-custody.md §1). Set with another provider, the node
 	// already opens vault rows. No Vault login code: TokenFile is written by
@@ -2979,6 +2986,7 @@ func load(keyTool bool) (Config, error) {
 		SecretRecipientBackupCount:    getEnvInt("SB_SECRET_RECIPIENT_BACKUP_COUNT", 2),
 		SecretProvider:                strings.ToLower(strings.TrimSpace(getEnv("SB_SECRET_PROVIDER", "local"))),
 		SecretAWSkmsKeyID:             strings.TrimSpace(os.Getenv("SB_SECRET_AWS_KMS_KEY_ID")),
+		SecretAWSkmsDecryptKeyIDs:     splitEnvList("SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS"),
 		SecretVaultAddr:               strings.TrimSpace(os.Getenv("SB_SECRET_VAULT_ADDR")),
 		SecretVaultMount:              getEnv("SB_SECRET_VAULT_TRANSIT_MOUNT", "transit"),
 		SecretVaultKeyName:            strings.TrimSpace(os.Getenv("SB_SECRET_VAULT_KEY_NAME")),
@@ -3859,6 +3867,18 @@ func load(keyTool bool) (Config, error) {
 		// checkPKCS11Settings below checks the settings.
 	default:
 		return Config{}, fmt.Errorf("SB_SECRET_PROVIDER must be local, awskms, vault, or pkcs11 (got %q)", cfg.SecretProvider)
+	}
+	if len(cfg.SecretAWSkmsDecryptKeyIDs) > 0 {
+		if cfg.SecretAWSkmsKeyID == "" {
+			return Config{}, errors.New("SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS needs SB_SECRET_AWS_KMS_KEY_ID: a node with no AWS KMS key opens no AWS KMS rows")
+		}
+		for _, id := range cfg.SecretAWSkmsDecryptKeyIDs {
+			// A decrypt-only key is one fixed key: an alias could point at
+			// another one later, and the sweep names keys by key id.
+			if _, ok := secrets.AWSKeyVersion(id); !ok {
+				return Config{}, fmt.Errorf("SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS: %q is not a key id or key ARN; name the key itself, not an alias", id)
+			}
+		}
 	}
 	if vault := cfg.SecretVaultOptions(); cfg.SecretProvider == "vault" || vault.Configured() {
 		// The daemon's own validator: address scheme, key and mount names,
