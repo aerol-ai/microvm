@@ -508,6 +508,19 @@ func TestRotateBoundsTheKeys(t *testing.T) {
 			t.Fatalf("the key that ends first stayed: %v", next.TokenKeys)
 		}
 	}
+	// An ended key leaves the state, and its seed the Secret, even with
+	// room to spare.
+	st.TokenKeys = []TokenKey{
+		{ID: TokenKeyIDBit | 3, Seed: key(3), Created: 1, NotAfter: now.Unix() - 1},
+		{ID: TokenKeyIDBit | 9, Seed: key(9), Created: 1},
+	}
+	next, err = rotate(st, 10, now, testMaxTTL, bytes.NewReader(key(10)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(next.TokenKeys) != 2 || next.TokenKeys[0].ID != TokenKeyIDBit|9 || next.TokenKeys[1].ID != TokenKeyIDBit|10 {
+		t.Fatalf("after an ended key: %v", next.TokenKeys)
+	}
 }
 
 // A key id is the generation that made it, so a generation past the id
