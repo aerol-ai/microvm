@@ -101,11 +101,16 @@ type auditOwnershipLeases struct {
 	mu      sync.Mutex
 	entries map[string]auditOwnershipLease
 	group   singleflight.Group
+	// ttl is how long a resolved answer is reused: auditOwnershipLeaseTTL.
+	// Set once, before any use. Only a test that counts reads over many
+	// events sets a longer one, so a slow host cannot end a lease mid-test
+	// (#1977).
+	ttl time.Duration
 }
 
 func (s *Service) ownershipLeases() *auditOwnershipLeases {
 	s.auditLeaseOnce.Do(func() {
-		s.auditLeases = &auditOwnershipLeases{entries: make(map[string]auditOwnershipLease)}
+		s.auditLeases = &auditOwnershipLeases{entries: make(map[string]auditOwnershipLease), ttl: auditOwnershipLeaseTTL}
 	})
 	return s.auditLeases
 }
@@ -257,7 +262,7 @@ func bindingVerdict(lease auditOwnershipLease, incarnationID string) error {
 // unavailable authority is an error, never a lease: failing open here would
 // let a fenced worker append for a full TTL.
 func (s *Service) resolveAuditBinding(ctx context.Context, sandboxID string) (auditOwnershipLease, error) {
-	expiresAt := time.Now().Add(auditOwnershipLeaseTTL)
+	expiresAt := time.Now().Add(s.ownershipLeases().ttl)
 	if s.cfg.EnableCluster {
 		c := s.Cluster()
 		if c == nil {
