@@ -364,7 +364,7 @@ If more than a share of the workers die at once, or the cluster cannot prove tha
 | Move a node that is gone for good | `aerolvm delete node <id> --force` |
 | Let the moves of the nodes held now go ahead, for one window | `aerolvm brake release --reason "zone eu-1a is gone"` |
 
-Deleting a node is the best proof that it is gone: its sandboxes move at the next check. `release` frees the nodes held at that moment, by ID; a node cut off after it is held again. It needs an admin who is a named person (an API token or single sign-on, not the shared operator token) and a reason. Both go in the audit log. After the window (5 minutes by default) the released nodes are held again if they are still dead and not yet moved. A second release of the same nodes inside the window changes nothing.
+Deleting a node is the best proof that it is gone: its sandboxes move at the next check. `release` frees the nodes held at that moment, by ID; a node cut off after it is held again, and so is a released node that is heard again and then cut off again. It needs an admin who is a named person (an API token or single sign-on, not the shared operator token) and a reason. Both go in the audit log. After the window (5 minutes by default) the released nodes are held again if they are still dead and not yet moved. A second release of the same nodes inside the window changes nothing.
 
 ### Add a node
 

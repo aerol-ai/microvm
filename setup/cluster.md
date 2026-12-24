@@ -223,9 +223,10 @@ create it with `failover.policy="recreate"`. Local-only images are rejected
 for this policy because another worker cannot pull them.
 
 **When many owners die at once, the brake may hold failover.** On a remote
-cell the default is to hold: the leader moves a node whose own link is down
-only when every gateway that named it in the last 5 minutes still reports
-and no longer names it, or when an operator deleted it or called it gone.
+cell the default is to hold: the leader moves a node only when every
+gateway that named it in the last 5 minutes still reports and no longer
+names it (even if the node's own link is up), or when an operator deleted
+it or called it gone.
 On top of that it holds every move it cannot confirm while more than
 `SB_CLUSTER_BRAKE_SHARE` (50%) of the workers died inside
 `SB_CLUSTER_BRAKE_WINDOW`. The share rule is on by default only on a remote

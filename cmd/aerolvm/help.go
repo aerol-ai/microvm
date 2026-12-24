@@ -557,7 +557,8 @@ holds and since when, and the dead-owner grace the leader uses.
 
 release lets the moves of the nodes held now go ahead for one window
 (SB_CLUSTER_BRAKE_WINDOW, 5m by default). It names those nodes; a node cut
-off after it is held again. --reason is required; it goes in the audit
+off after it is held again, and so is a released node that is heard again
+and then cut off again. --reason is required; it goes in the audit
 log with your name. Safe to repeat: releasing the same nodes again inside
 the window changes nothing.
 

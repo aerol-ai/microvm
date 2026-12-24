@@ -913,8 +913,9 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclustergatewayveto"
       # A worker's own link (its capacity pushes) still reaches the cell
       # while the gateways' gossip has lost it, for a quarter of an hour:
-      # a partition inside the data plane. The worker is not moved; its
-      # sandboxes may not be reachable through the gateways.
+      # a partition inside the data plane. The gateways win: the worker is
+      # judged dead, cannot renew its lease, and its sandboxes move after the
+      # grace.
       - alert: SandboxdClusterLivenessViewsDisagree
         expr: sum by (aerolvm_cluster) (rate(aerolvm_cluster_liveness_views_disagree_total[10m])) > 0
         for: 15m
@@ -923,7 +924,7 @@ groups:
           component: cluster-brake
         annotations:
           summary: "Gateways lost a worker that still reaches the cell"
-          description: "{{ $labels.aerolvm_cluster }}: for 15 minutes the leader has found a worker that the gateways' liveness reports no longer name while its own capacity pushes still arrive. The worker is kept, not moved. Check the gateways' gossip against the worker (`aerolvm get nodes`)."
+          description: "{{ $labels.aerolvm_cluster }}: for 15 minutes the leader has found a worker that the gateways' liveness reports no longer name while its own capacity pushes still arrive. The gateways win: the worker cannot renew its lease, and its sandboxes move after the dead-owner grace. Check the network between the gateways and the worker."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlivenessviewsdisagree"
       # Orchestrator nodes keep refusing liveness reports: a change-only or
       # hash-only report that does not match the list they hold. Each
@@ -941,9 +942,10 @@ groups:
           description: "{{ $labels.aerolvm_cluster }}: more than one liveness report every 10 seconds has been refused for 15 minutes. A gateway and an orchestrator node disagree on the list the reports build on. The cell still works (each refusal brings a full list), but check that gateways and orchestrator nodes run builds of one release."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlivenessreportsrefused"
       # The servers' SB_DEAD_OWNER_GRACE is shorter than twice the
-      # ownership lease a worker reports. The leader already waits the
-      # longer time (a worker may run its sandboxes until its lease ends),
-      # so nothing runs twice; this says the setting is wrong.
+      # ownership lease a worker reported in the last hour. The leader already
+      # waits the longer time for that worker (a worker may run its sandboxes
+      # until its lease ends), so nothing runs twice; this says the setting is
+      # wrong.
       - alert: SandboxdClusterGraceBelowWorkerLease
         expr: max by (aerolvm_cluster) (aerolvm_cluster_dead_owner_grace_raised) == 1
         for: 10m
@@ -952,7 +954,7 @@ groups:
           component: cluster-brake
         annotations:
           summary: "The dead-owner grace is shorter than the workers' lease"
-          description: "{{ $labels.aerolvm_cluster }}: SB_DEAD_OWNER_GRACE on the servers is shorter than twice the ownership lease a worker reports. The leader waits the longer time, so failover is slower than the setting says. Set the same SB_DEAD_OWNER_GRACE on servers and workers."
+          description: "{{ $labels.aerolvm_cluster }}: SB_DEAD_OWNER_GRACE on the servers is shorter than twice the ownership lease a worker reported in the last hour. The leader waits the longer time for that worker, so failover is slower than the setting says. Set the same SB_DEAD_OWNER_GRACE on servers and workers."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclustergracebelowworkerlease"
       # In a cell with remote workers, a server without SB_CLUSTER_LINK_LISTEN
       # cannot hear the gateways' reports. As leader it holds every node

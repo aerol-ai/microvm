@@ -15,21 +15,33 @@ sandboxes only when it has proof that the node died.
 
 ## The rule
 
-The default is to hold. On a remote cell (BYOC), a node whose own link
-is down (no gateway session and no capacity pushes) may be moved only on
+The default is to hold. On a remote cell (BYOC), a node is moved only on
 proof of death. There are two kinds of proof:
 
 - **The gateways.** Every gateway that named the node in the last 5
   minutes still reports, has reported with no gap for at least 30
-  seconds, and no longer names it. One gateway that named the node and
-  went quiet is enough to hold it. So when a zone is cut off, a gateway
-  on the other side of the cut cannot move the cut-off nodes alone.
+  seconds, and no longer names it. A gateway that reconnects, or sends a
+  list that is empty or leaves itself out, starts its 30 seconds again.
+  One gateway that named the node and went quiet is enough to hold it.
+  So when a zone is cut off, a gateway on the other side of the cut
+  cannot move the cut-off nodes alone. A gateway you deleted or called
+  gone no longer counts. A node that is both a worker and a gateway is
+  no witness for itself: when it dies, the other gateways decide.
 - **An operator.** You deleted the node (`aerolvm delete node`) or called
   it gone (`POST /v1/cluster/nodes/{id}/gone`). The brake never holds
   such a node. Its sandboxes move once the grace is over (for a gone
   node, once its own lease is over).
 
-Everything else holds. The node is **unheard**:
+The gateways' proof wins over the node's own link. A node the gateways
+lost is dead even while its capacity pushes still reach the cell. It
+can no longer renew its ownership lease, so it stops its own sandboxes
+when the lease ends, and the leader moves them after the grace. The
+check that lets a node renew its lease reads the same verdict as the
+leader, so the two always agree.
+
+Otherwise, a node whose own link is up is alive. A node whose own link
+is down (no gateway session and no capacity pushes), with no proof, is
+**unheard**:
 
 - no gateway ever named it, or a gateway that named it went quiet;
 - the leader has heard the cell's gateways for less than 5 minutes (it
@@ -102,8 +114,11 @@ until the nodes come back or a person decides.
 
    This releases **the nodes held at that moment, by ID**. The release
    records them. Any node cut off after it is held again at once, so a
-   second, unrelated cut is never moved by your release. Run `aerolvm
-   brake` again and release again if you mean that one too.
+   second, unrelated cut is never moved by your release. A release frees
+   only the cut it was for: a released node that is heard again and then
+   cut off again is held again too. When the brake frees itself, every
+   release ends. Run `aerolvm brake` again and release again if you mean
+   the new cut too.
 
    A release needs a named person: an API token (`avm_...`) or single
    sign-on, with `fleet.admin`. The shared operator token and node or
@@ -167,15 +182,16 @@ sandboxes are down with nothing else to say so.
 
 For 15 minutes the leader has seen a worker that the gateways' liveness
 reports no longer name, while the worker's own capacity pushes still
-reach the cell. The leader keeps the worker; it is not dead. But the
-gateways' gossip cannot see it, so its sandboxes may not be reachable
-through them.
+reach the cell. The gateways win: the leader judges the worker dead. The
+worker cannot renew its ownership lease, so it stops its own sandboxes
+when the lease ends, and the leader moves them after the grace. The
+machine itself still runs, but the gateways' gossip cannot see it.
 
-1. Find the worker: `aerolvm get nodes` shows it alive. The gateways'
-   logs show it leaving their gossip.
+1. Find the worker: the gateways' logs show it leaving their gossip.
 2. Check the network between the gateways and that worker (security
    groups, the gossip port, the worker's own firewall).
-3. If the worker is broken, cordon and drain it (`aerolvm drain`).
+3. Once the gateways name it again, it is alive and takes new sandboxes.
+   If the worker is broken, delete it (`aerolvm delete node <id> --force`).
 
 ## SandboxdClusterLivenessReportsRefused
 
@@ -199,18 +215,21 @@ A worker runs its sandboxes until its ownership lease ends, even when it
 cannot reach the cell. Its lease is half its own `SB_DEAD_OWNER_GRACE`.
 If the servers moved its sandboxes before that lease ended, a sandbox
 could run twice. So each worker sends its lease with its capacity
-pushes, and the leader waits at least twice the longest lease it heard.
+pushes, and the leader waits at least twice that worker's own lease
+before it moves the worker's sandboxes. For a worker it holds no lease
+for, it waits twice the longest lease a worker reported in the last
+hour. A lease of a node you deleted or called gone does not count.
 
-This alert says the servers' `SB_DEAD_OWNER_GRACE` is shorter than that.
-Nothing runs twice: the leader already waits the longer time
-(`aerolvm brake` shows it as the grace). But failover is slower than the
-setting says.
+This alert says the servers' `SB_DEAD_OWNER_GRACE` is shorter than twice
+a lease reported in the last hour. Nothing runs twice: the leader already
+waits the longer time for each worker (`aerolvm brake` shows the longest
+as the grace). But failover is slower than the setting says.
 
 Fix: set the same `SB_DEAD_OWNER_GRACE` on servers and workers. Never
 lower it on the servers alone. To go back to a shorter failover, lower it
-on the workers first, then on the servers. The leader keeps the longer
-wait while it remembers a worker that reported the longer lease, so the
-alert can stay until those workers report again or are deleted.
+on the workers first, then on the servers. The alert clears once those
+workers report the shorter lease, are deleted, or have not reported for
+an hour.
 
 ## SandboxdClusterLinkServersMissing
 
@@ -246,8 +265,8 @@ from the settings; they have not been measured on a live cell.
    counting 6 seconds later. Its last capacity push stops counting after
    15 seconds. The leader checks every 5 seconds. In all: about 15 to 20
    seconds in a small cell, about 21 to 30 seconds at 2,000 workers.
-2. The 120-second grace, or twice the longest lease a worker reports, if
-   that is longer.
+2. The 120-second grace, or twice the worker's own lease, if that is
+   longer.
 3. Up to one more 5-second tick of the leader's loop.
 
 A death the cell cannot prove (an unheard node) is not moved until it is
@@ -265,9 +284,9 @@ less than 5 minutes confirms no death.
 | `aerolvm_cluster_brake_confirmed_total` | Confirmed deaths moved while the brake held. |
 | `aerolvm_cluster_brake_releases_total` | Manual releases that freed a node. |
 | `aerolvm_cluster_liveness_veto_oldest_seconds` | On the leader, how long the oldest gateway veto has lasted. |
-| `aerolvm_cluster_dead_owner_grace_seconds` | On the leader, the grace it waits before a move. |
-| `aerolvm_cluster_dead_owner_grace_raised` | 1 on the leader when it waits longer than `SB_DEAD_OWNER_GRACE` to cover a worker's lease. |
+| `aerolvm_cluster_dead_owner_grace_seconds` | On the leader, the longest grace it waits before a move: `SB_DEAD_OWNER_GRACE`, or twice the longest lease a worker reported in the last hour. |
+| `aerolvm_cluster_dead_owner_grace_raised` | 1 on the leader when a worker reported, in the last hour, a lease that makes it wait longer than `SB_DEAD_OWNER_GRACE`. |
 | `aerolvm_cluster_link_servers_missing` | On the leader of a remote cell, the servers without `SB_CLUSTER_LINK_LISTEN`. |
 | `aerolvm_cluster_liveness_reports_total{key}` | Liveness reports an orchestrator node took: `full`, `same`, `changes`, or `refused`. |
 | `aerolvm_cluster_link_reports_sent_total{key}` | Reports a gateway sent: `full`, `same` or `changes`. |
-| `aerolvm_cluster_liveness_views_disagree_total` | Checks that found a worker the gateways lost while its own link still reaches the cell. |
+| `aerolvm_cluster_liveness_views_disagree_total` | Checks that found a worker the gateways lost while its own link still reaches the cell. The gateways win: the worker is judged dead. |
