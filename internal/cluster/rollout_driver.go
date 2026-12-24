@@ -272,8 +272,13 @@ func (d *rolloutDriver) adoptMembers(ctx context.Context, r *RolloutRecord, memb
 		if _, known := r.Nodes[id]; known || !m.Alive || m.NodeID == "" {
 			continue
 		}
-		maxOrder++
 		tier := rolloutTierOf(m, d.host.isRaftServer(id))
+		if !scopeHoldsTier(r.Scope, tier) {
+			// The other half of the cluster: a scoped rollout never moves
+			// it (the FSM refuses the add too).
+			continue
+		}
+		maxOrder++
 		arch := m.Arch
 		if arch == "" {
 			arch = "amd64"
@@ -501,12 +506,12 @@ func (d *rolloutDriver) tickMoving(ctx context.Context, r *RolloutRecord, member
 		d.event(ctx, RolloutCommand{Event: evRolledBack, RolloutID: r.ID})
 	case upgradewire.StateDone:
 		if !r.Hold && len(r.nodesIn(upgradewire.NodeSkipped)) == 0 && decideRollout(r, rolloutEvent{Kind: evFinalize}).Outcome == outcomeMove {
-			a, err := d.host.finalizeTarget(r)
+			a, err := finalizeActive(r, d.host.finalizeTarget)
 			if err != nil {
 				d.warnf("cluster: rollout cannot finalize yet", "rollout_id", r.ID, "err", err)
 				return
 			}
-			d.event(ctx, RolloutCommand{Event: evFinalize, RolloutID: r.ID, Active: &a})
+			d.event(ctx, RolloutCommand{Event: evFinalize, RolloutID: r.ID, Active: a})
 		}
 	}
 }

@@ -136,7 +136,7 @@ func TestBuildRolloutTakesEveryRaftServerButDeletedOnes(t *testing.T) {
 		index.upsert(m)
 	}
 	c := &Cluster{nodeID: "srv-a", fsm: fsm, raft: &raftNode{raft: r}, gossip: &gossipNode{memberIndex: index}}
-	rec, err := c.buildRollout("pat:op", &RolloutRecord{TargetVersion: "v2", Source: upgradewire.SourceImages, Batch: "1"}, upgradewire.ApplyRequest{})
+	rec, err := c.buildRollout("pat:op", &RolloutRecord{TargetVersion: "v2", Source: upgradewire.SourceImages, Batch: "1"}, upgradewire.ApplyRequest{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +152,79 @@ func TestBuildRolloutTakesEveryRaftServerButDeletedOnes(t *testing.T) {
 	}
 	if n := rec.Nodes["srv-c"]; n.Role != "server" || n.Version != "" {
 		t.Errorf("srv-c = role %q version %q, want a server with no version", n.Role, n.Version)
+	}
+}
+
+// A scoped rollout takes one half of the cluster: servers-only the server
+// tier, data-plane the ingress and worker tiers, each with the previous
+// version of its own half. A data-plane rollout restarts no server, so a
+// one-voter cluster needs no allow_downtime for it; and the skew rule
+// (checkScopeVersions) runs on every member, both halves.
+func TestBuildRolloutTakesTheScopesHalf(t *testing.T) {
+	servers := []raft.Server{{ID: "srv-a", Address: "srv-a", Suffrage: raft.Voter}}
+	_, trans := raft.NewInmemTransport("srv-a")
+	r := newEgressInmemRaft(t, "srv-a", trans, servers, time.Hour)
+	index := newGossipMemberIndex()
+	for _, m := range []Member{
+		{NodeID: "srv-a", Role: "server", Version: "v0.8.0"}, {NodeID: "ing-1", Role: "ingress", Version: "v0.7.13"},
+		{NodeID: "wkr-1", Role: "worker", Version: "v0.7.12"}, {NodeID: "wkr-2", Role: "worker", Version: "v0.7.13"},
+	} {
+		m.Alive, m.Arch = true, "amd64"
+		index.upsert(m)
+	}
+	c := &Cluster{nodeID: "srv-a", fsm: newPlacementFSM(), raft: &raftNode{raft: r}, gossip: &gossipNode{memberIndex: index}}
+	// The leader holds v0.8.1's release.json (an upload): it runs beside
+	// v0.7.13 on, and wkr-1 runs v0.7.12.
+	p := nodeupgrade.Paths{StateDir: filepath.Join(t.TempDir(), "upgrade")}
+	c.upgrade = &upgradeNode{paths: func() (nodeupgrade.Paths, error) { return p, nil }}
+	meta, err := release.Marshal(release.Metadata{
+		Version: "v0.8.1", UpgradeFromMin: "v0.7.13", OneWayMigrations: []int{},
+		HostSetupSHA256: strings.Repeat("a", 64), EgressGatewayProtocol: []int{1}, FSMOpsVersion: 9,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := (nodeupgrade.FileStore{Dir: nodeupgrade.FileStoreDir(p.StateDir)}).Put(sumOf(meta), bytes.NewReader(meta)); err != nil {
+		t.Fatal(err)
+	}
+	withMeta := map[string]string{release.FileName: sumOf(meta)}
+	for _, tc := range []struct {
+		name, scope, target string
+		downtime            bool
+		files               map[string]string
+		floor               string // the request's upgrade_from_min
+		wantCode            string
+		wantNodes, wantPrev string
+	}{
+		// An images rollout's only floor is the request's: wkr-1 runs
+		// v0.7.12.
+		{name: "servers, the request's floor at the data plane", scope: upgradewire.ScopeServers, target: "v0.8.1", downtime: true, floor: "v0.7.12", wantNodes: "srv-a", wantPrev: "v0.8.0"},
+		{name: "servers, the request's floor above the data plane", scope: upgradewire.ScopeServers, target: "v0.8.1", downtime: true, floor: "v0.7.13", wantCode: upgradewire.ErrCodeSkew},
+		{name: "servers only, one voter, no downtime", scope: upgradewire.ScopeServers, target: "v0.8.1", wantCode: upgradewire.ErrCodeNeedsDowntime},
+		{name: "servers only", scope: upgradewire.ScopeServers, target: "v0.8.1", downtime: true, wantNodes: "srv-a", wantPrev: "v0.8.0"},
+		// Two minor releases past the data plane: a pinned data plane may
+		// trail by two releases, and v0.9.0 is the second (no release.json
+		// here, so nothing names a floor).
+		{name: "servers two minors past the data plane", scope: upgradewire.ScopeServers, target: "v0.9.0", downtime: true, wantNodes: "srv-a", wantPrev: "v0.8.0"},
+		{name: "servers past the target's upgrade_from_min", scope: upgradewire.ScopeServers, target: "v0.8.1", downtime: true, files: withMeta, wantCode: upgradewire.ErrCodeSkew},
+		{name: "data plane: checkSkew checks its own nodes later", scope: upgradewire.ScopeDataPlane, target: "v0.8.0", files: withMeta, wantNodes: "ing-1 wkr-1/1 wkr-2/1", wantPrev: "v0.7.13"},
+		{name: "data plane, no downtime needed", scope: upgradewire.ScopeDataPlane, target: "v0.8.0", wantNodes: "ing-1 wkr-1/1 wkr-2/1", wantPrev: "v0.7.13"},
+		{name: "data plane past the servers", scope: upgradewire.ScopeDataPlane, target: "v0.8.1", wantCode: upgradewire.ErrCodeSkew},
+		{name: "every node", target: "v0.8.1", downtime: true, wantNodes: "ing-1 wkr-1/1 wkr-2/1 srv-a", wantPrev: "v0.7.13"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &RolloutRecord{TargetVersion: tc.target, Source: upgradewire.SourceImages, Batch: "100%", Scope: tc.scope, Files: tc.files}
+			rec, err := c.buildRollout("pat:op", spec, upgradewire.ApplyRequest{AllowDowntime: tc.downtime, UpgradeFromMin: tc.floor}, nil)
+			if _, code := rolloutErrCode(err); code != tc.wantCode {
+				t.Fatalf("code %q (%v), want %q", code, err, tc.wantCode)
+			}
+			if tc.wantCode != "" {
+				return
+			}
+			if got := walkOrder(rec); got != tc.wantNodes || rec.PreviousVersion != tc.wantPrev || rec.Scope != tc.scope {
+				t.Fatalf("nodes %s previous %s scope %q, want %s from %s", got, rec.PreviousVersion, rec.Scope, tc.wantNodes, tc.wantPrev)
+			}
+		})
 	}
 }
 
@@ -433,6 +506,224 @@ func TestCheckSkew(t *testing.T) {
 	}
 }
 
+// The skew the servers support, held by the leader at apply
+// (checkScopeVersions): servers-only goes as far past the data plane as
+// the target's upgrade_from_min lets it, the request's copy and
+// release.json's (two releases ahead, both a minor bump, is a pinned data
+// plane), the data plane never passes the servers,
+// and a rollout of every node waits while a scoped rollout left the
+// servers ahead (its rollback would take them below a release they
+// finalized).
+func TestCheckScopeVersions(t *testing.T) {
+	members := func(server, data string) []rolloutMember {
+		return []rolloutMember{
+			{Member: Member{NodeID: "srv-a", Version: server}, tier: rolloutTierServer},
+			{Member: Member{NodeID: "srv-b"}, tier: rolloutTierServer}, // no version yet: passed over
+			{Member: Member{NodeID: "ing-1", Version: data}, tier: rolloutTierIngress},
+			{Member: Member{NodeID: "wkr-1", Version: data}, tier: rolloutTierWorker},
+			{Member: Member{NodeID: "wkr-2", Version: "dev"}, tier: rolloutTierWorker}, // not a release tag
+		}
+	}
+	scoped := &RolloutRecord{Scope: upgradewire.ScopeServers}
+	whole := &RolloutRecord{}
+	for _, tc := range []struct {
+		name, scope, target, server, data string
+		prev                              *RolloutRecord
+		meta                              *release.Metadata
+		floor                             string // the request's upgrade_from_min
+		unversioned                       bool
+		wantCode, wantNode, wantFrom      string
+	}{
+		// The request's floor, all an images rollout has (no release.json
+		// at the leader): the same refusal as release.json's, and when
+		// both are there the higher one holds.
+		{name: "servers, the request's floor: data plane at it", scope: upgradewire.ScopeServers, target: "v0.8.0", server: "v0.7.13", data: "v0.7.5", floor: "v0.7.5"},
+		{name: "servers, data plane below the request's floor", scope: upgradewire.ScopeServers, target: "v0.8.0", server: "v0.7.13", data: "v0.7.4", floor: "v0.7.5",
+			wantCode: upgradewire.ErrCodeSkew, wantNode: "ing-1", wantFrom: "v0.7.5"},
+		{name: "servers, release.json's floor above the request's", scope: upgradewire.ScopeServers, target: "v0.8.0", server: "v0.7.13", data: "v0.7.4", floor: "v0.7.3",
+			meta: &release.Metadata{Version: "v0.8.0", UpgradeFromMin: "v0.7.5"}, wantCode: upgradewire.ErrCodeSkew, wantNode: "ing-1", wantFrom: "v0.7.5"},
+		{name: "servers, the request's floor above release.json's", scope: upgradewire.ScopeServers, target: "v0.8.0", server: "v0.7.13", data: "v0.7.4", floor: "v0.7.5",
+			meta: &release.Metadata{Version: "v0.8.0", UpgradeFromMin: "v0.7.3"}, wantCode: upgradewire.ErrCodeSkew, wantNode: "ing-1", wantFrom: "v0.7.5"},
+		{name: "servers, no data-plane node runs a release tag", scope: upgradewire.ScopeServers, target: "v0.8.0", server: "v0.7.13", data: "dev", floor: "v0.7.5"},
+		{name: "servers one minor ahead", scope: upgradewire.ScopeServers, target: "v0.8.0", server: "v0.7.13", data: "v0.7.13"},
+		{name: "servers a patch ahead in the same minor", scope: upgradewire.ScopeServers, target: "v0.8.3", server: "v0.8.1", data: "v0.8.0"},
+		{name: "servers a patch past one minor", scope: upgradewire.ScopeServers, target: "v0.8.3", server: "v0.8.0", data: "v0.7.2"},
+		{name: "servers two releases ahead, both a minor bump", scope: upgradewire.ScopeServers, target: "v0.9.0", server: "v0.8.0", data: "v0.7.13"},
+		{name: "servers two releases ahead, the target lists the data plane", scope: upgradewire.ScopeServers, target: "v0.9.0", server: "v0.8.0", data: "v0.7.13",
+			meta: &release.Metadata{Version: "v0.9.0", UpgradeFromMin: "v0.7.13"}},
+		{name: "servers a major ahead, no release.json", scope: upgradewire.ScopeServers, target: "v1.0.0", server: "v0.9.0", data: "v0.9.0"},
+		{name: "servers a major ahead, past the target's upgrade_from_min", scope: upgradewire.ScopeServers, target: "v1.0.0", server: "v0.9.0", data: "v0.9.0",
+			meta: &release.Metadata{Version: "v1.0.0", UpgradeFromMin: "v0.9.5"}, wantCode: upgradewire.ErrCodeSkew, wantNode: "ing-1"},
+		// The target's release.json: the data plane must be a release it
+		// runs beside, as each rollout node must be (checkSkew).
+		{name: "servers, data plane from upgrade_from_min on", scope: upgradewire.ScopeServers, target: "v0.8.0", server: "v0.7.13", data: "v0.7.5",
+			meta: &release.Metadata{Version: "v0.8.0", UpgradeFromMin: "v0.7.5"}},
+		{name: "servers, data plane below upgrade_from_min", scope: upgradewire.ScopeServers, target: "v0.8.0", server: "v0.7.13", data: "v0.7.4",
+			meta: &release.Metadata{Version: "v0.8.0", UpgradeFromMin: "v0.7.5"}, wantCode: upgradewire.ErrCodeSkew, wantNode: "ing-1"},
+		{name: "data plane, upgrade_from_min is checkSkew's", scope: upgradewire.ScopeDataPlane, target: "v0.8.0", server: "v0.8.0", data: "v0.7.4",
+			meta: &release.Metadata{Version: "v0.8.0", UpgradeFromMin: "v0.7.5"}},
+		{name: "servers behind a newer data plane", scope: upgradewire.ScopeServers, target: "v0.8.0", server: "v0.7.0", data: "v1.2.0"},
+		{name: "a dev build is not ordered", scope: upgradewire.ScopeServers, target: "v0.9.0", server: "v0.8.0", data: "v0.7.0", unversioned: true},
+		{name: "data plane up to the servers", scope: upgradewire.ScopeDataPlane, target: "v0.8.0", server: "v0.8.0", data: "v0.7.13"},
+		{name: "data plane past the servers", scope: upgradewire.ScopeDataPlane, target: "v0.8.1", server: "v0.8.0", data: "v0.7.13",
+			wantCode: upgradewire.ErrCodeSkew, wantNode: "srv-a"},
+		{name: "every node, servers ahead after a scoped rollout", target: "v0.8.1", server: "v0.8.0", data: "v0.7.13", prev: scoped,
+			wantCode: upgradewire.ErrCodeRolloutConflict, wantNode: "ing-1"},
+		{name: "every node after a scoped rollout, both halves level", target: "v0.8.1", server: "v0.8.0", data: "v0.8.0", prev: scoped},
+		{name: "every node, servers ahead after a whole rollout", target: "v0.8.1", server: "v0.8.0", data: "v0.7.13", prev: whole},
+		{name: "every node, no rollout before", target: "v0.8.1", server: "v0.8.0", data: "v0.7.13"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &RolloutRecord{TargetVersion: tc.target, Scope: tc.scope, AllowUnversioned: tc.unversioned}
+			err := checkScopeVersions(spec, members(tc.server, tc.data), tc.prev, tc.meta, tc.floor)
+			_, code := rolloutErrCode(err)
+			if code != tc.wantCode {
+				t.Fatalf("code %q (%v), want %q", code, err, tc.wantCode)
+			}
+			var re *RolloutError
+			if tc.wantNode != "" && (!errors.As(err, &re) || !reflect.DeepEqual(re.Body.Nodes, []string{tc.wantNode}) || re.Body.Hint == "") {
+				t.Fatalf("refusal %+v, want node %s and a hint", err, tc.wantNode)
+			}
+			if tc.wantFrom != "" && (!strings.Contains(re.Body.Reason, "from "+tc.wantFrom+" on") || re.Body.Hint != "move the data plane first (a rollout with scope data-plane)") {
+				t.Fatalf("refusal %q / %q, want the floor %s and the data-plane hint", re.Body.Reason, re.Body.Hint, tc.wantFrom)
+			}
+		})
+	}
+	if err := checkScopeVersions(&RolloutRecord{TargetVersion: "latest", Scope: upgradewire.ScopeServers}, members("v0.8.0", "v0.1.0"), nil, nil, "v0.7.0"); err != nil {
+		t.Fatalf("a target that is not a release tag = %v", err)
+	}
+}
+
+// finalizeActive is the version floor on the leader: a servers-only
+// finalize commits no active version; any other commits finalizeTarget's.
+func TestFinalizeActive(t *testing.T) {
+	calls := 0
+	target := func(r *RolloutRecord) (ActiveVersion, error) {
+		calls++
+		if r.TargetVersion == "bad" {
+			return ActiveVersion{}, errors.New("a node is down")
+		}
+		return ActiveVersion{FV: 40, Release: r.TargetVersion}, nil
+	}
+	for _, scope := range []string{upgradewire.ScopeAll, upgradewire.ScopeDataPlane} {
+		if a, err := finalizeActive(&RolloutRecord{TargetVersion: "v2", Scope: scope}, target); err != nil || a == nil || a.FV != 40 {
+			t.Fatalf("scope %q: %+v %v", scope, a, err)
+		}
+	}
+	if a, err := finalizeActive(&RolloutRecord{TargetVersion: "v2", Scope: upgradewire.ScopeServers}, target); err != nil || a != nil || calls != 2 {
+		t.Fatalf("servers-only finalize = %+v %v after %d reads", a, err, calls)
+	}
+	if _, err := finalizeActive(&RolloutRecord{TargetVersion: "bad"}, target); err == nil {
+		t.Fatal("finalizeTarget's error was dropped")
+	}
+}
+
+// A data-plane finalize never commits a version past a Raft server: the
+// servers are not in its rollout, and a server below the active version
+// is taken out of Raft. A server gossip has no version for holds it.
+func TestFinalizeTargetOfTheDataPlaneCountsTheServers(t *testing.T) {
+	c, cleanup := rolloutTestCluster(t)
+	defer cleanup()
+	seedGossipView(t, c, []Member{c.gossip.selfMember(), {NodeID: "wkr-1", Role: "worker", Alive: true, FSMOpsVersion: fsmOpsVersion + 2}})
+	r := &RolloutRecord{TargetVersion: "v2", Scope: upgradewire.ScopeDataPlane, Nodes: map[string]*RolloutNodeRecord{"wkr-1": {NodeID: "wkr-1"}}}
+	a, err := c.finalizeTarget(r)
+	if err != nil || a.FV != fsmOpsVersion || a.Release != "v2" {
+		t.Fatalf("data-plane finalize = %+v %v, want the servers' %d", a, err, fsmOpsVersion)
+	}
+	r.Scope = upgradewire.ScopeAll
+	if a, err := c.finalizeTarget(r); err != nil || a.FV != fsmOpsVersion+2 {
+		t.Fatalf("a rollout of every node counts its own nodes = %+v %v", a, err)
+	}
+	addRaftServer(t, c, "srv-quiet")
+	r.Scope = upgradewire.ScopeDataPlane
+	if _, err := c.finalizeTarget(r); func() bool { _, code := rolloutErrCode(err); return code != upgradewire.ErrCodeRolloutConflict }() || !strings.Contains(err.Error(), "srv-quiet") {
+		t.Fatalf("a server with no version = %v", err)
+	}
+}
+
+// Aerol's operator reads upgradewire's copy of the scope version before a
+// servers-only apply, since a leader from before scopes moves every node
+// instead. A renumbered gate must move both.
+func TestScopeVersionMatchesTheWire(t *testing.T) {
+	if got, want := upgradewire.ScopeFSMOpsVersion, rolloutScopeFSMOpsVersion; got != want {
+		t.Fatalf("upgradewire.ScopeFSMOpsVersion = %d, rolloutScopeFSMOpsVersion = %d", got, want)
+	}
+}
+
+// Scoped rollouts on a real one-node cluster: refused until the active
+// cluster version has scopes (one full wave first), then a servers-only
+// rollout takes the server alone and its finalize leaves the active
+// version as it was; a data-plane rollout with no data plane is refused.
+func TestApplyScopedRolloutOnOneNodeCluster(t *testing.T) {
+	c, cleanup := rolloutTestCluster(t)
+	defer cleanup()
+	ctx := context.Background()
+	req := goodApply()
+	req.Scope = "workers"
+	if _, _, err := c.ApplyRollout(ctx, "pat:op", req); func() bool { s, _ := rolloutErrCode(err); return s != http.StatusBadRequest }() {
+		t.Fatalf("an unknown scope = %v", err)
+	}
+	// A servers-only apply carries the target's floor (checkApplyFloor).
+	req.Scope, req.UpgradeFromMin = upgradewire.ScopeServers, "v98.0.0"
+	setActive(t, c, 1, rolloutScopeFSMOpsVersion-1, 0, "")
+	_, _, err := c.ApplyRollout(ctx, "pat:op", req)
+	if _, code := rolloutErrCode(err); code != upgradewire.ErrCodeClusterVersion || !strings.Contains(err.Error(), "active cluster version") {
+		t.Fatalf("a scope below the version = %v", err)
+	}
+	var re *RolloutError
+	if !errors.As(err, &re) || !strings.Contains(re.Body.Hint, "no scope") {
+		t.Fatalf("hint = %+v", re)
+	}
+	setActive(t, c, 2, rolloutScopeFSMOpsVersion, rolloutScopeFSMOpsVersion-1, "")
+	// From a caller that never learned the floor: refused, nothing staged.
+	noFloor := req
+	noFloor.UpgradeFromMin = ""
+	if _, _, err := c.ApplyRollout(ctx, "pat:op", noFloor); func() bool { s, _ := rolloutErrCode(err); return s != http.StatusBadRequest }() || !strings.Contains(err.Error(), "needs upgrade_from_min") {
+		t.Fatalf("a servers-only apply without its floor = %v", err)
+	}
+	if r, _ := c.fsm.rolloutView(); r != nil {
+		t.Fatalf("a refused apply wrote a rollout: %+v", r)
+	}
+	req.Scope, req.UpgradeFromMin = upgradewire.ScopeDataPlane, ""
+	if _, _, err := c.ApplyRollout(ctx, "pat:op", req); func() bool { _, code := rolloutErrCode(err); return code != upgradewire.ErrCodeRolloutConflict }() || !strings.Contains(err.Error(), "data-plane") {
+		t.Fatalf("a data-plane rollout with no data plane = %v", err)
+	}
+	req.Scope, req.UpgradeFromMin = upgradewire.ScopeServers, "v98.0.0"
+	req.Version, req.AllowUnversioned, req.Hold = version.Version, true, true
+	out, created, err := c.ApplyRollout(ctx, "pat:op", req)
+	if err != nil || !created || out.Scope != upgradewire.ScopeServers || len(out.Nodes) != 1 || out.Nodes[0].NodeID != "ro-1" {
+		t.Fatalf("servers-only apply = %+v %v %v", out, created, err)
+	}
+	// The same apply for every node is a rollout of another scope in
+	// flight.
+	req.Scope, req.UpgradeFromMin = upgradewire.ScopeAll, ""
+	if _, _, err := c.ApplyRollout(ctx, "pat:op", req); func() bool { _, code := rolloutErrCode(err); return code != upgradewire.ErrCodeRolloutConflict }() || !strings.Contains(err.Error(), "servers-only") {
+		t.Fatalf("an apply of every node during it = %v", err)
+	}
+	r, _ := c.fsm.rolloutView()
+	for _, ev := range []string{evAllStaged, evAllDone} {
+		if _, err := c.proposeRolloutCommand(ctx, RolloutCommand{Event: ev, RolloutID: r.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, _ := c.ActiveVersion()
+	fin, err := c.RolloutCommand(ctx, "pat:op", RolloutFinalize)
+	if err != nil || fin.State != upgradewire.StateFinalizing {
+		t.Fatalf("finalize = %+v %v", fin, err)
+	}
+	// It marks the version as held for the data plane, and moves nothing.
+	after, _ := c.ActiveVersion()
+	if !after.Scoped || before.Scoped {
+		t.Fatalf("a servers-only finalize: active %+v, was %+v; want it marked scoped", after, before)
+	}
+	if after.Scoped = false; after != before || after.RolloutID != "" {
+		t.Fatalf("a servers-only finalize moved the active version: %+v, was %+v", after, before)
+	}
+	if entry := lastRolloutEntry(t, c, evFinalize); entry.Active != nil {
+		t.Fatalf("finalize entry = %+v, want no active version", entry)
+	}
+}
+
 // With the target's release.json in the leader's store (an upload), the
 // leader refuses a node below its upgrade_from_min. A release.json it
 // can't find or read is no reason to refuse: it checks the downgrade only.
@@ -611,6 +902,12 @@ func lastDrainEntry(t *testing.T, c *Cluster) command {
 // the leader wrote, as every replica reads it.
 func lastApplyEntry(t *testing.T, c *Cluster) RolloutCommand {
 	t.Helper()
+	return lastRolloutEntry(t, c, evApply)
+}
+
+// lastRolloutEntry is the newest rollout entry for event in c's Raft log.
+func lastRolloutEntry(t *testing.T, c *Cluster, event string) RolloutCommand {
+	t.Helper()
 	for i := c.raft.raft.LastIndex(); i > 0; i-- {
 		var l raft.Log
 		if err := c.raft.logStore.GetLog(i, &l); err != nil {
@@ -619,10 +916,10 @@ func lastApplyEntry(t *testing.T, c *Cluster) RolloutCommand {
 		if l.Type != raft.LogCommand {
 			continue
 		}
-		if cmd, err := decodeCommand(l.Data); err == nil && cmd.Op == opRolloutCommand && cmd.RolloutCmd != nil && cmd.RolloutCmd.Event == evApply {
+		if cmd, err := decodeCommand(l.Data); err == nil && cmd.Op == opRolloutCommand && cmd.RolloutCmd != nil && cmd.RolloutCmd.Event == event {
 			return *cmd.RolloutCmd
 		}
 	}
-	t.Fatal("no apply entry in the log")
+	t.Fatalf("no %s entry in the log", event)
 	return RolloutCommand{}
 }
