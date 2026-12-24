@@ -21,8 +21,10 @@ const templateDiskRecordFilename = "disk.json"
 
 // templateDiskRecord is what the build that made a template's disk put on
 // it, written next to the disk by kickTemplateBuild. A re-save and a
-// snapshot rebuild reuse the disk, so they keep its record. A disk with no
-// record was built by a release before the record existed.
+// snapshot rebuild reuse the disk, so they keep its record, and a push
+// carries it with the disk, so a pull puts it back (template_push.go,
+// template_pull.go). A disk with no record was built by a release before
+// the record existed.
 type templateDiskRecord struct {
 	// ResolvConf: the build put /etc/resolv.conf on the disk (#1792). Before
 	// that, the guest's init copied the resolvers there at boot, which fails
@@ -30,21 +32,42 @@ type templateDiskRecord struct {
 	ResolvConf bool `json:"resolv_conf"`
 }
 
+// maxTemplateDiskRecordBytes bounds a record read from a pulled template.
+// One written here is a few dozen bytes.
+const maxTemplateDiskRecordBytes = 4 << 10
+
 func writeTemplateDiskRecord(dir string, rec templateDiskRecord) error {
 	buf, _ := json.Marshal(rec) // a struct of a bool always encodes
 	return os.WriteFile(filepath.Join(dir, templateDiskRecordFilename), buf, 0o644)
+}
+
+// decodeTemplateDiskRecord decodes a record of at most
+// maxTemplateDiskRecordBytes.
+func decodeTemplateDiskRecord(buf []byte) (templateDiskRecord, bool) {
+	var rec templateDiskRecord
+	if len(buf) > maxTemplateDiskRecordBytes || json.Unmarshal(buf, &rec) != nil {
+		return templateDiskRecord{}, false
+	}
+	return rec, true
+}
+
+// readTemplateDiskRecord reads the record next to the disk at rootfsPath.
+// ok is false with no record, or one that does not decode: a disk built
+// before the record, as far as anyone can tell.
+func readTemplateDiskRecord(rootfsPath string) (rec templateDiskRecord, ok bool) {
+	buf, err := os.ReadFile(filepath.Join(filepath.Dir(rootfsPath), templateDiskRecordFilename))
+	if err != nil {
+		return templateDiskRecord{}, false
+	}
+	return decodeTemplateDiskRecord(buf)
 }
 
 // templateDiskHasResolvConf reads the record next to the disk at
 // rootfsPath. No record, or one that does not decode, counts as a disk
 // built before the record.
 func templateDiskHasResolvConf(rootfsPath string) bool {
-	buf, err := os.ReadFile(filepath.Join(filepath.Dir(rootfsPath), templateDiskRecordFilename))
-	if err != nil {
-		return false
-	}
-	var rec templateDiskRecord
-	return json.Unmarshal(buf, &rec) == nil && rec.ResolvConf
+	rec, ok := readTemplateDiskRecord(rootfsPath)
+	return ok && rec.ResolvConf
 }
 
 // templateNeedsRecreate says whether a template's sandboxes may have no DNS,
@@ -77,13 +100,20 @@ func templateNeedsRecreate(tpl *models.Template) bool {
 // templates must be all of this node's templates, as the gauge is set, not
 // added to: the start scan's list and GET /v1/templates' local list are.
 //
+// A template whose snapshot a re-save is queued for or saving now is left
+// out, counted and warned about by the count that runs when the re-saves
+// end (drainTemplateResaves): a re-save of a disk whose guest gets a
+// writable root gives it a writable-root snapshot, which settles it, so
+// counting it before would be a false alarm.
+//
 // It reads one small file per template whose snapshot does not settle the
-// question, so it runs at start and when an operator lists templates, never
-// on a create or a warm-pool refill.
+// question, so it runs at start, when the re-saves end and when an
+// operator lists templates, never on a create or a warm-pool refill.
 func (s *Service) FlagTemplatesNeedingRecreate(templates []*models.Template) {
 	var count int64
+	pending := s.templateResavesPending()
 	for _, tpl := range templates {
-		if tpl == nil || !templateNeedsRecreate(tpl) {
+		if tpl == nil || pending[tpl.ID] || !templateNeedsRecreate(tpl) {
 			continue
 		}
 		count++
@@ -99,12 +129,17 @@ func (s *Service) FlagTemplatesNeedingRecreate(templates []*models.Template) {
 }
 
 // FlagTemplatesNeedingRecreateAtStart runs FlagTemplatesNeedingRecreate over
-// every template on this node, once per start. A list failure is only
-// logged: the next list or start counts again.
+// every template on this node, once per start, after the start has queued
+// its re-saves. A list failure is only logged: the next list or start
+// counts again.
 func (s *Service) FlagTemplatesNeedingRecreateAtStart(ctx context.Context) {
+	s.flagTemplatesNeedingRecreateFromStore(ctx, "at start")
+}
+
+func (s *Service) flagTemplatesNeedingRecreateFromStore(ctx context.Context, when string) {
 	templates, err := s.store.ListTemplates(ctx)
 	if err != nil {
-		s.logger.Warn("flag templates needing recreate: list failed", "error", err)
+		s.logger.Warn("flag templates needing recreate: list failed", "when", when, "error", err)
 		return
 	}
 	s.FlagTemplatesNeedingRecreate(templates)
