@@ -307,6 +307,7 @@ func TestFSMSignInRefusesShapes(t *testing.T) {
 		{"a proposer with a line separator", putProposal("p", 0, "f", "console:\u2028x")},
 		{"a proposer with a bidi override", putProposal("p", 0, "f", "console:\u202ex")},
 		{"a proposer with a zero-width space", putProposal("p", 0, "f", "console:\u200bx")},
+		{"a proposer outside the apply's fixed text", putProposal("p", 0, "f", "console:\U0001F600")},
 		{"no approval", command{Op: opApproveSignIn}},
 		{"neither a proposal nor a file", command{Op: opApproveSignIn, SignInApprove: &SignInApproveWrite{Version: 1, ContentSHA256: hash, Approval: []byte("s")}}},
 		{"both a proposal and a file", command{Op: opApproveSignIn, SignInApprove: &SignInApproveWrite{ProposalID: "p", Content: []byte("f"), Version: 1, ContentSHA256: hash, Approval: []byte("s")}}},
@@ -564,6 +565,14 @@ func TestWriteSignIn(t *testing.T) {
 	}
 	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "bad id"}); !errors.Is(err, ErrSignInInvalid) {
 		t.Fatalf("a bad id = %v", err)
+	}
+	// The proposer by both rules (P3-29): this build's tables before the
+	// log, and the apply's fixed rule, which reads none.
+	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "p9", Content: []byte("f"), Proposer: "console:\u202eexe"}); !errors.Is(err, ErrSignInInvalid) || !strings.Contains(err.Error(), "Unicode tables") {
+		t.Fatalf("a bidi override in the proposer = %v", err)
+	}
+	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "p9", Content: []byte("f"), Proposer: "console:\U0001F600"}); !errors.Is(err, ErrSignInInvalid) || strings.Contains(err.Error(), "Unicode tables") {
+		t.Fatalf("a proposer outside the fixed text = %v", err)
 	}
 	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "gone", Withdraw: true}); err != nil {
 		t.Fatalf("a withdraw of none = %v", err)

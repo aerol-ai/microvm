@@ -47,7 +47,7 @@ const (
 const signInFSMOpsVersion = 34
 
 // The bounds below, identity.MaxFileBytes, signing.MaxSignedSize and
-// safeToPrint are checked in the apply and again on restore. Never tighten
+// fixedPrintable are checked in the apply and again on restore. Never tighten
 // one without a new FSM gate: a restore would then drop what a replay
 // keeps, and replicas would differ. A dropped current file also takes the
 // version back to 0, where an old approval fits again.
@@ -212,7 +212,8 @@ func validSignInID(id string) bool {
 func validSignInContent(b []byte) bool { return len(b) > 0 && len(b) <= identity.MaxFileBytes }
 
 // checkSignInProposal checks a put's or a withdraw's shape. The same rule
-// runs before the proposal and in the apply.
+// runs before the proposal, in the apply and on restore, so it reads no
+// Unicode table (fixedPrintable).
 func checkSignInProposal(w *SignInProposalWrite) error {
 	switch {
 	case w == nil:
@@ -535,7 +536,14 @@ func (f *placementFSM) signInBehind(cmd command, now int64) error {
 // checks the rest. The shape is checked before anything is proposed, so a
 // refused write adds nothing to the log.
 func (c *Cluster) ProposeSignIn(ctx context.Context, w SignInProposalWrite) (*SignInProposal, error) {
-	res, err := c.writeSignIn(ctx, command{Op: opSignInProposal, SignInProposal: &w}, checkSignInProposal(&w))
+	shape := checkSignInProposal(&w)
+	// This build's tables too (SafeToPrint): they may know format
+	// characters newer than the apply's fixed rule. Only here, before the
+	// log, where a refusal adds nothing to it.
+	if !SafeToPrint(w.Proposer) {
+		shape = fmt.Errorf("%w: the proposer is not printable text by this build's Unicode tables", ErrSignInInvalid)
+	}
+	res, err := c.writeSignIn(ctx, command{Op: opSignInProposal, SignInProposal: &w}, shape)
 	return res.Proposal, err
 }
 
