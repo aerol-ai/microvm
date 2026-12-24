@@ -149,6 +149,8 @@ var reviewedRingUses = map[string]ringUse{
 	"Service.IssueSandboxToken":        {"data", 1, "ring-signed sandbox tokens are made and checked on the data side"},
 	"Service.signSandboxToken":         {"data", 1, "ring-signed sandbox tokens are made and checked on the data side"},
 	"Service.sandboxTokenKeys":         {"data", 1, "ring-signed sandbox tokens are made and checked on the data side"},
+	"Service.UseGatewaySignerSecret":   {"data", 1, "the gateway signer Secret: only gateways and workers hold the data ring"},
+	"Service.gatewayMirror":            {"data", 1, "gateway key entries are signed by the data ring's root and checked under it"},
 	"Service.openServerKeys":           {"control", 1, "the server signing seed: servers only"},
 	"Service.UpkeepServerSigning":      {"control", 1, "the server signing seed: servers only"},
 	"Service.writeServerSigningRecord": {"control", 1, "the server signing seed: servers only"},
