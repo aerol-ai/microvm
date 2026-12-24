@@ -113,6 +113,7 @@ var routePermissions = map[string]string{
 	"GET /v1/cluster/internal/drained-nodes":                   "cluster.internal",
 	"GET /v1/cluster/internal/enrollment-node/{id}":            "cluster.internal",
 	"GET /v1/cluster/internal/gateway-keys":                    "cluster.internal",
+	"GET /v1/cluster/internal/node-detail/{id}":                "cluster.internal",
 	"GET /v1/cluster/internal/active-version":                  "cluster.internal",
 	"GET /v1/cluster/internal/move/{id}/bundle":                "cluster.internal",
 	"GET /v1/cluster/internal/denied-nodes":                    "cluster.internal",
