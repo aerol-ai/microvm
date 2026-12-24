@@ -863,6 +863,61 @@ groups:
           description: "{{ $labels.instance }} refused the operator's data ring file: it holds another ring, an older state of this one, or a wrapping this node's key store identity cannot open. The node keeps its own copy while it runs; after a restart it opens the Secret's file, or the wrapping before it only when that holds the same keys, and does not start if neither opens."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#data-ring-copy-refused"
 
+      # A remote cell's gateways sign sandbox tokens with the state in their
+      # signer Secret (plans/managed-sandbox-plane.md 4b). Only a signer
+      # gateway sets aerolvm_gateway_signer, so on every other node this
+      # never fires. A gateway that is not ready signs nothing, and workers
+      # ask another gateway; it never fails the readiness check.
+      - alert: SandboxdGatewaySignerNotReady
+        expr: aerolvm_gateway_signer{key="ready"} == 0
+        for: 10m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "a gateway does not sign sandbox tokens"
+          description: "{{ $labels.instance }} has not signed sandbox tokens for 10 minutes: it cannot read or write its signer Secret, or the cell has not said which generation of keys it holds. Workers ask another gateway. If every gateway shows this, no new sandbox token can be made in the cell."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-not-ready"
+
+      # The signer Secret was empty or older than the keys the cell
+      # published: wiped, or put back from an older backup. The gateway
+      # wrote a new state above it, so tokens signed with the lost keys stop
+      # working. Only the gateways write that Secret, so anything else that
+      # changed it is paged at once. A series is born at 1, where increase()
+      # sees no rise, so the second clause fires on a new series.
+      - alert: SandboxdGatewaySignerReset
+        expr: |
+          sum by (instance, key) (increase(aerolvm_gateway_signer_resets_total[15m])) > 0
+          or
+          count by (instance, key) (aerolvm_gateway_signer_resets_total unless aerolvm_gateway_signer_resets_total offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a gateway found its signer Secret {{ $labels.key }}"
+          description: "{{ $labels.instance }} found the gateways' signer Secret {{ $labels.key }}: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+
+      # A gateway or worker of a remote cell refused signed key entries:
+      # one the data ring did not sign (a key added by anyone but the
+      # gateways, or one signed by a ring key this node does not hold), or
+      # two keys under one key id. The node keeps the keys it verified and
+      # checks no token with the refused one. Paged at once.
+      - alert: SandboxdGatewayKeysRefused
+        expr: |
+          sum by (instance, key) (increase(aerolvm_gateway_keys_refused_total[15m])) > 0
+          or
+          count by (instance, key) (aerolvm_gateway_keys_refused_total unless aerolvm_gateway_keys_refused_total offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node refused the gateways' signed keys ({{ $labels.key }})"
+          description: "{{ $labels.instance }} refused sandbox token key entries ({{ $labels.key }}): the data ring did not sign them, or two keys share one key id. Nobody but the gateways can add a key that verifies, so treat an unverified entry as a security incident until a ring rotation step done out of order is ruled out."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
+
   - name: sandboxd.cluster-topology
     interval: 30s
     rules:

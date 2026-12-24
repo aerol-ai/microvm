@@ -687,6 +687,10 @@ type Service struct {
 	// a server's opened seed and keys, a worker's mirror of the public
 	// keys (server_signing.go).
 	serverSigning serverSigningState
+	// gatewaySigning is a remote cell's data node's side of sandbox
+	// tokens: the gateway signer and the mirror of its entries
+	// (gateway_signing.go).
+	gatewaySigning gatewaySigningState
 
 	// Warm-pool entries (warm_pools.go). warmPoolStore replaces the backend
 	// in tests; nil picks the store or the cluster. warmPoolTargets are this
@@ -7651,6 +7655,7 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 		KeyCustody:       keyCustody,
 		KeyRing:          keyRing,
 		DataRingWrapping: s.DataRingWrapping(),
+		GatewaySigner:    s.GatewaySignerPhase(),
 		Version:          version.Version,
 	}, nil
 }

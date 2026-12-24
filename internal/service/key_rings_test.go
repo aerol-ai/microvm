@@ -20,6 +20,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/egress/inspect"
 	storepkg "github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/sandboxtoken"
 	"github.com/aerol-ai/microvm/pkg/secrets"
 )
 
@@ -507,9 +508,13 @@ func TestControlNodeSealsNoData(t *testing.T) {
 	}
 }
 
-// TestSplitCellTokens: with two rings and nothing shared, a worker still
-// issues sandbox tokens through a server once servers sign, and both sides
-// check them, from the server's public keys alone.
+// TestSplitCellTokens: with two rings and nothing shared, the server
+// record still seals its seed with the control ring alone (it gates cloud
+// identity and the SSH bridge), but no sandbox token comes from it. A
+// remote cell's server refuses to sign one; its worker issues none without
+// a gateway, neither with its data ring nor through a server, before or
+// after servers sign; and a token a server key signed checks on no node
+// of the cell (the hard cut, gateway_signing.go).
 func TestSplitCellTokens(t *testing.T) {
 	server, worker, srv, _, st := signingPair(t)
 	server.cfg = controlRingCfg()
@@ -520,20 +525,14 @@ func TestSplitCellTokens(t *testing.T) {
 	srv.placements["sb-1"] = cluster.Placement{SandboxID: "sb-1", OwnerNodeID: "wkr-1", OwnerRef: "team:payments"}
 	base := time.Unix(1_800_000_000, 0)
 	setSandboxTokenClock(t, base)
-
-	// Before servers sign: the worker signs with its data ring, and only
-	// the data side checks it.
-	ringToken, err := worker.IssueSandboxToken(ctx, "sb-1", models.CreateSandboxTokenRequest{ExpiresIn: "30m"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := worker.VerifySandboxToken(ringToken.Token); err != nil {
-		t.Fatalf("the worker's own ring token = %v", err)
-	}
-	if _, err := server.VerifySandboxToken(ringToken.Token); err == nil {
-		t.Fatal("the orchestrator checked a token signed with the data ring")
+	noToken := func(when string) {
+		t.Helper()
+		if tok, err := worker.IssueSandboxToken(ctx, "sb-1", models.CreateSandboxTokenRequest{ExpiresIn: "30m"}); !errors.Is(err, ErrSandboxTokensUnavailable) || !errors.Is(err, ErrGatewaySigningOff) {
+			t.Fatalf("%s: the worker issued %+v with no gateway: %v", when, tok, err)
+		}
 	}
 
+	noToken("before servers sign")
 	turnOnServerSigning(t, server, base.Add(time.Minute))
 	if seed, err := server.cipher.DecryptWithAAD(srv.rec.Sealed, serverSigningAAD); err != nil || len(seed) != secrets.ServerSeedSize {
 		t.Fatalf("the seed is not sealed with the control ring: %v", err)
@@ -542,14 +541,30 @@ func TestSplitCellTokens(t *testing.T) {
 		t.Fatal("the data ring opens the signing seed")
 	}
 	worker.serverSigning.mirror = nil
-	signed, err := worker.IssueSandboxToken(ctx, "sb-1", models.CreateSandboxTokenRequest{ExpiresIn: "30m"})
+	noToken("after servers sign")
+
+	id, err := sandboxtoken.NewTokenID()
 	if err != nil {
-		t.Fatalf("issue through a server: %v", err)
+		t.Fatal(err)
 	}
-	for name, svc := range map[string]*Service{"server": server, "worker": worker} {
-		if c, err := svc.VerifySandboxToken(signed.Token); err != nil || c.KeyID&secrets.ServerKeyIDBit == 0 {
-			t.Fatalf("%s checks the server-signed token: %+v %v", name, c, err)
-		}
+	claims := sandboxtoken.Claims{TokenID: id, SandboxID: "sb-1", Owner: "team:payments", IssuedAt: base.Unix(), ExpiresAt: base.Add(10 * time.Minute).Unix()}
+	raw, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.SignSandboxTokenFor(context.Background(), "wkr-1", false, raw); !errors.Is(err, ErrSignedAtGateways) {
+		t.Fatalf("a remote cell's server signed: %v", err)
+	}
+	k, err := server.openServerKeys()
+	if err != nil || k == nil {
+		t.Fatalf("the server's keys: %v", err)
+	}
+	token, _, err := sandboxtoken.Sign(k, claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.VerifySandboxToken(token); !errors.Is(err, sandboxtoken.ErrInvalidSignature) {
+		t.Fatalf("the worker checked a server's token: %v", err)
 	}
 }
 

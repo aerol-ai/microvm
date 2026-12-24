@@ -7,7 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
-
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -300,7 +300,7 @@ func TestSignerRolledBackSecret(t *testing.T) {
 	got := verifyEntries(t, ring, entries)
 	restored, cur := got[TokenKeyIDBit|1], got[TokenKeyIDBit|6]
 	if len(got) != 2 || cur.Generation != 6 || !cur.NotAfter.IsZero() ||
-		!restored.NotAfter.Equal(clock.now().Add(testMaxTTL+sandboxtoken.ClockSkew)) {
+		!restored.NotAfter.Equal(clock.now().Add(SignLead+testMaxTTL+sandboxtoken.ClockSkew)) {
 		t.Fatalf("entries = %+v", got)
 	}
 }
@@ -326,6 +326,15 @@ func TestSignerRotatesOnRingPromote(t *testing.T) {
 	if st.Generation != 2 || st.Reset != "" || f.writes() != 2 || g.loaded.RingKeyID != 1 {
 		t.Fatalf("after the promote: %+v, writes %d, ring key %d", st, f.writes(), g.loaded.RingKeyID)
 	}
+	// The old key signs for SignLead, while every node reads the new one.
+	if kid := currentID(t, g); kid != TokenKeyIDBit|1 {
+		t.Fatalf("in the lead the signing key = %d", kid)
+	}
+	clock.add(SignLead - time.Second)
+	if kid := currentID(t, g); kid != TokenKeyIDBit|1 {
+		t.Fatalf("just before the lead ends the signing key = %d", kid)
+	}
+	clock.add(time.Second)
 	if kid := currentID(t, g); kid != TokenKeyIDBit|2 {
 		t.Fatalf("current key = %d", kid)
 	}
@@ -388,7 +397,7 @@ func TestSignerEntries(t *testing.T) {
 	if _, c, _ := g.Entries(); bytes.Equal(a[0], c[0]) {
 		t.Fatal("a caller changed the cached entry")
 	}
-	clock.add(testMaxTTL + sandboxtoken.ClockSkew)
+	clock.add(SignLead + testMaxTTL + sandboxtoken.ClockSkew)
 	_, c, err := g.Entries()
 	if err != nil || len(c) != 1 {
 		t.Fatalf("after key 1 ended: %d entries, %v", len(c), err)
@@ -566,4 +575,76 @@ func TestPhaseOf(t *testing.T) {
 		t.Fatalf("Phases = %v", Phases)
 	}
 
+}
+
+// signingKey: the current key once it is SignLead old; before that the
+// newest key on its way out that has not ended; the current key when
+// there is none.
+func TestSigningKey(t *testing.T) {
+	now := time.Unix(2_000_000_000, 0)
+	lead := int64(SignLead / time.Second)
+	cur := TokenKey{ID: TokenKeyIDBit | 4, Created: now.Unix() - 10}
+	older := TokenKey{ID: TokenKeyIDBit | 2, Created: now.Unix() - 900, NotAfter: now.Unix() + 60}
+	newer := TokenKey{ID: TokenKeyIDBit | 3, Created: now.Unix() - 100, NotAfter: now.Unix() + 60}
+	ended := TokenKey{ID: TokenKeyIDBit | 3, Created: now.Unix() - 100, NotAfter: now.Unix()}
+	aged := cur
+	aged.Created = now.Unix() - lead
+	cases := []struct {
+		name string
+		keys []TokenKey
+		want uint32
+		ok   bool
+	}{
+		{"no key", nil, 0, false},
+		{"only a new key", []TokenKey{cur}, cur.ID, true},
+		{"the newest key on its way out", []TokenKey{older, newer, cur}, newer.ID, true},
+		{"one that ended is passed over", []TokenKey{older, ended, cur}, older.ID, true},
+		{"all ended", []TokenKey{ended, cur}, cur.ID, true},
+		{"the lead is over", []TokenKey{older, newer, aged}, aged.ID, true},
+	}
+	for _, tc := range cases {
+		k, ok := signingKey(State{TokenKeys: tc.keys}, now)
+		if ok != tc.ok || k.ID != tc.want {
+			t.Errorf("%s: %d %v, want %d %v", tc.name, k.ID, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// SealedWith, for a ring retire: nothing before a read; nothing sealed in
+// an empty Secret while the cell has not answered; the ring key and
+// generation of the last good read, the old key until a pass after a
+// promote, the new one after it; nothing to go by once reads have failed
+// for FreshFor.
+func TestSignerSealedWith(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	if _, _, _, err := g.SealedWith(); !errors.Is(err, ErrNotSigning) {
+		t.Fatalf("before a read: %v", err)
+	}
+	mustSync(t, g, 0, false)
+	if id, gen, sealed, err := g.SealedWith(); err != nil || sealed || id != 0 || gen != 0 {
+		t.Fatalf("an empty Secret: %d %d %v %v", id, gen, sealed, err)
+	}
+	mustSync(t, g, 0, true)
+	if id, gen, sealed, err := g.SealedWith(); err != nil || !sealed || id != 0 || gen != 1 {
+		t.Fatalf("after the first write: %d %d %v %v", id, gen, sealed, err)
+	}
+	if err := ring.SetRing([]secrets.RingKey{{ID: 0}, {ID: 1, Key: key(3), Current: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if id, _, _, _ := g.SealedWith(); id != 0 {
+		t.Fatalf("before the pass after the promote: ring key %d", id)
+	}
+	mustSync(t, g, 1, true)
+	if id, gen, sealed, err := g.SealedWith(); err != nil || !sealed || id != 1 || gen != 2 {
+		t.Fatalf("after the pass: %d %d %v %v", id, gen, sealed, err)
+	}
+	f.set(func(f *fakeAPI) { f.code = http.StatusInternalServerError })
+	clock.add(FreshFor + time.Second)
+	if _, err := g.Sync(context.Background(), 2, true); err == nil {
+		t.Fatal("a failed read passed")
+	}
+	if _, _, _, err := g.SealedWith(); !errors.Is(err, ErrNotSigning) || !strings.Contains(err.Error(), string(PhaseUnreachable)) {
+		t.Fatalf("after reads failed: %v", err)
+	}
 }

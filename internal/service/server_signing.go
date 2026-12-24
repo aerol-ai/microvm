@@ -417,6 +417,9 @@ func (s *Service) StartServerSigningUpkeep(ctx context.Context) {
 	if !s.ClusterEnabled() {
 		return
 	}
+	if s.remoteDataNode() {
+		s.startGatewaySigning(ctx)
+	}
 	if c, ok := s.Cluster().(signingFeedCluster); ok {
 		m := s.signingMirror(c)
 		go func() {
@@ -461,6 +464,11 @@ func (s *Service) StartServerSigningUpkeep(ctx context.Context) {
 // server signs as soon as the record exists, and a worker learns of it from
 // the first token that names a server key it does not know.
 func (s *Service) sandboxTokenKeys() sandboxtoken.KeySource {
+	if s.remoteDataNode() {
+		// The hard cut: the gateways' verified keys and no others
+		// (gateway_signing.go).
+		return gatewayTokenKeys{m: s.gatewayMirror()}
+	}
 	src := tokenKeySource{}
 	// Ring-signed tokens are the data side's (signSandboxToken).
 	if ring := s.dataRing(); ring != nil {

@@ -12,7 +12,8 @@ import (
 // The routes of a remote cell's gateways' signed key entries
 // (internal/cluster fsm_gateway_keys.go). A gateway publishes them after it
 // writes its signing Secret; every node reads them. Both answer on the
-// cell's servers.
+// cell's servers, and the read on a signer gateway too, from its own
+// signer (internal/service gateway_signing.go).
 
 // gatewayKeysCell is what the routes need of this node's cluster: a
 // server's (*cluster.Cluster).
@@ -26,6 +27,17 @@ type gatewayKeysCell interface {
 // leader answers 503, so the node reads the next. A worker checks every
 // entry itself, so this route trusts nothing it serves.
 func (h *handlers) clusterInternalGatewayKeys(w http.ResponseWriter, r *http.Request) {
+	// A signer gateway answers with its own entries: during a link cut it
+	// is a worker's only source (condition 5). 503 while it holds no state,
+	// so the worker reads the next gateway.
+	if rec, signer, err := h.deps.Service.GatewayKeysFromSigner(); signer {
+		if err != nil {
+			apihttp.WriteError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		apihttp.WriteJSON(w, http.StatusOK, rec)
+		return
+	}
 	cell, ok := h.deps.Service.Cluster().(gatewayKeysCell)
 	if !ok {
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: node holds no placement state")

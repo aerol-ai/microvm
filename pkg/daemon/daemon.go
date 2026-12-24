@@ -986,8 +986,14 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	wireNodeGuard(ctx, cfg, svc)
 	wireEgressProfiles(ctx, cfg, svc)
 	wireCloudIdentity(ctx, cfg, svc, logger)
+	// A remote cell's signer gateway signs sandbox tokens with the state in
+	// its Secret; the upkeep below runs its pass.
+	if err := wireGatewaySigner(cfg, svc); err != nil {
+		return err
+	}
 	// Servers keep the cluster's server-only signing record (a no-op on
-	// any other node and outside a cluster).
+	// any other node and outside a cluster); a remote cell's gateways and
+	// workers keep the gateways' signed keys.
 	svc.StartServerSigningUpkeep(ctx)
 	ownerReasserted := !cfg.IsWorker()
 	// Bootstrap the netstats poller at boot so the first /network/usage call

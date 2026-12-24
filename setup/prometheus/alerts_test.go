@@ -222,6 +222,9 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		"SandboxdKeyStoreThrottling":     "warning",
 		"SandboxdDataRingRewrapNeeded":   "warning",
 		"SandboxdDataRingCopyRefused":    "critical",
+		"SandboxdGatewaySignerNotReady":  "warning",
+		"SandboxdGatewaySignerReset":     "critical",
+		"SandboxdGatewayKeysRefused":     "critical",
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {

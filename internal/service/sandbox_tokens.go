@@ -29,9 +29,10 @@ var (
 	// ErrSandboxTokenInvalid is a 400: the request asked for a token the
 	// server will not issue (no or too long a lifetime, a bad scope).
 	ErrSandboxTokenInvalid = errors.New("invalid sandbox token request")
-	// ErrSandboxTokensUnavailable is a 503: this node has no server key to
-	// sign with (none configured, or a key-store revoke dropped it).
-	ErrSandboxTokensUnavailable = errors.New("sandbox tokens are unavailable: this server has no server key loaded")
+	// ErrSandboxTokensUnavailable is a 503: this node has no key to sign
+	// with (none configured, a key-store revoke dropped it, or in a remote
+	// cell no gateway signs now).
+	ErrSandboxTokensUnavailable = errors.New("sandbox tokens are unavailable: no key may sign them here now")
 	// ErrSandboxTokenRevoked is a 401: a good token used on its sandbox's
 	// toolbox after that sandbox's tokens were revoked. The words match
 	// the public-port gate's refusal for the same token.
@@ -237,7 +238,9 @@ func (s *Service) VerifySandboxToken(raw string) (sandboxtoken.Claims, error) {
 	if err != nil {
 		return claims, err
 	}
-	if !legacyTokenAllowed(s.currentSigningMode(), claims, sandboxTokenNow()) {
+	// A remote data node took the token with a gateway key, the only kind
+	// it takes, which no signing mode decides.
+	if !s.remoteDataNode() && !legacyTokenAllowed(s.currentSigningMode(), claims, sandboxTokenNow()) {
 		return sandboxtoken.Claims{}, sandboxtoken.ErrInvalidSignature
 	}
 	return claims, nil
@@ -247,6 +250,10 @@ func (s *Service) VerifySandboxToken(raw string) (sandboxtoken.Claims, error) {
 // key ring's until servers sign; then a server key, here on a server, or
 // by a server for the sandbox's owner (SignSandboxTokenFor).
 func (s *Service) signSandboxToken(ctx context.Context, c sandboxtoken.Claims) (string, sandboxtoken.Claims, error) {
+	if s.remoteDataNode() {
+		// Never the data ring, never a server: a gateway signs.
+		return s.signSandboxTokenAtGateway(ctx, c)
+	}
 	mode := s.currentSigningMode()
 	if !mode.known {
 		return "", c, fmt.Errorf("%w: the server tier did not say which key signs tokens", ErrSandboxTokensUnavailable)
@@ -293,6 +300,11 @@ func (s *Service) signSandboxToken(ctx context.Context, c sandboxtoken.Claims) (
 // the sandbox's, and that the lifetime and issue time are ones this server
 // would give. It signs with the servers' key, which the owner does not hold.
 func (s *Service) SignSandboxTokenFor(ctx context.Context, peerID string, peerIsServer bool, raw []byte) (cluster.SandboxTokenSignResponse, error) {
+	if s.cfg.RemoteCell() {
+		// The hard cut (gateway_signing.go): no node of the cell takes a
+		// server's token, so a remote cell's server signs none.
+		return cluster.SandboxTokenSignResponse{}, ErrSignedAtGateways
+	}
 	if err := s.signingViewFresh(); err != nil {
 		return cluster.SandboxTokenSignResponse{}, err
 	}
@@ -303,33 +315,17 @@ func (s *Service) SignSandboxTokenFor(ctx context.Context, peerID string, peerIs
 	if k == nil {
 		return cluster.SandboxTokenSignResponse{}, ErrServerSigningOff
 	}
-	var c sandboxtoken.Claims
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&c); err != nil {
-		return cluster.SandboxTokenSignResponse{}, fmt.Errorf("%w: claims: %v", ErrSandboxTokenInvalid, err)
+	c, err := decodeClaimsToSign(raw)
+	if err != nil {
+		return cluster.SandboxTokenSignResponse{}, err
 	}
 	cl := s.Cluster()
 	if cl == nil {
 		return cluster.SandboxTokenSignResponse{}, ErrServerSigningOff
 	}
 	p, ok := cl.PlacementOf(strings.TrimSpace(c.SandboxID))
-	if !ok || p.IsDeleting() {
-		return cluster.SandboxTokenSignResponse{}, fmt.Errorf("%w: sandbox %s", store.ErrNotFound, c.SandboxID)
-	}
-	if !peerIsServer && (strings.TrimSpace(peerID) == "" || strings.TrimSpace(p.OwnerNodeID) != strings.TrimSpace(peerID)) {
-		return cluster.SandboxTokenSignResponse{}, ErrSignNotOwner
-	}
-	if c.Owner != strings.TrimSpace(p.OwnerRef) {
-		return cluster.SandboxTokenSignResponse{}, fmt.Errorf("%w: the claims name another owner than the sandbox's", ErrSignNotOwner)
-	}
-	now := sandboxTokenNow()
-	iat := time.Unix(c.IssuedAt, 0)
-	if iat.After(now.Add(sandboxtoken.ClockSkew)) || iat.Before(now.Add(-sandboxtoken.ClockSkew)) {
-		return cluster.SandboxTokenSignResponse{}, fmt.Errorf("%w: issued at %s, not now", ErrSandboxTokenInvalid, iat.UTC())
-	}
-	if c.ExpiresAt-c.IssuedAt > int64(s.sandboxTokenMaxTTL()/time.Second) {
-		return cluster.SandboxTokenSignResponse{}, fmt.Errorf("%w: lives longer than this server allows (SB_SANDBOX_TOKEN_MAX_TTL)", ErrSandboxTokenInvalid)
+	if err := s.checkClaimsToSign(c, p, ok, peerID, peerIsServer); err != nil {
+		return cluster.SandboxTokenSignResponse{}, err
 	}
 	token, signed, err := sandboxtoken.Sign(k, c)
 	if err != nil {
@@ -340,4 +336,42 @@ func (s *Service) SignSandboxTokenFor(ctx context.Context, peerID string, peerIs
 			"key_id", signed.KeyID, "owner_node", p.OwnerNodeID, "expires_at", signed.Expiry())
 	}
 	return cluster.SandboxTokenSignResponse{Token: token, KeyID: signed.KeyID}, nil
+}
+
+// decodeClaimsToSign reads the claims a node sent to be signed, strictly:
+// a field this build does not know is refused.
+func decodeClaimsToSign(raw []byte) (sandboxtoken.Claims, error) {
+	var c sandboxtoken.Claims
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return sandboxtoken.Claims{}, fmt.Errorf("%w: claims: %v", ErrSandboxTokenInvalid, err)
+	}
+	return c, nil
+}
+
+// checkClaimsToSign checks what the owner cannot be trusted with alone, on
+// a server or a signer gateway: that the sandbox (p, found) is the
+// sender's, unless anyOwner (a server may ask for any); that the owner in
+// the claims is the sandbox's; and that the lifetime and issue time are
+// ones this node would give.
+func (s *Service) checkClaimsToSign(c sandboxtoken.Claims, p cluster.Placement, found bool, peerID string, anyOwner bool) error {
+	if !found || p.IsDeleting() {
+		return fmt.Errorf("%w: sandbox %s", store.ErrNotFound, c.SandboxID)
+	}
+	if !anyOwner && (strings.TrimSpace(peerID) == "" || strings.TrimSpace(p.OwnerNodeID) != strings.TrimSpace(peerID)) {
+		return ErrSignNotOwner
+	}
+	if c.Owner != strings.TrimSpace(p.OwnerRef) {
+		return fmt.Errorf("%w: the claims name another owner than the sandbox's", ErrSignNotOwner)
+	}
+	now := sandboxTokenNow()
+	iat := time.Unix(c.IssuedAt, 0)
+	if iat.After(now.Add(sandboxtoken.ClockSkew)) || iat.Before(now.Add(-sandboxtoken.ClockSkew)) {
+		return fmt.Errorf("%w: issued at %s, not now", ErrSandboxTokenInvalid, iat.UTC())
+	}
+	if c.ExpiresAt-c.IssuedAt > int64(s.sandboxTokenMaxTTL()/time.Second) {
+		return fmt.Errorf("%w: lives longer than this server allows (SB_SANDBOX_TOKEN_MAX_TTL)", ErrSandboxTokenInvalid)
+	}
+	return nil
 }

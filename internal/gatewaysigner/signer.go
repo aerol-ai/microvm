@@ -60,6 +60,16 @@ import (
 // reads work again. A gateway that never read the Secret never signs.
 const FreshFor = 2 * time.Minute
 
+// SignLead is how long a new key waits after a rotation before it signs:
+// the previous key signs meanwhile. Every node reads the entries at least
+// once a minute (internal/service gateway_signing.go), so by the time a
+// token carries the new key every node holds it, and none refuses the
+// token or reads again to find it. A key on its way out ends SignLead
+// later to match, so a token it signed in the lead keeps its whole
+// lifetime. A state with no previous key (the first one, or one written
+// over a wiped Secret) signs with its new key at once.
+const SignLead = 2 * time.Minute
+
 // syncTries bounds a pass's writes: each lost race reads the winner's state.
 const syncTries = 3
 
@@ -276,6 +286,24 @@ func (g *Signer) drop() {
 	g.entries = entryCache{}
 }
 
+// SealedWith is the data ring key that sealed the Secret's state at this
+// gateway's last good read, and its generation, for a ring retire
+// (internal/service key_rotation.go): the retire waits until no node holds
+// anything sealed under the old key. sealed is false when that read found
+// the Secret empty, with nothing in it. An error while the gateway has no
+// good read to go by: the retire must wait rather than strand the state.
+func (g *Signer) SealedWith() (ringKeyID uint32, gen uint64, sealed bool, err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	switch {
+	case g.status.Phase == PhaseWaitingForCell:
+		return 0, 0, false, nil
+	case g.signingLocked():
+		return g.loaded.RingKeyID, g.loaded.State.Generation, true, nil
+	}
+	return 0, 0, false, fmt.Errorf("%w: the signer Secret was not read lately (%s)", ErrNotSigning, g.status.Phase)
+}
+
 // phaseOf names a failed read or write.
 func phaseOf(err error) Phase {
 	switch {
@@ -297,11 +325,31 @@ func (g *Signer) SandboxTokenSigner() (uint32, ed25519.PrivateKey, error) {
 	if !g.signingLocked() {
 		return 0, nil, ErrNotSigning
 	}
-	cur, ok := g.loaded.State.Current()
+	k, ok := signingKey(g.loaded.State, g.clock())
 	if !ok {
 		return 0, nil, ErrNotSigning
 	}
-	return cur.ID, ed25519.NewKeyFromSeed(cur.Seed), nil
+	return k.ID, ed25519.NewKeyFromSeed(k.Seed), nil
+}
+
+// signingKey is the key that signs at now: the current key once it is
+// SignLead old, before that the newest key on its way out that has not
+// ended, and the current key when there is none.
+func signingKey(st State, now time.Time) (TokenKey, bool) {
+	cur, ok := st.Current()
+	if !ok || now.Unix() >= cur.Created+int64(SignLead/time.Second) {
+		return cur, ok
+	}
+	prev, found := TokenKey{}, false
+	for _, k := range st.TokenKeys {
+		if k.NotAfter != 0 && k.NotAfter > now.Unix() && (!found || k.Created > prev.Created) {
+			prev, found = k, true
+		}
+	}
+	if !found {
+		return cur, true
+	}
+	return prev, true
 }
 
 // Sign signs c with the current key.
@@ -403,7 +451,8 @@ func rotate(st State, gen uint64, now time.Time, maxTTL time.Duration, r io.Read
 	if err != nil {
 		return State{}, err
 	}
-	end := now.Add(maxTTL + sandboxtoken.ClockSkew).Unix()
+	// It may still sign for SignLead, and its last token lives maxTTL.
+	end := now.Add(SignLead + maxTTL + sandboxtoken.ClockSkew).Unix()
 	var keep []TokenKey
 	for _, old := range st.TokenKeys {
 		switch {
