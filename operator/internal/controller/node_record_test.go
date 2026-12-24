@@ -5,11 +5,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/yaml"
 
@@ -88,6 +90,98 @@ func TestNodeRecordIsWhatTheStampedNodeSends(t *testing.T) {
 	if got := NodeRecord(long, v1.RoleWorker, "w", testWorkerNS).BuildVersion; got != long.Spec.Version {
 		t.Fatalf("BuildVersion = %q", got)
 	}
+}
+
+// TestNodeRecordCountsEveryField: the record the name check measures sets
+// every field a node of that role, in that shape of cell, can gossip. Only
+// fields it never sends are left empty: the Raft address off a server, "lk"
+// off a control-only cell's server, "cl" off a remote cell's gateway. A
+// field added to gossipwire.NodeMeta fails here until NodeRecord counts
+// it, so the check never measures less than a node sends ("cl" and "lk"
+// were missed that way). Each flag is checked against the settings
+// addOrchestrator gives the pod, which are what make sandboxd send it.
+func TestNodeRecordCountsEveryField(t *testing.T) {
+	shapes := map[string]func() *v1.AerolCluster{"flat": testCluster, "remote": remoteCluster, "control-only": controlOnlyCluster}
+	for _, tc := range []struct {
+		shape, role string
+		absent      []string
+	}{
+		{"flat", v1.RoleServer, []string{"cl", "lk"}},
+		{"flat", v1.RoleGateway, []string{"raft_addr", "cl", "lk"}},
+		{"flat", v1.RoleWorker, []string{"raft_addr", "cl", "lk"}},
+		{"control-only", v1.RoleServer, []string{"cl"}},
+		{"remote", v1.RoleGateway, []string{"raft_addr", "lk"}},
+		{"remote", v1.RoleWorker, []string{"raft_addr", "cl", "lk"}},
+	} {
+		t.Run(tc.shape+" "+tc.role, func(t *testing.T) {
+			c := shapes[tc.shape]()
+			c.Spec.Edge.Domain = "sandboxes.example.com"
+			name := "prod-" + tc.role + "-1"
+			m := NodeRecord(c, tc.role, name, testNS)
+			if got := unset(m); !slices.Equal(got, tc.absent) {
+				t.Fatalf("NodeRecord leaves %q empty, want only %q", got, tc.absent)
+			}
+			spec := corev1.PodSpec{Containers: []corev1.Container{{Name: AgentContainer}}}
+			addOrchestrator(&spec, StampInput{Cluster: c, Node: node(name, tc.role, "", "z-a")})
+			env := spec.Containers[0].Env
+			serves := envValue(env, "SB_CLUSTER_LINK_LISTEN") != ""
+			holds := tc.role == v1.RoleGateway && envValue(env, "SB_CLUSTER_ORCHESTRATOR") == "remote"
+			if m.LinkServer != serves || m.CellLinked != holds {
+				t.Fatalf("lk %v, cl %v; the pod serves the link %v, holds it %v", m.LinkServer, m.CellLinked, serves, holds)
+			}
+		})
+	}
+}
+
+// TestRefuseLongNamesCountsTheLinkFlags: in a control-only cell a server
+// sends "lk", so its names are bound sooner than a flat cell's: the
+// longest cluster name a flat cell takes is refused there, before a
+// server's cut-down copy would lose its internal URL to the flag. In a
+// remote cell a gateway sends "cl", so its whole record is bound sooner
+// too. A flat cell's bounds do not move (its nodes send neither flag).
+func TestRefuseLongNamesCountsTheLinkFlags(t *testing.T) {
+	cluster, _, _ := chartNames(t)
+	shaped := func(shape func() *v1.AerolCluster, name string) *v1.AerolCluster {
+		c := shape()
+		c.Name = name
+		return c
+	}
+	flatServer := longestBy(t, cluster+"-", 253, func(name string) bool { return serverKeepsInternalURL(withNames(name, "a", "")) })
+	linkServer := longestBy(t, cluster+"-", 253, func(name string) bool { return serverKeepsInternalURL(shaped(controlOnlyCluster, name)) })
+	gatewayOf := func(shape func() *v1.AerolCluster) string {
+		return longest(t, cluster+"-", 253, func(name string) gossipwire.NodeMeta {
+			return NodeRecord(shaped(shape, name), v1.RoleGateway, GatewayName(name, "xxxxx"), testNS)
+		})
+	}
+	flatGateway, linkedGateway := gatewayOf(testCluster), gatewayOf(remoteCluster)
+	t.Logf("longest cluster name in namespace %s: servers %d (control-only %d), gateways %d (remote %d)",
+		testNS, len(flatServer), len(linkServer), len(flatGateway), len(linkedGateway))
+	if len(linkServer) >= len(flatServer) || len(linkedGateway) >= len(flatGateway) {
+		t.Fatalf("the link flags bind no sooner: servers %d vs %d, gateways %d vs %d",
+			len(linkServer), len(flatServer), len(linkedGateway), len(flatGateway))
+	}
+	if why := RefuseLongNames(shaped(controlOnlyCluster, linkServer), ""); why != "" {
+		t.Fatalf("a control-only cell at its bound is refused: %s", why)
+	}
+	if why := RefuseLongNames(shaped(controlOnlyCluster, flatServer), ""); !strings.Contains(why, "a server would gossip") {
+		t.Fatalf("a control-only cell with the longest flat name: refusal %q, want a server's", why)
+	}
+	if why := RefuseLongNames(withNames(flatServer, "a", ""), ""); why != "" {
+		t.Fatalf("a flat cell at its bound is refused: %s", why)
+	}
+}
+
+// unset is the JSON keys of m's empty fields.
+func unset(m gossipwire.NodeMeta) []string {
+	v := reflect.ValueOf(m)
+	var out []string
+	for i := range v.NumField() {
+		if v.Field(i).IsZero() {
+			key, _, _ := strings.Cut(v.Type().Field(i).Tag.Get("json"), ",")
+			out = append(out, key)
+		}
+	}
+	return out
 }
 
 // chartNames are the names the chart gives a cluster: its name and worker
