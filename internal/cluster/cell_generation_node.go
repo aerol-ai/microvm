@@ -41,8 +41,9 @@ var errCellGenerationAnswerNotTaken = fmt.Errorf("%w: answer not taken: it carri
 // held. This build's servers never send one (a mismatch is a 503 that ran
 // nothing), so its handler may have run in a history the node has not
 // confirmed: the call is not sent again anywhere. It is ErrPeerReplyLost
-// to callers, a 502 ("it may have run"): a 503 would have an SDK send a
-// create with no name again.
+// to callers, a 502 ("it may have run"), never a 503: a 503 tells a
+// client nothing ran, and the SDKs send even a non-idempotent call (exec)
+// again after one.
 var errCellGenerationAnswerRefused = fmt.Errorf("%w: answer refused: it carries another cell generation id", ErrPeerReplyLost)
 
 // cellGenerationMismatchError is a stamped 503 with another id: the server

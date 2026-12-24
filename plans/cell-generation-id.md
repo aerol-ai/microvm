@@ -466,8 +466,9 @@ copy.
   - A 2xx with an id the node never held is not sent again anywhere (its
     handler may have run in a history the node has not confirmed) and
     arms the hold; this build's servers never send one. The caller gets
-    a 502, "it may have run" (`ErrPeerReplyLost`), never a 503 that an
-    SDK would send again.
+    a 502, "it may have run" (`ErrPeerReplyLost`), never a 503, which
+    tells a client that nothing ran (the SDKs send even a non-idempotent
+    call such as exec again after a 503, never after a 502).
   - A node with no id asks the probe at start, again with backoff (250 ms
     up to 30 s) until a server answers, and stops at `Close`.
 - **Callers retry, never fail hard (P3-4).** A 503 from the rule
