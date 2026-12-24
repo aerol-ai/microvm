@@ -477,10 +477,12 @@ and missed them for this release.
 
 **The other way round.** The CRDs are cluster-wide, so another AerolVM
 install in the same cluster may have newer ones. The chart's hook keeps a
-CRD from a newer release: it writes a `CRDKept` Warning event in the
-release's namespace and lets the upgrade go on. That is safe: an older
-operator never writes the newer fields. `kubectl get events -n
-aerolvm-system --field-selector reason=CRDKept` lists them.
+CRD from a newer release: it writes a `CRDKept` Warning event about the
+CRD and lets the upgrade go on. That is safe: an older operator never
+writes the newer fields. The events are in the `default` namespace (the
+only one Kubernetes takes an event about a CRD in), and last about an hour:
+`kubectl get events -n default --field-selector reason=CRDKept`, or
+`kubectl describe crd aerolnodes.aerolvm.io`.
 
 ## AerolVMHeadroomLow
 

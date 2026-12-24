@@ -38,10 +38,10 @@ import (
 // (plans/managed-sandbox-plane.md Phase 5 item 2, ER19 and ER20). So a CRD
 // from a newer release is kept: an older chart's copy, or one that names
 // no release, never replaces it (controller.CRDMayReplace). The hook then
-// writes a Warning event about the CRD in eventNS (none when it is empty)
-// and still exits 0, so the older cell's upgrade goes on: the newer CRD's
-// fields are additive, and an older operator never writes them.
-func applyCRDs(ctx context.Context, c client.Client, dir, eventNS string, out io.Writer) error {
+// writes a Warning event about the CRD (warnKept) and still exits 0, so
+// the older cell's upgrade goes on: the newer CRD's fields are additive,
+// and an older operator never writes them.
+func applyCRDs(ctx context.Context, c client.Client, dir string, out io.Writer) error {
 	files, err := filepath.Glob(filepath.Join(dir, "*.yaml"))
 	if err != nil {
 		return err
@@ -95,7 +95,7 @@ func applyCRDs(ctx context.Context, c client.Client, dir, eventNS string, out io
 		case kept != nil:
 			msg := keptMessage(kept, crd)
 			fmt.Fprintln(out, msg)
-			warnKept(ctx, c, eventNS, kept, msg, out)
+			warnKept(ctx, c, kept, msg, out)
 		default:
 			fmt.Fprintf(out, "updated %s\n", crd.Name)
 		}
@@ -118,18 +118,20 @@ func keptMessage(have *apiextensionsv1.CustomResourceDefinition, want apiextensi
 		have.Name, have.Annotations[v1.AnnotationRelease], from)
 }
 
-// warnKept writes a Warning event about the kept CRD in ns. A CRD is
-// cluster-wide, so its event can live in any namespace: this release's,
-// where the hook runs and `kubectl get events` looks. Best effort: the
-// event is a notice, and the hook's output says the same.
-func warnKept(ctx context.Context, c client.Client, ns string, crd *apiextensionsv1.CustomResourceDefinition, msg string, out io.Writer) {
-	if ns == "" {
-		fmt.Fprintln(out, "no Warning event: POD_NAMESPACE is not set")
-		return
-	}
+// crdEventNamespace is where an event about a CRD goes. The API server
+// takes a core/v1 event about a cluster-scoped object only in "default"
+// (its event validation), and client-go's recorders put such events there
+// too, so `kubectl describe crd` shows it. Any other namespace, such as
+// the release's, is refused.
+const crdEventNamespace = metav1.NamespaceDefault
+
+// warnKept writes a Warning event about the kept CRD. Best effort: the
+// event is a notice (the API server keeps it about an hour), and the
+// hook's output says the same.
+func warnKept(ctx context.Context, c client.Client, crd *apiextensionsv1.CustomResourceDefinition, msg string, out io.Writer) {
 	now := metav1.Now()
 	ev := &corev1.Event{
-		ObjectMeta: metav1.ObjectMeta{GenerateName: crd.Name + ".", Namespace: ns},
+		ObjectMeta: metav1.ObjectMeta{GenerateName: crd.Name + ".", Namespace: crdEventNamespace},
 		InvolvedObject: corev1.ObjectReference{
 			APIVersion: apiextensionsv1.SchemeGroupVersion.String(), Kind: "CustomResourceDefinition",
 			Name: crd.Name, UID: crd.UID, ResourceVersion: crd.ResourceVersion,

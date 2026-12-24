@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -66,7 +67,7 @@ func TestApplyCRDsUpdatesInPlace(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(crdScheme()).WithObjects(stale(clusters), stale(nodes)).Build()
 	var out bytes.Buffer
-	if err := applyCRDs(context.Background(), c, crdDir, "", &out); err != nil {
+	if err := applyCRDs(context.Background(), c, crdDir, &out); err != nil {
 		t.Fatal(err)
 	}
 	if got := out.String(); got != "updated aerolclusters.aerolvm.io\nupdated aerolnodes.aerolvm.io\n" {
@@ -83,7 +84,7 @@ func TestApplyCRDsUpdatesInPlace(t *testing.T) {
 		t.Fatalf("metadata = %v %v", have.Annotations, have.Labels)
 	}
 	// Again: nothing new, and nothing fails.
-	if err := applyCRDs(context.Background(), c, crdDir, "", &out); err != nil {
+	if err := applyCRDs(context.Background(), c, crdDir, &out); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -94,7 +95,7 @@ func TestApplyCRDsSkipsAMissingCRD(t *testing.T) {
 	nodes := readCRD(t, "aerolvm.io_aerolnodes.yaml")
 	c := fake.NewClientBuilder().WithScheme(crdScheme()).WithObjects(stale(nodes)).Build()
 	var out bytes.Buffer
-	if err := applyCRDs(context.Background(), c, crdDir, "", &out); err != nil {
+	if err := applyCRDs(context.Background(), c, crdDir, &out); err != nil {
 		t.Fatal(err)
 	}
 	if got := out.String(); !strings.Contains(got, "aerolclusters.aerolvm.io is not installed yet; skipped") || !strings.Contains(got, "updated aerolnodes.aerolvm.io") {
@@ -136,7 +137,7 @@ func TestApplyCRDsRefuses(t *testing.T) {
 	} {
 		nodes := readCRD(t, "aerolvm.io_aerolnodes.yaml")
 		c := fake.NewClientBuilder().WithScheme(crdScheme()).WithObjects(stale(nodes)).Build()
-		err := applyCRDs(context.Background(), c, write(t, tc.files), "", &bytes.Buffer{})
+		err := applyCRDs(context.Background(), c, write(t, tc.files), &bytes.Buffer{})
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)
 		}
@@ -152,7 +153,7 @@ func TestApplyCRDsRefuses(t *testing.T) {
 			return errors.New("forbidden")
 		},
 	}).Build()
-	if err := applyCRDs(context.Background(), c, write(t, map[string]string{"a.yaml": string(good)}), "", &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "update aerolnodes.aerolvm.io: forbidden") {
+	if err := applyCRDs(context.Background(), c, write(t, map[string]string{"a.yaml": string(good)}), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "update aerolnodes.aerolvm.io: forbidden") {
 		t.Fatalf("a refused update: %v", err)
 	}
 }
@@ -169,12 +170,55 @@ func withRelease(crd apiextensionsv1.CustomResourceDefinition, rel string) *apie
 	return out
 }
 
+// apiServerEventRule is the API server's check of a core/v1 event's
+// namespace, which the fake client does not run: an event about a
+// namespaced object goes in that object's namespace, and one about a
+// cluster-scoped object (a CRD) only in "default" (or none). An event
+// anywhere else is refused, as a real API server refuses it.
+func apiServerEventRule(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+	if ev, ok := obj.(*corev1.Event); ok {
+		want := ev.InvolvedObject.Namespace
+		if want == "" && ev.Namespace == metav1.NamespaceDefault {
+			want = metav1.NamespaceDefault
+		}
+		if ev.Namespace != want {
+			return fmt.Errorf("Event %q is invalid: involvedObject.namespace: Invalid value: %q: does not match event.namespace", ev.GenerateName, ev.InvolvedObject.Namespace)
+		}
+	}
+	return c.Create(ctx, obj, opts...)
+}
+
+// The rule above, on its own: what it refuses is what the API server
+// refuses, so the tests that use it would fail on a hook that writes its
+// event anywhere but "default".
+func TestAPIServerEventRule(t *testing.T) {
+	crd := corev1.ObjectReference{Kind: "CustomResourceDefinition", Name: "aerolnodes.aerolvm.io"}
+	pod := corev1.ObjectReference{Kind: "Pod", Name: "p", Namespace: "aerolvm-system"}
+	for _, tc := range []struct {
+		name string
+		ns   string
+		on   corev1.ObjectReference
+		ok   bool
+	}{
+		{"a CRD's event in default", metav1.NamespaceDefault, crd, true},
+		{"a CRD's event in the release's namespace", "aerolvm-system", crd, false},
+		{"a pod's event in its namespace", "aerolvm-system", pod, true},
+		{"a pod's event elsewhere", metav1.NamespaceDefault, pod, false},
+	} {
+		c := fake.NewClientBuilder().WithScheme(crdScheme()).WithInterceptorFuncs(interceptor.Funcs{Create: apiServerEventRule}).Build()
+		err := c.Create(context.Background(), &corev1.Event{ObjectMeta: metav1.ObjectMeta{GenerateName: "e.", Namespace: tc.ns}, InvolvedObject: tc.on})
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: err = %v, want ok %v", tc.name, err, tc.ok)
+		}
+	}
+}
+
 // The CRDs are cluster-wide, so an older install's hook must not put its
 // CRDs back over a newer install's (ER19, ER20): a CRD from a newer release
 // is kept, the hook writes a Warning event about it and exits 0. One that
-// names no release counts as the oldest, on either side.
+// names no release counts as the oldest, on either side. The event is in
+// "default", the one namespace the API server takes it in.
 func TestApplyCRDsKeepsANewerCRD(t *testing.T) {
-	const ns = "aerolvm-system"
 	for _, tc := range []struct {
 		name, have, want string
 		kept             bool
@@ -191,7 +235,8 @@ func TestApplyCRDsKeepsANewerCRD(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			nodes := readCRD(t, "aerolvm.io_aerolnodes.yaml")
-			c := fake.NewClientBuilder().WithScheme(crdScheme()).WithObjects(withRelease(*stale(nodes), tc.have)).Build()
+			c := fake.NewClientBuilder().WithScheme(crdScheme()).WithObjects(withRelease(*stale(nodes), tc.have)).
+				WithInterceptorFuncs(interceptor.Funcs{Create: apiServerEventRule}).Build()
 			dir := t.TempDir()
 			body, err := yaml.Marshal(withRelease(nodes, tc.want))
 			if err != nil {
@@ -201,15 +246,18 @@ func TestApplyCRDsKeepsANewerCRD(t *testing.T) {
 				t.Fatal(err)
 			}
 			var out bytes.Buffer
-			if err := applyCRDs(context.Background(), c, dir, ns, &out); err != nil {
+			if err := applyCRDs(context.Background(), c, dir, &out); err != nil {
 				t.Fatalf("the hook failed, so the upgrade would: %v", err)
+			}
+			if strings.Contains(out.String(), "could not write the Warning event") {
+				t.Fatalf("the API server would refuse the event: %q", out.String())
 			}
 			var have apiextensionsv1.CustomResourceDefinition
 			if err := c.Get(context.Background(), client.ObjectKey{Name: nodes.Name}, &have); err != nil {
 				t.Fatal(err)
 			}
 			var events corev1.EventList
-			if err := c.List(context.Background(), &events, client.InNamespace(ns)); err != nil {
+			if err := c.List(context.Background(), &events); err != nil {
 				t.Fatal(err)
 			}
 			if !tc.kept {
@@ -234,7 +282,7 @@ func TestApplyCRDsKeepsANewerCRD(t *testing.T) {
 				t.Fatalf("events = %d, want one Warning", len(events.Items))
 			}
 			ev := events.Items[0]
-			if ev.Type != corev1.EventTypeWarning || ev.Reason != crdKeptReason || !strings.Contains(ev.Message, tc.says) ||
+			if ev.Namespace != metav1.NamespaceDefault || ev.Type != corev1.EventTypeWarning || ev.Reason != crdKeptReason || !strings.Contains(ev.Message, tc.says) ||
 				ev.InvolvedObject.Kind != "CustomResourceDefinition" || ev.InvolvedObject.Name != nodes.Name || ev.InvolvedObject.APIVersion != "apiextensions.k8s.io/v1" {
 				t.Fatalf("event = %+v", ev)
 			}
@@ -242,8 +290,8 @@ func TestApplyCRDsKeepsANewerCRD(t *testing.T) {
 	}
 }
 
-// The Warning event is a notice: with no namespace to write it in, or when
-// the write fails, the hook says so and still exits 0.
+// The Warning event is a notice: when the write fails, the hook says so
+// and still exits 0.
 func TestApplyCRDsKeepsWithoutAnEvent(t *testing.T) {
 	nodes := readCRD(t, "aerolvm.io_aerolnodes.yaml")
 	dir := t.TempDir()
@@ -254,24 +302,16 @@ func TestApplyCRDsKeepsWithoutAnEvent(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "nodes.yaml"), body, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		name, ns, says string
-		create         func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error
-	}{
-		{"no namespace", "", "no Warning event: POD_NAMESPACE is not set", nil},
-		{"the event is refused", "aerolvm-system", "could not write the Warning event: forbidden", func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+	c := fake.NewClientBuilder().WithScheme(crdScheme()).WithObjects(withRelease(*stale(nodes), "v0.8.0")).
+		WithInterceptorFuncs(interceptor.Funcs{Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
 			return errors.New("forbidden")
-		}},
-	} {
-		c := fake.NewClientBuilder().WithScheme(crdScheme()).WithObjects(withRelease(*stale(nodes), "v0.8.0")).
-			WithInterceptorFuncs(interceptor.Funcs{Create: tc.create}).Build()
-		var out bytes.Buffer
-		if err := applyCRDs(context.Background(), c, dir, tc.ns, &out); err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		if !strings.Contains(out.String(), "kept aerolnodes.aerolvm.io from v0.8.0") || !strings.Contains(out.String(), tc.says) {
-			t.Errorf("%s: output = %q", tc.name, out.String())
-		}
+		}}).Build()
+	var out bytes.Buffer
+	if err := applyCRDs(context.Background(), c, dir, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "kept aerolnodes.aerolvm.io from v0.8.0") || !strings.Contains(out.String(), "could not write the Warning event: forbidden") {
+		t.Errorf("output = %q", out.String())
 	}
 }
 
@@ -396,17 +436,18 @@ func TestRunApplyCRDs(t *testing.T) {
 		t.Fatalf("a client that cannot be made: %v", err)
 	}
 
-	// The chart's Job sets POD_NAMESPACE: a kept CRD's Warning event goes
-	// to the release's namespace.
+	// A kept CRD's Warning event goes to "default" whatever the hook's
+	// namespace: the one place the API server takes an event about a CRD.
 	t.Setenv("POD_NAMESPACE", "cell-7")
-	c = fake.NewClientBuilder().WithScheme(crdScheme()).WithObjects(withRelease(*stale(nodes), "v99.0.0")).Build()
+	c = fake.NewClientBuilder().WithScheme(crdScheme()).WithObjects(withRelease(*stale(nodes), "v99.0.0")).
+		WithInterceptorFuncs(interceptor.Funcs{Create: apiServerEventRule}).Build()
 	newCRDClient = func() (client.Client, error) { return c, nil }
 	if err := run([]string{"--apply-crds", crdDir}); err != nil {
 		t.Fatal(err)
 	}
 	var events corev1.EventList
-	if err := c.List(context.Background(), &events); err != nil || len(events.Items) != 1 || events.Items[0].Namespace != "cell-7" {
-		t.Fatalf("events = %+v, %v; want one in cell-7", events.Items, err)
+	if err := c.List(context.Background(), &events); err != nil || len(events.Items) != 1 || events.Items[0].Namespace != metav1.NamespaceDefault {
+		t.Fatalf("events = %+v, %v; want one in default", events.Items, err)
 	}
 }
 
@@ -460,15 +501,24 @@ func TestChartCRDUpgradeHook(t *testing.T) {
 				t.Errorf("ClusterRole rule = %+v, want get and update on %v only", rule, names)
 			}
 		case "Role":
-			// The Warning event about a kept CRD: events in the
-			// release's namespace, create only.
+			// The Warning event about a kept CRD: events in "default"
+			// (crdEventNamespace), create only, under a name of this
+			// install's own (two installs share that namespace).
 			var r rbacv1.Role
 			if err := yaml.Unmarshal([]byte(doc), &r); err != nil {
 				t.Fatal(err)
 			}
 			want := []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"create"}}}
-			if !reflect.DeepEqual(r.Rules, want) || r.Namespace != "aerolvm-system" {
-				t.Errorf("Role %s/%s rules = %+v, want create events only", r.Namespace, r.Name, r.Rules)
+			if !reflect.DeepEqual(r.Rules, want) || r.Namespace != crdEventNamespace || !strings.HasSuffix(r.Name, "-aerolvm-system") {
+				t.Errorf("Role %s/%s rules = %+v, want create events only, in %s, named for the release's namespace", r.Namespace, r.Name, r.Rules, crdEventNamespace)
+			}
+		case "RoleBinding":
+			var b rbacv1.RoleBinding
+			if err := yaml.Unmarshal([]byte(doc), &b); err != nil {
+				t.Fatal(err)
+			}
+			if b.Namespace != crdEventNamespace || b.RoleRef.Kind != "Role" || b.RoleRef.Name != b.Name || len(b.Subjects) != 1 || b.Subjects[0].Namespace != "aerolvm-system" {
+				t.Errorf("RoleBinding = %+v, want the events Role in %s for the hook's account", b, crdEventNamespace)
 			}
 		case "ConfigMap":
 			var cm corev1.ConfigMap
@@ -500,10 +550,6 @@ func TestChartCRDUpgradeHook(t *testing.T) {
 			ctr := j.Spec.Template.Spec.Containers[0]
 			if !strings.Contains(ctr.Image, "/aerolvm-operator:") || !slices.Contains(ctr.Args, "--apply-crds=/crds") {
 				t.Errorf("Job container = %s %v", ctr.Image, ctr.Args)
-			}
-			if len(ctr.Env) != 1 || ctr.Env[0].Name != "POD_NAMESPACE" || ctr.Env[0].ValueFrom == nil || ctr.Env[0].ValueFrom.FieldRef == nil ||
-				ctr.Env[0].ValueFrom.FieldRef.FieldPath != "metadata.namespace" {
-				t.Errorf("Job container env = %+v, want POD_NAMESPACE from metadata.namespace (the Warning event's namespace)", ctr.Env)
 			}
 			if sc := ctr.SecurityContext; sc == nil || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation || sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
 				t.Errorf("Job container security context = %+v", sc)

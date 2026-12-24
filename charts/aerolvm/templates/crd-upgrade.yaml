@@ -59,12 +59,15 @@ subjects:
   - { kind: ServiceAccount, name: {{ $name }}, namespace: {{ .Release.Namespace }} }
 ---
 # A Warning event when it keeps a newer CRD (an older chart's copy never
-# replaces it): events in this release's namespace, nothing else.
+# replaces it): create events in default, nothing else. The API server takes
+# an event about a cluster-scoped object (a CRD) only there, and that is
+# where `kubectl describe crd` looks. Named for this install, since every
+# install in the cluster shares default.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ $name }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ $name }}-{{ .Release.Namespace }}
+  namespace: default
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
     app.kubernetes.io/component: crd-upgrade
@@ -80,8 +83,8 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ $name }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ $name }}-{{ .Release.Namespace }}
+  namespace: default
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
     app.kubernetes.io/component: crd-upgrade
@@ -89,7 +92,7 @@ metadata:
     helm.sh/hook: pre-upgrade
     helm.sh/hook-weight: "-10"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
-roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }} }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}-{{ .Release.Namespace }} }
 subjects:
   - { kind: ServiceAccount, name: {{ $name }}, namespace: {{ .Release.Namespace }} }
 ---
@@ -148,9 +151,6 @@ spec:
           image: {{ include "aerolvm.image" (dict "root" . "name" "aerolvm-operator") }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: [--apply-crds=/crds]
-          env:
-            - name: POD_NAMESPACE
-              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

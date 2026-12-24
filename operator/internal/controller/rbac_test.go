@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -114,6 +115,75 @@ func checkChartGrants(t *testing.T, path string, podMode bool) {
 				})
 			}
 		}
+	}
+	for _, p := range crdRuleProblems(chart) {
+		t.Error(p)
+	}
+}
+
+// crdRuleProblems: the operator may get AerolVM's own two CRDs, by name,
+// and nothing more on any CRD. The checks above only ask for at least what
+// the markers need, so a rule with more names, no names or more verbs
+// would pass them.
+func crdRuleProblems(chart rbacDocs) []string {
+	var out []string
+	all := slices.Clone(chart.clusterRoles)
+	for _, roles := range chart.roles {
+		all = append(all, roles...)
+	}
+	want := slices.Sorted(slices.Values(AerolCRDs))
+	found := 0
+	for _, r := range all {
+		for _, rule := range r.Rules {
+			if !slices.Contains(rule.Resources, "customresourcedefinitions") && !slices.Contains(rule.Resources, "*") {
+				continue
+			}
+			found++
+			if !slices.Equal(rule.APIGroups, []string{"apiextensions.k8s.io"}) || !slices.Equal(rule.Resources, []string{"customresourcedefinitions"}) || !slices.Equal(rule.Verbs, []string{"get"}) ||
+				!slices.Equal(slices.Sorted(slices.Values(rule.ResourceNames)), want) {
+				out = append(out, fmt.Sprintf("%s: CRD rule %+v, want get on %v only", r.Name, rule, want))
+			}
+		}
+	}
+	if found != 1 {
+		out = append(out, fmt.Sprintf("the chart has %d rules on CRDs, want exactly one", found))
+	}
+	return out
+}
+
+// The check itself, on rules the chart must never have.
+func TestCheckCRDRuleRefusesWiderRules(t *testing.T) {
+	good := rbacv1.PolicyRule{APIGroups: []string{"apiextensions.k8s.io"}, Resources: []string{"customresourcedefinitions"},
+		ResourceNames: []string{"aerolnodes.aerolvm.io", "aerolclusters.aerolvm.io"}, Verbs: []string{"get"}}
+	for _, tc := range []struct {
+		name string
+		edit func(*rbacv1.PolicyRule)
+		ok   bool
+	}{
+		{"the rule as the chart has it", func(*rbacv1.PolicyRule) {}, true},
+		{"no names: every CRD", func(r *rbacv1.PolicyRule) { r.ResourceNames = nil }, false},
+		{"one name", func(r *rbacv1.PolicyRule) { r.ResourceNames = r.ResourceNames[:1] }, false},
+		{"a third name", func(r *rbacv1.PolicyRule) { r.ResourceNames = append(r.ResourceNames, "other.example.com") }, false},
+		{"list too", func(r *rbacv1.PolicyRule) { r.Verbs = []string{"get", "list"} }, false},
+		{"update too", func(r *rbacv1.PolicyRule) { r.Verbs = []string{"get", "update"} }, false},
+		{"every resource", func(r *rbacv1.PolicyRule) { r.Resources = []string{"*"} }, false},
+	} {
+		rule := good
+		rule.ResourceNames = slices.Clone(good.ResourceNames)
+		tc.edit(&rule)
+		got := crdRuleProblems(rbacDocs{clusterRoles: []rbacv1.ClusterRole{{Rules: []rbacv1.PolicyRule{rule}}}, roles: map[string][]rbacv1.ClusterRole{}})
+		if (len(got) == 0) != tc.ok {
+			t.Errorf("%s: problems = %v, want ok %v", tc.name, got, tc.ok)
+		}
+	}
+	// The rule in a Role counts too, and a second rule is one too many.
+	two := rbacDocs{clusterRoles: []rbacv1.ClusterRole{{Rules: []rbacv1.PolicyRule{good}}},
+		roles: map[string][]rbacv1.ClusterRole{"aerolvm-system": {{Rules: []rbacv1.PolicyRule{good}}}}}
+	if got := crdRuleProblems(two); len(got) != 1 {
+		t.Errorf("two CRD rules: problems = %v, want one", got)
+	}
+	if got := crdRuleProblems(rbacDocs{roles: map[string][]rbacv1.ClusterRole{}}); len(got) != 1 {
+		t.Errorf("no CRD rule: problems = %v, want one", got)
 	}
 }
 

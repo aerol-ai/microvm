@@ -152,7 +152,7 @@ func run(args []string) error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		return applyCRDs(ctx, c, o.applyCRDs, o.namespace, os.Stdout)
+		return applyCRDs(ctx, c, o.applyCRDs, os.Stdout)
 	}
 	ctrl.SetLogger(zap.New())
 	scheme := newScheme()
