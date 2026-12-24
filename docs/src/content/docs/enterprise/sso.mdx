@@ -296,8 +296,8 @@ Listing needs an `auditor` or an `admin`. Revoking needs an `admin`.
 </Tabs>
 
 - **The list never shows a secret.** Expired tokens stay on the list for 30 days, marked `expired`. Then the server removes them.
-- **A revoke works everywhere within seconds.** Servers that hold the cluster's shared state stop accepting the token at once. Other servers stop within one sync: within about 6 seconds, because each one polls every 5 seconds, with up to a second of random delay.
-- **A new token works at once.** Sometimes a server passes your call to the server that runs your sandbox, and that server has not synced the new token yet. It then checks for new tokens once before it answers. It does this at most once a second.
+- **A revoke works everywhere within seconds.** Servers, which hold the cluster's shared state, stop accepting the token at once. Workers and gateways stop within one sync: within about 6 seconds, because each one polls every 5 seconds, with up to a second of random delay.
+- **A new token works on the first call, almost always.** Your call can land on one node and be passed on to the worker or gateway that runs your sandbox. That node may not have synced the new token yet. If so, it asks a server for new tokens once before it answers, at most once a second, and waits at most 2 seconds. If it still cannot confirm the token, because the server it asked is a little behind, it answers `401`. If it cannot reach a server in time, it answers `503`. Retry either one after a second or two.
 - **Revoking twice is safe.** A token that is already gone still returns success.
 
 ## Act for one of several teams

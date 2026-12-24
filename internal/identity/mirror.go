@@ -382,7 +382,9 @@ func (m *TokenMirror) Sync(ctx context.Context) error {
 
 // TokenCatchUp is a token index that can catch up before it answers a
 // forwarded miss (TokenMirror). TokenAuthenticator calls it only for a
-// request a live cluster peer forwarded.
+// request a live cluster peer forwarded. fresh false means the copy could
+// not be checked against the server tier for this token, so the caller
+// answers 503 (retry), as for a stale copy.
 type TokenCatchUp interface {
 	LookupAfterCatchUp(ctx context.Context, id string) (rec TokenRecord, found, fresh bool)
 }
@@ -392,10 +394,15 @@ type TokenCatchUp interface {
 // again. A miss joins the poll pending or in flight. If that one began
 // before the miss and the token is still unknown, it waits for the next
 // one too, since the earlier poll may have read the server before the
-// token was made. Either way the wait ends at CatchUpWait, and the answer
-// is the copy's own: a token the poll did not bring stays unknown, and a
-// revoked one stays revoked (the poll merges under the version rule, in
-// cursor order).
+// token was made. Either way the wait ends at CatchUpWait. A token the
+// poll did not bring stays unknown, and a revoked one stays revoked (the
+// poll merges under the version rule, in cursor order).
+//
+// When the token is still unknown and the server tier was not asked (the
+// poll failed, it was skipped for a page walk, or the wait ran out), the
+// answer is not fresh. The peer took the token from its own copy, so
+// "unknown" would be a guess. Not fresh is a 503 the client can retry, and
+// it still refuses the call: nothing is ever taken because a poll failed.
 func (m *TokenMirror) LookupAfterCatchUp(ctx context.Context, id string) (TokenRecord, bool, bool) {
 	arrived := m.cfg.Now()
 	ctx, cancel := context.WithTimeout(ctx, m.cfg.CatchUpWait)
@@ -406,18 +413,33 @@ func (m *TokenMirror) LookupAfterCatchUp(ctx context.Context, id string) (TokenR
 		case <-p.done:
 		case <-ctx.Done():
 			catchUpLookups.Add("timeout", 1)
-			return m.LookupToken(id)
+			return m.lookupUnchecked(id)
 		}
 		rec, found, fresh := m.LookupToken(id)
 		if found {
 			catchUpLookups.Add("found", 1)
 			return rec, found, fresh
 		}
-		if p.skipped || p.err != nil || !p.start.Before(arrived) {
+		if p.skipped || p.err != nil {
+			catchUpLookups.Add("unchecked", 1)
+			return rec, false, false
+		}
+		if !p.start.Before(arrived) {
 			catchUpLookups.Add("unknown", 1)
 			return rec, found, fresh
 		}
 	}
+}
+
+// lookupUnchecked is the copy's answer when the wait ran out: a token the
+// copy holds by now (the run loop may have brought it) as it stands, and a
+// miss as not fresh.
+func (m *TokenMirror) lookupUnchecked(id string) (TokenRecord, bool, bool) {
+	rec, found, fresh := m.LookupToken(id)
+	if found {
+		return rec, found, fresh
+	}
+	return rec, false, false
 }
 
 // catchUp returns the catch-up poll pending or in flight, or starts one:
@@ -668,8 +690,9 @@ var (
 	catchUpPolls = expvar.NewMap("aerolvm_identity_mirror_catchup_polls_total")
 	// catchUpLookups counts forwarded misses by what the catch-up gave:
 	// found (the token came with the poll), unknown (it did not: the same
-	// 401 as before), or timeout (no poll finished within CatchUpWait).
-	// More lookups than polls is the single-flight sharing one poll.
+	// 401 as before), unchecked (the poll failed or was skipped: 503) or
+	// timeout (no poll finished within CatchUpWait: 503). More lookups than
+	// polls is the single-flight sharing one poll.
 	catchUpLookups = expvar.NewMap("aerolvm_identity_mirror_catchup_lookups_total")
 )
 

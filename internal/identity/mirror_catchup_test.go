@@ -93,17 +93,17 @@ func mapCount(m *expvar.Map, key string) int64 {
 }
 
 // catchUpCounts reads both catch-up metrics, so a test can check deltas.
-type catchUpCounts struct{ ok, errs, skipped, found, unknown, timeout int64 }
+type catchUpCounts struct{ ok, errs, skipped, found, unknown, unchecked, timeout int64 }
 
 func readCatchUpCounts() catchUpCounts {
 	return catchUpCounts{
 		ok: mapCount(catchUpPolls, "ok"), errs: mapCount(catchUpPolls, "error"), skipped: mapCount(catchUpPolls, "skipped"),
-		found: mapCount(catchUpLookups, "found"), unknown: mapCount(catchUpLookups, "unknown"), timeout: mapCount(catchUpLookups, "timeout"),
+		found: mapCount(catchUpLookups, "found"), unknown: mapCount(catchUpLookups, "unknown"), unchecked: mapCount(catchUpLookups, "unchecked"), timeout: mapCount(catchUpLookups, "timeout"),
 	}
 }
 
 func (c catchUpCounts) minus(b catchUpCounts) catchUpCounts {
-	return catchUpCounts{c.ok - b.ok, c.errs - b.errs, c.skipped - b.skipped, c.found - b.found, c.unknown - b.unknown, c.timeout - b.timeout}
+	return catchUpCounts{c.ok - b.ok, c.errs - b.errs, c.skipped - b.skipped, c.found - b.found, c.unknown - b.unknown, c.unchecked - b.unchecked, c.timeout - b.timeout}
 }
 
 const testForwardHeader = "X-Test-Peer-Forward"
@@ -131,12 +131,15 @@ func TestTokenAuthenticatorCatchUp(t *testing.T) {
 		// last poll. inCopy: the copy already holds it.
 		onServer, inCopy, revoked bool
 		stale                     bool
-		notMirror                 bool
-		noPredicate               bool
-		ok                        bool
-		wantStale                 bool
-		polls                     int64
-		want                      catchUpCounts
+		// down: the server tier fails the poll. walkDue: the copy waits
+		// for a page walk, so the catch-up is skipped.
+		down, walkDue bool
+		notMirror     bool
+		noPredicate   bool
+		ok            bool
+		wantStale     bool
+		polls         int64
+		want          catchUpCounts
 	}{
 		{name: "forwarded miss, the token is new on the server: taken after one poll", forwarded: true, onServer: true, ok: true, polls: 1, want: catchUpCounts{ok: 1, found: 1}},
 		{name: "forwarded miss, unknown everywhere: the same 401", forwarded: true, polls: 1, want: catchUpCounts{ok: 1, unknown: 1}},
@@ -144,6 +147,8 @@ func TestTokenAuthenticatorCatchUp(t *testing.T) {
 		{name: "a direct call never polls, even for a token on the server", onServer: true},
 		{name: "forwarded hit: no poll", forwarded: true, onServer: true, inCopy: true, ok: true},
 		{name: "forwarded, stale copy: the 503 stands and nothing polls", forwarded: true, onServer: true, stale: true, wantStale: true},
+		{name: "forwarded miss, the server tier is down: 503 to retry, not 401", forwarded: true, onServer: true, down: true, wantStale: true, polls: 1, want: catchUpCounts{errs: 1, unchecked: 1}},
+		{name: "forwarded miss, a page walk is due: 503 to retry, not 401", forwarded: true, onServer: true, walkDue: true, wantStale: true, want: catchUpCounts{skipped: 1, unchecked: 1}},
 		{name: "no forward check wired: no poll", forwarded: true, onServer: true, noPredicate: true},
 		{name: "a lookup that is not a mirror: no poll", forwarded: true, onServer: true, notMirror: true},
 	}
@@ -165,6 +170,12 @@ func TestTokenAuthenticatorCatchUp(t *testing.T) {
 			}
 			if tc.stale {
 				clock.advance(DefaultMaxStale + time.Second)
+			}
+			if tc.down {
+				feed.changesErr = errors.New("down")
+			}
+			if tc.walkDue {
+				m.needResync.Store(true)
 			}
 			var lookup TokenLookup = m
 			if tc.notMirror {
@@ -348,8 +359,8 @@ func TestCatchUpWaitIsBounded(t *testing.T) {
 	}()
 	select {
 	case got := <-res:
-		if got.found || !got.fresh {
-			t.Fatalf("found=%v fresh=%v, want the copy's own miss", got.found, got.fresh)
+		if got.found || got.fresh {
+			t.Fatalf("found=%v fresh=%v, want a miss that is not fresh (503)", got.found, got.fresh)
 		}
 	case <-time.After(5 * time.Second):
 		close(feed.gate)
@@ -360,6 +371,22 @@ func TestCatchUpWaitIsBounded(t *testing.T) {
 	}
 	close(feed.gate)
 	waitCount(t, before, func(c catchUpCounts) bool { return c.ok == 1 })
+}
+
+// TestCatchUpTimeoutKeepsAHit: when the wait runs out, a token the copy
+// holds by then (the run loop brought it meanwhile) is answered as it
+// stands. Only a miss becomes the 503.
+func TestCatchUpTimeoutKeepsAHit(t *testing.T) {
+	feed := newFakeFeed()
+	_, rec := mint(t, "ci", "payments", controlplane.RoleRunner)
+	feed.put(rec)
+	m, _ := newCatchUpMirror(t, feed, time.Second)
+	if got, found, fresh := m.lookupUnchecked(rec.ID); !found || !fresh || got.ID != rec.ID {
+		t.Fatalf("held token: found=%v fresh=%v, want it as it stands", found, fresh)
+	}
+	if _, found, fresh := m.lookupUnchecked("tok_unknown0000"); found || fresh {
+		t.Fatalf("unknown id: found=%v fresh=%v, want a miss that is not fresh", found, fresh)
+	}
 }
 
 // TestCatchUpPollIsBounded: the poll has the same bound, under the
@@ -428,16 +455,16 @@ func TestCatchUpOutcomes(t *testing.T) {
 		setup func(m *TokenMirror, f *fakeFeed)
 		want  catchUpCounts
 	}{
-		{"a walk is due: skipped", func(m *TokenMirror, _ *fakeFeed) { m.needResync.Store(true) }, catchUpCounts{skipped: 1, unknown: 1}},
-		{"the server tier fails: error", func(_ *TokenMirror, f *fakeFeed) { f.changesErr = errors.New("down") }, catchUpCounts{errs: 1, unknown: 1}},
+		{"a walk is due: skipped", func(m *TokenMirror, _ *fakeFeed) { m.needResync.Store(true) }, catchUpCounts{skipped: 1, unchecked: 1}},
+		{"the server tier fails: error", func(_ *TokenMirror, f *fakeFeed) { f.changesErr = errors.New("down") }, catchUpCounts{errs: 1, unchecked: 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			feed := newFakeFeed()
 			m, _ := newCatchUpMirror(t, feed, time.Second)
 			tc.setup(m, feed)
 			before := readCatchUpCounts()
-			if _, found, _ := m.LookupAfterCatchUp(context.Background(), "tok_unknown0000"); found {
-				t.Fatal("found an unknown id")
+			if _, found, fresh := m.LookupAfterCatchUp(context.Background(), "tok_unknown0000"); found || fresh {
+				t.Fatalf("found=%v fresh=%v, want a miss that is not fresh (503)", found, fresh)
 			}
 			if got := readCatchUpCounts().minus(before); got != tc.want {
 				t.Fatalf("catch-up metrics moved by %+v, want %+v", got, tc.want)
@@ -475,11 +502,11 @@ func TestCatchUpEndsWithTheDaemon(t *testing.T) {
 	<-stopped
 	before := readCatchUpCounts()
 	// Poll 2 is due a gap later; its wait sees Run's context ended.
-	if _, found, _ := m.LookupAfterCatchUp(context.Background(), "tok_unknown0000"); found {
-		t.Fatal("found an unknown id")
+	if _, found, fresh := m.LookupAfterCatchUp(context.Background(), "tok_unknown0000"); found || fresh {
+		t.Fatalf("found=%v fresh=%v, want a miss that is not fresh (503)", found, fresh)
 	}
-	if got := readCatchUpCounts().minus(before); got.errs != 1 || got.unknown != 1 {
-		t.Fatalf("catch-up metrics moved by %+v, want one error poll and one unknown", got)
+	if got := readCatchUpCounts().minus(before); got.errs != 1 || got.unchecked != 1 {
+		t.Fatalf("catch-up metrics moved by %+v, want one error poll and one unchecked lookup", got)
 	}
 }
 

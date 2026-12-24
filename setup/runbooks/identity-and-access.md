@@ -59,7 +59,7 @@ have positional labels: `key`, then `key2`.
 | `aerolvm_pat_scope_drift` | Live members whose `SB_PAT_SCOPE` differs from this node's. |
 | `aerolvm_identity_mirror_age_seconds` | Age of this node's token list (0 on Raft servers and single nodes). |
 | `aerolvm_identity_mirror_catchup_polls_total{key=<result>}` | Extra polls for a forwarded call whose token the copy did not have: ok, error, skipped (a full reload was due). At most one a second per node. |
-| `aerolvm_identity_mirror_catchup_lookups_total{key=<result>}` | Forwarded calls that waited for such a poll: found, unknown (refused as before), timeout (no answer within 2 s). More lookups than polls means calls shared a poll. |
+| `aerolvm_identity_mirror_catchup_lookups_total{key=<result>}` | Forwarded calls that waited for such a poll: found, unknown (the server tier does not have it: 401), unchecked (the poll failed or was skipped: 503, retry) or timeout (no answer within 2 s: 503, retry). A 503 here also counts as `stale` in `aerolvm_auth_failures_total`. More lookups than polls means calls shared a poll. |
 | `aerolvm_identity_stale_accept_total` | Metrics scrapes accepted from a stale token list (by design). |
 | `aerolvm_identity_jwks_fetch_total{key=<issuer>,key2=<result>}` | Signing-key fetches: ok, error, too_large. |
 | `aerolvm_identity_jwks_last_success_timestamp{key=<issuer>}` | Unix time of the last good fetch. |
@@ -105,6 +105,9 @@ A worker or ingress node could not sync its API token list from the Raft
 servers. At 30 seconds it warns. At 60 seconds (`SB_IDENTITY_MAX_STALE`) it
 answers every API token with `503 identity data is stale on this node`, except
 metrics scrapes, which keep working. SSO and the PAT are not affected.
+Before that, a call another node passed on with a token this list does not
+have yet also gets that 503 when the node cannot ask a server
+(`aerolvm_identity_mirror_catchup_lookups_total`, `unchecked` or `timeout`).
 
 On a node whose control cell is remote (`SB_CLUSTER_ORCHESTRATOR=remote`),
 the limit is 6 hours, so API tokens keep working through a link cut. A token
