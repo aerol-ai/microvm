@@ -456,12 +456,11 @@ func TestCellGenerationFollowersRunOnResetAndOverflowOnly(t *testing.T) {
 	if err := agent.cellGen.confirm(ctx, genID('b'), "none", true, "12"); err != nil {
 		t.Fatal(err)
 	}
-	waitForFeed(t, "the reset", func() bool { return count() == start+1 })
+	// The loop counts the deny reset first and the view reset just after;
+	// wait for both, or this reads between them.
+	waitForFeed(t, "the reset", func() bool { return count() == start+1 && agent.PlacementViewResets() == 1 })
 	if agent.deny.cursor() != 0 || !agent.deny.resetting() {
 		t.Fatal("the deny mirror was not reset")
-	}
-	if agent.PlacementViewResets() != 1 {
-		t.Fatal("the view reset was not counted on a node without the feed")
 	}
 	agent.resetCellGenerationFollowers(CellGenerationEvent{ID: genID('c'), Previous: genID('b'), Overflow: true})
 	if count() != start+2 {
