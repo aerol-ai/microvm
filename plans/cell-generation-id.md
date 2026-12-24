@@ -606,7 +606,22 @@ copy.
   - reset the ingress high-water marks: `Agent.placementVersion`,
     `walkVersion` and `ingressPlacementVersionMax`. They only move up
     (`raiseVersion`), so after a restore `SetIngressRouteLag` reads 0 or
-    wrong until the new history passes them (P3-6). Metrics only.
+    wrong until the new history passes them (P3-6). Not only metrics: the
+    placements endpoint's `node_installed_version` reads the last one, so
+    it would say a route is in place that the new history never installed.
+    - *Implementation note (PR B1).* The Agent's marks drop to 0 under the
+      feed's `transitionMu`, which every apply and the walk's landing
+      hold, so no answer of the old history raises them after the reset.
+      A page walk that began before the reset does not raise `walkVersion`.
+      `ingressPlacementVersionMax` lives in `internal/service`: the
+      Agent counts the view resets it has finished
+      (`PlacementViewResets`, at the walk's landing, or at the event
+      without the feed), the reconcile reads the count before its view,
+      and the first pass under a new count sets the value instead of
+      raising it.
+  - the agent-sandbox API's view (`internal/kubeview`) gets the walk's view
+    marked `Reset`: it moves its position and floor down to it, and ends
+    every watch with 410 (section 5 names the known gap, issue #2081).
 - **Every follower starts its own reset on the confirm event (C1-1).**
   With no feed reset mode (2.2 rule 5), no server tells a
   feed to reset; each follower reads `SubscribeCellGeneration` and acts on
@@ -759,7 +774,9 @@ add the rest:
 - **Deny mirror:** a lower-version full set is taken on a new id; a revoked
   key held before the reset still refuses after it.
 - **Placement feed:** a new id gives a resync; recreate rows are in flux
-  until it lands; the high-water marks go back (P3-6).
+  until it lands; the high-water marks go back (P3-6); an answer or a walk
+  of the old history is dropped; the agent-sandbox view's position goes
+  back with it.
 - **Planted breaks:** rule 4 answers a reset; rule 0 answers the old id;
   the node takes an id from a page; the carry-over uses `H` alone; Apply
   ignores `From`; Apply reads a clock; the leader adopts a `none` after a
@@ -787,6 +804,7 @@ add the rest:
 | Forward epoch recheck (`pkg/api/clusterroute/forward.go`) | per request | a leader read on each disagreement | **leave** |
 | Data ring copy (operator Secret) | ring state | the customer's side, not cell state | **leave** |
 | Ingress route caches (routedns, ingress intents) | built from the placement feed | a reset sends watchers a full view | **covered** |
+| Agent-sandbox API view (`internal/kubeview/hub.go`, C17), on gateways | rows, a position that only moved up, Raft indexes as resourceVersions | yes: lists handed out the old history's high, and a watch from it missed every new change at or below it | **fix** (2.4): the reset's view moves the position and floor down and ends every watch with 410. **Known gap:** a watch resumed with a resourceVersion from before the restore that falls inside the new history's range is not refused; issue #2081 puts the generation in the resourceVersion. Until then the restore runbook restarts the API's clients. |
 
 ## 6. How the cut-off lane uses the same id
 

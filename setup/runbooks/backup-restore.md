@@ -194,6 +194,11 @@ they have in flight fail with `503` once, while they learn the new id. The resto
 command prints which case applies. See
 [cell-generation.md](cell-generation.md).
 
+After such a restore, restart the clients of the agent-sandbox (Kubernetes)
+API. A client that resumes a watch with a `resourceVersion` from before the
+restore can miss changes (issue #2081;
+[cell-generation.md](cell-generation.md) says why).
+
 ## If This Restore Is Also a Lost-Quorum Recovery
 
 Do not start every survivor. Follow

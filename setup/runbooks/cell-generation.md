@@ -20,6 +20,25 @@ What happens after a restore of the cell:
    (`GET /internal/cell-generation`), writes the new id to its database, and
    goes on. A call that waited on the first new id is sent again once; a
    call after a restore fails with `503` and the caller tries again.
+4. After a restore (not after the first id), each worker and gateway resets
+   its copies of cell state:
+   - **Deleted nodes.** It takes the restored cell's list, even though its
+     version is lower. It keeps refusing the node certificates it refused
+     before the restore, until they expire, so a node delete that the
+     backup does not hold still keeps that node out.
+   - **Placements, on a gateway.** It reads every placement page again,
+     after a short random wait (at most 30 seconds) so that all gateways do
+     not read at once. Until then, sandboxes that fail over by recreate
+     answer `503` with `Retry-After`; the rest keep their routes.
+   - **Route lag.** `aerolvm_ingress_placement_version_max` and the route
+     lag start again from the restored history.
+
+**Kubernetes API clients.** After a restore, restart the clients of the
+agent-sandbox API (controllers and anything else that watches sandboxes).
+Each gateway ends every open watch with `410`, so a client lists again. But
+a client that resumes a watch after a network drop, with a
+`resourceVersion` from before the restore, can miss changes: the restored
+history reuses those numbers. Issue #2081 tracks the fix.
 
 A node sends no id when it runs an older build. The servers answer it as
 before, so a cell in the middle of a rollout keeps working.
@@ -35,6 +54,8 @@ The metrics:
 | `aerolvm_cluster_generation_confirms_total{key}` | node | Ids this node confirmed: `adopt` (the first id), `reset` (after a restore), `match`. |
 | `aerolvm_cluster_generation_refused_total{key}` | node | Answers this node did not take; `old_id` means the cell went back. |
 | `aerolvm_cluster_generation_unconfirmed` | node | 1 while this node saw an id it has not confirmed. |
+| `aerolvm_cluster_generation_resets_total{key}` | node | Copies of cell state this node reset after a restore: `denied` (deleted nodes), `placements` (a gateway's placement view). |
+| `aerolvm_cluster_generation_resetting{key}` | node | 1 from the restore until the gateway's placement read lands (`placements`). |
 
 ## Generation pending (`SandboxdCellGenerationPending`)
 
