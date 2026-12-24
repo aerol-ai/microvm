@@ -45,15 +45,43 @@ type fakeRuntime struct {
 	errStart      error
 	errStop       error
 	errDestroy    error
+	// onBlock runs when a create or snapshot reaches its block, so a test
+	// can act once the request is waiting on the runtime.
+	onBlock func()
 }
 
 func newFakeRuntime() *fakeRuntime {
 	return &fakeRuntime{states: make(map[string]*models.SandboxRuntimeState)}
 }
 
+func (f *fakeRuntime) setOnBlock(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onBlock = fn
+}
+
+// setBlockSnapshot swaps the snapshot block while an earlier snapshot may
+// still be running.
+func (f *fakeRuntime) setBlockSnapshot(block chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.blockSnapshot = block
+}
+
+// wait runs onBlock, then waits for block to close.
+func (f *fakeRuntime) wait(block chan struct{}) {
+	f.mu.Lock()
+	fn := f.onBlock
+	f.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	<-block
+}
+
 func (f *fakeRuntime) Create(_ context.Context, req models.CreateSandboxRequest, sandboxID, _ string, _ []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
 	if f.blockCreate != nil {
-		<-f.blockCreate
+		f.wait(f.blockCreate)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -110,8 +138,11 @@ func (f *fakeRuntime) Destroy(_ context.Context, sandbox *models.Sandbox) error 
 }
 
 func (f *fakeRuntime) CreateSnapshot(_ context.Context, _ string, imageRef string) (string, error) {
-	if f.blockSnapshot != nil {
-		<-f.blockSnapshot
+	f.mu.Lock()
+	block := f.blockSnapshot
+	f.mu.Unlock()
+	if block != nil {
+		f.wait(block)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -184,6 +215,10 @@ type fakeToolbox struct {
 
 	// Persistent faults, matched by path suffix until cleared.
 	failSuffix map[string]int
+	// faultHits counts the requests each failSuffix entry refused, kept
+	// across clearFaults, so a test can wait for a watcher's attempts
+	// rather than sleep and hope they happened.
+	faultHits  map[string]int
 	badJSON    map[string]bool
 	home       string // $HOME the one-shot exec reports; "" = /home/user
 	badCmdID   bool   // exec answers a non-hex command id
@@ -216,8 +251,17 @@ func newFakeToolbox() *fakeToolbox {
 		release:    make(map[string]chan struct{}),
 		failNext:   make(map[string]int),
 		failSuffix: make(map[string]int),
+		faultHits:  make(map[string]int),
 		badJSON:    make(map[string]bool),
 	}
+}
+
+// faultHitCount is how many requests the failAlways fault for suffix has
+// refused so far.
+func (f *fakeToolbox) faultHitCount(suffix string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.faultHits[suffix]
 }
 
 func (f *fakeToolbox) failAlways(suffix string, status int) {
@@ -306,15 +350,17 @@ func (f *fakeToolbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"injected failure"}`, status)
 		return
 	}
-	for suffix, status := range f.failSuffix {
+	for fault, status := range f.failSuffix {
 		// "DELETE /x" fails only that method; "/x" fails every method.
-		if method, path, ok := strings.Cut(suffix, " "); ok {
+		suffix := fault
+		if method, path, ok := strings.Cut(fault, " "); ok {
 			if method != r.Method {
 				continue
 			}
 			suffix = path
 		}
 		if strings.HasSuffix(r.URL.Path, suffix) {
+			f.faultHits[fault]++
 			f.mu.Unlock()
 			w.WriteHeader(status) // empty body: exercises the status-text fallback
 			return

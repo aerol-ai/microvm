@@ -364,19 +364,30 @@ type Service struct {
 	// templateResaves holds a flag per template whose snapshot a re-save
 	// is queued for or running (template_format.go). templateResaveMu
 	// guards the queue of those re-saves, the one its worker is saving
-	// (templateResaveSaving) and whether the worker runs
+	// (templateResaveSaving), when each of those was queued
+	// (templateResaveSince) and whether the worker runs
 	// (queueTemplateResave).
 	templateFormats       TemplateSnapshotFormats
 	templateResaves       sync.Map
 	templateResaveMu      sync.Mutex
 	templateResaveQueue   []string
 	templateResaveSaving  string
+	templateResaveSince   map[string]time.Time
 	templateResaveRunning bool
 	// templateRecreateWarned holds the id of each template this process has
 	// already warned needs creating again (template_recreate.go): one
 	// warning per template per start, however often templates are listed.
 	templateRecreateWarned sync.Map
-	testAuditFetcher       cluster.AuditPeerFetcher
+	// templateRecreateCountMu runs one count of the templates needing
+	// recreate at a time (countTemplatesNeedingRecreate), so the last count
+	// to set the gauge is also the one that read the newest state.
+	templateRecreateCountMu sync.Mutex
+	// testAfterRecreateCountPending runs in countTemplatesNeedingRecreate
+	// after it reads the pending re-saves and before it lists the
+	// templates, so a test can end a re-save between the two. Nil in
+	// production.
+	testAfterRecreateCountPending func()
+	testAuditFetcher              cluster.AuditPeerFetcher
 	// nodeRetirements caches the operator storage-destruction attestations
 	// consulted by the delete-outbox pass. See node_storage_retirement.go.
 	nodeRetirementMu sync.Mutex
@@ -1068,8 +1079,9 @@ type Service struct {
 }
 
 func New(cfg config.Config, logger *slog.Logger, db *store.Store, runtimeDriver runtime.Runtime, eventsClient docker.EventsSource, caddyClient *caddy.Client, cipher *secrets.Cipher, mountManager *mounts.Manager, admitter *capacity.Admitter) *Service {
+	// The store seals toolbox tokens: the customer's data (key_rings.go).
 	if db != nil {
-		db.SetSecretCipher(cipher)
+		db.SetSecretCipher(DataRingFor(cfg, cipher))
 	}
 	s := &Service{
 		cfg:      cfg,
@@ -1094,8 +1106,8 @@ func New(cfg config.Config, logger *slog.Logger, db *store.Store, runtimeDriver 
 	// backends (awskms) are wired by ConfigureSecretProvider at daemon boot
 	// so AWS client construction / boot canary stay off the New() path used
 	// by unit tests.
-	if cipher != nil && db != nil && secrets.NormalizeProviderName(cfg.SecretProvider) == secrets.ProviderLocal {
-		s.secretProvider = secrets.NewLocalProvider(cipher, newSecretBlobStore(db))
+	if ring := s.dataRing(); ring != nil && db != nil && secrets.NormalizeProviderName(cfg.SecretProvider) == secrets.ProviderLocal {
+		s.secretProvider = secrets.NewLocalProvider(ring, newSecretBlobStore(db))
 	}
 	s.ensureSecretAuditSink()
 	s.ensureTouchCoalescer()
@@ -1110,6 +1122,13 @@ func New(cfg config.Config, logger *slog.Logger, db *store.Store, runtimeDriver 
 // local — it is a no-op refresh for that case.
 func (s *Service) ConfigureSecretProvider(ctx context.Context) error {
 	if s == nil || s.store == nil {
+		return nil
+	}
+	// A control node seals and opens no cluster secret: they are the
+	// customer's, and only the data ring holds them (key_rings.go). Its
+	// key store, if any, already proved itself unwrapping the control ring.
+	if s.keyRing() == config.KeyRingControl {
+		s.secretProvider = nil
 		return nil
 	}
 	name := secrets.NormalizeProviderName(s.cfg.SecretProvider)
@@ -1135,7 +1154,7 @@ func (s *Service) ConfigureSecretProvider(ctx context.Context) error {
 		wrapper = w
 	}
 	p, wrapper, err := secrets.NewProvider(ctx, secrets.ProviderOptions{
-		Name: name, Cipher: s.cipher, Store: newSecretBlobStore(s.store), Prebuilt: wrapper,
+		Name: name, Cipher: s.dataRing(), Store: newSecretBlobStore(s.store), Prebuilt: wrapper,
 	})
 	if err != nil {
 		return err
@@ -3893,7 +3912,7 @@ func (s *Service) sealRegistry(auth *models.RegistryAuth) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal registry auth: %w", err)
 	}
-	sealed, err := s.cipher.Encrypt(plain)
+	sealed, err := s.dataRing().Encrypt(plain)
 	if err != nil {
 		return nil, fmt.Errorf("encrypt registry auth: %w", err)
 	}
@@ -3911,10 +3930,11 @@ func (s *Service) UnsealRegistry(ctx context.Context, sandboxID string, sealed [
 	auditIncarnationID, auditOwnerRef := s.auditIdentityFor(sandboxID)
 	done := s.beginSecretAuditFor(ctx, sandboxID, registryAuditRef(sandboxID), s.auditActor(), auditIncarnationID, auditOwnerRef)
 	defer func() { done(err) }()
-	if s == nil || s.cipher == nil {
+	ring := s.dataRing()
+	if ring == nil {
 		return nil, fmt.Errorf("%w: registry auth cipher is not configured", secrets.ErrDecryptFailed)
 	}
-	plain, decErr := s.cipher.Decrypt(sealed)
+	plain, decErr := ring.Decrypt(sealed)
 	if decErr != nil {
 		return nil, sealedOpenError("decrypt registry auth", decErr)
 	}
@@ -4099,10 +4119,11 @@ func (s *Service) sealEnv(sandboxID, incarnationID string, env map[string]string
 	if err != nil {
 		return nil, fmt.Errorf("marshal env: %w", err)
 	}
-	if s.cipher == nil {
+	ring := s.dataRing()
+	if ring == nil {
 		return nil, fmt.Errorf("env cipher is not configured")
 	}
-	sealed, err := s.cipher.EncryptWithAAD(plain, secrets.EnvAAD(sandboxID, incarnationID))
+	sealed, err := ring.EncryptWithAAD(plain, secrets.EnvAAD(sandboxID, incarnationID))
 	if err != nil {
 		return nil, fmt.Errorf("encrypt env: %w", err)
 	}
@@ -4124,10 +4145,11 @@ func (s *Service) loadEnv(ctx context.Context, sandboxID, incarnationID string) 
 		}
 	}
 	if getErr == nil && len(sealed) > 0 {
-		if s.cipher == nil {
+		ring := s.dataRing()
+		if ring == nil {
 			return nil, fmt.Errorf("%w: env cipher is not configured", secrets.ErrDecryptFailed)
 		}
-		plain, decErr := s.cipher.DecryptWithAAD(sealed, secrets.EnvAAD(sandboxID, auditIncarnationID))
+		plain, decErr := ring.DecryptWithAAD(sealed, secrets.EnvAAD(sandboxID, auditIncarnationID))
 		if decErr != nil {
 			return nil, sealedOpenError("decrypt env", decErr)
 		}
@@ -4231,7 +4253,7 @@ func (s *Service) sealMounts(specs []models.MountSpec) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal mounts: %w", err)
 	}
-	sealed, err := s.cipher.Encrypt(plain)
+	sealed, err := s.dataRing().Encrypt(plain)
 	if err != nil {
 		return nil, fmt.Errorf("encrypt mounts: %w", err)
 	}
@@ -4255,10 +4277,11 @@ func (s *Service) loadMounts(ctx context.Context, sandboxID string) (specs []mod
 	auditIncarnationID, auditOwnerRef := s.auditIdentityFor(sandboxID)
 	done := s.beginSecretAuditFor(ctx, sandboxID, mountsAuditRef(sandboxID), s.auditActor(), auditIncarnationID, auditOwnerRef)
 	defer func() { done(err) }()
-	if s.cipher == nil {
+	ring := s.dataRing()
+	if ring == nil {
 		return nil, fmt.Errorf("%w: mounts cipher is not configured", secrets.ErrDecryptFailed)
 	}
-	plain, decErr := s.cipher.Decrypt(sealed)
+	plain, decErr := ring.Decrypt(sealed)
 	if decErr != nil {
 		return nil, sealedOpenError("decrypt mounts", decErr)
 	}
@@ -7580,6 +7603,12 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 		keyCustody = "revoked"
 		status = "degraded"
 	}
+	// A lab's orchestrator node on one shared ring says so where an
+	// operator looks. Not degraded: it is how the lab is meant to run.
+	keyRing := ""
+	if s.cfg.SharedRingLab() {
+		keyRing = KeyRingInsecureShared
+	}
 
 	clusterTopology := ""
 	clusterNodes := 0
@@ -7609,6 +7638,7 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 		ClusterTopology: clusterTopology,
 		ClusterNodes:    clusterNodes,
 		KeyCustody:      keyCustody,
+		KeyRing:         keyRing,
 		Version:         version.Version,
 	}, nil
 }

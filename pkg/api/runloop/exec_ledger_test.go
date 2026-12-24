@@ -113,18 +113,22 @@ func TestCleanupWaitsForAStoppedDevbox(t *testing.T) {
 	shorten(t, &watchIdleBackoff, 10*time.Millisecond)
 	devbox := env.mustCreate(t, "")
 	sid := plainSession(devbox.ID, "stopped")
-	env.toolbox.failAlways("DELETE /process/session/"+sid, http.StatusServiceUnavailable)
+	deletes := "DELETE /process/session/" + sid
+	env.toolbox.failAlways(deletes, http.StatusServiceUnavailable)
 	var done executionView
 	expectStatus(t, env.do(t, http.MethodPost, "/"+devbox.ID+"/execute", `{"command":"echo hi","command_id":"stopped"}`, &done), http.StatusOK)
 	expectStatus(t, env.do(t, http.MethodPost, "/"+devbox.ID+"/suspend", nil, nil), http.StatusOK)
-	// Let a delete already in flight during the suspend settle (as a
-	// failure) before the toolbox would accept one.
-	time.Sleep(30 * time.Millisecond)
-	env.toolbox.clearFaults()
-	time.Sleep(50 * time.Millisecond)
-	if env.toolbox.sessionCount() != 1 {
-		t.Fatal("cleanup reached the toolbox of a stopped devbox")
+	// The deletes keep failing and are counted. One may already be in
+	// flight during the suspend (the watcher read the row as running just
+	// before); after it, none may come. This used to clear the fault after
+	// 30 ms and look for the session gone, which failed whenever that
+	// in-flight delete reached the toolbox later than 30 ms.
+	atSuspend := env.toolbox.faultHitCount(deletes)
+	time.Sleep(80 * time.Millisecond) // watcher rounds: 10 ms apart
+	if extra := env.toolbox.faultHitCount(deletes) - atSuspend; extra > 1 || env.toolbox.sessionCount() != 1 {
+		t.Fatalf("cleanup reached the toolbox of a stopped devbox: %d deletes after the suspend", extra)
 	}
+	env.toolbox.clearFaults()
 	expectStatus(t, env.do(t, http.MethodPost, "/"+devbox.ID+"/resume", nil, nil), http.StatusOK)
 	waitFor(t, "cleanup after resume", func() bool { return env.toolbox.sessionCount() == 0 })
 

@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 
+	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -27,9 +29,14 @@ func createRequestDigestPurpose(facade string) string {
 // canonical encoding, one per server key, the current key's first, written
 // "hmac:<key id>:<hex>". canonical must not depend on map order (encoding/json
 // sorts map keys). No server key configured means no digest: such a server
-// replays a keyed create as before, unchecked.
+// replays a keyed create as before, unchecked. A control node of a split
+// cell has a key, but not the data ring a create's digest is made with
+// (key_rings.go): it refuses rather than let a keyed create go unchecked.
 func (s *Service) CreateRequestDigests(facade string, canonical []byte) ([]string, error) {
-	if s == nil || s.cipher == nil {
+	if s.keyRing() == config.KeyRingControl {
+		return nil, errors.New("create request digests need the data ring, which a control node never holds")
+	}
+	if s.dataRing() == nil {
 		return nil, nil
 	}
 	digests, err := s.RequestDigests(createRequestDigestPurpose(facade), canonical)

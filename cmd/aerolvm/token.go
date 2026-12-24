@@ -67,8 +67,8 @@ func runTokenCreate(ctx context.Context, a *app, args []string) int {
 	switch {
 	case !identitywire.ValidTokenName(name):
 		return a.usageError(c, "token", "--name is required: 1 to 64 characters of A-Z, a-z, 0-9, '.', '_' and '-'")
-	case !controlplane.Role(role).Valid():
-		return a.usageError(c, "token", "--role is required: viewer, runner, auditor or admin")
+	case !controlplane.Role(role).ValidTokenRole():
+		return a.usageError(c, "token", "--role is required: viewer, runner, auditor, admin or enrollment")
 	case team == "":
 		return a.usageError(c, "token", "--team is required: a team name, or '*' for every team")
 	case expiresIn == "":

@@ -205,6 +205,33 @@ func (g *goneTracker) observeLeadership(leading bool, term uint64, now time.Time
 	}
 }
 
+// leaderStart is when this server was first seen leading in term, or false
+// when the last look saw no leadership or another term. A read only: it
+// never starts a term itself, so the C19 bookkeeping above moves only on
+// the dead-owner tick and MarkNodeGone, as before.
+func (g *goneTracker) leaderStart(term uint64) (time.Time, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.leaderSince.IsZero() || g.term != term {
+		return time.Time{}, false
+	}
+	return g.leaderSince, true
+}
+
+// LeaderTermStart is when this server started leading in its current Raft
+// term, as the dead-owner tick saw it: never before the election, and at
+// most one 5 s tick after it. ok is false while this server does not lead,
+// or leads in a term the tick has not seen yet. The record is memory only,
+// so a restarted server starts a new term even when Raft gives it the old
+// one back: fleet tickets fence on it (pkg/api fleet_ticket.go), and a
+// restart forgot the tickets it took.
+func (c *Cluster) LeaderTermStart() (time.Time, bool) {
+	if c == nil || c.raft == nil || c.raft.raft == nil || c.raft.raft.State() != raft.Leader {
+		return time.Time{}, false
+	}
+	return c.gone.leaderStart(c.raft.raft.CurrentTerm())
+}
+
 // earliestFailover is the earliest the leader may move nodeID's sandboxes
 // after a "gone": the latest proven contact plus lease + lease/15. ok is
 // false when the node is not marked gone, this server is not leading, or

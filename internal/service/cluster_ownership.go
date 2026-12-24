@@ -509,7 +509,7 @@ func (s *Service) specFromSandbox(ctx context.Context, sb *models.Sandbox) (*mod
 		return nil, fmt.Errorf("unseal registry auth for ownership replay %s: %w", sb.ID, err)
 	}
 	spec.Registry = auth
-	if s.store != nil && s.cipher != nil {
+	if s.store != nil && s.dataRing() != nil {
 		mounts, err := s.loadMounts(ctx, sb.ID)
 		if err != nil {
 			return nil, fmt.Errorf("load mounts for ownership replay %s: %w", sb.ID, err)

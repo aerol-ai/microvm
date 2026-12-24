@@ -87,6 +87,8 @@ func TestCreateAPITokenValidation(t *testing.T) {
 		{"bad team", createReq("ci", "runner", "Payments", "30d"), "team must be"},
 		{"auditor on one team", createReq("ci", "auditor", "payments", "30d"), "role auditor must be bound to every team"},
 		{"admin on one team", createReq("ci", "admin", "payments", "30d"), "role admin must be bound to every team"},
+		{"enrollment on one team", createReq("ci", "enrollment", "payments", "30d"), "role enrollment must be bound to every team"},
+		{"enrollment in capitals", createReq("ci", "Enrollment", "*", "30d"), "role must be viewer, runner, auditor, admin or enrollment"},
 		{"no expiry", createReq("ci", "runner", "payments", ""), "expires_in is required"},
 		{"bad expiry", createReq("ci", "runner", "payments", "forever"), "expires_in must be"},
 		{"negative expiry", createReq("ci", "runner", "payments", "-1h"), "expires_in must be"},
@@ -517,7 +519,7 @@ func TestAPITokenGauge(t *testing.T) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { svc.runAPITokenGauge(runCtx, svc.apiTokenCounter(), time.Millisecond); close(done) }()
-	want := map[string]string{"viewer": "1", "runner": "2", "auditor": "0", "admin": "0"}
+	want := map[string]string{"viewer": "1", "runner": "2", "auditor": "0", "admin": "0", "enrollment": "0"}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		ok := true
@@ -712,5 +714,38 @@ func TestOperatorTokenCreatesOnlyItsSuccessor(t *testing.T) {
 	}
 	if len(list.Tokens) != 1 || list.Tokens[0].Name != "aerolvm-operator-2" {
 		t.Fatalf("written: %+v, want only the successor", list.Tokens)
+	}
+}
+
+// An admin makes the enrollment credential like any API token: on every
+// team only, stored and reloaded like the rest, and it authenticates as
+// the enrollment role, which holds no permission of its own (the route
+// table grants it what it may call).
+func TestEnrollmentTokenSingleNode(t *testing.T) {
+	svc := newTokenService(t, true)
+	if err := svc.StartAPITokens(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	created, err := svc.CreateAPIToken(adminCtx(), createReq("cell-1-enrollment", "enrollment", "*", "30d"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Role != string(controlplane.RoleEnrollment) || created.Team != "*" {
+		t.Fatalf("created = %+v", created)
+	}
+	auth := identity.NewTokenAuthenticator(svc.APITokenLookup(), nil)
+	access, matched, err := auth.Authenticate(httptest.NewRequest("GET", "/v1/cluster/members", nil), created.Token)
+	if err != nil || !matched || !access.Enrollment() || !access.Fleet {
+		t.Fatalf("authenticate the enrollment token: %+v %v %v", access, matched, err)
+	}
+	if access.Can(controlplane.PermAuthenticated) || access.Can(controlplane.PermFleetAdmin) || access.HostCapable() {
+		t.Fatal("the enrollment token holds a permission of its own")
+	}
+	restarted := &Service{cfg: svc.cfg, store: svc.store}
+	if err := restarted.StartAPITokens(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if rec, found, _ := restarted.APITokenLookup().LookupToken(created.ID); !found || rec.Role != controlplane.RoleEnrollment {
+		t.Fatalf("a restart loads the enrollment token: %+v %v", rec, found)
 	}
 }
