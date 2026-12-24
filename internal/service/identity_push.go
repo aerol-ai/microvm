@@ -128,9 +128,16 @@ var ErrIdentityRoleRemoved = errIdentityRoleRemoved
 // starts costs at most one extra push and never a second goroutine.
 type identityPushes struct {
 	mu sync.Mutex
-	// runs maps a sandbox to why the next push for it was asked for: ""
-	// while none was asked for during the push running now.
-	runs map[string]string
+	// runs holds the sandboxes a push runs for, and whether one more push
+	// was asked for during it.
+	runs map[string]identityPushRun
+}
+
+// identityPushRun is one sandbox's run. again, not an empty why, says no
+// push was asked for: a request is kept whatever its why (#2045).
+type identityPushRun struct {
+	again bool
+	why   string
 }
 
 // claim takes the sandbox for a push, if none runs for it.
@@ -141,9 +148,9 @@ func (p *identityPushes) claim(id string) bool {
 		return false
 	}
 	if p.runs == nil {
-		p.runs = map[string]string{}
+		p.runs = map[string]identityPushRun{}
 	}
-	p.runs[id] = ""
+	p.runs[id] = identityPushRun{}
 	return true
 }
 
@@ -153,13 +160,13 @@ func (p *identityPushes) request(id, why string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, busy := p.runs[id]; busy {
-		p.runs[id] = why
+		p.runs[id] = identityPushRun{again: true, why: why}
 		return false
 	}
 	if p.runs == nil {
-		p.runs = map[string]string{}
+		p.runs = map[string]identityPushRun{}
 	}
-	p.runs[id] = ""
+	p.runs[id] = identityPushRun{}
 	return true
 }
 
@@ -170,9 +177,9 @@ func (p *identityPushes) request(id, why string) bool {
 func (p *identityPushes) release(id string) (why string, again bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if why = p.runs[id]; why != "" {
-		p.runs[id] = ""
-		return why, true
+	if run := p.runs[id]; run.again {
+		p.runs[id] = identityPushRun{}
+		return run.why, true
 	}
 	delete(p.runs, id)
 	return "", false
